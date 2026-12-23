@@ -1,0 +1,29 @@
+// TEST: Dense Map Kernel Lambda And Named Function Twins Read Privately
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, group (ii) (lane n, the interpreter); LEAD.md L12, L18,
+// L22; RULING R1 (a), R3. A kernel body is a function body: a deferred module
+// map it uses WHOLE (the capture marker, L22 (3)) is evaluated privately where
+// a cell executes the use -- nothing at the traversal's prelude, no print
+// because a kernel read it -- so `g` (total) never prints and `bad` (fails at
+// its cell 1), read only in an arm no cell takes, never fails.
+// SLOT: the dense map kernel (interpretNest), as a lambda, a named function, and `<@> lambda(x) -> f(x)` of each: all four agree.
+// Lanes today (claude/d6-w3 45bae0f7 + claude/d6-n): the interpreter gives these values; C++ BL9002 ('bad' was not declared: a whole use of a module map in an untaken arm of a kernel body, group (iii)); LLVM aborts BL8013 at the prelude (group (iv)).
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 3, 2, 4, 1]
+let g = method_for(r1) <@> lambda(v) -> 10 * v
+let z: Array<Int64 like I> = [1, 0, 2, 0, 1]
+let bad = method_for(z) <@> lambda(v) -> 10 / v
+function h(w: Array<Int64 like I>) -> Int64 = w(0)
+let f = lambda(q: Int64) -> if q > 100 then reduce(bad, (+)) else q + reduce(g, (+))
+function fn(q: Int64) -> Int64 = if q > 100 then reduce(bad, (+)) else q + reduce(g, (+))
+let a = method_for(r1) <@> f |> compute
+let b = method_for(r1) <@> fn |> compute
+let c = method_for(r1) <@> lambda(x) -> f(x) |> compute
+let e = method_for(r1) <@> lambda(x) -> fn(x) |> compute
+// EXPECT: r1 = [1, 3, 2, 4, 1]
+// EXPECT: z = [1, 0, 2, 0, 1]
+// EXPECT: a = [111, 113, 112, 114, 111]
+// EXPECT: b = [111, 113, 112, 114, 111]
+// EXPECT: c = [111, 113, 112, 114, 111]
+// EXPECT: e = [111, 113, 112, 114, 111]

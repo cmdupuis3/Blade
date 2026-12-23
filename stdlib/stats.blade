@@ -9,7 +9,7 @@
 // exactly what you would have written.
 //
 //     from stats import mean
-//     let m = mean([1.0, 2.0, 3.0])       // 2.0
+//     let m = mean([1.0, 2.0, 3.0])       // 2.0 (a Float32 row: a Float32 mean)
 //
 //     import stats
 //     let m = stats.mean([1.0, 2.0, 3.0]) // same, qualified
@@ -21,15 +21,15 @@
 // centering step of a covariance. A whole-array fold is `reduce(A, (+),
 // axes = k)`, not one of these.
 //
-// ELEMENTS. The result is a Float64 for every real row: an integer row's mean
-// is not an integer (`mean([1, 2, 4])` is 2.333..., not the truncated 2 that
-// `reduce(row, (+)) / extents(row)` gives over Int64), and a Float32 row is
-// averaged in double. Each function spells the conversion where it happens --
-// `Float64(reduce(row, (+)))` -- a GENERIC cast, judged per call against the
-// row the call passes. A Float64 row computes exactly what it always did (the
-// casts are identities there). A COMPLEX row is refused at the call (BL3019:
-// the cast cannot pick a real part for you); average `real(z)` and `imag(z)`,
-// or write `reduce(z, (+)) / Complex128(extents(z))` for the complex mean.
+// ELEMENTS. Each function works at the width of the row it is given and
+// returns that width (formalism 2.4; the owner's D4 ruling): a Float32 row's
+// mean is a Float32, summed by the Float32 fold (the compiler's policy for a
+// Float32 fold), a Float64 row's a Float64. The count converts with the
+// type-variable cast `T(extents(row))`, which is defined for floating-point
+// rows only, so an INTEGER row is refused at the call (BL3019) -- convert it
+// there, `mean(Float64(xs))`: an integer row's mean is not an integer. A
+// COMPLEX row has a complex mean; its variance is the mean of |x - mean|^2,
+// REAL at the component width (Complex64 -> Float32), and stddev its root.
 //
 // UNITS ride through all three, and this is checked, not hoped for: `mean` is a
 // sum divided by a COUNT, so its result carries the row's unit
@@ -56,23 +56,19 @@
 // Bessel's correction, so the choice is written down where it is made.
 module stats
 
-/// Arithmetic mean of a row. `mean(row) = (sum of row) / (length of row)`,
-/// in Float64 (see the ELEMENTS note).
-function mean(row: T^1) = Float64(reduce(row, (+))) / Float64(extents(row))
+/// Arithmetic mean of a row: `mean(row) = (sum of row) / (length of row)`, at the row's width.
+function mean(row: T^1) = reduce(row, (+)) / T(extents(row))
 
-/// Population variance of a row: the mean squared deviation from the mean.
-/// Divides by n, not n-1 (see the module note). Written as one centering pass
-/// plus one fold rather than as `mean((row - mean(row)) ^ 2)` so it does not
-/// depend on cross-module monomorphization of a generic calling a generic.
-/// The centering computes in Float64 whatever the row's element type: the
-/// row is converted first, `Float64(row) - m` -- a cast converts the element
-/// only and keeps the row's shape (formalism 2.4: nothing converts
-/// implicitly, so `row - m` over an Int64 row would be refused).
+/// Population variance of a row: the mean squared distance from the mean, |x - mean|^2 (so a complex row's variance
+/// is real). Divides by n, not n-1 (see the module note). Written as one centering pass plus one fold rather than as
+/// `mean(abs(row - mean(row)) ^ 2)` so it does not depend on cross-module monomorphization of a generic calling a
+/// generic. `abs` is exact on a real row (|c| * |c| is c * c bit for bit) and the magnitude on a complex one, at the
+/// component width; the count divides as `abs(n)`, the same real width.
 function variance(row: T^1) = {
-    let n = Float64(extents(row))
-    let m = Float64(reduce(row, (+))) / n
-    let centered = Float64(row) - m
-    reduce(centered * centered, (+)) / n
+    let n = T(extents(row))
+    let m = reduce(row, (+)) / n
+    let c = row - m
+    abs(reduce(c * conj(c), (+))) / abs(n)
 }
 
 /// Population standard deviation: the square root of `variance`.
@@ -85,4 +81,12 @@ function variance(row: T^1) = {
 /// would be refused outright rather than silently unconstrained (`sqrt` no
 /// longer answers "no signature" on the way through -- see
 /// tests/corpus/unit-errors/038).
-function stddev(row: T^1) = sqrt(variance(row))
+///
+/// The body repeats variance's instead of calling it: a generic that another generic of its module calls is
+/// pinned to the first width a caller's annotation gives it (ledger G454), so the three stay independent.
+function stddev(row: T^1) = {
+    let n = T(extents(row))
+    let m = reduce(row, (+)) / n
+    let c = row - m
+    sqrt(abs(reduce(c * conj(c), (+))) / abs(n))
+}

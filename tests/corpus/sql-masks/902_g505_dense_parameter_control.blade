@@ -1,0 +1,5 @@
+// TEST: G505 dense caret parameter remains supported
+function half(a: T^1) -> T^1 = method_for(a) <@> lambda(v) -> v * 0.5 |> compute
+let x: Array<Float64 like Idx<3>> = [2.0, 4.0, 6.0]
+let result = half(x)
+// EXPECT: result = [1.0, 2.0, 3.0]

@@ -1,0 +1,33 @@
+// TEST: Every way to copy a keyed array gives the copy its own cells
+// G527: a forced copy, a second name and a whole assignment, at top level and in a
+// function. They did not compile; the interpreter let a write through.
+static struct Cells { p: Int64<min=0, max=3>, k: Int64<min=0, max=3> } where k >= p
+let a = method_for(range<Cells>) <@> lambda(p, k) -> p * 10 + k |> compute
+let mut b = a |> compute
+b((0, 1)) = 100
+let mut c = a
+c((0, 2)) = 200
+let mut d = method_for(range<Cells>) <@> lambda(p, k) -> p - k |> compute
+d = a
+d((0, 3)) = 300
+let x = a((0, 1))
+let y = a((0, 2))
+let z = a((0, 3))
+let w = b((0, 1)) + c((0, 2)) + d((0, 3))
+function f(s: Int64) -> Int64 = {
+    let a = method_for(range<Cells>) <@> lambda(p, k) -> p * 10 + k + s |> compute
+    let mut b = a |> compute
+    b((0, 1)) = 100
+    let mut c = a
+    c((0, 2)) = 200
+    let mut d = method_for(range<Cells>) <@> lambda(p, k) -> p - k |> compute
+    d = a
+    d((0, 3)) = 300
+    a((0, 1)) * 1000000 + a((0, 2)) * 1000 + a((0, 3)) + b((0, 1)) + c((0, 2)) + d((0, 3))
+}
+let v = f(0)
+// EXPECT: x = 1
+// EXPECT: y = 2
+// EXPECT: z = 3
+// EXPECT: w = 600
+// EXPECT: v = 1002603

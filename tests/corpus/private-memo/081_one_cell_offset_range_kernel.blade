@@ -1,0 +1,12 @@
+// TEST: private-memo 081 one cell of an offset anonymous range read by a kernel
+// Decision-6 round, F3 of the wave review (lane c): a read of ONE cell of a total map (`one-cell-read v1`,
+// CodeGen.rewriteOneCellReads): the kernel of `r` reads `g0(i)`, `g0` over `2..6`, so the cell at position i
+// is the kernel at the range's value 2 + i. Under BLADE_FP_REPRO=1 BLADE_FP_CONTRACT=off the C++ lane gave
+// [1.0, 3.0, 5.0, 7.0] (the position, not the value). Same values with BLADE_ONE_CELL_READ=0, in the LLVM lane
+// and the interpreter.
+type I = Idx<4>
+let ys: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let g0 = method_for(2..6) <@> lambda(i) -> Float64(i)
+let r = method_for(range<I>) <@> lambda(i) -> ys(i) + g0(i) |> compute
+// EXPECT: ys = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: r = [3.0, 5.0, 7.0, 9.0]

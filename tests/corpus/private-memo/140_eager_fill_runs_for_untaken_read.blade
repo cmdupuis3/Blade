@@ -1,0 +1,14 @@
+// TEST: private-memo 140 the eager fill runs when the only read is in an untaken branch
+// Decision-6 round, lead ruling L30 (lane c), THE EAGER FILL in the C++ lane: 
+// the map cannot fail, so filling it at its binding is not observable: `f(false)` reads nothing and the
+// values and the print set are those of the program as written. Same values with BLADE_PRIVATE_MEMO=0, in the
+// LLVM lane and the interpreter.
+type I = Idx<6>
+let xs = method_for(range<I>) <@> lambda(i) -> 0.5 * Float64(Int64(i)) |> compute
+let w = method_for(xs) <@> lambda(x) -> x * x + 1.0
+function f(flag: Bool) -> Float64 = if flag then reduce(method_for(range<I>) <@> lambda(i) -> w(i), (+)) else 0.0
+let a = f(false)
+let b = 7
+// EXPECT: xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+// EXPECT: a = 0.0
+// EXPECT: b = 7

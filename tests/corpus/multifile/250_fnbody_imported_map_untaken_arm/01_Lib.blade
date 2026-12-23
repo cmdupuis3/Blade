@@ -1,0 +1,16 @@
+// TEST: Function Body Imported Map Untaken Arm
+// MODULE: Lib
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: S2 thread 2, G278 (5), a map IMPORTED from another
+// module read off the spine of a function body (S2's mf1); lead ruling L11;
+// RULING R3 and R1 (a).
+// The body rewrite took the deferred maps of the function's OWN module only,
+// so an imported map's read in an untaken arm was left to the statement
+// pre-pass, which forced Lib.g and failed BL8013 where the interpreter
+// completes. The off-spine placement reads every module's maps: the read is
+// placed inside its arm (S2's mf1; multifile/251 is the whole-array twin).
+// ----------------------------------------------------------------------------
+module Lib
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 1 / v

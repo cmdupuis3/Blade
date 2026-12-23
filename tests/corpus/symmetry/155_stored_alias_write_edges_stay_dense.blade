@@ -12,9 +12,9 @@
 //           names a member counts);
 //   (X, E, F) the root is a CALL whose argument X is written later: a call's
 //           result may share storage with what the call reaches, so its whole
-//           reach must be never written too. It does here: id1 hands back its
-//           argument's storage, so the write shows through E but not through
-//           the copy F -- the two names DIFFER after it;
+//           reach must be never written too. X is, so the identity stays
+//           off (E and F are copies since 2026-12-16, formalism 2.7: the
+//           write shows through neither);
 //   (Y, J, K) the same through a `|> compute` of the call: a compute of a
 //           stored call result may be the identity on it, so it needs its
 //           reach exactly as the bare call does (Codex review, finding 1);
@@ -62,7 +62,7 @@ let r = {
 // EXPECT: PCD = [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [3.0, 6.0, 9.0]]
 // EXPECT: c0 = 1.0
 // EXPECT: PEF = [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [3.0, 6.0, 9.0]]
-// EXPECT: E = [1.0, 7.0, 3.0]
+// EXPECT: E = [1.0, 2.0, 3.0]
 // EXPECT: F = [1.0, 2.0, 3.0]
 // EXPECT: PJK = [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [3.0, 6.0, 9.0]]
 // EXPECT: K = [1.0, 2.0, 3.0]

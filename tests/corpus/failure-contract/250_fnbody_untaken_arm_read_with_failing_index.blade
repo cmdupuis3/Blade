@@ -1,0 +1,22 @@
+// TEST: Function Body Untaken Arm Read With A Failing Index
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: S2 thread 2, G278 (1) off the spine (S2's c08);
+// lead ruling L11; RULING R3 and R1 (a).
+// In a function body an `if` arm reads the deferred module map `forcing` at
+// an index that may fail (`1 / z`). The arm is not taken: the interpreter
+// forces nothing (r = 1). The body rewrite declined the statement (its index
+// is not inert, a decline kept only for the map-before-index order, R2), so
+// the compiled lanes forced `forcing` when the statement started and failed
+// BL8014. The off-spine placement puts the read inside the arm as a call of
+// the private-forcing read helper: nothing is forced, r = 1 in every lane.
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<1>>
+let mut backing: A = [-1.0]
+let forcing = method_for(backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+function f(x: Float64, z: Int64) -> Int64 = {
+    let a = if x > 0.0 then forcing(1 / z) else 1
+    a
+}
+let r = f(-2.0, 1)
+// EXPECT: backing = [-1.0]
+// EXPECT: r = 1

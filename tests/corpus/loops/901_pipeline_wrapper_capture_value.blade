@@ -1,10 +1,10 @@
 // TEST: A Functor Wrapper Capture Over A Pipeline
 // ============================================================================
-// Gap G242, round 4 wave 10 (lane C, C4; Codex diff review 03cfa2dd finding 3):
-// a FUNCTOR WRAPPER over an applied pipeline is its own stage after the
-// composition, so its kernel's deferred capture is forced at that stage's
-// start -- in every lane (the interpreter applied the wrapper inside stage 2's
-// walk with no capture force; the C++ wrapper lambda named an undeclared map).
+// A functor wrapper over an applied pipeline is its own stage after the
+// composition; its kernel reads the deferred `delayed` (delayed(1) in the taken
+// branch). A kernel reads privately where a cell executes the read (formalism
+// 10.2): ys = [9, 5] in every lane. (The C++ wrapper lambda once named an
+// undeclared map.)
 // ============================================================================
 type A = Array<Int64 like Idx<2>>
 let backing: A = [2, 4]

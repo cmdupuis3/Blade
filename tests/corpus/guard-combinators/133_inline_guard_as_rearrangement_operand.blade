@@ -1,0 +1,13 @@
+// TEST: Inline Guard As Rearrangement Operand
+// An inline `guard(p, a)` of a stored rank-2 array is the operand of a
+// transpose and of an array negation. The C++ generator materializes an
+// inline computation operand into a temporary first
+// (CodeGenBinding.forceDeferredArrayInput); its list of such forms had no
+// deferred wrapper, so the guard was rendered in place as a C++ ternary over
+// an array and a scalar zero (BL9002; round K, lane k10b). A true guard is the
+// array itself, a false one is all zeros, negated to -0.0.
+let a: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let t = transpose(guard(true, a), [0, 1])
+let s = -(guard(false, a))
+// EXPECT: t = [[1.0, 4.0], [2.0, 5.0], [3.0, 6.0]]
+// EXPECT: s = [[-0.0, -0.0, -0.0], [-0.0, -0.0, -0.0]]

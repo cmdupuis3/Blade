@@ -1,6 +1,8 @@
 # Streaming regions and out-of-core intermediates
 
-Status: PLANNED, 2026-10-21, source snapshot `667250cd`. Companion to the
+Status: PLAN of 2026-10-21, partly built in round 4 (on master: streamed windows, the private
+spool, the Zarr fold bridge, `BLADE_REC_FOLD`; the rest per [peakmem-coverage.md](peakmem-coverage.md)).
+The text below is the plan as written. Source snapshot `667250cd`. Companion to the
 [60-family peakmem plan](peakmem-microkernel-plan.md). This adds 18 composed pipeline
 experiments and an optimizer/runtime design; it does not claim implementation,
 benchmark results, or new Blade syntax. Source anchors must be refreshed before work.

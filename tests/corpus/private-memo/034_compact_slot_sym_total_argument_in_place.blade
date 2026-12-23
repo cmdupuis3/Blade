@@ -1,0 +1,14 @@
+// TEST: private-memo 034 compact slot, Sym total: a whole-array argument read in place
+// Decision-6 round, wave 3, group (iii) (lane c), lead ruling L25: the C++ lane's private memo holds a COMPACT pool
+// (SymIdx / AntisymIdx / HermitianIdx, the storage `allocate` gives the map's own index types), and a `__bfr` read of a
+// TOTAL map evaluates the kernel at that cell without building the map. Same values with BLADE_PRIVATE_MEMO=0.
+// `gs` (SymIdx<2, J> from a `comm` kernel) is passed whole to `h` from `f`: the slot (`[private-memo-emit v1] gs:
+// applied (C++, lazy): ... a compact pool`) is filled once by the compact stored-copy form and read in place.
+// Lanes: C++ and the interpreter give these values.
+type J = Idx<6>
+let v = method_for(range<J>) <@> lambda(i) -> 0.5 + Float64(i) |> compute
+let gs = method_for(v, v) <@> lambda(a: Float64, b: Float64) where comm(a, b) -> a * b + 1.0
+function h(w: Array<Float64 like SymIdx<2, J>>) -> Float64 = w(1, 4) + w(4, 1)
+function f(k: Float64) -> Float64 = h(gs) + k
+let a = f(1.0) + f(2.0)
+// EXPECT: a = 34.0

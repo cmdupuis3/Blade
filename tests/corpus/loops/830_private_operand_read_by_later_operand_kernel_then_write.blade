@@ -1,0 +1,14 @@
+// TEST: A Private Operand Read By A Later Operand Kernel, Then A Write (rejects)
+// Refused at the write (BL4005, formalism 10.2, the borrow): e is an uncomputed
+// map over d, and w = e(0) reads it after the write to d. e is the fold's first
+// private operand, and the second operand f's kernel reads extents(e); a kernel
+// reads privately where a cell executes the read, which neither stores e nor
+// ends its borrow.
+type I = Idx<3>
+let mut d: Array<Int64 like I> = [1, 2, 3]
+let e = method_for(d) <@> lambda(a) -> a + 1
+let f = method_for(d) <@> lambda(a) -> a + Int64(extents(e))
+let s = reduce(method_for(zip(e, f)) <@> lambda(a, b) -> a + b, (+))
+d((0 : I)) = 9
+let w = e(0)
+// ERROR: BL4005 @ 11:1

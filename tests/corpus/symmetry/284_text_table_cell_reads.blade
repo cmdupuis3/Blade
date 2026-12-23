@@ -1,0 +1,18 @@
+// TEST: Text Table Cell Reads
+// A symmetric table of Strings read cell by cell, either way round (ledger
+// G502): the read used to end in a compiler-bug message (BL9002).
+type I = Idx<3>
+let a: Array<String like I> = ["p", "q", "r"]
+function tie(x: String, y: String) where comm(x, y) -> String = if x == y then x else "z"
+let h = method_for(a, a) <@> tie |> compute
+let low = h(1, 0) == "z"
+let up = h(0, 1) == "z"
+let diag = h(2, 2) == "r"
+let col = method_for(range<I>) <@> lambda(i) -> h(i, 0) == "p" |> compute
+let lit: Array<String like SymIdx<2, I>> = [["a", "b", "c"], ["d", "e"], ["f"]]
+let cell = lit(2, 1) == "e"
+// EXPECT: low = true
+// EXPECT: up = true
+// EXPECT: diag = true
+// EXPECT: col = [true, false, false]
+// EXPECT: cell = true

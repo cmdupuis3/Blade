@@ -118,6 +118,10 @@ and TypedStmt =
     | TStmtForIn of varName: string * varId: IRId * lo: TypedExpr * hi: TypedExpr * body: TypedStmt list
 
 and TypedExpr = {
+    /// A retyping can keep the very same variable or structural chain
+    /// for lowering without preserving the operand's sharing evidence.
+    /// Checked identities return their operand intact, including this flag.
+    IdentityBoundary: bool
     Kind: TypedExprKind
     Type: IRType
     Span: Span
@@ -466,17 +470,17 @@ and DestructureShape =
     /// Sub-binding i is element i of a tuple (or the field with its own name,
     /// for a struct scrutinee). Also the shape when there is no destructuring.
     | DSPositional
-    /// Tuple pattern with its slot assignment stated explicitly: sub-binding k
-    /// reads slot `components[k]`, and the whole pattern consumes `slots`
-    /// slots. Both numbers are needed because a pattern position that binds
-    /// NOTHING (a wildcard, a literal) still consumes its slot: deriving the
-    /// slot from the sub-binding's list position instead -- which is what
+    /// Tuple pattern with each leaf's place stated explicitly: sub-binding k
+    /// reads the component at `paths[k]`, one STRUCTURAL projection per step,
+    /// outermost first (`let ((a, b), c) = v` reads `a` at [0; 0]). Stated
+    /// rather than derived because a pattern position that binds NOTHING (a
+    /// wildcard, a literal) still covers its component: deriving the place
+    /// from the sub-binding's list position instead -- which is what
     /// DSPositional means -- compacts every later binder onto the leading
     /// components, so `let (_, g) = f(x)` silently bound g to element 0.
-    /// `slots` (not SubBindings.Length) is also what Lowering's flat-vs-
-    /// structural test must count, since that test compares the pattern's
-    /// width against the scrutinee's flat and structural widths.
-    | DSTupleAt of components: int list * slots: int
+    /// The checker computes the paths once (TypeCheckIde.tuplePatternLeaves),
+    /// from the same walk that types each leaf.
+    | DSTupleAt of paths: int list list
     /// Cons split over a tuple scrutinee. `::` is right-associative, so a chain
     /// `a :: b :: rest` flattens into leading leaves [a; b] plus one rest leaf.
     /// Every leaf but the last is positional; the last takes the whole
@@ -598,13 +602,36 @@ let withoutArrayInstances (tp: TypedProgram) : TypedProgram =
                             | TDeclFunction f -> not (isArrayInstance f)
                             | _ -> true) }) }
 
+/// A negative integer literal as the typed AST spells it: a negation whose
+/// operand is an integer literal; answers n, the literal UNDER the negation
+/// (cleanup K11). Does NOT match a negation of any other operand nor a bare
+/// integer literal. The parser's spelling is Ast.(|AstNegIntLit|_|), the IR's
+/// IR.(|NegIntLit|_|).
+[<return: Struct>]
+let (|TNegIntLit|_|) (kind: TypedExprKind) : int64 voption =
+    match kind with
+    | TExprUnaryOp (OpNeg, { Kind = TExprLit (LitInt n) }) -> ValueSome n
+    | _ -> ValueNone
+
+/// An expression made only of numeric literals, by SHAPE alone: the arms of
+/// TypeCheckSupport.isLiteralOnly without its judgment of the types, for a
+/// reader that runs once every width is settled (Zonk).
+let rec literalShaped (e: TypedExpr) : bool =
+    match e.Kind with
+    | TExprLit (LitInt _ | LitFloat _) -> true
+    | TExprUnaryOp ((OpNeg | OpMath _), x) -> literalShaped x
+    | TExprBinOp (Elementwise, (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret | OpMath2 _), l, r) ->
+        literalShaped l && literalShaped r
+    | TExprComplexLit (re, im) -> literalShaped re && literalShaped im
+    | _ -> false
+
 /// Create a typed expression with a given kind and type
-let mkTyped kind ty : TypedExpr = 
-    { Kind = kind; Type = ty; Span = noSpan }
+let mkTyped kind ty : TypedExpr =
+    { IdentityBoundary = false; Kind = kind; Type = ty; Span = noSpan }
 
 /// Create a typed expression with span
 let mkTypedSpan kind ty span : TypedExpr = 
-    { Kind = kind; Type = ty; Span = span }
+    { IdentityBoundary = false; Kind = kind; Type = ty; Span = span }
 
 /// Create a typed literal
 let mkLit lit ty = mkTyped (TExprLit lit) ty
@@ -656,7 +683,7 @@ let keptSpineSpan : Span =
 
 /// Mark a fold's spine variable as KEPT (the child of the fused terminal).
 let markKeptSpine (spine: TypedExpr) : TypedExpr =
-    { Kind = TExprCompute spine; Type = spine.Type; Span = keptSpineSpan }
+    mkTypedSpan (TExprCompute spine) spine.Type keptSpineSpan
 
 /// Create a typed variable reference
 let mkVar name varId identity ty = 

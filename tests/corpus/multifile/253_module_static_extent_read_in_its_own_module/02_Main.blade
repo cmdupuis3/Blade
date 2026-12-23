@@ -1,0 +1,8 @@
+// TEST: A static extent is read in its own module, not in a later module binding the same name
+// MODULE: Main
+module Main
+import Lib
+let static n = 0
+let t = reduce(Lib.v, (+))
+// EXPECT: Lib.v = [1.0, 2.0]
+// EXPECT: t = 3.0

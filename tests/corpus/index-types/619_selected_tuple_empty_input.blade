@@ -1,5 +1,8 @@
 // TEST: Selected tuple over zero input preserves both nonzero seeds
-let x: Array<Float64 like Idx<0>> = []
+// Migrated by design-finding note 4 (ruled 2026-12-19): the input is empty at
+// run time (a written Idx<0> / [] is BL3039).
+let n0 = Int64(floor(0.5))
+let x = Float64(0..n0) |> compute
 let keep = mask(x, lambda(v) -> v > 0.0)
 let y = compound(x, keep)
 let result = (reduce(y, (+), 7.0), reduce(y, lambda(a, b) -> a * 10.0 + b, -2.0))

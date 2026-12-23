@@ -1,0 +1,22 @@
+// TEST: Conditional Reads Admitted By Unconditional Force
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 (the admission U(S)); RULING
+// R1 (a) (equal print set on a completing run) and R2.
+// The positions 186 to 188 refuse are ADMITTED when the statement forces g
+// unconditionally elsewhere: g in `&&`'s left operand (r1); after a scalar
+// guard (r2, S2's b22); and a short circuit dominated by an earlier
+// statement (r3, after r1). g prints in every lane.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 10 / (v + 1)
+let c = z(0) > 0
+let r1 = g(0) > 5 && g(0) < 50
+let r2 = guard(c, g(0)) + g(0)
+let r3 = c || g(0) > 5
+// EXPECT: z = [0]
+// EXPECT: g = [10]
+// EXPECT: c = false
+// EXPECT: r1 = true
+// EXPECT: r2 = 10
+// EXPECT: r3 = true

@@ -1,0 +1,56 @@
+// TEST: A returned recursion whose step is a recursion is handed out and freed
+// G523: a function whose value is its own recursion hands the buffer to the
+// caller. When the step of that recursion was itself a recursion reading the
+// outer prefix, the cell stores of the inner one were taken for the outer
+// buffer escaping: the result was copied and the buffer never freed, one whole
+// array a call. A cell store of a number cannot carry an array anywhere.
+type I = Idx<6>
+type J = Idx<5>
+type Trips = Idx<40>
+type G = Array<Float64 like I, J>
+let base: G = method_for(range<I, J>) <@> lambda(i, j) -> Float64(i) + Float64(j) |> compute
+// the inner recursion reads the outer prefix
+function grid(seed: Float64) -> G = {
+    let rec g: G =
+        match g with
+        | zero -> zero
+        | rows :: i -> rows :: {
+            let rec row: Array<Float64 like J> =
+                match row with
+                | zero -> zero
+                | done :: j -> done :: done(j - 1) + rows(i - 1, j) + seed
+            row
+        }
+    g
+}
+// and an array parameter
+function over(old: G, seed: Float64) -> G = {
+    let rec g: G =
+        match g with
+        | zero -> zero
+        | rows :: i -> rows :: {
+            let rec row: Array<Float64 like J> =
+                match row with
+                | zero -> zero
+                | done :: j -> done :: 0.25 * (done(j - 1) + rows(i - 1, j) + old((i : I), (j : J))) + seed
+            row
+        }
+    g
+}
+// as the step of a recursion over sweeps
+function sweeps() -> Float64 = {
+    let rec u: Array<Float64 like Trips, I, J> =
+        match u with
+        | zero -> zero
+        | prefix :: s -> prefix :: over(prefix(s - 1), 1.0)
+    reduce(u((3 : Trips)), (+), axes = 2)
+}
+let first = grid(1.0)
+let grids = reduce(method_for(range<Trips>) <@> lambda(k) -> reduce(grid(Float64(k)), (+), axes = 2), (+))
+let overs = reduce(method_for(range<Trips>) <@> lambda(k) -> reduce(over(base, Float64(k)), (+), axes = 2), (+))
+let swept = sweeps()
+let total = grids + overs + swept
+// EXPECT: grids = 1304940.0
+// EXPECT: overs = 41103.1199645996
+// EXPECT: swept = 82.1655311584473
+// EXPECT: total = 1346125.28549576

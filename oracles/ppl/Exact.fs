@@ -84,10 +84,10 @@ module Exact =
 
     /// Exact central moment E[Prod_{l in labels} (x_l - mean_l)] (1/N).
     let centralMoment (data: float[][]) (mean: Q[]) (labels: int[]) : Q =
-        let n = data.[0].Length
+        let n = data[0].Length
         let mutable acc = zero
         for t in 0 .. n - 1 do
             let mutable prod = one
-            for l in labels do prod <- mul prod (sub (ofFloat data.[l].[t]) mean.[l])
+            for l in labels do prod <- mul prod (sub (ofFloat (data[l][t])) (mean[l]))
             acc <- add acc prod
         divInt acc n

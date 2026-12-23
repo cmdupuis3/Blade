@@ -5,10 +5,12 @@
 // so `out = a` after it in a zero-trip loop changed the LLVM binding (6.0
 // instead of 0.0). Only the exact transitions of a HOISTED force are admitted
 // now; the rebinding is refused and the C++ lane runs the program.
+// Migrated by design-finding note 4 (ruled 2026-12-19): the empty range is a run-time fact (a written `0..0` is BL3039).
+let n0 = Int64(floor(0.5))
 type C = Idx<3>
 let a: Array<Float64 like C> = [1.0, 2.0, 3.0]
 let mut out: Array<Float64 like C> = [0.0, 0.0, 0.0]
-let t1 = reduce(method_for(0..0) <@> lambda(k) -> {
+let t1 = reduce(method_for(0..n0) <@> lambda(k) -> {
     let x = a((0 : C))
     out = a
     x

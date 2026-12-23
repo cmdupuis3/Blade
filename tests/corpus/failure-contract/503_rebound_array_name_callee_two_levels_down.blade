@@ -1,0 +1,20 @@
+// TEST: Rebound Array Name Rebinding Two Callees Down
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer N1 (lane i2); LEAD.md L10 (corrected), L20; RULING R1 (a), (e).
+// A name that an assignment REBINDS is read where it is written: an earlier argument
+// naming it is the value from before a later argument's rebinding.
+// The rebinding sits two calls down (swapnn -> swapn -> swap3): r = 30100 (the C++ lane gave
+// 70100). The LLVM lane declines the program (a function rebinding a module array).
+// ----------------------------------------------------------------------------
+type One = Idx<1>
+function rd3(a: Array<Int64 like One>, k: Int64, s: Int64) -> Int64 = a(0) * 10000 + k * 100 + s
+let mut arr3: Array<Int64 like One> = [3]
+let mut other: Array<Int64 like One> = [0]
+function swap3(q: Int64) -> Int64 = { arr3 = [7]
+    q }
+function swapn(q: Int64) -> Int64 = swap3(q)
+function swapnn(q: Int64) -> Int64 = swapn(q)
+let r = rd3(arr3, swapnn(1), other(0))
+// EXPECT: arr3 = [7]
+// EXPECT: other = [0]
+// EXPECT: r = 30100

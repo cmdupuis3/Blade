@@ -1,0 +1,12 @@
+// TEST: private-memo 160 (LLVM emission): the hoisted fill in a nested fold (values)
+// Decision-6 round, lead ruling L30 item 5 (lane v, the LLVM lane's hoisted fill): c2_omp's shape at n = 13: w (may
+// fail by the planner's reading: it reads the deferred xs) is read in every cell of the inner fold, so its
+// fill is hoisted to the inner fold's head (one flag test per outer cell) and the inner reads are plain loads.
+// Values equal with BLADE_PRIVATE_MEMO=0; C++, LLVM and the interpreter agree.
+let static n = 13
+type I = Idx<n>
+let xs = 0.25 * Float64(0..n)
+let w = method_for(range<I>) <@> lambda(i) -> xs(i) * xs(i) + 1.0
+function par() -> Array<Float64 like I> = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> reduce(method_for(range<I>) <@> lambda(j) -> w(i) * w(j), (+))
+let s = reduce(par(), (+))
+// EXPECT: s = 2875.640625

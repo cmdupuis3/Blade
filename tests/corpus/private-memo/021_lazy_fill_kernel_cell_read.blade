@@ -1,0 +1,13 @@
+// TEST: private-memo 021 eager fill: a lambda kernel reads one cell of a total map per cell (an eager slot in both compiled lanes)
+// Decision-6 round, wave 3, group (iii) landing B (lane c): the private memo's C++ emission (m_scratch EMISSION.md).
+// The kernel's read of `g(2)` goes through a `__bfr` read helper; the helper's private force is served
+// by the slot (an eager slot, filled once at `g`'s binding: lead ruling L30), not rebuilt per cell (the cost check of lead ruling L18).
+// Lanes: C++ (memo built), LLVM and interpreter (private evaluation, same values).
+type I = Idx<8>
+let src = method_for(range<I>) <@> lambda(i) -> 0.5 * Float64(i) |> compute
+let g = method_for(src) <@> lambda(e) -> e * 2.0 + 1.0
+let ys = method_for(src) <@> lambda(x) -> x + g(2) |> compute
+let s = reduce(ys, (+))
+// EXPECT: src = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5]
+// EXPECT: ys = [3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5]
+// EXPECT: s = 38.0

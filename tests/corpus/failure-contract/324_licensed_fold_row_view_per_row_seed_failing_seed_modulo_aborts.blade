@@ -1,0 +1,18 @@
+// TEST: A licensed fold's failing seed (modulo) fails the same way in every form: row_view_per_row_seed (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6, lead ruling L3 as amended: the seed EXPRESSION of a fold is evaluated exactly
+// once, before the sweep, in every form and build, so a seed that fails is the same failure of
+// the same statement everywhere, and a reassociated form needs only its KERNEL proved total
+// (IRTotality.foldReassocAudit). The form here: seeded row folds under a `where omp` outer `+`: the outer level in Path B chunks, each row's
+// fold in the expression-position K-lane form; the PER-ROW seed of the inner fold fails (evaluated once
+// per row, before that row's sweep, in every form).
+// The seed `Float64(10 % d)` (d = 0) is the statement's only possible failure (single fault):
+// the C++ lane at any thread count, the reproducible build, the LLVM lane and the interpreter
+// all stop at it, before any cell is folded.
+// ----------------------------------------------------------------------------
+type Y = Idx<301>
+type X = Idx<299>
+let d: Int64 = 0
+let u: Array<Float64 like Y, X> = method_for(range<Y>, range<X>) <@> lambda(i, j) -> Float64(i) + Float64(j) |> compute
+let s = reduce(method_for(range<Y>) <@> lambda(i) -> reduce(u(i), (+), Float64(10 % d)), lambda(p, q) where omp -> p + q, 0.0)
+// ABORT: integer modulo by zero

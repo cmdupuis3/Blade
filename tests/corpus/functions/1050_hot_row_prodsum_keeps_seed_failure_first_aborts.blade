@@ -1,10 +1,10 @@
 // TEST: A Row Fold Of A Possibly Failing prodsum Keeps The Seed's Failure First (aborts)
-// Gap G265 (round 4 wave 10 lane d; Codex design review): the hot-row schedule ran each row's
-// prodsum(row, b) right behind the row's production, so its BL8011 (rows of 5 cells against b's 3)
-// overtook the fold's seed, which the two-pass form evaluates first and which fails (7 % 0). A row
-// kernel that may fail is scheduled behind the rows only when the producer, the outer fold kernel
-// and the seed are closed-total; here it is not, so the seed's BL8013 comes first, in every lane.
-// ABORT: BL8013
+// Gap G265 (round 4 wave 10 lane d; Codex design review): a row fold whose row kernel
+// prodsum(row, b) fails (BL8011, rows of 5 cells against b's 3) and whose seed fails too (7 % 0,
+// BL8013). A row kernel that may fail is scheduled behind the rows only when the producer, the outer
+// fold kernel and the seed are closed-total; here it is not. Both failures are in one statement, so
+// which is reported is unspecified (decision 6, 2026-12-08, R2): the test pins either code.
+// ABORT: BL8013 || BL8011
 type I = Idx<6>
 let x: Array<Int64 like I> = [1, 2, 3, 4, 5, 6]
 let ca = compound(x, mask(x, lambda(v) -> v > 1))

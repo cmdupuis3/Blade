@@ -1,0 +1,18 @@
+// TEST: Block Tuple Tail After Failing Let (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6, survey S2 entry "G77 / G60 (block hoist)" (probe a09); RULING.md
+// R1 (d). The 133 shape with a TUPLE tail: the read of g sits in a let
+// before the tail, and still runs only after `early`'s let, whose cast
+// fails first in every lane.
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 0]
+let g = method_for(x) <@> lambda(v) -> 10 / v
+let r = {
+    let early = x((x(0) + 5 : Row))
+    let b = g(0) + g(1)
+    (early, b)
+}
+// ABORT: BL8006
+// ABORT: index cast out of range
+// ABORT: .blade:11

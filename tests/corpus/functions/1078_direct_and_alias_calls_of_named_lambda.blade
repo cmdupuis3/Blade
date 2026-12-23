@@ -1,0 +1,15 @@
+// TEST: a direct call and an alias call of a named lambda, each its own instance
+// ============================================================================
+// Design-finding note 3 (formalism 4.3): `h` is the declaration it
+// abbreviates; `h(a)` and `saved(a)` are two calls of it at Float32. (Under
+// G275 the alias kept `h` one value whose direct call decided `v`.)
+// ============================================================================
+let h = lambda(v) -> v
+let saved = h
+let a: Float32 = 0.1
+let y = h(a)
+let z = saved(a)
+let w = y + z
+// EXPECT: y = 0.1
+// EXPECT: z = 0.1
+// EXPECT: w = 0.2

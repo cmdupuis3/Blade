@@ -1,0 +1,12 @@
+// TEST: top-level Float64 scalar choices: a zero left takes the right, a non-zero left skips a failing right
+// Lead wave 2 for lane w.
+// RULING.md R3: a lane may not report a failure no admissible evaluation reaches -- the right operand of a
+// scalar choice runs only when the left one is zero (formalism 10.4, the interpreter's reading).
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let k: Float64 = 0.0
+let j: Float64 = 2.5
+let r = k <|> j
+let q = j <|> Float64(1 / z(0))
+// EXPECT: r = 2.5
+// EXPECT: q = 2.5

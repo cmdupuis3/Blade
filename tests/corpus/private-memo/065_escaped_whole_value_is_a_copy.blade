@@ -1,0 +1,29 @@
+// TEST: A Whole Value Handed Out Of The Slot Is A Copy
+// ----------------------------------------------------------------------------
+// Private memo v1, the interpreter's witness (decision-6 wave 3, group (ii),
+// lane n; LEAD.md L13, L16, L18, L19, L24; m_scratch EMISSION.md section 6).
+// The memo changes no value, no print set and no failing statement: these
+// values are the same with BLADE_PRIVATE_MEMO=0.
+// A function body binds the map whole (`let mut w = g |> compute`, a writable
+// copy) and writes its copy; a later private cell read, and the second call,
+// still read the map, not the write: a whole value handed out of the slot is
+// a copy, never the slot.
+// Lanes today (claude/d6-w3 + claude/d6-n): the three lanes agree; the borrow
+// oracle's readings A and B agree.
+// ----------------------------------------------------------------------------
+type I = Idx<6>
+let r1: Array<Int64 like I> = [1, 2, 3, 4, 5, 6]
+let g = method_for(r1) <@> lambda(v) -> v * v
+function scratch() -> Int64 = {
+    let mut w = g |> compute
+    w(0) = 100
+    w(0) + g(1)
+}
+let a = scratch()
+function rd(i: Nat<I>) -> Int64 = g(i)
+let b = rd(0)
+let c = scratch()
+// EXPECT: r1 = [1, 2, 3, 4, 5, 6]
+// EXPECT: a = 104
+// EXPECT: b = 1
+// EXPECT: c = 104

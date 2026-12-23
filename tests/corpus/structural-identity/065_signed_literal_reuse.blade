@@ -1,0 +1,30 @@
+// TEST: Repeated Reads Of Signed Literals Match Inline And Alias Forms
+type I = Idx<3>
+let x: Array<Float64 like I> = [1.0,2.0,4.0]
+let y: Array<Float32 like I> = [1.0,2.0,4.0]
+let nested = method_for(x,-x) <@> lambda(a,b) where comm(a,b) -> {
+    let d: Float64 = -(-(-(-2.0)))
+    (a+b)*d/d
+} |> compute
+let inlined = method_for(x,-x) <@> lambda(a,b) where comm(a,b) -> (a+b)*(-(-(-(-2.0)))) / (-(-(-(-2.0)))) |> compute
+let chained = method_for(x,-x) <@> lambda(a,b) where comm(a,b) -> {
+    let d: Float64 = 2.0
+    let s = -d
+    let t = -s
+    let u = -t
+    let v = -u
+    (a+b)*v/v
+} |> compute
+let odd = method_for(y,-y) <@> lambda(a,b) where comm(a,b) -> {
+    let d: Float32 = -(-(-2.0))
+    let s = -d
+    (a+b)*s/d
+} |> compute
+let lower = odd(2,0)
+let diag = odd(1,1)
+// EXPECT: nested = [[-1.0, -3.0], [-2.0], []]
+// EXPECT: inlined = [[-1.0, -3.0], [-2.0], []]
+// EXPECT: chained = [[-1.0, -3.0], [-2.0], []]
+// EXPECT: odd = [[1.0, 3.0], [2.0], []]
+// EXPECT: lower = -3.0
+// EXPECT: diag = 0.0

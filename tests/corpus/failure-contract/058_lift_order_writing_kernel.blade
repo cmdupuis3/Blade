@@ -1,0 +1,21 @@
+// TEST: lift_order_writing_kernel
+// Survey entry S1-W2 (decision-6 round, lane i), RULING R1 (e): operands are evaluated left to right and a
+// serial write is ordered against every read of its storage. The lift binds an operand with no expression
+// rendering to a `let` AHEAD of the expression; an earlier operand that may write is now bound before it.
+// The LIFTED map writes (its kernel calls tick, which writes cnt): the earlier read cnt(0) is bound
+// before it. Before: r = 105 in every lane.
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+let a: Array<Int64 like One> = [5]
+function h3(k: Int64, q: Array<Int64 like One>) -> Int64 = k * 100 + q(0)
+function tick(v: Int64) -> Int64 = {
+    cnt(0) = cnt(0) + 1
+    v
+}
+let r = h3(cnt(0), method_for(a) <@> lambda(v) -> tick(v) |> compute)
+// EXPECT: cnt = [1]
+// EXPECT: r = 5

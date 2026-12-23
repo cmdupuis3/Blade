@@ -1,0 +1,18 @@
+// TEST: A Fold Whose Kernel Calls A Function-Valued Parameter Is Read Through What The Program Passes
+// ----------------------------------------------------------------------------
+// Decision-6 round, the reviewer's third pass on lane i2 (LEAD.md L10, L20; RULING R1 (a), (e)).
+// T2: a call through a function-valued parameter is read through the callback table, so a fold whose
+// kernel calls `f` is refused only when something passed for `f` may rebind the array (511, 512).
+// Here every value passed is pure: r = 4 + 5 + 6 = 15 after the rebinding statement, r2 = 4 * 5 * 6 =
+// 120 through a second level. The previous build refused both (BL6002, counting the call as a rebinding).
+// ----------------------------------------------------------------------------
+type I = Idx<3>
+let mut arr: Array<Int64 like I> = [1, 2, 3]
+function fold_with(f: (Int64, Int64) -> Int64) -> Int64 = reduce(arr, lambda(p, q) -> f(p, q))
+function fold_via(g: (Int64, Int64) -> Int64) -> Int64 = fold_with(g)
+arr = [4, 5, 6]
+let r = fold_with(lambda(p: Int64, q: Int64) -> p + q)
+let r2 = fold_via(lambda(p: Int64, q: Int64) -> p * q)
+// EXPECT: arr = [4, 5, 6]
+// EXPECT: r = 15
+// EXPECT: r2 = 120

@@ -1,0 +1,56 @@
+// TEST: A Body That Ends In An If Or Match Of Writes Performs The Taken Arm
+// The branch was `return`ed as a value from a void function (BL9002).
+type I = Idx<3>
+type Op =
+    | Set : Float64
+    | Clear
+function by_if(a: mut Array<Float64 like I>, i: Int64) = {
+    if i > 0 then { a(1) = 1.0 } else { a(0) = 1.0 }
+}
+function by_match(a: mut Array<Float64 like I>, i: Int64) = {
+    match i with
+    | 1 -> { a(1) = 1.0 }
+    | k if k > 1 -> { a(2) = Float64(k) }
+    | _ -> { a(0) = 1.0 }
+}
+function nested(a: mut Array<Float64 like I>, i: Int64) = {
+    if i > 0 then {
+        match i with
+        | 1 -> { a(1) = 1.0 }
+        | _ -> { a(2) = 1.0 }
+    } else { a(0) = 1.0 }
+}
+function variant(a: mut Array<Float64 like I>, o: Op) = {
+    match o with
+    | Set(v) -> { a(1) = v }
+    | Clear -> { a(0) = 0.0 }
+}
+function countdown(a: mut Array<Float64 like I>, i: Int64) = {
+    if i > 0 then {
+        a((i : I)) = 1.0
+        countdown(a, i - 1)
+    } else { a(0) = 5.0 }
+}
+let x: Array<Float64 like I> = [7.0, 8.0, 9.0]
+let mut m1 = x |> compute
+by_if(m1, 1)
+let r1 = m1 |> compute
+let mut m2 = x |> compute
+by_match(m2, 2)
+by_match(m2, 0)
+let r2 = m2 |> compute
+let mut m3 = x |> compute
+nested(m3, 2)
+let r3 = m3 |> compute
+let mut m4 = x |> compute
+variant(m4, Set(4.0))
+variant(m4, Clear)
+let r4 = m4 |> compute
+let mut m5 = x |> compute
+countdown(m5, 2)
+let r5 = m5 |> compute
+// EXPECT: r1 = [7.0, 1.0, 9.0]
+// EXPECT: r2 = [1.0, 8.0, 2.0]
+// EXPECT: r3 = [7.0, 8.0, 1.0]
+// EXPECT: r4 = [0.0, 4.0, 9.0]
+// EXPECT: r5 = [5.0, 1.0, 1.0]

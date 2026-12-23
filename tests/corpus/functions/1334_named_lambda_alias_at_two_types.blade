@@ -1,0 +1,17 @@
+// TEST: an alias of a named lambda is generic, as an alias of a function is
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): `let h = lambda` is
+// `function h`, so `s1 = h` is `(T) -> T` and each call is its own instance.
+// The function spelling beside it, for comparison. (Before: BL3020 at s1(2).)
+let h = lambda(v) -> v
+let s1 = h
+let r1 = s1(1.5)
+let r2 = s1(2)
+function hf(v) = v
+let s2 = hf
+let q1 = s2(1.5)
+let q2 = s2(2)
+// EXPECT: r1 = 1.5
+// EXPECT: r2 = 2
+// EXPECT: q1 = 1.5
+// EXPECT: q2 = 2

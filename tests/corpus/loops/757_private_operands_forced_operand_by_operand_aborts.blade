@@ -1,11 +1,12 @@
 // TEST: A Fold Forces Its Private Operands One By One, Inputs Then Cells (aborts)
 // Gap G207 (iii) (round 4 wave 8 lane d; Codex design review probe B): the
-// first private operand `e` (integer division by zero at cell 7) is
-// evaluated completely before the second operand `g`, whose capture `h`
-// fails with an integer modulo by zero. (The LLVM lane hoists that capture
-// force to the statement start, ahead of the in-place private `e`: a
-// recorded refusal there, the C++ lane takes it.)
-// ABORT: integer division by zero
+// first private operand `e` (integer division by zero at cell 7) and the
+// second operand `g`, whose capture `h` takes a modulo by zero, both fail,
+// BL8013 each, in one statement. Which is reported is unspecified (decision
+// 6, 2026-12-08, R2): the test pins the code and that it is one of the two,
+// in every lane (the C++ lane reports e's division, the LLVM lane h's modulo).
+// ABORT: BL8013
+// ABORT: integer division by zero || integer modulo by zero
 type I = Idx<10>
 let d: Array<Int64 like I> = [1, 2, 3, 4, 5, 6, 7, 0, 9, 10]
 let e = method_for(d) <@> lambda(a) -> 100 / a

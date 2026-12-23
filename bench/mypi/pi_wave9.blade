@@ -1,0 +1,92 @@
+// Pi by the Rabinowitz-Wagon spigot, nine digits a pass, as a wavefront.
+//
+// After github.com/robert-e-roy/myPi (c-mt/pi.c). The spigot holds pi in a
+// mixed radix: position i (1 is the leftmost) is worth i/(2i-1) of its left
+// neighbour, and every position starts at 2. One PASS multiplies the number by
+// `base` and renormalizes it from the right:
+//
+//     x = base * a(i) + carry * i      a(i) = x mod (2i-1)      carry = x div (2i-1)
+//
+// and what leaves position 1 is the next group of nine decimal digits.
+//
+// A pass is a carry chain, so it cannot be split. But the cell (pass p,
+// position i) needs only its own position in pass p-1 (the remainder left
+// there) and its right neighbour in pass p (the carry), so all the cells with
+// the same p + (len - i) are independent of one another. That anti-diagonal is
+// the wavefront the C version walks with threads. Here it is one elementwise
+// row, and the whole computation is a recurrence over the rows: `wave` below
+// is a recursive array whose row t holds, for every pass, the x of the
+// position that pass has reached at time t.
+//
+// The arithmetic is Float64 on integer values below 2^53, so every product,
+// sum and floored quotient is exact (x < 5 * base * len = 1.7e15).
+//
+// Not here: the C version's shrinking array (a pass skipping positions that
+// can no longer reach the digits still to come) and its checkpoint file.
+
+let static n = 100000                               // decimal digits wanted
+let static spare = 20                               // extra digits, computed and dropped
+let static passes = 1 + (n - 1 + spare + 8) / 9     // the "3", then nine digits a pass
+let static len = (n + spare) * 10 / 3 + 1           // mixed-radix positions
+let static steps = passes + len                     // anti-diagonals
+
+type Pass = Idx<passes>
+type Step = Idx<steps>
+
+let base: Float64 = 1000000000.0
+let rightmost: Float64 = Float64(len)
+let pass_no: Array<Float64 like Pass> = Float64(0..passes)
+
+/// One anti-diagonal from the one before it. At time t pass p stands on
+/// position i = len - (t - p). Position 1 keeps no multiple of `base`: the
+/// carry that reaches it is passed on whole (divisor 2*1 - 1) and is split
+/// into a digit group and a remainder afterwards, so no cell ever exceeds
+/// 2^53. A pass that has left position 1 (i < 1) only carries that value along.
+function advance(prev: Array<Float64 like Pass>, t: Float64) -> Array<Float64 like Pass> = {
+    // the carry out of each pass's previous cell, one position to the right
+    let carry = method_for(zip(prev, pass_no)) <@> lambda(x, p) -> {
+        let i = rightmost - (t - 1.0 - p)
+        let place = if i > 1.0 then i else 1.0
+        floor(x / (2.0 * place - 1.0))
+    } |> compute
+    // x = base * (the remainder the pass above left here) + (the carry from the right) * i;
+    // above pass 0 is the untouched array, 2 everywhere
+    method_for(zip(range<Pass>, carry, pass_no)) <@> lambda(p, c, pn) -> {
+        let i = rightmost - (t - pn)
+        let place = if i > 1.0 then i else 1.0
+        let radix = if i > 1.0 then base else 0.0
+        let x_above = if p > 0 then prev(p - 1) else 2.0
+        let c_above = if p > 0 then carry(p - 1) else 0.0
+        radix * (x_above - c_above * (2.0 * place - 1.0)) + c * place
+    } |> compute
+}
+
+/// What reached position 1 in each pass: the last row, where every pass has
+/// left position 1. (Only that row is read, so the recurrence is stored as a
+/// two-row ring and not as its 344,516-row history.)
+function head_carries() -> Array<Float64 like Pass> = {
+    let rec wave: Array<Float64 like Step, Pass> =
+        match wave with
+        | zero -> zero
+        | prefix :: t -> prefix :: advance(prefix(t - 1), Float64(t))
+    wave((steps - 1 : Step))
+}
+
+let head = Int64(floor(head_carries()))
+
+// Position 1 is an ordinary base-`base` digit: it keeps head mod base, and
+// hands on the rest plus what it kept from the pass before (2 at the start).
+let raw = method_for(range<Pass>) <@> lambda(p) ->
+    (if p > 0 then head(p - 1) % 1000000000 else 2) + head(p) / 1000000000 |> compute
+
+// A raw group can be `base` itself, a carry into the group before it. Carries
+// run right to left, so settle them from the last group.
+let last: Int64 = Int64(passes) - 1
+let rec settled: Array<Int64 like Pass> =
+    match settled with
+    | zero -> zero
+    | prefix :: j -> prefix :: raw((last - j : Pass)) + prefix(j - 1) / 1000000000
+
+/// The digits of pi: "3", then nine digits a group (the last `spare` digits
+/// are not reliable and are dropped by the reader).
+let groups = method_for(range<Pass>) <@> lambda(p) -> settled((last - p : Pass)) % 1000000000 |> compute

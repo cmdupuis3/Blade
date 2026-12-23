@@ -24,7 +24,8 @@ them as assets: edit deliberately, never regenerate mechanically.
   TUPLE or STRUCT binding prints spelled like its literal, and its pin is
   compared as exact text: `// EXPECT: t = (1, 2.0, true)`,
   `// EXPECT: p = P { a = 1.0, b = 2 }`, and an array of structs prints each
-  element the same way, `// EXPECT: ps = [P { a = 1.0 }, P { a = 2.0 }]` (a two-number tuple reads as a
+  element the same way, `// EXPECT: ps = [P { a = 1.0 }, P { a = 2.0 }]`, as does an array of tuples,
+  `// EXPECT: ts = [(1, true), (2, false)]`, a rank-2 one row by row (a two-number tuple reads as a
   complex pair, which checks the same values and spellings).
 - **Numbers are spelled as their type prints** (docs/formalism.md 3.9): a
   float with a decimal point or exponent (`2.0`, `[1.0, 0.5]`, `(1.0, -2.0)`,
@@ -52,12 +53,32 @@ not parse FAILS the test — a dropped assertion is worse than no assertion.
 | --- | --- |
 | `// EXPECT: <var> = <value>` | the program printed this value |
 | `// ABORT: <substring>` | an `(aborts)` probe's output contains this |
+| `// ABORT: <a> \|\| <b>` | an `(aborts)` probe's output contains `<a>` or `<b>` (one pin, alternatives) |
 | `// REJECT-AT: lower \| codegen` | the stage a `(rejects)` probe must be refused at |
 | `// ERROR: BLxxxx [@ l:c[-l:c]]` | a `(rejects)` probe is refused with this diagnostic |
 | `// ERROR-CONTAINS: <substring>` | the refusal message contains this |
 | `// WARN: BLxxxx` | the compiler emits this warning CODE |
 | `// WARN-CODEGEN: <substring>` | codegen emits a warning containing this |
 | `// NOPINS: <reason>` | this VALUE test deliberately pins nothing (required then) |
+
+`// ABORT:` pins are a conjunction: every one must hold. The alternation exists
+because of the failure contract (formalism 2.4): when a statement fails, WHICH
+of its admissible failures is reported -- code, message, location, frames -- is
+unspecified (two
+operands of one operator, the arguments of a call, the members of a tuple, a
+deferred map's body against the rest of the statement, two cells of one
+traversal, two legs of a join). What stays contract is THAT the statement fails,
+that no later statement runs, that a failure from an untaken arm or a
+short-circuited operand never fires, and the order of two STATEMENTS. So a test
+whose failing statement can fail in two ways either makes the statement
+single-fault, pins every code it may report (`// ABORT: BL8006 || BL8013`) and
+drops the pins only one outcome prints (a message, a `.blade:N` location, an
+`at <fn>` frame), or pins only what every outcome prints. A pin that tells two
+failures of ONE statement apart is not a contract. The differentials judge an
+alternation test by its pins: `test interp` checks each side against the pins,
+and `test llvm` / `test opt-diff` / `opt-diff-licensed` check that both sides
+fail, each satisfies the pins, and the output before the error agrees, instead
+of comparing the two error blocks.
 
 Three pin-hygiene rules make a test fail rather than assert less than it says:
 
@@ -126,6 +147,25 @@ The wholly-negative directories -- `diagnostics/`, `display-errors/`,
 list every lane reads. `struct-aborts/`
 runs unwrapped — its tests expect compile success followed by a nonzero
 runtime exit, pinned by `// ABORT:`.
+
+Two directories hold the failure contract and its optimizer:
+
+- `failure-contract/` -- what a lane may and may not do when a statement can
+  fail (formalism 2.4, 10.2). A witness there pins what is contract: the value a
+  completing program prints in every lane, the PRINT SET (a map only callables
+  read does not print), that a failing statement fails and no later statement
+  runs, a refusal (BL6002) where no lane can keep the contract, or a failure
+  that must not fire (an untaken arm, a kernel over zero cells). Lambda and
+  named-function TWINS of one shape give the same values, print set and failing
+  statement. A witness never pins which of two failures of one statement is
+  reported: it is single-fault, or its `// ABORT:` pin is an alternation.
+- `private-memo/` -- the private memo (`BLADE_PRIVATE_MEMO`): a witness is a
+  value test whose values are the same with the memo on and off (`blade test
+  opt-diff private-memo` compares the two), an `(aborts)` test whose failing
+  fill fails at the first executed use, or a `(rejects)` twin (BL4005) where a
+  write would reach a memoized map's inputs while the map is still used.
+  The plan decisions themselves (applied, declined, fill mode) are pinned by
+  the `private-memo-plan` harness block, not by the corpus files.
 
 To add a test: create `<category>/NNN_<slug>.blade` with the next free number.
 No recompilation is needed — the suite reads these files at run time. When run

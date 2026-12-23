@@ -1,0 +1,49 @@
+// TEST: ML ops over Float32 operands compute at Float32
+// An ML op works at the width of its operands (the owner's decision D4,
+// G484): Float32 weights and features select a Float32 routine -- its
+// buffers, its result and its coefficient tables (computed once in the
+// compiler at Float64, rounded on emission) are Float32. ml-ops/001 and 012
+// at Float32: the same values to Float32's digits. A module-level op result
+// (`cs`) is a shape witness for the op that reads it.
+import ml as ml
+let static s2 = [(0, 0, 2)]
+let static tiny = [(0, 0, 1)]
+let static tinycfg = (tiny, tiny, tiny)
+let static three: Int64 = 3
+let w: Array<Float32 like Idx<4>> = [2.0, 1.0, 0.0, 3.0]
+let x: Array<Float32 like Idx<2>> = [5.0, 7.0]
+let lout = ml.linear(s2, s2, w, x)
+let g: Array<Float32 like Idx<2>> = [0.0, 2.0]
+let gout = ml.gated(s2, g)
+let a1: Array<Float32 like Idx<1>> = [2.0]
+let b1: Array<Float32 like Idx<1>> = [3.0]
+let c1: Array<Float32 like Idx<1>> = [0.5]
+let tout = ml.tensor_product(tinycfg, a1, b1, c1)
+let xs: Array<Float32 like Idx<6>> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+let lrows = ml.linear_rows(s2, s2, three, w, xs)
+let g_fix: Array<Float32 like Idx<9>> = [0.6, -1.1, 0.4, 0.9, 0.3, -0.7, -0.2, 0.8, 1.2]
+let s_fix: Array<Float32 like Idx<6>> = [1.0, 0.5, -0.3, 2.0, 0.7, -1.0]
+let cg = ml.tensor_to_irreps(g_fix)
+// One cell of cg sits on the edge of its last printed digit, where the fast
+// build's contraction and the serial chain print differently: an error bound.
+let cg_ref: Array<Float32 like Idx<9>> = [1.2124356, 0.42426407, 1.4142136, 1.0606602, -0.14142136, 0.070710678, 0.61237244, 0.14142136, 0.21213203]
+let cg_ok = reduce(abs(cg - cg_ref), (+)) < 0.000002
+let cs = ml.sym_to_irreps(s_fix)
+let back = ml.irreps_to_sym(cs)
+// EXPECT: three = 3
+// EXPECT: w = [2.0, 1.0, 0.0, 3.0]
+// EXPECT: x = [5.0, 7.0]
+// EXPECT: lout = [17.0, 21.0]
+// EXPECT: g = [0.0, 2.0]
+// EXPECT: gout = [0.0, 1.76159]
+// EXPECT: a1 = [2.0]
+// EXPECT: b1 = [3.0]
+// EXPECT: c1 = [0.5]
+// EXPECT: tout = [3.0]
+// EXPECT: xs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+// EXPECT: lrows = [4.0, 6.0, 10.0, 12.0, 16.0, 18.0]
+// EXPECT: g_fix = [0.6, -1.1, 0.4, 0.9, 0.3, -0.7, -0.2, 0.8, 1.2]
+// EXPECT: s_fix = [1.0, 0.5, -0.3, 2.0, 0.7, -1.0]
+// EXPECT: cg_ok = true
+// EXPECT: cs = [1.1547, 0.707107, 0.989949, -2.04124, -0.424264, -0.707107]
+// EXPECT: back = [1.0, 0.5, -0.3, 2.0, 0.7, -1.0]

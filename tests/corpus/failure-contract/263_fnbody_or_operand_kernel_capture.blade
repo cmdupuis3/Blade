@@ -1,0 +1,23 @@
+// TEST: Function Body Or Operand Kernel Capture
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: S2 thread 2, G278 (4) in a short-circuited
+// operand; lead ruling L11; RULING R3.
+// The right operand of `||` folds with a kernel that captures the deferred
+// map `g`; with c true the interpreter never evaluates it. The compiled lanes
+// forced `g` at the statement. Refused, as 260.
+// SINCE DECISION-6 WAVE 3 (rule (c), "a lambda body is a function body",
+// lane f step (i)-2): the kernel lambda in the branch is itself a callable
+// body -- its read of the map is a private read helper and it keeps no
+// capture of the map -- so nothing is forced outside the branch and the
+// program runs, the same in every lane. Was a (rejects) test; renamed and
+// re-pinned as its value test (lead ruling L8).
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 1 / v
+let v: Array<Int64 like Idx<2>> = [1, 2]
+function f(c: Bool) -> Bool = c || reduce(v, lambda(p, q) -> p + q + g(0), 0) > 0
+let r = f(true)
+// EXPECT: z = [0]
+// EXPECT: v = [1, 2]
+// EXPECT: r = true

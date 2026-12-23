@@ -1,0 +1,18 @@
+// TEST: lift_order_root_mixed_call
+// Survey entry S1-W2 (decision-6 round, lane i), RULING R1 (e): operands are evaluated left to right and a
+// serial write is ordered against every read of its storage. The lift binds an operand with no expression
+// rendering to a `let` AHEAD of the expression; an earlier operand that may write is now bound before it.
+// The mixed call as the statement's whole value (probe w53). Before: r = 160 in every lane.
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+let a: Array<Int64 like One> = [5]
+let good = method_for(a) <@> lambda(v) -> v + 1
+function h(k: Int64, p: Array<Int64 like One>, q: Array<Int64 like One>) -> Int64 = k * 100 + p(0) * 10 + q(0)
+let r = h(bump(cnt), good, method_for(cnt) <@> lambda(v) -> v * 2 |> compute)
+// EXPECT: cnt = [1]
+// EXPECT: good = [6]
+// EXPECT: r = 162

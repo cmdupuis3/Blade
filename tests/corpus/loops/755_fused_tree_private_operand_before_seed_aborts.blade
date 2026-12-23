@@ -1,10 +1,10 @@
 // TEST: A Fused-Tree Fold Forces Its Private Operand Before The Seed (aborts)
 // Gap G207 (iii) (round 4 wave 8 lane d): `p` reads the deferred `g`, which
-// the fold materializes privately before it initializes the seed `7 % z` --
-// the C++ prelude and the interpreter report g (integer division by zero).
-// The LLVM lane used to seed first (integer modulo by zero) and read g fused
-// per cell; it now materializes g into a private pool first.
-// ABORT: integer division by zero
+// the fold materializes privately (the LLVM lane too, into a private pool);
+// `g` divides by zero and the seed `7 % z` takes a modulo by zero, BL8013
+// each, in one statement. Which is reported is unspecified (decision 6,
+// 2026-12-08, R2): the test pins the code, in every lane.
+// ABORT: BL8013
 type I = Idx<3>
 let d: Array<Int64 like I> = [1, 0, 2]
 let z: Int64 = 0

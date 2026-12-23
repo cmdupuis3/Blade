@@ -1,0 +1,26 @@
+// TEST: Function Body Of A Kernel With An Untaken Arm Read
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: S2 thread 2, G278 (5), the KERNEL controls (S2's
+// c12, c16); lead ruling L11.
+// A function used as a map kernel at module level runs its body inline in
+// the interpreter (module depth), so the rewrite and the placement leave it
+// alone; the lanes agree on it today and nothing is refused. k reads
+// `forcing` only in an arm its cells never take.
+// ----------------------------------------------------------------------------
+type I = Idx<1>
+let mut backing: Array<Int64 like I> = [0]
+let forcing = method_for(backing) <@> lambda(e) -> 10 / e
+function k(v: Int64) -> Int64 = if v > 0 then forcing(0) else v
+function k2(v: Int64) -> Int64 = {
+    let q = if v > 0 then forcing(0) else v
+    q + 1
+}
+let zs: Array<Int64 like Idx<2>> = [0, -1]
+let o = method_for(zs) <@> k |> compute
+let o2 = method_for(zs) <@> k2 |> compute
+let t = k(-3)
+// EXPECT: backing = [0]
+// EXPECT: zs = [0, -1]
+// EXPECT: o = [0, -1]
+// EXPECT: o2 = [1, 0]
+// EXPECT: t = -3

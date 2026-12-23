@@ -1,42 +1,21 @@
 // TEST: Idx Card Empty
 // ============================================================================
-// A DERIVED-EMPTY SOLUTION SET COUNTS, AND COUNTING IT IS NOT AN ERROR.
+// A FILTER THAT KEEPS SOME CELLS COUNTS THEM; ONE THAT KEEPS NONE IS REFUSED.
 //
-// This is the C1 boundary case and the one most likely to be got wrong by
-// treating "no solutions" as a failure. It is not: Schur-zero-style emptiness
-// is legitimate mathematics — an unsatisfiable selection rule is a real answer
-// about a real coupling, not a malformed program. So `idx_card` returns 0 and
-// the fold SUCCEEDS.
+// This file once held the C1 boundary case: `Impossible` below, a + b == s
+// with the sum forced simultaneously even and odd, counted 0 by `idx_card` and
+// passed warning-free. G537 (owner ruling 2026-12-20) made a static struct
+// whose constraints admit no cell of its box an ERROR at its declaration,
+// BL3040 -- the constraints disagree with their author, as a written `Idx<0>`
+// does (BL3039). That struct is now index-types/758, refused. The counting
+// layer itself still folds it to 0 (Test_StructIdxSpec), but no program
+// reaches it.
 //
-// SCOPE NOTE, deliberate: C1 emits NO WARNING here. The emptiness warning the
-// plan describes — derived-zero is not silent, because a user who believed
-// their constraints satisfiable has written a `range<R>` no-op loop — belongs
-// to C2, where the type and its iteration land. C1 is the counting half only,
-// so this file must pass warning-free. If a warning ever starts firing at C1
-// this test is the thing that says so, and the fix is to move it to C2 rather
-// than to relax the test.
-//
-// The asymmetry with `Idx<0>` is intended and worth restating: a literal zero
-// extent is a deliberate act, whereas a DERIVED zero means the constraints
-// disagreed with their author.
-//
-// The family: a + b == s with the sum forced simultaneously even and odd —
-// two selection rules that cannot both hold. Fields are non-negative so the
-// parity arithmetic is unambiguous (`%` on negatives is a distraction here,
-// not a subject). Control below shares the box and the first conjunct, so a
-// card of 0 for `Impossible` and 16 for `Possible` isolates the emptiness to
-// the contradiction rather than to an accidentally degenerate box.
+// What stays: the count on the same box with the contradiction removed, and
+// with a partial filter. Fields are non-negative so the parity arithmetic is
+// unambiguous (`%` on negatives is a distraction here, not a subject).
 // ============================================================================
-static struct Impossible {
-    a: Int32<min=0, max=3>,
-    b: Int32<min=0, max=3>,
-    s: Int32<min=0, max=6>
-} where a + b == s, s % 2 == 0, (a + b) % 2 == 1
 
-let static EMPTY = idx_card(Impossible)
-// EXPECT: EMPTY = 0
-
-// The control: same box, same determining conjunct, contradiction removed.
 // Every one of the 4*4 = 16 (a, b) pairs determines s, and every attainable
 // sum 0..6 is inside s's range, so the count saturates at the dense pair
 // count exactly as index-types/146's lo = 2 case does.

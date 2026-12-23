@@ -1,0 +1,13 @@
+// TEST: Hoisted Invariant Reads A Parameter Only In A Range Extent
+// The kernel's invariant `Float64(reduce(0..n, (+)))` reads the function
+// parameter `n` only through its range's EXTENT, a channel the generic walkers
+// do not visit. The kernel-invariant hoist (BLADE_HOIST, `blade plan`
+// invariant-hoist) admits such a value (closedOver reads type extents, G209)
+// and moves it into a nullary helper; the helper's capture list was collected
+// by a walk that skipped type extents, so `n` was not forwarded and the C++
+// named it undeclared (BL9002; round K, lane k10b). sum(0..3) = 0 + 1 + 2 = 3,
+// so each cell is x + 3.0.
+function f(xs: Float64^1, n: Int64) -> Float64^1 =
+    method_for(xs) <@> lambda(x) -> x + Float64(reduce(0..n, (+))) |> compute
+let r = f([1.0, 2.0], 3)
+// EXPECT: r = [4.0, 5.0]

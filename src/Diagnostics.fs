@@ -7,7 +7,7 @@
 //   BL0xxx lexer          BL1xxx parser         BL2xxx name resolution
 //   BL3xxx types          BL4xxx constraints/static
 //   BL5xxx elaborators (50 ml, 51 ppl, 52 math, 53 rand, 54 spectra, 55 grad)
-//   BL6xxx IR validation  BL7xxx backend limits
+//   BL6xxx IR validation  BL7xxx backend and implementation limits
 //   BL8xxx runtime (stamped into generated C++)
 //   BL9xxx internal compiler errors
 module Blade.Diagnostics
@@ -34,6 +34,15 @@ type Phase =
     | PhRuntime
     | PhInternal
 
+/// One part of what a diagnostic is about, as DATA: its role (a short fixed
+/// word the producer documents, e.g. the borrow refusal's "borrower", "write",
+/// "use"), the subject as the message spells it, and where it is (noSpan when
+/// it has no place). The renderers never print it -- the message already says
+/// it in the program's terms -- so a producer that adds parts changes no output;
+/// a front end that knows more about where a span lies than the program does
+/// (a REPL session's cells, ReplSession) reads it to say so in its own terms.
+type Related = { Role: string; Subject: string; Span: Span }
+
 type Diagnostic = {
     Code: string                          // "BL3001"
     Severity: Severity
@@ -42,11 +51,54 @@ type Diagnostic = {
     Message: string                       // one-line primary message
     Notes: (Span option * string) list    // secondary labels / "help:" lines
     Context: string list                  // innermost-first (CompileError.Context convention)
+    Related: Related list                 // data only, never rendered (see Related)
 }
 
 /// Carrier for phases that signal failure by exception rather than Result
 /// (codegen feature limits, internal invariants). Caught at the CLI boundary.
+///
+/// THE ONE CARRIER of all three kinds of failure (`FailureKind` below, read by
+/// `Codes.kindOf`): a user diagnostic, an internal failure (raised through
+/// `Failure.internalError`) and an environment failure (`Failure.environment`)
+/// all travel as this exception, so every driver arm that renders it renders
+/// each kind. `Message` is the diagnostic's own message: a catch-all that formats
+/// `ex.Message` reads the text the raise site wrote.
 exception BladeDiagnosticException of Diagnostic
+    with override this.Message = this.Data0.Message
+
+/// The three kinds of failure (K17). A USER diagnostic is about the program;
+/// an INTERNAL failure says the compiler contradicted itself (never the
+/// program's fault, reported as a bug to report); an ENVIRONMENT failure is
+/// about something outside the compiler's control that the program names (a
+/// store, a file, a native library, a setting). `Codes.kindOf` is the one reader.
+type FailureKind =
+    | UserFailure
+    | InternalFailure
+    | EnvironmentFailure
+
+/// What an internal failure is about: the component that found the
+/// contradiction (`"zarr provider"`, `"ml point groups"`), a short stable
+/// message, the offending value when one helps (`what`, and its rendering by the
+/// project's own printers -- never `%A`), and a span when the site knows one.
+type InternalFailureRecord =
+    { Component: string
+      Message: string
+      Subject: (string * string) option
+      Span: Span }
+
+/// The thing outside the compiler an environment failure is about.
+type EnvironmentResource =
+    | ResourceStore of provider: string * path: string
+    | ResourceFile of path: string
+    | ResourceLibrary of name: string
+    | ResourceSetting of name: string
+
+/// An environment failure: the resource, the message as the raise site writes
+/// it (it names the condition, and usually the path), and a span when known.
+type EnvironmentFailureRecord =
+    { Resource: EnvironmentResource
+      Message: string
+      Span: Span }
 
 // SourceMap: original source retained to error-report time for snippets.
 
@@ -81,7 +133,7 @@ module SourceMap =
 
 let mkDiagnostic code severity phase span message : Diagnostic =
     { Code = code; Severity = severity; Phase = phase; Span = span
-      Message = message; Notes = []; Context = [] }
+      Message = message; Notes = []; Context = []; Related = [] }
 
 let mkError code phase span message : Diagnostic =
     mkDiagnostic code SevError phase span message
@@ -146,8 +198,8 @@ let buildOutputNote (span: Span) : string option =
 // its own). Per async flow, like Effects.Decisions.
 
 module EmitterWarnings =
-    let private cell = System.Threading.AsyncLocal<(string * Diagnostic) list>()
-    let private get () = match box cell.Value with null -> [] | _ -> cell.Value
+    let private cell = System.Threading.AsyncLocal<(string * Diagnostic) list | null>()
+    let private get () = match cell.Value with null -> [] | v -> v
     /// Start a fresh channel (each lane's whole-program entry).
     let reset () = cell.Value <- []
     /// Raise `d` once for `key`.
@@ -251,6 +303,16 @@ module Codes =
             // modules both declare (and the importing module does not); the
             // message lists the qualified spellings (`A.Red`, `B.Red`).
             "BL2010", "ambiguous imported name"
+            // BL2011: an ENVIRONMENT failure after the load site (K17): a store
+            // the load site resolved (BL2008's family: the store, the file, the
+            // library the program names) cannot be READ when the compiler needs
+            // its data -- a chunk file missing or of the wrong length, a corrupt
+            // manifest, a native library call failing on the file, a malformed
+            // file. Raised through Failure.environment, which names the resource
+            // in a note. Not the program's fault and not the compiler's: the
+            // store on disk is the problem. At the load site itself the same
+            // failure is still BL2008.
+            "BL2011", "a store or file the program names cannot be read"
             // BL3xxx: types
             "BL3001", "type mismatch"
             "BL3002", "arity mismatch"
@@ -364,6 +426,15 @@ module Codes =
             "BL3032", "wildcard not valid here"
             "BL3033", "construct not yet supported"
             "BL3034", "where clause not applicable here"
+            "BL3035", "array read with tuple brackets"
+            "BL3036", "tuple or pack read with array parentheses"
+            // BL3039: design-finding note 4 (ruled 2026-12-19) -- a dimension
+            // with no content written in the source is refused; one empty at
+            // run time stays legal.
+            "BL3039", "dimension with no content"
+            // BL3040: G537, the owner's ruling of 2026-12-20 -- the
+            // constraints of a static struct admit no cell of its box.
+            "BL3040", "constraints admit no cell"
             "BL3999", "type error"
             // BL4xxx: constraints / static
             "BL4001", "constraint violation"
@@ -447,6 +518,18 @@ module Codes =
             // a sequence that ends before the walk closes (child slots nothing
             // fills). The message names which.
             "BL4021", "invalid tree shape"
+            // BL4022: a `<$>` stage over an UNCOMPUTED guard or choice whose two
+            // readings can differ (gap G335, formalism 10.4; src/StageZero.fs):
+            // over a guard the stage must map the exact zero to the exact zero
+            // (a compile-time evaluation), over a choice it must be one of the
+            // stages that cannot change which cells are zero (a closed list);
+            // a nest takes both. Spanned at the stage application.
+            "BL4022", "stage would change a zero of an uncomputed guard or choice"
+            // BL4023: a `comm` / `anticomm` claim left UNEVALUATED -- deduction
+            // does not prove it and the counterexample evaluator stops at a
+            // construct it does not run. A WARNING: the claim is taken on trust
+            // (the owner's ruling of 2026-12-16; TypeCheckIde.ClaimVerdicts.warns).
+            "BL4023", "symmetry claim outside what the checker reads"
             // BL5xxx: elaborators
             "BL5000", "ml elaboration error"
             "BL5100", "ppl elaboration error"
@@ -495,6 +578,14 @@ module Codes =
             // incomplete. One per retained inline per lane; the default build
             // declines the inline and never emits it.
             "BL7005", "experimental kept inline with an incomplete lifetime audit"
+            // An IMPLEMENTATION limit of the compiler, not a backend one: the
+            // program nests so deeply (an expression, a chain, a list the
+            // compiler walks by recursion) that walking it would overflow the
+            // compiler's own stack. Raised by StackGuard.check at the head of
+            // the guarded recursions (grep TAILCALLS-OFF), in every phase, at
+            // the innermost span the site knows; the process would otherwise
+            // die with 0xC00000FD. The program is fine; its shape is not.
+            "BL7006", "nesting too deep for the compiler"
             // BL8xxx: runtime (generated C++)
             "BL8001", "constraint violation"
             "BL8002", "non-exhaustive match"
@@ -577,6 +668,17 @@ module Codes =
             // `alias.read_present` / `alias.present`.
             "BL8015", "provider read holds missing values"
             "BL8016", "private intermediate resource or protocol failure"
+            // The PROGRAM's own recursion ran out of stack (an unbounded or a
+            // very deep recursion of the user's functions). The interpreter
+            // raises it as a panic before its .NET stack runs out
+            // (Interp/Core.fs evalCall, through StackGuard.sufficient, and its
+            // call-depth budget); a compiled program dies with the OS status
+            // 0xC00000FD; on Windows it first writes its own BL8017 line naming
+            // the function its shadow stack recorded (a vectored handler set up
+            // at start, nothing per call: blade_runtime.hpp, blade_llvm_shim.c),
+            // and `blade run` reports the exit under this code
+            // (Build.describeCrashExitAfter).
+            "BL8017", "stack overflow"
             // BL9xxx: internal compiler errors
             "BL9001", "internal compiler error"
             "BL9002", "internal codegen invariant violated"
@@ -597,7 +699,7 @@ module Codes =
     let phaseOfCode (code: string) : Phase =
         if code.Length < 3 then PhInternal
         else
-            match code.[2] with
+            match code[2] with
             | '0' -> PhLex
             | '1' -> PhParse
             | '2' -> PhResolve
@@ -652,6 +754,47 @@ module Codes =
     let backendRefusal (span: Span) (message: string) : Diagnostic =
         mkError "BL7004" PhBackend span message
 
+    /// The codes whose diagnostics are ENVIRONMENT failures: the native
+    /// library (BL2007), the store at its load site (BL2008), a store or file
+    /// read after it (BL2011).
+    let private environmentCodes = set [ "BL2007"; "BL2008"; "BL2011" ]
+
+    /// THE ONE READER of a diagnostic's kind (K17): internal when its code is in
+    /// the internal band (BL9xxx, phase PhInternal), environment when it is one
+    /// of `environmentCodes`, user otherwise. Every consumer that needs the kind
+    /// asks here; nobody tests a code prefix by hand.
+    let kindOf (d: Diagnostic) : FailureKind =
+        if d.Phase = PhInternal || phaseOfCode d.Code = PhInternal then InternalFailure
+        elif environmentCodes.Contains d.Code then EnvironmentFailure
+        else UserFailure
+
+    /// The diagnostic of an internal failure: BL9001, the component in the
+    /// header, the report-it note, and the offending value as a second note.
+    let internalFailure (f: InternalFailureRecord) : Diagnostic =
+        let d =
+            mkError "BL9001" PhInternal f.Span $"internal compiler error ({f.Component}): {f.Message}"
+            |> withNote "this is a bug in the Blade compiler, not in your program -- please report it"
+        match f.Subject with
+        | Some (what, rendered) -> d |> withNote $"the offending {what}: {rendered}"
+        | None -> d
+
+    /// How a note names an environment failure's resource.
+    let describeResource (r: EnvironmentResource) : string =
+        match r with
+        | ResourceStore (provider, path) -> $"the {provider} store '{path}'"
+        | ResourceFile path -> $"the file '{path}'"
+        | ResourceLibrary name -> $"the native library {name}"
+        | ResourceSetting name -> $"the setting {name}"
+
+    /// The diagnostic of an environment failure: BL2011, the raise site's own
+    /// message, and a note naming the resource (the message is kept byte for
+    /// byte, because the load site's BL2008 re-reads it as its detail).
+    let environmentFailure (f: EnvironmentFailureRecord) : Diagnostic =
+        mkError "BL2011" (phaseOfCode "BL2011") f.Span f.Message
+        |> withNote (match f.Resource with
+                     | ResourceSetting _ -> $"{describeResource f.Resource} comes from outside the compiler (the environment or blade.toolchain.json): check its value"
+                     | _ -> $"the program names {describeResource f.Resource}, which is outside the compiler: check it on disk")
+
 // Rendering.
 
 module Render =
@@ -673,6 +816,11 @@ module Render =
     let private gutterColor useColor s = styled useColor "1;34" s   // bold blue
 
     let private hasLocation (span: Span) = span.StartLine > 0
+
+    /// A snippet line longer than this is shown as a window of `longLineContext` characters either
+    /// side of the span (see `snippet`).
+    let private longLineLimit = 400
+    let private longLineContext = 60
 
     let private location (span: Span) =
         let line = span.StartLine
@@ -709,7 +857,7 @@ module Render =
             let lineNo = span.StartLine
             if lineNo < 1 || lineNo > lines.Length then []
             else
-                let text = lines.[lineNo - 1]
+                let text = lines[lineNo - 1]
                 let width = (string lineNo).Length
                 let pad = String.replicate width " "
                 let startCol = max 1 span.StartCol
@@ -722,6 +870,19 @@ module Render =
                 // Clamp to the visible line so a stale span cannot overflow.
                 let startCol = min startCol (text.Length + 1)
                 let underlineLen = max 1 (min underlineLen (text.Length - startCol + 2))
+                // A VERY long line (a generated program: the deep nests StackGuard's BL7006 reports
+                // are one line of hundreds of thousands of characters) shows a window around the
+                // span, `...` marking what is cut, instead of the whole line.
+                let text, startCol, underlineLen =
+                    if text.Length <= longLineLimit then text, startCol, underlineLen
+                    else
+                        let from = max 0 (startCol - 1 - longLineContext)
+                        let until = min text.Length (startCol - 1 + (min underlineLen longLineContext) + longLineContext)
+                        let lead = if from > 0 then "..." else ""
+                        let tail = if until < text.Length then "..." else ""
+                        lead + text.Substring(from, until - from) + tail,
+                        startCol - from + lead.Length,
+                        min underlineLen longLineContext
                 let gut = gutterColor useColor
                 [ $"""{(gut (pad + " |"))} {""}"""
                   $"""{(gut $"{lineNo} |")} {text}"""

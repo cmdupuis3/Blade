@@ -51,7 +51,7 @@ computed pins.  `count-theorems.ps1` is the mechanical implementation --
 run it with `-Check` to verify the numbers below and the headline in
 `docs/proofs.md`, which quotes the same total.
 
-## Contents (2205 theorems total)
+## Contents (2468 theorems total)
 
 - BladeCore.v (16): Group Law both halves (diagonal swap sound; per-dim
   product swap refuted), counting lemma (no lossless product layout),
@@ -1027,6 +1027,112 @@ run it with `-Check` to verify the numbers below and the headline in
   mutable backing and scalars are total; failing/effectful cells and
   source-to-graph lowering remain outside the theorem.
 
+- BladeStructuralCalls.v (22): First-occurrence classes over any number of
+  relevant arguments, with opaque positions kept fresh. Alias substitution
+  preserves the inferred pair layout and canonical reader. An exact exchange
+  law permits comparison to dense reads. Checked arbitrary-rank swap
+  composition and commuting involutions preserve structural reads, including
+  implicit zeros. A late identity chain can still have a dense call type.
+- BladeBorrowExecution.v (18): Simulates deferred reads of current backing
+  against finite caches under the live and dirty transfer rules. Includes
+  branches, unknown writes, detached snapshots, a slot count, and a reserved
+  temporary elimination theorem. Requires complete root/use summaries and
+  pure total cells. No lifetime or summary extraction proof.
+- BladeBorrowLoop.v (15): Two passes over a fixed summarized body cover
+  any finite iteration count with varying branch choices under scope_ok.
+  The equal-dirty shortcut is sufficient with stable live membership.
+  Includes concrete witnesses for cross-iteration reads and the scope
+  obligation. The proof does not establish scoping from the F# IR.
+
+- BladeBorrowScope.v (11): Lexical dominance of binds permits the range
+  shortcut when Live grows. The continuation can see outer IDs and its
+  own bindings. Covers a fixed body with fresh branch choices.
+- BladeBorrowIR.v (19): Finite graph closure, forward and reverse
+  mentions, footprints and print forcing for a restricted IR. Connects
+  these summaries to finite cell evaluation and use-trace simulation.
+- BladeStoredAlias.v (4): Checks a single-binder module's sharing and
+  writing closures. Stored reads survive writes under a coverage premise.
+- BladeRelativeAction.v (25): Alias guards, neutral chains, relative
+  actions, exact exchange and triangle reconstruction. Includes an
+  integer Gram instance using BladeLayout, and counterexamples to
+  deriving compactness from commutativity or a fixed action alone.
+- BladeKernelMirror.v (7): A candidate detector over two-variable integer
+  kernels with addition, subtraction and products of affine expressions.
+  Its inclusive, strict and dense readers agree with direct evaluation.
+  The arithmetic is mathematical Z. This detector runs only in the probe.
+- BladeIndexedAction.v (22): Compose arbitrary words of coordinate maps
+  with indexed payload operations. Derive relative maps by inversion or
+  factorization. Normalize permutations, signs and offsets over Z.
+- BladeOrbitEmission.v (17): Generator paths agree on reached payloads.
+  Certified routes read back a forward packed stream and preserve strict
+  folds. A translated, permuted outer sum uses the rank-two DMWF
+  enumeration and the closed-form triangular offset from BladeSafety.
+- BladeBorrowEffects.v (10): Close view, splice, extent and call edges.
+  A clean call preserves indirect queries under graph coverage.
+- BladeNestedBorrow.v (6): Check a supplied invariant at each range entry
+  and back edge. Private cache elimination holds for all finite executions
+  of the certified nested block.
+- BladeWrapMirror.v (9): The sign detector also preserves result bits when
+  every addition, subtraction and multiplication wraps modulo 2^32 or 2^64.
+- BladeSharedTransform.v (10): The shared F# fold modeled in Rocq agrees
+  with the permutation and parity equations. Proves replay, relative
+  detection, sign dispatch for exact +, - and *, and wreath obligations.
+- BladeStructuralAB.v (12): A preserves canonical pair layout and reads
+  under equal oriented keys. B realizes a fixed dense reader through a
+  private forward triangle under an exact kernel exchange law. The
+  substitution preserves downstream materialization observations.
+- BladeFloatMirror.v (20): A deduced pair law over floats without error
+  analysis. For a kernel of two cells whose tree is its own exchange up to
+  the operand order of + and *, and jointly even or odd, the value a packed
+  pair space stores for (i, j) is, up to the sign of a zero, a LEGAL value
+  of the dense cell (j, i) under the floating-point contract (every sum
+  beside a product evaluated as an addition or as one fused operation, each
+  site on its own): exchange, joint_sign, mirrored_cell, symmetric_cell,
+  antisymmetric_cell; and a legal value of an odd kernel's diagonal is a
+  zero or not a number (diagonal). THE PLAIN CASE, which the compiler uses:
+  with no product below a sum there is nothing to fuse, the kernel has one
+  value (plain_single), and that value satisfies the laws outright
+  (plain_mirrored_cell, plain_antisymmetric_cell, plain_symmetric_cell,
+  plain_diagonal). An abstract model: its hypotheses are IEEE 754
+  round-to-nearest facts, assumed, not derived from binary64.
+
+- BladeViewAlias.v (6): A certified alias contributes an empty word of
+  structural operations. Flattening arbitrary certified chains preserves
+  the version, layout and canonical reads. Inserting a certified alias
+  preserves every label of the call, even among unknown arguments.
+- BladeFloatDecision.v (6): An executable decision on floating-point
+  kernel trees. Every accepted strict triangle satisfies the exchange,
+  joint parity, diagonal and plainness premises of BladeFloatMirror.
+- BladeErasedViews.v (7): Checked identity steps preserve the residual
+  word, alias guards, sharing partition and canonical evaluation.
+- BladeLiteralDivisor.v (5): Resolving local signed literals agrees with
+  substitution and transfers the floating-point mirror premises.
+- BladeTypedProvenance.v (7): Incremental checking and source projection
+  agree through tuple flattening. Pairwise sharing agrees with the call
+  partition for known and unknown operands alike.
+- BladeLiteralUses.v (5): A prefix of local signed literals can be resolved
+  once. The decision for all reads agrees with full substitution.
+
+### Comparing structural calls and borrow transfers with the compiler
+
+Build the tower and run `dotnet build Blade.fsproj -c Release` from the repo
+root. Then run `dotnet fsi --exec proofs/check-structural-borrows.fsx` there,
+optionally passing the path to `coqc` as the last argument. The script calls
+the Release assembly and CLI and checks the observations in a temporary Rocq
+file. It uses private helpers, so changes to their shapes can require a
+harness update. See [the plan](../docs/plans/plan-identity-transpose-compute.md)
+for the finite test domain and the proof boundary. The generated comparisons
+are outside the theorem count.
+
+Run `dotnet fsi --exec proofs/check-view-float.fsx` with the same optional
+`coqc` argument for the view and float checks. This projects typed lambdas
+from the Release assembly, compares all fields of `Deduce.floatPairLaw`
+(including refusals), and checks selected result layouts and generic calls.
+It compares four-argument call partitions from `blade plan` with the
+identity classes of both direct and tuple-expanded applications. Signed
+literal cases exercise repeated reads in the numerator and divisor.
+A mismatch prints the source case and fails the run.
+
 ## Outside the tower: conditional on Coq's Reals axioms
 
 NOT counted above, NOT in `_CoqProject`, NOT covered by the "no axioms"
@@ -1168,6 +1274,10 @@ claim.
 NOT counted above, NOT in `_CoqProject`.  `Print Assumptions` lists the
 primitive float type and operations; nothing else.
 
+- floats/BladeFloatMirrorWitness.v (4): on real binary64, why the float
+  pair law is read off the tree and not proved by algebra: absorption,
+  a real-polynomial law whose diagonal overflows, a divisor that cancels to
+  a constant over the reals and not in floats; and the tree law holding.
 - floats/BladeBinary64Witness.v (10): IEEE binary64 does not preserve the
   reduction, checked by kernel evaluation.  binary64_original_inexact
   (a = b = 1, x = (2^53, -2^53): exact answer 2, original fold 1, reduced

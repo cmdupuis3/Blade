@@ -1,0 +1,86 @@
+// TEST: Unproved or escaping carrier members keep their existing lifetime
+type I = Idx<3>
+type A = Array<Float64 like I>
+struct S { v: A, k: Float64 }
+struct Outer { s: S }
+let mut a: A = [0.0, 1.0, 2.0]
+let mut saved = S { v = [0.0, 0.0, 0.0], k = 0.0 }
+a(2) = 5.0
+function mk(x: A, k: Int64) -> S = {
+    let y = x * 2.0 |> compute
+    S { v = y, k = Float64(k) }
+}
+function borrowed(x: A) -> S = S { v = x, k = 0.0 }
+function shared(x: A) = {
+    let y = x * 2.0 |> compute
+    (y, y)
+}
+function use_borrowed(x: A) -> Float64 = {
+    let s = borrowed(x)
+    s.v(1)
+}
+function use_shared(x: A) -> Float64 = {
+    let (u, v) = shared(x)
+    u(1) + v(1)
+}
+function store(x: A) -> Float64 = {
+    let s = mk(x, 3)
+    saved = s
+    s.v(1) + s.k
+}
+function forward(x: A) -> S = {
+    let s = mk(x, 4)
+    s
+}
+function capture(x: A) -> (Int32 -> Float64) = {
+    let s = mk(x, 5)
+    lambda(k: Int32) -> s.v(1) + s.k + Float64(k)
+}
+function local_capture(x: A) -> Float64 = {
+    let s = mk(x, 5)
+    function read() -> Float64 = s.v(1) + s.k
+    read()
+}
+function copy_carrier(x: A) -> Float64 = {
+    let s = mk(x, 6)
+    let o = Outer { s = s }
+    o.s.v(1) + o.s.k
+}
+function rebound(x: A) -> Float64 = {
+    let mut s = mk(x, 7)
+    s = mk(x, 8)
+    s.v(1) + s.k
+}
+function retaining(x: A) -> S = {
+    let y = x * 2.0 |> compute
+    saved.v = y
+    S { v = y, k = 9.0 }
+}
+function use_retaining(x: A) -> Float64 = {
+    let s = retaining(x)
+    s.v(1) + s.k
+}
+let borrowed_value = use_borrowed(a)
+let shared_value = use_shared(a)
+let stored_value = store(a)
+let stored_read = saved.v(1) + saved.k
+let returned = forward(a)
+let returned_value = returned.v(1) + returned.k
+let reader = capture(a)
+let captured_value = reader(1)
+let local_captured_value = local_capture(a)
+let copied_value = copy_carrier(a)
+let rebound_value = rebound(a)
+let retaining_value = use_retaining(a)
+let retained_read = saved.v(1)
+// EXPECT: borrowed_value = 1.0
+// EXPECT: shared_value = 4.0
+// EXPECT: stored_value = 5.0
+// EXPECT: stored_read = 5.0
+// EXPECT: returned_value = 6.0
+// EXPECT: captured_value = 8.0
+// EXPECT: local_captured_value = 7.0
+// EXPECT: copied_value = 8.0
+// EXPECT: rebound_value = 10.0
+// EXPECT: retaining_value = 11.0
+// EXPECT: retained_read = 2.0

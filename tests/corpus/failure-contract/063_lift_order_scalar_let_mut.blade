@@ -1,0 +1,21 @@
+// TEST: lift_order_scalar_let_mut
+// Survey entry S1-W2 (decision-6 round, lane i), RULING R1 (e): operands are evaluated left to right and a
+// serial write is ordered against every read of its storage. The lift binds an operand with no expression
+// rendering to a `let` AHEAD of the expression; an earlier operand that may write is now bound before it.
+// A SCALAR name read before a later operand whose hoisted lets write it (a callee assigns the
+// captured `let mut s`): the read is bound first. Before: C++ r = 101, LLVM and interpreter r = 1.
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+function hh(k: Int64, j: Int64) -> Int64 = k * 100 + j
+let mut s: Int64 = 0
+function incs() -> Int64 = {
+    s = s + 1
+    s
+}
+let r = hh(s, incs() + reduce(method_for(cnt) <@> lambda(v) -> v * 2, (+)))
+// EXPECT: s = 1
+// EXPECT: r = 1

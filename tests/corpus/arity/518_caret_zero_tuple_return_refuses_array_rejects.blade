@@ -1,0 +1,6 @@
+// TEST: a body returning an array in a tuple component written T^0 is refused (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: `T^0` declares a scalar
+// Design-finding note 5: the returned tuple's first component is declared a scalar.
+function mk(x: Int32) -> Tuple<T^0, Int32> = ([x, x], 1)
+let r = mk(1)

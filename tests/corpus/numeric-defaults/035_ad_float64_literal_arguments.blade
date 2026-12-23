@@ -1,6 +1,6 @@
 // TEST: grad and jvp of a Float64 function at literal arguments
 // ============================================================================
-// The AD engine differentiates Float64 functions; literal arguments adapt to
+// A Float64 function differentiates at Float64; literal arguments adapt to
 // the Float64 parameters (rule 5) and the synthesized derivative code binds
 // its own literal constants width-flexibly, so the flip of the literal
 // defaults changes nothing here.

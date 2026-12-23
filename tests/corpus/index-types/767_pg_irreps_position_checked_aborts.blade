@@ -1,0 +1,6 @@
+// TEST: A Computed Position Past A Point-Group Irreps Axis Aborts (aborts)
+let static PB = [("E", 1)]
+let p: Array<Float64 like PgIrrepsIdx<C4, PB>> = [1.0, 2.0]
+let ks: Array<Int64 like Idx<2>> = [1, 9]
+let g = p(ks(1))
+// ABORT: BL8006

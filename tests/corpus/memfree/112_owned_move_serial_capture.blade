@@ -1,0 +1,52 @@
+// TEST: Serial Reference Captures And Fresh Call Reassignments Release Old Pools (G508 G92)
+type I = Idx<2>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+let a: A = [10.0, 20.0]
+let b: A = [30.0, 40.0]
+
+function choose() -> Float64 = {
+    let mut x: A = a
+    reduce(method_for(range<Trips>) <@> lambda(k) -> {
+        x = if k % 2 == 0 then a else b
+        x(0) = Float64(k)
+        x(1) + x(0)
+    }, (+))
+}
+
+function swap() -> Float64 = {
+    let mut x: A = a
+    let mut y: A = b
+    reduce(method_for(range<Trips>) <@> lambda(k) -> {
+        let t = x
+        x = y
+        y = t
+        x(0) = Float64(k)
+        x(1) + x(0)
+    }, (+))
+}
+
+function next(w: A) -> A = w + 1.0 |> compute
+function twice() -> Float64 = {
+    let mut w: A = [1.0, 2.0]
+    w = next(w)
+    w = next(w)
+    reduce(w, (+))
+}
+function repeat() -> Float64 = {
+    let mut w: A = [1.0, 2.0]
+    reduce(method_for(range<Trips>) <@> lambda(k) -> {
+        w = next(w)
+        reduce(w, (+))
+    }, (+))
+}
+let conditional = choose()
+let swapped = swap()
+let body_call = twice()
+let loop_call = repeat()
+let repeated = reduce(method_for(range<Trips>) <@> lambda(k) -> choose(), (+))
+// EXPECT: conditional = 1980.0
+// EXPECT: swapped = 1980.0
+// EXPECT: body_call = 7.0
+// EXPECT: loop_call = 1760.0
+// EXPECT: repeated = 79200.0

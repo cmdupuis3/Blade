@@ -1,0 +1,15 @@
+// TEST: Licensed fold whose kernel may fail, the large value in the seed, keeps the serial chain
+// ----------------------------------------------------------------------------
+// Decision 6, lead ruling L3, survey S4's G51 (b), RULING R3. The seed twin of 301: the
+// 9e18 is the SEED. The serial chain is 9e18 + 0, then 9e18 - 9.5e18 = -5e17, in range. The
+// K-lane form folds the seed in last: lane 1 starts at -9.5e18 and its first combine casts
+// -9.5e18 + 0, which the serial chain never forms (BL8014 in the default C++ build only).
+// Now the serial chain; every lane gives -5e+17.
+// ----------------------------------------------------------------------------
+type I = Idx<4000>
+let big: Float64 = 9.0e18
+let neg: Float64 = -9.5e18
+let nil: Float64 = 0.0
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> (if i == 1 then neg else nil) |> compute
+let s = reduce(x, lambda(p: Float64, q: Float64) where comm(p, q) -> Float64(Int64(floor(p + q))), big)
+// EXPECT: s = -5e+17

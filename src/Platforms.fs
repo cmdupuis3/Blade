@@ -179,7 +179,7 @@ let private tryLoadName (name: string) : nativeint option =
 /// and dies with ERROR_PROC_NOT_FOUND before any extern runs.
 let private loadNetcdf () : nativeint =
     let fromPrefix =
-        match System.Environment.GetEnvironmentVariable "NETCDF_DIR" with
+        match Blade.Knobs.raw Blade.Knobs.netcdfDir with
         | null | "" -> None
         | root -> findSharedLib root "netcdf" |> Option.bind tryLoadFile
     match fromPrefix with

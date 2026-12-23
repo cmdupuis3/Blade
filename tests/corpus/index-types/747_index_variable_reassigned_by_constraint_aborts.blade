@@ -1,0 +1,11 @@
+// TEST: An index variable a struct constraint reassigns is checked (aborts)
+// The constraint body `j = j + 100` runs when `s` is built (its PostChecks),
+// so j is an assigned variable and never proof (G474): u(j) is checked and
+// aborts instead of reading past u.
+// ABORT: BL8006
+type I = Idx<3>
+let u: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let mut j = (1 : I)
+struct S { x: Int64 } where { j = j + 100; true }
+let s = S { x = 0 }
+let result = u(j)

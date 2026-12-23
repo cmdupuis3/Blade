@@ -1,0 +1,18 @@
+// TEST: Row Kernel Parameters Keep Their Units And Element Types
+// Two parameters mixed by arithmetic share a RANK, not a type: a mass row meets
+// a length row, a complex cell a real one, and an annotated row a cell.
+Unit kg
+Unit meters
+type I = Idx<2>
+let M: Array<Float64<kg> like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+let L: Array<Float64<meters> like I, I> = [[1.0, 2.0], [3.0, 5.0]]
+let z: Array<Complex128 like I> = [complex(1.0, 2.0), complex(3.0, 4.0)]
+let x: Array<Float64 like I> = [10.0, 20.0]
+let moment = method_for(M, L) <@> lambda(a, b) -> reduce(a * b, (+)) |> compute
+let cells = method_for(M(0), L(1)) <@> lambda(a, b) -> a * b |> compute
+let turned = method_for(z, x) <@> lambda(a, b) -> a * b |> compute
+let scaled = method_for(M, x) <@> lambda(r: Float64<kg>^1, a) -> reduce(r * a, (+)) |> compute
+// EXPECT: moment = [[5.0, 13.0], [11.0, 29.0]]
+// EXPECT: cells = [[3.0, 5.0], [6.0, 10.0]]
+// EXPECT: turned = [[(10.0,20.0), (20.0,40.0)], [(30.0,40.0), (60.0,80.0)]]
+// EXPECT: scaled = [[30.0, 60.0], [70.0, 140.0]]

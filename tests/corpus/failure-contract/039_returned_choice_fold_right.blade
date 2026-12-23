@@ -1,0 +1,10 @@
+// TEST: a returned scalar choice whose right operand is a fold over an inline map
+// Lead wave 2b for lane w (item 3): the fold divides by z and runs only when k is zero.
+// RULING.md R3: the right operand of a scalar choice runs only when the left one is zero (formalism 10.4).
+type Three = Idx<3>
+let xs: Array<Int64 like Three> = [1, 2, 3]
+function f(k: Int64, z: Int64) -> Int64 = k <|> reduce(method_for(xs) <@> lambda(x) -> x * 10 / z, (+))
+let r1 = f(3, 0)
+let r2 = f(0, 2)
+// EXPECT: r1 = 3
+// EXPECT: r2 = 30

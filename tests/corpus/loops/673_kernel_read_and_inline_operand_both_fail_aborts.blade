@@ -1,0 +1,12 @@
+// TEST: A Map Whose Kernel Reads A Failing Map And Whose Inline Operand Fails (aborts)
+// The map's INLINE operand form `mask(d, ..)` takes a modulo by zero (cell 3),
+// and its kernel reads the failing deferred `g` (a division by zero at cell 3)
+// in the arm a true mask cell takes. A kernel reads privately where a cell
+// executes the read (formalism 10.2). Both failures (BL8013 each) belong to the
+// one statement, so which is reported is unspecified: the test pins the code,
+// in every lane.
+// ABORT: BL8013
+type I = Idx<5>
+let d: Array<Int64 like I> = [1, 2, 3, 0, 5]
+let g = method_for(d) <@> lambda(a) -> 100 / a
+let s = method_for(mask(d, lambda(a) -> 200 % a > 0)) <@> lambda(b) -> if b then g(0) else 0 |> compute

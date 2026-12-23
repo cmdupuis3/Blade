@@ -6,35 +6,115 @@ module Blade.IRMono
 open Blade.Types
 open Blade.IR
 
-/// Two arrays a type variable was bound to at ONE call site, differing in
-/// nothing but the extents of their index records: the shared array type with
-/// every disagreeing extent replaced by a symbolic placeholder, else None.
+/// The placeholder standing for an extent on which the arguments of ONE call
+/// that share a type variable do not agree (mergeSharedBinding). It lives only
+/// in a call site's BINDINGS, where it separates (canonTypeKey) a call whose
+/// arguments disagree from one whose arguments share a run-time extent; the
+/// types a specialization or a caller carries never hold it (settleVarying,
+/// ownParamExtents).
+let private varyingExtentPrefix = "__hmvary"
+
+/// A type with every index record's Extent rewritten by `f`. Structural: it
+/// reaches the records of arrays inside tuples, functions and units.
+let rec private mapTypeExtents (f: IRExpr -> IRExpr) (ty: IRType) : IRType =
+    let ix (r: IRIndexType) = { r with Extent = f r.Extent }
+    match ty with
+    | IRTArrow (slots, result, identity) ->
+        IRTArrow (slots |> List.map (function
+                      | SIdx r -> SIdx (ix r)
+                      | SIdxVirt r -> SIdxVirt (ix r)
+                      | SVal t -> SVal (mapTypeExtents f t)), mapTypeExtents f result, identity)
+    | IRTTuple ts -> IRTTuple (ts |> List.map (mapTypeExtents f))
+    | IRTComputation t -> IRTComputation (mapTypeExtents f t)
+    | IRTPoly (t, v) -> IRTPoly (mapTypeExtents f t, v)
+    | IRTUnitAnnotated (t, u) -> IRTUnitAnnotated (mapTypeExtents f t, u)
+    | IRTIdxTagged (t, r) -> IRTIdxTagged (mapTypeExtents f t, r)
+    | _ -> ty
+
+let private isVaryingExtent (e: IRExpr) : bool =
+    match e with
+    | IRParam (n, _, _) -> n.StartsWith varyingExtentPrefix
+    | _ -> false
+
+let private hasVaryingExtent (ty: IRType) : bool =
+    let mutable found = false
+    mapTypeExtents (fun e -> (if isVaryingExtent e then found <- true); e) ty |> ignore
+    found
+
+/// A varying extent as a type outside the bindings spells it: an extent read
+/// at run time, named for the variable and the axis.
+let private settleVarying (ty: IRType) : IRType =
+    if not (hasVaryingExtent ty) then ty
+    else
+        mapTypeExtents (fun e ->
+            match e with
+            | IRParam (n, i, t) when isVaryingExtent e -> IRParam ("__hm" + n.Substring varyingExtentPrefix.Length, i, t)
+            | _ -> e) ty
+
+/// PARAMETER `pos`'s OWN type, where its arguments disagree with the others'
+/// (G534): each varying extent is named for the parameter and the axis, so no
+/// two parameters claim one extent, the emitted walk reads the parameter's own
+/// `.extents`, and shape specialization -- which decides by name -- bakes the
+/// parameters whose arguments ARE static and leaves the others. Spelled with
+/// `_inferred_n`, the mark of a compiler-minted size read from the operand
+/// that carries it (Interp/Loops.fs, CodeGenCuda.fs `operandAxisCarrying`).
+let private ownParamExtents (pos: int) (ty: IRType) : IRType =
+    let mutable k = 0
+    mapTypeExtents (fun e ->
+        match e with
+        | IRParam (n, i, t) when isVaryingExtent e ->
+            k <- k + 1
+            IRParam ($"__hm{n.Substring varyingExtentPrefix.Length}_p{pos}_inferred_n{k}", i, t)
+        | _ -> e) ty
+
+/// Do two index records of one rank and symmetry name the same STORAGE? The
+/// same kind does; so do two kinds of plain dense axis. A masked, keyed,
+/// orbit or ragged record is stored its own way and pairs only with its kind.
+let private oneStorage (x: IRIndexType) (y: IRIndexType) : bool =
+    let dense (ix: IRIndexType) =
+        match ix.IxKind with
+        | IxKPlain | IxKGroupOuter | IxKGroupMember | IxKSeq | IxKIrreps | IxKPgIrreps | IxKTree -> true
+        | _ -> false
+    x.IxKind = y.IxKind || (dense x && dense y)
+
+/// Two types ONE call site's arguments bound to one type variable, as the
+/// type every one of them has: the first, with each extent they disagree on
+/// replaced by a varying placeholder. None when they are not one type.
 ///
-/// A caret variable stands for the whole array type, but extents are not part
-/// of a `T^r` type's identity -- `shift(v: T^1, w: T^1)` called with a 3-array
-/// and a 5-array typechecks. Keeping the FIRST argument's type for both
-/// parameters specialized `w` as a 3-array: a fold over `w` read 3 of its 5
-/// cells (a silent wrong value), or past the end of an empty one. The
-/// placeholder is the one `Idx<n>` lowers to (an `IRParam` extent), so the
-/// body reads each parameter's own `.extents` at run time, and shape
-/// monomorphization -- which bakes a symbolic extent only when every argument
-/// agrees on it -- leaves it alone. Its name is unique to the variable and
-/// axis, so it cannot alias a declared `Idx<n>`.
-let private mergeArrayExtents (varId: int) (a: IRType) (b: IRType) : IRType option =
+/// A caret variable stands for the whole array type, but neither the extents
+/// nor the index names are part of a `T^r` type's identity (formalism 4.2;
+/// Unify.unify, TypeCheckSupport.firstAbstractVarConflict) --
+/// `shift(v: T^1, w: T^1)` called with a 3-array and a 5-array typechecks, and
+/// so does a named axis beside an unnamed one, or a literal beside a computed
+/// range. Keeping the FIRST argument's type for both parameters specialized
+/// `w` as a 3-array: a fold over `w` read 3 of its 5 cells (a silent wrong
+/// value), or past the end of a shorter one. The records are therefore merged
+/// whatever ELSE they differ in: a name both do not carry is dropped, and only
+/// a different storage (oneStorage) is a disagreement of types.
+let rec private mergeSharedBinding (varId: int) (a: IRType) (b: IRType) : IRType option =
+    if a = b then Some a else
     match a, b with
+    | IRTUnitAnnotated (ai, u), IRTUnitAnnotated (bi, _) -> mergeSharedBinding varId ai bi |> Option.map (fun t -> IRTUnitAnnotated (t, u))
+    | IRTUnitAnnotated (ai, _), _ -> mergeSharedBinding varId ai b
+    | _, IRTUnitAnnotated (bi, _) -> mergeSharedBinding varId a bi
     | ArrayElem aa, ArrayElem ba
-        when aa.ElemType = ba.ElemType && aa.IsVirtual = ba.IsVirtual
+        when aa.IsVirtual = ba.IsVirtual
              && aa.IndexTypes.Length = ba.IndexTypes.Length
-             && List.forall2 (fun (x: IRIndexType) (y: IRIndexType) ->
-                    x.Rank = y.Rank && x.Symmetry = y.Symmetry && x.IxKind = y.IxKind
-                    && x.Kind = y.Kind && x.Tag = y.Tag && x.Dependencies = y.Dependencies)
+             && List.forall2 (fun (x: IRIndexType) (y: IRIndexType) -> x.Rank = y.Rank && x.Symmetry = y.Symmetry && oneStorage x y)
                     aa.IndexTypes ba.IndexTypes ->
-        let ixs =
-            List.mapi2 (fun d (x: IRIndexType) (y: IRIndexType) ->
-                if extentsAgree x.Extent y.Extent then x
-                else { x with Extent = IRParam ($"__hm{varId}_extent{d}", 0, IRTNat None) })
-                aa.IndexTypes ba.IndexTypes
-        Some (mkArrayLike { aa with IndexTypes = ixs })
+        mergeSharedBinding varId aa.ElemType ba.ElemType
+        |> Option.map (fun elem ->
+            let ixs =
+                List.mapi2 (fun d (x: IRIndexType) (y: IRIndexType) ->
+                    let x = if x.Tag = y.Tag then x else { x with Tag = None; IxKind = IxKPlain }
+                    if extentsAgree x.Extent y.Extent then x
+                    else { x with Extent = IRParam ($"{varyingExtentPrefix}{varId}_extent{d}", 0, IRTNat None) })
+                    aa.IndexTypes ba.IndexTypes
+            mkArrayLike { aa with ElemType = elem; IndexTypes = ixs })
+    | IRTTuple xs, IRTTuple ys when xs.Length = ys.Length ->
+        let ts = List.map2 (mergeSharedBinding varId) xs ys
+        if List.forall Option.isSome ts then Some (IRTTuple (List.choose id ts)) else None
+    | IRTIdxTagged (ai, _), IRTIdxTagged (bi, _) when ai = bi -> Some a
     | _ -> None
 
 /// Unify a parameter type against an argument type, accumulating
@@ -50,11 +130,12 @@ let rec unifyParamWithArg (paramTy: IRType) (argTy: IRType) (acc: Map<int, IRTyp
     // open type ahead of a concrete scalar teaching the same variable).
     | IRTInfer _, IRTInfer _ -> acc
     | IRTInfer n, t when not (acc.ContainsKey n) -> Map.add n t acc
-    | IRTInfer n, t when acc.[n] = t -> acc  // Consistent reuse -- fine
-    // The same array at two extents: generalize the extents (mergeArrayExtents).
-    | IRTInfer n, t when (mergeArrayExtents n acc.[n] t).IsSome ->
-        Map.add n (mergeArrayExtents n acc.[n] t).Value acc
-    | IRTInfer _, _ -> acc  // Inconsistent -- leave as-is; the IR validator will catch it
+    // The same variable taught twice: one type whose extents may disagree
+    // (mergeSharedBinding). Anything else keeps the first teaching.
+    | IRTInfer n, t ->
+        match mergeSharedBinding n (acc[n]) t with
+        | Some m -> Map.add n m acc
+        | None -> acc
     | ArrayElem pa, ArrayElem aa ->
         unifyParamWithArg pa.ElemType aa.ElemType acc
     | IRTTuple pts, IRTTuple ats when pts.Length = ats.Length ->
@@ -192,10 +273,21 @@ let private arrayBinOpResultType (op: IRBinOp) (lt: IRType) (rt: IRType) : IRTyp
 /// node-carried, through `|> compute` and a `let`), plus a nested raw binop --
 /// which that bottom-up rewrite will already have turned into a typed
 /// combinator by the time it reaches the enclosing one.
+// WALKER: whitelist -- types a raw elementwise binop through compute/let/carried leaves; default None = "type unknown", safe because hmArgType -> collectHMCallSites / collectHMCallSiteReturnBindings then learn nothing from that arg (no spec; BL6001 at validation)
 let rec private rawBinOpOperandType (e: IRExpr) : IRType option =
     match e with
     | IRCompute inner -> rawBinOpOperandType inner
     | IRLet (_, _, body) -> rawBinOpOperandType body
+    // An ARRAY choice between operands of one type, and a negation or
+    // conjugation of an array operand (K10, ledger G351: `tot((if c then
+    // args[0] else args[1]) + args[1])` and `tot(-args[0] + args[1])` taught
+    // `tot` nothing and the caller was refused BL3009; the bottom-up rewrite
+    // gives them exactly these types). Arrays only: scalars keep None.
+    | IRIf (_, a, b) when (match rawBinOpOperandType a, rawBinOpOperandType b with
+                           | Some (ArrayElem _ as ta), Some tb -> ta = tb
+                           | _ -> false) -> rawBinOpOperandType a
+    | IRUnaryOp ((IRNeg | IRConj), x) | IRArrayNegate x | IRArrayConjugate x
+        when (match rawBinOpOperandType x with Some (ArrayElem _) -> true | _ -> false) -> rawBinOpOperandType x
     | CarriedType ty -> Some ty
     | IRBinOp (IRElementwise, op, l, r, _) ->
         match rawBinOpOperandType l, rawBinOpOperandType r with
@@ -246,8 +338,8 @@ let collectHMCallSites (hmFuncMap: Map<IRId, IRFuncDef>) (expr: IRExpr) : (IRId 
     let results = System.Collections.Generic.List<_>()
     let walk e =
         match e with
-        | IRApp (IRVar (funcId, _), args, _) when hmFuncMap.ContainsKey funcId ->
-            let func = hmFuncMap.[funcId]
+        | CallOfNamed (funcId, _, args, _) when hmFuncMap.ContainsKey funcId ->
+            let func = hmFuncMap[funcId]
             // Pair each param with its corresponding arg, unifying types
             let bindings =
                 if args.Length <> func.Params.Length then Map.empty
@@ -292,8 +384,8 @@ let collectHMCallSiteReturnBindings
     let results = System.Collections.Generic.List<_>()
     let walk e =
         match e with
-        | IRApp (IRVar (funcId, _), args, retTy) when hmFuncMap.ContainsKey funcId ->
-            let func = hmFuncMap.[funcId]
+        | CallOfNamed (funcId, _, args, retTy) when hmFuncMap.ContainsKey funcId ->
+            let func = hmFuncMap[funcId]
             if args.Length = func.Params.Length then
                 let calleeBindings =
                     List.zip func.Params args
@@ -352,6 +444,8 @@ let rec canonTypeKey (ty: IRType) : string =
                     (match n with IRLit (IRLitInt v) -> string v | _ -> "d"),
                     (levels |> List.map (fun (r, p) -> $"""{r}{(if p then "p" else "m")}""")
                             |> String.concat "")
+                // arguments of one call disagree on it (mergeSharedBinding)
+                | e when isVaryingExtent e -> "v", ""
                 | _ -> "d", ""
             $"r{idx.Rank}s{symTag idx.Symmetry}{levelTag}e{ext}"
         $"""arr_{(canonTypeKey arr.ElemType)}__{(arr.IndexTypes |> List.map idxKey |> String.concat "_")}"""
@@ -363,6 +457,25 @@ let rec canonTypeKey (ty: IRType) : string =
     | IRTInfer id -> $"v{id}"
     | _ -> "T"
 
+/// The element a fold traverses, as far as the operand's own structure says (D4): its known type, or through an
+/// elementwise abs (the real counterpart), sign, conjugate or math intrinsic of an operand whose element is known.
+// WALKER: whitelist -- reads an operand's element through abs/neg/conj/math only; default None = "element unknown", safe
+// because the caller then learns nothing (the kernel keeps the type the checker gave it)
+let rec private foldOperandElem (a: IRExpr) : IRType option =
+    let realOf (t: IRType) =
+        match t with
+        | IRTScalar ETComplex64 -> IRTScalar ETFloat32
+        | IRTScalar ETComplex128 -> IRTScalar ETFloat64
+        | t -> t
+    match exprTypeIfKnown a with
+    | Some (ArrayElem t) -> Some t.ElemType
+    | Some (IRTScalar _ as t) -> Some t
+    | _ ->
+        match a with
+        | IRUnaryOp (IRMath "abs", x) -> foldOperandElem x |> Option.map realOf
+        | IRUnaryOp ((IRNeg | IRConj | IRMath _), x) -> foldOperandElem x
+        | IRVar (_, ArrayElem t) -> Some t.ElemType
+        | _ -> None
 /// FUNCTION VALUES of HM-polymorphic functions (docs/plans/plan-call-judgment.md
 /// section 9, F3/F7). Specialization is call-site driven, and a generic
 /// function named WITHOUT being applied -- passed to a higher-order parameter
@@ -395,7 +508,7 @@ let hmValueRefRewrite (hmFuncMap: Map<IRId, IRFuncDef>)
         let paramTys : IRType list option =
             match head with
             | IRVar (hid, _) when hmFuncMap.ContainsKey hid ->
-                let hf = hmFuncMap.[hid]
+                let hf = hmFuncMap[hid]
                 if hf.Params.Length <> args.Length then None
                 else
                     let hb =
@@ -418,12 +531,12 @@ let hmValueRefRewrite (hmFuncMap: Map<IRId, IRFuncDef>)
                     match a with
                     | IRVar (id, ownTy) when hmFuncMap.ContainsKey id ->
                         (match pTy, ownTy with
-                         | FuncElem _, _ -> onRef id (learn hmFuncMap.[id] pTy) |> Option.defaultValue a
+                         | FuncElem _, _ -> onRef id (learn (hmFuncMap[id]) pTy) |> Option.defaultValue a
                          // A parameter that does not NAME a function type
                          // (`function keep(f) = f`'s open `T`): the checker
                          // typed the reference at an instantiated copy its
                          // result's uses fixed, so its own type is the use.
-                         | _, FuncElem _ -> onRef id (learn hmFuncMap.[id] ownTy) |> Option.defaultValue a
+                         | _, FuncElem _ -> onRef id (learn (hmFuncMap[id]) ownTy) |> Option.defaultValue a
                          | _ -> a)
                     | _ -> a)
             if List.forall2 (fun (x: IRExpr) y -> obj.ReferenceEquals (x, y)) args args' then e
@@ -436,7 +549,7 @@ let hmValueRefRewrite (hmFuncMap: Map<IRId, IRFuncDef>)
             | IRVar (rid, _) when hmFuncMap.ContainsKey rid ->
                 (match exprTypeIfKnown l with
                  | Some (FuncElem (_, lRet)) ->
-                     let hm = hmFuncMap.[rid]
+                     let hm = hmFuncMap[rid]
                      let b = unifyParamWithArg (single (hm.Params |> List.map _.Type)) lRet Map.empty
                      onRef rid b |> Option.defaultValue r
                  | _ -> r)
@@ -446,7 +559,7 @@ let hmValueRefRewrite (hmFuncMap: Map<IRId, IRFuncDef>)
             | IRVar (lid, _) when hmFuncMap.ContainsKey lid ->
                 (match exprTypeIfKnown r' with
                  | Some (FuncElem (rps, _)) ->
-                     let hm = hmFuncMap.[lid]
+                     let hm = hmFuncMap[lid]
                      let b = unifyParamWithArg hm.RetType (single rps) Map.empty
                      onRef lid b |> Option.defaultValue l
                  | _ -> l)
@@ -457,12 +570,23 @@ let hmValueRefRewrite (hmFuncMap: Map<IRId, IRFuncDef>)
     // (TypeCheckInfer.inferReduceCore), so the reference's own type IS the use
     // type. Inside a still-generic body that type is open and the bindings
     // learned are not concrete; the fixpoint revisits the substituted spec body.
-    | IRReduce (arr, IRVar (kid, (FuncElem _ as kTy)), init) when hmFuncMap.ContainsKey kid ->
-        (match onRef kid (learn hmFuncMap.[kid] kTy) with
+    | IRReduce (arr, IRVar (kid, (FuncElem (kps, _) as kTy)), init) when hmFuncMap.ContainsKey kid ->
+        // A kernel type still open where the folded operand's element is concrete -- the real counterpart of a
+        // generic element (`reduce(abs(b), (+))` over `b: T^1`, Subst.RealPartVar), which no parameter of the
+        // enclosing spec names -- is the operand's element (D4).
+        let kTy =
+            match List.tryLast kps with
+            | Some kElem when not (collectInferIds kTy).IsEmpty ->
+                (match foldOperandElem arr with
+                 | Some el when (collectInferIds el).IsEmpty ->
+                     substTypeInIRType (unifyParamWithArg kElem el Map.empty) kTy
+                 | _ -> kTy)
+            | _ -> kTy
+        (match onRef kid (learn (hmFuncMap[kid]) kTy) with
          | Some k' -> IRReduce (arr, k', init)
          | None -> e)
     | IRReduceCompute (comp, IRVar (kid, (FuncElem _ as kTy)), seed) when hmFuncMap.ContainsKey kid ->
-        (match onRef kid (learn hmFuncMap.[kid] kTy) with
+        (match onRef kid (learn (hmFuncMap[kid]) kTy) with
          | Some k' -> IRReduceCompute (comp, k', seed)
          | None -> e)
     | _ -> e
@@ -517,7 +641,7 @@ let eliminateGenericAliases (modules: IRModule list) : IRModule list =
         // made transparent from inside a body.
         let localIds = localLets |> List.map fst |> Set.ofList
         let declaredTarget (t: IRId) =
-            let f = hmIds.[t]
+            let f = hmIds[t]
             f.Captures.IsEmpty && not (f.Name.StartsWith "__")
         let aliases =
             direct |> Map.toList
@@ -529,7 +653,7 @@ let eliminateGenericAliases (modules: IRModule list) : IRModule list =
             let redirect (e: IRExpr) =
                 match e with
                 | IRVar (id, _) when aliases.ContainsKey id ->
-                    let f = hmIds.[aliases.[id]]
+                    let f = hmIds[aliases[id]]
                     IRVar (f.Id, mkFuncArrow (f.Params |> List.map _.Type) f.RetType)
                 // A body-local alias: its references were redirected (the walk
                 // is bottom-up, so the body is done), and the let goes.
@@ -626,7 +750,7 @@ let rec private learnFromInnerCallsAt (memo: System.Collections.Generic.Dictiona
         iterIRExpr (fun e ->
             learnArrowApp e
             match e with
-            | IRApp (IRVar (fid, _), args, retTy) when fid <> func.Id ->
+            | CallOfNamed (fid, _, args, retTy) when fid <> func.Id ->
                 (match Map.tryFind fid callables with
                  | Some callee when (hasTypeVarsInParams callee || not (concrete retTy))
                                     && callee.Params.Length = args.Length ->
@@ -658,9 +782,9 @@ let rec private learnFromInnerCallsAt (memo: System.Collections.Generic.Dictiona
                                  match memo.TryGetValue key with
                                  | true, l -> l
                                  | _ ->
-                                     memo.[key] <- cb
+                                     memo[key] <- cb
                                      let l = learnFromInnerCallsAt memo (depth + 1) callee callables cb
-                                     memo.[key] <- l
+                                     memo[key] <- l
                                      l
                              substTypeInIRType learned callee.RetType
                      if concrete ret then
@@ -684,6 +808,7 @@ let rec private learnFromInnerCallsAt (memo: System.Collections.Generic.Dictiona
         // purpose: exprTypeIfKnown's HM call-site argument rule declines array
         // reconstruction (tests/Test_Shape.fs), and these answers are only
         // used to name a body-only variable, never to type an argument.
+        // WALKER: evaluator -- array-instance types of cast/math/binop/outer/let built over a body; default exprTypeIfKnown e = the canonical node typing, safe because learnFrom then binds only concrete, not-yet-bound vars, None learns nothing
         let rec bodyTypeIfKnown (e: IRExpr) : IRType option =
             match e with
             | IRUnaryOp (IRCast (et, _), x) ->
@@ -778,7 +903,7 @@ let private learnFromInnerCalls (func: IRFuncDef) (callables: Map<IRId, IRCallab
 let internal refuseArrayApps (funcName: string) (e: IRExpr) : unit =
     iterIRExpr (fun e ->
         match e with
-        | IRApp (IRVar (_, ArrayElem _), _, _) ->
+        | CallOfNamed (_, ArrayElem _, _, _) ->
             raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.ice (
                 $"'{funcName}': a specialization applies an array as a function -- an arrow parameter's array instance was not made at type checking (TypeEnv.ArrowVariant)")))
         | _ -> ()) e
@@ -787,10 +912,49 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
     // The spec is KEYED and NAMED by the call site's bindings; it is
     // SUBSTITUTED with those plus what its inner generic calls teach.
     let bindings = learnFromInnerCalls func callables keyBindings
+    // A RESULT variable no parameter mentions and no call taught (the real counterpart of the element, `abs(x)` over
+    // `x: T`, called where its result was still open -- a kernel body): the body, typed at the parameters, names it.
+    let bindings =
+        let retOpen = substTypeInIRType bindings func.RetType
+        // An arity instance's result is decided by its own machinery (the arity-decided result, learnFromInnerCalls).
+        if (collectInferIds retOpen).IsEmpty || func.Name.Contains "_arity_" then bindings
+        else
+            let bodyTy = typeOf (substTypeInIRExpr bindings func.Body)
+            if (collectInferIds bodyTy).IsEmpty then unifyParamWithArg retOpen bodyTy bindings else bindings
+    // A FOLD KERNEL typed at a variable no parameter mentions (the real counterpart of a generic element:
+    // `reduce(abs(b), (+)) / x` over `b: T^1`, where the result does not name it either): the folded operand's
+    // element, concrete at this instance, names it (D4).
+    let bindings =
+        if func.Name.Contains "_arity_" then bindings
+        else
+            let mutable learned = bindings
+            let learn (e: IRExpr) =
+                match e with
+                | IRReduce (arr, IRVar (_, (FuncElem (kps, _) as kTy)), _)
+                | IRReduceCompute (arr, IRVar (_, (FuncElem (kps, _) as kTy)), _) ->
+                    let kTy = substTypeInIRType learned kTy
+                    match List.tryLast kps with
+                    | Some kElem when not (collectInferIds kTy).IsEmpty ->
+                        match foldOperandElem arr with
+                        | Some el when (collectInferIds el).IsEmpty ->
+                            learned <- unifyParamWithArg (substTypeInIRType learned kElem) el learned
+                        | _ -> ()
+                    | _ -> ()
+                | _ -> ()
+            iterIRExpr learn (substTypeInIRExpr bindings func.Body)
+            learned
+    // A parameter whose type holds a varying extent is typed by its OWN
+    // argument's shape; every other occurrence of the variable reads its
+    // extent at run time.
+    let ownTypes = func.Params |> List.mapi (fun pos p -> ownParamExtents pos (substTypeInIRType bindings p.Type))
+    let ownTypeOf =
+        List.zip func.Params ownTypes
+        |> List.filter (fun (p, _) -> hasVaryingExtent (substTypeInIRType bindings p.Type))
+        |> List.map (fun (p, t) -> (p.VarId, t))
+        |> Map.ofList
+    let bindings = bindings |> Map.map (fun _ t -> settleVarying t)
     let newParams =
-        func.Params |> List.map (fun p ->
-            { p with Type = substTypeInIRType bindings p.Type
-                     VarId = builder.FreshId() })
+        List.zip func.Params ownTypes |> List.map (fun (p, t) -> { p with Type = t; VarId = builder.FreshId() })
     let newRetType = substTypeInIRType bindings func.RetType
     // Rewrite body: substitute types AND remap old param VarIds to new ones
     let varIdRemap =
@@ -822,7 +986,7 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
         let acc = System.Collections.Generic.HashSet<IRId>()
         iterIRExpr (fun e ->
             match e with
-            | IRApp (IRVar (id, _), _, _) -> acc.Add id |> ignore
+            | CallOfNamed (id, _, _, _) -> acc.Add id |> ignore
             | _ -> ()) body
         acc
     // Ids passed as a direct ARGUMENT or composed (`applyG(toint, x)`, `f >>
@@ -918,7 +1082,7 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
         mapIRExpr (fun e ->
             (match e with
              | IRVar (id, _) when callables.ContainsKey id && not (lambdaClones.ContainsKey id) ->
-                 let lam = callables.[id]
+                 let lam = callables[id]
                  if needsClone appliedIds valueRefIds enclosingRemap lam then
                      let cloneId = builder.FreshId()
                      let newCaps =
@@ -930,7 +1094,8 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
                                      match Map.tryFind cap.Id enclosingRemap with
                                      | Some n -> n
                                      | None -> cap.Id
-                             { cap with Id = newId; Type = substTypeInIRType bindings cap.Type })
+                             { cap with Id = newId
+                                        Type = Map.tryFind cap.Id ownTypeOf |> Option.defaultWith (fun () -> substTypeInIRType bindings cap.Type) })
                      // Clone lambda's own params with fresh VarIds (independent
                      // of the parent's param remap). The combined remap
                      // covers both parent's captures-as-our-captures and
@@ -939,7 +1104,7 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
                          lam.Params |> List.map (fun p -> (p.VarId, builder.FreshId())) |> Map.ofList
                      let newParams' =
                          lam.Params |> List.map (fun p ->
-                             { p with VarId = paramRemap.[p.VarId]
+                             { p with VarId = paramRemap[p.VarId]
                                       Type = substTypeInIRType bindings p.Type })
                      // `addAll acc m`: m's entries win. This callable's own
                      // params win over the enclosing clones'; the function's
@@ -955,7 +1120,7 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
                          |> mapIRExpr (fun e2 ->
                              match e2 with
                              | IRVar (id2, ty) when combinedRemap.ContainsKey id2 ->
-                                 IRVar (combinedRemap.[id2], ty)
+                                 IRVar (combinedRemap[id2], Map.tryFind id2 ownTypeOf |> Option.defaultValue ty)
                              | _ -> e2)
                      let newRet = substTypeInIRType bindings lam.RetType
                      let clone =
@@ -966,7 +1131,7 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
                              Captures = newCaps
                              Body = newBody
                              RetType = newRet }
-                     lambdaClones.[id] <- clone
+                     lambdaClones[id] <- clone
                      pendingBodies.Enqueue ((newBody, innerRemap))
              | _ -> ())
             e) scanBody |> ignore
@@ -979,17 +1144,18 @@ let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (buil
     let redirectToClones (e: IRExpr) =
         match e with
         | IRVar (id, _) when lambdaClones.ContainsKey id ->
-            let clone = lambdaClones.[id]
+            let clone = lambdaClones[id]
             let funcTy = mkFuncArrow (clone.Params |> List.map _.Type) clone.RetType
             IRVar (clone.Id, funcTy)
         | _ -> e
     let bodyRewritten =
         mapIRExpr (fun e ->
             match e with
-            | IRVar (id, ty) when varIdRemap.ContainsKey id -> IRVar (varIdRemap.[id], ty)
+            | IRVar (id, ty) when varIdRemap.ContainsKey id ->
+                IRVar (varIdRemap[id], Map.tryFind id ownTypeOf |> Option.defaultValue ty)
             | _ -> redirectToClones e) bodyWithTypes
     for kv in lambdaClones |> Seq.toList do
-        lambdaClones.[kv.Key] <- { kv.Value with Body = mapIRExpr redirectToClones kv.Value.Body }
+        lambdaClones[kv.Key] <- { kv.Value with Body = mapIRExpr redirectToClones kv.Value.Body }
     // Name-mangle by binding signature, using the occurrence-id-independent
     // canonTypeKey so the emitted name matches the HM dedup key exactly (arrays
     // don't collapse to a colliding "T"; see canonTypeKey).
@@ -1176,7 +1342,7 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
             // call sits inside a still-abstract enclosing function (e.g. a
             // pack element's not-yet-concrete type); the fixpoint revisits
             // once the enclosing function is specialized.
-            let origFunc = hmFuncMap.[funcId]
+            let origFunc = hmFuncMap[funcId]
             let paramVarIds =
                 origFunc.Params
                 |> List.fold (fun s p -> Set.union s (collectInferIds p.Type)) Set.empty
@@ -1189,6 +1355,30 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
                     modul.Functions @ (lambdaClones |> List.ofSeq)
                     |> List.map (fun f -> (f.Id, f))
                     |> Map.ofList
+                // A RESULT variable no parameter mentions (the real counterpart of the element, abs(x) over x: T,
+                // the checker's Subst.RealPartVar) is decided by the call: its concrete result type names it. Learned
+                // for the substitution only, never the key (the arguments decide it).
+                let bindingMap =
+                    let retOpen = substTypeInIRType bindingMap origFunc.RetType
+                    if (collectInferIds retOpen).IsEmpty || origFunc.Name.Contains "_arity_" then bindingMap
+                    else
+                        let mutable learned = bindingMap
+                        let learn (e: IRExpr) =
+                            match e with
+                            | CallOfNamed (fid, _, args, retTy) when fid = funcId && args.Length = origFunc.Params.Length
+                                                                    && (collectInferIds retTy).IsEmpty ->
+                                let b =
+                                    List.zip origFunc.Params args
+                                    |> List.fold (fun m (p, a) ->
+                                        match hmArgType a with
+                                        | Some t -> unifyParamWithArg p.Type t m
+                                        | None -> m) Map.empty
+                                if b.Count = bindingMap.Count && Map.forall (fun k v -> Map.tryFind k bindingMap |> Option.map canonTypeKey = Some (canonTypeKey v)) b then
+                                    learned <- unifyParamWithArg retOpen retTy learned
+                            | _ -> ()
+                        modul.Functions |> List.iter (fun f -> iterIRExpr learn f.Body)
+                        modul.Bindings |> List.iter (fun b -> iterIRExpr learn b.Value)
+                        learned
                 let (spec, clones) = specializeHMFunction origFunc bindingMap builder availableCallables
                 specMap <- Map.add key spec specMap
                 lambdaClones.AddRange(clones)
@@ -1207,8 +1397,8 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
     //    Same logic as before, but operating against a complete spec map.
     let rewriteCallSite e =
         match e with
-        | IRApp (IRVar (funcId, _), args, _) when hmFuncMap.ContainsKey funcId ->
-            let func = hmFuncMap.[funcId]
+        | CallOfNamed (funcId, _, args, _) when hmFuncMap.ContainsKey funcId ->
+            let func = hmFuncMap[funcId]
             let bindings =
                 if args.Length <> func.Params.Length then Map.empty
                 else
@@ -1258,8 +1448,8 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
             let acc = System.Collections.Generic.List<int * IRType>()
             iterIRExpr (fun e ->
                 match e with
-                | IRApp (IRVar (funcId, _), args, retTy) when hmFuncMap.ContainsKey funcId ->
-                    let func = hmFuncMap.[funcId]
+                | CallOfNamed (funcId, _, args, retTy) when hmFuncMap.ContainsKey funcId ->
+                    let func = hmFuncMap[funcId]
                     if args.Length = func.Params.Length then
                         let b =
                             List.zip func.Params args
@@ -1279,7 +1469,7 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
         |> List.choose (fun (k, v) ->
             match v with
             | IRTInfer _ -> None  // self-binding; ignore
-            | _ -> Some (k, v))
+            | _ -> Some (k, settleVarying v))
     let allObservedBindings : (int * IRType) list =
         let fromFns =
             modul.Functions |> List.collect (fun f -> collectAllBindingsFromExpr f.Body)
@@ -1364,7 +1554,7 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
                 | Some ty when Set.isEmpty (collectInferIds ty) -> unifyParamWithArg newType ty Map.empty
                 | _ -> Map.empty
             let finalType = substTypeInIRType resultBindings newType
-            if Set.isEmpty (collectInferIds finalType) then boundTypes.[b.Id] <- finalType
+            if Set.isEmpty (collectInferIds finalType) then boundTypes[b.Id] <- finalType
             { b with Type = finalType; Value = substTypeInIRExpr resultBindings value })
     // A BINDING OF AN ARITY-DECIDED RESULT APPLIED AT TYPE CHECKING (D4):
     // `let o = outer(x, y)` then `o(1)`. Its rank was unknown when `o(1)` was
@@ -1374,7 +1564,7 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
     // types it up front (arityResultClash names the other half).
     (let decidedSpecs =
         specMap |> Map.toList |> List.choose (fun ((fid, _), spec) ->
-            let f = hmFuncMap.[fid]
+            let f = hmFuncMap[fid]
             let paramIds = f.Params |> List.fold (fun s p -> Set.union s (collectInferIds p.Type)) Set.empty
             if f.Name.Contains "_arity_"
                && (collectInferIds f.RetType |> Set.exists (fun v -> not (paramIds.Contains v))) then
@@ -1384,20 +1574,20 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
      // An instance whose result nothing learned is refused here whether or
      // not a call site was rewritten to it.
      for ((fid, _), spec) in Map.toList specMap do
-        if decidedSpecs.ContainsKey spec.Id then arityResultClash (IR.declSpanOf hmFuncMap.[fid].SourceName) hmFuncMap.[fid] spec spec.RetType
+        if decidedSpecs.ContainsKey spec.Id then arityResultClash (IR.declSpanOf (hmFuncMap[fid].SourceName)) (hmFuncMap[fid]) spec spec.RetType
      if not decidedSpecs.IsEmpty then
         let holders =
             newBindings |> List.choose (fun b ->
                 match b.Value with
-                | IRApp (IRVar (sid, _), _, _) when decidedSpecs.ContainsKey sid -> Some (b.Id, (b.Name, decidedSpecs.[sid]))
+                | CallOfNamed (sid, _, _, _) when decidedSpecs.ContainsKey sid -> Some (b.Id, (b.Name, decidedSpecs[sid]))
                 | _ -> None)
             |> Map.ofList
         if not holders.IsEmpty then
             let check (e: IRExpr) =
                 iterIRExpr (fun n ->
                     match n with
-                    | IRApp (IRVar (id, ArrayElem _), _, _) when holders.ContainsKey id ->
-                        let (name, f) = holders.[id]
+                    | CallOfNamed (id, ArrayElem _, _, _) when holders.ContainsKey id ->
+                        let (name, f) = holders[id]
                         raise (Blade.Diagnostics.BladeDiagnosticException (
                                 Blade.Diagnostics.mkError "BL3009" Blade.Diagnostics.PhTypes (IR.declSpanOf name)
                                     ($"`{name}` holds the result of `{f.SourceName}`, whose rank only its instance "
@@ -1707,6 +1897,71 @@ let resolveTypedZerosModule (structFields: string -> (string * IRType) list opti
         Functions = modul.Functions |> List.map (fun f -> { f with Body = rewrite f.Body })
         Bindings = modul.Bindings |> List.map (fun b -> { b with Value = rewrite b.Value }) }
 
+/// Post-monomorphization: `conj` of a REAL value is the value (a generic body writes `c * conj(c)` for |c|^2 so one
+/// spelling serves real and complex instances, stdlib/stats.blade): at a real instance the conjugate is dropped, so
+/// no conjugated copy is made and the product folds as `c * c` always did.
+let elideRealConjugatesModule (modul: IRModule) : IRModule =
+    let isReal (t: IRType) =
+        match IR.stripUnits t with
+        | IRTScalar (ETFloat32 | ETFloat64 | ETInt32 | ETInt64) -> true
+        | _ -> false
+    let resolve (e: IRExpr) : IRExpr =
+        match e with
+        | IRArrayConjugate x ->
+            (match exprTypeIfKnown x with
+             | Some (ArrayElem a) when isReal a.ElemType -> x
+             | _ -> e)
+        | IRUnaryOp (IRConj, x) ->
+            (match exprTypeIfKnown x with
+             | Some t when isReal t -> x
+             | _ -> e)
+        | _ -> e
+    let has =
+        let mutable hit = false
+        let scan (b: IRExpr) = if not hit then iterIRExpr (fun e -> match e with IRArrayConjugate _ | IRUnaryOp (IRConj, _) -> hit <- true | _ -> ()) b
+        modul.Functions |> List.iter (fun f -> scan f.Body)
+        modul.Bindings |> List.iter (fun b -> scan b.Value)
+        hit
+    if not has then modul
+    else
+        { modul with
+            Functions = modul.Functions |> List.map (fun f -> { f with Body = mapIRExpr resolve f.Body })
+            Bindings = modul.Bindings |> List.map (fun b -> { b with Value = mapIRExpr resolve b.Value }) }
+
+/// Post-monomorphization: each TYPE-VARIABLE CAST (`T(n)` in a generic body, IR.typeVarCastCarrier) becomes the
+/// ordinary cast to its instance's element (formalism 2.4: defined for Float32, Float64, Complex64 and Complex128
+/// instances; the call judgment refused any other, GOFloatInstanceCast). Its unit is the OPERAND's (a cast converts
+/// the value type only), so a count converted at a `Float64<meters>` instance is a plain Float64. Runs right after
+/// monomorphization, before any pass that reads an IRZero: no carrier survives it. A carrier whose result is still
+/// open, or not a floating element, is refused here (BL3019) -- the backstop of the call judgment.
+let resolveTypeVarCastsModule (modul: IRModule) : IRModule =
+    let resolve (e: IRExpr) : IRExpr =
+        match e with
+        | TypeVarCast (arg, resultTy, loc) ->
+            match IR.stripUnits resultTy with
+            | IRTScalar ((ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as et) -> IRUnaryOp (IRCast (et, loc), arg)
+            // Still open: the generic declaration itself, which no instance runs (monomorphization replaced its uses;
+            // an open carrier that reached a back end would be IRValidate's unresolved variable, BL6001).
+            | other when not (collectInferIds other).IsEmpty -> e
+            | other ->
+                let span = if isNull loc then Blade.Ast.noSpan else loc.Span
+                let shown = match other with IRTScalar et -> castNameOf et | _ -> "not a scalar"
+                raise (Blade.Diagnostics.BladeDiagnosticException (
+                    Blade.Diagnostics.mkError "BL3019" Blade.Diagnostics.PhTypes span
+                        $"a type-variable cast converts to a floating-point instance only (Float32, Float64, Complex64, Complex128); this instance's element is {shown}. Convert the argument at the call (Float64(xs))"))
+        | _ -> e
+    let has =
+        let mutable hit = false
+        let scan (b: IRExpr) = if not hit then iterIRExpr (fun e -> match e with TypeVarCast _ -> hit <- true | _ -> ()) b
+        modul.Functions |> List.iter (fun f -> scan f.Body)
+        modul.Bindings |> List.iter (fun b -> scan b.Value)
+        hit
+    if not has then modul
+    else
+        { modul with
+            Functions = modul.Functions |> List.map (fun f -> { f with Body = mapIRExpr resolve f.Body })
+            Bindings = modul.Bindings |> List.map (fun b -> { b with Value = mapIRExpr resolve b.Value }) }
+
 /// Post-monomorphization: a FUSED `(*)` FOLD's implicit seed, the identity
 /// `1`, at its instance's type. The checker seeds a `(*)` fold over an
 /// element still OPEN in a generic body (`reduce(method_for(v) <@> k, (*))`
@@ -1728,19 +1983,24 @@ let adaptFoldOneSeedsModule (modul: IRModule) : IRModule =
         match exprTypeIfKnown k with
         | Some (FuncElem (_, ret)) -> Some ret
         | _ -> None
+    // the seed's `1.0`, bare or under the unseeded mark / guard a `(*)` fold
+    // with no starting value carries (design-finding note 4): the mark stays
+    let adapt (k: IRExpr) (s: IRExpr) : IRExpr =
+        let one () = kernelRet k |> Option.bind oneFor
+        match s with
+        | IRLit (IRLitFloat 1.0) -> one () |> Option.defaultValue s
+        | IRUnseededSeed (IRLit (IRLitFloat 1.0), ty, r) ->
+            (match one () with Some o -> IRUnseededSeed (o, ty, r) | None -> s)
+        | IRNonEmptySeed (IRLit (IRLitFloat 1.0)) ->
+            (match one () with Some o -> IRNonEmptySeed o | None -> s)
+        | _ -> s
     let resolve (e: IRExpr) : IRExpr =
         match e with
-        | IRReduceCompute (comp, k, IRLit (IRLitFloat 1.0)) ->
-            (match kernelRet k |> Option.bind oneFor with
-             | Some one -> IRReduceCompute (comp, k, one)
-             | None -> e)
         | IRReduceCompute (comp, (IRTuple ks as kt), IRTuple seeds) when ks.Length = seeds.Length ->
-            let seeds' =
-                List.map2 (fun k s ->
-                    match s with
-                    | IRLit (IRLitFloat 1.0) -> kernelRet k |> Option.bind oneFor |> Option.defaultValue s
-                    | _ -> s) ks seeds
-            IRReduceCompute (comp, kt, IRTuple seeds')
+            IRReduceCompute (comp, kt, IRTuple (List.map2 adapt ks seeds))
+        | IRReduceCompute (comp, k, seed) ->
+            let seed' = adapt k seed
+            if obj.ReferenceEquals(seed', seed) then e else IRReduceCompute (comp, k, seed')
         | _ -> e
     { modul with
         Functions = modul.Functions |> List.map (fun f -> { f with Body = mapIRExpr resolve f.Body })
@@ -1775,7 +2035,7 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
         let isKey (e: IRExpr) =
             let elem (t: IRType) =
                 match IR.stripUnits t with
-                | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), IRefNamed tag) -> intEnumTags.Contains tag
+                | IntTaggedIndex tag -> intEnumTags.Contains tag
                 | _ -> false
             match exprTypeIfKnown e with
             | Some (ArrayElem at) -> elem at.ElemType
@@ -1830,7 +2090,7 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
         // display -- would read the positions and is refused, BL4003.
         let tagOf (t: IRType) =
             match IR.stripUnits t with
-            | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), IRefNamed tag) when intEnumTags.Contains tag -> Some tag
+            | IntTaggedIndex tag when intEnumTags.Contains tag -> Some tag
             | _ -> None
         let structFields =
             allTypes |> List.choose (function IRTDStruct (n, fs) -> Some (n, fs) | _ -> None) |> List.distinctBy fst |> Map.ofList
@@ -1850,11 +2110,11 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
         let rec typeOf (e: IRExpr) : IRType option =
             let structural =
                 match e with
-                | IRVar (id, _) when paramTypes.ContainsKey id -> Some paramTypes.[id]
+                | IRVar (id, _) when paramTypes.ContainsKey id -> Some (paramTypes[id])
                 // A let-bound local of the body (a match's scrutinee temp):
                 // the type of the value it is bound to, through the same rules.
                 | IRVar (id, _) when letValues.ContainsKey id && letVisiting.Add id ->
-                    let r = typeOf letValues.[id]
+                    let r = typeOf (letValues[id])
                     letVisiting.Remove id |> ignore
                     r
                 // `t[0]` over a generic `t: T` (a pack read, or an index the
@@ -1928,7 +2188,7 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
             | IRPatTuple ps, IRTTuple ts when ps.Length = ts.Length ->
                 List.zip ps ts |> List.tryPick (fun (q, u) -> litAtKey q u)
             | IRPatStruct (_, flds), IRTNamed sn when structFields.ContainsKey sn ->
-                let fs = structFields.[sn]
+                let fs = structFields[sn]
                 flds |> List.tryPick (fun (n, q) ->
                     match fs |> List.tryFind (fun (fn, _) -> fn = n) with
                     | Some (_, u) -> litAtKey q u
@@ -1937,11 +2197,11 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
         let checkSpecialized (f: IRCallable) =
             let fname = f.SourceName
             paramTypes.Clear()
-            f.Params |> List.iter (fun p -> paramTypes.[p.VarId] <- p.Type)
+            f.Params |> List.iter (fun p -> paramTypes[p.VarId] <- p.Type)
             letValues.Clear()
             iterIRExpr (fun e ->
                 match e with
-                | IRLet (id, v, _) -> letValues.[id] <- v
+                | IRLet (id, v, _) -> letValues[id] <- v
                 | _ -> ()) f.Body
             let judge (e: IRExpr) =
                 let (ExprShape (children, _)) = e
@@ -1972,7 +2232,7 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
                         | _ -> false
                     match e with
                     | IRLet _ | IRApp _ | IRTuple _ | IRStructLit _ | IRArrayLit _ | IRTupleCons _ | IRTupleProj _
-                    | IRTupleDecons _ | IRFieldAccess _ | IRIf _ | IRSequence _ | IRAssign _ | IRCompute _ | IRPure _
+                    | IRTupleDecons _ | IRFieldAccess _ | IRIf _ | IRSequence _ | IRAssignAt _ | IRCompute _ | IRPure _
                     | IRBind _ | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _ | IRZip _ | IRExtent _ | IRRank _
                     | IRMask _ | IRGroupKeys _ | IRGroupBy _ | IRUnique _ | IRStack _ | IRJoin _
                     | IRTranspose _ | IRSlice _ | IRCurry _ | IRSubset _ | IRReverse _ | IRPolyIndex _ | IRPolyTail _
@@ -1985,7 +2245,7 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
                             | _ -> false
                         let slots =
                             match exprTypeIfKnown arr with
-                            | Some (ArrayElem at) -> at.IndexTypes |> List.map (fun ix -> ix.Tag)
+                            | Some (ArrayElem at) -> at.IndexTypes |> List.map (_.Tag)
                             | _ -> []
                         idxs |> List.iteri (fun k ix ->
                             match keyTag ix with
@@ -2015,10 +2275,65 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
                         refuseIn fname span tag $"the operator {op}"
                     | IRUnaryOp (op, _) -> refuseIn fname Blade.Ast.noSpan tag $"the operation {op}"
                     | _ ->
-                        let kind = (sprintf "%A" e).Split([| ' '; '\n'; '\r'; '(' |], System.StringSplitOptions.RemoveEmptyEntries).[0]
+                        let kind = (Microsoft.FSharp.Reflection.FSharpValue.GetUnionFields(e, typeof<IRExpr>) |> fst).Name
                         refuseIn fname Blade.Ast.noSpan tag $"the operation {kind}"
             iterIRExpr judge f.Body
         modul.Functions |> List.filter (fun f -> f.Name.Contains "_HM") |> List.iter checkSpecialized
+
+/// Post-monomorphization: the EMPTY-PACK ARM of an arity-polymorphic function (`| 0 -> 1.0` in `cp(a: Poly<T^1>)`)
+/// is its own zero-parameter specialization (`cp_arity_0`), which no instance's types reach, so its literal stayed a
+/// Float64 at a Float32 instance and g++ refused the narrowing (BL9002; ledger G455). When that body is a
+/// literal-only expression, every call of it is replaced by the literal itself -- the value it returns -- which then
+/// takes its partner's width like any literal beside a generic operand (adaptFloatLiteralsModule, next).
+let inlineLiteralArityBasesModule (modul: IRModule) : IRModule =
+    // WALKER: whitelist -- admits literal-only trees (a number, its negation, a math intrinsic, + - * / of them); default false =
+    // "not a literal body", safe because such a call is simply left as the call it was
+    let rec literalTree (e: IRExpr) =
+        match e with
+        | IRLit (IRLitFloat _ | IRLitFloat32 _ | IRLitInt _) -> true
+        | IRUnaryOp ((IRNeg | IRMath _), x) -> literalTree x
+        | IRBinOp (IRElementwise, (IRAdd | IRSub | IRMul | IRDiv), l, r, _) -> literalTree l && literalTree r
+        | _ -> false
+    let emptyPack = modul.Functions |> List.filter (fun f -> f.Name.Contains "_arity_" && f.Params.IsEmpty)
+    let bases =
+        emptyPack
+        |> List.filter (fun f -> literalTree f.Body)
+        |> List.map (fun f -> f.Id, f.Body)
+        |> Map.ofList
+    // An empty-pack arm that COMPUTES its Float64 value (not a literal) beside a Float32 instance's operand has no
+    // width to take: refused, coded, instead of reaching g++ as a narrowing (BL9002).
+    let computed =
+        emptyPack
+        |> List.filter (fun f -> not (literalTree f.Body) && IR.stripUnits f.RetType = IRTScalar ETFloat64)
+        |> List.map (fun f -> f.Id, f)
+        |> Map.ofList
+    if not computed.IsEmpty then
+        let narrow (e: IRExpr) =
+            match exprTypeIfKnown e |> Option.map IR.stripUnits with
+            | Some (IRTScalar (ETFloat32 | ETComplex64)) -> true
+            | Some (ArrayElem a) -> (match IR.stripUnits a.ElemType with IRTScalar (ETFloat32 | ETComplex64) -> true | _ -> false)
+            | _ -> false
+        let check (e: IRExpr) =
+            match e with
+            | IRBinOp (_, _, (CallOfNamed (id, _, [], _)), other, loc)
+            | IRBinOp (_, _, other, (CallOfNamed (id, _, [], _)), loc) when computed.ContainsKey id && narrow other ->
+                let f = computed[id]
+                let span = if isNull loc then Blade.Ast.noSpan else loc.Span
+                raise (Blade.Diagnostics.BladeDiagnosticException (
+                    Blade.Diagnostics.mkError "BL3020" Blade.Diagnostics.PhTypes span
+                        $"implicit numeric conversion: the empty-pack arm of '{f.SourceName}' computes a Float64 value, and this instance's operands are Float32 -- write the arm as a literal (it then takes the instance's width) or convert the arguments to Float64"))
+            | _ -> ()
+        modul.Functions |> List.iter (fun f -> iterIRExpr check f.Body)
+        modul.Bindings |> List.iter (fun b -> iterIRExpr check b.Value)
+    if bases.IsEmpty then modul
+    else
+        let resolve (e: IRExpr) : IRExpr =
+            match e with
+            | CallOfNamed (id, _, [], _) when bases.ContainsKey id -> bases[id]
+            | _ -> e
+        { modul with
+            Functions = modul.Functions |> List.map (fun f -> { f with Body = mapIRExpr resolve f.Body })
+            Bindings = modul.Bindings |> List.map (fun b -> { b with Value = mapIRExpr resolve b.Value }) }
 
 /// Post-monomorphization: FLOAT LITERALS ARE WIDTH-POLYMORPHIC (formalism
 /// 2.4: `a32 * 1.0` stays Float32), and the checker adapts a literal to a
@@ -2048,6 +2363,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
     // rebuilt WHOLE at Float32 from its doubles -- not just a bare leaf -- so
     // a Float32 instance computes the constant in Float32, as the explicit
     // Float32 spelling does.
+    // WALKER: whitelist -- admits int-literal-only trees (lit, neg, + - * / % ^); default false = "not a literal tree", safe because misfitAt / narrowLit / floatTree then neither narrow nor refuse, the literal keeps its width
     let rec intLiteralTree (e: IRExpr) =
         match e with
         | IRLit (IRLitInt _) -> true
@@ -2055,6 +2371,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
         | IRBinOp (IRElementwise, (IRAdd | IRSub | IRMul | IRDiv | IRMod | IRCaret), l, r, _) ->
             intLiteralTree l && intLiteralTree r
         | _ -> false
+    // WALKER: whitelist -- rebuilds a float-literal-only tree at Float32; default None = "not narrowable", safe because adapt then leaves the tree at its written width (admitted set equals floatTree's, misfit checked first)
     let rec narrowLit (e: IRExpr) : IRExpr option =
         match e with
         | IRLit (IRLitFloat v) -> Some (IRLit (IRLitFloat32 (float32 v)))
@@ -2072,11 +2389,12 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
     // Integer trees need the same per-instance treatment. Cast EACH leaf,
     // so Int32 overflow happens before a later division, not at the result.
     // Existing casts are barriers: this only retypes width-flexible literals.
+    // WALKER: whitelist -- casts each fitting int leaf of a literal-only tree to Int32; default None = "not narrowable", safe because adapt then leaves the tree wide; Some only when every leaf fits
     let rec narrowInt (e: IRExpr) : IRExpr option =
         let at32 x = IRUnaryOp (IRCast (ETInt32, SrcLoc.Nowhere), x)
         match e with
         | IRLit (IRLitInt n) when n >= int64 System.Int32.MinValue && n <= int64 System.Int32.MaxValue -> Some (at32 e)
-        | IRUnaryOp (IRNeg, IRLit (IRLitInt 2147483648L)) -> Some (at32 (IRLit (IRLitInt -2147483648L)))
+        | NegIntLit 2147483648L -> Some (at32 (IRLit (IRLitInt -2147483648L)))
         | IRUnaryOp (IRNeg, x) -> narrowInt x |> Option.map (fun x' -> IRUnaryOp (IRNeg, x'))
         | IRBinOp (IRElementwise, (IRAdd | IRSub | IRMul | IRDiv | IRMod | IRCaret as op), l, r, loc) ->
             match narrowInt l, narrowInt r with
@@ -2095,14 +2413,16 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
     // Every narrowing this pass would attempt instead REFUSES such a tree
     // (BL3020, LiteralDefaults.misfitMessage): the first leaf that does not
     // fit, a negated literal judged whole (`-2147483648` fits Int32).
+    // WALKER: whitelist -- finds the first int leaf that does not fit Int32; default None, safe because misfitAt runs it only on trees intLiteralTree admitted, whose every node is a listed arm
     let rec intMisfit (e: IRExpr) : string option =
         match e with
         | IRLit (IRLitInt n) when not (LiteralDefaults.intFits ETInt32 n) -> Some (LiteralDefaults.intText n)
-        | IRUnaryOp (IRNeg, IRLit (IRLitInt n)) ->
+        | NegIntLit n ->
             if LiteralDefaults.intFits ETInt32 (-n) then None else Some ("-" + LiteralDefaults.intText n)
         | IRUnaryOp (IRNeg, x) -> intMisfit x
         | IRBinOp (IRElementwise, _, l, r, _) -> intMisfit l |> Option.orElseWith (fun () -> intMisfit r)
         | _ -> None
+    // WALKER: whitelist -- admits float-literal-only trees (lit, neg/math, + - * / math2, ^ int); default false = "not a literal tree", safe because adapt / misfitAt then neither refuse nor narrow (narrowLit admits the same set)
     let rec floatTree (e: IRExpr) =
         match e with
         | IRLit (IRLitFloat _) -> true
@@ -2110,6 +2430,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
         | IRBinOp (IRElementwise, (IRAdd | IRSub | IRMul | IRDiv | IRMath2 _), l, r, _) -> floatTree l && floatTree r
         | IRBinOp (IRElementwise, IRCaret, l, r, _) -> floatTree l && (floatTree r || intLiteralTree r)
         | _ -> false
+    // WALKER: whitelist -- finds the first float leaf that misfits Float32; default None, safe because adapt and misfitAt run it only on trees floatTree admitted, every node of which is a listed arm
     let rec floatMisfit (e: IRExpr) : string option =
         match e with
         | IRLit (IRLitFloat v) when not (LiteralDefaults.floatFits ETFloat32 v) -> Some (LiteralDefaults.floatText v)
@@ -2164,6 +2485,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
                 | _ -> None
             // (G275: the marker may sit anywhere in a literal-only tree --
             // `v * (1e-400 + 1.0)` -- and is judged by its own spelling there.)
+            // WALKER: whitelist -- finds a degenerate-literal marker in a literal tree; default None, safe because degenerateAt runs it only when literalOnly admitted the tree, and literalOnly admits exactly find's arms
             let rec find (e: IRExpr) : string option =
                 match marker e with
                 | Some t -> Some t
@@ -2176,6 +2498,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
                 | _ -> None
             // only inside a LITERAL-ONLY tree (a non-literal leaf is the
             // partner of its own operator, judged there)
+            // WALKER: whitelist -- admits literal-only trees incl. the degenerate marker; default false = "has a non-literal leaf", safe because degenerateAt then defers to the leaf's own operator (adapt visits every binop) and narrowLit does not narrow such a tree
             let rec literalOnly (e: IRExpr) =
                 match e with
                 | IRLit (IRLitFloat _ | IRLitInt _) -> true
@@ -2189,7 +2512,7 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
             | None -> if literalOnly tree then find tree else None
     let adapt (e: IRExpr) : IRExpr option =
         match e with
-        | IRBinOp ((IRElementwise | IROuter) as mode, op, l, r, loc) when (match op with IRMath2 _ -> false | _ -> true) ->
+        | IRBinOp ((IRElementwise | IROuter) as mode, op, l, r, loc) ->
             // R19 / G275 (2): a float literal tree beside a narrow partner is
             // judged BEFORE it is narrowed -- narrowLit rounds any double, so
             // `z * 1e100` over a Float32 `z` (a let-bound lambda's parameter
@@ -2327,7 +2650,7 @@ let internal rebindThroughClosuresWith
         (builder: IRBuilder) (resolve: IRId -> IRCallable option)
         (renames: Map<IRId, IRId * string>) (body: IRExpr) : IRExpr * IRCallable list =
     let env = System.Collections.Generic.Dictionary<IRId, IRId * string>()
-    for KeyValue (k, v) in renames do env.[k] <- v
+    for KeyValue (k, v) in renames do env[k] <- v
     let cloneOf = System.Collections.Generic.Dictionary<IRId, IRCallable>()
     let clones = System.Collections.Generic.List<IRCallable>()
     let callablesIn (e: IRExpr) = collectVarRefsIR e |> Set.toList |> List.choose resolve
@@ -2359,14 +2682,14 @@ let internal rebindThroughClosuresWith
             let ps =
                 c.Params |> List.map (fun p ->
                     let nid = builder.FreshId()
-                    env.[p.VarId] <- (nid, $"__fz{nid}")
+                    env[p.VarId] <- (nid, $"__fz{nid}")
                     onFresh nid p.VarId
                     { p with VarId = nid; Name = $"__fz{nid}" })
             iterIRExpr (fun x ->
                 match x with
                 | IRLet (id, _, _) when not (env.ContainsKey id) ->
                     let nid = builder.FreshId()
-                    env.[id] <- (nid, $"__v{nid}")
+                    env[id] <- (nid, $"__v{nid}")
                     onFresh nid id
                 | _ -> ()) c.Body
             let caps =
@@ -2377,9 +2700,9 @@ let internal rebindThroughClosuresWith
             // registered BEFORE its body is rewritten, so a self-reference
             // (or a cycle back to it) names the clone
             let shell = { c with Id = cid; Name = $"__lambda_{cid}"; Params = ps; Captures = caps }
-            cloneOf.[c.Id] <- shell
+            cloneOf[c.Id] <- shell
             let k = { shell with Body = rewrite c.Body }
-            cloneOf.[c.Id] <- k
+            cloneOf[c.Id] <- k
             clones.Add k
             k
     let body' = rewrite body
@@ -2412,7 +2735,7 @@ let internal freshenCallableWith (builder: IRBuilder) (resolve: IRId -> IRCallab
             @ (letBinders |> List.map (fun (o, n) -> (o, (n, $"__v{n}")))))
     let params' =
         ik.Params |> List.map (fun p ->
-            let (nid, nm) = renames.[p.VarId]
+            let (nid, nm) = renames[p.VarId]
             { p with VarId = nid; Name = nm })
     let (body', clones) = rebindThroughClosures builder resolve renames ik.Body
     params', body', clones
@@ -2441,113 +2764,568 @@ let internal nestedCapturesOwnBinder (resolve: IRId -> IRCallable option) (c: IR
 let internal freshenCallable (builder: IRBuilder) (ik: IRCallable) : IRParam list * IRExpr =
     let (ps, body, _) = freshenCallableWith builder (fun _ -> None) ik
     ps, body
+// ---- lowerArrayBinOpsModule's pieces ------------------------------------------
+/// One run of lowerArrayBinOpsModule over a module: the operator kernels it
+/// mints, the function or binding being rewritten, and the capture tables.
+type private ArrayBinOps =
+    { Builder: IRBuilder
+      NewLambdas: System.Collections.Generic.List<IRCallable>
+      /// The function or binding being rewritten (the old `let mutable scope`).
+      Scope: string option ref
+      CallableOf: System.Collections.Generic.Dictionary<IRId, IRCallable>
+      SourceNames: System.Collections.Generic.Dictionary<IRId, string>
+      LocalLets: System.Collections.Generic.HashSet<IRId> }
+
+// The function or binding being rewritten: an operator kernel minted here
+// prints as its operator's function in it (`(/) in r`), as Lowering's own
+// operator kernels do -- never as its emitted `__lambda_<id>`.
+let private abShownAs (ab: ArrayBinOps) (what: string) (lam: IRCallable) : IRCallable =
+    { lam with SourceName = anonymousCallableName ab.Scope.Value what }
+// Distinct identity per distinct operand var so codegen's symmetry
+// deduction treats `A_0 + A_1` as two different arrays (and `A_0 + A_0` as
+// the same array -- correct commutative collapse).
+// Operand type, seeing through a `|> compute` wrapper so a *nested* array
+// binop -- whose inner rewrite already produced `IRCompute(IRApplyCombinator)`
+// (an array-typed, but not CarriedType-tagged, node) -- is still recognized
+// as an array operand by the enclosing binop (`A[0] + A[1] + A[2]`).
+// WALKER: spine -- follows compute/let to the yielded operand type (carried, else a scalar exprTypeIfKnown); default None = "not a known operand", safe because abRewrite / abIsArrayBinOpTrigger then leave the op raw (g++ BL9002, never a wrong rewrite)
+let rec private abOperandType e =
+    match e with
+    | IRCompute inner -> abOperandType inner
+    // See through a let (e.g. the scalar-materialization wrapper a nested
+    // array-scalar broadcast produces) to the value it ultimately yields.
+    | IRLet (_, _, body) -> abOperandType body
+    // An `if` / `match` choosing between ARRAY operands of one type (`(if c
+    // then args[0] else args[1]) + args[1]` over an array pack; K10 finding
+    // G351): its arms' type. It answered None, the op stayed raw and reached
+    // g++ (BL9002, "no match for 'operator+'") in both compiled lanes. Arrays
+    // only: a scalar choice keeps the default's answer, as before.
+    | IRIf (_, a, b) when (match abOperandType a, abOperandType b with
+                           | Some (ArrayElem _ as ta), Some tb -> ta = tb
+                           | _ -> false) -> abOperandType a
+    | IRMatch (_, (c0 :: _ as cases)) when (match abOperandType c0.Body with
+                                            | Some (ArrayElem _ as t0) -> cases |> List.forall (fun c -> abOperandType c.Body = Some t0)
+                                            | _ -> false) -> abOperandType c0.Body
+    // The whole-array negation / conjugation the unary lift below makes of
+    // `-args[0]` (type-preserving): `-args[0] + args[1]` reached g++ the
+    // same way (BL9002).
+    | IRArrayNegate x | IRArrayConjugate x when (match abOperandType x with Some (ArrayElem _) -> true | _ -> false) ->
+        abOperandType x
+    | CarriedType ty -> Some ty
+    // A SCALAR operand that is a construction over known operands rather
+    // than a node carrying a type -- `sqrt(lmean(v * v))` (a math
+    // intrinsic over a call), `lmean(v) * lmean(u)` (a scalar binop) --
+    // in a generic body where `lmean : T^1 -> T^0`. Its type is an
+    // inference variable when the checker meets the op, so the checker
+    // leaves the op for this pass; reading only `CarriedType` here
+    // answered None, nothing rewrote it, and the raw `Array op double`
+    // reached g++ (BL9002: "no match for 'operator/'"). exprTypeIfKnown's
+    // scalar rules are the checker's own, and every leaf still comes
+    // from a carried type. SCALARS ONLY: an array answer from it would
+    // widen which array operands this pass rewrites.
+    | e ->
+        match exprTypeIfKnown e with
+        | Some (AnyPrimElem et) -> Some (IRTScalar et)
+        | _ -> None
+// The scalar unary ops a generic body applies to a value of its own
+// signature type (`-x`, `sqrt(x)`, `Float64(x)`, `real(x)` over `x: T`):
+// the checker typed each as a SCALAR op on an open variable, and a clone
+// that makes `T` an array must lift it the way the checker lifts the op
+// over a concrete array (TExprArrayNegate / TExprArrayConjugate, the
+// `cos <@> A` map). Left raw, `-arr` and `std::sqrt(arr)` reached g++
+// (BL9002) and the interpreter refused them.
+let private abIsLiftableUnary (uop: IRUnaryOp) =
+    match uop with
+    | IRNeg | IRConj | IRReal | IRImag | IRArg | IRMath _ | IRCast _ -> true
+    | IRNot -> false
+// TRIGGER PRE-SCAN. `rewrite` below fires on exactly three operand-type
+// pairs -- (array, array), (array, scalar), (scalar, array) -- so a module
+// with no array-typed elementwise binop anywhere cannot be changed by this
+// pass, and rebuilding every function body and binding value to discover
+// that is pure waste (post-TypeCheck, almost every `x + y` over arrays is
+// ALREADY a combinator; this pass exists only for pack elements whose array
+// type resolves after monomorphization).
+//
+// Deliberately an OVER-approximation: `Some _, Some (ArrayElem _)` also
+// admits pairs `rewrite` falls through on, which costs a no-op pass, never
+// a missed rewrite. Nesting is covered because the pass is bottom-up: an
+// outer binop only becomes array-typed once an INNER one was rewritten, and
+// that inner one is itself a trigger in the un-rewritten tree.
+let private abIsArrayBinOpTrigger (e: IRExpr) : bool =
+    match e with
+    | IRBinOp ((IRElementwise | IROuter), _, l, r, _) ->
+        (match abOperandType l, abOperandType r with
+         | Some (ArrayElem _), Some _ | Some _, Some (ArrayElem _) -> true
+         | _ -> false)
+    // The lowering-time broadcast's `let s = <scalar> in <map>` (see the
+    // `rewrite` arm that rebuilds it).
+    | IRLet (_, _, IRApp (IRObjectFor _, [ _ ], _)) -> true
+    // A binary array op lowered before arity specialization may now
+    // have a scalar base-case operand. Its original loop shape is stale.
+    | IRApp (IRObjectFor _, [IRTuple [_; _]], _) -> true
+    // A scalar unary op over an operand the clone made an array (see the
+    // `rewrite` arm `liftUnary`).
+    | IRUnaryOp (uop, x) when abIsLiftableUnary uop ->
+        (match abOperandType x with
+         | Some (ArrayElem _) -> true
+         | _ -> false)
+    | _ -> false
+// WHAT A KERNEL HOLDING `e` MUST CAPTURE -- or None when `e` cannot be
+// moved into one. TypeCheck gets this from the surface expression (it
+// embeds the scalar operand's source in the kernel so capture analysis
+// sees its names); here the operand is already IR, so the free names are
+// read off the tree: every variable not bound inside `e` is a capture,
+// except a callable, which contributes the captures IT forwards.
+// Over-reporting is safe (an unused capture is one more reference
+// parameter); what is refused is a name this seam cannot vouch for --
+// one that is neither a parameter, a capture, a module binding nor a
+// `let` of this module (a match-pattern or loop variable, another
+// module's binding), a deferred value, or a by-NAME node (IRParam and
+// the pack forms), which only renders in the scope it was written in.
+let private abIsIdent (n: string) =
+    n <> "" && n <> "__bx"
+    && (System.Char.IsLetter (n[0]) || n[0] = '_')
+    && n |> Seq.forall (fun ch -> System.Char.IsLetterOrDigit ch || ch = '_')
+let private abCapturesOf (ab: ArrayBinOps) (e: IRExpr) : CaptureInfo list option =
+    let mutable ok = true
+    let order = ResizeArray<CaptureInfo>()
+    let seen = System.Collections.Generic.HashSet<IRId>()
+    let add (c: CaptureInfo) = if seen.Add c.Id then order.Add c
+    let rec walk (bound: Set<IRId>) (e: IRExpr) =
+        if ok then
+            match e with
+            | IRParam _ | IRNth | IRArity _ | IRPolyIndex _ | IRPolyTail _ -> ok <- false
+            | IRVar (id, _) when Set.contains id bound -> ()
+            | IRVar (id, ty) ->
+                (match ab.CallableOf.TryGetValue id with
+                 | true, g -> for c in g.Captures do add c
+                 | _ ->
+                    match ty with
+                    | IRTLoop _ | IRTComputation _ -> ok <- false
+                    | _ ->
+                        if ab.LocalLets.Contains id then
+                            add { Id = id; Name = $"__v{id}"; Type = ty; IsMutable = false }
+                        else
+                            match ab.SourceNames.TryGetValue id with
+                            | true, n -> add { Id = id; Name = (if abIsIdent n then n else $"__v{id}"); Type = ty; IsMutable = false }
+                            | _ -> ok <- false)
+            | BinderShape (unscoped, scopes) ->
+                unscoped |> List.iter (walk bound)
+                for (ids, children) in scopes do
+                    let inner = Set.union bound ids
+                    children |> List.iter (walk inner)
+            | ExprShape (children, _) -> children |> List.iter (walk bound)
+    walk Set.empty e
+    if not ok then None
+    else
+        // A capture's Name is the kernel's own parameter spelling: two
+        // captures sharing a source name (a shadowed `x`) need distinct ones.
+        let used = System.Collections.Generic.HashSet<string>()
+        Some (order |> Seq.map (fun c -> if used.Add c.Name then c else { c with Name = $"__v{c.Id}" }) |> List.ofSeq)
+// `method_for(arr) <@> kernel |> compute` over ONE array with a scalar
+// kernel: the map both broadcast rewrites below build.
+let private abMapOneArray (builder: IRBuilder) (arr: IRExpr) (la: IRArrayType) (kernel: IRExpr) (outputType: IRType) : IRExpr =
+    IRCompute (mapOneArrayApply builder arr la kernel outputType)
+// Broadcast a scalar against an array (`arr op scalar` / `scalar op
+// arr`): value-space twin of TypeCheck.inferBinOp's array-scalar path,
+// for operands whose types only resolve post-monomorphization (a pack
+// element -- `head - mean(head)` in a Poly<T^1> kernel -- or a scalar
+// still typed by an inference variable in a generic body, `v - f(v)`
+// with `f : T^1 -> T^0`).
+//
+// The twin is the SAME SHAPE: `method_for(arr) <@> lambda(__bx) -> __bx
+// op <scalar> |> compute`, the scalar operand's own expression in the
+// kernel. That is the op's meaning -- the scalar is evaluated per cell,
+// so NOT AT ALL for an empty array -- and it is what the optimizer reads:
+// fusion splices the kernel into a chain, and kernel-invariant hoisting
+// (Optimize.hoistKernelInvariantsModule) binds a repeatable scalar once
+// before the nest, under the nest's non-emptiness when it may abort.
+// (This used to bind the scalar in a `let` around the map itself:
+// evaluated once UNCONDITIONALLY, so `v - mean(v)` over an empty `v`
+// raised BL8003 here and returned `[]` on the TypeCheck path, and an
+// effectful scalar ran once here and per cell there.) The `let` form
+// survives only for an operand `capturesOf` cannot move into a kernel.
+let private abBroadcastScalar (ab: ArrayBinOps) op (arr: IRExpr) (arrTy: IRType) (la: IRArrayType)
+                    (scalarE: IRExpr) (sElem: ElemType) (scalarOnLeft: bool) : IRExpr =
+    let arrElem = arrayBinOpKernelElem la.ElemType
+    let kernelRet = if isCmpOrLogicalIROp op then IRTScalar ETBool else IRTScalar arrElem
+    let xId = ab.Builder.FreshId()
+    let xVar = IRVar (xId, IRTScalar arrElem)
+    // The kernel's scalar operand, what the kernel captures for it, and
+    // what goes around the forced map.
+    let sOperand, caps, wrap =
+        match abCapturesOf ab scalarE with
+        | Some caps -> scalarE, caps, id
+        | None ->
+            let sId = ab.Builder.FreshId()
+            let sTy = IRTScalar sElem
+            let cap : CaptureInfo = { Id = sId; Name = $"__v{sId}"; Type = sTy; IsMutable = false }
+            IRVar (sId, sTy), [ cap ], (fun body -> IRLet (sId, scalarE, body))
+    // Kernel `lambda(__bx) -> __bx op s` (or `s op __bx`).
+    let kbody =
+        if scalarOnLeft then IRBinOp (IRElementwise, op, sOperand, xVar, SrcLoc.Nowhere)
+        else IRBinOp (IRElementwise, op, xVar, sOperand, SrcLoc.Nowhere)
+    let parms : IRParam list =
+        [ { Name = "__bx"; Type = IRTScalar arrElem; Index = 0; VarId = xId } ]
+    let lam = mkLambdaCallable ab.Builder parms kbody kernelRet caps false [] [] false false 256 false
+              |> abShownAs ab (operatorFunctionName op)
+    ab.NewLambdas.Add lam
+    ab.CallableOf[lam.Id] <- lam
+    let kernelFuncType = IRTArrow ([SVal (IRTScalar arrElem)], kernelRet, None)
+    let outputType =
+        match arrTy with
+        | IRTArrow (slots, _, id2) -> IRTArrow (slots, kernelRet, id2)
+        | _ -> arrTy
+    wrap (abMapOneArray ab.Builder arr la (IRVar (lam.Id, kernelFuncType)) outputType)
+// THE LOWERING-TIME BROADCAST, REBUILT. When the ARRAY operand's type is
+// already known at lowering but the scalar's is not (`scale(v) - f(v)` in
+// a generic body, `A - mymean(A)` with an unannotated `mymean`),
+// Lowering.lowerTypedBinOp emits
+//
+//     let s = <scalar> in object_for(lambda(x) -> x op s)(arr)
+//
+// -- the same unconditional `let` `broadcastScalar` used to build, with
+// the same consequence: the scalar ran even when `arr` was empty. Here,
+// with every type concrete, it becomes the map `broadcastScalar` builds:
+// the kernel is the partial application with the scalar's own expression
+// in place of the captured `s` (parameter and return types kept, so a
+// mixed-type op promotes exactly as it did), over the one array. The
+// `let` is left as written when `capturesOf` cannot move the scalar into
+// a kernel, or when the shape is not the one lowering builds (its
+// capture is named `__bc_s<id>`).
+let private abRebuildLoweredBroadcast (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
+    match e with
+    | IRLet (sId, scalarE, IRApp (IRObjectFor o, [ arr ], resTy)) ->
+        (match o.Kernel, resTy with
+         | IRVar (kid, kty), ArrayElem _ ->
+            (match ab.CallableOf.TryGetValue kid with
+             | true, k when k.Params.Length = 1
+                            && (match k.Captures with
+                                | [ c ] -> c.Id = sId && c.Name.StartsWith "__bc_s"
+                                | _ -> false) ->
+                (match abOperandType arr, abCapturesOf ab scalarE with
+                 | Some (ArrayElem la), Some caps ->
+                    let body =
+                        mapIRExpr (fun n ->
+                            match n with
+                            | IRVar (id, _) when id = sId -> scalarE
+                            | _ -> n) k.Body
+                    // The parameter takes the broadcast kernels' own
+                    // name: lowering called it `x`, which a capture of
+                    // the scalar may well be called too (`capturesOf`
+                    // keeps clear of `__bx`).
+                    let parms = k.Params |> List.map (fun p -> { p with Name = "__bx" })
+                    // The same operator function lowering named.
+                    let lam = { mkLambdaCallable ab.Builder parms body k.RetType caps false [] [] false false 256 false
+                                  with SourceName = k.SourceName }
+                    ab.NewLambdas.Add lam
+                    ab.CallableOf[lam.Id] <- lam
+                    abMapOneArray ab.Builder arr la (IRVar (lam.Id, kty)) resTy
+                 | _ -> e)
+             | _ -> e)
+         | _ -> e)
+    | _ -> e
+// A scalar unary op over an array operand, lifted (see isLiftableUnary):
+// negation and conjugation take the checker's whole-array nodes; the
+// rest map a `lambda(__bx) -> op(__bx)` kernel over the one array, its
+// result element the scalar op's own type.
+let rec private abLiftUnary (ab: ArrayBinOps) (uop: IRUnaryOp) (x: IRExpr) (xt: IRType) (la: IRArrayType) : IRExpr =
+    match uop with
+    | IRNeg -> IRArrayNegate x
+    | IRConj -> IRArrayConjugate x
+    | _ -> abLiftUnaryKernel ab uop (fun v -> IRUnaryOp (uop, v)) x xt la
+// `mkBody` builds the kernel body over the cell (one op, or the fused
+// `Int64(floor(v))` -- see fuseRoundedCasts).
+and private abLiftUnaryKernel (ab: ArrayBinOps) (uop: IRUnaryOp) (mkBody: IRExpr -> IRExpr) (x: IRExpr) (xt: IRType) (la: IRArrayType) : IRExpr =
+        let elem = arrayBinOpKernelElem la.ElemType
+        let xId = ab.Builder.FreshId()
+        let kbody = mkBody (IRVar (xId, IRTScalar elem))
+        let kernelRet = typeOf kbody
+        let parms : IRParam list =
+            [ { Name = "__bx"; Type = IRTScalar elem; Index = 0; VarId = xId } ]
+        let lam = mkLambdaCallable ab.Builder parms kbody kernelRet [] false [] [] false false 256 false
+                  |> abShownAs ab (unaryFunctionName uop)
+        ab.NewLambdas.Add lam
+        ab.CallableOf[lam.Id] <- lam
+        let kernelFuncType = IRTArrow ([SVal (IRTScalar elem)], kernelRet, None)
+        let outputType =
+            match xt with
+            | IRTArrow (slots, _, id2) -> IRTArrow (slots, kernelRet, id2)
+            | _ -> xt
+        abMapOneArray ab.Builder x la (IRVar (lam.Id, kernelFuncType)) outputType
+// An elementwise op over two array operands: the co-iteration map
+// `method_for(zip(l, r)) <@> lambda(__zl, __zr) -> __zl op __zr |> compute`.
+let private abCoIterationMap (ab: ArrayBinOps) op (l: IRExpr) (r: IRExpr) (loc: SrcLoc) (la: IRArrayType) (lt: IRType) (ra: IRArrayType) (rt: IRType) : IRExpr =
+    let elemTypeL = arrayBinOpKernelElem la.ElemType
+    let elemTypeR = arrayBinOpKernelElem ra.ElemType
+    let kernelRet =
+        if isCmpOrLogicalIROp op then IRTScalar ETBool else IRTScalar elemTypeL
+    // Co-iteration kernel: lambda(__zl, __zr) -> __zl op __zr.
+    let aId = ab.Builder.FreshId()
+    let bId = ab.Builder.FreshId()
+    let kbody =
+        IRBinOp (IRElementwise, op,
+                 IRVar (aId, IRTScalar elemTypeL),
+                 IRVar (bId, IRTScalar elemTypeR), loc)
+    let parms : IRParam list =
+        [ { Name = "__zl"; Type = IRTScalar elemTypeL; Index = 0; VarId = aId }
+          { Name = "__zr"; Type = IRTScalar elemTypeR; Index = 1; VarId = bId } ]
+    let lam =
+        mkLambdaCallable ab.Builder parms kbody kernelRet [] false [] [] false false 256 false
+        |> abShownAs ab (operatorFunctionName op)
+    ab.NewLambdas.Add lam
+    ab.CallableOf[lam.Id] <- lam
+    let kernelFuncType =
+        IRTArrow ([SVal (IRTScalar elemTypeL); SVal (IRTScalar elemTypeR)], kernelRet, None)
+    // Materialize non-variable operands into let-bindings so the loop
+    // reads NAMED arrays. A function-call operand (`head + packsum1(tail)`
+    // in a recursive pack kernel) must be evaluated once and bound --
+    // codegen's loop reads `arr[i]` by the operand's name, and an
+    // unnamed call expression there is an undeclared identifier.
+    let mutable prelude : (IRId * IRExpr) list = []
+    let materialize (operand: IRExpr) (ty: IRType) : IRExpr =
+        match operand with
+        | IRVar _ -> operand
+        | _ ->
+            let id = ab.Builder.FreshId()
+            prelude <- prelude @ [(id, operand)]
+            IRVar (id, ty)
+    let lArr = materialize l lt
+    let rArr = materialize r rt
+    let identities = [coIterIdentityOf ab.Builder lArr; coIterIdentityOf ab.Builder rArr]
+    let arrayTypes = [la; ra]
+    // Shared co-iteration record: the left array's index axes (both
+    // operands share the same iteration space -- the elementwise
+    // conformance the type-checker guaranteed).
+    let sharedIdx = la.IndexTypes
+    let sdimsPerArray = [la.IndexTypes.Length; ra.IndexTypes.Length]
+    let totalSDims = List.sum sdimsPerArray
+    let mfInfo : MethodForInfo =
+        { Arrays = [lArr; rArr]
+          Identities = identities
+          ArrayTypes = arrayTypes
+          SDimsPerArray = sdimsPerArray
+          TotalSDims = totalSDims
+          SharedIndexTypes = sharedIdx }
+    // Output array type: left operand's index axes, element type from
+    // the kernel (Bool for comparison/logical, else arithmetic elem).
+    let outputType =
+        match lt with
+        | IRTArrow (slots, _, ident) -> IRTArrow (slots, kernelRet, ident)
+        | _ -> lt
+    let applyInfo : ApplyInfo =
+        { Loop = IRMethodFor mfInfo
+          Kernel = IRVar (lam.Id, kernelFuncType)
+          Arrays = [lArr; rArr]
+          Identities = identities
+          ArrayTypes = arrayTypes
+          SharedIndexTypes = sharedIdx
+          SymcomStates = [SCNeither; SCNeither]
+          TriangularLevels = [false; false]
+          SDimsPerArray = sdimsPerArray
+          KernelInputRanks = [0; 0]
+          KernelOutputRank = 0
+          KernelTDims = []
+          SpeedupFactor = 1L
+          ReynoldsSpeedup = 1L
+          HasReynolds = false
+          OutputType = outputType
+          IsCoIteration = true }
+    let combined = IRCompute (IRApplyCombinator applyInfo)
+    // Wrap in the hoisted operand bindings (outermost = first operand).
+    List.foldBack (fun (id, v) acc -> IRLet (id, v, acc)) prelude combined
+// THE MIXING RULE AT THE INSTANCE of an outer product (see abRewrite).
+let private abOuterMixClash (ab: ArrayBinOps) (loc: SrcLoc) (le: ElemType) (re: ElemType) =
+    let cls (e: ElemType) =
+        match e with
+        | ETInt32 | ETInt64 -> Some 0
+        | ETFloat32 | ETFloat64 -> Some 1
+        | ETComplex64 | ETComplex128 -> Some 2
+        | _ -> None
+    match cls le, cls re with
+    | Some a, Some b when a <> b && (a = 0 || b = 0) ->
+        let span = if isNull loc then Blade.Ast.noSpan else loc.Span
+        let name (e: ElemType) = castNameOf e
+        let inFn = match ab.Scope.Value with Some s -> $" in `{s}`" | None -> ""
+        raise (Blade.Diagnostics.BladeDiagnosticException (
+                Blade.Diagnostics.mkError "BL3020" Blade.Diagnostics.PhTypes span
+                    ($"an outer product{inFn} combines {name le} and {name re} elements at one of its "
+                     + "instances -- Blade converts nothing implicitly (formalism 2.4). In a pack "
+                     + "function, write the identity arm in the elements' type (`| 0 -> 1.0` over "
+                     + "Float64 slices, `| 0 -> 1` over Int64 ones)")))
+    | _ -> ()
+// An outer product over two array operands: the all-pairs map.
+let private abOuterProductMap (ab: ArrayBinOps) op (l: IRExpr) (r: IRExpr) (loc: SrcLoc) (la: IRArrayType) (lt: IRType) (ra: IRArrayType) (rt: IRType) : IRExpr =
+    let elemTypeL = arrayBinOpKernelElem la.ElemType
+    let elemTypeR = arrayBinOpKernelElem ra.ElemType
+    abOuterMixClash ab loc elemTypeL elemTypeR
+    let kernelRet =
+        if isCmpOrLogicalIROp op then IRTScalar ETBool else IRTScalar elemTypeL
+    let aId = ab.Builder.FreshId()
+    let bId = ab.Builder.FreshId()
+    let kbody =
+        IRBinOp (IRElementwise, op,
+                 IRVar (aId, IRTScalar elemTypeL),
+                 IRVar (bId, IRTScalar elemTypeR), loc)
+    let parms : IRParam list =
+        [ { Name = "__ol"; Type = IRTScalar elemTypeL; Index = 0; VarId = aId }
+          { Name = "__or"; Type = IRTScalar elemTypeR; Index = 1; VarId = bId } ]
+    let lam =
+        mkLambdaCallable ab.Builder parms kbody kernelRet [] false [] [] false false 256 false
+        |> abShownAs ab (operatorFunctionName op)
+    ab.NewLambdas.Add lam
+    ab.CallableOf[lam.Id] <- lam
+    let kernelFuncType =
+        IRTArrow ([SVal (IRTScalar elemTypeL); SVal (IRTScalar elemTypeR)], kernelRet, None)
+    // Named operands, as the co-iteration arm above binds them.
+    let mutable prelude : (IRId * IRExpr) list = []
+    let materialize (operand: IRExpr) (ty: IRType) : IRExpr =
+        match operand with
+        | IRVar _ -> operand
+        | _ ->
+            let id = ab.Builder.FreshId()
+            prelude <- prelude @ [(id, operand)]
+            IRVar (id, ty)
+    let lArr = materialize l lt
+    let rArr = materialize r rt
+    let identities = [coIterIdentityOf ab.Builder lArr; coIterIdentityOf ab.Builder rArr]
+    let arrayTypes = [la; ra]
+    let sdimsPerArray = [la.IndexTypes.Length; ra.IndexTypes.Length]
+    let mfInfo : MethodForInfo =
+        { Arrays = [lArr; rArr]
+          Identities = identities
+          ArrayTypes = arrayTypes
+          SDimsPerArray = sdimsPerArray
+          TotalSDims = List.sum sdimsPerArray
+          SharedIndexTypes = [] }
+    // The result's axes: the left operand's, then the right's
+    // (fresh records, so `outer(x, x)` names two axes).
+    let outAxes =
+        la.IndexTypes @ (ra.IndexTypes |> List.map (fun ix -> { ix with Id = ab.Builder.FreshId() }))
+    let outputType =
+        mkArrayLike { la with IndexTypes = outAxes; ElemType = kernelRet
+                              Identity = None; IsVirtual = false }
+    let applyInfo : ApplyInfo =
+        { Loop = IRMethodFor mfInfo
+          Kernel = IRVar (lam.Id, kernelFuncType)
+          Arrays = [lArr; rArr]
+          Identities = identities
+          ArrayTypes = arrayTypes
+          SharedIndexTypes = []
+          SymcomStates = [SCNeither; SCNeither]
+          TriangularLevels = [false; false]
+          SDimsPerArray = sdimsPerArray
+          KernelInputRanks = [0; 0]
+          KernelOutputRank = 0
+          KernelTDims = []
+          SpeedupFactor = 1L
+          ReynoldsSpeedup = 1L
+          HasReynolds = false
+          OutputType = outputType
+          IsCoIteration = false }
+    let combined = IRCompute (IRApplyCombinator applyInfo)
+    List.foldBack (fun (id, v) acc -> IRLet (id, v, acc)) prelude combined
+// WALKER: rule -- one-node lift of an instance-array binop/outer/unary/objectfor cell op; default e = "not this rule's node", safe because lowerArrayBinOpsModule applies it bottom-up over every node via mapIRExpr
+let rec private abRewrite (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
+    match e with
+    | IRApp (IRObjectFor o, [IRTuple [l; r]], _)
+        when o.InputRanks = [0; 0] && o.OutputRank = 0 && o.CommGroups = [[0; 1]] ->
+        // Recover only the exact cell operator synthesized by lowering.
+        // Recursive Poly calls can lose axes at arity zero; choose
+        // co-iteration or scalar broadcast from their specialized types.
+        // The ordinary binop paths below also name computed array
+        // operands before a loop reads them.
+        match o.Kernel with
+        | IRVar (kid, _) ->
+            match ab.CallableOf.TryGetValue kid with
+            | true, k when k.Captures.IsEmpty ->
+                match k.Params, k.Body with
+                | [a; b], IRBinOp (IRElementwise, op, IRVar (ai, _), IRVar (bi, _), loc)
+                    when ai = a.VarId && bi = b.VarId ->
+                    match abOperandType l, abOperandType r with
+                    | Some (ArrayElem _), Some (ArrayElem _)
+                    | Some (ArrayElem _), Some (AnyPrimElem _)
+                    | Some (AnyPrimElem _), Some (ArrayElem _) ->
+                        abRewrite ab (IRBinOp (IRElementwise, op, l, r, loc))
+                    | _ -> e
+                | _ -> e
+            | _ -> e
+        | _ -> e
+    | IRLet (_, _, IRApp (IRObjectFor _, [ _ ], _)) -> abRebuildLoweredBroadcast ab e
+    | IRUnaryOp (uop, x) when abIsLiftableUnary uop ->
+        (match abOperandType x with
+         | Some ((ArrayElem la) as xt) -> abLiftUnary ab uop x xt la
+         | _ -> e)
+    | IRBinOp (IRElementwise, op, l, r, loc) ->
+        match abOperandType l, abOperandType r with
+        | Some ((ArrayElem la) as lt), Some ((ArrayElem ra) as rt) ->
+            abCoIterationMap ab op l r loc la lt ra rt
+        // The scalar read through a unit annotation or index tag (both
+        // erase at codegen): `v - lmean(v)` over `Float64<m>` cells has a
+        // `Float64<m>` scalar, which a bare IRTScalar match left raw.
+        | Some ((ArrayElem la) as lt), Some (AnyPrimElem sElem) ->
+            abBroadcastScalar ab op l lt la r sElem false
+        | Some (AnyPrimElem sElem), Some ((ArrayElem ra) as rt) ->
+            abBroadcastScalar ab op r rt ra l sElem true
+        | _ -> e
+    // AN OUTER PRODUCT whose operands became arrays only at an instance
+    // (D4: `head [*] outer(tail)` in a pack kernel -- TypeCheck typed it
+    // over open operands, so its own method_for re-synthesis never
+    // fired, and the raw op reached codegen as `a * b` on two Array
+    // wrappers). The checker's shape for `A [op] B`: the all-pairs
+    // `method_for(A, B) <@> lambda(__ol, __or) -> __ol op __or |>
+    // compute`, rank A + rank B (formalism 7.2). An array beside a
+    // scalar is the elementwise broadcast (the scalar has no axes).
+    | IRBinOp (IROuter, op, l, r, loc) ->
+        // THE MIXING RULE AT THE INSTANCE (formalism 2.4): TypeCheck typed
+        // this op over open operands, so an integer beside a float or a
+        // complex -- `| 0 -> 1` as the identity of a Float64 pack -- is
+        // first visible here. Refused, never promoted.
+        match abOperandType l, abOperandType r with
+        | Some ((ArrayElem la) as lt), Some ((ArrayElem ra) as rt) ->
+            abOuterProductMap ab op l r loc la lt ra rt
+        | Some ((ArrayElem la) as lt), Some (AnyPrimElem sElem) ->
+            abOuterMixClash ab loc (arrayBinOpKernelElem la.ElemType) sElem
+            abBroadcastScalar ab op l lt la r sElem false
+        | Some (AnyPrimElem sElem), Some ((ArrayElem ra) as rt) ->
+            abOuterMixClash ab loc sElem (arrayBinOpKernelElem ra.ElemType)
+            abBroadcastScalar ab op r rt ra l sElem true
+        | _ -> e
+    | _ -> e
+// A ROUNDED CAST over an operand the clone made an array --
+// `Int64(floor(x))` over `x: T` at an array instance -- is lifted as ONE
+// kernel, `lambda(v) -> Int64(floor(v))`, exactly as the checker fuses
+// `Int64(floor(A))` over a concrete array. Lifted op by op (the rewrite
+// below is bottom-up), the cast's kernel would read a plain cell with no
+// floor in sight, which the post-monomorphization cast sweep refuses as
+// a truncation (IRValidate, BL3019). Runs before that rewrite, so the
+// floor is still the cast's direct operand.
+let private abFuseRoundedCasts (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
+    match e with
+    | IRUnaryOp ((IRCast _ as c), (IRUnaryOp ((IRMath ("floor" | "ceil") as r), x))) ->
+        (match abOperandType x with
+         | Some ((ArrayElem la) as xt) ->
+             abLiftUnaryKernel ab c (fun v -> IRUnaryOp (c, IRUnaryOp (r, v))) x xt la
+         | _ -> e)
+    | _ -> e
+
 let lowerArrayBinOpsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRCallable list) : IRModule =
     let newLambdas = System.Collections.Generic.List<IRCallable>()
-    // The function or binding being rewritten: an operator kernel minted here
-    // prints as its operator's function in it (`(/) in r`), as Lowering's own
-    // operator kernels do -- never as its emitted `__lambda_<id>`.
-    let mutable scope : string option = None
-    let shownAs (what: string) (lam: IRCallable) : IRCallable =
-        { lam with SourceName = anonymousCallableName scope what }
-    let isCmpOrLogical op = isCmpOrLogicalIROp op
-    // Distinct identity per distinct operand var so codegen's symmetry
-    // deduction treats `A_0 + A_1` as two different arrays (and `A_0 + A_0` as
-    // the same array -- correct commutative collapse).
-    let identityOf e = coIterIdentityOf builder e
-    // Operand type, seeing through a `|> compute` wrapper so a *nested* array
-    // binop -- whose inner rewrite already produced `IRCompute(IRApplyCombinator)`
-    // (an array-typed, but not CarriedType-tagged, node) -- is still recognized
-    // as an array operand by the enclosing binop (`A[0] + A[1] + A[2]`).
-    let rec operandType e =
-        match e with
-        | IRCompute inner -> operandType inner
-        // See through a let (e.g. the scalar-materialization wrapper a nested
-        // array-scalar broadcast produces) to the value it ultimately yields.
-        | IRLet (_, _, body) -> operandType body
-        | CarriedType ty -> Some ty
-        // A SCALAR operand that is a construction over known operands rather
-        // than a node carrying a type -- `sqrt(lmean(v * v))` (a math
-        // intrinsic over a call), `lmean(v) * lmean(u)` (a scalar binop) --
-        // in a generic body where `lmean : T^1 -> T^0`. Its type is an
-        // inference variable when the checker meets the op, so the checker
-        // leaves the op for this pass; reading only `CarriedType` here
-        // answered None, nothing rewrote it, and the raw `Array op double`
-        // reached g++ (BL9002: "no match for 'operator/'"). exprTypeIfKnown's
-        // scalar rules are the checker's own, and every leaf still comes
-        // from a carried type. SCALARS ONLY: an array answer from it would
-        // widen which array operands this pass rewrites.
-        | e ->
-            match exprTypeIfKnown e with
-            | Some (AnyPrimElem et) -> Some (IRTScalar et)
-            | _ -> None
-    // The scalar unary ops a generic body applies to a value of its own
-    // signature type (`-x`, `sqrt(x)`, `Float64(x)`, `real(x)` over `x: T`):
-    // the checker typed each as a SCALAR op on an open variable, and a clone
-    // that makes `T` an array must lift it the way the checker lifts the op
-    // over a concrete array (TExprArrayNegate / TExprArrayConjugate, the
-    // `cos <@> A` map). Left raw, `-arr` and `std::sqrt(arr)` reached g++
-    // (BL9002) and the interpreter refused them.
-    let isLiftableUnary (uop: IRUnaryOp) =
-        match uop with
-        | IRNeg | IRConj | IRReal | IRImag | IRArg | IRMath _ | IRCast _ -> true
-        | IRNot -> false
-    // TRIGGER PRE-SCAN. `rewrite` below fires on exactly three operand-type
-    // pairs -- (array, array), (array, scalar), (scalar, array) -- so a module
-    // with no array-typed elementwise binop anywhere cannot be changed by this
-    // pass, and rebuilding every function body and binding value to discover
-    // that is pure waste (post-TypeCheck, almost every `x + y` over arrays is
-    // ALREADY a combinator; this pass exists only for pack elements whose array
-    // type resolves after monomorphization).
-    //
-    // Deliberately an OVER-approximation: `Some _, Some (ArrayElem _)` also
-    // admits pairs `rewrite` falls through on, which costs a no-op pass, never
-    // a missed rewrite. Nesting is covered because the pass is bottom-up: an
-    // outer binop only becomes array-typed once an INNER one was rewritten, and
-    // that inner one is itself a trigger in the un-rewritten tree.
-    let isArrayBinOpTrigger (e: IRExpr) : bool =
-        match e with
-        | IRBinOp ((IRElementwise | IROuter), _, l, r, _) ->
-            (match operandType l, operandType r with
-             | Some (ArrayElem _), Some _ | Some _, Some (ArrayElem _) -> true
-             | _ -> false)
-        // The lowering-time broadcast's `let s = <scalar> in <map>` (see the
-        // `rewrite` arm that rebuilds it).
-        | IRLet (_, _, IRApp (IRObjectFor _, [ _ ], _)) -> true
-        // A binary array op lowered before arity specialization may now
-        // have a scalar base-case operand. Its original loop shape is stale.
-        | IRApp (IRObjectFor _, [IRTuple [_; _]], _) -> true
-        // A scalar unary op over an operand the clone made an array (see the
-        // `rewrite` arm `liftUnary`).
-        | IRUnaryOp (uop, x) when isLiftableUnary uop ->
-            (match operandType x with
-             | Some (ArrayElem _) -> true
-             | _ -> false)
-        | _ -> false
+    // the trigger pre-scan (abIsArrayBinOpTrigger): a module with no array-typed
+    // elementwise binop anywhere cannot be changed by this pass
     let hasArrayBinOp =
         let mutable hit = false
         let scan (b: IRExpr) =
             if not hit then
-                iterIRExpr (fun e -> if not hit && isArrayBinOpTrigger e then hit <- true) b
+                iterIRExpr (fun e -> if not hit && abIsArrayBinOpTrigger e then hit <- true) b
         modul.Functions |> List.iter (fun f -> scan f.Body)
         modul.Bindings |> List.iter (fun b -> scan b.Value)
         hit
     if not hasArrayBinOp then modul
     else
-    // WHAT A KERNEL HOLDING `e` MUST CAPTURE -- or None when `e` cannot be
-    // moved into one. TypeCheck gets this from the surface expression (it
-    // embeds the scalar operand's source in the kernel so capture analysis
-    // sees its names); here the operand is already IR, so the free names are
-    // read off the tree: every variable not bound inside `e` is a capture,
-    // except a callable, which contributes the captures IT forwards.
-    // Over-reporting is safe (an unused capture is one more reference
-    // parameter); what is refused is a name this seam cannot vouch for --
-    // one that is neither a parameter, a capture, a module binding nor a
-    // `let` of this module (a match-pattern or loop variable, another
-    // module's binding), a deferred value, or a by-NAME node (IRParam and
-    // the pack forms), which only renders in the scope it was written in.
     let callableOf = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in programFuncs do callableOf.[f.Id] <- f
-    for f in modul.Functions do callableOf.[f.Id] <- f
+    for f in programFuncs do callableOf[f.Id] <- f
+    for f in modul.Functions do callableOf[f.Id] <- f
     let sourceNames = System.Collections.Generic.Dictionary<IRId, string>()
     let localLets = System.Collections.Generic.HashSet<IRId>()
     let noteLets (b: IRExpr) =
@@ -2556,440 +3334,28 @@ let lowerArrayBinOpsModule (modul: IRModule) (builder: IRBuilder) (programFuncs:
             | IRLet (id, _, _) -> localLets.Add id |> ignore
             | _ -> ()) b
     for f in modul.Functions do
-        for p in f.Params do sourceNames.[p.VarId] <- p.Name
-        for c in f.Captures do sourceNames.[c.Id] <- c.Name
+        for p in f.Params do sourceNames[p.VarId] <- p.Name
+        for c in f.Captures do sourceNames[c.Id] <- c.Name
         noteLets f.Body
     for b in modul.Bindings do
-        sourceNames.[b.Id] <- b.Name
+        sourceNames[b.Id] <- b.Name
         noteLets b.Value
-    let isIdent (n: string) =
-        n <> "" && n <> "__bx"
-        && (System.Char.IsLetter n.[0] || n.[0] = '_')
-        && n |> Seq.forall (fun ch -> System.Char.IsLetterOrDigit ch || ch = '_')
-    let capturesOf (e: IRExpr) : CaptureInfo list option =
-        let mutable ok = true
-        let order = ResizeArray<CaptureInfo>()
-        let seen = System.Collections.Generic.HashSet<IRId>()
-        let add (c: CaptureInfo) = if seen.Add c.Id then order.Add c
-        let rec walk (bound: Set<IRId>) (e: IRExpr) =
-            if ok then
-                match e with
-                | IRParam _ | IRNth | IRArity _ | IRPolyIndex _ | IRPolyTail _ -> ok <- false
-                | IRVar (id, _) when Set.contains id bound -> ()
-                | IRVar (id, ty) ->
-                    (match callableOf.TryGetValue id with
-                     | true, g -> for c in g.Captures do add c
-                     | _ ->
-                        match ty with
-                        | IRTLoop _ | IRTComputation _ -> ok <- false
-                        | _ ->
-                            if localLets.Contains id then
-                                add { Id = id; Name = $"__v{id}"; Type = ty; IsMutable = false }
-                            else
-                                match sourceNames.TryGetValue id with
-                                | true, n -> add { Id = id; Name = (if isIdent n then n else $"__v{id}"); Type = ty; IsMutable = false }
-                                | _ -> ok <- false)
-                | BinderShape (unscoped, scopes) ->
-                    unscoped |> List.iter (walk bound)
-                    for (ids, children) in scopes do
-                        let inner = Set.union bound ids
-                        children |> List.iter (walk inner)
-                | ExprShape (children, _) -> children |> List.iter (walk bound)
-        walk Set.empty e
-        if not ok then None
-        else
-            // A capture's Name is the kernel's own parameter spelling: two
-            // captures sharing a source name (a shadowed `x`) need distinct ones.
-            let used = System.Collections.Generic.HashSet<string>()
-            Some (order |> Seq.map (fun c -> if used.Add c.Name then c else { c with Name = $"__v{c.Id}" }) |> List.ofSeq)
-    // `method_for(arr) <@> kernel |> compute` over ONE array with a scalar
-    // kernel: the map both broadcast rewrites below build.
-    let mapOneArray (arr: IRExpr) (la: IRArrayType) (kernel: IRExpr) (outputType: IRType) : IRExpr =
-        IRCompute (mapOneArrayApply builder arr la kernel outputType)
-    // Broadcast a scalar against an array (`arr op scalar` / `scalar op
-    // arr`): value-space twin of TypeCheck.inferBinOp's array-scalar path,
-    // for operands whose types only resolve post-monomorphization (a pack
-    // element -- `head - mean(head)` in a Poly<T^1> kernel -- or a scalar
-    // still typed by an inference variable in a generic body, `v - f(v)`
-    // with `f : T^1 -> T^0`).
-    //
-    // The twin is the SAME SHAPE: `method_for(arr) <@> lambda(__bx) -> __bx
-    // op <scalar> |> compute`, the scalar operand's own expression in the
-    // kernel. That is the op's meaning -- the scalar is evaluated per cell,
-    // so NOT AT ALL for an empty array -- and it is what the optimizer reads:
-    // fusion splices the kernel into a chain, and kernel-invariant hoisting
-    // (Optimize.hoistKernelInvariantsModule) binds a repeatable scalar once
-    // before the nest, under the nest's non-emptiness when it may abort.
-    // (This used to bind the scalar in a `let` around the map itself:
-    // evaluated once UNCONDITIONALLY, so `v - mean(v)` over an empty `v`
-    // raised BL8003 here and returned `[]` on the TypeCheck path, and an
-    // effectful scalar ran once here and per cell there.) The `let` form
-    // survives only for an operand `capturesOf` cannot move into a kernel.
-    let broadcastScalar op (arr: IRExpr) (arrTy: IRType) (la: IRArrayType)
-                        (scalarE: IRExpr) (sElem: ElemType) (scalarOnLeft: bool) : IRExpr =
-        let arrElem = arrayBinOpKernelElem la.ElemType
-        let kernelRet = if isCmpOrLogical op then IRTScalar ETBool else IRTScalar arrElem
-        let xId = builder.FreshId()
-        let xVar = IRVar (xId, IRTScalar arrElem)
-        // The kernel's scalar operand, what the kernel captures for it, and
-        // what goes around the forced map.
-        let sOperand, caps, wrap =
-            match capturesOf scalarE with
-            | Some caps -> scalarE, caps, id
-            | None ->
-                let sId = builder.FreshId()
-                let sTy = IRTScalar sElem
-                let cap : CaptureInfo = { Id = sId; Name = $"__v{sId}"; Type = sTy; IsMutable = false }
-                IRVar (sId, sTy), [ cap ], (fun body -> IRLet (sId, scalarE, body))
-        // Kernel `lambda(__bx) -> __bx op s` (or `s op __bx`).
-        let kbody =
-            if scalarOnLeft then IRBinOp (IRElementwise, op, sOperand, xVar, SrcLoc.Nowhere)
-            else IRBinOp (IRElementwise, op, xVar, sOperand, SrcLoc.Nowhere)
-        let parms : IRParam list =
-            [ { Name = "__bx"; Type = IRTScalar arrElem; Index = 0; VarId = xId } ]
-        let lam = mkLambdaCallable builder parms kbody kernelRet caps false [] [] false false 256 false
-                  |> shownAs (operatorFunctionName op)
-        newLambdas.Add lam
-        callableOf.[lam.Id] <- lam
-        let kernelFuncType = IRTArrow ([SVal (IRTScalar arrElem)], kernelRet, None)
-        let outputType =
-            match arrTy with
-            | IRTArrow (slots, _, id2) -> IRTArrow (slots, kernelRet, id2)
-            | _ -> arrTy
-        wrap (mapOneArray arr la (IRVar (lam.Id, kernelFuncType)) outputType)
-    // THE LOWERING-TIME BROADCAST, REBUILT. When the ARRAY operand's type is
-    // already known at lowering but the scalar's is not (`scale(v) - f(v)` in
-    // a generic body, `A - mymean(A)` with an unannotated `mymean`),
-    // Lowering.lowerTypedBinOp emits
-    //
-    //     let s = <scalar> in object_for(lambda(x) -> x op s)(arr)
-    //
-    // -- the same unconditional `let` `broadcastScalar` used to build, with
-    // the same consequence: the scalar ran even when `arr` was empty. Here,
-    // with every type concrete, it becomes the map `broadcastScalar` builds:
-    // the kernel is the partial application with the scalar's own expression
-    // in place of the captured `s` (parameter and return types kept, so a
-    // mixed-type op promotes exactly as it did), over the one array. The
-    // `let` is left as written when `capturesOf` cannot move the scalar into
-    // a kernel, or when the shape is not the one lowering builds (its
-    // capture is named `__bc_s<id>`).
-    let rebuildLoweredBroadcast (e: IRExpr) : IRExpr =
-        match e with
-        | IRLet (sId, scalarE, IRApp (IRObjectFor o, [ arr ], resTy)) ->
-            (match o.Kernel, resTy with
-             | IRVar (kid, kty), ArrayElem _ ->
-                (match callableOf.TryGetValue kid with
-                 | true, k when k.Params.Length = 1
-                                && (match k.Captures with
-                                    | [ c ] -> c.Id = sId && c.Name.StartsWith "__bc_s"
-                                    | _ -> false) ->
-                    (match operandType arr, capturesOf scalarE with
-                     | Some (ArrayElem la), Some caps ->
-                        let body =
-                            mapIRExpr (fun n ->
-                                match n with
-                                | IRVar (id, _) when id = sId -> scalarE
-                                | _ -> n) k.Body
-                        // The parameter takes the broadcast kernels' own
-                        // name: lowering called it `x`, which a capture of
-                        // the scalar may well be called too (`capturesOf`
-                        // keeps clear of `__bx`).
-                        let parms = k.Params |> List.map (fun p -> { p with Name = "__bx" })
-                        // The same operator function lowering named.
-                        let lam = { mkLambdaCallable builder parms body k.RetType caps false [] [] false false 256 false
-                                      with SourceName = k.SourceName }
-                        newLambdas.Add lam
-                        callableOf.[lam.Id] <- lam
-                        mapOneArray arr la (IRVar (lam.Id, kty)) resTy
-                     | _ -> e)
-                 | _ -> e)
-             | _ -> e)
-        | _ -> e
-    // A scalar unary op over an array operand, lifted (see isLiftableUnary):
-    // negation and conjugation take the checker's whole-array nodes; the
-    // rest map a `lambda(__bx) -> op(__bx)` kernel over the one array, its
-    // result element the scalar op's own type.
-    let rec liftUnary (uop: IRUnaryOp) (x: IRExpr) (xt: IRType) (la: IRArrayType) : IRExpr =
-        match uop with
-        | IRNeg -> IRArrayNegate x
-        | IRConj -> IRArrayConjugate x
-        | _ -> liftUnaryKernel uop (fun v -> IRUnaryOp (uop, v)) x xt la
-    // `mkBody` builds the kernel body over the cell (one op, or the fused
-    // `Int64(floor(v))` -- see fuseRoundedCasts).
-    and liftUnaryKernel (uop: IRUnaryOp) (mkBody: IRExpr -> IRExpr) (x: IRExpr) (xt: IRType) (la: IRArrayType) : IRExpr =
-            let elem = arrayBinOpKernelElem la.ElemType
-            let xId = builder.FreshId()
-            let kbody = mkBody (IRVar (xId, IRTScalar elem))
-            let kernelRet = typeOf kbody
-            let parms : IRParam list =
-                [ { Name = "__bx"; Type = IRTScalar elem; Index = 0; VarId = xId } ]
-            let lam = mkLambdaCallable builder parms kbody kernelRet [] false [] [] false false 256 false
-                      |> shownAs (unaryFunctionName uop)
-            newLambdas.Add lam
-            callableOf.[lam.Id] <- lam
-            let kernelFuncType = IRTArrow ([SVal (IRTScalar elem)], kernelRet, None)
-            let outputType =
-                match xt with
-                | IRTArrow (slots, _, id2) -> IRTArrow (slots, kernelRet, id2)
-                | _ -> xt
-            mapOneArray x la (IRVar (lam.Id, kernelFuncType)) outputType
-    let rec rewrite (e: IRExpr) : IRExpr =
-        match e with
-        | IRApp (IRObjectFor o, [IRTuple [l; r]], _)
-            when o.InputRanks = [0; 0] && o.OutputRank = 0 && o.CommGroups = [[0; 1]] ->
-            // Recover only the exact cell operator synthesized by lowering.
-            // Recursive Poly calls can lose axes at arity zero; choose
-            // co-iteration or scalar broadcast from their specialized types.
-            // The ordinary binop paths below also name computed array
-            // operands before a loop reads them.
-            match o.Kernel with
-            | IRVar (kid, _) ->
-                match callableOf.TryGetValue kid with
-                | true, k when k.Captures.IsEmpty ->
-                    match k.Params, k.Body with
-                    | [a; b], IRBinOp (IRElementwise, op, IRVar (ai, _), IRVar (bi, _), loc)
-                        when ai = a.VarId && bi = b.VarId ->
-                        match operandType l, operandType r with
-                        | Some (ArrayElem _), Some (ArrayElem _)
-                        | Some (ArrayElem _), Some (AnyPrimElem _)
-                        | Some (AnyPrimElem _), Some (ArrayElem _) ->
-                            rewrite (IRBinOp (IRElementwise, op, l, r, loc))
-                        | _ -> e
-                    | _ -> e
-                | _ -> e
-            | _ -> e
-        | IRLet (_, _, IRApp (IRObjectFor _, [ _ ], _)) -> rebuildLoweredBroadcast e
-        | IRUnaryOp (uop, x) when isLiftableUnary uop ->
-            (match operandType x with
-             | Some ((ArrayElem la) as xt) -> liftUnary uop x xt la
-             | _ -> e)
-        | IRBinOp (IRElementwise, op, l, r, loc) ->
-            match operandType l, operandType r with
-            | Some ((ArrayElem la) as lt), Some ((ArrayElem ra) as rt) ->
-                let elemTypeL = arrayBinOpKernelElem la.ElemType
-                let elemTypeR = arrayBinOpKernelElem ra.ElemType
-                let kernelRet =
-                    if isCmpOrLogical op then IRTScalar ETBool else IRTScalar elemTypeL
-                // Co-iteration kernel: lambda(__zl, __zr) -> __zl op __zr.
-                let aId = builder.FreshId()
-                let bId = builder.FreshId()
-                let kbody =
-                    IRBinOp (IRElementwise, op,
-                             IRVar (aId, IRTScalar elemTypeL),
-                             IRVar (bId, IRTScalar elemTypeR), loc)
-                let parms : IRParam list =
-                    [ { Name = "__zl"; Type = IRTScalar elemTypeL; Index = 0; VarId = aId }
-                      { Name = "__zr"; Type = IRTScalar elemTypeR; Index = 1; VarId = bId } ]
-                let lam =
-                    mkLambdaCallable builder parms kbody kernelRet [] false [] [] false false 256 false
-                    |> shownAs (operatorFunctionName op)
-                newLambdas.Add lam
-                callableOf.[lam.Id] <- lam
-                let kernelFuncType =
-                    IRTArrow ([SVal (IRTScalar elemTypeL); SVal (IRTScalar elemTypeR)], kernelRet, None)
-                // Materialize non-variable operands into let-bindings so the loop
-                // reads NAMED arrays. A function-call operand (`head + packsum1(tail)`
-                // in a recursive pack kernel) must be evaluated once and bound --
-                // codegen's loop reads `arr[i]` by the operand's name, and an
-                // unnamed call expression there is an undeclared identifier.
-                let mutable prelude : (IRId * IRExpr) list = []
-                let materialize (operand: IRExpr) (ty: IRType) : IRExpr =
-                    match operand with
-                    | IRVar _ -> operand
-                    | _ ->
-                        let id = builder.FreshId()
-                        prelude <- prelude @ [(id, operand)]
-                        IRVar (id, ty)
-                let lArr = materialize l lt
-                let rArr = materialize r rt
-                let identities = [identityOf lArr; identityOf rArr]
-                let arrayTypes = [la; ra]
-                // Shared co-iteration record: the left array's index axes (both
-                // operands share the same iteration space -- the elementwise
-                // conformance the type-checker guaranteed).
-                let sharedIdx = la.IndexTypes
-                let sdimsPerArray = [la.IndexTypes.Length; ra.IndexTypes.Length]
-                let totalSDims = List.sum sdimsPerArray
-                let mfInfo : MethodForInfo =
-                    { Arrays = [lArr; rArr]
-                      Identities = identities
-                      ArrayTypes = arrayTypes
-                      SDimsPerArray = sdimsPerArray
-                      TotalSDims = totalSDims
-                      SharedIndexTypes = sharedIdx }
-                // Output array type: left operand's index axes, element type from
-                // the kernel (Bool for comparison/logical, else arithmetic elem).
-                let outputType =
-                    match lt with
-                    | IRTArrow (slots, _, ident) -> IRTArrow (slots, kernelRet, ident)
-                    | _ -> lt
-                let applyInfo : ApplyInfo =
-                    { Loop = IRMethodFor mfInfo
-                      Kernel = IRVar (lam.Id, kernelFuncType)
-                      Arrays = [lArr; rArr]
-                      Identities = identities
-                      ArrayTypes = arrayTypes
-                      SharedIndexTypes = sharedIdx
-                      SymcomStates = [SCNeither; SCNeither]
-                      TriangularLevels = [false; false]
-                      SDimsPerArray = sdimsPerArray
-                      KernelInputRanks = [0; 0]
-                      KernelOutputRank = 0
-                      KernelTDims = []
-                      SpeedupFactor = 1L
-                      ReynoldsSpeedup = 1L
-                      HasReynolds = false
-                      OutputType = outputType
-                      IsCoIteration = true }
-                let combined = IRCompute (IRApplyCombinator applyInfo)
-                // Wrap in the hoisted operand bindings (outermost = first operand).
-                List.foldBack (fun (id, v) acc -> IRLet (id, v, acc)) prelude combined
-            // The scalar read through a unit annotation or index tag (both
-            // erase at codegen): `v - lmean(v)` over `Float64<m>` cells has a
-            // `Float64<m>` scalar, which a bare IRTScalar match left raw.
-            | Some ((ArrayElem la) as lt), Some (AnyPrimElem sElem) ->
-                broadcastScalar op l lt la r sElem false
-            | Some (AnyPrimElem sElem), Some ((ArrayElem ra) as rt) ->
-                broadcastScalar op r rt ra l sElem true
-            | _ -> e
-        // AN OUTER PRODUCT whose operands became arrays only at an instance
-        // (D4: `head [*] outer(tail)` in a pack kernel -- TypeCheck typed it
-        // over open operands, so its own method_for re-synthesis never
-        // fired, and the raw op reached codegen as `a * b` on two Array
-        // wrappers). The checker's shape for `A [op] B`: the all-pairs
-        // `method_for(A, B) <@> lambda(__ol, __or) -> __ol op __or |>
-        // compute`, rank A + rank B (formalism 7.2). An array beside a
-        // scalar is the elementwise broadcast (the scalar has no axes).
-        | IRBinOp (IROuter, op, l, r, loc) ->
-            // THE MIXING RULE AT THE INSTANCE (formalism 2.4): TypeCheck typed
-            // this op over open operands, so an integer beside a float or a
-            // complex -- `| 0 -> 1` as the identity of a Float64 pack -- is
-            // first visible here. Refused, never promoted.
-            let mixClash (le: ElemType) (re: ElemType) =
-                let cls (e: ElemType) =
-                    match e with
-                    | ETInt32 | ETInt64 -> Some 0
-                    | ETFloat32 | ETFloat64 -> Some 1
-                    | ETComplex64 | ETComplex128 -> Some 2
-                    | _ -> None
-                match cls le, cls re with
-                | Some a, Some b when a <> b && (a = 0 || b = 0) ->
-                    let span = if isNull loc then Blade.Ast.noSpan else loc.Span
-                    let name (e: ElemType) = (sprintf "%A" e).Substring 2
-                    let inFn = match scope with Some s -> $" in `{s}`" | None -> ""
-                    raise (Blade.Diagnostics.BladeDiagnosticException (
-                            Blade.Diagnostics.mkError "BL3020" Blade.Diagnostics.PhTypes span
-                                ($"an outer product{inFn} combines {name le} and {name re} elements at one of its "
-                                 + "instances -- Blade converts nothing implicitly (formalism 2.4). In a pack "
-                                 + "function, write the identity arm in the elements' type (`| 0 -> 1.0` over "
-                                 + "Float64 slices, `| 0 -> 1` over Int64 ones)")))
-                | _ -> ()
-            match operandType l, operandType r with
-            | Some ((ArrayElem la) as lt), Some ((ArrayElem ra) as rt) ->
-                let elemTypeL = arrayBinOpKernelElem la.ElemType
-                let elemTypeR = arrayBinOpKernelElem ra.ElemType
-                mixClash elemTypeL elemTypeR
-                let kernelRet =
-                    if isCmpOrLogical op then IRTScalar ETBool else IRTScalar elemTypeL
-                let aId = builder.FreshId()
-                let bId = builder.FreshId()
-                let kbody =
-                    IRBinOp (IRElementwise, op,
-                             IRVar (aId, IRTScalar elemTypeL),
-                             IRVar (bId, IRTScalar elemTypeR), loc)
-                let parms : IRParam list =
-                    [ { Name = "__ol"; Type = IRTScalar elemTypeL; Index = 0; VarId = aId }
-                      { Name = "__or"; Type = IRTScalar elemTypeR; Index = 1; VarId = bId } ]
-                let lam =
-                    mkLambdaCallable builder parms kbody kernelRet [] false [] [] false false 256 false
-                    |> shownAs (operatorFunctionName op)
-                newLambdas.Add lam
-                callableOf.[lam.Id] <- lam
-                let kernelFuncType =
-                    IRTArrow ([SVal (IRTScalar elemTypeL); SVal (IRTScalar elemTypeR)], kernelRet, None)
-                // Named operands, as the co-iteration arm above binds them.
-                let mutable prelude : (IRId * IRExpr) list = []
-                let materialize (operand: IRExpr) (ty: IRType) : IRExpr =
-                    match operand with
-                    | IRVar _ -> operand
-                    | _ ->
-                        let id = builder.FreshId()
-                        prelude <- prelude @ [(id, operand)]
-                        IRVar (id, ty)
-                let lArr = materialize l lt
-                let rArr = materialize r rt
-                let identities = [identityOf lArr; identityOf rArr]
-                let arrayTypes = [la; ra]
-                let sdimsPerArray = [la.IndexTypes.Length; ra.IndexTypes.Length]
-                let mfInfo : MethodForInfo =
-                    { Arrays = [lArr; rArr]
-                      Identities = identities
-                      ArrayTypes = arrayTypes
-                      SDimsPerArray = sdimsPerArray
-                      TotalSDims = List.sum sdimsPerArray
-                      SharedIndexTypes = [] }
-                // The result's axes: the left operand's, then the right's
-                // (fresh records, so `outer(x, x)` names two axes).
-                let outAxes =
-                    la.IndexTypes @ (ra.IndexTypes |> List.map (fun ix -> { ix with Id = builder.FreshId() }))
-                let outputType =
-                    mkArrayLike { la with IndexTypes = outAxes; ElemType = kernelRet
-                                          Identity = None; IsVirtual = false }
-                let applyInfo : ApplyInfo =
-                    { Loop = IRMethodFor mfInfo
-                      Kernel = IRVar (lam.Id, kernelFuncType)
-                      Arrays = [lArr; rArr]
-                      Identities = identities
-                      ArrayTypes = arrayTypes
-                      SharedIndexTypes = []
-                      SymcomStates = [SCNeither; SCNeither]
-                      TriangularLevels = [false; false]
-                      SDimsPerArray = sdimsPerArray
-                      KernelInputRanks = [0; 0]
-                      KernelOutputRank = 0
-                      KernelTDims = []
-                      SpeedupFactor = 1L
-                      ReynoldsSpeedup = 1L
-                      HasReynolds = false
-                      OutputType = outputType
-                      IsCoIteration = false }
-                let combined = IRCompute (IRApplyCombinator applyInfo)
-                List.foldBack (fun (id, v) acc -> IRLet (id, v, acc)) prelude combined
-            | Some ((ArrayElem la) as lt), Some (AnyPrimElem sElem) ->
-                mixClash (arrayBinOpKernelElem la.ElemType) sElem
-                broadcastScalar op l lt la r sElem false
-            | Some (AnyPrimElem sElem), Some ((ArrayElem ra) as rt) ->
-                mixClash sElem (arrayBinOpKernelElem ra.ElemType)
-                broadcastScalar op r rt ra l sElem true
-            | _ -> e
-        | _ -> e
-    // A ROUNDED CAST over an operand the clone made an array --
-    // `Int64(floor(x))` over `x: T` at an array instance -- is lifted as ONE
-    // kernel, `lambda(v) -> Int64(floor(v))`, exactly as the checker fuses
-    // `Int64(floor(A))` over a concrete array. Lifted op by op (the rewrite
-    // below is bottom-up), the cast's kernel would read a plain cell with no
-    // floor in sight, which the post-monomorphization cast sweep refuses as
-    // a truncation (IRValidate, BL3019). Runs before that rewrite, so the
-    // floor is still the cast's direct operand.
-    let fuseRoundedCasts (e: IRExpr) : IRExpr =
-        match e with
-        | IRUnaryOp ((IRCast _ as c), (IRUnaryOp ((IRMath ("floor" | "ceil") as r), x))) ->
-            (match operandType x with
-             | Some ((ArrayElem la) as xt) ->
-                 liftUnaryKernel c (fun v -> IRUnaryOp (c, IRUnaryOp (r, v))) x xt la
-             | _ -> e)
-        | _ -> e
+    let ab : ArrayBinOps =
+        { Builder = builder; NewLambdas = newLambdas; Scope = ref None
+          CallableOf = callableOf; SourceNames = sourceNames; LocalLets = localLets }
+    let rewrite e = abRewrite ab e
+    let fuseRoundedCasts e = abFuseRoundedCasts ab e
     let rewriteExpr expr = mapIRExpr rewrite (mapIRExpr fuseRoundedCasts expr)
     let newFunctions =
         modul.Functions |> List.map (fun f ->
-            scope <- Some f.SourceName
+            ab.Scope.Value <- Some f.SourceName
             { f with Body = rewriteExpr f.Body })
     let newBindings =
         modul.Bindings |> List.map (fun b ->
-            scope <- Some b.Name
+            ab.Scope.Value <- Some b.Name
             { b with Value = rewriteExpr b.Value })
     { modul with
-        Functions = newFunctions @ (newLambdas |> List.ofSeq)
+        Functions = newFunctions @ (ab.NewLambdas |> List.ofSeq)
         Bindings = newBindings }
 
 // Elementwise-chain fusion (docs/plans/plan-fortran-killer.md, arc 1).
@@ -3020,7 +3386,7 @@ let lowerArrayBinOpsModule (modul: IRModule) (builder: IRBuilder) (programFuncs:
 // materialized-operand shape `lowerArrayBinOpsModule` produces for pack
 // elements) are deliberately out of scope for v1: fusing those needs a
 // use-count census; the direct nest is where the user-facing chains live.
-let private fusionEnabled () = Blade.Toolchain.envFlag "BLADE_FUSION" true
+let private fusionEnabled () = Blade.Toolchain.envFlag Blade.Knobs.fusion true
 
 // The fusion pass's admission predicates, LIFTED so a second consumer can
 // ask the same questions without a copy: the tile planner (CodeGenTiles,
@@ -3037,7 +3403,7 @@ let rec internal tilePureBody (callables: System.Collections.Generic.Dictionary<
             match n with
             | IRDisplayEmit _ -> ok <- false
             | IRAssign _ -> ok <- false
-            | IRApp (IRVar (fid, _), _, _) ->
+            | CallOfNamed (fid, _, _, _) ->
                 if not (Set.contains fid visited) then
                     match callables.TryGetValue fid with
                     | true, callee ->
@@ -3072,7 +3438,7 @@ let rec internal tileMayAbort (callables: System.Collections.Generic.Dictionary<
                          elif tileMayAbort callables (Set.add fid visited) callee.Body then
                              fails <- true
                      | _ -> ())
-                | IRApp (IRVar (fid, _), _, _) when callables.ContainsKey fid || Set.contains fid visited -> ()
+                | CallOfNamed (fid, _, _, _) when callables.ContainsKey fid || Set.contains fid visited -> ()
                 | IRApp _ -> fails <- true
                 | _ -> ()) e
     fails
@@ -3155,15 +3521,15 @@ let internal tileKernelOf (callables: System.Collections.Generic.Dictionary<IRId
 let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: IRCallable list) : IRModule =
     if not (fusionEnabled ()) then modul else
     let callables = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in modul.Functions do callables.[f.Id] <- f
+    for f in modul.Functions do callables[f.Id] <- f
     // What a kernel CALLS is judged against the whole program: a generic
     // defined in another module (`from stats import mean`) is not in this
     // module's table, and reading it as unresolvable declined every chain
     // that named one. Kernels themselves still resolve module-locally
     // (`kernelOf`): only this module's lambdas are spliced.
     let resolver = System.Collections.Generic.Dictionary<IRId, IRCallable>()
-    for f in programFuncs do resolver.[f.Id] <- f
-    for f in modul.Functions do resolver.[f.Id] <- f
+    for f in programFuncs do resolver[f.Id] <- f
+    for f in modul.Functions do resolver[f.Id] <- f
     let newLambdas = System.Collections.Generic.List<IRCallable>()
 
     // Fan-in cap: register pressure grows with fused operand count; beyond
@@ -3195,11 +3561,6 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
     // IRApp arm cannot be used here. Anything unresolvable declines.
     let pureBody (visited: Set<IRId>) (e: IRExpr) : bool = tilePureBody resolver visited e
 
-    let plainIx (ix: IRIndexType) =
-        ix.IxKind = IxKPlain && ix.Symmetry = SymNone
-    let plainArrayTypes (ats: IRArrayType list) =
-        ats |> List.forall (fun at -> at.IndexTypes |> List.forall plainIx)
-
     // A combinator this pass may touch (as host or inner): a plain dense
     // elementwise map/co-iteration with a scalar kernel and none of the
     // structure-exploiting metadata populated.
@@ -3229,8 +3590,8 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
     let registerClones (clones: IRCallable list) =
         for k in clones do
             newLambdas.Add k
-            callables.[k.Id] <- k
-            resolver.[k.Id] <- k
+            callables[k.Id] <- k
+            resolver[k.Id] <- k
     let freshen (ik: IRCallable) : IRParam list * IRExpr =
         let (ps, body, clones) = freshenCallableWith builder resolveId ik
         registerClones clones
@@ -3285,20 +3646,20 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
         let spliced =
             List.mapi (fun i (a: IRExpr) ->
                 let keep () =
-                    ([a], [host.Identities.[i]], [host.ArrayTypes.[i]],
-                     [host.SDimsPerArray.[i]], [host.SymcomStates.[i]],
-                     [host.TriangularLevels.[i]], [host.KernelInputRanks.[i]],
-                     [hk.Params.[i]])
+                    ([a], [host.Identities[i]], [host.ArrayTypes[i]],
+                     [host.SDimsPerArray[i]], [host.SymcomStates[i]],
+                     [host.TriangularLevels[i]], [host.KernelInputRanks[i]],
+                     [hk.Params[i]])
                 match a with
                 | IRCompute (IRApplyCombinator inner) when
                         not (total + inner.Arrays.Length - 1 <= maxFusedOperands
-                             && occurrences hk.Params.[i].VarId hk.Body <= maxParamOccurrences) ->
+                             && occurrences (hk.Params[i].VarId) hk.Body <= maxParamOccurrences) ->
                     declineWhy <- $"the fan-in cap ({maxFusedOperands} operands) or the parameter-occurrence cap ({maxParamOccurrences}) would be exceeded"
                     keep ()
                 | IRCompute (IRApplyCombinator inner) ->
                     (match innerEligible inner with
                      | Some ik when tileMayAbort resolver Set.empty ik.Body
-                                    && not (occursOnlyUnconditionally hk.Params.[i].VarId body) ->
+                                    && not (occursOnlyUnconditionally (hk.Params[i].VarId) body) ->
                          // Repeatable is not enough to MOVE an evaluation:
                          // an inner kernel that may abort (a checked read,
                          // lgamma, a fold) must stay evaluated for every
@@ -3307,7 +3668,7 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
                          keep ()
                      | Some ik ->
                          let ps', innerBody = freshen ik
-                         let pid = hk.Params.[i].VarId
+                         let pid = hk.Params[i].VarId
                          // A host reading the parameter more than once would
                          // evaluate the spliced body once PER OCCURRENCE
                          // (P3-16: `method_for(exp(x) * 3.0) <@> lambda(e) ->
@@ -3332,7 +3693,7 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
                              | IRVar _ | IRLit _ -> substVar pid innerBody body
                              | _ when occurrences pid body > 1 ->
                                  let nid = builder.FreshId()
-                                 IRLet (nid, innerBody, substVar pid (IRVar (nid, hk.Params.[i].Type)) body)
+                                 IRLet (nid, innerBody, substVar pid (IRVar (nid, hk.Params[i].Type)) body)
                              | _ -> substVar pid innerBody body
                          total <- total + inner.Arrays.Length - 1
                          fusedAny <- true
@@ -3379,8 +3740,8 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
                                false [] [] false false 256 false
                 with SourceName = hk.SourceName }
         newLambdas.Add lam
-        callables.[lam.Id] <- lam
-        resolver.[lam.Id] <- lam
+        callables[lam.Id] <- lam
+        resolver[lam.Id] <- lam
         let funcTy =
             IRTArrow (newParams |> List.map (fun p -> SVal p.Type), hk.RetType, None)
         let kernelVar = IRVar (lam.Id, funcTy)
@@ -3617,7 +3978,7 @@ let computePolyArity (func: IRFuncDef) (args: IRExpr list) : int list option =
     else
     match polyIndices with
     | [] -> None
-    | [pidx] when func.Params.Length = 1 ->
+    | [_] when func.Params.Length = 1 ->
         // Variadic -- args are the pack elements directly
         Some [args.Length]
     | [pidx] ->
@@ -3691,8 +4052,8 @@ let collectPolyCallSites (polyFuncMap: Map<IRId, IRFuncDef>) (expr: IRExpr) : (I
     let results = System.Collections.Generic.List<_>()
     let walk e =
         match e with
-        | IRApp (IRVar (funcId, _), args, _) when Map.containsKey funcId polyFuncMap ->
-            let func = polyFuncMap.[funcId]
+        | CallOfNamed (funcId, _, args, _) when Map.containsKey funcId polyFuncMap ->
+            let func = polyFuncMap[funcId]
             match computePolyArity func args with
             | Some arities -> results.Add((funcId, arities))
             | None -> ()
@@ -3718,14 +4079,14 @@ let packHeadLinks (spec: IRFuncDef) : Map<int, IRType> =
     let headLets = System.Collections.Generic.Dictionary<IRId, IRType>()
     iterIRExpr (fun e ->
         match e with
-        | IRLet (id, IRVar (pid, _), _) when paramTy.ContainsKey pid -> headLets.[id] <- paramTy.[pid]
+        | IRLet (id, IRVar (pid, _), _) when paramTy.ContainsKey pid -> headLets[id] <- paramTy[pid]
         | _ -> ()) spec.Body
     let mutable link : Map<int, IRType> = Map.empty
     if headLets.Count > 0 then
         iterIRExpr (fun e ->
             match e with
             | IRVar (id, useTy) when headLets.ContainsKey id ->
-                let bt = headLets.[id]
+                let bt = headLets[id]
                 if useTy <> bt && Set.isEmpty (collectInferIds bt) then
                     (match useTy with
                      | IRTInfer h -> Map.ofList [ (h, bt) ]
@@ -3735,6 +4096,805 @@ let packHeadLinks (spec: IRFuncDef) : Map<int, IRType> =
                             link <- Map.add k v link)
             | _ -> ()) spec.Body
     link
+
+// ---- specializeFunction's pieces --------------------------------------------
+/// One arity specialization in progress: the function, its slots' expanded
+/// parameters and the pack aliases (specializeFunction builds it once).
+type private PackSpec =
+    { Func: IRFuncDef
+      FuncMap: Map<IRId, IRFuncDef>
+      Builder: IRBuilder
+      PolyIndices: int list
+      Arities: int[]
+      NewParamsBySlot: IRParam list[]
+      BaseTypeBySlot: IRType[]
+      AliasInfo: Map<IRId, int * int>
+      AliasToSlot: Map<IRId, int>
+      ParamNameToSlot: Map<string, int>
+      ClonesOut: System.Collections.Generic.List<IRFuncDef>
+      FreshOut: System.Collections.Generic.Dictionary<IRId, IRId> }
+
+// Alias map: VarId -> (slotIdx, offset), for each pack-slot param plus
+// every let-alias and cons-destructuring tail view built from it. The
+// offset is leading elements dropped: 0 for the pack itself; `off +
+// drop` for `let t = tail-of(view)` (from `let head :: tail = view`).
+// A read `view[k]` resolves to expanded param `off + k`; a call
+// passing `view` spreads params `off ..`. Top-down walk so a later
+// alias sees an earlier one (lets are ordered).
+let private psPackAliasInfo (slotInfo: (int * IRParam * IRType * IRParam list) list) (body: IRExpr) : Map<IRId, int * int> =
+    let mutable info =
+        slotInfo
+        |> List.mapi (fun slotIdx (_, polyParam, _, _) -> (polyParam.VarId, (slotIdx, 0)))
+        |> Map.ofList
+    let walk expr =
+        expr |> visitTopDown (fun e ->
+            match e with
+            | IRLet (id, value, _) ->
+                (match value with
+                 | IRVar (srcId, _) when Map.containsKey srcId info ->
+                     info <- Map.add id (info[srcId]) info
+                 | IRPolyTail (IRVar (srcId, _), drop) when Map.containsKey srcId info ->
+                     let (slot, off) = info[srcId]
+                     info <- Map.add id (slot, off + drop) info
+                 | _ -> ())
+                true
+            | _ -> true)
+    walk body
+    info
+// Draw expanded param `idx` of `slot` as an IRVar (used for reads and for
+// spreading a pack argument at a call site).
+let private psSlotParamVar (ps: PackSpec) slot idx =
+    IRVar ((ps.NewParamsBySlot[slot][idx]).VarId, ps.BaseTypeBySlot[slot])
+// Rewrite body: resolve IRPolyIndex reads to the expanded param,
+// IRArity to a literal, and spread any pack-view argument at a call
+// site into its trailing params (`f(tail)` becomes
+// `f(A_off, .., A_{n-1})`, a normal call the driver re-collects --
+// how recursion over a shrinking pack terminates at the base case).
+let private psRewrite (ps: PackSpec) (e: IRExpr) =
+    match e with
+    | IRPolyIndex (IRVar (id, _), IRLit (IRLitInt k)) when Map.containsKey id ps.AliasInfo ->
+        let (slotIdx, off) = ps.AliasInfo[id]
+        let idx = off + int k
+        let slotArity = ps.Arities[slotIdx]
+        if idx >= 0 && idx < slotArity then psSlotParamVar ps slotIdx idx
+        else e
+    // A COMPUTED index that is a constant in this specialization --
+    // `P[arity(P) - 1]`: the bottom-up walk has already turned
+    // `arity(P)` into a literal, but nothing folded `2 - 1`, so the
+    // read was left as a dynamic index on the pack variable, which the
+    // specialization no longer has (BL6001 "dangling VarId"). Folded,
+    // it resolves like a literal index (and a fold past the pack's end
+    // reaches the past-end refusal below, as a literal one does).
+    | IRPolyIndex (IRVar (id, t), idxE) when Map.containsKey id ps.AliasInfo ->
+        // WALKER: whitelist -- folds a constant int index expr (lit, neg, + - * / %); default None = "not constant", safe because psRewrite then keeps the dynamic read, which psRefuseDynamicSubscripts refuses
+        let rec constInt (x: IRExpr) : int64 option =
+            match x with
+            | IRLit (IRLitInt n) -> Some n
+            | IRUnaryOp (IRNeg, a) -> constInt a |> Option.map (fun n -> -n)
+            | IRBinOp (_, op, l, r, _) ->
+                (match constInt l, constInt r with
+                 | Some a, Some b ->
+                     (match op with
+                      | IRAdd -> Some (a + b)
+                      | IRSub -> Some (a - b)
+                      | IRMul -> Some (a * b)
+                      | IRDiv when b <> 0L -> Some (a / b)
+                      | IRMod when b <> 0L -> Some (a % b)
+                      | _ -> None)
+                 | _ -> None)
+            | _ -> None
+        match constInt idxE with
+        | Some k ->
+            let lit = IRPolyIndex (IRVar (id, t), IRLit (IRLitInt k))
+            let (slotIdx, off) = ps.AliasInfo[id]
+            let idx = off + int k
+            if idx >= 0 && idx < ps.Arities[slotIdx] then psSlotParamVar ps slotIdx idx
+            else lit
+        | None -> e  // Dynamic index -- can't monomorphize, leave as-is
+    | IRArity (_, name) when Map.containsKey name ps.ParamNameToSlot ->
+        let slotIdx = ps.ParamNameToSlot[name]
+        IRLit (IRLitInt (int64 (ps.Arities[slotIdx])))
+    | IRApp (callee, args, rty)
+        when args |> List.exists (fun a ->
+                match a with IRVar (id, _) -> Map.containsKey id ps.AliasInfo | _ -> false) ->
+        // How a pack view spreads depends on the CALLEE's call shape
+        // (mirroring computePolyArity): a variadic callee (single Poly
+        // param, no free params) takes the elements flat; a
+        // tuple-as-pack callee (multi-Poly, or Poly plus free params)
+        // takes ONE TUPLE per Poly slot, which computePolyArity
+        // re-reads as a concrete per-slot arity. Spreading flat into a
+        // tuple-as-pack callee makes the call unrecognizable -- no
+        // specialization is minted and the call keeps referencing the
+        // original poly function after it is removed (dangling VarId).
+        let calleeIsVariadic =
+            match callee with
+            | IRVar (fid, _) ->
+                (match Map.tryFind fid ps.FuncMap with
+                 | Some f when f.IsArityPoly ->
+                     (match findPolyParamIndices f with
+                      | [_] when f.Params.Length = 1 -> true
+                      | _ -> false)
+                 | _ -> true)  // non-poly callee: keep the flat spread
+            | _ -> true
+        let expandedArgs =
+            args |> List.collect (fun a ->
+                match a with
+                | IRVar (id, _) when Map.containsKey id ps.AliasInfo ->
+                    let (slot, off) = ps.AliasInfo[id]
+                    let elems =
+                        [ for j in off .. ps.Arities[slot] - 1 -> psSlotParamVar ps slot j ]
+                    if calleeIsVariadic then elems else [IRTuple elems]
+                | _ -> [a])
+        withAppParts e (callee, expandedArgs, rty)
+    | _ -> e
+// Drop the now-dead pack-alias let bindings (`let _ = A`, `let tail = A[1..]`).
+// Every use of them was rewritten to expanded params above; the bindings
+// themselves reference the pre-expansion pack (a dangling VarId) or an
+// IRPolyTail marker (no codegen), so they must not survive.
+let rec private psDropAliasLets (aliasInfo: Map<IRId, int * int>) expr =
+    expr |> rewriteTopDown (fun e ->
+        match e with
+        | IRLet (id, _, rest) when Map.containsKey id aliasInfo -> ValueSome (psDropAliasLets aliasInfo rest)
+        | _ -> ValueNone)
+// A LIVE read of a pack element past the pack's end survives the
+// fold only when no arm handled this arity: base-case-free recursion
+// (`| _ -> let head :: tail = args` alone) specialized down to the
+// empty pack. It used to reach IR validation as a dangling reference
+// (BL6001); refuse it here, naming the missing arm.
+let private psRefusePastEndRead (ps: PackSpec) (newBody: IRExpr) =
+    let rec pastEndRead e =
+        match e with
+        | IRPolyIndex (IRVar (id, _), IRLit (IRLitInt k)) when Map.containsKey id ps.AliasInfo ->
+            let (slotIdx, off) = ps.AliasInfo[id]
+            let idx = off + int k
+            if idx < 0 || idx >= ps.Arities[slotIdx] then Some (slotIdx, idx) else None
+        | ExprShape (children, _) -> children |> List.tryPick pastEndRead
+    match pastEndRead newBody with
+    | Some (slotIdx, idx) ->
+        let n = ps.Arities[slotIdx]
+        let elems = if n = 0 then "the pack is empty" else $"elements 0 .. {n - 1}"
+        raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
+            $"'{ps.Func.SourceName}' reads element {idx} of a {n}-element pack ({elems}). If the read is recursion over the pack, the recursion reaches arity {n} with no arm for it (recursion without a base case is planned, not built): add a base arm, e.g. `| {n} -> <the identity>` in the `match arity(...)`; otherwise the index itself is out of range at this call's arity.")))
+    | None -> ()
+// Second pass: unroll IRForRange with literal bounds. This handles
+// `for k in 0..arity(args)` after arity is resolved. A body carrying
+// IRBreakIf (a `while`-guarded rec array inside an arity-poly
+// function) must NOT unroll: the unrolled copies have no loop to
+// break out of, so the early exit would silently vanish and every
+// iteration would run.
+let private psContainsBreakIf e =
+    e |> existsIRExpr (function IRBreakIf _ | IRReplayRow _ -> true | _ -> false)
+// G95 (round 4 wave 4 lane A; G93's class): the unroll substitutes the
+// loop variable by a literal in the BODY only. A callable reachable
+// from the body (transitively) that CAPTURES the loop variable keeps
+// naming it -- its call sites forward the capture by name, and no
+// copy binds it any more (a `let rec` step in an arity-poly body with
+// a lambda reading the step index `n` emitted `__lambda(k, n)` with
+// `n` undeclared). Such a loop is not unrolled: it stays the ordinary
+// loop the fixed-arity body runs. The same for a callable capturing one
+// of the body's own `let` binders (copied unfreshened into every
+// unrolled copy; Codex review round 1).
+let private psLoopVarCaptured (funcMap: Map<IRId, IRFuncDef>) (vid: IRId) (body: IRExpr) =
+    let own = System.Collections.Generic.HashSet<IRId>()
+    own.Add vid |> ignore
+    iterIRExpr (fun e -> match e with IRLet (id, _, _) -> own.Add id |> ignore | _ -> ()) body
+    let seen = System.Collections.Generic.HashSet<IRId>()
+    let rec reach (x: IRExpr) =
+        collectVarRefsIR x |> Set.exists (fun id ->
+            match Map.tryFind id funcMap with
+            | Some d when seen.Add d.Id ->
+                d.Captures |> List.exists (fun cap -> own.Contains cap.Id) || reach d.Body
+            | _ -> false)
+    reach body
+// WALKER: spine -- follows the let chain to literal-bound IRForRange nodes; default expr = "not unrolled here", safe because the loop stays a valid loop and any pack read left dynamic is refused by psRefuseDynamicSubscripts
+let rec private psUnrollForRanges (ps: PackSpec) (rewrite: IRExpr -> IRExpr) expr =
+    match expr with
+    | IRLet (_, IRForRange (vid, IRLit (IRLitInt lo), IRLit (IRLitInt hi), body), rest)
+            when not (psContainsBreakIf body) && not (psLoopVarCaptured ps.FuncMap vid body) ->
+        let restUnrolled = psUnrollForRanges ps rewrite rest
+        let indices = [ int lo .. int hi - 1 ] |> List.rev
+        indices |> List.fold (fun acc k ->
+            let substBody =
+                mapIRExpr (fun e ->
+                    match e with
+                    | IRVar (varId, _) when varId = vid -> IRLit (IRLitInt (int64 k))
+                    | _ -> e) body
+            let substBody2 = mapIRExpr rewrite substBody
+            let dummyId = ps.Builder.FreshId()
+            IRLet (dummyId, psUnrollForRanges ps rewrite substBody2, acc)
+        ) restUnrolled
+    | IRLet (id, v, b) -> IRLet (id, psUnrollForRanges ps rewrite v, psUnrollForRanges ps rewrite b)
+    | _ -> expr
+// ---- the pack-former unroller (psUnrollPackFormers) ------------------------
+// G174 (round 4 wave 6): a DYNAMIC pack read hidden
+// in a callable the kernel reaches (a nested lambda,
+// a let-bound lambda it calls) did not unroll the
+// former, so the read stayed `args[k]` over a
+// specialization whose pack is scalar parameters
+// (g++ rejected the emission, BL9002). Found through
+// the closure graph and refused, as the direct
+// form's capturing lambda is (arity/484).
+// the pack's own ids: its parameter(s) and every
+// function-level alias the specialization knows
+let private psFormerPackIds (ps: PackSpec) =
+    Set.union
+        (ps.AliasToSlot |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
+        (ps.PolyIndices |> List.map (fun pi -> ps.Func.Params[pi].VarId) |> Set.ofList)
+// a LET-BOUND lambda (`let h = lambda ..` in the
+// function body, the kernel naming `h`) resolves
+// through its binding to the lifted callable
+let private psFormerLetCallables (ps: PackSpec) (expr: IRExpr) (lam: IRFuncDef) =
+    let acc = System.Collections.Generic.Dictionary<IRId, IRId>()
+    let note (b: IRExpr) =
+        iterIRExpr (fun e ->
+            match e with
+            | IRLet (id, IRVar (lid, _), _) -> acc[id] <- lid
+            | _ -> ()) b
+    note expr
+    // and the lets inside the kernel and the
+    // lambdas it reaches (`let h = lambda ..` in the
+    // kernel, then `h(args)`; gap G206)
+    note lam.Body
+    for KeyValue (_, d) in ps.FuncMap do
+        if d.Name.StartsWith "__lambda" then note d.Body
+    acc
+// a let-bound callable resolves through its
+// binding, transitively (`let h2 = h`)
+let rec private psCallableOfSeen (ps: PackSpec) (letCallables: System.Collections.Generic.Dictionary<IRId, IRId>) (seenIds: Set<IRId>) (id: IRId) =
+    match Map.tryFind id ps.FuncMap with
+    | Some d -> Some d
+    | None ->
+        match letCallables.TryGetValue id with
+        | true, lid when not (seenIds.Contains lid) -> psCallableOfSeen ps letCallables (seenIds.Add id) lid
+        | _ -> None
+// the ids that name the pack in a body: the known
+// ones, every local alias chain of one (`let a =
+// args; let b = a`) and every local TUPLE holding
+// one (`let t = (args, x)`; gap G206)
+// WALKER: spine -- admits a pack id or a tuple holding one; default false = "not a recognized holder", safe because psAliasesIn / psPassesIn refusals are backed by the collectVarRefsIR checks of psUnrollFormerCopies and psTryUnrollFormer and BL6001 dangling-VarId validation
+let rec private psHoldsPack (known: Set<IRId>) (x: IRExpr) =
+    match x with
+    | IRVar (id, _) -> known.Contains id
+    | IRTuple es -> es |> List.exists (psHoldsPack known)
+    | _ -> false
+let private psAliasesIn (known0: Set<IRId>) (body: IRExpr) =
+    let mutable known = known0
+    let mutable grew = true
+    while grew do
+        grew <- false
+        iterIRExpr (fun e ->
+            match e with
+            | IRLet (id, v, _) when not (known.Contains id) && psHoldsPack known v ->
+                known <- known.Add id
+                grew <- true
+            | _ -> ()) body
+    known
+// a body reads the pack DYNAMICALLY through one of
+// those ids -- directly, or through a projection
+// of a tuple holding it (`t[0][k]`, G206); a
+// literal index is resolved by the specialization
+// and is left alone
+let private psReadsPack (known: Set<IRId>) (body: IRExpr) =
+    let mutable reads = false
+    iterIRExpr (fun e ->
+        match e with
+        | IRPolyIndex (_, IRLit _) -> ()
+        | IRPolyIndex (b, _) when not (Set.isEmpty (Set.intersect (collectVarRefsIR b) known)) -> reads <- true
+        | _ -> ()) body
+    reads
+// every LAMBDA the kernel reaches (directly, through
+// a let binding or an alias of one, or through
+// another lambda that calls it) is searched, the
+// pack's ids carried across each closure boundary
+// (an alias made in the kernel and captured inside);
+// a NAMED function -- the enclosing one included,
+// recursively -- reads its OWN parameters, which its
+// own specialization resolves, and is not followed
+let private psFormerHidden (callableOf: IRId -> IRFuncDef option) (lam: IRFuncDef) (packIds: Set<IRId>) (x: IRExpr) =
+    let seen = System.Collections.Generic.HashSet<IRId>()
+    let rec hiddenIn (known: Set<IRId>) (x: IRExpr) =
+        collectVarRefsIR x |> Set.exists (fun id ->
+            match callableOf id with
+            | Some d when d.Id <> lam.Id && d.Name.StartsWith "__lambda" && seen.Add d.Id ->
+                let inner = psAliasesIn known d.Body
+                psReadsPack inner d.Body || hiddenIn inner d.Body
+            | _ -> false)
+    hiddenIn (psAliasesIn packIds x) x
+// G206 (Codex review): a DYNAMIC pack subscript the
+// specialization cannot rewrite -- any `IRPolyIndex`
+// with a non-literal index, except (when the former is
+// unrolled) the kernel's own `args[k]` of a pack
+// parameter. The pack may reach it through a local
+// alias, a tuple projection, a match binder, a
+// conditional, a lambda returning it ...: no channel
+// is traced, every such read is refused.
+let private psDynamicRead (ps: PackSpec) (ordinalParam: IRParam) (allowDirect: bool) (body: IRExpr) =
+    let mutable found = false
+    iterIRExpr (fun e ->
+        match e with
+        | IRPolyIndex (_, IRLit _) -> ()
+        | IRPolyIndex (IRVar (pid, _), IRVar (ix, _))
+                when allowDirect && Map.containsKey pid ps.AliasToSlot && ix = ordinalParam.VarId -> ()
+        | IRPolyIndex _ -> found <- true
+        | _ -> ()) body
+    found
+// every lambda the kernel reaches by ANY reference (a
+// call, a let alias, a tuple member, a match binder,
+// a returned closure), transitively
+let private psFormerLetValues (ps: PackSpec) (expr: IRExpr) (lam: IRFuncDef) =
+    let acc = System.Collections.Generic.Dictionary<IRId, IRExpr>()
+    let note (b: IRExpr) =
+        iterIRExpr (fun e ->
+            match e with
+            | IRLet (id, v, _) -> acc[id] <- v
+            // a MATCH binder stands for (a part of) its
+            // scrutinee (`match h with | f -> f(k)`)
+            | IRMatch (scr, cases) ->
+                for c in cases do
+                    for id in patternBoundIds c.Pattern do acc[id] <- scr
+            | _ -> ()) b
+    note expr
+    note lam.Body
+    for KeyValue (_, d) in ps.FuncMap do
+        if d.Name.StartsWith "__lambda" then note d.Body
+    acc
+let private psFormerReachable (callableOf: IRId -> IRFuncDef option) (letValues: System.Collections.Generic.Dictionary<IRId, IRExpr>) (lam: IRFuncDef) =
+    let acc = System.Collections.Generic.List<IRFuncDef>()
+    let seenR = System.Collections.Generic.HashSet<IRId>()
+    let seenV = System.Collections.Generic.HashSet<IRId>()
+    let rec walk (x: IRExpr) =
+        for id in collectVarRefsIR x do
+            match callableOf id with
+            | Some d when d.Id <> lam.Id && d.Name.StartsWith "__lambda" && seenR.Add d.Id ->
+                acc.Add d
+                walk d.Body
+            | Some _ -> ()
+            | None ->
+                // a local VALUE (a tuple, an `if`, a match
+                // holding a lambda): its initializer
+                match letValues.TryGetValue id with
+                | true, v when seenV.Add id -> walk v
+                | _ -> ()
+    walk lam.Body
+    List.ofSeq acc
+// G206: the pack (or a tuple holding it) PASSED as
+// an argument to a lambda the kernel reaches
+// (`h(args)`, `h((args, x))`): the lambda would be
+// handed a pack the specialization no longer has,
+// whatever it does with it -- refused in BOTH
+// forms (rolled, or unrolled because the kernel
+// also reads `args[k]` itself)
+// -- whatever callee, unless it resolves to a NAMED
+// function (which reads its own parameters)
+let private psPassesIn (callableOf: IRId -> IRFuncDef option) (known: Set<IRId>) (x: IRExpr) =
+    let mutable found = false
+    iterIRExpr (fun e ->
+        match e with
+        | IRApp (callee, args, _) when not found && args |> List.exists (psHoldsPack known) ->
+            let named =
+                match callee with
+                | IRVar (fid, _) ->
+                    (match callableOf fid with
+                     | Some d -> not (d.Name.StartsWith "__lambda")
+                     | None -> false)
+                | _ -> false
+            if not named then found <- true
+        | _ -> ()) x
+    found
+let private psRefuseKernelIndirect (func: IRFuncDef) () =
+    raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
+        $"'{func.SourceName}': a pack former's kernel reads a pack dynamically through a local value (an alias, a tuple projection, a binder, a returned pack: `let p = args; p[k]`); the specialization rewrites only the kernel's own `args[k]`, so the read would keep a pack subscript it no longer has (gap G206). Index the pack directly.")))
+let private psRefuseNested (func: IRFuncDef) () =
+    raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
+        $"'{func.SourceName}': a pack former's kernel reads the pack only through a nested lambda (a dynamic `args[k]` inside it); the former is unrolled per pack element only when the kernel itself reads the pack, so the lambda would keep a pack subscript the specialization no longer has (gap G174). Compute the value inline instead of through the nested lambda.")))
+// One rewritten copy of the kernel per pack element: the former as an array literal.
+let private psUnrollFormerCopies (ps: PackSpec) (rewrite: IRExpr -> IRExpr) (info: ApplyInfo) (lam: IRFuncDef) (ordinalParam: IRParam)
+                                 (packIds: Set<IRId>) (reachable: IRFuncDef list) (slotIdx: int) : IRExpr option =
+    let n = ps.Arities[slotIdx]
+    // G223 (Codex diff review round 2): the copies are
+    // one per PACK element, so the former's range must
+    // be the pack's own index -- zero-based, of the
+    // pack's arity (the opaque placeholder an
+    // `Idx<arity(args)>` range carries, or a literal
+    // equal to it). A range of another extent or start
+    // (`0..2` over three elements) would change the
+    // former's shape: refused.
+    (match info.Arrays with
+     | [ IRRange ([ ix ], off) ] ->
+         let offOk = match off with None | Some (IRLit (IRLitInt 0L)) -> true | _ -> false
+         let extOk =
+             match ix.Extent with
+             | IRLit (IRLitInt m) -> m = int64 n
+             | IRParam _ | IRArity _ -> true
+             | _ -> false
+         if not (offOk && extOk) then
+             raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
+                 $"'{ps.Func.SourceName}': a pack former over a range that is not the pack index (another extent or a nonzero start) reads the pack; it is unrolled into one copy per pack element, which would change its shape (gap G223). Iterate `range<Idx<arity(args)>>`.")))
+     | _ -> ())
+    // Element type + index-type shape from the former's
+    // deduced OutputType arrow; the extent is replaced
+    // with the (now literal) pack size.
+    let (idxRec, elemTy) =
+        match info.OutputType with
+        | IRTArrow ([SIdx ix], et, _) -> (ix, et)
+        | IRTArrow ([SIdxVirt ix], et, _) -> (ix, et)
+        | _ ->
+            ({ Id = ps.Builder.FreshId(); Rank = 1
+               Extent = IRLit (IRLitInt (int64 n))
+               Symmetry = SymNone; Tag = None
+               Kind = SDimension; IxKind = IxKPlain
+               Dependencies = [] }, ps.BaseTypeBySlot[slotIdx])
+    let arrTy : IRArrayTypeG<IRExpr> =
+        { ElemType = elemTy
+          IndexTypes = [ { idxRec with Extent = IRLit (IRLitInt (int64 n)) } ]
+          IsVirtual = false
+          Identity = None }
+    // G95 (round 4 wave 4 lane A; G93's class): each
+    // element is a COPY of the kernel body, so its
+    // `let` binders are freshened per element (the
+    // copies used to share one id: three `auto __v4`
+    // in one C++ scope). A callable reachable from the
+    // body that CAPTURES the ordinal or one of those
+    // lets would keep naming a binder no copy declares
+    // (the substitution stops at the body); cloning it
+    // per element is not built, so it is refused here
+    // with a diagnostic instead of an undeclared name.
+    // EVERY binder kind (gap G115's second half): a
+    // `match` arm's pattern variables and a for-range
+    // variable are copied with the body as well, so
+    // they are freshened like the lets (they used to
+    // keep one id across the copies: a latent
+    // duplicate declaration).
+    let bodyLets =
+        let acc = System.Collections.Generic.List<IRId>()
+        iterIRExpr (fun e ->
+            match e with
+            | IRLet (id, _, _) -> acc.Add id
+            | IRForRange (vid, _, _, _) -> acc.Add vid
+            | IRMatch (_, cases) ->
+                for c in cases do
+                    for id in patternBoundIds c.Pattern do acc.Add id
+            | _ -> ()) lam.Body
+        acc |> Seq.distinct |> List.ofSeq
+    let ownBinders = Set.ofList (ordinalParam.VarId :: bodyLets)
+    let capturedOwn =
+        let seen = System.Collections.Generic.HashSet<IRId>()
+        let rec reach (x: IRExpr) =
+            collectVarRefsIR x |> Set.exists (fun id ->
+                match Map.tryFind id ps.FuncMap with
+                | Some d when d.Id <> lam.Id && seen.Add d.Id ->
+                    d.Captures |> List.exists (fun cap -> ownBinders.Contains cap.Id) || reach d.Body
+                | _ -> false)
+        reach lam.Body
+    // G112 (round 4 wave 5 lane c): such a lambda is
+    // now CLONED per element through the closure graph
+    // (`rebindThroughClosures`, G93's machinery): the
+    // element's binders are fresh, the ordinal is a
+    // let of the literal k that the clones capture,
+    // and the clones are registered beside the
+    // specializations. Only a capturing callable that
+    // ALSO captures the pack itself is still refused:
+    // its clone would read the pack the specialization
+    // no longer has.
+    let capturesPack =
+        let seen = System.Collections.Generic.HashSet<IRId>()
+        let rec reach (x: IRExpr) =
+            collectVarRefsIR x |> Set.exists (fun id ->
+                match Map.tryFind id ps.FuncMap with
+                | Some d when d.Id <> lam.Id && seen.Add d.Id ->
+                    d.Captures |> List.exists (fun cap ->
+                        Map.containsKey cap.Id ps.AliasToSlot || Map.containsKey cap.Id ps.AliasInfo
+                        || ps.PolyIndices |> List.exists (fun pi -> ps.Func.Params[pi].VarId = cap.Id)
+                        || (match cap.Type with IRTPoly _ -> true | _ -> false))
+                    || reach d.Body
+                | _ -> false)
+        reach lam.Body
+    if capturedOwn && capturesPack then
+        raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
+            $"'{ps.Func.SourceName}': a pack former's kernel holds a lambda that captures both the kernel's own ordinal or one of its lets AND the pack itself; the former is unrolled into one copy of the kernel per pack element, and such a lambda cannot be copied with it (gaps G95, G112). Compute the value inline instead of through the nested lambda.")))
+    // G206: the unrolled copies rewrite only the kernel's
+    // own `args[k]`; any other dynamic pack subscript --
+    // in the kernel through a local value, or in a lambda
+    // it reaches -- would survive the specialization
+    // G223: the kernel's own dynamic reads are judged on
+    // the REWRITTEN per-element bodies below (after the
+    // ordinal is a literal and a static index folded),
+    // so a real tuple read by the ordinal (`t[k]`) and
+    // `args[k + 0]` compile; only the reachable lambdas
+    // are judged here
+    if reachable |> List.exists (fun d -> psDynamicRead ps ordinalParam false d.Body) then psRefuseNested ps.Func ()
+    let renameSites (fresh: Map<IRId, IRId>) (e: IRExpr) =
+        match e with
+        | IRForRange (vid, lo, hi, b) when fresh.ContainsKey vid -> IRForRange (fresh[vid], lo, hi, b)
+        | IRMatch (s, cases) ->
+            let rec renamePat (p: IRPattern) =
+                match p with
+                | IRPatVar id when fresh.ContainsKey id -> IRPatVar (fresh[id])
+                | IRPatTuple ps -> IRPatTuple (ps |> List.map renamePat)
+                | IRPatCons (h, t) -> IRPatCons (renamePat h, renamePat t)
+                | IRPatVariant (a, b, Some q, c) -> IRPatVariant (a, b, Some (renamePat q), c)
+                | IRPatStruct (sn, flds) -> IRPatStruct (sn, flds |> List.map (fun (f, q) -> (f, renamePat q)))
+                | _ -> p
+            IRMatch (s, cases |> List.map (fun c -> { c with Pattern = renamePat c.Pattern }))
+        | _ -> e
+    let elems =
+        [ for k in 0 .. n - 1 ->
+            let fresh = bodyLets |> List.map (fun id -> id, ps.Builder.FreshId()) |> Map.ofList
+            for KeyValue (o, nn) in fresh do ps.FreshOut[nn] <- o
+            if capturedOwn then
+                let ordId = ps.Builder.FreshId()
+                let renames =
+                    Map.ofList (
+                        (ordinalParam.VarId, (ordId, $"__v{ordId}"))
+                        :: (fresh |> Map.toList |> List.map (fun (o, nn) -> (o, (nn, $"__v{nn}")))))
+                let (body1, clones) =
+                    // (the clones' freshened binders are
+                    // recorded too: a `let mut` in a
+                    // cloned lambda stays `let mut`, R12)
+                    rebindThroughClosuresWith (fun nn o -> ps.FreshOut[nn] <- o) ps.Builder (fun id -> Map.tryFind id ps.FuncMap) renames lam.Body
+                ps.ClonesOut.AddRange clones
+                let body2 =
+                    mapIRExpr (fun e ->
+                        match e with
+                        | IRVar (vid, _) when vid = ordId -> IRLit (IRLitInt (int64 k))
+                        | _ -> renameSites fresh e) body1
+                let ordCaptured =
+                    clones |> List.exists (fun c -> c.Captures |> List.exists (fun cap -> cap.Id = ordId))
+                let bound =
+                    if ordCaptured then IRLet (ordId, IRLit (IRLitInt (int64 k)), body2) else body2
+                mapIRExpr rewrite bound
+            else
+                let substituted =
+                    mapIRExpr (fun e ->
+                        match e with
+                        | IRVar (vid, _) when vid = ordinalParam.VarId ->
+                            IRLit (IRLitInt (int64 k))
+                        | IRVar (vid, t) when fresh.ContainsKey vid -> IRVar (fresh[vid], t)
+                        | IRLet (id, v, b) when fresh.ContainsKey id -> IRLet (fresh[id], v, b)
+                        | IRForRange (vid, lo, hi, b) when fresh.ContainsKey vid -> IRForRange (fresh[vid], lo, hi, b)
+                        | IRMatch (s, cases) ->
+                            let rec renamePat (p: IRPattern) =
+                                match p with
+                                | IRPatVar id when fresh.ContainsKey id -> IRPatVar (fresh[id])
+                                | IRPatTuple ps -> IRPatTuple (ps |> List.map renamePat)
+                                | IRPatCons (h, t) -> IRPatCons (renamePat h, renamePat t)
+                                | IRPatVariant (a, b, Some q, c) -> IRPatVariant (a, b, Some (renamePat q), c)
+                                | IRPatStruct (n, flds) -> IRPatStruct (n, flds |> List.map (fun (f, q) -> (f, renamePat q)))
+                                | _ -> p
+                            IRMatch (s, cases |> List.map (fun c -> { c with Pattern = renamePat c.Pattern }))
+                        | _ -> e) lam.Body
+                mapIRExpr rewrite substituted ]
+    // THE INVARIANT (G223, Codex design review): no
+    // rewritten copy may still name the pack -- a
+    // dynamic subscript the fold could not resolve, a
+    // local alias or tuple holding it, a literal read
+    // through such an alias; each would be a dangling
+    // VarId at validation
+    if elems |> List.exists (fun el ->
+           let known = psAliasesIn packIds el
+           not (Set.isEmpty (Set.intersect (collectVarRefsIR el) packIds))
+           || psReadsPack known el) then
+        psRefuseKernelIndirect ps.Func ()
+    Some (IRArrayLit (elems, arrTy))
+// Pack-former unrolling pass (poly-specialization only).
+//
+// Recognizes a let-bound former whose iteration source is a single
+// virtual range and whose kernel (a lifted lambda) reads THIS
+// function's pack via a dynamic `IRPolyIndex` (`args[k]`). Two
+// things block ordinary codegen once arity is known: (1) the kernel
+// keeps the dynamic subscript `args[k]`, invalid once the pack is
+// split into scalar params; (2) the range extent is an opaque
+// `IRParam` placeholder (not `IRArity`), so codegen emits an
+// undeclared `__range0.extents[0]`. Since the pack size is exactly
+// the slot arity, unroll the former into an n-element ARRAY LITERAL:
+// element k = the kernel body with its ordinal param substituted to
+// `Lit k`, re-run through `rewrite` so `IRPolyIndex(pack, Lit k)`
+// becomes the k-th monomorphized param.
+//
+// Tightly scoped: fires ONLY when the kernel lambda body references a
+// pack slot of this function (`aliasToSlot` membership test); every
+// other former is left byte-for-byte untouched.
+let private psTryUnrollFormer (ps: PackSpec) (rewrite: IRExpr -> IRExpr) (expr: IRExpr) (info: ApplyInfo) : IRExpr option =
+    // The virtual source must be a single range with no real data
+    // arrays threaded in (a pure ordinal iteration).
+    let pureRange =
+        match info.Arrays with
+        | [IRRange _] -> true
+        | _ -> false
+    match info.Kernel with
+    | IRVar (lamId, _) when pureRange && Map.containsKey lamId ps.FuncMap ->
+        let lam = ps.FuncMap[lamId]
+        match lam.Params with
+        | [ordinalParam] ->
+            // Which pack slot (if any) does the lambda body read?
+            let mutable packSlot = None
+            iterIRExpr (fun e ->
+                match e with
+                | IRPolyIndex (IRVar (pid, _), _) when Map.containsKey pid ps.AliasToSlot ->
+                    packSlot <- Some (ps.AliasToSlot[pid])
+                | _ -> ()) lam.Body
+            let packIds = psFormerPackIds ps
+            let letCallables = psFormerLetCallables ps expr lam
+            let callableOf (id: IRId) = psCallableOfSeen ps letCallables Set.empty id
+            let letValues = psFormerLetValues ps expr lam
+            let reachable = psFormerReachable callableOf letValues lam
+            if psPassesIn callableOf (psAliasesIn packIds lam.Body) lam.Body
+               || (reachable |> List.exists (fun d -> psPassesIn callableOf (psAliasesIn packIds d.Body) d.Body)) then
+                raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
+                    $"'{ps.Func.SourceName}': a pack former's kernel passes the pack (or a tuple holding it) to a nested lambda as an argument; the specialization splits the pack into scalar parameters, so the lambda would be handed a pack it no longer has (gap G206). Compute the value inline instead of through the nested lambda.")))
+            if packSlot.IsNone then
+                if psFormerHidden callableOf lam packIds lam.Body || (reachable |> List.exists (fun d -> psDynamicRead ps ordinalParam false d.Body)) then psRefuseNested ps.Func ()
+                if psDynamicRead ps ordinalParam false lam.Body then psRefuseKernelIndirect ps.Func ()
+                // G223: a ROLLED kernel naming the pack as a value
+                // (an argument of a named function, `pick(args,
+                // k)`) kept a pack the specialization no longer
+                // has (BL6001, a dangling VarId); unrolling it
+                // would need the range proved to be THIS pack's
+                // index, which an opaque extent cannot show
+                // (Codex diff review round 3) -- refused
+                if not (Set.isEmpty (Set.intersect (collectVarRefsIR lam.Body) packIds)) then
+                    raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
+                        $"'{ps.Func.SourceName}': a pack former's kernel names the pack as a value (an argument of a named function) without reading it by the ordinal; the former is unrolled per pack element only when the kernel reads `args[k]`, so the kernel would keep a pack the specialization no longer has (gap G223). Read the element in the kernel (`args[k]`) and pass it instead.")))
+            match packSlot with
+            | Some slotIdx -> psUnrollFormerCopies ps rewrite info lam ordinalParam packIds reachable slotIdx
+            | None -> None
+        | _ -> None
+    | _ -> None
+// G206 (Codex review round 2): a pure-range former that is NOT
+// let-bound (`reduce(method_for(range<..>) <@> lambda(k) -> ..,
+// (+))`) is never unrolled, so a kernel that touches the pack --
+// reads it, or reaches a lambda with a dynamic pack subscript --
+// kept a pack the specialization no longer has (g++ rejected it).
+// Refused by name: bind the former with `let`.
+let private psRefuseInlineFormers (ps: PackSpec) (expr: IRExpr) =
+    (let letBound = System.Collections.Generic.HashSet<obj>(HashIdentity.Reference)
+     iterIRExpr (fun e ->
+        match e with
+        | IRLet (_, IRCompute (IRApplyCombinator info), _)
+        | IRLet (_, IRApplyCombinator info, _) -> letBound.Add (Blade.Nullness.boxed info) |> ignore
+        | _ -> ()) expr
+     let packIdsAll =
+        Set.union
+            (ps.AliasToSlot |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
+            (ps.PolyIndices |> List.map (fun pi -> ps.Func.Params[pi].VarId) |> Set.ofList)
+     iterIRExpr (fun e ->
+        match e with
+        | IRApplyCombinator info when not (letBound.Contains (Blade.Nullness.boxed info)) ->
+            (match info.Arrays, info.Kernel with
+             | [ IRRange _ ], IRVar (lamId, _) when Map.containsKey lamId ps.FuncMap ->
+                 let lam = ps.FuncMap[lamId]
+                 // every value the kernel depends on: a lifted lambda
+                 // body, a local let initializer, a match binder's
+                 // scrutinee -- transitively (Codex review round 3)
+                 let deps = System.Collections.Generic.Dictionary<IRId, IRExpr>()
+                 let note (b: IRExpr) =
+                     iterIRExpr (fun y ->
+                         match y with
+                         | IRLet (id, v, _) -> deps[id] <- v
+                         | IRMatch (scr, cases) ->
+                             for c in cases do
+                                 for id in patternBoundIds c.Pattern do deps[id] <- scr
+                         | _ -> ()) b
+                 note expr
+                 for KeyValue (_, d) in ps.FuncMap do
+                     if d.Name.StartsWith "__lambda" then note d.Body
+                 let seen = System.Collections.Generic.HashSet<IRId>()
+                 // the pack as a VALUE (a pack id, or a tuple with
+                 // such a member): what a local value may not hold
+                 // WALKER: spine -- admits a pack id or a tuple holding one as a local value; default false, safe because psRefuseInlineFormers' touches still sees dynamic reads/arity in the value, and a missed holder ends at the BL6001 dangling-VarId refusal
+                 let rec isPack (v: IRExpr) =
+                     match v with
+                     | IRVar (id, _) -> packIdsAll.Contains id
+                     | IRTuple es -> es |> List.exists isPack
+                     | _ -> false
+                 // `body`: a kernel or lambda body, which may not name
+                 // the pack at all (it would keep a capture of it); a
+                 // local value initializer outside the kernel may read
+                 // the pack at a literal index (`let first = args[0]`)
+                 let rec touches (body: bool) (x: IRExpr) =
+                     let mutable dyn = false
+                     iterIRExpr (fun y ->
+                         match y with
+                         | IRPolyIndex (_, IRLit _) -> ()
+                         | IRPolyIndex _ -> dyn <- true
+                         // `arity(args)` names the pack too
+                         | IRArity (None, _) -> dyn <- true
+                         | _ -> ()) x
+                     dyn
+                     || (if body then not (Set.isEmpty (Set.intersect (collectVarRefsIR x) packIdsAll)) else isPack x)
+                     || collectVarRefsIR x |> Set.exists (fun id ->
+                         if not (seen.Add id) then false
+                         else
+                             match Map.tryFind id ps.FuncMap with
+                             | Some d when d.Name.StartsWith "__lambda" -> touches true d.Body
+                             | Some _ -> false
+                             | None ->
+                                 match deps.TryGetValue id with
+                                 | true, v -> touches false v
+                                 | _ -> false)
+                 if touches true lam.Body then
+                     raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
+                         $"'{ps.Func.SourceName}': a pack former used INLINE (not bound by `let`) whose kernel reads the pack is never unrolled per pack element, so its kernel would keep a pack the specialization no longer has (gap G206). Bind the former with `let` first.")))
+             | _ -> ())
+        | _ -> ()) expr)
+let private psUnrollPackFormers (ps: PackSpec) (rewrite: IRExpr -> IRExpr) expr =
+    psRefuseInlineFormers ps expr
+    mapIRExpr (fun e ->
+        match e with
+        | IRLet (id, IRCompute (IRApplyCombinator info), rest) ->
+            (match psTryUnrollFormer ps rewrite expr info with
+             | Some arrLit -> IRLet (id, arrLit, rest)
+             | None -> e)
+        | IRLet (id, IRApplyCombinator info, rest) ->
+            (match psTryUnrollFormer ps rewrite expr info with
+             | Some arrLit -> IRLet (id, arrLit, rest)
+             | None -> e)
+        | _ -> e) expr
+// G223 (round 4 wave 8 lane d): a DYNAMIC subscript of the pack whose
+// index this specialization cannot resolve to a literal (`function
+// pick(p: Poly<Float64>, j: Int64) = p[j]`) was left as-is over a pack
+// parameter the specialization replaced by scalar parameters -- a
+// dangling VarId at IR validation (BL6001), at top level and through
+// a former alike. Refused at lowering (fail closed); a select chain
+// over a homogeneous pack is the staged alternative (gap G223).
+let private psRefuseDynamicSubscripts (ps: PackSpec) (newBody: IRExpr) =
+    (let pids =
+        Set.union
+            (ps.AliasInfo |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
+            (ps.PolyIndices |> List.map (fun pi -> ps.Func.Params[pi].VarId) |> Set.ofList)
+     iterIRExpr (fun e ->
+        match e with
+        | IRPolyIndex (b, idx) when (match idx with IRLit _ -> false | _ -> true)
+                                   && not (Set.isEmpty (Set.intersect (collectVarRefsIR b) pids)) ->
+            raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
+                $"'{ps.Func.SourceName}': a pack is subscripted by an index that is not known in this specialization (a pack read `p[j]` with a run-time `j`); a pack is specialized into scalar parameters, so only a literal or a former ordinal can select an element (gap G223). Index the pack with a literal, or iterate it with a pack former.")))
+        | _ -> ()) newBody)
+// Arity-dependent return rank: when arity reduction collapses this
+// specialization's body to a SCALAR (an empty-pack base arm, e.g.
+// `| 0 -> zero`), the specialization genuinely returns T^0, not the
+// declared array shape, and the enclosing op broadcasts it. We only
+// ever narrow a declared array to the body's scalar, never widen.
+// WALKER: spine -- follows the let chain to a scalar tail (carried, or a scalar-proved cast); default None = "not a scalar base", safe because specializeFunction then keeps the declared return type (narrow only, never widen)
+let rec private psFinalScalarType e =
+    match e with
+    | IRLet (_, _, body) -> psFinalScalarType body
+    | CarriedType (IRTScalar _ as ty) -> Some ty
+    // An explicit identity cast carries no type on its IR node.
+    // Recognize it only when its operand proves the cast scalar;
+    // an element cast of an array must keep the array's shape.
+    | IRUnaryOp (IRCast _, _) ->
+        match exprTypeIfKnown e with
+        | Some (IRTScalar _ as ty) -> Some ty
+        | _ -> None
+    | _ -> None
+// Commutativity group expansion: each original index maps to a
+// (newStart, span) in the expanded list. For a Poly slot, span =
+// that slot's arity; for a free param, span = 1.
+let private psOrigToNew (func: IRFuncDef) (polyIndices: int list) (polySet: Set<int>) (aritiesArr: int[]) =
+    let mutable acc = []
+    let mutable cur = 0
+    for i in 0 .. func.Params.Length - 1 do
+        let span =
+            if Set.contains i polySet then
+                // Look up this slot's arity. polyIndices is in order,
+                // so its position in the list is the slot index.
+                let slotIdx = polyIndices |> List.findIndex (fun x -> x = i)
+                aritiesArr[slotIdx]
+            else 1
+        acc <- (i, (cur, span)) :: acc
+        cur <- cur + span
+    acc |> List.rev |> Map.ofList
+// Specializing arity groups means rewriting group indices to
+// account for expanded parameters: a pack slot of span k becomes the
+// k consecutive expanded positions, everything else maps 1:1.
+let private psExpandGroups (origToNew: Map<int, int * int>) (groups: int list list) =
+    groups |> List.map (fun group ->
+        group |> List.collect (fun idx ->
+            match Map.tryFind idx origToNew with
+            | Some (start, span) ->
+                if span = 1 then [start]
+                else List.init span (fun i -> start + i)
+            | None -> [idx]))
 
 /// `clonesOut` collects the callables a pack former's unroll CLONED per
 /// element (gap G112: a nested lambda capturing the kernel's ordinal or one of
@@ -3755,7 +4915,7 @@ let specializeFunction (func: IRFuncDef) (arities: int list) (funcMap: Map<IRId,
         let slotInfo =
             List.zip polyIndices arities
             |> List.map (fun (pidx, slotArity) ->
-                let polyParam = func.Params.[pidx]
+                let polyParam = func.Params[pidx]
                 let baseType =
                     match polyParam.Type with
                     | IRTPoly (bt, _) -> bt
@@ -3775,7 +4935,7 @@ let specializeFunction (func: IRFuncDef) (arities: int list) (funcMap: Map<IRId,
         let expandedParams =
             func.Params
             |> List.mapi (fun i p ->
-                if Set.contains i polySet then slotByIdx.[i]
+                if Set.contains i polySet then slotByIdx[i]
                 else [p])
             |> List.concat
             |> List.mapi (fun newIdx p -> { p with Index = newIdx })
@@ -3787,32 +4947,9 @@ let specializeFunction (func: IRFuncDef) (arities: int list) (funcMap: Map<IRId,
             slotInfo |> List.map (fun (_, _, bt, _) -> bt) |> List.toArray
         let aritiesArr = arities |> List.toArray
 
-        // Alias map: VarId -> (slotIdx, offset), for each pack-slot param plus
-        // every let-alias and cons-destructuring tail view built from it. The
-        // offset is leading elements dropped: 0 for the pack itself; `off +
-        // drop` for `let t = tail-of(view)` (from `let head :: tail = view`).
-        // A read `view[k]` resolves to expanded param `off + k`; a call
-        // passing `view` spreads params `off ..`. Top-down walk so a later
-        // alias sees an earlier one (lets are ordered).
-        let aliasInfo : Map<IRId, int * int> =
-            let mutable info =
-                slotInfo
-                |> List.mapi (fun slotIdx (_, polyParam, _, _) -> (polyParam.VarId, (slotIdx, 0)))
-                |> Map.ofList
-            let rec walk expr =
-                match expr with
-                | IRLet (id, value, body) ->
-                    (match value with
-                     | IRVar (srcId, _) when Map.containsKey srcId info ->
-                         info <- Map.add id info.[srcId] info
-                     | IRPolyTail (IRVar (srcId, _), drop) when Map.containsKey srcId info ->
-                         let (slot, off) = info.[srcId]
-                         info <- Map.add id (slot, off + drop) info
-                     | _ -> ())
-                    walk value; walk body
-                | ExprShape (children, _) -> children |> List.iter walk
-            walk func.Body
-            info
+        // Alias map (psPackAliasInfo): VarId -> (slotIdx, offset), for each pack-slot param plus
+        // every let-alias and cons-destructuring tail view built from it.
+        let aliasInfo : Map<IRId, int * int> = psPackAliasInfo slotInfo func.Body
         // Slot-only view, for the pack-former unroller's membership test.
         let aliasToSlot = aliasInfo |> Map.map (fun _ (slot, _) -> slot)
 
@@ -3823,92 +4960,13 @@ let specializeFunction (func: IRFuncDef) (arities: int list) (funcMap: Map<IRId,
             |> List.mapi (fun slotIdx (_, p, _, _) -> (p.Name, slotIdx))
             |> Map.ofList
 
-        // Draw expanded param `idx` of `slot` as an IRVar (used for reads and for
-        // spreading a pack argument at a call site).
-        let slotParamVar slot idx =
-            IRVar (newParamsBySlot.[slot].[idx].VarId, baseTypeBySlot.[slot])
-
-        // Rewrite body: resolve IRPolyIndex reads to the expanded param,
-        // IRArity to a literal, and spread any pack-view argument at a call
-        // site into its trailing params (`f(tail)` becomes
-        // `f(A_off, .., A_{n-1})`, a normal call the driver re-collects --
-        // how recursion over a shrinking pack terminates at the base case).
-        let rewrite e =
-            match e with
-            | IRPolyIndex (IRVar (id, _), IRLit (IRLitInt k)) when Map.containsKey id aliasInfo ->
-                let (slotIdx, off) = aliasInfo.[id]
-                let idx = off + int k
-                let slotArity = aritiesArr.[slotIdx]
-                if idx >= 0 && idx < slotArity then slotParamVar slotIdx idx
-                else e
-            // A COMPUTED index that is a constant in this specialization --
-            // `P[arity(P) - 1]`: the bottom-up walk has already turned
-            // `arity(P)` into a literal, but nothing folded `2 - 1`, so the
-            // read was left as a dynamic index on the pack variable, which the
-            // specialization no longer has (BL6001 "dangling VarId"). Folded,
-            // it resolves like a literal index (and a fold past the pack's end
-            // reaches the past-end refusal below, as a literal one does).
-            | IRPolyIndex (IRVar (id, t), idxE) when Map.containsKey id aliasInfo ->
-                let rec constInt (x: IRExpr) : int64 option =
-                    match x with
-                    | IRLit (IRLitInt n) -> Some n
-                    | IRUnaryOp (IRNeg, a) -> constInt a |> Option.map (fun n -> -n)
-                    | IRBinOp (_, op, l, r, _) ->
-                        (match constInt l, constInt r with
-                         | Some a, Some b ->
-                             (match op with
-                              | IRAdd -> Some (a + b)
-                              | IRSub -> Some (a - b)
-                              | IRMul -> Some (a * b)
-                              | IRDiv when b <> 0L -> Some (a / b)
-                              | IRMod when b <> 0L -> Some (a % b)
-                              | _ -> None)
-                         | _ -> None)
-                    | _ -> None
-                match constInt idxE with
-                | Some k ->
-                    let lit = IRPolyIndex (IRVar (id, t), IRLit (IRLitInt k))
-                    let (slotIdx, off) = aliasInfo.[id]
-                    let idx = off + int k
-                    if idx >= 0 && idx < aritiesArr.[slotIdx] then slotParamVar slotIdx idx
-                    else lit
-                | None -> e  // Dynamic index -- can't monomorphize, leave as-is
-            | IRArity (_, name) when Map.containsKey name paramNameToSlot ->
-                let slotIdx = paramNameToSlot.[name]
-                IRLit (IRLitInt (int64 aritiesArr.[slotIdx]))
-            | IRApp (callee, args, rty)
-                when args |> List.exists (fun a ->
-                        match a with IRVar (id, _) -> Map.containsKey id aliasInfo | _ -> false) ->
-                // How a pack view spreads depends on the CALLEE's call shape
-                // (mirroring computePolyArity): a variadic callee (single Poly
-                // param, no free params) takes the elements flat; a
-                // tuple-as-pack callee (multi-Poly, or Poly plus free params)
-                // takes ONE TUPLE per Poly slot, which computePolyArity
-                // re-reads as a concrete per-slot arity. Spreading flat into a
-                // tuple-as-pack callee makes the call unrecognizable -- no
-                // specialization is minted and the call keeps referencing the
-                // original poly function after it is removed (dangling VarId).
-                let calleeIsVariadic =
-                    match callee with
-                    | IRVar (fid, _) ->
-                        (match Map.tryFind fid funcMap with
-                         | Some f when f.IsArityPoly ->
-                             (match findPolyParamIndices f with
-                              | [_] when f.Params.Length = 1 -> true
-                              | _ -> false)
-                         | _ -> true)  // non-poly callee: keep the flat spread
-                    | _ -> true
-                let expandedArgs =
-                    args |> List.collect (fun a ->
-                        match a with
-                        | IRVar (id, _) when Map.containsKey id aliasInfo ->
-                            let (slot, off) = aliasInfo.[id]
-                            let elems =
-                                [ for j in off .. aritiesArr.[slot] - 1 -> slotParamVar slot j ]
-                            if calleeIsVariadic then elems else [IRTuple elems]
-                        | _ -> [a])
-                withAppParts e (callee, expandedArgs, rty)
-            | _ -> e
+        let ps : PackSpec =
+            { Func = func; FuncMap = funcMap; Builder = builder; PolyIndices = polyIndices; Arities = aritiesArr
+              NewParamsBySlot = newParamsBySlot; BaseTypeBySlot = baseTypeBySlot; AliasInfo = aliasInfo
+              AliasToSlot = aliasToSlot; ParamNameToSlot = paramNameToSlot; ClonesOut = clonesOut; FreshOut = freshOut }
+        // Rewrite body (psRewrite): resolve IRPolyIndex reads to the expanded param,
+        // IRArity to a literal, and spread any pack-view argument at a call site.
+        let rewrite e = psRewrite ps e
         let newBody = mapIRExpr rewrite func.Body
 
         // Static match reduction: after `rewrite` turns `arity(A)` into a
@@ -3921,643 +4979,28 @@ let specializeFunction (func: IRFuncDef) (arities: int list) (funcMap: Map<IRId,
         // pass, so the arm-selection semantics cannot drift between the two.
         let newBody = foldConstMatchesExpr newBody
 
-        // Drop the now-dead pack-alias let bindings (`let _ = A`, `let tail = A[1..]`).
-        // Every use of them was rewritten to expanded params above; the bindings
-        // themselves reference the pre-expansion pack (a dangling VarId) or an
-        // IRPolyTail marker (no codegen), so they must not survive.
-        let rec dropAliasLets expr =
-            match expr with
-            | IRLet (id, _, rest) when Map.containsKey id aliasInfo -> dropAliasLets rest
-            | ExprShape (children, rebuild) -> rebuild (children |> List.map dropAliasLets)
-        let newBody = dropAliasLets newBody
+        // Drop the now-dead pack-alias let bindings (psDropAliasLets).
+        let newBody = psDropAliasLets aliasInfo newBody
 
-        // A LIVE read of a pack element past the pack's end survives the
-        // fold only when no arm handled this arity: base-case-free recursion
-        // (`| _ -> let head :: tail = args` alone) specialized down to the
-        // empty pack. It used to reach IR validation as a dangling reference
-        // (BL6001); refuse it here, naming the missing arm.
-        let rec pastEndRead e =
-            match e with
-            | IRPolyIndex (IRVar (id, _), IRLit (IRLitInt k)) when Map.containsKey id aliasInfo ->
-                let (slotIdx, off) = aliasInfo.[id]
-                let idx = off + int k
-                if idx < 0 || idx >= aritiesArr.[slotIdx] then Some (slotIdx, idx) else None
-            | ExprShape (children, _) -> children |> List.tryPick pastEndRead
-        match pastEndRead newBody with
-        | Some (slotIdx, idx) ->
-            let n = aritiesArr.[slotIdx]
-            let elems = if n = 0 then "the pack is empty" else $"elements 0 .. {n - 1}"
-            raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
-                $"'{func.SourceName}' reads element {idx} of a {n}-element pack ({elems}). If the read is recursion over the pack, the recursion reaches arity {n} with no arm for it (recursion without a base case is planned, not built): add a base arm, e.g. `| {n} -> <the identity>` in the `match arity(...)`; otherwise the index itself is out of range at this call's arity.")))
-        | None -> ()
+        // A LIVE read of a pack element past the pack's end is refused (psRefusePastEndRead).
+        psRefusePastEndRead ps newBody
 
-        // Second pass: unroll IRForRange with literal bounds. This handles
-        // `for k in 0..arity(args)` after arity is resolved. A body carrying
-        // IRBreakIf (a `while`-guarded rec array inside an arity-poly
-        // function) must NOT unroll: the unrolled copies have no loop to
-        // break out of, so the early exit would silently vanish and every
-        // iteration would run.
-        let rec containsBreakIf e =
-            match e with
-            | IRBreakIf _ | IRReplayRow _ -> true
-            | ExprShape (children, _) -> children |> List.exists containsBreakIf
-        // G95 (round 4 wave 4 lane A; G93's class): the unroll substitutes the
-        // loop variable by a literal in the BODY only. A callable reachable
-        // from the body (transitively) that CAPTURES the loop variable keeps
-        // naming it -- its call sites forward the capture by name, and no
-        // copy binds it any more (a `let rec` step in an arity-poly body with
-        // a lambda reading the step index `n` emitted `__lambda(k, n)` with
-        // `n` undeclared). Such a loop is not unrolled: it stays the ordinary
-        // loop the fixed-arity body runs. The same for a callable capturing one
-        // of the body's own `let` binders (copied unfreshened into every
-        // unrolled copy; Codex review round 1).
-        let loopVarCaptured (vid: IRId) (body: IRExpr) =
-            let own = System.Collections.Generic.HashSet<IRId>()
-            own.Add vid |> ignore
-            iterIRExpr (fun e -> match e with IRLet (id, _, _) -> own.Add id |> ignore | _ -> ()) body
-            let seen = System.Collections.Generic.HashSet<IRId>()
-            let rec reach (x: IRExpr) =
-                collectVarRefsIR x |> Set.exists (fun id ->
-                    match Map.tryFind id funcMap with
-                    | Some d when seen.Add d.Id ->
-                        d.Captures |> List.exists (fun cap -> own.Contains cap.Id) || reach d.Body
-                    | _ -> false)
-            reach body
-        let rec unrollForRanges expr =
-            match expr with
-            | IRLet (id, IRForRange (vid, IRLit (IRLitInt lo), IRLit (IRLitInt hi), body), rest)
-                    when not (containsBreakIf body) && not (loopVarCaptured vid body) ->
-                let restUnrolled = unrollForRanges rest
-                let indices = [ int lo .. int hi - 1 ] |> List.rev
-                indices |> List.fold (fun acc k ->
-                    let substBody =
-                        mapIRExpr (fun e ->
-                            match e with
-                            | IRVar (varId, _) when varId = vid -> IRLit (IRLitInt (int64 k))
-                            | _ -> e) body
-                    let substBody2 = mapIRExpr rewrite substBody
-                    let dummyId = builder.FreshId()
-                    IRLet (dummyId, unrollForRanges substBody2, acc)
-                ) restUnrolled
-            | IRLet (id, v, b) -> IRLet (id, unrollForRanges v, unrollForRanges b)
-            | _ -> expr
-        let newBody = unrollForRanges newBody
+        // Second pass: unroll IRForRange with literal bounds (psUnrollForRanges).
+        let newBody = psUnrollForRanges ps rewrite newBody
 
-        // Pack-former unrolling pass (poly-specialization only).
-        //
-        // Recognizes a let-bound former whose iteration source is a single
-        // virtual range and whose kernel (a lifted lambda) reads THIS
-        // function's pack via a dynamic `IRPolyIndex` (`args[k]`). Two
-        // things block ordinary codegen once arity is known: (1) the kernel
-        // keeps the dynamic subscript `args[k]`, invalid once the pack is
-        // split into scalar params; (2) the range extent is an opaque
-        // `IRParam` placeholder (not `IRArity`), so codegen emits an
-        // undeclared `__range0.extents[0]`. Since the pack size is exactly
-        // the slot arity, unroll the former into an n-element ARRAY LITERAL:
-        // element k = the kernel body with its ordinal param substituted to
-        // `Lit k`, re-run through `rewrite` so `IRPolyIndex(pack, Lit k)`
-        // becomes the k-th monomorphized param.
-        //
-        // Tightly scoped: fires ONLY when the kernel lambda body references a
-        // pack slot of this function (`aliasToSlot` membership test); every
-        // other former is left byte-for-byte untouched.
-        let unrollPackFormers expr =
-            let tryUnroll (info: ApplyInfo) : IRExpr option =
-                // The virtual source must be a single range with no real data
-                // arrays threaded in (a pure ordinal iteration).
-                let pureRange =
-                    match info.Arrays with
-                    | [IRRange _] -> true
-                    | _ -> false
-                match info.Kernel with
-                | IRVar (lamId, _) when pureRange && Map.containsKey lamId funcMap ->
-                    let lam = funcMap.[lamId]
-                    match lam.Params with
-                    | [ordinalParam] ->
-                        // Which pack slot (if any) does the lambda body read?
-                        let mutable packSlot = None
-                        iterIRExpr (fun e ->
-                            match e with
-                            | IRPolyIndex (IRVar (pid, _), _) when Map.containsKey pid aliasToSlot ->
-                                packSlot <- Some aliasToSlot.[pid]
-                            | _ -> ()) lam.Body
-                        // G174 (round 4 wave 6): a DYNAMIC pack read hidden
-                        // in a callable the kernel reaches (a nested lambda,
-                        // a let-bound lambda it calls) did not unroll the
-                        // former, so the read stayed `args[k]` over a
-                        // specialization whose pack is scalar parameters
-                        // (g++ rejected the emission, BL9002). Found through
-                        // the closure graph and refused, as the direct
-                        // form's capturing lambda is (arity/484).
-                        // the pack's own ids: its parameter(s) and every
-                        // function-level alias the specialization knows
-                        let packIds =
-                            Set.union
-                                (aliasToSlot |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
-                                (polyIndices |> List.map (fun pi -> func.Params.[pi].VarId) |> Set.ofList)
-                        // a LET-BOUND lambda (`let h = lambda ..` in the
-                        // function body, the kernel naming `h`) resolves
-                        // through its binding to the lifted callable
-                        let letCallables =
-                            let acc = System.Collections.Generic.Dictionary<IRId, IRId>()
-                            let note (b: IRExpr) =
-                                iterIRExpr (fun e ->
-                                    match e with
-                                    | IRLet (id, IRVar (lid, _), _) -> acc.[id] <- lid
-                                    | _ -> ()) b
-                            note expr
-                            // and the lets inside the kernel and the
-                            // lambdas it reaches (`let h = lambda ..` in the
-                            // kernel, then `h(args)`; gap G206)
-                            note lam.Body
-                            for KeyValue (_, d) in funcMap do
-                                if d.Name.StartsWith "__lambda" then note d.Body
-                            acc
-                        // a let-bound callable resolves through its
-                        // binding, transitively (`let h2 = h`)
-                        let rec callableOfSeen (seenIds: Set<IRId>) (id: IRId) =
-                            match Map.tryFind id funcMap with
-                            | Some d -> Some d
-                            | None ->
-                                match letCallables.TryGetValue id with
-                                | true, lid when not (seenIds.Contains lid) -> callableOfSeen (seenIds.Add id) lid
-                                | _ -> None
-                        let callableOf (id: IRId) = callableOfSeen Set.empty id
-                        // the ids that name the pack in a body: the known
-                        // ones, every local alias chain of one (`let a =
-                        // args; let b = a`) and every local TUPLE holding
-                        // one (`let t = (args, x)`; gap G206)
-                        let rec holdsPack (known: Set<IRId>) (x: IRExpr) =
-                            match x with
-                            | IRVar (id, _) -> known.Contains id
-                            | IRTuple es -> es |> List.exists (holdsPack known)
-                            | _ -> false
-                        let aliasesIn (known0: Set<IRId>) (body: IRExpr) =
-                            let mutable known = known0
-                            let mutable grew = true
-                            while grew do
-                                grew <- false
-                                iterIRExpr (fun e ->
-                                    match e with
-                                    | IRLet (id, v, _) when not (known.Contains id) && holdsPack known v ->
-                                        known <- known.Add id
-                                        grew <- true
-                                    | _ -> ()) body
-                            known
-                        // a body reads the pack DYNAMICALLY through one of
-                        // those ids -- directly, or through a projection
-                        // of a tuple holding it (`t[0][k]`, G206); a
-                        // literal index is resolved by the specialization
-                        // and is left alone
-                        let readsPack (known: Set<IRId>) (body: IRExpr) =
-                            let mutable reads = false
-                            iterIRExpr (fun e ->
-                                match e with
-                                | IRPolyIndex (_, IRLit _) -> ()
-                                | IRPolyIndex (b, _) when not (Set.isEmpty (Set.intersect (collectVarRefsIR b) known)) -> reads <- true
-                                | _ -> ()) body
-                            reads
-                        // every LAMBDA the kernel reaches (directly, through
-                        // a let binding or an alias of one, or through
-                        // another lambda that calls it) is searched, the
-                        // pack's ids carried across each closure boundary
-                        // (an alias made in the kernel and captured inside);
-                        // a NAMED function -- the enclosing one included,
-                        // recursively -- reads its OWN parameters, which its
-                        // own specialization resolves, and is not followed
-                        let seen = System.Collections.Generic.HashSet<IRId>()
-                        let rec hiddenIn (known: Set<IRId>) (x: IRExpr) =
-                            collectVarRefsIR x |> Set.exists (fun id ->
-                                match callableOf id with
-                                | Some d when d.Id <> lam.Id && d.Name.StartsWith "__lambda" && seen.Add d.Id ->
-                                    let inner = aliasesIn known d.Body
-                                    readsPack inner d.Body || hiddenIn inner d.Body
-                                | _ -> false)
-                        let hidden (x: IRExpr) = hiddenIn (aliasesIn packIds x) x
-                        // G206 (Codex review): a DYNAMIC pack subscript the
-                        // specialization cannot rewrite -- any `IRPolyIndex`
-                        // with a non-literal index, except (when the former is
-                        // unrolled) the kernel's own `args[k]` of a pack
-                        // parameter. The pack may reach it through a local
-                        // alias, a tuple projection, a match binder, a
-                        // conditional, a lambda returning it ...: no channel
-                        // is traced, every such read is refused.
-                        let dynamicRead (allowDirect: bool) (body: IRExpr) =
-                            let mutable found = false
-                            iterIRExpr (fun e ->
-                                match e with
-                                | IRPolyIndex (_, IRLit _) -> ()
-                                | IRPolyIndex (IRVar (pid, _), IRVar (ix, _))
-                                        when allowDirect && Map.containsKey pid aliasToSlot && ix = ordinalParam.VarId -> ()
-                                | IRPolyIndex _ -> found <- true
-                                | _ -> ()) body
-                            found
-                        // every lambda the kernel reaches by ANY reference (a
-                        // call, a let alias, a tuple member, a match binder,
-                        // a returned closure), transitively
-                        let letValues =
-                            let acc = System.Collections.Generic.Dictionary<IRId, IRExpr>()
-                            let note (b: IRExpr) =
-                                iterIRExpr (fun e ->
-                                    match e with
-                                    | IRLet (id, v, _) -> acc.[id] <- v
-                                    // a MATCH binder stands for (a part of) its
-                                    // scrutinee (`match h with | f -> f(k)`)
-                                    | IRMatch (scr, cases) ->
-                                        for c in cases do
-                                            for id in patternBoundIds c.Pattern do acc.[id] <- scr
-                                    | _ -> ()) b
-                            note expr
-                            note lam.Body
-                            for KeyValue (_, d) in funcMap do
-                                if d.Name.StartsWith "__lambda" then note d.Body
-                            acc
-                        let reachable =
-                            let acc = System.Collections.Generic.List<IRFuncDef>()
-                            let seenR = System.Collections.Generic.HashSet<IRId>()
-                            let seenV = System.Collections.Generic.HashSet<IRId>()
-                            let rec walk (x: IRExpr) =
-                                for id in collectVarRefsIR x do
-                                    match callableOf id with
-                                    | Some d when d.Id <> lam.Id && d.Name.StartsWith "__lambda" && seenR.Add d.Id ->
-                                        acc.Add d
-                                        walk d.Body
-                                    | Some _ -> ()
-                                    | None ->
-                                        // a local VALUE (a tuple, an `if`, a match
-                                        // holding a lambda): its initializer
-                                        match letValues.TryGetValue id with
-                                        | true, v when seenV.Add id -> walk v
-                                        | _ -> ()
-                            walk lam.Body
-                            List.ofSeq acc
-                        // G206: the pack (or a tuple holding it) PASSED as
-                        // an argument to a lambda the kernel reaches
-                        // (`h(args)`, `h((args, x))`): the lambda would be
-                        // handed a pack the specialization no longer has,
-                        // whatever it does with it -- refused in BOTH
-                        // forms (rolled, or unrolled because the kernel
-                        // also reads `args[k]` itself)
-                        // -- whatever callee, unless it resolves to a NAMED
-                        // function (which reads its own parameters)
-                        let passesIn (known: Set<IRId>) (x: IRExpr) =
-                            let mutable found = false
-                            iterIRExpr (fun e ->
-                                match e with
-                                | IRApp (callee, args, _) when not found && args |> List.exists (holdsPack known) ->
-                                    let named =
-                                        match callee with
-                                        | IRVar (fid, _) ->
-                                            (match callableOf fid with
-                                             | Some d -> not (d.Name.StartsWith "__lambda")
-                                             | None -> false)
-                                        | _ -> false
-                                    if not named then found <- true
-                                | _ -> ()) x
-                            found
-                        if passesIn (aliasesIn packIds lam.Body) lam.Body
-                           || (reachable |> List.exists (fun d -> passesIn (aliasesIn packIds d.Body) d.Body)) then
-                            raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
-                                $"'{func.SourceName}': a pack former's kernel passes the pack (or a tuple holding it) to a nested lambda as an argument; the specialization splits the pack into scalar parameters, so the lambda would be handed a pack it no longer has (gap G206). Compute the value inline instead of through the nested lambda.")))
-                        let refuseKernelIndirect () =
-                            raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
-                                $"'{func.SourceName}': a pack former's kernel reads a pack dynamically through a local value (an alias, a tuple projection, a binder, a returned pack: `let p = args; p[k]`); the specialization rewrites only the kernel's own `args[k]`, so the read would keep a pack subscript it no longer has (gap G206). Index the pack directly.")))
-                        let refuseNested () =
-                            raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
-                                $"'{func.SourceName}': a pack former's kernel reads the pack only through a nested lambda (a dynamic `args[k]` inside it); the former is unrolled per pack element only when the kernel itself reads the pack, so the lambda would keep a pack subscript the specialization no longer has (gap G174). Compute the value inline instead of through the nested lambda.")))
-                        if packSlot.IsNone then
-                            if hidden lam.Body || (reachable |> List.exists (fun d -> dynamicRead false d.Body)) then refuseNested ()
-                            if dynamicRead false lam.Body then refuseKernelIndirect ()
-                            // G223: a ROLLED kernel naming the pack as a value
-                            // (an argument of a named function, `pick(args,
-                            // k)`) kept a pack the specialization no longer
-                            // has (BL6001, a dangling VarId); unrolling it
-                            // would need the range proved to be THIS pack's
-                            // index, which an opaque extent cannot show
-                            // (Codex diff review round 3) -- refused
-                            if not (Set.isEmpty (Set.intersect (collectVarRefsIR lam.Body) packIds)) then
-                                raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
-                                    $"'{func.SourceName}': a pack former's kernel names the pack as a value (an argument of a named function) without reading it by the ordinal; the former is unrolled per pack element only when the kernel reads `args[k]`, so the kernel would keep a pack the specialization no longer has (gap G223). Read the element in the kernel (`args[k]`) and pass it instead.")))
-                        match packSlot with
-                        | Some slotIdx ->
-                            let n = aritiesArr.[slotIdx]
-                            // G223 (Codex diff review round 2): the copies are
-                            // one per PACK element, so the former's range must
-                            // be the pack's own index -- zero-based, of the
-                            // pack's arity (the opaque placeholder an
-                            // `Idx<arity(args)>` range carries, or a literal
-                            // equal to it). A range of another extent or start
-                            // (`0..2` over three elements) would change the
-                            // former's shape: refused.
-                            (match info.Arrays with
-                             | [ IRRange ([ ix ], off) ] ->
-                                 let offOk = match off with None | Some (IRLit (IRLitInt 0L)) -> true | _ -> false
-                                 let extOk =
-                                     match ix.Extent with
-                                     | IRLit (IRLitInt m) -> m = int64 n
-                                     | IRParam _ | IRArity _ -> true
-                                     | _ -> false
-                                 if not (offOk && extOk) then
-                                     raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
-                                         $"'{func.SourceName}': a pack former over a range that is not the pack index (another extent or a nonzero start) reads the pack; it is unrolled into one copy per pack element, which would change its shape (gap G223). Iterate `range<Idx<arity(args)>>`.")))
-                             | _ -> ())
-                            // Element type + index-type shape from the former's
-                            // deduced OutputType arrow; the extent is replaced
-                            // with the (now literal) pack size.
-                            let (idxRec, elemTy) =
-                                match info.OutputType with
-                                | IRTArrow ([SIdx ix], et, _) -> (ix, et)
-                                | IRTArrow ([SIdxVirt ix], et, _) -> (ix, et)
-                                | _ ->
-                                    ({ Id = builder.FreshId(); Rank = 1
-                                       Extent = IRLit (IRLitInt (int64 n))
-                                       Symmetry = SymNone; Tag = None
-                                       Kind = SDimension; IxKind = IxKPlain
-                                       Dependencies = [] }, baseTypeBySlot.[slotIdx])
-                            let arrTy : IRArrayTypeG<IRExpr> =
-                                { ElemType = elemTy
-                                  IndexTypes = [ { idxRec with Extent = IRLit (IRLitInt (int64 n)) } ]
-                                  IsVirtual = false
-                                  Identity = None }
-                            // G95 (round 4 wave 4 lane A; G93's class): each
-                            // element is a COPY of the kernel body, so its
-                            // `let` binders are freshened per element (the
-                            // copies used to share one id: three `auto __v4`
-                            // in one C++ scope). A callable reachable from the
-                            // body that CAPTURES the ordinal or one of those
-                            // lets would keep naming a binder no copy declares
-                            // (the substitution stops at the body); cloning it
-                            // per element is not built, so it is refused here
-                            // with a diagnostic instead of an undeclared name.
-                            // EVERY binder kind (gap G115's second half): a
-                            // `match` arm's pattern variables and a for-range
-                            // variable are copied with the body as well, so
-                            // they are freshened like the lets (they used to
-                            // keep one id across the copies: a latent
-                            // duplicate declaration).
-                            let bodyLets =
-                                let acc = System.Collections.Generic.List<IRId>()
-                                iterIRExpr (fun e ->
-                                    match e with
-                                    | IRLet (id, _, _) -> acc.Add id
-                                    | IRForRange (vid, _, _, _) -> acc.Add vid
-                                    | IRMatch (_, cases) ->
-                                        for c in cases do
-                                            for id in patternBoundIds c.Pattern do acc.Add id
-                                    | _ -> ()) lam.Body
-                                acc |> Seq.distinct |> List.ofSeq
-                            let ownBinders = Set.ofList (ordinalParam.VarId :: bodyLets)
-                            let capturedOwn =
-                                let seen = System.Collections.Generic.HashSet<IRId>()
-                                let rec reach (x: IRExpr) =
-                                    collectVarRefsIR x |> Set.exists (fun id ->
-                                        match Map.tryFind id funcMap with
-                                        | Some d when d.Id <> lam.Id && seen.Add d.Id ->
-                                            d.Captures |> List.exists (fun cap -> ownBinders.Contains cap.Id) || reach d.Body
-                                        | _ -> false)
-                                reach lam.Body
-                            // G112 (round 4 wave 5 lane c): such a lambda is
-                            // now CLONED per element through the closure graph
-                            // (`rebindThroughClosures`, G93's machinery): the
-                            // element's binders are fresh, the ordinal is a
-                            // let of the literal k that the clones capture,
-                            // and the clones are registered beside the
-                            // specializations. Only a capturing callable that
-                            // ALSO captures the pack itself is still refused:
-                            // its clone would read the pack the specialization
-                            // no longer has.
-                            let capturesPack =
-                                let seen = System.Collections.Generic.HashSet<IRId>()
-                                let rec reach (x: IRExpr) =
-                                    collectVarRefsIR x |> Set.exists (fun id ->
-                                        match Map.tryFind id funcMap with
-                                        | Some d when d.Id <> lam.Id && seen.Add d.Id ->
-                                            d.Captures |> List.exists (fun cap ->
-                                                Map.containsKey cap.Id aliasToSlot || Map.containsKey cap.Id aliasInfo
-                                                || polyIndices |> List.exists (fun pi -> func.Params.[pi].VarId = cap.Id)
-                                                || (match cap.Type with IRTPoly _ -> true | _ -> false))
-                                            || reach d.Body
-                                        | _ -> false)
-                                reach lam.Body
-                            if capturedOwn && capturesPack then
-                                raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
-                                    $"'{func.SourceName}': a pack former's kernel holds a lambda that captures both the kernel's own ordinal or one of its lets AND the pack itself; the former is unrolled into one copy of the kernel per pack element, and such a lambda cannot be copied with it (gaps G95, G112). Compute the value inline instead of through the nested lambda.")))
-                            // G206: the unrolled copies rewrite only the kernel's
-                            // own `args[k]`; any other dynamic pack subscript --
-                            // in the kernel through a local value, or in a lambda
-                            // it reaches -- would survive the specialization
-                            // G223: the kernel's own dynamic reads are judged on
-                            // the REWRITTEN per-element bodies below (after the
-                            // ordinal is a literal and a static index folded),
-                            // so a real tuple read by the ordinal (`t[k]`) and
-                            // `args[k + 0]` compile; only the reachable lambdas
-                            // are judged here
-                            if reachable |> List.exists (fun d -> dynamicRead false d.Body) then refuseNested ()
-                            let renameSites (fresh: Map<IRId, IRId>) (e: IRExpr) =
-                                match e with
-                                | IRForRange (vid, lo, hi, b) when fresh.ContainsKey vid -> IRForRange (fresh.[vid], lo, hi, b)
-                                | IRMatch (s, cases) ->
-                                    let rec renamePat (p: IRPattern) =
-                                        match p with
-                                        | IRPatVar id when fresh.ContainsKey id -> IRPatVar fresh.[id]
-                                        | IRPatTuple ps -> IRPatTuple (ps |> List.map renamePat)
-                                        | IRPatCons (h, t) -> IRPatCons (renamePat h, renamePat t)
-                                        | IRPatVariant (a, b, Some q, c) -> IRPatVariant (a, b, Some (renamePat q), c)
-                                        | IRPatStruct (sn, flds) -> IRPatStruct (sn, flds |> List.map (fun (f, q) -> (f, renamePat q)))
-                                        | _ -> p
-                                    IRMatch (s, cases |> List.map (fun c -> { c with Pattern = renamePat c.Pattern }))
-                                | _ -> e
-                            let elems =
-                                [ for k in 0 .. n - 1 ->
-                                    let fresh = bodyLets |> List.map (fun id -> id, builder.FreshId()) |> Map.ofList
-                                    for KeyValue (o, nn) in fresh do freshOut.[nn] <- o
-                                    if capturedOwn then
-                                        let ordId = builder.FreshId()
-                                        let renames =
-                                            Map.ofList (
-                                                (ordinalParam.VarId, (ordId, $"__v{ordId}"))
-                                                :: (fresh |> Map.toList |> List.map (fun (o, nn) -> (o, (nn, $"__v{nn}")))))
-                                        let (body1, clones) =
-                                            // (the clones' freshened binders are
-                                            // recorded too: a `let mut` in a
-                                            // cloned lambda stays `let mut`, R12)
-                                            rebindThroughClosuresWith (fun nn o -> freshOut.[nn] <- o) builder (fun id -> Map.tryFind id funcMap) renames lam.Body
-                                        clonesOut.AddRange clones
-                                        let body2 =
-                                            mapIRExpr (fun e ->
-                                                match e with
-                                                | IRVar (vid, _) when vid = ordId -> IRLit (IRLitInt (int64 k))
-                                                | _ -> renameSites fresh e) body1
-                                        let ordCaptured =
-                                            clones |> List.exists (fun c -> c.Captures |> List.exists (fun cap -> cap.Id = ordId))
-                                        let bound =
-                                            if ordCaptured then IRLet (ordId, IRLit (IRLitInt (int64 k)), body2) else body2
-                                        mapIRExpr rewrite bound
-                                    else
-                                        let substituted =
-                                            mapIRExpr (fun e ->
-                                                match e with
-                                                | IRVar (vid, _) when vid = ordinalParam.VarId ->
-                                                    IRLit (IRLitInt (int64 k))
-                                                | IRVar (vid, t) when fresh.ContainsKey vid -> IRVar (fresh.[vid], t)
-                                                | IRLet (id, v, b) when fresh.ContainsKey id -> IRLet (fresh.[id], v, b)
-                                                | IRForRange (vid, lo, hi, b) when fresh.ContainsKey vid -> IRForRange (fresh.[vid], lo, hi, b)
-                                                | IRMatch (s, cases) ->
-                                                    let rec renamePat (p: IRPattern) =
-                                                        match p with
-                                                        | IRPatVar id when fresh.ContainsKey id -> IRPatVar fresh.[id]
-                                                        | IRPatTuple ps -> IRPatTuple (ps |> List.map renamePat)
-                                                        | IRPatCons (h, t) -> IRPatCons (renamePat h, renamePat t)
-                                                        | IRPatVariant (a, b, Some q, c) -> IRPatVariant (a, b, Some (renamePat q), c)
-                                                        | IRPatStruct (n, flds) -> IRPatStruct (n, flds |> List.map (fun (f, q) -> (f, renamePat q)))
-                                                        | _ -> p
-                                                    IRMatch (s, cases |> List.map (fun c -> { c with Pattern = renamePat c.Pattern }))
-                                                | _ -> e) lam.Body
-                                        mapIRExpr rewrite substituted ]
-                            // THE INVARIANT (G223, Codex design review): no
-                            // rewritten copy may still name the pack -- a
-                            // dynamic subscript the fold could not resolve, a
-                            // local alias or tuple holding it, a literal read
-                            // through such an alias; each would be a dangling
-                            // VarId at validation
-                            if elems |> List.exists (fun el ->
-                                   let known = aliasesIn packIds el
-                                   not (Set.isEmpty (Set.intersect (collectVarRefsIR el) packIds))
-                                   || readsPack known el) then
-                                refuseKernelIndirect ()
-                            Some (IRArrayLit (elems, arrTy))
-                        | None -> None
-                    | _ -> None
-                | _ -> None
-            // G206 (Codex review round 2): a pure-range former that is NOT
-            // let-bound (`reduce(method_for(range<..>) <@> lambda(k) -> ..,
-            // (+))`) is never unrolled, so a kernel that touches the pack --
-            // reads it, or reaches a lambda with a dynamic pack subscript --
-            // kept a pack the specialization no longer has (g++ rejected it).
-            // Refused by name: bind the former with `let`.
-            (let letBound = System.Collections.Generic.HashSet<obj>(HashIdentity.Reference)
-             iterIRExpr (fun e ->
-                match e with
-                | IRLet (_, IRCompute (IRApplyCombinator info), _)
-                | IRLet (_, IRApplyCombinator info, _) -> letBound.Add (box info) |> ignore
-                | _ -> ()) expr
-             let packIdsAll =
-                Set.union
-                    (aliasToSlot |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
-                    (polyIndices |> List.map (fun pi -> func.Params.[pi].VarId) |> Set.ofList)
-             iterIRExpr (fun e ->
-                match e with
-                | IRApplyCombinator info when not (letBound.Contains (box info)) ->
-                    (match info.Arrays, info.Kernel with
-                     | [ IRRange _ ], IRVar (lamId, _) when Map.containsKey lamId funcMap ->
-                         let lam = funcMap.[lamId]
-                         // every value the kernel depends on: a lifted lambda
-                         // body, a local let initializer, a match binder's
-                         // scrutinee -- transitively (Codex review round 3)
-                         let deps = System.Collections.Generic.Dictionary<IRId, IRExpr>()
-                         let note (b: IRExpr) =
-                             iterIRExpr (fun y ->
-                                 match y with
-                                 | IRLet (id, v, _) -> deps.[id] <- v
-                                 | IRMatch (scr, cases) ->
-                                     for c in cases do
-                                         for id in patternBoundIds c.Pattern do deps.[id] <- scr
-                                 | _ -> ()) b
-                         note expr
-                         for KeyValue (_, d) in funcMap do
-                             if d.Name.StartsWith "__lambda" then note d.Body
-                         let seen = System.Collections.Generic.HashSet<IRId>()
-                         // the pack as a VALUE (a pack id, or a tuple with
-                         // such a member): what a local value may not hold
-                         let rec isPack (v: IRExpr) =
-                             match v with
-                             | IRVar (id, _) -> packIdsAll.Contains id
-                             | IRTuple es -> es |> List.exists isPack
-                             | _ -> false
-                         // `body`: a kernel or lambda body, which may not name
-                         // the pack at all (it would keep a capture of it); a
-                         // local value initializer outside the kernel may read
-                         // the pack at a literal index (`let first = args[0]`)
-                         let rec touches (body: bool) (x: IRExpr) =
-                             let mutable dyn = false
-                             iterIRExpr (fun y ->
-                                 match y with
-                                 | IRPolyIndex (_, IRLit _) -> ()
-                                 | IRPolyIndex _ -> dyn <- true
-                                 // `arity(args)` names the pack too
-                                 | IRArity (None, _) -> dyn <- true
-                                 | _ -> ()) x
-                             dyn
-                             || (if body then not (Set.isEmpty (Set.intersect (collectVarRefsIR x) packIdsAll)) else isPack x)
-                             || collectVarRefsIR x |> Set.exists (fun id ->
-                                 if not (seen.Add id) then false
-                                 else
-                                     match Map.tryFind id funcMap with
-                                     | Some d when d.Name.StartsWith "__lambda" -> touches true d.Body
-                                     | Some _ -> false
-                                     | None ->
-                                         match deps.TryGetValue id with
-                                         | true, v -> touches false v
-                                         | _ -> false)
-                         if touches true lam.Body then
-                             raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
-                                 $"'{func.SourceName}': a pack former used INLINE (not bound by `let`) whose kernel reads the pack is never unrolled per pack element, so its kernel would keep a pack the specialization no longer has (gap G206). Bind the former with `let` first.")))
-                     | _ -> ())
-                | _ -> ()) expr)
-            mapIRExpr (fun e ->
-                match e with
-                | IRLet (id, IRCompute (IRApplyCombinator info), rest) ->
-                    (match tryUnroll info with
-                     | Some arrLit -> IRLet (id, arrLit, rest)
-                     | None -> e)
-                | IRLet (id, IRApplyCombinator info, rest) ->
-                    (match tryUnroll info with
-                     | Some arrLit -> IRLet (id, arrLit, rest)
-                     | None -> e)
-                | _ -> e) expr
-        let newBody = unrollPackFormers newBody
-        // G223 (round 4 wave 8 lane d): a DYNAMIC subscript of the pack whose
-        // index this specialization cannot resolve to a literal (`function
-        // pick(p: Poly<Float64>, j: Int64) = p[j]`) was left as-is over a pack
-        // parameter the specialization replaced by scalar parameters -- a
-        // dangling VarId at IR validation (BL6001), at top level and through
-        // a former alike. Refused at lowering (fail closed); a select chain
-        // over a homogeneous pack is the staged alternative (gap G223).
-        (let pids =
-            Set.union
-                (aliasInfo |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
-                (polyIndices |> List.map (fun pi -> func.Params.[pi].VarId) |> Set.ofList)
-         iterIRExpr (fun e ->
-            match e with
-            | IRPolyIndex (b, idx) when (match idx with IRLit _ -> false | _ -> true)
-                                       && not (Set.isEmpty (Set.intersect (collectVarRefsIR b) pids)) ->
-                raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendRefusal Blade.Ast.noSpan (
-                    $"'{func.SourceName}': a pack is subscripted by an index that is not known in this specialization (a pack read `p[j]` with a run-time `j`); a pack is specialized into scalar parameters, so only a literal or a former ordinal can select an element (gap G223). Index the pack with a literal, or iterate it with a pack former.")))
-            | _ -> ()) newBody)
+        // Pack-former unrolling pass (psUnrollPackFormers).
+        let newBody = psUnrollPackFormers ps rewrite newBody
+        // A DYNAMIC subscript of the pack this specialization cannot resolve is refused
+        // (psRefuseDynamicSubscripts).
+        psRefuseDynamicSubscripts ps newBody
 
         let declaredRetType =
             match func.RetType with
             | IRTPoly (bt, _) -> bt
             | other -> other
-        // Arity-dependent return rank: when arity reduction collapses this
-        // specialization's body to a SCALAR (an empty-pack base arm, e.g.
-        // `| 0 -> zero`), the specialization genuinely returns T^0, not the
-        // declared array shape, and the enclosing op broadcasts it. We only
-        // ever narrow a declared array to the body's scalar, never widen.
-        let rec finalScalarType e =
-            match e with
-            | IRLet (_, _, body) -> finalScalarType body
-            | CarriedType (IRTScalar _ as ty) -> Some ty
-            // An explicit identity cast carries no type on its IR node.
-            // Recognize it only when its operand proves the cast scalar;
-            // an element cast of an array must keep the array's shape.
-            | IRUnaryOp (IRCast _, _) ->
-                match exprTypeIfKnown e with
-                | Some (IRTScalar _ as ty) -> Some ty
-                | _ -> None
-            | _ -> None
+        // Arity-dependent return rank (psFinalScalarType).
         let newRetType =
-            match finalScalarType newBody with
+            match psFinalScalarType newBody with
             | Some sTy -> sTy               // arity-collapsed scalar base (see above)
             | None -> declaredRetType
         // AN ARITY-DECIDED RESULT (D4): an undeclared return TypeCheck left
@@ -4578,35 +5021,9 @@ let specializeFunction (func: IRFuncDef) (arities: int list) (funcMap: Map<IRId,
                 substTypeInIRExpr link newBody, substTypeInIRType link newRetType
             | _ -> newBody, newRetType
 
-        // Commutativity group expansion: each original index maps to a
-        // (newStart, span) in the expanded list. For a Poly slot, span =
-        // that slot's arity; for a free param, span = 1.
-        let origToNew =
-            let mutable acc = []
-            let mutable cur = 0
-            for i in 0 .. func.Params.Length - 1 do
-                let span =
-                    if Set.contains i polySet then
-                        // Look up this slot's arity. polyIndices is in order,
-                        // so its position in the list is the slot index.
-                        let slotIdx = polyIndices |> List.findIndex (fun x -> x = i)
-                        aritiesArr.[slotIdx]
-                    else 1
-                acc <- (i, (cur, span)) :: acc
-                cur <- cur + span
-            acc |> List.rev |> Map.ofList
-
-        // Specializing arity groups means rewriting group indices to
-        // account for expanded parameters: a pack slot of span k becomes the
-        // k consecutive expanded positions, everything else maps 1:1.
-        let expandGroups (groups: int list list) =
-            groups |> List.map (fun group ->
-                group |> List.collect (fun idx ->
-                    match Map.tryFind idx origToNew with
-                    | Some (start, span) ->
-                        if span = 1 then [start]
-                        else List.init span (fun i -> start + i)
-                    | None -> [idx]))
+        // Commutativity group expansion (psOrigToNew, psExpandGroups).
+        let origToNew = psOrigToNew func polyIndices polySet aritiesArr
+        let expandGroups (groups: int list list) = psExpandGroups origToNew groups
         // Expand whatever groups the source carried, independent of
         // IsCommutative: the declared-anticomm spelling means the flag and a
         // non-empty group list are not always set together -- an antisym
@@ -4631,6 +5048,8 @@ let specializeFunction (func: IRFuncDef) (arities: int list) (funcMap: Map<IRId,
           IsCommutative = newIsComm
           CommGroups = newCommGroups
           AntisymGroups = newAntisymGroups
+          // Judged on the declared body, not this arity's: not carried.
+          FoldAssoc = FoldAssocUnjudged
           Parallelism = func.Parallelism
           IsOmpParallel = func.IsOmpParallel
           IsCudaKernel = func.IsCudaKernel
@@ -4727,7 +5146,7 @@ let monomorphizeModule (modul: IRModule) (builder: IRBuilder) : IRModule =
         guard <- guard + 1
         let (funcId, arity) = queue.Dequeue()
         if not (Map.containsKey (funcId, arity) specMap) then
-            let origFunc = polyFuncMap.[funcId]
+            let origFunc = polyFuncMap[funcId]
             let spec = specializeFunction origFunc arity funcMap builder packClones freshOrigins
             specMap <- Map.add (funcId, arity) spec specMap
             for site in collectPolyCallSites polyFuncMap spec.Body do
@@ -4748,6 +5167,7 @@ let monomorphizeModule (modul: IRModule) (builder: IRBuilder) : IRModule =
     // at arity zero, so HM cannot specialize its width from arguments.
     // Keep that expression inside the recursive caller until its element
     // width is known. Fixed values, casts, calls and captures are barriers.
+    // WALKER: whitelist -- admits literal-only scalar trees; default false = "not literal-only", safe because rewriteCallSiteWith then keeps the call to the spec instead of inlining its body
     let rec literalOnlyBase e =
         match e with
         | IRLit (IRLitInt _ | IRLitFloat _) -> true
@@ -4757,8 +5177,8 @@ let monomorphizeModule (modul: IRModule) (builder: IRBuilder) : IRModule =
         | _ -> false
     let rewriteCallSiteWith (keepOpenCallerType: bool) e =
         match e with
-        | IRApp (IRVar (funcId, fty), args, origRetTy) when polyFuncIds.Contains funcId ->
-            let func = polyFuncMap.[funcId]
+        | CallOfNamed (funcId, fty, args, origRetTy) when polyFuncIds.Contains funcId ->
+            let func = polyFuncMap[funcId]
             match computePolyArity func args with
             | Some arity ->
                 match Map.tryFind (funcId, arity) specMap with
@@ -4846,9 +5266,9 @@ let monomorphizeModule (modul: IRModule) (builder: IRBuilder) : IRModule =
             let mutable cm = (newFunctions @ specFuncs) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
             let learnedById =
                 decided
-                |> List.sortBy (fun s -> s.Params.Length)
+                |> List.sortBy (_.Params.Length)
                 |> List.map (fun s ->
-                    let s = cm.[s.Id]
+                    let s = cm[s.Id]
                     let b = learnFromInnerCalls s cm Map.empty
                     let s' = { s with Body = substTypeInIRExpr b s.Body; RetType = substTypeInIRType b s.RetType }
                     cm <- Map.add s.Id s' cm
@@ -4858,8 +5278,8 @@ let monomorphizeModule (modul: IRModule) (builder: IRBuilder) : IRModule =
                 let mutable acc : Map<int, IRType> = Map.empty
                 iterIRExpr (fun n ->
                     match n with
-                    | IRApp (IRVar (sid, fty), _, retTy) when learnedById.ContainsKey sid ->
-                        let spec = learnedById.[sid]
+                    | CallOfNamed (sid, fty, _, retTy) when learnedById.ContainsKey sid ->
+                        let spec = learnedById[sid]
                         arityResultClash Blade.Ast.noSpan (decided |> List.find (fun d -> d.Id = sid)) spec retTy
                         // ...and the head's arrow, which still names the
                         // declaration's result.
@@ -4948,7 +5368,7 @@ let monomorphizeModule (modul: IRModule) (builder: IRBuilder) : IRModule =
 /// keep minting signatures -- so `0`, a negative value and anything above 64
 /// all clamp to 64 rather than opening the door to unbounded code growth.
 let internal shapeSpecCap () =
-    match System.Environment.GetEnvironmentVariable("BLADE_SHAPE_SPEC_CAP") with
+    match Blade.Knobs.raw Blade.Knobs.shapeSpecCap with
     | null | "" -> 4
     | s ->
         match System.Int32.TryParse s with
@@ -4959,7 +5379,7 @@ let internal shapeSpecCap () =
 /// `BLADE_DEBUG_SHAPE_SPEC=1` prints the per-module specialize/cap/decline
 /// census. Orchestration/diagnostic aid only; silent by default.
 let internal shapeSpecDebug () =
-    match System.Environment.GetEnvironmentVariable("BLADE_DEBUG_SHAPE_SPEC") with
+    match Blade.Knobs.raw Blade.Knobs.debugShapeSpec with
     | null | "" | "0" -> false
     | _ -> true
 
@@ -4982,9 +5402,10 @@ let internal (|ShapeLiteralExtent|_|) (e: IRExpr) =
 /// extent. Everything else -- compound masks, sparse key sources, ragged
 /// lookups, `extents(A)` reads, opaque extents -- is a RUNTIME value that
 /// happens to sit in an Extent slot and must be left alone.
+// WALKER: whitelist -- bakes a symbolic placeholder through + - * / unary / orbit class; default e = "runtime extent, left alone", safe because codegen (CodeGenExprSupport.literalOrRuntimeExtent) then reads the runtime .extents[]
 let rec internal shapeRewriteExtent (subst: Map<string, int64>) (e: IRExpr) : IRExpr =
     match e with
-    | IRParam (name, _, _) when subst.ContainsKey name -> IRLit (IRLitInt subst.[name])
+    | IRParam (name, _, _) when subst.ContainsKey name -> IRLit (IRLitInt (subst[name]))
     | IRBinOp (mode, op, l, r, loc) ->
         IRBinOp (mode, op, shapeRewriteExtent subst l, shapeRewriteExtent subst r, loc)
     | IRUnaryOp (op, x) -> IRUnaryOp (op, shapeRewriteExtent subst x)
@@ -5076,7 +5497,7 @@ let internal shapeRewriteExpr (subst: Map<string, int64>) (expr: IRExpr) : IRExp
 let internal shapeSymbolicOccurrences (paramTys: IRType list) : Map<string, int> =
     let acc = System.Collections.Generic.Dictionary<string, int>()
     let bump name =
-        acc.[name] <- (match acc.TryGetValue name with | true, v -> v | _ -> 0) + 1
+        acc[name] <- (match acc.TryGetValue name with | true, v -> v | _ -> 0) + 1
     let rec goIx (ix: IRIndexType) =
         match ix.Extent with
         | ShapeSymbolicExtent name -> bump name
@@ -5089,7 +5510,7 @@ let internal shapeSymbolicOccurrences (paramTys: IRType list) : Map<string, int>
                 | SVal t -> goTy t)
             goTy result
         | IRTTuple ts -> ts |> List.iter goTy
-        | IRTComputation t | IRTPoly (t, _) | IRTUnitAnnotated (t, _) | IRTIdxTagged (t, _) -> goTy t
+        | IRTComputation t | IRTPoly (t, _) | Tagged t -> goTy t
         | IRTDist (_, elem, axes) -> goTy elem; axes |> List.iter goIx
         | IRTGroupKeys (a, b, _) -> goIx a; goIx b
         | IRTLoop lt -> lt.ArrayTypes |> List.iter goTy; lt.KernelType |> Option.iter goTy
@@ -5220,7 +5641,7 @@ let internal shapeSpecNamesAreOwn
     let mutable ok = true
     mapIRExpr (fun e ->
         (match e with
-         | IRApp (IRVar (fid, _), args, retTy) ->
+         | CallOfNamed (fid, _, args, retTy) ->
              let intro = Set.intersect dom (shapeSymbolicNames retTy)
              if not (Set.isEmpty intro) then
                  // The call site is read with the ENCLOSING substitution
@@ -5234,7 +5655,7 @@ let internal shapeSpecNamesAreOwn
                      | None -> Map.empty
                  for nm in intro do
                      match Map.tryFind nm pinned with
-                     | Some v when v = subst.[nm] -> ()
+                     | Some v when v = subst[nm] -> ()
                      | _ -> ok <- false
          | IRVar (vid, ty) when Set.contains vid bindingIds ->
              if not (Set.isEmpty (Set.intersect dom (shapeSymbolicNames ty))) then ok <- false
@@ -5278,7 +5699,7 @@ let internal shapeCallSitesIn (body: IRExpr) : (IRId * IRExpr list) list =
     let mutable acc = []
     iterIRExpr (fun e ->
         match e with
-        | IRApp (IRVar (fid, _), args, _) -> acc <- (fid, args) :: acc
+        | CallOfNamed (fid, _, args, _) -> acc <- (fid, args) :: acc
         | _ -> ()) body
     acc
 
@@ -5436,7 +5857,7 @@ let shapeMonomorphizeModules (modules: IRModule list) (builder: IRBuilder) : IRM
                                     shapeCallForwardsExtents callerNames
                                         (callee.Params |> List.map _.Type) args
                                 | None -> false))
-            admittedCycles.[id] <- ok
+            admittedCycles[id] <- ok
             ok
 
     let candidates =
@@ -5480,7 +5901,7 @@ let shapeMonomorphizeModules (modules: IRModule list) (builder: IRBuilder) : IRM
         let scan (b: IRExpr) =
             iterIRExpr (fun e ->
                 match e with
-                | IRApp (IRVar (id, _), _, _) -> acc.Add id |> ignore
+                | CallOfNamed (id, _, _, _) -> acc.Add id |> ignore
                 | _ -> ()) b
         allFuncs |> List.iter (fun f -> scan f.Body)
         modules |> List.iter (fun m -> m.Bindings |> List.iter (fun b -> scan b.Value))
@@ -5572,8 +5993,8 @@ let shapeMonomorphizeModules (modules: IRModule list) (builder: IRBuilder) : IRM
     let rewriteCallSites (expr: IRExpr) : IRExpr =
         mapIRExpr (fun e ->
             match e with
-            | IRApp (IRVar (fid, fty), args, retTy) when candMap.ContainsKey fid ->
-                let sign = shapeSignatureAt candMap.[fid] args
+            | CallOfNamed (fid, fty, args, retTy) when candMap.ContainsKey fid ->
+                let sign = shapeSignatureAt (candMap[fid]) args
                 if List.isEmpty sign then e
                 else
                     match Map.tryFind (fid, sign) specMap with
@@ -5649,7 +6070,7 @@ let shapeMonomorphizeModules (modules: IRModule list) (builder: IRBuilder) : IRM
                         let existing =
                             lamMap.Keys |> Seq.filter (fun (k, _) -> k = lid) |> Seq.length
                         if not vacuous && existing < cap then
-                            lamMap.[(lid, sign)] <-
+                            lamMap[(lid, sign)] <-
                                 { LOrig = lam
                                   LSubst = subst
                                   LCloneId = builder.FreshId()
@@ -5686,15 +6107,15 @@ let shapeMonomorphizeModules (modules: IRModule list) (builder: IRBuilder) : IRM
                 let mutable found = []
                 iterIRExpr (fun e ->
                     match e with
-                    | IRApp (IRVar (fid, _), args, _) when candMap.ContainsKey fid ->
-                        let sign = shapeSignatureAt candMap.[fid] args
+                    | CallOfNamed (fid, _, args, _) when candMap.ContainsKey fid ->
+                        let sign = shapeSignatureAt (candMap[fid]) args
                         if not (List.isEmpty sign) then found <- (fid, sign) :: found
                     | _ -> ()) (rewriteCallSites b)
                 found)
             |> List.distinct
         for (fid, sign) in sites do
             if not (Map.containsKey (fid, sign) specMap) then
-                let orig = candMap.[fid]
+                let orig = candMap[fid]
                 // Provenance gate: refuse a signature whose literals would be
                 // baked into a name this body did not own (see
                 // `shapeSpecNamesAreOwn`). Checked per (function, signature)

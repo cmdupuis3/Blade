@@ -1,0 +1,24 @@
+// TEST: A clause-free antisymmetric reynolds over a repeated array draws the advice unless a stage reads it
+// Design-finding note 9 (ruled 2026-12-19: keep the explicit licence and
+// advise). `reynolds(g, Antisymmetric)` without `where anticomm(x, y)` is
+// dense, and the same array in both positions draws the BL4010 advice naming
+// the clause on g. The advice is held back for a kernel some map of which a
+// `<$>` stage reads: with the clause every map of that kernel is packed, and
+// an even stage over a packed antisymmetric map is refused (BL4015), so `h`,
+// whose map is squared, draws none (reynolds/035 shows the same).
+let A = Float64([1.0, 2.0, 4.0])
+let g = lambda(x, y) -> 2.0 * x + y
+let h = lambda(x, y) -> x - 3.0 * y
+let sq = lambda(v: Float64) -> v * v
+let anti = method_for(A, A) <@> reynolds(g, Antisymmetric) |> compute
+let plain = method_for(A, A) <@> reynolds(h, Antisymmetric) |> compute
+let squared = sq <$> (method_for(A, A) <@> reynolds(h, Antisymmetric)) |> compute
+let a01 = anti(0, 1)
+let a10 = anti(1, 0)
+let p12 = plain(1, 2)
+let s21 = squared(2, 1)
+// WARN: BL4010
+// EXPECT: a01 = -1.0
+// EXPECT: a10 = 1.0
+// EXPECT: p12 = -8.0
+// EXPECT: s21 = 64.0

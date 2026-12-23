@@ -1,0 +1,16 @@
+// TEST: Claim Value Reads State Earlier Calls Left (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: the value reads what earlier calls left
+// The value reads G as earlier calls left it (G = G + 1 reads G before
+// writing it). One call's two argument orders start from one state, but
+// compact storage changes which calls happen: the triangle stored
+// K(1, 0) = 203 where the dense K(1, 0) is 503 (ledger G447). Two calls run
+// one after the other show the difference, so the claim is refused. Written
+// first, on every path, the claim is judged (symmetry/242).
+let A: Array<Int32 like Idx<4>> = [1, 2, 3, 4]
+let mut G: Int32 = 0
+let K = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> {
+    G = G + 1
+    G * 100 + x + y
+} |> compute
+let k10 = K(1, 0)

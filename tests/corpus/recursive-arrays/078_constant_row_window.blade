@@ -1,0 +1,54 @@
+// TEST: a later row read spelled with let statics reads the row it names
+// G428. `w((len - 1 : Pos))` is a fixed row like `w((9 : Pos))`, so the ring
+// keeps it (`blade plan`, rec-window). A parameter or a local that takes the
+// static's name is not the static: those reads keep the full trajectory and
+// their own row.
+let static len = 10
+let static third = 3
+type Pos = Idx<len>
+type I = Idx<2>
+function ends() -> Array<Int64 like I> = {
+    let rec w: Array<Int64 like Pos, I> =
+        match w with
+        | zero -> zero
+        | prefix :: t -> prefix :: prefix(t - 1) + 1
+    w((len - 1 : Pos)) * 100 + w((third : Pos))
+}
+function shadowed_after(k: Int64) -> Int64 = {
+    let rec w: Array<Int64 like Pos> =
+        match w with
+        | zero -> zero
+        | prefix :: t -> prefix :: prefix(t - 1) + 1
+    let third = k
+    w((third : Pos))
+}
+function shadowed_by_lambda() -> Int64 = {
+    let rec w: Array<Int64 like Pos> =
+        match w with
+        | zero -> zero
+        | prefix :: t -> prefix :: prefix(t - 1) + 1
+    reduce(method_for(0..2) <@> lambda(third) -> w((third : Pos)), (+))
+}
+let rec m: Array<Int64 like Pos> =
+    match m with
+    | zero -> zero
+    | prefix :: t -> prefix :: prefix(t - 1) + 2
+let m_last = m((len - 1 : Pos))
+function m_at(third: Int64) -> Int64 = m((third : Pos))
+let m_fifth = m_at(5)
+let rec q: Array<Int64 like Pos> =
+    match q with
+    | zero -> zero
+    | prefix :: t -> prefix :: prefix(t - 1) + 3
+let q_last = q((len - 1 : Pos))
+let e = ends()
+let a = shadowed_after(6)
+let b = shadowed_by_lambda()
+// EXPECT: m = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20]
+// EXPECT: m_last = 20
+// EXPECT: m_fifth = 12
+// EXPECT: q = [3, 6, 9, 12, 15, 18, 21, 24, 27, 30]
+// EXPECT: q_last = 30
+// EXPECT: e = [1004, 1004]
+// EXPECT: a = 7
+// EXPECT: b = 3

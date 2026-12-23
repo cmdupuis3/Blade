@@ -1,0 +1,11 @@
+// TEST: private-memo 007 applied, fill mode eager: a total map read under an omp team
+// Decision-6 round, L13 (S5 B.7 item 6, with the lead's correction): `h` reads `g2` privately and is
+// called from an `omp` map kernel in `par`; `g2` and everything its producer reads are total
+// (IRTotality), so `private-memo v1` admits it with an eager fill: once at its binding, no flag (lead ruling L30).
+type I = Idx<5>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+function h(q: Float64) -> Float64 = q + g2(1)
+function par(xs: Array<Float64 like I>) -> Array<Float64 like I> = method_for(xs) <@> lambda(x) where omp(x: 1) -> h(x) |> compute
+let ys = par(r1)
+// EXPECT: ys = [2.0, 1.0, 3.0, 1.0, 2.0]

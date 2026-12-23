@@ -1,0 +1,47 @@
+// Gauss-Seidel sweeps for a Poisson problem on a square grid, zero outside it,
+// in the order the method is written: sweep after sweep, row after row, cell
+// after cell. A cell takes its upper and left neighbours from this sweep and
+// its lower and right neighbours from the sweep before:
+//
+//     u(s, i, j) = (u(s, i-1, j) + u(s, i, j-1) + u(s-1, i+1, j) + u(s-1, i, j+1) + g(i, j)) / 4
+
+let static sweeps = 20
+let static n = 300
+
+type Sweep = Idx<sweeps>
+type I = Idx<n>
+type J = Idx<n>
+
+let scale: Float64 = 1.0 / (Float64(n) * Float64(n))
+let last: Int64 = Int64(n) - 1
+
+/// One sweep over the grid the sweep before left.
+function relax(old: Array<Float64 like I, J>) -> Array<Float64 like I, J> = {
+    let rec grid: Array<Float64 like I, J> =
+        match grid with
+        | zero -> zero
+        | rows :: i -> rows :: {
+            let fi = Float64(i) + 1.0
+            let rec row: Array<Float64 like J> =
+                match row with
+                | zero -> zero
+                | done :: j -> done :: {
+                    let below = if i < last then old(i + 1, j) else 0.0
+                    let right = if j < last then old(i, j + 1) else 0.0
+                    let g = scale * (fi * (Float64(j) + 1.0))
+                    0.25 * (rows(i - 1, j) + done(j - 1) + below + right + g)
+                }
+            row
+        }
+    grid
+}
+
+function solve() -> Float64 = {
+    let rec u: Array<Float64 like Sweep, I, J> =
+        match u with
+        | zero -> zero
+        | prefix :: s -> prefix :: relax(prefix(s - 1))
+    reduce(u((sweeps - 1 : Sweep)), (+), axes = 2)
+}
+
+let total = solve()

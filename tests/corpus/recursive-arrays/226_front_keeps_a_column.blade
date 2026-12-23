@@ -1,0 +1,132 @@
+// TEST: A front that keeps a column runs its interior unguarded and equals the stored walk
+// EXPECT: lit = 0.0
+// EXPECT: lit_sum = 2057.0
+// EXPECT: steep = 0.0
+// EXPECT: flat = 0.0
+// EXPECT: called = 0.0
+// EXPECT: moving = 0.0
+// EXPECT: plain = 0.0
+// EXPECT: point = 0.0
+let static rows = 23
+let static len = 90
+type Row = Idx<rows>
+type Col = Idx<len>
+type Part = Idx<2>
+static struct Cells { p: Nat<Row>, k: Nat<Col> } where k >= 3 * p
+
+// The spigot's shape: a literal pair a cell, one column of it read.
+function column(base: Float64) -> Array<Float64 like Row> = {
+    let rec t: Array<Float64 like Cells, Part> =
+        match t with
+        | zero -> zero
+        | h :: (p, k) -> h :: {
+            let i = Float64(len - k)
+            let kept = if p > 0 then h((p - 1, k), 0) else 2.0
+            let x = base * kept + h((p, k - 1), 1) * i
+            let carry = floor(x / (2.0 * i - 1.0))
+            [x - carry * (2.0 * i - 1.0), carry]
+        }
+    method_for(range<Row>) <@> lambda(p) -> t((p, (len - 1 : Col)), 1) |> compute
+}
+let rec whole: Array<Float64 like Cells, Part> =
+    match whole with
+    | zero -> zero
+    | h :: (p, k) -> h :: {
+        let i = Float64(len - k)
+        let kept = if p > 0 then h((p - 1, k), 0) else 2.0
+        let x = 10.0 * kept + h((p, k - 1), 1) * i
+        let carry = floor(x / (2.0 * i - 1.0))
+        [x - carry * (2.0 * i - 1.0), carry]
+    }
+let at_end = method_for(range<Row>) <@> lambda(p) -> whole((p, (len - 1 : Col)), 1) |> compute
+let got = column(10.0)
+let lit = reduce(abs(got - at_end), (+))
+let lit_sum = reduce(method_for(zip(got, range<Row>)) <@> lambda(x, p) -> x * Float64(p + 1), (+))
+
+// A read ahead in the column direction: the rows weigh 2, so only every other front
+// meets the column.
+type M = Idx<40>
+type Grid = <Row, M>
+function ahead(a: Float64) -> Array<Float64 like Row> = {
+    let rec t: Array<Float64 like Grid, Part> =
+        match t with
+        | zero -> zero
+        | h :: (p, k) -> h :: [h((p - 1, k + 1), 1) * a + 1.0, h((p - 1, k), 0) + h((p, k - 1), 1) * a]
+    method_for(range<Row>) <@> lambda(p) -> t(p, (17 : M), 1) |> compute
+}
+let rec ahead_all: Array<Float64 like Grid, Part> =
+    match ahead_all with
+    | zero -> zero
+    | h :: (p, k) -> h :: [h((p - 1, k + 1), 1) * 0.5 + 1.0, h((p - 1, k), 0) + h((p, k - 1), 1) * 0.5]
+let steep = reduce(abs(ahead(0.5) - (method_for(range<Row>) <@> lambda(p) -> ahead_all(p, (17 : M), 1))), (+))
+
+// Rows that do not depend on one another: the whole column may lie on one front.
+function apart(a: Float64) -> Array<Float64 like Row> = {
+    let rec t: Array<Float64 like Grid, Part> =
+        match t with
+        | zero -> zero
+        | h :: (p, k) -> h :: [h((p, k - 1), 0) * a + Float64(p), h((p, k - 1), 0)]
+    method_for(range<Row>) <@> lambda(p) -> t(p, (39 : M), 0) |> compute
+}
+let rec apart_all: Array<Float64 like Grid, Part> =
+    match apart_all with
+    | zero -> zero
+    | h :: (p, k) -> h :: [h((p, k - 1), 0) * 0.5 + Float64(p), h((p, k - 1), 0)]
+let flat = reduce(abs(apart(0.5) - (method_for(range<Row>) <@> lambda(p) -> apart_all(p, (39 : M), 0))), (+))
+
+// A pair made by a call is no literal, so the parts stay last.
+function pair(x: Float64, y: Float64) -> Array<Float64 like Part> = [y, x - y]
+function by_call(a: Float64) -> Array<Float64 like Row> = {
+    let rec t: Array<Float64 like Grid, Part> =
+        match t with
+        | zero -> zero
+        | h :: (p, k) -> h :: pair(h((p - 1, k), 0) * a + 1.0, h((p, k - 1), 1) * a + 2.0)
+    method_for(range<Row>) <@> lambda(p) -> t(p, (39 : M), 1) |> compute
+}
+let rec call_all: Array<Float64 like Grid, Part> =
+    match call_all with
+    | zero -> zero
+    | h :: (p, k) -> h :: pair(h((p - 1, k), 0) * 0.5 + 1.0, h((p, k - 1), 1) * 0.5 + 2.0)
+let called = reduce(abs(by_call(0.5) - (method_for(range<Row>) <@> lambda(p) -> call_all(p, (39 : M), 1))), (+))
+
+// A part chosen by the cell is checked as any subscript.
+function chosen(a: Float64) -> Array<Float64 like Row> = {
+    let rec t: Array<Float64 like Grid, Part> =
+        match t with
+        | zero -> zero
+        | h :: (p, k) -> h :: [h((p - 1, k), (k % 2 : Part)) * a + 1.0, h((p, k - 1), 1) * a + 2.0]
+    method_for(range<Row>) <@> lambda(p) -> t(p, (38 : M), 0) |> compute
+}
+let rec chosen_all: Array<Float64 like Grid, Part> =
+    match chosen_all with
+    | zero -> zero
+    | h :: (p, k) -> h :: [h((p - 1, k), (k % 2 : Part)) * 0.5 + 1.0, h((p, k - 1), 1) * 0.5 + 2.0]
+let moving = reduce(abs(chosen(0.5) - (method_for(range<Row>) <@> lambda(p) -> chosen_all(p, (38 : M), 0))), (+))
+
+// No trailing axis.
+function bare(a: Float64) -> Array<Float64 like Row> = {
+    let rec t: Array<Float64 like Grid> =
+        match t with
+        | zero -> zero
+        | h :: (p, k) -> h :: h((p - 1, k)) * a + h((p, k - 1)) * a + 1.0
+    method_for(range<Row>) <@> lambda(p) -> t(p, (39 : M)) |> compute
+}
+let rec bare_all: Array<Float64 like Grid> =
+    match bare_all with
+    | zero -> zero
+    | h :: (p, k) -> h :: h((p - 1, k)) * 0.5 + h((p, k - 1)) * 0.5 + 1.0
+let plain = reduce(abs(bare(0.5) - (method_for(range<Row>) <@> lambda(p) -> bare_all(p, (39 : M)))), (+))
+
+// One cell of a pair.
+function one(a: Float64) -> Float64 = {
+    let rec t: Array<Float64 like Grid, Part> =
+        match t with
+        | zero -> zero
+        | h :: (p, k) -> h :: [h((p - 1, k), 1) * a + 1.0, h((p, k - 1), 0) * a + 2.0]
+    t((rows - 1 : Row), (39 : M), 1)
+}
+let rec one_all: Array<Float64 like Grid, Part> =
+    match one_all with
+    | zero -> zero
+    | h :: (p, k) -> h :: [h((p - 1, k), 1) * 0.5 + 1.0, h((p, k - 1), 0) * 0.5 + 2.0]
+let point = abs(one(0.5) - one_all((rows - 1 : Row), (39 : M), 1))

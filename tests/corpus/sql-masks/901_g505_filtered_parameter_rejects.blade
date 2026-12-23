@@ -1,0 +1,9 @@
+// TEST: G505 filtered argument to a dense caret parameter (rejects)
+// ERROR: BL7001
+// ERROR-CONTAINS: a filtered array cannot be passed to a dense array parameter
+// REJECT-AT: codegen
+function half(a: T^1) -> T^1 = method_for(a) <@> lambda(v) -> v * 0.5 |> compute
+let x: Array<Float64 like Idx<3>> = [2.0, 4.0, 6.0]
+let keep = mask(x, lambda(v) -> v > 2.0)
+let m = compound(x, keep)
+let result = half(m)

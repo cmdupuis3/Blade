@@ -1,0 +1,8 @@
+// TEST: a literal subscript past the end of an anonymous array (aborts)
+// Lead wave 2b for lane w (probe bnd3): a(5) of a two-cell array read garbage in both compiled lanes.
+// RULING.md R1 (b) / R3: a statement that fails under the reference reading fails in every lane. A literal subscript into an
+// anonymous slot is proved only inside its static extent; any other literal is guarded at run time (BL8006).
+let a = Int64(0..2) |> compute
+let v = a(5)
+
+// ABORT: BL8006

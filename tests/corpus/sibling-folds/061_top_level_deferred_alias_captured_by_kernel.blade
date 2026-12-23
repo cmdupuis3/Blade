@@ -1,13 +1,11 @@
 // TEST: A deferred alias captured by a later fold kernel keeps its failure order (aborts)
 // ============================================================================
-// Round 4 wave 9 (lane A, A4: the fresh class-closure round of
-// BLADE_SIBLING_FOLDS=top, Codex 0d750baf, gap G107 member 2): the kernel of
-// `b` captures `y`, an ALIAS of the deferred map `d` (a capture forces it
-// once, G214: BL8013, 100 / 0). The leg totality judge read only the node
-// census, which knows `d` and not its alias, so under `top` b joined a at
-// `a` and the force (BL8013) moved ahead of `fail` (BL8014). A variable read
-// now resolves aliases and the program classifier: the pair is not joined
-// and BL8014 at `fail` stays the first failure in every build.
+// BLADE_SIBLING_FOLDS=top (gap G107 member 2): the fold kernel of `b` reads
+// `y`, an ALIAS of the deferred map `d` (100 / 0 at its cell 1), whole in a
+// block let. A kernel reads privately where it executes (formalism 10.2), so
+// any failure of d (BL8013) belongs to b's statement, after `fail` (BL8014). The leg
+// totality judge resolves the alias, so under `top` b is not joined with `a`
+// and BL8014 at `fail` stays the program's failure in every build.
 // ============================================================================
 type I = Idx<3>
 let x: Array<Float64 like I> = [1.0, 2.0, 3.0]

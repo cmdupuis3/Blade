@@ -1,6 +1,8 @@
 // TEST: A Block Lambda Given A Number Then A Generic Bool Is Refused (rejects)
-// ERROR: BL3001 @ 14:5
-// ERROR-CONTAINS: is not a number, and Blade converts nothing implicitly
+// ERROR: BL3001 @ 18:15
+// ERROR-CONTAINS: applies `+` to a value of its generic parameter type, and this call makes that type Bool
+// Design-finding note 3 (2026-12-19): the named lambda is generic, so the Bool
+// (or struct) instance is refused by the instance's own numbers-only judgment.
 // ============================================================================
 // R11 (deep review): `f(1)` decides f's open parameter (Int32); `f(b)` then
 // hands it outer's generic parameter, instantiated at Bool by `outer(true)`.

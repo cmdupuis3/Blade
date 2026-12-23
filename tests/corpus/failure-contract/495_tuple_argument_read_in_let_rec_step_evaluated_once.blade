@@ -1,0 +1,26 @@
+// TEST: Tuple Argument: A Read Inside A Let-Rec Step Evaluates The Argument Once
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer F2 (lane v, the LLVM lane's tuple-parameter call); RULING R1 (a), R3.
+// h reads k[0] in a let-rec step that runs three times; the argument bump(0) is
+// evaluated once, at the call (cnt = [1], r = 5 + 3 * 1 = 8). The first LLVM form
+// evaluated it per step (cnt = [3], r = 11).
+// Lanes today: all three agree.
+// ----------------------------------------------------------------------------
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(q: Int64) -> Int64 = { cnt(0) = cnt(0) + 1
+    cnt(0) + q }
+type Step = Idx<4>
+function h(k: (Int64, Int64), q: Int64) -> Int64 = {
+    let rec s: Array<Int64 like Step> =
+        match s with
+        | zero -> zero
+        | zero :: n -> zero :: q
+        | prefix :: n -> prefix :: prefix(n - 1) + k[0]
+    s(3)
+}
+let r = h((bump(0), 2), 5)
+let c = cnt(0)
+// EXPECT: cnt = [1]
+// EXPECT: r = 8
+// EXPECT: c = 1

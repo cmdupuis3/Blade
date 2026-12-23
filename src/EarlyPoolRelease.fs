@@ -27,6 +27,7 @@ let private serial (f: IRCallable) : bool =
     not f.IsArityPoly && f.ArityParam.IsNone && f.AntisymGroups.IsEmpty
 
 let private scalar (known: Set<IRId>) (expr: IRExpr) : bool =
+    // WALKER: whitelist -- admits float literals, known Float64 snapshots and + - * over them; default false = "not closed scalar", safe because kernel and the observation arm of rewrite then `require` fails and no schedule is made
     let rec go e =
         match e with
         | IRLit (IRLitFloat _) -> true
@@ -97,6 +98,7 @@ let private scheduleModule (builder: IRBuilder) (modules: IRModule list) (modul:
     let functions = modules |> List.collect _.Functions
     let funcs = functions |> List.map (fun f -> f.Id, f) |> Map.ofList
     let roots = modules |> List.collect (fun m -> Blade.Optimize.compactionRoots m.Functions m)
+    // WALKER: spine -- follows the body's IRLet chain to its tail; default ([], tail) = "end of chain", safe because rewrite admits only `(pool, compute map) :: obs, compute map` and leaves anything else unscheduled
     let rec spine e =
         match e with
         | IRLet (id, value, rest) -> let ls, tail = spine rest in (id, value) :: ls, tail
@@ -119,7 +121,7 @@ let private scheduleModule (builder: IRBuilder) (modules: IRModule list) (modul:
             for payload in Blade.Optimize.bindingSideOperands m id do declarations payload
     for root in roots do
         match root with
-        | Blade.Optimize.RootType (_, ty) -> for extent in Blade.Optimize.irTypeExtentExprs ty do declarations extent
+        | Blade.Optimize.CompactionRoot.RootType (_, ty) -> for extent in Blade.Optimize.irTypeExtentExprs ty do declarations extent
         | _ -> ()
     for f in funcs |> Map.toSeq |> Seq.map snd do
         used.Add f.Id |> ignore
@@ -189,38 +191,38 @@ let private scheduleModule (builder: IRBuilder) (modules: IRModule list) (modul:
             require (f.Params.Length = 2 && (f.Params |> List.forall (fun p -> (plain p.Type).IsSome))) "requires two stored plain array formals"
             let ids = Set.ofList (f.Id :: declared) |> Set.union (collectVarRefsIR f.Body)
             let generic =
-                (PoolReuseTable.currentReturnDonor ()).IsSome ||
-                (PoolReuseTable.donors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b)) ||
-                (PoolReuseTable.returnDonors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b))
+                (Blade.OptimizePlans.PoolReuseTable.currentReturnDonor ()).IsSome ||
+                (Blade.OptimizePlans.PoolReuseTable.donors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b)) ||
+                (Blade.OptimizePlans.PoolReuseTable.returnDonors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b))
             let memberOwner = Blade.Optimize.MemberHoistTable.all () |> List.exists (fun p -> ids.Contains p.HostId || ids.Contains p.SetId || not (Set.intersect ids p.Kernels).IsEmpty)
             require (not generic && not memberOwner && not (ids |> Set.exists owns) &&
                      not (ids |> Set.exists (fun a -> ids |> Set.exists (fun b -> (Blade.Optimize.OrbitPullTable.tryAudit a b).IsSome)))) "another planner owns this body"
             let retained =
                 (roots |> List.exists (function
-                    | Blade.Optimize.RootFunctionBody k when k.Id = f.Id -> false
-                    | Blade.Optimize.RootFunctionBody k -> exprReads pool k.Body || (k.Captures |> List.exists (fun c -> c.Id = pool || typeReads pool c.Type))
-                    | Blade.Optimize.RootBindingValue b -> exprReads pool b.Value
-                    | Blade.Optimize.RootSideOperand (_, _, e) -> exprReads pool e
-                    | Blade.Optimize.RootType (_, ty) -> typeReads pool ty
-                    | Blade.Optimize.RootSourceRef (_, id) -> id = pool
-                    | Blade.Optimize.RootNameRef _ -> true))
+                    | Blade.Optimize.CompactionRoot.RootFunctionBody k when k.Id = f.Id -> false
+                    | Blade.Optimize.CompactionRoot.RootFunctionBody k -> exprReads pool k.Body || (k.Captures |> List.exists (fun c -> c.Id = pool || typeReads pool c.Type))
+                    | Blade.Optimize.CompactionRoot.RootBindingValue b -> exprReads pool b.Value
+                    | Blade.Optimize.CompactionRoot.RootSideOperand (_, _, e) -> exprReads pool e
+                    | Blade.Optimize.CompactionRoot.RootType (_, ty) -> typeReads pool ty
+                    | Blade.Optimize.CompactionRoot.RootSourceRef (_, id) -> id = pool
+                    | Blade.Optimize.CompactionRoot.RootNameRef _ -> true))
             require (not retained) "pool retained by a capture/type/side payload or foreign reference"
             // Statement events cannot be installed in a function subsequently
             // rendered as an expression/kernel value. Only ordinary direct
             // calls are covered, in every final module.
             let rec directCallsOnly expr =
                 match expr with
-                | IRApp (IRVar (fid, _), args, _) when fid = f.Id -> args |> List.forall directCallsOnly
+                | CallOfNamed (fid, _, args, _) when fid = f.Id -> args |> List.forall directCallsOnly
                 | IRVar (fid, _) when fid = f.Id -> false
                 | ExprShape (children, _) -> children |> List.forall directCallsOnly
             let valueUse =
                 (roots |> List.exists (function
-                    | Blade.Optimize.RootFunctionBody k -> not (directCallsOnly k.Body)
-                    | Blade.Optimize.RootBindingValue b -> not (directCallsOnly b.Value)
-                    | Blade.Optimize.RootSideOperand (_, _, e) -> not (directCallsOnly e)
-                    | Blade.Optimize.RootType (_, ty) -> typeReads f.Id ty
-                    | Blade.Optimize.RootSourceRef (_, id) -> id = f.Id
-                    | Blade.Optimize.RootNameRef _ -> true))
+                    | Blade.Optimize.CompactionRoot.RootFunctionBody k -> not (directCallsOnly k.Body)
+                    | Blade.Optimize.CompactionRoot.RootBindingValue b -> not (directCallsOnly b.Value)
+                    | Blade.Optimize.CompactionRoot.RootSideOperand (_, _, e) -> not (directCallsOnly e)
+                    | Blade.Optimize.CompactionRoot.RootType (_, ty) -> typeReads f.Id ty
+                    | Blade.Optimize.CompactionRoot.RootSourceRef (_, id) -> id = f.Id
+                    | Blade.Optimize.CompactionRoot.RootNameRef _ -> true))
             require (not valueUse) "function has an expression/kernel use without a statement lifetime proof"
             let formal (ty: IRType) (info: ApplyInfo) : IRId option =
                 match info.Arrays with
@@ -243,12 +245,12 @@ let private scheduleModule (builder: IRBuilder) (modules: IRModule list) (modul:
             for id, value in observations do
                 let observation =
                     match value with
-                    | IRReduce (IRVar (source, ty), fold, None) when source = pool && sameShape ty producer.OutputType ->
+                    | ReduceOfNamed (source, ty, fold, None) when source = pool && sameShape ty producer.OutputType ->
                         if kernel 2 snapshots fold then
                             folds <- folds + 1
                             true
                         else false
-                    | IRIndex (IRVar (source, ty), [IRLit (IRLitInt index)], _) when source = pool && sameShape ty producer.OutputType ->
+                    | IndexOfNamed (source, ty, [IRLit (IRLitInt index)], _) when source = pool && sameShape ty producer.OutputType ->
                         match plain ty with
                         | Some ix -> match ix.Extent with IRLit (IRLitInt n) -> index >= 0L && index < n | _ -> false
                         | None -> false

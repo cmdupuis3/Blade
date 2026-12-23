@@ -1,0 +1,14 @@
+// TEST: Claim Through Reassigned Lambda Warns
+// WARN: BL4023
+// h is reassigned, so no prover or evaluator reads a body of it: the claim
+// cannot be checked (ledger G448) and is accepted with the warning. Before,
+// the checker read h's FIRST body, a - b, and refused a claim that holds for
+// the one every call reaches.
+let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let h = lambda(a: Float64, b: Float64) -> a - b
+h = lambda(a: Float64, b: Float64) -> a * b
+let K = method_for(A, A) <@> lambda(x: Float64, y: Float64) where comm(x, y) -> h(x, y) |> compute
+let k12 = K(1, 2)
+let k21 = K(2, 1)
+// EXPECT: k12 = 8.0
+// EXPECT: k21 = 8.0

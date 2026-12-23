@@ -98,12 +98,12 @@ let private timeEdgiProgramOnly (outputDir: string) (caseName: string) (edgiSrc:
             File.WriteAllText(srcPath, cppCode)
             let srcAbs = Path.GetFullPath srcPath
             let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
-            let exeAbs = Path.ChangeExtension(srcAbs, exeExt)
+            let exeAbs = Blade.Nullness.changeExtension srcAbs exeExt
             let cpsi = ProcessStartInfo("g++", $"-std=c++17 {(optFlags ())} -fopenmp -o \"{exeAbs}\" \"{srcAbs}\"")
             cpsi.RedirectStandardError <- true
             cpsi.UseShellExecute <- false
-            cpsi.WorkingDirectory <- Path.GetDirectoryName(srcAbs)
-            use cproc = Process.Start(cpsi)
+            cpsi.WorkingDirectory <- (Blade.Nullness.directoryOf srcAbs |> Option.defaultValue "")
+            use cproc = Blade.Nullness.startProcess cpsi
             let cerr = Blade.Runtime.readToEndOffPool cproc.StandardError
             // Guard ExitCode behind WaitForExit's return: reading ExitCode on a
             // still-running (timed-out) process throws "Process must exit ...".
@@ -121,8 +121,8 @@ let private timeEdgiProgramOnly (outputDir: string) (caseName: string) (edgiSrc:
                     rpsi.RedirectStandardOutput <- true
                     rpsi.RedirectStandardError <- true
                     rpsi.UseShellExecute <- false
-                    rpsi.WorkingDirectory <- Path.GetDirectoryName(exeAbs)
-                    use rproc = Process.Start(rpsi)
+                    rpsi.WorkingDirectory <- (Blade.Nullness.directoryOf exeAbs |> Option.defaultValue "")
+                    use rproc = Blade.Nullness.startProcess rpsi
                     let rout = Blade.Runtime.readToEndOffPool rproc.StandardOutput
                     // Kill a runaway run on timeout so rout.Result returns
                     // instead of blocking indefinitely on a process that may
@@ -138,9 +138,9 @@ let private timeEdgiProgramOnly (outputDir: string) (caseName: string) (edgiSrc:
                     if not rExited then Error "run timed out (>180s)"
                     elif rproc.ExitCode <> 0 then Error ($"run exited {rproc.ExitCode}")
                     elif m.Success then
-                        (match System.Double.TryParse(m.Groups.[1].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                        (match System.Double.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
                          | true, v -> Ok v
-                         | _ -> Error ($"could not parse elapsed '{m.Groups.[1].Value}'"))
+                         | _ -> Error ($"could not parse elapsed '{m.Groups[1].Value}'"))
                     else Error "no 'completed in' line in output"
                 // Warmup (discarded), then `runs` timed runs; take the median.
                 match runOnce () with
@@ -159,7 +159,7 @@ let private timeEdgiProgramOnly (outputDir: string) (caseName: string) (edgiSrc:
                     | Some e -> Error e
                     | None ->
                         let sorted = samples |> List.sort
-                        let median = sorted.[sorted.Length / 2]
+                        let median = sorted[sorted.Length / 2]
                         Ok median
     with ex -> Error ($"exception: {ex.Message}")
 
@@ -320,7 +320,7 @@ let runDifferentialTimingTests () : Blade.Tests.TestHarness.BlockResult =
             sb.Append("{\n") |> ignore
             sb.Append($"    let acc0 = {(List.head vars)}\n") |> ignore
             for s in 0 .. stages - 1 do
-                let v = vars.[(s + 1) % r]
+                let v = vars[(s + 1) % r]
                 let c = 2 * s + 1
                 sb.Append(sprintf "    let acc%d = (acc%d * %s + %d) %% %d\n" (s+1) s v c m) |> ignore
             sb.Append($"    acc{stages}\n") |> ignore

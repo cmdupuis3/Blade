@@ -1,0 +1,36 @@
+// TEST: Signed Local Float Divisors Match Their Inline Forms
+type I = Idx<3>
+let x: Array<Float64 like I> = [1.0, 2.0, 4.0]
+let y: Array<Float32 like I> = [1.0, 2.0, 4.0]
+let localDivisor = method_for(x,-x) <@> lambda(a,b) where comm(a,b) -> {
+    let d: Float64 = 2.0
+    (a+b) / d
+} |> compute
+let signedAlias = method_for(y,-y) <@> lambda(a,b) where comm(a,b) -> {
+    let d: Float32 = 2.0
+    let t = -d
+    (a+b) / t
+} |> compute
+let lower = signedAlias(2,0)
+let fixed = signedAlias(1,1)
+let h: Float64 = 2.0
+let captured = method_for(x,-x) <@> lambda(a,b) where comm(a,b) -> {
+    let d = h
+    (a+b) / d
+} |> compute
+let mutableCopy = method_for(x,-x) <@> lambda(a,b) where comm(a,b) -> {
+    let mut d: Float64 = 2.0
+    (a+b) / d
+} |> compute
+let unused = method_for(x,-x) <@> lambda(a,b) where comm(a,b) -> {
+    let z = h*h
+    let d: Float64 = 2.0
+    (a+b) / d
+} |> compute
+// EXPECT: localDivisor = [[-0.5, -1.5], [-1.0], []]
+// EXPECT: signedAlias = [[0.5, 1.5], [1.0], []]
+// EXPECT: lower = -1.5
+// EXPECT: fixed = 0.0
+// EXPECT: captured = [[0.0, -0.5, -1.5], [0.5, 0.0, -1.0], [1.5, 1.0, 0.0]]
+// EXPECT: mutableCopy = [[0.0, -0.5, -1.5], [0.5, 0.0, -1.0], [1.5, 1.0, 0.0]]
+// EXPECT: unused = [[0.0, -0.5, -1.5], [0.5, 0.0, -1.0], [1.5, 1.0, 0.0]]

@@ -1,0 +1,12 @@
+// TEST: A Named Function Folding A Module Map In An Untaken Arm
+// ----------------------------------------------------------------------------
+// Decision 6 wave 3, L22: the named-function twin of 480 (the reference): the same value and print set.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 0, 2, 0, 1]
+let g2 = method_for(r1) <@> lambda(v) -> 10 / v
+function h(w: Array<Int64 like I>) -> Int64 = w(0)
+function f(q: Int64) -> Int64 = if q > 0 then reduce(g2, (+)) else q
+let s0 = f(0)
+// EXPECT: r1 = [1, 0, 2, 0, 1]
+// EXPECT: s0 = 0

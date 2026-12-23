@@ -1,0 +1,19 @@
+// TEST: functions that return a module deferred map whole, read it, fold it and compute it
+// Lead wave 2 for lane w (lane f probes x1 / x3): a function whose returned value is the bare name of a module deferred map
+// named a map main never declares (C++ BL9002: forcing was not declared); it is forced inside the body like any read of it.
+// RULING.md R1 (a): a program that completes under the reference reading completes in every lane.
+type I = Idx<2>
+let backing: Array<Int64 like I> = [1, 2]
+let forcing = method_for(backing) <@> lambda(e) -> 10 / e
+function hc() -> Int64 = forcing(0)
+function hs() -> Int64 = reduce(forcing, (+))
+function hb() -> Array<Int64 like I> = forcing
+function hd() -> Array<Int64 like I> = forcing |> compute
+let a = hc()
+let s = hs()
+let b = hb()
+let c = hd()
+// EXPECT: a = 10
+// EXPECT: s = 15
+// EXPECT: b = [10, 5]
+// EXPECT: c = [10, 5]

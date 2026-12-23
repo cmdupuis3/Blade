@@ -8,7 +8,7 @@ let private fmt (x: float) = x.ToString("G17", CultureInfo.InvariantCulture)
 let private fmtArr (xs: float[]) = "[" + (xs |> Array.map fmt |> String.concat ", ") + "]"
 let private flat2 (a: float[,]) =
     [| for i in 0 .. Array2D.length1 a - 1 do
-         for j in 0 .. Array2D.length2 a - 1 -> a.[i, j] |]
+         for j in 0 .. Array2D.length2 a - 1 -> a[i, j] |]
 
 let dumpAll () =
     // --- svd 4x3 fixture (corpus math/014, sweeps = 10) ---
@@ -22,8 +22,8 @@ let dumpAll () =
     for i in 0 .. 3 do
         for j in 0 .. 2 do
             let mutable acc = 0.0
-            for k in 0 .. 2 do acc <- acc + u.[i, k] * s.[k] * v.[j, k]
-            let d = acc - a.[i, j]
+            for k in 0 .. 2 do acc <- acc + u[i, k] * s[k] * v[j, k]
+            let d = acc - a[i, j]
             resid <- resid + d * d
     printfn "  resid = %s" (fmt resid)
 
@@ -103,7 +103,7 @@ let dumpAll () =
     let mm (a: float[,]) (b: float[,]) =
         Array2D.init 4 4 (fun i j ->
             let mutable acc = 0.0
-            for t in 0 .. 3 do acc <- acc + a.[i, t] * b.[t, j]
+            for t in 0 .. 3 do acc <- acc + a[i, t] * b[t, j]
             acc)
     let koop = mm (mm sMat dm) sInv
     printfn "eig koopman 4x4 fixture A = %s" (fmtArr (flat2 koop))
@@ -145,5 +145,5 @@ let dumpAll () =
     let coreT = { Tensor.Dims = dims33; Tensor.Data = core.Data }
     for mode in 0 .. 2 do
         let m = Tensor.unfold coreT mode
-        let norms = [| for r in 0 .. 2 -> sqrt (Array.sum [| for c in 0 .. Array2D.length2 m - 1 -> m.[r, c] * m.[r, c] |]) |]
+        let norms = [| for r in 0 .. 2 -> sqrt (Array.sum [| for c in 0 .. Array2D.length2 m - 1 -> m[r, c] * m[r, c] |]) |]
         printfn "  core mode-%d slice norms = %s" mode (fmtArr norms)

@@ -1,0 +1,16 @@
+// TEST: A Per-Row Fold Whose Kernel Rebinds The Array Folds The Rows It Was Given
+// ----------------------------------------------------------------------------
+// Decision-6 round, the reviewer's third pass on lane i2 (LEAD.md L10, L20; RULING R1 (a), (e)).
+// T3: `reduce(m2, k, axes = 1)` folds each row; the row map read `m2` by name per row, so the second
+// row came from the rebound array (27). r = [6, 15]; the full fold (axes = 2) agreed already.
+// ----------------------------------------------------------------------------
+type I = Idx<3>
+type J = Idx<2>
+let mut m2: Array<Int64 like J, I> = [[1, 2, 3], [4, 5, 6]]
+function swm(q: Int64) -> Int64 = {
+    m2 = [[9, 9, 9], [9, 9, 9]]
+    q
+}
+let r = reduce(m2, lambda(p: Int64, q: Int64) -> p + q + swm(0), axes = 1)
+// EXPECT: m2 = [[9, 9, 9], [9, 9, 9]]
+// EXPECT: r = [6, 15]

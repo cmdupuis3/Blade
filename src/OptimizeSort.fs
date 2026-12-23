@@ -36,30 +36,19 @@ module Blade.OptimizeSort
 
 open Blade.Types
 open Blade.IR
+open Blade.OptimizeGates
+open Blade.OptimizePlans
 
-type SortFormPlan = {
-    /// The key callable's id (the side-table key).
-    KeyId: IRId
-    /// The operand is a single-slot plain rank-1 range and the identity form
-    /// is admitted.
-    Identity: bool
-    /// The key cache is admitted.
-    KeyCache: bool
-}
-
-/// AsyncLocal like EquiJoinTable; reset once per program in Lowering.
+/// A table of the compilation's `OptimizerPlans` (OptimizePlans.fs).
 module SortFormTable =
-    open System.Threading
-    let private cell = new AsyncLocal<Map<IRId, SortFormPlan>>()
-    let private get () = match box cell.Value with null -> Map.empty | _ -> cell.Value
-    let reset () = cell.Value <- Map.empty
-    let record (p: SortFormPlan) = cell.Value <- Map.add p.KeyId p (get ())
+    let private get () = (plans ()).Sort.SortForm
+    let record (p: SortFormPlan) = updatePlans (fun q -> { q with Sort = { q.Sort with SortForm = Map.add p.KeyId p (get ()) } })
     let tryKey (id: IRId) : SortFormPlan option = Map.tryFind id (get ())
 
 /// BLADE_SORT_FORM=0|off: every sort keeps the general form (a range operand
 /// materialized into a scratch source, the key evaluated per comparison).
 /// Unset = on. Read per call.
-let sortFormEnabled () = Blade.Toolchain.envFlag "BLADE_SORT_FORM" true
+let sortFormEnabled () = Blade.Toolchain.envFlag Blade.Knobs.sortForm true
 
 /// The single-slot plain dense rank-1 range: the only range with a storable
 /// iota (CodeGenExpr.materializeRangeForm's guard, the interpreter's twin).
@@ -96,12 +85,12 @@ let planSortForms (programFuncs: IRCallable list) (modul: IRModule) : unit =
     // The deferred predicate (G98's lesson: the program's classifier plus the
     // same let rules, and unknown binders fail closed).
     let letValues = System.Collections.Generic.Dictionary<IRId, IRExpr>()
-    for b in modul.Bindings do letValues.[b.Id] <- b.Value
+    for b in modul.Bindings do letValues[b.Id] <- b.Value
     for b in modul.Bindings do
         for e in Blade.Optimize.bindingPayload modul b do
-            iterIRExpr (fun n -> match n with IRLet (id, v, _) -> letValues.[id] <- v | _ -> ()) e
+            iterIRExpr (fun n -> match n with IRLet (id, v, _) -> letValues[id] <- v | _ -> ()) e
     for f in modul.Functions do
-        iterIRExpr (fun n -> match n with IRLet (id, v, _) -> letValues.[id] <- v | _ -> ()) f.Body
+        iterIRExpr (fun n -> match n with IRLet (id, v, _) -> letValues[id] <- v | _ -> ()) f.Body
     let known = System.Collections.Generic.HashSet<IRId>(letValues.Keys)
     for f in modul.Functions do
         known.Add f.Id |> ignore
@@ -222,29 +211,14 @@ let planSortForms (programFuncs: IRCallable list) (modul: IRModule) : unit =
 // ===========================================================================
 
 /// BLADE_SORT_TERMINAL=0|off keeps the sorted output stored. Unset = on.
-let sortTerminalEnabled () = Blade.Toolchain.envFlag "BLADE_SORT_TERMINAL" true
-
-type SortTerminalPlan = {
-    SortId: IRId
-    FoldId: IRId
-    FoldName: string
-    Kernel: IRExpr
-    Seed: IRExpr option
-    Evidence: string list
-    /// The sort site's handshake: the accumulator's C++ name, published only
-    /// when the terminal form was emitted (reset at every sort emission).
-    Fed: string option ref
-}
+let sortTerminalEnabled () = Blade.Toolchain.envFlag Blade.Knobs.sortTerminal true
 
 module SortTerminalTable =
-    open System.Threading
-    type private State = { BySort: Map<IRId, SortTerminalPlan>; ByFold: Map<IRId, SortTerminalPlan> }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> { BySort = Map.empty; ByFold = Map.empty } | _ -> cell.Value
-    let reset () = cell.Value <- { BySort = Map.empty; ByFold = Map.empty }
+    let private get () = (plans ()).Sort.SortTerminal
+    let private put (s: SortTerminalTableState) = updatePlans (fun p -> { p with Sort = { p.Sort with SortTerminal = s } })
     let record (p: SortTerminalPlan) =
         let s = get ()
-        cell.Value <- { BySort = Map.add p.SortId p s.BySort; ByFold = Map.add p.FoldId p s.ByFold }
+        put { BySort = Map.add p.SortId p s.BySort; ByFold = Map.add p.FoldId p s.ByFold }
     let trySort (id: IRId) : SortTerminalPlan option = Map.tryFind id (get ()).BySort
     let tryFold (id: IRId) : SortTerminalPlan option = Map.tryFind id (get ()).ByFold
 
@@ -254,14 +228,22 @@ let recordSortTerminal (subject: string) (outcome: Blade.Effects.DecisionOutcome
           Span = declSpanOf subject; Subject = subject
           Outcome = outcome; Evidence = evidence }
 
+// ---- the sort terminal's admission, a named check (cleanup K9) ---------------
+
+/// The fold `fName` keeps the serial chain in this build (exact integer, repro, or unlicensed).
+let private soSerialChain (serial: bool) (fName: string) : Result<unit, string> =
+    if not serial then
+        Error $"the fold `{fName}` is LICENSED in this build (its stored form may take a reassociated tree, which the sorted chain does not reproduce); BLADE_FP_REPRO=1 or an unlicensed kernel keeps the serial chain"
+    else Ok ()
+
 let planSortTerminal (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (singleModule: bool) (modul: IRModule) : unit =
     let sorts = modul.Bindings |> List.filter (fun b -> match b.Value with IRSort _ -> true | _ -> false)
     if sorts.IsEmpty then () else
     let funcs = (programFuncs @ modul.Functions) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let resolve (k: IRExpr) = match k with IRVar (fid, _) -> Map.tryFind fid funcs | _ -> None
     let writes = Blade.Optimize.scheduleMayWriteIn programFuncs modul
-    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id)
-    let deferred = Blade.Optimize.programDeferredId modul allCallables Seq.empty
+    let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
+    let deferred = Blade.OptimizeAnalysis.programDeferredId modul allCallables Seq.empty
     let arr = List.toArray modul.Bindings
     let indexOf (id: IRId) = arr |> Array.tryFindIndex (fun b -> b.Id = id)
     let printSelection =
@@ -276,12 +258,12 @@ let planSortTerminal (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
         let vetoed =
             c.IsRepro
             || (match c.Body with
-                | IRApp (IRVar (fid, _), _, _) -> (match Map.tryFind fid funcs with Some g -> g.IsRepro | None -> false)
+                | CallOfNamed (fid, _, _, _) -> (match Map.tryFind fid funcs with Some g -> g.IsRepro | None -> false)
                 | _ -> false)
-        not vetoed && (c.IsCommutative || not c.CommGroups.IsEmpty || (builtinOp c).IsSome)
+        not vetoed && (foldClauseLicensed c || (builtinOp c).IsSome)
     let isFloat (t: IRType) = match stripUnits t with IRTScalar (ETFloat64 | ETFloat32) -> true | _ -> false
     let contractOff () =
-        System.String.Equals(System.Environment.GetEnvironmentVariable "BLADE_FP_CONTRACT", "off", System.StringComparison.OrdinalIgnoreCase)
+        Blade.Knobs.fpContractOff ()
     for sb in sorts do
         match sb.Value with
         | IRSort (operand, _) ->
@@ -299,7 +281,7 @@ let planSortTerminal (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                          (match at.IndexTypes.Head.Extent with IRLit (IRLitInt n) -> Some n | _ -> None)
                      | _ -> None)
                 | _ -> None
-            let found = Blade.Optimize.referenceCensus allCallables modul sb.Id sb.Name
+            let found = Blade.OptimizeStorage.referenceCensus allCallables modul sb.Id sb.Name
             let decision : Result<IRBinding * IRCallable * IRExpr option * string list, string> =
                 match literalExtent with
                 | None -> Error "the operand's extent is not a literal (a plain range with literal bounds or a stored rank-1 array of literal extent; a dynamic bound is evaluated again by the output's extents table)"
@@ -316,7 +298,7 @@ let planSortTerminal (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                     let fold =
                         arr |> Array.tryFind (fun b ->
                             who = $"`{b.Name}`"
-                            && (match b.Value with IRReduce (IRVar (v, _), _, _) -> v = sb.Id | _ -> false))
+                            && (match b.Value with ReduceOfNamed (v, _, _, _) -> v = sb.Id | _ -> false))
                     (match fold with
                      | None -> Error $"`{sb.Name}`'s one reader ({who}) is not a top-level binding whose whole value is `reduce({sb.Name}, k[, seed])`"
                      | Some fb ->
@@ -345,11 +327,11 @@ let planSortTerminal (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                                  match IRTotality.auditCallable resolve (fun _ -> None) deferred kc [] with
                                  | Error why -> Error $"the fold kernel of `{fb.Name}` is not proved total ({why})"
                                  | Ok () ->
-                                 if not (exactInt || Blade.Toolchain.fpReproEnabled () || not (licensed kc)) then
-                                     Error $"the fold `{fb.Name}` is LICENSED in this build (its stored form may take a reassociated tree, which the sorted chain does not reproduce); BLADE_FP_REPRO=1 or an unlicensed kernel keeps the serial chain"
-                                 elif anyFloat && not (contractOff ()) then
-                                     Error "the fold kernel holds floating arithmetic and BLADE_FP_CONTRACT is not off (g++ may contract it differently in the merge's context than in the stored fold's)"
-                                 else
+                                 match admission {
+                                           do! soSerialChain (exactInt || Blade.Toolchain.fpReproEnabled () || not (licensed kc)) fb.Name
+                                           do! require (not (anyFloat && not (contractOff ()))) "the fold kernel holds floating arithmetic and BLADE_FP_CONTRACT is not off (g++ may contract it differently in the merge's context than in the stored fold's)" } with
+                                 | Error why -> Error why
+                                 | Ok () ->
                                  let seedOk =
                                      match seed with
                                      | None when n >= 1L -> Ok "unseeded: the first sorted cell initializes the chain (n >= 1, a literal extent: no BL8003 moves)"
@@ -359,7 +341,7 @@ let planSortTerminal (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                                  match seedOk with
                                  | Error why -> Error why
                                  | Ok seedLine ->
-                                 let between = arr.[si + 1 .. fi - 1]
+                                 let between = arr[si + 1 .. fi - 1]
                                  match between |> Array.tryFind (fun b ->
                                          let ps = Blade.Optimize.bindingPayload modul b
                                          (ps @ (ps |> List.collect Blade.Optimize.embeddedExtentExprs) @ Blade.Optimize.irTypeExtentExprs b.Type) |> List.exists writes) with

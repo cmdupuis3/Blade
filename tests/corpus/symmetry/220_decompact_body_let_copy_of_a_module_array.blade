@@ -1,0 +1,63 @@
+// TEST: Decompact Body Let Copy Of A Module Array
+// ============================================================================
+// K round (lane k10b, the lead's ruling on its decompact locator): the mat-vec
+// of a decompacted pool reads its vector in place when the vector is a BODY LET
+// naming an array from outside the function -- `let w = weights`, and
+// `let w = weights |> compute`, which is the same binding (formalism 10.2: over
+// a stored array `|> compute` is the array's copy). An assignable body let of a
+// dense array is a deep copy made at its own site in every lane, so it is
+// stored there whatever its source is: a stored module array, or a deferred
+// module map (forced, then copied). A body let naming a ROW VIEW of a
+// parameter is not such a copy's proof and is declined: the buffer stays.
+// Every value is the hand value and the dense decompaction's.
+// ============================================================================
+type I = Idx<5>
+let x = Float64(range<I>)
+// P(i, j) = i + j (SymIdx<2, 5>)
+let P = method_for(x, x) <@> lambda(a, b) where comm(a, b) -> a + b |> compute
+let M = method_for(x, x) <@> lambda(a, b) -> a * 10.0 + b |> compute
+let mut weights: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let xs: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let doubled = method_for(xs) <@> lambda(a) -> a * 2.0
+
+// the plain spelling: a copy-on-bind of a stored module array
+function plain_copy(Q: Array<Float64 like SymIdx<2, I>>) -> Float64 = {
+    let w = weights
+    let y = method_for(decompact(Q, 0)) <@> lambda(r) -> prodsum(r, w) |> compute
+    reduce(y, (+), 0.0)
+}
+// the compute spelling: the same binding
+function compute_copy(Q: Array<Float64 like SymIdx<2, I>>) -> Float64 = {
+    let w = weights |> compute
+    let y = method_for(decompact(Q, 0)) <@> lambda(r) -> prodsum(r, w) |> compute
+    reduce(y, (+), 0.0)
+}
+// the source a deferred module map: forced, then copied at the let
+function deferred_source(Q: Array<Float64 like SymIdx<2, I>>) -> Float64 = {
+    let w = doubled
+    let y = method_for(decompact(Q, 0)) <@> lambda(r) -> prodsum(r, w) |> compute
+    reduce(y, (+), 0.0)
+}
+// a body let naming a row view of a parameter: declined
+function row_view(Q: Array<Float64 like SymIdx<2, I>>, A: Array<Float64 like I, I>) -> Float64 = {
+    let row = A(1)
+    let w = row
+    let y = method_for(decompact(Q, 0)) <@> lambda(r) -> prodsum(r, w) |> compute
+    reduce(y, (+), 0.0)
+}
+
+// sum_j w(j) (10 + 5 j): w = [1 .. 5] gives 150 + 5 * 40
+let r1 = plain_copy(P)
+// EXPECT: r1 = 350.0
+weights(0) = 10.0
+// the copy is made at each call: w = [10, 2, 3, 4, 5] gives 240 + 5 * 40
+let r2 = compute_copy(P)
+// EXPECT: r2 = 440.0
+let r3 = plain_copy(P)
+// EXPECT: r3 = 440.0
+// w = 2 xs gives 300 + 5 * 80
+let r4 = deferred_source(P)
+// EXPECT: r4 = 700.0
+// w = [10 .. 14] gives 600 + 5 * 130
+let r5 = row_view(P, M)
+// EXPECT: r5 = 1250.0

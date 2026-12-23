@@ -1,17 +1,21 @@
-// TEST: PPL converts Float32 coefficients and keeps support guards Float64
+// TEST: Float32 log-density arguments compute at Float32 with Float32 support guards; a Float64 tower's coefficients are converted by the program
+// D4 (formalism 2.4): a former works at its operands' width. Before D4 the Float32 rate and point were converted to
+// Float64 and so were the Float32 coefficients of the Float64 tower; now the log-density is a Float32 one (its
+// off-support -inf a Float32 infinity) and the coefficients of a Float64 tower are written as Float64 casts --
+// a Float32 coefficient there is BL3020 (ppl/160 is the reverse).
 import ppl as ppl
 let rate: Float32 = 1.0
 let x: Float32 = 2.0
 let log_density = ppl.logpdf(exponential(rate), x)
 let outside = ppl.logpdf(exponential(rate), Float32(-1.0))
-let outside_is_negative_infinity = outside < -1e100
+let outside_is_negative_infinity = outside < -1e30
 type Sample = Idx<3>
 let data: Array<Float64 like Idx<1>, Sample> = [[0.0, 1.0, 2.0]]
 let prior = ppl.dist(data, 3)
 let intercept: Float32 = 1.0
 let slope: Float32 = 0.5
-let evidence = ppl.dist_expect(prior, intercept, slope)
-let posterior = ppl.dist_reweight(prior, intercept, slope)
+let evidence = ppl.dist_expect(prior, Float64(intercept), Float64(slope))
+let posterior = ppl.dist_reweight(prior, Float64(intercept), Float64(slope))
 let posterior_mean = ppl.cumulant(posterior, 1)
 // EXPECT: log_density = -2.0
 // EXPECT: outside_is_negative_infinity = true

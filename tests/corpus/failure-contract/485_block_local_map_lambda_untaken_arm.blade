@@ -1,0 +1,13 @@
+// TEST: A Lambda Reading A Block-Local Map In An Untaken Arm
+// ----------------------------------------------------------------------------
+// Decision 6 wave 3, L23 (a map local to a top-level block is covered by the rule): the lambda's fold over // the block-local gb in an untaken arm evaluates nothing, as the block-local named function's does. Agree // today: LLVM, interpreter; the C++ lane forwards the block-local map as a parameter (group iii).
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 0, 2, 0, 1]
+let s = {
+    let gb = method_for(r1) <@> lambda(v) -> 10 / v
+    let fl = lambda(q: Int64) -> if q > 0 then reduce(gb, (+)) else q
+    fl(0)
+}
+// EXPECT: r1 = [1, 0, 2, 0, 1]
+// EXPECT: s = 0

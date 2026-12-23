@@ -1,0 +1,24 @@
+// TEST: Licensed omp fold whose kernel may fail keeps the serial chain (Path B, stored operand)
+// ----------------------------------------------------------------------------
+// Decision 6 (2026-12-08), lead ruling L3, survey S4's G51 (b); RULING R3: a
+// lane may never report a failure no admissible evaluation reaches. The fold
+// kernel is comm-declared and omp, so it is reorder-licensed, and it MAY
+// FAIL (a float -> int cast, BL8014). The serial chain's running sums stay in
+// Int64 range (9e18, then -5e17, ...), so the reference completes. The
+// default C++ build used to chunk this fold across a team (Path B) with K
+// lanes per chunk: lane 1 starts AT -9.5e18 and its first combine casts
+// -9.5e18 + 0 -- an operand pair the serial chain never forms -- and the
+// program aborted BL8014 at every thread count, while the interpreter and the
+// LLVM lane completed. A licence reorders VALUES, not failures: a
+// reassociated form now needs the fold kernel and seed proved unable to fail
+// (IRTotality.foldReassocAudit), otherwise the serial chain. lade plan:
+// [fold-form] s: declined -- serial (the fold kernel may fail (...)), and
+// the omp census line names the same reason.
+// ----------------------------------------------------------------------------
+type I = Idx<4000>
+let big: Float64 = 9.0e18
+let neg: Float64 = -9.5e18
+let nil: Float64 = 0.0
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> (if i == 0 then big else (if i == 1 then neg else nil)) |> compute
+let s = reduce(x, lambda(p: Float64, q: Float64) where comm(p, q), omp -> Float64(Int64(floor(p + q))), 0.0)
+// EXPECT: s = -5e+17

@@ -9,6 +9,7 @@
 // ============================================================================
 Unit m
 function addz(a: T^0) = a + zero
+function addzt(a: T) = a + zero
 function zadd(a: T^0) = zero + a
 function addza(a: T^1) = a + zero
 function zadda(a: T^1) = zero + a
@@ -55,9 +56,9 @@ let cc = Complex128(complex(0.5, -1.0)) + zero
 let xs = [9007199254740993, 1]
 let ys = xs + zero
 // EXPECT: ys = [9007199254740993, 1]
-// A `T^0` generic called with an ARRAY (the arity lift): the zero bound to `T`
-// broadcasts as the element's zero.
-let lz = addz(Float64([0.5, 1.5]))
+// A bare `T` generic called with an ARRAY (taken whole; `T^0` declares a scalar,
+// note 5): the zero bound to `T` broadcasts as the element's zero.
+let lz = addzt(Float64([0.5, 1.5]))
 // EXPECT: lz = [0.5, 1.5]
-let lzi = addz([9007199254740993, 2])
+let lzi = addzt([9007199254740993, 2])
 // EXPECT: lzi = [9007199254740993, 2]

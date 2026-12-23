@@ -1,0 +1,7 @@
+// TEST: a function taking an array passed where the slot writes (T^0) -> T^0 (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: where the parameter's type writes `T^0` inside it
+// Design-finding note 5: the function-typed slot's parameter is a scalar.
+function ap(f: (T^0) -> T^0, x: Float64) = f(x)
+function g(v: Float64^1) -> Float64 = reduce(v, (+))
+let r = ap(g, 1.0)

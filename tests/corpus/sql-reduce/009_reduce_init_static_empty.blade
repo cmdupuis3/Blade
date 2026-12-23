@@ -1,6 +1,8 @@
-// TEST: Reduce Init Static Empty
-// A statically-empty array is LEGAL with an init: the empty fold is init.
-// (Without init this is a compile-time rejection — sql-regressions pins that.)
+// TEST: Reduce Init Static Empty (rejects)
+// Migrated by design-finding note 4 (ruled 2026-12-19): a statically-empty
+// array was LEGAL with an init (the empty fold is init). A dimension with no
+// content written in the source is now refused, seeded fold or not (BL3039);
+// an array empty at RUN TIME still folds to its init (sql-reduce/064).
 let empty : Array<Float64 like Idx<0>> = []
 let r = reduce(empty, (+), 42.0)
-// EXPECT: r = 42.0
+// ERROR: BL3039

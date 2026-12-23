@@ -1,0 +1,41 @@
+// The binomial tree of tree_cells.blade over its own triangular domain: step t needs only
+// the nodes r >= t below the one asked for.
+
+let static steps = 3000
+let static nodes = steps + 1
+
+type Node = Idx<nodes>                      // r = 0 is the highest price
+static struct Tree { t: Nat<Node>, r: Nat<Node> } where r >= t
+
+let spot: Float64 = 100.0
+let strike: Float64 = 100.0
+let rate: Float64 = 0.05
+let sigma: Float64 = 0.2
+let dt: Float64 = 1.0 / Float64(steps)
+let lu: Float64 = sigma * sqrt(dt)          // log of the up factor
+let up: Float64 = exp(lu)
+let pu: Float64 = (exp(rate * dt) - 1.0 / up) / (up - 1.0 / up)
+let pd: Float64 = 1.0 - pu
+let disc: Float64 = exp(0.0 - rate * dt)
+
+// the price of node (time, r) is base(r) * grow(time)
+let base: Array<Float64 like Node> = spot * exp(lu * (Float64(steps) - 2.0 * Float64(0..nodes)))
+let grow: Array<Float64 like Node> = exp(lu * Float64(0..nodes))
+
+function price() -> Float64 = {
+    let rec tree: Array<Float64 like Tree> =
+        match tree with
+        | zero -> zero
+        | h :: (t, r) -> h :: {
+            let s = base(r) * grow(t)
+            let ex = strike - s
+            if t == 0 then (if ex > 0.0 then ex else 0.0)
+            else {
+                let cont = disc * (pu * h((t - 1, r - 1)) + pd * h((t - 1, r)))
+                if ex > cont then ex else cont
+            }
+        }
+    tree((steps, steps))
+}
+
+let v = price()

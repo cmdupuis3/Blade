@@ -1,0 +1,20 @@
+// TEST: Function Body Of An Aliased Function Untaken Arm Read
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: S2 thread 2, G278 (5), a function used as a VALUE
+// (S2's c13); lead ruling L11; RULING R3 and R1 (a).
+// `k` is named by a module binding (`let kk = k`) and called through it. The
+// body rewrite declined every function used other than as a direct call head
+// (a reason that holds for a KERNEL use only), so the compiled lanes forced
+// `forcing` at the statement and failed BL8013; the interpreter takes the
+// `else` arm (t = -3). A module alias of a function is a renaming
+// (inlineModuleFunctionAliases): its body still runs only under a call, and
+// the placement puts the read in the arm.
+// ----------------------------------------------------------------------------
+type I = Idx<1>
+let mut backing: Array<Int64 like I> = [0]
+let forcing = method_for(backing) <@> lambda(e) -> 1 / e
+function k(v: Int64) -> Int64 = if v > 0 then forcing(0) else v
+let kk = k
+let t = kk(-3)
+// EXPECT: backing = [0]
+// EXPECT: t = -3

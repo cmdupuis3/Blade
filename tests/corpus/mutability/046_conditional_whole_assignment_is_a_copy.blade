@@ -1,0 +1,48 @@
+// TEST: A Conditional Whole Assignment Is A Copy
+// Each arm assigns the whole name, so the assigned array is the name's own
+// storage (formalism 2.7, ledger G364); a copy made inside an arm once left an
+// arm no C++ conditional could hold (BL9002).
+type I = Idx<3>
+type A = Array<Float64 like I>
+struct S { v: A, k: Float64 }
+let mut arr: A = [1.0, 2.0, 3.0]
+let mut brr: A = [4.0, 5.0, 6.0]
+function whole() = arr
+function mk(x: A) -> S = S { v = x, k = 1.0 }
+function arms(c: Bool) -> Float64 = {
+    let mut w: A = [0.0, 0.0, 0.0]
+    if c then { w = brr } else { w = arr }
+    w(0) = 9.0
+    w(0) + w(1)
+}
+function nested(k: Int64) -> Float64 = {
+    let mut w: A = [0.0, 0.0, 0.0]
+    if k == 0 then w = brr else if k == 1 then w = whole() else w = arr
+    w(0) = 7.0
+    w(0) + w(2)
+}
+function cases(k: Int64) -> Float64 = {
+    let mut w: A = [0.0, 0.0, 0.0]
+    match k with
+    | 0 -> { w = brr }
+    | _ -> { w = arr }
+    w(0) = 5.0
+    w(0) + w(1)
+}
+function carried(c: Bool) -> Float64 = {
+    let mut s = S { v = brr, k = 0.0 }
+    if c then { s = mk(arr) } else { s = mk(brr) }
+    s.v(0) = 50.0
+    s.v(0) + s.k
+}
+let in_kernel = method_for(arr) <@> lambda(x) -> {
+    let mut w: A = [0.0, 0.0, 0.0]
+    if x > 1.5 then { w = brr } else { w = arr }
+    w(0) = 100.0
+    w(0) + w(1)
+} |> compute
+let r = (arms(true), arms(false), nested(0), nested(1), nested(2), cases(0), cases(1), carried(true))
+// EXPECT: in_kernel = [102.0, 105.0, 105.0]
+// EXPECT: r = (14.0, 11.0, 13.0, 10.0, 10.0, 10.0, 7.0, 51.0)
+// EXPECT: arr = [1.0, 2.0, 3.0]
+// EXPECT: brr = [4.0, 5.0, 6.0]

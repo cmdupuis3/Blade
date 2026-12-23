@@ -27,4 +27,4 @@ let dense = method_for(range<Idx<3>>, range<Idx<3>>) <@> lambda(i, j) where comm
 // at all, so it doubles as the negative control: BL4017 keys on an inert CLAUSE,
 // not on `range<...>` operands.
 let compact = method_for(range<SymIdx<2, 3>>) <@> lambda(i, j) -> A(i) * A(j) |> compute
-// EXPECT: compact = [[1.0, 2.0, 3.0], [2.0, 4.0], [3.0]]
+// EXPECT: compact = [[1.0, 2.0, 3.0], [4.0, 6.0], [9.0]]

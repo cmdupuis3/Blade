@@ -1,0 +1,14 @@
+// TEST: Relative Action Operands Stay Two Arrays
+// The relation groups two POSITIONS for storage; it never says the operands
+// hold the same cells. `gram(Q, -Q)` is not the same-array gram and a call's
+// sharing partition keeps `Q` and `-Q` in two classes: both dense, with the
+// second operand's sign in every cell.
+type I = Idx<3>
+type J = Idx<2>
+let Q: Array<Float64 like I, J> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+function f(x: T^2, y: T^2) where comm(x, y) =
+    method_for(x, y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let G = gram(Q, -Q)
+let P = f(Q, -Q)
+// EXPECT: G = [[-5.0, -11.0, -17.0], [-11.0, -25.0, -39.0], [-17.0, -39.0, -61.0]]
+// EXPECT: P = [[-5.0, -11.0, -17.0], [-11.0, -25.0, -39.0], [-17.0, -39.0, -61.0]]

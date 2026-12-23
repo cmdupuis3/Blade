@@ -1,0 +1,45 @@
+// TEST: What A Match Inspects Is Evaluated Exactly Once
+// Its C++ text stood in every test and binder of the arm chain, and in none for
+// `| _ ->`: `tick` ran three times below, or not at all.
+let mut n: Int64 = 0
+function tick() -> Int64 = {
+    n = n + 1
+    n
+}
+let v1 = match tick() with
+    | 5 -> 1.0
+    | 6 -> 2.0
+    | 7 -> 3.0
+    | _ -> 4.0
+let n1 = n
+let v2 = match tick() with
+    | _ -> 1.0
+let n2 = n
+let v3 = match tick() with
+    | k if k > 5 -> 1.0
+    | k if k > 4 -> 2.0
+    | k -> Float64(k)
+let n3 = n
+function f() -> Float64 =
+    match (tick(), Float64(0.5)) with
+    | (9, y) -> y
+    | (k, y) -> Float64(k) + y
+let v4 = f()
+let n4 = n
+// a guard that writes the inspected name does not change what is matched
+let v5 = match n with
+    | 9 -> 0.0
+    | k if tick() > 100 -> 1.0
+    | 5 -> 2.0
+    | _ -> 3.0
+let n5 = n
+// EXPECT: v1 = 4.0
+// EXPECT: n1 = 1
+// EXPECT: v2 = 1.0
+// EXPECT: n2 = 2
+// EXPECT: v3 = 3.0
+// EXPECT: n3 = 3
+// EXPECT: v4 = 4.5
+// EXPECT: n4 = 4
+// EXPECT: v5 = 3.0
+// EXPECT: n5 = 5

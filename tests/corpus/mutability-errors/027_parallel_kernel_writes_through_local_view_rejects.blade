@@ -1,5 +1,5 @@
 // TEST: parallel kernel writes through a local view of a captured array (rejects)
-// ERROR: BL4005 @ 10:1
+// ERROR: BL4005 @ 12:5
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G41, Codex review W2F-4 finding 18: `t` is a local name, but its storage
 // is the captured G's row, so every cell of the `where omp` map stores into G

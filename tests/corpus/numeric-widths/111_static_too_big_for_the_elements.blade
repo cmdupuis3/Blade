@@ -1,0 +1,5 @@
+// TEST: An integer static too big for an Int32 array's elements is refused in the kernel (rejects)
+// ERROR: BL3020
+let static big = 3000000000
+let ys: Array<Int32 like Idx<9>> = Int32(0..9)
+let r = method_for(ys) <@> lambda(k) -> k - big |> compute

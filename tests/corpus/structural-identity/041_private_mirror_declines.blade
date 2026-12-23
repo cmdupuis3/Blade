@@ -1,0 +1,19 @@
+// TEST: Private Mirror Law Declines Evaluate Every Pair
+// What keeps the dense elaboration in the compiled lanes too because the LAW
+// is not there, each with its reason on `blade plan`:
+//  * a law that is not exact (T) -- a float sum of two mirror folds;
+//  * a kernel outside the closed language (C) -- a claimed `comm` licenses
+//    the canonical evaluation of a packed result, and the declared dense
+//    layout declined it;
+//  * an uncomputed application (D) -- a deferred dense map has no storage and
+//    borrows its operands (no candidate at all).
+type I = Idx<3>
+type J = Idx<128>
+let Q: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let T: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, a) + prodsum(b, b) |> compute
+let C: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a, b) where comm(a, b) -> sqrt(prodsum(a, b)) |> compute
+let D: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b)
+let d12 = D(1, 2)
+// EXPECT: T = [[640.0, 1152.0, 1920.0], [1152.0, 1664.0, 2432.0], [1920.0, 2432.0, 3200.0]]
+// EXPECT: C = [[17.8885438199983, 22.6274169979695, 26.5329983228432], [22.6274169979695, 28.8444102037119, 33.9411254969543], [26.5329983228432, 33.9411254969543, 40.0]]
+// EXPECT: d12 = 1152.0

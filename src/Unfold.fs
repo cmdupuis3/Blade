@@ -54,6 +54,9 @@ let private unfoldFuel = 10_000
 /// `None` rebuilds the node with transformed children. Exhaustive over
 /// Expr so FS0025 audits future AST growth.
 let rec mapExprPre (f: Expr -> Expr option) (e: Expr) : Expr =
+    // TAILCALLS-OFF: grows with the depth of the AST, including a left-associative chain the parser built
+    // by a loop (`a |> f |> f ...`: no parser recursion bounded it); guarded by StackGuard.
+    StackGuard.check "type checking" e.Span
     match f e with
     | Some r -> r
     | None ->
@@ -272,7 +275,7 @@ let rec private substScoped (fresh: (string -> string) option) (m: Map<string, E
     let renameRecName (ren: Map<string, string>) (v: Expr) =
         match v.Kind with
         | ExprKind.ExprRecArray def when Map.containsKey def.Name ren ->
-            inheritSpan v (ExprRecArray { def with Name = ren.[def.Name] })
+            inheritSpan v (ExprRecArray { def with Name = ren[def.Name] })
         | _ -> v
     let rec stmtExprs (s: Stmt) : Expr list =
         match s with
@@ -339,12 +342,13 @@ let rec private substScoped (fresh: (string -> string) option) (m: Map<string, E
                 def.SeedArm |> Option.map (fun (v, sd) ->
                     let (ms, ren) = enter m (Set.singleton v) [sd]
                     (Map.tryFind v ren |> Option.defaultValue v, recur ms sd))
-            let (mi, ren) = enter m (set [def.PrefixVar; def.StepVar]) (def.SliceExpr :: Option.toList def.Guard)
+            let (mi, ren) = enter m (set (def.PrefixVar :: def.StepVar :: def.StepRest)) (def.SliceExpr :: Option.toList def.Guard)
             let r n = Map.tryFind n ren |> Option.defaultValue n
             Some (inheritSpan x (ExprRecArray { def with
                                                   SeedArm = seed'
                                                   PrefixVar = r def.PrefixVar
                                                   StepVar = r def.StepVar
+                                                  StepRest = List.map r def.StepRest
                                                   SliceExpr = recur mi def.SliceExpr
                                                   Guard = def.Guard |> Option.map (recur mi) }))
         | _ -> None) e
@@ -435,6 +439,7 @@ let rec private isStagedValue (v: UValue) : bool =
 
 /// A lambda-valued `let static` declares a function -- same exemption as
 /// StaticEval's fold assertion (its helper is private there).
+[<TailCall>]
 let rec private isLambdaValued (e: Expr) : bool =
     match e.Kind with
     | ExprKind.ExprLambda _ -> true
@@ -466,13 +471,13 @@ let rec private ueval (ctx: UCtx) (staged: Map<string, UValue>)
     | Error _ ->
         let recur = ueval ctx staged inInline (fuel - 1)
         match expr.Kind with
-        | ExprKind.ExprVar n when Map.containsKey n staged -> staged.[n]
+        | ExprKind.ExprVar n when Map.containsKey n staged -> staged[n]
         | ExprKind.ExprTuple es -> UTuple (es |> List.map recur)
         | ExprKind.ExprTupleIndex (head, idxE) ->
             (match recur head with
              | UTuple vs ->
                  (match evalExpr ctx.Env maxSteps idxE with
-                  | Ok (SVInt i) when int i >= 0 && int i < vs.Length -> vs.[int i]
+                  | Ok (SVInt i) when int i >= 0 && int i < vs.Length -> vs[int i]
                   | Ok (SVInt i) ->
                       raise (UnfoldError $"static unfolding: staged tuple index {i} out of bounds (0..{vs.Length - 1})")
                   | _ ->
@@ -481,7 +486,7 @@ let rec private ueval (ctx: UCtx) (staged: Map<string, UValue>)
         | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar fname }, args) when Map.containsKey fname ctx.Env.Functions ->
             // A static function whose ground evaluation failed: at least one
             // argument (or an intermediate) is staged -- inline the body.
-            let fd = ctx.Env.Functions.[fname]
+            let fd = ctx.Env.Functions[fname]
             if args.Length <> fd.Params.Length then
                 raise (UnfoldError $"static unfolding: '{fname}' expects {fd.Params.Length} argument(s), got {args.Length}")
             let argVals = args |> List.map recur
@@ -676,3 +681,72 @@ let expand (program: Program) : Result<Program, Blade.Diagnostics.Diagnostic lis
     expandStr program
     |> Result.mapError (fun msg ->
         [ Blade.Diagnostics.mkError "BL4002" (Blade.Diagnostics.Codes.phaseOfCode "BL4002") (Blade.Ast.synthSpan ()) msg ])
+
+/// Every expression a declaration evaluates: a binding's value, a function's
+/// (or method's) body and parameter defaults, a type's constraints.
+let private scopesOf (d: Decl) : Expr list =
+    let fnScopes (f: FunctionDecl) = f.Body :: (f.Params |> List.choose (_.Default))
+    match d with
+    | DeclLet b | DeclStatic b -> [ b.Value ]
+    | DeclFunction f -> fnScopes f
+    | DeclImpl impl -> impl.Methods |> List.collect fnScopes
+    | DeclType (TyDeclStruct (_, _, _, cs, _)) | DeclType (TyDeclMutualGroup (_, cs)) -> cs
+    | DeclType _ | DeclInterface _ | DeclUnit _ | DeclImport _ -> []
+
+/// THE `__` NAMES THE AUTHOR WROTE (G409): every such variable the program
+/// USES, in any module, read off the program AS PARSED -- before a pass that
+/// mints names of its own has run. `__` is the prefix of every name the
+/// compiler mints, but the author may write it too, so provenance is recorded
+/// here, once, and asked of IRBuilder.IsCompilerName. A variable's use is
+/// what is collected: a binding nothing names is subscripted, written and
+/// called nowhere. The parser mints one variable itself, the parameter of an
+/// operand section (`(+ s)`); its uses carry the whole section's span, where
+/// a written name's span is the name's own characters.
+let reservedNamesWritten (program: Program) : System.Collections.Generic.HashSet<string> =
+    let acc = System.Collections.Generic.HashSet<string>()
+    let isSectionParameter (n: string) (sp: Span) =
+        n = Blade.Ast.sectionParameterName
+        && not (sp.StartLine = sp.EndLine && sp.EndCol - sp.StartCol = n.Length)
+    let rec scan (e: Expr) =
+        mapExprPre (fun x ->
+            (match x.Kind with
+             | ExprKind.ExprVar n when n.StartsWith "__" && not (isSectionParameter n x.Span) -> acc.Add n |> ignore
+             // (mapExprPre does not descend into parameter defaults)
+             | ExprKind.ExprLambda (ps, _, _) -> ps |> List.choose (_.Default) |> List.iter scan
+             | _ -> ())
+            None) e |> ignore
+    for m in program.Modules do
+        for d in m.Decls do scopesOf d.Value |> List.iter scan
+    acc
+
+/// EVERY NAME A PROGRAM ASSIGNS (`x = ..`, `A(i) = ..`, `p.f = ..`, in any
+/// module, declaration, block or lambda): the one test of "this binding is
+/// never reassigned" that every body table a prover reads (the type checker's
+/// FuncWitnessBodies / FuncPackBodies, Lowering's FoldBodies) applies before
+/// it holds a binding's body (ledger G448). By name, so a superset: a name
+/// assigned anywhere has no body for any prover or evaluator.
+let assignedNamesOf (decls: Located<Decl> list) : System.Collections.Generic.HashSet<string> =
+    let acc = System.Collections.Generic.HashSet<string>()
+    let rootName (e: Expr) =
+        let rec go (e: Expr) =
+            match e.Kind with
+            | ExprKind.ExprVar n -> Some n
+            | ExprKind.ExprApp (f, _) -> go f
+            | ExprKind.ExprField (x, _) | ExprKind.ExprTupleIndex (x, _) | ExprKind.ExprTyped (x, _) -> go x
+            | _ -> None
+        go e
+    let rec stmts (ss: Stmt list) =
+        for s in ss do
+            match unwrapStmt s with
+            | StmtAssign (l, _, _) -> rootName l |> Option.iter (acc.Add >> ignore)
+            | StmtForIn (_, _, body) -> stmts body
+            | _ -> ()
+    for d in decls do
+        for e in scopesOf d.Value do
+            mapExprPre (fun x ->
+                (match x.Kind with
+                 | ExprKind.ExprAssign (l, _) -> rootName l |> Option.iter (acc.Add >> ignore)
+                 | ExprKind.ExprBlock (ss, _) -> stmts ss
+                 | _ -> ())
+                None) e |> ignore
+    acc

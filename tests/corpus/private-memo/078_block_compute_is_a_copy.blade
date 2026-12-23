@@ -1,0 +1,20 @@
+// TEST: private-memo 078 a block value under compute is a copy, so the memo applies
+// `{ .. } |> compute` is its own storage (formalism 2.7, ledger G364; review F1 found it handing out the
+// block's array, and the storage gate declined until 2026-12-16). The memo on and off give the same values.
+type I = Idx<3>
+let x: Array<Int64 like I> = [1, 2, 3]
+let g = method_for(x) <@> lambda(v) -> 840 / v
+function rd(q: Int64) -> Int64 = q + g(0)
+function pick(c: Int64) -> Int64 = {
+    let a1: Array<Int64 like I> = [4, 5, 6]
+    let mut w = { let t = c; a1 } |> compute
+    w(0) = 70
+    w(0) + w(1)
+}
+let a = rd(1)
+let p = pick(1)
+let b = rd(1)
+// EXPECT: x = [1, 2, 3]
+// EXPECT: a = 841
+// EXPECT: p = 75
+// EXPECT: b = 841

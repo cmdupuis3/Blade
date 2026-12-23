@@ -1,0 +1,12 @@
+// TEST: private-memo 132 eager compact SymIdx slot
+// Decision-6 round, lead ruling L30 (lane c), THE EAGER FILL in the C++ lane: a total `comm` map over SymIdx storage takes an
+// eager compact slot (the stored-copy form of its storage kind, filled at its binding); the kernel of `r` reads
+// its mirrored cells from it with no test. Same values with BLADE_PRIVATE_MEMO=0, in the LLVM lane and the
+// interpreter.
+type J = Idx<5>
+let v = method_for(range<J>) <@> lambda(i) -> 0.5 + Float64(Int64(i))
+let gs = method_for(v, v) <@> lambda(a: Float64, b: Float64) where comm(a, b) -> a * b + 1.0
+let r = method_for(range<J>, range<J>) <@> lambda(i, j) -> gs(i, j) * 2.0 |> compute
+let t = reduce(r, (+), axes = 2)
+// EXPECT: r = [[2.5, 3.5, 4.5, 5.5, 6.5], [3.5, 6.5, 9.5, 12.5, 15.5], [4.5, 9.5, 14.5, 19.5, 24.5], [5.5, 12.5, 19.5, 26.5, 33.5], [6.5, 15.5, 24.5, 33.5, 42.5]]
+// EXPECT: t = 362.5

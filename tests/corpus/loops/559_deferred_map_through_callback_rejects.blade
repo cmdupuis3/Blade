@@ -13,6 +13,6 @@ let g = method_for(x) <@> lambda(v) -> v * 2.0
 function total(v: Array<Float64 like Row>) -> Float64 = reduce(v, (+))
 function apply(cb, a: Array<Float64 like Row>) -> Float64 = cb(a)
 let r = apply(total, g)
-// ERROR: BL4005 @ 14:1
+// ERROR: BL4005 @ 14:9
 // ERROR-CONTAINS: a write through `g`, a deferred computation
 // REJECT-AT: lower

@@ -169,6 +169,13 @@
       ],
       "docs": []
     },
+    "BL2011": {
+      "title": "a store or file the program names cannot be read",
+      "explanation": "An ENVIRONMENT failure after the load site: a store the program's load resolved (or a file a provider reads) cannot be read as the compiler needs its data -- a chunk file missing or of the wrong length, a corrupt manifest, a chunk offset past the end of its file, a native library call failing on the file. Neither the program nor the compiler is at fault: the store on disk is. The message is the provider's own and names the array, the chunk and the path; a note names the store. At the load site itself (`let s = z.load(path)`) the same failure is BL2008.",
+      "fix": "Check the store named in the note on disk: restore the missing or truncated chunk file, re-write the store with the tool that produced it, or point the load at a complete copy. An Icechunk snapshot whose chunk files were garbage-collected must be checked out at a snapshot that still has them.",
+      "examples": [],
+      "docs": []
+    },
     "BL2009": {
       "title": "duplicate declaration",
       "explanation": "A second top-level declaration reuses a name its namespace already holds; the refusal names both sites. Values and functions share one namespace (a second `let x`, a `let x` beside `function x`, a leaf of a destructuring `let` an earlier `let` bound), types another (`type`, `struct`, sum types, index types), units a third. Before this code a duplicate function silently SHADOWED the first (calls matching the first signature died blaming the call site), a top-level re-`let` passed the checker and died in g++ as a redeclaration while the interpreter shadowed it -- two lanes, two meanings -- and a duplicate `type`/`struct` let the last one win silently. Within one module a variant-constructor name belongs to one sum type. ACROSS modules nothing clashes: a declared type's identity is its module's (module A's `struct P` is `A.P`, B's is `B.P`, main's is `P`), so two modules may each declare one; an unqualified use that two imports both answer is refused at the use (BL2010). Same-scope only: inside a block, `let` and nested `function`s may still shadow outer names, and an imported name (`from X import f`) is not a declaration. Values and functions of different modules never clash: a non-main module's members are namespaced (`Util.scale`).",
@@ -583,6 +590,56 @@
         "docs/formalism.md"
       ]
     },
+    "BL3035": {
+      "title": "array read with tuple brackets",
+      "explanation": "Square brackets `t[k]` project a component of a tuple or an element of a `Poly` pack; an array is subscripted with parentheses, `a(i)`. An array read with `[]` (or a `T^k` parameter, an array in every instance) is refused at the read rather than taken as the subscript it resembles.",
+      "fix": "Write the subscript with parentheses: `a(i)`.",
+      "examples": [
+        "tests/corpus/tuples/305_array_read_with_brackets_rejects.blade",
+        "tests/corpus/tuples/306_caret_param_read_with_brackets_rejects.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
+    "BL3036": {
+      "title": "tuple or pack read with array parentheses",
+      "explanation": "A tuple's component and a `Poly` pack's element are read with square brackets, `t[k]` / `args[k]`; parentheses subscript an array or call a function. A tuple or a pack read with `()` is refused at the read (it used to fail in g++ or in IR validation).",
+      "fix": "Write the projection with square brackets: `t[k]` (k an integer literal) or `args[k]`.",
+      "examples": [
+        "tests/corpus/tuples/307_tuple_read_with_parens_rejects.blade",
+        "tests/corpus/tuples/308_pack_read_with_parens_rejects.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
+    "BL3039": {
+      "title": "dimension with no content",
+      "explanation": "The source writes a dimension that holds no position: a range whose static bounds satisfy lo >= hi (`0..0`, `3..1`), an index type of static extent zero (`Idx<0>`, a compact index type over a base of extent zero), or an empty array literal `[]` written as a value. Blade never writes an empty dimension; the empty case is `zero` (a fold's starting value, a recursive array's base arm). A range or array that turns out empty at run time (a run-time bound, a mask that keeps nothing) stays legal.",
+      "fix": "Give the dimension its content, or let the data be empty at run time. A fold that may meet no cells takes a starting value: `reduce(xs, op, seed)`.",
+      "examples": [
+        "tests/corpus/anon-ranges/020_static_empty_range_rejects.blade",
+        "tests/corpus/static/039_idx_zero_dimension_rejects.blade",
+        "tests/corpus/static/040_empty_array_literal_rejects.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
+    "BL3040": {
+      "title": "constraints admit no cell",
+      "explanation": "A `static struct` whose field bounds and `where` conjuncts admit no cell of its box is refused at its declaration (gap G537, ruled 2026-12-20): its constraints disagree with their author, as a written `Idx<0>` does (BL3039). The proof is the one the domain enumeration already makes: the closed-form plan's count, or the counting layer over a box of at most 100,000 cells. When one conjunct over one field contradicts that field's declared bounds (`x: Int64<min=0, max=2>` with `where x < 0`: the type already bounds x, and the two cannot both hold), the message names the field, its declared range and the conjunct, at that conjunct; otherwise it says the constraints together admit no cell, at the first conjunct. A conjunct that only narrows a field (`where x < 2` on the same field) stays legal. A struct the enumeration cannot count (an unbounded field, a box over the cap) is not judged.",
+      "fix": "Drop or correct the contradicting conjunct, or the field's bounds, so that at least one cell satisfies every constraint.",
+      "examples": [
+        "tests/corpus/sql-reduce/069_unseeded_fold_over_empty_static_domain_rejects.blade",
+        "tests/corpus/index-types/266_domain_empty_rejects.blade",
+        "tests/corpus/index-types/758_idx_card_impossible_rejects.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
     "BL3999": {
       "title": "type error",
       "explanation": "The type band's residual code. Until deep review #49 it was a catch-all carried by every checker error without a code of its own; those families now have their own codes (BL3024 - BL3034) or the existing code they belong to (BL3007, BL3016, BL4002, BL9001, ...). No checker path raises it today; it stays registered for error sources that have no family yet.",
@@ -847,6 +904,32 @@
         "docs/plans/plan-graphs-trees.md"
       ]
     },
+    "BL4022": {
+      "title": "stage would change a zero of an uncomputed guard or choice",
+      "explanation": "A stage applied with `<$>` to an UNCOMPUTED guard or choice has two readings. Over the uncomputed form it follows the laws (formalism 10.4): where a guard is false the cell is the zero of the stage's RESULT, and over a choice the stage runs on each side and \"first non-zero\" is tested on the staged cells. Over the computed value (`|> compute` first) the stage maps the cells. The two differ whenever the stage does not keep zero as zero: `inc <$> guard(false, c)` would be zeros but `inc <$> (guard(false, c) |> compute)` ones, and `(lambda(z) -> z > 0.0) <$> (a <|> b)` tests the stage's Bools where the computed choice tests the numbers. So a stage over a guard must provably map the exact zero of its input to the exact zero of its result (evaluated at compile time; `-z` maps 0.0 to -0.0, a different printed value), and a stage over a choice must be one of the stages that cannot change which cells are zero (a product by a literal of magnitude at least one, a quotient by a literal of magnitude at most one, an odd integer product, negation, `conj`, a widening cast, and their compositions). A nest of guards and choices takes both requirements; what cannot be decided is refused.",
+      "fix": "Say which reading you mean. The laws' reading: put the stage INSIDE -- `guard(p, f <$> c)`, `(f <$> a) <|> (f <$> b)`. The cells' reading: stage the computed value -- `f <$> (g |> compute)`.",
+      "examples": [
+        "tests/corpus/stage-zero/101_inc_over_named_false_guard_rejects.blade",
+        "tests/corpus/stage-zero/104_bool_stage_over_named_choice_rejects.blade",
+        "tests/corpus/stage-zero/103_neg_over_false_guard_sign_of_zero_rejects.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
+    "BL4023": {
+      "title": "symmetry claim outside what the checker reads",
+      "explanation": "Every `where comm(...)` / `where anticomm(...)` claim gets one verdict (formalism 4): PROVED by deduction, REFUTED by a concrete counterexample (BL4013), CONSISTENT when the counterexample evaluator ran and found none, LICENCE under reynolds, or UNEVALUATED when no prover reads the body and the evaluator stops at a construct it does not run -- a write into an array the body does not make, a structured (compound, sparse, ragged) parameter, a declared extent past the sampling budget. Only a claim that provably contradicts the code is refused (BL4013). An UNEVALUATED one is a WARNING: the claim is taken on trust and decides the storage (a triangle, a strict triangle), so if it is false, half the output is read back wrong. The message names the kernel or function, the clause and the construct the checker stopped at.",
+      "fix": "Make sure the claim holds. To have it checked, rewrite the construct the checker stops at into one it reads (keep writes in a local or a scratch array); to do without it, drop the clause (dense storage is always right), or wrap the kernel in reynolds(...), which symmetrizes it and makes the clause an iteration licence.",
+      "examples": [
+        "tests/corpus/symmetry/253_unevaluated_kernel_claim_warns.blade",
+        "tests/corpus/symmetry/254_unevaluated_function_claim_warns.blade",
+        "tests/corpus/symmetry/257_unevaluated_past_budget_claim_warns.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
     "BL5000": {
       "title": "ml elaboration error",
       "explanation": "The `ml` domain elaborator refused a construct: a non-static configuration where a compile-time spec is required, a gated block reached in the wrong order, a bad derivation order, or an op whose arguments do not fit its spec.",
@@ -1015,6 +1098,17 @@
         "docs/features.md"
       ]
     },
+    "BL7006": {
+      "title": "nesting too deep for the compiler",
+      "explanation": "The program nests so deeply -- an expression inside an expression thousands of levels down, a chain of nested blocks, calls, tuples or lambdas -- that walking it would overflow the compiler's own stack (it runs on a 256 MB stack, and every phase walks the program by recursion). Rather than let the process die, the phase that ran out raises this diagnostic at the innermost span it knows; the phase is named in the message. The program may be perfectly valid: the limit is the compiler's, not the language's. In the REPL and the editor the submission is rejected and the session carries on.",
+      "fix": "Bind an inner part of the deep expression to a name (`let t = ...`) and use the name; split a long chain into steps of a few thousand levels each. A generated program can emit its nest as a sequence of `let` bindings instead of one expression.",
+      "examples": [
+        "tests/StackGuardTests.fs"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
     "BL8001": {
       "title": "constraint violation",
       "explanation": "A RUNTIME check stamped into the generated C++ failed: a `where` constraint on a struct or index type evaluated false for actual data, or `sparse(values, keys)` was given a values array whose length does not match the key count. Raised identically by the generated binary and by the interpreter.",
@@ -1154,6 +1248,17 @@
         "tests/PrivateSpoolTests.fs"
       ],
       "docs": []
+    },
+    "BL8017": {
+      "title": "stack overflow",
+      "explanation": "The PROGRAM's own recursion ran out of stack: a function that calls itself without end, or deeper than the stack holds. The interpreter raises it as a run-time panic before its stack runs out, located at the recursive function's declaration, with the call stack. A compiled program dies with the operating system's stack-overflow status (0xC00000FD on Windows), and on Windows the program reports it itself first, naming the innermost function its shadow stack recorded (`in` that function when it is still recursing, `under` it when the recursing function keeps no frame of its own); `blade run` reports the exit under this code either way.",
+      "fix": "Give the recursion a base case it reaches, or bound its depth. Sequential structure -- a running state, a time step, a recurrence -- is a recursive array (`let rec x = match x with ...`), which compiles to one buffer and has no call depth at all; a sum or a product over a range is a fold (`reduce`).",
+      "examples": [
+        "tests/StackGuardTests.fs"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
     },
     "BL9001": {
       "title": "internal compiler error",

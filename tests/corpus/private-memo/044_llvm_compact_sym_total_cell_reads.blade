@@ -1,0 +1,10 @@
+// TEST: private-memo 044 a kernel reads cells of a total SymIdx map (an eager compact slot in both compiled lanes)
+// Decision-6 round, L25 (lane v): g is a comm map (SymIdx<2, 4> storage, 10 cells) the kernel reads one cell
+// per traversal cell; g is total, so both compiled lanes fill an eager compact slot at its binding and read it
+// with no flag (lead ruling L30; the LLVM lane read the one cell in place before). Values equal with BLADE_PRIVATE_MEMO=0.
+type N = Idx<4>
+let src: Array<Int64 like N> = [1, 2, 3, 4]
+let g = method_for(src, src) <@> lambda(a: Int64, b: Int64) where comm(a, b) -> a * b + 1
+let ys = method_for(src) <@> lambda(v) -> g((v % 4 : N), ((v * 3) % 4 : N)) |> compute
+// EXPECT: src = [1, 2, 3, 4]
+// EXPECT: ys = [9, 10, 9, 2]

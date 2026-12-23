@@ -1,0 +1,9 @@
+// TEST: An abstract caret parameter refuses a symmetric packed array (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: declare the parameter with the argument's own type
+// The body never looks at `m`'s shape, so the call was accepted and the one
+// dense instance read the packed triangle as dense cells (G435).
+let a: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let s = method_for(a, a) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+function sq(m: T^2) -> T^2 = m * m
+let q = sq(s)

@@ -1,0 +1,13 @@
+// TEST: A match binder shadows an outer name for an ML op's width
+// The ML rewrite reads an op's width from its operands in the lexical scope
+// (G484); the arm's `x` is the Float64 scrutinee, not the module-level
+// Float32 `x`, so ml.linear is a Float64 routine here (Codex review).
+import ml as ml
+let static s = [(0, 0, 1)]
+let x: Array<Float32 like Idx<1>> = [0.5]
+function f(v: Array<Float64 like Idx<1>>) -> Array<Float64 like Idx<1>> =
+    match v with
+    | x -> ml.linear(s, s, Float64([3.0]), x)
+let y = f(Float64([2.0]))
+// EXPECT: x = [0.5]
+// EXPECT: y = [6.0]

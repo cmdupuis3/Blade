@@ -348,7 +348,7 @@ let runSpanTests () : BlockResult =
     let fieldless =
         Microsoft.FSharp.Reflection.FSharpType.GetUnionCases(typeof<Blade.Unify.TypeError>)
         |> Array.filter (fun c -> c.GetFields().Length = 0)
-        |> Array.map (fun c -> c.Name)
+        |> Array.map _.Name
     check "no TypeError case is field-less (each raise is its own object)"
         (fieldless.Length = 0)
         (sprintf "field-less cases: %s" (String.concat ", " fieldless))
@@ -361,7 +361,7 @@ let runSpanTests () : BlockResult =
     //     column, or a literal synthesized at a structurally equal span without
     //     the parser's literal path -- must not see it.
     let floatLitOf (p: Program) : Expr =
-        p.Modules |> List.collect (fun m -> m.Decls) |> List.pick (fun d ->
+        p.Modules |> List.collect _.Decls |> List.pick (fun d ->
             match d.Value with
             | DeclLet b -> (match b.Value.Kind with ExprKind.ExprLit (LitFloat _) -> Some b.Value | _ -> None)
             | _ -> None)
@@ -371,7 +371,7 @@ let runSpanTests () : BlockResult =
         let la = floatLitOf pa
         let firstErr = match TypeCheck.typeCheck pa with Error (e :: _) -> Some e | _ -> None
         check "degenerate float: 1e-400 under a Float32 annotation is refused"
-            (firstErr.IsSome) (sprintf "%A" (firstErr |> Option.map (fun e -> e.Span)))
+            (firstErr.IsSome) (sprintf "%A" (firstErr |> Option.map _.Span))
         check "degenerate float: the verdict is on the literal's parser-built span object"
             (DegenerateFloatLiterals.isDegenerate la.Span) ""
         let equalSpan = { la.Span with File = la.Span.File }

@@ -1,0 +1,15 @@
+// TEST: a fusion-tree leaf read by another leaf's kernel, with a writing seed (rejects)
+// ----------------------------------------------------------------------------
+// Refused at the write (BL4005, formalism 10.2, the borrow): p is an uncomputed map over x; the seed
+// writes x, and both the tree's leaf p and the later read w = p(0) use p after that write. The leaf
+// q's kernel reads p(1); a kernel reads privately where a cell executes the read, which neither stores
+// p nor ends its borrow. (Gap G233 once folded a snapshot of p here.)
+// ----------------------------------------------------------------------------
+//
+//
+let mut x: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let p = method_for(x) <@> lambda(v) -> v * 2.0
+let q = method_for(x) <@> lambda(v) -> v + p(1)
+let s = reduce(p <&!> q, lambda(a, b) -> a + b, { x(0) = 10.0; Float64(0) })
+let w = p(0)
+// ERROR: BL4005 @ 12:51

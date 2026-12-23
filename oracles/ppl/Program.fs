@@ -9,7 +9,7 @@ let univariate (cum: float[]) : Dist.T =
 
 /// The packed cumulant sequence of a univariate Dist.
 let univCumulants (dist: Dist.T) : float[] =
-    Array.init dist.Order (fun k -> dist.Kappa.[k].Data.[0])
+    Array.init dist.Order (fun k -> dist.Kappa[k].Data[0])
 
 let fmtLabels (labels: int[]) =
     labels |> Array.map string |> String.concat ","
@@ -20,7 +20,7 @@ let testCombinatorics () =
     section "combinatorics"
     let bells = [| 1; 2; 5; 15; 52; 203 |]
     for n in 1 .. 6 do
-        check $"Bell({n}) = {bells.[n - 1]}" (Combinatorics.bell n = bells.[n - 1])
+        check $"Bell({n}) = {bells[n - 1]}" (Combinatorics.bell n = bells[n - 1])
     check "C(8,3) = 56" (Combinatorics.binomial 8 3 = 56)
     check "C(6,4) = 15" (Combinatorics.binomial 6 4 = 15)
     checkClose "6!" 1e-9 720.0 (Combinatorics.factorial 6)
@@ -51,25 +51,25 @@ let testMomentCumulant () =
     let kappa =
         [| for k in 1 .. 5 ->
              let t = SymTensor.create 2 k
-             for i in 0 .. t.Data.Length - 1 do t.Data.[i] <- rng.NextDouble() * 2.0 - 1.0
+             for i in 0 .. t.Data.Length - 1 do t.Data[i] <- rng.NextDouble() * 2.0 - 1.0
              t |]
     let back = MomentCumulant.cumulantsFromMoments (MomentCumulant.momentsFromCumulants kappa)
     for k in 1 .. 5 do
-        checkArrayClose $"round trip rank {k}" 1e-9 kappa.[k - 1].Data back.[k - 1].Data
+        checkArrayClose $"round trip rank {k}" 1e-9 (kappa[k - 1].Data) (back[k - 1].Data)
     // Isserlis: zero-mean Gaussian pair, rho = 0.5 -- only pairings survive
     let g = Dist.create 2 4
-    SymTensor.set g.Kappa.[1] [| 0; 0 |] 1.0
-    SymTensor.set g.Kappa.[1] [| 0; 1 |] 0.5
-    SymTensor.set g.Kappa.[1] [| 1; 1 |] 1.0
+    SymTensor.set (g.Kappa[1]) [| 0; 0 |] 1.0
+    SymTensor.set (g.Kappa[1]) [| 0; 1 |] 0.5
+    SymTensor.set (g.Kappa[1]) [| 1; 1 |] 1.0
     let mu = Dist.moments g
-    checkClose "Isserlis E[X^2]"    1e-12 1.0 (SymTensor.get mu.[1] [| 0; 0 |])
-    checkClose "Isserlis E[X^4]"    1e-12 3.0 (SymTensor.get mu.[3] [| 0; 0; 0; 0 |])
-    checkClose "Isserlis E[X^3 Y]"  1e-12 1.5 (SymTensor.get mu.[3] [| 0; 0; 0; 1 |])
-    checkClose "Isserlis E[X^2 Y^2]" 1e-12 1.5 (SymTensor.get mu.[3] [| 0; 0; 1; 1 |])
-    checkClose "Isserlis E[X^3]"    1e-12 0.0 (SymTensor.get mu.[2] [| 0; 0; 0 |])
+    checkClose "Isserlis E[X^2]"    1e-12 1.0 (SymTensor.get (mu[1]) [| 0; 0 |])
+    checkClose "Isserlis E[X^4]"    1e-12 3.0 (SymTensor.get (mu[3]) [| 0; 0; 0; 0 |])
+    checkClose "Isserlis E[X^3 Y]"  1e-12 1.5 (SymTensor.get (mu[3]) [| 0; 0; 0; 1 |])
+    checkClose "Isserlis E[X^2 Y^2]" 1e-12 1.5 (SymTensor.get (mu[3]) [| 0; 0; 1; 1 |])
+    checkClose "Isserlis E[X^3]"    1e-12 0.0 (SymTensor.get (mu[2]) [| 0; 0; 0 |])
     // Poisson(2) raw moments: Touchard/Stirling -- 2, 6, 22, 94
     let pois = univariate (Dist.poissonCumulants 2.0 4)
-    let pm = Dist.moments pois |> Array.map (fun t -> t.Data.[0])
+    let pm = Dist.moments pois |> Array.map (fun t -> t.Data[0])
     checkArrayClose "Poisson(2) raw moments" 1e-9 [| 2.0; 6.0; 22.0; 94.0 |] pm
 
 let testDistTower () =
@@ -83,32 +83,32 @@ let testDistTower () =
     // Affine mixing of independent Exp(1) and Poisson(3), hand-checked entries
     let z = Dist.ofIndependent [| Dist.exponentialCumulants 1.0 4; Dist.poissonCumulants 3.0 4 |] 4
     // independence = structural zeros in every mixed cumulant entry
-    check "cross kappa2 exactly 0" (SymTensor.get z.Kappa.[1] [| 0; 1 |] = 0.0)
-    check "cross kappa3 exactly 0" (SymTensor.get z.Kappa.[2] [| 0; 0; 1 |] = 0.0)
-    check "cross kappa4 exactly 0" (SymTensor.get z.Kappa.[3] [| 0; 1; 1; 1 |] = 0.0)
+    check "cross kappa2 exactly 0" (SymTensor.get (z.Kappa[1]) [| 0; 1 |] = 0.0)
+    check "cross kappa3 exactly 0" (SymTensor.get (z.Kappa[2]) [| 0; 0; 1 |] = 0.0)
+    check "cross kappa4 exactly 0" (SymTensor.get (z.Kappa[3]) [| 0; 1; 1; 1 |] = 0.0)
     let a = [| [| 1.0; 1.0 |]; [| 1.0; -1.0 |] |]
     let y = Dist.affine a [| 0.0; 10.0 |] z
-    checkClose "affine k1(0)" 1e-12 4.0 (SymTensor.get y.Kappa.[0] [| 0 |])
-    checkClose "affine k1(1)" 1e-12 8.0 (SymTensor.get y.Kappa.[0] [| 1 |])
-    checkClose "affine k2(0,0)" 1e-12 4.0  (SymTensor.get y.Kappa.[1] [| 0; 0 |])
-    checkClose "affine k2(0,1)" 1e-12 -2.0 (SymTensor.get y.Kappa.[1] [| 0; 1 |])
-    checkClose "affine k2(1,1)" 1e-12 4.0  (SymTensor.get y.Kappa.[1] [| 1; 1 |])
-    checkClose "affine k3(0,0,0)" 1e-12 5.0  (SymTensor.get y.Kappa.[2] [| 0; 0; 0 |])
-    checkClose "affine k3(0,0,1)" 1e-12 -1.0 (SymTensor.get y.Kappa.[2] [| 0; 0; 1 |])
-    checkClose "affine k3(0,1,1)" 1e-12 5.0  (SymTensor.get y.Kappa.[2] [| 0; 1; 1 |])
-    checkClose "affine k3(1,1,1)" 1e-12 -1.0 (SymTensor.get y.Kappa.[2] [| 1; 1; 1 |])
-    checkClose "affine k4(0,0,0,0)" 1e-12 9.0 (SymTensor.get y.Kappa.[3] [| 0; 0; 0; 0 |])
-    checkClose "affine k4(0,0,0,1)" 1e-12 3.0 (SymTensor.get y.Kappa.[3] [| 0; 0; 0; 1 |])
-    checkClose "affine k4(0,0,1,1)" 1e-12 9.0 (SymTensor.get y.Kappa.[3] [| 0; 0; 1; 1 |])
-    checkClose "affine k4(1,1,1,1)" 1e-12 9.0 (SymTensor.get y.Kappa.[3] [| 1; 1; 1; 1 |])
+    checkClose "affine k1(0)" 1e-12 4.0 (SymTensor.get (y.Kappa[0]) [| 0 |])
+    checkClose "affine k1(1)" 1e-12 8.0 (SymTensor.get (y.Kappa[0]) [| 1 |])
+    checkClose "affine k2(0,0)" 1e-12 4.0  (SymTensor.get (y.Kappa[1]) [| 0; 0 |])
+    checkClose "affine k2(0,1)" 1e-12 -2.0 (SymTensor.get (y.Kappa[1]) [| 0; 1 |])
+    checkClose "affine k2(1,1)" 1e-12 4.0  (SymTensor.get (y.Kappa[1]) [| 1; 1 |])
+    checkClose "affine k3(0,0,0)" 1e-12 5.0  (SymTensor.get (y.Kappa[2]) [| 0; 0; 0 |])
+    checkClose "affine k3(0,0,1)" 1e-12 -1.0 (SymTensor.get (y.Kappa[2]) [| 0; 0; 1 |])
+    checkClose "affine k3(0,1,1)" 1e-12 5.0  (SymTensor.get (y.Kappa[2]) [| 0; 1; 1 |])
+    checkClose "affine k3(1,1,1)" 1e-12 -1.0 (SymTensor.get (y.Kappa[2]) [| 1; 1; 1 |])
+    checkClose "affine k4(0,0,0,0)" 1e-12 9.0 (SymTensor.get (y.Kappa[3]) [| 0; 0; 0; 0 |])
+    checkClose "affine k4(0,0,0,1)" 1e-12 3.0 (SymTensor.get (y.Kappa[3]) [| 0; 0; 0; 1 |])
+    checkClose "affine k4(0,0,1,1)" 1e-12 9.0 (SymTensor.get (y.Kappa[3]) [| 0; 0; 1; 1 |])
+    checkClose "affine k4(1,1,1,1)" 1e-12 9.0 (SymTensor.get (y.Kappa[3]) [| 1; 1; 1; 1 |])
     // Product of independent Exp(1)s: E[(XY)^k] = (k!)^2
     let prod = Dist.mulIndependent1D exp1 exp1
-    let prodMoments = Dist.moments prod |> Array.map (fun t -> t.Data.[0])
+    let prodMoments = Dist.moments prod |> Array.map (fun t -> t.Data[0])
     checkArrayClose "Exp*Exp raw moments (k!)^2" 1e-9 [| 1.0; 4.0; 36.0; 576.0 |] prodMoments
     let pc = univCumulants prod
-    checkClose "Exp*Exp kappa2 = 3"   1e-9 3.0   pc.[1]
-    checkClose "Exp*Exp kappa3 = 26"  1e-9 26.0  pc.[2]
-    checkClose "Exp*Exp kappa4 = 426" 1e-9 426.0 pc.[3]
+    checkClose "Exp*Exp kappa2 = 3"   1e-9 3.0   (pc[1])
+    checkClose "Exp*Exp kappa3 = 26"  1e-9 26.0  (pc[2])
+    checkClose "Exp*Exp kappa4 = 426" 1e-9 426.0 (pc[3])
     // Exact polynomial pushforward: Y = Z0*Z1 for iid standard normals.
     // kappa(Y) = [0; 1; 0; 6] -- the classic product-normal excess kurtosis.
     let zn = Dist.ofIndependent [| Dist.gaussianCumulants 0.0 1.0 8; Dist.gaussianCumulants 0.0 1.0 8 |] 8
@@ -125,14 +125,14 @@ let testDistTower () =
 /// jet-pushforward empirical tests, all of which need the raw mu tensors.
 let private computeMoments (data: float[][]) (rmax: int) : SymTensor.T[] =
     let d = data.Length
-    let n = data.[0].Length
+    let n = data[0].Length
     [| for k in 1 .. rmax ->
          let t = SymTensor.create d k
          for labels in SymTensor.enumerate d k do
              let mutable acc = 0.0
              for s in 0 .. n - 1 do
                  let mutable prod = 1.0
-                 for v in labels do prod <- prod * data.[v].[s]
+                 for v in labels do prod <- prod * data[v][s]
                  acc <- acc + prod
              SymTensor.set t labels (acc / float n)
          t |]
@@ -150,7 +150,7 @@ let private computeCumulants (data: float[][]) (rmax: int) : SymTensor.T[] =
          let t = SymTensor.create d k
          for labels in SymTensor.enumerate d k do
              let value =
-                 if k = 1 then mean.[labels.[0]]
+                 if k = 1 then mean[labels[0]]
                  else
                      Combinatorics.setPartitions k
                      |> Array.filter (fun p -> p |> Array.forall (fun blk -> blk.Length >= 2))
@@ -159,7 +159,7 @@ let private computeCumulants (data: float[][]) (rmax: int) : SymTensor.T[] =
                          let w = (if b % 2 = 1 then 1 else -1) * int (Combinatorics.factorial (b - 1))
                          let prod =
                              p |> Array.fold (fun pr blk ->
-                                 Exact.mul pr (Exact.centralMoment data mean (blk |> Array.map (fun pos -> labels.[pos]))))
+                                 Exact.mul pr (Exact.centralMoment data mean (blk |> Array.map (fun pos -> labels[pos]))))
                                  Exact.one
                          Exact.add acc (Exact.mul (Exact.ofInt w) prod)) Exact.zero
              SymTensor.set t labels (Exact.toFloat value)
@@ -169,7 +169,7 @@ let private computeCumulants (data: float[][]) (rmax: int) : SymTensor.T[] =
 let univJet (vals: float[]) : SymTensor.T[] =
     vals |> Array.mapi (fun i v ->
         let t = SymTensor.create 1 (i + 1)
-        t.Data.[0] <- v
+        t.Data[0] <- v
         t)
 
 let testJetPushforward () =
@@ -184,7 +184,7 @@ let testJetPushforward () =
     checkArrayClose "jet x*y on iid normals = [0,1,0,6]" 1e-9 [| 0.0; 1.0; 0.0; 6.0 |] (univCumulants viaJet)
     // 2) g(x) = x^2 on Gamma(3,2): jet (mu^2, 2mu, 2) vs the exact polynomial pushforward.
     let gam = univariate (Dist.gammaCumulants 3.0 2.0 6)
-    let mu = gam.Kappa.[0].Data.[0]
+    let mu = gam.Kappa[0].Data[0]
     let viaJet2 = Dist.jetPushforward gam (mu * mu) (univJet [| 2.0 * mu; 2.0 |]) 3 false
     let viaPoly2 = Dist.polyMoments gam [ (1.0, [| 2 |]) ] 3
     checkArrayClose "jet x^2 = poly x^2 (Gamma(3,2))" 1e-9 (univCumulants viaPoly2) (univCumulants viaJet2)
@@ -215,7 +215,7 @@ let testJetPushforward () =
     //    two-route corpus test pins.
     let a1 = [| 1.0; 2.0; 4.0; 6.0; 0.0; 3.0 |]
     let distA1 : Dist.T = { Dim = 1; Order = 6; Kappa = computeCumulants [| a1 |] 6 }
-    let m = distA1.Kappa.[0].Data.[0]
+    let m = distA1.Kappa[0].Data[0]
     let pushed = Dist.jetPushforward distA1 (m * m) (univJet [| 2.0 * m; 2.0 |]) 3 false
     let direct : Dist.T = { Dim = 1; Order = 3; Kappa = computeCumulants [| a1 |> Array.map (fun x -> x * x) |] 3 }
     checkArrayClose "empirical push x^2 = cumulants of squared data" 1e-9 (univCumulants direct) (univCumulants pushed)
@@ -225,8 +225,8 @@ let testJetPushforwardVec () =
     // The running map: g(x,y) = (x + y, x*y) on the empirical dist of data B.
     let b = [| [| 1.0; 2.0; 4.0 |]; [| 3.0; 5.0; 4.0 |] |]
     let distB6 : Dist.T = { Dim = 2; Order = 6; Kappa = computeCumulants b 6 }
-    let mx = SymTensor.get distB6.Kappa.[0] [| 0 |]
-    let my = SymTensor.get distB6.Kappa.[0] [| 1 |]
+    let mx = SymTensor.get (distB6.Kappa[0]) [| 0 |]
+    let my = SymTensor.get (distB6.Kappa[0]) [| 1 |]
     // coordinate 0 (x + y): degree-1 jet -- deliberately RAGGED (s_0 = 1)
     let d1sum = SymTensor.create 2 1
     SymTensor.set d1sum [| 0 |] 1.0
@@ -243,25 +243,25 @@ let testJetPushforwardVec () =
     // 1) m = 1 regression: the vec path with one coordinate IS jetPushforward.
     let a1 = [| 1.0; 2.0; 4.0; 6.0; 0.0; 3.0 |]
     let distA1 : Dist.T = { Dim = 1; Order = 6; Kappa = computeCumulants [| a1 |] 6 }
-    let m1 = SymTensor.get distA1.Kappa.[0] [| 0 |]
+    let m1 = SymTensor.get (distA1.Kappa[0]) [| 0 |]
     let scalarJet = Dist.jetPushforward distA1 (m1 * m1) (univJet [| 2.0 * m1; 2.0 |]) 3 false
     let vecOne = Dist.jetPushforwardVec distA1 [| m1 * m1 |] [| univJet [| 2.0 * m1; 2.0 |] |] 3 false
     checkArrayClose "m=1 vec = scalar jet (x^2 on A1)" 1e-12 (univCumulants scalarJet) (univCumulants vecOne)
     // 2) The linear coordinate's marginal tower = the affine pushforward.
     let viaAffine = Dist.affine [| [| 1.0; 1.0 |] |] [| 0.0 |] distB6
-    let sumMarginal = Array.init 3 (fun k -> SymTensor.get vec.Kappa.[k] (Array.create (k + 1) 0))
+    let sumMarginal = Array.init 3 (fun k -> SymTensor.get (vec.Kappa[k]) (Array.create (k + 1) 0))
     checkArrayClose "vec coord 0 marginal = affine x+y" 1e-9 (univCumulants viaAffine |> Array.take 3) sumMarginal
     // 3) The product coordinate's marginal diagonal = the scalar J2 jet.
     let scalarProd = Dist.jetPushforward distB6 (mx * my) [| d1prod; d2prod |] 3 false
-    let prodMarginal = Array.init 3 (fun k -> SymTensor.get vec.Kappa.[k] (Array.create (k + 1) 1))
+    let prodMarginal = Array.init 3 (fun k -> SymTensor.get (vec.Kappa[k]) (Array.create (k + 1) 1))
     checkArrayClose "vec coord 1 marginal = scalar x*y jet" 1e-9 (univCumulants scalarProd) prodMarginal
     // 4) THE EMPIRICAL IDENTITY, vectorized -- the load-bearing check: joint
     //    cumulants of the transformed 2-row data equal the pushed JOINT
     //    tower, cross-cumulants included (nothing univariate pins those).
-    let transformed = [| Array.map2 (+) b.[0] b.[1]; Array.map2 (*) b.[0] b.[1] |]
+    let transformed = [| Array.map2 (+) (b[0]) (b[1]); Array.map2 (*) (b[0]) (b[1]) |]
     let direct = computeCumulants transformed 3
     for k in 1 .. 3 do
-        checkArrayClose $"vec empirical identity rank {k}" 1e-9 direct.[k - 1].Data vec.Kappa.[k - 1].Data
+        checkArrayClose $"vec empirical identity rank {k}" 1e-9 (direct[k - 1].Data) (vec.Kappa[k - 1].Data)
     // 5) Guards: the strict order budget, and a mis-shaped derivative slot.
     let distB4 : Dist.T = { Dim = 2; Order = 4; Kappa = computeCumulants b 4 }
     checkThrows "vec order guard (q*s = 6 > 4 strict)"
@@ -276,12 +276,12 @@ let private compareAcc (name: string) (relTol: float) (absTol: float) (reference
     checkClose $"{name}: N" 1e-9 reference.N acc.N
     checkArrayClose $"{name}: mean" 1e-10 reference.Mean acc.Mean
     for p in 2 .. reference.Order do
-        let refT = reference.M.[p - 2]
-        let accT = acc.M.[p - 2]
+        let refT = reference.M[p - 2]
+        let accT = acc.M[p - 2]
         let labels = SymTensor.labelTable reference.Dim p
         for e in 0 .. refT.Data.Length - 1 do
-            checkCloseRel $"{name}: M{p}({fmtLabels labels.[e]})" relTol absTol
-                          refT.Data.[e] accT.Data.[e]
+            checkCloseRel $"{name}: M{p}({fmtLabels (labels[e])})" relTol absTol
+                          (refT.Data[e]) (accT.Data[e])
 
 let testStreaming () =
     section "prototype 3: streaming comoments (derived kernel)"
@@ -303,17 +303,17 @@ let testStreaming () =
         let mutable start = 0
         [| for s in sizes ->
              let c = Streaming.create d r
-             for i in start .. start + s - 1 do Streaming.updateOne c data.[i]
+             for i in start .. start + s - 1 do Streaming.updateOne c (data[i])
              start <- start + s
              c |]
     let foldMerged = Array.fold Streaming.merge (Streaming.create d r) chunks
     compareAcc "fold merge" 1e-9 1e-6 reference foldMerged
     let treeMerged =
         Streaming.merge
-            (Streaming.merge chunks.[0] chunks.[1])
+            (Streaming.merge (chunks[0]) (chunks[1]))
             (Streaming.merge
-                (Streaming.merge chunks.[2] chunks.[3])
-                (Streaming.merge (Streaming.merge chunks.[4] chunks.[5]) chunks.[6]))
+                (Streaming.merge (chunks[2]) (chunks[3]))
+                (Streaming.merge (Streaming.merge (chunks[4]) (chunks[5])) (chunks[6])))
     compareAcc "tree merge" 1e-9 1e-6 reference treeMerged
 
 let testStability () =
@@ -322,18 +322,18 @@ let testStability () =
     let n = 100_000
     let xs = Array.init n (fun _ -> 1.0e9 + Oracle.sampleGaussian rng)
     let reference = Oracle.twoPassCentral (xs |> Array.map (fun x -> [| x |])) 4
-    let refM = Array.init 3 (fun i -> reference.M.[i].Data.[0] / float n)   // m2, m3, m4
+    let refM = Array.init 3 (fun i -> reference.M[i].Data[0] / float n)   // m2, m3, m4
     let naive = Streaming.naiveCentral xs 4
     let acc = Streaming.create 1 4
     for x in xs do Streaming.updateOne acc [| x |]
-    let streamM = Array.init 3 (fun i -> acc.M.[i].Data.[0] / float n)
-    printfn "  m2: two-pass %.9g | streaming %.9g | naive raw-moment %.6g" refM.[0] streamM.[0] naive.[0]
-    printfn "  m4: two-pass %.9g | streaming %.9g | naive raw-moment %.6g" refM.[2] streamM.[2] naive.[2]
+    let streamM = Array.init 3 (fun i -> acc.M[i].Data[0] / float n)
+    printfn "  m2: two-pass %.9g | streaming %.9g | naive raw-moment %.6g" (refM[0]) (streamM[0]) (naive[0])
+    printfn "  m4: two-pass %.9g | streaming %.9g | naive raw-moment %.6g" (refM[2]) (streamM[2]) (naive[2])
     let relErr a b = abs (a - b) / abs b
-    check "naive m2 catastrophically wrong (rel err > 1e-2)" (relErr naive.[0] refM.[0] > 1e-2)
-    check "naive m4 catastrophically wrong (rel err > 0.5)"  (relErr naive.[2] refM.[2] > 0.5)
-    check "streaming m2 accurate (rel err < 1e-8)" (relErr streamM.[0] refM.[0] < 1e-8)
-    check "streaming m4 accurate (rel err < 1e-6)" (relErr streamM.[2] refM.[2] < 1e-6)
+    check "naive m2 catastrophically wrong (rel err > 1e-2)" (relErr (naive[0]) (refM[0]) > 1e-2)
+    check "naive m4 catastrophically wrong (rel err > 0.5)"  (relErr (naive[2]) (refM[2]) > 0.5)
+    check "streaming m2 accurate (rel err < 1e-8)" (relErr (streamM[0]) (refM[0]) < 1e-8)
+    check "streaming m4 accurate (rel err < 1e-6)" (relErr (streamM[2]) (refM[2]) < 1e-6)
 
 let demoDerivedFormulas () =
     section "demo: derived univariate merge formulas (= Pebay 2008)"
@@ -368,7 +368,7 @@ let testFullCircle () =
                 let z1 = Oracle.sampleGamma 3 2.0 rng
                 let z2 = Oracle.samplePoisson 4.0 rng
                 for j in 0 .. 2 do
-                    y.[j] <- a.[j].[0] * z0 + a.[j].[1] * z1 + a.[j].[2] * z2 + b.[j]
+                    y[j] <- a[j][0] * z0 + a[j][1] * z1 + a[j][2] * z2 + b[j]
                 Streaming.updateOne acc y
             acc)
     let merged = Array.reduce Streaming.merge chunks
@@ -379,20 +379,20 @@ let testFullCircle () =
     // per-rank statistical tolerances (seeded run, ~1M samples)
     let tols = [| (0.005, 0.01); (0.02, 0.02); (0.08, 0.08); (0.20, 0.50) |]
     for k in 1 .. r do
-        let relTol, absTol = tols.[k - 1]
+        let relTol, absTol = tols[k - 1]
         let labels = SymTensor.labelTable 3 k
         let mutable worst = 0.0
-        for e in 0 .. exact.Kappa.[k - 1].Data.Length - 1 do
-            let ev = exact.Kappa.[k - 1].Data.[e]
-            let av = est.Kappa.[k - 1].Data.[e]
+        for e in 0 .. exact.Kappa[k - 1].Data.Length - 1 do
+            let ev = exact.Kappa[k - 1].Data[e]
+            let av = est.Kappa[k - 1].Data[e]
             worst <- max worst (abs (ev - av))
-            checkCloseRel $"kappa{k}({fmtLabels labels.[e]})" relTol absTol ev av
+            checkCloseRel $"kappa{k}({fmtLabels (labels[e])})" relTol absTol ev av
         printfn "  rank %d: max |exact - estimated| = %.4g" k worst
     // a taste of the comparison table
     printfn "  sample entries (exact vs streamed):"
     for (k, lbl) in [ (2, [| 0; 1 |]); (3, [| 0; 1; 2 |]); (4, [| 0; 0; 1; 1 |]) ] do
         printfn "    kappa%d(%s): %10.5f vs %10.5f" k (fmtLabels lbl)
-                (SymTensor.get exact.Kappa.[k - 1] lbl) (SymTensor.get est.Kappa.[k - 1] lbl)
+                (SymTensor.get (exact.Kappa[k - 1]) lbl) (SymTensor.get (est.Kappa[k - 1]) lbl)
 
 /// Oracle dump for the compiler's `cumulants(A, r)` former: cumulants via
 /// cumulantsFromMoments, printed per rank in canonical cell order.
@@ -402,7 +402,7 @@ let dumpCumulants (data: float[][]) (rmax: int) =
     for k in 1 .. rmax do
         let cells =
             SymTensor.enumerate d k
-            |> Seq.map (fun labels -> sprintf "%.12g" (SymTensor.get kappa.[k - 1] labels))
+            |> Seq.map (fun labels -> sprintf "%.12g" (SymTensor.get (kappa[k - 1]) labels))
             |> String.concat ", "
         printfn "kappa%d = [%s]" k cells
 
@@ -411,7 +411,7 @@ let dumpCumulants (data: float[][]) (rmax: int) =
 /// X-X-Y cross cumulant) be picked out of packed storage by eye.
 let private printLabeledCells (tensors: SymTensor.T[]) (ranks: int list) =
     for k in ranks do
-        let t = tensors.[k - 1]
+        let t = tensors[k - 1]
         for labels in SymTensor.enumerate t.Dim t.Rank do
             printfn "k%d[%s] = %.12g" k (fmtLabels labels) (SymTensor.get t labels)
 
@@ -420,13 +420,13 @@ let private printLabeledCells (tensors: SymTensor.T[]) (ranks: int list) =
 let isNonCrossing (partition: int list list) : bool =
     let n = partition |> List.sumBy List.length
     let blockOf = Array.zeroCreate n
-    partition |> List.iteri (fun bi block -> block |> List.iter (fun p -> blockOf.[p] <- bi))
+    partition |> List.iteri (fun bi block -> block |> List.iter (fun p -> blockOf[p] <- bi))
     let mutable crossing = false
     for a in 0 .. n - 1 do
         for b in a + 1 .. n - 1 do
             for c in b + 1 .. n - 1 do
                 for d in c + 1 .. n - 1 do
-                    if blockOf.[a] = blockOf.[c] && blockOf.[b] = blockOf.[d] && blockOf.[a] <> blockOf.[b] then
+                    if blockOf[a] = blockOf[c] && blockOf[b] = blockOf[d] && blockOf[a] <> blockOf[b] then
                         crossing <- true
     not crossing
 
@@ -450,11 +450,11 @@ let freeCumulants (data: float[][]) (rmax: int) : SymTensor.T[] =
             for partition in ncMultiBlock do
                 let mutable prod = 1.0
                 for block in partition do
-                    let sub = block |> Array.map (fun pos -> labels.[pos]) |> Array.sort
-                    prod <- prod * SymTensor.get fk.[block.Length - 1] sub
+                    let sub = block |> Array.map (fun pos -> labels[pos]) |> Array.sort
+                    prod <- prod * SymTensor.get (fk[block.Length - 1]) sub
                 correction <- correction + prod
-            SymTensor.set out labels (SymTensor.get mu.[n - 1] labels - correction)
-        fk.[n - 1] <- out
+            SymTensor.set out labels (SymTensor.get (mu[n - 1]) labels - correction)
+        fk[n - 1] <- out
     fk
 
 // ---------------------------------------------------------------------------
@@ -500,7 +500,7 @@ let private normalizedGrid (lo: float) (hi: float) (m: int) (logw: float -> floa
     let mx = lw |> Array.max
     let w =
         Array.init m (fun i ->
-            let t = if System.Double.IsNegativeInfinity lw.[i] then 0.0 else exp (lw.[i] - mx)
+            let t = if System.Double.IsNegativeInfinity (lw[i]) then 0.0 else exp (lw[i] - mx)
             let tr = if i = 0 || i = m - 1 then 0.5 else 1.0
             t * tr)
     let s = Array.sum w
@@ -508,7 +508,7 @@ let private normalizedGrid (lo: float) (hi: float) (m: int) (logw: float -> floa
 
 let private expectOn (xs: float[]) (p: float[]) (g: float -> float) =
     let mutable acc = 0.0
-    for i in 0 .. xs.Length - 1 do acc <- acc + p.[i] * g xs.[i]
+    for i in 0 .. xs.Length - 1 do acc <- acc + p[i] * g (xs[i])
     acc
 
 /// (mean, variance) of the identity coordinate under a normalized grid.
@@ -653,26 +653,26 @@ let private textbookFactor (l3: float) (l4: float) (l5: float) (l6: float) (grou
     let he = Expansion.hermiteTable 12 z
     let mutable acc = 1.0
     if groups >= 1 then
-        acc <- acc + l3 / 6.0 * he.[3]
+        acc <- acc + l3 / 6.0 * he[3]
     if groups >= 2 then
-        acc <- acc + l4 / 24.0 * he.[4] + l3 * l3 / 72.0 * he.[6]
+        acc <- acc + l4 / 24.0 * he[4] + l3 * l3 / 72.0 * he[6]
     if groups >= 3 then
-        acc <- acc + l5 / 120.0 * he.[5] + l3 * l4 / 144.0 * he.[7]
-                   + l3 * l3 * l3 / 1296.0 * he.[9]
+        acc <- acc + l5 / 120.0 * he[5] + l3 * l4 / 144.0 * he[7]
+                   + l3 * l3 * l3 / 1296.0 * he[9]
     if groups >= 4 then
-        acc <- acc + l6 / 720.0 * he.[6]
-                   + (l3 * l5 / 720.0 + l4 * l4 / 1152.0) * he.[8]
-                   + l3 * l3 * l4 / 1728.0 * he.[10]
-                   + l3 * l3 * l3 * l3 / 31104.0 * he.[12]
+        acc <- acc + l6 / 720.0 * he[6]
+                   + (l3 * l5 / 720.0 + l4 * l4 / 1152.0) * he[8]
+                   + l3 * l3 * l4 / 1728.0 * he[10]
+                   + l3 * l3 * l3 * l3 / 31104.0 * he[12]
     acc
 
 let testEdgeworth () =
     section "prototype 5: Edgeworth / Gram-Charlier density"
     // Hermite recurrence spot values
     let he = Expansion.hermiteTable 6 1.5
-    checkClose "He_2(1.5)" 1e-14 1.25 he.[2]
-    checkClose "He_3(1.5)" 1e-14 (1.5 ** 3.0 - 3.0 * 1.5) he.[3]
-    checkClose "He_4(1.5)" 1e-14 (1.5 ** 4.0 - 6.0 * 1.5 ** 2.0 + 3.0) he.[4]
+    checkClose "He_2(1.5)" 1e-14 1.25 (he[2])
+    checkClose "He_3(1.5)" 1e-14 (1.5 ** 3.0 - 3.0 * 1.5) (he[3])
+    checkClose "He_4(1.5)" 1e-14 (1.5 ** 4.0 - 6.0 * 1.5 ** 2.0 + 3.0) (he[4])
     checkClose "He_6(0)" 1e-14 -15.0 (Expansion.hermite 6 0.0)
 
     // 1) A pure Gaussian tower reproduces the exact Gaussian density: every
@@ -876,17 +876,17 @@ let testConjugate () =
     let hs = (shi - slo) / float (ns - 1)
     let mus = Array.init nm (fun i -> mlo + float i * hm)
     let ss = Array.init ns (fun j -> slo + float j * hs)
-    let lw = Array.init nm (fun i -> Array.init ns (fun j -> nigLogw mus.[i] ss.[j]))
+    let lw = Array.init nm (fun i -> Array.init ns (fun j -> nigLogw (mus[i]) (ss[j])))
     let mx = lw |> Array.collect id |> Array.max
     let w =
         Array.init nm (fun i ->
-            Array.init ns (fun j -> simpsonW nm i * simpsonW ns j * exp (lw.[i].[j] - mx)))
+            Array.init ns (fun j -> simpsonW nm i * simpsonW ns j * exp (lw[i][j] - mx)))
     let total = w |> Array.sumBy Array.sum
     let expect2 (g: float -> float -> float) =
         let mutable acc = 0.0
         for i in 0 .. nm - 1 do
             for j in 0 .. ns - 1 do
-                acc <- acc + w.[i].[j] * g mus.[i] (exp ss.[j])
+                acc <- acc + w[i][j] * g (mus[i]) (exp (ss[j]))
         acc / total
     let eMu = expect2 (fun m _ -> m)
     let eMu2 = expect2 (fun m _ -> m * m)
@@ -898,9 +898,9 @@ let testConjugate () =
     checkCloseRel "Normal-InvGamma E[1/sigma2] vs quadrature" 1e-8 1e-10 ePrec (Conjugate.nigMeanPrecision nigPost)
     let nigTower = Conjugate.normalInvGammaPrecisionTower nigPost 4
     checkClose "Normal-InvGamma precision tower kappa_1 = alpha/beta" 1e-13
-               (Conjugate.nigMeanPrecision nigPost) nigTower.[0]
+               (Conjugate.nigMeanPrecision nigPost) (nigTower[0])
     checkClose "Normal-InvGamma precision tower kappa_2 = alpha/beta^2" 1e-13
-               (nigPost.Alpha / (nigPost.Beta ** 2.0)) nigTower.[1]
+               (nigPost.Alpha / (nigPost.Beta ** 2.0)) (nigTower[1])
 
 // ---------------------------------------------------------------------------
 
@@ -972,8 +972,8 @@ let main argv =
         let pushed = Dist.affine w [| 0.0; 0.0 |] distA2
         for k in 1 .. 3 do
             let cells =
-                SymTensor.enumerate pushed.Kappa.[k - 1].Dim pushed.Kappa.[k - 1].Rank
-                |> Seq.map (fun labels -> sprintf "%.12g" (SymTensor.get pushed.Kappa.[k - 1] labels))
+                SymTensor.enumerate (pushed.Kappa[k - 1].Dim) (pushed.Kappa[k - 1].Rank)
+                |> Seq.map (fun labels -> sprintf "%.12g" (SymTensor.get (pushed.Kappa[k - 1]) labels))
                 |> String.concat ", "
             printfn "kp%d = [%s]" k cells
 
@@ -994,8 +994,8 @@ let main argv =
         let pushedB = Dist.affine w [| 0.0; 0.0 |] distB3
         for k in 1 .. 3 do
             let cells =
-                SymTensor.enumerate pushedB.Kappa.[k - 1].Dim pushedB.Kappa.[k - 1].Rank
-                |> Seq.map (fun labels -> sprintf "%.12g" (SymTensor.get pushedB.Kappa.[k - 1] labels))
+                SymTensor.enumerate (pushedB.Kappa[k - 1].Dim) (pushedB.Kappa[k - 1].Rank)
+                |> Seq.map (fun labels -> sprintf "%.12g" (SymTensor.get (pushedB.Kappa[k - 1]) labels))
                 |> String.concat ", "
             printfn "kp%d = [%s]" k cells
 
@@ -1004,8 +1004,8 @@ let main argv =
         let fk = freeCumulants b3 4
         for k in 1 .. 4 do
             let cells =
-                SymTensor.enumerate fk.[k - 1].Dim fk.[k - 1].Rank
-                |> Seq.map (fun labels -> sprintf "%.12g" (SymTensor.get fk.[k - 1] labels))
+                SymTensor.enumerate (fk[k - 1].Dim) (fk[k - 1].Rank)
+                |> Seq.map (fun labels -> sprintf "%.12g" (SymTensor.get (fk[k - 1]) labels))
                 |> String.concat ", "
             printfn "fk%d = [%s]" k cells
         0
@@ -1020,7 +1020,7 @@ let main argv =
         // J1: univariate g(x) = x^2 on A1, order-6 dist, q = 3 strict.
         let a1 = [| 1.0; 2.0; 4.0; 6.0; 0.0; 3.0 |]
         let distA1 : Dist.T = { Dim = 1; Order = 6; Kappa = computeCumulants [| a1 |] 6 }
-        let m1 = SymTensor.get distA1.Kappa.[0] [| 0 |]
+        let m1 = SymTensor.get (distA1.Kappa[0]) [| 0 |]
         printfn "-- J1: x^2 on A1=[1,2,4,6,0,3], dist order 6, q=3 strict"
         printfn "jet1 = [%s]" (fmt (Dist.jetPushforward distA1 (m1 * m1) (univJet [| 2.0 * m1; 2.0 |]) 3 false))
         printfn "ref1 = [%s] (cumulants of the squared data -- must agree)"
@@ -1028,8 +1028,8 @@ let main argv =
         // J2: bivariate g(x,y) = x*y on data B, order-6 dist, q = 3 strict.
         let b = [| [| 1.0; 2.0; 4.0 |]; [| 3.0; 5.0; 4.0 |] |]
         let distB6 : Dist.T = { Dim = 2; Order = 6; Kappa = computeCumulants b 6 }
-        let mx = SymTensor.get distB6.Kappa.[0] [| 0 |]
-        let my = SymTensor.get distB6.Kappa.[0] [| 1 |]
+        let mx = SymTensor.get (distB6.Kappa[0]) [| 0 |]
+        let my = SymTensor.get (distB6.Kappa[0]) [| 1 |]
         let jd1 = SymTensor.create 2 1
         SymTensor.set jd1 [| 0 |] my
         SymTensor.set jd1 [| 1 |] mx
@@ -1038,7 +1038,7 @@ let main argv =
         printfn "-- J2: x*y on B=[[1,2,4],[3,5,4]], dist order 6, q=3 strict"
         printfn "jet2 = [%s]" (fmt (Dist.jetPushforward distB6 (mx * my) [| jd1; jd2 |] 3 false))
         printfn "ref2 = [%s] (cumulants of the product data -- must agree)"
-            (fmt { Dim = 1; Order = 3; Kappa = computeCumulants [| Array.map2 (*) b.[0] b.[1] |] 3 })
+            (fmt { Dim = 1; Order = 3; Kappa = computeCumulants [| Array.map2 (*) (b[0]) (b[1]) |] 3 })
         // J3: the same x*y jet but the dist carries only order 4 -- CLOSED
         // mode (q*s = 6 > 4; partition blocks past order 4 are dropped).
         let distB4 : Dist.T = { Dim = 2; Order = 4; Kappa = computeCumulants b 4 }
@@ -1055,7 +1055,7 @@ let main argv =
         // which is exactly the corpus flat-ArrayLit cell order.
         let fmtJoint (dist: Dist.T) (k: int) =
             SymTensor.enumerate dist.Dim k
-            |> Seq.map (fun labels -> sprintf "%.12g" (SymTensor.get dist.Kappa.[k - 1] labels))
+            |> Seq.map (fun labels -> sprintf "%.12g" (SymTensor.get (dist.Kappa[k - 1]) labels))
             |> String.concat ", "
         let jv1sum = SymTensor.create 2 1
         SymTensor.set jv1sum [| 0 |] 1.0
@@ -1065,7 +1065,7 @@ let main argv =
         printfn "-- J5: (x+y, x*y) on B, dist order 6, q=3 strict (joint output)"
         let jv5 = Dist.jetPushforwardVec distB6 g0v jetsV 3 false
         for k in 1 .. 3 do printfn "jv5_k%d = [%s]" k (fmtJoint jv5 k)
-        let transformed = [| Array.map2 (+) b.[0] b.[1]; Array.map2 (*) b.[0] b.[1] |]
+        let transformed = [| Array.map2 (+) (b[0]) (b[1]); Array.map2 (*) (b[0]) (b[1]) |]
         let rv5 : Dist.T = { Dim = 2; Order = 3; Kappa = computeCumulants transformed 3 }
         for k in 1 .. 3 do printfn "rv5_k%d = [%s] (cumulants of transformed data -- must agree)" k (fmtJoint rv5 k)
         printfn "-- J6: (x+y, x*y) on B, dist order 4, q=3 CLOSED"

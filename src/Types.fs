@@ -31,6 +31,18 @@ type KernelSignParity =
     | KspEven     // provably f(.., -x, ..) =  f(.., x, ..) in that parameter
     | KspUnknown  // neither provable
 
+/// Is a two-parameter kernel ASSOCIATIVE, as a fold's reorder licence needs
+/// (ledger G444): f(f(a, b), c) = f(a, f(b, c)) over the integers / reals,
+/// rounding not a counterexample (the licensed-fold policy). Judged by
+/// Deduce.proveFoldAssociative where a callable is lowered with a `comm`
+/// licence and a body that is not a builtin operator; read by
+/// CodeGenExprSupport.foldReorderLicensed, the one fold admission.
+type FoldAssociativity =
+    /// Not judged: no clause licence to stand on, or a builtin operator body.
+    | FoldAssocUnjudged
+    | FoldAssocProved of how: string
+    | FoldAssocNotProved of why: string
+
 /// Placement (membership + ranking) class for index types -- the Level-1
 /// axis, orthogonal to the symmetry-transform axis (SymmetryClass): which
 /// tuples are stored and how a tuple ranks to a flat offset.
@@ -120,16 +132,86 @@ type ArrayIdentity =
     /// fails closed to the operand's own `AIDVariable` whenever the class is
     /// not proved.
     | AIDAlias of root: ArrayIdentity * name: string
+    /// A STRUCTURAL VIEW of the array `root` (plan-identity-transpose-compute,
+    /// "What to implement in Blade" step 1; formalism 8.3): the value a chain
+    /// of transposes, whole-array negations and conjugations reads from ONE
+    /// stable version of `root`, as the chain's SUMMARY -- base component k
+    /// reads the view's axis `perm[k]`, and each cell is negated / conjugated
+    /// iff the chain does so an odd number of times
+    /// (StructuralTransform.summarize; proofs/BladeStructuralAB.v `key`). Two
+    /// views are one array exactly when root, permutation and action agree. A
+    /// NEUTRAL chain (identity permutation, no action) is never spelled with
+    /// this case: it IS `root`. Minted by TypeCheckSupport.operandIdentity
+    /// alone, which proves the root stable first and fails closed to a fresh
+    /// identity otherwise; always under an `AIDAlias` carrying the operand as
+    /// written, so no consumer mistakes the operand for the bare root.
+    | AIDMapped of root: ArrayIdentity * perm: int list * negated: bool * conjugated: bool
+    /// A RELATED operand (plan-identity-transpose-compute, "What to implement
+    /// in Blade" step 2; formalism 8.3 "Relative views"; rule `relative-action
+    /// v1`): the operand IS `self` -- a different array from `anchor`, read
+    /// by position like any other -- and a proved law of the consuming kernel
+    /// makes the pair space over (`anchor`, `self`) symmetric, so the two
+    /// positions form ONE GROUP for output storage and iteration. Only
+    /// `sameGroupIdentity` (IRLoopStructure's grouping) reads the anchor;
+    /// `sameIdentity` reads `self`, so every "same cells" question -- `gram`'s
+    /// same-array form, a sharing partition, the wreath tie -- still sees two
+    /// arrays. Minted by TypeCheckInferApply.relativeActionIdentities alone.
+    | AIDRelated of anchor: ArrayIdentity * self: ArrayIdentity
+    /// A MIRROR CERTIFICATE on an operand of a COMPUTED application whose
+    /// declared layout is dense (plan-identity-transpose-compute, "What to
+    /// implement in Blade" steps 3 to 5; formalism 8.3 "Private mirrors"; rule
+    /// `private-mirror v1`): the operand IS `self`, its own array AND its own
+    /// group -- the application is the dense elaboration, every pair
+    /// evaluated, and the interpreter evaluates it so -- and the pair space
+    /// over (`anchor`, `self`) is PROVED exactly symmetric with a kernel that
+    /// cannot fail, so the compiled lanes may compute the inclusive triangle
+    /// and reconstruct the dense layout (OptimizePrivateMirror.selectModule,
+    /// the one reader of the anchor; the twin it makes keeps the certificate
+    /// inside its `AIDRelated`, which is how the interpreter's entry turns it
+    /// back). `sameIdentity` and `groupIdentity` read `self`.
+    /// Minted by TypeCheckInferApply.privateMirrorCertificate alone.
+    | AIDMirror of anchor: ArrayIdentity * self: ArrayIdentity
 
 /// Check if two array identities are the same
 let rec sameIdentity a b =
     match a, b with
+    | AIDRelated (_, s), _ | AIDMirror (_, s), _ -> sameIdentity s b
+    | _, AIDRelated (_, s) | _, AIDMirror (_, s) -> sameIdentity a s
     | AIDAlias (r, _), _ -> sameIdentity r b
     | _, AIDAlias (r, _) -> sameIdentity a r
+    | AIDMapped (r1, p1, n1, c1), AIDMapped (r2, p2, n2, c2) ->
+        p1 = p2 && n1 = n2 && c1 = c2 && sameIdentity r1 r2
     | AIDVariable n1, AIDVariable n2 -> n1 = n2
     | AIDParameter (n1, i1), AIDParameter (n2, i2) -> n1 = n2 && i1 = i2
     | AIDLiteral id1, AIDLiteral id2 -> id1 = id2
     | _ -> false
+
+/// The identity an operand GROUPS under for output storage and iteration: a
+/// related operand's anchor, anything else itself.
+let rec groupIdentity (a: ArrayIdentity) : ArrayIdentity =
+    match a with
+    | AIDRelated (anchor, _) -> groupIdentity anchor
+    | AIDMirror (_, self) -> groupIdentity self
+    | _ -> a
+
+/// Do two operands form one storage / iteration group? The same array, or a
+/// pair a proved kernel law relates (AIDRelated). NOT a statement that they
+/// hold the same cells: only the grouping rule may ask this.
+let sameGroupIdentity (a: ArrayIdentity) (b: ArrayIdentity) : bool =
+    sameIdentity (groupIdentity a) (groupIdentity b)
+
+/// An identity spelled for a decision record or a diagnostic: the operand as
+/// written (a variable, an alias, a parameter), or the structural view's
+/// summary over its root.
+let rec identityText (a: ArrayIdentity) : string =
+    match a with
+    | AIDVariable n | AIDAlias (_, n) | AIDParameter (n, _) -> n
+    | AIDLiteral id -> $"<literal #{id}>"
+    | AIDRelated (_, s) | AIDMirror (_, s) -> identityText s
+    | AIDMapped (r, perm, neg, conj) ->
+        let axes = perm |> List.map string |> String.concat ", "
+        let acts = (if neg then ", negated" else "") + (if conj then ", conjugated" else "")
+        $"{identityText r} under axes [{axes}]{acts}"
 
 /// A PROVIDER VARIABLE's array identity (plan-identity-transpose-compute 2.7):
 /// the STORE it belongs to and its name in that store. `storeKey` is minted
@@ -157,7 +239,7 @@ module StoredAliasIdentity =
           Root: string
           RootId: IRId
           Verdict: Result<string list, string> }
-    let private cell = new System.Threading.AsyncLocal<System.Collections.Generic.List<Entry>>()
+    let private cell = new System.Threading.AsyncLocal<System.Collections.Generic.List<Entry> | null>()
     let reset () = cell.Value <- System.Collections.Generic.List<Entry>()
     let record (e: Entry) =
         match cell.Value with
@@ -250,6 +332,18 @@ let ixKindSentinel (k: IxKind) : string option =
     | IxKErrorPgIrrepsBadSpec -> Some "__error_pgirreps_bad_spec"
     | IxKErrorTreeBadShape -> Some "__error_tree_bad_shape"
 
+/// A kind whose slot is ONE DENSE COORDINATE, 0 .. extent - 1, whatever the
+/// kind says about the axis: an ordinary index type, the irreps spaces (dense by
+/// design, one flat axis of the spec's total dimension) and a `sequence` /
+/// `replicate` axis (one dense pool). A subscript into such a slot is judged by
+/// formalism 3.10 like any other: a literal at compile time, a computed one
+/// proven or checked. Their `__` tags are parameters of the kind, not the name
+/// of a compiler buffer.
+let isDenseAxisKind (k: IxKind) : bool =
+    match k with
+    | IxKPlain | IxKIrreps | IxKPgIrreps | IxKSeq -> true
+    | _ -> false
+
 // IrrepsIdx tag encoding: the spec payload rides IN the Tag string. Tag
 // equality is already index-space identity everywhere, so no side registry
 // or new IRIndexTypeG field is needed. Format: "__irreps:<name>:<payload>",
@@ -266,12 +360,13 @@ let mkIrrepsTag (aliasName: string option) (spec: (int * int * int) list) : stri
 
 /// Parse an irreps Tag back into (alias name option, (l, parity, mult) list).
 /// Total: any string not produced by mkIrrepsTag yields None.
-let (|IrrepsTag|_|) (tag: string) : (string option * (int * int * int) list) option =
-    if not (tag.StartsWith irrepsTagPrefix) then None
+[<return: Struct>]
+let (|IrrepsTag|_|) (tag: string) : (string option * (int * int * int) list) voption =
+    if not (tag.StartsWith irrepsTagPrefix) then ValueNone
     else
         let rest = tag.Substring irrepsTagPrefix.Length
         match rest.IndexOf ':' with
-        | -1 -> None
+        | -1 -> ValueNone
         | sep ->
             let name = rest.Substring(0, sep)
             let entryOf (s: string) =
@@ -283,8 +378,8 @@ let (|IrrepsTag|_|) (tag: string) : (string option * (int * int * int) list) opt
                 | _ -> None
             let entries = rest.Substring(sep + 1).Split '|' |> Array.toList |> List.map entryOf
             if List.forall Option.isSome entries then
-                Some ((if name = "" then None else Some name), List.map Option.get entries)
-            else None
+                ValueSome ((if name = "" then None else Some name), List.map Option.get entries)
+            else ValueNone
 
 // PgIrrepsIdx tag encoding -- the SECOND block-spec member, same discipline
 // as the irreps tag but a DELIBERATELY SEPARATE format (O(3) `__irreps:` is
@@ -308,17 +403,18 @@ let mkPgIrrepsTag (group: string) (aliasName: string option) (spec: (string * in
 
 /// Parse a pg-irreps Tag back into (group, alias name option, (LABEL, mult) list).
 /// Total: any string not produced by mkPgIrrepsTag yields None.
-let (|PgIrrepsTag|_|) (tag: string) : (string * string option * (string * int) list) option =
-    if not (tag.StartsWith pgIrrepsTagPrefix) then None
+[<return: Struct>]
+let (|PgIrrepsTag|_|) (tag: string) : (string * string option * (string * int) list) voption =
+    if not (tag.StartsWith pgIrrepsTagPrefix) then ValueNone
     else
         let rest = tag.Substring pgIrrepsTagPrefix.Length
         match rest.IndexOf ':' with
-        | -1 -> None
+        | -1 -> ValueNone
         | sepG ->
             let group = rest.Substring(0, sepG)
             let rest2 = rest.Substring(sepG + 1)
             match rest2.IndexOf ':' with
-            | -1 -> None
+            | -1 -> ValueNone
             | sepN ->
                 let name = rest2.Substring(0, sepN)
                 let entryOf (s: string) =
@@ -330,8 +426,8 @@ let (|PgIrrepsTag|_|) (tag: string) : (string * string option * (string * int) l
                     | _ -> None
                 let entries = rest2.Substring(sepN + 1).Split '|' |> Array.toList |> List.map entryOf
                 if group <> "" && List.forall Option.isSome entries then
-                    Some (group, (if name = "" then None else Some name), List.map Option.get entries)
-                else None
+                    ValueSome (group, (if name = "" then None else Some name), List.map Option.get entries)
+                else ValueNone
 
 // TreeIdx tag encoding -- the THIRD parameterized-tag member, and the same
 // discipline as the two above for the same reason: tag equality is already
@@ -356,16 +452,17 @@ let mkTreeTag (aliasName: string option) (degrees: int list) : string =
 
 /// Parse a tree Tag back into (alias name option, preorder degree sequence).
 /// Total: any string not produced by mkTreeTag yields None.
-let (|TreeTag|_|) (tag: string) : (string option * int list) option =
-    if not (tag.StartsWith treeTagPrefix) then None
+[<return: Struct>]
+let (|TreeTag|_|) (tag: string) : (string option * int list) voption =
+    if not (tag.StartsWith treeTagPrefix) then ValueNone
     else
         let rest = tag.Substring treeTagPrefix.Length
         match rest.IndexOf ':' with
-        | -1 -> None
+        | -1 -> ValueNone
         | sep ->
             let name = rest.Substring(0, sep)
             let body = rest.Substring(sep + 1)
-            if body = "" then None
+            if body = "" then ValueNone
             else
                 let entries =
                     body.Split ',' |> Array.toList
@@ -374,8 +471,8 @@ let (|TreeTag|_|) (tag: string) : (string option * int list) option =
                         | true, v when v >= 0 -> Some v
                         | _ -> None)
                 if List.forall Option.isSome entries then
-                    Some ((if name = "" then None else Some name), List.map Option.get entries)
-                else None
+                    ValueSome ((if name = "" then None else Some name), List.map Option.get entries)
+                else ValueNone
 
 // Product-frame tag encoding. A COMPACT record deduced over one identity
 // group of a MULTI-DIMENSIONAL array (`object_for(comoment) <@> (G, G, G)`
@@ -419,11 +516,12 @@ let mkProductTag (factors: (string option * int64 option) list) : string =
 
 /// Parse a product Tag back into its factors. Total: any string not produced
 /// by mkProductTag yields None.
-let (|ProductTag|_|) (tag: string) : (string option * int64 option) list option =
-    if not (tag.StartsWith productTagPrefix) then None
+[<return: Struct>]
+let (|ProductTag|_|) (tag: string) : (string option * int64 option) list voption =
+    if not (tag.StartsWith productTagPrefix) then ValueNone
     else
         let body = tag.Substring productTagPrefix.Length
-        if body = "" then None
+        if body = "" then ValueNone
         else
             let entries =
                 body.Split '|' |> Array.toList
@@ -439,7 +537,7 @@ let (|ProductTag|_|) (tag: string) : (string option * int64 option) list option 
                             match System.Int64.TryParse ext with
                             | true, v -> Some (nameOpt, Some v)
                             | _ -> None)
-            if List.forall Option.isSome entries then Some (List.map Option.get entries) else None
+            if List.forall Option.isSome entries then ValueSome (List.map Option.get entries) else ValueNone
 
 /// Does this Tag carry a product frame?
 let isProductTag (tag: string) : bool = tag.StartsWith productTagPrefix
@@ -452,6 +550,22 @@ let isProductTag (tag: string) : bool = tag.StartsWith productTagPrefix
 /// product-framed group's coordinates are range-checked like a named slot's,
 /// where a sentinel's placeholder extent is not trusted.
 let isKindSentinelTag (tag: string) : bool = tag.StartsWith "__" && not (isProductTag tag)
+
+/// A Tag the COMPILER writes, as opposed to the name of an index type the
+/// author declared under the `__` prefix (`type __L = Idx<3>`, G409). A closed
+/// list: the kind sentinels below, and every tag with a payload (`__halowin|..`,
+/// `__irreps:..`, `__prod|..`, a store's `__icaxis|..`), which no identifier
+/// can spell.
+let isCompilerTag (tag: string) : bool =
+    tag.StartsWith "__"
+    && (tag |> Seq.exists (fun c -> not (System.Char.IsLetterOrDigit c || c = '_'))
+        || tag.StartsWith "__error_"
+        || (match tag with
+            | "__anon" | "__seq" | "__orbidx" | "__group_outer" | "__group_member"
+            | "__compoundidx" | "__compoundidx_dynamic" | "__sparseidx"
+            | "__raggedidx" | "__raggedidx_inline" | "__raggedidx_opaque"
+            | "__depidx" | "__depidx_outer" | "__depidx_inner" -> true
+            | _ -> false))
 
 // Halo window tag encoding. Like IrrepsIdx, the payload rides IN the Tag:
 // "__halowin|<k>:<innerName>|<o1,o2,..>", <k> = 'd' (dense inner) or 'c'
@@ -468,20 +582,26 @@ let haloWinTagPrefix = "__halowin|"
 /// post-zonk subscript sweep recognize the cast by this name (formalism 3.10).
 let indexCastBindingPrefix = "__idxcast"
 
+/// The names the INTERIOR of a product recurrence's front mints (TypeCheckDomainInduction, rule `rec-front-interior`): its
+/// cell loop's variable and its coordinates, which the front's interval proof places inside the domain. No user can spell
+/// the `$`, so an index cast of such a name needs no run-time check.
+let frontInteriorPrefix = "__front_interior$"
+
 /// Parse a halo window Tag into (isCompound, inner alias name, offset list).
 /// Total: any string not shaped like a halo tag yields None.
-let (|HaloWinTag|_|) (tag: string) : (bool * string * int list) option =
-    if not (tag.StartsWith haloWinTagPrefix) then None
+[<return: Struct>]
+let (|HaloWinTag|_|) (tag: string) : (bool * string * int list) voption =
+    if not (tag.StartsWith haloWinTagPrefix) then ValueNone
     else
         match tag.Split '|' with
-        | [| _; marked; csv |] when marked.Length >= 2 && (marked.[0] = 'd' || marked.[0] = 'c') && marked.[1] = ':' ->
+        | [| _; marked; csv |] when marked.Length >= 2 && (marked[0] = 'd' || marked[0] = 'c') && marked[1] = ':' ->
             let offs =
                 csv.Split ',' |> Array.toList
                 |> List.map (fun s -> match System.Int32.TryParse s with true, v -> Some v | _ -> None)
             if List.forall Option.isSome offs && not offs.IsEmpty then
-                Some (marked.[0] = 'c', marked.Substring 2, List.map Option.get offs)
-            else None
-        | _ -> None
+                ValueSome (marked[0] = 'c', marked.Substring 2, List.map Option.get offs)
+            else ValueNone
+        | _ -> ValueNone
 
 /// The halo ACCESS DESCRIPTION (docs/plans/structural/02, section 2.1): which
 /// input ordinals one output ordinal's window may read. Parsed ONCE from the
@@ -556,8 +676,8 @@ module SegmentTable =
     type Runs =
         | UniformRuns of extent: int64 * edge: int64
         | ExplicitRuns of offsets: int64 list
-    let private table = new AsyncLocal<Map<string, Runs>>()
-    let private entries () = match box table.Value with null -> Map.empty | _ -> table.Value
+    let private table = new AsyncLocal<Map<string, Runs> | null>()
+    let private entries () = match table.Value with null -> Map.empty | v -> v
     let record (alias: string) (offsets: int64 list) = table.Value <- Map.add alias (ExplicitRuns offsets) (entries ())
     let recordUniform (alias: string) (extent: int64) (edge: int64) =
         table.Value <- Map.add alias (UniformRuns (extent, edge)) (entries ())
@@ -569,7 +689,7 @@ module SegmentTable =
         | ExplicitRuns offsets -> offsets
         | UniformRuns (n, k) ->
             if n < 0L || k <= 0L || (n > 0L && k > n) then
-                invalidArg "runs" "invalid uniform segmentation extent/edge"
+                Blade.Failure.internalError "segmentation" $"invalid uniform segmentation extent/edge (extent {n}, edge {k})"
             if n = 0L then [0L; 0L]
             else
                 let rec loop at acc =
@@ -602,7 +722,7 @@ module TypeOrigins =
         | Some m when m <> "" && not (source.StartsWith "__") -> m + "." + source
         | _ -> source
     let record (identity: string) (moduleName: string) (source: string) =
-        if identity <> source then table.[identity] <- (moduleName, source)
+        if identity <> source then table[identity] <- (moduleName, source)
     let tryFind (identity: string) : (string * string) option =
         match table.TryGetValue identity with
         | true, v -> Some v
@@ -642,49 +762,17 @@ type PrivateSpoolPolicy = {
     ResidentBytes: uint64
 }
 
-/// SCRATCH REUSE ACROSS BARRIERS (plan-fortran-killer-2 section 4, gate 2):
-/// the plan `Blade.Optimize.planPoolReuse` computes per function body and
-/// codegen consumes. A let whose fresh dense pool has the same element type
-/// and literal extents as an earlier, DEAD, unaliased pool in the same body
-/// takes that pool instead of allocating -- `Donors` maps the reuser's let id
-/// to the ROOT let whose `allocate<>` it inherits; `ReturnDonors` does the
-/// same for a body's return position, keyed by the callable's id;
-/// `CurrentReturnDonor` is the one for the body codegen is emitting.
-/// Codegen applies the plan by rewriting the reuser's emitted declaration
-/// (`CodeGenLoopNest.rewritePoolAlias`) and sparing the right scope free.
-/// AsyncLocal like SegmentTable; reset once per program, in
-/// `lowerTypedProgram`, because let ids restart per compile.
-module PoolReuseTable =
-    open System.Threading
-    type State =
-        { Donors: Map<IRId, IRId>
-          ReturnDonors: Map<IRId, IRId>
-          CurrentReturnDonor: IRId option }
-    let private empty =
-        { Donors = Map.empty; ReturnDonors = Map.empty; CurrentReturnDonor = None }
-    let private cell = new AsyncLocal<State>()
-    let private get () = match box cell.Value with null -> empty | _ -> cell.Value
-    let reset () = cell.Value <- empty
-    let record (reuser: IRId) (donor: IRId) = cell.Value <- { get () with Donors = Map.add reuser donor (get ()).Donors }
-    let tryDonor (reuser: IRId) : IRId option = Map.tryFind reuser (get ()).Donors
-    let donors () : Map<IRId, IRId> = (get ()).Donors
-    let recordReturn (func: IRId) (donor: IRId) = cell.Value <- { get () with ReturnDonors = Map.add func donor (get ()).ReturnDonors }
-    let tryReturnDonor (func: IRId) : IRId option = Map.tryFind func (get ()).ReturnDonors
-    let returnDonors () : Map<IRId, IRId> = (get ()).ReturnDonors
-    let setCurrentReturnDonor (d: IRId option) = cell.Value <- { get () with CurrentReturnDonor = d }
-    let currentReturnDonor () : IRId option = (get ()).CurrentReturnDonor
-
 /// The center's first valid ordinal for a halo slot (a projection of the
 /// record; kept for its call sites).
 let haloStartOffsetOfTag (tag: string) : int64 option =
-    haloAccessOfTag tag |> Option.map (fun h -> h.Start)
+    haloAccessOfTag tag |> Option.map _.Start
 
 /// Interior loss of a halo slot (a projection of the record; kept for its
 /// call sites). Dense slots fold this into the extent at typecheck; compound
 /// slots (whose extent is the runtime mask cardinality) subtract it at the
 /// loop bound.
 let haloShrinkOfTag (tag: string) : int64 option =
-    haloAccessOfTag tag |> Option.map (fun h -> h.Shrink)
+    haloAccessOfTag tag |> Option.map _.Shrink
 
 // Provider PACKED-POOL provenance tags (icechunk plan section 5.3).
 //
@@ -938,7 +1026,7 @@ let private normScale (num: bigint) (den: bigint) (consts: Map<string, int>) : U
     if den.IsZero then
         // Only reachable from `x / 0` in a unit RHS; the parser rejects a
         // zero literal before this, so this is a belt-and-braces invariant.
-        failwith "unit scale: zero denominator"
+        Blade.Failure.internalError "units" "unit scale: zero denominator"
     let signFix = if den.Sign < 0 then bigint -1 else bigint 1
     let num = num * signFix
     let den = abs den
@@ -1421,11 +1509,30 @@ and LoopTypeG<'Ext> = {
     KernelType: IRTypeG<'Ext> option  // Type of bound kernel (for ObjectLoop)
 }
 
+/// ONE unit annotation or index tag around a type: the wrapped type (cleanup
+/// K11). Does NOT strip a second wrapper (`Tagged (Tagged t)` does) and does
+/// not match an unwrapped type.
+[<return: Struct>]
+let (|Tagged|_|) (ty: IRTypeG<'Ext>) : IRTypeG<'Ext> voption =
+    match ty with
+    | IRTUnitAnnotated (inner, _) | IRTIdxTagged (inner, _) -> ValueSome inner
+    | _ -> ValueNone
+
+/// An integer scalar tagged with a NAMED index type, `Nat<I>` over Int64 or
+/// Int32: the index type's name (cleanup K11). Does NOT match an anonymous
+/// index tag, a tagged non-integer scalar, or a unit-annotated integer.
+[<return: Struct>]
+let (|IntTaggedIndex|_|) (ty: IRTypeG<'Ext>) : string voption =
+    match ty with
+    | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), IRefNamed name) -> ValueSome name
+    | _ -> ValueNone
+
 /// Render an IxKIrreps record's identity for diagnostics: the round-trippable
 /// `IrrepsIdx<[(l, p, m), ...]>`, prefixed with the alias if present. None
 /// for non-irreps records (a pre-match arm ahead of Symmetry dispatch).
-let (|IrrepsIdxLike|_|) (ix: IRIndexTypeG<'Ext>) : string option =
-    if ix.IxKind <> IxKIrreps then None
+[<return: Struct>]
+let (|IrrepsIdxLike|_|) (ix: IRIndexTypeG<'Ext>) : string voption =
+    if ix.IxKind <> IxKIrreps then ValueNone
     else
         match ix.Tag with
         | Some (IrrepsTag (nameOpt, triples)) ->
@@ -1434,20 +1541,21 @@ let (|IrrepsIdxLike|_|) (ix: IRIndexTypeG<'Ext>) : string option =
                 |> List.map (fun (l, p, m) -> $"({l}, {p}, {m})")
                 |> String.concat ", "
             let core = $"IrrepsIdx<[{payload}]>"
-            Some (match nameOpt with
-                  | Some n -> $"{n} (= {core})"
-                  | None -> core)
+            ValueSome (match nameOpt with
+                       | Some n -> $"{n} (= {core})"
+                       | None -> core)
         | _ ->
             // Kind says irreps but the tag is missing/unparseable -- a state
             // validateIR rejects; render a placeholder rather than crash.
-            Some "IrrepsIdx<?>"
+            ValueSome "IrrepsIdx<?>"
 
 /// The pg sibling of `IrrepsIdxLike`: renders `PgIrrepsIdx<C4, [("A", 1),
 /// ("E", 2)]>`, prefixed with the alias if present. NOT merged with
 /// IrrepsIdxLike -- they render differently (group is part of pg identity;
 /// labels are names, not (l, parity) integers) and diagnostics show both.
-let (|PgIrrepsIdxLike|_|) (ix: IRIndexTypeG<'Ext>) : string option =
-    if ix.IxKind <> IxKPgIrreps then None
+[<return: Struct>]
+let (|PgIrrepsIdxLike|_|) (ix: IRIndexTypeG<'Ext>) : string voption =
+    if ix.IxKind <> IxKPgIrreps then ValueNone
     else
         match ix.Tag with
         | Some (PgIrrepsTag (group, nameOpt, entries)) ->
@@ -1456,29 +1564,30 @@ let (|PgIrrepsIdxLike|_|) (ix: IRIndexTypeG<'Ext>) : string option =
                 |> List.map (fun (label, m) -> $"(\"{label}\", {m})")
                 |> String.concat ", "
             let core = $"PgIrrepsIdx<{group}, [{payload}]>"
-            Some (match nameOpt with
-                  | Some n -> $"{n} (= {core})"
-                  | None -> core)
-        | _ -> Some "PgIrrepsIdx<?>"
+            ValueSome (match nameOpt with
+                       | Some n -> $"{n} (= {core})"
+                       | None -> core)
+        | _ -> ValueSome "PgIrrepsIdx<?>"
 
 /// Render an IxKTree record's identity for diagnostics and type echo: the
 /// round-trippable `TreeIdx<[2, 2, 0, 0, 3, 0, 0, 0]>`, prefixed with the alias
 /// if present. None for non-tree records (a pre-match arm ahead of Symmetry
 /// dispatch, exactly like the two block-spec projections above).
-let (|TreeIdxLike|_|) (ix: IRIndexTypeG<'Ext>) : string option =
-    if ix.IxKind <> IxKTree then None
+[<return: Struct>]
+let (|TreeIdxLike|_|) (ix: IRIndexTypeG<'Ext>) : string voption =
+    if ix.IxKind <> IxKTree then ValueNone
     else
         match ix.Tag with
         | Some (TreeTag (nameOpt, degrees)) ->
             let payload = degrees |> List.map string |> String.concat ", "
             let core = $"TreeIdx<[{payload}]>"
-            Some (match nameOpt with
-                  | Some n -> $"{n} (= {core})"
-                  | None -> core)
+            ValueSome (match nameOpt with
+                       | Some n -> $"{n} (= {core})"
+                       | None -> core)
         | _ ->
             // Kind says tree but the tag is missing/unparseable -- a state
             // validateIR rejects; render a placeholder rather than crash.
-            Some "TreeIdx<?>"
+            ValueSome "TreeIdx<?>"
 
 // ---------------------------------------------------------------------------
 // Enumerable constrained domains (docs/plans/structural/06)
@@ -1497,13 +1606,22 @@ let (|TreeIdxLike|_|) (ix: IRIndexTypeG<'Ext>) : string option =
 // ---------------------------------------------------------------------------
 
 /// `Const + Σ coef * x_level` over EARLIER levels.
-type DomainAffine = { Const: int64; Coefs: (int * int64) list }
+/// Positive divisor rounds down, negative rounds up by its magnitude.
+/// This avoids the overflowing (n + d - 1) spelling at signed boundaries.
+type DomainAffine = { Const: int64; Coefs: (int * int64) list; Divisor: int64 }
+
+let domainQuotient (d: int64) (n: int64) =
+    if d = 1L then n else
+    let m = abs d
+    let r = n % m
+    n / m + (if d > 0L && r < 0L then -1L elif d < 0L && r > 0L then 1L else 0L)
+
 
 /// One end of a level's interval: a lower bound is the MAX of its forms, an
 /// upper the MIN (a level always has at least its box bound).
 type DomainBound = DomainAffine list
 
-type DomainLevel = { Field: string; Lo: DomainBound; Hi: DomainBound }
+type DomainLevel = { Field: string; Axis: string option; Lo: DomainBound; Hi: DomainBound }
 
 type DomainPlan = {
     Name: string
@@ -1514,7 +1632,7 @@ type DomainPlan = {
 }
 
 let domainAffineValue (f: DomainAffine) (prefix: int64[]) : int64 =
-    f.Coefs |> List.fold (fun acc (j, a) -> acc + a * prefix.[j]) f.Const
+    f.Coefs |> List.fold (fun acc (j, a) -> acc + a * prefix[j]) f.Const |> domainQuotient f.Divisor
 
 let domainLower (b: DomainBound) (prefix: int64[]) : int64 =
     b |> List.map (fun f -> domainAffineValue f prefix) |> List.fold max System.Int64.MinValue
@@ -1531,11 +1649,11 @@ let enumerateDomain (plan: DomainPlan) : int64[] list =
     let rec go (k: int) =
         if k = r then out.Add (Array.copy prefix)
         else
-            let lo = domainLower levels.[k].Lo prefix
-            let hi = domainUpper levels.[k].Hi prefix
+            let lo = domainLower (levels[k].Lo) prefix
+            let hi = domainUpper (levels[k].Hi) prefix
             let mutable v = lo
             while v <= hi do
-                prefix.[k] <- v
+                prefix[k] <- v
                 go (k + 1)
                 v <- v + 1L
     if r > 0 then go 0
@@ -1550,14 +1668,14 @@ let domainCardOf (levels: DomainLevel list) : int64 =
     else
     let prefix = Array.zeroCreate<int64> r
     let rec go (k: int) : int64 =
-        let lo = domainLower levels.[k].Lo prefix
-        let hi = domainUpper levels.[k].Hi prefix
+        let lo = domainLower (levels[k].Lo) prefix
+        let hi = domainUpper (levels[k].Hi) prefix
         if k = r - 1 then (if hi < lo then 0L else hi - lo + 1L)
         else
             let mutable total = 0L
             let mutable v = lo
             while v <= hi do
-                prefix.[k] <- v
+                prefix[k] <- v
                 total <- total + go (k + 1)
                 v <- v + 1L
             total
@@ -1585,7 +1703,7 @@ type DomainDiagonal = { KLo: int64; KHi: int64; ILo: int64; IHi: int64; JLo: int
 /// the diagonals and must equal the plan's, or no diagonal is offered.
 let domainDiagonal (plan: DomainPlan) : DomainDiagonal option =
     match plan.Levels with
-    | [ l0; l1 ] ->
+    | [ l0; l1 ] when [l0; l1] |> List.forall (fun l -> l.Lo @ l.Hi |> List.forall (fun f -> f.Divisor = 1L)) ->
         let isConst (f: DomainAffine) = f.Coefs.IsEmpty
         let unitOnOuter (f: DomainAffine) = f.Coefs = [ (0, 1L) ]
         let loC, loA = l1.Lo |> List.partition isConst
@@ -1695,9 +1813,10 @@ module LiteralDefaults =
     /// (Blade.Ast.DegenerateFloatLiterals: `1e400` parsed to an infinity, a
     /// nonzero `1e-400` to 0.0) denotes a value outside Float32's finite range,
     /// so it does not fit Float32 and DEFAULTS to Float64 (formalism 2.4, read
-    /// by spelling). A Float64 context keeps the double (inf / 0.0; review
-    /// item R32 is open): refusing it there too is the one-line change of
-    /// dropping `et <> ETFloat64 &&` in floatLiteralFits.
+    /// by spelling). Since the floor round's F5 such a literal fits no width
+    /// at all and is refused before inference (TypeCheck.degenerateFloatLiteralErrors);
+    /// the one that still reaches these sites is the operand of a user's cast
+    /// (`Float64(1e400)`, decision D15), which converts the double.
     let floatLiteralFits (et: ElemType) (f: float) (span: Blade.Ast.Span) : bool =
         floatFits et f && not (et <> ETFloat64 && Blade.Ast.DegenerateFloatLiterals.isDegenerate span)
     let floatDefaultAt (f: float) (span: Blade.Ast.Span) : ElemType =
@@ -1718,7 +1837,7 @@ module LiteralDefaults =
 /// Per flow (AsyncLocal, the house pattern): a host checking two programs at
 /// once keeps two tables. An unpublished flow answers no positions.
 module MutParamTable =
-    let private slot = System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<IRId, int list>>()
+    let private slot = System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<IRId, int list> | null>()
     let publish (d: System.Collections.Generic.Dictionary<IRId, int list>) : unit =
         slot.Value <- System.Collections.Generic.Dictionary<IRId, int list>(d)
     let positions (id: IRId) : int list =

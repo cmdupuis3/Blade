@@ -1,0 +1,37 @@
+// TEST: A cast between widths inside a Float32 function differentiates as the cast back
+// `Float32(Float64(x) * Float64(x) * Float64(x))`: the cube is computed at
+// Float64 and converted. The reverse sweep's cotangent reaches the Float64
+// product as `Float64(cot)` and x as `Float32(...)` (G481); the forward
+// tangent is cast forward. Both give 3 x^2 at Float32, and forward over
+// reverse gives 6 x. A power rule's coefficient is built at its base's
+// width (`Float64(k)` under `Float64(x) ^ k`), an intrinsic computes at its
+// operands' (fma).
+import ad
+function f(x: Float32) -> Float32 = Float32(Float64(x) * Float64(x) * Float64(x))
+function p(x: Float32, k: Int64) -> Float32 = Float32(Float64(x) ^ k)
+function q(x: Float32) -> Float32 = x * Float32(fma(Float64(x), Float64(x), Float64(x)))
+let x0: Float32 = 1.5
+let (v, g) = ad.grad(f)(x0)
+let (v2, t) = ad.jvp(f)(x0, Float32(1.0))
+let (hv, hg, ht, hh) = ad.jvp(ad.grad(f))(x0, Float32(1.0))
+let (pv, pg) = ad.grad(p)(x0, 3)
+let (pv2, pt) = ad.jvp(p)(x0, 3, Float32(1.0))
+let (qv, qg) = ad.grad(q)(x0)
+let (qv2, qt) = ad.jvp(q)(x0, Float32(1.0))
+// EXPECT: x0 = 1.5
+// EXPECT: v = 3.375
+// EXPECT: g = 6.75
+// EXPECT: v2 = 3.375
+// EXPECT: t = 6.75
+// EXPECT: hv = 3.375
+// EXPECT: hg = 6.75
+// EXPECT: ht = 6.75
+// EXPECT: hh = 9.0
+// EXPECT: pv = 3.375
+// EXPECT: pg = 6.75
+// EXPECT: pv2 = 3.375
+// EXPECT: pt = 6.75
+// EXPECT: qv = 5.625
+// EXPECT: qg = 9.75
+// EXPECT: qv2 = 5.625
+// EXPECT: qt = 9.75

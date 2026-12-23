@@ -1,0 +1,22 @@
+// TEST: A Whole Assignment Copies
+// `w = a` gives `w` its own cells, as `let w = a` does; the LLVM lane and the
+// interpreter used to share a's (ledger G506).
+type I = Idx<3>
+let mut a: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let mut w: Array<Float64 like I> = [0.0, 0.0, 0.0]
+w = a
+w(0) = 10.0
+a(1) = 20.0
+function body() -> Float64 = {
+    let mut x: Array<Float64 like I> = [1.0, 2.0, 3.0]
+    let mut y: Array<Float64 like I> = [4.0, 5.0, 6.0]
+    let t = x
+    x = y
+    y = t
+    x(0) = 40.0
+    y(0) * 100.0 + x(0)
+}
+let r = body()
+// EXPECT: a = [1.0, 20.0, 3.0]
+// EXPECT: w = [10.0, 2.0, 3.0]
+// EXPECT: r = 140.0

@@ -1,0 +1,23 @@
+// TEST: Schedule-earlier is not lex-earlier; nonuniform reads retain prefix guards
+type R = Idx<41>
+type C = Idx<43>
+type Grid = <R, C>
+function future() -> Int64 = {
+    let rec t: Array<Int64 like Grid> =
+        match t with
+        | zero -> zero
+        | h :: (i, j) -> h :: 1 + h(i + 1, j - 3)
+    t(39, 41)
+}
+function gather() -> Int64 = {
+    let rec t: Array<Int64 like Grid> =
+        match t with
+        | zero -> zero
+        | h :: (i, j) -> h :: 1 + h(i / 2, j)
+    t(39, 41)
+}
+let future_value = future()
+// EXPECT: future_value = 1
+let gather_value = gather()
+// 39 -> 19 -> 9 -> 4 -> 2 -> 1 -> 0; the current key at 0 reads zero.
+// EXPECT: gather_value = 7

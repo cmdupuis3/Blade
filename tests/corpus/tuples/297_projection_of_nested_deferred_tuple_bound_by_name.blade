@@ -1,0 +1,50 @@
+// TEST: A Projection Of A Nested Deferred Tuple Bound By Name
+// ============================================================================
+// K10 finding F3 (ledger G348): `let q = t[0]` names a member of a deferred
+// tuple that is itself a deferred tuple (p). The provenance walk behind the
+// deferred-tuple projections (IRLift.deferredTupleMembersOf) followed only a
+// NAME or a tuple, so it answered "not a deferred tuple" for q: `q[1]` was left
+// as written while `t[0][1]` was resolved to d2, and the C++ lane named a q it
+// never declared (BL9002); `let w = t[0][1]` and `let v = q[1]` were the same
+// BL9002, and so was the member `t[0]` written in a tuple. Now q is p's alias,
+// a projection's base is canonicalized to the named tuple, and the fold over a
+// name bound to a projection fuses as the projection written in place does
+// (the checker's judgment follows the name) -- the same values and the same
+// print set in every lane: the cell read of q[0] prints d1, the call with
+// q[1] prints d2 (a call argument forces the member under its own name),
+// and w and v, its aliases, print with it.
+// d1 = [2, 3, 4], d2 = [2, 4, 6]: every fold of d2 is 12.
+// ============================================================================
+type I = Idx<3>
+let xs: Array<Float64 like I> = [1.0, 2.0, 3.0]
+function total(a: Array<Float64 like I>) -> Float64 = reduce(a, (+))
+let d1 = method_for(xs) <@> lambda(x) -> x + 1.0
+let d2 = method_for(xs) <@> lambda(x) -> x * 2.0
+let d3 = method_for(xs) <@> lambda(x) -> x - 1.0
+let p = (d1, d2)
+let t = (p, d3)
+let q = t[0]
+let qq = q
+let s1 = reduce(q[1], (+))
+let s2 = reduce(t[0][1], (+))
+let s3 = reduce(qq[1], (+))
+let w = t[0][1]
+let v = q[1]
+let s4 = reduce(w, (+)) + reduce(v, (+))
+let c1 = q[0](2)
+let c2 = total(q[1])
+let pair = (q, xs(0) + 1.0)
+let pair2 = (t[0], 1.0)
+// EXPECT: xs = [1.0, 2.0, 3.0]
+// EXPECT: d1 = [2.0, 3.0, 4.0]
+// EXPECT: d2 = [2.0, 4.0, 6.0]
+// EXPECT: s1 = 12.0
+// EXPECT: s2 = 12.0
+// EXPECT: s3 = 12.0
+// EXPECT: w = [2.0, 4.0, 6.0]
+// EXPECT: v = [2.0, 4.0, 6.0]
+// EXPECT: s4 = 24.0
+// EXPECT: c1 = 4.0
+// EXPECT: c2 = 12.0
+// EXPECT: pair = (([2.0, 3.0, 4.0], [2.0, 4.0, 6.0]), 2.0)
+// EXPECT: pair2 = (([2.0, 3.0, 4.0], [2.0, 4.0, 6.0]), 1.0)

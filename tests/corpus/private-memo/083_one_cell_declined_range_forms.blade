@@ -1,0 +1,20 @@
+// TEST: private-memo 083 one cell declined for ranges it cannot state exactly
+// Decision-6 round, F3 of the wave review (lane c): a read of ONE cell of a total map (`one-cell-read v1`,
+// CodeGen.rewriteOneCellReads) states the operand's value at the cell only for a stored array, a parameter, or a
+// one-slot plain range whose start and extent are compile-time integers. `g` over `lo..7` (a start known only
+// at run time) and `g2` over `range<I, J>` (several slots) are declined, and their reads evaluate the map
+// privately from the slot: `one-cell-read v1 g: declined -- ... a range whose bounds are known only at run time`,
+// `one-cell-read v1 g2: declined -- ... a range over several slots`. Same values with BLADE_ONE_CELL_READ=0, in
+// the LLVM lane and the interpreter.
+type I = Idx<3>
+type J = Idx<2>
+let lo: Int64 = 3
+let g = method_for(lo..7) <@> lambda(i) -> Float64(i) * 2.5
+let h = lambda(k: Int64) -> g(k) + 1.0
+let a = h(1)
+let g2 = method_for(range<I, J>) <@> lambda(i, j) -> Float64(Int64(i) * 10 + Int64(j))
+let h2 = lambda(i: Nat<I>, j: Nat<J>) -> g2(i, j) + 0.5
+let b = h2(2, 1)
+// EXPECT: lo = 3
+// EXPECT: a = 11.0
+// EXPECT: b = 21.5

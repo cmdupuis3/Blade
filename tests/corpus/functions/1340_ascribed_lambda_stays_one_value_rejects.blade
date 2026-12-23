@@ -1,0 +1,7 @@
+// TEST: an ascribed lambda binding stays one value (rejects)
+// ERROR: BL3020
+// Design-finding note 3 (formalism 4.3): a type ascription on the binding
+// fixes its type, as annotated parameters would.
+let f: (Float64) -> Float64 = lambda(v) -> v
+let a32: Float32 = 1.0
+let y = f(a32)

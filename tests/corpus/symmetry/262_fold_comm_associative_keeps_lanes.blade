@@ -1,0 +1,16 @@
+// TEST: Fold Comm Associative Keeps Lanes
+// A user fold kernel that is commutative AND associative keeps its
+// reassociated form (ledger G444): a + b + 0.0 is proved associative by the
+// ring normal form, the maximum by cases on the order of a, b and c -- also as a
+// generic named function and through a wrapper lambda that calls it.
+// `blade plan`: `fold-form ... applied [fold form: K-lanes(8) ...]` for each.
+let A = Float64(0..20) * 0.5 + 1.0
+let s = reduce(A, lambda(a, b) where comm(a, b) -> a + b + 0.0)
+let m = reduce(A, lambda(a, b) where comm(a, b) -> if a > b then a else b)
+function mx(a, b) where comm(a, b) = if a > b then a else b
+let n = reduce(A, mx)
+let w = reduce(A, lambda(a: Float64, b: Float64) where comm(a, b) -> mx(a, b))
+// EXPECT: s = 115.0
+// EXPECT: m = 10.5
+// EXPECT: n = 10.5
+// EXPECT: w = 10.5

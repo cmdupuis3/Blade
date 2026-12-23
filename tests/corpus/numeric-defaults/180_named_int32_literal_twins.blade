@@ -1,0 +1,24 @@
+// TEST: a named integer meets an Int64 extent through an annotation, a cast or a static
+// Design-finding note 6: the twins of numeric-defaults/179. A literal partner
+// adapts its width; a named one is an Int32 unless the binding says Int64
+// (`let k: Int64 = 2`), the use converts it (`Int64(k)`), or it is a
+// compile-time constant (`let static`), which adapts as a literal does. A
+// range bound, a subscript and a literal partner take the Int32 `k` as is.
+let a = [1.0, 2.0, 3.0]
+let k = 2
+let k64: Int64 = 2
+let static ks = 2
+let by_literal = extents(a) * 2
+let by_annotation = extents(a) * k64
+let by_cast = extents(a) * Int64(k)
+let by_static = extents(a) * ks
+let r = reduce(0..k, (+))
+let e = a(k)
+let half = extents(a) / 2
+// EXPECT: by_literal = 6
+// EXPECT: by_annotation = 6
+// EXPECT: by_cast = 6
+// EXPECT: by_static = 6
+// EXPECT: r = 1
+// EXPECT: e = 3.0
+// EXPECT: half = 1

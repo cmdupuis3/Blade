@@ -1,0 +1,11 @@
+// TEST: Fold Kernel Rebinding Reported At The Assignment (rejects)
+// G305: the fold kernel rebinds the array the fold traverses; reported at the
+// assignment in the kernel.
+let mut arr: Array<Int64 like Idx<3>> = [1, 2, 3]
+let r = reduce(arr, lambda(a, b) -> {
+    arr = [10, 11, 12]
+    a + b
+})
+// ERROR: BL6002 @ 5:5
+// ERROR-CONTAINS: `arr` is rebound by a whole assignment
+// REJECT-AT: lower

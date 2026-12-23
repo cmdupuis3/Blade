@@ -1,0 +1,6 @@
+// TEST: two generic abs results of two widths in one operation are refused (rejects)
+// abs(x) + abs(y) merges the two real counterparts, so a call that gives x and y two widths is refused (G468)
+// instead of adding a Float32 to a Float64.
+function g(x: T, y: U) = abs(x) + abs(y)
+let a = g(Float32(1.0), Float64(2.0))
+// ERROR: BL3019

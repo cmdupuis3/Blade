@@ -1,0 +1,15 @@
+// TEST: private-memo 143 a bounded read of an eager map reads its slot
+// Decision-6 round, lead ruling L30 (lane c), THE EAGER FILL in the C++ lane: `h`'s read is
+// bounded and `w` is total, but another use (a traversal kernel) reads `w` whole, so its eager slot is filled
+// at the binding anyway: the one-cell read is declined (a slot read is one load, cheaper than the kernel) and
+// `h` reads the slot. Same values with BLADE_ONE_CELL_READ=0, BLADE_PRIVATE_MEMO=0, in the LLVM lane and the
+// interpreter.
+type I = Idx<6>
+let xs = method_for(range<I>) <@> lambda(i) -> 0.5 * Float64(Int64(i)) |> compute
+let w = method_for(xs) <@> lambda(x) -> x * x + 1.0
+let h = lambda(k: Nat<I>) -> w(k) + 0.5
+let a = h(2)
+let s = reduce(method_for(range<I>) <@> lambda(i) -> w(i) * 2.0, (+))
+// EXPECT: xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+// EXPECT: a = 2.5
+// EXPECT: s = 39.5

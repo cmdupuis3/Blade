@@ -1,0 +1,14 @@
+// TEST: A row that may be a view of its operand is copied and never freed
+// G518 controls: one side of the `if` hands the operand's own row on, and the
+// operand is read again afterwards.
+type I = Idx<4>
+type K = Idx<3>
+type A = Array<Float64 like I>
+type G = Array<Float64 like K, I>
+function half(u: A) -> A = u * 0.5
+let g: G = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]]
+function pick(x: G) -> G = method_for(range<K>) <@> lambda(k) -> if k == 1 then half(x(k)) else x(k) |> compute
+let p = pick(g)
+// EXPECT: p = [[1.0, 2.0, 3.0, 4.0], [2.5, 3.0, 3.5, 4.0], [9.0, 10.0, 11.0, 12.0]]
+let again = reduce(pick(g), (+), axes = 2) + reduce(g, (+), axes = 2)
+// EXPECT: again = 143.0

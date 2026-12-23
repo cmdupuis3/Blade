@@ -1,0 +1,8 @@
+// TEST: Private Memo Imported Map Forced At Library Top Level
+// MODULE: Main
+module Main
+import MemoLib
+let a = MemoLib.rd(1)
+let b = MemoLib.rd(2) + MemoLib.total
+// EXPECT: a = 841
+// EXPECT: b = 2312

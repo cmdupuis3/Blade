@@ -1,0 +1,7 @@
+// TEST: An ascribed static integer does not adapt to its partner (rejects)
+// Gap G567: an integer static name adapts as a literal does, and an ascription
+// fixes it as it fixes a literal.
+// ERROR: BL3020
+let static n = 3
+let x: Int64 = 1
+let v = (n : Int32) + x

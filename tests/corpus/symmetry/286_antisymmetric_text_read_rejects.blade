@@ -1,0 +1,8 @@
+// TEST: Antisymmetric Text Read (rejects)
+// Reading the pair the other way round negates the cell, and text has no
+// negative (ledger G502).
+// ERROR: BL3026
+// ERROR-CONTAINS: has no negative
+type I = Idx<3>
+let h: Array<String like AntisymIdx<2, I>> = [["b", "c"], ["e"], []]
+let c = h(1, 0)

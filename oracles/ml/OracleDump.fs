@@ -25,10 +25,10 @@ module OracleDump =
         let ps = TensorProduct.paths cfg
         printfn "// %s: %d paths" label ps.Length
         for pi in 0 .. ps.Length - 1 do
-            let p = ps.[pi]
-            let l1 = cfg.Spec1.[p.B1].Ir.L
-            let l2 = cfg.Spec2.[p.B2].Ir.L
-            let lo = cfg.SpecOut.[p.BOut].Ir.L
+            let p = ps[pi]
+            let l1 = cfg.Spec1[p.B1].Ir.L
+            let l2 = cfg.Spec2[p.B2].Ir.L
+            let lo = cfg.SpecOut[p.BOut].Ir.L
             let cg = Wigner.realCGSparse l1 l2 lo
             printfn "//   path %d: (b1=%d,l1=%d) x (b2=%d,l2=%d) -> (bo=%d,lo=%d), %d entries"
                 pi p.B1 l1 p.B2 l2 p.BOut lo cg.Length
@@ -57,7 +57,7 @@ module OracleDump =
         arrInt "edge_tgt" TrainingOracle.edgeTgt
         printfn ""
         for s in 0 .. graphs.Length - 1 do
-            let g = graphs.[s]
+            let g = graphs[s]
             arr $"pos{s}" g.Pos
             arr $"feat{s}" g.NodeFeat
             printfn "target%d = %s" s (f2s g.Target)
@@ -166,7 +166,7 @@ module OracleDump =
             [| for i in 0 .. n - 1 ->
                  let mutable acc = 0.0
                  for j in 0 .. n - 1 do
-                     acc <- acc + m.[i * n + j] * x.[j]
+                     acc <- acc + m[i * n + j] * x[j]
                  acc |]
         printfn "// ===== equiv certificates (fixed R = Rz(0.7)*Ry(1.1)) ====="
         arr "rot" (r |> Array.concat)
@@ -219,10 +219,10 @@ module OracleDump =
         let p = [| 1.0; 2.0; 3.0 |]
         let rp = MathUtils.matVec r p
         printfn "// 020 pipeline invariance: |pipe(Rp) - pipe(p)|_max = %g"
-            (MathUtils.maxAbsDiff (pipe rp.[0] rp.[1] rp.[2]) (pipe p.[0] p.[1] p.[2]))
+            (MathUtils.maxAbsDiff (pipe (rp[0]) (rp[1]) (rp[2])) (pipe (p[0]) (p[1]) (p[2])))
         arr "cert_pipe_rp" rp
-        arr "cert_pipe_out" (pipe p.[0] p.[1] p.[2])
-        arr "cert_pipe_out_rot" (pipe rp.[0] rp.[1] rp.[2])
+        arr "cert_pipe_out" (pipe (p[0]) (p[1]) (p[2]))
+        arr "cert_pipe_out_rot" (pipe (rp[0]) (rp[1]) (rp[2]))
 
         // ---- 021: gradient invariance (017's model) ----
         let dIn21 = Irreps.mkSpec [ (0, Even, 2); (1, Odd, 1) ]
@@ -276,7 +276,7 @@ module OracleDump =
         let sqrt6 = sqrt 6.0
         let mkRow (entries: (int * int * float) list) : float[] =
             let r = Array.zeroCreate 9
-            for (i, j, c) in entries do r.[3 * i + j] <- c
+            for (i, j, c) in entries do r[3 * i + j] <- c
             r
         // Rows in irreps order: l=0 | l=1 (Y1 order y,z,x of the axial) | l=2
         // (Y2 order xy, yz, 3z^2-r^2, xz, x^2-y^2).
@@ -306,20 +306,20 @@ module OracleDump =
                [| 0.0; 0.0; 1.0 / sqrt2; 0.0; 0.0; 0.0 |]                     // s12
                [| 1.0 / sqrt3; 0.0; 0.0; 2.0 / sqrt6; 0.0; 0.0 |] |]          // s22
         let flatten9 (g: float[][]) : float[] =
-            [| for i in 0 .. 2 do for j in 0 .. 2 do yield g.[i].[j] |]
+            [| for i in 0 .. 2 do for j in 0 .. 2 do yield g[i][j] |]
         let packSymM (s: float[][]) : float[] =
-            [| s.[0].[0]; s.[0].[1]; s.[0].[2]; s.[1].[1]; s.[1].[2]; s.[2].[2] |]
+            [| s[0][0]; s[0][1]; s[0][2]; s[1][1]; s[1][2]; s[2][2] |]
         let conj (r: float[][]) (g: float[][]) : float[][] =
             MathUtils.matMul r (MathUtils.matMul g (MathUtils.transpose r))
         let vnorm (v: float[]) : float = sqrt (Array.sumBy (fun x -> x * x) v)
         let vvT (v: float[]) : float[][] =
-            Array.init 3 (fun i -> Array.init 3 (fun j -> v.[i] * v.[j]))
+            Array.init 3 (fun i -> Array.init 3 (fun j -> v[i] * v[j]))
         let matvecFlat (n: int) (m: float[]) (x: float[]) : float[] =
             // EXACTLY the loop the Blade tests bake: i ascending, j ascending.
             [| for i in 0 .. n - 1 ->
                  let mutable acc = 0.0
                  for j in 0 .. n - 1 do
-                     acc <- acc + m.[i * n + j] * x.[j]
+                     acc <- acc + m[i * n + j] * x[j]
                  acc |]
 
         printfn "// ===== cartesian bridge (sgs/001-003; CartesianBridge.fs pins) ====="
@@ -334,14 +334,14 @@ module OracleDump =
             try
                 let pts = Array.init 6 (fun _ -> Rotations.randomUnitVector rng)
                 let pMat = pts |> Array.map (fun v -> packSymM (vvT v))
-                let yMat = pts |> Array.map (fun v -> SphericalHarmonics.eval 2 v.[0] v.[1] v.[2])
+                let yMat = pts |> Array.map (fun v -> SphericalHarmonics.eval 2 (v[0]) (v[1]) (v[2]))
                 let cand = MathUtils.transpose (MathUtils.solve pMat yMat)   // 5x6
                 let mutable resid = 0.0
                 for _ in 1 .. 4 do
                     let v = Rotations.randomUnitVector rng
                     resid <- max resid (MathUtils.maxAbsDiff
                                             (MathUtils.matVec cand (packSymM (vvT v)))
-                                            (SphericalHarmonics.eval 2 v.[0] v.[1] v.[2]))
+                                            (SphericalHarmonics.eval 2 (v[0]) (v[1]) (v[2])))
                 if resid < 1e-9 then
                     b2 <- cand
                     fitted <- true
@@ -352,21 +352,21 @@ module OracleDump =
         let embedRow (row: float[]) : float[] =
             let r = Array.zeroCreate 9
             for k in 0 .. 5 do
-                let (i, j) = packIdx.[k]
-                if i = j then r.[3 * i + j] <- row.[k]
+                let (i, j) = packIdx[k]
+                if i = j then r[3 * i + j] <- row[k]
                 else
-                    r.[3 * i + j] <- row.[k] / 2.0
-                    r.[3 * j + i] <- row.[k] / 2.0
+                    r[3 * i + j] <- row[k] / 2.0
+                    r[3 * j + i] <- row[k] / 2.0
             r
         let mutable ratioMin = infinity
         let mutable ratioMax = 0.0
         let mutable rowDev = 0.0
         for k in 0 .. 4 do
-            let e = embedRow b2.[k]
+            let e = embedRow (b2[k])
             let n = vnorm e
             ratioMin <- min ratioMin n
             ratioMax <- max ratioMax n
-            rowDev <- max rowDev (MathUtils.maxAbsDiff (Array.map (fun x -> x / n) e) bridge9.[4 + k])
+            rowDev <- max rowDev (MathUtils.maxAbsDiff (Array.map (fun x -> x / n) e) (bridge9[4 + k]))
         printfn "// fit check: |normalized fitted l2 row - closed row|_max = %g" rowDev
         printfn "// fit check: Schur ratio in [%.15g, %.15g]; sqrt(15/8pi) = %.15g"
             ratioMin ratioMax (sqrt (15.0 / (8.0 * System.Math.PI)))
@@ -394,7 +394,7 @@ module OracleDump =
         let backS = MathUtils.matVec irrToSym bS
         printfn "// 001 sym bridge: |cart route - irreps route|_max = %g" (MathUtils.maxAbsDiff lhsS rhsS)
         printfn "// 001 round-trip: |irr_to_sym(sym_to_irr s) - s|_max = %g" (MathUtils.maxAbsDiff backS (packSymM sFix))
-        let frobS = sqrt (packSymM sFix |> Array.mapi (fun k x -> if fst packIdx.[k] = snd packIdx.[k] then x * x else 2.0 * x * x) |> Array.sum)
+        let frobS = sqrt (packSymM sFix |> Array.mapi (fun k x -> if fst (packIdx[k]) = snd (packIdx[k]) then x * x else 2.0 * x * x) |> Array.sum)
         printfn "// 001 orthogonality: |S|_F = %s, |sym_to_irr(S)| = %s" (f2s frobS) (f2s (vnorm bS))
         arr "cert_s" bS
         arr "cert_s_lhs" lhsS
@@ -447,7 +447,7 @@ module OracleDump =
     /// line inside the open bracket (examples/physics/41 spells its 16x16
     /// literal the same way).
     let private matL (name: string) (m: float[][]) =
-        if m.Length * m.[0].Length <= 9 then
+        if m.Length * m[0].Length <= 9 then
             printfn "%s = [%s]" name (m |> Array.map rowLit |> String.concat ", ")
         else
             printfn "%s = [" name
@@ -558,8 +558,8 @@ module OracleDump =
             for i in 0 .. 2 do
                 for jj in 0 .. 2 do
                     for k in 0 .. 2 do
-                        scDev <- max scDev (abs (c.[i].[jj].[k] - Lie.leviCivita i jj k))
-                    scDev <- max scDev (abs (kap.[i].[jj] - (if i = jj then -2.0 else 0.0)))
+                        scDev <- max scDev (abs ((c[i][jj])[k] - Lie.leviCivita i jj k))
+                    scDev <- max scDev (abs (kap[i][jj] - (if i = jj then -2.0 else 0.0)))
             ten3L $"so3_c_l{l}" c
             matL $"so3_kappa_l{l}" kap
             matL $"so3_casimir_l{l}" (Lie.casimirSum j)
@@ -630,9 +630,9 @@ module OracleDump =
         matIntL "sym4_tuples" tuples4
         vecL "sym4_scale" (tuples4 |> Array.map Lie.tupleScale)
         printfn "// isotropic: E[z^(x)4], z uniform on S^2 = (d_ij d_kl + d_ik d_jl + d_il d_jk) / 15"
-        vecL "iso4_cells" (tuples4 |> Array.map (fun t -> Lie.iso4.[Lie.flatIndex 3 t]))
+        vecL "iso4_cells" (tuples4 |> Array.map (fun t -> Lie.iso4[Lie.flatIndex 3 t]))
         printfn "// octahedral: E[z^(x)4], z uniform on {+-e_a} = (1/3) Sum_a e_a^(x)4 (cubic anisotropy, finite stabilizer)"
-        vecL "oct4_cells" (tuples4 |> Array.map (fun t -> Lie.oct4.[Lie.flatIndex 3 t]))
+        vecL "oct4_cells" (tuples4 |> Array.map (fun t -> Lie.oct4[Lie.flatIndex 3 t]))
         printfn "// unknowns: gl3 = E_ij, (i, j) row-major (9); so3 = E_il - E_li, (i, l) = (0,1), (0,2), (1,2) (3)"
         printfn "//   [note: E01 - E10 = -L_z, E02 - E20 = +L_y, E12 - E21 = -L_x]"
         printfn "// *_op_* = the 15 x p constraint matrix, column j = rho_4(B_j) M4 on the canonical cells, row x scale;"
@@ -685,16 +685,16 @@ module OracleDump =
         matL "canon_s" cr.S
         matL "canon_s_inv" cr.SInv
         for a in axes do
-            matL $"canon_target_{ax a}" cr.Target.[a]
+            matL $"canon_target_{ax a}" (cr.Target[a])
         printfn "// J~_a = (S . target_a) . S^-1 (that association, m.matmul's i, j, t-ascending loop)"
         for a in axes do
-            matL $"canon_jt_{ax a}" cr.Jt.[a]
+            matL $"canon_jt_{ax a}" (cr.Jt[a])
         printfn "// (0) Frobenius-orthonormal basis E_i of span{J~_a}: the left singular vectors of the 144 x 3"
         printfn "//     [vec J~_x | vec J~_y | vec J~_z] (row-major vec), reshaped 12 x 12; structure constants"
         printfn "//     c(i, j, k) = <E_k, [E_i, E_j]>; closure residual = %s" (sci cr.Closure)
         vecL "canon_e_sv" cr.ESv
         for i in 0 .. 2 do
-            matL $"canon_e{i}" cr.E.[i]
+            matL $"canon_e{i}" (cr.E[i])
         ten3L "canon_e_c" cr.EC
         matL "canon_e_kappa" cr.KappaE
         vecL "canon_e_kappa_eig" cr.KappaEEig
@@ -705,7 +705,7 @@ module OracleDump =
         printfn "//     null bases of Omega and Omega^T (svd, rcond 1e-9); M = sym(N_r (N_l^T N_r)^-1 N_l^T vec(I)) -- the"
         printfn "//     spectral projector of vec(I) = the Haar average of g^T g: basis-free, so canon_m pins entry by entry."
         printfn "//     dim ker Omega = %d right, %d left (expect 6 = 1 + 4 + 1); gap: sigma[%d] = %s vs sigma[%d] = %s, sigma_max = %s"
-            cr.OmegaNullR cr.OmegaNullL (nOm - 7) (sci osv.[nOm - 7]) (nOm - 6) (sci osv.[nOm - 6]) (sci osv.[0])
+            cr.OmegaNullR cr.OmegaNullL (nOm - 7) (sci (osv[nOm - 7])) (nOm - 6) (sci (osv[nOm - 6])) (sci (osv[0]))
         require (cr.OmegaNullR = 6 && cr.OmegaNullL = 6) "dim ker Omega"
         matL "canon_m" cr.M
         vecL "canon_m_eig" cr.MEig
@@ -715,7 +715,7 @@ module OracleDump =
         matL "canon_r" cr.R
         matL "canon_r_inv" cr.RInv
         for a in axes do
-            matL $"canon_l_{ax a}" cr.LGen.[a]
+            matL $"canon_l_{ax a}" (cr.LGen[a])
         printfn "//     max |L_a + L_a^T| = %s; bracket residual of L = %s" (sci cr.LAntisym) (sci cr.LBracket)
         require (cr.LAntisym <= 1e-10) "antisymmetry after R"
         printfn "// (iii) (KQ, KLAM) = eigh(-canon_e_kappa / 2); J_i = Sum_j KQ(j, i) / sqrt(KLAM(i)) (R E_j R^-1);"
@@ -724,7 +724,7 @@ module OracleDump =
         matL "canon_kappa_q" cr.KQ
         vecL "canon_kappa_lam" cr.KLam
         for a in axes do
-            matL $"canon_j_{ax a}" cr.J.[a]
+            matL $"canon_j_{ax a}" (cr.J[a])
         matL "canon_j_kappa" cr.JKappa
         printfn "//     max |J_a + J_a^T| = %s; [J_x,J_y]-J_z, [J_y,J_z]-J_x, [J_z,J_x]-J_y max = %s" (sci cr.JAntisym) (sci cr.JBracket)
         require (cr.JBracket <= 1e-10) "frame brackets"
@@ -780,16 +780,16 @@ module OracleDump =
             fr
         let hr =
             lane "fn_h" "h(x) = x0^2 - x1^2 - x2^2 (Lorentz-invariant; expect so(2,1))"
-                (fun x -> [| 2.0 * x.[0]; -2.0 * x.[1]; -2.0 * x.[2] |]) 3 [| 3; 3; 0; 0; 2; 1; 0; 1 |]
+                (fun x -> [| 2.0 * x[0]; -2.0 * x[1]; -2.0 * x[2] |]) 3 [| 3; 3; 0; 0; 2; 1; 0; 1 |]
         let hProjDev = Lie.maxDiffM hr.Proj Lie.so21Projector
         printfn "// fn_h_proj vs the exact so(2,1) projector (1/2) Sum vec(b) vec(b)^T over alg_so21_basis: max dev = %s" (sci hProjDev)
         require (hProjDev <= 1e-12) "fn_h projector vs exact so(2,1)"
         let _ =
             lane "fn_f" "f(x) = x0^2 + x1^2 ON R^3 (x2 FREE: so(2) PLUS the three E_2j that only move x2)"
-                (fun x -> [| 2.0 * x.[0]; 2.0 * x.[1]; 0.0 |]) 4 [| 4; 2; 0; 4; 1; 1; 2; 2 |]
+                (fun x -> [| 2.0 * x[0]; 2.0 * x[1]; 0.0 |]) 4 [| 4; 2; 0; 4; 1; 1; 2; 2 |]
         let _ =
             lane "fn_g" "g(x) = x0^2 + x1^2 + x2 (the linear term pins E_2j = 0: so(2) alone, abelian, kappa = 0)"
-                (fun x -> [| 2.0 * x.[0]; 2.0 * x.[1]; 1.0 |]) 1 [| 1; 0; 1; 1; 0; 0; 1; 1 |]
+                (fun x -> [| 2.0 * x[0]; 2.0 * x[1]; 1.0 |]) 1 [| 1; 0; 1; 1; 0; 0; 1; 1 |]
 
         // ---------------- summary ----------------
         printfn ""

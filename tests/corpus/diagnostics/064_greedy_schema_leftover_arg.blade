@@ -12,8 +12,8 @@
 // grouping you got depend on the whole list rather than on what you wrote.
 //
 // The deterministic escape is parentheses, which mean something now: tuples/013
-// pins `g((t1, a), b)` giving the other grouping, and `f(1.0, 2.0, a)` giving
-// the regrouped one. No `ERROR-CONTAINS`: the surplus argument is reported by
+// pins `g((t1, a), b)` giving the other grouping. (Plain arguments are no
+// longer regrouped into a tuple parameter at all: owner ruling 2026-12-20.) No `ERROR-CONTAINS`: the surplus argument is reported by
 // the ordinary call-arity accounting, and which of the two BL3002 messages
 // wins at this seam is not the property under test -- that it is REFUSED, and
 // refused deterministically, is.

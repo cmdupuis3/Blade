@@ -1,0 +1,13 @@
+// TEST: while guard accepts an expression and keeps the old guard tree
+let rec a: Array<Int64 like Idx<4>> =
+    match a with
+    | zero -> zero
+    | zero :: s -> zero :: 1
+    | prefix :: n while prefix(n - 1) < reduce([Int64(10)], (+)) -> prefix :: prefix(n - 1) * 4
+let rec b: Array<Int64 like Idx<4>> =
+    match b with
+    | zero -> zero
+    | zero :: s -> zero :: 1
+    | prefix :: n while prefix(n - 1) < 10 -> prefix :: prefix(n - 1) * 4
+// EXPECT: a = [1, 4, 16, 16]
+// EXPECT: b = [1, 4, 16, 16]

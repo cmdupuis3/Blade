@@ -1,0 +1,9 @@
+// TEST: A struct pattern's binder of a position is checked (aborts)
+// A field binder over a constructed scrutinee is unproven (G475).
+// ABORT: BL8006
+type I = Idx<5>
+let u: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+struct P { k: Nat<I> }
+function h(i: Nat<I>) -> Float64 = match P { k = i + 1 } with
+    | P { k } -> u(k)
+let a = h((4 : I))

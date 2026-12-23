@@ -1,0 +1,33 @@
+// TEST: A named lambda its module uses as a value means the same to an importer (import Lib)
+// MODULE: Main
+module Main
+import Lib
+let fold_call = Lib.op(1, 2)
+let fold_other = Lib.op(Float64(1.5), Float64(2.0))
+let fold_kernel = reduce(Lib.fs, Lib.op)
+let map_call = Lib.sq(3)
+let map_other = Lib.sq(Float64(1.5))
+let map_kernel = method_for(Lib.fs) <@> Lib.sq |> compute
+let key_call = Lib.key(5)
+let key_kernel = sort(Lib.ys, Lib.key)
+let mask_call = Lib.same(5)
+let mask_kernel = reduce(Int64(mask(Lib.fs, Lib.same)), (+))
+let held_call = Lib.held(3)
+let scaled_kernel = reduce(Lib.ys, Lib.scaled)
+// EXPECT: Lib.folded = 6
+// EXPECT: Lib.mapped = [1, 4, 9]
+// EXPECT: Lib.sorted = [3, 2, 1]
+// EXPECT: Lib.kept = 3
+// EXPECT: Lib.weighted = 51
+// EXPECT: fold_call = 3
+// EXPECT: fold_other = 3.5
+// EXPECT: fold_kernel = 7.5
+// EXPECT: map_call = 9
+// EXPECT: map_other = 2.25
+// EXPECT: map_kernel = [2.25, 6.25, 12.25]
+// EXPECT: key_call = -5
+// EXPECT: key_kernel = [3, 2, 1]
+// EXPECT: mask_call = true
+// EXPECT: mask_kernel = 3
+// EXPECT: held_call = 6
+// EXPECT: scaled_kernel = 51

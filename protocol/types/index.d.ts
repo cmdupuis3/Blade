@@ -71,7 +71,9 @@ export interface ServeProto {
   encodeCheck(id: number, tier: Tier, file: string, source: string): string;
   encodeCheckCells(id: number, tier: Tier, file: string, cells: string[]): string;
   encodePing(id: number): string;
-  encodeEval(id: number, session: string, source: string, cwd?: string): string;
+  /** `cell` is the eval request's optional label for this cell (see
+   *  EvalRequest.cell). */
+  encodeEval(id: number, session: string, source: string, cwd?: string, cell?: string): string;
   encodeResetSession(id: number, session: string): string;
   /** Takes its arguments as one object rather than positionally: four of the
    *  five request fields are optional. */
@@ -256,7 +258,8 @@ export interface BladeClient {
   ): Promise<CheckCellsResponse>;
   /** Default timeout 30s — eval may fall back to g++, so pass a generous
    *  override for anything real. */
-  eval(session: string, source: string, cwd?: string, timeoutMs?: number): Promise<EvalResponse>;
+  eval(session: string, source: string, cwd?: string, timeoutMs?: number,
+       cell?: string): Promise<EvalResponse>;
   resetSession(session: string, timeoutMs?: number): Promise<OkResponse>;
   /** THE RENDER FAST PATH: recompute an already-evaluated session under a
    *  new camera WITHOUT re-running it. The compiler builds the program once

@@ -65,6 +65,15 @@ type internal RevCtx = {
     RealScalars: Set<string>
 }
 
+/// An integer-literal exponent, bare or at the integer type a spliced
+/// parameter declares (`kernelCallBody`, G269).
+[<return: Struct>]
+let internal (|IntLiteralExponent|_|) (e: Expr) : int64 voption =
+    match e.Kind with
+    | ExprKind.ExprLit (LitInt n)
+    | ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit (LitInt n) }, (TyInt32 | TyInt64 | TyNamed (("Int32" | "Int64"), []))) -> ValueSome n
+    | _ -> ValueNone
+
 /// A call to a same-module user function from inside a KERNEL BODY, resolved
 /// to the callee's body with its parameters substituted by the arguments.
 ///
@@ -88,7 +97,7 @@ type internal RevCtx = {
 /// function it is -- so this rewrite cannot change what the primal computes.
 let internal kernelCallBody (rc: RevCtx) (f: string) (args: Expr list)
     : Result<Expr * RevCtx, string> =
-    let fd = rc.Ctx.Decls.[f]
+    let fd = rc.Ctx.Decls[f]
     // An arity-polymorphic callee is expanded rather than substituted: its
     // ONE pack parameter stands for all `args`, so the parameter-count and
     // self-recursion gates below both read it wrong. Route A owns it.
@@ -113,10 +122,18 @@ let internal kernelCallBody (rc: RevCtx) (f: string) (args: Expr list)
         | ExprKind.ExprBlock _ ->
             err rc.Fname $"cannot differentiate the call to '{f}' inside a kernel body: only EXPRESSION-bodied same-module functions can be substituted into a kernel (v1), and '{f}' has a block body. Rewrite it as a single expression, or call it outside the kernel"
         | _ ->
+            // What the declaration decides about a value of literals stays on it
+            // (G269): the tangent of `g(a, 0.1)` with `s: Float32` reads the
+            // Float32 0.1 the kernel's own value reads.
+            let at (ty: TypeExpr option) (e: Expr) =
+                match ty with
+                | Some t -> inheritSpan e (ExprKind.ExprTyped (e, t))
+                | None -> e
             List.zip fd.Params args
             |> List.fold (fun acc (p, a) ->
+                let a = if p.Type.IsSome then at (literalTypeAt rc.Ctx p.Type a) a else a
                 acc |> Result.bind (fun b -> substParam rc.Fname p.Name a b))
-                (Ok fd.Body)
+                (Ok (at (literalTypeAt rc.Ctx fd.ReturnType fd.Body) fd.Body))
             |> Result.map (fun b -> (b, { rc with Inlining = f :: rc.Inlining })))
 
 /// Recover the sort plumbing by SHAPE rather than by name: inlining renames
@@ -208,15 +225,23 @@ let rec internal adjointOf (rc: RevCtx) (e: Expr) (cot: Expr) : Result<NStmt lis
          | Error m -> Error m
          | Ok (body, rc') -> adjointOf rc' body cot)
     // Explicit numeric cast. An int-target cast (`Int64(floor(x))`) is
-    // int-valued -- no gradient flows, same as extents. A float/complex
-    // target is the identity linear map at AD's Float64 working width, so
-    // the cotangent passes straight through to the operand (whose own
-    // classification decides: `Float64(extents(xs))` bottoms out in the
-    // int-valued extents and contributes nothing).
+    // int-valued -- no gradient flows, same as extents. A float target is
+    // the identity linear map up to rounding, and its adjoint is the cast
+    // BACK (G481): the cotangent arrives at the cast's width and reaches the
+    // operand at the operand's own width -- the width a cast inside the
+    // operand names, else the function's (every float of its signature is
+    // that width). A same-width cast passes the cotangent unchanged, which
+    // is all a Float64 function without a Float32 cast ever meets. The
+    // operand's own classification still decides: `Float64(extents(xs))`
+    // bottoms out in the int-valued extents and contributes nothing.
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar name }, [inner])
             when (Blade.Types.castTargetOf name).IsSome ->
         (match Blade.Types.castTargetOf name with
          | Some (Blade.Types.ETInt32 | Blade.Types.ETInt64) -> Ok []
+         | Some (Blade.Types.ETFloat32 | Blade.Types.ETFloat64) ->
+             let operandWidth = castWidthOf inner |> Option.defaultValue rc.Ctx.Width.Name
+             if operandWidth = name then adjointOf rc inner cot
+             else adjointOf rc inner (call operandWidth [ cot ])
          | _ -> adjointOf rc inner cot)
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar name }, _) ->
         // Array read of non-diff data (a param, local, or module binding):
@@ -234,7 +259,7 @@ let rec internal adjointOf (rc: RevCtx) (e: Expr) (cot: Expr) : Result<NStmt lis
     // SAME condition (emitted code may use if/else freely).
     | ExprKind.ExprPure inner | ExprKind.ExprCompute inner -> adjointOf rc inner cot
     | ExprKind.ExprGuard (c, inner) ->
-        adjointOf rc inner (inheritSpan e (ExprIf (c, cot, f64Lit 0.0)))
+        adjointOf rc inner (inheritSpan e (ExprIf (c, cot, wLit rc.Ctx.Width 0.0)))
     | ExprKind.ExprBinOp (_, OpAdd, l, r) ->
         adjointOf rc l cot |> Result.bind (fun sl ->
         adjointOf rc r cot |> Result.map (fun sr -> sl @ sr))
@@ -252,7 +277,7 @@ let rec internal adjointOf (rc: RevCtx) (e: Expr) (cot: Expr) : Result<NStmt lis
         // l = r = 1e200 it answered 0 instead of -1e-200.
         adjointOf rc l (div c r) |> Result.bind (fun sl ->
         adjointOf rc r (neg (mul (div c r) (div l r))) |> Result.map (fun sr -> pre @ sl @ sr))
-    | ExprKind.ExprBinOp (_, OpCaret, b, { Kind = ExprKind.ExprLit (LitInt n) }) when int n >= 0 ->
+    | ExprKind.ExprBinOp (_, OpCaret, b, IntLiteralExponent n) when int n >= 0 ->
         // Constant natural exponent: emit the closed form directly rather
         // than routing through the general rule, which would leave a
         // pow(b, 2.0 - 1.0) in the output.
@@ -273,7 +298,7 @@ let rec internal adjointOf (rc: RevCtx) (e: Expr) (cot: Expr) : Result<NStmt lis
         // so a negative base still differentiates. At b = 0 the exponent
         // term is its limit 0, not 0 * log 0 = NaN (powExpPartial).
         let pre, c = bindCot rc cot
-        adjointOf rc b (mul c (mul (asF64 e) (pow b (predOf e)))) |> Result.bind (fun sb ->
+        adjointOf rc b (mul c (mul (asW (widthNamed rc.Ctx.Width (castWidthOf b)) e) (pow b (predOf e)))) |> Result.bind (fun sb ->
         adjointOf rc e (mul c (powExpPartial b e)) |> Result.map (fun se ->
             pre @ sb @ se))
     | ExprKind.ExprBinOp (_, (OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpAnd | OpOr), _, _) ->
@@ -451,10 +476,10 @@ let internal adjointOfInit (rc: RevCtx) (denv: Map<string, int list>) (xname: st
         | ExprKind.ExprTyped (inner, _) | ExprKind.ExprCompute inner | ExprKind.ExprPure inner ->
             flow cotIdent cotAt dims inner
         | ExprKind.ExprGuard (c, inner) ->
-            flow false (fun idx -> syn (ExprIf (c, cotAt idx, f64Lit 0.0))) dims inner
+            flow false (fun idx -> syn (ExprIf (c, cotAt idx, wLit rc.Ctx.Width 0.0))) dims inner
         | ExprKind.ExprTranspose (inner, d1, d2) ->
             let swap (xs: 'a list) =
-                xs |> List.mapi (fun i x -> if i = d1 then xs.[d2] elif i = d2 then xs.[d1] else x)
+                xs |> List.mapi (fun i x -> if i = d1 then xs[d2] elif i = d2 then xs[d1] else x)
             flow false (fun idx -> cotAt (swap idx)) (swap dims) inner
         // `sequence` is `stack` under another name -- same leading axis, same
         // lowering -- so the member peel is the same rule.
@@ -826,7 +851,7 @@ let internal pruneReplay (decls: Set<string>) (values: Set<string>) (fresh: Set<
     let letCounts = body |> List.choose (function NLet (n, _, _) -> Some n | _ -> None) |> List.countBy id |> Map.ofList
     for st in body do
         match st with
-        | NLet (n, _, v) when letCounts.[n] = 1 ->
+        | NLet (n, _, v) when letCounts[n] = 1 ->
             if realScalar v then realLets.Add n |> ignore
             if provedScalar v then scalarLets.Add n |> ignore
         | _ -> ()
@@ -952,10 +977,10 @@ let rec internal adjointOfStmt (rc: RevCtx) (s: NStmt) : Result<NStmt list, stri
             localLets |> List.map (fun n ->
                 match body |> List.tryPick (fun s ->
                         match s with
-                        | NLet (m, _, init) when m = n -> zerosLikeLiteral init
+                        | NLet (m, _, init) when m = n -> zerosLikeLiteral rc.Ctx.Width init
                         | _ -> None) with
                 | Some z -> NLet (dName n, true, z)
-                | None -> NLet (dName n, true, f64Lit 0.0))
+                | None -> NLet (dName n, true, wLit rc.Ctx.Width 0.0))
         let folded =
             List.rev body
             |> traverseR (adjointOfStmt rc)
@@ -986,10 +1011,10 @@ let rec internal adjointOfStmt (rc: RevCtx) (s: NStmt) : Result<NStmt list, stri
                         // literal or constant-fill initializer: zerosLike
                         // yields the matching zero shape (None for other
                         // forms, so tryPick keeps them scalar-defaulted)
-                        | NLet (m, _, init) when m = n -> zerosLikeLiteral init
+                        | NLet (m, _, init) when m = n -> zerosLikeLiteral rc.Ctx.Width init
                         | _ -> None) with
                 | Some z -> NLet (dName n, true, z)
-                | None -> NLet (dName n, true, f64Lit 0.0))
+                | None -> NLet (dName n, true, wLit rc.Ctx.Width 0.0))
         let folded =
             List.rev body
             |> traverseR (adjointOfStmt rc)
@@ -1158,7 +1183,7 @@ let rec internal tangentOfExpr (rc: RevCtx) (e: Expr) : Result<Expr, string> =
         tangentOfExpr rc r |> Result.map (fun tr ->
             // (l/r)*(tr/r), not l*tr/(r*r): see the adjoint's overflow note.
             subZ (divZ tl r) (mulZ (div l r) (divZ tr r))))
-    | { Kind = ExprKind.ExprBinOp (_, OpCaret, b, { Kind = ExprKind.ExprLit (LitInt n) }) } when int n >= 0 ->
+    | { Kind = ExprKind.ExprBinOp (_, OpCaret, b, IntLiteralExponent n) } when int n >= 0 ->
         // Constant natural exponent: closed form (mirrors the adjoint arm).
         let n' = int n
         if n' = 0 then Ok (fLit 0.0)
@@ -1174,7 +1199,7 @@ let rec internal tangentOfExpr (rc: RevCtx) (e: Expr) : Result<Expr, string> =
         // term when the exponent is inactive (see the builder note above).
         tangentOfExpr rc bb |> Result.bind (fun tb ->
         tangentOfExpr rc ee |> Result.map (fun te ->
-            addZ (mulZ (mul (asF64 ee) (pow bb (predOf ee))) tb)
+            addZ (mulZ (mul (asW (widthNamed rc.Ctx.Width (castWidthOf bb)) ee) (pow bb (predOf ee))) tb)
                  (mulZ (powExpPartial bb ee) te)))
     | { Kind = ExprKind.ExprBinOp (_, (OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpAnd | OpOr), _, _) } ->
         Ok (fLit 0.0)   // boolean-valued: no tangent
@@ -1234,10 +1259,10 @@ let rec internal tangentOfExpr (rc: RevCtx) (e: Expr) : Result<Expr, string> =
             // Keep the condition evaluated even when both derivatives are
             // zero, but materialize that conditional at the AD working width.
             let tt, tf =
-                if isZeroLit tt && isZeroLit tf then f64Lit 0.0, f64Lit 0.0
+                if isZeroLit tt && isZeroLit tf then wLit rc.Ctx.Width 0.0, wLit rc.Ctx.Width 0.0
                 else tt, tf
             inheritSpan e (ExprIf (c, tt, tf))))
-    | ConstFill (cnt, _) -> Ok (zeroFill cnt)
+    | ConstFill (cnt, _) -> Ok (zeroFill rc.Ctx.Width cnt)
     // C2-C5: the rank-0 MAP. See `tangentOfMap`. A bare-name loop side
     // resolves through the let-bound loop objects first.
     | MapApplyWith resolveLoop m ->
@@ -1249,7 +1274,7 @@ let rec internal tangentOfExpr (rc: RevCtx) (e: Expr) : Result<Expr, string> =
     // a surrounding numeric operation from adapting a bare zero payload.
     | { Kind = ExprKind.ExprGuard (condition, inner) } ->
         tangentOfExpr rc inner |> Result.map (fun t ->
-            let t = if isZeroLit t then f64Lit 0.0 else t
+            let t = if isZeroLit t then wLit rc.Ctx.Width 0.0 else t
             inheritSpan e (ExprGuard (condition, t)))
     // C1: same form, tangent operands (see the LinearForm doc comment).
     | LinearForm (ops, rebuild) ->
@@ -1294,8 +1319,8 @@ let rec internal tangentOfExpr (rc: RevCtx) (e: Expr) : Result<Expr, string> =
 /// exactly this: the tangent of a structurally symmetric primal is
 /// invariant under the joint pair swap. The declared-comm gate is
 /// load-bearing (semantic_hypothesis_insufficient refutes relaxing it),
-/// and `range<SymIdx>` hands the kernel PREFIX OFFSETS, so canonical
-/// indices are the prefix sums of the params.
+/// and `range<SymIdx>` hands the kernel the canonical indices themselves
+/// (formalism 7.3).
 ///
 /// Route A, arity-polymorphic kernels: a `Poly<T^k>` pack kernel is UNROLLED
 /// against the operand count before anything else runs, so what the rules
@@ -1359,8 +1384,8 @@ and internal tangentOfMapCore (rc: RevCtx) (e: Expr) (bm: BinOpMode) (arrays: Ex
     let paramRanks =
         match kern.Kind with
         | ExprKind.ExprVar f when Map.containsKey f rc.Ctx.Decls
-                                  && (rc.Ctx.Decls.[f].Params.Length = ps.Length) ->
-            rc.Ctx.Decls.[f].Params |> List.map (fun p -> rankOfTy p.Type)
+                                  && (rc.Ctx.Decls[f].Params.Length = ps.Length) ->
+            rc.Ctx.Decls[f].Params |> List.map (fun p -> rankOfTy p.Type)
         | _ -> ps |> List.map (fun p -> rankOfTy p.Type)
     let allRank0 = paramRanks |> List.forall (fun k -> k = 0)
     // -- operand classification ---------------------------------------------
@@ -1403,7 +1428,7 @@ and internal tangentOfMapCore (rc: RevCtx) (e: Expr) (bm: BinOpMode) (arrays: Ex
                 // `rank1` already excludes every multi-axis operand, so a
                 // rank-carrying parameter cannot reach here anyway; the gate
                 // is written out so the exclusion is a statement rather than
-                // a consequence -- SymIdx prefix offsets index CELLS, and a
+                // a consequence -- SymIdx canonical indices index CELLS, and a
                 // fiber read is not a cell.
                 if allSame && rank1 && commAll && allRank0 then
                     let n =
@@ -1414,16 +1439,11 @@ and internal tangentOfMapCore (rc: RevCtx) (e: Expr) (bm: BinOpMode) (arrays: Ex
                 else None
     match symCase with
     | Some (aname, r, n) ->
-        // canonical cells only: params are PREFIX OFFSETS, indices are their
-        // prefix sums; no `where comm` on the emitted kernel (silently
+        // canonical cells only: the params ARE the canonical indices
+        // (formalism 7.3); no `where comm` on the emitted kernel (silently
         // discarded on range operands) and SymIdx spelled inline.
         let offNames = List.init r (fun _ -> fresh rc.Ctx "__cp")
-        let canonical =
-            offNames
-            |> List.fold (fun (acc, prev) nm ->
-                let ix = match prev with None -> v nm | Some p -> add p (v nm)
-                (acc @ [ix], Some ix)) ([], None)
-            |> fst
+        let canonical = offNames |> List.map v
         List.zip ps canonical
         |> List.fold (fun accE (p, ix) ->
             accE |> Result.bind (substParam rc.Fname p.Name (syn (ExprApp (v aname, [ix])))))
@@ -1495,14 +1515,14 @@ and internal tangentOfMapCore (rc: RevCtx) (e: Expr) (bm: BinOpMode) (arrays: Ex
                     let mutable inv = 0
                     for i in 0 .. arr.Length - 2 do
                         for j in i + 1 .. arr.Length - 1 do
-                            if arr.[i] > arr.[j] then inv <- inv + 1
+                            if arr[i] > arr[j] then inv <- inv + 1
                     inv % 2 = 0
                 let termsR =
                     perms [0 .. reads.Length - 1]
                     |> traverseR (fun perm ->
                         List.zip ps perm
                         |> List.fold (fun accE (p, srcSlot) ->
-                            accE |> Result.bind (substParam rc.Fname p.Name reads.[srcSlot]))
+                            accE |> Result.bind (substParam rc.Fname p.Name reads[srcSlot]))
                             (Ok body)
                         |> Result.map (fun t -> (parity perm, t)))
                 termsR |> Result.map (fun terms ->
@@ -1519,7 +1539,7 @@ and internal tangentOfMapCore (rc: RevCtx) (e: Expr) (bm: BinOpMode) (arrays: Ex
     tangentOfExpr rc' bodyExpanded |> Result.map (fun tBody ->
         // The kernel result becomes an array cell, including when the whole
         // tangent simplified to zero (for example a cotangent zero-fill).
-        let tBody = if isZeroLit tBody then f64Lit 0.0 else tBody
+        let tBody = if isZeroLit tBody then wLit rc.Ctx.Width 0.0 else tBody
         let operandsOut =
             slots |> List.map (function
                 | Choice1Of2 (_, _, idxTys, _) -> syn (ExprRange idxTys)
@@ -1539,7 +1559,7 @@ let rec internal tangentOfLit (rc: RevCtx) (e: Expr) : Result<Expr, string> =
     | ExprKind.ExprArrayLit elems ->
         elems |> traverseR (tangentOfLit rc)
         |> Result.map (fun ts -> inheritSpan e (ExprArrayLit ts))
-    | _ -> tangentOfExpr rc e |> Result.map (fun t -> if isZeroLit t then f64Lit 0.0 else t)
+    | _ -> tangentOfExpr rc e |> Result.map (fun t -> if isZeroLit t then wLit rc.Ctx.Width 0.0 else t)
 
 /// The loop-object environment AFTER `s`. Loop-object bindings are resolved at
 /// their APPLICATION sites, so the environment has to be position-aware: a body
@@ -1676,11 +1696,11 @@ and internal tangentOfStmt (rc: RevCtx) (s: NStmt) : Result<NStmt list, string> 
                          let temps = many |> List.map (fun e -> (fresh rc.Ctx "__gt", e))
                          let total = temps |> List.map (fun (nm, _) -> v nm) |> List.reduce add
                          [s] @ (temps |> List.map (fun (nm, e) -> NLet (nm, false, e))) @ [ NLet (tName x, isMut, total) ])))
-             | ConstFill (cnt, _) -> Ok [s; NLet (tName x, isMut, zeroFill cnt)]
+             | ConstFill (cnt, _) -> Ok [s; NLet (tName x, isMut, zeroFill rc.Ctx.Width cnt)]
              | _ -> tangentOfExpr rc value |> Result.map (fun t ->
                  // The simplifier keeps raw zero literals until a tangent is
                  // materialized as state; that state has the AD working width.
-                 let t = if isZeroLit t then f64Lit 0.0 else t
+                 let t = if isZeroLit t then wLit rc.Ctx.Width 0.0 else t
                  [s; NLet (tName x, isMut, t)]))
     | NAssign (lhs, rhs) ->
         let tangentLhs =
@@ -1711,9 +1731,9 @@ let rec internal toStmts (ns: NStmt list) : Stmt list =
                       // BL8006 guard in the derivative)
                       Type = restoredLetAnnotation n
                       Value = (match value with
-                               | LargeZeroFill n -> inheritSpan value (zeroFormerOfCount n).Kind
-                               | { Kind = ExprKind.ExprTyped ((LargeZeroFill n) as fill, ty) } ->
-                                   inheritSpan value (ExprTyped (inheritSpan fill (zeroFormerOfCount n).Kind, ty))
+                               | LargeZeroFill (n, zty) -> inheritSpan value (zeroFormerOfCount n zty).Kind
+                               | { Kind = ExprKind.ExprTyped ((LargeZeroFill (n, zty)) as fill, ty) } ->
+                                   inheritSpan value (ExprTyped (inheritSpan fill (zeroFormerOfCount n zty).Kind, ty))
                                | _ -> value)
                       Mutability = if isMut then BindMut else BindLet }
         | NAssign (lhs, rhs) -> StmtExpr (mkExpr (mergeSpan lhs.Span rhs.Span) (ExprAssign (lhs, rhs)))
@@ -1808,6 +1828,7 @@ let rec private stmtsMention (names: Set<string>) (ss: NStmt list) : bool =
         | NFor (var, lo, hi, body) ->
             Set.contains var names || mentionsDeep names lo || mentionsDeep names hi || stmtsMention names body)
 
+[<TailCall>]
 let rec private litOf (e: Expr) : int64 option =
     match e.Kind with
     | ExprKind.ExprLit (LitInt p) -> Some p
@@ -1834,9 +1855,9 @@ let private cotDeclElem (n: int64) (e: Expr) : TypeExpr option option =
     | _ when isZeroTapeOf n e -> Some None
     | _ -> None
 
-let private zerosOfCount (n: int64) : Expr =
-    if n > 4096L then zeroFill (iLit n)
-    else syn (ExprArrayLit (List.replicate (int n) (f64Lit 0.0)))
+let private zerosOfCount (w: AdWidth) (n: int64) : Expr =
+    if n > 4096L then zeroFill w (iLit n)
+    else syn (ExprArrayLit (List.replicate (int n) (wLit w 0.0)))
 
 /// One recurrence. Ok (fwd, finalE, cotDecls, rev, evidence) or Error reason.
 let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<string>)
@@ -1873,7 +1894,7 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
     let triple =
         if iLoop < 2 then None
         else
-            match fwd.[iLoop - 2], fwd.[iLoop - 1] with
+            match fwd[iLoop - 2], fwd[iLoop - 1] with
             | NLet (b, true, fill), NAssign ({ Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar b2 }, [ i0 ]) }, seed)
                 when b = s && b2 = s && litOf i0 = Some 0L && isZeroTapeOf tN fill && not (mentionsDeep (Set.singleton s) seed) ->
                 Some seed
@@ -1902,13 +1923,6 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
         |> List.fold (fun acc x -> Set.union acc (allVarsDeep x)) Set.empty
         |> fun xs -> Set.difference xs (Set.union localLets (Set.ofList [ s; t ]))
     let assigned = Blade.GradNormalize.assignedNames fwd
-    let rec letNames (ss: NStmt list) : Set<string> =
-        ss |> List.fold (fun acc st ->
-            match st with
-            | NLet (n, _, _) -> Set.add n acc
-            | NFor (var, _, _, b) -> Set.union (Set.add var acc) (letNames b)
-            | NAssign _ -> acc) Set.empty
-    let fwdLocals = letNames fwd
     let rec loopVarsOf (ss: NStmt list) : Set<string> =
         ss |> List.fold (fun acc st ->
             match st with
@@ -1973,7 +1987,7 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
         elif Set.contains x arrayParams then Error x
         elif Set.contains x loopVars && not (Map.containsKey x fwdValues) then Ok ()
         elif Map.containsKey x fwdValues then
-            fwdValues.[x] |> List.fold (fun acc e ->
+            fwdValues[x] |> List.fold (fun acc e ->
                 acc |> Result.bind (fun () ->
                     allVarsDeep e |> Seq.fold (fun acc r ->
                         acc |> Result.bind (fun () -> judge (seen.Add x) r)) (Ok ()))) (Ok ())
@@ -2026,13 +2040,13 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
             | _ -> Error $"the array parameter '{x}' is not a plain dense array (its copy could share storage)"
         elif Set.contains x scalarParams then Ok false
         elif Map.containsKey x fwdValues then
-            match fwdValues.[x] with
+            match fwdValues[x] with
             | [ e ] -> formOf (seen.Add x) e
             | _ -> Error $"the forward local '{x}' is bound more than once"
         elif Set.contains x allParams then
             Error $"the parameter '{x}' is neither a scalar nor a plain array (a tuple or a callable may carry an aliased array)"
         elif Map.containsKey x rc.Ctx.ModuleLets then
-            let ml = rc.Ctx.ModuleLets.[x]
+            let ml = rc.Ctx.ModuleLets[x]
             match ml.Ty with
             | Some ty when plainDenseTy ty -> formOf (seen.Add x) ml.Value |> Result.map (fun _ -> true)
             | Some ty when scalarElemTy (resolveTy rc.Ctx ty) -> formOf (seen.Add x) ml.Value
@@ -2083,7 +2097,7 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
             else Error "an ascription that is not a plain dense array or a scalar"
         | ExprKind.ExprVar y -> storedDense seen y
         | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, _) when Map.containsKey f rc.Ctx.Decls ->
-            (match rc.Ctx.Decls.[f].ReturnType with
+            (match rc.Ctx.Decls[f].ReturnType with
              | Some rt when plainDenseTy rt -> Ok true
              | _ -> Error $"the call of '{f}' does not return a plain dense array (a closure or a ragged array keeps shared storage)")
         | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, [ a ])
@@ -2150,7 +2164,7 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
     // such a difference reaches a check that can fail (a subscript, an
     // integer division), so the replay could panic where the run did not.
     let contractFast =
-        not (System.String.Equals(System.Environment.GetEnvironmentVariable "BLADE_FP_CONTRACT", "off", System.StringComparison.OrdinalIgnoreCase))
+        Blade.Knobs.fpContracting ()
     let stepCasts =
         (rhs :: (lets |> List.choose (function NLet (_, _, x) -> Some x | _ -> None)))
         |> List.exists (fun x -> let vs = allVarsDeep x in vs.Contains "Int64" || vs.Contains "Int32")
@@ -2182,8 +2196,8 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
         elif p = tN - 1L then Some (cell ck (iLit nC))
         elif p % kS = 0L then Some (cell ck (iLit (p / kS)))
         else
-            if not (snaps.ContainsKey p) then snaps.[p] <- fresh rc.Ctx "__snap"
-            Some (v snaps.[p])
+            if not (snaps.ContainsKey p) then snaps[p] <- fresh rc.Ctx "__snap"
+            Some (v snaps[p])
     let outerPrimal (a: string) (args: Expr list) : Expr option =
         match args with
         | [ i ] when a = s -> litOf i |> Option.bind valueAt
@@ -2207,7 +2221,7 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
     let revBefore = List.take jLoop rev
     let revAfter = List.skip (jLoop + 1) rev
     let tail =
-        match rev.[jLoop] with
+        match rev[jLoop] with
         | NFor (_, _, _, _ :: rest) -> List.skip body.Length rest
         | _ -> []
     let deposit (a: string) (args: Expr list) : Expr option =
@@ -2216,15 +2230,15 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
             litOf i |> Option.bind (fun p ->
                 if p < 0L || p >= tN then None
                 else
-                    if not (deps.ContainsKey p) then deps.[p] <- fresh rc.Ctx "__dep"
-                    Some (v deps.[p]))
+                    if not (deps.ContainsKey p) then deps[p] <- fresh rc.Ctx "__dep"
+                    Some (v deps[p]))
         | _ -> outerPrimal a args
     let rowZero (a: string) (args: Expr list) : Expr option =
         match args with
         | [ i ] when a = gs -> if litOf i = Some 0L then Some (cell gseg (iLit 0L)) else None
         | _ -> outerPrimal a args
     let cotIdx = cotDecls |> List.tryFindIndex (function NLet (n, true, _) -> n = gs | _ -> false)
-    let elemOpt = cotIdx |> Option.bind (fun i -> match cotDecls.[i] with NLet (_, _, z) -> cotDeclElem tN z | _ -> None)
+    let elemOpt = cotIdx |> Option.bind (fun i -> match cotDecls[i] with NLet (_, _, z) -> cotDeclElem tN z | _ -> None)
     match rewriteNamedAppsStmts names deposit revBefore, rewriteNamedAppsStmts names rowZero revAfter, cotIdx, elemOpt with
     | None, _, _, _ -> fail "the cotangent is touched before the descending sweep other than at a literal row"
     | _, None, _, _ -> fail "the cotangent is touched after the descending sweep other than at row 0"
@@ -2266,15 +2280,15 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
     let replay = replayOf stepSeg
     let replaySnap = replayOf stepSegSnap
     // forward
-    let snapDecls = snaps |> Seq.sortBy (fun kv -> kv.Key) |> Seq.map (fun kv -> NLet (kv.Value, true, f64Lit 0.0)) |> List.ofSeq
+    let snapDecls = snaps |> Seq.sortBy (_.Key) |> Seq.map (fun kv -> NLet (kv.Value, true, wLit rc.Ctx.Width 0.0)) |> List.ofSeq
     let snapTakes =
-        snaps |> Seq.sortBy (fun kv -> kv.Key) |> Seq.map (fun kv ->
+        snaps |> Seq.sortBy (_.Key) |> Seq.map (fun kv ->
             let p = kv.Key
             NAssign (v kv.Value, syn (ExprIf (eq (v c) (iLit (p / kS)), cell seg (iLit (p % kS)), v kv.Value))))
         |> List.ofSeq
     let fwdLoop =
-        [ NLet (ck, true, zerosOfCount (nC + 1L))
-          NLet (seg, true, zerosOfCount (kS + 1L)) ]
+        [ NLet (ck, true, zerosOfCount rc.Ctx.Width (nC + 1L))
+          NLet (seg, true, zerosOfCount rc.Ctx.Width (kS + 1L)) ]
         @ snapDecls
         @ [ NAssign (cell ck (iLit 0L), seed) ]
         @ (cps |> List.map (fun (x, cp) -> NLet (cp, true, v x)))
@@ -2285,15 +2299,15 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
     let jj = fresh rc.Ctx "__jj"
     let z = fresh rc.Ctx "__z"
     let carry = fresh rc.Ctx "__carry"
-    let depZero = match elemOpt with Some ty -> syn (ExprTyped (fLit 0.0, ty)) | None -> f64Lit 0.0
-    let depDecls = deps |> Seq.sortBy (fun kv -> kv.Key) |> Seq.map (fun kv -> NLet (kv.Value, true, depZero)) |> List.ofSeq
+    let depZero = match elemOpt with Some ty -> syn (ExprTyped (fLit 0.0, ty)) | None -> wLit rc.Ctx.Width 0.0
+    let depDecls = deps |> Seq.sortBy (_.Key) |> Seq.map (fun kv -> NLet (kv.Value, true, depZero)) |> List.ofSeq
     let gsegDecl =
-        let zs = zerosOfCount (kS + 1L)
+        let zs = zerosOfCount rc.Ctx.Width (kS + 1L)
         match elemOpt with
         | Some ty -> NLet (gseg, true, syn (ExprTyped (zs, TyArray (ty, [ TyIdx (iLit (kS + 1L)) ]))))
         | None -> NLet (gseg, true, zs)
     let seeds =
-        deps |> Seq.sortBy (fun kv -> kv.Key) |> Seq.map (fun kv ->
+        deps |> Seq.sortBy (_.Key) |> Seq.map (fun kv ->
             let p = kv.Key
             let cp = min (p / kS) (nC - 1L)
             let idx = p - cp * kS
@@ -2304,7 +2318,7 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
               [ NLet (c, false, sub (iLit (nC - 1L)) (v cc)) ]
               @ segHead @ replaySnap
               @ [ NLet (carry, false, cell gseg (iLit 0L))
-                  NFor (z, iLit 0L, v len, [ NAssign (cell gseg (v z), f64Lit 0.0) ])
+                  NFor (z, iLit 0L, v len, [ NAssign (cell gseg (v z), wLit rc.Ctx.Width 0.0) ])
                   NAssign (cell gseg (v len), v carry) ]
               @ seeds
               @ [ NFor (jj, iLit 0L, v len,
@@ -2418,7 +2432,8 @@ let internal prepareForSweeps (ctx: Ctx) (fd: FunctionDecl)
     if Set.isEmpty diffParams then
         err fname "no differentiable (Float or Float-array) parameters"
     else
-    normalizeBody fname ctx 0 fd |> Result.bind (fun (stmts, finalE) ->
+    normalizeBody fname ctx 0 fd |> Result.bind (fun (stmts, finalE, annotations) ->
+    setLetAnnotations fname annotations
     // Reserved-name gate. The transform's deterministic synthesized names
     // (`__g_<x>` cotangents, `__t_<x>` forward-mode tangents, `__primal`)
     // would silently SHADOW a same-named user binding: the synthesized
@@ -2457,14 +2472,14 @@ let internal prepareForSweeps (ctx: Ctx) (fd: FunctionDecl)
                 match Map.tryFind n ctx.Decls with
                 | Some d ->
                     let rs =
-                        (d.Params |> List.choose (fun q -> q.Default) |> List.fold (fun a e -> Set.union a (allVarsDeep e)) (allVarsDeep d.Body))
+                        (d.Params |> List.choose (_.Default) |> List.fold (fun a e -> Set.union a (allVarsDeep e)) (allVarsDeep d.Body))
                     close (seen.Add n) (rest @ Set.toList rs) (Set.union acc rs)
                 | None -> close (seen.Add n) rest acc
         close Set.empty (Set.toList direct) direct
     // the SURFACE body's reads (before any expansion binds plumbing), closed
     // over the user functions it names the same way
     let surfaceReads =
-        let direct = fd.Params |> List.choose (fun q -> q.Default) |> List.fold (fun a e -> Set.union a (allVarsDeep e)) (allVarsDeep fd.Body)
+        let direct = fd.Params |> List.choose (_.Default) |> List.fold (fun a e -> Set.union a (allVarsDeep e)) (allVarsDeep fd.Body)
         let rec close (seen: Set<string>) (frontier: string list) (acc: Set<string>) =
             match frontier with
             | [] -> acc
@@ -2472,7 +2487,7 @@ let internal prepareForSweeps (ctx: Ctx) (fd: FunctionDecl)
             | n :: rest ->
                 match Map.tryFind n ctx.Decls with
                 | Some d ->
-                    let rs = d.Params |> List.choose (fun q -> q.Default) |> List.fold (fun a e -> Set.union a (allVarsDeep e)) (allVarsDeep d.Body)
+                    let rs = d.Params |> List.choose (_.Default) |> List.fold (fun a e -> Set.union a (allVarsDeep e)) (allVarsDeep d.Body)
                     close (seen.Add n) (rest @ Set.toList rs) (Set.union acc rs)
                 | None -> close (seen.Add n) rest acc
         close Set.empty (Set.toList direct) direct

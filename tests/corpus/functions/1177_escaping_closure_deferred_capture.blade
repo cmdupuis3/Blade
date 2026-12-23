@@ -1,0 +1,17 @@
+// TEST: a returned closure capturing a deferred map reads it privately
+// Gap G279 (floor round, lane c, F9): mk returns a closure over the deferred
+// module map d. It was refused (BL7004 at codegen) while the C++ lane could
+// only force such a capture where the closure was formed. The owner's rule (c)
+// (L12: a lambda body is a function body; L22 (3): the capture entry is a
+// marker and the body evaluates d privately where a call executes the read)
+// and lane c's landing A lift it: g(0) reads d privately, r1 = 2.0, and d
+// does not print. The LLVM lane declines the program (a function-typed
+// return) and falls back to the C++ lane.
+type A = Array<Float64 like Idx<1>>
+let mut backing: A = [1.0]
+let d = method_for(backing) <@> lambda(e) -> e * 2.0
+function mk() -> ((Int64) -> Float64) = lambda(i: Int64) -> d(i)
+let g = mk()
+let r1 = g(0)
+// EXPECT: backing = [1.0]
+// EXPECT: r1 = 2.0

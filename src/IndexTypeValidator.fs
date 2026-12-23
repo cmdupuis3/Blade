@@ -61,10 +61,11 @@ type Position =
 type AliasEnv = Map<string, TypeExpr>
 
 /// True iff `ty` is an index type, directly or via alias resolution.
+[<TailCall>]
 let rec isIndexType (env: AliasEnv) (ty: TypeExpr) : bool =
     match ty with
     | TyChunked (inner, _) -> isIndexType env inner
-    | TyIdx _ | TySymIdx _ | TyAntisymIdx _ | TyOrbIdx _ | TyHermitianIdx _
+    | TyProduct _ | TyIdx _ | TySymIdx _ | TyAntisymIdx _ | TyOrbIdx _ | TyHermitianIdx _
     | TyBoundedIdx _ | TyEnumIdx _ | TyCompoundIdx _ | TySparseIdx _
     | TyDepIdx _ | TyRaggedIdx _ | TyRaggedIdxOpaque
     | TyIrrepsIdx _ | TyPgIrrepsIdx _ | TyTreeIdx _
@@ -85,6 +86,7 @@ let rec isIndexType (env: AliasEnv) (ty: TypeExpr) : bool =
 
 /// True iff `ty` is an aliased index type (a TyNamed resolving to an index).
 /// Bounds are transparent: `A<min=.., max=..>` is as aliased as `A` is.
+[<TailCall>]
 let rec isAliasedIndexType (env: AliasEnv) (ty: TypeExpr) : bool =
     match ty with
     | TyNamed (n, _) ->
@@ -98,7 +100,7 @@ let rec isAliasedIndexType (env: AliasEnv) (ty: TypeExpr) : bool =
 let isAnonymousIndexType (ty: TypeExpr) : bool =
     match ty with
     | TyChunked _ -> false
-    | TyIdx _ | TySymIdx _ | TyAntisymIdx _ | TyOrbIdx _ | TyHermitianIdx _
+    | TyProduct _ | TyIdx _ | TySymIdx _ | TyAntisymIdx _ | TyOrbIdx _ | TyHermitianIdx _
     | TyBoundedIdx _ | TyEnumIdx _ | TyCompoundIdx _ | TySparseIdx _
     | TyDepIdx _ | TyRaggedIdx _ | TyRaggedIdxOpaque
     | TyIrrepsIdx _ | TyPgIrrepsIdx _ | TyTreeIdx _
@@ -114,7 +116,7 @@ let isAnonymousIndexType (ty: TypeExpr) : bool =
 /// static iff both outer and body are static.
 let rec isKnownStatic (env: AliasEnv) (ty: TypeExpr) : bool =
     match ty with
-    | TyIdx _ | TySymIdx _ | TyAntisymIdx _ | TyHermitianIdx _
+    | TyProduct _ | TyIdx _ | TySymIdx _ | TyAntisymIdx _ | TyHermitianIdx _
     | TyBoundedIdx _ | TyEnumIdx _ | TyEquivIdx _ -> true
     | TyIrrepsIdx _ | TyPgIrrepsIdx _ -> true  // spec is static by definition; extent folds to a literal
     // TreeIdx v1 is STATIC by construction (feature doc 1.1): the whole shape
@@ -265,7 +267,7 @@ let rec extentShapeErrors (declName: string) (span: Span) (ty: TypeExpr) : Valid
             mkErr $"the extent of {what} must be a non-negative integer, but {v} is not an integer. An extent counts positions."
         | ExprLit (LitInt v) when v < 0L ->
             mkErr $"the extent of {what} must be a non-negative integer, but it is {v}."
-        | ExprUnaryOp (OpNeg, { Kind = ExprLit (LitInt v) }) when v > 0L ->
+        | AstNegIntLit v when v > 0L ->
             mkErr $"the extent of {what} must be a non-negative integer, but it is -{v}."
         | ExprUnaryOp (OpNeg, { Kind = ExprLit (LitFloat _) }) ->
             mkErr $"the extent of {what} must be a non-negative integer."
@@ -279,6 +281,7 @@ let rec extentShapeErrors (declName: string) (span: Span) (ty: TypeExpr) : Valid
     match ty with
     | TyIdx e -> extentErr "Idx<...>" e
     | TyHermitianIdx e -> extentErr "HermitianIdx<...>" e
+    | TyProduct fs -> fs |> List.collect (extentShapeErrors declName span)
     | TySymIdx (r, _) when r < 1 -> mkErr $"SymIdx<{r}, ...> has rank {r}: a symmetric index group spans at least one coordinate (rank >= 1)."
     | TyAntisymIdx (r, _) when r < 1 -> mkErr $"AntisymIdx<{r}, ...> has rank {r}: an antisymmetric index group spans at least one coordinate (rank >= 1)."
     | TySymIdx (_, b) -> baseErr "SymIdx<...>" b

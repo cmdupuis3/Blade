@@ -1,5 +1,5 @@
 // TEST: recursion rotating 68 mut parameters reaches a captured array past the fixpoint budget (rejects)
-// ERROR: BL4005 @ 16:1
+// ERROR: BL4005 @ 85:5
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G41, Codex review W2F-7 (b): mutability-errors/032 widened past the
 // summary fixpoint's 64-round budget. Each round of the least fixpoint adds

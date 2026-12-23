@@ -1,0 +1,11 @@
+// TEST: Private Memo Two Modules Same Map Name
+// MODULE: Main
+module Main
+import MemoA
+import MemoB
+let a = MemoA.rd(1)
+let b = MemoB.rd(1)
+let c = MemoA.rd(2) + MemoB.rd(2)
+// EXPECT: a = 841
+// EXPECT: b = 301
+// EXPECT: c = 1144

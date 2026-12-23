@@ -1,0 +1,11 @@
+// TEST: private-memo 117 a versioned fold whose first cell fills a failing map (aborts)
+// Decision-6 round, the review's cost defect (lane c): the first cell of the fold of `s` runs as written and fills the
+// slot of `w`, whose cell 2 divides by zero: BL8013 at that statement, where the reference fails. `t` never
+// runs. Lanes: C++, LLVM, interpreter abort BL8013.
+type I = Idx<5>
+let ri: Array<Int64 like I> = [1, 2, 0, 4, 5]
+let w = method_for(ri) <@> lambda(v) -> Float64(60 / v)
+let a = 3
+let s = reduce(method_for(range<I>) <@> lambda(i) -> w(i) * 2.0, (+))
+let t = 7
+// ABORT: BL8013

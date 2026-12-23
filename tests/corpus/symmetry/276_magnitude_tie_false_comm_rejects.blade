@@ -1,0 +1,8 @@
+// TEST: Magnitude Tie False Comm (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: provably NOT commutative
+// The larger in magnitude, itself: at a = -b the two orders return b and a.
+// The evaluator samples opposite values since 2026-12-16 (before, no sample
+// tied and the claim was accepted).
+let A: Array<Float64 like Idx<3>> = [1.0, 2.5, -2.5]
+let big = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> if abs(a) > abs(b) then a else b |> compute

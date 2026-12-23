@@ -1,0 +1,11 @@
+// TEST: A match binder of a position is checked (aborts)
+// `match i + 1 with | k -> u(k)` binds a POSITION: k is proven only if its
+// binder was given proof (formalism 3.10's closed list, G475), and a pattern
+// binder over a computed scrutinee never is. g((4 : I)) reads u(5): BL8006,
+// as `let k: Nat<I> = i + 1` does. Master read past u in both compiled lanes.
+// ABORT: BL8006
+type I = Idx<5>
+let u: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+function g(i: Nat<I>) -> Float64 = match i + 1 with
+    | k -> u(k)
+let a = g((4 : I))

@@ -1,0 +1,6 @@
+// TEST: a generic abs whose real counterpart the declared return fixes refuses another instance (rejects)
+// abs of a generic x is x's real counterpart (formalism 2.4); `-> Float32` fixes it, so a Float64 instance is
+// refused at the call (G468) instead of narrowing its result in the generated code (BL9002).
+function f(x: T) -> Float32 = abs(x)
+let a = f(Float64(-1.00000001))
+// ERROR: BL3019

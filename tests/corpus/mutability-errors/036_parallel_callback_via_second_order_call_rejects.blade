@@ -1,5 +1,5 @@
 // TEST: parallel callback supplied through a second-order call (rejects)
-// ERROR: BL4005 @ 15:1
+// ERROR: BL4005 @ 15:123
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G41, Codex review W2F-7 finding 25: `launch` is called directly with a
 // pure callback, and INDIRECTLY -- `via` calls its callback parameter `h`

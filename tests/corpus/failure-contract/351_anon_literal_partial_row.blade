@@ -1,0 +1,9 @@
+// TEST: a literal row past the first anonymous slot of a rank-2 array (aborts)
+// Lead wave 2b for lane w: the row view m(5) crashed the C++ program and printed garbage in the LLVM lane.
+// RULING.md R1 (b) / R3: a statement that fails under the reference reading fails in every lane. A literal subscript into an
+// anonymous slot is proved only inside its static extent; any other literal is guarded at run time (BL8006).
+let m = method_for(0..2, 0..3) <@> lambda(i, j) -> i * 10 + j |> compute
+let row = m(5)
+let s = reduce(row, (+))
+
+// ABORT: BL8006

@@ -1,0 +1,21 @@
+// TEST: Function Body Untaken Arm Whole Array Argument
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: S2 thread 2, G278 (2) off the spine (S2's c09b);
+// lead ruling L11; RULING R3 and R1 (a).
+// An `if` arm passes the deferred module map `forcing` WHOLE to a call. The
+// arm is not taken: the interpreter forces nothing (r = 1); the compiled
+// lanes forced it at the statement and failed BL8013. The placement passes a
+// call of an array helper (`forcing`'s map form `|> compute`, the G255
+// function-body copy force) in its place, inside the arm.
+// ----------------------------------------------------------------------------
+type I = Idx<1>
+let mut backing: Array<Int64 like I> = [0]
+let forcing = method_for(backing) <@> lambda(e) -> 1 / e
+function h(w: Array<Int64 like I>) -> Int64 = 7
+function f(x: Float64) -> Int64 = {
+    let a = if x > 0.0 then h(forcing) else 1
+    a
+}
+let r = f(-2.0)
+// EXPECT: backing = [0]
+// EXPECT: r = 1

@@ -1,0 +1,19 @@
+// TEST: A banded front ring whose column lag is longer than a band's first front
+// Bands of 5 rows, blocks of 16 fronts, a ring of 21 fronts. Band 1 starts at front 5, before any
+// front 20 back exists: the rows handed down are copied only for the fronts that there are.
+type R = Idx<41>
+type C = Idx<90>
+type Rows = Chunked<R, 5>
+type Cols = Chunked<C, 16>
+type Grid = <Rows, Cols>
+
+function kept_point() -> Int64 = {
+    let rec t: Array<Int64 like Grid> =
+        match t with
+        | zero -> zero
+        | h :: (i, j) where omp -> h ::
+            (h(i - 1, j) * 31 + h(i, j - 20) * 17 + Int64(i) * 7 + Int64(j) + 1) % 1000003
+    t(40, 89)
+}
+let point = kept_point()
+// EXPECT: point = 551785

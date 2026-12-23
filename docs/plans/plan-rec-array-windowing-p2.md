@@ -1,8 +1,11 @@
 # P2: consumer fusion for windowed recursive arrays
 
-> **Status (2026-10-11): BUILT ON AN UNMERGED BRANCH, NOT ON MASTER.** The code lives on
+> **Status (2026-12-15): v2a (fold fusion) is ON MASTER** as a re-implementation, not a merge of the
+> August branch: `Optimize.windowRecFoldsModule`, rule `rec-fold-ring`, knob `BLADE_REC_FOLD`, default on
+> since round 4 wave 6 (see `plan-rec-array-windowing.md`). Open: v2b (elementwise `|> compute` fusion).
+> The paragraph below is the 2026-10-11 status of the August branch
 > `claude/recursive-array-materialization-381708` (2026-08-10, kept as the reference
-> implementation). It predates the August file split (TypeCheck/CodeGen/IR groups), the
+> implementation), left for the history of the port. It predates the August file split (TypeCheck/CodeGen/IR groups), the
 > reassignment of BL4017 (now "symmetry clause licenses nothing here"), the `while` guard
 > (freeze + BL8010), reverse-mode AD through recurrences (which uses the full buffer as its
 > tape), the freeze-idiom optimizer pass and `BLADE_PRINT`. A port is a re-implementation

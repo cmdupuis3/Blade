@@ -1,0 +1,13 @@
+// TEST: private-memo 156 (LLVM emission): a hoisted fill that fails aborts the traversal (aborts)
+// Decision-6 round, lead ruling L30 item 5 (lane v, the LLVM lane's hoisted fill): the fold's kernel reads w in every
+// cell, so the LLVM lane fills w's slot at the head of the fold; w's cell 2 divides by zero: BL8013 at the
+// fold's statement, where the first cell's fill fails in every lane (the twin of 117); t never runs.
+// Lanes: C++, LLVM, interpreter abort BL8013.
+type I = Idx<5>
+let ri: Array<Int64 like I> = [1, 2, 0, 4, 5]
+let w = method_for(ri) <@> lambda(v) -> Float64(60 / v)
+function f(q: Int64) -> Float64 = reduce(method_for(range<I>) <@> lambda(i) -> w(i) * 2.0, (+)) + Float64(q)
+let a = 3
+let s = f(1)
+let t = 7
+// ABORT: BL8013

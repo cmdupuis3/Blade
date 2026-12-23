@@ -1,0 +1,21 @@
+// TEST: A Traversal Whose Callable Rebinds And Writes Elements Of Its Array Is Refused (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, the reviewer's third pass on lane i2 (LEAD.md L10, L20; RULING R1 (a), (e)).
+// T3: the traversed name is held by a `let` ahead of the operation, an alias in the C++ lane and the
+// interpreter and a copy in the LLVM lane (L20); they differ for an element write to the traversed
+// storage during the traversal, so a callable that may also write ELEMENTS of the name is refused.
+// ----------------------------------------------------------------------------
+// REJECT-AT: lower
+// ERROR: BL6002
+// ERROR-CONTAINS: and its elements are written by a callable
+type I = Idx<3>
+let mut arr: Array<Int64 like I> = [1, 2, 3]
+function sw(q: Int64) -> Int64 = {
+    arr = [9, 9, 9]
+    q
+}
+let mk = mask(arr, lambda(v) -> {
+    arr(0) = 5
+    v + sw(0) > 1
+})
+let r = reduce(Int64(mk), (+))

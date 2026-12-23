@@ -1,0 +1,26 @@
+// TEST: Positions Inside Irreps Axes Read And Write As Before
+// The controls of 761-768: literal, computed, range-fed, shifted and through a view.
+let static SA = [(0, 0, 2)]
+let static SB = [(1, 1, 1)]
+type U = IrrepsIdx<SA>
+type V = IrrepsIdx<SB>
+let A: Array<Float64 like U, V> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let static PB = [("E", 1)]
+let p: Array<Float64 like PgIrrepsIdx<C4, PB>> = [1.0, 2.0]
+let ks: Array<Int64 like Idx<2>> = [1, 2]
+let a = A(1, 2)
+let b = A(ks(0), ks(1))
+let row = A(ks(0))
+let c = row(ks(1) - 2)
+let v = A(0) |> compute
+let d = method_for(range<V>) <@> lambda(i) -> v(i) + v(2 - Int64(i)) |> compute
+let e = p(ks(0))
+let mut m = A(0) |> compute
+m(ks(1)) = 8.0
+let f = m
+// EXPECT: a = 6.0
+// EXPECT: b = 6.0
+// EXPECT: c = 4.0
+// EXPECT: d = [4.0, 4.0, 4.0]
+// EXPECT: e = 2.0
+// EXPECT: f = [1.0, 2.0, 8.0]

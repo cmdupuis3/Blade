@@ -4,7 +4,7 @@ module Blade.Tests.Fallback
 
 open Blade.Tests.Corpus
 
-/// <|:> allocated-fallback tests (storage-keyed read-A-where-allocated-else-B:
+/// &lt;|:&gt; allocated-fallback tests (storage-keyed read-A-where-allocated-else-B:
 /// dense nullptr-chain + compound-mask regimes, and the reject probes that
-/// keep it distinct from value-keyed <|>)
+/// keep it distinct from value-keyed &lt;|&gt;)
 let fallbackTests = category "fallback"

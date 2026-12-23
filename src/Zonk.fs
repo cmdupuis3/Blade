@@ -87,7 +87,7 @@ let rec zonkType (subst: Subst) (ty: IRType) : IRType =
                 else subst.GetRankLowerBound(n)
             match autoCloseRank with
             | Some k when k > 0 ->
-                let mkId () = match subst.Fresh() with IRTInfer i -> i | _ -> 0
+                let mkId () = match (subst.Fresh() : IRType) with IRTInfer i -> i | _ -> 0
                 let elem =
                     match subst.GetLiteralDefault(n) with
                     | Some et -> IRTScalar et
@@ -144,7 +144,7 @@ let rec zonkType (subst: Subst) (ty: IRType) : IRType =
         IRTArrow (slots |> List.map zonkSlot, zonkType subst ret, identity)
     | IRTGroupKeys (outer, source, enumValues) -> IRTGroupKeys (zonkIndexType subst outer, zonkIndexType subst source, enumValues)
 
-and zonkIndexType (subst: Subst) (idx: IRIndexType) : IRIndexType = idx  // Extents are IRExpr, not IRType
+and zonkIndexType (_subst: Subst) (idx: IRIndexType) : IRIndexType = idx  // Extents are IRExpr, not IRType
 
 /// Zonk a TypedParam
 let zonkParam (subst: Subst) (p: TypedParam) : TypedParam =
@@ -160,13 +160,11 @@ let zonkVarInfo (subst: Subst) (v: TypedVarInfo) : TypedVarInfo =
 //
 // POSITIONS. Arithmetic on an index value is a POSITION (a plain integer),
 // never an index value: `i + 3` with `i : Nat<X>` is not proven to lie in X.
-// An ANNOTATED operand already refuses the arithmetic (inferArithType's
-// IndexTypeArithForbidden); an unannotated kernel parameter is still an open
-// variable when its body is typed, so the node took the variable's type and
-// became `Nat<X>` once the parameter met the iteration -- the loophole that
-// let `u(i + 3)` read past u. Its type is not rewritten (the binding, the
-// kernel return and the apply output all carry the same variable); instead
-// the guard below trusts no type at all, only a closed PROVEN list.
+// The node is TYPED `Nat<X>` all the same -- inferArithType gives a position
+// its left operand's type, annotated or not (G289), and an unannotated
+// kernel parameter's node takes the variable that becomes `Nat<X>` -- so
+// the type is no proof: the guard below trusts no type at all, only a
+// closed PROVEN list (once that typing let `u(i + 3)` read past u).
 //
 // GUARDS. A subscript into a slot of a NAMED index type is either PROVEN or
 // CHECKED. Proven is a closed list: an integer literal (judged at compile
@@ -208,6 +206,9 @@ let zonkVarInfo (subst: Subst) (v: TypedVarInfo) : TypedVarInfo =
 /// function type carries only the tag).
 type SubscriptGuardCtx = {
     FreshId: unit -> IRId
+    /// Is this `__` name one the COMPILER minted, not one the author wrote
+    /// (IRBuilder.IsCompilerName, G409)? The only reading of the prefix here.
+    IsCompilerName: string -> bool
     Positions: System.Collections.Generic.HashSet<IRId>
     IndexExtent: string -> int64 option
     /// The RUNTIME extent of a named index type whose extent is a program
@@ -244,7 +245,7 @@ type SubscriptGuardCtx = {
     /// a reduction result) and never a user binder a compiler pass renamed
     /// (isUserProvenanceName).
     CoordVars: System.Collections.Generic.HashSet<IRId>
-    /// Calls the checker REPLACED after typing them (TypeEnv.ArrowRetargets,
+    /// Calls the checker REPLACED after typing them (SharedTables.ArrowRetargets,
     /// by node): a call handing an array to an arrow parameter is the call of
     /// that declaration's array instance. Zonked in place of the original.
     Retargets: System.Collections.Generic.Dictionary<TypedExpr, TypedExpr>
@@ -253,9 +254,19 @@ type SubscriptGuardCtx = {
     /// guarded -- in place of the application.
     Subscripts: System.Collections.Generic.Dictionary<TypedExpr, TypedExpr>
     /// The grouping (`gk`, the bare group_keys name) a `group_by` result's
-    /// OUTER slot came from, by that slot's id (TypeEnv.GroupOuters): what
+    /// OUTER slot came from, by that slot's id (SharedTables.GroupOuters): what
     /// its group count, each group's length and its key type are read from.
     GroupOuter: IRId -> TypedExpr option
+    /// THE PROVEN BINDERS (formalism 3.10's closed list, G475): a user variable
+    /// is a proven index only when its binder was GIVEN proof at one of the
+    /// sites that may give it -- a named function's parameter (its callers are
+    /// judged), a lambda parameter a range feeds, a TStmtForIn loop variable,
+    /// a single-name `let` of a proven value, a match arm binding a proven
+    /// variable whole. Every other binder -- a match pattern's binders over a
+    /// computed scrutinee, a destructured leaf, a data-fed parameter, and any
+    /// binding form added later -- is unproven by default (fail closed).
+    /// Compiler-synthesized `__` names keep their own stand-down.
+    Proven: System.Collections.Generic.HashSet<IRId>
 }
 
 /// A USER index type's values (a compiler tag -- a halo window, a `__`
@@ -282,6 +293,18 @@ let private isDataVar (vid: IRId) =
     | Some ctx -> ctx.DataVars.Contains vid
     | None -> false
 
+/// A name under the reserved `__` prefix that the author wrote (G409): an
+/// ordinary user name to every rule below.
+let private isWrittenReservedName (name: string) =
+    name.StartsWith "__"
+    && (match subscriptGuardCtx.Value with
+        | Some ctx -> not (ctx.IsCompilerName name)
+        | None -> false)
+
+/// The AD sort-as-permutation key's parameters (GradExpand).
+let private isSortPermutationKey (name: string) =
+    (name = "__spk" || name = "__spi") && not (isWrittenReservedName name)
+
 /// A `__` name a compiler pass gave a USER binder (G192 (2)): it keeps the
 /// user binder's provenance, so its subscripts are judged as the original
 /// was. The AD inliner's `__in<n>_<name>` (callee locals and expression-bound
@@ -290,10 +313,13 @@ let private isDataVar (vid: IRId) =
 /// `__mi<n>` and the partial-fold lowering's `__pf<n>` (each replaces a user
 /// kernel parameter), the fused pipeline stage parameter `__fs<n>`
 /// (GradFusion) and the unrolled pack parameter `__pk<n>` (GradPackUnroll).
+/// A `__` name the author wrote is a user binder outright (G409).
+[<TailCall>]
 let rec internal isUserProvenanceName (name: string) : bool =
+    if isWrittenReservedName name then true else
     let m = System.Text.RegularExpressions.Regex.Match(name, "^__in[0-9]+_(.+)$")
     if m.Success then
-        let rest = m.Groups.[1].Value
+        let rest = m.Groups[1].Value
         not (rest.StartsWith "__") || isUserProvenanceName rest
     else System.Text.RegularExpressions.Regex.IsMatch(name, "^__(mi|pf|fs|pk)[0-9]+$")
 
@@ -304,6 +330,33 @@ let private isCompilerArrayName (name: string) : bool =
     name.StartsWith "__"
     && not (isUserProvenanceName name)
     && not (System.Text.RegularExpressions.Regex.IsMatch(name, "^__cp[0-9]+$"))
+
+/// Product induction owns its complete key, not the user-written slice
+/// subscripts after it. Carry the number of SUBSCRIPT ARGUMENTS (one for a
+/// sparse tuple key, arity for dense/ring storage) across AST rechecking.
+/// The doubled compiler prefix distinguishes this from scalar recursion names.
+let internal recDomainBufferName (keyArgs: int) (suffix: string) =
+    $"{IR.recUninitBufferPrefix}__domain_key{keyArgs}_{suffix}"
+
+/// Recursion buffers own only their leading coordinates. Row views and
+/// snapshots expose ordinary slice axes. Other synthetic arrays retain the
+/// existing whole-read exemption. These are typechecker names, not emitted
+/// C++ locals; CodeGen's per-program name table handles them as bindings.
+[<TailCall>]
+let rec private recOwnedSubscripts (name: string) : int option =
+    if not (name.StartsWith "__") || isWrittenReservedName name then None else
+    // AD inlining may rename the buffer too; retain its slice boundary.
+    let inlined = System.Text.RegularExpressions.Regex.Match(name, "^__in[0-9]+_(.+)$")
+    if inlined.Success then recOwnedSubscripts (inlined.Groups[1].Value)
+    elif name.StartsWith (IR.recUninitBufferPrefix + "__domain_key") then
+        let m = System.Text.RegularExpressions.Regex.Match(name, "^__recu___domain_key([0-9]+)_")
+        match System.Int32.TryParse(m.Groups[1].Value) with
+        | true, n when m.Success && n > 0 -> Some n
+        | _ -> Blade.Failure.internalError "zonk" "invalid product recursion key boundary"
+    elif name.StartsWith "__lagpart_"
+         || System.Text.RegularExpressions.Regex.IsMatch(name, "^__(lag[0-9]+|snap_[0-9]+|zs[0-9]+)_") then Some 0
+    elif name.StartsWith IR.recUninitBufferPrefix || name.StartsWith "__rec_" || name.StartsWith "__ring_" then Some 1
+    else None
 
 /// A subscript the compiler's own walk owns (G192 (2)): a COORDINATE -- a
 /// `__` loop variable or lambda parameter (CoordVars), not data, not a
@@ -322,7 +375,7 @@ let rec private mentionsReservedName (e: TypedExpr) : bool =
     let isLit (x: TypedExpr) =
         match x.Kind with
         | TExprLit (Blade.Ast.LitInt _) -> true
-        | TExprUnaryOp (Blade.Ast.OpNeg, { Kind = TExprLit (Blade.Ast.LitInt _) }) -> true
+        | TNegIntLit _ -> true
         | _ -> false
     match e.Kind with
     | TExprVar (name, vid, _) -> coord name vid
@@ -339,7 +392,7 @@ let rec private positionBounds (e: TypedExpr) : (int64 * int64) option =
     let lit (x: TypedExpr) =
         match x.Kind with
         | TExprLit (Blade.Ast.LitInt v) -> Some v
-        | TExprUnaryOp (Blade.Ast.OpNeg, { Kind = TExprLit (Blade.Ast.LitInt v) }) -> Some (-v)
+        | TNegIntLit v -> Some (-v)
         | _ -> None
     let shift (b: (int64 * int64) option) (c: int64) =
         b |> Option.bind (fun (lo, hi) ->
@@ -379,13 +432,30 @@ let rec private isPureIndexExpr (e: TypedExpr) : bool =
 let private isLiteralIndex (e: TypedExpr) =
     match e.Kind with
     | TExprLit (Blade.Ast.LitInt _) -> true
-    | TExprUnaryOp (Blade.Ast.OpNeg, { Kind = TExprLit (Blade.Ast.LitInt _) }) -> true
+    | TNegIntLit _ -> true
     | _ -> false
 
 let private unprovenVar (vid: IRId) =
     match subscriptGuardCtx.Value with
     | Some ctx -> ctx.Positions.Contains vid
     | None -> false
+
+/// May a VARIABLE be trusted as a proven index? Only one whose binder was
+/// given proof (SubscriptGuardCtx.Proven) or a compiler-synthesized `__` name
+/// (its desugarer owns it) -- and in either case not one recorded as holding
+/// an unproven value (Positions).
+let private provenVar (name: string) (vid: IRId) =
+    match subscriptGuardCtx.Value with
+    | Some ctx ->
+        not (ctx.Positions.Contains vid)
+        && (ctx.Proven.Contains vid || (name.StartsWith "__" && not (isUserProvenanceName name)))
+    | None -> true
+
+/// Give a binder proof (one of the closed list's sites).
+let private giveProof (vid: IRId) =
+    match subscriptGuardCtx.Value with
+    | Some ctx -> ctx.Proven.Add vid |> ignore
+    | None -> ()
 
 /// Is `e` PROVEN to be a position of the index type named `tag` (see the
 /// section note)? `tag = None` asks "proven for SOME named index type" (a let
@@ -402,8 +472,8 @@ let rec private isProvenIndex (tag: string option) (e: TypedExpr) : bool =
     // A negated literal is never a position: as a subscript it is refused at
     // compile time, and as an index-typed VALUE it is `-1`, group_by's
     // "excluded" key -- a `let` holding it is unproven, its reads guarded.
-    | TExprUnaryOp (Blade.Ast.OpNeg, { Kind = TExprLit (Blade.Ast.LitInt _) }) -> false
-    | TExprVar (_, vid, _) -> tagOk e.Type && not (unprovenVar vid)
+    | TNegIntLit _ -> false
+    | TExprVar (name, vid, _) -> tagOk e.Type && provenVar name vid
     // an index cast / subscript guard already emitted
     | TExprBlock (stmts, Some _) when stmts |> List.exists (function
                                         | TStmtExpr { Kind = TExprConstraintCheck (_, "BL8006", _) } -> true
@@ -427,7 +497,10 @@ let rec private isProvenIndex (tag: string option) (e: TypedExpr) : bool =
 let rec private provenForAnonSlot (slotExt: int64 option) (a: TypedExpr) : bool =
     boundsProve slotExt a ||
     match a.Kind with
-    | TExprLit (Blade.Ast.LitInt _) -> true
+    // a literal is proved inside a static extent only (anonLiteralInExtent's
+    // rule); with no static extent the literal arms check it at run time
+    | TExprLit (Blade.Ast.LitInt v) ->
+        (match slotExt with Some n -> v >= 0L && v < n | None -> true)
     | TExprBlock ([], Some f) -> provenForAnonSlot slotExt f
     // A halo window read at a LITERAL offset in the reach, `w(1)`, by a window
     // PARAMETER whose own demand -- [0, M + Shrink), recorded per parameter
@@ -439,7 +512,7 @@ let rec private provenForAnonSlot (slotExt: int64 option) (a: TypedExpr) : bool 
         let offset =
             match o.Kind with
             | TExprLit (Blade.Ast.LitInt v) -> Some v
-            | TExprUnaryOp (Blade.Ast.OpNeg, { Kind = TExprLit (Blade.Ast.LitInt v) }) -> Some (-v)
+            | TNegIntLit v -> Some (-v)
             | _ -> None
         match f.Type, offset, subscriptGuardCtx.Value, slotExt with
         | IRTIdxTagged (_, IRefNamed t), Some ov, Some ctx, Some n when t.StartsWith haloWinTagPrefix ->
@@ -491,7 +564,7 @@ let private guardIndex (a: TypedExpr) (ext: TypedExpr) (what: string) : TypedExp
                 SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
             mk (TExprBlock ([ TStmtLet tb; guardOn v ], Some v)) a.Type
         | None ->
-            failwith "internal: an impure subscript needs a guard binding, but zonk ran without a SubscriptGuardCtx (only TypeCheck.checkModule may zonk a module)"
+            Blade.Failure.internalError "zonk" "an impure subscript needs a guard binding, but zonk ran without a SubscriptGuardCtx (only TypeCheck.checkModule may zonk a module)"
 
 /// A slot the guard understands: a plain, dense, one-coordinate slot of a
 /// user-NAMED index type.
@@ -613,12 +686,12 @@ let private foldProductSubscripts (arr: TypedExpr) (idxs: TypedExpr list) : Type
     match arr.Type with
     | ArrayElem at when idxs.Length > Blade.IR.flatSubscriptArity at.IndexTypes
                         && idxs.Length = Blade.IR.perDimSubscriptArity at.IndexTypes
-                        && not (idxs |> List.exists (fun a -> a.Kind.IsTExprWildcard)) ->
+                        && not (idxs |> List.exists (_.Kind.IsTExprWildcard)) ->
         let intTy = IRTScalar ETInt64
         let litOf (e: TypedExpr) =
             match e.Kind with
             | TExprLit (Blade.Ast.LitInt v) -> Some v
-            | TExprUnaryOp (Blade.Ast.OpNeg, { Kind = TExprLit (Blade.Ast.LitInt v) }) -> Some (-v)
+            | TNegIntLit v -> Some (-v)
             | _ -> None
         let extentOf (f: IRIndexType) : int64 =
             match Blade.IRPrint.tryEvalIntIR f.Extent with
@@ -631,7 +704,7 @@ let private foldProductSubscripts (arr: TypedExpr) (idxs: TypedExpr list) : Type
                 match declared with
                 | Some n -> n
                 | None ->
-                    failwith (sprintf "internal: a per-dimension subscript reached zonk with factor %s of no static extent; the typecheck arm (dispatchAppOrIndex) should have refused it" (Blade.IRPrint.ppIndexType f))
+                    Blade.Failure.internalError "zonk" (sprintf "a per-dimension subscript reached zonk with factor %s of no static extent; the typecheck arm (dispatchAppOrIndex) should have refused it" (Blade.IRPrint.ppIndexType f))
         let foldTuple (factors: IRIndexType list) (coords: TypedExpr list) : TypedExpr =
             let span = (List.head coords).Span
             let mk k ty = mkTypedSpan k ty span
@@ -681,7 +754,7 @@ let private foldProductSubscripts (arr: TypedExpr) (idxs: TypedExpr list) : Type
 /// list (the D2 ruling, 2026-10-16).
 let private intEnumKeysOfType (ty: IRType) : (string * int64 list) option =
     match IR.stripUnits ty, subscriptGuardCtx.Value with
-    | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), IRefNamed tag), Some ctx ->
+    | IntTaggedIndex tag, Some ctx ->
         ctx.EnumKeys tag |> Option.filter (fun ks -> not ks.IsEmpty) |> Option.map (fun ks -> (tag, ks))
     | _ -> None
 
@@ -710,9 +783,28 @@ let private posToKey (keys: int64 list) (p: TypedExpr) : TypedExpr =
 
 /// An ANONYMOUS slot: no tag, or the `__anon` tag a stored anonymous range
 /// (`let v = 10..13`) carries (TypeCheckInfer, Lowering) -- user storage,
-/// never a compiler buffer (Codex diff review of G192 (1)).
+/// never a compiler buffer (Codex diff review of G192 (1)) -- or the name of
+/// an index type the author declared under the `__` prefix (`type __L =
+/// Idx<3>`). Such a name gates nothing (Unify.indexPairIncompatible: a `__`
+/// tag is structural), so its axis is an anonymous one, judged like any other
+/// (G409); only a tag the compiler itself writes marks a compiler's axis.
 let private isAnonSlotTag (ix: IRIndexType) =
-    ix.Tag.IsNone || ix.Tag = Some "__anon"
+    match ix.Tag with
+    | None -> true
+    | Some t -> t = "__anon" || (t.StartsWith "__" && not (isCompilerTag t))
+
+/// A literal subscript `a` PROVED in slot `ix`: its extent, as folded at zonk
+/// time, is a static integer n and 0 <= a < n (the decision-6 round's ruling
+/// for an anonymous slot; a negated literal is never proved).
+let private anonLiteralInExtent (ix: IRIndexType) (a: TypedExpr) : bool =
+    match a.Kind, Blade.IRPrint.tryEvalIntIR ix.Extent with
+    | TExprLit (Blade.Ast.LitInt v), Some n -> v >= 0L && v < n
+    | _ -> false
+
+/// The guard text of a literal outside an anonymous slot of static extent n.
+let private anonLiteralOutside (n: int64) : string =
+    if n <= 0L then "a literal position into an empty array"
+    else $"a literal position outside the array (0 .. {n - 1L})"
 
 /// The slot each (zonked, product-folded) subscript addresses, aligned with
 /// the subscripts -- TypeCheckSupport.subscriptSlotPairs' rule: a COMPOUND /
@@ -736,7 +828,7 @@ let private subscriptSlots (at: IRArrayType) (idxs: TypedExpr list) : IRIndexTyp
                 if ix.IxKind = IxKCompound then List.replicate (max 1 ix.Rank) ix
                 elif flatCompact && isCompact ix then List.replicate ix.Rank ix
                 else [ ix ])
-    idxs |> List.mapi (fun k _ -> if k < slots.Length then Some slots.[k] else None)
+    idxs |> List.mapi (fun k _ -> if k < slots.Length then Some slots[k] else None)
 
 /// An integer or index-typed subscript: the only kind the anonymous arms
 /// guard. The provider verbs keep a generic application shape whose head
@@ -755,18 +847,33 @@ let private anonPlainSlot (ix: IRIndexType) =
 /// Every record of the array a plain dense one-coordinate slot: its
 /// `extents` tuple then lines up with its subscripts.
 let private allPlainRecords (at: IRArrayType) =
-    at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1)
+    at.IndexTypes |> List.forall (fun ix -> isDenseAxisKind ix.IxKind && ix.Symmetry = SymNone && ix.Rank <= 1)
+
+/// AN IRREPS OR SEQUENCE AXIS IS JUDGED AS AN ANONYMOUS PLAIN ONE. Its `__` tag
+/// carries the axis's parameters (a spec, a kind), and read as a compiler
+/// buffer's name it stood every rule below down: `A(0, 4)` over an axis of 3
+/// read the cell beyond, a write went there, and a view crashed, where the
+/// interpreter fails BL8006. As an anonymous slot its proofs are positional (an
+/// in-range literal, a range parameter whose static bounds fit) and no tag is
+/// trusted, so an index of another spec is checked too.
+let private asGuardedSlots (at: IRArrayType) : IRArrayType =
+    let special (ix: IRIndexType) =
+        ix.IxKind <> IxKPlain && isDenseAxisKind ix.IxKind && ix.Symmetry = SymNone && ix.Rank <= 1
+    if List.exists special at.IndexTypes then
+        { at with IndexTypes = at.IndexTypes |> List.map (fun ix -> if special ix then { ix with Tag = None; IxKind = IxKPlain } else ix) }
+    else at
 
 /// The VARIABLE a view chain `a(i)(j)..` starts from, with that variable's
 /// rank and the number of its slots the chain consumed: a slot k of the view
 /// is slot `consumed + k` of the variable, whose extents are read off the
 /// variable -- never by evaluating the view (or its indices) again.
+[<TailCall>]
 let rec private viewBase (e: TypedExpr) (consumed: int) : (TypedExpr * int * int) option =
     match e.Kind with
     | TExprIndex (b, xs, _) | TExprApp (b, xs) ->
         match b.Type with
         | ArrayElem bat when allPlainRecords bat && xs.Length <= bat.IndexTypes.Length
-                             && not (xs |> List.exists (fun x -> x.Kind.IsTExprTuple)) ->
+                             && not (xs |> List.exists (_.Kind.IsTExprTuple)) ->
             (match b.Kind with
              | TExprVar _ -> Some (b, bat.IndexTypes.Length, consumed + xs.Length)
              | _ -> viewBase b (consumed + xs.Length))
@@ -789,6 +896,9 @@ let private arrayExtentExpr (arr: TypedExpr) (span: Blade.Ast.Span) (k: int) : T
         match arr.Kind with
         | TExprVar _
         | TExprTupleIndex ({ Kind = TExprVar _ }, { Kind = TExprLit (Blade.Ast.LitInt _) }) -> true
+        // G208 (floor round): a FIELD of a named struct value (`s.f(k)`) --
+        // reading the field again is a pure read of the same storage
+        | TExprField ({ Kind = TExprVar _ }, _, _) -> true
         | _ -> false
     match arr.Kind, arr.Type with
     | _, ArrayElem at when directArray ->
@@ -800,17 +910,95 @@ let private arrayExtentExpr (arr: TypedExpr) (span: Blade.Ast.Span) (k: int) : T
         | Some (b, brank, consumed) -> Some (extOf b brank (consumed + k))
         | None -> None
 
+/// A subscript that is a COORDINATE THE COMPILER MINTS over the group it
+/// reads -- `p0 + p1 + 1` over the `__sg<uid>_<m>` parameters of the gather
+/// an elementwise sign rule builds over `range<AntisymIdx<2, n>>` -- is proven
+/// by its construction. Exactly the coordinate set the plain-slot stand-down
+/// trusts (mentionsReservedName, G192 (2)): every variable in
+/// `SubscriptGuardContext.CoordVars` (`__`-named TStmtForIn loop variables and
+/// `__`-named lambda parameters, recorded at their binders: never a let --
+/// a hoisted call, a reduction result, a user `let __k` -- and never a user
+/// binder a pass renamed) and none in `DataVars` (kernel parameters bound to
+/// elements of a data array), combined only by literals, `+ - *` and
+/// negation. Anything else -- a user-written position, a let-bound value --
+/// is checked.
+let private isMintedCoordinate (e: TypedExpr) : bool =
+    match subscriptGuardCtx.Value with
+    | None -> false
+    | Some ctx ->
+        let mutable sawVar = false
+        let rec go (x: TypedExpr) =
+            match x.Kind with
+            | TExprVar (name, vid, _) ->
+                sawVar <- true
+                name.StartsWith "__" && not (isUserProvenanceName name)
+                && ctx.CoordVars.Contains vid && not (ctx.DataVars.Contains vid)
+            | TExprLit (Blade.Ast.LitInt _) -> true
+            | TExprBinOp (Blade.Ast.Elementwise, (Blade.Ast.OpAdd | Blade.Ast.OpSub | Blade.Ast.OpMul), l, r) -> go l && go r
+            | TExprUnaryOp (Blade.Ast.OpNeg, y) -> go y
+            | TExprBlock ([], Some v) -> go v
+            | _ -> false
+        go e && sawVar
+/// G208 (1): a Boolean condition that evaluating twice cannot change -- a
+/// pure index expression (variables, literals, `+ - *`), or comparisons and
+/// logic over such.
+let rec private isPureCondExpr (e: TypedExpr) : bool =
+    isPureIndexExpr e
+    || (match e.Kind with
+        | TExprBinOp (_, op, l, r) when (match op with Blade.Ast.OpEq | Blade.Ast.OpNeq | Blade.Ast.OpLt | Blade.Ast.OpLe | Blade.Ast.OpGt | Blade.Ast.OpGe | Blade.Ast.OpAnd | Blade.Ast.OpOr | Blade.Ast.OpAdd | Blade.Ast.OpSub | Blade.Ast.OpMul -> true | _ -> false) ->
+            isPureCondExpr l && isPureCondExpr r
+        | TExprUnaryOp ((Blade.Ast.OpNot | Blade.Ast.OpNeg), x) -> isPureCondExpr x
+        // an extent read of a named array (nothing between two reads with no
+        // call in between can change its shape)
+        | TExprExtents { Kind = TExprVar _ } -> true
+        | TExprTupleIndex ({ Kind = TExprExtents { Kind = TExprVar _ } }, { Kind = TExprLit _ }) -> true
+        | _ -> false)
+
+/// G208 (1): the extent of slot k of an assignment TARGET's array expression
+/// that is a SELECTION TREE -- array variables chosen by `if`s over pure
+/// conditions (`(if c then a else b)(k) = v`). A target is no lvalue once
+/// bound to a temporary, so the selected array's extent is read by the same
+/// selection: `if c then extents(a) else extents(b)`. Sound because nothing
+/// between the selection and the check can change a pure condition: every
+/// lane evaluates the right-hand side before the target (C++17's assignment
+/// order, the interpreter) or the whole target before it (the LLVM lane), and
+/// the target's subscripts are pure too (the caller requires it). None for
+/// any other expression (a call result, a block).
+let rec private pureSelectionExtent (arr: TypedExpr) (span: Blade.Ast.Span) (k: int) : TypedExpr option =
+    match arr.Kind with
+    | TExprVar _ -> arrayExtentExpr arr span k
+    | TExprIf (c, t, f) when isPureCondExpr c ->
+        match pureSelectionExtent t span k, pureSelectionExtent f span k with
+        | Some et, Some ef -> Some (mkTypedSpan (TExprIf (c, et, ef)) (IRTScalar ETInt64) span)
+        | _ -> None
+    | _ -> None
+
 /// Wrap the unproven subscripts of one (zonked) read in their guards.
 /// `boundTemp`: `arr` is the `__arr` binding zonkExpr made of an array
 /// expression (a user read, not a compiler buffer).
-let private guardSubscriptsPlainAt (boundTemp: bool) (arr: TypedExpr) (idxs: TypedExpr list) : TypedExpr list =
-    let synthetic = not boundTemp && (match arr.Kind with TExprVar (n, _, _) -> isCompilerArrayName n | _ -> false)
-    match arr.Type with
+let rec private guardSubscriptsPlainAt (boundTemp: bool) (arr: TypedExpr) (idxs: TypedExpr list) : TypedExpr list =
+    guardSubscriptsPlainAtWith (fun span k -> arrayExtentExpr arr span k) boundTemp arr idxs
+
+/// guardSubscriptsPlainAt with the RUN-TIME extent of slot k supplied by
+/// `extentOf` (an assignment target's selection tree reads it through the
+/// selection: pureSelectionExtent).
+and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> TypedExpr option)
+                                       (boundTemp: bool) (arr: TypedExpr) (idxs: TypedExpr list) : TypedExpr list =
+    let recOwned =
+        if boundTemp then None else
+        match arr.Kind with TExprVar (n, _, _) -> recOwnedSubscripts n | _ -> None
+    let synthetic = recOwned.IsNone && not boundTemp && (match arr.Kind with TExprVar (n, _, _) -> isCompilerArrayName n | _ -> false)
+    // Only recursion's leading key has the zero-history/membership guard.
+    // Compiler copy coordinates remain trusted; every user slice coordinate
+    // below goes through exactly the ordinary subscript judgment.
+    let owned k a = recOwned |> Option.exists (fun count -> k < count || isMintedCoordinate a)
+    let judged = match arr.Type with ArrayElem at -> mkArrayLike (asGuardedSlots at) | t -> t
+    match judged with
     | ArrayElem at when not synthetic && idxs.Length <= at.IndexTypes.Length
-                        && not (idxs |> List.exists (fun a -> a.Kind.IsTExprTuple)) ->
+                        && not (idxs |> List.exists (_.Kind.IsTExprTuple)) ->
         let rank = at.IndexTypes.Length
         // The extent of slot k read off the array itself (arrayExtentExpr).
-        let runtimeExtent (a: TypedExpr) (k: int) : TypedExpr option = arrayExtentExpr arr a.Span k
+        let runtimeExtent (a: TypedExpr) (k: int) : TypedExpr option = extentOf a.Span k
         // A RAGGED row's own length, for its inner coordinate, checked in ONE
         // short-circuit condition that first checks the OUTER coordinate
         // (when its row count is static) -- `0 <= i < rows && 0 <= j <
@@ -855,7 +1043,7 @@ let private guardSubscriptsPlainAt (boundTemp: bool) (arr: TypedExpr) (idxs: Typ
         // (`extents(u)[0]`, as the plain guard below reads it). Never dropped:
         // the row view must not be formed from an unchecked outer coordinate.
         let outerConds (baseArr: TypedExpr) (baseAt: IRArrayType) (i: TypedExpr) =
-            match Blade.IRPrint.tryEvalIntIR baseAt.IndexTypes.[0].Extent with
+            match Blade.IRPrint.tryEvalIntIR baseAt.IndexTypes[0].Extent with
             | Some n -> inRange i i (mkAt i (TExprLit (Blade.Ast.LitInt n)) intTy)
             | None ->
                 match baseArr.Kind with
@@ -871,13 +1059,13 @@ let private guardSubscriptsPlainAt (boundTemp: bool) (arr: TypedExpr) (idxs: Typ
             let cond = conds |> List.reduce (fun l r -> mkAt a (TExprBinOp (Blade.Ast.Elementwise, Blade.Ast.OpAnd, l, r)) boolTy)
             mkAt a (TExprBlock ([ TStmtExpr (mkAt a (TExprConstraintCheck (cond, "BL8006", "index out of bounds: a position outside its ragged row")) IRTUnit) ], Some a)) a.Type
         let raggedFlat =
-            rank = 2 && idxs.Length = 2 && isRagged at.IndexTypes.[1] && pureRow arr
-            && ((Blade.IRPrint.tryEvalIntIR at.IndexTypes.[0].Extent).IsSome || arr.Kind.IsTExprVar)
-            && isPureIndexExpr idxs.[0] && isPureIndexExpr idxs.[1]
-            && not idxs.[1].Kind.IsTExprWildcard && not (mentionsReservedName idxs.[1])
+            rank = 2 && idxs.Length = 2 && isRagged at.IndexTypes[1] && pureRow arr
+            && ((Blade.IRPrint.tryEvalIntIR at.IndexTypes[0].Extent).IsSome || arr.Kind.IsTExprVar)
+            && isPureIndexExpr idxs[0] && isPureIndexExpr idxs[1]
+            && not idxs[1].Kind.IsTExprWildcard && not (mentionsReservedName idxs[1])
         let raggedFlatCheck (i: TypedExpr) =
-            let j = idxs.[1]
-            let rowTy = mkArrayLike { at with IndexTypes = [ at.IndexTypes.[1] ] }
+            let j = idxs[1]
+            let rowTy = mkArrayLike { at with IndexTypes = [ at.IndexTypes[1] ] }
             let row = mkAt i (TExprIndex (arr, [ i ], None)) rowTy
             checkedBlock i (outerConds arr at i @ inRange j j (mkAt j (TExprExtents row) intTy))
         let raggedCurriedCheck (j: TypedExpr) =
@@ -890,7 +1078,8 @@ let private guardSubscriptsPlainAt (boundTemp: bool) (arr: TypedExpr) (idxs: Typ
                 | _ -> []
             checkedBlock j (outer @ inRange j j (mkAt j (TExprExtents arr) intTy))
         List.mapi (fun k (a: TypedExpr) ->
-            let ix = at.IndexTypes.[k]
+            if owned k a then a else
+            let ix = at.IndexTypes[k]
             // An integer EnumIdx VALUE subscripting a slot of ANOTHER type (an
             // anonymous axis) is observed: its key is the position read there.
             let a =
@@ -932,14 +1121,35 @@ let private guardSubscriptsPlainAt (boundTemp: bool) (arr: TypedExpr) (idxs: Typ
                                      && not (isLiteralIndex a)
                                      && not a.Kind.IsTExprWildcard
                                      && not (ix.Tag |> Option.exists (fun tag -> isProvenIndex (Some tag) a))
-                                     && not ((ix.Tag.IsNone || ix.Tag = Some "__anon") && provenForAnonSlot (Blade.IRPrint.tryEvalIntIR ix.Extent) a)
+                                     && not (isAnonSlotTag ix && provenForAnonSlot (Blade.IRPrint.tryEvalIntIR ix.Extent) a)
                                      && not (guardedOrHaloIndex a) ->
                 let n = (Blade.IRPrint.tryEvalIntIR ix.Extent).Value
                 let ext = mkAt a (TExprLit (Blade.Ast.LitInt n)) intTy
                 guardIndex a ext $"a position outside the range (0 .. {n - 1L})"
+            // A LITERAL position into an ANONYMOUS plain slot with a STATIC
+            // extent (`Int64(0..n) |> compute`, an anonymous map axis). The type
+            // checker's literal rule stands down on a `__`-tagged slot (its
+            // extent may still fold, TypeCheckSupport.subscriptStaticExtent), and
+            // the anonymous-slot arm below takes no literal, so `a(5)` of a
+            // two-cell array was read -- or written -- out of bounds, silently,
+            // in both compiled lanes, where the interpreter fails BL8006. It is
+            // PROVED only inside the folded extent (no guard: an in-range
+            // literal emits as before); any other literal (past the end, of an
+            // empty slot, negative) gets the run-time guard a computed position
+            // gets (the decision-6 round's ruling: not a compile-time refusal).
             | IxKPlain, SymNone when ix.Rank <= 1
                                      && isLiteralIndex a
-                                     && (match ix.Tag with Some t -> not (t.StartsWith "__") || t = "__anon" | None -> true)
+                                     // Synthetic buffers skipped inference's literal
+                                     // rule too. A user slice literal needs this
+                                     // judgment even when the axis is named.
+                                     && (isAnonSlotTag ix || recOwned.IsSome)
+                                     && (Blade.IRPrint.tryEvalIntIR ix.Extent).IsSome
+                                     && not (anonLiteralInExtent ix a) ->
+                let n = (Blade.IRPrint.tryEvalIntIR ix.Extent).Value
+                guardIndex a (mkAt a (TExprLit (Blade.Ast.LitInt n)) intTy) (anonLiteralOutside n)
+            | IxKPlain, SymNone when ix.Rank <= 1
+                                     && isLiteralIndex a
+                                     && (match ix.Tag with Some t -> not (t.StartsWith "__") || isAnonSlotTag ix | None -> true)
                                      && (Blade.IRPrint.tryEvalIntIR ix.Extent).IsNone
                                      && (runtimeExtent a k).IsSome ->
                 let shown = match ix.Tag with Some t -> $"{t} (its extent)" | None -> "the array's extent"
@@ -950,7 +1160,7 @@ let private guardSubscriptsPlainAt (boundTemp: bool) (arr: TypedExpr) (idxs: Typ
             // a NAMED axis included, whose reads formalism 3.10 guarantees --
             // and no guard is placed after zonk. A plain declaration's
             // parameter gets an ARRAY INSTANCE per named axis instead
-            // (TypeEnv.FuncAxisSubscriptParams); a pack's elements cannot be
+            // (SharedTables.FuncAxisSubscriptParams); a pack's elements cannot be
             // fixed one by one, so the read is checked against the element's
             // own extent for every caller, named or anonymous alike.
             | IxKPlain, SymNone when ix.Rank <= 1
@@ -1001,23 +1211,113 @@ let private guardSubscriptsPlainAt (boundTemp: bool) (arr: TypedExpr) (idxs: Typ
         // STATIC extent (G192 (1); the structured coordinates keep their own
         // disciplines).
         let slots = subscriptSlots at idxs
-        List.map2 (fun (a: TypedExpr) (slot: IRIndexType option) ->
+        // G208 (2): a plain slot with a RUN-TIME extent beside a compact group
+        // (`Array<Float64 like Idx<n>, SymIdx<2, 3>>` read flat, `A(i, 0, 1)`).
+        // A record position is no extent accessor here: `extents` lowers to
+        // the PHYSICAL axes (a rank-r compact group spans r of them), and a
+        // flat read's subscript s addresses physical axis s. So the extent is
+        // read off a directly named array as physical axis s -- an extents
+        // tuple typed with one entry per physical axis (Lowering honours the
+        // node's own tuple length). Compound / sparse storage has no such
+        // axes (a trailing stride, gap G208's remainder): not placed here.
+        let isCompactRec (ix: IRIndexType) =
+            ix.Rank >= 2 && (match ix.Symmetry with SymSymmetric | SymAntisymmetric | SymHermitian -> true | _ -> false)
+        let physCount =
+            at.IndexTypes |> List.sumBy (fun ix -> if isCompactRec ix then ix.Rank else 1)
+        let physicalExtent (a: TypedExpr) (s: int) : TypedExpr option =
+            let flat = idxs.Length > at.IndexTypes.Length
+            let simpleRecords =
+                at.IndexTypes |> List.forall (fun ix ->
+                    isCompactRec ix || (ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1))
+            // the record subscript s lands in, and whether a compact group
+            // precedes it (then its physical axis is not its record position)
+            let recordOf =
+                let mutable acc = 0
+                let mutable found = None
+                at.IndexTypes |> List.iteri (fun r ix ->
+                    let w = if isCompactRec ix then ix.Rank else 1
+                    if found.IsNone && s < acc + w then found <- Some r
+                    acc <- acc + w)
+                found
+            match arr.Kind, recordOf with
+            | TExprVar _, Some r when flat && simpleRecords && s < physCount ->
+                // `extents(arr)` at the slot's RECORD position: every lane maps
+                // a record to its physical axis (IR.recordPhysicalAxis, G295),
+                // before a compact group or after one
+                let intTy = IRTScalar ETInt64
+                let mk k ty = mkTypedSpan k ty a.Span
+                Some (mk (TExprTupleIndex (mk (TExprExtents arr) (IRTTuple (List.replicate at.IndexTypes.Length intTy)),
+                                           mk (TExprLit (Blade.Ast.LitInt (int64 r))) intTy)) intTy)
+            | _ -> None
+        // A flat mixed access whose array is an EXPRESSION (an `if` of arrays,
+        // a call result) at an unproven run-time plain position: its extent
+        // cannot be read without evaluating the array again, so the access is
+        // REFUSED here, never read unchecked (gap G208).
+        let refuseAfterGroup (a: TypedExpr) =
+            match subscriptGuardCtx.Value with
+            | Some ctx ->
+                ctx.EnumKeyErrors.Add((a.Span, "a position into a plain slot whose extent is known only at run time, of an array EXPRESSION (an `if` of arrays, a call result) whose type also holds a compact group (SymIdx / AntisymIdx / HermitianIdx), read flat: its bounds check needs the array's extent, which cannot be read without evaluating the expression again (gap G208), so the access is refused rather than read unchecked. Bind the array to a name first."))
+            | None -> ()
+            a
+        List.mapi2 (fun (s: int) (a: TypedExpr) (slot: IRIndexType option) ->
+            if owned s a then a else
             match slot with
             | Some ix when ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1
                            && isPositionType a.Type
                            && not a.Kind.IsTExprWildcard && not a.Kind.IsTExprTuple
-                           && not (isLiteralIndex a) && not (mentionsReservedName a) ->
+                           && (not (isLiteralIndex a) || (Blade.IRPrint.tryEvalIntIR ix.Extent).IsNone
+                               // a literal outside an anonymous slot's static
+                               // extent: guarded, like a computed position
+                               || ((isAnonSlotTag ix || recOwned.IsSome) && not (anonLiteralInExtent ix a)))
+                           && not (mentionsReservedName a) ->
                 let userTag = ix.Tag |> Option.filter (fun t -> not (t.StartsWith "__"))
                 let proven =
+                    if recOwned.IsSome && isLiteralIndex a then anonLiteralInExtent ix a else
                     match userTag with
                     | Some tag -> isProvenIndex (Some tag) a
                     | None -> not (isAnonSlotTag ix) || provenForAnonSlot (Blade.IRPrint.tryEvalIntIR ix.Extent) a
+                let shown = match userTag with Some t -> t | None -> "the array"
                 match Blade.IRPrint.tryEvalIntIR ix.Extent with
                 | Some n when not proven ->
-                    let shown = match userTag with Some t -> t | None -> "the array"
                     guardIndex a (mkTypedSpan (TExprLit (Blade.Ast.LitInt n)) (IRTScalar ETInt64) a.Span)
                         $"a position outside {shown} (0 .. {n - 1L})"
+                // G208 (2): a run-time extent -- a computed position, or a
+                // literal (formalism 3.10 rule 3: no static extent to judge
+                // it against) -- checked against the array's physical axis
+                | None when isLiteralIndex a || not proven ->
+                    (match physicalExtent a s with
+                     | Some ext ->
+                         let what = if isLiteralIndex a then $"a literal position outside {shown} (its extent)" else $"a position outside {shown} (its extent)"
+                         guardIndex a ext what
+                     | None when idxs.Length > at.IndexTypes.Length
+                                 && at.IndexTypes |> List.forall (fun ix -> isCompactRec ix || (ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1)) ->
+                         refuseAfterGroup a
+                     | None -> a)
                 | _ -> a
+            // A COORDINATE of a compact group read flat (`M(i, j)`, M over
+            // SymIdx<2, J>): each coordinate lies in 0 .. n - 1 of the group's
+            // base extent. A literal is judged at type checking (the compact
+            // literal rule); a COMPUTED coordinate was checked nowhere, and
+            // `M(6, 0)` canonicalized to a cell past its row (floor round,
+            // the F4 neighbour audit). Proven by the group's index tag or a
+            // coordinate the anonymous rule proves, checked otherwise.
+            | Some ix when isCompactRec ix && ix.IxKind = IxKPlain
+                           && isPositionType a.Type && not (isMintedCoordinate a)
+                           && not a.Kind.IsTExprWildcard && not a.Kind.IsTExprTuple
+                           && not (isLiteralIndex a) && not (mentionsReservedName a) ->
+                (match Blade.IRPrint.tryEvalIntIR ix.Extent with
+                 | Some n ->
+                     let userTag = ix.Tag |> Option.filter (fun t -> not (t.StartsWith "__"))
+                     let proven =
+                         match userTag with
+                         | Some tag -> isProvenIndex (Some tag) a || boundsProve (Some n) a
+                         | None -> provenForAnonSlot (Some n) a
+                     if proven then a
+                     else
+                         let shown = match userTag with Some t -> $"the coordinates of {t}" | None -> "the group's coordinates"
+                         guardIndex a (mkTypedSpan (TExprLit (Blade.Ast.LitInt n)) (IRTScalar ETInt64) a.Span)
+                             $"a position outside {shown} (0 .. {n - 1L})"
+                 | None -> a)
             | _ -> a) idxs slots
     | _ -> idxs
 
@@ -1039,15 +1339,15 @@ let private groupStorageRead (arr: TypedExpr) (idxs: TypedExpr list) (nodeTy: IR
     let conj (a: TypedExpr) (conds: TypedExpr list) =
         conds |> List.reduce (fun l r -> mkAt a (TExprBinOp (Blade.Ast.Elementwise, Blade.Ast.OpAnd, l, r)) boolTy)
     match subscriptGuardCtx.Value, arr.Type with
-    | Some ctx, ArrayElem at when at.IndexTypes.Length = 2 && at.IndexTypes.[0].IxKind = IxKGroupOuter
+    | Some ctx, ArrayElem at when at.IndexTypes.Length = 2 && at.IndexTypes[0].IxKind = IxKGroupOuter
                                    // the GROUPED storage itself (its rows are a group's members), not
                                    // a per-group kernel's result over the same group axis
-                                   && at.IndexTypes.[1].IxKind = IxKGroupMember
+                                   && at.IndexTypes[1].IxKind = IxKGroupMember
                                    && (idxs.Length = 1 || idxs.Length = 2) && arr.Kind.IsTExprVar
                                    && not (match arr.Kind with TExprVar (n, _, _) -> isCompilerArrayName n | _ -> true) ->
-        match ctx.GroupOuter at.IndexTypes.[0].Id with
-        | Some { Type = IRTGroupKeys (gko, _, enumVals) } when not (wild idxs.[0]) ->
-            let i = idxs.[0]
+        match ctx.GroupOuter at.IndexTypes[0].Id with
+        | Some { Type = IRTGroupKeys (gko, _, enumVals) } when not (wild idxs[0]) ->
+            let i = idxs[0]
             let gname = match arr.Kind with TExprVar (n, _, _) -> n | _ -> "the grouped value"
             let keyTag = gko.Tag |> Option.filter (fun t -> not (t.StartsWith "__"))
             let staticCount =
@@ -1065,7 +1365,7 @@ let private groupStorageRead (arr: TypedExpr) (idxs: TypedExpr list) (nodeTy: IR
             let litValue =
                 match i.Kind with
                 | TExprLit (Blade.Ast.LitInt n) -> Some n
-                | TExprUnaryOp (Blade.Ast.OpNeg, { Kind = TExprLit (Blade.Ast.LitInt n) }) -> Some (-n)
+                | TNegIntLit n -> Some (-n)
                 | _ -> None
             let outerProven =
                 keyTyped
@@ -1075,7 +1375,7 @@ let private groupStorageRead (arr: TypedExpr) (idxs: TypedExpr list) (nodeTy: IR
                             ctx.EnumKeyErrors.Add((i.Span, $"group position {v} is outside the groups of '{gname}' (0 .. {n - 1L}): a plain integer subscript of a grouped value is a group POSITION (a key is a value of the grouping's key type)"))
                         true
                     | _ -> false)
-            let jOpt = if idxs.Length = 2 && not (wild idxs.[1]) then Some idxs.[1] else None
+            let jOpt = if idxs.Length = 2 && not (wild idxs[1]) then Some idxs[1] else None
             if outerProven && jOpt.IsNone then Some (mkAt i (TExprIndex (arr, i1 :: List.tail idxs, None)) nodeTy)
             else
                 let letOf (name: string) (vid: IRId) (ty: IRType) (value: TypedExpr) =
@@ -1104,7 +1404,7 @@ let private groupStorageRead (arr: TypedExpr) (idxs: TypedExpr list) (nodeTy: IR
                     // A cell read: both coordinates bound once, checked, read.
                     let gjid = ctx.FreshId ()
                     let gj = mkAt j (TExprVar ($"__gj{gjid}", gjid, None)) j.Type
-                    let rowTy = mkArrayLike { at with IndexTypes = [ at.IndexTypes.[1] ] }
+                    let rowTy = mkArrayLike { at with IndexTypes = [ at.IndexTypes[1] ] }
                     let rowLen = mkAt i (TExprExtents (mkAt i (TExprIndex (arr, [ gv ], None)) rowTy)) intTy
                     let stmts =
                         [ letOf $"__gi{gvid}" gvid i1.Type i1
@@ -1136,26 +1436,20 @@ let private groupStorageRead (arr: TypedExpr) (idxs: TypedExpr list) (nodeTy: IR
 /// Answers None when `arr` is not such a read.
 let private groupReadSubscripts (arr: TypedExpr) (idxs: TypedExpr list) : TypedExpr list option =
     let intTy = IRTScalar ETInt64
-    let boolTy = IRTScalar ETBool
     let mkAt (a: TypedExpr) k ty = mkTypedSpan k ty a.Span
     let wild (a: TypedExpr) = a.Kind.IsTExprWildcard || mentionsReservedName a
-    let inRange (a: TypedExpr) (v: TypedExpr) (ext: TypedExpr) =
-        [ mkAt a (TExprBinOp (Blade.Ast.Elementwise, Blade.Ast.OpLe, mkAt a (TExprLit (Blade.Ast.LitInt 0L)) intTy, v)) boolTy
-          mkAt a (TExprBinOp (Blade.Ast.Elementwise, Blade.Ast.OpLt, v, ext)) boolTy ]
-    let conj (a: TypedExpr) (conds: TypedExpr list) =
-        conds |> List.reduce (fun l r -> mkAt a (TExprBinOp (Blade.Ast.Elementwise, Blade.Ast.OpAnd, l, r)) boolTy)
     match subscriptGuardCtx.Value, arr.Type with
     // A PEELED ROW: a group kernel's row parameter or a let-bound row.
-    | Some _, ArrayElem at when at.IndexTypes.Length = 1 && at.IndexTypes.[0].IxKind = IxKGroupMember
+    | Some _, ArrayElem at when at.IndexTypes.Length = 1 && at.IndexTypes[0].IxKind = IxKGroupMember
                                  && idxs.Length = 1 && arr.Kind.IsTExprVar
                                  && not (match arr.Kind with TExprVar (n, _, _) -> isCompilerArrayName n | _ -> true)
-                                 && not (wild idxs.[0]) ->
-        let j = idxs.[0]
+                                 && not (wild idxs[0]) ->
+        let j = idxs[0]
         Some [ guardIndex j (mkAt j (TExprExtents arr) intTy) "a position outside its group's rows" ]
     // A ROW READ OF THE GROUPED VALUE, `grouped(i)`: the group coordinate
     // (groupStorageRead judges a read of one CELL, `grouped(i, j)`).
     | Some _, ArrayElem at when at.IndexTypes.Length = 2 && idxs.Length = 1 ->
-        groupStorageRead arr idxs (mkArrayLike { at with IndexTypes = [ at.IndexTypes.[1] ] })
+        groupStorageRead arr idxs (mkArrayLike { at with IndexTypes = [ at.IndexTypes[1] ] })
         |> Option.bind (fun e ->
             match e.Kind with
             | TExprIndex (_, [ i' ], _) -> Some [ i' ]
@@ -1189,7 +1483,7 @@ let private needsBoundArray (arr: TypedExpr) (idxs: TypedExpr list) : bool =
     match arr.Kind, arr.Type with
     | TExprVar _, _ | TExprField _, _ -> false
     | _, ArrayElem at when idxs.Length <= at.IndexTypes.Length
-                          && not (idxs |> List.exists (fun a -> a.Kind.IsTExprTuple))
+                          && not (idxs |> List.exists (_.Kind.IsTExprTuple))
                           && (arrayExtentExpr arr arr.Span 0).IsNone
                           && not (isPackElement arr) ->
         List.zip idxs (List.truncate idxs.Length at.IndexTypes)
@@ -1197,10 +1491,10 @@ let private needsBoundArray (arr: TypedExpr) (idxs: TypedExpr list) : bool =
             ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1
             && isPositionType a.Type
             && (Blade.IRPrint.tryEvalIntIR ix.Extent).IsNone
-            && not (ix.Tag |> Option.exists (fun t -> t.StartsWith "__" && t <> "__anon"))
+            && not (ix.Tag |> Option.exists (fun t -> t.StartsWith "__" && not (isAnonSlotTag ix)))
             && not a.Kind.IsTExprWildcard && not (mentionsReservedName a)
             && (match ix.Tag with
-                | Some tag when tag <> "__anon" -> not (isProvenIndex (Some tag) a)
+                | Some tag when not (isAnonSlotTag ix) -> not (isProvenIndex (Some tag) a)
                 | _ -> true))
     | _ -> false
 
@@ -1221,6 +1515,24 @@ let private boundArrayRead (arr: TypedExpr) (idxs: TypedExpr list) (nodeTy: IRTy
         mkTypedSpan (TExprBlock ([ TStmtLet tb ], Some read)) nodeTy arr.Span
     | None -> mkTypedSpan (mkRead arr (guardSubscripts arr idxs)) nodeTy arr.Span
 
+/// G208 (1): the subscripts of an ASSIGNMENT TARGET whose array is an
+/// expression needsBoundArray would bind for a read (`(if c then a else b)(k)
+/// = v`, a call result). A bound temporary is no lvalue, so a SELECTION TREE
+/// with pure subscripts is checked against the selected array's own extent,
+/// read through the same selection (pureSelectionExtent); anything else --
+/// an impure subscript, a call result, an impure condition -- cannot be
+/// checked without evaluating the target twice and is REFUSED here (BL4003,
+/// the subscript family), never written unchecked: assign in each branch.
+let private guardTargetSubscripts (arr: TypedExpr) (idxs: TypedExpr list) : TypedExpr list =
+    let pureIdx (a: TypedExpr) = isPureIndexExpr a || isLiteralIndex a || a.Kind.IsTExprWildcard
+    if idxs |> List.forall pureIdx && (pureSelectionExtent arr arr.Span 0).IsSome then
+        guardSubscriptsPlainAtWith (fun span k -> pureSelectionExtent arr span k) false arr idxs
+    else
+        (match subscriptGuardCtx.Value with
+         | Some ctx ->
+             ctx.EnumKeyErrors.Add((arr.Span, "an element assignment through an array EXPRESSION (an `if` of arrays, a call result) into a slot whose extent is known only at run time, at a position the compiler cannot prove: the bounds check needs the selected array's extent, which cannot be read without evaluating the target again (its condition, its call, or the subscript itself may change in between; gap G208). Assign in each branch instead -- `if c then a(k) = v else b(k) = v` -- or give the subscript a pure form (variables, literals, `+ - *`) and the condition a pure one."))
+         | None -> ())
+        guardSubscripts arr idxs
 /// The same guard on an argument meeting a `Nat<I>` PARAMETER of a direct
 /// call, when it is not proven (the call judgment coerces a CLOSED plain
 /// integer eagerly -- this catches what was open there: a function's calls to
@@ -1231,7 +1543,7 @@ let private guardIndexArgs (f: TypedExpr) (args: TypedExpr list) : TypedExpr lis
         args |> List.mapi (fun k a ->
             if k >= ps.Length then a
             else
-                match ps.[k] with
+                match ps[k] with
                 | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), IRefNamed tag)
                     when not (tag.StartsWith "__")
                          && not (isLiteralIndex a)
@@ -1266,6 +1578,22 @@ let private guardIndexArgs (f: TypedExpr) (args: TypedExpr list) : TypedExpr lis
 /// wrapper `lambda(__k) -> wt(__k)`: marking `__k` makes the call argument
 /// unproven, and guardIndexArgs guards it against `wt`'s `Nat<I>` parameter
 /// (the function body keeps trusting its parameter, as for every caller).
+/// A `mask` predicate's or a `sort` key's parameters receive the operand's
+/// CELLS -- data, unless a range feeds them (RangeFedParams) -- whatever they
+/// are spelled: a user may name one `__k`, which the compiler-name stand-down
+/// would otherwise trust (G476, the class review of G475).
+let private noteDataPredicateParams (subst: Subst) (kernel: TypedExpr) : unit =
+    match subscriptGuardCtx.Value, kernel.Kind with
+    | Some ctx, TExprLambda li ->
+        for p in li.Params do
+            // The AD sort-as-permutation key (GradExpand: `__spk`, `__spi`) reads its own
+            // identity permutation, in range by construction -- the one compiler-made
+            // predicate parameter; its spelling is the only mark it has (G477).
+            if not (ctx.RangeFedParams.Contains p.VarId) && not (isSortPermutationKey p.Name)
+               && userIndexValue (zonkType subst p.Type) then
+                ctx.Positions.Add p.VarId |> ignore
+                ctx.DataVars.Add p.VarId |> ignore
+    | _ -> ()
 let private noteDataKernelParams (subst: Subst) (info: TypedApplyInfo) : unit =
     match subscriptGuardCtx.Value with
     | Some ctx when not info.IsComposeApply ->
@@ -1346,7 +1674,7 @@ let private intEnumEdges (e: TypedExpr) : TypedExpr =
               | Some ord -> { e with Kind = TExprLit (Blade.Ast.LitInt (int64 ord)) }
               | None -> e)
          | None -> e)
-    | TExprUnaryOp (Blade.Ast.OpNeg, { Kind = TExprLit (Blade.Ast.LitInt v) }) when isR e ->
+    | TNegIntLit v when isR e ->
         (match intEnumKeysOfType e.Type with
          | Some (_, keys) ->
              (match keys |> List.tryFindIndex ((=) (-v)) with
@@ -1447,7 +1775,7 @@ let private intEnumEdges (e: TypedExpr) : TypedExpr =
                  | IRTTuple pts, TExprTuple es when pts.Length = es.Length ->
                      let es' = List.map2 observeInto pts es
                      if List.forall2 (fun (x: TypedExpr) y -> obj.ReferenceEquals (x, y)) es es' then a
-                     else { a with Kind = TExprTuple es'; Type = IRTTuple (es' |> List.map (fun x -> x.Type)) }
+                     else { a with Kind = TExprTuple es'; Type = IRTTuple (es' |> List.map (_.Type)) }
                  | IRTTuple _, _ ->
                      // Any depth (Codex review round 3: a NESTED tuple value
                      // passed the one-level check).
@@ -1468,11 +1796,13 @@ let private intEnumEdges (e: TypedExpr) : TypedExpr =
 
 /// Zonk all types in a TypedExpr tree (bottom-up)
 let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
+    // TAILCALLS-OFF: grows with the depth of nested expressions; guarded by StackGuard.
+    StackGuard.check "type checking" expr.Span
     match subscriptGuardCtx.Value, expr.Kind with
     | Some ctx, _ when ctx.Retargets.Count > 0 && ctx.Retargets.ContainsKey expr ->
-        zonkExpr subst ctx.Retargets.[expr]
+        zonkExpr subst ctx.Retargets[expr]
     | Some ctx, TExprApp (f, _) when ctx.Subscripts.Count > 0 && ctx.Subscripts.ContainsKey f ->
-        zonkExpr subst ctx.Subscripts.[f]
+        zonkExpr subst ctx.Subscripts[f]
     | _ ->
     let isTarget = lvalueTarget.Value
     lvalueTarget.Value <- false
@@ -1511,7 +1841,9 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
         | TExprFallback (a, b) -> TExprFallback (z a, z b)
         | TExprCompose (op, a, b) -> TExprCompose (op, z a, z b)
         | TExprGuard (c, b) -> TExprGuard (z c, z b)
-        | TExprMask (a, p) -> TExprMask (z a, z p)
+        | TExprMask (a, p) ->
+            noteDataPredicateParams subst p
+            TExprMask (z a, z p)
         | TExprCompound (d, m) -> TExprCompound (z d, z m)
         | TExprSparse (v, k) -> TExprSparse (z v, z k)
         | TExprIntersect (a, b) -> TExprIntersect (z a, z b)
@@ -1530,7 +1862,9 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
         | TExprUngroupRows (rows, offs, src) -> TExprUngroupRows (zs rows, offs, src)
         | TExprSegmentsGrid _ -> expr.Kind
         | TExprUngroupGrid (g, srcs, b) -> TExprUngroupGrid (z g, srcs, b)
-        | TExprSort (a, k) -> TExprSort (z a, z k)
+        | TExprSort (a, k) ->
+            noteDataPredicateParams subst k
+            TExprSort (z a, z k)
         | TExprReduce (a, k, i) -> TExprReduce (z a, z k, Option.map z i)
         | TExprProdSum args -> TExprProdSum (List.map z args)
         | TExprTranspose (a, d1, d2) -> TExprTranspose (z a, d1, d2)
@@ -1568,6 +1902,8 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
                 let args'' = foldProductSubscripts f' args'
                 if not isTarget && needsBoundArray f' args'' then
                     (boundArrayRead f' args'' (zt expr.Type) (fun a xs -> TExprApp (a, xs))).Kind
+                elif isTarget && needsBoundArray f' args'' then
+                    TExprApp (f', guardTargetSubscripts f' args'')
                 else TExprApp (f', guardSubscripts f' args'')
             | fty ->
                 // G190 (a), the ARGUMENT case: a parameter whose leading slot
@@ -1599,8 +1935,8 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
         // group i's length, which only the pair knows.
         | TExprIndex (({ Kind = TExprIndex (b, [ i ], _) } as inner), [ j ], id)
                 when (match b.Type with
-                      | ArrayElem bat -> bat.IndexTypes.Length = 2 && bat.IndexTypes.[0].IxKind = IxKGroupOuter
-                                         && bat.IndexTypes.[1].IxKind = IxKGroupMember
+                      | ArrayElem bat -> bat.IndexTypes.Length = 2 && bat.IndexTypes[0].IxKind = IxKGroupOuter
+                                         && bat.IndexTypes[1].IxKind = IxKGroupMember
                       | _ -> false) && b.Kind.IsTExprVar ->
             let b' = z b
             match groupStorageRead b' [ z i; z j ] (zt expr.Type) with
@@ -1611,8 +1947,8 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
         // A CELL read of a grouped value, `grouped(i, j)` (G1).
         | TExprIndex (b, [ i; j ], id)
                 when (match b.Type with
-                      | ArrayElem bat -> bat.IndexTypes.Length = 2 && bat.IndexTypes.[0].IxKind = IxKGroupOuter
-                                         && bat.IndexTypes.[1].IxKind = IxKGroupMember
+                      | ArrayElem bat -> bat.IndexTypes.Length = 2 && bat.IndexTypes[0].IxKind = IxKGroupOuter
+                                         && bat.IndexTypes[1].IxKind = IxKGroupMember
                       | _ -> false) && b.Kind.IsTExprVar ->
             let b' = z b
             match groupStorageRead b' [ z i; z j ] (zt expr.Type) with
@@ -1626,6 +1962,8 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
             let idxs' = foldProductSubscripts arr' (zs idxs)
             if not isTarget && needsBoundArray arr' idxs' then
                 (boundArrayRead arr' idxs' (zt expr.Type) (fun a xs -> TExprIndex (a, xs, id))).Kind
+            elif isTarget && needsBoundArray arr' idxs' then
+                TExprIndex (arr', guardTargetSubscripts arr' idxs', id)
             else TExprIndex (arr', guardSubscripts arr' idxs', id)
         | TExprField (obj, fld, idx) -> TExprField (z obj, fld, idx)
         // Collections
@@ -1676,11 +2014,32 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
             TExprLet (name, vid, value', z body)
         | TExprMatch (scr, cases) ->
             let scr' = z scr
+            // A pattern binder is unproven by default (G475): `match i + 1 with
+            // | k -> u(k)` binds a POSITION. Only an arm that binds a proven
+            // VARIABLE whole (`match i with | k -> ..`) passes the proof on.
+            let wholeProven =
+                match scr'.Kind with
+                | TExprVar _ -> isProvenIndex None scr'
+                | _ -> false
+            for c in cases do
+                match c.Pattern.Kind with
+                | TPatVar (_, id) | TPatGuarded ({ Kind = TPatVar (_, id) }, _) when wholeProven -> giveProof id
+                | _ ->
+                    // Every other pattern binder holds an unproven value, whatever its
+                    // spelling: a user may write a `__` name, which the compiler-name
+                    // stand-down would otherwise trust (Codex review of G475).
+                    match subscriptGuardCtx.Value with
+                    | Some ctx ->
+                        for (_, id, ty) in c.Pattern.Bindings do
+                            if userIndexValue (zt ty) && not (ctx.Proven.Contains id) then ctx.Positions.Add id |> ignore
+                    | None -> ()
             TExprMatch (scr', cases |> List.map (fun c ->
                 let c' = zonkMatchCase subst c
                 { c' with Pattern = foldEnumKeyPattern scr'.Type c'.Pattern }))
         | TExprLambda info -> TExprLambda (zonkLambdaInfo subst info)
         | TExprStruct (tn, flds) -> TExprStruct (tn, flds |> List.map (fun (n, e) -> (n, z e)))
+        // (a literal whose width an ascription fixed: the widths are settled)
+        | TExprBlock ([], Some literal) when literalShaped literal -> (z literal).Kind
         | TExprBlock (stmts, final) ->
             TExprBlock (stmts |> List.map (zonkStmt subst), final |> Option.map z)
         // Loop constructs
@@ -1712,7 +2071,7 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
                               let pr = pat.IndexTypes.Length
                               let ar = at.IndexTypes.Length
                               if ar >= pr then
-                                  let slot = at.IndexTypes.[ar - pr]
+                                  let slot = at.IndexTypes[ar - pr]
                                   if not (isRaggedRowKind slot.IxKind) then
                                       ctx.EnumKeyErrors.Add((a.Span, "a dense array slice reaches a kernel parameter whose leading slot is an opaque `RaggedIdx<_>`: that form is the type of a row PEELED from a ragged parent, and a dense slice has no ragged parent to stand for (formalism 4.4). Iterate a ragged array (`Array<T like Idx<n>, RaggedIdx<lens>>`), or declare the parameter dense (`Array<T like Idx<k>>`, or `T^1`)."))
                           | _ -> ())
@@ -1750,7 +2109,7 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
     match zonked.Kind, zonked.Type with
     | TExprBlock ([ TStmtLet tb; TStmtExpr { Kind = TExprConstraintCheck (_, "BL8006", _) } ], Some _),
       IRTIdxTagged (_, IRefNamed tag)
-        when tb.Name.StartsWith indexCastBindingPrefix && isProvenIndex (Some tag) tb.Value ->
+        when tb.Name.StartsWith indexCastBindingPrefix && not (isWrittenReservedName tb.Name) && isProvenIndex (Some tag) tb.Value ->
         { tb.Value with Type = zonked.Type }
     | _ -> zonked
 
@@ -1762,6 +2121,8 @@ and notePosition (vid: IRId) (bindingTy: IRType) (value: TypedExpr) : unit =
     match subscriptGuardCtx.Value with
     | Some ctx when (taggedIndexInner bindingTy).IsSome && not (isProvenIndex None value) ->
         ctx.Positions.Add vid |> ignore
+    // A single-name `let` of a proven value is proven (G475's giving site).
+    | Some ctx when isProvenIndex None value -> ctx.Proven.Add vid |> ignore
     | _ -> ()
 
 and zonkMatchCase (subst: Subst) (case: TypedMatchCase) : TypedMatchCase =
@@ -1795,6 +2156,8 @@ and zonkStmt (subst: Subst) (stmt: TypedStmt) : TypedStmt =
     | TStmtForIn (name, vid, lo, hi, body) ->
         let lo' = zonkExpr subst lo
         let hi' = zonkExpr subst hi
+        // The compiler's own loop variable (no surface loop exists, BL1003).
+        giveProof vid
         // G192 (2): a loop variable is a COORDINATE when the compiler named
         // it, and has static bounds [lo, hi) over literal bounds -- unless the
         // body assigns it (fail closed; no surface loop exists, BL1003).
@@ -1810,10 +2173,10 @@ and zonkStmt (subst: Subst) (stmt: TypedStmt) : TypedStmt =
                  let litOf (x: TypedExpr) =
                      match x.Kind with
                      | TExprLit (Blade.Ast.LitInt v) -> Some v
-                     | TExprUnaryOp (Blade.Ast.OpNeg, { Kind = TExprLit (Blade.Ast.LitInt v) }) -> Some (-v)
+                     | TNegIntLit v -> Some (-v)
                      | _ -> None
                  match litOf lo', litOf hi' with
-                 | Some l, Some h when not (ctx.RangeFedBounds.ContainsKey vid) -> ctx.RangeFedBounds.[vid] <- (l, h)
+                 | Some l, Some h when not (ctx.RangeFedBounds.ContainsKey vid) -> ctx.RangeFedBounds[vid] <- (l, h)
                  | _ -> ()
          | None -> ())
         TStmtForIn (name, vid, lo', hi', body |> List.map (zonkStmt subst))
@@ -1847,6 +2210,8 @@ and zonkLambdaInfo (subst: Subst) (info: TypedLambdaInfo) : TypedLambdaInfo =
                 && not (ctx.RangeFedParams.Contains p.VarId)
                 && userIndexValue (zonkType subst p.Type) then
                  ctx.Positions.Add p.VarId |> ignore
+             // A range-fed parameter is proven (G475's giving site).
+             if ctx.RangeFedParams.Contains p.VarId then ctx.Proven.Add p.VarId |> ignore
              // A compiler-named parameter is one of its COORDINATES (G192 (2)).
              if p.Name.StartsWith "__" && not (isUserProvenanceName p.Name) then
                  ctx.CoordVars.Add p.VarId |> ignore
@@ -1859,6 +2224,9 @@ and zonkLambdaInfo (subst: Subst) (info: TypedLambdaInfo) : TypedLambdaInfo =
 
 /// Zonk a TypedFunctionDecl
 let zonkFunctionDecl (subst: Subst) (decl: TypedFunctionDecl) : TypedFunctionDecl =
+    // A named function's parameter is proven: its callers pass through the
+    // call judgment's checks (G475's giving site).
+    for p in decl.Params do giveProof p.VarId
     { decl with
         Params = decl.Params |> List.map (zonkParam subst)
         ReturnType = zonkType subst decl.ReturnType

@@ -1,0 +1,16 @@
+// TEST: Lambda And Function Imported Map Whole Argument Untaken Arm
+// MODULE: Lib
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, lead ruling L22: a map IMPORTED from another
+// module passed WHOLE in an untaken arm, of a named function body and of a
+// top-level lambda body alike. The array helper reads the binder by name
+// (`__bfa() = Lib.g |> compute`), so it serves another module's map too and the
+// use is placed inside its arm (multifile/251 refused it while the helper
+// inlined the map's form); an imported map is no capture of the lambda, whose
+// body is rewritten as a named function's is. Lanes today (claude/d6-f-off):
+// C++, LLVM and the interpreter agree.
+// ----------------------------------------------------------------------------
+module Lib
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 1 / v

@@ -1,5 +1,5 @@
 // TEST: parallel callback reached through a local alias of a callback parameter (rejects)
-// ERROR: BL4005 @ 15:1
+// ERROR: BL4005 @ 15:123
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G41, Codex review W2F-8 finding 27: mutability-errors/036 with via's
 // body calling its callback through `let k = h`. The table EVALUATES the

@@ -1,0 +1,23 @@
+// TEST: A Sort Whose Key Rebinds The Array It Sorts Sorts The Array It Was Given
+// ----------------------------------------------------------------------------
+// Decision-6 round, the reviewer's third pass on lane i2 (LEAD.md L10, L20; RULING R1 (a), (e)).
+// T3: an operation traversing an array NAME while running a callable reads the storage the name held
+// when it began. The C++ lane's sort read `arr` by name in its comparator and gather and sorted the
+// rebound array ([9, 9, 9]); r = [3, 2, 1] at top level and s(0) * 100 + s(2) = 301 in a function body.
+// ----------------------------------------------------------------------------
+type I = Idx<3>
+let mut arr: Array<Int64 like I> = [1, 2, 3]
+function sw(q: Int64) -> Int64 = {
+    arr = [9, 9, 9]
+    q
+}
+let r = sort(arr, lambda(v) -> 0 - v + sw(0))
+function f(q: Int64) -> Int64 = {
+    arr = [1, 2, 3]
+    let s = sort(arr, lambda(v) -> 0 - v + sw(q))
+    s(0) * 100 + s(2)
+}
+let r2 = f(0)
+// EXPECT: arr = [9, 9, 9]
+// EXPECT: r = [3, 2, 1]
+// EXPECT: r2 = 301

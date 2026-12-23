@@ -1,0 +1,22 @@
+// TEST: Nested Mixed Call Values
+// ----------------------------------------------------------------------------
+// Decision 6, survey S1 entry "LLVM lane decline" (probes m02, m07); RULING.md
+// R1 (a). A call holding an explicit `|> compute` argument and a bare deferred
+// argument (`good2`) beside an evaluating argument, NESTED in an expression
+// (`1 + h(..)`, `id(h(..))`): the LLVM lane declined it (the bare argument
+// would be forced ahead of the earlier argument -- only a failure order,
+// R2). It now runs natively; every lane gives the same values and prints
+// good2 (forced by the call under its own name).
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [0]
+let good = method_for(a) <@> lambda(v) -> v + 1
+let good2 = method_for(a) <@> lambda(v) -> v + 7
+function h(k: Int64, p: Array<Int64 like Row>, q: Array<Int64 like Row>) -> Int64 = k + p(0) + q(0)
+function id(x: Int64) -> Int64 = x
+let r = 1 + h(a((a(0) : Row)), good2, good |> compute)
+let s = id(h(a((a(0) : Row)), good2, good |> compute))
+// EXPECT: a = [0]
+// EXPECT: good2 = [7]
+// EXPECT: r = 9
+// EXPECT: s = 8

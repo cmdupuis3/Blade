@@ -1,0 +1,15 @@
+// TEST: Relative Action Integer Kernel Wraps
+// Both laws are exact in wrapping integer arithmetic. The minimum Int64 is
+// its own negation, and the packed cells still equal the dense ones. Over
+// integers a sum of two sign-odd terms is exactly sign-odd (a ring), so the
+// squared sum packs too; over floats it would not (033).
+type I = Idx<3>
+let w: Array<Int64 like I> = [-9223372036854775807 - 1, 3, -5]
+let R = method_for(w, -w) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let D: Array<Int64 like I, I> = method_for(w, -w) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let S = method_for(w, -w) <@> lambda(a, b) where comm(a, b) -> (a + b) * (a + b) |> compute
+let SD: Array<Int64 like I, I> = method_for(w, -w) <@> lambda(a, b) where comm(a, b) -> (a + b) * (a + b) |> compute
+// EXPECT: R = [[0, -9223372036854775808, -9223372036854775808], [-9, 15], [-25]]
+// EXPECT: D = [[0, -9223372036854775808, -9223372036854775808], [-9223372036854775808, -9, 15], [-9223372036854775808, 15, -25]]
+// EXPECT: S = [[0, 9, 25], [0, 64], [0]]
+// EXPECT: SD = [[0, 9, 25], [9, 0, 64], [25, 64, 0]]

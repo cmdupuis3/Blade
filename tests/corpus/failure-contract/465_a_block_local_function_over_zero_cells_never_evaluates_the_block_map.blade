@@ -1,0 +1,23 @@
+// TEST: A Block Local Function Over Zero Cells Never Evaluates The Block Map
+// Wave 3 group (iii) (lane c), review point (b): A MAP LOCAL TO A TOP-LEVEL BLOCK that a block-local callable uses is
+// evaluated privately where the call executes the use, never where the closure is formed (LEAD.md L12 / L14 / L18,
+// R3). The C++ lane makes such a map a marker when its value reads only module bindings (installDeferredCaptureValues):
+// the callable is main-local and evaluates it from them.
+// The kernel over the empty range runs no cell, so gb is never evaluated and the program completes (it failed
+// at k's formation in the C++ lane before). Agrees today: C++ (lane c), the LLVM lane and the interpreter.
+// Migrated by design-finding note 4 (ruled 2026-12-19): the empty range is a run-time fact (a written `0..0` is BL3039).
+let n0 = Int64(floor(0.5))
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 2, 0, 4, 5]
+let h = lambda(w: Array<Int64 like I>) -> w(0)
+let s0 = 7
+let s1 = {
+    let gb = method_for(r1) <@> lambda(v) -> 60 / v
+    function k(q: Int64) -> Int64 = q + gb(1)
+    let zs = method_for(0..n0) <@> lambda(i) -> k(Int64(i)) |> compute
+    extents(zs)
+}
+let s2 = 9
+// EXPECT: s0 = 7
+// EXPECT: s1 = 0
+// EXPECT: s2 = 9

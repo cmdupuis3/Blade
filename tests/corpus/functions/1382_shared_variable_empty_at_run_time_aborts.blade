@@ -1,0 +1,13 @@
+// TEST: Empty Second Argument Of A Shared Type Variable (aborts)
+// ============================================================================
+// G534's witness: `w` is empty at run time and `v` has 3 cells. The fold of `w`
+// inside `shift` was baked at 3, so it read past the end of an empty array and
+// printed a result; folding an empty array with no seed is BL8003.
+function lmean(row: T^1) -> T^0 = reduce(row, (+))
+function shift(v: T^1, w: T^1) -> T^1 = v - lmean(w)
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let v = Float64([1.0, 2.0, 3.0])
+let hits = reduce(Int64(mask(xs, lambda(x) -> x > 900.0)), (+))
+let w = Float64(0..hits) |> compute
+let r = shift(v, w)
+// ABORT: BL8003

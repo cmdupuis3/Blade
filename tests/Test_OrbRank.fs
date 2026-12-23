@@ -46,7 +46,7 @@ let private bruteCanonical (levels: Level list) (n: int) : int list list =
     for e in 0L .. total - 1L do
         let mutable q = e
         for j in rank - 1 .. -1 .. 0 do
-            d.[j] <- int (q % int64 n)
+            d[j] <- int (q % int64 n)
             q <- q / int64 n
         match canonOrb levels (List.ofArray d) with
         | Some (k, _) -> seen.Add k |> ignore
@@ -126,7 +126,7 @@ let private sweepClasses : Level list list =
 let private allPermsArr (k: int) : int[][] =
     let res = ResizeArray<int[]>()
     let cur = Array.init k id
-    let swap i j = let t = cur.[i] in cur.[i] <- cur.[j]; cur.[j] <- t
+    let swap i j = let t = cur[i] in cur[i] <- cur[j]; cur[j] <- t
     let rec go i =
         if i = k then res.Add(Array.copy cur)
         else for j in i .. k - 1 do (swap i j; go (i + 1); swap i j)
@@ -138,7 +138,7 @@ let private permSign (p: int[]) : int =
     let mutable inv = 0
     for i in 0 .. p.Length - 1 do
         for j in i + 1 .. p.Length - 1 do
-            if p.[i] > p.[j] then inv <- inv + 1
+            if p[i] > p[j] then inv <- inv + 1
     if inv % 2 = 0 then 1 else -1
 
 /// The full signed wreath group of `levels` as (permutation, character) pairs.
@@ -154,17 +154,17 @@ let private buildSignedWreath (levels: Level list) : (int[] * int)[] =
         let rec tuples b =
             if b < r then
                 for t in 0 .. g.Length - 1 do
-                    pick.[b] <- t
+                    pick[b] <- t
                     tuples (b + 1)
             else
                 for pi in pis do
                     let e = Array.zeroCreate (deg * r)
                     let mutable chi = if s = OMinus then permSign pi else 1
                     for blk in 0 .. r - 1 do
-                        let (gp, gc) = g.[pick.[blk]]
+                        let (gp, gc) = g[pick[blk]]
                         chi <- chi * gc
                         for x in 0 .. deg - 1 do
-                            e.[blk * deg + x] <- pi.[blk] * deg + gp.[x]
+                            e[blk * deg + x] <- pi[blk] * deg + gp[x]
                     acc.Add(e, chi)
         tuples 0
         g <- acc.ToArray()
@@ -180,7 +180,7 @@ let private allRawTuples (levels: Level list) (n: int) : seq<int list> =
         for e in 0L .. total - 1L do
             let mutable q = e
             for j in rank - 1 .. -1 .. 0 do
-                d.[j] <- int (q % int64 n)
+                d[j] <- int (q % int64 n)
                 q <- q / int64 n
             yield List.ofArray d
     }
@@ -306,13 +306,13 @@ let runOrbRankTests () : BlockResult =
             let mutable rankOk = true
             for i in 0 .. arr.Length - 1 do
                 if rankOk then
-                    match orbRank lv n arr.[i] with
+                    match orbRank lv n (arr[i]) with
                     | Ok r when r = int64 i -> ()
-                    | other -> rankOk <- false; rankBad <- sprintf "rank %A = %A, want %d" arr.[i] other i
+                    | other -> rankOk <- false; rankBad <- sprintf "rank %A = %A, want %d" (arr[i]) other i
                 if rankOk then
                     match orbUnrank lv n (int64 i) with
-                    | Ok t when t = arr.[i] -> ()
-                    | other -> rankOk <- false; rankBad <- sprintf "unrank %d = %A, want %A" i other arr.[i]
+                    | Ok t when t = arr[i] -> ()
+                    | other -> rankOk <- false; rankBad <- sprintf "unrank %d = %A, want %A" i other (arr[i])
             check ($"rank/unrank {nm}: rank(stream[i]) = i and unrank inverts it")
                   rankOk (if rankOk then $"{arr.Length} cells" else rankBad)
             // the successor chain from the first cell IS the stream.
@@ -320,7 +320,7 @@ let runOrbRankTests () : BlockResult =
                 if arr.Length = 0 then []
                 else
                     let acc = ResizeArray<int list>()
-                    let mutable cur = Some arr.[0]
+                    let mutable cur = Some (arr[0])
                     let mutable guard = 0
                     while cur.IsSome && guard <= arr.Length do
                         acc.Add cur.Value
@@ -419,13 +419,13 @@ let runOrbRankTests () : BlockResult =
             boxClasses <- boxClasses + 1
             let stream = visitStream lv n |> List.ofSeq
             let index = System.Collections.Generic.Dictionary<int list, int64>()
-            stream |> List.iteri (fun i t -> index.[t] <- int64 i)
+            stream |> List.iteri (fun i t -> index[t] <- int64 i)
             let d = Array.zeroCreate axes
             for e in 0L .. box - 1L do
                 if boxOk then
                     let mutable q = e
                     for j in axes - 1 .. -1 .. 0 do
-                        d.[j] <- int (q % int64 (n + 2)) - 1
+                        d[j] <- int (q % int64 (n + 2)) - 1
                         q <- q / int64 (n + 2)
                     let t = List.ofArray d
                     boxProbes <- boxProbes + 1L
@@ -525,7 +525,7 @@ let runOrbRankTests () : BlockResult =
                 let c0 = canonOrb lv t
                 for (perm, chi) in g do
                     if chiOk then
-                        let u = List.init ta.Length (fun i -> ta.[perm.[i]])
+                        let u = List.init ta.Length (fun i -> ta[perm[i]])
                         let c1 = canonOrb lv u
                         chiPairs <- chiPairs + 1
                         let good =
@@ -588,7 +588,7 @@ let runOrbRankTests () : BlockResult =
                      [ (2, OPlus); (2, OPlus); (2, OPlus) ], 3 ] do
         let stream = visitStream lv n |> List.ofSeq
         let pos = Dictionary<int list, int>()
-        stream |> List.iteri (fun i t -> pos.[t] <- i)
+        stream |> List.iteri (fun i t -> pos[t] <- i)
         let pool = Array.init stream.Length (fun i -> int64 i + 1L)
         rwCells <- rwCells + stream.Length
         // (a) the dense sweep: EVERY raw tuple of [0,n)^axes, not only the
@@ -605,7 +605,7 @@ let runOrbRankTests () : BlockResult =
                         Ok 0L
                     | Some (c, chi) ->
                         if chi < 0 then rwNeg <- rwNeg + 1
-                        Ok(int64 chi * (int64 pos.[c] + 1L))
+                        Ok(int64 chi * (int64 (pos[c]) + 1L))
                 let got = orbRead lv n pool t
                 if got <> want then
                     readOk <- false
@@ -616,9 +616,9 @@ let runOrbRankTests () : BlockResult =
         let mutable writeBad = ""
         for i in 0 .. stream.Length - 1 do
             if writeOk then
-                match orbWriteCanonical lv n wpool stream.[i] (int64 i + 1L) with
+                match orbWriteCanonical lv n wpool (stream[i]) (int64 i + 1L) with
                 | Ok() -> ()
-                | Error e -> writeOk <- false; writeBad <- sprintf "write %A: %s" stream.[i] e
+                | Error e -> writeOk <- false; writeBad <- sprintf "write %A: %s" (stream[i]) e
         if writeOk && wpool <> pool then
             writeOk <- false
             writeBad <- "the written pool differs from the stream-order fill"

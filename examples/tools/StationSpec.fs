@@ -65,14 +65,14 @@ let field (lats: float[]) (bias: bool) : float[] =
     [| for t in 0 .. nT - 1 do
          for la in 0 .. lats.Length - 1 do
            for lo in 0 .. nLon - 1 ->
-             baseTemp lats.[la] lo t + (if bias && lo >= 8 then 1.5 else 0.0) |]
+             baseTemp (lats[la]) lo t + (if bias && lo >= 8 then 1.5 else 0.0) |]
 
 /// The domain's latitude span as a CF-style bounds pair. Two cells, so a
 /// compile-time fold of it stays legible: `let static` materializes a provider
 /// array as a structural TUPLE (StaticValue has no array carrier), which is
 /// informative at 2 elements and noise at 24.
 let latBounds (lats: float[]) =
-    mkArray "lat_bounds" ["bnds"] [2L] [2L] (IceF64 [| lats.[0]; lats.[lats.Length - 1] |])
+    mkArray "lat_bounds" ["bnds"] [2L] [2L] (IceF64 [| lats[0]; lats[lats.Length - 1] |])
 
 let coord name (vals: float[]) (dim: string) =
     mkArray name [dim] [int64 vals.Length] [int64 vals.Length] (IceF64 vals)

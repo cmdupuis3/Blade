@@ -42,7 +42,7 @@ let reachesSelf (callables: Map<IRId, IRCallable>) (id: IRId) : bool =
         iterIRExpr
             (fun n ->
                 match n with
-                | IRApp (IRVar (fid, _), _, _) ->
+                | CallOfNamed (fid, _, _, _) ->
                     (match Map.tryFind fid callables with
                      | Some target -> outs.Add target.Id |> ignore
                      | None -> ())
@@ -78,6 +78,7 @@ let certify (callables: Map<IRId, IRCallable>) (selfRecursive: IRId -> bool) (cl
                 match ix.Extent with IRLit (IRLitInt n) when n > 0L -> Some ix | _ -> None
             | _ -> None
         | _ -> None
+    // WALKER: spine -- follows cl.Body's IRLet chain; default ([], tail) = "end of chain", safe because certify admits only one computed same-cell map tail, else `require false`
     let rec spine e =
         match e with
         | IRLet (id, v, body) ->
@@ -90,6 +91,7 @@ let certify (callables: Map<IRId, IRCallable>) (selfRecursive: IRId -> bool) (cl
     let ordinary (k: IRCallable) =
         not k.IsStatic && not k.IsOmpParallel && k.Parallelism.IsEmpty && not k.IsCudaKernel && not k.IsMpiParallel &&
         not k.IsArityPoly && k.ArityParam.IsNone && k.AntisymGroups.IsEmpty
+    // WALKER: whitelist -- admits float literals, Float64 vars in scope and + - *; default false = "not closed scalar", safe because kernel and the observation check in certify then fail the certificate
     let rec scalar (vars: Set<IRId>) e =
         match e with
         | IRLit (IRLitFloat _) -> true
@@ -101,7 +103,7 @@ let certify (callables: Map<IRId, IRCallable>) (selfRecursive: IRId -> bool) (cl
     let kernel arity snapshots expr =
         match expr with
         | IRVar (kid, _) when callables.ContainsKey kid ->
-            let k = callables.[kid]
+            let k = callables[kid]
             let vars = Set.ofList ((k.Params |> List.map (_.VarId)) @ (k.Captures |> List.map (_.Id)))
             ordinary k && typeOf expr = IRTArrow (List.replicate arity (SVal (IRTScalar ETFloat64)), IRTScalar ETFloat64, None) &&
             k.Params.Length = arity && k.RetType = IRTScalar ETFloat64 &&
@@ -149,10 +151,10 @@ let certify (callables: Map<IRId, IRCallable>) (selfRecursive: IRId -> bool) (cl
         (Blade.Optimize.CompactRowTable.tryProducer id).IsSome || (Blade.Optimize.CompactRowTable.tryConsumer id).IsSome ||
         not (Blade.Optimize.MemberHoistTable.plansOf id).IsEmpty
     let generic =
-        (Blade.Types.PoolReuseTable.tryReturnDonor cl.Id).IsSome ||
-        (Blade.Types.PoolReuseTable.currentReturnDonor ()).IsSome ||
-        (Blade.Types.PoolReuseTable.returnDonors () |> Map.exists (fun id donor -> ids.Contains id || ids.Contains donor)) ||
-        (Blade.Types.PoolReuseTable.donors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b))
+        (Blade.OptimizePlans.PoolReuseTable.tryReturnDonor cl.Id).IsSome ||
+        (Blade.OptimizePlans.PoolReuseTable.currentReturnDonor ()).IsSome ||
+        (Blade.OptimizePlans.PoolReuseTable.returnDonors () |> Map.exists (fun id donor -> ids.Contains id || ids.Contains donor)) ||
+        (Blade.OptimizePlans.PoolReuseTable.donors () |> Map.exists (fun a b -> ids.Contains a || ids.Contains b))
     let memberOwner = Blade.Optimize.MemberHoistTable.all () |> List.exists (fun p -> ids.Contains p.HostId || ids.Contains p.SetId || not (Set.intersect ids p.Kernels).IsEmpty)
     require (not generic && not memberOwner && not (ids |> Set.exists owns) &&
              not (ids |> Set.exists (fun a -> ids |> Set.exists (fun b -> (Blade.Optimize.OrbitPullTable.tryAudit a b).IsSome))))
@@ -192,7 +194,7 @@ let certify (callables: Map<IRId, IRCallable>) (selfRecursive: IRId -> bool) (cl
         for sid, value in scalars do
             let sum =
                 match value with
-                | IRReduce (IRVar (input, ty), fold, None) when input = id && sameShape ty ->
+                | ReduceOfNamed (input, ty, fold, None) when input = id && sameShape ty ->
                     // Positive literal extent discharges unseeded-empty failure;
                     // preserve the existing fold order and exact kernel body.
                     kernel 2 snapshots fold

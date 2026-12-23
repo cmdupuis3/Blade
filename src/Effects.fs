@@ -115,7 +115,7 @@ type Decision = {
 }
 
 module Decisions =
-    let private cell = System.Threading.AsyncLocal<System.Collections.Generic.List<Decision>>()
+    let private cell = System.Threading.AsyncLocal<System.Collections.Generic.List<Decision> | null>()
 
     /// Install a collector for the current async flow. Only `blade plan` and
     /// tests call this; without it `record` is a no-op.

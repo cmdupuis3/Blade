@@ -1,0 +1,19 @@
+// TEST: Whole-row stores copy cells and preserve existing row views
+let g = [[1, 2, 3], [4, 5, 6]]
+let row = g(0)
+let b = [7, 8, 9]
+g(0) = b
+b(0) = 99
+let stored = g(0, 0)
+let viewed = row(1)
+g(1) = g(0)
+let copied = g(1, 2)
+let doubled = method_for([2, 3, 4]) <@> lambda(x) -> x * 2 |> compute
+g(0) = doubled
+let mapped = g(0, 2)
+let kept = g(1, 2)
+// EXPECT: stored = 7
+// EXPECT: viewed = 8
+// EXPECT: copied = 9
+// EXPECT: mapped = 8
+// EXPECT: kept = 9

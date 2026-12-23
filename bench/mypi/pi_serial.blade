@@ -1,0 +1,64 @@
+// Pi by the Rabinowitz-Wagon spigot, one digit a pass: the carry chains as written.
+//
+// After github.com/robert-e-roy/myPi (c/pi.c). The same cells as pi_wave.blade
+// in integer arithmetic, with no reordering for speed: each mixed-radix
+// position is one recurrence over the passes (multiply what the position holds
+// by 10, add the carry arriving from the right, keep the remainder), and the
+// positions are a recurrence from the rightmost to the leftmost. Position i
+// hands its left neighbour one carry per pass, so a position's whole history
+// is a row of `passes` carries: Horner's rule on pi = 2 + 1/3 (2 + 2/5 (2 + ...))
+// with the decimal digits as limbs.
+
+let static n = 10000                        // decimal digits wanted
+let static spare = 10                       // extra digits, computed and dropped
+let static passes = n + spare               // one digit a pass
+let static len = passes * 10 / 3 + 1        // mixed-radix positions
+
+type Pass = Idx<passes>
+type Pos = Idx<len>
+type Part = Idx<2>                          // a pass's remainder, its carry
+
+/// Position i over every pass: `from_right` holds the carry it receives in
+/// each pass, the result the carry it hands on. A pass leaves two numbers, the
+/// remainder the next pass starts from and that carry, so they travel as one
+/// two-cell row and each cell divides once; the position starts at 2.
+function position(from_right: Array<Int64 like Pass>, i: Int64, den: Int64) -> Array<Int64 like Pass> = {
+    let rec state: Array<Int64 like Pass, Part> =
+        match state with
+        | zero -> zero
+        | prefix :: p -> prefix :: {
+            let kept = if p > 0 then prefix(p - 1, 0) else 2
+            let x = 10 * kept + from_right(p) * i
+            let carry = x / den
+            [x - carry * den, carry]
+        }
+    method_for(state) <@> lambda(row: Array<Int64 like Part>) -> row(1) |> compute
+}
+/// What leaves position 1 in each pass: 0 .. 10, where 10 is a carry into the
+/// digit before it. Position 1 is an ordinary decimal digit (divisor 10).
+/// (Only the last row is read, so the recurrence over the positions is stored
+/// as a two-row ring and not as its 33,367-row history.)
+function raw_digits() -> Array<Int64 like Pass> = {
+    let rec carries: Array<Int64 like Pos, Pass> =
+        match carries with
+        | zero -> zero
+        | prefix :: k -> prefix :: {
+            let i = Int64(len) - Int64(k)
+            let den = if i == 1 then 10 else 2 * i - 1
+            position(prefix(k - 1), i, den)
+        }
+    carries((len - 1 : Pos))
+}
+
+let raw = raw_digits()
+
+// Carries between digits run right to left (the C version's held-back
+// predigit and run of 9s), so settle them from the last digit.
+let last: Int64 = Int64(passes) - 1
+let rec settled: Array<Int64 like Pass> =
+    match settled with
+    | zero -> zero
+    | prefix :: j -> prefix :: raw((last - j : Pass)) + prefix(j - 1) / 10
+
+/// The digits of pi (the last `spare` are not reliable and are dropped by the reader).
+let digits = method_for(range<Pass>) <@> lambda(p) -> settled((last - p : Pass)) % 10 |> compute

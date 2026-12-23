@@ -1,0 +1,14 @@
+// TEST: An R annotation on an observing generic's result accepts the array of R
+// ============================================================================
+// R3 with design-finding note 8 (owner, 2026-12-19): the callee observes its
+// argument, so the call is the call of the callee checked at the argument's
+// type, an array of R; the sort reads the written values and the result is an
+// array of R, which an `Array<R like ..>` annotation accepts. (The call used
+// to hand the callee an Int64 copy, and this annotation was a type mismatch,
+// BL3001; an Int64 array meeting it still is, index-types/648.)
+// ============================================================================
+type R = EnumIdx<[300, 100, 200]>
+let codes: Array<R like Idx<3>> = [100, 200, 300]
+function srt(x: T^1) = sort(x, lambda(e) -> e)
+let r: Array<R like Idx<3>> = srt(codes)
+// EXPECT: r = [100, 200, 300]

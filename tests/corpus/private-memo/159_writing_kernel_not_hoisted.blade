@@ -1,0 +1,17 @@
+// TEST: private-memo 159 (LLVM emission): a kernel that writes before the read is not hoisted
+// Decision-6 round, lead ruling L30 item 5 (lane v, the LLVM lane's hoisted fill): the fold's kernel writes
+// the captured cnt before it reads g in every cell; the shared write analysis sees the write, so the loop
+// keeps the flagged read (the write's order against the fill is observable). Lanes: C++, LLVM, interpreter
+// agree.
+type I = Idx<5>
+type One = Idx<1>
+let ri: Array<Int64 like I> = [1, 2, 3, 4, 5]
+let g = method_for(ri) <@> lambda(v) -> 60 / v
+let mut cnt: Array<Int64 like One> = [0]
+function f(k: Int64) -> Int64 = reduce(method_for(range<I>) <@> lambda(i) -> { cnt(0) = cnt(0) + 1
+    g(i) + k }, (+))
+let a = f(1)
+let c = cnt(0)
+// EXPECT: cnt = [5]
+// EXPECT: a = 142
+// EXPECT: c = 5

@@ -1,9 +1,10 @@
 // TEST: A Single Fold Forces Its Private Operand Before The Seed (aborts)
 // Gap G207 (iii) (round 4 wave 8 lane d; Codex design review probe A): one
-// leaf over a map of the deferred `e`. The private operand `e` is evaluated
-// whole before the seed `7 % z` and before the leaf kernel's own modulo at
-// cell 1: integer division by zero (e at cell 7), in every lane.
-// ABORT: integer division by zero
+// leaf over a map of the deferred `e`. The private operand `e` (integer
+// division by zero at cell 7), the seed `7 % z` and the leaf kernel's own
+// modulo at cell 1 all fail, BL8013 each, in one statement. Which is reported
+// is unspecified (decision 6, 2026-12-08, R2): the test pins the code.
+// ABORT: BL8013
 type I = Idx<10>
 let d: Array<Int64 like I> = [1, 2, 3, 4, 5, 6, 7, 0, 9, 10]
 let z: Int64 = 0

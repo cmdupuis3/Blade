@@ -32,24 +32,24 @@ module Activations =
             invalidArg "feat" "feature vector length does not match spec"
         if spec.Length = 0 then Array.empty
         else
-        if spec.[0].Ir.L <> 0 then
+        if spec[0].Ir.L <> 0 then
             invalidArg "spec" "gated activation requires the first block to be scalars (L=0)"
         let starts = IrrepsIdx.blockStarts spec
-        let numGates = spec.[0].Mult
+        let numGates = spec[0].Mult
         let out = Array.zeroCreate feat.Length
         for b in 0 .. spec.Length - 1 do
-            let e = spec.[b]
+            let e = spec[b]
             let l = e.Ir.L
             let d = 2 * l + 1
             if l = 0 then
                 for mu in 0 .. e.Mult - 1 do
-                    out.[starts.[b] + mu] <- silu feat.[starts.[b] + mu]
+                    out[starts[b] + mu] <- silu (feat[starts[b] + mu])
             else
                 for mu in 0 .. e.Mult - 1 do
-                    let g = sigmoid feat.[starts.[0] + (mu % numGates)]
+                    let g = sigmoid (feat[starts[0] + (mu % numGates)])
                     for c in 0 .. d - 1 do
-                        let i = starts.[b] + mu * d + c
-                        out.[i] <- g * feat.[i]
+                        let i = starts[b] + mu * d + c
+                        out[i] <- g * feat[i]
         out
 
     // ------------------------------------------------------------------
@@ -68,9 +68,9 @@ module Activations =
             invalidArg "feat" "feature vector length does not match spec"
         let starts = IrrepsIdx.blockStarts spec
         [| for b in 0 .. spec.Length - 1 do
-             if spec.[b].Ir.L = 0 then
-                 for mu in 0 .. spec.[b].Mult - 1 do
-                     yield feat.[starts.[b] + mu] |]
+             if spec[b].Ir.L = 0 then
+                 for mu in 0 .. spec[b].Mult - 1 do
+                     yield feat[starts[b] + mu] |]
 
     /// norms(spec, x): per-(block, multiplicity) 2-norms -- sqrt of the sum
     /// of squares over the 2l+1 components, ascending component order, in
@@ -81,13 +81,13 @@ module Activations =
             invalidArg "feat" "feature vector length does not match spec"
         let starts = IrrepsIdx.blockStarts spec
         [| for b in 0 .. spec.Length - 1 do
-             let e = spec.[b]
+             let e = spec[b]
              let d = 2 * e.Ir.L + 1
              for mu in 0 .. e.Mult - 1 do
-                 let s = starts.[b] + mu * d
+                 let s = starts[b] + mu * d
                  let mutable acc = 0.0
                  for c in 0 .. d - 1 do
-                     acc <- acc + feat.[s + c] * feat.[s + c]
+                     acc <- acc + feat[s + c] * feat[s + c]
                  yield sqrt acc |]
 
     /// Norm activation (ml-spec section 8.2): higher-L copies are scaled by
@@ -98,20 +98,20 @@ module Activations =
         let starts = IrrepsIdx.blockStarts spec
         let out = Array.zeroCreate feat.Length
         for b in 0 .. spec.Length - 1 do
-            let e = spec.[b]
+            let e = spec[b]
             let l = e.Ir.L
             let d = 2 * l + 1
             if l = 0 then
                 for mu in 0 .. e.Mult - 1 do
-                    out.[starts.[b] + mu] <- silu feat.[starts.[b] + mu]
+                    out[starts[b] + mu] <- silu (feat[starts[b] + mu])
             else
                 for mu in 0 .. e.Mult - 1 do
-                    let s = starts.[b] + mu * d
+                    let s = starts[b] + mu * d
                     let mutable normSq = 0.0
                     for c in 0 .. d - 1 do
-                        normSq <- normSq + feat.[s + c] * feat.[s + c]
+                        normSq <- normSq + feat[s + c] * feat[s + c]
                     let nrm = sqrt normSq
                     let scale = silu nrm / (nrm + 1e-8)
                     for c in 0 .. d - 1 do
-                        out.[s + c] <- feat.[s + c] * scale
+                        out[s + c] <- feat[s + c] * scale
         out

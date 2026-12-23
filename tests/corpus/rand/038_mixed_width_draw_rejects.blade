@@ -1,0 +1,8 @@
+// TEST: rand: a Float64 context over a Float32 parameter is refused (rejects)
+// The draw would have to convert one of them, and nothing converts
+// implicitly (formalism 2.4): BL3020.
+// ERROR: BL3020
+// ERROR-CONTAINS: its context takes Float64 draws and a parameter is a Float32
+import rand as r
+let rate: Float32 = 2.0
+let e: Array<Float64 like Idx<3>> = r.exponential_at(7, 2, 0, rate, 3)

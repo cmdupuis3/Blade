@@ -17,7 +17,7 @@ module IrrepsIdx =
     let blockStarts (spec: SpecEntry[]) : int[] =
         let starts = Array.zeroCreate (spec.Length + 1)
         for b in 0 .. spec.Length - 1 do
-            starts.[b + 1] <- starts.[b] + Irreps.blockDim spec.[b]
+            starts[b + 1] <- starts[b] + Irreps.blockDim (spec[b])
         starts
 
     /// Cardinality of the index type.
@@ -27,13 +27,13 @@ module IrrepsIdx =
     let offsetOf (spec: SpecEntry[]) (b: int, mu: int, m: int) : int =
         if b < 0 || b >= spec.Length then
             invalidArg "b" $"block {b} out of range [0, {spec.Length})"
-        let e = spec.[b]
+        let e = spec[b]
         let d = Irreps.dim e.Ir
         if mu < 0 || mu >= e.Mult then
             invalidArg "mu" $"multiplicity {mu} out of range [0, {e.Mult})"
         if m < 0 || m >= d then
             invalidArg "m" $"m-component {m} out of range [0, {d})"
-        (blockStarts spec).[b] + mu * d + m
+        (blockStarts spec)[b] + mu * d + m
 
     /// Storage bijection, backward: offset -> (block, mult, m).
     let ofOffset (spec: SpecEntry[]) (off: int) : int * int * int =
@@ -41,16 +41,16 @@ module IrrepsIdx =
             invalidArg "off" $"offset {off} out of range [0, {extent spec})"
         let starts = blockStarts spec
         let mutable b = 0
-        while off >= starts.[b + 1] do
+        while off >= starts[b + 1] do
             b <- b + 1
-        let rel = off - starts.[b]
-        let d = Irreps.dim spec.[b].Ir
+        let rel = off - starts[b]
+        let d = Irreps.dim (spec[b].Ir)
         (b, rel / d, rel % d)
 
     /// Enumeration in offset (= lexicographic) order.
     let enumerate (spec: SpecEntry[]) : (int * int * int)[] =
         [| for b in 0 .. spec.Length - 1 do
-             let e = spec.[b]
+             let e = spec[b]
              let d = Irreps.dim e.Ir
              for mu in 0 .. e.Mult - 1 do
                for m in 0 .. d - 1 do

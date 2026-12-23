@@ -1,0 +1,18 @@
+// TEST: private-memo 036 compact slot, Antisym signed read
+// Decision-6 round, wave 3, group (iii) (lane c), lead ruling L25: the C++ lane's private memo holds a COMPACT pool
+// (SymIdx / AntisymIdx / HermitianIdx, the storage `allocate` gives the map's own index types), and a `__bfr` read of a
+// TOTAL map evaluates the kernel at that cell without building the map. Same values with BLADE_PRIVATE_MEMO=0.
+// `ga` (AntisymIdx<2, J> from an `anticomm` kernel) may fail (`70 / c`); its slot holds the strict compact pool,
+// and the reads through it carry the stored sign: (4, 1) and (1, 4) are opposite, the diagonal is zero.
+// Lanes: C++ and the interpreter give these values.
+type J = Idx<6>
+let v = method_for(range<J>) <@> lambda(i) -> i + 1 |> compute
+let c: Int64 = 7
+let ga = method_for(v, v) <@> lambda(a: Int64, b: Int64) where anticomm(a, b) -> (a - b) * (70 / c)
+function f(i: Nat<J>, j: Nat<J>) -> Int64 = ga(i, j)
+let p = f(4, 1)
+let q = f(1, 4)
+let r = f(2, 2)
+// EXPECT: p = 30
+// EXPECT: q = -30
+// EXPECT: r = 0

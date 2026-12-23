@@ -1,0 +1,11 @@
+// TEST: private-memo 004 declined (condition 2): a map local to a top-level block
+// Decision-6 round, L13 / L14: the block-local function `f` reads the block's map `d` privately, but v1
+// memoizes MODULE maps only: `private-memo v1` declines, `d` is not a top-level deferred map.
+type I = Idx<5>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]
+let s7 = {
+    let d = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+    function f(q: Float64) -> Float64 = q + d(1)
+    f(1.0) + f(2.0)
+}
+// EXPECT: s7 = 5.0

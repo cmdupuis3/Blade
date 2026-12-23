@@ -60,8 +60,8 @@ module Lie =
     let frob (a: Mat) (b: Mat) : float =
         let mutable acc = 0.0
         for i in 0 .. a.Length - 1 do
-            for j in 0 .. a.[i].Length - 1 do
-                acc <- acc + a.[i].[j] * b.[i].[j]
+            for j in 0 .. a[i].Length - 1 do
+                acc <- acc + a[i][j] * b[i][j]
         acc
 
     let maxAbsM (a: Mat) : float = a |> Array.fold (fun acc r -> max acc (maxAbs r)) 0.0
@@ -70,13 +70,13 @@ module Lie =
     let unvec (rows: int) (cols: int) (v: float[]) : Mat =
         Array.init rows (fun i -> Array.sub v (i * cols) cols)
     let symmetrize (a: Mat) : Mat =
-        Array.init a.Length (fun i -> Array.init a.Length (fun j -> 0.5 * (a.[i].[j] + a.[j].[i])))
+        Array.init a.Length (fun i -> Array.init a.Length (fun j -> 0.5 * (a[i][j] + a[j][i])))
 
     let kron (a: Mat) (b: Mat) : Mat =
         let br = b.Length
-        let bc = b.[0].Length
+        let bc = b[0].Length
         Array.init (a.Length * br) (fun i ->
-            Array.init (a.[0].Length * bc) (fun j -> a.[i / br].[j / bc] * b.[i % br].[j % bc]))
+            Array.init (a[0].Length * bc) (fun j -> a[i / br][j / bc] * b[i % br][j % bc]))
 
     let blockDiag (ms: Mat list) : Mat =
         let n = ms |> List.sumBy (fun m -> m.Length)
@@ -85,7 +85,7 @@ module Lie =
         for m in ms do
             for i in 0 .. m.Length - 1 do
                 for j in 0 .. m.Length - 1 do
-                    out.[o + i].[o + j] <- m.[i].[j]
+                    out[o + i][o + j] <- m[i][j]
             o <- o + m.Length
         out
 
@@ -95,13 +95,13 @@ module Lie =
 
     /// Sum_k w_k M_k, accumulated k-ascending from +0.0.
     let combo (ws: float[]) (ms: Mat[]) : Mat =
-        let r = ms.[0].Length
-        let c = ms.[0].[0].Length
+        let r = ms[0].Length
+        let c = (ms[0][0]).Length
         let out = zeros r c
         for k in 0 .. ms.Length - 1 do
             for i in 0 .. r - 1 do
                 for j in 0 .. c - 1 do
-                    out.[i].[j] <- out.[i].[j] + ws.[k] * ms.[k].[i].[j]
+                    out[i][j] <- out[i][j] + ws[k] * (ms[k][i])[j]
         out
 
     // ---------------------------------------------------------------------
@@ -132,9 +132,9 @@ module Lie =
     /// singular vectors as COLUMNS); A = U diag(S) V^T.
     let svdJ (a: Mat) : Mat * float[] * Mat =
         let m = a.Length
-        let n = a.[0].Length
+        let n = a[0].Length
         if m < n then failwith $"Lie.svdJ: m < n ({m}x{n}); use svdPad"
-        let w = Array.init m (fun i -> Array.copy a.[i])
+        let w = Array.init m (fun i -> Array.copy (a[i]))
         let vv = eye n
         let mutable sweeps = 0
         let mutable rotated = true
@@ -147,8 +147,8 @@ module Lie =
                     let mutable bb = 0.0
                     let mutable cc = 0.0
                     for i in 0 .. m - 1 do
-                        let wp = w.[i].[p]
-                        let wq = w.[i].[q]
+                        let wp = w[i][p]
+                        let wq = w[i][q]
                         aa <- aa + wp * wp
                         bb <- bb + wq * wq
                         cc <- cc + wp * wq
@@ -160,61 +160,61 @@ module Lie =
                         let cs = 1.0 / sqrt (1.0 + tt * tt)
                         let sn = cs * tt
                         for i in 0 .. m - 1 do
-                            let tp = w.[i].[p]
-                            let tq = w.[i].[q]
-                            w.[i].[p] <- cs * tp - sn * tq
-                            w.[i].[q] <- sn * tp + cs * tq
+                            let tp = w[i][p]
+                            let tq = w[i][q]
+                            w[i][p] <- cs * tp - sn * tq
+                            w[i][q] <- sn * tp + cs * tq
                         for i in 0 .. n - 1 do
-                            let tp = vv.[i].[p]
-                            let tq = vv.[i].[q]
-                            vv.[i].[p] <- cs * tp - sn * tq
-                            vv.[i].[q] <- sn * tp + cs * tq
+                            let tp = vv[i][p]
+                            let tq = vv[i][q]
+                            vv[i][p] <- cs * tp - sn * tq
+                            vv[i][q] <- sn * tp + cs * tq
         noteSweeps $"svd {m}x{n}" rotated sweeps
         // singular values = column norms
         let s = Array.init n (fun j ->
             let mutable acc = 0.0
-            for i in 0 .. m - 1 do acc <- acc + w.[i].[j] * w.[i].[j]
+            for i in 0 .. m - 1 do acc <- acc + w[i][j] * w[i][j]
             sqrt acc)
         // selection sort descending (ties keep original order)
         for kk in 0 .. n - 1 do
             let mutable best = kk
             for j in kk + 1 .. n - 1 do
-                if s.[j] > s.[best] then best <- j
-            let ts = s.[kk]
-            s.[kk] <- s.[best]
-            s.[best] <- ts
+                if s[j] > s[best] then best <- j
+            let ts = s[kk]
+            s[kk] <- s[best]
+            s[best] <- ts
             for i in 0 .. m - 1 do
-                let tw = w.[i].[kk]
-                w.[i].[kk] <- w.[i].[best]
-                w.[i].[best] <- tw
+                let tw = w[i][kk]
+                w[i][kk] <- w[i][best]
+                w[i][best] <- tw
             for i in 0 .. n - 1 do
-                let tv = vv.[i].[kk]
-                vv.[i].[kk] <- vv.[i].[best]
-                vv.[i].[best] <- tv
+                let tv = vv[i][kk]
+                vv[i][kk] <- vv[i][best]
+                vv[i][best] <- tv
         // U = normalized columns (zero sigma -> zero column)
         let u = zeros m n
         for j in 0 .. n - 1 do
-            let inv = if s.[j] > 1.0e-300 then 1.0 / s.[j] else 0.0
-            for i in 0 .. m - 1 do u.[i].[j] <- w.[i].[j] * inv
+            let inv = if s[j] > 1.0e-300 then 1.0 / s[j] else 0.0
+            for i in 0 .. m - 1 do u[i][j] <- w[i][j] * inv
         // sign fix: first row attaining max |entry| per U column made positive
         for j in 0 .. n - 1 do
             let mutable bigv = 0.0
             let mutable best = 0
             for i in 0 .. m - 1 do
-                let mag = abs u.[i].[j]
+                let mag = abs (u[i][j])
                 if mag > bigv then
                     best <- i
                     bigv <- mag
-            let flip = if u.[best].[j] < 0.0 then -1.0 else 1.0
-            for i in 0 .. m - 1 do u.[i].[j] <- u.[i].[j] * flip
-            for i in 0 .. n - 1 do vv.[i].[j] <- vv.[i].[j] * flip
+            let flip = if u[best][j] < 0.0 then -1.0 else 1.0
+            for i in 0 .. m - 1 do u[i][j] <- u[i][j] * flip
+            for i in 0 .. n - 1 do vv[i][j] <- vv[i][j] * flip
         (u, s, vv)
 
     /// Symmetric eigendecomposition: (Q with eigenvector COLUMNS, LAM
     /// descending); S = Q diag(LAM) Q^T. Symmetry is assumed, not checked.
     let eighJ (s0: Mat) : Mat * float[] =
         let n = s0.Length
-        let aw = Array.init n (fun i -> Array.copy s0.[i])
+        let aw = Array.init n (fun i -> Array.copy (s0[i]))
         let q = eye n
         let mutable sweeps = 0
         let mutable rotated = true
@@ -223,9 +223,9 @@ module Lie =
             sweeps <- sweeps + 1
             for p in 0 .. n - 2 do
                 for r in p + 1 .. n - 1 do
-                    let apq = aw.[p].[r]
-                    let app = aw.[p].[p]
-                    let aqq = aw.[r].[r]
+                    let apq = aw[p][r]
+                    let app = aw[p][p]
+                    let aqq = aw[r][r]
                     let conv = abs apq <= 1.0e-15 * (sqrt (abs app) * sqrt (abs aqq) + 1.0e-150)
                     if not conv then
                         rotated <- true
@@ -234,43 +234,43 @@ module Lie =
                         let cs = 1.0 / sqrt (1.0 + tt * tt)
                         let sn = cs * tt
                         for i in 0 .. n - 1 do
-                            let tp = aw.[i].[p]
-                            let tq = aw.[i].[r]
-                            aw.[i].[p] <- cs * tp - sn * tq
-                            aw.[i].[r] <- sn * tp + cs * tq
+                            let tp = aw[i][p]
+                            let tq = aw[i][r]
+                            aw[i][p] <- cs * tp - sn * tq
+                            aw[i][r] <- sn * tp + cs * tq
                         for i in 0 .. n - 1 do
-                            let tp = aw.[p].[i]
-                            let tq = aw.[r].[i]
-                            aw.[p].[i] <- cs * tp - sn * tq
-                            aw.[r].[i] <- sn * tp + cs * tq
+                            let tp = aw[p][i]
+                            let tq = aw[r][i]
+                            aw[p][i] <- cs * tp - sn * tq
+                            aw[r][i] <- sn * tp + cs * tq
                         for i in 0 .. n - 1 do
-                            let tp = q.[i].[p]
-                            let tq = q.[i].[r]
-                            q.[i].[p] <- cs * tp - sn * tq
-                            q.[i].[r] <- sn * tp + cs * tq
+                            let tp = q[i][p]
+                            let tq = q[i][r]
+                            q[i][p] <- cs * tp - sn * tq
+                            q[i][r] <- sn * tp + cs * tq
         noteSweeps $"eigh {n}x{n}" rotated sweeps
-        let lam = Array.init n (fun j -> aw.[j].[j])
+        let lam = Array.init n (fun j -> aw[j][j])
         for kk in 0 .. n - 1 do
             let mutable best = kk
             for j in kk + 1 .. n - 1 do
-                if lam.[j] > lam.[best] then best <- j
-            let tl = lam.[kk]
-            lam.[kk] <- lam.[best]
-            lam.[best] <- tl
+                if lam[j] > lam[best] then best <- j
+            let tl = lam[kk]
+            lam[kk] <- lam[best]
+            lam[best] <- tl
             for i in 0 .. n - 1 do
-                let tq = q.[i].[kk]
-                q.[i].[kk] <- q.[i].[best]
-                q.[i].[best] <- tq
+                let tq = q[i][kk]
+                q[i][kk] <- q[i][best]
+                q[i][best] <- tq
         for j in 0 .. n - 1 do
             let mutable bigv = 0.0
             let mutable best = 0
             for i in 0 .. n - 1 do
-                let mag = abs q.[i].[j]
+                let mag = abs (q[i][j])
                 if mag > bigv then
                     best <- i
                     bigv <- mag
-            let flip = if q.[best].[j] < 0.0 then -1.0 else 1.0
-            for i in 0 .. n - 1 do q.[i].[j] <- q.[i].[j] * flip
+            let flip = if q[best][j] < 0.0 then -1.0 else 1.0
+            for i in 0 .. n - 1 do q[i][j] <- q[i][j] * flip
         (q, lam)
 
     /// Singular values and right singular vectors of ANY shape: a wide
@@ -279,7 +279,7 @@ module Lie =
     /// zero sigmas explicitly). S has length n = the unknown dimension.
     let svdPad (a: Mat) : float[] * Mat =
         let m = a.Length
-        let n = a.[0].Length
+        let n = a[0].Length
         let ap = if m >= n then a else Array.append a (Array.init (n - m) (fun _ -> Array.zeroCreate n))
         let _, s, v = svdJ ap
         (s, v)
@@ -288,9 +288,9 @@ module Lie =
     /// null_space's rcond rule), plus the full sigma list.
     let nullSpace (rtol: float) (a: Mat) : float[][] * float[] =
         let s, v = svdPad a
-        let smax = if s.Length = 0 then 0.0 else s.[0]
-        let idx = [| for j in 0 .. s.Length - 1 do if s.[j] <= rtol * smax then yield j |]
-        (idx |> Array.map (fun j -> Array.init v.Length (fun i -> v.[i].[j]))), s
+        let smax = if s.Length = 0 then 0.0 else s[0]
+        let idx = [| for j in 0 .. s.Length - 1 do if s[j] <= rtol * smax then yield j |]
+        (idx |> Array.map (fun j -> Array.init v.Length (fun i -> v[i][j]))), s
 
     /// The rank-decision tolerance of the small-algebra analysis.
     let rankTol = 1e-9
@@ -307,14 +307,14 @@ module Lie =
         Array.init n (fun i -> Array.init n (fun j ->
             let mutable acc = 0.0
             for k in 0 .. n - 1 do
-                acc <- acc + q.[i].[k] * f lam.[k] * q.[j].[k]
+                acc <- acc + q[i][k] * f (lam[k]) * q[j][k]
             acc))
 
     // ---------------------------------------------------------------------
     // so(3) generator tables
     // ---------------------------------------------------------------------
 
-    let axisName (a: int) = [| "x"; "y"; "z" |].[a]
+    let axisName (a: int) = [| "x"; "y"; "z" |][a]
 
     /// dpi_l(L_a) in the certifier's real basis (index c = m + l): the
     /// closed forms of MLLieDischarge.blockGenerator, in floats.
@@ -326,28 +326,28 @@ module Lie =
         match axis with
         | 2 ->
             for k in 1 .. l do
-                m.[l + k].[l - k] <- float (-k)
-                m.[l - k].[l + k] <- float k
+                m[l + k][l - k] <- float (-k)
+                m[l - k][l + k] <- float k
         | 1 ->
             if l >= 1 then
-                m.[l].[l + 1] <- -0.5 * sqrt (2.0 * a 0)
-                m.[l + 1].[l] <- 0.5 * sqrt (2.0 * b 1)
+                m[l][l + 1] <- -0.5 * sqrt (2.0 * a 0)
+                m[l + 1][l] <- 0.5 * sqrt (2.0 * b 1)
             for k in 2 .. l do
-                m.[l + k].[l + k - 1] <- 0.5 * sqrt (b k)
-                m.[l - k].[l - k + 1] <- 0.5 * sqrt (b k)
+                m[l + k][l + k - 1] <- 0.5 * sqrt (b k)
+                m[l - k][l - k + 1] <- 0.5 * sqrt (b k)
             for k in 1 .. l - 1 do
-                m.[l + k].[l + k + 1] <- -0.5 * sqrt (a k)
-                m.[l - k].[l - k - 1] <- -0.5 * sqrt (a k)
+                m[l + k][l + k + 1] <- -0.5 * sqrt (a k)
+                m[l - k][l - k - 1] <- -0.5 * sqrt (a k)
         | 0 ->
             if l >= 1 then
-                m.[l].[l - 1] <- 0.5 * sqrt (2.0 * a 0)
-                m.[l - 1].[l] <- -0.5 * sqrt (2.0 * b 1)
+                m[l][l - 1] <- 0.5 * sqrt (2.0 * a 0)
+                m[l - 1][l] <- -0.5 * sqrt (2.0 * b 1)
             for k in 2 .. l do
-                m.[l + k].[l - k + 1] <- 0.5 * sqrt (b k)
-                m.[l - k].[l + k - 1] <- -0.5 * sqrt (b k)
+                m[l + k][l - k + 1] <- 0.5 * sqrt (b k)
+                m[l - k][l + k - 1] <- -0.5 * sqrt (b k)
             for k in 1 .. l - 1 do
-                m.[l + k].[l - k - 1] <- 0.5 * sqrt (a k)
-                m.[l - k].[l + k + 1] <- -0.5 * sqrt (a k)
+                m[l + k][l - k - 1] <- 0.5 * sqrt (a k)
+                m[l - k][l + k + 1] <- -0.5 * sqrt (a k)
         | _ -> failwith "Lie.table: axis must be 0 (x), 1 (y) or 2 (z)"
         m
 
@@ -380,7 +380,7 @@ module Lie =
                 let dm = Rotations.wignerD l (rotAbout axis th)
                 for i in 0 .. d - 1 do
                     for j in 0 .. d - 1 do
-                        acc.[i].[j] <- acc.[i].[j] + w * dm.[i].[j]
+                        acc[i][j] <- acc[i][j] + w * dm[i][j]
         acc
 
     let leviCivita (i: int) (j: int) (k: int) : float =
@@ -408,15 +408,15 @@ module Lie =
     let structureConstants (basis: Mat[]) : float[][][] =
         let r = basis.Length
         Array.init r (fun i -> Array.init r (fun j ->
-            let b = bracket basis.[i] basis.[j]
-            Array.init r (fun k -> frob basis.[k] b / frob basis.[k] basis.[k])))
+            let b = bracket (basis[i]) (basis[j])
+            Array.init r (fun k -> frob (basis[k]) b / frob (basis[k]) (basis[k]))))
 
     /// c(i, j, k) = <E_k, [E_i, E_j]> for a Frobenius-ORTHONORMAL basis.
     let structureConstantsOn (basis: Mat[]) : float[][][] =
         let r = basis.Length
         Array.init r (fun i -> Array.init r (fun j ->
-            let b = bracket basis.[i] basis.[j]
-            Array.init r (fun k -> frob basis.[k] b)))
+            let b = bracket (basis[i]) (basis[j])
+            Array.init r (fun k -> frob (basis[k]) b)))
 
     /// max_ij |[E_i, E_j] - Sum_k c_ij^k E_k|_F.
     let closureResidual (basis: Mat[]) (c: float[][][]) : float =
@@ -424,7 +424,7 @@ module Lie =
         let mutable worst = 0.0
         for i in 0 .. r - 1 do
             for j in 0 .. r - 1 do
-                let dlt = msub (bracket basis.[i] basis.[j]) (combo c.[i].[j] basis)
+                let dlt = msub (bracket (basis[i]) (basis[j])) (combo (c[i][j]) basis)
                 worst <- max worst (sqrt (frob dlt dlt))
         worst
 
@@ -435,7 +435,7 @@ module Lie =
             let mutable acc = 0.0
             for k in 0 .. r - 1 do
                 for l in 0 .. r - 1 do
-                    acc <- acc + c.[i].[k].[l] * c.[j].[l].[k]
+                    acc <- acc + (c[i][k])[l] * (c[j][l])[k]
             acc))
 
     /// Sum_a B_a^2.
@@ -445,11 +445,11 @@ module Lie =
     /// The Frobenius-orthonormal basis of span(gens): the left singular
     /// vectors of the stacked vec(gens) with sigma above the rank tolerance.
     let orthonormalBasis (gens: Mat[]) : Mat[] * float[] =
-        let d = gens.[0].Length
+        let d = gens[0].Length
         let vcols = transpose (gens |> Array.map vecRM)
         let u, s, _ = svdJ vcols
         let r = numRank s
-        (Array.init r (fun i -> unvec d d (Array.init (d * d) (fun p -> u.[p].[i])))), s
+        (Array.init r (fun i -> unvec d d (Array.init (d * d) (fun p -> u[p][i])))), s
 
     type AlgebraReport =
         { Dim: int
@@ -484,11 +484,11 @@ module Lie =
         let derived =
             if pairs.Length = 0 then 0
             else
-                let dv = transpose (pairs |> Array.map (fun (i, j) -> vecRM (bracket basis.[i] basis.[j])))
+                let dv = transpose (pairs |> Array.map (fun (i, j) -> vecRM (bracket (basis[i]) (basis[j]))))
                 if maxAbsM dv <= 1e-12 then 0 else numRank (fst (svdPad dv))
         let center =
             // rows (i, k), columns a: Sum_a x_a c(a, i, k) = 0
-            let z = Array.init (r * r) (fun p -> Array.init r (fun a -> c.[a].[p / r].[p % r]))
+            let z = Array.init (r * r) (fun p -> Array.init r (fun a -> (c[a][p / r])[p % r]))
             r - numRank (fst (svdPad z))
         let radical =
             if derived = 0 then r
@@ -497,7 +497,7 @@ module Lie =
                     pairs |> Array.map (fun (i, j) ->
                         Array.init r (fun x ->
                             let mutable acc = 0.0
-                            for y in 0 .. r - 1 do acc <- acc + kap.[x].[y] * c.[i].[j].[y]
+                            for y in 0 .. r - 1 do acc <- acc + kap[x][y] * (c[i][j])[y]
                             acc))
                 r - numRank (fst (svdPad rows))
         let rng = Random(seed)
@@ -505,7 +505,7 @@ module Lie =
         let adx =
             Array.init r (fun k -> Array.init r (fun i ->
                 let mutable acc = 0.0
-                for a in 0 .. r - 1 do acc <- acc + xs.[a] * c.[a].[i].[k]
+                for a in 0 .. r - 1 do acc <- acc + xs[a] * (c[a][i])[k]
                 acc))
         let mutable pw = eye r
         for _ in 1 .. r do pw <- matMul pw adx
@@ -515,7 +515,7 @@ module Lie =
 
     /// dim End_g(V) = dim ker of the stacked (I (x) G^T - G (x) I).
     let commutantDim (gens: Mat[]) : int =
-        let d = gens.[0].Length
+        let d = gens[0].Length
         let i = eye d
         let a = gens |> Array.collect (fun g -> msub (kron i (transpose g)) (kron g i))
         let nulls, _ = nullSpace 1e-9 a
@@ -545,7 +545,7 @@ module Lie =
     /// Embed n x n top-left in (n+1) x (n+1).
     let padOne (a: Mat) : Mat =
         let n = a.Length
-        Array.init (n + 1) (fun i -> Array.init (n + 1) (fun j -> if i < n && j < n then a.[i].[j] else 0.0))
+        Array.init (n + 1) (fun i -> Array.init (n + 1) (fun j -> if i < n && j < n then a[i][j] else 0.0))
     /// se(3) homogeneous 4x4: rotations E21-E12, E02-E20, E10-E01 (padded), then translations E_i3.
     let se3 : Mat[] =
         Array.append
@@ -560,9 +560,9 @@ module Lie =
             let ii = i % 2
             let jj = j % 2
             match i / 2, j / 2 with
-            | 0, 0 | 1, 1 -> a.[ii].[jj]
-            | 0, 1 -> 0.0 - b.[ii].[jj]
-            | _ -> b.[ii].[jj]))
+            | 0, 0 | 1, 1 -> a[ii][jj]
+            | 0, 1 -> 0.0 - b[ii][jj]
+            | _ -> b[ii][jj]))
     /// u(2) = skew-Hermitian 2x2, realified: i I, i sigma_z, i sigma_x, i sigma_y.
     let u2 : Mat[] =
         let z2 = zeros 2 2
@@ -594,7 +594,7 @@ module Lie =
     /// Frobenius norms.
     let tupleScale (t: int[]) : float =
         let counts = t |> Array.countBy id |> Array.map snd
-        sqrt (factorial.[t.Length] / (counts |> Array.fold (fun acc n -> acc * factorial.[n]) 1.0))
+        sqrt (factorial[t.Length] / (counts |> Array.fold (fun acc n -> acc * factorial[n]) 1.0))
 
     let flatIndex (d: int) (t: int[]) : int = t |> Array.fold (fun acc i -> acc * d + i) 0
 
@@ -606,15 +606,15 @@ module Lie =
             let digits = Array.zeroCreate k
             let mutable rem = idx
             for p in k - 1 .. -1 .. 0 do
-                digits.[p] <- rem % d
+                digits[p] <- rem % d
                 rem <- rem / d
             let mutable acc = 0.0
             for s in 0 .. k - 1 do
-                let is = digits.[s]
+                let is = digits[s]
                 let stride = pown d (k - 1 - s)
                 let baseIdx = idx - is * stride
                 for j in 0 .. d - 1 do
-                    acc <- acc + a.[is].[j] * t.[baseIdx + j * stride]
+                    acc <- acc + a[is][j] * t[baseIdx + j * stride]
             acc)
 
     /// E[z^(x)4] for z uniform on S^2: (d_ij d_kl + d_ik d_jl + d_il d_jk) / 15.
@@ -646,12 +646,12 @@ module Lie =
     let momentOperator (k: int) (d: int) (mom: float[]) (basis: Mat[]) (mode: RowMode) : Mat =
         let cols = basis |> Array.map (fun b -> rhoK k d b mom)
         match mode with
-        | Dense -> Array.init (pown d k) (fun r -> cols |> Array.map (fun c -> c.[r]))
+        | Dense -> Array.init (pown d k) (fun r -> cols |> Array.map (fun c -> c[r]))
         | Scaled | Unscaled ->
             canonTuples k d |> Array.map (fun t ->
                 let w = if mode = Scaled then tupleScale t else 1.0
                 let r = flatIndex d t
-                cols |> Array.map (fun c -> w * c.[r]))
+                cols |> Array.map (fun c -> w * c[r]))
 
     // ---------------------------------------------------------------------
     // Canonicalization to the certifier's so(3) tables (RIGOR.md B4 (viii))
@@ -715,15 +715,15 @@ module Lie =
           Resid: float }
 
     let bracketResidual (j: Mat[]) : float =
-        [ maxDiffM (bracket j.[0] j.[1]) j.[2]
-          maxDiffM (bracket j.[1] j.[2]) j.[0]
-          maxDiffM (bracket j.[2] j.[0]) j.[1] ] |> List.max
+        [ maxDiffM (bracket (j[0]) (j[1])) (j[2])
+          maxDiffM (bracket (j[1]) (j[2])) (j[0])
+          maxDiffM (bracket (j[2]) (j[0])) (j[1]) ] |> List.max
 
     /// check_b4's pipeline on J~_a = S J_a S^-1 for the block-diagonal
     /// 0 + 1 + 1 + 2 representation (d = 12).
     let canonicalize () : CanonReport =
         let target = Array.init 3 (fun a -> blockDiag (lighthouseSpec |> List.map (table a)))
-        let d = target.[0].Length
+        let d = target[0].Length
         let s = disguise d
         let sinv = solve s (eye d)
         let _, sSv, _ = svdJ s
@@ -743,14 +743,14 @@ module Lie =
         let mutable omega = zeros (d * d) (d * d)
         for i in 0 .. 2 do
             for j in 0 .. 2 do
-                omega <- madd omega (mscale (-2.0 * kinv.[i].[j]) (matMul rw.[i] rw.[j]))
+                omega <- madd omega (mscale (-2.0 * kinv[i][j]) (matMul (rw[i]) (rw[j])))
         let nr, omegaSv = nullSpace 1e-9 omega
         let nl, _ = nullSpace 1e-9 (transpose omega)
         let nrM = transpose nr
         let g = matMul nl nrM
         let rhs = matMul nl (vecRM idm |> Array.map (fun x -> [| x |]))
         let coef = solve g rhs
-        let mvec = matMul nrM coef |> Array.map (fun r -> r.[0])
+        let mvec = matMul nrM coef |> Array.map (fun r -> r[0])
         let m = symmetrize (unvec d d mvec)
         let _, mEig = eighJ m
         let mInv = jt |> Array.map (fun j -> maxAbsM (madd (matMul (transpose j) m) (matMul m j))) |> Array.max
@@ -763,8 +763,8 @@ module Lie =
         // (iii) (-kappa/2)-orthonormal basis of R E_i R^-1, orientation c_12^3 > 0
         let et = e |> Array.map (fun x -> matMul (matMul r x) rinv)
         let kq, klam = eighJ (mscale -0.5 kap)
-        let jf0 = Array.init 3 (fun i -> combo (Array.init 3 (fun j -> kq.[j].[i] / sqrt klam.[i])) et)
-        let c123 = frob jf0.[2] (bracket jf0.[0] jf0.[1]) / frob jf0.[2] jf0.[2]
+        let jf0 = Array.init 3 (fun i -> combo (Array.init 3 (fun j -> kq[j][i] / sqrt (klam[i]))) et)
+        let c123 = frob (jf0[2]) (bracket (jf0[0]) (jf0[1])) / frob (jf0[2]) (jf0[2])
         let jf = if c123 < 0.0 then jf0 |> Array.map (mscale -1.0) else jf0
         let jAnti = jf |> Array.map (fun x -> maxAbsM (madd x (transpose x))) |> Array.max
         let jBr = bracketResidual jf
@@ -777,14 +777,14 @@ module Lie =
             lighthouseSpec |> List.distinct |> List.sort |> List.map (fun l ->
                 let n = 2 * l + 1
                 let amat =
-                    Array.init 3 (fun a -> msub (kron (eye n) (transpose jf.[a])) (kron (table a l) idm))
+                    Array.init 3 (fun a -> msub (kron (eye n) (transpose (jf[a]))) (kron (table a l) idm))
                     |> Array.concat
                 let nulls, _ = nullSpace 1e-8 amat
                 let ts = nulls |> Array.map (unvec n d)
                 let k = ts.Length
-                let gram = Array.init k (fun a -> Array.init k (fun b -> frob ts.[a] ts.[b]))
+                let gram = Array.init k (fun a -> Array.init k (fun b -> frob (ts[a]) (ts[b])))
                 let w = symFun (fun x -> 1.0 / sqrt x) gram
-                let tsN = Array.init k (fun i -> mscale (sqrt (float n)) (combo w.[i] ts))
+                let tsN = Array.init k (fun i -> mscale (sqrt (float n)) (combo (w[i]) ts))
                 let tt =
                     tsN |> Array.map (fun t -> maxDiffM (matMul t (transpose t)) (eye n)) |> Array.fold max 0.0
                 { Deg = l; Mult = k; TTResid = tt; Ts = tsN })
@@ -820,11 +820,11 @@ module Lie =
         let rows =
             pts |> Array.map (fun x ->
                 let g = grad x
-                [| for i in 0 .. 2 do for j in 0 .. 2 -> g.[i] * x.[j] |])
+                [| for i in 0 .. 2 do for j in 0 .. 2 -> g[i] * x[j] |])
         let nulls, sv = nullSpace rankTol rows
         let proj =
             Array.init 9 (fun p -> Array.init 9 (fun q ->
-                nulls |> Array.sumBy (fun v -> v.[p] * v.[q])))
+                nulls |> Array.sumBy (fun v -> v[p] * v[q])))
         let gens = nulls |> Array.map (unvec 3 3)
         let rep = if gens.Length = 0 then None else Some (analyze seed gens)
         { Rows = rows; Sv = sv; Null = gens; Proj = proj; Report = rep }
@@ -834,7 +834,7 @@ module Lie =
     let so21Projector : Mat =
         let vs = so21 |> Array.map vecRM
         Array.init 9 (fun p -> Array.init 9 (fun q ->
-            vs |> Array.sumBy (fun v -> v.[p] * v.[q] / 2.0)))
+            vs |> Array.sumBy (fun v -> v[p] * v[q] / 2.0)))
 
     /// Eight fixed sample points in R^3 (generic: unisolvent for quadratics).
     let functionalPoints : Mat =

@@ -1,0 +1,26 @@
+// TEST: A key and its trailing subscript are evaluated once and in order
+type Pass = Idx<3>
+let static len = 7
+type Position = Idx<len>
+type Part = Idx<2>
+static struct Cells { p: Nat<Pass>, k: Nat<Position> } where k >= 2 * p
+let rec t: Array<Int64 like Cells, Part> =
+    match t with
+    | zero -> zero
+    | h :: (p, k) -> h :: [h((p - 1, k), 0) + 1, h((p, k - 1), 1) + 1]
+let column = method_for(range<Pass>) <@> lambda(p) -> t((p, (len - 1 : Position)), 1) |> compute
+let total = reduce(column, (+))
+let mut trace: Int64 = 0
+function mark(n: Int64) -> Int64 = { trace = trace * 10 + n; n }
+function key() = (mark(1), mark(2))
+let read = t(key(), (mark(0) : Part))
+let read_order = trace
+trace = 0
+t(key(), (mark(0) : Part)) = mark(3)
+let store_order = trace
+let stored = t((1, 2), 0)
+// EXPECT: total = 15
+// EXPECT: read = 2
+// EXPECT: read_order = 120
+// EXPECT: store_order = 3120
+// EXPECT: stored = 3

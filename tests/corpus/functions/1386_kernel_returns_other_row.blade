@@ -1,0 +1,35 @@
+// TEST: A Row Kernel Returning The Row Of Another Length
+// ============================================================================
+// G534, a kernel's own result. Both rows of `pick(v: T^1, w: T^1) -> T^1 = w`
+// and its result are one type variable, so the output was sized by the FIRST
+// row: rows of 5 were cut to 3, and rows of 2 copied from past their end. The
+// body says which row comes back.
+function pick(v: T^1, w: T^1) -> T^1 = w
+function total(row: T^1) -> T^0 = reduce(row, (+))
+function late(v: T^1, w: T^1) -> T^1 = { let k = total(v); pick(v, w) - k }
+let s2 = Float64([1.0, 2.0])
+let s3 = Float64([1.0, 2.0, 3.0])
+let s5 = Float64([1.0, 2.0, 3.0, 4.0, 5.0])
+let one = Float64([[1.0, 2.0, 3.0]])
+let long = (method_for(s2, s5) <@> lambda(x, y) -> x * y) |> compute
+let short = (method_for(s3, s2) <@> lambda(x, y) -> x * y) |> compute
+let a = method_for(one, long) <@> pick |> compute
+let b = method_for(one, short) <@> pick |> compute
+let c = method_for(long, one) <@> pick |> compute
+let d = method_for(one, short) <@> late |> compute
+let na = extents(a)
+// EXPECT: na = (1, 2, 5)
+let nb = extents(b)
+// EXPECT: nb = (1, 3, 2)
+let nc = extents(c)
+// EXPECT: nc = (2, 1, 3)
+let nd = extents(d)
+// EXPECT: nd = (1, 3, 2)
+let va = reduce(a, (+), axes = 3)
+// EXPECT: va = 45.0
+let vb = reduce(b, (+), axes = 3)
+// EXPECT: vb = 18.0
+let vc = reduce(c, (+), axes = 3)
+// EXPECT: vc = 12.0
+let vd = reduce(d, (+), axes = 3)
+// EXPECT: vd = -18.0

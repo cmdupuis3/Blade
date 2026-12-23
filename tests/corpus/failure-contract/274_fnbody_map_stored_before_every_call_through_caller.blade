@@ -1,0 +1,19 @@
+// TEST: Function Body Map Stored Before Every Call Through A Caller
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f, review finding F3, transitively.
+// `f` is called only from `g`, and `g` only from a top-level statement after
+// the store: `okmap` is stored at every call of `f`. Admitted: r = 4.
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<1>>
+let mut ok_backing: A = [4.0]
+let okmap = method_for(ok_backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+let w1: Array<Int64 like Idx<1>> = [1]
+function f(x: Float64) -> Int64 = if x > 0.0 then reduce(w1, lambda(p, q) -> p + q + okmap(0), 0) else 0
+function g(x: Float64) -> Int64 = f(x) + 1
+let first = okmap(0)
+let r = g(2.0)
+// EXPECT: ok_backing = [4.0]
+// EXPECT: okmap = [2]
+// EXPECT: w1 = [1]
+// EXPECT: first = 2
+// EXPECT: r = 4

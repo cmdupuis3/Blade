@@ -1,0 +1,54 @@
+// TEST: LLVM G78 owned replacement across recursive-array trips
+// EXPECT: restored = 312.0
+// EXPECT: carried = 342.0
+// EXPECT: repeated = 654.0
+// EXPECT: untouched = 60.0
+
+type C = Idx<3>
+type Step = Idx<5>
+function fresh(a: Array<Float64 like C>) -> Array<Float64 like C> = {
+    method_for(range<C>) <@> lambda(i) -> a(i) + 1.0 |> compute
+}
+function restore(a: Array<Float64 like C>) -> Float64 = {
+    let mut w = a
+    let rec xs: Array<Float64 like Step> =
+        match xs with
+        | zero -> zero
+        | zero :: s -> zero :: 0.0
+        | prefix :: n -> prefix :: {
+            w = fresh(w)
+            let cell = reduce(w, (+))
+            w = a
+            cell
+        }
+    reduce(xs, (+)) + reduce(w, (+))
+}
+function carry(a: Array<Float64 like C>) -> Float64 = {
+    let mut w = a
+    let rec xs: Array<Float64 like Step> =
+        match xs with
+        | zero -> zero
+        | zero :: s -> zero :: 0.0
+        | prefix :: n -> prefix :: {
+            w = fresh(w)
+            reduce(w, (+))
+        }
+    reduce(xs, (+)) + reduce(w, (+))
+}
+function no_steps(a: Array<Float64 like C>) -> Float64 = {
+    let mut w = a
+    let rec xs: Array<Float64 like Idx<1>> =
+        match xs with
+        | zero -> zero
+        | zero :: s -> zero :: 0.0
+        | prefix :: n -> prefix :: {
+            w = fresh(w)
+            reduce(w, (+))
+        }
+    reduce(xs, (+)) + reduce(w, (+))
+}
+let a: Array<Float64 like C> = [10.0, 20.0, 30.0]
+let restored = restore(a)
+let carried = carry(a)
+let repeated = restore(a) + carry(a)
+let untouched = no_steps(a)

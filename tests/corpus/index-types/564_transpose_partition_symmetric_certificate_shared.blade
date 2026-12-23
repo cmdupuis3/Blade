@@ -5,10 +5,14 @@
 // are one class and the call takes the [0,0] sharing instance g__share1 (one
 // array for the body's identity groups: the inner pair space of x and y is a
 // packed wreath). `GSS` is the same instance. S = v v^T over [1, 2, 3], packed.
+// `g` declares no `comm(x, y)`: it reads x(2, 1) * y(0, 1), which is not the
+// same number with two different symmetric arguments (the claim it used to
+// carry was false, changed no emitted line, and is refused, BL4013, now that
+// the claim evaluator samples SymIdx parameters: symmetry/186).
 type K = Idx<3>
 let v: Array<Float64 like K> = [1.0, 2.0, 3.0]
 let S = method_for(v, v) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
-function g(x: Array<Float64 like SymIdx<2, K>>, y: Array<Float64 like SymIdx<2, K>>) where comm(x, y) = {
+function g(x: Array<Float64 like SymIdx<2, K>>, y: Array<Float64 like SymIdx<2, K>>) = {
     let P = method_for(x, y) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
     P((2 : K), (1 : K), (0 : K), (1 : K))
 }

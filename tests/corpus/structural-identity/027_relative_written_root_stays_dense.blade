@@ -1,0 +1,11 @@
+// TEST: Relative Action Written Root Stays Dense
+// The relation speaks of one version of the root. `-v` is a snapshot taken
+// where the operand is evaluated, and v is written in the program, so the
+// two are not proved related: dense, before the write and after it.
+type I = Idx<3>
+let mut v: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let R1 = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+v(0) = 5.0
+let R2 = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+// EXPECT: R1 = [[-1.0, -2.0, -3.0], [-2.0, -4.0, -6.0], [-3.0, -6.0, -9.0]]
+// EXPECT: R2 = [[-25.0, -10.0, -15.0], [-10.0, -4.0, -6.0], [-15.0, -6.0, -9.0]]

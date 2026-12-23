@@ -1,0 +1,19 @@
+// TEST: A Block Nested As A Let Value Prints Its Map
+// Reviewer's probe c01 (decision-6 round, wave 2); RULING R1 (a): with a nested block's reads forced at its
+// own lets, a completing run computes and prints the same values and the same bindings (g prints).
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [3]
+let g = method_for(z) <@> lambda(v) -> 1 / (v - 2)
+function h1(k: Int64) -> Int64 = k + 1
+let r = {
+    let u: Int64 = 5
+    let a = {
+        let p = z((z(0) - 3 : Row))
+        let q = g(0)
+        p + q
+    }
+    a + u
+}
+
+// EXPECT: g = [1]
+// EXPECT: r = 9

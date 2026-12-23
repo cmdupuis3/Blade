@@ -1,0 +1,12 @@
+// TEST: a let mut callee is read before its argument rebinds it
+// Lead leftover 1 for lane w (L10): `g(swap())` calls the OLD g; reading a std::function lvalue in C++ took no
+// snapshot, so the call ran the new one (C++ gave r = 101).
+// Decision 6, RULING.md R1 (e): a serial write is ordered against every read of its storage; LEAD.md L10: reading a
+// name that can be rebound is an evaluation, read where it is written.
+let mut g = lambda(x: Int64) -> x + 1
+function swap() -> Int64 = {
+    g = lambda(x: Int64) -> x + 100
+    0
+}
+let r = 1 + g(swap())
+// EXPECT: r = 2

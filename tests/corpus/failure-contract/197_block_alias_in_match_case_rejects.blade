@@ -1,0 +1,19 @@
+// TEST: Block Alias In Match Case (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 block alias inside an arm (and
+// G60 (a)); RULING R3 and R1 (a).
+// The `match` twin of 196 (S2's e04): the alias sits in a case that is not
+// matched (the interpreter: r = 0, g not evaluated). Refused BL6002.
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 0]
+let g = method_for(x) <@> lambda(v) -> 10 / v
+let r = match x(0) with
+    | 1 -> 0
+    | _ -> {
+        let b = g
+        b(0) + b(1)
+    }
+// ERROR: BL6002 @ 10:1
+// ERROR-CONTAINS: a `match` value whose case forces the deferred computation `g`
+// REJECT-AT: lower

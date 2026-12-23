@@ -1,0 +1,13 @@
+// TEST: private-memo 018 a write to the map's input between two applications of a loop object (rejects)
+// Decision-6 round, lead ruling L19 (c): the twin of 017 -- `L`'s kernel reads `g2`, `r1` (which `g2` reads)
+// is written between two applications of `L`: the borrow judgment refuses it, BL4005.
+type I = Idx<3>
+let mut r1: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+let s = {
+    let L = object_for(lambda(x: Float64) -> x + g2(0))
+    let a = reduce(L <@> r1 |> compute, (+))
+    r1(0) = 9.0
+    a + reduce(L <@> r1 |> compute, (+))
+}
+// ERROR: BL4005

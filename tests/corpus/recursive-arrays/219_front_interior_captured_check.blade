@@ -1,0 +1,13 @@
+// TEST: Peeling history guards does not prove captured array subscripts (aborts)
+// ABORT: BL8006
+type R = Idx<41>
+type C = Idx<43>
+type Grid = <R, C>
+function bad(a: Array<Int64 like Idx<1>>) -> Int64 = {
+    let rec t: Array<Int64 like Grid> =
+        match t with
+        | zero -> zero
+        | h :: (i, j) -> h :: h(i - 1, j) + h(i, j - 1) + a(Int64(i))
+    t(39, 41)
+}
+let answer = bad([Int64(1)])

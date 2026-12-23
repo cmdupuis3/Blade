@@ -1,0 +1,19 @@
+// TEST: Nested Mixed Inlined Call Values
+// ----------------------------------------------------------------------------
+// Decision 6, survey S1 entries "LLVM lane decline" (probe q07) and S1-N1;
+// RULING.md R1 (a). The nested mixed call with a CAPTURING callee (`hcr`
+// captures `base`, so the LLVM lane inlines it) that ignores its bare
+// deferred argument `good3`: the call still forces `good3` under its own name,
+// so it prints in every lane, and the values agree.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [0]
+let base: Array<Int64 like Row> = [100]
+let good = method_for(a) <@> lambda(v) -> v + 1
+let good3 = method_for(a) <@> lambda(v) -> v + 3
+let hcr = lambda(k: Int64, p: Array<Int64 like Row>, q: Array<Int64 like Row>) -> k + base(0) + q(0)
+let r = 1 + hcr(a((a(0) : Row)), good3, good |> compute)
+// EXPECT: a = [0]
+// EXPECT: base = [100]
+// EXPECT: good3 = [3]
+// EXPECT: r = 102

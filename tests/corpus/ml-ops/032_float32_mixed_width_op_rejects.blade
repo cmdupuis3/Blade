@@ -1,0 +1,11 @@
+// TEST: An ML op whose operands have two float widths is refused (rejects)
+// An op works at the width of its operands (G484): Float32 weights beside
+// Float64 features is the mixing rule's refusal, BL3020, naming both
+// operands and the conversion.
+// ERROR: BL3020
+// ERROR-CONTAINS: 'w' has Float32 elements and 'x' has Float64 elements
+import ml as ml
+let static s2 = [(0, 0, 2)]
+let w: Array<Float32 like Idx<4>> = [2.0, 1.0, 0.0, 3.0]
+let x: Array<Float64 like Idx<2>> = [5.0, 7.0]
+let lout = ml.linear(s2, s2, w, x)

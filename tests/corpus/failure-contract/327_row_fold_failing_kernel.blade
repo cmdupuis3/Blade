@@ -1,0 +1,15 @@
+// TEST: A row fold whose licensed kernel may fail keeps the serial chain in every row
+// ----------------------------------------------------------------------------
+// Decision 6, lead ruling L3, survey S4's G51 (b), RULING R3. `reduce(a, k, 0.0)` over a rank-2
+// array folds each row; each row's fold is rendered in expression position inside the row map
+// (CodeGenExpr.renderReduceExpr), and its K-lane form cast -9.5e18 + 0 -- BL8014 in the default
+// C++ build only. Now the serial chain per row; every lane gives -5e17 per row.
+// ----------------------------------------------------------------------------
+type R = Idx<2>
+type I = Idx<4000>
+let big: Float64 = 9.0e18
+let neg: Float64 = -9.5e18
+let nil: Float64 = 0.0
+let a: Array<Float64 like R, I> = method_for(range<R>, range<I>) <@> lambda(r, i) -> (if i == 0 then big else (if i == 1 then neg else nil)) |> compute
+let s = reduce(a, lambda(p: Float64, q: Float64) where comm(p, q) -> Float64(Int64(floor(p + q))), 0.0) |> compute
+// EXPECT: s = [-5e+17, -5e+17]

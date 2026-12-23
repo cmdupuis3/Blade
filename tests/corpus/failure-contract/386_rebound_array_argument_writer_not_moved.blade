@@ -1,0 +1,24 @@
+// TEST: rebound_array_argument_writer_not_moved
+// Review R3 (decision-6 round, lane i), RULING R1 (e): an array name a WHOLE assignment reaches is read where it is
+// written; no lane-safe `let` holds one (a let of an array name is a copy in the LLVM lane), so a writing operand
+// is not moved ahead of it.
+// swap3 is not bound ahead of arr3 (review probe i08). Before: r2 = 4070 (C++, interpreter: the wave-1 sibling order
+// bound swap3 ahead); master gave 4030.
+type One = Idx<1>
+function rd(a: Array<Int64 like One>, k: Int64) -> Int64 = a(0) * 10 + k
+let two: Array<Int64 like One> = [2]
+function rd3(a: Array<Int64 like One>, k: Int64, q: Array<Int64 like One>) -> Int64 = a(0) * 10 + k + q(0) * 1000
+let mut arr2: Array<Int64 like One> = [3]
+function swap2() -> Int64 = {
+    arr2 = [7]
+    0
+}
+let r1 = rd(arr2, swap2())
+let mut arr3: Array<Int64 like One> = [3]
+function swap3() -> Int64 = {
+    arr3 = [7]
+    0
+}
+let r2 = rd3(arr3, swap3(), method_for(two) <@> lambda(v) -> v * 2 |> compute)
+// EXPECT: r1 = 30
+// EXPECT: r2 = 4030

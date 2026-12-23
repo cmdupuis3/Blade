@@ -1,0 +1,20 @@
+// TEST: evaluate_once_join
+// Decision-6 round, lane i (lead item 3), RULING R1 (a) / (e): the C++ materializer of this form spelled its
+// operand at every use, so a call operand ran several times (and wrote several times). An operand that calls or
+// may write is now bound once, in operand order, in every lane.
+// Before: C++ cnt = [10], r = [3, 4, 5, 7, 8, 9]; interpreter cnt = [2] (the LLVM lane declines join).
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+type Three = Idx<3>
+function bump3(c: mut Array<Int64 like One>) -> Array<Int64 like Three> = {
+    c(0) = c(0) + 1
+    let r: Array<Int64 like Three> = [c(0), c(0), c(0)]
+    r
+}
+let r = join(bump3(cnt), bump3(cnt), 0)
+// EXPECT: cnt = [2]
+// EXPECT: r = [1, 1, 1, 2, 2, 2]

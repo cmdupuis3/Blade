@@ -1,0 +1,9 @@
+// TEST: Claim Over A Row And A Cell (rejects)
+// ERROR: BL4013 @ 8:23
+// ERROR-CONTAINS: here a binds a row and b binds one cell
+// The annotation makes `a` a row, and `b` beside it is a cell that broadcasts,
+// so the exchanged call the claim speaks of does not exist. It was accepted:
+// the pool held more cells than its type says, or the program crashed.
+type I = Idx<2>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+let g = method_for(Q, Q) <@> lambda(a: Float64^1, b) where comm(a, b) -> reduce(a * b, (+)) |> compute

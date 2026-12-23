@@ -1,0 +1,10 @@
+// TEST: a match arm's name that takes a let static's name is not the static (rejects)
+// G425. A module-level arm bound `len` to 9 and the count still read the
+// module's 5.
+let static len = 5
+let x = match 9 with
+    | len -> {
+        let xs = replicate(len, 1) |> compute
+        reduce(xs, (+))
+    }
+// ERROR: BL3028

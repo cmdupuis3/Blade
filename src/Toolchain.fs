@@ -40,8 +40,12 @@ let private parseFile (path: string) : Map<string, string> =
             else
                 doc.RootElement.EnumerateObject()
                 |> Seq.choose (fun p ->
-                    if p.Value.ValueKind = JsonValueKind.String
-                    then Some (p.Name, p.Value.GetString())
+                    // GetString THROWS on a non-string element, so it stays inside the kind test (a match on
+                    // GetString first would empty the whole map through the catch-all below).
+                    if p.Value.ValueKind = JsonValueKind.String then
+                        match p.Value.GetString() with
+                        | null -> None   // a String element's text is never null
+                        | s -> Some (p.Name, s)
                     else None)
                 |> Map.ofSeq
     with _ -> Map.empty
@@ -53,7 +57,7 @@ let private fileCache =
 /// beside the executable. Public so `blade setup` writes exactly where the
 /// reader reads, and doctor can name the file it consulted.
 let activePath () : string =
-    match Environment.GetEnvironmentVariable "BLADE_TOOLCHAIN_FILE" with
+    match Knobs.raw Knobs.toolchainFile with
     | null | "" -> Path.Combine(AppContext.BaseDirectory, "blade.toolchain.json")
     | p -> p
 
@@ -77,7 +81,7 @@ type Origin =
 /// sides, matching the `null | ""` convention every existing env gate
 /// already used.
 let getWithOrigin (key: string) : (string * Origin) option =
-    match Environment.GetEnvironmentVariable key with
+    match Knobs.rawNamed key with
     | null | "" ->
         fileValues ()
         |> Map.tryFind key
@@ -103,31 +107,30 @@ type Switch =
     | SwitchUnset
     | SwitchOther of string
 
+/// `Knobs.Parse.Reading` under this type's case names (the grammar lives in
+/// Knobs.Parse; this type predates it and its cases are matched across the
+/// compiler).
+let private ofReading (r: Knobs.Parse.Reading) : Switch =
+    match r with
+    | Knobs.Parse.On -> SwitchOn
+    | Knobs.Parse.Off -> SwitchOff
+    | Knobs.Parse.Unset -> SwitchUnset
+    | Knobs.Parse.Other t -> SwitchOther t
+
 /// Parse one switch value (`None` = unset).
 let parseSwitch (value: string option) : Switch =
-    match value with
-    | None -> SwitchUnset
-    | Some v ->
-        let t = v.Trim()
-        match t.ToLowerInvariant() with
-        | "" -> SwitchUnset
-        | "1" | "on" | "true" -> SwitchOn
-        | "0" | "off" | "false" -> SwitchOff
-        | _ -> SwitchOther t
+    ofReading (Knobs.Parse.switchOf value)
 
-/// The switch named `name`, read from the process environment PER CALL (never
-/// cached: harnesses pin these mid-process).
-let envSwitch (name: string) : Switch =
-    parseSwitch (match Environment.GetEnvironmentVariable name with null -> None | v -> Some v)
+/// The switch knob `k` (a registry entry), read from the process environment
+/// PER CALL (never cached: harnesses pin these mid-process).
+let envSwitch (k: Knobs.Knob) : Switch =
+    ofReading (Knobs.switch k)
 
 /// A boolean knob: on or off as spelled, else `defaultOn` -- an unset knob
 /// AND an unrecognized value both read as the default, so a typo never
 /// flips a default-off knob on (or a default-on pass off).
-let envFlag (name: string) (defaultOn: bool) : bool =
-    match envSwitch name with
-    | SwitchOn -> true
-    | SwitchOff -> false
-    | SwitchUnset | SwitchOther _ -> defaultOn
+let envFlag (k: Knobs.Knob) (defaultOn: bool) : bool =
+    Knobs.flag k defaultOn
 
 /// Does THIS BUILD keep the serial association of every fold
 /// (`BLADE_FP_REPRO=1|on`, or the compatibility spelling `BLADE_FP_REASSOC=0|off`)?
@@ -136,8 +139,8 @@ let envFlag (name: string) (defaultOn: bool) : bool =
 /// (which compiles before the emitters) reads the SAME predicate. Per call,
 /// never cached.
 let fpReproEnabled () : bool =
-    envFlag "BLADE_FP_REPRO" false
-    || envSwitch "BLADE_FP_REASSOC" = SwitchOff
+    Knobs.flag Knobs.fpRepro false
+    || Knobs.switch Knobs.fpReassoc = Knobs.Parse.Off
 
 /// One key of BLADE_TILE_TUNE, the SPEED-ONLY parameter list (`key=value`
 /// pairs separated by commas, spaces or semicolons; unknown keys ignored, a
@@ -146,18 +149,7 @@ let fpReproEnabled () : bool =
 /// (`sel_cap`, Optimize.compactionSelCapBytes) both read it here. Per call,
 /// never cached.
 let tileTune (key: string) (dflt: int64) : int64 =
-    match Environment.GetEnvironmentVariable "BLADE_TILE_TUNE" with
-    | null -> dflt
-    | v ->
-        v.Split([| ','; ' '; ';' |], StringSplitOptions.RemoveEmptyEntries)
-        |> Array.tryPick (fun kv ->
-            match kv.Split('=') with
-            | [| k; x |] when k.Trim().ToLowerInvariant() = key ->
-                match Int64.TryParse(x.Trim()) with
-                | true, n -> Some n
-                | _ -> None
-            | _ -> None)
-        |> Option.defaultValue dflt
+    Knobs.Parse.tileTune key dflt (Knobs.raw Knobs.tileTune)
 
 /// The threaded reduction join (bench gap G7, `CodeGenFusion.joinedFoldThreadPlan`):
 /// `BLADE_JOIN_THREADS` unset / `1` / `on` = an explicitly requested, fully
@@ -166,7 +158,7 @@ let tileTune (key: string) (dflt: int64) : int64 =
 /// Lives here so the sibling-fold pass (which compiles before the emitters)
 /// reads the SAME predicate. Per call, never cached.
 let joinThreadsEnabled () : bool =
-    envFlag "BLADE_JOIN_THREADS" true
+    Knobs.flag Knobs.joinThreads true
 
 /// Does this build emit thread-level OpenMP constructs? `BLADE_OMP_THREADS`
 /// is a THREAD COUNT with off-words: `1` (one thread) suppresses exactly as
@@ -175,11 +167,13 @@ let joinThreadsEnabled () : bool =
 /// `Blade.CodeGenState.ompThreadEmissionEnabled` re-exports it (its doc
 /// comment states the policy). Per call, never cached.
 let ompThreadEmissionEnabled () : bool =
-    match envSwitch "BLADE_OMP_THREADS" with
-    | SwitchOff -> false
-    | SwitchOn ->
-        // `1` reads as SwitchOn in the shared grammar; here it is the count 1.
-        (Environment.GetEnvironmentVariable "BLADE_OMP_THREADS").Trim() <> "1"
+    // ONE read: the switch and the count test see the same value (a second read could find it unset).
+    let raw = Knobs.raw Knobs.ompThreads
+    match Knobs.Parse.switch raw with
+    | Knobs.Parse.Off -> false
+    | Knobs.Parse.On ->
+        // `1` reads as On in the shared grammar; here it is the count 1. (On means set: never null here.)
+        (match raw with null -> true | v -> v.Trim() <> "1")
     | _ -> true
 
 /// BLADE_POOL_RETAIN -- the RUNTIME allocator's retention policy (round-3 A4,
@@ -251,7 +245,7 @@ let parsePoolRetention (value: string option) (source: string) : PoolRetention =
     let mk arm setting mx bud malformed =
         { Arm = arm; Setting = setting; MaxBlockMB = mx; BudgetMB = bud; Source = source; Malformed = malformed }
     let dflt setting malformed = mk "default" setting dMax dBud malformed
-    match value |> Option.map (fun v -> v.Trim()) with
+    match value |> Option.map (_.Trim()) with
     | None | Some "" -> dflt "default" None
     | Some v ->
         match v.ToLowerInvariant() with
@@ -270,7 +264,7 @@ let parsePoolRetention (value: string option) (source: string) : PoolRetention =
 /// The policy in force for this compile: env BLADE_POOL_RETAIN, else the
 /// toolchain-file key, else the default. Per call, never cached.
 let poolRetention () : PoolRetention =
-    match getWithOrigin "BLADE_POOL_RETAIN" with
+    match getWithOrigin Knobs.poolRetain.Name with
     | Some (v, FromEnv) -> parsePoolRetention (Some v) "env BLADE_POOL_RETAIN"
     | Some (v, FromFile) -> parsePoolRetention (Some v) "blade.toolchain.json"
     | None -> parsePoolRetention None "default"
@@ -335,10 +329,14 @@ let describePoolRetention (lane: PoolLane) (p: PoolRetention) : string =
 
 /// Coverage mode is shared by admission and rendering. A retained inline
 /// must not be admitted when the instrumentation renderer owns its nest.
-let private ompCoverageMode = System.Threading.AsyncLocal<bool ref>()
+let private ompCoverageMode = System.Threading.AsyncLocal<bool ref | null>()
 let ompCoverageModeCell () =
-    if isNull (box ompCoverageMode.Value) then ompCoverageMode.Value <- ref false
-    ompCoverageMode.Value
+    match ompCoverageMode.Value with
+    | null ->
+        let fresh = ref false
+        ompCoverageMode.Value <- fresh
+        fresh
+    | v -> v
 let setOmpCoverageMode on = ompCoverageMode.Value <- ref on
 
 let private poolRetentionWarned = System.Collections.Concurrent.ConcurrentDictionary<string, bool>()

@@ -61,19 +61,19 @@ module DegenerateFloatLiterals =
 /// declaration's span, or at none -- is not in the table, so it can never
 /// masquerade as one the user wrote.
 module UserCasts =
-    let private table = System.Runtime.CompilerServices.ConditionalWeakTable<Span, obj>()
+    let private table = System.Runtime.CompilerServices.ConditionalWeakTable<Span, objnull>()
     let private heads = set [ "Int32"; "Int64"; "Float32"; "Float64"; "Complex64"; "Complex128" ]
     /// Mark `span` (the application node's own span object) when `head` names
     /// a numeric cast and the application has exactly one argument.
     let recordIfCast (head: string) (argCount: int) (span: Span) =
-        if argCount = 1 && heads.Contains head then table.AddOrUpdate(span, null)
+        if argCount = 1 && heads.Contains head then table.AddOrUpdate(span, (null: objnull))
     let isUserCast (span: Span) : bool =
         match table.TryGetValue span with
         | true, _ -> true
         | _ -> false
     /// The parser re-spans a node (parentheses widen it): the mark follows.
     let transfer (fromSpan: Span) (toSpan: Span) =
-        if isUserCast fromSpan then table.AddOrUpdate(toSpan, null)
+        if isUserCast fromSpan then table.AddOrUpdate(toSpan, (null: objnull))
 
 type Located<'T> = {
     Value: 'T
@@ -291,6 +291,7 @@ type TypeExpr =
     // int option is the arity: None or Some 0 = scalar, Some k = rank-k array
     | TyVar of Ident * int option
     // Index types
+    | TyProduct of factors: TypeExpr list
     | TyIdx of extent: Expr
     // SymIdx<k, base> / AntisymIdx<k, base>: the rank-k symmetric /
     // antisymmetric power of a BASE index space. See `SymIdxBase` for what
@@ -657,6 +658,9 @@ and RecArrayDef = {
     SeedArm: (Ident * Expr) option
     PrefixVar: Ident
     StepVar: Ident
+    /// Remaining coordinates of a destructured leading key.
+    StepRest: Ident list
+    FrontOmp: bool
     SliceExpr: Expr
     /// `| prefix :: n while GUARD -> prefix :: SLICE` -- the convergence
     /// guard on the inductive arm (plan-match-statements.md 3). The array is
@@ -872,9 +876,14 @@ type Program = {
     Modules: ModuleDecl list
 }
 
+/// The parameter of the lambda an OPERAND SECTION abbreviates (`(+ s)` is
+/// `lambda(x) -> x + s`): the one variable the parser itself mints.
+let sectionParameterName = "__section_x"
+
 /// Strip a statement's StmtSpanned annotation (recursively, defensively --
 /// the parser emits exactly one layer). Walkers that don't report locations
 /// match on `unwrapStmt stmt` instead of adding a StmtSpanned arm.
+[<TailCall>]
 let rec unwrapStmt (s: Stmt) : Stmt =
     match s with
     | StmtSpanned (inner, _) -> unwrapStmt inner
@@ -884,6 +893,17 @@ let rec unwrapStmt (s: Stmt) : Stmt =
 
 let mkExpr (span: Span) (kind: ExprKind) : Expr = { Kind = kind; Span = span }
 let mkPat (span: Span) (kind: PatternKind) : Pattern = { Kind = kind; Span = span }
+
+/// A negative integer literal as the parser spells it, `-n`: a negation whose
+/// operand is an integer literal; answers n, the literal UNDER the negation
+/// (cleanup K11). Does NOT match a negation of any other operand (a float
+/// literal, a name, a computed value) nor a bare integer literal. The typed
+/// AST's spelling is TypedAst.(|TNegIntLit|_|), the IR's IR.(|NegIntLit|_|).
+[<return: Struct>]
+let (|AstNegIntLit|_|) (kind: ExprKind) : int64 voption =
+    match kind with
+    | ExprKind.ExprUnaryOp (OpNeg, { Kind = ExprKind.ExprLit (LitInt n) }) -> ValueSome n
+    | _ -> ValueNone
 
 /// Rewriters (Unfold/Grad/StaticEval/elaborators) synthesize nodes from an
 /// existing one: the new node inherits the source node's span.
@@ -975,6 +995,12 @@ let structConjuncts (fields: FieldDecl list) (declared: Expr list) : Expr list =
                 @ (b.Hi |> Option.map (fun hi -> inheritSpan hi (ExprBinOp (Elementwise, boundHiOp b, inheritSpan hi (ExprVar f.Name), hi))) |> Option.toList)
             | None -> [])
     declared @ boundConjuncts
+
+/// Does `outer` cover `inner`? (Two spans of one source file.)
+let spanContains (outer: Span) (inner: Span) : bool =
+    outer.File = inner.File
+    && (outer.StartLine, outer.StartCol) <= (inner.StartLine, inner.StartCol)
+    && (inner.EndLine, inner.EndCol) <= (outer.EndLine, outer.EndCol)
 
 /// Union of two spans: min start, max end. noSpan is the identity; the
 /// filename comes from whichever side has one.

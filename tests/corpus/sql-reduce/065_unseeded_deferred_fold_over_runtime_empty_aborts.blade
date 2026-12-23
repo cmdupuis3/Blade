@@ -1,0 +1,8 @@
+// TEST: A fold without a starting value over a deferred map that is empty at run time fails (aborts)
+// Design-finding note 4 (ruled 2026-12-19): an unseeded fold over no cells is
+// BL8003 whether its operand is stored or deferred. Before, the deferred
+// spelling returned the identity its implementation seeded it with (0.0)
+// while the same map bound with `|> compute` and folded was BL8003.
+let n = Int64(floor(0.5))
+let deferred_sum = reduce(method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0, (+))
+// ABORT: BL8003

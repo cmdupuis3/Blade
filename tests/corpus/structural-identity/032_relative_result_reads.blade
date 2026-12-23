@@ -1,0 +1,19 @@
+// TEST: Relative Action Result Reads
+// The packed result is an ordinary SymIdx array: mirrored reads answer the
+// canonical cell, a full fold counts every logical cell, and decompaction
+// gives the dense table the ascription computes directly.
+type I = Idx<3>
+type J = Idx<2>
+let Q: Array<Float64 like I, J> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+let R = method_for(Q, -Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let D: Array<Float64 like I, I> = method_for(Q, -Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let upper = R(0, 2)
+let lower = R(2, 0)
+let total = reduce(R, (+), axes = 2)
+let total_dense = reduce(D, (+), axes = 2)
+let dense = decompact(R, 0)
+// EXPECT: upper = -17.0
+// EXPECT: lower = -17.0
+// EXPECT: total = -225.0
+// EXPECT: total_dense = -225.0
+// EXPECT: dense = [[-5.0, -11.0, -17.0], [-11.0, -25.0, -39.0], [-17.0, -39.0, -61.0]]

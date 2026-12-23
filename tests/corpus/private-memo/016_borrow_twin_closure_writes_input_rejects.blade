@@ -1,0 +1,15 @@
+// TEST: private-memo 016 a body-local closure writes the map's input while it is still used (rejects)
+// Decision-6 round, lead ruling L19 (c): the twin of 013 -- the closure `k` writes `backing`, which `d` reads,
+// and `d` is read after the call: the borrow judgment refuses it, BL4005.
+type Row = Idx<1>
+let mut backing: Array<Int64 like Row> = [2]
+let d = method_for(backing) <@> lambda(e) -> e * 3
+function f(x: Int64) -> Int64 = {
+    let k = lambda(v: Int64) -> {
+        backing(0) = v
+        v
+    }
+    k(x) + d(0)
+}
+let r = f(7)
+// ERROR: BL4005

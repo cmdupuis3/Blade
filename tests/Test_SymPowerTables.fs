@@ -73,8 +73,8 @@ let runSymPowerTablesTests () : BlockResult =
                     let n = ws.GsRows.Length
                     seq { for r in 0 .. n - 1 do for s in 0 .. n - 1 -> (r, s) }
                     |> Seq.forall (fun (r, s) ->
-                        let d = gramDot j l ws.GsRows.[r] ws.GsRows.[s]
-                        if r = s then d = ws.Norm2.[r] && not (Rat.isZero d) else Rat.isZero d))
+                        let d = gramDot j l (ws.GsRows[r]) (ws.GsRows[s])
+                        if r = s then d = ws.Norm2[r] && not (Rat.isZero d) else Rat.isZero d))
             check ($"T_{{{j},{l}}}: exact rational Gram = I per multiplicity space") gramExactOk ""
 
             // Float Gram = I across ALL rows of the whole (j,l) family —
@@ -86,7 +86,7 @@ let runSymPowerTablesTests () : BlockResult =
                 for b in a .. rows.Length - 1 do
                     let mutable s = 0.0
                     for i in 0 .. nCells - 1 do
-                        s <- s + rows.[a].[i] * rows.[b].[i] / tbl.CellMult.[i]
+                        s <- s + rows[a][i] * rows[b][i] / tbl.CellMult[i]
                     dev <- max dev (abs (s - (if a = b then 1.0 else 0.0)))
             check ($"T_{{{j},{l}}}: float Gram = I over all {rows.Length} rows (1e-14)")
                   (dev < 1e-14) (sprintf "max dev %g" dev)
@@ -116,7 +116,7 @@ let runSymPowerTablesTests () : BlockResult =
         | [ o ] when o.L = l ->
             for c in 0 .. 2 * l do
                 for i in 0 .. 2 * l do
-                    idDev <- max idDev (abs (o.Rows.[c].[i] - (if c = i then 1.0 else 0.0)))
+                    idDev <- max idDev (abs (o.Rows[c][i] - (if c = i then 1.0 else 0.0)))
         | _ -> idDev <- 1.0
     check "T_{1,l} = identity for l ≤ 3 (1e-14)" (idDev < 1e-14) (sprintf "max dev %g" idDev)
 
@@ -145,8 +145,8 @@ let runSymPowerTablesTests () : BlockResult =
         match l1ws with
         | [ ws ] when ws.RrefRows.Length = 1 ->
             let cells = symCells 3 1 |> List.toArray
-            let v = ws.RrefRows.[0]
-            ws.Pivots.[0] = [0; 2; 2]
+            let v = ws.RrefRows[0]
+            ws.Pivots[0] = [0; 2; 2]
             && Array.forall2 (fun (cell: int list) (x: Rat) ->
                    if cell = [0; 2; 2] then x = Rat.one
                    elif cell = [1; 1; 2] then x = Rat.neg Rat.one
@@ -198,8 +198,8 @@ let runSymPowerTablesTests () : BlockResult =
         (4, -1.4142135623730945)
         (34, 1.4142135623730945)
     |]
-    let t42Row = ((symPowerTable 4 2).Occurrences.Head).Rows.[0]
-    let t42Nz = [| for i in 0 .. t42Row.Length - 1 do if t42Row.[i] <> 0.0 then yield (i, t42Row.[i]) |]
+    let t42Row = ((symPowerTable 4 2).Occurrences.Head).Rows[0]
+    let t42Nz = [| for i in 0 .. t42Row.Length - 1 do if t42Row[i] <> 0.0 then yield (i, t42Row[i]) |]
     check "bit-pin: T_{4,2} L=8 copy 0 row c=0 (nonzero cells)"
           (t42Expected.Length = t42Nz.Length
            && Array.forall2 (fun (i, v) (i', v') -> i = i' && (v: float) = v') t42Expected t42Nz) ""
@@ -225,10 +225,10 @@ let runSymPowerTablesTests () : BlockResult =
                         for c2' in 0 .. d2 - 1 do
                             let mutable s = 0.0
                             for t in tables do
-                                let row = t.[c1].[c2]
-                                let row' = t.[c1'].[c2']
+                                let row = t[c1][c2]
+                                let row' = t[c1'][c2']
                                 for c3 in 0 .. row.Length - 1 do
-                                    s <- s + row.[c3] * row'.[c3]
+                                    s <- s + row[c3] * row'[c3]
                             let expect = if c1 = c1' && c2 = c2' then 1.0 else 0.0
                             worstComp <- max worstComp (abs (s - expect))
     check "realCG completeness Σ_{l3,c3} T·T = δδ, l1 ≤ 9, l2 ≤ 3 (1e-12)"
@@ -245,7 +245,7 @@ let runSymPowerTablesTests () : BlockResult =
             for c1 in 0 .. 2 * l1 do
                 for c2 in 0 .. 2 * l2 do
                     for c3 in 0 .. 2 * l3 do
-                        worstEx <- max worstEx (abs (b.[c2].[c1].[c3] - sigma * a.[c1].[c2].[c3]))
+                        worstEx <- max worstEx (abs ((b[c2][c1])[c3] - sigma * (a[c1][c2])[c3]))
     check "realCG exchange identity at (5,2), (7,3), (9,3), all l3 (1e-12)"
           (worstEx < 1e-12) (sprintf "max dev %g" worstEx)
 
@@ -347,7 +347,7 @@ let runSymPowerTablesTests () : BlockResult =
             List.zip (MLS.blockStarts sOut |> List.truncate sOut.Length) sOut
             |> List.map (fun (st, e) -> (st, (e.L, e.Parity)))
             |> Map.ofList
-        let cellCounts = cells |> List.countBy (fun c -> outAt.[c.OutOff]) |> Map.ofList
+        let cellCounts = cells |> List.countBy (fun c -> outAt[c.OutOff]) |> Map.ofList
         let labCounts = labs |> List.countBy (fun lb -> (lb.L, lb.Parity)) |> Map.ofList
         check ($"k=2 alignment {nm}: distinct-copy sectors = mirror + off-diag cells, repeated = u1=u2 cells")
               (twoDistinct = mirror + diagOff && sameCopy = diagDiag && cellCounts = labCounts)

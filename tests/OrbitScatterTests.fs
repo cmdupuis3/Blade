@@ -57,7 +57,7 @@ open Blade
 open Blade.Lowering
 open Blade.Tests.TestHarness
 
-let private pinEnv (name: string) (value: string) =
+let private pinEnv (name: string) (value: string | null) =
     let prior = Environment.GetEnvironmentVariable(name)
     Environment.SetEnvironmentVariable(name, value)
     { new IDisposable with
@@ -69,7 +69,7 @@ let private runProc (exe: string) (timeoutMs: int) =
     psi.RedirectStandardError <- true
     psi.UseShellExecute <- false
     psi.CreateNoWindow <- true
-    use proc = Process.Start(psi)
+    use proc = Blade.Nullness.startProcess psi
     let o = Blade.Runtime.readToEndOffPool proc.StandardOutput
     let e = Blade.Runtime.readToEndOffPool proc.StandardError
     if proc.WaitForExit(timeoutMs) then Ok (proc.ExitCode, o.Result, e.Result)
@@ -92,10 +92,10 @@ let private bodies : ((string -> string) * (string -> string -> string)) list =
 /// (`reduce(.., (+))`: the left fold of its cells, gap G74).
 let private nest (v: string) (vars: string list) (ks: string list) (ss: string list) (body: string) =
     let rec go (lvl: int) =
-        let var = vars.[lvl]
+        let var = vars[lvl]
         let inner = if lvl = vars.Length - 1 then body else go (lvl + 1)
-        let seed = if ss.[lvl] = "" then "" else $", {ss.[lvl]}"
-        $"reduce(method_for(range<{v}>) <@> lambda({var}) -> {inner}, {ks.[lvl]}{seed})"
+        let seed = if ss[lvl] = "" then "" else $", {ss[lvl]}"
+        $"reduce(method_for(range<{v}>) <@> lambda({var}) -> {inner}, {ks[lvl]}{seed})"
     go 0
 
 let private header =
@@ -138,8 +138,8 @@ let private program () : string * int =
     for (rank, ps, poolOf) in [ (2, rank2, (fun p -> $"g{p}")); (3, rank3, (fun p -> $"t{p}")) ] do
         for p in ps do
             bodies |> List.iteri (fun bi (f, twin) ->
-                let ks = [ for l in 0 .. rank - 1 -> kernels.[(bi + l + p) % kernels.Length] ]
-                let ss = [ for l in 0 .. rank - 1 -> seeds.[(2 * bi + l + p) % seeds.Length] ]
+                let ks = [ for l in 0 .. rank - 1 -> kernels[(bi + l + p) % kernels.Length] ]
+                let ss = [ for l in 0 .. rank - 1 -> seeds[(2 * bi + l + p) % seeds.Length] ]
                 add rank $"V{p}" (poolOf p) ks ss f twin)
     // The NaN pool (rank 2 extent 7, rank 3 extent 5): the fold must say nan.
     sb.Append(xDecl "n7" "V7" (Some 3)) |> ignore
@@ -199,7 +199,6 @@ let runOrbitScatterTests () : BlockResult =
               yield $"a{k}"
               yield $"e{k}"
           yield! [ "zn2"; "zn3"; "zz2"; "zz3"; "zs2"; "zs3" ] ]
-    use _exeCache = pinEnv "BLADE_EXE_CACHE" "0"
     use _blas = pinEnv "BLADE_BLAS" "0"
     use _repro = pinEnv "BLADE_FP_REPRO" "1"
     use _contract = pinEnv "BLADE_FP_CONTRACT" "off"
@@ -224,7 +223,7 @@ let runOrbitScatterTests () : BlockResult =
         elif not (lines.Contains "zs2 = -inf" && lines.Contains "zs3 = -inf") then
             Some "the SEEDLESS all -0.0 folds must be -0.0, the left fold of the cells (1.0 / a = -inf; G74)"
         else None
-    let buildSrc (source: string) (lane: string) (tune: string) (knob: string) (stem: string) : Result<string * string, string> =
+    let buildSrc (source: string) (lane: string) (tune: string | null) (knob: string | null) (stem: string) : Result<string * string, string> =
         use _t = pinEnv "BLADE_TILE_TUNE" tune
         use _k = pinEnv "BLADE_ORBIT_SCATTER" knob
         match (try lower source with ex -> Error ("lower raised: " + ex.Message)) with
@@ -236,7 +235,7 @@ let runOrbitScatterTests () : BlockResult =
             let file = Path.Combine(work, stem + ".cpp")
             File.WriteAllText(file, cpp)
             match Build.compileCpp file work with
-            | Error e -> Error ("compile: " + (if e.Length > 400 then e.Substring(0, 400) else e))
+            | Error e -> Error ("compile: " + (let e = Build.BuildFailure.text e in if e.Length > 400 then e.Substring(0, 400) else e))
             | Ok exe -> Ok (exe, cpp)
         else
             match (try EmitLlvm.tryEmitProgramNamed stem ir with ex -> Error ("raised: " + ex.Message)) with
@@ -245,7 +244,7 @@ let runOrbitScatterTests () : BlockResult =
             let llFile = Path.Combine(work, stem + ".ll")
             File.WriteAllText(llFile, ll)
             match Build.compileLlvmProgram llFile work with
-            | Error e -> Error ("llvm compile: " + (if e.Length > 300 then e.Substring(0, 300) else e))
+            | Error e -> Error ("llvm compile: " + (let e = Build.BuildFailure.text e in if e.Length > 300 then e.Substring(0, 300) else e))
             | Ok exe -> Ok (exe, ll)
     let build = buildSrc src
     let run (exe: string) =
@@ -258,7 +257,7 @@ let runOrbitScatterTests () : BlockResult =
         let needle = if lane = "cpp" then "blade_scatter::scatter" else "; ordered orbit scatter (rank"
         Text.RegularExpressions.Regex.Matches(text, Text.RegularExpressions.Regex.Escape needle).Count
     // (lane, BLADE_TILE_TUNE, BLADE_ORBIT_SCATTER, label, expected scatter routes)
-    let builds =
+    let builds : (string * (string | null) * (string | null) * string * int option) list =
         [ ("cpp", null, null, "C++ default (scatter_g=4)", Some cases)
           ("cpp", "scatter_g=1", null, "C++ scatter_g=1", Some cases)
           ("cpp", "scatter_g=3,scatter_b=8", null, "C++ scatter_g=3, scatter_b=8", Some cases)
@@ -325,7 +324,7 @@ let runOrbitScatterTests () : BlockResult =
         + "let b2 = reduce(method_for(range<Two>) <@> lambda(i) -> reduce(method_for(range<Two>) <@> lambda(j) -> g2(i, j) * g2(j, i), radd, -1.0 - 1.4901161193847656e-8), radd, 0.0)\n"
         + "let r1 = a1 * 18014398509481984.0\nlet e1 = a1 == b1\nlet e2 = a2 == b2\n"
     for lane in [ "cpp"; "llvm" ] do
-      for repro in [ "1"; null ] do
+      for repro in ([ "1"; null ]: (string | null) list) do
         let name = $"""{lane}: a where-repro kernel keeps its call boundary under contract=fast ({(if isNull repro then "default build" else "REPRO")})"""
         if lane = "llvm" && not llvmOn then skip name "no clang (BLADE_LLVM_CLANG)"
         else
@@ -347,17 +346,19 @@ let runOrbitScatterTests () : BlockResult =
             if v.Contains "r1 = 0.0" && v.Contains "e1 = true" && v.Contains "e2 = true" then
                 pass name "the repro addition sees the ROUNDED square (r1 = 0.0); scatter == walk at one and two rows"
             else fail name ($"""wanted r1 = 0.0, e1 = true, e2 = true: {v.Replace("\n", " | ")}""")
-    // (2) An UNFORCED map over a stored SymIdx pool, CAPTURED by the fold's
-    // kernel. Round 4 wave 7 (lane B, G199): the LLVM lane forces a kernel
-    // capture of a deferred module map before the fold, as the C++ lane does
-    // (collectDeferredKernelCaptures), so the walk reads a STORED snapshot and
-    // the scatter takes it (one site; it used to stay a producer this lane
-    // declined). The force runs the producer in ROW order at its own site,
-    // before the fold: the deferred `h` still prints, the printed text is the
-    // walk's (knob on == knob off), and the FIRST error is the walk's --
-    // the producer's (0, 4), never the grouped scatter's diagonal (1, 1).
-    // These programs run in the LLVM lane only (the C++ lane rejects this
-    // walk shape today, pre-existing BL9002 on 6b3e5293).
+    // (2) An UNFORCED map over a stored SymIdx pool, read by the fold's
+    // kernel. A kernel reads a deferred value privately where a cell executes
+    // the read (formalism 10.2): nothing is forced before the fold, so there
+    // is no stored pool to scatter over, and the scatter over such a source is
+    // not recovered in this round (the owner's decision, ledger G373). Both
+    // knob states therefore emit the walk (no scatter site), the plan records
+    // the scatter declined ("the compact array is a deferred computation"),
+    // the deferred `h` does not print (only kernels read it), the printed text
+    // is the interpreter's, knob on == knob off, and the FIRST error is the
+    // walk's in row order -- the producer's (0, 4) division, never the grouped
+    // scatter's diagonal (1, 1) modulo. The values and the print set agree in
+    // the C++ lane, the LLVM lane and the interpreter; the cases run the LLVM
+    // lane, the one whose scatter they once pinned.
     let unforcedSrc =
         "type Var = Idx<5>\ntype Obs = Idx<3>\n"
         + "function radd(a: Float64, b: Float64) where repro -> Float64 = a + b\n"
@@ -381,44 +382,76 @@ let runOrbitScatterTests () : BlockResult =
     else
         use _c = pinEnv "BLADE_FP_CONTRACT" "off"
         use _pAll = pinEnv "BLADE_PRINT" null
-        let unforcedCase (knob: string) : string option =
+        // the interpreter's printed values for the unforced program (the reference reading)
+        let interpUnforced =
+            match (try lower unforcedSrc with ex -> Error ("lower raised: " + ex.Message)) with
+            | Error e -> Error e
+            | Ok ir ->
+                match (try Ok (Blade.Interp.Run.runProgram ir "oscat_unforced_interp" Blade.Interp.Value.defaultLimits) with ex -> Error ex.Message) with
+                | Error e -> Error ("interpreter raised: " + e)
+                | Ok res when res.ExitCode <> 0 -> Error ($"interpreter exit {res.ExitCode}: {res.Stderr.Trim()}")
+                | Ok res -> Ok (valueText res.Stdout)
+        // the plan's record of the scatter over the deferred source (the planner's, which `blade plan`
+        // reports for both lanes)
+        let scatterDeclineRecorded (source: string) : bool =
+            Blade.Effects.Decisions.start ()
+            try
+                (match (try lower source with _ -> Error "") with
+                 | Ok ir -> CodeGen.genSelfContainedProgramFromIR ir "oscat_unforced_plan" |> ignore
+                 | Error _ -> ())
+                Blade.Effects.Decisions.drain ()
+                |> List.exists (fun d ->
+                    d.Rule = "fold-form"
+                    && (match d.Outcome with
+                        | Blade.Effects.Declined why -> why.Contains "ordered orbit scatter not taken: the compact array is a deferred computation (no pool to walk)"
+                        | _ -> false))
+            finally Blade.Effects.Decisions.drain () |> ignore
+        let unforcedCase (knob: string | null) : string option =
             n <- n + 1
-            let name = $"""llvm: a captured unforced map over a stored pool is forced, then scattered (BLADE_ORBIT_SCATTER={(if isNull knob then "on" else "0")})"""
-            let wanted = if isNull knob then 1 else 0
+            let name = $"""llvm: a deferred map over a stored pool read by a kernel keeps the walk, the scatter declined (BLADE_ORBIT_SCATTER={(if isNull knob then "on" else "0")})"""
             match buildSrc unforcedSrc "llvm" null knob $"oscat_unforced_{n}" with
             | Error e -> fail name e; None
             | Ok (exe, ll) ->
                 let sites = routeCount "llvm" ll
-                if sites <> wanted then
-                    fail name $"route census: {sites} scatter site(s), wanted {wanted} (the forced snapshot of `h` is a stored pool)"
+                if sites <> 0 then
+                    fail name $"route census: {sites} scatter site(s), wanted 0 (a kernel reads `h` privately: no stored pool; ledger G373)"
+                    None
+                elif isNull knob && not (scatterDeclineRecorded unforcedSrc) then
+                    fail name "the plan records no scatter decline for the deferred source (wanted: the compact array is a deferred computation (no pool to walk))"
                     None
                 else
                 match run exe with
                 | Error e -> fail name ("run: " + e); None
                 | Ok out ->
                     let v = valueText out
-                    if v.Contains "h = [[" && v.Contains "s = " && v.Contains "e = true" then
-                        pass name (if isNull knob then "one scatter site over the forced snapshot; the deferred `h` still prints; s == the walk-forced twin"
-                                   else "no scatter site; the deferred `h` still prints; s == the walk-forced twin")
-                        Some v
-                    else
-                        fail name ($"""output list: wanted h, s and e = true: {v.Replace("\n", " | ")}""")
+                    if v.Contains "h = " then
+                        fail name ($"""print set: the deferred `h` printed, but only kernels read it: {v.Replace("\n", " | ")}""")
                         None
+                    elif not (v.Contains "s = " && v.Contains "e = true") then
+                        fail name ($"""output list: wanted s and e = true: {v.Replace("\n", " | ")}""")
+                        None
+                    else
+                    match interpUnforced with
+                    | Error e -> fail name ("interpreter: " + e); None
+                    | Ok iv when iv <> v -> fail name ($"""printed text differs from the interpreter's: {v.Replace("\n", " | ")} vs {iv.Replace("\n", " | ")}"""); None
+                    | Ok _ ->
+                        pass name (if isNull knob then "no scatter site, the decline recorded; `h` does not print; s == the walk-forced twin; the interpreter's text"
+                                   else "no scatter site; `h` does not print; s == the walk-forced twin; the interpreter's text")
+                        Some v
         let outs = [ unforcedCase null; unforcedCase "0" ]
         match outs with
         | [ Some a; Some b ] when a <> b -> fail "llvm: unforced source, knob on == knob off" "printed text differs"
         | [ Some _; Some _ ] -> pass "llvm: unforced source, knob on == knob off" "printed text identical"
         | _ -> ()
-        for knob in [ null; "0" ] do
+        for knob in ([ null; "0" ]: (string | null) list) do
             n <- n + 1
-            let name = $"""llvm: the first error is the walk's over a forced captured producer (BLADE_ORBIT_SCATTER={(if isNull knob then "on" else "0")})"""
-            let wanted = if isNull knob then 1 else 0
+            let name = $"""llvm: the first error is the walk's over a producer a kernel reads privately (BLADE_ORBIT_SCATTER={(if isNull knob then "on" else "0")})"""
             use _p = pinEnv "BLADE_PRINT" "s"
             match buildSrc firstErrSrc "llvm" null knob $"oscat_ferr_{n}" with
             | Error e -> fail name e
             | Ok (exe, ll) ->
             let sites = routeCount "llvm" ll
-            if sites <> wanted then fail name $"route census: {sites} scatter site(s), wanted {wanted} (the forced snapshot of `hp` is a stored pool)"
+            if sites <> 0 then fail name $"route census: {sites} scatter site(s), wanted 0 (a kernel reads `hp` privately: no stored pool; ledger G373)"
             else
             use _t = pinEnv "OMP_NUM_THREADS" "1"
             match runProc exe 120000 with
@@ -426,7 +459,7 @@ let runOrbitScatterTests () : BlockResult =
             | Ok (code, out, err) ->
                 let all = out + err
                 if code <> 0 && all.Contains "integer division by zero" && not (all.Contains "modulo") then
-                    pass name "BL8013 integer division by zero (cell (0, 4), reached first in row order by the force at the producer's site)"
+                    pass name "BL8013 integer division by zero (cell (0, 4), reached first in row order by the private evaluation of hp)"
                 else fail name ($"""wanted the division-by-zero abort: exit {code}: {all.Trim().Replace("\n", " | ")}""")
     // ---- THE ROW-OWNED PULL SCATTER (round 3, D-P3) -------------------------
     // (1) HEADER LEVEL, RAW BITS: cpp/orbit_pull_tests.cpp over the shipped
@@ -446,7 +479,7 @@ let runOrbitScatterTests () : BlockResult =
         psi.RedirectStandardError <- true
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
-        use cproc = Process.Start(psi)
+        use cproc = Blade.Nullness.startProcess psi
         let co = Blade.Runtime.readToEndOffPool cproc.StandardOutput
         let ce = Blade.Runtime.readToEndOffPool cproc.StandardError
         if not (cproc.WaitForExit(180000)) then
@@ -459,10 +492,10 @@ let runOrbitScatterTests () : BlockResult =
         rpsi.RedirectStandardError <- true
         rpsi.UseShellExecute <- false
         rpsi.CreateNoWindow <- true
-        rpsi.Environment.["OMP_DYNAMIC"] <- "false"
+        rpsi.Environment["OMP_DYNAMIC"] <- "false"
         rpsi.Environment.Remove("OMP_THREAD_LIMIT") |> ignore
         rpsi.Environment.Remove("OMP_NUM_THREADS") |> ignore
-        use rproc = Process.Start(rpsi)
+        use rproc = Blade.Nullness.startProcess rpsi
         let ro = Blade.Runtime.readToEndOffPool rproc.StandardOutput
         let re = Blade.Runtime.readToEndOffPool rproc.StandardError
         if not (rproc.WaitForExit(300000)) then
@@ -475,10 +508,10 @@ let runOrbitScatterTests () : BlockResult =
         let fails = out.Split('\n') |> Array.filter (fun l -> l.StartsWith "[FAIL]") |> Array.truncate 5 |> String.concat " | "
         let forms = out.Split('\n') |> Array.tryFind (fun l -> l.StartsWith "executed forms") |> Option.defaultValue ""
         let census = out.Split('\n') |> Array.tryFind (fun l -> l.StartsWith "form census") |> Option.defaultValue ""
-        if m.Success && rproc.ExitCode = 0 && m.Groups.[1].Value = m.Groups.[2].Value
+        if m.Success && rproc.ExitCode = 0 && m.Groups[1].Value = m.Groups[2].Value
            && teams.Contains "T=1 -> 1, T=3 -> 3, T=8 -> 8" && forms <> "" && census <> "" then
-            pass name $"{m.Groups.[1].Value}/{m.Groups.[2].Value} identities, forms and census rows bitwise / exact; {teams.Trim()}; {forms.Trim()}; {census.Trim()}"
-        elif m.Success then fail name ($"{m.Groups.[1].Value}/{m.Groups.[2].Value} passed; {teams.Trim()}; {fails} {re.Result.Trim()}")
+            pass name $"{m.Groups[1].Value}/{m.Groups[2].Value} identities, forms and census rows bitwise / exact; {teams.Trim()}; {forms.Trim()}; {census.Trim()}"
+        elif m.Success then fail name ($"{m.Groups[1].Value}/{m.Groups[2].Value} passed; {teams.Trim()}; {fails} {re.Result.Trim()}")
         else fail name ($"no summary line (exit {rproc.ExitCode}): {re.Result.Trim()}")
     pullHeaderLeg ()
     // (2) THE EMITTED FORM, both lanes, BY RAW BITS: a generated rank-3
@@ -524,8 +557,8 @@ let runOrbitScatterTests () : BlockResult =
             bodies |> List.iteri (fun bi (f, twin) ->
                 // leaf / middle kernels cycle (+) / radd / rhalf / rmax; the
                 // outer is licensed (the request's gate), its seed nonzero or -0
-                let ks = [ "(+)"; kernels.[(bi + p) % kernels.Length]; kernels.[(bi + p + 1) % kernels.Length] ]
-                let ss = [ seeds.[(bi + 1) % seeds.Length]; seeds.[(2 * bi + p) % seeds.Length]; seeds.[(bi + 2) % seeds.Length] ]
+                let ks = [ "(+)"; kernels[(bi + p) % kernels.Length]; kernels[(bi + p + 1) % kernels.Length] ]
+                let ss = [ seeds[(bi + 1) % seeds.Length]; seeds[(2 * bi + p) % seeds.Length]; seeds[(bi + 2) % seeds.Length] ]
                 add p $"t{p}" (if bi % 2 = 0 then foldReq :: List.tail ks else ks) ss (if bi % 2 = 0 then foldReq else "(+)") (bi % 2 = 1) f twin)
         // comoment3's extent (smoke) with the bench body
         add 171 "t171" [ foldReq; "(+)"; "(+)" ] [ "0.0"; "0.0"; "0.0" ] foldReq false (fun r -> $"{r} * {r}") (fun r m -> $"{r} * {m}")
@@ -569,17 +602,17 @@ let runOrbitScatterTests () : BlockResult =
     // name -> the raw 64-bit pattern of every printed Float64 binding
     let bitsOf (out: string) : Map<string, string> =
         Text.RegularExpressions.Regex.Matches(out.Replace("\r\n", "\n"), @"(?m)^([A-Za-z_][A-Za-z_0-9]*) = [^\n]* #([0-9a-f]{16})$")
-        |> Seq.map (fun m -> (m.Groups.[1].Value, m.Groups.[2].Value))
+        |> Seq.map (fun m -> (m.Groups[1].Value, m.Groups[2].Value))
         |> Map.ofSeq
     // site -> (form, requested, actual) from the run record's `forms` census
     let formsOf (record: string) : Map<string, string * int * int> =
         Text.RegularExpressions.Regex.Matches(record, "\\{\"site\":\"([^\"]+)\",\"form\":\"([^\"]+)\",\"requested\":(\\d+),\"actual\":(\\d+),\"calls\":(\\d+)\\}")
-        |> Seq.map (fun m -> (m.Groups.[1].Value, (m.Groups.[2].Value, int m.Groups.[3].Value, int m.Groups.[4].Value)))
+        |> Seq.map (fun m -> (m.Groups[1].Value, (m.Groups[2].Value, int (m.Groups[3].Value), int (m.Groups[4].Value))))
         |> Map.ofSeq
     let pullCount (text: string) = Text.RegularExpressions.Regex.Matches(text, Text.RegularExpressions.Regex.Escape "blade_scatter::pull3<").Count
     let scatter3Count (text: string) = Text.RegularExpressions.Regex.Matches(text, Text.RegularExpressions.Regex.Escape "blade_scatter::scatter3<").Count
     let llvmScatterCount (text: string) = Text.RegularExpressions.Regex.Matches(text, Text.RegularExpressions.Regex.Escape "; ordered orbit scatter (rank 3").Count
-    let buildPull (lane: string) (pins: (string * string) list) (testMode: bool) (stem: string) : Result<string * string, string> =
+    let buildPull (lane: string) (pins: (string * (string | null)) list) (testMode: bool) (stem: string) : Result<string * string, string> =
         let guards = pins |> List.map (fun (k, v) -> pinEnv k v)
         try
             if testMode then CodeGen.setOmpTestMode true
@@ -593,7 +626,7 @@ let runOrbitScatterTests () : BlockResult =
                     let file = Path.Combine(work, stem + ".cpp")
                     File.WriteAllText(file, cpp)
                     match Build.compileCpp file work with
-                    | Error e -> Error ("compile: " + (if e.Length > 400 then e.Substring(0, 400) else e))
+                    | Error e -> Error ("compile: " + (if (Blade.Build.BuildFailure.text e).Length > 400 then (Blade.Build.BuildFailure.text e).Substring(0, 400) else Blade.Build.BuildFailure.text e))
                     | Ok exe -> Ok (exe, cpp)
                 else
                     match (try EmitLlvm.tryEmitProgramNamed stem ir with ex -> Error ("raised: " + ex.Message)) with
@@ -602,7 +635,7 @@ let runOrbitScatterTests () : BlockResult =
                     let llFile = Path.Combine(work, stem + ".ll")
                     File.WriteAllText(llFile, ll)
                     match Build.compileLlvmProgram llFile work with
-                    | Error e -> Error ("llvm compile: " + (if e.Length > 300 then e.Substring(0, 300) else e))
+                    | Error e -> Error ("llvm compile: " + (if (Blade.Build.BuildFailure.text e).Length > 300 then (Blade.Build.BuildFailure.text e).Substring(0, 300) else Blade.Build.BuildFailure.text e))
                     | Ok exe -> Ok (exe, ll)
             finally
                 if testMode then CodeGen.setOmpTestMode false
@@ -612,21 +645,21 @@ let runOrbitScatterTests () : BlockResult =
     // OMP_THREAD_LIMIT, else none inherited), printing raw bits; returns the
     // output and the run record's text.
     let runAt (exe: string) (threads: string) (limit: string option) : Result<string * string, string> =
-        let record = Path.Combine(work, Path.GetFileNameWithoutExtension(exe) + $"_t{threads}" + (match limit with Some l -> $"_l{l}" | None -> "") + ".json")
+        let record = Path.Combine(work, (Blade.Nullness.fileStem exe) + $"_t{threads}" + (match limit with Some l -> $"_l{l}" | None -> "") + ".json")
         (try File.Delete record with _ -> ())
         let psi = ProcessStartInfo(exe, "")
         psi.RedirectStandardOutput <- true
         psi.RedirectStandardError <- true
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
-        psi.Environment.["OMP_NUM_THREADS"] <- threads
-        psi.Environment.["OMP_DYNAMIC"] <- "false"
+        psi.Environment["OMP_NUM_THREADS"] <- threads
+        psi.Environment["OMP_DYNAMIC"] <- "false"
         (match limit with
-         | Some l -> psi.Environment.["OMP_THREAD_LIMIT"] <- l
+         | Some l -> psi.Environment["OMP_THREAD_LIMIT"] <- l
          | None -> psi.Environment.Remove("OMP_THREAD_LIMIT") |> ignore)
-        psi.Environment.["BLADE_PRINT_BITS"] <- "1"
-        psi.Environment.["BLADE_RUN_RECORD"] <- record
-        use proc = Process.Start(psi)
+        psi.Environment["BLADE_PRINT_BITS"] <- "1"
+        psi.Environment["BLADE_RUN_RECORD"] <- record
+        use proc = Blade.Nullness.startProcess psi
         let o = Blade.Runtime.readToEndOffPool proc.StandardOutput
         let e = Blade.Runtime.readToEndOffPool proc.StandardError
         if not (proc.WaitForExit(300000)) then
@@ -637,10 +670,10 @@ let runOrbitScatterTests () : BlockResult =
     // every pull site's observed team and executed form (omp test mode)
     let teamsOf (out: string) =
         Text.RegularExpressions.Regex.Matches(out, @"\[omp-coverage\] region=a(\d+) teamsz=(\d+) distinct=(\d+) maxth=(\d+) form=(\S+) requested=(\d+) actual=(\d+)")
-        |> Seq.map (fun m -> (int m.Groups.[1].Value, int m.Groups.[2].Value, int m.Groups.[3].Value, m.Groups.[5].Value, int m.Groups.[7].Value))
+        |> Seq.map (fun m -> (int (m.Groups[1].Value), int (m.Groups[2].Value), int (m.Groups[3].Value), m.Groups[5].Value, int (m.Groups[7].Value)))
         |> List.ofSeq
     use _pp = pinEnv "BLADE_PRINT" (String.concat "," pprinted)
-    let commonPins = [ ("BLADE_TILE_TUNE", "pull_min=0"); ("BLADE_ORBIT_FOLD", null); ("BLADE_FOLD_ROW_SLOTS", null) ]
+    let commonPins : (string * (string | null)) list = [ ("BLADE_TILE_TUNE", "pull_min=0"); ("BLADE_ORBIT_FOLD", null); ("BLADE_FOLD_ROW_SLOTS", null) ]
     let caseNames = [ for k in 0 .. pcases - 1 -> $"a{k}" ]
     // THE REFERENCE: the raw patterns of the first run; every later run must
     // reproduce them exactly (missing names fail too)
@@ -654,23 +687,23 @@ let runOrbitScatterTests () : BlockResult =
         | None ->
             let nanKey = $"a{nanAt}"
             let zeroKey = $"a{zeroAt}"
-            let nanBits = Convert.ToUInt64(bits.[nanKey], 16)
+            let nanBits = Convert.ToUInt64(bits[nanKey], 16)
             let isNan = ((nanBits >>> 52) &&& 0x7FFUL) = 0x7FFUL && (nanBits &&& 0xFFFFFFFFFFFFFUL) <> 0UL
-            if not isNan then fail name $"the NaN case a{nanAt} printed #{bits.[nanKey]}, not a NaN pattern"
-            elif bits.[zeroKey] <> "8000000000000000" then fail name $"the signed-zero case a{zeroAt} printed #{bits.[zeroKey]}, not -0.0 (8000000000000000)"
-            elif bits.[$"a{seedZeroAt}"] <> "8000000000000000" then
-                fail name $"""the SEEDLESS signed-zero case a{seedZeroAt} printed #{bits.[$"a{seedZeroAt}"]}, not -0.0 (8000000000000000; G74: the left fold of the cells)"""
-            elif not (bits.ContainsKey "ph") || bits.[$"a{seedNanAt}"] <> bits.["ph"] then
-                fail name $"""the SEEDLESS NaN-head case a{seedNanAt} printed #{bits.[$"a{seedNanAt}"]}, not its first cell's payload #{(match Map.tryFind "ph" bits with Some b -> b | None -> "<missing>")}"""
+            if not isNan then fail name $"the NaN case a{nanAt} printed #{bits[nanKey]}, not a NaN pattern"
+            elif bits[zeroKey] <> "8000000000000000" then fail name $"the signed-zero case a{zeroAt} printed #{bits[zeroKey]}, not -0.0 (8000000000000000)"
+            elif bits[$"a{seedZeroAt}"] <> "8000000000000000" then
+                fail name $"""the SEEDLESS signed-zero case a{seedZeroAt} printed #{bits[$"a{seedZeroAt}"]}, not -0.0 (8000000000000000; G74: the left fold of the cells)"""
+            elif not (bits.ContainsKey "ph") || bits[$"a{seedNanAt}"] <> bits["ph"] then
+                fail name $"""the SEEDLESS NaN-head case a{seedNanAt} printed #{bits[$"a{seedNanAt}"]}, not its first cell's payload #{(match Map.tryFind "ph" bits with Some b -> b | None -> "<missing>")}"""
             else
                 bitsRef <- Some bits
-                pass name $"{detail}; {bits.Count} raw patterns recorded (NaN a{nanAt} #{bits.[nanKey]}, -0.0 a{zeroAt} #8000000000000000)"
+                pass name $"{detail}; {bits.Count} raw patterns recorded (NaN a{nanAt} #{bits[nanKey]}, -0.0 a{zeroAt} #8000000000000000)"
         | Some r ->
-            let diffs = caseNames |> List.filter (fun c -> r.[c] <> bits.[c])
+            let diffs = caseNames |> List.filter (fun c -> r[c] <> bits[c])
             if diffs.IsEmpty then pass name $"{detail}; all {caseNames.Length} raw patterns identical to the reference (NaN payload and -0.0 included)"
             else
                 let c = diffs.Head
-                fail name $"raw bits differ from the reference at {diffs.Length} case(s): {c} #{bits.[c]} vs #{r.[c]}"
+                fail name $"raw bits differ from the reference at {diffs.Length} case(s): {c} #{bits[c]} vs #{r[c]}"
     // (a) the ORDINARY pull build (no instrumentation): T = 1, 3, 8 and a
     // restricted team; bits AND the executed form from the run record
     let pullOrdinaryLeg () =
@@ -710,8 +743,8 @@ let runOrbitScatterTests () : BlockResult =
     // (the seedless all -0.0 and NaN-head cases included, gap G74)
     for g in [ 1; 3; 8 ] do
         let name = $"pull build, scatter_g={g}, at T = 8: {pcases} cases, raw bits == the reference"
-        let pins = [ ("BLADE_TILE_TUNE", $"pull_min=0,scatter_g={g}"); ("BLADE_ORBIT_FOLD", null); ("BLADE_FOLD_ROW_SLOTS", null)
-                     ("BLADE_OMP_THREADS", null); ("BLADE_ORBIT_PULL", null); ("BLADE_ORBIT_SCATTER", null) ]
+        let pins : (string * (string | null)) list = [ ("BLADE_TILE_TUNE", $"pull_min=0,scatter_g={g}"); ("BLADE_ORBIT_FOLD", null); ("BLADE_FOLD_ROW_SLOTS", null)
+                                                       ("BLADE_OMP_THREADS", null); ("BLADE_ORBIT_PULL", null); ("BLADE_ORBIT_SCATTER", null) ]
         match buildPull "cpp" pins false $"opull_g{g}" with
         | Error e -> fail name e
         | Ok (exe, cpp) ->
@@ -740,17 +773,17 @@ let runOrbitScatterTests () : BlockResult =
             let teams = teamsOf out
             let wrong =
                 teams |> List.filter (fun (k, tz, d, form, actual) ->
-                    let want = min t pexts.[k]
+                    let want = min t (pexts[k])
                     tz <> want || d <> want || actual <> want || form <> (if want > 1 then "row-pull" else "serial-leaf3"))
             if teams.Length <> pcases then fail name $"{teams.Length} observed pull team(s), wanted {pcases}"
             elif not wrong.IsEmpty then
                 let (k, tz, d, form, actual) = wrong.Head
-                fail name $"pull team / form not min(T, p): a{k} (p = {pexts.[k]}) teamsz={tz} distinct={d} form={form} actual={actual} at T = {t}"
+                fail name $"pull team / form not min(T, p): a{k} (p = {pexts[k]}) teamsz={tz} distinct={d} form={form} actual={actual} at T = {t}"
             else compareBits name out $"every e<k> true; {teams.Length} teams observed = min(T, p), each [omp-coverage] line naming its executed form"
     pullTeamLeg ()
     // (c)-(e) the other C++ forms, (f) the LLVM lane -- which has no thread
     // runtime, so its comparator is its SERIAL rank-3 scatter, not a pull
-    let others =
+    let others : (string * string * (string * (string | null)) list * (string -> string option)) list =
         [ ("C++ BLADE_ORBIT_PULL=0 (threads on: the walk's other strict forms)", "cpp", [ ("BLADE_OMP_THREADS", null); ("BLADE_ORBIT_PULL", "0"); ("BLADE_ORBIT_SCATTER", null) ], (fun (t: string) -> if pullCount t <> 0 then Some "a pull3 site with the knob off" else None))
           ("C++ BLADE_OMP_THREADS=1 (the serial scatter)", "cpp", [ ("BLADE_OMP_THREADS", "1"); ("BLADE_ORBIT_PULL", null); ("BLADE_ORBIT_SCATTER", null) ], (fun t -> if pullCount t <> 0 then Some "a pull3 site with threads off" elif scatter3Count t <> pcases then Some $"{scatter3Count t} scatter3 site(s), wanted {pcases}" else None))
           ("C++ walk (BLADE_ORBIT_SCATTER=0, BLADE_FOLD_ROW_SLOTS=0)", "cpp", [ ("BLADE_OMP_THREADS", null); ("BLADE_ORBIT_PULL", null); ("BLADE_ORBIT_SCATTER", "0"); ("BLADE_FOLD_ROW_SLOTS", "0") ], (fun t -> if pullCount t + scatter3Count t <> 0 then Some "a scatter site with the scatter off" else None))
@@ -810,7 +843,7 @@ let runOrbitScatterTests () : BlockResult =
         let src = sb.ToString()
         let names = [ "s0"; "w0"; "s1"; "w1"; "s2"; "w2"; "s3"; "w3"; "h2"; "h3" ]
         use _sp = pinEnv "BLADE_PRINT" (String.concat "," names)
-        let sbuilds =
+        let sbuilds : (string * (string | null) * (string | null) * int) list =
             [ ("cpp", "scatter_g=1", null, 2); ("cpp", "scatter_g=3,scatter_b=8", null, 2); ("cpp", null, null, 2); ("cpp", "scatter_g=8", null, 2)
               ("cpp", null, "0", 0)
               ("llvm", "scatter_g=1", null, 2); ("llvm", "scatter_g=3,scatter_b=8", null, 2); ("llvm", null, null, 2); ("llvm", "scatter_g=8", null, 2)
@@ -819,7 +852,7 @@ let runOrbitScatterTests () : BlockResult =
         let mutable sir : Blade.IR.IRProgram option = None
         for (lane, tune, knob, routesPerRank) in sbuilds do
             n <- n + 1
-            let label = $"""{(if lane = "cpp" then "C++" else "LLVM")} {(if knob = "0" then "walk (BLADE_ORBIT_SCATTER=0)" elif isNull tune then "scatter_g=4" else tune)}"""
+            let label = $"""{(if lane = "cpp" then "C++" else "LLVM")} {(if knob = "0" then "walk (BLADE_ORBIT_SCATTER=0)" else (match tune with null -> "scatter_g=4" | t -> t))}"""
             let name = $"G74 seedless folds, {label}: all -0.0 -> 8000000000000000, NaN head kept, == the walk twins and the reference (raw bits)"
             if lane = "llvm" && not llvmOn then skip name "no clang (BLADE_LLVM_CLANG)"
             else
@@ -837,25 +870,25 @@ let runOrbitScatterTests () : BlockResult =
             if not missing.IsEmpty then fail name $"""no raw bits for {String.concat ", " missing}"""
             else
             let isNan (b: string) = let u = Convert.ToUInt64(b, 16) in ((u >>> 52) &&& 0x7FFUL) = 0x7FFUL && (u &&& 0xFFFFFFFFFFFFFUL) <> 0UL
-            let twinBad = [ 0 .. 3 ] |> List.filter (fun k -> bits.[$"s{k}"] <> bits.[$"w{k}"])
+            let twinBad = [ 0 .. 3 ] |> List.filter (fun k -> bits[$"s{k}"] <> bits[$"w{k}"])
             if not twinBad.IsEmpty then
                 let k = twinBad.Head
-                fail name $"""s{k} #{bits.[$"s{k}"]} differs from its walk twin #{bits.[$"w{k}"]}"""
-            elif bits.["s0"] <> "8000000000000000" || bits.["s1"] <> "8000000000000000" then
-                fail name $"""the seedless all -0.0 folds must be -0.0 exactly: s0 #{bits.["s0"]}, s1 #{bits.["s1"]} (0000000000000000 is the former +0.0 seed)"""
-            elif not (isNan bits.["h2"] && isNan bits.["h3"]) then fail name "the NaN pools' first cells are not NaN (the probe would not test the head)"
-            elif bits.["s2"] <> bits.["h2"] || bits.["s3"] <> bits.["h3"] then
-                fail name $"""the NaN head's payload must survive: s2 #{bits.["s2"]} vs first cell #{bits.["h2"]}, s3 #{bits.["s3"]} vs #{bits.["h3"]}"""
+                fail name $"""s{k} #{bits[$"s{k}"]} differs from its walk twin #{bits[$"w{k}"]}"""
+            elif bits["s0"] <> "8000000000000000" || bits["s1"] <> "8000000000000000" then
+                fail name $"""the seedless all -0.0 folds must be -0.0 exactly: s0 #{bits["s0"]}, s1 #{bits["s1"]} (0000000000000000 is the former +0.0 seed)"""
+            elif not (isNan (bits["h2"]) && isNan (bits["h3"])) then fail name "the NaN pools' first cells are not NaN (the probe would not test the head)"
+            elif bits["s2"] <> bits["h2"] || bits["s3"] <> bits["h3"] then
+                fail name $"""the NaN head's payload must survive: s2 #{bits["s2"]} vs first cell #{bits["h2"]}, s3 #{bits["s3"]} vs #{bits["h3"]}"""
             else
             match sref with
             | None ->
                 sref <- Some bits
                 (match (try lower src with _ -> Error "") with Ok ir -> sir <- Some ir | Error _ -> ())
-                pass name $"""s0 = s1 = -0.0 (#8000000000000000); s2 / s3 carry the first cell's NaN #{bits.["h2"]}; every s<k> == its walk twin; {rc} scatter site(s)"""
+                pass name $"""s0 = s1 = -0.0 (#8000000000000000); s2 / s3 carry the first cell's NaN #{bits["h2"]}; every s<k> == its walk twin; {rc} scatter site(s)"""
             | Some r ->
-                let diffs = names |> List.filter (fun c -> r.[c] <> bits.[c])
+                let diffs = names |> List.filter (fun c -> r[c] <> bits[c])
                 if diffs.IsEmpty then pass name $"all {names.Length} raw patterns identical to the reference build; {rc} scatter site(s)"
-                else fail name $"raw bits differ from the reference at {diffs.Head}: #{bits.[diffs.Head]} vs #{r.[diffs.Head]}"
+                else fail name $"raw bits differ from the reference at {diffs.Head}: #{bits[diffs.Head]} vs #{r[diffs.Head]}"
         let iname = "G74 seedless folds, interpreter: -0.0 and nan, the reference's decimal text"
         match sir with
         | None -> skip iname "no reference build"
@@ -866,7 +899,7 @@ let runOrbitScatterTests () : BlockResult =
             | Ok res ->
                 let ls =
                     res.Stdout.Replace("\r\n", "\n").Split('\n')
-                    |> Array.choose (fun l -> let m = Text.RegularExpressions.Regex.Match(l, @"^([a-z0-9]+) = (.*)$") in if m.Success then Some (m.Groups.[1].Value, m.Groups.[2].Value) else None)
+                    |> Array.choose (fun l -> let m = Text.RegularExpressions.Regex.Match(l, @"^([a-z0-9]+) = (.*)$") in if m.Success then Some (m.Groups[1].Value, m.Groups[2].Value) else None)
                     |> Map.ofArray
                 let want = [ for c in [ "s0"; "w0"; "s1"; "w1" ] -> (c, "-0.0") ] @ [ for c in [ "s2"; "w2"; "s3"; "w3" ] -> (c, "nan") ]
                 let bad = want |> List.filter (fun (c, v) -> Map.tryFind c ls <> Some v)
@@ -899,7 +932,7 @@ let runOrbitScatterTests () : BlockResult =
             out.Replace("\r\n", "\n").Split('\n')
             |> Array.choose (fun l ->
                 let m = Text.RegularExpressions.Regex.Match(l, @"^([A-Za-z_][A-Za-z_0-9]*) = (.*)$")
-                if m.Success then Some (m.Groups.[1].Value, m.Groups.[2].Value) else None)
+                if m.Success then Some (m.Groups[1].Value, m.Groups[2].Value) else None)
             |> Map.ofArray
         use _sp0 = pinEnv "BLADE_FP_REPRO" null
         use _sc0 = pinEnv "BLADE_FP_CONTRACT" null
@@ -919,7 +952,7 @@ let runOrbitScatterTests () : BlockResult =
         use _pr = pinEnv "BLADE_PRINT" (String.concat "," (names @ [ "lic" ]))
         let llvmDefines (ll: string) =
             Text.RegularExpressions.Regex.Matches(ll.Replace("\r\n", "\n"), @"(?ms)^define [^\n]*?@([A-Za-z_0-9.]+)\(.*?^\}")
-            |> Seq.map (fun m -> (m.Groups.[1].Value, m.Value)) |> List.ofSeq
+            |> Seq.map (fun m -> (m.Groups[1].Value, m.Value)) |> List.ofSeq
         let mutable reproIr : Blade.IR.IRProgram option = None
         for lane in [ "cpp"; "llvm" ] do
             let name = $"""G74 route, {(if lane = "cpp" then "C++" else "LLVM")} default build: folds in `where repro` functions are strict (cancellation 1.0, all -0.0 -> -0.0, plain and joined; raw bits) and take no licensed form"""
@@ -966,11 +999,11 @@ let runOrbitScatterTests () : BlockResult =
             | Error e -> fail name ("run: " + e)
             | Ok (out, _) ->
             let bits = bitsOf out
-            let bad = names |> List.filter (fun k -> Map.tryFind k bits <> Some want.[k])
+            let bad = names |> List.filter (fun k -> Map.tryFind k bits <> Some (want[k]))
             if bad.IsEmpty then pass name $"""c = jb = 1.0 (#3ff0000000000000), n = ja = -0.0 (#8000000000000000); {(if lane = "cpp" then "the one simd reduction is `lic`" else "no `reassoc` outside main")}"""
             else
                 let k = bad.Head
-                fail name $"""{k} #{(match Map.tryFind k bits with Some b -> b | None -> "<missing>")}, wanted #{want.[k]}"""
+                fail name $"""{k} #{(match Map.tryFind k bits with Some b -> b | None -> "<missing>")}, wanted #{want[k]}"""
         let iname = "G74 route, interpreter: folds in `where repro` functions print 1.0 / -0.0 / -0.0 / 1.0"
         match reproIr with
         | None -> skip iname "no reference build"
@@ -981,9 +1014,9 @@ let runOrbitScatterTests () : BlockResult =
             | Ok res ->
                 let ls = linesOfOut res.Stdout
                 let expectTxt = Map.ofList [ ("c", "1.0"); ("n", "-0.0"); ("ja", "-0.0"); ("jb", "1.0") ]
-                let bad = names |> List.filter (fun k -> Map.tryFind k ls <> Some expectTxt.[k])
+                let bad = names |> List.filter (fun k -> Map.tryFind k ls <> Some (expectTxt[k]))
                 if bad.IsEmpty then pass iname "c = jb = 1.0, n = ja = -0.0 (the ordered chain)"
-                else fail iname $"""{bad.Head} = {(match Map.tryFind bad.Head ls with Some x -> x | None -> "<missing>")}, wanted {expectTxt.[bad.Head]}"""
+                else fail iname $"""{bad.Head} = {(match Map.tryFind bad.Head ls with Some x -> x | None -> "<missing>")}, wanted {expectTxt[bad.Head]}"""
         // (2) the licensed route's seeds: base in the default build, identity under REPRO
         let licSrc =
             "type V = Idx<7>\ntype Obs = Idx<3>\ntype I = Idx<1003>\ntype R = Idx<5>\n"
@@ -1018,15 +1051,18 @@ let runOrbitScatterTests () : BlockResult =
             if repro && not negZero then fail name "no identity seed in the REPRO emission (the strict route would keep +0.0)"
             elif not repro && negZero then fail name "a -0.0 seed in the LICENSED emission (the base seed must be kept byte for byte)"
             else pass name (if repro then "identity seeds present" else "no -0.0 anywhere in the emission")
-        // (3) the empty deferred fold: its identity on the strict route, the base on the licensed one
+        // (3) the empty deferred fold. It returned its seed (the identity on the
+        // strict route, the base on the licensed one) until design-finding note
+        // 4 (ruled 2026-12-19): an unseeded fold over no cells fails BL8003,
+        // stored or deferred, on every route and in every lane. The operand is
+        // empty at run time (a written Idx<0> / [] is BL3039).
         let emptySrc =
-            "type Z = Idx<0>\nlet empty: Array<Float64 like Z> = []\n"
+            "let n0 = Int64(floor(0.5))\nlet empty = Float64(0..n0) |> compute\n"
             + "let s = reduce(method_for(empty) <@> lambda(q) -> q * 1.0, (+))\n"
         use _pe = pinEnv "BLADE_PRINT" "s"
         for (lane, repro) in [ ("cpp", true); ("cpp", false); ("llvm", true); ("llvm", false) ] do
             let lname = if lane = "cpp" then "C++" else "LLVM"
-            let wantBits = if repro then "8000000000000000" else "0000000000000000"
-            let name = $"""G74 route, {lname} {(if repro then "REPRO" else "default")}: an EMPTY deferred unseeded fold is #{wantBits}"""
+            let name = $"""G74 route, {lname} {(if repro then "REPRO" else "default")}: an EMPTY deferred unseeded fold fails BL8003"""
             if lane = "llvm" && not llvmOn then skip name "no clang (BLADE_LLVM_CLANG)"
             else
             use _rp = pinEnv "BLADE_FP_REPRO" (if repro then "1" else null)
@@ -1036,11 +1072,9 @@ let runOrbitScatterTests () : BlockResult =
             | Error e -> fail name e
             | Ok (exe, _) ->
             match runAt exe "1" None with
-            | Error e -> fail name ("run: " + e)
-            | Ok (out, _) ->
-            match Map.tryFind "s" (bitsOf out) with
-            | Some b when b = wantBits -> pass name $"s = #{b}"
-            | other -> fail name $"""s = #{(match other with Some b -> b | None -> "<missing>")}, wanted #{wantBits}"""
+            | Error e when e.Contains "BL8003" -> pass name "aborts BL8003"
+            | Error e -> fail name ("run failed without BL8003: " + e)
+            | Ok (out, _) -> fail name ("ran to completion, wanted BL8003: " + out.Trim())
         // (4) THE EFFECTIVE ROUTE, witnessed in every lane (W4B-D; the second
         // Codex look of W4-3, NEW 1 / NEW 2 / scope): one program per case,
         // built C++ and LLVM and run through the interpreter, in the default
@@ -1197,7 +1231,7 @@ let runOrbitScatterTests () : BlockResult =
         // (4f) the EMPTY deferred fold in the DEFAULT interpreter: the licensed
         // base seed, +0.0 (the compiled default lanes are pinned above; the
         // REPRO interpreter below)
-        let edName = "G74 route, interpreter (default-lowered): an EMPTY deferred unseeded fold prints 0.0"
+        let edName = "G74 route, interpreter (default-lowered): an EMPTY deferred unseeded fold fails BL8003"
         // (4g) G80 twin hygiene (second look of W4B-D, finding 2): a named
         // kernel whose body lifts a lambda capturing its PARAMETER, folded in a
         // repro body -- the twin shares the parameter ids, so the capture binds
@@ -1246,23 +1280,21 @@ let runOrbitScatterTests () : BlockResult =
             | Error e -> fail edName ("lower: " + e)
             | Ok ir ->
                 match (try Ok (Blade.Interp.Run.runProgram ir "oempty_interp_d" Blade.Interp.Value.defaultLimits) with ex -> Error ex.Message) with
-                | Error e -> fail edName ("interpreter raised: " + e)
-                | Ok res ->
-                    match Map.tryFind "s" (linesOfOut res.Stdout) with
-                    | Some "0.0" -> pass edName "s = 0.0"
-                    | other -> fail edName $"""s = {(match other with Some x -> x | None -> "<missing>")}, wanted 0.0"""
+                | Error e when e.Contains "BL8003" -> pass edName "the interpreter raised BL8003"
+                | Error e -> fail edName ("interpreter raised without BL8003: " + e)
+                | Ok res when res.ExitCode <> 0 && (res.Stdout + res.Stderr).Contains "BL8003" -> pass edName "aborts BL8003"
+                | Ok res -> fail edName $"wanted BL8003, got exit {res.ExitCode}: {res.Stdout.Trim()} {res.Stderr.Trim()}"
         edProbe ()
-        let ename = "G74 route, interpreter (REPRO-lowered): an EMPTY deferred unseeded fold prints -0.0"
+        let ename = "G74 route, interpreter (REPRO-lowered): an EMPTY deferred unseeded fold fails BL8003"
         use _rp = pinEnv "BLADE_FP_REPRO" "1"
         match (try lower emptySrc with ex -> Error ex.Message) with
         | Error e -> fail ename ("lower: " + e)
         | Ok ir ->
             match (try Ok (Blade.Interp.Run.runProgram ir "oempty_interp" Blade.Interp.Value.defaultLimits) with ex -> Error ex.Message) with
-            | Error e -> fail ename ("interpreter raised: " + e)
-            | Ok res ->
-                match Map.tryFind "s" (linesOfOut res.Stdout) with
-                | Some "-0.0" -> pass ename "s = -0.0"
-                | other -> fail ename $"""s = {(match other with Some x -> x | None -> "<missing>")}, wanted -0.0"""
+            | Error e when e.Contains "BL8003" -> pass ename "the interpreter raised BL8003"
+            | Error e -> fail ename ("interpreter raised without BL8003: " + e)
+            | Ok res when res.ExitCode <> 0 && (res.Stdout + res.Stderr).Contains "BL8003" -> pass ename "aborts BL8003"
+            | Ok res -> fail ename $"wanted BL8003, got exit {res.ExitCode}: {res.Stdout.Trim()} {res.Stderr.Trim()}"
     routeLeg ()
     // ---- THE ROW ORBIT ACTION (round 3, D-P2 / gap G73) ---------------------
     // A generated program of rank-2 ROW ACTIONS `a<k> = method_for(range<V>)
@@ -1304,7 +1336,7 @@ let runOrbitScatterTests () : BlockResult =
               (fun r -> $"{r} * v{p}(j)"), (fun r m -> $"if {m} > 1.0e300 then 0.0 else {r} * v{p}(j)")
               (fun r -> $"{r} * (v{p}(j) - y{p}(i))"), (fun r m -> $"if {m} > 1.0e300 then 0.0 else {r} * (v{p}(j) - y{p}(i))")
               (fun r -> $"({r} - y{p}(i)) * v{p}(j) * v{p}(i)"), (fun r m -> $"if {m} > 1.0e300 then 0.0 else ({r} - y{p}(i)) * v{p}(j) * v{p}(i)") ]
-        let add (p: int) (pool: string) (kern: string) (seed: string) (body: string) (twin: string) =
+        let add (p: int) (_pool: string) (kern: string) (seed: string) (body: string) (twin: string) =
             let mk (b: string) = $"method_for(range<V{p}>) <@> lambda(i) -> reduce(method_for(range<V{p}>) <@> lambda(j) -> {b}, {kern}, {seed}) |> compute"
             sb.Append($"let a{k} = {mk body}\n") |> ignore
             sb.Append($"let b{k} = {mk twin}\n") |> ignore
@@ -1318,8 +1350,8 @@ let runOrbitScatterTests () : BlockResult =
             sb.Append($"let y{p} = method_for(range<V{p}>) <@> lambda(i) -> Float64((i * 3) %% 5) * 0.47 + 0.125 / Float64(i + 1) |> compute\n") |> ignore
         for p in ps do
             aBodies p |> List.iteri (fun bi (f, twin) ->
-                let kern = aKernels.[(bi + p) % aKernels.Length]
-                let seed = aSeeds.[(2 * bi + p) % aSeeds.Length]
+                let kern = aKernels[(bi + p) % aKernels.Length]
+                let seed = aSeeds[(2 * bi + p) % aSeeds.Length]
                 add p $"g{p}" kern seed (f $"g{p}(i, j)") (twin $"g{p}(i, j)" $"g{p}(j, i)"))
         // the S(j, i) read order
         add 13 "g13" "rhalf" "0.75" "g13(j, i) * v13(j)" "if g13(i, j) > 1.0e300 then 0.0 else g13(j, i) * v13(j)"
@@ -1361,12 +1393,12 @@ let runOrbitScatterTests () : BlockResult =
         out.Replace("\r\n", "\n").Split('\n')
         |> Array.choose (fun l ->
             let m = Text.RegularExpressions.Regex.Match(l, @"^([A-Za-z_][A-Za-z_0-9]*) = (.*)$")
-            if m.Success then Some (m.Groups.[1].Value, m.Groups.[2].Value) else None)
+            if m.Success then Some (m.Groups[1].Value, m.Groups[2].Value) else None)
         |> Map.ofArray
     let stripBits (s: string) = Text.RegularExpressions.Regex.Replace(s, @" #[0-9a-f]{16}", "")
-    let actionPins = [ ("BLADE_FP_REPRO", "1"); ("BLADE_FP_CONTRACT", "off"); ("BLADE_OMP_THREADS", "1"); ("BLADE_PRINT", String.concat "," aprinted)
-                       ("BLADE_ORBIT_FOLD", null); ("BLADE_FOLD_ROW_SLOTS", null); ("BLADE_ORBIT_SCATTER", null) ]
-    let buildAction (lane: string) (pins: (string * string) list) (stem: string) : Result<string * string * Blade.IR.IRProgram, string> =
+    let actionPins : (string * (string | null)) list = [ ("BLADE_FP_REPRO", "1"); ("BLADE_FP_CONTRACT", "off"); ("BLADE_OMP_THREADS", "1"); ("BLADE_PRINT", String.concat "," aprinted)
+                                                         ("BLADE_ORBIT_FOLD", null); ("BLADE_FOLD_ROW_SLOTS", null); ("BLADE_ORBIT_SCATTER", null) ]
+    let buildAction (lane: string) (pins: (string * (string | null)) list) (stem: string) : Result<string * string * Blade.IR.IRProgram, string> =
         let guards = pins |> List.map (fun (k, v) -> pinEnv k v)
         try
             match (try lower asrc with ex -> Error ("lower raised: " + ex.Message)) with
@@ -1378,7 +1410,7 @@ let runOrbitScatterTests () : BlockResult =
                 let file = Path.Combine(work, stem + ".cpp")
                 File.WriteAllText(file, cpp)
                 match Build.compileCpp file work with
-                | Error e -> Error ("compile: " + (if e.Length > 400 then e.Substring(0, 400) else e))
+                | Error e -> Error ("compile: " + (if (Blade.Build.BuildFailure.text e).Length > 400 then (Blade.Build.BuildFailure.text e).Substring(0, 400) else Blade.Build.BuildFailure.text e))
                 | Ok exe -> Ok (exe, cpp, ir)
             else
                 match (try EmitLlvm.tryEmitProgramNamed stem ir with ex -> Error ("raised: " + ex.Message)) with
@@ -1387,12 +1419,12 @@ let runOrbitScatterTests () : BlockResult =
                 let llFile = Path.Combine(work, stem + ".ll")
                 File.WriteAllText(llFile, ll)
                 match Build.compileLlvmProgram llFile work with
-                | Error e -> Error ("llvm compile: " + (if e.Length > 300 then e.Substring(0, 300) else e))
+                | Error e -> Error ("llvm compile: " + (if (Blade.Build.BuildFailure.text e).Length > 300 then (Blade.Build.BuildFailure.text e).Substring(0, 300) else Blade.Build.BuildFailure.text e))
                 | Ok exe -> Ok (exe, ll, ir)
         finally
             for g in List.rev guards do g.Dispose()
     // (lane, extra pins, label, expected action routes)
-    let actionBuilds =
+    let actionBuilds : (string * (string * (string | null)) list * string * int) list =
         [ ("cpp", [ ("BLADE_TILE_TUNE", null); ("BLADE_ORBIT_ACTIONS", null) ], "C++ action, default (scatter_g=4)", acases + 3)
           ("cpp", [ ("BLADE_TILE_TUNE", "scatter_g=1"); ("BLADE_ORBIT_ACTIONS", null) ], "C++ action, scatter_g=1", acases + 3)
           ("cpp", [ ("BLADE_TILE_TUNE", "scatter_g=3,scatter_b=8"); ("BLADE_ORBIT_ACTIONS", null) ], "C++ action, scatter_g=3, scatter_b=8", acases + 3)
@@ -1427,45 +1459,45 @@ let runOrbitScatterTests () : BlockResult =
         let missing = (caseKeys @ [ "wmn"; "bseedless"; "bnan"; "vnh" ]) |> List.filter (fun c -> not (ls.ContainsKey c))
         if not missing.IsEmpty then fail name $"""not printed: {String.concat ", " (List.truncate 4 missing)}"""
         else
-        let twinDiff = [ for k in 0 .. acases - 1 do if ls.[$"a{k}"] <> ls.[$"b{k}"] then yield k ]
+        let twinDiff = [ for k in 0 .. acases - 1 do if ls[$"a{k}"] <> ls[$"b{k}"] then yield k ]
         // the seedless witness (G74, FIXED): -0.0 in every row, the left fold
         // of the cells (it was +0.0, the checker's former seed), equal to its
         // walk twin; the NaN head: every row the first cell's NaN pattern
         let seedlessOk =
-            ls.["aseedless"] = ls.["bseedless"]
-            && ls.["aseedless"] = "[" + String.concat ", " (List.replicate 13 "-0.0 #8000000000000000") + "]"
+            ls["aseedless"] = ls["bseedless"]
+            && ls["aseedless"] = "[" + String.concat ", " (List.replicate 13 "-0.0 #8000000000000000") + "]"
         let nanHeadOk =
-            let head = ls.["vnh"]
-            ls.["anan"] = ls.["bnan"] && head.StartsWith "nan #"
-            && ls.["anan"] = "[" + String.concat ", " (List.replicate 13 head) + "]"
-        let bitsShown = ls.[$"a0"].Contains " #"
-        let amnOk = ls.["amn"] = "[1.0 #3ff0000000000000, 1.0 #3ff0000000000000, 1.0 #3ff0000000000000]"
-        let wmnOk = ls.["wmn"] = "3.0 #4008000000000000"
-        let nanOk = ls.[$"a{acases - 2}"].Contains "nan"
+            let head = ls["vnh"]
+            ls["anan"] = ls["bnan"] && head.StartsWith "nan #"
+            && ls["anan"] = "[" + String.concat ", " (List.replicate 13 head) + "]"
+        let bitsShown = ls[$"a0"].Contains " #"
+        let amnOk = ls["amn"] = "[1.0 #3ff0000000000000, 1.0 #3ff0000000000000, 1.0 #3ff0000000000000]"
+        let wmnOk = ls["wmn"] = "3.0 #4008000000000000"
+        let nanOk = ls[$"a{acases - 2}"].Contains "nan"
         let zeroOk =
-            let z = ls.[$"a{acases - 1}"]
+            let z = ls[$"a{acases - 1}"]
             z.StartsWith "[-0.0 #8000000000000000" && not (z.Contains "#0000000000000000")
         if not bitsShown then fail name "no raw bits printed (BLADE_PRINT_BITS)"
         elif not twinDiff.IsEmpty then
             let k = twinDiff.Head
-            fail name ($"a{k} differs from its walk-forced twin b{k}: " + ls.[$"a{k}"] + " vs " + ls.[$"b{k}"])
-        elif not seedlessOk then fail name ("the SEEDLESS all -0.0 witness must be -0.0 in every row (the left fold of the cells; G74) and equal its walk twin: aseedless = " + ls.["aseedless"] + " / bseedless = " + ls.["bseedless"])
-        elif not nanHeadOk then fail name ("the SEEDLESS NaN-head rows must each carry the first cell's NaN (" + ls.["vnh"] + ") and equal their walk twin: anan = " + ls.["anan"] + " / bnan = " + ls.["bnan"])
-        elif not amnOk then fail name ("the mixed-nest row action must be the ascending chain, every row exactly 1.0: amn = " + ls.["amn"])
-        elif not wmnOk then fail name ("the weighted walk over the mixed-nest rows must be 3.0: wmn = " + ls.["wmn"])
+            fail name ($"a{k} differs from its walk-forced twin b{k}: " + ls[$"a{k}"] + " vs " + ls[$"b{k}"])
+        elif not seedlessOk then fail name ("the SEEDLESS all -0.0 witness must be -0.0 in every row (the left fold of the cells; G74) and equal its walk twin: aseedless = " + ls["aseedless"] + " / bseedless = " + ls["bseedless"])
+        elif not nanHeadOk then fail name ("the SEEDLESS NaN-head rows must each carry the first cell's NaN (" + ls["vnh"] + ") and equal their walk twin: anan = " + ls["anan"] + " / bnan = " + ls["bnan"])
+        elif not amnOk then fail name ("the mixed-nest row action must be the ascending chain, every row exactly 1.0: amn = " + ls["amn"])
+        elif not wmnOk then fail name ("the weighted walk over the mixed-nest rows must be 3.0: wmn = " + ls["wmn"])
         elif not nanOk then fail name "the NaN pool's action must print nan"
-        elif not zeroOk then fail name ("the all -0.0 action must keep its sign in every row: " + ls.[$"a{acases - 1}"])
+        elif not zeroOk then fail name ("the all -0.0 action must keep its sign in every row: " + ls[$"a{acases - 1}"])
         else
         match actionRef with
         | None ->
             actionRef <- Some ls
             pass name $"every a<k> line byte-identical to its walk twin (raw bits); amn = three exact 1.0 (ascending chains); NaN and -0.0 rows right; {rc} action site(s)"
         | Some r ->
-            let diffs = caseKeys |> List.filter (fun c -> r.[c] <> ls.[c])
+            let diffs = caseKeys |> List.filter (fun c -> r[c] <> ls[c])
             if diffs.IsEmpty then pass name $"every a<k> == its walk twin AND the reference build, raw bits; {rc} action site(s)"
             else
                 let c = diffs.Head
-                fail name $"raw bits differ from the reference at {diffs.Length} case(s): {c} = {ls.[c]} vs {r.[c]}"
+                fail name $"raw bits differ from the reference at {diffs.Length} case(s): {c} = {ls[c]} vs {r[c]}"
     // the interpreter (the oracle): the same decimal text as the reference
     let interpName = $"interpreter (the walk): {acases} actions print the reference build's decimal text"
     match actionRef, actionIr with
@@ -1477,11 +1509,11 @@ let runOrbitScatterTests () : BlockResult =
             | Ok res when res.ExitCode <> 0 -> fail interpName ($"interpreter exit {res.ExitCode}: {res.Stderr.Trim()}")
             | Ok res ->
                 let ls = linesOf res.Stdout
-                let diffs = (caseKeys @ [ "wmn" ]) |> List.filter (fun c -> not (ls.ContainsKey c) || ls.[c] <> stripBits r.[c])
+                let diffs = (caseKeys @ [ "wmn" ]) |> List.filter (fun c -> not (ls.ContainsKey c) || ls[c] <> stripBits (r[c]))
                 if diffs.IsEmpty then pass interpName "every a<k>, amn and wmn line equal (decimal, 15 significant digits: the interpreter has no bit channel)"
                 else
                     let c = diffs.Head
-                    fail interpName $"""{diffs.Length} line(s) differ: {c} = {(match Map.tryFind c ls with Some v -> v | None -> "<missing>")} vs {stripBits r.[c]}"""
+                    fail interpName $"""{diffs.Length} line(s) differ: {c} = {(match Map.tryFind c ls with Some v -> v | None -> "<missing>")} vs {stripBits (r[c])}"""
         finally
             for g in List.rev guards do g.Dispose()
     | _ -> skip interpName "no reference build"

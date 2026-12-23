@@ -1,0 +1,34 @@
+// TEST: A Returned Parameter Is The Callers Own
+// A parameter without `mut`, a row of one, and a choice of two, handed back:
+// each is a copy at the caller (formalism 2.7, ledger G364), at top level and
+// in a function body, for a generic function too.
+type I = Idx<3>
+type J = Idx<2>
+let a0: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let b0: Array<Float64 like I> = [4.0, 5.0, 6.0]
+let m: Array<Float64 like J, I> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+function pass(x) = x
+function row(g: Array<Float64 like J, I>, j: Nat<J>) -> Array<Float64 like I> = g(j)
+function pick(c: Bool, x: Array<Float64 like I>, y: Array<Float64 like I>) -> Array<Float64 like I> = if c then x else y
+let mut p = pass(a0)
+p(0) = 10.0
+let mut r = row(m, 1)
+r(0) = 40.0
+let mut q = pick(a0(0) < b0(0), a0, b0)
+q(2) = 30.0
+function inside() -> Float64 = {
+    let mut x: Array<Float64 like I> = [1.0, 2.0, 3.0]
+    let y = pass(x)
+    let mut z = pass(x)
+    x(0) = 7.0
+    z(1) = 9.0
+    x(0) * 100.0 + x(1) * 10.0 + y(0)
+}
+let t = inside()
+// EXPECT: a0 = [1.0, 2.0, 3.0]
+// EXPECT: b0 = [4.0, 5.0, 6.0]
+// EXPECT: m = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: p = [10.0, 2.0, 3.0]
+// EXPECT: r = [40.0, 5.0, 6.0]
+// EXPECT: q = [1.0, 2.0, 30.0]
+// EXPECT: t = 721.0

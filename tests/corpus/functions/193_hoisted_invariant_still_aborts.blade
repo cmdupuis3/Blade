@@ -7,7 +7,11 @@
 // invariant itself reads.
 from stats import mean
 function shift(x: T^1, y: T^1) -> T^1 = x - mean(y)
-let x = Float64([1.0, 2.0, 3.0])
-let none: Array<Float64 like Idx<0>> = []
+// x is run-time shaped too: a static-shaped x sharing T with the run-time-empty argument bakes that argument at x's extent (a reported defect).
+let m = Int64(floor(3.5))
+let x = Float64(1..(m + 1)) |> compute
+// Migrated by design-finding note 4 (ruled 2026-12-19): the empty operand is empty at run time (a written Idx<0> / [] is BL3039).
+let n0 = Int64(floor(0.5))
+let none = Float64(0..n0) |> compute
 let out = shift(x, none)
 // ABORT: BL8003

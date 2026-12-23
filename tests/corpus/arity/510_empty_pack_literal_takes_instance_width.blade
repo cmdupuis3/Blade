@@ -1,0 +1,16 @@
+// TEST: the empty-pack arm's literal takes a Float32 instance's width
+// The arm `| 0 -> 1.0` of an arity-polymorphic function is its own
+// zero-parameter specialization, which no instance's types reach: its literal
+// stayed a Float64 at a Float32 instance and g++ refused the narrowing
+// (BL9002, ledger G455). The literal is now the value at its calls, and it
+// takes its partner's width like any literal beside a generic operand.
+function cp(a: Poly<T^1>) where comm(a) -> T^1 = {
+    match arity(a) with
+    | 0 -> 1.0
+    | _ -> let head :: tail = a
+           head * cp(tail)
+}
+let x = [1.0, 2.0, 3.0]
+let p32 = cp(x, x)
+let w: Array<Float32 like Idx<3>> = p32
+// EXPECT: p32 = [1.0, 4.0, 9.0]

@@ -1,0 +1,23 @@
+// TEST: a type-variable cast T(n) in a user generic at four floating instances
+// `T` names the declaration's variable: the element of the caret `row: T^1`.
+// Each instance converts the count to its own element type -- no conversion
+// to another width is written or performed -- and a unit on the row rides on
+// the sum, not on the converted count.
+function avg(row: T^1) = reduce(row, (+)) / T(extents(row))
+function half(x: T) = x / T(2)
+Unit meters
+let a32: Array<Float32 like Idx<3>> = [1.0, 2.0, 4.0]
+let a64: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let am: Array<Float64<meters> like Idx<3>> = [1.0, 2.0, 4.0]
+let ac: Array<Complex64 like Idx<2>> = [complex(1.0, 1.0), complex(3.0, -1.0)]
+let r32 = avg(a32)
+let r64 = avg(a64)
+let rm = avg(am)
+let rc = avg(ac)
+let h = half(Float32(5.0))
+let widths: (Float32, Float64, Float64<meters>, Complex64, Float32) = (r32, r64, rm, rc, h)
+// EXPECT: r32 = 2.33333
+// EXPECT: r64 = 2.33333333333333
+// EXPECT: rm = 2.33333333333333
+// EXPECT: rc = (2.0,0.0)
+// EXPECT: h = 2.5

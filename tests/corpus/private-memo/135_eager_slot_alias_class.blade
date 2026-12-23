@@ -1,0 +1,13 @@
+// TEST: private-memo 135 eager slot shared by an alias class
+// Decision-6 round, lead ruling L30 (lane c), THE EAGER FILL in the C++ lane: `w2` aliases `w`: one eager slot serves the class,
+// filled once at `w`'s binding. Same values with BLADE_PRIVATE_MEMO=0, in the LLVM lane and the interpreter.
+type I = Idx<6>
+let xs = method_for(range<I>) <@> lambda(i) -> 0.5 * Float64(Int64(i)) |> compute
+let w = method_for(xs) <@> lambda(x) -> x * x + 1.0
+let w2 = w
+let s = reduce(method_for(range<I>) <@> lambda(i) -> w(i) + w2(i), (+))
+function f(k: Nat<I>) -> Float64 = w2(k) * 10.0
+let a = f(3)
+// EXPECT: xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+// EXPECT: s = 39.5
+// EXPECT: a = 32.5

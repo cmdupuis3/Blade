@@ -23,7 +23,7 @@ let private parseSpec (s: string) : Level list option =
     let parseTok (t: string) =
         if t.Length < 2 then None else
         let body = t.Substring(0, t.Length - 1)
-        match System.Int32.TryParse body, t.[t.Length - 1] with
+        match System.Int32.TryParse body, t[t.Length - 1] with
         | (true, r), '+' -> Some(r, OPlus)
         | (true, r), '-' -> Some(r, OMinus)
         | _ -> None
@@ -40,7 +40,7 @@ let private runTool (path: string) (args: string) (cppDir: string) : (int * stri
     psi.UseShellExecute <- false
     psi.CreateNoWindow <- true
     psi.WorkingDirectory <- cppDir
-    use p = Process.Start(psi)
+    use p = Blade.Nullness.startProcess psi
     let out = Blade.Runtime.readToEndOffPool p.StandardOutput
     let err = Blade.Runtime.readToEndOffPool p.StandardError
     if not (p.WaitForExit(60000)) then
@@ -71,7 +71,7 @@ let private runDumpDiffs (exePath: string) (cppDir: string) : int * int * string
             names <- names @ [ "--specs timed out" ]
             resultLine Fail "--specs enumerates the C++ menu" "timed out"
             []
-        | Some(code, out, err) when code <> 0 ->
+        | Some(code, _, err) when code <> 0 ->
             f <- f + 1
             names <- names @ [ "--specs failed" ]
             resultLine Fail "--specs enumerates the C++ menu" ($"exit {code}: {(err.Trim())}")
@@ -176,7 +176,7 @@ let runOrbWreathTests () : Blade.Tests.TestHarness.BlockResult =
         { Block = blockName; Passed = 0; Failed = 1; Skipped = 0; FailedNames = ["orb_wreath_tests.cpp missing"] }
     else
         let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
-        let exePath = Path.ChangeExtension(testSrc, exeExt)
+        let exePath = Blade.Nullness.changeExtension testSrc exeExt
         // C++20: the header's level lists are template packs with `if constexpr`
         // sign dispatch (c++17 suffices for neither the pack idioms nor the
         // concepts-adjacent diagnostics the file leans on).
@@ -187,7 +187,7 @@ let runOrbWreathTests () : Blade.Tests.TestHarness.BlockResult =
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
         psi.WorkingDirectory <- cppDir
-        use cproc = Process.Start(psi)
+        use cproc = Blade.Nullness.startProcess psi
         let cOut = Blade.Runtime.readToEndOffPool cproc.StandardOutput
         let cErr = Blade.Runtime.readToEndOffPool cproc.StandardError
         // 300s (was 120s), matching Build.fs's own budget: this is the
@@ -211,7 +211,7 @@ let runOrbWreathTests () : Blade.Tests.TestHarness.BlockResult =
             rpsi.UseShellExecute <- false
             rpsi.CreateNoWindow <- true
             rpsi.WorkingDirectory <- cppDir
-            use rproc = Process.Start(rpsi)
+            use rproc = Blade.Nullness.startProcess rpsi
             let rOut = Blade.Runtime.readToEndOffPool rproc.StandardOutput
             let rErr = Blade.Runtime.readToEndOffPool rproc.StandardError
             let rExited = rproc.WaitForExit(60000)
@@ -227,13 +227,13 @@ let runOrbWreathTests () : Blade.Tests.TestHarness.BlockResult =
             // (exit 0 + no output must not score as a vacuous pass).
             let outText = rOut.Result.Replace("\r\n", "\n")
             let m = System.Text.RegularExpressions.Regex.Match(outText, @"===\s*(\d+) passed, (\d+) failed")
-            let pPassed = if m.Success then int m.Groups.[1].Value else 0
-            let pFailed = if m.Success then int m.Groups.[2].Value else 0
+            let pPassed = if m.Success then int (m.Groups[1].Value) else 0
+            let pFailed = if m.Success then int (m.Groups[2].Value) else 0
             let failNames =
                 outText.Split('\n')
                 |> Array.choose (fun l ->
                     let fm = System.Text.RegularExpressions.Regex.Match(l, @"^FAIL\s+(.+)$")
-                    if fm.Success then Some (fm.Groups.[1].Value.Trim()) else None)
+                    if fm.Success then Some (fm.Groups[1].Value.Trim()) else None)
                 |> Array.toList
             if not rExited then
                 printFooter blockName ["FAILED"]

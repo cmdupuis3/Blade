@@ -1,0 +1,17 @@
+// TEST: Function Body Taken Arm Whole Array Argument (aborts)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: the boundary twin of 256 (S2's c09b); lead ruling
+// L11; RULING R1 (b).
+// The arm is taken: the array helper evaluates `forcing` inside the arm and
+// its cell divides by zero (BL8013), the statement's one failure.
+// ----------------------------------------------------------------------------
+type I = Idx<1>
+let mut backing: Array<Int64 like I> = [0]
+let forcing = method_for(backing) <@> lambda(e) -> 1 / e
+function h(w: Array<Int64 like I>) -> Int64 = w(0)
+function f(x: Float64) -> Int64 = {
+    let a = if x > 0.0 then h(forcing) else 1
+    a
+}
+let r = f(2.0)
+// ABORT: integer division by zero

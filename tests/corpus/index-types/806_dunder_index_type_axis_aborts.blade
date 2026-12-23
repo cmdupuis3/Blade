@@ -1,0 +1,13 @@
+// TEST: Read Past An Axis Whose Index Type Is Spelled With Two Underscores (aborts)
+// ============================================================================
+// G409. `__` prefixes every name the compiler mints, and the author may write it
+// too. A subscript of an array so named was taken for the compiler's own walk and
+// never checked; whose a name is is now read off the program as written.
+// The axis of `type __L = Idx<3>` was taken for the compiler's: it is an axis with
+// no name of its own, checked like any anonymous one.
+let ks: Array<Int64 like Idx<2>> = [5, 9]
+let k = ks(0)
+type __L = Idx<3>
+let a: Array<Float64 like __L> = [1.0, 2.0, 3.0]
+let r = a(k)
+// ABORT: BL8006

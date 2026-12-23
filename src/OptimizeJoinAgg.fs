@@ -39,27 +39,12 @@ module Blade.OptimizeJoinAgg
 
 open Blade.Types
 open Blade.IR
-
-type JoinAggPlan = {
-    JoinId: IRId
-    JoinName: string
-    /// The fold bindings, in program order (the last one frees the CSR).
-    Folds: IRId list
-    /// ST15 (lane H, G128): a fold over `compound(J, mask(J, p))` -- fold id
-    /// -> the payload predicate p, applied to each pair's payload on the
-    /// probe (the selected cells in J's lex order).
-    Filtered: Map<IRId, IRExpr>
-    /// The masks over J and the compounds over them that the filtered folds
-    /// replace: never emitted (nothing else reads them; not printed).
-    Elided: IRId list
-}
+open Blade.OptimizeGates
+open Blade.OptimizePlans
 
 module JoinAggTable =
-    open System.Threading
-    let private cell = new AsyncLocal<Map<IRId, JoinAggPlan>>()
-    let private get () = match box cell.Value with null -> Map.empty | _ -> cell.Value
-    let reset () = cell.Value <- Map.empty
-    let record (p: JoinAggPlan) = cell.Value <- Map.add p.JoinId p (get ())
+    let private get () = (plans ()).JoinAgg
+    let record (p: JoinAggPlan) = updatePlans (fun q -> { q with JoinAgg = Map.add p.JoinId p (get ()) })
     let tryJoin (id: IRId) : JoinAggPlan option = Map.tryFind id (get ())
     let tryFold (id: IRId) : JoinAggPlan option =
         get () |> Map.toSeq |> Seq.map snd |> Seq.tryFind (fun p -> List.contains id p.Folds)
@@ -73,7 +58,7 @@ module JoinAggTable =
 /// PrintSelection.mayName); measured at N 40,009 x M 20,011 (J ~ 2.0 M cells):
 /// peak working set 21.6 -> 6.4 MB, time unchanged. Unset / 1 / on plans it;
 /// 0 / off = J stays stored (the hash join's relation buffer). Read per call.
-let joinAggEnabled () = Blade.Toolchain.envFlag "BLADE_JOIN_AGG" true
+let joinAggEnabled () = Blade.Toolchain.envFlag Blade.Knobs.joinAgg true
 
 let private printSelectionNames () : Set<string> option = Blade.PrintSelection.names ()
 
@@ -83,8 +68,47 @@ let private printSelectionNames () : Set<string> option = Blade.PrintSelection.n
 /// wave 6 class-closure round -- `--print Lib.J` read a never-built buffer).
 let private selects (names: Set<string>) (name: string) : bool = Blade.PrintSelection.mayName names name
 
+// ---- the join aggregate's admission, the named checks (cleanup K9) ----------
+// A check answers Ok or Error (the decline text: the first one is the
+// verdict); planJoinAggregate runs them in order in one `admission { }`
+// block, in the order the ladder it replaces tested them.
+
+/// No selection member over J (a mask, the compound) is printed.
+let private jaSelectionMemberUnprinted (printed: string option) : Result<unit, string> =
+    match printed with
+    | Some n -> Error $"the selection member `{n}` (a mask over J or the compound over it) is printed: its cells are an output"
+    | None -> Ok ()
+
+/// A named mask over J is read by its selection only.
+let private jaMaskReadBySelectionOnly (reader: (string * string) option) : Result<unit, string> =
+    match reader with
+    | Some (mask, by) -> Error $"the mask `{mask}` over J is read by `{by}` (only its selection may read it)"
+    | None -> Ok ()
+
+/// No callable reads J.
+let private jaNoCallableReader (reader: IRCallable option) : Result<unit, string> =
+    match reader with
+    | Some f -> Error $"a callable (`{f.SourceName}`) reads J (v1 plans top-level folds only)"
+    | None -> Ok ()
+
+/// No type extent names J.
+let private jaNoTypeReader (reader: string option) : Result<unit, string> =
+    match reader with
+    | Some where -> Error $"J is named inside a type extent (in `{where}`): the ordinary renderers would read its absent buffer"
+    | None -> Ok ()
+
+/// Nothing between J and its last fold writes.
+let private jaNoWriterBetween (writer: IRBinding option) : Result<unit, string> =
+    match writer with
+    | Some w -> Error $"`{w.Name}`, between J and its last fold, may write (the shared write analysis): the probe re-reads the four sources at each fold"
+    | None -> Ok ()
+
+/// Every reader of J is a whole-binding fold or an extent.
+let private jaFoldOrExtentReadersOnly (others: IRBinding list) : Result<unit, string> =
+    if not others.IsEmpty then Error $"`{others.Head.Name}` reads J (or a selection over it) other than as a whole-binding fold or an extent" else Ok ()
+
 let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : unit =
-    let funcs = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+    let funcs = (modul.Functions @ programFuncs) |> List.distinctBy _.Id |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let resolve (k: IRExpr) = match k with IRVar (fid, _) -> Map.tryFind fid funcs | _ -> None
     let decide (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
         Blade.Effects.Decisions.record
@@ -104,13 +128,13 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
         let vetoed =
             c.IsRepro
             || (match c.Body with
-                | IRApp (IRVar (fid, _), _, _) -> (match Map.tryFind fid funcs with Some g -> g.IsRepro | None -> false)
+                | CallOfNamed (fid, _, _, _) -> (match Map.tryFind fid funcs with Some g -> g.IsRepro | None -> false)
                 | _ -> false)
-        not vetoed && (c.IsCommutative || not c.CommGroups.IsEmpty || (builtinOp c).IsSome)
+        not vetoed && (foldClauseLicensed c || (builtinOp c).IsSome)
     let enabled = joinAggEnabled ()
     let selection = printSelectionNames ()
     let llvmNote = "llvm lane: the rank-2 compound is refused there (C++ fallback), as for the hash join"
-    for jp in Blade.Optimize.EquiJoinTable.all () do
+    for jp in Blade.OptimizeEquiJoin.EquiJoinTable.all () do
         let jid, jname = jp.CompoundId, jp.CompoundName
         if not (modul.Bindings |> List.exists (fun b -> b.Id = jid)) then () else
         let refsJ (e: IRExpr) = Set.contains jid (collectVarRefsIR e)
@@ -127,14 +151,14 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
         let selections : Map<IRId, IRExpr> =
             modul.Bindings |> List.choose (fun b ->
                 match Map.tryFind b.Id modul.CompoundInits with
-                | Some (IRVar (d, _), IRVar (k, _)) when d = jid && maskOfJ.ContainsKey k -> Some (b.Id, maskOfJ.[k])
+                | Some (IRVar (d, _), IRVar (k, _)) when d = jid && maskOfJ.ContainsKey k -> Some (b.Id, maskOfJ[k])
                 | Some (IRVar (d, _), IRMask (IRVar (s, _), p)) when d = jid && s = jid -> Some (b.Id, p)
                 | _ -> None) |> Map.ofList
         let derived = Set.union (maskOfJ |> Map.toSeq |> Seq.map fst |> Set.ofSeq) (selections |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
         let family = Set.add jid derived
         let refsDerived (e: IRExpr) = not (Set.isEmpty (Set.intersect derived (collectVarRefsIR e)))
         let refsFamily (e: IRExpr) = not (Set.isEmpty (Set.intersect family (collectVarRefsIR e)))
-        let nameOf (id: IRId) = modul.Bindings |> List.tryFind (fun b -> b.Id = id) |> Option.map (fun b -> b.Name) |> Option.defaultValue "?"
+        let nameOf (id: IRId) = modul.Bindings |> List.tryFind (fun b -> b.Id = id) |> Option.map _.Name |> Option.defaultValue "?"
         // every reader of J, top level and callables
         let extentOnly (e: IRExpr) =
             // every reference to J sits inside an `extents(J, d)`
@@ -151,11 +175,11 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
             Blade.Optimize.bindingPayload modul b |> List.filter (fun e -> not (obj.ReferenceEquals(e, b.Value)))
         let foldOnly (b: IRBinding) =
             match b.Value with
-            | IRReduce (IRVar (id, _), k, seed) when id = jid ->
+            | ReduceOfNamed (id, _, k, seed) when id = jid ->
                 extentOnly k && (seed |> Option.forall extentOnly)
                 && not (refsDerived k) && not (seed |> Option.exists refsDerived)
                 && (sidePayload b |> List.forall (fun e -> extentOnly e && not (refsDerived e)))
-            | IRReduce (IRVar (id, _), k, seed) when selections.ContainsKey id ->
+            | ReduceOfNamed (id, _, k, seed) when selections.ContainsKey id ->
                 not (refsFamily k) && not (seed |> Option.exists refsFamily)
                 && (sidePayload b |> List.forall (refsFamily >> not))
             | _ -> false
@@ -194,13 +218,13 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
                 else
                 let payloadTypes =
                     match b.Value with
-                    | IRReduce (IRVar (id, _), k, seed) when selections.ContainsKey id ->
+                    | ReduceOfNamed (id, _, k, seed) when selections.ContainsKey id ->
                         (k :: Option.toList seed @ sidePayload b) |> List.collect Blade.Optimize.embeddedExtentExprs
                     | _ -> Blade.Optimize.bindingPayload modul b |> List.collect Blade.Optimize.embeddedExtentExprs
                 (Blade.Optimize.irTypeExtentExprs b.Type @ payloadTypes)
                 |> List.exists refsFamily)
-            |> Option.map (fun b -> b.Name)
-            |> Option.orElse (modul.Functions |> List.tryFind (fun f -> Blade.Optimize.embeddedExtentExprs f.Body |> List.exists refsFamily) |> Option.map (fun f -> f.SourceName))
+            |> Option.map _.Name
+            |> Option.orElse (modul.Functions |> List.tryFind (fun f -> Blade.Optimize.embeddedExtentExprs f.Body |> List.exists refsFamily) |> Option.map _.SourceName)
             |> Option.orElse (modul.Types |> List.tryPick (fun td ->
                 match td with
                 | IRTDAlias (n, t) when Blade.Optimize.irTypeExtentExprs t |> List.exists refsFamily -> Some $"type {n}"
@@ -217,7 +241,7 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
         let jIdx = arr |> Array.findIndex (fun b -> b.Id = jid)
         let lastFold = folds |> List.map (fun b -> arr |> Array.findIndex (fun x -> x.Id = b.Id)) |> List.fold max jIdx
         let writer =
-            arr.[jIdx + 1 .. lastFold] |> Array.tryFind (fun b ->
+            arr[jIdx + 1 .. lastFold] |> Array.tryFind (fun b ->
                 // the payload AND every executable extent it or its type carries
                 // (a write in a range bound -- Codex round 2)
                 let payload = Blade.Optimize.bindingPayload modul b
@@ -226,7 +250,7 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
         let floatFold =
             folds |> List.exists (fun b -> match stripUnits b.Type with IRTScalar (ETFloat64 | ETFloat32) -> true | _ -> false)
         let contractOff =
-            System.String.Equals(System.Environment.GetEnvironmentVariable "BLADE_FP_CONTRACT", "off", System.StringComparison.OrdinalIgnoreCase)
+            Blade.Knobs.fpContractOff ()
         let strictWhy (b: IRBinding) : string option =
             match b.Value with
             | IRReduce (_, k, _) ->
@@ -240,21 +264,23 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
                      else Some $"the fold `{b.Name}` is LICENSED in this build (its stored-J form is the K-lane tree, which a per-pair chain does not reproduce); BLADE_FP_REPRO=1 or an unlicensed kernel keeps the serial chain")
             | _ -> Some $"`{b.Name}` is not a fold"
         let why =
-            if not enabled then Some "disabled by BLADE_JOIN_AGG"
-            elif selection.IsNone then Some "J is printed (no print selection excludes it): its rows are an output"
-            elif selects selection.Value jname then Some "the print selection names J: its rows are an output"
-            elif foreignRefs.Contains jid then Some "another module names J"
-            elif familyPrinted.IsSome then Some $"the selection member `{nameOf familyPrinted.Value}` (a mask over J or the compound over it) is printed: its cells are an output"
-            elif derived |> Seq.exists foreignRefs.Contains then Some "another module names a mask over J or the compound over it"
-            elif maskReader.IsSome then Some $"the mask `{fst maskReader.Value}` over J is read by `{snd maskReader.Value}` (only its selection may read it)"
-            elif predicateWhy.IsSome then Some predicateWhy.Value
-            elif fnReader.IsSome then Some $"a callable (`{fnReader.Value.SourceName}`) reads J (v1 plans top-level folds only)"
-            elif typeReader.IsSome then Some $"J is named inside a type extent (in `{typeReader.Value}`): the ordinary renderers would read its absent buffer"
-            elif writer.IsSome then Some $"`{writer.Value.Name}`, between J and its last fold, may write (the shared write analysis): the probe re-reads the four sources at each fold"
-            elif floatFold && not contractOff then Some "a float fold under contraction (BLADE_FP_CONTRACT is not off): the probe hands pk's value straight to the fold, so g++ may fuse the pair product into the fold's add where the stored J rounded it first"
-            elif not others.IsEmpty then Some $"`{others.Head.Name}` reads J (or a selection over it) other than as a whole-binding fold or an extent"
-            elif folds.IsEmpty then Some "no fold reads J (its storage is already only what printing would read)"
-            else folds |> List.tryPick strictWhy
+            admission {
+                do! require enabled "disabled by BLADE_JOIN_AGG"
+                do! require selection.IsSome "J is printed (no print selection excludes it): its rows are an output"
+                do! require (not (selects selection.Value jname)) "the print selection names J: its rows are an output"
+                do! require (not (foreignRefs.Contains jid)) "another module names J"
+                do! jaSelectionMemberUnprinted (familyPrinted |> Option.map nameOf)
+                do! require (not (derived |> Seq.exists foreignRefs.Contains)) "another module names a mask over J or the compound over it"
+                do! jaMaskReadBySelectionOnly maskReader
+                do! noProblem predicateWhy
+                do! jaNoCallableReader fnReader
+                do! jaNoTypeReader typeReader
+                do! jaNoWriterBetween writer
+                do! require (not (floatFold && not contractOff)) "a float fold under contraction (BLADE_FP_CONTRACT is not off): the probe hands pk's value straight to the fold, so g++ may fuse the pair product into the fold's add where the stored J rounded it first"
+                do! jaFoldOrExtentReadersOnly others
+                do! require (not folds.IsEmpty) "no fold reads J (its storage is already only what printing would read)"
+                do! noProblem (folds |> List.tryPick strictWhy) }
+            |> declineOf
         let evidence =
             [ $"J = the equijoin of `{jp.LeftKeyName}` and `{jp.RightKeyName}` (hash-join v1: CSR over the right keys, counting pass at J's site)"
               (match folds with
@@ -275,8 +301,8 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
             let filtered =
                 folds |> List.choose (fun b ->
                     match b.Value with
-                    | IRReduce (IRVar (id, _), _, _) when selections.ContainsKey id -> Some (b.Id, selections.[id])
+                    | ReduceOfNamed (id, _, _, _) when selections.ContainsKey id -> Some (b.Id, selections[id])
                     | _ -> None) |> Map.ofList
-            JoinAggTable.record { JoinId = jid; JoinName = jname; Folds = folds |> List.map (fun b -> b.Id)
+            JoinAggTable.record { JoinId = jid; JoinName = jname; Folds = folds |> List.map _.Id
                                   Filtered = filtered; Elided = Set.toList derived }
             decide jname Blade.Effects.Applied evidence

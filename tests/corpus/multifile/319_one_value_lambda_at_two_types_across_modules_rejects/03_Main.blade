@@ -1,0 +1,7 @@
+// TEST: A lambda held as one value is refused at two types in two modules (rejects)
+// MODULE: Main
+module Main
+import Lib
+import Mid
+let z = Lib.sq(Float64(1.5))
+// ERROR: BL3001

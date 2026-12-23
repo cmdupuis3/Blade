@@ -15,13 +15,13 @@ module Tests_Wigner =
     /// k = sqrt((2l1+1)(2l2+1) / (4 pi (2l3+1))) * <l1 0 l2 0 | l3 0>.
     let private gauntProject (l1: int) (l2: int) (l3: int) (v: float[]) : float[] =
         let c = Wigner.realCGDense l1 l2 l3
-        let y1 = SphericalHarmonics.eval l1 v.[0] v.[1] v.[2]
-        let y2 = SphericalHarmonics.eval l2 v.[0] v.[1] v.[2]
+        let y1 = SphericalHarmonics.eval l1 (v[0]) (v[1]) (v[2])
+        let y2 = SphericalHarmonics.eval l2 (v[0]) (v[1]) (v[2])
         let g = Array.zeroCreate (2 * l3 + 1)
         for c1 in 0 .. 2 * l1 do
             for c2 in 0 .. 2 * l2 do
                 for c3 in 0 .. 2 * l3 do
-                    g.[c3] <- g.[c3] + c.[c1].[c2].[c3] * y1.[c1] * y2.[c2]
+                    g[c3] <- g[c3] + (c[c1][c2])[c3] * y1[c1] * y2[c2]
         g
 
     let run () =
@@ -73,7 +73,7 @@ module Tests_Wigner =
                             let mutable s = 0.0
                             for c1 in 0 .. 2 * l1 do
                                 for c2 in 0 .. 2 * l2 do
-                                    s <- s + c.[c1].[c2].[c3] * c'.[c1].[c2].[c3']
+                                    s <- s + (c[c1][c2])[c3] * (c'[c1][c2])[c3']
                             let expect = if l3 = l3' && c3 = c3' then 1.0 else 0.0
                             worst <- max worst (abs (s - expect))
             check (sprintf "real CG orthogonality (%d x %d), worst dev %.2g" l1 l2 worst) (worst < 1e-10)
@@ -88,7 +88,7 @@ module Tests_Wigner =
                 for c1 in 0 .. 2 * l do
                     for c2 in 0 .. 2 * l do
                         for c3 in 0 .. 2 * l3 do
-                            worst <- max worst (abs (c.[c1].[c2].[c3] - sign * c.[c2].[c1].[c3]))
+                            worst <- max worst (abs ((c[c1][c2])[c3] - sign * (c[c2][c1])[c3]))
                 check (sprintf "real CG exchange symmetry l=%d l3=%d (sign %+.0f), dev %.2g" l l3 sign worst)
                     (worst < 1e-10)
 
@@ -114,8 +114,8 @@ module Tests_Wigner =
                                 for c3 in 0 .. 2 * l3 do
                                     worst <-
                                         max worst
-                                            (abs (cSwap.[c2].[c1].[c3]
-                                                  - sign * c.[c1].[c2].[c3]))
+                                            (abs ((cSwap[c2][c1])[c3]
+                                                  - sign * (c[c1][c2])[c3]))
                         check (sprintf "real CG cross-block exchange (%d,%d,%d) = %+.0f * transpose (%d,%d,%d), dev %.2g"
                                    l2 l1 l3 sign l1 l2 l3 worst)
                             (worst < 1e-12)
@@ -138,7 +138,7 @@ module Tests_Wigner =
         // x into the xy harmonic -- is nonzero although m1 + m2 = 0 <> -2.
         let c112 = Wigner.realCGDense 1 1 2
         check "real (1,1,2): C[m=-1, m=+1 -> m=-2] nonzero (violates m1+m2=m3)"
-            (abs c112.[0].[2].[0] > 1e-3)
+            (abs ((c112[0][2])[0]) > 1e-3)
         let violations =
             Wigner.realCGSparse 1 1 2
             |> Array.filter (fun e -> (e.C1 - 1) + (e.C2 - 1) <> e.C3 - 2)
@@ -155,7 +155,7 @@ module Tests_Wigner =
         for i in 1 .. 3 do
             let v = Rotations.randomUnitVector rng
             let g = gauntProject 1 1 2 v
-            let y3 = SphericalHarmonics.eval 2 v.[0] v.[1] v.[2]
+            let y3 = SphericalHarmonics.eval 2 (v[0]) (v[1]) (v[2])
             let expected = y3 |> Array.map (fun t -> kExpected * t)
             checkArrayClose (sprintf "Gaunt (1,1,2) sample %d: proj = k Y_2, k=%.6f" i kExpected)
                 1e-10 expected g
@@ -175,7 +175,7 @@ module Tests_Wigner =
         for c1 in 0 .. 2 do
             for c2 in 0 .. 2 do
                 for c3 in 0 .. 2 do
-                    c111max <- max c111max (abs c111.[c1].[c2].[c3])
-                    c111antisym <- max c111antisym (abs (c111.[c1].[c2].[c3] + c111.[c2].[c1].[c3]))
+                    c111max <- max c111max (abs ((c111[c1][c2])[c3]))
+                    c111antisym <- max c111antisym (abs ((c111[c1][c2])[c3] + (c111[c2][c1])[c3]))
         check (sprintf "real (1,1,1) coupling nonzero (max %.4f)" c111max) (c111max > 0.1)
         check (sprintf "real (1,1,1) coupling antisymmetric (dev %.2g)" c111antisym) (c111antisym < 1e-10)

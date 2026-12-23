@@ -1,0 +1,10 @@
+// TEST: private-memo 001 applied: a function called three times reads a module map
+// Decision-6 round, lead ruling L13 (the private memo, survey S5 B.7): `g2` is evaluated privately by
+// every call of `f`; the plan `private-memo v1` admits it (fill mode lazy). The values hold in every lane
+// with and without the memo; the `private-memo-plan` harness block pins the record.
+type I = Idx<5>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+function f(k: Nat<I>) -> Float64 = g2(k) + 1.0
+let a = f(0) + f(1) + f(2)
+// EXPECT: a = 15.0

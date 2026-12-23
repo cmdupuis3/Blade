@@ -1,0 +1,36 @@
+// TEST: Width Only Tuple Is A Partial Type
+// Design-finding note 7 (T4): `Tuple<N>` names N components of whatever type
+// the value has, decided per use the way an unannotated parameter's type is:
+// each call hands the parameter a tuple and is the call of the declaration's
+// instance at that tuple's type. Arrays, scalars, nested tuples and mixtures
+// all pass through one declaration, in either order, and one call's component
+// types never reach the next. A tuple of arrays through `Tuple<2>` used to be
+// BL9002 in the C++ lane, and a nested value BL3001 at the check.
+let A: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let B: Array<Float64 like Idx<2>> = [3.0, 4.0]
+function second(t: Tuple<2>) = t[1]
+let r = second((A, B))
+let s = second((1, 2.5))
+let q = second((2.5, A))
+let pb = (B, 7)
+let u = second(pb)
+let x: Float64 = 1.0
+function pickn(r: Tuple<2>) = r[0][1]
+let n = pickn(((x, x + 1.0), (x + 2.0, x + 3.0)))
+let m = pickn(((1, 2), A))
+let k = pickn(((A, B), 3))
+function swap(t: Tuple<2>) -> Tuple<2> = (t[1], t[0])
+let w = swap((1, true))
+let ww = swap((A, 2.5))
+function wrap(t: Tuple<2>) = second(t)
+let v = wrap((1.5, A))
+// EXPECT: r = [3.0, 4.0]
+// EXPECT: s = 2.5
+// EXPECT: q = [1.0, 2.0]
+// EXPECT: u = 7
+// EXPECT: n = 2.0
+// EXPECT: m = 2
+// EXPECT: k = [3.0, 4.0]
+// EXPECT: w = (true, 1)
+// EXPECT: ww = (2.5, [1.0, 2.0])
+// EXPECT: v = [1.0, 2.0]

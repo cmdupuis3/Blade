@@ -1,0 +1,22 @@
+// TEST: A Deferred Map And A Mask Whose Callables Rebind Their Operand Traverse The Operand They Were Given
+// ----------------------------------------------------------------------------
+// Decision-6 round, the reviewer's third pass on lane i2 (LEAD.md L10, L20; RULING R1 (a), (e)).
+// T3: the operand is bound ahead of the operation, so a map bound without `|> compute` and forced later
+// traverses the array it named (c = [1, 2, 3] + 0: r = 103), and the mask predicate tests [1, 2, 3].
+// ----------------------------------------------------------------------------
+type I = Idx<3>
+let mut arr: Array<Int64 like I> = [1, 2, 3]
+function sw(q: Int64) -> Int64 = {
+    arr = [9, 9, 9]
+    q
+}
+let m = method_for(arr) <@> lambda(v) -> v + sw(0)
+let c = m |> compute
+let r = c(0) * 100 + c(2)
+arr = [1, 2, 3]
+let mk = mask(arr, lambda(v) -> v + sw(0) > 1)
+let r2 = reduce(Int64(mk), (+))
+// EXPECT: arr = [9, 9, 9]
+// EXPECT: c = [1, 2, 3]
+// EXPECT: r = 103
+// EXPECT: r2 = 2

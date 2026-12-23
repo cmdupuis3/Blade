@@ -1,0 +1,10 @@
+// TEST: A match binder spelled like a compiler name is still checked (aborts)
+// index-types/748 with the binder written `__k`: a user may spell a `__`
+// name, so a pattern binder over a computed scrutinee is unproven whatever its
+// spelling (G475, Codex review).
+// ABORT: BL8006
+type I = Idx<5>
+let u: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+function g(i: Nat<I>) -> Float64 = match i + 1 with
+    | __k -> u(__k)
+let a = g((4 : I))

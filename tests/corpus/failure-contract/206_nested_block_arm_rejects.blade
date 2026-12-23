@@ -1,0 +1,26 @@
+// TEST: Nested Block Arm (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l, the block veto lifted; RULING R1 (d), R3. A user
+// block NESTED in a let of a top-level block. The LLVM lane still forces its
+// reads at the enclosing let's start, ahead of the nested block's own earlier
+// lets (a residual of the block hoist: `let s = k + { let m = <fails>; let
+// a = g(1); .. }` fails with g there; the C++ lane forces it per let). So a
+// nested block's lets count for nothing in its region's U, and the arm's
+// read of g in it is refused BL6002.
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 2]
+let c: Int64 = 0
+let g = method_for(x) <@> lambda(v) -> 10 / (v - 2)
+let r = {
+    let k: Int64 = 1
+    let s = k + {
+        let m = x((x(0) + 5 : Row))
+        let a = (if c > 0 then g(0) else 0) + g(1)
+        a + m
+    }
+    s
+}
+// ERROR: BL6002 @ 14:1
+// ERROR-CONTAINS: an `if` value whose arm forces the deferred computation `g`
+// REJECT-AT: lower

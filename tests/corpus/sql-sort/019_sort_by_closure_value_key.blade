@@ -1,0 +1,21 @@
+// TEST: Sort By Closure Value Key
+// The sort key is a FUNCTION VALUE no resolution reaches: a closure built by a
+// call (`let kf = scaled_key(-1.0)`), not a named function. Sorting ascending
+// by -x is sorting descending by x, so the first element of each sort is 3.0.
+// The C++ generator's sort form rendered an unresolved key as the constant
+// key `[](auto) { return 0; }`: every element tied and the stable sort
+// returned its input order, 2.0 (round K, lane k10b). It now calls the key
+// value, as a fold over a function-valued kernel does (G260).
+function scaled_key(s: Float64) = lambda(x: Float64) -> x * s
+let kf = scaled_key(-1.0)
+let xs: Array<Float64 like Idx<3>> = [2.0, 3.0, 1.0]
+function first_sorted(ys: Array<Float64 like Idx<3>>) -> Float64 = {
+    let s = sort(ys, kf)
+    s(0)
+}
+function sum_sorted_weighted(ys: Array<Float64 like Idx<3>>) -> Float64 =
+    reduce(sort(ys, kf), lambda(a: Float64, b: Float64) -> a * 10.0 + b)
+let r = first_sorted(xs)
+let w = sum_sorted_weighted(xs)
+// EXPECT: r = 3.0
+// EXPECT: w = 321.0

@@ -79,6 +79,50 @@ static void blade_print_frames(void) {
     for (int i = d - 1; i >= 0; --i) fprintf(stderr, "  at %s\n", blade_frame_stack[i]);
 }
 
+/* A stack overflow names its function (BL8017): the twin of blade_runtime.hpp's
+ * vectored handler (read the rationale and what it can tell there). Installed
+ * by a constructor before main; nothing per call or per frame. This lane has no
+ * threads, so the handler answers the thread that installed it (main) only. */
+#if defined(_WIN32) && !defined(BLADE_NO_STACK_REPORT)
+struct _EXCEPTION_POINTERS;
+struct _OVERLAPPED;
+__declspec(dllimport) void *__stdcall AddVectoredExceptionHandler(unsigned long first, long (__stdcall *handler)(struct _EXCEPTION_POINTERS *));
+__declspec(dllimport) int __stdcall SetThreadStackGuarantee(unsigned long *bytes);
+__declspec(dllimport) void *__stdcall GetStdHandle(unsigned long which);
+__declspec(dllimport) int __stdcall WriteFile(void *file, const void *buffer, unsigned long n, unsigned long *written, struct _OVERLAPPED *overlapped);
+__declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
+static unsigned long blade_so_main_thread = 0;
+static volatile long blade_so_reported = 0;
+static void blade_so_write(void *h, const char *s) {
+    unsigned long n = 0, w = 0;
+    while (s[n]) ++n;
+    WriteFile(h, s, n, &w, NULL);
+}
+static long __stdcall blade_so_handler(struct _EXCEPTION_POINTERS *info) {
+    const unsigned long code = **(unsigned long **)info;
+    if (code != 0xC00000FDul || GetCurrentThreadId() != blade_so_main_thread || blade_so_reported) return 0;
+    blade_so_reported = 1;
+    void *h = GetStdHandle((unsigned long)-12); /* STD_ERROR_HANDLE */
+    blade_so_write(h, "error[BL8017]: the program overflowed its stack: unbounded or very deep recursion\n");
+    int d = blade_frame_depth;
+    if (d > 0) {
+        const char *fn = blade_frame_stack[d - 1 < 64 ? d - 1 : 64];
+        int recursing = d > 64 && blade_frame_stack[63] == blade_frame_stack[64];
+        blade_so_write(h, recursing ? "  in `" : "  under `");
+        blade_so_write(h, fn ? fn : "?");
+        blade_so_write(h, recursing ? "`, still recursing when the stack ran out\n"
+                                    : "`, the innermost function that keeps a frame\n");
+    }
+    return 0; /* EXCEPTION_CONTINUE_SEARCH */
+}
+__attribute__((constructor)) static void blade_so_install(void) {
+    unsigned long guarantee = 64 * 1024;
+    SetThreadStackGuarantee(&guarantee);
+    blade_so_main_thread = GetCurrentThreadId();
+    AddVectoredExceptionHandler(1, blade_so_handler);
+}
+#endif
+
 /* Mirrors blade_rt::panic's shape: the caller passes the whole rendered
  * line ("error[BL8002]: ..."), it goes to stderr, then the frame trace, and
  * the process exits 1. */

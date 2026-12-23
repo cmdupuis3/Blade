@@ -1,0 +1,10 @@
+// TEST: A Getters Result Written In A Parallel Kernel
+// The kernel writes its own copy of what `whole` returns, so nothing races (it
+// was refused BL4005 while the result was `arr`; formalism 2.7, ledger G364).
+type I = Idx<3>
+type A = Array<Float64 like I>
+let mut arr: A = [1.0, 2.0, 3.0]
+function whole() = arr
+let z = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> { let mut w = whole(); w(0) = Float64(i); w(0) + w(1) } |> compute
+// EXPECT: arr = [1.0, 2.0, 3.0]
+// EXPECT: z = [2.0, 3.0, 4.0]

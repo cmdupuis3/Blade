@@ -1,0 +1,29 @@
+// TEST: Keyed conditional and single-member carriers give the caller ownership
+type Trips = Idx<40>
+type R = Idx<3>
+type C = Idx<4>
+static struct Cells { p: Nat<R>, k: Nat<C> } where k >= p
+type A = Array<Int64 like Cells>
+function make(s: Int64) -> A = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * Int64(k) + s |> compute
+struct Box { a: A, tag: Int64 }
+function pick(c: Bool, s: Int64) -> A = {
+    let a = make(s)
+    let b = make(s + 9)
+    if c then a else b
+}
+function pair(s: Int64) = {
+    let a = make(s)
+    (a, s)
+}
+function box(s: Int64) -> Box = {
+    let a = make(s)
+    Box { a = a, tag = s }
+}
+function work(s: Int64) -> Int64 = {
+    let a = pick(s % 2 == 0, s)
+    let t = pair(s)
+    let b = box(s)
+    a((2, 3)) + t[0]((2, 3)) + t[1] + b.a((2, 3)) + b.tag
+}
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> work(Int64(k)), (+))
+// EXPECT: total = 4800

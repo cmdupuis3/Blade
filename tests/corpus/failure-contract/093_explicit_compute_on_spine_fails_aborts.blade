@@ -1,0 +1,12 @@
+// TEST: An Explicit Compute On A Statement's Spine Of A Failing Map Fails The Call (aborts)
+// Survey S4 entry "Refusals that are (i) only" (T18, lifted by lane c); RULING R1 (b): the hoisted copy of q
+// fails in the function's statement, in every lane. Single-fault.
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [0]
+let q = method_for(a) <@> lambda(v) -> 10 / v
+function h1(p: Array<Int64 like Row>) -> Int64 = p(0)
+function run(k: Int64) -> Int64 = h1(q |> compute) + k
+let r = run(5)
+// ABORT: BL8013
+// ABORT: integer division by zero
+// ABORT: at run

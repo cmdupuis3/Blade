@@ -1,0 +1,8 @@
+// TEST: Antisymmetric Text Decompact (rejects)
+// The dense table holds the negated mirror of every cell, and text has no
+// negative (ledger G502).
+// ERROR: BL3026
+// ERROR-CONTAINS: has no negative
+type I = Idx<3>
+let h: Array<String like AntisymIdx<2, I>> = [["b", "c"], ["e"], []]
+let d = decompact(h, 0)

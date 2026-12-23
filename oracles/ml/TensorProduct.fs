@@ -49,18 +49,18 @@ module TensorProduct =
         Blade.ML.Spec.allValidOutputs (toSpecCfg cfg)
 
     let pathWeightCount (cfg: TPConfig) (p: TPPath) : int =
-        cfg.SpecOut.[p.BOut].Mult * cfg.Spec1.[p.B1].Mult * cfg.Spec2.[p.B2].Mult
+        cfg.SpecOut[p.BOut].Mult * cfg.Spec1[p.B1].Mult * cfg.Spec2[p.B2].Mult
 
     /// Weight offsets per path; length = paths+1, last entry = weightDim.
     let weightOffsets (cfg: TPConfig) : int[] =
         let ps = paths cfg
         let offs = Array.zeroCreate (ps.Length + 1)
         for i in 0 .. ps.Length - 1 do
-            offs.[i + 1] <- offs.[i] + pathWeightCount cfg ps.[i]
+            offs[i + 1] <- offs[i] + pathWeightCount cfg (ps[i])
         offs
 
     let weightDim (cfg: TPConfig) : int =
-        (weightOffsets cfg).[(paths cfg).Length]
+        (weightOffsets cfg)[(paths cfg).Length]
 
     let private validate (cfg: TPConfig) (weights: float[]) (x: float[]) (y: float[]) =
         if not (allValidOutputs cfg) then
@@ -83,26 +83,26 @@ module TensorProduct =
         let offs = weightOffsets cfg
         let out = Array.zeroCreate (Irreps.totalDim cfg.SpecOut)
         for pi in 0 .. ps.Length - 1 do
-            let p = ps.[pi]
-            let e1 = cfg.Spec1.[p.B1]
-            let e2 = cfg.Spec2.[p.B2]
-            let eo = cfg.SpecOut.[p.BOut]
+            let p = ps[pi]
+            let e1 = cfg.Spec1[p.B1]
+            let e2 = cfg.Spec2[p.B2]
+            let eo = cfg.SpecOut[p.BOut]
             let d1 = Irreps.dim e1.Ir
             let d2 = Irreps.dim e2.Ir
             let dO = Irreps.dim eo.Ir
             let cg = Wigner.realCGSparse e1.Ir.L e2.Ir.L eo.Ir.L
-            let wbase = offs.[pi]
+            let wbase = offs[pi]
             for muO in 0 .. eo.Mult - 1 do
                 for mu1 in 0 .. e1.Mult - 1 do
                     for mu2 in 0 .. e2.Mult - 1 do
-                        let w = weights.[wbase + (muO * e1.Mult + mu1) * e2.Mult + mu2]
+                        let w = weights[wbase + (muO * e1.Mult + mu1) * e2.Mult + mu2]
                         if w <> 0.0 then
-                            let x0 = s1.[p.B1] + mu1 * d1
-                            let y0 = s2.[p.B2] + mu2 * d2
-                            let o0 = so.[p.BOut] + muO * dO
+                            let x0 = s1[p.B1] + mu1 * d1
+                            let y0 = s2[p.B2] + mu2 * d2
+                            let o0 = so[p.BOut] + muO * dO
                             for e in cg do
-                                out.[o0 + e.C3] <- out.[o0 + e.C3]
-                                                   + e.Coef * w * x.[x0 + e.C1] * y.[y0 + e.C2]
+                                out[o0 + e.C3] <- out[o0 + e.C3]
+                                                   + e.Coef * w * x[x0 + e.C1] * y[y0 + e.C2]
         out
 
     /// Dense reference implementation: identical semantics, but iterates the
@@ -117,25 +117,25 @@ module TensorProduct =
         let offs = weightOffsets cfg
         let out = Array.zeroCreate (Irreps.totalDim cfg.SpecOut)
         for pi in 0 .. ps.Length - 1 do
-            let p = ps.[pi]
-            let e1 = cfg.Spec1.[p.B1]
-            let e2 = cfg.Spec2.[p.B2]
-            let eo = cfg.SpecOut.[p.BOut]
+            let p = ps[pi]
+            let e1 = cfg.Spec1[p.B1]
+            let e2 = cfg.Spec2[p.B2]
+            let eo = cfg.SpecOut[p.BOut]
             let d1 = Irreps.dim e1.Ir
             let d2 = Irreps.dim e2.Ir
             let dO = Irreps.dim eo.Ir
             let cg = Wigner.realCGDense e1.Ir.L e2.Ir.L eo.Ir.L
-            let wbase = offs.[pi]
+            let wbase = offs[pi]
             for muO in 0 .. eo.Mult - 1 do
                 for mu1 in 0 .. e1.Mult - 1 do
                     for mu2 in 0 .. e2.Mult - 1 do
-                        let w = weights.[wbase + (muO * e1.Mult + mu1) * e2.Mult + mu2]
+                        let w = weights[wbase + (muO * e1.Mult + mu1) * e2.Mult + mu2]
                         for c1 in 0 .. d1 - 1 do
                             for c2 in 0 .. d2 - 1 do
                                 for c3 in 0 .. dO - 1 do
-                                    out.[so.[p.BOut] + muO * dO + c3] <-
-                                        out.[so.[p.BOut] + muO * dO + c3]
-                                        + cg.[c1].[c2].[c3] * w
-                                          * x.[s1.[p.B1] + mu1 * d1 + c1]
-                                          * y.[s2.[p.B2] + mu2 * d2 + c2]
+                                    out[so[p.BOut] + muO * dO + c3] <-
+                                        out[so[p.BOut] + muO * dO + c3]
+                                        + (cg[c1][c2])[c3] * w
+                                          * x[s1[p.B1] + mu1 * d1 + c1]
+                                          * y[s2[p.B2] + mu2 * d2 + c2]
         out

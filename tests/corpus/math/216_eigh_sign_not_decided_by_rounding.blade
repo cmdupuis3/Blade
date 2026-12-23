@@ -1,0 +1,19 @@
+// TEST: Math eigh: an eigenvector's sign does not depend on rounding
+// The LEADING component of an eigenvector -- the first one of magnitude at
+// least 1/e of its largest -- is positive (formalism 6.3, G342). The vectors
+// below are the ones a rule could trip over: components of ONE magnitude
+// ((1, 1, 1), (1, 0, -1)), which "the largest component is positive" leaves to
+// rounding, and a component at exactly HALF the largest ((1, -2, 1)), which a
+// threshold of 1/2 would.
+import math as m
+let S: Array<Float64 like Idx<3>, Idx<3>> = [[11.0, 2.0, 5.0], [2.0, 14.0, 2.0], [5.0, 2.0, 11.0]]
+let (Q, lam) = m.eigh(S)
+// EXPECT: lam = [18.0, 12.0, 6.0]
+// EXPECT: Q = [[0.577350269189626, 0.408248290463863, 0.707106781186547], [0.577350269189626, -0.816496580927726, 0.0], [0.577350269189626, 0.408248290463863, -0.707106781186547]]
+
+// A leading entry that is only rounding noise never decides: the vectors of
+// the lower block open with a component near zero.
+let N: Array<Float64 like Idx<3>, Idx<3>> = [[7.0, 1.0e-17, -1.0e-17], [1.0e-17, 2.0, -1.0], [-1.0e-17, -1.0, 2.0]]
+let (QN, lamN) = m.eigh(N)
+// EXPECT: lamN = [7.0, 3.0, 1.0]
+// EXPECT: QN = [[1.0, 0.0, 0.0], [0.0, 0.707106781186547, 0.707106781186547], [0.0, -0.707106781186547, 0.707106781186547]]

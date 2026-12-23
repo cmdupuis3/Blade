@@ -1,0 +1,14 @@
+// TEST: Licensed fold with a total comm kernel keeps its fast form
+// ----------------------------------------------------------------------------
+// Decision 6, lead ruling L3, survey S4's G51 (b): the control. A comm-declared kernel
+// that cannot fail (a comparison and a choice: IRTotality admits it) keeps the reassociated
+// form -- `blade plan` shows `[fold-form] s: applied [fold form: K-lanes(8); reduce over a
+// materialized array]` -- and the value is the same in every lane.
+// ----------------------------------------------------------------------------
+type I = Idx<4000>
+let big: Float64 = 9.0e18
+let neg: Float64 = -9.5e18
+let nil: Float64 = 0.0
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> (if i == 0 then big else (if i == 1 then neg else nil)) |> compute
+let s = reduce(x, lambda(p: Float64, q: Float64) where comm(p, q) -> (if p > q then p else q), -1.0e300)
+// EXPECT: s = 9e+18

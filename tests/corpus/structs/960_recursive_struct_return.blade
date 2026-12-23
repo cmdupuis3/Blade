@@ -1,0 +1,13 @@
+// TEST: Recursive named return is a callable, not a variant constructor
+struct State { k: Int64 }
+function go(n: Int64, s: State) -> State =
+    if n <= 0 then s else go(n - 1, s)
+function advance(n: Int64, s: State) -> State =
+    if n <= 0 then s else advance(n - 1, State { k = s.k + 3 })
+let s0 = State { k = 7 }
+let base = go(0, s0).k
+let unchanged = go(2, s0).k
+let changed = advance(4, s0).k
+// EXPECT: base = 7
+// EXPECT: unchanged = 7
+// EXPECT: changed = 19

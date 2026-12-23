@@ -1,0 +1,13 @@
+// TEST: A Selected View In A Tuple Is A Copy
+// The `if` selects a row of `g` into the tuple: a selected array is its own
+// storage (formalism 2.7, ledger G364; refused BL4005 while it was a view of g).
+let g = [[1.0, 2.0], [3.0, 4.0]]
+function f(flag: Bool) -> Float32 = {
+    let t = (if flag then g(0) else g(1), [5.0, 6.0])
+    let v = t[0]
+    v(0) = 9.0
+    v(0)
+}
+let r = f(true)
+// EXPECT: r = 9.0
+// EXPECT: g = [[1.0, 2.0], [3.0, 4.0]]

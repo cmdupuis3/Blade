@@ -1,0 +1,13 @@
+// TEST: Relative Action Negated Operand Row Kernel
+// The Gram shape: rows of Q against rows of -Q under `prodsum`, which the
+// rule reads as the fold of the elementwise product. The result is the packed
+// negated Gram matrix; the dense ascription computes all nine cells.
+type I = Idx<3>
+type J = Idx<2>
+let Q: Array<Float64 like I, J> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+let R4 = method_for(Q, -Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let R6 = method_for(-Q, Q) <@> lambda(a, b) where comm(a, b) -> 2.0 * prodsum(a, b) + 1.0 |> compute
+let D4: Array<Float64 like I, I> = method_for(Q, -Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+// EXPECT: R4 = [[-5.0, -11.0, -17.0], [-25.0, -39.0], [-61.0]]
+// EXPECT: R6 = [[-9.0, -21.0, -33.0], [-49.0, -77.0], [-121.0]]
+// EXPECT: D4 = [[-5.0, -11.0, -17.0], [-11.0, -25.0, -39.0], [-17.0, -39.0, -61.0]]

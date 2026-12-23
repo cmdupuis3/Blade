@@ -1,0 +1,5 @@
+// TEST: composed array stage keeps the input width (rejects)
+let a: Array<Float32 like Idx<2>> = [1.0, 2.0]
+let o = object_for(lambda(v) -> [v, v]) >>@ object_for(lambda(v) -> v * 1e100)
+let r = o <@> a |> compute
+// ERROR: BL3020

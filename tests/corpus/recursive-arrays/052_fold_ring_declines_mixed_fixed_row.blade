@@ -1,9 +1,9 @@
 // TEST: Fold Ring Declines Mixed Fixed Row
 // ============================================================================
-// PM35 decline control: a fold of the trajectory AND a fixed-row read of it.
-// rec-window's snapshots ride the typechecker's surface only, so the IR ring
-// declines ("a fixed-row read of the trajectory after the recursion") and the
-// trajectory is stored whole. Values identical either way.
+// PM35: a fold of the trajectory AND a fixed-row read of it. Until G517 the
+// IR ring declined ("a fixed-row read of the trajectory after the recursion")
+// and the trajectory was stored whole; row 20 is now kept in a snapshot beside
+// the ring (the file keeps its name). Values identical either way.
 // ============================================================================
 type T = Idx<41>
 

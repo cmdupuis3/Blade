@@ -244,9 +244,9 @@ let private tryParseQuotedString (s: string) : string option =
         let sb = System.Text.StringBuilder()
         let mutable i = 0
         while i < inner.Length do
-            let c = inner.[i]
+            let c = inner[i]
             if c = '\\' && i + 1 < inner.Length then
-                let n = inner.[i + 1]
+                let n = inner[i + 1]
                 match n with
                 | '"' -> sb.Append('"') |> ignore; i <- i + 2
                 | '\\' -> sb.Append('\\') |> ignore; i <- i + 2
@@ -366,7 +366,7 @@ let rec private tryParseNestedBoolPin (s: string) : bool list option =
         if String.IsNullOrWhiteSpace(inner) then None
         else
             let rows = splitTopLevelCommas inner
-            if rows |> List.forall (fun r -> r.Trim().StartsWith("[")) then
+            if rows |> List.forall _.Trim().StartsWith("[") then
                 let parsed =
                     rows |> List.map (fun r ->
                         match tryParseNestedBoolPin r with
@@ -394,6 +394,23 @@ let private expectLines (source: string) : (string * string) list =
 /// reportable condition (see parseMalformedExpectLines), never as "no pin
 /// here": a dropped pin is an assertion that silently stops being checked.
 let private tryParseExpectPin (payload: string) : ExpectedValue option =
+    // An array whose cells are tuples or structs, rank 1 or a rank-2 nest:
+    // `[(1, "a")]` prints `[(1, a)]`, `[[P { x = 1.0 }], [P { x = 2.0 }]]`.
+    // Exact text, like a tuple's or a struct's own pin. Tried where the numeric
+    // readings have failed (an array of two-NUMBER tuples reads as complex);
+    // unbalanced brackets are not a pin.
+    let aggregateArray (name: string) (value: string) =
+        let depths =
+            (0, value) ||> Seq.scan (fun d c ->
+                match c with
+                | '[' | '(' | '{' -> d + 1
+                | ']' | ')' | '}' -> d - 1
+                | _ -> d)
+            |> Seq.toList
+        let closesAtEnd = List.last depths = 0 && depths |> List.skip 1 |> List.take (value.Length - 1) |> List.forall (fun d -> d > 0)
+        if closesAtEnd && System.Text.RegularExpressions.Regex.IsMatch(value, @"^\[\[?(\(.*, .*\)|[A-Za-z_][A-Za-z0-9_]* \{ .* \})\]\]?$")
+        then Some (ExpectedAggregate (name, value))
+        else None
     match payload.Split([|'='|], 2) with
     | [| name; value |] ->
         let name = name.Trim()
@@ -413,7 +430,9 @@ let private tryParseExpectPin (payload: string) : ExpectedValue option =
                 // rank-2 comparison result -- flattened like the complex one
                 // (tryParseNestedBoolPin). Without this arm the pin was
                 // reported malformed although the program printed it exactly.
-                | None -> tryParseNestedBoolPin value |> Option.map (fun bs -> ExpectedArray1DBool (name, bs))
+                | None ->
+                    tryParseNestedBoolPin value |> Option.map (fun bs -> ExpectedArray1DBool (name, bs))
+                    |> Option.orElseWith (fun () -> aggregateArray name value)
         elif System.Text.RegularExpressions.Regex.IsMatch(value, @"^\[[A-Za-z_][A-Za-z0-9_]* \{ .* \}\]$") then
             // An array of structs, each element spelled like its literal:
             // `[P { a = 1.0 }, P { a = 2.0 }]` -- exact text, like a struct pin.
@@ -422,7 +441,7 @@ let private tryParseExpectPin (payload: string) : ExpectedValue option =
             // Complex array: [(r1,i1), (r2,i2), ...]
             match parseComplexArray value with
             | Some pairs -> Some (ExpectedArray1DComplex (name, pairs))
-            | None -> None
+            | None -> aggregateArray name value
         elif value.StartsWith("[\"") then
             // String array: ["a", "b", ...]
             match tryParseStringArray value with
@@ -476,7 +495,8 @@ let private tryParseExpectPin (payload: string) : ExpectedValue option =
 /// Format: // EXPECT: varname = (1, 2.0, true)                    (Tuple -- exact text; a 2-number one reads as complex)
 /// Format: // EXPECT: varname = P { a = 1.0, b = 2 }              (Struct -- exact text)
 /// Format: // EXPECT: varname = [P { a = 1.0 }, P { a = 2.0 }]  (Array of structs -- exact text)
-/// Format: // EXPECT: varname = [(1.0, 0.0), (0.0, 1.0)]          (Complex array)
+/// Format: // EXPECT: varname = [(1.0, 0.0), (0.0, 1.0)]          (Complex array, or one of two-number tuples)
+/// Format: // EXPECT: varname = [(1, true), (2, false)]           (Array of tuples -- exact text; rank 2 nests)
 /// Format: // EXPECT: varname = "hello"                           (String scalar — quotes required)
 /// Format: // EXPECT: varname = ["a", "b", "c"]                   (String array — quotes around each element)
 /// Format: // EXPECT: varname = [true, false, true]               (Bool array — literal true/false per element)
@@ -509,7 +529,9 @@ let parseMalformedExpectLines (source: string) : string list =
     |> List.map fst
 
 /// Parse the expected-abort message substrings from test source comments.
-/// Format: // ABORT: <substring>   (repeatable — ALL pins must be contained)
+/// Format: // ABORT: <substring>   (repeatable — ALL pins must hold)
+///         // ABORT: <a> || <b>    (one pin, alternatives: holds when the
+///                                  output contains <a> or <b>; abortPinHolds)
 /// Used by "(aborts)" probes: the test must compile, run, and exit nonzero
 /// with every <substring> present in its output (runExecutable merges stderr
 /// into the output, so std::cerr abort messages are visible here). Multiple
@@ -522,6 +544,54 @@ let parseAbortExpectations (source: string) : string list =
             Some (trimmed.Substring(9).Trim())
         else None)
     |> Array.toList
+
+/// The separator of an `// ABORT:` pin's ALTERNATIVES (decision 6,
+/// 2026-12-08: when one statement can fail in more than one admissible way,
+/// WHICH failure is reported is unspecified). `// ABORT: BL8006 || BL8013`
+/// holds when the output contains BL8006 or BL8013. No runtime message
+/// contains the separator, spaces included.
+let abortPinSeparator = " || "
+
+/// The alternatives of one `// ABORT:` pin, each trimmed. A plain pin (no
+/// separator) is its own single alternative, so it is judged exactly as before.
+let abortPinAlternatives (pin: string) : string list =
+    let alts =
+        pin.Split(abortPinSeparator, StringSplitOptions.None)
+        |> Array.map _.Trim()
+        |> Array.filter (fun s -> s <> "")
+        |> Array.toList
+    if alts.IsEmpty then [ pin.Trim() ] else alts
+
+/// Does one `// ABORT:` pin hold on a program's output? A plain pin: the output
+/// contains it. An alternation `A || B`: the output contains A or B.
+let abortPinHolds (output: string) (pin: string) : bool =
+    abortPinAlternatives pin |> List.exists (fun alt -> output.Contains alt)
+
+/// Every pin of a test holds on the output (the pins are a conjunction; each
+/// pin may be an alternation).
+let abortPinsHold (output: string) (pins: string list) : bool =
+    pins |> List.forall (abortPinHolds output)
+
+/// Does any pin carry an alternation? Such a test says its failing statement
+/// has more than one admissible failure, and the differentials judge it by
+/// the pins rather than by comparing the two lanes' error lines (lead ruling
+/// L5 of the decision-6 round): both sides fail, each satisfies the pins, and
+/// the output before the error is equal.
+let hasAbortAlternation (pins: string list) : bool =
+    pins |> List.exists (fun p -> (abortPinAlternatives p).Length > 1)
+
+/// The program output BEFORE its failure: every line up to (not including)
+/// the first `error[` line, a `[stderr]: ` prefix tolerated. What the
+/// differentials compare for a test whose failure is an alternation.
+let textBeforeAbort (output: string) : string =
+    let lines = output.Replace("\r\n", "\n").Split('\n')
+    let isErr (l: string) =
+        let t = l.TrimStart()
+        let t = if t.StartsWith "[stderr]: " then t.Substring 10 else t
+        t.StartsWith "error["
+    match lines |> Array.tryFindIndex isErr with
+    | Some i -> String.Join("\n", lines[0 .. i - 1])
+    | None -> String.Join("\n", lines)
 
 /// Diagnostics-corpus pins (tests/corpus/diagnostics). Formats:
 ///   // ERROR: BL2001                     code only
@@ -553,12 +623,12 @@ let parseDiagPins (source: string) : DiagPin list * string list =
         elif t.StartsWith "// ERROR:" then
             let spec = t.Substring(9).Trim()
             let parts = spec.Split([|'@'|], 2)
-            let pin = { PinCode = parts.[0].Trim(); PinStart = None; PinEnd = None }
+            let pin = { PinCode = parts[0].Trim(); PinStart = None; PinEnd = None }
             let pin =
                 if parts.Length = 2 then
-                    let ends = parts.[1].Trim().Split([|'-'|], 2)
-                    let pin = { pin with PinStart = parseLC (ends.[0].Trim()) }
-                    if ends.Length = 2 then { pin with PinEnd = parseLC (ends.[1].Trim()) }
+                    let ends = parts[1].Trim().Split([|'-'|], 2)
+                    let pin = { pin with PinStart = parseLC (ends[0].Trim()) }
+                    if ends.Length = 2 then { pin with PinEnd = parseLC (ends[1].Trim()) }
                     else pin
                 else pin
             pins.Add pin
@@ -595,7 +665,7 @@ let parseWarnPins (source: string) : string list * string list =
             let spec = t.Substring(8).Trim()
             match spec.Split([|' '; '\t'|], StringSplitOptions.RemoveEmptyEntries) with
             | [||] -> ()
-            | parts -> codes.Add (parts.[0].Trim())
+            | parts -> codes.Add (parts[0].Trim())
     (List.ofSeq codes, List.ofSeq codegen)
 
 /// Every `name = value` pair of a program's output, IN ORDER and WITH
@@ -1051,7 +1121,7 @@ let rawPointerLine (output: string) : string option =
     let re = System.Text.RegularExpressions.Regex(@"(?<![\w""])0x[0-9a-fA-F]{8,}\b")
     output.Replace("\r\n", "\n").Split('\n')
     |> Array.tryFind (fun l -> re.IsMatch l)
-    |> Option.map (fun l -> l.Trim())
+    |> Option.map _.Trim()
 
 /// The `// ERROR:` / `// ERROR-CONTAINS:` lines `parseDiagPins` cannot turn
 /// into the pin their author wrote, verbatim. `parseDiagPins` used to degrade
@@ -1069,10 +1139,10 @@ let parseMalformedDiagPinLines (source: string) : string list =
         elif t.StartsWith "// ERROR:" then
             let spec = t.Substring(9).Trim()
             let parts = spec.Split([|'@'|], 2)
-            let codeOk = codeRe.IsMatch(parts.[0].Trim())
+            let codeOk = codeRe.IsMatch(parts[0].Trim())
             let spanOk =
                 parts.Length = 1
-                || (let ends = parts.[1].Trim().Split([|'-'|], 2)
+                || (let ends = parts[1].Trim().Split([|'-'|], 2)
                     ends |> Array.forall (fun e -> lcRe.IsMatch(e.Trim())))
             if not (codeOk && spanOk) then yield t ]
 

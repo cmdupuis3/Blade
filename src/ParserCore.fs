@@ -126,12 +126,12 @@ let internal setEofFrom (tokens: Token list) =
     let meaningful : bool[] = Array.zeroCreate n
     for t in tokens do
         if t.Index >= 0 && t.Index < n then
-            ends.[t.Index] <- struct (t.EndLine, t.EndCol)
-            meaningful.[t.Index] <- (match t.Kind with TokNewline | TokSemi -> false | _ -> true)
+            ends[t.Index] <- struct (t.EndLine, t.EndCol)
+            meaningful[t.Index] <- (match t.Kind with TokNewline | TokSemi -> false | _ -> true)
     let last : int[] = Array.zeroCreate (n + 1)
-    last.[0] <- -1
+    last[0] <- -1
     for i in 0 .. n - 1 do
-        last.[i + 1] <- (if meaningful.[i] then i else last.[i])
+        last[i + 1] <- (if meaningful[i] then i else last[i])
     st.EndAt <- ends
     st.LastMeaning <- last
     let depthAt : int[] = Array.zeroCreate n
@@ -140,12 +140,12 @@ let internal setEofFrom (tokens: Token list) =
         if t.Index >= 0 && t.Index < n then
             match t.Kind with
             | TokLParen | TokLBracket | TokLBrace ->
-                depthAt.[t.Index] <- d
+                depthAt[t.Index] <- d
                 d <- d + 1
             | TokRParen | TokRBracket | TokRBrace ->
                 d <- max 0 (d - 1)
-                depthAt.[t.Index] <- d
-            | _ -> depthAt.[t.Index] <- d
+                depthAt[t.Index] <- d
+            | _ -> depthAt[t.Index] <- d
     st.DepthAt <- depthAt
     st.BodyCapDepth <- -1
     st.StmtCol <- 0
@@ -197,7 +197,7 @@ let describeToken (kind: TokenKind) : string =
     | TokKeyword kw ->
         match Map.tryFind kw keywordText with
         | Some s -> $"keyword '{s}'"
-        | None -> sprintf "keyword %A" kw
+        | None -> $"keyword {Blade.StableKey.text (box kw)}"
     | TokOp s -> $"'{s}'"
     | TokNamedInfix s -> $"operator ':{s}:'"
     | TokLParen -> "'('"
@@ -285,9 +285,9 @@ let consumedEnd (before: Token list) (after: Token list) (fallbackLine: int) (fa
             consumedEndSlow before after fallbackLine fallbackCol
         elif ai <= bi then (fallbackLine, fallbackCol)
         else
-            let j = st.LastMeaning.[ai]
+            let j = st.LastMeaning[ai]
             if j >= bi then
-                let struct (l, c) = st.EndAt.[j]
+                let struct (l, c) = st.EndAt[j]
                 (l, c)
             else (fallbackLine, fallbackCol)
 
@@ -411,10 +411,10 @@ let startsLine (t: Token) : bool =
     let st = PS.Cur
     if t.Index <= 0 || t.Index >= st.IndexCount then true
     else
-        let j = st.LastMeaning.[t.Index]
+        let j = st.LastMeaning[t.Index]
         if j < 0 then true
         else
-            let struct (endLine, _) = st.EndAt.[j]
+            let struct (endLine, _) = st.EndAt[j]
             endLine < t.Line
 
 /// May the operator token `t` continue the expression before it? Always,
@@ -426,7 +426,7 @@ let startsLine (t: Token) : bool =
 let continuationAllowed (t: Token) : bool =
     let st = PS.Cur
     if st.StmtCol <= 0 || t.Index < 0 || t.Index >= st.DepthAt.Length then true
-    elif st.DepthAt.[t.Index] <> st.StmtDepth then true
+    elif st.DepthAt[t.Index] <> st.StmtDepth then true
     elif not (startsLine t) then true
     else t.Col > st.StmtCol
 
@@ -447,7 +447,7 @@ let asStatement (tokens: Token list) (parse: unit -> ParseResult<'a>) : ParseRes
     (match tokens with
      | t :: _ when t.Index >= 0 && t.Index < st.DepthAt.Length ->
          st.StmtCol <- t.Col
-         st.StmtDepth <- st.DepthAt.[t.Index]
+         st.StmtDepth <- st.DepthAt[t.Index]
      | _ ->
          st.StmtCol <- 0
          st.StmtDepth <- -1)
@@ -482,7 +482,7 @@ let bodyCapped (tokens: Token list) : bool =
     st.BodyCapDepth >= 0
     && (match tokens with
         | t :: _ when t.Index >= 0 && t.Index < st.DepthAt.Length ->
-            st.DepthAt.[t.Index] = st.BodyCapDepth
+            st.DepthAt[t.Index] = st.BodyCapDepth
         | _ -> false)
 
 /// Parse an inline lambda body under the cap (see `bodyCapped`), restoring
@@ -492,7 +492,7 @@ let withBodyCap (tokens: Token list) (parse: unit -> ParseResult<'a>) : ParseRes
     let saved = st.BodyCapDepth
     st.BodyCapDepth <-
         (match tokens with
-         | t :: _ when t.Index >= 0 && t.Index < st.DepthAt.Length -> st.DepthAt.[t.Index]
+         | t :: _ when t.Index >= 0 && t.Index < st.DepthAt.Length -> st.DepthAt[t.Index]
          | _ -> -1)
     try parse ()
     finally st.BodyCapDepth <- saved
@@ -537,108 +537,142 @@ let expectGt (tokens: Token list) : ParseResult<unit> =
     | t :: _ -> errorFull "BL1001" $"Expected '>' but got {describeToken t.Kind}" t.Line t.Col t.EndLine t.EndCol
     | [] -> errorEof "Expected '>' but got end of file"
 
-// Bind operator for chaining parsers
-let (>>=) (result: ParseResult<'a>) (f: 'a -> Token list -> ParseResult<'b>) : ParseResult<'b> =
+// Bind operator for chaining parsers.
+// TAILCALLS-OFF: INLINE, with the continuation inlined into the call site. Out of line, the parser's
+// list loops (`loop acc toks = p toks >>= fun x rest -> loop (x :: acc) rest`: a module's declarations,
+// a block's statements, a left-associative operator chain, a pipeline) each went through this operator
+// and a closure per element: one tail call reused the frame, and with tail calls off it was two frames
+// per element, so a long list overflowed. Inlined, the loop's call to itself is a direct self tail call,
+// which F# compiles to a jump whatever the tail-call setting.
+let inline (>>=) (result: ParseResult<'a>) ([<InlineIfLambda>] f: 'a -> Token list -> ParseResult<'b>) : ParseResult<'b> =
     match result with
     | Ok (v, rest) -> f v rest
     | Error e -> Error e
 
 // Forward reference for body parser (inline or block)
 let parseBodyRef : (Token list -> ParseResult<Expr>) ref = ref (fun _ -> Error { Message = "Not initialized"; Line = 0; Col = 0; EndLine = 0; EndCol = 0; Code = "BL1999" })
-let parseBody tokens = !parseBodyRef tokens
+let parseBody tokens = parseBodyRef.Value tokens
 
 // Active Patterns for Token Classification (sorted by precedence). The
 // (mode, op) pair returned by most of these is (Elementwise | Outer, BinOp).
-let (|LiteralTok|_|) = function
-    | TokInt v -> Some (LitInt v)
-    | TokFloat (v, _) -> Some (LitFloat v)
-    | TokBool v -> Some (LitBool v)
-    | TokString v -> Some (LitString v)
-    | TokChar v -> Some (LitChar v)
-    | _ -> None
+[<return: Struct>]
+let (|LiteralTok|_|) tok =
+    match tok with
+    | TokInt v -> ValueSome (LitInt v)
+    | TokFloat (v, _) -> ValueSome (LitFloat v)
+    | TokBool v -> ValueSome (LitBool v)
+    | TokString v -> ValueSome (LitString v)
+    | TokChar v -> ValueSome (LitChar v)
+    | _ -> ValueNone
 
 let (|PipelineOp|_|) = function
     | TokOp "|>" -> true
     | _ -> false
 
-let (|ChoiceOp|_|) = function
-    | TokOp "<|>" -> Some OpChoice
-    | TokOp "<|:>" -> Some OpFallback
-    | _ -> None
+[<return: Struct>]
+let (|ChoiceOp|_|) tok =
+    match tok with
+    | TokOp "<|>" -> ValueSome OpChoice
+    | TokOp "<|:>" -> ValueSome OpFallback
+    | _ -> ValueNone
 
-let (|ParallelOp|_|) = function
-    | TokOp "<&>" -> Some OpParallel
-    | TokOp "<&!>" -> Some OpFusion
-    | _ -> None
+[<return: Struct>]
+let (|ParallelOp|_|) tok =
+    match tok with
+    | TokOp "<&>" -> ValueSome OpParallel
+    | TokOp "<&!>" -> ValueSome OpFusion
+    | _ -> ValueNone
 
-let (|BindOp|_|) = function
-    | TokOp ">>=" -> Some OpBind
-    | TokOp ">>@" -> Some OpComposeObj
-    | TokOp "@>>" -> Some OpComposeMeth
-    | _ -> None
+[<return: Struct>]
+let (|BindOp|_|) tok =
+    match tok with
+    | TokOp ">>=" -> ValueSome OpBind
+    | TokOp ">>@" -> ValueSome OpComposeObj
+    | TokOp "@>>" -> ValueSome OpComposeMeth
+    | _ -> ValueNone
 
-let (|ApplyOp|_|) = function
-    | TokOp "<@>" -> Some OpApply
-    | TokOp "<$>" -> Some OpFunctor
-    | _ -> None
+[<return: Struct>]
+let (|ApplyOp|_|) tok =
+    match tok with
+    | TokOp "<@>" -> ValueSome OpApply
+    | TokOp "<$>" -> ValueSome OpFunctor
+    | _ -> ValueNone
 
-let (|ArrayProductOp|_|) = function
-    | TokOp "<*>" -> Some OpArrayProd
-    | _ -> None
+[<return: Struct>]
+let (|ArrayProductOp|_|) tok =
+    match tok with
+    | TokOp "<*>" -> ValueSome OpArrayProd
+    | _ -> ValueNone
 
-let (|OrOp|_|) = function
-    | TokOp "||" -> Some (Elementwise, OpOr)
-    | TokOp "[||]" -> Some (Outer, OpOr)
-    | _ -> None
+[<return: Struct>]
+let (|OrOp|_|) tok =
+    match tok with
+    | TokOp "||" -> ValueSome (Elementwise, OpOr)
+    | TokOp "[||]" -> ValueSome (Outer, OpOr)
+    | _ -> ValueNone
 
-let (|AndOp|_|) = function
-    | TokOp "&&" -> Some (Elementwise, OpAnd)
-    | TokOp "[&&]" -> Some (Outer, OpAnd)
-    | _ -> None
+[<return: Struct>]
+let (|AndOp|_|) tok =
+    match tok with
+    | TokOp "&&" -> ValueSome (Elementwise, OpAnd)
+    | TokOp "[&&]" -> ValueSome (Outer, OpAnd)
+    | _ -> ValueNone
 
-let (|EqualityOp|_|) = function
-    | TokOp "==" -> Some (Elementwise, OpEq)
-    | TokOp "!=" -> Some (Elementwise, OpNeq)
-    | TokOp "[==]" -> Some (Outer, OpEq)
-    | TokOp "[!=]" -> Some (Outer, OpNeq)
-    | _ -> None
+[<return: Struct>]
+let (|EqualityOp|_|) tok =
+    match tok with
+    | TokOp "==" -> ValueSome (Elementwise, OpEq)
+    | TokOp "!=" -> ValueSome (Elementwise, OpNeq)
+    | TokOp "[==]" -> ValueSome (Outer, OpEq)
+    | TokOp "[!=]" -> ValueSome (Outer, OpNeq)
+    | _ -> ValueNone
 
-let (|ComparisonOp|_|) = function
-    | TokOp "<" -> Some (Elementwise, OpLt)
-    | TokOp "<=" -> Some (Elementwise, OpLe)
-    | TokOp ">" -> Some (Elementwise, OpGt)
-    | TokOp ">=" -> Some (Elementwise, OpGe)
-    | TokOp "[<]" -> Some (Outer, OpLt)
-    | TokOp "[<=]" -> Some (Outer, OpLe)
-    | TokOp "[>]" -> Some (Outer, OpGt)
-    | TokOp "[>=]" -> Some (Outer, OpGe)
-    | _ -> None
+[<return: Struct>]
+let (|ComparisonOp|_|) tok =
+    match tok with
+    | TokOp "<" -> ValueSome (Elementwise, OpLt)
+    | TokOp "<=" -> ValueSome (Elementwise, OpLe)
+    | TokOp ">" -> ValueSome (Elementwise, OpGt)
+    | TokOp ">=" -> ValueSome (Elementwise, OpGe)
+    | TokOp "[<]" -> ValueSome (Outer, OpLt)
+    | TokOp "[<=]" -> ValueSome (Outer, OpLe)
+    | TokOp "[>]" -> ValueSome (Outer, OpGt)
+    | TokOp "[>=]" -> ValueSome (Outer, OpGe)
+    | _ -> ValueNone
 
-let (|AdditiveOp|_|) = function
-    | TokOp "+" -> Some (Elementwise, OpAdd)
-    | TokOp "-" -> Some (Elementwise, OpSub)
-    | TokOp "[+]" -> Some (Outer, OpAdd)
-    | TokOp "[-]" -> Some (Outer, OpSub)
-    | _ -> None
+[<return: Struct>]
+let (|AdditiveOp|_|) tok =
+    match tok with
+    | TokOp "+" -> ValueSome (Elementwise, OpAdd)
+    | TokOp "-" -> ValueSome (Elementwise, OpSub)
+    | TokOp "[+]" -> ValueSome (Outer, OpAdd)
+    | TokOp "[-]" -> ValueSome (Outer, OpSub)
+    | _ -> ValueNone
 
-let (|MultiplicativeOp|_|) = function
-    | TokOp "*" -> Some (Elementwise, OpMul)
-    | TokOp "/" -> Some (Elementwise, OpDiv)
-    | TokOp "%" -> Some (Elementwise, OpMod)
-    | TokOp "[*]" -> Some (Outer, OpMul)
-    | TokOp "[/]" -> Some (Outer, OpDiv)
-    | TokOp "[%]" -> Some (Outer, OpMod)
-    | _ -> None
+[<return: Struct>]
+let (|MultiplicativeOp|_|) tok =
+    match tok with
+    | TokOp "*" -> ValueSome (Elementwise, OpMul)
+    | TokOp "/" -> ValueSome (Elementwise, OpDiv)
+    | TokOp "%" -> ValueSome (Elementwise, OpMod)
+    | TokOp "[*]" -> ValueSome (Outer, OpMul)
+    | TokOp "[/]" -> ValueSome (Outer, OpDiv)
+    | TokOp "[%]" -> ValueSome (Outer, OpMod)
+    | _ -> ValueNone
 
-let (|PowerOp|_|) = function
-    | TokOp "^" -> Some (Elementwise, OpCaret)
-    | TokOp "[^]" -> Some (Outer, OpCaret)
-    | _ -> None
+[<return: Struct>]
+let (|PowerOp|_|) tok =
+    match tok with
+    | TokOp "^" -> ValueSome (Elementwise, OpCaret)
+    | TokOp "[^]" -> ValueSome (Outer, OpCaret)
+    | _ -> ValueNone
 
-let (|UnaryOp|_|) = function
-    | TokOp "-" -> Some OpNeg
-    | TokOp "!" -> Some OpNot
-    | _ -> None
+[<return: Struct>]
+let (|UnaryOp|_|) tok =
+    match tok with
+    | TokOp "-" -> ValueSome OpNeg
+    | TokOp "!" -> ValueSome OpNot
+    | _ -> ValueNone
 
 // Helper Combinators
 
@@ -688,9 +722,9 @@ let sepBy parser sep (tokens: Token list) =
 
 // The only forward reference we need - expressions can be nested
 let parseExprRef : (Token list -> ParseResult<Expr>) ref = 
-    ref (fun _ -> failwith "parseExpr not initialized")
+    ref (fun _ -> Blade.Failure.internalError "parser" "parseExpr not initialized")
 
-let parseExpr tokens = !parseExprRef tokens
+let parseExpr tokens = parseExprRef.Value tokens
 
 // Simple expression parser for type arguments (stops at > and ,); multiplicative binds tighter than additive.
 

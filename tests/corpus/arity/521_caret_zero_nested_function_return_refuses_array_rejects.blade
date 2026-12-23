@@ -1,0 +1,9 @@
+// TEST: a nested function returning an array under -> T^0 is refused (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: `T^0` declares a scalar
+// Design-finding note 5: the nested declaration's written return is enforced as
+// the top-level one's is (arity/513).
+let xs = {
+    function bad(x: Int32) -> T^0 = [1, 2]
+    bad(0)
+}

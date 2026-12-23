@@ -1,0 +1,15 @@
+// TEST: Private Memo Imported Map May Fail Aborts At Caller (aborts)
+// MODULE: MemoLib
+// ----------------------------------------------------------------------------
+// Decision-6 round, the private memo v1 across modules (reviewer pass 2): a deferred map of an IMPORTED
+// module that the module's own functions read privately gets one slot, exactly as a single-file map does;
+// before, the planner counted only the callables its own module's top level names, so it declined the map
+// ("no callable body evaluates ...") and every call re-evaluated it.
+// ----------------------------------------------------------------------------
+// Here the map may fail (an integer division by a zero cell): the first executed private read fills the
+// slot, and its failure is the CALLER's statement -- , after  printed -- in every lane.
+module MemoLib
+type I = Idx<3>
+let x: Array<Int64 like I> = [1, 0, 4]
+let g = method_for(x) <@> lambda(v) -> 840 / v
+function rd(q: Int64) -> Int64 = if q > 0 then q + g(0) else q

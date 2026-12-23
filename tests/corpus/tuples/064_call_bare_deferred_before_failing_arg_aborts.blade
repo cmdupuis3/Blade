@@ -1,7 +1,10 @@
 // TEST: Call Bare Deferred Before Failing Arg (aborts)
 // ----------------------------------------------------------------------------
-// Finding 5's reverse order: the bare deferred argument comes FIRST, so its
-// division by zero (BL8013) fires before the later checked cast (BL8006).
+// Finding 5's reverse spelling (063): the bare deferred argument comes FIRST
+// and divides by zero (BL8013), the later argument fails a checked cast
+// (BL8006). Both arguments fail in one statement, so which failure is
+// reported is unspecified (decision 6, 2026-12-08, R2): the test pins that
+// the statement fails with one of the two, in every lane.
 // ----------------------------------------------------------------------------
 type Row = Idx<1>
 let a: Array<Int64 like Row> = [1]
@@ -10,6 +13,4 @@ let bad = method_for(z) <@> lambda(v) -> 1 / v
 let good = method_for(a) <@> lambda(v) -> v + 1
 function h(p: Array<Int64 like Row>, k: Int64, q: Array<Int64 like Row>) -> Int64 = k + p(0) + q(0)
 let r = h(bad, a((a(0) : Row)), good |> compute)
-// ABORT: BL8013
-// ABORT: integer division by zero
-// ABORT: .blade:8
+// ABORT: BL8013 || BL8006

@@ -1,0 +1,21 @@
+// TEST: A Tail-Operand Block Two Deep Fails At Its First Let (aborts)
+// Reviewer's probe c01 (decision-6 round, wave 2); RULING R1 (d): the lets of a block are statements, at any
+// nesting depth. The control of 101-106: a block that is an operand of the block's TAIL (two deep) was
+// already right -- the lift flattens it into the enclosing chain, whose per-let forcing holds.
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [2]
+let g = method_for(z) <@> lambda(v) -> 1 / (v - 2)
+function h1(k: Int64) -> Int64 = k + 1
+let r = {
+    let u: Int64 = 5
+    u + {
+        let w: Int64 = 1
+        w + {
+            let p = z((z(0) - 0 : Row))
+            g(0) + p
+        }
+    }
+}
+
+// ABORT: BL8006
+// ABORT: index cast out of range

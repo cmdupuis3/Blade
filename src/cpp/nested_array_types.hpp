@@ -88,6 +88,23 @@ namespace nested_array_utilities {
     // Array<T, 1> view over the group's slice (`.extents[0]`).
     template<typename T>
     constexpr size_t group_row_len(const RaggedRow<T>& r) { return r.len; }
+
+    // The store of a whole row, `g(i) = v` (gap G512): v's cells are copied into
+    // the row g already has, so no pointer of v's is left in g. `row` is g's row,
+    // `extents` its trailing extents. False: the two shapes differ.
+    template<typename P, typename T, size_t N>
+    bool store_row(P row, const size_t* extents, const Array<T, N>& v) {
+        size_t cells = 1;
+        for (size_t d = 0; d < N; d++) {
+            if (v.extents[d] != extents[d]) return false;
+            cells *= extents[d];
+        }
+        if (cells == 0) return true;
+        const T* from = pool_base(v.data);
+        T* to = pool_base(row);
+        if (from != to) std::copy_n(from, cells, to);
+        return true;
+    }
     template<typename T>
     constexpr size_t group_row_len(const Array<T, 1>& a) { return a.extents[0]; }
 
@@ -218,7 +235,7 @@ namespace nested_array_utilities {
         std::vector<std::array<size_t, RR>> subkeys;
         std::vector<size_t> ranks;
         for (size_t r = 0; r < pidx->cardinality; r++) {
-            const auto& key = pidx->rank_to_tuple[r];
+            const auto key = pidx->unhash(r);
             bool match = true;
             for (size_t i = 0; i < NPIN; i++)
                 if (key[pinnedPos[i]] != pinnedVals[i]) { match = false; break; }
@@ -247,7 +264,7 @@ namespace nested_array_utilities {
         auto* pidx = parent.idx;
         std::vector<size_t> ranks;
         for (size_t r = 0; r < pidx->cardinality; r++) {
-            const auto& key = pidx->rank_to_tuple[r];
+            const auto key = pidx->unhash(r);
             bool match = true;
             for (size_t i = 0; i < NPIN; i++)
                 if (key[pinnedPos[i]] != pinnedVals[i]) { match = false; break; }
@@ -270,7 +287,7 @@ namespace nested_array_utilities {
         auto* pidx = parent.idx;
         std::vector<size_t> ranks;
         for (size_t r = 0; r < pidx->cardinality; r++) {
-            const auto& key = pidx->rank_to_tuple[r];
+            const auto key = pidx->unhash(r);
             bool match = true;
             for (size_t i = 0; i < NPIN; i++)
                 if (key[pinnedPos[i]] != pinnedVals[i]) { match = false; break; }
@@ -352,14 +369,24 @@ namespace nested_array_utilities {
     // Sparse owning BOTH buffer and index: the sparse(values, keys) builder, a provider sparse read, and the
     // make_partial_sparse_gather residual (sparse partials always deep-copy -- there is no view/window shape in the
     // sparse family). The storage helpers are the IDXT-generic compound ones; only the wrapper differs.
+    //
+    // A map over a stored sparse array, and a whole copy of one, share its immutable key table: each takes a share
+    // (share_sparse_index), each is freed here, and the last holder frees the table. So a result may outlive its source.
+    template<size_t RANK>
+    ::sparse_index_t<RANK>* share_sparse_index(::sparse_index_t<RANK>* idx) {
+        idx->holders.fetch_add(1, std::memory_order_relaxed);
+        return idx;
+    }
+
     template<typename T, size_t RANK>
     void deallocate_sparse(Sparse<T, RANK>& s) {
-        deallocate_compound_storage(s.data, s.idx);
+        deallocate_compound_data_only(s.data);
+        if (s.idx && s.idx->holders.fetch_sub(1, std::memory_order_acq_rel) == 1) delete s.idx;
         s.data = nullptr;
         s.idx = nullptr;
     }
 
-    // Sparse owning ONLY its buffer: the elementwise-map output, which shares the input sparse's index (identical key set by construction) and its trailing_stride.
+    // Sparse owning ONLY its buffer: an output whose emitter took no share of the index it reads.
     template<typename T, size_t RANK>
     void deallocate_sparse_shared_index(Sparse<T, RANK>& s) {
         deallocate_compound_data_only(s.data);

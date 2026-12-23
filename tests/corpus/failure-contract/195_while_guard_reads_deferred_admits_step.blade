@@ -1,0 +1,24 @@
+// TEST: While Guard Reads Deferred Admits Step
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 top-level loop steps (lead
+// ruling L2); RULING R1 (a) and R2.
+// The `while` guard itself reads g: the guard runs at the first step of a
+// sweep that runs at least once (bounds 1..4), before its break, so g is
+// forced on every completing run, and the step's read of g after the guard
+// is admitted. The guard stops at the third row (16 is not below 10); the
+// rest of the budget repeats the last row. g prints in every lane.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 10 / (v + 1)
+type Step = Idx<4>
+let rec a: Array<Int64 like Step> =
+    match a with
+    | zero -> zero
+    | zero :: s -> zero :: 1
+    | prefix :: n while prefix(n - 1) < g(0) -> prefix :: prefix(n - 1) * 4 + g(0) * 0
+let t = reduce(a, (+))
+// EXPECT: z = [0]
+// EXPECT: g = [10]
+// EXPECT: a = [1, 4, 16, 16]
+// EXPECT: t = 37

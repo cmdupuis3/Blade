@@ -1,0 +1,19 @@
+// TEST: If Arm And Later Unconditional Read
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 (the admission U(S)); RULING
+// R1 (a) (equal print set on a completing run) and R2 (which failure of a
+// statement is reported is not contract).
+// An `if` arm reads g and the SAME statement reads g at an unconditional
+// position after the `if` (S2's b04). Refused BL6002 before decision 6 (g's
+// force was not the statement's first possibly-failing event); U(S) admits
+// it: every completing run forces g, so g prints in every lane.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 10 / (v + 1)
+let c = z(0) > 0
+let r = (if c then g(0) else 0) + g(0)
+// EXPECT: z = [0]
+// EXPECT: g = [10]
+// EXPECT: c = false
+// EXPECT: r = 10

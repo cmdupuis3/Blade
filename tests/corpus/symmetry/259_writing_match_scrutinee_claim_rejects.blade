@@ -1,0 +1,14 @@
+// TEST: Writing Match Scrutinee Claim (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: with the two exchanged
+// A match whose scrutinee writes is not read as an `if` chain (the chain
+// would drop the write): the evaluator runs it, the write first, and the
+// samples drawn from the body's literal 1073741824 find that f(1073741825, 0)
+// is 1073741825 but f(0, 1073741825) is 0.
+function f(x: Int32, y: Int32) where comm(x, y) -> Int32 = {
+    let mut g = 0
+    match ({ g = if x > 1073741824 then x else 0
+             0 }, y) with
+    | (_, _) -> g
+}
+let r = f(1, 2)

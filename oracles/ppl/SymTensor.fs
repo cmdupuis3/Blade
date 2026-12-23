@@ -24,7 +24,7 @@ module SymTensor =
     let rankOf (idx: int[]) : int =
         let mutable acc = 0
         for k in 0 .. idx.Length - 1 do
-            acc <- acc + Combinatorics.binomial (idx.[k] + k) (k + 1)
+            acc <- acc + Combinatorics.binomial (idx[k] + k) (k + 1)
         acc
 
     /// All canonical index tuples of rank r over dim d (non-decreasing).
@@ -39,7 +39,7 @@ module SymTensor =
                 if pos = r then result.Add(Array.copy idx)
                 else
                     for v in minV .. d - 1 do
-                        idx.[pos] <- v
+                        idx[pos] <- v
                         go (pos + 1) v
             go 0 0
             result.ToArray()
@@ -48,15 +48,15 @@ module SymTensor =
     let labelTable (d: int) (r: int) : int[][] =
         let arr = Array.zeroCreate (storageSize d r)
         for labels in enumerate d r do
-            arr.[rankOf labels] <- labels
+            arr[rankOf labels] <- labels
         arr
 
     /// Symmetric access: any index order maps to the canonical entry.
     let get (t: T) (idx: int[]) : float =
-        t.Data.[rankOf (Array.sort idx)]
+        t.Data[rankOf (Array.sort idx)]
 
     let set (t: T) (idx: int[]) (v: float) =
-        t.Data.[rankOf (Array.sort idx)] <- v
+        t.Data[rankOf (Array.sort idx)] <- v
 
     /// r! / prod(multiplicity of each distinct label)! -- the number of
     /// distinct position orderings a canonical entry stands for. This is the
@@ -66,7 +66,7 @@ module SymTensor =
         let mutable i = 0
         while i < idx.Length do
             let mutable j = i
-            while j < idx.Length && idx.[j] = idx.[i] do j <- j + 1
+            while j < idx.Length && idx[j] = idx[i] do j <- j + 1
             res <- res / Combinatorics.factorial (j - i)
             i <- j
         res

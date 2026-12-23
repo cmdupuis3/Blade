@@ -1,0 +1,19 @@
+// TEST: Rebound Array Name Before A Rebinding Argument And Another Writing Call
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer N1 (lane i2); LEAD.md L10 (corrected), L20; RULING R1 (a), (e).
+// A name that an assignment REBINDS is read where it is written: an earlier argument
+// naming it is the value from before a later argument's rebinding.
+// rd3(arr3, swap3(1), bump(5)): r = 30105 (the C++ lane gave 70105).
+// ----------------------------------------------------------------------------
+type One = Idx<1>
+function rd3(a: Array<Int64 like One>, k: Int64, s: Int64) -> Int64 = a(0) * 10000 + k * 100 + s
+let mut arr3: Array<Int64 like One> = [3]
+let mut other: Array<Int64 like One> = [0]
+function swap3(q: Int64) -> Int64 = { arr3 = [7]
+    q }
+function bump(q: Int64) -> Int64 = { other(0) = other(0) + 1
+    q }
+let r = rd3(arr3, swap3(1), bump(5))
+// EXPECT: arr3 = [7]
+// EXPECT: other = [1]
+// EXPECT: r = 30105

@@ -1,0 +1,14 @@
+// TEST: a match value selecting a row of a parameter is a copy
+// `v` is its own storage (formalism 2.7, ledger G364; refused BL4005 while a match
+// value aliased): the write stays in `touch` and the caller's `g` keeps its cells.
+type D = Array<Float64 like Idx<2>, Idx<3>>
+function touch(d: D, k: Int64) -> Float64 = {
+    let v = match k with | 0 -> d(0) | _ -> d(1)
+    v(1) = 7.0
+    v(1)
+}
+let g: D = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let z = touch(g, 1)
+let g01 = g(1, 1)
+// EXPECT: z = 7.0
+// EXPECT: g01 = 5.0

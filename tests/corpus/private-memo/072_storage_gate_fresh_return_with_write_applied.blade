@@ -1,0 +1,18 @@
+// TEST: private-memo 072 a callable that returns storage it allocates leaves the memo standing beside a write
+// Lead ruling L26, control: `fresh` returns a computed map (storage of its own), so the program's write
+// `w(0) = 100` cannot reach `arr`; the storage gate passes and `private-memo v1` admits `g`.
+type I = Idx<4>
+let arr: Array<Int64 like I> = [1, 2, 3, 4]
+let g = method_for(arr) <@> lambda(v) -> v * 10
+function fresh() -> Array<Int64 like I> = method_for(arr) <@> lambda(v) -> v + 1
+function rd(i: Nat<I>) -> Int64 = g(i)
+let a = rd(0)
+let mut w = fresh() |> compute
+w(0) = 100
+let b = rd(0)
+let c = arr(0)
+let d = w(0)
+// EXPECT: a = 10
+// EXPECT: b = 10
+// EXPECT: c = 1
+// EXPECT: d = 100

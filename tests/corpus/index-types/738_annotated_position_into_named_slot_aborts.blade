@@ -1,0 +1,8 @@
+// TEST: A position of an annotated index value into its own named slot is checked (aborts)
+// `i: Nat<I>` written does not make `i + 1` proved (formalism 3.10, G289):
+// the position is guarded against I's extent like the unannotated
+// index-types/289, in every lane; the last cell reads u(5).
+// ABORT: BL8006
+type I = Idx<5>
+let u: Array<Float64 like I> = [1.0, 2.0, 4.0, 7.0, 11.0]
+let d = method_for(range<I>) <@> lambda(i: Nat<I>) -> u(i + 1) |> compute

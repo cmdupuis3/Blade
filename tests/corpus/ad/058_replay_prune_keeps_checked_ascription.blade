@@ -11,8 +11,10 @@ import ad as ad
 // between reverse iterations, so the replay fails BL8001 (Codex review of
 // PM59, wave 5 round 2). An ascription is never trap-free.
 // ============================================================================
+// (a function hands back a copy since 2026-12-16 unless the array was lent as `mut`, formalism 2.7,
+// G364: the alias here is made by a `mut` parameter)
 type A = Array<Float64 like Idx<1>>
-function identity(a: A) -> A = a
+function identity(a: mut A) -> A = a
 function k(a: A) -> Float64 = {
     let unused = (a(0) : Float64<min=1.0>)
     (-a(0))

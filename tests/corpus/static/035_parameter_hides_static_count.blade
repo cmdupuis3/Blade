@@ -1,0 +1,10 @@
+// TEST: a parameter that takes a let static's name is not the static (rejects)
+// G425. The count was read by NAME from the module's statics, so g(9) built
+// five cells and returned 5. Without the module's `len` this was refused.
+let static len = 5
+function g(len: Int64) -> Int32 = {
+    let xs = replicate(len, 1) |> compute
+    reduce(xs, (+))
+}
+let b = g(9)
+// ERROR: BL3028

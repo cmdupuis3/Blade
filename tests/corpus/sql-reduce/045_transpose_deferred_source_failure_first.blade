@@ -1,4 +1,7 @@
 // TEST: Transpose finishes deferred source before first failing fold (aborts)
+// The deferred source M (late_transpose_source) and the fold kernel (early_transpose_fold) both
+// divide by zero (BL8013) in one statement; which is reported is unspecified (decision 6,
+// 2026-12-08, R2), so the test pins the code, not the frame.
 function late_transpose_source(v: Float64) -> Float64 = {
     let z = Int64(floor(v - 6.0))
     if v == 6.0 then Float64(1 / z) else v
@@ -12,4 +15,4 @@ type C = Idx<3>
 let A: Array<Float64 like R, C> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
 let M = method_for(A) <@> late_transpose_source
 let rows: Array<Float64 like C> = reduce(transpose(M, [0, 1]), early_transpose_fold, 7.0)
-// ABORT: late_transpose_source
+// ABORT: BL8013

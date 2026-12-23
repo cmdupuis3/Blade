@@ -1,0 +1,19 @@
+// TEST: scalar choices whose right operand is a block or a fold over an inline map
+// Lead wave 2 for lane w: top level and a function-body let (C++ BL9002 on the merged build: r was not declared).
+// RULING.md R1 (a): a program that completes under the reference reading completes in every lane.
+type Three = Idx<3>
+let xs: Array<Int64 like Three> = [1, 2, 3]
+let k: Int64 = 0
+let r = k <|> {
+    let t = method_for(xs) <@> lambda(x) -> x * 10 |> compute
+    reduce(t, (+))
+}
+function f(k2: Int64) -> Int64 = {
+    let c = k2 <|> reduce(method_for(xs) <@> lambda(x) -> x * 10, (+))
+    c
+}
+let r2 = f(0)
+let r3 = f(4)
+// EXPECT: r = 60
+// EXPECT: r2 = 60
+// EXPECT: r3 = 4

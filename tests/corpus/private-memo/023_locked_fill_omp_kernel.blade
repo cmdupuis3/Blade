@@ -1,0 +1,15 @@
+// TEST: private-memo 023 locked fill: an omp kernel calls a function that reads a map that may fail
+// Decision-6 round, wave 3, group (iii) landing B (lane c): the private memo's C++ emission (m_scratch EMISSION.md).
+// Fill mode locked: `gi` divides, so it is not filled before the team; every use tests an atomic flag and
+// the first executing thread fills under `#pragma omp critical(blade_memo_<id>)`. No cell fails here.
+// Lanes: C++ (memo built), LLVM and interpreter (private evaluation, same values).
+type I = Idx<6>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0, 4.0]
+let ri: Array<Int64 like I> = [1, 2, 3, 4, 5, 6]
+let gi = method_for(ri) <@> lambda(v) -> 60 / v
+function h(q: Float64) -> Float64 = q + Float64(gi(1)) + Float64(gi(5))
+function par(xs: Array<Float64 like I>) -> Array<Float64 like I> = method_for(xs) <@> lambda(x) where omp(x: 1) -> h(x) |> compute
+let ys = par(r1)
+// EXPECT: r1 = [1.0, 0.0, 2.0, 0.0, 1.0, 4.0]
+// EXPECT: ri = [1, 2, 3, 4, 5, 6]
+// EXPECT: ys = [41.0, 40.0, 42.0, 40.0, 41.0, 44.0]

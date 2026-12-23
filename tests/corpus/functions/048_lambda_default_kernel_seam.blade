@@ -8,7 +8,9 @@ let A: Array<Float64 like SIdx> = [1.0, 2.0, 3.0]
 let scaled = method_for(A) <@> lambda(x, s = Float64(2.0)) -> x * s |> compute
 let f = lambda(x, s = Float64(3.0)) -> x * s
 let g = f(Float64(5.0))
-let h = f(5.0, Float64(10.0))
+// (`f` is the declaration it abbreviates, design-finding note 3: each call is
+// its own instance, so the first argument is written at the width it means.)
+let h = f(Float64(5.0), Float64(10.0))
 // EXPECT: scaled = [2.0, 4.0, 6.0]
 // EXPECT: g = 15.0
 // EXPECT: h = 50.0

@@ -1,0 +1,9 @@
+// TEST: Equal extents do not interchange the factors of a restricted key (rejects)
+type X = Idx<5>
+type Y = Idx<5>
+static struct Cells { x: Nat<X>, y: Nat<Y> } where x <= y
+let rec t: Array<Int64 like Cells> =
+    match t with
+    | zero -> zero
+    | h :: (i, j) -> h :: h((j, i))
+// ERROR: BL4003

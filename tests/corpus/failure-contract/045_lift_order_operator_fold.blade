@@ -1,0 +1,15 @@
+// TEST: lift_order_operator_fold
+// Survey entry S1-W2 (decision-6 round, lane i), RULING R1 (e): operands are evaluated left to right and a
+// serial write is ordered against every read of its storage. The lift binds an operand with no expression
+// rendering to a `let` AHEAD of the expression; an earlier operand that may write is now bound before it.
+// A binary operator: the fold over an inline map (right operand) is lifted; the left operand writes
+// first (probe w55). Before: r = 100 in every lane.
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+let r = bump(cnt) * 100 + reduce(method_for(cnt) <@> lambda(v) -> v * 2, (+))
+// EXPECT: cnt = [1]
+// EXPECT: r = 102

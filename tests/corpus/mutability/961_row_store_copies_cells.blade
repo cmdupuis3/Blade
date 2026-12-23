@@ -1,0 +1,33 @@
+// TEST: The Store Of A Whole Row Copies Its Cells
+// `g(i) = v` copies v's cells into g's row (ledger G512): the C++ lane stored v's
+// POINTER, so a later write to v showed in g, and a fold over g's storage read the
+// old row.
+type R = Idx<2>
+type C = Idx<3>
+let mut g: Array<Float64 like R, C> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let mut b: Array<Float64 like C> = [7.0, 8.0, 9.0]
+g(0) = b
+b(0) = 99.0
+let s0 = g(0, 0)
+let total = reduce(g, (+), axes = 2)
+function f(v: Array<Float64 like C>) -> Float64 = {
+    let mut h: Array<Float64 like R, C> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    let mut q: Array<Float64 like C> = v
+    h(1) = q
+    q(1) = 50.0
+    h(0) = h(1)
+    h(0, 2) = 0.5
+    reduce(h, (+), axes = 2) + h(1, 2)
+}
+let r = f([10.0, 20.0, 30.0])
+let mut cube: Array<Float64 like R, R, C> = [[[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]], [[3.0, 3.0, 3.0], [4.0, 4.0, 4.0]]]
+cube(1) = g
+g(0) = g(1) * 10.0
+let face = reduce(cube(1), (+), axes = 2)
+let all = reduce(cube, (+), axes = 3)
+// EXPECT: s0 = 7.0
+// EXPECT: total = 39.0
+// EXPECT: r = 120.5
+// EXPECT: g = [[40.0, 50.0, 60.0], [4.0, 5.0, 6.0]]
+// EXPECT: face = 39.0
+// EXPECT: all = 48.0

@@ -1,0 +1,34 @@
+// TEST: a captured scalar read only in an arm of a kernel's if
+// G429. The C++ lane reads such a scalar once before the loop (`__cap<id>`),
+// so g++ can vectorize it. Values first: the module scalar, a parameter, a
+// block local, a Bool right of `&&`, two arms, an index-taking kernel. Then
+// the kernel that WRITES the scalar it reads: it keeps its own reads, in
+// order.
+type I = Idx<5>
+let base: Float64 = 10.0
+let low: Float64 = -1.0
+let on = true
+let xs: Array<Float64 like I> = [0.5, 1.5, 2.5, 0.25, 4.0]
+function module_scalar(a: Array<Float64 like I>) -> Array<Float64 like I> =
+    method_for(a) <@> lambda(x) -> (if x > 1.0 then base else low) * x |> compute
+function parameter(a: Array<Float64 like I>, g: Float64) -> Array<Float64 like I> = {
+    let h: Float64 = g + 1.0
+    method_for(a) <@> lambda(x) -> if x > 1.0 then g else h |> compute
+}
+function by_index(a: Array<Float64 like I>) -> Array<Float64 like I> =
+    method_for(zip(range<I>, a)) <@> lambda(p, x) -> if p > 2 then base + x else x |> compute
+let p1 = module_scalar(xs)
+let p2 = parameter(xs, 3.0)
+let p3 = by_index(xs)
+let p4 = method_for(xs) <@> lambda(x) -> if x > 1.0 && on then 1 else 0 |> compute
+let mut count: Int64 = 0
+let seen = method_for(xs) <@> lambda(x) -> {
+    let now = if x > 1.0 then { count = count + 1; count } else count
+    if x > 0.3 then count * 10 + now else 0 } |> compute
+let n = count
+// EXPECT: p1 = [-0.5, 15.0, 25.0, -0.25, 40.0]
+// EXPECT: p2 = [4.0, 3.0, 3.0, 4.0, 3.0]
+// EXPECT: p3 = [0.5, 1.5, 2.5, 10.25, 14.0]
+// EXPECT: p4 = [0, 1, 1, 0, 1]
+// EXPECT: seen = [0, 11, 22, 0, 33]
+// EXPECT: n = 3

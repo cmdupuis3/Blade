@@ -6,12 +6,15 @@
 // observable. The compiled lanes forced it once per body statement, before
 // the statement; a read whose order that cannot reproduce is now a call of a
 // one-statement helper and the statement spine is put in evaluation order
-// (Lowering.splitDeferredBodyReadsModule).
+// (Lowering.splitDeferredBodyReadsModule). In the TAKEN right operand of
+// `&&` the division (BL8013) and the forced map's cast (BL8014) both fail,
+// so which is reported is unspecified (decision 6, 2026-12-08, R2): the test
+// pins either code. The short-circuited twin (an untaken right operand must
+// not fail) is failure-contract/333, single-fault.
 // ============================================================================
 type A = Array<Float64 like Idx<1>>
 let mut backing: A = [-1.0]
 let forcing = method_for(backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
 function f(x: Float64, z: Int64) -> Bool = { let a = x > 0.0 && (1 / z) + forcing(0) > 0; a }
-let r = f(-2.0, 0)
 let s = f(2.0, 0)
-// ABORT: integer division by zero
+// ABORT: BL8013 || BL8014

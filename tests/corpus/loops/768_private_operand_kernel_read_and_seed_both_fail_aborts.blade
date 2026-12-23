@@ -1,0 +1,16 @@
+// TEST: A Later Private Operand Whose Kernel Reads A Failing Map, And A Failing Seed (aborts)
+// The fold's first private operand `e` succeeds; the second, `f`, has a kernel
+// that reads h(0), where `h` divides by zero at its cell 2; the seed `7 % z`
+// takes a modulo by zero. A kernel reads privately where a cell executes the
+// read (formalism 10.2), so h's evaluation fails at f's first cell. Both
+// failures (BL8013 each) belong to the one statement, so which is reported is
+// unspecified: the test pins the code, in every lane.
+// ABORT: BL8013
+type I = Idx<3>
+let d: Array<Int64 like I> = [1, 2, 3]
+let z: Int64 = 0
+let e = method_for(d) <@> lambda(a) -> a + 1
+let h = method_for(d) <@> lambda(a) -> 100 / (a - 3)
+let f = method_for(d) <@> lambda(a) -> a + h(0)
+let p = method_for(zip(e, f)) <@> lambda(a, b) -> a + b
+let s = reduce(p, (+), 7 % z)

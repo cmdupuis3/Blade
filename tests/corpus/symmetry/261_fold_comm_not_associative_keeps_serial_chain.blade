@@ -1,0 +1,13 @@
+// TEST: Fold Comm Not Associative Keeps Serial Chain
+// (a + b) / 2 is commutative (the claim is PROVED) but not associative, and
+// the licence to REASSOCIATE a fold needs both (ledger G444): the fold keeps
+// the ascending serial chain in every lane and build, and `blade plan` says
+// `fold-form ... declined -- serial (associativity not proved ...)`. Before,
+// the comm clause alone took the reassociated lanes and changed the value.
+// The `omp` twin keeps the serial chain too (its comm licence stands, its
+// reorder needs the same proof).
+let A = Float64(0..20) * 0.5 + 1.0
+let t = reduce(A, lambda(a, b) where comm(a, b) -> (a + b) / 2.0)
+let o = reduce(A, lambda(a, b) where comm(a, b), omp -> (a + b) / 2.0)
+// EXPECT: t = 10.0000009536743
+// EXPECT: o = 10.0000009536743

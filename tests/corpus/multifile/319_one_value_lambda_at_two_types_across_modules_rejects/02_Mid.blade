@@ -1,0 +1,5 @@
+// TEST: A lambda held as one value is refused at two types in two modules (rejects)
+// MODULE: Mid
+module Mid
+import Lib
+let u = Lib.sq(Int64(2))

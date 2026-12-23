@@ -1,0 +1,20 @@
+// TEST: Retyping Boundaries Survive Tuple Expansion And Call Specialization
+let static tree = [2,0,0]
+type Tree = TreeIdx<tree>
+let T: Array<Float64 like Tree> = [1.0, 2.0]
+let P = leaves(T)
+let K = lambda(a,b) where comm(a,b) -> a*b
+function f(x: T^1, y: T^1) where comm(x,y) =
+    method_for(x,y) <@> lambda(a,b) where comm(a,b) -> a*b |> compute
+let direct = method_for(leaves(T),replicate(1,leaves(T))) <@> K |> compute
+let named = method_for(P,replicate(1,P)) <@> K |> compute
+let packedTuple = method_for((leaves(T),replicate(1,leaves(T)))) <@> K |> compute
+let viaCall = f(leaves(T),replicate(1,leaves(T)))
+let namedTuple = method_for((P,replicate(1,P))) <@> K |> compute
+let namedCall = f(P,replicate(1,P))
+// EXPECT: direct = [[1.0, 2.0], [2.0, 4.0]]
+// EXPECT: packedTuple = [[1.0, 2.0], [2.0, 4.0]]
+// EXPECT: viaCall = [[1.0, 2.0], [2.0, 4.0]]
+// EXPECT: named = [[1.0, 2.0], [4.0]]
+// EXPECT: namedTuple = [[1.0, 2.0], [4.0]]
+// EXPECT: namedCall = [[1.0, 2.0], [4.0]]

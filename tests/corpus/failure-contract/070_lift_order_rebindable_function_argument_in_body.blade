@@ -1,0 +1,23 @@
+// TEST: lift_order_rebindable_function_argument_in_body
+// LEAD.md L10 (decision-6 round, lane i), RULING R1 (e): reading a name that can be rebound is an evaluation, read
+// where it is written. An earlier argument naming a function- or tuple-typed `let mut` is bound in its source
+// position when a later argument is lifted and a call between rebinds it.
+// The same call in a function body. Before: r = 101000 (C++, interpreter; the LLVM lane declines).
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+let mut g = lambda(x: Int64) -> x + 1
+function swap() -> Int64 = {
+    g = lambda(x: Int64) -> x + 100
+    0
+}
+function ap3(fn, k: Int64, q: Array<Int64 like One>) -> Int64 = fn(1) * 1000 + k * 100 + q(0)
+function u(j: Int64) -> Int64 = {
+    let s = ap3(g, swap(), method_for(cnt) <@> lambda(v) -> v * 2 + j |> compute)
+    s
+}
+let r = u(0)
+// EXPECT: r = 2000

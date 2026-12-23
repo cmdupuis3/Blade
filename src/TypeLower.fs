@@ -80,7 +80,7 @@ let staticEnvOf (env: TypeEnv) : StaticEval.StaticEnv =
                 src
                 |> Map.map (fun _ (fd: FunctionDecl) ->
                     StaticEval.staticFuncDefOf fd)
-            staticFuncProjCache <- Some (box src, p)
+            staticFuncProjCache <- Some (Blade.Nullness.boxed src, p)
             p
     { Values = env.StaticValues
       Globals = env.StaticValues
@@ -97,6 +97,14 @@ let evalStaticIntExpr (env: TypeEnv) (expr: Expr) : int option =
         match StaticEval.evalExpr (staticEnvOf env) StaticEval.maxSteps expr with
         | Ok (StaticEval.SVInt v) -> Some (int v)
         | _ -> None
+
+/// The full Int64 value of an integer expression over literals, `let static`
+/// values and static functions; None for anything else (a float included --
+/// evalConstExpr would truncate one).
+let evalStaticInt64Expr (env: TypeEnv) (expr: Expr) : int64 option =
+    match StaticEval.evalExpr (staticEnvOf env) StaticEval.maxSteps expr with
+    | Ok (StaticEval.SVInt v) -> Some v
+    | _ -> None
 
 /// Evaluate an expression to its raw StaticValue under the same full static
 /// contract as evalStaticIntExpr. For type arguments whose payload is
@@ -144,7 +152,7 @@ let rec provenanceOfSurface (env: TypeEnv) (e: Expr) : Set<string> =
     | ExprKind.ExprVar n ->
         (match lookupVar n env with
          | Some vi ->
-             match env.Provenance.TryGetValue vi.VarId with
+             match env.Shared.Provenance.TryGetValue vi.VarId with
              | true, s -> s
              | _ -> Set.empty
          | None -> Set.empty)
@@ -325,6 +333,22 @@ let isDeclaredArrayAlias (env: TypeEnv) (name: string) : bool =
     | Some (TDIAlias t) -> (match t with ArrayElem _ -> true | _ -> false)
     | _ -> false
 
+/// Products associate in their written order. Expand a named subproduct
+/// before computing the tag, the subscript arity or the induction pattern.
+let productFactors env factors =
+    let rec expand seen ty =
+        match ty with
+        | TyProduct xs -> List.collect (expand seen) xs
+        | TyNamed (n, []) ->
+            match lookupTypeDef n env with
+            | Some (TDIIndexType (_, _, TyProduct xs)) ->
+                if Set.contains n seen then
+                    raise (TypeErrorRaised (IndexTypeErr $"cyclic product factor '{n}'", None))
+                List.collect (expand (Set.add n seen)) xs
+            | _ -> [ty]
+        | _ -> [ty]
+    List.collect (expand Set.empty) factors
+
 let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
     match ty with
     | TyInt32 -> IRTScalar ETInt32
@@ -420,7 +444,7 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
                         IRTIdxTagged (IRTScalar (EnumValue.underlyingElemType values),
                                       IRefNamed ident)
                     | None when env.AmbiguousTypes.ContainsKey argName ->
-                        raise (TypeErrorRaised (AmbiguousImport ("type", argName, env.AmbiguousTypes.[argName]), None))
+                        raise (TypeErrorRaised (AmbiguousImport ("type", argName, env.AmbiguousTypes[argName]), None))
                     | _ -> baseType
                 | None -> baseType  // not a unit, ignore
             | [TyUnitExpr ue] ->
@@ -470,7 +494,7 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
             // claim they share one variable. Used by ppIRType for
             // diagnostics; doesn't drive per-slot specialization (that's
             // keyed by parameter position in the IR phase).
-            let arityName = $"r{env.Builder.FreshId()}"
+            let arityName = $"r{env.Shared.Builder.FreshId()}"
             match args with
             | [inner] -> IRTPoly (lowerTypeExpr env inner, arityName)
             | _ -> IRTPoly (IRTScalar ETFloat64, arityName)
@@ -482,7 +506,7 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
             // checked expression's bare type flows in bidirectionally (the
             // permissive asymmetric unify arm binds it), so the ascription
             // adopts the value's scalar while stamping the signature.
-            IRTUnitAnnotated (env.Subst.Fresh(), Map.find name env.Units)
+            IRTUnitAnnotated (env.Shared.Subst.Fresh(), Map.find name env.Units)
         | _ ->
             match lookupTypeDef name env with
             | Some (TDIAlias resolvedTy) -> resolvedTy
@@ -506,12 +530,12 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
                 IRTIdxTagged (IRTScalar underlying, IRefNamed ident)
             | None when env.AmbiguousTypes.ContainsKey name ->
                 // Two imports declare it and this module does not (D11).
-                raise (TypeErrorRaised (AmbiguousImport ("type", name, env.AmbiguousTypes.[name]), None))
+                raise (TypeErrorRaised (AmbiguousImport ("type", name, env.AmbiguousTypes[name]), None))
             | None ->
                 // If this name is in the type variable scope (introduced by T^k
                 // elsewhere in this declaration), bare T means T^0 (scalar).
-                if args.IsEmpty && env.Subst.IsTypeVar(name) then
-                    env.Subst.LookupOrCreateTypeVar(name, 0, env.Builder)
+                if args.IsEmpty && env.Shared.Subst.IsTypeVar(name) then
+                    env.Shared.Subst.LookupOrCreateTypeVar(name, 0, env.Shared.Builder)
                 else
                     IRTNamed name  // Forward reference or external type
 
@@ -539,7 +563,7 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
             // when the type appears in a function signature or let binding.
             // Emit a Tag that downstream phases can detect for error reporting.
             let placeholderIdx = {
-                Id = env.Builder.FreshId(); Rank = 1
+                Id = env.Shared.Builder.FreshId(); Rank = 1
                 Extent = IRParam ("__error_ragged_no_prior", 0, IRTNat None)
                 Symmetry = SymNone
                 Tag = Some "__error_ragged_no_prior"; IxKind = IxKErrorRaggedNoPrior
@@ -633,7 +657,7 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
                 unitOfArgs args
                 |> Option.map (fun u ->
                     (vname,
-                     IRTUnitAnnotated (env.Subst.LookupOrCreateTypeVar (vname, 0, env.Builder), u)))
+                     IRTUnitAnnotated (env.Shared.Subst.LookupOrCreateTypeVar (vname, 0, env.Shared.Builder), u)))
             | _ -> None
         match evalConstExpr env rankExpr with
         | Some rank ->
@@ -645,7 +669,7 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
             match elemVarName, unitVarElem with
             | Some name, _ ->
                 // Type variable with arity: route through type var scope
-                env.Subst.LookupOrCreateTypeVar(name, r, env.Builder)
+                env.Shared.Subst.LookupOrCreateTypeVar(name, r, env.Shared.Builder)
             | None, Some (_, unitElem) when r = 0 ->
                 // `T<u>^0`: the scalar type variable, unit stamped on.
                 unitElem
@@ -676,7 +700,7 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
                     // the row's length. Shape comparisons (`extentsAgree`)
                     // ignore it, so two such axes still never disagree.
                     let indices = [0 .. r - 1] |> List.map (fun _ ->
-                        let axisId = env.Builder.FreshId()
+                        let axisId = env.Shared.Builder.FreshId()
                         { Id = axisId; Rank = 1
                           Extent = mkAbstractAxisExtent axisId
                           Symmetry = SymNone; Tag = None; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] })
@@ -686,12 +710,12 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
             match elemTy, unitVarElem with
             | TyVar (name, _), _ ->
                 // Can't resolve arity statically -- create unconstrained type var
-                env.Subst.LookupOrCreateTypeVar(name)
+                env.Shared.Subst.LookupOrCreateTypeVar(name)
             | _, Some (vname, IRTUnitAnnotated (_, u)) ->
                 // `T<u>^r`: rank unknown, so no array shape can be built.
                 // The unit still rides the unconstrained variable, the same
                 // shape a bare quantity annotation produces.
-                IRTUnitAnnotated (env.Subst.LookupOrCreateTypeVar(vname), u)
+                IRTUnitAnnotated (env.Shared.Subst.LookupOrCreateTypeVar(vname), u)
             | _ ->
                 lowerElemType env elemTy  // Arity-polymorphic fallback
 
@@ -707,13 +731,13 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
     // (Unify.fs:710) supplies both the width check (a width mismatch is an
     // ordinary TypeMismatch, no new diagnostic) and the element inference.
     // The parser guarantees n >= 2.
-    | TyTupleWidth n -> IRTTuple (List.init n (fun _ -> env.Subst.Fresh()))
+    | TyTupleWidth n -> IRTTuple (List.init n (fun _ -> env.Shared.Subst.Fresh()))
 
     | TyVar (name, arityOpt) ->
         // Type variable with optional arity annotation.
         // T or T^0 = scalar type variable. T^k (k>0) = rank-k array type variable.
         let arity = arityOpt |> Option.defaultValue 0
-        env.Subst.LookupOrCreateTypeVar(name, arity, env.Builder)
+        env.Shared.Subst.LookupOrCreateTypeVar(name, arity, env.Shared.Builder)
 
     // Index types as standalone type expressions denote VALUE TYPES, NOT
     // array types: an anonymous Idx<n> in value position is an int in [0,n)
@@ -727,12 +751,13 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
     // TyEquivIdx) preserve the IRTArray-with-Float64 shape -- what a
     // SymIdx<r, n> value-level type should mean isn't decided. No test
     // exercises these paths; the wrong shape is a dead-code latent bug.
+    | TyProduct _ -> raise (TypeErrorRaised (IndexTypeErr "a product index belongs in an array or range", None))
     | TyIdx extent ->
         // Value-position TyIdx lowers to IRTIdxTagged wrapping int64.
         // Per Option C: index values are int64 tagged with a nominal
         // IdxRef. The fresh nominalId is the identity; the extent is
         // preserved on the IdxRef solely for diagnostics / pretty-print.
-        let nominalId = env.Builder.FreshId()
+        let nominalId = env.Shared.Builder.FreshId()
         IRTIdxTagged (IRTScalar ETInt64,
                       IRefAnon (nominalId, lowerExtentExpr env extent))
 
@@ -742,11 +767,11 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
     // cannot drift. For a `SymIdx<r, IrrepsIdx<s>>` base it carries the spec
     // identity (see the helper's doc comment).
     | TySymIdx (rank, baseIdx) ->
-        let idx = symPowerIndexRecord env (env.Builder.FreshId()) rank SymSymmetric baseIdx
+        let idx = symPowerIndexRecord env (env.Shared.Builder.FreshId()) rank SymSymmetric baseIdx
         mkArrayArrow [idx] (IRTScalar ETFloat64) None
 
     | TyAntisymIdx (rank, baseIdx) ->
-        let idx = symPowerIndexRecord env (env.Builder.FreshId()) rank SymAntisymmetric baseIdx
+        let idx = symPowerIndexRecord env (env.Shared.Builder.FreshId()) rank SymAntisymmetric baseIdx
         mkArrayArrow [idx] (IRTScalar ETFloat64) None
 
     // Same KNOWN-GAP shape as the two arms above, through the same shared
@@ -754,12 +779,12 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
     // OrbIdx cannot drift, exactly as symPowerIndexRecord guarantees for its
     // own pair.
     | TyOrbIdx (levels, baseIdx) ->
-        let idx = orbitIndexRecord env (env.Builder.FreshId()) levels baseIdx
+        let idx = orbitIndexRecord env (env.Shared.Builder.FreshId()) levels baseIdx
         mkArrayArrow [idx] (IRTScalar ETFloat64) None
 
     | TyHermitianIdx extent ->
         let ext = lowerExtentExpr env extent
-        let idx = { Id = env.Builder.FreshId(); Rank = 2; Extent = ext
+        let idx = { Id = env.Shared.Builder.FreshId(); Rank = 2; Extent = ext
                     Symmetry = SymHermitian; Tag = None; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] }
         mkArrayArrow [idx] (IRTScalar ETFloat64) None
 
@@ -770,7 +795,7 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
     // alias by registerTypeDecl and read only by `segments(Alias)`.
     | TyChunked (inner, _) -> lowerTypeExpr env inner
     | TyCompoundIdx _mask ->
-        let idx = { Id = env.Builder.FreshId(); Rank = 1; Extent = IRParam ("compound", 0, IRTNat None)
+        let idx = { Id = env.Shared.Builder.FreshId(); Rank = 1; Extent = IRParam ("compound", 0, IRTNat None)
                     Symmetry = SymNone; Tag = None; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] }
         mkArrayArrow [idx] (IRTScalar ETFloat64) None
 
@@ -809,7 +834,7 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
         // Fresh arity-variable name per Poly occurrence. See the TyNamed "Poly"
         // case above for rationale: packs are independent, so each Poly param
         // gets its own identifier in the type rep.
-        let arityName = $"r{env.Builder.FreshId()}"
+        let arityName = $"r{env.Shared.Builder.FreshId()}"
         IRTPoly (lowerTypeExpr env inner, arityName)
     | TyUnitExpr ue ->
         // A compound unit expression standing ALONE in type position. The
@@ -819,11 +844,11 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
         // inferred scalar, exactly like a bare unit name in type position
         // (the checked expression's bare type flows in bidirectionally).
         (match resolveUnitExpr env.Units ue with
-         | Ok sig' -> IRTUnitAnnotated (env.Subst.Fresh(), sig')
-         | Error _ -> env.Subst.Fresh())
+         | Ok sig' -> IRTUnitAnnotated (env.Shared.Subst.Fresh(), sig')
+         | Error _ -> env.Shared.Subst.Fresh())
     | TyConstrained (inner, _) -> lowerTypeExpr env inner
     | TyEquivIdx (_dim, _group, _rep) ->
-        let idx = { Id = env.Builder.FreshId(); Rank = 1; Extent = IRParam ("equiv", 0, IRTNat None)
+        let idx = { Id = env.Shared.Builder.FreshId(); Rank = 1; Extent = IRParam ("equiv", 0, IRTNat None)
                     Symmetry = SymNone; Tag = None; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] }
         mkArrayArrow [idx] (IRTScalar ETFloat64) None
 
@@ -847,7 +872,7 @@ and lowerElemType env ty : IRType =
             let underlying = EnumValue.underlyingElemType values
             IRTIdxTagged (IRTScalar underlying, IRefNamed ident)
         | _ -> lowerTypeExpr env ty   // struct, sum, alias, type variable, etc.
-    | TyIdx _ | TySymIdx _ | TyAntisymIdx _ | TyOrbIdx _ | TyHermitianIdx _ ->
+    | TyProduct _ | TyIdx _ | TySymIdx _ | TyAntisymIdx _ | TyOrbIdx _ | TyHermitianIdx _ ->
         // Raw index type syntax in element position (e.g., Array<Idx<3> like ...>).
         // Anonymous-tag preservation here is deferred: collapses to bare
         // int64, losing index identity (named tags are preserved elsewhere).
@@ -967,6 +992,15 @@ and symPowerIndexRecord env (id: IRId) (rank: int) (symmetry: SymmetryClass)
 /// factor has no row-major position to fold to and is refused (BL4003).
 and productFrameIndexRecord env (id: IRId) (rank: int) (symmetry: SymmetryClass)
                             (factorTys: TypeExpr list) : IRIndexType =
+    let factorTys = productFactors env factorTys
+    if symmetry = SymNone && rank = 1 then
+        for ty in factorTys do
+            match ty with
+            | TyNamed (n, []) ->
+                match lookupTypeDef n env with
+                | Some (TDIIndexType _) | Some (TDIEnumIdx _) -> ()
+                | _ -> raise (TypeErrorRaised (IndexTypeErr $"expected an index type for product factor '{n}'", None))
+            | _ -> ()
     let factors = factorTys |> List.map (lowerIndexType env 0)
     let admissible (r: IRIndexType) =
         r.Rank = 1 && r.Symmetry = SymNone && List.isEmpty r.Dependencies
@@ -980,7 +1014,10 @@ and productFrameIndexRecord env (id: IRId) (rank: int) (symmetry: SymmetryClass)
             factors |> List.map _.Extent
             |> List.reduce (fun a b ->
                 match a, b with
-                | IRLit (IRLitInt x), IRLit (IRLitInt y) -> IRLit (IRLitInt (x * y))
+                | IRLit (IRLitInt x), IRLit (IRLitInt y) ->
+                    if x > 0L && y > System.Int64.MaxValue / x then
+                        raise (TypeErrorRaised (IndexTypeErr "product cardinality exceeds Int64", None))
+                    IRLit (IRLitInt (x * y))
                 | _ -> IRBinOp (IRElementwise, IRMul, a, b, SrcLoc.Nowhere))
         let tag =
             mkProductTag (factors |> List.map (fun f ->
@@ -1107,8 +1144,9 @@ and resolveSparseKeysSource (env: TypeEnv) (keysExpr: Expr) : Result<SparseKeysS
          | _ -> Ok (SkRuntime (lowerExtentExpr env keysExpr), 1))
 
 and lowerIndexType env (_position: int) (ty: TypeExpr) : IRIndexType =
-    let id = env.Builder.FreshId()
+    let id = env.Shared.Builder.FreshId()
     match ty with
+    | TyProduct factors -> productFrameIndexRecord env id 1 SymNone factors
     | TyIdx extent ->
         { Id = id; Rank = 1; Extent = lowerExtentExpr env extent
           Symmetry = SymNone; Tag = None; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] }
@@ -1234,6 +1272,22 @@ and lowerIndexType env (_position: int) (ty: TypeExpr) : IRIndexType =
                                   | None -> false) ->
             (match Blade.StructIdxSpec.domainRoute (staticEnvOf env) name with
              | Ok (Blade.StructIdxSpec.DomainClosedForm plan) ->
+                 let fields = env.StructStatics[name].FieldDecls
+                 let levels =
+                     (plan.Levels, fields) ||> List.map2 (fun level field ->
+                         match field.Type with
+                         | TyNamed ("Nat", [TyNamed (axis, [])]) when not (env.Units.ContainsKey axis) ->
+                             match lookupTypeDef axis env with
+                             | Some (TDIIndexType (ident, { Extent = IRLit (IRLitInt n) }, TyIdx _)) ->
+                                 // Only issue a proof for a box wholly within its factor.
+                                 let constants bs = bs |> List.filter (fun f -> f.Coefs.IsEmpty)
+                                 if constants level.Lo |> List.exists (fun f -> f.Const >= 0L)
+                                    && constants level.Hi |> List.exists (fun f -> f.Const < n) then
+                                     { level with Axis = Some ident }
+                                 else raise (TypeErrorRaised (IndexTypeErr $"field '{field.Name}' exceeds its index type '{axis}'", None))
+                             | _ -> level
+                         | _ -> level)
+                 let plan = { plan with Levels = levels }
                  { Id = id; Rank = plan.Levels.Length; Extent = IRSparseKeys (SkDomain plan)
                    Symmetry = SymNone; Tag = Some "__sparseidx"; IxKind = IxKSparse
                    Kind = SDimension; Dependencies = [] }
@@ -1247,7 +1301,7 @@ and lowerIndexType env (_position: int) (ty: TypeExpr) : IRIndexType =
                    Kind = SDimension; Dependencies = [] }
              | Error why -> raise (TypeErrorRaised (ConstrainedDomainRefused (name, why), None)))
         | None when env.AmbiguousTypes.ContainsKey name ->
-            raise (TypeErrorRaised (AmbiguousImport ("type", name, env.AmbiguousTypes.[name]), None))
+            raise (TypeErrorRaised (AmbiguousImport ("type", name, env.AmbiguousTypes[name]), None))
         | _ ->
             { Id = id; Rank = 1; Extent = IRParam (name, 0, IRTNat None); Symmetry = SymNone
               Tag = Some name; IxKind = ixKindOfTag (Some name); Kind = SDimension; Dependencies = [] }
@@ -1410,7 +1464,7 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
                     // Peel a trivial block wrapper so `function f(x) = { e }`
                     // (parses to ExprBlock([], Some e)) reduces the same as
                     // the inline form `function f(x) = e`.
-                    let funcParamName = funcDecl.Params.[0].Name
+                    let funcParamName = funcDecl.Params[0].Name
                     let bodyExpr =
                         match funcDecl.Body.Kind with
                         | ExprKind.ExprBlock ([], Some e) -> e
@@ -1421,7 +1475,7 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
             | _ ->
                 IRParam ("__depidx_inner", 0, IRTNat None)
         let innerIdx = {
-            Id = env.Builder.FreshId()
+            Id = env.Shared.Builder.FreshId()
             Rank = 1
             Extent = innerExtent
             Symmetry = SymNone
@@ -1448,7 +1502,7 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
         // doesn't see the surrounding context.
         let lengthsIR = lowerExtentExpr env lengthsExpr
         [{
-            Id = env.Builder.FreshId()
+            Id = env.Shared.Builder.FreshId()
             Rank = 1
             Extent = IRRaggedLookup lengthsIR
             Symmetry = SymNone
@@ -1463,7 +1517,7 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
         // IROpaqueExtent (a marker, no payload) and the Tag distinguishes it
         // from the closed form for downstream codegen routing.
         [{
-            Id = env.Builder.FreshId()
+            Id = env.Shared.Builder.FreshId()
             Rank = 1
             Extent = IROpaqueExtent
             Symmetry = SymNone
@@ -1471,6 +1525,9 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
             Kind = SDimension
             Dependencies = []
         }]
+    | TyProduct factors ->
+        productFrameIndexRecord env (env.Shared.Builder.FreshId()) 1 SymNone factors |> ignore
+        productFactors env factors |> List.mapi (fun i t -> lowerIndexType env (position + i) t)
     | TyNamed (n, _) ->
         // DepIdx aliases: recurse on the stored body so the multi-record
         // expansion (outer + inner, linked by Dependencies) runs at the use
@@ -1483,7 +1540,7 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
         // `type A = DepIdx<...>`) are not handled: registerTypeDecl routes
         // that to TDIAlias, not TDIIndexType.
         match lookupTypeDef n env with
-        | Some (TDIIndexType (_, _, (TyDepIdx _ as body))) ->
+        | Some (TDIIndexType (_, _, ((TyProduct _ | TyDepIdx _) as body))) ->
             lowerIndexTypeList env position body
         | _ ->
             [lowerIndexType env position ty]
@@ -1507,6 +1564,17 @@ let elemTypeForIterationIndex (idx: IRIndexType) : IRType =
         IRTIdxTagged (IRTScalar ETInt64, IRefNamed name)
     | _ ->
         IRTScalar ETInt64
+
+/// A restricted product carries one provenance per field, even when two
+/// factors have the same extent. Other multi-component slots share one base.
+let iterationComponentTypes (idx: IRIndexType) =
+    match idx.Extent with
+    | IRSparseKeys (SkDomain p) ->
+        p.Levels |> List.map (fun l ->
+            match l.Axis with
+            | Some axis -> IRTIdxTagged (IRTScalar ETInt64, IRefNamed axis)
+            | None -> IRTScalar ETInt64)
+    | _ -> List.replicate idx.Rank (elemTypeForIterationIndex idx)
 
 // Co-iteration shape agreement (multi-axis co-iteration)
 
@@ -1785,7 +1853,7 @@ let zipSharedRecords (arrayTypes: IRArrayType list) : Result<IRIndexType list, T
                 let hi = arrayTypes |> List.findIndex (fun at -> at.IndexTypes.Length = maxRank)
                 let lo = arrayTypes |> List.findIndex (fun at -> at.IndexTypes.Length = minRank)
                 let (a, b) = (min hi lo, max hi lo)
-                let at (i: int) = arrayTypes.[i]
+                let at (i: int) = arrayTypes[i]
                 Error (IndexSpaceErr
                     ($"co-iteration operands must have the SAME rank: operand {a + 1} is over ({shapeOf (at a)}) (rank {(at a).IndexTypes.Length}) "
                      + $"and operand {b + 1} over ({shapeOf (at b)}) (rank {(at b).IndexTypes.Length}). A zip walks every axis of its operands as ONE index space, "
@@ -1839,7 +1907,7 @@ let haloSlotsOf (env: TypeEnv) (innerTy: TypeExpr) (offsetsExpr: Expr) : TypeRes
             // IxKCompound is KEPT so the cidx materialization and
             // cardinality-bound machinery still engage.
             Ok { inner with
-                    Id = env.Builder.FreshId()
+                    Id = env.Shared.Builder.FreshId()
                     Extent = inner.Extent
                     Tag = Some $"__halowin|c:|{offCsv}"
                     IxKind = IxKCompound }
@@ -1866,7 +1934,7 @@ let haloSlotsOf (env: TypeEnv) (innerTy: TypeExpr) (offsetsExpr: Expr) : TypeRes
                     | Some n when not (n.StartsWith("__")) -> n
                     | _ -> ""
             Ok { inner with
-                    Id = env.Builder.FreshId()
+                    Id = env.Shared.Builder.FreshId()
                     Extent = shrunkExtent
                     Tag = Some $"__halowin|d:{innerName}|{offCsv}"
                     IxKind = IxKPlain }
@@ -1959,7 +2027,7 @@ let resolveRaggedLensSource (env: TypeEnv) (lengths: IRExpr) : RaggedLensSource 
             |> List.map (fun e ->
                 match e.Kind with
                 | TExprLit (LitInt v) -> Some v
-                | TExprUnaryOp (OpNeg, { Kind = TExprLit (LitInt v) }) -> Some (-v)
+                | TNegIntLit v -> Some (-v)
                 | _ -> None)
             |> allInts
         | _ -> None

@@ -101,7 +101,7 @@ let category (dirName: string) : (string * string) list =
 let singleFileCategories () : string list =
     Directory.GetDirectories corpusRoot.Value
     |> Array.filter (fun d -> Directory.GetFiles(d, "*.blade").Length > 0)
-    |> Array.map Path.GetFileName
+    |> Array.map Blade.Nullness.fileName
     |> Array.sortWith (fun a b -> String.CompareOrdinal(a, b))
     |> Array.toList
 
@@ -130,7 +130,7 @@ let multiFileCategory (dirName: string) : (string * (string * string) list) list
                 | None -> failwith $"corpus file {f}: multi-file test lacks '// MODULE: <name>'")
         if Array.isEmpty parts then
             failwith $"corpus test directory {testDir} has no .blade files"
-        let (testName, _) = parts.[0]
+        let (testName, _) = parts[0]
         (testName, parts |> Array.map snd |> Array.toList))
     |> Array.toList
 
@@ -142,7 +142,7 @@ let multiFileCategory (dirName: string) : (string * (string * string) list) list
 let multiFileCategories () : string list =
     Directory.GetDirectories corpusRoot.Value
     |> Array.filter (fun d -> Directory.GetFiles(d, "*.blade").Length = 0)
-    |> Array.map Path.GetFileName
+    |> Array.map Blade.Nullness.fileName
     |> Array.sortWith (fun a b -> String.CompareOrdinal(a, b))
     |> Array.toList
 
@@ -156,15 +156,15 @@ let duplicateNumbers () : (string * string * string list) list =
     [ for d in Directory.GetDirectories corpusRoot.Value |> Array.sortWith (fun a b -> String.CompareOrdinal(a, b)) do
         let entries =
             if Directory.GetFiles(d, "*.blade").Length > 0 then
-                Directory.GetFiles(d, "*.blade") |> Array.map Path.GetFileName
-            else Directory.GetDirectories d |> Array.map Path.GetFileName
+                Directory.GetFiles(d, "*.blade") |> Array.map Blade.Nullness.fileName
+            else Directory.GetDirectories d |> Array.map Blade.Nullness.fileName
         let numbered =
             entries |> Array.choose (fun n ->
                 let m = System.Text.RegularExpressions.Regex.Match(n, @"^(\d+)_")
-                if m.Success then Some (int m.Groups.[1].Value, n) else None)
+                if m.Success then Some (int (m.Groups[1].Value), n) else None)
         for (num, group) in numbered |> Array.groupBy fst |> Array.sortBy fst do
             if group.Length > 1 then
-                yield (Path.GetFileName d, sprintf "%03d" num, group |> Array.map snd |> Array.sort |> List.ofArray) ]
+                yield (Blade.Nullness.fileName d, sprintf "%03d" num, group |> Array.map snd |> Array.sort |> List.ofArray) ]
 
 /// The WHOLLY-NEGATIVE categories: every file in them is meant to be refused,
 /// and their `// TEST:` names carry no "(rejects)" marker (the marker would be
@@ -193,3 +193,46 @@ let asRejectProbes (tests: (string * string) list) : (string * string) list =
 let categoryTests (dirName: string) : (string * string) list =
     let tests = category dirName
     if rejectOnlyCategories.Contains dirName then asRejectProbes tests else tests
+
+/// THE SMOKE SAMPLE (`blade test smoke`; the CI `smoke` lane runs it on every
+/// push and pull request). A DETERMINISTIC slice of the single-file corpus on
+/// the default lane, the reject probes included: from every single-file
+/// directory, its FIRST file (ordinal filename order) and every file whose
+/// number is a multiple of `smokeStride`. The rule reads only file names, so
+/// the sample is the same on every machine and moves only when the corpus
+/// does; a new directory is represented the moment it exists (its first
+/// file), and the corpus-wiring block fails if one is not. About 370 programs
+/// of the corpus's ~4750 at stride 15.
+let smokeStride = 15
+
+/// One directory's part of the sample, names as written.
+let private smokeTests (dir: string) : (string * string) list =
+    let numberOf (f: string) =
+        let m = System.Text.RegularExpressions.Regex.Match(Blade.Nullness.fileName f, @"^(\d+)_")
+        if m.Success then Some (int (m.Groups[1].Value)) else None
+    bladeFiles (Path.Combine(corpusRoot.Value, dir))
+    |> Array.mapi (fun i f -> (i, f))
+    |> Array.filter (fun (i, f) -> i = 0 || (match numberOf f with Some n -> n % smokeStride = 0 | None -> false))
+    |> Array.map (fun (_, f) -> let (name, _, source) = parseBladeFile f in (name, source))
+    |> Array.toList
+
+/// The sample, per directory in discovery order: (directory, tests), each
+/// directory's tests classified as its consumers classify them
+/// (categoryTests: a reject-only directory comes back marked "(rejects)").
+let smokeSample () : (string * (string * string) list) list =
+    singleFileCategories ()
+    |> List.map (fun dir ->
+        let tests = smokeTests dir
+        (dir, if rejectOnlyCategories.Contains dir then asRejectProbes tests else tests))
+
+/// Which tests of a single-file directory a differential walks: all of them,
+/// or the smoke sample's (`blade test integration`).
+type Slice =
+    | EveryFile
+    | SmokeFiles
+
+/// A directory's tests under a slice, names as written (`category`).
+let sliceTests (slice: Slice) (dirName: string) : (string * string) list =
+    match slice with
+    | EveryFile -> category dirName
+    | SmokeFiles -> smokeTests dirName

@@ -1,0 +1,21 @@
+// TEST: Block Earlier Let Fails Before Admitted Force (aborts)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l, the block veto lifted; RULING R1 (d) ("the lets
+// of a block are statements"). The shape of 200 with a cast in the FIRST let
+// that fails (BL8006) and a g that fails too (BL8013) in the second let,
+// where its arm read is admitted. The failures are in different statements,
+// so the order is contract: the first let's BL8006 in every lane (before
+// the block-hoist fix the compiled lanes forced g ahead of the block's lets).
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 2]
+let c: Int64 = 0
+let g = method_for(x) <@> lambda(v) -> 10 / (v - 2)
+let r = {
+    let m = x((x(0) + 5 : Row))
+    let a = (if c > 0 then g(0) else 0) + g(1)
+    a + m
+}
+// ABORT: BL8006
+// ABORT: index cast out of range
+// ABORT: .blade:14

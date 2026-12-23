@@ -1,0 +1,17 @@
+// TEST: Tuple Argument: A Writing Component Runs At The Call Though Unread
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer F2 (lane v, the LLVM lane's tuple-parameter call); RULING R1 (a), R3.
+// bump(0) writes cnt; h never reads k on this call, and the write still runs, once,
+// at the call (cnt = [1]). The first LLVM form never ran it (cnt = [0]).
+// Lanes today: all three agree.
+// ----------------------------------------------------------------------------
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(q: Int64) -> Int64 = { cnt(0) = cnt(0) + 1
+    cnt(0) + q }
+function h(k: (Int64, Int64), q: Int64) -> Int64 = if q > 0 then k[1] else q
+let r = h((bump(0), 2), 0)
+let c = cnt(0)
+// EXPECT: cnt = [1]
+// EXPECT: r = 0
+// EXPECT: c = 1

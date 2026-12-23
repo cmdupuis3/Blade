@@ -939,19 +939,17 @@ reduce(A, (+))  ≡  method_for(A) <@> lambda(r) -> reduce(r, (+)) |> compute
 Composes inline in arithmetic (`100.0 + reduce(A, (+), axes = 2)`) and inside
 kernels (per-group aggregation, captured-array reduction).
 
-**Empty-input rule** (3-arg form landed, arc 4): `reduce(A, op, init)` seeds
-the fold with `init` (`init ⊕ a₀ ⊕ a₁ ⊕ ...`), `init` unifies with the element
-type, and the empty fold is defined as `init` — statically-empty arrays are
-legal and dynamically-empty operands return `init` with no guard. WITHOUT an
-init, statically-empty arrays remain a compile-time rejection and
-dynamic-extent operands keep the runtime non-emptiness guard (no identity, no
-defined empty fold). That rule is the STORED spelling's: an unseeded fused
-fold over a DEFERRED computation (`reduce(method_for(v) <@> k, (+))`) is
-seeded by the implementation and its empty fold is that seed -- `+0.0` on a
-licensed route, the exact identity `-0.0` on a strict one (`BLADE_FP_REPRO=1`,
-a `where repro` body, a deferred map body that may write; gap G74, formalism
-§6.4); corpus `sql-reduce/031`
-(stored, BL8003 before a later failure), `032` / `033` (deferred). In the PARTIAL form the seed applies **per folded group**,
+**Empty-input rule** (3-arg form landed, arc 4; design-finding note 4, ruled
+2026-12-19): `reduce(A, op, init)` seeds the fold with `init`
+(`init ⊕ a₀ ⊕ a₁ ⊕ ...`), `init` unifies with the element type, and the
+empty fold is defined as `init`: an operand empty at run time returns `init`,
+stored or deferred. WITHOUT an init the fold has no value over no cells and
+panics BL8003 at the fold, over a stored array and over a deferred
+computation (`reduce(method_for(0..n) <@> k, (+))` with `n = 0`) alike. An
+operand empty in the SOURCE (`0..0`, `Idx<0>`, `[]`) is refused where it is
+written (BL3039), seeded or not. Corpus `sql-reduce/031` (stored, BL8003
+before a later failure), `032` / `033` (deferred, BL8003), `064` (the seeded
+and unseeded twins). In the PARTIAL form the seed applies **per folded group**,
 not once globally: `reduce(grid, (+), 100.0)` adds 100 to every row, while
 `reduce(grid, (+), 100.0, axes = 2)` adds it once to the grand total.
 

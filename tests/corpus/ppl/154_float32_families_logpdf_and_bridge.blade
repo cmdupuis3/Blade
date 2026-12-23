@@ -1,0 +1,34 @@
+// TEST: a Float32 family tower, its log-densities and the approximation bridge compute at Float32
+// D4 (formalism 2.4): a family's width is its parameters' (an annotated binding, a cast); the tower, the
+// log-density constants and guards, lgamma (the Float64 series rounded once) and the bridge's constants are
+// Float32 there. The same program at Float64 agrees to the sixth digit.
+import ppl as ppl
+let mu: Float32 = 0.5
+let s2: Float32 = 2.0
+let g = ppl.gaussian(mu, s2, 4)
+let g2 = ppl.cumulant(g, 2)
+let ga = ppl.gamma(Float32(3.0), Float32(2.0), 3)
+let ga3 = ppl.cumulant(ga, 3)
+let bt = ppl.beta(Float32(2.0), Float32(3.0), 3)
+let bt2 = ppl.cumulant(bt, 2)
+let lp = ppl.logpdf(gaussian(mu, s2), Float32(1.0))
+let lpg = ppl.logpdf(gamma(Float32(3.0), Float32(2.0)), Float32(1.5))
+let lpb = ppl.logpdf(beta(Float32(2.0), Float32(3.0)), Float32(0.25))
+let lpp = ppl.logpdf(poisson(Float32(3.0)), Float32(2.0))
+let pa = ppl.dist_pdf_approx(ga, Float32(1.5))
+let q = ppl.dist_quantile_approx(ga, Float32(0.9))
+let e = ppl.dist_expect(ga, Float32(1.0), Float32(2.0))
+let lg: Float32 = lgamma(Float32(2.5))
+let dg: Float32 = digamma(Float32(2.5))
+// EXPECT: g2 = [2.0]
+// EXPECT: ga3 = [0.75]
+// EXPECT: bt2 = [0.04]
+// EXPECT: lp = -1.32801
+// EXPECT: lpg = -0.802775
+// EXPECT: lpb = 0.523248
+// EXPECT: lpp = -1.49592
+// EXPECT: pa = 0.460659
+// EXPECT: q = 2.71692
+// EXPECT: e = 4.0
+// EXPECT: lg = 0.284683
+// EXPECT: dg = 0.703157

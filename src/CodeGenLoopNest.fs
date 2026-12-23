@@ -63,7 +63,7 @@ let exprToCppWithSubst (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExp
 let domainPlanOfLevel (level: LoopIndexBinding) : DomainPlan option =
     match level.Extent with
     | IRSparseKeys (SkDomain plan)
-        when level.Elements |> List.exists (fun e -> e.Virtual.IsVirtualRange) -> Some plan
+        when level.Elements |> List.exists _.Virtual.IsVirtualRange -> Some plan
     | _ -> None
 
 /// The C++ name of field k's loop variable at this level.
@@ -81,21 +81,21 @@ let domainAffineCpp (fieldVar: int -> string) (f: DomainAffine) : string =
             if n = 0 then (if a < 0L then "-" + body else body)
             else (if a < 0L then " - " + body else " + " + body))
         |> String.concat ""
-    match parts, f.Const with
-    | "", c -> $"{c}LL"
-    | p, 0L -> p
-    | p, c when c < 0L -> $"{p} - {-c}LL"
-    | p, c -> $"{p} + {c}LL"
+    (match parts, f.Const with
+     | "", c -> $"{c}LL"
+     | p, 0L -> p
+     | p, c when c < 0L -> $"{p} - {-c}LL"
+     | p, c -> $"{p} + {c}LL") |> Blade.CodeGenExprSupport.domainQuotientCpp f.Divisor
 
 /// A level's end: the MAX of its lower forms, the MIN of its upper forms.
 let domainBoundCpp (fieldVar: int -> string) (isLower: bool) (b: DomainBound) : string =
     let fn = if isLower then "std::max<int64_t>" else "std::min<int64_t>"
     // Constant forms fold to their tightest one at plan time; affine forms stay.
-    let consts, affine = b |> List.distinct |> List.partition (fun f -> f.Coefs.IsEmpty)
+    let consts, affine = b |> List.distinct |> List.partition _.Coefs.IsEmpty
     let constForm =
         match consts with
         | [] -> []
-        | cs -> [ { Const = (if isLower then cs |> List.map _.Const |> List.max else cs |> List.map _.Const |> List.min); Coefs = [] } ]
+        | cs -> [ { Divisor = 1L; Const = (if isLower then cs |> List.map _.Const |> List.max else cs |> List.map _.Const |> List.min); Coefs = [] } ]
     match (constForm @ affine) |> List.map (domainAffineCpp fieldVar) with
     | [] -> if isLower then "INT64_MIN" else "INT64_MAX"
     | [ one ] -> one
@@ -163,7 +163,7 @@ let genDomainFoldCpp (level: LoopIndexBinding) (plan: DomainPlan) (order: Domain
         (innerPost @ peels |> List.map (pad d)) @ [ pad d $"{acc} = {acc} {opStr} {bodyExpr};" ]
     // The nest from level `k` down, at depth `d`.
     let rec nest (k: int) (d: int) : string list =
-        let (var, lo, hi) = levels.[k]
+        let (var, lo, hi) = levels[k]
         let e = $"{level.IndexName}_e{k}"
         let isOuter = k = 0 && threaded
         if k = r - 1 then
@@ -230,7 +230,7 @@ let genDomainFoldCpp (level: LoopIndexBinding) (plan: DomainPlan) (order: Domain
 /// [max(0, i - 2), min(10, i + 2)]` in the struct's own field names.
 let domainPlanSummary (plan: DomainPlan) : string =
     let names = plan.Levels |> List.map _.Field |> Array.ofList
-    let v k = names.[k]
+    let v k = names[k]
     let ends isLower (b: DomainBound) =
         let s = (domainBoundCpp v isLower b).Replace("std::max<int64_t>", "max").Replace("std::min<int64_t>", "min")
         System.Text.RegularExpressions.Regex.Replace(s, @"(\d)LL\b", "$1")
@@ -292,31 +292,32 @@ let genElementBindingPeel (rawRowPeel: bool) (level: LoopIndexBinding) (elem: El
     | VirtualRange offset ->
         // range<I>: kernel param gets the loop index, plus offset if present.
         //
-        // MULTI-RANK SLOTS LAND HERE TOO, and this arm is rank-1 shaped: it
-        // binds the RAW loop counter and never consults level.BoundDependencies
-        // / level.StrictOffset, which the RealArray arms below apply to reach
-        // the ABSOLUTE coordinate. So range<SymIdx<r,N>> hands the kernel the
-        // cell's left-justified PACKED STORAGE COORDINATES -- prefix offsets --
-        // where canonical[m] = p0 + ... + pm (+ m for AntisymIdx's strict step).
-        // The kernel spelling A(p0) * A(p0 + p1) is correct; A(p0) * A(p1) is
-        // the silent trap. Interp.Loops.peelElement mirrors this arm, so the
-        // differential gates see agreement, not the divergence from
-        // TypeCheck.expandedRows ("the index value at that slot") and
-        // docs/formalism.md 7.3 -- which now records this as observed behaviour
-        // pending a decision, with the convention pinned by
-        // tests/corpus/loops/170-173. Folding `deps + strict` in here (the
-        // expression the dense arm already builds) is the canonical-index fix.
+        // MULTI-RANK SLOTS LAND HERE TOO: a level of range<SymIdx<r,N>> /
+        // range<AntisymIdx<r,N>> (or of any triangular nest) counts in its
+        // left-justified row, so the param is the ABSOLUTE canonical
+        // coordinate -- the loop counter plus the levels it is measured from
+        // plus the strict step, the expression the RealArray arm's case (1)
+        // builds (docs/formalism.md 7.3: the kernel receives the canonical
+        // tuple i1 <= ... <= ir, strict for AntisymIdx). A plain level has no
+        // dependencies and no strict step, so its param is the counter.
+        // Interp.Loops.peelElement and EmitLlvm.applyToArr bind the same value.
         //
         // The binding must be int64_t, NOT size_t: the param is Int64-typed in
         // Blade (and the standalone lambda signature), and a size_t binding
         // makes negative intermediates wrap unsigned before any Float64
         // conversion -- 0.5 * (i - 1) at i=0 came out as 0.5 * 2^64-1.
         // Same signedness rule for the unhash and reverse arms above/below.
+        let counter =
+            let depParts = level.BoundDependencies |> List.map (sprintf "__i%d")
+            let offsetParts = if level.StrictOffset > 0 then [string level.StrictOffset] else []
+            match depParts @ offsetParts with
+            | [] -> level.IndexName
+            | shifts -> $"""({level.IndexName} + {(String.concat " + " shifts)})"""
         let valueExpr =
             match offset with
-            | None -> level.IndexName
-            | Some (IRLit (IRLitInt n)) -> $"({level.IndexName} + {(int64LiteralToCpp n)})"
-            | Some off -> $"({level.IndexName} + {(exprToCpp Map.empty off)})"
+            | None -> counter
+            | Some (IRLit (IRLitInt n)) -> $"({counter} + {(int64LiteralToCpp n)})"
+            | Some off -> $"({counter} + {(exprToCpp Map.empty off)})"
         let code = $"int64_t {elem.ParamName} = {valueExpr};"
         (code, elem.ParamName)
     | VirtualReverse ->
@@ -496,15 +497,15 @@ let restrictPeelSites (bindings: LoopIndexBinding list) : Set<int * int> =
         if not (isReal e) then false
         elif e.ArrayRank - (e.RankComponent + 1) <> 1 then false
         elif [ for lj in 0 .. li do
-                 for e2 in arr.[lj].Elements do
+                 for e2 in arr[lj].Elements do
                    if e2.ArrayPosition = e.ArrayPosition && e2.RankComponent <= e.RankComponent then
-                     yield isTabulated arr.[lj] ] |> List.exists id then false
+                     yield isTabulated (arr[lj]) ] |> List.exists id then false
         else
             let successors =
                 [ for lj in li .. n - 1 do
-                    for e2 in arr.[lj].Elements do
+                    for e2 in arr[lj].Elements do
                       if e2.ArrayPosition = e.ArrayPosition && e2.RankComponent > e.RankComponent then
-                        yield (arr.[lj], e2) ]
+                        yield (arr[lj], e2) ]
             match successors with
             | [ (b2, e2) ] ->
                 isReal e2
@@ -514,7 +515,7 @@ let restrictPeelSites (bindings: LoopIndexBinding list) : Set<int * int> =
             | _ -> false
     seq {
         for li in 0 .. n - 1 do
-            for (_, grp) in arr.[li].Elements |> List.groupBy (fun e -> (e.ArrayName, e.RankComponent)) do
+            for (_, grp) in arr[li].Elements |> List.groupBy (fun e -> (e.ArrayName, e.RankComponent)) do
                 if grp |> List.forall (chainEligible li) then
                     for e in grp do yield (li, e.ArrayPosition)
     } |> Set.ofSeq
@@ -558,7 +559,7 @@ let genElementBindingStreamed (level: LoopIndexBinding) (elem: ElementBinding) (
         let rc = elem.RankComponent
         let strideAfter k =
             if k >= d - 1 then 1L
-            else [k + 1 .. d - 1] |> List.fold (fun acc j -> acc * litExtents.[j]) 1L
+            else [k + 1 .. d - 1] |> List.fold (fun acc j -> acc * litExtents[j]) 1L
         let pAbs = $"__p{level.Level}_a{elem.ArrayPosition}"
         let pAbsDecl =
             if rc = 0 then
@@ -574,8 +575,8 @@ let genElementBindingStreamed (level: LoopIndexBinding) (elem: ElementBinding) (
         let coordExpr =
             if d = 1 then pAbs
             elif rc = 0 then $"{pAbs} / {strideAfter 0}UL"
-            elif rc = d - 1 then sprintf "%s %% %dUL" pAbs litExtents.[rc]
-            else sprintf "(%s / %dUL) %% %dUL" pAbs (strideAfter rc) litExtents.[rc]
+            elif rc = d - 1 then sprintf "%s %% %dUL" pAbs (litExtents[rc])
+            else sprintf "(%s / %dUL) %% %dUL" pAbs (strideAfter rc) (litExtents[rc])
         let coordDecl = $"size_t {coordName} = {coordExpr};"
         let resultRank = elem.ArrayRank - (rc + 1)
         let sites' = accSites @ [coordName]
@@ -607,22 +608,8 @@ let genElementBindingStreamed (level: LoopIndexBinding) (elem: ElementBinding) (
     | _ ->
         raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendLimit Blade.Ast.noSpan ($"streamed variable '{spec.VarName}': virtual/compound binding shapes are not stream-eligible")))
 
-/// Fiber destination buffers already declared in the CURRENT program --
-/// a program with several nests over one streamed source must declare
-/// each `<v>_fb_p<pos>` buffer once and reuse it (sequential nests; same
-/// source => same length and element type). AsyncLocal like the symm-decl
-/// collector: parallel test tasks get their own cell; program assembly
-/// resets it.
-let internal streamBufDeclsStorage =
-    System.Threading.AsyncLocal<Set<string> ref>()
-
-let streamBufDeclsCell () : Set<string> ref =
-    let v = streamBufDeclsStorage.Value
-    if isNull (box v) then
-        let fresh = ref Set.empty
-        streamBufDeclsStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Tables.StreamBufDecls` (CppEmission, CodeGenState.fs).
+let streamBufDeclsCell () : Set<string> ref = (emission ()).Tables.StreamBufDecls
 
 /// Streamed inputs across a set of leaf nests: the streamed map restricted
 /// to their inputs, plus the per-argument fiber destination buffer
@@ -965,26 +952,16 @@ let compoundArrayNamesOf (bindings: LoopIndexBinding list) : Set<string> =
     |> List.choose (fun b -> match b.Extent with IRCompoundMask _ | IRSparseKeys _ -> Some b.ExtentArrayRef | _ -> None)
     |> Set.ofList
 
+/// The holder name of a fold's range operand, else the bare `__range<i>`.
+let reduceRangeName (i: int) (arr: IRExpr) : string =
+    match (emission ()).Handoffs.ReduceRangeHolders.TryGetValue arr with
+    | true, n -> n
+    | _ -> $"__range{i}"
+
 /// The C++ expression for a loop level's (un-subtracted) upper bound. Shared
 /// by genForLoopHeader (the `for` header renderer) and the MPI-dense slab
 /// prologue (which needs the OUTERMOST level's extent to compute per-rank
 /// [lo, hi) bounds) -- factored so the two can never drift.
-/// The C++ holders a fold over a deferred computation declared for its
-/// RUNTIME-extent anonymous range operands (`reduce(method_for(0..n) <@> k,
-/// op)`, `0..{ let .. ; bump(s) }` -- gap G201), by operand node (reference
-/// identity): the fold's array-name maps read the holder instead of a bare
-/// `__range<i>` nothing declared. Set by CodeGenBinding.genReduceComputeBinding
-/// for the extent of its own emission.
-let reduceRangeHolders =
-    new System.Threading.ThreadLocal<System.Collections.Generic.Dictionary<IRExpr, string>>(fun () ->
-        System.Collections.Generic.Dictionary<IRExpr, string>(HashIdentity.Reference))
-
-/// The holder name of a fold's range operand, else the bare `__range<i>`.
-let reduceRangeName (i: int) (arr: IRExpr) : string =
-    match reduceRangeHolders.Value.TryGetValue arr with
-    | true, n -> n
-    | _ -> $"__range{i}"
-
 let genLoopBoundExpr (compoundArrays: Set<string>) (binding: LoopIndexBinding) : string =
     match binding.Extent with
     | IRLit (IRLitInt n) -> string n
@@ -1224,8 +1201,8 @@ let compactFlatWritePlan (codeGen: LoopNestCodeGen) (outRowName: string)
         | _ -> None
     | _ -> None
 
-/// Generate complete loop nest as C++ code
-/// Tracks peeled names across levels and generates element bindings for all arrays at each level
+// Generate complete loop nest as C++ code
+// Tracks peeled names across levels and generates element bindings for all arrays at each level
 
 // permutations / permSign moved to ReynoldsCore.fs (shared term-plan core).
 
@@ -1249,6 +1226,7 @@ let compactFlatWritePlan (codeGen: LoopNestCodeGen) (outRowName: string)
 
 /// Flatten nested applications of the same commutative+associative op into a list of operands.
 /// E.g. (a * b) * c -> [a; b; c]
+// WALKER: spine -- flattens a chain of ONE commutative-associative op at one mode into operands; default [expr] = "an operand, not this op", safe because each operand is rendered whole by the caller
 let rec flattenAssocOp (mode: IRBinOpMode) (op: IRBinOp) (expr: IRExpr) : IRExpr list =
     match expr with
     | IRBinOp (m, o, l, r, _) when o = op && m = mode ->
@@ -1297,7 +1275,7 @@ let canonicalKey (nameMap: Map<int, string>) (expr: IRExpr) : IRExpr =
     let rec exactScalar (t: IRType) =
         match t with
         | IRTScalar (ETInt32 | ETInt64 | ETBool) -> true
-        | IRTUnitAnnotated (inner, _) | IRTIdxTagged (inner, _) -> exactScalar inner
+        | Tagged inner -> exactScalar inner
         | _ -> false
     let chainExact (e: IRExpr) =
         reassoc
@@ -1308,7 +1286,7 @@ let canonicalKey (nameMap: Map<int, string>) (expr: IRExpr) : IRExpr =
         let rec isComplex (t: IRType) =
             match t with
             | IRTScalar (ETComplex64 | ETComplex128) -> true
-            | IRTUnitAnnotated (inner, _) | IRTIdxTagged (inner, _) -> isComplex inner
+            | Tagged inner -> isComplex inner
             | ArrayElem at -> isComplex at.ElemType
             | _ -> false
         match e with
@@ -1357,7 +1335,7 @@ let canonicalKey (nameMap: Map<int, string>) (expr: IRExpr) : IRExpr =
             | [] -> k
             | _ -> rebuild (List.map2 norm oKids kKids)
         match k' with
-        | IRBinOp (IRElementwise as mode, op, l, r, _) when (op = IRAdd || op = IRMul) && chainExact orig ->
+        | IRBinOp (IRElementwise as mode, op, _, _, _) when (op = IRAdd || op = IRMul) && chainExact orig ->
             flattenAssocOp mode op k' |> sortOperands |> rebuildChain mode op
         | IRBinOp (IRElementwise as mode, op, l, r, _)
             when (op = IRAdd || op = IREq || op = IRNeq || (op = IRMul && not (complexOperand orig))) ->
@@ -1410,6 +1388,7 @@ let canonicalKey (nameMap: Map<int, string>) (expr: IRExpr) : IRExpr =
 /// see `inferArrayLitType`'s `rowTypedElemArr` branch -- and does not flatten
 /// to a fixed cell count here), and for a ragged nest (rows of differing
 /// width, whose leaves would not tile the destination row).
+// WALKER: whitelist -- the scalar leaves of a rectangular array literal; default = type test: array / tuple / unit leaf -> None ("not a scalar cell"), safe because the row-write emitter then keeps the generic copy path; a scalar leaf is one cell
 let rec arrayLitScalarLeaves (e: IRExpr) : IRExpr list option =
     match e with
     | IRArrayLit (es, _) when not es.IsEmpty ->
@@ -1455,6 +1434,53 @@ type ReynoldsResult = {
 /// For Reynolds kernels, generates the sum over all permutations of the kernel parameters,
 /// deduplicating structurally equivalent permutations via canonical keys.
 
+/// SCALAR PRE-READS (G429). A captured scalar reaches a kernel through a
+/// reference (a `[&]` closure, a `T&` parameter). Read only in an arm of an
+/// `if` / `match`, or right of `&&` / `||`, it is a CONDITIONAL load, which
+/// g++ cannot turn into a masked one, so the loop stays scalar. Reading it once
+/// before the loop changes no value when the kernel writes nothing: a scalar
+/// read cannot fail, and nothing in the loop can change the cell. Returns the
+/// local declarations to emit before the loop and the name map that reads them.
+/// Only a plain emitted name of a scalar number or Bool is taken (a deferred
+/// value's marker, a memo slot or any spelled expression keeps its own read).
+/// `nest` numbers the local's name: 0 in a form that declares it inside its own
+/// brace, the compilation's next number for a nest emitted without one.
+let internal scalarPreReads (nest: unit -> int) (codeGen: LoopNestCodeGen) (names: Map<int, string>) : string list * Map<int, string> =
+    let body =
+        match resolveCallable codeGen.KernelExpr with
+        | Some c -> c.Body
+        | None -> codeGen.KernelExpr
+    let conditional =
+        let mutable ids = Set.empty
+        let take (e: IRExpr) = ids <- Set.union ids (collectVarRefsIR e)
+        iterIRExpr (fun e ->
+            match e with
+            | IRIf (_, a, b) -> take a; take b
+            | IRMatch (_, _) -> take e
+            | IRBinOp (_, (IRAnd | IROr), _, b, _) -> take b
+            | _ -> ()) body
+        ids
+    let candidates =
+        codeGen.Captures |> List.choose (fun c ->
+            let scalar =
+                match stripUnits c.Type with
+                | IRTScalar ((ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool) as et) -> Some (irTypeToCpp (IRTScalar et))
+                | _ -> None
+            match scalar with
+            | Some cpp when conditional.Contains c.Id && not (isDeferredCaptureMarker c.Id) ->
+                let spelled = Map.tryFind c.Id names |> Option.defaultValue c.Name
+                let plain =
+                    spelled <> "" && not (System.Char.IsDigit spelled[0])
+                    && spelled |> Seq.forall (fun ch -> ch = '_' || System.Char.IsLetterOrDigit ch)
+                if plain then Some (c.Id, cpp, spelled) else None
+            | _ -> None)
+        |> List.distinctBy (fun (id, _, _) -> id)
+    if candidates.IsEmpty || exprMayWrite codeGen.KernelExpr then ([], names)
+    else
+        let nestNo = nest ()
+        (candidates |> List.map (fun (id, cpp, spelled) -> $"{cpp} __cap{id}_{nestNo} = {spelled};"),
+         candidates |> List.fold (fun m (id, _, _) -> Map.add id $"__cap{id}_{nestNo}" m) names)
+
 let genKernelExprWithReynolds
     (kernelExpr: IRExpr)
     (kernelParams: IRParam list)
@@ -1476,7 +1502,7 @@ let genKernelExprWithReynolds
         // C++ name of the parameter it is permuted to (layered over nameMap).
         let permNameMap (perm: int list) =
             kernelParams |> List.mapi (fun i p ->
-                (p.VarId, paramCppNames.[perm.[i]]))
+                (p.VarId, paramCppNames[perm[i]]))
             |> List.fold (fun acc (vid, name) -> Map.add vid name acc) nameMap
         // Enumerate + dedup the permutation terms (canonical key normalizes
         // commutative ops). The plan is rendering-independent, so a future IR
@@ -1529,9 +1555,8 @@ let genKernelExprWithReynolds
 /// Compact output subscript for a compound-output loop nest. The present-cell
 /// axis (the IRCompoundMask binding) contributes r*trailing_stride; a trailing
 /// binding contributes the dense within-cell offset. Mirrors the read-side
-/// addressing in genElementBindingNew (data + r*stride, then [t]). Supports <= 1
-/// trailing dim (the realistic load_compound shape); multi-trailing needs a
-/// strided sum and is deferred. All-dims (no trailing) -> .data[r].
+/// addressing in genElementBindingNew (data + r*stride, then [t]); several
+/// trailing dims are row-major. All-dims (no trailing) -> .data[r].
 let compoundOutputSubscript (bindings: LoopIndexBinding list) (outName: string) : string =
     let isComp (b: LoopIndexBinding) = match b.Extent with IRCompoundMask _ | IRSparseKeys _ -> true | _ -> false
     match bindings |> List.tryFind isComp with
@@ -1540,7 +1565,20 @@ let compoundOutputSubscript (bindings: LoopIndexBinding list) (outName: string) 
         match bindings |> List.filter (isComp >> not) with
         | [] -> $".data[{cb.IndexName}]"
         | [tb] -> $".data[{cb.IndexName} * {outName}.trailing_stride + {tb.IndexName}]"
-        | tbs -> $""".data[{cb.IndexName} * {outName}.trailing_stride + {(tbs |> List.map (fun b -> b.IndexName) |> String.concat " + ")}]"""
+        | tb :: tbs ->
+            let bound = genLoopBoundExpr (compoundArrayNamesOf bindings)
+            let offset = tbs |> List.fold (fun acc b -> $"({acc}) * {bound b} + {b.IndexName}") tb.IndexName
+            $".data[{cb.IndexName} * {outName}.trailing_stride + {offset}]"
+
+/// The cells per present compound cell of such an output, when another
+/// operand's axes are among them (the outer product of a filtered array with a
+/// dense one); None = the compound operand's own trailing stride.
+let compoundOutputStride (bindings: LoopIndexBinding list) (compoundName: string) : string option =
+    let isComp (b: LoopIndexBinding) = match b.Extent with IRCompoundMask _ | IRSparseKeys _ -> true | _ -> false
+    let trailing = bindings |> List.filter (isComp >> not)
+    if bindings |> List.exists isComp && trailing |> List.exists (fun b -> b.ExtentArrayRef <> compoundName) then
+        Some (trailing |> List.map (genLoopBoundExpr (compoundArrayNamesOf bindings)) |> String.concat " * ")
+    else None
 
 /// A segment caller owns these windows; no global Array alias exists. The
 /// certificate is tied to the final kernel and exact scalar peel sites.
@@ -1560,7 +1598,7 @@ let internal certifyRank1WindowReads (cg: LoopNestCodeGen) (kind: string)
     let scalar ty =
         let rec go = function
             | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool) -> true
-            | IRTIdxTagged (t, _) | IRTUnitAnnotated (t, _) -> go t
+            | Tagged t -> go t
             | _ -> false
         go ty
     let literal = function IRLit (IRLitInt n) -> n >= 0L | _ -> false
@@ -1649,7 +1687,7 @@ let internal certifyRank1WindowReads (cg: LoopNestCodeGen) (kind: string)
     // deliberately NOT used as evidence for a potentially huge literal.
     let signedOffset = function
         | IRLit (IRLitInt n) -> Some n
-        | IRUnaryOp (IRNeg, IRLit (IRLitInt n)) when n <> System.Int64.MinValue -> Some (-n)
+        | NegIntLit n when n <> System.Int64.MinValue -> Some (-n)
         | _ -> None
     let windowMatches w =
         match level, cg.KernelParams with
@@ -1662,6 +1700,7 @@ let internal certifyRank1WindowReads (cg: LoopNestCodeGen) (kind: string)
             sameParam && Blade.IRAccess.denseHaloTagOf w = (b.Elements |> List.tryHead |> Option.bind (_.SlotTag))
             && (Blade.IRAccess.denseHaloTagOf w).IsSome
         | _ -> false
+    // WALKER: whitelist -- certifies a streamed segment's kernel body (literals, scalar vars / params, elementwise ops, if, let, certified halo reads, capture-free scalar callees); default false = "uncertified", safe because the caller then refuses the segment form
     let rec body (ids: Set<IRId>) (paramNames: Set<string>) (visiting: Set<IRId>) e =
         let go = body ids paramNames visiting
         match e with
@@ -1672,7 +1711,7 @@ let internal certifyRank1WindowReads (cg: LoopNestCodeGen) (kind: string)
         | IRUnaryOp (_, a) -> go a
         | IRIf (c, a, b) -> go c && go a && go b
         | IRLet (id, v, b) -> go v && body (ids.Add id) paramNames visiting b
-        | IRIndex (IRVar (aid, ty), [IRBinOp (IRElementwise, IRAdd, w, off, _)], _)
+        | IndexOfNamed (aid, ty, [IRBinOp (IRElementwise, IRAdd, w, off, _)], _)
             when kind = "stencil" && sourceIds.Contains aid && windowMatches w && literalExtents ty ->
             match signedOffset off, sources |> List.tryFind (fun (id, _, _, _) -> id = aid) with
             | Some o, Some (_, _, _, win) when o >= reachLo && o <= reachHi ->
@@ -1722,6 +1761,11 @@ type internal Rank2BandPeels = private {
     Callees: (IRExpr * IRCallable) list
 }
 
+/// The certificate's early exit (K17): a failed check of tryCertifyRank2BandPeels,
+/// with its decline text. Control flow, never a failure: the function answers it
+/// as its Error.
+exception private Rank2BandDecline of string
+
 /// Nonadmission is an ordinary I1 fallback, never a new language refusal.
 /// Metadata is loaded for this compile-time check, not pinned as an immutable
 /// source version. The ordinary provider still loads/validates in its own path.
@@ -1729,8 +1773,9 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
                                     (sources: (IRId * string * ProviderReadSpec * string) list)
                                     (runs: int64 list) (names: Map<int, string>)
                                     : Result<Rank2BandPeels, string> =
+    let decline why = raise (Rank2BandDecline why)
     try
-        let require condition why = if not condition then invalidOp why
+        let require condition why = if not condition then decline why
         let f64 = IRTScalar ETFloat64
         let literal = function IRLit (IRLitInt n) when n > 0L -> Some n | _ -> None
         let plain (ix: IRIndexType) =
@@ -1762,14 +1807,14 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
                      && loop.Identities = info.Identities && loop.SDimsPerArray = [2; 2]
                      && loop.TotalSDims = 4 && loop.SharedIndexTypes = info.SharedIndexTypes)
                     "method_for payload differs from the zip"
-        | _ -> invalidOp "requires direct method_for zip provenance"
+        | _ -> decline "requires direct method_for zip provenance"
         let output =
             match cg.OutputType with
             | ArrayElem at when dense at && at.Identity.IsNone
                                 && at.IndexTypes = info.SharedIndexTypes -> at
-            | _ -> invalidOp "requires the exact plain shared output axes"
-        let n = (literal output.IndexTypes.[0].Extent).Value
-        let m = (literal output.IndexTypes.[1].Extent).Value
+            | _ -> decline "requires the exact plain shared output axes"
+        let n = (literal (output.IndexTypes[0].Extent)).Value
+        let m = (literal (output.IndexTypes[1].Extent)).Value
         // Conservative for supported 32/64-bit targets: bounds provider int
         // narrowing, all padded chunk strides/bytes, size_t and ptrdiff_t,
         // window/output cells and the retained owned output row skeleton.
@@ -1793,7 +1838,7 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
             let store = Blade.ZarrProvider.load spec.FilePath
             let meta =
                 Blade.ZarrProvider.tryFindArray store spec.VarName
-                |> Option.defaultWith (fun () -> invalidOp "source metadata is absent")
+                |> Option.defaultWith (fun () -> decline "source metadata is absent")
             require (store.Version = 2 && meta.Version = 2 && meta.Blade.IsNone
                      && meta.Codec = Blade.ZarrProvider.CodecIdentity
                      && meta.Dtype.Code = "f8" && meta.Dtype.ByteSize = 8
@@ -1815,26 +1860,26 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
                      && lo % k = 0L && bigint hi = min (bigint n) (bigint lo + bigint k))
                     "run descriptor differs from the physical chunk grid"
         let sourceForPosition pos =
-            match info.Arrays.[pos] with
+            match info.Arrays[pos] with
             | IRVar (id, ty) ->
                 let (_, vn, spec, win) =
                     sources |> List.tryFind (fun (sid, _, _, _) -> sid = id)
-                    |> Option.defaultWith (fun () -> invalidOp "operand has no streamed source evidence")
-                require (ty = mkArrayLike spec.VarType && info.ArrayTypes.[pos] = spec.VarType
-                         && cg.InputArrayNames.[pos] = vn
-                         && info.Identities.[pos] = AIDVariable vn)
+                    |> Option.defaultWith (fun () -> decline "operand has no streamed source evidence")
+                require (ty = mkArrayLike spec.VarType && info.ArrayTypes[pos] = spec.VarType
+                         && cg.InputArrayNames[pos] = vn
+                         && info.Identities[pos] = AIDVariable vn)
                         "operand identity/type/name differs"
                 vn, win
-            | _ -> invalidOp "requires direct streamed operands"
+            | _ -> decline "requires direct streamed operands"
         let operands = [sourceForPosition 0; sourceForPosition 1]
         require ((operands |> List.map fst |> List.distinct) = (sources |> List.map (fun (_, vn, _, _) -> vn)))
                 "ordered/deduplicated sources differ"
         let outer, inner =
             match cg.Bindings with
             | [a; b] -> a, b
-            | _ -> invalidOp "requires exactly two final levels"
+            | _ -> decline "requires exactly two final levels"
         for level, binding in List.indexed cg.Bindings do
-            require (binding.Level = level && binding.Extent = output.IndexTypes.[level].Extent
+            require (binding.Level = level && binding.Extent = output.IndexTypes[level].Extent
                      && binding.ExtentArrayRef = cg.InputArrayNames.Head && binding.ExtentDimRef = level
                      && binding.BoundDependencies.IsEmpty && binding.StrictOffset = 0
                      && binding.FusedRank.IsNone && not binding.IsParallel && binding.State = SCNeither
@@ -1846,14 +1891,14 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
         let mutable peels = []
         let mutable finalParams = Map.empty
         for pos in 0..1 do
-            let p = cg.KernelParams.[pos]
-            let vn, win = operands.[pos]
+            let p = cg.KernelParams[pos]
+            let vn, win = operands[pos]
             require (p.Type = f64 && p.Index = pos
                      && (cg.KernelParams |> List.filter (fun q -> q.VarId = p.VarId)).Length = 1
                      && not (sources |> List.exists (fun (id, _, _, _) -> id = p.VarId)))
                     "ambiguous/non-Float64 scalar parameter"
             let site level (binding: LoopIndexBinding) =
-                let e = binding.Elements.[pos]
+                let e = binding.Elements[pos]
                 require (e.ArrayPosition = pos && e.ArrayName = vn && e.ParamName = p.Name
                          && e.ParamVarId = p.VarId && e.ArrayRank = 2 && e.ArrayElemType = f64
                          && e.RankComponent = level && e.DimIndex = level
@@ -1876,6 +1921,7 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
             && (f.Params |> List.map (_.Name) |> List.distinct).Length = f.Params.Length
             && (f.Params |> List.mapi (fun i p -> p.Index = i) |> List.forall id)
         let mutable callees = []
+        // WALKER: whitelist -- certifies a Float64 zip kernel body (float literals, params, locals, + - * /, negation, let, flagged Float64 callees); default false = "uncertified", safe because require then refuses the form
         let rec body (kparams: IRParam list) (locals: Set<IRId>) (visiting: Set<IRId>) e =
             let go = body kparams locals visiting
             match e with
@@ -1916,7 +1962,7 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
                      && referenceMatches && obj.ReferenceEquals(rk.Callable.Body, cg.KernelExpr))
                     "kernel metadata/body differs from the final scalar renderer"
             callees <- (info.Kernel, rk.Callable) :: callees
-        | None -> invalidOp "unresolved kernel"
+        | None -> decline "unresolved kernel"
         Ok {
             FinalCodeGen = cg
             OuterNames = names
@@ -1927,7 +1973,9 @@ let internal tryCertifyRank2BandPeels (info: ApplyInfo) (cg: LoopNestCodeGen)
             FinalParams = finalParams
             Callees = callees
         }
-    with ex -> Error ex.Message
+    with
+    | Rank2BandDecline why -> Error why
+    | ex when not (Blade.Failure.mustSurface ex) -> Error ex.Message
 
 /// Checked owner contract: only the same ordered source windows/capacity can
 /// consume this certificate after its renderer succeeded.
@@ -1944,6 +1992,631 @@ let private rank2BandStillValid (plan: Rank2BandPeels) (cg: LoopNestCodeGen) (na
     && (plan.Callees |> List.forall (fun (expr, cl) ->
         match resolveCallable expr with Some now -> obj.ReferenceEquals(now, cl) | None -> false))
 
+/// The fold team's prologue of genLoopNestStreamedCore (the G35 row slots or Path B): the region is opened and
+/// `depth` advances by 3; the ChunkSimd restrict aliases rename their operand positions.
+let private openNestFoldTeam (codeGen: LoopNestCodeGen) (streamed: Map<string, ProviderReadSpec>) (foldChunk: FoldChunkPlan option)
+        (rowSlotsLive: bool) (rowSlots: (int64 * int64) option) (compoundArrays: Set<string>)
+        (fcRn: string) (fcT: string) (fcSlot: string) (fcPart: string) (fcHad: string) (fcAcc: string) (fcHas: string)
+        (ind: int -> string) (lines: string list) (depth: int) (currentNames: Map<int, string>) =
+    let mutable lines = lines
+    let mutable depth = depth
+    let mutable currentNames = currentNames
+    match foldChunk with
+    // G35 prologue: the same team sizing and the same partition as Path B,
+    // but no private accumulator -- one slot per outer index, written by the
+    // index's owner. Three scopes open (block / non-empty guard / parallel
+    // region), closed by the epilogue, exactly like Path B's. BLOCK comments:
+    // nothing here may swallow a following statement if the lines are joined.
+    | Some plan when rowSlotsLive ->
+        let (rows, cells) = rowSlots.Value
+        recordOmpConstruct codeGen.OutputName "omp parallel num_threads(T) + serial ascending outer chain"
+            $"threaded complete rows (repro): {rows} outer indices partitioned per thread (Path B partition), each index's whole fold on one thread into its slot; the outer chain serial afterwards ({cells} inner fold steps)"
+        let outerBound = genLoopBoundExpr compoundArrays (List.head codeGen.Bindings)
+        (ompApiUsedCell ()).Value <- true
+        (foldLanesUsedCell ()).Value <- true
+        lines <- lines @ [
+            ind depth + "/* reduce over computation: threaded complete rows (repro) -- each row's fold on one thread into its slot, the outer chain serial after the region */" ]
+            @ pathBTeamOpen depth fcRn fcT outerBound
+                [ $"{plan.ElemCpp}* {fcSlot} = new {plan.ElemCpp}[{fcRn}];" ] []
+        depth <- depth + 3
+    | Some plan ->
+        // M14 (gap G25): the form inside each chunk, decided by the producer.
+        let chunkPhrase =
+            match plan.ChunkForm with
+            | ChunkSimd op -> $"omp simd reduction({op}) within each chunk"
+            | ChunkSerial why -> $"serial within each chunk: {why}"
+            | ChunkRowSlots _ -> "threaded complete rows"
+        recordOmpConstruct codeGen.OutputName "omp parallel num_threads(T) + fixed-order combine"
+            $"comm-licensed parallel fold: outer level chunked per thread (Path B), {chunkPhrase}"
+        let outerBound = genLoopBoundExpr compoundArrays (List.head codeGen.Bindings)
+        (ompApiUsedCell ()).Value <- true
+        // The partition is blade_fold::chunk_lo (blade_fold_lanes.hpp): the ONE
+        // function every Path B site spells, so this nest's chunks coincide
+        // with the materialized fold's and the threaded vector arm's.
+        (foldLanesUsedCell ()).Value <- true
+        // ChunkSimd: the chunk's rank-1 real-array operands are read through
+        // restrict pool aliases (the vectorizer cannot otherwise prove the
+        // sweep dependence-free behind the Array struct's subscript -- the
+        // same aliases the serial licensed form uses), and the accumulator is
+        // seeded with the operator's identity so the reduction clause has a
+        // private copy to start from. Read-only sharing is permitted under
+        // restrict, `zip(x, x)` included.
+        let simdAliases =
+            match plan.ChunkForm with
+            | ChunkSimd _ ->
+                (List.head codeGen.Bindings).Elements
+                |> List.filter (fun e ->
+                    e.Virtual.IsRealArray && e.ArrayRank = 1
+                    && (match e.SlotTag with Some t -> not (t.StartsWith "__halowin") | None -> true)
+                    && not (Map.containsKey e.ArrayName streamed))
+                |> List.map _.ArrayName
+                |> List.distinct
+                |> List.mapi (fun i nm -> (nm, $"__rsrc{i}_{plan.Tag}"))
+            | ChunkSerial _ | ChunkRowSlots _ -> []
+        for (nm, alias) in simdAliases do
+            for e in (List.head codeGen.Bindings).Elements do
+                if e.ArrayName = nm && e.Virtual.IsRealArray && e.ArrayRank = 1
+                   && (match e.SlotTag with Some t -> not (t.StartsWith "__halowin") | None -> true) then
+                    currentNames <- Map.add e.ArrayPosition alias currentNames
+        let accSeed =
+            match plan.ChunkForm with
+            | ChunkSimd "*" -> "1"
+            | ChunkSimd _ -> "0"
+            | ChunkSerial _ | ChunkRowSlots _ -> $"{plan.ElemCpp}()"
+        lines <- lines @ [
+            ind depth + "// reduce over computation: comm-licensed parallel fold, outer level chunked" ]
+            @ pathBTeamOpen depth fcRn fcT outerBound
+                ([ $"{plan.ElemCpp}* {fcPart} = new {plan.ElemCpp}[{fcT}];"
+                   // Zero-initialized: it marks which slots a thread actually wrote, so
+                   // the combine is correct for ANY team size the runtime hands back
+                   // (num_threads is a request -- see the flat path's note) and skips a
+                   // chunk whose inner nest contributed nothing.
+                   $"bool* {fcHad} = new bool[{fcT}]();" ]
+                 @ (simdAliases |> List.map (fun (nm, alias) ->
+                        $"const {plan.ElemCpp}* BLADE_RESTRICT {alias} = {nm}.data;")))
+                // ChunkSerial: value-initialized, never READ before __rhas turns
+                // true (the initializer only keeps -Wmaybe-uninitialized quiet).
+                // ChunkSimd: the operator's identity, the reduction's seed.
+                [ $"{plan.ElemCpp} {fcAcc} = {accSeed};"
+                  $"bool {fcHas} = false;" ]
+        depth <- depth + 3
+    | None -> ()
+    (lines, depth, currentNames)
+
+/// The row epilogues of genLoopNestStreamedCore's nest: the canonical compact fill, the hot-row fold (and its
+/// per-cell chain), the compact row classes -- each admitted or declined, its prelude lines appended.
+let private planNestRowEpilogues (codeGen: LoopNestCodeGen) (streamed: Map<string, ProviderReadSpec>) (outRowDecl: string option) (outRowName: string)
+        (ompLastLevel: int) (pragmaLevel: int option) (ind: int -> string) (depth: int) (lines: string list) =
+    let mutable lines = lines
+    // CANONICAL COMPACT FILL: write the flat pool through the closed-form
+    // offsets instead of walking the Iliffe skeleton (see compactFlatWritePlan
+    // for the math and the gate; plan-simplex-blocked-compute.md section 0b
+    // finding 2 for the measurement). Declined outright when the nest carries a
+    // MULTI-LEVEL `collapse` -- the per-level hoists are statements BETWEEN loop
+    // headers, which g++ rejects inside a collapsed prefix ("loop not permitted
+    // in intervening code in OpenMP loop body"). No compact nest can reach that
+    // case today (level 1 of a simplex is triangular, so genNestPragma's
+    // collapse prefix stops at 1 and the nest gets `schedule(dynamic)` on level
+    // 0 alone), which is exactly why the guard is cheap to keep honest.
+    let compactFlat =
+        if outRowDecl.IsNone || ompLastLevel > (defaultArg pragmaLevel 0) then None
+        else compactFlatWritePlan codeGen outRowName
+    match compactFlat with
+    | Some plan -> lines <- lines @ [ind depth + plan.PoolDecl]
+    | None -> ()
+    // HOT-ROW FOLD SCHEDULING (Blade.Optimize.planHotRowFolds): the consumer's
+    // per-row fold runs behind each produced row, inside this nest's
+    // outermost loop. Only the plain materializing nest admits it: no fold
+    // accumulator, no slab / segment / tile substitution of the outer level
+    // (the row sums would cover one rank's rows while Allgatherv restores the
+    // whole array), no streamed source, no shared-value leaf, a hoisted output
+    // row (the rank-2 epilogue reads the row through that restrict pointer),
+    // and no `collapse` pragma spanning level 0 and 1 (OpenMP forbids
+    // intervening code inside a collapsed prefix). A declined site publishes
+    // nothing, and the consumer keeps the two-pass form.
+    let hotRow =
+        match codeGen.RowEpilogue with
+        | Some ep when codeGen.FoldWrapper.IsNone && not codeGen.MpiSlab && codeGen.ShareDecl.IsNone
+                       && Map.isEmpty streamed && List.length codeGen.Bindings >= 2
+                       && outRowDecl.IsSome && compactFlat.IsNone
+                       && not (pragmaLevel = Some 0 && ompLastLevel > 0) ->
+            Some ep
+        | _ -> None
+    // B2r (round-2 cell epilogues): the row's fold advanced per cell inside
+    // the inner level (CellStep), when the epilogue offers it and this nest's
+    // form admits it: exactly one cell loop per row (rank 2), a plain
+    // rectangular inner level, and that loop NOT threaded (a threaded cell
+    // loop must finish the row before its ordered chain runs). A refusal is
+    // recorded and the epilogue's ordinary Body is rendered instead.
+    let cellStep =
+        match hotRow with
+        | Some ep when ep.CellStep.IsSome ->
+            let inner = List.last codeGen.Bindings
+            if List.length codeGen.Bindings <> 2 then
+                ep.OnCellStepDeclined "the producer nest is not one cell loop per row"; None
+            elif ompLastLevel >= 1 || pragmaLevel = Some 1 then
+                ep.OnCellStepDeclined "the cell loop is threaded (its row must finish before the ordered chain runs)"; None
+            elif not inner.BoundDependencies.IsEmpty || inner.StrictOffset <> 0 || (domainPlanOfLevel inner).IsSome then
+                ep.OnCellStepDeclined "the cell loop is not a plain rectangular sweep"; None
+            else ep.CellStep
+        | _ -> None
+    match hotRow with
+    | Some ep ->
+        lines <- lines @ [ ind depth + $"// hot-row fold: `{ep.RowSumName}` holds the row fold of each row of `{codeGen.OutputName}`, computed right after the row is produced (Blade.Optimize.planHotRowFolds)" ]
+        if cellStep.IsSome then
+            lines <- lines @ [ ind depth + $"// cell epilogue: each row's fold advances on each cell right behind its store (`{ep.ChainName}`, register-consume), same +0 seed, same ascending order, same products" ]
+        for l in ep.Prelude do lines <- lines @ [ind depth + l]
+    | None -> ()
+    let cellBlock =
+        match hotRow, cellStep with
+        | Some ep, Some _ when ep.ChainBlock > 0L -> Some ep.ChainBlock
+        | _ -> None
+    // COMPACT ROW CLASSES (Blade.Optimize.planCompactRowClasses): the orbit
+    // fold's per-row class partials behind each packed row. The compact
+    // flat-write twin of the hot-row admission above: a rank-2 compact pool
+    // written through the hoisted row pointer (`compactFlat`), and none of
+    // the forms that would split or reorder the outer level. A declined site
+    // publishes nothing; the consumer keeps the orbit-class pass.
+    let compactRow =
+        match codeGen.CompactRowEpilogue with
+        | Some ep when hotRow.IsNone && codeGen.FoldWrapper.IsNone && not codeGen.MpiSlab && codeGen.ShareDecl.IsNone
+                       && Map.isEmpty streamed && List.length codeGen.Bindings = 2
+                       && compactFlat.IsSome
+                       && not (pragmaLevel = Some 0 && ompLastLevel > 0) ->
+            Some ep
+        | Some ep ->
+            recordCodegenDecision "compact-row-classes" "" (Blade.Effects.Declined "the producer is not emitted by the plain compact row nest (sliced, streamed, fused-fold or collapsed form)") [ $"orbit fold of `{codeGen.OutputName}`" ]
+            ep.OnDeclined ()
+            None
+        | None -> None
+    match compactRow with
+    | Some ep -> for l in ep.Prelude do lines <- lines @ [ind depth + l]
+    | None -> ()
+    (lines, compactFlat, hotRow, cellStep, cellBlock, compactRow)
+
+/// Why the nest's licensed level, when it is not the outermost, stays serial: its one region is too short (G430).
+let private innerLevelShort (codeGen: LoopNestCodeGen) : string option =
+    match pragmaLevelOf codeGen.Bindings with
+    | Some level when level > 0 && codeGen.FoldWrapper.IsNone ->
+        let extents = codeGen.Bindings |> List.skip level |> List.map (fun b -> match b.Extent with IRLit (IRLitInt n) -> Some n | _ -> None)
+        if extents |> List.forall Option.isSome 
+        then
+            regionShort (extents |> List.choose id |> List.fold (fun acc n -> acc * float n) 1.0) [ codeGen.KernelExpr ]
+            |> Option.map (fun why -> "a team would open on every pass of the loops outside this level: " + why)
+        else None
+    | _ -> None
+
+/// The census marker of a requested-but-suppressed pragma at a nest's outer level (genLoopNestStreamedCore).
+let private nestSuppressedMarker (codeGen: LoopNestCodeGen) (pragmaLevel: int option) (nestKernelWrites: bool) (foldChunk: FoldChunkPlan option)
+        (rowSlotsLive: bool) (ind: int -> string) (depth: int) (isOuter: bool) : string list =
+    if isOuter then
+        let reason =
+            // The BUILD KNOB is reported FIRST when it is what declined:
+            // with serial emission on, every other reason is unreachable
+            // as an explanation (the nest would have been serial anyway),
+            // and naming the knob is what tells a reader that the same
+            // source built without it WOULD be threaded.
+            if not (ompThreadEmissionEnabled ()) then ompThreadsSuppressedReason ()
+            elif codeGen.FoldWrapper.IsSome && codeGen.FoldOmpDecline.IsSome then
+                codeGen.FoldOmpDecline.Value
+            elif codeGen.FoldWrapper.IsSome then
+                "fold accumulates into a shared scalar, which is not race-safe"
+            elif nestKernelWrites then
+                "the kernel may write storage outside itself (G41: a writing producer keeps an ordered loop)"
+            elif codeGen.Bindings |> List.exists (fun b -> (domainPlanOfLevel b).IsSome) then
+                "a closed-form domain nest carries one sequential cell counter and has no thread-level form yet"
+            elif (innerLevelShort codeGen).IsSome then (innerLevelShort codeGen).Value
+            else "the omp(...) depth licenses no level of this nest"
+        // "Emitted" means the nest gets a pragma SOMEWHERE, not
+        // necessarily at this level -- an inner-licensed nest is
+        // parallelized and must not be reported as serial. A Path B
+        // fold nest counts as emitted: the parallel region is the
+        // prologue above, not a `for` pragma on any level.
+        // A MAP licence the fold turned into a chunk plan (bench gap
+        // G27) is reported by the FoldChunk lines below when the plan
+        // is dead, so it is excluded here -- one census line per drop.
+        ompSuppressedMarker (codeGen.OmpRequested && codeGen.FoldChunk.IsNone)
+                            (pragmaLevel.IsSome || foldChunk.IsSome) reason (ind depth)
+        // A Path B fold nest requested omp through `FoldChunk`, not
+        // through `OmpRequested` (which the fold path leaves unset), so
+        // a knob-suppressed chunk plan would otherwise vanish without a
+        // trace. This is the census line for exactly that case.
+        @ (if codeGen.FoldChunk.IsSome && not (ompThreadEmissionEnabled ())
+           then [ ind depth + $"// {(ompSuppressedPhrase (ompThreadsSuppressedReason ()))}" ]
+           // The row-slot form SPENDS the request (a live team), so
+           // a repro build that took it has no drop to report.
+           elif codeGen.FoldChunk.IsSome && not (fpReassocEnabled ()) && not rowSlotsLive
+           then [ ind depth + $"// {(ompSuppressedPhrase (fpReproReason ()))}" ]
+           else [])
+    else []
+
+/// The loop header of one nest level (genLoopNestStreamedCore).
+let private nestLevelHeader (codeGen: LoopNestCodeGen) (foldChunk: FoldChunkPlan option) (compoundArrays: Set<string>) (lastBindingIdx: int)
+        (cellBlock: int64 option) (isOuter: bool) (bidx: int) (binding: LoopIndexBinding) : string =
+    // A closed-form domain level is its own affine nest; it is never
+    // chunked (chunkable excludes it) and never MPI-sliced.
+    match domainPlanOfLevel binding with
+    | Some plan -> genDomainLoopHeader binding plan
+    | None ->
+    if isOuter && codeGen.MpiSlab then
+        sprintf "for (size_t %s = __blade_mpi_lo_%s; %s < __blade_mpi_hi_%s; %s++) {"
+            binding.IndexName codeGen.OutputName
+            binding.IndexName codeGen.OutputName
+            binding.IndexName
+    // Path B: the outermost level iterates this thread's chunk
+    // [__rlo, __rhi) of [0, extent). Same substitution shape as the MPI
+    // slab above; inner levels are untouched, so a triangular inner nest
+    // runs exactly as it would serially for each outer index owned here.
+    elif isOuter && foldChunk.IsSome then
+        $"for (size_t {binding.IndexName} = __rlo; {binding.IndexName} < __rhi; {binding.IndexName}++) {{"
+    // B2r mini-blocks (epi_blk_r > 0): the cell loop walks the block
+    // [__cbk, __cbe) that the strip-mine loop opened just above it.
+    elif bidx = lastBindingIdx && cellBlock.IsSome then
+        $"for (size_t {binding.IndexName} = __cbk; {binding.IndexName} < __cbe; {binding.IndexName}++) {{"
+    else genForLoopHeader compoundArrays binding
+
+/// The element bindings of one nest level (genLoopNestStreamedCore): the peel lines appended, the operand
+/// positions' current names, the kernel parameters' final names and the streamed sites advanced.
+let private genNestLevelPeels (streamed: Map<string, ProviderReadSpec>) (windowReads: Rank1WindowReads option) (bandPeels: Rank2BandPeels option)
+        (restrictSites: Set<int * int>) (ind: int -> string) (depth: int) (levelIdx: int) (binding: LoopIndexBinding)
+        (lines: string list) (currentNames: Map<int, string>) (paramFinalNames: Map<int, string>) (streamSites: Map<int, string list>) =
+    let mutable lines = lines
+    let mutable currentNames = currentNames
+    let mutable paramFinalNames = paramFinalNames
+    let mutable streamSites = streamSites
+    // Generate element bindings for all arrays at this level. Zipping an
+    // array WITH ITSELF puts two operand slots on the same (array, index):
+    // both peel to the byte-identical declaration, so an identical
+    // (name, code) pair is emitted once (the second slot's params resolve
+    // to the first slot's binding via paramFinalNames below); the second
+    // `double A____i0 = A[__i0];` was a g++ redeclaration error.
+    let mutable declaredNames : Map<string, string> = Map.empty
+    for elem in binding.Elements do
+        match Map.tryFind elem.ArrayName streamed with
+        | Some sspec ->
+            // Streamed source: no array to peel -- accumulate the site
+            // coordinate; at the fiber level this emits the provider
+            // read + the rank-1 wrapper the kernel body consumes.
+            let acc = Map.tryFind elem.ArrayPosition streamSites |> Option.defaultValue []
+            let (codeLines, fiberBound, acc') = genElementBindingStreamed binding elem sspec acc
+            streamSites <- Map.add elem.ArrayPosition acc' streamSites
+            for c in codeLines do
+                lines <- lines @ [ind depth + c]
+            (match fiberBound with
+             | Some fname ->
+                 currentNames <- Map.add elem.ArrayPosition fname currentNames
+                 paramFinalNames <- Map.add elem.ParamVarId fname paramFinalNames
+             | None -> ())
+        | None ->
+            let currentName =
+                Map.tryFind elem.ArrayPosition currentNames
+                |> Option.defaultValue elem.ArrayName
+            let rawRow = Set.contains (levelIdx, elem.ArrayPosition) restrictSites
+            let (code, newName) =
+                match windowReads |> Option.bind (fun p -> p.Peels |> List.tryFind (fun (e, _) -> obj.ReferenceEquals(e, elem))) with
+                | Some (_, win) ->
+                    let newName = $"{currentName}__{binding.IndexName}"
+                    ($"{(elemTypeToCpp elem.ArrayElemType)} {newName} = {win}[static_cast<size_t>(static_cast<int64_t>({binding.IndexName}) - static_cast<int64_t>(__w_lo))];", newName)
+                | None ->
+                    match bandPeels |> Option.bind (fun p -> p.OuterPeels |> List.tryFind (fun (e, _) -> obj.ReferenceEquals(e, elem))) with
+                    | Some (_, win) ->
+                        let newName = $"{currentName}__{binding.IndexName}"
+                        let columns = bandPeels.Value.Columns
+                        ($"double* BLADE_RESTRICT {newName} = {win} + static_cast<size_t>(static_cast<int64_t>({binding.IndexName}) - static_cast<int64_t>(__w_lo)) * {columns}UL;", newName)
+                    | None -> genElementBindingPeel rawRow binding elem currentName
+            if Map.tryFind newName declaredNames <> Some code then
+                lines <- lines @ [ind depth + code]
+            declaredNames <- Map.add newName code declaredNames
+            currentNames <- Map.add elem.ArrayPosition newName currentNames
+            // Record mapping for kernel body
+            match elem.Virtual with
+            | VirtualRange _ | VirtualReverse ->
+                paramFinalNames <- Map.add elem.ParamVarId elem.ParamName paramFinalNames
+            | RealArray ->
+                paramFinalNames <- Map.add elem.ParamVarId newName paramFinalNames
+    (lines, currentNames, paramFinalNames, streamSites)
+
+/// Pair each return leaf with its ownership proof, keeping conditions and
+/// let initializers in their original positions. Only a direct FreshPool call
+/// can own a leaf: a named array, view or unproved call always carries false.
+/// The pair is emitter-local, consumed once by nestRowWriteLines; it is never
+/// stored in Blade storage or passed to user code. Its Array wrapper has no
+/// destructor, so an owned row's copy is followed by exactly one free.
+/// None keeps the existing uniform-fresh / uniform-borrowed emission.
+let private mixedRowOwnership (body: IRExpr) : IRExpr option =
+    // WALKER: spine -- preserves lets and if arms and pairs their return leaves with a proof; default false ownership keeps unknown forms borrowed, so nestRowWriteLines never frees an unproved leaf
+    let rec pair (e: IRExpr) : IRExpr * bool * bool =
+        StackGuard.check "row ownership" Blade.Ast.noSpan
+        match e with
+        | IRLet (id, value, rest) ->
+            let tagged, fresh, borrowed = pair rest
+            IRLet (id, value, tagged), fresh, borrowed
+        | IRIf (cond, a, b) ->
+            let ta, fa, ba = pair a
+            let tb, fb, bb = pair b
+            IRIf (cond, ta, tb), fa || fb, ba || bb
+        | leaf ->
+            let fresh =
+                match leaf, inferExprType leaf with
+                | IRApp _, (ArrayElem at as ty) ->
+                    rowValueIsFresh leaf && not (exprMayRetain leaf)
+                    && isFreeableDenseArrayType at && not at.IsVirtual
+                    && classifyOutputStorage ty = AllocDense
+                    && not (hasRealSymmetry (buildSymmVec ty))
+                    && Blade.Optimize.holdsNoStorage at.ElemType
+                | _ -> false
+            IRTuple [ leaf; IRLit (IRLitBool fresh) ], fresh, not fresh
+    let tagged, fresh, borrowed = pair body
+    if fresh && borrowed then Some tagged else None
+
+// ARRAY-VALUED KERNEL RETURN (stage S3, manifestation M-C1). When the
+// kernel returns an array, the output type carries the kernel's
+// T-dimensions after the iterated ones, so `arrayRank > nest depth` and the
+// per-iteration product is a whole ROW, not a cell. `out[i] = <call>` (what
+// the pre-S3 emitter wrote) assigns an `Array<T,m>` wrapper into a slot the
+// C++ side types as a scalar or a row pointer -- the shape that compiled,
+// ran, and printed `[[], []]`.
+//
+// Instead: evaluate the row once, copy its pool into the output pool at the
+// row's offset, and free it when the callee owned it. The destination is
+// computed from `<name>_extents` -- the SAME table the allocation used, now
+// carrying the trailing T-dims -- rather than from a chained `out[i][j]`
+// subscript, so it is one formula for any inner rank and needs nothing from
+// the wrapper's operator[] typing.
+//
+// Gated to DENSE rectangular outputs: the flat row-major offset below is
+// exact only when no axis is packed. A symmetric/compound/sparse output
+// with an array-valued kernel falls through to the old cell assignment,
+// which the C++ compiler then rejects -- loud, and out of scope here.
+//
+// FREEING is conditional on `rowValueIsFresh`, or on the selected leaf's
+// proof from mixedRowOwnership when an if mixes owned and borrowed rows.
+// A kernel that CONSTRUCTS its row (the S2 call form over a materializing
+// body) hands back storage this
+// call allocated, so not freeing it leaks one row per outer cell. A kernel
+// that PASSES ITS INPUT ROW THROUGH (`lambda(r) -> r`) hands back a view of
+// the operand -- freeing that would destroy the input. `NotFresh` (which is
+// also what an unresolvable callee reads as) leaks rather than guesses,
+// matching the surrounding block's rule 3.
+let private nestRowWriteLines (codeGen: LoopNestCodeGen) (nameMap: Map<int, string>)
+        (renderKernel: IRExpr -> ReynoldsResult) (reynoldsResult: Lazy<ReynoldsResult>) : string list option =
+    match codeGen.OutputType with
+    | ArrayElem at when codeGen.FoldWrapper.IsNone
+                        && not (isCompoundArrayType at)
+                        && not (isSparseArrayType at)
+                        && not (hasRealSymmetry codeGen.OutputSymmVec)
+                        && not (List.isEmpty codeGen.Bindings)
+                        && arrayRank at > List.length codeGen.Bindings ->
+        let rank = arrayRank at
+        let outer = List.length codeGen.Bindings
+        let extentsName = $"{codeGen.OutputName}_extents"
+        let elemStr = elemTypeToCpp at.ElemType
+        let innerCells =
+            [ outer .. rank - 1 ] |> List.map (sprintf "%s[%d]" extentsName) |> String.concat " * "
+        // Row-major flattening of the OUTER indices (inner indices are 0):
+        // (((i0) * e1 + i1) * e2 + i2) ...
+        let flatOuter =
+            codeGen.Bindings
+            |> List.mapi (fun i b -> (i, b.IndexName))
+            |> List.fold (fun acc (i, nm) ->
+                    if i = 0 then nm
+                    else $"({acc}) * {extentsName}[{i}] + {nm}") ""
+        // Literal row: store the cells directly, no temporary. Reynolds is
+        // excluded -- symmetrizing a body means SUMMING its permuted
+        // copies, and a per-cell sum of array literals is not what the
+        // stores below write; that shape falls through to the generic arm.
+        //
+        // A BLOCK-bodied literal kernel -- scalar lets ahead of the array
+        // literal (`lambda(w) -> { let x = ...; [x + y, x - y] }`, the
+        // halo/segment shape) -- takes the same direct-store path: the
+        // lets render as statements inside the row-write scope, visible
+        // to the leaf stores. The shape check is PURE (no rendering), so
+        // a declined shape leaves no sentinel side effect behind.
+        let rec literalTailOf e = match e with IRLet (_, _, b) -> literalTailOf b | t -> t
+        let literalLeaves =
+            match literalTailOf codeGen.KernelExpr with
+            | IRArrayLit _ as tail when not codeGen.HasReynolds ->
+                match arrayLitScalarLeaves tail,
+                      staticCellsOfAxes at outer (rank - 1) with
+                // Leaf count MUST equal the destination row's cell count:
+                // the output extents are deduced from the literal's shape,
+                // so a disagreement means the deduction and the body have
+                // drifted apart, and writing anyway would run off the row.
+                | Some leaves, Some cells when leaves.Length = cells -> Some leaves
+                | _ -> None
+            | _ -> None
+        match literalLeaves with
+        | Some leaves ->
+            let subst = emptySubst
+            // Render the let prefix (empty for a bare literal body): each
+            // non-unit value becomes a scoped local named __v<id> --
+            // renderLetExpr's convention, so the leaves' IRVar references
+            // resolve -- and unit values keep their statement form.
+            // WALKER: spine -- renders the let prefix of a literal-row kernel body as scoped locals; default (nm, acc) = "end of the prefix", safe because literalTailOf proved the tail is the array literal whose leaves are stored next
+            let rec renderLetPrefix nm acc e =
+                match e with
+                | IRLet (lid, v, b) ->
+                    let nm' = Map.add lid ((localVarName lid)) nm
+                    let lines =
+                        if isUnitValue v then
+                            match renderUnitStmts subst nm v with
+                            | "" -> []
+                            | s -> [$"    {s}"]
+                        else [$"    auto {(localVarName lid)} = {(exprToCppCore subst nm v)};"]
+                    renderLetPrefix nm' (acc @ lines) b
+                | _ -> (nm, acc)
+            let (leafMap, letLines) = renderLetPrefix nameMap [] codeGen.KernelExpr
+            Some ([
+                    "{"
+                  ] @ letLines @ [
+                    $"    const size_t __rowc = (size_t)({innerCells});"
+                    $"    {elemStr}* __rowd = nested_array_utilities::pool_base({codeGen.OutputName}.data) + (({flatOuter}) * __rowc);"
+                  ] @ (leaves |> List.mapi (fun k leaf ->
+                            $"    __rowd[{k}] = {(exprToCppCore subst leafMap leaf)};"))
+                    @ [ "}" ])
+        | None ->
+        // The ordinary renderer handles the tagged spine too, retaining let
+        // scopes, ordered effects, capture names and window substitutions.
+        // Never attach an ownership bit to a Reynolds sum of several rows.
+        let tagged =
+            if codeGen.HasReynolds || codeGen.IsAntisymmetric then None
+            else mixedRowOwnership codeGen.KernelExpr
+        let freeStmt = $"deallocate<typename promote<{elemStr}, {(rank - outer)}>::type, nullptr>(__rowv.data, __rowv.extents);"
+        let rowLines, freeLines =
+            match tagged with
+            | Some expr ->
+                let pairName = avoidUserSpelled "__row_owned"
+                ([ $"    auto {pairName} = {(renderKernel expr).CppExpr};"
+                   $"    const auto& __rowv = std::get<0>({pairName});" ],
+                 [ $"    if (std::get<1>({pairName})) {{ {freeStmt} }}" ])
+            | None ->
+                ([ $"    auto __rowv = {reynoldsResult.Value.CppExpr};" ],
+                 if rowValueIsFresh codeGen.KernelExpr then [ "    " + freeStmt ] else [])
+        Some ([ "{" ] @ rowLines @ [
+                $"    const {elemStr}* __rows = nested_array_utilities::pool_base(__rowv.data);"
+                $"    const size_t __rowc = (size_t)({innerCells});"
+                $"    {elemStr}* __rowd = nested_array_utilities::pool_base({codeGen.OutputName}.data) + (({flatOuter}) * __rowc);"
+                "    for (size_t __rk = 0; __rk < __rowc; __rk++) __rowd[__rk] = __rows[__rk];"
+              ] @ freeLines @ [ "}" ])
+    | _ -> None
+
+// Generate kernel assignment (with Reynolds permutation sum if applicable).
+// The shape of the assignment depends on output type:
+//   - Array output: indexed slot assignment, `name[i][j]... = kernelBody;`.
+//     Each loop binding contributes one bracketed index. This is the standard
+//     case for `method_for(...) <@> kernel` returning a tensor.
+//   - Scalar output: sum accumulation, `name += kernelBody;`. The loop nest
+//     still iterates over input dimensions, but the kernel result is summed
+//     into a scalar accumulator declared by the caller (genApplyCombinator).
+//     Used when the function's return type is scalar even though the
+//     `<@>` kernel produces a per-iteration value (the Cartesian-sum-reduce
+//     pattern).
+let private genNestKernelWrite (windowReads: Rank1WindowReads option) (codeGen: LoopNestCodeGen) (nameMap: Map<int, string>) (paramFinalNames: Map<int, string>)
+        (outRowDecl: string option) (outRowName: string) (foldChunk: FoldChunkPlan option) (fcSlot: string) (foldAccName: string) (fcHas: string)
+        (cellStep: (string -> string) option) (ind: int -> string) (depth: int) (lines: string list) : string list =
+    let mutable lines = lines
+    let outputIdx =
+        match codeGen.OutputType with
+        | IRTScalar _ -> ""
+        // Tabulated (compound/sparse) output inherits the input's index: write
+        // into the compact buffer (.data[r*stride + t]), not a dense [i][j] slot.
+        | ArrayElem at when isCompoundArrayType at || isSparseArrayType at ->
+            compoundOutputSubscript codeGen.Bindings codeGen.OutputName
+        | _ ->
+            codeGen.Bindings
+            |> List.map (fun b -> $"[{b.IndexName}]")
+            |> String.concat ""
+    let assignOp =
+        match codeGen.OutputType with
+        | IRTScalar _ -> "+="
+        | _ -> "="
+
+    // LAZY, because rendering is not free of side effects: `exprToCpp`'s
+    // refusal path appends to the expression-sentinel cell (which becomes an
+    // `#error` in the translation unit) whether or not the caller keeps the
+    // string. The literal-row arm below discards this value, and an eagerly
+    // rendered array-literal body left a spurious `#error` behind in an
+    // otherwise perfectly good program.
+    let renderKernel kernelExpr =
+        match windowReads with
+        | Some p ->
+            let subst =
+                p.Reads |> List.map (fun (node, w, offset, win) ->
+                    let center = exprToCpp nameMap w
+                    node, $"{win}[static_cast<size_t>((static_cast<int64_t>({center}) + ({offset}LL)) - static_cast<int64_t>(__w_lo))]")
+            { CppExpr = exprToCppWithSubst subst nameMap kernelExpr; TotalPerms = 1; UniqueTerms = 1 }
+        | None -> genKernelExprWithReynolds kernelExpr codeGen.KernelParams codeGen.HasReynolds codeGen.IsAntisymmetric nameMap paramFinalNames
+    let reynoldsResult = lazy (renderKernel codeGen.KernelExpr)
+    if codeGen.HasReynolds && reynoldsResult.Value.UniqueTerms < reynoldsResult.Value.TotalPerms then
+        lines <- lines @ [ind depth + $"// Reynolds: {reynoldsResult.Value.UniqueTerms}/{reynoldsResult.Value.TotalPerms} perms unique (dedup {reynoldsResult.Value.TotalPerms / max 1 reynoldsResult.Value.UniqueTerms}x)"]
+    // When the output row was hoisted, the write goes through the
+    // restrict-qualified row pointer and only the innermost subscript remains.
+    let (writeTarget, writeIdx) =
+        match outRowDecl with
+        | Some _ -> (outRowName, $"[{(List.last codeGen.Bindings).IndexName}]")
+        | None -> (codeGen.OutputName, outputIdx)
+    let rowWriteLines : string list option = nestRowWriteLines codeGen nameMap renderKernel reynoldsResult
+    // Lazy for `reynoldsResult`'s reason: `rowWriteLines`, when it fires, is
+    // the whole write, and rendering this line anyway would re-enter the
+    // kernel expression -- and its sentinel side effect -- for nothing.
+    let assignLine = lazy (
+        match codeGen.FoldWrapper, foldChunk with
+        // Path B: accumulate into the THREAD-PRIVATE scalar, seeding it
+        // from the chunk's first contributed value. The cell value is bound once
+        // (the kernel expression can be a large Reynolds sum) and the branch is
+        // loop-invariant after the first iteration.
+        | Some wname, Some plan ->
+            match plan.ChunkForm with
+            // G35: the row's complete value into its own slot, indexed by the
+            // outer level's loop counter (the nest is one level: the row
+            // kernel's body is the whole fold, rendered as it is serially).
+            | ChunkRowSlots _ ->
+                $"{fcSlot}[{(List.head codeGen.Bindings).IndexName}] = {reynoldsResult.Value.CppExpr};"
+            // ChunkSimd: the reduction statement in the `x = x op expr` shape
+            // the clause requires, into the identity-seeded private copy.
+            | ChunkSimd op -> $"{foldAccName} = {foldAccName} {op} {reynoldsResult.Value.CppExpr};"
+            | ChunkSerial _ ->
+            sprintf "{ %s __rv = %s; if (%s) %s = %s(%s, __rv); else { %s = __rv; %s = true; } }"
+                plan.ElemCpp reynoldsResult.Value.CppExpr
+                fcHas foldAccName wname foldAccName
+                foldAccName fcHas
+        // Fused fold: accumulate the kernel value through the fold-kernel
+        // wrapper into the caller-declared scalar accumulator.
+        | Some wname, None -> $"{codeGen.OutputName} = {wname}({codeGen.OutputName}, {reynoldsResult.Value.CppExpr});"
+        | None, _ ->
+            match cellStep with
+            // B2r register-consume: the cell bound once (its own element
+            // type), stored, then handed to the row's chain.
+            | Some step ->
+                let cellElem = match codeGen.OutputType with ArrayElem at -> elemTypeToCpp at.ElemType | _ -> "double"
+                let stepText = step "__c"
+                $"{{ const {cellElem} __c = {reynoldsResult.Value.CppExpr}; {writeTarget}{writeIdx} {assignOp} __c; {stepText} }}"
+            | None -> $"{writeTarget}{writeIdx} {assignOp} {reynoldsResult.Value.CppExpr};")
+    match rowWriteLines with
+    | Some rw -> for l in rw do lines <- lines @ [ind depth + l]
+    | None -> lines <- lines @ [ind depth + assignLine.Value]
+    lines
+
+/// The close of a hot-row nest (genLoopNestStreamedCore): the inner levels, then the row's fold on the
+/// just-completed slice inside the outermost loop, then the outermost level.
+let private closeNestHotRow (codeGen: LoopNestCodeGen) (cellStep: (string -> string) option) (cellBlock: int64 option) (outRowName: string)
+        (ind: int -> string) (ep: RowEpilogue) (lines: string list) (depth: int) : string list * int =
+    let mutable lines = lines
+    let mutable depth = depth
+    for _ in List.tail codeGen.Bindings do
+        depth <- depth - 1
+        lines <- lines @ [ind depth + "}"]
+    // B2r mini-blocks: close the strip-mine loop around the cell loop.
+    if cellBlock.IsSome then
+        depth <- depth - 1
+        lines <- lines @ [ind depth + "}"]
+    let (elemStr, rank) =
+        match codeGen.OutputType with
+        | ArrayElem at -> (elemTypeToCpp at.ElemType, arrayRank at)
+        | _ -> ("double", 2)
+    let outerIdx = (List.head codeGen.Bindings).IndexName
+    // Rank 2: the slice IS the hoisted output row, read through the
+    // restrict pointer it was written through (any other access path to a
+    // row written through a restrict pointer in the same scope would
+    // violate the qualifier's contract). Rank >= 3: the slice is the
+    // skeleton's leading entry, and the row pointer's scope (the level
+    // r-2 body) has already closed.
+    let viewData = if rank = 2 then outRowName else $"{codeGen.OutputName}.data[{outerIdx}]"
+    lines <- lines @ [ ind depth + "{"
+                       ind depth + $"    Array<{elemStr}, {rank - 1}> {ep.RowViewName} = {{ {viewData}, {codeGen.OutputName}.extents + 1 }};" ]
+    let epBody = if cellStep.IsSome then ep.ChainBody () else ep.Body ()
+    for l in epBody do lines <- lines @ [ind depth + "    " + l]
+    if cellStep.IsSome then
+        let blocks = match cellBlock with Some r -> $"mini-blocks of {r}" | None -> "one fused loop"
+        Blade.Optimize.recordCellEpilogue ep.Subject Blade.Effects.Applied
+            [ $"row chain interleave ({blocks}): each row's prodsum(row, row) chain advances on each cell right behind its store (register-consume) into `{ep.ChainName}`, stored as the row's value"
+              "strict-legal: the same products of the same stored values added in the same ascending order to the same +0; the outer combine is unchanged" ]
+    lines <- lines @ [ ind depth + "}" ]
+    depth <- depth - 1
+    lines <- lines @ [ind depth + "}"]
+    ep.OnEmitted ()
+    (lines, depth)
+
 let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (bandPeels: Rank2BandPeels option)
                                    (streamed: Map<string, ProviderReadSpec>) (codeGen: LoopNestCodeGen)
                                    (outerNames: Map<int, string>) (indent: int) : string list =
@@ -1952,7 +2625,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
                   || not codeGen.MpiSlab
                   || p.Bindings.Length <> codeGen.Bindings.Length
                   || not (List.forall2 (fun a b -> obj.ReferenceEquals(a, b)) p.Bindings codeGen.Bindings) ->
-        invalidOp "rank-one window certificate belongs to a different kernel"
+        Blade.Failure.internalError "C++ generator (streamed window)" "rank-one window certificate belongs to a different kernel"
     | _ -> ()
     let ind n = String.replicate n "    "
     let mutable lines = []
@@ -1977,7 +2650,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     let mutable paramFinalNames : Map<int, string> =
         if codeGen.KernelParams.Length = codeGen.InputArrayNames.Length then
             let peeled =
-                codeGen.Bindings |> List.collect (fun b -> b.Elements |> List.map (fun e -> e.ArrayPosition)) |> Set.ofList
+                codeGen.Bindings |> List.collect (fun b -> b.Elements |> List.map _.ArrayPosition) |> Set.ofList
             List.zip codeGen.KernelParams codeGen.InputArrayNames
             |> List.indexed
             |> List.filter (fun (k, _) -> not (peeled.Contains k))
@@ -1988,7 +2661,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     // Streamed sources: accumulated ABSOLUTE site coordinates per array
     // position (consumed by the fiber read at the S/T boundary).
     let mutable streamSites : Map<int, string list> = Map.empty
-    
+
     // Generate nested loops with element bindings
     // Nest-level OpenMP pragma (collapse for rectangular, dynamic for triangular)
     // is prepended only at the outermost level.
@@ -2021,7 +2694,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     let nestKernelWrites =
         codeGen.OmpRequested && codeGen.FoldWrapper.IsNone && exprMayWrite codeGen.KernelExpr
     let pragmaLevel =
-        if codeGen.FoldWrapper.IsSome || not (ompThreadEmissionEnabled ()) || nestKernelWrites then None
+        if codeGen.FoldWrapper.IsSome || not (ompThreadEmissionEnabled ()) || nestKernelWrites || (innerLevelShort codeGen).IsSome then None
         else pragmaLevelOf codeGen.Bindings
     // "This nest runs inside a parallel team", which gates the thread-coverage
     // instrumentation. A Path B fold nest qualifies without carrying a `for`
@@ -2107,86 +2780,11 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     // open the explicit parallel region. Three scopes open here (block / non-
     // empty guard / parallel region) and are closed by the epilogue after the
     // nest, so `depth` advances by 3 before the first loop header.
-    match foldChunk with
-    // G35 prologue: the same team sizing and the same partition as Path B,
-    // but no private accumulator -- one slot per outer index, written by the
-    // index's owner. Three scopes open (block / non-empty guard / parallel
-    // region), closed by the epilogue, exactly like Path B's. BLOCK comments:
-    // nothing here may swallow a following statement if the lines are joined.
-    | Some plan when rowSlotsLive ->
-        let (rows, cells) = rowSlots.Value
-        recordOmpConstruct codeGen.OutputName "omp parallel num_threads(T) + serial ascending outer chain"
-            $"threaded complete rows (repro): {rows} outer indices partitioned per thread (Path B partition), each index's whole fold on one thread into its slot; the outer chain serial afterwards ({cells} inner fold steps)"
-        let outerBound = genLoopBoundExpr compoundArrays (List.head codeGen.Bindings)
-        (ompApiUsedCell ()).Value <- true
-        (foldLanesUsedCell ()).Value <- true
-        lines <- lines @ [
-            ind depth + "/* reduce over computation: threaded complete rows (repro) -- each row's fold on one thread into its slot, the outer chain serial after the region */" ]
-            @ pathBTeamOpen depth fcRn fcT outerBound
-                [ $"{plan.ElemCpp}* {fcSlot} = new {plan.ElemCpp}[{fcRn}];" ] []
-        depth <- depth + 3
-    | Some plan ->
-        // M14 (gap G25): the form inside each chunk, decided by the producer.
-        let chunkPhrase =
-            match plan.ChunkForm with
-            | ChunkSimd op -> $"omp simd reduction({op}) within each chunk"
-            | ChunkSerial why -> $"serial within each chunk: {why}"
-            | ChunkRowSlots _ -> "threaded complete rows"
-        recordOmpConstruct codeGen.OutputName "omp parallel num_threads(T) + fixed-order combine"
-            $"comm-licensed parallel fold: outer level chunked per thread (Path B), {chunkPhrase}"
-        let outerBound = genLoopBoundExpr compoundArrays (List.head codeGen.Bindings)
-        (ompApiUsedCell ()).Value <- true
-        // The partition is blade_fold::chunk_lo (blade_fold_lanes.hpp): the ONE
-        // function every Path B site spells, so this nest's chunks coincide
-        // with the materialized fold's and the threaded vector arm's.
-        (foldLanesUsedCell ()).Value <- true
-        // ChunkSimd: the chunk's rank-1 real-array operands are read through
-        // restrict pool aliases (the vectorizer cannot otherwise prove the
-        // sweep dependence-free behind the Array struct's subscript -- the
-        // same aliases the serial licensed form uses), and the accumulator is
-        // seeded with the operator's identity so the reduction clause has a
-        // private copy to start from. Read-only sharing is permitted under
-        // restrict, `zip(x, x)` included.
-        let simdAliases =
-            match plan.ChunkForm with
-            | ChunkSimd _ ->
-                (List.head codeGen.Bindings).Elements
-                |> List.filter (fun e ->
-                    e.Virtual.IsRealArray && e.ArrayRank = 1
-                    && (match e.SlotTag with Some t -> not (t.StartsWith "__halowin") | None -> true)
-                    && not (Map.containsKey e.ArrayName streamed))
-                |> List.map (fun e -> e.ArrayName)
-                |> List.distinct
-                |> List.mapi (fun i nm -> (nm, $"__rsrc{i}_{plan.Tag}"))
-            | ChunkSerial _ | ChunkRowSlots _ -> []
-        for (nm, alias) in simdAliases do
-            for e in (List.head codeGen.Bindings).Elements do
-                if e.ArrayName = nm && e.Virtual.IsRealArray && e.ArrayRank = 1
-                   && (match e.SlotTag with Some t -> not (t.StartsWith "__halowin") | None -> true) then
-                    currentNames <- Map.add e.ArrayPosition alias currentNames
-        let accSeed =
-            match plan.ChunkForm with
-            | ChunkSimd "*" -> "1"
-            | ChunkSimd _ -> "0"
-            | ChunkSerial _ | ChunkRowSlots _ -> $"{plan.ElemCpp}()"
-        lines <- lines @ [
-            ind depth + "// reduce over computation: comm-licensed parallel fold, outer level chunked" ]
-            @ pathBTeamOpen depth fcRn fcT outerBound
-                ([ $"{plan.ElemCpp}* {fcPart} = new {plan.ElemCpp}[{fcT}];"
-                   // Zero-initialized: it marks which slots a thread actually wrote, so
-                   // the combine is correct for ANY team size the runtime hands back
-                   // (num_threads is a request -- see the flat path's note) and skips a
-                   // chunk whose inner nest contributed nothing.
-                   $"bool* {fcHad} = new bool[{fcT}]();" ]
-                 @ (simdAliases |> List.map (fun (nm, alias) ->
-                        $"const {plan.ElemCpp}* BLADE_RESTRICT {alias} = {nm}.data;")))
-                // ChunkSerial: value-initialized, never READ before __rhas turns
-                // true (the initializer only keeps -Wmaybe-uninitialized quiet).
-                // ChunkSimd: the operator's identity, the reduction's seed.
-                [ $"{plan.ElemCpp} {fcAcc} = {accSeed};"
-                  $"bool {fcHas} = false;" ]
-        depth <- depth + 3
-    | None -> ()
+    let (lines1, depth1, currentNames1) =
+        openNestFoldTeam codeGen streamed foldChunk rowSlotsLive rowSlots compoundArrays fcRn fcT fcSlot fcPart fcHad fcAcc fcHas ind lines depth currentNames
+    lines <- lines1
+    depth <- depth1
+    currentNames <- currentNames1
     // Which rank-1 input peels may drop the Array<T,1> wrapper for a
     // raw `BLADE_RESTRICT` row pointer (see restrictPeelSites for the proof
     // obligation). Streamed positions are handled by genElementBindingStreamed
@@ -2272,91 +2870,10 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
             let txt = genNestPragma (List.skip pl codeGen.Bindings) ""
             // The macro spelling (blade_portability.hpp): BLADE_OMP_PARALLEL_FOR_COLLAPSE(d).
             let m = System.Text.RegularExpressions.Regex.Match(txt, @"_COLLAPSE\((\d+)\)")
-            if m.Success then pl + int m.Groups.[1].Value - 1 else pl
-    // CANONICAL COMPACT FILL: write the flat pool through the closed-form
-    // offsets instead of walking the Iliffe skeleton (see compactFlatWritePlan
-    // for the math and the gate; plan-simplex-blocked-compute.md section 0b
-    // finding 2 for the measurement). Declined outright when the nest carries a
-    // MULTI-LEVEL `collapse` -- the per-level hoists are statements BETWEEN loop
-    // headers, which g++ rejects inside a collapsed prefix ("loop not permitted
-    // in intervening code in OpenMP loop body"). No compact nest can reach that
-    // case today (level 1 of a simplex is triangular, so genNestPragma's
-    // collapse prefix stops at 1 and the nest gets `schedule(dynamic)` on level
-    // 0 alone), which is exactly why the guard is cheap to keep honest.
-    let compactFlat =
-        if outRowDecl.IsNone || ompLastLevel > (defaultArg pragmaLevel 0) then None
-        else compactFlatWritePlan codeGen outRowName
-    match compactFlat with
-    | Some plan -> lines <- lines @ [ind depth + plan.PoolDecl]
-    | None -> ()
-    // HOT-ROW FOLD SCHEDULING (Blade.Optimize.planHotRowFolds): the consumer's
-    // per-row fold runs behind each produced row, inside this nest's
-    // outermost loop. Only the plain materializing nest admits it: no fold
-    // accumulator, no slab / segment / tile substitution of the outer level
-    // (the row sums would cover one rank's rows while Allgatherv restores the
-    // whole array), no streamed source, no shared-value leaf, a hoisted output
-    // row (the rank-2 epilogue reads the row through that restrict pointer),
-    // and no `collapse` pragma spanning level 0 and 1 (OpenMP forbids
-    // intervening code inside a collapsed prefix). A declined site publishes
-    // nothing, and the consumer keeps the two-pass form.
-    let hotRow =
-        match codeGen.RowEpilogue with
-        | Some ep when codeGen.FoldWrapper.IsNone && not codeGen.MpiSlab && codeGen.ShareDecl.IsNone
-                       && Map.isEmpty streamed && List.length codeGen.Bindings >= 2
-                       && outRowDecl.IsSome && compactFlat.IsNone
-                       && not (pragmaLevel = Some 0 && ompLastLevel > 0) ->
-            Some ep
-        | _ -> None
-    // B2r (round-2 cell epilogues): the row's fold advanced per cell inside
-    // the inner level (CellStep), when the epilogue offers it and this nest's
-    // form admits it: exactly one cell loop per row (rank 2), a plain
-    // rectangular inner level, and that loop NOT threaded (a threaded cell
-    // loop must finish the row before its ordered chain runs). A refusal is
-    // recorded and the epilogue's ordinary Body is rendered instead.
-    let cellStep =
-        match hotRow with
-        | Some ep when ep.CellStep.IsSome ->
-            let inner = List.last codeGen.Bindings
-            if List.length codeGen.Bindings <> 2 then
-                ep.OnCellStepDeclined "the producer nest is not one cell loop per row"; None
-            elif ompLastLevel >= 1 || pragmaLevel = Some 1 then
-                ep.OnCellStepDeclined "the cell loop is threaded (its row must finish before the ordered chain runs)"; None
-            elif not inner.BoundDependencies.IsEmpty || inner.StrictOffset <> 0 || (domainPlanOfLevel inner).IsSome then
-                ep.OnCellStepDeclined "the cell loop is not a plain rectangular sweep"; None
-            else ep.CellStep
-        | _ -> None
-    match hotRow with
-    | Some ep ->
-        lines <- lines @ [ ind depth + $"// hot-row fold: `{ep.RowSumName}` holds the row fold of each row of `{codeGen.OutputName}`, computed right after the row is produced (Blade.Optimize.planHotRowFolds)" ]
-        if cellStep.IsSome then
-            lines <- lines @ [ ind depth + $"// cell epilogue: each row's fold advances on each cell right behind its store (`{ep.ChainName}`, register-consume), same +0 seed, same ascending order, same products" ]
-        for l in ep.Prelude do lines <- lines @ [ind depth + l]
-    | None -> ()
-    let cellBlock =
-        match hotRow, cellStep with
-        | Some ep, Some _ when ep.ChainBlock > 0L -> Some ep.ChainBlock
-        | _ -> None
-    // COMPACT ROW CLASSES (Blade.Optimize.planCompactRowClasses): the orbit
-    // fold's per-row class partials behind each packed row. The compact
-    // flat-write twin of the hot-row admission above: a rank-2 compact pool
-    // written through the hoisted row pointer (`compactFlat`), and none of
-    // the forms that would split or reorder the outer level. A declined site
-    // publishes nothing; the consumer keeps the orbit-class pass.
-    let compactRow =
-        match codeGen.CompactRowEpilogue with
-        | Some ep when hotRow.IsNone && codeGen.FoldWrapper.IsNone && not codeGen.MpiSlab && codeGen.ShareDecl.IsNone
-                       && Map.isEmpty streamed && List.length codeGen.Bindings = 2
-                       && compactFlat.IsSome
-                       && not (pragmaLevel = Some 0 && ompLastLevel > 0) ->
-            Some ep
-        | Some ep ->
-            recordCodegenDecision "compact-row-classes" "" (Blade.Effects.Declined "the producer is not emitted by the plain compact row nest (sliced, streamed, fused-fold or collapsed form)") [ $"orbit fold of `{codeGen.OutputName}`" ]
-            ep.OnDeclined ()
-            None
-        | None -> None
-    match compactRow with
-    | Some ep -> for l in ep.Prelude do lines <- lines @ [ind depth + l]
-    | None -> ()
+            if m.Success then pl + int (m.Groups[1].Value) - 1 else pl
+    let (lines2, compactFlat, hotRow, cellStep, cellBlock, compactRow) =
+        planNestRowEpilogues codeGen streamed outRowDecl outRowName ompLastLevel pragmaLevel ind depth lines
+    lines <- lines2
     for binding in codeGen.Bindings do
         let levelIdx = bidx
         // Generate the loop header (pragma only on the outermost loop).
@@ -2374,73 +2891,13 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
         recordOmpConstruct codeGen.OutputName pragmaPrefix $"loop nest level {bidx} ({binding.IndexName})"
         // Mark a requested-but-suppressed pragma at the outer level so the
         // dropped clause is visible rather than silent (see ompSuppressedMarker).
-        let suppressedMarker =
-            if isOuter then
-                let reason =
-                    // The BUILD KNOB is reported FIRST when it is what declined:
-                    // with serial emission on, every other reason is unreachable
-                    // as an explanation (the nest would have been serial anyway),
-                    // and naming the knob is what tells a reader that the same
-                    // source built without it WOULD be threaded.
-                    if not (ompThreadEmissionEnabled ()) then ompThreadsSuppressedReason ()
-                    elif codeGen.FoldWrapper.IsSome && codeGen.FoldOmpDecline.IsSome then
-                        codeGen.FoldOmpDecline.Value
-                    elif codeGen.FoldWrapper.IsSome then
-                        "fold accumulates into a shared scalar, which is not race-safe"
-                    elif nestKernelWrites then
-                        "the kernel may write storage outside itself (G41: a writing producer keeps an ordered loop)"
-                    elif codeGen.Bindings |> List.exists (fun b -> (domainPlanOfLevel b).IsSome) then
-                        "a closed-form domain nest carries one sequential cell counter and has no thread-level form yet"
-                    else "the omp(...) depth licenses no level of this nest"
-                // "Emitted" means the nest gets a pragma SOMEWHERE, not
-                // necessarily at this level -- an inner-licensed nest is
-                // parallelized and must not be reported as serial. A Path B
-                // fold nest counts as emitted: the parallel region is the
-                // prologue above, not a `for` pragma on any level.
-                // A MAP licence the fold turned into a chunk plan (bench gap
-                // G27) is reported by the FoldChunk lines below when the plan
-                // is dead, so it is excluded here -- one census line per drop.
-                ompSuppressedMarker (codeGen.OmpRequested && codeGen.FoldChunk.IsNone)
-                                    (pragmaLevel.IsSome || foldChunk.IsSome) reason (ind depth)
-                // A Path B fold nest requested omp through `FoldChunk`, not
-                // through `OmpRequested` (which the fold path leaves unset), so
-                // a knob-suppressed chunk plan would otherwise vanish without a
-                // trace. This is the census line for exactly that case.
-                @ (if codeGen.FoldChunk.IsSome && not (ompThreadEmissionEnabled ())
-                   then [ ind depth + $"// {(ompSuppressedPhrase (ompThreadsSuppressedReason ()))}" ]
-                   // The row-slot form SPENDS the request (a live team), so
-                   // a repro build that took it has no drop to report.
-                   elif codeGen.FoldChunk.IsSome && not (fpReassocEnabled ()) && not rowSlotsLive
-                   then [ ind depth + $"// {(ompSuppressedPhrase (fpReproReason ()))}" ]
-                   else [])
-            else []
+        let suppressedMarker = nestSuppressedMarker codeGen pragmaLevel nestKernelWrites foldChunk rowSlotsLive ind depth isOuter
         atOuterLevel <- false
         // MPI slab mode: the outermost level iterates this rank's slab
         // [__blade_mpi_lo_<out>, __blade_mpi_hi_<out>) -- bounds declared by
         // the slab prologue genApplyCombinator emitted before the nest.
         // Inner levels are untouched.
-        let header =
-            // A closed-form domain level is its own affine nest; it is never
-            // chunked (chunkable excludes it) and never MPI-sliced.
-            match domainPlanOfLevel binding with
-            | Some plan -> genDomainLoopHeader binding plan
-            | None ->
-            if isOuter && codeGen.MpiSlab then
-                sprintf "for (size_t %s = __blade_mpi_lo_%s; %s < __blade_mpi_hi_%s; %s++) {"
-                    binding.IndexName codeGen.OutputName
-                    binding.IndexName codeGen.OutputName
-                    binding.IndexName
-            // Path B: the outermost level iterates this thread's chunk
-            // [__rlo, __rhi) of [0, extent). Same substitution shape as the MPI
-            // slab above; inner levels are untouched, so a triangular inner nest
-            // runs exactly as it would serially for each outer index owned here.
-            elif isOuter && foldChunk.IsSome then
-                $"for (size_t {binding.IndexName} = __rlo; {binding.IndexName} < __rhi; {binding.IndexName}++) {{"
-            // B2r mini-blocks (epi_blk_r > 0): the cell loop walks the block
-            // [__cbk, __cbe) that the strip-mine loop opened just above it.
-            elif bidx = lastBindingIdx && cellBlock.IsSome then
-                $"for (size_t {binding.IndexName} = __cbk; {binding.IndexName} < __cbe; {binding.IndexName}++) {{"
-            else genForLoopHeader compoundArrays binding
+        let header = nestLevelHeader codeGen foldChunk compoundArrays lastBindingIdx cellBlock isOuter bidx binding
         // Output row hoist: just outside the innermost header, re-taken per
         // outer iteration. The
         // flat-pool plan replaces the skeleton walk with `pool + <closed-form
@@ -2531,61 +2988,17 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
                 ind depth + $"{{ int __tn = blade_omp_get_thread_num(); {covSeen}[__tn] = true; {covTeam}[__tn] = blade_omp_get_num_threads(); }}"
             ]
         bidx <- bidx + 1
-        
-        // Generate element bindings for all arrays at this level. Zipping an
-        // array WITH ITSELF puts two operand slots on the same (array, index):
-        // both peel to the byte-identical declaration, so an identical
-        // (name, code) pair is emitted once (the second slot's params resolve
-        // to the first slot's binding via paramFinalNames below); the second
-        // `double A____i0 = A[__i0];` was a g++ redeclaration error.
-        let mutable declaredNames : Map<string, string> = Map.empty
-        for elem in binding.Elements do
-            match Map.tryFind elem.ArrayName streamed with
-            | Some sspec ->
-                // Streamed source: no array to peel -- accumulate the site
-                // coordinate; at the fiber level this emits the provider
-                // read + the rank-1 wrapper the kernel body consumes.
-                let acc = Map.tryFind elem.ArrayPosition streamSites |> Option.defaultValue []
-                let (codeLines, fiberBound, acc') = genElementBindingStreamed binding elem sspec acc
-                streamSites <- Map.add elem.ArrayPosition acc' streamSites
-                for c in codeLines do
-                    lines <- lines @ [ind depth + c]
-                (match fiberBound with
-                 | Some fname ->
-                     currentNames <- Map.add elem.ArrayPosition fname currentNames
-                     paramFinalNames <- Map.add elem.ParamVarId fname paramFinalNames
-                 | None -> ())
-            | None ->
-                let currentName =
-                    Map.tryFind elem.ArrayPosition currentNames
-                    |> Option.defaultValue elem.ArrayName
-                let rawRow = Set.contains (levelIdx, elem.ArrayPosition) restrictSites
-                let (code, newName) =
-                    match windowReads |> Option.bind (fun p -> p.Peels |> List.tryFind (fun (e, _) -> obj.ReferenceEquals(e, elem))) with
-                    | Some (_, win) ->
-                        let newName = $"{currentName}__{binding.IndexName}"
-                        ($"{(elemTypeToCpp elem.ArrayElemType)} {newName} = {win}[static_cast<size_t>(static_cast<int64_t>({binding.IndexName}) - static_cast<int64_t>(__w_lo))];", newName)
-                    | None ->
-                        match bandPeels |> Option.bind (fun p -> p.OuterPeels |> List.tryFind (fun (e, _) -> obj.ReferenceEquals(e, elem))) with
-                        | Some (_, win) ->
-                            let newName = $"{currentName}__{binding.IndexName}"
-                            let columns = bandPeels.Value.Columns
-                            ($"double* BLADE_RESTRICT {newName} = {win} + static_cast<size_t>(static_cast<int64_t>({binding.IndexName}) - static_cast<int64_t>(__w_lo)) * {columns}UL;", newName)
-                        | None -> genElementBindingPeel rawRow binding elem currentName
-                if Map.tryFind newName declaredNames <> Some code then
-                    lines <- lines @ [ind depth + code]
-                declaredNames <- Map.add newName code declaredNames
-                currentNames <- Map.add elem.ArrayPosition newName currentNames
-                // Record mapping for kernel body
-                match elem.Virtual with
-                | VirtualRange _ | VirtualReverse ->
-                    paramFinalNames <- Map.add elem.ParamVarId elem.ParamName paramFinalNames
-                | RealArray ->
-                    paramFinalNames <- Map.add elem.ParamVarId newName paramFinalNames
-    
+
+        let (lines3, currentNames3, paramFinalNames3, streamSites3) =
+            genNestLevelPeels streamed windowReads bandPeels restrictSites ind depth levelIdx binding lines currentNames paramFinalNames streamSites
+        lines <- lines3
+        currentNames <- currentNames3
+        paramFinalNames <- paramFinalNames3
+        streamSites <- streamSites3
+
     match bandPeels with
     | Some p when paramFinalNames <> p.FinalParams ->
-        invalidOp "rank-two band certificate did not consume every final scalar peel"
+        Blade.Failure.internalError "C++ generator (streamed band)" "rank-two band certificate did not consume every final scalar peel"
     | _ -> ()
     // Build name map for kernel body from final peeled names
     // Start from outer scope, then overlay kernel params (kernel params take priority)
@@ -2598,252 +3011,17 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     // same precedence rule as `captureForwardName`.
     let nameMap =
         withCaptureNames EnclosingNamesWin codeGen.Captures nameMap
-    
-    // Generate kernel assignment (with Reynolds permutation sum if applicable).
-    // The shape of the assignment depends on output type:
-    //   - Array output: indexed slot assignment, `name[i][j]... = kernelBody;`.
-    //     Each loop binding contributes one bracketed index. This is the standard
-    //     case for `method_for(...) <@> kernel` returning a tensor.
-    //   - Scalar output: sum accumulation, `name += kernelBody;`. The loop nest
-    //     still iterates over input dimensions, but the kernel result is summed
-    //     into a scalar accumulator declared by the caller (genApplyCombinator).
-    //     Used when the function's return type is scalar even though the
-    //     `<@>` kernel produces a per-iteration value (the Cartesian-sum-reduce
-    //     pattern).
-    let outputIdx =
-        match codeGen.OutputType with
-        | IRTScalar _ -> ""
-        // Tabulated (compound/sparse) output inherits the input's index: write
-        // into the compact buffer (.data[r*stride + t]), not a dense [i][j] slot.
-        | ArrayElem at when isCompoundArrayType at || isSparseArrayType at ->
-            compoundOutputSubscript codeGen.Bindings codeGen.OutputName
-        | _ ->
-            codeGen.Bindings
-            |> List.map (fun b -> $"[{b.IndexName}]")
-            |> String.concat ""
-    let assignOp =
-        match codeGen.OutputType with
-        | IRTScalar _ -> "+="
-        | _ -> "="
 
-    // LAZY, because rendering is not free of side effects: `exprToCpp`'s
-    // refusal path appends to the expression-sentinel cell (which becomes an
-    // `#error` in the translation unit) whether or not the caller keeps the
-    // string. The literal-row arm below discards this value, and an eagerly
-    // rendered array-literal body left a spurious `#error` behind in an
-    // otherwise perfectly good program.
-    let reynoldsResult =
-        lazy (
-            match windowReads with
-            | Some p ->
-                let subst =
-                    p.Reads |> List.map (fun (node, w, offset, win) ->
-                        let center = exprToCpp nameMap w
-                        node, $"{win}[static_cast<size_t>((static_cast<int64_t>({center}) + ({offset}LL)) - static_cast<int64_t>(__w_lo))]")
-                { CppExpr = exprToCppWithSubst subst nameMap codeGen.KernelExpr; TotalPerms = 1; UniqueTerms = 1 }
-            | None -> genKernelExprWithReynolds codeGen.KernelExpr codeGen.KernelParams codeGen.HasReynolds codeGen.IsAntisymmetric nameMap paramFinalNames)
-    if codeGen.HasReynolds && reynoldsResult.Value.UniqueTerms < reynoldsResult.Value.TotalPerms then
-        lines <- lines @ [ind depth + $"// Reynolds: {reynoldsResult.Value.UniqueTerms}/{reynoldsResult.Value.TotalPerms} perms unique (dedup {reynoldsResult.Value.TotalPerms / max 1 reynoldsResult.Value.UniqueTerms}x)"]
-    // When the output row was hoisted, the write goes through the
-    // restrict-qualified row pointer and only the innermost subscript remains.
-    let (writeTarget, writeIdx) =
-        match outRowDecl with
-        | Some _ -> (outRowName, $"[{(List.last codeGen.Bindings).IndexName}]")
-        | None -> (codeGen.OutputName, outputIdx)
-    // ARRAY-VALUED KERNEL RETURN (stage S3, manifestation M-C1). When the
-    // kernel returns an array, the output type carries the kernel's
-    // T-dimensions after the iterated ones, so `arrayRank > nest depth` and the
-    // per-iteration product is a whole ROW, not a cell. `out[i] = <call>` (what
-    // the pre-S3 emitter wrote) assigns an `Array<T,m>` wrapper into a slot the
-    // C++ side types as a scalar or a row pointer -- the shape that compiled,
-    // ran, and printed `[[], []]`.
-    //
-    // Instead: evaluate the row once, copy its pool into the output pool at the
-    // row's offset, and free it when the callee owned it. The destination is
-    // computed from `<name>_extents` -- the SAME table the allocation used, now
-    // carrying the trailing T-dims -- rather than from a chained `out[i][j]`
-    // subscript, so it is one formula for any inner rank and needs nothing from
-    // the wrapper's operator[] typing.
-    //
-    // Gated to DENSE rectangular outputs: the flat row-major offset below is
-    // exact only when no axis is packed. A symmetric/compound/sparse output
-    // with an array-valued kernel falls through to the old cell assignment,
-    // which the C++ compiler then rejects -- loud, and out of scope here.
-    //
-    // FREEING is conditional on `freshReturnOf`. A kernel that CONSTRUCTS its
-    // row (the S2 call form over a materializing body) hands back storage this
-    // call allocated, so not freeing it leaks one row per outer cell. A kernel
-    // that PASSES ITS INPUT ROW THROUGH (`lambda(r) -> r`) hands back a view of
-    // the operand -- freeing that would destroy the input. `NotFresh` (which is
-    // also what an unresolvable callee reads as) leaks rather than guesses,
-    // matching the surrounding block's rule 3.
-    let rowWriteLines : string list option =
-        match codeGen.OutputType with
-        | ArrayElem at when codeGen.FoldWrapper.IsNone
-                            && not (isCompoundArrayType at)
-                            && not (isSparseArrayType at)
-                            && not (hasRealSymmetry codeGen.OutputSymmVec)
-                            && not (List.isEmpty codeGen.Bindings)
-                            && arrayRank at > List.length codeGen.Bindings ->
-            let rank = arrayRank at
-            let outer = List.length codeGen.Bindings
-            let extentsName = $"{codeGen.OutputName}_extents"
-            let elemStr = elemTypeToCpp at.ElemType
-            let innerCells =
-                [ outer .. rank - 1 ] |> List.map (sprintf "%s[%d]" extentsName) |> String.concat " * "
-            // Row-major flattening of the OUTER indices (inner indices are 0):
-            // (((i0) * e1 + i1) * e2 + i2) ...
-            let flatOuter =
-                codeGen.Bindings
-                |> List.mapi (fun i b -> (i, b.IndexName))
-                |> List.fold (fun acc (i, nm) ->
-                        if i = 0 then nm
-                        else $"({acc}) * {extentsName}[{i}] + {nm}") ""
-            let freeLine =
-                let callee = match codeGen.KernelExpr with IRApp (f, _, _) -> Some f | _ -> None
-                match callee with
-                | Some f when freshReturnOf f = FreshPool ->
-                    [ $"    deallocate<typename promote<{elemStr}, {(rank - outer)}>::type, nullptr>(__rowv.data, __rowv.extents);" ]
-                | _ -> []
-            // Literal row: store the cells directly, no temporary. Reynolds is
-            // excluded -- symmetrizing a body means SUMMING its permuted
-            // copies, and a per-cell sum of array literals is not what the
-            // stores below write; that shape falls through to the generic arm.
-            //
-            // A BLOCK-bodied literal kernel -- scalar lets ahead of the array
-            // literal (`lambda(w) -> { let x = ...; [x + y, x - y] }`, the
-            // halo/segment shape) -- takes the same direct-store path: the
-            // lets render as statements inside the row-write scope, visible
-            // to the leaf stores. The shape check is PURE (no rendering), so
-            // a declined shape leaves no sentinel side effect behind.
-            let rec literalTailOf e = match e with IRLet (_, _, b) -> literalTailOf b | t -> t
-            let literalLeaves =
-                match literalTailOf codeGen.KernelExpr with
-                | IRArrayLit _ as tail when not codeGen.HasReynolds ->
-                    match arrayLitScalarLeaves tail,
-                          staticCellsOfAxes at outer (rank - 1) with
-                    // Leaf count MUST equal the destination row's cell count:
-                    // the output extents are deduced from the literal's shape,
-                    // so a disagreement means the deduction and the body have
-                    // drifted apart, and writing anyway would run off the row.
-                    | Some leaves, Some cells when leaves.Length = cells -> Some leaves
-                    | _ -> None
-                | _ -> None
-            match literalLeaves with
-            | Some leaves ->
-                let subst = emptySubst
-                // Render the let prefix (empty for a bare literal body): each
-                // non-unit value becomes a scoped local named __v<id> --
-                // renderLetExpr's convention, so the leaves' IRVar references
-                // resolve -- and unit values keep their statement form.
-                let rec renderLetPrefix nm acc e =
-                    match e with
-                    | IRLet (lid, v, b) ->
-                        let nm' = Map.add lid ((localVarName lid)) nm
-                        let lines =
-                            if isUnitExpr v then
-                                match renderUnitStmts subst nm v with
-                                | "" -> []
-                                | s -> [$"    {s}"]
-                            else [$"    auto {(localVarName lid)} = {(exprToCppCore subst nm v)};"]
-                        renderLetPrefix nm' (acc @ lines) b
-                    | _ -> (nm, acc)
-                let (leafMap, letLines) = renderLetPrefix nameMap [] codeGen.KernelExpr
-                Some ([
-                        "{"
-                      ] @ letLines @ [
-                        $"    const size_t __rowc = (size_t)({innerCells});"
-                        $"    {elemStr}* __rowd = nested_array_utilities::pool_base({codeGen.OutputName}.data) + (({flatOuter}) * __rowc);"
-                      ] @ (leaves |> List.mapi (fun k leaf ->
-                                $"    __rowd[{k}] = {(exprToCppCore subst leafMap leaf)};"))
-                        @ [ "}" ])
-            | None ->
-            Some ([
-                    "{"
-                    $"    auto __rowv = {reynoldsResult.Value.CppExpr};"
-                    $"    const {elemStr}* __rows = nested_array_utilities::pool_base(__rowv.data);"
-                    $"    const size_t __rowc = (size_t)({innerCells});"
-                    $"    {elemStr}* __rowd = nested_array_utilities::pool_base({codeGen.OutputName}.data) + (({flatOuter}) * __rowc);"
-                    "    for (size_t __rk = 0; __rk < __rowc; __rk++) __rowd[__rk] = __rows[__rk];"
-                  ] @ freeLine @ [ "}" ])
-        | _ -> None
-    // Lazy for `reynoldsResult`'s reason: `rowWriteLines`, when it fires, is
-    // the whole write, and rendering this line anyway would re-enter the
-    // kernel expression -- and its sentinel side effect -- for nothing.
-    let assignLine = lazy (
-        match codeGen.FoldWrapper, foldChunk with
-        // Path B: accumulate into the THREAD-PRIVATE scalar, seeding it
-        // from the chunk's first contributed value. The cell value is bound once
-        // (the kernel expression can be a large Reynolds sum) and the branch is
-        // loop-invariant after the first iteration.
-        | Some wname, Some plan ->
-            match plan.ChunkForm with
-            // G35: the row's complete value into its own slot, indexed by the
-            // outer level's loop counter (the nest is one level: the row
-            // kernel's body is the whole fold, rendered as it is serially).
-            | ChunkRowSlots _ ->
-                $"{fcSlot}[{(List.head codeGen.Bindings).IndexName}] = {reynoldsResult.Value.CppExpr};"
-            // ChunkSimd: the reduction statement in the `x = x op expr` shape
-            // the clause requires, into the identity-seeded private copy.
-            | ChunkSimd op -> $"{foldAccName} = {foldAccName} {op} {reynoldsResult.Value.CppExpr};"
-            | ChunkSerial _ ->
-            sprintf "{ %s __rv = %s; if (%s) %s = %s(%s, __rv); else { %s = __rv; %s = true; } }"
-                plan.ElemCpp reynoldsResult.Value.CppExpr
-                fcHas foldAccName wname foldAccName
-                foldAccName fcHas
-        // Fused fold: accumulate the kernel value through the fold-kernel
-        // wrapper into the caller-declared scalar accumulator.
-        | Some wname, None -> $"{codeGen.OutputName} = {wname}({codeGen.OutputName}, {reynoldsResult.Value.CppExpr});"
-        | None, _ ->
-            match cellStep with
-            // B2r register-consume: the cell bound once (its own element
-            // type), stored, then handed to the row's chain.
-            | Some step ->
-                let cellElem = match codeGen.OutputType with ArrayElem at -> elemTypeToCpp at.ElemType | _ -> "double"
-                let stepText = step "__c"
-                $"{{ const {cellElem} __c = {reynoldsResult.Value.CppExpr}; {writeTarget}{writeIdx} {assignOp} __c; {stepText} }}"
-            | None -> $"{writeTarget}{writeIdx} {assignOp} {reynoldsResult.Value.CppExpr};")
-    match rowWriteLines with
-    | Some rw -> for l in rw do lines <- lines @ [ind depth + l]
-    | None -> lines <- lines @ [ind depth + assignLine.Value]
+    lines <- genNestKernelWrite windowReads codeGen nameMap paramFinalNames outRowDecl outRowName foldChunk fcSlot foldAccName fcHas cellStep ind depth lines
 
     // Close all loops. Under the hot-row schedule the inner levels close
     // first, the row's fold runs on the just-completed slice inside the
     // outermost loop, then the outermost level closes.
     match hotRow with
     | Some ep ->
-        for _ in List.tail codeGen.Bindings do
-            depth <- depth - 1
-            lines <- lines @ [ind depth + "}"]
-        // B2r mini-blocks: close the strip-mine loop around the cell loop.
-        if cellBlock.IsSome then
-            depth <- depth - 1
-            lines <- lines @ [ind depth + "}"]
-        let (elemStr, rank) =
-            match codeGen.OutputType with
-            | ArrayElem at -> (elemTypeToCpp at.ElemType, arrayRank at)
-            | _ -> ("double", 2)
-        let outerIdx = (List.head codeGen.Bindings).IndexName
-        // Rank 2: the slice IS the hoisted output row, read through the
-        // restrict pointer it was written through (any other access path to a
-        // row written through a restrict pointer in the same scope would
-        // violate the qualifier's contract). Rank >= 3: the slice is the
-        // skeleton's leading entry, and the row pointer's scope (the level
-        // r-2 body) has already closed.
-        let viewData = if rank = 2 then outRowName else $"{codeGen.OutputName}.data[{outerIdx}]"
-        lines <- lines @ [ ind depth + "{"
-                           ind depth + $"    Array<{elemStr}, {rank - 1}> {ep.RowViewName} = {{ {viewData}, {codeGen.OutputName}.extents + 1 }};" ]
-        let epBody = if cellStep.IsSome then ep.ChainBody () else ep.Body ()
-        for l in epBody do lines <- lines @ [ind depth + "    " + l]
-        if cellStep.IsSome then
-            let blocks = match cellBlock with Some r -> $"mini-blocks of {r}" | None -> "one fused loop"
-            Blade.Optimize.recordCellEpilogue ep.Subject Blade.Effects.Applied
-                [ $"row chain interleave ({blocks}): each row's prodsum(row, row) chain advances on each cell right behind its store (register-consume) into `{ep.ChainName}`, stored as the row's value"
-                  "strict-legal: the same products of the same stored values added in the same ascending order to the same +0; the outer combine is unchanged" ]
-        lines <- lines @ [ ind depth + "}" ]
-        depth <- depth - 1
-        lines <- lines @ [ind depth + "}"]
-        ep.OnEmitted ()
+        let (lines4, depth4) = closeNestHotRow codeGen cellStep cellBlock outRowName ind ep lines depth
+        lines <- lines4
+        depth <- depth4
     | None ->
         match compactRow with
         | Some ep ->
@@ -2918,11 +3096,113 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
 
     lines
 
+/// Count rectangular axes and canonical simplex groups, without walking
+/// their cells. Groups must be contiguous and share the same base extent.
+/// Double products are intentional: this is a scheduling estimate, not a
+/// storage offset, and must not wrap size_t before comparison with the cutoff.
+let nestTrips (bindings: LoopIndexBinding list) : string option =
+    let compound = compoundArrayNamesOf bindings
+    let bound = genLoopBoundExpr compound
+    let rec groups remaining acc =
+        match remaining with
+        | [] -> Some (List.rev acc |> String.concat " * ")
+        | first :: tail when first.BoundDependencies.IsEmpty && first.StrictOffset = 0
+                             && first.FusedRank.IsNone && (domainPlanOfLevel first).IsNone ->
+            let followers = tail |> List.takeWhile (fun b -> not b.BoundDependencies.IsEmpty)
+            let group = first :: followers
+            let strict = followers |> List.exists (fun b -> b.StrictOffset <> 0)
+            let canonical =
+                group |> List.mapi (fun k b ->
+                    b.Level = first.Level + k && b.FusedRank.IsNone
+                    && (domainPlanOfLevel b).IsNone && bound b = bound first
+                    && b.StrictOffset = (if strict then k else 0)
+                    && Set.ofList b.BoundDependencies = Set.ofList [ first.Level .. first.Level + k - 1 ])
+                |> List.forall id
+            if not canonical then None
+            else
+                let n = bound first
+                let r = group.Length
+                let count =
+                    if r = 1 then $"(size_t)({n})"
+                    else
+                        let factors =
+                            [ 0 .. r - 1 ] |> List.map (fun k ->
+                                let delta = if strict then -k else k
+                                $"(((double)({n}) + ({delta}.0)) / {k + 1}.0)")
+                            |> String.concat " * "
+                        let minN = if strict then r else 1
+                        $"((double)({n}) < {minN}.0 ? 0.0 : ({factors}))"
+                groups (tail |> List.skip followers.Length) (count :: acc)
+        | _ -> None
+    if bindings.IsEmpty then None else groups bindings []
+
+/// "Is this nest long enough for a thread team?" as a C++ test, for a nest whose
+/// length only the run knows (G430): the trips of its levels from `level` on (the
+/// licensed one) times the work of one iteration, the rows its kernel receives
+/// included. Canonical triangular groups use binomial counts (G503). None for
+/// other dependent bounds, unpriced iterations, or a length already known here.
+let nestLongEnough (codeGen: LoopNestCodeGen) (level: int) (bodies: IRExpr list) : string option =
+    let levels = codeGen.Bindings |> List.skip level
+    // An inner simplex depends on outer coordinates not yet in scope here.
+    // nestTrips rejects that shape instead of counting a rectangular box.
+    match (if codeGen.HasReynolds then None else nestTrips levels) with
+    | None -> None
+    | Some trips ->
+        let compound = compoundArrayNamesOf codeGen.Bindings
+        // A parameter that receives a plain dense row: its cells are the operand's trailing extents.
+        let ranks =
+            codeGen.Bindings |> List.collect _.Elements |> List.filter (_.Virtual.IsRealArray)
+            |> List.map (fun e -> (e.ArrayPosition, (e.ArrayName, e.ArrayRank))) |> Map.ofList
+        let rowCells =
+            if codeGen.KernelParams.Length <> codeGen.InputArrayNames.Length then Map.empty
+            else
+                codeGen.KernelParams |> List.indexed |> List.choose (fun (i, p) ->
+                    match stripUnits p.Type, Map.tryFind i ranks with
+                    | ArrayElem row, Some (name, rank)
+                        when not (compound.Contains name) && row.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone)
+                             && rank > row.IndexTypes.Length ->
+                        let dims = [ rank - row.IndexTypes.Length .. rank - 1 ]
+                        Some (p.VarId, dims |> List.map (fun d -> $"{name}.extents[{d}]") |> String.concat " * ")
+                    | _ -> None)
+                |> Map.ofList
+        runTimeLengthTest (level = 0) trips rowCells bodies
+
+/// The test that sends a map nest to its threads or to its serial form. A fold
+/// nest is tested where its accumulator is declared (CodeGenBinding.foldByLength).
+let private nestLengthTest (streamed: Map<string, ProviderReadSpec>) (codeGen: LoopNestCodeGen) : string option =
+    if codeGen.FoldWrapper.IsSome || codeGen.MpiSlab || codeGen.ShareDecl.IsSome || not streamed.IsEmpty
+       || codeGen.RowEpilogue.IsSome || codeGen.FlatEpilogue.IsSome || codeGen.CompactRowEpilogue.IsSome
+       || ompTestModeEnabled () || workspaceCensusEnabled () || exprMayWrite codeGen.KernelExpr
+       // a short region of literal extents is serial already (innerLevelShort)
+       || (innerLevelShort codeGen).IsSome then None
+    else
+    match pragmaLevelOf codeGen.Bindings with
+    | None -> None
+    | Some level ->
+        // (a region whose every extent is literal was judged at compile time)
+        let literal (b: LoopIndexBinding) = match b.Extent with IRLit (IRLitInt _) -> true | _ -> false
+        if level > 0 && codeGen.Bindings |> List.skip level |> List.forall literal then None
+        else nestLongEnough codeGen level [ codeGen.KernelExpr ]
+
 /// The ordinary (no streamed sources) nest emitter -- every existing call
 /// site goes through here; only genApplyCombinator's provider-aware paths
 /// use genLoopNestStreamed directly.
 let genLoopNestStreamed (streamed: Map<string, ProviderReadSpec>) (codeGen: LoopNestCodeGen) (outerNames: Map<int, string>) (indent: int) : string list =
-    genLoopNestStreamedCore None None streamed codeGen outerNames indent
+    let nestNumber () =
+        let cell = (emission ()).Handoffs.PreReadNests
+        cell.Value <- cell.Value + 1
+        cell.Value
+    let (preReads, names) = scalarPreReads nestNumber codeGen outerNames
+    let ind = String.replicate indent "    "
+    (preReads |> List.map (fun d -> ind + d))
+    @ (match nestLengthTest streamed codeGen with
+       | None -> genLoopNestStreamedCore None None streamed codeGen names indent
+       | Some test ->
+           [ $"{ind}if ({test}) {{ /* long enough for a thread team (BLADE_OMP_MIN_LENGTH) */" ]
+           @ genLoopNestStreamedCore None None streamed codeGen names (indent + 1)
+           @ [ $"{ind}}} else {{" ]
+           @ inSerialArm (fun () -> genLoopNestStreamedCore None None streamed codeGen names (indent + 1))
+           @ [ $"{ind}}}" ])
 
 /// Only the segment caller that certified the final body/peels supplies this.
 let internal genLoopNestWindowed (plan: Rank1WindowReads) (streamed: Map<string, ProviderReadSpec>)
@@ -3341,7 +3621,9 @@ let internal flatElementwisePlanOf
             // Distinct operand NAMES get one pool pointer each: `f(A, A)` puts
             // two ArrayPositions on one array, and two declarations of one
             // pointer name would be a g++ redeclaration error.
-            let poolOf (n: string) = $"__fp_{(sanitizeCppName n)}"
+            // ... and no pool pointer may be the sweep's cell count `__fp_cells`
+            // (a binding spelled `cells`: lane x3, prefixFamilyHole).
+            let poolOf (n: string) = $"""__fp_{(prefixFamilyHole ((=) "cells") (sanitizeCppName n))}"""
             let operandDecls =
                 codeGen.InputArrayNames
                 |> List.mapi (fun i n -> (i, n))
@@ -3366,6 +3648,8 @@ let internal flatElementwisePlanOf
             let nameMap = paramFinalNames |> Map.fold (fun acc k v -> Map.add k v acc) outerNames
             let nameMap =
                 withCaptureNames EnclosingNamesWin codeGen.Captures nameMap
+            let (preReads, nameMap) = scalarPreReads (fun () -> 0) codeGen nameMap
+            let operandDecls = operandDecls @ preReads
             let body =
                 genKernelExprWithReynolds codeGen.KernelExpr codeGen.KernelParams
                                           false false nameMap paramFinalNames
@@ -3426,7 +3710,7 @@ let internal flatElementwisePlanOf
                     | SymNone -> string g.GExtent
                     | SymSymmetric -> $"sym<{g.GRank},{g.GExtent}>"
                     | SymAntisymmetric -> $"antisym<{g.GRank},{g.GExtent}>"
-                    | s -> sprintf "%A" s)
+                    | s -> Blade.StableKey.text s)
                 |> String.concat " x "
             let outPool = poolOf codeGen.OutputName
             let head =
@@ -3494,43 +3778,10 @@ let tryGenFlatElementwiseNest
 // licenses -- and the record says so. A stash still open when its last
 // member's arm returns is flushed after it the same way.
 
-type internal SibStash =
-    { SName: string; SCodeGen: LoopNestCodeGen; SNames: Map<int, string>
-      SOperandTypes: IRArrayType list; SIndent: int }
-
-/// A STREAMED halo member's run loop (E1 / G106, kind SibHaloStream): its
-/// geometry key, its per-run body (slab bounds + kernel loop, scoped), its
-/// window name, and its ordinary render (the fallback flush).
-type internal SegStash =
-    { GName: string; GKey: string; GBody: string list; GWin: string; GNormal: unit -> string list }
-
-type internal SibEmission =
-    { Group: Blade.Optimize.SiblingMapGroup
-      mutable Committed: bool
-      mutable Stash: SibStash list
-      mutable SegStash: SegStash list
-      mutable Completed: bool }
-
-let internal siblingEmissionStorage =
-    System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<int, SibEmission>>()
-let internal siblingEmissionCell () : System.Collections.Generic.Dictionary<int, SibEmission> =
-    let v = siblingEmissionStorage.Value
-    if isNull (box v) then
-        let fresh = System.Collections.Generic.Dictionary<int, SibEmission>()
-        siblingEmissionStorage.Value <- fresh
-        fresh
-    else v
-/// The member being emitted, keyed by its C++ output name (the apply emitter
-/// knows the name, not the let id): (group id, member position).
-let internal siblingPendingStorage =
-    System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<string, int * int>>()
-let internal siblingPendingCell () : System.Collections.Generic.Dictionary<string, int * int> =
-    let v = siblingPendingStorage.Value
-    if isNull (box v) then
-        let fresh = System.Collections.Generic.Dictionary<string, int * int>()
-        siblingPendingStorage.Value <- fresh
-        fresh
-    else v
+/// The emission state's `Handoffs.SiblingEmission` (CppEmission, CodeGenState.fs).
+let internal siblingEmissionCell () : System.Collections.Generic.Dictionary<int, SibEmission> = (emission ()).Handoffs.SiblingEmission
+/// The emission state's `Handoffs.SiblingPending` (CppEmission, CodeGenState.fs).
+let internal siblingPendingCell () : System.Collections.Generic.Dictionary<string, int * int> = (emission ()).Handoffs.SiblingPending
 
 let internal siblingSubject (g: Blade.Optimize.SiblingMapGroup) = $"""{g.Region}: {String.concat ", " g.Names}"""
 
@@ -3558,18 +3809,18 @@ let internal siblingMemberGate (g: Blade.Optimize.SiblingMapGroup) (j: int) (ope
     if cg.RowEpilogue.IsSome || cg.CompactRowEpilogue.IsSome then Error "a row epilogue rides this member's nest"
     else
     match g.Kind with
-    | Blade.Optimize.SibFlat cells ->
+    | Blade.Optimize.SiblingMapKind.SibFlat cells ->
         if cg.FlatEpilogue.IsSome then Error "a cell epilogue rides this member's flat sweep"
         else
         match flatElementwisePlanOf Map.empty operandTypes cg names indent with
         | Some fp when fp.Cells = cells && fp.AllDense && not fp.ProducerWrites -> Ok ()
         | Some _ -> Error "the member's flat sweep differs from the group's (cells, storage or a writing kernel)"
         | None -> Error "the member does not take the flat elementwise path"
-    | Blade.Optimize.SibHalo _ ->
+    | Blade.Optimize.SiblingMapKind.SibHalo _ ->
         match siblingHaloLevel cg (List.item j g.Starts) (List.item j g.Extents) with
         | Some _ -> Ok ()
         | None -> Error "the member's nest is not the planned single-level halo walk"
-    | Blade.Optimize.SibHaloStream _ ->
+    | Blade.Optimize.SiblingMapKind.SibHaloStream _ ->
         // realized at the segment run loop (siblingSegHook), never at the nest slot
         Ok ()
 
@@ -3586,7 +3837,7 @@ let internal siblingFusedLoop (g: Blade.Optimize.SiblingMapGroup) (members: SibS
     let indent = (List.last members).SIndent
     let k = members.Length
     match g.Kind with
-    | Blade.Optimize.SibFlat cells ->
+    | Blade.Optimize.SiblingMapKind.SibFlat cells ->
         let fps = members |> List.map (fun s -> (s, (flatElementwisePlanOf Map.empty s.SOperandTypes s.SCodeGen s.SNames s.SIndent).Value))
         let (_, fp0) = List.head fps
         let distinct (xs: string list) = xs |> List.distinct
@@ -3604,7 +3855,7 @@ let internal siblingFusedLoop (g: Blade.Optimize.SiblingMapGroup) (members: SibS
         @ (fps |> List.map (fun (_, fp) -> ind (indent + 2) + $"{fp.OutPool}[__fk] = {fp.Body};"))
         @ [ ind (indent + 1) + "}"
             ind indent + "}" ]
-    | Blade.Optimize.SibHalo (inner, baseN) ->
+    | Blade.Optimize.SiblingMapKind.SibHalo (inner, baseN) ->
         // per member: its level, its first centre and extent, its block body
         let blocks =
             members |> List.mapi (fun j s ->
@@ -3648,8 +3899,8 @@ let internal siblingFusedLoop (g: Blade.Optimize.SiblingMapGroup) (members: SibS
                 @ (active |> List.collect (fun (_, _, _, render) -> render (indent + 1)))
                 @ [ ind indent + "}" ]))
         |> fun ls -> ignore b0; ls
-    | Blade.Optimize.SibHaloStream _ ->
-        invalidOp "sibling-maps: a streamed halo group is realized at the segment run loop, not the nest slot"
+    | Blade.Optimize.SiblingMapKind.SibHaloStream _ ->
+        Blade.Failure.internalError "C++ generator (sibling maps)" "a streamed halo group is realized at the segment run loop, not the nest slot"
 
 /// The hook at genApplyCombinator's loop slot.
 type internal SiblingLoopDecision =
@@ -3663,7 +3914,7 @@ let internal siblingLoopHook (name: string) (routeFree: bool) (streamed: Map<str
     | false, _ -> SibNormal
     | true, (gid, j) ->
     match (siblingEmissionCell ()).TryGetValue gid with
-    | true, st when (match st.Group.Kind with Blade.Optimize.SibHaloStream _ -> true | _ -> false) ->
+    | true, st when (match st.Group.Kind with Blade.Optimize.SiblingMapKind.SibHaloStream _ -> true | _ -> false) ->
         // a streamed halo group is realized at the SEGMENT run loop
         // (siblingSegHook): the nest slot is the member's ordinary per-run loop
         SibNormal
@@ -3690,9 +3941,9 @@ let internal siblingLoopHook (name: string) (routeFree: bool) (streamed: Map<str
             let lines = siblingFusedLoop g (st.Stash @ [ me ])
             Blade.Optimize.recordSiblingMaps subject Blade.Effects.Applied
                 [ (match g.Kind with
-                   | Blade.Optimize.SibFlat _ -> $"C++ lane: one flat sweep writes {g.Members.Length} outputs"
-                   | Blade.Optimize.SibHalo _ -> $"C++ lane: one halo walk writes {g.Members.Length} outputs, peeled by member domain"
-                   | Blade.Optimize.SibHaloStream _ -> "C++ lane: (unreachable: a streamed group is realized at the segment run loop)")
+                   | Blade.Optimize.SiblingMapKind.SibFlat _ -> $"C++ lane: one flat sweep writes {g.Members.Length} outputs"
+                   | Blade.Optimize.SiblingMapKind.SibHalo _ -> $"C++ lane: one halo walk writes {g.Members.Length} outputs, peeled by member domain"
+                   | Blade.Optimize.SiblingMapKind.SibHaloStream _ -> "C++ lane: (unreachable: a streamed group is realized at the segment run loop)")
                   "each member's prechecks, allocation and registrations stayed at its own site" ]
             SibReplace lines
     | _ -> SibNormal
@@ -3713,9 +3964,9 @@ let internal siblingArmBegin (id: IRId) (name: string) (preflight: Blade.Optimiz
                     Blade.Optimize.recordSiblingMaps (siblingSubject g)
                         (Blade.Effects.Declined $"C++ lane: preflight -- {why}; every member keeps its own loop") []
                     false
-            cell.[g.GroupId] <- { Group = g; Committed = ok; Stash = []; SegStash = []; Completed = false }
+            cell[g.GroupId] <- { Group = g; Committed = ok; Stash = []; SegStash = []; Completed = false }
         match cell.TryGetValue g.GroupId with
-        | true, st when st.Committed && not st.Completed -> (siblingPendingCell ()).[name] <- (g.GroupId, j)
+        | true, st when st.Committed && not st.Completed -> (siblingPendingCell ())[name] <- (g.GroupId, j)
         | _ -> ()
 
 /// The arms' exit: clears the pending mark; after the LAST member, a group
@@ -3752,7 +4003,7 @@ let internal siblingSegHook (name: string) (certified: Result<string, string>) (
     | false, _ -> SegNormal
     | true, (gid, j) ->
     match (siblingEmissionCell ()).TryGetValue gid with
-    | true, st when st.Committed && not st.Completed && (match st.Group.Kind with Blade.Optimize.SibHaloStream _ -> true | _ -> false) ->
+    | true, st when st.Committed && not st.Completed && (match st.Group.Kind with Blade.Optimize.SiblingMapKind.SibHaloStream _ -> true | _ -> false) ->
         let g = st.Group
         let subject = siblingSubject g
         let flush why =
@@ -3785,7 +4036,7 @@ let internal siblingPreflight (g: Blade.Optimize.SiblingMapGroup) : Result<unit,
     if ompTestModeEnabled () then Error "omp test mode instruments the single nests"
     else
     match g.Kind with
-    | Blade.Optimize.SibHaloStream _ -> Ok () // certified per member at the segment run loop
+    | Blade.Optimize.SiblingMapKind.SibHaloStream _ -> Ok () // certified per member at the segment run loop
     | _ ->
     let built =
         g.Applies |> List.mapi (fun j info ->
@@ -3799,19 +4050,19 @@ let internal siblingPreflight (g: Blade.Optimize.SiblingMapGroup) : Result<unit,
     | Some why -> Error why
     | None ->
     match g.Kind with
-    | Blade.Optimize.SibFlat _ ->
+    | Blade.Optimize.SiblingMapKind.SibFlat _ ->
         let pragmas =
             built |> List.map (fun (_, info, cg) ->
-                (flatElementwisePlanOf Map.empty info.ArrayTypes cg Map.empty 0) |> Option.map (fun fp -> fp.Pragma))
+                (flatElementwisePlanOf Map.empty info.ArrayTypes cg Map.empty 0) |> Option.map _.Pragma)
         if (pragmas |> List.distinct |> List.length) > 1 then Error "the members' flat sweeps take different pragmas"
         else Ok ()
-    | Blade.Optimize.SibHalo _ ->
+    | Blade.Optimize.SiblingMapKind.SibHalo _ ->
         // one team for the shared segment: every member's own nest must take
         // the SAME pragma (a member whose depth licenses no level stays serial)
         let pragmas = built |> List.map (fun (_, _, cg) -> genNestPragma cg.Bindings "")
         if (pragmas |> List.distinct |> List.length) > 1 then Error "the members' halo walks take different pragmas"
         else Ok ()
-    | Blade.Optimize.SibHaloStream _ -> Ok ()
+    | Blade.Optimize.SiblingMapKind.SibHaloStream _ -> Ok ()
 
 /// --- Row-fold jam (unroll-and-jam over the row axis) ------------------------
 /// The partial fold `reduce(A, op[, init])` (TypeCheck's partialFold desugars it
@@ -3917,7 +4168,7 @@ let tryGenRowFoldJamNest
         //  prelude, needs the empty-row panic, head operand)
         let fold : (IRType * (int -> string) * string * (int -> string -> string) * string list * bool * Choice<ElementBinding * IRArrayType, string * IRArrayType>) option =
             match codeGen.KernelExpr with
-            | IRReduce (IRVar (rid, _), kernelExpr, initOpt) when (rowOf rid).IsSome ->
+            | ReduceOfNamed (rid, _, kernelExpr, initOpt) when (rowOf rid).IsSome ->
                 let (re, rat) = (rowOf rid).Value
                 (match resolveCallable kernelExpr with
                  | Some callable when callable.Params.Length = 2 && (foldKernelBuiltinOp callable).IsSome ->
@@ -4000,7 +4251,7 @@ let tryGenRowFoldJamNest
         let guard =
             match needsEmptyGuard, head with
             | false, _ -> []
-            | _, Choice1Of2 (_, at) when (match at.IndexTypes.[1].Extent with IRLit (IRLitInt n) -> n > 0L | _ -> false) -> []
+            | _, Choice1Of2 (_, at) when (match at.IndexTypes[1].Extent with IRLit (IRLitInt n) -> n > 0L | _ -> false) -> []
             | _ ->
                 // The IIFE's empty-row panic, raised where it would have been:
                 // at the first row, before any row is folded.
@@ -4621,7 +4872,7 @@ let internal readCppRuntimeHeader (filename: string) : string =
                  item with <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>."
                 path filename filename)))
         let text = System.IO.File.ReadAllText path
-        cppRuntimeHeaderCache.[filename] <- text
+        cppRuntimeHeaderCache[filename] <- text
         text
 
 /// The C++ runtime header set. SINGLE SOURCE OF TRUTH: a header newly
@@ -4683,6 +4934,8 @@ let runtimeHeaderNames : string list =
       // beside it, and hashed into the exe cache key with every other name in
       // this list.
       "blade_tiles.h"
+      // Licensed front-ring pipeline, C++ only; included only for a band plan.
+      "blade_band_pipeline.hpp"
       // The explicit K-lane vector fold forms (blade_fold::dot / sq / dot3 /
       // sum, review items M9 / M14) and the Path B chunk partition
       // (blade_fold::chunk_lo). INCLUDED only by a program with a licensed
@@ -4872,6 +5125,7 @@ type LiteralLeaf =
     | LeafInt of int64
 
 /// Extract the scalar leaves of an array literal, in row-major order.
+// WALKER: whitelist -- the scalar literal leaves of an array literal, row-major; default [] = "not a literal leaf", safe because every caller compares the count with the expected cell count and takes the per-element exprToCpp path or refuses (ragged, DepIdx)
 let rec extractLiteralValues (expr: IRExpr) : LiteralLeaf list =
     match expr with
     | IRLit (IRLitFloat f) -> [LeafFloat f]
@@ -4881,7 +5135,7 @@ let rec extractLiteralValues (expr: IRExpr) : LiteralLeaf list =
     | IRUnaryOp (IRNeg, IRLit (IRLitFloat f)) -> [LeafFloat -f]
     | IRUnaryOp (IRNeg, IRLit (IRLitFloat32 f)) -> [LeafFloat (float -f)]
     // Two's-complement negation: wraps at INT64_MIN like every integer op.
-    | IRUnaryOp (IRNeg, IRLit (IRLitInt n)) -> [LeafInt (0L - n)]
+    | NegIntLit n -> [LeafInt (0L - n)]
     | IRArrayLit (elements, _) -> elements |> List.collect extractLiteralValues
     | _ -> []
 
@@ -4905,6 +5159,7 @@ let renderLiteralLeaf (elemType: string) (leaf: LiteralLeaf) : string =
     | LeafInt n -> string n
 
 /// Compute dimensions of an array literal
+// WALKER: spine -- follows the first element of each bracket level; default [] = "no further bracket level", safe because the rectangular literal path fills the missing inner extents from the type or refuses loudly
 let rec computeArrayDims (expr: IRExpr) : int list =
     match expr with
     | IRArrayLit (elements, _) ->
@@ -4962,6 +5217,7 @@ let computeRaggedRowLengths (elements: IRExpr list) : int list =
 /// `deepUnroll`, including the nested-value hoist: the escape analysis must see
 /// EXACTLY the statement list codegen will emit, or an allocation could land in a
 /// frame whose escape set was computed from a different shape.
+// WALKER: spine -- verbatim mirror of genFuncBodyWith's deepUnroll over the IRLet chain; default ([], expr) = "end of the chain", safe because the escape analysis must see exactly the statement list codegen emits, and it does
 let rec deepUnrollBody (expr: IRExpr) : (IRId * IRExpr) list * IRExpr =
     match expr with
     | IRLet (id, value, body) ->
@@ -5046,25 +5302,56 @@ let returnedInteriorView (scopeLets: (IRId * IRExpr) list) (retExpr: IRExpr) : I
         | _ -> None
     | _ -> None
 
-/// Classify every array-returning module function as FreshPool or NotFresh.
-/// Only array-typed returns are in the domain; anything else is absent and reads
-/// as NotFresh. The iteration is a fixpoint because a function may return the
-/// result of calling another one; it is monotone (facts only move NotFresh ->
-/// FreshPool) so it terminates.
+/// An `if` whose every arm is a call returning storage of its own (`if c then f(a) else g(b)`, gap G527): one arm runs, so
+/// the value is that callee's fresh pool, whichever it is. `fresh` judges a callee: the facts under construction, or the
+/// installed ones.
+let freshCallChoice (fresh: IRExpr -> bool) (e: IRExpr) : bool =
+    // WALKER: whitelist -- the arms of a returned `if`; default false = "an arm that may name existing storage", safe because the caller then frees nothing
+    let rec arm (a: IRExpr) =
+        match a with
+        | IRApp (f, _, _) -> fresh f
+        | IRIf (_, x, y) -> arm x && arm y
+        | _ -> false
+    match e with
+    | IRIf _ -> arm e
+    | _ -> false
+
+/// freshCallChoice over the installed facts.
+let returnsFreshChoice (e: IRExpr) : bool =
+    freshCallChoice (fun f -> freshReturnOf f = FreshPool) e
+
+/// A sparse conditional over stored wrappers is copied before scope teardown.
+/// The copy owns its cells and one key-table share, including a borrowed arm.
+let copiedSparseChoice (e: IRExpr) : bool =
+    match e, inferExprType e with
+    | IRIf (_, IRVar _, IRVar _), ArrayElem at ->
+        isFreeableSparseArrayType at && not (exprMayWrite e) && not (exprMayRetain e)
+    | _ -> false
+
+/// Classify array returns, and literal carriers with one proved fresh member.
+/// Missing facts mean NotFresh. The monotone fixpoint also follows array calls;
+/// a member fact is distinct from FreshPool and never licenses a whole-value free.
 let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
     let isLifted (e: IRExpr) =
         // The two return forms genFuncBody LIFTS into a named local before
         // returning it (10277 / 10282). Both allocate under that local's name,
         // so the storage is unaliased and the caller owns it.
+        // So does an unfilled buffer a body writes cell by cell (`IRUninit`: the
+        // column a ring keeps beside its recursion, OptimizeRecFold C3).
         match e with
-        | IRCompute (IRApplyCombinator _) | IRArrayLit _ -> true
+        | IRCompute (IRApplyCombinator _ as map) ->
+            isFreshPoolFormWith (fun _ -> false) map
+        | IRArrayLit _ | IRUninit _ -> true
         | _ -> false
     let unrolled =
         modul.Functions
-        |> List.filter (fun f -> match f.RetType with ArrayElem _ -> true | _ -> false)
-        |> List.map (fun f -> (f.Id, deepUnrollBody f.Body))
+        |> List.map (fun f -> (f, deepUnrollBody f.Body))
     let classify (facts: Map<IRId, FreshReturn>) (lets: (IRId * IRExpr) list) (retExpr: IRExpr) : FreshReturn =
-        if isLifted retExpr then FreshPool
+        let freshCallee (f: IRExpr) =
+            match resolveCallable f with
+            | Some c -> Map.tryFind c.Id facts = Some FreshPool
+            | None -> false
+        if isLifted retExpr || copiedSparseChoice retExpr || freshCallChoice freshCallee retExpr then FreshPool
         else
             match retExpr with
             | IRVar (rid, _) ->
@@ -5072,7 +5359,23 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
                 // OTHER let's value: the let's storage IS the return value, and
                 // no second name can be holding it. An alias-shaped second use
                 // (`let s = r(0)` before the return) demotes to NotFresh.
-                let boundToLifted = lets |> List.exists (fun (id, v) -> id = rid && isLifted v)
+                // A recursion is bound twice: `let rec w` is `let w = { let buf =
+                // uninit; ..; buf }`, one storage under two names that are both
+                // this body's. The root carries the rule, its one alias aside.
+                let root =
+                    match lets |> List.tryPick (fun (id, v) -> if id = rid then Some v else None) with
+                    | Some (IRVar (src, _)) when src <> rid && lets |> List.exists (fun (id, _) -> id = src) -> src
+                    | _ -> rid
+                let boundToLifted =
+                    lets |> List.exists (fun (id, v) ->
+                        id = root
+                        && (isLifted v
+                            || (match v, inferExprType v with
+                                | IRApp (f, _, _), ArrayElem at when isFreeableSparseArrayType at ->
+                                    match resolveCallable f with
+                                    | Some c -> Map.tryFind c.Id facts = Some FreshPool
+                                    | None -> false
+                                | _ -> false)))
                 // A use that is the base of a FULL, scalar-typed element access
                 // -- a cell store `r(i, j) = v` or a cell read `r(i, j)` -- makes
                 // no second name for the pool, so it does not demote. Every
@@ -5083,7 +5386,7 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
                 // FFT rewrite) was NotFresh, and its caller never freed the
                 // result: one 32 / 64 KB field per sp.ifft2 / sp.fft2 call on
                 // examples/09_qg_atmosphere (1.25 GB over the run).
-                let aliasingUse (v: IRExpr) =
+                let aliasingUse (rid: IRId) (v: IRExpr) =
                     let subs = allSubExprsWithExtents v
                     // G220: a whole-array REBINDING of r anywhere in the let
                     // (a range bound included) hands r someone else's storage
@@ -5092,7 +5395,7 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
                     let cellAccesses =
                         subs |> List.sumBy (fun e ->
                             match e with
-                            | IRIndex (IRVar (i, _), _, _) when i = rid ->
+                            | IndexOfNamed (i, _, _, _) when i = rid ->
                                 (match inferExprType e with
                                  | IRTScalar _ | IRTUnitAnnotated (IRTScalar _, _) -> 1
                                  | _ -> 0)
@@ -5114,9 +5417,17 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
                     // a closure handed to a storing callee): a pure local
                     // reader (`let n = read(0)`) dies with the frame and keeps
                     // the producer fresh (Codex diff review round 6)
-                    rebinds || (captured && exprMayRetain v) || refs > cellAccesses
+                    // A ROW view formed inside a statement that yields nothing and
+                    // keeps nothing (a recursion's time loop handing `w(n - 1)` to
+                    // its step) dies with the statement.
+                    let onlyIndexed () =
+                        (subs |> List.sumBy (fun e -> match e with IndexOfNamed (i, _, _, _) when i = rid -> 1 | _ -> 0)) = refs
+                    let passing () = isUnitExpr v && onlyIndexed () && not (exprMayRetain v)
+                    rebinds || (captured && exprMayRetain v) || (refs > cellAccesses && not (passing ()))
                 let otherUses =
-                    lets |> List.filter (fun (id, v) -> id <> rid && aliasingUse v)
+                    lets |> List.filter (fun (id, v) ->
+                        (id <> rid && aliasingUse rid v)
+                        || (root <> rid && id <> root && id <> rid && aliasingUse root v))
                 if boundToLifted && List.isEmpty otherUses then FreshPool else NotFresh
             // An interior view of a scope-local array is no longer returned as
             // a view: genFuncBodyScoped's return arm copies the slice into its
@@ -5139,17 +5450,114 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
             // Params, captures, IRIndex/IRSlice/IRCurry views, IRIf/IRMatch,
             // IRTuple, materializer forms, unresolved callees: all NotFresh.
             | _ -> NotFresh
+    let classifyMember facts (c: IRCallable) lets retExpr =
+        let members =
+            match retExpr with
+            | IRTuple es -> es |> List.mapi (fun i e -> TupleReturnMember i, e)
+            | IRStructLit (_, fs) -> fs |> List.map (fun (f, e) -> StructReturnMember f, e)
+            | _ -> []
+        let storage = members |> List.filter (fun (_, e) -> not (Blade.Optimize.holdsNoStorage (inferExprType e)))
+        // One storage-bearing leaf only: parameters, nested carriers and two
+        // members (including two wrappers of the SAME storage) are not proved.
+        match storage with
+        | [ (memberPath, (IRVar (rid, _) as value)) ] ->
+            let ty = inferExprType value
+            let dense =
+                match ty with
+                | ArrayElem at ->
+                    isFreeableDenseArrayType at && not at.IsVirtual
+                    && classifyOutputStorage ty = AllocDense
+                    && not (hasRealSymmetry (buildSymmVec ty))
+                    && Blade.Optimize.holdsNoStorage at.ElemType
+                | _ -> false
+            let reused =
+                Blade.OptimizePlans.PoolReuseTable.donors ()
+                |> Map.exists (fun reuser donor -> reuser = rid || donor = rid)
+            let keyed =
+                match ty with
+                | ArrayElem at -> isFreeableSparseArrayType at
+                | _ -> false
+            if (keyed || (dense && ownedMoveStaticShape value)) && not reused
+               && classify facts lets value = FreshPool
+               && not (exprMayWrite retExpr) && not (exprMayRetain c.Body) then
+                FreshMember (memberPath, ty)
+            else NotFresh
+        | _ -> NotFresh
     let rec fix (facts: Map<IRId, FreshReturn>) =
         let facts' =
-            unrolled |> List.fold (fun acc (fid, (lets, retExpr)) ->
-                match Map.tryFind fid acc with
-                | Some FreshPool -> acc
-                | _ ->
-                    match classify acc lets retExpr with
-                    | FreshPool -> Map.add fid FreshPool acc
-                    | NotFresh -> acc) facts
+            unrolled |> List.fold (fun acc (c, (lets, retExpr)) ->
+                if Map.containsKey c.Id acc then acc
+                else
+                    let fact =
+                        match c.RetType with
+                        | ArrayElem _ -> classify acc lets retExpr
+                        | _ -> classifyMember acc c lets retExpr
+                    match fact with
+                    | NotFresh -> acc
+                    | FreshPool | FreshMember _ -> Map.add c.Id fact acc) facts
         if facts' = facts then facts else fix facts'
     fix Map.empty
+
+/// Caller ownership of a literal carrier's single pool. Register the member
+/// THROUGH the carrier, once; projected lets borrow it and register nothing.
+/// This first rule only admits scalar returns, full scalar reads and scalar
+/// fields. Any whole carrier use, escaping member, capture or rebind declines.
+let ownedReturnMembers (scopeLets: (IRId * IRExpr) list) (retExpr: IRExpr)
+        : Map<IRId, FreshReturnMember * IRType> =
+    if not (inferExprType retExpr).IsIRTScalar then Map.empty
+    else
+    let roots = (scopeLets |> List.map snd) @ [ retExpr ]
+    let scopeIds = scopeLets |> List.map fst |> Set.ofList
+    let retains = retentionChecker ()
+    if roots |> List.exists (retains scopeIds Set.empty) then Map.empty
+    else
+    let admit (cid: IRId) (path: FreshReturnMember) =
+        let selection (e: IRExpr) =
+            match path, e with
+            | TupleReturnMember i, IRTupleProj (IRVar (id, _), j, _) -> id = cid && i = j
+            | StructReturnMember f, IRFieldAccess (IRVar (id, _), g) -> id = cid && f = g
+            | _ -> false
+        let borrowed = scopeLets |> List.choose (fun (id, v) -> if selection v then Some id else None) |> Set.ofList
+        let protectedIds = Set.add cid borrowed
+        let rec captures (seen: Set<IRId>) (id: IRId) =
+            StackGuard.check "returned member captures" Blade.Ast.noSpan
+            if protectedIds.Contains id then true
+            elif seen.Contains id then false
+            else
+                match resolveCallable (IRVar (id, IRTUnit)) with
+                | Some c -> c.Captures |> List.exists (fun cap -> captures (seen.Add id) cap.Id)
+                | None -> false
+        let borrowedArray (e: IRExpr) =
+            selection e || (match e with IRVar (id, _) -> borrowed.Contains id | _ -> false)
+        // Only full scalar reads and scalar carrier fields are admitted; the
+        // generic descent rejects every other protected-name occurrence.
+        // Callable captures and embedded type extents are separate channels below.
+        let rec safe (e: IRExpr) =
+            StackGuard.check "returned member uses" Blade.Ast.noSpan
+            match e with
+            | IRIndex (a, idxs, _) when borrowedArray a && (inferExprType e).IsIRTScalar ->
+                idxs |> List.forall safe
+            | IRFieldAccess (IRVar (id, _), _) | IRTupleProj (IRVar (id, _), _, _)
+                    when id = cid && Blade.Optimize.holdsNoStorage (inferExprType e) -> true
+            | IRAssign (target, _) when not (Set.isEmpty (Set.intersect protectedIds (collectVarRefsIR target))) -> false
+            | IRVar (id, _) -> not (captures Set.empty id)
+            | ExprShape (kids, _) -> kids |> List.forall safe
+        let safeRoot (e: IRExpr) =
+            safe e && (Blade.Optimize.embeddedExtentExprs e |> List.forall safe)
+        (scopeLets |> List.forall (fun (id, v) ->
+            if borrowed.Contains id then
+                Blade.Optimize.embeddedExtentExprs v |> List.forall safe
+            else safeRoot v))
+        && safeRoot retExpr
+    scopeLets
+    |> List.choose (fun (id, v) ->
+        match v with
+        | IRApp (f, _, _) ->
+            match freshReturnOf f with
+            | FreshMember (path, ty) when admit id path -> Some (id, (path, ty))
+            | _ -> None
+        | _ -> None)
+    |> Map.ofList
 
 /// Does this let's value OWN a freshly allocated pool that nothing else in the
 /// scope can reach? Only such a value STOPS escape propagation: when the binding
@@ -5245,6 +5653,13 @@ let canAliasStagingLet (scopeLets: (IRId * IRExpr) list) (selfId: IRId option) (
         |> List.collect (fun (_, v) -> allSubExprsWithExtents v)
         |> List.exists (fun e ->
             match e with
+            // A scalar (or storage-free tuple) store cannot export the pools
+            // its RHS only reads. In a nested let-rec this target belongs to
+            // the inner loop, so targetInScope alone falsely pins the outer
+            // buffer. Use the shared storage judgment; retainedElsewhere still
+            // checks the complete RHS for retaining calls, and the deep scan
+            // below still sees any nested storage-bearing assignments.
+            | IRAssign (_, value) when Blade.Optimize.holdsNoStorage (inferExprType value) -> false
             | IRAssign (target, value) when Set.contains srcId (collectVarRefsIR value) ->
                 let targetInScope =
                     match target with
@@ -5344,24 +5759,37 @@ let rec internal occursOutsideBlessedPositions (mid: IRId) (e: IRExpr) : bool =
         match c with
         | IRVar (id, _) when id = mid -> false
         | _ -> scan c
+    // A blessed slot whose SIBLINGS may write is not a transient read: the
+    // reference reading takes the name's storage before the sibling runs (L10,
+    // decision-6 reviewer N1), and the C++ lane keeps that order by copying
+    // the wrapper ahead of the sibling (`auto __ord1 = arr3; __ord1[swap3(0)]`,
+    // renderIndexExpr's write order) -- a copy that shares the pool, so a
+    // rebinding copied INTO that pool would show through it (`arr3(swap3(0))`
+    // read 7 for 3). Such an occurrence disqualifies, as a bare name does.
+    let blessedUnlessSiblingsWrite (c: IRExpr) (siblings: IRExpr list) =
+        match c with
+        | IRVar (id, _) when id = mid -> siblings |> List.exists exprMayWrite
+        | _ -> scan c
     match e with
     | IRVar (id, _) -> id = mid
     | IRAssign (target, value) ->
         (match target with
          | LVVar _ -> false                              // the whole-array write itself
-         | LVIndex (b, idxs) -> blessed b || (idxs |> List.exists scan)
+         | LVIndex (b, idxs) -> blessedUnlessSiblingsWrite b idxs || (idxs |> List.exists scan)
          | _ -> scan target)
         || scan value
     | IRIndex (b, idxs, _) ->
         // A FULL read yields a scalar and copies the cell out; a PARTIAL read
         // yields a sub-view that ALIASES the pool (memfree/016's `brow = STG(0)`).
         let isFullRead = (inferExprType e).IsIRTScalar
-        (if isFullRead then blessed b else scan b) || (idxs |> List.exists scan)
+        (if isFullRead then blessedUnlessSiblingsWrite b idxs else scan b) || (idxs |> List.exists scan)
     | IRExtent (b, _) -> blessed b
     | IRReduce (a, k, i) ->
-        blessed a || scan k || (match i with Some x -> scan x | None -> false)
-    | IRReduceCompute (c, k, i) -> blessed c || scan k || scan i
-    | IRProdSum args -> args |> List.exists blessed
+        blessedUnlessSiblingsWrite a (k :: Option.toList i) || scan k || (match i with Some x -> scan x | None -> false)
+    | IRReduceCompute (c, k, i) -> blessedUnlessSiblingsWrite c [ k; i ] || scan k || scan i
+    | IRProdSum args ->
+        args |> List.indexed |> List.exists (fun (j, a) ->
+            blessedUnlessSiblingsWrite a (args |> List.indexed |> List.filter (fun (m, _) -> m <> j) |> List.map snd))
     | ExprShape (children, _) -> children |> List.exists scan
 
 /// Module-level mut array bindings eligible for copy-into-place, mapped to the
@@ -5450,8 +5878,8 @@ let computeCopyInPlaceMuts (modul: IRModule) : Map<IRId, int> =
 //     computed map (`IRCompute` of a combinator), an array literal, or a call
 //     whose callee's fresh-return fact is FreshPool (site 3's trust); dense,
 //     plain, no symmetry, not virtual. Never a parameter, never an alias.
-//   * T occurs nowhere outside its home (no capture by any lifted callable,
-//     whose closure value may copy T's wrapper), and inside it only (1) as a
+//   * T occurs only in its home, or in the narrow synchronous reference-capture
+//     regime certified by capturedOwner below, and in each body only (1) as a
 //     whole-array assign target whose value is an admitted R, (2) the base of a
 //     FULL scalar read or an element store, an `extents` read, a fold / prodsum
 //     operand, (3) anywhere inside the value of a let that is itself a
@@ -5473,13 +5901,16 @@ let computeCopyInPlaceMuts (modul: IRModule) : Map<IRId, int> =
 // `owned-move v1`; BLADE_OWNED_MOVE=0 restores the pointer move everywhere.
 
 /// The G92 analysis: admitted owned moves, `R -> T` (see above).
-let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
+let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
     // Every whole-array assign anywhere, by home (0 = main's top level, k > 0
     // the k-th function body), with the loops enclosing it. A specialized
     // clone shares its origin's let ids, so every fact is keyed by HOME.
     let homes : (int * string * IRExpr list) list =
-        (0, "main", modul.Bindings |> List.map (_.Value))
-        :: (modul.Functions |> List.mapi (fun k f -> (k + 1, f.SourceName, [ f.Body ])))
+        (0, "main", modul.Bindings |> List.collect (fun b ->
+            Blade.Optimize.bindingPayload modul b @ Blade.Optimize.irTypeExtentExprs b.Type))
+        :: (modul.Functions |> List.mapi (fun k f ->
+            let types = f.RetType :: (f.Params |> List.map _.Type) @ (f.Captures |> List.map _.Type)
+            (k + 1, f.SourceName, f.Body :: (types |> List.collect Blade.Optimize.irTypeExtentExprs))))
     let assigns = System.Collections.Generic.List<int * IRId * IRExpr * IRId list>()
     let lets = System.Collections.Generic.Dictionary<int * IRId, IRExpr * IRId list>()
     let refHomes = System.Collections.Generic.Dictionary<IRId, Set<int>>()
@@ -5488,14 +5919,14 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
     let rec walk (home: int) (loops: IRId list) (e: IRExpr) =
         match e with
         | IRVar (id, _) ->
-            refCount.[(home, id)] <- (match refCount.TryGetValue((home, id)) with | true, n -> n + 1 | _ -> 1)
-            refHomes.[id] <- (match refHomes.TryGetValue id with | true, s -> Set.add home s | _ -> Set.singleton home)
+            refCount[(home, id)] <- (match refCount.TryGetValue((home, id)) with | true, n -> n + 1 | _ -> 1)
+            refHomes[id] <- (match refHomes.TryGetValue id with | true, s -> Set.add home s | _ -> Set.singleton home)
         | IRForRange (vid, lo, hi, body) ->
             walk home loops lo; walk home loops hi; walk home (vid :: loops) body
         | IRLet (id, v, body) ->
             if not (lets.ContainsKey((home, id))) then
-                lets.[(home, id)] <- (v, loops)
-                letBodies.[(home, id)] <- body
+                lets[(home, id)] <- (v, loops)
+                letBodies[(home, id)] <- body
             walk home loops v; walk home loops body
         | _ ->
             (match e with
@@ -5511,7 +5942,12 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
         for e in es do
             walk home [] e
             for x in Blade.Optimize.embeddedExtentExprs e do walk home [] x
-    if assigns.Count = 0 then Map.empty
+    // A forwarded capture is a reference even if this body's syntax does not
+    // read it directly. Callable bodies and type payloads are separate channels.
+    for (k, f) in modul.Functions |> List.indexed do
+        for c in f.Captures do
+            refHomes[c.Id] <- Set.add (k + 1) (match refHomes.TryGetValue c.Id with true, hs -> hs | _ -> Set.empty)
+    if assigns.Count = 0 then Map.empty, Set.empty
     else
     let bindingById = modul.Bindings |> List.map (fun b -> (b.Id, b)) |> Map.ofList
     let homeName (h: int) = homes |> List.pick (fun (k, n, _) -> if k = h then Some n else None)
@@ -5527,22 +5963,26 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
     let denseOwnedType (t: IRType) =
         match t with
         | ArrayElem at ->
-            isFreeableDenseArrayType at && not at.IsVirtual
-            && classifyOutputStorage t = AllocDense
-            && not (hasRealSymmetry (buildSymmVec t))
+            isFreeableSparseArrayType at
+            || (isFreeableDenseArrayType at && not at.IsVirtual
+                && classifyOutputStorage t = AllocDense
+                && not (hasRealSymmetry (buildSymmVec t)))
         | _ -> false
     // A value that OWNS a dense allocate<> pool (the forms the emitter
     // registers as `deallocate<..., nullptr>` storage).
     // (Through a block value's let prefix: `let acc = { let s = G(0); s <@> id
     // |> compute }` -- the leading-axis fold's private copy -- owns its tail's
     // pool; the prefix lets are scoped inside the value.)
+    // WALKER: whitelist -- admits values that own a fresh dense pool (computed map, literal, FreshPool call, through a let prefix); default false = "not an owner", safe because the owned-move plan then declines and keeps the pointer move (leak, gap G92)
     let rec ownsDensePool (v: IRExpr) =
         match v with
         | IRLet (_, _, body) -> ownsDensePool body
-        | IRCompute (IRApplyCombinator _) | IRCompute (IRComposeApply _) | IRArrayLit _ -> true
+        | IRCompute (IRApplyCombinator _ as map)
+        | IRCompute (IRComposeApply _ as map) -> isFreshPoolForm map
+        | IRArrayLit _ -> true
         | IRApp (f, _, _) | IRCompute (IRApp (f, _, _)) -> freshReturnOf f = FreshPool
         | _ -> false
-    let reuse = Blade.Types.PoolReuseTable.donors () |> Map.toList
+    let reuse = Blade.OptimizePlans.PoolReuseTable.donors () |> Map.toList
     let reuseIds = Set.ofList ((reuse |> List.map fst) @ (reuse |> List.map snd))
     let constructorSite (id: IRId) =
         Map.containsKey id modul.RandomInits || Map.containsKey id modul.CompoundInits
@@ -5558,6 +5998,7 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
             match e with
             | IRAssign (LVVar t, IRVar (r, _)) -> t = tid && r = rid
             | _ -> false
+        // WALKER: spine -- follows rid's own let chain looking for the unconditional move tid = rid; default isMove e = "the tail is or is not the move", safe because false makes movedDirectly decline the owned move
         let rec chain (e: IRExpr) =
             match e with
             | IRLet (_, v, b) -> isMove v || chain b
@@ -5565,6 +6006,89 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
         match letBodies.TryGetValue((home, rid)) with
         | true, body -> chain body
         | _ -> false
+    // G508: only direct, synchronously consumed scalar map kernels. No
+    // closure value, callback or ordinary parameter may stand for this owner.
+    // Restrict the new ABI proof to a single static rank-one local owner;
+    // unlike a local move, a lifted capture has no allocation registration.
+    let capturedOwner (tid: IRId) (uses: (int * (IRExpr * IRId list) option) list) =
+        let owners = uses |> List.choose (fun (h, d) -> d |> Option.map (fun v -> h, v))
+        let captures =
+            modul.Functions |> List.mapi (fun k f -> k + 1, f)
+            |> List.filter (fun (_, f) -> f.Captures |> List.exists (fun c -> c.Id = tid))
+        let ids = captures |> List.map (fun (_, f) -> f.Id) |> Set.ofList
+        let hasValueUse =
+            let rec go (e: IRExpr) =
+                let mapOperand (a: IRExpr) =
+                    match a with
+                    | IRApplyCombinator info
+                    | IRCompute (IRApplyCombinator info) ->
+                        match info.Kernel, info.Loop with
+                        | IRVar (kid, _), IRMethodFor _ when ids.Contains kid ->
+                            go info.Loop || List.exists go info.Arrays
+                        | _ -> go a
+                    | _ -> go a
+                match e with
+                | IRVar (id, _) -> ids.Contains id
+                // Only synchronous slots: their scalar kernel cannot escape.
+                // A traversed target reaches these through IRLift's owned
+                // snapshot. The alias-use check below rejects borrowed ones.
+                | IRSort (a, IRVar (kid, _))
+                | IRMask (a, IRVar (kid, _)) when ids.Contains kid -> go a
+                | IRCompute (IRApplyCombinator info) ->
+                    mapOperand (IRApplyCombinator info)
+                | IRReduce (a, k, seed) when (inferExprType e).IsIRTScalar ->
+                    mapOperand a || go k || Option.exists go seed
+                | IRReduceCompute (a, k, seed) when (inferExprType e).IsIRTScalar ->
+                    mapOperand a || go k || go seed
+                | _ ->
+                    let (ExprShape (kids, _)) = e
+                    List.exists go kids
+            homes |> List.exists (fun (h, _, _) -> homeExprs h |> List.exists go)
+        let allocation (v: IRExpr) =
+            match v with
+            | IRArrayLit _ -> true
+            | IRApp (f, _, _) ->
+                let keyed =
+                    match inferExprType v with
+                    | ArrayElem at -> isFreeableSparseArrayType at
+                    | _ -> false
+                keyed && freshReturnOf f = FreshPool
+            | IRVar (src, _) when modul.MutableArrayLets.Contains tid ->
+                match Map.tryFind src bindingById with
+                | Some b -> (Blade.OptimizeStorage.storedArrayProof modul b |> Result.isOk)
+                // A local staging source can have its copy elided. Its own
+                // registration must not survive a free through the capture.
+                | None -> false
+            | _ -> false
+        Blade.OptimizeGates.admission {
+            do! Blade.OptimizeGates.require (modul.ProviderWrites.IsEmpty) "a captured target is not admitted beside provider writes"
+            do! Blade.OptimizeGates.require (owners.Length = 1) "a captured target needs exactly one defining body"
+            let (owner, (value, _)) = owners.Head
+            do! Blade.OptimizeGates.require (owner > 0) "a captured target at module scope is not admitted"
+            do! Blade.OptimizeGates.require (allocation value) "a captured target needs a literal or a proved stored copy"
+            let plainPool =
+                match inferExprType value with
+                | ArrayElem at when isFreeableSparseArrayType at -> true
+                | ArrayElem at ->
+                    arrayRank at = 1 && Blade.Optimize.holdsNoStorage at.ElemType
+                    && ownedMoveStaticShape (IRVar (tid, inferExprType value))
+                | _ -> false
+            do! Blade.OptimizeGates.require plainPool "a captured target needs a static rank-one pool with storage-free cells"
+            do! Blade.OptimizeGates.require (modul.Functions |> List.forall (fun f ->
+                            not (f.IsOmpParallel || f.IsCudaKernel || f.IsMpiParallel)))
+                        "a captured target is not admitted in a module with a parallel licence"
+            do! Blade.OptimizeGates.require (uses |> List.forall (fun (h, d) ->
+                            d.IsSome || captures |> List.exists (fun (ch, _) -> ch = h)))
+                        "a target reference is not its owner or an explicit reference capture"
+            do! Blade.OptimizeGates.require (not captures.IsEmpty && captures |> List.forall (fun (_, f) ->
+                            f.RetType.IsIRTScalar && f.Params |> List.forall (fun p -> Blade.Optimize.holdsNoStorage p.Type)))
+                        "a capturing kernel needs scalar results and storage-free parameters"
+            do! Blade.OptimizeGates.require (modul.Functions |> List.forall (fun f ->
+                            f.Captures |> List.forall (fun c -> not (ids.Contains c.Id))))
+                        "a capturing kernel is forwarded through another closure"
+            do! Blade.OptimizeGates.require (not hasValueUse) "a capturing kernel is used outside a synchronous scalar map, sort or mask"
+            return value
+        }
     let callWriteFree (f: IRExpr) =
         match resolveCallable f with
         | Some c -> not (callableMayWrite c)
@@ -5572,7 +6096,7 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
     // The allowlist over `tid`'s occurrences in its home: Some why at the
     // first occurrence that could alias its pool.
     let retainsStmt = retentionChecker ()
-    let aliasingUse (tid: IRId) (admittedR: Set<IRId>) (h: int) : string option =
+    let aliasingUse (tid: IRId) (proposed: Set<IRId>) (admittedR: Set<IRId>) (h: int) : string option =
         let mutable why : string option = None
         let flag (s: string) = if why.IsNone then why <- Some s
         let mentions (e: IRExpr) = Set.contains tid (collectVarRefsIR e)
@@ -5582,6 +6106,8 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
         let rec insideFresh (e: IRExpr) =
             (match e with
              | IRAssign (_, v) when mentions v -> flag "it is the value of an assignment inside a computed map"
+             | IRApp (_, args, _) when args |> List.exists mentions && args |> List.exists exprMayWrite ->
+                 flag "another argument may write while its wrapper is borrowed inside a computed map"
              | IRApp (f, args, _) when args |> List.exists mentions && not (callWriteFree f) ->
                  flag "it is an argument of a call that may write, inside a computed map"
              | _ -> ())
@@ -5599,7 +6125,10 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
             | ArrayElem at -> not (Blade.Optimize.holdsNoStorage at.ElemType)
             | t -> not (Blade.Optimize.holdsNoStorage t)
         let insideFreshTop (e: IRExpr) =
-            if mentions e && retainsStmt Set.empty Set.empty e then
+            let retains =
+                if proposed.IsEmpty then retainsStmt
+                else retentionCheckerMoving (proposed |> Seq.map (fun r -> (r, tid)) |> Map.ofSeq)
+            if mentions e && retains Set.empty Set.empty e then
                 flag "it is read inside a computed map whose kernel may retain it (gap G221)"
             elif mentions e && contentsHoldStorage e then
                 flag "it is named by a fresh value whose cells can hold storage (gap G221: contents provenance)"
@@ -5607,22 +6136,54 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
         let rec go (e: IRExpr) =
             let blessed (c: IRExpr) = if not (isT c) then go c
             match e with
+            // an assignable `let c = T` deep-copies T's cells: a read, no second holder
+            | IRLet (id, IRVar (src, ty), body) when src = tid && Set.contains id modul.MutableArrayLets && denseOwnedType ty -> go body
             | IRVar (id, _) when id = tid ->
                 flag "it is read where its pool could be aliased (an alias, a row view, a deferred map, a tuple or a branch value)"
             // (1) the admitted reassignments themselves
             | IRAssign (LVVar t', IRVar (r, _)) when t' = tid && admittedR.Contains r -> ()
             | IRAssign (LVVar t', _) when t' = tid -> flag "a whole-array assignment whose value is not an admitted fresh array"
             // (2) in-place positions
-            | IRAssign (LVIndex (b, idxs), v) -> blessed b; List.iter go idxs; go v
+            | IRAssign (LVIndex (b, idxs), v) ->
+                if isT b && List.exists exprMayWrite (v :: idxs) then flag "a cell store may rebind its borrowed wrapper"
+                blessed b; List.iter go idxs; go v
             | IRIndex (b, idxs, _) ->
+                if isT b && List.exists exprMayWrite idxs then flag "a subscript may rebind its borrowed wrapper"
                 (if (inferExprType e).IsIRTScalar then blessed b else go b)
                 List.iter go idxs
             | IRExtent (b, _) -> blessed b
-            | IRReduce (a, k, i) -> blessed a; go k; Option.iter go i
-            | IRReduceCompute (c, k, i) -> blessed c; go k; go i
-            | IRProdSum args -> List.iter blessed args
+            | IRReduce (a, k, i) ->
+                if isT a && exprMayWrite e then flag "a fold may rebind its borrowed wrapper"
+                blessed a; go k; Option.iter go i
+            | IRReduceCompute (c, k, i) ->
+                if isT c && exprMayWrite e then flag "a fold may rebind its borrowed wrapper"
+                blessed c; go k; go i
+            | IRProdSum args ->
+                if List.exists isT args && List.exists exprMayWrite args then flag "a product operand may rebind its borrowed wrapper"
+                List.iter blessed args
             // (3)
             | IRLet (_, v, body) when isMaterializedFreshArray v -> insideFreshTop v; go body
+            // ... behind the snapshots its operands are read through (IRLift.snapshotTraversedNames)
+            | IRLet (_, (IRLet _ as v), body) when isMaterializedFreshArray (snd (Blade.IRLift.peelLetChain v)) ->
+                // WALKER: spine -- the let chain in front of the value; the default is its tail, proved a materialized fresh array by the guard above
+                let rec value (v: IRExpr) =
+                    match v with
+                    | IRLet (id, IRVar (src, ty), b) when src = tid && Set.contains id modul.MutableArrayLets && denseOwnedType ty -> value b
+                    | IRLet (_, x, b) -> go x; value b
+                    | tail -> insideFreshTop tail
+                value v; go body
+            // (3b) a call that may hand T back, its result read once, by the copy that
+            // follows it: no name of T's pool is left after the copy
+            | IRLet (s, (IRApp (f, args, _) as call), IRLet (c, IRVar (s', _), body))
+                when s = s' && List.exists isT args && modul.MutableArrayLets.Contains c
+                     && (match refCount.TryGetValue((h, s)) with | true, n -> n = 1 | _ -> false) ->
+                if args |> List.exists exprMayWrite then flag "another argument may write while its wrapper is borrowed"
+                elif not (callWriteFree f) then flag "it is an argument of a call that may write"
+                elif contentsHoldStorage call || retainsStmt Set.empty Set.empty call then flag "it is an argument of a call that may retain it"
+                else
+                    go f
+                    List.iter blessed args
+                    go body
             // (4) a write-free call whose result cannot alias its arguments
             | IRApp (f, args, ty) when args |> List.exists isT ->
                 // gap G221 (Codex diff review d71e628b round 4): a FreshPool
@@ -5632,8 +6193,10 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
                     match ty with
                     | IRTScalar _ -> true
                     | _ -> freshReturnOf f = FreshPool && denseOwnedType (inferExprType e) && not (contentsHoldStorage e)
-                if not (callWriteFree f) then flag "it is an argument of a call that may write"
+                if args |> List.exists exprMayWrite then flag "another argument may write while its wrapper is borrowed"
+                elif not (callWriteFree f) then flag "it is an argument of a call that may write"
                 elif not resultOk then flag "it is an argument of a call whose result may alias it"
+                elif retainsStmt Set.empty Set.empty e then flag "it is an argument of a call that may retain it"
                 else
                     go f
                     List.iter blessed args
@@ -5647,6 +6210,7 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
         // leading-axis fold) hands the final pool to the binding: the block's
         // names are dead after it and main frees nothing. A bare module-level
         // alias `let b = a` is NOT such a tail (it binds nothing).
+        // WALKER: spine -- follows a home's let-chain tail to spare the target's own final value; default go e = the full aliasing walk (ExprShape descent), so nothing is skipped
         let rec goTail (bound: bool) (e: IRExpr) =
             match e with
             | IRLet (id, v, body) ->
@@ -5666,16 +6230,22 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
             recordCodegenDecision "owned-move" subject (Blade.Effects.Declined why)
                 [ "the reassignment keeps the pointer move: the previous pool is not freed and both pools stay pinned (gap G92)" ]
             None
-        // Every home that names the target must define it (a clone repeats
-        // its origin's lets); the target is checked in each such home.
+        // Include the defining body even when only its kernel names the target.
+        // Every reference home must define it or satisfy the capture certificate.
         let defHomes =
-            match refHomes.TryGetValue tid with
-            | true, hs -> hs |> Set.toList |> List.map (fun h -> (h, defIn h tid))
-            | _ -> []
+            let refs = match refHomes.TryGetValue tid with true, hs -> hs | _ -> Set.empty
+            homes |> List.choose (fun (h, _, _) ->
+                let definition = defIn h tid
+                if definition.IsSome || refs.Contains h then Some (h, definition) else None)
+        let needsCaptureProof = defHomes |> List.exists (fun (_, d) -> d.IsNone)
+        let captureProof = if needsCaptureProof then capturedOwner tid defHomes |> Result.map Some else Ok None
         if not (ownedMoveEnabled ()) then decline "disabled by BLADE_OWNED_MOVE"
-        elif defHomes.IsEmpty || defHomes |> List.exists (fun (_, d) -> d.IsNone) then
-            decline "the target is not a let of the body that names it (a parameter, or a capture: a closure value may copy its wrapper)"
+        elif defHomes.IsEmpty then decline "the target has no defining body"
+        elif Result.isError captureProof then
+            match captureProof with Error why -> decline why | Ok _ -> None
         else
+        let capturedValue = match captureProof with Ok v -> v | Error _ -> None
+        let defHomes = defHomes |> List.map (fun (h, d) -> h, Option.orElse (capturedValue |> Option.map (fun v -> v, [])) d)
         let homeSet = defHomes |> List.map fst |> Set.ofList
         let perHome =
             defHomes |> List.map (fun (home, d) ->
@@ -5691,7 +6261,7 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
                         Set.contains tid modul.MutableArrayLets
                         || (match Map.tryFind tid bindingById with Some b -> b.IsMutable | None -> false)
                     | _ -> false
-                if not (denseOwnedType tTy) then Error "the target is not a plain dense array"
+                if not (denseOwnedType tTy) then Error "the target is not a plain dense or owning keyed array"
                 elif not (ownsDensePool tv || deepCopied) then Error $"the target's value ({tv.GetType().Name}) does not own a fresh dense pool (only a computed map, an array literal, a FreshPool call or an assignable copy does)"
                 elif constructorSite tid || reuseIds.Contains tid then Error "the target is a constructor or scratch-reuse site"
                 else
@@ -5706,14 +6276,25 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
                         match defIn home rid with
                         | Some (rv, rloops) ->
                             let rn = nameOf rid
-                            if not (ownsDensePool rv) then Error $"the value `{rn}` does not own a fresh dense pool"
+                            // (an assignable copy `let c = s` owns its pool as a target's does: the form a whole
+                            // assignment of existing storage is lowered to, Lowering.detachReturnedStorage)
+                            let copied = match rv with IRVar _ -> Set.contains rid modul.MutableArrayLets | _ -> false
+                            let differentShape =
+                                match inferExprType rv, tTy with
+                                | ArrayElem ra, ArrayElem ta ->
+                                    ra.ElemType <> ta.ElemType || arrayRank ra <> arrayRank ta
+                                    || isSparseArrayType ra <> isSparseArrayType ta
+                                | _ -> true
+                            if not (ownsDensePool rv || copied) then Error $"the value `{rn}` does not own a fresh dense pool"
                             elif not (denseOwnedType (inferExprType rv)) then Error $"the value `{rn}` is not a plain dense array"
-                            elif (match inferExprType rv, tTy with
-                                  | ArrayElem ra, ArrayElem ta -> ra.ElemType <> ta.ElemType || arrayRank ra <> arrayRank ta
-                                  | _ -> true) then Error $"the value `{rn}` has another element type or rank"
+                            elif differentShape then Error $"the value `{rn}` has another element type or rank"
                             elif (match refCount.TryGetValue((home, rid)) with | true, n -> n <> 1 | _ -> true)
                                  || (match refHomes.TryGetValue rid with | true, hs -> not (Set.isSubset hs homeSet) | _ -> true) then
                                 Error $"the value `{rn}` is named again besides the assignment"
+                            elif needsCaptureProof && (match refHomes.TryGetValue rid with
+                                                       | true, hs -> hs <> Set.singleton home
+                                                       | _ -> true) then
+                                Error $"the value `{rn}` is captured outside its defining body"
                             elif rloops <> sloops then Error $"the value `{rn}` is bound outside the loop that reassigns"
                             elif not (movedDirectly home rid tid) then Error $"the move of `{rn}` is not an unconditional statement of its own let chain"
                             elif constructorSite rid || reuseIds.Contains rid then Error $"the value `{rn}` is a constructor or scratch-reuse site"
@@ -5727,7 +6308,8 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
                 | Some why -> Error why
                 | None ->
                     let rs = checks |> List.choose (fun r -> match r with Ok r -> Some r | Error _ -> None) |> Set.ofList
-                    match aliasingUse tid rs home with
+                    let proposed = sites |> List.choose (fun (_, _, v, _) -> match v with IRVar (r, _) -> Some r | _ -> None) |> Set.ofList
+                    match aliasingUse tid proposed rs home with
                     | Some why -> Error why
                     | None -> Ok (home, rs))
         match perHome |> List.tryPick (fun r -> match r with Error e -> Some e | Ok _ -> None) with
@@ -5739,11 +6321,19 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> =
             let wheres = oks |> List.map (fst >> homeName) |> List.distinct |> String.concat ", "
             recordCodegenDecision "owned-move" subject Blade.Effects.Applied
                 [ $"C++ lane: {rs.Length} whole-array reassignment(s) in {wheres}: each frees the previous pool, then the target takes the fresh value's pool (the LLVM lane frees a rebound function-body pool itself and refuses an in-loop rebinding)"
-                  "sole owner: the target is read only in place (cells, extents, folds, computed maps, write-free calls) and never captured; each value is single-use and fresh every time the assignment runs"
-                  "the C++ emitter re-verifies that both pools are dense allocate<> storage at the site, else it keeps the pointer move (target pinned)" ]
+                  "sole owner: the target is read only in place (cells, extents, folds, computed maps, write-free calls) with every capture confined to a synchronous scalar map; each value is single-use and fresh every time the assignment runs"
+                  "the C++ emitter verifies the donor and the target registration or static reference-capture certificate; otherwise the target stays pinned" ]
             Some (rs |> List.map (fun r -> (r, tid))))
     |> Seq.collect id
     |> Map.ofSeq
+    |> fun moves ->
+        let captures =
+            moves |> Map.toList |> List.map snd |> Set.ofList
+            |> Set.filter (fun tid ->
+                match refHomes.TryGetValue tid with
+                | true, hs -> hs |> Set.exists (fun h -> (defIn h tid).IsNone)
+                | _ -> false)
+        moves, captures
 
 /// Which scope a frame is being computed for. A function scope may have a return
 /// expression whose reachable ids must be pinned; a loop body never returns.
@@ -5790,6 +6380,8 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
             // at its own scope's exit, whatever it then holds).
             | IRAssign (target, value) when (ownedMoveAssign target value).IsSome ->
                 [ snd (ownedMoveAssign target value).Value ]
+            // a whole row's cells are copied: neither side is shared
+            | IRAssign (target, _) when (match rowStoreOf target with Some (_, at, _) -> Blade.Optimize.holdsNoStorage at.ElemType | None -> false) -> []
             | IRAssign (target, value) ->
                 let targetIds = match target with LVVar tid -> [tid] | _ -> []
                 let valueIds =
@@ -5827,7 +6419,12 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     //       - of a scope LET: only the base whitelist -- the let's WHOLE value
     //         is a SCALAR fold (`IRReduce` / `IRReduceCompute`, `IRCompute`-
     //         wrapped or not): its fold kernel (each join leg) and the kernel
-    //         of the map it consumes directly (the seed is not walked);
+    //         of the map it consumes directly (the seed is not walked); or it
+    //         is a COMPUTED map (`IRCompute (IRApplyCombinator)`, gap G515)
+    //         into a fresh DENSE pool whose cells hold no storage: the
+    //         statement runs the kernel to the end, and neither the cells it
+    //         wrote nor an index table (a ragged or masked result's, which may
+    //         be an input's) names a capture;
     //       - of the RETURN: found by the GENERIC walk `slotsOf` below
     //         (every child of a scalar node; a fold's kernel legs and
     //         directly consumed map kernel; a joined fold's fusion leaves),
@@ -5843,10 +6440,9 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     //     a closure stored from its body counts);
     //   * its return type cannot hold a function.
     // Only such a callable's captures are not seeded; the captured array then
-    // takes the ordinary scope-exit free beside its siblings. A let-bound
-    // computed map's kernel (`let z = method_for(..) <@> k |> compute`) is NOT
-    // admitted: its captures stay seeded, as before (a possible leak, never a
-    // use after free).
+    // takes the ordinary scope-exit free beside its siblings. A let-bound map
+    // with no `|> compute` is deferred: its kernel runs at a later statement,
+    // so it is not admitted and its captures stay seeded.
     // POOL-FREE VALUE TYPES (the fifth Codex look of W4B-C: decided by what a
     // scope free covers, not by a list of "scalar" spellings). A node is
     // walked by the return classification iff its inferred type can hold
@@ -5879,7 +6475,11 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
         match a with
         | IRApplyCombinator info | IRCompute (IRApplyCombinator info) -> [ info.Kernel ]
         | _ -> []
-    // The scope-let whitelist: exactly the merge's (a whole-value scalar fold).
+    // The scope-let whitelist: a whole-value scalar fold, or a computed map
+    // whose cells can name no storage (G515: the captures of `let m =
+    // method_for(range<I>) <@> lambda(i) -> c(i - 1) |> compute` were pinned
+    // for good, one pool a call, unless the pool-reuse plan gave c's pool to a
+    // later array).
     let letSlots (value: IRExpr) : IRExpr list =
         match inferExprType value with
         | IRTScalar _ ->
@@ -5887,7 +6487,14 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
              | IRReduce (arr, k, _) -> legs k @ mapKernel arr
              | IRReduceCompute (comp, k, _) -> legs k @ mapKernel comp
              | _ -> [])
-        | _ -> []
+        | ty ->
+            match value, stripUnits ty with
+            | IRCompute (IRApplyCombinator info), ArrayElem at
+                when isFreshPoolForm value
+                     && not (carriesFn ty)
+                     && isFreeableDenseArrayType at
+                     && Blade.Optimize.holdsNoStorage at.ElemType -> [ info.Kernel ]
+            | _ -> []
     // A function-free TUPLE OF SCALARS (nested tuples of scalars included):
     // the accumulators of a joined fold.
     let rec scalarTuple (t: IRType) =
@@ -5897,6 +6504,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     // The map kernels of a FUSED fold's directly consumed `<&!>` tree: each
     // leaf map of the IRFusion tree (the joined traversal runs them all inside
     // the one fold).
+    // WALKER: spine -- the map kernels of a joined fold's IRFusion tree, admitted as pool-free slots; default [] = "no slot", safe because an unnamed occurrence stays in the scope's escape seeds (no free: a leak, never a dangle)
     let rec fusionLeafKernels (e: IRExpr) : IRExpr list =
         match e with
         | IRFusion (l, r) -> fusionLeafKernels l @ fusionLeafKernels r
@@ -5922,6 +6530,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     // The callee ids the return walk admitted as IMMEDIATELY INVOKED lambdas
     // (the only candidates of the owned-cell write proof below).
     let iifeCallees = System.Collections.Generic.HashSet<IRId>()
+    // WALKER: whitelist -- the pool-free slots of a scalar return (generic ExprShape descent over scalar nodes; folds, joined folds, IIFE lambdas); default [] for a non-scalar node = "no slot", safe because unnamed occurrences stay seeded (no free)
     let rec slotsOf (e: IRExpr) : IRExpr list =
         let ty = inferExprType e
         if isScalarTy ty then
@@ -6039,6 +6648,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
                  | _ -> None)
             | _ -> None)
         |> Set.ofList
+    let ownedTargets = (ownedMoveAssignsCell ()).Value |> Map.toList |> List.map snd |> Set.ofList
     let captureSeeds =
         subs |> List.collect (fun e ->
             match e with
@@ -6047,6 +6657,9 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
             match resolveCallable e with
             | Some c -> c.Captures |> List.map (_.Id)
             | None -> [])
+        // An admitted captured target has a whole-module synchronous-use
+        // certificate; its last pool dies at the owner's exit, not per kernel.
+        |> List.filter (fun id -> not (ownedTargets.Contains id))
     // Seed 3 -- provider write sources. Program-global and cheap; a written array
     // is flattened and handed to a provider writer emitted elsewhere.
     let providerSeeds =
@@ -6106,7 +6719,9 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
             collectVarRefsIR retExpr |> Set.toList
         | FuncScope (Some retExpr) ->
             match retExpr with
-            | IRCompute (IRApplyCombinator _) | IRArrayLit _ -> []
+            | IRCompute (IRApplyCombinator _ as map) when isFreshPoolForm map -> []
+            | IRArrayLit _ -> []
+            | e when copiedSparseChoice e || returnsFreshChoice e -> []
             // `return f(x, y, z)` where f is a FreshPool callee: the returned
             // wrapper is a fresh pool with its own extents, so it can alias
             // none of the argument bindings -- and the fallthrough return arm
@@ -6138,6 +6753,18 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
             // every step -- 1.4 GB over the run). `sequence` is NOT in this
             // arm: it ALIASES its children (isFreshPoolForm says so).
             | IRStack _ | IRJoin _ -> []
+            // Every other STATEMENT-SHAPED FRESH form -- decompact, transpose,
+            // negate / conjugate, gram, matmul, solve, eigh, sort, mask, the set
+            // ops: the same statement-shaped return arm builds it into a fresh
+            // `__retN` pool with its own extents table before the scope frees
+            // (`isFreshPoolForm` holds out every form that borrows an operand's
+            // storage or extents), so its operands are dead when freed. This is
+            // the judgment a fresh-pool LET already gets from `propagate` below:
+            // `let D = decompact(P, 0); D` freed P, while the direct `decompact(P,
+            // 0)` return seeded P and leaked its packed pool every call (66 KB a
+            // call for a 128 x 128 triangle; `transpose(<computed>, [0, 1])`
+            // leaked its 128 KB operand the same way).
+            | e when isStatementShapedValue e && isFreshPoolForm e -> []
             | _ ->
                 match inferExprType retExpr with
                 | IRTScalar _ | IRTUnit -> []
@@ -6153,16 +6780,29 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
         match inferExprType value with
         | IRTScalar _ | IRTUnit -> true
         | _ -> false
+    // An owned-move donor that the function-body emitter DEEP-COPIES is a
+    // barrier too. Pin the donor (the target owns its pool after the move),
+    // not the initializer it merely read. In particular, a NotFresh call's
+    // single-use staging wrapper can die at this copy without pinning its
+    // argument. Keep propagation when canAliasStagingLet elides the copy.
+    let copiedMoveSource (id: IRId) (value: IRExpr) =
+        match kind, value with
+        | FuncScope _, IRVar (srcId, _)
+                when Map.containsKey id (ownedMoveAssignsCell ()).Value
+                     && Set.contains id ctx.MutableArrayLets ->
+            not (canAliasStagingLet scopeLets (Some id) srcId retRoots)
+        | _ -> false
     let rec propagate (acc: Set<IRId>) =
         let acc' =
             scopeLets |> List.fold (fun s (id, value) ->
-                if Set.contains id s && not (isFreshPoolForm value && not (contentsCarry value)) && not (scalarValued value)
+                let ownsPool = isFreshPoolForm value || copiedMoveSource id value
+                if Set.contains id s && not (ownsPool && not (contentsCarry value)) && not (scalarValued value)
                 then Set.union s (collectVarRefsIR value)
                 else s) acc
         // Scratch reuse: an escaping reuser's storage IS its donor's, so the
         // donor escapes with it (chains resolve to the root by iteration).
         let acc'' =
-            Blade.Types.PoolReuseTable.donors ()
+            Blade.OptimizePlans.PoolReuseTable.donors ()
             |> Map.fold (fun s reuser donor -> if Set.contains reuser s then Set.add donor s else s) acc'
         if acc'' = acc then acc else propagate acc''
     propagate (Set.ofList (assignSeeds @ captureSeeds @ providerSeeds @ retSeeds @ retentionSeeds))
@@ -6174,7 +6814,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
 /// `__spectra_2(flux(u, 0.0, q))` each dropped a 64x64 field per timestep).
 /// Hoisted into `let t = f(x)`, the binding takes the ordinary site-3/3b
 /// registration and scope-exit free. Guards are exactly site 3's: FreshPool
-/// callee, dense + nullptr, no symmetry -- anything else stays inline (and
+/// callee, owning sparse or dense + nullptr without symmetry -- anything else stays inline (and
 /// keeps leaking rather than risking a wrong free). Only IRApp trees are
 /// walked: a lambda in argument position must keep its body expression-shaped.
 /// C++ argument evaluation order is unspecified, so serializing sibling
@@ -6185,11 +6825,13 @@ let hoistFreshPoolCallArgs (builder: IRBuilder) (e: IRExpr) : (IRId * IRExpr) li
         | IRApp (f, _, _) when freshReturnOf f = FreshPool ->
             (match inferExprType arg with
              | ArrayElem at ->
-                 isFreeableDenseArrayType at
-                 && classifyOutputStorage (inferExprType arg) = AllocDense
-                 && not (hasRealSymmetry (buildSymmVec (inferExprType arg)))
+                 isFreeableSparseArrayType at
+                 || (isFreeableDenseArrayType at
+                     && classifyOutputStorage (inferExprType arg) = AllocDense
+                     && not (hasRealSymmetry (buildSymmVec (inferExprType arg))))
              | _ -> false)
         | _ -> false
+    // WALKER: whitelist -- hoists FreshPool dense or owning sparse calls out of call ARGUMENT position only (a lambda or if-arm must not be hoisted); default ([], e) = "not hoisted", safe because the call stays inline and its pool leaks rather than risk a wrong free; a generic descent would hoist out of lazy if arms
     let rec go (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
         match e with
         | IRApp (f, args, ty) ->
@@ -6205,47 +6847,6 @@ let hoistFreshPoolCallArgs (builder: IRBuilder) (e: IRExpr) : (IRId * IRExpr) li
         | _ -> ([], e)
     go e
 
-/// One tracked allocation, with everything needed to free it recorded at
-/// REGISTRATION time. TemplateArgs in particular is stored verbatim rather than
-/// recomputed at scope exit, so a later hoist cannot make the free's template
-/// arguments drift from the allocation's.
-type TrackedAlloc =
-    /// allocate<> / allocate_strict<> pool + pointer skeleton, freed by the
-    /// mirrored runtime routine. OwnedExtentsName is Some only where this site
-    /// itself did `new size_t[R]` (genApplyCombinator and the fused leaves);
-    /// static-constexpr and borrowed-alias extents are None.
-    | PoolAlloc of
-        ArrayName: string *
-        Routine: string *
-        TemplateArgs: string *
-        OwnedExtentsName: string option *
-        OwnerBindingId: IRId option
-    /// Streamed `_fb_p` fiber buffers: plain `delete[] <name>;`.
-    /// Registered by the streamedNestSetup call sites when a frame is live.
-    | RawAlloc of Name: string * OwnerBindingId: IRId option
-    /// An `Array<T,1> N = { new T[n], ext }` whose backing is a raw `new[]`
-    /// rather than an allocate<> pool (the mask / sort / unique / union /
-    /// intersect family): `delete[] N.data;`. The tracked NAME is the wrapper
-    /// `N`, not `N.data`, so the return-suppression token test in genFuncBody
-    /// still recognises `return N;`. OwnedExtentsName mirrors PoolAlloc's --
-    /// Some where the site did its own `new size_t[R]` -- and is deleted under
-    /// the SAME spare/free decision as the backing, which is the whole reason
-    /// it is a field here instead of a separate RawAlloc registration.
-    | RawArrayData of Name: string * OwnedExtentsName: string option * OwnerBindingId: IRId option
-    /// Ragged / compound teardown. Unlike PoolAlloc there is no template-argument
-    /// mirror to preserve: the ragged and compound layouts have no per-level span
-    /// formula, so the free is a fixed runtime call whose arguments are all NAMES
-    /// chosen at the emission site. Storing the fully rendered argument list
-    /// (rather than a wrapper name plus a convention) is what keeps a site that
-    /// shares its input's tables from being freed as though it owned them.
-    /// Name is the wrapper (for suppression/token tests); Routine is the
-    /// unqualified nested_array_utilities function; Args the complete call text.
-    | ShapedAlloc of
-        Name: string *
-        Routine: string *
-        Args: string *
-        OwnerBindingId: IRId option
-
 let internal trackedAllocName (t: TrackedAlloc) : string =
     match t with
     | PoolAlloc (n, _, _, _, _) -> n
@@ -6260,63 +6861,19 @@ let internal trackedAllocOwner (t: TrackedAlloc) : IRId option =
     | RawArrayData (_, _, o) -> o
     | ShapedAlloc (_, _, _, o) -> o
 
-type AllocScopeKind = SFunc | SLoop
+/// The emission state's `Tables.AllocScopeStack` (CppEmission, CodeGenState.fs).
+let allocScopeStackCell () : AllocScope list ref = (emission ()).Tables.AllocScopeStack
 
-/// One live scope's bookkeeping. Mutable because registration happens deep inside
-/// string-building code that cannot thread a return value back out; the frame is
-/// reached through the AsyncLocal stack instead.
-type AllocScope = {
-    Kind: AllocScopeKind
-    /// Newest FIRST (prepend). Plain iteration at pop time is therefore
-    /// registration-REVERSE order, which is what guarantees a result that borrows
-    /// an operand's `.extents` is freed before that operand.
-    mutable Allocs: TrackedAlloc list
-    mutable Escapes: Set<IRId>
-    mutable SuppressNames: Set<string>
-    mutable CurrentOwner: IRId option
-    /// Streamed fiber buffers (`_fb_p*`) DECLARED while this frame was live.
-    /// Their C++ names die with the frame's closing brace, so the pop (and the
-    /// exception-path truncate) retires them from streamBufDeclsCell -- a later
-    /// nest in a different scope must re-declare, not reference a dead name.
-    mutable StreamBufNames: Set<string>
-}
+/// The emission state's `Tables.MainAllocLedger` (CppEmission, CodeGenState.fs).
+let mainAllocLedgerCell () : Map<string, TrackedAlloc> ref = (emission ()).Tables.MainAllocLedger
 
-let internal allocScopeStackStorage =
-    System.Threading.AsyncLocal<AllocScope list ref>()
-
-let allocScopeStackCell () : AllocScope list ref =
-    let v = allocScopeStackStorage.Value
-    if isNull (box v) then
-        let fresh = ref []
-        allocScopeStackStorage.Value <- fresh
-        fresh
-    else v
-
-/// MAIN'S LEDGER (gap G92): main's top level registers nothing for freeing
-/// (module bindings live for the whole program), but an owned move at main must
-/// still know how its target's pool was allocated before freeing it. Every
-/// registration made with NO live frame is recorded here by name; it frees
-/// nothing and is read only by `renderOwnedMove`.
-let internal mainAllocLedgerStorage =
-    System.Threading.AsyncLocal<Map<string, TrackedAlloc> ref>()
-
-let mainAllocLedgerCell () : Map<string, TrackedAlloc> ref =
-    let v = mainAllocLedgerStorage.Value
-    if isNull (box v) then
-        let fresh = ref Map.empty
-        mainAllocLedgerStorage.Value <- fresh
-        fresh
-    else v
-
-/// Fresh refs, never a mutation of the one found (see CodeGenState.freshCell).
+/// Empty the allocation scope stack and main's ledger of THIS emission: the
+/// genModule* belt (a previous module that raised mid-emission must not leave a
+/// frame active for this one's bindings).
 let resetAllocScopeStack () : unit =
-    freshCell allocScopeStackStorage []
-    freshCell mainAllocLedgerStorage Map.empty
-
-/// This file's per-program cells; called at every program-assembly entry.
-let resetLoopNestCells () : unit =
-    freshCell streamBufDeclsStorage Set.empty
-    resetAllocScopeStack ()
+    let tables = (emission ()).Tables
+    tables.AllocScopeStack.Value <- []
+    tables.MainAllocLedger.Value <- Map.empty
 
 let currentAllocScope () : AllocScope option =
     match (allocScopeStackCell ()).Value with
@@ -6430,7 +6987,10 @@ let registerMaterializedAllocs (ms: MaterializedAlloc list) : unit =
                 // nothing will read.
                 | Error _ -> ()
             | MatRawData (n, ownedExtents) -> registerAlloc (RawArrayData (n, ownedExtents, None))
+            | MatDomain n -> registerAlloc (ShapedAlloc (n, "deallocate_sparse", n, None))
             | MatRawBuf n -> registerAlloc (RawAlloc (n, None))
+            | MatRaggedPool (n, pool) ->
+                if not atMain then registerAlloc (ShapedAlloc (n, "deallocate_ragged_storage", $"{n}.data, {pool}", None))
 
 /// Register a ragged/compound teardown (the W2 runtime routines). No
 /// template-argument derivation: the emission site already knows the exact
@@ -6476,7 +7036,7 @@ let registerStreamBufDecls (names: string list) : unit =
             frame.StreamBufNames <- Set.add n frame.StreamBufNames
             registerAlloc (RawAlloc (n, None))
 
-/// SCRATCH REUSE (Blade.Optimize.planPoolReuse, Types.PoolReuseTable): turn
+/// SCRATCH REUSE (Blade.Optimize.planPoolReuse, OptimizePlans.PoolReuseTable): turn
 /// `name`'s pool declaration -- `Array<E, R> name = { allocate<typename
 /// promote<E, R>::type, nullptr>(ext), ext };`, the one line every dense
 /// allocation site emits for a plan-admitted shape -- into an alias of the
@@ -6496,9 +7056,36 @@ let rewritePoolAlias (lines: string list) (name: string) (donor: string) : strin
             let m = pat.Match l
             if m.Success && not matched then
                 matched <- true
-                $"{m.Groups.[1].Value}Array<{m.Groups.[2].Value}, {m.Groups.[3].Value}> {name} = {{ {donor}.data, {m.Groups.[4].Value} }}; /* pool reuse: {name} takes {donor}'s dead pool */"
+                $"{m.Groups[1].Value}Array<{m.Groups[2].Value}, {m.Groups[3].Value}> {name} = {{ {donor}.data, {m.Groups[4].Value} }}; /* pool reuse: {name} takes {donor}'s dead pool */"
             else l)
     (out, matched)
+
+/// ROW DESTINATION (Blade.OptimizeRowDest): the returned map `name` fills the
+/// caller's row `__row_dest` when one was passed, else its own pool. The
+/// declaration is rewritten as rewritePoolAlias does; a declaration of another
+/// shape keeps its pool, and the finished cells are moved into the row.
+let writeIntoRowDest (lines: string list) (name: string) (elem: string) (rank: int) : string list =
+    let pat =
+        System.Text.RegularExpressions.Regex(
+            @"^(\s*)Array<(.+?), (\d+)> " + System.Text.RegularExpressions.Regex.Escape name
+            + @" = \{ (allocate<typename promote<.+?>::type, nullptr>\(\w+\)), (\w+) \};\s*$")
+    let mutable matched = false
+    let out =
+        lines |> List.map (fun l ->
+            let m = pat.Match l
+            if m.Success && not matched then
+                matched <- true
+                $"{m.Groups[1].Value}Array<{m.Groups[2].Value}, {m.Groups[3].Value}> {name} = {{ __row_dest.data ? __row_dest.data : {m.Groups[4].Value}, {m.Groups[5].Value} }}; /* row-dest: the caller's row */"
+            else l)
+    if matched then out
+    else
+        let pool = "nested_array_utilities::pool_base"
+        out
+        @ [ "if (__row_dest.data) { /* row-dest: the cells move into the caller's row */"
+            $"    std::copy_n({pool}({name}.data), count_leaves<typename promote<{elem}, {rank}>::type, nullptr>({name}.extents), {pool}(__row_dest.data));"
+            $"    deallocate<typename promote<{elem}, {rank}>::type, nullptr>({name}.data, {name}.extents);"
+            $"    {name}.data = __row_dest.data;"
+            "}" ]
 
 /// Exempt one emitted C++ name from this scope's frees (used for the lifted
 /// `__retN` return temporaries, whose storage leaves with the return value).
@@ -6590,16 +7177,6 @@ let setAllocOwner (owner: IRId option) : unit =
     | None -> ()
     | Some frame -> frame.CurrentOwner <- owner
 
-/// Whole-identifier-token occurrence test. Used only by genFuncBody's fallthrough
-/// return arm, where the returned expression is already rendered to text and the
-/// question is whether it NAMES a registered allocation (`return r;`,
-/// `return std::make_tuple(r0, r1);`) -- a substring test would false-positive on
-/// `r_extents` or `rows`.
-let containsIdentToken (text: string) (name: string) : bool =
-    System.Text.RegularExpressions.Regex.IsMatch(
-        text,
-        "(?<![A-Za-z0-9_])" + System.Text.RegularExpressions.Regex.Escape(name) + "(?![A-Za-z0-9_])")
-
 /// Render one frame's frees at `ind`. Iteration is over the newest-first
 /// list, i.e. registration-reverse order. An allocation is skipped when its
 /// owning let escapes or its name was suppressed. An empty survivor list
@@ -6689,7 +7266,7 @@ let freeAllocNow (ind: string) (n: string) (fallback: string) : string list =
 /// Otherwise the plain
 /// pointer move, with T SUPPRESSED in its frame -- the pre-G92 emission (T's
 /// previous pool leaks, nothing is freed early). No trailing `;`.
-let renderOwnedMove (tName: string) (rName: string) (staticShape: bool) : string =
+let renderOwnedMove (captured: bool) (tName: string) (rName: string) (staticShape: bool) : string =
     let frames = (allocScopeStackCell ()).Value
     let find (n: string) : (AllocScope option * TrackedAlloc) option =
         match frames |> List.tryPick (fun f ->
@@ -6705,8 +7282,25 @@ let renderOwnedMove (tName: string) (rName: string) (staticShape: bool) : string
          | Some (Some frame, _) -> frame.SuppressNames <- Set.add tName frame.SuppressNames
          | _ -> ())
         $"{tName} = {rName}"
-    match find tName, find rName with
-    | Some (tFrame, ta), Some (_, ra) ->
+    // a pool with no frame: a let of an expression block (Scope.InlinePools); its
+    // extents table is static, or the pool is not listed there
+    let poolOf (n: string) =
+        match find n with
+        | Some (_, a) -> densePool a
+        | None -> Map.tryFind n (emission ()).Scope.InlinePools |> Option.map (fun args -> (args, None))
+    let sparsePool (n: string) =
+        match find n with
+        | Some (_, ShapedAlloc (_, "deallocate_sparse", arg, _)) -> arg = n
+        | _ -> (emission ()).Scope.InlineSparsePools.Contains n
+    let sparseSpared =
+        match find tName with
+        | Some (Some frame, _) -> frame.SuppressNames.Contains tName
+        | _ -> false
+    if (sparsePool tName || (captured && (find tName).IsNone)) && sparsePool rName && not sparseSpared then
+        $"nested_array_utilities::deallocate_sparse({tName}); {tName} = {rName}"
+    else
+    match find tName, poolOf rName with
+    | Some (tFrame, ta), Some rPool ->
         // (gap G221: a target a retaining statement or a storage-holding
         // fresh value names is declined by the planner,
         // computeOwnedMoveAssigns. frame.Escapes is deliberately NOT read
@@ -6714,7 +7308,7 @@ let renderOwnedMove (tName: string) (rName: string) (staticShape: bool) : string
         // superseded pools must still be freed -- memfree/051; Codex diff
         // review d71e628b round 3)
         let spared = match tFrame with Some f -> Set.contains tName f.SuppressNames | None -> false
-        match densePool ta, densePool ra with
+        match densePool ta, Some rPool with
         // EXTENTS TABLES (fable review): T's own table is never touched here
         // (a pool registered after T may BORROW it, `u.extents = t.extents`;
         // T's scope-exit free deletes it, as before). After the move T reads
@@ -6725,6 +7319,11 @@ let renderOwnedMove (tName: string) (rName: string) (staticShape: bool) : string
         | Some (targs, _), Some (rargs, rEx) when targs = rargs && not spared && (staticShape || rEx.IsSome) ->
             $"deallocate<{targs}>({tName}.data, {tName}.extents); {tName} = {rName}"
         | _ -> plain ()
+    | None, Some (args, _) when staticShape && (captured || (poolOf tName |> Option.map fst) = Some args) ->
+        // The target is an expression block's own let, or the whole-module
+        // certificate proves the missing capture registration: the caller owns
+        // a literal/copy pool and forwards its wrapper by reference.
+        $"deallocate<{args}>({tName}.data, {tName}.extents); {tName} = {rName}"
     | _ -> plain ()
 /// IRReleasePools is a statement, shared by the module, function and loop
 /// renderers. Reuse is excluded for lifetime regions by the planner. Missing
@@ -6739,11 +7338,11 @@ let releaseInlinePools (ind: string) (names: Map<IRId, string>) (pools: IRExpr l
             let n =
                 match Map.tryFind pid names with
                 | Some n -> n
-                | None -> failwith $"IRReleasePools: pool v{pid} has no emitted name"
+                | None -> Blade.Failure.internalError "C++ generator (pool release)" $"IRReleasePools: pool v{pid} has no emitted name"
             let elem =
                 match stripUnits pty with
                 | ArrayElem at when arrayRank at = 1 -> elemTypeToCpp at.ElemType
-                | _ -> failwith "IRReleasePools: only owned rank-one dense pools are supported"
+                | _ -> Blade.Failure.internalError "C++ generator (pool release)" "IRReleasePools: only owned rank-one dense pools are released"
             let lines = freeAllocNow ind n $"deallocate<typename promote<{elem}, 1>::type, nullptr>({n}.data, {n}.extents);"
             // gap G221 (Codex design review d71e628b): a pool the frame's
             // escape analysis PINS (a retaining statement names it) is
@@ -6758,10 +7357,10 @@ let releaseInlinePools (ind: string) (names: Map<IRId, string>) (pools: IRExpr l
             if lines.IsEmpty && pinned () then
                 [ $"{ind}// lifetime region `{call}` closes here; its pool `{n}` is RETAINED (gap G221: a statement of the scope may keep a reference to it)" ]
             elif lines.IsEmpty then
-                failwith $"IRReleasePools: pool {n} is not owned by the current allocation frame"
+                Blade.Failure.internalError "C++ generator (pool release)" $"IRReleasePools: pool {n} is not owned by the current allocation frame"
             else
             $"{ind}// lifetime region `{call}` (an inlined call or an early release) closes here; its pool `{n}` is released at that return boundary" :: lines
-        | _ -> failwith "IRReleasePools: an owned pool must be a binding reference")
+        | _ -> Blade.Failure.internalError "C++ generator (pool release)" "IRReleasePools: an owned pool must be a binding reference")
 
 /// Generate code to allocate and initialize an array from literal values
 /// `sourceName` is the binding's BLADE name, for the runtime guard's message
@@ -6914,6 +7513,7 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
         let extentInts =
             componentExtents |> List.map (fun e ->
                 match e with IRLit (IRLitInt n) -> Some (int n) | _ -> None)
+        // WALKER: spine -- follows a compact array literal's bracket nesting; default [(path, leaf)] = "a leaf here", safe because the compact path refuses any leaf whose path length is not the rank
         let rec walkLeaves (idxPath: int list) (e: IRExpr) : (int list * IRExpr) list =
             match e with
             | IRArrayLit (children, _) ->
@@ -7042,6 +7642,7 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
                     [for i in 0 .. n - 1 do
                         for t in tails do
                             yield i :: t]
+            // WALKER: spine -- follows a rectangular literal's bracket nesting; default [(path, leaf)] = "a leaf here", safe because the per-element path renders a full-depth leaf via exprToCpp and deep-copies a shallower array-valued leaf
             let rec walkLeaves (idxPath: int list) (e: IRExpr) : (int list * IRExpr) list =
                 match e with
                 | IRArrayLit (children, _) ->
@@ -7179,8 +7780,13 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
     match resolvedTy with
     | IRTUnit | IRTScalar ETUnit when isUnitVarRef -> []
     | IRTUnit ->
-        if isUnitExpr value then
+        if isUnitExpr value && not (value.IsIRAssignAt || value.IsIRForRange) then
             []
+        elif (value.IsIRIf || value.IsIRAssignAt || value.IsIRForRange) && isUnitValue value then
+            // a write under `|> compute` reaches this point as the write itself;
+            // arms of different C++ types (a write, a call returning nothing)
+            // are no ternary: an `if` statement, as in a function body
+            [ ind + renderUnitStmts emptySubst ctx.VarNames value ]
         else
             // Genuinely unit-valued: emit as expression statement
             let valueStr = exprToCppCtx ctx value
@@ -7207,7 +7813,7 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
             | IRIndex (parent, [idxExpr], _), ArrayElem rowTy when isRaggedRowType rowTy ->
                 let valueStr = exprToCppCtx ctx value
                 let elemStr = elemTypeToCpp rowTy.ElemType
-                let isGroupRow = rowTy.IndexTypes.[0].IxKind = IxKGroupMember
+                let isGroupRow = rowTy.IndexTypes[0].IxKind = IxKGroupMember
                 if isGroupRow then
                     let parentName = exprToCppCtx ctx parent
                     match Map.tryFind parentName ctx.GroupedArrays with
@@ -7262,6 +7868,7 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
             | _ -> None
         if densePartialSubview.IsSome then densePartialSubview.Value
         else
+        // WALKER: evaluator -- decides whether a let's C++ declaration is the Array wrapper (names, calls, set ops, fields, projections, agreeing selects); default false = the raw promote<>::type declaration of every other producer, and site-3 pool registration requires true, so an unlisted value is never registered for a free
         let rec producesWrapperOf value =
             match value with
             | IRFieldAccess _ -> true
@@ -7278,6 +7885,8 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
             // consumer downstream needs. Branch DISAGREEMENT keeps the raw
             // path, so no arm gets a wrapper it cannot produce.
             | IRIf (_, t, e) -> producesWrapperOf t && producesWrapperOf e
+            // A match value renders as nested ternaries over its case bodies: the same rule (G420).
+            | IRMatch (_, cases) -> not cases.IsEmpty && cases |> List.forall (fun c -> producesWrapperOf c.Body)
             | IRIndex (a, (IRTuple coords) :: _, _) ->
                 // A PARTIAL sparse read (formalism 3.5) produces a wrapper:
                 // Sparse<T, RR> for a residual-rank >= 2 read
@@ -7310,24 +7919,31 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
         // Deterministic deallocation, site 3: `let r = f(a)` where the CALLEE
         // allocated the pool. Restricted to FreshPool callees -- a NotFresh return
         // may hand back its own parameter, so `r.data == a.data` and registering
-        // `r` would double-free. Restricted further to AllocDense with no real
+        // `r` would double-free. Sparse uses its wrapper teardown; dense is restricted to AllocDense with no real
         // symmetry: the callee allocated with ITS output type and we only know the
         // binding's, and for a symmetric/strict return a disagreement is heap
         // corruption rather than a compile error. Dense + nullptr is the one
-        // combination that cannot disagree. The extents came from inside the callee
-        // and travel with the wrapper, so nothing is owned here.
+        // combination that cannot disagree. G515: returned-join heap extents
+        // travel with the wrapper and share this pool's escape protection.
         // The `IRVar` arm of producesWrapper (plain `let b = a`, a wrapper copy
         // sharing the pool) is deliberately NOT covered.
-        (match value, resolvedTy with
-         | IRApp (fn, _, _), ArrayElem at when
-                producesWrapper
-                && freshReturnOf fn = FreshPool
-                && isFreeableDenseArrayType at
-                && classifyOutputStorage resolvedTy = AllocDense
-                && not (hasRealSymmetry (buildSymmVec resolvedTy)) ->
-             registerPoolAlloc AllocDense (elemTypeToCpp at.ElemType) (arrayRank at)
-                 "nullptr" (name + "_extents") name None
-         | _ -> ())
+        let extentBind =
+            match value, resolvedTy with
+            | IRApp (fn, _, _), ArrayElem at
+                    when producesWrapper && freshReturnOf fn = FreshPool && isFreeableSparseArrayType at ->
+                registerShapedAlloc name "deallocate_sparse" name
+                []
+            | IRApp (fn, _, _), ArrayElem at when
+                   producesWrapper
+                   && freshReturnOf fn = FreshPool
+                   && isFreeableDenseArrayType at
+                   && classifyOutputStorage resolvedTy = AllocDense
+                   && not (hasRealSymmetry (buildSymmVec resolvedTy)) ->
+                let (lines, ownedExtents) = bindReturnedJoinExtents ind fn name
+                registerPoolAlloc AllocDense (elemTypeToCpp at.ElemType) (arrayRank at)
+                    "nullptr" (name + "_extents") name ownedExtents
+                lines
+            | _ -> []
         // Deterministic deallocation, partial SPARSE reads: `let g = S((k, _))`
         // binds a gather that deep-copied into storage it OWNS (a fresh
         // buffer, plus a fresh index / row table / extents per shape), so the
@@ -7337,13 +7953,13 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
         (match partialSparseGatherTeardown value with
          | Some routine when producesWrapper -> registerShapedAlloc name routine name
          | _ -> ())
-        [$"{ind}{cppType} {name} = {valueStr};"]
+        [$"{ind}{cppType} {name} = {valueStr};"] @ extentBind
 
 // Loop Application Code Generation
 
 /// Build a simple (no symmetry) ApplyInfo for applying a unary kernel to arrays.
 /// Used by >>@ and @>> to construct stage-2 pipeline applications.
-let defaultIndexType () = { Id = 0; Rank = 1; Extent = IRLit (IRLitInt 0); Symmetry = SymNone; Tag = None; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] }
+let defaultIndexType () = { Id = 0; Rank = 1; Extent = IRLit (IRLitInt 0L);Symmetry = SymNone; Tag = None; IxKind = IxKPlain; Kind = SDimension; Dependencies = [] }
 /// Build a default IRArrayType.
 let defaultArrayType (et: IRType) = { ElemType = et; IndexTypes = [defaultIndexType ()]; IsVirtual = false; Identity = None }
 

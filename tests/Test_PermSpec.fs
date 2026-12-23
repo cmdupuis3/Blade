@@ -55,12 +55,12 @@ let rec private insertionPartitions (m: int) : int list list list =
 /// Canonicalize a block list to its RGS: label blocks by FIRST APPEARANCE.
 let private toRgs (m: int) (p: int list list) : int[] =
     let raw = Array.create m -1
-    p |> List.iteri (fun bi b -> b |> List.iter (fun pos -> raw.[pos] <- bi))
+    p |> List.iteri (fun bi b -> b |> List.iter (fun pos -> raw[pos] <- bi))
     let seen = System.Collections.Generic.Dictionary<int, int>()
     let out = Array.zeroCreate m
     for i in 0 .. m - 1 do
-        if not (seen.ContainsKey raw.[i]) then seen.[raw.[i]] <- seen.Count
-        out.[i] <- seen.[raw.[i]]
+        if not (seen.ContainsKey (raw[i])) then seen[raw[i]] <- seen.Count
+        out[i] <- seen[raw[i]]
     out
 
 /// The orbit indicator B_γ evaluated at a tuple, from its DEFINITION: 1 iff t
@@ -72,19 +72,19 @@ let private bIndicator (g: int[]) (t: int[]) : bool =
     let mutable ok = true
     for i in 0 .. m - 1 do
         for j in 0 .. m - 1 do
-            if g.[i] = g.[j] && t.[i] <> t.[j] then ok <- false
+            if g[i] = g[j] && t[i] <> t[j] then ok <- false
     ok
 
 /// Is this a legal restricted growth string?
 let private isRgs (g: int[]) : bool =
     if g.Length = 0 then true
-    elif g.[0] <> 0 then false
+    elif g[0] <> 0 then false
     else
         let mutable mx = 0
         let mutable ok = true
         for i in 1 .. g.Length - 1 do
-            if g.[i] < 0 || g.[i] > mx + 1 then ok <- false
-            mx <- max mx g.[i]
+            if g[i] < 0 || g[i] > mx + 1 then ok <- false
+            mx <- max mx (g[i])
         ok
 
 let private lexLess (a: int[]) (b: int[]) = compare (List.ofArray a) (List.ofArray b) < 0
@@ -167,10 +167,10 @@ let runPermSpecTests () : BlockResult =
     let orderOk =
         [ 1 .. maxPositions ] |> List.forall (fun m ->
             let ps = permPartitions m m |> List.toArray
-            ps.[0] = Array.zeroCreate m
-            && ps.[ps.Length - 1] = Array.init m id
+            ps[0] = Array.zeroCreate m
+            && ps[ps.Length - 1] = Array.init m id
             && ps |> Array.forall isRgs
-            && Seq.forall (fun i -> lexLess ps.[i] ps.[i + 1]) (seq { 0 .. ps.Length - 2 }))
+            && Seq.forall (fun i -> lexLess (ps[i]) (ps[i + 1])) (seq { 0 .. ps.Length - 2 }))
     check "order: strict RGS-lex ascending, 00..0 first, 012..m-1 last, m = 1..6"
           orderOk ""
     // The exact list at m = 3, spelled out — the smallest case where the
@@ -190,9 +190,9 @@ let runPermSpecTests () : BlockResult =
     for m in 0 .. maxPositions do
         let ps = permPartitions m m |> List.toArray
         for a in 0 .. ps.Length - 1 do
-            if not (coarsens ps.[a] ps.[a]) then diagOk <- false
+            if not (coarsens (ps[a]) (ps[a])) then diagOk <- false
             for b in 0 .. a - 1 do
-                if coarsens ps.[a] ps.[b] then
+                if coarsens (ps[a]) (ps[b]) then
                     strictViolations <- (m, a, b) :: strictViolations
     check "unitriangular, STRICT half: W[a][b] = false for every a > b, m = 0..6"
           (List.isEmpty strictViolations)
@@ -206,7 +206,7 @@ let runPermSpecTests () : BlockResult =
             let ps = permPartitions m m |> List.toArray
             seq { for a in 0 .. ps.Length - 1 do for b in 0 .. ps.Length - 1 -> (a, b) }
             |> Seq.forall (fun (a, b) ->
-                not (coarsens ps.[a] ps.[b] && coarsens ps.[b] ps.[a]) || a = b))
+                not (coarsens (ps[a]) (ps[b]) && coarsens (ps[b]) (ps[a])) || a = b))
     check "coarsens is antisymmetric on RGS strings (a real partial order)" antisymOk ""
 
     // ---- 3b. the witness-evaluation IDENTITY, re-derived independently -----
@@ -217,7 +217,7 @@ let runPermSpecTests () : BlockResult =
         [ 0 .. maxPositions ] |> List.forall (fun m ->
             let ps = permPartitions m m |> List.toArray
             seq { for a in 0 .. ps.Length - 1 do for b in 0 .. ps.Length - 1 -> (a, b) }
-            |> Seq.forall (fun (a, b) -> bIndicator ps.[b] ps.[a] = coarsens ps.[a] ps.[b]))
+            |> Seq.forall (fun (a, b) -> bIndicator (ps[b]) (ps[a]) = coarsens (ps[a]) (ps[b])))
     check "witness identity: B_{g_b}(RGS g_a) = 1 <=> g_a coarser than g_b, m = 0..6"
           identityOk ""
     let witnessLegal =

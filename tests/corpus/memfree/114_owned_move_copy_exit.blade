@@ -1,0 +1,22 @@
+// TEST: A copied owned-move donor does not pin its initializer at function exit
+// The NotFresh pass result is read once, by the fresh copy used in x = pass(y).
+type I = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+let mut a: A = [0.0, 1.0, 2.0]
+a(2) = 5.0
+function pass(x) = x
+function g(k: Int64) -> Float64 = {
+    let mut x: A = a
+    let mut y: A = a
+    x = pass(y)
+    y = x
+    x = y
+    x(0) = Float64(k)
+    y(0) + x(0)
+}
+let one = g(7)
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> g(k), (+))
+// EXPECT: a = [0.0, 1.0, 5.0]
+// EXPECT: one = 7.0
+// EXPECT: total = 780.0

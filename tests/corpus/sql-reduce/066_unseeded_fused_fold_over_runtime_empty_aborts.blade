@@ -1,0 +1,8 @@
+// TEST: An unseeded fold of a fused pair of deferred maps over a run-time-empty array fails (aborts)
+// Design-finding note 4 (ruled 2026-12-19): each fold of a `<&!>` tree is a
+// fold of its own, and one without a starting value over no cells fails
+// BL8003. The operand is a stored array that turns out empty at run time.
+let n = Int64(floor(0.5))
+let xs = Float64(0..n) |> compute
+let (s, ss) = reduce((method_for(xs) <@> lambda(x) -> x) <&!> (method_for(xs) <@> lambda(x) -> x * x), (+))
+// ABORT: BL8003

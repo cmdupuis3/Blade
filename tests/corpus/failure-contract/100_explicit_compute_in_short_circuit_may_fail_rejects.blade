@@ -1,0 +1,13 @@
+// TEST: An Explicit Compute Of A Map That May Fail In A Short Circuit's Right Operand Is Refused (rejects)
+// Survey S4 entry "Refusals that are (i) only" (T18): the lift stops at the statement's spine; the right operand
+// of `&&` is not evaluated when the left is false (RULING R3), so the C++ lane keeps the coded refusal
+// (BL7004). The interpreter and the LLVM lane run it (r = false).
+// REJECT-AT: codegen
+// ERROR-CONTAINS: in a branch of a larger expression
+// WARN-CODEGEN: in a branch of a larger expression
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [0]
+let q = method_for(a) <@> lambda(v) -> 10 / v
+function h1(p: Array<Int64 like Row>) -> Int64 = p(0)
+function run(k: Int64) -> Bool = k > 10 && h1(q |> compute) > 1
+let r = run(5)

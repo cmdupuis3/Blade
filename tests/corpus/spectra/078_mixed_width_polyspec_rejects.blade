@@ -1,0 +1,9 @@
+// TEST: Spectra polyspec over a Float32 and a Float64 signal is refused (rejects)
+// A spectra op works at the width of its operands, and two widths name none:
+// Blade converts nothing implicitly (formalism 2.4), BL3020.
+// ERROR: BL3020
+// ERROR-CONTAINS: polyspec: 'a' has Float32 elements and 'b' has Float64 elements
+import spectra as sp
+let a: Array<Float32 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+let b: Array<Float64 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+let P = sp.polyspec(a, b)

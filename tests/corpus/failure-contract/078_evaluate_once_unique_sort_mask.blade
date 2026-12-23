@@ -1,0 +1,25 @@
+// TEST: evaluate_once_unique_sort_mask
+// Decision-6 round, lane i (lead item 3), RULING R1 (a) / (e): the C++ materializer of this form spelled its
+// operand at every use, so a call operand ran several times (and wrote several times). An operand that calls or
+// may write is now bound once, in operand order, in every lane.
+// unique, sort and mask. Before: C++ cnt = [17] (unique), [6] (sort), [3] (mask) each alone; interpreter [1]
+// (the LLVM lane declines unique and sort; it ran mask's operand once).
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+type Three = Idx<3>
+function bump3(c: mut Array<Int64 like One>) -> Array<Int64 like Three> = {
+    c(0) = c(0) + 1
+    let r: Array<Int64 like Three> = [c(0), c(0), c(0)]
+    r
+}
+let r1 = unique(bump3(cnt))
+let r2 = sort(bump3(cnt), lambda(x) -> x)
+let r3 = mask(bump3(cnt), lambda(x) -> x > 0)
+// EXPECT: cnt = [3]
+// EXPECT: r1 = [1]
+// EXPECT: r2 = [2, 2, 2]
+// EXPECT: r3 = [true, true, true]

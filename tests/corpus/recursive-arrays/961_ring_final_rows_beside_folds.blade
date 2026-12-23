@@ -1,0 +1,60 @@
+// TEST: the last rows of a ring, and a constant cell of each row, beside its folds
+// G517. Row p of a trajectory stored as an R-row ring is still in slot p mod R
+// after the sweep when it is one of the last R, so a step's final state can be
+// read beside a column or a fold of the whole run. A position that names only
+// `let static` integers is the literal it evaluates to.
+let static steps = 41
+let static cells = 5
+type S = Idx<steps>
+type I = Idx<cells>
+let start: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+// one lag, two-row ring: the last row and the last cell of every row
+function tile(u: Array<Float64 like I>) = {
+    let rec w: Array<Float64 like S, I> =
+        match w with
+        | zero -> zero
+        | zero :: t -> zero :: u
+        | prefix :: t -> prefix :: prefix(t - 1) + 0.5
+    let edge = method_for(w) <@> lambda(row: Array<Float64 like I>) -> row((cells - 1 : I)) |> compute
+    let bottom = w((steps - 1 : S))
+    (edge, bottom |> compute)
+}
+// two lags, three-row ring: each of the last three rows, whole and by cell
+function tails() -> Float64 = {
+    let rec w: Array<Float64 like S, I> =
+        match w with
+        | zero -> zero
+        | prefix :: t -> prefix :: prefix(t - 1) * 0.5 + prefix(t - 2) * 0.25 + 1.0
+    let total = reduce(w, (+), axes = 2)
+    let a = w((steps - 1 : S))
+    let b = w((steps - 2 : S))
+    total + reduce(a, (+)) - reduce(b, (+)) + w((38 : S), (2 : I))
+}
+// rank 1
+function scalars() -> Int64 = {
+    let rec x: Array<Int64 like S> =
+        match x with
+        | zero -> zero
+        | zero :: t -> zero :: 3
+        | prefix :: t -> prefix :: (prefix(t - 1) * 7 + 1) % 1009
+    reduce(x, (+)) * 10000 + x((steps - 1 : S))
+}
+// a row the ring has overwritten is kept in a snapshot (963 has the rest)
+function early() -> Float64 = {
+    let rec w: Array<Float64 like S, I> =
+        match w with
+        | zero -> zero
+        | zero :: t -> zero :: start
+        | prefix :: t -> prefix :: prefix(t - 1) + 1.0
+    reduce(w, (+), axes = 2) + w((7 : S), (0 : I))
+}
+let edge, bottom = tile(start)
+let edge_sum = reduce(edge, (+))
+let t = tails()
+let s = scalars()
+let e = early()
+// EXPECT: bottom = [21.0, 22.0, 23.0, 24.0, 25.0]
+// EXPECT: edge_sum = 615.0
+// EXPECT: t = 744.013289826607
+// EXPECT: s = 197000892
+// EXPECT: e = 4723.0

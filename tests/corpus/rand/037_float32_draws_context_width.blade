@@ -1,0 +1,45 @@
+// TEST: rand Float32 draws: the context decides the width; known answers at both widths
+// A draw takes its context's width, as a literal does (formalism 2.4, D4): a
+// binding's annotation, a parameter or return type; a family with a float
+// parameter takes the parameter's width. A CAST is no context: it converts the
+// Float64 draw, rounded to nearest, as it converts any value (G469: naming the
+// draw first must not change it), so c32's third cell is the rounded 0.00607513
+// where u32 keeps the truncated 0.00607508. Unannotated it stays Float64,
+// so every Float64 draw is unchanged. The Float32 draw of an address is
+// DEFINED from the Float64 draw of the same address: uniform keeps its top 24
+// bits (truncation: it stays in [0, 1)), every other family is rounded once to
+// nearest (a positive draw never rounds to 0, a beta draw below 1 never to 1,
+// a finite draw never to an infinity).
+import rand as r
+let u64 = r.uniform_at(7, 0, 0, 4)
+let u32: Array<Float32 like Idx<4>> = r.uniform_at(7, 0, 0, 4)
+let c32 = Float32(r.uniform_at(7, 0, 0, 4))
+let n32: Array<Float32 like Idx<3>> = r.normal_at(7, 1, 0, 3)
+let rate: Float32 = 2.0
+let e32 = r.exponential_at(7, 2, 0, rate, 3)
+let e64 = r.exponential_at(7, 2, 0, 2.0, 3)
+let b32: Array<Float32 like Idx<3>> = r.beta(5, 0.5, 0.5, 3)
+function f() -> Array<Float32 like Idx<3>> = r.normal_at(7, 1, 0, 3)
+let fn32 = f()
+function total(x: Array<Float32 like Idx<4>>) -> Float32 = reduce(x, (+))
+let s32 = total(r.uniform_at(7, 0, 0, 4))
+let widths: (Array<Float64 like Idx<4>>, Array<Float32 like Idx<4>>, Array<Float32 like Idx<3>>, Array<Float64 like Idx<3>>) = (u64, c32, e32, e64)
+// EXPECT: u64 = [0.9545971261687, 0.406960404430349, 0.00607512891489381, 0.390199070388947]
+// EXPECT: u32 = [0.954597, 0.40696, 0.00607508, 0.390199]
+// EXPECT: c32 = [0.954597, 0.40696, 0.00607513, 0.390199]
+// EXPECT: n32 = [-0.444991, 0.0548831, -1.51907]
+// EXPECT: e32 = [1.42325, 1.32882, 0.485841]
+// EXPECT: e64 = [1.42325236225794, 1.32881566820745, 0.485840607374237]
+// EXPECT: b32 = [0.0949586, 0.063498, 0.438308]
+// EXPECT: fn32 = [-0.444991, 0.0548831, -1.51907]
+// EXPECT: s32 = 1.75783
+
+// The open ends: 100000 Float32 uniforms, none at 1 (rounding to nearest
+// would have made some); exponential draws of rate 1e30 (Float64 values near
+// 1e-30), none rounded to 0.
+let u: Array<Float32 like Idx<100000>> = r.uniform_at(3, 0, 0, 100000)
+let u_at_1 = reduce(Int64(method_for(u) <@> lambda(x) -> x >= 1.0 |> compute), (+))
+let e: Array<Float32 like Idx<1000>> = r.exponential_at(11, 1, 0, 1e30, 1000)
+let e_at_0 = reduce(Int64(method_for(e) <@> lambda(x) -> x == 0.0 |> compute), (+))
+// EXPECT: u_at_1 = 0
+// EXPECT: e_at_0 = 0

@@ -1,0 +1,11 @@
+// TEST: private-memo 115 a versioned fold whose first cell does not read the map
+// Decision-6 round, the review's cost defect (lane c): the first cell of the fold takes the arm that reads nothing, so
+// the slot is not filled there and the remaining cells run as written (the hot loop needs the flag set at run
+// time); the read at i = 4 fills the slot. Same values with the optimizer gates off, in the LLVM lane and the
+// interpreter.
+type I = Idx<9>
+let xs = Float64(0..9) * 0.5
+let w = method_for(range<I>) <@> lambda(i) -> xs(i) * xs(i) + 1.0
+let s = reduce(method_for(range<I>) <@> lambda(i) -> if Int64(i) > 3 then w(i) else 0.0, (+))
+// EXPECT: xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]
+// EXPECT: s = 52.5

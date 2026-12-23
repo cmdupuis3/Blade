@@ -17,9 +17,9 @@ let m121 = M3(1, 2, 1)
 // EXPECT: m112 = 0.07525
 // EXPECT: m121 = 0.07525
 
-// (b2) the same tensor by iterating the symmetric index domain directly. TRAP: the kernel
-// receives PREFIX OFFSETS (p0, p1, p2), canonical (i, j, k) = (p0, p0 + p1, p0 + p1 + p2)
-let M3r = method_for(range<SymIdx<3, 3>>) <@> lambda(p0, p1, p2) -> reduce(Zt(p0) * Zt(p0 + p1) * Zt(p0 + p1 + p2), (+)) / 5.0 |> compute
+// (b2) the same tensor by iterating the symmetric index domain directly: the kernel receives
+// each canonical cell's index tuple (i <= j <= k)
+let M3r = method_for(range<SymIdx<3, 3>>) <@> lambda(i, j, k) -> reduce(Zt(i) * Zt(j) * Zt(k), (+)) / 5.0 |> compute
 let r012 = M3r(0, 1, 2)
 let r121 = M3r(1, 2, 1)
 // EXPECT: r012 = -0.03285

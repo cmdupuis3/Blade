@@ -1,0 +1,23 @@
+// TEST: Let Rec Step Block Alias Failing Map (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6, survey S2 entry "G60 (a) -- the same refusal in a top-level
+// LOOP STEP"; RULING.md R1 (b). The 143 recursion with g failing (10 / 0 at
+// cell 1): the step always runs, so the alias forces g in the recursion's
+// statement in every lane. Single fault.
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 0]
+let g = method_for(x) <@> lambda(v) -> 10 / v
+type S = Idx<3>
+let rec s: Array<Int64 like S> =
+    match s with
+    | zero -> zero
+    | zero :: k -> zero :: 1
+    | prefix :: n -> prefix :: {
+        let b = g
+        prefix(n - 1) + b(0)
+    }
+let t = reduce(s, (+))
+// ABORT: BL8013
+// ABORT: integer division by zero
+// ABORT: .blade:9

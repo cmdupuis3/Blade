@@ -40,43 +40,79 @@ module Blade.OptimizeStreamGroup
 
 open Blade.Types
 open Blade.IR
+open Blade.OptimizeGates
+open Blade.OptimizePlans
 
-type StreamFold = {
-    Id: IRId
-    Name: string
-    Kernel: IRExpr
-    Seed: IRExpr option
-}
-
-type StreamGroupAggPlan = {
-    GroupById: IRId
-    GroupByName: string
-    Folds: StreamFold list
-}
-
+/// A table of the compilation's `OptimizerPlans` (OptimizePlans.fs).
 module StreamGroupAggTable =
-    open System.Threading
-    let private cell = new AsyncLocal<Map<IRId, StreamGroupAggPlan>>()
-    let private get () = match box cell.Value with null -> Map.empty | _ -> cell.Value
-    // the handshake: the C++ emission of g took the state form (its folds adopt the states)
-    let private emittedCell = new AsyncLocal<Set<IRId>>()
-    let reset () = cell.Value <- Map.empty; emittedCell.Value <- Set.empty
-    let record (p: StreamGroupAggPlan) = cell.Value <- Map.add p.GroupById p (get ())
+    let private get () = (plans ()).StreamGroupAgg
+    let record (p: StreamGroupAggPlan) = updatePlans (fun q -> { q with StreamGroupAgg = Map.add p.GroupById p (get ()) })
     let tryGroupBy (id: IRId) : StreamGroupAggPlan option = Map.tryFind id (get ())
-    let markEmitted (id: IRId) = emittedCell.Value <- Set.add id (match box emittedCell.Value with null -> Set.empty | _ -> emittedCell.Value)
-    let emitted (id: IRId) = match box emittedCell.Value with null -> false | _ -> Set.contains id emittedCell.Value
+    // the handshake: the C++ emission of g took the state form (its folds adopt
+    // the states) -- an emitter mark (OptimizerPlans.EmitterMarks), lives for the compilation
+    let markEmitted (id: IRId) =
+        updatePlans (fun p -> { p with EmitterMarks = { p.EmitterMarks with StreamGroupAggEmitted = Set.add id p.EmitterMarks.StreamGroupAggEmitted } })
+    let emitted (id: IRId) = Set.contains id (plans ()).EmitterMarks.StreamGroupAggEmitted
     let tryFold (id: IRId) : (StreamGroupAggPlan * StreamFold) option =
         get () |> Map.toSeq |> Seq.map snd
         |> Seq.tryPick (fun p -> p.Folds |> List.tryFind (fun f -> f.Id = id) |> Option.map (fun f -> (p, f)))
 
 /// OPT-IN: BLADE_STREAM_GROUP_AGG=1|on plans it; unset / 0 / off = the pool
 /// (the windowed scatter). Read per call.
-let streamGroupAggEnabled () = Blade.Toolchain.envFlag "BLADE_STREAM_GROUP_AGG" false
+let streamGroupAggEnabled () = Blade.Toolchain.envFlag Blade.Knobs.streamGroupAgg false
 
 let private printSelectionNames () : Set<string> option = Blade.PrintSelection.names ()
 
+// ---- the stream group aggregate's admission, the named checks (cleanup K9) --
+// A check answers Ok or Error (the decline text: the first one is the
+// verdict); the plan and each fold run their checks in order in one
+// `admission { }` block, in the order the ladder it replaces tested them.
+
+/// No binding or function is spelled with `__sga` (the state form's names).
+let private sgaNoStateSpelling (spelled: string option) : Result<unit, string> =
+    match spelled with
+    | Some n -> Error $"a binding or function of the module is spelled with `__sga` (`{n}`), a name the state form would emit beside it"
+    | None -> Ok ()
+
+/// No callable reads g.
+let private sgaNoCallableReader (reader: IRCallable option) : Result<unit, string> =
+    match reader with
+    | Some f -> Error $"a callable (`{f.SourceName}`) reads g (v1 plans top-level folds only)"
+    | None -> Ok ()
+
+/// No type extent names g.
+let private sgaNoTypeReader (reader: IRBinding option) : Result<unit, string> =
+    match reader with
+    | Some r -> Error $"g is named inside a type extent (in `{r.Name}`)"
+    | None -> Ok ()
+
+/// The fold kernel: capture-free, two parameters, no team / device request.
+let private sgaFoldKernelPlain (notPlain: bool) (f: StreamFold) : Result<unit, string> =
+    if notPlain then Error $"`{f.Name}`: the fold kernel is not a capture-free two-parameter kernel without a team / device request" else Ok ()
+
+/// The fold kernel is a closed, pure, total scalar.
+let private sgaFoldKernelTotal (total: bool) (f: StreamFold) : Result<unit, string> =
+    if not total then Error $"`{f.Name}`: the fold kernel is not a closed, pure, total scalar" else Ok ()
+
+/// The state, the kernel's parameters and result and the element are one scalar type.
+let private sgaOneScalarType (mixed: bool) (f: StreamFold) : Result<unit, string> =
+    if mixed then Error $"`{f.Name}`: the state, the kernel's parameters and result and the element are not one scalar type" else Ok ()
+
+/// The fold's seed: a literal, or none over a grouping without empty groups.
+let private sgaSeed (noEmptyGroups: bool) (f: StreamFold) : Result<unit, string> =
+    match f.Seed with
+    | Some (IRLit _) -> Ok ()
+    | Some _ -> Error $"`{f.Name}`: the seed is not a literal"
+    | None when not noEmptyGroups -> Error $"`{f.Name}`: an unseeded fold over a grouping that may hold empty groups (positional / EnumIdx keys, or a floating key that may be NaN): BL8003 stays at the fold"
+    | None -> Ok ()
+
+/// The fold keeps the serial chain in this build (exact integer, repro, or unlicensed).
+let private sgaSerialChain (serial: bool) (f: StreamFold) : Result<unit, string> =
+    if serial then Ok ()
+    else Error $"`{f.Name}` is LICENSED in this build (the stored row's fold is the lane tree, which a per-row chain does not reproduce); BLADE_FP_REPRO=1 or an unlicensed kernel keeps the serial chain"
+
 let planStreamGroupAggregate (programFuncs: IRCallable list) (programBindingNames: string list) (foreignRefs: Set<IRId>) (modul: IRModule) : unit =
-    let funcs = (modul.Functions @ programFuncs) |> List.distinctBy (fun f -> f.Id) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+    let funcs = (modul.Functions @ programFuncs) |> List.distinctBy _.Id |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let resolve (k: IRExpr) = match k with IRVar (fid, _) -> Map.tryFind fid funcs | _ -> None
     let decide (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
         Blade.Effects.Decisions.record
@@ -94,9 +130,9 @@ let planStreamGroupAggregate (programFuncs: IRCallable list) (programBindingName
         let vetoed =
             c.IsRepro
             || (match c.Body with
-                | IRApp (IRVar (fid, _), _, _) -> (match Map.tryFind fid funcs with Some g -> g.IsRepro | None -> false)
+                | CallOfNamed (fid, _, _, _) -> (match Map.tryFind fid funcs with Some g -> g.IsRepro | None -> false)
                 | _ -> false)
-        not vetoed && (c.IsCommutative || not c.CommGroups.IsEmpty || (builtinOp c).IsSome)
+        not vetoed && (foldClauseLicensed c || (builtinOp c).IsSome)
     let scalarOf (t: IRType) = match stripUnits t with IRTScalar et -> Some et | _ -> None
     let enabled = streamGroupAggEnabled ()
     let selection = printSelectionNames ()
@@ -104,7 +140,7 @@ let planStreamGroupAggregate (programFuncs: IRCallable list) (programBindingName
     for b in modul.Bindings do
         match b.Value with
         | IRGroupBy (IRVar (aId, aTy), IRVar (gkId, gkTy))
-            when (Map.tryFind aId modul.ProviderReads |> Option.exists (fun r -> r.Streamed)) ->
+            when (Map.tryFind aId modul.ProviderReads |> Option.exists _.Streamed) ->
             let gid, gname = b.Id, b.Name
             let refsG (e: IRExpr) = Set.contains gid (refsOf e)
             let elemEt =
@@ -160,7 +196,7 @@ let planStreamGroupAggregate (programFuncs: IRCallable list) (programBindingName
                 match info.Arrays, resolve (fst (peelReynolds info.Kernel)) with
                 | [ IRVar (v, _) ], Some kc when v = gid && not info.HasReynolds && kc.Captures.IsEmpty ->
                     (match kc.Params, kc.Body with
-                     | [ p ], IRReduce (IRVar (rv, _), k, seed) when rv = p.VarId ->
+                     | [ p ], ReduceOfNamed (rv, _, k, seed) when rv = p.VarId ->
                          if Set.contains p.VarId (refsOf k) || (seed |> Option.exists (fun s -> Set.contains p.VarId (refsOf s))) then
                              Error $"`{r.Name}`: the fold kernel or seed reads the group row"
                          else Ok { Id = r.Id; Name = r.Name; Kernel = k; Seed = seed }
@@ -170,23 +206,17 @@ let planStreamGroupAggregate (programFuncs: IRCallable list) (programBindingName
                 match resolve f.Kernel with
                 | None -> Some $"`{f.Name}`: the fold kernel does not resolve to a callable"
                 | Some c ->
-                    let types = c.RetType :: (c.Params |> List.map (fun p -> p.Type)) |> List.map scalarOf
-                    if c.Params.Length <> 2 || not c.Captures.IsEmpty || c.IsOmpParallel || c.IsCudaKernel || c.IsMpiParallel then
-                        Some $"`{f.Name}`: the fold kernel is not a capture-free two-parameter kernel without a team / device request"
-                    elif not (Blade.Optimize.totalScalarOver c.Params c.Body) then
-                        Some $"`{f.Name}`: the fold kernel is not a closed, pure, total scalar"
-                    elif elemEt.IsNone || types |> List.exists (fun t -> t <> elemEt) then
-                        Some $"`{f.Name}`: the state, the kernel's parameters and result and the element are not one scalar type"
-                    else
-                    (match f.Seed with
-                     | Some (IRLit _) -> None
-                     | Some _ -> Some $"`{f.Name}`: the seed is not a literal"
-                     | None when not noEmptyGroups -> Some $"`{f.Name}`: an unseeded fold over a grouping that may hold empty groups (positional / EnumIdx keys, or a floating key that may be NaN): BL8003 stays at the fold"
-                     | None -> None)
-                    |> Option.orElse (
-                        let exactInt = (match elemEt with Some (ETInt64 | ETInt32) -> true | _ -> false) && (builtinOp c).IsSome
-                        if exactInt || Blade.Toolchain.fpReproEnabled () || not (licensed c) then None
-                        else Some $"`{f.Name}` is LICENSED in this build (the stored row's fold is the lane tree, which a per-row chain does not reproduce); BLADE_FP_REPRO=1 or an unlicensed kernel keeps the serial chain")
+                    let types = c.RetType :: (c.Params |> List.map _.Type) |> List.map scalarOf
+                    admission {
+                        do! sgaFoldKernelPlain (c.Params.Length <> 2 || not c.Captures.IsEmpty || c.IsOmpParallel || c.IsCudaKernel || c.IsMpiParallel) f
+                        do! sgaFoldKernelTotal (Blade.Optimize.totalScalarOver c.Params c.Body) f
+                        do! sgaOneScalarType (elemEt.IsNone || types |> List.exists (fun t -> t <> elemEt)) f
+                        do! sgaSeed noEmptyGroups f
+                        // (before K9 this test was evaluated even when the seed failed,
+                        // and discarded: it reads the kernel and the build flags only)
+                        do! sgaSerialChain (let exactInt = (match elemEt with Some (ETInt64 | ETInt32) -> true | _ -> false) && (builtinOp c).IsSome
+                                            exactInt || Blade.Toolchain.fpReproEnabled () || not (licensed c)) f }
+                    |> declineOf
             let folds = readers |> List.map foldOf
             let fnReader = modul.Functions |> List.tryFind (fun f -> refsG f.Body || (Blade.Optimize.embeddedExtentExprs f.Body |> List.exists refsG))
             let typeReader =
@@ -205,24 +235,24 @@ let planStreamGroupAggregate (programFuncs: IRCallable list) (programBindingName
             // beside an imported module's state form redeclared it too (these
             // late-minted names are not owned by the C++ name table, gap G268)
             let sgaSpelled =
-                (modul.Bindings |> List.map (fun x -> x.Name))
+                (modul.Bindings |> List.map _.Name)
                 @ programBindingNames
                 @ ((modul.Functions @ programFuncs) |> List.collect (fun f -> [ f.Name; f.SourceName ]))
-                |> List.tryFind (fun n -> not (isNull n) && n.Contains "__sga")
+                |> List.tryFind (fun n -> n.Contains "__sga")
             let why =
-                if not enabled then Some "disabled by BLADE_STREAM_GROUP_AGG"
-                elif sgaSpelled.IsSome then Some $"a binding or function of the module is spelled with `__sga` (`{sgaSpelled.Value}`), a name the state form would emit beside it"
-                elif elemEt.IsNone then Some "the streamed values are not a rank-1 scalar variable"
-                elif selection.IsNone then Some "g is printed (no print selection excludes it): its rows are an output"
-                elif Blade.PrintSelection.mayName selection.Value gname then Some "the print selection names g: its rows are an output"
-                elif foreignRefs.Contains gid then Some "another module names g"
-                elif fnReader.IsSome then Some $"a callable (`{fnReader.Value.SourceName}`) reads g (v1 plans top-level folds only)"
-                elif typeReader.IsSome then Some $"g is named inside a type extent (in `{typeReader.Value.Name}`)"
-                elif readers.IsEmpty then Some "no fold reads g"
-                else
-                    match folds |> List.tryPick (function Error e -> Some e | Ok _ -> None) with
-                    | Some e -> Some e
-                    | None -> folds |> List.choose (function Ok f -> Some f | Error _ -> None) |> List.tryPick foldWhy
+                admission {
+                    do! require enabled "disabled by BLADE_STREAM_GROUP_AGG"
+                    do! sgaNoStateSpelling sgaSpelled
+                    do! require elemEt.IsSome "the streamed values are not a rank-1 scalar variable"
+                    do! require selection.IsSome "g is printed (no print selection excludes it): its rows are an output"
+                    do! require (not (Blade.PrintSelection.mayName selection.Value gname)) "the print selection names g: its rows are an output"
+                    do! require (not (foreignRefs.Contains gid)) "another module names g"
+                    do! sgaNoCallableReader fnReader
+                    do! sgaNoTypeReader typeReader
+                    do! require (not readers.IsEmpty) "no fold reads g"
+                    do! noProblem (folds |> List.tryPick (function Error e -> Some e | Ok _ -> None))
+                    do! noProblem (folds |> List.choose (function Ok f -> Some f | Error _ -> None) |> List.tryPick foldWhy) }
+                |> declineOf
             let okFolds = folds |> List.choose (function Ok f -> Some f | Error _ -> None)
             let evidence =
                 [ $"g = group_by over the STREAMED `{(Map.find aId modul.ProviderReads).VarName}` with a key grouping (windowed reads at g's site)"

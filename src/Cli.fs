@@ -38,7 +38,7 @@ let private dispatchInner (args: string[]) : int =
     // any position; left in place for every other verb (unknown argument there).
     let strictPinVerb =
         args.Length >= 1 &&
-        (match args.[0] with
+        (match args[0] with
          | "check" | "compile" | "emit" | "run" -> true
          | _ -> false)
     let strictPins = strictPinVerb && Array.contains "--strict-pins" args
@@ -52,7 +52,7 @@ let private dispatchInner (args: string[]) : int =
     // accepts it in any position.
     let noCacheVerb =
         args.Length >= 1 &&
-        (match args.[0] with
+        (match args[0] with
          | "compile" | "run" | "test" -> true
          | _ -> false)
     if noCacheVerb && Array.contains "--no-cache" args then
@@ -72,15 +72,15 @@ let private dispatchInner (args: string[]) : int =
         match args |> Array.tryFindIndex (fun a -> a = "--print") with
         | None -> None
         | Some i ->
-            if i + 1 >= args.Length || args.[i + 1].StartsWith "--" then
+            if i + 1 >= args.Length || args[i + 1].StartsWith "--" then
                 Some "--print requires a comma-separated list of top-level binding names (e.g. run prog.blade --print total)"
             else
-                System.Environment.SetEnvironmentVariable("BLADE_PRINT", args.[i + 1])
+                System.Environment.SetEnvironmentVariable("BLADE_PRINT", args[i + 1])
                 None
     let args =
         match args |> Array.tryFindIndex (fun a -> a = "--print") with
-        | Some i when i + 1 < args.Length && not (args.[i + 1].StartsWith "--") ->
-            Array.append args.[.. i - 1] args.[i + 2 ..]
+        | Some i when i + 1 < args.Length && not (args[i + 1].StartsWith "--") ->
+            Array.append args[.. i - 1] args[i + 2 ..]
         | _ -> args
     // `--print-form test|display` (P3-26, Blade.PrintForm): WHICH spelling the
     // program's prints use. A MODE like `--print`: pinned as BLADE_PRINT_FORM
@@ -92,20 +92,37 @@ let private dispatchInner (args: string[]) : int =
         match printFormFlagIdx with
         | None -> None
         | Some i ->
-            if i + 1 >= args.Length || args.[i + 1].StartsWith "--" then
+            if i + 1 >= args.Length || args[i + 1].StartsWith "--" then
                 Some "--print-form requires test or display (e.g. run prog.blade --print-form test)"
             else
-                match Blade.PrintForm.parse args.[i + 1] with
+                match Blade.PrintForm.parse args[i + 1] with
                 | Some form ->
                     System.Environment.SetEnvironmentVariable(Blade.PrintForm.envVar, Blade.PrintForm.name form)
                     None
-                | None -> Some $"--print-form: '{args.[i + 1]}' is not a print form (expected test or display)"
+                | None -> Some $"--print-form: '{args[i + 1]}' is not a print form (expected test or display)"
     let args =
         match printFormFlagIdx with
-        | Some i when i + 1 < args.Length && not (args.[i + 1].StartsWith "--") && args.[0] <> "test" ->
-            Array.append args.[.. i - 1] args.[i + 2 ..]
+        | Some i when i + 1 < args.Length && not (args[i + 1].StartsWith "--") && args[0] <> "test" ->
+            Array.append args[.. i - 1] args[i + 2 ..]
         | _ -> args
-    match printFlagErr |> Option.orElse printFormFlagErr with
+    // `--omp-min-length <n>` (G430): the shortest loop, in plain cells, that an
+    // `omp` licence opens a thread team for. A MODE like `--print`: pinned as
+    // BLADE_OMP_MIN_LENGTH for the process and stripped as a pair from argv.
+    let ompMinFlagIdx = args |> Array.tryFindIndex (fun a -> a = "--omp-min-length")
+    let ompMinFlagErr =
+        match ompMinFlagIdx with
+        | None -> None
+        | Some i ->
+            match (if i + 1 < args.Length then Blade.Knobs.Parse.int64OrMore 0L args[i + 1] else None) with
+            | Some n ->
+                System.Environment.SetEnvironmentVariable(Blade.Knobs.ompMinLength.Name, string n)
+                None
+            | None -> Some $"--omp-min-length requires a whole number of cells, 0 or more (default {Blade.Knobs.ompMinLengthDefault}; 0 threads every licensed loop)"
+    let args =
+        match ompMinFlagIdx with
+        | Some i when ompMinFlagErr.IsNone && args[0] <> "test" -> Array.append args[.. i - 1] args[i + 2 ..]
+        | _ -> args
+    match printFlagErr |> Option.orElse printFormFlagErr |> Option.orElse ompMinFlagErr with
     | Some msg -> eprintfn "Error: %s" msg; 1
     | None ->
     match args with
@@ -121,9 +138,9 @@ let private dispatchInner (args: string[]) : int =
     // order around the file, each verb accepting exactly the flags it has a
     // meaning for, and an unknown flag named as such -- where it used to fall
     // through to "unrecognized command" for every verb but `run`.
-    | _ when args.Length >= 1 && (args.[0] = "run" || args.[0] = "compile" || args.[0] = "emit"
-                                  || args.[0] = "check" || args.[0] = "plan") ->
-        let verb = args.[0]
+    | _ when args.Length >= 1 && (args[0] = "run" || args[0] = "compile" || args[0] = "emit"
+                                  || args[0] = "check" || args[0] = "plan") ->
+        let verb = args[0]
         // The print form of the human-facing verbs: the flag or the
         // environment, else the toolchain file, else Blade.PrintForm.cliDefault
         // -- the one place the default lives. `check` prints nothing.
@@ -136,7 +153,7 @@ let private dispatchInner (args: string[]) : int =
         match formErr with
         | Some why -> usageFailure why
         | None ->
-        match parseVerbArgs verb (args.[1..] |> Array.toList) with
+        match parseVerbArgs verb (args[1..] |> Array.toList) with
         | Error msg -> usageFailure msg
         | Ok o ->
             // Build.fs's executable cache reports `[cache] hit/store <hash8>`
@@ -169,7 +186,7 @@ let private dispatchInner (args: string[]) : int =
             // program runs there): see ProviderRegistry.SourceBase.
             let inSourceDir (f: string) (body: unit -> int) : int =
                 let dir =
-                    try Some (System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath f))
+                    try Blade.Nullness.directoryOf (System.IO.Path.GetFullPath f)
                     with _ -> None
                 // ...and these five whole-program verbs are the ones that share
                 // one hidden raw read among a module's masked reads of one
@@ -203,15 +220,15 @@ let private dispatchInner (args: string[]) : int =
     | [| "doctor"; "--json" |] -> Blade.Doctor.runDoctor true
 
     // Environment bootstrap: verify-then-persist configuration modes.
-    | _ when args.Length >= 1 && args.[0] = "setup" ->
-        Blade.Setup.runSetup (args.[1..] |> Array.toList)
+    | _ when args.Length >= 1 && args[0] = "setup" ->
+        Blade.Setup.runSetup (args[1..] |> Array.toList)
 
     | [| "repl" |] -> replLoop ()
 
     // Editor tooling (JSON on stdout; see Ide.fs). `--json` is accepted in any
     // position for compatibility (the payload is always JSON).
-    | _ when args.Length >= 2 && args.[0] = "ide" && args.[1] = "check" ->
-        match parseVerbArgs "ide check" (args.[2..] |> Array.toList) with
+    | _ when args.Length >= 2 && args[0] = "ide" && args[1] = "check" ->
+        match parseVerbArgs "ide check" (args[2..] |> Array.toList) with
         | Error msg -> usageFailure msg
         | Ok { File = None } -> usageFailure "ide check needs a source file (e.g. ide check --json prog.blade)"
         | Ok { File = Some f } -> Blade.Ide.ideCheck f
@@ -225,10 +242,26 @@ let private dispatchInner (args: string[]) : int =
     // live render.
     | [| "ide"; "surface" |] -> printfn "%s" (Blade.Ide.renderSurface compilerVersion); 0
 
-    | _ when args.Length >= 1 && args.[0] = "test" ->
-        dispatchTest (args.[1..] |> Array.toList)
+    | _ when args.Length >= 1 && args[0] = "test" ->
+        dispatchTest (args[1..] |> Array.toList)
 
     | _ -> usageFailure ($"""unrecognized command: {(String.Join(" ", args))}""")
+
+/// The source StackGuard's BL7006 (which can rise from any phase, past the verbs' own rendering) is
+/// rendered against when it escapes a verb: the span's own file when it names one, else the file a file
+/// verb was given, so the report carries its snippet. None for every other code (their rendering here is
+/// pinned as it was) and when no source can be read.
+let private escapedSourceMap (args: string[]) (d: Blade.Diagnostics.Diagnostic) : Blade.Diagnostics.SourceMap option =
+    let fileArg =
+        match args with
+        | a when a.Length >= 2 && (a[0] = "run" || a[0] = "compile" || a[0] = "emit" || a[0] = "check" || a[0] = "plan") ->
+            a[1..] |> Array.tryFind (fun x -> x.EndsWith ".blade" && File.Exists x)
+        | _ -> None
+    let file = match d.Span.File with Some f when File.Exists f -> Some f | _ -> fileArg
+    match file with
+    | Some f when d.Span.StartLine > 0 && d.Code = Blade.StackGuard.Code ->
+        (try Some (Blade.Diagnostics.SourceMap.ofSources [ (f, File.ReadAllText f) ]) with _ -> None)
+    | _ -> None
 
 /// Top-level error boundary: turns any escaping exception into a rendered
 /// diagnostic on stderr (exit 1) instead of a raw .NET stack trace. A typed
@@ -242,7 +275,7 @@ let dispatch (args: string[]) : int =
     with
     | Blade.Diagnostics.BladeDiagnosticException d ->
         let useColor = not System.Console.IsErrorRedirected
-        eprintfn "%s" (Blade.Diagnostics.Render.render useColor None d)
+        eprintfn "%s" (Blade.Diagnostics.Render.render useColor (escapedSourceMap args d) d)
         1
     | ex ->
         // An exception is allowed to carry an empty Message (a bare `raise
@@ -250,7 +283,7 @@ let dispatch (args: string[]) : int =
         // keeps the ICE from reading as "internal compiler error: " with
         // nothing after the colon.
         let detail =
-            if System.String.IsNullOrWhiteSpace ex.Message then ex.GetType().FullName
+            if System.String.IsNullOrWhiteSpace ex.Message then (match ex.GetType().FullName with null -> ex.GetType().Name | n -> n)
             else ex.Message
         let d = Blade.Diagnostics.Codes.ice detail
         let useColor = not System.Console.IsErrorRedirected

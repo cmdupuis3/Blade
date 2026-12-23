@@ -1,8 +1,14 @@
 // TEST: A Stored Section Applied To Generic Struct Cells Is Refused (rejects)
-// ERROR: BL3001 @ 9:36
-// ERROR-CONTAINS: the section `(+)` is applied to a P value
+// ERROR: BL3001 @ 14:13
+// ERROR-CONTAINS: arithmetic is defined on numbers only: `+` meets a P value (a generic function instantiated at a non-numeric type)
+// Design-finding note 3 (2026-12-19): the named lambda is generic, so the Bool
+// (or struct) instance is refused by the instance's own numbers-only judgment.
 // ============================================================================
 // R11: functions/901 instantiated at a struct (it died in g++ before).
+// ============================================================================
+// Since G288 (a) (floor round) a section bound to a name IS its lambda,
+// lambda(x, y) -> x + y, so the generic call judgment refuses the Bool
+// (struct) instance at the call.
 // ============================================================================
 struct P { x: Float64 }
 function outer(b) = {

@@ -1,0 +1,12 @@
+// TEST: A let-bound position of a Nat<I> function parameter is checked (aborts)
+// `q = i + 1` holds a position, so `u(q)` is guarded even though q's type is
+// Nat<I> (the guard trusts no type, formalism 3.10, G289): next((4 : I))
+// reads u(5).
+// ABORT: BL8006
+type I = Idx<5>
+let u: Array<Float64 like I> = [1.0, 2.0, 4.0, 7.0, 11.0]
+function next(i: Nat<I>) -> Float64 = {
+    let q = i + 1
+    u(q)
+}
+let b = next((4 : I))

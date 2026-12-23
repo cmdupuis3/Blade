@@ -1,0 +1,15 @@
+// TEST: control: a function-typed parameter beside a writing argument
+// Lead leftover 1 for lane w (L10): a parameter cannot be rebound, so it stays inert (no temporary).
+// Decision 6, RULING.md R1 (e): a serial write is ordered against every read of its storage; LEAD.md L10: reading a
+// name that can be rebound is an evaluation, read where it is written.
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+function ap(fn, q: Int64) -> Int64 = fn(1) + q
+function h(fn, k: Int64) -> Int64 = 1 + ap(fn, bump(cnt)) + k
+let r = h(lambda(x: Int64) -> x * 7, 0)
+// EXPECT: cnt = [1]
+// EXPECT: r = 9

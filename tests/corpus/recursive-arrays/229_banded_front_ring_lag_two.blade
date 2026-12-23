@@ -1,0 +1,18 @@
+// TEST: A banded front ring hands two rows down and keeps one cell
+// Bands of 5 rows and blocks of 16 fronts (the factors' chunk edges); the last band has one row.
+type R = Idx<41>
+type C = Idx<90>
+type Rows = Chunked<R, 5>
+type Cols = Chunked<C, 16>
+type Grid = <Rows, Cols>
+
+function kept_point() -> Int64 = {
+    let rec t: Array<Int64 like Grid> =
+        match t with
+        | zero -> zero
+        | h :: (i, j) where omp -> h ::
+            (h(i - 2, j) * 31 + h(i - 1, j - 1) * 5 + h(i, j - 1) * 17 + Int64(i) * 7 + Int64(j) + 1) % 1000003
+    t(40, 73)
+}
+let point = kept_point()
+// EXPECT: point = 319218

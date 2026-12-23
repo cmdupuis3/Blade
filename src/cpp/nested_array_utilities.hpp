@@ -1059,10 +1059,25 @@ namespace nested_array_utilities {
     template<typename T>
     inline std::complex<T> conj_scalar(const std::complex<T>& x) { return std::conj(x); }
 
+    // The negative of a cell: `-v` where T has one, member by member for a tuple. A cell with neither (a String, a
+    // struct) reaches this only as the arm canon_transform instantiates and never runs: a SYMMETRIC table of them is
+    // read through the same helper (gap G502), and the generator refuses an antisymmetric one.
+    template<typename T, typename = void> struct has_negation : std::false_type {};
+    template<typename T> struct has_negation<T, std::void_t<decltype(-std::declval<const T&>())>> : std::true_type {};
+    template<typename T>
+    inline T negate_cell(const T& v) {
+        if constexpr (has_negation<T>::value) return T(-v);
+        else return v;
+    }
+    template<typename... Ts>
+    inline std::tuple<Ts...> negate_cell(const std::tuple<Ts...>& v) {
+        return std::apply([](const Ts&... xs) { return std::tuple<Ts...>(negate_cell(xs)...); }, v);
+    }
+
     // negate_pool: dst[i] = -src[i] over the contiguous pool. dst and src share shape (same cardinality n); n is supplied by the caller.
     template<typename T>
     void negate_pool(T* dst, const T* src, size_t n) {
-        for (size_t i = 0; i < n; i++) dst[i] = -src[i];
+        for (size_t i = 0; i < n; i++) dst[i] = negate_cell(src[i]);
     }
 
     // conjugate_pool: dst[i] = conj(src[i]) over the contiguous pool.
@@ -1194,7 +1209,7 @@ namespace nested_array_utilities {
     inline T canon_transform(const T& val, int parity, ReadTransform tf) {
         switch (tf) {
             case ReadTransform::Identity:        return val;
-            case ReadTransform::NegateOnSwap:    return parity ? T(-val) : val;
+            case ReadTransform::NegateOnSwap:    return parity ? negate_cell(val) : val;
             case ReadTransform::ConjugateOnSwap: return parity ? conj_scalar(val) : val;
         }
         return val;

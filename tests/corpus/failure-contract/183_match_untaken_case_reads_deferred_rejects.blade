@@ -1,0 +1,19 @@
+// TEST: Match Untaken Case Reads Deferred (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 match arms (lead ruling L2);
+// RULING R3 (no failure from a position no evaluation reaches) and R1 (a).
+// A `match` case forces g, and nothing else in the statement does (S2's
+// b01). The interpreter evaluates only the matched case (r = 0, g neither
+// evaluated nor printed); the C++ and LLVM lanes forced g at the statement
+// and failed with its division by zero. Refused at lowering in every lane
+// (BL6002), like the `if` rule; force g before the `match`.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 1 / v
+let r = match z(0) with
+    | 0 -> 0
+    | _ -> g(0)
+// ERROR: BL6002 @ 13:1
+// ERROR-CONTAINS: a `match` value whose case forces the deferred computation `g`
+// REJECT-AT: lower

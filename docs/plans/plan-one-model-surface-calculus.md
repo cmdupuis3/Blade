@@ -1,6 +1,6 @@
 # Plan: one model, one calculus — making the tower a theory
 
-Status: **ALL EIGHT ITEMS ADDRESSED 2026-10-12** on `feat/one-model-surface-calculus`.
+Status: **ALL EIGHT ITEMS ADDRESSED 2026-10-12**, ON MASTER (b553a702; built on `feat/one-model-surface-calculus`).
 Items 1–2 built (`proofs/BladeObject.v` 40, `proofs/BladeSurface.v` 68). Items 3–7 built
 by five Opus agents, each file independently reviewed by an adversarial Opus reviewer
 and revised against every finding (`BladeTransport.v` 103, `BladeAttain.v` 115 — partial,

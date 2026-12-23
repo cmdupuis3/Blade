@@ -1,0 +1,11 @@
+// TEST: An Explicit Compute On A Statement's Spine Beside An Operation That May Fail
+// Survey S4 entry "Refusals that are (i) only" (T18, lifted by lane c); RULING R2, R1 (a): `q |> compute` is
+// evaluated before the statement, ahead of `10 / k`; on this completing run the value is the same in
+// every lane. (It was refused, BL7004.)
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [2]
+let q = method_for(a) <@> lambda(v) -> 10 / v
+function h1(p: Array<Int64 like Row>) -> Int64 = p(0)
+function run(k: Int64) -> Int64 = h1(q |> compute) + 10 / k
+let r = run(5)
+// EXPECT: r = 7

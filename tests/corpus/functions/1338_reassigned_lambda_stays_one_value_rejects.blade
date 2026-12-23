@@ -1,0 +1,10 @@
+// TEST: a reassigned lambda binding stays one value (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: the parameter is declared Float32 but the argument is Float64
+// Design-finding note 3 (formalism 4.3): a name that is assigned holds several
+// values of one type, so it is not the declaration of any one of them.
+let f = lambda(v) -> v + 1.0
+let a = f(1.5)
+f = lambda(v) -> v * 2.0
+let b = f(2.5)
+let c = f(Float64(2.5))

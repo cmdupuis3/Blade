@@ -1,0 +1,15 @@
+// TEST: Writing A Returned Copy Leaves A Borrowed Array Alone
+// `g` is uncomputed and borrows `arr` to the end of the program. The write goes
+// to the copy `whole()` handed back, so it is accepted and `g` reads `arr`'s cells
+// (formalism 10.2; it was refused BL4005 while the two shared storage).
+type I = Idx<3>
+let mut arr: Array<Float64 like I> = [1.0, 2.0, 3.0]
+function whole() = arr
+let g = method_for(arr) <@> lambda(x) -> x * 10.0
+let mut w = whole()
+w(0) = 100.0
+let r = g(0)
+// EXPECT: arr = [1.0, 2.0, 3.0]
+// EXPECT: w = [100.0, 2.0, 3.0]
+// EXPECT: r = 10.0
+// EXPECT: g = [10.0, 20.0, 30.0]

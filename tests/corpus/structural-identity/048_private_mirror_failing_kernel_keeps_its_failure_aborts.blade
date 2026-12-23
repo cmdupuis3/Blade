@@ -1,0 +1,11 @@
+// TEST: Private Mirror Failing Kernel Keeps Its Failure (aborts)
+// The kernel divides by a difference that is zero at the pairs (0, 2) and
+// (2, 0): prodsum(z_0, z_2) is 384. A kernel that can fail certifies
+// nothing (which failure of a statement is reported is not specified, but
+// that it fails is): the certificate reads the body as written and declines,
+// so the dense application fails in every lane, with the gate on or off.
+type I = Idx<3>
+type J = Idx<128>
+let Z: Array<Int64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Int64(i) + 1 |> compute
+let R: Array<Int64 like I, I> = method_for(Z, Z) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) / (prodsum(a, b) - 384) |> compute
+// ABORT: BL8013

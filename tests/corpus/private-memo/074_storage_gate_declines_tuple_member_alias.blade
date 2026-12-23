@@ -1,0 +1,17 @@
+// TEST: private-memo 074 the storage gate looks through a returned tuple's members
+// Lead ruling L26: `both` returns a tuple whose first member is `arr` itself (not storage it allocates), and the
+// program writes, so `private-memo v1` declines `g`; the values are the memo-off run's.
+type I = Idx<4>
+let mut arr: Array<Int64 like I> = [1, 2, 3, 4]
+let g = method_for(arr) <@> lambda(v) -> v * 10
+function both() -> (Array<Int64 like I>, Int64) = (arr, 7)
+function rd(i: Nat<I>) -> Int64 = g(i)
+let a = rd(1)
+let (h, k) = both()
+let mut tally: Array<Int64 like I> = [0, 0, 0, 0]
+tally(0) = h(1) + k
+let b = rd(1)
+let t = tally(0)
+// EXPECT: a = 20
+// EXPECT: b = 20
+// EXPECT: t = 9

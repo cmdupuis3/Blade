@@ -11,8 +11,8 @@
 //     let K: Array<Float64 like G, G> = lie.killing(c)   // ascribe, then m.eigh(K)
 //
 // CONVENTIONS. A generator stack is `Array<T like G, D, D>`: `L(a)` is the a-th
-// matrix by dimensional currying. Products are `gram(p, qᵀ)` (p·q), the one
-// matrix product the AD lane differentiates (`m.matmul` is forward-only today).
+// matrix by dimensional currying. Products are `gram(p, qᵀ)` (p·q), which takes
+// any extents; `m.matmul` needs an operand with a declared shape.
 // `structure_constants` divides by ‖L_k‖²_F, so it is exact for a
 // Frobenius-ORTHOGONAL basis -- what `m.svd` / `m.eigh` return -- and only a
 // projection for a general one; `closure_defect` makes the same assumption.
@@ -24,6 +24,8 @@
 // excluded) kernel two-sample distances of §3.2 of the plan, spelled as sample
 // × sample outer products (`method_for(x, y)` over rows) so they stay generic;
 // at large n the three-`gram` spelling is the BLAS route -- see the corpus.
+// Each sum folds its deferred pair map (`axes = 2`), so no sample × sample matrix
+// is ever stored.
 // The `_paired` forms are for y(a) = g·x(a) (the cross diagonal dropped too);
 // `mmd2_poly_v` is offered because it IS the sample moment-matching distance
 // (B2.2). A V-statistic over paired samples is biased toward the identity
@@ -120,12 +122,9 @@ function sqnorms(x: T^2) -> T^1 = method_for(x) <@> lambda(row: T^1) -> prodsum(
 function mmd2_poly_u(x: T^2, y: T^2, c: Float64, k: Int64) -> T^0 = {
     let n = Float64(extents(x)[0])
     let m = Float64(extents(y)[0])
-    let kxx = method_for(x, x) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k |> compute
-    let kyy = method_for(y, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k |> compute
-    let kxy = method_for(x, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k |> compute
-    let sxx = reduce(reduce(kxx, (+)), (+))
-    let syy = reduce(reduce(kyy, (+)), (+))
-    let sxy = reduce(reduce(kxy, (+)), (+))
+    let sxx = reduce(method_for(x, x) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    let syy = reduce(method_for(y, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    let sxy = reduce(method_for(x, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
     let dxx = reduce(method_for(sqnorms(x)) <@> lambda(v: T^0) -> (c + v) ^ k |> compute, (+))
     let dyy = reduce(method_for(sqnorms(y)) <@> lambda(v: T^0) -> (c + v) ^ k |> compute, (+))
     (sxx - dxx) / (n * (n - 1.0)) + (syy - dyy) / (m * (m - 1.0)) - 2.0 * sxy / (n * m)
@@ -142,12 +141,9 @@ function mmd2_gauss_u(x: T^2, y: T^2, sigma: Float64) -> T^0 = {
     let n = Float64(extents(x)[0])
     let m = Float64(extents(y)[0])
     let s2 = sigma * sigma
-    let kxx = method_for(x, x) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2) |> compute
-    let kyy = method_for(y, y) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2) |> compute
-    let kxy = method_for(x, y) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2) |> compute
-    let sxx = reduce(reduce(kxx, (+)), (+))
-    let syy = reduce(reduce(kyy, (+)), (+))
-    let sxy = reduce(reduce(kxy, (+)), (+))
+    let sxx = reduce(method_for(x, x) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2), (+), axes = 2)
+    let syy = reduce(method_for(y, y) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2), (+), axes = 2)
+    let sxy = reduce(method_for(x, y) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2), (+), axes = 2)
     (sxx - n) / (n * (n - 1.0)) + (syy - m) / (m * (m - 1.0)) - 2.0 * sxy / (n * m)
 }
 
@@ -175,12 +171,9 @@ function gauss_hessian_pair(xa: T^1, axa: T^1, xb: T^1, axb: T^1, s2: Float64) -
 function mmd2_poly_v(x: T^2, y: T^2, c: Float64, k: Int64) -> T^0 = {
     let n = Float64(extents(x)[0])
     let m = Float64(extents(y)[0])
-    let kxx = method_for(x, x) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k |> compute
-    let kyy = method_for(y, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k |> compute
-    let kxy = method_for(x, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k |> compute
-    let sxx = reduce(reduce(kxx, (+)), (+))
-    let syy = reduce(reduce(kyy, (+)), (+))
-    let sxy = reduce(reduce(kxy, (+)), (+))
+    let sxx = reduce(method_for(x, x) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    let syy = reduce(method_for(y, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    let sxy = reduce(method_for(x, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
     sxx / (n * n) + syy / (m * m) - 2.0 * sxy / (n * m)
 }
 
@@ -191,12 +184,9 @@ function mmd2_poly_v(x: T^2, y: T^2, c: Float64, k: Int64) -> T^0 = {
 /// is unbiased for MMD²(P, g_#P) (RIGOR.md B2.6). It can be negative.
 function mmd2_poly_u_paired(x: T^2, y: T^2, c: Float64, k: Int64) -> T^0 = {
     let n = Float64(extents(x)[0])
-    let kxx = method_for(x, x) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k |> compute
-    let kyy = method_for(y, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k |> compute
-    let kxy = method_for(x, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k |> compute
-    let sxx = reduce(reduce(kxx, (+)), (+))
-    let syy = reduce(reduce(kyy, (+)), (+))
-    let sxy = reduce(reduce(kxy, (+)), (+))
+    let sxx = reduce(method_for(x, x) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    let syy = reduce(method_for(y, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
+    let sxy = reduce(method_for(x, y) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k, (+), axes = 2)
     let dxx = reduce(method_for(sqnorms(x)) <@> lambda(v: T^0) -> (c + v) ^ k |> compute, (+))
     let dyy = reduce(method_for(sqnorms(y)) <@> lambda(v: T^0) -> (c + v) ^ k |> compute, (+))
     let dxy = reduce(method_for(zip(x, y)) <@> lambda(a: T^1, b: T^1) -> (c + prodsum(a, b)) ^ k |> compute, (+))
@@ -209,12 +199,9 @@ function mmd2_poly_u_paired(x: T^2, y: T^2, c: Float64, k: Int64) -> T^0 = {
 function mmd2_gauss_u_paired(x: T^2, y: T^2, sigma: Float64) -> T^0 = {
     let n = Float64(extents(x)[0])
     let s2 = sigma * sigma
-    let kxx = method_for(x, x) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2) |> compute
-    let kyy = method_for(y, y) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2) |> compute
-    let kxy = method_for(x, y) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2) |> compute
-    let sxx = reduce(reduce(kxx, (+)), (+))
-    let syy = reduce(reduce(kyy, (+)), (+))
-    let sxy = reduce(reduce(kxy, (+)), (+))
+    let sxx = reduce(method_for(x, x) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2), (+), axes = 2)
+    let syy = reduce(method_for(y, y) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2), (+), axes = 2)
+    let sxy = reduce(method_for(x, y) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2), (+), axes = 2)
     let dxy = reduce(method_for(zip(x, y)) <@> lambda(a: T^1, b: T^1) -> gauss_kernel(a, b, s2) |> compute, (+))
     ((sxx - n) + (syy - n) - 2.0 * (sxy - dxy)) / (n * (n - 1.0))
 }

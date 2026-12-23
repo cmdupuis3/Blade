@@ -1,0 +1,30 @@
+// TEST: Rebound Names As Tuple Members Before A Rebinding Member
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer N1 (lane i2); LEAD.md L10 (corrected), L20; RULING R1 (a), (e).
+// A name that an assignment REBINDS is read where it is written: an earlier argument
+// naming it is the value from before a later argument's rebinding.
+// A tuple evaluates its members at construction, left to right (formalism 10.2): (arr3, swap3(1),
+// arr3(0)) holds the OLD array, (x, setx(1), other(0)) the old x. r = 30107, r2 = 30100; the C++
+// lane's member-ordered tuple gave 70107 and 70100.
+// ----------------------------------------------------------------------------
+type One = Idx<1>
+function rd3(a: Array<Int64 like One>, k: Int64, s: Int64) -> Int64 = a(0) * 10000 + k * 100 + s
+let mut arr3: Array<Int64 like One> = [3]
+let mut other: Array<Int64 like One> = [0]
+function rds(a: Int64, k: Int64, s: Int64) -> Int64 = a * 10000 + k * 100 + s
+let mut x: Int64 = 3
+function swap3(q: Int64) -> Int64 = { arr3 = [7]
+    q }
+function setx(q: Int64) -> Int64 = { x = 7
+    q }
+let t = (arr3, swap3(1), arr3(0))
+let r = rd3(t[0], t[1], t[2])
+let u = (x, setx(1), other(0))
+let r2 = rds(u[0], u[1], u[2])
+// EXPECT: arr3 = [7]
+// EXPECT: other = [0]
+// EXPECT: x = 7
+// EXPECT: t = ([3], 1, 7)
+// EXPECT: r = 30107
+// EXPECT: u = (3, 1, 0)
+// EXPECT: r2 = 30100

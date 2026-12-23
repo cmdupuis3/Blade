@@ -1,0 +1,13 @@
+// TEST: a callback that returns its argument hands back a copy
+// `h(G)` is the caller's own storage whatever `h` returns (formalism 2.7, ledger G364;
+// refused BL4005 while it aliased), through one forwarding call too.
+let G: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+function f(h: (Array<Float64 like Idx<3>>) -> Array<Float64 like Idx<3>>) -> Float64 = {
+    let t = h(G)
+    t(0) = 9.0
+    t(0)
+}
+function g2(h: (Array<Float64 like Idx<3>>) -> Array<Float64 like Idx<3>>) -> Float64 = f(h)
+let r = g2(lambda(a) -> a)
+// EXPECT: r = 9.0
+// EXPECT: G = [1.0, 2.0, 3.0]

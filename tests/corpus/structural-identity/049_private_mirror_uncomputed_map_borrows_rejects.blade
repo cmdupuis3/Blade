@@ -1,0 +1,12 @@
+// TEST: Private Mirror Uncomputed Dense Map Still Borrows (rejects)
+// An uncomputed map under a dense ascription has no storage of its own and
+// borrows its operands, as before: a write to Q between the binding and a
+// later use is refused. The mirror takes computed applications only (a
+// triangle would be a snapshot), so the borrow rule is unchanged.
+type I = Idx<3>
+type J = Idx<128>
+let mut Q: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let D: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b)
+Q(0, 0) = 101.0
+let d = D(0, 1)
+// ERROR: BL4005

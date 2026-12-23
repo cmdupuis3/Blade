@@ -1,0 +1,17 @@
+// TEST: Covariance Function Claim Proved
+// CLAUDE.md's covariance, as a FUNCTION over abstract rows: its
+// elementwise arithmetic is implicit lifting (each `-` and `*` over a T^1
+// parameter is a map or a co-iteration), which both claim tools now read
+// cellwise, so `comm(a, b)` is PROVED by the ring normal form (equal as
+// polynomials), not merely trusted. `blade plan` says so; the values are
+// the dense ones.
+function mean1(row: T^1) -> T^0 = reduce(row, (+)) / Float64(extents(row))
+function covariance(a: T^1, b: T^1) where comm(a, b) = mean1((a - mean1(a)) * (b - mean1(b)))
+let X: Array<Float64 like Idx<3>, Idx<4>> = [[1.0, 2.0, 0.5, 3.0], [2.0, -1.0, 4.0, 0.0], [0.5, 0.25, 1.0, 2.0]]
+let C = object_for(covariance) <@> (X, X) |> compute
+let c01 = C(0, 1)
+let c10 = C(1, 0)
+let c22 = C(2, 2)
+// EXPECT: c01 = -1.53125
+// EXPECT: c10 = -1.53125
+// EXPECT: c22 = 0.44921875

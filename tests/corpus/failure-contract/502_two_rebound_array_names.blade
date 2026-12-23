@@ -1,0 +1,24 @@
+// TEST: Two Rebound Array Names Before One Rebinding Argument
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer N1 (lane i2); LEAD.md L10 (corrected), L20; RULING R1 (a), (e).
+// A name that an assignment REBINDS is read where it is written: an earlier argument
+// naming it is the value from before a later argument's rebinding.
+// rd4b(arr3, arr4, swapb(1), arr4(0)) where swapb rebinds both: 3, 4, 1, then the new arr4 cell 8:
+// r = 3040108 (the C++ lane gave 7080108).
+// ----------------------------------------------------------------------------
+type One = Idx<1>
+function rd3(a: Array<Int64 like One>, k: Int64, s: Int64) -> Int64 = a(0) * 10000 + k * 100 + s
+let mut arr3: Array<Int64 like One> = [3]
+let mut other: Array<Int64 like One> = [0]
+function swap3(q: Int64) -> Int64 = { arr3 = [7]
+    q }
+function rd4b(a: Array<Int64 like One>, b: Array<Int64 like One>, k: Int64, s: Int64) -> Int64 = a(0) * 1000000 + b(0) * 10000 + k * 100 + s
+let mut arr4: Array<Int64 like One> = [4]
+function swapb(q: Int64) -> Int64 = { arr3 = [7]
+    arr4 = [8]
+    q }
+let r = rd4b(arr3, arr4, swapb(1), arr4(0))
+// EXPECT: arr3 = [7]
+// EXPECT: other = [0]
+// EXPECT: arr4 = [8]
+// EXPECT: r = 3040108

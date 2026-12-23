@@ -20,10 +20,102 @@
          RID, so this property never materializes.
          See docs/plan-compile-speed.md "Building for speed" for the command. -->
     <PublishReadyToRun Condition="'$(RuntimeIdentifier)' != ''">true</PublishReadyToRun>
+
+    <!-- NOTE SITE 1 of TAILCALLS-OFF (grep the tag for the rest). Three switches the
+         owner decided on 2026-11-30 (decisions round, K22 / K23 / D13).
+
+         Tailcalls=false (K23): the compiler is built WITHOUT F# tail calls. A `tail.`
+         call whose callee takes more stack-argument slots than its caller does not
+         reuse the frame cheaply: the runtime routes it through its tail-call helper
+         (RuntimeHelpers.DispatchTailCalls, visible in a stack trace), and the base
+         build carried 13,323 `tail.` prefixes in 10,376 methods. Measured: `blade check`
+         about 30 % faster. THE PRICE: every recursion that used to reuse its frame
+         through a tail call now grows the stack: mutual recursion and continuation
+         hand-offs (a function calling ITSELF in tail position is still compiled to a
+         jump). The compiler runs on a 256 MB stack (src/Runtime.fs largeStackBytes) and
+         the recursions over user-sized structure ask StackGuard (src/StackGuard.fs) at
+         their head, which turns a too-deep program into the diagnostic BL7006 instead
+         of a dead process (0xC00000FD). WHEN SOMETHING GOES WRONG: a raw "Stack
+         overflow." trace names the recursion in its repeated block; give that
+         function a `StackGuard.check` line and a TAILCALLS-OFF note, or make it a
+         loop. `[<TailCall>]` no longer says anything about stack use ACROSS functions.
+
+         TieredPGO=false (K22): no tier-1 instrumentation pass in the JIT. Blade is a
+         short batch process that rarely runs long enough to profit from the profile
+         it pays to collect. Measured on the borrow tip: `blade check` 4 to 6 % less
+         CPU on the reference programs. If a LONG in-process run (`blade test`,
+         `ide serve`, the REPL) gets slower, this is the switch to look at first.
+
+         TreatWarningsAsErrors (D13): a warning of the default set fails the build
+         (the build has stayed at 0 warnings by hand until now). NuGet advisory
+         warnings (NU1900-NU1905: a vulnerability notice about a package, published
+         from outside) stay warnings, so an outside advisory cannot break a build.
+         The opt-in warning codes: the table below (K14). -->
+    <Tailcalls>false</Tailcalls>
+    <TieredPGO>false</TieredPGO>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1900;NU1901;NU1902;NU1903;NU1904;NU1905</WarningsNotAsErrors>
+    <!-- NULLNESS (K15): F# nullness checking (the compiler switch checknulls). A value that can be null carries
+         `| null` from the .NET API that produces it to the one place that decides what null means
+         there (src/Nullness.fs holds the places that repeat); its warnings (FS3261, FS3264) fail the
+         build like any other. -->
+    <Nullable>enable</Nullable>
+
+    <!-- THE OPT-IN WARNINGS (K14, deep review 2, K round 2026-12-03). Every code the F# 10
+         compiler (fsc 15.2.400) has but does not report as a warning by default: the
+         off-by-default list (CompilerDiagnostics.fs, PhasedDiagnostic.IsEnabled), the
+         level-5 codes (the SDK's WarningLevel is 3) and the info codes the build prints but
+         never fails on. Each is ON (in WarnOn below: a new site fails the build, and no
+         #nowarn or NoWarn hides one) or LEFT OFF with its reason. Counts are the distinct
+         sites in this project when the decision was made; the oracle projects carry the
+         same WarnOn list. To re-count a LEFT OFF code: set the environment variable WarnOn
+         to it and build with -p:TreatWarningsAsErrors=false.
+
+         ON, no site:  21 recursive use checked at runtime; 22 let rec evaluated out of
+                       order; 3186 damaged F# metadata in a reference; 3395 op_Implicit at a
+                       method argument; 3582 function shadows a union case; 3878 attribute
+                       not valid on a union case with fields.
+         ON, fixed:    3370 ref-cell `!` / `:=` (2); 3388 / 3389 implicit int to int64 (3);
+                       3390 badly formed XML doc (2); 3520 `///` on no declaration (15, info);
+                       3570 `_` both a discard and `_.Member` in one scope (6); 3559 a type
+                       inferred as obj (23: a type annotation at the site); 52 a defensive
+                       copy of a struct (18: the struct bound to a local first, or
+                       Result.isOk / isError for `.IsOk` on a call's result); 3886 a list
+                       of one tuple, `[ a, b ]` (183, info: written `[ (a, b) ]`); 1182 an
+                       unused value (164: a dead local deleted, an unused parameter of a
+                       fixed signature renamed `_name`, an unused pattern variable `_`, a
+                       right-hand side that can raise kept evaluated); 3366 the old index
+                       syntax `arr.[i]` (3815 here, 1375 in the oracles: `arr[i]`, and an
+                       argument written `f (arr[i])`, never `f arr[i]`).
+
+         LEFT OFF:
+           3579 untyped interpolation hole (12701): a typed specifier formats differently
+                (%f, %A are not ToString), and these strings ARE the emitted C++ / LLVM text
+                and the diagnostics; the untyped hole is the ToString the code means.
+           3180 mutable local captured by a closure becomes a ref cell (687): every site
+                read is an intended accumulator or flag a local closure updates; the cell
+                costs one allocation per call of the enclosing function, never per element;
+                explicit `ref` would rewrite every read and write of 687 locals for nothing.
+           3517 [<InlineIfLambda>] value not a lambda (277): 269 sites hand a partial
+                application to FSharp.Core's List.map / Option.map; the 8 others are the
+                standalone compiled copies of our own inline helpers (TypedBuilder,
+                admission, ParserCore >>=, StackGuard.at / checkWith), which no edit silences.
+           3560 copy-and-update that sets every field (30): `{ p with .. }` is the code
+                base's carry-along idiom (IRProgram.DeclSpans is carried that way); the
+                construction form would stop carrying a field added later.
+           1178 type silently not structurally comparable (94): [<NoComparison>] would
+                restate what every use already enforces (compare or a Set over such a type
+                is an error) and would be owed by every future record holding a Dictionary,
+                a ResizeArray or a function. -->
+    <WarnOn>$(WarnOn);21;22;52;1182;3186;3366;3370;3388;3389;3390;3395;3520;3559;3570;3582;3878;3886</WarnOn>
   </PropertyGroup>
 
   <ItemGroup>
     <Compile Include="src/Runtime.fs" />
+    <!-- The knob registry (deep review 2, K16): every environment variable the
+         compiler, its programs and the harness read, with the shared parsers.
+         First of the files that read a knob, so each can name its entry. -->
+    <Compile Include="src/Knobs.fs" />
     <!-- Platform abstraction: the one module that knows how the host OS
          spells toolchain artifacts (exe/obj/shared-lib extensions, the MPI
          link line, libm's name, install-prefix library search). Dependency-
@@ -51,7 +143,23 @@
          renderers. Needs only Ast.Span; every later phase constructs
          these directly. -->
     <Compile Include="src/Diagnostics.fs" />
+    <!-- The stack guard (TAILCALLS-OFF, decisions round 2026-11-30): the one
+         question every recursion over user-sized structure asks at its head,
+         and the coded diagnostic (BL7006) it raises instead of a dead process.
+         Needs only Ast.Span and Diagnostics, so the parser can call it. -->
+    <Compile Include="src/StackGuard.fs" />
+    <!-- The failure channel (K17): one raising function per kind of failure (user, internal,
+         environment), all over Diagnostics.BladeDiagnosticException; an internal failure is
+         recorded in the stack guard's ledger, so a catch-all cannot swallow it. -->
+    <Compile Include="src/Failure.fs" />
+    <!-- Nullness (K15): the repeated places where a .NET null meets the compiler's own types (the
+         null-or-empty patterns, Process.Start, the Path name helpers, a JSON string's text, `boxed`);
+         after Failure.fs, so a cannot-be-null arm raises through the failure channel. -->
+    <Compile Include="src/Nullness.fs" />
+    <!-- The stable, injective printer of a structural cache key (K17), in place of `%A`. -->
+    <Compile Include="src/StableKey.fs" />
     <Compile Include="src/Types.fs" />
+    <Compile Include="src/StructuralTransform.fs" />
     <!-- Effect summaries + the optimization decision record (plan-fortran-
          killer-2.md section 3, P0): needs only Ast.Span, read by IR.fs
          (IRCallable.Effects), TypeEnv/TypeCheck (computation), IRMono and
@@ -142,6 +250,9 @@
          gather read it instead of scanning for the shape themselves. -->
     <Compile Include="src/IRAccess.fs" />
     <Compile Include="src/IRLift.fs" />
+    <!-- A projection of a named wholly-deferred tuple is its member (gap G326):
+         the IR normalization Lowering runs before its write judgments. -->
+    <Compile Include="src/IRDeferredTupleProj.fs" />
     <Compile Include="src/IRMono.fs" />
     <!-- The closed purity/totality whitelist (G35 row slots, G7 threaded
          joins), lane-neutral so the optimizer's sibling-fold pass and the C++
@@ -152,13 +263,58 @@
          Rocq `cost` record. Pure; reads IRTotality's scalar classes. Before
          Optimize, whose realization records and recompute selection use it. -->
     <Compile Include="src/CostModel.fs" />
+    <!-- The length of a loop the `omp` licence covers, in plain cells (G430):
+         the C++ generator keeps the serial form under the cutoff. Reads
+         CostModel's cell counts. -->
+    <Compile Include="src/LoopLength.fs" />
+    <!-- The optimizer, split by plan family (cleanup K19): each Optimize<Family>.fs
+         depends only on the files above it; Optimize.fs, LAST, is the pipeline
+         driver plus the surface other files name as `Optimize.<name>` (the
+         families' re-exports). -->
+    <Compile Include="src/OptimizeGates.fs" />
+    <Compile Include="src/OptimizeAnalysis.fs" />
+    <!-- The plan types every plan table holds (K8); the per-compilation object of the tables. -->
+    <Compile Include="src/OptimizePlans.fs" />
+    <Compile Include="src/OptimizeStorage.fs" />
+    <Compile Include="src/OptimizeCse.fs" />
+    <Compile Include="src/OptimizePoolReuse.fs" />
+    <Compile Include="src/OptimizeFreezeIdiom.fs" />
+    <Compile Include="src/OptimizeHoist.fs" />
+    <Compile Include="src/OptimizeAdvisories.fs" />
+    <Compile Include="src/OptimizeHotRow.fs" />
+    <Compile Include="src/OptimizeEpilogueLegs.fs" />
+    <Compile Include="src/OptimizeMemberHoist.fs" />
+    <Compile Include="src/OptimizeCompaction.fs" />
+    <Compile Include="src/OptimizeEquiJoin.fs" />
+    <Compile Include="src/OptimizeCompactRows.fs" />
+    <Compile Include="src/OptimizeOrbit.fs" />
+    <Compile Include="src/OptimizeGroupAgg.fs" />
+    <Compile Include="src/OptimizeSliceWrites.fs" />
+    <Compile Include="src/OptimizeRecFold.fs" />
+    <Compile Include="src/OptimizeSiblingFolds.fs" />
+    <Compile Include="src/OptimizePartialRow.fs" />
+    <Compile Include="src/OptimizeComputeElision.fs" />
+    <Compile Include="src/OptimizeDecompact.fs" />
+    <Compile Include="src/OptimizeCallElision.fs" />
+    <Compile Include="src/OptimizeTranspose.fs" />
+    <Compile Include="src/OptimizeInPlace.fs" />
+    <Compile Include="src/OptimizeStreaming.fs" />
+    <Compile Include="src/OptimizeAssemblyDest.fs" />
+    <Compile Include="src/OptimizeRowDest.fs" />
+    <Compile Include="src/OptimizeRecompute.fs" />
+    <Compile Include="src/OptimizeSiblingMaps.fs" />
+    <Compile Include="src/OptimizeLateRewrites.fs" />
     <Compile Include="src/Optimize.fs" />
     <!-- One final-IR private statistic-spool certificate; no provider dependency. -->
     <Compile Include="src/OptimizePrivateSpool.fs" />
     <Compile Include="src/OptimizeSort.fs" />
     <Compile Include="src/OptimizeJoinAgg.fs" />
     <Compile Include="src/OptimizeStreamGroup.fs" />
+    <!-- The private memo v1's PLAN (decision-6 round, L13): reads Optimize's analyses and OptimizeTranspose's
+         never-written closure; runs once per program at the end of Lowering.lowerTypedProgram; the emitters read its table. -->
+    <Compile Include="src/OptimizePrivateMemo.fs" />
     <Compile Include="src/IRPrint.fs" />
+    <Compile Include="src/OptimizePrivateMirror.fs" />
     <Compile Include="src/IRValidate.fs" />
     <!-- Exact ordinary scratch lifetime; consumes final planner ownership and
          emits existing typed pool events before either backend. -->
@@ -323,7 +479,6 @@
          extracts. Needs MLPermSpec (the rank cap) and must precede
          MLElaborate, which runs the judgment at the equiv/galilean seam. -->
     <Compile Include="src/ml/compiler/MLPerm.fs" />
-    <Compile Include="src/ml/compiler/MLElaborate.fs" />
     <!-- PPL compiler layer (Blade.Ppl.*): moment/comoment formers and
          declared independence, elaborated to plain Blade source. Lives
          under src/ppl/compiler/; the MomentAlgebra reference project is a
@@ -337,6 +492,8 @@
          expression-level elaborators. Needs Ast, StaticEval and Diagnostics only; must precede PplElaborate, the
          first consumer in compile order. -->
     <Compile Include="src/ElabShapes.fs" />
+    <!-- MLElaborate follows the shape oracle: an ML op's width is its operands' (ElabShapes.shapeOf, G484). -->
+    <Compile Include="src/ml/compiler/MLElaborate.fs" />
     <Compile Include="src/ppl/compiler/PplElaborate.fs" />
     <!-- Linear-algebra dispatch classification (Phase 5 of
          docs/plan-cpp-perf-exploitation.md): IR node / loop-nest shape ->
@@ -384,23 +541,55 @@
     <Compile Include="src/sgs/compiler/SgsElaborate.fs" />
     <Compile Include="src/IndexTypeValidator.fs" />
     <Compile Include="src/Unify.fs" />
+    <!-- TypedBuilder.fs: the `typed { }` error-or-continue builder over Unify's TypeResult (opened by the type checker). -->
+    <Compile Include="src/TypedBuilder.fs" />
     <Compile Include="src/TypeEnv.fs" />
     <Compile Include="src/Zonk.fs" />
-    <!-- The type checker, six layers in dependency order. TypeCheckIde.fs
-         (AsyncLocal side-channels) precedes everything that writes them;
-         TypeLower.fs (surface-type lowering) and TypeCheckSupport.fs
-         (capture/pattern/dispatch helpers) feed TypeCheckInfer.fs, the
-         atomic ~13k-line inferExpr..checkDecl rec-chain. TypeCheckValidate.fs
-         holds the post-zonk sweeps. TypeCheck.fs (checkModule/checkProgram/
-         typeCheck) keeps the public module name and must stay last: its
-         driver registers the DeduceRep EngineDischarge hook, which needs
-         both DeduceRep.fs and the ML elaborators already compiled. -->
+    <!-- The type checker, in dependency order. TypeCheckIde.fs (AsyncLocal
+         side-channels) precedes everything that writes them; TypeLower.fs
+         (surface-type lowering) and TypeCheckSupport.fs (capture/pattern/
+         dispatch helpers) feed the inference files. The inference chain is
+         OPEN (cleanup round 2, K5): TypeCheckInfer.fs is its recursive core,
+         inferExpr..checkExpr and the rules that recurse back into inferExpr.
+         A group the chain calls goes BEFORE it: with no parameters when it
+         never calls back (TypeCheckInferUnits.fs, the unit and arithmetic
+         result rules; TypeCheckInferApply.fs, the buildApply* stages),
+         otherwise through the chain's entry points, the InferEntries record
+         (TypeCheckInferEntries.fs) TypeCheckInfer builds once as its value
+         `inferEntries` (TypeCheckInferRecArray.fs, the recursive-array
+         desugar; TypeCheckInferArrayOps.fs, the array-operation rules;
+         TypeCheckInferIntrinsics.fs, the scalar intrinsics;
+         TypeCheckInferArith.fs, the arithmetic judgment;
+         TypeCheckInferReduce.fs, the reduce rules). A group that only
+         calls the chain goes AFTER it
+         (TypeCheckInferDecl.fs, the declaration checkers).
+         TypeCheckValidate.fs holds the post-zonk sweeps. TypeCheck.fs
+         (checkModule/checkProgram/typeCheck) keeps the public module name and
+         must stay last: its driver registers the DeduceRep EngineDischarge
+         hook, which needs both DeduceRep.fs and the ML elaborators already
+         compiled. -->
     <Compile Include="src/TypeCheckIde.fs" />
     <Compile Include="src/TypeLower.fs" />
     <Compile Include="src/TypeCheckSupport.fs" />
+    <Compile Include="src/TypeCheckInferUnits.fs" />
+    <Compile Include="src/TypeCheckInferApply.fs" />
+    <Compile Include="src/TypeCheckInferEntries.fs" />
+    <Compile Include="src/TypeCheckDomainInduction.fs" />
+    <Compile Include="src/TypeCheckInferRecArray.fs" />
+    <Compile Include="src/TypeCheckInferArrayOps.fs" />
+    <Compile Include="src/TypeCheckInferIntrinsics.fs" />
+    <Compile Include="src/TypeCheckInferArith.fs" />
+    <Compile Include="src/TypeCheckInferReduce.fs" />
     <Compile Include="src/TypeCheckInfer.fs" />
+    <Compile Include="src/TypeCheckInferDecl.fs" />
     <Compile Include="src/TypeCheckValidate.fs" />
     <Compile Include="src/TypeCheck.fs" />
+    <!-- A stage over an uncomputed guard or choice (gap G335, formalism 10.4):
+         the refusal of a `<$>` stage whose law reading and computed reading
+         can differ, over the TYPED tree (the spans of the stage applications
+         live there). Needs TypeCheckSupport.typedExprChildren; called once at
+         the head of Lowering.lowerTypedProgram, before the lane split. -->
+    <Compile Include="src/StageZero.fs" />
     <!-- File-based module resolution: dotted import name -> .blade path, plus
          the transitive closure of an entry file's imports in dependency order.
          Needs Parser (import discovery) and ProviderRegistry/ProviderStatics
@@ -426,6 +615,7 @@
          core, the CUDA/MPI backends, and fusion-tree assembly. CodeGen.fs
          (function/module/program assembly + public entry points) keeps the
          module name and must stay last. -->
+    <Compile Include="src/CodeGenEmitterNames.fs" />
     <Compile Include="src/CodeGenState.fs" />
     <Compile Include="src/CodeGenExprSupport.fs" />
     <!-- The orbit-class fold's recogniser and plan (bench M4): shared by the
@@ -439,6 +629,8 @@
     <!-- Revision reuse (docs/plans/structural/04): the tile PLANNER: which
          bindings tile, and each tile's content key. Needs Fusion's
          bindingCppName; the emission helpers it feeds live in CodeGenState. -->
+    <!-- The exact tile-cache task key (K10 F2, G347): needs IR / Types / StableKey only; its one consumer is CodeGenTiles. -->
+    <Compile Include="src/TileKey.fs" />
     <Compile Include="src/CodeGenTiles.fs" />
     <Compile Include="src/CodeGenBinding.fs" />
     <Compile Include="src/CodeGenPrivateSpool.fs" />
@@ -501,6 +693,8 @@
     <Compile Include="tests/Corpus.fs" />
     <Compile Include="tests/Runner.fs" />
     <Compile Include="tests/InterpDiff.fs" />
+    <Compile Include="tests/BorrowOracle.fs" />
+    <Compile Include="tests/BorrowGen.fs" />
     <Compile Include="tests/Test_Basic.fs" />
     <Compile Include="tests/Test_Loops.fs" />
     <Compile Include="tests/Test_Symmetry.fs" />
@@ -627,6 +821,10 @@
          (NEW vs BLADE_CELL_EPILOGUE=0), plus the LLVM lane's parity. g++. -->
     <Compile Include="tests/CellEpilogueTests.fs" />
     <Compile Include="tests/OwnedMoveTests.fs" />
+    <!-- Cleanup K10: IR.(|ExprShape|) checked against a reflection oracle over
+         IRExpr's fields, over every single-file corpus program that lowers
+         (`blade test ir-traversal`). In-process, no toolchain; standalone only. -->
+    <Compile Include="tests/IRTraversalTests.fs" />
     <Compile Include="tests/PchTests.fs" />
     <!-- Wave 3 (E-G5) threaded let-rec step: the threaded build vs the
          threads-off build by raw bits at fixed team sizes. g++. -->
@@ -669,6 +867,19 @@
     <!-- `blade test docs`: every ```blade block in CLAUDE.md and docs/ checked
          (and run, when it pins values) through the corpus pipeline (Runner). -->
     <Compile Include="tests/DocTests.fs" />
+    <Compile Include="tests/KnobsTests.fs" />
+    <!-- the K10 walker census (part of `blade test ir-traversal`): reads src/
+         from the repository root DocTests finds, so it follows DocTests. -->
+    <Compile Include="tests/IRWalkerCensus.fs" />
+    <Compile Include="tests/EmitterNameTests.fs" />
+    <!-- `blade test stack-guard` (TAILCALLS-OFF): BL7006 in every guarded phase
+         and driver entry, BL8017 for a program's own runaway recursion. -->
+    <Compile Include="tests/StackGuardTests.fs" />
+    <Compile Include="tests/RingProverTests.fs" />
+    <!-- `blade test private-memo-plan`: the private memo v1's record per corpus witness (tests/corpus/private-memo). -->
+    <Compile Include="tests/PrivateMemoTests.fs" />
+    <Compile Include="tests/ExamplesTests.fs" />
+    <Compile Include="tests/TestMap.fs" />
     <Compile Include="tests/RunAll.fs" />
     <!-- The CLI, three layers in dependency order: CliCommands.fs (compile/run/
          check/emit + the REPL loop), CliSelfTests.fs (the `blade test` blocks
@@ -827,6 +1038,10 @@
     </None>
     <None Include="src/cpp/blade_packed_gemm.hpp">
       <Link>cpp/blade_packed_gemm.hpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_band_pipeline.hpp">
+      <Link>cpp/blade_band_pipeline.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Include="src/cpp/blade_tiles.h">

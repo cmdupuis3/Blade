@@ -1,6 +1,8 @@
 // TEST: Partial Map Failure Precedes An Earlier Row Fold Failure (aborts)
-// Streaming would incorrectly reach early_fold_failure on row 0 before the
-// full producer fails on row 1. Both kernels may fail, so PM10 must decline.
+// The full producer fails on row 1 and the fold kernel on row 0, both an integer division by
+// zero (BL8013). Both kernels may fail, so PM10 declines streaming (`blade plan` records it).
+// Which failure the statement reports is unspecified (decision 6, 2026-12-08, R2): the test pins
+// the error line both print, not the frame.
 type R = Idx<2>
 type C = Idx<3>
 function late_producer_failure(v: Float64) -> Float64 = {
@@ -14,4 +16,3 @@ function early_fold_failure(a: Float64, b: Float64) -> Float64 = {
 let M: Array<Float64 like R, C> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
 let rows = reduce(method_for(M) <@> late_producer_failure, early_fold_failure, 7.0)
 // ABORT: error[BL8013]: integer division by zero
-// ABORT: at late_producer_failure

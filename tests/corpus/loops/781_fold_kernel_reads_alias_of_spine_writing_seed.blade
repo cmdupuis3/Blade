@@ -1,0 +1,13 @@
+// TEST: A Fold Kernel Reading An Alias Of Its Spine With A Writing Seed (rejects)
+// Refused at the write (BL4005, formalism 10.2, the borrow): p is an uncomputed
+// map over x; the seed writes x, and both the fold over p and the later read
+// w = p(0) use p after that write. The fold kernel reads p2(0), p2 a top-level
+// alias of the spine p (one alias class); a kernel reads privately where it
+// executes the read, which neither stores p nor ends its borrow. (Gap G235 once
+// folded a snapshot of p here.)
+let mut x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let p = method_for(x) <@> lambda(v) -> v * 2.0
+let p2 = p
+let s = reduce(p, lambda(a, b) -> a + b + p2(0), { x(0) = 10.0; Float64(0) })
+let w = p(0)
+// ERROR: BL4005 @ 10:52

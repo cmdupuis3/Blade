@@ -1,0 +1,19 @@
+// TEST: Computed Tree Alias And Inline Leaves Force Their Inputs
+// `|> compute` of a `<&!>` tree forces each map leaf's deferred inputs under
+// their own names first (gap G284), so `dd` prints. The LLVM lane recognized
+// only a leaf NAMED for a map: a deferred alias leaf (`let a2 = a`) and an
+// inline map leaf forced nothing there, and dd printed in the C++ lane and the
+// interpreter only (round K, lane k10b). Both tree spellings are here.
+type I = Idx<3>
+let xs: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let dd = method_for(xs) <@> lambda(v) -> v * 2.0
+let a = method_for(dd) <@> lambda(v) -> v + 1.0
+let a2 = a
+let b = method_for(xs) <@> lambda(v) -> v - 1.0
+let q = (a2 <&!> b) |> compute
+let ee = method_for(xs) <@> lambda(v) -> v * 3.0
+let q2 = ((method_for(ee) <@> lambda(v) -> v + 1.0) <&!> b) |> compute
+// EXPECT: dd = [2.0, 4.0, 6.0]
+// EXPECT: ee = [3.0, 6.0, 9.0]
+// EXPECT: q = ([3.0, 5.0, 7.0], [0.0, 1.0, 2.0])
+// EXPECT: q2 = ([4.0, 7.0, 10.0], [0.0, 1.0, 2.0])

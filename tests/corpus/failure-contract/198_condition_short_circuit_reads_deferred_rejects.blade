@@ -1,0 +1,18 @@
+// TEST: Condition Short Circuit Reads Deferred (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 short circuit (lead ruling
+// L2); RULING R3 and R1 (a).
+// The right operand of `&&` inside an `if`'s CONDITION forces g; neither arm
+// reads it. With c false the interpreter never evaluates g (r = 0); the
+// compiled lanes forced it at the statement. Before this round the rule
+// judged only arms, so this ran with a lane-dependent print set and failure;
+// now the short circuit is judged wherever it sits. Refused BL6002.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 1 / v
+let c = z(0) > 0
+let r = if (c && g(0) > 0) then 1 else 0
+// ERROR: BL6002 @ 14:1
+// ERROR-CONTAINS: the right operand of `&&` forces the deferred computation `g`
+// REJECT-AT: lower

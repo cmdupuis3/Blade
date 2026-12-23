@@ -1,7 +1,7 @@
 # Blade Proofs
 
 Prose mirror of the machine-checked proof tower in `/proofs/`:
-**2205 theorems**, Rocq 9.0, stdlib only, verified by both `coqc`
+**2468 theorems**, Rocq 9.0, stdlib only, verified by both `coqc`
 and `coqchk`.
 
 Build: `coq_makefile -f _CoqProject -o Makefile && make`.
@@ -10,15 +10,16 @@ Rules of this document:
 
 - The `.v` files are canonical; this document is the map. Every claim here
   names its Coq artifact. Nothing is `Admitted`; there are no axioms.
-- **Nine files sit outside the tower.** Eight in `proofs/reals/` use Coq's
+- **Ten files sit outside the tower.** Eight in `proofs/reals/` use Coq's
   axiomatic real numbers: `BladeSmoothRank.v` (24 theorems),
   `BladeRealCollision.v` (30), `BladeRealDensity.v` (32),
   `BladeRoundingBound.v` (20), `BladeReduceClassification.v` (6),
   `BladeShiftedRounding.v` (16), `BladeShiftedFeedback.v` (68) and
-  `BladeShiftedVariance.v` (39). One in
-  `proofs/floats/`, `BladeBinary64Witness.v` (10), trusts the kernel's
+  `BladeShiftedVariance.v` (39). Two in
+  `proofs/floats/`, `BladeBinary64Witness.v` (10) and
+  `BladeFloatMirrorWitness.v` (4), trust the kernel's
   primitive binary64 evaluation. Each directory has its own `_CoqProject`;
-  all nine are
+  all ten are
   excluded from the count above and from the "no axioms" claim, and are
   described under their own headings near the end, with the axioms named.
 - Scope caveats are stated where the files state them (rank-2 only,
@@ -55,6 +56,28 @@ Rules of this document:
 | Compositional optimization (research) | BladeCompositionalOptimization | fixed-depth frontier coverage and optimality for monotone objectives; reindex/packing laws under assumed bijections, without an antichain bound or a BladeDMWF instantiation |
 | Layout optimization bridge (research) | BladeLayoutOptimizationBridge | argmin over an admissible schedule filter, reusing BladeLayout minimality; traversal legality and resource factorization remain hypotheses |
 | Materialization (research) | BladeMaterialization | bounded finite-buffer readback lifted by congruence to graphs and an unchanged persistent-store effect/snapshot skeleton; no operational retention or lifetime semantics |
+| Structural calls | BladeStructuralCalls | First-occurrence partition, call substitution, canonical reads and checked swap/action normalization |
+| Deferred execution | BladeBorrowExecution | Mutable reads versus finite caches, private compute elimination, detached snapshots and slots written |
+| Borrowed loop bodies | BladeBorrowLoop | A conditional two-pass simulation for arbitrary finite iteration counts |
+| Lexical loop scope | BladeBorrowScope | A scoped continuation permits fresh locals across the equal-dirty shortcut |
+| Borrow graph | BladeBorrowIR | Transitive footprints, mentions, print uses and finite cell evaluation |
+| Stored aliases | BladeStoredAlias | Stable reads from declarations covered by the write graph |
+| Relative actions | BladeRelativeAction | Operand guards, fixed actions, exchange laws and canonical reconstruction |
+| Candidate kernel detector | BladeKernelMirror | A sign-aware triangle decision with exact integer reconstruction |
+| Indexed transformations | BladeIndexedAction | Relative actions of arbitrary words, factorization and twisted exchange |
+| Forward emission | BladeOrbitEmission | Path coherence, packed readback and a concrete shifted outer sum |
+| Call effects | BladeBorrowEffects | Indirect queries survive covered nonconflicting writes |
+| Nested ranges | BladeNestedBorrow | Private cache elimination under checked entry and back-edge invariants |
+| Wrapping arithmetic | BladeWrapMirror | Sign detector soundness across modular arithmetic operations |
+| Shared transform fold | BladeSharedTransform | Single-pass composition, replay and exact integer sign dispatch |
+| A and B (both implemented in first versions) | BladeStructuralAB | Canonical substitution and private realization of a fixed dense contract |
+| Aliases of structural views | BladeViewAlias | A certified copy preserves call partitions and canonical evaluation |
+| Float pair decisions | BladeFloatDecision | Executable strict-triangle decisions imply the four mirror premises |
+| Erased views | BladeErasedViews | Checked identity steps preserve sharing and canonical evaluation |
+| Local divisors | BladeLiteralDivisor | Looking up a signed literal agrees with substitution |
+| Typed provenance | BladeTypedProvenance | Tuples and calls preserve both known and unknown origins |
+| Repeated literal reads | BladeLiteralUses | Looking up a prefix of bindings preserves the entire kernel decision |
+| Float pair laws | BladeFloatMirror | A packed cell is a legal value of the dense cell under contraction, up to the sign of a zero; no error analysis |
 
 Import structure is a DAG rooted at BladeDMWF (BladeCore and BladeLowering are
 self-contained); build order per `_CoqProject`.
@@ -2461,6 +2484,439 @@ Pure nodes read their environment, never live mutable backing, and scalar
 operations are total. Failing/effectful cells, their source-to-graph extraction,
 and legal traversal require separate proofs.
 
+## BladeStructuralCalls.v (22 theorems) — structural calls and substitution
+
+The input to `classify` is the relevant argument list in declaration order.
+`class_witness` relates every emitted label to the final representative table.
+`classes_exact` identifies equal labels with equal known roots and
+`opaque_unique` separates opaque occurrences. `strip` retains constructor tags
+and drops certified alias spellings. The model uses `None` for a fresh opaque
+argument, assuming the implementation's negative sentinels cannot collide.
+
+`compact_iff` characterizes the two-operand layout decision for a given
+eligibility bit. `alias_substitution` preserves both this result type and the
+canonical reader when substituting bare aliases at a fixed array type.
+`canonical_agrees_with_dense` additionally requires exact exchange on equal
+inputs. `structural_substitution` proves composition of structural reads under
+arbitrary operand substitution for extensional coordinate readers. It confers
+no new eligibility at an already elaborated call.
+
+`checked_normalization` uses the permutation equality checked by
+`OptimizeTranspose.tnfNormal` on every logical axis. Negation and conjugation
+must commute and be involutions on stored payloads. Structural zero bypasses
+both. `normalize_frozen_call` transports the result through an extensional
+consumer with the chosen layout fixed. `double_swap_boundary` demonstrates
+why reclassifying the normalized syntax is a different decision.
+
+## BladeBorrowExecution.v (18 theorems) — mutable backing and finite payloads
+
+`checked_execution` compares two storage policies at each command of a
+summarized, loop-free program. An inactive borrower has no private cache.
+A clean borrower's reader agrees with current backing. A dirty borrower can
+retain stale cells, but `check` rejects a use or snapshot until rebinding.
+`valid_join_l` and `valid_join_r` justify the union at a conditional for either
+taken path. `unaffected` uses a restricted store and extensional cells to prove
+stability outside the footprint. `borrow_elimination` gives equality of
+final stores, detached buffers and output sequences from empty caches.
+
+`private_compute_elimination` replaces a finite private payload by a late read
+across an accepted fragment that reserves its binder and leaves it usable.
+`written_slots` accounts for payload slots written along the taken path.
+`detached_read_after_write` preserves a separately saved payload.
+`dirty_use_witness`, `snapshot_witness` and `rebinding_loses_old_version`
+pin the overwrite, detachment and rebinding cases.
+
+The [comparison script](../proofs/check-structural-borrows.fsx) passes
+observations from the compiled assembly and CLI to Rocq. The finite input
+domain and the mapping from source to facts are in the
+[plan](plans/plan-identity-transpose-compute.md).
+
+## BladeBorrowLoop.v (15 theorems) — repeating the borrow walk
+
+`projected` factors a successful walk into independent transfers for each
+borrower. `live_fixed` uses monotonicity on the two active states to show
+that one application reaches a fixed point. `stable_after_one` extends
+this to inactive IDs under `scope_ok`. `two_walks` then establishes a
+repeatable check. `shortcut` justifies skipping the second walk when both
+live membership and dirty membership are stable.
+
+`loop_simulation` lifts the two checks to any finite unrolling of one
+summarized body, including zero iterations and fresh branch choices on
+each pass. It uses the joined postcondition of `Lowering.borrowWalk`.
+`second_walk_needed` exhibits a conflict seen on the second pass.
+`dirty_domain_alone_insufficient` uses an unscoped trace to isolate the
+extra obligation when comparing only dirty keys.
+
+## BladeBorrowScope.v (11 theorems) — fresh locals in a repeated body
+
+`defines` computes guaranteed bindings. `needs` computes which uses can
+occur before such a binding. `defined_forgets` and `replay_scoped` show
+that only entry facts for those uses can affect acceptance.
+`next_pass` justifies the equal-dirty shortcut for scoped bodies.
+`range_continuation` permits fresh local IDs whose final state need not
+stabilize as long as the continuation is also scoped. `decision_exact`
+checks the finite-domain branch selection. `scoped_range_elimination`
+compares complete executions of a prefix, repeated body and continuation.
+
+## BladeBorrowIR.v (19 theorems) — from IR references to legality
+
+`worklist_exact` proves reachability for a computed closure with a checked
+final frontier. `reverse_mentions` proves the correspondence between
+forward traversal from the referenced name and reverse traversal from
+each borrower. `certified_summary` collects this result with footprint
+and print membership for a projected IR of static maps, pure callable
+references, aliases, scalar indexing, detached computes and root writes.
+`print_gate` characterizes acceptance of final uses after the body passes.
+
+`footprint_adequate` proves agreement between the original and restricted
+stores for finite evaluations of the dependency tree. The depth bound is
+part of this semantics. `projected_elimination` instantiates the cache
+simulation for the projection's uses. It does not model the text printed
+by generated code or establish termination of recursive source programs.
+
+## BladeStoredAlias.v (4 theorems) — declaration graph and stable roots
+
+`alias_criterion` excludes writers touching the transitive class or a
+call's backward reach. `class_stable` and `stored_read_preserved` derive
+write exclusion and stable reads for sequences of covered effects. The
+input is a graph of one-binder rows with direct hazards supplied.
+
+## BladeRelativeAction.v (25 theorems) — current lookup and proposed inference
+
+`chosen_guard` and `alias_read_sound` require an admitted, still-resolving
+alias edge with equal values. `neutral_read` proves cancellation.
+`relative_sound` computes a fixed action between two chains over one
+version from equality of their axis maps and differences of action parity.
+The two payload operations must commute and square to identity.
+
+`exchange_iff` characterizes an exact output mirror for a pair kernel.
+`derive_exchange` constructs one from exchange and simultaneous-action
+laws. `relative_triangle` proves canonical reconstruction for optional
+payloads. `strict_triangle` separately requires the implicit diagonal
+value. `antisymmetric_gram` uses `BladeLayout` to handle an integer row
+dot product. `fixed_negation_is_insufficient` exhibits a commutative
+kernel with neither sign mirror. `proposed_layout_delta` separates
+existing and proposed type behavior.
+
+## BladeKernelMirror.v (7 theorems) — detecting sign mirrors
+
+`normalize_correct` certifies a partial polynomial normalizer over
+mathematical integers. `orient_correct` substitutes the relative sign.
+`symmetric_correct` and `skew_correct` check the coefficient identities
+needed for an inclusive or strict triangle, including the zero diagonal.
+`detect_sound` proves the selected reader agrees with direct evaluation
+on every expression in the grammar. Unsupported products retain dense
+evaluation. The harness projects eight actual lowered scalar kernel trees
+to exercise both orientations. The detector is a proof prototype and
+does not establish runtime overflow, floating-point or emission behavior.
+
+## BladeIndexedAction.v (22 theorems) — relative transformations
+
+`compile_word` composes output-to-input maps and operations on the values
+they select. The index passed to an inner operation must itself be mapped.
+`relative_word` constructs a relative action from two arbitrary lists of
+invertible generators. `factor_sound` instead checks a proposed factor
+directly, including for a shared producer that loses information.
+`twisted_read` moves a kernel exchange law back through a permutation.
+`delta_sound` specializes the construction to executable permutation,
+sign and offset operations over integers. `translation_mirror` checks
+the residual sign on a finite domain. The index functions are supplied.
+
+## BladeOrbitEmission.v (17 theorems) — from generators to reads
+
+Given a local law per generator, `paths_agree` equates values at a common
+destination, including paths starting from different representatives.
+`stabilizer_fixed` only constrains reachable values. A route supplies a
+zero proof or a path from an occupied slot. `emitted_read` recovers the
+logical cell through the materialization descriptor. `unique_slot` needs
+separation of representatives. `strict_fold` retains the consumer's exact
+sequence, including repetitions.
+
+For translated outer sums, `generated_forward` and `generated_exact`
+give the contiguous slot sequence and logical readback under pulled index
+bounds. `enumeration_agrees` identifies the traversal with the rank-two
+DMWF enumeration. `rank_agrees` and `slot_readback` reuse the closed form
+and safe access proofs in `BladeSafety`. The proof uses natural numbers
+for addressing and does not bound source strides or execution time.
+
+## BladeBorrowEffects.v (10 theorems) — call summaries
+
+Read paths include indirect index expressions, views, splices, embedded
+extents and calls. Write paths traverse calls to an actualized store and
+then follow aliases. Open frontiers widen to all roots or possible conflict.
+`conflict_complete` covers every intersection in this graph.
+`accepted_call_read` preserves the query across a finite sequence of
+covered writes if a live borrower remains usable. The caller must supply
+all possible targets or conservatively mark unknown effects.
+
+## BladeNestedBorrow.v (6 theorems) — nested ranges
+
+`verified` composes atomic checks, sequences and branch joins. A range
+must admit its incoming facts and re-establish its candidate invariant
+after its body. `nested_simulation` and `nested_elimination` apply to
+every finite choice of branches and trip counts at every nesting level.
+This validator can reject cases accepted by the compiler's shortcut.
+
+## BladeWrapMirror.v (9 theorems) — wrapping integers
+
+`machine_exact` relates each arithmetic tree to reduction modulo a
+nonzero modulus. `machine_triangle` connects the original sign decision
+to direct evaluation even with intermediate wrapping and wrapped mirror
+negation. The 32- and 64-bit corollaries concern result bits. The signed
+minimum is a nonzero fixed point of negation, so a strict triangle still
+requires a separate zero law. Division and floating point are outside
+this grammar.
+
+## BladeSharedTransform.v (10 theorems) — shared compiler algebra
+
+The executable fold mirrors [StructuralTransform.fs](../src/StructuralTransform.fs).
+`advance_all` generalizes over the incoming axis vector and both action
+bits. `summarize_correct` relates the fold to the permutation and odd-count
+definitions of BladeStructuralCalls. `relative_correspondence` connects
+the pair query to BladeRelativeAction. `replay_sound` justifies accepting
+a candidate with an equal summary under the two commuting involution laws.
+It works even if a different algorithm constructs the swap list.
+
+`dispatch_mirror` proves the sign law and `dispatch_zero` proves the
+extra diagonal obligation for integer addition, subtraction and product.
+The latter assumes the inputs actually have the promised structural zeros.
+Division has decision tests only. `wreath_needs_sign` identifies the
+inheritance gate when any level is negative. The F# comparisons include
+the actual per-class read, transpose and diagonal choices.
+
+## BladeStructuralAB.v (12 theorems) — two different substitution contracts
+
+**A.** At one checked sort and rank the key includes the stripped root,
+logical version, permutation and two action bits. `sharing_exact` connects
+equal keys to first-occurrence labels for known arguments at any arity.
+`neutral_key` allows a neutral chain to use its base key. `substituteA`
+preserves the eligible pair's layout and canonical evaluation on replacing
+both inputs by equal-key expressions. It needs no kernel exchange law.
+`exactA` needs commutativity to compare to independently evaluated dense
+cells. Inference still has to establish eligibility and version stability.
+The compiler implements A since 2026-12-20 (formalism §8.3 "Structural
+views", `TypeCheckSupport.operandIdentity`). It discharges version stability
+with the module's never-written proof or a pure deferred class, so one
+version exists for the whole program, and declines every other root. The
+theorem is about the model. No theorem translates the F# recognizer.
+
+Steps 3 to 5 are implemented in first versions (formalism §8.3 "Relative
+views", "Private mirrors"). An odd integer pair law stores the strict
+triangle when `Deduce.exactDiagonalZero` proves the diagonal the zero
+polynomial; the model is `BladeKernelMirror.detect` answering `StrictUpper`
+and `BladeWrapMirror` for the wrapping arithmetic. Over float cells the same
+type is stored on a law read off the kernel's tree (`Deduce.floatPairLaw`;
+owner ruling 2026-12-21). Its model is `BladeFloatMirror` (next section):
+the packed cell is a legal value of the dense cell. No theorem translates
+the F# judgment. The private mirror
+(`OptimizePrivateMirror.selectModule`) realizes B: `b_exact` is the read of
+the reconstructed dense layout, `b_forward` the order of the representatives,
+`b_context` the equality of what a later consumer observes. The compiler's
+side conditions (a computed application, a pure total kernel in the closed
+language, rows in storage order, the measured work threshold) are its own
+judgments; no theorem translates them. The comparison script checks the
+decisions against `detect`.
+
+The first slice of the relative transformation is implemented too
+(formalism §8.3 "Relative views", `TypeCheckInferApply.relativeActionIdentities`):
+two views that differ by a negation are one storage group when the kernel
+is exactly commutative, exactly jointly sign-even and unable to fail. The
+model is `BladeRelativeAction.relative_sound`, `derive_exchange` with the
+exchange acting by the identity and the simultaneous negation acting by
+the identity, and `triangle_read`. The compiler takes both laws from two
+structural judgments of its own (`Deduce.exactSwapInvariant`,
+`Deduce.exactJointSign`), which no theorem here covers; a review found
+the value-level parity tables it first used are not bit exact at a
+cancelled float zero or at the minimum integer. The comparison script checks
+that wherever the compiler packs one of the eight detector kernels,
+`BladeKernelMirror.detect` answers `Upper`.
+
+**B.** A private implementation keeps the original dense key. Given an
+exact exchange law for the detected relative action, `b_forward` emits
+representatives to successive slots and `b_exact` reconstructs the dense
+reader using the rank-two DMWF offset. Outside the modeled square it
+delegates to the original reader. `b_context` lifts the substitution
+through any continuation in BladeMaterialization, including changes of
+retention policy, ordered events, snapshots and checks. The producer
+itself is pure and total. Source traversal, bounded target addresses,
+physical lifetimes and cost remain separate obligations.
+
+## BladeFloatMirror.v (20 theorems) — a float pair law without error analysis
+
+A packed pair space evaluates one cell of each mirrored pair and reads the
+other from it. Over floats the two cells are not one value: a compiled build
+may contract a product and a sum to one fused multiply-add, and the product
+it rounds differs between the two orders. A bound on that difference is no
+guarantee where the kernel cancels: next to the diagonal of an antisymmetric
+pair space the two evaluations can differ by more than either. So the file
+bounds nothing. It states which values are LEGAL.
+
+- `ev x y e v` — v is a value the floating-point contract allows the kernel
+  `e` at (x, y): every sum with a product (or a negated product) for an
+  operand is an addition or one fused operation, each site on its own.
+- `exchange` — if `r` is `l` with the parameters exchanged, up to the order
+  of the two operands of a `+` or a `*`, every legal value of `l` at (x, y)
+  is a legal value of `r` at (y, x): the same bits, under the mirrored
+  contraction.
+- `joint_sign` — negating both parameters keeps an even kernel's legal
+  values and negates an odd kernel's, up to the sign of a zero.
+- `mirrored_cell`, `symmetric_cell`, `antisymmetric_cell` — for a kernel
+  that is its own exchange and has a joint parity, the value stored for
+  (i, j), negated when the kernel is odd, is the same number as a legal value
+  of the dense cell (j, i). Off the diagonal, and for the contractions `ev`
+  lists, each cell of the packed array is a value the dense program may
+  compute there, up to the sign of a zero.
+- `diagonal` — a legal value of an odd kernel's diagonal is a zero, OR NOT A
+  NUMBER, when the kernel is an odd term plus its exchange (or has such a
+  factor). A strict triangle reads 0 there. The theorem does not say 0 is
+  legal where the dense value is not a number: at a = 10³⁰⁸ the kernel
+  (a + b)·(a·a + b·b) has the diagonal 0·∞, and the triangle reads 0. A
+  not-a-number is not a Blade value (owner rule), so this is the stated
+  limit of the claim, not a defect of the packing.
+
+The off-diagonal statement holds at every input. It needs no magnitude, no
+dynamic range and no assumption that rounding errors are small or cancel,
+because the fragment moves no association and cancels nothing, and a divisor
+is a literal. `floats/BladeFloatMirrorWitness.v` shows on binary64 what the
+excluded moves cost.
+
+**The plain case, which is the one the compiler uses.** The results above
+are about the contractions `ev` lists (a product, or a product under one
+negation, fused into the sum it feeds). A compiler that simplifies a
+spelling exactly and then fuses the result is outside that list, and Codex
+passes kept finding such spellings: a negated negation, a quotient by a
+power of two (`x / 2.0 + c` as `fma(x, 0.5, c)`), a multiplication by 1.0, a
+subtracted negated product, `abs` of a square. So `Deduce.floatPairLaw`
+admits only PLAIN kernels -- no product or quotient anywhere below a sum --
+where the kernel itself holds nothing to fuse:
+
+- `plain_single` — a plain kernel has one legal value, `value x y e`, the
+  evaluation as written.
+- `plain_antisymmetric_cell`, `plain_symmetric_cell`, `plain_mirrored_cell`
+  — value(q_j, −q_i) is −value(q_i, −q_j) (resp. equal), up to the sign of a
+  zero.
+- `plain_diagonal` — value(x, −x) is a zero, or not a number.
+
+**What is proved, and what is not.** Proved, given the section's hypotheses:
+the statements above about a kernel evaluated AS WRITTEN on its two cell
+values. Not proved: that a compiled build evaluates it so. Three things
+stand between the two, each found by review.
+
+1. *A product entering the kernel's sum from outside.* The model's `Cst` and
+   the two cells are rounded values. A capture bound to a product (`let c =
+   d * e`) read below a sum was fused by gcc and clang as `fma(d, e, ..)`,
+   and in one reduced probe the packed nest fused where the dense one did
+   not. The compiler therefore allows no capture below a sum and takes the
+   cells from a STORED array; a build can still forward a product through a
+   stored cell of a small array.
+2. *The kernel's top product leaving it.* `c * (a + b)` can be fused into an
+   addition of the consumer. The mirrored factors are exact negations, so
+   both forms fuse the same real number when both fuse; they differ by one
+   rounding of that product when only one does.
+3. *`x + x`, inside the kernel.* gcc may rewrite a doubling as 2·x and fuse
+   it into a following sum, which can differ from the sum as written only
+   where the doubling overflows (`((a + b) + (b + a)) - (a + b)` at a =
+   10³⁰⁸, b = 0: ∞ as written, 10³⁰⁸ from gcc). The compiler declines the
+   doublings it recognizes -- two operands that are one term up to counted
+   signs and the operand order of `+` (`a + a`, `a - (-a)`, `a + -(-a)`,
+   `(a + b) + (b + a)`), at every sum of the kernel. That is a guard, not a
+   proof that no compiler finds another: a build may differ from the kernel
+   as written where an intermediate doubling overflows.
+
+Items 1 and 2 are rounding differences at one or more contraction sites: at
+each, one form rounds a product that the other fuses (a cell forwarded as a
+product can enter two sums of one kernel). That is not a bound on the
+result.
+Arithmetic after the site can magnify it: with k(a, b) = (a + b)·2¹⁰⁴ and a
+cell that a build forwards as the unrounded product (1 + u)(1 − u), the
+kernel gives −1 where the rounded cell gives 0. The dense program shows the
+same two results between two builds of itself, and reflection only negates
+a stored value, so the packing adds nothing to this; no case was found where
+it does, and no theorem here says it cannot. This is the stated limit of the
+claim, not something a restriction of the kernel's text can remove. Removing them needs a rounding
+boundary in the emitted code (the kernel's operations emitted without
+permission to contract); the existing switch (`where repro`) is a call per
+cell and too slow to use here. Also trusted: the F# judgment, which no
+theorem translates.
+
+**Scope.** An abstract model: `F` is the float values with every not-a-number
+identified, and the section's hypotheses (commutativity of one operation,
+rounding symmetric under negation, the fused operation rounding a·b + c
+once, no operation telling two zeros apart except in a zero's sign) are IEEE
+754 round-to-nearest facts that are assumed, not derived from a
+formalization of binary64. The results are closed under the global context
+because the hypotheses are premises. The compiler's judgment is
+`Deduce.floatPairLaw` (`exchanged`, `parity`, `zeroOnDiagonal`); it is used
+for the antisymmetric result only, and no theorem translates the F#.
+
+## BladeViewAlias.v (6 theorems)
+
+A module binding contributes a word of transformations, empty for a plain
+alias. `resolve_guard` requires a certificate at every binding. The
+certificate covers visibility, type, mutability and write analysis. The
+model takes that verdict as input. `resolve_flat` and `resolve_key` show
+that a chain preserves the root and its version and concatenates the words
+in source order. Equal keys stay equal after any further word (`extend_key`).
+Inserting a certified copy leaves all call labels unchanged
+(`alias_partition`). Replacing a resolved operand with its flattened form
+preserves both the pair layout and the canonical cell (`alias_canonical`),
+without requiring a commutative kernel.
+
+## BladeFloatDecision.v (6 theorems)
+
+`inspect` computes the exchange, joint parity and diagonal decisions or
+declines the tree. It preserves the order of subtraction, distinguishes
+captures from literals, and checks for doubling even under negation.
+`strict_sound` proves all four premises needed by
+`plain_antisymmetric_cell` and `plain_diagonal` for every accepted tree.
+The proof works for arbitrary interpretations of literal and capture
+tokens. A quotient carries the frontend's verdict on a nonzero literal.
+
+[The executable comparison](../proofs/check-view-float.fsx) projects typed
+Float32 and Float64 lambdas and compares the Release compiler's full
+`floatPairLaw` answer with `inspect`. It also checks inferred layouts on
+selected applications and generic calls through view aliases. These are
+finite comparisons. Type resolution, projection, the compiler's guards,
+and the backend's treatment of rounding remain outside the universal proof.
+
+## BladeErasedViews.v (7 theorems)
+
+The checker classifies each step after checking the operand, axes and
+static counts. A symmetric exchange and singleton replication return
+the original operand. Antisymmetric and Hermitian exchanges retain their
+payload actions. Removing pass-through steps preserves the projected
+word even in the presence of an unsupported step. For a named copy the
+existing stability conditions still apply. The resulting identity preserves
+call labels, the chosen layout and canonical evaluation at every coordinate.
+
+## BladeLiteralDivisor.v (5 theorems)
+
+A local environment indexed by binder ID remembers the literal token,
+the number of unary negations and the supplied nonzero test. Resolving a
+local divisor agrees with substitution into the divisor expression, even
+under shadowing. Unknown and zero divisors are refused. For an accepted
+quotient the inlined tree satisfies the four floating-point mirror premises.
+This models the divisor decision after checking, independently of the
+application's effect and syntax guards.
+
+## BladeTypedProvenance.v (7 theorems)
+
+Incremental checking agrees with projecting a whole structural word.
+A boundary loses the source identity. Subsequent structural steps cannot
+recover it. Flattening a tuple into any surrounding argument list preserves
+the partition. At any two distinct positions the loop's sharing test equals
+equality of the call's class labels, including two unknown occurrences.
+Reading a new named binding starts a new word with its own identity.
+
+## BladeLiteralUses.v (5 theorems)
+
+For a prefix of signed literals and aliases, resolving each name once gives
+the same projected kernel tree as substitution in reverse binding order.
+This covers arbitrary numbers of reads in numerators and denominators,
+retains every unary sign and implies equality of all decision fields.
+The proof transfers the existing mirror premises for accepted kernels.
+The frontend still checks block eligibility, effects and literal widths.
+
 ## Outside the tower: `proofs/reals/BladeSmoothRank.v` (24 theorems, conditional)
 
 **Not counted above. Not in `_CoqProject`. Not covered by "no axioms".** It
@@ -2712,6 +3168,20 @@ data. ρ must be CERTIFIED (above): the raw two-pass estimate is not a theorem.
 The mixed admission theorem takes the bound D on M̂₁'s absolute error as an
 input; nothing yet derives D from a seed computation.
 
+## Outside the tower: `proofs/floats/BladeFloatMirrorWitness.v` (4 theorems, primitive floats)
+
+**Not counted above.** On real binary64, why `BladeFloatMirror` reads a law
+off the kernel's tree instead of proving it by algebra.
+
+- `binary64_absorption` — (1 + 10¹⁶) − 10¹⁶ is 0 and 1 + (10¹⁶ − 10¹⁶) is 1.
+- `binary64_diagonal_overflows` — ((a + 10³⁰⁸) + b) − 10³⁰⁸ is a + b over
+  the reals (commutative, odd, zero at b = −a); its diagonal at a = 10³⁰⁸ is
+  ∞ in binary64.
+- `binary64_divisor_cancels` — the divisor ((a + 1) − a) + 1 is 2 over the
+  reals, 1 at a = 10¹⁶ and 2 at a = −2 in binary64.
+- `binary64_tree_law_holds` — a + b on the same pair: the mirrored cell is
+  the exact negation and the diagonal is 0.
+
 ## Outside the tower: `proofs/floats/BladeBinary64Witness.v` (10 theorems, primitive floats)
 
 **Not counted above.** No axiom, but `Print Assumptions` lists the primitive
@@ -2740,13 +3210,24 @@ values: these do not depend on `-ffp-contract`.
 
 The structural-transpose models leave these obligations open:
 
-- `BladeStructuralIdentity`: layout soundness linking key equality and a kernel
-  law to symmetric reads; mutation/version transitions and general alias
-  substitution beyond the `bind_alias` update.
-- `BladeMaterialization`: source-to-graph lowering; failing or effectful cells;
-  live reads of mutable backing; physical availability of old versions,
-  allocation/evaluation counts and lifetimes. Persistent snapshot readers do
-  not discharge these operational obligations.
+- `BladeStructuralIdentity` and `BladeStructuralCalls` leave alias and
+  specialization eligibility, version minting, general typed contexts,
+  kernel licences, axis typing, physical traversal, swap minimality and the
+  bit-level action laws to separate arguments.
+- `BladeMaterialization` and `BladeBorrowExecution` leave source-to-event
+  lowering, root coverage, implicit uses, failing or effectful
+  cells, storage ownership, physical lifetimes, evaluation counts and reuse
+  outside the proved fragment. No theorem identifies the F# programs with
+  the executable Rocq definitions.
+- `BladeBorrowScope` still requires a scope derivation from IR, complete
+  binder IDs, and a fixed summarized body. Deriving the stronger nested
+  invariants from the implementation remains open.
+- The projected effect graph needs a sound translation from real IR,
+  including call resolution, storage provenance and unknown effects.
+- Relative inference needs typed generator certificates, finite domain
+  checks, floating-point policies and a lowering proof for each backend.
+  The forward stream result leaves input traversal, general orbit ranking,
+  cost and target arithmetic to those proofs.
 - `BladeCompositionalOptimization`: the `rank`/`enumerate` link to BladeDMWF
   (and BladeMixedRadix), antichain/size guarantees, and comparison across
   depths. The paper's composite compositional theorem remains paper-only:
@@ -2858,4 +3339,4 @@ itself unmechanized · **CORRECTED** = v10 claim refuted/amended by the tower.
 | Rounded reduction needs a declared, necessarily coarse licence | `BladeLicence.kfold_opr_not_kwf`, `rounded_licence_coarse`, `assoc_congruence_collapses`, `rounded_fold2_exact`, BladeNumericContract | FULL (integer-data rounding model, every p ≥ 2) |
 | The orbit bound holds on law classes free on the orbits (kernel genericity) | `BladeBoundary.free_class_bound`, `canonical_task_attained`, `orbit_bound_boundary` | One direction (holds and is attained on every free class); converse open |
 | Structured kernels beat the query bound, not the storage bound | `BladeBoundary.structured_kernel_beats_bound`, `sep_query_complexity`, `sep_storage_bound`, `genericity_two_sides` | FULL (separable class, r = 2: n queries vs C(n+1, 2); storage still C(n+1, 2)) |
-| "The fastest way is the only way", measured | `docs/research/orbit-work-measurements.md` | Blade's kernel-call and cell counts equal the orbit count on every row with distinct-name groups (28/66/276/1035 at n = 7/11/23/45, and the rank-3 and two-group rows); NumPy is dense on every row; BLAS `dsyrk` writes C(n+1, 2) cells; the (A, B, A) row shows the compiler's by-name quotient with a reindexing DEFECT (wrong reads, a crash at mixed extents) |
+| "The fastest way is the only way", measured | `docs/research/orbit-work-measurements.md` | Blade's kernel-call and cell counts equal the orbit count on every row with distinct-name groups (28/66/276/1035 at n = 7/11/23/45, and the rank-3 and two-group rows); NumPy is dense on every row; BLAS `dsyrk` writes C(n+1, 2) cells; the (A, B, A) row, measured as a reindexing defect of the by-name grouping (wrong reads, a crash at mixed extents), is fixed since 2026-10-12 (`f882eb22`): identity groups are runs of neighbours, so (A, B, A) is stored dense and the row reads n³ = 343 calls and cells at n = 7 |

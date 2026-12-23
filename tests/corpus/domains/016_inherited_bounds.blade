@@ -1,0 +1,12 @@
+// TEST: A Nat field inherits the factor box and propagates its tag
+type X = Idx<4>
+type Y = Idx<4>
+static struct Lower { x: Nat<X>, y: Nat<Y> } where y <= x
+let static card = idx_card(Lower)
+let n = card
+// EXPECT: n = 10
+let a: Array<Int64 like X> = [1, 2, 3, 4]
+let b: Array<Int64 like Y> = [10, 20, 30, 40]
+let t = method_for(range<Lower>) <@> lambda(i,j) -> a(i) + b(j) |> compute
+let r = t((3,2))
+// EXPECT: r = 34

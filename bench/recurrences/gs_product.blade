@@ -1,0 +1,24 @@
+// Gauss-Seidel of gs_cells.blade as one recurrence over <sweep, i, j>, one cell
+// of the last sweep read: the fronts are 2 s + i + j.
+
+let static sweeps = 20
+let static n = 300
+
+type Sweep = Idx<sweeps>
+type I = Idx<n>
+type J = Idx<n>
+type Grid = <Sweep, I, J>
+
+let scale: Float64 = 1.0 / (Float64(n) * Float64(n))
+
+function solve() -> Float64 = {
+    let rec u: Array<Float64 like Grid> =
+        match u with
+        | zero -> zero
+        | h :: (s, i, j) -> h ::
+            0.25 * (h(s, i - 1, j) + h(s, i, j - 1) + h(s - 1, i + 1, j) + h(s - 1, i, j + 1)
+                    + scale * ((Float64(i) + 1.0) * (Float64(j) + 1.0)))
+    u((sweeps - 1 : Sweep), (n - 1 : I), (n - 1 : J))
+}
+
+let total = solve()

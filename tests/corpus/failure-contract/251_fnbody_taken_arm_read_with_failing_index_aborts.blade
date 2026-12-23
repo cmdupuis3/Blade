@@ -1,0 +1,17 @@
+// TEST: Function Body Taken Arm Read With A Failing Index (aborts)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: the boundary twin of 250 (S2's c08); lead ruling
+// L11; RULING R1 (b).
+// The same arm, TAKEN, its index in range: the placed read helper forces
+// `forcing` inside the arm and its cell fails (sqrt of a negative value cast
+// to Int64, BL8014). One possible failure in the statement (z = 1).
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<2>>
+let mut backing: A = [-1.0, -1.0]
+let forcing = method_for(backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+function f(x: Float64, z: Int64) -> Int64 = {
+    let a = if x > 0.0 then forcing(1 / z) else 1
+    a
+}
+let r = f(2.0, 1)
+// ABORT: float-to-integer conversion

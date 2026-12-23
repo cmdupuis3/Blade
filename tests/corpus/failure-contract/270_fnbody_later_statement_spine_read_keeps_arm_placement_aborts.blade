@@ -1,0 +1,23 @@
+// TEST: Function Body Later Statement Spine Read Keeps Arm Placement (aborts)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f, review finding F1 (lead ruling L11; RULING R1 (d)
+// and R3).
+// `let a`'s untaken arm reads `forcing`; a LATER statement (`let c`) reads it
+// on its spine. The exemption "the statement forces it on its spine" is per
+// statement: judged over the whole body, it switched the placement off, the
+// compiled lanes forced `forcing` at `let a` and failed BL8014 there, where
+// the interpreter fails BL8013 at `let b`. The first failure is `let b`'s.
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<1>>
+let mut backing: A = [-1.0]
+let forcing = method_for(backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+let v: A = [1.0]
+let zz: Array<Int64 like Idx<1>> = [0]
+function f(x: Float64) -> Int64 = {
+    let a = Int64(floor(reduce(v, (+)))) + (if x > 0.0 then forcing(0) else 1)
+    let b = 5 / zz(0)
+    let c = forcing(0)
+    a + b + c
+}
+let r = f(-2.0)
+// ABORT: integer division by zero

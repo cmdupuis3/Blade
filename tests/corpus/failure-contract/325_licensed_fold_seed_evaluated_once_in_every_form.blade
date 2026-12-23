@@ -1,0 +1,39 @@
+// TEST: A licensed fold evaluates its seed expression exactly once in every form
+// ----------------------------------------------------------------------------
+// Decision 6, lead ruling L3 as amended: a reassociated fold form needs only its KERNEL proved
+// total because every form evaluates the seed EXPRESSION exactly once, ahead of the sweep, as
+// the serial chain does. Each fold below takes a different reassociated form in the default
+// build (`blade plan`: Path A, Path B chunks with K lanes, stored K lanes, deferred K lanes,
+// the deferred Path B chunk plan, the threaded dot, the expression-position K lanes, Path B
+// chunks over row folds) and its seed block counts its evaluations in its own cell of `n`; the
+// per-row seed of the last fold runs once per row (301 rows), as in the serial chain. The
+// counts and the values are the same in the C++ lane at any thread count, the reproducible
+// build, the LLVM lane and the interpreter.
+// ----------------------------------------------------------------------------
+type I = Idx<1003>
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) * 0.5 |> compute
+let y: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) * 0.25 + 1.0 |> compute
+type Y = Idx<301>
+type X = Idx<299>
+let u: Array<Float64 like Y, X> = method_for(range<Y>, range<X>) <@> lambda(i, j) -> Float64(i) + Float64(j) |> compute
+let mut n: Array<Int64 like Idx<9>> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+let s_a = reduce(x, lambda(p, q) where omp -> p + q, { n(0) = n(0) + 1; Float64(0) })
+let s_b = reduce(x, lambda(p: Float64, q: Float64) where comm(p, q), omp -> p + 1.0 * q, { n(1) = n(1) + 1; Float64(0) })
+let s_k = reduce(x, lambda(p: Float64, q: Float64) where comm(p, q) -> p + 1.0 * q, { n(2) = n(2) + 1; Float64(0) })
+let s_dk = reduce(method_for(range<I>) <@> lambda(i) -> Float64(i) * 0.5, lambda(p: Float64, q: Float64) where comm(p, q) -> p + 1.0 * q, { n(3) = n(3) + 1; Float64(0) })
+let s_dc = reduce(method_for(range<I>) <@> lambda(i) -> Float64(i) * 0.5, lambda(p: Float64, q: Float64) where comm(p, q), omp -> p + 1.0 * q, { n(4) = n(4) + 1; Float64(0) })
+let s_td = reduce(method_for(zip(x, y)) <@> lambda(a, b) -> a * b, lambda(p, q) where omp -> p + q, { n(5) = n(5) + 1; Float64(0) })
+let s_ex = 1.0 + reduce(x, lambda(p: Float64, q: Float64) where comm(p, q) -> p + 1.0 * q, { n(6) = n(6) + 1; Float64(0) })
+
+let s_rv = reduce(method_for(range<Y>) <@> lambda(i) -> reduce(u(i), (+)), lambda(p, q) where omp -> p + q, { n(7) = n(7) + 1; Float64(0) })
+let s_pr = reduce(method_for(range<Y>) <@> lambda(i) -> reduce(u(i), (+), { n(8) = n(8) + 1; Float64(0) }), lambda(p, q) where omp -> p + q, 0.0)
+// EXPECT: n = [1, 1, 1, 1, 1, 1, 1, 1, 301]
+// EXPECT: s_a = 251251.5
+// EXPECT: s_b = 251251.5
+// EXPECT: s_k = 251251.5
+// EXPECT: s_dk = 251251.5
+// EXPECT: s_dc = 251251.5
+// EXPECT: s_td = 42231189.625
+// EXPECT: s_ex = 251252.5
+// EXPECT: s_rv = 26909701.0
+// EXPECT: s_pr = 26909701.0

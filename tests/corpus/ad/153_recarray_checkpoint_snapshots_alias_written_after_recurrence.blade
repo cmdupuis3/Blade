@@ -10,6 +10,7 @@
 // inputs are now snapshotted in every build, gradient buffers or not
 // (blade test access pins the decision and compares the raw bits).
 // ============================================================================
+// (`forcing` is a copy of `backing` since 2026-12-16, formalism 2.7, G364: it keeps 0.125)
 import ad as ad
 type A = Array<Float64 like Idx<1>>
 function identity(a: A) -> A = a
@@ -26,6 +27,6 @@ function f(x: Float64) -> Float64 = {
 }
 let (value, dx) = ad.grad(f)(Float64(0.5))
 // EXPECT: backing = [0.25]
-// EXPECT: forcing = [0.25]
+// EXPECT: forcing = [0.125]
 // EXPECT: value = 0.134412884712219
 // EXPECT: dx = 0.00267982482910156

@@ -1,0 +1,13 @@
+// TEST: Fold Kernel Read Of The Leaf Operand Then A Write (rejects)
+// Refused at the write (BL4005, formalism 10.2, the borrow): d is an uncomputed
+// map over x, and w = d(0) reads it after the write to x. The FOLD kernel (not
+// the map) reads d(1), the leaf's operand; a kernel reads privately where it
+// executes the read, which neither stores d nor ends its borrow. (Gap G214 once
+// forced d under its own name here.)
+let mut x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let d = method_for(x) <@> lambda(v) -> v * 2.0
+let p = method_for(d) <@> lambda(v) -> v + 1.0
+let s = reduce(p, lambda(a, b) -> a + b + d(1), 0.0)
+x(0) = 10.0
+let w = d(0)
+// ERROR: BL4005 @ 10:1

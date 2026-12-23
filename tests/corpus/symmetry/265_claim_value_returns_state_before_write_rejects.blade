@@ -1,0 +1,14 @@
+// TEST: Claim Value Returns State Before Write (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: the value reads what earlier calls left
+// The value is what G held before this call wrote it: the previous call's
+// x * 10 + y, which compact storage changes (ledger G447). Refused with two
+// calls in a row.
+let A: Array<Int32 like Idx<4>> = [1, 2, 3, 4]
+let mut G: Int32 = 0
+let K = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> {
+    let old = G
+    G = x * 10 + y
+    old
+} |> compute
+let k01 = K(0, 1)

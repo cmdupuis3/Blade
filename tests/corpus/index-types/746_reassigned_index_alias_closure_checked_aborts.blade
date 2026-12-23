@@ -1,0 +1,15 @@
+// TEST: A closure formed before an index alias is reassigned reads it checked (aborts)
+// The closure g reads j's storage when it is called, after `j = j + 100`
+// (G474): the whole binding is unproven, not only the uses after the
+// assignment, so u(j) inside g is checked -- with `i: Nat<I>` written, whose
+// position arithmetic is accepted (G289).
+// ABORT: BL8006
+type I = Idx<3>
+let u: Array<Float64 like I> = [1.0, 2.0, 3.0]
+function f(i: Nat<I>) -> Float64 = {
+    let j = i
+    let g = lambda() -> u(j)
+    j = j + 100
+    g()
+}
+let a = f((1 : I))

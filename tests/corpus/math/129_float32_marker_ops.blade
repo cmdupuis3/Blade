@@ -1,0 +1,32 @@
+// TEST: Math marker ops at Float32: matmul, solve, lu, lu_solve, lu_solve_t
+// An op works at the width of its operands and returns that width (formalism
+// 2.4): two Float32 operands are a Float32 product / solve / factorization --
+// the native arms run in float, one rounding per operation, as the Float64
+// twins below run in double. The system is exact in binary at both widths
+// (x = [1, 2, 3]); the `w32` / `w64` ascriptions pin the result widths.
+import math as m
+type N = Idx<3>
+let A32: Array<Float32 like N, N> = [[1.0, 1.0, 1.0], [2.0, 4.0, 1.0], [1.0, 0.0, 2.0]]
+let b32: Array<Float32 like N> = [6.0, 13.0, 7.0]
+let A64: Array<Float64 like N, N> = [[1.0, 1.0, 1.0], [2.0, 4.0, 1.0], [1.0, 0.0, 2.0]]
+let b64: Array<Float64 like N> = [6.0, 13.0, 7.0]
+let C32 = m.matmul(A32, A32)
+let C64 = m.matmul(A64, A64)
+let x32 = m.solve(A32, b32)
+let x64 = m.solve(A64, b64)
+let f32 = m.lu(A32)
+let f64 = m.lu(A64)
+let y32 = m.lu_solve(f32, b32)
+let y64 = m.lu_solve(f64, b64)
+let t32 = m.lu_solve_t(f32, y32)
+let t64 = m.lu_solve_t(f64, y64)
+let w32: (Array<Float32 like N, N>, Array<Float32 like N>, Array<Float32 like N>, Array<Float32 like N>) = (C32, x32, y32, t32)
+let w64: (Array<Float64 like N, N>, Array<Float64 like N>, Array<Float64 like N>, Array<Float64 like N>) = (C64, x64, y64, t64)
+// EXPECT: C32 = [[4.0, 5.0, 4.0], [11.0, 18.0, 8.0], [3.0, 1.0, 5.0]]
+// EXPECT: C64 = [[4.0, 5.0, 4.0], [11.0, 18.0, 8.0], [3.0, 1.0, 5.0]]
+// EXPECT: x32 = [1.0, 2.0, 3.0]
+// EXPECT: x64 = [1.0, 2.0, 3.0]
+// EXPECT: y32 = [1.0, 2.0, 3.0]
+// EXPECT: y64 = [1.0, 2.0, 3.0]
+// EXPECT: t32 = [-10.0, 3.0, 5.0]
+// EXPECT: t64 = [-10.0, 3.0, 5.0]

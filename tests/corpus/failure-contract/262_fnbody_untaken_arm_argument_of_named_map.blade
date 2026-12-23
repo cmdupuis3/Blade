@@ -1,0 +1,26 @@
+// TEST: Function Body Untaken Arm Argument Of A Module Named Map
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: S2 thread 2, G278 (2) off the spine; lead rulings
+// L11 and L22 (2); RULING R3.
+// An `if` arm passes `forcing` whole to a call, and module-level code also
+// names `forcing` (the read `q`, which forces and prints it). It was refused
+// (BL6002) while the array helper could not place such a use inside its arm;
+// lane f's placement (L22 (2): a whole-array use off the spine is a `__bfa`
+// helper call that reads the binder) lifts the refusal. The arm is untaken, so
+// nothing is forced in f; `q` forces `forcing` at top level and it prints.
+// Every lane gives the same values and print set.
+// ----------------------------------------------------------------------------
+type I = Idx<1>
+let mut backing: Array<Int64 like I> = [1]
+let forcing = method_for(backing) <@> lambda(e) -> 1 / e
+function h(w: Array<Int64 like I>) -> Int64 = 7
+function f(x: Float64) -> Int64 = {
+    let a = if x > 0.0 then h(forcing) else 1
+    a
+}
+let r = f(-2.0)
+let q = forcing(0)
+// EXPECT: backing = [1]
+// EXPECT: forcing = [1]
+// EXPECT: r = 1
+// EXPECT: q = 1

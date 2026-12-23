@@ -1,0 +1,25 @@
+// TEST: Private Mirror Compute Fixes The Version It Read
+// A logical `compute` fixes which version of its operands was observed. G is
+// mirrored and then Q is written: G keeps the cells it computed, and G2,
+// computed after the write, sees the new cell. The mirror applies to both
+// (one variable twice needs no proof that the array is never written: both
+// reads are in one statement), and the two compiled forms agree with the
+// interpreter, which evaluates every pair.
+type I = Idx<3>
+type J = Idx<128>
+let mut Q: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let G: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+Q(0, 0) = 101.0
+let G2: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let old01 = G(0, 1)
+let new01 = G2(0, 1)
+let old00 = G(0, 0)
+let new00 = G2(0, 0)
+let old10 = G(1, 0)
+let new10 = G2(1, 0)
+// EXPECT: old01 = 512.0
+// EXPECT: new01 = 712.0
+// EXPECT: old00 = 320.0
+// EXPECT: new00 = 10520.0
+// EXPECT: old10 = 512.0
+// EXPECT: new10 = 712.0

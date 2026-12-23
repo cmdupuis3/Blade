@@ -1,0 +1,20 @@
+// TEST: Replicate Scalar Keeps Its Element Type
+// G494: the interpreter stored the cells of a computed `replicate` of a
+// scalar as Float64 unless they were Int64, so an Int32 array printed zeros
+// and a Bool array printed false in the REPL and in notebooks.
+let small = replicate(4, 7) |> compute
+let flags = replicate(3, true) |> compute
+let wide = replicate(2, Int64(9)) |> compute
+let half = replicate(2, 0.5) |> compute
+function inside() -> Int32 = {
+    let ones = replicate(5, 1) |> compute
+    reduce(ones, (+)) + ones(2)
+}
+let t = inside()
+let total = reduce(small, (+))
+// EXPECT: small = [7, 7, 7, 7]
+// EXPECT: flags = [true, true, true]
+// EXPECT: wide = [9, 9]
+// EXPECT: half = [0.5, 0.5]
+// EXPECT: t = 6
+// EXPECT: total = 28

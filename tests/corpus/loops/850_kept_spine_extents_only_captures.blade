@@ -1,0 +1,16 @@
+// TEST: a kept spine name evaluates neither its leaf's nor its fold's extents-only captures
+// Gap G235 (a), round 4 wave 9 (Codex design review): the fold over p keeps
+// the name p; the leaf kernel reads d, and the fold kernel reads r and q (a
+// map over p), all only through extents. It was an (aborts) test while a
+// capture prelude forced d and r. Under the owner's L18 a kernel reads a
+// deferred value privately where it executes the read; extents reads no cell,
+// so neither d nor r (each a division by zero at cell 1) is evaluated and
+// nothing fails (RULING R3): s = 31 in every lane.
+let x: Array<Int64 like Idx<3>> = [1, 0, 3]
+let d = method_for(x) <@> lambda(v) -> 10 / v
+let r = method_for(x) <@> lambda(v) -> 20 % v
+let p = method_for(x) <@> lambda(v) -> v + extents(d)
+let q = method_for(p) <@> lambda(v) -> v + 1
+let s = reduce(p, lambda(a, b) -> a + b + extents(r) + extents(q), 0)
+// EXPECT: x = [1, 0, 3]
+// EXPECT: s = 31

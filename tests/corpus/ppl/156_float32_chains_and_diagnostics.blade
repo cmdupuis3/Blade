@@ -1,0 +1,30 @@
+// TEST: mh and hmc over a Float32 log-posterior run a Float32 chain; its diagnostics compute at Float32
+// D4: a sampler's width is its latent's (lp(th: Float32)): proposals, accept draws, the step and the accept test
+// are Float32, and so are chain_mean / chain_var / autocorr / ess / rhat and dist over the chain. The same program at
+// Float64 accepts the same proposals (chain_mean 1.21597998 there).
+// cv and es are judged against a bound: their last Float32 digit follows the rounding of the folds (the licensed
+// build contracts, the interpreter does not).
+import ppl as ppl
+import ad as ad
+type S = Idx<5>
+let x: Array<Float32 like S> = [1.2, 0.7, 2.3, 0.4, 1.9]
+function lp(th: Float32) -> Float32 = ppl.logpdf(gaussian(Float32(0.0), Float32(4.0)), th) + ppl.loglik(gaussian(th, Float32(1.0)), x)
+let c = ppl.mh(lp, Float32(0.3), 400, Float32(0.8), 7)
+let h = ppl.hmc(lp, Float32(0.3), 200, Float32(0.2), 4, 9)
+let cm = ppl.chain_mean(c, 100)
+let cv = ppl.chain_var(c, 100)
+let cv_near = abs(cv - 0.165) < 0.0005
+let hm = ppl.chain_mean(h, 50)
+let ac = ppl.autocorr(c, 3)
+let es = ppl.ess(h)
+let es_near = abs(es - 339.54) < 0.05
+let rh = ppl.rhat(c, c)
+let d = ppl.dist(h, 2)
+let d1 = ppl.cumulant(d, 1)
+// EXPECT: cm = 1.21598
+// EXPECT: cv_near = true
+// EXPECT: hm = 1.20077
+// EXPECT: ac = [1.0, 0.619, 0.401435, 0.292016]
+// EXPECT: es_near = true
+// EXPECT: rh = 0.998143
+// EXPECT: d1 = [1.21433]

@@ -1,0 +1,28 @@
+// TEST: Function Body Call Before The Store
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f, the boundary of 273 (lead ruling L11).
+// One call of `f` (`r0`) comes BEFORE the statement that stores `okmap`: at
+// that call the map is still deferred, so the capturing fold in `f`'s arm
+// would be forced when the statement starts. Refused, fail closed (`okmap`'s
+// kernel may fail: a float to integer cast).
+// SINCE DECISION-6 WAVE 3 (rule (c), "a lambda body is a function body",
+// lane f step (i)-2): the kernel lambda in the branch is itself a callable
+// body -- its read of the map is a private read helper and it keeps no
+// capture of the map -- so nothing is forced outside the branch and the
+// program runs, the same in every lane. Was a (rejects) test; renamed and
+// re-pinned as its value test (lead ruling L8).
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<1>>
+let mut ok_backing: A = [4.0]
+let okmap = method_for(ok_backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+let w1: Array<Int64 like Idx<1>> = [1]
+function f(x: Float64) -> Int64 = if x > 0.0 then reduce(w1, lambda(p, q) -> p + q + okmap(0), 0) else 0
+let r0 = f(-2.0)
+let first = okmap(0)
+let r = f(2.0)
+// EXPECT: ok_backing = [4.0]
+// EXPECT: okmap = [2]
+// EXPECT: w1 = [1]
+// EXPECT: r0 = 0
+// EXPECT: first = 2
+// EXPECT: r = 3

@@ -1,0 +1,11 @@
+// TEST: private-memo 043 (LLVM emission): a map returned by a function is a copy of the slot
+// Decision-6 round, L13 / EMISSION.md section 4 (lane v): fr returns g2 whole (the value escapes), so each
+// call hands out a COPY of the memo slot (the caller owns what a call returns); the slot is filled once.
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 5, 2, 5, 1]
+let g2 = method_for(r1) <@> lambda(v) -> 10 / v
+function fr(q: Int64) -> Array<Int64 like I> = g2
+let a = reduce(fr(0), (+))
+let b = reduce(fr(1), (+)) + fr(2)(0)
+// EXPECT: a = 29
+// EXPECT: b = 39

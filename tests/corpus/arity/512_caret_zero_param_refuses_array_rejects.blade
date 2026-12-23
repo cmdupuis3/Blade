@@ -1,0 +1,7 @@
+// TEST: an array passed where a type variable is declared T^0 is refused (rejects)
+// ERROR: BL3001 @ 6:13
+// ERROR-CONTAINS: the parameter expects a scalar (T^0)
+// Design-finding note 5: `T^0` declares a scalar, so the call is refused as
+// `idf(a: Float64^0)` given an array is -- it is never lifted over the array.
+function idg(a: T^0) -> T^0 = a
+let v = idg([1.0, 2.0])

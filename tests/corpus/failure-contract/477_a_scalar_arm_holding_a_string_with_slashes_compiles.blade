@@ -1,0 +1,14 @@
+// TEST: A Scalar Arm Holding A String With Slashes Compiles
+// Wave 3 group (iii) (lane c), follow-up 2: a scalar `if` return whose arm holds a statement-shaped node is emitted as
+// an immediately invoked lambda (CodeGen armIife). Its body is joined onto one line only when no line holds `//`;
+// otherwise each line keeps its own line, so an emitter comment and a string literal such as `"a  // b"` survive
+// (cutting at the first `  // ` ended this program in BL9002). Agrees today: C++ (lane c) and the interpreter.
+type I = Idx<3>
+let xs: Array<Float64 like I> = [1.0, 2.0, 3.0]
+function f(k: Int64, s: String) -> Int64 = if k > 0 then { let t = reduce(xs * xs, (+)); if s == "a  // b" then Int64(floor(t)) else 0 } else -1
+let a = f(1, "a  // b")
+let b = f(1, "c")
+let c = f(0, "a  // b")
+// EXPECT: a = 14
+// EXPECT: b = 0
+// EXPECT: c = -1

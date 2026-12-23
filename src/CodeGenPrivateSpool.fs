@@ -21,7 +21,7 @@ let record (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence:
 let policyProblem (policy: PrivateSpoolPolicy) : string option =
     let root = policy.Root
     if String.IsNullOrEmpty root || root.Length >= 240 || root.Length < 3
-       || not (Char.IsAsciiLetter root.[0]) || root.[1] <> ':' || (root.[2] <> '\\' && root.[2] <> '/')
+       || not (Char.IsAsciiLetter (root[0])) || root[1] <> ':' || (root[2] <> '\\' && root[2] <> '/')
        || (root |> Seq.exists (fun c -> c < ' ' || c > '~')) then
         Some "the root must be an absolute local-drive ASCII directory path shorter than 240 characters"
     elif policy.BlockCells > 1048576UL then Some "block cells must be 0 (the source chunk edge) or 1..1048576"
@@ -32,7 +32,9 @@ let policyProblem (policy: PrivateSpoolPolicy) : string option =
 let validatePolicy (policy: PrivateSpoolPolicy) =
     match policyProblem policy with
     | Some why ->
-        invalidArg "options.PrivateSpool" ("private-spool policy requires an absolute local ASCII drive root, positive tracked workspace/serialized disk allowances and 0 (the chunk edge) or 1..1048576 block cells: " + why)
+        // The declared grant (BLADE_PRIVATE_SPOOL, or an API caller's policy) is a
+        // setting from outside the compiler: an ENVIRONMENT failure (K17).
+        Blade.Failure.environment (Blade.Diagnostics.ResourceSetting "BLADE_PRIVATE_SPOOL") ("private-spool policy requires an absolute local ASCII drive root, positive tracked workspace/serialized disk allowances and 0 (the chunk edge) or 1..1048576 block cells: " + why)
     | None -> ()
 
 /// BLADE_PRIVATE_SPOOL: the DECLARED grant, read per call and ONLY by the
@@ -44,8 +46,8 @@ let validatePolicy (policy: PrivateSpoolPolicy) =
 /// `0` / `off` / `false` = no grant (Ok None). Anything else that does not
 /// parse is an Error the verb reports as a hard failure: a typo'd root never
 /// silently runs resident.
-let parseKnob (raw: string) : Result<PrivateSpoolPolicy option, string> =
-    let v = if isNull raw then "" else raw.Trim()
+let parseKnob (raw: string | null) : Result<PrivateSpoolPolicy option, string> =
+    let v = match raw with null -> "" | r -> r.Trim()
     match v.ToLowerInvariant() with
     | "" | "0" | "off" | "false" -> Ok None
     | _ ->
@@ -59,7 +61,7 @@ let parseKnob (raw: string) : Result<PrivateSpoolPolicy option, string> =
         match UInt64.TryParse(digits, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture) with
         | true, n when n <= UInt64.MaxValue / mult -> Ok (n * mult)
         | _ -> Error $"`{key}={s}` is not a byte count (digits with an optional K, M or G suffix)"
-    let pairs = v.Split(',') |> Array.map (fun p -> p.Trim()) |> Array.filter (fun p -> p <> "")
+    let pairs = v.Split(',') |> Array.map _.Trim() |> Array.filter (fun p -> p <> "")
     let parsed =
         pairs |> Array.fold (fun acc p ->
             match acc with
@@ -95,7 +97,7 @@ let parseKnob (raw: string) : Result<PrivateSpoolPolicy option, string> =
 
 /// The CLI's grant, read per call (never cached).
 let knobPolicy () : Result<PrivateSpoolPolicy option, string> =
-    parseKnob (Environment.GetEnvironmentVariable "BLADE_PRIVATE_SPOOL")
+    parseKnob (Blade.Knobs.raw Blade.Knobs.privateSpool)
 
 /// The selection's candidate lines, shared by the retain decline and the
 /// spool record: retain (the resident two-pass form), replay (never proved
@@ -108,7 +110,7 @@ let selectionEvidence (p: Plan) (chunk: int64) : string list =
 
 let fpSupported () =
     fpReproEnabled ()
-    && String.Equals(Environment.GetEnvironmentVariable "BLADE_FP_CONTRACT", "off", StringComparison.OrdinalIgnoreCase)
+    && Blade.Knobs.fpContractOff ()
 
 let checkEmissionOrder (ctx: CodeGenContext) (bindings: IRBinding list) =
     match ctx.PrivateSpoolRegion with

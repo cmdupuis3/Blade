@@ -1,0 +1,58 @@
+// TEST: Closure Sees Field Write Through Tuple Member
+// A lambda reads `t[0].x` of an assignable tuple binding it captures; the
+// field is then written through the tuple member (`t[0].x = 10.0`) and the
+// lambda is called. A lambda sees later writes to a binding it captures, so
+// every call returns 1.0 + 10.0 = 11.0. The C++ generator decides how a closure
+// value captures by asking which bindings an assignment REBINDS
+// (CodeGenExprSupport.computeReboundVarIds); its walk stopped at a tuple
+// projection, so `t` was captured BY VALUE and every call returned the stale
+// 1.0 + 1.0 = 2.0 (round K, lane k10b). The type checker's twin
+// (collectMutCaptureEscapes) already walked tuple members. The nested member,
+// the write inside a block and the module-level capture are the same rule; a
+// field of a struct field (`s.p.x`) was already right and is pinned beside them.
+struct P {
+    x: Float64
+}
+struct Q {
+    p: P
+}
+function in_body() -> Float64 = {
+    let mut t = (P { x = 1.0 }, 2.0)
+    let g = lambda(y: Float64) -> y + t[0].x
+    t[0].x = 10.0
+    g(1.0)
+}
+function nested_member() -> Float64 = {
+    let mut t = ((P { x = 1.0 }, P { x = 2.0 }), 3.0)
+    let g = lambda(y: Float64) -> y + t[0][1].x
+    t[0][1].x = 10.0
+    g(1.0)
+}
+function in_block() -> Float64 = {
+    let mut t = (P { x = 1.0 }, 2.0)
+    let g = lambda(y: Float64) -> y + t[0].x
+    let k = {
+        t[0].x = 10.0
+        g(1.0)
+    }
+    k
+}
+function field_of_field() -> Float64 = {
+    let mut s = Q { p = P { x = 1.0 } }
+    let g = lambda(y: Float64) -> y + s.p.x
+    s.p.x = 10.0
+    g(1.0)
+}
+let r1 = in_body()
+let r2 = nested_member()
+let r3 = in_block()
+let r4 = field_of_field()
+let mut t = (P { x = 1.0 }, 2.0)
+let g = lambda(y: Float64) -> y + t[0].x
+t[0].x = 10.0
+let r5 = g(1.0)
+// EXPECT: r1 = 11.0
+// EXPECT: r2 = 11.0
+// EXPECT: r3 = 11.0
+// EXPECT: r4 = 11.0
+// EXPECT: r5 = 11.0

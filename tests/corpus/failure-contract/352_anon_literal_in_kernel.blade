@@ -1,0 +1,8 @@
+// TEST: a literal past an anonymous slot, read in a kernel body (aborts)
+// Lead wave 2b for lane w: both compiled lanes read garbage in every cell.
+// RULING.md R1 (b) / R3: a statement that fails under the reference reading fails in every lane. A literal subscript into an
+// anonymous slot is proved only inside its static extent; any other literal is guarded at run time (BL8006).
+let a = Int64(0..3) |> compute
+let r = method_for(0..2) <@> lambda(i) -> a(5) + i |> compute
+
+// ABORT: BL8006

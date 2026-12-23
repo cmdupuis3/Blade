@@ -225,13 +225,14 @@ Say we want an average global temperature over a
 `temps : Array<Float64 like Idx<100>, Idx<120>>`. The primitive `+` has type
 `T^0 -> T^0 -> T^0`; Blade looks at *all* the dimensions in a call before
 iterating. Adding a scalar to a 2D array wraps `+` in two loops, and so does
-calling a scalar function on two arrays of one shape — the arrays are
-co-iterated, element by element:
+calling a function written over a bare type variable `T` (any rank, taken
+whole) on two arrays of one shape — its elementwise body co-iterates them,
+element by element. (`T^0` would declare a scalar, and refuse the arrays.)
 
 ```blade prelude
 let A = [[1.0, 2.0], [3.0, 4.0]]
 let B = [[10.0, 20.0], [30.0, 40.0]]
-function add(a: T^0, b: T^0) -> T^0 = a + b
+function add(a: T, b: T) -> T = a + b
 ```
 
 ```blade
@@ -352,14 +353,14 @@ type SymArray = Array<Float64 like SymIdx<2, 100>>
 
 Now the covariance of a 2D+time array, concretely (a 3 × 2 grid, four time
 steps; `mean` comes from the standard library's `stats` module).
-`mean` returns Float64, so the kernel converts each row to Float64 before
-centering it; the inputs may use either floating-point width:
+`mean` works at the width of the row it is given (a Float32 row has a Float32
+mean), so the kernel centers each row as it is:
 
 ```blade prelude
 from stats import mean
 
 function cov(a: T^1, b: T^1) where comm(a, b) =
-    mean((Float64(a) - mean(a)) * (Float64(b) - mean(b)))
+    mean((a - mean(a)) * (b - mean(b)))
 
 type X = Idx<3>
 type Y = Idx<2>
@@ -461,7 +462,7 @@ sit between the parameter list and the return type:
 from stats import mean
 
 function cov(a: T^1, b: T^1) where comm(a, b) =
-    mean((Float64(a) - mean(a)) * (Float64(b) - mean(b)))
+    mean((a - mean(a)) * (b - mean(b)))
 ```
 
 `comm(a, b)` declares the arguments interchangeable (and the compiler checks
@@ -511,12 +512,10 @@ function comoment_generator(A: Poly<T^1>) where comm(A) -> T^0 = {
 
 let A = [[1.0, 2.0, 4.0, 7.0], [2.0, 1.0, 0.0, 1.0], [3.0, 3.0, 5.0, 5.0]]    // 3 series x 4 steps
 
-// stats.mean computes in Float64; convert at this kernel boundary.
-let A64 = Float64(A)
 let comomentLoop = object_for(comoment_generator)
-let covariance = comomentLoop <@> (A64, A64) |> compute
-let coskewness = comomentLoop <@> (A64, A64, A64) |> compute
-let cokurtosis = comomentLoop <@> (A64, A64, A64, A64) |> compute
+let covariance = comomentLoop <@> (A, A) |> compute
+let coskewness = comomentLoop <@> (A, A, A) |> compute
+let cokurtosis = comomentLoop <@> (A, A, A, A) |> compute
 let var0 = covariance(0, 0)
 // EXPECT: var0 = 5.25
 ```
@@ -524,9 +523,9 @@ let var0 = covariance(0, 0)
 One generator, every comoment:
 
 ```
-covariance : Array<Float64 like SymIdx<2, 3>>    // 2!  = 2x  speedup
-coskewness : Array<Float64 like SymIdx<3, 3>>    // 3!  = 6x
-cokurtosis : Array<Float64 like SymIdx<4, 3>>    // 4!  = 24x
+covariance : Array<Float32 like SymIdx<2, 3>>    // 2!  = 2x  speedup
+coskewness : Array<Float32 like SymIdx<3, 3>>    // 3!  = 6x
+cokurtosis : Array<Float32 like SymIdx<4, 3>>    // 4!  = 24x
 ```
 
 Arity determines loop depth, output rank, and symmetry — deduced, typed, and optimized automatically.

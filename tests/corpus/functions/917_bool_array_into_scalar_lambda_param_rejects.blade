@@ -1,6 +1,8 @@
 // TEST: A Generic Bool Array Into A Lambda's Number Parameter Is Refused (rejects)
-// ERROR: BL3001 @ 11:5
-// ERROR-CONTAINS: argument 1 of this call is an array of Bool
+// ERROR: BL3001 @ 15:15
+// ERROR-CONTAINS: applies `+` to a value of its generic parameter type, and this call makes that type Bool
+// Design-finding note 3 (2026-12-19): the named lambda is generic, so the Bool
+// (or struct) instance is refused by the instance's own numbers-only judgment.
 // ============================================================================
 // R11: `f(1.0)` decided f's parameter (a float); outer's generic parameter,
 // instantiated at an array of Bools, was handed to it and g++ refused the

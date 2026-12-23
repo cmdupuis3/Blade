@@ -1,0 +1,8 @@
+// TEST: A reversed range with static bounds is refused (rejects)
+// Design-finding note 4: `lo..hi` counts lo .. hi - 1, so static bounds with
+// lo >= hi write a dimension with no content (BL3039). `let static` bounds
+// are static bounds.
+let static lo = 3
+let static hi = 1
+let k = lo..hi
+// ERROR: BL3039

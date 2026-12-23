@@ -57,6 +57,12 @@ open System.IO
 open Blade.IR
 open Blade.Types
 
+// The failure channel (K17): this provider's three kinds of failure (see ZarrProvider's twin).
+let private internalError (message: string) : 'a = Blade.Failure.internalError "icechunk provider" message
+let private storeError (path: string) (message: string) : 'a =
+    Blade.Failure.environment (Blade.Diagnostics.ResourceStore ("icechunk", path)) message
+let private unsupported (message: string) : 'a = Blade.Failure.unsupported message
+
 // ---------------------------------------------------------------------------
 // The canonical key (plan §3.1)
 // ---------------------------------------------------------------------------
@@ -232,9 +238,9 @@ let base32Encode (bytes: byte[]) : string =
         bits <- bits + 8
         while bits >= 5 do
             bits <- bits - 5
-            sb.Append(base32Alphabet.[(acc >>> bits) &&& 31]) |> ignore
+            sb.Append(base32Alphabet[(acc >>> bits) &&& 31]) |> ignore
     if bits > 0 then
-        sb.Append(base32Alphabet.[(acc <<< (5 - bits)) &&& 31]) |> ignore
+        sb.Append(base32Alphabet[(acc <<< (5 - bits)) &&& 31]) |> ignore
     sb.ToString()
 
 /// Is `s` shaped like an object id (20 canonical Crockford characters)? The
@@ -366,9 +372,9 @@ let parseHeader (where_: string) (bytes: byte[]) : Result<FileHeader, string> =
         else
             let implName =
                 Text.Encoding.UTF8.GetString(bytes, magicBytes.Length, implNameSize).TrimEnd(' ')
-            let specVersion = int bytes.[magicBytes.Length + implNameSize]
-            let fileType = fileTypeOfByte bytes.[magicBytes.Length + implNameSize + 1]
-            let compByte = int bytes.[magicBytes.Length + implNameSize + 2]
+            let specVersion = int bytes[magicBytes.Length + implNameSize]
+            let fileType = fileTypeOfByte bytes[magicBytes.Length + implNameSize + 1]
+            let compByte = int bytes[magicBytes.Length + implNameSize + 2]
             if specVersion = 1 then
                 Error $"{where_}: Icechunk spec version 1 is not supported -- this reader accepts spec version {supportedSpecVersion} only (which covers formats 2.0 and 2.1); rewrite the repo with an icechunk release that emits spec 2"
             elif specVersion <> supportedSpecVersion then
@@ -603,7 +609,7 @@ let decompress (bytes: byte[]) : Result<byte[], string> =
             Error $"icechunk: the zstd frame in a {bytes.Length}-byte payload declares {hinted} decompressed bytes, past this reader's {maxPayloadBytes}-byte metadata cap"
         else
             Ok ((dec.Unwrap(ReadOnlySpan<byte>(bytes), maxPayloadBytes)).ToArray())
-    with ex ->
+    with ex when not (Blade.Failure.mustSurface ex) ->
         Error $"icechunk: zstd decompression of a {bytes.Length}-byte payload failed: {ex.Message}"
 
 /// Post-header bytes -> plaintext payload bytes, per the header's compression
@@ -680,7 +686,8 @@ let private decodeRepoInfo (bytes: byte[]) : RepoInfo =
     if not r.Status.HasValue then
         iceErr "icechunk repo file: no RepoStatus table (a required field) -- availability is unknown, and this reader will not guess Online"
     let status =
-        match r.Status.Value.Availability with
+        let st = r.Status.Value
+        match st.Availability with
         | generated.RepoAvailability.Online -> StatusOnline
         | generated.RepoAvailability.ReadOnly -> StatusReadOnly
         | generated.RepoAvailability.Offline -> StatusOffline
@@ -690,8 +697,10 @@ let private decodeRepoInfo (bytes: byte[]) : RepoInfo =
         [ for i in 0 .. len - 1 ->
             let rf = get i
             if not rf.HasValue then iceErr $"icechunk repo file: {what} entry {i} is absent"
-            elif isNull rf.Value.Name then iceErr $"icechunk repo file: {what} entry {i} has no name (a required field)"
-            else (rf.Value.Name, int rf.Value.SnapshotIndex) ]
+            else
+            let rv = rf.Value
+            if isNull rv.Name then iceErr $"icechunk repo file: {what} entry {i} has no name (a required field)"
+            else (rv.Name, int rv.SnapshotIndex) ]
     { Branches = refList r.BranchesLength (fun i -> r.Branches(i)) "branches"
       Tags = refList r.TagsLength (fun i -> r.Tags(i)) "tags"
       DeletedTags =
@@ -744,12 +753,12 @@ let private decodeSnapshot (bytes: byte[]) : Snapshot =
                         [ for d in 0 .. a.ShapeV2Length - 1 ->
                             let ds = a.ShapeV2(d)
                             if not ds.HasValue then iceErr $"icechunk snapshot node '{path}': shape_v2 entry {d} is absent"
-                            else { ArrayLength = int64 ds.Value.ArrayLength; NumChunks = Some (int64 ds.Value.NumChunks) } ]
+                            else let dv = ds.Value in { ArrayLength = int64 dv.ArrayLength; NumChunks = Some (int64 dv.NumChunks) } ]
                     elif a.ShapeLength > 0 then
                         [ for d in 0 .. a.ShapeLength - 1 ->
                             let ds = a.Shape(d)
                             if not ds.HasValue then iceErr $"icechunk snapshot node '{path}': shape entry {d} is absent"
-                            else { ArrayLength = int64 ds.Value.ArrayLength; NumChunks = None } ]
+                            else let dv = ds.Value in { ArrayLength = int64 dv.ArrayLength; NumChunks = None } ]
                     else []
                 let dimNames =
                     if a.DimensionNamesLength = 0 then None
@@ -757,7 +766,7 @@ let private decodeSnapshot (bytes: byte[]) : Snapshot =
                         let ns_ =
                             [ for d in 0 .. a.DimensionNamesLength - 1 ->
                                 let dn = a.DimensionNames(d)
-                                if dn.HasValue && not (isNull dn.Value.Name) then dn.Value.Name else "" ]
+                                if not dn.HasValue then "" else let dv = dn.Value in (if isNull dv.Name then "" else dv.Name) ]
                         if ns_ |> List.exists String.IsNullOrEmpty then None else Some ns_
                 let manifests =
                     [ for m in 0 .. a.ManifestsLength - 1 ->
@@ -770,7 +779,7 @@ let private decodeSnapshot (bytes: byte[]) : Snapshot =
                                 [ for e in 0 .. mr.ExtentsLength - 1 ->
                                     let rg = mr.Extents(e)
                                     if not rg.HasValue then iceErr $"icechunk snapshot node '{path}': manifest ref {m} has no extent for dimension {e}"
-                                    else (int64 rg.Value.From, int64 rg.Value.To) ]
+                                    else let rv = rg.Value in (int64 rv.From, int64 rv.To) ]
                             (mid, extents) ]
                 { Id = nodeId; Path = path; Kind = NodeArray; UserDataJson = json
                   Shape = shape; DimensionNames = dimNames; ManifestRefs = manifests }
@@ -852,7 +861,7 @@ let decodePayload (fileType: FileType) (bytes: byte[]) : Result<Payload, string>
             Error $"icechunk: {fileTypeName fileType} payloads have no reader -- this reader decodes RepoInfo, Snapshot and Manifest files only"
     with
     | IcechunkDecodeError m -> Error m
-    | ex ->
+    | ex when not (Blade.Failure.mustSurface ex) ->
         Error $"icechunk: the {fileTypeName fileType} payload ({bytes.Length} bytes) is not a readable FlatBuffer: {ex.Message}"
 
 // ---------------------------------------------------------------------------
@@ -1009,8 +1018,8 @@ let private statRepo (repoPath: string) : int64 * int64 * int64 =
 module RepoPinTable =
     open System.Threading
 
-    let private table = new AsyncLocal<Map<string, int64 * int64 * int64>>()
-    let private current () = match box table.Value with null -> Map.empty | _ -> table.Value
+    let private table = new AsyncLocal<Map<string, int64 * int64 * int64> | null>()
+    let private current () = match table.Value with null -> Map.empty | v -> v
 
     let reset () = table.Value <- Map.empty
 
@@ -1055,7 +1064,7 @@ let private memoize (d: ConcurrentDictionary<'k, 'v>) (k: 'k) (f: unit -> 'v) : 
 /// cannot silently miss one added later).
 let private memoClearers = ResizeArray<unit -> unit>()
 
-let private newMemo<'k, 'v when 'k: equality> () : ConcurrentDictionary<'k, 'v> =
+let private newMemo<'k, 'v when 'k: equality and 'k: not null> () : ConcurrentDictionary<'k, 'v> =
     let d = ConcurrentDictionary<'k, 'v>()
     memoClearers.Add(fun () -> d.Clear())
     d
@@ -1128,8 +1137,8 @@ let axisIdBase = 0x30000000
 module AxisMintTable =
     open System.Threading
 
-    let private table = new AsyncLocal<Map<string * string, AxisMint>>()
-    let private current () = match box table.Value with null -> Map.empty | _ -> table.Value
+    let private table = new AsyncLocal<Map<string * string, AxisMint> | null>()
+    let private current () = match table.Value with null -> Map.empty | v -> v
 
     /// Fresh compilation: wired everywhere `IdeStores.reset` is, and folded
     /// into `resetCaches`.
@@ -1176,7 +1185,7 @@ module AxisMintTable =
         lock idLock (fun () ->
             let id = nextId
             if id >= 0x40000000 then
-                failwith "icechunk axis mint exhausted its reserved id range (0x30000000..0x3fffffff): the next id would collide with CodeGen's reserved range and make two unrelated index types unify. This is a long-lived-process leak, not a program error -- restart the compiler/daemon."
+                internalError "icechunk axis mint exhausted its reserved id range (0x30000000..0x3fffffff): the next id would collide with CodeGen's reserved range and make two unrelated index types unify. This is a long-lived-process leak, not a program error -- restart the compiler/daemon."
             nextId <- nextId + 1
             id)
 
@@ -1227,7 +1236,7 @@ let private validateFileHeader (where_: string) (file: string) (expected: FileTy
             if h.FileType <> expected then
                 Error $"{where_}: file type is {fileTypeName h.FileType}, expected {fileTypeName expected} -- '{file}' is not the file it is being read as"
             else Ok h)
-    with ex ->
+    with ex when not (Blade.Failure.mustSurface ex) ->
         Error $"{where_}: cannot read '{file}': {ex.Message}"
 
 /// Pre-payload validation of a repo root: the path is local, the directory
@@ -1250,7 +1259,7 @@ let validateRepoFile (root: string) : Result<FileHeader, string> =
 let private readMetadataFile (where_: string) (file: string) (expected: FileType) : Result<FileHeader * byte[], string> =
     let raw =
         try Ok (File.ReadAllBytes file)
-        with ex -> Error $"{where_}: cannot read '{file}': {ex.Message}"
+        with ex when not (Blade.Failure.mustSurface ex) -> Error $"{where_}: cannot read '{file}': {ex.Message}"
     raw
     |> Result.bind (fun bytes ->
         parseHeader where_ bytes
@@ -1411,14 +1420,14 @@ let load (path: string) : Result<Loaded, string> =
 
 let private isValidIdent (s: string) =
     s <> ""
-    && (Char.IsLetter s.[0] || s.[0] = '_')
+    && (Char.IsLetter s[0] || s[0] = '_')
     && s |> Seq.forall (fun c -> Char.IsLetterOrDigit c || c = '_')
 
 /// The Blade variable name of a node path. v1 mirrors the Zarr provider's
 /// one-level rule: ROOT-LEVEL arrays only, path "/name" with `name` a valid
 /// identifier. Deeper groups refuse BY NAME (§6.1). Pure.
 let nodeVarName (path: string) : Result<string, string> =
-    if path = "" || path.[0] <> '/' then
+    if path = "" || path[0] <> '/' then
         Error $"icechunk node path '{path}' is not absolute (paths start at the root group, '/')"
     elif path = "/" then
         Error "icechunk node path '/' is the root group, not an array"
@@ -1545,7 +1554,7 @@ let findArray (ck: CheckoutHandle) (varName: string) : Result<NodeMeta * ZarrPro
     | Some node ->
         arrayMetaOfNode varName node |> Result.map (fun meta -> (node, meta))
     | None ->
-        match ck.Snapshot.Nodes |> List.tryFind (fun n -> n.Path.EndsWith("/" + varName)) with
+        match ck.Snapshot.Nodes |> List.tryFind (_.Path.EndsWith("/" + varName)) with
         | Some nested ->
             Error (match nodeVarName nested.Path with
                    | Error e -> e
@@ -1584,11 +1593,11 @@ let buildChunkTable (meta: ZarrProvider.ZarrArrayMeta) (manifests: ArrayManifest
                     err <- Some $"icechunk manifest for '{meta.Name}': chunk index {coordText r.Index} is outside the chunk grid {coordText (lens |> List.map int64)}"
                 else
                     let flat = List.fold2 (fun acc (c: int64) (s: int) -> acc + int c * s) 0 r.Index strides
-                    if filled.[flat] then
+                    if filled[flat] then
                         err <- Some $"icechunk manifests for '{meta.Name}' OVERLAP: chunk {coordText r.Index} is covered by more than one manifest (§2 requires each chunk coordinate to be covered at most once)"
                     else
-                        filled.[flat] <- true
-                        table.[flat] <- r.Loc
+                        filled[flat] <- true
+                        table[flat] <- r.Loc
     match err with
     | Some e -> Error e
     | None -> Ok table
@@ -1695,12 +1704,12 @@ let resolveArray (path: string) (varName: string) : Result<ResolvedArray, string
 let private readNativeChunk (ra: ResolvedArray) (coords: int64 list) (nc: NativeChunk) : byte[] =
     let file = nativeChunkFile ra.Root nc
     if nc.Length < 0L || nc.Length > int64 maxPayloadBytes then
-        failwith $"icechunk array '{ra.VarName}': chunk {coordText coords} declares a {nc.Length}-byte range, which is not a readable chunk length"
+        storeError ra.Root $"icechunk array '{ra.VarName}': chunk {coordText coords} declares a {nc.Length}-byte range, which is not a readable chunk length"
     if not (File.Exists file) then
-        failwith $"icechunk array '{ra.VarName}': chunk file '{file}' for chunk {coordText coords} is missing -- chunk files are immutable, so a missing one means the snapshot was expired or garbage-collected"
+        storeError ra.Root $"icechunk array '{ra.VarName}': chunk file '{file}' for chunk {coordText coords} is missing -- chunk files are immutable, so a missing one means the snapshot was expired or garbage-collected"
     use fs = File.OpenRead file
     if nc.Offset < 0L || nc.Offset + nc.Length > fs.Length then
-        failwith $"icechunk array '{ra.VarName}': chunk {coordText coords} claims bytes [{nc.Offset}, {nc.Offset + nc.Length}) of '{file}', which holds {fs.Length} bytes"
+        storeError ra.Root $"icechunk array '{ra.VarName}': chunk {coordText coords} claims bytes [{nc.Offset}, {nc.Offset + nc.Length}) of '{file}', which holds {fs.Length} bytes"
     fs.Seek(nc.Offset, SeekOrigin.Begin) |> ignore
     let buf = Array.zeroCreate<byte> (int nc.Length)
     let mutable off = 0
@@ -1709,7 +1718,7 @@ let private readNativeChunk (ra: ResolvedArray) (coords: int64 list) (nc: Native
         n <- fs.Read(buf, off, buf.Length - off)
         off <- off + n
     if off <> buf.Length then
-        failwith $"icechunk array '{ra.VarName}': chunk {coordText coords} read {off} of {nc.Length} bytes from '{file}'"
+        storeError ra.Root $"icechunk array '{ra.VarName}': chunk {coordText coords} read {off} of {nc.Length} bytes from '{file}'"
     buf
 
 /// The icechunk `ChunkSource` (plan §7): the baked table answers every
@@ -1725,13 +1734,13 @@ let private icechunkChunkSource (ra: ResolvedArray) : ZarrProvider.ChunkSource =
     let lens =
         match gridLens $"icechunk array '{ra.VarName}'" ra.Meta.Shape ra.Meta.Chunks with
         | Ok l -> l
-        | Error e -> failwith e
+        | Error e -> storeError ra.Root e
     let strides = ZarrProvider.rowMajorStrides lens
     let flatOf (coords: int64 list) =
         List.fold2 (fun acc (c: int64) (s: int) -> acc + int c * s) 0 coords strides
     { Label = coordText
       Fetch = fun coords ->
-        match ra.Table.[flatOf coords] with
+        match ra.Table[flatOf coords] with
         | Fill -> None
         | Inline bytes -> Some (ZarrProvider.decodeChunk ra.Meta.Codec bytes)
         | Native nc -> Some (ZarrProvider.decodeChunk ra.Meta.Codec (readNativeChunk ra coords nc)) }
@@ -1985,7 +1994,7 @@ let private taggedIdentity (prefix: string) (repoPath: string) (dimName: string)
         // The directory name AS WRITTEN: this half of the tag is a display
         // name, and it is printed back at the user in every mismatch.
         let trimmed = repoPath.TrimEnd([| '/'; '\\' |])
-        let n = try Path.GetFileName trimmed with _ -> ""
+        let n = try Blade.Nullness.fileName trimmed with _ -> ""
         if String.IsNullOrEmpty n then "repo" else n
     // The digest is the DISCRIMINATING half, so it hashes the canonical path
     // (two spellings of one repo are one axis universe, matching the mint
@@ -2245,12 +2254,12 @@ let checkoutToModule (builder: IRBuilder) (moduleName: string) (ck: CheckoutHand
             else
                 match nodeVarName n.Path with
                 | Ok name -> Some (name, n)
-                | Error e -> failwith e)
+                | Error e -> storeError ck.Repo.Root e)
         |> List.sortBy fst
         |> List.map (fun (name, n) ->
             match arrayMetaOfNode name n with
             | Ok meta -> meta
-            | Error e -> failwith e)
+            | Error e -> storeError ck.Repo.Root e)
     let store : ZarrProvider.ZarrStore = { Path = key; Version = 3; Arrays = arrays }
     // Pass 1 builds the module the way a lone checkout always has. Its
     // index-type defs ARE the dimension universe -- names, extents, and the
@@ -2264,7 +2273,7 @@ let checkoutToModule (builder: IRBuilder) (moduleName: string) (ck: CheckoutHand
     // dim never joins the universe), so the dim list alone cannot decide whether
     // pass 2 is needed -- and that store is exactly the one whose pool axes were
     // the surviving hole. Either kind of identity to resolve earns pass 2.
-    let hasPacked = arrays |> List.exists (fun a -> a.Blade.IsSome)
+    let hasPacked = arrays |> List.exists (_.Blade.IsSome)
     if List.isEmpty mintedDims && not hasPacked then minted
     else
         let dims =
@@ -2281,7 +2290,7 @@ let checkoutToModule (builder: IRBuilder) (moduleName: string) (ck: CheckoutHand
                     match fresh.Extent with
                     | IRLit (IRLitInt v) -> v
                     | other ->
-                        failwith $"icechunk: internal -- dimension '{dimName}' of '{key}' was minted with a non-literal extent ({other}); a provider axis identity cannot be decided without one"
+                        internalError $"icechunk: internal -- dimension '{dimName}' of '{key}' was minted with a non-literal extent ({other}); a provider axis identity cannot be decided without one"
                 let fp = coordFingerprint key ck arrays dimName
                 (dimName, resolveAxis ck.Repo.Root refText dimName extent fp fresh))
         // The pool hook. `fresh` is the record ZarrProvider just minted for this
@@ -2388,7 +2397,7 @@ let private placeholderFingerprint (path: string) : string =
     if repoBytes.Length > 0 then
         sha.TransformBlock(repoBytes, 0, repoBytes.Length, null, 0) |> ignore
     sha.TransformFinalBlock([||], 0, 0) |> ignore
-    sha.Hash |> Array.map (sprintf "%02x") |> String.concat ""
+    (match sha.Hash with null -> Blade.Failure.unreachable "icechunk provider" "SHA-256 has no hash after TransformFinalBlock" | h -> h) |> Array.map (sprintf "%02x") |> String.concat ""
 
 /// Fold-provenance token: the RESOLVED SNAPSHOT ID, prefixed with the refspec
 /// that named it -- "branch:main@1CECHNKREP0F1RSTCMT0" (§8). This is the
@@ -2503,17 +2512,17 @@ module CppIcechunk =
             let lens =
                 match gridLens $"icechunk codegen: variable '{varName}'" meta.Shape meta.Chunks with
                 | Ok l -> l
-                | Error e -> failwith e
+                | Error e -> storeError ra.Root e
             let strides = ZarrProvider.rowMajorStrides lens
             let n = ra.Table.Length
             if n > maxBakedChunks then
-                failwith $"icechunk codegen: variable '{varName}' has {n} chunks, past the {maxBakedChunks}-entry baked-table cap -- store it with larger chunks"
+                unsupported $"icechunk codegen: variable '{varName}' has {n} chunks, past the {maxBakedChunks}-entry baked-table cap -- store it with larger chunks"
             // The OTHER dimension of the same budget: entry count above, total
             // baked bytes here. See `maxInlineBytes`.
             let inlineTotal =
                 ra.Table |> Array.sumBy (function Inline b -> int64 b.Length | _ -> 0L)
             if inlineTotal > maxInlineBytes then
-                failwith $"icechunk codegen: variable '{varName}' of repo '{normPath ra.Root}' bakes {inlineTotal} bytes of INLINE chunk data, past the {maxInlineBytes}-byte inline cap -- inline chunks emit as ~5 characters of C++ hex per byte, so this variable alone would be roughly {inlineTotal * 5L / 1_048_576L} MB of generated source. Re-chunk the array so its chunks are written as native chunk files (icechunk inlines only small chunks), or store the variable natively"
+                unsupported $"icechunk codegen: variable '{varName}' of repo '{normPath ra.Root}' bakes {inlineTotal} bytes of INLINE chunk data, past the {maxInlineBytes}-byte inline cap -- inline chunks emit as ~5 characters of C++ hex per byte, so this variable alone would be roughly {inlineTotal * 5L / 1_048_576L} MB of generated source. Re-chunk the array so its chunks are written as native chunk files (icechunk inlines only small chunks), or store the variable natively"
             ra.Table
             |> Array.iteri (fun i loc ->
                 match loc with
@@ -2527,16 +2536,16 @@ module CppIcechunk =
                 // already refuses this (`readNativeChunk` checks
                 // offset + length against the file); this is the codegen twin.
                 | Native nc when nc.Offset < 0L ->
-                    failwith $"icechunk codegen: variable '{varName}': corrupt manifest: chunk offset out of range at flat index {i} -- the manifest declares a byte offset at or past 2^63, which is not a position in any file (and would bake as the table's fill sentinel)"
+                    storeError ra.Root $"icechunk codegen: variable '{varName}': corrupt manifest: chunk offset out of range at flat index {i} -- the manifest declares a byte offset at or past 2^63, which is not a position in any file (and would bake as the table's fill sentinel)"
                 | Inline bytes when bytes.Length <> chunkBytes ->
-                    failwith $"icechunk codegen: variable '{varName}': the inline chunk at flat index {i} holds {bytes.Length} bytes, but a padded chunk of this array is {chunkBytes} -- a compressed or corrupt store?"
+                    storeError ra.Root $"icechunk codegen: variable '{varName}': the inline chunk at flat index {i} holds {bytes.Length} bytes, but a padded chunk of this array is {chunkBytes} -- a compressed or corrupt store?"
                 | Native nc when nc.Length <> int64 chunkBytes ->
-                    failwith $"icechunk codegen: variable '{varName}': the chunk at flat index {i} declares a {nc.Length}-byte range, but a padded chunk of this array is {chunkBytes} bytes -- a compressed or corrupt store?"
+                    storeError ra.Root $"icechunk codegen: variable '{varName}': the chunk at flat index {i} declares a {nc.Length}-byte range, but a padded chunk of this array is {chunkBytes} bytes -- a compressed or corrupt store?"
                 | _ -> ())
 
             let tn = max 1 n
             let entry (f: ChunkLoc -> string) (dflt: string) =
-                [ for i in 0 .. tn - 1 -> if i < n then f ra.Table.[i] else dflt ]
+                [ for i in 0 .. tn - 1 -> if i < n then f ra.Table[i] else dflt ]
 
             let anyNative = ra.Table |> Array.exists (function Native _ -> true | _ -> false)
             let anyInline = ra.Table |> Array.exists (function Inline _ -> true | _ -> false)
@@ -2546,10 +2555,10 @@ module CppIcechunk =
             let inlineOrdinal = Collections.Generic.Dictionary<int, int>()
             let inlineBlocks =
                 [ for i in 0 .. n - 1 do
-                    match ra.Table.[i] with
+                    match ra.Table[i] with
                     | Inline bytes ->
                         let k = inlineOrdinal.Count
-                        inlineOrdinal.[i] <- k
+                        inlineOrdinal[i] <- k
                         yield!
                             bakedTable
                                 $"static const unsigned char {v}_icb{k}[{bytes.Length}] ="
@@ -2641,7 +2650,7 @@ module CppIcechunk =
 
             let flatExpr =
                 if rank = 0 then "0"
-                else [ for d in 0 .. rank - 1 -> $"{v}_c{d} * {strides.[d]}" ] |> String.concat " + "
+                else [ for d in 0 .. rank - 1 -> $"{v}_c{d} * {strides[d]}" ] |> String.concat " + "
 
             let identExpr =
                 let parts = [ for d in 0 .. rank - 1 -> $"std::to_string({v}_c{d})" ]
@@ -2661,7 +2670,7 @@ module CppIcechunk =
     let private resolveOrFail (what: string) (path: string) (varName: string) : ResolvedArray =
         match resolveArray path varName with
         | Ok ra -> ra
-        | Error e -> failwith $"icechunk {what} of variable '{varName}' from '{path}': {e}"
+        | Error e -> storeError path $"icechunk {what} of variable '{varName}' from '{path}': {e}"
 
     /// The flat -> nested materialization of `genReadVar` (nested Array via
     /// allocate<>, flat->nested copy, the flat buffer released). `declare`
@@ -2676,12 +2685,12 @@ module CppIcechunk =
         let openLoops =
             idxVars |> List.mapi (fun d iv ->
                 let ind = String.replicate d "    "
-                $"{ind}for (size_t {iv} = 0; {iv} < {extentNames.[d]}; {iv}++) {{")
+                $"{ind}for (size_t {iv} = 0; {iv} < {extentNames[d]}; {iv}++) {{")
         let nestedSub = idxVars |> List.map (sprintf "[%s]") |> String.concat ""
         let flatIdx =
-            let mutable acc = idxVars.[0]
+            let mutable acc = idxVars[0]
             for i in 1 .. rank - 1 do
-                acc <- $"({acc}) * {extentNames.[i]} + {idxVars.[i]}"
+                acc <- $"({acc}) * {extentNames[i]} + {idxVars[i]}"
             acc
         let bodyInd = String.replicate rank "    "
         (if declare then
@@ -2700,13 +2709,13 @@ module CppIcechunk =
     let genReadVar (path: string) (varName: string) (cppVarName: string) (arrType: IRArrayType) : string list =
         let ra = resolveOrFail "read" path varName
         if ra.Meta.Blade.IsSome then
-            failwith $"icechunk codegen: variable '{varName}' is blade-packed; the dense reader cannot materialize it (this indicates a typing inconsistency)"
+            internalError $"icechunk codegen: variable '{varName}' is blade-packed; the dense reader cannot materialize it (this indicates a typing inconsistency)"
         // Rank 0 is refused at the metadata gate (`arrayMetaOfNode`), so this
         // is a restatement, not a live path -- but the loop nest below opens
         // with `idxVars.[0]`, which on an empty list is an IndexOutOfRange
         // escaping codegen rather than anything a user can read.
         if ra.Meta.Shape.IsEmpty then
-            failwith $"icechunk codegen: variable '{varName}' is rank 0 -- rank-0 arrays are not supported by the icechunk provider (this indicates a typing inconsistency)"
+            internalError $"icechunk codegen: variable '{varName}' is rank 0 -- rank-0 arrays are not supported by the icechunk provider (this indicates a typing inconsistency)"
         let v = cppVarName
         let elemCpp = elemCppOf arrType.ElemType
         let assemble = ZarrProvider.CppZarr.genAssembleFlatVia path (icechunkChunkFetch ra) ra.Meta v elemCpp
@@ -2725,9 +2734,9 @@ module CppIcechunk =
     let genReadVarPhased (path: string) (varName: string) (cppVarName: string) (arrType: IRArrayType) (needName: string) (doneName: string) : string list * string list * string list =
         let ra = resolveOrFail "read" path varName
         if ra.Meta.Blade.IsSome then
-            failwith $"icechunk codegen: variable '{varName}' is blade-packed; the dense reader cannot materialize it (this indicates a typing inconsistency)"
+            internalError $"icechunk codegen: variable '{varName}' is blade-packed; the dense reader cannot materialize it (this indicates a typing inconsistency)"
         if ra.Meta.Shape.IsEmpty then
-            failwith $"icechunk codegen: variable '{varName}' is rank 0 -- rank-0 arrays are not supported by the icechunk provider (this indicates a typing inconsistency)"
+            internalError $"icechunk codegen: variable '{varName}' is rank 0 -- rank-0 arrays are not supported by the icechunk provider (this indicates a typing inconsistency)"
         let v = cppVarName
         let elemCpp = elemCppOf arrType.ElemType
         let fetch = icechunkChunkFetch ra
@@ -2755,11 +2764,11 @@ module CppIcechunk =
         let meta = ra.Meta
         match meta.Blade with
         | None ->
-            failwith $"icechunk codegen: variable '{varName}' has no blade packed layout but was typed packed (this indicates a typing inconsistency)"
+            internalError $"icechunk codegen: variable '{varName}' has no blade packed layout but was typed packed (this indicates a typing inconsistency)"
         | Some layout when layout.Blocks.IsSome ->
-            failwith $"icechunk codegen: variable '{varName}' is stored with the 'packed-blocks' layout, whose per-block chunk I/O does NOT route through the shared chunk-source core (docs/plans/plan-icechunk-provider.md §7, P0 outcome (a)) -- merging the two assemblers is phase P4; store the variable with layout 'packed' to read it from an icechunk repo today"
+            unsupported $"icechunk codegen: variable '{varName}' is stored with the 'packed-blocks' layout, whose per-block chunk I/O does NOT route through the shared chunk-source core (docs/plans/plan-icechunk-provider.md §7, P0 outcome (a)) -- merging the two assemblers is phase P4; store the variable with layout 'packed' to read it from an icechunk repo today"
         | Some _ when opts.Window.IsSome ->
-            failwith $"icechunk codegen: variable '{varName}': read_window needs the window-extraction emitter that sits ABOVE the shared chunk-source core, which the icechunk reader does not reach yet (docs/plans/plan-icechunk-provider.md §12, phase P4) -- read the whole pool and take the sub-simplex in Blade"
+            unsupported $"icechunk codegen: variable '{varName}': read_window needs the window-extraction emitter that sits ABOVE the shared chunk-source core, which the icechunk reader does not reach yet (docs/plans/plan-icechunk-provider.md §12, phase P4) -- read the whole pool and take the sub-simplex in Blade"
         | Some layout when layout.Group.Sym = SymWreath ->
             // Everything that could go wrong is a MISMATCH between the declared
             // class and the stored one, checked here rather than trusted.
@@ -2772,13 +2781,11 @@ module CppIcechunk =
                      | IRLit (IRLitInt n) -> n
                      | _ -> -1L
                  if declLevels <> g.Levels || declExtent <> g.Extent then
-                     failwithf "icechunk codegen: variable '%s': declared OrbIdx<%s, %d> does not match the store's orbit head OrbIdx<%s, %d>"
-                               varName (Blade.IR.ppOrbitLevels declLevels) declExtent
-                               (Blade.IR.ppOrbitLevels g.Levels) g.Extent
+                     internalError $"icechunk codegen: variable '{varName}': declared OrbIdx<{Blade.IR.ppOrbitLevels declLevels}, {declExtent}> does not match the store's orbit head OrbIdx<{Blade.IR.ppOrbitLevels g.Levels}, {g.Extent}>"
              | _ ->
-                 failwith $"icechunk codegen: variable '{varName}': the store declares an orbit (iterated-wreath) head, so the variable must type as a SOLE OrbIdx group")
+                 internalError $"icechunk codegen: variable '{varName}': the store declares an orbit (iterated-wreath) head, so the variable must type as a SOLE OrbIdx group")
             if opts.Distribute then
-                failwith $"icechunk codegen: variable '{varName}': the MPI-distributed read is not defined for an OrbIdx (iterated-wreath) pool (spec_version 2 is the flat single-pool layout only)"
+                unsupported $"icechunk codegen: variable '{varName}': the MPI-distributed read is not defined for an OrbIdx (iterated-wreath) pool (spec_version 2 is the flat single-pool layout only)"
             ZarrProvider.CppZarr.genAssembleFlatVia path (icechunkChunkFetch ra) meta cppVarName (elemCppOf arrType.ElemType)
         | Some layout ->
             let g = layout.Group
@@ -2794,9 +2801,8 @@ module CppIcechunk =
                      (rest |> List.forall (fun ix -> ix.Symmetry = SymNone && ix.Rank = 1))
                      && restExtents = layout.DenseDims
                  if not (leadOk && restOk) then
-                     failwithf "icechunk codegen: variable '%s': declared packed type does not match the store's blade layout (group %A rank %d expected lead extent %d, dense %A)"
-                         varName g.Sym g.Rank g.Extent layout.DenseDims
-             | [] -> failwith $"icechunk codegen: variable '{varName}': packed read with no index types")
+                     internalError $"icechunk codegen: variable '{varName}': declared packed type does not match the store's blade layout (group {ZarrProvider.symmetryName g.Sym} rank {g.Rank} expected lead extent {g.Extent}, dense {ZarrProvider.extentList layout.DenseDims})"
+             | [] -> internalError $"icechunk codegen: variable '{varName}': packed read with no index types")
             // opts.Distribute is ignored for the flat pool layout, exactly as
             // the Zarr provider does: only the blocks assembler is rank-scoped.
             ZarrProvider.CppZarr.genAssembleFlatVia path (icechunkChunkFetch ra) meta cppVarName (elemCppOf arrType.ElemType)
@@ -2807,7 +2813,7 @@ module CppIcechunk =
         ignore cppVarName
         ignore arrType
         ignore dimNames
-        failwith $"icechunk write of '{varName}' to '{path}' is refused: writing to an Icechunk repo is a COMMIT -- new chunk files, a new manifest, a new snapshot, and an optimistic-concurrency conditional swap of the mutable 'repo' file -- not an in-place store write. Writes-as-commits are their own arc (docs/plans/plan-icechunk-provider.md §11); write a plain Zarr store instead and ingest it with icechunk-python"
+        unsupported $"icechunk write of '{varName}' to '{path}' is refused: writing to an Icechunk repo is a COMMIT -- new chunk files, a new manifest, a new snapshot, and an optimistic-concurrency conditional swap of the mutable 'repo' file -- not an in-place store write. Writes-as-commits are their own arc (docs/plans/plan-icechunk-provider.md §11); write a plain Zarr store instead and ingest it with icechunk-python"
 
 // ---------------------------------------------------------------------------
 // Provider registration record (plan §8)

@@ -1,0 +1,14 @@
+// TEST: A Membership Test Whose Value Rebinds The Array Searches The Array It Was Given
+// ----------------------------------------------------------------------------
+// Decision-6 round, the reviewer's third pass on lane i2 (LEAD.md L10, L20; RULING R1 (a), (e)).
+// T3: `contains(arr, sw(2))` names `arr` first; the C++ lane searched after the value ran (false).
+// ----------------------------------------------------------------------------
+type I = Idx<3>
+let mut arr: Array<Int64 like I> = [1, 2, 3]
+function sw(q: Int64) -> Int64 = {
+    arr = [9, 9, 9]
+    q
+}
+let r = contains(arr, sw(2))
+// EXPECT: arr = [9, 9, 9]
+// EXPECT: r = true

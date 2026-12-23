@@ -1,0 +1,6 @@
+// TEST: Nested Subpattern Width Mismatch (rejects)
+// ERROR: BL3004
+// Design-finding note 7 (T2): a nested sub-pattern matches its component's
+// own width. Component 0 of `((1, 2), (3, 4))` is a 2-tuple, so `(a, b, c)`
+// at that position is refused.
+let (a, b, c), d = ((1, 2), (3, 4))

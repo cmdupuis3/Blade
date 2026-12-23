@@ -1,0 +1,56 @@
+// TEST: a function holding a recursive array: its result bound, aliased and named bare
+// G426. The checker's never-written proof read the surface, where a `let rec`
+// holds no assignment; its rows are assignments in the IR, so the optimizer's
+// proof declined the same alias and the program ended in BL9001. The alias
+// keeps its own identity now. Every storage form is here: a ring with a
+// snapshot, a whole trajectory, a `while` guard, a fold riding the sweep.
+type T = Idx<3>
+type I = Idx<4>
+type B = Idx<8>
+function last_row(a: Array<Int64 like I>) -> Array<Int64 like I> = {
+    let rec c: Array<Int64 like T, I> =
+        match c with
+        | zero -> zero
+        | zero :: k -> zero :: a
+        | prefix :: k -> prefix :: prefix(k - 1) + 1
+    c((2 : T))
+}
+function whole() -> Array<Int64 like T, I> = {
+    let rec c: Array<Int64 like T, I> =
+        match c with
+        | zero -> zero
+        | prefix :: k -> prefix :: prefix(k - 1) + 1
+    c
+}
+function settles() -> Array<Float64 like B> = {
+    let rec c: Array<Float64 like B> =
+        match c with
+        | zero -> zero
+        | zero :: k -> zero :: 1.0
+        | prefix :: k while prefix(k - 1) < 3.0 -> prefix :: prefix(k - 1) + 1.0
+    c
+}
+function row_sums() -> Array<Int64 like T> = {
+    let rec c: Array<Int64 like T, I> =
+        match c with
+        | zero -> zero
+        | prefix :: k -> prefix :: prefix(k - 1) + 1
+    method_for(c) <@> lambda(row) -> reduce(row, (+)) |> compute
+}
+let start: Array<Int64 like I> = [10, 20, 30, 40]
+let raw = last_row(start)
+raw
+let same = raw
+let total = reduce(same, (+))
+let w = whole()
+w
+let s = settles()
+s
+let r = row_sums()
+r
+// EXPECT: raw = [12, 22, 32, 42]
+// EXPECT: same = [12, 22, 32, 42]
+// EXPECT: total = 108
+// EXPECT: w = [[1, 1, 1, 1], [2, 2, 2, 2], [3, 3, 3, 3]]
+// EXPECT: s = [1.0, 2.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0]
+// EXPECT: r = [4, 8, 12]

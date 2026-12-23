@@ -1,0 +1,12 @@
+// TEST: Math lu_solve over a Float32 factor and a Float64 vector is refused (rejects)
+// The factor's width comes from the tuple `m.lu(A)` returned, so the checker's
+// element rule for the linear-algebra intrinsics refuses the pair (BL3020):
+// the solve would have to convert one of them, and nothing converts
+// implicitly (formalism 2.4).
+// ERROR: BL3020
+// ERROR-CONTAINS: lu_solve: LU has Float32 elements and b has Float64 elements
+import math as m
+let A: Array<Float32 like Idx<2>, Idx<2>> = [[4.0, 2.0], [2.0, 2.0]]
+let b: Array<Float64 like Idx<2>> = [6.0, 4.0]
+let f = m.lu(A)
+let x = m.lu_solve(f, b)

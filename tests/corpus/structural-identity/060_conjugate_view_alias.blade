@@ -1,0 +1,7 @@
+// TEST: Conjugating An Alias Of A Conjugate Recovers Its Root
+type I = Idx<2>
+let Z: Array<Complex128 like I,I> = [[complex(1.0,1.0),complex(2.0,0.0)],[complex(0.0,3.0),complex(4.0,-1.0)]]
+let conj_z = conj(Z)
+let alias_z = conj_z
+let gram_z = gram(Z,conj(alias_z))
+// EXPECT: gram_z = [[(6.0,0.0), (11.0,-1.0)], [(26.0,0.0)]]

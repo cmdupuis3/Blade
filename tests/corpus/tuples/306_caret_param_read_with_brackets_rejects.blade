@@ -1,0 +1,6 @@
+// TEST: Caret Parameter Read With Brackets (rejects)
+// ERROR: BL3035
+// Design-finding note 7 (T3): a `T^1` parameter is an array in every
+// instance, so `a[0]` in the declaration is the wrong bracket there.
+function g(a: T^1) = a[0]
+let r = g([1.0, 2.0])

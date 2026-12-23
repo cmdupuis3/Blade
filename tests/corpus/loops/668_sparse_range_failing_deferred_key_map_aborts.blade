@@ -1,0 +1,13 @@
+// TEST: A Sparse Range Map Over A Failing Deferred Key Map Fails (aborts)
+// The KEYS of a range<SparseIdx<keys>> map are a deferred map that takes a
+// modulo by zero (cell 3); the kernel also reads the failing map `g` and `keys`,
+// but only in an arm no cell takes (i > 4). The keys are the map's domain, so
+// the statement fails on them (BL8013) in every lane; a kernel reads privately
+// where a cell executes the read (formalism 10.2), so the untaken arm evaluates
+// nothing.
+// ABORT: BL8013
+type I = Idx<5>
+let d: Array<Int64 like I> = [1, 2, 3, 0, 5]
+let keys = method_for(d) <@> lambda(a) -> 200 % a
+let g = method_for(d) <@> lambda(a) -> 100 / a
+let s = method_for(range<SparseIdx<keys>>) <@> lambda(i) -> if i > 4 then g(0) + keys(0) else i |> compute

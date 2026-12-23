@@ -1,0 +1,14 @@
+// TEST: a private fold operand does not evaluate a capture read only through extents
+// Gap G199 (Codex diff review round 8): the fold over q evaluates its operand
+// p privately, and p's kernel reads the deferred d only through extents. It
+// was an (aborts) test while that capture was forced first. Under the owner's
+// L18 a kernel reads a deferred value privately where a cell executes the
+// read; extents(d) reads no cell of d, so d (a division by zero at cell 1) is
+// never evaluated and nothing fails (RULING R3): every lane gives s = 16.
+let x: Array<Int64 like Idx<3>> = [1, 0, 3]
+let d = method_for(x) <@> lambda(v) -> 10 / v
+let p = method_for(x) <@> lambda(v) -> v + extents(d)
+let q = method_for(p) <@> lambda(v) -> v + 1
+let s = reduce(q, (+), 0)
+// EXPECT: x = [1, 0, 3]
+// EXPECT: s = 16

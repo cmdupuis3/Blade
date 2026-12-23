@@ -1,5 +1,5 @@
 // TEST: a non-mut parameter's row lent to a mut parameter through a let mut view (rejects)
-// ERROR: BL4005 @ 12:1
+// ERROR: BL4005 @ 14:5
 // ERROR-CONTAINS: reaches the parameter `d` of `touch`, which is not `mut`
 // REJECT-AT: lower
 // R12 (deep review): a parameter is read-only unless declared `mut`, and the rule

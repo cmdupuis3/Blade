@@ -1,0 +1,21 @@
+// TEST: Compute Of A Stored Array Is A Copy In A Function Body
+// The function-body twin of loops/957: `x |> compute` over a stored body let
+// is its copy, so a write through the copy does not reach the source and a
+// later write to the source does not reach the copy. Every lane shared the
+// storage (round K, lane k10b): f and g returned 99.0.
+function f() -> Float64 = {
+    let a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+    let mut b = a |> compute
+    b(0) = 9.0
+    a(0) * 10.0 + b(0)
+}
+function g() -> Float64 = {
+    let mut a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+    let b = a |> compute
+    a(0) = 9.0
+    a(0) * 10.0 + b(0)
+}
+let rf = f()
+let rg = g()
+// EXPECT: rf = 19.0
+// EXPECT: rg = 91.0

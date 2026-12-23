@@ -1,0 +1,7 @@
+// TEST: Flat Names Over A Nested Value (rejects)
+// ERROR: BL3004
+// Design-finding note 7 (T2): a tuple pattern names each TOP-LEVEL component
+// once. `((1, 2), (3, 4))` is a 2-tuple, so four plain names are refused; the
+// four leaves are bound by the nested pattern `let (a, b), (c, d) = ...`
+// (tuples/301). The four names used to bind the flattened leaves.
+let a, b, c, d = ((1, 2), (3, 4))

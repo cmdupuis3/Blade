@@ -1,0 +1,12 @@
+// TEST: private-memo 008 applied, fill mode locked: a map that may fail read under an omp team
+// Decision-6 round, L13 / L18: `gi` divides (an integer `/` may fail), so filling it before the team
+// could invent a failure; `private-memo v1` admits it with the locked fill (a critical section at the
+// first executing read). No cell fails here.
+type I = Idx<5>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]
+let ri: Array<Int64 like I> = [1, 2, 3, 4, 5]
+let gi = method_for(ri) <@> lambda(v) -> 60 / v
+function h(q: Float64) -> Float64 = q + Float64(gi(1))
+function par(xs: Array<Float64 like I>) -> Array<Float64 like I> = method_for(xs) <@> lambda(x) where omp(x: 1) -> h(x) |> compute
+let ys = par(r1)
+// EXPECT: ys = [31.0, 30.0, 32.0, 30.0, 31.0]

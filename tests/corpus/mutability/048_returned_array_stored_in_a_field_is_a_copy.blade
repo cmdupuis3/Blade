@@ -1,0 +1,27 @@
+// TEST: A Returned Array Stored In A Field Is A Copy
+// A field keeps the array for as long as the struct lives: a call's result is
+// its own storage there too, directly, through a local, through a helper that
+// stores its parameter (formalism 2.7, ledger G364).
+type I = Idx<3>
+type A = Array<Float64 like I>
+struct S { v: A, k: Float64 }
+let mut arr: A = [1.0, 2.0, 3.0]
+let mut blank: A = [0.0, 0.0, 0.0]
+let mut b1 = S { v = blank, k = 1.0 }
+let mut b2 = S { v = blank, k = 1.0 }
+let mut b3 = S { v = blank, k = 1.0 }
+let mut b4 = S { v = blank, k = 1.0 }
+let mut b5 = S { v = blank, k = 1.0 }
+function whole() = arr
+function pass(x: A) -> A = x
+function local(x: A) -> Float64 = { let w = pass(x); b1.v = w; 0.0 }
+function direct() -> Float64 = { b2.v = whole(); 0.0 }
+function literal() -> Float64 = { let w = whole(); b3 = S { v = w, k = 2.0 }; 0.0 }
+function store4(x: A) -> Float64 = { b4.v = x; 0.0 }
+function helper() -> Float64 = { let w = whole(); store4(w) }
+function store5(x: A) -> Float64 = { b5.v = x; 0.0 }
+let z = local(arr) + direct() + literal() + helper() + store5(whole())
+arr(0) = 100.0
+let r = (b1.v(0), b2.v(0), b3.v(0), b4.v(0), b5.v(0))
+// EXPECT: r = (1.0, 1.0, 1.0, 1.0, 1.0)
+// EXPECT: arr = [100.0, 2.0, 3.0]

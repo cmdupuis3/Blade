@@ -1,0 +1,18 @@
+// TEST: a function-body let: a writing argument before a reading argument
+// Survey S1-W1 (w23): the same call nested in a function-body let (C++ gave r = 10).
+// Decision 6, RULING.md R1 (e): a serial write is ordered against every read of its storage --
+// call arguments and operands that write keep their left-to-right order; no value depends on the lane.
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function f(p: Int64, q: Int64) -> Int64 = p * 10 + q
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+function h(k: Int64) -> Int64 = {
+    let s = k + f(bump(cnt), cnt(0))
+    s
+}
+let r = h(0)
+// EXPECT: cnt = [1]
+// EXPECT: r = 11

@@ -1,0 +1,12 @@
+// TEST: Read After Write Captured Mut False Comm (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: with the two exchanged
+// The twin of symmetry/242 whose value reads G = 2 * x: 2 * x + y is not
+// 2 * y + x.
+let A: Array<Int32 like Idx<5>> = [0, 1, -1, 2, 3]
+let mut G: Int32 = 0
+let K = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> {
+    G = x * 2
+    G + y
+} |> compute
+let k13 = K(1, 3)

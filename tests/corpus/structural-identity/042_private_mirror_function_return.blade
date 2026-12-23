@@ -1,0 +1,26 @@
+// TEST: Private Mirror Under A Declared Dense Return Type
+// A declared dense return type is the same boundary as a dense ascription:
+// the body's computed pair space over one parameter is certified, and the
+// function's whole return is selected (F). The returned conversion copies the
+// triangle into the result's own pool and the triangle is freed before the
+// return (until 2026-12-21 it leaked on every call, so returns stayed dense).
+// Integer rows wrap in the triangle exactly as in every pair (W, beside its
+// dense reference WU over another array holding the same cells), and a
+// thread licence on the kernel composes with the triangle (P).
+type I = Idx<3>
+type J = Idx<128>
+let Q: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let Z: Array<Int64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> (Int64(i) + 1) * 3037000500 + Int64(j % 2) |> compute
+let Z2: Array<Int64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> (Int64(i) + 1) * 3037000500 + Int64(j % 2) |> compute
+function gramd(X: Array<Float64 like I, J>) -> Array<Float64 like I, I> =
+    method_for(X, X) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let F = gramd(Q)
+let W: Array<Int64 like I, I> = method_for(Z, Z) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let WU: Array<Int64 like I, I> = method_for(Z, Z2) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let P: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a, b) where comm(a, b), omp -> prodsum(a, b) |> compute
+let s = reduce(F, (+), axes = 2)
+// EXPECT: F = [[320.0, 512.0, 704.0], [512.0, 832.0, 1152.0], [704.0, 1152.0, 1600.0]]
+// EXPECT: W = [[407356760640, 620345489216, 833334217792], [620345489216, 851954914368, 1083564339520], [833334217792, 1083564339520, 1333794461248]]
+// EXPECT: WU = [[407356760640, 620345489216, 833334217792], [620345489216, 851954914368, 1083564339520], [833334217792, 1083564339520, 1333794461248]]
+// EXPECT: P = [[320.0, 512.0, 704.0], [512.0, 832.0, 1152.0], [704.0, 1152.0, 1600.0]]
+// EXPECT: s = 7488.0

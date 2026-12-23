@@ -2,8 +2,8 @@
 // rho_k(A) M = sum over slots of A acting in that slot (RIGOR.md B1.1): at k = 2
 // it is A M + M A^T (stdlib `derivation2`); at k = 3 it is the sum of the three
 // slot contractions, spelled here as a kernel over the canonical-tuple range
-// of the SymIdx<3, D> storage (params are PREFIX OFFSETS, the tuple is
-// (p0, p0+p1, p0+p1+p2)) and checked against the dense 27-cell formula. For
+// of the SymIdx<3, D> storage (the params are the canonical tuple
+// i <= j <= l) and checked against the dense 27-cell formula. For
 // M = I the k = 2 action vanishes exactly on antisymmetric A (the whitened
 // K <= 2 theorem: all of so(d) survives order 2) and not on a symmetric one.
 import lie
@@ -30,7 +30,7 @@ let M3d = decompact(decompact(M3, 0), 1)
 let A: Array<Float64 like Idx<3>, Idx<3>> = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
 function slot(i: Int64, j: Int64, l: Int64) -> Float64 =
     A(i, 0) * M3(0, j, l) + A(i, 1) * M3(1, j, l) + A(i, 2) * M3(2, j, l)
-let R = method_for(range<S3>) <@> lambda(p0, p1, p2) -> slot(p0, p0 + p1, p0 + p1 + p2) + slot(p0 + p1, p0, p0 + p1 + p2) + slot(p0 + p1 + p2, p0, p0 + p1) |> compute
+let R = method_for(range<S3>) <@> lambda(i, j, l) -> slot(i, j, l) + slot(j, i, l) + slot(l, i, j) |> compute
 let Rd = decompact(decompact(R, 0), 1)
 let Rref = method_for(range<D>, range<D>, range<D>) <@> lambda(i: D, j: D, l: D) -> (A(i, 0) * M3d(0, j, l) + A(i, 1) * M3d(1, j, l) + A(i, 2) * M3d(2, j, l)) + (A(j, 0) * M3d(i, 0, l) + A(j, 1) * M3d(i, 1, l) + A(j, 2) * M3d(i, 2, l)) + (A(l, 0) * M3d(i, j, 0) + A(l, 1) * M3d(i, j, 1) + A(l, 2) * M3d(i, j, 2)) |> compute
 let E = method_for(range<D>, range<D>, range<D>) <@> lambda(i: D, j: D, l: D) -> (Rd(i, j, l) - Rref(i, j, l)) * (Rd(i, j, l) - Rref(i, j, l)) |> compute

@@ -1,0 +1,15 @@
+// TEST: A Merged Tree Checks A Later Leaf's Run-Time Extents Behind A Leaf That May Fail
+// Survey S4 entry "Refusals that are (i) only" (G265, lifted by lane c); RULING R2, R1 (a): q's BL8011 extent
+// check runs before the merged nest, ahead of p's cells (p may fail); it reads only extents. On this
+// completing run every lane computes the same s and t. (It was refused, BL7004.)
+type I = Idx<6>
+let x: Array<Int64 like I> = [1, 2, 3, 4, 5, 6]
+let ca = compound(x, mask(x, lambda(v) -> v > 3))
+let cb = compound(x, mask(x, lambda(v) -> v < 4))
+let a = Float64(0..extents(ca)) |> compute
+let b = Float64(0..extents(cb)) |> compute
+let p = method_for(a) <@> lambda(u) -> Float64(8 / (Int64(floor(u)) + 1))
+let q = method_for(zip(a, b)) <@> lambda(u, v) -> u * v
+let (s, t) = p <&!> q |> compute
+// EXPECT: s = [8.0, 4.0, 2.0]
+// EXPECT: t = [0.0, 1.0, 4.0]

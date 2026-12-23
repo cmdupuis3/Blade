@@ -1,0 +1,17 @@
+// TEST: Match Literal Scrutinee Unchanged By Swap Comm
+// A `match` on literal patterns whose scrutinee the swap leaves unchanged
+// (x + y): both orders select the same arm, and every arm obeys the law.
+// PROVED (the scrutinee is unchanged by the swap and every arm is
+// symmetric). The evaluator runs it too, with samples drawn from the
+// literals 0 and 1 (symmetry/247 is the false twin it refutes).
+let A: Array<Int32 like Idx<5>> = [0, 1, -1, 2, 3]
+let K = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> (match x + y with
+    | 0 -> 0
+    | 1 -> 7
+    | _ -> x * y) |> compute
+let k12 = K(1, 2)
+let k21 = K(2, 1)
+let k03 = K(0, 1)
+// EXPECT: k12 = 0
+// EXPECT: k21 = 0
+// EXPECT: k03 = 7

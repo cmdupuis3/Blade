@@ -1,0 +1,16 @@
+// TEST: Relative Action Through A Named View
+// A named view is its chain: with `let N = -v` (never written), `(v, N)` is
+// the pair `(v, -v)`; and two transposed views that differ by a negation are
+// related whether the transpose is named or written inline.
+type I = Idx<3>
+type J = Idx<2>
+let v: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let Q: Array<Float64 like I, J> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+let N = -v
+let T = transpose(Q, [0, 1])
+let R7 = method_for(v, N) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let R8 = method_for(T, -T) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let R9 = method_for(transpose(Q, [0, 1]), -transpose(Q, [0, 1])) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+// EXPECT: R7 = [[-1.0, -2.0, -3.0], [-4.0, -6.0], [-9.0]]
+// EXPECT: R8 = [[-35.0, -44.0], [-56.0]]
+// EXPECT: R9 = [[-35.0, -44.0], [-56.0]]

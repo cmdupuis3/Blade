@@ -1,0 +1,9 @@
+// TEST: Nested Pattern Over A Join (rejects)
+// ERROR: BL3004
+// Owner ruling 2026-12-20 (ledger G544): a three-leg join is the flat 3-tuple
+// of its legs, so the nested pattern `(a, b), c` (two names at the top level)
+// does not match it; `let a, b, c = j` does (tuples/316).
+let xs = Float64([1.0, 2.0, 3.0])
+let L = method_for(xs)
+let j = reduce((L <@> lambda(v) -> v) <&!> (L <@> lambda(v) -> v * v) <&!> (L <@> lambda(v) -> v * v * v), (+))
+let (a, b), c = j

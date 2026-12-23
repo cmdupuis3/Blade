@@ -87,10 +87,10 @@ let private assembleP (prec: int) (sign: string) (digits: string) (x: int) : str
 /// signed) digit run -- the one spelling a float shares with an integer. See
 /// TYPED FLOAT SPELLING in the header.
 let markFloat (s: string) : string =
-    let start = if s.Length > 0 && (s.[0] = '-' || s.[0] = '+') then 1 else 0
+    let start = if s.Length > 0 && (s[0] = '-' || s[0] = '+') then 1 else 0
     let mutable bare = s.Length > start
     for i in start .. s.Length - 1 do
-        if not (Char.IsAsciiDigit s.[i]) then bare <- false
+        if not (Char.IsAsciiDigit (s[i])) then bare <- false
     if bare then s + ".0" else s
 
 /// BLADE_PRINT_BITS, the exact-bits channel (round 6: the interpreter reads it
@@ -101,9 +101,7 @@ let markFloat (s: string) : string =
 /// blade_fmt_f32 append the same text. Read per call (an env gate is a
 /// function, never a cached value); unset / `0` / `off` / `false` = plain text.
 let printBitsRequested () : bool =
-    match Environment.GetEnvironmentVariable "BLADE_PRINT_BITS" with
-    | null | "" -> false
-    | e -> not (e = "0" || e = "off" || e = "OFF" || e = "false")
+    Blade.Knobs.printBitsOn ()
 
 /// Layout of the shortest-digit rendering: "%.17g" conventions (fixed notation
 /// for decimal exponents in [-4, 17), scientific otherwise) applied to a digit

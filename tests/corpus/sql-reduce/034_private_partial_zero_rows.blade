@@ -1,9 +1,11 @@
 // TEST: Private Partial Map With Zero Rows Returns The Original Empty R
-type R = Idx<0>
+// Migrated by design-finding note 4 (ruled 2026-12-19): the zero rows are a
+// run-time fact (a written Idx<0> / [] is BL3039).
 type C = Idx<3>
-let M: Array<Float64 like R, C> = []
+let n0 = Int64(floor(0.5))
+let M = method_for(0..n0, range<C>) <@> lambda(i, j) -> Float64(i) * 0.0 |> compute
 let rows = reduce(method_for(M) <@> lambda(v: Float64) -> v * v + 1.0, (+), -7.25)
-function accept_rows(a: Array<Float64 like R>) -> Float64 = reduce(a, (+), -2.0)
+function accept_rows(a: T^1) -> Float64 = reduce(a, (+), -2.0)
 let total = accept_rows(rows)
 // EXPECT: rows = []
 // EXPECT: total = -2.0

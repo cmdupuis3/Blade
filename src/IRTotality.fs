@@ -27,6 +27,7 @@ open Blade.IR
 
 /// Literal integer arithmetic (the narrow evaluator IRPrint.tryEvalIntIR
 /// implements; repeated here because this module compiles before IRPrint).
+// WALKER: whitelist -- literal integer arithmetic; default None = "not static", safe because sameIndex then answers false (subscript unproven -> Error) and rangeIx None (inner fold declined)
 let rec evalInt (expr: IRExpr) : int64 option =
     match expr with
     | IRLit (IRLitInt n) -> Some n
@@ -98,6 +99,7 @@ let mulSat (a: int64) (b: int64) =
 /// by parameter name for the positional `IRParam` spelling) to its index
 /// record; `bound` are let-bound and callee-parameter scalars; `visiting`
 /// guards recursion through calls.
+// WALKER: whitelist -- the closed purity/totality whitelist; every default arm is an Error or false = "declined", safe because auditCallable/auditApply callers then refuse
 let rec walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr option) (isDeferred: IRId -> bool)
              (levels: Map<IRId, IRIndexType>) (levelNames: Map<string, IRIndexType>)
              (bound: Set<IRId>) (boundNames: Set<string>) (visiting: Set<IRId>) (e: IRExpr) : Result<int64, string> =
@@ -169,7 +171,20 @@ let rec walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr 
     // stream key is truncated to its counter word, the range checks are
     // separate statements before the map. Families with parameters (a NaN
     // poisson rate loops) and categorical (a weights scan) stay refused.
-    | IRRandAt (("uniform_at" | "normal_at"), args, None) -> all args
+    | IRRandAt (("uniform_at" | "normal_at" | "uniform_at_f32" | "normal_at_f32"), args, None) -> all args
+    // A let of a CALLABLE (`let h = lambda(x) -> a + x` in a kernel body): naming
+    // a callable evaluates nothing, so the binding cannot fail; each application
+    // through the name is audited at its call (IRApp), where the name resolves
+    // to the callable it was bound to. (Without this arm the function-typed
+    // name fell to "neither a scalar nor an array" and a fold whose kernel binds
+    // a local lambda lost its reorder licence: corpus functions/552.)
+    | IRLet (id, (IRVar (_, vty) as v), body)
+        when (scalarElem vty).IsNone && (match vty with ArrayElem _ -> false | _ -> true) && (resolve v).IsSome ->
+        let resolve' (f: IRExpr) =
+            match f with
+            | IRVar (fid, _) when fid = id -> resolve v
+            | _ -> resolve f
+        walk resolve' deferredOf isDeferred levels levelNames (bound.Add id) boundNames visiting body
     | IRLet (id, v, body) ->
         (match go v with
          | Error why -> Error why
@@ -177,8 +192,8 @@ let rec walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr 
              match walk resolve deferredOf isDeferred levels levelNames (bound.Add id) boundNames visiting body with
              | Ok m -> Ok (addSat n m)
              | Error why -> Error why)
-    | IRIndex (IRVar (g, _), _, _) when isDeferred g -> Error "the body reads a deferred computation (its evaluation is not audited)"
-    | IRIndex (IRVar (g, gty), idxs, _) when not (isDeferred g) ->
+    | IndexOfNamed (g, _, _, _) when isDeferred g -> Error "the body reads a deferred computation (its evaluation is not audited)"
+    | IndexOfNamed (g, gty, idxs, _) when not (isDeferred g) ->
         let proven =
             match gty with
             | ArrayElem at when not at.IsVirtual ->
@@ -251,9 +266,9 @@ let rec walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr 
         let plainDense (ix: IRIndexType) = ix.Rank = 1 && ix.Symmetry = SymNone && ix.IxKind = IxKPlain
         let rowCells =
             match view with
-            | IRIndex (IRVar (g, _), _, _) when isDeferred g ->
+            | IndexOfNamed (g, _, _, _) when isDeferred g ->
                 Error "the body reads a deferred computation (its evaluation is not audited)"
-            | IRIndex (IRVar (_, gty), [ x ], _) ->
+            | IndexOfNamed (_, gty, [ x ], _) ->
                 (match gty with
                  | ArrayElem at when not at.IsVirtual ->
                      (match at.IndexTypes with
@@ -307,8 +322,8 @@ let auditCallable (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IR
     let lv = levels |> List.map (fun (p, ix) -> (p.VarId, ix)) |> Map.ofList
     let ln = levels |> List.map (fun (p, ix) -> (p.Name, ix)) |> Map.ofList
     let free = cl.Params |> List.filter (fun p -> not (lv.ContainsKey p.VarId))
-    let b = free |> List.map (fun p -> p.VarId) |> Set.ofList
-    let n = free |> List.map (fun p -> p.Name) |> Set.ofList
+    let b = free |> List.map _.VarId |> Set.ofList
+    let n = free |> List.map _.Name |> Set.ofList
     match walk resolve deferredOf isDeferred lv ln b n (Set.singleton cl.Id) cl.Body with
     | Ok _ -> Ok ()
     | Error why -> Error why
@@ -324,3 +339,54 @@ let auditApply (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExp
             else List.zip cl.Params info.Arrays |> List.choose (fun (p, a) -> rangeIx a |> Option.map (fun ix -> (p, ix)))
         auditCallable resolve deferredOf isDeferred cl levels
     | None -> Error "does not resolve to a callable (its effects cannot be audited)"
+
+
+/// THE REASSOCIATED FOLD'S TOTALITY (decision 6, lead ruling L3; S4's G51 (b)).
+/// A reassociated fold form -- K lanes, Path B's per-thread chunks, a
+/// threaded partial combine, a brick walk -- applies the fold kernel to
+/// operand pairs the serial chain never forms (a lane's own running value
+/// against a later cell, two partials against each other). A reorder licence
+/// (`comm`, a builtin body, `omp`) says the kernel's VALUES may be reordered;
+/// it does not license a failure the serial chain does not have (RULING R3:
+/// a failure no admissible evaluation reaches). So such a form is chosen only
+/// when the fold kernel is proved unable to fail on ANY operands -- its
+/// parameters bound as plain values; otherwise the fold keeps the serial chain.
+/// Ok () or the first refusal (for the `fold-form` decline record).
+///
+/// THE SEED IS NOT AUDITED (L3 as amended): every form evaluates the seed
+/// EXPRESSION exactly once, before the sweep, as the serial chain does
+/// (corpus failure-contract/309-316 pin it form by form), so a seed failure is
+/// the same failure of the same statement in every form and build; what a
+/// reassociated form changes is only which operand pairs the kernel sees.
+///
+/// One kernel shape is proved here beyond `walk`, which enumerates only real
+/// and Bool element types: a body that is EXACTLY `p op q` over the kernel's
+/// two parameters (either order), `op` one of `+ * && ||` (the builtin fold
+/// bodies, CodeGenExprSupport.foldKernelBuiltinOp), both parameters scalars.
+/// Proof: no operand is evaluated before the op (the operands ARE the
+/// parameters), and the op itself never panics at any scalar type the checker
+/// admits for it (formalism 2.4): integer `+ *` wrap; float `+ *` are IEEE;
+/// complex `+ *` are IEEE on the components; String `+` concatenates; `&&`
+/// `||` take Bools. That is what keeps a complex or String `(+)` fold on its
+/// lane form. Arrays are excluded: an elementwise op on two arrays can fail
+/// on their extents.
+let foldReassocAudit (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr option) (isDeferred: IRId -> bool)
+                     (kernel: IRCallable) : Result<unit, string> =
+    let builtinScalarBody =
+        match kernel.Params, kernel.Body with
+        | [ p0; p1 ], IRBinOp (_, (IRAdd | IRMul | IRAnd | IROr), l, r, _)
+            when (scalarElem p0.Type).IsSome && (scalarElem p1.Type).IsSome ->
+            let slotOf (e: IRExpr) =
+                match e with
+                | IRVar (id, _) -> if id = p0.VarId then Some 0 elif id = p1.VarId then Some 1 else None
+                | IRParam (_, idx, _) -> if idx = p0.Index then Some 0 elif idx = p1.Index then Some 1 else None
+                | _ -> None
+            (match slotOf l, slotOf r with
+             | Some a, Some b -> a <> b
+             | _ -> false)
+        | _ -> false
+    if builtinScalarBody then Ok ()
+    else
+    match auditCallable resolve deferredOf isDeferred kernel [] with
+    | Ok () -> Ok ()
+    | Error why -> Error $"the fold kernel may fail ({why})"

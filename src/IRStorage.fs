@@ -484,15 +484,15 @@ let bufferGroupCardinality (g: BufferDimGroup) : IRExpr =
              (match Blade.OrbRank.cellCountChecked (orbRankLevels levels) n with
               | Ok cells -> IRLit (IRLitInt cells)
               | Error detail ->
-                  failwithf "OrbIdx<%s, %d>: the class's cell count cannot be computed -- %s. \
+                  Blade.Failure.unsupported (sprintf "OrbIdx<%s, %d>: the class's cell count cannot be computed -- %s. \
 An iterated-wreath class grows one binomial per level, so a deep class over a large extent leaves \
 int64 well before its rank does (docs/plan-orbit-index-types.md section 7.2); reduce the extent or the depth."
-                            (ppOrbitLevels levels) n detail)
+                                               (ppOrbitLevels levels) n detail))
          | _ ->
-             failwithf "OrbIdx<%s, ?>: a wreath class needs a COMPILE-TIME extent. Its cell count is \
+             Blade.Failure.unsupported (sprintf "OrbIdx<%s, ?>: a wreath class needs a COMPILE-TIME extent. Its cell count is \
 the iterated binomial fold over the level list starting from the extent, and each level's output is \
 the next level's ground set, so a runtime extent has no closed-form cell count to allocate against."
-                       (ppOrbitLevels levels))
+                                          (ppOrbitLevels levels)))
     | IRLit (IRLitInt n) ->
         let r = int64 g.Rank
         let count =
@@ -513,9 +513,9 @@ the next level's ground set, so a runtime extent has no closed-form cell count t
             // into `PlaceCombinatorial _` so the wildcard below stays honestly
             // "sym or hermitian".)
             | PlaceCombinatorial SymWreath ->
-                failwithf "OrbIdx group of rank %d at extent %d has no level list: a wreath record's \
+                Blade.Failure.internalError "IR storage" (sprintf "OrbIdx group of rank %d at extent %d has no level list: a wreath record's \
 Extent must be the IROrbitClass marker carrying [(r,s), ...]. This record was built without it."
-                          g.Rank n
+                                                           g.Rank n)
             | PlaceCombinatorial _ -> binomI64 (n + r - 1L) r
             // Unreachable: placementClassOf yields only Dense/Combinatorial, and a
             // compound carries an IRCompoundMask extent (taken by `| other` below,
@@ -569,7 +569,7 @@ let buildSymmVec (outputType: IRType) : int list =
             // symmVec that describes a different array than the one the type
             // names, so refuse.
             if idx.Symmetry = SymWreath then
-                failwith (orbitStorageUnsupported "storage allocation (buildSymmVec)" (orbitLevelsOf idx))
+                Blade.Failure.unsupported (orbitStorageUnsupported "storage allocation (buildSymmVec)" (orbitLevelsOf idx))
             for compIdx in 0 .. idx.Rank - 1 do
                 // Hermitian shares the symmetric storage layout: the upper
                 // triangle is stored compactly (same {1,1,..} mask as SymIdx),
@@ -621,8 +621,8 @@ let buildSymmVecWithStrict (outputType: IRType) : (int list * int list) =
                  // `strict = 0` here would allocate an inclusive triangle over
                  // prod(ri) axes -- a plausible-looking pool of the wrong size.
                  | SymWreath ->
-                     failwith (orbitStorageUnsupported "storage allocation (buildSymmVecWithStrict)"
-                                                       (orbitLevelsOf idx))
+                     Blade.Failure.unsupported (orbitStorageUnsupported "storage allocation (buildSymmVecWithStrict)"
+                                                                  (orbitLevelsOf idx))
                  | SymNone -> false) && idx.Rank > 1
             let isStrict = idx.Symmetry = SymAntisymmetric && idx.Rank > 1
             for compIdx in 0 .. idx.Rank - 1 do
@@ -790,44 +790,57 @@ type internal RectangularBehavior() =
         member _.Canonicalize () = CanonNone        // dense: indices already canonical
         member _.ReadTransform () = TfIdentity
 
+// Whole-pool transpose and scalar read are two realizations of one
+// generator. Canonicalization (including a strict diagonal) stays separate.
+let private simpleTransforms = function
+    | StructuralTransform.Preserve -> TIdentity, TfIdentity
+    | StructuralTransform.Negate -> TNegatedCopy, TfNegateOnSwap
+    | StructuralTransform.Conjugate -> TConjugatedCopy, TfConjugateOnSwap
+
 /// Symmetric: triangular storage; transpose within the group is the identity
 /// (A(i,j) = A(j,i), canonical storage unchanged).
 type internal SymmetricBehavior() =
+    let mirror = StructuralTransform.Preserve
+    let transpose, read = simpleTransforms mirror
     interface IIndexTypeBehavior with
         member _.ClassName = "Symmetric"
-        member _.Symmetry = SymSymmetric
+        member _.Symmetry = StructuralTransform.classOf mirror
         member _.Validate ix =
             if ix.Rank < 2 then Error $"Symmetric index requires rank >= 2 (got {ix.Rank}): a symmetry relation needs at least two components"
             else Ok ()
-        member _.TransposeWithin () = TIdentity
+        member _.TransposeWithin () = transpose
         member _.Canonicalize () = CanonSort        // sort within group, diagonal kept
-        member _.ReadTransform () = TfIdentity      // symmetric: no change on swap
+        member _.ReadTransform () = read
 
 /// Antisymmetric: strict-simplex storage; transpose within the group negates
 /// the whole array (any transposition is an odd permutation -> parity -1).
 type internal AntisymmetricBehavior() =
+    let mirror = StructuralTransform.Negate
+    let transpose, read = simpleTransforms mirror
     interface IIndexTypeBehavior with
         member _.ClassName = "Antisymmetric"
-        member _.Symmetry = SymAntisymmetric
+        member _.Symmetry = StructuralTransform.classOf mirror
         member _.Validate ix =
             if ix.Rank < 2 then Error $"Antisymmetric index requires rank >= 2 (got {ix.Rank}): an antisymmetry relation needs at least two components"
             else Ok ()
-        member _.TransposeWithin () = TNegatedCopy
+        member _.TransposeWithin () = transpose
         member _.Canonicalize () = CanonSortStrict  // sort; implicit-zero on repeat
-        member _.ReadTransform () = TfNegateOnSwap   // negate on odd parity
+        member _.ReadTransform () = read
 
 /// Hermitian: shares symmetric (upper-triangle) storage, conjugation on read;
 /// transpose within the group conjugates the whole array. Rank-2 only.
 type internal HermitianBehavior() =
+    let mirror = StructuralTransform.Conjugate
+    let transpose, read = simpleTransforms mirror
     interface IIndexTypeBehavior with
         member _.ClassName = "Hermitian"
-        member _.Symmetry = SymHermitian
+        member _.Symmetry = StructuralTransform.classOf mirror
         member _.Validate ix =
             if ix.Rank <> 2 then Error $"Hermitian index requires rank = 2 (got {ix.Rank}): the Hermitian relation is defined on a matrix (two components)"
             else Ok ()
-        member _.TransposeWithin () = TConjugatedCopy
+        member _.TransposeWithin () = transpose
         member _.Canonicalize () = CanonSort        // sort within group, diagonal kept (real)
-        member _.ReadTransform () = TfConjugateOnSwap  // conjugate on odd parity
+        member _.ReadTransform () = read
 
 /// Iterated wreath (OrbIdx, depth >= 2): compact storage over
 /// S_r1 wr ... wr S_rd with the character the product of the level signs.
@@ -1000,7 +1013,7 @@ let buildLoopNestCodeGen
     (info: ApplyInfo) 
     (arrayNames: string list)
     (outputName: string)
-    (builder: IRBuilder) : LoopNestCodeGen =
+    (_builder: IRBuilder) : LoopNestCodeGen =
     
     // Use explicit array info from ApplyInfo (not extracted from Loop)
     let arrays = info.Arrays
@@ -1065,10 +1078,10 @@ let buildLoopNestCodeGen
     // mapping degenerates to one-param-per-position.
     let isVirtualSrc pos =
         pos < arrays.Length &&
-        (match arrays.[pos] with IRRange _ | IRVirtualReverse _ -> true | _ -> false)
+        (match arrays[pos] with IRRange _ | IRVirtualReverse _ -> true | _ -> false)
     let paramSpan pos =
         if isVirtualSrc pos && pos < arrayTypes.Length then
-            max 1 (arrayTypes.[pos].IndexTypes |> List.sumBy _.Rank)
+            max 1 (arrayTypes[pos].IndexTypes |> List.sumBy _.Rank)
         else 1
     let paramStart pos = List.init (max 0 pos) paramSpan |> List.sum
 
@@ -1103,8 +1116,8 @@ let buildLoopNestCodeGen
 
     // Helper: create an ElementBinding for an array at a given arity component
     let mkElement (arrayPos: int) (rankComponent: int) (dimIndex: int) =
-        let arrName = if arrayPos < arrayNames.Length then arrayNames.[arrayPos] else $"arr{arrayPos}"
-        let arrType = if arrayPos < arrayTypes.Length then Some arrayTypes.[arrayPos] else None
+        let arrName = if arrayPos < arrayNames.Length then arrayNames[arrayPos] else $"arr{arrayPos}"
+        let arrType = if arrayPos < arrayTypes.Length then Some arrayTypes[arrayPos] else None
         let elemType = arrType |> Option.map _.ElemType |> Option.defaultValue (IRTScalar ETFloat64)
         // ArrayRank counts LOOP LEVELS, not total index rank: a compound slot is
         // ONE level (the cardinality axis) regardless of mask rank, matching
@@ -1129,7 +1142,7 @@ let buildLoopNestCodeGen
             |> Option.bind _.Tag
         let virtualKind =
             if arrayPos < arrays.Length then
-                match arrays.[arrayPos] with
+                match arrays[arrayPos] with
                 | IRRange (_, offset) ->
                     // Halo slot: the center's start offset rides the slot's
                     // "__halowin|" TAG (per-slot -- IRRange's single offset is
@@ -1153,7 +1166,7 @@ let buildLoopNestCodeGen
         let flatParamIdx =
             if isVirtualSrc arrayPos then paramStart arrayPos + rankComponent
             else paramStart arrayPos
-        let param = if flatParamIdx >= 0 && flatParamIdx < kernelParams.Length then Some kernelParams.[flatParamIdx] else None
+        let param = if flatParamIdx >= 0 && flatParamIdx < kernelParams.Length then Some kernelParams[flatParamIdx] else None
         let paramName = param |> Option.map _.Name |> Option.defaultValue $"p{arrayPos}"
         let paramVarId = param |> Option.map _.VarId |> Option.defaultValue -1
         {
@@ -1183,7 +1196,7 @@ let buildLoopNestCodeGen
             // correctly -- a single-record shortcut hardcoding dim 0 would not.
             let sharedRecords = info.SharedIndexTypes
             // Reference first real array for extent lookups
-            let refArrayName = if not (List.isEmpty arrayNames) then arrayNames.[0] else "arr0"
+            let refArrayName = if not (List.isEmpty arrayNames) then arrayNames[0] else "arr0"
             // Base dim in refArray's extents for each record = cumulative prior
             // rank; also equals the record's base global loop level.
             let baseDims =
@@ -1258,7 +1271,7 @@ let buildLoopNestCodeGen
             // for one group, never across arrays via shared index types
             // (docs/formalism.md section 12.4).
             let axisGroupIds = computeAxisGroups identities arrayTypes commGroups sDimsPerArray
-            let groupAt i = if i < axisGroupIds.Length then axisGroupIds.[i] else -1
+            let groupAt i = if i < axisGroupIds.Length then axisGroupIds[i] else -1
             let iminMap = 
                 loopLevels |> List.mapi (fun globalIdx _level ->
                     let g = groupAt globalIdx
@@ -1272,8 +1285,8 @@ let buildLoopNestCodeGen
             // Compute dependency path for each level
             let rec dependencyPath (level: int) : int list =
                 if level < 0 || level >= iminMap.Length then []
-                elif iminMap.[level] = level then []
-                else iminMap.[level] :: dependencyPath iminMap.[level]
+                elif iminMap[level] = level then []
+                else iminMap[level] :: dependencyPath iminMap[level]
             
             let boundDependencies = loopLevels |> List.mapi (fun i _ -> dependencyPath i)
             
@@ -1281,11 +1294,11 @@ let buildLoopNestCodeGen
                 let level = levelInfo.GlobalLevelIndex
                 let indexName = $"__i{level}"
                 let arrayPos = levelInfo.ArrayIndex
-                let arrName = if arrayPos < arrayNames.Length then arrayNames.[arrayPos] else $"arr{arrayPos}"
+                let arrName = if arrayPos < arrayNames.Length then arrayNames[arrayPos] else $"arr{arrayPos}"
                 
-                let deps = if level < boundDependencies.Length then boundDependencies.[level] else []
-                let isTriangular = level < triangularLevels.Length && triangularLevels.[level]
-                let state = if level < symcomStates.Length then symcomStates.[level] else SCNeither
+                let deps = if level < boundDependencies.Length then boundDependencies[level] else []
+                let isTriangular = level < triangularLevels.Length && triangularLevels[level]
+                let state = if level < symcomStates.Length then symcomStates[level] else SCNeither
                 // Which levels the `omp(...)` clause licenses (see the
                 // shared-index path note above). OUTER PRODUCT: each level is
                 // owned by exactly one source, so the licence is checked against
@@ -1353,7 +1366,7 @@ let buildLoopNestCodeGen
                         match levelInfo.IndexSpace.Extent with IRCompoundMask _ | IRSparseKeys _ -> true | _ -> false
                     let isVirtualSource =
                         arrayPos < arrays.Length &&
-                        (match arrays.[arrayPos] with IRRange _ -> true | _ -> false)
+                        (match arrays[arrayPos] with IRRange _ -> true | _ -> false)
                     match levelInfo.FusedFactors with
                     | Some factors ->
                         // Fused JOINT level: one element per source dim;
@@ -1429,7 +1442,7 @@ let storedLeafTraversal (builder: IRBuilder) (leaf: IRExpr) : IRExpr option =
                              && not at.IndexTypes.IsEmpty
                              && at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
                              && (match stripUnits at.ElemType with IRTScalar _ -> true | _ -> false) ->
-            let sd = at.IndexTypes |> List.sumBy (fun ix -> ix.Rank)
+            let sd = at.IndexTypes |> List.sumBy (_.Rank)
             let pid = builder.FreshId ()
             let p : IRParam = { Name = $"__sl_{pid}"; VarId = pid; Index = 0; Type = at.ElemType }
             let k = mkCallable builder defaultLambdaOptions [ p ] (IRVar (pid, at.ElemType)) at.ElemType [] false [] [] false false 256 false
@@ -1455,6 +1468,7 @@ let storedLeafTraversal (builder: IRBuilder) (leaf: IRExpr) : IRExpr option =
 let rewriteStoredLeaves (builder: IRBuilder) (isStored: IRId -> bool) (tree: IRExpr) : (IRExpr * bool) option =
     let mutable ok = true
     let mutable changed = false
+    // WALKER: spine -- follows a fused-fold IRFusion tree to its leaves; default e = "leaf left as written" (deferred, fused by every lane); caller then keeps compExpr unless `changed` (CodeGenBinding.genReduceComputeBindingUnheld, CodeGenBinding.tryReduceSpineRoute, Loops.storedLeafRewrite)
     let rec go (e: IRExpr) =
         match e with
         | IRFusion (l, r) -> IRFusion (go l, go r)

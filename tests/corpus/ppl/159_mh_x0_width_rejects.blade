@@ -1,0 +1,8 @@
+// TEST: an mh chain whose x0 is not at the latent's width is refused (rejects)
+// D4: the latent of lp is Float32, so x0 must be; a Float64 x0 is BL3020, not narrowed.
+import ppl as ppl
+type S = Idx<5>
+let x: Array<Float32 like S> = [1.2, 0.7, 2.3, 0.4, 1.9]
+function lp(th: Float32) -> Float32 = 0.0 - th * th
+let c = ppl.mh(lp, Float64(0.3), 10, 1.0, 7)
+// ERROR: BL3020

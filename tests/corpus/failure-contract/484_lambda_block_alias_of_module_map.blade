@@ -1,0 +1,15 @@
+// TEST: A Lambda Aliasing A Module Map In A Block Runs Natively
+// ----------------------------------------------------------------------------
+// Decision 6 wave 3, L22 (W3 contract row S5): a lambda body's block-local alias of g2 is the body's private // copy, as in the named function; nothing prints g2. The LLVM lane declined it (an off-spine alias) and // fell back to C++. Agree today: LLVM, C++.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 5, 2, 5, 1]
+let g2 = method_for(r1) <@> lambda(v) -> 10 / v
+function h(w: Array<Int64 like I>) -> Int64 = w(0)
+let f = lambda(q: Int64) -> {
+    let t = g2
+    t(2) + q
+}
+let s = f(0)
+// EXPECT: r1 = [1, 5, 2, 5, 1]
+// EXPECT: s = 5

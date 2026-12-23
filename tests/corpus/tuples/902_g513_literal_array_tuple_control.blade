@@ -1,0 +1,10 @@
+// TEST: G513 literal array tuple projections remain supported
+let a: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let b: Array<Float64 like Idx<2>> = [5.0, 6.0]
+let t = (a, b)
+let first = t[0]
+let second = t[1]
+let total = reduce(first, (+)) + reduce(second, (+))
+// EXPECT: first = [1.0, 2.0]
+// EXPECT: second = [5.0, 6.0]
+// EXPECT: total = 14.0

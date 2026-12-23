@@ -1,0 +1,22 @@
+// TEST: A Member Of A Stored Sequence Or Replicate Is A View With Its Shape
+// `s(1)` reads through the sequence's own axis, a dense one, so it is the
+// member's rank-2 view. It fell to the raw row pointer, which has no extents
+// (BL9002). The members read a deferred map by position twice, which is forced
+// once (it was declared once per member).
+let a = Int64([1, 2, 3])
+let m = method_for(a, a) <@> lambda(x, y) -> x * y + x |> compute
+let n = method_for(a, a) <@> lambda(x, y) -> x - y * 2 |> compute
+let d = method_for(a, a) <@> lambda(x, y) -> x * 10 + y
+let s = sequence(m, n) |> compute
+let k = replicate(2, method_for(a, a) <@> lambda(x, y) -> x + y * 3) |> compute
+let v = s(1)
+let w = s(0, 2)
+let u = k(1)
+let t = reduce(k(0, 1), (+))
+let rows = sequence(d(0), d(2)) |> compute
+// EXPECT: v = [[-1, -3, -5], [0, -2, -4], [1, -1, -3]]
+// EXPECT: w = [6, 9, 12]
+// EXPECT: u = [[4, 7, 10], [5, 8, 11], [6, 9, 12]]
+// EXPECT: t = 24
+// EXPECT: d = [[11, 12, 13], [21, 22, 23], [31, 32, 33]]
+// EXPECT: rows = [[11, 12, 13], [31, 32, 33]]

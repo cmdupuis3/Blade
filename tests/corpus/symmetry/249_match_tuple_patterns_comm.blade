@@ -1,0 +1,15 @@
+// TEST: Match Tuple Patterns Comm
+// A match on a tuple of the two parameters: the evaluator runs it (tuple
+// patterns of literals, wildcards and binders), and the provers read each
+// arm's test as the conjunction of its members' tests. PROVED by cases.
+let A: Array<Int32 like Idx<5>> = [0, 1, -1, 2, 3]
+let K = method_for(A, A) <@> lambda(x, y) where comm(x, y) -> (match (x, y) with
+    | (0, _) -> y
+    | (_, 0) -> x
+    | _ -> x + y) |> compute
+let k03 = K(0, 4)
+let k30 = K(4, 0)
+let k13 = K(1, 3)
+// EXPECT: k03 = 3
+// EXPECT: k30 = 3
+// EXPECT: k13 = 3

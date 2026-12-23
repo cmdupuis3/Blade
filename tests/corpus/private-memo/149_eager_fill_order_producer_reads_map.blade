@@ -1,0 +1,12 @@
+// TEST: private-memo 149 (LLVM emission): an eager map read by another map's producer (order of fills)
+// Decision-6 round, lead ruling L30 (lane v, the LLVM lane's eager fill): v's producer reads w: w is eager
+// (filled at its binding), v is lazy (the planner judges a producer that reads a deferred map through its
+// cell-read helper as may-fail), so v's slot is filled at its first executed use and that fill reads w's
+// stored cells.
+type I = Idx<5>
+let x: Array<Float64 like I> = [1.0, 2.0, 4.0, 8.0, 16.0]
+let w = method_for(x) <@> lambda(v) -> v * 0.5 + 1.0
+let v = method_for(range<I>) <@> lambda(i) -> w(i) * 10.0 + 1.0
+function f(q: Int64) -> Float64 = reduce(method_for(range<I>) <@> lambda(i) -> v(i) - w(i), (+)) + Float64(q)
+let a = f(0)
+// EXPECT: a = 189.5

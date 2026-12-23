@@ -1,0 +1,20 @@
+// TEST: Tuple Bare Deferred Alias Chain Member After Write (rejects)
+// BORROW (2026-11-23): now refused at the write (BL4005, formalism 10.2): an uncomputed value
+// over the written storage is still used after it. The text below is the schedule it witnessed (gap G304).
+// ----------------------------------------------------------------------------
+// Gap G304, the alias chain of length 2 held in a tuple: a copy, the class
+// unprinted.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [1]
+let mut cnt: Array<Int64 like Row> = [0]
+let seen = method_for(a) <@> lambda(v) -> v * 10 + cnt(0)
+let seen2 = seen
+let good = method_for(a) <@> lambda(v) -> v + 1
+function bump(c: mut Array<Int64 like Row>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+let seen3 = seen2
+let t = (bump(cnt), seen3)
+// ERROR: BL4005 @ 18:10

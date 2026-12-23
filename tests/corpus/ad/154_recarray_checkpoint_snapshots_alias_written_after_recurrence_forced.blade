@@ -5,6 +5,7 @@
 // tape, raw bits). Here a user call after the recurrence writes the input: a
 // callee may write a module let mut (formalism 2.7).
 // ============================================================================
+// (`forcing` is a copy of `backing` since 2026-12-16, formalism 2.7, G364: it keeps 0.125)
 import ad as ad
 type A = Array<Float64 like Idx<1>>
 function identity(a: A) -> A = a
@@ -25,6 +26,6 @@ function f(x: Float64) -> Float64 = {
 }
 let (value, dx) = ad.grad(f)(Float64(0.5))
 // EXPECT: backing = [0.25]
-// EXPECT: forcing = [0.25]
+// EXPECT: forcing = [0.125]
 // EXPECT: value = 0.133974598754865
 // EXPECT: dx = 1.55553468522285e-08

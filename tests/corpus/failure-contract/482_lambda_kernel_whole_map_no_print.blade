@@ -1,0 +1,12 @@
+// TEST: A Lambda Kernel Folding A Module Map Prints Nothing
+// ----------------------------------------------------------------------------
+// Decision 6 wave 3, L18 (no kernel exception): a lambda kernel that folds the whole module map g2 per // cell reads it privately where a cell executes the read; g2 does not print because a kernel read it. // The LLVM lane printed g2 (the capture prelude forced it). Agree today: LLVM, C++.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 5, 2, 5, 1]
+let g2 = method_for(r1) <@> lambda(v) -> 10 / v
+function h(w: Array<Int64 like I>) -> Int64 = w(0)
+let k = method_for(r1) <@> lambda(v) -> v + reduce(g2, (+))
+let s = reduce(k, (+))
+// EXPECT: r1 = [1, 5, 2, 5, 1]
+// EXPECT: s = 159

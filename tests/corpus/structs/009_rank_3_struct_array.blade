@@ -16,5 +16,5 @@ let grid: Array<Particle like Idx<2>, Idx<2>, Idx<2>> = [
         [Particle { x = 13.0, y = 14.0 }, Particle { x = 15.0, y = 16.0 }]
     ]
 ]
-let v = grid[1][0][1].y
+let v = grid(1)(0)(1).y
 // EXPECT: v = 12.0

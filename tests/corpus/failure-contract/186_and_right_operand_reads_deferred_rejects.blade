@@ -1,0 +1,17 @@
+// TEST: And Right Operand Reads Deferred (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 short circuit (lead ruling
+// L2; S1's X2); RULING R3 and R1 (a).
+// The right operand of a scalar `&&` forces g in a plain top-level value
+// (S2's b02, S1's t01). With c false the interpreter never evaluates it
+// (r = false, g not printed); the compiled lanes forced g at the statement
+// and failed. Refused BL6002.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 1 / v
+let c = z(0) > 0
+let r = c && g(0) > 0
+// ERROR: BL6002 @ 13:1
+// ERROR-CONTAINS: the right operand of `&&` forces the deferred computation `g`
+// REJECT-AT: lower

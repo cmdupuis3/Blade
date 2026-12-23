@@ -1,0 +1,16 @@
+// TEST: Unnamed Maps As Rows And Fields With Nothing Else Deferred
+// A map written in place inside a literal is evaluated there, at top level and
+// in a function body, also when the program holds no named deferred map. It was
+// refused (BL7004).
+let a = Int64([1, 5, 3])
+let p = [method_for(a) <@> lambda(x) -> x + 1, a]
+struct S { v: Array<Int64 like Idx<3>>, w: Int64 }
+let s = S { v = method_for(a) <@> lambda(x) -> x + 1, w = 2 }
+function f(k: Int64) -> S = S { v = method_for(a) <@> lambda(x) -> x + k, w = k }
+let q = f(3)
+function g(k: Int64) = [method_for(a) <@> lambda(x) -> x + k, a]
+let r = g(1)
+// EXPECT: p = [[2, 6, 4], [1, 5, 3]]
+// EXPECT: s = S { v = [2, 6, 4], w = 2 }
+// EXPECT: q = S { v = [4, 8, 6], w = 3 }
+// EXPECT: r = [[2, 6, 4], [1, 5, 3]]

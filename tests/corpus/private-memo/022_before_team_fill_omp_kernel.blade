@@ -1,0 +1,15 @@
+// TEST: private-memo 022 eager fill: an omp kernel calls a function that reads a total map
+// Decision-6 round, wave 3, group (iii) landing B (lane c): the private memo's C++ emission (m_scratch EMISSION.md).
+// Fill mode eager (lead ruling L30; this was the before-team fill): the slot is filled once at `g2`'s binding in
+// main's top-level code, and the uses inside the team read it with no flag test and no lock.
+// Lanes: C++ (memo built), LLVM and interpreter (private evaluation, same values).
+type I = Idx<7>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0, 3.0, 2.0]
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+function h(q: Float64) -> Float64 = q + g2(5)
+function par(xs: Array<Float64 like I>) -> Array<Float64 like I> = method_for(xs) <@> lambda(x) where omp(x: 1) -> h(x) |> compute
+let ys = par(r1)
+let zs = par(ys)
+// EXPECT: r1 = [1.0, 0.0, 2.0, 0.0, 1.0, 3.0, 2.0]
+// EXPECT: ys = [11.0, 10.0, 12.0, 10.0, 11.0, 13.0, 12.0]
+// EXPECT: zs = [21.0, 20.0, 22.0, 20.0, 21.0, 23.0, 22.0]

@@ -1,0 +1,11 @@
+// TEST: private-memo 152 (LLVM emission): an eager map a top-level statement also forces
+// Decision-6 round, lead ruling L30 (lane v, the LLVM lane's eager fill): the top-level fold forces w (so w prints),
+// and the function body reads the eager slot; the print set is the one without the memo.
+type I = Idx<5>
+let x: Array<Float64 like I> = [1.0, 2.0, 4.0, 8.0, 16.0]
+let w = method_for(x) <@> lambda(v) -> v * 0.5 + 1.0
+let t = reduce(w, (+))
+function f(q: Int64) -> Float64 = reduce(method_for(range<I>) <@> lambda(i) -> w(i) * Float64(q), (+))
+let a = f(2)
+// EXPECT: t = 20.5
+// EXPECT: a = 41.0

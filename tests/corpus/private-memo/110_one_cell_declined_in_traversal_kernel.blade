@@ -1,0 +1,15 @@
+// TEST: private-memo 110 one-cell read declined in a traversal kernel, the slot pays the cells once
+// Decision-6 round, the review's cost defect (lane c): THE COST CONDITION of the one-cell read (CodeGen.rewriteOneCellReads):
+// a read that can run once per cell of a traversal (here from the kernels of `s` and `r`) re-evaluates the
+// map's kernel per read, so it is declined: `one-cell-read v1 w: declined -- ... the read can run repeatedly in
+// one statement (it is called from `lambda in s`, which is named as a value ...)`; `w` takes its slot and its
+// 7 cells are computed once. Same values with BLADE_ONE_CELL_READ=0 and BLADE_PRIVATE_MEMO=0, in the LLVM lane
+// and the interpreter.
+type I = Idx<7>
+let xs = method_for(range<I>) <@> lambda(i) -> 0.5 * Float64(i) |> compute
+let w = method_for(range<I>) <@> lambda(i) -> xs(i) * xs(i) + 1.0
+let s = reduce(method_for(range<I>, range<I>) <@> lambda(i, j) -> w(i) * w(j), (+), axes = 2)
+let r = method_for(range<I>) <@> lambda(i) -> w(i) * 2.0 |> compute
+// EXPECT: xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+// EXPECT: s = 885.0625
+// EXPECT: r = [2.0, 2.5, 4.0, 6.5, 10.0, 14.5, 20.0]

@@ -1,0 +1,28 @@
+// TEST: An array of tuples prints in every store: rank 2, rank 3, compact, grouped, compound
+// The cell's spelling is one rule and the walk is the store's own, so a tuple
+// array prints in the shape a number array of the same type does: rank 2 row
+// by row, a compact group its stored rows, a grouped array its groups, a
+// compound one its present cells, every other rank one flat run.
+type N = Idx<3>
+type Codes = EnumIdx<[10, 20, 30]>
+let xs: Array<Float64 like N> = [1.0, 2.0, 3.0]
+let dense = [[(1, true), (2, false)], [(3, false), (4, true)]]
+// EXPECT: dense = [[(1, true), (2, false)], [(3, false), (4, true)]]
+let cube = method_for(range<Idx<2>>, range<Idx<1>>, range<Idx<2>>) <@> lambda(i, j, k) -> (i, j, k) |> compute
+// EXPECT: cube = [(0, 0, 0), (0, 0, 1), (1, 0, 0), (1, 0, 1)]
+let tri = method_for(xs, xs) <@> lambda(a, b) where comm(a, b) -> (a + b, a * b, 1) |> compute
+// EXPECT: tri = [[(2.0, 1.0, 1), (3.0, 2.0, 1), (4.0, 3.0, 1)], [(4.0, 4.0, 1), (5.0, 6.0, 1)], [(6.0, 9.0, 1)]]
+let row = dense(1)
+// EXPECT: row = [(3, false), (4, true)]
+
+let labelled = method_for(xs) <@> lambda(x) -> (x, x > 1.5) |> compute
+let ks: Array<Int64 like N> = [1, 2, 1]
+let gk = group_keys(ks)
+let groups = group_by(labelled, gk)
+// EXPECT: groups = [[(1.0, false), (3.0, true)], [(2.0, true)]]
+let present = compound(labelled, mask(xs, lambda(x) -> x > 1.5))
+// EXPECT: present = [(2.0, true), (3.0, true)]
+
+// A value of an integer EnumIdx is a key, inside a cell too.
+let keyed = method_for(range<Codes>) <@> lambda(c) -> (c, "k") |> compute
+// EXPECT: keyed = [(10, k), (20, k), (30, k)]

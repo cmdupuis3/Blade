@@ -1,0 +1,36 @@
+// TEST: Keyed arrays reassigned, chosen by an if and returned in a tuple stay alive
+// G527 controls. The storage of these three shapes is not freed early (it is not
+// freed at all yet: G527, open part); the values and the key tables must hold.
+type R = Idx<19>
+type C = Idx<21>
+static struct Cells { p: Nat<R>, k: Nat<C> } where k >= p
+type A = Array<Int64 like Cells>
+function make(s: Int64) -> A = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * Int64(k) + s |> compute
+function moved(s: Int64) -> Int64 = {
+    let mut w = make(s)
+    let a = make(s + 1)
+    w = a
+    w((18, 20)) = 5
+    w((18, 20)) + a((18, 20))
+}
+function pick(c: Bool, s: Int64) -> A = {
+    let a = make(s)
+    let b = make(s + 9)
+    if c then a else b
+}
+function pair(s: Int64) = {
+    let a = make(s)
+    (a, s)
+}
+function chosen(s: Int64) -> Int64 = {
+    let x = pick(s % 2 == 0, s)
+    let t = pair(s)
+    let y = t[0]
+    x((18, 20)) + y((3, 7)) + t[1]
+}
+let m = moved(3)
+let even = chosen(4)
+let odd = chosen(5)
+// EXPECT: m = 369
+// EXPECT: even = 393
+// EXPECT: odd = 405

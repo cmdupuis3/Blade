@@ -1,0 +1,11 @@
+// TEST: private-memo 041 (LLVM emission): a lambda kernel uses the whole module map per cell
+// Decision-6 round, L18 / L13 (lane v): the kernel reads g2 whole (an argument of h) at every cell; the LLVM
+// lane fills the memo slot at the first cell and reads it at the others, so the kernel does not rebuild
+// the map per cell; g2 does not print. Values agree in every lane, memo on or off.
+type I = Idx<5>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]
+let g2 = method_for(r1) <@> lambda(v) -> Int64(floor(10.0 / (v + 1.0)))
+function h(w: Array<Int64 like I>) -> Int64 = w(0) + w(4)
+let ys = method_for(r1) <@> lambda(v) -> v + Float64(h(g2)) |> compute
+// EXPECT: r1 = [1.0, 0.0, 2.0, 0.0, 1.0]
+// EXPECT: ys = [11.0, 10.0, 12.0, 10.0, 11.0]

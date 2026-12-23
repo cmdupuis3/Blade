@@ -1,0 +1,9 @@
+// TEST: An Index Of A Larger Irreps Space Is Checked (aborts)
+// The kernel's index is proven for ITS range (5 cells), not for V's axis (3).
+let static SB = [(1, 1, 1)]
+let static SC = [(2, 0, 1)]
+type V = IrrepsIdx<SB>
+type W = IrrepsIdx<SC>
+let v: Array<Float64 like V> = [7.0, 8.0, 9.0]
+let g = method_for(range<W>) <@> lambda(i) -> v(i) |> compute
+// ABORT: BL8006

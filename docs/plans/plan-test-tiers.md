@@ -1,6 +1,6 @@
 # Plan: test tiers -- a fast integration suite in front of the unit suite
 
-> **Status (2026-11-14): DESIGN, nothing built.** Four read-only investigations (two Fable, two
+> **Status (2026-11-14): DESIGN; its first steps are BUILT and on master since 2026-11-15 (44b537d3), see below.** Four read-only investigations (two Fable, two
 > Opus) surveyed the harness, the corpus and the hand-written test blocks. No test was run for
 > this plan: every timing below was read out of existing runner logs (`C:\bt_drf\results\*.log`),
 > on a box that was busy at the time, and is marked MEASURED (a logged number) or ESTIMATED.
@@ -21,9 +21,11 @@
 > parallel (`BLADE_INTERP_JOBS`); the header-parsing measurement D8 asked for; and, on the
 > user's go-ahead, P6, the precompiled prelude (`BLADE_PCH`, `blade test pch`). The cold
 > interpreter differential went from 80-90 minutes to 12.9.
-> NOT yet built: the rest of P0's measurements (the box was busy), P1's name sharing with the
-> LLVM lane and the four cache-off blocks, the rest of P2 (the LLVM differential, opt-diff),
-> P3 onward. No full default suite has been run on the branch.
+> **BUILT 2026-12-22 on branch `claude/opt-diff-shards`, section 6.2:** the rest of P1 and P2 (shared
+> executables, the four cache pins, opt-diff in worker processes, the LLVM differential in
+> parallel) and P4: `blade test integration`, the block table and `blade test affected`,
+> `blade test examples`. NOT yet built: the category bins (section 7), the validation of the
+> integration tier (section 8), P3.
 > **D6-D8 DECIDED 2026-11-15 (user):** D6 -- the interpreter differential enters T1 over the
 > curated set first and over the whole corpus once measured, and the user wants it run in
 > parallel as well. D7 -- the single runner agent runs T2. D8 -- measure header parsing first.
@@ -296,6 +298,69 @@ differential means changing the program name that differential passes, which can
 checked by running `blade test llvm`; and re-enabling the cache in the four blocks needs their
 12 minutes of runs. Git history gives no reason for the four pins (they arrived with each block).
 Both wait for a quiet box.
+
+### 6.2 Built 2026-12-22 (branch `claude/opt-diff-shards`)
+
+What prompted it: the timings of a full batch run that day added up to about 5.2 hours, of which
+the two optimizer differentials were 2.5 (75 and 78 minutes, 93 % and 89 % of it emitting one
+program at a time). And the nightly CI lane for `test opt-diff`, limited to 45 minutes, had been
+cancelled at the limit on all four nights from 2026-12-19 to 2026-12-22, so it gave no verdict.
+
+| Item | What was built | Checked by |
+|---|---|---|
+| P2 opt-diff | The emission phase runs in worker processes (the gates are process environment, so threads cannot do it): copies of the binary that take program numbers from the parent over a pipe. Every verdict, compile and printed line stays in the parent, in corpus order. `BLADE_OPT_DIFF_JOBS`; `1` = the old single process. Default: half the processors, fewer when memory is short (a worker needs about 100 MB) | Old binary against new, below. Killing a worker mid-run fails the program it was emitting, by name, and the run goes on and exits 1 |
+| P2 LLVM differential | Cases run several at a time through the interpreter differential's look-ahead: both lowerings and both emissions of a case are one pass under the pipeline lock, the native compiles and the runs overlap | `tuples`: 160 s to 44 s; `sql-group-by`: 49 s to 27 s; no verdict line differs |
+| P1 shared executables | The LLVM differential gives its C++ oracle the test's name as the corpus runner spells it, so the emitted text is the default suite's | `test llvm tuples`, then `test tuples`: 72 of 72 shared programs were cache hits |
+| P1 four cache pins | `cell-epilogue`, `orbit-scatter`, `rec-step`, `owned-move` use the executable cache | Old, cold and warm runs of each: no verdict line differs. Warm: 549 to 123 s, 407 to 60 s, 225 to 17 s, 247 to 229 s (`owned-move` builds memory-checked programs, which are not cached). About 26 programs of `cell-epilogue` still compile on every run: their text differs from run to run |
+| P4 integration verb | `blade test integration`: the default suite without `cell-epilogue`, `orbit-scatter`, `rec-step`, `owned-move` and `cli`, plus the smoke sample of `interp`, `opt-diff` and `llvm` and the LLVM lane's in-process pins. Not green without g++ and clang | 13,277 cases. Warm, alone on the box: **14.5 minutes**, 27 compiles. From an empty cache beside two other jobs: 32 minutes |
+| P4 block table | `tests/TestMap.fs` gives every test key a place (whole, sampled, left out) and the source files it answers for; the integration run and `blade test affected [<ref>]` print what a change still calls for. The "Tier Wiring" block fails on a key without a row, a row without a key, or a path that matches no file | `blade test tier-wiring`; on this change it names exactly the blocks whose files changed |
+| P4 examples (D5) | `blade test examples`, `blade test --examples` | 59 of 59 pass in 4.4 minutes; nothing is written into the tree |
+| Section 9 | `runLlvmBlockForceTwins` is part of `blade test llvm`; the provider blocks count their skips and end with a `TOTAL:` line; the CI opt-diff lane has 120 minutes and four workers | csv, netcdf, icechunk, hybrid runs |
+
+The named-case refactor P4 asked for was not needed: leaving whole slow blocks out and sampling
+the differentials gives the slice without splitting any block.
+
+**Whole-corpus result, new against old.** One batch on
+2026-12-22, 142 minutes, against the previous harness on the same day:
+
+| Run | Before | After | Verdicts |
+|---|---|---|---|
+| `test opt-diff` | 75 min | **26 min** | 4,572 passed, 0 failed, 1,754 skipped, as before |
+| `test opt-diff-licensed` | 78 min | **31 min** | 4,575 passed, 0 failed, 1,754 skipped, as before |
+| `test llvm all` | 53 min | **21 min** | 2,762 passed, 1 failed (G342), 3,218 skipped |
+| `blade test --omp` | 44 min | 51 min | 12,804 passed, 0 failed, 4 skipped |
+| `test interp` | 18 min | 30 min | 6,062 passed, 0 failed, 5 unsupported |
+| `test llvm`, `zarr`, `docs` | | 4, 9, 1 min | 0 failed |
+
+"Before" is the batch of the rows-3 branch (master b6c8aec1 plus its own fixes and about 57 new
+tests), which ran three jobs side by side; "after" ran the first three jobs one at a time, so part
+of the gain is the quieter box. The slower suite and interpreter
+runs ran beside each other, and the interpreter run started from a nearly empty executable cache
+(4,087 compiles against 1,239); that load is the likely cause, not separately measured.
+
+What was compared. `opt-diff`: the previous binary over the same source gives the same totals and
+the same 1,491 verdict lines; of the 2,982 C++ files, all are the same once the working folder's
+path is taken out (12 of them differ in a generated name that hashes text holding that path). The
+other blocks, by test name: every test of the "before" batch is in this one except those the rows-3
+branch adds or changes, and the only new names are the five of the "Tier Wiring" block.
+
+**The working folder in the emitted text.** A corpus program with a run-time check embeds
+`<working folder>\__corpus_entry__.blade`, so runs from two folders share no executable for it
+(about half of what `opt-diff` compiles). A fixed placeholder path in the harness would let every
+private folder reuse the same cache entries. Not done: it changes the emitted text.
+
+**The front-end lock.** With one program at a time compiled behind the pipeline lock, the front
+end is the largest part of a warm integration run (270 s summed over 6,324 passes). Without it
+(`BLADE_TEST_FSHARP_PARALLEL=1`) the `symmetry` folder went from 14.1 to 8.3 s with the same
+verdicts. It stays locked: `StackGuard` keeps a process-wide ledger of depth trips, so a trip in
+one program could refuse another compiled at the same moment. That ledger would have to become
+one per compilation first.
+
+**Known red.** The LLVM sample includes ppl/150, which fails on master b6c8aec1 (gap G342: the
+sign of a singular vector follows the rounding).
+
+Still open: the category bins (section 7), the validation experiments (section 8), condensing
+`cli` and the provider helpers (P3), the front-end lock and the placeholder path above.
 
 ### P0. Instrument and measure
 

@@ -1,0 +1,16 @@
+// TEST: An integer annotation drops an index value's type, written or inferred
+// An index value is an Int64 carrying its index type as a unit (formalism
+// 3.10, G470): an Int64 annotation takes its integer as `let x: Float64 = d`
+// takes a quantity's number -- for a kernel parameter whose type is written
+// as for one inferred, a `Nat<I>` function parameter and a cast. The plain
+// integer is then checked where it subscripts (index-types/289).
+type I = Idx<5>
+let wa = method_for(range<I>) <@> lambda(i: Nat<I>) -> { let p: Int64 = i; p * 10 + 1 } |> compute
+let wu = method_for(range<I>) <@> lambda(i) -> { let p: Int64 = i; p * 10 + 1 } |> compute
+function plain(i: Nat<I>) -> Int64 = i
+let r = plain((3 : I))
+let c: Int64 = (2 : I) + 1
+// EXPECT: wa = [1, 11, 21, 31, 41]
+// EXPECT: wu = [1, 11, 21, 31, 41]
+// EXPECT: r = 3
+// EXPECT: c = 3

@@ -108,10 +108,25 @@ let isComplexMathIntrinsic (name: string) : bool = Set.contains name complexMath
 // `syn` stamps each node with the ambient `synthSpan` (set to the
 // differentiated decl's span in expand).
 let internal fLit (v: float) = syn (ExprLit (LitFloat v))
-/// AD's materialized cotangents/tangents use Float64, including a zero buffer
-/// with no typed operand from which literal-width inference could learn it.
+/// THE WIDTH A DERIVATIVE IS COMPUTED AT (the owner's decision D4, G480): the
+/// width of the differentiated function's own parameters and result --
+/// Float64, or Float32 with its cotangents, tangents, seeds, zero buffers and
+/// rule coefficients all Float32. One value per
+/// synthesis request (`Ctx.Width`), threaded to every generator site; the
+/// Float64 record spells exactly what the transform always emitted.
+type internal AdWidth =
+    { /// The real element type every synthesized float is ascribed.
+      Ty: TypeExpr
+      /// Its cast spelling, `Float64(e)` / `Float32(e)`.
+      Name: string }
+
+let internal adW64 : AdWidth = { Ty = TyFloat64; Name = "Float64" }
+let internal adW32 : AdWidth = { Ty = TyFloat32; Name = "Float32" }
+
+/// A float literal ascribed the working width (a zero buffer, a seed): there
+/// is no typed operand from which literal-width inference could learn it.
 /// Keep ordinary fLit flexible for the scalar derivative simplifiers.
-let internal f64Lit (value: float) = syn (ExprTyped (fLit value, TyFloat64))
+let internal wLit (w: AdWidth) (value: float) = syn (ExprTyped (fLit value, w.Ty))
 let internal iLit (n: int64) = syn (ExprLit (LitInt n))
 let internal v (name: string) = syn (ExprVar name)
 let internal add a b = syn (ExprBinOp (Elementwise, OpAdd, a, b))
@@ -120,16 +135,48 @@ let internal mul a b = syn (ExprBinOp (Elementwise, OpMul, a, b))
 let internal div a b = syn (ExprBinOp (Elementwise, OpDiv, a, b))
 let internal pow a b = syn (ExprBinOp (Elementwise, OpCaret, a, b))
 let internal neg a = syn (ExprUnaryOp (OpNeg, a))
-/// `Float64(e)` -- the explicit conversion the mixing rule (formalism 2.4)
+/// `Float64(e)` (at the working width, `Float32(e)` under a Float32 function) -- the explicit conversion the mixing rule (formalism 2.4)
 /// requires where a rule's coefficient may be an integer: the power rule's
 /// `e * b^(e - 1)` over an Int exponent `k` is `Float64(k) * b^(Float64(k) - 1.0)`.
 /// The identity on a Float64 value; AD differentiates a float-target cast as
 /// the identity map (GradSweeps' cast arm). A float literal needs no cast.
-let internal asF64 (e: Expr) =
+let internal asW (w: AdWidth) (e: Expr) =
     match e.Kind with
     | ExprKind.ExprLit (LitFloat _) -> e
-    | _ -> syn (ExprApp (syn (ExprVar "Float64"), [e]))
+    | _ -> syn (ExprApp (syn (ExprVar w.Name), [e]))
 let internal call name args = syn (ExprApp (v name, args))
+
+/// The real float width a value is NAMED at by a cast on its arithmetic spine
+/// (`Float64(x) * Float64(x)` is Float64), or None when nothing names one
+/// (the value is then at the function's own width, every float of the
+/// signature being one width). The cast rule of the reverse sweep reads it
+/// (G481), and so does the refusal of a local at another width.
+let rec internal castWidthOf (e: Expr) : string option =
+    match e.Kind with
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar ("Float32" | "Float64" as n) }, [ _ ]) -> Some n
+    | ExprKind.ExprBinOp (_, (OpAdd | OpSub | OpMul | OpDiv), l, r) ->
+        (match castWidthOf l with
+         | Some w -> Some w
+         | None -> castWidthOf r)
+    | ExprKind.ExprBinOp (_, OpCaret, b, _) -> castWidthOf b
+    | ExprKind.ExprUnaryOp (OpNeg, x) | ExprKind.ExprPure x | ExprKind.ExprCompute x -> castWidthOf x
+    // An ascription names its width (`let y: Float64 = ...`).
+    | ExprKind.ExprTyped (_, (TyFloat64 | TyNamed ("Float64", _))) -> Some "Float64"
+    | ExprKind.ExprTyped (_, (TyFloat32 | TyNamed ("Float32", _))) -> Some "Float32"
+    | ExprKind.ExprTyped (x, _) -> castWidthOf x
+    // An intrinsic computes at its operands' width (`fma`, `atan2`, `sqrt`).
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, args)
+        when isMathIntrinsic f || isBinaryMathIntrinsic f || isTernaryMathIntrinsic f ->
+        args |> List.tryPick castWidthOf
+    | _ -> None
+
+/// The width record a cast name spells, for a rule coefficient built beside
+/// a value of that width (the power rule's `Float64(k)` under `Float64(x) ^ k`).
+let internal widthNamed (fallback: AdWidth) (name: string option) : AdWidth =
+    match name with
+    | Some "Float64" -> adW64
+    | Some "Float32" -> adW32
+    | _ -> fallback
 /// `e - 1` in the exponent's OWN numeric type: the power rule's base term
 /// `e * b^(e - 1)` must raise `b` by the same ALGORITHM the primal used, and
 /// `^` is polymorphic in its exponent (formalism 2.4): Float^Int is the
@@ -271,11 +318,14 @@ type internal Ctx = {
     /// callee depends on `Decls` -- and two requests see different prefix
     /// snapshots. Within one request `Decls`, the top-level name, and the
     /// mode are all fixed, which is what makes the key sufficient.
-    NormMemo: System.Collections.Generic.Dictionary<string * int, NStmt list * Expr>
+    NormMemo: System.Collections.Generic.Dictionary<string * int, NStmt list * Expr * Map<string, TypeExpr>>
     /// Per-synthesis memo of the arity-poly pack unroller, keyed
     /// (kernel name, arity), holding the SHAPE over canonical slot names.
     /// Same request-scoping rationale as `NormMemo`.
     PackMemo: System.Collections.Generic.Dictionary<string * int, Expr>
+    /// The width this request differentiates at (G480): set per request from
+    /// the function's declared types (Grad.synthesize*), Float64 otherwise.
+    Width: AdWidth
 }
 
 /// Every identifier the program being synthesized spells (references and
@@ -289,8 +339,8 @@ type internal Ctx = {
 /// continuation 5a8b7b7d: value 15131 full tape, 677 checkpointed).
 /// LAZY: computed on the first `fresh` of the program, so a program that
 /// mints nothing pays nothing.
-let internal mintedTaken : System.Threading.AsyncLocal<Lazy<System.Collections.Generic.HashSet<string>>> =
-    new System.Threading.AsyncLocal<Lazy<System.Collections.Generic.HashSet<string>>>()
+let internal mintedTaken : System.Threading.AsyncLocal<Lazy<System.Collections.Generic.HashSet<string>> | null> =
+    new System.Threading.AsyncLocal<Lazy<System.Collections.Generic.HashSet<string>> | null>()
 
 /// A fresh synthesized name: `prefix` plus the next counter value, skipping
 /// every value whose spelling the program already uses (hygiene: a name the
@@ -298,10 +348,11 @@ let internal mintedTaken : System.Threading.AsyncLocal<Lazy<System.Collections.G
 /// and no user binder shadows a synthesized one). A program that uses no
 /// such spelling gets exactly the names it got before (the counter sees the same values).
 let internal fresh (ctx: Ctx) (prefix: string) : string =
-    let taken = match mintedTaken.Value with null -> null | l -> l.Force ()
+    let taken : System.Collections.Generic.HashSet<string> | null = match mintedTaken.Value with null -> null | l -> l.Force ()
     ctx.Fresh.Value <- ctx.Fresh.Value + 1
-    if isNull taken then $"{prefix}{ctx.Fresh.Value}"
-    else
+    match taken with
+    | null -> $"{prefix}{ctx.Fresh.Value}"
+    | taken ->
         while taken.Contains $"{prefix}{ctx.Fresh.Value}" do
             ctx.Fresh.Value <- ctx.Fresh.Value + 1
         let n = $"{prefix}{ctx.Fresh.Value}"
@@ -312,9 +363,10 @@ let internal fresh (ctx: Ctx) (prefix: string) : string =
 /// spelled name already extends (`__in5_spare` written by the user keeps the
 /// tag `__in5` from being minted).
 let internal freshTag (ctx: Ctx) (prefix: string) : string =
-    let taken = match mintedTaken.Value with null -> null | l -> l.Force ()
-    if isNull taken then fresh ctx prefix
-    else
+    let taken : System.Collections.Generic.HashSet<string> | null = match mintedTaken.Value with null -> null | l -> l.Force ()
+    match taken with
+    | null -> fresh ctx prefix
+    | taken ->
         let clashes (t: string) = taken.Contains t || taken |> Seq.exists (fun n -> n.StartsWith (t + "_"))
         ctx.Fresh.Value <- ctx.Fresh.Value + 1
         while clashes $"{prefix}{ctx.Fresh.Value}" do
@@ -340,17 +392,17 @@ let internal moduleLetTys (ctx: Ctx) : Map<string, TypeExpr> =
 /// `declSpansCell` lesson: a default instance shared by every flow would be
 /// the old process global again); `expand` installs fresh state per program
 /// (installProgramState).
-type internal FlowCell<'T when 'T : not struct>(make: unit -> 'T) =
-    let cell = new System.Threading.AsyncLocal<'T>()
+type internal FlowCell<'T when 'T : not struct and 'T : not null>(make: unit -> 'T) =
+    let cell = new System.Threading.AsyncLocal<'T | null>()
     member _.Value
         with get () =
-            match box cell.Value with
+            match cell.Value with
             | null ->
                 let v = make ()
                 cell.Value <- v
                 v
-            | _ -> cell.Value
-        and set (v: 'T) = cell.Value <- v
+            | v -> v
+        and set (v: 'T) = cell.Value <- withNull v
     member _.Reset () = cell.Value <- make ()
 
 /// Which transform is currently synthesizing ("grad" | "jvp") -- prefixes
@@ -369,10 +421,8 @@ let internal err (fname: string) (msg: string) : Result<'a, string> =
 /// harness (tests/AccessTests.fs) runs both and compares the outputs
 /// byte-for-byte. Read per call, never cached, so that toggle works.
 let internal haloGatherEnabled () : bool =
-    match Blade.Toolchain.envSwitch "BLADE_AD_HALO_GATHER" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.adHaloGather with
     | Blade.Toolchain.SwitchOff -> false
-    // `no` predates the shared grammar and still means off here.
-    | Blade.Toolchain.SwitchOther t when t.ToLowerInvariant() = "no" -> false
     | _ -> true
 
 /// DESTINATION ACCUMULATION in one pass (PM38, round 4 wave 4 B4; rule
@@ -384,7 +434,7 @@ let internal haloGatherEnabled () : bool =
 /// incoming gradient first, so the value is unchanged; one pass instead of K.
 /// OFF: the K passes. Read per call; an optimizer gate (opt-diff compares).
 let internal adGatherFuseEnabled () : bool =
-    match Blade.Toolchain.envSwitch "BLADE_AD_GATHER_FUSE" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.adGatherFuse with
     | Blade.Toolchain.SwitchOff -> false
     | _ -> true
 
@@ -405,7 +455,7 @@ type internal AdCheckpointMode =
     | AdCkEvery of int
 
 let internal adCheckpointMode () : AdCheckpointMode =
-    match Blade.Toolchain.envSwitch "BLADE_AD_CHECKPOINT" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.adCheckpoint with
     | Blade.Toolchain.SwitchOff -> AdCkOff
     | Blade.Toolchain.SwitchOn -> AdCkAuto
     | Blade.Toolchain.SwitchUnset -> AdCkUnset
@@ -428,7 +478,7 @@ let internal adCheckpointMode () : AdCheckpointMode =
 /// an optimizer gate with the mirror `1` (opt-diff compares).
 type internal AdReplayPruneMode = ArpUnset | ArpOff | ArpOn
 let internal adReplayPruneMode () : AdReplayPruneMode =
-    match Blade.Toolchain.envSwitch "BLADE_AD_REPLAY_PRUNE" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.adReplayPrune with
     | Blade.Toolchain.SwitchOn -> ArpOn
     | Blade.Toolchain.SwitchUnset -> ArpUnset
     | _ -> ArpOff
@@ -639,7 +689,7 @@ let rec internal substKernMany (subs: Map<string, Expr>) (e: Expr) : Expr option
         | None -> Some None
         | Some a -> s a |> Option.map Some
     match e.Kind with
-    | ExprKind.ExprVar n when Map.containsKey n subs -> Some subs.[n]
+    | ExprKind.ExprVar n when Map.containsKey n subs -> Some subs[n]
     // leaves: nothing to rewrite, nothing to miss
     | ExprKind.ExprVar _ | ExprKind.ExprLit _ | ExprKind.ExprWildcard
     | ExprKind.ExprQualified _ | ExprKind.ExprRange _ | ExprKind.ExprReverse _
@@ -784,32 +834,28 @@ let internal substParamMany (fname: string) (subs: (string * Expr) list) (body: 
 /// as an ANONYMOUS array -- and a computed read of a NAMED index slot lost
 /// its formalism 3.10 guard (BL8006) in `f__grad` while the primal kept it.
 /// Keyed by the binding NAME (normalization rebuilds the value expressions,
-/// so their identity is no key) and by the differentiated function (`fname`,
-/// which every converted body of one synthesis carries, inlined callees
-/// included, so a nested synthesis neither clears nor feeds this one): every
-/// let a converted body binds is counted, and `toStmts` restores an
-/// annotation only for a name let EXACTLY ONCE across the expansion and
-/// annotated there (a rebinding, or a callee local of the same name, makes
-/// it ambiguous: no annotation). The driver names the owner before it emits.
+/// so their identity is no key) and by the differentiated function, so a
+/// nested synthesis neither clears nor feeds this one. `normalizeBody` hands
+/// back the annotations of the body it converted, an inlined callee's under
+/// the names the splice gave them (G269); a name let twice in one body is
+/// ambiguous and has none. The driver installs them (`setLetAnnotations`) and
+/// names the owner before it emits.
 /// Per program, like errMode (FlowCell, gap G193): it was a process global
 /// keyed by function NAME, so two concurrent syntheses of same-named
 /// functions could read each other's annotations.
 let internal letAnnotations =
-    FlowCell<System.Collections.Generic.Dictionary<string * string, TypeExpr option * int>>(fun () ->
-        System.Collections.Generic.Dictionary<string * string, TypeExpr option * int>())
+    FlowCell<System.Collections.Generic.Dictionary<string * string, TypeExpr>>(fun () ->
+        System.Collections.Generic.Dictionary<string * string, TypeExpr>())
 let internal letAnnotationOwner = FlowCell<string>(fun () -> "")
 let internal resetLetAnnotations (fname: string) =
     let d = letAnnotations.Value
     for k in List.ofSeq d.Keys do
         if fst k = fname then d.Remove k |> ignore
-let internal noteLetAnnotation (fname: string) (name: string) (ty: TypeExpr option) =
-    let d = letAnnotations.Value
-    match d.TryGetValue ((fname, name)) with
-    | true, (_, k) -> d.[(fname, name)] <- (None, k + 1)
-    | _ -> d.[(fname, name)] <- (ty, 1)
+let internal setLetAnnotations (fname: string) (annotations: Map<string, TypeExpr>) =
+    for KeyValue (name, ty) in annotations do letAnnotations.Value[(fname, name)] <- ty
 let internal restoredLetAnnotation (name: string) : TypeExpr option =
     match letAnnotations.Value.TryGetValue ((letAnnotationOwner.Value, name)) with
-    | true, (Some ty, 1) -> Some ty
+    | true, ty -> Some ty
     | _ -> None
 /// Fresh per-program synthesis state for the current flow (`expand`).
 let internal installProgramState () =
@@ -817,7 +863,25 @@ let internal installProgramState () =
     letAnnotations.Reset ()
     letAnnotationOwner.Reset ()
 
-let rec internal convertStmts (fname: string) (stmts: Stmt list) : Result<NStmt list, string> =
+/// Do literals alone decide the numeric type of `e`? (`0.5`, `-1.0 / 3.0`,
+/// `sqrt(2.0)`, an `if` or `match` whose every arm is one.) A name, an array
+/// read, a cast, an ascription and a user call carry a type of their own.
+let rec internal literalDecides (e: Expr) : bool =
+    match e.Kind with
+    | ExprKind.ExprLit (LitInt _ | LitFloat _) -> true
+    | ExprKind.ExprUnaryOp (OpNeg, x) -> literalDecides x
+    | ExprKind.ExprBinOp (_, (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret), l, r) -> literalDecides l && literalDecides r
+    | ExprKind.ExprIf (_, t, f) -> literalDecides t && literalDecides f
+    | ExprKind.ExprMatch (_, cases) -> not cases.IsEmpty && cases |> List.forall (fun c -> literalDecides c.Body)
+    | ExprKind.ExprBlock (_, Some final) -> literalDecides final
+    | ExprKind.ExprLet (_, body) -> literalDecides body
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, args)
+        when isMathIntrinsic f || isBinaryMathIntrinsic f || isTernaryMathIntrinsic f ->
+        not args.IsEmpty && List.forall literalDecides args
+    | _ -> false
+
+/// `note`: told every let bound, with the annotation `toStmts` is to restore.
+let rec internal convertStmts (fname: string) (note: string -> TypeExpr option -> unit) (stmts: Stmt list) : Result<NStmt list, string> =
     let one stmt =
         match unwrapStmt stmt with
         | StmtSpanned _ -> err fname "internal: unwrapStmt left a span"
@@ -836,11 +900,14 @@ let rec internal convertStmts (fname: string) (stmts: Stmt list) : Result<NStmt 
                     | _ -> binding.Value
                 // an ARRAY annotation (written or through a type alias) is
                 // restored on the emitted let by `toStmts` (G187); scalar
-                // ones ride the value above
-                noteLetAnnotation fname name (match binding.Type with
-                                              | Some (TyArray _ as ty) -> Some ty
-                                              | Some (TyNamed (_, []) as ty) when (match value.Kind with ExprKind.ExprTyped _ -> false | _ -> true) -> Some ty
-                                              | _ -> None)
+                // ones ride the value above, and a literal's is restored too
+                // (the let then declares it, whatever name it is given)
+                note name (match binding.Type with
+                           | Some (TyArray _ as ty) -> Some ty
+                           | Some (TyFloat32 | TyFloat64 | TyInt32 | TyInt64 | TyNamed (("Float32" | "Float64" | "Int32" | "Int64"), _) as ty)
+                               when literalDecides binding.Value -> Some ty
+                           | Some (TyNamed (_, []) as ty) when (match value.Kind with ExprKind.ExprTyped _ -> false | _ -> true) -> Some ty
+                           | _ -> None)
                 Ok (NLet (name, isMut, value))
             | _ -> err fname "tuple/struct patterns in let are not differentiable (v1); bind names individually"
         | StmtExpr { Kind = ExprKind.ExprAssign (lhs, rhs) } ->
@@ -859,16 +926,16 @@ let rec internal convertStmts (fname: string) (stmts: Stmt list) : Result<NStmt 
         | StmtExpr _ ->
             err fname "bare expression statements are not supported in differentiated code"
         | StmtForIn (var, { Kind = ExprKind.ExprDotDot (lo, hi) }, body) ->
-            convertStmts fname body |> Result.map (fun nbody -> NFor (var, lo, hi, nbody))
+            convertStmts fname note body |> Result.map (fun nbody -> NFor (var, lo, hi, nbody))
         | StmtForIn _ ->
             err fname "for-in ranges must use the a..b form in differentiated code"
     stmts |> traverseR one
 
 /// A function body is either a block or a bare expression.
-let internal convertBody (fname: string) (body: Expr) : Result<NStmt list * Expr, string> =
+let internal convertBody (fname: string) (note: string -> TypeExpr option -> unit) (body: Expr) : Result<NStmt list * Expr, string> =
     match body.Kind with
     | ExprKind.ExprBlock (stmts, Some finalE) ->
-        convertStmts fname stmts |> Result.map (fun ns -> (ns, finalE))
+        convertStmts fname note stmts |> Result.map (fun ns -> (ns, finalE))
     | ExprKind.ExprBlock (_, None) ->
         err fname "function body has no final expression (must return a Float)"
     | _ -> Ok ([], body)
@@ -884,13 +951,13 @@ let internal convertBody (fname: string) (body: Expr) : Result<NStmt list * Expr
 let internal (|ConstFill|_|) (e: Expr) =
     match e.Kind with
     | ExprKind.ExprCompute { Kind = ExprKind.ExprReplicate (cnt, { Kind = ExprKind.ExprPure { Kind = ExprKind.ExprLit lit } }) }
-    | ExprKind.ExprCompute { Kind = ExprKind.ExprReplicate (cnt, { Kind = ExprKind.ExprPure { Kind = ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit lit }, TyFloat64) } }) } -> Some (cnt, lit)
+    | ExprKind.ExprCompute { Kind = ExprKind.ExprReplicate (cnt, { Kind = ExprKind.ExprPure { Kind = ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit lit }, (TyFloat64 | TyFloat32)) } }) } -> Some (cnt, lit)
     | _ -> None
 
 /// A ConstFill of the same count with the fill value zeroed.
-let internal zeroFill (cnt: Expr) : Expr =
+let internal zeroFill (w: AdWidth) (cnt: Expr) : Expr =
     let re k = inheritSpan cnt k
-    re (ExprCompute (re (ExprReplicate (cnt, re (ExprPure (f64Lit 0.0))))))
+    re (ExprCompute (re (ExprReplicate (cnt, re (ExprPure (wLit w 0.0))))))
 
 /// The constant zero fill the pipeline synthesizes (`zeroFill`, or the tape
 /// start of a recursive array, gap G118), spelled as the zero FORMER
@@ -902,20 +969,20 @@ let internal zeroFill (cnt: Expr) : Expr =
 /// a 100,001-step recurrence tape and cotangent took minutes to `check`.
 /// The former is O(1) AST, lowered as a dense fill loop -- the spelling
 /// TypeCheckInfer `zerosOver` and `zeroFillOfDims` (G68) already use.
-/// Same values: +0.0 in every cell. Only the pipeline Float64 zero
-/// (`f64Lit 0.0`, an ascribed literal) is matched; a user fill is untouched.
-let internal (|LargeZeroFill|_|) (e: Expr) : int64 option =
+/// Same values: +0.0 in every cell. Only the pipeline zero (`wLit w 0.0`,
+/// an ascribed literal at either width) is matched; a user fill is untouched.
+let internal (|LargeZeroFill|_|) (e: Expr) : (int64 * TypeExpr) option =
     match e with
     | { Kind = ExprKind.ExprCompute { Kind = ExprKind.ExprReplicate ({ Kind = ExprKind.ExprLit (LitInt n) },
-                                                                       { Kind = ExprKind.ExprPure { Kind = ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit (LitFloat z) }, TyFloat64) } }) } }
-        when n > 4096L && z = 0.0 && not (System.Double.IsNegative z) -> Some n
+                                                                       { Kind = ExprKind.ExprPure { Kind = ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit (LitFloat z) }, ((TyFloat64 | TyFloat32) as ty)) } }) } }
+        when n > 4096L && z = 0.0 && not (System.Double.IsNegative z) -> Some (n, ty)
     | _ -> None
 
-let internal zeroFormerOfCount (n: int64) : Expr =
+let internal zeroFormerOfCount (n: int64) (ty: TypeExpr) : Expr =
     let ps : LambdaParam list = [ { Name = "__zfill"; Type = None; Default = None; NameSpan = noSpan } ]
     syn (ExprCompute (syn (ExprBinOp (Elementwise, OpApply,
                                       syn (ExprMethodFor [ syn (ExprRange [ TyIdx (syn (ExprLit (LitInt n))) ]) ]),
-                                      syn (ExprLambda (ps, None, syn (ExprTyped (syn (ExprLit (LitFloat 0.0)), TyFloat64))))))))
+                                      syn (ExprLambda (ps, None, syn (ExprTyped (syn (ExprLit (LitFloat 0.0)), ty))))))))
 
 /// The C1 LINEAR CLOSURE: combinator forms that only REINDEX or WRAP, so
 /// their tangent is the same form applied to the tangents of their
@@ -944,7 +1011,7 @@ let internal (|LinearForm|_|) (e: Expr) : (Expr list * (Expr list -> Expr)) opti
     | ExprKind.ExprCompound (dense, mask) -> Some ([dense], fun ts -> re (ExprCompound (List.head ts, mask)))
     | ExprKind.ExprGroupBy (vals, gk) -> Some ([vals], fun ts -> re (ExprGroupBy (List.head ts, gk)))
     | ExprKind.ExprBinOp (m, OpFallback, l, r) ->
-        Some ([l; r], fun ts -> re (ExprBinOp (m, OpFallback, ts.[0], ts.[1])))
+        Some ([l; r], fun ts -> re (ExprBinOp (m, OpFallback, ts[0], ts[1])))
     | _ -> None
 
 /// Structural array-ness, used by the taint pass so a local bound to a

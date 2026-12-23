@@ -70,6 +70,8 @@ let g = object_for(lambda(x, y: Tuple<Float64, Float64>) -> x + y[0] * y[1])
 // etaExpandFunctionKernel's `IRTTuple -> Tuple<k>` re-spelling and then has
 // its element slots pinned by that wrapper's own unify against the callee's
 // arrow.
-function addPair(t: Tuple<Float64, Float64>) -> Float64 = t[0] + t[1]
-let h = object_for(addPair) <@> (P, Q) |> compute
-// EXPECT: h = [[4.0, 5.0], [5.0, 6.0]]
+// (The tuple operand is written: plain operands are never regrouped into a
+// tuple parameter, design-finding note 7.)
+function addTo(x: Float64, t: Tuple<Float64, Float64>) -> Float64 = x + t[0] * t[1]
+let h = object_for(addTo) <@> (P, (Q, R)) |> compute
+// EXPECT: h = [16.0, 19.0, 21.0, 25.0, 17.0, 20.0, 22.0, 26.0]

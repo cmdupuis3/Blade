@@ -1,0 +1,35 @@
+// TEST: A Call Result Read In Place Keeps Its Cells
+// The reader, a sibling operand or a fold kernel writes the array the call handed
+// back: the operand keeps the cells it had.
+// (Formalism 2.7, ledger G364; from the review of 2026-12-16.)
+type I = Idx<3>
+type J = Idx<2>
+type A = Array<Float64 like I>
+type M = Array<Float64 like J, I>
+struct S { v: A, k: Float64 }
+struct F { f: (Int64) -> A, n: Int64 }
+let mut arr_a09: A = [1.0, 2.0, 3.0]
+let mut brr_a09: A = [4.0, 5.0, 6.0]
+function whole_a09() = arr_a09
+function h_a09(x: A) -> Float64 = { arr_a09(0) = 99.0; x(0) }
+let r_a09 = h_a09(whole_a09())
+let mut arr_d12: A = [1.0, 2.0, 3.0]
+let mut brr_d12: A = [4.0, 5.0, 6.0]
+function h_d12() -> A = { arr_d12(0) = arr_d12(0) + 1.0; arr_d12 }
+let z_d12 = h_d12() + h_d12()
+let r_d12 = z_d12(0)
+let mut arr_a13: A = [1.0, 2.0, 3.0]
+let mut brr_a13: A = [4.0, 5.0, 6.0]
+function whole_a13() = arr_a13
+let r_a13 = reduce(whole_a13(), lambda(a: Float64, b: Float64) -> { arr_a13(2) = 100.0; a + b })
+let mut arr_c09: A = [1.0, 2.0, 3.0]
+let mut brr_c09: A = [4.0, 5.0, 6.0]
+let mut G_c09: M = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+function gg_c09() = G_c09
+let v_c09 = gg_c09()(1)
+G_c09(1, 0) = 99.0
+let r_c09 = v_c09(0)
+// EXPECT: r_a09 = 1.0
+// EXPECT: r_d12 = 5.0
+// EXPECT: r_a13 = 6.0
+// EXPECT: r_c09 = 4.0

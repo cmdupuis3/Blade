@@ -1,0 +1,12 @@
+// TEST: Unevaluated Past Budget Claim Warns
+// WARN: BL4023
+// The twin of symmetry/256 that no prover reads (2 * sum(a) + sum(b) is not
+// equal as polynomials to its swap) on a declared extent past the sampling
+// budget: never sampled at a shape the type excludes, so it is accepted with
+// the warning. (The claim is false; nothing here reads a mirrored cell.)
+type I = Idx<5000>
+function f(a: Array<Float64 like I>, b: Array<Float64 like I>) where comm(a, b) -> Float64 =
+    2.0 * reduce(a, (+)) + reduce(b, (+))
+let X = Float64(0..5000)
+let r = f(X, X)
+// EXPECT: r = 37492500.0

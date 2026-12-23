@@ -488,12 +488,15 @@ function createClient(dependencies, label) {
    *   notebooks
    * @param {number} [timeoutMs] default 30s — eval may fall back to g++;
    *   callers evaluating notebook cells should pass a generous override
+   * @param {string} [cell] the label the notebook shows for this cell; a
+   *   later diagnostic about it names the cell so and echoes the label in
+   *   its `related` entries
    */
-  function evalCode(session, source, cwd, timeoutMs) {
+  function evalCode(session, source, cwd, timeoutMs, cell) {
     const ms = timeoutMs || DEFAULT_TIMEOUT_MS.full;
     return ensureReady().then(() => {
       if (!proc) throw new Error("blade ide serve unavailable");
-      return sendRequest((id) => proto.encodeEval(id, session, source, cwd), ms);
+      return sendRequest((id) => proto.encodeEval(id, session, source, cwd, cell), ms);
     });
   }
 

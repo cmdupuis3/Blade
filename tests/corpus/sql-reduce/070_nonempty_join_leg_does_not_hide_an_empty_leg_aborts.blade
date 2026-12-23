@@ -1,0 +1,10 @@
+// TEST: A non-empty leg of a fused fold does not hide another leg's empty fold (aborts)
+// Design-finding note 4 (ruled 2026-12-19): each leg of a `<&!>` tree is a
+// fold of its own, and an unseeded leg over no cells fails BL8003. The first
+// leg has one cell; the outer-product leg has none (ys is empty at run time).
+// The interpreter counted the cells of both legs together and returned a = 1.0.
+let n = Int64(floor(0.5))
+let xs = [1.0]
+let ys = Float32(0..n) |> compute
+let a, b = reduce((method_for(xs) <@> lambda(x) -> x) <&!> (method_for(xs, ys) <@> lambda(x, y) -> x + y), (+))
+// ABORT: BL8003

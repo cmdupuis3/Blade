@@ -1,0 +1,11 @@
+// TEST: A Fold Range Bound Reading A Deferred Map On Its Spine Beside A Branch
+// Survey S4 entry "Refusals that are (i) only" (G209, lifted by lane c); RULING R2: the read p(0) is on the
+// bound's spine, so forcing p ahead of the bound is admitted although the bound holds an `if`; a read
+// INSIDE the branch stays refused (functions/1066, R3).
+type I = Idx<2>
+let xs: Array<Int64 like I> = [2, 4]
+let z = 0
+let p = method_for(xs) <@> lambda(x) -> 200 % (x - 3)
+let result = reduce(method_for(0..(p(0) + (if z == 0 then Int64(2) else Int64(3)))) <@> lambda(k) -> k, (+), 0)
+// EXPECT: p = [0, 0]
+// EXPECT: result = 1

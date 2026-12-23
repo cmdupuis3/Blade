@@ -1,0 +1,20 @@
+// TEST: Named Function Passes A Module Alias Whole In An Untaken Arm
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, lead ruling L22: a body that reads a MODULE ALIAS
+// of a deferred map (`let gx = g0`, the same deferred value, G60) reads it as
+// the map: the read helper reads the alias's ROOT by name (`__bfr_g0`), in a
+// named function and in a lambda alike.
+// A WHOLE-array argument of the alias in an untaken arm: the array helper
+// reads the root (`__bfa_g0() = g0 |> compute`) inside the arm (280 is the
+// lambda twin).
+// Lanes today (claude/d6-f-off): C++, LLVM and the interpreter agree.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 2, 0, 4, 5]
+let g0 = method_for(r1) <@> lambda(v) -> 60 / v
+let gx = g0
+function h(w: Array<Int64 like I>) -> Int64 = w(0)
+function k(q: Int64) -> Int64 = if q > 0 then h(gx) + q else q
+let s1 = k(0)
+// EXPECT: r1 = [1, 2, 0, 4, 5]
+// EXPECT: s1 = 0

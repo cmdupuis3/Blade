@@ -1,0 +1,15 @@
+// TEST: neither a bare extent read nor a kernel read of the same map's extents forces it
+// Gap G218 with G214 (round 4 wave 8): the statement-level extents(d) reads
+// the shape only; the map kernel also reads d only through extents(d). It was
+// an (aborts) test while such a kernel capture forced d under its own name
+// before the traversal. Under the owner's L18 (the G214 force is reversed for
+// deferred captures) a kernel reads a deferred value privately where a cell
+// executes the read; extents(d) reads no cell, so d (a division by zero at
+// cell 1) is never evaluated and nothing fails (RULING R3).
+let x: Array<Int64 like Idx<3>> = [1, 0, 3]
+let d = method_for(x) <@> lambda(v) -> 10 / v
+let n = extents(d)
+let s = reduce(method_for(x) <@> lambda(v) -> v + extents(d), (+), 0)
+// EXPECT: x = [1, 0, 3]
+// EXPECT: n = 3
+// EXPECT: s = 13

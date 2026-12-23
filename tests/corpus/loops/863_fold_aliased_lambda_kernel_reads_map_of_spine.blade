@@ -1,0 +1,15 @@
+// TEST: A Fold Through An Aliased Lambda Kernel Reading A Map Of Its Spine, With A Writing Seed (rejects)
+// Refused at the write (BL4005, formalism 10.2, the borrow): p is an uncomputed
+// map over x; the seed writes x, and both the fold over p and the later read
+// w = p(0) use p after that write. The fold kernel is k2, an ALIAS of a
+// let-bound lambda that reads extents(q), q a map of the spine p; a callable
+// body reads privately where it executes, which neither stores p nor ends its
+// borrow.
+let mut x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let p = method_for(x) <@> lambda(v) -> v * 2.0
+let q = method_for(p) <@> lambda(v) -> v + 1.0
+let k = lambda(a: Float64, b: Float64) -> a + b + Float64(extents(q))
+let k2 = k
+let s = reduce(p, k2, { x(0) = 10.0; Float64(0) })
+let w = p(0)
+// ERROR: BL4005 @ 12:25

@@ -60,7 +60,7 @@ module Timings =
     /// One test's wall time, filed under the section open when it finished.
     let recordTest (name: string) (seconds: float) : unit =
         lock gate (fun () ->
-            let section = if sections.Count = 0 then "" else fst sections.[sections.Count - 1]
+            let section = if sections.Count = 0 then "" else fst (sections[sections.Count - 1])
             tests.Add((section, name, seconds)))
 
     /// One front-end pass (parse through C++ generation) took `elapsed`.
@@ -96,7 +96,7 @@ module Timings =
         let spans =
             marks
             |> Array.mapi (fun i (title, start) ->
-                let stop = if i + 1 < marks.Length then snd marks.[i + 1] else total
+                let stop = if i + 1 < marks.Length then snd (marks[i + 1]) else total
                 (title, start.TotalSeconds, (stop - start).TotalSeconds))
         let (hits, gppRuns, gppSeconds, runs, runSeconds) = Blade.Build.CompileStats.snapshot ()
         let rule = String.replicate ruleWidth "="
@@ -154,6 +154,19 @@ module Timings =
                 printfn "  Timings written to %s" path
             with ex ->
                 eprintfn "test: could not write the timings file %s: %s" path ex.Message
+
+/// The skips of a block that reports each one as a printed line instead of a
+/// case of its own (the provider blocks, whose cases are inline code): `skipf`
+/// prints the line and counts it, `take` reads the count and starts the next
+/// block's at zero. A skip printed and not counted made a run without its
+/// toolchain read as a full pass.
+module SkipLines =
+    let private count = ref 0
+    let skipf (format: Printf.StringFormat<'a, unit>) : 'a =
+        Printf.kprintf (fun line ->
+            System.Threading.Interlocked.Increment count |> ignore
+            printfn "%s" line) format
+    let take () : int = System.Threading.Interlocked.Exchange(count, 0)
 
 /// Major section header: blank line, full rule, indented title (+ version if
 /// set), full rule, blank line. This is the canonical block header.
@@ -227,6 +240,13 @@ let printFooter (label: string) (parts: string list) =
     printfn "%s" rule
     printfn "%s: %s" label (String.concat ", " parts)
 
+/// The summary of a block that is a whole `blade test <key>` of its own: the
+/// footer, then the TOTAL line every other run ends with.
+let printStandaloneFooter (blockName: string) (passed: int) (failed: int) (skipped: int) =
+    printFooter blockName [ $"{passed} passed"; $"{failed} failed"; $"{skipped} skipped" ]
+    let skipNote = if skipped > 0 then $", {skipped} skipped" else ""
+    printfn "  TOTAL: %d passed, %d failed%s" passed failed skipNote
+
 // ============================================================================
 // Per-test result lines
 // ============================================================================
@@ -240,8 +260,10 @@ let printFooter (label: string) (parts: string list) =
 //
 // The detail is block-dependent (a stage list, a cardinality, an error
 // message); it is omitted entirely when empty, so a plain pass is just
-// "[PASS]: name". Passing lines are one-liners by construction (#3): the
-// detail, when present, stays on the same line.
+// "[PASS]: name". Passing and skipped lines are one-liners (#3), and
+// `resultLine` is what makes them so (`lineDetail`): a block may hand it a
+// child program's whole output as the detail, which a FAILURE prints in full
+// and a pass cuts to the head of one line.
 
 /// Outcome of a single test. Skip is distinct from pass/fail so the grand
 /// total can report it separately (toolchain/GPU unavailable, etc.).
@@ -250,10 +272,32 @@ type Outcome =
     | Fail
     | Skip
 
+/// The most characters of a detail a passing or skipped line shows.
+let passDetailWidth = 200
+
+/// The detail as its result line prints it. A failure keeps every character:
+/// it is the evidence. A pass or a skip keeps one line of at most
+/// `passDetailWidth` characters -- line breaks become " | " -- and says how
+/// much it left out. Details that are a program's stdout, a `plan` report or
+/// emitted C++ used to go out whole, which buried a run's verdicts under
+/// megabytes of array dumps (one passing line was 380 KB).
+let lineDetail (outcome: Outcome) (detail: string) : string =
+    match outcome with
+    | Fail -> detail
+    | Pass | Skip ->
+        let flat =
+            detail.Split([| '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries)
+            |> Array.map (_.Trim())
+            |> Array.filter (fun l -> l <> "")
+            |> String.concat " | "
+        if flat.Length <= passDetailWidth then flat
+        else $"{flat.Substring(0, passDetailWidth)} ... ({flat.Length - passDetailWidth} more characters)"
+
 /// Render a single per-test line. `detail` "" means no trailing detail.
 /// Uses " -- " (ASCII) as the separator to avoid any console-encoding risk
 /// with an em-dash on Windows code pages.
 let resultLine (outcome: Outcome) (name: string) (detail: string) =
+    let detail = lineDetail outcome detail
     let tag = match outcome with Pass -> "PASS" | Fail -> "FAIL" | Skip -> "SKIP"
     if detail = "" then printfn "  [%s]: %s" tag name
     else printfn "  [%s]: %s -- %s" tag name detail
@@ -339,14 +383,14 @@ let private ompMacroRx =
 /// the `#pragma omp ...` line it expands to under OpenMP 4.0+.
 let ompConstructView (cpp: string) : string =
     ompMacroRx.Replace(cpp, fun (m: System.Text.RegularExpressions.Match) ->
-        let red = m.Groups.["red"]
-        let n = m.Groups.["n"]
-        let nt = m.Groups.["nt"]
+        let red = m.Groups["red"]
+        let n = m.Groups["n"]
+        let nt = m.Groups["nt"]
         if nt.Success then $"#pragma omp parallel num_threads({nt.Value})"
         elif red.Success then $"#pragma omp parallel for simd reduction({red.Value})"
         elif n.Success then $"#pragma omp parallel for collapse({n.Value})"
         else
-            match m.Groups.["k"].Value with
+            match m.Groups["k"].Value with
             | "PARALLEL_FOR_DYNAMIC" -> "#pragma omp parallel for schedule(dynamic)"
             | "PARALLEL_FOR_SIMD" -> "#pragma omp parallel for simd"
             | "PARALLEL_FOR" -> "#pragma omp parallel for"

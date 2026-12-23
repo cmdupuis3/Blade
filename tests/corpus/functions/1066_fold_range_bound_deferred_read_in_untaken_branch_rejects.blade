@@ -1,10 +1,11 @@
 // TEST: A Fold Range Bound Reading A Deferred Map In A Branch Is Refused (rejects)
 // Gap G209 (round 4 wave 10 lane d; Codex diff review round 4): the untaken arm p(0) must not
 // force p (the interpreter returns 1); a hoisted force would evaluate p and fail. A bound that reads
-// a deferred map inside a branch is a coded refusal, BL7004.
+// a deferred map inside a branch is a coded refusal, BL7004 (decision 6, R3: a failure from an untaken
+// arm; the refusal of the same read beside an operation that may fail was lifted, functions/1065, 1068).
 // REJECT-AT: codegen
-// ERROR-CONTAINS: evaluates a range bound that reads a deferred map beside another name
-// WARN-CODEGEN: evaluates a range bound that reads a deferred map beside another name
+// ERROR-CONTAINS: evaluates a range bound that reads a deferred map in a branch
+// WARN-CODEGEN: evaluates a range bound that reads a deferred map in a branch
 type I = Idx<2>
 let xs: Array<Int64 like I> = [2, 3]
 let z = 0

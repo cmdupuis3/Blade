@@ -1,0 +1,24 @@
+// TEST: Row Claims That Hold
+// Row kernels whose comm / anticomm claims are TRUE stay accepted, triangle
+// and strict triangle, now that the counterexample evaluator samples rows:
+// the dot product, a symmetric cubic through `mean`, `a * b + a + b`
+// summed (PROVED by the ring normal form -- the parity tables alone miss
+// it), `abs` of an antisymmetric sum (abs is even), and the antisymmetric
+// difference of the row sums. `blade plan` names each claim's verdict.
+from stats import mean
+type R = Idx<3>
+type C = Idx<4>
+let Y: Array<Float64 like R, C> = [[0.5, -1.0, 2.0, 0.25], [1.5, 0.75, -0.5, 1.0], [-2.0, 0.5, 1.25, -0.75]]
+let k1 = method_for(Y, Y) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> reduce(a * b, (+)) |> compute
+let k2 = method_for(Y, Y) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> mean(a * a * b + b * b * a) |> compute
+let k3 = method_for(Y, Y) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> reduce(a * b + a + b, (+)) |> compute
+let k4 = method_for(Y, Y) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> abs(reduce(a - b, (+))) |> compute
+let k5 = method_for(Y, Y) <@> lambda(a: T^1, b: T^1) where anticomm(a, b) -> reduce(a, (+)) - reduce(b, (+)) |> compute
+let p1 = k1(2, 0)
+let p3 = k3(0, 1)
+let p4 = k4(1, 2)
+let p5 = k5(2, 1)
+// EXPECT: p1 = 0.8125
+// EXPECT: p3 = 3.75
+// EXPECT: p4 = 3.75
+// EXPECT: p5 = -3.75

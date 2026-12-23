@@ -1,0 +1,21 @@
+// TEST: borrow a loop object applied again after the write keeps the window open (rejects)
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f: the borrow judgment narrowed to the rule (formalism
+// 10.2, "A callable body reads privately"; L18, L22): a map that only a callable
+// body or a kernel reads is used where a call or a cell EXECUTES the read and
+// never prints because of it, so its borrow window ends at its last executed
+// use, not at the end of the program.
+// A loop object whose kernel reads g2 is applied before and after the write:
+// the second application executes the read, so g2 is still used after it.
+// ----------------------------------------------------------------------------
+type I = Idx<3>
+let mut y: Array<Float64 like I> = [2.0, 0.0, 1.0]
+let g2 = method_for(y) <@> lambda(v) -> v + 1.0
+let zs: Array<Float64 like I> = [0.0, 1.0, 2.0]
+let L = object_for(lambda(z: Float64) -> z + g2(0))
+let c = L <@> zs |> compute
+y(0) = 9.0
+let d = L <@> zs |> compute
+// ERROR: BL4005 @ 16:1
+// ERROR-CONTAINS: is still used after it (at 17:1)
+// REJECT-AT: lower

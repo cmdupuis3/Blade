@@ -1,0 +1,20 @@
+// TEST: a named lambda used as a kernel, then called at other types, at top level and in a block
+// Design-finding note 3 (formalism 4.3): one rule in both positions. The block
+// version was BL3020 at `sq(3)` (the kernel use fixed the one lambda at
+// Float64); the top-level one refused a second call type.
+let h = lambda(v) -> v * v
+let ys = method_for([1.0, 2.0]) <@> h |> compute
+let a = h(3)
+let b = h(2.5)
+function outer(xs: Float64^1) -> Float64 = {
+    let sq = lambda(v) -> v * v
+    let zs = method_for(xs) <@> sq |> compute
+    let n = sq(3)
+    let m = sq(2.5)
+    reduce(zs, (+)) + Float64(n) + Float64(m)
+}
+let z = outer(Float64([1.0, 2.0]))
+// EXPECT: ys = [1.0, 4.0]
+// EXPECT: a = 9
+// EXPECT: b = 6.25
+// EXPECT: z = 20.25

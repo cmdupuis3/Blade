@@ -86,6 +86,7 @@ let private constPoly (ctx: Ctx) (c: PX.Rat) =
 /// expression, a fold this walker cannot see) is not a literal and the
 /// caller declines -- by typecheck the `let static` folds have already
 /// happened, so a surviving non-literal offset is genuinely dynamic.
+[<TailCall>]
 let rec private staticOffset (e: TypedExpr) : int option =
     match e.Kind with
     | TExprLit (LitInt n) -> Some (int n)
@@ -205,7 +206,7 @@ and private extractIndex (ctx: Ctx) (resolve: IRType -> IRType) (env: Map<IRId, 
             match v with
             | PX.VVec ps ->
                 (match staticOffset idxE with
-                 | Some i when i >= 0 && i < ps.Length -> Ok (PX.VScalar ps.[i])
+                 | Some i when i >= 0 && i < ps.Length -> Ok (PX.VScalar ps[i])
                  | Some i -> outside $"index {i} is outside a {ps.Length}-component value" e.Span
                  | None -> outside "indexing a representation-typed value needs a static offset" e.Span)
             | PX.VInvArr name ->
@@ -277,7 +278,7 @@ and private extractApply (ctx: Ctx) (resolve: IRType -> IRType) (env: Map<IRId, 
                         let kEnv =
                             List.zip lam.Params srcs
                             |> List.fold (fun m ((p: TypedParam), (s: PX.Poly [])) ->
-                                Map.add p.VarId (PX.VScalar s.[i]) m) env
+                                Map.add p.VarId (PX.VScalar s[i]) m) env
                         extractVal ctx resolve kEnv lam.Body |> Result.bind (fun v ->
                             match v with
                             | PX.VScalar p -> Ok (out @ [ p ])
@@ -299,7 +300,9 @@ let private repDim (r: RepSpecT) : int option =
     match r with
     | TO3Spec triples -> Some (MLS.totalDim (specOfTriples triples))
     | TPgSpecT (g, entries) ->
-        try Some (PS.pgTotalDim (PS.pointGroup g) entries) with _ -> None
+        // LISTED ABSTENTION (K17, StackGuard.abstainOnInternal): a speculative second opinion -- None is always safe.
+        Blade.StackGuard.abstainOnInternal (fun () ->
+            try Some (PS.pgTotalDim (PS.pointGroup g) entries) with ex when not (Blade.StackGuard.isInternal ex) -> None) (fun _ -> None)
 
 /// The classified signature the extractor needs, from a DeduceRep signature.
 /// The invariant SHAPE mapping is where the typed side beats the seam:
@@ -457,32 +460,34 @@ let extractTyped (resolve: IRType -> IRType) (parms: RepParam list) (sg: RepSigT
 /// `MLEquiv.judgeFunction` re-raises it.
 let engineVerdict (resolve: IRType -> IRType) (parms: RepParam list) (sg: RepSigT) (body: TypedExpr)
     : TypedEngineVerdict option =
-    try
-        match extractTyped resolve parms sg body with
-        | Error _ -> None
-        | Ok form ->
-            match sg.Group with
-            | GPoint gn ->
-                match pointActions gn sg with
-                | None -> None
-                | Some actions ->
-                    match PX.discharge form actions with
-                    | Ok () -> Some EngineHolds
-                    | Error (PX.DischargeCap _) -> None
-                    | Error (PX.GeneratorCheck f) -> Some (EngineRefutes (EM.failureMessage sg.Owner gn f))
-            | GO3 | GSO3 ->
-                match o3Actions sg.Group sg with
-                | None -> None
-                | Some (gens, inv) ->
-                    match LD.discharge form gens inv with
-                    | Ok () -> Some EngineHolds
-                    | Error (LD.DischargeCap _) -> None
-                    | Error (LD.GeneratorCheck f) ->
-                        Some (EngineRefutes (EM.lieFailureMessage sg.Owner (groupStrT sg.Group) f))
-                    | Error (LD.ParityCheck f) -> Some (EngineRefutes (EM.inversionFailureMessage sg.Owner f))
-    with
-    | LD.LieGuardFailure _ -> reraise ()
-    | _ -> None
+    // LISTED ABSTENTION (K17, StackGuard.abstainOnInternal): a speculative second opinion -- None (no opinion) is always safe (see the soundness posture above).
+    Blade.StackGuard.abstainOnInternal (fun () ->
+        try
+            match extractTyped resolve parms sg body with
+            | Error _ -> None
+            | Ok form ->
+                match sg.Group with
+                | GPoint gn ->
+                    match pointActions gn sg with
+                    | None -> None
+                    | Some actions ->
+                        match PX.discharge form actions with
+                        | Ok () -> Some EngineHolds
+                        | Error (PX.DischargeCap _) -> None
+                        | Error (PX.GeneratorCheck f) -> Some (EngineRefutes (EM.failureMessage sg.Owner gn f))
+                | GO3 | GSO3 ->
+                    match o3Actions sg.Group sg with
+                    | None -> None
+                    | Some (gens, inv) ->
+                        match LD.discharge form gens inv with
+                        | Ok () -> Some EngineHolds
+                        | Error (LD.DischargeCap _) -> None
+                        | Error (LD.GeneratorCheck f) ->
+                            Some (EngineRefutes (EM.lieFailureMessage sg.Owner (groupStrT sg.Group) f))
+                        | Error (LD.ParityCheck f) -> Some (EngineRefutes (EM.inversionFailureMessage sg.Owner f))
+        with
+        | LD.LieGuardFailure _ -> reraise ()
+        | ex when not (Blade.StackGuard.isInternal ex) -> None) (fun _ -> None)
 
 /// The one-bit form, for the deduction hook: did the engine DISCHARGE this
 /// body? A refutation and a refusal are both `false` -- deduction proposes,

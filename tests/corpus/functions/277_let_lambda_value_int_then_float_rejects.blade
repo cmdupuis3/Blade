@@ -1,10 +1,12 @@
-// TEST: A one-body lambda an Int64 call decided refuses a Float64 argument (rejects)
-// ERROR: BL3001 @ 12:11
+// TEST: A named lambda's Float64 instance meets its integer literal (rejects)
+// ERROR: BL3019 @ 14:11
+// ERROR-CONTAINS: and this call makes that type Float64
 // ============================================================================
-// `f` is also used as a value, so it is ONE body and its first call decides
-// its parameter (functions/276): the Int64 `n`. A Float64 variable passed
-// later would have to narrow into it, which a call never does -- refused, not
-// truncated.
+// Design-finding note 3 (2026-12-19; formalism 4.3): `f` is the declaration
+// it abbreviates, so `f(n)` is its Int64 instance and `f(fv)` its Float64 one
+// -- whose `x + 1` mixes a Float64 with the integer literal `1`, refused at
+// the call as `function f(x) = x + 1` is. (Before: one body, the Int64 call
+// deciding it, the Float64 argument refused as a narrowing, BL3001.)
 let f = lambda(x) -> x + 1
 let h = f
 let n: Int64 = 6

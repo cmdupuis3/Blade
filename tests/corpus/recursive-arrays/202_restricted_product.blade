@@ -1,0 +1,15 @@
+// TEST: Restricted product history guards holes and carries a trailing slice
+type Pass = Idx<5>
+type Position = Idx<11>
+type Part = Idx<2>
+static struct Cells { p: Nat<Pass>, k: Nat<Position> } where k >= 2 * p
+let rec traj: Array<Int64 like Cells, Part> =
+    match traj with
+    | zero -> zero
+    | h :: (p, k) -> h :: [h((p - 1, k), 0) + 1, h((p, k - 1), 1) + 1]
+let x = traj((3, 6), 0)
+let y = traj((3, 6), 1)
+let z = traj((3, 10), 1)
+// EXPECT: x = 4
+// EXPECT: y = 1
+// EXPECT: z = 5

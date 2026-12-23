@@ -1,0 +1,10 @@
+// TEST: A static struct whose one conjunct contradicts its field's declared bounds is refused (rejects)
+// G537 (owner ruling 2026-12-20): `x` is already bounded by its type to 0 .. 2,
+// and `where x < 0` admits none of those values, so the struct has no cell.
+// That is an error at the conjunct, BL3040 -- before 2026-12-20 it was a BL4010
+// advisory at the `range<Empty>` and an unseeded fold over it failed BL8003 at
+// run time. A conjunct that only narrows the field stays legal (domains/022).
+static struct Empty { x: Int64<min=0, max=2> } where x < 0
+let s = reduce(method_for(range<Empty>) <@> lambda(x) -> x, (+))
+// ERROR: BL3040 @ 6:54-6:59
+// ERROR-CONTAINS: is already bounded by its type to 0 .. 2

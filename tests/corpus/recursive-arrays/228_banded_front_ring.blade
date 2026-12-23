@@ -1,0 +1,25 @@
+// TEST: A licensed recurrence over a triangle runs its fronts in bands and keeps a column
+// The default bands (64 rows) and blocks (2048 fronts): three bands, the last one short, and three blocks.
+let static rows = 150
+let static cols = 4200
+type Row = Idx<rows>
+type Col = Idx<cols>
+static struct Cells { p: Nat<Row>, k: Nat<Col> } where k >= 3 * p
+
+function column() -> Array<Int64 like Row> = {
+    let rec t: Array<Int64 like Cells> =
+        match t with
+        | zero -> zero
+        | h :: (p, k) where omp -> h ::
+            (h((p - 1, k)) * 31 + h((p, k - 1)) * 17 + Int64(p) * 7 + Int64(k) + 1) % 1000003
+    method_for(range<Row>) <@> lambda(p) -> t((p, (cols - 1 : Col))) |> compute
+}
+let got = column()
+let checksum = reduce(got, (+))
+let first = got((0 : Row))
+let middle = got((64 : Row))
+let last = got((rows - 1 : Row))
+// EXPECT: checksum = 73395737
+// EXPECT: first = 472742
+// EXPECT: middle = 411880
+// EXPECT: last = 186211

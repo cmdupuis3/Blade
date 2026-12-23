@@ -1,0 +1,16 @@
+// TEST: An expression-position licensed fold whose kernel may fail keeps the serial chain
+// ----------------------------------------------------------------------------
+// Decision 6, lead ruling L3, survey S4's G51 (b), RULING R3. The fold is an operand of `+`, so
+// it is rendered in expression position (CodeGenExpr.renderReduceExpr), whose K-lane form lane 1
+// starts at -9.5e18 and casts -9.5e18 + 0 -- an operand pair the serial chain never forms: the
+// default C++ build aborted BL8014 (at any thread count) where the interpreter and the LLVM lane
+// give -5e+17. The lane form now needs the kernel proved unable to fail; `blade plan`:
+// `declined -- serial (the fold kernel may fail (...))`.
+// ----------------------------------------------------------------------------
+type I = Idx<4000>
+let big: Float64 = 9.0e18
+let neg: Float64 = -9.5e18
+let nil: Float64 = 0.0
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> (if i == 0 then big else (if i == 1 then neg else nil)) |> compute
+let s = 1.0 + reduce(x, lambda(p: Float64, q: Float64) where comm(p, q) -> Float64(Int64(floor(p + q))), 0.0)
+// EXPECT: s = -5e+17

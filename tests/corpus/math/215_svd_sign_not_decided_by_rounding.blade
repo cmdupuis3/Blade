@@ -1,0 +1,40 @@
+// TEST: Math svd: a singular vector's sign does not depend on rounding
+// A singular vector is defined up to its sign. The rule (formalism 6.3): the
+// LEADING component of V's column -- the first one of magnitude at least 1/e
+// of the column's largest -- is positive, and U's column flips with it.
+// G342: the rule used to read "the largest component", and the second vector
+// here is (1, -1, -1) / sqrt 3: three components of one magnitude, so which
+// one rounded largest, and with it the sign of the whole vector, changed with
+// the build's floating-point contraction (the C++ and LLVM lanes disagreed).
+import math as m
+let A: Array<Float64 like Idx<4>, Idx<3>> = [[4.0, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 2.0], [1.0, 0.0, 1.0]]
+let (U, sv, V) = m.svd(A)
+// EXPECT: U = [[0.772609958788105, 0.577350269189626, -0.0554423266236462], [0.55639757624581, -0.577350269189626, 0.538907911565407], [0.216212382542295, -0.577350269189626, -0.594350238189053], [0.216212382542295, 0.0, -0.594350238189053]]
+// EXPECT: sv = [4.84151902907657, 3.0, 1.59990421309822]
+// EXPECT: V = [[0.79790036365453, 0.577350269189626, -0.173267643680623], [0.549004362908555, -0.577350269189626, 0.604368162773353], [0.248896000745975, -0.577350269189626, -0.777635806453976]]
+
+// The same rows with the last one first: U's second column now OPENS with a
+// component that is zero up to rounding, whose sign says nothing.
+let B: Array<Float64 like Idx<4>, Idx<3>> = [[1.0, 0.0, 1.0], [4.0, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 2.0]]
+let (UB, sB, VB) = m.svd(B)
+let u_col = [UB(0, 1), UB(1, 1), UB(2, 1), UB(3, 1)]
+// EXPECT: u_col = [0.0, 0.577350269189626, -0.577350269189626, -0.577350269189626]
+
+// A rank-deficient operand (the path graph's Laplacian). V's last column is the
+// null vector (1, 1, 1, 1) / 2; U's is A * v / sigma, normalized rounding noise
+// whose sign no rule can fix (interpreter and compiled program differ), so V's
+// column decides and U's is left out of the print.
+let L: Array<Float64 like Idx<4>, Idx<4>> = [[1.0, -1.0, 0.0, 0.0], [-1.0, 2.0, -1.0, 0.0], [0.0, -1.0, 2.0, -1.0], [0.0, 0.0, -1.0, 1.0]]
+let VL = {
+    let (u, s, v) = m.svd(L)
+    v
+}
+// EXPECT: VL = [[0.270598050073099, 0.5, 0.653281482438188, 0.5], [-0.653281482438188, -0.5, 0.270598050073099, 0.5], [0.653281482438188, -0.5, -0.270598050073099, 0.5], [-0.270598050073099, 0.5, -0.653281482438188, 0.5]]
+
+// Float32: the same rule at the width of the operand.
+let A32: Array<Float32 like Idx<4>, Idx<3>> = Float32(A)
+let v_col = {
+    let (u, s, v) = m.svd(A32)
+    [v(0, 1), v(1, 1), v(2, 1)]
+}
+// EXPECT: v_col = [0.57735, -0.57735, -0.57735]

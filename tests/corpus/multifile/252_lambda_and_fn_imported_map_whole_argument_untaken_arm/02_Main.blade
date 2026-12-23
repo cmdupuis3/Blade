@@ -1,0 +1,15 @@
+// TEST: Lambda And Function Imported Map Whole Argument Untaken Arm
+// MODULE: Main
+module Main
+import Lib
+function h(w: Array<Int64 like Lib.Row>) -> Int64 = 7
+function f(x: Int64) -> Int64 = {
+    let a = if x > 0 then h(Lib.g) else x - 1
+    a
+}
+let lf = lambda(x: Int64) -> if x > 0 then h(Lib.g) else x - 2
+let r = f(-1)
+let r2 = lf(-1)
+// EXPECT: Lib.z = [0]
+// EXPECT: r = -2
+// EXPECT: r2 = -3

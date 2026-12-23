@@ -1,0 +1,25 @@
+// TEST: Private Mirror Result Is The Declared Dense Array
+// The reconstructed value is the declared dense array for everything that
+// reads it: a transpose, a full fold, a row fold, a STRICT row fold with a
+// kernel that is neither commutative nor associative (it sees the dense
+// logical order, left to right), a subscript and a call that takes the
+// dense type. Its packed triangle is a temporary no later statement can
+// name.
+type I = Idx<3>
+type J = Idx<128>
+let Q: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let G: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+function tot(X: Array<Float64 like I, I>) -> Float64 = reduce(X, (+), axes = 2)
+let tr = transpose(G, [0, 1])
+let s = reduce(G, (+), axes = 2)
+let rows = reduce(G, (+))
+let strict = reduce(G, lambda(x, y) -> x - y)
+let g21 = G(2, 1)
+let h = tot(G)
+// EXPECT: G = [[320.0, 512.0, 704.0], [512.0, 832.0, 1152.0], [704.0, 1152.0, 1600.0]]
+// EXPECT: tr = [[320.0, 512.0, 704.0], [512.0, 832.0, 1152.0], [704.0, 1152.0, 1600.0]]
+// EXPECT: s = 7488.0
+// EXPECT: rows = [1536.0, 2496.0, 3456.0]
+// EXPECT: strict = [-896.0, -1472.0, -2048.0]
+// EXPECT: g21 = 1152.0
+// EXPECT: h = 7488.0

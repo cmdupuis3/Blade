@@ -1,0 +1,11 @@
+// TEST: private-memo 084 one cell of an offset range, subscript out of range (aborts)
+// Decision-6 round, F3 of the wave review (lane c): a read of ONE cell of a total map (`one-cell-read v1`,
+// CodeGen.rewriteOneCellReads): the rewritten read checks the subscript as a stored read does. The check is
+// Lowering's subscript check at the read statement (an unproven `g(k)` against `g`'s extent 4, in `h`'s body
+// before the read), which the rewrite does not touch: `h(9)` aborts BL8006 at the read (line 8) with the knob on and with
+// BLADE_ONE_CELL_READ=0, in the LLVM lane and the interpreter. `after` never runs.
+let g = method_for(3..7) <@> lambda(i) -> Float64(i) * 2.5
+let h = lambda(k: Int64) -> g(k) + 1.0
+let c = h(9)
+let after = 1
+// ABORT: BL8006

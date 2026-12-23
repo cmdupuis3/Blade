@@ -1,0 +1,10 @@
+// TEST: stdlib mean over an integer row is refused at the call (rejects)
+// ERROR: BL3019
+// ERROR-CONTAINS: 'mean' converts a value to its type variable
+// `T(extents(row))` -- the type-variable cast the stats module divides by --
+// is defined for floating-point instances only (Float32, Float64, Complex64,
+// Complex128): an integer row's mean is no integer, and nothing converts
+// implicitly, so the caller writes `mean(Float64(xs))` (functions/158).
+from stats import mean
+let xs = Int64([1, 2, 4])
+let m = mean(xs)

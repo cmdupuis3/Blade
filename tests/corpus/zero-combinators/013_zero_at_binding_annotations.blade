@@ -23,9 +23,9 @@ let t1 = t[1]
 let t2 = t[2] == ""
 // EXPECT: t2 = true
 let pts: Array<Pt like Idx<3>> = zero
-let px = pts[2].x
+let px = pts(2).x
 // EXPECT: px = 0.0
-let py = pts[0].y
+let py = pts(0).y
 // EXPECT: py = 0.0
-let ptag = pts[1].tag == ""
+let ptag = pts(1).tag == ""
 // EXPECT: ptag = true

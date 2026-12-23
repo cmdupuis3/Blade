@@ -8,10 +8,11 @@
 # The cheap default gate runs on Linux; the `build` job says why.
 #
 # WHAT RUNS BY DEFAULT IS DELIBERATELY SMALL. Every push and pull request gets
-# the `build` job and nothing else: `dotnet build`, then the byte-pinned LLVM
-# emission goldens, which take about a second and need no native toolchain at
-# all. That is the whole of the default cost -- no g++, no MSYS2, no MS-MPI, no
-# OpenBLAS download, no thousands of compiled corpus programs.
+# the `build` job -- `dotnet build`, then the byte-pinned LLVM emission
+# goldens, about a second, no native toolchain -- and the `smoke` job: a fixed
+# sample of about 370 corpus programs (every directory represented) compiled
+# and run on the C++ lane, so a push cannot break a whole category and stay
+# green until the nightly. No thousands of compiled corpus programs.
 #
 # The heavy lanes are opt-in, and there are three ways in:
 #
@@ -54,9 +55,10 @@
 #              gate OFF against ON. The optimizer runs before the split into the
 #              two evaluators, so a pass that changes a value makes BOTH lanes
 #              print the same wrong answer and `interp` stays green; this is the
-#              only reference that can see it. Cheap -- it emits everything
-#              in-process and compiles only the pairs whose C++ differs (a few
-#              dozen) -- so it rides the pull-request opt-ins too.
+#              only reference that can see it. NOT cheap: it emits every
+#              program about eighteen times (gates on, gates off, each mirror
+#              arm) in worker processes, then compiles the pairs whose C++
+#              differs (about 1500).
 #              `lanes: differentials` selects interp and opt-diff together.
 #   docs       `blade test docs`: every `blade` code block in CLAUDE.md and
 #              docs/ checked through the corpus front end, and compiled + run
@@ -177,6 +179,101 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # ------------------------------------------------------------------------
+  # THE SMOKE LANE: corpus programs on every push and pull request.
+  #
+  # The `build` gate above compiles no corpus program, and every corpus lane
+  # below is nightly or opt-in, so a push that broke the compiled path for a
+  # whole category stayed green until the next nightly. `blade test smoke`
+  # runs a fixed sample of the single-file corpus on the default (C++) lane --
+  # from EVERY directory its first file and every file whose number is a
+  # multiple of 15 (tests/Corpus.fs smokeSample; about 370 programs, reject
+  # probes included), and the corpus-wiring block fails if a directory is
+  # left out. Same Windows toolchain as the heavy lanes (the `test` job
+  # below); not part of the plan matrix because it is not opt-in.
+  #
+  # Not on `labeled` pull_request events: a label changes no code, and the
+  # `ci:full` opt-in it triggers has its own lanes.
+  # ------------------------------------------------------------------------
+  smoke:
+    name: corpus smoke sample (C++ lane)
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'labeled')
+    runs-on: windows-latest
+    # The whole job: checkout, SDK, build and the toolchain install come first.
+    timeout-minutes: 60
+    env:
+      BLADE_EXE_CACHE: ${{ github.workspace }}\.blade-exe-cache
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build
+        run: dotnet build Blade.fsproj -c Release
+
+      - name: Native toolchain
+        id: toolchain
+        uses: ./.github/actions/setup-blade-toolchain
+
+      - name: Restore the executable cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ github.workspace }}\.blade-exe-cache
+          key: blade-exe-smoke-${{ steps.toolchain.outputs.cpu-identity }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            blade-exe-smoke-${{ steps.toolchain.outputs.cpu-identity }}-${{ github.sha }}-
+            blade-exe-smoke-${{ steps.toolchain.outputs.cpu-identity }}-
+
+      # The same assertion as every heavy lane: a missing dependency makes
+      # the harness SKIP rather than fail, and a skip is a green that proved
+      # nothing.
+      - name: Assert the toolchain is complete
+        shell: pwsh
+        run: >
+          .\.github\scripts\Assert-Toolchain.ps1
+          -Blade .\bin\Release\net10.0\Blade.exe
+          -Require gpp,llvm,blas,lapack,netcdf,mpi
+
+      - name: Note when the lane starts
+        id: lane-start
+        shell: pwsh
+        run: '"utc=$([DateTime]::UtcNow.ToString("o"))" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8'
+
+      # Measured locally (16 logical cores, executable cache partly warm): 85 s wall,
+      # 131 g++ compiles (525 s summed) and 145 cache hits for 373 programs; a
+      # cold cache is about 5 minutes here. Three times that, rounded up.
+      - name: Corpus smoke sample
+        id: lane
+        timeout-minutes: 20
+        shell: pwsh
+        run: >
+          .\.github\scripts\Invoke-BladeTest.ps1
+          -Blade .\bin\Release\net10.0\Blade.exe
+          -Name 'blade test smoke'
+          -BladeArgs 'test','smoke'
+
+      # Whatever the verdict: the `test` job below says why.
+      - name: Prune the executable cache
+        if: always() && (steps.lane.outcome == 'success' || steps.lane.outcome == 'failure')
+        shell: pwsh
+        run: .\.github\scripts\Optimize-ExeCache.ps1 -Directory $env:BLADE_EXE_CACHE -UsedSince '${{ steps.lane-start.outputs.utc }}'
+
+      - name: Save the executable cache
+        if: always() && steps.lane.outcome != 'skipped'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ github.workspace }}\.blade-exe-cache
+          key: blade-exe-smoke-${{ steps.toolchain.outputs.cpu-identity }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: logs-smoke
+          path: ci-logs
+          retention-days: 7
+          if-no-files-found: ignore
   # ------------------------------------------------------------------------
   # Decide which heavy lanes this event asks for, and emit the matrix. Runs on
   # Linux because it is pure arithmetic over the event payload -- no checkout,
@@ -301,12 +398,14 @@ jobs:
               verbs       = 'test interp'
               nightlyOnly = $true
             }
-            # The optimizer differential: gates OFF vs ON. Emission-only for
-            # the programs the optimizer leaves alone, so most of its cost is
-            # the lane's fixed setup; cheap enough for the pull-request opt-ins.
+            # The optimizer differential: gates OFF vs ON. Most of its cost is
+            # the emission of the whole corpus under every arm, split over
+            # BLADE_OPT_DIFF_JOBS worker processes (below). It was one process
+            # and a 45-minute limit until 2026-12-22, and the four nightlies
+            # before that were all cancelled at the limit: no verdict at all.
             'opt-diff' = @{
               title       = 'Optimizer differential (gates off vs on)'
-              timeout     = 45
+              timeout     = 120
               verbs       = 'test opt-diff'
               nightlyOnly = $false
             }
@@ -421,6 +520,9 @@ jobs:
       # identity, link flags and source text, so a stale entry can only miss,
       # never lie.
       BLADE_EXE_CACHE: ${{ github.workspace }}\.blade-exe-cache
+      # Every processor of the runner emits for `test opt-diff`: nothing else
+      # shares the machine (the default leaves half of a developer's free).
+      BLADE_OPT_DIFF_JOBS: 4
       # -------------------------------------------------------------------
       # FFT-MISCOMPILE HOOK (placeholder -- deliberately NOT implemented).
       # A g++ flag or per-function attribute from the FFT-miscompile
@@ -445,14 +547,17 @@ jobs:
         run: dotnet build Blade.fsproj -c Release
 
       - name: Native toolchain
+        id: toolchain
         uses: ./.github/actions/setup-blade-toolchain
 
-      - uses: actions/cache@v5
+      - name: Restore the executable cache
+        uses: actions/cache/restore@v5
         with:
           path: ${{ github.workspace }}\.blade-exe-cache
-          key: blade-exe-${{ matrix.lane }}-${{ github.sha }}
+          key: blade-exe-${{ matrix.lane }}-${{ steps.toolchain.outputs.cpu-identity }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            blade-exe-${{ matrix.lane }}-
+            blade-exe-${{ matrix.lane }}-${{ steps.toolchain.outputs.cpu-identity }}-${{ github.sha }}-
+            blade-exe-${{ matrix.lane }}-${{ steps.toolchain.outputs.cpu-identity }}-
 
       # Assert the environment BEFORE running anything, because a missing
       # dependency makes this harness SKIP rather than fail, and skips do not
@@ -479,7 +584,13 @@ jobs:
         continue-on-error: true
         run: .\.github\scripts\Diagnose-Netcdf.ps1
 
+      - name: Note when the lane starts
+        id: lane-start
+        shell: pwsh
+        run: '"utc=$([DateTime]::UtcNow.ToString("o"))" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8'
+
       - name: ${{ matrix.title }}
+        id: lane
         shell: pwsh
         env:
           VERBS: ${{ matrix.verbs }}
@@ -493,6 +604,26 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $failed += $verb.Trim() }
           }
           if ($failed.Count -gt 0) { throw "red: $($failed -join '; ')" }
+
+      # SAVED WHATEVER THE VERDICT, and that is the point of splitting restore
+      # from save: the one-step actions/cache saves only when the job succeeds,
+      # so a lane that went red stopped refreshing its cache and recompiled the
+      # whole corpus every night until it was green again (the cpp lane ran on
+      # an October cache into December). A key never repeats, because an entry
+      # is immutable; restore-keys picks the newest one for this CPU. The prune
+      # keeps what this run used, so the entry does not grow commit by commit;
+      # a lane that was cut short skips it, having used only part.
+      - name: Prune the executable cache
+        if: always() && (steps.lane.outcome == 'success' || steps.lane.outcome == 'failure')
+        shell: pwsh
+        run: .\.github\scripts\Optimize-ExeCache.ps1 -Directory $env:BLADE_EXE_CACHE -UsedSince '${{ steps.lane-start.outputs.utc }}'
+
+      - name: Save the executable cache
+        if: always() && steps.lane.outcome != 'skipped'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ github.workspace }}\.blade-exe-cache
+          key: blade-exe-${{ matrix.lane }}-${{ steps.toolchain.outputs.cpu-identity }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - uses: actions/upload-artifact@v6
         if: always()

@@ -1,0 +1,16 @@
+// TEST: Deferred Binding Sole-Read By A Fold In A Kernel Does Not Print
+// A deferred MODULE binding whose only reader is a reduce inside a kernel. It
+// used to be forced by that reader and so printed (and an llvm-lane sole-read
+// consumption once deleted its output line). Under the owner's rule (c) and
+// L18 a kernel reads a deferred module map privately where it executes the
+// read, and a map does not print because a kernel read it: c no longer
+// prints in any lane, and the value of out is unchanged. 129 covers the
+// same shape with THREE readers.
+type X = Idx<4>
+let A: Array<Float64 like X> = [1.0, 2.0, 3.0, 4.0]
+let c = method_for(A) <@> lambda(x) -> x * 2.0
+type W = Idx<2>
+let ws: Array<Float64 like W> = [1.0, 10.0]
+let out = ws <@> lambda(w) -> w * reduce(c, (+)) |> compute
+// EXPECT: A = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: out = [20.0, 200.0]

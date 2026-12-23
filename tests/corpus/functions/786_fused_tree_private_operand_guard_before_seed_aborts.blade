@@ -1,9 +1,9 @@
 // TEST: A Fused Tree Checks Its Private Operand Extents Before The Seed (aborts)
 // Gap G249 (round 4 wave 9 lane d): a and b are dense arrays whose extents (5 and 3) are known only at run
 // time, so the checker cannot refuse their co-iteration; the walk is bounded by the first operand.
-// da is a private operand of the tree (evaluated before the seed); the mismatch precedes the seed
-// 7 % z in every lane (Codex design review).
-// ABORT: BL8011
+// da is a private operand of the tree; the extent mismatch (BL8011) and the seed 7 % z (BL8013) both
+// fail in one statement, so which is reported is unspecified (decision 6, R2): either code is pinned.
+// ABORT: BL8011 || BL8013
 type I = Idx<6>
 let x: Array<Int64 like I> = [1, 2, 3, 4, 5, 6]
 let ca = compound(x, mask(x, lambda(v) -> v > 1))

@@ -1,0 +1,17 @@
+// TEST: lift_order_tuple_deferred_member
+// Survey entry S1-W2 (decision-6 round, lane i), RULING R1 (e): operands are evaluated left to right and a
+// serial write is ordered against every read of its storage. The lift binds an operand with no expression
+// rendering to a `let` AHEAD of the expression; an earlier operand that may write is now bound before it.
+// A tuple with a writing member, an explicit compute of a bound deferred map (over another array)
+// and an inline computed map. Before: t = (1, [6], [0]) in every lane.
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+let a: Array<Int64 like One> = [5]
+let g = method_for(a) <@> lambda(v) -> v + 1
+let t = (bump(cnt), g |> compute, method_for(cnt) <@> lambda(v) -> v * 2 |> compute)
+// EXPECT: cnt = [1]
+// EXPECT: t = (1, [6], [2])

@@ -1,0 +1,14 @@
+// TEST: full expressions in match guards
+let xs = [2, 4, 6]
+let answer = match 9 with
+| n if reduce(xs, (+)) > 10 -> n
+| _ -> 0
+let ranged = match 7 with
+| n if reduce(0..4, (+)) == 6 -> n
+| _ -> 0
+let called = match 5 with
+| n if (lambda(v) -> v > 0)(n) -> n
+| _ -> 0
+// EXPECT: answer = 9
+// EXPECT: ranged = 7
+// EXPECT: called = 5

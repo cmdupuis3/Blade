@@ -1,0 +1,15 @@
+// TEST: Tuple Argument: A Failing Component The Callee Never Reads Fails The Call (aborts)
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer F2 (lane v, the LLVM lane's tuple-parameter call); RULING R1 (a), R3.
+// An argument is evaluated once, at the call, whatever the callee does with it: h reads
+// k only in an arm the call does not take, and the component 1 / z still fails the
+// call's statement. The LLVM lane splits a spelled tuple argument into scalar
+// arguments evaluated at the call; its first form moved the component into the read
+// and completed with r = 0 (a lost failure).
+// Lanes today: all three abort.
+// ----------------------------------------------------------------------------
+let z: Int64 = 0
+function h(k: (Int64, Int64), q: Int64) -> Int64 = if q > 0 then k[0] else q
+let r = h((1 / z, 2), 0)
+let after = 1
+// ABORT: integer division by zero

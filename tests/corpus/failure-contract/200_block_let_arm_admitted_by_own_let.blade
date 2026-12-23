@@ -1,0 +1,22 @@
+// TEST: Block Let Arm Admitted By Own Let
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l, the block veto lifted (S2's "G77 / G60 block"
+// entry; RULING R1 (a), R1 (d), R2). Each let of a top-level block is a
+// region of its own: an `if` arm in the second let reads g, and the SAME let
+// reads g unconditionally, so U of that let admits it. Both compiled lanes
+// force g at that let's start (the let that first reads it); g prints in
+// every lane.
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 2]
+let c: Int64 = 0
+let g = method_for(x) <@> lambda(v) -> 10 / v
+let r = {
+    let m = x((x(0) : Row))
+    let a = (if c > 0 then g(0) else 0) + g(1)
+    a + m
+}
+// EXPECT: x = [1, 2]
+// EXPECT: c = 0
+// EXPECT: g = [10, 5]
+// EXPECT: r = 7

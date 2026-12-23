@@ -1,0 +1,14 @@
+// TEST: private-memo 155 (LLVM emission): an eager plan over a pool of run-time shape is served lazily
+// Decision-6 round, lead ruling L30 (lane v, the LLVM lane's eager fill): gc is a total map over a compound
+// (run-time cardinality); its pool carries a kept count and a positions table a function body cannot rebuild
+// from a bare pointer, so the LLVM lane serves the eager plan lazily (filled at the first executed use, the
+// run-time operands carried beside the slot) and its census line says so. Values equal with
+// BLADE_PRIVATE_MEMO=0.
+type N = Idx<20>
+let x = method_for(range<N>) <@> lambda(i) -> Int64(i) % 7 |> compute
+let keep = mask(x, lambda(v) -> v > 0)
+let cx = compound(x, keep)
+let gc = method_for(cx) <@> lambda(v) -> v * 3 + 1
+function h(q: Int64) -> Int64 = q + gc((q : N)) + gc((q + 1 : N))
+let a = h(1) + h(2)
+// EXPECT: a = 31

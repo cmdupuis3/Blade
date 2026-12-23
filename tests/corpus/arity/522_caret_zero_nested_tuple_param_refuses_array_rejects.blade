@@ -1,0 +1,9 @@
+// TEST: a nested function's T^0 tuple component refuses an array (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: where the parameter's type writes `T^0` inside it
+// Design-finding note 5: the parameter side of a nested declaration, at a
+// structural position.
+let r = {
+    function first(p: Tuple<T^0, Int32>) = p[0]
+    first(([1, 2], 0))
+}

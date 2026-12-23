@@ -1,0 +1,9 @@
+// TEST: Fold Kernel False Comm (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: with the two exchanged
+// A `comm` claim on a FOLD kernel gets a verdict like every other claim
+// (ledger G444): a - b is not b - a. Before, the claim was never checked, and
+// it licensed the reassociated fold: this program printed -34.0 where the
+// ascending serial fold is -113.0.
+let A = Float64(0..20) * 0.5 + 1.0
+let t = reduce(A, lambda(a, b) where comm(a, b) -> a - b)

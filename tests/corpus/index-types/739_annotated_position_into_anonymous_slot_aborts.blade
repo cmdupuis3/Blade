@@ -1,0 +1,8 @@
+// TEST: A position of an annotated index value into an anonymous slot is checked (aborts)
+// The anonymous slot's proven list takes a proven value of a named index
+// type whose extent fits, never a position (formalism 3.10): `v(i + 1)` with
+// `i: Nat<I>` written is guarded against v's extent, and v(5) aborts.
+// ABORT: BL8006
+type I = Idx<5>
+let v = [1.0, 2.0, 4.0, 7.0, 11.0]
+let d = method_for(range<I>) <@> lambda(i: Nat<I>) -> v(i + 1) |> compute

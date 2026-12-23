@@ -1,0 +1,15 @@
+// TEST: a function returning a module deferred map whole fails where the map fails (aborts)
+// Lead wave 2 for lane w (lane f probe x1): C++ BL9002 (forcing was not declared); the taken call forces the map, whose
+// kernel divides by zero. RULING.md R1 (b). Single fault: the statement's only failing operation.
+type I = Idx<1>
+let mut backing: Array<Int64 like I> = [0]
+let forcing = method_for(backing) <@> lambda(e) -> 1 / e
+function h(w: Array<Int64 like I>) -> Int64 = 7
+function hb() -> Array<Int64 like I> = forcing
+function f(x: Float64) -> Int64 = {
+    let a = if x > 0.0 then h(hb()) else 1
+    a
+}
+let r = f(-2.0)
+let r2 = f(2.0)
+// ABORT: BL8013

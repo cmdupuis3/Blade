@@ -1,0 +1,12 @@
+// TEST: a generic fold of abs(row) beside a Float64 operand runs at a Float64 instance
+// abs over a T^1 row is the row's real counterpart (formalism 2.4); its fold's kernel and the division by a Float64
+// are typed at the instance. (On the D4 branch before this fix the kernel kept an open variable, BL6001.)
+let eps: Float64 = 0.5
+function relerr(a: T^1, b: T^1) = reduce(abs(a - b), lambda(u, v) -> if u > v then u else v) / reduce(abs(b), lambda(u, v) -> if u > v then u else v) / eps
+function total(b: T^1) = reduce(abs(b), (+)) / Float64(2.0)
+let x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let y: Array<Float64 like Idx<3>> = [1.0, 2.5, 3.0]
+let e = relerr(x, y)
+let t = total(y)
+// EXPECT: e = 0.333333333333333
+// EXPECT: t = 3.25

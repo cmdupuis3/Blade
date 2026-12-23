@@ -1,0 +1,24 @@
+// TEST: An Array Binop Over An If Choosing Between Array Pack Elements
+// ============================================================================
+// K10, ledger G351 (the marked walker IRMono.abOperandType): a generic body's
+// array operator over pack elements is rewritten into a map once the instance
+// makes the elements arrays (lowerArrayBinOpsModule). An operand that is an
+// `if` (or a match) choosing between two array elements had no operand type
+// there, so the operator stayed a raw `Array + Array` and both compiled lanes
+// handed it to g++ (BL9002, "no match for 'operator+'"); the interpreter ran
+// it. The arms' common array type is the operand's type now.
+// r1 = x + y = [5, 7, 9]; r2 = reduce(y + y) = 30.
+// ============================================================================
+function s2(c: Bool, args: Poly<T^1>) = (if c then args[0] else args[1]) + args[1]
+function s3(c: Bool, args: Poly<T^1>) -> Float64 = {
+    let z = (if c then args[0] else args[1]) + args[1]
+    reduce(z, (+))
+}
+let x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let y: Array<Float64 like Idx<3>> = [4.0, 5.0, 6.0]
+let r1 = s2(true, x, y)
+let r2 = s3(false, x, y)
+// EXPECT: x = [1.0, 2.0, 3.0]
+// EXPECT: y = [4.0, 5.0, 6.0]
+// EXPECT: r1 = [5.0, 7.0, 9.0]
+// EXPECT: r2 = 30.0

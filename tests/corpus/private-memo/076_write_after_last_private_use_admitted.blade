@@ -1,0 +1,21 @@
+// TEST: A Write After The Last Private Use Of A Memo-Served Map
+// ----------------------------------------------------------------------------
+// Private memo v1 and the narrowed borrow judgment (decision-6 wave 3, lane f;
+// L19 (b)). Two traversals read g privately (the memo's slot may serve both);
+// the write to x follows the last of them and no use of g follows it, so the
+// write is admitted and the slot is never read after it: the judgment that
+// admits the write is the proof that no private use comes later. The memo
+// changes no value: the same with BLADE_PRIVATE_MEMO=0.
+// Lanes today (claude/d6-f-off): C++, LLVM and the interpreter agree.
+// ----------------------------------------------------------------------------
+type I = Idx<4>
+let mut x: Array<Int64 like I> = [1, 2, 3, 4]
+let g = method_for(x) <@> lambda(v) -> v * 10
+let ys = method_for(x) <@> lambda(q) -> q + g(0) |> compute
+let zs = method_for(x) <@> lambda(q) -> q * g(1) |> compute
+x(0) = 7
+let t = x(0)
+// EXPECT: x = [7, 2, 3, 4]
+// EXPECT: ys = [11, 12, 13, 14]
+// EXPECT: zs = [20, 40, 60, 80]
+// EXPECT: t = 7

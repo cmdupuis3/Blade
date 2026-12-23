@@ -1,0 +1,14 @@
+// TEST: Row Claim Refuted By A Row Counterexample (rejects)
+// ERROR: BL4013 @ 12:23
+// ERROR-CONTAINS: at a = [2], b = [1] the body is 4, but with the two exchanged (a = [1], b = [2]) it is 2
+// Deep review 2 row L12. A comm claim over ROWS was trusted: the
+// counterexample evaluator ran no reduction and sampled no row, so this
+// kernel was stored as a triangle (SymIdx<2, R>) and k(1, 0) answered with
+// k(0, 1)'s value. The evaluator now samples a row parameter as a small
+// array (lengths 1, 2, 3; the two swapped rows always one shape) and folds
+// `reduce` in the written order: a * a * b is not symmetric in rows.
+type R = Idx<3>
+type C = Idx<4>
+let Y: Array<Float64 like R, C> = [[0.5, -1.0, 2.0, 0.25], [1.5, 0.75, -0.5, 1.0], [-2.0, 0.5, 1.25, -0.75]]
+let k = method_for(Y, Y) <@> lambda(a, b) where comm(a, b) -> reduce(a * a * b, (+))
+let g = k |> compute

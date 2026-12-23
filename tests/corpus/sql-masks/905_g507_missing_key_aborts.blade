@@ -1,0 +1,7 @@
+// TEST: G507 a filtered write to a missing key (aborts)
+// ABORT: BL8006
+type I = Idx<3>
+let x: Array<Float64 like I> = [2.0, 4.0, 6.0]
+let keep = mask(x, lambda(v) -> v > 2.0)
+let mut m = compound(x, keep)
+m((0 : I)) = 99.0

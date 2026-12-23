@@ -101,8 +101,11 @@ let runInstanceGuardEmissionTests () : BlockResult =
           "let w = 10..13\nlet k: Int64 = 5\nlet r = w(k)\n"
           "anonymous slot: a halo window read at a literal offset in reach is proven", false,
           "let a: Array<Float64 like Idx<10>> = Float64(0..10) * 1.0 |> compute\nlet d = method_for(halo<Idx<10>, [-1, 0, 1]>) <@> lambda(w) -> a(w(1)) - a(w(-1)) |> compute\n"
-          "anonymous slot: a halo window wider than the slot is checked (two halos sharing one tag)", true,
-          anonHeader + "let r = method_for(halo<Idx<3>, [0]>, halo<Idx<5>, [0]>) <@> lambda(w, z) -> v(z(0)) |> compute\n"
+          // The direct read `v(z(0))` is refused at lowering since G351 (BL3016, corpus loops/949): the
+          // halo-extent agreement judges a same-offset window by its parameter. Read through a local
+          // the window position is data, so the guard is what answers.
+          "anonymous slot: a halo window wider than the slot, read through a local, is checked (two halos sharing one tag)", true,
+          anonHeader + "let r = method_for(halo<Idx<3>, [0]>, halo<Idx<5>, [0]>) <@> lambda(w, z) -> { let k = z(0); v(k) } |> compute\n"
           "anonymous slot: a reynolds kernel over 0..3 and 0..5 is checked (operands permute)", true,
           anonHeader + "let r = method_for(0..3, 0..5) <@> reynolds(lambda(i, j) where comm(i, j) -> v(i)) |> compute\n"
           "anonymous slot: a named Nat<L> wider than the slot is checked", true,

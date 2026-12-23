@@ -1,0 +1,11 @@
+// TEST: Structural Identity Antisymmetric Double Transpose
+// An antisymmetric array's transpose is its negation (the index type's
+// certificate), so two of them cancel: the operand is A, and the pair space
+// packs exactly as `method_for(A, A)` does. One transpose is `-A`: distinct.
+type AI = AntisymIdx<2, 3>
+let A: Array<Float64 like AI> = [[1.0, 2.0], [3.0], []]
+let k = lambda(a, b) where comm(a, b) -> a * b
+let O = method_for(A, transpose(transpose(A, [0, 1]), [0, 1])) <@> k |> compute
+let O0 = method_for(A, A) <@> k |> compute
+// EXPECT: O = [1.0, 2.0, 3.0, 4.0, 6.0, 9.0]
+// EXPECT: O0 = [1.0, 2.0, 3.0, 4.0, 6.0, 9.0]

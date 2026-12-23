@@ -1,11 +1,11 @@
 // TEST: A Later Pipeline Stage Capture After A Stage That May Fail
 // ============================================================================
-// Gap G242, round 4 wave 10 (lane C, C4): a pipeline's stages run as successive
-// traversals, so a LATER stage's deferred capture is forced at that stage's
-// start -- after an earlier stage that may fail. The C++ two-sweep emitter now
-// forces it between the sweeps (a per-stage capture prelude); it was a coded
-// refusal (BL7004). The first stage is a block-bodied named function, so the
-// pipeline is not fused.
+// The first stage `first` may fail (an integer division; it does not here); the
+// second stage's kernel reads the deferred `delayed` privately where a cell
+// executes the read (formalism 10.2): ys = [8, 6] in every lane. The later
+// top-level read `after` is a forcing use of `delayed` under its own name. The
+// first stage is a block-bodied named function, so the pipeline is not fused.
+// (The C++ lane once refused the shape, BL7004.)
 // ============================================================================
 type A = Array<Int64 like Idx<2>>
 let mut backing: A = [2, 4]

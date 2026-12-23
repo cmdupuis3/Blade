@@ -1,0 +1,14 @@
+// TEST: An observing generic with a comm clause is checked at the arrays of R
+// ============================================================================
+// R3 with design-finding note 8 (owner, 2026-12-19): the call is the call of
+// the callee checked at the arguments' type, an array of R, and no copy is
+// made, so the `comm` clause reads the arguments' own identity. The prodsum
+// reads the written values: 100*100 + 200*200 + 300*300. (The call used to
+// hand over converted copies, so the clause was refused, BL4003; before that,
+// the base computed this prodsum on the hidden ordinals.)
+// ============================================================================
+type R = EnumIdx<[300, 100, 200]>
+let codes: Array<R like Idx<3>> = [100, 200, 300]
+function cov(a: T^1, b: T^1) where comm(a, b) = prodsum(a, b)
+let v = cov(codes, codes)
+// EXPECT: v = 140000

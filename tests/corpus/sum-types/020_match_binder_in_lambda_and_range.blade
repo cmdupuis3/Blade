@@ -1,0 +1,23 @@
+// TEST: a match arm's bound name read by a lambda and a range bound
+// G433. The C++ lane dropped the declaration of a name an arm "did not read",
+// judged on the arm's own references: a lambda's capture and the extent of a
+// range are not among them, so these programs ended in BL9002.
+let xs: Array<Int64 like Idx<4>> = [1, 2, 3, 4]
+function weighted(k: Int64) -> Int64 = match k with | n -> reduce(xs, lambda(a, b) -> a + b * n)
+function below(k: Int64) -> Int64 = match k with
+    | 0 -> 0
+    | n if n > 5 -> reduce(xs, lambda(a, b) -> a + b * n)
+    | n -> reduce(0..n, (+))
+function unread(k: Int64) -> Int64 = match k with | n -> 1
+let a = weighted(9)
+let b = below(0)
+let c = below(4)
+let d = below(9)
+let e = unread(3)
+let f = match 9 with | n -> reduce(0..n, (+))
+// EXPECT: a = 82
+// EXPECT: b = 0
+// EXPECT: c = 6
+// EXPECT: d = 82
+// EXPECT: e = 1
+// EXPECT: f = 36

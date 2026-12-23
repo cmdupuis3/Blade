@@ -1,0 +1,14 @@
+// TEST: Write In A Block Reported At The Write (rejects)
+// G305: the refused element write sits on a line of its own inside a block, and
+// the refusal is reported there, not at the `let` that holds the block.
+let mut a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let g = method_for(a) <@> lambda(x) -> x * 2.0
+let q = {
+    let u = 1.0
+    a(0) = 9.0
+    u
+}
+let s = reduce(g, (+))
+// ERROR: BL4005 @ 7:5
+// ERROR-CONTAINS: a write to `a` while `g`
+// REJECT-AT: lower

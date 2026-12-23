@@ -1,0 +1,16 @@
+// TEST: A Kernel Passing The Map Whole Reads The Slot
+// ----------------------------------------------------------------------------
+// Private memo v1, the interpreter's witness (decision-6 wave 3, group (ii),
+// lane n; LEAD.md L13, L16, L18, L19; m_scratch EMISSION.md section 6). The
+// memo changes no value, no print set and no failing statement: these values
+// are the same with BLADE_PRIVATE_MEMO=0.
+// a map kernel passes `g` whole to a function at every cell: each cell is a private use served from the slot (a whole hand-out, copied in the interpreter); `g` does not print.
+// Lanes today (claude/d6-w3 45bae0f7 + claude/d6-n): the interpreter and C++ agree; LLVM still prints g (group (iv)).
+// ----------------------------------------------------------------------------
+type I = Idx<6>
+let r1: Array<Int64 like I> = [1, 2, 3, 4, 5, 6]
+let g = method_for(r1) <@> lambda(v) -> v * v
+function first(w: Array<Int64 like I>) -> Int64 = w(0) + w(5)
+let ys = method_for(r1) <@> lambda(x) -> x + first(g) |> compute
+// EXPECT: r1 = [1, 2, 3, 4, 5, 6]
+// EXPECT: ys = [38, 39, 40, 41, 42, 43]

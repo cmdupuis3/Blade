@@ -1,0 +1,13 @@
+// TEST: An Explicit Compute Of A Map That May Fail Below The Root Call Is Evaluated Before The Statement
+// Review row T18 (borrow round, lane x), lifted by decision 6 (C:\bt_d6\survey\S4.md, "Refusals that are (i)
+// only"; RULING R2): `q |> compute` below the root call of a function body's statement is evaluated into a
+// temporary before the statement. q may fail; on the statement's spine that moves its failure only within
+// the statement, so it is admitted for any map (a copy in a branch of the statement stays refused when the
+// map may fail: failure-contract/091). It was refused, BL7004; before that an undeclared `q` (BL9002).
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [1]
+let q = method_for(a) <@> lambda(v) -> 10 / v
+function h1(p: Array<Int64 like Row>) -> Int64 = p(0)
+function run() -> Int64 = h1(q |> compute) + 1
+let r = run()
+// EXPECT: r = 11

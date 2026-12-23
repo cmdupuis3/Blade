@@ -1,0 +1,22 @@
+// TEST: A named lambda its module uses as a value means the same to an importer (import Lib)
+// MODULE: Lib
+// Gap G302: a named lambda its own module uses as a value (a fold kernel, a map
+// kernel, a sort key, a mask predicate, a tuple member) was given one type
+// there, and an importer calling it at that same type was refused (BL3001) or
+// read another value. One program has one meaning however it is split.
+module Lib
+let ys: Array<Int64 like Idx<3>> = [1, 2, 3]
+let fs: Array<Float64 like Idx<3>> = [1.5, 2.5, 3.5]
+let k: Int64 = 10
+let op = lambda(x, y) -> x + y
+let sq = lambda(v) -> v * v
+let key = lambda(v) -> 0 - v
+let same = lambda(v) -> v == v
+let held = lambda(v) -> v + v
+let scaled = lambda(x, y) -> x + y * k
+let folded = reduce(ys, op)
+let mapped = method_for(ys) <@> sq |> compute
+let sorted = sort(ys, key)
+let kept = reduce(Int64(mask(ys, same)), (+))
+let pair = (held, 1)
+let weighted = reduce(ys, scaled)

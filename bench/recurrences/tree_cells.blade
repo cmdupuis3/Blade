@@ -1,0 +1,49 @@
+// The same tree as tree_rows.blade with the cell rule written cell by cell:
+// a recurrence over the levels whose step is a recurrence over the nodes. This
+// is the order a two-axis recurrence falls back to, one cell after another.
+
+let static steps = 3000
+let static nodes = steps + 1
+
+type Level = Idx<nodes>
+type Node = Idx<nodes>                      // r = 0 is the highest price
+
+let spot: Float64 = 100.0
+let strike: Float64 = 100.0
+let rate: Float64 = 0.05
+let sigma: Float64 = 0.2
+let dt: Float64 = 1.0 / Float64(steps)
+let lu: Float64 = sigma * sqrt(dt)          // log of the up factor
+let up: Float64 = exp(lu)
+let pu: Float64 = (exp(rate * dt) - 1.0 / up) / (up - 1.0 / up)
+let pd: Float64 = 1.0 - pu
+let disc: Float64 = exp(0.0 - rate * dt)
+
+let base: Array<Float64 like Node> = spot * exp(lu * (Float64(steps) - 2.0 * Float64(0..nodes)))
+let payoff: Array<Float64 like Node> = method_for(base) <@> lambda(s) -> {
+    let ex = strike - s
+    if ex > 0.0 then ex else 0.0
+} |> compute
+
+function price() -> Float64 = {
+    let rec tree: Array<Float64 like Level, Node> =
+        match tree with
+        | zero -> zero
+        | zero :: s -> zero :: payoff
+        | prefix :: t -> prefix :: {
+            let grow = exp(lu * Float64(t))
+            let rec row: Array<Float64 like Node> =
+                match row with
+                | zero -> zero
+                | done :: r -> done :: {
+                    let above = if r > 0 then prefix(t - 1, r - 1) else 0.0
+                    let cont = disc * (pu * above + pd * prefix(t - 1, r))
+                    let ex = strike - base(r) * grow
+                    if ex > cont then ex else cont
+                }
+            row
+        }
+    tree((steps : Level), (steps : Node))
+}
+
+let v = price()

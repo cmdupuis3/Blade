@@ -48,7 +48,7 @@ module Combinatorics =
                 |> List.map (fun p ->
                     p |> List.map (fun b -> b |> List.sort |> List.toArray) |> List.toArray)
                 |> List.toArray
-            partitionCache.[n] <- arr
+            partitionCache[n] <- arr
             arr
 
     let bell (n: int) : int = (setPartitions n).Length

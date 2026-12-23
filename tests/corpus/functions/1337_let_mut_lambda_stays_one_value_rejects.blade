@@ -1,0 +1,8 @@
+// TEST: a let mut lambda stays one value (rejects)
+// ERROR: BL3020
+// Design-finding note 3 (formalism 4.3): the value restriction -- a `let mut`
+// binding is a variable, one value of one type, as any variable of function
+// type is; its first call decides its open parameter.
+let mut f = lambda(v) -> v
+let a = f(1.5)
+let b = f(2)

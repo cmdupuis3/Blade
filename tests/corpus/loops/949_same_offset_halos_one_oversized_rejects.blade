@@ -1,0 +1,17 @@
+// TEST: Two Same-Offset Halos Of Different Extents, One Oversized (rejects)
+// ============================================================================
+// K10 finding F9 (ledger G351): the halo-extent agreement (BL3016) judged a
+// window read by its TAG, and a tag names the inner index and the offsets,
+// not the extent: two anonymous halos with the same offsets and different
+// extents shared one tag, the check dropped it (fail-open), and neither read
+// was compared with the array it windows over. A read whose tag is so
+// ambiguous is now judged by its window PARAMETER, against that parameter's
+// own slot (the kernel takes one window per slot).
+// The second halo declares 9 over B, which has 7: before, the program ran
+// and aborted at run time (BL8006) reading past B.
+// ============================================================================
+// ERROR: BL3016
+// ERROR-CONTAINS: declares an inner extent of 9, but 'B'
+let A: Array<Float64 like Idx<5>> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let B: Array<Float64 like Idx<7>> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+let r = method_for(halo<Idx<5>, [-1, 0, 1]>, halo<Idx<9>, [-1, 0, 1]>) <@> lambda(w, v) -> A(w(1)) + B(v(1)) |> compute

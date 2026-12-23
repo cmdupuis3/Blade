@@ -1,8 +1,10 @@
 // TEST: Inlined Call Bare Deferred Before Failing Arg (aborts)
 // ----------------------------------------------------------------------------
-// Gap G57, the capturing (inlined) call path, reverse order: the bare
-// deferred argument comes FIRST, so its division by zero (BL8013) fires at
-// its own position, before the later checked cast (BL8006).
+// Gap G57, the capturing (inlined) call path, reverse spelling (080): the
+// bare deferred argument comes FIRST and divides by zero (BL8013), the later
+// argument fails a checked cast (BL8006). Both fail in one statement, so
+// which failure is reported is unspecified (decision 6, 2026-12-08, R2): the
+// test pins that the statement fails with one of the two, in every lane.
 // ----------------------------------------------------------------------------
 type Row = Idx<1>
 let a: Array<Int64 like Row> = [1]
@@ -12,6 +14,4 @@ let bad = method_for(z) <@> lambda(v) -> 1 / v
 let good = method_for(a) <@> lambda(v) -> v + 1
 let h = lambda(p: Array<Int64 like Row>, k: Int64, q: Array<Int64 like Row>) -> k + p(0) + q(0) + base(0)
 let r = h(bad, a((a(0) : Row)), good |> compute)
-// ABORT: BL8013
-// ABORT: integer division by zero
-// ABORT: .blade:10
+// ABORT: BL8013 || BL8006

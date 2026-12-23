@@ -1,0 +1,14 @@
+// TEST: a block lambda also used as a value (an alias) is generic, as a nested function is
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3). This was BL3001 at
+// `idl(2.0)` under D5 (a lambda used as a VALUE kept one type); the alias of
+// a nested function names the same generic declaration, so each call is its
+// own instance.
+function f() -> Float32 = {
+    let idl = lambda(x) -> x
+    let g = idl
+    let a = idl(1)
+    g(2.0) + Float32(a) + idl(2.0)
+}
+let r = f()
+// EXPECT: r = 5.0

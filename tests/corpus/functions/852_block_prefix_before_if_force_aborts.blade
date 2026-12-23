@@ -1,0 +1,23 @@
+// TEST: Block Prefix Before If Force (aborts)
+// ----------------------------------------------------------------------------
+// Gap G77, the third Codex look, finding 3, as decision 6 reads it (the
+// decision-6 round, lane l; formerly the refusal
+// functions/852_block_prefix_before_if_force_rejects). A BLOCK whose final
+// `if` reads g in its condition and arm, after a block let whose index cast
+// fails (BL8006); g fails too (BL8013). The lets of a block are statements
+// (RULING R1 (d)): the cast's let fails first, in every lane. Before, the
+// compiled lanes forced the whole block's reads ahead of its lets (g's
+// BL8013 first), so the arm read was refused BL6002; both lanes now force a
+// read at the let that first reads it (here the tail), and the tail is a
+// region of its own whose condition forces g: admitted. BL8006 at the cast.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [2]
+let g = method_for(z) <@> lambda(v) -> 1 / (v - 2)
+let r = {
+    let a = z((z(0) : Row))
+    if g(0) > 0 then g(0) else 0
+}
+// ABORT: BL8006
+// ABORT: index cast out of range
+// ABORT: .blade:17

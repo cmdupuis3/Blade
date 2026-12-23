@@ -1,0 +1,22 @@
+// TEST: Top Level Lambda Capture Is Not Forced
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, step (i)-2 (rule (c), lead rulings L12, L14, L15):
+// Review f02 (lane f wave 2), rule (c): an uncalled top-level lambda captures
+// a failing map; forming it forces nothing in any lane (r = 2).
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<1>>
+let mut backing: A = [-1.0]
+let forcing = method_for(backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+let v: A = [1.0]
+let zz: Array<Int64 like Idx<1>> = [0]
+let k = lambda(i: Int64) -> forcing(0) + i
+function f(x: Float64) -> Int64 = {
+    let a = Int64(floor(reduce(v, (+)))) + (if x > 0.0 then forcing(0) else 1)
+    a
+}
+let r = f(-2.0)
+
+// EXPECT: backing = [-1.0]
+// EXPECT: v = [1.0]
+// EXPECT: zz = [0]
+// EXPECT: r = 2

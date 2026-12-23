@@ -1,0 +1,13 @@
+// TEST: private-memo 131 eager slot read under an omp team
+// Decision-6 round, lead ruling L30 (lane c), THE EAGER FILL in the C++ lane: a total map read in an `omp` kernel (was
+// before-team) is filled once at its binding in main's top-level code; the team's uses read the slot with no
+// flag test and no lock (no flag is declared). Same values with BLADE_PRIVATE_MEMO=0, BLADE_OMP_THREADS=1, in the
+// LLVM lane and the interpreter.
+type I = Idx<7>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0, 3.0, 2.0]
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+function h(q: Float64) -> Float64 = q + g2(5)
+function par(xs: Array<Float64 like I>) -> Array<Float64 like I> = method_for(xs) <@> lambda(x) where omp(x: 1) -> h(x) + g2(1) |> compute
+let ys = par(r1)
+// EXPECT: r1 = [1.0, 0.0, 2.0, 0.0, 1.0, 3.0, 2.0]
+// EXPECT: ys = [12.0, 11.0, 13.0, 11.0, 12.0, 14.0, 13.0]

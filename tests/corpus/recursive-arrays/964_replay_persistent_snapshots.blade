@@ -1,0 +1,15 @@
+// TEST: Persistent replay ring snapshots before and after repeated slot reuse
+type S = Idx<9>
+type I = Idx<5>
+function step(row: Array<Float64 like I>) -> Array<Float64 like I> =
+    method_for(row) <@> lambda(v) where omp(v: 1) -> v + 1.0 |> compute
+let rec w: Array<Float64 like S, I> =
+    match w with
+    | zero -> zero
+    | zero :: s -> zero :: Float64([0.0, 1.0, 2.0, 3.0, 4.0])
+    | prefix :: n -> prefix :: step(prefix(n - 1))
+let early = w(2)
+let last = w(8)
+// EXPECT: early = [2.0, 3.0, 4.0, 5.0, 6.0]
+// EXPECT: last = [8.0, 9.0, 10.0, 11.0, 12.0]
+// EXPECT: w = [[0.0, 1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0, 5.0], [2.0, 3.0, 4.0, 5.0, 6.0], [3.0, 4.0, 5.0, 6.0, 7.0], [4.0, 5.0, 6.0, 7.0, 8.0], [5.0, 6.0, 7.0, 8.0, 9.0], [6.0, 7.0, 8.0, 9.0, 10.0], [7.0, 8.0, 9.0, 10.0, 11.0], [8.0, 9.0, 10.0, 11.0, 12.0]]

@@ -1,0 +1,9 @@
+// TEST: A match binder of a kernel parameter's position is checked (aborts)
+// The kernel form of index-types/748 (G475), unannotated parameter: the last
+// cell reads u(5).
+// ABORT: BL8006
+type I = Idx<5>
+let u: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let a = method_for(range<I>) <@> lambda(i) -> match i + 1 with
+    | k -> u(k)
+|> compute

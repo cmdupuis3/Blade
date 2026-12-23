@@ -1,0 +1,63 @@
+// Gauss-Seidel sweeps, the same cells as gs_cells.blade on planes chosen by
+// hand. Cell (s, i, j) reads (s, i-1, j), (s, i, j-1), (s-1, i+1, j) and
+// (s-1, i, j+1); with c = 2 s + i + j every one of them lies on plane c - 1.
+// Front c is therefore one elementwise map over (s, i), with j = c - 2 s - i,
+// built from front c - 1 alone, and all the sweeps advance together.
+//
+// A row has one fixed shape, so every front holds every position, also where
+// i or j falls outside the grid; those cells are written as zero, which is also
+// what a read outside the grid must see. Along a front the positions are named
+// (s, k) with k = i + s, so that each of the four reads is at the same or the
+// previous s and k and its guard is a comparison with zero.
+//
+// The answer is the sum of the last sweep, whose cells are spread over the
+// fronts. One more row of positions, s = sweeps, adds them up as they pass:
+// each of its cells is itself one front ago plus the last sweep's cell beside
+// it. Only the final front is read, so the fronts are stored as a ring.
+
+let static sweeps = 20
+let static n = 300
+let static fronts = 2 * sweeps + 2 * n - 2      // planes 0 .. 2 (sweeps-1) + 2 (n-1), and one more for the sum
+let static slant = n + sweeps - 1
+
+let static levels = sweeps + 1
+
+type Sweep = Idx<levels>                    // the sweeps, then the running sum
+type K = Idx<slant>
+type Front = Idx<fronts>
+
+let scale: Float64 = 1.0 / (Float64(n) * Float64(n))
+let half: Float64 = (Float64(n) - 1.0) / 2.0
+let summing: Int64 = Int64(sweeps)
+/// s + k, and i = k - s, in the shape of a front
+let along: Array<Float64 like Sweep, K> = method_for(range<Sweep, K>) <@> lambda(s, k) -> Float64(Int64(s) + Int64(k)) |> compute
+let row_of: Array<Float64 like Sweep, K> = method_for(range<Sweep, K>) <@> lambda(s, k) -> Float64(Int64(k) - Int64(s)) |> compute
+
+/// Front c from front c - 1. Position (s, k) of front c is cell (s, k - s, c - s - k).
+function advance(prev: Array<Float64 like Sweep, K>, c: Float64) -> Array<Float64 like Sweep, K> = {
+    method_for(zip(range<Sweep, K>, along, row_of)) <@> lambda(s, k, sk, i) -> {
+        let j = c - sk
+        let up = if k > 0 then prev(s, k - 1) else 0.0
+        let left = prev(s, k)
+        let below = if s > 0 then prev(s - 1, k) else 0.0
+        let right = if s > 0 then (if k > 0 then prev(s - 1, k - 1) else 0.0) else 0.0
+        let g = scale * ((i + 1.0) * (j + 1.0))
+        let x = 0.25 * (up + left + below + right + g)
+        let off_i = abs(i - half)
+        let off_j = abs(j - half)
+        let off = if off_i > off_j then off_i else off_j
+        let cell = if off <= half then x else 0.0
+        let sum = left + below
+        if Int64(s) == summing then sum else cell
+    } |> compute
+}
+
+function solve() -> Float64 = {
+    let rec wave: Array<Float64 like Front, Sweep, K> =
+        match wave with
+        | zero -> zero
+        | prefix :: c -> prefix :: advance(prefix(c - 1), Float64(c))
+    reduce(wave((fronts - 1 : Front), (sweeps : Sweep)), (+))
+}
+
+let total = solve()

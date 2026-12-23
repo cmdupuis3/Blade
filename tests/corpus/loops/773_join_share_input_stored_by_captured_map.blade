@@ -1,9 +1,11 @@
-// TEST: A Join Share Whose Input A Captured Map Stores Is One Level Of Sharing
-// Gap G244 (round 4 wave 9 lane d; Codex review of the wave-end fixes): p captures h, whose
-// forcing first stores its input e (both print), so the share f reads a stored map -- one level,
-// in every lane (the interpreter judges the share set after its capture prelude, as C++ does).
-// EXPECT: e = [2, 3, 4]
-// EXPECT: h = [2, 3, 4]
+// TEST: A Join Share Whose Input A Kernel-Read Map Reads Is One Level Of Sharing
+// Gap G244 (round 4 wave 9 lane d; Codex review of the wave-end fixes): p's kernel reads h (only
+// through extents), and h and the share f both read e. While a kernel capture was forced at the
+// traversal's prelude, h's forcing stored e first (both printed) and the share f read a stored map.
+// Under the owner's L18 nothing is forced at the prelude: p's kernel reads h privately where a cell
+// executes the read, neither e nor h prints, and the join share over the deferred e is evaluated
+// privately at the join statement in every lane (L23). The folded values are unchanged.
+// EXPECT: d = [1, 2, 3]
 // EXPECT: s = 21
 // EXPECT: t = 12
 type I = Idx<3>

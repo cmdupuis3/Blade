@@ -1,0 +1,21 @@
+// TEST: Function Body Kernel Capture On The Spine Admitted
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: the boundary twin of 260 (S2's c19 shape); lead
+// ruling L11; RULING R2.
+// The same capturing fold ON the statement's spine is evaluated on every run
+// of the statement: forcing the map when the statement starts reaches a
+// failure an admissible evaluation reaches, so it is admitted (here the map
+// does not fail: r = 4).
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<1>>
+let mut backing: A = [4.0]
+let forcing = method_for(backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+let v: Array<Int64 like Idx<1>> = [1]
+function f(x: Float64) -> Int64 = {
+    let a = reduce(v, lambda(p, q) -> p + q + forcing(0), 0)
+    if x > 0.0 then a else a + 1
+}
+let r = f(-2.0)
+// EXPECT: backing = [4.0]
+// EXPECT: v = [1]
+// EXPECT: r = 4

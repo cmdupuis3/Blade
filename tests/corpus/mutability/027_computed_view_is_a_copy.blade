@@ -1,0 +1,19 @@
+// TEST: A Computed View Is A Copy
+// `G(0)` bound directly is a view, and a write through it writes G; `G(0) |>
+// compute` is a copy (formalism 2.7).
+type I = Idx<3>
+type J = Idx<2>
+let mut G: Array<Float64 like J, I> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let mut view = G(0)
+view(0) = 10.0
+let mut own = G(1) |> compute
+own(0) = 40.0
+struct S { v: Array<Float64 like I>, k: Float64 }
+let mut a: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let t = S { v = a, k = 1.0 }
+let mut field = t.v |> compute
+field(0) = 100.0
+// EXPECT: G = [[10.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: own = [40.0, 5.0, 6.0]
+// EXPECT: a = [1.0, 2.0, 3.0]
+// EXPECT: field = [100.0, 2.0, 3.0]

@@ -1,0 +1,7 @@
+// TEST: Tuple Read With Parentheses (rejects)
+// ERROR: BL3036
+// Design-finding note 7 (T3): a tuple's component is read with `t[k]`. `t(1)`
+// on a tuple used to check and fail in g++ (BL9002); it is refused at the
+// read, naming the brackets.
+let t = (1.0, 2.0)
+let y = t(1)

@@ -1,0 +1,22 @@
+// TEST: A Later Pipeline Stage Capture Read Only In An Untaken Branch Is Not Forced
+// ============================================================================
+// Gap G242, round 4 wave 10 (lane C, C4): an APPLIED PIPELINE runs its stages as
+// successive traversals. The second stage's kernel reads the deferred
+// delayed (which divides by zero at cell 0) only in a branch no cell takes
+// (v > 100). It was an (aborts) test while a stage kernel's deferred capture
+// was forced at that stage's start (G115). Under the owner's L18 a kernel
+// reads a deferred value privately where a cell executes the read, and G115
+// goes: delayed is never evaluated and nothing fails (RULING R3). The first
+// stage is a block-bodied named function, total and not fused.
+// ============================================================================
+type A = Array<Int64 like Idx<2>>
+let mut backing: A = [0, 4]
+let delayed = method_for(backing) <@> lambda(e: Int64) -> 8 / e
+function first(v: Int64) -> Int64 = {
+    let q = v + 1
+    q
+}
+let k = object_for(first) >>@ object_for(lambda(v: Int64) -> if v > 100 then delayed(1) else v * 2)
+let ys = k <@> backing |> compute
+// EXPECT: backing = [0, 4]
+// EXPECT: ys = [2, 10]

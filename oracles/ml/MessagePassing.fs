@@ -13,7 +13,7 @@ module MessagePassing =
             invalidArg "features" "features length does not match nRows * featDim"
         let out = Array.zeroCreate (sources.Length * featDim)
         for e in 0 .. sources.Length - 1 do
-            let src = sources.[e]
+            let src = sources[e]
             if src < 0 || src >= nRows then
                 invalidArg "sources" $"source index {src} out of range [0, {nRows})"
             System.Array.Copy(features, src * featDim, out, e * featDim, featDim)
@@ -25,11 +25,11 @@ module MessagePassing =
             invalidArg "values" "values length does not match targets.Length * featDim"
         let out = Array.zeroCreate (nTargets * featDim)
         for e in 0 .. targets.Length - 1 do
-            let tgt = targets.[e]
+            let tgt = targets[e]
             if tgt < 0 || tgt >= nTargets then
                 invalidArg "targets" $"target index {tgt} out of range [0, {nTargets})"
             for c in 0 .. featDim - 1 do
-                out.[tgt * featDim + c] <- out.[tgt * featDim + c] + values.[e * featDim + c]
+                out[tgt * featDim + c] <- out[tgt * featDim + c] + values[e * featDim + c]
         out
 
 module Conv =
@@ -58,11 +58,11 @@ module Conv =
             invalidArg "nodeFeat" "node feature length does not match nNodes * totalDim specIn"
         let out = Array.zeroCreate (nNodes * dOut)
         for e in 0 .. nEdges - 1 do
-            let src = edgeSrc.[e]
-            let tgt = edgeTgt.[e]
-            let sh = SphericalHarmonics.yTo lmaxSh edgeVecs.[3 * e] edgeVecs.[3 * e + 1] edgeVecs.[3 * e + 2]
+            let src = edgeSrc[e]
+            let tgt = edgeTgt[e]
+            let sh = SphericalHarmonics.yTo lmaxSh (edgeVecs[3 * e]) (edgeVecs[3 * e + 1]) (edgeVecs[3 * e + 2])
             let xf = Array.sub nodeFeat (src * dIn) dIn
             let msg = TensorProduct.tensorProduct cfg weights xf sh
             for i in 0 .. dOut - 1 do
-                out.[tgt * dOut + i] <- out.[tgt * dOut + i] + msg.[i]
+                out[tgt * dOut + i] <- out[tgt * dOut + i] + msg[i]
         out

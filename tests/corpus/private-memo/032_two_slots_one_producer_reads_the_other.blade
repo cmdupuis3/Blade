@@ -1,0 +1,13 @@
+// TEST: private-memo 032 two memoized maps, one read by the other's producer
+// Decision-6 round, wave 3, group (iii) landing B (lane c): the private memo's C++ emission (m_scratch EMISSION.md).
+// `g` and `h` both have private uses in `f`; `h`'s producer reads `g` whole. Each has its own slot;
+// the first call fills `g`'s slot and `h`'s slot, the second reads both in place.
+// Lanes: C++ (memo built), LLVM and interpreter (private evaluation, same values).
+type I = Idx<4>
+let r1: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let g = method_for(r1) <@> lambda(v) -> v * 10.0
+let h = method_for(g) <@> lambda(w) -> w + 0.5
+function f(k: Nat<I>) -> Float64 = g(k) + h(k)
+let a = f(0) + f(3)
+// EXPECT: r1 = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: a = 101.0

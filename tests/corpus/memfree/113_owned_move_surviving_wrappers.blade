@@ -1,0 +1,28 @@
+// TEST: Owned Move Keeps Pools Held By Rows Tuples And Returned Closures (G508 G92)
+type I = Idx<2>
+type A = Array<Float64 like I>
+function reader(p: A) -> (Int32 -> Float64) = lambda(k: Int32) -> p(0) + Float64(k)
+function closure_holder() -> Float64 = {
+    let mut x: A = [1.0, 2.0]
+    let read = reader(x)
+    x = [7.0, 8.0]
+    read(0) + x(0)
+}
+function tuple_holder() -> Float64 = {
+    let mut x: A = [1.0, 2.0]
+    let pair = (x, 0.0)
+    x = [7.0, 8.0]
+    pair[0](0) + x(0)
+}
+function row_holder() -> Float64 = {
+    let mut x: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+    let row = x(0)
+    x = [[7.0, 8.0], [9.0, 10.0]]
+    row(0) + x(0, 0)
+}
+let closure_value = closure_holder()
+let tuple_value = tuple_holder()
+let row_value = row_holder()
+// EXPECT: closure_value = 8.0
+// EXPECT: tuple_value = 8.0
+// EXPECT: row_value = 8.0

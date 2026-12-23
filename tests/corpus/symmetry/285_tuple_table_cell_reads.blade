@@ -1,0 +1,25 @@
+// TEST: Tuple Table Cell Reads
+// A packed table of tuples read cell by cell (ledger G502). An antisymmetric
+// one negates every member when the pair is read the other way round, and its
+// diagonal is zero.
+type I = Idx<3>
+let a: Array<Float64 like I> = [1.0, 2.0, 4.0]
+let s = method_for(a, a) <@> lambda(x, y) where comm(x, y) -> (x * y, x + y) |> compute
+let t = method_for(a, a) <@> lambda(x, y) where anticomm(x, y) -> (x - y, 2.0 * y - 2.0 * x) |> compute
+let s_low = s(2, 1)[1]
+let s_up = s(1, 2)[0]
+let t_up = t(0, 1)[0]
+let t_low = t(1, 0)[0]
+let t_low2 = t(2, 0)[1]
+let t_diag = t(1, 1)[0]
+let dense = decompact(t, 0)
+let d_low = dense(1, 0)[0]
+let d_diag = dense(2, 2)[1]
+// EXPECT: d_low = 1.0
+// EXPECT: d_diag = 0.0
+// EXPECT: s_low = 6.0
+// EXPECT: s_up = 8.0
+// EXPECT: t_up = -1.0
+// EXPECT: t_low = 1.0
+// EXPECT: t_low2 = -6.0
+// EXPECT: t_diag = 0.0

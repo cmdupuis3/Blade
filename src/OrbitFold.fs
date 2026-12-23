@@ -81,7 +81,7 @@ let readVarId : IRId = -770001
 /// BLADE_ORBIT_FOLD=0|off keeps the logical walk (the A/B escape hatch; read
 /// per call, default on). A walk it turns away records the decline in
 /// `blade plan`.
-let orbitFoldEnabled () : bool = Blade.Toolchain.envFlag "BLADE_ORBIT_FOLD" true
+let orbitFoldEnabled () : bool = Blade.Toolchain.envFlag Blade.Knobs.orbitFold true
 
 /// Parity of the kernel body in the read value, PROVED syntactically (bitwise
 /// under round-to-nearest, with or without contraction: every rule below is
@@ -181,7 +181,7 @@ let rec private compositions (r: int) (maxRuns: int) : int list list =
 /// first: w = 3 -> [double; add] = (S + S) + S; w = 6 -> [double; add;
 /// double] = ((S + S) + S) + ((S + S) + S).
 let repSteps (w: int64) : bool list =
-    if w < 1L then invalidArg "w" "rep weight must be >= 1"
+    if w < 1L then Blade.Failure.internalError "orbit fold" $"repSteps: a rep weight must be >= 1, got {w}"
     let bits = [ for b in 62 .. -1 .. 0 -> (w >>> b) &&& 1L = 1L ] |> List.skipWhile not |> List.tail
     bits |> List.collect (fun bit -> if bit then [ true; false ] else [ true ])
 
@@ -195,8 +195,12 @@ let private irChildren (e: IRExpr) : IRExpr list * (IRExpr list -> IRExpr) =
 /// plan then declines for the strict reason itself (the repro build / the
 /// repro kernel), as it did over the base `+0.0`; dropping it is exact. A
 /// source `-0.0` / `-zero` is a negation node, not a literal, and declines.
+/// A 32-bit zero has its own spelling: a Float32 literal, and an Int32 cast
+/// of the integer literal.
 let private isZeroSeed (acc: ElemType) (e: IRExpr) : bool =
     match e with
+    | IRLit (IRLitFloat32 v) -> acc = ETFloat32 && v = 0.0f
+    | IRUnaryOp (IRCast (ETInt32, _), IRLit (IRLitInt 0L)) -> acc = ETInt32
     | IRLit (IRLitFloat v) -> (acc = ETFloat64 || acc = ETFloat32) && v = 0.0
     | IRLit (IRLitInt 0L) -> acc = ETInt64 || acc = ETInt32
     | _ -> false
@@ -224,26 +228,26 @@ let private compactGroupOf (ty: IRType) =
 
 /// All reads of compact arrays in `e` whose index list consists only of
 /// level variables (by VarId or by the current level's parameter name).
-let rec private collectReads (isLevel: IRExpr -> bool) (e: IRExpr) (acc: ResizeArray<IRId * IRType * IRExpr list>) : unit =
-    match e with
-    | IRIndex (IRVar (gid, gty), idxs, _) when (compactGroupOf gty).IsSome && not idxs.IsEmpty && idxs |> List.forall isLevel ->
-        acc.Add((gid, gty, idxs))
-    | _ ->
-        let kids, _ = irChildren e
-        for k in kids do collectReads isLevel k acc
+let private collectReads (isLevel: IRExpr -> bool) (e: IRExpr) (acc: ResizeArray<IRId * IRType * IRExpr list>) : unit =
+    e |> visitTopDown (fun n ->
+        match n with
+        | IndexOfNamed (gid, gty, idxs, _) when (compactGroupOf gty).IsSome && not idxs.IsEmpty && idxs |> List.forall isLevel ->
+            acc.Add((gid, gty, idxs))
+            false
+        | _ -> true)
 
 /// Replace every read of `gid` AT the recognised coordinate tuple (`sameTuple`)
 /// by the read variable. A read of the same array anywhere else (`g(i, 0)`)
 /// stays an IRIndex, which `pureScalarBody` then refuses.
-let rec private substReads (gid: IRId) (sameTuple: IRExpr list -> bool) (readTy: IRType) (e: IRExpr) : IRExpr =
-    match e with
-    | IRIndex (IRVar (g, _), idxs, _) when g = gid && sameTuple idxs -> IRVar (readVarId, readTy)
-    | _ ->
-        let kids, rebuild = irChildren e
-        if kids.IsEmpty then e else rebuild (kids |> List.map (substReads gid sameTuple readTy))
+let private substReads (gid: IRId) (sameTuple: IRExpr list -> bool) (readTy: IRType) (e: IRExpr) : IRExpr =
+    e |> rewriteTopDown (fun n ->
+        match n with
+        | IndexOfNamed (g, _, idxs, _) when g = gid && sameTuple idxs -> ValueSome (IRVar (readVarId, readTy))
+        | _ -> ValueNone)
 
 /// Is the substituted body a pure scalar function of the read (and of
 /// loop-invariant scalars)? Returns the reason it is not.
+// WALKER: whitelist -- admits a pure scalar function of the read (lit, read var, bound/scalar names, ops, if, let, fma); default Some reason = refusal, so the orbit-class fold declines
 let rec private pureScalarBody (levelIds: Set<IRId>) (levelNames: Set<string>) (bound: Set<IRId>) (e: IRExpr) : string option =
     let go = pureScalarBody levelIds levelNames bound
     let first (xs: IRExpr list) = xs |> List.tryPick go
@@ -272,11 +276,10 @@ let rec private pureScalarBody (levelIds: Set<IRId>) (levelNames: Set<string>) (
 /// Parity of `e` in the read variable (see `Parity`).
 let rec private parityOf (e: IRExpr) : Parity =
     let mentions (x: IRExpr) =
-        let rec m (x: IRExpr) =
-            match x with
-            | IRVar (id, _) when id = readVarId -> true
-            | _ -> (fst (irChildren x)) |> List.exists m
-        m x
+        x |> existsIRExpr (fun n ->
+            match n with
+            | IRVar (id, _) -> id = readVarId
+            | _ -> false)
     if not (mentions e) then PEven
     else
         match e with
@@ -348,6 +351,7 @@ type WalkRecognition =
 /// refusal here is shared by both plans (and keeps today's order and text).
 let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable option)
                   (sourceName: IRId -> string) (comp: IRExpr) (kernel: IRExpr) (seed: IRExpr) : WalkRecognition =
+    // WALKER: spine -- follows nested level folds; default (List.rev acc, body) = "innermost body", which pureScalarBody / strictWalk then audit in full
     let rec collect (comp: IRExpr) (kernel: IRExpr) (seed: IRExpr) acc =
         match levelOf resolveCl (resolve comp) kernel seed with
         | None -> None
@@ -362,10 +366,10 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
             | _ -> Some (List.rev acc, body)
     match collect comp kernel seed [] with
     | None -> WalkNotOrbit
-    | Some (levels, body) when levels.Length < 2 -> WalkNotOrbit
+    | Some (levels, _) when levels.Length < 2 -> WalkNotOrbit
     | Some (levelsIx, body) ->
     let levels = levelsIx |> List.map fst
-    let levelIds = levels |> List.map (fun l -> l.VarId) |> Set.ofList
+    let levelIds = levels |> List.map _.VarId |> Set.ofList
     let innerName = (List.last levels).ParamName
     let isLevel (e: IRExpr) =
         match e with
@@ -375,7 +379,7 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
     let reads = ResizeArray()
     collectReads isLevel body reads
     if reads.Count = 0 then WalkNotOrbit else
-    let (gid, gty, idxs0) = reads.[0]
+    let (gid, gty, idxs0) = reads[0]
     let r = levels.Length
     let (gix, gelemTy) = (compactGroupOf gty).Value
     // Structural: a read of a compact group whose every coordinate is a level
@@ -409,7 +413,7 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
     | Some et ->
     let readTy = IRTScalar et
     let body' = substReads gid (fun xs -> tupleKey xs = tupleKey idxs0 && xs |> List.forall isLevel) readTy body
-    match pureScalarBody levelIds (Set.ofList (levels |> List.map (fun l -> l.ParamName))) Set.empty body' with
+    match pureScalarBody levelIds (Set.ofList (levels |> List.map _.ParamName)) Set.empty body' with
     | Some why -> decline why
     | None ->
     let nOpt = tryEvalIntIR gix.Extent
@@ -424,7 +428,7 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
     | None -> decline "the compact group's extent is not static"
     | Some n when not levelExtentsOk -> decline $"the level ranges do not each cover the group's {n} logical positions"
     | Some n when n < 1L -> decline "an empty group (the logical fold's emptiness rules stay with the walk)"
-    | Some n when r > 6 -> decline $"rank {r} > 6 (the class nest has 2^(r-1) leaves)"
+    | Some _ when r > 6 -> decline $"rank {r} > 6 (the class nest has 2^(r-1) leaves)"
     | Some n ->
     let accTys = levels |> List.map (fun l -> scalarElem l.Fold.RetType)
     let accOpt =
@@ -446,7 +450,7 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
           Body = body'
           Levels = levels
           LevelIds = levelIds
-          LevelNames = Set.ofList (levels |> List.map (fun l -> l.ParamName)) }
+          LevelNames = Set.ofList (levels |> List.map _.ParamName) }
 
 /// THE LICENSED PLAN (the orbit-class fold): today's vetoes, in today's order
 /// and words -- a builtin `+` at every level with its reorder licence, +0
@@ -598,7 +602,7 @@ let recognise (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable optio
 
 /// BLADE_ORBIT_SCATTER=0|off keeps the logical walk (A/B escape hatch; read
 /// per call, default on). Emission-only: both lanes, no optimizer pass.
-let orbitScatterEnabled () : bool = Blade.Toolchain.envFlag "BLADE_ORBIT_SCATTER" true
+let orbitScatterEnabled () : bool = Blade.Toolchain.envFlag Blade.Knobs.orbitScatter true
 
 /// The scatter's state cap (accumulators): rank 2 holds n row chains, rank 3
 /// C(n + 1, 2) pair chains.
@@ -633,6 +637,7 @@ type StrictRecognition =
 /// `levels` / `levelNames` are the walk's coordinates (a mention is refused
 /// with `coordWhy`); `bound` / `boundNames` are let-bound and parameter
 /// scalars; `visiting` guards recursion through calls.
+// WALKER: whitelist -- structural scatter whitelist collecting free scalars; default Some reason = refusal, so the strict plan declines (no unlisted node reaches emission uncollected)
 let rec private strictWalk (resolveCl: IRExpr -> IRCallable option) (levels: Set<IRId>) (levelNames: Set<string>) (coordWhy: string)
                            (bound: Set<IRId>) (boundNames: Set<string>) (visiting: Set<IRId>)
                            (free: System.Collections.Generic.HashSet<IRId>) (e: IRExpr) : string option =
@@ -674,8 +679,8 @@ and private strictCallable (resolveCl: IRExpr -> IRCallable option) (levels: Set
                            (visiting: Set<IRId>) (free: System.Collections.Generic.HashSet<IRId>) (cl: IRCallable) : string option =
     if cl.IsCudaKernel || cl.IsMpiParallel || cl.IsArityPoly then Some "the kernel carries a cuda / mpi / arity strategy"
     else
-    let bound = cl.Params |> List.map (fun p -> p.VarId) |> Set.ofList
-    let names = cl.Params |> List.map (fun p -> p.Name) |> Set.ofList
+    let bound = cl.Params |> List.map _.VarId |> Set.ofList
+    let names = cl.Params |> List.map _.Name |> Set.ofList
     let notScalarParam = cl.Params |> List.exists (fun p -> (Blade.IRTotality.scalarElem p.Type).IsNone)
     if notScalarParam then Some "a kernel parameter is not a scalar"
     elif cl.Captures |> List.exists (fun c -> levels.Contains c.Id) then Some coordWhy
@@ -951,7 +956,7 @@ let recordScatterYieldedToRows (subject: string) (p: StrictPlan) : unit =
 /// complete-row form or the serial scatter, by their own precedence); unset /
 /// `1` / `on` = on. Emission-only (C++ lane; `suiteClearedKnobs`, not an
 /// optimizer gate); read per call.
-let orbitPullEnabled () : bool = Blade.Toolchain.envFlag "BLADE_ORBIT_PULL" true
+let orbitPullEnabled () : bool = Blade.Toolchain.envFlag Blade.Knobs.orbitPull true
 
 /// The pull form's STATIC WORK GATE (BLADE_TILE_TUNE pull_min): pool reads
 /// (slice cells + pulls) below which the team is not opened. Default 2^18 =
@@ -1012,16 +1017,13 @@ let recordPullDeclined (subject: string) (why: string) : unit =
 /// members), as an expression over the same read variable.
 let negatedBody (p: OrbitPlan) : IRExpr =
     let readTy = IRTScalar p.ElemTy
-    let rec go (e: IRExpr) =
+    p.Body |> rewriteTopDown (fun e ->
         match e with
-        | IRVar (id, _) when id = readVarId -> IRUnaryOp (IRNeg, IRVar (readVarId, readTy))
-        | _ ->
-            let kids, rebuild = irChildren e
-            if kids.IsEmpty then e else rebuild (kids |> List.map go)
-    go p.Body
+        | IRVar (id, _) when id = readVarId -> ValueSome (IRUnaryOp (IRNeg, IRVar (readVarId, readTy)))
+        | _ -> ValueNone)
 
 /// Did any level's fold ask for `omp`?
-let ompRequested (p: OrbitPlan) : bool = p.Levels |> List.exists (fun l -> l.Fold.IsOmpParallel)
+let ompRequested (p: OrbitPlan) : bool = p.Levels |> List.exists _.Fold.IsOmpParallel
 
 /// THE THREADED FORM (bench G32), the C++ lane's: an `omp` request on any
 /// level's fold is spent as a thread team over the OUTERMOST class level --
@@ -1160,7 +1162,7 @@ type ActionsMode =
     | ActionsOff
 
 let orbitActionsMode () : ActionsMode =
-    match Blade.Toolchain.envSwitch "BLADE_ORBIT_ACTIONS" with
+    match Blade.Toolchain.envSwitch Blade.Knobs.orbitActions with
     | Blade.Toolchain.SwitchOff -> ActionsOff
     | Blade.Toolchain.SwitchOther v when v.ToLowerInvariant() = "strict" -> ActionsStrict
     | _ -> ActionsOn
@@ -1269,7 +1271,7 @@ let private analyseAction (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCa
     let reads = ResizeArray()
     collectReads isCoord gBody reads
     if reads.Count = 0 then None else
-    let (gid, gty, idxs0) = reads.[0]
+    let (gid, gty, idxs0) = reads[0]
     let (gix, gelemTy) = (compactGroupOf gty).Value
     let decline (why: string) = Some (Error why)
     let keys (xs: IRExpr list) = xs |> List.map coordKey
@@ -1318,35 +1320,31 @@ let private analyseAction (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCa
              | [ ix ], Some wet when levelOk ix -> Some wet
              | _ -> None)
         | _ -> None
-    let rec subst (e: IRExpr) : IRExpr =
+    let weightRead (e: IRExpr) : IRExpr voption =
         match e with
-        | IRIndex (IRVar (wid, wty), [ c ], _) when isCoord c && wid <> gid ->
-            (match weightOk (IR.stripUnits wty) with
-             | None ->
-                 if weightWhy.IsNone then
-                     weightWhy <- Some $"the weight `{sourceName wid}` is not a rank-1 dense array of real numbers over the pool's index ({n} positions)"
-                 e
-             | Some wet ->
-                 let own = coordKey c = Some "i"
-                 let k =
-                     match weights |> Seq.tryFindIndex (fun w -> w.ArrayId = wid) with
-                     | Some k ->
-                         let w = weights.[k]
-                         weights.[k] <- { w with Own = w.Own || own; Partner = w.Partner || not own }
-                         k
-                     | None ->
-                         weights.Add { ArrayId = wid; ArrayName = sourceName wid; ElemTy = wet; ReadTy = IRTScalar wet
-                                       Own = own; Partner = not own; Index = weights.Count }
-                         weights.Count - 1
-                 IRVar ((if own then actionOwnId k else actionPartnerId k), IRTScalar wet))
-        | _ ->
-            let kids, rebuild = irChildren e
-            if kids.IsEmpty then e else rebuild (kids |> List.map subst)
-    let body2 = subst body1
-    let rec hasIndex (e: IRExpr) =
-        match e with
-        | IRIndex _ -> true
-        | _ -> (fst (irChildren e)) |> List.exists hasIndex
+        | IndexOfNamed (wid, wty, [ c ], _) when isCoord c && wid <> gid ->
+            ValueSome (
+                match weightOk (IR.stripUnits wty) with
+                 | None ->
+                     if weightWhy.IsNone then
+                         weightWhy <- Some $"the weight `{sourceName wid}` is not a rank-1 dense array of real numbers over the pool's index ({n} positions)"
+                     e
+                 | Some wet ->
+                     let own = coordKey c = Some "i"
+                     let k =
+                         match weights |> Seq.tryFindIndex (fun w -> w.ArrayId = wid) with
+                         | Some k ->
+                             let w = weights[k]
+                             weights[k] <- { w with Own = w.Own || own; Partner = w.Partner || not own }
+                             k
+                         | None ->
+                             weights.Add { ArrayId = wid; ArrayName = sourceName wid; ElemTy = wet; ReadTy = IRTScalar wet
+                                           Own = own; Partner = not own; Index = weights.Count }
+                             weights.Count - 1
+                     IRVar ((if own then actionOwnId k else actionPartnerId k), IRTScalar wet))
+        | _ -> ValueNone
+    let body2 = rewriteTopDown weightRead body1
+    let hasIndex (e: IRExpr) = e |> existsIRExpr (function IRIndex _ -> true | _ -> false)
     match weightWhy with
     | Some why -> decline why
     | None ->
@@ -1428,11 +1426,7 @@ let planAction (resolveCl: IRExpr -> IRCallable option) (deferredOf: IRId -> IRE
     let seed = shape.Level.Seed
     let seedMentionsRow =
         (collectVarRefsIR seed).Contains shape.OwnVarId
-        || (let rec m (e: IRExpr) =
-                match e with
-                | IRParam (name, _, _) -> name = shape.OwnName
-                | _ -> (fst (irChildren e)) |> List.exists m
-            m seed)
+        || (seed |> existsIRExpr (function IRParam (name, _, _) -> name = shape.OwnName | _ -> false))
     if seedMentionsRow then decline "the seed mentions the row coordinate (per-row seeds are v2)"
     else
     let seedWhy =
@@ -1611,7 +1605,7 @@ let orbitActionAdmissible (deferred: Map<IRId, IRExpr>) (actionId: IRId) (p: Act
     elif exprMayWriteIn deferred s.Level.Seed then Error "the seed may write (callback-aware codegen write analysis)"
     else
     let line (id: IRId) =
-        let r = audit.Reads.[id]
+        let r = audit.Reads[id]
         let between = match r.Between with Ok k -> k | Error _ -> 0
         let how = match r.Producer with Ok h -> h | Error _ -> ""
         $"`{r.Name}` {how}, {between} binding(s) between it and the action -- no write"

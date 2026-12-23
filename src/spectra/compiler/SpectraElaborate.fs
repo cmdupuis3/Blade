@@ -25,13 +25,16 @@ open Blade.Ast
 open Blade.ElabShapes
 open Blade.Spectra.Decls
 
-/// Element-type classes the ops care about.
-type private ElemClass = ElemFloat | ElemComplex | ElemOther
+/// Element-type classes the ops care about, with the width (formalism 2.4: an op works at its operands' width --
+/// a Float32 signal has a Complex64 spectrum, a Float64 one a Complex128 spectrum).
+type private ElemClass = ElemFloat of FloatWidth | ElemComplex of FloatWidth | ElemOther
 
 let private classifyElem (ty: TypeExpr) : ElemClass =
     match ty with
-    | TyFloat64 | TyNamed (("Float" | "Float64" | "Double"), []) -> ElemFloat
-    | TyComplex128 | TyNamed ("Complex128", []) -> ElemComplex
+    | TyFloat64 | TyNamed (("Float" | "Float64" | "Double"), []) -> ElemFloat W64
+    | TyFloat32 | TyNamed ("Float32", []) -> ElemFloat W32
+    | TyComplex128 | TyNamed ("Complex128", []) -> ElemComplex W64
+    | TyComplex64 | TyNamed ("Complex64", []) -> ElemComplex W32
     | _ -> ElemOther
 
 /// The steer appended to every "no static shape here" rejection: the ops need (elem, extents) at compile time.
@@ -53,16 +56,19 @@ let private argOf (env: Env) (scope: Scope) (what: string) (e: Expr) : Result<Ar
             | ElemUnknown why | ElemComputed why ->
                 Error $"{what}: the element type of {label} is not statically known ({why}); annotate it (`let x: Array<Float64 like Idx<n>> = ...`)"))
 
-/// A real rank-1 signal of static length.
-let private realSignal (env: Env) (scope: Scope) (what: string) (e: Expr) : Result<int, string> =
+/// A real rank-1 signal of static length, and its width.
+let private realSignal (env: Env) (scope: Scope) (what: string) (e: Expr) : Result<int * FloatWidth, string> =
     argOf env scope what e |> Result.bind (fun a ->
         match a.Elem, a.Dims with
-        | ElemFloat, [n] -> Ok n
-        | ElemFloat, _ -> Error $"{what}: {a.Label} must be rank-1 (Array<Float64 like Idx<n>>)"
-        | _, _ -> Error $"{what}: {a.Label} must have Float64 elements (a real signal){a.Note}")
+        | ElemFloat w, [n] -> Ok (n, w)
+        | ElemFloat _, _ -> Error $"{what}: {a.Label} must be rank-1 (Array<Float64 like Idx<n>>, or Float32)"
+        | _, _ -> Error $"{what}: {a.Label} must have Float32 or Float64 elements (a real signal){a.Note}")
 
-let private ensureFft (st: GenState) (n: int) : string =
-    ensureT st (fingerprint "fft" (box n)) "fft" (fun nm -> fftDecl nm n)
+/// The width part of a generated routine's fingerprint.
+let private widthKey (p: Blade.Math.Decls.Prec) = widthName p.Width
+
+let private ensureFft (st: GenState) (p: Blade.Math.Decls.Prec) (n: int) : string =
+    ensureT st (fingerprint "fft" (box (n, widthKey p))) "fft" (fun nm -> fftDecl p nm n)
 
 // Op elaboration
 
@@ -72,51 +78,85 @@ let private opList = "fft, ifft, fft2, ifft2, power, polyspec"
 /// meets a million-element initializer).
 let private maxOutCells = 65536
 
+/// The width an op computes at: the agreed width of its array operands (a real signal's, or a spectrum's component
+/// width), two widths refused (BL3020, nothing converts implicitly). An inline float-literal operand takes the others'
+/// width, as a literal takes its partner's; operands that are all literals take their default (Float32).
+let private opWidth (env: Env) (scope: Scope) (what: string) (args: Expr list) : Result<FloatWidth, string> =
+    let widthOf (e: Expr) =
+        match shapeOf env scope e with
+        | Ok (VArray s) ->
+            (match s.Elem with
+             | ElemDeclared t | ElemDefault (t, _) ->
+                 (match classifyElem (resolveTop env.Aliases t) with
+                  | ElemFloat w | ElemComplex w -> Some (labelOf env e, w)
+                  | ElemOther -> None)
+             | _ -> None)
+        | _ -> None
+    let agree (ws: (string * FloatWidth) list) =
+        match ws with
+        | (l0, w0) :: rest ->
+            match rest |> List.tryFind (fun (_, w) -> w <> w0) with
+            | Some (l1, w1) ->
+                Error (codedRefusal "BL3020"
+                         $"implicit numeric conversion: {what}: {l0} has {widthName w0} elements and {l1} has {widthName w1} elements, and Blade converts nothing implicitly. Convert one of them with the type in call position -- {widthName w0}(x) or {widthName w1}(x)")
+            | None -> Ok (Some w0)
+        | [] -> Ok None
+    let (lits, others) = args |> List.partition isFloatArrayLiteral
+    agree (others |> List.choose widthOf) |> Result.bind (fun w ->
+        match w with
+        | Some w -> Ok w
+        | None -> agree (lits |> List.choose widthOf) |> Result.map (fun w -> defaultArg w W64))
+
 let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: Expr list) : Result<Expr, string> =
-    // Every generated routine takes Float64 arrays: an inline float-literal argument takes that width.
-    let args = args |> List.map ascribeFloatLiteral
+    match opWidth env scope op args with
+    | Error e -> Error e
+    | Ok w ->
+    let p = Blade.Math.Decls.precOf w
+    // A generated routine takes arrays of the op's width: an inline float-literal argument takes that width.
+    let args = args |> List.map (ascribeFloatLiteralNamed (widthName w))
+    let cplxName = complexWidthName w
     match op, args with
     | "fft", [xE] ->
-        realSignal env scope "fft" xE |> Result.bind (fun n ->
-            Ok (ensureFft st n) |> Result.map (fun nm -> syn (ExprApp (syn (ExprVar nm), [xE]))))
+        realSignal env scope "fft" xE |> Result.bind (fun (n, _) ->
+            Ok (ensureFft st p n) |> Result.map (fun nm -> syn (ExprApp (syn (ExprVar nm), [xE]))))
     | "fft", _ -> Error "fft: expected fft(X) -- the unnormalized forward DFT of a real signal"
     | "ifft", [xE] ->
         argOf env scope "ifft" xE |> Result.bind (fun a ->
             match a.Elem, a.Dims with
-            | ElemComplex, [n] ->
-                ensure st (fingerprint "ifft" (box n)) "ifft" (fun nm -> Ok (ifftDecl nm n))
+            | ElemComplex _, [n] ->
+                ensure st (fingerprint "ifft" (box (n, widthKey p))) "ifft" (fun nm -> Ok (ifftDecl p nm n))
                 |> Result.map (fun nm -> syn (ExprApp (syn (ExprVar nm), [xE])))
-            | ElemComplex, _ -> Error $"ifft: {a.Label} must be rank-1 (Array<Complex128 like Idx<n>>)"
-            | _, _ -> Error $"ifft: {a.Label} must have Complex128 elements (ifft takes a complex spectrum, such as the result of fft){a.Note}")
+            | ElemComplex _, _ -> Error $"ifft: {a.Label} must be rank-1 (Array<{cplxName} like Idx<n>>)"
+            | _, _ -> Error $"ifft: {a.Label} must have Complex64 or Complex128 elements (ifft takes a complex spectrum, such as the result of fft){a.Note}")
     | "ifft", _ -> Error "ifft: expected ifft(X) -- real inverse synthesis of a complex spectrum (carries the 1/n)"
     | "fft2", [xE] ->
         argOf env scope "fft2" xE |> Result.bind (fun a ->
             match a.Elem, a.Dims with
-            | ElemFloat, [r; c] ->
+            | ElemFloat _, [r; c] ->
                 if r * c > maxOutCells then
                     Error $"fft2: the {r}x{c} field has {r * c} cells; spectra outputs are capped at {maxOutCells} (the generated initializers scale with it) -- reduce the grid"
                 else
-                    ensure st (fingerprint "fft2" (box (r, c))) "fft2" (fun nm -> Ok (fft2Decl nm r c))
+                    ensure st (fingerprint "fft2" (box (r, c, widthKey p))) "fft2" (fun nm -> Ok (fft2Decl p nm r c))
                     |> Result.map (fun nm -> syn (ExprApp (syn (ExprVar nm), [xE])))
-            | ElemFloat, _ -> Error $"fft2: {a.Label} must be rank-2 (Array<Float64 like Idx<r>, Idx<c>>)"
-            | _, _ -> Error $"fft2: {a.Label} must have Float64 elements (a real 2-D field){a.Note}")
+            | ElemFloat _, _ -> Error $"fft2: {a.Label} must be rank-2 (Array<Float64 like Idx<r>, Idx<c>>, or Float32)"
+            | _, _ -> Error $"fft2: {a.Label} must have Float32 or Float64 elements (a real 2-D field){a.Note}")
     | "fft2", _ -> Error "fft2: expected fft2(X) -- the unnormalized forward 2-D DFT of a real rank-2 field"
     | "ifft2", [xE] ->
         argOf env scope "ifft2" xE |> Result.bind (fun a ->
             match a.Elem, a.Dims with
-            | ElemComplex, [r; c] ->
+            | ElemComplex _, [r; c] ->
                 if r * c > maxOutCells then
                     Error $"ifft2: the {r}x{c} spectrum has {r * c} cells; spectra outputs are capped at {maxOutCells} (the generated initializers scale with it) -- reduce the grid"
                 else
-                    ensure st (fingerprint "ifft2" (box (r, c))) "ifft2" (fun nm -> Ok (ifft2Decl nm r c))
+                    ensure st (fingerprint "ifft2" (box (r, c, widthKey p))) "ifft2" (fun nm -> Ok (ifft2Decl p nm r c))
                     |> Result.map (fun nm -> syn (ExprApp (syn (ExprVar nm), [xE])))
-            | ElemComplex, _ -> Error $"ifft2: {a.Label} must be rank-2 (Array<Complex128 like Idx<r>, Idx<c>>)"
-            | _, _ -> Error $"ifft2: {a.Label} must have Complex128 elements (ifft2 takes a complex spectrum, such as the result of fft2){a.Note}")
+            | ElemComplex _, _ -> Error $"ifft2: {a.Label} must be rank-2 (Array<{cplxName} like Idx<r>, Idx<c>>)"
+            | _, _ -> Error $"ifft2: {a.Label} must have Complex64 or Complex128 elements (ifft2 takes a complex spectrum, such as the result of fft2){a.Note}")
     | "ifft2", _ -> Error "ifft2: expected ifft2(X) -- real inverse synthesis of a rank-2 complex spectrum (carries the 1/(r*c))"
     | "power", [xE] ->
-        realSignal env scope "power" xE |> Result.bind (fun n ->
-            let fftName = ensureFft st n
-            ensure st (fingerprint "power" (box n)) "power" (fun nm -> Ok (powerDecl nm n fftName))
+        realSignal env scope "power" xE |> Result.bind (fun (n, _) ->
+            let fftName = ensureFft st p n
+            ensure st (fingerprint "power" (box (n, widthKey p))) "power" (fun nm -> Ok (powerDecl p nm n fftName))
             |> Result.map (fun nm -> syn (ExprApp (syn (ExprVar nm), [xE]))))
     | "power", _ -> Error "power: expected power(X) -- |FFT(X)|^2 per bin"
     | "polyspec", args when args.Length >= 2 && args.Length <= 4 ->
@@ -124,7 +164,7 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
         args
         |> List.fold (fun acc a ->
             acc |> Result.bind (fun ns ->
-                realSignal env scope "polyspec" a |> Result.map (fun n -> ns @ [n]))) (Ok [])
+                realSignal env scope "polyspec" a |> Result.map (fun (n, _) -> ns @ [n]))) (Ok [])
         |> Result.bind (fun ns ->
             match List.distinct ns with
             | [n] ->
@@ -132,15 +172,14 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
                 if cells > maxOutCells then
                     Error $"polyspec: the order-{k} output at n={n} has {cells} cells; the output is capped at {maxOutCells} (the generated initializers scale with it) -- reduce n or the order"
                 else
-                    let fftName = ensureFft st n
-                    ensure st (fingerprint "polyspec" (box (n, k))) "polyspec" (fun nm -> Ok (polyspecDecl nm n k fftName))
+                    let fftName = ensureFft st p n
+                    ensure st (fingerprint "polyspec" (box (n, k, widthKey p))) "polyspec" (fun nm -> Ok (polyspecDecl p nm n k fftName))
                     |> Result.map (fun nm -> syn (ExprApp (syn (ExprVar nm), args)))
             | _ ->
                 Error ($"""polyspec: all signals must share one static length (got {(ns |> List.map string |> String.concat ", ")})"""))
     | "polyspec", args ->
         Error $"polyspec: the argument count IS the polyspectrum order and must be 2..4 (got {args.Length}) -- k=2 cross-power, k=3 bispectrum, k=4 trispectrum; the generator is order-generic, raise the cap when needed"
     | _ -> Error $"spectra: unknown op '{op}' (available: {opList})"
-
 /// Register the spectra surface ops with the shared shape oracle (their result shapes are their generated routines'
 /// signatures, read off a scratch elaboration). Idempotent; TypeCheck runs it before the FIRST elaboration pass.
 let registerShapes () =

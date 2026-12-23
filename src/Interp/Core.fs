@@ -78,6 +78,10 @@ type InterpHooks = {
     /// value out of a suspended computation (e.g. a deferred array feeding
     /// IRIndex / IRExtent / IRRank).
     Force: InterpState -> Env -> Value -> Value
+    /// `Force` for ONE CELL READ (an IRIndex whose result is a scalar): the
+    /// value is read and dropped, never kept, so a private-memo slot may serve
+    /// it in place (InterpState.MemoSlots); `Force` hands a slot out as a copy.
+    ForceCell: InterpState -> Env -> Value -> Value
 }
 
 /// One interpreter run's mutable accounting plus the shared read-only tables.
@@ -142,15 +146,18 @@ and InterpState = {
     /// auto-prints (mirroring genPrintStatements' forcedDeferredIdsCell); one
     /// that stayed deferred prints nothing. Populated by Loops.force.
     ForcedDeferred: HashSet<IRId>
-    /// How many calls of a capture-free callable (a source-level FUNCTION:
-    /// named functions reach module bindings directly, never through a
-    /// capture) are live. A module-level deferred map forced while it is
-    /// positive is evaluated privately -- not memoized into its root cell,
-    /// not registered in ForcedDeferred -- because the compiled lanes force it
-    /// inside the function body, block-scoped and unprinted (gap G75,
-    /// formalism 10.2). A capturing lambda (a top-level kernel) does not
-    /// count: the compiled lanes force its captures at the enclosing
-    /// statement, which at module level prints.
+    /// How many CALLABLE BODIES are executing: every call (`evalCall`: a named
+    /// function, a lambda, a block-local function, a read helper, a hoisted
+    /// kernel part, at any depth) and every kernel body the traversals
+    /// evaluate inline (Loops.evalKernelBody: map and fold kernels, join legs,
+    /// composition and `<$>` stages, sort and group_by keys). A module-level
+    /// deferred map forced while it is positive is evaluated PRIVATELY -- not
+    /// memoized into its root cell, not registered in ForcedDeferred, so not
+    /// printed -- because a callable body is a function body (gap G75,
+    /// formalism 10.2; the owner's rule (c) and "Read privately", lead
+    /// rulings L12, L14, L18, L22): a capture entry of a deferred map is only
+    /// the marker "this body names it", never a force where the closure is
+    /// formed or at a traversal's prelude.
     mutable FunctionCallDepth: int
     /// The PRIVATE operands of the fold being evaluated (gap G243;
     /// Loops.resolveFusedArraySource), by binding id: a later private operand
@@ -160,24 +167,120 @@ and InterpState = {
     /// cleared per fold. Kernel CAPTURES are unaffected: a capture forces under
     /// its own name (G214, the user decision of 2026-11-13).
     mutable PrivateOperandVals: Map<IRId, BladeArray>
+    /// The evaluation reading of an uncomputed array binding
+    /// (BLADE_INTERP_READING, the borrow oracle's instrument). ReadingToday
+    /// leaves every schedule below as it is.
+    Reading: DeferReading
+    /// Reading B's clock: how many writes the run has executed. A value
+    /// evaluated at write count n reads the inputs every later evaluation at
+    /// the same count would read. THE CLASS of interpreter paths that change
+    /// existing storage or rebind a name, and where each is counted:
+    ///   * IRAssign (evalAssign: a name rebound, a dense / compact / sparse
+    ///     element, a struct field), which every surface write lowers to: an
+    ///     element or whole write, `+=` (a parser desugar), a write through a
+    ///     view, alias or `mut` parameter (the callee's own IRAssign), a let
+    ///     rec buffer's rows (the rec desugar's assignments), the AD sweeps
+    ///     (synthesized source, so their accumulations are IRAssign too);
+    ///   * an IRForRange counter, rebound in place per trip.
+    /// Not counted, because no suspension can observe them: every other
+    /// writeCell in the interpreter fills storage it allocated for its own
+    /// result (map outputs, folds' accumulators, sort / set-op / linear-algebra
+    /// results are copies); a kernel's parameter cells are rebound per cell,
+    /// but a parameter is a fresh binding of each invocation that the
+    /// interpreter merely implements by reusing one cell, so a suspension
+    /// formed in one invocation reading the value of that invocation is the
+    /// language's reading; provider writes are not interpreted at all.
+    mutable WriteEpoch: int64
+    /// Reading B's reuse table: a suspension (by reference) -> the write count
+    /// it was evaluated at and its value. Reused only at the same count, and
+    /// only filled when the evaluation itself wrote nothing.
+    ReadMemo: Dictionary<Value, struct (int64 * Value)>
+    /// THE PRIVATE MEMO (rule `private-memo v1`, gate BLADE_PRIVATE_MEMO; lead
+    /// rulings L13, L16, L18, L19; m_scratch EMISSION.md section 6): every
+    /// member of an alias class the planner ADMITTED (`OptimizePrivateMemo`,
+    /// read once when the state is built, in the flow that runs the program).
+    /// Empty: no map is memoized (the gate is off, the planner declined every
+    /// map, or the flow holds no plan or another program's) and every private use evaluates the map
+    /// afresh, as a named function body always did. Each member keeps its OWN
+    /// slot (an alias's private evaluation reads its root through the root's
+    /// slot), so a slot only ever holds the value of the binding it is keyed
+    /// by.
+    MemoPlans: Set<IRId>
+    /// A plan table this run IGNORED because it is not this program's (lead
+    /// ruling L27; memoPlansOf): the first plan that does not belong, by its
+    /// map. None: the table was this program's, or empty. The test harnesses
+    /// assert it is None (Run.InterpResult.IgnoredPlanTable).
+    IgnoredPlan: string option
+    /// The slots: binding id -> (the write count it was filled at, its value). The
+    /// interpreter has no threads, so the plan's three fill modes are one
+    /// here: LAZY -- the first executed private forcing use fills the slot
+    /// (a failing fill raises there, in that statement, and leaves no slot),
+    /// a later one reads it. A slot is read only at the write count it was
+    /// filled at, and filled only by an evaluation that itself wrote nothing
+    /// (lead ruling L24): the interpreter is the REFERENCE lane and does not
+    /// rest on the planner's legality proof (the borrow judgment, L19), which
+    /// the compiled lanes do rely on -- were its reuse to rest on the same
+    /// proof, `blade test interp` could never see a planner defect. With the
+    /// guard a slot cannot differ from a fresh evaluation whatever the plan
+    /// says; the planner's admission is a performance gate here, nothing more.
+    /// Reading A only (BLADE_INTERP_READING=use keeps its own per-write-count
+    /// reuse, ReadMemo). Held to the end of the run (L16).
+    MemoSlots: Dictionary<IRId, struct (int64 * Value)>
 }
 
 /// The header's fixed frame-store size (cpp/blade_runtime.hpp: `Frame stack[64]`).
 [<Literal>]
 let FrameCap = 64
 
+/// The private memo's admitted maps for THIS program: every alias-class member
+/// of the plans in the current flow's table (`OptimizePrivateMemo.allPlans`),
+/// and the table ignored, if one was. The table is ambient (an AsyncLocal), so
+/// a flow that did not lower this program reads an empty or a FOREIGN table. A
+/// foreign one is IGNORED (lead ruling L27): the memo is off for the run --
+/// sound, the write-count guard holds whatever the table says -- and the state
+/// records the first plan that does not belong (`InterpState.IgnoredPlan`), so
+/// a test harness can assert that its transport carried the right table. Never
+/// an error: ids and names are not program identity (a re-lowered notebook cell
+/// reuses both), and a user's session must not reach an internal error. A plan
+/// belongs when its map -- its id, under the name the plan gives it, declared at
+/// the span the plan records (`MapSpan`, read against the declaration table this
+/// program carries, `IRProgram.DeclSpans`, which Run installs before the state is
+/// built), and every member of its alias class -- is a top-level binding of this
+/// program. (A merged multi-module program names an imported binding
+/// `Module.name`.)
+let private memoPlansOf (modul: IRModule) : Set<IRId> * string option =
+    let names = modul.Bindings |> List.map (fun b -> (b.Id, b.Name)) |> Map.ofList
+    let thisProgramsMap (p: Blade.OptimizePlans.PrivateMemoPlan) =
+        match Map.tryFind p.MapId names with
+        | Some n when n = p.MapName || n.EndsWith ("." + p.MapName) ->
+            let declared =
+                let s = Blade.IR.declSpanOf n
+                if s.StartLine > 0 then s else Blade.IR.declSpanOf p.MapName
+            declared = p.MapSpan
+            && p.AliasClass |> List.forall names.ContainsKey
+        | _ -> false
+    let plans = Blade.OptimizePrivateMemo.allPlans ()
+    match plans |> List.tryFind (fun p -> not (thisProgramsMap p)) with
+    | Some foreign ->
+        (Set.empty, Some $"`{foreign.MapName}` (id {foreign.MapId}, declared at line {foreign.MapSpan.StartLine})")
+    | None -> (plans |> List.collect _.AliasClass |> Set.ofList, None)
+
 /// Build the interpreter state for a lowered module: the callables table
 /// (reusing IRPrint.buildCallablesTableForModule so let-bound lambda aliases resolve
 /// exactly as they do at codegen) plus zeroed budgets.
-let makeState (modul: IRModule) (limits: InterpLimits) : InterpState =
+/// Under an explicit evaluation reading (the borrow oracle runs two readings
+/// in one process, so it does not go through the knob); `makeState` below
+/// reads the knob.
+let makeStateWith (reading: DeferReading) (modul: IRModule) (limits: InterpLimits) : InterpState =
     let table = buildCallablesTableForModule modul
     let dict = Dictionary<IRId, IRCallable>()
-    for kv in table do dict.[kv.Key] <- kv.Value
+    for kv in table do dict[kv.Key] <- kv.Value
     let builder = IRBuilder()
     // Keep synthetic-callable ids minted during forcing disjoint from the
     // module's own ids (same floor CodeGen uses -- see CodeGen.genMainProgram's
     // `builder.EnsureAtLeast(0x40000000)`).
     builder.EnsureAtLeast(0x40000000)
+    let (memoPlans, ignoredPlan) = memoPlansOf modul
     { Limits = limits
       Steps = 0L
       Depth = 0
@@ -195,7 +298,7 @@ let makeState (modul: IRModule) (limits: InterpLimits) : InterpState =
         // root VDeferred must hit; a structurally-equal node elsewhere must not.
         let d = Dictionary<IRExpr, IRId>(HashIdentity.Reference)
         for b in modul.Bindings do
-            d.[b.Value] <- b.Id
+            d[b.Value] <- b.Id
             // A let-chain binding that defers holds its FINAL value as the
             // payload (evalBinding's letChainDefers arm), the node
             // peelLetChain returns by reference -- index that one too.
@@ -205,7 +308,21 @@ let makeState (modul: IRModule) (limits: InterpLimits) : InterpState =
         d
       ForcedDeferred = HashSet<IRId>()
       FunctionCallDepth = 0
-      PrivateOperandVals = Map.empty }
+      PrivateOperandVals = Map.empty
+      Reading = reading
+      WriteEpoch = 0L
+      // keyed on the suspension OBJECT: every use of one binding reads the
+      // same VDeferred out of its cell (Value's own equality is reference
+      // equality too; the comparer says so here, where it matters)
+      ReadMemo = Dictionary<Value, struct (int64 * Value)>(HashIdentity.Reference)
+      // the plan answers for every member of an admitted alias class
+      MemoPlans = memoPlans
+      IgnoredPlan = ignoredPlan
+      MemoSlots = Dictionary<IRId, struct (int64 * Value)>() }
+
+/// `makeStateWith` under the reading BLADE_INTERP_READING selects now.
+let makeState (modul: IRModule) (limits: InterpLimits) : InterpState =
+    makeStateWith (deferReadingFromKnob ()) modul limits
 
 // Shadow call stack push/pop + panic-time capture, mirroring blade_runtime.hpp.
 // Push at Blade function-body entry, pop on normal exit. On a panic the frames
@@ -216,7 +333,7 @@ let makeState (modul: IRModule) (limits: InterpLimits) : InterpState =
 
 /// Push a frame (`Scope` ctor: `if (depth < 64) stack[depth] = ...; ++depth`).
 let private pushFrame (st: InterpState) (name: string) : unit =
-    if st.FrameDepth < FrameCap then st.FrameNames.[st.FrameDepth] <- name
+    if st.FrameDepth < FrameCap then st.FrameNames[st.FrameDepth] <- name
     st.FrameDepth <- st.FrameDepth + 1
 
 /// Pop a frame (`Scope` dtor: `--depth`).
@@ -227,7 +344,7 @@ let private popFrame (st: InterpState) : unit =
 /// blade_rt::panic walks them (`for (i = min(depth,64)-1; i >= 0; --i)`).
 let capturedFrames (st: InterpState) : string list =
     let d = min st.FrameDepth FrameCap
-    [ for i in (d - 1) .. -1 .. 0 -> st.FrameNames.[i] ]
+    [ for i in (d - 1) .. -1 .. 0 -> st.FrameNames[i] ]
 
 // Small value coercions (loop bounds, complex components, truthiness).
 // Numerics owns the bit-critical arithmetic coercions (private asF64/asI64);
@@ -301,7 +418,7 @@ let rec private countLeaves (v: Value) : int =
 
 let private projectStruct (v: Value) (i: int) : Value =
     match v with
-    | VTuple els when i >= 0 && i < els.Length -> els.[i]
+    | VTuple els when i >= 0 && i < els.Length -> els[i]
     | _ -> raise (InterpPanic ("BL8003", "tuple projection index out of range", None, 0))
 
 let rec private projectFlat (v: Value) (flatIdx: int) : Value =
@@ -311,10 +428,10 @@ let rec private projectFlat (v: Value) (flatIdx: int) : Value =
         let mutable result = None
         let mutable i = 0
         while result.IsNone && i < els.Length do
-            let c = countLeaves els.[i]
+            let c = countLeaves (els[i])
             if flatIdx < offset + c then
-                match els.[i] with
-                | VTuple _ -> result <- Some (projectFlat els.[i] (flatIdx - offset))
+                match els[i] with
+                | VTuple _ -> result <- Some (projectFlat (els[i]) (flatIdx - offset))
                 | leaf -> result <- Some leaf
             offset <- offset + c
             i <- i + 1
@@ -416,6 +533,7 @@ let private shouldDeferBindingIn (inner: Set<IRId>) (env: Env) (ty: IRType) (val
     // computeDeferredIds agree) -- its operands are arrays, never scalars.
     | IRFallback _ -> true
     | IRGuard (_, body) ->
+        // WALKER: spine -- follows a nested `guard` chain to its leaf body; default isDeferredOperand(leaf) = "the leaf's own deferral", safe because shouldDeferBindingIn then mirrors CodeGen computeDeferredIds' guard arm
         let rec leafIsDeferred e =
             match e with
             | IRGuard (_, inner) -> leafIsDeferred inner
@@ -464,18 +582,6 @@ let private forceValue (st: InterpState) (env: Env) (v: Value) : Value =
         | Some h -> h.Force st env v
         | None -> raise (InterpUnsupported "force (no loop/array backend installed)")
     | _ -> v
-
-/// Is this array eligible for the assignable-let deep copy? Mirrors the
-/// C++ side's dense-only guard in genVarAliasBinding (plain dense or
-/// symmetric-compact Array<T,N>): ragged-family / dep-idx / compound index
-/// tags -- and any ragged backing store -- keep the historical alias.
-let isDenseCopyableArray (ba: BladeArray) : bool =
-    (match ba.Data with SRagged _ -> false | _ -> true)
-    && ba.IndexTypes |> List.forall (fun ix ->
-        not (isRaggedRowKind ix.IxKind)
-        && ix.IxKind <> IxKCompound
-        && ix.IxKind <> IxKCompoundDynamic
-        && ix.IxKind <> IxKSparse)
 
 /// An EnumIdx admissible value -> the interpreter Value used to compare against a
 /// key array's element (Case-2 EnumIdx reverse lookup).
@@ -531,7 +637,7 @@ let coerceScalarTo (ty: IRType) (v: Value) : Value =
     let rec elemOf (t: IRType) =
         match t with
         | IRTScalar et -> Some et
-        | IRTUnitAnnotated (inner, _) | IRTIdxTagged (inner, _) -> elemOf inner
+        | Tagged inner -> elemOf inner
         | _ -> None
     match elemOf ty, v with
     | Some ETInt32, VInt n -> VInt32 (int32 n)
@@ -552,7 +658,7 @@ let deferredStaticExtent (v: Value) (arrExpr: IRExpr) (dim: int) : int64 option 
     match v with
     | VDeferred _ ->
         (match stripUnits (typeOf arrExpr) with
-         | ArrayElem at when dim >= 0 && dim < at.IndexTypes.Length -> Blade.IRPrint.tryEvalIntIR at.IndexTypes.[dim].Extent
+         | ArrayElem at when dim >= 0 && dim < at.IndexTypes.Length -> Blade.IRPrint.tryEvalIntIR (at.IndexTypes[dim].Extent)
          | _ -> None)
     | _ -> None
 
@@ -561,7 +667,11 @@ let deferredStaticExtent (v: Value) (arrExpr: IRExpr) (dim: int) : int64 option 
 /// Evaluate an IR expression to a runtime value. One step charged per entry;
 /// exceeding the step budget raises a loud panic (there is no matching C++
 /// output -- a runaway is a diagnostic, not a value).
+// WALKER: evaluator -- interprets every IR node; default raises InterpUnsupported(nodeName) = "not interpreted", safe because test interp / REPL then skip (M0 parity) or fall back to the compiled lane
 let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
+    // TAILCALLS-OFF: grows with the depth of nested expressions and of the program's own recursion; the stack
+    // guard answers with the run-time panic BL8017 (the PROGRAM ran out of stack), never a dead process.
+    if not (Blade.StackGuard.sufficient ()) then raise (InterpPanic ("BL8017", Blade.StackGuard.programOverflowMessage, None, 0))
     st.Steps <- st.Steps + 1L
     if st.Steps > st.Limits.MaxSteps then
         raise (InterpPanic ("BL8005", "interpreter step budget exceeded", None, 0))
@@ -641,11 +751,15 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                          | SFloat data when data.Length = k -> data
                          | _ -> raise (InterpUnsupported "rand.categorical_at weights are not a dense Float64 pool of the pinned extent"))
                     | _ -> raise (InterpUnsupported "rand.categorical_at weights did not evaluate to an array")
-                VInt (RandMirror.drawsCategoricalAt kind key stream index w 1).[0]
+                VInt ((RandMirror.drawsCategoricalAt kind key stream index w 1)[0])
             | None ->
-                match (if pars.IsEmpty then RandMirror.drawAtOneUnchecked kind key stream index else None) with
-                | Some v -> VFloat v
-                | None -> VFloat (RandMirror.drawsAt kind key stream index (pars |> List.map toF64) 1).[0]
+                // A Float32 sample (the _f32 kind): the Float64 sample of the same address, converted (RandMirror.f32Of).
+                let (baseKind, is32) = Blade.Rand.Elaborate.splitWidth kind
+                let d =
+                    match (if pars.IsEmpty then RandMirror.drawAtOneUnchecked baseKind key stream index else None) with
+                    | Some v -> v
+                    | None -> (RandMirror.drawsAt baseKind key stream index (pars |> List.map toF64) 1)[0]
+                if is32 then VFloat32 (RandMirror.f32Of baseKind d) else VFloat d
         | _ -> raise (InterpUnsupported "malformed IRRandAt")
 
     // `&&` / `||` short-circuit exactly like the emitted C++ (CodeGen.fs:782):
@@ -701,17 +815,25 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                 buildGroupKeysValue st env keys ty
             | IRSegments (offsets, _) -> segmentsValue offsets
             | IRSegmentsGrid bounds -> segmentsGridValue bounds
+            // reading A (BLADE_INTERP_READING=binding): an uncomputed array
+            // value is evaluated where it is bound
+            | _ when st.Reading = ReadingAtBinding -> forceAtBinding st (evalExpr st env value)
             | _ -> evalExpr st env value
         // Copy semantics for assignable array lets initialized from an
         // existing array (`let mut a = Z` -- st.MutableArrayLets): deep-copy
         // the store so mutations through `a` never corrupt `Z`, mirroring
         // CodeGen's fresh-alloc + pool-copy (genVarAliasBinding). Only an
-        // IRVar initializer aliases; ragged stores keep the historical alias
-        // (matching the C++ side's dense-only guard).
+        // IRVar initializer aliases; EVERY storage class copies its cells --
+        // dense, compact, ragged, dependent-index and grouped stores too
+        // (formalism 2.7; design-finding note 2).
         let v =
             match value, v with
-            | IRVar _, VArray ba when Set.contains id st.MutableArrayLets
-                                      && isDenseCopyableArray ba ->
+            | IRVar _, VCompound cv when Set.contains id st.MutableArrayLets ->
+                VCompound { cv with Data = copyStore cv.Data }
+            // A keyed array: its own cells, the immutable key table shared.
+            | IRVar _, VSparse sv when Set.contains id st.MutableArrayLets ->
+                VSparse { sv with Data = copyStore sv.Data }
+            | IRVar _, VArray ba when Set.contains id st.MutableArrayLets ->
                 VArray (copyBladeArray ba)
             // A block / function-body assignable alias of a DEFERRED array is
             // a forcing use of its source, the copy made here (CodeGen's
@@ -722,7 +844,9 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
             | IRVar (_, vty), VDeferred _ when Set.contains id st.MutableArrayLets
                                                && (match stripUnits vty with ArrayElem _ -> true | _ -> false) ->
                 (match forceValue st env v with
-                 | VArray ba when isDenseCopyableArray ba -> VArray (copyBladeArray ba)
+                 | VArray ba -> VArray (copyBladeArray ba)
+                 | VCompound cv -> VCompound { cv with Data = copyStore cv.Data }
+                 | VSparse sv -> VSparse { sv with Data = copyStore sv.Data }
                  | fv -> fv)
             | _ -> v
         envBind env id v |> ignore
@@ -785,7 +909,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         // where it is -- as the compiled lanes resolve it; it used to project
         // the suspension itself (BL8003 "tuple projection index out of range").
         | VDeferred (IRTuple es, denv) when not isFlat && i >= 0 && i < es.Length ->
-            evalExpr st denv es.[i]
+            evalExpr st denv (es[i])
         | VDeferred _ ->
             let v' = forceValue st env v
             if isFlat then projectFlat v' i else projectStruct v' i
@@ -801,7 +925,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         evalExpr st env tuple   // decons is a no-op; projection does the work
 
     | IRStructLit (typeName, fields) ->
-        let fs = fields |> List.map (fun (n, e) -> (n, evalExpr st env e)) |> Array.ofList
+        let fs = fields |> List.map (fun (n, e) -> (n, forceLiteralMember st env (evalExpr st env e))) |> Array.ofList
         VStruct (typeName, fs)
 
     | IRFieldAccess (obj, field) ->
@@ -828,6 +952,9 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         // conversion into `int32_t` / `float`).
         let v = match target with IRVar (_, ty) -> coerceScalarTo ty v | _ -> v
         evalAssign st env target v
+        // reading B's clock (InterpState.WriteEpoch): counted in every reading,
+        // read only by reading B
+        st.WriteEpoch <- st.WriteEpoch + 1L
         VUnit
 
     | IRForRange (vid, lo, hi, body) ->
@@ -847,6 +974,9 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         (try
             while i < hiV do
                 cell.V <- VInt i
+                // the counter is rebound in place: reading B's clock counts it
+                // as a write (InterpState.WriteEpoch)
+                st.WriteEpoch <- st.WriteEpoch + 1L
                 evalExpr st env body |> ignore
                 i <- i + 1L
          with InterpBreak -> ())
@@ -859,7 +989,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     | IRReplayRow _ ->
         // Run.fs skips every print-replay binding (IR.isRecReplayBinding):
         // the interpreter keeps the trajectory whole and prints it as written.
-        failwith "internal: a print-replay row reached the interpreter (its binding is skipped)"
+        Blade.Failure.internalError "interpreter" "a print-replay row reached the interpreter (its binding is skipped)"
 
     | IRConstraintCheck (cond, code, message, span) ->
         // `if (!(cond)) blade_rt::panic(code, message, file, line)`
@@ -928,11 +1058,25 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     | IRGuard (cond, body) ->
         // Defer iff the guard's LEAF body is a computation -- genGuardBinding's
         // leafIsComputation recursion (CodeGen.fs:9019, nested guards peel).
+        // WALKER: spine -- follows a nested `guard` chain to its leaf body; default isDeferredOperand(leaf) = "the leaf's own deferral", safe because evalExpr's IRGuard arm then mirrors genGuardBinding.leafIsComputation (same list)
         let rec leafIsComp e =
             match e with
             | IRGuard (_, inner) -> leafIsComp inner
             | _ -> isDeferredOperand env e
         if leafIsComp body then VDeferred (expr, env)
+        elif (match stripUnits (typeOf body) with ArrayElem _ -> true | _ -> false) then
+            // An ARRAY-valued guard over a stored or computed array (lane x3; a
+            // block / function-body let, a tuple member): formalism 10.4,
+            // `guard(p, c)` is c where p holds, else the zero-filled array of c's
+            // shape and element type -- never a scalar 0.0. The body is read
+            // first and the condition after it, as Loops.forceGuard's concrete
+            // arm and the C++ lane's genComputeGuardBinding do.
+            let bodyVal = evalExpr st env body
+            if toBoolV (evalExpr st env cond) then bodyVal
+            else
+                match bodyVal with
+                | VArray a -> VArray (ArrayOps.allocDense a.ElemType a.IndexTypes a.Extents)
+                | _ -> raise (InterpUnsupported "guard: an array-typed body evaluated to no array")
         elif toBoolV (evalExpr st env cond) then evalExpr st env body
         else
             // The false arm: the renderer's type-appropriate zero, derived from
@@ -991,12 +1135,12 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                  Blade.Display.Frame.jsonNumber (Blade.Interp.CppFormat.formatFloat32Shortest x) (float x)
              let elemStr (store: Store) (i: int) : string =
                  match store with
-                 | SFloat a -> jsonF a.[i]
-                 | SFloat32 a -> jsonF32 a.[i]
-                 | SInt a -> string a.[i]
-                 | SInt32 a -> string a.[i]
+                 | SFloat a -> jsonF (a[i])
+                 | SFloat32 a -> jsonF32 (a[i])
+                 | SInt a -> string (a[i])
+                 | SInt32 a -> string (a[i])
                  | SObj vs ->
-                     (match vs.[i] with
+                     (match vs[i] with
                       | VFloat f -> jsonF f
                       | VFloat32 f -> jsonF32 f
                       | VInt n -> string n
@@ -1006,28 +1150,28 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
              let sb = System.Text.StringBuilder()
              (match rank, ba.Data with
               | 1, store ->
-                  let n = int ba.Extents.[0]
+                  let n = int (ba.Extents[0])
                   sb.Append '[' |> ignore
                   for i in 0 .. n - 1 do
                       if i > 0 then sb.Append ',' |> ignore
                       sb.Append(elemStr store i) |> ignore
                   sb.Append ']' |> ignore
               | 2, SNested rows ->
-                  let nr = int ba.Extents.[0]
-                  let nc = int ba.Extents.[1]
+                  let nr = int (ba.Extents[0])
+                  let nc = int (ba.Extents[1])
                   sb.Append '[' |> ignore
                   for i in 0 .. nr - 1 do
                       if i > 0 then sb.Append ',' |> ignore
                       sb.Append '[' |> ignore
                       for j in 0 .. nc - 1 do
                           if j > 0 then sb.Append ',' |> ignore
-                          sb.Append(elemStr rows.[i] j) |> ignore
+                          sb.Append(elemStr (rows[i]) j) |> ignore
                       sb.Append ']' |> ignore
                   sb.Append ']' |> ignore
               | 2, store ->
                   // Flat row-major backing (computed rank-2 results).
-                  let nr = int ba.Extents.[0]
-                  let nc = int ba.Extents.[1]
+                  let nr = int (ba.Extents[0])
+                  let nc = int (ba.Extents[1])
                   sb.Append '[' |> ignore
                   for i in 0 .. nr - 1 do
                       if i > 0 then sb.Append ',' |> ignore
@@ -1088,9 +1232,17 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         evalArrayNode st env expr
 
     // ---- M2 dense array literal: materialize eagerly via ArrayOps (no nest, no
-    //      backend needed). Elements evaluate left-to-right, then pack/nest.
+    //      backend needed). Elements evaluate left-to-right, then pack/nest. A
+    //      ROW that is a deferred map (`[e, a]`) is forced (forceLiteralMember).
     | IRArrayLit (elements, arrType) ->
-        let elemVals = elements |> List.map (evalExpr st env)
+        // A stored row's cells are COPIED, as the generated code copies them: a
+        // later write to the literal never reaches the row it was built from.
+        let elemVals =
+            elements |> List.map (fun e ->
+                match e, forceLiteralMember st env (evalExpr st env e) with
+                | IRArrayLit _, v -> v
+                | _, VArray row -> VArray (copyBladeArray row)
+                | _, v -> v)
         VArray (ArrayOps.arrayLitFromValues arrType elemVals)
 
     // ---- M2 virtual-array sources (range / reverse / blocked): no standalone
@@ -1104,10 +1256,26 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     //      deferred array input first, then delegate to ArrayOps (state-free -- it
     //      takes only the array + evaluated indices).
     | IRIndex (arrExpr, indices, _) ->
-        (match forceValue st env (evalExpr st env arrExpr) with
+        // a read whose result is a SCALAR keeps nothing of the array, so a
+        // private-memo slot may serve it in place (ForceCell); a partial read
+        // is a view of the array's storage and takes the copying force
+        let av = evalExpr st env arrExpr
+        let forced =
+            match av with
+            | VDeferred _ | VLoopObj _ ->
+                let cellRead =
+                    match (try Some (stripUnits (typeOf expr)) with ex when not (Blade.Failure.mustSurface ex) -> None) with
+                    | Some (ArrayElem _) | None -> false
+                    | Some _ -> true
+                (match st.Hooks with
+                 | Some h when cellRead -> h.ForceCell st env av
+                 | _ -> forceValue st env av)
+            | _ -> av
+        (match forced with
          | VArray ba ->
              let idxVals = indices |> List.map (evalExpr st env)
              ArrayOps.indexArray ba idxVals
+         | VCompound _ | VSparse _ -> evalTabulatedIndex st env forced indices
          | _ -> evalArrayNode st env expr)   // streamed / non-array source -> backend
     | IRCurry (arrExpr, idxExpr, _) ->
         (match forceValue st env (evalExpr st env arrExpr) with
@@ -1146,7 +1314,14 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         | Some n -> VInt n
         | None ->
         (match forceValue st env v0 with
-         | VArray ba when dim >= 0 && dim < ba.Extents.Length -> VInt ba.Extents.[dim]
+         | VArray ba when dim >= 0 && dim < ba.Extents.Length ->
+             // G295: `dim` is a RECORD position; Extents is by PHYSICAL axis
+             // (a compact group spans several) -- the compiled lanes' rule
+             let axis =
+                 if ba.Extents.Length > ba.IndexTypes.Length then
+                     recordPhysicalAxis ba.IndexTypes dim |> Option.defaultValue dim
+                 else dim
+             VInt (ba.Extents[if axis < ba.Extents.Length then axis else dim])
          | VCompound cv -> VInt cv.Cardinality
          | VSparse sv -> VInt sv.Cardinality
          | _ -> raise (InterpUnsupported "IRExtent"))
@@ -1209,11 +1384,21 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     // Lowering.resolveUnseededSeedsModule replaces every one before the
     // optimizer (gap G74): reaching the interpreter is an internal error.
     | IRUnseededSeed _ -> raise (InterpUnsupported "internal: an unresolved unseeded-fold seed (IRUnseededSeed)")
+    // The guarded seed evaluates its seed; the fold it seeds tests its cell
+    // count (Loops' IRReduceCompute arm; design-finding note 4).
+    | IRNonEmptySeed s -> evalExpr st env s
 
     // The let-rec buffer whose zero fill the desugar proved dead (IR.IRUninit;
     // formalism 7.5). The compiled lanes leave it unfilled; zeros here are
     // what the old fill wrote, and no read can tell them apart -- every cell
     // is written before it is read, which is the license the node carries.
+    | IRUninit (ArrayElem ({ IndexTypes = { Extent = IRSparseKeys (SkDomain plan) } :: trailing } as at)) ->
+        let keys = Blade.Types.enumerateDomain plan |> Array.ofList
+        let rankOf, card = ArrayOps.buildSparseIndex keys
+        let stride = trailing |> List.fold (fun n ix -> n * Option.get (Blade.IRPrint.tryEvalIntIR ix.Extent)) 1L
+        let pool = ArrayOps.allocDense at.ElemType [] [|card * stride|]
+        VSparse { ElemType = at.ElemType; IndexTypes = at.IndexTypes; LeadRank = plan.Levels.Length
+                  Keys = keys; RankOf = rankOf; Cardinality = card; TrailingStride = stride; Data = pool.Data }
     | IRUninit (ArrayElem at) ->
         let extents =
             at.IndexTypes
@@ -1245,6 +1430,40 @@ and private forceTupleMember (st: InterpState) (v: Value) : Value =
          | r -> forceTupleMember st r)
     | VTuple vs when vs |> Array.exists (fun x -> x.IsVDeferred || x.IsVTuple) ->
         VTuple (vs |> Array.map (forceTupleMember st))
+    | v -> v
+
+/// One member of an array or struct LITERAL. A literal is an eager array
+/// operation, so a whole deferred map in it (`[e, a]`, `P { v = e }`) is forced
+/// under its own name (formalism 10.2), as CodeGen's
+/// collectDeferredPositionalReads notes it; a tuple member evaluates its copies.
+/// A function value (a suspended `f >> g`) is a value already.
+and private forceLiteralMember (st: InterpState) (env: Env) (v: Value) : Value =
+    match v with
+    | VDeferred (IRCompose _, _) -> v
+    | VDeferred _ -> forceValue st env v
+    | VTuple _ -> forceTupleMember st v
+    | v -> v
+
+/// Reading A (BLADE_INTERP_READING=binding): the value a binding holds, with
+/// every uncomputed ARRAY in it evaluated now -- a suspension of array (or
+/// computation) type is forced; a deferred tuple has each member evaluated,
+/// recursively. A function value (`f >> g`, a composed loop object) and a
+/// loop object stay as they are: they are recipes, not borrowers (COMMON R2).
+and forceAtBinding (st: InterpState) (v: Value) : Value =
+    let forceable (e: IRExpr) =
+        match (try Some (stripUnits (typeOf e)) with _ -> None) with
+        | Some (ArrayElem _) | Some (IRTComputation _) | Some (IRTTuple _) -> true
+        | _ -> false
+    match v with
+    | VDeferred (IRCompose _, _) | VDeferred (IRComposeObj _, _) -> v
+    | VDeferred (IRTuple es, denv) ->
+        VTuple (es |> List.map (fun e -> forceAtBinding st (evalExpr st denv e)) |> Array.ofList)
+    | VDeferred (e, denv) when forceable e ->
+        (match forceValue st denv v with
+         | VDeferred _ as still -> still   // no force form: leave it (never loop)
+         | r -> forceAtBinding st r)
+    | VTuple vs when vs |> Array.exists (fun x -> x.IsVDeferred || x.IsVTuple) ->
+        VTuple (vs |> Array.map (forceAtBinding st))
     | v -> v
 
 /// Reify a callable id as a closure value, snapshotting the current frame's
@@ -1328,9 +1547,14 @@ and evalCall (st: InterpState) (callable: IRCallable) (captures: Map<IRId, Value
     // A HoistFrame helper (a kernel-invariant hoist, a G239 read helper) is
     // inline code of its caller: it is not a call level against the depth
     // budget either (it never recurses).
+    // TAILCALLS-OFF: one interpreter call level per Blade call; guarded by StackGuard (BL8017, located at the
+    // calling function's declaration by the handler below), and by the call-depth budget under it.
+    if not (Blade.StackGuard.sufficient ()) then raise (InterpPanic ("BL8017", Blade.StackGuard.programOverflowMessage, None, 0))
     if callable.HoistFrame.IsNone then st.Depth <- st.Depth + 1
     if st.Depth > st.Limits.MaxDepth then
-        raise (InterpPanic ("BL8002", $"interpreter call depth budget exceeded ({st.Limits.MaxDepth})", None, 0))
+        // the SAME line as the stack guard and the compiled lanes (the budget, InterpLimits.MaxDepth, is a
+        // ceiling on the same failure, not a different one)
+        raise (InterpPanic ("BL8017", Blade.StackGuard.programOverflowMessage, None, 0))
     // Shadow-stack frame at body entry, named by the Blade function -- the SAME
     // string CodeGen pushes via BLADE_FRAME (CodeGen.fs:9342/9392). Pushed AFTER
     // the depth guard (an over-budget call never ran a C++ body, so it pushed no
@@ -1359,10 +1583,11 @@ and evalCall (st: InterpState) (callable: IRCallable) (captures: Map<IRId, Value
                             $"arity mismatch calling '{callable.Name}' (expected {(List.length ps)}, got {(List.length args)})",
                             None, 0))
     List.iter2 (fun (p: IRParam) (a: Value) -> envBind frame p.VarId (coerceScalarTo p.Type a) |> ignore) ps args
-    // A capture-free callable is a function body (see FunctionCallDepth). Not
-    // restored on a panic path: an escaping InterpPanic ends the run.
-    let isFunctionBody = List.isEmpty callable.Captures
-    if isFunctionBody then st.FunctionCallDepth <- st.FunctionCallDepth + 1
+    // EVERY callable body is a function body (see FunctionCallDepth; rule (c),
+    // L12, L14, L18, L22): a lambda's, a block-local function's and a read
+    // helper's too, whatever its captures. Not restored on a panic path: an
+    // escaping InterpPanic ends the run.
+    st.FunctionCallDepth <- st.FunctionCallDepth + 1
     // THE GUARD LOCATION RULE (gap G76), the compiled lanes' `declPanicArgs` /
     // `declLocArgs`: an unlocated runtime GUARD (empty reduce, key / shape /
     // extent check, non-exhaustive match) raised in the body of a callable the
@@ -1384,11 +1609,13 @@ and evalCall (st: InterpState) (callable: IRCallable) (captures: Map<IRId, Value
             let r = evalExpr st frame callable.Body
             // A function body hands its caller a VALUE: a returned deferred
             // ARRAY (a projected member of a module tuple: G190 (d), round 4
-            // wave 8) is forced HERE, while the force is still private
-            // (FunctionCallDepth > 0), never at the caller as a module force
-            // that would register and print the map (Codex diff review).
+            // wave 8; a lambda returning a captured module map: S5 A.2 row
+            // 14, L22 "a function result is a value") is forced HERE, while
+            // the force is still private (FunctionCallDepth > 0), never at the
+            // caller as a module force that would register and print the map
+            // (Codex diff review).
             match r with
-            | VDeferred (e, _) when isFunctionBody && (try (match stripUnits (typeOf e) with ArrayElem _ -> true | _ -> false) with _ -> false) ->
+            | VDeferred (e, _) when (try (match stripUnits (typeOf e) with ArrayElem _ -> true | _ -> false) with ex when not (Blade.Failure.mustSurface ex) -> false) ->
                 forceValue st frame r
             | r -> r
         with
@@ -1397,7 +1624,7 @@ and evalCall (st: InterpState) (callable: IRCallable) (captures: Map<IRId, Value
             let s = if s.StartLine > 0 then s else Blade.IR.declSpanOf callable.SourceName
             if s.StartLine > 0 && s.File.IsSome then raise (InterpPanic (code, msg, s.File, s.StartLine))
             else raise (InterpPanic (code, msg, None, -1))
-    if isFunctionBody then st.FunctionCallDepth <- st.FunctionCallDepth - 1
+    st.FunctionCallDepth <- st.FunctionCallDepth - 1
     if not inlineHoist then popFrame st
     if not inlineHoist then st.Depth <- st.Depth - 1
     // A NAMED function converts at `return` to its declared type's width, as
@@ -1471,8 +1698,8 @@ and tryMatch (env: Env) (scrut: Value) (pat: IRPattern) : bool =
             // made `h :: t` on a pair a type-lie no compiled lane could
             // reproduce. A 1-element scrutinee has no remainder at all, so
             // cons does not match it.
-            let tail = if els.Length = 2 then els.[1] else VTuple els.[1..]
-            tryMatch env els.[0] hp && tryMatch env tail tp
+            let tail = if els.Length = 2 then els[1] else VTuple (els[1..])
+            tryMatch env (els[0]) hp && tryMatch env tail tp
         | _ -> false
     | IRPatVariant (_, tag, innerOpt, _) ->
         // Dispatch by tag (= hash constructorName), matching construction above.
@@ -1483,6 +1710,78 @@ and tryMatch (env: Env) (scrut: Value) (pat: IRPattern) : bool =
             | Some ip, Some pv -> tryMatch env pv ip
             | Some ip, None -> tryMatch env VUnit ip
         | _ -> false
+
+/// Evaluate a full tabulated key as ONE value. Literal tuples, tuple-valued
+/// blocks, calls and variables all have the same contract. Partial sentinels
+/// remain the read dispatcher's responsibility; they cannot become zero keys.
+and evalFullTabulatedKey (st: InterpState) (env: Env) (rank: int) (key: IRExpr) : int64[] =
+    let values =
+        match evalExpr st env key with
+        | VTuple vs when vs.Length = rank -> vs
+        | (VInt _ | VInt32 _) as v when rank = 1 -> [| v |]
+        | _ -> raise (InterpUnsupported "a tabulated access requires a full key")
+    values |> Array.map (function
+        | VInt n -> n
+        | VInt32 n -> int64 n
+        | _ -> raise (InterpUnsupported "a tabulated key requires integer coordinates"))
+
+/// Read an already evaluated tabulated base. Core and the loop backend share
+/// this dispatcher, so routing a sparse/compound value never evaluates its
+/// base a second time (nor any key expressions inside that base).
+// WALKER: evaluator -- evaluates one keyed read; a key it cannot classify as partial is evaluated whole by evalFullTabulatedKey, and any other base raises InterpUnsupported, safe because the differential reports it
+and evalTabulatedIndex (st: InterpState) (env: Env) (value: Value) (indices: IRExpr list) : Value =
+    let full rank (indexTypes: IRIndexType list) scalar row =
+        match indices with
+        | key :: trailing ->
+            let coords = evalFullTabulatedKey st env rank key
+            let concrete = trailing |> List.filter (function IRLit IRLitUnit -> false | _ -> true)
+            match concrete, indexTypes.Tail with
+            | [], [] -> scalar coords 0L
+            | [t], [_] -> scalar coords (toI64 (evalExpr st env t))
+            | [], [_] -> row coords
+            | _ -> raise (InterpUnsupported "multiple trailing axes on a tabulated read")
+        | [] -> raise (InterpUnsupported "a tabulated read requires a key")
+    match value with
+    | VCompound cv ->
+        full cv.LeadRank cv.IndexTypes (ArrayOps.compoundFullScalar cv) (ArrayOps.compoundRow cv)
+    | VSparse sv ->
+        let packed =
+            match sv.LeadRank, indices with
+            | 1, first :: rest when (match typeOf first with IRTTuple _ -> false | _ -> true) ->
+                IRTuple [first] :: rest
+            | _ -> indices
+        let partial =
+            match packed with
+            | IRTuple coords :: trailing ->
+                match classifyCompoundIndexTuple sv.LeadRank coords with
+                | CompoundPartial (pinned, freePos) -> Some (pinned, freePos, trailing)
+                | CompoundFull -> None
+            | _ -> None
+        match partial with
+        | Some (pinned, freePos, trailing) ->
+            if not trailing.IsEmpty then
+                raise (InterpUnsupported "partial sparse indexing with supplied trailing indices")
+            let pinnedVals = pinned |> List.map (fun (pos, c) -> (pos, toI64 (evalExpr st env c)))
+            ArrayOps.sparsePartial sv pinnedVals freePos
+        | None -> full sv.LeadRank sv.IndexTypes (ArrayOps.sparseFullScalar sv) (ArrayOps.sparseRow sv)
+    | _ -> raise (InterpUnsupported "a tabulated read requires a sparse or compound value")
+
+/// Store order is RHS (already evaluated), base, key, then trailing offset.
+and private evalTabulatedStoreKey (st: InterpState) (env: Env) rank trailingDims stride indices =
+    match indices with
+    | key :: trailing ->
+        let coords = evalFullTabulatedKey st env rank key
+        let offset =
+            match trailing, trailingDims with
+            | [], 0 -> 0L
+            | [t], 1 ->
+                let offset = toI64 (evalExpr st env t)
+                if offset < 0L || offset >= stride then
+                    raise (InterpPanic ("BL8006", "index out of bounds", None, 0))
+                offset
+            | _ -> raise (InterpUnsupported "a tabulated store requires all trailing subscripts")
+        coords, offset
+    | [] -> raise (InterpUnsupported "a tabulated store requires a full key")
 
 /// Write `v` through an assignment target's cell. Locals write their existing
 /// cell (aliasing/closure-visible); a struct field mutates in place.
@@ -1496,10 +1795,12 @@ and evalAssign (st: InterpState) (env: Env) (target: IRExpr) (v: Value) : unit =
         match evalExpr st env obj with
         | VStruct (_, fields) ->
             match fields |> Array.tryFindIndex (fun (n, _) -> n = field) with
-            | Some i -> let (n, _) = fields.[i] in fields.[i] <- (n, v)
+            | Some i -> let (n, _) = fields[i] in fields[i] <- (n, v)
             | None -> raise (InterpPanic ("BL8003", $"no field '{field}' on struct", None, 0))
         | _ -> raise (InterpUnsupported "assignment to non-struct field target")
     | LVIndex (arrExpr, indices) ->
+        // An array-valued RHS is a value at the store, including a deferred map.
+        let v = forceValue st env v
         // Array element assignment: force the target array to concrete form, then
         // write through the coordinate path (ArrayOps.writeIndexed mutates in
         // place -- the C++ `arr[i][j]... = v` store for a dense target, the
@@ -1508,33 +1809,20 @@ and evalAssign (st: InterpState) (env: Env) (target: IRExpr) (v: Value) : unit =
          | VArray ba ->
              let coords = indices |> List.map (fun e -> toI64 (evalExpr st env e))
              ArrayOps.writeIndexed ba coords v
+         | VCompound cv ->
+             let key, offset = evalTabulatedStoreKey st env cv.LeadRank (cv.IndexTypes.Length - 1) cv.TrailingStride indices
+             let r = ArrayOps.compoundLinearize cv key
+             let compact =
+                 { ElemType = cv.ElemType; IndexTypes = []
+                   Extents = [| cv.Cardinality * cv.TrailingStride |]; Data = cv.Data }
+             ArrayOps.writeCell compact [int64 r * cv.TrailingStride + offset] v
          | VSparse sv ->
-             // Sparse::operator() writes an EXISTING key's compact cell. Keep
-             // the same backing store (formal/ordinary aliases share it), not
-             // sparseToDense's copy; partial reads remain independent gathers.
-             let packed =
-                 match sv.LeadRank, indices with
-                 | 1, first :: rest when (match first with IRTuple _ -> false | _ -> true) -> IRTuple [first] :: rest
-                 | _ -> indices
-             match packed with
-             | IRTuple coords :: trailing when coords.Length = sv.LeadRank ->
-                 match classifyCompoundIndexTuple sv.LeadRank coords with
-                 | CompoundFull ->
-                     if sv.IndexTypes.Length <> 1 || sv.TrailingStride <> 1L || not trailing.IsEmpty then
-                         raise (InterpUnsupported "sparse assignment with trailing axes/indices is not supported")
-                     // evalExpr already evaluated the RHS, then the target
-                     // above; evaluate packed key coordinates once in order,
-                     // before key lookup. No trailing offset is admitted.
-                     let key = coords |> List.map (fun e -> toI64 (evalExpr st env e)) |> Array.ofList
-                     let r = ArrayOps.sparseLinearize sv key
-                     let compact =
-                         { ElemType = sv.ElemType
-                           IndexTypes = []
-                           Extents = [| sv.Cardinality * sv.TrailingStride |]
-                           Data = sv.Data }
-                     ArrayOps.writeCell compact [int64 r] v
-                 | CompoundPartial _ -> raise (InterpUnsupported "partial/wildcard sparse assignment is not supported")
-             | _ -> raise (InterpUnsupported "sparse assignment requires a full packed key")
+             let key, offset = evalTabulatedStoreKey st env sv.LeadRank (sv.IndexTypes.Length - 1) sv.TrailingStride indices
+             let r = ArrayOps.sparseLinearize sv key
+             let compact =
+                 { ElemType = sv.ElemType; IndexTypes = []
+                   Extents = [| sv.Cardinality * sv.TrailingStride |]; Data = sv.Data }
+             ArrayOps.writeCell compact [int64 r * sv.TrailingStride + offset] v
          | _ -> raise (InterpUnsupported "IRAssign to non-array index target"))
     | LVOther _ -> raise (InterpUnsupported "IRAssign to non-lvalue target")
 
@@ -1559,18 +1847,18 @@ and private segmentsValue (offsets: int64 list) : Value =
 /// The grid grouping's value: tile-major member order, each position carrying
 /// its (i, j) coordinate (genSegmentsGridBinding's twin).
 and private segmentsGridValue (bounds: int64 list list) : Value =
-    let b0, b1 = Array.ofList bounds.[0], Array.ofList bounds.[1]
+    let b0, b1 = Array.ofList (bounds[0]), Array.ofList (bounds[1])
     let coords = ResizeArray<int64 list>()
     let offs = ResizeArray<int64>()
     offs.Add 0L
     for t0 in 0 .. b0.Length - 2 do
         for t1 in 0 .. b1.Length - 2 do
-            for i in b0.[t0] .. b0.[t0 + 1] - 1L do
-                for j in b1.[t1] .. b1.[t1 + 1] - 1L do
+            for i in b0[t0] .. b0[t0 + 1] - 1L do
+                for j in b1[t1] .. b1[t1 + 1] - 1L do
                     coords.Add [ i; j ]
             offs.Add (int64 coords.Count)
-    let n1 = b1.[b1.Length - 1]
-    let members = coords |> Seq.map (fun c -> c.[0] * n1 + c.[1]) |> Array.ofSeq
+    let n1 = b1[b1.Length - 1]
+    let members = coords |> Seq.map (fun c -> c[0] * n1 + c[1]) |> Array.ofSeq
     VGroupKeys { Offsets = offs.ToArray(); Members = members; Coords = Some (coords.ToArray()) }
 
 and private buildGroupKeysValue (st: InterpState) (env: Env) (keys: IRExpr list) (ty: IRType) : Value =
@@ -1583,6 +1871,15 @@ and private buildGroupKeysValue (st: InterpState) (env: Env) (keys: IRExpr list)
             // `__ki < keys.idx->cardinality` (sql-group-by/027).
             | VCompound cv -> ArrayOps.compoundToDense cv
             | _ -> raise (InterpUnsupported "group_keys: key operand is not an array"))
+    // G283: every key component as long as the first (BL8011), the compiled
+    // lanes' check before the key passes
+    (match keyArrs with
+     | k0 :: rest ->
+         let n0 = if k0.Extents.Length = 0 then 0L else k0.Extents[0]
+         for k in rest do
+             if k.Extents.Length = 0 || k.Extents[0] <> n0 then
+                 raise (InterpPanic ("BL8011", "co-iteration extent mismatch", None, 0))
+     | [] -> ())
     let gkCase =
         if List.length keys > 1 then ArrayOps.GKDynamic
         else
@@ -1593,7 +1890,7 @@ and private buildGroupKeysValue (st: InterpState) (env: Env) (keys: IRExpr list)
                 match ngroupsOpt, enumValuesOpt with
                 | None, _ -> ArrayOps.GKDynamic
                 | Some ng, None -> ArrayOps.GKPositional ng
-                | Some ng, Some values -> ArrayOps.GKEnum (values |> List.map enumValueToValue |> Array.ofList)
+                | Some _, Some values -> ArrayOps.GKEnum (values |> List.map enumValueToValue |> Array.ofList)
             | _ -> ArrayOps.GKDynamic
     VGroupKeys (ArrayOps.buildGroupKeys keyArrs gkCase)
 
@@ -1624,6 +1921,7 @@ let private checkArrayLitRowExtents (varName: string) (elements: IRExpr list) (a
                 (match ix.Extent with IRLit (IRLitInt n) -> Some n | _ -> None))
     let rank = declaredDims.Length
     let formatPath (path: int list) = path |> List.map (sprintf "[%d]") |> String.concat ""
+    // WALKER: evaluator -- walks only IRArrayLit nesting (codegen walkLeaves twin); default () = "full-rank scalar leaf, no row to guard", safe because checkArrayLitRowExtents guards every shorter-path computed row above
     let rec walk (path: int list) (e: IRExpr) : unit =
         match e with
         | IRArrayLit (children, _) ->
@@ -1639,9 +1937,9 @@ let private checkArrayLitRowExtents (varName: string) (elements: IRExpr list) (a
              | VArray row ->
                  subDims |> List.iteri (fun j dOpt ->
                      match dOpt with
-                     | Some n when j < row.Extents.Length && row.Extents.[j] <> n ->
+                     | Some n when j < row.Extents.Length && row.Extents[j] <> n ->
                          raise (InterpPanic ("BL8006",
-                                 $"array literal row {(formatPath path)} of '{varName}' has extent {row.Extents.[j]} in dim {j}, but the declared type expects {n}",
+                                 $"array literal row {(formatPath path)} of '{varName}' has extent {row.Extents[j]} in dim {j}, but the declared type expects {n}",
                                  None, 0))
                      | _ -> ())
              | _ -> ())
@@ -1672,6 +1970,9 @@ let rec evalBinding (st: InterpState) (env: Env) (b: IRBinding) : Value =
     // members (docs/plans/structural/07 §3.2; genSegmentsBinding's twin).
     | IRSegments (offsets, _) -> segmentsValue offsets
     | IRSegmentsGrid bounds -> segmentsGridValue bounds
+    // reading A (BLADE_INTERP_READING=binding): evaluated here, at the binding
+    | v when st.Reading = ReadingAtBinding && shouldDeferBinding env b.Type v ->
+        forceAtBinding st (VDeferred (b.Value, env))
     | v when shouldDeferBinding env b.Type v ->
         VDeferred (b.Value, env)
     // A let chain whose final value defers (CodeGen.genLetChainBinding emits
@@ -1705,11 +2006,14 @@ let rec evalBinding (st: InterpState) (env: Env) (b: IRBinding) : Value =
         // Copy semantics for assignable top-level array bindings whose
         // initializer references an existing array (`let U = Z`) -- the
         // differential twin of genVarAliasBinding's mut-copy path (every
-        // non-static let is assignable, IRBinding.IsMutable). Ragged stores
-        // keep the historical alias, matching the C++ dense-only guard.
+        // non-static let is assignable, IRBinding.IsMutable). Every storage
+        // class copies, ragged and dependent-index stores included.
         match b.Value, value with
-        | IRVar _, VArray ba when (b.IsMutable || Set.contains b.Id st.MutableArrayLets)
-                                  && isDenseCopyableArray ba ->
+        | IRVar _, VCompound cv when b.IsMutable || Set.contains b.Id st.MutableArrayLets ->
+            VCompound { cv with Data = copyStore cv.Data }
+        | IRVar _, VSparse sv when b.IsMutable || Set.contains b.Id st.MutableArrayLets ->
+            VSparse { sv with Data = copyStore sv.Data }
+        | IRVar _, VArray ba when b.IsMutable || Set.contains b.Id st.MutableArrayLets ->
             VArray (copyBladeArray ba)
         // A scalar binding holds its DECLARED width (`int32_t mx =
         // 2147483647L`, `float a = ...`).

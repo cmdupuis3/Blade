@@ -1,0 +1,20 @@
+// TEST: private-memo 071 the storage gate declines a map over a passed-through alias when the program writes elsewhere
+// Lead ruling L26, the reverse direction of 070: `pass` returns its parameter, so `u` IS `arr`'s storage and the
+// deferred map `g` over `u` reads `arr`. The program writes array storage (`other(0) = 100`), so `private-memo v1`
+// declines `g` (`pass` may return storage it does not allocate); the write reaches no storage `g` reads, so every
+// lane, with the memo on or off, prints the same values. (The program whose write goes to `arr` itself, an older
+// aliasing defect, ledger G364, is an inline case of tests/PrivateMemoTests.fs and src/CliSelfTests.fs.)
+type I = Idx<4>
+let arr: Array<Int64 like I> = [1, 2, 3, 4]
+function pass(x: Array<Int64 like I>) -> Array<Int64 like I> = x
+let u = pass(arr) |> compute
+let g = method_for(u) <@> lambda(v) -> v * 10
+function rd(i: Nat<I>) -> Int64 = g(i)
+let a = rd(0)
+let mut other: Array<Int64 like I> = [0, 0, 0, 0]
+other(0) = 100
+let b = rd(0)
+let c = other(0)
+// EXPECT: a = 10
+// EXPECT: b = 10
+// EXPECT: c = 100

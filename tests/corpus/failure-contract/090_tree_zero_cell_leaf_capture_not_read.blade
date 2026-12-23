@@ -1,0 +1,19 @@
+// TEST: A Tree Over Zero Cells Never Reads A Later Leaf's Failing Capture
+// Survey S4 entry "Refusals that are (i) only" (G284, lifted by lane c); the owner's L18 (a kernel reads a
+// deferred map privately where a cell executes the read; nothing is forced at a traversal's prelude) and
+// RULING R3 (no failure from a read no evaluation reaches). Both leaves run over ZERO cells, so q's kernel
+// never executes its read of dd and nothing fails: the tree completes with empty results in every lane, and
+// dd does not print because only a kernel read it. (It was an (aborts) test while a leaf's captures were
+// forced at the traversal's prelude; before that it was refused, BL7004, behind the earlier leaf p.)
+let other: Array<Int64 like Idx<1>> = [0]
+let dd = method_for(other) <@> lambda(v) -> 6 / v
+// Migrated by design-finding note 4 (ruled 2026-12-19): the zero cells are data (a written Idx<0> / [] is BL3039).
+let n0 = Int64(floor(0.5))
+let e0 = 0..n0 |> compute
+let p = method_for(e0) <@> lambda(v) -> 8 / v
+let q = method_for(e0) <@> lambda(v) -> v + dd(0)
+let (s, t) = p <&> q |> compute
+// EXPECT: other = [0]
+// EXPECT: e0 = []
+// EXPECT: s = []
+// EXPECT: t = []

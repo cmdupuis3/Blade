@@ -1,8 +1,11 @@
-// TEST: comm on a symmetric pack fold the template cannot prove stays accepted
-// The all-arity template proves only an AC operator (+ * && ||); a max fold is
-// symmetric but outside it. The per-arity witness (N2) unrolls it and finds no
-// counterexample, so the claim keeps its triangular storage, and every read --
-// both triangles -- is the true max.
+// TEST: comm on a max pack fold is proved by the all-arity template
+// The all-arity template proves an AC operator (+ * && ||) and, since the
+// claim-residue round, a SELECTION BY ONE COMPARISON: `if head > f(tail) then
+// head else f(tail)` returns the larger of the two every time, a maximum
+// fold. (Before, the claim was only CONSISTENT: the per-arity witness, N2,
+// unrolled it at arities 2, 3, 4 and found no counterexample.) The claim
+// keeps its triangular storage, and every read -- both triangles -- is the
+// true max.
 function packmax(a: Poly<T^0>) where comm(a) -> T^0 = {
     match arity(a) with
     | 1 -> { let head :: tail = a

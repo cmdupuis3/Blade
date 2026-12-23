@@ -1,0 +1,8 @@
+// TEST: Private Memo Imported Map May Fail Aborts At Caller (aborts)
+// MODULE: Main
+module Main
+import MemoLib
+let a = MemoLib.rd(-1)
+let b = MemoLib.rd(1)
+let c = MemoLib.rd(2)
+// ABORT: integer division by zero

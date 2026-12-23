@@ -1,0 +1,20 @@
+// TEST: Relative Action Negated Operand Scalar Kernel
+// `method_for(v, -v)` reads ONE stable array through two views that differ
+// by a negation. The kernel is exactly commutative, exactly jointly
+// sign-even (k(-a, -b) = k(a, b)) and cannot fail, so k(v_j, -v_i) =
+// k(v_i, -v_j): the pair
+// space is symmetric bit for bit and the result is the packed SymIdx<2, I>
+// (formalism 8.3 "Relative views"; rule `relative-action v1`). The dense
+// ascription keeps the generic elaboration: the same cells, all nine.
+type I = Idx<3>
+let v: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let R1 = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let R2 = method_for(-v, v) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let R3 = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> 2.0 * (a * b) + 1.0 |> compute
+let D1: Array<Float64 like I, I> = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let D3: Array<Float64 like I, I> = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> 2.0 * (a * b) + 1.0 |> compute
+// EXPECT: R1 = [[-1.0, -2.0, -3.0], [-4.0, -6.0], [-9.0]]
+// EXPECT: R2 = [[-1.0, -2.0, -3.0], [-4.0, -6.0], [-9.0]]
+// EXPECT: R3 = [[-1.0, -3.0, -5.0], [-7.0, -11.0], [-17.0]]
+// EXPECT: D1 = [[-1.0, -2.0, -3.0], [-2.0, -4.0, -6.0], [-3.0, -6.0, -9.0]]
+// EXPECT: D3 = [[-1.0, -3.0, -5.0], [-3.0, -7.0, -11.0], [-5.0, -11.0, -17.0]]

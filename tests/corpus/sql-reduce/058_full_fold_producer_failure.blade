@@ -11,6 +11,7 @@ function early_c06_fold(a: Float64, b: Float64) -> Float64 = {
     a + Float64(1 / denom)
 }
 let total = reduce((method_for(M) <@> late_c06_producer), early_c06_fold, 7.0, axes = 2)
-// Canonical full producer materialization fails at the final9 before any fold.
-// A new interleaved route must refuse this case rather than report early_fold.
-// ABORT: late_c06_producer
+// The producer (at its final cell 9) and the fold kernel (at its first step) both divide by zero
+// (BL8013) in one statement; which is reported is unspecified (decision 6, 2026-12-08, R2), so
+// the test pins the code, not the frame.
+// ABORT: BL8013

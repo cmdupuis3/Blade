@@ -1,0 +1,10 @@
+// TEST: Structural Identity Chain Over Stored Alias
+// The root of a view is an identity, so the alias rule composes: B is Q (a
+// never-written stored alias), and a neutral chain over B is B.
+type I = Idx<2>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+function f(x: T^2, y: T^2) where comm(x, y) =
+    method_for(x, y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let B = Q
+let PB = f(Q, transpose(transpose(B, [0, 1]), [0, 1]))
+// EXPECT: PB = [[5.0, 11.0], [25.0]]

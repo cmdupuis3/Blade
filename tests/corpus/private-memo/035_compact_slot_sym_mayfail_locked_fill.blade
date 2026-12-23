@@ -1,0 +1,17 @@
+// TEST: private-memo 035 compact slot, Sym may-fail: a locked fill under an omp team
+// Decision-6 round, wave 3, group (iii) (lane c), lead ruling L25: the C++ lane's private memo holds a COMPACT pool
+// (SymIdx / AntisymIdx / HermitianIdx, the storage `allocate` gives the map's own index types), and a `__bfr` read of a
+// TOTAL map evaluates the kernel at that cell without building the map. Same values with BLADE_PRIVATE_MEMO=0.
+// `gs` divides, so a cell read evaluates the whole map (it may fail); the use is reachable from the omp kernel in
+// `par`: the compact slot fills under `#pragma omp critical(blade_memo_<id>)` and every cell reads it in place.
+// Lanes: C++ and the interpreter give these values.
+type J = Idx<6>
+type K = Idx<5>
+let v = method_for(range<J>) <@> lambda(i) -> i + 1 |> compute
+let gs = method_for(v, v) <@> lambda(a: Int64, b: Int64) where comm(a, b) -> 600 / (a + b)
+function h(q: Int64) -> Int64 = q + gs(4, 1) + gs(1, 4) + gs(2, 2)
+function par(xs: Array<Int64 like K>) -> Array<Int64 like K> = method_for(xs) <@> lambda(x) where omp(x: 1) -> h(x) |> compute
+let xs: Array<Int64 like K> = [1, 2, 3, 4, 5]
+let ys = par(xs)
+// EXPECT: xs = [1, 2, 3, 4, 5]
+// EXPECT: ys = [271, 272, 273, 274, 275]

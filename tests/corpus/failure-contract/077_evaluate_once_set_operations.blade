@@ -1,0 +1,23 @@
+// TEST: evaluate_once_set_operations
+// Decision-6 round, lane i (lead item 3), RULING R1 (a) / (e): the C++ materializer of this form spelled its
+// operand at every use, so a call operand ran several times (and wrote several times). An operand that calls or
+// may write is now bound once, in operand order, in every lane.
+// intersect and union. Before: C++ cnt = [21] after the intersect alone and [34] after the union; interpreter
+// cnt = [2] each (the LLVM lane declines both).
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+type Three = Idx<3>
+function bump3(c: mut Array<Int64 like One>) -> Array<Int64 like Three> = {
+    c(0) = c(0) + 1
+    let r: Array<Int64 like Three> = [c(0), c(0), c(0)]
+    r
+}
+let r1 = intersect(bump3(cnt), bump3(cnt))
+let r2 = union(bump3(cnt), bump3(cnt))
+// EXPECT: cnt = [4]
+// EXPECT: r1 = []
+// EXPECT: r2 = [3, 4]

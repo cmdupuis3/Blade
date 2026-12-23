@@ -8,12 +8,14 @@
 // Only a LITERAL carrier gives its members identities; a call result is opaque
 // (here both members are g), so distinct paths prove nothing: refused.
 // ============================================================================
+// (a function hands back a copy since 2026-12-16 unless the array was lent as `mut`, formalism 2.7,
+// G364: the alias here is made by a `mut` parameter)
 type A = Array<Float64 like Idx<2>>
 function bump(a: A, y: mut A) -> Float64 = {
     y(0) = 9.0
     a(0) + y(0)
 }
-function twice(a: A) -> (A, A) = (a, a)
+function twice(a: mut A) -> (A, A) = (a, a)
 let mut g: A = [1.0, 2.0]
 let pair = twice(g)
 let mut x = pair[1]

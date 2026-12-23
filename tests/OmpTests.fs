@@ -45,7 +45,7 @@ open Blade.Tests.Expect
 /// and `LinAlgTests.pinEnv`, and it works for the same reason: every gate it
 /// targets is read PER CALL, so a mid-process set takes effect immediately. A
 /// `null` value UNSETS the variable.
-let private pinEnv (name: string) (value: string) =
+let private pinEnv (name: string) (value: string | null) =
     let prior = System.Environment.GetEnvironmentVariable(name)
     System.Environment.SetEnvironmentVariable(name, value)
     { new System.IDisposable with
@@ -176,26 +176,32 @@ let private ompDepthCases : (string * string * string) list =
       // one level licensed of a two-row node is a plain `parallel for`, both
       // levels licensed is `collapse(2)`. Before the split, BOTH of these were
       // a hard BL3034 refusal (any where-clause + any tuple param).
+      // The tuple parameter takes ONE written 2-tuple operand (design-finding
+      // note 7: plain operands are never gathered into it), so each kernel
+      // has a plain parameter beside it and the operands are `((A, B), C)`.
       ("tuple_param_depth_1_no_collapse",
        "let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\n" +
        "let B: Array<Float64 like Idx<3>> = [10.0, 20.0, 30.0]\n" +
-       "let f = lambda(p: Tuple<2>) where omp(p: 1) -> p[0] * p[1]\n" +
-       "let m = object_for(f) <@> (A, B) |> compute\n",
+       "let C: Array<Float64 like Idx<2>> = [1.0, 2.0]\n" +
+       "let f = lambda(p: Tuple<2>, z) where omp(p: 1) -> p[0] * p[1] * z\n" +
+       "let m = object_for(f) <@> ((A, B), C) |> compute\n",
        "#pragma omp parallel for")
       ("tuple_param_depth_2_collapses",
        "let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\n" +
        "let B: Array<Float64 like Idx<3>> = [10.0, 20.0, 30.0]\n" +
-       "let f = lambda(p: Tuple<2>) where omp(p: 2) -> p[0] * p[1]\n" +
-       "let m = object_for(f) <@> (A, B) |> compute\n",
+       "let C: Array<Float64 like Idx<2>> = [1.0, 2.0]\n" +
+       "let f = lambda(p: Tuple<2>, z) where omp(p: 2) -> p[0] * p[1] * z\n" +
+       "let m = object_for(f) <@> ((A, B), C) |> compute\n",
        "#pragma omp parallel for collapse(2)")
       // The same licence reached through the NAMED-function eta wrapper, which
       // renames the params ONCE (to `__k<uid>_<i>`) before the tuple expansion
       // renames them again. The two remappings have to compose.
       ("tuple_param_named_function_depth_1",
-       "function f(p: Tuple<2>) where omp(p: 1) = p[0] * p[1]\n" +
+       "function f(p: Tuple<2>, z: Float64) where omp(p: 1) = p[0] * p[1] * z\n" +
        "let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\n" +
        "let B: Array<Float64 like Idx<3>> = [10.0, 20.0, 30.0]\n" +
-       "let m = object_for(f) <@> (A, B) |> compute\n",
+       "let C: Array<Float64 like Idx<2>> = [1.0, 2.0]\n" +
+       "let m = object_for(f) <@> ((A, B), C) |> compute\n",
        "#pragma omp parallel for") ]
 
 /// Comm-licensed parallel REDUCTIONS (Phase 2 of
@@ -217,12 +223,15 @@ let private ompDepthCases : (string * string * string) list =
 /// `comm` kernel body is the argument.
 let private g41Pre1 = "type I = Idx<37>\ntype K = Idx<2>\nlet mut G: Array<Float64 like K> = method_for(range<K>) <@> lambda(k) -> 0.0 |> compute\n"
 let private g41Pre2 = "type I = Idx<37>\ntype K = Idx<2>\nlet mut G: Array<Float64 like K, K> = method_for(range<K>, range<K>) <@> lambda(k, l) -> 0.0 |> compute\n"
-let private g41Fold (body: string) =
-    "let s = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> Float64(i) + G((0 : K), (0 : K)), lambda(a, b) where comm(a, b) -> " + body + ", 0.0)\n"
+/// The borrow round (2026-11-23): a WRITING fixture's map must not read what its fold kernel
+/// writes -- that traversal is refused (BL4005: the kernel writes storage the fold's uncomputed
+/// operand reads). Its map reads only the index; the kernel's write (the subject) is unchanged.
+let private g41FoldW (body: string) =
+    "let s = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> Float64(i), lambda(a, b) where comm(a, b) -> " + body + ", 0.0)\n"
 let private g41Fold1 (body: string) =
     "let s = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> Float64(i) + G((0 : K)), lambda(a, b) where comm(a, b) -> " + body + ", 0.0)\n"
 let private g41WriteCensus = "[omp] requested but emitted serial: the fold kernel writes a captured binding; a map licence does not make the fold race-safe"
-let private g41Team = "comm-licensed parallel fold, outer level chunked"
+let private g41TotalityCensus = "[omp] requested but emitted serial: the fold kernel may fail ("
 let private g41NoTeam = ["BLADE_OMP_PARALLEL_NUM_THREADS("; "blade_fold::chunk_lo"]
 /// Every spelling of a dependence-discarding producer annotation (Codex
 /// review W2F-4 (f)): the portable macro, the directive however spelled
@@ -360,11 +369,12 @@ let private ompReduceCases : (string * string * string list * string list) list 
       // kernel writes a captured `let mut` (legal: BL4005 covers parallel
       // bodies only): its applications are ordered side effects, so it is not
       // reorder-licensed -- no Path B team, no lanes, the serial chain, and the
-      // dropped map licence says why. Corpus loops/492 pins the values.
+      // dropped map licence says why. Corpus loops/492 pinned the values (a
+      // (rejects) probe since the borrow round: its map read G; this one reads only i).
       ("map_licence_writing_comm_fold_kernel_stays_serial",
        "type I = Idx<37>\ntype K = Idx<2>\n"
        + "let mut G: Array<Float64 like K> = method_for(range<K>) <@> lambda(k) -> 0.0 |> compute\n"
-       + "let s = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> Float64(i) + G((0 : K)), lambda(a, b) where comm(a, b) -> { G((0 : K)) = G((0 : K)) + 1.0; a + b }, 0.0)\n",
+       + "let s = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> Float64(i), lambda(a, b) where comm(a, b) -> { G((0 : K)) = G((0 : K)) + 1.0; a + b }, 0.0)\n",
        ["[omp] requested but emitted serial: the fold kernel writes a captured binding; a map licence does not make the fold race-safe"],
        ["BLADE_OMP_PARALLEL_NUM_THREADS("; "omp_get_"; "blade_fold::chunk_lo"; "__rlane"; "SIMD_REDUCTION"])
       // The mirror: a `where omp` FOLD over a map whose body writes (the map
@@ -381,41 +391,57 @@ let private ompReduceCases : (string * string * string list * string list) list 
       // blocker 1): a store through a ROW VIEW of the captured G, or through an
       // array a call returned, is a write to G; corpus loops/495 pins values.
       ("map_licence_fold_kernel_writes_through_view_stays_serial",
-       g41Pre2 + g41Fold "{ let t = G((0 : K)); t((0 : K)) = t((0 : K)) + 1.0; a + b }",
+       g41Pre2 + g41FoldW "{ let t = G((0 : K)); t((0 : K)) = t((0 : K)) + 1.0; a + b }",
        [g41WriteCensus], g41NoTeam)
       ("map_licence_fold_kernel_writes_returned_alias_stays_serial",
-       g41Pre1 + "function getG() -> Array<Float64 like K> = G\n" + g41Fold1 "{ let t = getG(); t((0 : K)) = t((0 : K)) + 1.0; a + b }",
+       g41Pre1 + "function getG(g: mut Array<Float64 like K>) -> Array<Float64 like K> = g\n" + g41FoldW "{ let t = getG(G); t((0 : K)) = t((0 : K)) + 1.0; a + b }",
        [g41WriteCensus], g41NoTeam)
-      // ...and storage the kernel makes itself is LOCAL: these still thread.
-      ("map_licence_fold_kernel_local_scalar_threads",
+      // ...and storage the kernel makes itself is LOCAL: these are not judged as
+      // writes (no write census). Since decision 6 (lead ruling L3) a team also
+      // needs the fold kernel PROVED unable to fail, and the shared totality
+      // analysis (IRTotality) does not prove a body with local assignments,
+      // fresh scratch arrays or a let-rec callee: these keep the serial chain,
+      // with the totality census line instead of the write one (an IRTotality
+      // gap in the ledger, not a write). The claim checker must READ each
+      // kernel's value (BL4023, decision 2 of deep review 2): a write it cannot
+      // follow is one the value does not read.
+      ("map_licence_fold_kernel_local_scalar_serial_totality_gap",
        g41Pre1 + g41Fold1 "{ let mut q = a; q = q + b; q }",
-       [g41Team], [g41WriteCensus])
-      ("map_licence_fold_kernel_fresh_scratch_threads",
-       g41Pre1 + g41Fold1 "{ let mut s = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute; s((0 : K)) = a; s((1 : K)) = b; s((0 : K)) + s((1 : K)) }",
-       [g41Team], [g41WriteCensus])
-      ("map_licence_fold_kernel_local_alias_threads",
+       [g41TotalityCensus], [g41WriteCensus])
+      ("map_licence_fold_kernel_fresh_scratch_serial_totality_gap",
+       g41Pre1 + g41Fold1 "{ let mut s: Array<Float64 like K> = [0.0, 0.0]; s((0 : K)) = a; s((1 : K)) = b; s((0 : K)) + s((1 : K)) }",
+       [g41TotalityCensus], [g41WriteCensus])
+      ("map_licence_fold_kernel_local_alias_serial_totality_gap",
        g41Pre1 + g41Fold1 "{ let mut s = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute; let u = s; u((0 : K)) = a + b; s((0 : K)) }",
-       [g41Team], [g41WriteCensus])
-      ("map_licence_fold_kernel_callee_fills_fresh_scratch_threads",
+       [g41TotalityCensus], [g41WriteCensus])
+      ("map_licence_fold_kernel_callee_fills_fresh_scratch_serial_totality_gap",
        g41Pre1 + "function fill(buf: mut Array<Float64 like K>, v: Float64) -> Float64 = {\n    buf((0 : K)) = v\n    v\n}\n"
-       + g41Fold1 "{\n    let mut scratch = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    fill(scratch, a + b)\n}",
-       [g41Team], [g41WriteCensus])
+       + g41Fold1 "{\n    let mut scratch = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    let q = fill(scratch, a + b)\n    a + b\n}",
+       [g41TotalityCensus], [g41WriteCensus])
       // REBINDING (Codex re-review, finding 9): `t` starts as fresh scratch,
       // then is rebound to a row VIEW of G -- every later store through `t`
       // writes G. A fresh-to-fresh rebind stays local.
       ("map_licence_fold_kernel_rebound_to_view_stays_serial",
-       g41Pre2 + g41Fold "{\n    let mut t = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    t = G((0 : K))\n    t((0 : K)) = t((0 : K)) + 1.0\n    a + b\n}",
+       g41Pre2 + g41FoldW "{\n    let mut t = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    t = G((0 : K))\n    t((0 : K)) = t((0 : K)) + 1.0\n    a + b\n}",
        [g41WriteCensus], g41NoTeam)
-      ("map_licence_fold_kernel_rebound_fresh_to_fresh_threads",
-       g41Pre1 + g41Fold1 "{\n    let mut t = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    t = method_for(range<K>) <@> lambda(k) -> Float64(1.0) |> compute\n    t((0 : K)) = a + b\n    t((0 : K))\n}",
-       [g41Team], [g41WriteCensus])
-      ("map_licence_fold_kernel_callee_local_let_rec_threads",
+      ("map_licence_fold_kernel_rebound_fresh_to_fresh_serial_totality_gap",
+       g41Pre1 + g41Fold1 "{\n    let mut t = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    t = method_for(range<K>) <@> lambda(k) -> Float64(1.0) |> compute\n    t((0 : K)) = a + b\n    a + b\n}",
+       [g41TotalityCensus], [g41WriteCensus])
+      ("map_licence_fold_kernel_callee_local_let_rec_serial_totality_gap",
        g41Pre1 + "function tri(v: Float64) -> Float64 = {\n    let rec r: Array<Float64 like K> =\n        match r with\n        | zero -> zero\n        | zero :: s -> zero :: v\n        | prefix :: n -> prefix :: prefix(n - 1) + v\n    reduce(r, (+))\n}\n"
        + g41Fold1 "tri(a + b)",
-       [g41Team], [g41WriteCensus])
+       [g41TotalityCensus], [g41WriteCensus])
+      // G444: the census names ASSOCIATIVITY when that is what keeps a licensed
+      // fold serial -- over a deferred map and over a stored array alike.
+      ("omp_fold_kernel_not_associative_deferred",
+       "type I = Idx<4001>\nlet s = reduce(method_for(range<I>) <@> lambda(i) -> Float64(i), lambda(a, b) where comm(a, b), omp -> (a + b) / 2.0, 0.0)\n",
+       ["[omp] requested but emitted serial: associativity not proved"], ["not a plain rectangular sweep"; "BLADE_OMP_PARALLEL_NUM_THREADS("])
+      ("omp_fold_kernel_not_associative_stored",
+       "let A = Float64(0..4001) * 0.5\nlet s = reduce(A, lambda(a, b) where comm(a, b), omp -> (a + b) / 2.0)\n",
+       ["[omp] requested but emitted serial: associativity not proved"], ["emitted serial: serial"; "blade_fold::chunk_lo"])
       ("map_licence_fold_kernel_callee_fills_captured_stays_serial",
        g41Pre1 + "function fill(buf: mut Array<Float64 like K>, v: Float64) -> Float64 = {\n    buf((0 : K)) = v\n    v\n}\n"
-       + g41Fold1 "{ fill(G, a + b) }",
+       + g41FoldW "{ fill(G, a + b) }",
        [g41WriteCensus], g41NoTeam)      // ---- M14 (gap G25): the fast form INSIDE each Path B chunk ------------
       // A `where omp` builtin-`+` fold over a dot-class body: the team is
       // opened and each thread's chunk is ONE call of the explicit K-lane
@@ -945,6 +971,62 @@ let private ompThreadsKnobCases : (string * string * string list * string list) 
          "BLADE_IVDEP" ],
        [ "BLADE_OMP_PARALLEL_FOR"; "#pragma omp parallel"; "omp_get_" ]) ]
 
+/// The length cutoff (BLADE_OMP_MIN_LENGTH, ledger G430): (name, cutoff, source, must contain, must not contain).
+let private ompMinLengthCases : (string * string * string * string list * string list) list =
+    let vec n = $"type I = Idx<{n}>\nlet x: Array<Float64 like I> = Float64(range<I>)\n"
+    let map body = $"let y = method_for(x) <@> lambda(v) where omp(v: 1) -> {body} |> compute\n"
+    let team = "BLADE_OMP_PARALLEL"
+    [ ("min_length_ragged_metadata_guard", "5000",
+       "let lens: Array<Int64 like Idx<3>> = [2, 1, 3]\nlet r: Array<Float64 like Idx<3>, RaggedIdx<lens>> = [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0]]\n"
+       + "let y = method_for(r) <@> lambda(v) where omp(v: 1) -> v * 2.0 |> compute\n",
+       [ "BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF("; ".offsets["; ">= 5000.0" ], [])
+      ("min_length_runtime_triangle", "5000",
+       vec 7 + "let u = unique(x)\nlet z = method_for(u, u) <@> lambda(a, b) where comm(a, b), omp(a: 1) -> a + b |> compute\n",
+       [ "? 0.0 :"; " / 2.0)"; team ], [])
+      ("min_length_runtime_join", "5000",
+       vec 7 + "let u = unique(x)\nlet l = method_for(u)\nlet p, w = (l <@> lambda(v) where omp(v: 1) -> v + 1.0) <&!> (l <@> lambda(v) where omp(v: 1) -> v * 2.0) |> compute\n",
+       [ "joined work: BLADE_OMP_MIN_LENGTH"; ">= 5000.0"; team ], [])
+      ("min_length_long_loop_is_threaded", "1000", vec 1003 + map "v * 0.5", [ team ], [ "[omp] requested" ])
+      ("min_length_short_loop_is_serial", "2000", vec 1003 + map "v * 0.5", [ "the loop is 1,128 plain cells long, under the 2,000" ], [ team ])
+      // the same 1,003 cells: an exp weighs 32 cells, a division 1
+      ("min_length_weighs_exp", "2000", vec 1003 + map "exp(v)", [ team ], [ "[omp] requested" ])
+      ("min_length_weighs_division", "2000", vec 1003 + map "1.0 / v", [ team ], [ "[omp] requested" ])
+      // a subscript checked at run time (BL8006) is priced, not a reason to thread (G516)
+      ("min_length_prices_a_checked_subscript", "5000",
+       vec 1003 + "let y = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> (if i > 0 then x(i - 1) else 0.0) |> compute\n",
+       [ "plain cells long, under the 5,000" ], [ team ])
+      ("min_length_prices_a_checked_cast", "5000",
+       vec 1003 + "let y = method_for(0..1003) <@> lambda(i) where omp(i: 1) -> x((1002 - i : I)) |> compute\n",
+       [ "plain cells long, under the 5,000" ], [ team ])
+      ("min_length_long_checked_loop_is_threaded", "1000",
+       vec 1003 + "let y = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> (if i > 0 then x(i - 1) else 0.0) |> compute\n",
+       [ team ], [ "[omp] requested" ])
+      // a short outer loop over long inner folds is long
+      ("min_length_counts_inner_folds", "100000",
+       "type I = Idx<7>\ntype J = Idx<30011>\nlet a = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i + j) |> compute\n"
+       + "let s = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> reduce(a(i), (+)) |> compute\n",
+       [ team ], [ "[omp] requested" ])
+      // a licence on the inner level opens a team per outer pass: each pass is judged
+      ("min_length_judges_each_inner_region", "5000",
+       "type I = Idx<97>\ntype J = Idx<101>\nlet a: Array<Float64 like I> = Float64(range<I>)\nlet b: Array<Float64 like J> = Float64(range<J>)\n"
+       + "let g = method_for(a, b) <@> lambda(u, v) where omp(v: 1) -> u * v |> compute\n",
+       [ "a team would open on every pass of the loops outside this level" ], [ team ])
+      // a length only the run knows is tested there; both forms are emitted
+      ("min_length_run_time_map", "5000", "function half(a: T^1) -> T^1 = method_for(a) <@> lambda(v) where omp(v: 1) -> v * 0.5 |> compute\n" + vec 7 + "let y = half(x)\n",
+       [ "if ((size_t)(a.extents[0]) >= 4445UL) {"; team; "[omp] requested but emitted serial: chosen at run time" ], [])
+      ("min_length_run_time_fold", "5000",
+       vec 4001 + "let m = compound(x, mask(x, lambda(v) -> v > 3.0))\nlet s = reduce(m, lambda(u, v) where omp, comm(u, v) -> u + v, 0.0)\n",
+       [ ">= 4445UL) {"; "BLADE_OMP_PARALLEL_FOR_SIMD_REDUCTION(+:s)"; "BLADE_OMP_SIMD_REDUCTION(+:s)" ], [])
+      // one team for a whole recursion: its length is steps times cells
+      ("min_length_recursion_counts_every_step", "100000",
+       "type I = Idx<211>\ntype S = Idx<997>\nfunction step(u: Array<Float64 like I>) -> Array<Float64 like I> = method_for(u) <@> lambda(v) where omp(v: 1) -> v * 0.999 + 1.0 |> compute\n"
+       + "let rec w: Array<Float64 like S, I> =\n    match w with\n    | zero -> zero\n    | zero :: s -> zero :: (method_for(range<I>) <@> lambda(i) -> Float64(i))\n    | prefix :: n -> prefix :: step(prefix(n - 1))\nlet t = reduce(w, (+), axes = 2)\n",
+       [ "rec-step-parallel v1: one persistent team" ], [])
+      ("min_length_short_recursion_is_serial", "500000",
+       "type I = Idx<211>\ntype S = Idx<997>\nfunction step(u: Array<Float64 like I>) -> Array<Float64 like I> = method_for(u) <@> lambda(v) where omp(v: 1) -> v * 0.999 + 1.0 |> compute\n"
+       + "let rec w: Array<Float64 like S, I> =\n    match w with\n    | zero -> zero\n    | zero :: s -> zero :: (method_for(range<I>) <@> lambda(i) -> Float64(i))\n    | prefix :: n -> prefix :: step(prefix(n - 1))\nlet t = reduce(w, (+), axes = 2)\n",
+       [ "plain cells long, under the 500,000" ], [ "rec-step-parallel v1: one persistent team" ]) ]
+
 /// The strongest statement the knob makes: with it on, a LICENSED program emits
 /// the SAME C++ as the identical program with the clause deleted. "Serial
 /// emission" is not "some other serial shape" -- `pragmaLevel` goes to None, so
@@ -1007,11 +1089,14 @@ let private rowSlotOmpOuter = "lambda(u, v) where omp -> u + v"
 /// MAP carries the thread request, the fold kernel is a serial `comm` kernel
 /// that bumps G(0) once per application, and row i reads G(0) = i in the
 /// serial walk. The row-slot form must decline (else every row would read 0).
-/// Serial value: sum_i sum_j (G(j) + i) = 522 * (0 + .. + 520) = 70710120.
+/// Borrow round (2026-11-23): the rows read the STORED H, not G -- a row map reading the G the
+/// kernel writes is refused (BL4005, the borrow); the write still declines the form. Serial value:
+/// sum_i sum_j (H(j) + i) = 521 * (0 + .. + 520) = 70574660 (was 70710120 with the rows reading G).
 let private rowSlotOuterWriteSrc =
     "type I = Idx<521>\n"
     + "let mut G: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> 0.0 |> compute\n"
-    + "let s = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> reduce(method_for(range<I>) <@> lambda(j) -> G(j) + Float64(i), (+)), lambda(a, b) where comm(a, b) -> {\n"
+    + "let H: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> 0.0 |> compute\n"
+    + "let s = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> reduce(method_for(range<I>) <@> lambda(j) -> H(j) + Float64(i), (+)), lambda(a, b) where comm(a, b) -> {\n"
     + "    G((0 : I)) = G((0 : I)) + 1.0\n"
     + "    a + b\n"
     + "}, 0.0)\n"
@@ -1501,11 +1586,12 @@ let private rowSlotCases : (string * (string * string) list * string * (Blade.Ef
        rowViewApplied, "repro: a non-builtin comm-declared inner kernel is admitted (total)",
        [ "__rslot_s[__i0] = " ], [ reproCensus ])
       // THE OUTER KERNEL'S TOTALITY (finding 1): a comm-declared outer kernel
-      // that may panic (a float -> int cast, BL8014) gets NO team in the
+      // that may panic (a float -> int cast, BL8014; the value itself is `p + q`,
+      // so the kernel is proved associative, G444) gets NO team in the
       // licensed build -- neither the helper arm nor the general Path B chunk
       // form -- with the census line; the repro row slots decline it by name.
       ("row_view_outer_kernel_may_panic_licensed_no_team", [],
-       rowViewSrc 521 "reduce(u(i), (+))" "lambda(p, q) where comm(p, q), omp -> Float64(Int64(floor(p + q)))",
+       rowViewSrc 521 "reduce(u(i), (+))" "lambda(p, q) where comm(p, q), omp -> { let n = Int64(floor(p + q)); p + q }",
        (fun d -> d.Rule = "fold-form"
                  && (match d.Outcome with
                      | Blade.Effects.Declined why -> why.StartsWith "row-view helper arm: the outer fold kernel is outside the closed totality whitelist (body may panic (float -> int cast))"
@@ -1514,7 +1600,7 @@ let private rowSlotCases : (string * (string * string) list * string * (Blade.Ef
        [ "[omp] requested but emitted serial: the outer fold kernel is outside the closed totality whitelist (body may panic (float -> int cast))" ],
        [ "blade_fold::sum<"; "BLADE_OMP_PARALLEL_NUM_THREADS"; "__rpart" ])
       ("row_view_outer_kernel_may_panic_repro_declined", repro,
-       rowViewSrc 521 "reduce(u(i), (+))" "lambda(p, q) where comm(p, q), omp -> Float64(Int64(floor(p + q)))",
+       rowViewSrc 521 "reduce(u(i), (+))" "lambda(p, q) where comm(p, q), omp -> { let n = Int64(floor(p + q)); p + q }",
        declined "the outer fold kernel is outside the row-slot whitelist (body may panic (float -> int cast))",
        "repro: the row slots decline a panicking outer kernel by name",
        [ reproCensus ], [ "__rslot" ])
@@ -1771,6 +1857,42 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
             else
                 passed <- passed + 1
                 resultLine Pass ctlName "threaded with the knob off"
+    // ---- BLADE_OMP_MIN_LENGTH (G430): a loop under the cutoff is emitted as a
+    // build without threads emits it, at every site of the table above (each
+    // program's loops are a few cells long), and says why it is serial. ----
+    // Rows grouped at run time have no length to judge before the loop starts:
+    // they keep the threads the licence asks for.
+    for (name, src, _, _) in ompThreadsKnobCases |> List.filter (fun (n, _, _, _) -> n <> "knob_ragged_peel_row_loop_suppressed") do
+        let caseName = name.Replace("knob_", "short_loop_")
+        let under (k: string) (v: string) =
+            use _knob = pinEnv k v
+            cppOf caseName src
+        match under "BLADE_OMP_MIN_LENGTH" "500000", under "BLADE_OMP_THREADS" "1" with
+        | Error e, _ | _, Error e -> fail caseName e
+        | Ok shortCpp, Ok serialCpp ->
+            let dropMarkers (s: string) =
+                s.Split('\n') |> Array.filter (fun l -> not (l.Contains "[omp]")) |> String.concat "\n"
+            if dropMarkers shortCpp <> dropMarkers serialCpp then
+                fail caseName "a loop under the cutoff is not emitted as the threads-off build emits it"
+            elif not (shortCpp.Contains "under the 500,000 that pay for a thread team") then
+                fail caseName "the serial loop does not say that it is under the cutoff"
+            else
+                passed <- passed + 1
+                resultLine Pass caseName "the threads-off emission, with its reason"
+    // ---- the cutoff by length, weight and place ----
+    for (name, cutoff, src, mustContain, mustNotContain) in ompMinLengthCases do
+        let emitted =
+            use _knob = pinEnv "BLADE_OMP_MIN_LENGTH" cutoff
+            cppOf name src
+        match emitted with
+        | Error e -> fail name e
+        | Ok cpp ->
+            let missing = mustContain |> List.filter (fun (s: string) -> not (cpp.Contains s))
+            let present = mustNotContain |> List.filter (fun (s: string) -> cpp.Contains s)
+            if missing.IsEmpty && present.IsEmpty then
+                passed <- passed + 1
+                resultLine Pass name "threads as the cutoff says"
+            else fail name $"""lacks: {String.concat " | " missing}; still contains: {String.concat " | " present}"""
     // ---- knob-on emission == the SAME PROGRAM WITHOUT THE CLAUSE ----
     for (name, licensedSrc, unlicensedSrc) in ompThreadsEquivalenceCases do
         // The same testName for both, so the generated banner/timing lines
@@ -1866,7 +1988,7 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
      | Error e -> fail name ($"lower: {e}")
      | Ok ir ->
          let find (n: string) : IRBinding option =
-             ir.Modules |> List.collect (fun m -> m.Bindings) |> List.tryFind (fun (b: IRBinding) -> b.Name = n)
+             ir.Modules |> List.collect _.Bindings |> List.tryFind (fun (b: IRBinding) -> b.Name = n)
          let ixOf (b: IRBinding) =
              match b.Type with
              | ArrayElem at -> List.tryHead at.IndexTypes
@@ -1893,22 +2015,24 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
     // refused, the base's own first index is proven; an UNSEEDED fold over an
     // empty row (BL3007 at the front end) is refused, the seeded one admitted;
     // a view of a rank-3 array and a view of a deferred computation decline.
+    // The empty row is hand-built too (w's type with a literal column extent
+    // 0): a statically empty dimension is never written in source (BL3039,
+    // design-finding note 4).
     (let name = "g51_row_view_walk_identity_empty_rank_deferred"
      let src =
-         "type Ix = Idx<7>\ntype Jx = Idx<7>\ntype Kx = Idx<5>\ntype Ex = Idx<0>\n"
+         "type Ix = Idx<7>\ntype Jx = Idx<7>\ntype Kx = Idx<5>\n"
          + "let w = method_for(range<Jx, Kx>) <@> lambda(j, k) -> Float64(j * k) |> compute\n"
-         + "let e = method_for(range<Jx, Ex>) <@> lambda(j, k) -> Float64(j * k) |> compute\n"
          + "let c = method_for(range<Jx, Kx, Kx>) <@> lambda(j, k, l) -> Float64(j * k + l) |> compute\n"
          + "let ix = method_for(range<Ix>) <@> lambda(i) -> Float64(i) |> compute\n"
          + "let t = reduce(w((0 : Jx)), (+))\n"
      match lower src with
      | Error e -> fail name ($"lower: {e}")
      | Ok ir ->
-         let binds = ir.Modules |> List.collect (fun m -> m.Bindings)
-         let fns = ir.Modules |> List.collect (fun m -> m.Functions) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+         let binds = ir.Modules |> List.collect _.Bindings
+         let fns = ir.Modules |> List.collect _.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
          let res (x: IRExpr) =
              match x with
-             | IRVar (id, _) when fns.ContainsKey id -> Some fns.[id]
+             | IRVar (id, _) when fns.ContainsKey id -> Some (fns[id])
              | _ -> resolveCallable x
          let find (n: string) = binds |> List.tryFind (fun (b: IRBinding) -> b.Name = n)
          let mutable kernel = None
@@ -1918,8 +2042,8 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
              match b.Type with
              | ArrayElem at -> List.tryHead at.IndexTypes
              | _ -> None
-         match find "w", find "e", find "c", find "ix", kernel with
-         | Some bw, Some be, Some bc, Some bi, Some k ->
+         match find "w", find "c", find "ix", kernel with
+         | Some bw, Some bc, Some bi, Some k ->
              (match ixOf bi, ixOf bw with
               | Some ixI, Some ixJ ->
                   let coord = IRVar (987654321, IRTScalar ETInt64)
@@ -1933,9 +2057,16 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
                   let dynView =
                       match bw.Type with
                       | ArrayElem at ->
-                          let colDyn = { at.IndexTypes.[1] with Extent = IRVar (987654322, IRTScalar ETInt64) }
-                          Some (IRIndex (IRVar (bw.Id, mkArrayLike { at with IndexTypes = [ at.IndexTypes.[0]; colDyn ] }), [ coord ], None))
+                          let colDyn = { at.IndexTypes[1] with Extent = IRVar (987654322, IRTScalar ETInt64) }
+                          Some (IRIndex (IRVar (bw.Id, mkArrayLike { at with IndexTypes = [ at.IndexTypes[0]; colDyn ] }), [ coord ], None))
                       | _ -> None
+                  // a row of extent 0: w's type with the column extent a literal 0
+                  let emptyView =
+                      match bw.Type with
+                      | ArrayElem at ->
+                          let col0 = { at.IndexTypes[1] with Extent = IRLit (IRLitInt 0L) }
+                          IRIndex (IRVar (bw.Id, mkArrayLike { at with IndexTypes = [ at.IndexTypes[0]; col0 ] }), [ coord ], None)
+                      | _ -> view bw
                   let checks =
                       (match dynView with
                        | Some dv ->
@@ -1945,8 +2076,8 @@ let runOmpPragmaTests () : Blade.Tests.TestHarness.BlockResult =
                       @
                       [ ("a coordinate of a same-extent other index", walk ixI (IRReduce (view bw, k, None)), Some "row-view subscript not proven in range")
                         ("the base's own first index", walk ixJ (IRReduce (view bw, k, None)), None)
-                        ("an unseeded fold over an empty row", walk ixJ (IRReduce (view be, k, None)), Some "BL8003: an unseeded fold over an empty row")
-                        ("a seeded fold over an empty row", walk ixJ (IRReduce (view be, k, Some (IRLit (IRLitFloat 1.0)))), None)
+                        ("an unseeded fold over an empty row", walk ixJ (IRReduce (emptyView, k, None)), Some "BL8003: an unseeded fold over an empty row")
+                        ("a seeded fold over an empty row", walk ixJ (IRReduce (emptyView, k, Some (IRLit (IRLitFloat 1.0)))), None)
                         ("a view of a rank-3 array", walk ixJ (IRReduce (view bc, k, None)), Some "not dense rank 2")
                         ("a view of a deferred computation", walkWith (fun id -> id = bw.Id) ixJ (IRReduce (view bw, k, None)), Some "reads a deferred computation") ]
                   let bad =
@@ -2095,11 +2226,11 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                 // the output dir caused g++ to resolve it against that dir (a
                 // doubled path). Absolute paths make the working dir irrelevant.
                 let srcAbs = Path.GetFullPath(srcFile)
-                let exeAbs = Path.ChangeExtension(srcAbs, exeExt)
+                let exeAbs = Blade.Nullness.changeExtension srcAbs exeExt
                 let cpsi = ProcessStartInfo("g++", $"-std=c++17 {(optFlags ())} -fopenmp -o \"{exeAbs}\" \"{srcAbs}\"")
                 cpsi.RedirectStandardError <- true
                 cpsi.UseShellExecute <- false
-                use cproc = Process.Start(cpsi)
+                use cproc = Blade.Nullness.startProcess cpsi
                 let cerr = Blade.Runtime.readToEndOffPool cproc.StandardError
                 // WaitForExit(ms) returns false on TIMEOUT; ExitCode is
                 // meaningless then, so a hung g++ used to be read as success.
@@ -2119,9 +2250,9 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                     rpsi.RedirectStandardOutput <- true
                     rpsi.RedirectStandardError <- true
                     rpsi.UseShellExecute <- false
-                    rpsi.WorkingDirectory <- Path.GetDirectoryName(exeAbs)
-                    rpsi.Environment.["OMP_NUM_THREADS"] <- forcedThreads
-                    use rproc = Process.Start(rpsi)
+                    rpsi.WorkingDirectory <- (Blade.Nullness.directoryOf exeAbs |> Option.defaultValue "")
+                    rpsi.Environment["OMP_NUM_THREADS"] <- forcedThreads
+                    use rproc = Blade.Nullness.startProcess rpsi
                     let rout = Blade.Runtime.readToEndOffPool rproc.StandardOutput
                     let rerr = Blade.Runtime.readToEndOffPool rproc.StandardError
                     let rExited = rproc.WaitForExit(30000)
@@ -2155,7 +2286,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                         // "single-core, cannot test parallelism" pass.
                         let getField (k: string) =
                             let m = System.Text.RegularExpressions.Regex.Match(line, k + "=(\\d+)")
-                            if m.Success then Some (int m.Groups.[1].Value) else None
+                            if m.Success then Some (int (m.Groups[1].Value)) else None
                         let teamszO = getField "teamsz"
                         let distinctO = getField "distinct"
                         let maxthO = getField "maxth"
@@ -2192,24 +2323,21 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
         // thread limit (a dynamic or limited runtime could hand back a team of
         // one and make the identity checks vacuous): at T = 4 and 7 the team
         // must have > 1 member and > 1 thread must have done rows. A small rn
-        // (3 rows, gate lowered) pins the clamp T = min(T, rn); rn = 0 pins the
-        // empty guard (no region, the seed is the value). Every run's checksum
-        // line must equal the T = 1 run's.
+        // (3 rows, gate lowered) pins the clamp T = min(T, rn). Every run's
+        // checksum line must equal the T = 1 run's. (The rn = 0 case, the
+        // empty guard, is gone: the row slots need a static row count, and a
+        // static count of zero is a dimension with no content, BL3039,
+        // design-finding note 4.)
         // -------------------------------------------------------------------
-        let zeroRowsSrc =
-            "type Z = Idx<0>\ntype J = Idx<5>\n"
-            + "let w = method_for(range<J>) <@> lambda(j) -> Float64(j) + 0.5 |> compute\n"
-            + "let s = reduce(method_for(range<Z>) <@> lambda(i) -> reduce(method_for(range<J>) <@> lambda(j) -> w(j) * 2.0, (+)), lambda(u, v) where omp -> u + v, 0.25)\n"
         // (name, source, BLADE_TILE_TUNE, BLADE_FOLD_ROW_SLOTS, max team size
         // the clamp allows, expected `s` line or ""). The two rowSlotSym2 walks
         // are ones the ordered orbit scatter also admits, and since round 3
         // (W2-0a) it takes them by default: they observe the ROW-SLOT team
         // under `prefer`. The zero-row and row-view walks are no scatter's, so
         // the row slots are their default form.
-        let rowSlotCoverage : (string * string * string * string * int * string) list =
+        let rowSlotCoverage : (string * string * (string | null) * (string | null) * int * string) list =
             [ ("row_slots_team_rank2", rowSlotSym2 521 rowSlotOmpOuter "g(i, j) * g(i, j)", null, "prefer", 64, "")
               ("row_slots_team_small_rn_clamped", rowSlotSym2 3 rowSlotOmpOuter "g(i, j) * g(i, j)", "rowslots_min=1", "prefer", 3, "")
-              ("row_slots_zero_rows_keeps_seed", zeroRowsSrc, "rowslots_min=0", null, 0, "s = 0.25")
               // G51: the stencil checksum shape -- row-view folds -- observed too
               // (quarter-integer data: the value is exact, 66298.5 = 0.5 + sum u)
               ("row_slots_team_row_view", rowViewSrc 521 "reduce(u(i), (+))" rowSlotOmpOuter, null, null, 64, "s = 66298.5") ]
@@ -2238,11 +2366,11 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                 | Error e -> Error e
                 | Ok (_, cpp) when not (cpp.Contains "__rslot_s[__i0] = ") -> Error "the generated C++ has no row-slot assignment (the case would not test the form)"
                 | Ok (srcAbs, _) ->
-                    let exeAbs = Path.ChangeExtension(srcAbs, (if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"))
+                    let exeAbs = Blade.Nullness.changeExtension srcAbs (if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out")
                     let cpsi = ProcessStartInfo("g++", $"-std=c++17 {(optFlags ())} -fopenmp -o \"{exeAbs}\" \"{srcAbs}\"")
                     cpsi.RedirectStandardError <- true
                     cpsi.UseShellExecute <- false
-                    use cproc = Process.Start(cpsi)
+                    use cproc = Blade.Nullness.startProcess cpsi
                     let cerr = Blade.Runtime.readToEndOffPool cproc.StandardError
                     if not (cproc.WaitForExit(120000)) then
                         (try cproc.Kill(true) with _ -> ())
@@ -2254,11 +2382,11 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                         rpsi.RedirectStandardOutput <- true
                         rpsi.RedirectStandardError <- true
                         rpsi.UseShellExecute <- false
-                        rpsi.WorkingDirectory <- Path.GetDirectoryName(exeAbs)
-                        rpsi.Environment.["OMP_NUM_THREADS"] <- threads
-                        rpsi.Environment.["OMP_DYNAMIC"] <- "false"
+                        rpsi.WorkingDirectory <- (Blade.Nullness.directoryOf exeAbs |> Option.defaultValue "")
+                        rpsi.Environment["OMP_NUM_THREADS"] <- threads
+                        rpsi.Environment["OMP_DYNAMIC"] <- "false"
                         rpsi.Environment.Remove("OMP_THREAD_LIMIT") |> ignore
-                        use rproc = Process.Start(rpsi)
+                        use rproc = Blade.Nullness.startProcess rpsi
                         let rout = Blade.Runtime.readToEndOffPool rproc.StandardOutput
                         if not (rproc.WaitForExit(60000)) then
                             (try rproc.Kill(true) with _ -> ())
@@ -2268,7 +2396,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                             let out = rout.Result
                             let field (k: string) =
                                 let m = System.Text.RegularExpressions.Regex.Match(out, k + "=(\\d+)")
-                                if m.Success then Some (int m.Groups.[1].Value) else None
+                                if m.Success then Some (int (m.Groups[1].Value)) else None
                             let sLine =
                                 out.Split('\n') |> Array.map (_.Trim()) |> Array.tryFind (fun l -> l.StartsWith "s = ")
                             Ok (field "teamsz", field "distinct", field "maxth", defaultArg sLine "")
@@ -2316,7 +2444,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
         // -------------------------------------------------------------------
         (let name = "orbit_scatter_precedence_spends_no_team"
          let src = rowSlotSym2 521 rowSlotOmpOuter "g(i, j) * g(i, j)"
-         let genWith (knob: string) (threads: string) (scatter: string) (tag: string) =
+         let genWith (knob: string | null) (threads: string | null) (scatter: string | null) (tag: string) =
              setOmpTestMode true
              let r =
                  use _r = pinEnv "BLADE_FP_REPRO" "1"
@@ -2338,11 +2466,11 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
              setOmpTestMode false
              r
          let compileExe (srcAbs: string) : Result<string, string> =
-             let exeAbs = Path.ChangeExtension(srcAbs, (if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"))
+             let exeAbs = Blade.Nullness.changeExtension srcAbs (if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out")
              let cpsi = ProcessStartInfo("g++", $"-std=c++17 {(optFlags ())} -fopenmp -o \"{exeAbs}\" \"{srcAbs}\"")
              cpsi.RedirectStandardError <- true
              cpsi.UseShellExecute <- false
-             use cproc = Process.Start(cpsi)
+             use cproc = Blade.Nullness.startProcess cpsi
              let cerr = Blade.Runtime.readToEndOffPool cproc.StandardError
              if not (cproc.WaitForExit(120000)) then
                  (try cproc.Kill(true) with _ -> ())
@@ -2354,11 +2482,11 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
              rpsi.RedirectStandardOutput <- true
              rpsi.RedirectStandardError <- true
              rpsi.UseShellExecute <- false
-             rpsi.WorkingDirectory <- Path.GetDirectoryName(exeAbs)
-             rpsi.Environment.["OMP_NUM_THREADS"] <- threads
-             rpsi.Environment.["OMP_DYNAMIC"] <- "false"
+             rpsi.WorkingDirectory <- (Blade.Nullness.directoryOf exeAbs |> Option.defaultValue "")
+             rpsi.Environment["OMP_NUM_THREADS"] <- threads
+             rpsi.Environment["OMP_DYNAMIC"] <- "false"
              rpsi.Environment.Remove("OMP_THREAD_LIMIT") |> ignore
-             use rproc = Process.Start(rpsi)
+             use rproc = Blade.Nullness.startProcess rpsi
              let rout = Blade.Runtime.readToEndOffPool rproc.StandardOutput
              if not (rproc.WaitForExit(60000)) then
                  (try rproc.Kill(true) with _ -> ())
@@ -2390,7 +2518,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                          let teamOf (cov: string list) =
                              cov |> List.choose (fun l ->
                                  let m = System.Text.RegularExpressions.Regex.Match(l, @"teamsz=(\d+) distinct=(\d+) maxth=(\d+)")
-                                 if m.Success then Some (int m.Groups.[1].Value, int m.Groups.[2].Value, int m.Groups.[3].Value) else None)
+                                 if m.Success then Some (int (m.Groups[1].Value), int (m.Groups[2].Value), int (m.Groups[3].Value)) else None)
                          if w1 = "" then Error "no `s = ` line in the serial walk's output"
                          elif d1 <> w1 || d8 <> w1 || p1 <> w1 || p8 <> w1 then
                              Error ($"the value depends on the form: walk [{w1}] scatter T=1 [{d1}] T=8 [{d8}] row slots T=1 [{p1}] T=8 [{p8}]")
@@ -2438,7 +2566,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
              + "let g = method_for(x, x) <@> lambda(a: Array<Float64 like Obs>, b: Array<Float64 like Obs>) where comm(a, b), omp(a: 1) -> (a((0 : Obs)) - b((0 : Obs))) * (a((1 : Obs)) - b((1 : Obs))) + a((2 : Obs)) * b((2 : Obs)) |> compute\n"
              + "let s = reduce(method_for(range<Var>) <@> lambda(i) -> reduce(method_for(range<Var>) <@> lambda(j) -> g(i, j) * g(i, j), (+)), lambda(u, v) where omp -> u + v, 0.25)\n"
          let anchor = "\n    double s = "
-         let genWith (knob: string) (tag: string) =
+         let genWith (knob: string | null) (tag: string) =
              setOmpTestMode true
              let r =
                  use _r = pinEnv "BLADE_FP_REPRO" "1"
@@ -2456,11 +2584,11 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                          let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir name
                          let srcAbs = Path.GetFullPath(Path.Combine(outputDir, sanitizeFileName (name + tag) + ".cpp"))
                          File.WriteAllText(srcAbs, cpp)
-                         let exeAbs = Path.ChangeExtension(srcAbs, (if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"))
+                         let exeAbs = Blade.Nullness.changeExtension srcAbs (if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out")
                          let cpsi = ProcessStartInfo("g++", $"-std=c++17 {(optFlags ())} -fopenmp -o \"{exeAbs}\" \"{srcAbs}\"")
                          cpsi.RedirectStandardError <- true
                          cpsi.UseShellExecute <- false
-                         use cproc = Process.Start(cpsi)
+                         use cproc = Blade.Nullness.startProcess cpsi
                          let cerr = Blade.Runtime.readToEndOffPool cproc.StandardError
                          if not (cproc.WaitForExit(120000)) then
                              (try cproc.Kill(true) with _ -> ())
@@ -2476,11 +2604,11 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
              rpsi.RedirectStandardOutput <- true
              rpsi.RedirectStandardError <- true
              rpsi.UseShellExecute <- false
-             rpsi.WorkingDirectory <- Path.GetDirectoryName(exeAbs)
-             rpsi.Environment.["OMP_NUM_THREADS"] <- threads
-             rpsi.Environment.["OMP_DYNAMIC"] <- "false"
+             rpsi.WorkingDirectory <- (Blade.Nullness.directoryOf exeAbs |> Option.defaultValue "")
+             rpsi.Environment["OMP_NUM_THREADS"] <- threads
+             rpsi.Environment["OMP_DYNAMIC"] <- "false"
              rpsi.Environment.Remove("OMP_THREAD_LIMIT") |> ignore
-             use rproc = Process.Start(rpsi)
+             use rproc = Blade.Nullness.startProcess rpsi
              let rout = Blade.Runtime.readToEndOffPool rproc.StandardOutput
              if not (rproc.WaitForExit(60000)) then
                  (try rproc.Kill(true) with _ -> ())
@@ -2502,10 +2630,15 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                  let split (cpp: string) =
                      let m = System.Text.RegularExpressions.Regex.Match(cpp, @"\n    (auto __wrap_\w+_s = |double s = )")
                      let at = if m.Success then m.Index else cpp.IndexOf anchor
-                     // the one head line the FOLD's route decides: the scatter
-                     // runtime's include (asserted per build below)
+                     // the two head lines the FOLD's route decides: the scatter
+                     // runtime's include and the fold-lane helper's (the row-slot
+                     // form calls `blade_fold::chunk_lo`); both asserted per
+                     // build below. The helper's include is per PROGRAM (G352):
+                     // while its cell was never reset, every build of a process
+                     // carried it and the heads compared equal by accident.
                      let scatterInclude = "#include \"blade_orbit_scatter.hpp\"\n"
-                     if at < 0 then None else Some (cpp.Substring(0, at).Replace(scatterInclude, ""), cpp.Substring(at))
+                     let lanesInclude = "#include \"blade_fold_lanes.hpp\"\n"
+                     if at < 0 then None else Some (cpp.Substring(0, at).Replace(scatterInclude, "").Replace(lanesInclude, ""), cpp.Substring(at))
                  match split dCpp, split oCpp, split pCpp with
                  | None, _, _ | _, None, _ | _, _, None -> Error "the fold's first line (`double s = `) is missing from a build"
                  | Some (dHead, dFold), Some (oHead, oFold), Some (pHead, pFold) ->
@@ -2515,6 +2648,10 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                      let inc = "#include \"blade_orbit_scatter.hpp\""
                      if not (dCpp.Contains inc && oCpp.Contains inc) || pCpp.Contains inc then
                          Error "the scatter runtime include must be in the default / slots=0 builds only"
+                     elif [ dCpp; oCpp; pCpp ] |> List.exists (fun c -> c.Contains "#include \"blade_fold_lanes.hpp\"" <> c.Contains "blade_fold::") then
+                         Error "the fold-lane helper's include must be in exactly the builds that call blade_fold::"
+                     elif not (pCpp.Contains "blade_fold::chunk_lo(") then
+                         Error "the prefer build's row-slot team does not chunk through blade_fold::chunk_lo"
                      elif not (dHead = oHead && dHead = pHead) then
                          Error "the producer C++ (everything before the fold, the scatter include aside) differs between default / slots=0 / prefer"
                      elif countOf census dHead <> 0 then
@@ -2540,7 +2677,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                          // under the producers' dynamic schedule)
                          let teamOf (l: string) =
                              let m = System.Text.RegularExpressions.Regex.Match(l, @"region=(\S+) teamsz=(\d+) distinct=(\d+) maxth=(\d+)")
-                             if m.Success then Some (m.Groups.[1].Value, int m.Groups.[2].Value, int m.Groups.[3].Value, int m.Groups.[4].Value) else None
+                             if m.Success then Some (m.Groups[1].Value, int (m.Groups[2].Value), int (m.Groups[3].Value), int (m.Groups[4].Value)) else None
                          let parsed (cov: string list) = cov |> List.choose teamOf
                          let keys (cov: string list) = parsed cov |> List.map (fun (r, tz, _, _) -> (r, tz)) |> List.sort
                          let dK, oK, pK = keys dCov, keys oCov, keys pCov
@@ -2591,7 +2728,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
             + "let x = method_for(range<Var>, range<Obs>) <@> lambda(i, s) -> Float64((i * 3 + s * 5) % 7) * 0.37 - 2.0 |> compute\n"
             + "let t = method_for(x, x, x) <@> lambda(a: Array<Float64 like Obs>, b: Array<Float64 like Obs>, c: Array<Float64 like Obs>) where comm(a, b, c) -> prodsum(a, b, c) |> compute\n"
             + "let s = reduce(method_for(range<Var>) <@> lambda(i) -> reduce(method_for(range<Var>) <@> lambda(j) -> reduce(method_for(range<Var>) <@> lambda(k) -> t(i, j, k) * t(i, j, k), (+)), (+)), lambda(u, v) where omp -> u + v, 0.0)\n"
-        for (name, p, tune) in [ ("orbit_pull_team_p97", 97, null); ("orbit_pull_team_clamped_p5", 5, "pull_min=0") ] do
+        for (name, p, tune) in ([ ("orbit_pull_team_p97", 97, null); ("orbit_pull_team_clamped_p5", 5, "pull_min=0") ]: (string * int * (string | null)) list) do
             setOmpTestMode true
             let gen =
                 use _r = pinEnv "BLADE_FP_REPRO" "1"
@@ -2614,11 +2751,11 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                 | Error e -> Error e
                 | Ok (_, cpp) when not (cpp.Contains "blade_scatter::pull3<") -> Error "the generated C++ has no pull3 call (the case would not test the form)"
                 | Ok (srcAbs, _) ->
-                    let exeAbs = Path.ChangeExtension(srcAbs, (if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"))
+                    let exeAbs = Blade.Nullness.changeExtension srcAbs (if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out")
                     let cpsi = ProcessStartInfo("g++", $"-std=c++17 {(optFlags ())} -fopenmp -o \"{exeAbs}\" \"{srcAbs}\"")
                     cpsi.RedirectStandardError <- true
                     cpsi.UseShellExecute <- false
-                    use cproc = Process.Start(cpsi)
+                    use cproc = Blade.Nullness.startProcess cpsi
                     let cerr = Blade.Runtime.readToEndOffPool cproc.StandardError
                     if not (cproc.WaitForExit(120000)) then
                         (try cproc.Kill(true) with _ -> ())
@@ -2630,13 +2767,13 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                         rpsi.RedirectStandardOutput <- true
                         rpsi.RedirectStandardError <- true
                         rpsi.UseShellExecute <- false
-                        rpsi.WorkingDirectory <- Path.GetDirectoryName(exeAbs)
-                        rpsi.Environment.["OMP_NUM_THREADS"] <- threads
-                        rpsi.Environment.["OMP_DYNAMIC"] <- "false"
+                        rpsi.WorkingDirectory <- (Blade.Nullness.directoryOf exeAbs |> Option.defaultValue "")
+                        rpsi.Environment["OMP_NUM_THREADS"] <- threads
+                        rpsi.Environment["OMP_DYNAMIC"] <- "false"
                         (match limit with
-                         | Some l -> rpsi.Environment.["OMP_THREAD_LIMIT"] <- l
+                         | Some l -> rpsi.Environment["OMP_THREAD_LIMIT"] <- l
                          | None -> rpsi.Environment.Remove("OMP_THREAD_LIMIT") |> ignore)
-                        use rproc = Process.Start(rpsi)
+                        use rproc = Blade.Nullness.startProcess rpsi
                         let rout = Blade.Runtime.readToEndOffPool rproc.StandardOutput
                         if not (rproc.WaitForExit(60000)) then
                             (try rproc.Kill(true) with _ -> ())
@@ -2651,7 +2788,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                             let m = System.Text.RegularExpressions.Regex.Match(out, @"\[omp-coverage\] region=s teamsz=(\d+) distinct=(\d+) maxth=(\d+) form=(\S+) requested=(\d+) actual=(\d+)")
                             let sLine = out.Split('\n') |> Array.map (_.Trim()) |> Array.tryFind (fun l -> l.StartsWith "s = ")
                             if not m.Success then Error "no [omp-coverage] line (with its executed form) for the pull site"
-                            else Ok (int m.Groups.[1].Value, int m.Groups.[2].Value, int m.Groups.[3].Value, m.Groups.[4].Value, int m.Groups.[6].Value, defaultArg sLine "")
+                            else Ok (int (m.Groups[1].Value), int (m.Groups[2].Value), int (m.Groups[3].Value), m.Groups[4].Value, int (m.Groups[6].Value), defaultArg sLine "")
                     let runAt (threads: string) = runAtL threads None
                     match runAt "1", runAt "4", runAt "7", runAt "8", runAtL "8" (Some "1") with
                     | Error e, _, _, _, _ | _, Error e, _, _, _ | _, _, Error e, _, _ | _, _, _, Error e, _ | _, _, _, _, Error e -> Error e
@@ -2713,11 +2850,11 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                 | Ok (_, cpp) when not (cpp.Contains "BLADE_OMP_SIMD_REDUCTION(+:__jp0_") ->
                     Error "the generated C++ has no threaded-join chunk sweep (the case would not test the form)"
                 | Ok (srcAbs, _) ->
-                    let exeAbs = Path.ChangeExtension(srcAbs, (if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"))
+                    let exeAbs = Blade.Nullness.changeExtension srcAbs (if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out")
                     let cpsi = ProcessStartInfo("g++", $"-std=c++17 {(optFlags ())} -fopenmp -o \"{exeAbs}\" \"{srcAbs}\"")
                     cpsi.RedirectStandardError <- true
                     cpsi.UseShellExecute <- false
-                    use cproc = Process.Start(cpsi)
+                    use cproc = Blade.Nullness.startProcess cpsi
                     let cerr = Blade.Runtime.readToEndOffPool cproc.StandardError
                     if not (cproc.WaitForExit(120000)) then
                         (try cproc.Kill(true) with _ -> ())
@@ -2729,13 +2866,13 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                         rpsi.RedirectStandardOutput <- true
                         rpsi.RedirectStandardError <- true
                         rpsi.UseShellExecute <- false
-                        rpsi.WorkingDirectory <- Path.GetDirectoryName(exeAbs)
-                        rpsi.Environment.["OMP_NUM_THREADS"] <- string threads
-                        rpsi.Environment.["OMP_DYNAMIC"] <- "false"
+                        rpsi.WorkingDirectory <- (Blade.Nullness.directoryOf exeAbs |> Option.defaultValue "")
+                        rpsi.Environment["OMP_NUM_THREADS"] <- string threads
+                        rpsi.Environment["OMP_DYNAMIC"] <- "false"
                         (match limit with
-                         | Some l -> rpsi.Environment.["OMP_THREAD_LIMIT"] <- string l
+                         | Some l -> rpsi.Environment["OMP_THREAD_LIMIT"] <- string l
                          | None -> rpsi.Environment.Remove("OMP_THREAD_LIMIT") |> ignore)
-                        use rproc = Process.Start(rpsi)
+                        use rproc = Blade.Nullness.startProcess rpsi
                         let rout = Blade.Runtime.readToEndOffPool rproc.StandardOutput
                         if not (rproc.WaitForExit(60000)) then
                             (try rproc.Kill(true) with _ -> ())
@@ -2745,7 +2882,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                             let out = rout.Result
                             let field (k: string) =
                                 let m = System.Text.RegularExpressions.Regex.Match(out, k + "=(\\d+)")
-                                if m.Success then Some (int m.Groups.[1].Value) else None
+                                if m.Success then Some (int (m.Groups[1].Value)) else None
                             let sums =
                                 out.Split('\n') |> Array.map (_.Trim()) |> Array.filter (fun l -> l.StartsWith "s") |> String.concat " "
                             Ok (field "teamsz", field "distinct", field "maxth", sums)
@@ -2805,7 +2942,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
         let expectedSym =
             [ for i in 0 .. nVal - 1 do
                 for j in i .. nVal - 1 do
-                    yield aVals.[i] * aVals.[j] ]
+                    yield aVals[i] * aVals[j] ]
         let aLit = aVals |> List.map (sprintf "%g") |> String.concat ","
         let expectedLit = expectedSym |> List.map (sprintf "%g") |> String.concat ", "
         let valSrc =
@@ -2838,11 +2975,11 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
         | Error e -> Blade.Tests.TestHarness.resultLine Blade.Tests.TestHarness.Fail "omp_value_check" ($"generation: {e}"); errors <- errors + 1; failedNames <- failedNames @ ["omp_value_check"]
         | Ok srcAbs ->
             let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
-            let exeAbs = Path.ChangeExtension(srcAbs, exeExt)
+            let exeAbs = Blade.Nullness.changeExtension srcAbs exeExt
             let cpsi = ProcessStartInfo("g++", $"-std=c++17 {(optFlags ())} -fopenmp -o \"{exeAbs}\" \"{srcAbs}\"")
             cpsi.RedirectStandardError <- true
             cpsi.UseShellExecute <- false
-            use cproc = Process.Start(cpsi)
+            use cproc = Blade.Nullness.startProcess cpsi
             let cerr = Blade.Runtime.readToEndOffPool cproc.StandardError
             let cExited = cproc.WaitForExit(60000)
             if not cExited then
@@ -2875,9 +3012,9 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                         rpsi.RedirectStandardOutput <- true
                         rpsi.RedirectStandardError <- true
                         rpsi.UseShellExecute <- false
-                        rpsi.WorkingDirectory <- Path.GetDirectoryName(exeAbs)
-                        rpsi.Environment.["OMP_NUM_THREADS"] <- forcedThreads
-                        use rproc = Process.Start(rpsi)
+                        rpsi.WorkingDirectory <- (Blade.Nullness.directoryOf exeAbs |> Option.defaultValue "")
+                        rpsi.Environment["OMP_NUM_THREADS"] <- forcedThreads
+                        use rproc = Blade.Nullness.startProcess rpsi
                         let rout = Blade.Runtime.readToEndOffPool rproc.StandardOutput
                         let rerrV = Blade.Runtime.readToEndOffPool rproc.StandardError
                         let rExited = rproc.WaitForExit(30000)
@@ -2969,11 +3106,11 @@ let private compileLoweredModeWith (testMode: bool) (transform: string -> Result
                 let srcAbs = Path.GetFullPath(Path.Combine(outputDir, sanitizeFileName name + ".cpp"))
                 File.WriteAllText(srcAbs, cppCode)
                 let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
-                let exeAbs = Path.ChangeExtension(srcAbs, exeExt)
+                let exeAbs = Blade.Nullness.changeExtension srcAbs exeExt
                 let cpsi = ProcessStartInfo("g++", $"-std=c++17 {(optFlags ())} -fopenmp -o \"{exeAbs}\" \"{srcAbs}\"")
                 cpsi.RedirectStandardError <- true
                 cpsi.UseShellExecute <- false
-                use cproc = Process.Start(cpsi)
+                use cproc = Blade.Nullness.startProcess cpsi
                 let cerr = Blade.Runtime.readToEndOffPool cproc.StandardError
                 if not (cproc.WaitForExit(120000)) then
                     (try cproc.Kill(true) with _ -> ())
@@ -2995,7 +3132,7 @@ let private compileProgramFileBacked (outputDir: string) (name: string) (src: st
     compileLoweredModeWith false Ok outputDir name (fun () ->
         match fst (Lowering.lowerDiag (Some path) src) with
         | Ok (ir, _) -> Ok ir
-        | Error ds -> Error (ds |> List.map (fun d -> d.Message) |> String.concat "; "))
+        | Error ds -> Error (ds |> List.map _.Message |> String.concat "; "))
 
 let private compileProgramMode (testMode: bool) (outputDir: string) (name: string) (src: string) : Result<string, string> =
     compileProgramModeWith testMode Ok outputDir name src
@@ -3041,11 +3178,11 @@ let private runProgramFixedTeam (exeAbs: string) (threads: string) : Result<stri
     rpsi.RedirectStandardOutput <- true
     rpsi.RedirectStandardError <- true
     rpsi.UseShellExecute <- false
-    rpsi.WorkingDirectory <- Path.GetDirectoryName(exeAbs)
-    rpsi.Environment.["OMP_NUM_THREADS"] <- threads
-    rpsi.Environment.["OMP_DYNAMIC"] <- "false"
+    rpsi.WorkingDirectory <- (Blade.Nullness.directoryOf exeAbs |> Option.defaultValue "")
+    rpsi.Environment["OMP_NUM_THREADS"] <- threads
+    rpsi.Environment["OMP_DYNAMIC"] <- "false"
     rpsi.Environment.Remove("OMP_THREAD_LIMIT") |> ignore
-    use rproc = Process.Start(rpsi)
+    use rproc = Blade.Nullness.startProcess rpsi
     let rout = Blade.Runtime.readToEndOffPool rproc.StandardOutput
     let rerr = Blade.Runtime.readToEndOffPool rproc.StandardError
     if not (rproc.WaitForExit(60000)) then
@@ -3061,9 +3198,9 @@ let private runProgram (exeAbs: string) (threads: string) : Result<string, strin
     rpsi.RedirectStandardOutput <- true
     rpsi.RedirectStandardError <- true
     rpsi.UseShellExecute <- false
-    rpsi.WorkingDirectory <- Path.GetDirectoryName(exeAbs)
-    rpsi.Environment.["OMP_NUM_THREADS"] <- threads
-    use rproc = Process.Start(rpsi)
+    rpsi.WorkingDirectory <- (Blade.Nullness.directoryOf exeAbs |> Option.defaultValue "")
+    rpsi.Environment["OMP_NUM_THREADS"] <- threads
+    use rproc = Blade.Nullness.startProcess rpsi
     let rout = Blade.Runtime.readToEndOffPool rproc.StandardOutput
     let rerr = Blade.Runtime.readToEndOffPool rproc.StandardError
     if not (rproc.WaitForExit(60000)) then
@@ -3082,10 +3219,10 @@ let private scalarBindings (stdout: string) : Map<string, float> =
         let m = System.Text.RegularExpressions.Regex.Match(
                     line.Trim(), @"^([A-Za-z_][A-Za-z0-9_]*) = (-?[0-9.eE+-]+)$")
         if m.Success then
-            match System.Double.TryParse(m.Groups.[2].Value,
+            match System.Double.TryParse(m.Groups[2].Value,
                                          System.Globalization.NumberStyles.Float,
                                          System.Globalization.CultureInfo.InvariantCulture) with
-            | true, v -> Some (m.Groups.[1].Value, v)
+            | true, v -> Some (m.Groups[1].Value, v)
             | _ -> None
         else None)
     |> Map.ofArray
@@ -3132,10 +3269,11 @@ let private g7ProductFusedSrc =
     g7ProductPrelude
     + "let l = method_for(x)\n"
     + "let (f1, f2) = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> v * v), lambda(u, v) where omp -> u * v, 2.0)\n"
-/// A ZERO-extent seeded join: no team opens, every leg is its seed.
+/// A ZERO-extent seeded join: no team opens, every leg is its seed. The zero
+/// extent is a run-time fact (a written Idx<0> is BL3039, design-finding note 4).
 let private g7ZeroSrc =
-    "type Z = Idx<0>\n"
-    + "let x = method_for(range<Z>) <@> lambda(i) -> Float64(Int64(i)) + 1.0 |> compute\n"
+    "let n0 = Int64(floor(0.5))\n"
+    + "let x = method_for(0..n0) <@> lambda(i) -> Float64(Int64(i)) + 1.0 |> compute\n"
     + "let l = method_for(x)\n"
     + "let (z1, z2) = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> v * v), lambda(u, v) where omp -> u + v, 10.0)\n"
     + "let (y1, y2) = object_for(<&!>) <@> (reduce(x, lambda(p, q) where omp -> p + q, Float64(20.0)), reduce(x, (+), Float64(30.0)))\n"
@@ -3249,7 +3387,7 @@ let private g7EmitCases : (string * (string * string) list * string * (Blade.Eff
        declined "leg 3's fold kernel is `where repro`" false)
       // no request: the builtin-+ join stays serial (policy), no census line
       ("g7_fused_join_no_request_stays_serial", [], g7FusedSrc "(+)",
-       (fun ds cpp ->
+       (fun _ cpp ->
             if cpp.Contains team then Error "a builtin-+ join without a request opened a team"
             elif cpp.Contains "requested but emitted serial" then Error "a census line without a request"
             elif not (cpp.Contains "BLADE_OMP_SIMD_REDUCTION(") then Error "the serial vectorized join was lost"
@@ -3915,7 +4053,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              $"let x = Float64([{(laneLit 17 awkward)}])\n"
                + $"let y = Float64([{(laneLit 17 (fun i -> awkward (i + 3)))}])\n"
                + "let s = reduce(method_for(zip(x, y)) <@> lambda(a: Float64, b: Float64) -> a * b, lambda(p, q) where omp -> p + q, 0.0)\n"
-         let withThreads (v: string) (f: unit -> 'a) : 'a =
+         let withThreads (v: string | null) (f: unit -> 'a) : 'a =
              let prior = System.Environment.GetEnvironmentVariable("BLADE_OMP_THREADS")
              System.Environment.SetEnvironmentVariable("BLADE_OMP_THREADS", v)
              try f ()
@@ -3960,7 +4098,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
         let distinctLanes (prefix: string) (s: string) =
             System.Text.RegularExpressions.Regex.Matches(s, prefix + @"(\d+)")
             |> Seq.cast<System.Text.RegularExpressions.Match>
-            |> Seq.map (fun m -> int m.Groups.[1].Value)
+            |> Seq.map (fun m -> int (m.Groups[1].Value))
             |> Seq.distinct |> Seq.length
         let fprLaneCountCases : (string * string * string * int) list =
             // (label, source, lane-local prefix, expected distinct lanes)
@@ -4016,9 +4154,9 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                     let m = System.Text.RegularExpressions.Regex.Match(out, @"M = (\[\[.*\]\])")
                     if not m.Success then []
                     else
-                        System.Text.RegularExpressions.Regex.Matches(m.Groups.[1].Value, @"\[([^\[\]]*)\]")
+                        System.Text.RegularExpressions.Regex.Matches(m.Groups[1].Value, @"\[([^\[\]]*)\]")
                         |> Seq.cast<System.Text.RegularExpressions.Match>
-                        |> Seq.map (fun r -> r.Groups.[1].Value.Split(',') |> Array.toList |> List.choose parseNum)
+                        |> Seq.map (fun r -> r.Groups[1].Value.Split(',') |> Array.toList |> List.choose parseNum)
                         |> Seq.toList
                 if List.length rows <> List.length expectedRows
                    || List.exists2 (fun (a: float list) (b: float list) -> a.Length <> b.Length) rows expectedRows then
@@ -4046,7 +4184,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
         // agreement from an arithmetic that got lost. The Path A arm is the
         // sharp one -- suppressed Path A keeps `omp simd reduction`, so both
         // sides reassociate, just at different widths.
-        let withOmpThreads (v: string) (f: unit -> 'a) : 'a =
+        let withOmpThreads (v: string | null) (f: unit -> 'a) : 'a =
             let prior = System.Environment.GetEnvironmentVariable("BLADE_OMP_THREADS")
             System.Environment.SetEnvironmentVariable("BLADE_OMP_THREADS", v)
             try f ()
@@ -4141,7 +4279,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
         // BLADE_ORBIT_SCATTER=0: neither form).
         for (rank, rowSlotSrc) in [ ("rank2", rowSlotSrc2); ("rank3", rowSlotSrc3) ] do
          let name = $"row_slots_identity_{rank}_threads_vs_serial_walk"
-         let build (threads: string) (knob: string) (scatter: string) (tag: string) =
+         let build (threads: string | null) (knob: string | null) (scatter: string | null) (tag: string) =
              use _r = pinEnv "BLADE_FP_REPRO" "1"
              use _c = pinEnv "BLADE_FP_CONTRACT" "off"
              use _p = pinEnv "BLADE_PRINT" "s1,r1,s2,z2,s3"
@@ -4156,7 +4294,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
          | _, _, Error e, _ -> fail name ($"serial (scatter) build: {e}")
          | _, _, _, Error e -> fail name ($"serial walk build: {e}")
          | Ok thrExe, Ok prfExe, Ok sscExe, Ok serExe ->
-             let cppOfExe (exe: string) = File.ReadAllText(Path.ChangeExtension(exe, ".cpp"))
+             let cppOfExe (exe: string) = File.ReadAllText(Blade.Nullness.changeExtension exe ".cpp")
              let slotsOf (exe: string) = (System.Text.RegularExpressions.Regex.Matches(cppOfExe exe, @"__rslot_s\d\[__i0\] = ")).Count
              let scattersOf (exe: string) = (System.Text.RegularExpressions.Regex.Matches(cppOfExe exe, @"= blade_scatter::scatter[23]<")).Count
              if slotsOf thrExe <> 2 || scattersOf thrExe <> 1 then
@@ -4264,13 +4402,13 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
         for (rank, src, pokes) in rawCases do
          let name = $"scatter_precedence_raw_bits_{rank}"
          // (tag, BLADE_OMP_THREADS, BLADE_FOLD_ROW_SLOTS, BLADE_ORBIT_SCATTER, expected route, team sizes)
-         let builds =
+         let builds : (string * (string | null) * (string | null) * (string | null) * string * string list) list =
              [ ("default", null, null, null, "scatter", [ "1"; "4"; "7" ])
                ("prefer", null, "prefer", null, "slots", [ "1"; "4"; "7" ])
                ("slots_off", null, "0", null, "scatter", [ "1"; "4"; "7" ])
                ("threads_off", "1", null, null, "scatter", [ "1" ])
                ("walk", "1", null, "0", "walk", [ "1" ]) ]
-         let build (threads: string) (slots: string) (scatter: string) (tag: string) =
+         let build (threads: string | null) (slots: string | null) (scatter: string | null) (tag: string) =
              use _r = pinEnv "BLADE_FP_REPRO" "1"
              use _a = pinEnv "BLADE_FP_REASSOC" null
              use _c = pinEnv "BLADE_FP_CONTRACT" "off"
@@ -4296,7 +4434,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                  match build threads slots scatter tag with
                  | Error e -> Error ($"{tag} build: {e}")
                  | Ok exe ->
-                     let cpp = File.ReadAllText(Path.ChangeExtension(exe, ".cpp"))
+                     let cpp = File.ReadAllText(Blade.Nullness.changeExtension exe ".cpp")
                      let bad = rawScalars |> List.filter (fun s -> routeOf cpp s <> want) |> List.map (fun s -> $"{s} is {routeOf cpp s}")
                      if not bad.IsEmpty then Error ($"""{tag}: route wanted {want} for every binding, got {(String.concat ", " bad)}""")
                      else
@@ -4390,7 +4528,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              + "let r9 = s9 - floor(s9 / 1024.0) * 1024.0\n"
              + "let q9 = n9 - floor(n9 / 1024.0) * 1024.0\n"
          let printed = "s1,n1,r1,q1,s2,n2,r2,q2,s3,n3,z3,s4,n4,s5,n5,s6,z6,s7,r7,s8,r8,s9,n9,r9,q9"
-         let build (instrumented: bool) (threads: string) (tag: string) =
+         let build (instrumented: bool) (threads: string | null) (tag: string) =
              use _r = pinEnv "BLADE_FP_REPRO" "1"
              use _c = pinEnv "BLADE_FP_CONTRACT" "off"
              use _p = pinEnv "BLADE_PRINT" printed
@@ -4404,7 +4542,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
          | _, Error e, _ -> fail name ($"serial build: {e}")
          | _, _, Error e -> fail name ($"observed (test-mode) build: {e}")
          | Ok thrExe, Ok serExe, Ok obsExe ->
-             let cppOfExe (exe: string) = File.ReadAllText(Path.ChangeExtension(exe, ".cpp"))
+             let cppOfExe (exe: string) = File.ReadAllText(Blade.Nullness.changeExtension exe ".cpp")
              let slotsOf (exe: string) = (System.Text.RegularExpressions.Regex.Matches(cppOfExe exe, @"__rslot_\w+\[__i0\] = ")).Count
              if slotsOf thrExe <> 15 || slotsOf obsExe <> 15 then
                  fail name ($"the threaded builds emitted {slotsOf thrExe} / {slotsOf obsExe} row-slot assignment(s), expected 15 (s1..s9, n1..n5, n9) -- the comparison would not test the form")
@@ -4429,7 +4567,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                  let s = valuesOnly ser
                  let valueOf (n: string) =
                      let m = System.Text.RegularExpressions.Regex.Match(s, $@"(?m)^{n} = (.*?)\r?$")
-                     if m.Success then Some m.Groups.[1].Value else None
+                     if m.Success then Some (m.Groups[1].Value) else None
                  let twins = [ ("s1", "n1"); ("r1", "q1"); ("s2", "n2"); ("r2", "q2"); ("s3", "n3"); ("s4", "n4"); ("s5", "n5")
                                ("s7", "s1"); ("r7", "r1"); ("s8", "s2"); ("r8", "r2"); ("s9", "n9"); ("r9", "q9") ]
                  let twinBad =
@@ -4449,7 +4587,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                      obs |> List.choose (fun (t, r) ->
                          let want = int t
                          let ms = System.Text.RegularExpressions.Regex.Matches(outOf r, @"\[omp-coverage\] region=(\S+) teamsz=(\d+) distinct=(\d+) maxth=(\d+)")
-                         let lines = [ for m in ms -> (m.Groups.[1].Value, int m.Groups.[2].Value, int m.Groups.[3].Value, int m.Groups.[4].Value) ]
+                         let lines = [ for m in ms -> (m.Groups[1].Value, int (m.Groups[2].Value), int (m.Groups[3].Value), int (m.Groups[4].Value)) ]
                          if lines.Length <> 15 then Some ($"T={t}: {lines.Length} [omp-coverage] region line(s), expected 15")
                          else
                              match lines |> List.tryFind (fun (_, tz, d, _) -> tz <> want || d <> want) with
@@ -4511,7 +4649,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              + "let a6 = reduce(method_for(range<Y>) <@> lambda(i) -> reduce(u(i), (+)), lambda(p, q) where omp -> p + q, reduce(v, (+)))\n"
              + "let k1 = reduce(method_for(range<Y>) <@> lambda(i) -> reduce(ui(i), (+)), lambda(p, q) where omp -> p + q, 0)\n"
              + "let c1 = reduce(method_for(range<Y>) <@> lambda(i) -> reduce(c(i), (+)), lambda(p, q) where omp -> p + q, 0.25)\n"
-         let build (repro: string) (lanes: string) (threads: string) (tag: string) =
+         let build (repro: string | null) (lanes: string | null) (threads: string | null) (tag: string) =
              use _r = pinEnv "BLADE_FP_REPRO" repro
              use _c = pinEnv "BLADE_FP_CONTRACT" null
              use _p = pinEnv "BLADE_PRINT" "a1,a2,a3,i3,n3,j3,a4,i4,a5,a6,k1,c1"
@@ -4523,7 +4661,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
          | _, Error e, _ -> fail name ($"previous-form build: {e}")
          | _, _, Error e -> fail name ($"repro serial build: {e}")
          | Ok newExe, Ok oldExe, Ok serExe ->
-             let cppOfExe (exe: string) = File.ReadAllText(Path.ChangeExtension(exe, ".cpp"))
+             let cppOfExe (exe: string) = File.ReadAllText(Blade.Nullness.changeExtension exe ".cpp")
              let count (rx: string) (exe: string) = (System.Text.RegularExpressions.Regex.Matches(cppOfExe exe, rx)).Count
              let helpers = count @"blade_fold::sum<double, 8>\(" newExe
              // the folds the helper declines keep the previous chunk form: a5
@@ -4545,7 +4683,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                  let licensed = exactAll @ [ "a3 = 0.0"; "i3 = inf"; "n3 = 0.0"; "j3 = inf"; "a4 = 0.0"; "i4 = inf" ]
                  let strict = exactAll @ [ "a3 = -0.0"; "i3 = -inf"; "n3 = -0.0"; "j3 = -inf"; "a4 = -0.0"; "i4 = -inf" ]
                  let lacksOf (want: string list) (out: string) =
-                     let lines = (stripTiming out).Split('\n') |> Array.map (fun l -> l.Trim())
+                     let lines = (stripTiming out).Split('\n') |> Array.map _.Trim()
                      want |> List.filter (fun e -> not (Array.contains e lines))
                  let lacks = lacksOf licensed
                  let c1Of (out: string) = Map.tryFind "c1" (scalarBindings (stripTiming out))
@@ -4577,7 +4715,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
          if not (File.Exists path) then fail name ($"corpus file not found: {path} (run from the repository root)")
          else
          let src = File.ReadAllText path
-         let build (repro: string) (contract: string) (lanes: string) (tag: string) =
+         let build (repro: string | null) (contract: string | null) (lanes: string | null) (tag: string) =
              use _r = pinEnv "BLADE_FP_REPRO" repro
              use _c = pinEnv "BLADE_FP_CONTRACT" contract
              use _p = pinEnv "BLADE_PRINT" null
@@ -4586,7 +4724,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              use _k = pinEnv "BLADE_FOLD_ROW_SLOTS" null
              compileProgram outputDir (name + tag) src
          let strictLines = [ "strict = -0.0"; "strict_negative = true"; "strict_peeled = -0.0"; "strict_peeled_negative = true" ]
-         let modes =
+         let modes : (string * ((string | null) * (string | null) * (string | null)) * string list * string * int) list =
              [ ("default", (null, null, null), [ "neg = 0.0"; "neg_peeled = 0.0"; "mixed = 0.0" ] @ strictLines, "blade_fold::sum<double, 8>(", 3)
                ("repro", ("1", "off", null), [ "neg = -0.0"; "neg_peeled = -0.0"; "mixed = 0.0" ] @ strictLines, "__rslot_", 3)
                ("fold_lanes_off", (null, null, "0"), [ "neg = -0.0"; "neg_peeled = -0.0"; "mixed = 0.0" ] @ strictLines, "", 0) ]
@@ -4595,7 +4733,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                  match build r c l ("_" + tag) with
                  | Error e -> [ $"{tag} build: {e}" ]
                  | Ok exe ->
-                     let cpp = File.ReadAllText(Path.ChangeExtension(exe, ".cpp"))
+                     let cpp = File.ReadAllText(Blade.Nullness.changeExtension exe ".cpp")
                      let formBad =
                          if needle = "" then (if cpp.Contains "blade_fold::sum<" then [ $"{tag}: took the helper arm" ] else [])
                          else
@@ -4607,7 +4745,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                              match runProgramFixedTeam exe t with
                              | Error e -> [ $"{tag} T={t}: {e}" ]
                              | Ok out ->
-                                 let lines = (stripTiming out).Split('\n') |> Array.map (fun x -> x.Trim())
+                                 let lines = (stripTiming out).Split('\n') |> Array.map _.Trim()
                                  want |> List.filter (fun w -> not (Array.contains w lines)) |> List.map (fun w -> $"{tag} T={t} lacks `{w}`"))
                      formBad @ runBad)
          if bad.IsEmpty then
@@ -4616,11 +4754,11 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
 
         // ---- the outer-kernel-write counterexample, RUN (blocker 1) -------
         // Declined, so the knob is inert: knob on and knob off print the same
-        // serial value 70710120.0 (with the slots, every row would read
+        // serial value 70574660.0 (the rows read the stored H since the borrow round; with the slots, every row would read
         // G(0) = 0 and the total would drop by 135460). Repro build: the
         // licensed default build's Path B threads the same fold kernel.
         (let name = "row_slots_outer_kernel_write_values"
-         let build (knob: string) (tag: string) =
+         let build (knob: string | null) (tag: string) =
              use _r = pinEnv "BLADE_FP_REPRO" "1"
              use _c = pinEnv "BLADE_FP_CONTRACT" "off"
              use _p = pinEnv "BLADE_PRINT" "s"
@@ -4632,7 +4770,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
          | Error e, _ -> fail name ($"knob-on build: {e}")
          | _, Error e -> fail name ($"knob-off build: {e}")
          | Ok onExe, Ok offExe ->
-             if (File.ReadAllText(Path.ChangeExtension(onExe, ".cpp"))).Contains "__rslot" then
+             if (File.ReadAllText(Blade.Nullness.changeExtension onExe ".cpp")).Contains "__rslot" then
                  fail name "the outer kernel writes G, yet the knob-on build emitted row slots"
              else
              match runProgram onExe "4", runProgram offExe "4" with
@@ -4640,10 +4778,10 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              | Ok onOut, Ok offOut ->
                  if stripTiming onOut <> stripTiming offOut then
                      fail name ($"knob on [{stripTiming onOut}] vs off [{stripTiming offOut}]")
-                 elif not ((stripTiming onOut).Contains "s = 70710120.0") then
-                     fail name ($"expected the serial walk's s = 70710120.0, got: {stripTiming onOut}")
+                 elif not ((stripTiming onOut).Contains "s = 70574660.0") then
+                     fail name ($"expected the serial walk's s = 70574660.0, got: {stripTiming onOut}")
                  else
-                     pass name "declined; knob on == knob off == the serial walk (s = 70710120.0)")
+                     pass name "declined; knob on == knob off == the serial walk (s = 70574660.0)")
 
         // ---- gap G41, RUN: writing fold kernels / map bodies stay ordered ---
         // Corpus loops/492 (a `comm` fold kernel writing G, reached through the
@@ -4651,30 +4789,33 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
         // (a `where omp` fold over a map body that writes). Before the fix the
         // licensed build threaded or laned them: five mt8 runs, five totals.
         // Every build and team size must print the serial total AND counter.
+        // Borrow round (2026-11-23): the maps no longer read G (a map reading the G its fold kernel writes
+        // is refused, BL4005), so the totals are 521 * (0 + .. + 520) = 70574660 (were 141149320, the
+        // interleaving the corpus pinned); the counter g0 = 521 still shows every application ran once.
         let g41Cases =
             let pre = "type I = Idx<521>\ntype K = Idx<2>\n"
             [ ("g41_comm_fold_kernel_write",
                pre + "let mut G: Array<Float64 like K> = method_for(range<K>) <@> lambda(k) -> 0.0 |> compute\n"
-               + "let total = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> reduce(method_for(range<I>) <@> lambda(j) -> G((0 : K)) + Float64(i), (+)), lambda(a, b) where comm(a, b) -> { G((0 : K)) = G((0 : K)) + 1.0; a + b }, 0.0)\n"
+               + "let total = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> reduce(method_for(range<I>) <@> lambda(j) -> Float64(i), (+)), lambda(a, b) where comm(a, b) -> { G((0 : K)) = G((0 : K)) + 1.0; a + b }, 0.0)\n"
                + "let g0 = G((0 : K))\n",
-               141149320.0, 521.0)
+               70574660.0, 521.0)
               ("g41_comm_fold_kernel_write_through_view",
                pre + "let mut G: Array<Float64 like K, K> = method_for(range<K>, range<K>) <@> lambda(k, l) -> 0.0 |> compute\n"
-               + "let total = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> reduce(method_for(range<I>) <@> lambda(j) -> G((0 : K), (0 : K)) + Float64(i), (+)), lambda(a, b) where comm(a, b) -> {\n    let t = G((0 : K))\n    t((0 : K)) = t((0 : K)) + 1.0\n    a + b\n}, 0.0)\n"
+               + "let total = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> reduce(method_for(range<I>) <@> lambda(j) -> Float64(i), (+)), lambda(a, b) where comm(a, b) -> {\n    let t = G((0 : K))\n    t((0 : K)) = t((0 : K)) + 1.0\n    a + b\n}, 0.0)\n"
                + "let g0 = G((0 : K), (0 : K))\n",
-               141149320.0, 521.0)
+               70574660.0, 521.0)
               ("g41_comm_fold_kernel_write_through_rebound_local",
                pre + "let mut G: Array<Float64 like K, K> = method_for(range<K>, range<K>) <@> lambda(k, l) -> 0.0 |> compute\n"
-               + "let total = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> reduce(method_for(range<I>) <@> lambda(j) -> G((0 : K), (0 : K)) + Float64(i), (+)), lambda(a, b) where comm(a, b) -> {\n    let mut t = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    t = G((0 : K))\n    t((0 : K)) = t((0 : K)) + 1.0\n    a + b\n}, 0.0)\n"
+               + "let total = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> reduce(method_for(range<I>) <@> lambda(j) -> Float64(i), (+)), lambda(a, b) where comm(a, b) -> {\n    let mut t = method_for(range<K>) <@> lambda(k) -> Float64(0.0) |> compute\n    t = G((0 : K))\n    t((0 : K)) = t((0 : K)) + 1.0\n    a + b\n}, 0.0)\n"
                + "let g0 = G((0 : K), (0 : K))\n",
-               141149320.0, 521.0)
+               70574660.0, 521.0)
               ("g41_omp_fold_over_writing_map",
                pre + "let mut G: Array<Float64 like K> = method_for(range<K>) <@> lambda(k) -> 0.0 |> compute\n"
                + "let total = reduce(method_for(range<I>) <@> lambda(i) -> { G((0 : K)) = G((0 : K)) + 1.0; G((0 : K)) + Float64(i) }, lambda(a, b) where omp -> a + b, 0.0)\n"
                + "let g0 = G((0 : K))\n",
                271441.0, 521.0) ]
         for (name, src, expTotal, expG0) in g41Cases do
-            let build (threads: string) (tag: string) =
+            let build (threads: string | null) (tag: string) =
                 use _p = pinEnv "BLADE_PRINT" "total,g0"
                 use _t = pinEnv "BLADE_OMP_THREADS" threads
                 compileProgram outputDir (name + tag) src
@@ -4723,7 +4864,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                 pass name "refused at lowering: BL4005, a leg of this join writes a captured binding"
             | Error e -> fail name ($"refused for another reason: {e}")
         let g7Values (name: string) (src: string) (expected: string list) =
-            let build (threads: string) (tag: string) =
+            let build (threads: string | null) (tag: string) =
                 use _r = pinEnv "BLADE_FP_REPRO" null
                 use _t = pinEnv "BLADE_OMP_THREADS" threads
                 use _j = pinEnv "BLADE_JOIN_THREADS" null
@@ -4732,7 +4873,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
             | Error e, _ -> fail name ($"threaded build: {e}")
             | _, Error e -> fail name ($"serial build: {e}")
             | Ok teamExe, Ok serExe ->
-                if not ((File.ReadAllText(Path.ChangeExtension(teamExe, ".cpp"))).Contains "BLADE_OMP_PARALLEL_NUM_THREADS(") then
+                if not ((File.ReadAllText(Blade.Nullness.changeExtension teamExe ".cpp")).Contains "BLADE_OMP_PARALLEL_NUM_THREADS(") then
                     fail name "the threaded build has no team (the comparison would not test the form)"
                 else
                 match runProgram serExe "1", runProgram teamExe "1", runProgram teamExe "3", runProgram teamExe "8" with
@@ -4791,7 +4932,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
          match compileProgram outputDir (name + "_lic") g55Src with
          | Error e -> fail name ($"licensed build: {e}")
          | Ok exe ->
-         let cpp = File.ReadAllText(Path.ChangeExtension(exe, ".cpp"))
+         let cpp = File.ReadAllText(Blade.Nullness.changeExtension exe ".cpp")
          match funcBody cpp "fsum", funcBody cpp "fsum2" with
          | None, _ | _, None -> fail name "no fsum / fsum2 definition in the emission"
          | Some fs, Some fs2 ->
@@ -4808,14 +4949,14 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
          | Some t, Some f when abs (t - f) <= 1e-9 * max 1.0 (abs t) ->
              let bits (o: string) (k: string) =
                  let m = System.Text.RegularExpressions.Regex.Match(o, "(?m)^" + k + @" = \S+ #([0-9a-f]{16})")
-                 if m.Success then Some m.Groups.[1].Value else None
+                 if m.Success then Some (m.Groups[1].Value) else None
              let repro = [ "BLADE_FP_REPRO", "1"; "BLADE_FP_CONTRACT", "off" ]
              match withEnv repro (fun () -> compileProgram outputDir (name + "_rep") g55Src),
                    withEnv (("BLADE_OMP_THREADS", "1") :: repro) (fun () -> compileProgram outputDir (name + "_rep1") g55Src) with
              | Error e, _ | _, Error e -> fail name ($"repro build: {e}")
              | Ok repExe, Ok rep1Exe ->
                  let runs =
-                     withEnv [ "BLADE_PRINT_BITS", "1" ] (fun () ->
+                     withEnv [ ("BLADE_PRINT_BITS", "1") ] (fun () ->
                          [ runProgram repExe "1"; runProgram repExe forcedThreads; runProgram rep1Exe forcedThreads ])
                  match runs |> List.tryPick (function Error e -> Some e | Ok _ -> None) with
                  | Some e -> fail name ($"repro run: {e}")
@@ -4863,8 +5004,8 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                      Error (sprintf "omp subjects: fsum.s %d, top %d, fsum2 %d, stray %A" fs.Length tp.Length f2.Length
                                 (stray |> List.map Blade.Effects.Decisions.render))
          match check [] "applied [BLADE_OMP_PARALLEL_FOR_SIMD_REDUCTION(+:<acc>)",
-               check [ "BLADE_OMP_THREADS", "1" ] "declined -- BLADE_OMP_THREADS=1 -- this build emits no thread-level OpenMP",
-               check [ "BLADE_FP_REPRO", "1" ] "declined -- BLADE_FP_REPRO=1 -- this build keeps the serial association of every fold" with
+               check [ ("BLADE_OMP_THREADS", "1") ] "declined -- BLADE_OMP_THREADS=1 -- this build emits no thread-level OpenMP",
+               check [ ("BLADE_FP_REPRO", "1") ] "declined -- BLADE_FP_REPRO=1 -- this build keeps the serial association of every fold" with
          | Ok (), Ok (), Ok () -> pass name "one subject `fsum.s` in every outcome; its record equals top's: applied (Path A) / declined with the BLADE_OMP_THREADS=1 and BLADE_FP_REPRO=1 census text"
          | Error e, _, _ | _, Error e, _ | _, _, Error e -> fail name e)
 
@@ -4898,7 +5039,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              | Error e -> Error e
              | Ok (ds, _) ->
                  let omp = ds |> List.filter (fun d -> d.Rule = "omp")
-                 let subjects = omp |> List.map (fun d -> d.Subject) |> List.sort
+                 let subjects = omp |> List.map _.Subject |> List.sort
                  let outcomeOf (d: Blade.Effects.Decision) =
                      match d.Outcome with
                      | Blade.Effects.Applied -> "applied [" + String.concat "; " d.Evidence + "]"
@@ -4909,8 +5050,8 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
                  | Some d -> Error ($"{d.Subject}: `{outcomeOf d}`, want it to start `{wantPrefix}`")
                  | None -> Ok ()
          match check [] "applied [BLADE_OMP_PARALLEL_FOR_SIMD_REDUCTION(+:",
-               check [ "BLADE_OMP_THREADS", "1" ] "declined -- BLADE_OMP_THREADS=1 -- this build emits no thread-level OpenMP",
-               check [ "BLADE_FP_REPRO", "1" ] "declined -- BLADE_FP_REPRO=1 -- this build keeps the serial association of every fold" with
+               check [ ("BLADE_OMP_THREADS", "1") ] "declined -- BLADE_OMP_THREADS=1 -- this build emits no thread-level OpenMP",
+               check [ ("BLADE_FP_REPRO", "1") ] "declined -- BLADE_FP_REPRO=1 -- this build keeps the serial association of every fold" with
          | Ok (), Ok (), Ok () -> pass name "subjects two.<fold 1> / two.<fold 2> / loc.<fold 1> / mix.fold2 / mix.<fold 2>, distinct, in every outcome: applied (Path A) / BLADE_OMP_THREADS=1 / BLADE_FP_REPRO=1"
          | Error e, _, _ | _, Error e, _ | _, _, Error e -> fail name e)
 
@@ -4934,7 +5075,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              let e = e.Replace("\r\n", "\n").Trim()
              let e = if e.StartsWith "exit " then e.Substring(e.IndexOf(':') + 1).Trim() else e
              System.Text.RegularExpressions.Regex.Replace(e, @"--> [^\n]*?\.blade((?::\d+)+)", "--> <file>$1")
-         let lines (e: string) = (normalize e).Split('\n') |> Array.map (fun l -> l.Trim()) |> List.ofArray
+         let lines (e: string) = (normalize e).Split('\n') |> Array.map _.Trim() |> List.ofArray
          let fails (tag: string) (src: string) : Result<string, string> =
              match compileProgramFileBacked outputDir ("g55_ff_" + tag) src with
              | Error e -> Error ($"{tag} build: {e}")

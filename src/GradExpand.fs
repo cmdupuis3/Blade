@@ -198,7 +198,7 @@ let rec internal surfaceBoundNames (ss: Stmt list) : Set<string> =
 ///
 /// `preBound` is every name the SURFACE body binds, so a re-entered body
 /// (composition) is told from a genuine user collision.
-let internal expandSort (fname: string) (ctx: Ctx)
+let internal expandSort (fname: string) (_ctx: Ctx)
                        (idxTys: Map<string, TypeExpr>) (preBound: Set<string>)
                        (name: string) (operand: Expr) (key: Expr)
     : Result<Stmt list * SortPlan, string> =
@@ -368,7 +368,7 @@ let internal (|MapApply|_|) (e: Expr) : MapApplyView option = (|MapApplyWith|_|)
 let internal literalOffsetOf (e: Expr) : int option =
     match e.Kind with
     | ExprKind.ExprLit (LitInt k) -> Some (int k)
-    | ExprKind.ExprUnaryOp (OpNeg, { Kind = ExprKind.ExprLit (LitInt k) }) -> Some (int -k)
+    | AstNegIntLit k -> Some (int -k)
     | _ -> None
 
 /// The access record and the inner extent N of a surface `halo<I, [offs]>`
@@ -758,7 +758,7 @@ let rec internal occursFree (name: string) (e: Expr) : bool =
         // outer map; the prefix/step vars shadow the slice, the seed var its
         // own arm.
         d.Name = name
-        || under [d.PrefixVar; d.StepVar] ([d.SliceExpr] @ Option.toList d.Guard)
+        || under (d.PrefixVar :: d.StepVar :: d.StepRest) ([d.SliceExpr] @ Option.toList d.Guard)
         || (match d.SeedArm with
             | Some (sv, se) -> under [sv] [se]
             | None -> false)
@@ -961,7 +961,7 @@ let rec internal renameExpr (ren: Map<string, string>) (e: Expr) : Result<Expr, 
         // with the same map, so rename it here consistently. Prefix/step
         // vars are def-local binders and shadow (precise capture probe on
         // the slice/seed scopes).
-        let sliceNames = [def.PrefixVar; def.StepVar]
+        let sliceNames = def.PrefixVar :: def.StepVar :: def.StepRest
         let renSlice = shadowNames sliceNames ren
         // The guard scopes exactly like the slice (reads prefix/step under
         // the same binders), so it renames under the same shadowed map.
@@ -1165,7 +1165,9 @@ let internal expandRecArray (fname: string) (ctx: Ctx)
     // sweep below cannot express. Refused in v1. (v2: the guard declares a
     // fixed point -- exactly the structure an implicit-function-theorem
     // adjoint wants; see plan-fortran-killer.md arc 6.)
-    if def.Guard.IsSome then
+    if not def.StepRest.IsEmpty then
+        err fname $"recursive array '{name}': differentiation through product induction is not supported"
+    elif def.Guard.IsSome then
         err fname $"recursive array '{name}': a `while`-guarded recursive array is not differentiable (v1) -- the stopping ordinal is data-dependent"
     else
     match arrayLiteralExtents (resolveArrayTy ctx annot) with
@@ -1183,8 +1185,8 @@ let internal expandRecArray (fname: string) (ctx: Ctx)
         // emits it as the zero former. Same values: +0.0 in every cell, each
         // overwritten before it is read. The small case keeps the literal.
         let zeros =
-            if n > 4096 then zeroFill (iLit (int64 n))
-            else syn (ExprArrayLit (List.replicate n (f64Lit 0.0)))
+            if n > 4096 then zeroFill ctx.Width (iLit (int64 n))
+            else syn (ExprArrayLit (List.replicate n (wLit ctx.Width 0.0)))
         let bufLet = StmtLet { Mutability = BindMut; Pattern = synPat (PatVar bufName); Type = None; Value = zeros }
         let stepVar = def.StepVar
         let prefixVar = def.PrefixVar
@@ -1212,14 +1214,6 @@ let internal expandRecArray (fname: string) (ctx: Ctx)
         // AD-able-subset walk regardless.
         let subst (nm: string) (repl: Expr) (x: Expr) : Expr =
             substKern nm repl x |> Option.defaultValue x
-        // `x` is exactly the immediate-predecessor read `prefix(stepVar - 1)`?
-        let isPrevPrefixRead (x: Expr) =
-            match x.Kind with
-            | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar p }, [idx]) when p = prefixVar ->
-                (match idx.Kind with
-                 | ExprKind.ExprBinOp (_, OpSub, { Kind = ExprKind.ExprVar s }, { Kind = ExprKind.ExprLit (LitInt 1L) }) -> s = stepVar
-                 | _ -> false)
-            | _ -> false
         let hasPrefix (e: Expr) = mentionsVar prefixVar e
         if hasPrefix def.SliceExpr then
             // A genuine recurrence lowers to the DIRECT element-write loop in
@@ -1318,7 +1312,7 @@ let rec internal hoistReduces (fname: string) (ctx: Ctx) (extents: Map<string, i
         let initE =
             match initOpt with
             | Some ie -> ie
-            | None -> if secOp = OpMul then f64Lit 1.0 else f64Lit 0.0
+            | None -> if secOp = OpMul then wLit ctx.Width 1.0 else wLit ctx.Width 0.0
         let combine acc el = syn (ExprBinOp (Elementwise, secOp, acc, el))
         let accName = fresh ctx "__red"
         let accLet = StmtLet { Mutability = BindMut; Pattern = synPat (PatVar accName); Type = None; Value = initE }
@@ -1508,7 +1502,7 @@ let rec internal staticDimsOf (ctx: Ctx) (denv: Map<string, int list>) (e: Expr)
     | ExprKind.ExprTranspose (a, d1, d2) ->
         staticDimsOf ctx denv a |> Option.map (fun ds ->
             if d1 < ds.Length && d2 < ds.Length then
-                ds |> List.mapi (fun i d -> if i = d1 then ds.[d2] elif i = d2 then ds.[d1] else d)
+                ds |> List.mapi (fun i d -> if i = d1 then ds[d2] elif i = d2 then ds[d1] else d)
             else ds)
     // `sequence` and `stack` are the same shape -- a leading axis of N over
     // the member shape -- and lower identically; only the spelling differs.
@@ -1545,10 +1539,10 @@ let rec internal staticDimsOf (ctx: Ctx) (denv: Map<string, int list>) (e: Expr)
     | _ -> None
 
 /// Zero array literal for a dims list (rank-general).
-let rec internal zerosOfDims (dims: int list) : Expr =
+let rec internal zerosOfDims (w: AdWidth) (dims: int list) : Expr =
     match dims with
-    | [] -> f64Lit 0.0
-    | n :: rest -> syn (ExprArrayLit (List.replicate n (zerosOfDims rest)))
+    | [] -> wLit w 0.0
+    | n :: rest -> syn (ExprArrayLit (List.replicate n (zerosOfDims w rest)))
 
 /// The ZERO FILL a combinator-built diff local's cotangent buffer starts from
 /// (C6; gap register G68): `method_for(range<Idx<d1>, ..>) <@> lambda(..) ->
@@ -1562,14 +1556,14 @@ let rec internal zerosOfDims (dims: int list) : Expr =
 /// +0.0 in every cell.
 let internal zeroFillOfDims (ctx: Ctx) (dims: int list) : Expr =
     match dims with
-    | [] -> f64Lit 0.0
+    | [] -> wLit ctx.Width 0.0
     | _ ->
         let slots = dims |> List.map (fun d -> TyIdx (iLit (int64 d)))
         let ps : LambdaParam list =
             dims |> List.map (fun _ -> { Name = fresh ctx "__zf"; Type = None; Default = None; NameSpan = noSpan })
         syn (ExprCompute (syn (ExprBinOp (Elementwise, OpApply,
                                           syn (ExprMethodFor [ syn (ExprRange slots) ]),
-                                          syn (ExprLambda (ps, None, f64Lit 0.0))))))
+                                          syn (ExprLambda (ps, None, wLit ctx.Width 0.0))))))
 
 /// Nested accumulation loops over `dims`: lhs(idx...) += rhs(idx...).
 let internal accumLoop (ctx: Ctx) (dims: int list)

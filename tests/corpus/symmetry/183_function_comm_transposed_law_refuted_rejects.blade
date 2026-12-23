@@ -1,0 +1,12 @@
+// TEST: Function Comm Refuted As The Transposed Law (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: (as the transposed law: the result's axes follow the swapped parameters)
+// A function whose RESULT is an outer product over its two parameters is
+// read under the law the sharing partition relies on (formalism 8.3):
+// g(y, x) must be g(x, y) with the two axes exchanged, so that g(A, A) is
+// symmetric and may be packed. With the kernel a - b it is the NEGATED
+// transpose, so `comm(x, y)` is refused with a counterexample.
+type I = Idx<3>
+let A: Array<Float64 like I> = [1.0, 2.0, 3.0]
+function g(x: T^1, y: T^1) where comm(x, y) = method_for(x, y) <@> lambda(a, b) -> a - b |> compute
+let GAA = g(A, A)

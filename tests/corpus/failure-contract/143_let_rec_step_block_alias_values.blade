@@ -1,0 +1,27 @@
+// TEST: Let Rec Step Block Alias Values
+// ----------------------------------------------------------------------------
+// Decision 6, survey S2 entry "G60 (a) -- the same refusal in a top-level
+// LOOP STEP" (probe e03); RULING.md R1 (a). A `let rec` step that ALWAYS
+// runs (no `while` guard, two steps) aliases the deferred map g in a block:
+// the alias is a forcing use, so g is forced and printed on every completing
+// run. The LLVM lane declined the alias (its force could not be placed at
+// it) and the C++ lane ended in BL9002; the LLVM lane now forces g at the
+// statement's start and runs natively with the interpreter's values.
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 2]
+let g = method_for(x) <@> lambda(v) -> 10 / v
+type S = Idx<3>
+let rec s: Array<Int64 like S> =
+    match s with
+    | zero -> zero
+    | zero :: k -> zero :: 1
+    | prefix :: n -> prefix :: {
+        let b = g
+        prefix(n - 1) + b(1)
+    }
+let t = reduce(s, (+))
+// EXPECT: x = [1, 2]
+// EXPECT: g = [10, 5]
+// EXPECT: s = [1, 6, 11]
+// EXPECT: t = 18

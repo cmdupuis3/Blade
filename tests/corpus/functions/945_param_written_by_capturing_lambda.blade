@@ -1,5 +1,5 @@
 // TEST: a lambda writes its enclosing function's non-mut parameter through a view (rejects)
-// ERROR: BL4005 @ 10:1
+// ERROR: BL4005 @ 13:9
 // ERROR-CONTAINS: reaches the parameter `d` of `touch`, which is not `mut`
 // REJECT-AT: lower
 // R12 (deep review): a parameter is read-only unless declared `mut`, and the rule

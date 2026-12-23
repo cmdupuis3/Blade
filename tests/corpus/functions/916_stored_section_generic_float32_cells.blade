@@ -1,0 +1,13 @@
+// TEST: A Stored Section Over Generic Float32 Cells Computes In Float32
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): the named lambda is
+// the declaration it abbreviates, so this use takes its own instance and the
+// program is accepted, as the `function` spelling is. (Before, a refusal:
+// R11 kept the section's Float64 default and refused the Float32 cells.)
+// The section IS lambda(x, y) -> x + y (G288 (a)); its instance here is Float32.
+function outer(b) = {
+    let f = (+)
+    method_for(b) <@> lambda(v) -> f(v, v) |> compute
+}
+let r = outer([1.5, 2.5])
+// EXPECT: r = [3.0, 5.0]

@@ -37,12 +37,12 @@ let computeSDimsPerArray (arrayTypes: IRArrayType list) : int list =
 /// structure; product-symmetry reordering is applied separately by
 /// buildLoopLevelStructure so the grouping rule lives in one place
 /// (rawAxisGroups) and the reorder cannot drift from it.
-let buildRawLoopLevels (arrayTypes: IRArrayType list) (sDimsPerArray: int list) : LoopLevelInfo list =
+let buildRawLoopLevels (arrayTypes: IRArrayType list) (_sDimsPerArray: int list) : LoopLevelInfo list =
     let mutable levels = []
     let mutable globalIdx = 0
     
     for arrIdx in 0 .. arrayTypes.Length - 1 do
-        let arr = arrayTypes.[arrIdx]
+        let arr = arrayTypes[arrIdx]
         let mutable localDimIdx = 0
         // Cumulative depth of levels emitted for THIS array so far. RankIndex
         // must be this cumulative depth, not the per-record arity position --
@@ -59,8 +59,8 @@ let buildRawLoopLevels (arrayTypes: IRArrayType list) (sDimsPerArray: int list) 
             // single simplex) and fill the wrong number of cells in the
             // wrong order.
             if idx.Symmetry = SymWreath then
-                failwith (orbitStorageUnsupported "loop construction (buildRawLoopLevels)"
-                                                  (orbitLevelsOf idx))
+                Blade.Failure.unsupported (orbitStorageUnsupported "loop construction (buildRawLoopLevels)"
+                                                             (orbitLevelsOf idx))
             if idx.Kind = SDimension then
                 // A CompoundIdx is a SINGLE semantic axis -- it iterates its
                 // present cells, not a dense grid over the mask's dimensions --
@@ -127,7 +127,7 @@ let fuseJointSLevels
             List.contains k cg &&
             cg |> List.exists (fun q ->
                 (q = k + 1 || q + 1 = k) && q < identities.Length && k < identities.Length &&
-                sameIdentity identities.[k] identities.[q]))
+                sameGroupIdentity identities[k] identities[q]))
     let sRecordsByArray =
         arrayTypes |> List.map (fun arr ->
             arr.IndexTypes |> List.filter (fun idx -> idx.Kind = SDimension))
@@ -140,8 +140,8 @@ let fuseJointSLevels
         rawLevels
         |> List.groupBy _.ArrayIndex
         |> List.collect (fun (arrIdx, lvls) ->
-            let recs = if arrIdx < sRecordsByArray.Length then sRecordsByArray.[arrIdx] else []
-            let isVirtual = arrIdx < arrayTypes.Length && arrayTypes.[arrIdx].IsVirtual
+            let recs = if arrIdx < sRecordsByArray.Length then sRecordsByArray[arrIdx] else []
+            let isVirtual = arrIdx < arrayTypes.Length && arrayTypes[arrIdx].IsVirtual
             // Dense rank-1 factors only: IxKPlain/IxKIrreps are the two kinds
             // whose extent IS their cardinality -- everything else compacts,
             // varies per row, or is synthetic, none of which decode as a
@@ -200,9 +200,11 @@ let rawAxisGroups
     (rawLevels: LoopLevelInfo list) : int list =
     let inSameCommGroup i j =
         commGroups |> List.exists (fun cg -> List.contains i cg && List.contains j cg)
+    // The GROUP identity: the same array, or a pair a proved kernel law
+    // relates (Types.AIDRelated) -- the one question grouping may ask.
     let sameArrayIdentity i j =
         i < identities.Length && j < identities.Length &&
-        sameIdentity identities.[i] identities.[j]
+        sameGroupIdentity identities[i] identities[j]
     let sLevelCount =
         let counts = rawLevels |> List.countBy _.ArrayIndex |> Map.ofList
         fun arrIdx -> match counts.TryFind arrIdx with Some c -> c | None -> 0
@@ -247,11 +249,11 @@ let rawAxisGroups
     let groupOf = Array.create arr.Length -1
     let mutable nextGroup = 0
     for gi in 0 .. arr.Length - 1 do
-        let prior = [ gi - 1 .. -1 .. 0 ] |> List.tryFind (fun j -> mergesWith arr.[gi] arr.[j])
+        let prior = [ gi - 1 .. -1 .. 0 ] |> List.tryFind (fun j -> mergesWith arr[gi] arr[j])
         match prior with
-        | Some j -> groupOf.[gi] <- groupOf.[j]
+        | Some j -> groupOf[gi] <- groupOf[j]
         | None ->
-            groupOf.[gi] <- nextGroup
+            groupOf[gi] <- nextGroup
             nextGroup <- nextGroup + 1
     List.ofArray groupOf
 
@@ -298,7 +300,7 @@ let partitionIntoIdentityGroups (identities: ArrayIdentity list) : IdentityGroup
         let mutable currentGroup = { StartIndex = 0; Rank = 1; Identity = first }
         
         for i, id in List.indexed rest do
-            if sameIdentity id currentGroup.Identity then
+            if sameGroupIdentity id currentGroup.Identity then
                 currentGroup <- { currentGroup with Rank = currentGroup.Rank + 1 }
             else
                 groups <- groups @ [currentGroup]
@@ -339,7 +341,7 @@ let computeAllSymcomStates
 
         let sameArrayIdentity i j =
             i < identities.Length && j < identities.Length &&
-            sameIdentity identities.[i] identities.[j]
+            sameGroupIdentity identities[i] identities[j]
 
         // Commutative licensing: identity required (shared index spaces
         // license nothing -- shared_units_insufficient), and each
@@ -355,10 +357,10 @@ let computeAllSymcomStates
                 let mutable count = 1
                 let mutable idx = level.GlobalLevelIndex - 1
                 while idx >= 0 do
-                    let priorLevel = levels.[idx]
+                    let priorLevel = levels[idx]
                     if priorLevel.ArrayIndex = level.ArrayIndex &&
                        priorLevel.LocalDimIndex = level.LocalDimIndex &&
-                       priorLevel.RankIndex = levels.[idx + 1].RankIndex - 1 then
+                       priorLevel.RankIndex = levels[idx + 1].RankIndex - 1 then
                         count <- count + 1
                         idx <- idx - 1
                     else
@@ -369,8 +371,8 @@ let computeAllSymcomStates
             let mutable count = 1
             let mutable idx = level.GlobalLevelIndex - 1
             while idx >= 0 do
-                let priorLevel = levels.[idx]
-                let thisLevel = if idx = level.GlobalLevelIndex - 1 then level else levels.[idx + 1]
+                let priorLevel = levels[idx]
+                let thisLevel = if idx = level.GlobalLevelIndex - 1 then level else levels[idx + 1]
                 let canContinue =
                     inSameCommGroup thisLevel.ArrayIndex priorLevel.ArrayIndex &&
                     sameArrayIdentity thisLevel.ArrayIndex priorLevel.ArrayIndex &&
@@ -386,7 +388,7 @@ let computeAllSymcomStates
         levels |> List.mapi (fun globalIdx level ->
             if globalIdx = 0 then SCNeither
             else
-                let priorLevel = levels.[globalIdx - 1]
+                let priorLevel = levels[globalIdx - 1]
                 
                 let isSymmetric =
                     level.ArrayIndex = priorLevel.ArrayIndex &&
@@ -480,9 +482,9 @@ let computePartialProductSpeedup
 
 /// Compute the lower bound for triangular iteration
 let computeTriangularBound 
-    (loopIndex: int) 
+    (_loopIndex: int) 
     (priorIndices: IRId list) 
-    (extent: IRExpr) 
+    (_extent: IRExpr) 
     (state: SymcomState) : IRExpr =
     
     match state with
@@ -699,9 +701,9 @@ let deduceOutputType
         // error before any output type is deduced. Loud rather than a silent
         // fall-through to the plain SymIdx/AntisymIdx record -- that record
         // would be a DIFFERENT wrong type, with no warning anywhere.
-        failwith (sprintf "internal: deduceOutputType reached a wreath tie whose kernel is not \
+        Blade.Failure.internalError "loop structure" (sprintf "deduceOutputType reached a wreath tie whose kernel is not \
 provably sign-odd in tied argument %d; the typecheck seam should have refused this application"
-                          argPos)
+                                                        argPos)
     | WreathNoTie ->
         // Step 1+2: Build output S-dim index types from the SINGLE canonical
         // axis grouping (rawAxisGroups) -- the same source iteration uses --
@@ -730,8 +732,8 @@ provably sign-odd in tied argument %d; the typecheck seam should have refused th
                 arr.IndexTypes |> List.filter (fun idx -> idx.Kind = SDimension))
         let sourceRecord (lv: LoopLevelInfo) : IRIndexType option =
             if lv.ArrayIndex < sDimRecordsByArray.Length then
-                let recs = sDimRecordsByArray.[lv.ArrayIndex]
-                if lv.LocalDimIndex < recs.Length then Some recs.[lv.LocalDimIndex] else None
+                let recs = sDimRecordsByArray[lv.ArrayIndex]
+                if lv.LocalDimIndex < recs.Length then Some recs[lv.LocalDimIndex] else None
             else None
         let outputSDims =
             // Group ids in reordered level order; emit one index per group, in
@@ -748,19 +750,19 @@ provably sign-odd in tied argument %d; the typecheck seam should have refused th
                 if List.isEmpty antisymGroups then false
                 else
                     let arrIdxs =
-                        memberIdxs |> List.map (fun k -> levelArr.[k].ArrayIndex) |> List.distinct
+                        memberIdxs |> List.map (fun k -> levelArr[k].ArrayIndex) |> List.distinct
                     List.length arrIdxs > 1
                     && antisymGroups |> List.exists (fun g ->
                            arrIdxs |> List.forall (fun a -> List.contains a g))
             let mutable emittedGroups = []
             let mutable result = []
             for gi in 0 .. levelArr.Length - 1 do
-                let g = groupArr.[gi]
+                let g = groupArr[gi]
                 if not (List.contains g emittedGroups) then
                     emittedGroups <- emittedGroups @ [g]
-                    let memberIdxs = [ for k in 0 .. levelArr.Length - 1 do if groupArr.[k] = g then yield k ]
+                    let memberIdxs = [ for k in 0 .. levelArr.Length - 1 do if groupArr[k] = g then yield k ]
                     let groupRank = List.length memberIdxs
-                    let repLevel = levelArr.[List.head memberIdxs]
+                    let repLevel = levelArr[List.head memberIdxs]
                     match repLevel.FusedFactors with
                     | Some factors when not factors.IsEmpty && groupRank > 1 ->
                         // JOINT output record: one symmetric index of rank

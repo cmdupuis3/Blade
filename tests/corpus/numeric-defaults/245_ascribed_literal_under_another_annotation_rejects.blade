@@ -1,0 +1,4 @@
+// TEST: An ascribed literal does not take the width of the annotation around it (rejects)
+// Gap G567: the value is a Float32, and an annotation converts nothing.
+// ERROR: BL3001
+let v: Float64 = (0.1 : Float32)

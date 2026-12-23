@@ -1,0 +1,27 @@
+// TEST: Rebound Scalar Let Mut Before A Rebinding Argument
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer N1 (lane i2); LEAD.md L10 (corrected), L20; RULING R1 (a), (e).
+// A name that an assignment REBINDS is read where it is written: an earlier argument
+// naming it is the value from before a later argument's rebinding.
+// L10: a scalar `let mut` named before a writing argument is read FIRST. rds(x, setx(1),
+// other(0)) = 30100 at top level, in a function body (f) and in a lambda value's call (h); the
+// C++ lane gave 70100 for each (the LLVM lane runs the program natively and gave 30100).
+// ----------------------------------------------------------------------------
+type One = Idx<1>
+function rds(a: Int64, k: Int64, s: Int64) -> Int64 = a * 10000 + k * 100 + s
+let mut x: Int64 = 3
+let mut other: Array<Int64 like One> = [0]
+function setx(q: Int64) -> Int64 = { x = 7
+    q }
+function f(q: Int64) -> Int64 = rds(x, setx(q), other(0))
+let h = lambda(a: Int64, k: Int64, s: Int64) -> a * 10000 + k * 100 + s
+let r = rds(x, setx(1), other(0))
+let r2 = { x = 3
+    f(1) }
+let r3 = { x = 3
+    h(x, setx(1), other(0)) }
+// EXPECT: x = 7
+// EXPECT: other = [0]
+// EXPECT: r = 30100
+// EXPECT: r2 = 30100
+// EXPECT: r3 = 30100

@@ -4,7 +4,8 @@
 fold.** `reduce(S, op, axes = r)` over one SymIdx/AntisymIdx group of rank r is
 the logical-cell fold (rewritten by the checker into the nested `range<I>` walk
 for `(+)` -- the dense fold's terms, regrouped rows-then-total -- or into
-`decompact` when the array/index is unnamed or the kernel is anything else), and
+`decompact` when the array is unnamed or the kernel is anything else; since 2026-12-21
+an index no declaration names is ranged over by its own record), and
 under the reorder licence
 the walk is the orbit-class pool fold of §4.4 / bench M4 (`src/OrbitFold.fs`,
 both back ends; the interpreter folds the logical cells directly). Partial folds

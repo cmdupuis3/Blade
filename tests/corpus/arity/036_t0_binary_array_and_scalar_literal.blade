@@ -1,4 +1,4 @@
-// TEST: T^0 binary function broadcasts a scalar LITERAL
+// TEST: bare-T binary function broadcasts a scalar LITERAL
 // ============================================================================
 // The scalar position BROADCASTS, exactly as it does for the binary
 // intrinsics (`atan2(A, 2.0)`) and for the operators (`A * 2.0`). The call is
@@ -12,7 +12,7 @@
 // Array<double,1>)` against a call site handing it a bare `2.5`. That program
 // passed `blade check` and died in g++ with no BL code at all.
 // ============================================================================
-function add0(a: T^0, b: T^0) -> T^0 = a + b
+function add0(a: T, b: T) -> T = a + b
 
 let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
 let r = add0(A, 2.5)

@@ -1,0 +1,9 @@
+// TEST: Struct Table Cell Read
+// A symmetric table of structs read cell by cell (ledger G502).
+// WARN: BL4023
+type I = Idx<3>
+struct P { u: Float64, v: Int64 }
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let h = method_for(a, a) <@> lambda(x, y) where comm(x, y) -> P { u = x * y, v = 2 } |> compute
+let c = h(2, 1).u
+// EXPECT: c = 6.0

@@ -1,0 +1,17 @@
+// TEST: a writing operand before a reading operand of + and *
+// Survey S1-W1 (w21 / w26): `bump(cnt) * 10 + cnt(0)` was right only because g++ evaluated the
+// unsequenced operands of + left to right; the operands are now evaluated in written order.
+// Decision 6, RULING.md R1 (e): a serial write is ordered against every read of its storage --
+// call arguments and operands that write keep their left-to-right order; no value depends on the lane.
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function f(p: Int64, q: Int64) -> Int64 = p * 10 + q
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+let r1 = bump(cnt) * 10 + cnt(0)
+let r2 = cnt(0) * 10 + bump(cnt)
+// EXPECT: cnt = [2]
+// EXPECT: r1 = 11
+// EXPECT: r2 = 12

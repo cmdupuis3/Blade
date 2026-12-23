@@ -1,0 +1,8 @@
+// TEST: retained Math2 lambda keeps its operand width
+let h = lambda(v) -> log_base(v, 2.0)
+let saved = h
+let a: Float32 = 8.0
+let y: Float32 = h(a)
+let z: Float32 = saved(a)
+// EXPECT: y = 3.0
+// EXPECT: z = 3.0

@@ -51,7 +51,7 @@ let private withEnv (pairs: (string * string option) list) (f: unit -> 'a) : 'a 
     let saved = pairs |> List.map (fun (k, _) -> k, Environment.GetEnvironmentVariable k)
     try
         for (k, v) in pairs do
-            Environment.SetEnvironmentVariable(k, match v with Some s -> s | None -> null)
+            Environment.SetEnvironmentVariable(k, Option.toObj v)
         f ()
     finally
         for (k, v) in saved do Environment.SetEnvironmentVariable(k, v)
@@ -261,7 +261,7 @@ let runGrRenderTests () : BlockResult =
     // (from an earlier test, or the ambient dev environment) would silently
     // skip every case below.
 
-    withEnv [ "BLADE_GR_RENDER", None ] (fun () ->
+    withEnv [ ("BLADE_GR_RENDER", None) ] (fun () ->
         let resDir = Path.Combine(tmpDir, "resolve")
         Directory.CreateDirectory resDir |> ignore
 
@@ -461,7 +461,7 @@ let runGrRenderTests () : BlockResult =
          | [ r ] when r.Contains "\"frame\"" ->
              use doc = System.Text.Json.JsonDocument.Parse r
              let frame = doc.RootElement.GetProperty "frame"
-             let data = (frame.GetProperty "data").GetString()
+             let data = Blade.Nullness.jsonText (frame.GetProperty "data")
              let bytes = try Convert.FromBase64String data with _ -> [||]
              let png = [| 0x89uy; 0x50uy; 0x4Euy; 0x47uy; 0x0Duy; 0x0Auy; 0x1Auy; 0x0Auy |]
              let sig8 = if bytes.Length >= 8 then Array.sub bytes 0 8 else [||]

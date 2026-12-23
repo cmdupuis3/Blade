@@ -1,0 +1,20 @@
+// TEST: a rebound function value that returns its argument hands back a copy
+// `h` is `ident` by the time `f` runs it; its result is `f`'s own storage all the same
+// (formalism 2.7, ledger G364; refused BL4005 while it aliased).
+type R = Array<Float64 like Idx<3>>
+let G: R = [1.0, 2.0, 3.0]
+function fresh(a: R) -> R = a * 2.0
+function ident(a: R) -> R = a
+function f(h: (R) -> R) -> Float64 = {
+    let t = h(G)
+    t(0) = 9.0
+    t(0)
+}
+function test() -> Float64 = {
+    let h = fresh
+    h = ident
+    f(h)
+}
+let z = test()
+// EXPECT: z = 9.0
+// EXPECT: G = [1.0, 2.0, 3.0]

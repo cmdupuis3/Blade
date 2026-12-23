@@ -1,0 +1,7 @@
+// TEST: Private Memo Two Modules Same Map Name
+// MODULE: MemoB
+module MemoB
+type I = Idx<3>
+let x: Array<Int64 like I> = [3, 5, 7]
+let g = method_for(x) <@> lambda(v) -> v * 100
+function rd(q: Int64) -> Int64 = q + g(0)

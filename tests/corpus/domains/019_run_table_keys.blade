@@ -1,0 +1,29 @@
+// TEST: Keys of a closed-form domain are ranked by runs, negative keys included
+static struct Strip {
+    x: Int64<min=-5, max=5>, y: Int64<min=-5, max=5>
+} where 3 * y <= x && 3 * y >= x - 2
+let strip = method_for(range<Strip>) <@> lambda(x, y) -> y |> compute
+let neg_key = (Int64(-5), Int64(-2))
+let negative = strip(neg_key)
+let strip_total = reduce(strip, (+))
+static struct Holes {
+    x: Int64<min=0, max=4>, y: Int64<min=0, max=2>, z: Int64<min=-2, max=2>
+} where x == 2 * y
+let holes = method_for(range<Holes>) <@> lambda(x, y, z) -> x * 100 + y * 10 + z |> compute
+let corner = holes((4, 2, -2))
+let middle = holes((2, 1, _))
+let middle_sum = reduce(middle, (+))
+static struct Thin {
+    x: Int64<min=0, max=4>, y: Int64<min=0, max=2>, z: Int64<min=0, max=0>
+} where x == 2 * y
+let thin = method_for(range<Thin>) <@> lambda(x, y, z) -> x + y + z |> compute
+let fallback = thin((4, 2, 0))
+static struct Line { x: Int64<min=-3, max=3> } where x <= 1
+let line = method_for(range<Line>) <@> lambda(x) -> x * x |> compute
+let rank_one = line(-2)
+// EXPECT: negative = -2
+// EXPECT: strip_total = -4
+// EXPECT: corner = 418
+// EXPECT: middle_sum = 1050
+// EXPECT: fallback = 6
+// EXPECT: rank_one = 4

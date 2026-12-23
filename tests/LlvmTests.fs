@@ -138,19 +138,25 @@ let private stripTiming (s: string) : string =
 /// Compare two runs. Ok () or the first `maxDiffs` differing token positions,
 /// rendered as `#<idx> cpp=<tok> llvm=<tok>`. A length difference is reported
 /// at the position where one side ran out, with `<end>` for the missing token.
-let private compareRuns (maxDiffs: int) (cppOut: string) (llvmOut: string) : Result<unit, string list> =
-    let a = tokenize (stripTiming cppOut)
-    let b = tokenize (stripTiming llvmOut)
+/// The same rule over two runs labelled by the caller (`blade test
+/// opt-diff-licensed` compares the optimizer-ON run against the gates-OFF run
+/// with it: tests/OptDiff.fs).
+let compareRunsLabeled (labelA: string) (labelB: string) (maxDiffs: int) (aOut: string) (bOut: string) : Result<unit, string list> =
+    let a = tokenize (stripTiming aOut)
+    let b = tokenize (stripTiming bOut)
     let n = max a.Length b.Length
     let diffs = ResizeArray<string>()
     let mutable i = 0
     while i < n && diffs.Count < maxDiffs do
-        let ta = if i < a.Length then a.[i] else "<end>"
-        let tb = if i < b.Length then b.[i] else "<end>"
+        let ta = if i < a.Length then a[i] else "<end>"
+        let tb = if i < b.Length then b[i] else "<end>"
         if ta = "<end>" || tb = "<end>" || not (tokenEq ta tb) then
-            diffs.Add($"#{i} cpp={ta} llvm={tb}")
+            diffs.Add($"#{i} {labelA}={ta} {labelB}={tb}")
         i <- i + 1
     if diffs.Count = 0 then Ok () else Error (List.ofSeq diffs)
+
+let private compareRuns (maxDiffs: int) (cppOut: string) (llvmOut: string) : Result<unit, string list> =
+    compareRunsLabeled "cpp" "llvm" maxDiffs cppOut llvmOut
 
 // ---------------------------------------------------------------------------
 // Block 0: the comparator's own rules
@@ -281,8 +287,8 @@ let private runExeCapture (exeFile: string) : Result<int * string * string, stri
         psi.RedirectStandardError <- true
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
-        psi.WorkingDirectory <- Path.GetDirectoryName full
-        use proc = Process.Start psi
+        psi.WorkingDirectory <- (Blade.Nullness.directoryOf full |> Option.defaultValue "")
+        use proc = Blade.Nullness.startProcess psi
         let outTask = Blade.Runtime.readToEndOffPool proc.StandardOutput
         let errTask = Blade.Runtime.readToEndOffPool proc.StandardError
         if proc.WaitForExit 60000 then Ok (proc.ExitCode, outTask.Result, errTask.Result)
@@ -317,7 +323,7 @@ let private goldenNames = [ "scalar_arith"; "function_branch"; "array_reduce" ]
 /// Env gate, read per call (never a module-level `let`, per the repo's
 /// environment discipline): rewrite the goldens instead of asserting them.
 let private goldenUpdateEnabled () : bool =
-    match Environment.GetEnvironmentVariable "BLADE_LLVM_GOLDEN_UPDATE" with
+    match Blade.Knobs.raw Blade.Knobs.llvmGoldenUpdate with
     | "1" | "on" -> true
     | _ -> false
 
@@ -339,7 +345,7 @@ let private normalizeLl (s: string) = s.Replace("\r\n", "\n")
 let private withEnv (pins: (string * string option) list) (body: unit -> 'a) : 'a =
     let saved = pins |> List.map (fun (k, _) -> k, Environment.GetEnvironmentVariable k)
     for (k, v) in pins do
-        Environment.SetEnvironmentVariable(k, (match v with Some s -> s | None -> null))
+        Environment.SetEnvironmentVariable(k, (Option.toObj v))
     try body ()
     finally for (k, v) in saved do Environment.SetEnvironmentVariable(k, v)
 
@@ -418,13 +424,13 @@ let runLlvmGoldenTests () : BlockResult =
                                         let mutable i = 0
                                         let mutable found = -1
                                         while i < n && found < 0 do
-                                            let e = if i < el.Length then el.[i] else "<end>"
-                                            let a = if i < al.Length then al.[i] else "<end>"
+                                            let e = if i < el.Length then el[i] else "<end>"
+                                            let a = if i < al.Length then al[i] else "<end>"
                                             if e <> a then found <- i
                                             i <- i + 1
                                         found
-                                    let e = if firstDiff < el.Length then el.[firstDiff] else "<end>"
-                                    let a = if firstDiff < al.Length then al.[firstDiff] else "<end>"
+                                    let e = if firstDiff < el.Length then el[firstDiff] else "<end>"
+                                    let a = if firstDiff < al.Length then al[firstDiff] else "<end>"
                                     fail name
                                         (sprintf "emission drifted at line %d: pinned %s | emitted %s (wrote %s; BLADE_LLVM_GOLDEN_UPDATE=1 re-pins)"
                                             (firstDiff + 1) e a actualPath)
@@ -608,7 +614,11 @@ let memberHoistRoutes : MemberHoistRoute list =
       row "index-types" "Compaction fusion T4c: the antijoin `!contains` certified, two companions" [ "drop" ] 0 None
       row "memfree" "Memfree Inline Sparse Gather In Every Scalar Position" [] 0 (Some "a sparse-index initializer")
       row "reynolds" "Reynolds Dedup Sees Contains" [] 0 None
-      row "reynolds" "Reynolds Antisym Dedup Sees Contains" [] 0 None ]
+      row "reynolds" "Reynolds Antisym Dedup Sees Contains" [] 0 None
+      // the reviewer's third pass on lane i2 (T3): the searched array is a
+      // snapshot of a name the value rebinds; a function rebinding a module
+      // array is outside the LLVM lane
+      row "failure-contract" "A Membership Test Whose Value Rebinds The Array Searches The Array It Was Given" [] 0 (Some "a function rebinding a whole module-level array") ]
 
 /// The table covers EXACTLY the corpus's contains programs: every non-reject
 /// file of every single-file corpus directory whose source calls `contains(`
@@ -641,23 +651,23 @@ let private instructionsOnly (ll: string) =
 // bump stores through a freshly computed element pointer, never a loaded
 // slot, so it is not mistaken for the fold's chain.
 let private accumulatorFadds (ll: string) : string list =
-    let lines = (instructionsOnly ll).Split('\n') |> Array.map (fun s -> s.Trim())
+    let lines = (instructionsOnly ll).Split('\n') |> Array.map _.Trim()
     let loadedSlots =
         lines |> Array.choose (fun s ->
             let m = System.Text.RegularExpressions.Regex.Match(s, @"= load double, ptr (%[\w.]+)")
-            if m.Success then Some m.Groups.[1].Value else None) |> Set.ofArray
+            if m.Success then Some (m.Groups[1].Value) else None) |> Set.ofArray
     let stores =
         lines |> Array.choose (fun s ->
             let m = System.Text.RegularExpressions.Regex.Match(s, @"^store double (%[\w.]+), ptr (%[\w.]+)")
-            if m.Success then Some (m.Groups.[1].Value, m.Groups.[2].Value) else None)
+            if m.Success then Some (m.Groups[1].Value, m.Groups[2].Value) else None)
     lines |> Array.choose (fun s ->
         let m = System.Text.RegularExpressions.Regex.Match(s, @"^(%[\w.]+) = fadd ")
-        if m.Success && (stores |> Array.exists (fun (v, slot) -> v = m.Groups.[1].Value && loadedSlots.Contains slot))
+        if m.Success && (stores |> Array.exists (fun (v, slot) -> v = m.Groups[1].Value && loadedSlots.Contains slot))
         then Some s else None)
     |> List.ofArray
 let private flagsOf (fadd: string) =
     let m = System.Text.RegularExpressions.Regex.Match(fadd, @"= fadd ((?:[a-z]+ )*)double")
-    if m.Success then m.Groups.[1].Value.Trim() else "?"
+    if m.Success then m.Groups[1].Value.Trim() else "?"
 
 /// A01 allocation-specific cleanup proof on raw LLVM. Each pool allocated
 /// between an inline begin and return event is stored into a tracking slot;
@@ -680,16 +690,16 @@ let inlineLifetimeCleanupProof (ll: string) : Result<int, string> =
                 if pools.Count = 0 then problem <- Some "retained inline allocates no tracked pool"
                 for pm in pools do
                     count <- count + 1
-                    let p = pm.Groups.[1].Value
+                    let p = pm.Groups[1].Value
                     let tracked = System.Text.RegularExpressions.Regex.Match(region, @"store ptr " + p + @", ptr (%r\d+)")
                     if not tracked.Success then problem <- Some ($"pool {p} has no tracking slot")
                     else
-                        let slot = tracked.Groups.[1].Value
+                        let slot = tracked.Groups[1].Value
                         let tail = body.Substring ending
                         let loads = System.Text.RegularExpressions.Regex.Matches(tail, @"(%r\d+) = load ptr, ptr " + slot + @"(?![0-9])")
                         if loads.Count <> 1 then problem <- Some ($"pool {p} tracking slot is loaded {loads.Count} times after return")
                         else
-                            let loaded = loads.[0].Groups.[1].Value
+                            let loaded = loads[0].Groups[1].Value
                             let free = System.Text.RegularExpressions.Regex.Matches(tail, @"call void @blade_free\(ptr " + loaded + @"\)")
                             let liveRead = System.Text.RegularExpressions.Regex.IsMatch(tail, @"(?<![A-Za-z0-9_])" + p + @"(?![A-Za-z0-9_])")
                             if free.Count <> 1 || liveRead then problem <- Some ($"pool {p}: frees={free.Count}, later backing reference={liveRead}")
@@ -701,7 +711,7 @@ let private outlinedLifetimeBody (stem: string) (ll: string) : (string * string)
     let symbol = @"@bl_" + System.Text.RegularExpressions.Regex.Escape(stem) + @"_\d+"
     let pattern = @"(?ms)^define internal [^\n]* (?<sym>" + symbol + @")\([^\n]*\)[^\n]*\{\n.*?^\}"
     let m = System.Text.RegularExpressions.Regex.Match(ll.Replace("\r\n", "\n"), pattern)
-    if m.Success then Some (m.Groups.["sym"].Value, m.Value) else None
+    if m.Success then Some (m.Groups["sym"].Value, m.Value) else None
 
 let private outlinedLifetimeCallCount (symbol: string) (ll: string) =
     System.Text.RegularExpressions.Regex.Matches(ll, @"call (?:double|ptr) " + System.Text.RegularExpressions.Regex.Escape(symbol) + @"\(").Count
@@ -721,33 +731,33 @@ let private outlinedLifetimeCleanupProof (stem: string) (ll: string) : Result<in
         if not (System.Text.RegularExpressions.Regex.IsMatch(body, @"(?m)^  ret double ")) then
             problem <- Some ($"{symbol} does not return a scalar through the ordinary ABI")
         for pm in pools do
-            let p = pm.Groups.[1].Value
+            let p = pm.Groups[1].Value
             let tracked = matches (@"store ptr " + p + @", ptr (%r\d+)(?![0-9])")
             if tracked.Count <> 1 then problem <- Some ($"{symbol}: pool {p} has {tracked.Count} tracking stores")
             else
-                let slot = tracked.[0].Groups.[1].Value
+                let slot = tracked[0].Groups[1].Value
                 let loads = matches (@"(%r\d+) = load ptr, ptr " + slot + @"(?![0-9])")
                 if loads.Count <> 1 then problem <- Some ($"{symbol}: pool {p} has {loads.Count} cleanup loads")
                 else
-                    let loaded = loads.[0].Groups.[1].Value
+                    let loaded = loads[0].Groups[1].Value
                     let frees = matches (@"call void @blade_free\(ptr " + loaded + @"\)")
                     if frees.Count <> 1 then problem <- Some ($"{symbol}: pool {p} has {frees.Count} frees")
                     else
-                        let free = frees.[0]
-                        let afterTracking = tracked.[0].Index + tracked.[0].Length
+                        let free = frees[0]
+                        let afterTracking = tracked[0].Index + tracked[0].Length
                         let overwritten =
-                            loads.[0].Index <= afterTracking ||
+                            loads[0].Index <= afterTracking ||
                             System.Text.RegularExpressions.Regex.IsMatch(
-                                body.Substring(afterTracking, max 0 (loads.[0].Index - afterTracking)),
+                                body.Substring(afterTracking, max 0 (loads[0].Index - afterTracking)),
                                 @"store ptr [^\n]+, ptr " + slot + @"(?![0-9])")
                         let aliases = HashSet<string>([p; loaded])
                         for gep in matches @"(%r\d+) = getelementptr [^\n]*, ptr (%r\d+)," do
-                            if aliases.Contains gep.Groups.[2].Value then aliases.Add gep.Groups.[1].Value |> ignore
+                            if aliases.Contains (gep.Groups[2].Value) then aliases.Add (gep.Groups[1].Value) |> ignore
                         let tail = body.Substring(free.Index + free.Length)
                         let laterReference =
                             aliases |> Seq.exists (fun alias ->
                                 System.Text.RegularExpressions.Regex.IsMatch(tail, @"(?<![A-Za-z0-9_])" + alias + @"(?![A-Za-z0-9_])"))
-                        if pm.Index >= tracked.[0].Index || overwritten || loads.[0].Index >= free.Index ||
+                        if pm.Index >= tracked[0].Index || overwritten || loads[0].Index >= free.Index ||
                            not (tail.Contains "ret double ") || laterReference then
                             problem <- Some ($"{symbol}: pool {p} cleanup order/ownership failed; overwritten={overwritten}, later reference={laterReference}")
         match problem with Some p -> Error p | None -> Ok pools.Count
@@ -769,56 +779,56 @@ let private returnPoolReuseProof (reuse: bool) (ll: string) : Result<string, str
             problem <- Some ($"allocations={pools.Count}, wanted={wanted}; return={ret.Success}")
         if (matches @"call void @blade_free\(").Count <> wanted - 1 then problem <- Some "unexpected free count"
         if marks.Count <> (if reuse then 1 else 0) then problem <- Some ($"reuse markers={marks.Count}")
-        let returned = if ret.Success then ret.Groups.[1].Value else "?"
+        let returned = if ret.Success then ret.Groups[1].Value else "?"
         for pm in pools do
-            let backing = pm.Groups.[1].Value
+            let backing = pm.Groups[1].Value
             let stores = matches (@"store ptr " + backing + @", ptr (%r\d+)(?![0-9])")
             if stores.Count <> 1 then problem <- Some ($"{backing}: tracking stores={stores.Count}")
             else
-                let slot = stores.[0].Groups.[1].Value
+                let slot = stores[0].Groups[1].Value
                 let loads = matches (@"(%r\d+) = load ptr, ptr " + slot + @"(?![0-9])")
-                let afterTracking = stores.[0].Index + stores.[0].Length
+                let afterTracking = stores[0].Index + stores[0].Length
                 if System.Text.RegularExpressions.Regex.IsMatch(body.Substring(afterTracking), @"store ptr [^\n]+, ptr " + slot + @"(?![0-9])") then
                     problem <- Some ($"{backing}: tracking slot overwritten after allocation")
                 if backing = returned then
                     if loads.Count <> 0 || body.Contains("call void @blade_free(ptr " + backing + ")") then
                         problem <- Some ($"returned backing {backing} was freed")
                     if reuse && marks.Count = 1 &&
-                       (marks.[0].Groups.[1].Value <> backing || marks.[0].Groups.[2].Value <> slot || pm.Index >= marks.[0].Index) then
+                       (marks[0].Groups[1].Value <> backing || marks[0].Groups[2].Value <> slot || pm.Index >= marks[0].Index) then
                         problem <- Some "selected donor does not match the earlier owned allocation and slot"
                 elif loads.Count <> 1 then problem <- Some ($"{backing}: cleanup loads={loads.Count}")
                 else
-                    let freed = loads.[0].Groups.[1].Value
+                    let freed = loads[0].Groups[1].Value
                     let frees = matches (@"call void @blade_free\(ptr " + freed + @"\)")
-                    if frees.Count <> 1 || loads.[0].Index >= frees.[0].Index || frees.[0].Index >= ret.Index then
+                    if frees.Count <> 1 || loads[0].Index >= frees[0].Index || frees[0].Index >= ret.Index then
                         problem <- Some ($"{backing}: wrong free count/order")
                     else
-                        let tail = body.Substring(frees.[0].Index + frees.[0].Length)
+                        let tail = body.Substring(frees[0].Index + frees[0].Length)
                         if System.Text.RegularExpressions.Regex.IsMatch(tail, @"(?<![A-Za-z0-9_])" + backing + @"(?![A-Za-z0-9_])") then
                             problem <- Some ($"{backing}: read after cleanup")
-        if not (pools |> Seq.exists (fun p -> p.Groups.[1].Value = returned)) then problem <- Some "returned pointer is not an owned allocation root"
+        if not (pools |> Seq.exists (fun p -> p.Groups[1].Value = returned)) then problem <- Some "returned pointer is not an owned allocation root"
         if reuse && marks.Count = 1 then
-            let after = body.Substring(marks.[0].Index)
+            let after = body.Substring(marks[0].Index)
             let dest = System.Text.RegularExpressions.Regex.Match(after, @"(%r\d+) = getelementptr inbounds double, ptr " + returned + @", i64 ")
-            let source = pools |> Seq.tryFind (fun p -> p.Groups.[1].Value <> returned)
+            let source = pools |> Seq.tryFind (fun p -> p.Groups[1].Value <> returned)
             match source with
             | None -> problem <- Some "no independent completed input allocation"
             | Some input ->
-                let inputPtr = input.Groups.[1].Value
+                let inputPtr = input.Groups[1].Value
                 let inputRead = System.Text.RegularExpressions.Regex.Match(after, @"(%r\d+) = getelementptr inbounds double, ptr " + inputPtr + @", i64 ")
-                let stores = if dest.Success then System.Text.RegularExpressions.Regex.IsMatch(after, @"store double [^\n]+, ptr " + dest.Groups.[1].Value + @"(?![0-9])") else false
-                let reads = if inputRead.Success then after.Contains("load double, ptr " + inputRead.Groups.[1].Value + "\n") else false
-                let before = body.Substring(0, marks.[0].Index)
+                let stores = if dest.Success then System.Text.RegularExpressions.Regex.IsMatch(after, @"store double [^\n]+, ptr " + dest.Groups[1].Value + @"(?![0-9])") else false
+                let reads = if inputRead.Success then after.Contains("load double, ptr " + inputRead.Groups[1].Value + "\n") else false
+                let before = body.Substring(0, marks[0].Index)
                 let filled = System.Text.RegularExpressions.Regex.Match(before, @"(%r\d+) = getelementptr inbounds double, ptr " + inputPtr + @", i64 ")
-                let filledBefore = filled.Success && System.Text.RegularExpressions.Regex.IsMatch(before, @"store double [^\n]+, ptr " + filled.Groups.[1].Value + @"(?![0-9])")
-                if input.Index >= marks.[0].Index || not (stores && reads && filledBefore) then
+                let filledBefore = filled.Success && System.Text.RegularExpressions.Regex.IsMatch(before, @"store double [^\n]+, ptr " + filled.Groups[1].Value + @"(?![0-9])")
+                if input.Index >= marks[0].Index || not (stores && reads && filledBefore) then
                     problem <- Some "final donor stores do not follow the independent input's completed fill"
         match problem with
         | Some why -> Error why
         | None ->
             // Compare the arithmetic instruction/flag sequence. Operand/SSA
             // graph identity is checked in root's raw IR/emission review.
-            let arithmetic = matches @" = (?:fadd|fsub|fmul|fdiv) (?:[a-z]+ )*double " |> Seq.map (fun m -> m.Value) |> String.concat "|"
+            let arithmetic = matches @" = (?:fadd|fsub|fmul|fdiv) (?:[a-z]+ )*double " |> Seq.map _.Value |> String.concat "|"
             Ok arithmetic
 
 /// A04: prove the actual root/slot/return and the final same-index old-load
@@ -841,15 +851,15 @@ let private sameCellReturnProof (reuse: bool) (ll: string) : Result<string, stri
         require (marks.Length = (if reuse then 1 else 0)) "wrong same-cell marker count"
         require ((all @"call void @blade_free\(" body).Length = wanted - 1) "wrong owned free count"
         if pools.Length = wanted && ret.Success then
-            let donor = pools.Head.Groups.[1].Value
-            let returned = ret.Groups.[1].Value
-            require (returned = (if reuse then donor else pools.[1].Groups.[1].Value)) "wrong returned allocation root"
+            let donor = pools.Head.Groups[1].Value
+            let returned = ret.Groups[1].Value
+            require (returned = (if reuse then donor else pools[1].Groups[1].Value)) "wrong returned allocation root"
             for pool in pools do
-                let ptr = pool.Groups.[1].Value
+                let ptr = pool.Groups[1].Value
                 let tracking = all (@"store ptr " + ptr + @", ptr (%r\d+)(?![0-9])") body
                 require (tracking.Length = 1) "allocation does not have one tracking entry"
                 if tracking.Length = 1 then
-                    let slot = tracking.Head.Groups.[1].Value
+                    let slot = tracking.Head.Groups[1].Value
                     let writes = all (@"store ptr [^\n]+, ptr " + slot + @"(?![0-9])") body
                     let loads = all (@"(%r\d+) = load ptr, ptr " + slot + @"(?![0-9])") body
                     let expectedWrites = if ptr = returned then 1 else 2 // initial cleanup reset + allocation
@@ -857,10 +867,10 @@ let private sameCellReturnProof (reuse: bool) (ll: string) : Result<string, stri
                     if ptr = returned then
                         require (loads.IsEmpty && not (body.Contains("@blade_free(ptr " + ptr + ")"))) "returned root freed"
                         if reuse && marks.Length = 1 then
-                            require (marks.Head.Groups.[1].Value = ptr && marks.Head.Groups.[2].Value = slot && pool.Index < marks.Head.Index)
+                            require (marks.Head.Groups[1].Value = ptr && marks.Head.Groups[2].Value = slot && pool.Index < marks.Head.Index)
                                     "marker not tied to the original allocation/tracking entry"
                     else
-                        require (loads.Length = 1 && (all (@"@blade_free\(ptr " + loads.Head.Groups.[1].Value + @"\)") body).Length = 1)
+                        require (loads.Length = 1 && (all (@"@blade_free\(ptr " + loads.Head.Groups[1].Value + @"\)") body).Length = 1)
                                 "old donor not freed exactly once on fresh-output path"
             let stores = all @"store double ([^,\n]+), ptr (%r\d+)" body
             if stores.IsEmpty then
@@ -868,28 +878,28 @@ let private sameCellReturnProof (reuse: bool) (ll: string) : Result<string, stri
                 Error (defaultArg problem "no payload store")
             else
                 let store = stores |> List.last
-                let definitions = all @"(?m)^  (%r\d+) = ([^\n]+)" body |> List.map (fun m -> m.Groups.[1].Value, m) |> Map.ofList
-                let address = Map.tryFind store.Groups.[2].Value definitions
-                let dest = address |> Option.map (fun d -> rx (@"getelementptr inbounds double, ptr " + returned + @", i64 (%r\d+)$") d.Groups.[2].Value)
+                let definitions = all @"(?m)^  (%r\d+) = ([^\n]+)" body |> List.map (fun m -> m.Groups[1].Value, m) |> Map.ofList
+                let address = Map.tryFind (store.Groups[2].Value) definitions
+                let dest = address |> Option.map (fun d -> rx (@"getelementptr inbounds double, ptr " + returned + @", i64 (%r\d+)$") (d.Groups[2].Value))
                 match dest with
                 | Some dest when dest.Success ->
-                    let index = dest.Groups.[1].Value
-                    let tailStart = if reuse && marks.Length = 1 then marks.Head.Index else pools.[wanted - 1].Index
+                    let index = dest.Groups[1].Value
+                    let tailStart = if reuse && marks.Length = 1 then marks.Head.Index else pools[wanted - 1].Index
                     // Donation has TWO same-root GEPs (read and destination).
                     // Count actual old payload loads, including OTHER indices,
                     // rather than treating an unloaded destination as a read.
                     let source =
                         all (@"(%r\d+) = getelementptr inbounds double, ptr " + donor + @", i64 ([^\n]+)") body
                     let reads = source |> List.collect (fun gep ->
-                        all (@"(%r\d+) = load double, ptr " + gep.Groups.[1].Value + @"(?![0-9])") body
+                        all (@"(%r\d+) = load double, ptr " + gep.Groups[1].Value + @"(?![0-9])") body
                         |> List.filter (fun load -> load.Index > tailStart)
                         |> List.map (fun load -> gep, load))
                     let loads = reads |> List.map snd
-                    let destAt = address |> Option.map (fun d -> d.Index) |> Option.defaultValue -1
+                    let destAt = address |> Option.map _.Index |> Option.defaultValue -1
                     let direct = all (@"load double, ptr " + donor + @"(?![0-9])") body |> List.filter (fun load -> load.Index > tailStart)
                     let oneOldRead =
                         match reads with
-                        | [(gep, load)] -> gep.Groups.[2].Value = index && gep.Index < load.Index && load.Index < destAt && destAt < store.Index
+                        | [(gep, load)] -> gep.Groups[2].Value = index && gep.Index < load.Index && load.Index < destAt && destAt < store.Index
                         | _ -> false
                     require (direct.IsEmpty && oneOldRead)
                             "no single old-cell read before same-index destination/store, or extra/cross-index old read"
@@ -900,22 +910,22 @@ let private sameCellReturnProof (reuse: bool) (ll: string) : Result<string, stri
                             match Map.tryFind value definitions with
                             | None -> "?undefined"
                             | Some d ->
-                                let expression = d.Groups.[2].Value
+                                let expression = d.Groups[2].Value
                                 let arithmetic = rx @"^(fadd|fsub|fmul) ((?:[a-z]+ )*)double ([^,]+), (.+)$" expression
                                 let load = rx @"^load double, ptr (%r\d+)$" expression
                                 if arithmetic.Success then
-                                    arithmetic.Groups.[1].Value + ":" + arithmetic.Groups.[2].Value + "(" +
-                                    graph (depth + 1) arithmetic.Groups.[3].Value + "," + graph (depth + 1) arithmetic.Groups.[4].Value + ")"
+                                    arithmetic.Groups[1].Value + ":" + arithmetic.Groups[2].Value + "(" +
+                                    graph (depth + 1) (arithmetic.Groups[3].Value) + "," + graph (depth + 1) (arithmetic.Groups[4].Value) + ")"
                                 elif load.Success then
-                                    let ptr = load.Groups.[1].Value
-                                    if loads |> List.exists (fun m -> m.Groups.[1].Value = value) then "old-cell"
+                                    let ptr = load.Groups[1].Value
+                                    if loads |> List.exists (fun m -> m.Groups[1].Value = value) then "old-cell"
                                     else
-                                        match stores |> List.filter (fun s -> s.Groups.[2].Value = ptr && s.Index < d.Index) |> List.tryLast with
+                                        match stores |> List.filter (fun s -> s.Groups[2].Value = ptr && s.Index < d.Index) |> List.tryLast with
                                         | Some s when s.Index < tailStart -> "completed-snapshot"
-                                        | Some s -> graph (depth + 1) s.Groups.[1].Value
+                                        | Some s -> graph (depth + 1) (s.Groups[1].Value)
                                         | None -> "?uninitialized"
                                 else "?unsupported"
-                    let cellGraph = graph 0 store.Groups.[1].Value
+                    let cellGraph = graph 0 (store.Groups[1].Value)
                     require (cellGraph = "fadd:(fmul:(old-cell,0x3FE0000000000000),completed-snapshot)")
                             ("unexpected final-cell arithmetic operands/flags: " + cellGraph)
                     require (not (body.Contains "!alias.scope") && not (body.Contains "!noalias") && not (body.Contains "!llvm.access.group"))
@@ -924,8 +934,8 @@ let private sameCellReturnProof (reuse: bool) (ll: string) : Result<string, stri
                     let calls = all (@"(%r\d+) = call ptr " + System.Text.RegularExpressions.Regex.Escape(symbol) + @"\(ptr (%r\d+)\)") main
                     require (calls.Length = 2) "two independent calls were not retained"
                     if calls.Length = 2 then
-                        let afterSecond = main.Substring(calls.[1].Index + calls.[1].Length)
-                        for root in [calls.[0].Groups.[1].Value; calls.[1].Groups.[1].Value; calls.[0].Groups.[2].Value; calls.[1].Groups.[2].Value] do
+                        let afterSecond = main.Substring(calls[1].Index + calls[1].Length)
+                        for root in [calls[0].Groups[1].Value; calls[1].Groups[1].Value; calls[0].Groups[2].Value; calls[1].Groups[2].Value] do
                             require ((rx (@"getelementptr inbounds double, ptr " + root + @", i64 ") afterSecond).Success)
                                     "a required caller input/result is not accessed after the second call"
                     match problem with Some why -> Error why | None -> Ok cellGraph
@@ -976,7 +986,7 @@ let runLlvmFactTests () : BlockResult =
     // a bisection knob that lies about which class it disabled is worse than
     // no knob.
     let switchCase name (value: string option) (expect: (string * bool) list) =
-        withEnv [ "BLADE_LLVM_FACTS", value ] (fun () ->
+        withEnv [ ("BLADE_LLVM_FACTS", value) ] (fun () ->
             let wrong =
                 expect
                 |> List.filter (fun (cls, want) -> EmitLlvm.factEnabled cls <> want)
@@ -1071,10 +1081,10 @@ let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(c
         [ "norecurse nosync nounwind willreturn" ]
     check "an element write anywhere denies every readonly" [] elementWriteSource
         [ "ptr noundef %a0" ] [ "readonly" ]
-    check "paramattrs:off strips the parameter facts" [ "BLADE_LLVM_FACTS", Some "paramattrs:off" ]
+    check "paramattrs:off strips the parameter facts" [ ("BLADE_LLVM_FACTS", Some "paramattrs:off") ]
         readonlyAndRecursionSource
         [ "attributes #1 ="; "(ptr %a0)" ] [ "noundef"; "readonly"; "noalias" ]
-    check "fnattrs:off strips the groups" [ "BLADE_LLVM_FACTS", Some "fnattrs:off" ]
+    check "fnattrs:off strips the groups" [ ("BLADE_LLVM_FACTS", Some "fnattrs:off") ]
         licensedFoldSource
         [ "define i32 @main() {" ] [ "attributes #" ]
 
@@ -1092,13 +1102,13 @@ let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(c
         // element type, no license -- is not.
         [ "fadd reassoc nsz double"; "fmul double" ] [ "fmul reassoc" ]
     check "an unlicensed kernel stays ordered in the default build"
-        [ "BLADE_FP_CONTRACT", Some "off" ] unlicensedFoldSource
+        [ ("BLADE_FP_CONTRACT", Some "off") ] unlicensedFoldSource
         [ "fadd double" ] [ "reassoc" ]
     check "BLADE_FP_REPRO=1 strips reassoc and nothing else"
-        [ "BLADE_FP_REPRO", Some "1" ] licensedFoldSource
+        [ ("BLADE_FP_REPRO", Some "1") ] licensedFoldSource
         [ "fadd contract double"; "fmul contract double" ] [ "reassoc"; "nsz" ]
     check "BLADE_FP_REASSOC=0 is the repro spelling"
-        [ "BLADE_FP_REASSOC", Some "0" ] licensedFoldSource
+        [ ("BLADE_FP_REASSOC", Some "0") ] licensedFoldSource
         [ "fadd contract double" ] [ "reassoc"; "nsz" ]
     check "BLADE_FP_REPRO=1 outranks BLADE_FP_REASSOC=1"
         [ "BLADE_FP_REPRO", Some "1"; "BLADE_FP_REASSOC", Some "1" ] licensedFoldSource
@@ -1109,7 +1119,7 @@ let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(c
     check "contract is per-instruction"
         [ "BLADE_FP_CONTRACT", Some "fast"; "BLADE_FP_REPRO", Some "1" ] licensedFoldSource
         [ "fmul contract double"; "fadd contract double" ] [ "reassoc" ]
-    check "contract=off is off" [ "BLADE_FP_CONTRACT", Some "off" ] licensedFoldSource
+    check "contract=off is off" [ ("BLADE_FP_CONTRACT", Some "off") ] licensedFoldSource
         [ "fmul double" ] [ "contract" ]
     check "both licenses compose on the accumulator"
         [ "BLADE_FP_REASSOC", Some "1"; "BLADE_FP_CONTRACT", Some "fast" ] licensedFoldSource
@@ -1165,9 +1175,9 @@ let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(c
      let defs = ResizeArray<string * bool * System.Text.StringBuilder>()
      for l in lines do
          let m = defRe.Match l
-         if m.Success then defs.Add((m.Groups.[2].Value, not m.Groups.[1].Success, System.Text.StringBuilder(l)))
+         if m.Success then defs.Add((m.Groups[2].Value, not (m.Groups[1].Success), System.Text.StringBuilder(l)))
          elif defs.Count > 0 then
-             let (_, _, sb) = defs.[defs.Count - 1]
+             let (_, _, sb) = defs[defs.Count - 1]
              sb.Append('\n').Append(l) |> ignore
      let panics = HashSet<string>([ "blade_panic" ])
      let mutable changed = true
@@ -1199,17 +1209,44 @@ let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(c
     // the C++ lane, which owns the BL7004 text. The differential cannot see
     // either half: it never sets the selection.
     let printSource = "let x = Float64([1.0, 2.0, 3.0])\nlet y: Float64 = 4.0\nlet s = reduce(x, (+))\n"
-    check "a selection prints only the selected binding" [ "BLADE_PRINT", Some "s" ] printSource
+    check "a selection prints only the selected binding" [ ("BLADE_PRINT", Some "s") ] printSource
         [ "c\"s\\00\""; "call void @blade_print_f64(" ]
         // An array prints through its own `x = [` label.
         [ "c\"x = [\\00\""; "c\"y\\00\"" ]
     check "no selection prints every binding" [] printSource
         [ "c\"s\\00\""; "c\"x = [\\00\""; "c\"y\\00\"" ] []
     (let name = "a selected name that is no binding refuses to the C++ lane"
-     match emitUnder [ "BLADE_PRINT", Some "nope" ] "facts" printSource with
+     match emitUnder [ ("BLADE_PRINT", Some "nope") ] "facts" printSource with
      | Error e when e.Contains "the --print selection names 'nope'" -> pass name "refused"
      | Error e -> fail name ($"refused for another reason: {e}")
      | Ok _ -> fail name "emitted a module that prints nothing for the selected typo")
+    // G60 (b), the borrow round: in a program that ASSIGNS, a sole-read map
+    // under its certificate (a transpose of a producer that cannot fail; a
+    // total fold) is consumed in place only where it does NOT print -- the
+    // selection excludes it -- and is stored once where it prints (re-running
+    // it at the print would evaluate it twice where the C++ lane evaluates it
+    // once). It used to be stored in every assigning program.
+    let pools (ll: string) =
+        let needle = "call ptr @blade_alloc_cells("
+        let rec count (i: int) (n: int) =
+            match ll.IndexOf(needle, i) with
+            | -1 -> n
+            | j -> count (j + needle.Length) (n + 1)
+        count 0 0
+    let soleReadPool name (source: string) (selected: string) =
+        match emitUnder [] "facts" source, emitUnder [ ("BLADE_PRINT", Some selected) ] "facts" source with
+        | Ok all, Ok sel ->
+            let a = pools (instructionsOnly all)
+            let s = pools (instructionsOnly sel)
+            if s = a - 1 then pass name ($"{a} pools printed, {s} with the sole read unprinted")
+            else fail name ($"expected one pool fewer with the sole read unprinted: {a} printed, {s} unprinted")
+        | Error e, _ | _, Error e -> fail name e
+    soleReadPool "an assigning program's unprinted sole transpose read is consumed in place, a printed one stored"
+        "let mut u: Array<Float64 like Idx<2>> = [0.0, 0.0]\nu(0) = 1.0\nlet A: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]\nlet w = method_for(A) <@> lambda(q) -> if q > 3.0 then q else 0.0\nlet result = transpose(w, [0, 1])\n"
+        "result"
+    soleReadPool "an assigning program's unprinted sole fold read is consumed in place, a printed one stored"
+        "let mut u: Array<Float64 like Idx<2>> = [0.0, 0.0]\nu(0) = 1.0\nlet dkeys: Array<Int64 like Idx<6>> = [0, -1, 0, 1, -1, 1]\nlet dgk = group_keys(dkeys)\nlet dsizes = extents(dgk)\nlet dtotal = reduce(dsizes, (+))\n"
+        "dtotal"
 
     printSubHeader "the whole switch"
     // FACTS=off must return the lane to the shape that passed its differential
@@ -1391,8 +1428,22 @@ let total = reduce(row, (+), 0.0)
     // evaluates each canonical cell once and weights it, so it must never run
     // over a source whose evaluation writes (it would drop evaluations: the
     // logical walk prints total 10 / counter 4, the orbit arm printed 8 / 3).
-    // The writing virtual source takes the logical walk; a pure virtual source
-    // keeps the orbit form; a MATERIALIZED writing source is stored data.
+    // A MATERIALIZED writing source is stored data.
+    //
+    // This lane's orbit-class fold (tryOrbitFold) was reached only through a
+    // kernel's read of a DEFERRED cell-congruent producer, forced before the
+    // fold. A kernel now reads a deferred value privately where a cell executes
+    // the read (formalism 10.2): the read is a read-helper call, so the pure
+    // deferred source takes the licensed logical walk, and the orbit-class fold
+    // over such a source is not recovered in this round (the owner's decision,
+    // ledger G373). A STORED source (`|> compute`) takes the licensed
+    // accumulator chain in this lane (the C++ lane's compact forms are not
+    // emitted here), so no positive orbit control is left for this shape. The
+    // fact keeps what holds: no source of the shape takes the orbit-class fold,
+    // and the named writer folds exactly like its `|> compute` twin: the same
+    // fast-math flag sets on the fold's `fadd`s, with a fold present in each
+    // (so the comparison is not between two empty answers). Its counter (stored once at its let, 3) is
+    // pinned in every lane by corpus loops/524.
     (let orbit (body: string) (forced: string) = $"""
 type I = Idx<2>
 let x = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute
@@ -1410,16 +1461,25 @@ let seen = G(0)
      // named writer and the materialized one must emit the same fold.
      let writer = "{\n    G(0) = G(0) + 1.0\n    G(0)\n}"
      let orbitLine = "the logical sum over the pool of"
-     let name = "G41-13 / G45: a named writing orbit source is stored at its let; the pure virtual source keeps the orbit fold"
+     let name = "G41-13 / G45: a named writing orbit source folds like its stored twin; a deferred source read by a kernel takes no orbit-class fold"
+     // the fast-math flag sets of the fold's `fadd`s (the writer programs fold
+     // Float32 cells, so `float` as well as `double`)
+     let chainFlags (ll: string) =
+         (instructionsOnly ll).Split('\n')
+         |> Array.choose (fun s ->
+             let m = System.Text.RegularExpressions.Regex.Match(s, @"= fadd ((?:[a-z]+ )*)(?:float|double) ")
+             if m.Success then Some (m.Groups[1].Value.Trim()) else None)
+         |> Array.distinct |> Array.sort |> List.ofArray
      match emitUnder [] "g4113w" (orbit writer ""), emitUnder [] "g4113p" (orbit "v * 2.0" ""),
            emitUnder [] "g4113m" (orbit writer " |> compute") with
      | Error e, _, _ | _, Error e, _ | _, _, Error e -> fail name e
      | Ok w, Ok p, Ok m ->
-         if not (p.Contains orbitLine) then fail name "pure virtual control: no orbit-class fold (the control is vacuous)"
-         elif String.IsNullOrWhiteSpace m then fail name "materialized writing control: no module emitted"
-         elif w.Contains orbitLine <> m.Contains orbitLine then
+         if p.Contains orbitLine then fail name "the pure deferred source took the orbit-class fold (a kernel read of it is private: ledger G373 says this form is not recovered)"
+         elif w.Contains orbitLine || m.Contains orbitLine then fail name "a writing source took the orbit-class fold (it would drop evaluations)"
+         elif List.isEmpty (chainFlags m) then fail name "materialized writing control: no floating-point fold emitted (the comparison would be vacuous)"
+         elif chainFlags w <> chainFlags m then
              fail name "the named writing source and its `|> compute` twin took different fold forms (is the named one still virtual?)"
-         else pass name "named writer folds like its materialized twin; pure virtual source: orbit-class fold")
+         else pass name ($"""named writer folds like its materialized twin (fadd flags {String.concat " / " (chainFlags m)}); no orbit-class fold over a writing or a kernel-read deferred source"""))
 
     // ---- gap G42: the three-leaf join projections run NATIVELY here ---------
     // corpus tuples/032's shape must be emitted by this lane, not handed back
@@ -1429,9 +1489,8 @@ let seen = G(0)
 let x = Float64([1.0, 2.0, 3.0])
 let l = method_for(x)
 let t = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> 2.0 * v) <&!> (l <@> lambda(v) -> 3.0 * v), (+))
-let q1 = t[1]
-let q01 = t[0][1]
-let ((n0, n1), n2) = t
+let q1 = t[2]
+let q01 = t[1]
 let (m0, m1, m2) = t
 """
      let name = "G42: tuples/032's three-leaf projections emit natively"
@@ -1459,7 +1518,7 @@ let t = reduce(method_for(range<V>) <@> lambda(i) -> g(i, i), (+))
     let triEdge = Blade.CodeGenExprSupport.triTileEdge ()
     let scratch6131 = EmitLlvm.syrkTileScratchCells 61L (Blade.CodeGenExprSupport.syrkTileKc 31L) rowG
     check "syrk tile: gram's shape (61 x 31) calls the core with the emitter's recipe"
-        [ "BLADE_SYRK_TILE", None ] (gramSrc 61 31 "" "x")
+        [ ("BLADE_SYRK_TILE", None) ] (gramSrc 61 31 "" "x")
         [ $"call void {tileSym}(i64 61, i64 31, ptr "
           ", i64 31, ptr "
           $", i64 0, i64 {Blade.CodeGenExprSupport.syrkTileKcMax}, i64 {rowG}, i64 {triEdge}, i64 0, double 0x3FF0000000000000, ptr "
@@ -1468,21 +1527,21 @@ let t = reduce(method_for(range<V>) <@> lambda(i) -> g(i, i), (+))
           "mustprogress nofree nosync nounwind willreturn memory(argmem: readwrite)" ]
         [ "readnone" ]
     check "syrk tile: the `/ d` tail rides the call as mode 1 and the divisor"
-        [ "BLADE_SYRK_TILE", None ] (gramSrc 97 257 " / 4.0" "x")
+        [ ("BLADE_SYRK_TILE", None) ] (gramSrc 97 257 " / 4.0" "x")
         [ $"call void {tileSym}(i64 97, i64 257, ptr "; ", i64 1, double 0x4010000000000000, ptr " ]
         []
     check "syrk tile: the `* s` tail rides the call as mode 2"
-        [ "BLADE_SYRK_TILE", None ] (gramSrc 24 8 " * 0.5" "x")
+        [ ("BLADE_SYRK_TILE", None) ] (gramSrc 24 8 " * 0.5" "x")
         [ $"call void {tileSym}(i64 24, i64 8, ptr "; ", i64 2, double 0x3FE0000000000000, ptr " ]
         []
     check "syrk tile: below the crossover (13 x 31) keeps the nest"
-        [ "BLADE_SYRK_TILE", None ] (gramSrc 13 31 "" "x") [] [ tileSym ]
+        [ ("BLADE_SYRK_TILE", None) ] (gramSrc 13 31 "" "x") [] [ tileSym ]
     check "syrk tile: k below the crossover (61 x 3) keeps the nest"
-        [ "BLADE_SYRK_TILE", None ] (gramSrc 61 3 "" "x") [] [ tileSym ]
+        [ ("BLADE_SYRK_TILE", None) ] (gramSrc 61 3 "" "x") [] [ tileSym ]
     check "syrk tile: BLADE_SYRK_TILE=0 keeps the nest (the A/B knob)"
-        [ "BLADE_SYRK_TILE", Some "0" ] (gramSrc 61 31 "" "x") [] [ tileSym ]
+        [ ("BLADE_SYRK_TILE", Some "0") ] (gramSrc 61 31 "" "x") [] [ tileSym ]
     check "syrk tile: two DIFFERENT arrays are not a same-array contraction"
-        [ "BLADE_SYRK_TILE", None ] (gramSrc 61 31 "" "y") [] [ tileSym ]
+        [ ("BLADE_SYRK_TILE", None) ] (gramSrc 61 31 "" "y") [] [ tileSym ]
     check "syrk tile: the fact kill switch strips the declaration's attributes"
         [ "BLADE_SYRK_TILE", None; "BLADE_LLVM_FACTS", Some "off" ] (gramSrc 61 31 "" "x")
         [ $"declare void {tileSym}(i64, i64, ptr, i64, ptr, i64, i64, i64, i64, i64, double, ptr, i64)" ]
@@ -1699,7 +1758,7 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
                 | "member_array", Some (symbol, body) ->
                     let pools = System.Text.RegularExpressions.Regex.Matches(body, @"(%r\d+) = call ptr @blade_alloc_cells\(")
                     let returnsOwnPool =
-                        pools.Count = 1 && body.Contains("ret ptr " + pools.[0].Groups.[1].Value + "\n")
+                        pools.Count = 1 && body.Contains("ret ptr " + pools[0].Groups[1].Value + "\n")
                     if outlinedLifetimeCallCount symbol ll = 2 && returnsOwnPool && not (body.Contains "call void @blade_free(") then
                         pass name "two ordinary array calls return their own live allocations to later caller folds"
                     else fail name "array result was inlined, lost its backing, freed before escape, or called other than twice"
@@ -1775,18 +1834,18 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
     | Some baseline ->
         let forceFirst ir (f: Blade.IR.IRCallable) =
             let donor = directLets f.Body |> List.find (snd >> computed) |> fst
-            Blade.Types.PoolReuseTable.recordReturn f.Id donor
+            Blade.OptimizePlans.PoolReuseTable.recordReturn f.Id donor
             ir
         let callerOwned ir (f: Blade.IR.IRCallable) =
-            Blade.Types.PoolReuseTable.recordReturn f.Id f.Params.Head.VarId
+            Blade.OptimizePlans.PoolReuseTable.recordReturn f.Id f.Params.Head.VarId
             ir
         let sameInput ir (f: Blade.IR.IRCallable) =
             let donor = directLets f.Body |> List.filter (snd >> computed) |> List.last |> fst
-            Blade.Types.PoolReuseTable.recordReturn f.Id donor
+            Blade.OptimizePlans.PoolReuseTable.recordReturn f.Id donor
             ir
         let letPlan ir (f: Blade.IR.IRCallable) =
             let arrays = directLets f.Body |> List.filter (snd >> computed)
-            Blade.Types.PoolReuseTable.record (arrays |> List.last |> fst) (arrays.Head |> fst)
+            Blade.OptimizePlans.PoolReuseTable.record (arrays |> List.last |> fst) (arrays.Head |> fst)
             ir
         let deferred ir (f: Blade.IR.IRCallable) =
             let input = directLets f.Body |> List.filter (snd >> computed) |> List.last |> fst
@@ -1808,7 +1867,7 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
                     let afterDonor = Blade.IR.IRLet (meanId, meanValue, afterMean)
                     Blade.IR.IRLet (scope, Blade.IR.IRBeginPoolScope "A03 released negative", Blade.IR.IRLet (id, v, afterDonor))
                 | other -> other
-            Blade.Types.PoolReuseTable.recordReturn f.Id donor
+            Blade.OptimizePlans.PoolReuseTable.recordReturn f.Id donor
             replaceFunction ir { f with Body = Blade.IR.mapIRExpr change f.Body }
         let releaseSource = baseline.Replace("let q = p - mean |> compute", "let q = x - mean |> compute")
         // The release follows the completed mean snapshot, so only the old
@@ -1845,7 +1904,7 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
                             let ret = System.Text.RegularExpressions.Regex.Match(body, @"ret ptr (%r\d+)")
                             // p plus a fresh final result, with q still virtual:
                             // preflight must not insert a third input allocation.
-                            pools.Count = 2 && ret.Success && ret.Groups.[1].Value = pools.[1].Groups.[1].Value &&
+                            pools.Count = 2 && ret.Success && ret.Groups[1].Value = pools[1].Groups[1].Value &&
                             System.Text.RegularExpressions.Regex.Matches(body, @"call void @blade_free\(").Count = 1
                 if decline && noSpeculativeForce && not (ll.Contains "; A03: return pool reuse:") then
                     pass name "fresh-result fallback; exact backend refusal; no speculative donor fill/input forcing"
@@ -1874,8 +1933,8 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
                     match IRValidate.validateIR ir with
                     | Error errs -> Error ("validation: " + String.concat "; " errs)
                     | Ok ir ->
-                        let donors = Blade.Types.PoolReuseTable.donors ()
-                        let returns = Blade.Types.PoolReuseTable.returnDonors ()
+                        let donors = Blade.OptimizePlans.PoolReuseTable.donors ()
+                        let returns = Blade.OptimizePlans.PoolReuseTable.returnDonors ()
                         // a C++ emission that RAISES fails the case (review A06-2):
                         // a refusal is never mistaken for a working fresh fallback
                         let cppR =
@@ -1887,10 +1946,10 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
                         match EmitLlvm.tryEmitProgramNamed "facts" ir with
                         | Error e -> Error ("llvm: " + e)
                         | Ok ll ->
-                            let unchanged = donors = Blade.Types.PoolReuseTable.donors () && returns = Blade.Types.PoolReuseTable.returnDonors ()
+                            let unchanged = donors = Blade.OptimizePlans.PoolReuseTable.donors () && returns = Blade.OptimizePlans.PoolReuseTable.returnDonors ()
                             Ok (ll, cpp, Blade.Effects.Decisions.drain (), unchanged)
             finally
-                Blade.Types.PoolReuseTable.setCurrentReturnDonor None
+                Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor None
                 Blade.Effects.Decisions.drain () |> ignore)
     let sameName = "LLVM same-cell return keeps old scalar snapshots and two live call results"
     match corpusSource sameName with
@@ -1911,7 +1970,7 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
                     let body = System.Text.RegularExpressions.Regex.Match(cppOn, @"(?s)Array<double, 1> same_cell\(Array<double, 1> x\) \{(.*?)return (__v\d+);\s*\}")
                     body.Success && count allocs body.Value = 1 && count frees body.Value = 0 &&
                     body.Value.Contains "const double __sc_old = __sc_pool[__sc_k];" &&
-                    body.Value.Contains ("double* __sc_pool = nested_array_utilities::pool_base(" + body.Groups.[2].Value + ".data);") &&
+                    body.Value.Contains ("double* __sc_pool = nested_array_utilities::pool_base(" + body.Groups[2].Value + ".data);") &&
                     not (body.Value.Contains "pool reuse:") && not (body.Value.Contains "BLADE_RESTRICT __sc")
                 let cppFreshOff =
                     let body = System.Text.RegularExpressions.Regex.Match(cppOff, @"(?s)Array<double, 1> same_cell\(Array<double, 1> x\) \{(.*?)return __ret\d+;\s*\}")
@@ -1970,7 +2029,7 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
             let donor = directLets f.Body |> List.head |> fst
             // The owner key intentionally is NOT a callable; a scan limited
             // to Callables.Keys would miss this still-live donation value.
-            Blade.Types.PoolReuseTable.recordReturn 990499 donor
+            Blade.OptimizePlans.PoolReuseTable.recordReturn 990499 donor
             ir
         let hiddenOwner ir (f: Blade.IR.IRCallable) =
             let donor = directLets f.Body |> List.head |> fst
@@ -2022,7 +2081,7 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
                          Captures = [{ Id = (if throughType then 990496 else donor); Name = "retained"; Type = captureTy; IsMutable = false }] }
             { ir with Modules = ir.Modules |> List.map (fun m -> if m.Functions |> List.exists (fun g -> g.Id = f.Id) then { m with Functions = m.Functions @ [shadow] } else m) }
         let currentDonor ir (f: Blade.IR.IRCallable) =
-            Blade.Types.PoolReuseTable.setCurrentReturnDonor (Some (directLets f.Body |> List.head |> fst))
+            Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor (Some (directLets f.Body |> List.head |> fst))
             ir
         let caller = source.Replace("    let p = x * 2.0 + 1.0 |> compute\n", "").Replace("reduce(p, (+))", "reduce(x, (+))").Replace("p * 0.5 + bias", "x * 0.5 + bias")
         let alias = source.Replace("    let old_sum = reduce(p, (+))", "    let held = p\n    let old_sum = reduce(held, (+))")
@@ -2091,7 +2150,7 @@ let evens = Int64([0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 44
 let hit = mask(probes, lambda(p) -> contains(evens, p))
 let one = contains(evens, Int64(44))
 """
-    let memberOn = [ "BLADE_MEMBER_HOIST", None ]
+    let memberOn = [ ("BLADE_MEMBER_HOIST", None) ]
     check "member hoist: a planned mask host builds, probes and frees through the shim"
         memberOn memberSrc
         [ "call void @blade_member_init_i64(ptr "; ", i64 20, i64 0)"; "call i32 @blade_member_has_i64(ptr "
@@ -2102,9 +2161,9 @@ let one = contains(evens, Int64(44))
     check "member hoist: a top-level contains (no host) is the linear scan, in the same module"
         memberOn memberSrc [ "has.cond"; "icmp eq i64" ] []
     check "member hoist: BLADE_MEMBER_HOIST=hash forces the representation (init's last argument)"
-        [ "BLADE_MEMBER_HOIST", Some "hash" ] memberSrc [ ", i64 20, i64 3)" ] []
+        [ ("BLADE_MEMBER_HOIST", Some "hash") ] memberSrc [ ", i64 20, i64 3)" ] []
     check "member hoist: BLADE_MEMBER_HOIST=0 keeps the linear scan everywhere"
-        [ "BLADE_MEMBER_HOIST", Some "0" ] memberSrc [ "has.cond" ] [ "blade_member_" ]
+        [ ("BLADE_MEMBER_HOIST", Some "0") ] memberSrc [ "has.cond" ] [ "blade_member_" ]
     check "contains over a Float64 set: IEEE == in the scan"
         memberOn "let fs = Float64([1.5, -0.0, 2.5])\nlet z = contains(fs, Float64(0.0))\n" [ "fcmp oeq double" ] [ "blade_member_" ]
     // THE ROUTE of every contains program in the corpus (Codex diff reviews
@@ -2145,17 +2204,17 @@ let one = contains(evens, Int64(44))
             | Ok (Ok raw), None ->
                 let lines = (instructionsOnly raw).Split('\n')
                 let initRe = System.Text.RegularExpressions.Regex(@"call void @blade_member_init_i64\(ptr (%[A-Za-z0-9_.]+),")
-                let inits = lines |> Array.indexed |> Array.choose (fun (i, l) -> let m = initRe.Match l in if m.Success then Some (i, m.Groups.[1].Value) else None)
+                let inits = lines |> Array.indexed |> Array.choose (fun (i, l) -> let m = initRe.Match l in if m.Success then Some (i, m.Groups[1].Value) else None)
                 // the host each report names: its string global's bytes
                 let strOf (sym: string) =
                     lines |> Array.tryPick (fun l ->
                         let m = System.Text.RegularExpressions.Regex.Match(l, "^" + System.Text.RegularExpressions.Regex.Escape sym + @" = .*c""([^""]*)\\00""")
-                        if m.Success then Some m.Groups.[1].Value else None)
+                        if m.Success then Some (m.Groups[1].Value) else None)
                 let slotHost (i, slot: string) : string option =
                     let has = lines |> Array.indexed |> Array.filter (fun (_, l) -> l.Contains($"@blade_member_has_i64(ptr {slot},")) |> Array.map fst
-                    let fini = lines |> Array.tryFindIndex (fun l -> l.Contains($"call void @blade_member_fini_i64(ptr {slot})"))
+                    let fini = lines |> Array.tryFindIndex _.Contains($"call void @blade_member_fini_i64(ptr {slot})")
                     let noteRe = System.Text.RegularExpressions.Regex("call void @blade_member_note_llvm\\(ptr " + System.Text.RegularExpressions.Regex.Escape slot + @", ptr (@[A-Za-z0-9_.]+),")
-                    let note = lines |> Array.indexed |> Array.tryPick (fun (k, l) -> let m = noteRe.Match l in if m.Success then Some (k, m.Groups.[1].Value) else None)
+                    let note = lines |> Array.indexed |> Array.tryPick (fun (k, l) -> let m = noteRe.Match l in if m.Success then Some (k, m.Groups[1].Value) else None)
                     match fini, note with
                     | Some f, Some (n, hostSym) when has.Length > 0 && n > i && Array.min has > n && Array.max has < f -> strOf hostSym
                     | _ -> None
@@ -2170,27 +2229,68 @@ let one = contains(evens, Int64(44))
                         if got <> r.Hosts then fail name ($"""hosts [{String.concat ", " got}], want [{String.concat ", " r.Hosts}]""")
                         else pass name ($"""{String.concat ", " got}: init -> report -> probes -> fini"""))
 
-    printSubHeader "call argument order (gap G57; G79's run checks are runLlvmCallOrderRunTests)"
-    // G57: the ordered path (a call holding an explicit compute and a bare
-    // deferred argument) needs the call to be its statement's WHOLE value in
-    // main; nested in an expression it is refused by name, fail closed.
-    let nestedOrdered =
+    printSubHeader "call argument order (gap G57; the run checks are runLlvmCallOrderRunTests)"
+    // G57 (decision 6, survey S1 "LLVM lane decline"): a call holding an
+    // explicit compute and a bare deferred argument, NESTED in an expression
+    // at an unconditional position, takes the ordinary path -- its bare
+    // argument is forced at the statement's start, which moves only which
+    // failure of the statement is reported (RULING R2). It was refused by
+    // name; the run of it is runLlvmCallOrderRunTests'. In a CONDITIONAL
+    // position (an `if` arm) the hoist would cross the condition (R3): still
+    // refused by name.
+    let nestedMixed (wrap: string -> string) =
         "type Row = Idx<1>\n"
         + "let a: Array<Int64 like Row> = [1]\n"
         + "let z: Array<Int64 like Row> = [0]\n"
         + "let bad = method_for(z) <@> lambda(v) -> 1 / v\n"
         + "let good = method_for(a) <@> lambda(v) -> v + 1\n"
         + "function h(k: Int64, p: Array<Int64 like Row>, q: Array<Int64 like Row>) -> Int64 = k + p(0) + q(0)\n"
+        + "function u(j: Int64) -> Int64 = {\n    let s = " + wrap "h(a((a(0) : Row)), bad, good |> compute)" + "\n    s\n}\n"
         + "let r = 1 + h(a((a(0) : Row)), bad, good |> compute)\n"
-    (match emitUnder [] "facts" nestedOrdered with
-     | Error e when e.Contains "the ordered argument path needs the call to be a statement's whole value" ->
-         pass "g57_ordered_call_nested_in_an_expression_refuses" "refused by name"
-     | Error e -> fail "g57_ordered_call_nested_in_an_expression_refuses" ("refused for another reason: " + e)
-     | Ok _ -> fail "g57_ordered_call_nested_in_an_expression_refuses" "emitted (the hoisted force would run before the cast)")
+        + "let r2 = u(1)\n"
+    (match emitUnder [] "facts" (nestedMixed (fun call -> "1 + " + call)) with
+     | Ok _ -> pass "g57_nested_mixed_call_emits" "emitted natively (top level and function body)"
+     | Error e -> fail "g57_nested_mixed_call_emits" e)
+    (match emitUnder [] "facts" (nestedMixed (fun call -> "if j > 0 then 1 + " + call + " else 0")) with
+     // (since lane f of the decision-6 round the LOWERING refuses this arm first, BL6002: a
+     // whole-array argument of a module-named map that may fail, off the spine of a body
+     // statement; either refusal keeps the hoist from crossing the condition)
+     | Error e when e.Contains "in a conditional position whose bare deferred array argument"
+                    || e.Contains "forces the deferred computation `bad` as a whole-array call argument" ->
+         pass "g57_nested_mixed_call_in_an_arm_refuses" "refused by name"
+     | Error e -> fail "g57_nested_mixed_call_in_an_arm_refuses" ("refused for another reason: " + e)
+     | Ok _ -> fail "g57_nested_mixed_call_in_an_arm_refuses" "emitted (the hoisted force would cross the arm's condition)")
+    // THE PRIVATE MEMO, this lane's emission (decision 6, L13 / L18; EMISSION.md;
+    // corpus private-memo/040): a lambda called three times folds the whole module
+    // map g2 privately -- one module global slot and one i1 flag, every use tests
+    // the flag and the not-yet-filled branch fills it; with the gate off
+    // (BLADE_PRIVATE_MEMO=0) no slot, today's private evaluation per call. A
+    // census of the emitted code, not an execution count.
+    let memoSource =
+        "type I = Idx<5>\n"
+        + "let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]\n"
+        + "let g2 = method_for(r1) <@> lambda(v) -> Int64(floor(10.0 / (v + 1.0)))\n"
+        + "function h(w: Array<Int64 like I>) -> Int64 = w(0) + w(4)\n"
+        + "let f = lambda(q: Int64) -> h(g2) + q\n"
+        + "let a = f(1) + f(2) + f(3)\n"
+    let count (pat: string) (ll: string) = System.Text.RegularExpressions.Regex.Matches(ll, pat).Count
+    (match emitUnder [] "facts" memoSource, emitUnder [ ("BLADE_PRIVATE_MEMO", Some "0") ] "facts" memoSource with
+     | Ok on, Ok off ->
+         let slots = count @"@blade_memo_\d+ = internal global ptr null" on
+         let flags = count @"@blade_memo_\d+_f = internal global i1 false" on
+         let tests = count @"load i1, ptr @blade_memo_\d+_f" on
+         let sets = count @"store i1 true, ptr @blade_memo_\d+_f" on
+         if slots = 1 && flags = 1 && tests = 3 && sets = 3 && count "@blade_memo_" off = 0 then
+             pass "private_memo_lazy_slot_llvm" "one slot and flag; three uses, each flag-guarded; none with the gate off"
+         else
+             let offCount = count "@blade_memo_" off
+             fail "private_memo_lazy_slot_llvm" ($"slots {slots}, flags {flags}, flag tests {tests}, fills {sets}; gate off: {offCount} slot mentions")
+     | Error e, _ | _, Error e -> fail "private_memo_lazy_slot_llvm" e)
     // G75: a function body evaluates a deferred module map privately; a call
-    // from main AFTER main forced the map is refused by name (the forced
-    // snapshot is the class value, which the private evaluation would not
-    // read), and one BEFORE any force is taken.
+    // from main BEFORE any force is taken, and one AFTER main forced the map
+    // is taken too (borrow round, lane x: under the borrow rule no write can
+    // separate main's force from the call, so the private evaluation reads
+    // the snapshot's cells; it was refused by name).
     let g75 (forceFirst: bool) =
         "type Row = Idx<3>\n"
         + "let z: Array<Int64 like Row> = [1, 2, 3]\n"
@@ -2199,10 +2299,9 @@ let one = contains(evens, Int64(44))
         + (if forceFirst then "let w = lazy(0) + lazy(2)\n" else "")
         + "let one = at(1)\n"
     (match emitUnder [] "facts" (g75 true) with
-     | Error e when e.Contains "reads the deferred module binding 'lazy', which main forced before this call" ->
-         pass "g75_call_after_main_forced_the_map_refuses" "refused by name"
-     | Error e -> fail "g75_call_after_main_forced_the_map_refuses" ("refused for another reason: " + e)
-     | Ok _ -> fail "g75_call_after_main_forced_the_map_refuses" "emitted")
+     | Ok ll when ll.Contains "define internal i64 @bl_at_" -> pass "g75_call_after_main_forced_the_map_is_taken" "taken (out-of-line `at`)"
+     | Ok _ -> fail "g75_call_after_main_forced_the_map_is_taken" "no out-of-line `at` in the emitted .ll"
+     | Error e -> fail "g75_call_after_main_forced_the_map_is_taken" e)
     (match emitUnder [] "facts" (g75 false) with
      | Ok ll when ll.Contains "define internal i64 @bl_at_" -> pass "g75_function_reads_unforced_map_privately" "taken (out-of-line `at`)"
      | Ok _ -> fail "g75_function_reads_unforced_map_privately" "no out-of-line `at` in the emitted .ll"
@@ -2243,27 +2342,27 @@ let one = contains(evens, Int64(44))
         else
         let problems =
             [ for cm in calls do
-                let p = cm.Groups.[1].Value
+                let p = cm.Groups[1].Value
                 let tok = System.Text.RegularExpressions.Regex.Escape p + @"(?![0-9])"
                 let stores = rx (@"store ptr " + tok + @", ptr (%r\d+)(?![0-9])")
                 if stores.Count <> 1 then yield $"{p}: {stores.Count} tracking stores"
                 else
-                    let slot = stores.[0].Groups.[1].Value
+                    let slot = stores[0].Groups[1].Value
                     let stok = System.Text.RegularExpressions.Regex.Escape slot + @"(?![0-9])"
                     let reset = body.IndexOf("store ptr null, ptr " + slot + "\n")
-                    let mark = body.IndexOf("; G184: kernel application cleanup", stores.[0].Index)
+                    let mark = body.IndexOf("; G184: kernel application cleanup", stores[0].Index)
                     if reset < 0 || reset > cm.Index then yield $"{p}: no scope-entry reset of {slot} before the call"
                     elif mark < 0 then yield $"{p}: no kernel cleanup after its store"
                     // G204: no escape null of the slot between the tracking
                     // store and the cleanup (it made the cleanup free null)
-                    elif body.Substring(stores.[0].Index, mark - stores.[0].Index).Contains("store ptr null, ptr " + slot + "\n") then
+                    elif body.Substring(stores[0].Index, mark - stores[0].Index).Contains("store ptr null, ptr " + slot + "\n") then
                         yield $"{p}: slot {slot} nulled between its store and the cleanup"
                     else
                         let tail = body.Substring mark
                         let loads = System.Text.RegularExpressions.Regex.Matches(tail, @"(%r\d+) = load ptr, ptr " + stok)
                         if loads.Count <> 1 then yield $"{p}: slot loaded {loads.Count} times after the cleanup marker"
                         else
-                            let l = System.Text.RegularExpressions.Regex.Escape loads.[0].Groups.[1].Value + @"\)"
+                            let l = System.Text.RegularExpressions.Regex.Escape (loads[0].Groups[1].Value) + @"\)"
                             let frees = System.Text.RegularExpressions.Regex.Matches(tail, @"call void @blade_free\(ptr " + l)
                             let later = System.Text.RegularExpressions.Regex.IsMatch(tail, tok)
                             if frees.Count <> 1 || later then yield $"{p}: frees={frees.Count}, named after cleanup={later}" ]
@@ -2275,7 +2374,7 @@ let one = contains(evens, Int64(44))
            |> List.tryFind (fun (n, _) -> n = "An Array Returning Call Folded Inside A Kernel Is Freed Per Cell (G184)") with
      | None -> fail "g184_kernel_call_result_freed_per_application" "missing corpus witness memfree/055"
      | Some (_, src) ->
-         match emitUnder [ "BLADE_CALL_ELIDE", Some "0" ] "facts" src with
+         match emitUnder [ ("BLADE_CALL_ELIDE", Some "0") ] "facts" src with
          | Error e -> fail "g184_kernel_call_result_freed_per_application" e
          | Ok ll ->
              match g184Proof ll "main", g184Proof ll @"bl_per_\d+" with
@@ -2290,7 +2389,7 @@ let one = contains(evens, Int64(44))
            |> List.tryFind (fun (n, _) -> n = "A Kernel Application Whose Pool Escapes Keeps It Alive (G184)") with
      | None -> fail "g184_kernel_scope_escape_boundary" "missing corpus witness memfree/056"
      | Some (_, src) ->
-         match emitUnder [ "BLADE_CALL_ELIDE", Some "0" ] "facts" src with
+         match emitUnder [ ("BLADE_CALL_ELIDE", Some "0") ] "facts" src with
          | Error e -> fail "g184_kernel_scope_escape_boundary" e
          | Ok ll ->
              let text = ll.Replace("\r\n", "\n")
@@ -2308,7 +2407,7 @@ let one = contains(evens, Int64(44))
            |> List.tryFind (fun (n, _) -> n = "A Kernel Application Still Frees Beside A Hoisted Alias And A Reused Tuple Fold (G184)") with
      | None -> fail "g184_kernel_scope_not_an_escape" "missing corpus witness memfree/057"
      | Some (_, src) ->
-         match emitUnder [ "BLADE_CALL_ELIDE", Some "0" ] "facts" src with
+         match emitUnder [ ("BLADE_CALL_ELIDE", Some "0") ] "facts" src with
          | Error e -> fail "g184_kernel_scope_not_an_escape" e
          | Ok ll ->
              match g184ProofOf @"bl_big_\d+" 2 ll "main" with
@@ -2318,7 +2417,7 @@ let one = contains(evens, Int64(44))
            |> List.tryFind (fun (n, _) -> n = "A Kernel Application Still Frees Beside A Reused Row Map And A Rebinding To Existing Storage (G184)") with
      | None -> fail "g184_kernel_scope_param_and_existing_storage" "missing corpus witness memfree/058"
      | Some (_, src) ->
-         match emitUnder [ "BLADE_CALL_ELIDE", Some "0" ] "facts" src with
+         match emitUnder [ ("BLADE_CALL_ELIDE", Some "0") ] "facts" src with
          | Error e -> fail "g184_kernel_scope_param_and_existing_storage" e
          | Ok ll ->
              match g184ProofOf @"bl_big_\d+" 2 ll "main" with
@@ -2328,7 +2427,7 @@ let one = contains(evens, Int64(44))
            |> List.tryFind (fun (n, _) -> n = "An Inlined Scalar Tuple Call Frees Its Pool Per Application (G184)") with
      | None -> fail "g184_inlined_tuple_call" "missing corpus witness memfree/059"
      | Some (_, src) ->
-         match emitUnder [ "BLADE_CALL_ELIDE", Some "0" ] "facts" src with
+         match emitUnder [ ("BLADE_CALL_ELIDE", Some "0") ] "facts" src with
          | Error e -> fail "g184_inlined_tuple_call" e
          | Ok ll ->
              match g184ProofOf @"bl_big_\d+" 2 ll "main" with
@@ -2345,7 +2444,7 @@ let one = contains(evens, Int64(44))
            |> List.tryFind (fun (n, _) -> n = "A Kernel Application Frees Its Materialized Row Parameter (G204)") with
      | None -> fail "g204_row_parameter_owned_by_application" "missing corpus witness memfree/060"
      | Some (_, src) ->
-         match emitUnder [ "BLADE_CALL_ELIDE", Some "0" ] "facts" src with
+         match emitUnder [ ("BLADE_CALL_ELIDE", Some "0") ] "facts" src with
          | Error e -> fail "g204_row_parameter_owned_by_application" e
          | Ok ll ->
              match g184ProofOf "blade_alloc_cells" 1 ll "main" with
@@ -2355,7 +2454,7 @@ let one = contains(evens, Int64(44))
            |> List.tryFind (fun (n, _) -> n = "A Kernel Application Still Frees Beside A Rebinding To A View Of Existing Storage (G204)") with
      | None -> fail "g204_view_of_existing_storage" "missing corpus witness memfree/061"
      | Some (_, src) ->
-         match emitUnder [ "BLADE_CALL_ELIDE", Some "0" ] "facts" src with
+         match emitUnder [ ("BLADE_CALL_ELIDE", Some "0") ] "facts" src with
          | Error e -> fail "g204_view_of_existing_storage" e
          | Ok ll ->
              let text = ll.Replace("\r\n", "\n")
@@ -2375,7 +2474,7 @@ let one = contains(evens, Int64(44))
            |> List.tryFind (fun (n, _) -> n = "An Outer Array Rebound Inside A Per-Cell Kernel Takes The C++ Lane (G204)") with
      | None -> fail "g204_per_cell_rebinding_refused" "missing corpus witness memfree/063"
      | Some (_, src) ->
-         match emitUnder [ "BLADE_CALL_ELIDE", Some "0" ] "facts" src with
+         match emitUnder [ ("BLADE_CALL_ELIDE", Some "0") ] "facts" src with
          | Error e when e.Contains "rebound inside" -> pass "g204_per_cell_rebinding_refused" "refused by name; the C++ lane takes it"
          | Error e -> fail "g204_per_cell_rebinding_refused" ("refused for another reason: " + e)
          | Ok _ -> fail "g204_per_cell_rebinding_refused" "emitted: the rebound register would not dominate the reads after the loop")
@@ -2390,8 +2489,18 @@ let one = contains(evens, Int64(44))
         match Blade.Tests.Corpus.category "memfree" |> List.tryFind (fun (n, _) -> n = title) with
         | None -> fail pin ("missing corpus witness: " + title)
         | Some (_, src) ->
-            match emitUnder [ "BLADE_CALL_ELIDE", Some "0" ] "facts" src with
+            // The two ZERO-TRIP witnesses (memfree/064, 067) take their empty
+            // range from a run-time bound since design-finding note 4 (a written
+            // `0..0` is BL3039), and the lane refuses a run-time extent before it
+            // reaches the rebinding. Either refusal keeps the program out of the
+            // lane, which is what these pins hold; the day the lane takes run-time
+            // extents the refusal by name is the only one left, and an emission
+            // still fails here.
+            let zeroTrip = pin = "g204_zero_trip_rebinding_refused" || pin = "g204_rebinding_after_stored_read_refused"
+            match emitUnder [ ("BLADE_CALL_ELIDE", Some "0") ] "facts" src with
             | Error e when e.Contains "rebound inside" -> pass pin "refused by name; the C++ lane takes it"
+            | Error e when zeroTrip && e.Contains "a loop level with a runtime extent" ->
+                pass pin "refused before the rebinding is reached (the zero-trip loop has a run-time extent); the C++ lane takes it"
             | Error e -> fail pin ("refused for another reason: " + e)
             | Ok _ -> fail pin "emitted: the rebinding inside the loop would be read after it"
     // G205 (round 4 wave 7): a let-bound lambda spliced at each KERNEL use
@@ -2417,18 +2526,22 @@ let one = contains(evens, Int64(44))
     { Block = "LLVM Fact Layer"; Passed = passed; Failed = failed; Skipped = 0
       FailedNames = failedNames }
 
-/// Gap G79: an ORDINARY call (no `|> compute` argument) with two failing
-/// arguments evaluates them LEFT TO RIGHT in the llvm lane -- the checked cast
-/// (BL8006) before the later division by zero (BL8013) -- on the out-of-line
-/// and the capturing-inline path alike (the interpreter agrees; the C++ lane's
-/// order is unspecified there, g++ runs right to left: the open G79 row). Run,
-/// not read: the emitted guard order is not the executed order.
+/// Call arguments that WRITE keep their left-to-right order (decision 6,
+/// RULING R1 (e); survey S1 entries S1-W1 and G79 (h)): `bump` writes
+/// `cnt(0) += 1` through a `mut` parameter and returns it; the other argument
+/// reads `cnt(0)`. `f(bump(cnt), cnt(0))` reads the bumped cell (r = 11) and
+/// `1 + f(cnt(0), bump(cnt))` the old one (r = 2), on the out-of-line and the
+/// capturing-inline path alike (the inlined `f` adds `base(0)` = 100). The
+/// llvm lane was right on these; they pinned which of two FAILURES came first
+/// (BL8006 before BL8013), which decision 6 leaves unspecified (R2). Run, not
+/// read. And the nested mixed call (gap G57) the lane used to decline runs
+/// natively with the interpreter's value (survey S1 m02: r = 9).
 ///
 /// Its own block, NOT the fact layer: `test llvm goldens` (the fact layer's
 /// CI step, on Linux) is the toolchain-free gate and must spawn no compiler.
 /// Skipped without clang.
 let runLlvmCallOrderRunTests () : BlockResult =
-    printHeader "LLVM Call Argument Order (G79, compiled and run)"
+    printHeader "LLVM Call Argument Order (write order and G57, compiled and run)"
     let block = "LLVM Call Argument Order"
     let mutable passed = 0
     let mutable failed = 0
@@ -2441,15 +2554,23 @@ let runLlvmCallOrderRunTests () : BlockResult =
         failed <- failed + 1
         failedNames <- failedNames @ [ name ]
         resultLine Fail name detail
-    let ordinaryCall (inlined: bool) =
+    let writeOrder (inlined: bool) (rhs: string) =
+        "type One = Idx<1>\n"
+        + "let mut cnt: Array<Int64 like One> = [0]\n"
+        + "let base: Array<Int64 like One> = [100]\n"
+        + (if inlined then "let f = lambda(p: Int64, q: Int64) -> p * 10 + q + base(0)\n"
+           else "function f(p: Int64, q: Int64) -> Int64 = p * 10 + q\n")
+        + "function bump(c: mut Array<Int64 like One>) -> Int64 = {\n    c(0) = c(0) + 1\n    c(0)\n}\n"
+        + "let r = " + rhs + "\n"
+    let nestedMixed =
         "type Row = Idx<1>\n"
-        + "let a: Array<Int64 like Row> = [1]\n"
-        + "let z: Array<Int64 like Row> = [0]\n"
-        + "let base: Array<Int64 like Row> = [100]\n"
-        + (if inlined then "let f = lambda(k: Int64, m: Int64) -> k + m + base(0)\n"
-           else "function f(k: Int64, m: Int64) -> Int64 = k + m\n")
-        + "let r = f(a((a(0) : Row)), 1 / z(0))\n"
-    let firstAbort name (source: string) (want: string) =
+        + "let a: Array<Int64 like Row> = [0]\n"
+        + "let good = method_for(a) <@> lambda(v) -> v + 1\n"
+        + "let good2 = method_for(a) <@> lambda(v) -> v + 7\n"
+        + "function h(k: Int64, p: Array<Int64 like Row>, q: Array<Int64 like Row>) -> Int64 = k + p(0) + q(0)\n"
+        + "let r = 1 + h(a((a(0) : Row)), good2, good |> compute)\n"
+    // the program must emit natively, run to completion and print `want`
+    let printsValue name (source: string) (want: string) =
         match Build.resolveClang () with
         | None -> skipped <- skipped + 1; resultLine Skip name "no clang (BLADE_LLVM_CLANG)"
         | Some _ ->
@@ -2462,18 +2583,22 @@ let runLlvmCallOrderRunTests () : BlockResult =
             let llFile = Path.Combine(dir, "facts_" + name + ".ll")
             File.WriteAllText(llFile, ll)
             match Build.compileLlvmProgram llFile dir with
-            | Error e when e.StartsWith "Skipped:" -> skipped <- skipped + 1; resultLine Skip name e
-            | Error e -> fail name ("llvm compile: " + (if e.Length > 300 then e.Substring(0, 300) else e))
+            | Error e when Build.BuildFailure.isSkip e -> skipped <- skipped + 1; resultLine Skip name (Build.BuildFailure.text e)
+            | Error e -> fail name ("llvm compile: " + (let e = Build.BuildFailure.text e in if e.Length > 300 then e.Substring(0, 300) else e))
             | Ok exe ->
                 match runExeCapture exe with
                 | Error e -> fail name e
-                | Ok (code, _, err) ->
-                    let first = err.Replace("\r\n", "\n").Split('\n') |> Array.tryFind (fun l -> l.StartsWith "error[")
-                    match first with
-                    | Some l when code <> 0 && l.StartsWith ("error[" + want + "]") -> pass name l
-                    | other -> fail name ($"exit {code}, first error {other}, wanted {want}")
-    firstAbort "g79_ordinary_call_left_to_right_out_of_line" (ordinaryCall false) "BL8006"
-    firstAbort "g79_ordinary_call_left_to_right_inlined" (ordinaryCall true) "BL8006"
+                | Ok (code, out, err) ->
+                    let lines = out.Replace("\r\n", "\n").Split('\n') |> Array.map _.Trim()
+                    let printed = (stripTiming out).Replace("\n", "; ")
+                    if code <> 0 then fail name ($"exit {code}: {(err.Trim())}")
+                    elif lines |> Array.contains want then pass name want
+                    else fail name ($"printed [{printed}], wanted {want}")
+    printsValue "write_order_bump_then_read_out_of_line" (writeOrder false "f(bump(cnt), cnt(0))") "r = 11"
+    printsValue "write_order_bump_then_read_inlined" (writeOrder true "f(bump(cnt), cnt(0))") "r = 111"
+    printsValue "write_order_read_then_bump_nested_out_of_line" (writeOrder false "1 + f(cnt(0), bump(cnt))") "r = 2"
+    printsValue "write_order_read_then_bump_nested_inlined" (writeOrder true "1 + f(cnt(0), bump(cnt))") "r = 102"
+    printsValue "g57_nested_mixed_call_runs_native" nestedMixed "r = 9"
     printFooter block [ $"{passed} passed"; $"{failed} failed"; $"{skipped} skipped" ]
     { Block = block; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = failedNames }
 
@@ -2655,7 +2780,7 @@ let runLlvmTilesRawBitTests () : BlockResult =
               yield 1201, 401, 2, 0, 1, 0, 0, 128, g, 0, 1.0, 1, 0 ]    // ... in blocks of 101
     let antiCases =
         (antiBase |> List.mapi (fun i (p, n, comps, cx, cy, v, ncmax, kcmax, mode, scale, data, sk) ->
-            (p, n, comps, cx, cy, v, ncmax, kcmax, groupCycle.[i % groupCycle.Length], mode, scale, data, sk)))
+            (p, n, comps, cx, cy, v, ncmax, kcmax, groupCycle[i % groupCycle.Length], mode, scale, data, sk)))
         @ antiGroupCases
     let antiLines =
         antiCases |> List.map (fun (p, n, comps, cx, cy, v, ncmax, kcmax, g, mode, scale, data, sk) ->
@@ -2733,7 +2858,7 @@ let runLlvmTilesRawBitTests () : BlockResult =
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
         psi.WorkingDirectory <- work
-        use pr = Process.Start psi
+        use pr = Blade.Nullness.startProcess psi
         let o = Blade.Runtime.readToEndOffPool pr.StandardOutput
         let e = Blade.Runtime.readToEndOffPool pr.StandardError
         if pr.WaitForExit 300000 then (Some pr.ExitCode, o.Result.Replace("\r\n", "\n"), e.Result)
@@ -2748,7 +2873,7 @@ let runLlvmTilesRawBitTests () : BlockResult =
         withEnv [ "BLADE_FP_CONTRACT", contract; "BLADE_LLVM_FACTS", None ] (fun () ->
             let fmaRef = if mode = "fast" then " -DBLADE_TEST_FMA_REF" else ""
             match Build.buildLlvmTilesObject clang work with
-            | Error e -> fail $"tile object contract={mode}" e
+            | Error e -> fail $"tile object contract={mode}" (Build.BuildFailure.text e)
             | Ok (obj, _) ->
                 objects.Add obj
                 let src = Path.Combine(work, "llvm_tiles_rawbit.c")
@@ -2833,16 +2958,16 @@ let runLlvmTilesRawBitTests () : BlockResult =
     // The test has teeth only if the two modes give DIFFERENT bits somewhere
     // (else a tile that never contracted would pass the fma reference too).
     if modeHashes.Count = 2 then
-        let differing = List.zip modeHashes.[0] modeHashes.[1] |> List.filter (fun (a, b) -> a <> b) |> List.length
+        let differing = List.zip (modeHashes[0]) (modeHashes[1]) |> List.filter (fun (a, b) -> a <> b) |> List.length
         if differing > 0 then
-            pass "the two contraction modes are distinguishable" $"{differing}/{modeHashes.[0].Length} cases differ between =off and =fast"
+            pass "the two contraction modes are distinguishable" $"{differing}/{modeHashes[0].Length} cases differ between =off and =fast"
         else fail "the two contraction modes are distinguishable" "=off and =fast gave identical bits in every case"
     // Same directory, two policies, two objects (the M6 keying requirement).
     if objects.Count = 2 then
-        if objects.[0] <> objects.[1] && File.Exists objects.[0] && File.Exists objects.[1] then
+        if objects[0] <> objects[1] && File.Exists (objects[0]) && File.Exists (objects[1]) then
             pass "policy keying: =off and =fast build distinct tile objects in one directory"
-                $"{Path.GetFileName objects.[0]} / {Path.GetFileName objects.[1]}"
-        else fail "policy keying: =off and =fast build distinct tile objects in one directory" $"both resolved to {objects.[0]}"
+                $"{Path.GetFileName (objects[0])} / {Path.GetFileName (objects[1])}"
+        else fail "policy keying: =off and =fast build distinct tile objects in one directory" $"both resolved to {objects[0]}"
     (try Directory.Delete(work, true) with _ -> ())
     printFooter blockName [ $"{passed} passed"; $"{failed} failed"; "0 skipped" ]
     { Block = blockName; Passed = passed; Failed = failed; Skipped = 0; FailedNames = failedNames }
@@ -3067,7 +3192,7 @@ let runSimplexAgreementTests () : BlockResult =
                 let expectedOrder =
                     SimplexBlocksCore.blockSequence 2 (SimplexBlocksCore.tileCount n b)
                     |> Seq.filter (fun ts -> SimplexBlocksCore.blockCellCount strict n b ts > 0L)
-                    |> Seq.map (fun ts -> (ts.[0], ts.[1]))
+                    |> Seq.map (fun ts -> (ts[0], ts[1]))
                     |> Seq.toList
                 if order <> expectedOrder then
                     brickBad <- sprintf "block order strict=%b n=%d B=%d" strict n b :: brickBad
@@ -3131,24 +3256,24 @@ let runSimplexAgreementTests () : BlockResult =
     check "an unlicensed fold never bricks, at any extent or knob setting"
         ([ None; Some "off"; Some "2"; Some "64"; Some "banana" ]
          |> List.forall (fun knob ->
-                withEnv [ "BLADE_LLVM_BRICKS", knob ] (fun () ->
+                withEnv [ ("BLADE_LLVM_BRICKS", knob) ] (fun () ->
                     [ 4L; 65L; 997L; 100000L ] |> List.forall (fun n -> EmitLlvm.brickTileEdge false 0L n = None))))
         "licensed = false answers None for every (n, BLADE_LLVM_BRICKS)"
     check "a licensed fold bricks exactly where the derived policy says"
-        (withEnv [ "BLADE_LLVM_BRICKS", None ] (fun () ->
+        (withEnv [ ("BLADE_LLVM_BRICKS", None) ] (fun () ->
             EmitLlvm.brickTileEdge true 0L 8L = None
             && EmitLlvm.brickTileEdge true 0L 64L = None
             && EmitLlvm.brickTileEdge true 0L 65L = None
             && EmitLlvm.brickTileEdge true 0L 997L = None))
         "unset + no reuse hint = the derived policy (serial everywhere; bricks are knob-only)"
     check "BLADE_LLVM_BRICKS off / <number> / junk"
-        (withEnv [ "BLADE_LLVM_BRICKS", Some "off" ] (fun () -> EmitLlvm.brickTileEdge true 0L 997L = None)
-         && withEnv [ "BLADE_LLVM_BRICKS", Some "0" ] (fun () -> EmitLlvm.brickTileEdge true 0L 997L = None)
-         && withEnv [ "BLADE_LLVM_BRICKS", Some "3" ] (fun () -> EmitLlvm.brickTileEdge true 0L 7L = Some 3L)
+        (withEnv [ ("BLADE_LLVM_BRICKS", Some "off") ] (fun () -> EmitLlvm.brickTileEdge true 0L 997L = None)
+         && withEnv [ ("BLADE_LLVM_BRICKS", Some "0") ] (fun () -> EmitLlvm.brickTileEdge true 0L 997L = None)
+         && withEnv [ ("BLADE_LLVM_BRICKS", Some "3") ] (fun () -> EmitLlvm.brickTileEdge true 0L 7L = Some 3L)
          // A pinned edge that leaves ONE tile is not a decomposition, so it
          // declines rather than emitting a block loop with a single block.
-         && withEnv [ "BLADE_LLVM_BRICKS", Some "9" ] (fun () -> EmitLlvm.brickTileEdge true 0L 7L = None)
-         && withEnv [ "BLADE_LLVM_BRICKS", Some "banana" ] (fun () -> EmitLlvm.brickTileEdge true 0L 997L = None))
+         && withEnv [ ("BLADE_LLVM_BRICKS", Some "9") ] (fun () -> EmitLlvm.brickTileEdge true 0L 7L = None)
+         && withEnv [ ("BLADE_LLVM_BRICKS", Some "banana") ] (fun () -> EmitLlvm.brickTileEdge true 0L 997L = None))
         "off forces serial, a number pins B (T >= 2 still required), junk defers to the (serial) policy"
     // The reuse hint (plan-simplex-blocked-compute.md section 0, third block):
     // a row-operand working set at or past 8 MiB flips BrickAuto to the
@@ -3156,7 +3281,7 @@ let runSimplexAgreementTests () : BlockResult =
     // (RowOpBytes = 0), the serial default stands; the licence still
     // dominates the hint.
     check "the reuse hint bricks past the threshold, divisor preferred"
-        (withEnv [ "BLADE_LLVM_BRICKS", None ] (fun () ->
+        (withEnv [ ("BLADE_LLVM_BRICKS", None) ] (fun () ->
             EmitLlvm.brickTileEdge true 9000000L 6006L = Some 66L
             && EmitLlvm.brickTileEdge true 9000000L 6007L = Some 64L
             && EmitLlvm.brickTileEdge true 8388607L 6006L = None
@@ -3188,7 +3313,7 @@ type Bx = Idx<97>
 let v = method_for(range<Bx>) <@> lambda(i) -> Float64(i) |> compute
 let s = method_for(v, v) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
 """
-    let emitBrick knob name src = emitUnder [ "BLADE_LLVM_BRICKS", knob ] name src
+    let emitBrick knob name src = emitUnder [ ("BLADE_LLVM_BRICKS", knob) ] name src
     (match emitBrick None "blocks" smallSym, emitBrick (Some "off") "blocks" smallSym,
            emitBrick (Some "2") "blocks" smallSym with
      | Ok dflt, Ok off, Ok pinned ->
@@ -3243,9 +3368,15 @@ let s = method_for(v, v) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
 /// loop: `let rec` and whole-rank folds); `sql-group-by` with the group_by
 /// port (2026-10), so the CSR build and its BL8006 aborts stay gated; `domains`
 /// with the closed-form domain nest (structural/06, bench G4); `sibling-folds`
-/// with the sibling-fold rewrite (round 2), whose joins every lane consumes.
+/// with the sibling-fold rewrite (round 2), whose joins every lane consumes;
+/// `tuples` with the argument-order fix (gap G304): its call- and
+/// member-order programs (G57-G62, G75, G79) used to be walked only by the
+/// nightly `--llvm-backend` lane, so two wrong values went unseen there.
+/// `failure-contract` with decision 6 (2026-12-08): its programs hold what
+/// stays contract when a statement fails (that it fails, and in which
+/// statement; no failure from an untaken arm), in every lane.
 /// Every other category is reachable standalone with `blade test llvm <category>`.
-let defaultCategories = [ "basic"; "functions"; "loops"; "symmetry"; "index-types"; "reynolds"; "recursive-arrays"; "sql-group-by"; "domains"; "sibling-folds"; "multifile" ]
+let defaultCategories = [ "basic"; "functions"; "loops"; "symmetry"; "index-types"; "reynolds"; "recursive-arrays"; "sql-group-by"; "domains"; "sibling-folds"; "tuples"; "multifile"; "failure-contract" ]
 
 /// The MULTI-FILE categories (tests/corpus/<dir>/<test>/*.blade): each test is
 /// lowered as ONE program through `lowerMultiSourceCaptured`, the lowering the
@@ -3283,16 +3414,31 @@ let private clearArtifacts (dir: string) (stems: string list) =
 /// observe state the other left on a shared tree.
 /// `lower` produces a FRESH lowering on every call (each lane consumes its
 /// own, see below).
-let private runCaseWith (dir: string) (name: string) (lower: unit -> Result<Blade.IR.IRProgram, 'e>) : CaseOutcome =
+///
+/// Cases run several at a time (`runLlvmDifferentialTestsFor`). The compiler
+/// half -- both lowerings, both emissions, the drained refusal channels -- is
+/// ONE pass under the harness's pipeline lock, in one flow on one large stack;
+/// the native compiles and the runs are outside it. `ordinal` (the case's
+/// place in its folder) keeps two like-named tests' artifacts apart.
+let private runCaseWith (dir: string) (ordinal: int) (name: string) (abortPins: string list) (lower: unit -> Result<Blade.IR.IRProgram, 'e>) : CaseOutcome =
     let stem = Build.sanitizeFileName name
-    let cppStem = "llvmdiff_cpp_" + stem
-    let llStem = "llvmdiff_ll_" + stem
+    let cppStem = $"llvmdiff_cpp_{ordinal:D4}_{stem}"
+    let llStem = $"llvmdiff_ll_{ordinal:D4}_{stem}"
     try
         // A `(rejects)` probe has no program to run. An `(aborts)` probe
         // DOES: both lanes must abort the same way (below), which is the only
         // place a dropped runtime guard (BL8006, BL8013, ...) can show up --
         // skipping these is how the group_keys guards went missing unseen.
         let isAbortProbe = name.EndsWith "(aborts)"
+        // An `(aborts)` probe whose `// ABORT:` pin is an ALTERNATION
+        // (`A || B`) says its failing statement has more than one admissible
+        // failure (decision 6: which one is reported is unspecified). For it
+        // the lanes are not compared error line against error line (lead
+        // ruling L5): both must exit nonzero, each must satisfy the test's
+        // pins, and stdout -- what the program printed before the error -- is
+        // compared as for any program. Every other probe keeps the strict
+        // comparison below (exit code and `error[` / `-->` lines equal).
+        let byPins = isAbortProbe && Blade.Tests.Expect.hasAbortAlternation abortPins
         if name.EndsWith "(rejects)" then
             SkippedCase "a reject probe (nothing to compare)"
         else
@@ -3301,28 +3447,33 @@ let private runCaseWith (dir: string) (name: string) (lower: unit -> Result<Blad
         // run` do, and hands warnings back instead of printing them. `lower`
         // refused every stdlib-importing test, which this block then counted
         // as a front-end skip rather than as lane coverage.
-        match lower () with
-        | Error _ -> SkippedCase "the front end refuses this program"
-        | Ok ir0 ->
-        match IRValidate.validateIR ir0 with
-        | Error _ -> SkippedCase "IR validation refuses this program"
-        | Ok ir0 ->
-        match EmitLlvm.tryEmitProgramNamed stem ir0 with
-        | Error reason -> SkippedCase ("llvm lane refused: " + reason)
-        | Ok ll ->
-            clearArtifacts dir [ cppStem; llStem ]
+        /// The two emissions (llvm, C++), or why the case is skipped.
+        let emitBoth () : Result<string * string, string> =
+            let lowered () =
+                match lower () with
+                | Error _ -> Error "the front end refuses this program"
+                | Ok ir ->
+                    match IRValidate.validateIR ir with
+                    | Error _ -> Error "IR validation refuses this program"
+                    | Ok ir -> Ok ir
+            match lowered () with
+            | Error why -> Error why
+            | Ok ir0 ->
+            match EmitLlvm.tryEmitProgramNamed stem ir0 with
+            | Error reason -> Error ("llvm lane refused: " + reason)
+            | Ok ll ->
             // ---- C++ oracle -------------------------------------------------
             // A SECOND lowering, not a reuse of ir0: the two back ends install
             // their own analysis contexts over the IR they consume, and the
             // oracle has to be exactly what `blade test basic` would have
             // compiled -- not an IRProgram another emitter has already walked.
-            match lower () with
-            | Error _ -> SkippedCase "the front end refuses this program"
+            // Its NAME too: the program prints it on the timing line, and with
+            // the corpus runner's spelling the text is the default suite's, so
+            // the two share one entry of the executable cache.
+            match lowered () with
+            | Error why -> Error why
             | Ok ir1 ->
-            match IRValidate.validateIR ir1 with
-            | Error _ -> SkippedCase "IR validation refuses this program"
-            | Ok ir1 ->
-            let (cppCode, _warnings) = CodeGen.genSelfContainedProgramFromIR ir1 stem
+            let (cppCode, _warnings) = CodeGen.genSelfContainedProgramFromIR ir1 name
             // BOTH refusal channels are drained unconditionally -- they are
             // process-wide cells, and leaving one loaded would attribute this
             // file's refusal to the next file in the sweep.
@@ -3330,18 +3481,22 @@ let private runCaseWith (dir: string) (name: string) (lower: unit -> Result<Blad
             let refusals = CodeGen.takeCodegenRefusalDiagnostics cppCode
             let cudaSide = CodeGen.getCudaFileContent ()
             if not unhandled.IsEmpty then
-                SkippedCase "the C++ oracle has no arm for this program"
+                Error "the C++ oracle has no arm for this program"
             elif not refusals.IsEmpty then
-                SkippedCase "the C++ oracle refuses this program"
+                Error "the C++ oracle refuses this program"
             elif cudaSide.IsSome then
-                SkippedCase "the C++ oracle emits a device kernel (no serial oracle)"
+                Error "the C++ oracle emits a device kernel (no serial oracle)"
             elif Build.inferBackendReq cppCode <> Build.CpuOnly then
-                SkippedCase "the C++ oracle needs a non-CPU backend"
-            else
+                Error "the C++ oracle needs a non-CPU backend"
+            else Ok (ll, cppCode)
+        match Blade.Runtime.runOnLargeStack (fun () -> Blade.Tests.Runner.underPipelineLock emitBoth) with
+        | Error why -> SkippedCase why
+        | Ok (ll, cppCode) ->
+            clearArtifacts dir [ cppStem; llStem ]
             let cppFile = Path.Combine(dir, cppStem + ".cpp")
             File.WriteAllText(cppFile, cppCode)
             match Build.compileCpp cppFile dir with
-            | Error e when e.StartsWith "Skipped:" -> SkippedCase ("C++ oracle: " + e)
+            | Error e when Build.BuildFailure.isSkip e -> SkippedCase ("C++ oracle: " + Build.BuildFailure.text e)
             | Error _ -> SkippedCase "the C++ oracle does not compile"
             | Ok cppExe ->
             match runExeCapture cppExe with
@@ -3352,8 +3507,8 @@ let private runCaseWith (dir: string) (name: string) (lower: unit -> Result<Blad
             let llFile = Path.Combine(dir, llStem + ".ll")
             File.WriteAllText(llFile, ll)
             match Build.compileLlvmProgram llFile dir with
-            | Error e when e.StartsWith "Skipped:" -> SkippedCase e
-            | Error e -> FailedCase ($"""llvm compile failed ({llFile}): {(e.Replace("\n", " ") |> fun s -> if s.Length > 400 then s.Substring(0, 400) + "..." else s)}""")
+            | Error e when Build.BuildFailure.isSkip e -> SkippedCase (Build.BuildFailure.text e)
+            | Error e -> FailedCase ($"""llvm compile failed ({llFile}): {((Build.BuildFailure.text e).Replace("\n", " ") |> fun s -> if s.Length > 400 then s.Substring(0, 400) + "..." else s)}""")
             | Ok llExe ->
             // An abort's identity: the `error[BLxxxx]: message` line and its
             // `  --> file:line` location, in order. (The trace lines under them
@@ -3362,9 +3517,17 @@ let private runCaseWith (dir: string) (name: string) (lower: unit -> Result<Blad
                 err.Replace("\r\n", "\n").Split('\n')
                 |> Array.filter (fun l -> l.StartsWith "error[" || l.StartsWith "  --> ")
                 |> List.ofArray
+            let pinsHold (out: string) (err: string) = Blade.Tests.Expect.abortPinsHold (out + "\n" + err) abortPins
             match runExeCapture llExe with
             | Error e -> FailedCase ($"llvm run failed ({llFile}): {e}")
-            | Ok (code, _, err) when cppCode <> 0 && (code <> cppCode || abortLines err <> abortLines cppErr) ->
+            | Ok (code, _, _) when byPins && cppCode <> 0 && code = 0 ->
+                let shownCpp = String.concat " / " (abortLines cppErr)
+                FailedCase ($"the C++ lane aborts and the llvm lane exits 0 ({llFile}); C++: {shownCpp}")
+            | Ok (code, llOut, err) when byPins && cppCode <> 0 && not (pinsHold cppOut cppErr && pinsHold llOut err) ->
+                let show (e: string) = String.concat " / " (abortLines e)
+                let which = if pinsHold cppOut cppErr then "the llvm lane" else "the C++ lane"
+                FailedCase ($"""{which} misses a pin of {String.concat " ; " abortPins} -- cpp exits {cppCode} with [{show cppErr}]; llvm exits {code} with [{show err}] ({llFile})""")
+            | Ok (code, _, err) when not byPins && cppCode <> 0 && (code <> cppCode || abortLines err <> abortLines cppErr) ->
                 let show (e: string) = String.concat " / " (abortLines e)
                 FailedCase ($"abort differs -- cpp exits {cppCode} with [{show cppErr}]; llvm exits {code} with [{show err}] ({llFile})")
             | Ok (code, _, err) when code <> 0 && cppCode = 0 ->
@@ -3375,7 +3538,8 @@ let private runCaseWith (dir: string) (name: string) (lower: unit -> Result<Blad
                     // Keep only what a reader would want: matched artifacts
                     // are regenerable and 300 of them fill a scratch dir.
                     clearArtifacts dir [ cppStem; llStem ]
-                    Matched (if cppCode <> 0 then "both lanes aborted with the same error"
+                    Matched (if cppCode <> 0 && byPins then "both lanes aborted, each satisfying the pins (an alternation: either failure is admissible)"
+                             elif cppCode <> 0 then "both lanes aborted with the same error"
                              elif stripTiming cppOut = "" then "agreed, but neither lane printed a value"
                              else "")
                 | Error diffs ->
@@ -3383,16 +3547,21 @@ let private runCaseWith (dir: string) (name: string) (lower: unit -> Result<Blad
                         ($"""stdout differs -- {(String.concat " | " diffs)} (kept {cppFile} and {llFile})""")
     with ex -> FailedCase ($"harness exception: {ex.Message}")
 
-let private runCase (dir: string) (name: string) (source: string) : CaseOutcome =
-    runCaseWith dir name (fun () -> fst (Lowering.lowerCaptured source))
+let private runCase (dir: string) (ordinal: int) (name: string) (source: string) : CaseOutcome =
+    runCaseWith dir ordinal name (Blade.Tests.Expect.parseAbortExpectations source) (fun () -> fst (Lowering.lowerCaptured source))
 
 /// runCase over a MULTI-FILE test: the member files lowered as one program
 /// (the corpus runner and `test interp` lower it the same way).
-let private runMultiCase (dir: string) (name: string) (files: (string * string) list) : CaseOutcome =
-    runCaseWith dir name (fun () -> fst (Blade.Runtime.runOnLargeStack (fun () -> Lowering.lowerMultiSourceCaptured files)))
+let private runMultiCase (dir: string) (ordinal: int) (name: string) (files: (string * string) list) : CaseOutcome =
+    runCaseWith dir ordinal name (files |> List.collect (snd >> Blade.Tests.Expect.parseAbortExpectations)) (fun () ->
+        // lowered on its own large-stack thread: install its plan tables in THIS
+        // flow, where both emitters run (as a single-file lowering leaves them)
+        let (lowered, plans) = Blade.Runtime.runOnLargeStack (fun () -> (fst (Lowering.lowerMultiSourceCaptured files), Blade.OptimizePlans.plans ()))
+        Blade.OptimizePlans.updatePlans (fun _ -> plans)
+        lowered)
 
 /// The differential sweep over a category list.
-let runLlvmDifferentialTestsFor (categories: string list) : BlockResult =
+let runLlvmDifferentialTestsOver (slice: Blade.Tests.Corpus.Slice) (categories: string list) : BlockResult =
     printHeader "LLVM Differential (llvm lane vs C++ lane)"
     let block = "LLVM Differential"
     let skipBlock reason =
@@ -3426,10 +3595,10 @@ let runLlvmDifferentialTestsFor (categories: string list) : BlockResult =
             try
                 if multiFileDiffCategories.Contains cat then
                     Ok (Blade.Tests.Corpus.multiFileCategory cat
-                        |> List.map (fun (name, files) -> (name, fun () -> runMultiCase dir name files)))
+                        |> List.mapi (fun i (name, files) -> (name, fun () -> runMultiCase dir i name files)))
                 else
-                    Ok (Blade.Tests.Corpus.category cat
-                        |> List.map (fun (name, source) -> (name, fun () -> runCase dir name source)))
+                    Ok (Blade.Tests.Corpus.sliceTests slice cat
+                        |> List.mapi (fun i (name, source) -> (name, fun () -> runCase dir i name source)))
             with ex -> Error ex.Message
         match tests with
         | Error msg ->
@@ -3439,8 +3608,12 @@ let runLlvmDifferentialTestsFor (categories: string list) : BlockResult =
             failedNames <- failedNames @ [ $"category {cat}" ]
         | Ok tests ->
             printSubHeader ($"{cat} ({tests.Length} files)")
-            for (name, run) in tests do
-                match run () with
+            // Up to BLADE_INTERP_JOBS cases in flight; judged in corpus order.
+            let cases = Array.ofList tests
+            let outcomeOf = Blade.Tests.InterpDiff.runAhead cases (fun (_, run) -> run ())
+            for i in 0 .. cases.Length - 1 do
+                let name = fst cases[i]
+                match outcomeOf i with
                 | Matched note ->
                     passed <- passed + 1
                     resultLine Pass name note
@@ -3476,66 +3649,81 @@ let runLlvmDifferentialTestsFor (categories: string list) : BlockResult =
         [ $"{passed} passed"; $"{failed} failed"; $"{skipped} skipped" ]
     { Block = block; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = failedNames }
 
+/// The differential over whole directories.
+let runLlvmDifferentialTestsFor (categories: string list) : BlockResult =
+    runLlvmDifferentialTestsOver Blade.Tests.Corpus.EveryFile categories
+
+/// The differential over the smoke sample (`blade test integration`).
+let runLlvmDifferentialSample () : BlockResult =
+    runLlvmDifferentialTestsOver Blade.Tests.Corpus.SmokeFiles (Blade.Tests.Corpus.singleFileCategories ())
+
 /// The default sweep (`blade test llvm`).
 let runLlvmDifferentialTests () : BlockResult =
     runLlvmDifferentialTestsFor defaultCategories
 
-/// Gap G60 (review codex-diff-W4B-B-2 finding 1): ordinary positional reads
-/// of a deferred module map inside a top-level BLOCK keep the statement's
-/// force boundary in the llvm lane -- forced at the START of the whole
-/// statement, as the C++ lane's block pre-pass forces them -- so the two
-/// compiled lanes agree on the value twin (the write after the force: r = 15,
-/// g = [10, 5]) and the first-failure twin (g's BL8013 before the block's
-/// earlier cast). The interpreter evaluates both at the read (r = 7; BL8006):
-/// the inherited C++ / interpreter order gap is OPEN in G60, so these twins
-/// are C++-vs-LLVM differentials here rather than corpus files (`test interp`
-/// would fail them). Skipped without clang or g++.
+/// Gap G60's block-hoist members (decision 6: survey S2 entry "G77 / G60
+/// (block hoist)", S1 X3). The lets of a top-level BLOCK are statements
+/// (RULING R1 (d)): a deferred map a later let reads is forced at THAT let,
+/// after every earlier let's effects and failures. Each twin runs in THREE
+/// lanes -- the interpreter (the reference reading), the llvm lane and the
+/// C++ lane -- and each lane is held to the CONTRACT, not to another lane: an
+/// abort twin must fail in the EARLIER let (its code and line pinned, the
+/// interpreter's verdict); a value twin must complete with the interpreter's
+/// stdout (values and print set). These twins used to pin the C++ and llvm
+/// lanes agreeing on the LATER let's failure (both forced every read of the
+/// block at the statement's start), and their value twins wrote an input of
+/// a printing map, which the borrow rule now refuses (BL4005). Skipped
+/// without clang or g++.
 let runLlvmBlockForceTwins () : BlockResult =
-    printHeader "LLVM Block Force Boundary (C++ vs llvm, G60)"
+    printHeader "LLVM Block Force Boundary (interpreter, llvm and C++ vs the contract, G60)"
     let block = "LLVM Block Force Boundary"
-    let twins =
-        [ "block_reads_after_write_keep_statement_boundary",
-          "type Row = Idx<2>\nlet mut x: Array<Int64 like Row> = [1, 2]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    x(0) = 5\n    g(0) + g(1)\n}\n"
-          "block_reads_after_failing_statement_keep_statement_boundary (aborts)",
-          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    let early = x((x(0) + 5 : Row))\n    g(0) + g(1) + early\n}\n"
-          // codex-diff-W4B-B-3 finding 1: an alias AND later direct reads --
-          // the pre-pass forces g at the statement start, the alias copies
-          "block_alias_with_later_reads_keeps_statement_boundary",
-          "type Row = Idx<2>\nlet mut x: Array<Int64 like Row> = [1, 2]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    x(0) = 5\n    let b = g\n    g(0) + g(1)\n}\n"
-          "block_alias_with_later_reads_after_failing_statement (aborts)",
-          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    let early = x((x(0) + 5 : Row))\n    let b = g\n    g(0) + g(1) + early\n}\n"
-          // finding 2: a tuple INITIALIZER inside the block is covered by the
-          // pre-pass, not member-ordered
-          "block_tuple_initializer_keeps_statement_boundary",
-          "type Row = Idx<2>\nlet mut x: Array<Int64 like Row> = [1, 2]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    x(0) = 5\n    let t = (Int64(0), g(0) + g(1))\n    t[0] + t[1]\n}\n"
-          "block_tuple_initializer_after_failing_statement (aborts)",
-          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    let early = x((x(0) + 5 : Row))\n    let t = (Int64(0), g(0) + g(1))\n    t[0] + t[1] + early\n}\n"
-          // codex-diff-W4B-B-4 finding 1: prodsum operands are pre-pass reads
-          "block_alias_with_later_prodsum_keeps_statement_boundary",
-          "type Row = Idx<2>\nlet mut x: Array<Int64 like Row> = [1, 2]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    x(0) = 5\n    let b = g\n    prodsum(g, g)\n}\n"
-          "block_alias_with_later_prodsum_after_failing_statement (aborts)",
-          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    let early = x((x(0) + 5 : Row))\n    let b = g\n    prodsum(g, g) + early\n}\n"
-          // finding 2: an alias of g must not suppress h's statement-start force
-          "block_alias_of_one_map_reads_of_another",
-          "type Row = Idx<2>\nlet mut x: Array<Int64 like Row> = [1, 2]\nlet g = method_for(x) <@> lambda(v) -> v + 1\nlet h = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    x(0) = 5\n    let b = g\n    h(0) + h(1) + b(0) + b(1)\n}\n"
+    let failing = "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\n"
+    let total = "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 2]\nlet g = method_for(x) <@> lambda(v) -> 10 / v\n"
+    // Some (code, line): the statement that must fail; None: a value twin
+    let twins : (string * string * (string * int) option) list =
+        [ "block_reads_after_failing_let (aborts)",
+          failing + "let r = {\n    let early = x((x(0) + 5 : Row))\n    g(0) + g(1) + early\n}\n", Some ("BL8006", 5)
+          // codex-diff-W4B-B-3 finding 1: an alias AND later direct reads
+          "block_alias_with_later_reads_after_failing_let (aborts)",
+          failing + "let r = {\n    let early = x((x(0) + 5 : Row))\n    let b = g\n    g(0) + g(1) + early\n}\n", Some ("BL8006", 5)
+          // finding 2: a tuple INITIALIZER inside the block
+          "block_tuple_initializer_after_failing_let (aborts)",
+          failing + "let r = {\n    let early = x((x(0) + 5 : Row))\n    let t = (Int64(0), g(0) + g(1))\n    t[0] + t[1] + early\n}\n", Some ("BL8006", 5)
+          // codex-diff-W4B-B-4 finding 1: prodsum operands are positional reads
+          "block_alias_with_later_prodsum_after_failing_let (aborts)",
+          failing + "let r = {\n    let early = x((x(0) + 5 : Row))\n    let b = g\n    prodsum(g, g) + early\n}\n", Some ("BL8006", 5)
+          // finding 2: an alias of g must not suppress h's force
+          "block_alias_of_one_map_reads_of_another_after_failing_let (aborts)",
+          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet g = method_for(x) <@> lambda(v) -> v + 1\nlet h = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    let early = x((x(0) + 5 : Row))\n    let b = g\n    h(0) + h(1) + b(0) + b(1) + early\n}\n", Some ("BL8006", 6)
           // codex-diff-W4B-B-5 finding 1: a TOTAL kernel over a FAILING
-          // deferred input is not "cannot fail"; every collected map is
-          // forced up front in collector order (h, then later)
+          // deferred input is not "cannot fail": the first let forces h, whose
+          // input bad fails (at bad), before the tail's `later` could
           "block_total_kernel_over_failing_input_forced_in_order (aborts)",
-          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet bad = method_for(x) <@> lambda(v) -> 10 / v\nlet h = method_for(bad) <@> lambda(v) -> v + 1\nlet later = method_for(x) <@> lambda(v) -> x((v + 5 : Row))\nlet r = {\n    let first = h(0)\n    first + h(1) + later(0) + later(1)\n}\n"
+          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet bad = method_for(x) <@> lambda(v) -> 10 / v\nlet h = method_for(bad) <@> lambda(v) -> v + 1\nlet later = method_for(x) <@> lambda(v) -> x((v + 5 : Row))\nlet r = {\n    let first = h(0)\n    first + h(1) + later(0) + later(1)\n}\n", Some ("BL8013", 3)
+          // a block's assignment is a statement too (g reads w, not y)
+          "block_assignment_before_later_read (aborts)",
+          "type Row = Idx<2>\nlet mut y: Array<Int64 like Row> = [7, 8]\nlet x: Array<Int64 like Row> = [1, 0]\nlet w: Array<Int64 like Row> = [0, 3]\nlet g = method_for(w) <@> lambda(v) -> 10 / v\nlet r = {\n    y(0) = 5 / x(1)\n    g(0) + g(1)\n}\n", Some ("BL8013", 7)
+          "block_reads_values",
+          total + "let r = {\n    let early = x((x(0) : Row))\n    g(0) + g(1) + early\n}\n", None
+          "block_alias_with_later_reads_values",
+          total + "let r = {\n    let b = g\n    g(0) + g(1) + b(0)\n}\n", None
+          "block_tuple_initializer_values",
+          total + "let r = {\n    let t = (Int64(0), g(0) + g(1))\n    t[0] + t[1]\n}\n", None
+          "block_alias_with_later_prodsum_values",
+          total + "let r = {\n    let b = g\n    prodsum(g, g) + b(0)\n}\n", None
+          "block_alias_of_one_map_reads_of_another_values",
+          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 2]\nlet g = method_for(x) <@> lambda(v) -> v + 1\nlet h = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    let b = g\n    h(0) + h(1) + b(0) + b(1)\n}\n", None
           "block_total_kernel_over_input_values",
-          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 2]\nlet bad = method_for(x) <@> lambda(v) -> 10 / v\nlet h = method_for(bad) <@> lambda(v) -> v + 1\nlet later = method_for(x) <@> lambda(v) -> x((v - 1 : Row))\nlet r = {\n    let first = h(0)\n    first + h(1) + later(0) + later(1)\n}\n"
-          "block_alias_of_one_map_reads_of_another_after_failing_statement (aborts)",
-          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 0]\nlet g = method_for(x) <@> lambda(v) -> v + 1\nlet h = method_for(x) <@> lambda(v) -> 10 / v\nlet r = {\n    let early = x((x(0) + 5 : Row))\n    let b = g\n    h(0) + h(1) + b(0) + b(1) + early\n}\n" ]
+          "type Row = Idx<2>\nlet x: Array<Int64 like Row> = [1, 2]\nlet bad = method_for(x) <@> lambda(v) -> 10 / v\nlet h = method_for(bad) <@> lambda(v) -> v + 1\nlet later = method_for(x) <@> lambda(v) -> x((v - 1 : Row))\nlet r = {\n    let first = h(0)\n    first + h(1) + later(0) + later(1)\n}\n", None ]
+    let lanes = [ "interp"; "llvm"; "c++" ]
+    let skipAll (why: string) =
+        printfn "Skipped: %s" why
+        let n = twins.Length * lanes.Length
+        printFooter block [ "0 passed"; "0 failed"; $"{n} skipped" ]
+        { Block = block; Passed = 0; Failed = 0; Skipped = n; FailedNames = [] }
     match Build.resolveClang () with
-    | None ->
-        printfn "Skipped: no clang found."
-        printFooter block [ "0 passed"; "0 failed"; $"{twins.Length} skipped" ]
-        { Block = block; Passed = 0; Failed = 0; Skipped = twins.Length; FailedNames = [] }
-    | Some _ when not Build.capabilities.Value.HasGpp ->
-        printfn "Skipped: requires g++ for the C++ oracle lane."
-        printFooter block [ "0 passed"; "0 failed"; $"{twins.Length} skipped" ]
-        { Block = block; Passed = 0; Failed = 0; Skipped = twins.Length; FailedNames = [] }
+    | None -> skipAll "no clang found."
+    | Some _ when not Build.capabilities.Value.HasGpp -> skipAll "requires g++ for the C++ lane."
     | Some _ ->
     let dir = outputDir
     Directory.CreateDirectory dir |> ignore
@@ -3545,11 +3733,85 @@ let runLlvmBlockForceTwins () : BlockResult =
     let mutable failed = 0
     let mutable skipped = 0
     let mutable names = []
-    for (name, src) in twins do
-        match runCase dir name src with
-        | Matched note -> passed <- passed + 1; resultLine Pass name (if note = "" then "C++ and llvm agree (whole stdout / abort identity)" else note)
-        | SkippedCase why -> skipped <- skipped + 1; resultLine Skip name why
-        | FailedCase why -> failed <- failed + 1; names <- names @ [ name ]; resultLine Fail name why
+    // a fresh lowering per lane: each consumer installs its own analysis
+    // context over the IR it reads (runCaseWith's rule)
+    let lowered (source: string) =
+        match fst (Lowering.lowerCaptured source) with
+        | Error e -> Error ("the front end refuses the twin: " + e)
+        | Ok ir ->
+            match IRValidate.validateIR ir with
+            | Error _ -> Error "IR validation refuses the twin"
+            | Ok ir -> Ok ir
+    // Ok (exit, stdout, stderr), or Error (skip reason)
+    let runLane (lane: string) (name: string) (source: string) : Result<int * string * string, string> =
+        let stem = "blockforce_" + (lane.Replace("+", "p")) + "_" + Build.sanitizeFileName name
+        match lowered source with
+        | Error e -> Error e
+        | Ok ir ->
+        match lane with
+        | "interp" ->
+            let r = Blade.Runtime.runOnLargeStack (fun () -> Blade.Interp.Run.runProgram ir name Blade.Interp.Value.defaultLimits)
+            Ok (r.ExitCode, r.Stdout, r.Stderr)
+        | "llvm" ->
+            match EmitLlvm.tryEmitProgramNamed stem ir with
+            | Error reason -> Error ("llvm lane refused: " + reason)
+            | Ok ll ->
+                clearArtifacts dir [ stem ]
+                let llFile = Path.Combine(dir, stem + ".ll")
+                File.WriteAllText(llFile, ll)
+                match Build.compileLlvmProgram llFile dir with
+                | Error e when Build.BuildFailure.isSkip e -> Error ("skip: " + Build.BuildFailure.text e)
+                | Error e -> Error ("llvm compile: " + Build.BuildFailure.text e)
+                | Ok exe -> runExeCapture exe
+        | _ ->
+            let (cppCode, _warnings) = CodeGen.genSelfContainedProgramFromIR ir stem
+            let unhandled = CodeGen.takeUnhandledIRNodeDiagnostics ()
+            let refusals = CodeGen.takeCodegenRefusalDiagnostics cppCode
+            if not unhandled.IsEmpty || not refusals.IsEmpty then Error "the C++ lane refuses the twin"
+            else
+            clearArtifacts dir [ stem ]
+            let cppFile = Path.Combine(dir, stem + ".cpp")
+            File.WriteAllText(cppFile, cppCode)
+            match Build.compileCpp cppFile dir with
+            | Error e when Build.BuildFailure.isSkip e -> Error ("skip: " + Build.BuildFailure.text e)
+            | Error e -> Error ("C++ compile: " + Build.BuildFailure.text e)
+            | Ok exe -> runExeCapture exe
+    let firstLine (prefix: string) (err: string) =
+        err.Replace("\r\n", "\n").Split('\n') |> Array.tryFind (fun l -> l.StartsWith prefix)
+    for (name, src, want) in twins do
+        let mutable reference = ""
+        for lane in lanes do
+            let label = $"{name} [{lane}]"
+            match runLane lane name src with
+            | Error why ->
+                // a lane that refuses or cannot build the twin fails it (every
+                // twin runs in every lane), except a missing toolchain piece
+                if why.StartsWith "skip: " then
+                    skipped <- skipped + 1; resultLine Skip label why
+                else failed <- failed + 1; names <- names @ [ label ]; resultLine Fail label why
+            | Ok (code, out, err) ->
+                let verdict =
+                    match want with
+                    | Some (bl, line) ->
+                        let e = defaultArg (firstLine "error[" err) "(none)"
+                        let at = defaultArg (firstLine "  --> " err) "(none)"
+                        if code = 0 then Error "completed; the earlier let must fail"
+                        elif not (e.StartsWith ($"error[{bl}]")) then Error ($"first error {e}, wanted {bl}")
+                        elif not (at.TrimEnd().EndsWith ($":{line}")) then Error ($"located {at}, wanted line {line}")
+                        else Ok ($"{bl} at line {line}, the earlier statement")
+                    | None ->
+                        let e = defaultArg (firstLine "error[" err) "(none)"
+                        if code <> 0 then Error ($"exit {code}: {e}")
+                        elif lane = "interp" then
+                            reference <- out
+                            Ok "completes (the reference stdout)"
+                        else
+                            match compareRunsLabeled "interp" lane 3 reference out with
+                            | Ok () -> Ok "the interpreter's values and print set"
+                            | Error diffs -> Error ("stdout differs from the interpreter: " + String.concat " | " diffs)
+                match verdict with
+                | Ok note -> passed <- passed + 1; resultLine Pass label note
+                | Error why -> failed <- failed + 1; names <- names @ [ label ]; resultLine Fail label why
     printFooter block [ $"{passed} passed"; $"{failed} failed"; $"{skipped} skipped" ]
     { Block = block; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = names }
 
@@ -3586,19 +3848,19 @@ let private simplexCorpusCases =
       "symmetry", "Antisymm pin (declared) - strict triangle without reynolds"
       "symmetry", "Antisymmetric triangular storage (1D strict simplex)"
       "symmetry", "Flat Elementwise Sym Compact"
-      "loops", "Range SymIdx Prefix Offsets (r=2)"
+      "loops", "Range SymIdx Canonical Indices (r=2)"
       "loops", "Range SymIdx Named Alias Carries The Component Tag"
       // RANK 3. The blocked arms run serial at rank 3 (the blocked schedule is
       // rank-2 only), so for these the gate is really "the rank-r nest agrees
       // with the C++ lane three times over" -- which is exactly what wants
-      // watching while the arithmetic is new. `Range SymIdx Prefix Offsets
-      // (r=3)` is the sharpest of them: it pins the packed COORDINATE the
+      // watching while the arithmetic is new. `Range SymIdx Canonical Indices
+      // (r=3)` is the sharpest of them: it pins the canonical INDEX the
       // emitter hands every cell, so a wrong prefix term shows up as a wrong
       // printed value rather than as a crash. The literals cover the
       // canonicalizing read (mirrors and the diagonal); the antisym pair
       // covers the cumulative strict shift that a previous rank-3 build got
       // wrong (index-types/040's header records that bug).
-      "loops", "Range SymIdx Prefix Offsets (r=3)"
+      "loops", "Range SymIdx Canonical Indices (r=3)"
       "index-types", "Rank-3 Symmetric Literal"
       "index-types", "Unannotated Triangular Literal Infers Rank-3 Symmetric"
       "index-types", "AntisymIdx Rank-3 Consumed By Kernel"
@@ -3671,7 +3933,7 @@ let runLlvmSimplexGate () : BlockResult =
                             let f = Path.Combine(dir, cppStem + ".cpp")
                             File.WriteAllText(f, cppCode)
                             match Build.compileCpp f dir with
-                            | Error e -> Error ("C++ oracle does not compile: " + e)
+                            | Error e -> Error ("C++ oracle does not compile: " + Build.BuildFailure.text e)
                             | Ok exe ->
                                 match runExeCapture exe with
                                 | Error e -> Error ("C++ oracle does not run: " + e)
@@ -3689,7 +3951,7 @@ let runLlvmSimplexGate () : BlockResult =
                             let llStem = $"simplex_ll_{(Build.sanitizeFileName armName)}_{stem}"
                             clearArtifacts dir [ llStem ]
                             let emitted =
-                                withEnv (defaultEmissionEnv @ [ "BLADE_LLVM_BRICKS", Some knob ]) (fun () ->
+                                withEnv (defaultEmissionEnv @ [ ("BLADE_LLVM_BRICKS", Some knob) ]) (fun () ->
                                     match Lowering.lower source with
                                     | Error e -> Error ("front end: " + e)
                                     | Ok ir ->
@@ -3705,7 +3967,7 @@ let runLlvmSimplexGate () : BlockResult =
                                 let f = Path.Combine(dir, llStem + ".ll")
                                 File.WriteAllText(f, ll)
                                 match Build.compileLlvmProgram f dir with
-                                | Error e -> (armName, Error ($"""compile failed: {(e.Replace("\n", " "))}"""), ll)
+                                | Error e -> (armName, Error ($"""compile failed: {((Build.BuildFailure.text e).Replace("\n", " "))}"""), ll)
                                 | Ok exe ->
                                     match runExeCapture exe with
                                     | Error e -> (armName, Error ("run failed: " + e), ll)
@@ -3801,8 +4063,8 @@ let private median (xs: float list) : float =
     | [] -> nan
     | _ ->
         let a = xs |> List.sort |> Array.ofList
-        if a.Length % 2 = 1 then a.[a.Length / 2]
-        else (a.[a.Length / 2 - 1] + a.[a.Length / 2]) / 2.0
+        if a.Length % 2 = 1 then a[a.Length / 2]
+        else (a[a.Length / 2 - 1] + a[a.Length / 2]) / 2.0
 
 /// Rotate a list left by `n` (negative and oversized `n` both wrap). Used to
 /// move a different arm to the front of every rep, so the arm that pays for a
@@ -3877,7 +4139,7 @@ let private timedBuild (lane: RtLane) (dir: string) (progName: string) (stem: st
                 let f = Path.Combine(dir, stem + ".cpp")
                 File.WriteAllText(f, cppCode)
                 match Build.compileCpp f dir with
-                | Error e -> Error ("g++: " + e.Replace("\n", " "))
+                | Error e -> Error ("g++: " + (Build.BuildFailure.text e).Replace("\n", " "))
                 | Ok _ -> Ok f
             | LaneLlvm ->
                 match EmitLlvm.tryEmitProgramNamed progName ir with
@@ -3886,7 +4148,7 @@ let private timedBuild (lane: RtLane) (dir: string) (progName: string) (stem: st
                     let f = Path.Combine(dir, stem + ".ll")
                     File.WriteAllText(f, ll)
                     match Build.compileLlvmProgram f dir with
-                    | Error e -> Error ("clang: " + e.Replace("\n", " "))
+                    | Error e -> Error ("clang: " + (Build.BuildFailure.text e).Replace("\n", " "))
                     | Ok _ -> Ok f
         sw.Stop()
         match outcome with
@@ -3909,7 +4171,7 @@ let private codegenReps = 5
 /// Env pins for the codegen table: the numeric knobs at their defaults (so a
 /// developer's shell cannot move the numbers) and the exe cache OFF (see the
 /// block banner -- it exists on one lane only).
-let private codegenEnv = defaultEmissionEnv @ [ "BLADE_EXE_CACHE", Some "0" ]
+let private codegenEnv = defaultEmissionEnv @ [ ("BLADE_EXE_CACHE", Some "0") ]
 
 let runLlvmBenchCodegen () : BlockResult =
     printHeader "LLVM Bench: codegen speed (IRProgram -> executable)"
@@ -3938,7 +4200,7 @@ let runLlvmBenchCodegen () : BlockResult =
     // happens to be first in the list would be an artifact, not a result.
     let rows = ResizeArray<string * float * float * int64 * int64 * float>()
     withEnv codegenEnv (fun () ->
-        match benchSource (fst codegenPrograms.[0]) with
+        match benchSource (fst (codegenPrograms[0])) with
         | Error _ -> ()
         | Ok warmSrc ->
             timedBuild LaneCpp dir "warmup" "bench_warm_cpp" warmSrc |> ignore
@@ -4010,7 +4272,7 @@ let runLlvmBenchCodegen () : BlockResult =
         | Error _ -> ()
         | Ok src ->
             let cachedMs =
-                withEnv (defaultEmissionEnv @ [ "BLADE_EXE_CACHE", None ]) (fun () ->
+                withEnv (defaultEmissionEnv @ [ ("BLADE_EXE_CACHE", None) ]) (fun () ->
                     // Prime the cache, then measure hits.
                     timedBuild LaneCpp dir "bench_dense_pipeline" "bench_cache_cpp" src |> ignore
                     [ for _ in 1 .. codegenReps ->
@@ -4073,31 +4335,31 @@ let private rtShapes =
         Note = "integer-valued cells: exact under any association, so the reassociated (default) and serial (repro) arms are value-comparable"
         Arms =
           [ armCpp
-            { Label = "cpp-repro"; Lane = LaneCpp; Pins = [ "BLADE_FP_REPRO", Some "1" ] }
+            { Label = "cpp-repro"; Lane = LaneCpp; Pins = [ ("BLADE_FP_REPRO", Some "1") ] }
             armLlvm
-            { Label = "llvm-repro"; Lane = LaneLlvm; Pins = [ "BLADE_FP_REPRO", Some "1" ] } ] }
+            { Label = "llvm-repro"; Lane = LaneLlvm; Pins = [ ("BLADE_FP_REPRO", Some "1") ] } ] }
       { Name = "symmetric map, n = 2003 (C(2004,2) = 2,007,006 cells)"
         Fixture = "bench_sym_map"
         Note = "the shape the brief named; ~3 ms of compute, close to first-touch noise"
         Arms =
           [ armCpp
-            { Label = "llvm-serial"; Lane = LaneLlvm; Pins = [ "BLADE_LLVM_BRICKS", Some "off" ] }
-            { Label = "llvm-bricked"; Lane = LaneLlvm; Pins = [ "BLADE_LLVM_BRICKS", Some "64" ] } ] }
+            { Label = "llvm-serial"; Lane = LaneLlvm; Pins = [ ("BLADE_LLVM_BRICKS", Some "off") ] }
+            { Label = "llvm-bricked"; Lane = LaneLlvm; Pins = [ ("BLADE_LLVM_BRICKS", Some "64") ] } ] }
       { Name = "symmetric map, n = 6007 (C(6008,2) = 18,048,028 cells)"
         Fixture = "bench_sym_large"
         Note = "9x the work: this is where the bricks verdict is read"
         Arms =
           [ armCpp
-            { Label = "llvm-serial"; Lane = LaneLlvm; Pins = [ "BLADE_LLVM_BRICKS", Some "off" ] }
-            { Label = "llvm-bricked"; Lane = LaneLlvm; Pins = [ "BLADE_LLVM_BRICKS", Some "64" ] } ] }
+            { Label = "llvm-serial"; Lane = LaneLlvm; Pins = [ ("BLADE_LLVM_BRICKS", Some "off") ] }
+            { Label = "llvm-bricked"; Lane = LaneLlvm; Pins = [ ("BLADE_LLVM_BRICKS", Some "64") ] } ] }
       { Name = "symmetric map, n = 6006 (2*3*7*11*13; C(6007,2) = 18,039,021 cells)"
         Fixture = "bench_sym_divisible"
         Note = "the divisibility control: B=66 divides 6006 exactly, B=64 leaves a ragged 54-wide last tile"
         Arms =
           [ armCpp
-            { Label = "llvm-serial"; Lane = LaneLlvm; Pins = [ "BLADE_LLVM_BRICKS", Some "off" ] }
-            { Label = "llvm-brick-64-ragged"; Lane = LaneLlvm; Pins = [ "BLADE_LLVM_BRICKS", Some "64" ] }
-            { Label = "llvm-brick-66-exact"; Lane = LaneLlvm; Pins = [ "BLADE_LLVM_BRICKS", Some "66" ] } ] }
+            { Label = "llvm-serial"; Lane = LaneLlvm; Pins = [ ("BLADE_LLVM_BRICKS", Some "off") ] }
+            { Label = "llvm-brick-64-ragged"; Lane = LaneLlvm; Pins = [ ("BLADE_LLVM_BRICKS", Some "64") ] }
+            { Label = "llvm-brick-66-exact"; Lane = LaneLlvm; Pins = [ ("BLADE_LLVM_BRICKS", Some "66") ] } ] }
       // THE GRAM (row-operand reuse) SHAPE. Removed from this block once,
       // when a single run cost ~10 s because `reduce(x * y, (+))` allocated
       // and refilled a 402-cell temp PER OUTPUT CELL. The fold-fusion fix
@@ -4110,8 +4372,8 @@ let private rtShapes =
         Fixture = "bench_sym_gram_small"
         Note = "the shape class where S0 bricks win: serial re-streams bm per output row, bricked once per row-tile; all arms reassoc-licensed (cells are exact quarters, so association cannot move the printed value)"
         Arms =
-          [ { armCpp with Pins = [ "BLADE_FP_REASSOC", Some "1" ] }
-            { Label = "llvm-auto"; Lane = LaneLlvm; Pins = [ "BLADE_FP_REASSOC", Some "1" ] }
+          [ { armCpp with Pins = [ ("BLADE_FP_REASSOC", Some "1") ] }
+            { Label = "llvm-auto"; Lane = LaneLlvm; Pins = [ ("BLADE_FP_REASSOC", Some "1") ] }
             { Label = "llvm-serial"; Lane = LaneLlvm; Pins = [ "BLADE_FP_REASSOC", Some "1"; "BLADE_LLVM_BRICKS", Some "off" ] }
             { Label = "llvm-brick-64"; Lane = LaneLlvm; Pins = [ "BLADE_FP_REASSOC", Some "1"; "BLADE_LLVM_BRICKS", Some "64" ] } ] } ]
 
@@ -4119,7 +4381,7 @@ let private rtShapes =
 let private buildRtArm (dir: string) (shape: RtShape) (arm: RtArm) (source: string) : Result<string, string> =
     let stem = Build.sanitizeFileName ($"rtb_{arm.Label}_{shape.Fixture}")
     clearArtifacts dir [ stem ]
-    withEnv (defaultEmissionEnv @ arm.Pins @ [ "BLADE_EXE_CACHE", Some "0" ]) (fun () ->
+    withEnv (defaultEmissionEnv @ arm.Pins @ [ ("BLADE_EXE_CACHE", Some "0") ]) (fun () ->
         match Lowering.lower source with
         | Error e -> Error ("front end: " + e)
         | Ok ir ->
@@ -4135,7 +4397,7 @@ let private buildRtArm (dir: string) (shape: RtShape) (arm: RtArm) (source: stri
                 let f = Path.Combine(dir, stem + ".cpp")
                 File.WriteAllText(f, cppCode)
                 match Build.compileCpp f dir with
-                | Error e -> Error ("g++: " + e.Replace("\n", " "))
+                | Error e -> Error ("g++: " + (Build.BuildFailure.text e).Replace("\n", " "))
                 | Ok exe -> Ok exe
             | LaneLlvm ->
                 match EmitLlvm.tryEmitProgramNamed shape.Fixture ir with
@@ -4144,7 +4406,7 @@ let private buildRtArm (dir: string) (shape: RtShape) (arm: RtArm) (source: stri
                     let f = Path.Combine(dir, stem + ".ll")
                     File.WriteAllText(f, ll)
                     match Build.compileLlvmProgram f dir with
-                    | Error e -> Error ("clang: " + e.Replace("\n", " "))
+                    | Error e -> Error ("clang: " + (Build.BuildFailure.text e).Replace("\n", " "))
                     | Ok exe -> Ok exe)
 
 let runLlvmBenchRuntime () : BlockResult =
@@ -4219,8 +4481,8 @@ let runLlvmBenchRuntime () : BlockResult =
                     let inner = Dictionary<string, ResizeArray<float>>()
                     let outer = Dictionary<string, ResizeArray<float>>()
                     for (a, _) in exes do
-                        inner.[a.Label] <- ResizeArray<float>()
-                        outer.[a.Label] <- ResizeArray<float>()
+                        inner[a.Label] <- ResizeArray<float>()
+                        outer[a.Label] <- ResizeArray<float>()
                     let mutable measureErr = None
                     let runOnce (label: string) (exe: string) (record: bool) =
                         let sw = Stopwatch.StartNew()
@@ -4231,8 +4493,8 @@ let runLlvmBenchRuntime () : BlockResult =
                             if record then
                                 match parseCompleted out with
                                 | Some secs ->
-                                    inner.[label].Add(secs * 1000.0)
-                                    outer.[label].Add(sw.Elapsed.TotalMilliseconds)
+                                    inner[label].Add(secs * 1000.0)
+                                    outer[label].Add(sw.Elapsed.TotalMilliseconds)
                                 | None -> measureErr <- Some (label, "no `completed in` line in the output")
                         | Ok (code, _, err) -> measureErr <- Some (label, $"exits {code}: {(err.Trim())}")
                         | Error e -> measureErr <- Some (label, e)
@@ -4248,14 +4510,14 @@ let runLlvmBenchRuntime () : BlockResult =
                         failedNames <- failedNames @ [ $"{shape.Fixture}/{label}" ]
                         resultLine Fail shape.Fixture ($"arm {label} failed mid-measurement: {e}")
                     | None ->
-                        let baseline = median (List.ofSeq inner.[(fst exes.Head).Label])
+                        let baseline = median (List.ofSeq (inner[(fst exes.Head).Label]))
                         printfn ""
                         printfn "    %-14s %11s %11s %11s %9s %11s"
                             "arm" "inner med" "inner min" "inner max" "vs cpp" "outer med"
                         printfn "    %s" (String.replicate 76 "-")
                         for (a, _) in exes do
-                            let ins = List.ofSeq inner.[a.Label]
-                            let outs2 = List.ofSeq outer.[a.Label]
+                            let ins = List.ofSeq (inner[a.Label])
+                            let outs2 = List.ofSeq (outer[a.Label])
                             let m = median ins
                             printfn "    %-14s %9.3f ms %9.3f ms %9.3f ms %8.2fx %9.3f ms"
                                 a.Label m (List.min ins) (List.max ins)
@@ -4441,7 +4703,7 @@ let runLlvmRuntimeShimTests () : BlockResult =
     // out), and the second normal build must reuse the first's object rather
     // than recompile or pick up the memcheck one.
     let build memcheck =
-        withEnv [ "BLADE_MEMCHECK", (if memcheck then Some "1" else None) ] (fun () -> Build.buildLlvmShim clang dir)
+        withEnv [ ("BLADE_MEMCHECK", (if memcheck then Some "1" else None)) ] (fun () -> Build.buildLlvmShim clang dir)
     match build false, build true with
     | Ok (o1, id1), Ok (o2, id2) ->
         let t1 = File.GetLastWriteTimeUtc o1
@@ -4451,10 +4713,43 @@ let runLlvmRuntimeShimTests () : BlockResult =
          | Ok (o3, id3) ->
              record "same_configuration_reuses_its_object" (o3 = o1 && id3 = id1 && File.GetLastWriteTimeUtc o3 = t1)
                     $"rebuilt or switched object: {o3}"
-         | Error e -> record "same_configuration_reuses_its_object" false e)
+         | Error e -> record "same_configuration_reuses_its_object" false (Build.BuildFailure.text e))
     | r1, r2 ->
-        let err = function Error (e: string) -> e | Ok _ -> "ok"
+        let err = function Error (e: Build.BuildFailure) -> Build.BuildFailure.text e | Ok _ -> "ok"
         record "memcheck_shim_is_a_distinct_object" false ($"{err r1} / {err r2}")
+    // The corpus runner builds the first programs of a directory at once, so
+    // several builds want the shim object before any has placed it. Each must
+    // get the one object, with the object held open the moment it exists, as a
+    // linker holds it: a build that replaced it, or shared another's private
+    // file, failed its program with "access denied" (nightly of 2026-12-16).
+    (let raceDir = Path.Combine(dir, "race")
+     Directory.CreateDirectory raceDir |> ignore
+     EmitLlvm.deployShim raceDir
+     let builders = 8
+     let results : Result<string, string> array = Array.create builders (Error "did not run")
+     use gate = new System.Threading.Barrier(builders)
+     withEnv [ ("BLADE_MEMCHECK", None) ] (fun () ->
+         let threads =
+             [ for i in 0 .. builders - 1 ->
+                 let t = System.Threading.Thread(fun () ->
+                     gate.SignalAndWait()
+                     results[i] <-
+                         match Build.buildLlvmShim clang raceDir with
+                         | Error e -> Error (Build.BuildFailure.text e)
+                         | Ok (obj, _) ->
+                             try
+                                 use held = new FileStream(obj, FileMode.Open, FileAccess.Read, FileShare.Read)
+                                 System.Threading.Thread.Sleep 300
+                                 if held.Length > 0L then Ok obj else Error "empty object"
+                             with ex -> Error ex.Message)
+                 t.Start()
+                 t ]
+         for t in threads do t.Join())
+     let objects = results |> Array.choose (function Ok o -> Some o | Error _ -> None) |> Array.distinct
+     let errors = results |> Array.choose (function Ok _ -> None | Error e -> Some e)
+     let leftovers = Directory.GetFiles(raceDir, "*.tmp")
+     record "concurrent_builds_share_one_shim_object" (errors.Length = 0 && objects.Length = 1 && leftovers.Length = 0)
+            $"""{objects.Length} object(s), {leftovers.Length} leftover(s); {String.concat " | " errors}""")
     // M1: the allocator itself, both modes, through the real shim source.
     let driver = Path.Combine(dir, "shim_pool_driver.c")
     File.WriteAllText(driver, shimPoolDriver)
@@ -4484,7 +4779,7 @@ let runLlvmRuntimeShimTests () : BlockResult =
     let emptyToolchain = Path.Combine(dir, "pool_tc_empty.json")
     File.WriteAllText(emptyToolchain, "{}")
     let buildUnsetIsolated () =
-        withEnv [ "BLADE_TOOLCHAIN_FILE", Some emptyToolchain ] (fun () ->
+        withEnv [ ("BLADE_TOOLCHAIN_FILE", Some emptyToolchain) ] (fun () ->
             Blade.Toolchain.refresh ()
             try buildWith None finally Blade.Toolchain.refresh ())
     (match buildWith (Some "default"), buildWith (Some "1"), buildWith (Some "32:64"), buildWith (Some "0"), buildWith (Some "bogus"), buildUnsetIsolated () with
@@ -4542,7 +4837,34 @@ let private mustNativeFixtures : (string * string) list =
       // A top-level compute forces its deferred operands (formalism 10.2):
       // the alias class prints natively (wave 3 B, goal 1).
       "symmetry", "147_deferred_alias_chain_packed.blade"
-      "loops", "599_compute_operand_force_prints_deferred_map.blade" ]
+      "loops", "599_compute_operand_force_prints_deferred_map.blade"
+      // A root call's bare deferred argument forced at its own position,
+      // after an earlier argument's write (gap G304): a refusal would hide a
+      // regression of the ordered path behind the C++ fallback. Borrow round
+      // (2026-11-23): tuples/065 and 082 wrote cnt, which the later bare alias
+      // reads -- (rejects) probes now; their twins 213 and 214 write UNRELATED
+      // storage, so the same ordered path (out of line and inlined) runs.
+      "tuples", "213_call_bare_deferred_alias_after_unrelated_write.blade"
+      "tuples", "214_inlined_call_bare_deferred_alias_after_unrelated_write.blade"
+      // Decision 6: programs the lane declined only for failure order run
+      // natively now -- the inlined call forcing an ignored bare argument
+      // (S1-N1), block lets as statements, the nested mixed call (G57), the
+      // later-stage pipeline capture (G242 (2)), the fold whose later operand's
+      // capture hoists (G207 (iii)) and the let-rec step's block alias (G60 (a))
+      "failure-contract", "132_inlined_call_forces_and_prints_ignored_bare_argument.blade"
+      "failure-contract", "136_block_lets_force_and_print_in_order.blade"
+      "failure-contract", "137_nested_mixed_call_values.blade"
+      "failure-contract", "138_nested_mixed_call_function_body_values.blade"
+      "failure-contract", "139_nested_mixed_inlined_call_values.blade"
+      "failure-contract", "141_fold_private_operands_with_later_capture_values.blade"
+      "failure-contract", "143_let_rec_step_block_alias_values.blade"
+      // LEAD L9: an element assignment evaluates its value before its subscripts
+      "failure-contract", "145_element_assignment_value_before_subscript.blade"
+      "failure-contract", "146_element_assignment_writing_subscript_after_value.blade"
+      // wave 2: a computed call argument prints the map it reads (reviewer probe l01)
+      "failure-contract", "147_computed_call_argument_prints_the_map_it_reads.blade"
+      "loops", "899_pipeline_later_stage_capture_value.blade"
+      "functions", "764_pipeline_later_stage_capture_after_failing_stage.blade" ]
 
 let runLlvmMustNativeTestsFor (categories: string list) : BlockResult =
     let block = "LLVM Must-Native"
@@ -4582,7 +4904,7 @@ let runLlvmMustNativeTestsFor (categories: string list) : BlockResult =
             match IRValidate.validateIR ir0 with
             | Error errs -> Error ($"""IR validation: {String.concat "; " errs}""")
             | Ok ir ->
-            let stem = "mustnative_" + Build.sanitizeFileName (Path.GetFileNameWithoutExtension file)
+            let stem = "mustnative_" + Build.sanitizeFileName (Blade.Nullness.fileStem file)
             match (try EmitLlvm.tryEmitProgramNamed stem ir with ex -> Error ("raised: " + ex.Message)) with
             | Error why -> Error ($"the llvm lane REFUSED a must-native fixture: {why}")
             | Ok ll ->
@@ -4593,9 +4915,9 @@ let runLlvmMustNativeTestsFor (categories: string list) : BlockResult =
             | Ok exe ->
             match runExeCapture exe with
             | Error e -> Error e
-            | Ok (code, out, err) when code <> 0 -> Error ($"exit {code}: {err.Trim()}")
+            | Ok (code, _, err) when code <> 0 -> Error ($"exit {code}: {err.Trim()}")
             | Ok (_, out, _) ->
-                let lines = out.Replace("\r\n", "\n").Split('\n') |> Array.map (fun l -> l.Trim())
+                let lines = out.Replace("\r\n", "\n").Split('\n') |> Array.map _.Trim()
                 match pins |> List.filter (fun p -> not (Array.contains p lines)) with
                 | [] -> Ok ($"""native; {pins.Length} pins: {String.concat "; " pins}""")
                 | missing -> Error ($"""native output lacks {String.concat "; " missing}: {out.Trim()}""")
@@ -4624,6 +4946,7 @@ let runLlvmTests () : int =
           runLlvmGoldenTests ()
           runLlvmFactTests ()
           runLlvmCallOrderRunTests ()
+          runLlvmBlockForceTwins ()
           runLlvmTilesRawBitTests ()
           runSimplexAgreementTests ()
           runLlvmSimplexGate ()

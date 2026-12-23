@@ -26,6 +26,11 @@ inputs:
     required: false
     default: ${{ github.workspace }}\.deps
 
+outputs:
+  cpu-identity:
+    description: What `-march=native` means on this runner, for the executable cache's key.
+    value: ${{ steps.cpu.outputs.identity }}
+
 runs:
   using: composite
   steps:
@@ -38,6 +43,11 @@ runs:
     # `msystem: UCRT64` only picks the default environment for the `msys2 {0}`
     # shell; pacman installs the clang64 packages just the same. `cache: true`
     # caches the downloaded package tarballs.
+    #
+    # llvm-openmp is clang's <omp.h> and libomp. The memcheck build
+    # (Build.compileCppMemcheck) is clang++ with -fopenmp, and neither clang
+    # nor compiler-rt depends on that package: without it every
+    # AddressSanitizer test fails to compile.
     # ----------------------------------------------------------------------
     - name: MSYS2 toolchains and libraries
       uses: msys2/setup-msys2@v2
@@ -53,6 +63,7 @@ runs:
           mingw-w64-clang-x86_64-clang
           mingw-w64-clang-x86_64-lld
           mingw-w64-clang-x86_64-compiler-rt
+          mingw-w64-clang-x86_64-llvm-openmp
 
     # ----------------------------------------------------------------------
     # OpenMP for g++, installed ONLY where it is a separate package.
@@ -228,6 +239,10 @@ runs:
         $root = '${{ inputs.msys2-location }}'
         $clang = Join-Path $root 'clang64\bin\clang.exe'
         if (-not (Test-Path $clang)) { throw "no clang for the BLADE_LLVM lane at $clang" }
+        # `blade doctor` does not compile a memcheck program, so a missing
+        # clang OpenMP would show up only as ~45 red tests deep in a lane.
+        $clangOmp = Join-Path $root 'clang64\include\omp.h'
+        if (-not (Test-Path $clangOmp)) { throw "no OpenMP for clang (the memcheck build) at $clangOmp" }
         Add-Content -Path $env:GITHUB_ENV -Value "NETCDF_DIR=$(Join-Path $root 'ucrt64')" -Encoding utf8
         Add-Content -Path $env:GITHUB_ENV -Value "BLADE_LLVM_CLANG=$clang" -Encoding utf8
         # tests/fixtures/sample.nc is HDF5-format (\x89HDF), so netCDF-4 file
@@ -253,3 +268,27 @@ runs:
         # that decide the step (Build.fs makes the same allowance when probing).
         & "$env:MSMPI_BIN\mpiexec.exe" 2>&1 | Select-Object -First 1
         exit 0
+
+    # ----------------------------------------------------------------------
+    # The CPU the executable cache is keyed for.
+    #
+    # Blade compiles with -march=native and puts what `native` resolved to in
+    # every key of its executable cache (Build.nativeTargetIdentity), so a
+    # binary built on one CPU model is never served on another. Hosted runners
+    # are not one CPU model, and an actions/cache entry is immutable: keyed on
+    # the commit alone, the first runner's binaries were frozen under the key
+    # and every runner of another model restored hundreds of megabytes and hit
+    # none of it. The jobs put this value in the cache key, so each CPU model
+    # restores its own binaries. It hashes the same g++ output Blade does.
+    # ----------------------------------------------------------------------
+    - name: CPU identity for the executable cache
+      id: cpu
+      shell: pwsh
+      run: |
+        $target = (& g++ -march=native -Q --help=target) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or -not $target) { throw 'g++ did not report its native target' }
+        $bytes = [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($target))
+        $id = [System.Convert]::ToHexString($bytes).Substring(0, 12).ToLower()
+        $march = if ($target -match '(?m)^\s*-march=\s+(\S+)') { $Matches[1] } else { 'unknown' }
+        Write-Host "CPU: $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name) -- g++ march=$march, identity $id"
+        "identity=$march-$id" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8

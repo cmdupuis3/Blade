@@ -1,0 +1,7 @@
+// TEST: Passed In Function False Comm (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: provably NOT commutative
+// The false twin of symmetry/280: the function weighs its second argument.
+let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+function both(g: Float64 -> Float64, x: Float64, y: Float64) -> Float64 = g(x) + 2.0 * g(y)
+let K = method_for(A, A) <@> lambda(a, b) where comm(a, b) -> both(lambda(t) -> t * t, a, b) |> compute

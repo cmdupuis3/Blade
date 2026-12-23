@@ -1,0 +1,18 @@
+// TEST: Compound Assignment In An Arm Reported At The Assignment (rejects)
+// G305, the compound spelling, inside an `if` arm of a block: the first write of
+// the two (one per arm) is the one reported.
+let r = {
+    let mut a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+    a(2) += 0.5
+    let g = method_for(a) <@> lambda(x) -> x * 2.0
+    let s = reduce(g, (+))
+    if s > 1.0 then {
+        a(0) += 4.0
+    } else {
+        a(1) += 6.0
+    }
+    s + reduce(g, (+))
+}
+// ERROR: BL4005 @ 9:9
+// ERROR-CONTAINS: is still used after it
+// REJECT-AT: lower

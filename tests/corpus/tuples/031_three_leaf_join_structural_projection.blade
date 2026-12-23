@@ -1,4 +1,8 @@
 // TEST: Three Leaf Join Structural Projection In Functions
+// (Migrated, owner ruling 2026-12-20, ledger G544: an infix join chain is
+// typed as the FLAT tuple of its legs, as the reduction-join forms are.)
+// So `t[k]` is leaf k: the reads below that were written against the nested
+// type (`t[1]` for the third leaf, `t[0][1]`) are now written flat.
 // Gap G42. A three-leaf shared `<&!>` reduction join has the LEFT-NESTED pair
 // type ((Float64, Float64), Float64): `t[1]` is the THIRD leaf's sum and
 // `t[0]` the pair of the first two. The C++ lane holds the join as ONE FLAT
@@ -9,23 +13,23 @@
 function f(x: Float64^1) -> Float64 = {
     let l = method_for(x)
     let t = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> 2.0 * v) <&!> (l <@> lambda(v) -> 3.0 * v), (+))
-    t[1]
+    t[2]
 }
 function g(x: Float64^1) -> Float64 = {
     let l = method_for(x)
     let t = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> 2.0 * v) <&!> (l <@> lambda(v) -> 3.0 * v), (+))
     let s = reduce(x, (+), 10.0)
-    t[1] + s
+    t[2] + s
 }
 function h(x: Float64^1) -> Float64 = {
     let l = method_for(x)
     let t = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> 2.0 * v) <&!> (l <@> lambda(v) -> 3.0 * v), (+))
-    t[0][1] * 100.0 + t[0][0] * 10.0 + t[1]
+    t[1] * 100.0 + t[0] * 10.0 + t[2]
 }
 function pair(x: Float64^1) -> (Float64, Float64) = {
     let l = method_for(x)
     let t = reduce((l <@> lambda(v) -> v) <&!> (l <@> lambda(v) -> 2.0 * v) <&!> (l <@> lambda(v) -> 3.0 * v), (+))
-    t[0]
+    (t[0], t[1])
 }
 let x = Float64([1.0, 2.0, 3.0])
 let a = f(x)

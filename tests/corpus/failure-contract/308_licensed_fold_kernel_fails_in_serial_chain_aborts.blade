@@ -1,0 +1,15 @@
+// TEST: A licensed fold whose kernel fails in the serial chain too fails in every lane (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6, lead ruling L3, survey S4's G51 (b); RULING R1 (b): a statement that fails
+// under the reference reading fails in every lane and build. Every cell is 9e18, so the
+// serial chain's second step casts 1.8e19 (BL8014). The fold keeps the serial chain in the
+// default build now, and fails there as everywhere. The statement's one possible failure is
+// the cast (a single fault).
+// ----------------------------------------------------------------------------
+type I = Idx<4000>
+let big: Float64 = 9.0e18
+let neg: Float64 = -9.5e18
+let nil: Float64 = 0.0
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> big |> compute
+let s = reduce(x, lambda(p: Float64, q: Float64) where comm(p, q) -> Float64(Int64(floor(p + q))), 0.0)
+// ABORT: BL8014

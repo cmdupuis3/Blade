@@ -1,0 +1,17 @@
+// TEST: A Join Share That Reads Another Deferred Map Fails At The Join (aborts)
+// Gap G244 (round 4 wave 9 lane d): the share f (read per cell by both legs) reads the deferred e.
+// It was refused (BL7004, "only one level of sharing is supported") while a nested share per cell
+// was built in no lane. Lead ruling L23 lifts the refusal: the inner map is evaluated privately at
+// the join statement, in every lane. Here e divides by zero at cell 7 and p's kernel takes a modulo
+// by zero where f = 51 (cell 1): both failures belong to the one join statement, so which is
+// reported is unspecified (RULING R2; the C++ lane reports e's division, the LLVM lane p's modulo).
+// The test pins what is contract: the statement fails, BL8013, with one of the two messages.
+// (The value form of the shape is failure-contract/468 and 469.)
+// ABORT: BL8013
+// ABORT: integer division by zero || integer modulo by zero
+type I = Idx<10>
+let d: Array<Int64 like I> = [1, 2, 3, 4, 5, 6, 7, 0, 9, 10]
+let e = method_for(d) <@> lambda(a) -> 100 / a
+let f = method_for(e) <@> lambda(a) -> a + 1
+let p = method_for(f) <@> lambda(a) -> 7 % (a - 51)
+let (s, t) = object_for(<&!>) <@> (reduce(p, (+)), reduce(f, (+)))

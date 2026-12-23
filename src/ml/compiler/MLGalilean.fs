@@ -98,11 +98,11 @@ let buildCertTable (decls: Located<Decl> list)
 /// The galilean-certificate suggestion side-channel -- BL4014's channel,
 /// mirroring `Equiv.CertSuggestions` (BL4011). AsyncLocal, like the others.
 module GalCertSuggestions =
-    let private slot = new System.Threading.AsyncLocal<(string * Blade.Ast.Span) list>()
+    let private slot = new System.Threading.AsyncLocal<(string * Blade.Ast.Span) list | null>()
     let reset () = slot.Value <- []
-    let add (msg: string) (span: Blade.Ast.Span) = slot.Value <- (msg, span) :: slot.Value
+    let add (msg: string) (span: Blade.Ast.Span) = slot.Value <- (msg, span) :: (match slot.Value with null -> [] | v -> v)
     let get () : (string * Blade.Ast.Span) list =
-        match box slot.Value with null -> [] | _ -> List.rev slot.Value
+        match slot.Value with null -> [] | v -> List.rev v
 
 /// Aliases bound to `sgs`; without `import sgs` the axioms are absent.
 let sgsAliasesOf (decls: Located<Decl> list) : Set<string> =
@@ -238,7 +238,7 @@ let rec private judge (ctx: Ctx) (env: Map<string, BoostStatus>) (e: Expr)
 /// `loop <@> kernel` under the galilean judgment: source statuses bind to the
 /// kernel's leading params (one per source array; remaining params are the
 /// co-iteration ordinals, boost-invariant). Non-former applies stay opaque.
-and private judgeFormerApply (ctx: Ctx) (env: Map<string, BoostStatus>) (e: Expr) (loop: Expr) (kern: Expr)
+and private judgeFormerApply (ctx: Ctx) (env: Map<string, BoostStatus>) (_e: Expr) (loop: Expr) (kern: Expr)
     : Result<BoostStatus, Blade.Diagnostics.Diagnostic> =
     let srcsOf (l: Expr) =
         match l.Kind with
@@ -253,7 +253,7 @@ and private judgeFormerApply (ctx: Ctx) (env: Map<string, BoostStatus>) (e: Expr
             let env' =
                 ps |> List.mapi (fun i p -> (i, p.Name))
                    |> List.fold (fun m (i, name) ->
-                        let st = if i < srcSts.Length then srcSts.[i] else BInv
+                        let st = if i < srcSts.Length then srcSts[i] else BInv
                         Map.add name st m) env
             judge ctx env' body)
     | _ -> Ok BOpaque
@@ -383,12 +383,12 @@ and private judgeApp (ctx: Ctx) (env: Map<string, BoostStatus>) (e: Expr) (f: Ex
                         // argument is a real ESCAPE (the callee carries no
                         // theorem about it), while BOpaque is the judgment's
                         // OWN blind spot -- it must not be reported as variant.
-                        match sts.[i] with
+                        match sts[i] with
                         | BVar ->
-                            Error (bl4009 args.[i].Span
+                            Error (bl4009 args[i].Span
                                        $"function '{ctx.FuncName}': a boost-variant value escapes to '{fn}', which carries no galilean certificate -- certify it with `where ml.galilean(...)` or pass only boost-invariant combinations (differences, sgs.grad, sgs.stress)")
                         | _ ->
-                            Error (bl4009 args.[i].Span
+                            Error (bl4009 args[i].Span
                                        $"function '{ctx.FuncName}': an argument to '{fn}' cannot be classified as boost-invariant or boost-variant -- a galilean-certified body admits a call only when every argument is provably boost-invariant, so rewrite this argument in terms the judgment reads (parameters, differences, sgs.grad, sgs.stress)"))
             | Some BOpaque -> reject $"cannot classify the callee '{fn}'"
     | _ ->
@@ -447,16 +447,18 @@ let private tryGalCandidate (mlAliases: Set<string>) (sgsAliases: Set<string>)
                             (table: Map<string, GalSig>) (fd: FunctionDecl)
                             (velocities: string list)
     : GalSig option =
-    try
-        let vs = Set.ofList velocities
-        let cert =
-            { Params =
-                fd.Params
-                |> List.map (fun p -> (p.Name, if Set.contains p.Name vs then BVar else BInv)) }
-        match judgeFunction (Map.add fd.Name cert table) mlAliases sgsAliases fd with
-        | [] -> Some cert
-        | _ :: _ -> None
-    with _ -> None
+    // LISTED ABSTENTION (K17, StackGuard.abstainOnInternal): a BL4014 proposal is advisory -- no proposal never changes what compiles.
+    Blade.StackGuard.abstainOnInternal (fun () ->
+        try
+            let vs = Set.ofList velocities
+            let cert =
+                { Params =
+                    fd.Params
+                    |> List.map (fun p -> (p.Name, if Set.contains p.Name vs then BVar else BInv)) }
+            match judgeFunction (Map.add fd.Name cert table) mlAliases sgsAliases fd with
+            | [] -> Some cert
+            | _ :: _ -> None
+        with ex when not (Blade.StackGuard.isInternal ex) -> None) (fun _ -> None)
 
 /// Run the galilean judgment speculatively over a module's declarations and
 /// return the BL4014 suggestions, in decl order. Never fails or changes a

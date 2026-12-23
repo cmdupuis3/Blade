@@ -1,0 +1,11 @@
+// TEST: A Parameter Named Like A Let Lambda Keeps No Reference To It
+// The kernel uses of k are typed one by one; a function whose own parameter is
+// called k is no use of it (G226, the review of the retained-alias gate).
+let k = lambda(v) -> v
+let a = method_for([Int32(1)]) <@> k |> compute
+let b = method_for([Int64(2)]) <@> k |> compute
+function unrelated(k: Int32) -> Int32 = k
+let u = unrelated(3)
+// EXPECT: a = [1]
+// EXPECT: b = [2]
+// EXPECT: u = 3

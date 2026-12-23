@@ -65,7 +65,7 @@ type BlasFlavor =
 /// BLADE_BLAS_FLAVOR: "openblas" (default when unset) | "mkl" | anything
 /// else -> generic.
 let blasFlavor () : BlasFlavor =
-    match Toolchain.get "BLADE_BLAS_FLAVOR" with
+    match Toolchain.get Knobs.blasFlavor.Name with
     | None -> FlavorOpenBlas
     | Some v ->
         match v.Trim().ToLowerInvariant() with
@@ -117,7 +117,7 @@ type BlasPreferenceDecision =
 
 let blasPreference () : BlasPreferenceDecision =
     let (raw, source) =
-        match Toolchain.getWithOrigin "BLADE_BLAS_PREFER" with
+        match Toolchain.getWithOrigin Knobs.blasPrefer.Name with
         | Some (v, Toolchain.FromEnv) -> (Some v, "env BLADE_BLAS_PREFER")
         | Some (v, Toolchain.FromFile) -> (Some v, "blade.toolchain.json")
         | None -> (None, "default")
@@ -127,7 +127,7 @@ let blasPreference () : BlasPreferenceDecision =
         match blasFlavor () with
         | FlavorMkl -> decide PreferLibrary "auto" (note + "the library is identified as MKL (BLADE_BLAS_FLAVOR=mkl): library preferred")
         | _ -> decide PreferNative "auto" (note + "the library is not identified as MKL: native kernels preferred where eligible")
-    match raw |> Option.map (fun v -> v.Trim().ToLowerInvariant()) with
+    match raw |> Option.map _.Trim().ToLowerInvariant() with
     | None | Some "" | Some "auto" -> resolveAuto ""
     | Some "native" -> decide PreferNative "native" ""
     | Some ("library" | "blas") -> decide PreferLibrary "library" ""
@@ -150,12 +150,12 @@ let describeBlasPreference (d: BlasPreferenceDecision) : string =
 /// (a test's use-guard, a hand-run) silently ineffective. Every consultation
 /// re-reads.
 let resolveBlasTier () : BlasTier =
-    let gate = Toolchain.parseSwitch (Toolchain.get "BLADE_BLAS")
+    let gate = Toolchain.parseSwitch (Toolchain.get Knobs.blas.Name)
     match gate with
     | Toolchain.SwitchOff -> TierOff
     | _ ->
-        if (Toolchain.get "BLADE_BLAS_LINK").IsSome then TierExplicit
-        elif (Toolchain.get "OPENBLAS_DIR").IsSome then TierOpenBlasDir
+        if (Toolchain.get Knobs.blasLink.Name).IsSome then TierExplicit
+        elif (Toolchain.get Knobs.openblasDir.Name).IsSome then TierOpenBlasDir
         elif gate = Toolchain.SwitchOn then TierSystem
         else TierOff
 
@@ -180,17 +180,17 @@ let resolveBlasTier () : BlasTier =
 /// one pipeline's repro body switch every other pipeline's routes off. Lives
 /// HERE (not CodeGenState) because this module compiles first and owns the
 /// gates.
-let private reproScopeStorage = System.Threading.AsyncLocal<int ref>()
+let private reproScopeStorage = System.Threading.AsyncLocal<int ref | null>()
 let reproScopeDepth () : int ref =
-    let v = reproScopeStorage.Value
-    if isNull (box v) then
+    match reproScopeStorage.Value with
+    | null ->
         let fresh = ref 0
         reproScopeStorage.Value <- fresh
         fresh
-    else v
+    | v -> v
 let reproScopeActive () = (reproScopeDepth ()).Value > 0
 /// A fresh per-flow depth (never a mutation of an inherited ref): called at
-/// every program-assembly entry, beside CodeGenState.resetProgramStateCells.
+/// every program-assembly entry, beside CodeGenState.beginEmission.
 let resetReproScope () = reproScopeStorage.Value <- ref 0
 
 let blasAvailable () : bool =
@@ -214,7 +214,7 @@ let lapackAvailable () : bool =
     if reproScopeActive () then false else
     match resolveBlasTier () with
     | TierOff -> false
-    | TierExplicit -> (Toolchain.get "BLADE_LAPACK_LINK").IsSome
+    | TierExplicit -> (Toolchain.get Knobs.lapackLink.Name).IsSome
     | TierOpenBlasDir | TierSystem -> true
 
 /// The compile-half / link-half flag strings for a g++ line that must reach
@@ -255,19 +255,19 @@ let blasBuildFlags (wantsBlas: bool) (wantsLapack: bool) : string * string =
     | TierOff -> ("", "")  // gate/sniff mismatch upstream; emit nothing rather than guess
     | TierExplicit ->
         let includeFlags =
-            splitPaths (Toolchain.get "BLADE_BLAS_INCLUDE")
-            @ (if wantsLapack then splitPaths (Toolchain.get "BLADE_LAPACK_INCLUDE") else [])
+            splitPaths (Toolchain.get Knobs.blasInclude.Name)
+            @ (if wantsLapack then splitPaths (Toolchain.get Knobs.lapackInclude.Name) else [])
             |> List.distinct
             |> List.map (sprintf " -I\"%s\"")
             |> String.concat ""
         let verbatim key =
             match Toolchain.get key with Some l -> " " + l.Trim() | None -> ""
         let linkFlags =
-            verbatim "BLADE_BLAS_LINK"
-            + (if wantsLapack then verbatim "BLADE_LAPACK_LINK" else "")
+            verbatim Knobs.blasLink.Name
+            + (if wantsLapack then verbatim Knobs.lapackLink.Name else "")
         (defines + includeFlags, linkFlags)
     | TierOpenBlasDir ->
-        let dir = Toolchain.get "OPENBLAS_DIR" |> Option.defaultValue ""
+        let dir = Toolchain.get Knobs.openblasDir.Name |> Option.defaultValue ""
         let incFlag = sprintf " -I\"%s\"" (System.IO.Path.Combine(dir, "include"))
         let linkFlags =
             match Platforms.findSharedLib dir "openblas" with
@@ -298,7 +298,7 @@ let blasBuildFlags (wantsBlas: bool) (wantsLapack: bool) : string * string =
 /// CONTRACTIONS. A program can want either without the other.
 let cublasAvailable () : bool =
     not (reproScopeActive ())
-    && Toolchain.envFlag "BLADE_CUBLAS" false
+    && Toolchain.envFlag Blade.Knobs.cublas false
 
 // Backend mode
 
@@ -1493,7 +1493,8 @@ type NestScale =
 /// The scale is admitted as a LITERAL or a plain `IRVar` only. Anything richer
 /// is declined rather than rendered: a general expression could read a kernel
 /// parameter, and a per-CELL factor is not a scale at all.
-let (|ProdSumScaled|_|) (e: IRExpr) : (IRExpr list * NestScale option) option =
+[<return: Struct>]
+let (|ProdSumScaled|_|) (e: IRExpr) : (IRExpr list * NestScale option) voption =
     let scalarOk (s: IRExpr) =
         (match s with
          | IRLit (IRLitFloat _) | IRLit (IRLitFloat32 _) | IRLit (IRLitInt _) | IRVar _ -> true
@@ -1502,11 +1503,11 @@ let (|ProdSumScaled|_|) (e: IRExpr) : (IRExpr list * NestScale option) option =
             | IRTScalar ETFloat64 | IRTScalar ETFloat32 -> true
             | _ -> false)
     match e with
-    | IRProdSum args -> Some (args, None)
-    | IRBinOp (_, IRDiv, IRProdSum args, d, _) when scalarOk d -> Some (args, Some (ScaleDiv d))
-    | IRBinOp (_, IRMul, IRProdSum args, s, _) when scalarOk s -> Some (args, Some (ScaleMul s))
-    | IRBinOp (_, IRMul, s, IRProdSum args, _) when scalarOk s -> Some (args, Some (ScaleMul s))
-    | _ -> None
+    | IRProdSum args -> ValueSome (args, None)
+    | IRBinOp (_, IRDiv, IRProdSum args, d, _) when scalarOk d -> ValueSome (args, Some (ScaleDiv d))
+    | IRBinOp (_, IRMul, IRProdSum args, s, _) when scalarOk s -> ValueSome (args, Some (ScaleMul s))
+    | IRBinOp (_, IRMul, s, IRProdSum args, _) when scalarOk s -> ValueSome (args, Some (ScaleMul s))
+    | _ -> ValueNone
 
 /// `C = method_for(A, A) <@> lambda(ri, rj) where comm(ri, rj) -> prodsum(ri, rj)`
 ///   ->  `blade_gram_same` (`?syrk`).
@@ -1696,13 +1697,14 @@ type RowContraction = {
 /// A component subscript `a(c)` on a peeled fiber with a LITERAL c (the
 /// stacked-inputs spelling `a((0 : Comp))`), answered as (fiber var, c).
 let private componentPeel (e: IRExpr) : (IRId * int64) option =
+    // WALKER: whitelist -- admits an int literal through casts as a component index; default None = "not a literal component", safe because componentPeel then answers None and the row-contraction pattern declines
     let rec lit (x: IRExpr) =
         match x with
         | IRLit (IRLitInt v) -> Some v
         | IRUnaryOp (IRCast _, inner) -> lit inner
         | _ -> None
     match e with
-    | IRIndex (IRVar (id, _), [ ix ], _) -> lit ix |> Option.map (fun c -> (id, c))
+    | IndexOfNamed (id, _, [ ix ], _) -> lit ix |> Option.map (fun c -> (id, c))
     | IRCurry (IRVar (id, _), ix, 1) -> lit ix |> Option.map (fun c -> (id, c))
     | _ -> None
 

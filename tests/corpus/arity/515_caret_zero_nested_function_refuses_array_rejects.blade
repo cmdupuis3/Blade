@@ -1,0 +1,10 @@
+// TEST: a nested function declaring T^0 refuses an array as a top-level one does (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: rank mismatch
+// Design-finding note 5: the declared scalar is a fact of the signature,
+// whatever binds it -- a nested `function` declares it the same way.
+function outer(xs: Float64^1) -> Float64 = {
+    function sq(v: T^0) -> T^0 = v * v
+    reduce(sq(xs), (+))
+}
+let z = outer([1.0, 2.0])

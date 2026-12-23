@@ -1,0 +1,21 @@
+// TEST: Block Later Let Read After Failing Let (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6, survey S2 entry "G77 / G60 (block hoist)" (probe a04) and S1 X3;
+// RULING.md R1 (d): the lets of a block are statements, so a failure in an
+// earlier let precedes any in a later one. `early`'s checked cast fails
+// (x(0) + 5 is outside Row); the later let reads g, whose cell 1 divides by
+// zero. Every lane must fail at `early`. The compiled lanes used to force
+// every deferred read of the block at the statement's start, so g failed
+// first (BL8013 at g).
+// ----------------------------------------------------------------------------
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 0]
+let g = method_for(x) <@> lambda(v) -> 10 / v
+let r = {
+    let early = x((x(0) + 5 : Row))
+    let b = g(0) + g(1)
+    early + b
+}
+// ABORT: BL8006
+// ABORT: index cast out of range
+// ABORT: .blade:14

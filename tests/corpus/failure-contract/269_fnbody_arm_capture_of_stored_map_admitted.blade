@@ -1,0 +1,25 @@
+// TEST: Function Body Arm Capture Of A Stored Map Admitted
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f: the third boundary of 260 (S2's c11); lead ruling
+// L11 ("a use whose map is provably stored is not refused").
+// The top-level read `q` forces `forcing` before `f` is defined, so every
+// call of `f` reads it stored, in every lane: the capturing fold in the arm
+// forces nothing. Admitted; the arm untaken (r) and taken (r2).
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<1>>
+let mut backing: A = [4.0]
+let forcing = method_for(backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+let v: Array<Int64 like Idx<1>> = [1]
+let q = forcing(0)
+function f(x: Float64) -> Int64 = {
+    let a = if x > 0.0 then reduce(v, lambda(p, q) -> p + q + forcing(0), 0) else 1
+    a
+}
+let r = f(-2.0)
+let r2 = f(2.0)
+// EXPECT: backing = [4.0]
+// EXPECT: forcing = [2]
+// EXPECT: v = [1]
+// EXPECT: q = 2
+// EXPECT: r = 1
+// EXPECT: r2 = 3

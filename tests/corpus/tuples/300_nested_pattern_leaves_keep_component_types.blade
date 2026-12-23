@@ -1,0 +1,44 @@
+// TEST: Nested Pattern Leaves Keep Component Types
+// Design-finding note 7 (T1): a leaf bound by a nested `let` pattern has
+// exactly the type of the component it names, at any depth and in every
+// binding position. Every leaf of a nested pattern used to be typed Float64:
+// `a` printed 1.0 and `a + d` was 5.0, and a String or Bool leaf reached g++
+// as a double (BL9002).
+let (a, b), (c, d) = ((1, 2), (3, 4))
+let s = a + d
+let (e, f), (g, h) = (("x", true), (3, 4.5))
+let (_, k), (m, _) = ((1, 20), (30, 4))
+let x: Float64 = 2.0
+let (y, (z, w)) = (x, (2, (5, 6)))
+let wz = w[1] + z
+let static (sa, sb), sc = ((7, 8), 9)
+function blk() -> Int32 = {
+    let (m1, n1), (o1, r1) = ((1, 2), (3, 4))
+    m1 + r1 * 10
+}
+let bb = blk()
+let lam = lambda(t: Int32) -> { let (u, v), q = ((t, 2), 3); u + v + q }
+let lv = lam(10)
+let tup = (1, 2.5, (3, 4.5))
+// EXPECT: a = 1
+// EXPECT: b = 2
+// EXPECT: c = 3
+// EXPECT: d = 4
+// EXPECT: s = 5
+// EXPECT: e = "x"
+// EXPECT: f = true
+// EXPECT: g = 3
+// EXPECT: h = 4.5
+// EXPECT: k = 20
+// EXPECT: m = 30
+// EXPECT: x = 2.0
+// EXPECT: y = 2.0
+// EXPECT: z = 2
+// EXPECT: w = (5, 6)
+// EXPECT: wz = 8
+// EXPECT: sa = 7
+// EXPECT: sb = 8
+// EXPECT: sc = 9
+// EXPECT: bb = 41
+// EXPECT: lv = 15
+// EXPECT: tup = (1, 2.5, (3, 4.5))

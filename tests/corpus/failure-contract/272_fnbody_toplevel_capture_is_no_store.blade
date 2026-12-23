@@ -1,0 +1,32 @@
+// TEST: Function Body Top Level Capture Is No Store
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane f, review finding F2 (lead rulings L6, L11).
+// A top-level lambda capturing `forcing` precedes `f`. Only a DIRECT forcing
+// use on a module statement's spine (a read, an argument, an operand) stores
+// a map for the functions after it; when a top-level lambda's capture is
+// evaluated is the owner's open question G329, so it counts as no store, and
+// the capturing fold in `f`'s untaken arm (260's shape) is refused as there.
+// SINCE DECISION-6 WAVE 3 (rule (c), "a lambda body is a function body",
+// lane f step (i)-2): the kernel lambda in the branch is itself a callable
+// body -- its read of the map is a private read helper and it keeps no
+// capture of the map -- so nothing is forced outside the branch and the
+// program runs, the same in every lane. Was a (rejects) test; renamed and
+// re-pinned as its value test (lead ruling L8).
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<1>>
+let mut backing: A = [-1.0]
+let forcing = method_for(backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+let v: A = [1.0]
+let zz: Array<Int64 like Idx<1>> = [0]
+let w: Array<Int64 like Idx<1>> = [1]
+let k = lambda(i: Int64) -> forcing(0) + i
+function f(x: Float64) -> Int64 = {
+    let a = if x > 0.0 then reduce(w, lambda(p, q) -> p + q + forcing(0), 0) else 1
+    a
+}
+let r = f(-2.0)
+// EXPECT: backing = [-1.0]
+// EXPECT: v = [1.0]
+// EXPECT: zz = [0]
+// EXPECT: w = [1]
+// EXPECT: r = 1

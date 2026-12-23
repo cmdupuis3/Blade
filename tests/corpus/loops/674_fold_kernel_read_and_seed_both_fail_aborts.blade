@@ -1,0 +1,13 @@
+// TEST: A Fold Whose Map Kernel Reads A Failing Map And Whose Seed Fails (aborts)
+// The fold over p, whose kernel reads g(0) (g divides by zero at its cell 1),
+// has a seed that takes a modulo by zero. A kernel reads privately where a cell
+// executes the read (formalism 10.2), so g's evaluation fails at p's first cell;
+// the seed fails too. Both failures (BL8013 each) belong to the one statement,
+// so which is reported is unspecified: the test pins the code, in every lane.
+// ABORT: BL8013
+type I = Idx<3>
+let d: Array<Int64 like I> = [1, 0, 2]
+let g = method_for(d) <@> lambda(a) -> 100 / a
+let z: Int64 = 0
+let p = method_for(d) <@> lambda(a) -> a + g(0)
+let s = reduce(p, (+), 7 % z)

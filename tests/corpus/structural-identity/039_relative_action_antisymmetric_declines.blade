@@ -1,0 +1,55 @@
+// TEST: Relative Action Antisymmetric Declines Stay Dense
+// What does NOT store a strict triangle on a deduced law, each with its
+// reason on `blade plan`:
+//  * over integers, a diagonal that is not proved the zero polynomial --
+//    `abs` is outside the wrapping-sound fragment, and oddness alone gives a
+//    diagonal that is its own negation, which the minimum integer is too (N);
+//  * a kernel that is neither even nor odd (M, FM: x + y + x*y, the plan's
+//    own example of a commutative kernel with no sign mirror);
+//  * over floats, a kernel that is commutative only by moving an association
+//    (FR: as a real polynomial it is x + y, but its two orders are different
+//    float computations -- with 1e308 for the 1.0 one of them overflows), a
+//    divisor that reads a parameter (FD: the real constant 2.0, and the float
+//    1.0 at a large x) or that is a capture (FC: it can be zero); and any
+//    product or quotient BELOW a sum (FP, FN, FQ, FO, FS): a build may fuse
+//    it into the sum, and which product it rounds differs between the two
+//    orders -- also after a compiler has simplified the spelling (a negated
+//    negation, a quotient by 2.0, a multiplication by 1.0, a subtracted
+//    negated product), so no list of contractions is relied on; a
+//    capture below a sum (FK: it can be a product at its own binding, which
+//    a build fuses past the binding); `x + x` (FX: gcc rewrites it as
+//    `2 * x` and may fuse that); and cells that are not stored values (FU:
+//    over an uncomputed map a cell is an expression).
+type I = Idx<3>
+let f: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let v: Array<Int64 like I> = [1, 2, 3]
+let c: Float64 = 2.0
+let N = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a + b) * abs(a * b) |> compute
+let M = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a + b + a * b |> compute
+let FM = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> a + b + a * b |> compute
+let FR = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> ((a + 1.0) + b) - 1.0 |> compute
+let FD = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> (a + b) / (((a + 1.0) - a) + 1.0) |> compute
+let FC = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> (a + b) / c |> compute
+let FN = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> -(-(a * c)) + -(-(b * c)) |> compute
+let FQ = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> a * a * a / 2.0 + b * b * b / 2.0 |> compute
+let FP = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> a * a * a + b * b * b |> compute
+let FO = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> (a * c) * 1.0 + (b * c) * 1.0 |> compute
+let FS = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> (a - (-(a * c))) + (b - (-(b * c))) |> compute
+let FK = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> (a + b) * ((abs(a) + abs(b)) + c) |> compute
+let FX = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> (a + a) + (b + b) |> compute
+let u = method_for(f) <@> lambda(x) -> x * 3.0
+let FU = method_for(u, -u) <@> lambda(a, b) where comm(a, b) -> a + b |> compute
+// EXPECT: N = [[0, -2, -6], [2, 0, -6], [6, 6, 0]]
+// EXPECT: M = [[-1, -3, -5], [-1, -4, -7], [-1, -5, -9]]
+// EXPECT: FM = [[-1.0, -3.0, -5.0], [-1.0, -4.0, -7.0], [-1.0, -5.0, -9.0]]
+// EXPECT: FR = [[0.0, -1.0, -2.0], [1.0, 0.0, -1.0], [2.0, 1.0, 0.0]]
+// EXPECT: FD = [[0.0, -0.5, -1.0], [0.5, 0.0, -0.5], [1.0, 0.5, 0.0]]
+// EXPECT: FC = [[0.0, -0.5, -1.0], [0.5, 0.0, -0.5], [1.0, 0.5, 0.0]]
+// EXPECT: FN = [[0.0, -2.0, -4.0], [2.0, 0.0, -2.0], [4.0, 2.0, 0.0]]
+// EXPECT: FQ = [[0.0, -3.5, -13.0], [3.5, 0.0, -9.5], [13.0, 9.5, 0.0]]
+// EXPECT: FP = [[0.0, -7.0, -26.0], [7.0, 0.0, -19.0], [26.0, 19.0, 0.0]]
+// EXPECT: FO = [[0.0, -2.0, -4.0], [2.0, 0.0, -2.0], [4.0, 2.0, 0.0]]
+// EXPECT: FS = [[0.0, -3.0, -6.0], [3.0, 0.0, -3.0], [6.0, 3.0, 0.0]]
+// EXPECT: FK = [[0.0, -5.0, -12.0], [5.0, 0.0, -7.0], [12.0, 7.0, 0.0]]
+// EXPECT: FX = [[0.0, -2.0, -4.0], [2.0, 0.0, -2.0], [4.0, 2.0, 0.0]]
+// EXPECT: FU = [[0.0, -3.0, -6.0], [3.0, 0.0, -3.0], [6.0, 3.0, 0.0]]

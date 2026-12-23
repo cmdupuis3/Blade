@@ -15,7 +15,8 @@
 //   request  {"id": N, "cmd": "check", "tier": "fast"|"full", "file": "...", "source": "..."}
 //   request  {"id": N, "cmd": "ping"}
 //   request  {"id": N, "cmd": "checkCells", "file": "...", "cells": ["...", ...], "tier": "fast"|"full"}
-//   request  {"id": N, "cmd": "eval", "session": "...", "source": "...", "cwd": "..."}  (cwd optional)
+//   request  {"id": N, "cmd": "eval", "session": "...", "source": "...", "cwd": "...", "cell": "..."}
+//            (cwd and cell optional)
 //   request  {"id": N, "cmd": "resetSession", "session": "..."}
 //   request  {"id": N, "cmd": "renderPlot", "spec": {...}, "plotId": "...",
 //             "width": W, "height": H, "format": "png"}  (all but spec optional)
@@ -28,6 +29,9 @@
 //   response {"id": N, "kept": true|false, "exitCode": E, "lane": "interp"|"gpp",
 //             "elapsedMs": M, "stdout": "...", "stderr": "...",
 //             "bindings": [...], "diagnostics": [...]}                    (eval)
+//            (an eval diagnostic may carry "related": [{"message", "input",
+//             "cell"?, "line", "col", "endLine", "endCol"}] -- its parts in
+//             OTHER cells of the session)
 //   response {"id": N, "ok": true}                                        (resetSession)
 //   response {"id": N, "frame": {"v":1,"mime":"image/png","encoding":"base64",
 //             "data":"...","meta":{"id":"...","backend":"gr"}}}           (renderPlot)
@@ -77,14 +81,18 @@ function encodePing(id) {
   return JSON.stringify({ id, cmd: "ping" }) + "\n";
 }
 
-/** One "eval" request line: {"id","cmd":"eval","session","source"[,"cwd"]}\n
+/** One "eval" request line: {"id","cmd":"eval","session","source"[,"cwd"][,"cell"]}\n
  *  — evaluate `source` as the next submission in the named REPL session
  *  (append, or rebind-in-place by top-level name), same semantics as one
  *  `blade repl` submission. `cwd` (optional) is the directory relative data
- *  paths in the snippet resolve against (the notebook file's directory). */
-function encodeEval(id, session, source, cwd) {
+ *  paths in the snippet resolve against (the notebook file's directory).
+ *  `cell` (optional) is the label the client shows for this cell: a later
+ *  diagnostic about it names the cell so and echoes the label in its
+ *  `related` entries. */
+function encodeEval(id, session, source, cwd, cell) {
   const req = { id, cmd: "eval", session, source };
   if (cwd) req.cwd = cwd;
+  if (cell) req.cell = cell;
   return JSON.stringify(req) + "\n";
 }
 

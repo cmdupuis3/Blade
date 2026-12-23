@@ -1,0 +1,30 @@
+// TEST: Compute Of A Stored Array Is A Copy
+// `a |> compute` over a STORED array is that array's copy, fresh storage
+// (formalism 10.2), so `let b = a |> compute` takes the decision `let b = a`
+// takes (loops/081): the assignable binding deep-copies, and the read-only
+// alias plan removes the copy only when nothing writes either name. Every
+// lane shared a's storage instead (round K, lane k10b): a write through b
+// reached a, and a write to a after the binding reached b. Both directions,
+// `let mut` and plain `let` (assignable in its own scope), a dense and a
+// compact (SymIdx) array. Each probe is 10 * (a's cell) + (b's cell).
+type S = SymIdx<2, 3>
+let a1: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let mut b1 = a1 |> compute
+b1(0) = 9.0
+let r1 = a1(0) * 10.0 + b1(0)
+let a2: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let b2 = a2 |> compute
+b2(0) = 9.0
+let r2 = a2(0) * 10.0 + b2(0)
+let mut a3: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let b3 = a3 |> compute
+a3(0) = 9.0
+let r3 = a3(0) * 10.0 + b3(0)
+let s4: Array<Float64 like S> = [[1.0, 2.0, 3.0], [4.0, 5.0], [6.0]]
+let mut t4 = s4 |> compute
+t4(0, 1) = 9.0
+let r4 = s4(0, 1) * 10.0 + t4(0, 1)
+// EXPECT: r1 = 19.0
+// EXPECT: r2 = 19.0
+// EXPECT: r3 = 91.0
+// EXPECT: r4 = 29.0

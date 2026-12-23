@@ -1,0 +1,10 @@
+// TEST: a top-level scalar choice of a name and a stored read
+// Lead wave 2 for lane w (survey S2 probe b25): C++ BL9002 (r was not declared).
+// RULING.md R1 (a): a program that completes under the reference reading completes in every lane.
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let k: Int64 = 3
+let r = k <|> z(0)
+
+// EXPECT: k = 3
+// EXPECT: r = 3

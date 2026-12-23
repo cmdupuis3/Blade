@@ -1,0 +1,22 @@
+// TEST: stdlib stats over a complex row: a complex mean, a real variance
+// ============================================================================
+// A complex row works at its width like any floating row (the owner's D4
+// ruling): `mean` is complex; `variance` is the mean of |x - mean|^2, REAL at
+// the component width (Complex128 -> Float64, Complex64 -> Float32), written
+// `abs(reduce(c * conj(c), (+))) / abs(n)` -- `abs` of a generic value is its
+// real counterpart (Subst.RealPartVar), and `conj` of a real one is the value.
+// ============================================================================
+from stats import mean, variance, stddev
+let cs: Array<Complex128 like Idx<2>> = [complex(1.0, 2.0), complex(3.0, 4.0)]
+let m = mean(cs)
+let v = variance(cs)
+let s = stddev(cs)
+let c64: Array<Complex64 like Idx<2>> = [complex(1.0, 1.0), complex(3.0, -1.0)]
+let m64 = mean(c64)
+let v64 = variance(c64)
+let widths: (Complex128, Float64, Float64, Complex64, Float32) = (m, v, s, m64, v64)
+// EXPECT: m = (2.0,3.0)
+// EXPECT: v = 2.0
+// EXPECT: s = 1.4142135623731
+// EXPECT: m64 = (2.0,0.0)
+// EXPECT: v64 = 2.0

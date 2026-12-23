@@ -1,0 +1,16 @@
+// TEST: Structural Identity Chain Over Named View Is A Chain Over Its Root
+// A chain written over a named view composes with the view's own chain:
+// `transpose(C, [0, 1])` is the neutral chain over Q, and `-N` with
+// `let N = -Q` is Q. Both calls are the packed instance `f(Q, Q)` takes.
+type I = Idx<2>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+function f(x: T^2, y: T^2) where comm(x, y) =
+    method_for(x, y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let C = transpose(Q, [0, 1])
+let N = -Q
+let P2 = f(Q, transpose(C, [0, 1]))
+let P9 = f(-N, Q)
+let P8 = f(N, -Q)
+// EXPECT: P2 = [[5.0, 11.0], [25.0]]
+// EXPECT: P9 = [[5.0, 11.0], [25.0]]
+// EXPECT: P8 = [[5.0, 11.0], [25.0]]

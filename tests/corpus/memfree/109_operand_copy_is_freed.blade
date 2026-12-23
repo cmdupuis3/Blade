@@ -1,0 +1,11 @@
+// TEST: The Copy Made For An Operand Is Freed
+// `h` writes `a` while it reads `g()`, so the operand is a copy of `a`; the call
+// keeps nothing, so each pass frees its copy (ledger G364: 1.6 GB at 20,000
+// passes over 10,000 cells before).
+type I = Idx<64>
+type A = Array<Float64 like I>
+let mut a: A = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute
+function g() -> A = a
+function h(x: A, k: Int64) -> Float64 = { a(0) = Float64(k); x(0) + x(1) }
+let r = reduce(method_for(range<Idx<200>>) <@> lambda(k) -> h(g(), k), (+))
+// EXPECT: r = 19901.0

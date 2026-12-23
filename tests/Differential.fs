@@ -63,12 +63,12 @@ let private runDiffCase (outputDir: string) (caseName: string) (edgiSrc: string)
                 File.WriteAllText(srcPath, cppCode)
                 let srcAbs = Path.GetFullPath srcPath
                 let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
-                let exeAbs = Path.ChangeExtension(srcAbs, exeExt)
+                let exeAbs = Blade.Nullness.changeExtension srcAbs exeExt
                 let cpsi = ProcessStartInfo("g++", $"-std=c++17 {(optFlags ())} -fopenmp -o \"{exeAbs}\" \"{srcAbs}\"")
                 cpsi.RedirectStandardError <- true
                 cpsi.UseShellExecute <- false
-                cpsi.WorkingDirectory <- Path.GetDirectoryName(srcAbs)
-                use cproc = Process.Start(cpsi)
+                cpsi.WorkingDirectory <- (Blade.Nullness.directoryOf srcAbs |> Option.defaultValue "")
+                use cproc = Blade.Nullness.startProcess cpsi
                 let cerr = Blade.Runtime.readToEndOffPool cproc.StandardError
                 // WaitForExit(ms) returns false on TIMEOUT, in which case
                 // ExitCode throws / is meaningless. Honor the boolean.
@@ -85,8 +85,8 @@ let private runDiffCase (outputDir: string) (caseName: string) (edgiSrc: string)
                     rpsi.RedirectStandardOutput <- true
                     rpsi.RedirectStandardError <- true
                     rpsi.UseShellExecute <- false
-                    rpsi.WorkingDirectory <- Path.GetDirectoryName(exeAbs)
-                    use rproc = Process.Start(rpsi)
+                    rpsi.WorkingDirectory <- (Blade.Nullness.directoryOf exeAbs |> Option.defaultValue "")
+                    use rproc = Blade.Nullness.startProcess rpsi
                     let rout = Blade.Runtime.readToEndOffPool rproc.StandardOutput
                     // stderr was redirected but never drained: a program that
                     // fills the stderr pipe would deadlock instead of failing.
@@ -144,10 +144,10 @@ let private diffCaseAntisymReynolds (outputDir: string) : bool =
     // rank-2: g(x,y) = 2x + y ; rank-3: g(x,y,z) = x*x*y + z
     let trials =
         [ // (rank, n, kernelEdgi, kernelF#)
-          (2, 4, "2.0 * x + y", (fun (v: float[]) -> 2.0*v.[0] + v.[1]))
-          (2, 5, "2.0 * x + y", (fun v -> 2.0*v.[0] + v.[1]))
-          (3, 4, "x * x * y + z", (fun v -> v.[0]*v.[0]*v.[1] + v.[2]))
-          (3, 5, "x * x * y + z", (fun v -> v.[0]*v.[0]*v.[1] + v.[2])) ]
+          (2, 4, "2.0 * x + y", (fun (v: float[]) -> 2.0*v[0] + v[1]))
+          (2, 5, "2.0 * x + y", (fun v -> 2.0*v[0] + v[1]))
+          (3, 4, "x * x * y + z", (fun v -> v[0]*v[0]*v[1] + v[2]))
+          (3, 5, "x * x * y + z", (fun v -> v[0]*v[0]*v[1] + v[2])) ]
     for (r, n, kEdgi, kFs) in trials do
         // random integer-valued A (keeps float printing exact)
         let a = [| for _ in 1 .. n -> float (rng.Next(1, 7)) |]
@@ -183,7 +183,7 @@ let private diffCaseGramHermitian (outputDir: string) : bool =
         // `%g` (which prints 2.0 as "2") would make the literal ill-typed.
         let fl (x: float) = sprintf "%.1f" x
         let rowLit i =
-            [ for j in 0 .. k-1 -> $"complex({(fl re.[i,j])}, {(fl im.[i,j])})" ]
+            [ for j in 0 .. k-1 -> $"complex({(fl (re[i,j]))}, {(fl (im[i,j]))})" ]
             |> String.concat ", "
         let arrLit =
             [ for i in 0 .. m-1 -> $"    [{(rowLit i)}]" ] |> String.concat ",\n"
@@ -212,13 +212,13 @@ let private diffCaseDecompact (outputDir: string) : bool =
         // FLOAT spelling (`2.0`, not `2`): a bare `2` is an Int64 literal, which
         // would make A an Int64 array and the kernels Int64 (or Int/Float mixes).
         let aLit = a |> Array.map floatPin |> String.concat ", "
-        let g = fun (v: float[]) -> 2.0*v.[0] + v.[1]
+        let g = fun (v: float[]) -> 2.0*v[0] + v[1]
         // SYMMETRIC: dense[i][j] = src[min,max]
         let symSrc = oracleSymReynolds2 a g
         let symDense =
             [ for i in 0 .. n-1 do
                 for j in 0 .. n-1 do
-                    yield symSrc.[(min i j, max i j)] ]
+                    yield symSrc[(min i j, max i j)] ]
         let symExpect = symDense |> List.map floatPin |> String.concat ", "
         let symSrcEdgi =
             $"let A = Float64([{aLit}])\n" +
@@ -233,8 +233,8 @@ let private diffCaseDecompact (outputDir: string) : bool =
         let antiDense =
             [ for i in 0 .. n-1 do
                 for j in 0 .. n-1 do
-                    if i < j then yield antiSrc.[(i, j)]
-                    elif i > j then yield -antiSrc.[(j, i)]
+                    if i < j then yield antiSrc[(i, j)]
+                    elif i > j then yield -antiSrc[(j, i)]
                     else yield 0.0 ]
         let antiExpect = antiDense |> List.map floatPin |> String.concat ", "
         let antiSrcEdgi =
@@ -254,8 +254,8 @@ let private diffCaseDecompact (outputDir: string) : bool =
             let mutable sr = 0.0
             let mutable si = 0.0
             for t in 0 .. k-1 do
-                let ar, ai = re.[i,t], im.[i,t]
-                let br, bi = re.[j,t], im.[j,t]
+                let ar, ai = re[i,t], im[i,t]
+                let br, bi = re[j,t], im[j,t]
                 sr <- sr + (ar*br + ai*bi)
                 si <- si + (ai*br - ar*bi)
             (sr, si)
@@ -267,7 +267,7 @@ let private diffCaseDecompact (outputDir: string) : bool =
                     // lower triangle (H[j][i] = conj(H[i][j])), so no extra flip.
                     yield hAt i j ]
         let fl (x: float) = sprintf "%.1f" x
-        let rowLit i = [ for j in 0 .. k-1 -> $"complex({(fl re.[i,j])}, {(fl im.[i,j])})" ] |> String.concat ", "
+        let rowLit i = [ for j in 0 .. k-1 -> $"complex({(fl (re[i,j]))}, {(fl (im[i,j]))})" ] |> String.concat ", "
         let arrLit = [ for i in 0 .. m-1 -> $"    [{(rowLit i)}]" ] |> String.concat ",\n"
         let expectLit = dense |> List.map (fun (r,i) -> $"({floatPin r}, {floatPin i})") |> String.concat ", "
         let src =

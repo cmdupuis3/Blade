@@ -1,0 +1,16 @@
+// TEST: A Plain Seed Runs After The Operand Stage In The LLVM Lane Too (aborts)
+// ============================================================================
+// The G207 shape (a fold's operand stage and its seed) for a plain seed. The
+// operand p reads a deferred g that divides by zero; the seed is a modulo by
+// zero; BL8013 each, in one statement. Which is reported is unspecified
+// (decision 6, 2026-12-08, R2): the test pins the code, in every lane. (The
+// LLVM lane once judged p "proved total" from its own kernel alone; an
+// operand is proved total only when every deferred operand it reads is: K10,
+// F13's order probe.)
+// ============================================================================
+let d: Array<Int64 like Idx<3>> = [1, 0, 2]
+let z: Array<Int64 like Idx<1>> = [0]
+let g = method_for(d) <@> lambda(a) -> 100 / a
+let p = method_for(g) <@> lambda(a) -> a + 1
+let r = reduce(method_for(p) <@> lambda(a) -> a * 2, (+), 7 % z(0))
+// ABORT: BL8013

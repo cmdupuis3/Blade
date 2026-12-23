@@ -1,0 +1,23 @@
+// TEST: Private Mirror Under A Declared Dense Layout
+// A dense ascription fixes the layout and the elaboration: every pair is
+// evaluated, in the typed tree and in the interpreter. Where the value is a
+// COMPUTED pair space whose law is proved exact -- one array twice under an
+// exactly commutative row kernel (G), a stable array beside its negation
+// under an exactly even one (H, K) -- and its traversal is legal and worth
+// having (rows of 128 cells here), the compiled lanes evaluate the inclusive
+// triangle and reconstruct the declared layout (rule `private-mirror v1`;
+// `BLADE_PRIVATE_MIRROR=0` evaluates every pair). U is the dense reference:
+// Q2 holds Q's cells but is another array, so its pair space is evaluated in
+// full, and U must equal G cell for cell.
+type I = Idx<3>
+type J = Idx<128>
+let Q: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let Q2: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) + 1.0 + Float64(j % 2) |> compute
+let G: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let U: Array<Float64 like I, I> = method_for(Q, Q2) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let H: Array<Float64 like I, I> = method_for(Q, -Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let K: Array<Float64 like I, I> = method_for(Q, -Q) <@> lambda(a, b) where comm(a, b) -> 2.0 * prodsum(a, b) + 1.0 |> compute
+// EXPECT: G = [[320.0, 512.0, 704.0], [512.0, 832.0, 1152.0], [704.0, 1152.0, 1600.0]]
+// EXPECT: U = [[320.0, 512.0, 704.0], [512.0, 832.0, 1152.0], [704.0, 1152.0, 1600.0]]
+// EXPECT: H = [[-320.0, -512.0, -704.0], [-512.0, -832.0, -1152.0], [-704.0, -1152.0, -1600.0]]
+// EXPECT: K = [[-639.0, -1023.0, -1407.0], [-1023.0, -1663.0, -2303.0], [-1407.0, -2303.0, -3199.0]]

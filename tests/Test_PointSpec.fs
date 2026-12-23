@@ -301,7 +301,7 @@ let runPointSpecTests () : BlockResult =
     // are CONSECUTIVE 2-blocks (copy-major), each carrying a full R90.
     let rMat = pgElementMatrix d4 d4AE (elAt d4 d4Els "r")
     let applyM (m: int[][]) (v: int[]) =
-        Array.init m.Length (fun i -> Array.fold2 (fun a c x -> a + c * x) 0 m.[i] v)
+        Array.init m.Length (fun i -> Array.fold2 (fun a c x -> a + c * x) 0 (m[i]) v)
     check "pgElementMatrix: copy-major layout — rho(r) on [A1 x1, E x2] is the corpus-045 action"
           (applyM rMat [| 1; 2; 3; 4; 5 |] = [| 1; -3; 2; -5; 4 |])
           (sprintf "%A" (applyM rMat [| 1; 2; 3; 4; 5 |]))

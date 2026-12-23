@@ -99,7 +99,7 @@ let private upwardStdlibCandidates (start: string) : string list =
         else
             let acc = Path.Combine(d, "stdlib") :: acc
             let parent = try Path.GetDirectoryName d with _ -> null
-            if isNull parent || parent = d then List.rev acc else go parent (n - 1) acc
+            match parent with null -> List.rev acc | parent when parent = d -> List.rev acc | parent -> go parent (n - 1) acc
     go start probeDepth []
 
 /// The same probe, narrowed to candidates whose PARENT is a Blade CHECKOUT --
@@ -142,7 +142,7 @@ let mutable private rootsMemo : (string * string * string list) option = None
 /// The stdlib roots that actually exist, in search order.
 let stdlibRoots () : string list =
     let envVal =
-        match Environment.GetEnvironmentVariable "BLADE_STDLIB" with
+        match Knobs.raw Knobs.stdlib with
         | null -> "" | v -> v
     let cwd = try Directory.GetCurrentDirectory() with _ -> ""
     match rootsMemo with
@@ -272,7 +272,7 @@ let resolveEntryWith (preScanned: Map<string, string * ModuleDecl>)
     let entryFull = try Path.GetFullPath entryPath with _ -> entryPath
     let dirOf (p: string) =
         let d = try Path.GetDirectoryName p with _ -> null
-        if String.IsNullOrEmpty d then "." else d
+        match d with Blade.Nullness.NullOrEmpty -> "." | Blade.Nullness.NonEmpty d -> d
     let entryDir = dirOf entryFull
 
     let errors = ResizeArray<Diagnostic>()
@@ -300,12 +300,12 @@ let resolveEntryWith (preScanned: Map<string, string * ModuleDecl>)
             // again makes the loop visible in the message.
             let names =
                 match stack |> Seq.tryFindIndex (fun (p, _) -> p = path) with
-                | Some i -> [ for k in i .. stack.Count - 1 -> snd stack.[k] ] @ [ label ]
+                | Some i -> [ for k in i .. stack.Count - 1 -> snd stack[k] ] @ [ label ]
                 | None -> [ label; label ]
             errors.Add(cycleDiag names via)
         | true, _ -> ()   // black: already visited, already in `ordered`
         | _ ->
-            state.[path] <- 1
+            state[path] <- 1
             stack.Add((path, label))
             let source =
                 try readSource path
@@ -319,11 +319,11 @@ let resolveEntryWith (preScanned: Map<string, string * ModuleDecl>)
                 | None ->
                     let (declared, imports, parsed) = scanFile path source
                     (path, declared, imports, parsed)
-            declaredIn.[path] <- declared
+            declaredIn[path] <- declared
             if declared <> "" then
                 match declaredBy.TryGetValue declared with
                 | true, other when other <> path -> errors.Add(duplicateDiag declared other path via)
-                | _ -> declaredBy.[declared] <- path
+                | _ -> declaredBy[declared] <- path
             let importerDir = dirOf path
             for (qname, span) in imports do
                 if not (isBuiltinModule qname) then
@@ -340,11 +340,11 @@ let resolveEntryWith (preScanned: Map<string, string * ModuleDecl>)
                             errors.Add(mismatchDiag dotted declaredThere full span)
                         | _ -> ()
             stack.RemoveAt(stack.Count - 1)
-            state.[path] <- 2
+            state[path] <- 2
             ordered.Add { Path = path; Stamp = stamp; Source = source
                           Declared = declared; Parsed = parsed }
 
-    visit entryFull (Path.GetFileName entryFull) noSpan
+    visit entryFull (Blade.Nullness.fileName entryFull) noSpan
     { Files = List.ofSeq ordered; Errors = errors |> List.ofSeq |> List.distinct }
 
 /// The ordinary entry point: parse everything, including the entry file.
@@ -358,7 +358,7 @@ let resolveEntry (entryPath: string) (entrySource: string) : Resolution =
 /// single-file path, where the caller's parse is the only one there is.
 let resolveParsedEntry (entryPath: string) (entrySource: string) (entry: ModuleDecl) : Resolution =
     let key = try Path.GetFullPath entryPath with _ -> entryPath
-    resolveEntryWith (Map.ofList [ key, (entryPath, entry) ]) entryPath entrySource
+    resolveEntryWith (Map.ofList [ (key, (entryPath, entry)) ]) entryPath entrySource
 
 /// The (stamp, source) pairs the lowering entry points consume: keyed on the
 /// path each file's SPANS carry, which is what a SourceMap lookup matches on.

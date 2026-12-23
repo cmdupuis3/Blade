@@ -1,0 +1,17 @@
+// TEST: A Seed Holding A Map Runs After The Fold's Operand Stage (aborts)
+// ============================================================================
+// K10 finding F13 (ledger G350): `reduce(A, k, s)` whose OPERAND STAGE
+// (forcing the deferred operand p, whose input g divides by zero at cell 1)
+// fails and whose seed holds a map that fails too (a modulo by zero), BL8013
+// each, in one statement. Which is reported is unspecified (decision 6,
+// 2026-12-08, R2): the test pins the code, in every lane. (61ca0fed bound
+// such a seed BEFORE the fold; the C++ lane now binds it at the seed stage.)
+// ============================================================================
+let d: Array<Int64 like Idx<3>> = [1, 0, 2]
+let g = method_for(d) <@> lambda(a) -> 100 / a
+let p = method_for(g) <@> lambda(a) -> a + 1
+let r = reduce(method_for(p) <@> lambda(a) -> a * 2, (+), {
+    let m = method_for(d) <@> lambda(a) -> 7 % (a - 1)
+    reduce(m, (+))
+})
+// ABORT: BL8013

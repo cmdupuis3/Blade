@@ -1,13 +1,14 @@
-// TEST: Fold Private Operand Kept Without Capture
-// Gap G214 (round 4 wave 8), the no-capture twin of loops/705: nothing but
-// the leaf names the deferred operand d, so the fold evaluates it PRIVATELY
-// (blade plan: deferred-capture-force declined) and d stays deferred: the
-// read w after the write to x evaluates it again, over the new x.
+// TEST: Fold Private Operand Kept Without Capture (rejects)
+// ----------------------------------------------------------------------------
+// Refused at the write (BL4005, formalism 10.2, the borrow): d is an uncomputed map over x, and w =
+// d(0) reads it after the write to x. Nothing but the leaf names d (the no-kernel-read twin of
+// loops/705): the fold evaluates its operand chain privately, which neither stores d nor ends its
+// borrow.
+// ----------------------------------------------------------------------------
 let mut x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
 let d = method_for(x) <@> lambda(v) -> v * 2.0
 let p = method_for(d) <@> lambda(v) -> v + 1.0
 let s = reduce(p, (+), 0.0)
 x(0) = 10.0
 let w = d(0)
-// EXPECT: s = 15.0
-// EXPECT: w = 20.0
+// ERROR: BL4005 @ 11:1

@@ -32,7 +32,7 @@ module TrainingOracle =
     let private sqrt6 = sqrt 6.0
     let private mkRow (entries: (int * int * float) list) : float[] =
         let r = Array.zeroCreate 9
-        for (i, j, c) in entries do r.[3 * i + j] <- c
+        for (i, j, c) in entries do r[3 * i + j] <- c
         r
     let private bridge9 : float[][] =
         [| mkRow [ (0, 0, 1.0 / sqrt3); (1, 1, 1.0 / sqrt3); (2, 2, 1.0 / sqrt3) ]
@@ -56,7 +56,7 @@ module TrainingOracle =
         [| for i in 0 .. n - 1 ->
              let mutable acc = 0.0
              for j in 0 .. n - 1 do
-                 acc <- acc + m.[i * n + j] * x.[j]
+                 acc <- acc + m[i * n + j] * x[j]
              acc |]
 
     // ---- tile data from the Oracle.fs field ----
@@ -96,18 +96,18 @@ module TrainingOracle =
                      let g = fdGrad i j k
                      for c in 0 .. 2 do
                          for d in 0 .. 2 do
-                             gbar.[c].[d] <- gbar.[c].[d] + g.[c].[d]
+                             gbar[c][d] <- gbar[c][d] + g[c][d]
                  for c in 0 .. 2 do
                      for d in 0 .. 2 do
-                         gbar.[c].[d] <- gbar.[c].[d] / 8.0
-                 let gFlat = [| for c in 0 .. 2 do for d in 0 .. 2 do yield gbar.[c].[d] |]
+                         gbar[c][d] <- gbar[c][d] / 8.0
+                 let gFlat = [| for c in 0 .. 2 do for d in 0 .. 2 do yield gbar[c][d] |]
                  let gIn = MathUtils.matVec bridge9 gFlat
                  // exact stress: central second comoment over the tile
                  let rows =
                      Array.init 3 (fun c -> pts |> Array.map (fun (i, j, k) -> fieldAt c i j k))
                  // computed exactly (Exact.fs), independent of the emitted formula
                  let pairs = [| (0, 0); (0, 1); (0, 2); (1, 1); (1, 2); (2, 2) |]
-                 let cen = pairs |> Array.map (fun (a, b) -> Exact.centralComoment rows.[a] rows.[b])
+                 let cen = pairs |> Array.map (fun (a, b) -> Exact.centralComoment (rows[a]) (rows[b]))
                  let tOut = MathUtils.matVec symToIrr cen
                  yield (gIn, tOut) |]
 
@@ -128,7 +128,7 @@ module TrainingOracle =
         let p = fwd w1 w2 g
         let mutable acc = 0.0
         for k in 0 .. 5 do
-            let d = p.[k] - t.[k]
+            let d = p[k] - t[k]
             acc <- acc + d * d
         acc
 
@@ -151,8 +151,8 @@ module TrainingOracle =
         let w2dim = Irreps.homDim hspec tspec
         printfn "// tp_full_weight_dim = %d  hom_dim = %d" w1dim w2dim
         for s in 0 .. data.Length - 1 do
-            arr $"train_g{s}" (fst data.[s])
-            arr $"train_t{s}" (snd data.[s])
+            arr $"train_g{s}" (fst (data[s]))
+            arr $"train_t{s}" (snd (data[s]))
         let w10 = Array.init w1dim (fun i -> 0.03 * float (i + 1) * (if i % 2 = 0 then 1.0 else -1.0))
         let w20 = Array.init w2dim (fun i -> 0.1 * float (i + 1) * (if i % 2 = 0 then 1.0 else -1.0))
         arr "w1_init" w10
@@ -167,23 +167,23 @@ module TrainingOracle =
                  let dW2 = Array.zeroCreate w2dim
                  let mutable lossAcc = 0.0
                  for s in 0 .. data.Length - 1 do
-                     let g, t = data.[s]
+                     let g, t = data[s]
                      let hRaw = TensorProduct.tensorProduct cfg w1 g g
                      let a = Activations.gated hspec hRaw
                      let p = Linear.homLinear hspec tspec w2 a
                      let mutable sAcc = 0.0
                      for k in 0 .. 5 do
-                         let d = p.[k] - t.[k]
+                         let d = p[k] - t[k]
                          sAcc <- sAcc + d * d
                      lossAcc <- lossAcc + sAcc
-                     let dD = Array.init 6 (fun k -> 2.0 * (p.[k] - t.[k]))
+                     let dD = Array.init 6 (fun k -> 2.0 * (p[k] - t[k]))
                      let dw2, dA = Autodiff.vjpHomLinear hspec tspec w2 a dD
                      let dH = Autodiff.vjpGated hspec hRaw dA
                      let dw1, _, _ = Autodiff.vjpTensorProduct cfg w1 g g dH
                      for i in 0 .. w1dim - 1 do
-                         dW1.[i] <- dW1.[i] + dw1.[i]
+                         dW1[i] <- dW1[i] + dw1[i]
                      for i in 0 .. w2dim - 1 do
-                         dW2.[i] <- dW2.[i] + dw2.[i]
+                         dW2[i] <- dW2[i] + dw2[i]
                  w1 <- Array.map2 (fun w gr -> w - lr * gr) w1 dW1
                  w2 <- Array.map2 (fun w gr -> w - lr * gr) w2 dW2
                  lossAcc |]
@@ -200,7 +200,7 @@ module TrainingOracle =
         let r = MathUtils.matMul (Rotations.rotZ 0.7) (Rotations.rotY 1.1)
         let dg = Rotations.repMatrix gspec r
         let dt = Rotations.repMatrix tspec r
-        let g0, t0 = data.[0]
+        let g0, t0 = data[0]
         let g0rot = matvecFlat 9 dg g0
         let t0rot = matvecFlat 6 dt t0
         arr "cert7_g0_rot" g0rot

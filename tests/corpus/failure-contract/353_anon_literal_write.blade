@@ -1,0 +1,8 @@
+// TEST: a literal write past an anonymous slot of a let mut (aborts)
+// Lead wave 2b for lane w: b(5) = 1 wrote past the pool in both compiled lanes, silently.
+// RULING.md R1 (b) / R3: a statement that fails under the reference reading fails in every lane. A literal subscript into an
+// anonymous slot is proved only inside its static extent; any other literal is guarded at run time (BL8006).
+let mut b = Int64(0..3) |> compute
+b(5) = 1
+
+// ABORT: BL8006

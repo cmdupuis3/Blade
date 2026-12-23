@@ -21,6 +21,7 @@ open Blade.TypeCheckIde
 open Blade.TypeLower
 open Blade.TypeCheckSupport
 open Blade.TypeCheckInfer
+open Blade.TypeCheckInferUnits
 
 // After type checking, some IRTInfer nodes may remain in the typed AST.
 // These are either (a) solved but unresolved (the substitution knows the answer
@@ -41,7 +42,7 @@ let internal isMixedEnumIdxValues (valuesExpr: Expr) : bool =
     | ExprKind.ExprArrayLit elems ->
         let isInt (e: Expr) =
             match e.Kind with
-            | ExprKind.ExprLit (LitInt _) | ExprKind.ExprUnaryOp (OpNeg, { Kind = ExprKind.ExprLit (LitInt _) }) -> true
+            | ExprKind.ExprLit (LitInt _) | AstNegIntLit _ -> true
             | _ -> false
         let isString (e: Expr) = match e.Kind with ExprKind.ExprLit (LitString _) -> true | _ -> false
         let hasInt = elems |> List.exists isInt
@@ -224,7 +225,7 @@ let internal importedStaticSeed (env: TypeEnv) (decls: Located<Decl> list) : Map
     // checked variable types retain the numeric widths; restore those widths
     // solely for reifying the expressions fed to the next module's evaluator.
     let rec atType ty value =
-        match IR.stripUnits (env.Subst.Resolve ty), value with
+        match IR.stripUnits (env.Shared.Subst.Resolve ty), value with
         | IRTScalar ETInt32, StaticEval.SVInt n -> StaticEval.SVInt32 (int32 n)
         | IRTScalar ETFloat32, StaticEval.SVFloat f -> StaticEval.SVFloat32 (float32 f)
         | IRTTuple ts, StaticEval.SVTuple vs when ts.Length = vs.Length ->
@@ -572,7 +573,7 @@ let internal carriesGroupedShape (subst: Subst) (rowsToo: bool) (ty: IRType) : b
     let rec go (fuel: int) (t: IRType) =
         fuel > 0 &&
         match subst.Resolve t with
-        | IRTIdxTagged (inner, _) | IRTUnitAnnotated (inner, _) | IRTComputation inner -> go (fuel - 1) inner
+        | Tagged inner | IRTComputation inner -> go (fuel - 1) inner
         | ArrayElem at ->
             let has k = at.IndexTypes |> List.exists (fun ix -> ix.IxKind = k)
             (has IxKGroupMember && (rowsToo || has IxKGroupOuter)) || go (fuel - 1) at.ElemType
@@ -646,7 +647,7 @@ let internal collectGroupedReturnEscapes (subst: Subst) (decl: TypedDecl) : Comp
     | TDeclFunction f -> ofFunc f
     | TDeclImpl impl -> impl.Methods |> List.iter ofFunc
     | TDeclType _ | TDeclInterface _ | TDeclUnit _ | TDeclImport _ -> ()
-    errs |> Seq.distinctBy (fun e -> e.Span) |> List.ofSeq
+    errs |> Seq.distinctBy (_.Span) |> List.ofSeq
 
 /// POST-ZONK SWEEP FOR ESCAPING SHARED-STATE CLOSURES (BL4005).
 ///
@@ -845,11 +846,11 @@ let internal declMutCaptureRoots (decl: TypedDecl) : (string option * TypedExpr)
 /// the two index rules the judgment would have applied -- a different tag,
 /// or a non-integer value, meeting an index parameter.
 let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : CompileError list =
-    let subst = env.Subst
+    let subst = env.Shared.Subst
     let mkErr (span: Span) (e: TypeError) : CompileError =
         { Error = e; Span = span; Context = []; Code = None }
     let judgeSubscripts (arr: TypedExpr) (arrTy: IRArrayType) (args: TypedExpr list) =
-        let synthetic = isSynthesizedBuffer arr
+        let synthetic = isSynthesizedBuffer env arr
         subscriptSlotPairs arrTy args
         |> List.tryPick (fun (a, ix) ->
             match subscriptClassOrRangeError env synthetic ix a with
@@ -870,7 +871,7 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
         // named type is refused (a position is an integer), and so is a
         // non-integer.
         | TExprBlock ([ TStmtLet tb; TStmtExpr { Kind = TExprConstraintCheck (_, "BL8006", _) } ], Some _)
-            when tb.Name.StartsWith indexCastBindingPrefix ->
+            when tb.Name.StartsWith indexCastBindingPrefix && env.Shared.Builder.IsCompilerName tb.Name ->
             (match IR.stripUnits (subst.Resolve expr.Type), IR.stripUnits (subst.Resolve tb.Value.Type) with
              | IRTIdxTagged (_, IRefNamed tag), IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), IRefNamed src)
                  when src <> tag && not (src.StartsWith "__") && not (isIndexPositionExpr tb.Value) ->
@@ -911,7 +912,7 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
                      // parameters, the way IR monomorphization will read it.
                      match calleeDeclId env f with
                      | Some fid ->
-                         (match env.FuncGenericObligations.TryGetValue fid with
+                         (match env.Shared.FuncGenericObligations.TryGetValue fid with
                           | true, obs ->
                               let rec learn (p: IRType) (a: IRType) (acc: Map<int, IRType>) =
                                   match IR.stripUnits (subst.Resolve p), IR.stripUnits (subst.Resolve a) with
@@ -939,15 +940,15 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
 /// open MONOMORPHIC variable while the argument is a concrete non-numeric value
 /// (see collectNumericMixErrors' backstop arm).
 let internal defaultedParamArgument (env: TypeEnv) (f: TypedExpr) (args: TypedExpr list) : (TypedExpr * string) option =
-    match IR.stripUnits (env.Subst.Resolve f.Type) with
+    match IR.stripUnits (env.Shared.Subst.Resolve f.Type) with
     | ArrayElem _ -> None
     | FuncElem (ps, _) ->
         let openParam (p: IRType) =
-            match IR.stripUnits (env.Subst.Resolve p) with
-            | IRTInfer v -> not (env.Subst.IsPolymorphicId v) && (env.Subst.GetLiteralDefault v).IsNone
+            match IR.stripUnits (env.Shared.Subst.Resolve p) with
+            | IRTInfer v -> not (env.Shared.Subst.IsPolymorphicId v) && (env.Shared.Subst.GetLiteralDefault v).IsNone
             | _ -> false
         let what (a: TypedExpr) =
-            match IR.stripUnits (env.Subst.Resolve a.Type) with
+            match IR.stripUnits (env.Shared.Subst.Resolve a.Type) with
             | IRTScalar ETBool -> Some "a Bool"
             | IRTScalar ETString -> Some "a String"
             | IRTIdxTagged _ -> Some "an index value"
@@ -1039,6 +1040,45 @@ let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : Comp
     | [] -> here
     | inner -> List.truncate 1 inner
 
+/// G290 (floor round): a field read `r.n` or a literal tuple projection `r[k]`
+/// whose OBJECT is still a value of a GENERIC variable when its declaration is
+/// checked -- `function getn(r) = r.n`, a `let getn = lambda(r) -> r.n` that IS
+/// that declaration (formalism 4.3; in a block as at top level, G542, the owner's
+/// ruling of 2026-12-20), a kernel over a generic array's
+/// cells -- was typed as a variable nothing links to the parameter, so every
+/// instance computed the field at the zonk default and CONVERTED it
+/// (`getn(rs(0))` over an Int64 field 9007199254740993 printed
+/// 9.00719925474099e+15). Refused at the read, BL3024, naming the remedy: the
+/// type system has no field obligation on a type variable (no row typing), so
+/// the declaration must say which type it reads. Judged on the UNZONKED tree,
+/// where a generic variable is still open; a read whose object a kernel slot or
+/// a call already decided (F2's settleOpenProjections) never reaches here.
+let rec internal collectGenericProjectionErrors (env: TypeEnv) (expr: TypedExpr) : CompileError list =
+    // A component of a width-only `Tuple<N>` parameter is known in every
+    // instance that reads it (SharedTables.TupleWidthSlotVars): each call
+    // handing the parameter a tuple is the call of the instance at its type.
+    let genericObj (t: TypedExpr) =
+        match IR.stripUnits (env.Shared.Subst.Resolve t.Type) with
+        | IRTInfer v -> env.Shared.Subst.IsPolymorphicId v && not (env.Shared.TupleWidthSlotVars.Contains v)
+        | _ -> false
+    let here =
+        let at = expr.Span
+        match expr.Kind with
+        | TExprField (obj, field, _) when genericObj obj ->
+            [ { Error = GenericVarErr ($"this declaration reads the field `{field}` of a value whose type is one of its GENERIC parameters' -- "
+                                       + "no instance would know the field's type, so each one would compute it at a default numeric type and convert the field "
+                                       + "(Blade converts nothing implicitly, formalism 2.4). Annotate the parameter with the struct it reads (`r: Rec`)")
+                Span = at; Context = []; Code = None } ]
+        | TExprTupleIndex (t, { Kind = TExprLit (LitInt k) }) when genericObj t ->
+            [ { Error = GenericVarErr ($"this declaration reads component {k} (`[{k}]`) of a value whose type is one of its GENERIC parameters' -- "
+                                       + "no instance would know the component's type, so each one would compute it at a default numeric type and convert it "
+                                       + "(Blade converts nothing implicitly, formalism 2.4). Annotate the parameter with the tuple type it reads")
+                Span = at; Context = []; Code = None } ]
+        | _ -> []
+    match typedExprChildren expr |> List.collect (collectGenericProjectionErrors env) with
+    | [] -> here
+    | inner -> List.truncate 1 inner
+
 /// A `zero` the checker has typed at a SUM TYPE (or a struct, tuple or array
 /// with a sum-type part) has no value (formalism 10.4: no rule picks a
 /// canonical zero variant). Both back ends refuse it in EXPRESSION position
@@ -1050,7 +1090,7 @@ let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : Comp
 let rec internal collectValuelessZeros (env: TypeEnv) (expr: TypedExpr) : CompileError list =
     let rec sumPart (fuel: int) (t: IRType) : bool =
         fuel > 0
-        && (match IR.stripUnits (env.Subst.Resolve t) with
+        && (match IR.stripUnits (env.Shared.Subst.Resolve t) with
             | IRTNamed n ->
                 (match lookupTypeDef n env with
                  | Some (TDIVariant _) -> true
@@ -1062,7 +1102,7 @@ let rec internal collectValuelessZeros (env: TypeEnv) (expr: TypedExpr) : Compil
     let here =
         match expr.Kind with
         | TExprZero ->
-            let t = env.Subst.Resolve expr.Type
+            let t = env.Shared.Subst.Resolve expr.Type
             if sumPart 32 t then
                 match IR.zeroHasNoValueMessage (IR.stripUnits t) with
                 | Some msg -> [ { Error = BuiltinArgErr msg; Span = expr.Span; Context = []; Code = None } ]
@@ -1081,10 +1121,10 @@ let rec internal collectUnknownEnumKeys (env: TypeEnv) (expr: TypedExpr) : Compi
         let lit =
             match expr.Kind with
             | TExprLit (LitInt v) -> Some v
-            | TExprUnaryOp (OpNeg, { Kind = TExprLit (LitInt v) }) -> Some (-v)
+            | TNegIntLit v -> Some (-v)
             | _ -> None
-        match lit, IR.stripUnits (env.Subst.Resolve expr.Type) with
-        | Some v, IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), IRefNamed tag) ->
+        match lit, IR.stripUnits (env.Shared.Subst.Resolve expr.Type) with
+        | Some v, IntTaggedIndex tag ->
             (match intEnumKeysOfTag env tag with
              | Some keys when not (List.contains v keys) ->
                  [ { Error = EnumIdxUnknownKey (tag, v, keys |> List.map string); Span = expr.Span; Context = []; Code = None } ]
@@ -1096,8 +1136,8 @@ let rec internal collectUnknownEnumKeys (env: TypeEnv) (expr: TypedExpr) : Compi
         match expr.Kind with
         | TExprMatch (scr, cases) ->
             let keysOf (t: IRType) =
-                match IR.stripUnits (env.Subst.Resolve t) with
-                | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), IRefNamed tag) ->
+                match IR.stripUnits (env.Shared.Subst.Resolve t) with
+                | IntTaggedIndex tag ->
                     intEnumKeysOfTag env tag |> Option.map (fun ks -> (tag, ks))
                 | _ -> None
             let rec walk (expected: IRType) (p: TypedPattern) : CompileError list =
@@ -1117,7 +1157,7 @@ let rec internal collectUnknownEnumKeys (env: TypeEnv) (expr: TypedExpr) : Compi
             cases |> List.collect (fun c -> walk scr.Type c.Pattern)
         | _ -> []
     match expr.Kind with
-    | TExprUnaryOp (OpNeg, { Kind = TExprLit (LitInt _) }) -> here
+    | TNegIntLit _ -> here
     | _ -> here @ patterns @ (typedExprChildren expr |> List.collect (collectUnknownEnumKeys env))
 
 /// Every expression a zonked declaration carries, for the sweep above.

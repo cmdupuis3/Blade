@@ -1,0 +1,16 @@
+// TEST: Kernel Calls A Top Level Lambda
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, step (i)-2 (rule (c), lead rulings L12, L14, L15):
+// S5 A.2 row 17 (probe 047): a top-level kernel CALLS a lambda that reads g2;
+// the call is private (the kernel holds h, not g2): g2 does not print.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+type J = Idx<3>
+let mut m: Array<Float64 like J, I> = [[1.0, 0.0, 2.0, 0.0, 1.0], [0.0, 3.0, 0.0, 1.0, 0.0], [2.0, 1.0, 1.0, 0.0, 2.0]]
+let r1 = m(0)
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+let h = lambda(q: Float64) -> q + g2(1)
+let ys = method_for(r1) <@> lambda(x) -> h(x) |> compute
+// EXPECT: m = [[1.0, 0.0, 2.0, 0.0, 1.0], [0.0, 3.0, 0.0, 1.0, 0.0], [2.0, 1.0, 1.0, 0.0, 2.0]]
+// EXPECT: r1 = [1.0, 0.0, 2.0, 0.0, 1.0]
+// EXPECT: ys = [2.0, 1.0, 3.0, 1.0, 2.0]

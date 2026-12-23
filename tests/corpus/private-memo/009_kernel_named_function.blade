@@ -1,0 +1,9 @@
+// TEST: private-memo 009 applied: a named function in a module-level kernel slot reads the map
+// Decision-6 round, L13 / L18 (a kernel reads privately): `kf` evaluates `g2` privately once per cell of
+// `ys` today; `private-memo v1` admits it.
+type I = Idx<5>
+let r1: Array<Float64 like I> = [1.0, 0.0, 2.0, 0.0, 1.0]
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+function kf(q: Float64) -> Float64 = q + g2(1)
+let ys = method_for(r1) <@> kf |> compute
+// EXPECT: ys = [2.0, 1.0, 3.0, 1.0, 2.0]

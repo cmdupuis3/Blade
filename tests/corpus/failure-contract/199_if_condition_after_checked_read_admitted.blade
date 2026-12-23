@@ -1,0 +1,17 @@
+// TEST: If Condition After Checked Read Admitted
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 (the admission U(S)); RULING
+// R1 (a) and R2.
+// The completing twin of loops/566 (S2's b06): g is read in the condition's
+// left operand AFTER a checked index cast that may fail, and again in the
+// arm. Before decision 6 the arm's read was refused (g's force was not the
+// statement's first possibly-failing event); U(S) admits it, and on this
+// completing run g prints in every lane.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 10 / (v + 1)
+let r = if ((z((z(0) : Row)) + g(0) > 0) && true) then g(0) else 0
+// EXPECT: z = [0]
+// EXPECT: g = [10]
+// EXPECT: r = 10

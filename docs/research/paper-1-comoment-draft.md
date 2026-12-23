@@ -301,6 +301,7 @@ function cov(a: T^1, b: T^1) -> T^0 = mean((a - mean(a)) * (b - mean(b)))
 let pairs = method_for(R, R)                       // the pair space, as a value
 let D = pairs <@> cov |> compute                   // 4 x 4 = 16 kernel calls
 // EXPECT: means = [0.5, 0.366666666666667, 1.0, 0.75]
+// WARN: BL4010
 ```
 
 `method_for(R, R)` is a *loop object*: a loop nest over the frames of its
@@ -623,7 +624,7 @@ let H: Array<Float64 like AssetIdx, HourIdx> = [
     [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3.0, 1.0, 4.0, 1.0, 5.0, 9.0]]
 function cov(a: T^1, b: T^1) where comm(a, b) -> T^0 = mean((a - mean(a)) * (b - mean(b)))
 let X = method_for(R, H) <@> cov |> compute
-// ERROR: BL3027
+// ERROR: BL3001
 ```
 
 *A commutativity claim that is false.* The kernel below is not symmetric in

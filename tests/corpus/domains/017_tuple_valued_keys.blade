@@ -1,0 +1,20 @@
+// TEST: A key may be any tuple value, for reads and stores
+// G524: only a literal tuple was accepted; a key held in a name, a key with a
+// checked cast inside and a key made by a block were a C++ error (BL9002).
+static struct Cells {
+    p: Int64<min=0, max=3>, k: Int64<min=0, max=7>
+} where k >= p
+let mut r = method_for(range<Cells>) <@> lambda(p, k) -> p * 100 + k |> compute
+let named = { let q = (Int64(1), Int64(4)); r(q) }
+let block = r({ let p: Int64 = 2; (p, p + 3) })
+let q = (Int64(1), Int64(4))
+r(q) = 901
+let stored = r(q)
+let literal = r((0, 7))
+let row = r((2, _))
+let row_sum = reduce(row, (+))
+// EXPECT: named = 104
+// EXPECT: block = 205
+// EXPECT: stored = 901
+// EXPECT: literal = 7
+// EXPECT: row_sum = 1227

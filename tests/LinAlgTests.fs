@@ -57,7 +57,7 @@ open Blade.Tests.TestHarness
 /// prior value on exit. Same use-guard idiom as `DiffOracle.pinFpContractOff`,
 /// and it works for the same reason: every gate here is read per-call, so a
 /// mid-process set takes effect immediately.
-let private pinEnv (name: string) (value: string) =
+let private pinEnv (name: string) (value: string | null) =
     let prior = System.Environment.GetEnvironmentVariable(name)
     System.Environment.SetEnvironmentVariable(name, value)
     { new System.IDisposable with
@@ -984,13 +984,13 @@ let runLinAlgEmissionTests () : BlockResult =
             passed <- passed + 1
             resultLine Pass unitAbName "byte-identical to the unit-free twin, both routed"
 
-    // ---- matmul: a non-f64 operand is REJECTED, not silently routed ----
+    // ---- matmul: a complex / int operand, or two widths, is REJECTED, not silently routed ----
     //
     // matmul is the one route whose gate sits at TYPECHECK rather than at
-    // classification: `TypeCheck.inferMatmul` (:4581-4583) requires Float64
-    // elements, so a f32/complex/int operand never reaches codegen at all and
-    // `LinAlgPatterns.classifyMatmul`'s own `isRealDouble` conjunct is a
-    // backstop that cannot fire from the surface. Both layers are load-bearing
+    // classification: `TypeCheck.inferMatmul` (`linalgElemRule`) requires one
+    // real width, Float32 or Float64 (the product computes at its operands'
+    // width: `blade_matmul_s` / `_d`), so a complex/int operand or a mixed pair
+    // never reaches codegen at all. Both layers are load-bearing
     // and neither is tested by the emission cases above, which only ever see
     // programs that typecheck — hence this block.
     //
@@ -1008,14 +1008,15 @@ let runLinAlgEmissionTests () : BlockResult =
     // rule at the seam that owns it.
     let matmulHeader =
         "import math as m\n"
-    let elemGateMsg = "matmul: both arguments must have Float64 elements"
+    let elemGateMsg = "matmul: both arguments must have Float32 or Float64 elements"
     let rejectionCases : (string * string * string) list =
-        [ ("matmul_rejects_f32_operands",
+        // Two Float32 operands are a Float32 product (an op works at its operands' width); two WIDTHS are refused.
+        [ ("matmul_rejects_mixed_width_operands",
            matmulHeader
            + "let A: Array<Float32 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]\n"
-           + "let B: Array<Float32 like Idx<3>, Idx<2>> = [[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]]\n"
+           + "let B: Array<Float64 like Idx<3>, Idx<2>> = [[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]]\n"
            + "let C = m.matmul(A, B)\n",
-           elemGateMsg)
+           "implicit numeric conversion: matmul")
           ("matmul_rejects_complex128_operands",
            matmulHeader
            + "let A: Array<Complex128 like Idx<2>, Idx<2>> = [[complex(1.0, 0.0), complex(2.0, 0.0)], [complex(3.0, 0.0), complex(4.0, 0.0)]]\n"
@@ -1238,7 +1239,7 @@ let runLinAlgEmissionTests () : BlockResult =
     let unitOf (et: ElemType) =
         IRTUnitAnnotated (IRTScalar et,
                           { Nominal = Some "meter"
-                            Dims = Map.ofList [ "meter", 1 ]
+                            Dims = Map.ofList [ ("meter", 1) ]
                             Scale = scaleOne })
     let precisionCases =
         [ "prec_f32_is_s",        IRTScalar ETFloat32,    Some LinAlgPatterns.PrecS
@@ -1476,7 +1477,7 @@ let runLinAlgProbeTests () : BlockResult =
           FailedNames = ["linalg_probe_tests.cpp missing"] }
     else
         let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
-        let exePath = Path.ChangeExtension(testSrc, exeExt)
+        let exePath = Blade.Nullness.changeExtension testSrc exeExt
         // Compile IN cppDir so the `#include "blade_linalg_views.hpp"` resolves
         // to the shipped header the codegen path deploys — a stale copy would
         // defeat the point of running this at all. No -DBLADE_HAS_BLAS and no
@@ -1488,7 +1489,7 @@ let runLinAlgProbeTests () : BlockResult =
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
         psi.WorkingDirectory <- cppDir
-        use cproc = Process.Start(psi)
+        use cproc = Blade.Nullness.startProcess psi
         let cOut = Blade.Runtime.readToEndOffPool cproc.StandardOutput
         let cErr = Blade.Runtime.readToEndOffPool cproc.StandardError
         let cExited = cproc.WaitForExit(60000)
@@ -1509,7 +1510,7 @@ let runLinAlgProbeTests () : BlockResult =
             rpsi.UseShellExecute <- false
             rpsi.CreateNoWindow <- true
             rpsi.WorkingDirectory <- cppDir
-            use rproc = Process.Start(rpsi)
+            use rproc = Blade.Nullness.startProcess rpsi
             let rOut = Blade.Runtime.readToEndOffPool rproc.StandardOutput
             let rErr = Blade.Runtime.readToEndOffPool rproc.StandardError
             let rExited = rproc.WaitForExit(30000)
@@ -1523,13 +1524,13 @@ let runLinAlgProbeTests () : BlockResult =
             let m =
                 System.Text.RegularExpressions.Regex.Match(
                     outText, @"LINALG PROBE TESTS:\s*(\d+)/(\d+)\s*passed")
-            let pPassed = if m.Success then int m.Groups.[1].Value else 0
-            let pTotal = if m.Success then int m.Groups.[2].Value else 0
+            let pPassed = if m.Success then int (m.Groups[1].Value) else 0
+            let pTotal = if m.Success then int (m.Groups[2].Value) else 0
             let failNames =
                 outText.Split('\n')
                 |> Array.choose (fun l ->
                     let fm = System.Text.RegularExpressions.Regex.Match(l, @"\[FAIL\]:\s*(.+)$")
-                    if fm.Success then Some (fm.Groups.[1].Value.Trim()) else None)
+                    if fm.Success then Some (fm.Groups[1].Value.Trim()) else None)
                 |> Array.toList
             let pFailed = if pTotal >= pPassed then pTotal - pPassed else failNames.Length
             // Same doctrine as AllocTests: the summary line must be present
@@ -1593,7 +1594,7 @@ let runSyrkTileTests () : BlockResult =
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cppDir
-            use p = Process.Start(psi)
+            use p = Blade.Nullness.startProcess psi
             let o = Blade.Runtime.readToEndOffPool p.StandardOutput
             let e = Blade.Runtime.readToEndOffPool p.StandardError
             if p.WaitForExit(timeoutMs) then (Some p.ExitCode, o.Result, e.Result)
@@ -1627,16 +1628,16 @@ let runSyrkTileTests () : BlockResult =
                     let firstFails =
                         outText.Split('\n') |> Array.filter (fun l -> l.StartsWith "[FAIL]") |> Array.truncate 5
                         |> String.concat " | "
-                    if m.Success && code = 0 && m.Groups.[1].Value = m.Groups.[2].Value then
+                    if m.Success && code = 0 && m.Groups[1].Value = m.Groups[2].Value then
                         let census =
                             outText.Split('\n') |> Array.tryFind (fun l -> l.StartsWith "tile vs the plain")
                             |> Option.defaultValue ""
                         let gramCensus =
                             outText.Split('\n') |> Array.tryFind (fun l -> l.StartsWith "gram node:")
                             |> Option.defaultValue ""
-                        pass $"raw-bit contract={mode}" ($"{m.Groups.[1].Value}/{m.Groups.[2].Value} shapes bitwise; {census.Trim()}; {gramCensus.Trim()}")
+                        pass $"raw-bit contract={mode}" ($"{m.Groups[1].Value}/{m.Groups[2].Value} shapes bitwise; {census.Trim()}; {gramCensus.Trim()}")
                     elif m.Success then
-                        fail $"raw-bit contract={mode}" ($"{m.Groups.[1].Value}/{m.Groups.[2].Value} passed: {firstFails} {err.Trim()}")
+                        fail $"raw-bit contract={mode}" ($"{m.Groups[1].Value}/{m.Groups[2].Value} passed: {firstFails} {err.Trim()}")
                     else
                         fail $"raw-bit contract={mode}" ($"no summary line (exit {code}): {err.Trim()}")
             | _, o, e -> fail $"raw-bit contract={mode}" ($"compile failed: {(o + e).Trim()}")
@@ -1697,7 +1698,7 @@ let runFoldLanesTests () : BlockResult =
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cppDir
-            use p = Process.Start(psi)
+            use p = Blade.Nullness.startProcess psi
             let o = Blade.Runtime.readToEndOffPool p.StandardOutput
             let e = Blade.Runtime.readToEndOffPool p.StandardError
             if p.WaitForExit(timeoutMs) then (Some p.ExitCode, o.Result, e.Result)
@@ -1745,7 +1746,7 @@ let runFoldLanesTests () : BlockResult =
                   |> List.map (fun k -> pinEnv k null))
                  @ (env |> List.map (fun (k, v) -> pinEnv k v))
              let r = cppOf false name src
-             pins |> List.rev |> List.iter (fun d -> d.Dispose())
+             pins |> List.rev |> List.iter _.Dispose()
              match r with
              | Error e -> fail name e
              | Ok cpp ->
@@ -1769,13 +1770,13 @@ let runFoldLanesTests () : BlockResult =
                     let firstFails =
                         outText.Split('\n') |> Array.filter (fun l -> l.StartsWith "[FAIL]") |> Array.truncate 5
                         |> String.concat " | "
-                    if m.Success && code = 0 && m.Groups.[1].Value = m.Groups.[2].Value then
+                    if m.Success && code = 0 && m.Groups[1].Value = m.Groups[2].Value then
                         let step =
                             outText.Split('\n') |> Array.tryFind (fun l -> l.StartsWith "vector extensions")
                             |> Option.defaultValue ""
-                        pass $"raw-bit contract={mode}" ($"{m.Groups.[1].Value}/{m.Groups.[2].Value} cases bitwise; {step.Trim()}")
+                        pass $"raw-bit contract={mode}" ($"{m.Groups[1].Value}/{m.Groups[2].Value} cases bitwise; {step.Trim()}")
                     elif m.Success then
-                        fail $"raw-bit contract={mode}" ($"{m.Groups.[1].Value}/{m.Groups.[2].Value} passed: {firstFails} {err.Trim()}")
+                        fail $"raw-bit contract={mode}" ($"{m.Groups[1].Value}/{m.Groups[2].Value} passed: {firstFails} {err.Trim()}")
                     else
                         fail $"raw-bit contract={mode}" ($"no summary line (exit {code}): {err.Trim()}")
             | _, o, e -> fail $"raw-bit contract={mode}" ($"compile failed: {(o + e).Trim()}")
@@ -1792,7 +1793,7 @@ let runFoldLanesTests () : BlockResult =
                 let mutable addPs = 0
                 for l in lines do
                     let m = labelRx.Match l
-                    if m.Success && not (m.Groups.[1].Value.StartsWith ".L") then current <- m.Groups.[1].Value
+                    if m.Success && not (m.Groups[1].Value.StartsWith ".L") then current <- m.Groups[1].Value
                     elif current.Contains "10blade_fold" then
                         if l.Contains "vfmadd" || l.Contains "vfmsub" || l.Contains "vfnmadd" then fmaIn <- fmaIn + 1
                         if l.Contains "vaddpd" then addPd <- addPd + 1
@@ -1933,7 +1934,7 @@ let runRowContractionTileTests () : BlockResult =
     for (name, env, src, must, mustNot) in cases do
         let pins = env |> List.map (fun (k, v) -> pinEnv k v)
         let r = cppOf false name src
-        pins |> List.rev |> List.iter (fun d -> d.Dispose())
+        pins |> List.rev |> List.iter _.Dispose()
         match r with
         | Error e -> fail name e
         | Ok cpp ->
@@ -1963,7 +1964,7 @@ let runRowContractionTileTests () : BlockResult =
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cppDir
-            use p = Process.Start(psi)
+            use p = Blade.Nullness.startProcess psi
             let o = Blade.Runtime.readToEndOffPool p.StandardOutput
             let e = Blade.Runtime.readToEndOffPool p.StandardError
             if p.WaitForExit(timeoutMs) then (Some p.ExitCode, o.Result, e.Result)
@@ -1985,10 +1986,10 @@ let runRowContractionTileTests () : BlockResult =
                     let firstFails =
                         outText.Split('\n') |> Array.filter (fun l -> l.StartsWith "[FAIL]") |> Array.truncate 5
                         |> String.concat " | "
-                    if m.Success && code = 0 && m.Groups.[1].Value = m.Groups.[2].Value then
-                        pass $"raw-bit contract={mode}" ($"{m.Groups.[1].Value}/{m.Groups.[2].Value} shapes bitwise (antisym 6x8 + 4x4, simplex)")
+                    if m.Success && code = 0 && m.Groups[1].Value = m.Groups[2].Value then
+                        pass $"raw-bit contract={mode}" ($"{m.Groups[1].Value}/{m.Groups[2].Value} shapes bitwise (antisym 6x8 + 4x4, simplex)")
                     elif m.Success then
-                        fail $"raw-bit contract={mode}" ($"{m.Groups.[1].Value}/{m.Groups.[2].Value} passed: {firstFails} {err.Trim()}")
+                        fail $"raw-bit contract={mode}" ($"{m.Groups[1].Value}/{m.Groups[2].Value} passed: {firstFails} {err.Trim()}")
                     else
                         fail $"raw-bit contract={mode}" ($"no summary line (exit {code}): {err.Trim()}")
             | _, o, e -> fail $"raw-bit contract={mode}" ($"compile failed: {(o + e).Trim()}")

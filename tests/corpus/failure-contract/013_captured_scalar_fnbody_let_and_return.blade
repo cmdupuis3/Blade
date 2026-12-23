@@ -1,0 +1,26 @@
+// TEST: a function-body let and a function return: a read of s before inc() writes it
+// Found by lane w beside S1-W1 (C++ gave r1 = 11 and r2 = 22).
+// Decision 6, RULING.md R1 (e): a serial write is ordered against every read of its storage --
+// call arguments and operands that write keep their left-to-right order; no value depends on the lane.
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function f(p: Int64, q: Int64) -> Int64 = p * 10 + q
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+let mut s: Int64 = 0
+function inc() -> Int64 = {
+    s = s + 1
+    s
+}
+function h(k: Int64) -> Int64 = {
+    let a = f(s, inc())
+    a + k
+}
+function g(k: Int64) -> Int64 = f(s, inc()) + k
+let r1 = h(0)
+let r2 = g(0)
+// EXPECT: s = 2
+// EXPECT: r1 = 1
+// EXPECT: r2 = 12

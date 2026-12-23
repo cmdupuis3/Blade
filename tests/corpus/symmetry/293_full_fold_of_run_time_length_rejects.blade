@@ -1,0 +1,9 @@
+// TEST: Full Fold Of A Compact Map Of Run-Time Length (rejects)
+// The logical walk needs the group's length at compile time. A length known
+// only at run time is refused in the source's terms, where the C++ used to
+// read an undeclared `__range0` (BL9002).
+let mut n = 5
+let r = 0..n
+let p = method_for(r, r) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let t = reduce(p, (+), axes = 2)
+// ERROR: BL3025 @ 7:19

@@ -1,0 +1,13 @@
+// TEST: A reassigned alias of a proven index is checked (aborts)
+// `let j = i` of a range-fed i was proof at every use of j, so after
+// `j = j + 100` the read u(j) went unguarded and printed memory past u
+// (G474, pre-existing). A variable any statement assigns is never a proven
+// index: u(j) is checked and aborts.
+// ABORT: BL8006
+type I = Idx<3>
+let u: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let a = method_for(range<I>) <@> lambda(i) -> {
+    let j = i
+    j = j + 100
+    u(j)
+} |> compute

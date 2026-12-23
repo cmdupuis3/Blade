@@ -1,0 +1,10 @@
+// TEST: Private Memo Imported Map Read By Two Library Functions
+// MODULE: Main
+module Main
+import MemoLib
+let a = MemoLib.rd(1)
+let b = MemoLib.rd2(2)
+let c = MemoLib.rd(3) + MemoLib.rd2(1)
+// EXPECT: a = 841
+// EXPECT: b = 420
+// EXPECT: c = 1053

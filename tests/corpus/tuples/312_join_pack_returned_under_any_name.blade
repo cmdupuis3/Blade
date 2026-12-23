@@ -1,0 +1,33 @@
+// TEST: Join Pack Returned Under Any Name
+// Design-finding note 7 (T2): the legs of an infix join chain destructure
+// flat however the call that returns the join is spelled. A `let` alias of a
+// join-returning declaration used to be refused (BL3004, "3 names, but the
+// value is a 2-tuple") while the direct call was accepted: the alias is now
+// resolved to the declaration it names. A named lambda and a block-local
+// function returning a join read the same way.
+function stats(xs: Int32^1) = {
+    let m = method_for(xs) <@> lambda(x) -> x
+    reduce(m <&!> m <&!> m, (+))
+}
+let f = stats
+let a, b, c = f([1, 2])
+let g = f
+let d, e, h = g([3])
+let stats2 = lambda(xs: Int32^1) -> reduce((method_for(xs) <@> lambda(x) -> x) <&!> (method_for(xs) <@> lambda(x) -> x * 2), (+))
+let p, q = stats2([1, 2])
+let inner = {
+    function local(xs: Int32^1) = {
+        let m = method_for(xs) <@> lambda(x) -> x
+        reduce(m <&!> m <&!> m, (+))
+    }
+    let u, v, w = local([5, 6])
+    u + v + w
+}
+// EXPECT: a = 3
+// EXPECT: b = 3
+// EXPECT: c = 3
+// EXPECT: d = 3
+// EXPECT: h = 3
+// EXPECT: p = 3
+// EXPECT: q = 6
+// EXPECT: inner = 33

@@ -1,0 +1,13 @@
+// TEST: Quotient Claims
+// Claims that hold as rational functions (2026-12-16): a / (a + b) - 1 / 2 is
+// (a - b) / (2 (a + b)), proved over one common denominator, and the log of
+// a quotient is odd under exchanging its two sides.
+let A: Array<Float64 like Idx<3>> = [1.0, 3.0, 7.0]
+let share = method_for(A, A) <@> lambda(a, b) where anticomm(a, b) -> a / (a + b) - 0.5 |> compute
+let logr = method_for(A, A) <@> lambda(a, b) where anticomm(a, b) -> log(abs(a) / abs(b)) |> compute
+let s01 = share(0, 1)
+let s10 = share(1, 0)
+let odd = logr(0, 2) + logr(2, 0)
+// EXPECT: s01 = -0.25
+// EXPECT: s10 = 0.25
+// EXPECT: odd = 0.0

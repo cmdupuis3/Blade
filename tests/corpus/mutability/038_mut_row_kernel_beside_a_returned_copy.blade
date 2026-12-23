@@ -1,0 +1,18 @@
+// TEST: A Mut Row Kernel Beside A Returned Copy
+// `b` is a copy of `a` (formalism 2.7, ledger G364), so a kernel may write `a`'s
+// rows while it reads `b`'s: the twin of functions/698, whose alias is made by a
+// `mut` parameter and stays refused.
+type A = Array<Float64 like Idx<2>>
+type M = Array<Float64 like Idx<2>, Idx<2>>
+function identity(m: M) -> M = m
+function bump(x: A, y: mut A) -> Float64 = {
+    y(0) = y(0) + x(1)
+    y(1) = y(1) + x(0)
+    y(0)
+}
+let mut a: M = [[2.0, 3.0], [4.0, 5.0]]
+let b = identity(a)
+let r = method_for(zip(b, a)) <@> bump |> compute
+// EXPECT: a = [[5.0, 5.0], [9.0, 9.0]]
+// EXPECT: b = [[2.0, 3.0], [4.0, 5.0]]
+// EXPECT: r = [5.0, 9.0]

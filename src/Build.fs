@@ -12,6 +12,103 @@ open System.Runtime.InteropServices
 type Process = System.Diagnostics.Process
 type ProcessStartInfo = System.Diagnostics.ProcessStartInfo
 
+/// WHY A NATIVE BUILD OR RUN PRODUCED NOTHING (K17): the typed failure of every compile*/build*/run* function
+/// below, in place of a sentence callers told apart by its text. Each case carries the fields a caller decides on
+/// and the exact sentence that was printed before (`text`), so every printed line is byte for byte what it was.
+/// A failure is CONSTRUCTED only by the named functions of the `BuildFailure` module (one per sentence shape),
+/// so its fields and its text cannot disagree; callers match on the cases and print `BuildFailure.text e`.
+type BuildFailure =
+    /// Not attempted: the toolchain piece the program needs is absent, or the mode does not take it (memcheck x
+    /// MPI / NetCDF / CUDA / device DLLs, no clang for BLADE_LLVM). Tests SKIP on it.
+    | Skipped of reason: string
+    /// A tool the requested mode needs is not usable (memcheck's clang64 or cl.exe with INCLUDE, mpiexec, nvcc or
+    /// cl.exe for an emitted cuBLAS dispatch, a deployed llvm source that is missing).
+    | ToolMissing of tool: string * text: string
+    /// The tool ran and rejected its input: the tool, its exit code, its combined output (what
+    /// CliCommands.backendRejection and Doctor read) and the sentence.
+    | CompileFailed of tool: string * exitCode: int * output: string * text: string
+    /// A compile or a run did not finish within its limit (seconds).
+    | TimedOut of what: string * seconds: int * text: string
+    /// A process could not be started, or a file step failed: the exception's message and the sentence.
+    | ProcessError of what: string * message: string * text: string
+    /// The printed sentence. The override exists for the test harness's interpolations (`$"...{e}"`); in src a
+    /// message names its printer: `BuildFailure.text e`.
+    override this.ToString() =
+        match this with
+        | Skipped why -> "Skipped: " + why
+        | ToolMissing (_, t) | CompileFailed (_, _, _, t) | TimedOut (_, _, t) | ProcessError (_, _, t) -> t
+
+/// The constructors of BuildFailure, one per sentence shape, and its readers.
+module BuildFailure =
+    /// The sentence a failure prints.
+    let text (f: BuildFailure) : string = f.ToString()
+    /// Not attempted (a test skips): "Skipped: <why>".
+    let isSkip (f: BuildFailure) = match f with Skipped _ -> true | _ -> false
+    /// A skip, or a tool an optional mode needs that is missing (what the memcheck tests skip on).
+    let isSkipOrToolMissing (f: BuildFailure) = match f with Skipped _ | ToolMissing _ -> true | _ -> false
+    /// The tool's own output of a rejected compile.
+    let compilerOutput (f: BuildFailure) : string option =
+        match f with CompileFailed (_, _, out, _) -> Some out | _ -> None
+    /// A compile the SANITIZER toolchain rejected (its option or its runtime library is missing): a CompileFailed
+    /// whose tool OUTPUT names the sanitizer. Read from the tool's own output, never from the sentence (whose
+    /// Command line carries -fsanitize for every memcheck build). It is what a memcheck test skips on; any other
+    /// rejection of a memcheck build is a failure of the generated code, and a test fails on it.
+    let sanitizerUnavailable (f: BuildFailure) : bool =
+        match f with
+        | CompileFailed (_, _, out, _) ->
+            out.Contains("sanitize", StringComparison.OrdinalIgnoreCase) || out.Contains("clang_rt", StringComparison.OrdinalIgnoreCase)
+        | _ -> false
+
+    let skipped (why: string) = Skipped why
+    let toolMissing (tool: string) (sentence: string) = ToolMissing (tool, sentence)
+    /// A subprocess that exited non-zero (runProc): "<exe> failed (exit N):\n<output>\nCommand: <exe> <args>".
+    let processFailed (exe: string) (args: string) (exitCode: int) (output: string) =
+        CompileFailed (exe, exitCode, output, $"{exe} failed (exit {exitCode}):\n{output}\nCommand: {exe} {args}")
+    /// A subprocess past its limit (runProc): "<exe> timed out".
+    let processTimedOut (exe: string) (timeoutMs: int) = TimedOut (exe, timeoutMs / 1000, $"{exe} timed out")
+    /// A subprocess that could not run (runProc): "<exe> exception: <message>".
+    let processException (exe: string) (message: string) = ProcessError (exe, message, $"{exe} exception: {message}")
+    /// g++ rejected the program, with its output and the command (or the "with no output" twin).
+    let gppFailed (exitCode: int) (output: string) (args: string) =
+        if String.IsNullOrWhiteSpace output then
+            CompileFailed ("g++", exitCode, output, $"Compilation failed (exit {exitCode}) with no output. Command: g++ {args}")
+        else
+            CompileFailed ("g++", exitCode, output, $"Compilation failed (exit {exitCode}):\n{output}\nCommand: g++ {args}")
+    /// g++ past its 300 s limit.
+    let gppTimedOut () = TimedOut ("g++", 300, "Compilation timed out after 300s")
+    /// The g++ build could not run: the exception and its stack.
+    let gppException (ex: exn) = ProcessError ("g++", ex.Message, $"Compilation exception: {ex.Message}\n{ex.StackTrace}")
+    /// nvcc rejected the program (or the "with no output" twin, which names the command).
+    let nvccFailed (exitCode: int) (output: string) (args: string) =
+        if String.IsNullOrWhiteSpace output then
+            CompileFailed ("nvcc", exitCode, output, $"CUDA compilation failed (exit {exitCode}) with no output. Command: nvcc {args}")
+        else
+            CompileFailed ("nvcc", exitCode, output, $"CUDA compilation failed (exit {exitCode}):\n{output}")
+    /// nvcc past its 120 s limit.
+    let nvccTimedOut () = TimedOut ("nvcc", 120, "CUDA compilation timed out after 120s")
+    /// The nvcc build could not run.
+    let nvccException (ex: exn) = ProcessError ("nvcc", ex.Message, $"CUDA compilation exception: {ex.Message}\n{ex.StackTrace}")
+    /// The memcheck build could not run.
+    let memcheckException (ex: exn) = ProcessError ("memcheck", ex.Message, $"Memcheck compilation exception: {ex.Message}\n{ex.StackTrace}")
+    /// A file step of the build failed: `sentence` names the file and the reason.
+    let fileStepFailed (what: string) (message: string) (sentence: string) = ProcessError (what, message, sentence)
+    /// The cuBLAS device half failed: the same failure, its sentence under "cuBLAS device build failed:".
+    let cublasDeviceFailed (inner: BuildFailure) =
+        let t = "cuBLAS device build failed:\n" + text inner
+        match inner with
+        | Skipped why -> ToolMissing ("nvcc", "cuBLAS device build failed:\nSkipped: " + why)
+        | ToolMissing (tool, _) -> ToolMissing (tool, t)
+        | CompileFailed (tool, code, out, _) -> CompileFailed (tool, code, out, t)
+        | TimedOut (what, s, _) -> TimedOut (what, s, t)
+        | ProcessError (what, m, _) -> ProcessError (what, m, t)
+    /// A program run past its limit: what it printed before (`detail`).
+    let runTimedOut (seconds: int) (detail: string) =
+        TimedOut ("program", seconds, $"Execution timed out after {seconds}s ({detail})")
+    /// An mpiexec run past its 60 s limit.
+    let mpiRunTimedOut () = TimedOut ("mpiexec", 60, "Execution timed out after 60s (mpiexec)")
+    /// A program could not be started.
+    let runException (message: string) = ProcessError ("program", message, $"Execution exception: {message}")
+
 // Backend capability detection + toolchain resolution.
 //
 // CUDA is a backend *mode*: which test targets the device is decided during
@@ -63,6 +160,16 @@ type ProcessStartInfo = System.Diagnostics.ProcessStartInfo
 // untouched (IEEE-754 sqrt is correctly rounded either way), so this is
 // bit-exact and safe for the byte-identity differential gates.
 //
+// `-fno-trapping-math` is unconditional and is the other half of that
+// vectorization (G427): `-fno-math-errno` is enough for `sqrt` only. GCC's
+// vector floor / ceil / trunc / round, and turning an `if` around
+// floating-point arithmetic into a select, also need to know that no
+// operation's exception FLAG is observed, or the loop stays scalar. Nothing
+// in `src/cpp/` reads the flags or unmasks a trap; no VALUE changes (every
+// operation is still the IEEE one, in the written association), so the
+// byte-identity gates keep it. Measured 2026-12-14 (bench/mypi, medians of 5):
+// the two wavefront programs, whose loops divide and `floor`, 1.8x.
+//
 // `-fwrapv` is unconditional and is a SEMANTICS flag: Blade's Int32/Int64
 // arithmetic wraps (two's complement), in every lane. The interpreter wraps
 // because .NET integer arithmetic is unchecked (src/Interp/Numerics.fs
@@ -89,22 +196,20 @@ type ProcessStartInfo = System.Diagnostics.ProcessStartInfo
 
 /// The `-march=` fragment (leading space included, or "" when disabled).
 let private marchFlag () =
-    match System.Environment.GetEnvironmentVariable("BLADE_MARCH") with
+    match Knobs.raw Knobs.march with
     | null | "" -> " -march=native"
     | v when v.Trim().ToLowerInvariant() = "off" -> ""
     | v -> $" -march={v.Trim()}"
 
 /// The `-ffp-contract=` fragment (leading space included).
 let private fpContractFlag () =
-    match System.Environment.GetEnvironmentVariable("BLADE_FP_CONTRACT") with
-    | null | "" -> " -ffp-contract=fast"
-    | v -> $" -ffp-contract={v.Trim()}"
+    $" -ffp-contract={Knobs.fpContractMode ()}"
 
 /// Host-compiler optimization flags shared by every g++ invocation.
-/// Currently `-O3 -march=native -ffp-contract=fast -fno-math-errno -fwrapv` by
-/// default (see the env vars above; the errno and wrapv flags are
-/// unconditional). Re-evaluated per call so harness env pins take effect.
-let optFlags () = "-O3" + marchFlag () + fpContractFlag () + " -fno-math-errno -fwrapv"
+/// Currently `-O3 -march=native -ffp-contract=fast -fno-math-errno
+/// -fno-trapping-math -fwrapv` by default (see the env vars above; the errno,
+/// trapping and wrapv flags are unconditional). Re-evaluated per call so harness env pins take effect.
+let optFlags () = "-O3" + marchFlag () + fpContractFlag () + " -fno-math-errno -fno-trapping-math -fwrapv"
 
 // ---------------------------------------------------------------------------
 // The BLADE_LLVM lane's gates (docs/plans/plan-llvm-backend.md section 5).
@@ -117,7 +222,14 @@ let optFlags () = "-O3" + marchFlag () + fpContractFlag () + " -fno-math-errno -
 /// Whether `blade run` / `compile` / `emit` try the direct LLVM back end first.
 /// UNSET IS THE DEFAULT AND MEANS OFF: with the variable absent every lane in
 /// the compiler behaves byte-for-byte as it did before the back end existed.
-let llvmEnabled () : bool = Toolchain.envFlag "BLADE_LLVM" false
+let llvmEnabled () : bool = Knobs.flag Knobs.llvm false
+
+/// BLADE_MEMCHECK_CXX, the clang++ the memcheck profile tries before the
+/// MSYS2 clang64 default: the raw value, untrimmed, when it is not empty.
+let internal memcheckCxxOverride () : string option =
+    match Knobs.raw Knobs.memcheckCxx with
+    | Blade.Nullness.NullOrEmpty -> None
+    | Blade.Nullness.NonEmpty overridden -> Some overridden
 
 /// Optimization flags for the clang lane. `-O3` plus the SAME `BLADE_MARCH`
 /// mapping the g++ lane uses, so an A/B between the two back ends compares
@@ -200,7 +312,7 @@ let probeTool (exe: string) (args: string) : bool =
         psi.RedirectStandardError <- true
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
-        use proc = Process.Start(psi)
+        use proc = Blade.Nullness.startProcess psi
         // Drain to avoid pipe deadlock; we only care that it launched + exited.
         proc.StandardOutput.ReadToEnd() |> ignore
         proc.StandardError.ReadToEnd() |> ignore
@@ -218,7 +330,7 @@ let private probeToolLoose (exe: string) (args: string) (marker: string) : bool 
         psi.RedirectStandardError <- true
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
-        use proc = Process.Start(psi)
+        use proc = Blade.Nullness.startProcess psi
         let out = proc.StandardOutput.ReadToEnd()
         let err = proc.StandardError.ReadToEnd()
         proc.WaitForExit(10000) |> ignore
@@ -235,7 +347,7 @@ let private probeGpu () : bool =
         psi.RedirectStandardError <- true
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
-        use proc = Process.Start(psi)
+        use proc = Blade.Nullness.startProcess psi
         let out = proc.StandardOutput.ReadToEnd()
         proc.StandardError.ReadToEnd() |> ignore
         proc.WaitForExit(10000) |> ignore
@@ -286,7 +398,7 @@ let capabilities = lazy (detectCapabilities ())
 /// PATH, then the MSYS2 clang64 root the memcheck lane already depends on.
 /// A function, not a value: the override is an environment variable.
 let resolveClang () : string option =
-    match System.Environment.GetEnvironmentVariable("BLADE_LLVM_CLANG") with
+    match Knobs.raw Knobs.llvmClang with
     | null | "" ->
         if clangPathProbe.Value then Some "clang"
         else
@@ -324,34 +436,29 @@ let resolveCompile (caps: Capabilities) (req: BackendReq) : CompilePlan =
     | RequiresCuda, PWindows when not caps.HasCl -> SkipCompile "requires CUDA, cl.exe not found (nvcc host compiler)"
     | RequiresCuda, _                           -> UseNvcc
 
-/// Whether a Result error string denotes a skip (no-toolchain, no-GPU, etc.)
-/// rather than a genuine failure. Skips never count against the pass total.
-let isSkipError (e: string) =
-    e = "Skipped" || e.StartsWith("Skipped:")
-
 /// Run a subprocess, capturing combined output. Shared by the split-compile
 /// steps and the device-shim build (`buildCublasDevice`); Ok () on exit 0, else Error with the captured output.
-let runProc (exe: string) (args: string) (timeoutMs: int) : Result<unit, string> =
+let runProc (exe: string) (args: string) (timeoutMs: int) : Result<unit, BuildFailure> =
     try
         let psi = ProcessStartInfo(exe, args)
         psi.RedirectStandardOutput <- true
         psi.RedirectStandardError <- true
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
-        use proc = Process.Start(psi)
+        use proc = Blade.Nullness.startProcess psi
         let outT = Blade.Runtime.readToEndOffPool proc.StandardOutput
         let errT = Blade.Runtime.readToEndOffPool proc.StandardError
         if not (proc.WaitForExit(timeoutMs)) then
             (try proc.Kill() with _ -> ())
-            Error $"{exe} timed out"
+            Error (BuildFailure.processTimedOut exe timeoutMs)
         else
             let combined =
                 [ if not (String.IsNullOrWhiteSpace outT.Result) then yield outT.Result
                   if not (String.IsNullOrWhiteSpace errT.Result) then yield errT.Result ]
                 |> String.concat "\n"
             if proc.ExitCode = 0 then Ok ()
-            else Error $"{exe} failed (exit {proc.ExitCode}):\n{combined}\nCommand: {exe} {args}"
-    with ex -> Error $"{exe} exception: {ex.Message}"
+            else Error (BuildFailure.processFailed exe args proc.ExitCode combined)
+    with ex -> Error (BuildFailure.processException exe ex.Message)
 
 /// nvcc's HOST-compiler flags, one definition per role so every CUDA build
 /// line agrees. `-fwrapv` rides every g++ host pass (Linux): integer
@@ -391,20 +498,20 @@ let private cublasShimInclude = "#include \"blade_linalg_cuda.hpp\""
 /// missing toolchain is a hard error, not a skip: codegen already emitted
 /// `blade_cuda_*` calls under an explicitly-set `BLADE_CUBLAS`, so failing
 /// loudly here mirrors `blade_linalg.hpp`'s `#error` guarantee.
-let buildCublasDevice (cppFullPath: string) : Result<string, string> =
+let buildCublasDevice (cppFullPath: string) : Result<string, BuildFailure> =
     let caps = capabilities.Value
     if not caps.HasNvcc then
-        Error "cuBLAS dispatch was emitted (BLADE_CUBLAS is on) but nvcc was not found on PATH; \
-               the device half of blade_linalg_cuda.hpp cannot be built"
+        Error (BuildFailure.toolMissing "nvcc" "cuBLAS dispatch was emitted (BLADE_CUBLAS is on) but nvcc was not found on PATH; \
+               the device half of blade_linalg_cuda.hpp cannot be built")
     elif caps.Platform = PWindows && not caps.HasCl then
-        Error "cuBLAS dispatch was emitted (BLADE_CUBLAS is on) but cl.exe was not found on PATH; \
-               nvcc needs it as its host compiler on Windows (run from a VS x64 Native Tools prompt)"
+        Error (BuildFailure.toolMissing "cl.exe" "cuBLAS dispatch was emitted (BLADE_CUBLAS is on) but cl.exe was not found on PATH; \
+               nvcc needs it as its host compiler on Windows (run from a VS x64 Native Tools prompt)")
     elif caps.Platform = PMacOS then
-        Error "cuBLAS dispatch was emitted (BLADE_CUBLAS is on) but CUDA is unsupported on macOS"
+        Error (BuildFailure.toolMissing "nvcc" "cuBLAS dispatch was emitted (BLADE_CUBLAS is on) but CUDA is unsupported on macOS")
     else
         let onWindows = caps.Platform = PWindows
-        let srcDir = Path.GetDirectoryName(cppFullPath)
-        let stem = Path.GetFileNameWithoutExtension(cppFullPath)
+        let srcDir = match Blade.Nullness.directoryOf cppFullPath with Some d -> d | None -> Blade.Failure.unreachable "build" $"the C++ file {cppFullPath} has no directory"
+        let stem = Blade.Nullness.fileStem cppFullPath
         let cuFile = Path.Combine(srcDir, stem + "_cublas.cu")
         let libExt = if onWindows then ".dll" else ".so"
         let libFile = Path.Combine(srcDir, stem + "_cublas" + libExt)
@@ -418,7 +525,7 @@ let buildCublasDevice (cppFullPath: string) : Result<string, string> =
         // A failed write is reported, not swallowed: nvcc would otherwise
         // compile whatever stale `.cu` happened to be there.
         match (try File.WriteAllText(cuFile, cuText); None with ex -> Some ex.Message) with
-        | Some why -> Error $"could not write the cuBLAS device translation unit {cuFile}: {why}"
+        | Some why -> Error (BuildFailure.fileStepFailed cuFile why $"could not write the cuBLAS device translation unit {cuFile}: {why}")
         | None ->
         // /Zc:preprocessor: CCCL headers refuse MSVC's traditional
         // preprocessor (same rule as compileCudaSplit / compileCudaMpiHybrid).
@@ -436,7 +543,7 @@ let buildCublasDevice (cppFullPath: string) : Result<string, string> =
 /// whose PATH carries the DLL, so a copy problem must not fail the compile.
 let private copyRuntimeDllBesideExe (searchDirs: string list) (exeFullPath: string) (dllName: string) : unit =
     try
-        let exeDir = Path.GetDirectoryName(exeFullPath)
+        let exeDir = match Blade.Nullness.directoryOf exeFullPath with Some d -> d | None -> Blade.Failure.unreachable "build" $"the executable {exeFullPath} has no directory"
         let target = Path.Combine(exeDir, dllName)
         if not (File.Exists target) then
             let pathDirs =
@@ -484,22 +591,22 @@ let private copyRuntimeDllBesideExe (searchDirs: string list) (exeFullPath: stri
 ///
 /// `srcText` is the generated source the caller just wrote to `cppFile`, when
 /// it still has it in memory; `None` falls back to reading the file back.
-let compileCppMemcheck (srcText: string option) (extraLinkInputs: string list) (cppFile: string) (outputDir: string) : Result<string, string> =
+let compileCppMemcheck (srcText: string option) (extraLinkInputs: string list) (cppFile: string) (_outputDir: string) : Result<string, BuildFailure> =
     try
         let onWindows = Platforms.os = Platforms.Windows
         let exeExt = Platforms.exeExtension
         let cppFullPath = Path.GetFullPath(cppFile)
-        let exeFullPath = Path.GetFullPath(Path.ChangeExtension(cppFile, exeExt))
+        let exeFullPath = Path.GetFullPath(Blade.Nullness.changeExtension cppFile exeExt)
         let source =
             match srcText with
             | Some t -> t
             | None -> (try File.ReadAllText cppFullPath with _ -> "")
         if not (List.isEmpty extraLinkInputs) then
-            Error "Skipped: memcheck does not support extra link inputs (device DLLs)"
+            Error (BuildFailure.skipped "memcheck does not support extra link inputs (device DLLs)")
         elif source.Contains "#include <mpi.h>" then
-            Error "Skipped: memcheck does not support MPI programs"
+            Error (BuildFailure.skipped "memcheck does not support MPI programs")
         elif source.Contains "#include <netcdf.h>" then
-            Error "Skipped: memcheck does not support netcdf provider programs"
+            Error (BuildFailure.skipped "memcheck does not support netcdf provider programs")
         elif onWindows then
             // Preferred Windows lane: MSYS2 clang64 clang++. MSVC's front end
             // dies with C1061 ("blocks nested too deeply") on the deep IIFE
@@ -509,8 +616,9 @@ let compileCppMemcheck (srcText: string option) (extraLinkInputs: string list) (
             // -fbracket-depth=1024. BLADE_MEMCHECK_CXX overrides the probe
             // for a non-default clang location.
             let clangxx =
-                let overridden = Environment.GetEnvironmentVariable "BLADE_MEMCHECK_CXX"
-                [ if not (String.IsNullOrEmpty overridden) then yield overridden
+                [ match memcheckCxxOverride () with
+                  | Some overridden -> yield overridden
+                  | None -> ()
                   yield @"C:\msys64\clang64\bin\clang++.exe" ]
                 |> List.tryFind File.Exists
             match clangxx with
@@ -526,7 +634,7 @@ let compileCppMemcheck (srcText: string option) (extraLinkInputs: string list) (
                 | Ok () ->
                     // The clang64 build links its runtimes dynamically; all
                     // four live in the compiler's own bin directory.
-                    let cxxDir = Path.GetDirectoryName cxx
+                    let cxxDir = match Path.GetDirectoryName cxx with null -> "" | d -> d   // a compiler path always has one
                     for dll in [ "libclang_rt.asan_dynamic-x86_64.dll"; "libc++.dll"; "libomp.dll"; "libunwind.dll" ] do
                         copyRuntimeDllBesideExe [cxxDir] exeFullPath dll
                     Ok exeFullPath
@@ -535,12 +643,12 @@ let compileCppMemcheck (srcText: string option) (extraLinkInputs: string list) (
             // /openmp:llvm accepts codegen's collapse clauses alongside
             // /fsanitize=address). Requires a vcvars64 environment.
             if not capabilities.Value.HasCl then
-                Error "memcheck requires MSYS2 clang64 (pacman -S mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-compiler-rt mingw-w64-clang-x86_64-llvm-openmp) or cl.exe on PATH (vcvars64 / VS x64 Native Tools environment)"
+                Error (BuildFailure.toolMissing "memcheck" "memcheck requires MSYS2 clang64 (pacman -S mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-compiler-rt mingw-w64-clang-x86_64-llvm-openmp) or cl.exe on PATH (vcvars64 / VS x64 Native Tools environment)")
             elif String.IsNullOrEmpty(Environment.GetEnvironmentVariable "INCLUDE") then
-                Error "memcheck found cl.exe but INCLUDE is unset -- run from a vcvars64 / VS x64 Native Tools environment (or install MSYS2 clang64)"
+                Error (BuildFailure.toolMissing "memcheck" "memcheck found cl.exe but INCLUDE is unset -- run from a vcvars64 / VS x64 Native Tools environment (or install MSYS2 clang64)")
             else
-                let objPath = Path.ChangeExtension(cppFullPath, ".obj")
-                let fdPath = Path.ChangeExtension(cppFullPath, "_obj.pdb")
+                let objPath = Blade.Nullness.changeExtension cppFullPath ".obj"
+                let fdPath = Blade.Nullness.changeExtension cppFullPath "_obj.pdb"
                 let args =
                     $"/nologo /fsanitize=address /Zi /Od /MT /std:c++17 /EHsc /openmp:llvm /DBLADE_POOL_CACHE_OFF=1 /Fo\"{objPath}\" /Fd\"{fdPath}\" /Fe\"{exeFullPath}\" \"{cppFullPath}\""
                 match runProc "cl" args 300000 with
@@ -564,7 +672,7 @@ let compileCppMemcheck (srcText: string option) (extraLinkInputs: string list) (
             | Error e -> Error e
             | Ok () -> Ok exeFullPath
     with ex ->
-        Error $"Memcheck compilation exception: {ex.Message}\n{ex.StackTrace}"
+        Error (BuildFailure.memcheckException ex)
 
 // ---------------------------------------------------------------------------
 // Content-addressed executable cache (docs/plan-compile-speed.md Stage 4.1)
@@ -590,23 +698,22 @@ let compileCppMemcheck (srcText: string option) (extraLinkInputs: string list) (
 ///   an ABSOLUTE path             -> that directory
 ///   anything else                -> disabled (an unreadable setting must not
 ///                                   silently serve stale binaries)
-let private exeCacheDir () : string option =
+let internal exeCacheDir () : string option =
     let defaultDir () =
         let root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
         if String.IsNullOrEmpty root then None
         else Some (Path.Combine(root, "Blade", "exe-cache"))
-    match Toolchain.envSwitch "BLADE_EXE_CACHE" with
-    | Toolchain.SwitchUnset | Toolchain.SwitchOn -> defaultDir ()
-    | Toolchain.SwitchOff -> None
-    | Toolchain.SwitchOther t when Path.IsPathRooted t -> Some t
-    | Toolchain.SwitchOther _ -> None
+    match Knobs.directory Knobs.exeCache true with
+    | Knobs.Parse.DefaultDirectory -> defaultDir ()
+    | Knobs.Parse.NoDirectory -> None
+    | Knobs.Parse.AtDirectory t -> Some t
 
 /// `[cache] hit/store <hash8>` tracing on stderr. `compileCppWithExtraSource`
 /// takes no verbose parameter (it is reached from the CLI, the REPL and five
 /// test blocks), so the flag travels as a process-level env pin -- the same
 /// spelling `--memcheck` uses for BLADE_MEMCHECK. `blade run --verbose` sets it
 /// during argument parsing (Cli.fs).
-let private exeCacheVerbose () = Toolchain.envFlag "BLADE_EXE_CACHE_VERBOSE" false
+let internal exeCacheVerbose () = Knobs.flag Knobs.exeCacheVerbose false
 
 /// The compiler's identity: resolved g++ path + the first line of
 /// `g++ --version`. Memoized for the process (one subprocess, ~50-170 ms, and
@@ -635,7 +742,7 @@ let private gppIdentity : Lazy<string> =
                 psi.RedirectStandardError <- true
                 psi.UseShellExecute <- false
                 psi.CreateNoWindow <- true
-                use proc = Process.Start(psi)
+                use proc = Blade.Nullness.startProcess psi
                 let out = Blade.Runtime.readToEndOffPool proc.StandardOutput
                 Blade.Runtime.readToEndOffPool proc.StandardError |> ignore
                 proc.WaitForExit(10000) |> ignore
@@ -671,7 +778,7 @@ let private nativeTargetIdentity : Lazy<string> =
             psi.RedirectStandardError <- true
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
-            use proc = Process.Start(psi)
+            use proc = Blade.Nullness.startProcess psi
             let out = Blade.Runtime.readToEndOffPool proc.StandardOutput
             Blade.Runtime.readToEndOffPool proc.StandardError |> ignore
             proc.WaitForExit(10000) |> ignore
@@ -711,7 +818,7 @@ let private includeLineRx =
         System.Text.RegularExpressions.RegexOptions.Multiline)
 
 let private includedFileNames (text: string) : string list =
-    [ for m in includeLineRx.Matches text -> Path.GetFileName(m.Groups.[1].Value.Trim()) ]
+    [ for m in includeLineRx.Matches text -> Blade.Nullness.fileName (m.Groups[1].Value.Trim()) ]
 
 /// Per runtime header: the hash of its (name, text) and the runtime headers
 /// its own text names. Computed once per process, like `runtimeHeaderDigest`.
@@ -757,7 +864,7 @@ let private runtimeHeaderDigestFor (cppText: string) : string =
                 | None -> close seen rest
         close Set.empty (includedFileNames cppText)
         |> Set.toList
-        |> List.map (fun h -> h + ":" + fst facts.[h])
+        |> List.map (fun h -> h + ":" + fst (facts[h]))
         |> String.concat " "
     with _ -> ""
 
@@ -855,11 +962,10 @@ let tileCacheDir () : string option =
         let root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
         if String.IsNullOrEmpty root then None
         else Some (Path.Combine(root, "Blade", "tile-cache"))
-    match Toolchain.envSwitch "BLADE_TILE_CACHE" with
-    | Toolchain.SwitchUnset | Toolchain.SwitchOff -> None
-    | Toolchain.SwitchOn -> defaultDir ()
-    | Toolchain.SwitchOther t when Path.IsPathRooted t -> Some t
-    | Toolchain.SwitchOther _ -> None
+    match Knobs.directory Knobs.tileCache false with
+    | Knobs.Parse.DefaultDirectory -> defaultDir ()
+    | Knobs.Parse.NoDirectory -> None
+    | Knobs.Parse.AtDirectory t -> Some t
 
 /// The exe cache's caps, applied to tile files: oldest-mtime first, down to
 /// 3/4 of whichever cap tripped. BOTH caps matter and for the exe cache's
@@ -1040,16 +1146,15 @@ let private storeExeCache (dir: string) (key: string) (exeFullPath: string) : un
 // the harnesses that compare a verbose run's stderr already strip.
 // ---------------------------------------------------------------------------
 
-let private pchCacheDir () : string option =
+let internal pchCacheDir () : string option =
     let defaultDir () =
         let root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
         if String.IsNullOrEmpty root then None
         else Some (Path.Combine(root, "Blade", "pch-cache"))
-    match Toolchain.envSwitch "BLADE_PCH" with
-    | Toolchain.SwitchUnset | Toolchain.SwitchOn -> defaultDir ()
-    | Toolchain.SwitchOff -> None
-    | Toolchain.SwitchOther t when Path.IsPathRooted t -> Some t
-    | Toolchain.SwitchOther _ -> None
+    match Knobs.directory Knobs.pch true with
+    | Knobs.Parse.DefaultDirectory -> defaultDir ()
+    | Knobs.Parse.NoDirectory -> None
+    | Knobs.Parse.AtDirectory t -> Some t
 
 /// One line of a leading block: an include and nothing else but a `//` comment.
 let private leadingIncludeRx =
@@ -1072,7 +1177,7 @@ let private leadingIncludeBlock (cppText: string) : string list =
             if s.EndsWith "\\" then go <- false
             else
                 let m = leadingIncludeRx.Match line
-                if m.Success then block.Add m.Groups.[1].Value
+                if m.Success then block.Add (m.Groups[1].Value)
                 elif not (s = "" || s.StartsWith "//") then go <- false
     List.ofSeq block
 
@@ -1151,7 +1256,7 @@ let private buildPrecompiledPrelude (dir: string) (keyDir: string) (compileHalf:
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
         let watch = Stopwatch.StartNew ()
-        use proc = Process.Start(psi)
+        use proc = Blade.Nullness.startProcess psi
         let stdoutTask = Blade.Runtime.readToEndOffPool proc.StandardOutput
         let stderrTask = Blade.Runtime.readToEndOffPool proc.StandardError
         let finished = proc.WaitForExit(120000)
@@ -1212,16 +1317,16 @@ let private tryPrecompiledPrelude (compileHalf: string) (cppText: string) : (str
                             if File.Exists gch then
                                 // Stamped as used, once per process, for eviction.
                                 (try File.SetLastWriteTimeUtc(gch, DateTime.UtcNow) with _ -> ())
-                                pchMemo.[memoKey] <- PchReady prelude
+                                pchMemo[memoKey] <- PchReady prelude
                                 Some (memoKey, prelude)
                             elif not (Directory.Exists keyDir) then
                                 Directory.CreateDirectory keyDir |> ignore
                                 None
                             elif buildPrecompiledPrelude dir keyDir compileHalf preludeText then
-                                pchMemo.[memoKey] <- PchReady prelude
+                                pchMemo[memoKey] <- PchReady prelude
                                 Some (memoKey, prelude)
                             else
-                                pchMemo.[memoKey] <- PchUnusable
+                                pchMemo[memoKey] <- PchUnusable
                                 None)
         with _ -> None
 
@@ -1233,11 +1338,11 @@ let private notePreludeOnlyFailure (key: string) : unit =
     if strikes >= pchMaxStrikes then
         match pchMemo.TryGetValue key with
         | true, PchReady p ->
-            pchMemo.[key] <- PchUnusable
+            pchMemo[key] <- PchUnusable
             (try File.Delete (p + ".gch") with _ -> ())
             if exeCacheVerbose () then
                 eprintfn "[cache] pch dropped %s after %d failures" (Path.GetFileName (Path.GetDirectoryName p)) strikes
-        | _ -> pchMemo.[key] <- PchUnusable
+        | _ -> pchMemo[key] <- PchUnusable
 
 /// Compile a C++ file with g++. `extraLinkInputs` are appended after the
 /// source (linker order) -- e.g. the hybrid mpi+cuda build passes the
@@ -1251,11 +1356,11 @@ let private notePreludeOnlyFailure (key: string) : unit =
 /// BLAS/LAPACK, cuBLAS device half) is a substring sniff of that same text, so
 /// passing it avoids reading the file back off disk. `None` reads it ONCE and
 /// reuses that one read for all four sniffs.
-let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string list) (cppFile: string) (outputDir: string) : Result<string, string> =
+let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string list) (cppFile: string) (outputDir: string) : Result<string, BuildFailure> =
     if CodeGen.memcheckEnabled () then compileCppMemcheck srcText extraLinkInputs cppFile outputDir else
     try
         let exeExt = Platforms.exeExtension
-        let exeFile = Path.ChangeExtension(cppFile, exeExt)
+        let exeFile = Blade.Nullness.changeExtension cppFile exeExt
         
         let cppFullPath = Path.GetFullPath(cppFile)
         let exeFullPath = Path.GetFullPath(exeFile)
@@ -1300,7 +1405,7 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
         let netcdfFlags =
             if not needsNetcdf then ""
             else
-                (match Toolchain.get "NETCDF_DIR" with
+                (match Toolchain.get Knobs.netcdfDir.Name with
                  | None -> " -lnetcdf"
                  | Some dir ->
                      let incFlag = sprintf " -I\"%s\"" (Path.Combine(dir, "include"))
@@ -1354,7 +1459,7 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
                 buildCublasDevice cppFullPath |> Result.map (fun lib -> [lib])
             else Ok []
         match deviceBuild with
-        | Error e -> Error $"cuBLAS device build failed:\n{e}"
+        | Error e -> Error (BuildFailure.cublasDeviceFailed e)
         | Ok deviceInputs ->
 
         let extraFlags = (extraLinkInputs @ deviceInputs) |> List.map (fun p -> $" \"{Path.GetFullPath p}\"") |> String.concat ""
@@ -1411,14 +1516,14 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
         | _ ->
 
         // One g++ process: Error = it timed out; Ok = (exit code, its output).
-        let runGpp (gppArgs: string) : Result<int * string, string> =
+        let runGpp (gppArgs: string) : Result<int * string, BuildFailure> =
             let psi = ProcessStartInfo("g++", gppArgs)
             psi.RedirectStandardOutput <- true
             psi.RedirectStandardError <- true
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
 
-            use proc = Process.Start(psi)
+            use proc = Blade.Nullness.startProcess psi
             // Drain both streams on dedicated threads -- never the thread pool (Runtime.readToEndOffPool)
             let stdoutTask = Blade.Runtime.readToEndOffPool proc.StandardOutput
             let stderrTask = Blade.Runtime.readToEndOffPool proc.StandardError
@@ -1428,7 +1533,7 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
             // at 65536 cells) can legitimately push g++ this long under -O3.
             if not (proc.WaitForExit(300000)) then
                 (try proc.Kill() with _ -> ())
-                Error "Compilation timed out after 300s"
+                Error (BuildFailure.gppTimedOut ())
             else
                 let stdout = stdoutTask.Result
                 let stderr = stderrTask.Result
@@ -1473,34 +1578,31 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
              | None -> ())
             Ok exeFullPath
         | Ok (exitCode, allOutput) ->
-            if String.IsNullOrWhiteSpace allOutput then
-                Error $"Compilation failed (exit {exitCode}) with no output. Command: g++ {args}"
-            else
-                Error $"Compilation failed (exit {exitCode}):\n{allOutput}\nCommand: g++ {args}"
+            Error (BuildFailure.gppFailed exitCode allOutput args)
     with ex ->
-        Error $"Compilation exception: {ex.Message}\n{ex.StackTrace}"
+        Error (BuildFailure.gppException ex)
 
 /// `compileCppWithExtraSource` for a caller that does not hold the generated
 /// source in memory (it is read back off disk, once).
-let compileCppWithExtra (extraLinkInputs: string list) (cppFile: string) (outputDir: string) : Result<string, string> =
+let compileCppWithExtra (extraLinkInputs: string list) (cppFile: string) (outputDir: string) : Result<string, BuildFailure> =
     compileCppWithExtraSource None extraLinkInputs cppFile outputDir
 
 /// Compile a C++ file with g++ (no extra link inputs), passing the generated
 /// source the caller just wrote so the backend sniffs need no disk read.
-let compileCppSource (srcText: string option) (cppFile: string) (outputDir: string) : Result<string, string> =
+let compileCppSource (srcText: string option) (cppFile: string) (outputDir: string) : Result<string, BuildFailure> =
     compileCppWithExtraSource srcText [] cppFile outputDir
 
 /// Compile a C++ file with g++ (no extra link inputs).
-let compileCpp (cppFile: string) (outputDir: string) : Result<string, string> =
+let compileCpp (cppFile: string) (outputDir: string) : Result<string, BuildFailure> =
     compileCppWithExtraSource None [] cppFile outputDir
 
 /// Compile a CUDA (.cu) file with nvcc. nvcc auto-selects the host compiler
 /// (cl.exe on Windows, g++ on Linux). Host-side warning flags are passed
 /// through with -Xcompiler. Mirrors compileCpp's subprocess machinery.
-let compileCuda (cuFile: string) (outputDir: string) : Result<string, string> =
+let compileCuda (cuFile: string) (_outputDir: string) : Result<string, BuildFailure> =
     try
         let exeExt = Platforms.exeExtension
-        let exeFile = Path.ChangeExtension(cuFile, exeExt)
+        let exeFile = Blade.Nullness.changeExtension cuFile exeExt
         let cuFullPath = Path.GetFullPath(cuFile)
         let exeFullPath = Path.GetFullPath(exeFile)
 
@@ -1518,13 +1620,13 @@ let compileCuda (cuFile: string) (outputDir: string) : Result<string, string> =
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
 
-        use proc = Process.Start(psi)
+        use proc = Blade.Nullness.startProcess psi
         let stdoutTask = Blade.Runtime.readToEndOffPool proc.StandardOutput
         let stderrTask = Blade.Runtime.readToEndOffPool proc.StandardError
 
         if not (proc.WaitForExit(120000)) then
             try proc.Kill() with _ -> ()
-            Error "CUDA compilation timed out after 120s"
+            Error (BuildFailure.nvccTimedOut ())
         else
 
         let stdout = stdoutTask.Result
@@ -1537,19 +1639,16 @@ let compileCuda (cuFile: string) (outputDir: string) : Result<string, string> =
         if proc.ExitCode = 0 then
             Ok exeFullPath
         else
-            if String.IsNullOrWhiteSpace allOutput then
-                Error $"CUDA compilation failed (exit {proc.ExitCode}) with no output. Command: nvcc {args}"
-            else
-                Error $"CUDA compilation failed (exit {proc.ExitCode}):\n{allOutput}"
+            Error (BuildFailure.nvccFailed proc.ExitCode allOutput args)
     with ex ->
-        Error $"CUDA compilation exception: {ex.Message}\n{ex.StackTrace}"
+        Error (BuildFailure.nvccException ex)
 
 /// Compiles a CUDA program split across two files: nvcc compiles the .cu
 /// (device kernels) to an object, g++ compiles the .cpp (host program -- no
 /// CUDA syntax, only an extern "C" prototype) to an object, then nvcc links
 /// both (resolving the CUDA runtime automatically). The extern "C" launch
 /// wrapper is the unmangled boundary symbol both compilers agree on.
-let compileCudaSplit (cuFile: string) (cppFile: string) (outputDir: string) : Result<string, string> =
+let compileCudaSplit (cuFile: string) (cppFile: string) (outputDir: string) : Result<string, BuildFailure> =
     let onWindows = Platforms.os = Platforms.Windows
     let exeExt = Platforms.exeExtension
     let cuFull = Path.GetFullPath(cuFile)
@@ -1557,7 +1656,7 @@ let compileCudaSplit (cuFile: string) (cppFile: string) (outputDir: string) : Re
     let objExt = Platforms.objExtension
     let cuObj = Path.ChangeExtension(cuFull, ".cu" + objExt)
     let cppObj = Path.ChangeExtension(cppFull, ".cpp" + objExt)
-    let exeFull = Path.GetFullPath(Path.Combine(outputDir, Path.GetFileNameWithoutExtension(cppFile) + exeExt))
+    let exeFull = Path.GetFullPath(Path.Combine(outputDir, (Blade.Nullness.fileStem cppFile) + exeExt))
     if onWindows then
         // Windows: pure MSVC toolchain, nvcc-orchestrated -- nvcc drives
         // cl.exe as the host compiler for both halves, then links, keeping
@@ -1601,15 +1700,15 @@ let compileCudaSplit (cuFile: string) (cppFile: string) (outputDir: string) : Re
 /// and the host .cpp takes the g++ path (-fopenmp, -lmsmpi) linking the DLL
 /// directly (MinGW reads DLL export tables, as for netcdf.dll) so no
 /// MS-MPI SDK import lib or cross-ABI object link is needed.
-let compileCudaMpiHybrid (cuFile: string) (cppFile: string) (outputDir: string) : Result<string, string> =
+let compileCudaMpiHybrid (cuFile: string) (cppFile: string) (outputDir: string) : Result<string, BuildFailure> =
     let caps = capabilities.Value
-    if not caps.HasNvcc then Error "Skipped: requires CUDA, nvcc not found"
-    elif caps.Platform = PWindows && not caps.HasCl then Error "Skipped: requires CUDA, cl.exe not found (nvcc host compiler)"
-    elif not caps.HasGpp then Error "Skipped: requires g++, not found"
+    if not caps.HasNvcc then Error (BuildFailure.skipped "requires CUDA, nvcc not found")
+    elif caps.Platform = PWindows && not caps.HasCl then Error (BuildFailure.skipped "requires CUDA, cl.exe not found (nvcc host compiler)")
+    elif not caps.HasGpp then Error (BuildFailure.skipped "requires g++, not found")
     else
         let cuFull = Path.GetFullPath cuFile
         let dllExt = if caps.Platform = PWindows then ".dll" else ".so"
-        let dllFull = Path.Combine(Path.GetFullPath outputDir, Path.GetFileNameWithoutExtension cuFile + "_cuda" + dllExt)
+        let dllFull = Path.Combine(Path.GetFullPath outputDir, Blade.Nullness.fileStem cuFile + "_cuda" + dllExt)
         // /Zc:preprocessor on Windows: CCCL (thrust/complex.h) refuses MSVC's
         // traditional preprocessor (see compileCudaSplit).
         let sharedFlags = cudaSharedHostFlags (caps.Platform = PWindows)
@@ -1665,11 +1764,11 @@ let internal llvmShimDefines () : string =
 /// compile. The identity also enters the executable cache key
 /// (`llvmExeCacheKey`), so a cached exe is never one linked against a
 /// differently-configured shim.
-let internal buildLlvmShim (clang: string) (outputDir: string) : Result<string * string, string> =
+let internal buildLlvmShim (clang: string) (outputDir: string) : Result<string * string, BuildFailure> =
     let dir = Path.GetFullPath outputDir
     let src = Path.Combine(dir, EmitLlvm.shimFileName)
     if not (File.Exists src) then
-        Error $"llvm shim source missing at {src} (EmitLlvm.deployShim should have written it)"
+        Error (BuildFailure.toolMissing "llvm shim" $"llvm shim source missing at {src} (EmitLlvm.deployShim should have written it)")
     else
         let flags = "-c -O2" + llvmShimDefines ()
         let srcText = File.ReadAllText src
@@ -1692,18 +1791,27 @@ let internal buildLlvmShim (clang: string) (outputDir: string) : Result<string *
         else
             // Compile beside the final name and move into place, so a compile
             // killed half way never leaves a truncated object under a name
-            // the next build would trust.
-            let tmp = obj + $".{Environment.ProcessId}.tmp"
+            // the next build would trust. The private name is unique per
+            // BUILD, not per process: the parallel corpus runner builds the
+            // first few programs of a directory at once, in one process.
+            let tmp = obj + "." + Guid.NewGuid().ToString("N") + ".tmp"
             let args = $"{flags} -o \"{tmp}\" \"{src}\""
             match runProc clang args 120000 with
             | Error e ->
                 (try File.Delete tmp with _ -> ())
                 Error e
             | Ok () ->
+                // Never over an object already there: the name is the content's
+                // identity, so the build that got there first placed the same
+                // object, and a linker may have it open (replacing it then is
+                // "access denied" on Windows, which failed the program).
                 try
-                    File.Move(tmp, obj, true)
+                    File.Move(tmp, obj, false)
                     Ok (obj, identity)
-                with ex -> Error $"llvm shim object could not be placed at {obj}: {ex.Message}"
+                with ex ->
+                    (try File.Delete tmp with _ -> ())
+                    if File.Exists obj then Ok (obj, identity)
+                    else Error (BuildFailure.fileStepFailed obj ex.Message $"llvm shim object could not be placed at {obj}: {ex.Message}")
 
 /// What `-march=native` ACTUALLY SELECTED for one clang on this machine,
 /// hashed -- the LLVM lane's twin of `nativeTargetIdentity`, and missing from
@@ -1734,7 +1842,7 @@ let private clangNativeTargetIdentity (clang: string) : string =
             psi.RedirectStandardError <- true
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
-            use proc = Process.Start(psi)
+            use proc = Blade.Nullness.startProcess psi
             proc.StandardInput.Close()
             Blade.Runtime.readToEndOffPool proc.StandardOutput |> ignore
             let err = Blade.Runtime.readToEndOffPool proc.StandardError
@@ -1825,17 +1933,17 @@ let private llvmTilesKey (clang: string) (flags: string) (srcText: string) (hdrT
 /// Build (or reuse) the tile-core object in `outputDir` for the CURRENT
 /// policy, returning its path and its key. Expects EmitLlvm.deployShim to have
 /// written blade_llvm_tiles.c and blade_tiles.h beside the `.ll`.
-let buildLlvmTilesObject (clang: string) (outputDir: string) : Result<string * string, string> =
+let buildLlvmTilesObject (clang: string) (outputDir: string) : Result<string * string, BuildFailure> =
     let dir = Path.GetFullPath outputDir
     let src = Path.Combine(dir, EmitLlvm.tilesSourceFileName)
     let hdr = Path.Combine(dir, EmitLlvm.tilesHeaderFileName)
     if not (File.Exists src) || not (File.Exists hdr) then
-        Error $"llvm tile core source missing at {src} (EmitLlvm.deployShim should have written it)"
+        Error (BuildFailure.toolMissing "llvm tile core" $"llvm tile core source missing at {src} (EmitLlvm.deployShim should have written it)")
     else
         let flags = llvmTilesFlags ()
         let key = llvmTilesKey clang flags (File.ReadAllText src) (File.ReadAllText hdr)
         let obj =
-            Path.Combine(dir, Path.GetFileNameWithoutExtension EmitLlvm.tilesSourceFileName
+            Path.Combine(dir, Blade.Nullness.fileStem EmitLlvm.tilesSourceFileName
                               + "-" + key.Substring(0, 16) + Platforms.objExtension)
         if File.Exists obj then Ok (obj, key)
         else
@@ -1848,7 +1956,7 @@ let buildLlvmTilesObject (clang: string) (outputDir: string) : Result<string * s
                 (try File.Move(tmp, obj, true) with _ -> ())
                 if File.Exists obj then Ok (obj, key)
                 elif File.Exists tmp then Ok (tmp, key)
-                else Error $"llvm tile core object vanished after compiling {src}"
+                else Error (BuildFailure.fileStepFailed obj "vanished" $"llvm tile core object vanished after compiling {src}")
 
 /// Compile and link a `.ll` the LLVM lane emitted into an executable.
 ///
@@ -1861,13 +1969,13 @@ let buildLlvmTilesObject (clang: string) (outputDir: string) : Result<string * s
 /// Cached like the g++ lane (same directory, same BLADE_EXE_CACHE gate, same
 /// eviction) so a rebuild of unchanged source is a file copy on both lanes —
 /// the plan's "no exe cache inverts the 4.5x on warm rebuilds" gap, closed.
-let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, string> =
+let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, BuildFailure> =
     match resolveClang () with
-    | None -> Error "Skipped: BLADE_LLVM is on but no clang was found (set BLADE_LLVM_CLANG)"
+    | None -> Error (BuildFailure.skipped "BLADE_LLVM is on but no clang was found (set BLADE_LLVM_CLANG)")
     | Some clang ->
         let dir = Path.GetFullPath outputDir
         let llFull = Path.GetFullPath llFile
-        let exeFull = Path.Combine(dir, Path.GetFileNameWithoutExtension llFile + Platforms.exeExtension)
+        let exeFull = Path.Combine(dir, Blade.Nullness.fileStem llFile + Platforms.exeExtension)
         // The tile core (M6) links only into programs that call it; its key
         // joins the exe cache key below (the object path in `args` lives in a
         // per-run directory, so the KEY is what identifies it).
@@ -1913,31 +2021,31 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, str
 
 /// Compiles a generated source file according to its backend requirement,
 /// resolved against the environment's capabilities. A skip is reported as
-/// `Error "Skipped: <reason>"` so downstream skip handling recognizes it.
+/// `Error (Skipped <reason>)`, which downstream skip handling reads with `BuildFailure.isSkip`.
 /// `srcText` is the generated source the caller just wrote to `srcFile`, when
 /// it still holds it; the g++ arm uses it instead of reading the file back.
-let compileForBackendSource (srcText: string option) (caps: Capabilities) (req: BackendReq) (srcFile: string) (outputDir: string) : Result<string, string> =
+let compileForBackendSource (srcText: string option) (caps: Capabilities) (req: BackendReq) (srcFile: string) (outputDir: string) : Result<string, BuildFailure> =
     match resolveCompile caps req with
     | UseGpp          -> compileCppSource srcText srcFile outputDir
     // ASan cannot instrument device code, and nvcc's host-side ASan story on
     // Windows is unsupported; a memcheck run of a CUDA-emitting program is a
     // skip, not a silently-uninstrumented build.
     | UseNvcc when CodeGen.memcheckEnabled () ->
-        Error "Skipped: memcheck does not support the CUDA backend"
+        Error (BuildFailure.skipped "memcheck does not support the CUDA backend")
     | UseNvcc         -> compileCuda srcFile outputDir
-    | SkipCompile why -> Error ("Skipped: " + why)
+    | SkipCompile why -> Error (BuildFailure.skipped why)
 
 /// `compileForBackendSource` for a caller without the source in memory.
-let compileForBackend (caps: Capabilities) (req: BackendReq) (srcFile: string) (outputDir: string) : Result<string, string> =
+let compileForBackend (caps: Capabilities) (req: BackendReq) (srcFile: string) (outputDir: string) : Result<string, BuildFailure> =
     match resolveCompile caps req with
     | UseGpp          -> compileCpp srcFile outputDir
     // ASan cannot instrument device code, and nvcc's host-side ASan story on
     // Windows is unsupported; a memcheck run of a CUDA-emitting program is a
     // skip, not a silently-uninstrumented build.
     | UseNvcc when CodeGen.memcheckEnabled () ->
-        Error "Skipped: memcheck does not support the CUDA backend"
+        Error (BuildFailure.skipped "memcheck does not support the CUDA backend")
     | UseNvcc         -> compileCuda srcFile outputDir
-    | SkipCompile why -> Error ("Skipped: " + why)
+    | SkipCompile why -> Error (BuildFailure.skipped why)
 
 
 /// Windows: make a launched program resolve netcdf.dll's dependency set from
@@ -1950,12 +2058,12 @@ let compileForBackend (caps: Capabilities) (req: BackendReq) (srcFile: string) (
 /// dependency set win. Read per call, like the other environment gates.
 let private prependNetcdfBin (psi: ProcessStartInfo) =
     if Platforms.os = Platforms.Windows then
-        match Toolchain.get "NETCDF_DIR" with
+        match Toolchain.get Knobs.netcdfDir.Name with
         | Some dir when dir <> "" ->
             let bin = Path.Combine(dir, "bin")
             if Directory.Exists bin then
                 let cur = match psi.Environment.TryGetValue "PATH" with | true, v -> v | _ -> ""
-                psi.Environment.["PATH"] <- bin + ";" + cur
+                psi.Environment["PATH"] <- bin + ";" + cur
         | _ -> ()
 
 /// Name the way a compiled program DIED, from its exit code, or None for an
@@ -1969,6 +2077,9 @@ let private prependNetcdfBin (psi: ProcessStartInfo) =
 /// as 128 + signo. STATUS_ILLEGAL_INSTRUCTION is worth its hint: the usual
 /// cause is an executable built with -march=native (the default) running on a
 /// different CPU, e.g. a stale exe-cache entry or a copied binary.
+/// The advice under a BL8017 report (the compiled program's own line, or describeCrashExit's).
+let private stackOverflowNote =
+    "  = note: bound the recursion's depth, or write the sequential structure as a recursive array (`let rec`) or a fold"
 let describeCrashExit (exitCode: int) : string option =
     let nt (name: string) (hint: string) =
         let hex = (uint32 exitCode).ToString("X8")
@@ -1978,7 +2089,14 @@ let describeCrashExit (exitCode: int) : string option =
         | 0xC0000005u -> nt "STATUS_ACCESS_VIOLATION" ""
         | 0xC0000094u -> nt "STATUS_INTEGER_DIVIDE_BY_ZERO" ""
         | 0xC0000095u -> nt "STATUS_INTEGER_OVERFLOW" ""
-        | 0xC00000FDu -> nt "STATUS_STACK_OVERFLOW" ""
+        // The program's own recursion ran out of stack: the interpreter's BL8017 panic, said by the
+        // OS. On Windows the compiled program reports it itself first, naming the function its
+        // shadow stack holds (blade_runtime.hpp / blade_llvm_shim.c, a vectored handler installed at
+        // start: nothing per call); describeCrashExitAfter then adds only the note. This line is the
+        // report when the program could not (another thread, a CUDA program, a build without it).
+        | 0xC00000FDu ->
+            Some ($"error[BL8017]: {StackGuard.programOverflowMessage} (STATUS_STACK_OVERFLOW, 0xC00000FD)\n"
+                  + stackOverflowNote)
         | 0xC000001Du ->
             nt "STATUS_ILLEGAL_INSTRUCTION"
                 " -- usually an executable built for another CPU (-march=native; set BLADE_MARCH or clear the exe cache)"
@@ -2003,11 +2121,19 @@ let describeCrashExit (exitCode: int) : string option =
         | 139 -> sg "SIGSEGV"
         | _ -> None
 
+/// describeCrashExit, given what the program wrote: a program that already reported its own stack
+/// overflow (the `error[BL8017]` line of its vectored handler, naming the function) gets only the note,
+/// so the sentence is never printed twice.
+let describeCrashExitAfter (exitCode: int) (programOutput: string) : string option =
+    if Platforms.os = Platforms.Windows && uint32 exitCode = 0xC00000FDu
+       && programOutput.Contains "error[BL8017]: " then
+        Some (stackOverflowNote.TrimStart() + " (STATUS_STACK_OVERFLOW, 0xC00000FD)")
+    else describeCrashExit exitCode
 /// Run a compiled executable with an explicit working directory. `blade run`
 /// builds in a private scratch directory but runs the program where its SOURCE
 /// lives, so relative data paths keep resolving exactly as they did when the
 /// executable was written beside the source.
-let runExecutableIn (cwd: string) (exeFile: string) : Result<int * string, string> =
+let runExecutableIn (cwd: string) (exeFile: string) : Result<int * string, BuildFailure> =
     try
         let exeFullPath = Path.GetFullPath(exeFile)
         let psi = ProcessStartInfo(exeFullPath)
@@ -2018,7 +2144,7 @@ let runExecutableIn (cwd: string) (exeFile: string) : Result<int * string, strin
         psi.WorkingDirectory <- cwd
         prependNetcdfBin psi
         
-        use proc = Process.Start(psi)
+        use proc = Blade.Nullness.startProcess psi
         // Drain both streams on dedicated threads -- never the thread pool (Runtime.readToEndOffPool)
         let stdoutTask = Blade.Runtime.readToEndOffPool proc.StandardOutput
         let stderrTask = Blade.Runtime.readToEndOffPool proc.StandardError
@@ -2058,17 +2184,16 @@ let runExecutableIn (cwd: string) (exeFile: string) : Result<int * string, strin
                     let lines =
                         text.Replace("\r\n", "\n").Split('\n')
                         |> Array.filter (fun l -> l.Trim() <> "")
-                    $"{lines.Length} line(s) of {label}, last: {(lines.[lines.Length - 1].Trim())}"
-            Error (sprintf "Execution timed out after %ds (%s; %s)"
-                       (timeoutMs / 1000)
-                       (describe "stdout" (grab stdoutTask))
-                       (describe "stderr" (grab stderrTask)))
+                    $"{lines.Length} line(s) of {label}, last: {(lines[lines.Length - 1].Trim())}"
+            let printedOut = describe "stdout" (grab stdoutTask)
+            let printedErr = describe "stderr" (grab stderrTask)
+            Error (BuildFailure.runTimedOut (timeoutMs / 1000) $"{printedOut}; {printedErr}")
     with ex ->
-        Error $"Execution exception: {ex.Message}"
+        Error (BuildFailure.runException ex.Message)
 
 /// Run a compiled executable in its own directory (the harness contract).
-let runExecutable (exeFile: string) : Result<int * string, string> =
-    runExecutableIn (Path.GetDirectoryName(Path.GetFullPath exeFile)) exeFile
+let runExecutable (exeFile: string) : Result<int * string, BuildFailure> =
+    runExecutableIn (match Blade.Nullness.directoryOf (Path.GetFullPath exeFile) with Some d -> d | None -> Blade.Failure.unreachable "build" $"the executable {exeFile} has no directory") exeFile
 
 // MPI launch support (mpiexec resolution + wrapped execution)
 
@@ -2084,8 +2209,8 @@ let mpiexecPath : Lazy<string option> =
             try
                 let v =
                     match scope with
-                    | Some s -> Environment.GetEnvironmentVariable("MSMPI_BIN", s)
-                    | None -> (match Toolchain.get "MSMPI_BIN" with Some d -> d | None -> null)
+                    | Some s -> Knobs.rawInScope Knobs.msmpiBin s
+                    | None -> (match Toolchain.get Knobs.msmpiBin.Name with Some d -> d | None -> null)
                 match v with
                 | null | "" -> None
                 | d -> Some (Path.Combine(d, mpiexecName))
@@ -2118,7 +2243,7 @@ let hasMpiLink : Lazy<bool> =
             psi.RedirectStandardError <- true
             psi.UseShellExecute <- false
             psi.CreateNoWindow <- true
-            use proc = Process.Start(psi)
+            use proc = Blade.Nullness.startProcess psi
             proc.StandardOutput.ReadToEnd() |> ignore
             proc.StandardError.ReadToEnd() |> ignore
             proc.WaitForExit(30000) |> ignore
@@ -2128,9 +2253,9 @@ let hasMpiLink : Lazy<bool> =
 /// Run a compiled MPI executable under `mpiexec -n <ranks>`. Same
 /// stream/timeout discipline as runExecutable; mpiexec propagates a failing
 /// rank's exit code. 60s timeout (multi-process startup is slower than a bare exe).
-let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int * string, string> =
+let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int * string, BuildFailure> =
     match mpiexecPath.Value with
-    | None -> Error $"mpiexec not found ({Platforms.mpiRuntimeHint})"
+    | None -> Error (BuildFailure.toolMissing "mpiexec" $"mpiexec not found ({Platforms.mpiRuntimeHint})")
     | Some mpiexec ->
         try
             let exeFullPath = Path.GetFullPath(exeFile)
@@ -2141,7 +2266,7 @@ let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cwd
             prependNetcdfBin psi
-            use proc = Process.Start(psi)
+            use proc = Blade.Nullness.startProcess psi
             let stdoutTask = Blade.Runtime.readToEndOffPool proc.StandardOutput
             let stderrTask = Blade.Runtime.readToEndOffPool proc.StandardError
             if proc.WaitForExit(60000) then
@@ -2151,13 +2276,13 @@ let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int
                 Ok (proc.ExitCode, output)
             else
                 try proc.Kill() with _ -> ()
-                Error "Execution timed out after 60s (mpiexec)"
+                Error (BuildFailure.mpiRunTimedOut ())
         with ex ->
-            Error $"Execution exception: {ex.Message}"
+            Error (BuildFailure.runException ex.Message)
 
 /// `runExecutableMpiIn` in the executable's own directory.
-let runExecutableMpi (ranks: int) (exeFile: string) : Result<int * string, string> =
-    runExecutableMpiIn (Path.GetDirectoryName(Path.GetFullPath exeFile)) ranks exeFile
+let runExecutableMpi (ranks: int) (exeFile: string) : Result<int * string, BuildFailure> =
+    runExecutableMpiIn (match Blade.Nullness.directoryOf (Path.GetFullPath exeFile) with Some d -> d | None -> Blade.Failure.unreachable "build" $"the executable {exeFile} has no directory") ranks exeFile
 
 /// Sanitize a generated artifact name (cross-platform). Existing ASCII names
 /// retain their spelling. Native Windows toolchains can change Unicode argv

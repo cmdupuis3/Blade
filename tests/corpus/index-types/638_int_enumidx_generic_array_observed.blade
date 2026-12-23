@@ -1,8 +1,8 @@
-// TEST: A generic callee that observes its parameter is handed an array of R as keys
+// TEST: A generic callee that observes its parameter computes on the written values of an array of R
 // ============================================================================
 // R3: the scalar rule of index-types/503 one level up -- a generic function
 // whose body computes on its parameter's values gets an array of R values as
-// its KEYS (an Int64 instance). A defect fixed: `x == 100` at an array of R
+// its written values (the callee checked at the array of R, design-finding note 8). A defect fixed: `x == 100` at an array of R
 // compared each POSITION with 100 (the base computed [false, false, false]).
 // A callee that only passes the values on keeps them as R.
 // ============================================================================

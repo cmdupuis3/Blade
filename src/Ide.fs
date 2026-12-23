@@ -213,6 +213,19 @@ type private KernelIdeInfo = {
     KMinRanks: (string * int) list
 }
 
+// One declared symmetry claim and its verdict (TypeCheckIde.ClaimVerdicts):
+// span-keyed like a kernel, at the kernel or the function's name.
+type private ClaimIdeInfo = {
+    CLLine: int
+    CLCol: int
+    CLEndLine: int
+    CLEndCol: int
+    CLOwner: string
+    CLClaim: string
+    CLVerdict: string
+    CLReason: string
+}
+
 // references[]: one entry per BINDER, with the span of its name token and the
 // spans of every use that resolves to it. Keyed internally by the binder's
 // IRId, never by name -- which is exactly what makes two shadowing `x`s two
@@ -292,7 +305,7 @@ let noEnvelope : Envelope = { Id = None; Tier = None; Windows = None }
 
 let private renderJson (env: Envelope) (diags: Diag list) (bindings: BindingInfo list) (providers: ProviderInfo list)
                        (deduced: DeducedInfo list) (calls: CallInfo list)
-                       (kernels: KernelIdeInfo list) (references: RefInfo list) =
+                       (kernels: KernelIdeInfo list) (references: RefInfo list) (claims: ClaimIdeInfo list) =
     let sb = StringBuilder()
     sb.Append '{' |> ignore
     match env.Id with
@@ -497,6 +510,15 @@ let private renderJson (env: Envelope) (diags: Diag list) (bindings: BindingInfo
             if j > 0 then sb.Append ',' |> ignore
             appendRefSpan u)
         sb.Append "]}" |> ignore)
+    // One entry per declared symmetry claim, with its verdict and reason.
+    sb.Append "],\"claims\":[" |> ignore
+    claims
+    |> List.iteri (fun i c ->
+        if i > 0 then sb.Append ',' |> ignore
+        sb.AppendFormat(
+            "{{\"line\":{0},\"col\":{1},\"endLine\":{2},\"endCol\":{3},\"owner\":\"{4}\",\"claim\":\"{5}\",\"verdict\":\"{6}\",\"reason\":\"{7}\"}}",
+            c.CLLine, c.CLCol, c.CLEndLine, c.CLEndCol,
+            jsonEscape c.CLOwner, jsonEscape c.CLClaim, jsonEscape c.CLVerdict, jsonEscape c.CLReason) |> ignore)
     sb.Append "]}" |> ignore
     sb.ToString()
 
@@ -504,7 +526,7 @@ let private renderJson (env: Envelope) (diags: Diag list) (bindings: BindingInfo
 /// produce. The certificate producers reset their channel on the way in,
 /// so a test cannot observe a staged fact through `ideCheck` end to end.
 let deducedJsonForTests () : string =
-    renderJson noEnvelope [] [] [] (certFactRecords ()) [] [] []
+    renderJson noEnvelope [] [] [] (certFactRecords ()) [] [] [] []
 
 // Type rendering
 
@@ -584,7 +606,7 @@ let rec hasInfer (t: IRType) : bool =
     | IRTInfer _ -> true
     | IRTTuple ts -> ts |> List.exists hasInfer
     | IRTComputation t | IRTPoly (t, _)
-    | IRTUnitAnnotated (t, _) | IRTIdxTagged (t, _) -> hasInfer t
+    | Tagged t -> hasInfer t
     | IRTDist (_, elem, _) -> hasInfer elem
     | IRTLoop lt ->
         (lt.ArrayTypes |> List.exists hasInfer)
@@ -652,7 +674,7 @@ let private typeVarPool =
 /// `seed` pre-names inference ids recovered from source annotations.
 let abstractRenderer (seed: (int * string) seq) : IRType -> string =
     let named = Dictionary<int, string>()
-    for (id, n) in seed do named.[id] <- n
+    for (id, n) in seed do named[id] <- n
     let used = HashSet<string>(named.Values)
     let nameOf id =
         match named.TryGetValue id with
@@ -660,7 +682,7 @@ let abstractRenderer (seed: (int * string) seq) : IRType -> string =
         | _ ->
             let n = typeVarPool |> Seq.find (fun c -> not (used.Contains c))
             used.Add n |> ignore
-            named.[id] <- n
+            named[id] <- n
             n
     fun t -> ppType (if hasInfer t then nameInfers nameOf t else t)
 
@@ -857,7 +879,7 @@ let private collectCalls (tp: TypedProgram) : CallInfo list =
 /// called inside a function can still type its operands.
 let private moduleBindingTypes (tp: TypedProgram) : Map<string, IRType> =
     let acc = Dictionary<string, IRType>()
-    let addLocal (n: string) (t: IRType) = if not (acc.ContainsKey n) then acc.[n] <- t
+    let addLocal (n: string) (t: IRType) = if not (acc.ContainsKey n) then acc[n] <- t
     let rec localsOf (stmts: TypedStmt list) =
         for s in stmts do
             match s with
@@ -878,8 +900,8 @@ let private moduleBindingTypes (tp: TypedProgram) : Map<string, IRType> =
         for d in m.Decls do
             match d with
             | TDeclLet b | TDeclStatic b ->
-                acc.[b.Name] <- b.Type
-                for (n, _, t) in b.SubBindings do acc.[n] <- t
+                acc[b.Name] <- b.Type
+                for (n, _, t) in b.SubBindings do acc[n] <- t
             | _ -> ()
     for m in tp.Modules do
         for d in m.Decls do
@@ -906,7 +928,7 @@ let private surfaceAliases (prog: Ast.Program) : Map<string, string> =
     let acc = Dictionary<string, string>()
     let consider (qn: string list) (aliasOpt: string option) =
         match List.tryLast qn with
-        | Some m when m = "ppl" || m = "ml" -> acc.[defaultArg aliasOpt m] <- m
+        | Some m when m = "ppl" || m = "ml" -> acc[defaultArg aliasOpt m] <- m
         | _ -> ()
     for m in prog.Modules do
         for imp in m.Imports do consider imp.Module imp.Alias
@@ -925,7 +947,7 @@ let private mlGeneratedArgs (tp: TypedProgram) : Map<(int * int * int * int), IR
         (match te.Kind with
          | TExprApp ({ Kind = TExprVar (fn, _, _) }, args)
              when fn.StartsWith "__ml" && te.Span.StartLine > 0 ->
-             acc.[clampSpan te.Span] <- (args |> List.map _.Type)
+             acc[clampSpan te.Span] <- (args |> List.map _.Type)
          | _ -> ())
         for c in Blade.TypeCheck.typedExprChildren te do walk c
     for m in tp.Modules do
@@ -987,7 +1009,7 @@ let private collectFormerCalls (prog: Ast.Program) (tp: TypedProgram) : CallInfo
                             match argType a with
                             | Some s -> s
                             | None when offset >= 0 && i >= offset ->
-                                render generated.[i - offset]
+                                render generated[i - offset]
                             | None -> "_"
                         yield { CName = op; CLine = line; CCol = col
                                 CEndLine = endLine; CEndCol = endCol
@@ -1012,7 +1034,7 @@ let private docAbove (lines: string[]) (line: int) : string =
     let mutable i = line - 2   // 0-based index of the line above the binding
     let mutable go = true
     while go && i >= 0 do
-        let t = lines.[i].TrimStart()
+        let t = lines[i].TrimStart()
         if t.StartsWith "//" then
             acc.Add(t.TrimStart('/').Trim())
             i <- i - 1
@@ -1038,7 +1060,7 @@ let private paramDocIn (doc: string) (pname: string) : string =
         doc.Split('\n')
         |> Array.tryPick (fun l ->
             let m = re.Match l
-            if m.Success then Some (m.Groups.[1].Value.Trim()) else None)
+            if m.Success then Some (m.Groups[1].Value.Trim()) else None)
         |> Option.defaultValue ""
 
 // Untyped-side span collection: (scopeKey, name, span, kind option) in
@@ -1083,7 +1105,7 @@ let private locateName (lines: string[]) (region: Span) (name: string) : Span op
         let rec scan (ln: int) =
             if ln > endLine || ln > lines.Length then None
             else
-                let raw = lines.[ln - 1]
+                let raw = lines[ln - 1]
                 let uncommented = match raw.IndexOf "//" with
                                   | -1 -> raw
                                   | i -> raw.Substring(0, i)
@@ -1194,7 +1216,7 @@ let private parityClauses (names: string list) (parities: Blade.Deduce.Parity li
     let mutable i = 0
     while i < parArr.Length do
         let kw =
-            match parArr.[i] with
+            match parArr[i] with
             | Blade.Deduce.PInv -> Some "comm"
             | Blade.Deduce.PNeg -> Some "anticomm"
             // PConj (Hermitian, f(y,x) = conj(f(x,y))) has no writable
@@ -1205,10 +1227,10 @@ let private parityClauses (names: string list) (parities: Blade.Deduce.Parity li
         | None -> i <- i + 1
         | Some kw ->
             let mutable j = i
-            while j + 1 < parArr.Length && parArr.[j + 1] = parArr.[i] do j <- j + 1
+            while j + 1 < parArr.Length && parArr[j + 1] = parArr[i] do j <- j + 1
             // Pairs i..j span params i..j+1.
             if j + 1 < nameArr.Length then
-                let group = [ for x in i .. j + 1 -> nameArr.[x] ]
+                let group = [ for x in i .. j + 1 -> nameArr[x] ]
                 if group |> List.forall (fun n -> not (n.StartsWith "__")) then
                     clauses.Add($"""{kw}({(String.concat ", " group)})""")
             i <- j + 1
@@ -1320,13 +1342,13 @@ let private collectTypedBindings (srcFuncs: Map<string, FunctionDecl>) (tp: Type
             f.Params
             |> List.mapi (fun i p ->
                 let minRank =
-                    if srcAnnotated.[i] then None
+                    if srcAnnotated[i] then None
                     else
                         match p.Type with
                         | ArrayElem arr when not arr.IndexTypes.IsEmpty ->
                             Some arr.IndexTypes.Length
                         | _ -> None
-                (p.Name, pp p.Type, minRank, srcDefaults.[i]))
+                (p.Name, pp p.Type, minRank, srcDefaults[i]))
         let ret = pp f.ReturnType
         let kind = if f.IsStatic then "static function" else "function"
         let deducedComm =
@@ -1350,7 +1372,7 @@ let private collectTypedBindings (srcFuncs: Map<string, FunctionDecl>) (tp: Type
             match d with
             | TDeclLet b ->
                 add "" b.Name "let" (ppVal (bindingType b))
-                moduleLets.[b.Name] <- b.Type
+                moduleLets[b.Name] <- b.Type
                 for (n, _, t) in b.SubBindings do add "" n "let" (ppVal t)
             | TDeclStatic b ->
                 add "" b.Name "static" (ppVal b.Type)
@@ -1383,7 +1405,7 @@ let private providerAliases (prog: Ast.Program) : Map<string, string> =
     let consider (qn: string list) (aliasOpt: string option) =
         match List.tryLast qn with
         | Some modName when (Blade.ProviderRegistry.tryFind modName).IsSome ->
-            acc.[defaultArg aliasOpt modName] <- modName
+            acc[defaultArg aliasOpt modName] <- modName
         | _ -> ()
     for m in prog.Modules do
         for imp in m.Imports do consider imp.Module imp.Alias
@@ -1467,10 +1489,10 @@ let private readProvenance (prog: Ast.Program) (aliases: Map<string, string>)
                             // Both directions feed the chase (a write of a
                             // write still names the array's origin); only the
                             // OUTPUT channel splits.
-                            prior.[name] <- pr
+                            prior[name] <- pr
                             (match dir with
-                             | ProvRead -> reads.[name] <- pr
-                             | ProvWrite -> writes.[name] <- pr)
+                             | ProvRead -> reads[name] <- pr
+                             | ProvWrite -> writes[name] <- pr)
                         | None -> ()
                     | _ -> ()
                 | _ -> ()
@@ -1509,7 +1531,8 @@ let private collectProviderStores (prog: Ast.Program) : ProviderInfo list =
             Some { Store = store; Alias = alias; Provider = provider; Path = path
                    PLine = line; PCol = col
                    IndexTypes = idxTypes; Dims = membersOf "dims"; Vars = membersOf "vars" }
-        with _ -> None
+        // An internal failure reaches the listed abstention around the whole collector (sideInfo).
+        with ex when not (Blade.StackGuard.isInternal ex) -> None
     [ for m in prog.Modules do
         for ld in m.Decls do
             match ld.Value with
@@ -1549,7 +1572,7 @@ let private joinBindings (prog: Ast.Program) (tp: TypedProgram) (sourceLines: st
         | _ ->
             let q = Queue<Span * string option>()
             q.Enqueue((span, kindOpt))
-            spans.[key] <- q
+            spans[key] <- q
     // Memoize doc blocks per source line: params share their function's line
     // (param-level spans don't exist), so the block is fetched repeatedly.
     let docCache = Dictionary<int, string>()
@@ -1558,7 +1581,7 @@ let private joinBindings (prog: Ast.Program) (tp: TypedProgram) (sourceLines: st
         | true, d -> d
         | _ ->
             let d = docAbove sourceLines line
-            docCache.[line] <- d
+            docCache[line] <- d
             d
     // Provenance for top-level provider reads (`let x = store.vars.v |>
     // alias.read`) and writes (`let saved = alias.write("out", x)`), attached
@@ -1622,6 +1645,15 @@ let private collectKernels () : KernelIdeInfo list =
                     KDeclaredW = k.KDeclared
                     KMinRanks = k.KRanks } ]
 
+/// One entry per declared symmetry claim (first record per span and clause).
+let private collectClaims () : ClaimIdeInfo list =
+    let seen = HashSet<int * int * string * string>()
+    [ for c in Blade.TypeCheckIde.IdeDeductions.getClaims () do
+        let (line, col, endLine, endCol) = clampSpan c.CSpan
+        if seen.Add((line, col, c.COwner, c.CClaim)) then
+            yield { CLLine = line; CLCol = col; CLEndLine = endLine; CLEndCol = endCol
+                    CLOwner = c.COwner; CLClaim = c.CClaim; CLVerdict = c.CVerdict; CLReason = c.CReason } ]
+
 // References (definition + use spans)
 
 let private refSpanOf (s: Span) : RefSpan =
@@ -1637,7 +1669,7 @@ let private refSpanOf (s: Span) : RefSpan =
 let private nameAt (lines: string[]) (sp: Span) (fallback: string) : string =
     if sp.StartLine < 1 || sp.StartLine > lines.Length || sp.EndLine <> sp.StartLine then fallback
     else
-        let line = lines.[sp.StartLine - 1]
+        let line = lines[sp.StartLine - 1]
         let a = sp.StartCol - 1
         let b = min line.Length (sp.EndCol - 1)
         if a < 0 || b <= a then fallback
@@ -1645,7 +1677,7 @@ let private nameAt (lines: string[]) (sp: Span) (fallback: string) : string =
             let text = line.Substring(a, b - a)
             let isIdent =
                 text.Length > 0
-                && (System.Char.IsLetter text.[0] || text.[0] = '_')
+                && (System.Char.IsLetter text[0] || text[0] = '_')
                 && text |> Seq.forall (fun c -> System.Char.IsLetterOrDigit c || c = '_')
             if isIdent then text else fallback
 
@@ -1675,7 +1707,7 @@ let private collectBinders (prog: Ast.Program) (tp: TypedProgram) (lines: string
         | _ ->
             let q = Queue<Span>()
             q.Enqueue span
-            letSpans.[key] <- q
+            letSpans[key] <- q
     // --- untyped side: name spans, in declaration order
     let rec srcStmts (scope: string) (stmts: Stmt list) (declSpan: Span) =
         for s in stmts do
@@ -1775,18 +1807,19 @@ let private collectVarUses (prog: Ast.Program) (tp: TypedProgram) (instanceOrigi
     // An eta-expanded wrapper and the node it wraps can report the same
     // reference twice; one entry per (binder, position).
     let seen = HashSet<IRId * (int * int * int * int)>()
+    let add (varId: IRId) (span: Span) =
+        let key = clampSpan span
+        if span.StartLine > 0 && not (declSpans.Contains key) && seen.Add((varId, key)) then
+            match acc.TryGetValue varId with
+            | true, xs -> xs.Add span
+            | _ ->
+                let xs = ResizeArray<Span>()
+                xs.Add span
+                acc[varId] <- xs
     let rec walk (te: TypedExpr) =
         (match te.Kind with
-         | TExprVar (name, varId0, _) when te.Span.StartLine > 0 && not (name.StartsWith "__") ->
-             let varId = defaultArg (Map.tryFind varId0 instanceOrigins) varId0
-             let key = clampSpan te.Span
-             if not (declSpans.Contains key) && seen.Add((varId, key)) then
-                 match acc.TryGetValue varId with
-                 | true, xs -> xs.Add te.Span
-                 | _ ->
-                     let xs = ResizeArray<Span>()
-                     xs.Add te.Span
-                     acc.[varId] <- xs
+         | TExprVar (name, varId0, _) when not (name.StartsWith "__") ->
+             add (defaultArg (Map.tryFind varId0 instanceOrigins) varId0) te.Span
          | _ -> ())
         for c in Blade.TypeCheck.typedExprChildren te do walk c
     for m in tp.Modules do
@@ -1796,6 +1829,8 @@ let private collectVarUses (prog: Ast.Program) (tp: TypedProgram) (instanceOrigi
             | TDeclFunction f -> walk f.Body
             | TDeclImpl impl -> for f in impl.Methods do walk f.Body
             | _ -> ()
+    // (a static the checker replaced by its value is a use all the same)
+    for (id, span) in Blade.TypeCheckIde.IdeDeductions.getStaticUses () do add id span
     acc
 
 /// Join binders to their uses. A use bucket whose IRId matches no binder is
@@ -1895,6 +1930,16 @@ let private applyConcrete (concrete: Map<string, string>) (bindings: BindingInfo
                 | Some t when t <> b.TypeStr -> { b with ConcreteType = Some t }
                 | _ -> b)
 
+/// THE CHECK'S SIDE INFORMATION (hovers, provider stores, calls, kernels, references, claims, deduced
+/// facts) as a LISTED ABSTENTION (K17, StackGuard.abstainOnInternal): it is advisory -- an empty list
+/// never changes a diagnostic, a verdict or what compiles -- so a collector that fails, an internal
+/// failure included, answers []. A stack-guard trip is not answered here: the check's compile unit
+/// reports it, as before.
+let private sideInfo (collect: unit -> 'T list) : 'T list =
+    Blade.StackGuard.abstainOnInternal
+        (fun () -> try collect () with ex when not (Blade.StackGuard.isInternal ex) -> [])
+        (fun _ -> [])
+
 /// The whole `ide check` pipeline over IN-MEMORY source, returning the JSON
 /// payload plus the exit code instead of printing: `ide serve` checks an
 /// unsaved buffer, so the source can never be read from disk.
@@ -1902,8 +1947,8 @@ let private applyConcrete (concrete: Map<string, string>) (bindings: BindingInfo
 /// `env` carries the serve protocol's id/tier (absent for the one-shot
 /// command). `upgrade` is Some only for the full tier, and runs only after a
 /// CLEAN typecheck -- a file with type errors has nothing to monomorphize.
-let ideCheckSourceWith (env: Envelope) (upgrade: FullTierUpgrade option)
-                       (filePath: string) (source: string) : string * int =
+let private ideCheckSourceUnguarded (env: Envelope) (upgrade: FullTierUpgrade option)
+                                    (filePath: string) (source: string) : string * int =
     let mutable exitCode = 0
     let diags = ResizeArray<Diag>()
     let mutable bindings = []
@@ -2052,8 +2097,7 @@ let ideCheckSourceWith (env: Envelope) (upgrade: FullTierUpgrade option)
         // certificate fields map by MEANING: DOwner is the certificate's
         // function, DName the group name, DLeft its dependency closure.
         let drainDeducedFacts () =
-            deduced <-
-                try
+            deduced <- sideInfo (fun () ->
                     let checkerFacts =
                         Blade.TypeCheckIde.DeducedFacts.get ()
                         |> List.map (fun (f, span) ->
@@ -2068,8 +2112,7 @@ let ideCheckSourceWith (env: Envelope) (upgrade: FullTierUpgrade option)
                                              DIndex = index }
                             | Blade.TypeEnv.DeducedPackComm (owner, pack) ->
                                 { empty with DKind = "packComm"; DOwner = owner; DName = pack })
-                    checkerFacts @ certFactRecords ()
-                with _ -> []
+                    checkerFacts @ certFactRecords ())
         match Blade.TypeCheck.typeCheck checkedProgram with
         | Error errors ->
             for e in errors do
@@ -2102,11 +2145,11 @@ let ideCheckSourceWith (env: Envelope) (upgrade: FullTierUpgrade option)
             | Some (fullTyped, _) ->
                 let typedProg = entryOnly fullTyped
                 let sourceLines = source.Replace("\r\n", "\n").Split('\n')
-                bindings <- (try joinBindings program typedProg sourceLines with _ -> [])
-                providers <- (try collectProviderStores program with _ -> [])
-                calls <- (try collectCalls typedProg @ collectFormerCalls program typedProg with _ -> [])
-                kernels <- (try collectKernels () with _ -> [])
-                references <- (try collectReferences program typedProg (arrayInstanceOrigins fullTyped) sourceLines with _ -> [])
+                bindings <- sideInfo (fun () -> joinBindings program typedProg sourceLines)
+                providers <- sideInfo (fun () -> collectProviderStores program)
+                calls <- sideInfo (fun () -> collectCalls typedProg @ collectFormerCalls program typedProg)
+                kernels <- sideInfo collectKernels
+                references <- sideInfo (fun () -> collectReferences program typedProg (arrayInstanceOrigins fullTyped) sourceLines)
             | None -> ()
         | Ok (fullTyped, builder, _) ->
             drainWarningChannels ()
@@ -2115,10 +2158,10 @@ let ideCheckSourceWith (env: Envelope) (upgrade: FullTierUpgrade option)
             let sourceLines = source.Replace("\r\n", "\n").Split('\n')
             bindings <- joinBindings program typedProg sourceLines
             // Guarded so provider structure can never break the JSON output.
-            providers <- (try collectProviderStores program with _ -> [])
-            calls <- (try collectCalls typedProg @ collectFormerCalls program typedProg with _ -> [])
-            kernels <- (try collectKernels () with _ -> [])
-            references <- (try collectReferences program typedProg (arrayInstanceOrigins fullTyped) sourceLines with _ -> [])
+            providers <- sideInfo (fun () -> collectProviderStores program)
+            calls <- sideInfo (fun () -> collectCalls typedProg @ collectFormerCalls program typedProg)
+            kernels <- sideInfo collectKernels
+            references <- sideInfo (fun () -> collectReferences program typedProg (arrayInstanceOrigins fullTyped) sourceLines)
             // FULL tier, last: everything above is read off the typed AST, so
             // running monomorphization only after they're collected keeps the
             // fast payload identical whether or not the upgrade runs (or throws).
@@ -2128,8 +2171,13 @@ let ideCheckSourceWith (env: Envelope) (upgrade: FullTierUpgrade option)
                 let outcome =
                     // Monomorphization lowers, so it needs the WHOLE resolved
                     // program -- not the entry slice the payload collectors got.
+                    // The carrier keeps its own code (a refusal, an environment
+                    // failure, an internal one); any other exception after the
+                    // upgrade's own lowering funnel is a defect: BL9001 (K17).
                     try up checkedProgram fullTyped builder
-                    with ex -> Error [("BL9001", ex.Message, noSpan)]
+                    with
+                    | Blade.Diagnostics.BladeDiagnosticException d -> Error [(d.Code, d.Message, d.Span)]
+                    | ex -> Error [("BL9001", ex.Message, noSpan)]
                 match outcome with
                 | Ok concrete -> bindings <- applyConcrete concrete bindings
                 | Error failures ->
@@ -2153,7 +2201,22 @@ let ideCheckSourceWith (env: Envelope) (upgrade: FullTierUpgrade option)
                                     EndLine = endLine; EndCol = endCol
                                     Message = message; Code = code }
                     exitCode <- 1
-    (renderJson env (List.ofSeq diags) bindings providers deduced calls kernels references, exitCode)
+    (renderJson env (List.ofSeq diags) bindings providers deduced calls kernels references (sideInfo collectClaims), exitCode)
+
+/// The `ide check` / `ide serve` pipeline. TAILCALLS-OFF: StackGuard's BL7006 (a program nested too deeply
+/// for the compiler) can rise from any phase above; it becomes the payload's one diagnostic, at its span, and
+/// the serving process carries on. One compile unit (StackGuard.compileUnit): a BL7006 swallowed by a catch-all
+/// inside the pipeline is answered the same way.
+let ideCheckSourceWith (env: Envelope) (upgrade: FullTierUpgrade option)
+                       (filePath: string) (source: string) : string * int =
+    Blade.StackGuard.compileUnit (fun () -> ideCheckSourceUnguarded env upgrade filePath source) (fun d ->
+        let s = d.Span
+        let line = max 1 s.StartLine
+        let col = max 1 s.StartCol
+        let diag =
+            { Severity = "error"; Line = line; Col = col; EndLine = max line s.EndLine
+              EndCol = (if s.EndCol >= 1 then s.EndCol else col); Message = d.Message; Code = d.Code }
+        (renderJson env [ diag ] [] [] [] [] [] [] [], 1))
 
 /// Fast tier over in-memory source, no envelope: the plain `ide check` payload.
 let ideCheckSource (filePath: string) (source: string) : string * int =
@@ -2167,7 +2230,7 @@ let ideCheck (filePath: string) : int =
             let missing =
                 { Severity = "error"; Line = 1; Col = 1; EndLine = 1; EndCol = 1
                   Message = $"File not found: {filePath}"; Code = "" }
-            (renderJson noEnvelope [missing] [] [] [] [] [] [], 1)
+            (renderJson noEnvelope [missing] [] [] [] [] [] [] [], 1)
         else
             ideCheckSource filePath (File.ReadAllText filePath)
     printfn "%s" json
@@ -2248,7 +2311,7 @@ let renderSurfaceWith (id: int option) (compilerVersion: string) : string =
     |> List.iteri (fun i (word, kw) ->
         if i > 0 then sb.Append ',' |> ignore
         sb.Append("{\"word\":\"").Append(jsonEscape word)
-          .Append("\",\"token\":\"").Append(sprintf "%A" kw).Append("\"}") |> ignore)
+          .Append("\",\"token\":\"").Append(Blade.StableKey.text (box kw)).Append("\"}") |> ignore)
     sb.Append "]," |> ignore
     // Declaration order, not the length-sorted `operators`: that ordering
     // exists for maximal munch and would read as churn in a snapshot diff.

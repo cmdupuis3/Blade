@@ -1,0 +1,30 @@
+// TEST: Lambda Keyed Read Through A Tuple Variable Key
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, lead ruling L22: a KEYED read of a deferred
+// sparse-shaped map (a constrained static struct domain, a SparseIdx key list)
+// in a callable body becomes a read helper that takes the key COMPONENT BY
+// COMPONENT and rebuilds it (`__bfr_gd(k0, k1) = gd((k0, k1))`); a helper
+// taking the key tuple whole was a shape no lane indexed a sparse map by (C++
+// BL9002, interpreter exit 125).
+// A key bound to a tuple VARIABLE (`let k = (q, q + 1)`, then `gd(k)`) passes
+// its projections (pure) to the helper. The named twin whose read stays on
+// its spine as written is a separate, older defect of every lane (a direct
+// sparse read keyed by a tuple variable: C++ BL9002, interpreter exit 125;
+// ledger, lane f probe kk/w291_tuplevar).
+// Lanes today (claude/d6-f-off): C++, LLVM and the interpreter agree.
+// ----------------------------------------------------------------------------
+let static n: Int64 = 6
+let static w: Int64 = 2
+static struct Band {
+    i: Int32<min=0, max=n-1>,
+    j: Int32<min=0, max=n-1>
+} where abs(i - j) <= w
+let gd = method_for(range<Band>) <@> lambda(i, j) -> 600 / (Int64(i) * 10 + Int64(j) + 1)
+let h = lambda(q: Int32) -> {
+    let k = (q, q + 1)
+    gd(k)
+}
+let a = h(1) + h(3)
+// EXPECT: n = 6
+// EXPECT: w = 2
+// EXPECT: a = 63

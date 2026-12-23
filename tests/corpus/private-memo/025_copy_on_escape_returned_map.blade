@@ -1,0 +1,23 @@
+// TEST: private-memo 025 copy on escape: a returned map is a copy of the slot, each call hands out its own
+// Decision-6 round, wave 3, group (iii) landing B (lane c): the private memo's C++ emission (m_scratch EMISSION.md).
+// `fr` returns `g2` whole (MemoEscapes, mustCopyIn): each call hands out a deep copy of the slot, owned by
+// the caller's binding; `a` and `b` are two such copies, both alive to the end of main beside the slot,
+// and `f` still reads the map's cells in place.
+// (The lead removed the write `a(0) = 100.0` this witness had: under the borrow oracle's reading A the map is
+// stored at its binding, and a function returning a STORED array hands out its storage -- an older defect
+// on master, in the ledger -- so the write was an oracle finding that says nothing about the memo.)
+// Lanes: C++ (memo built), LLVM and interpreter (private evaluation, same values).
+type I = Idx<4>
+let r1: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0]
+let g2 = method_for(r1) <@> lambda(v) -> v + 10.0
+function fr(q: Int64) -> Array<Float64 like I> = g2
+function f(k: Nat<I>) -> Float64 = g2(k)
+let a = fr(1)
+let b = fr(2)
+let c = f(0)
+let s = reduce(a, (+)) + reduce(b, (+))
+// EXPECT: r1 = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: a = [11.0, 12.0, 13.0, 14.0]
+// EXPECT: b = [11.0, 12.0, 13.0, 14.0]
+// EXPECT: c = 11.0
+// EXPECT: s = 100.0

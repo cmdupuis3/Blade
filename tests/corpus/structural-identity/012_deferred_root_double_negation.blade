@@ -1,0 +1,12 @@
+// TEST: Structural Identity Deferred Root
+// A pure deferred map is a stable root: every evaluation reads the same
+// cells, so a neutral chain over it joins its class. `-(-g)` is g (one
+// identity); `(v, -v)` are two arrays, but the product kernel is jointly
+// sign-even, so the relative-action rule makes them one storage group too.
+type I = Idx<3>
+let v: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let g = method_for(v) <@> lambda(x) -> x * 2.0
+let O1 = method_for(g, -(-g)) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let O3 = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+// EXPECT: O1 = [[4.0, 8.0, 12.0], [16.0, 24.0], [36.0]]
+// EXPECT: O3 = [[-1.0, -2.0, -3.0], [-4.0, -6.0], [-9.0]]

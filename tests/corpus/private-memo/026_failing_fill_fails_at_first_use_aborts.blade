@@ -1,0 +1,13 @@
+// TEST: private-memo 026 a failing fill fails at the first executed use (aborts)
+// Decision-6 round, wave 3, group (iii) landing B (lane c): the private memo's C++ emission (m_scratch EMISSION.md).
+// Fill mode lazy over a map that fails (cell 2 divides by zero). `f(0)` and `f(-1)` take the arm that
+// reads nothing; `let b = f(1)` is the first executed use: the fill runs there and fails there, BL8013 in
+// `f`, and the flag stays unset. `c` never runs. Single fault. Lanes: C++, LLVM, interpreter abort BL8013.
+type I = Idx<5>
+let ri: Array<Int64 like I> = [1, 2, 0, 4, 5]
+let gi = method_for(ri) <@> lambda(v) -> 60 / v
+function f(k: Int64) -> Int64 = if k > 0 then gi(0) + k else k
+let a = f(0) + f(-1)
+let b = f(1)
+let c = 7
+// ABORT: BL8013

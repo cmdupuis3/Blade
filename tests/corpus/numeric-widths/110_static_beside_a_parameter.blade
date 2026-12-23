@@ -1,0 +1,24 @@
+// TEST: An integer static beside a parameter follows the type each use gives it (G531)
+// EXPECT: over_range = 990000000000
+// EXPECT: over_array = 990000000000
+// EXPECT: narrow = -2137445376
+// EXPECT: by_object = 990000000000
+// EXPECT: named64 = 990000000000
+// EXPECT: named32 = -2137445376
+// EXPECT: lifted = 990000000000
+let static len = 100
+type P = Idx<len>
+let xs: Array<Int64 like P> = Int64(0..len)
+let ys: Array<Int32 like P> = Int32(0..len)
+let over_range = (method_for(range<P>) <@> lambda(k) -> len * k * 100000000 |> compute)(99)
+let over_array = (method_for(xs) <@> lambda(k) -> len * k * 100000000 |> compute)(99)
+let narrow = (method_for(ys) <@> lambda(k) -> len * k * 100000000 |> compute)(99)
+let by_object = (object_for(lambda(k) -> len * k * 100000000) <@> xs |> compute)(99)
+function scale(k) = len * k * 100000000
+let named64 = scale((99 : Int64))
+let named32 = scale((99 : Int32))
+let lifted = (len * (0..len) * 100000000)(99)
+// A value only Int64 holds fixes an open parameter at Int64.
+let static big = 3000000000
+let fixed = { let f = lambda(x) -> big + x; f(1) }
+// EXPECT: fixed = 3000000001

@@ -45,15 +45,15 @@ module Burgers =
         Array.init n (fun i ->
             let ip = (i + 1) % n
             let im = (i + n - 1) % n
-            u.[i] + dt * (nu * ((u.[ip] - 2.0 * u.[i] + u.[im]) / (h * h))
-                          - u.[i] * ((u.[ip] - u.[im]) / (2.0 * h))
+            u[i] + dt * (nu * ((u[ip] - 2.0 * u[i] + u[im]) / (h * h))
+                          - u[i] * ((u[ip] - u[im]) / (2.0 * h))
                           - visc u i))
 
     let boxFilter (u: float[]) : float[] =
         Array.init nL (fun j ->
             let mutable s = 0.0
             for d in 0 .. w - 1 do
-                s <- s + u.[j * w + d]
+                s <- s + u[j * w + d]
             s / float w)
 
     /// Exact 1-D subgrid stress per coarse cell.
@@ -61,13 +61,13 @@ module Burgers =
         Array.init nL (fun j ->
             let mutable ps = 0.0
             for d in 0 .. w - 1 do
-                ps <- ps + u.[j * w + d] * u.[j * w + d]
-            ps / float w - ub.[j] * ub.[j])
+                ps <- ps + u[j * w + d] * u[j * w + d]
+            ps / float w - ub[j] * ub[j])
 
     let sbar (ub: float[]) (j: int) : float =
         let jp = (j + 1) % nL
         let jm = (j + nL - 1) % nL
-        (ub.[jp] - ub.[jm]) / (2.0 * hL)
+        (ub[jp] - ub[jm]) / (2.0 * hL)
 
     /// tau_model = -2 C Delta^2 |S| S (Smagorinsky form; C learned).
     let gShape (s: float) : float = -2.0 * hL * hL * abs s * s
@@ -89,7 +89,7 @@ module Burgers =
                 let tau = exactTau u ub
                 for j in 0 .. nL - 1 do
                     let g = gShape (sbar ub j)
-                    sumTG <- sumTG + tau.[j] * g
+                    sumTG <- sumTG + tau[j] * g
                     sumGG <- sumGG + g * g
             u <- step nD hD (fun _ _ -> 0.0) u
         let c = sumTG / sumGG
@@ -117,7 +117,7 @@ module Burgers =
         let err (a: float[]) =
             let mutable s = 0.0
             for j in 0 .. nL - 1 do
-                s <- s + (a.[j] - dnsFinalBar.[j]) * (a.[j] - dnsFinalBar.[j])
+                s <- s + (a[j] - dnsFinalBar[j]) * (a[j] - dnsFinalBar[j])
             s
         let eM = err lesModel
         let eN = err lesNoModel

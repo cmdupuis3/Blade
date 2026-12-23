@@ -42,28 +42,28 @@ let runOracleTests () : BlockResult =
     // strict pair, lexicographic order. For A=[5;2;7]: pairs (0,1),(0,2),
     // (1,2) -> [5-2; 5-7; 2-7] = [3; -2; -5].
     check "antisym r=2: 2x+y antisymmetrizes to x-y"
-        (closeL (oracleAntisymReynolds [|5.0; 2.0; 7.0|] 2 (fun v -> 2.0*v.[0] + v.[1]))
+        (closeL (oracleAntisymReynolds [|5.0; 2.0; 7.0|] 2 (fun v -> 2.0*v[0] + v[1]))
                 [3.0; -2.0; -5.0]) ""
     // A kernel depending on ONE variable antisymmetrizes to zero for r>=2:
     // each value appears in (r-1)! positive and (r-1)! negative terms.
     check "antisym r=3: degenerate kernel g=x vanishes"
-        (closeL (oracleAntisymReynolds [|1.0; 2.0; 4.0; 8.0|] 3 (fun v -> v.[0]))
+        (closeL (oracleAntisymReynolds [|1.0; 2.0; 4.0; 8.0|] 3 (fun v -> v[0]))
                 [0.0; 0.0; 0.0; 0.0]) ""
     // Vandermonde identity: sum_sigma sgn(sigma) x^0 y^1 z^2 over values
     // (a,b,c) is det[[1,1,1],[a,b,c],[a^2,b^2,c^2]] = (b-a)(c-a)(c-b).
     // For (1,2,4): 1*3*2 = 6.
     check "antisym r=3: Vandermonde determinant identity"
-        (closeL (oracleAntisymReynolds [|1.0; 2.0; 4.0|] 3 (fun v -> v.[1] * v.[2] * v.[2]))
+        (closeL (oracleAntisymReynolds [|1.0; 2.0; 4.0|] 3 (fun v -> v[1] * v[2] * v[2]))
                 [6.0]) ""
     // Cross-oracle consistency: the general-r oracle at r=2 must agree with
     // the dedicated rank-2 antisym oracle, read out in the same lex order.
     let a4 = [|3.0; 1.0; 4.0; 1.5|]
-    let g2 (v: float[]) = v.[0] * v.[0] * v.[1]
+    let g2 (v: float[]) = v[0] * v[0] * v[1]
     let viaGeneral = oracleAntisymReynolds a4 2 g2
     let viaRank2 =
         [ for i in 0 .. a4.Length - 1 do
             for j in i + 1 .. a4.Length - 1 do
-                yield (oracleAntiReynolds2 a4 g2).[(i, j)] ]
+                yield (oracleAntiReynolds2 a4 g2)[(i, j)] ]
     check "antisym: general r=2 agrees with dedicated rank-2 oracle"
         (closeL viaGeneral viaRank2) ""
 
@@ -90,13 +90,13 @@ let runOracleTests () : BlockResult =
     // Unnormalized S2 sum: off-diagonal v = g(ai,aj) + g(aj,ai); diagonal
     // v = 2*g(ai,ai) (both permutations hit the same point). For g = x*y,
     // A=[2;3]: (0,0)->8, (0,1)->12, (1,1)->18.
-    let symM = oracleSymReynolds2 [|2.0; 3.0|] (fun v -> v.[0] * v.[1])
+    let symM = oracleSymReynolds2 [|2.0; 3.0|] (fun v -> v[0] * v[1])
     check "sym r=2: unnormalized sum, diagonal doubles"
-        (close symM.[(0,0)] 8.0 && close symM.[(0,1)] 12.0 && close symM.[(1,1)] 18.0) ""
+        (close (symM[(0,0)]) 8.0 && close (symM[(0,1)]) 12.0 && close (symM[(1,1)]) 18.0) ""
     // Asymmetric kernel: g(x,y) = 2x+y symmetrizes to 3(x+y)/... exactly
     // g(a,b)+g(b,a) = 3(a+b). For (0,1) over [2;3]: 15.
     check "sym r=2: asymmetric kernel symmetrizes to 3(x+y)"
-        (close (oracleSymReynolds2 [|2.0; 3.0|] (fun v -> 2.0*v.[0] + v.[1])).[(0,1)] 15.0) ""
+        (close ((oracleSymReynolds2 [|2.0; 3.0|] (fun v -> 2.0*v[0] + v[1]))[(0,1)]) 15.0) ""
 
     // -- fact / binomIncl / exactSimplexRatio -----------------------------
     check "fact: 0!,1!,5!" (close (fact 0) 1.0 && close (fact 1) 1.0 && close (fact 5) 120.0) ""

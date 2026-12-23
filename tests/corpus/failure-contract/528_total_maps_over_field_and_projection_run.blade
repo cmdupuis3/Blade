@@ -1,0 +1,25 @@
+// TEST: Total Maps Over A Struct Field And A Tuple Projection Are Read In Untaken Arms And Run
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer finding F1 (fourth pass, lane f): the operands are a struct field and a tuple projection.
+// The map is TOTAL: its operand is an array evaluated at its own statement,
+// so reading its cells cannot fail, and the uses in the arms of a function, a
+// lambda and a kernel are left to the statement pre-pass. Only a STREAMED
+// provider read (OptimizeStorage.mayBeStreamed) makes such a map may-fail;
+// the previous build (af92818c) asked for a storedArrayProof, which this
+// provenance is outside of, and refused the program (BL6002). Master runs it.
+// ----------------------------------------------------------------------------
+type I = Idx<3>
+type J = Idx<2>
+let a1: Array<Int64 like J, I> = [[1, 2, 4], [8, 16, 32]]
+let a2: Array<Int64 like J, I> = [[3, 3, 3], [5, 5, 5]]
+let c: Int64 = 1
+struct Bx { arr: Array<Int64 like J, I>, n: Int64 }
+let bx = Bx { arr = a1, n = 1 }
+let tp = (a2, 1)
+let xf = bx.arr
+let xp = tp[0]
+let gf = method_for(xf) <@> lambda(v) -> v * 10
+let gp = method_for(xp) <@> lambda(v) -> v * 100
+let hl = lambda(i: Nat<J>, q: Int64) -> if q > 0 then reduce(gf(i), (+)) + gp(i, 0) else q
+let r2 = hl(0, 1) + hl(1, 0)
+// EXPECT: r2 = 370

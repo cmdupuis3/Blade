@@ -1,0 +1,14 @@
+// TEST: a returned scalar choice whose right operand is a block that computes a map
+// Lead wave 2b for lane w (item 3, probe c06): BL7004 on lane w's wave-2 build 4d1c9a02;
+// it runs since the merge e8b141c3 (the merged lanes' changes together), and this pins it.
+// RULING.md R3: the right operand of a scalar choice runs only when the left one is zero (formalism 10.4).
+type Three = Idx<3>
+let xs: Array<Int64 like Three> = [1, 2, 3]
+function f(k: Int64, z: Int64) -> Int64 = k <|> {
+    let t = method_for(xs) <@> lambda(x) -> x * 10 / z |> compute
+    reduce(t, (+))
+}
+let r1 = f(3, 0)
+let r2 = f(0, 2)
+// EXPECT: r1 = 3
+// EXPECT: r2 = 30

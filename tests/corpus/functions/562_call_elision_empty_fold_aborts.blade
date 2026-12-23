@@ -6,6 +6,8 @@
 // (compute elision's rule, `Optimize.elidedFoldSeed`): here (extent 0) it
 // declines, the call stays, and the fold aborts with the message pinned today.
 function prep(a: T^1) -> T^1 = { method_for(a) <@> lambda(v) -> v * 2.0 + 1.0 |> compute }
-let none: Array<Float64 like Idx<0>> = []
+// Migrated by design-finding note 4 (ruled 2026-12-19): the empty operand is empty at run time (a written Idx<0> / [] is BL3039).
+let n0 = Int64(floor(0.5))
+let none = Float64(0..n0) |> compute
 let t = reduce(prep(none), (+))
 // ABORT: error[BL8003]: reduce: empty array, no reduction possible

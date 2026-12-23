@@ -152,23 +152,6 @@ let runMpiTests () : Blade.Tests.TestHarness.BlockResult =
                     printfn "    serial: %s" oracle
                     printfn "    -n %d:  %s" n (resultLines out)
 
-        // Ineligible-shape case: under the gate the generated source must
-        // carry the loud #error marker (never a silently serialized nest).
-        let runRejectCase (label: string) (src: string) (expectFragment: string) : unit =
-            let nm = $"mpi_{label}_reject"
-            setMpiEmitMode true
-            try
-                match genVariant nm src with
-                | Error e -> fail label ($"codegen: {e}")
-                | Ok cppFile ->
-                    let cpp = File.ReadAllText cppFile
-                    if cpp.Contains "#error \"mpi:" && cpp.Contains expectFragment then
-                        pass label "ineligible shape rejected with #error"
-                    else
-                        fail label ($"expected #error with '{expectFragment}' in generated source")
-            finally
-                setMpiEmitMode false
-
         // ---- Case sources ------------------------------------------------
         // Slab basics: n = 8 splits evenly at P = 1, 2, 4.
         let denseRank1 = """

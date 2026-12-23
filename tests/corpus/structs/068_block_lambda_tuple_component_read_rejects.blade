@@ -1,0 +1,7 @@
+// TEST: A block-bound lambda reading a tuple component of an unannotated parameter is refused (rejects)
+// ERROR: BL3024
+// ERROR-CONTAINS: this declaration reads component 1 (`[1]`)
+// G542 (2026-12-20): the tuple-component twin of structs/067, as for a
+// `function second(t) = t[1]` (BL3024). Annotated, it is accepted (tuples/090).
+let ts = [(1.0, 2), (3.0, 4)]
+let a = { let second = lambda(t) -> t[1]; second(ts(0)) }

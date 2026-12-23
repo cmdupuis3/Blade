@@ -1,0 +1,28 @@
+// TEST: A Seed Holding A Writing Map Runs Once, Before The Fold Kernel Reads Its Counter
+// ============================================================================
+// K10 finding F13 (ledger G350): the seed is evaluated once, at the seed stage
+// -- after the operand stage, before the traversal. Its writing map bumps the
+// counter by 10 per cell (30 in all); the fold kernel reads the counter on
+// each step, so it sees 30 every time: r = ((6 + 2 + 30) + 4 + 30) + 6 + 30 =
+// 108. In a function body the same (the counter goes on from 30 by 1 per cell:
+// 33; s = 6 + (2 + 33) + (4 + 33) + (6 + 33) = 117). A seed run per step or
+// after the traversal would read differently. (A seed writing what the
+// OPERAND reads is refused by the borrow rule, BL4005, so its order against
+// the operand stage cannot be observed through a write.)
+// ============================================================================
+let mut c: Array<Float64 like Idx<1>> = [0.0]
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let r = reduce(method_for(xs) <@> lambda(x) -> x * 2.0, lambda(a: Float64, b: Float64) -> a + b + c(0), {
+    let m = method_for(xs) <@> lambda(x) -> { c(0) = c(0) + 10.0; x }
+    reduce(m, (+))
+})
+function f(s: Float64) -> Float64 = reduce(method_for(xs) <@> lambda(x) -> x * s, lambda(a: Float64, b: Float64) -> a + b + c(0), {
+    let m = method_for(xs) <@> lambda(x) -> { c(0) = c(0) + 1.0; x }
+    reduce(m, (+))
+})
+let s = f(2.0)
+let n = c(0)// EXPECT: c = [33.0]
+// EXPECT: xs = [1.0, 2.0, 3.0]
+// EXPECT: r = 108.0
+// EXPECT: s = 117.0
+// EXPECT: n = 33.0

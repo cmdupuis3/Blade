@@ -1,0 +1,15 @@
+// TEST: Structural Identity Written Named View Stays Distinct
+// A view binding that the program writes holds other cells than the view
+// afterwards, so it names nothing; and the write is to a value derived from
+// Q, so the module's never-written proof fails for Q as well: every chain
+// over Q keeps its own identity and both calls stay dense.
+type I = Idx<2>
+let Q: Array<Float64 like I, I> = [[1.0, 2.0], [3.0, 4.0]]
+function f(x: T^2, y: T^2) where comm(x, y) =
+    method_for(x, y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let D = transpose(Q, [0, 1])
+let P1 = f(D, transpose(Q, [0, 1]))
+D(0, 0) = 7.0
+let P2 = f(D, transpose(Q, [0, 1]))
+// EXPECT: P1 = [[10.0, 14.0], [14.0, 20.0]]
+// EXPECT: P2 = [[16.0, 26.0], [14.0, 20.0]]

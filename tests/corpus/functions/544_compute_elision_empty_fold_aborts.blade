@@ -9,6 +9,8 @@ function total(a: T^1) -> T^0 = {
     let x = method_for(a) <@> lambda(v) -> v * 2.0 + 1.0 |> compute
     reduce(x, (+))
 }
-let none: Array<Float64 like Idx<0>> = []
+// Migrated by design-finding note 4 (ruled 2026-12-19): the empty operand is empty at run time (a written Idx<0> / [] is BL3039).
+let n0 = Int64(floor(0.5))
+let none = Float64(0..n0) |> compute
 let t = total(none)
 // ABORT: error[BL8003]: reduce: empty array, no reduction possible

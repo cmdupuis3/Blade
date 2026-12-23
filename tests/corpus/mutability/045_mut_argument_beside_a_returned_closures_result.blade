@@ -1,0 +1,13 @@
+// TEST: A Mut Argument Beside A Returned Closures Result
+// `factory(g)(1.0)` hands back a copy of `g`, read while `bump` writes `g`
+// (formalism 2.7, ledger G364; refused BL4005 while it was `g` itself).
+type A = Array<Float64 like Idx<2>>
+function factory(a: A) -> (Float64 -> A) = lambda(t: Float64) -> a
+function bump(y: mut A, z: A) -> Float64 = {
+    y(0) = 9.0
+    z(0)
+}
+let mut g: A = [2.0, 3.0]
+let r = bump(g, factory(g)(1.0))
+// EXPECT: r = 2.0
+// EXPECT: g = [9.0, 3.0]

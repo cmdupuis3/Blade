@@ -1,5 +1,5 @@
 // TEST: parallel callback returned as a projection of a tuple parameter (rejects)
-// ERROR: BL4005 @ 16:1
+// ERROR: BL4005 @ 16:84
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G47, writing twin of loops/516 (first): first returns a component of
 // its tuple parameter, the call evaluates to launch by return flow, and the

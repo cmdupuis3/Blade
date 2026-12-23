@@ -1,0 +1,15 @@
+// TEST: Lambda Untaken Arm Fold Over A Failing Map
+// ----------------------------------------------------------------------------
+// A top-level lambda folds the failing map g2 (10 / 0 at its cell 1) only in an
+// untaken arm. A callable body reads privately (formalism 10.2): the fold over
+// g2 runs only where the arm executes, and it is not taken, so g2 is never
+// evaluated: s0 = 0 in every lane, and g2 does not print. The named-function
+// twin is failure-contract/418.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+let r1: Array<Int64 like I> = [1, 0, 2, 0, 1]
+let g2 = method_for(r1) <@> lambda(v) -> 10 / v
+let f = lambda(q: Int64) -> if q > 0 then reduce(g2, (+)) else q
+let s0 = f(0)
+// EXPECT: r1 = [1, 0, 2, 0, 1]
+// EXPECT: s0 = 0

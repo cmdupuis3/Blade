@@ -1,0 +1,14 @@
+// TEST: an integer static through an alias and a Float64 direct call are two instances
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): the named lambda is
+// the declaration it abbreviates, so each call -- direct, through the alias, or
+// a map's kernel -- takes its own instance and nothing converts. (Before, a
+// refusal: the one lambda value decided by its first use.)
+let h = lambda(v) -> v
+let saved = h
+let static k = 3
+let y = saved(k)
+let a: Float64 = 1.0
+let z = h(a)
+// EXPECT: y = 3
+// EXPECT: z = 1.0

@@ -20,6 +20,12 @@ open Blade.Build
 open Blade.Tests.TestHarness
 open Blade.Tests.Expect
 
+/// The runner's OWN stage notes (K17): a stage's Error here is a string category of the runner -- "IR failed",
+/// "Compile failed", "Generation failed", "Skipped", "Skipped: no GPU" -- or a build failure's sentence, put there
+/// at the Build boundary, where a build failure is a skip by its TYPE (BuildFailure.isSkip; its sentence is then
+/// "Skipped: <why>"). This reads those notes; it never classifies a build failure by its text.
+let isSkipNote (note: string) = note = "Skipped" || note.StartsWith "Skipped:"
+
 // ============================================================================
 // Test Runner
 // ============================================================================
@@ -104,6 +110,13 @@ type FullTestResult = {
     /// The codegen warnings `genSelfContainedProgramFromIR` returned. Empty
     /// unless C++ was actually generated.
     ProducedCodegenWarnings: string list
+    /// The optimizer's plan tables of THIS lowering, read in the flow that
+    /// lowered (they live in an AsyncLocal, and the pipeline runs on its own
+    /// large-stack thread). A consumer in another flow -- the interpreter
+    /// differential runs the interpreter in a Task -- installs them first
+    /// (`OptimizePlans.updatePlans`), so it reads this program's plans (the
+    /// private memo, lead ruling L24), never an empty or foreign table.
+    LoweredPlans: Blade.OptimizePlans.OptimizerPlans
 }
 
 /// The IR-only dump lane (`blade test --ir-only`). Uses `lowerCaptured` so the
@@ -180,7 +193,7 @@ let private fsharpPipelineLock = obj()
 /// discipline of the Build.fs/CodeGen.fs environment gates: a test may pin and
 /// restore it mid-process.
 let private fsharpParallelEnabled () : bool =
-    match System.Environment.GetEnvironmentVariable "BLADE_TEST_FSHARP_PARALLEL" with
+    match Blade.Knobs.raw Blade.Knobs.testFsharpParallel with
     | "1" | "on" -> true
     | _ -> false
 
@@ -206,6 +219,40 @@ let underPipelineLock (body: unit -> 'T) : 'T =
     if fsharpParallelEnabled () then body ()
     else lock fsharpPipelineLock body
 
+/// Run `body` with `plans` -- the optimizer plan tables of the lowering that
+/// produced the program `body` consumes (`FullTestResult.LoweredPlans`, or
+/// `Blade.OptimizePlans.plans ()` read in the lowering's own flow) -- installed
+/// as this flow's tables, and the prior tables restored after. The tables live
+/// in an AsyncLocal and the pipeline lowers on its own large-stack thread, so a
+/// consumer in another flow (the interpreter, an emitter run outside the
+/// lowering's thread) otherwise reads an empty or a FOREIGN table: the private
+/// memo's (lead ruling L24) and every other plan. A Task or a large-stack thread
+/// started inside `body` inherits them.
+let withLoweredPlans (plans: Blade.OptimizePlans.OptimizerPlans) (body: unit -> 'T) : 'T =
+    let prior = Blade.OptimizePlans.plans ()
+    Blade.OptimizePlans.updatePlans (fun _ -> plans)
+    try body ()
+    finally Blade.OptimizePlans.updatePlans (fun _ -> prior)
+
+/// THE TRANSPORT CHECK (lead ruling L27): the interpreter IGNORES a plan table
+/// that is not the program's (memo off for that run; it records the first
+/// foreign plan's map, `Run.InterpResult.IgnoredPlanTable`), so a harness that
+/// forgot `withLoweredPlans` would silently test the memo-off interpreter. Every
+/// harness that runs the interpreter asserts the record is empty: this is the
+/// failure text, with the map's name.
+let planTransportProblem (r: Blade.Interp.Run.InterpResult) : string option =
+    r.IgnoredPlanTable
+    |> Option.map (fun m ->
+        $"plan transport: the interpreter ignored a private-memo plan table that is not this program's (map {m}); the lowering's plans did not reach the interpreter's flow (Runner.withLoweredPlans)")
+
+/// Raised by `requirePlanTransport`; a harness catches it into a failed test.
+exception PlanTransportMissing of string
+
+/// `planTransportProblem` as an assertion: raises PlanTransportMissing.
+let requirePlanTransport (r: Blade.Interp.Run.InterpResult) : unit =
+    match planTransportProblem r with
+    | Some problem -> raise (PlanTransportMissing problem)
+    | None -> ()
 /// Encapsulates the result of the F# pipeline phase (parse → IR → C++
 /// source generation), so the caller can run compile/run outside the lock.
 type private FsPipelineOutcome =
@@ -227,7 +274,7 @@ type private FsPipelineOutcome =
     /// the compile step's backend sniffs would otherwise read back off disk the
     /// file this pipeline just wrote.
     | FpCppGenerated of IRProgram * string * string list * BackendReq * bool * Blade.Diagnostics.Diagnostic list * string
-    | FpGenError of IRProgram * string  // ir was valid but codegen threw
+    | FpGenError of IRProgram * string * Blade.Diagnostics.Diagnostic list  // ir was valid but codegen threw; the coded refusal it raised, if one
     /// The LLVM lane emitted: ir, the written .ll path. None of the C++ arm's
     /// companions come with it and that is not an omission -- there is no
     /// `#error` guard (the lane refuses whole-program instead of emitting a
@@ -336,8 +383,11 @@ let private runFsharpPipelineLocked (source: string) (testName: string) (outputD
                             // whichever test generated next on this flow.
                             let refusalDiags = CodeGen.takeUnhandledIRNodeDiagnostics ()
                             FpCppGenerated (ir, srcFile, codegenWarnings, backendReq, emittedErrorGuard, refusalDiags, cppCode)
-                        with ex ->
-                            FpGenError (ir, $"Generation failed: {ex.Message}")
+                        with
+                        | Blade.Diagnostics.BladeDiagnosticException d when Blade.Diagnostics.Codes.kindOf d = Blade.Diagnostics.UserFailure ->
+                            FpGenError (ir, $"Generation failed: {d.Message}", [ d ])
+                        | ex ->
+                            FpGenError (ir, $"Generation failed: {ex.Message}", [])
         outcome, capturedWarnings @ emitterWarnings
     )
 
@@ -419,9 +469,11 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
     // the deep AST/IR recursion (e.g. ppl jet elaboration) can overflow — so
     // the pipeline runs on a large-stack thread. In the default (locked) mode
     // at most one such thread does the deep work at a time. See Runtime.fs.
-    let (pipelineOutcome, capturedWarnings) =
+    let (pipelineOutcome, capturedWarnings, loweredPlans) =
         Blade.Runtime.runOnLargeStack (fun () ->
-            runFsharpPipelineLocked source testName outputDir compileAndRun wantDiags)
+            let (outcome, warnings) = runFsharpPipelineLocked source testName outputDir compileAndRun wantDiags
+            // the plans of this lowering, read in its own flow (LoweredPlans)
+            (outcome, warnings, Blade.OptimizePlans.plans ()))
 
     // Hoisted so every result-record branch below can record it uniformly:
     // only the generated-source branch can have seen a `#error` guard, and
@@ -439,6 +491,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
         match pipelineOutcome with
         | FpIRError (_, ds) -> ds
         | FpCppGenerated (_, _, _, _, _, ds, _) -> ds
+        | FpGenError (_, _, ds) -> ds
         | _ -> []
 
     // Hoisted for the same reason: only the generated-source branch can carry
@@ -459,7 +512,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
           EmittedErrorGuard = emittedErrorGuard
           DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
           WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
-          CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings }
+          CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
     | FpIRValidationError validationErrors ->
         for e in validationErrors do printfn "  %s" e
         { TestName = testName; IRResult = Error (validationErrors |> String.concat "; "); CppGenerated = false;
@@ -469,7 +522,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
           EmittedErrorGuard = emittedErrorGuard
           DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
           WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
-          CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings }
+          CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
     | FpIROnly ir ->
         { TestName = testName; IRResult = Ok ir; CppGenerated = false;
           CppFile = None; CompileResult = Error "Skipped"; RunResult = Error "Skipped";
@@ -478,8 +531,8 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
           EmittedErrorGuard = emittedErrorGuard
           DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
           WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
-          CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings }
-    | FpGenError (ir, msg) ->
+          CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
+    | FpGenError (ir, msg, _) ->
         { TestName = testName; IRResult = Ok ir; CppGenerated = false;
           CppFile = None; CompileResult = Error msg;
           RunResult = Error "Generation failed"; ValueCheckResult = Error ["Generation failed"];
@@ -488,10 +541,10 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
           EmittedErrorGuard = emittedErrorGuard
           DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
           WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
-          CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings }
+          CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
     | FpBackendRefused (ir, reason) ->
         // A refusal reads as a SKIP, and needs no new machinery to do it:
-        // `isSkipError` keys on the "Skipped:" prefix and `stageStatuses`
+        // `isSkipNote` keys on the "Skipped:" prefix and `stageStatuses`
         // already counts such a stage as skipped. CppGenerated stays false
         // because no artifact exists -- which is also what makes a
         // `REJECT-AT: codegen` probe skip here instead of failing for the
@@ -504,17 +557,18 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
           EmittedErrorGuard = emittedErrorGuard
           DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
           WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
-          CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings }
+          CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
     | FpLlvmGenerated (ir, llFile) ->
         // The C shim every .ll links against, beside the artifact. Idempotent,
         // and `compileLlvmProgram` rebuilds the object only when the source is
         // newer, so the per-test cost is one link input.
         Blade.EmitLlvm.deployShim outputDir
         match compileLlvmProgram llFile outputDir with
-        | Error e ->
-            // Same split the C++ arm makes: a "Skipped:" error is a missing
+        | Error failure ->
+            // Same split the C++ arm makes: a Skipped build failure is a missing
             // capability, anything else is a real compile failure.
-            let runErr = if isSkipError e then e else "Compile failed"
+            let e = BuildFailure.text failure
+            let runErr = if BuildFailure.isSkip failure then e else "Compile failed"
             { TestName = testName; IRResult = Ok ir; CppGenerated = true;
               CppFile = Some llFile; CompileResult = Error e; RunResult = Error runErr;
               ValueCheckResult = Error [runErr]; HasExpectedValues = not expectedValues.IsEmpty; AbortExpectation = abortExpectation
@@ -522,12 +576,12 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
               EmittedErrorGuard = emittedErrorGuard
               DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
               WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
-              CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings }
+              CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
         | Ok exeFile ->
             // From here the test is judged exactly as the C++ lane's are: the
             // `// EXPECT:` pins are statements about what the PROGRAM prints,
             // and which back end printed it is not their business.
-            let runResult = runExecutable exeFile
+            let runResult = runExecutable exeFile |> Result.mapError BuildFailure.text
             let valueCheckResult =
                 match runResult with
                 | Ok (0, output) ->
@@ -542,7 +596,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
               EmittedErrorGuard = emittedErrorGuard
               DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
               WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
-              CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings }
+              CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
     | FpCppGenerated (ir, srcFile, _codegenWarnings, backendReq, _, _, generatedSrc) ->
         // Codegen warnings are NOT printed here. They rode into
         // `producedCodegenWarnings` above and are judged against the source's
@@ -559,10 +613,11 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
         let compileResult = compileForBackendSource (Some generatedSrc) caps backendReq srcFile outputDir
 
         match compileResult with
-        | Error e ->
-            // Both genuine compile failures and skips flow here; the
-            // skip vs fail distinction is made downstream via isSkipError.
-            let runErr = if isSkipError e then e else "Compile failed"
+        | Error failure ->
+            // Both genuine compile failures and skips flow here; the skip is
+            // decided by the failure's type, downstream reads the note (isSkipNote).
+            let e = BuildFailure.text failure
+            let runErr = if BuildFailure.isSkip failure then e else "Compile failed"
             { TestName = testName; IRResult = Ok ir; CppGenerated = true;
               CppFile = Some srcFile; CompileResult = Error e; RunResult = Error runErr;
               ValueCheckResult = Error [runErr]; HasExpectedValues = not expectedValues.IsEmpty; AbortExpectation = abortExpectation
@@ -570,7 +625,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
               EmittedErrorGuard = emittedErrorGuard
               DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
               WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
-              CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings }
+              CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
         | Ok exeFile ->
             // Step 4: Run — but a CUDA-requiring test on a GPU-less box can
             // compile yet not execute. Validate the compile, skip the run.
@@ -584,9 +639,9 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
                   EmittedErrorGuard = emittedErrorGuard
                   DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
                   WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
-                  CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings }
+                  CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
             else
-                let runResult = runExecutable exeFile
+                let runResult = runExecutable exeFile |> Result.mapError BuildFailure.text
 
                 // Step 5: Check values if run succeeded
                 let valueCheckResult =
@@ -604,12 +659,13 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
                   EmittedErrorGuard = emittedErrorGuard
                   DiagPins = diagPins; DiagContains = diagContains; ProducedDiags = producedDiags
                   WarnPins = warnPins; WarnCodegenPins = warnCodegenPins
-                  CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings }
+                  CapturedWarnings = capturedWarnings; ProducedCodegenWarnings = producedCodegenWarnings; LoweredPlans = loweredPlans }
 
 /// A test whose name ends in "(aborts)" is a runtime-abort probe: the CORRECT
 /// outcome is that it compiles cleanly and then exits nonzero at runtime (a
 /// constraint guard firing std::abort()). When the source pins a message via
-/// `// ABORT: <substring>`, the merged stdout+stderr must contain it. Exit
+/// `// ABORT: <substring>`, the merged stdout+stderr must contain it (a pin
+/// `A || B` holds when it contains A or B: Expect.abortPinHolds). Exit
 /// codes are deliberately not pinned — abort() maps to different codes across
 /// runtimes (MinGW: 3; MSVC: 0xC0000409). An IR or compile failure is a
 /// genuine failure: the probe exercises the runtime guard, not the checker.
@@ -621,7 +677,7 @@ let isAbortProbe (result: FullTestResult) =
 let isExpectedAbort (result: FullTestResult) =
     match result.IRResult, result.CompileResult, result.RunResult with
     | Ok _, Ok _, Ok (code, output) when code <> 0 ->
-        result.AbortExpectation |> List.forall (fun sub -> output.Contains sub)
+        abortPinsHold output result.AbortExpectation
     | _ -> false
 
 /// Determine if a test result is a full pass
@@ -680,7 +736,7 @@ let private clip (n: int) (s: string) =
 let private rejectEvidence (result: FullTestResult) : Blade.Diagnostics.Diagnostic list * string =
     let text =
         [ (match result.IRResult with Error e -> e | Ok _ -> "")
-          (match result.CompileResult with Error e when not (isSkipError e) -> e | _ -> "") ]
+          (match result.CompileResult with Error e when not (isSkipNote e) -> e | _ -> "") ]
         |> List.filter (fun s -> s <> "")
         |> String.concat "\n"
     (result.ProducedDiags, text)
@@ -820,24 +876,24 @@ let private resultWarningPinMisses (result: FullTestResult) : string list =
 let private stageStatuses (result: FullTestResult) : (string * string) list =
     let irStatus = match result.IRResult with Ok _ -> "OK" | Error _ -> "FAIL"
     let cppStatus = if result.CppGenerated then "OK" else "SKIP"
-    let compileStatus = match result.CompileResult with Ok _ -> "OK" | Error e when isSkipError e -> "SKIP" | Error _ -> "FAIL"
+    let compileStatus = match result.CompileResult with Ok _ -> "OK" | Error e when isSkipNote e -> "SKIP" | Error _ -> "FAIL"
     let runStatus =
         match result.RunResult with
         | Ok (0, _) -> "OK"
         | Ok (code, _) -> $"EXIT({code})"
-        | Error e when isSkipError e -> "SKIP"
+        | Error e when isSkipNote e -> "SKIP"
         | Error _ -> "FAIL"
     let valueStatus =
         if not result.HasExpectedValues then ""
         else match result.ValueCheckResult with
              | Ok () -> "OK"
-             | Error errs when errs |> List.exists isSkipError -> "SKIP"
+             | Error errs when errs |> List.exists isSkipNote -> "SKIP"
              | Error _ -> "FAIL"
     [ "IR", irStatus
       "Gen", cppStatus
       "Compile", compileStatus
       "Run", runStatus ]
-    @ (if valueStatus = "" then [] else [ "Val", valueStatus ])
+    @ (if valueStatus = "" then [] else [ ("Val", valueStatus) ])
 
 /// THE verdict. This is the ONLY place a test's outcome is decided: the
 /// per-test `[PASS]/[FAIL]/[SKIP]` line and the block roll-up both call it,
@@ -895,7 +951,7 @@ let classifyWithDetailAs (forceRejectProbe: bool) (result: FullTestResult) : Bla
     let anyFail = stages |> List.exists (fun (_, s) -> s = "FAIL" || s.StartsWith "EXIT")
     let anySkip = stages |> List.exists (fun (_, s) -> s = "SKIP")
     let compileSkipped =
-        match result.CompileResult with Error e when isSkipError e -> true | _ -> false
+        match result.CompileResult with Error e when isSkipNote e -> true | _ -> false
     let pinNote = if hasRejectReasonPins result then " (pinned reason matched)" else ""
 
     if not result.MalformedExpectLines.IsEmpty then
@@ -952,6 +1008,15 @@ let classifyWithDetailAs (forceRejectProbe: bool) (result: FullTestResult) : Bla
                     // deliberate `#error` guard this probe pins.
                     if compileSkipped then
                         Blade.Tests.TestHarness.Skip, "codegen-stage probe: no C++ generated (toolchain unavailable)"
+                    elif not result.ProducedDiags.IsEmpty && hasRejectReasonPins result then
+                        // the back end refused the whole program with a CODED user
+                        // diagnostic (Failure.unsupported, BL7001): deliberate, and
+                        // pinned by its code and text. An unpinned one stays a failure.
+                        match rejectReasonMisses result with
+                        | [] -> Blade.Tests.TestHarness.Pass, $"correctly refused by the C++ back end{pinNote}"
+                        | misses ->
+                            Blade.Tests.TestHarness.Fail,
+                            "refused by the C++ back end, but NOT for the pinned reason: " + String.concat " ; " misses
                     else
                         Blade.Tests.TestHarness.Fail, "expected an emitted #error guard, but codegen produced no source"
                 elif not result.EmittedErrorGuard then
@@ -959,7 +1024,7 @@ let classifyWithDetailAs (forceRejectProbe: bool) (result: FullTestResult) : Bla
                     "expected an emitted #error guard, but the generated C++ contains none"
                 else
                     match result.CompileResult with
-                    | Error e when isSkipError e ->
+                    | Error e when isSkipNote e ->
                         Blade.Tests.TestHarness.Skip, "#error guard emitted but not compiled (toolchain unavailable)"
                     | Error _ ->
                         // The guard-emitted + compile-failed logic above is
@@ -999,7 +1064,7 @@ let classifyWithDetailAs (forceRejectProbe: bool) (result: FullTestResult) : Bla
             let detail =
                 match result.RunResult with
                 | Ok (code, output) when code <> 0 ->
-                    match result.AbortExpectation |> List.tryFind (fun sub -> not (output.Contains sub)) with
+                    match result.AbortExpectation |> List.tryFind (fun sub -> not (abortPinHolds output sub)) with
                     | Some sub -> $"aborted (exit {code}) but output lacks '{sub}'"
                     | None -> $"aborted as expected (exit {code})"
                 | Ok (0, _) -> "expected runtime abort but exited 0"
@@ -1050,7 +1115,7 @@ let printFullTestResult (result: FullTestResult) (verbose: bool) (showFullError:
         | Ok _ -> ()
         
         match result.CompileResult with
-        | Error e when not (isSkipError e) && e <> "IR failed" -> 
+        | Error e when not (isSkipNote e) && e <> "IR failed" -> 
             printfn "    Compile Error:\n%s" e
             match result.CppFile with
             | Some f -> printfn "    Generated: %s" f
@@ -1064,14 +1129,14 @@ let printFullTestResult (result: FullTestResult) (verbose: bool) (showFullError:
                 if showFullError then
                     printfn "    Output:\n%s" output
                 else
-                    printfn "    Output: %s" (output.Split('\n').[0])
-        | Error e when not (isSkipError e) && e <> "IR failed" && e <> "Compile failed" -> 
+                    printfn "    Output: %s" (output.Split('\n')[0])
+        | Error e when not (isSkipNote e) && e <> "IR failed" && e <> "Compile failed" -> 
             printfn "    Run Error: %s" e
         | _ -> ()
         
         // Show value check errors
         match result.ValueCheckResult with
-        | Error errors when not (errors |> List.exists isSkipError) && 
+        | Error errors when not (errors |> List.exists isSkipNote) && 
                            not (List.contains "IR failed" errors) &&
                            not (List.contains "Compile failed" errors) &&
                            not (List.contains "Generation failed" errors) ->
@@ -1314,8 +1379,8 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
                     failedNames <- failedNames @ [testName]
                 elif gppAvailable then
                     match compileForBackendSource (Some cppCode) capabilities.Value backendReq cppFile outputDir with
-                    | Error e when isSkipError e ->
-                        Blade.Tests.TestHarness.resultLine Blade.Tests.TestHarness.Skip testName e
+                    | Error e when BuildFailure.isSkip e ->
+                        Blade.Tests.TestHarness.resultLine Blade.Tests.TestHarness.Skip testName (BuildFailure.text e)
                         skipped <- skipped + 1
                     | Error e ->
                         Blade.Tests.TestHarness.resultLine Blade.Tests.TestHarness.Fail testName ($"compile: {e}")
@@ -1324,7 +1389,7 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
                     | Ok exeFile ->
                         match runExecutable exeFile with
                         | Ok (code, output) when isAborts ->
-                            let missing = abortPins |> List.filter (fun sub -> not (output.Contains sub))
+                            let missing = abortPins |> List.filter (fun sub -> not (abortPinHolds output sub))
                             if code = 0 then
                                 Blade.Tests.TestHarness.resultLine Blade.Tests.TestHarness.Fail testName "abort-probe exited 0: the program was expected to abort"
                                 failed <- failed + 1
@@ -1423,15 +1488,15 @@ let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDi
                 match result.CompileResult with
                 | Ok _ -> "ok"
                 | Error e when e = "IR failed" -> "IR fail"
-                | Error e when isSkipError e -> "skip"
+                | Error e when isSkipNote e -> "skip"
                 | Error _ -> "compile fail"
             let line = $"[{(idx + 1)}/{total}] {testName}... {status}"
             
             // Buffer this result and flush any sequential completions
-            resultBuffer.[idx] <- line
+            resultBuffer[idx] <- line
             lock printLock (fun () ->
                 while resultBuffer.ContainsKey(nextToPrint) do
-                    let msg = resultBuffer.[nextToPrint]
+                    let msg = resultBuffer[nextToPrint]
                     resultBuffer.TryRemove(nextToPrint) |> ignore
                     eprintfn "%s" msg
                     nextToPrint <- nextToPrint + 1)
@@ -1447,7 +1512,7 @@ let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDi
         results |> List.tryFind (fun r -> 
             not (r.TestName.EndsWith "(rejects)") &&
             (match r.CompileResult with 
-             | Error e when not (isSkipError e) && e <> "IR failed" -> true 
+             | Error e when not (isSkipNote e) && e <> "IR failed" -> true 
              | _ -> false))
     
     // Print results (brief for most, full for first failure)
@@ -1456,7 +1521,9 @@ let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDi
     for result in results do
         let showFull = 
             not shownFullError && 
-            (Some result = firstCompileFailure)
+            // the same record (reference): FullTestResult carries the plan tables,
+            // which have no structural equality
+            (match firstCompileFailure with Some f -> obj.ReferenceEquals (f, result) | None -> false)
         if showFull then shownFullError <- true
         printFullTestResult result true showFull
     

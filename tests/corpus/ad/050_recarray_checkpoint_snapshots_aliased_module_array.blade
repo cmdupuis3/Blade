@@ -14,8 +14,10 @@ import ad as ad
 // run's trajectory. (Codex review of J1, round 1: the witness.)
 // s = [1, 3, 11, 123, 15131]; ds4/dx = 2 s3 * 2 s2 * 2 s1 * 2 s0 = 64944.
 // ============================================================================
+// (a function hands back a copy since 2026-12-16 unless the array was lent as `mut`, formalism 2.7,
+// G364: the alias here is made by a `mut` parameter)
 type A = Array<Float64 like Idx<1>>
-function identity(a: A) -> A = a
+function identity(a: mut A) -> A = a
 let mut backing: A = [2.0]
 let forcing = identity(backing)
 function f(x: Float64, w: A) -> Float64 = {

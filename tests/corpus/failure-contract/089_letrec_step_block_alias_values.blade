@@ -1,0 +1,20 @@
+// TEST: A Block Alias Of A Deferred Map In An Unguarded Let-Rec Step
+// Survey S2 entry "G60 (a) -- the same refusal in a top-level LOOP STEP" (program e03); RULING R1 (a), R2:
+// the step runs for n = 1, 2 on every run, so the alias `let b = g` is forced on every completing run;
+// the C++ lane forces g ahead of the loop (it named an undeclared g, BL9002). g prints in every lane.
+type Row = Idx<2>
+let x: Array<Int64 like Row> = [1, 2]
+let g = method_for(x) <@> lambda(v) -> 10 / v
+type S = Idx<3>
+let rec s: Array<Int64 like S> =
+    match s with
+    | zero -> zero
+    | zero :: k -> zero :: 1
+    | prefix :: n -> prefix :: {
+        let b = g
+        prefix(n - 1) + b(1)
+    }
+let t = reduce(s, (+))
+// EXPECT: g = [10, 5]
+// EXPECT: s = [1, 6, 11]
+// EXPECT: t = 18

@@ -1,0 +1,46 @@
+// TEST: A Bare Map In A Call Argument Or An Eagerly Folded Block Is Forced There
+// ============================================================================
+// K10 finding F12 (ledger G349): a map in a VALUE position whose consumer
+// cannot take a deferred map -- a call argument, written in place or as the
+// tail of a block, and the operand of an eager fold that is a block ending in
+// a map -- is evaluated there, once, as `|> compute` would evaluate it (the
+// callee's signature takes an array: laziness never crosses a call). The C++
+// lane refused every one of these (BL7004, "unevaluated computation used as
+// value"); the LLVM lane and the interpreter ran them. Each writing map bumps
+// the counter once per cell, so n = 9 says each ran exactly once.
+// r1 = 2 * (2 + 4 + 6) = 24; r2 = 2 * (10 + 20 + 30) = 120; r3: 0 + 1 + 2 > 2;
+// r4 = 2 * 12 + 2 * 18 + 0 = 60.
+// ============================================================================
+let mut cnt: Array<Float64 like Idx<1>> = [0.0]
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+function total(a: Array<Float64 like Idx<3>>) -> Float64 = reduce(a, (+)) + reduce(a, (+))
+let r1 = total(method_for(xs) <@> lambda(x) -> { cnt(0) = cnt(0) + 1.0; x * 2.0 })
+let r2 = total({
+    let k: Float64 = 10.0
+    method_for(xs) <@> lambda(x) -> { cnt(0) = cnt(0) + 1.0; x * k }
+})
+let r3: Float64 = if reduce({
+    let k: Float64 = 1.0
+    method_for(xs) <@> lambda(x) -> { cnt(0) = cnt(0) + 1.0; x - k }
+}, (+)) > 2.0 then 1.0 else 0.0
+function f(s: Float64) -> Float64 = {
+    let a = total(method_for(xs) <@> lambda(x) -> x * s)
+    let b = total({
+        let k: Float64 = s + 1.0
+        method_for(xs) <@> lambda(x) -> x * k
+    })
+    let c = reduce({
+        let k: Float64 = s
+        method_for(xs) <@> lambda(x) -> x - k
+    }, (+))
+    a + b + c
+}
+let r4 = f(2.0)
+let n = cnt(0)
+// EXPECT: cnt = [9.0]
+// EXPECT: xs = [1.0, 2.0, 3.0]
+// EXPECT: r1 = 24.0
+// EXPECT: r2 = 120.0
+// EXPECT: r3 = 1.0
+// EXPECT: r4 = 60.0
+// EXPECT: n = 9.0

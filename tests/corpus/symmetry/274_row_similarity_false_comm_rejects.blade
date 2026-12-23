@@ -1,0 +1,9 @@
+// TEST: Row Similarity False Comm (rejects)
+// ERROR: BL4013
+// ERROR-CONTAINS: provably NOT commutative
+// Normalized by the first row only: the false twin of symmetry/273. Before
+// 2026-12-16 the evaluator stopped at the fold's typed zero.
+type R = Idx<3>
+type C = Idx<2>
+let Y: Array<Float64 like R, C> = [[3.0, 4.0], [4.0, 3.0], [-3.0, 4.0]]
+let half = method_for(Y, Y) <@> lambda(a, b) where comm(a, b) -> reduce(a * b, (+)) / sqrt(reduce(a * a, (+))) |> compute

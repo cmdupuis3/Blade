@@ -1,8 +1,10 @@
 // TEST: a lambda in a top-level block applied at two types
-// D5 (deep review N9b, the user's ruling of 2026-11-14; formalism 4.3): a
-// lambda bound in a block is one monomorphic value when the block checks that
-// way; when its applications do not agree on one type it is generic in exactly
-// the types it is used at. The block is a module binding's value.
+// Design-finding note 3 (the owner's ruling of 2026-12-19: lambdas behave as
+// functions do, aside from the anonymity; formalism 4.3): a lambda bound to a
+// name in a block is the nested `function` it abbreviates, generic in its
+// unannotated parameters, each call, alias or kernel slot taking its own
+// instance. (Before: D5's monomorphic-first check, generalized on failure.)
+// The block is a module binding's value.
 let r = {
     let pair = lambda(x) -> x + x
     let a = pair(2)

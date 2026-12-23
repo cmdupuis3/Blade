@@ -1,0 +1,20 @@
+// TEST: type_channel_write_in_range_bound
+// Review R2 (decision-6 round, lane i), RULING R1 (e): THE TYPE CHANNEL. A write can sit in an extent a type carries
+// (a range's bound); the sibling order's write test and its stability test read that channel too.
+// The lifted map's range bound calls bump: cnt(0) is read first. Before: r = 101 (C++, interpreter; the LLVM
+// lane declines a runtime extent).
+type One = Idx<1>
+let mut cnt: Array<Int64 like One> = [0]
+function bump(c: mut Array<Int64 like One>) -> Int64 = {
+    c(0) = c(0) + 1
+    c(0)
+}
+let a: Array<Int64 like One> = [5]
+function tick(v: Int64) -> Int64 = {
+    cnt(0) = cnt(0) + 1
+    v
+}
+function h4(k: Int64, q: Int64^1) -> Int64 = k * 100 + Int64(extents(q))
+let r = h4(cnt(0), method_for(0..bump(cnt)) <@> lambda(i) -> i * 2 |> compute)
+// EXPECT: cnt = [1]
+// EXPECT: r = 1

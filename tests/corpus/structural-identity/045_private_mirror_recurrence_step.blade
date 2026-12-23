@@ -1,0 +1,32 @@
+// TEST: Private Mirror Function Return As A Recurrence Step
+// A function whose whole return is a mirrored pair space, used as the step
+// of a recursive array. The mirror is selected FIRST among the optimizer's
+// passes, so the row-destination plan sees the triangle and its
+// reconstruction and keeps the copy of the step's result into the row. (A
+// Codex review found a first version, selected after that plan was made for
+// the dense form, left the row unwritten.) The triangle is a local of the
+// step and is freed on every call. The step's operand is a square
+// matrix of 128-cell rows; the test reads one corner of each step.
+type S = Idx<3>
+type I = Idx<128>
+type A = Array<Float64 like I, I>
+let start: A = method_for(range<I>, range<I>) <@> lambda(i, j) -> Float64((i + j) % 2) * 0.125 |> compute
+function step(X: A) -> A =
+    method_for(X, X) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let rec w: Array<Float64 like S, I, I> =
+    match w with
+    | zero -> zero
+    | zero :: t -> zero :: start
+    | prefix :: t -> prefix :: step(prefix(t - 1))
+let a00 = w(1, 0, 0)
+let a01 = w(1, 0, 1)
+let a02 = w(1, 0, 2)
+let b00 = w(2, 0, 0)
+let b01 = w(2, 0, 1)
+let b02 = w(2, 0, 2)
+// EXPECT: a00 = 1.0
+// EXPECT: a01 = 0.0
+// EXPECT: a02 = 1.0
+// EXPECT: b00 = 64.0
+// EXPECT: b01 = 0.0
+// EXPECT: b02 = 64.0

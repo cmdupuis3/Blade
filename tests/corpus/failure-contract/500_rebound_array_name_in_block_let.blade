@@ -1,0 +1,20 @@
+// TEST: Rebound Array Name Before A Rebinding Argument In A Block Let
+// ----------------------------------------------------------------------------
+// Decision-6 round, reviewer N1 (lane i2); LEAD.md L10 (corrected), L20; RULING R1 (a), (e).
+// A name that an assignment REBINDS is read where it is written: an earlier argument
+// naming it is the value from before a later argument's rebinding.
+// The call as a let of a top-level block: r = 30107 + 1 = 30108 (the C++ lane gave 70108).
+// ----------------------------------------------------------------------------
+type One = Idx<1>
+function rd3(a: Array<Int64 like One>, k: Int64, s: Int64) -> Int64 = a(0) * 10000 + k * 100 + s
+let mut arr3: Array<Int64 like One> = [3]
+let mut other: Array<Int64 like One> = [0]
+function swap3(q: Int64) -> Int64 = { arr3 = [7]
+    q }
+let r = {
+    let t = rd3(arr3, swap3(1), arr3(0))
+    t + 1
+}
+// EXPECT: arr3 = [7]
+// EXPECT: other = [0]
+// EXPECT: r = 30108

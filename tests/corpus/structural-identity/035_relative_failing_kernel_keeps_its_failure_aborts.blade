@@ -1,0 +1,13 @@
+// TEST: Relative Action Failing Kernel Keeps Its Failure (aborts)
+// The kernel's value is `a * b`, but an unused binding divides by
+// `a + b + 3`, which is zero only at the pair (1, 0): v(1) + -v(0) + 3. A
+// packed result would never evaluate that pair. The rule reads the body as
+// written, finds it can fail, and declines, so the dense map fails there in
+// every lane.
+type I = Idx<2>
+let v: Array<Int64 like I> = [4, 1]
+let R = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> {
+    let unused = 1 / (a + b + 3)
+    a * b
+} |> compute
+// ABORT: BL8013

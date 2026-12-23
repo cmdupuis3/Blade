@@ -1,0 +1,6 @@
+// TEST: A Computed Member Past A Replicate Aborts (aborts)
+let c: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let ks: Array<Int64 like Idx<2>> = [1, 9]
+let s = replicate(3, c) |> compute
+let g = s(ks(1), 0)
+// ABORT: BL8006

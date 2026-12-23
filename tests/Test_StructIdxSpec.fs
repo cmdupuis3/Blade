@@ -170,10 +170,10 @@ let runStructIdxSpecTests () : BlockResult =
 
     // ---- 1. closed forms: unconstrained card = box volume ------------------
     let volumeCases =
-        [ [ "a", 0L, 2L ]                                   // 3
-          [ "a", -1L, 1L ]                                  // 3, negative offset
+        [ [ ("a", 0L, 2L) ]                                   // 3
+          [ ("a", -1L, 1L) ]                                  // 3, negative offset
           [ "a", -1L, 1L; "b", -1L, 1L; "c", -1L, 1L ]      // 27
-          [ "a", 5L, 5L ]                                   // 1, degenerate
+          [ ("a", 5L, 5L) ]                                   // 1, degenerate
           [ "a", 0L, 3L; "b", -2L, 4L ]                     // 4 * 7 = 28
           [ "a", -3L, -1L; "b", 10L, 11L ] ]                // 3 * 2 = 6, all-negative
     let volumeOk =
@@ -328,7 +328,9 @@ let runStructIdxSpecTests () : BlockResult =
         [ structDecl "Nope" true
               [ fieldHalfOpen "a" (lit 0L) (lit 4L); fieldHalfOpen "b" (lit 0L) (lit 4L) ]
               [ bin OpEq (bin OpMul (lit 2L) (v "a")) (bin OpAdd (bin OpMul (lit 2L) (v "b")) (lit 1L)) ] ]
-    check "idx_card of an unsatisfiable static struct folds to 0 (no error, no warning)"
+    // The COUNTING layer counts an unsatisfiable struct as 0; the type checker
+    // refuses its declaration (BL3040, G537), so no program reaches this fold.
+    check "the counting layer folds idx_card of an unsatisfiable static struct to 0"
           (foldIdxCard (envOf emptyDecls) (v "Nope") = Ok (SVInt 0L)) ""
 
     // THE DEPENDENCY EDGE. `let static C = idx_card(R)` names no static at
@@ -377,8 +379,8 @@ let runStructIdxSpecTests () : BlockResult =
            m.Contains "1000000" && m.Contains "100000" && m.Contains "cap" && m.Contains "a: 0 .. 999")
           (msgOf bigBox)
     check "the cap is on the BOX, not the solution count: 100000 cells passes, 100001 does not"
-          ((match enumerateBox "At" (box3 [ "a", 1L, 100000L ]) always with Ok r -> r.Card = 100000 | Error _ -> false)
-           && isErr (enumerateBox "Over" (box3 [ "a", 0L, 100000L ]) always))
+          ((match enumerateBox "At" (box3 [ ("a", 1L, 100000L) ]) always with Ok r -> r.Card = 100000 | Error _ -> false)
+           && isErr (enumerateBox "Over" (box3 [ ("a", 0L, 100000L) ]) always))
           ""
 
     // (b) a NON-INT field.

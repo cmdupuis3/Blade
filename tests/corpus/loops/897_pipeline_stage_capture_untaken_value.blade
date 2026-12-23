@@ -1,11 +1,11 @@
 // TEST: A Later Pipeline Stage Capture Read Only In An Untaken Branch
 // ============================================================================
-// Gap G242, round 4 wave 10 (lane C, C4): an APPLIED PIPELINE runs its stages as
-// successive traversals, so a stage kernel's deferred capture is forced at
-// THAT stage's start -- before its first cell, even when only an untaken
-// branch reads it (G115). The interpreter bound the capture cells without the
-// force (no failure); the compiled lanes force it in the capture prelude (the
-// first stage, a block-bodied named function, is total and not fused).
+// An applied pipeline whose second stage kernel reads the deferred `delayed`
+// only in a branch no cell takes (v > 100). A stage kernel reads privately
+// where a cell executes the read (formalism 10.2): nothing is forced at a
+// stage's start, so `delayed` is never evaluated; ys = [6, 10] in every lane.
+// The first stage is a block-bodied named function, total and not fused.
+// (loops/896 is the twin whose `delayed` would fail.)
 // ============================================================================
 type A = Array<Int64 like Idx<2>>
 let mut backing: A = [2, 4]

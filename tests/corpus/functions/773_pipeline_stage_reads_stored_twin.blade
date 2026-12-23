@@ -1,10 +1,9 @@
 // TEST: A Pipeline Stage Reading A Stored Twin
 // ============================================================================
-// Gap G242, round 4 wave 9 (lane C, C3): an APPLIED PIPELINE runs every stage
-// kernel, so a deferred map a stage kernel captures is forced before the
-// traversal, in stage order -- the capture prelude a canonical map's kernel
-// gets (G115). The C++ lane never forced it (the composition was not
-// descended): `delayed` reached the stage's lifted lambda undeclared, BL9002.
+// The twin of functions/768 and 769 with the map computed first: the stage
+// kernel reads `stored`, a computed copy of the deferred map `delayed`, which is
+// an ordinary read of stored cells, in a function body and at top level:
+// r = 26.0 and ys2 = [9.0, 17.0] in every lane.
 // ============================================================================
 type A = Array<Float64 like Idx<2>>
 let mut backing: A = [2.0, 4.0]

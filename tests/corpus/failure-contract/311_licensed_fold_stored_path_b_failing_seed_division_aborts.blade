@@ -1,0 +1,16 @@
+// TEST: A licensed fold's failing seed (division) fails the same way in every form: stored_path_b (aborts)
+// ----------------------------------------------------------------------------
+// Decision 6, lead ruling L3 as amended: the seed EXPRESSION of a fold is evaluated exactly
+// once, before the sweep, in every form and build, so a seed that fails is the same failure of
+// the same statement everywhere, and a reassociated form needs only its KERNEL proved total
+// (IRTotality.foldReassocAudit). The form here: a stored array folded by a `where comm, omp` kernel with a call combine (Path B: per-thread chunks, K lanes per chunk).
+// The seed `Float64(10 / d)` (d = 0) is the statement's only possible failure (single fault):
+// the C++ lane at any thread count, the reproducible build, the LLVM lane and the interpreter
+// all stop at it, before any cell is folded.
+// ----------------------------------------------------------------------------
+type I = Idx<1003>
+let d: Int64 = 0
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) * 0.5 |> compute
+let y: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) * 0.25 + 1.0 |> compute
+let s = reduce(x, lambda(p: Float64, q: Float64) where comm(p, q), omp -> p + 1.0 * q, Float64(10 / d))
+// ABORT: integer division by zero

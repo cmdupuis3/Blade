@@ -1,0 +1,15 @@
+// TEST: Enumerable Domain: A Domain Whose Constraints Together Admit No Cell Is Refused (rejects)
+// The projection detects infeasibility at planning time (i - j <= -20 over
+// 0..8 admits nothing): the domain has no cells. Before G537 (owner ruling
+// 2026-12-20) that was a BL4010 advisory and a loop of zero cells; now the
+// declaration is BL3040, reported at its first `where` conjunct. No single
+// conjunct over one field contradicts that field's bounds here, so the message
+// is the general one.
+static struct Empty {
+    i: Int32<min=0, max=8>,
+    j: Int32<min=0, max=8>
+} where i - j <= -20
+
+let R = method_for(range<Empty>) <@> lambda(i, j) -> i + j |> compute
+// ERROR: BL3040 @ 10:9-10:21
+// ERROR-CONTAINS: the constraints together admit no cell of the box

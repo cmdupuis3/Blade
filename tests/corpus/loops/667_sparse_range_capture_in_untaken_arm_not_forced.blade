@@ -1,0 +1,16 @@
+// TEST: A Sparse Range Map Does Not Force A Captured Map Read Only In An Untaken Arm
+// Gap G173 (2) (round 4 wave 6 lane d): the sparse range's kernel reads the
+// deferred g (which divides by zero, BL8013) only in an arm no cell takes
+// (i > 4 is never true). It was an (aborts) test while a kernel's capture was
+// a forcing use made when the kernel was formed for its traversal. Under the
+// owner's L18 a kernel reads a deferred value privately where a cell executes
+// the read (G115 goes), so g is never evaluated and nothing fails (RULING R3).
+// The key set is duplicate-free. The sparse result does not print; the LLVM
+// lane declines the key range and falls back to the C++ lane.
+type I = Idx<2>
+let keys: Array<Int64 like I> = [0, 1]
+let d: Array<Int64 like I> = [1, 0]
+let g = method_for(d) <@> lambda(a) -> 100 / a
+let out = method_for(range<SparseIdx<keys>>) <@> lambda(i) -> if i > 4 then g(0) else i |> compute
+// EXPECT: keys = [0, 1]
+// EXPECT: d = [1, 0]

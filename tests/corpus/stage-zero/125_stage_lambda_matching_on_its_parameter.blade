@@ -1,0 +1,20 @@
+// TEST: A Stage Whose Lambda Body Matches On Its Parameter
+// ============================================================================
+// K10 finding F1: `f <$> g` composes the stage into g's kernel by putting the
+// kernel's value where f's parameter stands in f's body. That substitution was
+// a hand-written walker which stopped at every node it did not list -- a
+// `match`, a fold, a sequence -- and left the parameter there, unbound: the C++
+// lane rejected its own code (BL9002, "'__v5' was not declared"). It is the
+// generic rewrite now, so every occurrence is replaced, under any node.
+// g = [2, 4, 6, 8, 10]; f keeps a cell above 5 and zeroes the rest.
+// ============================================================================
+type I = Idx<5>
+let xs: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+let g = method_for(xs) <@> lambda(x) -> x * 2.0
+let f = lambda(z: Float64) -> match z > 5.0 with
+    | true -> z
+    | false -> 0.0
+let h = f <$> g |> compute
+let total = reduce(h, (+))
+// EXPECT: h = [0.0, 0.0, 6.0, 8.0, 10.0]
+// EXPECT: total = 24.0

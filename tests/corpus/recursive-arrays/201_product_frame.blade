@@ -1,0 +1,16 @@
+// TEST: Product induction has a canonical prefix across row boundaries
+type Row = Idx<19>
+type Col = Idx<21>
+type Grid = <Row, Col>
+let rec paths: Array<Int64 like Grid> =
+    match paths with
+    | zero -> zero
+    | history :: (i, j) -> history :: {
+        if i == 0 && j == 0 then 1
+        else history(i - 1, j) + history(i, j - 1)
+    }
+let corner = paths(3, 4)
+// EXPECT: corner = 35
+let cells = method_for(range<Grid>) <@> lambda(i, j) -> paths(i, j) |> compute
+let other = cells(5, 2)
+// EXPECT: other = 21

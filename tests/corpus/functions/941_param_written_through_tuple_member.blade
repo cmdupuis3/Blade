@@ -1,5 +1,5 @@
 // TEST: a non-mut parameter written through a tuple member holding its row (rejects)
-// ERROR: BL4005 @ 10:1
+// ERROR: BL4005 @ 13:5
 // ERROR-CONTAINS: reaches the parameter `d` of `touch`, which is not `mut`
 // REJECT-AT: lower
 // R12 (deep review): a parameter is read-only unless declared `mut`, and the rule

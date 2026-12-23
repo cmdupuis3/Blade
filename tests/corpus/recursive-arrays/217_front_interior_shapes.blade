@@ -1,0 +1,61 @@
+// TEST: Product ring interiors retain box edges, band holes, triangles and early snapshots
+// Pins: bench/recurrences/check_front_interior.py (canonical prefix oracle).
+type R = Idx<41>
+type C = Idx<43>
+type Grid = <R, C>
+static struct Band { i: Nat<R>, j: Nat<C> } where abs(i - j) <= 12
+static struct Triangle { i: Nat<R>, j: Nat<C> } where j >= i
+function box_point() -> Int64 = {
+    let rec t: Array<Int64 like Grid> =
+        match t with
+        | zero -> zero
+        | h :: (i, j) -> h :: 1 + h(i - 1, j) + h(i, j - 1) - h(i - 1, j - 1)
+    t(39, 41)
+}
+let box = box_point()
+// EXPECT: box = 1680
+function early_point() -> Int64 = {
+    let rec t: Array<Int64 like Grid> =
+        match t with
+        | zero -> zero
+        | h :: (i, j) -> h :: 1 + h(i - 1, j) + h(i, j - 1) - h(i - 1, j - 1)
+    t(3, 4)
+}
+let early = early_point()
+// EXPECT: early = 20
+function band_point() -> Int64 = {
+    let rec t: Array<Int64 like Band> =
+        match t with
+        | zero -> zero
+        | h :: (i, j) -> h :: 1 + h((i - 1, j)) + h((i, j - 1)) - h((i - 1, j - 1))
+    t((39, 41))
+}
+let band = band_point()
+// EXPECT: band = 162
+function triangle_point() -> Int64 = {
+    let rec t: Array<Int64 like Triangle> =
+        match t with
+        | zero -> zero
+        | h :: (i, j) -> h :: 1 + h((i - 1, j)) + h((i, j - 1)) - h((i - 1, j - 1))
+    t((39, 41))
+}
+let triangle = triangle_point()
+// EXPECT: triangle = 120
+function slant_point() -> Int64 = {
+    let rec t: Array<Int64 like Grid> =
+        match t with
+        | zero -> zero
+        | h :: (i, j) -> h :: 1 + h(i - 1, j + 1) + h(i, j - 1)
+    t(39, 41)
+}
+let slant = slant_point()
+// EXPECT: slant = -1494945526249065146
+function wide_lag_point() -> Int64 = {
+    let rec t: Array<Int64 like Grid> =
+        match t with
+        | zero -> zero
+        | h :: (i, j) -> h :: 1 + h(i - 20, j) + h(i, j - 1)
+    t(39, 41)
+}
+let wide_lag = wide_lag_point()
+// EXPECT: wide_lag = 945

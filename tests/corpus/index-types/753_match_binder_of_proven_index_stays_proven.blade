@@ -1,0 +1,14 @@
+// TEST: A match arm binding a proven index whole keeps the proof
+// `match i with | k -> u(k)`: the binder IS the proven parameter (G475's
+// giving site), so the read is proven; in-range positions read normally.
+type I = Idx<5>
+let u: Array<Float64 like I> = [1.0, 2.0, 3.0, 4.0, 5.0]
+function g(i: Nat<I>) -> Float64 = match i with
+    | k -> u(k)
+function h(i: Nat<I>) -> Float64 = match i + 1 with
+    | k -> u(k)
+let a = g((4 : I))
+let b = h((3 : I))
+// EXPECT: u = [1.0, 2.0, 3.0, 4.0, 5.0]
+// EXPECT: a = 5.0
+// EXPECT: b = 5.0

@@ -1,0 +1,9 @@
+// TEST: Relative Action Integer Division Stays Dense
+// An integer quotient of a negated operand is not the negated quotient at
+// the minimum integer, which is its own negation -- and an integer division
+// can fail, so the kernel is no value the rule may skip. Dense: the two
+// off-diagonal cells are NOT equal.
+type I = Idx<2>
+let v: Array<Int64 like I> = [-9223372036854775807 - 1, 2]
+let R = method_for(v, -v) <@> lambda(a, b) where comm(a, b) -> (a / 2) * (b / 2) |> compute
+// EXPECT: R = [[0, 4611686018427387904], [-4611686018427387904, -1]]

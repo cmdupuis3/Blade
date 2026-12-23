@@ -1,0 +1,18 @@
+// TEST: View Alias Copy Guards
+type I = Idx<2>
+let v: Array<Int64 like I> = [2,5]
+let C = -(-v)
+let B = C
+let before = method_for(v,B) <@> lambda(a,b) where comm(a,b) -> a*b |> compute
+B(0) = 7
+let after = method_for(v,B) <@> lambda(a,b) where comm(a,b) -> a*b |> compute
+let w: Array<Int64 like I> = [3,4]
+let D = -(-w)
+let mut M = D
+let A: Array<Int64 like I> = D
+let mcopy = method_for(w,M) <@> lambda(a,b) where comm(a,b) -> a*b |> compute
+let acopy = method_for(w,A) <@> lambda(a,b) where comm(a,b) -> a*b |> compute
+// EXPECT: before = [[4, 10], [10, 25]]
+// EXPECT: after = [[14, 10], [35, 25]]
+// EXPECT: mcopy = [[9, 12], [12, 16]]
+// EXPECT: acopy = [[9, 12], [12, 16]]

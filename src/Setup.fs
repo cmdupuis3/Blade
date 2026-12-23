@@ -142,7 +142,7 @@ let private toolsRoot (opts: SetupOptions) : string =
 
 /// The OpenBLAS git url + tag from deps.json. Setup reads the manifest so
 /// there is exactly one copy of the pin.
-let private openblasPin () : Result<string * string, string> =
+let private openblasPin () : Result<(string | null) * (string | null), string> =
     let path = Path.Combine(AppContext.BaseDirectory, "deps.json")
     try
         if not (File.Exists path) then Error $"deps.json not found beside the binary ({path})"
@@ -172,7 +172,7 @@ let private readToolchainFile (path: string) : Map<string, string> =
                 doc.RootElement.EnumerateObject()
                 |> Seq.choose (fun p ->
                     if p.Value.ValueKind = System.Text.Json.JsonValueKind.String
-                    then Some (p.Name, p.Value.GetString())
+                    then Some (p.Name, Blade.Nullness.jsonText p.Value)
                     else None)
                 |> Map.ofSeq
     with _ -> Map.empty
@@ -211,7 +211,7 @@ let private runLive (dir: string option) (exe: string) (args: string) : Result<u
         psi.UseShellExecute <- false
         match dir with Some d -> psi.WorkingDirectory <- d | None -> ()
         printfn "  > %s %s%s" exe args (match dir with Some d -> $"   (in {d})" | None -> "")
-        use proc = Process.Start(psi)
+        use proc = Blade.Nullness.startProcess psi
         proc.WaitForExit()
         if proc.ExitCode = 0 then Ok ()
         else Error $"{exe} exited with {proc.ExitCode}"
@@ -239,13 +239,13 @@ let private printDoctorTable (checks: Doctor.CheckResult list) =
 /// BLADE_TOOLCHAIN_FILE points there for the probe's duration. The process
 /// env gets the same updates, so neither source can resurrect a removed key.
 let private verifyAndPersist (updates: (string * string option) list) (persistKeys: (string * string option) list) : int =
-    let priorFileVar = Environment.GetEnvironmentVariable "BLADE_TOOLCHAIN_FILE"
+    let priorFileVar = Knobs.raw Knobs.toolchainFile
     let realPath = Toolchain.activePath ()
     let candidatePath =
         Path.Combine(Path.GetTempPath(), $"blade_setup_candidate_{Process.GetCurrentProcess().Id}.json")
     writeMapTo candidatePath (applyUpdates (readToolchainFile realPath) updates)
     for (k, v) in updates do
-        Environment.SetEnvironmentVariable(k, (match v with Some s -> s | None -> null))
+        Environment.SetEnvironmentVariable(k, (Option.toObj v))
     Environment.SetEnvironmentVariable("BLADE_TOOLCHAIN_FILE", candidatePath)
     Toolchain.refresh ()
     let checks = Doctor.collectChecks ()
@@ -264,6 +264,17 @@ let private verifyAndPersist (updates: (string * string option) list) (persistKe
         printfn "NOT persisted: the BLAS probe did not pass (%s)" blasRow.Detail
         1
 
+/// The configuration keys bare `blade setup` persists when the environment
+/// supplies them, in the order it reports them. The knob registry marks the
+/// same set `Persisted` (the `knobs` test block checks the two agree).
+let internal persistedToolchainKeys =
+    [ Knobs.openblasDir.Name; Knobs.netcdfDir.Name; Knobs.msmpiBin.Name; Knobs.blas.Name
+      Knobs.blasLink.Name; Knobs.blasInclude.Name; Knobs.lapackLink.Name
+      Knobs.lapackInclude.Name; Knobs.blasFlavor.Name; Knobs.blasPrefer.Name
+      // the runtime pool-retention arm (round-3 A4, gap G52): a policy,
+      // not a machine fact, but the env-wins / file-mirror rule is the same
+      Knobs.poolRetain.Name ]
+
 // ---- modes ----
 
 /// Bare `blade setup`: make today's working env durable. Persists the
@@ -272,15 +283,8 @@ let private verifyAndPersist (updates: (string * string option) list) (persistKe
 /// prints the doctor table so their health is visible. Nothing is invented:
 /// keys the env does not carry are left untouched.
 let private setupPersistCurrent () : int =
-    let keys =
-        [ "OPENBLAS_DIR"; "NETCDF_DIR"; "MSMPI_BIN"; "BLADE_BLAS"
-          "BLADE_BLAS_LINK"; "BLADE_BLAS_INCLUDE"; "BLADE_LAPACK_LINK"
-          "BLADE_LAPACK_INCLUDE"; "BLADE_BLAS_FLAVOR"; "BLADE_BLAS_PREFER"
-          // the runtime pool-retention arm (round-3 A4, gap G52): a policy,
-          // not a machine fact, but the env-wins / file-mirror rule is the same
-          "BLADE_POOL_RETAIN" ]
     let fromEnv =
-        keys
+        persistedToolchainKeys
         |> List.choose (fun k ->
             match Toolchain.getWithOrigin k with
             | Some (v, Toolchain.FromEnv) -> Some (k, Some v)
@@ -310,7 +314,7 @@ let private setupSystem () : int =
     let code =
         verifyAndPersist
             [ "BLADE_BLAS", Some "1"; "BLADE_BLAS_LINK", None; "OPENBLAS_DIR", None ]
-            [ "BLADE_BLAS", Some "1" ]
+            [ ("BLADE_BLAS", Some "1") ]
     if code <> 0 then
         printfn "install it with:  %s" (packageHint "openblas")
     code
@@ -325,7 +329,7 @@ let private setupPrebuilt (opts: SetupOptions) : int =
         else
             verifyAndPersist
                 [ "OPENBLAS_DIR", Some dir; "BLADE_BLAS_LINK", None; "BLADE_BLAS", None ]
-                [ "OPENBLAS_DIR", Some dir ]
+                [ ("OPENBLAS_DIR", Some dir) ]
     | None, Some link ->
         // Fully explicit: the vendor-neutral tier (MKL, BLIS, ...).
         let sets =
@@ -353,7 +357,7 @@ let private setupSource (opts: SetupOptions) : int =
             printfn "OpenBLAS already installed at %s (--force to rebuild); verifying..." prefix
             verifyAndPersist
                 [ "OPENBLAS_DIR", Some prefix; "BLADE_BLAS_LINK", None; "BLADE_BLAS", None ]
-                [ "OPENBLAS_DIR", Some prefix ]
+                [ ("OPENBLAS_DIR", Some prefix) ]
         else
         // Tool preconditions, reported all at once with install hints.
         let missing =
@@ -391,7 +395,7 @@ let private setupSource (opts: SetupOptions) : int =
         | Ok () ->
             verifyAndPersist
                 [ "OPENBLAS_DIR", Some prefix; "BLADE_BLAS_LINK", None; "BLADE_BLAS", None ]
-                [ "OPENBLAS_DIR", Some prefix ]
+                [ ("OPENBLAS_DIR", Some prefix) ]
 
 let printSetupUsage () =
     printfn "Usage: blade setup [--blas=source|prebuilt|system|none] [options]"

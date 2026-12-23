@@ -1,0 +1,36 @@
+// TEST: Index And Window Sums Comm
+// Claims on sums over an index range or a halo window (2026-12-16): the
+// checker reads a fold over `range<C>`, over two ranges (`axes = 2`, where
+// the axes may be exchanged) and over a window, and proves them. Before, it
+// stopped at the range. The false twins are symmetry/271 and 272.
+type R = Idx<3>
+type C = Idx<4>
+let Y: Array<Float64 like R, C> = [[2.0, -1.0, 3.0, 5.0], [1.0, 4.0, -2.0, 3.0], [-3.0, 6.0, 1.0, 2.0]]
+function weighted(a: Array<Float64 like C>, b: Array<Float64 like C>) where comm(a, b) -> Float64 =
+    reduce(method_for(range<C>) <@> lambda(i) -> a(i) * b(i) * Float64(i), (+))
+function form(a: Array<Float64 like C>, b: Array<Float64 like C>) where comm(a, b) -> Float64 =
+    reduce(method_for(range<C>, range<C>) <@> lambda(i, j) -> a(i) * b(j) * Float64(i * j), (+), axes = 2)
+function turn(a: Array<Float64 like C>, b: Array<Float64 like C>) where anticomm(a, b) -> Float64 =
+    reduce(method_for(range<C>, range<C>) <@> lambda(i, j) -> a(i) * b(j) * Float64(i - j), (+), axes = 2)
+function lagged(a: Array<Float64 like C>, b: Array<Float64 like C>) where comm(a, b) -> Float64 =
+    reduce(method_for(halo<C, [0, 1]>) <@> lambda(w) -> a(w(0)) * b(w(1)) + a(w(1)) * b(w(0)), (+))
+let W = method_for(Y, Y) <@> weighted |> compute
+let F = method_for(Y, Y) <@> form |> compute
+let T = method_for(Y, Y) <@> turn |> compute
+let L = method_for(Y, Y) <@> lagged |> compute
+let w01 = W(0, 1)
+let f01 = F(0, 1)
+let f10 = F(1, 0)
+let t01 = T(0, 1)
+let t10 = T(1, 0)
+let t11 = T(1, 1)
+let l12 = L(1, 2)
+let l21 = L(2, 1)
+// EXPECT: w01 = 29.0
+// EXPECT: f01 = 180.0
+// EXPECT: f10 = 180.0
+// EXPECT: t01 = 39.0
+// EXPECT: t10 = -39.0
+// EXPECT: t11 = 0.0
+// EXPECT: l12 = -15.0
+// EXPECT: l21 = -15.0

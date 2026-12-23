@@ -1,0 +1,14 @@
+// TEST: A literal result or argument of an inlined callee keeps its declared unit
+// Gap G269: the declared type carries a unit too; both literals were bare
+// Float32 numbers beside metres in the derivative.
+import ad as ad
+Unit meters
+function offset() -> Float64<meters> = 0.1
+function triple(y: Float64<meters>) -> Float64<meters> = 3.0 * y
+function f(x: Float64<meters>) -> Float64<meters> = { let z = offset(); let w = triple(0.2); 2.0 * x + z + w }
+let x0: Float64<meters> = 0.5
+let one: Float64<meters> = 1.0
+let g = ad.grad(f)(x0)
+let j = ad.jvp(f)(x0, one)
+// EXPECT: g = (1.7, 2.0)
+// EXPECT: j = (1.7, 2.0)

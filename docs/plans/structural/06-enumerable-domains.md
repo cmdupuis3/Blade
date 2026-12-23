@@ -41,7 +41,9 @@ affine bounds on a level attached unprojected — a dead prefix costs one empty
 loop); route + certificate `StructIdxSpec.domainRoute` (below the cap the
 closed-form enumeration is asserted equal to the counting layer's set and
 order — the third route; above it the plan stands alone, uncapped). Advisories
-at the `range<>` seam (TypeCheckInfer): class B, and the empty domain. Pins:
+at the `range<>` seam (TypeCheckInfer): class B, and the empty domain (since
+2026-12-20, G537: the empty domain is BL3040 at the struct's declaration, and
+index-types/266 is its refusal). Pins:
 `tests/corpus/index-types/260-267` (band in closed form with `abs`, the
 509×509 uncapped band, the rank-3 triangle over Nat fields with a lex-order
 fold, the CG anchor iterated with negative coordinates, the class-B advisory,

@@ -1,0 +1,6 @@
+// TEST: A Literal Member Past A Sequence Is Refused (rejects)
+// A sequence axis is one dense pool; member 7 of 2 crashed the program.
+// ERROR: BL4003 @ 5:14
+let c: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let s = sequence(c, c) |> compute
+let g = s(7, 0)

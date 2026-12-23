@@ -1,0 +1,24 @@
+// TEST: Inlined Call Forces And Prints An Ignored Bare Argument
+// ----------------------------------------------------------------------------
+// Decision 6, survey S1 entry S1-N1 (probe q04); RULING.md R1 (a) and R3 (the
+// print set of a completing run is the same in every lane). The inlined
+// callee `hc` ignores `p`; the call forces the bare deferred argument `good`
+// under its own name, so `good` prints in every lane, as it does for the
+// out-of-line function `hn`. The LLVM lane's inlined path used to leave it
+// unprinted.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let a: Array<Int64 like Row> = [0]
+let base: Array<Int64 like Row> = [100]
+let good = method_for(a) <@> lambda(v) -> v + 1
+let good2 = method_for(a) <@> lambda(v) -> v + 2
+let hc = lambda(k: Int64, p: Array<Int64 like Row>) -> k + base(0)
+function hn(k: Int64, p: Array<Int64 like Row>) -> Int64 = k
+let r = 1 + hc(0, good)
+let s = hn(5, good2)
+// EXPECT: a = [0]
+// EXPECT: base = [100]
+// EXPECT: good = [1]
+// EXPECT: good2 = [2]
+// EXPECT: r = 101
+// EXPECT: s = 5

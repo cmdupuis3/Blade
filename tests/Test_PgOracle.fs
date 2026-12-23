@@ -157,10 +157,10 @@ let private repOf (grp: PointGroup) (spec: PgSpec) (el: PgElement) : int[][] =
         let ir = pgIrrep grp label
         let rho = List.item (pgIrrepIndex grp label) el.Mats
         for u in 0 .. mult - 1 do
-            let off = starts.[bi] + u * ir.DimR
+            let off = starts[bi] + u * ir.DimR
             for a in 0 .. ir.DimR - 1 do
                 for b in 0 .. ir.DimR - 1 do
-                    m.[off + a].[off + b] <- rho.[a].[b])
+                    m[off + a][off + b] <- rho[a][b])
     m
 
 // ---------------------------------------------------------------------------
@@ -200,32 +200,32 @@ let private buildRef (grp: PointGroup) (sIn: PgSpec) (sOut: PgSpec) : RefCase =
         let rw = repOf grp sOut el
         for i in 0 .. dw - 1 do
             for p in 0 .. dw - 1 do
-                if rw.[i].[p] <> 0 then
+                if rw[i][p] <> 0 then
                     for j in 0 .. dv - 1 do
                         for q in 0 .. dv - 1 do
-                            if rv.[j].[q] <> 0 then
-                                a.[i * dv + j].[p * dv + q] <-
-                                    a.[i * dv + j].[p * dv + q] + rw.[i].[p] * rv.[j].[q]
+                            if rv[j][q] <> 0 then
+                                a[i * dv + j][p * dv + q] <-
+                                    a[i * dv + j][p * dv + q] + rw[i][p] * rv[j][q]
 
     let mutable sym = true
     for i in 0 .. dd - 1 do
         for j in 0 .. dd - 1 do
-            if a.[i].[j] <> a.[j].[i] then sym <- false
+            if a[i][j] <> a[j][i] then sym <- false
 
     let mutable idem = true
     let mutable idemDetail = ""
     for i in 0 .. dd - 1 do
         for j in 0 .. dd - 1 do
             let mutable acc = 0L
-            for k in 0 .. dd - 1 do acc <- acc + int64 a.[i].[k] * int64 a.[k].[j]
-            if acc <> int64 order * int64 a.[i].[j] then
+            for k in 0 .. dd - 1 do acc <- acc + int64 (a[i][k]) * int64 (a[k][j])
+            if acc <> int64 order * int64 (a[i][j]) then
                 if idem then
-                    idemDetail <- $"(A*A)[{i}][{j}] = {acc} but |G|*A = {(int64 order * int64 a.[i].[j])}"
+                    idemDetail <- $"(A*A)[{i}][{j}] = {acc} but |G|*A = {(int64 order * int64 (a[i][j]))}"
                 idem <- false
 
-    let p = Array.init dd (fun i -> Array.init dd (fun j -> Rat.make (bigint a.[i].[j]) (bigint order)))
+    let p = Array.init dd (fun i -> Array.init dd (fun j -> Rat.make (bigint (a[i][j])) (bigint order)))
     let mutable tr = Rat.zero
-    for i in 0 .. dd - 1 do tr <- Rat.add tr p.[i].[i]
+    for i in 0 .. dd - 1 do tr <- Rat.add tr (p[i][i])
     { A = a; Order = order; P = p; Trace = tr
       Symmetric = sym; Idempotent = idem; IdemDetail = idemDetail }
 
@@ -258,11 +258,11 @@ let private honestColumns (grp: PointGroup) (sIn: PgSpec) (sOut: PgSpec) : Col l
           for uIn in 0 .. mIn - 1 do
             for k in 0 .. basis.Length - 1 do
               let v : int[] = Array.zeroCreate (dw * dv)
-              let offO = startsOut.[bo] + uOut * ir.DimR
-              let offI = startsIn.[bi] + uIn * ir.DimR
+              let offO = startsOut[bo] + uOut * ir.DimR
+              let offI = startsIn[bi] + uIn * ir.DimR
               for x in 0 .. ir.DimR - 1 do
                 for y in 0 .. ir.DimR - 1 do
-                  v.[(offO + x) * dv + (offI + y)] <- basis.[k].[x].[y]
+                  v[(offO + x) * dv + (offI + y)] <- (basis[k][x])[y]
               yield { Label = label; Cell = (bi, bo, uIn, uOut); K = k; Dim = ir.DimR; Vec = v } ]
 
 /// A column built from an ARBITRARY d × d matrix at a given cell — the shape
@@ -277,11 +277,11 @@ let private cellColumn (grp: PointGroup) (sIn: PgSpec) (sOut: PgSpec)
     let label = fst (List.item bi sIn)
     let ir = pgIrrep grp label
     let v : int[] = Array.zeroCreate (dw * dv)
-    let offO = startsOut.[bo] + uOut * ir.DimR
-    let offI = startsIn.[bi] + uIn * ir.DimR
+    let offO = startsOut[bo] + uOut * ir.DimR
+    let offI = startsIn[bi] + uIn * ir.DimR
     for x in 0 .. ir.DimR - 1 do
         for y in 0 .. ir.DimR - 1 do
-            v.[(offO + x) * dv + (offI + y)] <- mat.[x].[y]
+            v[(offO + x) * dv + (offI + y)] <- mat[x][y]
     { Label = label; Cell = (bi, bo, uIn, uOut); K = -1; Dim = ir.DimR; Vec = v }
 
 /// The first group element at which a column fails to intertwine, by WORD:
@@ -290,7 +290,7 @@ let private cellColumn (grp: PointGroup) (sIn: PgSpec) (sOut: PgSpec)
 let private firstBreaker (grp: PointGroup) (sIn: PgSpec) (sOut: PgSpec) (col: Col) : string option =
     let dv = pgTotalDim grp sIn
     let dw = pgTotalDim grp sOut
-    let mat = Array.init dw (fun i -> Array.init dv (fun j -> col.Vec.[i * dv + j]))
+    let mat = Array.init dw (fun i -> Array.init dv (fun j -> col.Vec[i * dv + j]))
     groupElements grp
     |> List.tryPick (fun el ->
         let rv = repOf grp sIn el
@@ -300,8 +300,8 @@ let private firstBreaker (grp: PointGroup) (sIn: PgSpec) (sOut: PgSpec) (col: Co
             for j in 0 .. dv - 1 do
                 let mutable l = 0
                 let mutable r = 0
-                for k in 0 .. dw - 1 do l <- l + rw.[i].[k] * mat.[k].[j]
-                for k in 0 .. dv - 1 do r <- r + mat.[i].[k] * rv.[k].[j]
+                for k in 0 .. dw - 1 do l <- l + rw[i][k] * mat[k][j]
+                for k in 0 .. dv - 1 do r <- r + mat[i][k] * rv[k][j]
                 if l <> r then ok <- false
         if ok then None else Some (wordName grp el.Word))
 
@@ -312,7 +312,7 @@ let private invertRat (g: bigint[][]) : Rat[][] option =
     let a =
         Array.init n (fun i ->
             Array.init (2 * n) (fun j ->
-                if j < n then Rat.ofBigInt g.[i].[j]
+                if j < n then Rat.ofBigInt (g[i][j])
                 elif j - n = i then Rat.one
                 else Rat.zero))
     let mutable ok = true
@@ -320,20 +320,20 @@ let private invertRat (g: bigint[][]) : Rat[][] option =
         if ok then
             let mutable piv = -1
             for r in col .. n - 1 do
-                if piv < 0 && not (Rat.isZero a.[r].[col]) then piv <- r
+                if piv < 0 && not (Rat.isZero (a[r][col])) then piv <- r
             if piv < 0 then ok <- false
             else
-                let tmp = a.[col]
-                a.[col] <- a.[piv]
-                a.[piv] <- tmp
-                let pv = a.[col].[col]
-                for j in 0 .. 2 * n - 1 do a.[col].[j] <- Rat.div a.[col].[j] pv
+                let tmp = a[col]
+                a[col] <- a[piv]
+                a[piv] <- tmp
+                let pv = a[col][col]
+                for j in 0 .. 2 * n - 1 do a[col][j] <- Rat.div (a[col][j]) pv
                 for r in 0 .. n - 1 do
-                    if r <> col && not (Rat.isZero a.[r].[col]) then
-                        let f = a.[r].[col]
+                    if r <> col && not (Rat.isZero (a[r][col])) then
+                        let f = a[r][col]
                         for j in 0 .. 2 * n - 1 do
-                            a.[r].[j] <- Rat.sub a.[r].[j] (Rat.mul f a.[col].[j])
-    if ok then Some (Array.init n (fun i -> Array.sub a.[i] n n)) else None
+                            a[r][j] <- Rat.sub (a[r][j]) (Rat.mul f (a[col][j]))
+    if ok then Some (Array.init n (fun i -> Array.sub (a[i]) n n)) else None
 
 type private BasisCase = {
     Gram: bigint[][]
@@ -357,7 +357,7 @@ let private basisProjector (dd: int) (cols: Col[]) : BasisCase option =
                 Array.init nc (fun q ->
                     let mutable acc = BigInteger.Zero
                     for t in 0 .. dd - 1 do
-                        acc <- acc + bigint (cols.[p].Vec.[t] * cols.[q].Vec.[t])
+                        acc <- acc + bigint (cols[p].Vec[t] * cols[q].Vec[t])
                     acc))
         match invertRat g with
         | None -> None
@@ -366,22 +366,22 @@ let private basisProjector (dd: int) (cols: Col[]) : BasisCase option =
             let m = Array.init dd (fun _ -> Array.create nc Rat.zero)
             for s in 0 .. dd - 1 do
                 for p in 0 .. nc - 1 do
-                    let v = cols.[p].Vec.[s]
+                    let v = cols[p].Vec[s]
                     if v <> 0 then
                         let rv = Rat.ofInt v
                         for q in 0 .. nc - 1 do
-                            m.[s].[q] <- Rat.add m.[s].[q] (Rat.mul rv gi.[p].[q])
+                            m[s][q] <- Rat.add (m[s][q]) (Rat.mul rv (gi[p][q]))
             let p = Array.init dd (fun _ -> Array.create dd Rat.zero)
             for s in 0 .. dd - 1 do
                 for t in 0 .. dd - 1 do
                     let mutable acc = Rat.zero
                     for q in 0 .. nc - 1 do
-                        let v = cols.[q].Vec.[t]
-                        if v <> 0 && not (Rat.isZero m.[s].[q]) then
-                            acc <- Rat.add acc (Rat.mul m.[s].[q] (Rat.ofInt v))
-                    p.[s].[t] <- acc
+                        let v = cols[q].Vec[t]
+                        if v <> 0 && not (Rat.isZero (m[s][q])) then
+                            acc <- Rat.add acc (Rat.mul (m[s][q]) (Rat.ofInt v))
+                    p[s][t] <- acc
             let mutable tr = Rat.zero
-            for i in 0 .. dd - 1 do tr <- Rat.add tr p.[i].[i]
+            for i in 0 .. dd - 1 do tr <- Rat.add tr (p[i][i])
             Some { Gram = g; P = p; Trace = tr }
 
 /// Entrywise comparison over ℚ — zero tolerance, structural equality of
@@ -393,9 +393,9 @@ let private compareExact (a: Rat[][]) (b: Rat[][]) : int * string =
     let mutable first = ""
     for i in 0 .. d - 1 do
         for j in 0 .. d - 1 do
-            if a.[i].[j] <> b.[i].[j] then
+            if a[i][j] <> b[i][j] then
                 if diffs = 0 then
-                    first <- $"first at [{i}][{j}]: {(Rat.show a.[i].[j])} vs {(Rat.show b.[i].[j])}"
+                    first <- $"first at [{i}][{j}]: {(Rat.show (a[i][j]))} vs {(Rat.show (b[i][j]))}"
                 diffs <- diffs + 1
     (diffs, first)
 
@@ -483,7 +483,7 @@ let runPgOracleTests () : BlockResult =
         check ($"{tag}: every emitted column intertwines EXACTLY at every group element (integer)")
               (breakers.Length = 0)
               (if breakers.Length = 0 then $"{cols.Length} columns x {rf.Order} elements, all exact"
-               else $"{breakers.Length} column(s) break, first at word {breakers.[0]}")
+               else $"{breakers.Length} column(s) break, first at word {breakers[0]}")
 
         // ====================================================================
         // 3. THE GRAM CLOSED FORM — d*I_e per cell, entrywise
@@ -498,12 +498,12 @@ let runPgOracleTests () : BlockResult =
             for p in 0 .. cols.Length - 1 do
                 for q in 0 .. cols.Length - 1 do
                     let predicted =
-                        if p = q then bigint cols.[p].Dim
-                        elif cols.[p].Cell = cols.[q].Cell then BigInteger.Zero  // <Id, J> = tr J = 0
+                        if p = q then bigint (cols[p].Dim)
+                        elif cols[p].Cell = cols[q].Cell then BigInteger.Zero  // <Id, J> = tr J = 0
                         else BigInteger.Zero                                     // disjoint support
-                    if bs.Gram.[p].[q] <> predicted then
+                    if bs.Gram[p][q] <> predicted then
                         if gramOk then
-                            gramBad <- sprintf "[%d][%d] = %O but the closed form says %O" p q bs.Gram.[p].[q] predicted
+                            gramBad <- sprintf "[%d][%d] = %O but the closed form says %O" p q (bs.Gram[p][q]) predicted
                         gramOk <- false
             // ... and the cells really do carry e columns apiece.
             let cellSizes = cols |> Array.toList |> List.groupBy (_.Cell)
@@ -584,13 +584,13 @@ let runPgOracleTests () : BlockResult =
                     // The Gram is BLIND to it: <C,C> = d, <C,Id> = tr C = 0,
                     // <C,J> = tr(C^T J) = 0. Only P_ref sees the difference.
                     let gramBlind =
-                        nb.Gram.[n].[n] = bigint spur.Dim
+                        nb.Gram[n][n] = bigint spur.Dim
                         && [ 0 .. n - 1 ] |> List.forall (fun p ->
-                               nb.Gram.[n].[p] = BigInteger.Zero && nb.Gram.[p].[n] = BigInteger.Zero)
+                               nb.Gram[n][p] = BigInteger.Zero && nb.Gram[p][n] = BigInteger.Zero)
                     check ($"{tag}: NC(iii) tr rises to {(want + 1)}, P_basis <> P_ref — while the Gram closed form stays BLIND")
                           (nb.Trace = Rat.ofInt (want + 1) && nd > 0 && gramBlind)
                           (sprintf "tr = %s (want %d); Gram[%d][%d] = %O = d with zero off-diagonal (indistinguishable from an honest column); %d of %d entries differ, %s"
-                               (Rat.show nb.Trace) (want + 1) n n nb.Gram.[n].[n] nd (dd * dd) nfirst)
+                               (Rat.show nb.Trace) (want + 1) n n (nb.Gram[n][n]) nd (dd * dd) nfirst)
 
         // ====================================================================
         // 7. NEGATIVE CONTROL (ii) — THE e = 1 SIZING CONTROL

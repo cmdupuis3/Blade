@@ -30,7 +30,7 @@
 > environment table for the admission. v2b (elementwise `|> compute` fusion), mixed fixed-row
 > reads + folds, and P3/P4 remain open.
 >
-> **Status (2026-10-25): P1 PORTED, branch `claude/recarray-ring` (off master 4919eefe).**
+> **Status (2026-10-25): P1 PORTED and ON MASTER (be80a704; built on branch `claude/recarray-ring` off master 4919eefe).**
 > Block- and function-body `let rec`s window as specified in sections 3-4: classifier
 > (`TypeCheckSupport.recArrayMaxLag` / `recArrayTailReads` / `recArrayWindowVerdict`), the
 > ring + snapshot desugar (`TypeCheckInfer.recArrayLower`'s `window` argument; snapshots past

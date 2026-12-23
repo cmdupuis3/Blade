@@ -1,0 +1,19 @@
+// TEST: Lambda Kernel Reads Its Capture Privately
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, step (i)-2 (rule (c), lead rulings L12, L14), then
+// the owner's L18 (the kernel position follows the function rule; L15 is
+// superseded; S5 A.2 row 16, probe pl3): a lambda used as a module-level map
+// kernel reads the deferred map g2 privately where a cell executes the read.
+// Nothing is forced at the traversal prelude under g2's own name, so g2 does
+// not print in any lane; the values are unchanged.
+// ----------------------------------------------------------------------------
+type I = Idx<5>
+type J = Idx<3>
+let mut m: Array<Float64 like J, I> = [[1.0, 0.0, 2.0, 0.0, 1.0], [0.0, 3.0, 0.0, 1.0, 0.0], [2.0, 1.0, 1.0, 0.0, 2.0]]
+let r1 = m(0)
+let g2 = method_for(r1) <@> lambda(v) -> v * 3.0 + 1.0
+let f6 = lambda(q: Float64) -> q + g2(1)
+let ys = method_for(r1) <@> f6 |> compute
+// EXPECT: m = [[1.0, 0.0, 2.0, 0.0, 1.0], [0.0, 3.0, 0.0, 1.0, 0.0], [2.0, 1.0, 1.0, 0.0, 2.0]]
+// EXPECT: r1 = [1.0, 0.0, 2.0, 0.0, 1.0]
+// EXPECT: ys = [2.0, 1.0, 3.0, 1.0, 2.0]

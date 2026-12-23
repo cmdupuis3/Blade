@@ -6,6 +6,14 @@ open System.Runtime.InteropServices
 open Blade.IR
 open Blade.Types
 
+// The failure channel (K17): this provider's three kinds of failure (see ZarrProvider's twin).
+let private internalError (message: string) : 'a = Blade.Failure.internalError "netcdf provider" message
+let private fileError (path: string) (message: string) : 'a =
+    Blade.Failure.environment (Blade.Diagnostics.ResourceFile path) message
+let private libraryError (message: string) : 'a =
+    Blade.Failure.environment (Blade.Diagnostics.ResourceLibrary "libnetcdf") message
+let private unsupported (message: string) : 'a = Blade.Failure.unsupported message
+
 // NetCDF Metadata Types
 
 type NcDim = {
@@ -124,7 +132,7 @@ module private NcFFI =
     extern int nc_finalize()
 
     let check (status: int) (msg: string) =
-        if status <> 0 then failwith $"NetCDF error ({status}): {msg}"
+        if status <> 0 then libraryError $"NetCDF error ({status}): {msg}"
 
     // WHICH FILE the externs above bind to is decided by the process-wide
     // resolver in Platforms.fs, not by the ambient search path: it takes
@@ -229,7 +237,7 @@ module private NcQuery =
             |> List.map (fun did ->
                 match Map.tryFind did dimLookup with
                 | Some dim -> dim
-                | None -> failwith $"Dimension ID {did} not found")
+                | None -> internalError $"Dimension ID {did} not found")
 
         let cfAttrs =
             cfDecodingAttrs |> List.filter (fun a ->
@@ -249,13 +257,13 @@ let load (path: string) : NcFile =
     let path = Blade.ProviderRegistry.SourceBase.resolve path
     if not (System.IO.File.Exists path) then
         let full = System.IO.Path.GetFullPath path
-        failwith (if given = path || given = full then $"NetCDF file not found: '{full}'"
-                  else $"NetCDF file not found: '{full}' (written as '{given}')")
+        fileError full (if given = path || given = full then $"NetCDF file not found: '{full}'"
+                        else $"NetCDF file not found: '{full}' (written as '{given}')")
     let fileId = NcQuery.openFile path 0  // NC_NOWRITE = 0
     try
         let dimIds = NcQuery.getDimIds fileId
         let dims = dimIds |> Array.map (NcQuery.getDim fileId) |> Array.toList
-        let dimLookup = dimIds |> Array.mapi (fun i id -> (id, dims.[i])) |> Map.ofArray
+        let dimLookup = dimIds |> Array.mapi (fun i id -> (id, dims[i])) |> Map.ofArray
         let varIds = NcQuery.getVarIds fileId
         let vars = varIds |> Array.map (fun vid -> NcQuery.getVar fileId vid dimLookup) |> Array.toList
         { Path = path; Dims = dims; Vars = vars }
@@ -283,7 +291,7 @@ let readVarData (path: string) (varName: string) : Result<NcVarData, string> =
         try
             let dimIds = NcQuery.getDimIds fileId
             let dims = dimIds |> Array.map (NcQuery.getDim fileId) |> Array.toList
-            let dimLookup = dimIds |> Array.mapi (fun i id -> (id, dims.[i])) |> Map.ofArray
+            let dimLookup = dimIds |> Array.mapi (fun i id -> (id, dims[i])) |> Map.ofArray
             let hit =
                 NcQuery.getVarIds fileId
                 |> Array.tryPick (fun vid ->
@@ -306,7 +314,7 @@ let readVarData (path: string) (varName: string) : Result<NcVarData, string> =
                     Ok { DimLengths = lens; Payload = NcInts buf }
         finally
             NcQuery.closeFile fileId
-    with ex ->
+    with ex when not (Blade.Failure.mustSurface ex) ->
         Error ex.Message
 
 // The provider boundary rule (ProviderRegistry.MissingRule)
@@ -451,7 +459,7 @@ let ncTypeToElemType (tc: int) : ElemType =
     | 9  -> ETInt64     // NC_UINT     (unsigned 32   -> Int)
     | 10 -> ETInt64     // NC_INT64
     | 11 -> ETInt64     // NC_UINT64   (unsigned 64   -> Int)
-    | _  -> failwith $"Unsupported NetCDF type code: {tc}"
+    | _  -> unsupported $"Unsupported NetCDF type code: {tc}"
 
 /// Builds a named IRIndexType from an NcDim; the name is this index space's nominal identity.
 let ncDimToNamedIndexType (builder: IRBuilder) (dim: NcDim) : string * IRIndexType =
@@ -476,7 +484,7 @@ let ncVarToArrayType (storeKey: string) (dimMap: Map<string, IRIndexType>) (var:
         |> List.map (fun dim ->
             match Map.tryFind dim.Name dimMap with
             | Some idx -> idx
-            | None -> failwith $"Dimension '{dim.Name}' not found in module")
+            | None -> internalError $"Dimension '{dim.Name}' not found in module")
     {
         ElemType = IRTScalar (ncTypeToElemType var.TypeCode)
         IndexTypes = indexTypes
@@ -540,7 +548,7 @@ let ncFileToModule
     // dims struct: coordinate arrays (one per dimension)
     let dimsFields =
         file.Dims |> List.map (fun dim ->
-            let idx = dimMap.[dim.Name]
+            let idx = dimMap[dim.Name]
             let arrType = mkArrayArrow [idx] (IRTScalar ETInt64) (Some (providerVarIdentity storeKey ("dims." + dim.Name)))
             (dim.Name, arrType))
 
@@ -551,7 +559,7 @@ let ncFileToModule
     let isCoordinateVar (v: NcVar) =
         dimNames.Contains v.Name
         && v.Dims.Length = 1
-        && v.Dims.[0].Name = v.Name
+        && v.Dims[0].Name = v.Name
 
     let varsFields =
         file.Vars
@@ -642,8 +650,8 @@ module CppNetcdf =
                     yield $"size_t {v}_{tag}_dimlen_{d};"
                     yield! ncChecked v $"querying dimension {d} of '{humanName}' in '{filePath}'"
                               $"nc_inq_dimlen({v}_ncid, {v}_{tag}_dimids[{d}], &{v}_{tag}_dimlen_{d})"
-                    yield $"if ({v}_{tag}_dimlen_{d} != (size_t)({expected.[d]})) {{"
-                    yield! mismatch $"has dimension {d} of length \" << {v}_{tag}_dimlen_{d} << \" at run time; the program was compiled against \" << {expected.[d]}"
+                    yield $"if ({v}_{tag}_dimlen_{d} != (size_t)({expected[d]})) {{"
+                    yield! mismatch $"has dimension {d} of length \" << {v}_{tag}_dimlen_{d} << \" at run time; the program was compiled against \" << {expected[d]}"
                     yield "}" ])
 
     /// The provider bakes every extent as a literal read from the store at compile
@@ -743,14 +751,14 @@ module CppNetcdf =
         let openLoops =
             idxVars |> List.mapi (fun d iv ->
                 let ind = String.replicate d "    "
-                $"{ind}for (size_t {iv} = 0; {iv} < {extentNames.[d]}; {iv}++) {{")
+                $"{ind}for (size_t {iv} = 0; {iv} < {extentNames[d]}; {iv}++) {{")
         let nestedSub = idxVars |> List.map (sprintf "[%s]") |> String.concat ""
         // Row-major flat index (Horner): (((i0)*ext1 + i1)*ext2 + i2)... matches
         // NetCDF's contiguous storage order.
         let flatIdx =
-            let mutable acc = idxVars.[0]
+            let mutable acc = idxVars[0]
             for i in 1 .. rank - 1 do
-                acc <- $"({acc}) * {extentNames.[i]} + {idxVars.[i]}"
+                acc <- $"({acc}) * {extentNames[i]} + {idxVars[i]}"
             acc
         let bodyInd = String.replicate rank "    "
         let materialize =
@@ -901,13 +909,6 @@ module CppNetcdf =
             match arrType.ElemType with
             | IRTScalar et -> et
             | _ -> ETFloat64  // NetCDF compound types unsupported.
-        let elemCpp =
-            match primElem with
-            | ETFloat32 -> "float"
-            | ETFloat64 -> "double"
-            | ETInt32   -> "int"
-            | ETInt64   -> "long long"
-            | _         -> "double"
 
         let ncType = elemTypeToNcMacro primElem
         let rank = arrType.IndexTypes.Length
@@ -916,7 +917,7 @@ module CppNetcdf =
             arrType.IndexTypes
             |> List.mapi (fun i idx ->
                 let dimName =
-                    if i < dimNames.Length then dimNames.[i]
+                    if i < dimNames.Length then dimNames[i]
                     else $"dim{i}"
                 let extent =
                     match idx.Extent with
@@ -969,14 +970,14 @@ module CppNetcdf =
             | _         -> "double"
         let rank = arrType.IndexTypes.Length
         if rank < 2 then
-            failwith $"NetCDF stream of '{varName}': needs at least one site dim plus the trailing fiber axis (rank >= 2)"
+            unsupported $"NetCDF stream of '{varName}': needs at least one site dim plus the trailing fiber axis (rank >= 2)"
         if arrType.IndexTypes |> List.exists (fun ix -> ix.Symmetry <> SymNone || ix.Rank <> 1) then
-            failwith $"NetCDF stream of '{varName}': dense variables only"
+            unsupported $"NetCDF stream of '{varName}': dense variables only"
         let extents =
             arrType.IndexTypes |> List.map (fun ix ->
                 match ix.Extent with
                 | IRLit (IRLitInt n) -> n
-                | _ -> failwith $"NetCDF stream of '{varName}' requires literal extents")
+                | _ -> unsupported $"NetCDF stream of '{varName}' requires literal extents")
         let fiberLen = List.last extents
         ignore elemCpp
         [ $"// Stream {varName} from {filePath} (fiber reads inlined at the S/T boundary)"
@@ -1012,7 +1013,7 @@ module CppNetcdf =
             match (List.last arrType.IndexTypes).Extent with
             | IRLit (IRLitInt n) -> string n
             | _ -> $"{v}_fiber_ext[0]"
-        [ for d in 0 .. siteExprs.Length - 1 -> $"{v}_start[{d}] = (size_t)({siteExprs.[d]});" ]
+        [ for d in 0 .. siteExprs.Length - 1 -> $"{v}_start[{d}] = (size_t)({siteExprs[d]});" ]
         @ ncChecked v $"streaming a fiber of '{varName}' from '{filePath}'"
             $"nc_get_vara_{suffix}({v}_ncid, {v}_varid, {v}_start, {v}_count, {destBuf})"
         @ Blade.ProviderRegistry.refuseScanCpp (missingRuleOf filePath varName) varName filePath

@@ -34,22 +34,22 @@ module Oracle =
     /// directly. Ground truth for validating the derived streaming kernel.
     let twoPassCentral (data: float[][]) (r: int) : Streaming.Acc =
         let n = data.Length
-        let d = data.[0].Length
+        let d = data[0].Length
         let mean = Array.zeroCreate d
         for x in data do
-            for i in 0 .. d - 1 do mean.[i] <- mean.[i] + x.[i]
-        for i in 0 .. d - 1 do mean.[i] <- mean.[i] / float n
+            for i in 0 .. d - 1 do mean[i] <- mean[i] + x[i]
+        for i in 0 .. d - 1 do mean[i] <- mean[i] / float n
         let tensors =
             [| for p in 2 .. r ->
                  let t = SymTensor.create d p
                  let labels = SymTensor.labelTable d p
                  for e in 0 .. labels.Length - 1 do
-                     let lbl = labels.[e]
+                     let lbl = labels[e]
                      let mutable acc = 0.0
                      for x in data do
                          let mutable prod = 1.0
-                         for l in lbl do prod <- prod * (x.[l] - mean.[l])
+                         for l in lbl do prod <- prod * (x[l] - mean[l])
                          acc <- acc + prod
-                     t.Data.[e] <- acc
+                     t.Data[e] <- acc
                  t |]
         { Dim = d; Order = r; N = float n; Mean = mean; M = tensors }

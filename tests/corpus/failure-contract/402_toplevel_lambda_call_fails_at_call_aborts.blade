@@ -1,0 +1,16 @@
+// TEST: Top Level Lambda Call Fails At The Call (aborts)
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, step (i)-2 (rule (c), lead rulings L12, L14, L15):
+// S5 A.2 row 1 (probe fs3): the called lambda reads a failing map: the failure
+// fires in the call (at f6), not at the formation.
+// ----------------------------------------------------------------------------
+// ABORT: division
+type I = Idx<5>
+type J = Idx<3>
+let mut m: Array<Int64 like J, I> = [[1, 0, 2, 0, 1], [0, 3, 0, 1, 0], [2, 1, 1, 0, 2]]
+let r1 = m(0)
+let g2 = method_for(r1) <@> lambda(v) -> 6 / v
+let f6 = lambda(q: Int64) -> q + g2(1)
+let mid = 7
+let s7 = f6(1)
+// ABORT: integer division by zero

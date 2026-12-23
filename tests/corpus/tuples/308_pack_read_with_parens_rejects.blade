@@ -1,0 +1,9 @@
+// TEST: Pack Read With Parentheses (rejects)
+// ERROR: BL3036
+// Design-finding note 7 (T3): an element of a `Poly` pack is read with
+// `args[k]`. `args(0)` used to reach IR validation as an internal error
+// (BL6001); it is refused at the read, naming the brackets.
+function first(args: Poly<T^1>) = args(0)
+let A = [1.0, 2.0]
+let B = [3.0, 4.0]
+let f = first(A, B)

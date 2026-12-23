@@ -74,9 +74,9 @@ module TrainingOracle =
         let mutable acc = 0.0
         for i in 0 .. nNodes - 1 do
             for j in i + 1 .. nNodes - 1 do
-                let dx = pos.[3 * i] - pos.[3 * j]
-                let dy = pos.[3 * i + 1] - pos.[3 * j + 1]
-                let dz = pos.[3 * i + 2] - pos.[3 * j + 2]
+                let dx = pos[3 * i] - pos[3 * j]
+                let dy = pos[3 * i + 1] - pos[3 * j + 1]
+                let dz = pos[3 * i + 2] - pos[3 * j + 2]
                 acc <- acc + exp (-(dx * dx + dy * dy + dz * dz))
         acc
 
@@ -98,10 +98,10 @@ module TrainingOracle =
     let edgeVecs (pos: float[]) : float[] =
         let ev = Array.zeroCreate (nEdges * 3)
         for e in 0 .. nEdges - 1 do
-            let s = edgeSrc.[e]
-            let t = edgeTgt.[e]
+            let s = edgeSrc[e]
+            let t = edgeTgt[e]
             for c in 0 .. 2 do
-                ev.[3 * e + c] <- pos.[3 * s + c] - pos.[3 * t + c]
+                ev[3 * e + c] <- pos[3 * s + c] - pos[3 * t + c]
         ev
 
     // ---- forward pass (intermediates kept for the reverse sweep) ----
@@ -131,7 +131,7 @@ module TrainingOracle =
         let mutable pred = br
         for i in 0 .. nNodes - 1 do
             for c in 0 .. dOut - 1 do
-                pred <- pred + wr.[c] * g2.[i * dOut + c]
+                pred <- pred + wr[c] * g2[i * dOut + c]
         { F1 = f1; G1 = g1; H = h; F2 = f2; G2 = g2; Pred = pred }
 
     // ---- loss + full-batch gradients (the reverse sweep) ----
@@ -155,16 +155,16 @@ module TrainingOracle =
 
         // Cotangent naming: cX = cotangent of forward intermediate X.
         for s in 0 .. graphs.Length - 1 do
-            let g = graphs.[s]
-            let t = traces.[s]
+            let g = graphs[s]
+            let t = traces[s]
             let ev = edgeVecs g.Pos
             // readout^T: pred = Sigma_i wr * G2_i + br
-            dBr <- dBr + dPred.[s]
+            dBr <- dBr + dPred[s]
             let cG2 = Array.zeroCreate (nNodes * dOut)
             for i in 0 .. nNodes - 1 do
                 for c in 0 .. dOut - 1 do
-                    dWr.[c] <- dWr.[c] + t.G2.[i * dOut + c] * dPred.[s]
-                    cG2.[i * dOut + c] <- wr.[c] * dPred.[s]
+                    dWr[c] <- dWr[c] + t.G2[i * dOut + c] * dPred[s]
+                    cG2[i * dOut + c] <- wr[c] * dPred[s]
             // gate2^T (per node, needs pre-activation F2)
             let cF2 = Array.zeroCreate (nNodes * dOut)
             for i in 0 .. nNodes - 1 do
@@ -173,13 +173,13 @@ module TrainingOracle =
                 Array.blit d 0 cF2 (i * dOut) dOut
             // conv2^T -> accumulates dW3, hands back the cotangent of H
             let dW3s, cH = Autodiff.vjpEquivariantConv specH specOut lmaxSh t.H nNodes edgeSrc edgeTgt ev w3 cF2
-            for i in 0 .. dW3.Length - 1 do dW3.[i] <- dW3.[i] + dW3s.[i]
+            for i in 0 .. dW3.Length - 1 do dW3[i] <- dW3[i] + dW3s[i]
             // lin^T (per node)
             let cG1 = Array.zeroCreate (nNodes * dH)
             for i in 0 .. nNodes - 1 do
                 let dW2s, cRow = Autodiff.vjpLinear specH specH w2 (Array.sub t.G1 (i * dH) dH)
                                                                    (Array.sub cH (i * dH) dH)
-                for k in 0 .. dW2.Length - 1 do dW2.[k] <- dW2.[k] + dW2s.[k]
+                for k in 0 .. dW2.Length - 1 do dW2[k] <- dW2[k] + dW2s[k]
                 Array.blit cRow 0 cG1 (i * dH) dH
             // gate1^T (per node, pre-activation F1)
             let cF1 = Array.zeroCreate (nNodes * dH)
@@ -189,7 +189,7 @@ module TrainingOracle =
                 Array.blit d 0 cF1 (i * dH) dH
             // conv1^T -> dW1 (node features are data; their cotangent is dropped)
             let dW1s, _cFeat = Autodiff.vjpEquivariantConv specIn specH lmaxSh g.NodeFeat nNodes edgeSrc edgeTgt ev w1 cF1
-            for i in 0 .. dW1.Length - 1 do dW1.[i] <- dW1.[i] + dW1s.[i]
+            for i in 0 .. dW1.Length - 1 do dW1[i] <- dW1[i] + dW1s[i]
 
         loss, { DW1 = dW1; DW2 = dW2; DW3 = dW3; DWr = dWr; DBr = dBr }
 
@@ -220,7 +220,7 @@ module TrainingOracle =
             if step0.IsNone then step0 <- Some grads
             let upd (w: float[]) (dw: float[]) =
                 for i in 0 .. w.Length - 1 do
-                    w.[i] <- w.[i] - learningRate * dw.[i]
+                    w[i] <- w[i] - learningRate * dw[i]
             upd w1 grads.DW1
             upd w2 grads.DW2
             upd w3 grads.DW3

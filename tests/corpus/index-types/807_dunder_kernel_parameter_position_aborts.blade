@@ -1,0 +1,10 @@
+// TEST: Neighbour Of A Kernel Parameter Spelled With Two Underscores (aborts)
+// ============================================================================
+// G409. `__` prefixes every name the compiler mints, and the author may write it
+// too. A subscript of an array so named was taken for the compiler's own walk and
+// never checked; whose a name is is now read off the program as written.
+// `__i + 1` was the sweep coordinate of a compiler's own stencil.
+type L = Idx<3>
+let a: Array<Float64 like L> = [1.0, 2.0, 3.0]
+let r = method_for(range<L>) <@> lambda(__i) -> a(__i + 1) |> compute
+// ABORT: BL8006

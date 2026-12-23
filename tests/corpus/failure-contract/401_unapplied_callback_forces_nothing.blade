@@ -1,0 +1,14 @@
+// TEST: Unapplied Callback Forces Nothing
+// ----------------------------------------------------------------------------
+// Decision-6 wave 3, lane f, step (i)-2 (rule (c), lead rulings L12, L14, L15):
+// S5 A.2 row 7b (review g01): a callback the callee never applies reads a
+// failing map; nothing is forced (w = 7).
+// ----------------------------------------------------------------------------
+type A = Array<Float64 like Idx<1>>
+let mut backing: A = [-1.0]
+let forcing = method_for(backing) <@> lambda(e) -> Int64(floor(sqrt(e)))
+function pick(flag: Bool, cb: (Int64 -> Int64)) -> Int64 = if flag then cb(1) else 7
+function wrap(flag: Bool) -> Int64 = pick(flag, lambda(i: Int64) -> forcing(0) + i)
+let w = wrap(false)
+// EXPECT: backing = [-1.0]
+// EXPECT: w = 7

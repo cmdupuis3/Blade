@@ -1,0 +1,15 @@
+// TEST: A lambda held as one value takes its type from another module's call
+// MODULE: Main
+module Main
+import Lib
+struct P { a: Float64 }
+let p = P { a = 2.5 }
+let q = Lib.id(p)
+let a = q.a
+let n = Lib.sq(Int64(3))
+let c = Lib.cube(2)
+let b = Lib.flag(true)
+// EXPECT: a = 2.5
+// EXPECT: n = 9
+// EXPECT: c = 8
+// EXPECT: b = true

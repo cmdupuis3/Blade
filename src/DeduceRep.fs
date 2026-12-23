@@ -30,11 +30,11 @@ type RepProposal = {
 /// differential harness (consumer). Not surfaced to users -- BL4011 stays
 /// the seam's to emit until the parity gate. AsyncLocal, reset/add/get.
 module TypedCertProposals =
-    let private slot = new System.Threading.AsyncLocal<(RepProposal * Span) list>()
+    let private slot = new System.Threading.AsyncLocal<(RepProposal * Span) list | null>()
     let reset () = slot.Value <- []
-    let add (p: RepProposal) (span: Span) = slot.Value <- (p, span) :: slot.Value
+    let add (p: RepProposal) (span: Span) = slot.Value <- (p, span) :: (match slot.Value with null -> [] | v -> v)
     let get () : (RepProposal * Span) list =
-        match box slot.Value with null -> [] | _ -> List.rev slot.Value
+        match slot.Value with null -> [] | v -> List.rev v
 
 // Status lattice: typed twin of MLEquiv's {Rep, Inv of InvShape, Opaque},
 // plus one element the seam doesn't need because it lives in a Result:
@@ -221,6 +221,7 @@ let private pgIrrepsOf (ix: IRIndexType) : (string * (string * int) list) option
 /// the surface classifier had to guess from builtin names; the typed
 /// lattice reads it directly -- deliberately STRONGER than the seam,
 /// soundly: it only turns "unknown shape" into "provably scalar".
+[<TailCall>]
 let rec private shapeOfType (resolve: IRType -> IRType) (ty: IRType) : InvShapeT =
     match resolve ty with
     | IRTScalar _ -> TInvScalar
@@ -287,6 +288,7 @@ let classifyType (g: GroupT) (resolve: IRType -> IRType) (ty: IRType) : RepStatu
 
 /// Still open at decl close? Used only for skipped-polymorphic accounting --
 /// the late/monomorphized tier is not implemented by this module.
+[<TailCall>]
 let rec private isUnresolvedTy (resolve: IRType -> IRType) (ty: IRType) : bool =
     match resolve ty with
     | IRTInfer _ -> true
@@ -727,7 +729,7 @@ let recordCertified (certified: System.Collections.Generic.Dictionary<IRId, RepS
                     (groupName: string) (parms: RepParam list) (retTy: IRType) : unit =
     let g = groupOfName groupName
     match classifySignature g resolve owner parms retTy with
-    | Ok sg -> certified.[funcId] <- sg
+    | Ok sg -> certified[funcId] <- sg
     | Error _ -> ()
 
 // Declared-certificate VALIDATION. The typed walker runs a SECOND,
@@ -796,12 +798,12 @@ module EngineDischarge =
 /// drains this into the compile-error list so a contradiction stops the build
 /// loudly. AsyncLocal, reset beside the proposal channel.
 module RepCheckDisagreements =
-    let private slot = new System.Threading.AsyncLocal<(string * string * Span) list>()
+    let private slot = new System.Threading.AsyncLocal<(string * string * Span) list | null>()
     let reset () = slot.Value <- []
     let add (owner: string) (detail: string) (span: Span) =
-        slot.Value <- (owner, detail, span) :: slot.Value
+        slot.Value <- (owner, detail, span) :: (match slot.Value with null -> [] | v -> v)
     let get () : (string * string * Span) list =
-        match box slot.Value with null -> [] | _ -> List.rev slot.Value
+        match slot.Value with null -> [] | v -> List.rev v
 
 /// Confirm/abstain census for the compilation, so the agreement test block
 /// can report the split. Abstain count is the shrinking target for future
@@ -816,7 +818,7 @@ module RepCheckCensus =
     let private abstains = new System.Threading.AsyncLocal<int>()
     let private genConfirms = new System.Threading.AsyncLocal<int>()
     let private genAbstains = new System.Threading.AsyncLocal<int>()
-    let private reasons = new System.Threading.AsyncLocal<string list>()
+    let private reasons = new System.Threading.AsyncLocal<string list | null>()
     let reset () =
         confirms.Value <- 0
         abstains.Value <- 0
@@ -829,7 +831,7 @@ module RepCheckCensus =
     let recordAbstain (owner: string) (reason: string) =
         abstains.Value <- abstains.Value + 1
         if isGenerated owner then genAbstains.Value <- genAbstains.Value + 1
-        reasons.Value <- reason :: (match box reasons.Value with null -> [] | _ -> reasons.Value)
+        reasons.Value <- reason :: (match reasons.Value with null -> [] | v -> v)
     let confirmed () : int = confirms.Value
     let abstained () : int = abstains.Value
     /// Of `confirmed ()` / `abstained ()`, how many were elaborator-generated.
@@ -838,7 +840,7 @@ module RepCheckCensus =
     /// Abstention reasons, most recent first -- a histogram source, not a
     /// stable ordering.
     let abstainReasons () : string list =
-        match box reasons.Value with null -> [] | _ -> reasons.Value
+        match reasons.Value with null -> [] | v -> v
 
 /// Validate ONE declared certificate against the typed walker. The declared
 /// group comes from the conjunct; the declared SIGNATURE is this module's
@@ -855,7 +857,7 @@ module RepCheckCensus =
 /// input and preserves the spec exactly.
 let checkDeclaredRep (certified: System.Collections.Generic.Dictionary<IRId, RepSigT>)
                      (resolve: IRType -> IRType)
-                     (owner: string) (funcId: IRId) (groupName: string)
+                     (owner: string) (_funcId: IRId) (groupName: string)
                      (parms: RepParam list) (retTy: IRType)
                      (body: TypedExpr) : CheckVerdict =
     try
@@ -1002,7 +1004,7 @@ let deduceFunctionRep (certified: System.Collections.Generic.Dictionary<IRId, Re
             let ordered = orderG |> List.map (fun (_, _, n) -> n) |> List.filter (fun n -> closure.Contains n)
             // Record so LATER declarations can rest on it -- single-pass in
             // decl order, no fixpoint (a forward call declines: silence).
-            spec.Sigs.[(gs, funcId)] <- sg
-            spec.Deps.[(gs, funcId)] <- ordered
+            spec.Sigs[(gs, funcId)] <- sg
+            spec.Deps[(gs, funcId)] <- ordered
             spec.Order.Add ((gs, funcId, owner))
             Some { Owner = owner; Group = gs; Signature = sigSummaryT sg; Deps = ordered }

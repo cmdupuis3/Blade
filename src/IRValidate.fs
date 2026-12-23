@@ -226,7 +226,7 @@ let numbersOnlyClashes (e: IRExpr) : string list =
          // result, a stdlib JSON helper's string).
          let rec numericT (t: IRType) =
              match t with
-             | IRTUnitAnnotated (inner, _) | IRTIdxTagged (inner, _) -> numericT inner
+             | Tagged inner -> numericT inner
              | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true
              | ArrayElem arr -> numericT arr.ElemType
              | _ -> false
@@ -249,7 +249,7 @@ let numbersOnlyClashes (e: IRExpr) : string list =
      | IRBinOp (_, (IREq | IRNeq | IRLt | IRLe | IRGt | IRGe), l, r, _) ->
          let rec numericT (t: IRType) =
              match t with
-             | IRTUnitAnnotated (inner, _) | IRTIdxTagged (inner, _) -> numericT inner
+             | Tagged inner -> numericT inner
              | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true
              | IRTNat _ -> true
              | ArrayElem arr -> numericT arr.ElemType
@@ -366,12 +366,12 @@ let validateModule (externalIds: Set<IRId>) (modul: IRModule) : IRValidationErro
             @ indexTypesOfType ret
         | IRTTuple ts -> ts |> List.collect indexTypesOfType
         | IRTComputation t | IRTPoly (t, _)
-        | IRTUnitAnnotated (t, _) | IRTIdxTagged (t, _) -> indexTypesOfType t
+        | Tagged t -> indexTypesOfType t
         | _ -> []
     let checkKindAgreement ctx (ty: IRType) =
         for ix in indexTypesOfType ty do
             if ixKindOfTag ix.Tag <> ix.IxKind then
-                addError ctx (sprintf "index type Tag/IxKind disagree: Tag=%A IxKind=%A (index id %d)" ix.Tag ix.IxKind ix.Id)
+                addError ctx (sprintf "index type Tag/IxKind disagree: Tag=%s IxKind=%s (index id %d)" (match ix.Tag with Some t -> $"\"{t}\"" | None -> "none") (Blade.StableKey.text ix.IxKind) ix.Id)
 
     // --- Check 1: No unresolved IRTInfer in binding types ---
     for b in modul.Bindings do
@@ -776,9 +776,9 @@ let diagnosticOfValidationMessage (s: string) : Blade.Diagnostics.Diagnostic =
                 s, @"^\[IR Validation\] (.*?): (BL\d{4}): (.*)$",
                 System.Text.RegularExpressions.RegexOptions.Singleline)
     if m.Success then
-        let code = m.Groups.[2].Value
+        let code = m.Groups[2].Value
         Blade.Diagnostics.mkError code (Blade.Diagnostics.Codes.phaseOfCode code) Blade.Ast.noSpan
-            $"{m.Groups.[3].Value} ({m.Groups.[1].Value})"
+            $"{m.Groups[3].Value} ({m.Groups[1].Value})"
     else
         Blade.Diagnostics.mkError "BL6001" Blade.Diagnostics.PhIRValidate Blade.Ast.noSpan s
 

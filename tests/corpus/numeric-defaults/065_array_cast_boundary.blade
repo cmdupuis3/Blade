@@ -1,6 +1,6 @@
 // TEST: explicit array casts retain fixed width at inline call positions
-function greater(a: T^0, b: T^0) = a > b
-function add0(a: T^0, b: T^0) = a + b
+function greater(a: T, b: T) = a > b
+function add0(a: T, b: T) = a + b
 let ints = greater(2, Int64([1, 5, 3]))
 let floats = add0(0.5, Float64([1.0, 2.0]))
 let bound = Float64([1.0, 2.0])

@@ -1,0 +1,33 @@
+// TEST: Names Spelled With Two Underscores In Range
+// ============================================================================
+// G409. `__` prefixes every name the compiler mints, and the author may write it
+// too. A subscript of an array so named was taken for the compiler's own walk and
+// never checked; whose a name is is now read off the program as written.
+// In range, every such name still computes what the plain spelling does --
+// also one spelled like the buffer a recurrence leaves unfilled (`__recu_`),
+// whose initial value was dropped.
+type __L = Idx<3>
+let mut __a: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let __k = extents(__a) - 1
+__a(__k) = 7.0
+__a(__k - 1) += 0.5
+let last = __a(__k)
+// EXPECT: last = 7.0
+let mid = __a(1)
+// EXPECT: mid = 2.5
+let b: Array<Float64 like __L> = [1.0, 2.0, 3.0]
+let dbl = method_for(range<__L>) <@> lambda(__i) -> b(__i) * 2.0 |> compute
+// EXPECT: dbl = [2.0, 4.0, 6.0]
+let near = method_for(range<__L>) <@> lambda(__i) -> if __i < 2 then b(__i + 1) else 0.0 |> compute
+// EXPECT: near = [2.0, 3.0, 0.0]
+function put(__x: mut Array<Float64 like Idx<3>>, __q: Int64) -> Float64 = { __x(__q) = 4.0; __x(__q) }
+let p = put(__a, __k)
+// EXPECT: p = 4.0
+let after = __a(2)
+// EXPECT: after = 4.0
+function kept(x: Float64) -> Float64 = {
+    let __recu_b: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+    __recu_b(1) + x
+}
+let kv = kept(1.0)
+// EXPECT: kv = 3.0

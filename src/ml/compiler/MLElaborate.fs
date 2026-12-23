@@ -38,6 +38,15 @@ open Blade.Ast
 open Blade.StaticEval
 open Blade.ML.Spec
 
+/// The width an op computes at (formalism 2.4): the ONE width oracle the domain elaborators share (ElabShapes).
+type private FloatWidth = Blade.ElabShapes.FloatWidth
+let private widthName (w: FloatWidth) = Blade.ElabShapes.widthName w
+let private w32 : FloatWidth = Blade.ElabShapes.FloatWidth.W32
+let private w64 : FloatWidth = Blade.ElabShapes.FloatWidth.W64
+
+/// The failure channel (K17): the elaborator contradicting its own counting layer is an internal failure.
+let private internalError (message: string) : 'a = Blade.Failure.internalError "ml elaborator" message
+
 // Elaboration errors
 
 /// Elaboration failure: a message plus the BLxxxx code it surfaces under.
@@ -80,10 +89,12 @@ let private typedArrayLit (element: string) (xs: Expr list) =
     // AD recognizes a literal initializer by its outer ExprArrayLit shape.
     // Keep that shape and carry width on each literal cell instead.
     | _ -> syn (ExprArrayLit (xs |> List.map (fun x -> syn (ExprTyped (x, elemTy)))))
-let private zerosLit (n: int) = typedArrayLit "Float64" (List.replicate n (fLit 0.0))
+let private zerosLit (w: FloatWidth) (n: int) = typedArrayLit (widthName w) (List.replicate n (fLit 0.0))
 let private intArrLit (xs: int list) = typedArrayLit "Int64" (xs |> List.map iLit)
-let private floatArrLit (xs: float list) = typedArrayLit "Float64" (xs |> List.map fLit)
-let private tyFloatArr (n: int) = TyArray (TyNamed ("Float64", []), [ TyIdx (iLit n) ])
+/// A coefficient table: computed once in the compiler at Float64, each cell rounded to the op's width where the
+/// typed literal is emitted (G484).
+let private floatArrLit (w: FloatWidth) (xs: float list) = typedArrayLit (widthName w) (xs |> List.map fLit)
+let private tyFloatArr (w: FloatWidth) (n: int) = TyArray (TyNamed (widthName w, []), [ TyIdx (iLit n) ])
 
 /// Array<Float like IrrepsIdx<[(l, p, m), ...]>> -- irreps-typed signature
 /// slot, the inline spec literal rebuilt from the RESOLVED Spec. Used for the
@@ -92,22 +103,22 @@ let private tyFloatArr (n: int) = TyArray (TyNamed ("Float64", []), [ TyIdx (iLi
 /// buffers are NOT irreps spaces and stay plain Idx. Anonymous, so a user's
 /// alias of the same spec unifies by the name-permissive rule while a
 /// wrong-spec annotation or argument is a type error.
-let private tyIrrepsArr (s: Spec) : TypeExpr =
+let private tyIrrepsArr (w: FloatWidth) (s: Spec) : TypeExpr =
     let specLit =
         syn (ExprArrayLit (s |> List.map (fun e ->
             syn (ExprTuple [ iLit e.L; iLit e.Parity; iLit e.Mult ]))))
-    TyArray (TyNamed ("Float64", []), [ TyIrrepsIdx specLit ])
+    TyArray (TyNamed (widthName w, []), [ TyIrrepsIdx specLit ])
 
 /// Array<Float like PgIrrepsIdx<GROUP, [(LABEL, mult), ...]>> -- the pg twin
 /// of `tyIrrepsArr`, the inline spec literal rebuilt from the RESOLVED
 /// PgSpec. Anonymous, so a user's alias of the same (group, spec) unifies by
 /// the name-permissive rule while a wrong-spec annotation, a wrong-GROUP
 /// annotation, or an O(3) irreps argument of the same extent is a type error.
-let private tyPgIrrepsArr (group: string) (s: Blade.ML.PointSpec.PgSpec) : TypeExpr =
+let private tyPgIrrepsArr (w: FloatWidth) (group: string) (s: Blade.ML.PointSpec.PgSpec) : TypeExpr =
     let specLit =
         syn (ExprArrayLit (s |> List.map (fun (label, m) ->
             syn (ExprTuple [ syn (ExprLit (LitString label)); iLit m ]))))
-    TyArray (TyNamed ("Float64", []), [ TyPgIrrepsIdx (group, specLit) ])
+    TyArray (TyNamed (widthName w, []), [ TyPgIrrepsIdx (group, specLit) ])
 
 let private mkFunc name (ps: (string * TypeExpr) list) retTy body : FunctionDecl =
     { Name = name
@@ -216,13 +227,13 @@ let private o3UnlessPseudoscalar (s: Spec) : string =
 /// differentiate (if/else is outside the AD-able subset); `!(z >= 0)` rather
 /// than `z < 0` so a NaN input stays NaN. For z >= 0 the value is bit-for-bit
 /// the old one-sided formula.
-let private sigmoidDecl (name: string) : FunctionDecl =
+let private sigmoidDecl (w: FloatWidth) (name: string) : FunctionDecl =
     let z = v "z"
     let guardE c e = syn (ExprGuard (c, e))
     let nonNeg = syn (ExprBinOp (Elementwise, OpGe, z, fLit 0.0))
     let neg = syn (ExprUnaryOp (OpNot, nonNeg))
     let e () = syn (ExprApp (v "exp", [ add (guardE nonNeg (sub (fLit 0.0) z)) (guardE neg z) ]))
-    mkFunc name [ ("z", TyNamed ("Float64", [])) ] (TyNamed ("Float64", []))
+    mkFunc name [ ("z", TyNamed (widthName w, [])) ] (TyNamed (widthName w, []))
         (add (guardE nonNeg (divE (fLit 1.0) (add (fLit 1.0) (e ()))))
              (guardE neg (divE (e ()) (add (fLit 1.0) (e ())))))
 
@@ -234,14 +245,14 @@ let private sigmoidDecl (name: string) : FunctionDecl =
 /// y_to (closed forms, lmax <= 2): mirrors ml/SphericalHarmonics component
 /// order (m ascending per l) and the orthonormalized real solid harmonics
 /// constants pinned by ml/Tests_SphericalHarmonics.
-let private yToDecl (name: string) (lmax: int) : Result<FunctionDecl, ElabError> =
+let private yToDecl (w: FloatWidth) (name: string) (lmax: int) : Result<FunctionDecl, ElabError> =
     if lmax < 0 || lmax > 2 then
         Error (err5000 "y_to: lmax must be 0..2 (closed forms only)")
     else
     let dimTot = (lmax + 1) * (lmax + 1)
-    let f = TyNamed ("Float64", [])
+    let f = TyNamed (widthName w, [])
     let stmts =
-        [ yield sLetMut "sh" (zerosLit dimTot)
+        [ yield sLetMut "sh" (zerosLit w dimTot)
           yield sAssign (idx "sh" (iLit 0)) (fLit 0.28209479177387814)
           if lmax >= 1 then
               yield sAssign (idx "sh" (iLit 1)) (mul (fLit 0.4886025119029199) (v "y"))
@@ -254,7 +265,7 @@ let private yToDecl (name: string) (lmax: int) : Result<FunctionDecl, ElabError>
               yield sAssign (idx "sh" (iLit 6)) (mul (fLit 0.31539156525252005) (sub (mul (fLit 3.0) (mul (v "z") (v "z"))) (v "r2")))
               yield sAssign (idx "sh" (iLit 7)) (mul (fLit 1.0925484305920792) (mul (v "x") (v "z")))
               yield sAssign (idx "sh" (iLit 8)) (mul (fLit 0.5462742152960396) (sub (mul (v "x") (v "x")) (mul (v "y") (v "y")))) ]
-    Ok (mkFunc name [ ("x", f); ("y", f); ("z", f) ] (tyIrrepsArr (shSpec lmax))
+    Ok (mkFunc name [ ("x", f); ("y", f); ("z", f) ] (tyIrrepsArr w (shSpec lmax))
             (syn (ExprBlock (stmts, Some (v "sh")))))
 
 /// The tensor_product kernel's statement list, parameterized by the name of
@@ -264,28 +275,28 @@ let private yToDecl (name: string) (lmax: int) : Result<FunctionDecl, ElabError>
 /// tensor_product / derive_tp agree with it to the ulp. The S2-compacted
 /// kernels do NOT go through here -- they emit only the kept paths, with the
 /// dropped contributions fused in (deriveS2TpDecl).
-let private tpBodyStmts (cfg: TPConfig) (wName: string) : Stmt list * Expr =
+let private tpBodyStmts (w: FloatWidth) (cfg: TPConfig) (wName: string) : Stmt list * Expr =
     let dO = totalDim cfg.SpecOut
     let paths = tpPaths cfg
     let s1 = blockStarts cfg.Spec1
     let s2 = blockStarts cfg.Spec2
     let so = blockStarts cfg.SpecOut
     // per-path metadata
-    let pMult1 = paths |> List.map (fun (b1, _, _) -> cfg.Spec1.[b1].Mult)
-    let pMult2 = paths |> List.map (fun (_, b2, _) -> cfg.Spec2.[b2].Mult)
-    let pMultO = paths |> List.map (fun (_, _, bo) -> cfg.SpecOut.[bo].Mult)
-    let pD1 = paths |> List.map (fun (b1, _, _) -> dim cfg.Spec1.[b1])
-    let pD2 = paths |> List.map (fun (_, b2, _) -> dim cfg.Spec2.[b2])
-    let pDO = paths |> List.map (fun (_, _, bo) -> dim cfg.SpecOut.[bo])
-    let pS1 = paths |> List.map (fun (b1, _, _) -> s1.[b1])
-    let pS2 = paths |> List.map (fun (_, b2, _) -> s2.[b2])
-    let pSO = paths |> List.map (fun (_, _, bo) -> so.[bo])
+    let pMult1 = paths |> List.map (fun (b1, _, _) -> cfg.Spec1[b1].Mult)
+    let pMult2 = paths |> List.map (fun (_, b2, _) -> cfg.Spec2[b2].Mult)
+    let pMultO = paths |> List.map (fun (_, _, bo) -> cfg.SpecOut[bo].Mult)
+    let pD1 = paths |> List.map (fun (b1, _, _) -> dim cfg.Spec1[b1])
+    let pD2 = paths |> List.map (fun (_, b2, _) -> dim cfg.Spec2[b2])
+    let pDO = paths |> List.map (fun (_, _, bo) -> dim cfg.SpecOut[bo])
+    let pS1 = paths |> List.map (fun (b1, _, _) -> s1[b1])
+    let pS2 = paths |> List.map (fun (_, b2, _) -> s2[b2])
+    let pSO = paths |> List.map (fun (_, _, bo) -> so[bo])
     let pWOff =
         (0, paths) ||> List.scan (fun acc (b1, b2, bo) ->
-            acc + cfg.SpecOut.[bo].Mult * cfg.Spec1.[b1].Mult * cfg.Spec2.[b2].Mult)
+            acc + cfg.SpecOut[bo].Mult * cfg.Spec1[b1].Mult * cfg.Spec2[b2].Mult)
     let cgPerPath =
         paths |> List.map (fun (b1, b2, bo) ->
-            Blade.ML.WignerTables.realCGSparse cfg.Spec1.[b1].L cfg.Spec2.[b2].L cfg.SpecOut.[bo].L)
+            Blade.ML.WignerTables.realCGSparse cfg.Spec1[b1].L cfg.Spec2[b2].L cfg.SpecOut[bo].L)
     let cgOff = (0, cgPerPath) ||> List.scan (fun acc es -> acc + es.Length)
     let cgC1 = cgPerPath |> List.collect (fun es -> es |> Array.toList |> List.map _.C1)
     let cgC2 = cgPerPath |> List.collect (fun es -> es |> Array.toList |> List.map _.C2)
@@ -296,7 +307,7 @@ let private tpBodyStmts (cfg: TPConfig) (wName: string) : Stmt list * Expr =
     //                                     * x(pS1(p) + u1*pD1(p) + c1(t))
     //                                     * y(pS2(p) + u2*pD2(p) + c2(t))
     let stmts =
-        [ sLetMut "out" (zerosLit dO)
+        [ sLetMut "out" (zerosLit w dO)
           sLet "__t_m1" (intArrLit pMult1)
           sLet "__t_m2" (intArrLit pMult2)
           sLet "__t_mo" (intArrLit pMultO)
@@ -311,7 +322,7 @@ let private tpBodyStmts (cfg: TPConfig) (wName: string) : Stmt list * Expr =
           sLet "__cg_c1" (intArrLit cgC1)
           sLet "__cg_c2" (intArrLit cgC2)
           sLet "__cg_c3" (intArrLit cgC3)
-          sLet "__cg_v" (floatArrLit cgCo)
+          sLet "__cg_v" (floatArrLit w cgCo)
           sFor "p" 0 nPaths
             [ StmtForIn ("mo", syn (ExprDotDot (iLit 0, idx "__t_mo" (v "p"))),
                 [ StmtForIn ("u1", syn (ExprDotDot (iLit 0, idx "__t_m1" (v "p"))),
@@ -340,8 +351,8 @@ let private tpBodyStmts (cfg: TPConfig) (wName: string) : Stmt list * Expr =
 /// real-basis CG entries flattened path-major. Mirrors ml/TensorProduct
 /// loop order (paths -> muO -> mu1 -> mu2 -> entries); the forward w<>0
 /// skip is omitted (adding exact zeros in the same order is the identity).
-let private tpDecl (name: string) (cfg: TPConfig) : FunctionDecl =
-    let stmts, ret = tpBodyStmts cfg "w"
+let private tpDecl (w: FloatWidth) (name: string) (cfg: TPConfig) : FunctionDecl =
+    let stmts, ret = tpBodyStmts w cfg "w"
     // O3: every term is a real-basis Clebsch-Gordan contraction over a path
     // `tpPaths` admitted, and that filter carries the full O(3) selection
     // rule (triangle inequality on l AND
@@ -349,8 +360,8 @@ let private tpDecl (name: string) (cfg: TPConfig) : FunctionDecl =
     // block is never written, and exact zero transforms as anything, so a
     // SpecOut wider than the decomposition is still covered.
     mkFunc name
-        [ ("x", tyIrrepsArr cfg.Spec1); ("y", tyIrrepsArr cfg.Spec2); ("w", tyFloatArr (tpWeightDim cfg)) ]
-        (tyIrrepsArr cfg.SpecOut) (syn (ExprBlock (stmts, Some ret)))
+        [ ("x", tyIrrepsArr w cfg.Spec1); ("y", tyIrrepsArr w cfg.Spec2); ("w", tyFloatArr w (tpWeightDim cfg)) ]
+        (tyIrrepsArr w cfg.SpecOut) (syn (ExprBlock (stmts, Some ret)))
     |> equivStamp "O3"
 
 /// derive_sym_tp / derive_alt_tp for a fixed spec: the S2-compacted
@@ -377,7 +388,7 @@ let private tpDecl (name: string) (cfg: TPConfig) : FunctionDecl =
 /// EXACT (diagonal cells cancel across the CG entry pairs). Values differ in
 /// the last ulps from the unfused kernel -- tolerance pin: relative 1e-13
 /// against derive_tp on the embedded dense weights.
-let private deriveS2TpDecl (name: string) (s: Spec) (comp: S2Component) : Result<FunctionDecl, ElabError> =
+let private deriveS2TpDecl (w: FloatWidth) (name: string) (s: Spec) (comp: S2Component) : Result<FunctionDecl, ElabError> =
     let cfg = selfTpConfig s
     let packedDim = match comp with S2Sym -> symTpWeightDim s | S2Alt -> altTpWeightDim s
     let cells = s2TpCells comp s
@@ -399,8 +410,8 @@ let private deriveS2TpDecl (name: string) (s: Spec) (comp: S2Component) : Result
     // mirror path, the identity on a diagonal one (S2TpCell).
     let used = cells |> List.map (fun c -> (c.Path, c.IsMirror)) |> List.distinct
     let cgOf (p: int, isMirror: bool) =
-        let (b1, b2, bo) = paths.[p]
-        Blade.ML.WignerTables.realCGSparse s.[b1].L s.[b2].L cfg.SpecOut.[bo].L
+        let (b1, b2, bo) = paths[p]
+        Blade.ML.WignerTables.realCGSparse s[b1].L s[b2].L cfg.SpecOut[bo].L
         |> Array.toList
         |> List.map (fun e ->
             if isMirror then (e.C1, e.C2, e.C3, e.Coef, e.C2, e.C1)
@@ -408,14 +419,14 @@ let private deriveS2TpDecl (name: string) (s: Spec) (comp: S2Component) : Result
     let cgPerPath = used |> List.map cgOf
     let cgOff = (0, cgPerPath) ||> List.scan (fun acc es -> acc + es.Length)
     let cgRange =
-        used |> List.mapi (fun i (p, _) -> (p, (cgOff.[i], cgOff.[i + 1]))) |> Map.ofList
+        used |> List.mapi (fun i (p, _) -> (p, (cgOff[i], cgOff[i + 1]))) |> Map.ofList
     let flat = List.concat cgPerPath
     let pick f = flat |> List.map f
     let kI f = intArrLit (cells |> List.map f)
     let kIdx (t: string) = idx t (v "k")
     let tIdx (t: string) = idx t (v "t")
     let stmts =
-        [ sLetMut "out" (zerosLit dO)
+        [ sLetMut "out" (zerosLit w dO)
           sLet "__k_oa" (kI _.OffA)
           sLet "__k_ob" (kI _.OffB)
           sLet "__k_oo" (kI _.OutOff)
@@ -423,13 +434,13 @@ let private deriveS2TpDecl (name: string) (s: Spec) (comp: S2Component) : Result
           sLet "__k_nm" (kI _.MultO)
           sLet "__k_wb" (kI _.WBase)
           sLet "__k_ws" (kI _.WStride)
-          sLet "__k_ps" (floatArrLit (cells |> List.map _.PairSign))
+          sLet "__k_ps" (floatArrLit w (cells |> List.map _.PairSign))
           sLet "__k_cl" (kI (fun c -> fst (Map.find c.Path cgRange)))
           sLet "__k_ch" (kI (fun c -> snd (Map.find c.Path cgRange)))
           sLet "__cg_c1" (intArrLit (pick (fun (a, _, _, _, _, _) -> a)))
           sLet "__cg_c2" (intArrLit (pick (fun (_, a, _, _, _, _) -> a)))
           sLet "__cg_c3" (intArrLit (pick (fun (_, _, a, _, _, _) -> a)))
-          sLet "__cg_v" (floatArrLit (pick (fun (_, _, _, a, _, _) -> a)))
+          sLet "__cg_v" (floatArrLit w (pick (fun (_, _, _, a, _, _) -> a)))
           sLet "__cg_e1" (intArrLit (pick (fun (_, _, _, _, a, _) -> a)))
           sLet "__cg_e2" (intArrLit (pick (fun (_, _, _, _, _, a) -> a)))
           sFor "k" 0 cells.Length
@@ -449,8 +460,8 @@ let private deriveS2TpDecl (name: string) (s: Spec) (comp: S2Component) : Result
     // weights, never relaxes a selection rule -- and the exchange symmetry
     // is a property of the weights, not of the equivariance claim.
     Ok (mkFunc name
-            [ ("x", tyIrrepsArr s); ("y", tyIrrepsArr s); ("w", tyFloatArr packedDim) ]
-            (tyIrrepsArr cfg.SpecOut) (syn (ExprBlock (stmts, Some (v "out"))))
+            [ ("x", tyIrrepsArr w s); ("y", tyIrrepsArr w s); ("w", tyFloatArr w packedDim) ]
+            (tyIrrepsArr w cfg.SpecOut) (syn (ExprBlock (stmts, Some (v "out"))))
         |> equivStamp "O3")
 
 /// NOT equiv-stamped: a rep the lattice cannot name. The monomial
@@ -477,7 +488,7 @@ let private deriveS2TpDecl (name: string) (s: Spec) (comp: S2Component) : Result
 /// The retype compiles in Blade (Unify's SymNone wildcard accepts one slot
 /// against one slot) but produces C++ that does not build; fixing it means
 /// REWRITING the body to K-ary canonical accesses, tracked as a follow-up.
-let private symLiftDecl (name: string) (s: Spec) (k: int) : Result<FunctionDecl, ElabError> =
+let private symLiftDecl (w: FloatWidth) (name: string) (s: Spec) (k: int) : Result<FunctionDecl, ElabError> =
     let n = totalDim s
     let cells = binomial (n + k - 1) k
     if cells > 100000L then
@@ -489,15 +500,15 @@ let private symLiftDecl (name: string) (s: Spec) (k: int) : Result<FunctionDecl,
     let tuples = symMultisets n k
     let nCells = tuples.Length
     let stmts =
-        [ yield sLetMut "out" (zerosLit nCells)
+        [ yield sLetMut "out" (zerosLit w nCells)
           for j in 0 .. k - 1 do
-            yield sLet $"__m{j}" (intArrLit (tuples |> List.map (fun t -> t.[j])))
+            yield sLet $"__m{j}" (intArrLit (tuples |> List.map (fun t -> t[j])))
           yield StmtForIn ("c", syn (ExprDotDot (iLit 0, iLit nCells)),
                     [ sAssign (idx "out" (v "c"))
                               ([ 0 .. k - 1 ]
                                |> List.map (fun j -> idx "x" (idx $"__m{j}" (v "c")))
                                |> List.reduce mul) ]) ]
-    Ok (mkFunc name [ ("x", tyIrrepsArr s) ] (tyFloatArr nCells)
+    Ok (mkFunc name [ ("x", tyIrrepsArr w s) ] (tyFloatArr w nCells)
             (syn (ExprBlock (stmts, Some (v "out")))))
 
 /// derive_poly(SPEC, K, SOUT, x, w) for a fixed (spec, K, specOut): the
@@ -538,18 +549,18 @@ let private symLiftDecl (name: string) (s: Spec) (k: int) : Result<FunctionDecl,
 /// with input multiplicity innermost, coinciding only when no (l, parity)
 /// has both mults > 1 (the K = 1 corpus pin). Label indices name
 /// multiplicity SLOTS -- the basis is NOT GL(m)-channel-covariant.
-let private derivePolyDecl (name: string) (s: Spec) (k: int) (sOut: Spec) : Result<FunctionDecl, ElabError> =
+let private derivePolyDecl (w: FloatWidth) (name: string) (s: Spec) (k: int) (sOut: Spec) : Result<FunctionDecl, ElabError> =
     let labels = polyLabels s k |> List.toArray
     let copies = polyCopies s |> List.toArray
     let inStarts = blockStarts s |> List.toArray
     let outStarts = blockStarts sOut |> List.toArray
-    let copyOff (c: int) = inStarts.[copies.[c].Block] + copies.[c].MultIdx * (2 * copies.[c].L + 1)
+    let copyOff (c: int) = inStarts[copies[c].Block] + copies[c].MultIdx * (2 * copies[c].L + 1)
     // The W copies a label can be mixed into: SOUT blocks of the label's
     // (L, parity), block order, multiplicity index inner.
     let matched (lb: PolyLabel) =
         [ for bo in 0 .. sOut.Length - 1 do
-            if sOut.[bo].L = lb.L && sOut.[bo].Parity = lb.Parity then
-              for mo in 0 .. sOut.[bo].Mult - 1 -> outStarts.[bo] + mo * (2 * lb.L + 1) ]
+            if sOut[bo].L = lb.L && sOut[bo].Parity = lb.Parity then
+              for mo in 0 .. sOut[bo].Mult - 1 -> outStarts[bo] + mo * (2 * lb.L + 1) ]
     // Labels with no matching W copy carry no parameter and are not emitted
     // (Schur: their contribution to every admissible map is zero).
     let used = labels |> Array.filter (fun lb -> not (matched lb).IsEmpty)
@@ -564,7 +575,7 @@ let private derivePolyDecl (name: string) (s: Spec) (k: int) (sOut: Spec) : Resu
     let lfDim = lfAcc
     let slots =
         [ for lb in used do
-            for oo in matched lb -> (lfOff.[lb.Index], oo, 2 * lb.L + 1, sqrt (float lb.Multinomial)) ]
+            for oo in matched lb -> (lfOff[lb.Index], oo, 2 * lb.L + 1, sqrt (float lb.Multinomial)) ]
     let wDim = slots.Length
     // The convention pin the two files cannot check against each other
     // (MLSpec stays dependency-free): a label's flat occurrence index must be
@@ -577,21 +588,20 @@ let private derivePolyDecl (name: string) (s: Spec) (k: int) (sOut: Spec) : Resu
                     let occs = (Blade.ML.SymPowerTables.symPowerTable u.Degree u.CopyL).Occurrences |> List.toArray
                     if u.Occ < 0 || u.Occ >= occs.Length then
                         Some ($"T_{{{u.Degree},{u.CopyL}}} has {occs.Length} occurrences but a label selects index {u.Occ}")
-                    elif occs.[u.Occ].L <> u.OccL || occs.[u.Occ].Copy <> u.OccCopy then
+                    elif occs[u.Occ].L <> u.OccL || occs[u.Occ].Copy <> u.OccCopy then
                         Some (sprintf "T_{%d,%d} occurrence %d is (L=%d, copy=%d) but the label basis says (L=%d, copy=%d)"
-                                  u.Degree u.CopyL u.Occ occs.[u.Occ].L occs.[u.Occ].Copy u.OccL u.OccCopy)
+                                  u.Degree u.CopyL u.Occ occs[u.Occ].L occs[u.Occ].Copy u.OccL u.OccCopy)
                     else None))
     if occProblem.IsSome then
         Error (err5000 $"internal: derive_poly occurrence order drift -- {occProblem.Value}")
     elif wDim <> polyWeightDim s k sOut then
-        Error (err5000 (sprintf "internal: derive_poly enumerated %d weight slots label by label but poly_weight_dim says %d (spec %A, K %d, out %A)"
-                            wDim (polyWeightDim s k sOut) s k sOut))
+        internalError $"derive_poly enumerated {wDim} weight slots label by label but poly_weight_dim says {polyWeightDim s k sOut} (spec {specText s}, K {k}, out {specText sOut})"
     else
     let stmts = ResizeArray<Stmt> ()
     let mutable ctr = 0
     let fresh (p: string) = ctr <- ctr + 1; $"__{p}{ctr}"
-    stmts.Add (sLetMut "out" (zerosLit (totalDim sOut)))
-    stmts.Add (sLetMut "__lf" (zerosLit (max lfDim 1)))
+    stmts.Add (sLetMut "out" (zerosLit w (totalDim sOut)))
+    stmts.Add (sLetMut "__lf" (zerosLit w (max lfDim 1)))
     // 1. monomial buffers, one per used (copy, degree), degree >= 2
     let monKeys =
         used
@@ -600,14 +610,14 @@ let private derivePolyDecl (name: string) (s: Spec) (k: int) (sOut: Spec) : Resu
         |> List.distinct
     let mutable monNames : Map<int * int, string> = Map.empty
     for (c, j) in monKeys do
-        let d = 2 * copies.[c].L + 1
+        let d = 2 * copies[c].L + 1
         let off = copyOff c
         let tuples = symMultisets d j
         let nm = fresh "mn"
         monNames <- Map.add (c, j) nm monNames
-        stmts.Add (sLetMut nm (zerosLit tuples.Length))
+        stmts.Add (sLetMut nm (zerosLit w tuples.Length))
         for a in 0 .. j - 1 do
-            stmts.Add (sLet $"{nm}_i{a}" (intArrLit (tuples |> List.map (fun t -> off + t.[a]))))
+            stmts.Add (sLet $"{nm}_i{a}" (intArrLit (tuples |> List.map (fun t -> off + t[a]))))
         stmts.Add (StmtForIn ("c", syn (ExprDotDot (iLit 0, iLit tuples.Length)),
                      [ sAccum (idx nm (v "c"))
                               ([ 0 .. j - 1 ]
@@ -621,11 +631,11 @@ let private derivePolyDecl (name: string) (s: Spec) (k: int) (sOut: Spec) : Resu
         let entries =
             [ for r in 0 .. occ.Rows.Length - 1 do
                 for i in 0 .. tbl.Cells.Length - 1 do
-                  if abs occ.Rows.[r].[i] > 1e-12 then yield (dstBase + r, i, occ.Rows.[r].[i]) ]
+                  if abs (occ.Rows[r][i]) > 1e-12 then yield (dstBase + r, i, occ.Rows[r][i]) ]
         let nm = fresh "tt"
         stmts.Add (sLet (nm + "_d") (intArrLit (entries |> List.map (fun (a, _, _) -> a))))
         stmts.Add (sLet (nm + "_s") (intArrLit (entries |> List.map (fun (_, b, _) -> b))))
-        stmts.Add (sLet (nm + "_v") (floatArrLit (entries |> List.map (fun (_, _, cc) -> cc))))
+        stmts.Add (sLet (nm + "_v") (floatArrLit w (entries |> List.map (fun (_, _, cc) -> cc))))
         stmts.Add (StmtForIn ("t", syn (ExprDotDot (iLit 0, iLit entries.Length)),
                      [ sAccum (idx dstName (idx (nm + "_d") (v "t")))
                               (mul (idx (nm + "_v") (v "t")) (idx monNm (idx (nm + "_s") (v "t")))) ]))
@@ -644,7 +654,7 @@ let private derivePolyDecl (name: string) (s: Spec) (k: int) (sOut: Spec) : Resu
         stmts.Add (sLet (nm + "_1") (intArrLit (cg |> List.map (fun e -> aBase + e.C1))))
         stmts.Add (sLet (nm + "_2") (intArrLit (cg |> List.map (fun e -> bBase + e.C2))))
         stmts.Add (sLet (nm + "_3") (intArrLit (cg |> List.map (fun e -> dstBase + e.C3))))
-        stmts.Add (sLet (nm + "_v") (floatArrLit (cg |> List.map _.Coef)))
+        stmts.Add (sLet (nm + "_v") (floatArrLit w (cg |> List.map _.Coef)))
         stmts.Add (StmtForIn ("t", syn (ExprDotDot (iLit 0, iLit cg.Length)),
                      [ sAccum (idx dstName (idx (nm + "_3") (v "t")))
                               (mul (mul (idx (nm + "_v") (v "t")) (idx aName (idx (nm + "_1") (v "t"))))
@@ -667,33 +677,33 @@ let private derivePolyDecl (name: string) (s: Spec) (k: int) (sOut: Spec) : Resu
             | Some nm -> (nm, 0)
             | None ->
                 let nm = fresh "of"
-                stmts.Add (sLetMut nm (zerosLit (2 * u.OccL + 1)))
+                stmts.Add (sLetMut nm (zerosLit w (2 * u.OccL + 1)))
                 emitMatvec nm 0 u
                 nodes <- Map.add key nm nodes
                 (nm, 0)
     for lb in used do
         let uses = lb.Uses |> List.toArray
-        let dstBase = lfOff.[lb.Index]
+        let dstBase = lfOff[lb.Index]
         if uses.Length = 1 then
             // A single-copy sector has degree K, so its occurrence feature is
             // final and unique to this label: emit it straight into __lf.
-            let u = uses.[0]
+            let u = uses[0]
             if u.Degree = 1 then emitCopySlice dstBase (copyOff u.Copy) (2 * u.OccL + 1)
             else emitMatvec "__lf" dstBase u
         else
             let mutable accName = ""
             let mutable accBase = 0
-            let mutable accL = uses.[0].OccL
-            let a0, b0 = occFeature uses.[0]
+            let mutable accL = uses[0].OccL
+            let a0, b0 = occFeature uses[0]
             accName <- a0
             accBase <- b0
             for i in 1 .. uses.Length - 1 do
-                let bName, bBase = occFeature uses.[i]
-                let lMid = lb.Chain.[i - 1]
+                let bName, bBase = occFeature uses[i]
+                let lMid = lb.Chain[i - 1]
                 if i = uses.Length - 1 then
                     // The last coupling has total degree K, so it is final and
                     // never a prefix of anything: it writes into __lf.
-                    emitCouple "__lf" dstBase (accName, accBase, accL) (bName, bBase, uses.[i].OccL) lMid
+                    emitCouple "__lf" dstBase (accName, accBase, accL) (bName, bBase, uses[i].OccL) lMid
                 else
                     let key = prefixKey lb (i + 1)
                     match Map.tryFind key nodes with
@@ -702,8 +712,8 @@ let private derivePolyDecl (name: string) (s: Spec) (k: int) (sOut: Spec) : Resu
                         accBase <- 0
                     | None ->
                         let nm = fresh "ch"
-                        stmts.Add (sLetMut nm (zerosLit (2 * lMid + 1)))
-                        emitCouple nm 0 (accName, accBase, accL) (bName, bBase, uses.[i].OccL) lMid
+                        stmts.Add (sLetMut nm (zerosLit w (2 * lMid + 1)))
+                        emitCouple nm 0 (accName, accBase, accL) (bName, bBase, uses[i].OccL) lMid
                         nodes <- Map.add key nm nodes
                         accName <- nm
                         accBase <- 0
@@ -712,7 +722,7 @@ let private derivePolyDecl (name: string) (s: Spec) (k: int) (sOut: Spec) : Resu
     stmts.Add (sLet "__w_fo" (intArrLit (slots |> List.map (fun (a, _, _, _) -> a))))
     stmts.Add (sLet "__w_oo" (intArrLit (slots |> List.map (fun (_, b, _, _) -> b))))
     stmts.Add (sLet "__w_d" (intArrLit (slots |> List.map (fun (_, _, c, _) -> c))))
-    stmts.Add (sLet "__w_sc" (floatArrLit (slots |> List.map (fun (_, _, _, d) -> d))))
+    stmts.Add (sLet "__w_sc" (floatArrLit w (slots |> List.map (fun (_, _, _, d) -> d))))
     stmts.Add (sFor "kk" 0 wDim
                  [ sLet "wv" (mul (idx "__w_sc" (v "kk")) (idx "w" (v "kk")))
                    StmtForIn ("c", syn (ExprDotDot (iLit 0, idx "__w_d" (v "kk"))),
@@ -723,8 +733,8 @@ let private derivePolyDecl (name: string) (s: Spec) (k: int) (sOut: Spec) : Resu
     // (-1)^(sum_c j_c * p_c), the honest O(3) parity of a degree-K monomial --
     // and `matched` above mixes a label ONLY into output blocks carrying that
     // same (L, parity). Unmatched labels carry no weight and are not emitted.
-    Ok (mkFunc name [ ("x", tyIrrepsArr s); ("w", tyFloatArr wDim) ]
-            (tyIrrepsArr sOut) (syn (ExprBlock (List.ofSeq stmts, Some (v "out"))))
+    Ok (mkFunc name [ ("x", tyIrrepsArr w s); ("w", tyFloatArr w wDim) ]
+            (tyIrrepsArr w sOut) (syn (ExprBlock (List.ofSeq stmts, Some (v "out"))))
         |> equivStamp "O3")
 
 /// linear for fixed (specIn, specOut), nRows row vectors stored flat
@@ -735,7 +745,7 @@ let private derivePolyDecl (name: string) (s: Spec) (k: int) (sOut: Spec) : Resu
 /// (inputBlockIdx, eo, ei) per OUTPUT block, in output-block order. The
 /// batched `linear_rows` form exists so callers do not hand-write
 /// row-extract/write-back copy loops around the single-vector op.
-let private linearDecl (name: string) (specIn: Spec) (specOut: Spec)
+let private linearDecl (w: FloatWidth) (name: string) (specIn: Spec) (specOut: Spec)
                        (rows: (int * SpecEntry * SpecEntry) list) (nRows: int) : FunctionDecl =
     let dIn = totalDim specIn
     let dOut = totalDim specOut
@@ -754,19 +764,19 @@ let private linearDecl (name: string) (specIn: Spec) (specOut: Spec)
                 [ sFor "mi" 0 ei.Mult
                     [ sLet "wv" (idx "w" (add (iLit thisOff) (add (mul (v "mo") (iLit ei.Mult)) (v "mi"))))
                       sFor "c" 0 d
-                        [ sAccum (idx "out" (add baseOut (add (iLit sOut.[b]) (add (mul (v "mo") (iLit d)) (v "c")))))
+                        [ sAccum (idx "out" (add baseOut (add (iLit sOut[b]) (add (mul (v "mo") (iLit d)) (v "c")))))
                                  (mul (v "wv")
-                                      (idx "x" (add baseIn (add (iLit sIn.[bi]) (add (mul (v "mi") (iLit d)) (v "c")))))) ] ] ])
+                                      (idx "x" (add baseIn (add (iLit sIn[bi]) (add (mul (v "mi") (iLit d)) (v "c")))))) ] ] ])
     let body =
         syn (ExprBlock (
-            [ sLetMut "out" (zerosLit (nRows * dOut))
+            [ sLetMut "out" (zerosLit w (nRows * dOut))
               sFor "rr" 0 nRows blockStmts ],
             Some (v "out")))
     // nRows = 1: x/out ARE the irreps spaces -- stamp them. nRows > 1: the
     // row-stacked buffers (extent nRows * total_dim) are not irreps spaces.
-    let tyIn = if nRows = 1 then tyIrrepsArr specIn else tyFloatArr (nRows * dIn)
-    let tyOut = if nRows = 1 then tyIrrepsArr specOut else tyFloatArr (nRows * dOut)
-    let fd = mkFunc name [ ("w", tyFloatArr wDim); ("x", tyIn) ] tyOut body
+    let tyIn = if nRows = 1 then tyIrrepsArr w specIn else tyFloatArr w (nRows * dIn)
+    let tyOut = if nRows = 1 then tyIrrepsArr w specOut else tyFloatArr w (nRows * dOut)
+    let fd = mkFunc name [ ("w", tyFloatArr w wDim); ("x", tyIn) ] tyOut body
     // O3 at nRows = 1: `linearBlocks` selects the input block by (l, parity)
     // equality, a SUB-basis of derive_linear's complete Schur basis (one
     // input block per output block instead of all matches), and a subspace
@@ -784,7 +794,7 @@ let private linearDecl (name: string) (specIn: Spec) (specOut: Spec)
 /// higher-L blocks (gate for multiplicity mu is
 /// sigmoid(x[row_base + mu % numGates]) -- the F2 double-duty rule, per row,
 /// mirroring ml/Activations.gated), inside an outer row loop.
-let private gatedDecl (name: string) (sigmoidName: string) (spec: Spec) (nRows: int) : Result<FunctionDecl, ElabError> =
+let private gatedDecl (w: FloatWidth) (name: string) (sigmoidName: string) (spec: Spec) (nRows: int) : Result<FunctionDecl, ElabError> =
     if spec.IsEmpty then Error (err5000 "gated: empty spec")
     elif spec.Head.L <> 0 then Error (err5000 "gated: the first block must be scalars (L=0)")
     else
@@ -795,26 +805,26 @@ let private gatedDecl (name: string) (sigmoidName: string) (spec: Spec) (nRows: 
     let baseE = mul (v "rr") (iLit dTot)
     let rowStmts =
         [ for b in 0 .. spec.Length - 1 do
-            let e = spec.[b]
+            let e = spec[b]
             let d = dim e
             if e.L = 0 then
                 yield sFor "mu" 0 e.Mult
-                    [ sAssign (idx "out" (add baseE (add (iLit starts.[b]) (v "mu"))))
-                              (mul (idx "x" (add baseE (add (iLit starts.[b]) (v "mu"))))
-                                   (sigCall (idx "x" (add baseE (add (iLit starts.[b]) (v "mu")))))) ]
+                    [ sAssign (idx "out" (add baseE (add (iLit starts[b]) (v "mu"))))
+                              (mul (idx "x" (add baseE (add (iLit starts[b]) (v "mu"))))
+                                   (sigCall (idx "x" (add baseE (add (iLit starts[b]) (v "mu")))))) ]
             else
                 yield sFor "mu" 0 e.Mult
                     [ sLet "g" (sigCall (idx "x" (add baseE (syn (ExprBinOp (Elementwise, OpMod, v "mu", iLit numGates))))))
                       sFor "c" 0 d
-                        [ sAssign (idx "out" (add baseE (add (iLit starts.[b]) (add (mul (v "mu") (iLit d)) (v "c")))))
+                        [ sAssign (idx "out" (add baseE (add (iLit starts[b]) (add (mul (v "mu") (iLit d)) (v "c")))))
                                   (mul (v "g")
-                                       (idx "x" (add baseE (add (iLit starts.[b]) (add (mul (v "mu") (iLit d)) (v "c")))))) ] ] ]
+                                       (idx "x" (add baseE (add (iLit starts[b]) (add (mul (v "mu") (iLit d)) (v "c")))))) ] ] ]
     // nRows = 1: x/out ARE the irreps space (same spec in and out) -- stamp.
-    let tyVec = if nRows = 1 then tyIrrepsArr spec else tyFloatArr (nRows * dTot)
+    let tyVec = if nRows = 1 then tyIrrepsArr w spec else tyFloatArr w (nRows * dTot)
     let fd =
         mkFunc name [ ("x", tyVec) ] tyVec
             (syn (ExprBlock (
-                [ sLetMut "out" (zerosLit (nRows * dTot))
+                [ sLetMut "out" (zerosLit w (nRows * dTot))
                   sFor "rr" 0 nRows rowStmts ],
                 Some (v "out"))))
     // GROUP-CONDITIONAL at nRows = 1. Two things happen to l = 0 entries here
@@ -837,7 +847,7 @@ let private gatedDecl (name: string) (sigmoidName: string) (spec: Spec) (nRows: 
 /// matches add; output blocks with no matching input stay exactly zero, the
 /// unique equivariant completion. Mirrors ml/Linear.homLinear loop order
 /// (pairs -> mo -> mi -> c) for ulp agreement.
-let private deriveLinearDecl (name: string) (specIn: Spec) (specOut: Spec) : FunctionDecl =
+let private deriveLinearDecl (w: FloatWidth) (name: string) (specIn: Spec) (specOut: Spec) : FunctionDecl =
     let dOut = totalDim specOut
     let sIn = blockStarts specIn
     let sOut = blockStarts specOut
@@ -853,19 +863,19 @@ let private deriveLinearDecl (name: string) (specIn: Spec) (specOut: Spec) : Fun
                 [ sFor "mi" 0 ei.Mult
                     [ sLet "wv" (idx "w" (add (iLit thisOff) (add (mul (v "mo") (iLit ei.Mult)) (v "mi"))))
                       sFor "c" 0 d
-                        [ sAccum (idx "out" (add (iLit sOut.[bo]) (add (mul (v "mo") (iLit d)) (v "c"))))
+                        [ sAccum (idx "out" (add (iLit sOut[bo]) (add (mul (v "mo") (iLit d)) (v "c"))))
                                  (mul (v "wv")
-                                      (idx "x" (add (iLit sIn.[bi]) (add (mul (v "mi") (iLit d)) (v "c"))))) ] ] ])
+                                      (idx "x" (add (iLit sIn[bi]) (add (mul (v "mi") (iLit d)) (v "c"))))) ] ] ])
     let body =
         syn (ExprBlock (
-            [ yield sLetMut "out" (zerosLit dOut)
+            [ yield sLetMut "out" (zerosLit w dOut)
               yield! pairStmts ],
             Some (v "out")))
     // O3: `homBlocks` admits an (input, output) block pair only when BOTH l
     // and parity agree, so the emitted basis is exactly the complete
     // Hom_{O(3)}, which is why zero-filled output blocks (no matching input)
     // are the unique equivariant completion rather than a gap in the claim.
-    mkFunc name [ ("w", tyFloatArr wDim); ("x", tyIrrepsArr specIn) ] (tyIrrepsArr specOut) body
+    mkFunc name [ ("w", tyFloatArr w wDim); ("x", tyIrrepsArr w specIn) ] (tyIrrepsArr w specOut) body
     |> equivStamp "O3"
 
 // The POINT-GROUP block-spec surface -- `derive_linear`'s SECOND member, and
@@ -901,7 +911,7 @@ let private deriveLinearDecl (name: string) (specIn: Spec) (specOut: Spec) : Fun
 /// derive_pg_linear for a fixed (group, specIn, specOut): the COMPLETE
 /// R-Schur basis of Hom_G(V_in, V_out) for a point group. See the block
 /// comment above for the FS formula, the emitted cell basis and the layout.
-let private derivePgLinearDecl (name: string) (grp: Blade.ML.PointSpec.PointGroup)
+let private derivePgLinearDecl (w: FloatWidth) (name: string) (grp: Blade.ML.PointSpec.PointGroup)
                                (specIn: Blade.ML.PointSpec.PgSpec)
                                (specOut: Blade.ML.PointSpec.PgSpec)
     : Result<FunctionDecl, ElabError> =
@@ -922,7 +932,7 @@ let private derivePgLinearDecl (name: string) (grp: Blade.ML.PointSpec.PointGrou
             let basis = Blade.ML.PointSpec.endBasis ir
             let e = List.length basis
             if not (Blade.ML.PointSpec.matEq (List.head basis) (Blade.ML.PointSpec.matId d)) then
-                failwith $"internal: the End-basis of {grp.Name}::{label} does not lead with the identity -- the e = 1 emission path assumes it"
+                internalError $"the End-basis of {grp.Name}::{label} does not lead with the identity -- the e = 1 emission path assumes it"
             let thisOff = wOff
             wOff <- wOff + mOut * mIn * e
             // The weight index of scalar `k` of cell (mo, mi): cells in
@@ -938,9 +948,9 @@ let private derivePgLinearDecl (name: string) (grp: Blade.ML.PointSpec.PointGrou
                     [ sFor "mi" 0 mIn
                         [ sLet "wv" (wAt 0)
                           sFor "c" 0 d
-                            [ sAccum (idx "out" (add (iLit sOut.[bo]) (add (mul (v "mo") (iLit d)) (v "c"))))
+                            [ sAccum (idx "out" (add (iLit sOut[bo]) (add (mul (v "mo") (iLit d)) (v "c"))))
                                      (mul (v "wv")
-                                          (idx "x" (add (iLit sIn.[bi]) (add (mul (v "mi") (iLit d)) (v "c"))))) ] ] ] ]
+                                          (idx "x" (add (iLit sIn[bi]) (add (mul (v "mi") (iLit d)) (v "c"))))) ] ] ] ]
             else
                 // e = 2: the two-term form, with J's entries BAKED SPARSE. J
                 // is +/-1-sparse over the shipped roster (matrix rationality
@@ -958,16 +968,16 @@ let private derivePgLinearDecl (name: string) (grp: Blade.ML.PointSpec.PointGrou
                            // negative J entry reuses one binding.
                            if anyNeg then yield sLet "wjn" (sub (fLit 0.0) (v "wj"))
                            for c in 0 .. d - 1 do
-                             let outAt = idx "out" (add (iLit sOut.[bo]) (add (mul (v "mo") (iLit d)) (iLit c)))
+                             let outAt = idx "out" (add (iLit sOut[bo]) (add (mul (v "mo") (iLit d)) (iLit c)))
                              let xAt (k: int) =
-                                 idx "x" (add (iLit sIn.[bi]) (add (mul (v "mi") (iLit d)) (iLit k)))
+                                 idx "x" (add (iLit sIn[bi]) (add (mul (v "mi") (iLit d)) (iLit k)))
                              yield sAccum outAt (mul (v "wid") (xAt c))
                              for k in 0 .. d - 1 do
-                               let jv = j.[c].[k]
+                               let jv = j[c][k]
                                if jv = 1 then yield sAccum outAt (mul (v "wj") (xAt k))
                                elif jv = -1 then yield sAccum outAt (mul (v "wjn") (xAt k))
                                elif jv <> 0 then
-                                   failwith $"internal: the baked J of {grp.Name}::{label} has entry {jv} at ({c}, {k}) -- the emitted two-term form bakes J SPARSE and handles only {{0, +-1}} (the shipped roster's matrix-rationality boundary)" ]) ] ])
+                                   internalError $"the baked J of {grp.Name}::{label} has entry {jv} at ({c}, {k}) -- the emitted two-term form bakes J SPARSE and handles only {{0, +-1}} (the shipped roster's matrix-rationality boundary)" ]) ] ])
     let wDim = wOff
     // The count is the theorem because the basis is emitted: the number of
     // weight slots the kernel actually reads, checked against the number the
@@ -978,7 +988,7 @@ let private derivePgLinearDecl (name: string) (grp: Blade.ML.PointSpec.PointGrou
     else
         let body =
             syn (ExprBlock (
-                [ yield sLetMut "out" (zerosLit dOut)
+                [ yield sLetMut "out" (zerosLit w dOut)
                   yield! pairStmts ],
                 Some (v "out")))
         // The POINT GROUP NAMED IN THE CALL, and nothing weaker or stronger.
@@ -989,8 +999,8 @@ let private derivePgLinearDecl (name: string) (grp: Blade.ML.PointSpec.PointGrou
         // about any other group: `grp.Name` is a registered point-group name
         // (MLPointSpec.pointGroupNames), which is what MLEquiv's parseGroup
         // accepts, and certificates do not transfer between groups.
-        Ok (mkFunc name [ ("x", tyPgIrrepsArr grp.Name specIn); ("w", tyFloatArr wDim) ]
-                (tyPgIrrepsArr grp.Name specOut) body
+        Ok (mkFunc name [ ("x", tyPgIrrepsArr w grp.Name specIn); ("w", tyFloatArr w wDim) ]
+                (tyPgIrrepsArr w grp.Name specOut) body
             |> equivStamp grp.Name)
 
 // NOT equiv-stamped: a DIFFERENT DISCIPLINE, not a weaker claim. These
@@ -1079,7 +1089,7 @@ let private permNestStmts (k: int) (l: int) (n: int) (coefName: string) (readsX:
             else
                 [ for i in lo .. hi - 1 ->
                     let coef = pown n (hi - 1 - i)
-                    if coef = 1 then v (bv rgs.[i]) else mul (iLit coef) (v (bv rgs.[i])) ]
+                    if coef = 1 then v (bv rgs[i]) else mul (iLit coef) (v (bv rgs[i])) ]
                 |> List.reduce add
         let term =
             if readsX then mul (idx coefName (iLit g)) (idx "x" (flat 0 k))
@@ -1094,7 +1104,7 @@ let private permNestStmts (k: int) (l: int) (n: int) (coefName: string) (readsX:
 /// linear layer R^{N^K} -> R^{N^L}, `ml.perm_weight_dim(K, L, N)` weights,
 /// weight slot g = the g-th partition in `permPartitions (K+L) N` order. See
 /// the block comment above for the kernel and the position convention.
-let private derivePermLinearDecl (name: string) (k: int) (l: int) (n: int)
+let private derivePermLinearDecl (w: FloatWidth) (name: string) (k: int) (l: int) (n: int)
     : Result<FunctionDecl, ElabError> =
     let inCells = permPow n k
     let outCells = permPow n l
@@ -1108,9 +1118,9 @@ let private derivePermLinearDecl (name: string) (k: int) (l: int) (n: int)
     if wDim <> Blade.ML.PermSpec.permWeightDim k l n then
         Error (err5000 ($"internal: derive_perm_linear emitted {wDim} loop nests but perm_weight_dim({k}, {l}, {n}) says {(Blade.ML.PermSpec.permWeightDim k l n)}"))
     else
-        let stmts = sLetMut "out" (zerosLit (int outCells)) :: permNestStmts k l n "w" true parts
-        Ok (mkFunc name [ ("x", tyFloatArr (int inCells)); ("w", tyFloatArr wDim) ]
-                (tyFloatArr (int outCells)) (syn (ExprBlock (stmts, Some (v "out")))))
+        let stmts = sLetMut "out" (zerosLit w (int outCells)) :: permNestStmts k l n "w" true parts
+        Ok (mkFunc name [ ("x", tyFloatArr w (int inCells)); ("w", tyFloatArr w wDim) ]
+                (tyFloatArr w (int outCells)) (syn (ExprBlock (stmts, Some (v "out")))))
 
 /// derive_perm_bias for a fixed (L, N): the REP-INTRODUCTION form -- the
 /// complete space of Sn-invariant constants in R^{N^L},
@@ -1119,7 +1129,7 @@ let private derivePermLinearDecl (name: string) (k: int) (l: int) (n: int)
 /// hence every nest a pure broadcast), which is exactly why K = 0 is
 /// REFUSED by the linear op with a pointer here rather than silently
 /// accepted.
-let private derivePermBiasDecl (name: string) (l: int) (n: int)
+let private derivePermBiasDecl (w: FloatWidth) (name: string) (l: int) (n: int)
     : Result<FunctionDecl, ElabError> =
     let outCells = permPow n l
     if outCells > int64 permCellCap then
@@ -1130,8 +1140,8 @@ let private derivePermBiasDecl (name: string) (l: int) (n: int)
     if bDim <> Blade.ML.PermSpec.permBiasDim l n then
         Error (err5000 ($"internal: derive_perm_bias emitted {bDim} loop nests but perm_bias_dim({l}, {n}) says {(Blade.ML.PermSpec.permBiasDim l n)}"))
     else
-        let stmts = sLetMut "out" (zerosLit (int outCells)) :: permNestStmts 0 l n "b" false parts
-        Ok (mkFunc name [ ("b", tyFloatArr bDim) ] (tyFloatArr (int outCells))
+        let stmts = sLetMut "out" (zerosLit w (int outCells)) :: permNestStmts 0 l n "b" false parts
+        Ok (mkFunc name [ ("b", tyFloatArr w bDim) ] (tyFloatArr w (int outCells))
                 (syn (ExprBlock (stmts, Some (v "out")))))
 
 /// perm_matmul for a fixed N: the flat N^2-buffer matrix product
@@ -1155,43 +1165,43 @@ let private derivePermBiasDecl (name: string) (l: int) (n: int)
 /// at K = L = 2, so a matmul composes with the derived layers with no
 /// reshape. Accumulate-only into a zero-initialized `out`, so grad()
 /// differentiates it through its normal inliner.
-let private permMatmulDecl (name: string) (n: int) : FunctionDecl =
+let private permMatmulDecl (w: FloatWidth) (name: string) (n: int) : FunctionDecl =
     let cells = n * n
     let flat (r: string) (c: string) = add (mul (iLit n) (v r)) (v c)
     let body =
         syn (ExprBlock (
-            [ sLetMut "out" (zerosLit cells)
+            [ sLetMut "out" (zerosLit w cells)
               sFor "i" 0 n
                 [ sFor "j" 0 n
                     [ sFor "t" 0 n
                         [ sAccum (idx "out" (flat "i" "j"))
                                  (mul (idx "a" (flat "i" "t")) (idx "b" (flat "t" "j"))) ] ] ] ],
             Some (v "out")))
-    mkFunc name [ ("a", tyFloatArr cells); ("b", tyFloatArr cells) ] (tyFloatArr cells) body
+    mkFunc name [ ("a", tyFloatArr w cells); ("b", tyFloatArr w cells) ] (tyFloatArr w cells) body
 
 /// scalars for a fixed spec: the l=0 blocks' entries copied into a plain
 /// Idx array (block order, multiplicity order) -- an invariant-exit op, the
 /// compile-time twin of ml/Activations.scalars (pure copies, ulp-trivial).
 /// Emits ALL l=0 entries regardless of parity; the equiv judgment governs
 /// which callers may treat them as invariants (O3 rejects (0, odd) specs).
-let private scalarsDecl (name: string) (spec: Spec) : Result<FunctionDecl, ElabError> =
+let private scalarsDecl (w: FloatWidth) (name: string) (spec: Spec) : Result<FunctionDecl, ElabError> =
     let starts = blockStarts spec
     let offs =
         [ for b in 0 .. spec.Length - 1 do
-            if spec.[b].L = 0 then
-                yield! [ starts.[b] .. starts.[b] + spec.[b].Mult - 1 ] ]
+            if spec[b].L = 0 then
+                yield! [ starts[b] .. starts[b] + spec[b].Mult - 1 ] ]
     if offs.IsEmpty then Error (err5000 "scalars: the spec has no l=0 blocks")
     else
         let stmts =
-            [ yield sLetMut "out" (zerosLit offs.Length)
+            [ yield sLetMut "out" (zerosLit w offs.Length)
               for k in 0 .. offs.Length - 1 do
-                yield sAssign (idx "out" (iLit k)) (idx "x" (iLit offs.[k])) ]
+                yield sAssign (idx "out" (iLit k)) (idx "x" (iLit offs[k])) ]
         // GROUP-CONDITIONAL. The declared return type is a plain Idx array,
         // i.e. the claim is "these entries are INVARIANTS". True of every
         // l = 0 entry under SO(3); true under O(3) only when no l = 0 block
         // is parity-odd, since a pseudoscalar flips under improper
         // rotations. Same predicate the seam's `scalars` arm applies.
-        Ok (mkFunc name [ ("x", tyIrrepsArr spec) ] (tyFloatArr offs.Length)
+        Ok (mkFunc name [ ("x", tyIrrepsArr w spec) ] (tyFloatArr w offs.Length)
                 (syn (ExprBlock (stmts, Some (v "out"))))
             |> equivStamp (o3UnlessPseudoscalar spec))
 
@@ -1203,15 +1213,15 @@ let private scalarsDecl (name: string) (spec: Spec) : Result<FunctionDecl, ElabE
 /// Squares accumulate into a scratch buffer and `out` is written ONCE per
 /// slot: grad() differentiates `x = x + e` accumulation but rejects the
 /// general read-then-rewrite `out(k) = sqrt(out(k))`.
-let private normsDecl (name: string) (spec: Spec) : FunctionDecl =
+let private normsDecl (w: FloatWidth) (name: string) (spec: Spec) : FunctionDecl =
     let starts = blockStarts spec
     let slots =
         [ for b in 0 .. spec.Length - 1 do
-            for mu in 0 .. spec.[b].Mult - 1 ->
-              (starts.[b] + mu * dim spec.[b], dim spec.[b]) ]
+            for mu in 0 .. spec[b].Mult - 1 ->
+              (starts[b] + mu * dim spec[b], dim spec[b]) ]
     let stmts =
-        [ yield sLetMut "sq" (zerosLit slots.Length)
-          yield sLetMut "out" (zerosLit slots.Length)
+        [ yield sLetMut "sq" (zerosLit w slots.Length)
+          yield sLetMut "out" (zerosLit w slots.Length)
           // ALL square-accumulation first, THEN all sqrt reads: grad's
           // read-then-rewrite analysis is per-variable, so no write to sq
           // may follow any read of sq.
@@ -1229,7 +1239,7 @@ let private normsDecl (name: string) (spec: Spec) : FunctionDecl =
     // acts by an ORTHOGONAL matrix (parity contributes only an overall sign,
     // which the sum of squares annihilates), so a norm is invariant under the
     // full group including improper elements.
-    mkFunc name [ ("x", tyIrrepsArr spec) ] (tyFloatArr slots.Length)
+    mkFunc name [ ("x", tyIrrepsArr w spec) ] (tyFloatArr w slots.Length)
         (syn (ExprBlock (stmts, Some (v "out"))))
     |> equivStamp "O3"
 
@@ -1245,12 +1255,12 @@ let private normsDecl (name: string) (spec: Spec) : FunctionDecl =
 /// ml/ `dump-cartesian` oracle). Loop order mirrors the oracle's matvec
 /// (i ascending, j ascending) for ulp agreement with the sgs corpus pins. STAYS A LOOP (P3-24): as a map of licensed
 /// `(+)` folds the default build moves the last bit of tensor_to_irreps / irreps_to_sym (ml-ops/012, 016).
-let private bridgeDecl (name: string) (table: float list) (n: int)
+let private bridgeDecl (w: FloatWidth) (name: string) (table: float list) (n: int)
                        (pName: string) (tyIn: TypeExpr) (tyOut: TypeExpr) : FunctionDecl =
     let body =
         syn (ExprBlock (
-            [ sLetMut "out" (zerosLit n)
-              sLet "__b" (floatArrLit table)
+            [ sLetMut "out" (zerosLit w n)
+              sLet "__b" (floatArrLit w table)
               sFor "i" 0 n
                 [ sFor "j" 0 n
                     [ sAccum (idx "out" (v "i"))
@@ -1298,8 +1308,8 @@ type private ElabState = {
     mutable SigmoidName: string option
 }
 
-let private fingerprint (op: string) (parts: obj) : string =
-    sprintf "%s|%A" op parts
+let private fingerprint (op: string) (parts: objnull) : string =
+    op + "|" + Blade.StableKey.text parts
 
 /// Resolve a static-argument expression: must be a plain variable naming a
 /// `let static` binding (or an inline int literal for lmax).
@@ -1338,17 +1348,32 @@ let private pgGroupArg (statics: StaticEnv) (what: string) (e: Expr)
     | _ ->
         Error (err5000 $"{what}: GROUP must be a point-group name (a bare C4 / D4, a string literal, or a `let static` string binding)")
 
-let private ensureSigmoid (st: ElabState) : string =
+let private ensureSigmoid (st: ElabState) (w: FloatWidth) : string =
+    // A Float32 sigmoid is an ordinary generated routine (its own name); the
+    // Float64 one keeps its fixed name, so a Float64 program is unchanged.
+    if w = w32 then
+        let key = "sigmoid@Float32"
+        match Map.tryFind key st.Made with
+        | Some n -> n
+        | None ->
+            st.Counter <- st.Counter + 1
+            let n = $"__ml_{st.Counter}"
+            st.Made <- Map.add key n st.Made
+            st.Decls <- st.Decls @ [ sigmoidDecl w n ]
+            n
+    else
     match st.SigmoidName with
     | Some n -> n
     | None ->
         let n = "__ml_sigmoid"
         st.SigmoidName <- Some n
-        st.Decls <- st.Decls @ [ sigmoidDecl n ]
+        st.Decls <- st.Decls @ [ sigmoidDecl w n ]
         n
 
-let private ensure (st: ElabState) (key: string) (make: string -> Result<FunctionDecl, ElabError>)
+let private ensure (st: ElabState) (w: FloatWidth) (key: string) (make: string -> Result<FunctionDecl, ElabError>)
     : Result<string, ElabError> =
+    // One generated routine per (op, configuration, width); a Float64 key is spelled as it always was.
+    let key = if w = w32 then key + "@Float32" else key
     match Map.tryFind key st.Made with
     | Some n -> Ok n
     | None ->
@@ -1366,7 +1391,7 @@ let private ensure (st: ElabState) (key: string) (make: string -> Result<Functio
 /// its span (as y_to/tensor_product/scalars already do) so diagnostics and
 /// editor tooling reading back the checked call land on what the user wrote
 /// rather than on the ambient per-declaration synthetic span.
-let private elabLinear (st: ElabState) (statics: StaticEnv) (what: string) (site: Expr)
+let private elabLinear (st: ElabState) (w: FloatWidth) (statics: StaticEnv) (what: string) (site: Expr)
                        (sInE: Expr) (sOutE: Expr) (nRows: int) (wE: Expr) (xE: Expr)
     : Result<Expr, ElabError> =
     staticArg statics (what + " specIn") sInE |> Result.bind (fun svi ->
@@ -1384,23 +1409,23 @@ let private elabLinear (st: ElabState) (statics: StaticEnv) (what: string) (site
         else
             Error (err4007 (detail + " -- the only equivariant map into that block is zero (Schur's lemma); ml.derive_linear gives the zero-completed complete basis")))
     |> Result.bind (fun rows ->
-        ensure st (fingerprint "linear" (box (si, so, nRows))) (fun n -> Ok (linearDecl n si so rows nRows))
+        ensure st w (fingerprint "linear" (box (si, so, nRows))) (fun n -> Ok (linearDecl w n si so rows nRows))
         |> Result.map (fun n -> inheritSpan site (ExprApp (v n, [ wE; xE ]))))))))
 
 /// Shared elaboration for gated / gated_rows. `site`: see elabLinear.
-let private elabGated (st: ElabState) (statics: StaticEnv) (what: string) (site: Expr)
+let private elabGated (st: ElabState) (w: FloatWidth) (statics: StaticEnv) (what: string) (site: Expr)
                       (specE: Expr) (nRows: int) (xE: Expr)
     : Result<Expr, ElabError> =
     staticArg statics (what + " spec") specE |> Result.bind (fun sv ->
     specOfStatic what sv |> Result.bind (fun spec ->
-        let sig_ = ensureSigmoid st
-        ensure st (fingerprint "gated" (box (spec, nRows))) (fun n -> gatedDecl n sig_ spec nRows)
+        let sig_ = ensureSigmoid st w
+        ensure st w (fingerprint "gated" (box (spec, nRows))) (fun n -> gatedDecl w n sig_ spec nRows)
         |> Result.map (fun n -> inheritSpan site (ExprApp (v n, [ xE ])))))
 
 /// Shared elaboration for derive_linear's call and binding forms: resolve
 /// specs, refuse the Schur-zero case (BL4007), synthesize (or reuse) the
 /// complete-basis layer, return the generated name.
-let private elabDeriveLinear (st: ElabState) (statics: StaticEnv) (sInE: Expr) (sOutE: Expr)
+let private elabDeriveLinear (st: ElabState) (w: FloatWidth) (statics: StaticEnv) (sInE: Expr) (sOutE: Expr)
     : Result<string, ElabError> =
     staticArg statics "derive_linear specIn" sInE |> Result.bind (fun svi ->
     staticArg statics "derive_linear specOut" sOutE |> Result.bind (fun svo ->
@@ -1409,20 +1434,20 @@ let private elabDeriveLinear (st: ElabState) (statics: StaticEnv) (sInE: Expr) (
         if homDim si so = 0 then
             Error (err4007 "derive_linear: no equivariant linear map exists from the input spec to the output spec -- by Schur's lemma an equivariant linear map can only connect irreps of identical (l, parity), and these specs share none: every admissible map is zero")
         else
-            ensure st (fingerprint "derive_linear" (box (si, so))) (fun n -> Ok (deriveLinearDecl n si so))))))
+            ensure st w (fingerprint "derive_linear" (box (si, so))) (fun n -> Ok (deriveLinearDecl w n si so))))))
 
 /// Shared elaboration for derive_tp: the output spec is DERIVED as the full
 /// CG decomposition (tpSpec), so allValidOutputs holds by construction.
 /// Shares the "tp" fingerprint: an explicit full-config tensor_product
 /// dedups to the same generated function.
-let private elabDeriveTp (st: ElabState) (statics: StaticEnv) (s1E: Expr) (s2E: Expr)
+let private elabDeriveTp (st: ElabState) (w: FloatWidth) (statics: StaticEnv) (s1E: Expr) (s2E: Expr)
     : Result<string, ElabError> =
     staticArg statics "derive_tp spec1" s1E |> Result.bind (fun sv1 ->
     staticArg statics "derive_tp spec2" s2E |> Result.bind (fun sv2 ->
     specOfStatic "derive_tp spec1" sv1 |> Result.bind (fun s1 ->
     specOfStatic "derive_tp spec2" sv2 |> Result.bind (fun s2 ->
         let cfg = { Spec1 = s1; Spec2 = s2; SpecOut = tpSpec s1 s2 }
-        ensure st (fingerprint "tp" (box cfg)) (fun n -> Ok (tpDecl n cfg))))))
+        ensure st w (fingerprint "tp" (box cfg)) (fun n -> Ok (tpDecl w n cfg))))))
 
 /// Shared elaboration for derive_sym_tp / derive_alt_tp: the S2-compacted
 /// self-TP, one spec argument (both inputs and the derived output follow
@@ -1430,7 +1455,7 @@ let private elabDeriveTp (st: ElabState) (statics: StaticEnv) (s1E: Expr) (s2E: 
 /// of that exchange symmetry is zero, the exact analogue of derive_linear's
 /// Schur-zero refusal. Fingerprints are distinct from "tp" (different weight
 /// arity), so the dense and compacted kernels for the same spec coexist.
-let private elabDeriveS2Tp (st: ElabState) (statics: StaticEnv) (comp: S2Component) (site: Expr)
+let private elabDeriveS2Tp (st: ElabState) (w: FloatWidth) (statics: StaticEnv) (comp: S2Component) (site: Expr)
                            (specE: Expr) (xE: Expr) (yE: Expr) (wE: Expr)
     : Result<Expr, ElabError> =
     let what, key, thisName, otherName =
@@ -1445,7 +1470,7 @@ let private elabDeriveS2Tp (st: ElabState) (statics: StaticEnv) (comp: S2Compone
                                 what thisName thisName otherName
                                 (match comp with S2Sym -> "alt" | S2Alt -> "sym")))
         else
-            ensure st (fingerprint key (box s)) (fun n -> deriveS2TpDecl n s comp)
+            ensure st w (fingerprint key (box s)) (fun n -> deriveS2TpDecl w n s comp)
             |> Result.map (fun n -> inheritSpan site (ExprApp (v n, [ xE; yE; wE ])))))
 
 /// Shared elaboration for derive_poly: resolve (SPEC, K, SOUT), gate K to
@@ -1453,7 +1478,7 @@ let private elabDeriveS2Tp (st: ElabState) (statics: StaticEnv) (comp: S2Compone
 /// -- the label basis is indexed by the same Sym^K cells), refuse the
 /// Schur-zero case with BL4007 in derive_linear's framing, then synthesize
 /// the complete degree-K basis.
-let private elabDerivePoly (st: ElabState) (statics: StaticEnv) (site: Expr)
+let private elabDerivePoly (st: ElabState) (w: FloatWidth) (statics: StaticEnv) (site: Expr)
                            (specE: Expr) (kE: Expr) (sOutE: Expr) (xE: Expr) (wE: Expr)
     : Result<Expr, ElabError> =
     staticArg statics "derive_poly SPEC" specE |> Result.bind (fun sv ->
@@ -1471,7 +1496,7 @@ let private elabDerivePoly (st: ElabState) (statics: StaticEnv) (site: Expr)
             elif polyWeightDim s k sOut = 0 then
                 Error (err4007 ($"derive_poly: no equivariant degree-{k} polynomial map exists from the input spec to the output spec -- by Schur's lemma a degree-{k} homogeneous equivariant map is a linear map out of Sym^{k} of the input (ml.sym_spec(SPEC, {k})), which can only connect irreps of identical (l, parity), and those specs share none: every admissible map is zero"))
             else
-                ensure st (fingerprint "derive_poly" (box (s, k, sOut))) (fun n2 -> derivePolyDecl n2 s k sOut)
+                ensure st w (fingerprint "derive_poly" (box (s, k, sOut))) (fun n2 -> derivePolyDecl w n2 s k sOut)
                 |> Result.map (fun n2 -> inheritSpan site (ExprApp (v n2, [ xE; wE ])))
         | SVInt kk ->
             Error (err5000 $"derive_poly: K must be a static int in 1..4 (got {kk}) -- the symmetric-power surface is capped at degree 4 (retired transforms-as-types plan section 6.5)")
@@ -1488,7 +1513,7 @@ let private elabDerivePoly (st: ElabState) (statics: StaticEnv) (site: Expr)
 /// constituent is zero. BL4007 "no equivariant map exists" is a TITLE, and
 /// this is another instance of exactly that title -- unlike the BL4011
 /// double-booking, which was two different meanings under one code.
-let private elabDerivePgLinear (st: ElabState) (statics: StaticEnv) (site: Expr)
+let private elabDerivePgLinear (st: ElabState) (w: FloatWidth) (statics: StaticEnv) (site: Expr)
                                (groupE: Expr) (sInE: Expr) (sOutE: Expr) (xE: Expr) (wE: Expr)
     : Result<Expr, ElabError> =
     pgGroupArg statics "derive_pg_linear GROUP" groupE |> Result.bind (fun grp ->
@@ -1501,8 +1526,8 @@ let private elabDerivePgLinear (st: ElabState) (statics: StaticEnv) (site: Expr)
         if Blade.ML.PointSpec.pgHomDim grp si so = 0 then
             Error (err4007 ($"derive_pg_linear: no {grp.Name}-equivariant linear map exists from the input spec to the output spec -- by Schur's lemma over R an equivariant linear map can only connect irreducible blocks carrying the SAME label, and these specs share none: every admissible map is zero"))
         else
-            ensure st (fingerprint "pg_linear" (box (grp.Name, si, so)))
-                (fun n -> derivePgLinearDecl n grp si so)
+            ensure st w (fingerprint "pg_linear" (box (grp.Name, si, so)))
+                (fun n -> derivePgLinearDecl w n grp si so)
             |> Result.map (fun n -> inheritSpan site (ExprApp (v n, [ xE; wE ]))))))))
 
 /// The sanity range of the Sn ops' static arguments, mirroring the sizing
@@ -1517,7 +1542,7 @@ let private permRangeOk (k: int64) (l: int64) (n: int64) = k <= 64L && l <= 64L 
 /// (it is derive_perm_bias, whose weight buffer is sized by a different
 /// builtin), and that check runs BEFORE the sizing gate so the diagnostic
 /// names the op the user wants rather than an N that is beside the point.
-let private elabDerivePermLinear (st: ElabState) (statics: StaticEnv) (site: Expr)
+let private elabDerivePermLinear (st: ElabState) (w: FloatWidth) (statics: StaticEnv) (site: Expr)
                                  (kE: Expr) (lE: Expr) (nE: Expr) (xE: Expr) (wE: Expr)
     : Result<Expr, ElabError> =
     staticArg statics "derive_perm_linear K" kE |> Result.bind (fun kv ->
@@ -1536,14 +1561,14 @@ let private elabDerivePermLinear (st: ElabState) (statics: StaticEnv) (site: Exp
                 Blade.ML.PermSpec.checkPermSizing "derive_perm_linear" "K + L" (k + l) n
                 |> Result.mapError err5000
                 |> Result.bind (fun () ->
-                    ensure st (fingerprint "perm_linear" (box (k, l, n))) (fun nm ->
-                        derivePermLinearDecl nm k l n)
+                    ensure st w (fingerprint "perm_linear" (box (k, l, n))) (fun nm ->
+                        derivePermLinearDecl w nm k l n)
                     |> Result.map (fun nm -> inheritSpan site (ExprApp (v nm, [ xE; wE ]))))
         | _ -> Error (err5000 "derive_perm_linear: K, L and N must be static ints"))))
 
 /// Shared elaboration for derive_perm_bias -- derive_perm_linear at K = 0,
 /// and the same shared precondition with `L` spelling m.
-let private elabDerivePermBias (st: ElabState) (statics: StaticEnv) (site: Expr)
+let private elabDerivePermBias (st: ElabState) (w: FloatWidth) (statics: StaticEnv) (site: Expr)
                                (lE: Expr) (nE: Expr) (bE: Expr)
     : Result<Expr, ElabError> =
     staticArg statics "derive_perm_bias L" lE |> Result.bind (fun lv ->
@@ -1559,8 +1584,8 @@ let private elabDerivePermBias (st: ElabState) (statics: StaticEnv) (site: Expr)
                 Blade.ML.PermSpec.checkPermSizing "derive_perm_bias" "L" l n
                 |> Result.mapError err5000
                 |> Result.bind (fun () ->
-                    ensure st (fingerprint "perm_bias" (box (l, n))) (fun nm ->
-                        derivePermBiasDecl nm l n)
+                    ensure st w (fingerprint "perm_bias" (box (l, n))) (fun nm ->
+                        derivePermBiasDecl w nm l n)
                     |> Result.map (fun nm -> inheritSpan site (ExprApp (v nm, [ bE ]))))
         | _ -> Error (err5000 "derive_perm_bias: L and N must be static ints")))
 
@@ -1569,7 +1594,7 @@ let private elabDerivePermBias (st: ElabState) (statics: StaticEnv) (site: Expr)
 /// rule does not apply (perm_matmul at N = 2 is a perfectly good 2x2
 /// product). What it does share is the flat-buffer cell cap: `out` is
 /// materialized as a literal N^2 zero array.
-let private elabPermMatmul (st: ElabState) (statics: StaticEnv) (site: Expr)
+let private elabPermMatmul (st: ElabState) (w: FloatWidth) (statics: StaticEnv) (site: Expr)
                            (nE: Expr) (aE: Expr) (bE: Expr)
     : Result<Expr, ElabError> =
     staticArg statics "perm_matmul N" nE |> Result.bind (fun nv ->
@@ -1584,16 +1609,56 @@ let private elabPermMatmul (st: ElabState) (statics: StaticEnv) (site: Expr)
                 if permPow n 2 > int64 permCellCap then
                     Error (err5000 ($"perm_matmul: the flat node-power buffers of N = {n} are N^2 = {(n * n)} cells, over the {permCellCap}-cell limit -- the emitted kernel materializes the result as a literal zero array of that extent. Lower N (the node-axis extent)"))
                 else
-                    ensure st (fingerprint "perm_matmul" (box n)) (fun nm -> Ok (permMatmulDecl nm n))
+                    ensure st w (fingerprint "perm_matmul" (box n)) (fun nm -> Ok (permMatmulDecl w nm n))
                     |> Result.map (fun nm -> inheritSpan site (ExprApp (v nm, [ aE; bE ])))
         | _ -> Error (err5000 "perm_matmul: N must be a static int"))
 
 /// Rewrite ML-op calls in an expression. Same walker shape as
 /// Grad.rewriteExpr; the two passes stay separate because this one carries
 /// elaboration state and runs first.
-let rec private rewriteExpr (st: ElabState) (statics: StaticEnv) (aliases: Set<string>) (opsEnabled: bool) (e: Expr)
+/// The ops pass's view of the program's shapes (ElabShapes, the one width oracle the domain elaborators share): the
+/// module environment and the lexical scope at the expression being rewritten. None in the sizing pass.
+type private WidthCtx = { Env: Blade.ElabShapes.Env; Scope: Blade.ElabShapes.Scope }
+
+/// THE WIDTH AN ML OP COMPUTES AT (the owner's decision D4, G484): its array operands' element width, read by the
+/// shape oracle -- a declared Float32 / Float64 element, or a literal-defaulted Float32 variable. An inline float
+/// literal array adapts to the routine (it does not vote), and an operand whose element is not statically known does
+/// not vote either; with no vote the op is Float64, as it always was. Two widths are refused (BL3020).
+let private opWidth (wc: WidthCtx option) (op: string) (args: Expr list) : Result<FloatWidth, ElabError> =
+    match wc with
+    | None -> Ok w64
+    | Some wc ->
+        let known =
+            args |> List.choose (fun e ->
+                if Blade.ElabShapes.isFloatArrayLiteral e then None
+                else
+                    match Blade.ElabShapes.shapeOf wc.Env wc.Scope e with
+                    | Ok (Blade.ElabShapes.ValShape.VArray s) ->
+                        let w =
+                            match s.Elem with
+                            | Blade.ElabShapes.ElemInfo.ElemDeclared t
+                            | Blade.ElabShapes.ElemInfo.ElemDefault (t, _) when Blade.ElabShapes.isFloat32Elem wc.Env.Aliases t -> Some w32
+                            | Blade.ElabShapes.ElemInfo.ElemDeclared t when Blade.ElabShapes.isFloat64Elem wc.Env.Aliases t -> Some w64
+                            | _ -> None
+                        w |> Option.map (fun w -> (Blade.ElabShapes.labelOf wc.Env e, w))
+                    | _ -> None)
+        match known |> List.distinctBy snd with
+        | [] -> Ok w64
+        | [ (_, w) ] -> Ok w
+        | (l0, w0) :: (l1, w1) :: _ ->
+            Error { Code = "BL3020"
+                    Msg = $"implicit numeric conversion: {op}: {l0} has {widthName w0} elements and {l1} has {widthName w1} elements, and Blade converts nothing implicitly -- an ML op works at the width of its operands; convert one of them with the type in call position, {widthName w0}(x) or {widthName w1}(x)" }
+let rec private rewriteExpr (st: ElabState) (statics: StaticEnv) (aliases: Set<string>) (opsEnabled: bool) (wc: WidthCtx option) (e: Expr)
     : Result<Expr, ElabError> =
-    let r = rewriteExpr st statics aliases opsEnabled
+    let r = rewriteExpr st statics aliases opsEnabled wc
+    // The same walk under an extended scope (a binder came into view).
+    let rIn (bind: Blade.ElabShapes.Scope -> Blade.ElabShapes.Scope) =
+        rewriteExpr st statics aliases opsEnabled (wc |> Option.map (fun c -> { c with Scope = bind c.Scope }))
+    // A `let` brings its binder into view, shaped by its rewritten value (ElabShapes' rule).
+    let bindIn (b: Binding) (sc: Blade.ElabShapes.Scope) =
+        match wc with
+        | Some c -> Blade.ElabShapes.bindBinding c.Env sc b
+        | None -> sc
     let rList es =
         es |> List.fold (fun acc x ->
             acc |> Result.bind (fun xs -> r x |> Result.map (fun x' -> xs @ [x'])))
@@ -1616,12 +1681,13 @@ let rec private rewriteExpr (st: ElabState) (statics: StaticEnv) (aliases: Set<s
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, op) }, args)
         when opsEnabled && Set.contains alias aliases && Set.contains op opNames ->
         rList args |> Result.bind (fun args' ->
+        opWidth wc op args' |> Result.bind (fun w ->
             match op, args' with
             | "y_to", (lmaxE :: rest) when rest.Length = 3 ->
                 staticArg statics "y_to lmax" lmaxE |> Result.bind (fun sv ->
                     match sv with
                     | SVInt lmax ->
-                        ensure st (fingerprint "y_to" (box lmax)) (fun n -> yToDecl n (int lmax))
+                        ensure st w (fingerprint "y_to" (box lmax)) (fun n -> yToDecl w n (int lmax))
                         |> Result.map (fun n -> inheritSpan e (ExprApp (v n, rest)))
                     | _ -> Error (err5000 "y_to: lmax must be a static int"))
             | "y_to", _ -> Error (err5000 "y_to: expected y_to(LMAX, x, y, z)")
@@ -1645,94 +1711,94 @@ let rec private rewriteExpr (st: ElabState) (statics: StaticEnv) (aliases: Set<s
                                             (if plural then "are" else "is")
                                             (if plural then "those blocks" else "that block")))
                     else
-                        ensure st (fingerprint "tp" (box cfg)) (fun n -> Ok (tpDecl n cfg))
+                        ensure st w (fingerprint "tp" (box cfg)) (fun n -> Ok (tpDecl w n cfg))
                         |> Result.map (fun n -> inheritSpan e (ExprApp (v n, [ xE; yE; wE ])))))
             | "tensor_product", _ -> Error (err5000 "tensor_product: expected tensor_product(CFG, x, y, w)")
             | "linear", [ sInE; sOutE; wE; xE ] ->
-                elabLinear st statics "linear" e sInE sOutE 1 wE xE
+                elabLinear st w statics "linear" e sInE sOutE 1 wE xE
             | "linear", _ -> Error (err5000 "linear: expected linear(SPEC_IN, SPEC_OUT, w, x)")
             | "linear_rows", [ sInE; sOutE; nE; wE; xE ] ->
                 staticArg statics "linear_rows nrows" nE |> Result.bind (fun sv ->
                     match sv with
                     | SVInt n when n >= 1L ->
-                        elabLinear st statics "linear_rows" e sInE sOutE (int n) wE xE
+                        elabLinear st w statics "linear_rows" e sInE sOutE (int n) wE xE
                     | _ -> Error (err5000 "linear_rows: NROWS must be a static int >= 1"))
             | "linear_rows", _ -> Error (err5000 "linear_rows: expected linear_rows(SPEC_IN, SPEC_OUT, NROWS, w, x)")
             | "gated", [ specE; xE ] ->
-                elabGated st statics "gated" e specE 1 xE
+                elabGated st w statics "gated" e specE 1 xE
             | "gated", _ -> Error (err5000 "gated: expected gated(SPEC, x)")
             | "gated_rows", [ specE; nE; xE ] ->
                 staticArg statics "gated_rows nrows" nE |> Result.bind (fun sv ->
                     match sv with
                     | SVInt n when n >= 1L ->
-                        elabGated st statics "gated_rows" e specE (int n) xE
+                        elabGated st w statics "gated_rows" e specE (int n) xE
                     | _ -> Error (err5000 "gated_rows: NROWS must be a static int >= 1"))
             | "gated_rows", _ -> Error (err5000 "gated_rows: expected gated_rows(SPEC, NROWS, x)")
             | "scalars", [ specE; xE ] ->
                 staticArg statics "scalars spec" specE |> Result.bind (fun sv ->
                 specOfStatic "scalars" sv |> Result.bind (fun spec ->
-                    ensure st (fingerprint "scalars" (box spec)) (fun n -> scalarsDecl n spec)
+                    ensure st w (fingerprint "scalars" (box spec)) (fun n -> scalarsDecl w n spec)
                     |> Result.map (fun n -> inheritSpan e (ExprApp (v n, [ xE ])))))
             | "scalars", _ -> Error (err5000 "scalars: expected scalars(SPEC, x)")
             | "norms", [ specE; xE ] ->
                 staticArg statics "norms spec" specE |> Result.bind (fun sv ->
                 specOfStatic "norms" sv |> Result.bind (fun spec ->
-                    ensure st (fingerprint "norms" (box spec)) (fun n -> Ok (normsDecl n spec))
+                    ensure st w (fingerprint "norms" (box spec)) (fun n -> Ok (normsDecl w n spec))
                     |> Result.map (fun n -> inheritSpan e (ExprApp (v n, [ xE ])))))
             | "norms", _ -> Error (err5000 "norms: expected norms(SPEC, x)")
             | "derive_linear", [ sInE; sOutE; wE; xE ] ->
-                elabDeriveLinear st statics sInE sOutE
+                elabDeriveLinear st w statics sInE sOutE
                 |> Result.map (fun n -> inheritSpan e (ExprApp (v n, [ wE; xE ])))
             | "derive_linear", [ sInE; sOutE ] ->
                 // Binding form: the derived layer as a function VALUE --
                 // `let layer = ml.derive_linear(SIN, SOUT)` then
                 // `layer(w, x)` through the normal FuncElem path (wrong-spec
                 // calls hit the IrrepsIdx strictness seam, BL4003).
-                elabDeriveLinear st statics sInE sOutE
+                elabDeriveLinear st w statics sInE sOutE
                 |> Result.map (fun n -> inheritSpan e (ExprVar n))
             | "derive_linear", _ -> Error (err5000 "derive_linear: expected derive_linear(SPEC_IN, SPEC_OUT[, w, x])")
             | "derive_tp", [ s1E; s2E; xE; yE; wE ] ->
-                elabDeriveTp st statics s1E s2E
+                elabDeriveTp st w statics s1E s2E
                 |> Result.map (fun n -> inheritSpan e (ExprApp (v n, [ xE; yE; wE ])))
             | "derive_tp", [ s1E; s2E ] ->
-                elabDeriveTp st statics s1E s2E
+                elabDeriveTp st w statics s1E s2E
                 |> Result.map (fun n -> inheritSpan e (ExprVar n))
             | "derive_tp", _ -> Error (err5000 "derive_tp: expected derive_tp(SPEC1, SPEC2[, x, y, w])")
             // S2-compacted self-TP: same arithmetic as derive_tp(SPEC, SPEC,
             // x, y, .) with a smaller weight buffer (sym/alt_tp_weight_dim).
             | "derive_sym_tp", [ specE; xE; yE; wE ] ->
-                elabDeriveS2Tp st statics S2Sym e specE xE yE wE
+                elabDeriveS2Tp st w statics S2Sym e specE xE yE wE
             | "derive_sym_tp", _ -> Error (err5000 "derive_sym_tp: expected derive_sym_tp(SPEC, x, y, w) with w of extent ml.sym_tp_weight_dim(SPEC)")
             | "derive_alt_tp", [ specE; xE; yE; wE ] ->
-                elabDeriveS2Tp st statics S2Alt e specE xE yE wE
+                elabDeriveS2Tp st w statics S2Alt e specE xE yE wE
             | "derive_alt_tp", _ -> Error (err5000 "derive_alt_tp: expected derive_alt_tp(SPEC, x, y, w) with w of extent ml.alt_tp_weight_dim(SPEC)")
             // The degree-K equivariant polynomial layer: the uniform Sym^K
             // label basis, one weight per basis map. K = 1 is derive_linear;
             // K = 2 is derive_sym_tp's hom-space in the uniform convention
             // rather than in the kept-path one.
             | "derive_poly", [ specE; kE; sOutE; xE; wE ] ->
-                elabDerivePoly st statics e specE kE sOutE xE wE
+                elabDerivePoly st w statics e specE kE sOutE xE wE
             | "derive_poly", _ -> Error (err5000 "derive_poly: expected derive_poly(SPEC, K, SOUT, x, w) with x of type Array<Float64 like IrrepsIdx<SPEC>> and w of extent ml.poly_weight_dim(SPEC, K, SOUT)")
             // The Sn index-action layer: the complete Hom_{Sn}(R^{N^K}, R^{N^L})
             // basis over FLAT ROW-MAJOR node-power buffers, one loop nest per
             // partition of the K+L axis positions.
             | "derive_perm_linear", [ kE; lE; nE; xE; wE ] ->
-                elabDerivePermLinear st statics e kE lE nE xE wE
+                elabDerivePermLinear st w statics e kE lE nE xE wE
             | "derive_perm_linear", _ -> Error (err5000 "derive_perm_linear: expected derive_perm_linear(K, L, N, x, w) with K, L, N static ints, x of extent N^K (flat row-major over the K node axes) and w of extent ml.perm_weight_dim(K, L, N); the result has extent N^L (Idx<1> at L = 0, the invariant readout)")
             | "derive_perm_bias", [ lE; nE; bE ] ->
-                elabDerivePermBias st statics e lE nE bE
+                elabDerivePermBias st w statics e lE nE bE
             | "derive_perm_bias", _ -> Error (err5000 "derive_perm_bias: expected derive_perm_bias(L, N, b) with L, N static ints and b of extent ml.perm_bias_dim(L, N); the result has extent N^L")
             // The one bilinear shipped BY NAME: PPGN's flat N^2 matrix
             // product, S_n-equivariant because conjugation distributes over it.
             | "perm_matmul", [ nE; aE; bE ] ->
-                elabPermMatmul st statics e nE aE bE
+                elabPermMatmul st w statics e nE aE bE
             | "perm_matmul", _ -> Error (err5000 "perm_matmul: expected perm_matmul(N, a, b) with N a static int and a, b of extent N^2 (flat row-major N x N matrices); the result has extent N^2")
             // The point-group layer: the complete R-Schur basis of
             // Hom_G(V_in, V_out) over a FINITE group's labelled blocks, with
             // the Frobenius-Schur correction (e scalars per cell, [Id, J] at
             // complex type) that the O(3) member never needed.
             | "derive_pg_linear", [ gE; sInE; sOutE; xE; wE ] ->
-                elabDerivePgLinear st statics e gE sInE sOutE xE wE
+                elabDerivePgLinear st w statics e gE sInE sOutE xE wE
             | "derive_pg_linear", _ -> Error (err5000 "derive_pg_linear: expected derive_pg_linear(GROUP, SIN, SOUT, x, w) with GROUP a registered point group (C4, D4), SIN/SOUT static arrays of (LABEL_NAME, mult) tuples, x of type Array<Float64 like PgIrrepsIdx<GROUP, SIN>> and w of extent ml.pg_hom_dim(GROUP, SIN, SOUT)")
             // The monomial lift: the value-side half of the symmetric-power
             // bridge. Its type-side twin is ml.sym_spec(SPEC, K), and
@@ -1744,31 +1810,31 @@ let rec private rewriteExpr (st: ElabState) (statics: StaticEnv) (aliases: Set<s
                 staticArg statics "sym_lift K" kE |> Result.bind (fun kv ->
                     match kv with
                     | SVInt k when k >= 1L && k <= 4L ->
-                        ensure st (fingerprint "sym_lift" (box (s, int k))) (fun n -> symLiftDecl n s (int k))
+                        ensure st w (fingerprint "sym_lift" (box (s, int k))) (fun n -> symLiftDecl w n s (int k))
                         |> Result.map (fun n -> inheritSpan e (ExprApp (v n, [ xE ])))
                     | SVInt k ->
                         Error (err5000 $"sym_lift: K must be a static int in 1..4 (got {k}) -- the symmetric-power surface is capped at degree 4 (retired transforms-as-types plan section 6.5)")
                     | _ -> Error (err5000 "sym_lift: K must be a static int"))))
             | "sym_lift", _ -> Error (err5000 "sym_lift: expected sym_lift(SPEC, K, x) with x of type Array<Float64 like IrrepsIdx<SPEC>>; the result is a plain Idx<C(total_dim(SPEC)+K-1, K)> monomial vector")
             | "tensor_to_irreps", [ gE ] ->
-                ensure st (fingerprint "tensor_to_irreps" (box ())) (fun n ->
-                    Ok (bridgeDecl n Blade.ML.CartesianBridge.bridge9Flat 9 "g"
-                            (tyFloatArr 9) (tyIrrepsArr Blade.ML.CartesianBridge.gradSpec)))
+                ensure st w (fingerprint "tensor_to_irreps" (box ())) (fun n ->
+                    Ok (bridgeDecl w n Blade.ML.CartesianBridge.bridge9Flat 9 "g"
+                            (tyFloatArr w 9) (tyIrrepsArr w Blade.ML.CartesianBridge.gradSpec)))
                 |> Result.map (fun n -> inheritSpan e (ExprApp (v n, [ gE ])))
             | "tensor_to_irreps", _ -> Error (err5000 "tensor_to_irreps: expected tensor_to_irreps(g) with g the flat row-major 3x3 Cartesian tensor (Idx<9>)")
             | "sym_to_irreps", [ sE ] ->
-                ensure st (fingerprint "sym_to_irreps" (box ())) (fun n ->
-                    Ok (bridgeDecl n Blade.ML.CartesianBridge.symToIrrFlat 6 "s"
-                            (tyFloatArr 6) (tyIrrepsArr Blade.ML.CartesianBridge.tauSpec)))
+                ensure st w (fingerprint "sym_to_irreps" (box ())) (fun n ->
+                    Ok (bridgeDecl w n Blade.ML.CartesianBridge.symToIrrFlat 6 "s"
+                            (tyFloatArr w 6) (tyIrrepsArr w Blade.ML.CartesianBridge.tauSpec)))
                 |> Result.map (fun n -> inheritSpan e (ExprApp (v n, [ sE ])))
             | "sym_to_irreps", _ -> Error (err5000 "sym_to_irreps: expected sym_to_irreps(s) with s the packed symmetric tensor [s00, s01, s02, s11, s12, s22] (Idx<6>)")
             | "irreps_to_sym", [ tE ] ->
-                ensure st (fingerprint "irreps_to_sym" (box ())) (fun n ->
-                    Ok (bridgeDecl n Blade.ML.CartesianBridge.irrToSymFlat 6 "t"
-                            (tyIrrepsArr Blade.ML.CartesianBridge.tauSpec) (tyFloatArr 6)))
+                ensure st w (fingerprint "irreps_to_sym" (box ())) (fun n ->
+                    Ok (bridgeDecl w n Blade.ML.CartesianBridge.irrToSymFlat 6 "t"
+                            (tyIrrepsArr w Blade.ML.CartesianBridge.tauSpec) (tyFloatArr w 6)))
                 |> Result.map (fun n -> inheritSpan e (ExprApp (v n, [ tE ])))
             | "irreps_to_sym", _ -> Error (err5000 "irreps_to_sym: expected irreps_to_sym(t) with t transforming as IrrepsIdx<[(0,0,1), (2,0,1)]>")
-            | _ -> Error (err5000 $"{op}: unrecognized ML-op call shape"))
+            | _ -> Error (err5000 $"{op}: unrecognized ML-op call shape")))
     | ExprKind.ExprLit _ | ExprKind.ExprVar _ -> Ok e
     | ExprKind.ExprApp (f, args) ->
         r f |> Result.bind (fun f' -> rList args |> Result.map (fun args' -> inheritSpan e (ExprApp (f', args'))))
@@ -1788,35 +1854,55 @@ let rec private rewriteExpr (st: ElabState) (statics: StaticEnv) (aliases: Set<s
         r f |> Result.map (fun f' -> inheritSpan e (ExprIf (c', t', f')))))
     | ExprKind.ExprLet (binding, body) ->
         r binding.Value |> Result.bind (fun v' ->
-        r body |> Result.map (fun b' -> inheritSpan e (ExprLet ({ binding with Value = v' }, b'))))
+        let b0 = { binding with Value = v' }
+        rIn (bindIn b0) body
+        |> Result.map (fun b' -> inheritSpan e (ExprLet (b0, b'))))
     | ExprKind.ExprBlock (stmts, finalE) ->
-        let rec rStmt (s: Stmt) : Result<Stmt, ElabError> =
+        // Statements thread the scope forward: a `let` is a shape witness for what follows (the width oracle reads it).
+        let rec rStmt (bind: Blade.ElabShapes.Scope -> Blade.ElabShapes.Scope) (s: Stmt)
+            : Result<Stmt * (Blade.ElabShapes.Scope -> Blade.ElabShapes.Scope), ElabError> =
+            let rr0 = rIn bind
             match s with
-            | StmtSpanned (inner, sp) -> rStmt inner |> Result.map (fun i -> StmtSpanned (i, sp))
-            | StmtLet binding -> r binding.Value |> Result.map (fun v' -> StmtLet { binding with Value = v' })
-            | StmtExpr e2 -> r e2 |> Result.map StmtExpr
+            | StmtSpanned (inner, sp) -> rStmt bind inner |> Result.map (fun (i, b') -> (StmtSpanned (i, sp), b'))
+            | StmtLet binding ->
+                rr0 binding.Value |> Result.map (fun v' ->
+                    let b0 = { binding with Value = v' }
+                    (StmtLet b0, bind >> bindIn b0))
+            | StmtExpr e2 -> rr0 e2 |> Result.map (fun x -> (StmtExpr x, bind))
             | StmtAssign (l, op, rr) ->
-                r l |> Result.bind (fun l' -> r rr |> Result.map (fun r' -> StmtAssign (l', op, r')))
+                rr0 l |> Result.bind (fun l' -> rr0 rr |> Result.map (fun r' -> (StmtAssign (l', op, r'), bind)))
             | StmtForIn (var, range, body) ->
-                r range |> Result.bind (fun range' ->
+                rr0 range |> Result.bind (fun range' ->
+                    let inner = bind >> Map.add var (Error "it is a loop variable")
                     body |> List.fold (fun acc bs ->
-                        acc |> Result.bind (fun ss -> rStmt bs |> Result.map (fun s' -> ss @ [s'])))
-                        (Ok [])
-                    |> Result.map (fun body' -> StmtForIn (var, range', body')))
+                        acc |> Result.bind (fun (ss, b0) -> rStmt b0 bs |> Result.map (fun (s', b1) -> (ss @ [s'], b1))))
+                        (Ok ([], inner))
+                    // Bindings made inside the loop body do not escape it.
+                    |> Result.map (fun (body', _) -> (StmtForIn (var, range', body'), bind)))
         stmts |> List.fold (fun acc s ->
-            acc |> Result.bind (fun ss -> rStmt s |> Result.map (fun s' -> ss @ [s'])))
-            (Ok [])
-        |> Result.bind (fun stmts' ->
+            acc |> Result.bind (fun (ss, b0) -> rStmt b0 s |> Result.map (fun (s', b1) -> (ss @ [s'], b1))))
+            (Ok ([], id))
+        |> Result.bind (fun (stmts', bind) ->
             match finalE with
-            | Some fe -> r fe |> Result.map (fun fe' -> inheritSpan e (ExprBlock (stmts', Some fe')))
+            | Some fe -> rIn bind fe |> Result.map (fun fe' -> inheritSpan e (ExprBlock (stmts', Some fe')))
             | None -> Ok (inheritSpan e (ExprBlock (stmts', None))))
-    | ExprKind.ExprLambda (ps, w, body) -> r body |> Result.map (fun b -> inheritSpan e (ExprLambda (ps, w, b)))
+    | ExprKind.ExprLambda (ps, w, body) ->
+        let bindPs (sc: Blade.ElabShapes.Scope) =
+            match wc with
+            | Some c -> ps |> List.fold (fun acc (p: LambdaParam) -> Blade.ElabShapes.bindParam c.Env acc p.Name p.Type) sc
+            | None -> sc
+        rIn bindPs body |> Result.map (fun b -> inheritSpan e (ExprLambda (ps, w, b)))
     | ExprKind.ExprMatch (scrut, cases) ->
         r scrut |> Result.bind (fun s' ->
             cases |> List.fold (fun acc c ->
                 acc |> Result.bind (fun cs ->
-                    rOpt c.Guard |> Result.bind (fun g' ->
-                    r c.Body |> Result.map (fun b -> cs @ [{ c with Guard = g'; Body = b }]))))
+                    // An arm's pattern variables shadow outer names (unshaped), as in ElabShapes.rewriteOps: an outer
+                    // binding of the same name must not lend its width to an op in the arm (Codex review of G484).
+                    let shadow (sc: Blade.ElabShapes.Scope) = Blade.ElabShapes.shadowPattern sc c.Pattern "it is bound by a match pattern"
+                    (match c.Guard with
+                     | None -> Ok None
+                     | Some g -> rIn shadow g |> Result.map Some) |> Result.bind (fun g' ->
+                    rIn shadow c.Body |> Result.map (fun b -> cs @ [{ c with Guard = g'; Body = b }]))))
                 (Ok [])
             |> Result.map (fun cs' -> inheritSpan e (ExprMatch (s', cs'))))
     // Recursive array (`let rec q: T = match q with ...`): the seed and
@@ -1907,6 +1993,21 @@ let rec private rewriteExpr (st: ElabState) (statics: StaticEnv) (aliases: Set<s
     | ExprKind.ExprZero | ExprKind.ExprSection _ -> Ok e
 
 /// `import ml [as _]` -- the module this layer owns.
+/// The ml surface for the shared shape oracle (Blade.ElabShapes, G484): an op's result shape is the signature of the
+/// routine its elaboration generates -- elaborated in a SCRATCH state (never spliced), at the width its operands give
+/// in the asking scope. So a module-level `let h = ml.linear(...)` is a shape witness for the ops after it (its width
+/// included), and the passes after ml read an ml call they meet. Idempotent; TypeCheck runs it with every domain's.
+let registerShapes () =
+    Blade.ElabShapes.registerDomain "ml" (fun env scope op args ->
+        let st = { Counter = 0; Made = Map.empty; Decls = []; SigmoidName = None }
+        let site = syn (ExprApp (syn (ExprField (v "__ml_shape_alias", op)), args))
+        match rewriteExpr st env.Statics (Set.singleton "__ml_shape_alias") true (Some { Env = env; Scope = scope }) site with
+        | Ok { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, _) } ->
+            match st.Decls |> List.tryFind (fun fd -> fd.Name = n) with
+            | Some { ReturnType = Some ret } -> Blade.ElabShapes.typeShape env.Aliases env.Statics true ret
+            | _ -> Error $"ml.{op}'s generated routine has no declared result"
+        | Ok _ -> Error $"ml.{op} does not elaborate to one generated routine call"
+        | Error e -> Error e.Msg)
 let private isMlImport (d: Located<Decl>) =
     match d.Value with
     | DeclImport (["ml"], _) -> true
@@ -1963,22 +2064,27 @@ let private expandModule (decls: Located<Decl> list) : Result<Located<Decl> list
               CalledFunctions = ref Set.empty; ProviderRoots = Map.empty
               Structs = Map.empty; Segments = Map.empty; Widths = Map.empty }
         // Run rewriteExpr over every expression-bearing decl.
-        let mapDecls (statics: StaticEnv) (opsEnabled: bool) (ds: Located<Decl> list) =
+        let mapDecls (statics: StaticEnv) (opsEnabled: bool) (envOpt: Blade.ElabShapes.Env option) (ds: Located<Decl> list) =
             ds |> List.fold (fun acc d ->
                 acc |> Result.bind (fun out ->
                     // Stamp the user decl's span so every syn-built node
                     // attributes to this declaration's source line.
                     Blade.Ast.setSynthSpan (d.Span)
+                    // The ops pass reads operand widths through the shape oracle: parameters are the body's first scope.
+                    let wcOf (ps: ParamDecl list) =
+                        envOpt |> Option.map (fun env ->
+                            { Env = env
+                              Scope = ps |> List.fold (fun sc (p: ParamDecl) -> Blade.ElabShapes.bindParam env sc p.Name p.Type) Map.empty })
                     let mapped =
                         match d.Value with
                         | DeclFunction fd ->
-                            rewriteExpr st statics aliases opsEnabled fd.Body
+                            rewriteExpr st statics aliases opsEnabled (wcOf fd.Params) fd.Body
                             |> Result.map (fun b -> DeclFunction { fd with Body = b })
                         | DeclLet binding ->
-                            rewriteExpr st statics aliases opsEnabled binding.Value
+                            rewriteExpr st statics aliases opsEnabled (wcOf []) binding.Value
                             |> Result.map (fun v' -> DeclLet { binding with Value = v' })
                         | DeclStatic binding ->
-                            rewriteExpr st statics aliases opsEnabled binding.Value
+                            rewriteExpr st statics aliases opsEnabled (wcOf []) binding.Value
                             |> Result.map (fun v' -> DeclStatic { binding with Value = v' })
                         | other -> Ok other
                     mapped |> Result.map (fun value -> out @ [{ d with Value = value }])))
@@ -1986,7 +2092,7 @@ let private expandModule (decls: Located<Decl> list) : Result<Located<Decl> list
         // Pass 1: normalize qualified sizing builtins (`ml.total_dim(...)`) to
         // their internal names so the static evaluator can fold them. Ops are
         // left untouched (opsEnabled = false); statics are unused here.
-        (mapDecls emptyStatics false declsNoImport |> Result.mapError Choice1Of2) |> Result.bind (fun decls1 ->
+        (mapDecls emptyStatics false None declsNoImport |> Result.mapError Choice1Of2) |> Result.bind (fun decls1 ->
         // Fold failures are the type-checker's to report; elaboration only
         // needs the successfully folded environment.
         match Blade.StaticEval.resolveStatics decls1 with
@@ -2088,7 +2194,15 @@ let private expandModule (decls: Located<Decl> list) : Result<Located<Decl> list
             | Error ds -> Error (Choice2Of2 ds)
             | Ok () ->
             // Pass 2: rewrite qualified ops into generated specialized functions.
-            (mapDecls statics true decls1 |> Result.mapError Choice1Of2) |> Result.map (fun decls2 ->
+            (let env =
+                // A generated routine's result is known by its signature (an op argument that is itself an op).
+                let gen (n: string) =
+                    st.Decls |> List.tryFind (fun fd -> fd.Name = n)
+                    |> Option.map (fun fd -> ({ Ret = fd.ReturnType; Label = $"the result of the ML op routine '{n}'" } : Blade.ElabShapes.GenInfo))
+                // The module's own declarations WITH the ml import: the oracle knows `ml` as a domain alias there, so a
+                // module-level `let h = ml.linear(...)` shapes the ops that read `h`.
+                Blade.ElabShapes.moduleEnv [] decls statics gen
+             mapDecls statics true (Some env) decls1 |> Result.mapError Choice1Of2) |> Result.map (fun decls2 ->
                 if st.Decls.IsEmpty then decls2
                 else
                     // Generated functions are self-contained (literal tables,

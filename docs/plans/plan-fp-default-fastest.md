@@ -1,7 +1,7 @@
 # Fastest by default: licensed folds reassociate, reproducibility is the opt-in
 
-Status: BUILT 2026-10-17 (worktree branch `worktree-agent-a20fc80bc8b7d458f`, not
-merged). Default = every source licence spent in both back ends; `BLADE_FP_REPRO=1`
+Status: BUILT 2026-10-17, ON MASTER (built on worktree branch
+`worktree-agent-a20fc80bc8b7d458f`). Default = every source licence spent in both back ends; `BLADE_FP_REPRO=1`
 (or `BLADE_FP_REASSOC=0`) = serial association in every fold; LLVM contraction default
 aligned with the g++ lane. Open: §6.
 

@@ -1,0 +1,11 @@
+// TEST: private-memo 139 a licensed fold over an eager slot is not versioned
+// Decision-6 round, lead ruling L30 (lane c), THE EAGER FILL in the C++ lane: there is no
+// flag to test, so the simd fold reads the slot directly (no first-cell split, no second loop: the versioned
+// loop serves lazy and locked slots only). Same values with BLADE_PRIVATE_MEMO=0, in the LLVM lane and the
+// interpreter.
+type I = Idx<9>
+let xs = method_for(range<I>) <@> lambda(i) -> 0.5 * Float64(Int64(i)) |> compute
+let w = method_for(xs) <@> lambda(x) -> x * x + 1.0
+let s = reduce(method_for(range<I>) <@> lambda(i) -> w(i) * 3.0, (+))
+// EXPECT: xs = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]
+// EXPECT: s = 180.0

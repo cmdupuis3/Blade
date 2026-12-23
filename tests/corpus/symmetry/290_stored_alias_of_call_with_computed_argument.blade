@@ -1,0 +1,18 @@
+// TEST: A Stored Alias Of A Call With A Computed Argument Is One Array
+// A top-level `let it = ys` over `ys = pick(xs + 0.0)` is a stored alias the
+// checker gives `ys`'s identity (never written; symmetry/154): a call of a
+// declared function is a stored root. The read-only alias plan admitted the
+// same call only when its arguments were names: the computed argument is
+// hoisted into a let prelude in front of the call, which the plan's call root
+// did not look through, so the identity cross-check failed with BL9001
+// "stored-alias identity disagreement" (first seen in a REPL cell, where a
+// trailing `ys` is bound as `let it = ys`). The plan now reads the call
+// through its prelude; the two names are one array for the comm group.
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+function pick(v) = v
+let ys = pick(xs + 0.0)
+let it = ys
+let P = method_for(ys, it) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+// EXPECT: ys = [1.0, 2.0, 3.0]
+// EXPECT: it = [1.0, 2.0, 3.0]
+// EXPECT: P = [[1.0, 2.0, 3.0], [4.0, 6.0], [9.0]]

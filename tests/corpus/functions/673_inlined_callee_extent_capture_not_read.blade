@@ -1,0 +1,15 @@
+// TEST: an inlined callee does not evaluate a capture read only through extents
+// Gap G238 (round 4 wave 8, Codex review round 3): the tuple-returning h reads
+// q, whose kernel reads the failing deferred d through extents only. Under the
+// owner's L18 a kernel reads a deferred value privately where a cell executes
+// the read; `extents(d)` is a static extent and reads no cell of d, so d is
+// never evaluated and nothing fails (RULING R3): every lane gives r = (4, 0).
+// (It was an (aborts) test, BL8013 at h, while a kernel's captures were forced
+// before its traversal; the LLVM lane already gave (4, 0) then.)
+let x: Array<Int64 like Idx<3>> = [1, 0, 3]
+let d = method_for(x) <@> lambda(v) -> 10 / v
+let q = method_for(x) <@> lambda(v) -> v + extents(d)
+function h() -> (Int64, Int64) = (q(0), 0)
+let r = h()
+// EXPECT: x = [1, 0, 3]
+// EXPECT: r = (4, 0)

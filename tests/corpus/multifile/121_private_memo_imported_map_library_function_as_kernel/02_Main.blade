@@ -1,0 +1,9 @@
+// TEST: Private Memo Imported Map Library Function As Kernel
+// MODULE: Main
+module Main
+import MemoLib
+type J = Idx<4>
+let qs: Array<Int64 like J> = [1, 2, 3, 4]
+let ys = method_for(qs) <@> MemoLib.rd
+let s = reduce(ys, (+))
+// EXPECT: s = 1690

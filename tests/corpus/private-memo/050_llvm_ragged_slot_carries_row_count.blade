@@ -1,0 +1,13 @@
+// TEST: private-memo 050 (LLVM emission): a may-fail ragged map read per cell fills one slot
+// Decision-6 round, L25 (1) (lane v): gr is a map over a ragged array that may fail (an integer division),
+// read by a kernel through curried row reads; each read is a forcing use, so the LLVM lane fills ONE slot
+// at the first executed read (the ragged group's row count rides beside it) and reads the stored cells
+// after. Values equal with BLADE_PRIVATE_MEMO=0; the three lanes agree.
+let lens: Array<Int64 like Idx<3>> = [3, 2, 1]
+type Ragged3 = RaggedIdx<lens>
+let r: Array<Int64 like Idx<3>, Ragged3> = [[1, 2, 3], [4, 5], [6]]
+let q0 = Int64(extents(lens))
+let gr = method_for(r) <@> lambda(v) -> 600 / (v * q0 - 2)
+type M = Idx<4>
+let ys = method_for(range<M>) <@> lambda(q) -> gr((Int64(q) % 2 : Idx<3>))((0 : Ragged3)) * 10 + gr((2 : Idx<3>))((0 : Ragged3)) |> compute
+// EXPECT: ys = [6037, 637, 6037, 637]

@@ -613,9 +613,11 @@ function unit_scale(x: T^1) -> T^1 = x / sqrt(mean(x * x))
 let Z = (object_for(center) >>@ object_for(unit_scale)) <@> R |> compute
 ```
 
-E4, a false `comm` trusted (`c10` prints 0.7708, `truth10` prints −0.0208):
+E4, a false `comm` trusted (`c10` printed 0.7708, `truth10` printed −0.0208). Refused
+since the decisions round of 2026-11-30 (lane s): the counterexample evaluator samples rows as
+rows, so the claim is BL4013 with the two rows and the two values:
 
-```blade
+```blade rejects
 from stats import mean
 type AssetIdx = Idx<4>
 type DayIdx = Idx<6>
@@ -626,6 +628,7 @@ let R: Array<Float64 like AssetIdx, DayIdx> = [
 let C = method_for(R, R) <@> m_aab |> compute
 let c10 = C(1, 0)
 let truth10 = m_aab(R(1), R(0))
+// ERROR: BL4013
 ```
 
 E5, provenance not checked across fibers (compiles and runs):

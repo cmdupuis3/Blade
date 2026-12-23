@@ -7,9 +7,11 @@
 // interpreter mutated [[2, 3], [4, 5]] into [[5, 8], [9, 14]]): BL4005 at
 // lowering in every lane.
 // ============================================================================
+// (since 2026-12-16 a function hands back a copy unless the array was lent as `mut`, so the
+// alias here is made by a `mut` parameter; the copied twins are mutability/036 to 038, G364)
 type A = Array<Float64 like Idx<2>>
 type M = Array<Float64 like Idx<2>, Idx<2>>
-function identity(m: M) -> M = m
+function identity(m: mut M) -> M = m
 function bump(x: A, y: mut A) -> Float64 = {
     y(0) = y(0) + x(1)
     y(1) = y(1) + x(0)

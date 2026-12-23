@@ -1,0 +1,32 @@
+// TEST: Relative Action Closed Kernel Language
+// The rule proves its two laws only inside a small closed language, and only
+// by rules that survive FMA contraction. Outside it the result is dense:
+// a complex product is a sum of products, so it carries no exact sign law;
+// an outer `a [*] b` is transposed, not preserved, when its operands are
+// exchanged; and a float `a * a + b * b` may be contracted to
+// `fma(a, a, b * b)`, which rounds a different product in each order. The
+// same sum of squares over integers is exact and packs, and a scalar capture
+// with `abs` stays inside the language.
+type I = Idx<2>
+let c: Complex128 = complex(1.0, 1.0)
+let z: Array<Complex128 like I> = [complex(1.0, 1.0), complex(1.0, -1.0)]
+let Q: Array<Int64 like I, I> = [[1, 2], [3, 4]]
+let f: Array<Float64 like I> = [3.0, 5.0]
+let w: Array<Int64 like I> = [3, 5]
+let k: Float64 = 2.0
+let ZC = method_for(z, -z) <@> lambda(a, b) where comm(a, b) -> (a * c) * (b * c) |> compute
+let OP = method_for(Q, -Q) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> a [*] b |> compute
+let FS = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> a * a + b * b |> compute
+let IS = method_for(w, -w) <@> lambda(a, b) where comm(a, b) -> a * a + b * b |> compute
+let CA = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> k * (a * b) + abs(a) * abs(b) |> compute
+// A float sum INSIDE a mirrored product is the same hazard one level down:
+// the two factors are two sites, and a compiler may contract them apart.
+let FQ = method_for(f, -f) <@> lambda(a, b) where comm(a, b) -> (a * a + b * b) * (a * a + b * b) |> compute
+let IQ = method_for(w, -w) <@> lambda(a, b) where comm(a, b) -> (a * a + b * b) * (a * a + b * b) |> compute
+// EXPECT: ZC = [[(4.0,0.0), (-0.0,-4.0)], [(0.0,-4.0), (-4.0,0.0)]]
+// EXPECT: OP = [-1, -2, -2, -4, -3, -4, -6, -8, -3, -6, -4, -8, -9, -12, -12, -16]
+// EXPECT: FS = [[18.0, 34.0], [34.0, 50.0]]
+// EXPECT: IS = [[18, 34], [50]]
+// EXPECT: CA = [[-9.0, -15.0], [-25.0]]
+// EXPECT: FQ = [[324.0, 1156.0], [1156.0, 2500.0]]
+// EXPECT: IQ = [[324, 1156], [2500]]

@@ -1,0 +1,65 @@
+// TEST: A Body That Ends In A Write Performs It
+// The last expression of a body that returns nothing is a statement. The C++
+// lane took it for `()` and emitted nothing: `one` compiled to an empty
+// function, and `two` lost its second write.
+type I = Idx<3>
+function one(a: mut Array<Float64 like I>, i: Nat<I>) = { a(i) = 1.0 }
+function bare(a: mut Array<Float64 like I>, i: Nat<I>) = a(i) = 2.0
+function two(a: mut Array<Float64 like I>, i: Nat<I>) = {
+    a(0) = 5.0
+    a(i) = 6.0
+}
+function scratch(a: mut Array<Float64 like I>, i: Nat<I>) = {
+    let t = a * 2.0 |> compute
+    a(i) = reduce(t, (+))
+}
+function row(a: mut Array<Float64 like Idx<2>, Idx<2>>, r: Array<Float64 like Idx<2>>) = { a(1) = r }
+function packed(a: mut Array<Float64 like SymIdx<2, 2>>) = { a(1, 0) = 9.0 }
+
+let x: Array<Float64 like I> = [7.0, 8.0, 9.0]
+let mut m1 = x |> compute
+one(m1, 1)
+let r1 = m1 |> compute
+let mut m2 = x |> compute
+bare(m2, 1)
+let r2 = m2 |> compute
+let mut m3 = x |> compute
+two(m3, 1)
+let r3 = m3 |> compute
+let mut m4 = x |> compute
+scratch(m4, 1)
+let r4 = m4 |> compute
+let mut m5: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let new_row: Array<Float64 like Idx<2>> = [5.0, 6.0]
+row(m5, new_row)
+let r5 = m5 |> compute
+let mut m6: Array<Float64 like SymIdx<2, 2>> = [[1.0, 2.0], [3.0]]
+packed(m6)
+let r6 = m6(0, 1)
+
+// captured bindings, from a function and from a lambda
+let mut count: Float64 = 0.0
+function bump() = { count = count + 1.0 }
+bump()
+bump()
+let r7 = count
+let mut m8 = x |> compute
+let poke = lambda(i: Nat<I>) -> { m8(i) = 1.0 }
+poke(2)
+let r8 = m8 |> compute
+
+// a write under `|> compute`, at top level and as a body's last expression
+let mut m9 = x |> compute
+{ m9(0) = 1.0 } |> compute
+function forced(a: mut Array<Float64 like I>) = { { a(1) = 2.0 } |> compute }
+forced(m9)
+let r9 = m9 |> compute
+// EXPECT: r1 = [7.0, 1.0, 9.0]
+// EXPECT: r2 = [7.0, 2.0, 9.0]
+// EXPECT: r3 = [5.0, 6.0, 9.0]
+// EXPECT: r4 = [7.0, 48.0, 9.0]
+// EXPECT: r5 = [[1.0, 2.0], [5.0, 6.0]]
+// EXPECT: r6 = 9.0
+// EXPECT: r7 = 2.0
+// EXPECT: r8 = [7.0, 8.0, 1.0]
+// EXPECT: r9 = [1.0, 2.0, 9.0]

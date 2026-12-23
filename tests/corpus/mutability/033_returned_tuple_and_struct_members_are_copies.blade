@@ -1,0 +1,17 @@
+// TEST: Arrays In A Returned Tuple Or Struct Are Copies
+// A function that returns a tuple or a struct holding a stored array hands back
+// the caller's own cells (formalism 2.7, ledger G364); its own fresh array is
+// not copied again.
+type I = Idx<3>
+struct S { v: Array<Float64 like I>, k: Float64 }
+let mut arr: Array<Float64 like I> = [1.0, 2.0, 3.0]
+function two() = { let mut z: Array<Float64 like I> = [5.0, 6.0, 7.0]; z(0) = 8.0; (z, arr) }
+function mk(x: Array<Float64 like I>) -> S = S { v = x, k = 2.0 }
+let (fresh, kept) = two()
+let t = mk(arr)
+arr(0) = 100.0
+let t0 = t.v(0)
+// EXPECT: arr = [100.0, 2.0, 3.0]
+// EXPECT: fresh = [8.0, 6.0, 7.0]
+// EXPECT: kept = [1.0, 2.0, 3.0]
+// EXPECT: t0 = 1.0

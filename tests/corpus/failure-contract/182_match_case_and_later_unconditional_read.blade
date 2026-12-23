@@ -1,0 +1,17 @@
+// TEST: Match Case And Later Unconditional Read
+// ----------------------------------------------------------------------------
+// Decision-6 round, lane l: S2 thread 1, G77 (the admission U(S)); RULING
+// R1 (a) (equal print set on a completing run) and R2.
+// A `match` case reads g (match cases are now judged like `if` arms, lead
+// ruling L2) and the same statement reads g unconditionally after the
+// `match` (S2's b09): admitted by U(S), g prints in every lane.
+// ----------------------------------------------------------------------------
+type Row = Idx<1>
+let z: Array<Int64 like Row> = [0]
+let g = method_for(z) <@> lambda(v) -> 10 / (v + 1)
+let r = (match z(0) with
+    | 0 -> 0
+    | _ -> g(0)) + g(0)
+// EXPECT: z = [0]
+// EXPECT: g = [10]
+// EXPECT: r = 10

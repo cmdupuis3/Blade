@@ -1,0 +1,16 @@
+// TEST: G507 assignable filtered names own independent cells
+// Source keys 1 and 3 are kept, deliberately different from pool ordinals 0 and 1.
+type I = Idx<4>
+let x: Array<Float64 like I> = [10.0, 20.0, 30.0, 40.0]
+let keep = mask(x, lambda(v) -> v == 20.0 || v == 40.0)
+let mut m = compound(x, keep)
+let mut k = m
+k((1 : I)) = 100.0
+m((3 : I)) = 200.0
+let m_sum = reduce(m, (+))
+let k_sum = reduce(k, (+))
+// EXPECT: m = [20.0, 200.0]
+// EXPECT: k = [100.0, 40.0]
+// EXPECT: m_sum = 220.0
+// EXPECT: k_sum = 140.0
+// EXPECT: x = [10.0, 20.0, 30.0, 40.0]

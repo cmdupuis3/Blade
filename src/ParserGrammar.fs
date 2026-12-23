@@ -11,6 +11,9 @@ open Blade.ParserTypes
 open Blade.ParserPatterns
 
 let rec parseExprImpl (tokens: Token list) : ParseResult<Expr> =
+    // TAILCALLS-OFF: about twenty frames of this ladder per level of nested parentheses, calls, blocks,
+    // lambdas and right-nested operands; guarded by StackGuard (BL7006 at the head token).
+    StackGuard.checkWith "parsing" (fun () -> headSpan tokens)
     parseAssignment tokens
 
 /// Parse a body expression - either a block {...} or an inline expression
@@ -103,7 +106,7 @@ and parseBracelessBinders (tokens: Token list) : ParseResult<Expr> option =
         if sCol < baseCol then (if List.isEmpty stmts then None else noValue ())
         else
         match peek toks with
-        | Some _ when not (List.isEmpty stmts) && Option.isSome (statementLeadingOperatorError toks) ->
+        | Some _ when not (List.isEmpty stmts) && Option.isSome (statementLeadingOperatorError toks : ParseResult<obj> option) ->
             Some (Option.get (statementLeadingOperatorError toks))
         | Some (TokKeyword KwLet) ->
             (match asStatement toks (fun () ->
@@ -1178,7 +1181,7 @@ and manyMatchCases (tokens: Token list) : ParseResult<MatchCase list> =
     let rec loop acc toks =
         match parseMatchCase toks with
         | Ok (v, rest) -> loop (v :: acc) rest
-        | Error e when isHardParseError e -> Error e
+        | Error e when isHardParseError e || peek (skipNL toks) = Some TokPipe -> Error e
         | Error _ -> Ok (List.rev acc, toks)
     loop [] tokens
 
@@ -1232,9 +1235,35 @@ and parseArmBody (tokens: Token list) : ParseResult<Expr> =
             Ok (body, rest)
         | _ -> parseBody tokens
 
-// Restricted expression parser for match guards: stops before -> (doesn't consume it).
+// Preserve the old guard AST whenever that grammar consumes a whole guard.
+// Otherwise use the expression grammar: it owns lambda and type arrows inside
+// delimiters, and leaves the arm arrow unconsumed. A bare lambda at guard depth
+// is ambiguous with that delimiter; require parentheses around it.
 and parseGuardExpr (tokens: Token list) : ParseResult<Expr> =
-    parseGuardOr tokens
+    match parseGuardOr tokens with
+    | Ok (_, rest) as old when peek (skipNL rest) = Some (TokOp "->") -> old
+    | _ ->
+        let rec bareLambda depth toks =
+            match toks with
+            | [] -> None
+            | t :: rest ->
+                match t.Kind with
+                | TokKeyword KwLambda when depth = 0 -> Some t
+                | TokOp "->" when depth = 0 -> None
+                | TokLParen | TokLBracket | TokLBrace -> bareLambda (depth + 1) rest
+                | TokRParen | TokRBracket | TokRBrace when depth > 0 -> bareLambda (depth - 1) rest
+                | TokRParen | TokRBracket | TokRBrace | TokEOF -> None
+                | _ -> bareLambda depth rest
+        match bareLambda 0 tokens with
+        | Some t ->
+            errorC "BL1003" "Parenthesise a lambda in a guard: its unparenthesised body is ambiguous with the arm's '->'." t.Line t.Col
+        | None ->
+            withoutBodyCap (fun () -> parseExprImpl tokens) >>= fun guard rest ->
+            match peek (skipNL rest) with
+            | Some (TokOp "->") -> success guard (skipNL rest)
+            | _ ->
+                let line, col = currentPos rest
+                errorC "BL1001" "Expected '->' after guard expression; parenthesise a trailing lambda and any arrow-type ascription." line col
 
 and parseGuardOr (tokens: Token list) : ParseResult<Expr> =
     parseGuardAnd tokens >>= fun left rest ->
@@ -1315,7 +1344,7 @@ and parseGuardPrimary (tokens: Token list) : ParseResult<Expr> =
         let afterName = advance tokens
         match peek afterName with
         | Some TokLParen ->
-            advance afterName |> sepBy parseGuardExpr TokComma >>= fun args afterArgs ->
+            advance afterName |> sepBy parseGuardOr TokComma >>= fun args afterArgs ->
             expect TokRParen afterArgs >>= fun _ remaining ->
             let fn = mkExpr (headSpan tokens) (ExprVar name)
             let app = mkE tokens remaining (ExprApp (fn, args))
@@ -1323,7 +1352,7 @@ and parseGuardPrimary (tokens: Token list) : ParseResult<Expr> =
             success app remaining
         | _ -> success (mkExpr (headSpan tokens) (ExprVar name)) afterName
     | Some TokLParen ->
-        advance tokens |> parseGuardExpr >>= fun expr afterExpr ->
+        advance tokens |> parseGuardOr >>= fun expr afterExpr ->
         expect TokRParen afterExpr >>= fun _ remaining ->
         success expr remaining
     | Some (TokOp "-") ->
@@ -1499,7 +1528,7 @@ and tryLeftOperandSection (tokens: Token list) : ParseResult<Expr> option =
 /// of the body -- copied into an escaping closure, and a reassigned local
 /// refused at the escape (BL4005), the same rules a hand-written lambda gets.
 and mkOperandSection (sp: Span) (binOp: BinOp) (operand: Expr) (operandOnLeft: bool) : Expr =
-    let pname = "__section_x"
+    let pname = sectionParameterName
     let parm : LambdaParam = { Name = pname; Type = None; Default = None; NameSpan = sp }
     let x = mkExpr sp (ExprVar pname)
     let body =
@@ -1571,7 +1600,7 @@ and parseBlock (tokens: Token list) : ParseResult<Expr> =
             loop stmts (advance toks)
         // An operator-led line at the statement column after another
         // statement: neither a continuation nor a sensible new statement.
-        | Some _ when not (List.isEmpty stmts) && Option.isSome (statementLeadingOperatorError toks) ->
+        | Some _ when not (List.isEmpty stmts) && Option.isSome (statementLeadingOperatorError toks : ParseResult<obj> option) ->
             Option.get (statementLeadingOperatorError toks)
         | Some _ ->
             asStatement toks (fun () -> parseBlockStmt toks) >>= fun stmt remaining ->
@@ -1776,7 +1805,7 @@ and parseRecArrayBinding (tokens: Token list) : ParseResult<Binding> =
             // --- arm 2 (optional seed) / arm 3 (required inductive):
             //     | zero :: n -> zero :: SEED
             //     | prefix :: n -> prefix :: SLICE
-            let parseConsArm (toks: Token list) : ParseResult<bool * Ident * Ident * Expr * Expr option> =
+            let parseConsArm (toks: Token list) : ParseResult<bool * Ident * Ident list * bool * Expr * Expr option> =
                 // returns (isSeedArm, prefixOrZeroName, stepVar, sliceExpr, guard)
                 expect TokPipe (skipNL toks) >>= fun _ t1 ->
                 let isSeed, pfxName, t2res =
@@ -1788,7 +1817,21 @@ and parseRecArrayBinding (tokens: Token list) : ParseResult<Binding> =
                 | Error () -> errHere t1 $"recursive array '{name}': expected `zero :: n` (seed arm) or `prefix :: n` (inductive arm) pattern"
                 | Ok t2 ->
                 expect TokColonColon t2 >>= fun _ t3 ->
-                expectIdent t3 >>= fun stepVar t4 ->
+                (match peek t3 with
+                 | Some TokLParen when not isSeed ->
+                     advance t3 |> sepBy expectIdent TokComma >>= fun names rest ->
+                     expect TokRParen rest >>= fun _ rest ->
+                     if names.Length < 2 || (List.distinct (pfxName :: names)).Length <> names.Length + 1 then
+                         errHere t3 "a product step requires distinct names for its prefix and each coordinate"
+                     else success names rest
+                 | _ -> expectIdent t3 >>= fun name rest -> success [name] rest)
+                >>= fun stepVar afterKey ->
+                (match peek afterKey with
+                 | Some (TokKeyword KwWhere) when stepVar.Length > 1 ->
+                     expect (TokKeyword KwOmp) (advance afterKey) >>= fun _ rest ->
+                     success true rest
+                 | _ -> success false afterKey)
+                >>= fun frontOmp t4 ->
                 // Optional `while GUARD` between the step var and `->`. A bare
                 // TokIdent, NOT a keyword (the `repro` where-conjunct
                 // precedent) -- a program binding `while` elsewhere still
@@ -1820,11 +1863,11 @@ and parseRecArrayBinding (tokens: Token list) : ParseResult<Binding> =
                 let _ = headOk
                 expect TokColonColon t6 >>= fun _ t7 ->
                 suppressingStructLiterals (fun () -> parseExprImpl t7) >>= fun slice t8 ->
-                success (isSeed, pfxName, stepVar, slice, guard) t8
-            parseConsArm afterBase >>= fun (isSeed1, pfx1, step1, slice1, guard1) afterArm2 ->
+                success (isSeed, pfxName, stepVar, frontOmp, slice, guard) t8
+            parseConsArm afterBase >>= fun (isSeed1, pfx1, step1, omp1, slice1, guard1) afterArm2 ->
             if isSeed1 then
                 // seed arm present; inductive arm must follow
-                parseConsArm afterArm2 >>= fun (isSeed2, pfx2, step2, slice2, guard2) afterArm3 ->
+                parseConsArm afterArm2 >>= fun (isSeed2, pfx2, step2, omp2, slice2, guard2) afterArm3 ->
                 if isSeed2 then
                     errHere afterArm2 $"recursive array '{name}': only one seed arm (`zero :: n`) is allowed; expected the inductive arm `prefix :: n -> prefix :: <slice>`"
                 else
@@ -1837,8 +1880,8 @@ and parseRecArrayBinding (tokens: Token list) : ParseResult<Binding> =
                         Pattern = mkPat (headSpan tokens) (PatVar name)
                         Type = Some ty
                         Value = mkExpr sp (ExprRecArray {
-                            Name = name; SeedArm = Some (step1, slice1)
-                            PrefixVar = pfx2; StepVar = step2; SliceExpr = slice2
+                            Name = name; SeedArm = Some (step1.Head, slice1)
+                            PrefixVar = pfx2; StepVar = step2.Head; StepRest = step2.Tail; FrontOmp = omp2; SliceExpr = slice2
                             Guard = guard2 })
                     } afterArm3
             else
@@ -1849,7 +1892,7 @@ and parseRecArrayBinding (tokens: Token list) : ParseResult<Binding> =
                     Type = Some ty
                     Value = mkExpr sp (ExprRecArray {
                         Name = name; SeedArm = None
-                        PrefixVar = pfx1; StepVar = step1; SliceExpr = slice1
+                        PrefixVar = pfx1; StepVar = step1.Head; StepRest = step1.Tail; FrontOmp = omp1; SliceExpr = slice1
                         Guard = guard1 })
                 } afterArm2
         | _ ->

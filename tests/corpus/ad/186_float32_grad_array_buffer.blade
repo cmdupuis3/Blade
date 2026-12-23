@@ -1,0 +1,22 @@
+// TEST: ad.grad of a Float32 array function accumulates into a Float32 buffer
+// The array cotangent is the parameter's own width (G480): a Float32 `mut`
+// buffer receives d/dw, equal to the Float64 twin's to a few Float32 ulps.
+import ad
+type A = Array<Float32 like Idx<2>>
+type B = Array<Float64 like Idx<2>>
+function f(w: A) -> Float32 = w(0) * w(1) + sin(w(0))
+function f64(w: B) -> Float64 = w(0) * w(1) + sin(w(0))
+let a: A = [Float32(2.0), Float32(3.0)]
+let mut da: A = [Float32(0.0), Float32(0.0)]
+let r = ad.grad(f)(a, da)
+let a64: B = [2.0, 3.0]
+let mut da64: B = [0.0, 0.0]
+let r64 = ad.grad(f64)(a64, da64)
+let close = abs(Float64(da(0)) - da64(0)) <= 8.0 * 1.2e-7 * abs(da64(0)) && abs(Float64(da(1)) - da64(1)) <= 8.0 * 1.2e-7 * abs(da64(1))
+// EXPECT: a = [2.0, 3.0]
+// EXPECT: da = [2.58385, 2.0]
+// EXPECT: r = 6.9093
+// EXPECT: a64 = [2.0, 3.0]
+// EXPECT: da64 = [2.58385316345286, 2.0]
+// EXPECT: r64 = 6.90929742682568
+// EXPECT: close = true
