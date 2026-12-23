@@ -14,7 +14,7 @@ from pathlib import Path
 from ._errors import BladeCompileError, BladeError
 from ._types import demangle
 
-ABI = 1
+ABI = 2
 _WINDOWS = sys.platform == "win32"
 _LIB = "lib.dll" if _WINDOWS else "lib.dylib" if sys.platform == "darwin" else "lib.so"
 

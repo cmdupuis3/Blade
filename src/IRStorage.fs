@@ -1206,7 +1206,7 @@ let buildLoopNestCodeGen
             List.zip sharedRecords baseDims
             |> List.collect (fun (sr, baseDim) ->
                 let isAntisymmetric = sr.Symmetry = SymAntisymmetric
-                let isTriangular = sr.Symmetry = SymSymmetric || isAntisymmetric
+                let isTriangular = sr.Symmetry = SymSymmetric || sr.Symmetry = SymHermitian || isAntisymmetric
                 [0 .. sr.Rank - 1] |> List.map (fun k ->
                     let level = baseDim + k
                     let indexName = $"__i{level}"
@@ -1290,6 +1290,16 @@ let buildLoopNestCodeGen
             
             let boundDependencies = loopLevels |> List.mapi (fun i _ -> dependencyPath i)
             
+            // The entry of its array's run-time `extents` a level reads: `LocalDimIndex` counts index-type records,
+            // and a packed group before this one takes one entry per axis (`SymIdx<2, I>, J`: J is entry 2, not 1).
+            let extentDimOf (l: LoopLevelInfo) =
+                if l.ArrayIndex >= arrayTypes.Length then l.LocalDimIndex
+                else
+                    arrayTypes[l.ArrayIndex].IndexTypes
+                    |> List.filter (fun ix -> ix.Kind = SDimension)
+                    |> List.truncate l.LocalDimIndex
+                    |> List.sumBy (fun ix -> if ix.IxKind = IxKPlain && ix.Symmetry <> SymNone then ix.Rank else 1)
+
             loopLevels |> List.map (fun levelInfo ->
                 let level = levelInfo.GlobalLevelIndex
                 let indexName = $"__i{level}"
@@ -1334,11 +1344,15 @@ let buildLoopNestCodeGen
                 // 0-based loop var IS the slot; re-adding this offset there
                 // walks one cell past the row (CodeGen's genElementBindingNew
                 // isSliced arm, Interp's peelElement).
+                //
+                // Case (1) does not wait for `isTriangular`: a map the
+                // monomorphizer synthesizes over a generic operand (`x * 3.0`,
+                // x an AntisymIdx array at this instance) carries no
+                // triangular levels, while `deps` comes from the types. Taken
+                // without the offset, each row ran one cell past its end.
                 let strictOffset =
-                    if isTriangular &&
-                       (levelInfo.IndexSpace.Symmetry = SymAntisymmetric
-                        || isAntisymmetric
-                        || inDeclaredAntisym arrayPos)
+                    if levelInfo.IndexSpace.Symmetry = SymAntisymmetric
+                       || (isTriangular && (isAntisymmetric || inDeclaredAntisym arrayPos))
                     then List.length deps
                     else
                         // Compound-inner halo: the interior shrink cannot fold
@@ -1387,7 +1401,7 @@ let buildLoopNestCodeGen
                     IndexName = indexName
                     Extent = levelInfo.IndexSpace.Extent
                     ExtentArrayRef = arrName
-                    ExtentDimRef = levelInfo.LocalDimIndex
+                    ExtentDimRef = extentDimOf levelInfo
                     BoundDependencies = deps
                     StrictOffset = strictOffset
                     FusedRank = levelInfo.FusedFactors |> Option.map List.length

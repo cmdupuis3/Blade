@@ -470,15 +470,17 @@ let silenced (text: string) : string =
 /// One axis of an array at the boundary. `Name`: the index type's name, else the extent's (None: neither).
 type LibAxis = { Name: string option; Extent: int64 option; Symbol: string option }
 
-/// A group of a result's axes: '.' one dense axis, 's' / 'a' / 'h' a compact class over `Rank` axes.
+/// A group of an array's axes: '.' one dense axis, 's' / 'a' / 'h' a compact class over `Rank` axes.
 type LibGroup = { Rank: int; Kind: char; Axis: LibAxis }
 
 type LibParam =
     { Name: string
       Elem: ElemType
       Cpp: string
-      /// None: a scalar.
+      /// None: a scalar. One per dimension: a packed group's axis stands `Rank` times.
       Axes: LibAxis list option
+      /// The groups those dimensions form ([] for a scalar); all '.' for a dense array.
+      Groups: LibGroup list
       IsMut: bool
       /// An index value (or an array of them): the axis it points into.
       IndexOf: LibAxis option
@@ -532,20 +534,36 @@ let rec private unitOf (ty: IRType) : string option =
     | IRTIdxTagged (inner, _) -> unitOf inner
     | _ -> None
 
+/// The class of one index type of an array at the boundary (`LibGroup.Kind`); None: a layout that does not cross.
+let private kindOf (ix: IRIndexType) : char option =
+    match ix.IxKind, ix.Symmetry with
+    | IxKPlain, SymNone when ix.Rank = 1 -> Some '.'
+    | IxKPlain, SymSymmetric -> Some 's'
+    | IxKPlain, SymAntisymmetric -> Some 'a'
+    | IxKPlain, SymHermitian when ix.Rank = 2 -> Some 'h'
+    | _ -> None
+
+let private isPacked (groups: LibGroup list) = groups |> List.exists (fun g -> g.Kind <> '.')
+
 let private paramOf (types: IRTypeDef list) (allAxes: LibAxis list) (isMut: bool) (p: IRParam) : Result<LibParam, string> =
-    let elem, axes =
+    let elem, groups =
         match p.Type with
         | ArrayElem arr ->
-            let dense =
+            let groups =
                 if arr.IsVirtual then Error "a virtual array (a range)"
-                elif arr.IndexTypes |> List.exists (fun ix -> ix.IxKind <> IxKPlain || ix.Symmetry <> SymNone || ix.Rank <> 1) then
-                    Error $"the array type {Blade.IRPrint.ppIRType p.Type}: only dense axes cross the boundary today"
-                else arr.IndexTypes |> List.map axisOf |> sequence
-            (arr.ElemType, dense |> Result.map Some)
+                elif (arr.IndexTypes |> List.sumBy _.Rank) > 16 then Error "an array of more than 16 axes"
+                else
+                    arr.IndexTypes |> List.map (fun ix ->
+                        match kindOf ix with
+                        | None -> Error $"the array type {Blade.IRPrint.ppIRType p.Type}: only dense, symmetric, antisymmetric and Hermitian axes cross the boundary today"
+                        | Some kind -> axisOf ix |> Result.map (fun axis -> { Rank = ix.Rank; Kind = kind; Axis = axis }))
+                    |> sequence
+            (arr.ElemType, groups |> Result.map Some)
         | t -> (t, Ok None)
-    match elemOf elem, axes with
+    match elemOf elem, groups with
     | Error e, _ | _, Error e -> Error $"parameter `{p.Name}`: {e}"
-    | Ok (et, tag), Ok axes ->
+    | Ok (et, tag), Ok groups ->
+        let axes = groups |> Option.map (List.collect (fun g -> List.replicate g.Rank g.Axis))
         let index =
             match tag with
             | None -> Ok None
@@ -559,7 +577,7 @@ let private paramOf (types: IRTypeDef list) (allAxes: LibAxis list) (isMut: bool
                  | Some a, _ | None, Some a -> Ok (Some a)
                  | None, None -> Error $"parameter `{p.Name}` indexes `{name}`, and no array argument carries that axis, so its range cannot be checked")
             | Some _ -> Error $"parameter `{p.Name}` indexes an axis whose extent is not known here"
-        index |> Result.map (fun index -> { Name = p.Name; Elem = et; Cpp = elemTypeToCpp elem; Axes = axes; IsMut = isMut; IndexOf = index; Unit = unitOf elem })
+        index |> Result.map (fun index -> { Name = p.Name; Elem = et; Cpp = elemTypeToCpp elem; Axes = axes; Groups = defaultArg groups []; IsMut = isMut; IndexOf = index; Unit = unitOf elem })
 
 let rec private resultOf (ty: IRType) : Result<LibResult, string> =
     Blade.StackGuard.check "library exports" Blade.Ast.noSpan
@@ -570,13 +588,7 @@ let rec private resultOf (ty: IRType) : Result<LibResult, string> =
     | ArrayElem arr ->
         if arr.IsVirtual then Error "a virtual array (a range); use `|> compute`"
         else
-            let group (ix: IRIndexType) =
-                match ix.IxKind, ix.Symmetry with
-                | IxKPlain, SymNone when ix.Rank = 1 -> Ok '.'
-                | IxKPlain, SymSymmetric -> Ok 's'
-                | IxKPlain, SymAntisymmetric -> Ok 'a'
-                | IxKPlain, SymHermitian -> Ok 'h'
-                | _ -> Error $"the array type {Blade.IRPrint.ppIRType ty}"
+            let group (ix: IRIndexType) = match kindOf ix with Some k -> Ok k | None -> Error $"the array type {Blade.IRPrint.ppIRType ty}"
             match elemOf arr.ElemType, arr.IndexTypes |> List.map group |> sequence with
             | Error e, _ | _, Error e -> Error e
             | Ok (et, _), Ok kinds ->
@@ -697,27 +709,36 @@ let private moduleValueRefusal (modul: IRModule) (problem: string option) : IRFu
                     | Some w -> Some $"it may write the module value `{w}`, and a library's module values are read-only once computed; take a copy (`let mut c = {w}`), or return the new value"
                     | None -> Some $"it reads the module value `{nameOf v}` and may write storage that is not proved its own, which could be the module's; write only arrays the function makes itself"
 
-/// The declared functions of the entry module: not a lifted lambda, not a specialization of a generic one.
+/// The declared functions of the entry module: not a lifted lambda, not a specialization of a generic one. Asked
+/// BEFORE the C++ name table is installed: that one moves the `Name` of a function called `plus` or `apply`.
 let private declared (entryFunctions: Set<IRId>) (modul: IRModule) : IRFuncDef list =
     modul.Functions |> List.filter (fun f -> entryFunctions.Contains f.Id && f.Name = f.SourceName && not (f.Name.StartsWith "__"))
 
 /// Before a library is emitted: an exported function keeps the signature it declares. The one plan that changes a
 /// function to suit the calls in the file is the row destination (OptimizeRowDest.fs: a recursion's step function
-/// takes the row to write as an extra parameter); it goes for the exports and stays for the rest.
-let keepDeclaredSignatures (request: LibraryRequest) (entryFunctions: Set<IRId>) (modul: IRModule) : unit =
+/// takes the row to write as an extra parameter); it goes for the exports and stays for the rest. Returns the
+/// declared functions, for `planExports`.
+let keepDeclaredSignatures (request: LibraryRequest) (entryFunctions: Set<IRId>) (modul: IRModule) : Set<IRId> =
     let exported = declared entryFunctions modul |> List.filter (fun f -> match request.Exports with Some names -> List.contains f.SourceName names | None -> true) |> List.map _.Id |> Set.ofList
     Blade.OptimizePlans.updatePlans (fun plans -> { plans with RowDest = plans.RowDest |> Map.filter (fun callee _ -> not (exported.Contains callee)) })
+    declared entryFunctions modul |> List.map _.Id |> Set.ofList
 
 /// The functions of the entry module that can be called from outside, and the ones that cannot, each with why.
-/// A name asked for by `--export` must be exportable (BL7001). `problem`: why the module's statements cannot run in a
+/// A name asked for by `--export` must be exportable (BL7001). `own`: the declared functions (`keepDeclaredSignatures`).
+/// `problem`: why the module's statements cannot run in a
 /// library, if they cannot (moduleProblem).
-let planExports (request: LibraryRequest) (entryFunctions: Set<IRId>) (problem: string option) (modul: IRModule) : LibExport list * (string * string) list =
+let planExports (request: LibraryRequest) (entryFunctions: Set<IRId>) (own: Set<IRId>) (problem: string option) (modul: IRModule) : LibExport list * (string * string) list =
     let reachOf = moduleReach modul
     let nameOf = let names = modul.Bindings |> List.map (fun b -> (b.Id, b.Name)) |> Map.ofList in fun id -> names[id]
     let valueRefusal = moduleValueRefusal modul problem
     // One function per declared name: not a lifted lambda, not a specialization of a generic one.
+    // `x: T^2` is generic in its axes (an extent of the compiler's own naming) even where the body settles its element
+    // type: neither exported nor skipped, since the caller builds a concrete version.
+    let anyAxes (f: IRFuncDef) =
+        let own (ix: IRIndexType) = match ix.Extent with IRParam (n, _, _) -> n = "?" || n.StartsWith "__" | _ -> false
+        f.Params |> List.exists (fun p -> match p.Type with ArrayElem arr -> List.exists own arr.IndexTypes | _ -> false)
     let candidates =
-        modul.Functions |> List.filter (fun f -> entryFunctions.Contains f.Id && f.Captures.IsEmpty && f.HoistFrame.IsNone && not (f.Name.StartsWith "__"))
+        modul.Functions |> List.filter (fun f -> entryFunctions.Contains f.Id && f.Captures.IsEmpty && f.HoistFrame.IsNone && not (f.Name.StartsWith "__") && not (anyAxes f))
     let judge (f: IRFuncDef) : Result<LibExport, string> =
         let reach = reachOf f
         match valueRefusal f reach with
@@ -737,7 +758,7 @@ let planExports (request: LibraryRequest) (entryFunctions: Set<IRId>) (problem: 
     | Some names ->
         let exports =
             names |> List.distinct |> List.map (fun name ->
-                match judged |> List.filter (fun (n, f, _) -> n = name && f.Name = f.SourceName) with
+                match judged |> List.filter (fun (n, f, _) -> n = name && own.Contains f.Id) with
                 | (_, _, Ok e) :: _ -> e
                 | (_, _, Error why) :: _ -> Blade.Failure.unsupported $"`{name}` cannot be exported: {why}"
                 | [] when judged |> List.exists (fun (n, _, _) -> n = name) ->
@@ -745,7 +766,7 @@ let planExports (request: LibraryRequest) (entryFunctions: Set<IRId>) (problem: 
                 | [] -> Blade.Failure.unsupported $"`{name}` cannot be exported: this file declares no function of that name with concrete parameter types")
         (exports, [])
     | None ->
-        let own = judged |> List.filter (fun (_, f, _) -> f.Name = f.SourceName)
+        let own = judged |> List.filter (fun (_, f, _) -> own.Contains f.Id)
         let exports = own |> List.choose (fun (_, _, j) -> match j with Ok e -> Some e | Error _ -> None)
         let skipped = own |> List.choose (fun (n, _, j) -> match j with Error why -> Some (n, why) | Ok _ -> None)
         if exports.IsEmpty && not request.AllowNone then
@@ -768,9 +789,17 @@ let rec private resultSlots (r: LibResult) : int =
 /// The C entry point of one export: check the arguments, call, hand the results over.
 let private entryPoint (e: LibExport) : string list =
     let ps = e.Params |> List.indexed
+    /// `{ first axis, rank, 'class' }` of each group: blade_lib::Group.
+    let groupTable (groups: LibGroup list) =
+        let firsts = groups |> List.scan (fun at g -> at + g.Rank) 0
+        List.zip (List.take groups.Length firsts) groups |> List.map (fun (f, g) -> $"{{ {f}, {g.Rank}, '{g.Kind}' }}") |> String.concat ", "
+    let packedTables =
+        ps |> List.choose (fun (i, p) ->
+            if isPacked p.Groups then Some $"static constexpr blade_lib::Group {e.Symbol}_a{i}[] = {{ {groupTable p.Groups} }};" else None)
     let args =
         ps |> List.map (fun (i, p) ->
             match p.Axes with
+            | Some axes when isPacked p.Groups -> $"        blade_lib::Packed<{p.Cpp}, {axes.Length}, {e.Symbol}_a{i}, {p.Groups.Length}> a{i}(in[{i}], {cppString p.Name});"
             | Some axes -> $"        blade_lib::Arg<{p.Cpp}, {axes.Length}> a{i}(in[{i}], {cppString p.Name});"
             | None -> $"        const {p.Cpp} a{i} = blade_lib::scalar<{p.Cpp}>(in[{i}], {cppString p.Name});")
     let axes = ps |> List.collect (fun (i, p) -> defaultArg p.Axes [] |> List.mapi (fun d a -> (i, p, d, a)))
@@ -806,6 +835,17 @@ let private entryPoint (e: LibExport) : string list =
     // `::`: a function named like one of the entry point's own locals (`r`, `a0`) is still the function.
     let call = $"::{sanitizeCppName e.Function.Name}({actuals})"
     let mutMask = ps |> List.sumBy (fun (i, p) -> if p.IsMut then 1UL <<< i else 0UL)
+    /// B8: an axis of the result over an argument's index type has that argument's extent; a literal one, its own. An
+    /// anonymous `Idx<n>` says less than it seems: a callee's own `n` can stand in the deduced type.
+    let nominal (a: LibAxis) = if a.Name = a.Symbol then None else a.Name
+    let resultExtents (value: string) (groups: LibGroup list) =
+        List.collect (fun g -> List.replicate g.Rank g.Axis) groups |> List.indexed |> List.choose (fun (d, a) ->
+            let want =
+                match a.Extent, nominal a with
+                | Some n, _ -> Some $"{n}LL"
+                | None, None -> None
+                | None, name -> axes |> List.tryPick (fun (i, _, k, b) -> if nominal b = name then Some $"in[{i}].extents[{k}]" else None)
+            want |> Option.map (fun want -> $"        blade_lib::require_result({value}.extents[{d}], {want}, {d}, {cppString (axisLabel a)});"))
     let mutable slot = 0
     let rec put (value: string) (r: LibResult) : string list =
         Blade.StackGuard.check "library exports" Blade.Ast.noSpan
@@ -815,11 +855,11 @@ let private entryPoint (e: LibExport) : string list =
         | LibScalar _ -> [ $"        results.put_scalar(out[{next ()}], {value});" ]
         | LibArray (_, groups, _) ->
             let k = next ()
-            let firsts = groups |> List.scan (fun at g -> at + g.Rank) 0
-            let table = List.zip (List.take groups.Length firsts) groups |> List.map (fun (f, g) -> $"{{ {f}, {g.Rank}, '{g.Kind}' }}") |> String.concat ", "
-            [ $"        {{ static const blade_lib::Group groups[] = {{ {table} }}; results.put(out[{k}], {value}, groups, {groups.Length}); }}" ]
+            resultExtents value groups
+            @ [ $"        {{ static const blade_lib::Group groups[] = {{ {groupTable groups} }}; results.put(out[{k}], {value}, groups, {groups.Length}); }}" ]
         | LibTuple parts -> parts |> List.mapi (fun i p -> put $"std::get<{i}>({value})" p) |> List.concat
     let puts = put "r" e.Result
+    packedTables @
     [ $"// {e.Function.SourceName}"
       $"BLADE_EXPORT int32_t {e.Symbol}(const blade_array* in, blade_array* out) {{"
       "    (void)in; (void)out;"
@@ -847,6 +887,9 @@ let private jsonAxis (a: LibAxis) =
     $"{{\"name\": {name}, \"extent\": {extent}}}"
 
 let private jsonUnit (u: string option) = match u with Some u -> json u | None -> "null"
+let private jsonGroups (groups: LibGroup list) =
+    let cls (k: char) = match k with 's' -> "symmetric" | 'a' -> "antisymmetric" | 'h' -> "hermitian" | _ -> "dense"
+    groups |> List.map (fun g -> $"{{\"rank\": {g.Rank}, \"class\": {json (cls g.Kind)}, \"axis\": {jsonAxis g.Axis}}}") |> jsonList
 
 let rec private jsonResult (r: LibResult) : string =
     Blade.StackGuard.check "library manifest" Blade.Ast.noSpan
@@ -854,9 +897,7 @@ let rec private jsonResult (r: LibResult) : string =
     | LibUnit -> "{\"kind\": \"none\"}"
     | LibScalar (et, unit) -> $"{{\"kind\": \"scalar\", \"dtype\": {json (dtypeName et)}, \"unit\": {jsonUnit unit}}}"
     | LibArray (et, groups, unit) ->
-        let cls (k: char) = match k with 's' -> "symmetric" | 'a' -> "antisymmetric" | 'h' -> "hermitian" | _ -> "dense"
-        let gs = groups |> List.map (fun g -> $"{{\"rank\": {g.Rank}, \"class\": {json (cls g.Kind)}, \"axis\": {jsonAxis g.Axis}}}")
-        $"{{\"kind\": \"array\", \"dtype\": {json (dtypeName et)}, \"rank\": {groups |> List.sumBy _.Rank}, \"groups\": {jsonList gs}, \"unit\": {jsonUnit unit}}}"
+        $"{{\"kind\": \"array\", \"dtype\": {json (dtypeName et)}, \"rank\": {groups |> List.sumBy _.Rank}, \"groups\": {jsonGroups groups}, \"unit\": {jsonUnit unit}}}"
     | LibTuple parts -> $"{{\"kind\": \"tuple\", \"items\": {jsonList (parts |> List.map jsonResult)}}}"
 
 /// The library's description for its caller, one JSON object.
@@ -865,13 +906,13 @@ let manifest (exports: LibExport list) (skipped: (string * string) list) : strin
         let axes = match p.Axes with Some axes -> jsonList (axes |> List.map jsonAxis) | None -> "null"
         let mutText = if p.IsMut then "true" else "false"
         let index = match p.IndexOf with Some a -> jsonAxis a | None -> "null"
-        $"{{\"name\": {json p.Name}, \"dtype\": {json (dtypeName p.Elem)}, \"axes\": {axes}, \"mut\": {mutText}, \"index\": {index}, \"unit\": {jsonUnit p.Unit}}}"
+        $"{{\"name\": {json p.Name}, \"dtype\": {json (dtypeName p.Elem)}, \"axes\": {axes}, \"groups\": {jsonGroups p.Groups}, \"mut\": {mutText}, \"index\": {index}, \"unit\": {jsonUnit p.Unit}}}"
     let fn (e: LibExport) =
         $"    {{\"name\": {json e.Function.SourceName}, \"symbol\": {json e.Symbol},\n     \"params\": {jsonList (e.Params |> List.map param)},\n     \"slots\": {resultSlots e.Result}, \"result\": {jsonResult e.Result},\n     \"module_values\": {jsonList (e.ModuleValues |> List.map json)}}}"
     let skip (n, why) = $"    {{\"name\": {json n}, \"reason\": {json why}}}"
     String.concat "\n"
         [ "{"
-          "  \"abi\": 1,"
+          "  \"abi\": 2,"
           $"  \"blade\": {json Blade.RunRecord.bladeVersion},"
           "  \"exports\": [" + (if exports.IsEmpty then "" else "\n" + String.concat ",\n" (exports |> List.map fn)) + "],"
           "  \"skipped\": [" + (if skipped.IsEmpty then "" else "\n" + String.concat ",\n" (skipped |> List.map skip)) + "]"

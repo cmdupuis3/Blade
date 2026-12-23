@@ -13,6 +13,7 @@ stats = blade.load("mystats.blade")
 def cross(x: Array[f64, "station", "time"], y: Array[f64, "station", "time"]): ...
 
 c = cross(a, b)          # a numpy.ndarray
+s = cross(a, a)          # a blade.SymmetricArray: the triangle, n(n+1)/2 cells
 ```
 
 `mystats.blade` holds the function. It may be generic (`T^2`): the annotations say which concrete one to build.
@@ -30,7 +31,9 @@ then in the checkout this directory sits in, then as `blade` on `PATH`. Until th
 | `@stats.function` | the version the annotations describe; a parameter without one is read off the argument |
 
 - **Annotations** are `f64`, `f32`, `i64`, `i32`, `c128`, `c64`, `bool_`; `Array[f64, "station", "time"]`;
-  `Mut[Array[...]]` for an argument the function writes; and `Type("Float64<meters>")` for any other Blade type.
+  `Symmetric[f64, "station"]`, `Antisymmetric[...]` and `Hermitian[c128, "station"]` for a packed array (a third item
+  gives a rank other than 2); `Mut[...]` around an array the function writes; and `Type("Float64<meters>")` for any
+  other Blade type.
 - **An axis name** used twice means one length, checked at every call. Two names do not mix, even at equal length:
   Blade refuses to add a `station` array to a `time` array. (It does not see it yet inside `gram` and `prodsum`, nor in a
   generic function that gives its parameters different types, `x: T^1, y: X^1`.)
@@ -44,13 +47,49 @@ then in the checkout this directory sits in, then as `blade` on `PATH`. Until th
 | Python | Blade |
 |---|---|
 | `numpy.ndarray`, exact element type | `Array<T like ...>`, no copy when it is C-ordered; other layouts are copied |
+| `blade.SymmetricArray` and its siblings | `Array<T like SymIdx<r, I>>` and so on, its pool, no copy |
 | `float`, `int`, `bool`, `complex`, NumPy scalars | the scalar of that kind; an `int` is never taken for a float: write `2.0` |
 | an integer for a `Nat<I>` parameter | checked against the axis it points into |
 
-Results are ordinary dense arrays and NumPy scalars, or tuples of them. A symmetric, antisymmetric or Hermitian result
-is expanded to its full square. An argument declared `mut` changes in place, and the function returns that same array.
+Results are NumPy arrays, packed arrays (below) and NumPy scalars, or tuples of them. An argument declared `mut` changes
+in place, and the function returns that same array.
 
 Nothing is converted silently. A wrong element type, rank or container is a `TypeError` before the call.
+
+## Packed arrays
+
+Blade stores half of a symmetric matrix. A result that Blade keeps that way comes back as a class over the stored cells:
+
+| Class | Blade | Stored |
+|---|---|---|
+| `SymmetricArray` | `SymIdx<r, I>` | the cells with indices in order |
+| `AntisymmetricArray` | `AntisymIdx<r, I>` | the same without the diagonal, which is zero |
+| `HermitianArray` | `HermitianIdx<I>` | the upper triangle; the lower one is its conjugate |
+| `MixedArray` | several groups, `SymIdx<2, I>, J` | the product of the groups |
+
+```python
+c = cross(a, a)
+c.pool                                      # the stored cells, a 1-D ndarray, no copy
+c.to_dense()                                # the whole array
+c[3, 1], c * 2.0, c + c, -c                 # one cell; these stay packed
+np.linalg.eigvalsh(c)                       # anything else works on a dense copy
+SymmetricArray.from_dense(m)                # checked: every mirrored cell must be equal, exactly
+SymmetricArray.from_dense(m, check=False)   # trusted
+SymmetricArray.from_pool(cells, n)          # no copy; the order is in src/cpp/blade_library.hpp
+```
+
+- **`cross(a, a)` and `cross(a, b)` differ.** Blade keeps the triangle when one array fills both places, so the package
+  builds a version for each pattern of repeated arguments. The same object counts, and so do two views of the same
+  memory with one shape and element type. Two parameters with different axis names are never one array.
+- **A return annotation fixes the form.** `-> Array[f64, "station", "station"]` always gives the dense array.
+  `-> SymmetricArray` gives the class, and is a `TypeError` when the result is not of that class.
+- **Subclass them.** `class Covariance(blade.SymmetricArray)` with its own methods can be a return annotation. The
+  result is made without calling `__init__`. Arithmetic on it gives a plain `SymmetricArray`: the negative of a
+  covariance is not one.
+- **A packed argument needs a function that takes one**: a parameter declared `SymIdx<2, I>`, or one with no declared
+  type. `T^2` means a dense array in Blade. Nothing is packed or expanded for you on the way in. Blade refuses an
+  operation whose result would not be of the array's class, such as `x + 1.0` on an antisymmetric array (BL4015).
+- A dense copy above 64 MiB that you did not ask for by name gives a `RuntimeWarning`.
 
 ## Values the file computes
 
@@ -136,7 +175,8 @@ the compiler's report.
 
 ## Limits today
 
-- Dense arrays only: no packed symmetric class, no ragged or masked arrays.
+- No ragged, masked, sparse or orbit (`OrbIdx`) arrays, and no uxarray grids. A labelled (xarray) result is always
+  written out in full, also where the plain call would return a packed class.
 - Calls into one library run one at a time. Loops inside a call use all threads.
 - Tested on Windows only.
 

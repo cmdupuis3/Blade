@@ -76,6 +76,63 @@ class Array:
         return ArrayType(items[0], tuple(a if isinstance(a, Axis) else Axis(a) for a in items[1:]))
 
 
+class PackedType:
+    """One group of `rank` axes of one name, stored packed; `axes` has one entry per dimension, as in ArrayType."""
+
+    def __init__(self, kind, dtype, axis, rank):
+        self.kind = kind
+        self.dtype = dtype
+        self.axes = (axis,) * rank
+
+    def __repr__(self):
+        rank = len(self.axes)
+        return f"{self.kind.capitalize()}[{self.dtype.numpy}, {self.axes[0].name}{'' if rank == 2 else f', {rank}'}]"
+
+    def blade(self, axis):
+        """The Blade type text, `axis` being the text of the axis's index type."""
+        return f"Array<{self.dtype.blade} like {packed_index(self.kind, len(self.axes), axis)}>"
+
+
+def packed_index(kind, rank, axis):
+    """Blade's index type for a group of `rank` axes, each `axis`."""
+    if kind == "hermitian":
+        return f"HermitianIdx<{axis}>"
+    return f"{'SymIdx' if kind == 'symmetric' else 'AntisymIdx'}<{rank}, {axis}>"
+
+
+def _packed_type(kind, items):
+    name = kind.capitalize()
+    items = items if isinstance(items, tuple) else (items,)
+    dtype, axis, rank = (*items, 2) if len(items) == 2 else items if len(items) == 3 else (None, None, None)
+    if not isinstance(dtype, DType) or not isinstance(rank, int):
+        raise TypeError(f"write {name}[f64, 'station']: an element type and the one axis every dimension has"
+                        + ("" if kind == "hermitian" else "; a third item gives a rank other than 2"))
+    if not (rank == 2 if kind == "hermitian" else 2 <= rank <= 16):
+        raise ValueError(f"{name}[...] has {'2 axes' if kind == 'hermitian' else '2 to 16 axes'}, not {rank}")
+    return PackedType(kind, dtype, axis if isinstance(axis, Axis) else Axis(axis), rank)
+
+
+class Symmetric:
+    """`Symmetric[f64, "station"]`: a SymmetricArray over (station, station); `Symmetric[f64, "station", 3]` has rank 3."""
+
+    def __class_getitem__(cls, items):
+        return _packed_type("symmetric", items)
+
+
+class Antisymmetric:
+    """`Antisymmetric[f64, "station"]`: an AntisymmetricArray; a third item gives the rank."""
+
+    def __class_getitem__(cls, items):
+        return _packed_type("antisymmetric", items)
+
+
+class Hermitian:
+    """`Hermitian[c128, "station"]`: a HermitianArray over (station, station)."""
+
+    def __class_getitem__(cls, items):
+        return _packed_type("hermitian", items)
+
+
 class MutType:
     def __init__(self, inner):
         self.inner = inner
@@ -88,7 +145,7 @@ class Mut:
     """`Mut[Array[f64, "n"]]`: the Blade function writes this argument, and the caller's array changes."""
 
     def __class_getitem__(cls, inner):
-        if not isinstance(inner, (ArrayType, Type)):
+        if not isinstance(inner, (ArrayType, PackedType, Type)):
             raise TypeError("Mut[...] takes an array type")
         return MutType(inner)
 

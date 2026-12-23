@@ -1,7 +1,8 @@
 # Python interop: Python wraps Blade
 
-Status: PHASE 1 BUILT 2026-12-22 (section 11 says what differs from this design); phases 2 to 6 are
-design. D1 is decided; phase 1 follows the recommendations for D2 to D5. Section 2 was probed by hand on master `b6c8aec1`
+Status: PHASES 1 TO 3 BUILT 2026-12-23 (dense NumPy, packed classes, xarray with units, module values; section 11
+says what differs from this design); C6 is open; phases 4 to 6 are design. D1 is decided; the build follows the
+recommendations for D2 to D5. Section 2 was probed by hand on master `b6c8aec1`
 (Windows, CPython 3.14.7, NumPy 2.4.6, xarray 2026.7.0). uxarray is not installed here, so its
 rows come from its documentation. Section 9 lists the decisions.
 
@@ -293,6 +294,22 @@ What differs from the sections above:
   recursion's step function when every call in the file can pass it; a library drops that plan for exports.
 - **Memory from a failed call** is found on a ledger behind the library's own array `new`, so scratch blocks
   are covered as well as arrays.
+
+**Packed classes (phase 2).** Symmetric, antisymmetric and Hermitian groups cross as their pools, in both
+directions, alone or beside other groups (`python/blade/_arrays.py`; the layout is in `blade_library.hpp`). A
+caller asks per result for the pool or the full array. What differs from the design:
+
+- An array with several groups, such as `SymIdx<2, I>, J`, has a class of its own, `MixedArray`.
+- Arithmetic on a subclass gives the library's class, since a subclass may promise more than arithmetic keeps.
+- `-> SymmetricArray` is checked per version, so such a function refuses `cross(a, b)` when it is called.
+- When the version for a repeated argument does not compile, the one for different arrays is used.
+- Packed arguments reach generic functions, which few Blade programs did, and that showed wrong code in the
+  compiler itself: elementwise operations in a generic body ran past the rows of an antisymmetric or Hermitian
+  array and were never asked whether they keep its class (now BL4015 there too), a generic `gram(x, x)` over
+  complex elements was typed symmetric (now BL7001: name the element type), and the axis after a packed group read
+  the wrong run-time length. Corpus: `symmetry/373` to `377`.
+- B8 compares the axes of a result that carry an index type's name, or a number. An anonymous `Idx<n>` is not
+  compared: a callee's own `n` can stand there.
 
 **Module values (C4).** When an export reads a module value, the module's statements run once, under the call
 lock, before the first call's body. They are the text a program's `main` would hold, as one function whose locals are

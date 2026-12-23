@@ -9,6 +9,7 @@ import os
 
 import numpy as np
 
+from ._arrays import BladeArray, class_of
 from ._compiler import library_file
 from ._errors import BladeError
 from ._types import demangle
@@ -20,7 +21,8 @@ _DTYPES = {code: np.dtype(name) for name, code in _CODES.items()}
 class _CArray(ctypes.Structure):
     """`blade_array` in src/cpp/blade_library.hpp."""
     _fields_ = [("data", ctypes.c_void_p), ("rank", ctypes.c_int32), ("dtype", ctypes.c_int32),
-                ("check_missing", ctypes.c_int32), ("alias", ctypes.c_int32), ("extents", ctypes.c_int64 * 16)]
+                ("check_missing", ctypes.c_int32), ("alias", ctypes.c_int32), ("packed", ctypes.c_int32),
+                ("reserved", ctypes.c_int32), ("cells", ctypes.c_int64), ("extents", ctypes.c_int64 * 16)]
 
 
 class _Owner:
@@ -83,6 +85,8 @@ def _array(value, param):
     name, want, rank = param["name"], _DTYPES[_CODES[param["dtype"]]], len(param["axes"])
     if isinstance(value, np.ma.MaskedArray):
         raise TypeError(f"argument `{name}` is a masked array, and the mask would be lost: fill it, or pass its valid cells")
+    if isinstance(value, BladeArray):
+        raise TypeError(f"argument `{name}` is a dense array in Blade, and a {type(value).__name__} is packed: pass .to_dense()")
     if not isinstance(value, np.ndarray):
         raise TypeError(f"argument `{name}` needs a numpy.ndarray, not {type(value).__name__}")
     if value.dtype != want:
@@ -91,6 +95,36 @@ def _array(value, param):
     if value.ndim != rank:
         raise TypeError(f"argument `{name}` has {rank} axes ({', '.join(a['name'] or '?' for a in param['axes'])}), "
                         f"not {value.ndim}")
+    return _laid_out(value, param)
+
+
+def _groups(entry):
+    """The groups of a parameter or a result of the manifest, as BladeArray.groups has them."""
+    return tuple((g["class"], g["rank"]) for g in entry["groups"])
+
+
+def describe_groups(groups):
+    kinds = [f"{kind} group of {rank} axes" if kind != "dense" else "dense axis" for kind, rank in groups]
+    return "an array of one " + " and one ".join(kinds)
+
+
+def _pool(value, param):
+    """The pool of a packed argument, as C-ordered memory of the parameter's type."""
+    name, want, groups = param["name"], param["dtype"], _groups(param)
+    cls = class_of(groups).__name__
+    if not isinstance(value, BladeArray):
+        raise TypeError(f"argument `{name}` needs a blade.{cls} ({describe_groups(groups)}), not {type(value).__name__}: "
+                        f"blade.{cls}.from_dense(...) makes one")
+    if value.groups != groups:
+        raise TypeError(f"argument `{name}` is {describe_groups(groups)} in Blade, not {describe_groups(value.groups)}")
+    if value.dtype != np.dtype(want):
+        raise TypeError(f"argument `{name}` is {_article(want)} array, not {value.dtype}")
+    return _laid_out(value.pool, param)
+
+
+def _laid_out(value, param):
+    """`value` when its memory is C-contiguous and aligned, else a copy that is; for a written argument, an error."""
+    name = param["name"]
     if param["mut"]:
         if not value.flags.writeable:
             raise ValueError(f"argument `{name}` is written by the function, and this array is read-only")
@@ -111,29 +145,37 @@ class Export:
         self.params = [dict(p, name=demangle(p["name"]), axes=p["axes"] and [dict(a, name=a["name"] and demangle(a["name"])) for a in p["axes"]])
                        for p in entry["params"]]
         self._library = library
+        self._packed = [any(g["class"] != "dense" for g in p["groups"]) for p in self.params]
         self._call = getattr(library.dll, entry["symbol"])
         self._call.restype = ctypes.c_int32
         self._call.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 
-    def __call__(self, args, check_missing):
+    def __call__(self, args, check_missing, returns=None):
+        """`returns`: what a packed result becomes: "dense", a BladeArray class, or None for the library's own class."""
         if len(args) != len(self.params):
             raise TypeError(f"{demangle(self.entry['name'])}() takes {len(self.params)} arguments, not {len(args)}")
         given = (_CArray * max(1, len(args)))()
         held = []                       # the memory `given` points into lives until the call returns
-        for slot, value, param in zip(given, args, self.params):
-            memory = _scalar(value, param) if param["axes"] is None else _array(value, param)
+        for slot, value, param, packed in zip(given, args, self.params, self._packed):
+            memory = _scalar(value, param) if param["axes"] is None else _pool(value, param) if packed else _array(value, param)
             held.append(memory)
             slot.data = memory.ctypes.data
-            slot.rank = memory.ndim
             slot.dtype = _CODES[param["dtype"]]
             slot.check_missing = check_missing
-            slot.extents[:memory.ndim] = memory.shape
+            shape = value.shape if packed else memory.shape
+            slot.rank = len(shape)
+            slot.extents[:len(shape)] = shape
+            if packed:
+                slot.packed, slot.cells = 1, len(memory)
         out = (_CArray * max(1, self.entry["slots"]))()
+        if returns != "dense":
+            for slot in out:
+                slot.packed = 1
         if self._call(given, out):
             raise self._library.failure()
-        return self._result(self.entry["result"], iter(out), args)
+        return self._result(self.entry["result"], iter(out), args, returns)
 
-    def _result(self, shape, slots, args):
+    def _result(self, shape, slots, args, returns=None):
         kind = shape["kind"]
         if kind == "none":
             return None
@@ -142,7 +184,12 @@ class Export:
         slot = next(slots)
         if slot.alias:
             return args[slot.alias - 1]     # the caller's own array, handed back
-        owner = _Owner(slot.data, tuple(slot.extents[:slot.rank]), _DTYPES[slot.dtype], self._library.release)
+        extents = tuple(slot.extents[:slot.rank])
+        if slot.packed:
+            owner = _Owner(slot.data, (slot.cells,), _DTYPES[slot.dtype], self._library.release)
+            groups = _groups(shape)
+            return (returns or class_of(groups))._make(np.asarray(owner), extents, groups)
+        owner = _Owner(slot.data, extents, _DTYPES[slot.dtype], self._library.release)
         array = np.asarray(owner)
         return array[()] if kind == "scalar" else array
 

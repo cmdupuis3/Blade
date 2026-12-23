@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-581 hand-written IR walkers in src/: 174 in state 2, 386 in state 3, 21 open findings, 0 unclassified.
+583 hand-written IR walkers in src/: 175 in state 2, 387 in state 3, 21 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -347,6 +347,8 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/IRMono.fs | `rebindThroughClosuresWith/rewrite` | 15 | 2 | generic descent |
 | src/IRMono.fs | `abOperandType` | 38 | 3 | spine -- follows compute/let to the yielded operand type (carried, else a scalar exprTypeIfKnown); default None = "not a known operand", safe because abRewrite / abIsArrayBinOpTrigger then leave the op raw (g++ BL9002, never a wrong rewrite) |
 | src/IRMono.fs | `abCapturesOf/walk` | 24 | 2 | generic descent |
+| src/IRMono.fs | `abSignChanges` | 14 | 2 | generic descent |
+| src/IRMono.fs | `abConjugates` | 9 | 3 | rule -- an operation not listed is not shown to commute with conjugation, and the map is refused |
 | src/IRMono.fs | `abRewrite` | 66 | 3 | rule -- one-node lift of an instance-array binop/outer/unary/objectfor cell op; default e = "not this rule's node", safe because lowerArrayBinOpsModule applies it bottom-up over every node via mapIRExpr |
 | src/IRMono.fs | `tilePureBody` | 19 | 2 | generic descent |
 | src/IRMono.fs | `tileMayAbort` | 19 | 2 | generic descent |

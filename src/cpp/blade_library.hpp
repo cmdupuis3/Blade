@@ -216,12 +216,34 @@ enum { BLADE_I32 = 0, BLADE_I64 = 1, BLADE_F32 = 2, BLADE_F64 = 3, BLADE_C64 = 4
 /// One argument or result. An argument's `data` is C-contiguous and aligned, a scalar's points at
 /// its value. A result's `data` belongs to the caller (blade_release), except when `alias` = k + 1:
 /// it is then argument k's own storage.
+///
+/// PACKED ARRAYS. An array type with a symmetric, antisymmetric or Hermitian group of axes crosses as
+/// its POOL: one contiguous run of the stored cells, never a dense copy. The manifest lists the groups
+/// of every parameter and result, in axis order ("dense" groups are one axis each); `rank` and
+/// `extents` are the logical ones (a group of r axes over n positions is r extents of n).
+///   * Stored cells: the indices (i1, ..., ir) of a symmetric or Hermitian group with i1 <= ... <= ir,
+///     n(n+1)/2 of them for r = 2; of an antisymmetric group with i1 < ... < ir, n(n-1)/2 for r = 2,
+///     so it has no diagonal and is empty for n < r. In general C(n+r-1, r) and C(n, r).
+///   * Order: as nested loops over the axes would meet them, the last axis fastest. The matrix cell
+///     (i, j), i <= j, is at i(2n-i+1)/2 + (j-i); strictly, (i, j), i < j, at i(2n-i-1)/2 + (j-i-1).
+///     Groups are independent: with several, the position is p1 * cells2 + p2 (and so on), p the
+///     position inside each group and cells its number of stored cells.
+///   * The other cells: symmetric, the same value; antisymmetric, the value negated when the
+///     reordering is odd, and zero where two indices agree; Hermitian, the pool holds the UPPER
+///     triangle, and cell (j, i), i < j, is the conjugate of the stored (i, j).
+/// An argument whose type is packed sets `packed` = 1 and `cells` to the pool's length, which is
+/// checked against the extents (BL8011). For a result the CALLER sets `packed` before the call: 1 asks
+/// for the pool, 0 for the array written out in full. On return `packed` says which one `data` is (a
+/// result with no packed group is dense whatever was asked) and `cells` how many cells it has.
 typedef struct {
     void* data;
     int32_t rank;
     int32_t dtype;
     int32_t check_missing;   // argument: refuse NaN and infinities (BL8015)
     int32_t alias;           // result: see above
+    int32_t packed;          // see above
+    int32_t reserved;
+    int64_t cells;           // read for a packed argument, written for every array result
     int64_t extents[BLADE_MAX_RANK];
 } blade_array;
 }
@@ -264,6 +286,7 @@ inline void fail(const std::string& code, const std::string& message, const std:
 
 inline std::string cell_text(const blade_array& a, std::size_t flat) {
     if (a.rank == 0) return "";
+    if (a.packed) return " at stored cell " + std::to_string(flat);
     std::int64_t at[BLADE_MAX_RANK];
     for (int d = a.rank - 1; d >= 0; --d) {
         at[d] = static_cast<std::int64_t>(flat % static_cast<std::size_t>(a.extents[d]));
@@ -277,6 +300,7 @@ inline std::string cell_text(const blade_array& a, std::size_t flat) {
 }
 
 inline std::size_t cells_of(const blade_array& a) {
+    if (a.packed) return static_cast<std::size_t>(a.cells);   // checked against the extents (Packed)
     std::size_t n = 1;
     for (int d = 0; d < a.rank; ++d) n *= static_cast<std::size_t>(a.extents[d]);
     return n;
@@ -291,7 +315,8 @@ template <class T> struct real_of { using type = T; static constexpr std::size_t
 template <class T> struct real_of<std::complex<T>> { using type = T; static constexpr std::size_t parts = 2; };
 
 /// B7: a missing value does not cross the boundary (BL8015), the rule every provider read keeps.
-template <class T> inline void refuse_missing(const blade_array& a, const char* name) {
+/// `text` spells the place of the cell at a flat position.
+template <class T, class Text> inline void refuse_missing(const blade_array& a, const char* name, Text&& text) {
     using R = typename real_of<T>::type;
     if constexpr (std::is_floating_point<R>::value) {
         if (!a.check_missing) return;
@@ -305,15 +330,21 @@ template <class T> inline void refuse_missing(const blade_array& a, const char* 
                 std::size_t i = lo;
                 while (!nonfinite(p[i])) ++i;
                 refuse("BL8015", std::string("argument `") + name + "` holds a missing value (NaN or infinity)"
-                                 + cell_text(a, i / parts));
+                                 + text(i / parts));
             }
         }
     }
 }
+template <class T> inline void refuse_missing(const blade_array& a, const char* name) {
+    refuse_missing<T>(a, name, [&](std::size_t flat) { return cell_text(a, flat); });
+}
 
-template <class T> inline void require_shape(const blade_array& a, const char* name, int32_t rank) {
+template <class T> inline void require_shape(const blade_array& a, const char* name, int32_t rank, bool packed = false) {
     if (a.dtype != dtype_of<T>::value || a.rank != rank)
         refuse("BL8011", std::string("argument `") + name + "` does not have the declared element type and rank");
+    if ((a.packed != 0) != packed)
+        refuse("BL8011", std::string("argument `") + name + (packed ? "` is a packed array in Blade, and dense cells were passed"
+                                                                    : "` is a dense array in Blade, and a packed pool was passed"));
     for (int d = 0; d < rank; ++d)
         if (a.extents[d] < 0) refuse("BL8011", std::string("argument `") + name + "` has a negative extent");
 }
@@ -370,8 +401,36 @@ inline void require_apart(const blade_array& m, const char* m_name, const blade_
     refuse("BL4005", std::string("argument `") + m_name + "` is written (`mut`) and shares memory with argument `" + b_name + "`");
 }
 
-/// One symmetric group of a result's axes, `rank` axes starting at `first`.
+/// One group of an array's axes, `rank` axes starting at `first`.
 struct Group { int first; int rank; char kind; };   // kind: '.' dense, 's' symmetric, 'a' antisymmetric, 'h' Hermitian
+
+/// The number of stored cells of a packed array; SIZE_MAX when that does not fit.
+inline std::size_t pool_cells(const std::size_t* extents, const Group* groups, int ngroups) {
+    const std::size_t most = static_cast<std::size_t>(-1);
+    std::size_t total = 1;
+    bool over = false;
+    for (int k = 0; k < ngroups; ++k) {
+        const std::size_t r = static_cast<std::size_t>(groups[k].rank), n = extents[groups[k].first];
+        const std::size_t top = groups[k].kind == 'a' ? n : n + r - 1;   // C(top, r); r = 1: n
+        if (top < r) return 0;
+        std::size_t c = 1;
+        for (std::size_t j = 1; j <= r && !over; ++j) {
+            const std::size_t f = top - r + j;
+            if (c > most / f) over = true; else c = c * f / j;
+        }
+        if (over || total > most / c) over = true; else total *= c;
+    }
+    return over ? most : total;
+}
+
+/// B8: a result's axis has the length its name has among the arguments (or its compiled length).
+inline void require_result(std::size_t got, std::int64_t want, int axis, const char* axis_name) {
+    if (static_cast<std::int64_t>(got) == want) return;
+    std::ostringstream os;
+    os << "the result's axis " << axis << " is `" << axis_name << "`, which has extent " << want
+       << " in this call, and the result has extent " << got << " there: its declared or deduced type names the wrong axis";
+    refuse("BL8011", os.str());
+}
 
 template <class T> inline T conjugated(const T& v) { return v; }
 template <class T> inline std::complex<T> conjugated(const std::complex<T>& v) { return std::conj(v); }

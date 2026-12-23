@@ -1,0 +1,60 @@
+// The functions python/tests/test_packed.py calls: packed layouts in and out.
+type Station = Idx<n>
+type Time = Idx<m>
+type Four = Idx<4>
+
+function mean(row: T^1) -> T^0 = reduce(row, (+)) / Float64(extents(row))
+function covariance(a: T^1, b: T^1) where comm(a, b) = mean((a - mean(a)) * (b - mean(b)))
+function wedge(a: T^0, b: T^0) where anticomm(a, b) = a - b
+function triple(a: T^0, b: T^0, c: T^0) where comm(a, b, c) = a * b * c
+
+// generic: one version per combination of types and of repeated arrays
+function cross(x: T^2, y: T^2) = (object_for(covariance) <@> (x, y)) |> compute
+function differences(x: T^1, y: T^1) = (object_for(wedge) <@> (x, y)) |> compute
+function products(x: T^1, y: T^1, z: T^1) = (object_for(triple) <@> (x, y, z)) |> compute
+function overlap(x: T^2, y: T^2) = gram(x, y)
+function add(x, y) = x + y
+function doubled(x) = x * 2.0
+function tripled(x) = x * 3.0
+function shifted(x) = x + 1.0
+function dense_only(x: T^2) = x * 2.0
+function gap(x: T^1, y: T^1) = reduce((x - y) * (x - y), (+))
+function dense_cross(x: T^2, y: T^2) -> T^2 = (object_for(covariance) <@> (x, y)) |> compute
+
+// packed parameters, called as declared. A named axis of run-time length has no `range<Station>`, so the ones that
+// walk an axis use `Idx<n>`, whose positions `0..n` gives.
+function trace(c: Array<Float64 like SymIdx<2, Idx<n>>>, v: Array<Float64 like Idx<n>>) -> Float64 =
+    reduce(method_for(0..extents(v)) <@> lambda(i) -> c(i, i), (+))
+function apply_sym(c: Array<Float64 like SymIdx<2, Idx<n>>>, v: Array<Float64 like Idx<n>>) =
+    (method_for(0..extents(v)) <@> lambda(i) ->
+        reduce(method_for(0..extents(v)) <@> lambda(j) -> c(i, j) * v(j), (+))) |> compute
+function apply_anti(c: Array<Float64 like AntisymIdx<2, Idx<n>>>, v: Array<Float64 like Idx<n>>) =
+    (method_for(0..extents(v)) <@> lambda(i) ->
+        reduce(method_for(0..extents(v)) <@> lambda(j) -> c(i, j) * v(j), (+))) |> compute
+function apply_herm(c: Array<Complex128 like HermitianIdx<n>>, v: Array<Complex128 like Idx<n>>) =
+    (method_for(0..extents(v)) <@> lambda(i) ->
+        reduce(method_for(0..extents(v)) <@> lambda(j) -> c(i, j) * v(j), (+))) |> compute
+function cell3(c: Array<Float64 like SymIdx<3, Station>>, i: Nat<Station>, j: Nat<Station>, k: Nat<Station>) = c(i, j, k)
+function cell3a(c: Array<Float64 like AntisymIdx<3, Station>>, i: Nat<Station>, j: Nat<Station>, k: Nat<Station>) = c(i, j, k)
+function herm(x: Array<Complex128 like Station, Time>) = gram(x, x)
+function same(c: Array<Float64 like SymIdx<2, Station>>) = c
+function same_herm(c: Array<Complex128 like HermitianIdx<Station>>) = c
+function halved(c: Array<Float64 like SymIdx<2, Station>>) = c * 0.5
+function both(c: Array<Float64 like SymIdx<2, Station>>) = (c * 2.0, c, extents(c))
+function written_out(c: Array<Float64 like SymIdx<2, Station>>) = decompact(c, 0)
+function layers(c: Array<Float64 like SymIdx<2, Station>, Time>) = c * 2.0
+function steps(c: Array<Float64 like Time, SymIdx<2, Station>>) = c * 2.0
+function step_cell(c: Array<Float64 like Time, SymIdx<2, Station>>, t: Nat<Time>, i: Nat<Station>, j: Nat<Station>) = c(t, i, j)
+function layer_cell(c: Array<Float64 like AntisymIdx<2, Station>, Time>, i: Nat<Station>, j: Nat<Station>, t: Nat<Time>) = c(i, j, t)
+function total4(c: Array<Float64 like SymIdx<2, Four>>) -> Float64 = reduce(c, (+), axes = 2)
+function weigh(c: Array<Float64 like SymIdx<2, Station>>, x: Array<Float64 like Station, Time>) = c
+function poke(c: mut Array<Float64 like SymIdx<2, Station>>, i: Nat<Station>, j: Nat<Station>, v: Float64) = { c(i, j) = v; c }
+function poke_other(c: mut Array<Float64 like SymIdx<2, Station>>, d: Array<Float64 like SymIdx<2, Station>>) = { c((0 : Station), (0 : Station)) = 0.0; d * 1.0 }
+
+// a callee's own `n` in the result's type: the first argument's length, whatever the caller's `n` is
+function first_of(x: Array<Float64 like Idx<n>>, y: Array<Float64 like Idx<k>>) = x * 1.0
+function first_through(x: Array<Float64 like Idx<m>>, y: Array<Float64 like Idx<n>>) = first_of(x, y)
+
+// a declaration that names the wrong axis, and one that names the right one
+function mislabelled(x: Array<Float64 like Station, Time>) -> Array<Float64 like SymIdx<2, Time>> = cross(x, x)
+function labelled(x: Array<Float64 like Station, Time>) -> Array<Float64 like SymIdx<2, Station>> = cross(x, x)
