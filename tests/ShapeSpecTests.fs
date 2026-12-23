@@ -37,7 +37,7 @@ let private cppOfSource (testName: string) (src: string) : Result<string, string
     try
         match lower src with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir testName))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 /// The multi-module twin. `lowerMultiSource` is the only door to a program with
@@ -46,7 +46,7 @@ let private cppOfModules (testName: string) (sources: (string * string) list) : 
     try
         match lowerMultiSource sources with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir testName))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 // ---------------------------------------------------------------------------
@@ -386,7 +386,7 @@ let private lambdaCloneCountOf (cpp: string) =
     cpp.Split('\n')
     |> Array.filter (fun l ->
         let l = l.Trim()
-        l.StartsWith "double __lambda_" && l.Contains "_shape_" && l.EndsWith "{")
+        l.StartsWith "static double __lambda_" && l.Contains "_shape_" && l.EndsWith "{")
     |> Array.length
 
 let private runLambdaCapCase (name: string) (envValue: string option) (expected: int) =

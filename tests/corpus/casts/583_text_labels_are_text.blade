@@ -1,0 +1,26 @@
+// TEST: Text labels of a range and of an array are text
+// ============================================================================
+// What a text label IS good for, beside the refusals of casts/571-582: it is
+// returned and printed as its text, compared with text and with another label
+// (in the text's order, not the declaration's -- P declares "b" first), joined
+// by a generic callee, and used to subscript an array over its EnumIdx.
+// ============================================================================
+type P = EnumIdx<["b", "a"]>
+let labels: Array<P like Idx<3>> = ["a", "b", "a"]
+let w: Array<Float64 like P> = [5.0, 6.0]
+let is_b = method_for(labels) <@> lambda(c) -> c == "b" |> compute
+// EXPECT: is_b = [false, true, false]
+let picked = method_for(labels) <@> lambda(c) -> if c == "a" then w(c) else 0.0 |> compute
+// EXPECT: picked = [6.0, 0.0, 6.0]
+let texts = method_for(range<P>) <@> lambda(i) -> i |> compute
+// EXPECT: texts = ["b", "a"]
+let same = method_for(range<P>, range<P>) <@> lambda(i, j) -> i == j |> compute
+// EXPECT: same = [[true, false], [false, true]]
+let ordered = method_for(range<P>, range<P>) <@> lambda(i, j) -> i < j |> compute
+// EXPECT: ordered = [[false, false], [true, false]]
+function before(v, w) = v < w
+let ordered_g = method_for(range<P>, range<P>) <@> lambda(i, j) -> before(i, j) |> compute
+// EXPECT: ordered_g = [[false, false], [true, false]]
+function twice(v) = v + v
+let doubled = method_for(range<P>) <@> lambda(i) -> twice(i) |> compute
+// EXPECT: doubled = ["bb", "aa"]

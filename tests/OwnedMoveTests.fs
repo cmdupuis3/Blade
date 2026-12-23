@@ -81,7 +81,7 @@ let runOwnedMoveTests () : BlockResult =
             | Error e -> ignore (Effects.Decisions.drain ()); Error ("lower: " + e)
             | Ok ir ->
                 stemN <- stemN + 1
-                let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir $"om_{stemN}"
+                let (cpp, _) = withUncalled (fun () -> CodeGen.genSelfContainedProgramFromIR ir $"om_{stemN}")
                 CodeGen.takeUnhandledIRNodeDiagnostics () |> ignore
                 Ok (cpp.Replace("\r\n", "\n"), Effects.Decisions.drain ())
         with ex ->

@@ -1516,7 +1516,9 @@ verdict and the value are the same whether the operand's type is written
 `range<I>`) (G289). An integer annotation drops the index type as an
 annotation drops a unit -- `let p: Int64 = i + 1`, `-> Int64 = i` -- and
 the value is then a plain integer (an integer enters `I` only through the
-cast below). Comparisons (`i < j`, `i == j`) are Bools. Beside a
+cast below; a value of an integer `EnumIdx` gives its written value, and an
+array of them under an integer element type is refused: write `Int64(xs)`).
+Comparisons (`i < j`, `i == j`) are Bools. Beside a
 float, a Bool or another non-integer the index value is refused exactly as
 an integer is (BL3020 for a float; `Float64(i)` is the conversion). A
 position keeps its type for the nominal rule: into a slot of that same type
@@ -1582,7 +1584,32 @@ arithmetic section and `prodsum` over an array of R values
 names a written value, as a literal of type `R` does); a lambda value or a
 named function used as the kernel of a map over R values (it meets written
 values); a numeric parameter slot, at the top of an argument or as a component
-of a tuple argument. A GENERIC callee whose body observes its parameter's
+of a tuple argument. A parameter annotated as an integer that names no index
+type (`n: Int64`, `n: Nat<_>`) is such a slot in a kernel too, whatever hands
+it the value -- a range, an array of R values, a `zip`, a `>>@` stage, a mask
+predicate, a sort key: `method_for(range<R>) <@> lambda(n: Int64) -> n * 2`
+doubles the written values. A parameter declared an ARRAY of such integers
+(`Array<Int64 like ..>`, `Array<Nat<_> like ..>`) is handed the array's written
+values, `Int64(xs)`; the call is refused, BL4003, for a `mut` parameter, a
+callee with a `comm` / `anticomm` clause, or an array that is not dense. A
+`Nat<_>` value is therefore a plain integer: where it subscripts an axis over R
+or is named R (a `let` or an assignment of that type, a `Nat<R>` parameter) it
+is a written value, looked up (BL8006 if it is none of R's), and where it is
+named any other index type it is checked like an `Int64`: a `Nat<_>` parameter
+is never proven. Beside a value of R in one place (two branches of an `if`, two
+cells of a literal) it is refused, BL4003, and so are the two pairings that
+have no single value to observe: a fold kernel whose elements are declared
+such integers, over values of R (BL3001 for one declared `Int64`), and a
+function that takes or answers such an integer where one over R is expected,
+or the reverse.
+The written value of a String label is TEXT, so a use
+that wants a number refuses the label, as it refuses any String: a numeric
+cast (`Int64(p)`, `Float64(range<P>)`) is BL3019; an integer parameter or
+annotation, a comparison with a number, a negation and `prodsum` are BL3001;
+a subscript into an unnamed axis, or an axis of another type, is BL4003. The
+position behind the label is never the answer: compare the label with text,
+subscript an array over its type by it, or iterate a plain `Idx<n>` where a
+position is wanted. A GENERIC callee whose body observes its parameter's
 values -- arithmetic, a comparison, a cast, an intrinsic, a fold, prodsum, a
 sort key -- is handed a SCALAR of R as its written value, `Int64(r)`; handed an
 ARRAY of R values, the call is the call of the callee's ARRAY INSTANCE (§4.3):
@@ -1653,7 +1680,14 @@ through a variable-less array expression of runtime extent, a runtime-extent pla
 beside a compact or sparse slot, and the anonymous ascription `(5 : Idx<3>)` itself,
 whose READS are checked but not the ascription). A plain slot beside a structured one (a compact
 group read by its flat coordinates, a compound or sparse tuple key) is judged
-the same way against its static extent. Compact, compound, sparse and ragged
+the same way against its static extent. The axis of a PER-GROUP RESULT --
+`let s = method_for(gv) <@> lambda(r) -> reduce(r, (+)) |> compute` over a
+`group_by`, a partial fold of the grouped value, `extents(gk)` -- is an anonymous
+slot too, counted by position: 0 .. the number of groups - 1. A value of an
+`EnumIdx` type, integer or text, does not index it (BL4003): the value is a key,
+as it is in `gv(p)`, and the axis has no keys. State the key type,
+`let s: Array<Float64 like R> = ...`, and `s(p)` reads p's group; a position is a
+plain integer. Compact, compound, sparse and ragged
 slots keep their own disciplines (a compact group's LITERAL coordinates are range-checked at
 compile time, each against the group's extent); compiler-synthesized buffers and indices (`let rec`
 prefixes, which read zero past the prefix by design, reduce desugars, AD
@@ -4227,7 +4261,9 @@ the base case; together they characterize when the two entry points coincide.
     `zero` at a sum type -- or at a composite with such a part, or with an
     array part whose shape is not static -- is refused (BL7004 in code
     generation, the same refusal in the interpreter).
-- `guard(p, c)` — `c` if p, else zeros of c's shape; `guard(p, guard(q, c)) ≡
+- `guard(p, c)` — `c` if p, else zeros of c's shape. `p` is one `Bool`, as the
+  condition of an `if` is: a number, a String, a tuple, a function or an array (a
+  mask included) is BL3001. `guard(p, guard(q, c)) ≡
   guard(p && q, c)`; exhaustive guards compose to plain choice.
 - `c₁ <|> c₂` — first non-zero; associative, idempotent, `M <@> zero` is the
   identity.

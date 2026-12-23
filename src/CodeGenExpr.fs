@@ -420,11 +420,16 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
     // table an integer EnumIdx observation reads (Zonk.posToKey, F5), or a
     // user's inline lookup: a constant table read in O(1) -- an inline array
     // literal has no expression rendering otherwise (BL7001), and a lift
-    // would allocate it per evaluation.
+    // would allocate it per evaluation. A table of TEXT is the label table of a
+    // string EnumIdx (Zonk.labelRead).
     | IRIndex (IRArrayLit (elems, at), [ p ], _)
         when at.IndexTypes.Length = 1 && not elems.IsEmpty
-             && (match stripUnits at.ElemType with IRTScalar (ETInt64 | ETInt32 | ETFloat64 | ETFloat32) -> true | _ -> false)
-             && elems |> List.forall (function IRLit (IRLitInt _) | IRLit (IRLitFloat _) -> true | _ -> false) ->
+             && (match stripUnits at.ElemType with
+                 | IRTScalar (ETInt64 | ETInt32 | ETFloat64 | ETFloat32) ->
+                     elems |> List.forall (function IRLit (IRLitInt _) | IRLit (IRLitFloat _) -> true | _ -> false)
+                 | IRTScalar ETString | IRTIdxTagged (IRTScalar ETString, _) ->
+                     elems |> List.forall (function IRLit (IRLitString _) -> true | _ -> false)
+                 | _ -> false) ->
         renderLiteralTableRead subst names elems at p
     | ExprShape (children, rebuild)
         when children |> List.exists (function GatherTeardown _ -> true | _ -> false)
@@ -458,7 +463,12 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         if isComplexType (inferExprType e) then $"""{(complexFnName "conj")}({inner})"""
         else inner
     | IRUnaryOp (op, e) ->
-        renderUnaryOpTyped op (inferExprType e) (exprToCppCore subst names e)
+        // A cast the nest renderer spells itself (reference equality, see
+        // SubstMap): `Float64(i)` of a loop counter proved to fit an Int32
+        // (CodeGenLoopNest.counterCastSubst).
+        (match trySubst subst expr with
+         | Some spelled -> spelled
+         | None -> renderUnaryOpTyped op (inferExprType e) (exprToCppCore subst names e))
     | IRIf (cond, thenBr, elseBr) ->
         $"({(exprToCppCore subst names cond)} ? {(exprToCppCore subst names thenBr)} : {(exprToCppCore subst names elseBr)})"
     | IRTuple exprs ->
@@ -497,8 +507,15 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
     | IRFieldAccess (obj, field) ->
         $"{(exprToCppCore subst names obj)}.{field}"
     | IRStructLit (typeName, fields) ->
-        let fieldInits = fields |> List.map (fun (fname, e) -> 
-            $".{fname} = {(exprToCppCore subst names e)}") |> String.concat ", "
+        // Positional: C++17 has no designated initializers. Every struct
+        // literal's fields are in DECLARATION order (the checker and the static
+        // evaluator order them), and a misplaced one of the same type would be a
+        // silent wrong value, so the order is checked where the declaration is known.
+        (match IR.tryLookupStructFieldsByName typeName with
+         | Some decl when List.map fst decl <> List.map fst fields ->
+             Blade.Failure.internalError "C++ generator" $"a literal of struct '{typeName}' whose fields are not in declaration order"
+         | _ -> ())
+        let fieldInits = fields |> List.map (fun (_, e) -> exprToCppCore subst names e) |> String.concat ", "
         $$"""{{(Blade.Types.TypeOrigins.cppName typeName)}} { {{fieldInits}} }"""
     // PM44 (keyed-cell projection): a literal keyed read of a projected
     // `.read` renders as the cell its sweep retained.
@@ -719,6 +736,11 @@ and private renderLiteralTableRead (subst: SubstMap) (names: Map<IRId, string>) 
     if elems |> List.forall (function IRLit (IRLitInt _) -> true | _ -> false) then
         let ks = elems |> List.map (function IRLit (IRLitInt k) -> $"{k}LL" | _ -> "0LL") |> String.concat ", "
         $"blade_arith::key_table<{ks}>::tab[{pStr}]"
+    // A table of text is built once, at its first read. (Call-shaped: a function
+    // that reads one keeps its frame.)
+    elif elems |> List.forall (function IRLit (IRLitString _) -> true | _ -> false) then
+        let cells = elems |> List.map (exprToCppCore subst names) |> String.concat ", "
+        $"[](int64_t __p) -> const std::string& {{ static const std::string __tab[] = {{ {cells} }}; return __tab[__p]; }}({pStr})"
     else
         let elemStr = elemTypeToCpp at.ElemType
         let cells = elems |> List.map (exprToCppCore subst names) |> String.concat ", "

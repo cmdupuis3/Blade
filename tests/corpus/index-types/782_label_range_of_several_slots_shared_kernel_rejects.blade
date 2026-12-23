@@ -1,0 +1,11 @@
+// TEST: A stored kernel over a range of several slots, one of labels (rejects)
+// A kernel object that is a value takes labels, and a range over several
+// coordinates is no single array of them: the kernel is written at the apply
+// (index-types/770).
+// ERROR: BL4003
+// ERROR-CONTAINS: a range over several coordinates
+type P = EnumIdx<["a", "b"]>
+type I = Idx<3>
+let x: Array<Float64 like P> = [1.5, 2.5]
+let k = object_for(lambda(i: Nat<P>, j: Nat<I>) -> x(i) * Float64(j))
+let y = k <@> range<P, I> |> compute

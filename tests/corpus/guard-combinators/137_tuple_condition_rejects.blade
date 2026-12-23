@@ -1,0 +1,8 @@
+// TEST: A tuple as the condition of a guard (rejects)
+// The condition of a guard is one Bool (formalism 10.4). The tuple of two Bools
+// passed the type check.
+// ERROR: BL3001 @ 7:15-7:18
+// ERROR-CONTAINS: the condition of a `guard` must be one Bool
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let two = (true, false)
+let r = guard(two, xs) |> compute

@@ -1546,6 +1546,18 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
             [lowerIndexType env position ty]
     | _ -> [lowerIndexType env position ty]
 
+/// The labels of the STRING-valued EnumIdx a tag names (through `type A = P`
+/// aliases), in declaration (= ordinal) order.
+let textEnumLabelsOfTag (env: TypeEnv) (tag: string) : string list option =
+    let rec go (fuel: int) (t: string) =
+        if fuel <= 0 then None else
+        match Map.tryFind t env.TypeDefs with
+        | Some (TDIEnumIdx (_, _, values, _)) when not values.IsEmpty && EnumValue.allString values ->
+            Some (values |> List.choose (function EVString s -> Some s | _ -> None))
+        | Some (TDIAlias (IRTIdxTagged (_, IRefNamed t2))) when t2 <> t -> go (fuel - 1) t2
+        | _ -> None
+    go 16 tag
+
 /// Decide the element type for a virtual array iterating over a given
 /// index: the element values produced ARE positions in the indexed space,
 /// so they carry that space's tag when it has a user-named identity
@@ -1553,8 +1565,13 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
 /// the iteration-tagging hook (section 4.18 indirect): `range<LatIdx> <@>
 /// lambda(i) -> A(i)` typechecks under step 5's tag rule because i inherits
 /// `Nat<LatIdx>` here, with no manual annotation needed.
-let elemTypeForIterationIndex (idx: IRIndexType) : IRType =
+/// A value of a STRING EnumIdx is one of its labels (formalism 3.10), so its
+/// type is the text its cells hold; `Zonk` hands the kernel the ordinal the loop
+/// counts and reads the label where the value is observed (LABEL ORDINALS there).
+let elemTypeForIterationIndex (env: TypeEnv) (idx: IRIndexType) : IRType =
     match idx.Tag with
+    | Some name when (textEnumLabelsOfTag env name).IsSome ->
+        IRTIdxTagged (IRTScalar ETString, IRefNamed name)
     | Some name when name.StartsWith("__halowin|") ->
         // Halo window param: the kernel receives this as `w`, and w(o) neighbor
         // reads dispatch on the "__halowin|" tag (offsets + inner name encoded
@@ -1567,14 +1584,15 @@ let elemTypeForIterationIndex (idx: IRIndexType) : IRType =
 
 /// A restricted product carries one provenance per field, even when two
 /// factors have the same extent. Other multi-component slots share one base.
-let iterationComponentTypes (idx: IRIndexType) =
+let iterationComponentTypes (env: TypeEnv) (idx: IRIndexType) =
     match idx.Extent with
     | IRSparseKeys (SkDomain p) ->
         p.Levels |> List.map (fun l ->
             match l.Axis with
+            | Some axis when (textEnumLabelsOfTag env axis).IsSome -> IRTIdxTagged (IRTScalar ETString, IRefNamed axis)
             | Some axis -> IRTIdxTagged (IRTScalar ETInt64, IRefNamed axis)
             | None -> IRTScalar ETInt64)
-    | _ -> List.replicate idx.Rank (elemTypeForIterationIndex idx)
+    | _ -> List.replicate idx.Rank (elemTypeForIterationIndex env idx)
 
 // Co-iteration shape agreement (multi-axis co-iteration)
 

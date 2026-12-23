@@ -1,0 +1,18 @@
+// TEST: A literal pattern over a label names one of the labels
+// The text twin of index-types/632: the scrutinee is a label read out of a
+// column, a label a range iterates, or a cell a column feeds the kernel.
+type P = EnumIdx<["a", "b"]>
+type I = Idx<3>
+let x: Array<Float64 like P> = [1.5, 2.5]
+let c: Array<P like I> = ["b", "a", "b"]
+let cell = match c(0) with
+    | "a" -> 1.0
+    | "b" -> 2.0
+    | _ -> 3.0
+// EXPECT: cell = 2.0
+let ranged = method_for(range<P>) <@> lambda(i) -> { match i with | "a" -> 1.0 | _ -> x(i) } |> compute
+// EXPECT: ranged = [1.0, 2.5]
+let slots = method_for(range<P, I>) <@> lambda(i, j) -> { match i with | "a" -> x(i) | _ -> Float64(j) } |> compute
+// EXPECT: slots = [[1.5, 1.5, 1.5], [0.0, 1.0, 2.0]]
+let column = method_for(c) <@> lambda(l) -> { match l with | "b" -> 10.0 | _ -> 20.0 } |> compute
+// EXPECT: column = [10.0, 20.0, 10.0]

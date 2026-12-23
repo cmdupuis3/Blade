@@ -1,0 +1,11 @@
+// TEST: a self-recursive function with a capture, called per cell
+// B5: a closure whose own body names it cannot be `auto` (the name has no type
+// inside its initializer), so it keeps std::function; its caller, which is not
+// recursive, does not.
+let base: Int64 = 3
+function climb(n: Int64) -> Int64 = if n <= 0 then base else n + climb(n - 1)
+function twice(n: Int64) -> Int64 = climb(n) * 2 + base
+let ns: Array<Int64 like Idx<4>> = [0, 1, 2, 5]
+let ys = method_for(ns) <@> lambda(n) -> twice(n) |> compute
+// climb = 3, 4, 6, 18
+// EXPECT: ys = [9, 11, 15, 39]

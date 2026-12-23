@@ -3722,14 +3722,14 @@ let private cliSmokeNames (ctx: CliSmokeContext) : unit =
                 + "let s = reduce(method_for(range<Band>) <@> lambda(i, j) -> phi(i, j) * x((i : Nx)), (+))\n")
             let (code, out, err) = spawn dir [ "emit"; "c.blade" ]
             // A function's body follows its definition line: a file-scope
-            // `double gen(...) {`, or -- for one that reads a module binding,
+            // `static double gen(...) {`, or -- for one that reads a module binding,
             // like `phi` reading `w` -- a main-local `... phi = [&](...) -> double {`.
             let cppLine (fn: string) =
                 let lines = out.Split('\n')
                 lines
                 |> Array.tryFindIndex (fun l ->
                     let t = l.Trim()
-                    t.EndsWith "{" && (t.StartsWith $"double {fn}(" || t.Contains $" {fn} = [&]("))
+                    t.EndsWith "{" && (t.StartsWith $"static double {fn}(" || t.Contains $" {fn} = [&]("))
                 |> Option.map (fun i -> lines[i + 1 .. min (lines.Length - 1) (i + 4)] |> String.concat "\n")
                 |> Option.defaultValue ""
             let phiCpp, genCpp = cppLine "phi", cppLine "gen"
@@ -7171,9 +7171,12 @@ let internal testKeyTable : TestKeyRow list =
           Blocks
             [ Blade.Tests.LinAlgTests.runLinAlgEmissionTests
               Blade.Tests.LinAlgTests.runLinAlgProbeTests
+              Blade.Tests.LinAlgTests.runLinAlgEmptyTests
               Blade.Tests.LinAlgTests.runSyrkTileTests
               Blade.Tests.LinAlgTests.runRowContractionTileTests
               Blade.Tests.LinAlgTests.runBlasTierTests ] }
+      // Zero rows / columns on the BLAS and LAPACK adapters alone.
+      { Keys = [ "linalg-empty" ]; Run = Blocks [ Blade.Tests.LinAlgTests.runLinAlgEmptyTests ] }
       // The antisym-pair and rank-3 simplex tiles alone: emission routes,
       // raw-bit vs the serial forms (contract=off) and the one-fma chains
       // (contract=fast), vfmadd census.
@@ -7228,6 +7231,8 @@ let internal testKeyTable : TestKeyRow list =
       // The precompiled prelude (Build.fs, BLADE_PCH): built at the second
       // sighting, used after, and a compile that fails with it re-run without.
       { Keys = [ "pch" ]; Run = Blocks [ Blade.Tests.PchTests.runPchTests ] }
+      // nvcc's contraction flag and the clang stamp (Build.fs): no compiler runs.
+      { Keys = [ "build-lines" ]; Run = Blocks [ Blade.Tests.BuildLineTests.runBuildLineTests ] }
       // Gap G92: a reassigned array frees its previous pool (owned move).
       { Keys = [ "owned-move"; "ownedmove" ]; Run = Blocks [ Blade.Tests.OwnedMoveTests.runOwnedMoveTests ] }
       // The private memo v1's plan (decision-6 round, L13): each witness of

@@ -1,0 +1,42 @@
+// TEST: A label a range iterates subscripts an array over its type
+// ============================================================================
+// Formalism 3.10: `range<P>` iterates P's written values, and one of them
+// subscripts an array over P directly. Over TEXT labels the C++ lane declared
+// the kernel's parameter as the label and handed it to the subscript, so every
+// map here was an internal error (BL9002) after passing the type check.
+// ============================================================================
+type P = EnumIdx<["a", "b"]>
+type Q = EnumIdx<["u", "v", "w"]>
+type I = Idx<3>
+let x: Array<Float64 like P> = [1.5, 2.5]
+let q: Array<Float64 like Q> = [1.0, 2.0, 3.0]
+let v: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let m: Array<Float64 like I, P> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+let r: Array<Float64 like P, I> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let s: Array<Float64 like P, P> = [[1.0, 2.0], [3.0, 4.0]]
+
+let only = method_for(range<P>) <@> lambda(i) -> x(i) * 2.0 |> compute
+// EXPECT: only = [3.0, 5.0]
+let slots = method_for(range<P, I>) <@> lambda(i, j) -> x(i) * Float64(j) |> compute
+// EXPECT: slots = [[0.0, 1.5, 3.0], [0.0, 2.5, 5.0]]
+let beside = method_for(range<P>, v) <@> lambda(i, c) -> x(i) * c |> compute
+// EXPECT: beside = [[1.5, 3.0, 4.5], [2.5, 5.0, 7.5]]
+let two = method_for(range<P>, range<Q>) <@> lambda(i, j) -> x(i) - q(j) |> compute
+// EXPECT: two = [[0.5, -0.5, -1.5], [1.5, 0.5, -0.5]]
+let inner = method_for(range<I>, range<P>) <@> lambda(j, i) -> m(j, i) + x(i) |> compute
+// EXPECT: inner = [[2.5, 4.5], [4.5, 6.5], [6.5, 8.5]]
+let rows = method_for(range<P>) <@> lambda(i) -> reduce(r(i), (+)) |> compute
+// EXPECT: rows = [6.0, 15.0]
+let curried = method_for(range<P>, range<P>) <@> lambda(i, j) -> s(i)(j) - s(j, i) |> compute
+// EXPECT: curried = [[0.0, -1.0], [1.0, 0.0]]
+let named = method_for(range<P>) <@> lambda(i) -> { let j = i; let k = j; x(k) * 2.0 } |> compute
+// EXPECT: named = [3.0, 5.0]
+let moved = method_for(range<P>) <@> lambda(i) -> { let mut j = i; x(j) } |> compute
+// EXPECT: moved = [1.5, 2.5]
+let captured = method_for(range<P>) <@> lambda(i) -> { let h = lambda(c) -> c * x(i); h(2.0) } |> compute
+// EXPECT: captured = [3.0, 5.0]
+// the larger of the two cells: 1.5 only where both labels are "a"
+let chosen = method_for(range<P>, range<P>) <@> lambda(i, j) -> x(if x(i) > x(j) then i else j) |> compute
+// EXPECT: chosen = [[1.5, 2.5], [2.5, 2.5]]
+let bound = method_for(range<P>) <@> lambda(i) -> match i with | k -> x(k) |> compute
+// EXPECT: bound = [1.5, 2.5]

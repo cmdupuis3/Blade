@@ -1,0 +1,10 @@
+// TEST: Integer labels inside an array or a tuple read as wildcard integers (rejects)
+// `(codes : Array<Nat<_> like ..>)` summed the positions. An annotation has no
+// place to produce the written values inside a value it only names.
+// ERROR: BL4003 @ 7:21
+// ERROR: BL4003 @ 9:13
+type R = EnumIdx<[10, 20]>
+let codes: Array<R like Idx<3>> = [20, 10, 20]
+let total = reduce((codes : Array<Nat<_> like Idx<3>>), (+))
+let pair = (codes(0), codes(1))
+let read = (pair : (Nat<_>, Nat<_>))

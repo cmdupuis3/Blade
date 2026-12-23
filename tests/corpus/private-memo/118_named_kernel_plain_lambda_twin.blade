@@ -1,6 +1,6 @@
 // TEST: private-memo 118 a named function kernel and its lambda twin read the slot alike
 // Decision-6 round, the review's cost defect (lane c): a main-local callable that reads a deferred map and is named only
-// as a call's head binds as a plain C++ lambda (CodeGenState.PlainCallables), so the named kernel `k2` costs
+// as a call's head binds as a plain C++ lambda (CodeGen.settleCallables), so the named kernel `k2` costs
 // what the lambda twin costs. Same values with the optimizer gates off, in the LLVM lane and the interpreter.
 type I = Idx<6>
 let xs = Float64(0..6) * 0.5

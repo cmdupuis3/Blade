@@ -473,7 +473,7 @@ and inferExprInner (env: TypeEnv) (expr: Expr) : TypeResult<TypedExpr> =
         inferDotDotRange env lo hi
     | ExprKind.ExprReverse idxTy ->
         let idx = lowerIndexType env 0 idxTy
-        let elemType = elemTypeForIterationIndex idx
+        let elemType = elemTypeForIterationIndex env idx
         Ok (mkTyped (TExprReverse idx) (mkVirtualArrayArrow [idx] elemType))
 
     | ExprKind.ExprHalo (innerTy, offsetsExpr) ->
@@ -484,7 +484,7 @@ and inferExprInner (env: TypeEnv) (expr: Expr) : TypeResult<TypedExpr> =
         // are re-derived from the tags at loop building.
         haloSlotsOf env innerTy offsetsExpr
         |> Result.map (fun slots ->
-            mkTyped (TExprRange slots) (mkVirtualArrayArrow slots (elemTypeForIterationIndex (List.last slots))))
+            mkTyped (TExprRange slots) (mkVirtualArrayArrow slots (elemTypeForIterationIndex env (List.last slots))))
 
     // ---- Zip / Stack ----
     | ExprKind.ExprZip exprs ->
@@ -507,8 +507,18 @@ and inferExprInner (env: TypeEnv) (expr: Expr) : TypeResult<TypedExpr> =
             Ok (mkTyped (TExprRead tE) tE.Type))
     | ExprKind.ExprGuard (cond, body) ->
         inferExpr env cond |> Result.bind (fun tC ->
+        // The condition is ONE Bool, as an `if`'s is (inferIfExpr). Left
+        // unchecked, a number went through C++ truthiness, a FUNCTION was a
+        // non-null pointer (always true) and an array reached g++. An open
+        // condition (an unannotated parameter) becomes a Bool here, so its
+        // callers are judged.
+        if cond.Span.StartLine > 0 then setCurrentExprSpan cond.Span
+        unify env.Shared.Subst (IRTScalar ETBool) tC.Type
+        |> Result.mapError (fun _ ->
+            TypeMismatchErr $"the condition of a `guard` must be one Bool, and this one has type {ppIRType (env.Shared.Subst.Resolve tC.Type)}: write a comparison or a Bool value, and call a function to get its answer")
+        |> Result.bind (fun () ->
         inferExpr env body |> Result.bind (fun tB ->
-            Ok (mkTyped (TExprGuard (tC, tB)) tB.Type)))
+            Ok (mkTyped (TExprGuard (tC, tB)) tB.Type))))
     
     // mask(array, pred) -- construct the Bool PRESENCE array over the source's
     // own index space: m(i) = pred(A(i)). mask is the predicate-driven mask
@@ -1803,7 +1813,7 @@ and inferRangeExpr (env: TypeEnv) (idxTys: TypeExpr list) (expr: Expr) : TypeRes
     // element type).
     let elemType =
         match List.tryLast idxs with
-        | Some i -> elemTypeForIterationIndex i
+        | Some i -> elemTypeForIterationIndex env i
         | None -> IRTScalar ETInt64
     return mkTyped (TExprRange idxs) (mkVirtualArrayArrow idxs elemType) }))
 
@@ -2083,11 +2093,7 @@ and inferSortExpr (env: TypeEnv) (array: Expr) (key: Expr) : TypeResult<TypedExp
                 // Same unification, same reason, as inferMask's predicate
                 // param; a named-function key already carries declared
                 // params, so only the lambda arm needs it.
-                let unifyKeyParam =
-                    match tKey.Kind with
-                    | TExprLambda info when info.Params.Length = 1 ->
-                        unify env.Shared.Subst (info.Params[0].Type) arrTy.ElemType
-                    | _ -> callableRefParamMeetsCells env tKey arrTy.ElemType
+                let unifyKeyParam = cellParamMeets env tKey arrTy.ElemType
                 // THE KEY'S RESULT TYPE (gap G126; docs/features/sql.md
                 // section 9): a real, integer, Bool or String scalar --
                 // the types sort's total preorder is written for, in
@@ -3027,11 +3033,7 @@ and inferMask (env: TypeEnv) array pred : TypeResult<TypedExpr> =
             // type into the standalone-lifted function signature and
             // the body's operator/field-access positions resolve
             // against the real element type.
-            let unifyPredParam =
-                match tPred.Kind with
-                | TExprLambda info when info.Params.Length = 1 ->
-                    unify env.Shared.Subst (info.Params[0].Type) arrTy.ElemType
-                | _ -> callableRefParamMeetsCells env tPred arrTy.ElemType
+            let unifyPredParam = cellParamMeets env tPred arrTy.ElemType
             unifyPredParam |> Result.bind (fun () ->
                 // (F2: and its field reads / tuple projections of that
                 // parameter take their types: `lambda(q) -> q.ok`)
@@ -3346,6 +3348,9 @@ and inferNumericCast (env: TypeEnv) (span: Span) (name: string) (target: ElemTyp
               | _ -> ())
          | _ -> ())
         let resolved = env.Shared.Subst.Resolve tArg.Type
+        match textLabelCastRefusal env name resolved with
+        | Some e -> Error e
+        | None ->
         let mkCast (resTy: IRType) =
             Ok (mkTypedSpan (TExprUnaryOp (OpCast name, tArg)) resTy span)
         let scalarResult (units: UnitSig option) =
@@ -3890,21 +3895,21 @@ and inferApplyKernelSide (env: TypeEnv) (left: Expr) (right: Expr) (mode: BinOpM
             let ops = match right.Kind with ExprKind.ExprTuple es -> es | _ -> [ right ]
             if ops.Length = parms.Length then
                 let hints = ops |> List.map (operandElemHint env)
-                // R3: an operand of integer EnumIdx keys SEEDS its
-                // parameter R (as a method former's lambda is seeded), so
-                // the body's arithmetic observes the key. A let-bound
+                // R3: an operand of EnumIdx values SEEDS its parameter
+                // R (as a method former's lambda is seeded), so the
+                // body observes the written value: an integer in
+                // arithmetic, a label in a match. A let-bound
                 // lambda VALUE used as `object_for(k)` arrives here too,
                 // its source substituted into the kernel position.
                 let seeds =
                     ops |> List.map (fun (o: Expr) ->
                         match o.Kind with
-                        | ExprKind.ExprRange [ TyNamed (n, []) ] when (intEnumKeysOfTag env n).IsSome ->
-                            Some (IRTIdxTagged (IRTScalar ETInt64, IRefNamed n))
+                        | ExprKind.ExprRange [ TyNamed (n, []) ] -> enumValueTypeOf env n
                         | ExprKind.ExprVar v ->
                             (match lookupVar v env with
                              | Some vi ->
                                  (match IR.stripUnits (env.Shared.Subst.Resolve vi.Type) with
-                                  | ArrayElem at when at.IndexTypes.Length = 1 && intEnumValueType env at.ElemType ->
+                                  | ArrayElem at when at.IndexTypes.Length = 1 && (enumValueTypeOfElem env at.ElemType).IsSome ->
                                       Some (env.Shared.Subst.Resolve at.ElemType)
                                   | _ -> None)
                              | None -> None)
@@ -4088,6 +4093,15 @@ and inferApplySeededKernel (env: TypeEnv) (left: Expr) (right: Expr) : TypeResul
         | ExprKind.ExprUnaryOp (OpNeg, _) -> Some [ e ]
         | ExprKind.ExprTuple es -> Some es
         | _ -> None
+    // A range over several coordinates, one of them a string EnumIdx, feeds one
+    // parameter per coordinate: `range<P, I>` seeds as `range<P>, range<I>` do.
+    let perCoordinate (o: Expr) =
+        match o.Kind with
+        | ExprKind.ExprRange tys
+                when tys.Length > 1
+                     && tys |> List.exists (function TyNamed (n, []) -> (textEnumLabelsOfTag env n).IsSome | _ -> false) ->
+            tys |> List.map (fun t -> { o with Kind = ExprKind.ExprRange [ t ] })
+        | _ -> [ o ]
     // G114: a STORED method former (`let loop = method_for(a)`, then
     // `loop <@> lambda ..`) hints its arrays' elements.
     let storedLoopHints (nParams: int) =
@@ -4127,7 +4141,7 @@ and inferApplySeededKernel (env: TypeEnv) (left: Expr) (right: Expr) : TypeResul
                   | _ -> None)
              | None -> None)
         | _ -> None
-    match operandsOf left, right.Kind with
+    match operandsOf left |> Option.map (List.collect perCoordinate), right.Kind with
     // R3: a NAMED function kernel over R keys (`method_for(codes) <@>
     // inc`): its eta wrapper `lambda(__k) -> inc(__k)` is typed with
     // the wrapper's parameter SEEDED as R, so the call inside it hands
@@ -4142,18 +4156,19 @@ and inferApplySeededKernel (env: TypeEnv) (left: Expr) (right: Expr) : TypeResul
         Some (inferLambdaHinted env parms wc body [] (storedLoopHints parms.Length).Value)
     | Some operands, ExprKind.ExprLambda (parms, wc, body)
             when parms.Length = operands.Length ->
-        let rTag (n: string) =
-            if (intEnumKeysOfTag env n).IsSome then Some (IRTIdxTagged (IRTScalar ETInt64, IRefNamed n)) else None
         let seedOf (o: Expr) =
             match o.Kind with
-            | ExprKind.ExprRange [ TyNamed (n, []) ] -> rTag n
+            | ExprKind.ExprRange [ TyNamed (n, []) ] -> enumValueTypeOf env n
             | ExprKind.ExprVar v ->
                 (match lookupVar v env with
                  | Some vi ->
                      (match IR.stripUnits (env.Shared.Subst.Resolve vi.Type) with
                       | ArrayElem at when at.IndexTypes.Length = 1 ->
                           (match IR.stripUnits (env.Shared.Subst.Resolve at.ElemType) with
-                           | IntTaggedIndex n -> rTag n
+                           | IntTaggedIndex n -> enumValueTypeOf env n
+                           // ...a column of labels too: its literal
+                           // patterns and branches are labels.
+                           | IRTIdxTagged (IRTScalar ETString, IRefNamed _) -> enumValueTypeOfElem env at.ElemType
                            // G110 (round 4 wave 4 lane A; formalism
                            // 2.4's partner rule): a NARROW numeric
                            // cell seeds its parameter too, so a
@@ -4981,11 +4996,33 @@ and inferApplyComposeObj (env: TypeEnv) (tRight: TypedExpr) (rL: TypedExpr) (tLe
         |> List.fold
             (fun acc stage -> acc |> Result.bind (fun operand -> inferApply env stage operand))
             (Ok tRight)
+    // A stage held by name (`let s = object_for(k)`, `object_for(k)` of a named
+    // lambda) whose kernel takes an integer that names no index type is carried
+    // spelled out where the program has an integer EnumIdx: zonk binds such a
+    // parameter to the written value at each apply (Zonk.observeStages), and it
+    // rewrites what it can see. Any other chain is carried as written.
+    let rec spelledOut (e: TypedExpr) : TypedExpr =
+        let e = resolveTypedExpr env e
+        match e.Kind with
+        | TExprCompose (OpComposeObj, l, r) -> { e with Kind = TExprCompose (OpComposeObj, spelledOut l, spelledOut r) }
+        | TExprObjectFor o -> { e with Kind = TExprObjectFor { o with Kernel = resolveTypedExprDeep env o.Kernel } }
+        | _ -> e
+    let takesPlainInteger (stage: TypedExpr) =
+        match (resolveTypedExpr env stage).Kind with
+        | TExprObjectFor o ->
+            (match IR.stripUnits (env.Shared.Subst.Resolve o.Kernel.Type) with
+             | FuncElem (ps, _) -> ps |> List.exists (fun p -> (untaggedInt (env.Shared.Subst.Resolve p)).IsSome)
+             | _ -> false)
+        | _ -> false
+    let hasIntegerKeys =
+        env.TypeDefs |> Map.exists (fun name _ ->
+            intEnumKeysOfTag env name |> Option.exists (keysArePositions >> not))
+    let chain = if hasIntegerKeys && stagesOf rL |> List.exists takesPlainInteger then spelledOut rL else tLeft
     chained
     |> Result.bind (fun finalApplied ->
         let outputType = finalApplied.Type
         let info : TypedApplyInfo = {
-            Loop = tLeft; Kernel = tRight
+            Loop = chain; Kernel = tRight
             Arrays = arrayExprs
             Identities = arrayExprs |> List.map (operandIdentity env)
             ArrayTypes = arrayExprs |> List.map (fun a ->
@@ -5982,16 +6019,33 @@ and checkExprDefault (env: TypeEnv) (expr: Expr) (expected: IRType) : TypeResult
             (match staticExtentClash env.Shared.Subst expected tE.Type with
              | Some (d, e, a) ->
                  Error (ExtentAscribeMismatch ("this value, against its declared type", d + 1, e, a))
-             | None -> Ok tE)
+             | None ->
+             // A `Nat<_>` value named an integer EnumIdx `R` (`let r: Nat<R> = n`)
+             // is a plain integer, so a KEY: looked up, as at a call
+             // (coerceIndexArgs). unify let the wildcard meet any tag.
+             match keyedEnumType env expected, IR.stripUnits (env.Shared.Subst.Resolve tE.Type) with
+             | Some (tag, keys), IRTIdxTagged (_, IRefAny) when (untaggedInt tE.Type).IsSome ->
+                 Ok (enumKeyToPosition env tag keys tE)
+             // ...and a value of R into `Nat<_>` (`(c : Nat<_>)`, the parameter
+             // of a fused `>>@` stage) is the integer it stands for.
+             | None, _ when (match IR.stripUnits (env.Shared.Subst.Resolve expected) with
+                             | IRTIdxTagged (_, IRefAny) -> true
+                             | _ -> false) -> Ok (observeEnumKeyTyped env tE)
+             | _ when wildcardHidesKeys env expected tE.Type ->
+                 Error (EnumKeyObserved
+                         ("this annotation reads values of an EnumIdx as `Nat<_>` integers inside an array, a tuple or a "
+                          + "function: each is a KEY, represented as its position. Annotate the EnumIdx type, or convert "
+                          + "the values where they are read, `Int64(xs)`"))
+             | _ -> Ok tE)
         | Error e ->
             // AN INDEX VALUE INTO AN INTEGER ANNOTATION (G289): an index value
             // is an integer carrying its index type as a unit, and an
             // annotation may drop it as it drops a unit (`let x: Float64 = d`
             // over meters) -- `let p: Int64 = i + 1` / `-> Int64 = i` take the
             // integer, as the unannotated kernel parameter always did. The
-            // result is a plain integer: a subscript of it is checked. Not an
-            // EnumIdx value (its integer is the KEY, `Int64(c)` spells it),
-            // and never the other way (an integer into `Nat<I>` is the cast's
+            // result is a plain integer: a subscript of it is checked. An integer
+            // EnumIdx value gives its written value, as at an integer parameter
+            // (observeEnumKeyTyped). Never the other way (an integer into `Nat<I>` is the cast's
             // checked door).
             // Only the index type drops: the units must still agree exactly
             // (a meters position into `Int64<seconds>` stays refused).
@@ -6000,13 +6054,15 @@ and checkExprDefault (env: TypeEnv) (expr: Expr) (expected: IRType) : TypeResult
             let intoInteger =
                 sameUnits &&
                 match IR.stripUnits (env.Shared.Subst.Resolve expected), IR.stripUnits (env.Shared.Subst.Resolve tE.Type) with
-                | IRTScalar ((ETInt32 | ETInt64) as want), (IRTIdxTagged (inner, (IRefNamed _ | IRefAnon _)) as got)
-                    when not (intEnumValueType env got) ->
+                | IRTScalar ((ETInt32 | ETInt64) as want), IRTIdxTagged (inner, (IRefNamed _ | IRefAnon _)) ->
                     (match IR.stripUnits (env.Shared.Subst.Resolve inner) with
                      | IRTScalar have -> have = want
                      | _ -> false)
                 | _ -> false
-            if intoInteger then Ok { tE with Type = expected } else
+            if intoInteger then
+                let value = observeEnumKeyTyped env tE
+                Ok { value with Type = expected }
+            else
             // Mechanism 2: a scalar in a concretely-shaped array position
             // broadcasts to a fill; otherwise the normal mismatch stands.
             match tryScalarFill env tE expected with
@@ -9354,7 +9410,7 @@ and inferForExpr env source kernelOpt : TypeResult<TypedExpr> =
                         // co-iterated values and the (i, j) coordinates.
                         let nOperands = tArrays.Length
                         let idxSlotTypes =
-                            sharedRecords |> List.collect iterationComponentTypes
+                            sharedRecords |> List.collect (iterationComponentTypes env)
                         let idxParamCount = idxSlotTypes.Length
                         let wantsIndices = lambdaInfo.Params.Length = nOperands + idxParamCount
                         if not wantsIndices && lambdaInfo.Params.Length <> nOperands then

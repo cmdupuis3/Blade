@@ -992,6 +992,11 @@ let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : Comp
                  let (leftOff, msg) = (judgeNonNumericOperand env op a b).Value
                  [ { Error = TypeMismatchErr msg; Span = at (if leftOff then a else b); Context = []; Code = None } ]
              | _ -> [])
+        // A numeric cast whose operand was open when it was typed (a kernel
+        // parameter) and is a text label: BL3019 at the operand. IRValidate's
+        // cast sweep, behind it, knows no location.
+        | TExprUnaryOp (OpCast name, x) when (textLabelCastRefusal env name x.Type).IsSome ->
+            [ { Error = (textLabelCastRefusal env name x.Type).Value; Span = at x; Context = []; Code = None } ]
         // A math intrinsic whose operand was open when it was typed (a kernel
         // parameter): BL3007, as `sin(true)` is.
         | TExprUnaryOp (OpMath name, x) when (nonNumericOperandOf env x.Type).IsSome ->

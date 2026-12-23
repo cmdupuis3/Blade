@@ -1,0 +1,13 @@
+// TEST: An array of integer labels where its written values cannot be handed over (rejects)
+// A parameter declared an array of integers takes `Int64(codes)`, a copy: refused
+// where the callee writes its argument or reads its identity.
+// ERROR: BL4003 @ 10:14
+// ERROR: BL4003 @ 12:20
+type R = EnumIdx<[10, 20]>
+type I = Idx<3>
+let codes: Array<R like I> = [20, 10, 20]
+let mut own: Array<R like I> = [20, 10, 20]
+function bump(xs: mut Array<Int64 like I>) -> Int64 = { xs(0) = 1; xs(0) }
+let a = bump(own)
+function dot(a: Array<Int64 like I>, b: Array<Int64 like I>) where comm(a, b) -> Int64 = prodsum(a, b)
+let b = dot(codes, codes)

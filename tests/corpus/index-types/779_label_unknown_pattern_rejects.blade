@@ -1,0 +1,9 @@
+// TEST: A literal pattern that is none of the labels (rejects)
+// The text twin of index-types/633: a pattern names a written value of P.
+// ERROR: BL3007
+// ERROR-CONTAINS: 'zz' is not a value of EnumIdx 'P'
+type P = EnumIdx<["a", "b"]>
+let c: Array<P like Idx<3>> = ["b", "a", "b"]
+let y = match c(0) with
+    | "zz" -> 1
+    | _ -> 2

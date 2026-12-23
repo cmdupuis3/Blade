@@ -1,0 +1,28 @@
+// TEST: A label range in value position is the array of its labels
+// ============================================================================
+// Bound to a name, reversed, sorted, masked or zipped, `range<P>` is an array of
+// P's written values in declaration order. Sorted or reversed it was refused or
+// an internal error; bound to a name it printed ordinals.
+// ============================================================================
+type P = EnumIdx<["a", "b"]>
+type Q = P
+let x: Array<Float64 like P> = [1.5, 2.5]
+let r = range<P>
+// EXPECT: r = ["a", "b"]
+let over = method_for(r) <@> lambda(i) -> x(i) |> compute
+// EXPECT: over = [1.5, 2.5]
+let back = reverse<P> |> compute
+// EXPECT: back = ["b", "a"]
+// by descending cell
+let ranked = sort(range<P>, lambda(i) -> 0.0 - x(i))
+// EXPECT: ranked = ["b", "a"]
+let large = mask(range<P>, lambda(i) -> x(i) > 2.0)
+// EXPECT: large = [false, true]
+let zipped = method_for(zip(range<P>, x)) <@> lambda(i, v) -> if i == "b" then v else x(i) * 10.0 |> compute
+// EXPECT: zipped = [15.0, 2.5]
+// an alias names the same labels
+let q: Array<Float64 like Q> = [3.0, 4.0]
+let aliased = method_for(range<Q>) <@> lambda(i) -> q(i) |> compute
+// EXPECT: aliased = [3.0, 4.0]
+let alias_labels = method_for(range<Q>) <@> lambda(i) -> i |> compute
+// EXPECT: alias_labels = ["a", "b"]

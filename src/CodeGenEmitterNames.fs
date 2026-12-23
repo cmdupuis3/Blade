@@ -81,7 +81,7 @@ let familyPatterns : string list = [
     "__epl_acc_*_#"; "__epl_ls_*_#"; "__epl_part_*_#"; "__fb_t*"; "__fb#"; "__fp_@"; "__f#_#"
     "__gacc#"; "__gk#"; "__gk#__ngroups"; "__gk#__offsets"; "__growj#"; "__g#"; "__hr_@"; "__hrc_@"; "__i#"
     "__jT_*"; "__ja#"; "__jhad_*"; "__jn_*"; "__jn@_#"; "__jpart#_*"; "__jp#_*"; "__jr#_#"; "__jshr#"
-    "__jsrc#_*"; "__jx#"; "__kv#"; "__launch_@"; "__launch_@_begin"; "__launch_@_end"; "__match_#"
+    "__jsrc#_*"; "__jx#"; "__kv#"; "__launch_@"; "__launch_@_begin"; "__launch_@_end"; "__lb#_#"; "__match_#"
     "__oa#"; "__oc#"; "__odc@_c"; "__odc@_#"; "__oend_*_#"; "__ohi_*_#"; "__omp_maxth_*"; "__omp_seen_*"
     "__omp_team_*"; "__ooff_*_#"; "__opool_*"; "__orb_@_#"; "__ord#"; "__orow_@"; "__ot#"
     "__pa#"; "__pg#"; "__pr#"; "__p#"; "__p#_a#"
@@ -105,7 +105,8 @@ let builtInSteps : (string * string) list = [
 /// CLOSED names: declared only inside a helper whose body holds no emitted user
 /// code and no user declaration, over its own parameters (pattern, the scope
 /// argument). Not reserved.
-let closedNames : (string * string) list = [ ]
+let closedNames : (string * string) list = [
+    ("__tab", "CodeGenExpr.renderLiteralTableRead: a static of the label table's lambda, whose body is the literals and one read") ]
 
 /// Names the emitter MINTS AVOIDING the program's spellings (pattern, how).
 /// Not reserved: the minted side steps aside, so the user spelling keeps its

@@ -26,7 +26,7 @@ let private cppOfSource (testName: string) (src: string) : Result<string, string
     try
         match lower src with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir testName))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 /// The guard-break shape the rec-array machinery emits: `if (!(__vN)) {`.
@@ -318,7 +318,7 @@ let private retentionFreeCases () : bool list =
         | Error e -> resultLine Fail name e; false
         | Ok cpp ->
             // f is a main-local lambda when it captures, a free function otherwise
-            let lam = cpp.IndexOf "> f = [&](Array<double, 1> x) -> double {"
+            let lam = cpp.IndexOf " f = [&](Array<double, 1> x) -> double {"
             let fn = cpp.IndexOf "double f(Array<double, 1> x) {"
             let (start, close) = if lam >= 0 then (lam, "\n    };") else (fn, "\n}\n")
             let body = if start < 0 then "" else cpp.Substring(start, cpp.IndexOf(close, start) - start)
@@ -7002,7 +7002,7 @@ let private pullPlanAndCpp (src: string) : Result<Blade.Effects.Decision list * 
             match lower src with
             | Error e -> Error ($"lower: {e}")
             | Ok ir ->
-                let cpp = fst (CodeGen.genSelfContainedProgramFromIR ir "plan_case")
+                let cpp = withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir "plan_case"))
                 Ok (Blade.Effects.Decisions.drain (), cpp)
         with ex -> Error ($"codegen raised: {ex.Message}")
     Blade.Effects.Decisions.drain () |> ignore
@@ -8387,6 +8387,54 @@ let private withGates (pins: (string * (string | null)) list) (f: unit -> 'a) : 
 let private mainOf (cpp: string) =
     let i = cpp.IndexOf "int main"
     if i < 0 then "" else cpp.Substring i
+
+/// B4: a nest reads its run-time bounds once, above the outermost header and
+/// its pragma, never between two levels; a kernel that may write keeps the read
+/// in its header. B7: a loop counter proved to fit an Int32 converts to floating
+/// point through it, a position computed from one or a longer range does not.
+/// The values are pinned by corpus loops/1153 and casts/551.
+let private nestBoundAndCounterCases () : bool list =
+    let arrays =
+        "let A = Int64([3, 1, 4, 1, 5])\nlet B = Int64([2, 7, 2])\nlet u = unique(A)\nlet v = unique(B)\n"
+    let header (k: int) (bound: string) = $@"for \(size_t __i{k} = 0; __i{k} < {bound}; __i{k}\+\+\) \{{"
+    let body (kernel: string) = $"type I = Idx<1003>\nlet r = method_for(range<I>) <@> lambda(i) -> {kernel} |> compute\n"
+    let viaInt32 = @"static_cast<double>\(static_cast<int32_t>\(i\)\)"
+    // (name, source, patterns `main` must match, patterns it must not)
+    [ ("nest_bound_one_level", arrays + "let r = method_for(u) <@> lambda(x) -> x * 2 |> compute\n",
+       [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*" + header 0 @"\1" ], [ header 0 @"u\.extents\[0\]" ])
+      ("nest_bounds_above_a_collapse",
+       arrays + "let r = method_for(u, v) <@> lambda(a, b) where omp(a: 1, b: 1) -> a * 10 + b |> compute\n",
+       [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*const size_t (__lb\d+_1) = v\.extents\[0\];\s*BLADE_OMP_PARALLEL_FOR_COLLAPSE\(2\)\s*"
+         + header 0 @"\1" + @"[^}]*?" + header 1 @"\2" ],
+       [ @"__i\d < [uv]\.extents" ])
+      ("nest_bound_of_a_triangle_is_the_array's_own",
+       arrays + "let r = method_for(u, u) <@> lambda(a, b) where comm(a, b) -> a * b |> compute\n",
+       [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*" + header 0 @"\1" + @"[^}]*?" + header 1 @"\1 - __i0" ],
+       [ @"__lb\d+_1"; @"__i\d < u\.extents" ])
+      ("nest_bound_of_a_writing_kernel_stays_in_the_header",
+       arrays + "let mut count: Int64 = 0\nlet r = method_for(u) <@> lambda(x) -> { count = count + 1; x * count } |> compute\n",
+       [ header 0 @"u\.extents\[0\]" ], [ @"__lb\d" ])
+      ("nest_bound_literal_is_no_constant", body "i * 2", [ header 0 "1003" ], [ @"__lb\d" ])
+      ("counter_cast_float64_through_int32", body "Float64(i) * 0.5", [ viaInt32 ], [])
+      ("counter_cast_float32_through_int32", body "Float32(i)", [ @"static_cast<float>\(static_cast<int32_t>\(i\)\)" ], [])
+      ("counter_cast_position_stays_int64", body "Float64(i + 1)", [ @"static_cast<double>\(" ], [ "static_cast<int32_t>" ])
+      ("counter_cast_past_int32_stays_int64",
+       "let r = method_for(2147483644..2147483652) <@> lambda(i) -> Float64(i) |> compute\n",
+       [ @"static_cast<double>\(i\)" ], [ "static_cast<int32_t>" ])
+      ("counter_cast_last_int32", "let r = method_for(2147483640..2147483648) <@> lambda(i) -> Float64(i) |> compute\n",
+       [ viaInt32 ], []) ]
+    |> List.map (fun (name, src, wanted, banned) ->
+        // a length cutoff of 0: a licensed nest of unknown length has one arm
+        match withGates [ "BLADE_OMP_MIN_LENGTH", "0"; "BLADE_OMP_THREADS", null ] (fun () -> cppOfSource name src) with
+        | Error e -> resultLine Fail name e; false
+        | Ok cpp ->
+            let m = mainOf cpp
+            let hit (p: string) = System.Text.RegularExpressions.Regex.IsMatch(m, p)
+            let missing = wanted |> List.filter (hit >> not)
+            let found = banned |> List.filter hit
+            let ok = missing.IsEmpty && found.IsEmpty
+            resultLine (if ok then Pass else Fail) name (if ok then "as pinned" else $"missing {missing}; banned but found {found}")
+            ok)
 
 /// The joined program's loop structure in `main`: loops over the axis, the
 /// accumulator seeds in declaration order, and the simd-reduction clause arity
@@ -12443,7 +12491,7 @@ let private nfSameSrc =
 let private nfCallsPerLine (callee: string) (cpp: string) =
     let lines =
         cpp.Replace("\r\n", "\n").Split('\n')
-        |> Array.filter (fun l -> not (System.Text.RegularExpressions.Regex.IsMatch(l.TrimStart(), @"^Array<[^>]*> " + callee)))
+        |> Array.filter (fun l -> not (System.Text.RegularExpressions.Regex.IsMatch(l.TrimStart(), @"^(static )?Array<[^>]*> " + callee)))
     let counts = lines |> Array.map (fun l -> System.Text.RegularExpressions.Regex.Matches(l, @"\b" + callee + @"\w*\(").Count)
     ((if counts.Length = 0 then 0 else Array.max counts), Array.sum counts)
 
@@ -12540,7 +12588,7 @@ let private cppOfMulti (name: string) (sources: (string * string) list) : Result
     try
         match fst (Blade.Lowering.lowerMultiSourceCaptured sources) with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir name))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir name)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 /// Calls of `callee` anywhere in the program outside its declarations, gate on and off.
@@ -14217,6 +14265,7 @@ let runOptimizeTests () =
           yield! recWindowCorpusCases ()
           yield! recWindowEmission ()
           yield! scalarPreReadCases ()
+          yield! nestBoundAndCounterCases ()
           yield! recReplayCorpusCases ()
           yield! recReplayEmission ()
           yield! atDrawFoldCases ()

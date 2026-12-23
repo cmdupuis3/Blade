@@ -1,0 +1,13 @@
+// TEST: Library functions only the importing module names are emitted
+// MODULE: Lib
+// B6: the assembler writes the functions the merged program names. `scaled`
+// (it reads this module's binding), `square` and `count` have no use in their
+// own module; `never` and `never_either` have none anywhere, one naming the
+// other.
+module Lib
+let k: Float64 = 3.0
+function scaled(x: Float64) -> Float64 = x * k
+function square(x: Float64) -> Float64 = x * x
+function count(n: Int64) -> Int64 = n + 2
+function never(x: Float64) -> Float64 = x - k
+function never_either(x: Float64) -> Float64 = never(x) + square(x)

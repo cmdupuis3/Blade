@@ -1,0 +1,16 @@
+// TEST: functions named only by an extent a type carries are emitted
+// B6: a function nothing in the program names is left out of the C++. These
+// three are named only by a range's bound, which the range's TYPE carries: one
+// in a module map, one (reading a module binding) in a map, one inside another
+// function's body.
+let base: Int64 = 1
+function plain(n: Int64) -> Int64 = n + 1
+function reading(n: Int64) -> Int64 = n + base
+function inner(n: Int64) -> Int64 = n * 2
+function total(n: Int64) -> Int64 = reduce(method_for(0..inner(n)) <@> lambda(i) -> i + 1, (+))
+let a = method_for(0..plain(2)) <@> lambda(i) -> i * i |> compute
+let b = method_for(0..reading(3)) <@> lambda(i) -> i + 10 |> compute
+let c = total(2)
+// EXPECT: a = [0, 1, 4]
+// EXPECT: b = [10, 11, 12, 13]
+// EXPECT: c = 10

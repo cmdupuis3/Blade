@@ -11269,15 +11269,17 @@ and genVarAliasBindingCore (ctx: CodeGenContext) (binding: IRBinding) (builder: 
             let regularArgs = callable.Params |> List.map (_.Name)
             let captureArgs = captureForwardArgs ctx.VarNames callable.Captures
             let allArgs = (regularArgs @ captureArgs) |> String.concat ", "
-            // Wrapper type: `std::function<Ret(P1, P2, ...)>`. Explicit
-            // type per the codegen convention (auto reserved for thin
-            // forwarding wrappers prefixed `__wrap_*`). std::function
-            // is required when the wrapper itself flows into another
-            // function's capture slot -- the receiving function takes
-            // captures as `std::function<...>&`, which can't bind to
-            // an rvalue temporary if we emit raw closures via auto.
-            // std::function gives the binding a stable lvalue type
-            // that matches the capture-slot signature.
+            // Wrapper type: `std::function<Ret(P1, P2, ...)>`, the one
+            // type a closure used as a VALUE needs: it flows into another
+            // function's capture slot (`const std::function<...>&`, which a
+            // raw closure would fill through a temporary built per call), is
+            // passed, returned, stored in an array or picked by a ternary
+            // (two closures share no type otherwise), or is reassigned.
+            // A binding the finished unit only ever calls needs none of
+            // that, and is re-declared `auto` (noteBoundClosure below;
+            // CodeGen.settleCallables): the parameters are spelled in the
+            // closure itself, and its one `return` forwards a call whose
+            // declared type is the return type spelled here.
             let paramTypes =
                 callable.Params
                 |> List.map (fun p ->
@@ -11294,6 +11296,9 @@ and genVarAliasBindingCore (ctx: CodeGenContext) (binding: IRBinding) (builder: 
             // so it copies its captures unless one is rebound
             // (closureValueCapture, "CLOSURE VALUES CAPTURE BY VALUE").
             let (clause, spec) = closureValueCapture callable.Captures
+            // (an argument spelled like the binding is read as the closure
+            // naming itself: fail closed)
+            noteBoundClosure { Name = name; Erased = funcTypeStr; KeepErased = containsIdentToken allArgs name }
             let code = [$$"""{{ind}}{{funcTypeStr}} {{name}} = {{clause}}({{paramSig}}){{spec}} { return {{safeName}}({{allArgs}}); };"""]
             let ctx' = addVarName binding.Id name ctx
             (capForceCode @ code, ctx')

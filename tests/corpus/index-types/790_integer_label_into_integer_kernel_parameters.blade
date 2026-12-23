@@ -1,0 +1,47 @@
+// TEST: An integer label gives its written value at an integer kernel parameter
+// A value of an integer EnumIdx is held as its position; a kernel parameter
+// declared an integer that names no index type (`Int64`, `Nat<_>`) read that
+// position, 0 or 1, where every observation is the written value, 10 or 20
+// (formalism 3.10). From a range, a column, a zip, two operands, a halo-free
+// nested map and a named kernel, with captures and a licence.
+type R = EnumIdx<[10, 20]>
+type I = Idx<3>
+let codes: Array<R like I> = [20, 10, 20]
+let from_range = method_for(range<R>) <@> lambda(n: Int64) -> n * 2 |> compute
+// EXPECT: from_range = [20, 40]
+let from_range_wild = method_for(range<R>) <@> lambda(n: Nat<_>) -> n |> compute
+// EXPECT: from_range_wild = [10, 20]
+let from_cells = method_for(codes) <@> lambda(n: Int64) -> n |> compute
+// EXPECT: from_cells = [20, 10, 20]
+let from_cells_wild = method_for(codes) <@> lambda(n: Nat<_>) -> n + 1 |> compute
+// EXPECT: from_cells_wild = [21, 11, 21]
+let narrow = method_for(codes) <@> lambda(n: Int32) -> n |> compute
+// EXPECT: narrow = [20, 10, 20]
+let zipped = method_for(zip(codes, codes)) <@> lambda(a: Int64, b: Nat<_>) -> a + b |> compute
+// EXPECT: zipped = [40, 20, 40]
+let outer = method_for(range<R>, codes) <@> lambda(a: Int64, b: Int64) -> a + b |> compute
+// EXPECT: outer = [[30, 20, 30], [40, 30, 40]]
+let pairs = method_for(codes, codes) <@> lambda(a: Int64, b: Int64) where comm(a, b) -> a * b |> compute
+let p01 = pairs(0, 1)
+// EXPECT: p01 = 200
+let licensed = method_for(codes) <@> lambda(n: Int64) where omp(n: 1) -> n * 3 |> compute
+// EXPECT: licensed = [60, 30, 60]
+let k0: Int64 = 3
+let held = lambda(n: Int64) -> n * k0
+let named = method_for(codes) <@> held |> compute
+// EXPECT: named = [60, 30, 60]
+function twice(n: Int64) -> Int64 = n * 2
+function next(n: Nat<_>) = n + 1
+let by_function = method_for(range<R>) <@> twice |> compute
+// EXPECT: by_function = [20, 40]
+let by_wild_function = method_for(codes) <@> next |> compute
+// EXPECT: by_wild_function = [21, 11, 21]
+let matched = method_for(codes) <@> lambda(n: Int64) -> match n with | 10 -> 1 | 20 -> 2 | _ -> 3 |> compute
+// EXPECT: matched = [2, 1, 2]
+let folded = reduce(method_for(codes) <@> lambda(n: Int64) -> n * 2, (+))
+// EXPECT: folded = 100
+let (s, d) = reduce((method_for(codes) <@> lambda(n: Int64) -> n) <&!> (method_for(codes) <@> lambda(n: Nat<_>) -> Int64(n) * 2), (+))
+// EXPECT: s = 50
+// EXPECT: d = 100
+let nested = method_for(range<I>) <@> lambda(i) -> reduce(method_for(range<R>) <@> lambda(n: Int64) -> n, (+)) + Int64(i) |> compute
+// EXPECT: nested = [30, 31, 32]

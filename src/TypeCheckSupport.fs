@@ -1232,8 +1232,26 @@ let rec checkPattern (env: TypeEnv) (expected: IRType) (pat: Pattern)
                 match env.Shared.Subst.Resolve expected with
                 | IRTScalar et | IRTUnitAnnotated (IRTScalar et, _) -> LiteralDefaults.floatFits et f
                 | _ -> false
+            // A label pattern names a written value of a string EnumIdx, as an
+            // integer one does.
+            | LitString _ ->
+                match env.Shared.Subst.Resolve expected with
+                | IRTIdxTagged (IRTScalar ETString, _) -> true
+                | _ -> false
             | _ -> false
-        if adoptsExpected then
+        // ...so one that is none of its labels is refused (formalism 3.10), as a
+        // literal of the type is.
+        let unknownLabel =
+            match lit, env.Shared.Subst.Resolve expected with
+            | LitString s, IRTIdxTagged (IRTScalar ETString, IRefNamed tag) ->
+                textEnumLabelsOfTag env tag
+                |> Option.filter (fun labels -> not (List.contains s labels))
+                |> Option.map (fun labels -> EnumIdxUnknownLabel (tag, s, labels))
+            | _ -> None
+        if unknownLabel.IsSome then
+            setCurrentExprSpan pat.Span
+            Error unknownLabel.Value
+        elif adoptsExpected then
             Ok { Kind = TPatLit lit; Type = expected; Bindings = [] }
         else
         let litTy =
@@ -1878,6 +1896,8 @@ let internal subscriptClassOrRangeError (env: TypeEnv) (synthetic: bool) (ix: IR
                 None
             | IRTScalar (ETFloat32 | ETFloat64 | ETBool | ETComplex64 | ETComplex128 | ETString) as t ->
                 Some (SubscriptNotIntegral (ppIRType t))
+            // A label indexes an axis of its own type only (stood down above).
+            | IRTIdxTagged (IRTScalar ETString, _) as t when ix.IxKind = IxKPlain -> Some (SubscriptNotIntegral (ppIRType t))
             // A tuple is a SparseIdx key (keyed, stood down above) or a
             // CompoundIdx's refused spelling (CompoundTupleForm); into a
             // positional slot it reached g++ as a std::tuple subscript
@@ -2009,8 +2029,10 @@ let internal coerceIndexArgs (env: TypeEnv) (paramTys: IRType list) (tArgs: Type
                 | IntTaggedIndex tag ->
                     intEnumKeysOfTag env tag |> Option.map (fun ks -> (tag, ks))
                 | _ -> None
+            // (A `Nat<_>` value is such an integer: it names no type to be of.)
             match enumParam, IR.stripUnits (env.Shared.Subst.Resolve a.Type) with
-            | Some (tag, keys), IRTScalar (ETInt64 | ETInt32) when not (isSynthesizedIndex env a) ->
+            | Some (tag, keys), (IRTScalar (ETInt64 | ETInt32) | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), IRefAny))
+                    when not (isSynthesizedIndex env a) ->
                 (match subscriptLiteralValue a with
                  | Some k when List.contains k keys ->
                      Ok { a with Kind = TExprLit (LitInt k); Type = IRTIdxTagged (IRTScalar ETInt64, IRefNamed tag) }
@@ -2027,7 +2049,8 @@ let internal coerceIndexArgs (env: TypeEnv) (paramTys: IRType list) (tArgs: Type
                 | Some _, _ -> Ok a
                 | None, Some e ->
                     (match IR.stripUnits (env.Shared.Subst.Resolve a.Type) with
-                     | IRTScalar (ETInt32 | ETInt64) when not (isSynthesizedIndex env a) ->
+                     | IRTScalar (ETInt32 | ETInt64)
+                     | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), IRefAny) when not (isSynthesizedIndex env a) ->
                          Ok (checkedIndexConversion env a (env.Shared.Subst.Resolve (paramTys[i])) tag e a.Span)
                      | _ -> Ok a)
                 | None, None -> Ok a)
@@ -4200,6 +4223,23 @@ let internal castLegality (name: string) (target: ElemType) (src: ElemType) (rou
               + $"{name}(floor(x)) or {name}(ceil(x)).")
     | _ -> None
 
+/// A numeric cast (`Int64(i)`) of a label of a String EnumIdx, or of an array
+/// of labels: its BL3019 refusal. A cast observes the WRITTEN value (formalism
+/// 3.10), which is text here, and the position behind it is never visible. A
+/// generic callee's cast is GOCast's, judged at the label's String.
+let internal textLabelCastRefusal (env: TypeEnv) (name: string) (t: IRType) : TypeError option =
+    let refuse (what: string) (t: IRType) =
+        match IR.stripUnits (env.Shared.Subst.Resolve t) with
+        | IRTIdxTagged (_, IRefNamed tag) when (textEnumLabelsOfTag env tag).IsSome ->
+            Some (InvalidCast (
+                $"{name}() converts a number, and this operand is {what} of '{tag}', an EnumIdx of String labels: "
+                + "a label is text, and its position is never visible. Compare the label with a text literal, subscript an "
+                + $"array over '{tag}' by it, or iterate a plain `Idx<n>` where a position is wanted."))
+        | _ -> None
+    match IR.stripUnits (env.Shared.Subst.Resolve t) with
+    | ArrayElem at -> refuse "an array of labels" at.ElemType
+    | scalar -> refuse "a label" scalar
+
 /// The declaration variable an obligation is filed under (GOElemAgree's
 /// first; its second is read by the judgment itself).
 let internal genericObligationVar (ob: GenericObligation) : int =
@@ -4841,7 +4881,9 @@ let rec internal argPairClash (subst: Subst) (copies: Set<int>) (widen: bool) (l
             | IRefNamed n1, IRefNamed n2 -> n1 = n2
             | IRefAnon (i1, _), IRefAnon (i2, _) -> i1 = i2
             | _ -> false
-        if same then recur widen litKind pi ai else mismatch ()
+        // (a `Nat<_>` argument is a plain integer, as in the next arm:
+        // coerceIndexArgs converts it at the same checked door)
+        if same || r2 = IRefAny then recur widen litKind pi ai else mismatch ()
     | IRTIdxTagged (pi, _), _ -> recur widen litKind pi a
     | _, IRTIdxTagged (ai, _) -> recur widen litKind p ai
     | IRTScalar pe, IRTScalar ae ->
@@ -4971,6 +5013,20 @@ let internal callableRefParamMeetsCells (env: TypeEnv) (k: TypedExpr) (cell: IRT
                   | Some e -> Error e)
          | _ -> Ok ())
     | _ -> Ok ()
+
+/// The one parameter of a `mask` predicate or a `sort` key meets the cells it is
+/// handed. A lambda's takes the cell type (an unannotated one learns it) -- but
+/// one declared `Int64` takes an index value as a map kernel's does: the index
+/// type drops, and an integer EnumIdx's value is read as written (Zonk.observeKernel).
+let internal cellParamMeets (env: TypeEnv) (k: TypedExpr) (cell: IRType) : Result<unit, TypeError> =
+    match k.Kind with
+    | TExprLambda info when info.Params.Length = 1 ->
+        let p = info.Params[0].Type
+        (match IR.stripUnits (env.Shared.Subst.Resolve p), IR.stripUnits (env.Shared.Subst.Resolve cell) with
+         | IRTScalar ETInt64, IRTIdxTagged (inner, _) when IR.stripUnits (env.Shared.Subst.Resolve inner) = IRTScalar ETInt64
+                                                          && IR.getUnits (env.Shared.Subst.Resolve p) = IR.getUnits (env.Shared.Subst.Resolve cell) -> Ok ()
+         | _ -> unify env.Shared.Subst p cell)
+    | _ -> callableRefParamMeetsCells env k cell
 
 /// SHARED STATIC-EXTENT REFINEMENT. Extents are deliberately NOT part of type
 /// identity (unify never compares them -- extents are shape-monomorphized at
@@ -6801,6 +6857,7 @@ let internal arrowArrayArgs (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr 
 let internal haloWindowReadType (env: TypeEnv) (tag: string) : IRType option =
     let positionOf (name: string) =
         if name = "" || name.StartsWith "__" then IRTScalar ETInt64
+        elif (textEnumLabelsOfTag env name).IsSome then IRTIdxTagged (IRTScalar ETString, IRefNamed name)
         else IRTIdxTagged (IRTScalar ETInt64, IRefNamed name)
     match tag with
     | HaloWinTag (false, inner, _) ->
@@ -7298,6 +7355,63 @@ let internal observeEnumKeyArrayArgs (env: TypeEnv) (tFunc: TypedExpr) (paramTys
             | _, Error e -> Error e) (Ok [])
         |> Result.map List.rev
 
+/// The same conversion where the parameter is DECLARED an array of integers
+/// that name no index type (`Array<Int64 like ..>`, `n: Int64^1`,
+/// `Array<Nat<_> like ..>`): the callee reads integers, so an array of R values
+/// is handed over as its written values, `Int64(xs)`, and refused under the same
+/// conditions (formalism 3.10). A lambda callee has no declaration to ask for a
+/// `mut` parameter or a clause. An EnumIdx whose keys are its positions needs no
+/// copy: the array holds the integers already.
+let private observeKeyArraysAtIntegerParams (env: TypeEnv) (tFunc: TypedExpr) (paramTys: IRType list) (tArgs: TypedExpr list)
+                                            : TypeResult<TypedExpr list> =
+    let elemOf (t: IRType) =
+        match IR.stripUnits (env.Shared.Subst.Resolve t) with
+        | ArrayElem at -> Some (IR.stripUnits (env.Shared.Subst.Resolve at.ElemType))
+        | _ -> None
+    let needs =
+        tArgs |> List.mapi (fun i (a: TypedExpr) ->
+            match elemOf a.Type with
+            | Some (IntTaggedIndex tag) ->
+                (match intEnumKeysOfTag env tag with
+                 | Some keys when not (keysArePositions keys) ->
+                     (List.tryItem i paramTys |> Option.bind elemOf |> Option.bind untaggedInt) = Some ETInt64
+                 | _ -> false)
+            | _ -> false)
+    if not (List.contains true needs) then Ok tArgs
+    else
+    let fname = match tFunc.Kind with TExprVar (n, _, _) -> n | _ -> "the callee"
+    let fid = calleeDeclId env tFunc
+    let mutPositions =
+        match fid with
+        | Some f -> (match env.Shared.MutParamPositions.TryGetValue f with | true, ps -> ps | _ -> [])
+        | None -> []
+    let hasClause =
+        match fid with
+        | Some f ->
+            (match env.Shared.FuncCommGroups.TryGetValue f with | true, cg -> not cg.IsEmpty | _ -> false)
+            || (match env.Shared.FuncAntisymGroups.TryGetValue f with | true, ag -> not ag.IsEmpty | _ -> false)
+        | None -> false
+    List.zip tArgs needs
+    |> List.mapi (fun i (a, n) ->
+        let refuse (e: TypeError) =
+            if a.Span.StartLine > 0 then setCurrentExprSpan a.Span
+            Error e
+        let because (why: string) =
+            refuse (EnumKeyObserved
+                        ($"'{fname}' takes an array of integers, and this argument is an array of EnumIdx values: they are "
+                         + "KEYS, represented as their positions, so the call hands it the keys "
+                         + $"(an Int64 copy) -- but {why}. Spell the keys yourself and pass them: "
+                         + "`let ks = Int64(xs)`, then pass `ks`."))
+        if not n then Ok a
+        elif enumKeyStorageKind env a.Type <> "dense" then
+            refuse (enumKeyStorageRefusal $"The call of '{fname}' (whose parameter is an array of integers)" (enumKeyStorageKind env a.Type))
+        elif List.contains i mutPositions then
+            because "the parameter is `mut`: its writes would land in the copy, not in the caller's array"
+        elif hasClause then
+            because "its `comm` / `anticomm` clause reads the arguments' identity, which a copy does not keep"
+        else enumKeyArgHook.Value env a)
+    |> sequenceResults
+
 /// Attempt 1 of dispatchAppOrIndex: a subscript of a wreath (OrbIdx) array.
 // SUBSCRIPTING A WREATH ARRAY, handled FIRST and EXPLICITLY -- because
 // of the catch-all's vacuity, not tidiness. A depth-2 OrbIdx record is
@@ -7780,6 +7894,11 @@ let private prepareCallArgs (env: TypeEnv) (tFunc: TypedExpr) (paramTys: IRType 
                 when env.Shared.Subst.IsPolymorphicId pv && (intEnumKeysOfTag env tag).IsSome ->
                 mkTypedSpan (TExprUnaryOp (OpCast "Int64", a)) (IRTScalar ETInt64) a.Span
             | _ -> a)
+    // ...an ARRAY of such values at a parameter declared an array of plain
+    // integers: its written values (observeKeyArraysAtIntegerParams).
+    match observeKeyArraysAtIntegerParams env tFunc paramTys tArgs with
+    | Error e -> Error e
+    | Ok tArgs ->
     // ...and an ARRAY of such values, at a parameter the callee observes:
     // the call of the callee's array instance at it (enumKeyArrayInstanceOf,
     // applyFunction), or, for a callee with no instance, its keys
@@ -9780,6 +9899,18 @@ and internal dischargeArrowApp (env: TypeEnv) (app: ArrowApplication) : TypeResu
     // what the application was typed with while open.
     | _ -> Ok ()
 
+/// The EnumIdx a pending window read of the open result `vid` will settle at,
+/// when its window has arrived and runs over one (of labels or of integers).
+let internal openLabelWindowRead (env: TypeEnv) (vid: int) : IRType option =
+    env.Shared.PendingArrowApps |> Seq.tryPick (fun app ->
+        match env.Shared.Subst.Resolve app.Result, IR.stripUnits (env.Shared.Subst.Resolve app.Head.Type) with
+        | IRTInfer r, IRTIdxTagged (_, IRefNamed tag) when r = vid && app.Written && app.Args.Length = 1 ->
+            (match haloWindowReadType env tag with
+             | Some (IRTIdxTagged (IRTScalar ETString, _)) as t -> t
+             | Some (IntTaggedIndex inner) as t when (intEnumKeysOfTag env inner).IsSome -> t
+             | _ -> None)
+        | _ -> None)
+
 /// Discharge every pending arrow application whose head is no longer open
 /// (or, with `all`, every one -- an open head then takes the function reading),
 /// each refusal located at its application. Returns the refusals.
@@ -10046,7 +10177,9 @@ let internal retargetArrowCalls (env: TypeEnv) (roots: TypedExpr list) : (Span *
 /// INDEX, and is pinned to one once the body is typed (formalism 3.10):
 ///   * every such use indexes the same NAMED index type I  ->  `Nat<I>`, so
 ///     a call `g((3 : Lon))` or a kernel use over `range<Lon>` meets the
-///     nominal rule at the call judgment instead of reading A out of bounds;
+///     nominal rule at the call judgment instead of reading A out of bounds
+///     (a string EnumIdx too: its value is a label, `g("b")`; an integer one's
+///     parameter is a key, a plain integer);
 ///   * the uses index only untagged slots  ->  `Int64` (a `g(1.5)` call is
 ///     then the argument mismatch it is, not a `double` subscript in g++);
 ///   * the uses disagree on the tag  ->  `Int64` (the untagged-integer
@@ -10080,7 +10213,7 @@ let internal pinSubscriptParams (env: TypeEnv) (unannotated: bool list) (parms: 
                               let tag =
                                   match ix.Tag with
                                   | Some t when not (t.StartsWith "__") && ix.IxKind = IxKPlain
-                                                && not (slotIsEnumIdx env ix) -> Some t
+                                                && (not (slotIsEnumIdx env ix) || (textEnumLabelsOfTag env t).IsSome) -> Some t
                                   | _ -> None
                               let prev = match uses.TryGetValue id with | true, l -> l | _ -> []
                               uses[id] <- tag :: prev
@@ -10098,6 +10231,7 @@ let internal pinSubscriptParams (env: TypeEnv) (unannotated: bool list) (parms: 
                      let named = tags |> List.choose id |> List.distinct
                      let pinned =
                          match named with
+                         | [ t ] when (textEnumLabelsOfTag env t).IsSome -> IRTIdxTagged (IRTScalar ETString, IRefNamed t)
                          | [ t ] -> IRTIdxTagged (IRTScalar ETInt64, IRefNamed t)
                          | _ -> IRTScalar ETInt64
                      unify env.Shared.Subst (IRTInfer v2) pinned |> ignore
