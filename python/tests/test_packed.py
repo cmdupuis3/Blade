@@ -226,6 +226,8 @@ def test_what_counts_as_one_array(packed):
     assert type(packed.cross(a, a.copy())) is np.ndarray
     assert type(packed.cross(a[:, ::2], a[:, 1::2])) is np.ndarray
     assert type(packed.cross(a[:, ::2], a[:, ::2])) is SymmetricArray
+    with pytest.raises(TypeError, match="masked"):
+        packed.cross(a, np.ma.masked_array(a, mask=a > 0, copy=False))
     np.testing.assert_allclose(packed.cross(a[:4], a[1:]), packed.cross(a, a).to_dense()[:4, 1:], rtol=1e-12)
 
 

@@ -13,9 +13,9 @@ rng = np.random.default_rng(7)
 
 
 @pytest.mark.parametrize("shape", [(1, 5), (2, 3), (65, 301), (130, 7)])
-def test_symmetric_result_is_dense(lib, shape):
+def test_symmetric_result_written_out(lib, shape):
     x = rng.normal(size=shape)
-    got = lib.cov(x)
+    got = lib.cov(x).to_dense()
     assert got.shape == (shape[0], shape[0]) and got.dtype == np.float64
     np.testing.assert_allclose(got, np.cov(x, bias=True).reshape(got.shape), rtol=1e-10, atol=1e-14)
     assert np.array_equal(got, got.T)

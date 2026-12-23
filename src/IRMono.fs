@@ -2981,7 +2981,7 @@ let private abCapturesOf (ab: ArrayBinOps) (e: IRExpr) : CaptureInfo list option
         let used = System.Collections.Generic.HashSet<string>()
         Some (order |> Seq.map (fun c -> if used.Add c.Name then c else { c with Name = $"__v{c.Id}" }) |> List.ofSeq)
 /// The sign of `e` when every variable of `ps` changes sign: Some true, it changes too; Some false, it does not.
-// WALKER: rule -- an operation not listed is not shown to keep or change the sign, and the map is refused
+/// An operation not listed is not shown to do either, and the map is refused.
 let rec private abSignChanges (ps: Set<IRId>) (e: IRExpr) : bool option =
     let reads = existsIRExpr (function IRVar (id, _) -> ps.Contains id | _ -> false)
     match e with

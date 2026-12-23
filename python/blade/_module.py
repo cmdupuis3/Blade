@@ -263,7 +263,8 @@ def _same_array(a, b):
     if isinstance(a, BladeArray) or isinstance(b, BladeArray):
         return (isinstance(a, BladeArray) and isinstance(b, BladeArray) and a.groups == b.groups and a.shape == b.shape
                 and _same_array(a.pool, b.pool))
-    return (a.dtype == b.dtype and a.shape == b.shape and a.strides == b.strides
+    # (the type too: a masked view of the same cells is refused, not dropped)
+    return (type(a) is type(b) and a.dtype == b.dtype and a.shape == b.shape and a.strides == b.strides
             and a.__array_interface__["data"][0] == b.__array_interface__["data"][0])
 
 

@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-578 hand-written IR walkers in src/: 172 in state 2, 385 in state 3, 21 open findings, 0 unclassified.
+581 hand-written IR walkers in src/: 175 in state 2, 385 in state 3, 21 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -136,7 +136,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenCuda.fs | `materializeApplyOperands/valuesInScope` | 4 | 2 | generic descent |
 | src/CodeGenExpr.fs | `kernelOwnedLet/walk` | 42 | 2 | generic descent |
 | src/CodeGenExpr.fs | `orderFreeComponent` | 14 | 2 | generic descent |
-| src/CodeGenExpr.fs | `exprToCppCore` | 327 | 2 | generic descent |
+| src/CodeGenExpr.fs | `exprToCppCore` | 325 | 2 | generic descent |
 | src/CodeGenExpr.fs | `renderAppExpr` | 85 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderProdSumExpr/isParam` | 4 | 2 | generic descent |
 | src/CodeGenExpr.fs | `renderFullTabulatedAccess` | 41 | 2 | exhaustive (no default arm) |
@@ -313,7 +313,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/IRLift.fs | `selectIntoBuffer/armsFit` | 8 | 3 | spine -- the same values as literalOf; default = the leaf's own judgment (`fits`), so nothing is skipped |
 | src/IRLift.fs | `selectIntoBuffer/fill` | 15 | 3 | whitelist -- the shapes `fits` admitted, each stored in its place; default = an array value bound to a name and copied, the last shape it admits |
 | src/IRLift.fs | `selectIntoBuffer/intoBuffer` | 7 | 3 | spine -- the same values as armsFit, each replaced by its stores; default = the leaf `fits` admitted |
-| src/IRLift.fs | `liftExpr` | 701 | 2 | exhaustive (no default arm) |
+| src/IRLift.fs | `liftExpr` | 689 | 2 | exhaustive (no default arm) |
 | src/IRLift.fs | `computeDeferredIds/shouldDeferValue` | 49 | 3 | evaluator -- THE deferred-binding classification every lane shares; default false = "evaluated at its binding, has storage", the meaning of every non-listed form; safety analyses use the wider deferredValuePredicate (opaque fails closed) |
 | src/IRLift.fs | `computeDeferredIds/leafIsDeferred` | 4 | 3 | spine -- follows nested IRGuard bodies to their leaf; default isDeferred ids e = the leaf's own judgment, so nothing is skipped |
 | src/IRLift.fs | `deferredAliasClasses/tupleOf` | 4 | 3 | spine -- follows `let q = p` aliases to the tuple; default other = "end of alias chain", safe because the caller (deferredAliasClasses) then adds no class link and borrowPrintingClasses' closure (Lowering.borrowPrintingClasses) still forces every name a forced value reads |
@@ -345,6 +345,8 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/IRMono.fs | `rebindThroughClosuresWith/rewrite` | 15 | 2 | generic descent |
 | src/IRMono.fs | `abOperandType` | 38 | 3 | spine -- follows compute/let to the yielded operand type (carried, else a scalar exprTypeIfKnown); default None = "not a known operand", safe because abRewrite / abIsArrayBinOpTrigger then leave the op raw (g++ BL9002, never a wrong rewrite) |
 | src/IRMono.fs | `abCapturesOf/walk` | 24 | 2 | generic descent |
+| src/IRMono.fs | `abSignChanges` | 14 | 2 | generic descent |
+| src/IRMono.fs | `abConjugates` | 9 | 3 | rule -- an operation not listed is not shown to commute with conjugation, and the map is refused |
 | src/IRMono.fs | `abRewrite` | 66 | 3 | rule -- one-node lift of an instance-array binop/outer/unary/objectfor cell op; default e = "not this rule's node", safe because lowerArrayBinOpsModule applies it bottom-up over every node via mapIRExpr |
 | src/IRMono.fs | `tilePureBody` | 19 | 2 | generic descent |
 | src/IRMono.fs | `tileMayAbort` | 19 | 2 | generic descent |
