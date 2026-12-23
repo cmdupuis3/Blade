@@ -675,9 +675,8 @@ module Codes =
             // raises it as a panic before its .NET stack runs out
             // (Interp/Core.fs evalCall, through StackGuard.sufficient, and its
             // call-depth budget); a compiled program dies with the OS status
-            // 0xC00000FD; on Windows it first writes its own BL8017 line naming
-            // the function its shadow stack recorded (a vectored handler set up
-            // at start, nothing per call: blade_runtime.hpp, blade_llvm_shim.c),
+            // 0xC00000FD (SIGSEGV on POSIX), after writing its own BL8017 line naming
+            // the function its shadow stack recorded (a handler set up at start, nothing per call: blade_runtime.hpp, blade_llvm_shim.c),
             // and `blade run` reports the exit under this code
             // (Build.describeCrashExitAfter).
             "BL8017", "stack overflow"

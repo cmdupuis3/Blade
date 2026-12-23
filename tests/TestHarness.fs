@@ -24,6 +24,33 @@ module Blade.Tests.TestHarness
 /// Width of the major divider rule. One constant so headers and footers agree.
 let ruleWidth = 70
 
+/// A job-count knob's value: n >= 1 as written, the processor count when it is
+/// unset or malformed.
+let jobsOf (knob: Blade.Knobs.Knob) : int =
+    match Blade.Knobs.raw knob with
+    | null -> max 1 System.Environment.ProcessorCount
+    | s ->
+        match System.Int32.TryParse s with
+        | true, n when n >= 1 -> n
+        | _ -> max 1 System.Environment.ProcessorCount
+
+/// `Array.mapi` with at most BLADE_TEST_JOBS items in flight, started in index
+/// order. For work that waits on g++ or on the program it built: under
+/// `Array.Parallel` the thread pool reads such a wait as a stalled thread and
+/// adds another, without limit, so a long block reached 128 compilers on 4
+/// cores and ran out of memory. Each item has a thread of its own (LongRunning),
+/// so no item inherits what another left in the execution context.
+let mapInFlight (work: int -> 'T -> 'U) (items: 'T[]) : 'U[] =
+    use slots = new System.Threading.SemaphoreSlim(jobsOf Blade.Knobs.testJobs)
+    let started =
+        items
+        |> Array.mapi (fun i item ->
+            slots.Wait ()
+            System.Threading.Tasks.Task.Factory.StartNew<'U>(
+                System.Func<'U>(fun () -> try work i item finally slots.Release () |> ignore),
+                System.Threading.Tasks.TaskCreationOptions.LongRunning))
+    System.Threading.Tasks.Task.WhenAll(started).GetAwaiter().GetResult()
+
 /// Version string is injected by Main at startup (the test modules don't own
 /// it). Defaults to empty; Main sets it once before any block runs.
 let mutable version : string = ""

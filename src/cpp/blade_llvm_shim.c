@@ -34,6 +34,11 @@
  * program on compact-map fixtures: plan-simplex-blocked-compute.md section 0b).
  */
 
+/* -std=c11 hides sigaltstack / sigaction (the BL8017 report) without this. */
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE 1
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -120,6 +125,50 @@ __attribute__((constructor)) static void blade_so_install(void) {
     SetThreadStackGuarantee(&guarantee);
     blade_so_main_thread = GetCurrentThreadId();
     AddVectoredExceptionHandler(1, blade_so_handler);
+}
+#elif !defined(BLADE_NO_STACK_REPORT)
+#include <signal.h>
+#include <sys/resource.h>
+#include <unistd.h>
+static uintptr_t blade_so_top = 0, blade_so_low = 0; /* the main thread's stack region */
+static _Alignas(16) char blade_so_altstack[64 * 1024];
+static void blade_so_write(const char *s) {
+    size_t n = 0;
+    while (s[n]) ++n;
+    if (write(2, s, n) < 0) return;
+}
+static void blade_so_handler(int sig, siginfo_t *info, void *context) {
+    uintptr_t at = (uintptr_t)info->si_addr;
+    (void)sig;
+    (void)context;
+    if (at < blade_so_low || at >= blade_so_top) return;
+    blade_so_write("error[BL8017]: the program overflowed its stack: unbounded or very deep recursion\n");
+    int d = blade_frame_depth;
+    if (d > 0) {
+        const char *fn = blade_frame_stack[d - 1 < 64 ? d - 1 : 64];
+        int recursing = d > 64 && blade_frame_stack[63] == blade_frame_stack[64];
+        blade_so_write(recursing ? "  in `" : "  under `");
+        blade_so_write(fn ? fn : "?");
+        blade_so_write(recursing ? "`, still recursing when the stack ran out\n"
+                                 : "`, the innermost function that keeps a frame\n");
+    }
+}
+__attribute__((constructor)) static void blade_so_install(void) {
+    struct rlimit lim;
+    if (getrlimit(RLIMIT_STACK, &lim) != 0 || lim.rlim_cur == RLIM_INFINITY) return;
+    blade_so_top = (uintptr_t)&lim;
+    uintptr_t span = (uintptr_t)lim.rlim_cur + 1024 * 1024;
+    blade_so_low = blade_so_top > span ? blade_so_top - span : 0;
+    stack_t alt = {0};
+    alt.ss_sp = blade_so_altstack;
+    alt.ss_size = sizeof blade_so_altstack;
+    if (sigaltstack(&alt, NULL) != 0) return;
+    struct sigaction act = {0};
+    act.sa_sigaction = blade_so_handler;
+    act.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+    sigemptyset(&act.sa_mask);
+    sigaction(SIGSEGV, &act, NULL);
+    sigaction(SIGBUS, &act, NULL);
 }
 #endif
 

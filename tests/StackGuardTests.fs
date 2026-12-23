@@ -141,7 +141,7 @@ let private gppOnPath () =
     (match Environment.GetEnvironmentVariable "PATH" with null -> "" | p -> p).Split(Path.PathSeparator)
     |> Array.exists (fun d -> try File.Exists(Path.Combine(d, "g++.exe")) || File.Exists(Path.Combine(d, "g++")) with _ -> false)
 
-let private stackOverflowExit = int 0xC00000FDu
+let private stackOverflowExit = if OperatingSystem.IsWindows() then int 0xC00000FDu else 139
 
 // ---------------------------------------------------------------------------------------------------
 // The block

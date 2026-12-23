@@ -268,7 +268,7 @@ let runGrRenderTests () : BlockResult =
         // (a) only the plain name beside baseDir -> that's what's found.
         let besideOnlyPlain = Path.Combine(resDir, "beside-plain")
         Directory.CreateDirectory besideOnlyPlain |> ignore
-        let plainHere = Path.Combine(besideOnlyPlain, "gr-render.exe")
+        let plainHere = Path.Combine(besideOnlyPlain, GR.helperLeaf)
         File.WriteAllText(plainHere, "x")
         match GR.resolveHelperFrom besideOnlyPlain with
         | Ok p -> pin "beside baseDir: the plain name is found when no stamped build exists" plainHere p
@@ -277,7 +277,7 @@ let runGrRenderTests () : BlockResult =
         // (b) both names beside baseDir -> the platform-stamped one wins.
         let besideBoth = Path.Combine(resDir, "beside-both")
         Directory.CreateDirectory besideBoth |> ignore
-        File.WriteAllText(Path.Combine(besideBoth, "gr-render.exe"), "x")
+        File.WriteAllText(Path.Combine(besideBoth, GR.helperLeaf), "x")
         let stampedHere = Path.Combine(besideBoth, GR.stampedHelperLeaf)
         File.WriteAllText(stampedHere, "x")
         match GR.resolveHelperFrom besideBoth with
@@ -292,7 +292,7 @@ let runGrRenderTests () : BlockResult =
         Directory.CreateDirectory walkBase |> ignore
         let toolsDir = Path.Combine(walkRoot, "tools", "gr-render")
         Directory.CreateDirectory toolsDir |> ignore
-        File.WriteAllText(Path.Combine(toolsDir, "gr-render.exe"), "x")
+        File.WriteAllText(Path.Combine(toolsDir, GR.helperLeaf), "x")
         let stampedUp = Path.Combine(toolsDir, GR.stampedHelperLeaf)
         File.WriteAllText(stampedUp, "x")
         match GR.resolveHelperFrom walkBase with
@@ -306,7 +306,7 @@ let runGrRenderTests () : BlockResult =
         match GR.resolveHelperFrom emptyBase with
         | Error e ->
             ok "not found anywhere names both the stamped and plain leaf"
-               (e.Contains GR.stampedHelperLeaf && e.Contains "gr-render.exe" && e.Contains " or ")
+               (e.Contains GR.stampedHelperLeaf && e.Contains $" {GR.helperLeaf} beside" && e.Contains " or ")
                e
         | Ok p -> record "not found anywhere names both the stamped and plain leaf" Fail ($"unexpectedly resolved: {p}"))
 

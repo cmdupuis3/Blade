@@ -70,6 +70,8 @@ threads for every licensed loop. A test about a setting sets it itself.
 - **The C++ headers are compiled once** per set of flags (`BLADE_PCH`).
 - **The comparisons run several programs at once.** `BLADE_INTERP_JOBS=1` and `BLADE_OPT_DIFF_JOBS=1`
   bring back one at a time.
+- **Corpus and documentation tests run one per processor.** `BLADE_TEST_JOBS=<n>` sets another number; a C++
+  compile takes a few hundred MB, so lower it where memory is short.
 - `--timings <file>` writes where the time went.
 
 `tests/TestMap.fs` lists, for every test key, which source files it covers. A key without a row fails the

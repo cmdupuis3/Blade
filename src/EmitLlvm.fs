@@ -7828,7 +7828,7 @@ and private trySyrkTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
         // facts ride the fact layer's switch like every other declaration.
         let pa = paramAttr ()
         let ro, nc =
-            if factEnabled factParamAttrs then " readonly captures(none)", " captures(none)" else "", ""
+            if factEnabled factParamAttrs then " readonly nocapture", " nocapture" else "", ""
         need c ($"declare void @{tilesSymbol}(i64{pa}, i64{pa}, ptr{pa}{ro}, i64{pa}, ptr{pa}{nc}, i64{pa}, i64{pa}, i64{pa}, i64{pa}, i64{pa}, double{pa}, ptr{pa}{nc}, i64{pa}){(attrRef c grpTileCore)}")
         ln c ($"; syrk tile (shared C core blade_llvm_tiles.c over blade_tiles.h, 6x8, KC={kc}, row groups of {g}): per cell the serial prodsum")
         ln c (renderCall { Dest = None; RetTy = ScVoid; Callee = "@" + tilesSymbol
@@ -7911,7 +7911,7 @@ and private tryRowTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
         // returns. Parameter facts ride the fact layer's switch.
         let pa = paramAttr ()
         let ro, ncap =
-            if factEnabled factParamAttrs then " readonly captures(none)", " captures(none)" else "", ""
+            if factEnabled factParamAttrs then " readonly nocapture", " nocapture" else "", ""
         match cand.Shape with
         | Blade.LinAlgPatterns.AntiPair (cx, cy) ->
             match Blade.CodeGenExprSupport.antisymTileSchedule () with

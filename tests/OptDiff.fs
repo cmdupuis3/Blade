@@ -488,7 +488,7 @@ let runOptDiffTestsOver (slice: Slice) (licensed: bool) (categories: string list
             // PHASE 2, parallel: nothing here reads an optimizer gate.
             let results =
                 pending.ToArray()
-                |> Array.Parallel.map (fun p -> (p, compileAndRun outDir (p.Stem + "_on") p.On, compileAndRun outDir (p.Stem + "_off") p.Off))
+                |> mapInFlight (fun _ p -> (p, compileAndRun outDir (p.Stem + "_on") p.On, compileAndRun outDir (p.Stem + "_off") p.Off))
             for (p, on, off) in results do
                 // the culprits are computed only when a failure prints them
                 let who () = culpritsOf p |> String.concat "+"

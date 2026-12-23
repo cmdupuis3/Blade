@@ -62,8 +62,30 @@ let private fmtOrigin (o: (string * Toolchain.Origin) option) =
     | Some (v, Toolchain.FromFile) -> "File " + fmtStr v
 let private normalize (s: string) =
     let lad = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-    s.Replace(AppContext.BaseDirectory.Replace("\\", "\\\\"), "<base>\\\\")
+    s.Replace(AppContext.BaseDirectory.Replace("\\", "\\\\"), (if OperatingSystem.IsWindows() then "<base>\\\\" else "<base>/"))
      .Replace(lad.Replace("\\", "\\\\"), "<localappdata>")
+
+/// The tables were recorded on Windows. Elsewhere a row's paths, in its setting
+/// and in the recorded text, are read as this system's: `C:\bt\cache` is
+/// `/bt/cache`. (Not a `\` before a quote: that one escapes the quote.)
+let private hostPaths (s: string) : string =
+    if OperatingSystem.IsWindows() then s
+    else
+        let noDrive = Text.RegularExpressions.Regex.Replace(s, @"[cC]:(?=\\)", "")
+        Text.RegularExpressions.Regex.Replace(noDrive, @"\\+(?!"")", "/")
+
+/// hostPaths for the readers of a path LIST, whose separator is `;` on Windows
+/// and `:` elsewhere: the two swap, in the setting and in the recorded text.
+let private hostPathList (s: string) : string =
+    if OperatingSystem.IsWindows() then s
+    else hostPaths s |> String.map (fun c -> if c = ';' then ':' elif c = ':' then ';' else c)
+
+let private hostTextOf (reader: string) : string -> string =
+    match reader with
+    // the private spool takes a drive-letter root on every system
+    | "CodeGenPrivateSpool.knobPolicy" -> id
+    | "LinAlgPatterns.blasCompileLink" | "LinAlgPatterns.lapackCompileLink" -> hostPathList
+    | _ -> hostPaths
 
 // ---------------------------------------------------------------------------
 // One row's environment.
@@ -1057,7 +1079,13 @@ let private runK16bTables (check: string -> bool -> string -> unit) =
             let mutable changed = 0
             let bad =
                 [ for (i, s) in List.indexed k16bSpellings do
-                    Environment.SetEnvironmentVariable(knob, Option.toObj s)
+                    let hostText = hostTextOf id
+                    // `/abs` has no drive, so Windows does not read it as `C:\abs`;
+                    // elsewhere the two are one path.
+                    let i =
+                        if s = Some "/abs" && hostText "C:\\abs" = "/abs"
+                        then List.findIndex ((=) (Some "C:\\abs")) k16bSpellings else i
+                    Environment.SetEnvironmentVariable(knob, Option.toObj (Option.map hostText s))
                     let got = k16bRun r
                     Environment.SetEnvironmentVariable(knob, null)
                     let old = if i < pattern.Length then (let j = k16bDigits.IndexOf pattern[i] in if j >= 0 && j < values.Length then values[j] else "?") else "?"
@@ -1068,6 +1096,7 @@ let private runK16bTables (check: string -> bool -> string -> unit) =
                             changed <- changed + 1
                             if n = old then "T12 ROW EQUALS THE OLD RESULT " + old else n
                         | None -> old
+                    let expected = hostText expected
                     if got <> expected then yield $"{knob}={fmtOpt s}: expected {expected} (old {old}), new {got}" ]
             for (k, _) in fixedEnv do Environment.SetEnvironmentVariable(k, null)
             check $"table {id}" bad.IsEmpty
@@ -1253,11 +1282,13 @@ let private runChecks (blockName: string) (stateful: bool) (suiteCleared: string
                 let bad =
                     rows
                     |> List.choose (fun (_, env, file, expected) ->
-                        let got = withRow env file (f env)
+                        let hostPaths = hostTextOf readerName
+                        let hostEnv = env |> List.map (fun (k, v) -> (k, Option.map hostPaths v))
+                        let got = withRow hostEnv file (f hostEnv)
                         let expected =
                             match tablesT12 |> List.tryFind (fun (r, e, _) -> r = readerName && e = env && file.IsNone) with
-                            | Some (_, _, changed) -> changed
-                            | None -> expected
+                            | Some (_, _, changed) -> hostPaths changed
+                            | None -> hostPaths expected
                         if got = expected then None
                         else
                             let envText = env |> List.map (fun (k, v) -> $"{k}={fmtOpt v}") |> String.concat " "

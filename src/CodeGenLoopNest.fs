@@ -6031,6 +6031,7 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
     let refCount = System.Collections.Generic.Dictionary<int * IRId, int>()
     let letBodies = System.Collections.Generic.Dictionary<int * IRId, IRExpr>()
     let rec walk (home: int) (loops: IRId list) (e: IRExpr) =
+        StackGuard.check "owned moves" Blade.Ast.noSpan
         match e with
         | IRVar (id, _) ->
             refCount[(home, id)] <- (match refCount.TryGetValue((home, id)) with | true, n -> n + 1 | _ -> 1)

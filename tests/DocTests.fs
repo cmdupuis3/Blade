@@ -297,7 +297,7 @@ let runDocTests (filter: string option) : BlockResult =
     let verdicts =
         blocks
         |> Array.ofList
-        |> Array.Parallel.map (fun b -> b, judge outputDir gpp b)
+        |> mapInFlight (fun _ b -> b, judge outputDir gpp b)
         |> Array.toList
     let count k = blocks |> List.filter (fun b -> b.Kind = k) |> List.length
     for (b, (o, d)) in verdicts do

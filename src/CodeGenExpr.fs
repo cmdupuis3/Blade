@@ -304,6 +304,17 @@ let private withInlinePool (id: IRId) (value: IRExpr) (render: unit -> string) :
         try render ()
         finally scope.InlinePools <- saved
 
+/// A tuple member's text, of the C++ type the tuple's own type gives it. An
+/// Int64 value is `long long` once a literal is in it (`x + 1LL`), and int64_t is
+/// `long` on LP64 Linux, so `c ? make_tuple(x) : make_tuple(0LL)` had two tuple
+/// types there. A plain name is declared at its type already.
+let private tupleMemberText (e: IRExpr) (s: string) : string =
+    let isName = s |> Seq.forall (fun c -> System.Char.IsAsciiLetterOrDigit c || c = '_')
+    match e with
+    | IRVar _ | IRParam _ when isName -> s
+    | _ when scalarElemOf (inferExprType e) = Some ETInt64 -> $"int64_t({s})"
+    | _ -> s
+
 /// LEFT-TO-RIGHT COMPONENTS (gap G300, formalism 10.2: a tuple evaluates its
 /// members at construction, left to right). `std::make_tuple(a, b)`,
 /// `std::complex<T>(re, im)` and `std::fma(a, b, c)` are function calls, whose
@@ -499,7 +510,7 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         $"({(exprToCppCore subst names cond)} ? {(exprToCppCore subst names thenBr)} : {(exprToCppCore subst names elseBr)})"
     | IRTuple exprs ->
         renderOrderedCall exprs (exprs |> List.map (exprToCppCore subst names))
-            (fun parts -> $"""std::make_tuple({(parts |> String.concat ", ")})""")
+            (fun parts -> $"""std::make_tuple({(List.map2 tupleMemberText exprs parts |> String.concat ", ")})""")
     | IRFma (a, b, c) ->
         // std::fma is correctly rounded on every libm Blade links (and a
         // single vfmadd on any -march with FMA), so it is bit-identical to
@@ -666,7 +677,7 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         $"{(exprToCppCore subst names arr)}[{(exprToCppCore subst names idx)}]"
     | IRTupleCons (head, tail) ->
         renderOrderedCall [ head; tail ] ([ head; tail ] |> List.map (exprToCppCore subst names))
-            (fun ps -> $"std::tuple_cat(std::make_tuple({ps[0]}), {ps[1]})")
+            (fun ps -> $"std::tuple_cat(std::make_tuple({(tupleMemberText head (ps[0]))}), {ps[1]})")
     | IRTupleDecons tuple ->
         exprToCppCore subst names tuple  // Decons is handled by projection
     | IRMatch (scrutinee, cases) ->

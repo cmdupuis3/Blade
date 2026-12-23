@@ -733,8 +733,8 @@ let compileCppMemcheck (srcText: string option) (extraLinkInputs: string list) (
                     Ok exeFullPath
         else
             // Linux/macOS: g++/clang++ carry ASan natively; -O0 -g mirrors
-            // the /Od /Zi profile. LeakSanitizer (where the platform has it)
-            // comes for free on top of the BLADE-MEMCHECK report line.
+            // the /Od /Zi profile. LeakSanitizer is off by default
+            // (blade_runtime.hpp's __asan_default_options).
             let args =
                 $"-std=c++17 -O0 -g -fwrapv -fopenmp -fsanitize=address -Werror=float-conversion -Werror=narrowing -DBLADE_POOL_CACHE_OFF=1 -o \"{exeFullPath}\" \"{cppFullPath}\""
             match runProc "g++" args 300000 with
@@ -1827,6 +1827,10 @@ let internal llvmShimDefines () : string =
         |> String.concat ""
     (if CodeGen.memcheckEnabled () then " -DBLADE_POOL_CACHE_OFF=1" else "") + pool
 
+/// What a clang link of the shim adds: clang links no libm by itself, and on
+/// Windows it is part of ucrt.
+let internal clangLibmArg = if Platforms.os = Platforms.Windows then "" else " -lm"
+
 /// Build the BLADE_LLVM lane's runtime shim into `outputDir`, returning the
 /// object to link and its IDENTITY (a hash of everything the `clang -c` reads
 /// or is told: the shim source text, the full flag/define string, and the
@@ -2071,11 +2075,8 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
         match buildLlvmShim clang dir with
         | Error e -> Error e
         | Ok (shimObj, shimIdentity) ->
-            // clang links as C here: outside Windows `pow`, `exp`, ... of the
-            // shim and of the lowered intrinsics live in libm, not in libc.
-            let mathLib = if Platforms.os = Platforms.Windows then "" else " -lm"
             let args =
-                $"{(llvmOptFlags ())}{llvmOrderedReductionsFlag} -Wno-override-module -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}{mathLib}"
+                $"{(llvmOptFlags ())}{llvmOrderedReductionsFlag} -Wno-override-module -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}{clangLibmArg}"
             // Windows-only for the same reason as the g++ arm; a key that
             // cannot be built (unreadable .ll) just skips the cache, never
             // the compile.
@@ -2171,7 +2172,7 @@ let describeCrashExit (exitCode: int) : string option =
         | 0xC0000094u -> nt "STATUS_INTEGER_DIVIDE_BY_ZERO" ""
         | 0xC0000095u -> nt "STATUS_INTEGER_OVERFLOW" ""
         // The program's own recursion ran out of stack: the interpreter's BL8017 panic, said by the
-        // OS. On Windows the compiled program reports it itself first, naming the function its
+        // OS. The compiled program reports it itself first, naming the function its
         // shadow stack holds (blade_runtime.hpp / blade_llvm_shim.c, a vectored handler installed at
         // start: nothing per call); describeCrashExitAfter then adds only the note. This line is the
         // report when the program could not (another thread, a CUDA program, a build without it).
@@ -2203,12 +2204,15 @@ let describeCrashExit (exitCode: int) : string option =
         | _ -> None
 
 /// describeCrashExit, given what the program wrote: a program that already reported its own stack
-/// overflow (the `error[BL8017]` line of its vectored handler, naming the function) gets only the note,
+/// overflow (the `error[BL8017]` line of its handler, naming the function) gets only the note,
 /// so the sentence is never printed twice.
 let describeCrashExitAfter (exitCode: int) (programOutput: string) : string option =
     if Platforms.os = Platforms.Windows && uint32 exitCode = 0xC00000FDu
        && programOutput.Contains "error[BL8017]: " then
         Some (stackOverflowNote.TrimStart() + " (STATUS_STACK_OVERFLOW, 0xC00000FD)")
+    elif Platforms.os <> Platforms.Windows && (exitCode = 139 || exitCode = 135)
+         && programOutput.Contains "error[BL8017]: " then
+        Some (stackOverflowNote.TrimStart() + $" (exit {exitCode})")
     else describeCrashExit exitCode
 /// Run a compiled executable with an explicit working directory. `blade run`
 /// builds in a private scratch directory but runs the program where its SOURCE

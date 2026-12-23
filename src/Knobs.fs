@@ -575,6 +575,11 @@ let interpTimeoutMs =
         [ v "<ms>" "a positive per-test ceiling; a malformed value is the default" ]
         Untouched EnvOnly true
         "The per-test ceiling of the interpreter differential, in milliseconds."
+let testJobs =
+    knob "BLADE_TEST_JOBS" TestHarness [ Harness ] "the processor count"
+        [ v "<n>" "n >= 1 tests in flight"; v "1" "one test at a time" ]
+        Untouched EnvOnly true
+        "How many corpus and documentation tests the harness compiles and runs at once."
 let interpJobs =
     knob "BLADE_INTERP_JOBS" TestHarness [ Harness ] "the processor count"
         [ v "<n>" "n >= 1 tests prepared ahead"; v "1" "one test at a time (the A/B arm)" ]
@@ -712,7 +717,7 @@ let all : Knob list =
       orbitActions; joinThreads; march; fpContract; stdlib; printSelection; printForm; printBits
       tileCache; tileCacheVerbose; runRecord; poolRetain; ownedMove; workspaceCensus
       privateSpool; llvm; llvmClang; exeCache; pch; toolchainFile; perfCounters
-      phaseTiming; interpTimeoutMs; interpJobs; optDiffJobs; interpReading; netcdfDir; blasFlavor; memberVerbose
+      phaseTiming; interpTimeoutMs; testJobs; interpJobs; optDiffJobs; interpReading; netcdfDir; blasFlavor; memberVerbose
       poolEarlyRelease
       blasLink; blasInclude; lapackLink; lapackInclude; msmpiBin; llvmBricks; llvmFacts
       llvmDumpIr; shapeSpecCap; debugShapeSpec; gradDump; memcheckCxx; exeCacheVerbose

@@ -6869,14 +6869,14 @@ let internal resolveCategoryKey (cat: string) : (string * (string * string) list
         | _ -> None
 
 /// Whether `cat` names a corpus directory `test <lane> <cat>` can run: any
-/// single-file category, plus the lane's own extra spellings (`opt-diff`
-/// runs the multi-file corpus too; `interp` walks EVERY multi-file directory,
-/// as its no-category form does; `llvm` takes its reserved words -- `all`,
+/// single-file category, plus the lane's own extra spellings (`opt-diff` and `llvm`
+/// run the multi-file corpus too; `interp` walks EVERY multi-file directory,
+/// as its no-category form does; `llvm` also takes its reserved words -- `all`,
 /// `goldens`, `facts`, ... -- from `LlvmTests.llvmCategoryWords`).
 let private corpusCategoryExists (lane: string) (cat: string) : bool =
     let extras () =
         match lane with
-        | "opt-diff" | "optdiff" | "opt-diff-licensed" -> [ "multifile" ]
+        | "opt-diff" | "optdiff" | "opt-diff-licensed" | "llvm" -> [ "multifile" ]
         | "interp" -> (try Blade.Tests.Corpus.multiFileCategories () with _ -> [])
         | _ -> []
     List.contains cat (extras ())

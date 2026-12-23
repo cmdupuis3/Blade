@@ -1523,7 +1523,7 @@ let t = reduce(method_for(range<V>) <@> lambda(i) -> g(i, i), (+))
           ", i64 31, ptr "
           $", i64 0, i64 {Blade.CodeGenExprSupport.syrkTileKcMax}, i64 {rowG}, i64 {triEdge}, i64 0, double 0x3FF0000000000000, ptr "
           $", i64 {scratch6131})"
-          $"declare void {tileSym}(i64 noundef, i64 noundef, ptr noundef readonly captures(none), i64 noundef, ptr noundef captures(none),"
+          $"declare void {tileSym}(i64 noundef, i64 noundef, ptr noundef readonly nocapture, i64 noundef, ptr noundef nocapture,"
           "mustprogress nofree nosync nounwind willreturn memory(argmem: readwrite)" ]
         [ "readnone" ]
     check "syrk tile: the `/ d` tail rides the call as mode 1 and the divisor"
@@ -1545,7 +1545,7 @@ let t = reduce(method_for(range<V>) <@> lambda(i) -> g(i, i), (+))
     check "syrk tile: the fact kill switch strips the declaration's attributes"
         [ "BLADE_SYRK_TILE", None; "BLADE_LLVM_FACTS", Some "off" ] (gramSrc 61 31 "" "x")
         [ $"declare void {tileSym}(i64, i64, ptr, i64, ptr, i64, i64, i64, i64, i64, double, ptr, i64)" ]
-        [ "captures(none)"; "memory(argmem" ]
+        [ "nocapture"; "memory(argmem" ]
 
     // ---- the antisym pair and rank-3 simplex tile cores (M7 / M8) ---------
     // The C++ lane's `(|RowContraction|_|)` shapes at or above their
@@ -1589,7 +1589,7 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
           ", i64 802, i64 401, i64 0, i64 1, ptr "
           $", i64 0, i64 0, i64 {Blade.CodeGenExprSupport.antisymKcMax ()}, i64 {antiG6}, i64 0, double 0x3FF0000000000000, ptr "
           $", i64 {EmitLlvm.antisymTileScratchCells 61L 401L false antiG6})"
-          $"declare void {antiSym}(i64 noundef, i64 noundef, ptr noundef readonly captures(none), i64 noundef,"
+          $"declare void {antiSym}(i64 noundef, i64 noundef, ptr noundef readonly nocapture, i64 noundef,"
           "mustprogress nofree nosync nounwind willreturn memory(argmem: readwrite)" ]
         []
     check "antisym tile: BLADE_ANTISYM_TILE=4x4 passes the paired schedule"
@@ -1631,7 +1631,7 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
           $", i64 67, ptr "
           $", i64 {Blade.CodeGenExprSupport.syrkTileKcMax}, i64 {triEdge}, i64 1, double "
           $", i64 {EmitLlvm.sym3TileScratchCells 29L 67L 67L})"
-          $"declare void {sym3Sym}(i64 noundef, i64 noundef, ptr noundef readonly captures(none), i64 noundef, ptr noundef captures(none)," ]
+          $"declare void {sym3Sym}(i64 noundef, i64 noundef, ptr noundef readonly nocapture, i64 noundef, ptr noundef nocapture," ]
         []
     check "simplex tile: three K blocks (29 x 700) size the scratch at KC = 234"
         sym3Off (sym3Src 29 700 "")
@@ -2882,7 +2882,7 @@ let runLlvmTilesRawBitTests () : BlockResult =
                 // The C side: the lane's tile flags (same contraction) for the
                 // reference chain too, linked with the REAL object.
                 let llvmBuild =
-                    runText clang ($"""-x c -std=c11 {(Build.llvmOptFlags ())}{(EmitLlvm.tilesContractFlag ())}{fmaRef} -I "{work}" -o "{llvmExe}" "{src}" -x none "{obj}" """)
+                    runText clang ($"""-x c -std=c11 {(Build.llvmOptFlags ())}{(EmitLlvm.tilesContractFlag ())}{fmaRef} -I "{work}" -o "{llvmExe}" "{src}" -x none "{obj}"{Build.clangLibmArg} """)
                 let cppBuild =
                     runText "g++" ($"""-x c++ -std=c++17 {(Build.optFlags ())}{fmaRef} -I "{work}" -I "{cppDir}" -o "{cppExe}" "{src}" """)
                 match llvmBuild, cppBuild with
@@ -4756,7 +4756,7 @@ let runLlvmRuntimeShimTests () : BlockResult =
     let shimSrc = Path.Combine(dir, EmitLlvm.shimFileName)
     for (mode, defines) in [ "on", "-DBLADE_POOL_CACHE_STATS=1"; "off", "-DBLADE_POOL_CACHE_STATS=1 -DBLADE_POOL_CACHE_OFF=1" ] do
         let exe = Path.Combine(dir, $"shim_pool_{mode}{Platforms.exeExtension}")
-        match Build.runProc clang ($"-O2 {defines} -o \"{exe}\" \"{driver}\" \"{shimSrc}\"") 120000 with
+        match Build.runProc clang ($"-O2 {defines} -o \"{exe}\" \"{driver}\" \"{shimSrc}\"{Build.clangLibmArg}") 120000 with
         | Error e -> record ($"shim_pool_cache_{mode}") false ($"driver compile failed: {e}")
         | Ok () ->
             match runExeCapture exe with
@@ -4806,7 +4806,7 @@ let runLlvmRuntimeShimTests () : BlockResult =
             + (if p.IsDefault then "" else $" -DEXPECT_MAX={p.MaxBlockBytes}LL -DEXPECT_BUDGET={p.BudgetBytes}LL")
         let exe = Path.Combine(dir, $"shim_retain_{mode}{Platforms.exeExtension}")
         let name = $"shim_pool_retain_{mode}"
-        match Build.runProc clang ($"-O2 -DBLADE_POOL_CACHE_STATS=1{defs} -o \"{exe}\" \"{retainDriver}\" \"{shimSrc}\"") 120000 with
+        match Build.runProc clang ($"-O2 -DBLADE_POOL_CACHE_STATS=1{defs} -o \"{exe}\" \"{retainDriver}\" \"{shimSrc}\"{Build.clangLibmArg}") 120000 with
         | Error e -> record name false ($"driver compile failed: {e}")
         | Ok () ->
             match runExeCapture exe with

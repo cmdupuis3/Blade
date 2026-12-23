@@ -253,14 +253,7 @@ let private bitsSuffix = System.Text.RegularExpressions.Regex(" #[0-9a-f]{8}(?:[
 /// judged. BLADE_INTERP_JOBS: unset (or malformed) = the processor count; `1` =
 /// one test at a time, the order this gate had before 2026-11-15 (the A/B arm).
 /// A harness knob: no emission reads it. Read once per gate run.
-let private interpJobs () : int =
-    let dflt = max 1 Environment.ProcessorCount
-    match Blade.Knobs.raw Blade.Knobs.interpJobs with
-    | null | "" -> dflt
-    | s ->
-        match Int32.TryParse s with
-        | true, v when v >= 1 -> v
-        | _ -> dflt
+let private interpJobs () : int = jobsOf Blade.Knobs.interpJobs
 
 /// Run `work` over `items` with a bounded number in flight, and hand each result
 /// back by index. The caller asks for the indices in ASCENDING order: asking for

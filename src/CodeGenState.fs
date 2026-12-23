@@ -2879,8 +2879,10 @@ let addVarName id name ctx =
 
 /// THE RESERVED SPELLINGS OF THE EMITTED TRANSLATION UNIT (gap G252), generated
 /// mechanically from the configured prelude by
-/// tools/cpp-reserved-names/generate.sh into src/CppReservedNames.txt (an
-/// embedded resource): the object-like and function-like macros (`g++ -dM -E`),
+/// tools/cpp-reserved-names/generate.sh into src/CppReservedNames.txt and
+/// src/CppReservedNames.linux.txt (embedded resources, one per system; a name
+/// either one reserves is reserved everywhere, so a program's C++ does not
+/// depend on where it is emitted): the object-like and function-like macros (`g++ -dM -E`),
 /// the functions of the global namespace and of every named namespace, the
 /// global types / variables / templates, and nested_array_utilities, which the
 /// runtime hoists with a using-directive (`g++ -fdump-lang-raw`). Read once per
@@ -2888,23 +2890,28 @@ let addVarName id name ctx =
 let private cppReservedNameSets : Lazy<Map<string, System.Collections.Generic.HashSet<string>>> =
     lazy (
         let asm = System.Reflection.Assembly.GetExecutingAssembly()
-        use s =
-            match asm.GetManifestResourceStream "CppReservedNames.txt" with
-            | null -> Blade.Failure.internalError "C++ names" "the CppReservedNames.txt resource is missing from Blade.dll"
-            | s -> s
-        use r = new System.IO.StreamReader(s)
         let sets = System.Collections.Generic.Dictionary<string, System.Collections.Generic.HashSet<string>>()
-        let mutable cur : System.Collections.Generic.HashSet<string> | null = null
-        let mutable atEnd = false
-        while not atEnd do
+        for resource in [ "CppReservedNames.txt"; "CppReservedNames.linux.txt" ] do
+          use s =
+            match asm.GetManifestResourceStream resource with
+            | null -> Blade.Failure.internalError "C++ names" $"the {resource} resource is missing from Blade.dll"
+            | s -> s
+          use r = new System.IO.StreamReader(s)
+          let mutable cur : System.Collections.Generic.HashSet<string> | null = null
+          let mutable atEnd = false
+          while not atEnd do
             match r.ReadLine() with
             | null -> atEnd <- true
             | line ->
             let t = line.Trim()
             if t.StartsWith "[" && t.Contains "]" then
-                let set = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+                let section = t.Substring(1, t.IndexOf ']' - 1)
+                let set =
+                    match sets.TryGetValue section with
+                    | true, s -> s
+                    | _ -> System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
                 cur <- set
-                sets[t.Substring(1, t.IndexOf ']' - 1)] <- set
+                sets[section] <- set
             elif t <> "" && not (t.StartsWith "#") then
                 match cur with
                 | null -> ()
