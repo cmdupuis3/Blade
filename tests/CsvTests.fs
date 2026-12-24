@@ -1,10 +1,12 @@
 // CSV provider tests. Fully hermetic: fixtures are plain-text files written
 // on the fly (CsvProvider.CsvWrite / File.WriteAllText — no external
-// library, no committed fixture). Only the e2e compile+run blocks need g++,
-// and they skip gracefully without it (Build.BuildFailure.isSkip), mirroring
-// ZarrTests' discipline. Fixtures are written TWICE — at the compiler cwd
-// (compile-time metadata) and under ./generated_cpp_tests (exe cwd) — the
-// same split as NetcdfTests' sample.nc / ZarrTests' stores.
+// library) into the scratch tree, never into the checkout (G363); the one
+// committed fixture, ms_nan.csv, is only read. Only the e2e compile+run
+// blocks need g++, and they skip gracefully without it
+// (Build.BuildFailure.isSkip), mirroring ZarrTests' discipline. Fixtures are
+// written TWICE — at the path as the compiler cwd resolves it (compile-time
+// metadata, interpreted reads) and as the exe cwd, ./generated_cpp_tests,
+// resolves it (compiled reads) — the split RunRecordTests uses.
 module Blade.Tests.CsvTests
 
 open System
@@ -42,8 +44,11 @@ let runCsvTests () =
         | Error e -> e.Contains needle
         | Ok _ -> false
 
-    // Fixture files live under tests/fixtures/csv_files/ (not the repo root).
-    let fixDir = "tests/fixtures/csv_files"
+    // Fixtures and outputs live in the SCRATCH tree, never in the checkout:
+    // this block used to write into tests/fixtures/csv_files, so a run rewrote
+    // tracked files and left new ones there (G363). The relative path is the
+    // same text at both resolution roots, so a program source names one path.
+    let fixDir = "generated_cpp_tests/csv_fixtures"
     Directory.CreateDirectory fixDir |> ignore
     let fixFile (name: string) = fixDir + "/" + name
     let e2eDir = "./generated_cpp_tests"
@@ -864,7 +869,9 @@ let static B = b.vars.data |> c.read
     // ---------------------------------------------------------------
     printfn "\n--- boundary rule (BL8015) + masked read, both lanes ---"
     Blade.Tests.ProviderBoundaryTests.predicateParity check e2eDir
-    let msFix = fixFile "ms_nan.csv"   // 2 x 3: 1.5,nan,4.0 / 2.0,3.0,inf
+    // The committed fixture (docs/features/sql.md and ProviderDesugarTests name
+    // it too): read here, and staged under the exe cwd by `bothLanes`.
+    let msFix = "tests/fixtures/csv_files/ms_nan.csv"   // 2 x 3: 1.5,nan,4.0 / 2.0,3.0,inf
     (match Blade.Tests.ProviderBoundaryTests.bothLanes e2eDir "csv_boundary_refuse" [ msFix ] (sprintf """
 import csv as c
 let obs = c.load("%s")

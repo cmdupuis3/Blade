@@ -1,0 +1,14 @@
+// TEST: An array literal of tuples takes the widths of the array in the other arm
+// Gap G647, with index-types/945's cells and no annotation.
+let n: Int64 = 1
+let ps: Array<(Int64, Float64) like Idx<2>> = [(9, 1.0), (8, 2.0)]
+let by_if = if n > 1 then ps else [(1, 2.0), (3, 4.0)]
+let k = by_if(1)[0]
+let far = k * 5000000000
+// EXPECT: far = 15000000000
+let by_match = match n with
+    | 0 -> ps
+    | _ -> [(1, 2.0), (6, 4.0)]
+let m = by_match(1)[0]
+let farther = m * 5000000000
+// EXPECT: farther = 30000000000

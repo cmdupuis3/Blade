@@ -1446,23 +1446,23 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
                 acc |> Result.bind (fun (sofar: UnitSig option) ->
                     kernelBodyUnits env bound case.Body |> Result.bind (combineBranches "the arms of this `match`" sofar)))
                 (Ok None))
-    | TExprLet (_, varId, value, body) ->
+    | TExprLet (name, varId, value, body) ->
         kernelBodyUnits env bound value |> Result.bind (fun vu ->
-        kernelBodyUnits env (Map.add varId vu bound) body)
+        kernelBodyUnits (nameStageLet env name varId value) (Map.add varId vu bound) body)
     | TExprBlock (stmts, finalOpt) ->
         let foldStmt acc stmt =
-            acc |> Result.bind (fun (b: Map<IRId, UnitSig option>) ->
+            acc |> Result.bind (fun (env: TypeEnv, b: Map<IRId, UnitSig option>) ->
                 match stmt with
                 | TStmtLet binding ->
                     kernelBodyUnits env b binding.Value
                     |> Result.bind (bindingUnits binding)
-                    |> Result.map (fun vu -> Map.add binding.VarId vu b)
+                    |> Result.map (fun vu -> (nameStageLet env binding.Name binding.VarId binding.Value, Map.add binding.VarId vu b))
                 | TStmtAssign (_, rhs) ->
-                    kernelBodyUnits env b rhs |> Result.map (fun _ -> b)
+                    kernelBodyUnits env b rhs |> Result.map (fun _ -> (env, b))
                 | TStmtExpr sub ->
-                    kernelBodyUnits env b sub |> Result.map (fun _ -> b)
-                | TStmtForIn _ -> Ok b)
-        stmts |> List.fold foldStmt (Ok bound) |> Result.bind (fun b ->
+                    kernelBodyUnits env b sub |> Result.map (fun _ -> (env, b))
+                | TStmtForIn _ -> Ok (env, b))
+        stmts |> List.fold foldStmt (Ok (env, bound)) |> Result.bind (fun (env, b) ->
             match finalOpt with
             | Some f -> kernelBodyUnits env b f
             | None -> Ok None)
@@ -1529,6 +1529,10 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
     // walk covers both that (a var head resolves through `bound`) and an
     // operand that is itself an expression (`reduce(centered * centered, (+))`,
     // the body of `variance`, whose element unit is the product's).
+    // A `<$>` stage read or folded where it is written is walked for its own
+    // errors (gap G672): the unit its type carries may be provisional.
+    | TExprIndex (arr, _, _) | TExprReduce (arr, _, _) when isStageForm arr ->
+        kernelBodyUnits env bound arr |> Result.map (Option.orElseWith (fun () -> elemOfType arr.Type))
     | TExprIndex (arr, _, _) ->
         (match elemOfType arr.Type with
          | Some u -> Ok (Some u)
@@ -1551,6 +1555,14 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
     // operand carries no TOP-level unit annotation, so the plain scalar walk
     // read every nested map as "no claim".
     | TExprApply info -> nestedApplyElemUnits env bound info
+    // A `<$>` STAGE written in a kernel body is the same map (gap G672): a clash
+    // of its body is deferred while the enclosing parameters are open
+    // (functorMapOutputType), and this is where it is judged.
+    | TExprFunctorMap (f, c) -> nestedStageElemUnits env bound f c e.Type
+    // A stage or a map under a guard or a choice, for its errors only: the
+    // form itself claims no unit, as before.
+    | TExprGuard (cond, body) -> errorsOnly cond |> Result.bind (fun () -> errorsOnly body) |> Result.map (fun () -> None)
+    | TExprChoice (l, r) -> errorsOnly l |> Result.bind (fun () -> errorsOnly r) |> Result.map (fun () -> None)
     // `compute` is unit-transparent: it forces a computation to a value.
     | TExprCompute inner -> kernelBodyUnits env bound inner
     // A whole-array negation or conjugate changes no unit (c * conj(c) over meters cells is meters^2).
@@ -1658,6 +1670,13 @@ and nestedOperandElemUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e:
     match e.Kind with
     | TExprCompute inner -> nestedOperandElemUnits env bound inner
     | TExprApply info -> nestedApplyElemUnits env bound info
+    | TExprFunctorMap (f, c) -> nestedStageElemUnits env bound f c e.Type
+    // The cells of a guard are its body's, a choice's are either side's: read
+    // there, since the form's own stamp may be provisional too.
+    | TExprGuard (_, body) -> nestedOperandElemUnits env bound body
+    | TExprChoice (l, r) ->
+        nestedOperandElemUnits env bound l |> Result.bind (fun lu ->
+        nestedOperandElemUnits env bound r |> Result.map (fun ru -> lu |> Option.orElse ru))
     // RECOMPUTE rather than read the stamp: a synthesized elementwise binop
     // (`w * ts`) carries a first-pass element annotation computed while the
     // captured param was unresolved. Leaves stay elem-aware, so a scalar
@@ -1705,6 +1724,73 @@ and nestedApplyElemUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (info
                 List.fold2 (fun m (p: TypedParam) u -> Map.add p.VarId u m) bound li.Params inputUnits
             kernelBodyUnits env bound' li.Body
         | _ -> Ok None)
+
+/// Is `e` a `<$>` stage, bare or under `|> compute`?
+and isStageForm (e: TypedExpr) : bool =
+    match e.Kind with
+    | TExprFunctorMap _ -> true
+    | TExprCompute inner -> isStageForm inner
+    | _ -> false
+
+/// A block's `let f = <a lambda or a composition>` while the unit walk is under
+/// that let: a stage names its function (`f <$> c`), and the walk runs at the
+/// enclosing kernel's application, where the block's own names are not in scope.
+/// Any other let is left out, so a call reads its head as it did.
+and nameStageLet (env: TypeEnv) (name: string) (varId: IRId) (value: TypedExpr) : TypeEnv =
+    match value.Kind with
+    | TExprLambda _ | TExprCompose (OpCompose, _, _) ->
+        bindVarFull name varId value.Type None ReadOnly (Some value) env
+    | _ -> env
+
+/// The function a stage names, through its lets, each matched on the variable
+/// and not on the name alone: the walk may run in another scope than the one the
+/// stage was written in. A name out of reach is returned as it is.
+and stageFunction (env: TypeEnv) (stage: TypedExpr) : TypedExpr =
+    let rec chase (fuel: int) (e: TypedExpr) =
+        match e.Kind with
+        | TExprVar (name, vid, _) when fuel > 0 ->
+            (match lookupVar name env with
+             | Some { VarId = v; TypedValue = Some value } when v = vid -> chase (fuel - 1) value
+             | _ -> e)
+        | _ -> e
+    chase 64 stage
+
+/// The unit of the cells the stage `tF` yields over cells of the unit `cell`
+/// (None: the one its parameter's type carries), computed from its BODY as a
+/// map kernel's is (kernelBodyUnits): Some u is what
+/// the walk computed (u = None, no claim, is a bare number, as for the kernel);
+/// None, the stage is a declared function of concrete types, whose signature
+/// carries its unit. The parts of a composition `f >> g` are walked in order,
+/// g's parameter at the unit f's cells have. An operation the units forbid is
+/// the map's error. `bound` holds what the walk knows of the names around it.
+and stageBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (cell: UnitSig option option) (tF: TypedExpr) : TypeResult<UnitSig option option> =
+    let resolved = stageFunction env tF
+    match resolved.Kind with
+    | TExprLambda { Params = [ p ]; Body = body } ->
+        let bound = match cell with Some u -> Map.add p.VarId u bound | None -> bound
+        kernelBodyUnits env bound body |> Result.map Some
+    | TExprCompose (OpCompose, f, g) ->
+        stageBodyUnits env bound cell f |> Result.bind (fun first ->
+            let handed =
+                match first, env.Shared.Subst.Resolve f.Type with
+                | Some u, _ -> u
+                | None, FuncElem (_, r) -> IR.getUnits (env.Shared.Subst.Resolve r)
+                | None, _ -> None
+            stageBodyUnits env bound (handed |> Option.map Some) g)
+    | _ -> Ok None
+
+/// The stage twin of nestedApplyElemUnits (gap G672): `tF <$> tC` inside a
+/// kernel body, its cells' unit recomputed and its body walked at it. `ty` is
+/// the stage's own type, read for a declared function.
+and nestedStageElemUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (tF: TypedExpr) (tC: TypedExpr) (ty: IRType) : TypeResult<UnitSig option> =
+    nestedOperandElemUnits env bound tC |> Result.bind (fun cell ->
+        stageBodyUnits env bound (Some cell) tF |> Result.map (fun walked ->
+            match walked with
+            | Some u -> u
+            | None ->
+                match env.Shared.Subst.Resolve ty with
+                | ArrayElem at -> IR.getUnits (env.Shared.Subst.Resolve at.ElemType)
+                | r -> IR.getUnits r))
 
 /// `rExpr` is the right operand's typed expr, carried only so the `^` unit
 /// rule can read its exponent VALUE (see unitRulesForCaret); every other op

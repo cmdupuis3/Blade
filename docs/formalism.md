@@ -508,8 +508,10 @@ arms of a `match`, the other elements of an array literal, an index position.
 The elements of a NESTED array literal are its cells at every depth, in any
 order: `[[1, 2], [x, y]]` over Int64 names stores four Int64 cells, and rows of
 two fixed widths are refused as `[x32, x64]` is. The tuples of one literal
-share their widths component by component, and an array literal passed as an
-argument takes its parameter's, in the components of its tuples too.
+share their widths component by component, and so do an array literal or a tuple
+literal in one arm of an `if` or a `match` and the value in another. An array
+literal passed as an argument takes its parameter's, in the components of its
+tuples too.
 It adapts only when its VALUE fits the width it is given: an integer literal
 past Int32's range where an Int32 is fixed (`g(5000000000)` over `i: Int32`,
 `let x: Int32 = 5000000000`), or a float literal that does not round to a
@@ -927,6 +929,8 @@ with the component's spelling, `p[j]`) and the only ones that survive to
 codegen. A written component's unit is held to the rule of a plain parameter in
 the same place: a unit accepts a bare value and is accepted by one, two units
 that disagree are `BL3006`, and a quantity takes only that quantity (`BL3010`).
+The parameters of a kernel are held to it too: a map's, a `<$>` stage's, a fold's,
+a sort key's and a mask predicate's, written in place or given by name.
 A bare comma **constructs** a tuple at any binding site — `let t = b, c` has
 type `Tuple<2>` — matching the parenthesized literal `(b, c)` byte-for-byte
 from the checker down, and it **destructures** on the pattern side the same
@@ -3308,7 +3312,8 @@ two kinds of alias class (`docs/plans/plan-identity-transpose-compute.md` §2.1)
   the alias's source, or any binding or function whose declaration names a
   member (a view, alias, tuple, map or call result derived from one may share
   its storage) -- holds an assignment of any kind (a write to local storage
-  counts) or a call through a parameter, or names a definition that may write
+  counts) or a call through a parameter (an application of a parameter
+  annotated as an array is a read, `symmetry/505`), or names a definition that may write
   (one that does any of that, transitively; every expression counts, a lambda
   parameter's default included, `symmetry/160`). A name of another module
   counts as its declaration there does, and what that names in turn, through
@@ -3317,14 +3322,18 @@ two kinds of alias class (`docs/plans/plan-identity-transpose-compute.md` §2.1)
   that writes a `mut` parameter, its own module's state, or calls a function
   passed to it makes `B` a copy (`multifile/394`, `395`). Across an import the
   proof is stricter: every call and kernel must name its callee (a declared
-  function, a lambda written there, an operator), a value of another module
+  function, a lambda written there or bound to a name nothing reassigns, an
+  operator; `multifile/539`, `540`), any other value of another module
   must be plain data (numbers, or an array of them), a parameter pack counts as
   a write, and so does code that is no Blade source of the program (a provider,
   a built-in module). A root that may share what it names -- a call, or a
   `|> compute` of anything but a map -- adds its whole reach (the arguments, the
-  callee and everything they name), which must be never written too and must
-  stay inside this module (`symmetry/155`: `id1(X)` hands back `X`'s cells, with
-  or without `|> compute`). The proof also fails when another
+  callee and everything they name), which must be never written too
+  (`symmetry/155`: `id1(X)` hands back `X`'s cells, with or without
+  `|> compute`). The reach is followed into other modules through their
+  functions, and everything there that names one of those functions must write
+  nothing either (`multifile/537`, `538`); a reach that reads an array of
+  another module is refused, since what writes that array is judged there. The proof also fails when another
   module of the program imports this one. `blade plan` records every judged
   alias, `[alias-identity v1] B: applied [...]` or `declined -- <first failed
   condition>`. Identity is a language fact: `BLADE_TRANSPOSE_ELIDE`, which
@@ -3879,7 +3888,8 @@ generic part of a composition `f >> g` is an instance too.
 
 The cells of `f <$> c` are what f returns, as for that map: a number with the
 unit f's body computes from the cell's, a tuple, a struct. An f that returns an
-array for a cell is refused (BL3007): `method_for(c) <@> f` has its axes.
+array for a cell makes the row map `method_for(c) <@> f`: the array's axes come
+after c's.
 
 A `<$>` stage over an UNCOMPUTED guard or choice is accepted only where the laws
 of 10.4 and the stage over the computed value give the same cells: §10.4, "A
@@ -4194,7 +4204,7 @@ itself is not forced, and prints only if a forcing use forces it), and a named
 deferred tuple member `(p, 1.0)` member by member. Members that WRITE run left
 to right, each at its own position; which of two failing members is reported
 is not specified (§2.4). An `if` value whose arm is such a tuple (or an
-explicit `|> compute`) evaluates its condition, then ONLY the taken arm's
+explicit `|> compute`, or an array `guard` or `<|>`) evaluates its condition, then ONLY the taken arm's
 members; the untaken arm evaluates nothing. Two shapes of it are REFUSED
 (BL6002, at lowering, every lane): one inside a function body, a lambda or a
 loop body (the compiled lanes have no owner for the taken arm's storage after
@@ -4876,8 +4886,10 @@ library concern.
 - Tuples: `(a, b)` literals; destructuring exact / wildcard / `head :: tail`;
   `()` unit; `(e)` is grouping, not a 1-tuple.
 - Sum types: `type Reading = Value : Float64 | Missing`; construction
-  `Value(x)`; matched by payload pattern. The payload is a concrete type: a
-  type parameter (`type Option<T>`) parses and is not usable yet.
+  `Value(x)`; matched by payload pattern (a tuple payload by a tuple pattern,
+  `Pt((u, v))`). The payload is a concrete type: a declaration takes no type
+  parameters, and `type Option<T>` or `struct Pair<T>` is refused at the list
+  (BL1004).
 - Structs: named fields, construction `Point { x = 1.0, y = 2.0 }`, field
   access, destructuring, functional update `{ x = 3.0, ..p }`; dependent
   records (field bounds referencing earlier fields), constrained records

@@ -1670,7 +1670,7 @@ and genScalarExprBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
     // failing members is reported is not specified, decision 6, and this
     // ordered path stays: the lead's L4).
     | IRTuple elems when not (isWhollyDeferredTuple ctx elems)
-                         && (tupleNeedsMemberOrder ctx binding.Value || tupleHoldsArrayGuard binding.Value) ->
+                         && (tupleNeedsMemberOrder ctx binding.Value || tupleHoldsArrayGuard ctx binding.Value) ->
         genMemberOrderedTupleBinding ctx binding builder
     // An `if` whose branch is such a tuple, or an explicit compute of an
     // unforced array (gap G59): the taken branch is evaluated, member by
@@ -1761,6 +1761,10 @@ and genScalarExprBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
         let code = genScalarBinding ctx name (IRIndex (arrExpr', indices, identity)) binding.Type
         let ctx' = addVarName binding.Id name ctx
         (forceCode @ code, ctx')
+    | IRIf _ | IRMatch _ when isUnitValue binding.Value && not (statementArmsOf ctx.VarNames binding.Value).IsEmpty ->
+        // writes in arms that need statements (statementArmsOf)
+        let code = [ indentStr ctx + renderUnitStmtsWithArms (genStatementArm ctx builder) ctx.VarNames binding.Value ]
+        (code, addVarName binding.Id name ctx)
     | _ ->
         // Scalar expressions including tuples, field access, match, bind, pure
         let code = genScalarBindingWith (exprToCppWithArms (genStatementArm ctx builder) ctx.VarNames) ctx name binding.Value binding.Type
@@ -1805,7 +1809,9 @@ and genStatementArm (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId,
         let frees = popAllocScopeFrees (indentStr armCtx)
         if Map.containsKey resultId ctxA.DeferredComputations then
             exprError "unevaluated computation used as value - use |> compute"
-        else calledLambda (statementArmType resultTy) (code @ frees @ [ $"{indentStr armCtx}return {localVarName resultId};" ])
+        else
+            let result = if isUnitValue final then [] else [ $"{indentStr armCtx}return {localVarName resultId};" ]
+            calledLambda (statementArmType resultTy) (code @ frees @ result)
     finally truncateAllocScopeStack allocDepth
 
 /// This emitter's view of deferred binders for the SHARED member-order
@@ -1822,7 +1828,7 @@ and deferredViewOf (ctx: CodeGenContext) : IRLift.DeferredView =
 and isWhollyDeferredTuple (ctx: CodeGenContext) (elems: IRExpr list) : bool =
     IRLift.isWhollyDeferredTupleOf (deferredViewOf ctx) elems
 
-// WALKER: spine -- peels IRCompute wrappers; default = the node itself, safe because arrayGuardMember / genMemberOrderedTupleBinding then classify it or bind it through the general genBinding path
+// WALKER: spine -- peels IRCompute wrappers; default = the node itself, safe because computedWrapperMember / genMemberOrderedTupleBinding then classify it or bind it through the general genBinding path
 and stripComputeWrappers (e: IRExpr) : IRExpr =
     match e with
     | IRCompute inner -> stripComputeWrappers inner
@@ -1895,20 +1901,28 @@ and memberNeedsOrder (ctx: CodeGenContext) (e: IRExpr) : bool =
     IRLift.memberNeedsOrderOf (deferredViewOf ctx) e
 
 /// The ARRAY-valued guard written in place as a tuple member, under any
-/// `|> compute` (lane x3: `(guard(false, cf), cf2)`). A tuple evaluates its
-/// members at its construction (formalism 10.2), and the guard is the body's
-/// cells or zeros of its shape (10.4): no expression renders that (the scalar
-/// conditional `(p ? cf : 0.0)` was a g++ error), so the member is computed
-/// into a temporary at its own position (genMemberOrderedTupleBinding).
-and arrayGuardMember (e: IRExpr) : bool =
+/// `|> compute` (lane x3: `(guard(false, cf), cf2)`), and the array choice or
+/// fallback (`(a <|> b, 1.0)`, gap G592). A tuple evaluates its members at its
+/// construction (formalism 10.2), and no expression renders such an array
+/// (IRLift.isArrayWrapper), so the member is computed into a temporary at its own
+/// position (genMemberOrderedTupleBinding). An uncomputed choice counts only
+/// beside a member that is a value (`besideValue`): a tuple of nothing but
+/// computations is a deferred one to every lane's print rule
+/// (IRLift.computeDeferredIds).
+and computedWrapperMember (besideValue: bool) (e: IRExpr) : bool =
     match stripComputeWrappers e with
-    | IRGuard _ as g -> (match stripUnits (inferExprType g) with ArrayElem _ -> true | _ -> false)
-    | _ -> false
+    | IRGuard _ as g -> IRLift.isArrayWrapper g
+    | w -> IRLift.isArrayWrapper w && (besideValue || e.IsIRCompute)
 
-and tupleHoldsArrayGuard (value: IRExpr) : bool =
-    match value with
-    | IRTuple es -> es |> List.exists tupleHoldsArrayGuard
-    | e -> arrayGuardMember e
+/// Some member of the tuple is a value: not a computation in place or by name.
+and tupleHoldsValue (ctx: CodeGenContext) (value: IRExpr) : bool =
+    IRLift.tupleLeavesOf value |> List.exists (fun m ->
+        match m with
+        | IRVar (id, _) -> not (Map.containsKey id ctx.DeferredComputations)
+        | m -> not (IRLift.isDeferredValueForm m) || m.IsIRGuard)
+
+and tupleHoldsArrayGuard (ctx: CodeGenContext) (value: IRExpr) : bool =
+    IRLift.tupleLeavesOf value |> List.exists (computedWrapperMember (tupleHoldsValue ctx value))
 
 /// A module- or block-level tuple value that holds an explicit compute of an
 /// unforced array (round-3 W1-3; the shape `(h |> compute, y |> compute)`
@@ -1953,6 +1967,7 @@ and genMemberOrderedTupleBinding (ctx: CodeGenContext) (binding: IRBinding) (bui
     let name = bindingCppName binding
     let pos = ref -1
     let refused = ref false
+    let holdsValue = tupleHoldsValue ctx binding.Value
     // The leaves in the order `go` visits them, judged in the entry context:
     // a rebindable name leaf is read at its own position when a LATER leaf may
     // write (nameReadBeforeWrites; L10, reviewer N1). Should `go` meet a leaf
@@ -1994,7 +2009,7 @@ and genMemberOrderedTupleBinding (ctx: CodeGenContext) (binding: IRBinding) (bui
             match explicitComputeTupleMember accCtx leaf with
             | Some c -> bindTemp (IRCompute c) (computedMemberType accCtx c)
             | None when bareDeferredTupleMember accCtx leaf -> bindTemp (IRCompute leaf) (computedMemberType accCtx leaf)
-            | None when arrayGuardMember leaf ->
+            | None when computedWrapperMember holdsValue leaf ->
                 let g = stripComputeWrappers leaf
                 bindTemp (IRCompute g) (inferExprType g)
             | None ->
@@ -2056,8 +2071,8 @@ and genMemberOrderedIfBinding (ctx: CodeGenContext) (binding: IRBinding) (builde
         // (BL6002, every lane); this is the emitter's own backstop.
         let inFrame = (currentAllocScope ()).IsSome
         let arm (k: int) (e: IRExpr) =
-            // an array guard is computed in its branch (gap G331)
-            let e = match IRLift.arrayGuardArmOf (deferredViewOf ctxC) e with Some g -> IRCompute g | None -> e
+            // an array guard or choice is computed in its branch (gaps G331, G592)
+            let e = match IRLift.arrayWrapperArmOf (deferredViewOf ctxC) e with Some w -> IRCompute w | None -> e
             let tmp : IRBinding =
                 { Id = builder.FreshId(); Name = $"{name}__arm{k}"; Type = binding.Type; Value = e
                   IsConst = true; IsMutable = false }
@@ -5400,7 +5415,8 @@ and forceDeferredBindingIds (ctx: CodeGenContext) (builder: IRBuilder) (tmpBase:
         // IRVar arm carries the IRVar's type onto the synthesized binding).
         let ty =
             match Map.tryFind id accCtx.DeferredComputations with
-            | Some defExpr -> inferExprType defExpr
+            // (a `<$>` stage's is the array of its cells)
+            | Some defExpr -> computedMemberType accCtx defExpr
             | None -> IRTUnit
         let (code, ctx', _) = forceDeferredArrayInput accCtx builder ($"{tmpBase}_{id}") (IRVar (id, ty))
         (accCode @ code, ctx')
@@ -11109,6 +11125,11 @@ and genReduceJoinCore (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
              | t -> t)
         | None -> IRTScalar ETFloat64
     let leafNames = infos |> List.mapi (fun i _ -> $"{name}_{i}")
+    // A leg whose fold kernel may write keeps the join's run-time bounds in the
+    // loop header (hoistNestBounds), as a fold of its own does.
+    let foldWrites (i: int) =
+        if callableMayWrite callables[i] then Some "the fold kernel writes a captured binding (its applications are ordered side effects)"
+        else None
     let leafCgs =
         List.mapi (fun i (info: ApplyInfo) ->
             match leafVarIds[i] |> Option.bind (fun sid -> sharedIds |> List.tryFind (fun (s, _) -> s = sid)) with
@@ -11120,7 +11141,8 @@ and genReduceJoinCore (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
                 let cg0 = routeKernelBodyThroughCall di (buildLoopNestCodeGen di (arrayNamesOf di) (leafNames[i]) builder)
                 { cg0 with KernelExpr = IRVar (sid, sharedElemTy sid)
                            OutputType = callables[i].RetType
-                           FoldWrapper = Some (wnames[i]) }
+                           FoldWrapper = Some (wnames[i])
+                           FoldOmpDecline = foldWrites i }
             | None ->
             let (info', moved) = repoint info
             let cg0 = routeKernelBodyThroughCall info' (buildLoopNestCodeGen info' (arrayNamesOf info') (leafNames[i]) builder)
@@ -11138,7 +11160,8 @@ and genReduceJoinCore (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
                         substVar pid (IRVar (sid, sharedElemTy sid)) acc) body) cg0.KernelExpr
             { cg0 with KernelExpr = kernelExpr
                        OutputType = callables[i].RetType
-                       FoldWrapper = Some (wnames[i]) })
+                       FoldWrapper = Some (wnames[i])
+                       FoldOmpDecline = foldWrites i })
             infos
     match checkJoinCompatible (shareCgs @ leafCgs) with
     | Error reason ->

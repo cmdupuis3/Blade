@@ -1078,6 +1078,10 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     | IRChoice (left, right) ->
         if isDeferredOperand env left || isDeferredOperand env right then
             VDeferred (expr, env)
+        // An ARRAY choice over stored or computed arrays (gap G592; a tuple
+        // member, a function-body let) decides cell by cell: the force does.
+        elif (match stripUnits (typeOf left) with ArrayElem _ -> true | _ -> false) then
+            evalArrayNode st env (IRCompute expr)
         else
             let lv = evalExpr st env left
             if valueNonZero lv then lv else evalExpr st env right

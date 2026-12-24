@@ -1,0 +1,11 @@
+// TEST: A fold of a bare run-time range
+// Gap G601: the bounds are evaluated once, before the seed, and the cells are
+// counted: 2 + 3 + 4; 1 * 2 * 3 * 4; an empty range is its seed.
+function total(lo: Int64, hi: Int64) -> Int64 = reduce(lo..hi, (+))
+let k = Int64(floor(5.5))
+let a = total(2, 5)
+let b = reduce(1..k, (*))
+let c = reduce(k..2, (+), 7)
+// EXPECT: a = 9
+// EXPECT: b = 24
+// EXPECT: c = 7

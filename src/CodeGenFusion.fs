@@ -314,6 +314,12 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
                             yield (jj, e2.ArrayName, e2.RankComponent)
         } |> Set.ofSeq
 
+    // The shared levels' run-time bounds, once, above the outermost header and
+    // its pragma, as a nest of its own reads them (hoistNestBounds): no leaf's
+    // kernel, and no leg's fold kernel, may write.
+    let (boundDecls, boundNames) = hoistNestBounds primary leafCgs compoundArrays (mpiSlabVar.IsSome || joined.IsSome)
+    for d in boundDecls do lines <- lines @ [ind depth + d]
+
     for j in 0 .. primary.Bindings.Length - 1 do
         let pBinding = primary.Bindings[j]
         // Nest-level OpenMP pragma at the outermost level only, gated by the
@@ -368,7 +374,10 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
             | _ when j = 0 && joined.IsSome ->
                 // G7: the worker's chunk of the one shared level
                 $"for (size_t {pBinding.IndexName} = __rlo; {pBinding.IndexName} < __rhi; {pBinding.IndexName}++) {{"
-            | _ -> genForLoopHeader compoundArrays pBinding
+            | _ ->
+                match Map.tryFind j boundNames with
+                | Some bound -> genForLoopHeaderTo bound pBinding
+                | None -> genForLoopHeader compoundArrays pBinding
         let simdLine =
             match joined, simdFold with
             | Some plan, _ when j = 0 ->
@@ -1794,7 +1803,9 @@ let genPackedPoolCopy (arrTy: IRArrayType) (arrayCpp: string) (flatBase: string)
 /// name joins the print list); the LLVM lane already stores a folded named
 /// choice and prints it. A named GUARD is such a wrapper too (lane x3: `let g =
 /// guard(p, m)`, of a map or of a stored array, then `reduce(g, (+))` read an
-/// undeclared `g`): no fold form reads a guard cell by cell either.
+/// undeclared `g`): no fold form reads a guard cell by cell either. So is a named
+/// `<$>` stage over a stored array (`let e = f <$> sorted`), which no fold fuses
+/// with a map.
 let isDeferredWrapperOperand (ctx: CodeGenContext) (e: IRExpr) : bool =
     // WALKER: spine -- follows deferred aliases to a named choice / fallback / guard; default false = "not a named wrapper": a non-IRVar operand is folded where it stands and a name bound to anything else is a map the fold resolves or a stored array
     let rec go (seen: Set<IRId>) (e: IRExpr) =
@@ -1803,7 +1814,18 @@ let isDeferredWrapperOperand (ctx: CodeGenContext) (e: IRExpr) : bool =
             (match Map.tryFind id ctx.DeferredComputations with
              | Some (IRChoice _ | IRFallback _ | IRGuard _) -> true
              | Some (IRVar _ as inner) -> go (Set.add id seen) inner
+             | Some (IRFunctorMap (_, c)) -> overStoredArray (Set.add id seen) c
              | _ -> false)
+        | _ -> false
+    // WALKER: spine -- the computation under a stack of stages; default = "an array the stage reads by name" when it is one, else false: the fold resolves a map itself
+    and overStoredArray (seen: Set<IRId>) (c: IRExpr) =
+        match c with
+        | IRCompute x | IRFunctorMap (_, x) -> overStoredArray seen x
+        | IRVar (id, ty) when not (Map.containsKey id ctx.DeferredComputations) -> (match stripUnits ty with ArrayElem _ -> true | _ -> false)
+        | IRVar (id, _) when not (Set.contains id seen) ->
+            (match Map.tryFind id ctx.DeferredComputations with
+             | Some (IRFunctorMap (_, x)) -> overStoredArray (Set.add id seen) x
+             | _ -> go seen c)
         | _ -> false
     go Set.empty e
 

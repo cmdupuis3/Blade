@@ -846,13 +846,7 @@ and checkImportDecl (env: TypeEnv) (qname: QualifiedName) (style: ImportStyle) :
                      || Map.containsKey name exports.StaticValues
                      || Map.containsKey name exports.Units
                      || Map.containsKey name exports.VariantTags))
-            |> Option.map (fun name ->
-                let exported =
-                    Seq.append (Map.keys exports.Variables) (Map.keys exports.TypeNames)
-                    |> Seq.filter (fun k -> not (k.StartsWith "__") && not (k.Contains "."))
-                    |> Seq.distinct |> Seq.sort |> Seq.truncate 12
-                    |> String.concat ", "
-                (name, exported))
+            |> Option.map (fun name -> (name, exportedNamesListing exports))
         | _ -> None
     match missingSelective with
     | Some (name, exported) -> Error (ImportNameMissing (fullName, name, exported))

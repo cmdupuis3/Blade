@@ -1857,6 +1857,7 @@ the array's flat storage holds them in." shape detail
     | IndexTypeArithForbidden name -> $"an index value of '{name}' is an integer (an Int64 carrying its index type), and it does not combine with a non-integer operand: Blade converts nothing implicitly. Convert it with the type in call position -- Float64(i) -- or convert the other operand to an integer."
     | BuiltinArgErr msg | ArgCountErr msg | TypeMismatchErr msg | InvalidApplicationErr msg
     | PatternErr msg | UnitMagnitudeErr msg | ExtentErr msg | UnknownAxisPathErr msg
+    | UnknownMemberErr msg | UnboundNameErr msg
     | ConstraintErr msg | StaticEvalErr msg | IndexTypeErr msg | DistAlgebraErr msg
     | InternalErr msg | GenericVarErr msg | ReductionFormErr msg | CompactStorageErr msg
     | IndexSpaceErr msg | StaticValueErr msg | SegmentedDomainErr msg | RecArrayFormErr msg
@@ -1946,7 +1947,7 @@ let diagnosticOfCompileError (e: CompileError) : Blade.Diagnostics.Diagnostic =
         | Some c -> c
         | None ->
             match e.Error with
-            | UnboundVariable _ | ImportNameMissing _ -> "BL2001"
+            | UnboundVariable _ | ImportNameMissing _ | UnboundNameErr _ -> "BL2001"
             // Same-scope duplicate `function` name: a name-binding refusal,
             // so it lives in the BL2xxx resolution band, not BL3xxx.
             | DuplicateFunctionDecl _ | DuplicateDecl _ | ProviderTypeClash _ -> "BL2009"
@@ -2104,7 +2105,7 @@ let diagnosticOfCompileError (e: CompileError) : Blade.Diagnostics.Diagnostic =
             | PatternErr _ -> "BL3004"
             | UnitMagnitudeErr _ -> "BL3006"
             | ExtentErr _ -> "BL3016"
-            | UnknownAxisPathErr _ -> "BL2002"
+            | UnknownAxisPathErr _ | UnknownMemberErr _ -> "BL2002"
             | ConstraintErr _ -> "BL4001"
             | StaticEvalErr _ -> "BL4002"
             | IndexTypeErr _ -> "BL4003"

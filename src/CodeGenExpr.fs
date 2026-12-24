@@ -1003,6 +1003,13 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         exprError "parallel combinator in expression position"
     | IRFusion _ ->
         exprError "fusion combinator in expression position"
+    | IRChoice _ when Blade.IRLift.isArrayWrapper expr ->
+        // An ARRAY choice decides cell by cell. The spelling below compared the
+        // left array's pointer with 0 and answered that array whole, its zero
+        // cells included (gap G592). A statement computes it, where the lift
+        // bound it or inside its arm (statementArmsOf); one that reaches here
+        // has no statement. (deferred, as for a guard: renderGuardExpr)
+        deferredExprError "BLADE_CODEGEN_ERROR_ARRAY_CHOICE_IN_AN_EXPRESSION" "an array choice inside an expression has no statement to be computed in - bind the choice first, in a let of its own, and read the name here"
     | IRChoice (a, b) ->
         // a <|> b: the left operand is bound to a temporary so it is
         // evaluated exactly once (normative scalar <|> semantics, matching
@@ -3140,6 +3147,9 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
 /// lives in the exprToCppCore let-rec group since statements re-enter
 /// expression rendering for their operands (loop bounds, RHS, indices).
 and renderUnitStmts (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) : string =
+    match trySubst subst expr with
+    | Some statements -> statements + ";"  // an arm with statements of its own (statementArmsOf)
+    | None ->
     match expr with
     | IRLit IRLitUnit -> ""
     | IRIf (cond, a, b) ->
@@ -3240,6 +3250,9 @@ and renderExtentExpr (subst: SubstMap) (names: Map<IRId, string>) arr dim : stri
     match arr with
     | GatherTeardown _ ->
         bindInlineGathers subst names false [ arr ] (fun ops -> renderExtentExpr subst names (List.head ops) dim)
+    // A choice has its operands' one shape, read off the left one (a run-time
+    // extent; a static one is a literal below): no cell is evaluated.
+    | IRChoice (l, _) when Blade.IRLift.isArrayWrapper arr -> renderExtentExpr subst names l dim
     // GROUP i's LENGTH, `extents(grouped(i))` (G1): read off the offsets the
     // grouped value's extents table carries (emitGroupedExtentsTable) -- the
     // row view is a bare pointer with no length of its own.

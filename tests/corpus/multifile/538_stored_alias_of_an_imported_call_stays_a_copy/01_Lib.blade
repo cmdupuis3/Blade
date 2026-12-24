@@ -1,0 +1,6 @@
+// TEST: Stored alias of an imported call stays a copy
+// MODULE: Lib
+module Lib
+let tab: Array<Float64 like Idx<2>> = [1.0, 2.0]
+function table() -> Array<Float64 like Idx<2>> = tab
+function mk() -> Array<Float64 like Idx<2>> = [3.0, 4.0]

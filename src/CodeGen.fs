@@ -316,10 +316,10 @@ let rec private genFuncBodyScoped
     // binds) is emitted as a body of its own, with its own allocation scope,
     // inside a lambda called in its place, as the arms of a returned scalar `if`
     // are. An expression without one renders as it always did.
-    let exprToCpp (names: Map<IRId, string>) (e: IRExpr) : string =
-        exprToCppWithArms (fun scope arm ->
-            let armCtx = { armBase with VarNames = scope; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren }
-            calledLambda (statementArmType (inferExprType arm)) (genFuncBody armCtx builder scope "" arm)) names e
+    let renderArm (scope: Map<IRId, string>) (arm: IRExpr) : string =
+        let armCtx = { armBase with VarNames = scope; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren }
+        calledLambda (statementArmType (inferExprType arm)) (genFuncBody armCtx builder scope "" arm)
+    let exprToCpp (names: Map<IRId, string>) (e: IRExpr) : string = exprToCppWithArms renderArm names e
     // Indentation for genApplyCombinator emissions: the function body lives one
     // level deeper than the function declaration's ctx.Indent.
     let bodyIndent = ctx.Indent + 1
@@ -1051,7 +1051,7 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
         // `reduce(x, lambda(a, b) -> a + b + Float64(n))` with `n = extents(x)`.
         | IRIf _ | IRMatch _ | IRApp _ when isUnitValue value ->
             currentNames <- Map.add id varName currentNames
-            [ indent + renderUnitStmts emptySubst currentNames value ]
+            [ indent + renderUnitStmtsWithArms renderArm currentNames value ]
         | _ when (match inferExprType value with AnyPrimElem ETInt64 -> true | _ -> false) ->
             let valStr = exprToCpp currentNames value
             currentNames <- Map.add id varName currentNames

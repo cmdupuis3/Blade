@@ -6790,6 +6790,14 @@ let private planStoredAliasCallSrc =
     + "let F = E\n"
     + "let r = method_for(E, F) <@> lambda(a, b) where comm(a, b) -> a * b |> compute\n"
 
+/// ... and a call root whose kernel captures the callee's parameter: the
+/// capture is no other module's binding (gap G611). tests/corpus/symmetry/503.
+let private planStoredAliasCaptureSrc =
+    "let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\n"
+    + "function scale(X: Array<Float64 like Idx<3>>, s: Float64) = method_for(X) <@> lambda(x) -> x * s |> compute\n"
+    + "let E = scale(A, 2.0)\n"
+    + "let F = E\n"
+
 /// The alias written later: declined, dense (tests/corpus/symmetry/150).
 let private planStoredAliasWrittenSrc =
     planStoredAliasSrc + "B((0 : I)) = 9.0\n"
@@ -6808,6 +6816,12 @@ let private storedAliasForeignCallSources =
     [ ("Lib", "module Lib\n\nlet mut X: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\nfunction get() -> Array<Float64 like Idx<3>> = X\nfunction poke() -> Float64 = {\n    X(0) = 9.0\n    0.0\n}\n")
       ("Main", "module Main\nimport Lib\n\nlet A = Lib.get()\nlet B = A\nlet z = Lib.poke()\nlet snapshot = B(0)\n") ]
 
+/// ... and one whose callee makes the array: its reach is followed into Lib
+/// (gap G611, tests/corpus/multifile/537).
+let private storedAliasForeignFreshCallSources =
+    [ ("Lib", "module Lib\n\nfunction base() -> Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\nfunction mk() -> Array<Float64 like Idx<3>> = base()\n")
+      ("Main", "module Main\nimport Lib\n\nlet A = Lib.mk()\nlet B = A\n") ]
+
 /// The kernel of a comm product over a never-written alias calls another
 /// module (G610, tests/corpus/multifile/392, 394): judged by that module's
 /// source, so `B` is `A` when the callee writes nothing and a copy when it may.
@@ -6818,6 +6832,10 @@ let private storedAliasImportedKernelReads =
     storedAliasImportedKernelSources
         "function twice(x: Float64) -> Float64 = x * 2.0\n"
         "let r = method_for(A, B) <@> lambda(a, b) where comm(a, b) -> Lib.twice(a * b) |> compute\n"
+let private storedAliasImportedLambdaCall =
+    storedAliasImportedKernelSources
+        "let twice = lambda(x: Float64) -> x * 2.0\n"
+        "let z = Lib.twice(A(0))\n"
 let private storedAliasImportedCallWrites =
     storedAliasImportedKernelSources
         "function bump(a: mut Array<Float64 like Idx<3>>) -> Float64 = {\n    a(0) = 9.0\n    a(0)\n}\n"
@@ -7637,6 +7655,9 @@ let private planCases () =
           (fun d -> applied d && d.Subject = "F" && evidenceMentioning "the call's reach (`mk`) is never written either" d
                     && evidenceMentioning "the read-only alias plan admits the same alias" d)
           "a call root: its reach joins the proof, and the storage plan admits it too"
+      planCase "plan_alias_identity_applied_captured_parameter" planStoredAliasCaptureSrc "alias-identity"
+          (fun d -> applied d && d.Subject = "F" && evidenceMentioning "the read-only alias plan admits the same alias" d)
+          "a call root whose kernel captures the callee's parameter: both halves admit it"
       planCase "plan_transpose_alias_applied_call_root" planStoredAliasCallSrc "transpose-normal-form"
           (fun d -> applied d && d.Subject = "F" && evidenceMentioning "a call of `mk` (its reach is never written either)" d)
           "the read-only alias plan shares a call root's storage when its reach is never written"
@@ -7678,6 +7699,15 @@ let private planCases () =
                (if ok then "a kernel calling a write-free import keeps the alias's identity, and the storage plan agrees"
                 else "the record: " + (of_ "alias-identity" @ of_ "symmetric-storage" |> List.map Blade.Effects.Decisions.render |> String.concat " | "))
            ok)
+      (match planDecisionsOfMulti storedAliasImportedLambdaCall with
+       | Error e -> resultLine Fail "plan_alias_identity_applied_imported_lambda" e; false
+       | Ok ds ->
+           let mine = ds |> List.filter (fun d -> d.Rule = "alias-identity")
+           let ok = mine |> List.exists (fun d -> applied d && d.Subject = "B" && evidenceMentioning "the read-only alias plan admits the same alias" d)
+           resultLine (if ok then Pass else Fail) "plan_alias_identity_applied_imported_lambda"
+               (if ok then "a call of a lambda another module binds writes nothing in both halves of the proof (gap G612)"
+                else "the record: " + (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "))
+           ok)
       (match decisionsOfMulti storedAliasImportedCallWrites with
        | Error e -> resultLine Fail "plan_alias_identity_declined_imported_write" e; false
        | Ok ds ->
@@ -7685,6 +7715,15 @@ let private planCases () =
            let ok = mine |> List.exists (fun d -> d.Subject = "B" && (declinedMentioning "may write through another module's code (`Lib.bump` holds an assignment") d)
            resultLine (if ok then Pass else Fail) "plan_alias_identity_declined_imported_write"
                (if ok then "an import that writes its `mut` parameter: the alias keeps its own identity"
+                else "the record: " + (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "))
+           ok)
+      (match planDecisionsOfMulti storedAliasForeignFreshCallSources with
+       | Error e -> resultLine Fail "plan_alias_identity_applied_foreign_call_root" e; false
+       | Ok ds ->
+           let mine = ds |> List.filter (fun d -> d.Rule = "alias-identity")
+           let ok = mine |> List.exists (fun d -> applied d && d.Subject = "B" && evidenceMentioning "the read-only alias plan admits the same alias" d)
+           resultLine (if ok then Pass else Fail) "plan_alias_identity_applied_foreign_call_root"
+               (if ok then "a call into another module that makes its result: one array, and the storage plan agrees"
                 else "the record: " + (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "))
            ok)
       (match decisionsOfMulti storedAliasForeignCallSources with
@@ -8467,9 +8506,10 @@ let private mainOf (cpp: string) =
 
 /// B4: a nest reads its run-time bounds once, above the outermost header and
 /// its pragma, never between two levels; a kernel that may write keeps the read
-/// in its header. B7: a loop counter proved to fit an Int32 converts to floating
+/// in its header. Maps joined with `<&!>` or `<&>`, and a reduction join, share
+/// one header and one read. B7: a loop counter proved to fit an Int32 converts to floating
 /// point through it, a position computed from one or a longer range does not.
-/// The values are pinned by corpus loops/1153 and casts/551.
+/// The values are pinned by corpus loops/1153, loops/1406 and casts/551.
 let private nestBoundAndCounterCases () : bool list =
     let arrays =
         "let A = Int64([3, 1, 4, 1, 5])\nlet B = Int64([2, 7, 2])\nlet u = unique(A)\nlet v = unique(B)\n"
@@ -8491,6 +8531,12 @@ let private nestBoundAndCounterCases () : bool list =
       ("nest_bound_of_a_writing_kernel_stays_in_the_header",
        arrays + "let mut count: Int64 = 0\nlet r = method_for(u) <@> lambda(x) -> { count = count + 1; x * count } |> compute\n",
        [ header 0 @"u\.extents\[0\]" ], [ @"__lb\d" ])
+      ("joined_maps_read_their_bound_once",
+       arrays + "let (p, q) = (method_for(u) <@> lambda(x) -> x * 2) <&!> (method_for(u) <@> lambda(x) -> x + 1) |> compute\n",
+       [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*" + header 0 @"\1" ], [ header 0 @"u\.extents\[0\]" ])
+      ("softly_joined_maps_read_their_bound_once",
+       arrays + "let (p, q) = (method_for(u) <@> lambda(x) -> x * 2) <&> (method_for(u) <@> lambda(x) -> x + 1) |> compute\n",
+       [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*" + header 0 @"\1" ], [ header 0 @"u\.extents\[0\]" ])
       ("nest_bound_literal_is_no_constant", body "i * 2", [ header 0 "1003" ], [ @"__lb\d" ])
       ("counter_cast_float64_through_int32", body "Float64(i) * 0.5", [ viaInt32 ], [])
       ("counter_cast_float32_through_int32", body "Float32(i)", [ @"static_cast<float>\(static_cast<int32_t>\(i\)\)" ], [])

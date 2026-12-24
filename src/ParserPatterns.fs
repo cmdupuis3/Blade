@@ -43,6 +43,13 @@ and parseAtomicPattern (tokens: Token list) : ParseResult<Pattern> =
         | Some TokLParen ->
             // Variant pattern with data: Some(x)
             advance afterName |> parsePattern >>= fun inner afterInner ->
+            if peek afterInner = Some TokComma then
+                // `Rect(w, h)`: a constructor carries ONE payload, so a tuple
+                // payload is matched by a tuple pattern in its own parentheses.
+                errorCommitted "BL1001"
+                    $"the constructor pattern `{name}(...)` holds one pattern, because a constructor carries one payload. To take a tuple payload apart, give the tuple pattern its own parentheses: `{name}((a, b))`, as the value is written (`{name}((x, y))`)."
+                    (headSpan afterInner)
+            else
             expect TokRParen afterInner >>= fun _ remaining ->
             success (mkP tokens remaining (PatVariant (name, Some inner))) remaining
         | _ ->

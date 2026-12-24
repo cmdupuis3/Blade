@@ -246,7 +246,7 @@ Full semantics in [features/sql.md](features/sql.md). All implemented and tested
 | Constrained records (`where` clause on struct) | Core | checked at construction |
 | Mutually constrained records (`type P1 = ... and P2 = ... where ...`) | Core |  |
 | Sum types / variants with payloads | Core | `type Shape = Circle : Float64 \| Nothing`; the payload is one concrete type (a scalar, an array, a tuple, a struct) |
-| Generic declared types (`type Option<T> = Some : T \| None`, `struct Pair<T>`) | Not usable | the declaration parses, but `T` is read as a named type, so no value can be constructed (BL3001 at the constructor, BL3008 at the struct literal). Declare one type per payload. `Option` and `Result` are not built in (BL2001) |
+| Generic declared types (`type Option<T> = Some : T \| None`, `struct Pair<T>`) | Not built | a type parameter on a `type` or `struct` declaration is refused at the `<T>` (BL1004). Declare one type per payload. `Option` and `Result` are not built in (BL2001) |
 | Pattern matching (`match ... with`, guards, tuple patterns, sum-type payloads and tuple payloads `Pt((u, v))`); `if/then/else` as sugar | Core | [features/match.md](features/match.md) |
 | Interfaces + `impl` | Partly Done | `impl I for S` gives the struct its methods (`v.area()`), checks each against the signature (BL3001) and that none is missing (BL3007). Not built: composition (`interface P : A, B` is a parse error), an interface as a parameter type (`function g(t: I)` cannot call its methods, BL3024), and an `impl` of an undeclared interface is accepted |
 | Struct FK fields | Core | `corpus/sql-foreign-keys` 006; [features/sql.md](features/sql.md) §12 |

@@ -292,6 +292,10 @@ and inferExprInner (env: TypeEnv) (expr: Expr) : TypeResult<TypedExpr> =
     // ---- Unary operations ----
     | ExprKind.ExprUnaryOp (op, operand) ->
         inferUnaryOp inferEntries env op operand
+    // ---- A named argument: `f(x = 1.0)`, which Blade does not have ----
+    | NamedArgument env (struct (target, refusal)) ->
+        if target.Span.StartLine > 0 then setCurrentExprSpan target.Span
+        Error refusal
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, "load_compound") }, [varE; maskE])
         when (providerAliasName env alias).IsSome ->
         inferLoadCompound inferEntries env varE maskE alias
@@ -1513,8 +1517,20 @@ and inferGeneralApp (env: TypeEnv) (func: Expr) (args: Expr list) (expr: Expr) :
                 | Some synth -> inferExpr env synth
                 | None -> dispatchAppOrIndex env tFunc tArgs))
 
+/// The object of `obj.name`, inferred. A bare name that is bound to nothing is
+/// most often a module's (`st.std` after `import stats as st`), so its error says
+/// what is wrong with the QUALIFIED name; a missing member is reported at the
+/// whole access (`access`), an unknown qualifier where it was, at the qualifier.
+and inferQualifierOrObject (env: TypeEnv) (access: Span) (obj: Expr) (name: string) : TypeResult<TypedExpr> =
+    match inferExpr env obj with
+    | Error (UnboundVariable n) when (match obj.Kind with ExprKind.ExprVar m -> m = n | _ -> false) ->
+        let refusal = unboundQualifierError env n name
+        relocateErrorSpan refusal (if refusal.IsUnknownMemberErr then access else obj.Span)
+        Error refusal
+    | r -> r
+
 and inferFieldAccess (env: TypeEnv) (obj: Expr) (expr: Expr) (field: string) : TypeResult<TypedExpr> =
-    inferExpr env obj |> Result.bind (fun tObj ->
+    inferQualifierOrObject env expr.Span obj field |> Result.bind (fun tObj ->
         // Re-stamp the WHOLE access's span: inferExpr on the object just
         // stamped the innermost leaf ('sample' in `sample.vars.xdim`),
         // which is not where the bad name is.
@@ -1559,8 +1575,9 @@ and inferIfExpr (env: TypeEnv) (cond: Expr) (thenBr: Expr) (elseBr: Expr) : Type
         // R29: one peer judgment for every join (adaptLiteralPeersChecked):
         // a literal-only branch that does not fit the other branch's
         // width is BL3020 at the literal.
-        adaptLiteralPeersChecked env [ tThen; tElse ]
-        |> Result.bind (adaptArrayLiteralPeers env)
+        // (adaptArmPeers: array and tuple literals too, cell by cell and
+        // component by component.)
+        adaptArmPeers env [ tThen; tElse ]
         |> Result.bind (fun adapted ->
         let tThen, tElse =
             match adapted with
@@ -2059,7 +2076,9 @@ and inferSortExpr (env: TypeEnv) (array: Expr) (key: Expr) : TypeResult<TypedExp
                 // param; a named-function key already carries declared
                 // params, so only the lambda arm needs it.
                 let unifyKeyParam =
-                    let met = cellParamMeets env tKey arrTy.ElemType
+                    let met =
+                        cellSlotMeets env tKey tArr [ arrTy.ElemType ]
+                        |> Result.bind (fun () -> cellParamMeets env tKey arrTy.ElemType)
                     // (a unit clash inside a tuple cell names the member, G636)
                     match tKey.Kind with
                     | TExprLambda info when info.Params.Length = 1 ->
@@ -2567,7 +2586,8 @@ and inferReductionJoin (env: TypeEnv) (legs: Expr list) (_site: Expr) : TypeResu
             |> List.fold (fun acc (k, pTy) ->
                 acc |> Result.bind (fun () ->
                     unify env.Shared.Subst pTy elem
-                    |> nameMemberClash env (fun () -> kernelSlotLabel env tK k) pTy elem)) (Ok ())
+                    |> nameMemberClash env (fun () -> kernelSlotLabel env tK k) pTy elem))
+                (cellSlotMeets env tK (tLeaves[i]) [ elem ])
          | _ -> Ok ())
         |> Result.map (fun () -> settleOpenProjections env tK)
         |> Result.bind (fun () ->
@@ -2869,7 +2889,7 @@ and inferReduceGeneral (env: TypeEnv) (array: Expr) (kernel: Expr) (init: Expr o
                             acc |> Result.bind (fun () ->
                                 unify env.Shared.Subst pTy arrTy.ElemType
                                 |> nameMemberClash env (fun () -> kernelSlotLabel env tKernel k) pTy arrTy.ElemType))
-                            (Ok ())
+                            (cellSlotMeets env tKernel tArr [ arrTy.ElemType ])
                     | _ -> Ok ()
                 // The init seeds the accumulator, so it must share the
                 // element type (same unification the kernel params get).
@@ -3087,7 +3107,7 @@ and inferTupleIndex (env: TypeEnv) tuple index : TypeResult<TypedExpr> =
 
 
 and inferMethodCall (env: TypeEnv) (callSpan: Span) obj method args : TypeResult<TypedExpr> =
-    inferExpr env obj |> Result.bind (fun tObj ->
+    inferQualifierOrObject env callSpan obj method |> Result.bind (fun tObj ->
     args |> List.map (inferExpr env) |> sequenceResults |> Result.bind (fun tArgs ->
         // Check if this is an impl method call
         match tObj.Type with
@@ -3158,7 +3178,9 @@ and inferMask (env: TypeEnv) array pred : TypeResult<TypedExpr> =
             // the body's operator/field-access positions resolve
             // against the real element type.
             let unifyPredParam =
-                let met = cellParamMeets env tPred arrTy.ElemType
+                let met =
+                    cellSlotMeets env tPred tArr [ arrTy.ElemType ]
+                    |> Result.bind (fun () -> cellParamMeets env tPred arrTy.ElemType)
                 // (a unit clash inside a tuple cell names the member, G636)
                 match tPred.Kind with
                 | TExprLambda info when info.Params.Length = 1 ->
@@ -3852,17 +3874,7 @@ and inferBinOpCore env mode op left right : TypeResult<TypedExpr> =
         // (a generic declaration as f: an instance of it, G637)
         inferExpr env left |> Result.bind (stageInstance env) |> Result.bind (fun tF ->
         inferExpr env right |> Result.bind (fun tC ->
-            // (a WRITTEN tuple parameter meets the cells first: its members are
-            // then known where the output type reads them)
-            match functorMapParamClash env tF tC with
-            | Some e -> Error e
-            | None ->
-            // Output type: same array shape, element type from f's return
-            let outputType = functorMapOutputType env tF tC
-            noteStagedReynolds env tC
-            match functorMapInheritError env tF tC with
-            | Some e -> Error e
-            | None -> outputType |> Result.map (mkTyped (TExprFunctorMap (tF, tC)))))
+            inferStageOver env tF tC))
 
     | OpArrayProd ->
         inferArrayProdOp env left right mode op
@@ -4786,6 +4798,69 @@ and stageInstance (env: TypeEnv) (tF: TypedExpr) : TypeResult<TypedExpr> =
         | _ -> genericName e |> Option.bind (fun name -> etaExpandFunctionKernel env (mkExpr e.Span (ExprKind.ExprVar name)))
     instance tF |> Option.defaultValue (Ok tF)
 
+/// `f <$> c` of a typed stage and operand, for both spellings (the binary one
+/// and `object_for(<$>)`).
+and inferStageOver (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : TypeResult<TypedExpr> =
+    // (a WRITTEN tuple parameter meets the cells first: its members are
+    // then known where the output type reads them)
+    match functorMapParamClash env tF tC with
+    | Some e -> Error e
+    | None ->
+    noteStagedReynolds env tC
+    match (if stageReturnsRow env tF tC then rowStage env tF tC else None) with
+    | Some map -> map
+    | None ->
+    // Output type: same array shape, element type from f's return
+    let outputType = functorMapOutputType env tF tC
+    match functorMapInheritError env tF tC with
+    | Some e -> Error e
+    | None -> outputType |> Result.map (mkTyped (TExprFunctorMap (tF, tC)))
+
+/// A STAGE THAT RETURNS AN ARRAY FOR A CELL is the row map `method_for(c) <@> f`
+/// (formalism 10.1, gap G671), which the pipeline fusion writes where it knows c
+/// for an array or a map (GradFusion); here for every other operand: a sort's or
+/// a call's result, a stage, a map fusion left alone. It is typed as that map, so
+/// every phase and lane reads the map. An operand that is an uncomputed guard or
+/// choice is judged by StageZero (`IsRowStage`): the map computes it first, and a
+/// stage over it does not. A composition `f >> g` is its stages in order,
+/// `g <$> (f <$> c)`, as the fusion has it (G339). None: f is no callable a map
+/// takes, left to functorMapOutputType's refusal.
+and rowStage (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : TypeResult<TypedExpr> option =
+    // the last name of an alias chain, whose value inferApply reads one hop
+    // deep, or the composition a name stands for (stageInstance's `named`)
+    let rec lastName (fuel: int) (e: TypedExpr) : TypedExpr =
+        match e.Kind with
+        | TExprVar (name, vid, _) when fuel > 0 && not (env.Shared.AssignedNames.Contains name) ->
+            (match lookupVar name env with
+             | Some { VarId = v; TypedValue = Some ({ Kind = (TExprVar _ | TExprCompose (OpCompose, _, _)) } as value) } when v = vid ->
+                 lastName (fuel - 1) { value with Span = e.Span }
+             | _ -> e)
+        | _ -> e
+    let stage = lastName 64 tF
+    match stage.Kind with
+    | TExprCompose (OpCompose, f, g) -> Some (inferStageOver env f tC |> Result.bind (inferStageOver env g))
+    | _ ->
+    let kernel =
+        match stage.Kind with
+        | TExprLambda _ -> Some (Ok stage)
+        | TExprVar (name, vid, _) ->
+            (match lookupVar name env with
+             | Some { VarId = v; TypedValue = Some { Kind = TExprLambda _ } } when v = vid -> Some (Ok stage)
+             | Some { VarId = v; TypedValue = None } when v = vid ->
+                 etaExpandFunctionKernel env (mkExpr tF.Span (ExprKind.ExprVar name))
+             | _ -> None)
+        | _ -> None
+    let isZip = (resolveTypedExprDeep env tC).Kind.IsTExprZip
+    kernel
+    |> Option.filter (fun _ -> not isZip)
+    |> Option.map (fun kernel ->
+        kernel |> Result.bind (fun tK ->
+        methodForTypedOperands env [ tC ] |> Result.bind treeLoopOperandGuard |> Result.bind (fun tL ->
+        inferApply env { tL with Span = tC.Span } tK |> Result.map (fun map ->
+            match map.Kind with
+            | TExprApply info -> { map with Kind = TExprApply { info with IsRowStage = true } }
+            | _ -> map))))
+
 and inferApply (env: TypeEnv) (tLeft: TypedExpr) (tRight: TypedExpr) : TypeResult<TypedExpr> =
     let rL = resolveTypedExpr env tLeft
     let rR = resolveTypedExpr env tRight
@@ -4896,13 +4971,7 @@ and inferApplyObjectForSection (env: TypeEnv) (objInfo: TypedObjectForInfo) (rR:
             // `f <$> acc`.
             let applyFmap (accR: TypeResult<TypedExpr>) (f: TypedExpr) : TypeResult<TypedExpr> =
                 accR |> Result.bind (fun acc ->
-                stageInstance env f |> Result.bind (fun f ->
-                    noteStagedReynolds env acc
-                    match functorMapParamClash env f acc |> Option.orElseWith (fun () -> functorMapInheritError env f acc) with
-                    | Some e -> Error e
-                    | None ->
-                        functorMapOutputType env f acc
-                        |> Result.map (mkTyped (TExprFunctorMap (f, acc)))))
+                stageInstance env f |> Result.bind (fun f -> inferStageOver env f acc))
             funcs |> List.rev |> List.fold applyFmap (Ok comp)
         | OpChoice ->
             // object_for(<|>) <@> (c1, c2, ...) -> left-fold producing TExprChoice
@@ -5273,6 +5342,7 @@ and inferApplyComposeObj (env: TypeEnv) (tRight: TypedExpr) (rL: TypedExpr) (tLe
             HasReynolds = false; OutputType = outputType
             IsCoIteration = false
             IsComposeApply = true
+            IsRowStage = false
         }
         Ok (mkTyped (TExprApply info) outputType))
 
@@ -8037,7 +8107,25 @@ and inferMatch env scrutinee cases : TypeResult<TypedExpr> =
     // clash still reads earlier-arm-first; literal-only arms at the end take
     // the result the others fixed, or join to the widest default.
     let pending = System.Collections.Generic.List<Expr * TypedExpr>()
+    // G647: an arm that ends in an array or tuple literal is held back in the
+    // same way, for the widths of its cells and components.
+    let structured = System.Collections.Generic.List<Expr * TypedExpr>()
     let swaps = System.Collections.Generic.List<TypedExpr * TypedExpr>()
+    let flushStructured (beside: TypedExpr option) : TypeResult<unit> =
+        if structured.Count = 0 then Ok ()
+        else
+            let arms = List.ofSeq structured
+            structured.Clear()
+            judgedOthers <- true
+            let rec go (xs: ((Expr * TypedExpr) * TypedExpr) list) =
+                match xs with
+                | [] -> Ok ()
+                | ((body, old), tNew) :: rest ->
+                    swaps.Add((old, tNew))
+                    if body.Span.StartLine > 0 then setCurrentExprSpan body.Span
+                    unifyArm body tNew |> Result.bind (fun _ -> go rest)
+            adaptArmPeers env ((arms |> List.map snd) @ Option.toList beside)
+            |> Result.bind (fun adapted -> go (List.zip arms (List.take arms.Length adapted)))
     let flushPending (target: ElemType option) : TypeResult<unit> =
         let arms = List.ofSeq pending
         pending.Clear()
@@ -8075,8 +8163,19 @@ and inferMatch env scrutinee cases : TypeResult<TypedExpr> =
             if isScalarArm then
                 held.Add((body, tBody))
                 Ok tBody
+            elif not isArityMatch && endsInStructuredLiteral tBody then
+                (if pending.Count = 0 then Ok () else flushPending None)
+                |> Result.bind (fun () ->
+                    structured.Add((body, tBody))
+                    // An earlier arm fixed the result: take its widths (the
+                    // fixed value of that type stands for it).
+                    if judgedOthers then
+                        flushStructured (Some (fixedLiteral { tBody with Type = env.Shared.Subst.Resolve resultTy }))
+                        |> Result.map (fun () -> tBody)
+                    else Ok tBody)
             elif (literalOnlyElem env.Shared.Subst tBody).IsSome then
-                (match judgedOthers, sameClassScalar resultTy with
+                flushStructured None |> Result.bind (fun () ->
+                match judgedOthers, sameClassScalar resultTy with
                  | true, _ ->
                      // An earlier non-literal arm fixed the result: take it.
                      pending.Add((body, tBody))
@@ -8092,11 +8191,12 @@ and inferMatch env scrutinee cases : TypeResult<TypedExpr> =
                 let r =
                     if pending.Count = 0 then Ok ()
                     else flushPending (sameClassScalar tBody.Type)
-                r |> Result.bind (fun () ->
+                r |> Result.bind (fun () -> flushStructured (Some tBody)) |> Result.bind (fun () ->
                     judgedOthers <- true
                     unifyArm body tBody)))
     |> Result.bind (fun tMatch ->
         (if pending.Count = 0 then Ok () else flushPending None)
+        |> Result.bind (fun () -> flushStructured None)
         |> Result.map (fun () ->
             if swaps.Count = 0 then tMatch
             else
@@ -9086,31 +9186,7 @@ and inferMethodForOperands env arrays : TypeResult<TypedExpr> =
             if leafArrays.Length > 1
                && (leafArrays |> List.exists (fun ta -> (resolveTypedExprDeep env ta).Kind.IsTExprZip)) then
                 Error (NotYetSupportedErr zipInMultiArrayPackMsg)
-            else
-            let identities = leafArrays |> List.map (operandIdentity env)
-            // No surface expr to fall back on (a node may have come out of a
-            // tuple VALUE), so the defaulted-shape thunk stands in -- the same
-            // one the let-bound-zip arm above uses for exactly this reason.
-            leafArrays |> List.iter (fun ta -> materializeGenericLoopOperand env ta "method_for")
-            match leafArrays |> List.map (fun ta -> demandNamedLoopOperand env ta "method_for") |> sequenceResults with
-            | Error e -> Error e
-            | Ok _ ->
-            let arrayTypes = leafArrays |> List.map (fun ta ->
-                loopOperandArrayType env
-                    (fun () -> { ElemType = IRTScalar ETFloat64; IndexTypes = []; IsVirtual = false; Identity = None })
-                    ta.Type)
-            let sDimsPerArray = computeSDimsPerArray arrayTypes
-            let totalSDims = List.sum sDimsPerArray
-            let info : TypedMethodForInfo = {
-                Arrays = leafArrays; Identities = identities; ArrayTypes = arrayTypes
-                SDimsPerArray = sDimsPerArray; TotalSDims = totalSDims
-                SharedIndexTypes = []
-            }
-            let loopTy = IRTLoop {
-                Kind = LKMethod; Arity = Some leafArrays.Length
-                ArrayTypes = arrayTypes |> List.map mkArrayLike; KernelType = None
-            }
-            Ok (mkTyped (TExprMethodFor info) loopTy)
+            else methodForTypedOperands env leafArrays
         else
         let identities = List.map (operandIdentity env) tArrays
         // S1 SEAM 3, method_for orientation (see the object_for site): a
@@ -9142,6 +9218,32 @@ and inferMethodForOperands env arrays : TypeResult<TypedExpr> =
             ArrayTypes = arrayTypes |> List.map mkArrayLike; KernelType = None
         }
         Ok (mkTyped (TExprMethodFor info) loopTy))
+
+/// `method_for` over operands already typed: the spine of a pack, whose nodes may
+/// have come out of a tuple VALUE, and a row stage's operand. There is no surface
+/// expression to fall back on, so the defaulted-shape thunk stands in -- the same
+/// one the let-bound-zip arm of inferMethodForOperands uses for this reason.
+and methodForTypedOperands (env: TypeEnv) (leafArrays: TypedExpr list) : TypeResult<TypedExpr> =
+    let identities = leafArrays |> List.map (operandIdentity env)
+    leafArrays |> List.iter (fun ta -> materializeGenericLoopOperand env ta "method_for")
+    match leafArrays |> List.map (fun ta -> demandNamedLoopOperand env ta "method_for") |> sequenceResults with
+    | Error e -> Error e
+    | Ok _ ->
+    let arrayTypes = leafArrays |> List.map (fun ta ->
+        loopOperandArrayType env
+            (fun () -> { ElemType = IRTScalar ETFloat64; IndexTypes = []; IsVirtual = false; Identity = None })
+            ta.Type)
+    let sDimsPerArray = computeSDimsPerArray arrayTypes
+    let info : TypedMethodForInfo = {
+        Arrays = leafArrays; Identities = identities; ArrayTypes = arrayTypes
+        SDimsPerArray = sDimsPerArray; TotalSDims = List.sum sDimsPerArray
+        SharedIndexTypes = []
+    }
+    let loopTy = IRTLoop {
+        Kind = LKMethod; Arity = Some leafArrays.Length
+        ArrayTypes = arrayTypes |> List.map mkArrayLike; KernelType = None
+    }
+    Ok (mkTyped (TExprMethodFor info) loopTy)
 
 and inferObjectFor env kernel : TypeResult<TypedExpr> =
     inferObjectForCore env kernel None
@@ -9810,6 +9912,7 @@ and inferForExpr env source kernelOpt : TypeResult<TypedExpr> =
                             HasReynolds = false; OutputType = outputType
                             IsCoIteration = true
                             IsComposeApply = false
+                            IsRowStage = false
                         }
                         Ok (mkTyped (TExprApply info) outputType)
                     | _ ->

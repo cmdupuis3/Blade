@@ -1368,10 +1368,11 @@ let total = reduce(method_for(range<Ix>) <@> lambda(i) -> Float64(i) * 1.5, (+))
 
     // ---- G41 (Codex re-review, finding 11): EVERY fold entry, not only the
     // fused terminal. An ordinary `reduce` over a CHOICE whose left map writes
-    // (lowered as IRReduce; the choice stays a virtual producer), and a fold
-    // KERNEL whose inner `reduce` reads a named writing map: neither
-    // accumulator may carry fold fast-math; the pure twins keep it. The
-    // accumulator's instruction is pinned exactly.
+    // (lowered as IRReduce), and a fold KERNEL whose inner `reduce` reads a
+    // named writing map: both operands are stored before the fold (gaps G667,
+    // G45), so the writes run once a cell in their own loop and the fold over
+    // the stored cells may reassociate. The accumulator's instruction is pinned
+    // exactly.
     (let choice (body: string) = $"""
 type Ix = Idx<9>
 let mut G = Float64([0.0])
@@ -1393,9 +1394,7 @@ let total = reduce(method_for(range<Ix>) <@> lambda(i) -> Float64(i), k, 0.0)
      // Gap G45: a NAMED writing map is evaluated once at its definition, so a
      // fold kernel's inner reduce over it reads STORED cells and may
      // reassociate like any stored array (the counter is pinned by
-     // corpus loops/497 and 518); the guard below stays covered by the
-     // INLINE writing choice -- not a `let`, so neither G45 nor G50 (which
-     // stores a NAMED writing choice) forces it.
+     // corpus loops/497 and 518).
      (let name = "G45: a fold kernel's inner reduce over a named writing map reads its stored cells"
       match emitUnder [] "g45k" (kernel writingI) with
       | Error e -> fail name e
@@ -1403,18 +1402,17 @@ let total = reduce(method_for(range<Ix>) <@> lambda(i) -> Float64(i), k, 0.0)
           if not (accumulatorFadds wl |> List.exists (fun f -> flagsOf f = "reassoc nsz contract")) then
               fail name "the inner fold over the stored map has no `reassoc nsz contract` accumulator (was the map left virtual?)"
           else pass name "the named writing map is stored at its let; its fold reassociates")
-     for (name, w, p) in [ ("G41: ordinary reduce over a writing choice keeps the serial chain", choice writing, choice "v * 1.5") ] do
+     for (name, w, p) in [ ("G41 / G667: a reduce over an inline writing choice reads stored cells", choice writing, choice "v * 1.5") ] do
          match emitUnder [] "g41c" w, emitUnder [] "g41cp" p with
          | Error e, _ | _, Error e -> fail name e
          | Ok wl, Ok pl ->
              let wAcc = accumulatorFadds wl
              let pAcc = accumulatorFadds pl
-             if wAcc.IsEmpty then fail name "writing producer: no accumulator `fadd` identified"
-             elif wAcc |> List.exists (fun f -> flagsOf f <> "contract") then
-                 fail name ($"""writing producer: an accumulator carries flags other than `contract`: {(String.concat " | " wAcc)}""")
+             if not (wAcc |> List.exists (fun f -> flagsOf f = "reassoc nsz contract")) then
+                 fail name "writing choice (stored by the lift, gap G667): no `reassoc nsz contract` accumulator (was the choice left virtual?)"
              elif not (pAcc |> List.exists (fun f -> flagsOf f = "reassoc nsz contract")) then
                  fail name "pure twin: no `reassoc nsz contract` accumulator (the control is vacuous)"
-             else pass name "the accumulator is `fadd contract` over the writing producer; `fadd reassoc nsz contract` over the pure twin")
+             else pass name "the writing choice is stored ahead of its fold, as its pure twin is: `fadd reassoc nsz contract`")
 
     // ---- G41 (Codex re-re-review, finding 12): a NAMED PARTIAL VIEW of a
     // writing deferred value (`let row = m(0)`) was virtual too: folding it ran
@@ -1423,8 +1421,7 @@ let total = reduce(method_for(range<Ix>) <@> lambda(i) -> Float64(i), k, 0.0)
     // stored at its definition, so a view of either is stored data, like the
     // `|> compute` control, and may reassociate: no NAMED writing value is
     // virtual any more, and the deferred chase through views stays a backstop.
-    // The virtual-writer guard is the inline writing choice above ("G41:
-    // ordinary reduce over a writing choice keeps the serial chain").
+    // An INLINE writing choice is stored by the lift as well (gap G667, above).
     (let mapRhs (body: string) = $"method_for(range<I>, range<J>) <@> lambda(i, j) -> {body}"
      let view (rhs: string) = $"""
 type I = Idx<2>
@@ -2555,11 +2552,25 @@ let one = contains(evens, Int64(44))
         [ ("g536_unseeded_run_time_range", g536Prefix + "let r = reduce(method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0, (+))\n", true)
           ("g536_unseeded_rank_2", g536Prefix + "let r = reduce(method_for(0..n, 0..n) <@> lambda(i, j) -> Float64(i) * Float64(j), (+), axes = 2)\n", true)
           ("g536_seeded_run_time_range", g536Prefix + "let r = reduce(method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0, (+), 0.0)\n", false)
-          ("g536_unseeded_literal_range", "let r = reduce(method_for(0..3) <@> lambda(i) -> Float64(i) * 2.0, (+))\n", false) ] do
+          ("g536_unseeded_literal_range", "let r = reduce(method_for(0..3) <@> lambda(i) -> Float64(i) * 2.0, (+))\n", false)
+          // G601: a bare range, a bound that is a cell or a call
+          ("g601_unseeded_bare_range", g536Prefix + "let r = reduce(0..n, (+))\n", true)
+          ("g601_seeded_bare_range", g536Prefix + "let r = reduce(0..n, (+), 1)\n", false)
+          ("g601_bound_of_a_cell_and_a_call", "let xs: Array<Int64 like Idx<2>> = [6, 2]\nfunction half(k: Int64) -> Int64 = k / 2\nlet r = reduce(method_for(0..(half(xs(0)) / xs(1))) <@> lambda(i) -> Float64(i), (+))\n", true) ] do
         match emitUnder [] "facts" src with
         | Error e -> fail pin ("declined: " + e)
         | Ok ll when ll.Contains bl8003 = tested -> pass pin (if tested then "emitted with the BL8003 test" else "emitted with no test")
         | Ok _ -> fail pin (if tested then "emitted without the BL8003 test" else "emitted a BL8003 test nothing asks for")
+    // G601: a zip with a run-time range carries the BL8011 test; a bound that
+    // may write stays with the C++ lane by name (loops/677).
+    (match emitUnder [] "facts" (g536Prefix + "let xs: Array<Int64 like Idx<3>> = [10, 20, 30]\nlet r = reduce(method_for(zip(0..n, xs)) <@> lambda(i, x) -> Int64(i) * x, (+), 0)\n") with
+     | Error e -> fail "g601_zip_with_a_run_time_range" ("declined: " + e)
+     | Ok ll when ll.Contains "error[BL8011]: co-iteration extent mismatch" -> pass "g601_zip_with_a_run_time_range" "emitted with the BL8011 test"
+     | Ok _ -> fail "g601_zip_with_a_run_time_range" "emitted without the BL8011 test")
+    (match emitUnder [] "facts" "function mark(a: mut Array<Int64 like Idx<1>>) -> Int64 = {\n    a(0) = a(0) + 1\n    3\n}\nlet mut m: Array<Int64 like Idx<1>> = [0]\nlet r = reduce(method_for(0..mark(m)) <@> lambda(i) -> Int64(i), (+), 0)\n" with
+     | Error e when e.Contains "calls that write nothing" -> pass "g601_writing_bound_refused" "refused by name; the C++ lane takes it"
+     | Error e -> fail "g601_writing_bound_refused" ("refused for another reason: " + e)
+     | Ok _ -> fail "g601_writing_bound_refused" "emitted: this lane's order rules do not read a range's bound")
     (match emitUnder [] "facts" (g536Prefix + "let m = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0 |> compute\nlet a = m(0)\n") with
      | Error e when e.Contains "a loop level with a runtime extent" -> pass "g536_map_outside_a_fold_refused" "refused by name; the C++ lane takes it"
      | Error e -> fail "g536_map_outside_a_fold_refused" ("refused for another reason: " + e)

@@ -732,12 +732,15 @@ let stageZeroHits (program: TypedProgram) : StageZeroHit list =
     let seenSpans = System.Collections.Generic.HashSet<Span * string>()
     let rec walk (enclosing: Span) (e: TypedExpr) =
         let span = if e.Span = noSpan then enclosing else e.Span
-        match e.Kind with
-        | TExprFunctorMap (f, c) ->
-            match judgeOne t span f c with
-            // an array instance re-checks its origin's source: one verdict per site
-            | Some h when seenSpans.Add ((h.Span, h.Stage)) -> hits.Add h
-            | _ -> ()
+        let stage =
+            match e.Kind with
+            | TExprFunctorMap (f, c) -> Some (f, c)
+            // a stage that returns an array for a cell, typed as its row map (gap G671)
+            | TExprApply ({ IsRowStage = true; Arrays = [ c ] } as info) -> Some (info.Kernel, c)
+            | _ -> None
+        match stage |> Option.bind (fun (f, c) -> judgeOne t span f c) with
+        // an array instance re-checks its origin's source: one verdict per site
+        | Some h when seenSpans.Add ((h.Span, h.Stage)) -> hits.Add h
         | _ -> ()
         for child in Blade.TypeCheckSupport.typedExprChildren e do walk span child
     for r in roots program do walk r.Span r

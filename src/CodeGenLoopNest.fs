@@ -117,10 +117,21 @@ let rec private makesCallArguments (e: IRExpr) : bool =
 /// right operand of `&&` / `||`, and an arm that is itself a call returning a
 /// dense array: the arguments are freed, the result leaves the arm as it did.
 /// Only inside a function or loop body, whose frames free anything at all.
+///
+/// AN ARM THAT ONLY STORES (`if p then { acc = reduce(a <|> b, (+)) }`) is one when
+/// it holds any node no C++ expression renders: the flat text of
+/// `renderUnitStmts` has no more room for it than an expression has. Not when it
+/// stores a whole array (its value would need an owner past the arm) or holds a
+/// `break` or a pool event of the loop around it, which a lambda would cut off.
+let private storingArmNeedsStatements (a: IRExpr) : bool =
+    (Blade.IRLift.armNeedsStatements a || existsIRExpr isNonExpressionNode a)
+    && not (assignsWholeArrays a)
+    && not (a |> existsIRExpr (fun n -> n.IsIRBreakIf || n.IsIRBeginPoolScope || n.IsIRReleasePools || n.IsIRReplayRow))
+
 let internal statementArmsOf (names: Map<IRId, string>) (e: IRExpr) : (IRExpr * Map<IRId, string>) list =
     let ownsArguments =
         not (emission ()).Tables.AllocScopeStack.Value.IsEmpty && holdsFreshCallArguments e
-    if not ownsArguments && not (Blade.IRLift.armNeedsStatements e) then [] else
+    if not ownsArguments && not (Blade.IRLift.armNeedsStatements e) && not (isUnitValue e && existsIRExpr isNonExpressionNode e) then [] else
     let found = System.Collections.Generic.List<IRExpr * Map<IRId, string>>()
     // Collects the conditional arms on the way down; every other node hands its
     // children on (childrenOf), so nothing is skipped.
@@ -132,8 +143,9 @@ let internal statementArmsOf (names: Map<IRId, string>) (e: IRExpr) : (IRExpr * 
                 match a, stripUnits ty with
                 | IRApp (f, _, _), ArrayElem at -> not f.IsIRObjectFor && isFreeableDenseArrayType at
                 | _ -> false
-            if not (isUnitValue a)
-               && ((noStorage && Blade.IRLift.armNeedsStatements a)
+            if isUnitValue a then
+                (if storingArmNeedsStatements a then found.Add (a, names) else go names a)
+            elif ((noStorage && Blade.IRLift.armNeedsStatements a)
                    || (ownsArguments && (noStorage || arrayCall ()) && makesCallArguments a && not (assignsWholeArrays a))) then found.Add (a, names)
             else go names a
         match e with
@@ -187,6 +199,10 @@ let internal exprToCppWithArms (renderArm: Map<IRId, string> -> IRExpr -> string
     match statementArmsOf names e with
     | [] -> exprToCpp names e
     | arms -> exprToCppCore (arms |> List.map (fun (a, scope) -> (a, renderArm scope a))) names e
+
+/// The same for a statement (an `if` or `match` of writes).
+let internal renderUnitStmtsWithArms (renderArm: Map<IRId, string> -> IRExpr -> string) (names: Map<IRId, string>) (e: IRExpr) : string =
+    renderUnitStmts (statementArmsOf names e |> List.map (fun (a, scope) -> (a, renderArm scope a))) names e
 
 /// Statements that end in a `return`, as a lambda called in place. The lines are
 /// joined onto one when none of them holds `//` or a directive; otherwise each
@@ -1187,7 +1203,7 @@ let genLoopBoundExpr (compoundArrays: Set<string>) (binding: LoopIndexBinding) :
 /// The header of a plain level (no closed-form domain) whose un-subtracted
 /// bound is spelled `extentStr`: genLoopBoundExpr's text, or the constant the
 /// nest read it into (hoistNestBounds).
-let private genForLoopHeaderTo (extentStr: string) (binding: LoopIndexBinding) : string =
+let internal genForLoopHeaderTo (extentStr: string) (binding: LoopIndexBinding) : string =
     // Compute bound subtraction from dependencies
     let subtraction =
         if binding.BoundDependencies.IsEmpty && binding.StrictOffset = 0 then ""
@@ -1219,25 +1235,28 @@ let genForLoopHeader (compoundArrays: Set<string>) (binding: LoopIndexBinding) :
 ///     array itself (`xs = e`) could move the bound, and a kernel that may
 ///     write anything outside itself keeps the read in its header. So does a
 ///     fold whose fold kernel may write: `FoldOmpDecline` names that reason,
-///     and any other reason it holds only costs the hoist.
+///     and any other reason it holds only costs the hoist. A JOINED nest runs
+///     every leaf's kernel inside `nest`'s one header, so each of `bodies` is
+///     asked; a nest of its own is its one body.
 /// A member read cannot fail and has no effect, so reading an inner level's
 /// extent when the outer level has no trips is not observable. A literal bound
 /// is no load; a level whose range the caller owns (an MPI / segment slab, a
 /// thread's chunk) and a closed-form domain level read no bound here.
-let private hoistNestBounds (codeGen: LoopNestCodeGen) (compoundArrays: Set<string>) (outerRangeIsCallers: bool)
+let internal hoistNestBounds (nest: LoopNestCodeGen) (bodies: LoopNestCodeGen list) (compoundArrays: Set<string>) (outerRangeIsCallers: bool)
                             : string list * Map<int, string> =
     let runTime =
-        codeGen.Bindings |> List.indexed |> List.choose (fun (k, b) ->
+        nest.Bindings |> List.indexed |> List.choose (fun (k, b) ->
             if (k = 0 && outerRangeIsCallers) || (domainPlanOfLevel b).IsSome
-               || not (List.contains b.ExtentArrayRef codeGen.InputArrayNames) then None
+               || not (List.contains b.ExtentArrayRef nest.InputArrayNames) then None
             else
                 let bound = genLoopBoundExpr compoundArrays b
                 match System.Int64.TryParse bound with
                 | true, _ -> None
                 | _ -> Some (k, bound))
     let invariant () =
-        not (exprMayWrite codeGen.KernelExpr)
-        && (codeGen.FoldWrapper.IsNone || codeGen.FoldOmpDecline.IsNone)
+        bodies |> List.forall (fun cg ->
+            not (exprMayWrite cg.KernelExpr)
+            && (cg.FoldWrapper.IsNone || cg.FoldOmpDecline.IsNone))
     if runTime.IsEmpty || not (invariant ()) then ([], Map.empty)
     else
         // numbered like scalarPreReads' locals: two nests can share one C++ scope
@@ -3179,7 +3198,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
         planNestRowEpilogues codeGen streamed outRowDecl outRowName ompLastLevel pragmaLevel ind depth lines
     lines <- lines2
     // The run-time bounds, once, above the outermost header and its pragma.
-    let (boundDecls, boundNames) = hoistNestBounds codeGen compoundArrays (codeGen.MpiSlab || foldChunk.IsSome)
+    let (boundDecls, boundNames) = hoistNestBounds codeGen [ codeGen ] compoundArrays (codeGen.MpiSlab || foldChunk.IsSome)
     for d in boundDecls do lines <- lines @ [ind depth + d]
     for binding in codeGen.Bindings do
         let levelIdx = bidx

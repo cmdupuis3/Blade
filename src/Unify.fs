@@ -724,6 +724,11 @@ type TypeError =
     | ExtentErr of string
     /// BL2002: a store axis path (`store.index.dim`) that names nothing.
     | UnknownAxisPathErr of string
+    /// BL2002: `alias.name` where `alias` is an imported module without that member.
+    | UnknownMemberErr of string
+    /// BL2001: an unbound name whose place says what the user meant by it (a
+    /// module that is not imported, a named argument).
+    | UnboundNameErr of string
     /// BL4001: a declared constraint that is violated or cannot be enforced.
     | ConstraintErr of string
     /// BL4002: a `let static` that does not evaluate at compile time.

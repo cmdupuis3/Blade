@@ -1141,6 +1141,125 @@ let constructorSpellingCandidates (known: string list) (name: string) : string l
             [0 .. long.Length - 1] |> List.exists (fun i -> long.Remove(i, 1) = short)
     known |> List.filter (fun k -> k <> name && close k name) |> List.distinct
 
+/// The names a module exports, as a message lists them: values and types, not
+/// the compiler's own names, at most twelve.
+let exportedNamesListing (exports: TypeModuleExport) : string =
+    Seq.append (Map.keys exports.Variables) (Map.keys exports.TypeNames)
+    |> Seq.filter (fun k -> not (k.StartsWith "__") && not (k.Contains "."))
+    |> Seq.distinct |> Seq.sort |> Seq.truncate 12
+    |> String.concat ", "
+
+/// `qualifier.name` where no binding is called `qualifier` (deep review 2, card
+/// L7): the report is about the module the user named, not about an unbound
+/// variable. The module's imports say which of the cases this is -- a member the
+/// imported module does not have, a module imported under another name or by
+/// member only, or nothing of that name at all.
+let unboundQualifierError (env: TypeEnv) (qualifier: string) (name: string) : TypeError =
+    let dotted (qn: QualifiedName) = String.concat "." qn
+    let currentModule =
+        match env.ModuleQualifier with
+        | Some q -> env.ProgramModules |> List.tryFind (fun m -> dotted m.Name = q)
+        | None -> List.tryLast env.ProgramModules
+    let imports =
+        currentModule |> Option.map _.Decls |> Option.defaultValue []
+        |> List.choose (fun d ->
+            match d.Value with
+            // (an import the compiler added, TypeCheck.hiddenAliasOf, has an alias no source can spell)
+            | DeclImport (_, ImportQualified (Some alias)) when alias.EndsWith "'" -> None
+            | DeclImport (qn, style) when not qn.IsEmpty -> Some (qn, style)
+            | _ -> None)
+    let boundAs (qn: QualifiedName) (alias: Ident option) = alias |> Option.defaultValue (List.last qn)
+    let imported =
+        imports |> List.tryPick (fun (qn, style) ->
+            match style with
+            | ImportQualified alias when boundAs qn alias = qualifier ->
+                Map.tryFind (dotted qn) env.ModuleExports |> Option.map (fun x -> dotted qn, x)
+            | _ -> None)
+    match imported with
+    | Some (modul, exports) ->
+        let known =
+            Map.keys exports.Variables |> Seq.filter (fun k -> not (k.StartsWith "__") && not (k.Contains ".")) |> List.ofSeq
+        let extends (a: string) (b: string) = a.Length >= 3 && b.StartsWith (a, System.StringComparison.OrdinalIgnoreCase)
+        let near =
+            constructorSpellingCandidates known name
+            @ (known |> List.filter (fun k -> extends name k || extends k name))
+            |> List.distinct
+        let shownAs = if modul = qualifier then $"module '{modul}'" else $"module '{modul}' (imported as `{qualifier}`)"
+        let what =
+            if exports.TypeNames.ContainsKey name then
+                $"'{name}' is a type of {shownAs}, not a value"
+            elif exports.Units.ContainsKey name then
+                $"'{name}' is a unit of {shownAs}, not a value; a unit is written bare, in a type (`Float64<{name}>`)"
+            else
+                $"{shownAs} has no member named '{name}'"
+        let suggestion =
+            match near with
+            | [] -> ""
+            | ks -> let alts = ks |> List.map (fun k -> $"`{qualifier}.{k}`") |> String.concat " or " in $" Did you mean {alts}?"
+        let listing =
+            match exportedNamesListing exports with
+            | "" -> ""
+            | names -> $" It exports: {names}."
+        UnknownMemberErr $"{what}.{suggestion}{listing}"
+    | None ->
+        let advice =
+            imports |> List.tryPick (fun (qn, style) ->
+                if dotted qn = qualifier || List.last qn = qualifier || List.head qn = qualifier then
+                    match style with
+                    | ImportQualified alias ->
+                        let a = boundAs qn alias
+                        if a = qualifier then None
+                        else
+                            // `units.SI.newton`: what follows `units` is the module's own path.
+                            let read = if List.contains name qn then $"`{a}.<member>`" else $"`{a}.{name}`"
+                            Some $"The module '{dotted qn}' is imported here as `{a}`: write {read}."
+                    | ImportSelective _ ->
+                        Some $"The module '{dotted qn}' is imported here by member only (`from {dotted qn} import ...`), which binds no `{List.last qn}`: add `import {dotted qn}`, or import '{name}' the same way and write it bare."
+                else None)
+            |> Option.defaultValue
+                $"`{qualifier}.{name}` reads a field of a value or a member of an imported module, and neither is in scope under that name. If `{qualifier}` is a module, import it first: `import {qualifier}`."
+        UnboundNameErr $"Unbound variable: {qualifier}. {advice}"
+
+/// A NAMED ARGUMENT, `f(x = 1.0)` (deep review 2, card L7): Blade has none, so
+/// the argument parses as an assignment to `x`, which was reported as an unbound
+/// variable. Matched only where the name is unbound -- an assignment to a
+/// variable in scope keeps its own judgment -- in a call and in the kernel and
+/// seed slots of `reduce` (whose one named argument, the final `axes = n`, the
+/// parser has already taken out). `x += e` is the assignment it says it is.
+[<return: Struct>]
+let (|NamedArgument|_|) (env: TypeEnv) (kind: ExprKind) : struct (Expr * TypeError) voption =
+    let rec firstNamed (args: Expr list) : (Expr * string) voption =
+        match args with
+        | [] -> ValueNone
+        | { Kind = ExprKind.ExprAssign (({ Kind = ExprKind.ExprVar n } as target), value) } :: rest ->
+            let compoundAssign =
+                match value.Kind with
+                | ExprKind.ExprBinOp (_, _, l, _) -> l.Span = target.Span
+                | _ -> false
+            if compoundAssign || (lookupVar n env).IsSome || env.VariantTags.ContainsKey n || env.AmbiguousCtors.ContainsKey n
+            then firstNamed rest
+            else ValueSome (target, n)
+        | _ :: rest -> firstNamed rest
+    let refusal (callee: string) (advice: string) (target: Expr) (n: string) =
+        ValueSome (struct (target, UnboundNameErr $"`{n} = ...` among the arguments of {callee}: a call takes its arguments by position, so this reads as an assignment to a variable `{n}`, and none is in scope. {advice}"))
+    match kind with
+    | ExprKind.ExprApp (func, args) ->
+        (match firstNamed args with
+         | ValueNone -> ValueNone
+         | ValueSome (target, n) ->
+             let callee =
+                 match func.Kind with
+                 | ExprKind.ExprVar f -> $"`{f}`"
+                 | ExprKind.ExprField ({ Kind = ExprKind.ExprVar m }, f) -> $"`{m}.{f}`"
+                 | _ -> "this call"
+             refusal callee "Write the value alone, in its parameter's position. (The one named argument in Blade is the last one of `reduce`, `axes = n`.)" target n)
+    | ExprKind.ExprReduce (_, kernel, init, _) ->
+        (match firstNamed (kernel :: Option.toList init) with
+         | ValueNone -> ValueNone
+         | ValueSome (target, n) ->
+             refusal "`reduce`" "`reduce(A, kernel, seed, axes = n)` has one named argument, the final `axes = n`; the kernel and the seed are written alone, in their positions." target n)
+    | _ -> ValueNone
+
 /// The refusal for a constructor pattern that names no constructor: a typo'd
 /// tag (`| Sqaure(w)`) or a Capitalized bare binder over a variant scrutinee
 /// (`| Suoth ->`, which would bind a catch-all VARIABLE and kill every later
@@ -4085,8 +4204,8 @@ let rec internal mapSelectLeaves (f: TypedExpr -> TypedExpr) (e: TypedExpr) : Ty
     | SelectArms (struct (arms, rebuild)) -> rebuild (arms |> List.map (mapSelectLeaves f))
     | _ -> f e
 
-/// The peer rule for the ARRAY LITERALS among an `if`'s branches (gap G631; the
-/// branches of an `if` are each other's context, formalism 2.4): a bracket
+/// The peer rule for the ARRAY LITERALS among the arms of an `if` or a `match`
+/// (gaps G631, G647; the arms are each other's context, formalism 2.4): a bracket
 /// literal whose cells are all literals takes the element width of the first
 /// branch whose width is fixed (`if c then xs64 else [1.0, 2.0]`), and with no
 /// such branch the widest of the literals' defaults. A cell that does not fit is
@@ -5017,6 +5136,31 @@ let rec internal adaptTuplePeers (env: TypeEnv) (elems: TypedExpr list) : TypeRe
                 | Some _ -> { e with Kind = TExprTuple cs; Type = IRTTuple (cs |> List.map (_.Type)) }
                 | None -> e) elems (List.transpose columns))
 
+/// The cells of a row in source order: a bracket nest's own, and one value of its
+/// cell type standing for a row that is already an array.
+let private nestedCellsOf (subst: Subst) (row: TypedExpr) : TypedExpr list =
+    let rec cellType (t: IRType) =
+        match subst.Resolve t with
+        | ArrayElem at -> cellType at.ElemType
+        | _ -> t
+    let rec go (e: TypedExpr) : TypedExpr list =
+        match e.Kind, subst.Resolve e.Type with
+        | TExprArrayLit (cells, _), _ when isBracketRow e -> List.collect go cells
+        | _, ArrayElem _ -> [ fixedLiteral { e with Type = cellType e.Type } ]
+        | _ -> [ e ]
+    go row
+
+/// `row` with the cells `nestedCellsOf` gave replaced by the first of `cells`,
+/// and the cells left over. A row that is already an array stays as it is.
+let rec private putNestedCells (subst: Subst) (cells: TypedExpr list) (row: TypedExpr) : TypedExpr * TypedExpr list =
+    match row.Kind, cells with
+    | TExprArrayLit (own, rowTy), _ when isBracketRow row ->
+        let own, left = List.mapFold (putNestedCells subst) cells own
+        ({ row with Kind = TExprArrayLit (own, rowTy) }, left)
+    | _, cell :: left ->
+        ((match subst.Resolve row.Type with ArrayElem _ -> row | _ -> cell), left)
+    | _, [] -> (row, [])
+
 /// The elements of one array literal, agreed on ONE type: literal widths
 /// adapted, then every element unified with the first.
 let internal agreeElements (env: TypeEnv) (tElems: TypedExpr list) : TypeResult<TypedExpr list> =
@@ -5450,17 +5594,8 @@ let internal agreeNestedCells (env: TypeEnv) (rows: TypedExpr list) : TypeResult
     let subst = env.Shared.Subst
     let isArray (e: TypedExpr) = match subst.Resolve e.Type with ArrayElem _ -> true | _ -> false
     if not (List.exists isBracketRow rows) then Ok rows else
-    let rec cellType (t: IRType) =
-        match subst.Resolve t with
-        | ArrayElem at -> cellType at.ElemType
-        | _ -> t
-    let rec cellsOf (e: TypedExpr) : TypedExpr list =
-        match e.Kind with
-        | TExprArrayLit (cells, _) when isBracketRow e -> List.collect cellsOf cells
-        | _ when isArray e -> [ fixedLiteral { e with Type = cellType e.Type } ]
-        | _ -> [ e ]
     let isRow (e: TypedExpr) = isBracketRow e || isArray e
-    let cells = rows |> List.filter isRow |> List.collect cellsOf
+    let cells = rows |> List.filter isRow |> List.collect (nestedCellsOf subst)
     let plainElem (e: TypedExpr) = match subst.Resolve e.Type with IRTScalar et -> Some et | _ -> None
     match cells with
     | [] -> Ok rows
@@ -5469,17 +5604,82 @@ let internal agreeNestedCells (env: TypeEnv) (rows: TypedExpr list) : TypeResult
     | _ ->
         agreeElements env cells |> Result.map (fun agreed ->
             // The agreed cells go back where they came from, in the same order.
-            let rec put (left: TypedExpr list) (e: TypedExpr) : TypedExpr * TypedExpr list =
-                match e.Kind, left with
-                | TExprArrayLit (own, rowTy), _ when isBracketRow e ->
-                    let own, left = List.mapFold put left own
-                    ({ e with Kind = TExprArrayLit (own, rowTy) }, left)
-                | _, cell :: left -> ((if isArray e then e else cell), left)
-                | _, [] -> (e, [])
             rows
-            |> List.mapFold (fun left row -> if isRow row then put left row else (row, left)) agreed
+            |> List.mapFold (fun left row -> if isRow row then putNestedCells subst left row else (row, left)) agreed
             |> fst
             |> List.map (withNestElem agreed.Head.Type))
+
+/// The numeric widths of two types are the same wherever both are scalars, through
+/// arrays and tuples.
+let rec private sameWidths (subst: Subst) (a: IRType) (b: IRType) : bool =
+    match IR.stripUnits (subst.Resolve a), IR.stripUnits (subst.Resolve b) with
+    | IRTTuple xs, IRTTuple ys when xs.Length = ys.Length -> List.forall2 (sameWidths subst) xs ys
+    | ArrayElem x, ArrayElem y -> sameWidths subst x.ElemType y.ElemType
+    | IRTScalar x, IRTScalar y -> x = y
+    | _ -> true
+
+/// The peer rule for the TUPLE LITERALS among the arms of an `if` or a `match`,
+/// and for the array literals whose cells are tuple literals (gap G647;
+/// formalism 2.4): each component takes the width the other arms fix, as the
+/// tuples of one array literal do (adaptTuplePeers). An array literal takes the
+/// new widths in all its cells or not at all: a cell with a value of another
+/// width leaves it as it is, for the unification that follows to refuse. Arms
+/// whose widths already agree are returned as they are.
+let private adaptTupleArmPeers (env: TypeEnv) (peers: TypedExpr list) : TypeResult<TypedExpr list> =
+    let subst = env.Shared.Subst
+    let isTupleLit (e: TypedExpr) = e.Kind.IsTExprTuple && not e.IdentityBoundary
+    let isArray (e: TypedExpr) = match IR.stripUnits (subst.Resolve e.Type) with ArrayElem _ -> true | _ -> false
+    let leaves = peers |> List.collect selectLeaves
+    let adapted : TypeResult<TypedExpr list> =
+        if leaves |> List.exists isTupleLit then adaptTuplePeers env leaves
+        elif leaves |> List.forall isArray
+             && leaves |> List.exists (fun e -> isBracketRow e && nestedCellsOf subst e |> List.exists isTupleLit) then
+            adaptTuplePeers env (leaves |> List.collect (nestedCellsOf subst))
+            |> Result.map (fun cells ->
+                leaves
+                |> List.mapFold (fun (left: TypedExpr list) leaf ->
+                    let leaf', left' = putNestedCells subst left leaf
+                    let own = List.take (left.Length - left'.Length) left
+                    let kept =
+                        match own with
+                        | first :: rest when isBracketRow leaf
+                                             && rest |> List.forall (fun c -> sameWidths subst first.Type c.Type) ->
+                            withNestElem first.Type leaf'
+                        | _ -> leaf
+                    kept, left') cells
+                |> fst)
+        else Ok leaves
+    adapted |> Result.map (fun news ->
+        if List.forall2 (fun (o: TypedExpr) (n: TypedExpr) -> sameWidths subst o.Type n.Type) leaves news then peers
+        else
+            let rec put (left: TypedExpr list) (e: TypedExpr) : TypedExpr * TypedExpr list =
+                match e with
+                | SelectArms (struct (arms, rebuild)) ->
+                    let arms', left' = List.mapFold put left arms
+                    rebuild arms', left'
+                | _ -> left.Head, left.Tail
+            peers |> List.mapFold put news |> fst)
+
+/// THE ARMS OF A CONDITIONAL FIX EACH OTHER'S WIDTHS (formalism 2.4): scalars,
+/// array literals, tuple literals and array literals of tuples. An arm that is a
+/// conditional of its own takes the new widths in every arm or in none: beside
+/// `xs32`, the literal of `if c then [1.0] else xs32` keeps the width `xs32` gave
+/// it, and the outer unification refuses the pair.
+let internal adaptArmPeers (env: TypeEnv) (peers: TypedExpr list) : TypeResult<TypedExpr list> =
+    adaptLiteralPeersChecked env peers
+    |> Result.bind (adaptArrayLiteralPeers env)
+    |> Result.bind (adaptTupleArmPeers env)
+    |> Result.map (List.map2 (fun (before: TypedExpr) (after: TypedExpr) ->
+        if obj.ReferenceEquals (before, after) then after
+        else
+            match selectLeaves after with
+            | first :: rest when rest |> List.exists (fun e -> not (sameWidths env.Shared.Subst first.Type e.Type)) -> before
+            | _ -> after) peers)
+
+/// Does an arm end in an array or tuple literal, whose widths the other arms may
+/// fix? (`inferMatch` holds such an arm back as it does a scalar literal's.)
+let internal endsInStructuredLiteral (arm: TypedExpr) : bool =
+    selectLeaves arm |> List.exists (fun e -> (e.Kind.IsTExprArrayLit || e.Kind.IsTExprTuple) && not e.IdentityBoundary)
 
 /// A BRACKETED ROW BESIDE A ROW THAT IS ALREADY AN ARRAY, of another static
 /// length, in a literal read as rectangular (`[xs, [1.0, 2.0]]` with a
@@ -11440,6 +11640,50 @@ let typedExprHasProvisionalUnits (env: TypeEnv) (expr: TypedExpr) : bool =
                 | _ -> false)
             || (typedExprChildren e |> List.exists (go (fuel - 1)))
     go 64 expr
+
+/// A KERNEL SLOT THAT MEETS ITS CELLS BY `unify` (gap G650) -- a fold's kernel,
+/// a sort key, a mask predicate -- gives a declared parameter a map kernel's
+/// verdict on the cells of `operand`, asked before the unify: a parameter
+/// declared with a QUANTITY refuses a bare, base-unit or other-quantity cell
+/// (BL3010), which `unify` lets in, a plain parameter and each member of a tuple
+/// one alike. A key or a predicate given by NAME is met with its units stripped
+/// (callableRefParamMeetsCells), so a unit mismatch (BL3006) is found here too.
+///
+/// A named lambda held as one value takes its open parameter's type from its
+/// FIRST use; that is no declared unit, so a second use over cells of another
+/// unit is left as it was. Inside a lambda whose parameters are still open the
+/// cells' units may be provisional (typedExprHasProvisionalUnits), and no second
+/// pass reads these slots: nothing is refused there.
+let internal cellSlotClash (env: TypeEnv) (tKernel: TypedExpr) (operand: TypedExpr) (cells: IRType list) : TypeError option =
+    let isName = tKernel.Kind.IsTExprVar
+    let rec namedLambda (fuel: int) (e: TypedExpr) : TypedLambdaInfo option =
+        match argLambdaInfo env e, e.Kind with
+        | Some li, _ -> Some li
+        | None, TExprVar (name, vid, _) when fuel > 0 ->
+            (match lookupVar name env with
+             | Some { VarId = v; TypedValue = Some ({ Kind = TExprVar _ } as value) } when v = vid -> namedLambda (fuel - 1) value
+             | _ -> None)
+        | _ -> None
+    let openAsWritten : int -> bool =
+        match (if isName then namedLambda 64 tKernel else None) with
+        | Some li -> fun i -> List.tryItem i li.Params |> Option.exists (_.Type.IsIRTInfer)
+        | None -> fun _ -> false
+    match env.Shared.Subst.Resolve tKernel.Type with
+    | FuncElem (paramTys, _) ->
+        let judged (judge: string -> IRType -> IRType -> TypeError option) =
+            List.indexed paramTys |> List.tryPick (fun (i, paramTy) ->
+                if openAsWritten i then None
+                else cells |> List.tryPick (slotAndMembersClash env judge (fun () -> kernelSlotLabel env tKernel i) paramTy))
+        judged (quantitySlotClash env)
+        |> Option.orElseWith (fun () -> if isName then judged (unitSlotClash env) else None)
+        |> Option.filter (fun _ -> not (env.InLambdaBody && typedExprHasProvisionalUnits env operand))
+    | _ -> None
+
+/// The same, as the first step of a slot's unification.
+let internal cellSlotMeets (env: TypeEnv) (tKernel: TypedExpr) (operand: TypedExpr) (cells: IRType list) : TypeResult<unit> =
+    match cellSlotClash env tKernel operand cells with
+    | Some e -> Error e
+    | None -> Ok ()
 
 /// True if the typed expression contains an unconsumed wildcard hole anywhere
 /// in its subtree. A wildcard is legitimate only as a compound-index coordinate,

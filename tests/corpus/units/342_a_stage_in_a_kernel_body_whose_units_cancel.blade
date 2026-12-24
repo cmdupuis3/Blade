@@ -1,0 +1,17 @@
+// TEST: A Stage In A Kernel Body Whose Units Cancel
+// Gap G672, the accepted twin of unit-errors/233: `x * w` is a time once `w` is
+// known, so the stage is judged then and not where it is written.
+Unit meters
+Unit seconds
+Unit pace = seconds / meters
+let t: Float64<seconds> = 1.0
+let d: Array<Float64<meters> like Idx<2>> = [4.0, 2.0]
+let far = sort(d, lambda(x: Float64<meters>) -> x)
+let ws: Array<Float64<pace> like Idx<2>> = [1.0, 2.0]
+let totals = method_for(ws) <@> lambda(w) -> {
+    let e = (lambda(x) -> x * w + t) <$> far |> compute
+    reduce(e, (+))
+} |> compute
+let first: Float64<seconds> = totals(0)
+// EXPECT: totals = [8.0, 14.0]
+// EXPECT: first = 8.0

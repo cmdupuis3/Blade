@@ -8122,7 +8122,7 @@ let private ifRuleJudge (ctx: IfRuleCtx) (span: Blade.Ast.Span) (topLevel: bool)
     | IRIf (_, t, f) when IRLift.ifNeedsOrderedArms ctx.View e ->
         if frame then
             refuseLowering span
-                "an `if` value that selects between computed arrays (a `|> compute`, an array `guard`, or a deferred map held in a tuple) inside a function body, a lambda or a loop body: the compiled lanes have no owner for the taken arm's storage after the branch. Compute each array before the `if` (`let a = m |> compute`) and select between the names, or bind the `if` at the top level."
+                "an `if` value that selects between computed arrays (a `|> compute`, an array `guard` or `<|>`, or a deferred map held in a tuple) inside a function body, a lambda or a loop body: the compiled lanes have no owner for the taken arm's storage after the branch. Compute each array before the `if` (`let a = m |> compute`) and select between the names, or bind the `if` at the top level."
         else
             match ifRuleBadRead ctx t |> Option.orElse (ifRuleBadRead ctx f) with
             | Some id ->
@@ -10918,6 +10918,9 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
     // module: Optimize.CallElideProgram), over the modules as they reach the
     // optimizer.
     Optimize.CallElideProgram.install (Optimize.programValueRefs irModules)
+    // ... and every module's `let f = lambda ..`, so that the never-written
+    // closure of one module resolves a call of another's (gap G612).
+    Blade.OptimizeTranspose.CallableLetProgram.install irModules
     let irModules =
         // TAILCALLS-OFF: monomorphization and the optimizer walk whole modules; a span-less BL7006 from them is
         // reported at the deepest declaration (IR.deepestDeclarationSpan), the likeliest to have run a walker dry.

@@ -109,6 +109,10 @@ and TypedApplyInfo = {
     /// than a callable; Lowering routes to IRComposeApply instead of
     /// IRApplyCombinator. Defaults to false for ordinary applies.
     IsComposeApply: bool
+    /// The application was written as a stage, `f <$> c` with an f that returns
+    /// an array for a cell (gap G671; TypeCheckInfer.inferStageOver): StageZero
+    /// judges it as it judges a stage.
+    IsRowStage: bool
 }
 
 and TypedStmt =

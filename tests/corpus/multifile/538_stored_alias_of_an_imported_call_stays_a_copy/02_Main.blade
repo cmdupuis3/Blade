@@ -1,0 +1,20 @@
+// TEST: Stored alias of an imported call stays a copy
+// MODULE: Main
+// Gap G611, the fail-closed half: G comes from a function that hands back an
+// array of its own module (whose writes are judged there only), and E from a
+// function whose other result, Z, is written. Each pair stays two arrays and
+// each product a dense square.
+module Main
+import Lib
+let G = Lib.table()
+let H = G
+let P = method_for(G, H) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let E = Lib.mk()
+let F = E
+let mut Z = Lib.mk()
+let Q = method_for(E, F) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+Z(0) = 9.0
+// EXPECT: P = [[1.0, 2.0], [2.0, 4.0]]
+// EXPECT: Q = [[9.0, 12.0], [12.0, 16.0]]
+// EXPECT: Z = [9.0, 4.0]
+// EXPECT: F = [3.0, 4.0]

@@ -674,7 +674,8 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
                 List.indexed paramTys |> List.fold (fun acc (k, pTy) ->
                     acc |> Result.bind (fun () ->
                         unify env.Shared.Subst pTy elem0
-                        |> nameMemberClash env (fun () -> kernelSlotLabel env tKernel k) pTy elem0)) (Ok ())
+                        |> nameMemberClash env (fun () -> kernelSlotLabel env tKernel k) pTy elem0))
+                    (cellSlotMeets env tKernel tArr elems)
              | _ -> Ok ())
             // (F2: projections of the now-known parameters, as the array form)
             |> Result.map (fun () -> settleOpenProjections env tKernel)

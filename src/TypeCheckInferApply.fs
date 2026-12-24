@@ -944,19 +944,11 @@ and packSpine (env: TypeEnv) (operands: TypedExpr list) : TypedExpr list =
 /// The cell is what the map `method_for(c) <@> f` types it (G651): a tuple, a
 /// struct and an index value are cells as a number is, and a number carries the
 /// unit f's body computes from the cell's (stageCellUnits). A stage that hands
-/// back an ARRAY per cell would need the row map's extra axes, which no lane
-/// builds for a stage: refused, naming the map that has them.
+/// back an ARRAY per cell has the row map's extra axes: it is typed as that map
+/// (TypeCheckInfer.inferStageOver, gap G671), and what reaches here is one whose
+/// function is no kernel a map takes, refused.
 and functorMapOutputType (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : TypeResult<IRType> =
-    (match env.Shared.Subst.Resolve tF.Type, env.Shared.Subst.Resolve tC.Type with
-     | FuncElem ([ p ], _), ArrayElem arr ->
-         (match env.Shared.Subst.Resolve p with
-          | IRTInfer _ -> unify env.Shared.Subst p arr.ElemType |> ignore
-          | _ -> ())
-         notePinnedParamUnits env (resolveTypedExprDeep env tF) [ arr.ElemType ]
-     | _ -> ())
-    // (F2: the wrapper's field reads / tuple projections of its now-known
-    // parameter take their types before its return is read)
-    settleOpenProjections env tF
+    meetStageCell env tF tC
     match env.Shared.Subst.Resolve tF.Type, env.Shared.Subst.Resolve tC.Type with
     | FuncElem (_, retTy), ArrayElem arr ->
         match env.Shared.Subst.Resolve retTy with
@@ -977,38 +969,43 @@ and functorMapOutputType (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : TypeRe
                     | _ -> r
                 mkArrayLike { arr with ElemType = cell })
         | ArrayElem _ ->
-            Error (BuiltinArgErr "`f <$> c` maps each cell of c to one cell, and this f returns an array for a cell. Write the map, `method_for(c) <@> f`, whose result has the array's axes after c's")
+            Error (BuiltinArgErr "`f <$> c` with an f that returns an array for a cell is the map `method_for(c) <@> f`, whose result has the array's axes after c's. A map's kernel is a lambda or a named function, and this f is neither: write a function that applies it, and use that one")
         | r -> Ok r
     | FuncElem (_, retTy), _ -> Ok retTy
     | _ -> Ok tC.Type  // fallback: preserve computation type
 
+/// A stage's parameter still open takes c's cell.
+and meetStageCell (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : unit =
+    (match env.Shared.Subst.Resolve tF.Type, env.Shared.Subst.Resolve tC.Type with
+     | FuncElem ([ p ], _), ArrayElem arr ->
+         (match env.Shared.Subst.Resolve p with
+          | IRTInfer _ -> unify env.Shared.Subst p arr.ElemType |> ignore
+          | _ -> ())
+         notePinnedParamUnits env (resolveTypedExprDeep env tF) [ arr.ElemType ]
+     | _ -> ())
+    // (F2: the wrapper's field reads / tuple projections of its now-known
+    // parameter take their types before its return is read)
+    settleOpenProjections env tF
+
+/// Does the stage f hand back an ARRAY for a cell of the array c?
+and stageReturnsRow (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : bool =
+    match env.Shared.Subst.Resolve tF.Type, env.Shared.Subst.Resolve tC.Type with
+    | FuncElem ([ _ ], _), ArrayElem _ ->
+        meetStageCell env tF tC
+        (match env.Shared.Subst.Resolve tF.Type with
+         | FuncElem (_, retTy) -> (match env.Shared.Subst.Resolve retTy with ArrayElem _ -> true | _ -> false)
+         | _ -> false)
+    | _ -> false
+
 /// The unit of the cells a `<$>` stage yields, computed from its BODY as a map
-/// kernel's is (kernelBodyUnits; G651): the body was typed while its parameter
-/// was open, so the units its type carries may be the cell's own where the body
-/// squares it. Some u: what the walk computed (u = None, no claim, is a bare
-/// number, as for the kernel); None: the stage is a declared function of concrete
-/// types, whose signature carries its unit. The parts of a composition `f >> g`
-/// are walked in order, g's parameter at the unit f's cells have. An operation
-/// the units forbid is the map's error.
+/// kernel's is (G651): the body was typed while its parameter was open, so the
+/// units its type carries may be the cell's own where the body squares it. The
+/// answer is stageBodyUnits'; a stage inside a kernel body whose parameters are
+/// still open is walked again by that kernel's second pass (nestedStageElemUnits).
 and stageCellUnits (env: TypeEnv) (tF: TypedExpr) : TypeResult<UnitSig option option> =
     let subst = env.Shared.Subst
-    let rec walk (paramUnits: UnitSig option) (stage: TypedExpr) : TypeResult<UnitSig option option> =
-        let resolved = resolveTypedExprDeep env stage
-        match resolved.Kind with
-        | TExprLambda { Params = [ p ]; Body = body } ->
-            let bound = if paramUnits.IsSome then Map.ofList [ (p.VarId, paramUnits) ] else Map.empty
-            kernelBodyUnits env bound body |> Result.map Some
-        | TExprCompose (OpCompose, f, g) ->
-            walk paramUnits f |> Result.bind (fun first ->
-                let handed =
-                    match first, subst.Resolve f.Type with
-                    | Some u, _ -> u
-                    | None, FuncElem (_, r) -> IR.getUnits (subst.Resolve r)
-                    | None, _ -> None
-                walk handed g)
-        | _ -> Ok None
     match subst.Resolve tF.Type with
-    | FuncElem ([ p ], _) -> walk (IR.getUnits (subst.Resolve p)) tF
+    | FuncElem ([ p ], _) -> stageBodyUnits env Map.empty (IR.getUnits (subst.Resolve p) |> Option.map Some) tF
     | _ -> Ok None
 
 /// A parameter whose type is a WRITTEN TUPLE meets the cell its operand hands
@@ -4440,6 +4437,7 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
         HasReynolds = isReynolds; OutputType = outputType
         IsCoIteration = isCoIter  // derived: non-empty co-iterated records
         IsComposeApply = false
+        IsRowStage = false
     }
     return mkTyped (TExprApply info) outputType
 }

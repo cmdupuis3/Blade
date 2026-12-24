@@ -434,8 +434,7 @@ let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) 
     let calleesOf = Dictionary<IRId, HashSet<IRId>>()
     for cl in distinctCallables do
         let outs = HashSet<IRId>()
-        iterIRExpr
-            (fun n ->
+        let noteCall (n: IRExpr) =
                 match n with
                 // A call spells its callee as `IRVar` of a table id, which may
                 // be an ALIAS entry whose id differs from the callable's own
@@ -444,8 +443,10 @@ let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) 
                     (match Map.tryFind fid callables with
                      | Some target -> outs.Add target.Id |> ignore
                      | None -> ())
-                | _ -> ())
-            cl.Body
+                | _ -> ()
+        iterIRExpr noteCall cl.Body
+        // a call in a run-time range's bound is a call too (gap G601)
+        runtimeRangeExtents cl.Body |> List.iter (iterIRExpr noteCall)
         calleesOf[cl.Id] <- outs
     // Transitive closure of the edge relation, iterated to a fixpoint.
     let reach = Dictionary<IRId, HashSet<IRId>>()
@@ -629,15 +630,15 @@ let private computeModuleReads (m: IRModule) (callables: Map<IRId, IRCallable>)
     for b in m.Bindings do
         if deferredMaps.ContainsKey b.Id then scan b.Id b.Value
     let noteRoots (e: IRExpr) =
-        iterIRExpr
-            (fun n ->
+        let note (n: IRExpr) =
                 match n with
                 | CallOfNamed (fid, _, _, _) ->
                     (match Map.tryFind fid callables with
                      | Some t when List.isEmpty t.Captures -> roots.Add t.Id |> ignore
                      | _ -> ())
-                | _ -> ())
-            e
+                | _ -> ()
+        iterIRExpr note e
+        runtimeRangeExtents e |> List.iter (iterIRExpr note)
     for b in m.Bindings do noteRoots b.Value
     for cl in distinctCallables do noteRoots cl.Body
     // reads*(n) = direct(n) U reads*(every node n references), to a fixpoint.
@@ -2596,6 +2597,57 @@ let private emitNestTo (c: Ctx) (extents: string list) (body: Val list -> unit) 
         | [] -> body (List.rev acc)
         | n :: tl -> emitCountedLoopTo c n (fun i -> go ({ Reg = i; Ty = ScI64 } :: acc) tl)
     go [] extents
+
+/// MAY A RUN-TIME RANGE'S BOUND BE EVALUATED WHERE THE RANGE STANDS (gaps G536,
+/// G601)? Integer arithmetic over names, extents and literals, with
+///   * `/` and `%`, which may fail (BL8013), as the range's other bounds and
+///     the fold's seed may: which failure of a statement is reported is not
+///     specified (formalism 2.4), and the emission keeps the source's order;
+///   * a cell of an array this lane has STORED (a checked read, BL8006). A cell
+///     of a deferred map would force it under its own name there, which prints
+///     it: refused, also where the fold holds the map's cells privately;
+///   * a call of a function that writes nothing (the shared write analysis) and
+///     captures nothing, on numbers and stored arrays. One that may write stays
+///     with the C++ lane: this lane's order rules read an expression's children,
+///     and a bound is none.
+// WALKER: whitelist -- admits the nodes of a bound that may be evaluated once at the range's place; default false = "not admitted", safe because rangeBoundOp then refuses by name and the C++ lane takes the program
+let rec private boundAdmitted (c: Ctx) (e: IRExpr) : bool =
+    let isIntScalar (e: IRExpr) =
+        match scalarTyOf (typeOf e) with
+        | Some (ScI64 | ScI32) -> true
+        | _ -> false
+    let isStored (id: IRId) =
+        (match c.Fn.ArrSlots.TryGetValue id with
+         | true, { Src = APool _ } -> true
+         | _ -> false)
+        && not (c.Mod.DeferredModule.ContainsKey id || c.Mod.DeferredLetValues.ContainsKey id || c.Scope.PrivateOperandSkip.Contains id)
+    match e with
+    | IRLit (IRLitInt _) | IRVar _ | IRParam _ | IRExtent (IRVar _, _) -> true
+    | IRBinOp (IRElementwise, (IRAdd | IRSub | IRMul), l, r, _) -> boundAdmitted c l && boundAdmitted c r
+    | IRBinOp (IRElementwise, (IRDiv | IRMod), l, r, _) -> isIntScalar l && isIntScalar r && boundAdmitted c l && boundAdmitted c r
+    | IRUnaryOp (IRNeg, x) -> boundAdmitted c x
+    | IRUnaryOp (IRCast ((ETInt64 | ETInt32), _), x) -> isIntScalar x && boundAdmitted c x
+    | IRIndex (IRVar (a, _), idxs, _) -> isIntScalar e && isStored a && idxs |> List.forall (fun i -> isIntScalar i && boundAdmitted c i)
+    | CallOfNamed (fid, _, args, _) ->
+        isIntScalar e
+        && (match Map.tryFind fid c.Mod.Callables with
+            | Some cl -> cl.Captures.IsEmpty && not (Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues e)
+            | None -> false)
+        && args |> List.forall (fun a ->
+            match a with
+            | IRVar (id, ty) when (match Blade.IR.stripUnits ty with ArrayElem _ -> true | _ -> false) -> isStored id
+            | a -> isIntScalar a && boundAdmitted c a)
+    | _ -> false
+
+let private plainRangeSlot (ix: IRIndexType) : bool =
+    ix.Rank = 1 && ix.IxKind = IxKPlain && ix.Symmetry = SymNone
+    && (match ix.Extent with IRCompoundMask _ | IRSparseKeys _ -> false | _ -> true)
+    && (match ix.Tag with Some t -> not (t.StartsWith haloWinTagPrefix) | None -> true)
+
+/// Is this the plain rank-1 slot of a range whose LENGTH is known at run time
+/// only? (A run-time start under a literal length keeps emitArr's range arm.)
+let private isRunTimeRange (ix: IRIndexType) : bool =
+    plainRangeSlot ix && (Blade.IRPrint.tryEvalIntIR ix.Extent).IsNone
 
 /// The axes of a shape as extent OPERANDS, one per axis.
 let private axisExtentOps (gs: Grp list) : string list =
@@ -6115,6 +6167,13 @@ and private bindLetInValue (c: Ctx) (id: IRId) (value: IRExpr) (scope: IRExpr) :
                                          | None -> false) ->
         bindGroupAggRows c id values grouping
     | IRCompute _ when tryBindGroupAggPeel c id -> ()
+    // `reduce(0..n, (+))`: the lift names the range just before the fold. Its
+    // bounds are evaluated HERE, once, and the fold -- its one reader -- counts
+    // the cells, so no array is stored (gap G601). Any other reader of a range
+    // of run-time length is refused as before.
+    | IRRange ([ ix ], offset) when isRunTimeRange ix && c.Mod.Facts.ReadOnce.Contains id
+                                    && scope |> existsIRExpr (function IRReduce (IRVar (r, _), _, _) -> r = id | _ -> false) ->
+        c.Fn.ArrSlots[id] <- runTimeRangeArr c ix offset
     | _ -> bindLet c id value
 
 /// Bind a NAME to a value: the one entry point for both `IRLet` and a
@@ -9782,52 +9841,21 @@ and private applyKernelFramed (c: Ctx) (framed: bool) (cl: IRCallable) (args: KA
     if framed then framePop c
     v
 
-/// A FOLD'S LEG OVER RUN-TIME RANGES (gap G536): `method_for(0..n) <@> f`, an
-/// outer product of ranges, or one with stored dense arrays read cell by cell,
-/// as a producer whose axes are extent OPERANDS (GDynDense). A range is a value
-/// whose bounds are evaluated ONCE, here, at the fold's operand stage -- before
-/// the seed, never per cell -- in operand order: `lo..hi` evaluates lo once,
-/// then hi, its extent their wrapping difference; any other range its start,
-/// then each extent; a negative extent is an EMPTY range. The twin of
-/// CodeGenExprSupport.rangeBoundLines and Interp's Loops.evalRangeBounds.
-///
-/// Only the leg of a one-leg fold is admitted (Ctx.Scope.RuntimeFoldLeg):
-/// every other consumer of a map bakes its extents. The bounds are integer
-/// expressions of names, extents, `+ - *` and integer casts, so evaluating
-/// them neither fails nor writes nor forces a deferred map.
-// WALKER: evaluator -- reads the operands of one map; default refuses "beside an operand that is not a stored array's name"
-and private applyRuntimeRanges (c: Ctx) (info: ApplyInfo) (cl: IRCallable) (cg: LoopNestCodeGen) : ArrVal =
-    (match c.Scope.RuntimeFoldLeg with
-     | Some leg when obj.ReferenceEquals (leg, info) -> ()
-     | _ -> refuse "a loop level with a runtime extent (the llvm lane bakes extents)")
-    if info.IsCoIteration && info.Arrays.Length > 1 then
-        refuse "a fold co-iterating a run-time range (the lane has no BL8011 extent check for it)"
-    if cg.HasReynolds
-       || cg.Bindings |> List.exists (fun b -> not b.BoundDependencies.IsEmpty || b.StrictOffset <> 0 || b.Elements.Length <> 1)
-       || (match Blade.IR.stripUnits info.OutputType with
-           | ArrayElem arr -> arr.IndexTypes |> List.exists (fun ix -> ix.Symmetry <> SymNone)
-           | _ -> false) then
-        refuse "a fold over a run-time range in a triangular or Reynolds nest"
-    if info.KernelOutputRank <> 0 || info.KernelInputRanks |> List.exists ((<>) 0) then
-        refuse "a fold over a run-time range whose map kernel takes or returns an array"
-    let isIntScalar (e: IRExpr) =
-        match scalarTyOf (typeOf e) with
-        | Some (ScI64 | ScI32) -> true
-        | _ -> false
-    let boundNode (n: IRExpr) =
-        match n with
-        | IRLit (IRLitInt _) | IRVar _ | IRParam _ | IRExtent (IRVar _, _)
-        | IRBinOp (IRElementwise, (IRAdd | IRSub | IRMul), _, _, _)
-        | IRUnaryOp (IRNeg, _) -> true
-        | IRUnaryOp (IRCast ((ETInt64 | ETInt32), _), x) -> isIntScalar x
-        | _ -> false
-    let boundOp (e: IRExpr) : string =
-        match Blade.IRPrint.tryEvalIntIR e with
-        | Some n -> string n
-        | None ->
-            if not (isIntScalar e) || existsIRExpr (boundNode >> not) e then
-                refuse "a run-time range bound that is not integer arithmetic over names and extents"
-            (coerce c ScI64 (emitExpr c e)).Reg
+/// One bound of a run-time range, evaluated here (boundAdmitted).
+and private rangeBoundOp (c: Ctx) (e: IRExpr) : string =
+    match Blade.IRPrint.tryEvalIntIR e with
+    | Some n -> string n
+    | None ->
+        if not (match scalarTyOf (typeOf e) with Some (ScI64 | ScI32) -> true | _ -> false) || not (boundAdmitted c e) then
+            refuse "a run-time range bound that is not integer arithmetic over names, extents, stored cells and calls that write nothing"
+        (coerce c ScI64 (emitExpr c e)).Reg
+
+/// A RANGE'S VALUE: its extents and its start, every bound evaluated ONCE, in
+/// source order -- `lo..hi` evaluates lo, then hi, its extent their wrapping
+/// difference; any other range its start, then each extent; a negative extent is
+/// an EMPTY range. The twin of CodeGenExprSupport.rangeBoundLines and Interp's
+/// Loops.evalRangeBounds.
+and private rangeValueOps (c: Ctx) (ixs: IRIndexType list) (offset: IRExpr option) : string list * string =
     let clamped (d: string) : string =
         match tryLitI64 d with
         | Some n -> string (max 0L n)
@@ -9837,26 +9865,65 @@ and private applyRuntimeRanges (c: Ctx) (info: ApplyInfo) (cl: IRCallable) (cg: 
             let r = freshReg c
             ln c ($"{r} = select i1 {neg}, i64 0, i64 {d}")
             r
-    let plainSlot (ix: IRIndexType) =
-        ix.Rank = 1 && ix.IxKind = IxKPlain && ix.Symmetry = SymNone
-        && (match ix.Extent with IRCompoundMask _ | IRSparseKeys _ -> false | _ -> true)
-        && (match ix.Tag with Some t -> not (t.StartsWith haloWinTagPrefix) | None -> true)
+    match ixs, offset with
+    | [ { Extent = IRBinOp (_, IRSub, hi, lo2, _) as ext } ], Some lo
+          when lo2 = lo && (Blade.IRPrint.tryEvalIntIR ext).IsNone ->
+        let l = rangeBoundOp c lo
+        let h = rangeBoundOp c hi
+        ([ clamped (i64Bin c "sub" h l) ], l)
+    | _ ->
+        let start = match offset with Some o -> rangeBoundOp c o | None -> "0"
+        (ixs |> List.map (fun ix -> clamped (rangeBoundOp c ix.Extent)), start)
+
+/// A run-time range as the operand of a FOLD (gap G601): its cells are counted,
+/// never stored; its length is an operand the fold tests and walks.
+and private runTimeRangeArr (c: Ctx) (ix: IRIndexType) (offset: IRExpr option) : ArrVal =
+    let extents, start = rangeValueOps c [ ix ] offset
+    { Elem = ScI64; Groups = extents |> List.map denseOfOp; RowOpBytes = 0L
+      Src = AVirt (fun c2 idxs ->
+                match idxs with
+                | [ i ] -> addI64 c2 i { Reg = start; Ty = ScI64 }
+                | _ -> refuse "a range read at more than one coordinate") }
+
+/// A FOLD'S LEG OVER RUN-TIME RANGES (gap G536): `method_for(0..n) <@> f`, an
+/// outer product of ranges, or one with stored dense arrays read cell by cell,
+/// as a producer whose axes are extent OPERANDS (GDynDense). A range is a value
+/// whose bounds are evaluated ONCE, here, at the fold's operand stage -- before
+/// the seed, never per cell -- in operand order (rangeValueOps). A co-iteration
+/// (`zip(0..n, xs)`, gap G601) is one level bounded by its first operand; every
+/// other operand's extent is compared with it after the operands and before the
+/// seed (BL8011).
+///
+/// Only the leg of a one-leg fold is admitted (Ctx.Scope.RuntimeFoldLeg):
+/// every other consumer of a map bakes its extents. The bounds are
+/// boundAdmitted's: evaluating them neither writes nor forces a deferred map.
+// WALKER: evaluator -- reads the operands of one map; default refuses "beside an operand that is not a stored array's name"
+and private applyRuntimeRanges (c: Ctx) (info: ApplyInfo) (cl: IRCallable) (cg: LoopNestCodeGen) : ArrVal =
+    (match c.Scope.RuntimeFoldLeg with
+     | Some leg when obj.ReferenceEquals (leg, info) -> ()
+     | _ -> refuse "a loop level with a runtime extent (the llvm lane bakes extents)")
+    let coIterates = info.IsCoIteration && info.Arrays.Length > 1
+    if coIterates
+       && (match cg.Bindings with
+           | [ b ] -> (b.Elements |> List.map _.ArrayPosition |> List.sort) <> [ 0 .. info.Arrays.Length - 1 ]
+           | _ -> true) then
+        refuse "a fold co-iterating a run-time range over more than one axis"
+    if cg.HasReynolds
+       || cg.Bindings |> List.exists (fun b -> not b.BoundDependencies.IsEmpty || b.StrictOffset <> 0 || (not coIterates && b.Elements.Length <> 1))
+       || (match Blade.IR.stripUnits info.OutputType with
+           | ArrayElem arr -> arr.IndexTypes |> List.exists (fun ix -> ix.Symmetry <> SymNone)
+           | _ -> false) then
+        refuse "a fold over a run-time range in a triangular or Reynolds nest"
+    if info.KernelOutputRank <> 0 || info.KernelInputRanks |> List.exists ((<>) 0) then
+        refuse "a fold over a run-time range whose map kernel takes or returns an array"
     // per operand: a range's extents and start, or a stored array
     let operands : Choice<string list * string, ArrVal> list =
         info.Arrays |> List.map (fun a ->
             match a with
             | IRRange (ixs, offset) ->
-                if not (ixs |> List.forall plainSlot) then
+                if not (ixs |> List.forall plainRangeSlot) then
                     refuse "a fold over a run-time range beside a slot that is not a plain axis"
-                (match ixs, offset with
-                 | [ { Extent = IRBinOp (_, IRSub, hi, lo2, _) as ext } ], Some lo
-                       when lo2 = lo && (Blade.IRPrint.tryEvalIntIR ext).IsNone ->
-                     let l = boundOp lo
-                     let h = boundOp hi
-                     Choice1Of2 ([ clamped (i64Bin c "sub" h l) ], l)
-                 | _ ->
-                     let start = match offset with Some o -> boundOp o | None -> "0"
-                     Choice1Of2 (ixs |> List.map (fun ix -> clamped (boundOp ix.Extent)), start))
+                Choice1Of2 (rangeValueOps c ixs offset)
             | IRVar _ ->
                 let v = emitArr c a
                 (match v.Src with
@@ -9866,7 +9933,8 @@ and private applyRuntimeRanges (c: Ctx) (info: ApplyInfo) (cl: IRCallable) (cg: 
     // (level, element) of each operand, outermost first
     let levelsOf (pos: int) =
         cg.Bindings
-        |> List.mapi (fun li b -> (li, List.head b.Elements))
+        |> List.mapi (fun li b -> b.Elements |> List.map (fun el -> (li, el)))
+        |> List.concat
         |> List.filter (fun (_, el) -> el.ArrayPosition = pos)
     let levelGroups =
         cg.Bindings |> List.map (fun b ->
@@ -9879,6 +9947,14 @@ and private applyRuntimeRanges (c: Ctx) (info: ApplyInfo) (cl: IRCallable) (cg: 
         let rank = match o with Choice1Of2 (exts, _) -> exts.Length | Choice2Of2 v -> v.Groups.Length
         if (levelsOf pos).Length <> rank then
             refuse "a fold over a run-time range whose operand is not read cell by cell")
+    if coIterates then
+        let extentOf (o: Choice<string list * string, ArrVal>) =
+            match o with
+            | Choice1Of2 (exts, _) -> List.exactlyOne exts
+            | Choice2Of2 v -> List.exactlyOne (axisExtentOps v.Groups)
+        let bounding = (List.head (List.head cg.Bindings).Elements).ArrayPosition
+        emitCoIterationGuard c (extentOf operands[bounding])
+            (operands |> List.indexed |> List.filter (fun (pos, _) -> pos <> bounding) |> List.map (snd >> extentOf))
     let paramOf (el: ElementBinding) =
         match cg.KernelParams |> List.tryFind (fun p -> p.VarId = el.ParamVarId) with
         | Some p -> p
@@ -10083,7 +10159,13 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
     elif cg.Bindings |> List.exists (fun b -> (Blade.IRPrint.tryEvalIntIR b.Extent).IsNone)
          || info.Arrays |> List.exists (function
                 | IRRange (_, Some o) -> (Blade.IRPrint.tryEvalIntIR o).IsNone
-                | _ -> false) then
+                | _ -> false)
+         // `zip(xs, 0..n)`: the level's extent is the literal of xs, and the
+         // range's own must still be compared with it (BL8011, gap G601)
+         || (info.IsCoIteration
+             && info.Arrays |> List.exists (function
+                    | IRRange (ixs, _) -> ixs |> List.exists (fun ix -> (Blade.IRPrint.tryEvalIntIR ix.Extent).IsNone)
+                    | _ -> false)) then
         applyRuntimeRanges c info rk.Callable cg
     else
     let extents =
@@ -10642,6 +10724,26 @@ and private objectForApply (c: Ctx) (objInfo: ObjectForInfo) (args: IRExpr list)
 // Reductions
 // ---------------------------------------------------------------------------
 
+/// The BL8011 test of a fold that co-iterates a run-time range (gap G601):
+/// every operand's extent against the first one's, which bounds the walk --
+/// `CodeGenCuda.coIterationGuardLines` and Interp's `coIterationGuard`, with
+/// their message, located at the declaration being emitted. Two literals the
+/// checker has compared are not tested again.
+and private emitCoIterationGuard (c: Ctx) (first: string) (rest: string list) : unit =
+    for ext in rest do
+        if not (ext = first && (tryLitI64 ext).IsSome) then
+            let differs = freshReg c
+            ln c (renderCmp { Dest = differs; Kind = "icmp"; Pred = "ne"; Ty = ScI64; Lhs = ext; Rhs = first })
+            let lBad = freshLbl c "coiter.bad"
+            let lOk = freshLbl c "coiter.ok"
+            ln c (renderBr { Cond = differs; IfTrue = lBad; IfFalse = lOk })
+            lbl c lBad
+            needShim c "blade_panic_at"
+            let m = stringGlobal c "error[BL8011]: co-iteration extent mismatch"
+            ln c (renderCall { Dest = None; RetTy = ScVoid; Callee = "@blade_panic_at"; Args = [ (ScStr, m) ] @ declLocArgs c })
+            ln c "unreachable"
+            lbl c lOk
+
 /// The BL8003 test of an unseeded fold over run-time extents (operands): the
 /// fold has no cell when any of them is zero. The C++ lane's
 /// reduceNonEmptyGuard: the same message, located at the declaration being
@@ -10823,6 +10925,8 @@ and private emitReduceCore (c: Ctx) (arrExpr: IRExpr) (kernelExpr: IRExpr) (init
                     | Some s -> (Blade.IRTotality.walk resolveCallable noDeferred isDeferred Map.empty Map.empty Set.empty Set.empty Set.empty s) |> Result.isOk
                 kOk && sOk
             soleReadModuleOperand c id arrExpr (consumerTotal ())
+        // a bare `0..n`: the bounds once, here, before the seed (gap G601)
+        | IRRange ([ ix ], offset) when isRunTimeRange ix -> runTimeRangeArr c ix offset
         | _ -> emitArr c arrExpr
     let cl =
         match resolveCallable kernelExpr with

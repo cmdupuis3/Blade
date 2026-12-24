@@ -1,0 +1,67 @@
+// TEST: An Array Choice In An Arm, A Kernel, A Fold And A Tuple
+// Gap G592: `a <|> b` over whole arrays was rendered as one C++ conditional on
+// the left array, which compared its pointer with 0 and answered `a`, its zero
+// cell included; an `if` arm holding one was BL9002. The interpreter answered
+// `b` for a stored choice in a tuple, a fold or a function's let. The choice is
+// first non-zero, cell by cell, computed where it is evaluated: the map of
+// `idle` divides by zero in an untaken arm.
+type I = Idx<3>
+let a: Array<Float64 like I> = [1.5, 0.0, -2.0]
+let b: Array<Float64 like I> = [9.0, 4.0, 3.0]
+let ci: Array<Int64 like I> = [4, 5, 6]
+let xs: Array<Float64 like Idx<2>> = [1.0, -1.0]
+let nil: Int64 = 0
+let yes: Bool = true
+let no: Bool = false
+function tot(v: T^1) -> T^0 = reduce(v, (+))
+function folded(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = reduce(x <|> y, (+))
+function nested(p: Bool, x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 =
+    1.0 + (if p then reduce(x <|> y, (+)) else 0.5)
+function called(p: Bool, x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 =
+    if p then tot(x <|> y) else x(0)
+function held(x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = {
+    let c = x <|> y
+    c(0) + c(1)
+}
+function paired(x: Array<Float64 like I>, y: Array<Float64 like I>) = (x <|> y, x(0))
+let arm = if yes then (a <|> b) |> compute else b
+let other = if no then (a <|> b) |> compute else b
+let bare = if yes then (a <|> b) else b
+let laid = if yes then (a <|:> b) |> compute else b
+let idle = if no then (ci <|> (method_for(ci) <@> lambda(v: Int64) -> v / nil)) |> compute else ci
+let top = reduce(a <|> b, (+))
+let summed = 1.0 + reduce(a <|> b, (+))
+let in_body = folded(a, b)
+let nested_on = nested(yes, a, b)
+let nested_else = nested(no, a, b)
+let called_on = called(yes, a, b)
+let called_else = called(no, a, b)
+let of_let = held(a, b)
+let per_cell = method_for(xs) <@> lambda(x) -> x * tot(a <|> b) |> compute
+let in_block = method_for(xs) <@> lambda(x) -> {
+    let c = (a <|> b) |> compute
+    x * c(1)
+} |> compute
+let cell = (a <|> b |> compute)(1)
+let pair = (a <|> b, 1.0)
+let pair0 = pair[0] |> compute
+let back = paired(a, b)
+let back0 = back[0] |> compute
+// EXPECT: arm = [1.5, 4.0, -2.0]
+// EXPECT: other = [9.0, 4.0, 3.0]
+// EXPECT: bare = [1.5, 4.0, -2.0]
+// EXPECT: laid = [1.5, 0.0, -2.0]
+// EXPECT: idle = [4, 5, 6]
+// EXPECT: top = 3.5
+// EXPECT: summed = 4.5
+// EXPECT: in_body = 3.5
+// EXPECT: nested_on = 4.5
+// EXPECT: nested_else = 1.5
+// EXPECT: called_on = 3.5
+// EXPECT: called_else = 1.5
+// EXPECT: of_let = 5.5
+// EXPECT: per_cell = [3.5, -3.5]
+// EXPECT: in_block = [4.0, -4.0]
+// EXPECT: cell = 4.0
+// EXPECT: pair0 = [1.5, 4.0, -2.0]
+// EXPECT: back0 = [1.5, 4.0, -2.0]

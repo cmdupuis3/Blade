@@ -1,8 +1,0 @@
-// TEST: A Stage That Returns An Array Per Cell (rejects)
-// ERROR: BL3007
-// ERROR-CONTAINS: method_for(c) <@> f
-// Gap G651: the stage was typed as ONE row, a shape no lane stores. The map with
-// the same kernel has the row's axis after the operand's.
-let raw: Array<Float64 like Idx<2>> = [2.5, 1.5]
-let xs = sort(raw, lambda(x: Float64) -> x)
-let bad = (lambda(x: Float64) -> [x, x + 1.0]) <$> xs |> compute
