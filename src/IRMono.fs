@@ -291,6 +291,14 @@ let rec private rawBinOpOperandType (e: IRExpr) : IRType option =
     // `!m` over an array operand: the Bool array the rewrite's kernel builds.
     | IRUnaryOp (IRNot, x) when (match rawBinOpOperandType x with Some (ArrayElem _) -> true | _ -> false) ->
         rawBinOpOperandType x |> Option.bind (fun t -> arrayBinOpResultType IRAnd t (IRTScalar ETBool))
+    // A math intrinsic lifted over an array operand (`tot(abs(row))`): the array the rewrite's kernel builds, its
+    // element the intrinsic's of one cell (abLiftUnaryKernel).
+    | IRUnaryOp ((IRMath _ as uop), x) ->
+        (match rawBinOpOperandType x with
+         | Some (IRTArrow (slots, _, ident) & ArrayElem at) ->
+             let cell = IRVar (0, IRTScalar (arrayBinOpKernelElem at.ElemType))
+             Some (IRTArrow (slots, typeOf (IRUnaryOp (uop, cell)), ident))
+         | _ -> None)
     | CarriedType ty -> Some ty
     | IRBinOp (IRElementwise, op, l, r, _) ->
         match rawBinOpOperandType l, rawBinOpOperandType r with
@@ -341,7 +349,7 @@ let rec hmArgType (e: IRExpr) : IRType option =
     | Some t -> Some t
     | None ->
         match e with
-        | IRBinOp (IRElementwise, _, _, _, _) | IRUnaryOp (IRNot, _) -> rawBinOpOperandType e
+        | IRBinOp (IRElementwise, _, _, _, _) | IRUnaryOp ((IRNot | IRMath _), _) -> rawBinOpOperandType e
         | IRGuard (_, x) | IRChoice (x, _) | IRFallback (_, x) -> arrayOnly (hmArgType x)
         | IRCompute x -> arrayOnly (hmArgType x)
         // a `<$>` stage over an array (gap G590) is an array of what the stage
@@ -703,6 +711,34 @@ let eliminateGenericAliases (modules: IRModule list) : IRModule list =
                         |> List.filter (fun b -> not (aliases.ContainsKey b.Id))
                         |> List.map (fun b -> { b with Value = mapIRExpr redirect b.Value }) })
 
+/// `bindings` with every variable the checker DERIVED from a bound one (TypedProgram.DerivedTypeVars): the real
+/// counterpart of a generic element, the element of a generic row. They are named by the relation itself, so no body has
+/// to be read for them. A variable already bound keeps its binding.
+let private bindDerivedVars (derived: Map<int, (int * DerivedKind) list>) (bindings: Map<int, IRType>) : Map<int, IRType> =
+    if derived.IsEmpty then bindings
+    else
+        let rec realOf (t: IRType) =
+            match t with
+            | IRTScalar ETComplex64 -> IRTScalar ETFloat32
+            | IRTScalar ETComplex128 -> IRTScalar ETFloat64
+            | IRTUnitAnnotated (inner, u) -> IRTUnitAnnotated (realOf inner, u)
+            | ArrayElem arr -> mkArrayLike { arr with ElemType = realOf arr.ElemType; Identity = None }
+            | t -> t
+        let valueOf (kind: DerivedKind) (t: IRType) =
+            match kind, stripUnits t with
+            | RealCounterpart, _ -> Some (realOf t)
+            | ElementOf, ArrayElem arr -> Some (stripUnits arr.ElemType)
+            | ElementOf, _ -> None
+        let rec from (b: Map<int, IRType>) (source: int) =
+            match Map.tryFind source b, Map.tryFind source derived with
+            | Some t, Some rs when (collectInferIds t).IsEmpty ->
+                rs |> List.fold (fun b (r, kind) ->
+                    match valueOf kind t with
+                    | Some v when not (Map.containsKey r b) -> from (Map.add r v b) r
+                    | _ -> b) b
+            | _ -> b
+        bindings |> Map.toList |> List.fold (fun b (v, _) -> from b v) bindings
+
 /// Generate a specialized copy of a function for a given set of type-var
 /// bindings. Substitutes types throughout params, return, and body, and
 /// mangles the name to encode the binding pattern.
@@ -720,7 +756,8 @@ let eliminateGenericAliases (modules: IRModule list) : IRModule list =
 /// variables at a module-level call. Iterated (a learned result can make the
 /// next call's arguments concrete); only fully concrete teachings are kept,
 /// and a variable already bound is never rebound.
-let rec private learnFromInnerCallsAt (memo: System.Collections.Generic.Dictionary<string, Map<int, IRType>>)
+let rec private learnFromInnerCallsAt (derived: Map<int, (int * DerivedKind) list>)
+                                      (memo: System.Collections.Generic.Dictionary<string, Map<int, IRType>>)
                                       (depth: int) (func: IRFuncDef) (callables: Map<IRId, IRCallable>)
                                       (bindings: Map<int, IRType>) : Map<int, IRType> =
     let concrete (t: IRType) = Set.isEmpty (collectInferIds t)
@@ -746,6 +783,7 @@ let rec private learnFromInnerCallsAt (memo: System.Collections.Generic.Dictiona
         scan paramIds func.Body
         List.ofSeq found
     let pass (b: Map<int, IRType>) =
+        let b = bindDerivedVars derived b
         let mutable acc = b
         // AN ARROW PARAMETER'S APPLICATION (TypeEnv.ArrowObligation): a call
         // in the generic declaration, its result typed by a variable no
@@ -783,6 +821,7 @@ let rec private learnFromInnerCallsAt (memo: System.Collections.Generic.Dictiona
                              match hmArgType a with
                              | Some t -> unifyParamWithArg p.Type t m
                              | None -> m) Map.empty
+                         |> bindDerivedVars derived
                      let ret = substTypeInIRType cb callee.RetType
                      // A RESULT ONLY THE CALLEE'S BODY DECIDES (D4): an arity
                      // instance's open result (`outer_arity_1`, its rank the
@@ -806,7 +845,7 @@ let rec private learnFromInnerCallsAt (memo: System.Collections.Generic.Dictiona
                                  | true, l -> l
                                  | _ ->
                                      memo[key] <- cb
-                                     let l = learnFromInnerCallsAt memo (depth + 1) callee callables cb
+                                     let l = learnFromInnerCallsAt derived memo (depth + 1) callee callables cb
                                      memo[key] <- l
                                      l
                              substTypeInIRType learned callee.RetType
@@ -910,9 +949,9 @@ let rec private learnFromInnerCallsAt (memo: System.Collections.Generic.Dictiona
         if fuel <= 0 || b'.Count = b.Count then b' else fix b' (fuel - 1)
     fix bindings 8
 
-let private learnFromInnerCalls (func: IRFuncDef) (callables: Map<IRId, IRCallable>)
+let private learnFromInnerCalls (derived: Map<int, (int * DerivedKind) list>) (func: IRFuncDef) (callables: Map<IRId, IRCallable>)
                                 (bindings: Map<int, IRType>) : Map<int, IRType> =
-    learnFromInnerCallsAt (System.Collections.Generic.Dictionary()) 0 func callables bindings
+    learnFromInnerCallsAt derived (System.Collections.Generic.Dictionary()) 0 func callables bindings
 
 /// AN ARROW PARAMETER'S APPLICATION never meets an array here. TypeCheck leaves
 /// an applied parameter generic (TypeEnv.ArrowObligation), and its application
@@ -931,10 +970,10 @@ let internal refuseArrayApps (funcName: string) (e: IRExpr) : unit =
                 $"'{funcName}': a specialization applies an array as a function -- an arrow parameter's array instance was not made at type checking (TypeEnv.ArrowVariant)")))
         | _ -> ()) e
 
-let specializeHMFunction (func: IRFuncDef) (keyBindings: Map<int, IRType>) (builder: IRBuilder) (callables: Map<IRId, IRCallable>) : IRFuncDef * IRCallable list =
+let specializeHMFunction (derived: Map<int, (int * DerivedKind) list>) (func: IRFuncDef) (keyBindings: Map<int, IRType>) (builder: IRBuilder) (callables: Map<IRId, IRCallable>) : IRFuncDef * IRCallable list =
     // The spec is KEYED and NAMED by the call site's bindings; it is
     // SUBSTITUTED with those plus what its inner generic calls teach.
-    let bindings = learnFromInnerCalls func callables keyBindings
+    let bindings = learnFromInnerCalls derived func callables keyBindings
     // A RESULT variable no parameter mentions and no call taught (the real counterpart of the element, `abs(x)` over
     // `x: T`, called where its result was still open -- a kernel body): the body, typed at the parameters, names it.
     let bindings =
@@ -1255,7 +1294,7 @@ let internal arityResultClash (span: Blade.Ast.Span) (origFunc: IRFuncDef) (spec
                       + "Annotate the binding with the instance's type (`let o: Array<...> = "
                       + $"{origFunc.SourceName}(..)`)")
 
-let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
+let monomorphizeHMFunctions (derived: Map<int, (int * DerivedKind) list>) (modul: IRModule) (builder: IRBuilder) : IRModule =
     // 1. Identify functions with type vars in signature
     // Only functions with type vars in their PARAMETERS get dropped-and-
     // specialized per call site. Return-only-type-var functions (e.g. a former
@@ -1402,7 +1441,7 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
                         modul.Functions |> List.iter (fun f -> iterIRExpr learn f.Body)
                         modul.Bindings |> List.iter (fun b -> iterIRExpr learn b.Value)
                         learned
-                let (spec, clones) = specializeHMFunction origFunc bindingMap builder availableCallables
+                let (spec, clones) = specializeHMFunction derived origFunc bindingMap builder availableCallables
                 specMap <- Map.add key spec specMap
                 lambdaClones.AddRange(clones)
                 // Both the spec and every lambda it cloned belong at the
@@ -1783,11 +1822,11 @@ let monomorphizeHMFunctions (modul: IRModule) (builder: IRBuilder) : IRModule =
 ///
 /// A single-module program takes the fast path and is bit-identical to before,
 /// down to the ids the builder mints.
-let monomorphizeHMFunctionsModules (modules: IRModule list) (builder: IRBuilder) : IRModule list =
+let monomorphizeHMFunctionsModules (derived: Map<int, (int * DerivedKind) list>) (modules: IRModule list) (builder: IRBuilder) : IRModule list =
     let modules = eliminateGenericAliases modules
     match modules with
     | [] -> []
-    | [ single ] -> [ monomorphizeHMFunctions single builder ]
+    | [ single ] -> [ monomorphizeHMFunctions derived single builder ]
     | _ ->
 
     let merged =
@@ -1797,7 +1836,7 @@ let monomorphizeHMFunctionsModules (modules: IRModule list) (builder: IRBuilder)
             DerivedFuncOrigins =
                 modules |> List.fold (fun acc m ->
                     m.DerivedFuncOrigins |> Map.fold (fun a k v -> Map.add k v a) acc) Map.empty }
-    let out = monomorphizeHMFunctions merged builder
+    let out = monomorphizeHMFunctions derived merged builder
 
     // Where each PRE-EXISTING function id came from.
     let homeOf =
@@ -5333,7 +5372,7 @@ let monomorphizeModule (modul: IRModule) (builder: IRBuilder) : IRModule =
                 |> List.sortBy (_.Params.Length)
                 |> List.map (fun s ->
                     let s = cm[s.Id]
-                    let b = learnFromInnerCalls s cm Map.empty
+                    let b = learnFromInnerCalls Map.empty s cm Map.empty
                     let s' = { s with Body = substTypeInIRExpr b s.Body; RetType = substTypeInIRType b s.RetType }
                     cm <- Map.add s.Id s' cm
                     (s.Id, s'))

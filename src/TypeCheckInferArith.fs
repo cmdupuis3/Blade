@@ -682,7 +682,17 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
                          | _ -> false)
                  | _ -> false)
             | _ -> false
-        if elemIsLetLambdaParam then env.Shared.PendingLetLambda.Value <- true
+        // So does a GENERIC element beside a numeric literal (`row * 0.5` over `row: T^1`): the literal takes the
+        // width of each instance's cells (formalism 2.4), as in `x * 0.5` over `x: T`. Typed at the literal's own
+        // default, a Float32 instance computed and returned Float64 cells.
+        let elemIsGenericBesideLiteral =
+            match op, (if arrayOnLeft then lRes, tR else rRes, tL) with
+            | (OpAdd | OpSub | OpMul | OpDiv | OpMod), (ArrayElem arr, scalar) when isNumericLiteralOperand scalar ->
+                (match env.Shared.Subst.Resolve arr.ElemType |> IR.stripUnits with
+                 | IRTInfer eid -> env.Shared.Subst.IsPolymorphicId eid
+                 | _ -> false)
+            | _ -> false
+        if elemIsLetLambdaParam || elemIsGenericBesideLiteral then env.Shared.PendingLetLambda.Value <- true
         let synthResult = inferExpr env synth
         env.Shared.PendingLetLambda.Value <- false
         synthResult |> Result.map (fun tSynth ->

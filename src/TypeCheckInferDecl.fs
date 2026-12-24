@@ -2018,19 +2018,28 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                 match IR.stripUnits t with
                 | ArrayElem a -> elemOf (env.Shared.Subst.Resolve a.ElemType)
                 | t -> t
-            let pairs = env.Shared.Subst.RealPartPairs sigVarLo
-            for (r, s) in pairs do
+            let pairs = env.Shared.Subst.DerivedPairs sigVarLo
+            // (an element, Subst.ElementVar: a call of a generic whose parameter is an array already, G454)
+            let opOf (kind: DerivedKind) =
+                match kind with
+                | RealCounterpart -> "abs()"
+                | ElementOf -> "an operator"
+            for (r, s, kind) in pairs do
                 match openPoly s with
                 | None -> ()
                 | Some sv ->
                     match elemOf (env.Shared.Subst.Resolve (IRTInfer r)) with
-                    | IRTScalar et -> genericObligations.Add(GOPromotion (sv, "abs()", et, false))
+                    | IRTScalar et ->
+                        genericObligations.Add(
+                            match kind with
+                            | RealCounterpart -> GOPromotion (sv, opOf kind, et, false)
+                            | ElementOf -> GOElemIs (sv, et))
                     | IRTInfer rv ->
-                        for (r2, s2) in pairs do
-                            if s2 <> s then
+                        for (r2, s2, kind2) in pairs do
+                            if s2 <> s && kind2 = kind then
                                 match elemOf (env.Shared.Subst.Resolve (IRTInfer r2)), openPoly s2 with
                                 | IRTInfer rv2, Some sv2 when rv2 = rv && sv2 <> sv && sv < sv2 ->
-                                    genericObligations.Add(GOElemAgree (sv, sv2, "abs()"))
+                                    genericObligations.Add(GOElemAgree (sv, sv2, opOf kind))
                                 | _ -> ()
                     | _ -> ()
         let retVars =
@@ -2046,6 +2055,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                 // T-typed local an integer instance would truncate. Kept
                 // while the variable is still open.
                 | GOPromotion (v, _, _, _)
+                | GOElemIs (v, _)
                 | GOLiteralFit (v, _, _)
                 | GOBroadcastElem (v, _, _, _)
                 | GONumericOperand (v, _, _)

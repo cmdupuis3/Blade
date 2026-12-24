@@ -2931,7 +2931,7 @@ let rec internal substInferVars (mapping: Map<int, IRType>) (ty: IRType) : IRTyp
 let internal instantiateOpenVarsWithMap (subst: Subst) (quantified: int -> bool) (tys: IRType list)
                                         : IRType list * Set<int> * Map<int, int> =
     let resolved = tys |> List.map subst.Resolve
-    // An element-cast (or real-counterpart) result's SOURCES are part of it (a chained result,
+    // An element-cast (or derived, Subst.GetDerived) result's SOURCES are part of it (a chained result,
     // `Float64(x) > 0.5`, is "(T with element Float64) with element Bool"):
     // a source no type mentions -- the inner cast's variable -- is copied too,
     // or the copy's relation pointed at the DECLARATION's variable and never
@@ -2939,7 +2939,7 @@ let internal instantiateOpenVarsWithMap (subst: Subst) (quantified: int -> bool)
     let rec withSources (fuel: int) (vs: Set<int>) =
         let more =
             vs |> Seq.collect (fun v ->
-                (subst.GetElemCastSources v @ subst.GetRealPartSources v)
+                (subst.GetElemCastSources v @ subst.GetDerivedSources v)
                 |> List.collect (fun s -> freeInferVars subst (subst.Resolve (IRTInfer s)) |> Set.toList))
             |> Set.ofSeq
         let next = Set.union vs more
@@ -2962,7 +2962,7 @@ let internal instantiateOpenVarsWithMap (subst: Subst) (quantified: int -> bool)
         let copyOf = Map.ofList pairs
         for (v, fid) in pairs do
             subst.CopyElemCast(v, fid, fun s -> Map.tryFind s copyOf |> Option.defaultValue s)
-            subst.CopyRealPart(v, fid, fun s -> Map.tryFind s copyOf |> Option.defaultValue s)
+            subst.CopyDerived(v, fid, fun s -> Map.tryFind s copyOf |> Option.defaultValue s)
         let mapping = pairs |> List.map (fun (v, fid) -> (v, IRTInfer fid)) |> Map.ofList
         (resolved |> List.map (substInferVars mapping), pairs |> List.map snd |> Set.ofList, Map.ofList pairs)
 
@@ -4457,7 +4457,7 @@ let internal textLabelCastRefusal (env: TypeEnv) (name: string) (t: IRType) : Ty
 /// first; its second is read by the judgment itself).
 let internal genericObligationVar (ob: GenericObligation) : int =
     match ob with
-    | GOCast (v, _, _, _) | GOFractionalMath (v, _) | GOPromotion (v, _, _, _) | GOElemAgree (v, _, _)
+    | GOCast (v, _, _, _) | GOFractionalMath (v, _) | GOPromotion (v, _, _, _) | GOElemAgree (v, _, _) | GOElemIs (v, _)
     | GOLiteralFit (v, _, _)
     | GOBroadcastElem (v, _, _, _) | GOPowExponent (v, _) | GOPowBase (v, _) -> v
     | GONumericOperand (v, _, _) -> v
@@ -4493,17 +4493,21 @@ let internal judgeGenericObligationsCore (env: TypeEnv) (fname: string) (obligat
         | IRTInfer r -> Some r
         | _ -> None
     let isInt = function ETInt32 | ETInt64 -> true | _ -> false
-    // A real-counterpart variable (Subst.RealPartVar: `abs(x)` over `x: T`) no signature names is judged at its
-    // source's instance, made real (D4).
-    let instanceVia (r: int) =
+    // A derived variable no signature names is judged at its source's instance: a real counterpart (`abs(x)` over
+    // `x: T`) made real (D4), an element (Subst.ElementVar) as it is, `instanceOf` answering an array's element.
+    let rec instanceVia (r: int) =
         match instanceOf r with
         | Some e -> Some e
         | None ->
-            match env.Shared.Subst.GetRealPartSources r with
-            | [ s ] ->
-                rootOf s |> Option.bind instanceOf
-                |> Option.map (function ETComplex64 -> ETFloat32 | ETComplex128 -> ETFloat64 | e -> e)
-            | _ -> None
+            match env.Shared.Subst.GetDerived r with
+            | Some (s, kind) ->
+                rootOf s |> Option.filter (fun s -> s <> r) |> Option.bind instanceVia
+                |> Option.map (fun e ->
+                    match kind, e with
+                    | RealCounterpart, ETComplex64 -> ETFloat32
+                    | RealCounterpart, ETComplex128 -> ETFloat64
+                    | _ -> e)
+            | None -> None
     obligations |> List.tryPick (fun ob ->
         let vid = genericObligationVar ob
         match rootOf vid |> Option.bind instanceVia with
@@ -4651,6 +4655,14 @@ let internal judgeGenericObligationsCore (env: TypeEnv) (fname: string) (obligat
                  | _ ->
                      let srcS = ppIRType (IRTScalar src)
                      Some (InvalidCast ($"'{fname}' converts a value to its type variable ({head}(x): the instance's element type), which is defined for floating-point instances only -- Float32, Float64, Complex64, Complex128 -- and this call makes {head}'s element {srcS}. Convert the argument at the call: {fname}(Float64(xs)) (Float64(x) for a scalar).")))
+            | GOElemIs (_, element) when src = element -> None
+            | GOElemIs (_, element) ->
+                let srcS = ppIRType (IRTScalar src)
+                let elemS = ppIRType (IRTScalar element)
+                Some (InvalidCast ($"'{fname}' passes a value of its generic parameter type to a generic function and fixes "
+                                   + $"the result as {elemS}, and this call makes that type {srcS}: the result would be "
+                                   + $"{srcS}, and Blade converts nothing implicitly. Convert the argument first -- "
+                                   + $"{elemS}(xs) -- or leave the type of that result to the call."))
             | GOElemAgree (_, other, opName) ->
                 match rootOf other |> Option.bind instanceOf with
                 | Some src2 when src2 <> src ->
@@ -4932,6 +4944,8 @@ let internal propagateGenericObligations (env: TypeEnv) (tFunc: TypedExpr)
                            | Some ((ETComplex64 | ETComplex128) as p) -> acc.Add(GOPromotion (c, "^", p, false))
                            | _ -> ())
                       | _ -> ())
+                 | GOElemIs (v, e) ->
+                     callerVar v |> Option.iter (fun c -> acc.Add(GOElemIs (c, e)))
                  | GOElemAgree (v, w, o) ->
                      match callerVar v, callerVar w with
                      | Some c, Some d when c <> d -> acc.Add(GOElemAgree (c, d, o))
@@ -6181,7 +6195,7 @@ let internal arrowObligationClash (env: TypeEnv) (tFunc: TypedExpr) (paramTys: I
             match c with
             | IRTInfer cid ->
                 subst.CopyElemCast(v, cid, remapVar)
-                subst.CopyRealPart(v, cid, remapVar)
+                subst.CopyDerived(v, cid, remapVar)
             | _ -> ()
         let inst (t: IRType) = substInferVars mapping (subst.Resolve t)
         // An instance argument still open as a declaration literal: read at its
@@ -7477,12 +7491,9 @@ let internal polyCallShape (env: TypeEnv) (tFunc: TypedExpr) (paramTys: IRType l
             | Some err -> Error err
             | None -> Ok paramTys
 
-/// A variadic call bypasses ordinary arrow instantiation, but its concrete
-/// pack elements still have to satisfy the body's numeric obligations. Read
-/// each element against the declared pack element without binding the generic
-/// declaration: arity and shape specialization remain monomorphization's job.
-let internal polyGenericObligationClash (env: TypeEnv) (tFunc: TypedExpr)
-                                       (argParamTys: IRType list) (tArgs: TypedExpr list) : (int * TypeError) option =
+/// Each value a variadic call passes, a pack's elements one by one, beside the declared type it meets:
+/// (argument position, declared type, value). `argParamTys` is polyCallShape's.
+let internal polyArgPairs (env: TypeEnv) (argParamTys: IRType list) (tArgs: TypedExpr list) : (int * IRType * TypedExpr) list =
     let slots =
         match argParamTys with
         | [p] when (env.Shared.Subst.Resolve p).IsIRTPoly -> List.replicate tArgs.Length p
@@ -7494,10 +7505,17 @@ let internal polyGenericObligationClash (env: TypeEnv) (tFunc: TypedExpr)
         | IRTPoly (inner, _), IRTPoly (at, _) -> [(inner, { a with Type = at })]
         | IRTPoly (inner, _), _ -> [(inner, a)]
         | _ -> [(p, a)]
-    let pairs =
-        List.zip (List.truncate tArgs.Length slots) (List.truncate slots.Length tArgs)
-        |> List.mapi (fun i (p, a) -> elements p a |> List.map (fun (pt, at) -> i, pt, at))
-        |> List.concat
+    List.zip (List.truncate tArgs.Length slots) (List.truncate slots.Length tArgs)
+    |> List.mapi (fun i (p, a) -> elements p a |> List.map (fun (pt, at) -> i, pt, at))
+    |> List.concat
+
+/// A variadic call bypasses ordinary arrow instantiation, but its concrete
+/// pack elements still have to satisfy the body's numeric obligations. Read
+/// each element against the declared pack element without binding the generic
+/// declaration: arity and shape specialization remain monomorphization's job.
+let internal polyGenericObligationClash (env: TypeEnv) (tFunc: TypedExpr)
+                                       (argParamTys: IRType list) (tArgs: TypedExpr list) : (int * TypeError) option =
+    let pairs = polyArgPairs env argParamTys tArgs
     // Forward each element's obligations too: an open Poly caller must not
     // lose them merely because its own concrete arguments arrive later.
     for (_, p, a) in pairs do propagateGenericObligations env tFunc [p] [a]
@@ -9560,6 +9578,52 @@ let private openSlotBindings (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr
             | _ -> [])
     (openSlotRefusal.Value, openSlotVars)
 
+/// The instantiated return of a call whose arguments share a type variable but not a length (instantiatedReturn): each
+/// axis on which they differ gets an extent read at run time, as the monomorph's binding has it (IRMono.settleVarying),
+/// and an index name they do not share is dropped. None (the declared return) when a copy is still open.
+let private runTimeSizedReturn (env: TypeEnv) (tArgs: TypedExpr list) (pCopies: IRType list) (retCopy: IRType)
+                               (copyIds: Set<int>) : IRType option =
+    let subst = env.Shared.Subst
+    let runTime (d: int) (ix: IRIndexType) =
+        { ix with Extent = IRParam ($"__hm{env.Shared.Builder.FreshId()}_extent{d}", 0, IRTNat None) }
+    let resolved (v: int) = subst.Resolve (IRTInfer v)
+    let argsOf =
+        appArgPairs pCopies (tArgs |> List.map (_.Type))
+        |> List.choose (fun (_, p, a) ->
+            match p with
+            | IRTInfer pid when copyIds.Contains pid -> Some (pid, subst.Resolve a)
+            | _ -> None)
+        |> List.groupBy fst
+        |> List.map (fun (pid, args) -> (pid, List.map snd args))
+        |> Map.ofList
+    // The variable's type with the lengths all of its arguments have, or None when they agree on every one.
+    let shared (v: int) =
+        match Map.tryFind v argsOf, resolved v with
+        | Some args, ArrayElem arr ->
+            let axes =
+                args |> List.choose (fun a -> match a with ArrayElem aa -> Some aa.IndexTypes | _ -> None)
+                |> List.filter (fun ixs -> ixs.Length = arr.IndexTypes.Length)
+            let ixs =
+                arr.IndexTypes |> List.mapi (fun d ix ->
+                    let others = axes |> List.map (List.item d)
+                    let ix = if others |> List.forall (fun o -> o.Tag = ix.Tag) then ix else { ix with Tag = None; IxKind = IxKPlain }
+                    if others |> List.forall (fun o -> extentsAgree o.Extent ix.Extent) then ix else runTime d ix)
+            if ixs = arr.IndexTypes then None else Some (mkArrayLike { arr with IndexTypes = ixs })
+        | _ -> None
+    // A type computed from such a variable (`b > 2.0`, `abs(b)`) has its shape, so none of its lengths is known.
+    let rec computedFromOne (fuel: int) (v: int) =
+        fuel > 0
+        && (subst.GetElemCastSources v @ subst.GetDerivedSources v
+            |> List.exists (fun s -> (shared s).IsSome || computedFromOne (fuel - 1) s))
+    let instance (v: int) =
+        match shared v, resolved v with
+        | Some t, _ -> t
+        | None, ArrayElem arr when computedFromOne 16 v ->
+            mkArrayLike { arr with IndexTypes = arr.IndexTypes |> List.mapi runTime }
+        | None, t -> t
+    let r = substInferVars (copyIds |> Seq.map (fun v -> (v, instance v)) |> Map.ofSeq) retCopy |> subst.Resolve
+    if Set.isEmpty (Set.intersect (freeInferVars subst r) copyIds) then Some r else None
+
 /// The call's RESULT as the judgment instantiated it (judgeCallInstance), or None for the declared
 /// return.
 let private instantiatedReturn (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list) (pCopies: IRType list)
@@ -9627,10 +9691,10 @@ let private instantiatedReturn (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedEx
     | Some _ -> None
     | None when closedDecl && arrowOpen -> Some (env.Shared.Subst.Resolve retCopy)
     | None when not closedDecl && not (Set.isEmpty copyIds) -> None
-    // ...so the result keeps the declared (symbolic)
-    // return rather than claim the first argument's
-    // length over a value that may have another's.
-    | None when extentsDisagree -> None
+    // ...so the result is the instance's with each such length read at run time, never the first argument's over a
+    // value that may have another's. (The declared return would hand this caller the callee's own variable, which its
+    // next use then binds for every other call, G454.)
+    | None when extentsDisagree -> runTimeSizedReturn env tArgs pCopies retCopy copyIds
     | None ->
         // AN OPEN ARGUMENT MEETS ITS PARAMETER'S COPY -- the
         // HM application rule, for the one kind of open
@@ -9681,14 +9745,34 @@ let private instantiatedReturn (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedEx
             env.Shared.Subst.IsPolymorphicId aid
             && (env.CurrentSignature
                 |> List.exists (fun t -> (freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve t)).Contains aid))
+        // ...or a variable computed from one: a real counterpart, an element, an element cast.
+        let rec isOwnOrDerived (fuel: int) (aid: int) =
+            isOwn aid
+            || (fuel > 0 && env.Shared.Subst.IsPolymorphicId aid
+                && (let srcs = env.Shared.Subst.GetElemCastSources aid @ env.Shared.Subst.GetDerivedSources aid
+                    not srcs.IsEmpty
+                    && srcs |> List.forall (fun s ->
+                        match env.Shared.Subst.Resolve (IRTInfer s) |> IR.stripUnits with
+                        | IRTInfer leaf -> isOwnOrDerived (fuel - 1) leaf
+                        | _ -> false)))
         let rec linkOwn (p: IRType) (a: IRType) : bool =
             let p = stripUnitsDeep env.Shared.Subst (env.Shared.Subst.Resolve p)
             let a = stripUnitsDeep env.Shared.Subst (env.Shared.Subst.Resolve a)
             match p, a with
-            | IRTInfer pid, IRTInfer aid when copyIds.Contains pid && isOwn aid ->
+            | IRTInfer pid, IRTInfer aid when copyIds.Contains pid && isOwnOrDerived 16 aid ->
                 (match unify env.Shared.Subst (IRTInfer pid) (IRTInfer aid) with
                  | Ok () -> true
                  | Error _ -> false)
+            // The callee's parameter is an array already and the caller's `T^k` has no shape yet (`sd(row: T^1) =
+            // sqrt(ve(row))`): the callee's element, at this call, is the ELEMENT OF the caller's variable, known
+            // when a call gives that one its array (Subst.ElementVar, G454). The caller's parameter is not shaped.
+            | ArrayElem pa, IRTInfer aid when isOwnOrDerived 16 aid ->
+                (match stripUnitsDeep env.Shared.Subst pa.ElemType with
+                 | IRTInfer pid when copyIds.Contains pid ->
+                     (match unify env.Shared.Subst (IRTInfer pid) (env.Shared.Subst.ElementVar aid) with
+                      | Ok () -> true
+                      | Error _ -> false)
+                 | _ -> false)
             | ArrayElem pa, ArrayElem aa when pa.IndexTypes.Length = aa.IndexTypes.Length ->
                 linkOwn pa.ElemType aa.ElemType
             | IRTTuple ps, IRTTuple xs when ps.Length = xs.Length ->
@@ -9798,13 +9882,37 @@ let private instantiatedReturn (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedEx
             // Transitively: a chained result (`Float64(x) > 0.5`)
             // has an elem-cast copy as its source.
             let rec reachedViaSources (fuel: int) (v: int) =
-                let srcs = env.Shared.Subst.GetElemCastSources v @ env.Shared.Subst.GetRealPartSources v
+                let srcs = env.Shared.Subst.GetElemCastSources v @ env.Shared.Subst.GetDerivedSources v
                 fuel > 0 && not srcs.IsEmpty
                 && srcs |> List.forall (fun s ->
                     freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve (IRTInfer s))
                     |> Set.forall (fun f -> paramFree.Contains f || reachedViaSources (fuel - 1) f))
             let openCopies = openCopies |> Set.filter (fun v -> not (reachedViaSources 16 v))
             if linked && Set.isSubset openCopies paramFree then Some r else None
+
+/// The same for a VARIADIC call: each element of a pack meets its own argument, so `first(xs, ys)` over `args: Poly<T^1>`
+/// is typed at this call's width (G454). None, the declared return, where the arguments do not decide it: a result whose
+/// rank the arity decides, an element that adapts or clashes (monomorphization judges it).
+let private polyInstantiatedReturn (env: TypeEnv) (tFunc: TypedExpr) (argParamTys: IRType list) (tArgs: TypedExpr list)
+                                   (retTy: IRType) : IRType option =
+    match calleeQuantifier env tFunc with
+    | _, false -> None
+    | quantified, closedDecl ->
+        // (A lone pack takes every argument as one element, a tuple too: formalism 4.3.)
+        let pairs =
+            match argParamTys |> List.map env.Shared.Subst.Resolve with
+            | [ IRTPoly (inner, _) ] -> tArgs |> List.mapi (fun i a -> (i, inner, a))
+            | _ -> polyArgPairs env argParamTys tArgs
+        let copied, copyIds, copyMap =
+            instantiateOpenVarsWithMap env.Shared.Subst quantified ((pairs |> List.map (fun (_, p, _) -> p)) @ [retTy])
+        if copyIds.IsEmpty then None
+        else
+            let pCopies = List.truncate pairs.Length copied
+            let args = pairs |> List.map (fun (_, _, a) -> a)
+            let clash =
+                List.zip pCopies args |> List.indexed |> List.tryPick (fun (i, (p, a)) ->
+                    argPairClash env.Shared.Subst copyIds true ALNone p a.Type |> Option.map (fun e -> (i, e)))
+            instantiatedReturn env tFunc args pCopies (List.last copied) copyIds copyMap closedDecl clash
 
 let rec internal dispatchAppOrIndex (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list) : TypeResult<TypedExpr> =
     // MATCH ON THE RESOLVED HEAD, when the head is a bare inference var.
@@ -10374,6 +10482,14 @@ and private completeCall (env: TypeEnv) (tFunc: TypedExpr) (paramTys: IRType lis
              match env.Shared.Subst.Resolve arg.Type with
              | IRTInfer aid -> env.Shared.Subst.AddRankLowerBound(aid, calleeRank)
              | _ -> ()))
+    // A `Poly` pack's call shape (IRMono.computePolyArity reads it):
+    // refused here, at the call, when monomorphization cannot read it,
+    // and otherwise the parameter each argument meets.
+    let callShape = if isVariadic then polyCallShape env tFunc paramTys tArgs else Ok paramTys
+    let judgedRet =
+        match callShape with
+        | Ok argParamTys when isVariadic -> polyInstantiatedReturn env tFunc argParamTys tArgs retTy
+        | _ -> judgedRet
     // The DEDUCED return's unit, built from the arguments'. See
     // `unitStampedReturn`: the judgment unifies with units STRIPPED
     // (they are `unitClash`'s), so the unit a generic body derives is
@@ -10383,10 +10499,7 @@ and private completeCall (env: TypeEnv) (tFunc: TypedExpr) (paramTys: IRType lis
         unitStampedReturnOnto env
             (calleeDeclId env tFunc)
             tArgs retTy (judgedRet |> Option.defaultValue retTy)
-    // A `Poly` pack's call shape (IRMono.computePolyArity reads it):
-    // refused here, at the call, when monomorphization cannot read it,
-    // and otherwise the parameter each argument meets.
-    match (if isVariadic then polyCallShape env tFunc paramTys tArgs else Ok paramTys) with
+    match callShape with
     | Error (i, e) ->
         if i >= 0 && i < tArgs.Length && (List.item i tArgs).Span.StartLine > 0 then
             setCurrentExprSpan (List.item i tArgs).Span

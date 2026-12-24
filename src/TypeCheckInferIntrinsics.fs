@@ -242,6 +242,20 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
                             && env.CurrentGenericObligations.IsSome ->
             env.CurrentGenericObligations.Value.Add(GOFractionalMath (vid, name))
             Ok (mkTyped (TExprUnaryOp (OpMath name, tArg)) tArg.Type)
+        // ...and the same generic operand with a unit on it (`sqrt(row(1) / row(0))`: the quotient is dimensionless, its
+        // element is still the caller's): the unit rule judges the unit, each call the element.
+        | IRTUnitAnnotated _ as t when not env.InLambdaBody && env.CurrentGenericObligations.IsSome
+                                       && (match IR.stripUnits t with
+                                           | IRTInfer vid -> env.Shared.Subst.IsPolymorphicId vid
+                                           | _ -> false) ->
+            unitRulesForUnaryOp (OpMath name) (IR.getUnits t)
+            |> Result.map (fun resUnits ->
+                let elem = IR.stripUnits t
+                (match elem with
+                 | IRTInfer vid -> env.CurrentGenericObligations.Value.Add(GOFractionalMath (vid, name))
+                 | _ -> ())
+                let resTy = match resUnits with Some u -> IRTUnitAnnotated (elem, u) | None -> elem
+                mkTyped (TExprUnaryOp (OpMath name, tArg)) resTy)
         | IRTInfer _ when not env.InLambdaBody ->
             // floor/ceil/log10 have no complex overload -- the operand
             // really is real; pin it to Float64, the intrinsic's natural
@@ -355,6 +369,10 @@ and inferAbsCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: E
             | _ ->
             let resTy = if env.Shared.Subst.IsPolymorphicId vid then env.Shared.Subst.RealPartVar vid else tArg.Type
             Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) resTy)
+        // The same operand with a unit on it (a quotient of two generic values): the unit stays, as below.
+        | IRTUnitAnnotated (IRTInfer vid, u) when env.Shared.Subst.IsPolymorphicId vid ->
+            env.CurrentGenericObligations |> Option.iter (fun acc -> acc.Add(GONumericOperand (vid, "abs()", false)))
+            Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) (IRTUnitAnnotated (env.Shared.Subst.RealPartVar vid, u)))
         | IRTUnitAnnotated (IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64), _) as t ->
             // abs preserves the operand's unit annotation -- a unitful
             // scalar is a perfectly good abs operand.

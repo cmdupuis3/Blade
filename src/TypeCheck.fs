@@ -2499,7 +2499,7 @@ let checkProgram (written: System.Collections.Generic.HashSet<string>) (program:
     // G190 (c): the declared `mut` positions, for lowering's storage check
     Blade.Types.MutParamTable.publish env.Shared.MutParamPositions
     Blade.Types.DeclaredLengthTable.publish env.Shared.DeclaredLengths
-    ({ Modules = List.map fst finished }, env.Shared.Builder, allErrors, warnings)
+    ({ Modules = List.map fst finished; DerivedTypeVars = env.Shared.Subst.OpenDerivedVars }, env.Shared.Builder, allErrors, warnings)
 
 // 13. Public Entry Point
 

@@ -49,12 +49,20 @@ let closeDeducedRanks (subst: Subst) (builder: IRBuilder) (label: string) (param
         | IRTInfer id when (subst.GetArityConstraint id).IsNone ->
             (match subst.GetRankLowerBound(id) with
              | Some k when k > 0 ->
+                 // The parameter is generic (formalism 4.3), so its element is too, as the
+                 // shape synthesis of an intrinsic makes it (requireArrayArgMinRank): a plain
+                 // variable took zonk's Float64, and `un(row) = ve(row)` existed at that
+                 // one type.
+                 let elem =
+                     if subst.IsPolymorphicId id then
+                         let e = subst.Fresh()
+                         (match e with IRTInfer eid -> subst.MarkPolymorphic eid | _ -> ())
+                         e
+                     else builder.FreshInferType()
                  // Cannot fail: the var is bound-satisfying by construction
                  // (fresh rank-k array, no arity pin, no occurs possibility,
                  // not a literal var).
-                 unify subst pt
-                       (mkDeducedRankArray (fun () -> builder.FreshId())
-                                           (builder.FreshInferType()) label k)
+                 unify subst pt (mkDeducedRankArray (fun () -> builder.FreshId()) elem label k)
                  |> ignore
              | _ -> ())
         | _ -> ())

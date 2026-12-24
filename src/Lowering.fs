@@ -10821,7 +10821,7 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
     // motivating case. See IRMono.monomorphizeHMFunctionsModules for why merging is
     // sound and how the result is split back; a single-module program is
     // unaffected, down to the ids the builder mints.
-    let irModules = IRMono.monomorphizeHMFunctionsModules irModules env.Builder
+    let irModules = IRMono.monomorphizeHMFunctionsModules program.DerivedTypeVars irModules env.Builder
     // Each type-variable cast (`T(n)`) is now an ordinary cast to its instance's element.
     let irModules = irModules |> List.map (IRMono.resolveTypeVarCastsModule >> IRMono.elideRealConjugatesModule)
 

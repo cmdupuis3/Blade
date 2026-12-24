@@ -273,6 +273,10 @@ type GenericObligation =
     /// Float64 array would type the Float64 sum Int64 (g++ refused the
     /// narrowing, BL9002; an Int32/Int64 mix wrapped silently).
     | GOElemAgree of var: int * other: int * op: string
+    /// The result of a generic call over the variable, which the body itself fixes to one element (`function rms(row:
+    /// T^1) -> Float64 = sqrt(total(row))`, G454): the callee computes in the instance's element, so the instance's
+    /// element must be that one.
+    | GOElemIs of var: int * element: ElemType
     /// `x ^ n` between values of two generic parameter variables -- the BASE
     /// `var` and the EXPONENT `exponent` -- which are NOT one variable: the
     /// exponent of `^` is polymorphic (formalism 2.4), and the power is typed

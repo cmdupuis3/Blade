@@ -144,7 +144,7 @@ Read from the source by Codex, not run.
 - An alias of a declaration keeps generic dispatch; an alias of a lambda does not get the direct-call
   decision (`TypeCheckSupport.instantiateGenericValueUse`, `judgeOpenParams`), which is the first witness.
 - G454 is a separate leak: `instantiatedReturn` lets a declaration's own variables into a call's
-  instance.
+  instance. (Fixed 2026-12-24; its row in `bench/notes/gap-register.md` says how.)
 
 ## Options
 

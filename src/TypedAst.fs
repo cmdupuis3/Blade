@@ -557,6 +557,9 @@ type TypedModule = {
 
 type TypedProgram = {
     Modules: TypedModule list
+    /// What the checker recorded of the generic declarations' variables (Subst.DerivedVar): open source variable ->
+    /// the open variables that are its real counterpart or its element. Monomorphization binds them with the source.
+    DerivedTypeVars: Map<int, (int * DerivedKind) list>
 }
 
 /// An ARRAY INSTANCE of an arrow-parameter declaration (TypeEnv.ArrowVariant,

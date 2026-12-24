@@ -2002,6 +2002,13 @@ type RandomFillSpec =
     // binding, emitted right after the key.
     | RandGen of kind: string * key: IRExpr * pars: IRExpr list * weights: (IRExpr * int) option * address: (IRExpr * IRExpr) option
 
+/// What a derived variable is of its source (Subst.DerivedVar).
+type DerivedKind =
+    /// the source's type with its element made real
+    | RealCounterpart
+    /// the element of the array the source is
+    | ElementOf
+
 type IRModule = {
     Name: string
     Types: IRTypeDef list
