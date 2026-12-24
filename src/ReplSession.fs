@@ -614,7 +614,13 @@ type CandidateRun =
       /// g++ lane the compile driver re-runs the front end and prints them
       /// itself, exactly as it always has, so surfacing them here too would
       /// double them.
-      Warnings: Blade.Diagnostics.Diagnostic list }
+      Warnings: Blade.Diagnostics.Diagnostic list
+      /// For each display frame line in `Lines`, in order, the top-level
+      /// binding that emitted it -- INTERP lane only, where the run brackets
+      /// every binding (Blade.Display.Frame.bufferedOwners). None on the g++
+      /// lane: a compiled program's frames reach stdout with nothing to say
+      /// which statement wrote them.
+      FrameOwners: string list option }
 
 /// The verdict on one candidate. `CandidateRan` covers a NON-ZERO exit too: a
 /// runtime panic is a real answer, and whether such a candidate is kept is the
@@ -724,7 +730,19 @@ type EvalResult =
       /// contract in the spec's section 10: their generated `meta.id`s are stable
       /// across re-runs, so the panel merges equal ids into the plot it already
       /// has, and the notebook lane skips an already-seen id for cell outputs.
-      Display: string list }
+      Display: string list
+      /// For each entry of `Display`, whether THIS submission's own statements
+      /// emitted it (true) or an earlier cell's, run again as part of the
+      /// session (false). It is what tells a client which plots belong under
+      /// the cell it just ran without comparing ids or payloads: an id says
+      /// which plot a frame is, not who drew it this time, and a generated id
+      /// is an ordinal that two cells can share (a bare `plot.line(..)` cell
+      /// never joins the session, so the next one takes the same number).
+      ///
+      /// None when the evaluator cannot attribute frames: the g++ lane, and
+      /// any result with no frames. A client then falls back to what it did
+      /// before this field existed.
+      DisplayOwn: bool list option }
 
 /// The compiled fallback lane: session source path -> working directory ->
 /// (exit code, stdout, stderr), or an already-composed failure message.
@@ -1206,6 +1224,15 @@ type ReplSession(runCwd: string) =
     /// memo and recomputed (measured: a 25 s training cell re-ran under the
     /// plot cell after it).
     let mutable memoTransients : Set<int> = Set.empty
+    /// The committed snippets of a session the interpreter did not finish
+    /// within its step budget, and that the compiled lane then ran: while a
+    /// candidate still opens with exactly these, it goes straight to the
+    /// compiled lane. The interpreter would have to redo the same work from a
+    /// cold start (a compiled run leaves no memo), spend the whole budget
+    /// again and then be abandoned again, on every cell after the heavy one.
+    /// Empty when no committed cell has been found heavy; dropped as soon as
+    /// one of them is redefined, which is how a session comes back.
+    let mutable heavySnippets : string[] = [||]
     /// Where each COMMITTED snippet came from (keyed by its text, which is
     /// unique within a session: declarations by name, wrappers by their fresh
     /// hidden names), the number of submissions since the last reset, the
@@ -1260,6 +1287,7 @@ type ReplSession(runCwd: string) =
         memoSnippets <- [||]
         memoTransients <- Set.empty
         memo <- Blade.Interp.Run.emptyMemo
+        heavySnippets <- [||]
         origins.Clear()
         submissions <- 0
         currentCell <- None
@@ -1536,9 +1564,32 @@ type ReplSession(runCwd: string) =
                     { ExitCode = code; Lane = lane; ElapsedMs = int watch.ElapsedMilliseconds
                       Stdout = stdout; Stderr = stderr; Lines = lines; Echo = echo
                       Info = info
-                      Warnings = (if lane = LaneInterp then warnings else []) }
-            match Blade.Interp.Repl.evalSessionMemo lowered "session" memoIn printOnly with
-            | (Blade.Interp.Repl.InterpDone r, memoOut) ->
+                      Warnings = (if lane = LaneInterp then warnings else [])
+                      // Read here, straight after the run that filled it: the
+                      // next run of anything clears it.
+                      FrameOwners =
+                        (if lane = LaneInterp then Some (Blade.Display.Frame.bufferedOwners ()) else None) }
+            let dropMemo () =
+                memoSnippets <- [||]
+                memoTransients <- Set.empty
+                memo <- Blade.Interp.Run.emptyMemo
+            /// The candidate's snippets that a clean run commits: all but the
+            /// transient wrappers.
+            let committedOf () =
+                [| for i in 0 .. candidate.Count - 1 do
+                     if not (Set.contains i transientsNow) then candidate[i] |]
+            /// The compiled lane, or why it produced nothing.
+            let runCompiled () : Result<int * string * string, string> =
+                match compiledLane with
+                | None -> Error "compiled evaluation is unavailable in this process"
+                | Some run ->
+                    // the compiled lane lowers and emits again: under the same
+                    // suppression, so the ambient selection neither licenses a
+                    // plan nor filters the print the echo is read from (G200)
+                    let runIt () = run srcPath this.RunCwd
+                    if printOnly.IsSome then Blade.PrintSelection.withoutSelection runIt else runIt ()
+            /// An interpreter run that came back with an answer.
+            let interpDone (r: Blade.Interp.Run.InterpResult) (memoOut: Blade.Interp.Run.SessionMemo) =
                 // Interpreter is authoritative (exit 0 or guard panic 1).
                 // Publish the memo only for a CLEAN run: a guard panic (exit 1)
                 // stopped partway, so the bindings after it never ran and the
@@ -1547,33 +1598,92 @@ type ReplSession(runCwd: string) =
                     memoSnippets <- candidate.ToArray()
                     memoTransients <- transientsNow
                     memo <- { memoOut with MutationFree = mutationFreeSession lowered.Prog }
-                else
-                    memoSnippets <- [||]
-                    memoTransients <- Set.empty
-                    memo <- Blade.Interp.Run.emptyMemo
+                else dropMemo ()
                 finish LaneInterp r.ExitCode r.Stdout r.Stderr
-            | (Blade.Interp.Repl.InterpFellShort _, _) ->
+            /// The interpreter cannot evaluate this input at all: the compiled
+            /// lane is the only one left.
+            let fellShort () =
                 // The g++ lane runs its own process; nothing it computes is
                 // visible here, so the cache cannot describe the session state
                 // after it and must be dropped.
-                memoSnippets <- [||]
-                memoTransients <- Set.empty
-                memo <- Blade.Interp.Run.emptyMemo
+                dropMemo ()
                 notice "-- falling back to compiled evaluation for this input --"
-                match compiledLane with
-                | None ->
+                match runCompiled () with
+                | Error msg ->
                     watch.Stop()
-                    CandidateFailed "compiled evaluation is unavailable in this process"
-                | Some run ->
-                    // the compiled lane lowers and emits again: under the same
-                    // suppression, so the ambient selection neither licenses a
-                    // plan nor filters the print the echo is read from (G200)
-                    let runIt () = run srcPath this.RunCwd
-                    match (if printOnly.IsSome then Blade.PrintSelection.withoutSelection runIt else runIt ()) with
-                    | Error msg ->
-                        watch.Stop()
-                        CandidateFailed msg
-                    | Ok (code, stdout, stderr) -> finish LaneGpp code stdout stderr
+                    CandidateFailed msg
+                | Ok (code, stdout, stderr) -> finish LaneGpp code stdout stderr
+            /// The interpreter to its own ceiling, from a cold start: what is
+            /// left when an input ran out of budget and the compiled lane could
+            /// not take it (no g++ on this machine, a build that failed). Cold
+            /// because the abandoned run adopted the memo's arrays and may have
+            /// written to them before it stopped.
+            let interpToCeiling () =
+                dropMemo ()
+                match Blade.Interp.Repl.evalSessionMemoWithin Blade.Interp.Value.defaultLimits lowered "session"
+                                                              Blade.Interp.Run.emptyMemo printOnly with
+                | (Blade.Interp.Repl.InterpDone r, memoOut) -> interpDone r memoOut
+                | (Blade.Interp.Repl.InterpFellShort _, _) -> fellShort ()
+            // THE STEP BUDGET. The interpreter answers a typical input in
+            // milliseconds and keeps its values for the next one, which is why
+            // it goes first; but it walks a tree, and a cell that iterates a
+            // few hundred million times is minutes there and a fraction of a
+            // second compiled. So an input gets a budget of steps
+            // (BLADE_SESSION_INTERP_STEPS; unset, the interpreter's own
+            // ceiling), and one that uses it up is compiled instead. Before
+            // this, the ceiling was a dead end: the cell stopped with BL8005
+            // "interpreter step budget exceeded", a fault the program does not
+            // have.
+            let ceiling = Blade.Interp.Value.defaultLimits
+            let limits =
+                match Blade.Knobs.sessionInterpStepsValue () with
+                | Some n when n < ceiling.MaxSteps -> { ceiling with MaxSteps = n }
+                | _ -> ceiling
+            let opensWithHeavy =
+                heavySnippets.Length > 0
+                && heavySnippets.Length <= candidate.Count
+                && (heavySnippets |> Array.mapi (fun i h -> candidate[i] = h) |> Array.forall id)
+            if heavySnippets.Length > 0 && not opensWithHeavy then heavySnippets <- [||]
+            /// Compile an input the interpreter gave up on. `stopped` is the run
+            /// that gave up, when this call follows one, with the top-level
+            /// binding it was evaluating when the budget ran out.
+            let compileHeavy (stopped: (Blade.Interp.Run.InterpResult * string) option) =
+                dropMemo ()
+                match runCompiled () with
+                | Ok (code, stdout, stderr) ->
+                    // Remember the session as heavy only when the work is in a
+                    // cell that STAYS: the binding the interpreter stopped in is
+                    // one this run commits, and the run was clean. A heavy bare
+                    // expression is gone after this input, and the cells after it
+                    // are the interpreter's again.
+                    (match stopped with
+                     | Some (_, name) when code = 0 ->
+                         let transientNames =
+                             [ for i in Set.toList transientsNow do
+                                 if i < candidate.Count then yield! topLevelBindingNames candidate[i] ]
+                         if not (List.contains name transientNames) then heavySnippets <- committedOf ()
+                     | _ -> ())
+                    finish LaneGpp code stdout stderr
+                | Error _ ->
+                    heavySnippets <- [||]
+                    match stopped with
+                    // The budget WAS the ceiling: the interpreter has nothing
+                    // more to give, and the run already in hand is the answer
+                    // it always was (the BL8005 panic).
+                    | Some (r, _) when limits.MaxSteps >= ceiling.MaxSteps ->
+                        finish LaneInterp r.ExitCode r.Stdout r.Stderr
+                    | _ -> interpToCeiling ()
+            if opensWithHeavy then compileHeavy None
+            else
+            match Blade.Interp.Repl.evalSessionMemoWithin limits lowered "session" memoIn printOnly with
+            | (Blade.Interp.Repl.InterpDone r, _) when r.StepBudgetExceeded ->
+                // The same opening words as the other fallback's notice: a
+                // front end that hides that line (protocol/replProto.js) hides
+                // this one too.
+                notice "-- falling back to compiled evaluation for this input: the interpreter ran out of steps --"
+                compileHeavy (Some (r, Blade.Display.Frame.currentOwner ()))
+            | (Blade.Interp.Repl.InterpDone r, memoOut) -> interpDone r memoOut
+            | (Blade.Interp.Repl.InterpFellShort _, _) -> fellShort ()
 
     /// Evaluate one submission with full REPL semantics and hand back
     /// structured data -- the notebook's entry point. Classification,
@@ -1588,7 +1698,7 @@ type ReplSession(runCwd: string) =
         let trimmed = source.Trim()
         let blank =
             { Kept = true; ExitCode = 0; Lane = LaneInterp; ElapsedMs = 0
-              Stdout = ""; Stderr = ""; Bindings = []; Diagnostics = []; Display = [] }
+              Stdout = ""; Stderr = ""; Bindings = []; Diagnostics = []; Display = []; DisplayOwn = None }
         if trimmed = "" then blank else
         // `Trim()` may have eaten leading blank lines; the client's cell
         // coordinates still count them.
@@ -1627,10 +1737,10 @@ type ReplSession(runCwd: string) =
                 { Kept = false; ExitCode = 1; Lane = LaneInterp; ElapsedMs = 0
                   Stdout = ""; Stderr = ""; Bindings = []
                   Diagnostics = ds |> List.map remap
-                  Display = [] }
+                  Display = []; DisplayOwn = None }
             | CandidateFailed msg ->
                 { Kept = false; ExitCode = 1; Lane = LaneGpp; ElapsedMs = 0
-                  Stdout = ""; Stderr = msg; Bindings = []; Diagnostics = []; Display = [] }
+                  Stdout = ""; Stderr = msg; Bindings = []; Diagnostics = []; Display = []; DisplayOwn = None }
             | CandidateRan r ->
                 let valueOf (name: string) =
                     r.Lines
@@ -1658,8 +1768,23 @@ type ReplSession(runCwd: string) =
                     if l.StartsWith Blade.Display.Frame.Sentinel
                     then Some (l.Substring Blade.Display.Frame.Sentinel.Length)
                     else None)
+                // Which of those frames THIS submission's statements emitted.
+                // The run says which top-level binding wrote each one; the
+                // placements say which snippets are this submission's.
+                let own =
+                    match r.FrameOwners with
+                    | Some owners when frames.Length > 0 && owners.Length = frames.Length ->
+                        let mine =
+                            placements
+                            |> List.collect (fun p ->
+                                if p.Index >= 0 && p.Index < candidate.Count
+                                then topLevelBindingNames candidate[p.Index] else [])
+                            |> Set.ofList
+                        Some (owners |> List.map (fun o -> Set.contains o mine))
+                    | _ -> None
                 { Kept = kept
                   Display = List.ofArray frames
+                  DisplayOwn = own
                   ExitCode = r.ExitCode
                   Lane = r.Lane
                   ElapsedMs = r.ElapsedMs

@@ -690,7 +690,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     if not (Blade.StackGuard.sufficient ()) then raise (InterpPanic ("BL8017", Blade.StackGuard.programOverflowMessage, None, 0))
     st.Steps <- st.Steps + 1L
     if st.Steps > st.Limits.MaxSteps then
-        raise (InterpPanic ("BL8005", "interpreter step budget exceeded", None, 0))
+        raise (InterpPanic ("BL8005", StepBudgetMessage, None, 0))
     match expr with
     | IRLit lit ->
         match lit with

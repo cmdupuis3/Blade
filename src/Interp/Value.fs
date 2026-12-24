@@ -351,6 +351,13 @@ type InterpLimits = {
     MaxCells: int64
 }
 
+/// The message of the panic a run stops with when it exceeds `MaxSteps`
+/// (BL8005). One spelling, named: `Run.InterpResult.StepBudgetExceeded` is
+/// decided by it, and a session reads that to move the input to the compiled
+/// lane instead of reporting a fault the program does not have.
+[<Literal>]
+let StepBudgetMessage = "interpreter step budget exceeded"
+
 /// Default ceilings (billion steps / cells, 100k deep) -- high enough that no
 /// legitimate corpus program trips them, low enough to catch runaways.
 let defaultLimits : InterpLimits =

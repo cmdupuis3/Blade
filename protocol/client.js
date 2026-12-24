@@ -15,12 +15,28 @@
 //   - Explicit restart-with-backoff. A REPL session dying mid-edit is
 //     unrecoverable anyway (the accumulated bindings are gone). A `serve`
 //     process dying is just a hiccup — it carries no state across requests
-//     (Ide.fs resets its IDE side-channels per request) — so a request
-//     timeout kills the process and the NEXT check() call respawns it,
-//     subject to a backoff floor (500ms / 2s / 8s) so a wedged compiler
-//     can't be respawned on every 300ms keystroke. After
-//     MAX_ESTABLISHED_FAILURES consecutive failures once serve has proven
-//     itself, we give up for the session exactly like the initial probe.
+//     (Ide.fs resets its IDE side-channels per request) — so a process that
+//     dies is respawned by the NEXT request, subject to a backoff floor
+//     (500ms / 2s / 8s) so a crashing compiler can't be respawned on every
+//     300ms keystroke. After MAX_ESTABLISHED_FAILURES consecutive failures
+//     once serve has proven itself, we give up for the session exactly like
+//     the initial probe. "Consecutive" means with no ANSWERED REQUEST in
+//     between: a ping that succeeds on the respawned process does not clear
+//     the count, or a compiler that starts fine and dies on every real
+//     request would be retried for ever at the shortest backoff.
+//
+// ONE REQUEST AT A TIME. The compiler answers requests strictly in order, so
+// this client sends the next one only when the previous one has settled, and
+// keeps the rest in a queue. That is what makes a timeout mean something:
+//
+//   - A request's timeout starts when the request is WRITTEN to the process,
+//     not when the caller made it. A 10s check queued behind a 25s eval is not
+//     late, it has not started.
+//   - A request that outlives its own timeout is the only one that fails. The
+//     process is killed, because nothing else stops a computation in a
+//     single-threaded loop, and the requests waiting behind it are sent to the
+//     next process. The kill is the cancellation, not a fault: it does not
+//     count towards giving up and it sets no backoff.
 //
 // Per-request timeouts are deliberately generous tier-dependent defaults
 // (fast/full) since "full" runs monomorphization; callers may override per
@@ -101,8 +117,21 @@ function createClient(dependencies, label) {
   /** @type {import("child_process").ChildProcess | undefined} */
   let proc;
   let nextId = 1;
-  /** @type {Map<number, { resolve: (msg: object) => void, reject: (err: Error) => void }>} */
+  /** The request written to the process and not yet settled, by id. Holds at
+   *  most one entry of the queue below plus, during a handshake, the ping.
+   *  @type {Map<number, { resolve: (msg: object) => void, reject: (err: Error) => void, isPing: boolean }>} */
   let pending = new Map();
+  /** Requests accepted and not yet written, oldest first.
+   *  @type {Array<{ encode: (id: number) => string, timeoutMs: number, resolve: (msg: object) => void, reject: (err: Error) => void }>} */
+  let queue = [];
+  /** A queued request has been written and has not settled. */
+  let inFlight = false;
+  /** pump() is waiting for the process to be ready. */
+  let starting = false;
+  /** Bumped by dispose(). Work begun before a dispose() (a handshake, a
+   *  written request) must not touch the state of the client that follows it:
+   *  its callbacks compare the value they started under and stand down. */
+  let epoch = 0;
 
   // "unknown" until the first ping resolves or fails; then "yes" or "no".
   let availability = "unknown";
@@ -161,9 +190,18 @@ function createClient(dependencies, label) {
     }
   }
 
+  /** The process answered its ping. Deliberately does NOT clear
+   *  `consecutiveFailures`: see recordAnswer. */
   function recordSuccess() {
     established = true;
     availability = "yes";
+  }
+
+  /** The process answered a real request, with a result or with a live
+   *  `{"error": ...}`. Only this clears the failure count. A ping proves the
+   *  process started; a compiler that starts and then dies on every request
+   *  must still run out of retries. */
+  function recordAnswer() {
     consecutiveFailures = 0;
   }
 
@@ -173,6 +211,13 @@ function createClient(dependencies, label) {
     const err = new Error(`blade ide serve: ${reason}`);
     for (const [, p] of pending) p.reject(err);
     pending.clear();
+  }
+
+  /** Reject every request still waiting to be written. */
+  function rejectQueued(err) {
+    const waiting = queue;
+    queue = [];
+    for (const q of waiting) q.reject(err);
   }
 
   /** Kill the current process (if any) and reject everything in flight.
@@ -195,6 +240,15 @@ function createClient(dependencies, label) {
     p.removeAllListeners();
     if (p.stdout) p.stdout.removeAllListeners();
     if (p.stderr) p.stderr.removeAllListeners();
+    if (p.stdin) p.stdin.removeAllListeners();
+    // Late errors on the process and its streams are swallowed on EVERY path,
+    // not only the graceful one: a write that was still buffered when the
+    // process was killed surfaces as EPIPE on stdin a tick later, nothing is
+    // listening any more, and an unhandled 'error' event would take the HOST
+    // down.
+    const swallow = () => {};
+    p.on("error", swallow);
+    for (const s of [p.stdin, p.stdout, p.stderr]) if (s) s.on("error", swallow);
     const alive = () => p.exitCode === null && p.signalCode === null;
     const kill = () => {
       if (!alive()) return;
@@ -205,13 +259,7 @@ function createClient(dependencies, label) {
       }
     };
     if (alive() && graceMs > 0) {
-      // The streams keep flowing so a full pipe cannot stall the exit, and
-      // late errors on them (EPIPE once the process is gone) are swallowed:
-      // nothing is listening any more, and an unhandled stream error would
-      // take the HOST down.
-      const swallow = () => {};
-      p.on("error", swallow);
-      for (const s of [p.stdin, p.stdout, p.stderr]) if (s) s.on("error", swallow);
+      // The streams keep flowing so a full pipe cannot stall the exit.
       if (p.stdout) p.stdout.resume();
       if (p.stderr) p.stderr.resume();
       // unref: a host that is itself exiting must not be held open by this.
@@ -245,6 +293,7 @@ function createClient(dependencies, label) {
       const p = pending.get(id);
       if (!p) continue; // already timed out, or an id we never sent — drop
       pending.delete(id);
+      if (!p.isPing) recordAnswer();
       if (msg.error) {
         // Tag distinctly from a transport failure (timeout/spawn/crash): the
         // process answered LIVE with "I don't understand this request" —
@@ -293,6 +342,17 @@ function createClient(dependencies, label) {
     proc = child;
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
+    // A write to a process that has just died does not throw: the failure
+    // arrives later as an 'error' event on stdin (EPIPE), and an 'error' event
+    // nobody listens for is an uncaught exception in the host. Treat it like
+    // the exit it announces.
+    child.stdin.on("error", (e) => {
+      if (proc !== child) return;
+      teardown(`could not write to 'ide serve': ${e.message}`, true);
+    });
+    const ignore = () => {};
+    child.stdout.on("error", ignore);
+    child.stderr.on("error", ignore);
     child.stdout.on("data", (chunk) => {
       if (proc !== child) return;
       handleStdout(decoder, chunk);
@@ -311,13 +371,18 @@ function createClient(dependencies, label) {
     });
   }
 
-  /** Send one request, tracked by id, rejecting on `timeoutMs`. On timeout or
-   *  a synchronous write failure, tears the process down (see teardown) — a
-   *  wedged or broken pipe means every other in-flight request is equally
-   *  dead, and the next ensureReady() call will respawn subject to backoff.
+  /** Write one request to the current process, tracked by id, rejecting on
+   *  `timeoutMs` counted from this write.
+   *
+   *  A timeout or a failed write tears the process down (see teardown). A
+   *  failed write, and the ping's timeout, are FAILURES: the process is broken
+   *  or never came up. A real request's timeout is not (`isPing` false): the
+   *  process is healthy and busy, and killing it is how the request is
+   *  cancelled.
+   *
    *  An explicit `{"error": "..."}` response, by contrast, means the process
    *  is alive and answering correctly — that just rejects THIS request. */
-  function sendRequest(encode, timeoutMs) {
+  function writeRequest(encode, timeoutMs, isPing) {
     return new Promise((resolve, reject) => {
       const id = nextId++;
       let settled = false;
@@ -327,9 +392,11 @@ function createClient(dependencies, label) {
         pending.delete(id);
         const reason = `request ${id} timed out after ${timeoutMs}ms`;
         reject(new Error(`blade ide serve: ${reason}`));
-        teardown(reason, true);
+        if (!isPing) log(`${reason} — stopping the process; the next request starts a new one`);
+        teardown(reason, isPing);
       }, timeoutMs);
       pending.set(id, {
+        isPing,
         resolve: (msg) => {
           if (settled) return;
           settled = true;
@@ -357,6 +424,64 @@ function createClient(dependencies, label) {
     });
   }
 
+  /** Accept one request. It is written when every request accepted before it
+   *  has settled (see the module header), and its timeout runs from then. */
+  function sendRequest(encode, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      queue.push({ encode, timeoutMs, resolve, reject });
+      pump();
+    });
+  }
+
+  /** Write the next queued request if nothing is in flight, bringing the
+   *  process up first when there is none.
+   *
+   *  A process that cannot be brought up (unavailable, backing off, a failed
+   *  handshake) fails EVERYTHING waiting, with that reason: each of those
+   *  callers would have got the same answer had it asked on its own, and a
+   *  request left in the queue with nothing to send it would never settle. */
+  function pump() {
+    if (inFlight || starting || queue.length === 0) return;
+    starting = true;
+    const mine = epoch;
+    ensureReady().then(
+      () => {
+        if (mine !== epoch) return;
+        starting = false;
+        if (inFlight || queue.length === 0) return;
+        if (!proc) {
+          // Ready a moment ago and gone again (it exited between the ping and
+          // now). teardown() has recorded that; ask again, which either
+          // respawns or reports the backoff.
+          pump();
+          return;
+        }
+        const next = queue.shift();
+        inFlight = true;
+        const done = () => {
+          if (mine !== epoch) return;
+          inFlight = false;
+          pump();
+        };
+        writeRequest(next.encode, next.timeoutMs, false).then(
+          (msg) => {
+            next.resolve(msg);
+            done();
+          },
+          (err) => {
+            next.reject(err);
+            done();
+          }
+        );
+      },
+      (err) => {
+        if (mine !== epoch) return;
+        starting = false;
+        rejectQueued(err);
+      }
+    );
+  }
+
   /** Spawn (if needed) and ping-probe the process, sharing one attempt across
    *  concurrent callers. */
   function doHandshake() {
@@ -367,16 +492,22 @@ function createClient(dependencies, label) {
         recordFailure(`could not start 'ide serve': ${e.message}`);
         throw new Error("blade ide serve unavailable");
       }
+      // The process THIS handshake started. A dispose() while the ping is out
+      // detaches it and lets the next request start another; whatever this
+      // handshake then learns is about a process the client no longer owns,
+      // and must neither kill its successor nor be counted against it.
+      const mine = proc;
       let msg;
       try {
-        msg = await sendRequest((id) => proto.encodePing(id), PING_TIMEOUT_MS);
+        msg = await writeRequest((id) => proto.encodePing(id), PING_TIMEOUT_MS, true);
       } catch (e) {
         // A timeout or write failure already ran teardown()+recordFailure()
         // above; an explicit {error} response from a live process has not,
         // so cover that one remaining case here without double-counting.
-        if (proc) teardown(`ping error: ${e.message}`, true);
+        if (proc && proc === mine) teardown(`ping error: ${e.message}`, true);
         throw new Error("blade ide serve unavailable");
       }
+      if (proc !== mine) throw new Error("blade ide serve unavailable");
       if (!msg || msg.ok !== true) {
         teardown("ping response missing ok:true", true);
         throw new Error("blade ide serve unavailable");
@@ -437,10 +568,7 @@ function createClient(dependencies, label) {
   function check(fileName, source, tier, timeoutMs) {
     const t = tier === "full" ? "full" : "fast";
     const ms = timeoutMs || DEFAULT_TIMEOUT_MS[t];
-    return ensureReady().then(() => {
-      if (!proc) throw new Error("blade ide serve unavailable");
-      return sendRequest((id) => proto.encodeCheck(id, t, fileName, source), ms);
-    });
+    return sendRequest((id) => proto.encodeCheck(id, t, fileName, source), ms);
   }
 
   /**
@@ -465,10 +593,7 @@ function createClient(dependencies, label) {
   function checkCells(fileName, cells, tier, timeoutMs) {
     const t = tier === "full" ? "full" : "fast";
     const ms = timeoutMs || DEFAULT_TIMEOUT_MS[t];
-    return ensureReady().then(() => {
-      if (!proc) throw new Error("blade ide serve unavailable");
-      return sendRequest((id) => proto.encodeCheckCells(id, t, fileName, cells), ms);
-    });
+    return sendRequest((id) => proto.encodeCheckCells(id, t, fileName, cells), ms);
   }
 
   /**
@@ -494,10 +619,7 @@ function createClient(dependencies, label) {
    */
   function evalCode(session, source, cwd, timeoutMs, cell) {
     const ms = timeoutMs || DEFAULT_TIMEOUT_MS.full;
-    return ensureReady().then(() => {
-      if (!proc) throw new Error("blade ide serve unavailable");
-      return sendRequest((id) => proto.encodeEval(id, session, source, cwd, cell), ms);
-    });
+    return sendRequest((id) => proto.encodeEval(id, session, source, cwd, cell), ms);
   }
 
   /**
@@ -511,10 +633,7 @@ function createClient(dependencies, label) {
    */
   function resetSession(session, timeoutMs) {
     const ms = timeoutMs || DEFAULT_TIMEOUT_MS.fast;
-    return ensureReady().then(() => {
-      if (!proc) throw new Error("blade ide serve unavailable");
-      return sendRequest((id) => proto.encodeResetSession(id, session), ms);
-    });
+    return sendRequest((id) => proto.encodeResetSession(id, session), ms);
   }
 
   /**
@@ -541,10 +660,7 @@ function createClient(dependencies, label) {
    */
   function renderPlot(args, opts) {
     const ms = (opts && opts.timeoutMs) || DEFAULT_TIMEOUT_MS.full;
-    return ensureReady().then(() => {
-      if (!proc) throw new Error("blade ide serve unavailable");
-      return sendRequest((id) => proto.encodeRenderPlot(id, args), ms);
-    });
+    return sendRequest((id) => proto.encodeRenderPlot(id, args), ms);
   }
 
   /**
@@ -573,10 +689,7 @@ function createClient(dependencies, label) {
    */
   function render(session, bindings, values, cwd, opts) {
     const ms = (opts && opts.timeoutMs) || DEFAULT_TIMEOUT_MS.full;
-    return ensureReady().then(() => {
-      if (!proc) throw new Error("blade ide serve unavailable");
-      return sendRequest((id) => proto.encodeRender(id, session, bindings, values, cwd), ms);
-    });
+    return sendRequest((id) => proto.encodeRender(id, session, bindings, values, cwd), ms);
   }
   /** Tear down the current process and reset ALL state so the next
    *  check()/eval() re-probes from scratch. Safe to call when nothing is
@@ -587,14 +700,15 @@ function createClient(dependencies, label) {
    *  the temp directory each of its eval sessions owns; it is killed if it
    *  has not gone by then.
    *
-   *  A BUSY process is killed at once. That is this client's "kill and
+   *  A BUSY process is killed at once, and every request, written or still
+   *  queued, is rejected. That is this client's "kill and
    *  restart" primitive — an interrupt handler calls dispose() to stop a
    *  stuck g++ eval, and a single-threaded compiler loop in the middle of a
    *  request would not read the shutdown line anyway. Its session
    *  directories are left behind; the compiler sweeps those of dead
    *  processes the next time `ide serve` starts. */
   function dispose() {
-    const idle = pending.size === 0;
+    const idle = pending.size === 0 && queue.length === 0;
     if (proc) {
       try {
         proc.stdin.write(proto.encodeShutdown());
@@ -604,6 +718,10 @@ function createClient(dependencies, label) {
       }
     }
     teardown("blade ide serve disposed", false, idle ? DISPOSE_GRACE_MS : 0);
+    rejectQueued(new Error("blade ide serve: blade ide serve disposed"));
+    epoch++;
+    inFlight = false;
+    starting = false;
     availability = "unknown";
     established = false;
     consecutiveFailures = 0;

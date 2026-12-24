@@ -27,8 +27,10 @@ A notebook evaluates the whole session at each cell, and reuses what has not cha
 - **Train in one binding and plot in another.** A binding that draws is not reused, so it runs again at
   every later cell.
 - **Keep cells within the interpreter.** A cell it cannot run falls back to compiling the session, and
-  what was kept is lost. It also has a budget of a billion steps; past that the cell stops with BL8005
-  and does not fall back.
+  what was kept is lost. It also has a budget of a billion steps. A cell that uses the budget up is
+  compiled instead, and while that cell stays in the session so is every cell after it: redefine it
+  with less work and the session returns to the interpreter. `BLADE_SESSION_INTERP_STEPS` sets a
+  smaller budget ([knobs](../reference/knobs.md)); without g++ the cell stops with BL8005, as before.
 - **Pack the weights into one array.** A recursive array holds numbers, not tuples, so the state of a
   training loop is one row: the weights, plus a cell for the loss.
 

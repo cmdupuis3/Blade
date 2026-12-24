@@ -94,7 +94,8 @@ let internal suiteClearedKnobs =
       "BLADE_SYRK_TILE"; "BLADE_ANTISYM_TILE"; "BLADE_SIMPLEX_TILE"; "BLADE_ORBIT_FOLD"
       "BLADE_DOMAIN_DIAGONAL"; "BLADE_TILE_TUNE"; "BLADE_FOLD_LANES"; "BLADE_FOLD_ROW_SLOTS"
       "BLADE_ORBIT_SCATTER"; "BLADE_ORBIT_PULL"; "BLADE_JOIN_THREADS"
-      "BLADE_POOL_RETAIN"; "BLADE_OWNED_MOVE"; "BLADE_WORKSPACE_CENSUS"; "BLADE_PRIVATE_SPOOL"; "BLADE_INTERP_READING" ]
+      "BLADE_POOL_RETAIN"; "BLADE_OWNED_MOVE"; "BLADE_WORKSPACE_CENSUS"; "BLADE_PRIVATE_SPOOL"; "BLADE_INTERP_READING"
+      "BLADE_SESSION_INTERP_STEPS" ]
     @ Blade.Optimize.optimizerGates
 
 /// Knobs `blade test` SETS (after the clear above) rather than leaves unset,
@@ -6223,6 +6224,130 @@ let shown = d.emit(\"image/png\", \"AA==\")"
         | [_; _; _; _; s] when code = 0 && s.Contains "{\"name\":\"\",\"type\":\"Float64\",\"value\":\"1.0\"}" ->
             record name TH.Pass ""
         | _ -> record name TH.Fail (sprintf "exit %d, responses: %A" code responses)
+
+        // 34. THE STEP BUDGET. An input that uses up the session's interpreter
+        // budget (BLADE_SESSION_INTERP_STEPS) is compiled instead, where it
+        // used to stop with BL8005. The compiled lane here is a stand-in that
+        // answers 777 for every name it is asked about, a value the
+        // interpreter cannot produce, so each response says which lane wrote
+        // it without this block needing g++.
+        let counter = "function count(k: Int64, acc: Int64) -> Int64 = if k == 0 then acc else count(k - 1, acc + 1)"
+        let compiledCalls = ref 0
+        let standIn (answer: Result<unit, string>) : Blade.ReplSession.CompiledLane =
+            fun srcPath _ ->
+                compiledCalls.Value <- compiledCalls.Value + 1
+                match answer with
+                | Error e -> Error e
+                | Ok () ->
+                    let names = Blade.ReplSession.topLevelBindingNames (File.ReadAllText srcPath)
+                    Ok (0, (names |> List.map (fun n -> $"{n} = 777\n") |> String.concat ""), "")
+        /// Run `f` with the budget knob at `steps` (None = unset) and the
+        /// stand-in compiled lane, restoring both.
+        let underBudget (steps: string option) (lane: Blade.ReplSession.CompiledLane) (f: unit -> unit) =
+            let knob = Blade.Knobs.sessionInterpSteps.Name
+            let saved = Environment.GetEnvironmentVariable knob
+            let wanted : string | null = match steps with Some s -> s | None -> null
+            Environment.SetEnvironmentVariable(knob, wanted)
+            Blade.ReplSession.installCompiledLane lane
+            compiledCalls.Value <- 0
+            try f ()
+            finally
+                Environment.SetEnvironmentVariable(knob, saved)
+                Blade.ReplSession.installCompiledLane compiledReplLane
+
+        underBudget (Some "3000") (standIn (Ok ())) (fun () ->
+            let (code, responses, _) =
+                drive [ evalReq 1 "nb" counter; evalReq 2 "nb" "let big = count(2000, 0)"; evalReq 3 "nb" "big"
+                        evalReq 4 "nb" "let big = count(3, 0)"; evalReq 5 "nb" "big"; shutdownReq ]
+            let name = "step budget: a cell over the budget is compiled, and so is the session after it, until that cell is redefined"
+            match responses with
+            | [decl; heavy; read; lighter; again]
+                when code = 0
+                     && decl.Contains "\"lane\":\"interp\""
+                     && heavy.Contains "\"lane\":\"gpp\"" && heavy.Contains "\"kept\":true" && heavy.Contains "\"exitCode\":0"
+                     && not (heavy.Contains "BL8005")
+                     // no second interpreter attempt: straight to the compiled lane
+                     && read.Contains "\"lane\":\"gpp\"" && read.Contains "{\"name\":\"\",\"type\":\"Int64\",\"value\":\"777\"}"
+                     && lighter.Contains "\"lane\":\"interp\"" && lighter.Contains "\"kept\":true"
+                     && again.Contains "\"lane\":\"interp\"" && again.Contains "{\"name\":\"\",\"type\":\"Int64\",\"value\":\"3\"}"
+                     && compiledCalls.Value = 2 ->
+                record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, %d compiled runs, responses: %s" code compiledCalls.Value (String.concat " | " responses)))
+
+        underBudget (Some "3000") (standIn (Ok ())) (fun () ->
+            let (code, responses, _) =
+                drive [ evalReq 1 "nb" counter; evalReq 2 "nb" "count(2000, 0)"
+                        evalReq 3 "nb" "let m: Int64 = 4"; evalReq 4 "nb" "m"; shutdownReq ]
+            let name = "step budget: a heavy bare expression is compiled alone; the cells after it are the interpreter's"
+            match responses with
+            | [_; heavy; light; read]
+                when code = 0
+                     && heavy.Contains "\"lane\":\"gpp\"" && heavy.Contains "{\"name\":\"\",\"type\":\"Int64\",\"value\":\"777\"}"
+                     && light.Contains "\"lane\":\"interp\""
+                     && read.Contains "\"lane\":\"interp\"" && read.Contains "{\"name\":\"\",\"type\":\"Int64\",\"value\":\"4\"}"
+                     && compiledCalls.Value = 1 ->
+                record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, %d compiled runs, responses: %s" code compiledCalls.Value (String.concat " | " responses)))
+
+        underBudget (Some "3000") (standIn (Error "no compiler here")) (fun () ->
+            let (code, responses, _) =
+                drive [ evalReq 1 "nb" counter; evalReq 2 "nb" "let big = count(2000, 0)"; evalReq 3 "nb" "big"; shutdownReq ]
+            let name = "step budget: with no compiled lane to take it, the interpreter finishes the cell itself"
+            match responses with
+            | [_; heavy; read]
+                when code = 0
+                     && heavy.Contains "\"lane\":\"interp\"" && heavy.Contains "\"kept\":true"
+                     && read.Contains "{\"name\":\"\",\"type\":\"Int64\",\"value\":\"2000\"}" ->
+                record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses)))
+
+        underBudget None (standIn (Ok ())) (fun () ->
+            let (code, responses, _) =
+                drive [ evalReq 1 "nb" counter; evalReq 2 "nb" "let big = count(2000, 0)"; evalReq 3 "nb" "big"; shutdownReq ]
+            let name = "step budget: unset, the budget is the interpreter's own ceiling and an ordinary cell never leaves it"
+            match responses with
+            | [_; heavy; read]
+                when code = 0 && heavy.Contains "\"lane\":\"interp\""
+                     && read.Contains "{\"name\":\"\",\"type\":\"Int64\",\"value\":\"2000\"}"
+                     && compiledCalls.Value = 0 ->
+                record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, %d compiled runs, responses: %s" code compiledCalls.Value (String.concat " | " responses)))
+
+        // 35. WHOSE FRAMES. A session runs every earlier cell again, so an
+        // eval's `display` carries the earlier cells' plots too; `displayOwn`
+        // says which entries this submission's own statements drew. The id
+        // cannot: two bare plotting cells take the same ordinal, since neither
+        // joins the session.
+        let png (b64: string) = $"d.emit(\"image/png\", \"{b64}\")"
+        let idsOf (resp: string) =
+            use doc = System.Text.Json.JsonDocument.Parse resp
+            let mutable arr = Unchecked.defaultof<System.Text.Json.JsonElement>
+            if doc.RootElement.TryGetProperty("display", &arr) then
+                [ for f in arr.EnumerateArray() -> f.GetProperty("meta").GetProperty("id").GetString() ]
+            else []
+        let (code, responses, _) =
+            drive [ evalReq 1 "nb" "import display as d"
+                    evalReq 2 "nb" ("let a = " + png "AA=="); evalReq 3 "nb" ("let b = " + png "AQ==")
+                    evalReq 4 "nb" (png "Ag=="); evalReq 5 "nb" (png "Aw==")
+                    evalReq 6 "nb" ("let a = " + png "BA=="); evalReq 7 "nb" "let n: Int64 = 1"; shutdownReq ]
+        let name = "displayOwn marks the frames the submission drew, among the earlier cells' it ran again"
+        match responses with
+        | [imp; a; b; bare1; bare2; rebind; quiet]
+            when code = 0
+                 && not (imp.Contains "display")
+                 && a.Contains "\"displayOwn\":[true]"
+                 && b.Contains "\"displayOwn\":[false,true]"
+                 && bare1.Contains "\"displayOwn\":[false,false,true]"
+                 && bare2.Contains "\"displayOwn\":[false,false,true]"
+                 // the two bare cells' frames share an id: only `displayOwn`
+                 // tells the second cell that the frame is its own
+                 && List.tryLast (idsOf bare1) = List.tryLast (idsOf bare2)
+                 && (idsOf bare1).Length = 3
+                 // a redefinition runs in its old place
+                 && rebind.Contains "\"displayOwn\":[true,false]"
+                 && quiet.Contains "\"displayOwn\":[false,false]" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
 
         try Directory.Delete(tmpDir, true) with _ -> ()
     finally

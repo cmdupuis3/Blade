@@ -218,6 +218,17 @@ export interface EvalResponse {
    *  response byte-identical to one from a compiler predating display frames.
    *  Frames are spliced in as raw JSON, not escaped strings. */
   display?: DisplayFrame[];
+  /** One boolean per entry of `display`: whether THIS submission's own
+   *  statements emitted that frame (true), or an earlier cell's did, run again
+   *  as part of the session (false). Use it to decide which plots belong under
+   *  the cell that was just evaluated. A frame's `meta.id` cannot answer that:
+   *  it names the plot, not who drew it this time, and a generated id is a
+   *  per-run ordinal that two bare plotting cells share.
+   *
+   *  Present only alongside `display`, and only when the evaluator can tell
+   *  (lane "interp"). Absent on lane "gpp" and from any compiler predating the
+   *  field: fall back to comparing ids and payloads. */
+  displayOwn?: boolean[];
 }
 
 /** The `resetSession` response. */

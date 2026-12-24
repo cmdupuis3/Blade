@@ -39,7 +39,10 @@
 //   event    {"event": "display", "id": N, "frame": {...}}                 (unsolicited)
 //
 // An eval response may additionally carry "display": [frame, ...] — rich
-// MIME outputs (plots) produced by that submission. A line carrying "event"
+// MIME outputs (plots) produced by that submission and by the earlier cells
+// the session ran again with it — and, beside it, "displayOwn": [bool, ...],
+// one per frame, true for the frames this submission's own statements drew
+// (interpreter lane only; absent when the evaluator cannot tell). A line carrying "event"
 // is never a response: it can repeat an in-flight request's id and must not
 // settle it (src/serve.js checks for "event" before the id lookup). Both are
 // specified in docs/display-frames.md and parsed by src/display.js; a
@@ -189,20 +192,36 @@ function decodeLine(line) {
  * one, or several — fast consecutive responses can coalesce into a single
  * `data` event). Tolerates `\r\n` line endings. The trailing partial line (no
  * `\n` yet) is retained across calls until it completes.
+ *
+ * The partial line is kept as the list of chunks it arrived in and joined ONCE,
+ * when its newline shows up, and only the new chunk is searched for a newline.
+ * A response of several megabytes (a notebook check with every binding, an
+ * eval carrying a plot) arrives as hundreds of pipe-sized chunks; appending
+ * each to one string and re-splitting the whole of it made the work grow with
+ * the square of the line's length.
  */
 function createDecoder() {
-  let buf = "";
+  /** The chunks of the current partial line, in arrival order. */
+  let parts = [];
   return {
     push(chunk) {
-      buf += chunk;
-      const lines = buf.split("\n");
-      buf = lines.pop(); // last element is the trailing partial line (or "")
       const messages = [];
-      for (const raw of lines) {
+      let start = 0;
+      for (;;) {
+        const nl = chunk.indexOf("\n", start);
+        if (nl === -1) break;
+        let raw = chunk.slice(start, nl);
+        if (parts.length > 0) {
+          parts.push(raw);
+          raw = parts.join("");
+          parts = [];
+        }
+        start = nl + 1;
         const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
         if (line.trim() === "") continue;
         messages.push(decodeLine(line));
       }
+      if (start < chunk.length) parts.push(start === 0 ? chunk : chunk.slice(start));
       return messages;
     },
   };

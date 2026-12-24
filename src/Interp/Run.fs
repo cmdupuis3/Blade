@@ -34,7 +34,12 @@ type InterpResult =
       /// program's (lead ruling L27; Core.InterpState.IgnoredPlan): the first
       /// plan's map that does not belong. None: the plans that reached the run
       /// were the program's own, or there were none. Test harnesses assert None.
-      IgnoredPlanTable: string option }
+      IgnoredPlanTable: string option
+      /// The run stopped because it used up `InterpLimits.MaxSteps`, and for no
+      /// other reason. Its exit code and stderr are the BL8005 panic's, as they
+      /// always were; this says the PROGRAM has no fault, only more work than
+      /// the budget allows, which is what lets a session compile it instead.
+      StepBudgetExceeded: bool }
 
 /// What a completed run leaves behind for the NEXT run of a session that
 /// EXTENDS it (`ReplSession`, notebook/REPL lanes).
@@ -560,6 +565,10 @@ let private execProgram (state: Core.InterpState) (merged: IRModule) (program: I
           // under the old type would then be the wrong shape. Shapes differ ->
           // fall through and recompute (`memoTypeAgrees` says what "differ"
           // means, and why it is not `=`).
+          // Named BEFORE the binding runs or is adopted: the frames it emits
+          // or replays are filed under it, and a run that stops inside it
+          // leaves the name behind for the session to read.
+          Blade.Display.Frame.setOwner b.Name
           let framesBefore = Blade.Display.Frame.emitted ()
           let producedBefore = Blade.Display.Frame.producedCount ()
           // A binding an optimizer pass SYNTHESIZED (filed in
@@ -739,7 +748,7 @@ let private execProgram (state: Core.InterpState) (merged: IRModule) (program: I
             | _ -> acc) Map.empty
 
     // state.Err collects any non-fatal interpreter diagnostics -> stderr.
-    ({ ExitCode = ExitOk; Stdout = sb.ToString(); Stderr = state.Err.ToString(); IgnoredPlanTable = state.IgnoredPlan },
+    ({ ExitCode = ExitOk; Stdout = sb.ToString(); Stderr = state.Err.ToString(); IgnoredPlanTable = state.IgnoredPlan; StepBudgetExceeded = false },
      { Values = outValues
        // Filled in by the caller, which can see the session's declarations.
        MutationFree = memoIn.MutationFree
@@ -811,24 +820,24 @@ and runProgramCore (reading: DeferReading) (printDeferred: Set<string> option) (
         with
         | InterpPanic (code, msg, file, line) ->
             let frames = match stateRef.Value with Some st -> Core.capturedFrames st | None -> []
-            ({ ExitCode = ExitPanic; Stdout = ""; Stderr = formatPanic code msg file line frames; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitPanic; Stdout = ""; Stderr = formatPanic code msg file line frames; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None); StepBudgetExceeded = (code = "BL8005" && msg = StepBudgetMessage) }, emptyMemo, Set.empty)
         | Core.InterpUnsupported feature ->
-            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None); StepBudgetExceeded = false }, emptyMemo, Set.empty)
         // Array layer's own "not yet interpreted" signal: ArrayOps compiles
         // before Core, so it raises its own ArrayOpUnsupported instead, which
         // must SKIP-classify identically (Interp/ArrayOps.fs CONTRACT NOTE (2)).
         | ArrayOps.ArrayOpUnsupported feature ->
-            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None); StepBudgetExceeded = false }, emptyMemo, Set.empty)
         | Print.PrintUnsupported feature ->
-            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None); StepBudgetExceeded = false }, emptyMemo, Set.empty)
         // Scalar-numerics layer's own signal, on the same footing and for the
         // same reason (Numerics.fs compiles before Core, so it cannot raise
         // InterpUnsupported): a complex intrinsic this build cannot reproduce
         // bit-exactly is a gap in the INTERPRETER, not a fault in the program.
         | Numerics.NumericsUnsupported feature ->
-            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None); StepBudgetExceeded = false }, emptyMemo, Set.empty)
         | ex ->
-            ({ ExitCode = ExitInterpBug; Stdout = ""; Stderr = $"interp-error: {ex.Message}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty))
+            ({ ExitCode = ExitInterpBug; Stdout = ""; Stderr = $"interp-error: {ex.Message}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None); StepBudgetExceeded = false }, emptyMemo, Set.empty))
 
 /// `runProgramMemoReading` under the reading BLADE_INTERP_READING selects now.
 let runProgramMemo (program: IRProgram) (testName: string) (limits: InterpLimits)

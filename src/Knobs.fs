@@ -601,6 +601,12 @@ let interpReading =
           v "<other>" "reads as unset" ]
         Cleared EnvOnly true
         "Test instrument (borrow oracle): which evaluation reading the interpreter gives an uncomputed array binding; set alone, those bindings do not print."
+let sessionInterpSteps =
+    knob "BLADE_SESSION_INTERP_STEPS" Policy [ Compiler ] "1000000000: the interpreter's own ceiling"
+        [ v "<n>" "n >= 1 interpreter steps one notebook or REPL input may take before it is compiled instead"
+          v "<other>" "reads as unset" ]
+        Cleared EnvOnly true
+        "How many interpreter steps one notebook or REPL input may take before it moves to compiled evaluation."
 let netcdfDir =
     knob "NETCDF_DIR" Infrastructure [ Compiler ] "unset: bare -lnetcdf"
         [ v "<dir>" "the NetCDF include / link root" ]
@@ -721,7 +727,7 @@ let all : Knob list =
       orbitActions; joinThreads; march; fpContract; stdlib; printSelection; printForm; printBits
       tileCache; tileCacheVerbose; runRecord; poolRetain; ownedMove; workspaceCensus
       privateSpool; llvm; llvmClang; exeCache; pch; toolchainFile; perfCounters
-      phaseTiming; interpTimeoutMs; testJobs; interpJobs; optDiffJobs; interpReading; netcdfDir; blasFlavor; memberVerbose
+      phaseTiming; interpTimeoutMs; testJobs; interpJobs; optDiffJobs; interpReading; sessionInterpSteps; netcdfDir; blasFlavor; memberVerbose
       poolEarlyRelease
       blasLink; blasInclude; lapackLink; lapackInclude; msmpiBin; llvmBricks; llvmFacts
       llvmDumpIr; shapeSpecCap; debugShapeSpec; gradDump; memcheckCxx; exeCacheVerbose
@@ -936,6 +942,13 @@ let ompMinLengthDefault = 500000L
 /// thread team. Unset, negative or malformed = the default.
 let ompMinLengthValue () : int64 =
     Parse.int64OrMore 0L (raw ompMinLength) |> Option.defaultValue ompMinLengthDefault
+
+/// BLADE_SESSION_INTERP_STEPS: how many interpreter steps one notebook or REPL
+/// input may take before the session compiles it instead. `None` when unset or
+/// malformed: the interpreter's own ceiling (`Interp.Value.defaultLimits`) is
+/// then the budget, and reaching it moves the input to the compiled lane all
+/// the same.
+let sessionInterpStepsValue () : int64 option = Parse.int64OrMore 1L (raw sessionInterpSteps)
 
 /// Positive band overrides; read on each admission, never cached.
 let recBandRowsValue () : int64 option = Parse.int64OrMore 1L (raw recBandRows)

@@ -3,7 +3,7 @@
 GENERATED from the registry in `src/Knobs.fs` by `blade test knobs --write`; do not edit by hand.
 `blade test knobs` fails when this page and the registry disagree.
 
-Every environment variable the compiler, the programs it compiles and the test harness read, 126 in all, grouped by kind. `blade test` is what the suite does with the knob for its run (cleared, pinned to a value, or left alone); `toolchain` says whether `blade.toolchain.json` is read when the variable is unset (`file`) and whether bare `blade setup` persists it (`persisted`). A knob marked *no notes* has no row in the hand-written notes, `docs/reference/knob-notes.md`.
+Every environment variable the compiler, the programs it compiles and the test harness read, 127 in all, grouped by kind. `blade test` is what the suite does with the knob for its run (cleared, pinned to a value, or left alone); `toolchain` says whether `blade.toolchain.json` is read when the variable is unset (`file`) and whether bare `blade setup` persists it (`persisted`). A knob marked *no notes* has no row in the hand-written notes, `docs/reference/knob-notes.md`.
 
 ## Policies
 
@@ -26,6 +26,7 @@ Every environment variable the compiler, the programs it compiles and the test h
 | `BLADE_POOL_RETAIN` | policy | default: 32 MB blocks / 64 MB budget | `default` the default; `0` / `off` / `false` the pre-wave-6 limits, 4 MB / 8 MB; `1` / `on` / `true` the probe arm, 64 MB / 96 MB; `<maxMB>:<budgetMB>` an explicit pair, 0 < max <= budget <= 1048576; `small` / `<policy>+small` the default limits, or that policy's, and the small-block cache: freed blocks of at most 512 B are kept too; `<other>` the default, with a warning | compiler | cleared, pinned `default` | file, persisted | The runtime allocator's pool-retention policy: the largest retained block, the retained-bytes budget, and the opt-in small-block cache. |
 | `BLADE_PRIVATE_SPOOL` | policy | no grant | `root=<dir>,mem=<size>,disk=<size>[,resident=<size>]` the grant: scratch root, memory, disk and resident budgets; `0` / `off` / `false` no grant; `<other>` a hard failure of the verb | compiler | cleared | env only | The private statistical-barrier spool grant (root, memory and disk budgets); environment only, never persisted. |
 | `BLADE_LLVM` | policy | off | `1` / `on` run / compile / emit try the direct LLVM back end first, falling back to C++ | compiler | cleared | env only | Tries the direct LLVM back end first for run / compile / emit, falling back to the C++ lane when it declines. |
+| `BLADE_SESSION_INTERP_STEPS` | policy | 1000000000: the interpreter's own ceiling | `<n>` n >= 1 interpreter steps one notebook or REPL input may take before it is compiled instead; `<other>` reads as unset | compiler | cleared | env only | How many interpreter steps one notebook or REPL input may take before it moves to compiled evaluation. |
 | `BLADE_SHAPE_SPEC_CAP` | policy | 4 | `<n>` at most n shape specializations per function (1..64); 0, negative or above 64 clamp to 64 | compiler | cleared | env only | The cap on shape specializations per function (default 4); the termination backstop of the worklist. *No notes.* |
 
 ## Print selection and form
