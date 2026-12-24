@@ -995,6 +995,48 @@ What it does not do:
 - **It sees only linear maps of position.** Reflections and hidden symmetries
   such as Laplace–Runge–Lenz are outside it.
 
+## A law from noisy orbits
+
+Example `49` writes the law down. It proposes sums of one or two terms, each a
+vector over a power of a radius. A symmetry says which vectors are allowed: only
+x under all rotations; also a(a·x), a × x and a under rotations about one axis a.
+The counts are checked against `ml`'s equivariant dimensions. A quick linear fit
+proposes the terms, then the law is integrated and matched to the raw positions.
+
+The symmetry is not taken from `48`. Each symmetry is a hypothesis, the axis is
+searched for, and the best information criterion wins. A law is refused if what
+it leaves over is larger than the noise or smooth in time. The answer is "cannot
+tell" if a different law is within 3 nats.
+
+`tools/orbit_law.py` repeats it in numpy; on the same data the accepted constants
+agree to 1e-7. Right / wrong / cannot tell / refused over 12 seeds not used
+before, each in a random orientation:
+
+| | σ 0.01, 5 orbits | σ 0.01, 10 | σ 0.01, 25 | σ 0.03, 10 | σ 0.03, 25 |
+|---|---|---|---|---|---|
+| Kepler | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 |
+| force 1/r | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 |
+| Plummer | 4/0/8/0 | 9/0/3/0 | 12/0/0/0 | 3/0/9/0 | 6/0/6/0 |
+| flattened | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 |
+| Kepler in a uniform field | 11/0/0/1 | 12/0/0/0 | 11/0/0/1 | 11/0/0/1 | 12/0/0/0 |
+| *not in the list:* oblate planet | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 |
+| *not in the list:* no symmetry | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 |
+| *not in the list:* Yukawa | 0/8/1/3 | 0/7/1/4 | 0/4/0/8 | 0/11/1/0 | 0/11/1/0 |
+
+What it does not do:
+
+- **It cannot tell a law from a good imitation.** The Yukawa force is accepted as
+  a sum of two powers in 41 of 60 runs. The symmetry is right, the terms are not.
+  "Accepted" means that the law fits these data.
+- **It needs the law to be in the list.** `48` needs no list, and about ten times
+  the orbits. The two answer different questions.
+- **Symmetry is not what makes the fit possible when the axes are known.** In
+  trials, a list of 84 terms with no symmetry imposed also found Kepler, Plummer
+  and the flattened force from 10 orbits, in coordinates along their axes. In a
+  rotated frame it failed on the flattened force: the law is not sparse there.
+- **The three refusals of a true law are failed searches.** The axis stopped 2 to
+  7 degrees away.
+
 ## Running
 
 
@@ -1007,4 +1049,4 @@ powershell examples/physics/tools/validate_examples.ps1   # all EXPECT pins
 
 Run on the Release build (`bin/Release`); the deep `dist_map` chains overflow
 the Debug stack. `tools/validate_examples.ps1` checks every example against
-its pins (701 EXPECTs across 48 files).
+its pins (714 EXPECTs across 49 files).
