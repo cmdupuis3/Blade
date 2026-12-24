@@ -152,7 +152,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenExpr.fs | `kernelLetCopy/elementOnly` | 13 | 2 | generic descent |
 | src/CodeGenExpr.fs | `renderLetExpr` | 136 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderUnitStmts` | 96 | 2 | exhaustive (no default arm) |
-| src/CodeGenExpr.fs | `renderExtentExpr` | 83 | 3 | evaluator -- renders extents(a, dim): gather bind, group length, static literal, run-time extents table, range extent; the defaults fall to the general table read, and a non-array operand is refused (exprError) |
+| src/CodeGenExpr.fs | `renderExtentExpr` | 85 | 3 | evaluator -- renders extents(a, dim): gather bind, group length, static literal, run-time extents table, range extent; the defaults fall to the general table read, and a non-array operand is refused (exprError) |
 | src/CodeGenExpr.fs | `renderExtentExpr/namesOnlyInScope` | 4 | 2 | generic descent |
 | src/CodeGenExpr.fs | `materializeInlineForm` | 167 | 3 | evaluator -- materializes the inline array forms (mask, sort, linear algebra, range, uninit, small literals); default None = "not an inline form", safe because renderLetExpr / renderUnitStmts then render the ordinary auto __v = ... binding |
 | src/CodeGenExpr.fs | `materializeSortForm` | 142 | 3 | evaluator -- emits sort(A, key) for a resolved one-parameter key, a key that is a function value (called as the value) or the identity-source / gather forms; an unresolved non-function key is refused (exprError), never sorted by a constant key |
@@ -271,7 +271,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/EmitLlvm.fs | `forcePrivatePrereqs` | 19 | finding | K10b-F11 |
 | src/EmitLlvm.fs | `markNamedInWith/walk` | 91 | 2 | generic descent |
 | src/EmitLlvm.fs | `applyRuntimeRanges` | 82 | 3 | evaluator -- reads the operands of one map; default refuses "beside an operand that is not a stored array's name" |
-| src/EmitLlvm.fs | `applyToArr` | 595 | finding | K10b-F11 |
+| src/EmitLlvm.fs | `applyToArr` | 598 | finding | K10b-F11 |
 | src/EmitLlvm.fs | `emitReduceCore` | 244 | 3 | evaluator -- emits a fold; defaults: the compaction plan not taken -> the general fold, an inline operand consumed by emitArr, accTy from the operand, the rank-1 nest; every other operand shape is refused by name |
 | src/EmitLlvm.fs | `tryOrbitFold` | 41 | 2 | exhaustive (no default arm) |
 | src/EmitLlvm.fs | `forcePrivateOperandInputs/resolve` | 4 | 3 | spine -- follows a still-deferred module name to its value; default e = "not a deferred name", safe because leaves then treat it as one leaf, the same resolution as the C++ collectReduceDeferredCaptureIds.resolve |
