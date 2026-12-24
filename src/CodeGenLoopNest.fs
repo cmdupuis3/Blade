@@ -3958,6 +3958,14 @@ let internal flatElementwisePlanOf
             // ... and no pool pointer may be the sweep's cell count `__fp_cells`
             // (a binding spelled `cells`: lane x3, prefixFamilyHole).
             let poolOf (n: string) = $"""__fp_{(prefixFamilyHole ((=) "cells") (sanitizeCppName n))}"""
+            // G41 (finding 15): the dependence fact below is about the OUTPUT
+            // pool; a kernel that also stores to captured storage has a real
+            // loop-carried dependence, so a writer gets no `ivdep` (an
+            // omp-licensed kernel cannot write: BL4005).
+            let producerWrites = exprMayWrite codeGen.KernelExpr
+            // (a writer may store to an operand's pool under the array's own
+            // name, so its operand pointers promise no `restrict`: G759)
+            let restrict = if producerWrites then "" else "BLADE_RESTRICT "
             let operandDecls =
                 codeGen.InputArrayNames
                 |> List.mapi (fun i n -> (i, n))
@@ -3967,18 +3975,32 @@ let internal flatElementwisePlanOf
                         operandTypes |> List.tryItem i
                         |> Option.map (fun (t: IRArrayType) -> elemTypeToCpp t.ElemType)
                         |> Option.defaultValue outElem
-                    $"const {elemCpp}* BLADE_RESTRICT {(poolOf n)} = nested_array_utilities::pool_base({n}.data);")
+                    $"const {elemCpp}* {restrict}{(poolOf n)} = nested_array_utilities::pool_base({n}.data);")
             // Kernel-body name map: each operand's leaf param renders as a pool
             // subscript instead of the per-iteration peel local. Subscript binds
             // tighter than every operator, so no parenthesization is needed.
             // Captures fill in only ids the enclosing scope does not know --
             // the same precedence rule genLoopNestStreamed uses.
+            //
+            // A PARAMETER IS THE CELL'S VALUE, BOUND BEFORE THE BODY RUNS (G759).
+            // The substitution reads the pool where the body names the parameter,
+            // which is the same value only while the body writes nothing: in
+            // `{ y(0) = 100; e }` over y it read the new cell. A kernel that may
+            // write binds one local per operand first, as the nested form's peels
+            // do; every other kernel keeps the subscript.
+            let cellReads =
+                bindings
+                |> List.collect (_.Elements)
+                |> List.map (fun e -> (e.ArrayName, e.ParamVarId))
+                |> List.distinctBy fst
+                |> List.map (fun (n, id) -> (n, $"{(poolOf n)}[__fk]", $"__fe{id}"))
+            let leafOf (n: string) =
+                let (_, read, local) = cellReads |> List.find (fun (m, _, _) -> m = n)
+                if producerWrites then local else read
             let paramFinalNames =
                 bindings
                 |> List.collect (_.Elements)
-                |> List.fold (fun acc (e: ElementBinding) ->
-                        Map.add e.ParamVarId ($"{(poolOf e.ArrayName)}[__fk]") acc)
-                   Map.empty
+                |> List.fold (fun acc (e: ElementBinding) -> Map.add e.ParamVarId (leafOf e.ArrayName) acc) Map.empty
             let nameMap = paramFinalNames |> Map.fold (fun acc k v -> Map.add k v acc) outerNames
             let nameMap =
                 withCaptureNames EnclosingNamesWin codeGen.Captures nameMap
@@ -3987,6 +4009,11 @@ let internal flatElementwisePlanOf
             let body =
                 genKernelExprWithReynolds codeGen.KernelExpr codeGen.KernelParams
                                           false false nameMap paramFinalNames
+            let bodyCpp =
+                if not producerWrites then body.CppExpr
+                else
+                    let binds = cellReads |> List.map (fun (_, read, local) -> $"const auto {local} = {read}; ") |> String.concat ""
+                    $"([&]() {{ {binds}return {body.CppExpr}; }}())"
             // Pragma. Exactly one of the two, never both, and always the LAST
             // line before the `for` (an OpenMP construct rejects any
             // intervening code between itself and its loop).
@@ -4009,11 +4036,6 @@ let internal flatElementwisePlanOf
             // vectorization the knob was never about. See
             // `ompThreadEmissionEnabled`.
             let threadsOn = ompThreadEmissionEnabled ()
-            // G41 (finding 15): the dependence fact above is about the OUTPUT
-            // pool; a kernel that also stores to captured storage has a real
-            // loop-carried dependence, so a writer gets no `ivdep` (an
-            // omp-licensed kernel cannot write: BL4005).
-            let producerWrites = exprMayWrite codeGen.KernelExpr
             // The write veto DOMINATES the omp routes too (Codex finding 18):
             // lowering refuses a parallel kernel whose visible writes reach
             // captured storage (BL4005 through provenance), so this only
@@ -4057,7 +4079,7 @@ let internal flatElementwisePlanOf
                    OutPool = outPool; OutElem = outElem
                    OutDecl = $"{outElem}* BLADE_RESTRICT {outPool} = nested_array_utilities::pool_base({codeGen.OutputName}.data);"
                    OperandDecls = operandDecls; OperandPools = codeGen.InputArrayNames |> List.map poolOf
-                   Body = body.CppExpr; AllParallel = allParallel; ThreadsOn = threadsOn
+                   Body = bodyCpp; AllParallel = allParallel; ThreadsOn = threadsOn
                    ProducerWrites = producerWrites; Pragma = pragma; PragmaMarker = pragmaMarker; Head = head }
         | Some _ -> None
     | _ -> None

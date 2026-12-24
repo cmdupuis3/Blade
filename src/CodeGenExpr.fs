@@ -1085,8 +1085,8 @@ and private renderVarExpr (_subst: SubstMap) (names: Map<IRId, string>) (expr: I
     // the lambda literal / partial application appeared). Capture-free
     // callables keep the bare name (a plain function converts fine).
     // The closure is a VALUE that may outlive this frame (returned,
-    // stored in a tuple, passed on), so it copies its captures unless
-    // one is rebound (closureValueCapture).
+    // stored in a tuple, passed on), so it copies its captures but the
+    // rebound ones (closureValueCapture).
     // The `callable.Id = id` guard matters: resolveCallable also sees
     // THROUGH let-aliases, but an alias var is already a std::function
     // of the surface arity with captures closed (genVarAliasBinding) --
@@ -1106,7 +1106,7 @@ and private renderVarExpr (_subst: SubstMap) (names: Map<IRId, string>) (expr: I
             (callable.Params |> List.map (_.Name))
             @ (captureForwardArgs names callable.Captures)
             |> String.concat ", "
-        let (clause, spec) = closureValueCapture callable.Captures
+        let (clause, spec) = closureValueCapture names allArgs callable.Captures
         $$"""{{clause}}({{paramSig}}){{spec}} { return {{safeName}}({{allArgs}}); }"""
     | _ ->
         match Map.tryFind id names with
@@ -1606,23 +1606,26 @@ and private renderGuardExpr (subst: SubstMap) (names: Map<IRId, string>) (cond: 
 and private renderComposeExpr (subst: SubstMap) (names: Map<IRId, string>) (f: IRExpr) (g: IRExpr) : string =
     // f >> g = [=](auto... args) mutable { return g(f(args...)); }
     // A composition is a closure VALUE like any other (it may be
-    // returned), so it copies what its operands name -- unless one of
-    // them shares a REBOUND binding, which must stay one variable
-    // (closureValueCapture; the type checker keeps such a composition
-    // from escaping). The operands' own captures count: an operand
+    // returned), so it copies what its operands name, but a REBOUND
+    // binding, which must stay one variable (closureValueCaptureOf; the
+    // type checker keeps a composition over a rebound local from
+    // escaping). The operands' own captures count: an operand
     // closure rendered inside the body reads the names it forwards.
     let fStr = exprToCppCore subst names f
     let gStr = exprToCppCore subst names g
     let named =
         [f; g] |> List.collect (fun op ->
-            let caps = ResizeArray<IRId>()
+            let caps = ResizeArray<IRId * string>()
             iterIRExpr (fun e ->
                 match resolveCallable e with
-                | Some c -> c.Captures |> List.iter (fun cap -> caps.Add cap.Id)
+                | Some c -> c.Captures |> List.iter (fun cap -> caps.Add (cap.Id, captureForwardName names cap))
                 | None -> ()) op
-            (collectVarRefsIR op |> Set.toList) @ List.ofSeq caps)
-    let (clause, spec) = closureValueCaptureOf named
-    $$"""{{clause}}(auto... __args){{spec}} { return {{gStr}}({{fStr}}(__args...)); }"""
+            (collectVarRefsIR op |> Set.toList
+             |> List.map (fun id -> (id, Map.tryFind id names |> Option.defaultValue (localVarName id))))
+            @ List.ofSeq caps)
+    let body = $"{gStr}({fStr}(__args...))"
+    let (clause, spec) = closureValueCaptureOf body named
+    $$"""{{clause}}(auto... __args){{spec}} { return {{body}}; }"""
 
 /// The C++ lvalue of a dense element store `arr(i, ..) = v` (the target only).
 /// A rebindable array name whose subscripts may write (rebind it): the
@@ -6055,9 +6058,14 @@ and materializeLuSolveForm (subst: SubstMap) (names: Map<IRId, string>) (varName
 /// back to that copy inside `blade_lu_solve_cm_d`).
 and materializeLuSolveFormWith (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (_elemTypeStr: string) (lExpr: IRExpr) (pExpr: IRExpr) (rExpr: IRExpr) (transposed: bool) (companion: string option) : (string list * MaterializedAlloc list) option =
     // lu_solve(LU, piv, b) -> x with A x = b from the stored factors: x = b,
-    // the pivot swaps applied in step order, the multipliers applied in the
-    // solve form's fused order (k outer, i inner), then the same back
-    // substitution -- bitwise `solve(A, b)`. lu_solve_t solves A^T x = b: with
+    // ALL the pivot swaps in step order, then the multipliers (k outer, i
+    // inner), then the back substitution. The swaps come first because the
+    // factor is stored in LAPACK's layout: a swap at step k also moved the
+    // multipliers of steps 0 .. k-1, so column k holds them in the FINAL row
+    // order (gap G777: swap k and elimination step k interleaved is right only
+    // when no later step swaps). Each cell still gets its updates in step
+    // order, from the same operands as in the solve form, so the result is
+    // bitwise `solve(A, b)`. lu_solve_t solves A^T x = b: with
     // P A = L U, A^T = U^T L^T P, so U^T y = b (forward, divide by the
     // diagonal), L^T w = y (backward, unit diagonal), x = P^T w (the swaps
     // undone in REVERSE step order). Interpreter twin: `luSolveArray`.
@@ -6103,6 +6111,8 @@ and materializeLuSolveFormWith (subst: SubstMap) (names: Map<IRId, string>) (var
                   $$"""for (size_t __sk = 0; __sk < {{nName}}; __sk++) {"""
                   $"    size_t __sp = (size_t){pName}[__sk];"
                   $$"""    if (__sp != __sk) { {{outElemStr}} __sxt = {{varName}}[__sk]; {{varName}}[__sk] = {{varName}}[__sp]; {{varName}}[__sp] = __sxt; }"""
+                  "}"
+                  $$"""for (size_t __sk = 0; __sk < {{nName}}; __sk++) {"""
                   $$"""    for (size_t __si = __sk + 1; __si < {{nName}}; __si++) { {{varName}}[__si] = {{varName}}[__si] - {{lName}}[__si][__sk] * {{varName}}[__sk]; }"""
                   "}"
                   $$"""for (size_t __skk = {{nName}}; __skk > 0; __skk--) {"""

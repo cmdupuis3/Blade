@@ -1,0 +1,16 @@
+// TEST: An imported maker's closures share their module's state and keep their parameter
+// MODULE: Main
+// Gap G778: `gain` is reassigned by `setg` after the closures are made, so they
+// share it; `k` is the maker's parameter, so each closure holds its own copy.
+module Main
+import Cfg
+let s2 = Cfg.scaler(2)
+let s3 = Cfg.scaler(3)
+let w = Cfg.setg(10)
+let a = s2(5)
+let b = s3(5)
+let c = Cfg.offset(1)
+// EXPECT: w = 10
+// EXPECT: a = 100
+// EXPECT: b = 150
+// EXPECT: c = 11

@@ -1541,9 +1541,10 @@ let luArrays (matrix: BladeArray) (outType: IRType) : BladeArray * BladeArray =
     | _ -> raise (ArrayOpUnsupported "lu: output type is not a (LU, piv) tuple")
 
 /// lu_solve[_t](LU, piv, b): the stored factors applied, twin of
-/// materializeLuSolveForm's two native arms (plain: pivots, L, U in the
-/// solve form's fused order, bitwise `solveArray`; transposed: U^T forward,
-/// L^T backward, pivots undone in reverse step order).
+/// materializeLuSolveForm's two native arms (plain: ALL the pivot swaps, then
+/// L, then U -- the stored multipliers are in the final row order, gap G777 --
+/// bitwise `solveArray`; transposed: U^T forward, L^T backward, pivots undone
+/// in reverse step order).
 let luSolveArray (lu: BladeArray) (piv: BladeArray) (rhs: BladeArray) (transposed: bool) (outType: IRType) : BladeArray =
     match outType with
     | ArrayElem outArr ->
@@ -1562,6 +1563,7 @@ let luSolveArray (lu: BladeArray) (piv: BladeArray) (rhs: BladeArray) (transpose
                 let p = pv k
                 if p <> k then
                     let t = x[k] in x[k] <- x[p]; x[p] <- t
+            for k in 0 .. n - 1 do
                 for i in k + 1 .. n - 1 do
                     x[i] <- rnd (x[i] - rnd (l i k * x[k]))
             for kk in n .. -1 .. 1 do

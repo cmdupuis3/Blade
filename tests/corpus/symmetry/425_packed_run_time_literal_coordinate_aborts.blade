@@ -1,0 +1,9 @@
+// TEST: A Literal Coordinate Past A Packed Array Of Run-Time Extent Is Checked (aborts)
+// Gap G751: no static extent judges the literal (formalism 3.10 rule 3), so it is
+// checked when the program runs. K(3, 0) of an antisymmetric K over 3 printed 1.
+// ABORT: BL8006
+let src: Array<Int64 like Idx<5>> = [1, 2, 3, 4, 5]
+let n = reduce(src, (+)) - 12
+let v = (0..n) + 1 |> compute
+let K = method_for(v, v) <@> lambda(x, y) where anticomm(x, y) -> x - y |> compute
+let k = K(3, 0)

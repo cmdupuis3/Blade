@@ -288,6 +288,9 @@ let rec private rawBinOpOperandType (e: IRExpr) : IRType option =
                            | _ -> false) -> rawBinOpOperandType a
     | IRUnaryOp ((IRNeg | IRConj), x) | IRArrayNegate x | IRArrayConjugate x
         when (match rawBinOpOperandType x with Some (ArrayElem _) -> true | _ -> false) -> rawBinOpOperandType x
+    // `!m` over an array operand: the Bool array the rewrite's kernel builds.
+    | IRUnaryOp (IRNot, x) when (match rawBinOpOperandType x with Some (ArrayElem _) -> true | _ -> false) ->
+        rawBinOpOperandType x |> Option.bind (fun t -> arrayBinOpResultType IRAnd t (IRTScalar ETBool))
     | CarriedType ty -> Some ty
     | IRBinOp (IRElementwise, op, l, r, _) ->
         match rawBinOpOperandType l, rawBinOpOperandType r with
@@ -338,7 +341,7 @@ let rec hmArgType (e: IRExpr) : IRType option =
     | Some t -> Some t
     | None ->
         match e with
-        | IRBinOp (IRElementwise, _, _, _, _) -> rawBinOpOperandType e
+        | IRBinOp (IRElementwise, _, _, _, _) | IRUnaryOp (IRNot, _) -> rawBinOpOperandType e
         | IRGuard (_, x) | IRChoice (x, _) | IRFallback (_, x) -> arrayOnly (hmArgType x)
         | IRCompute x -> arrayOnly (hmArgType x)
         // a `<$>` stage over an array (gap G590) is an array of what the stage
@@ -2238,6 +2241,14 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
                     | Some (_, u) -> litAtKey q u
                     | None -> if hasLitPattern q then containsKey 8 t else None)
             | _, u -> if hasLitPattern p then containsKey 8 u else None
+        // The slot each subscript of a read addresses, by tag: a rank-k compact
+        // group read by its coordinates takes k of them.
+        let slotTagsOf (arr: IRExpr) (idxs: IRExpr list) : string option list =
+            match exprTypeIfKnown arr with
+            | Some (ArrayElem at) when idxs.Length > at.IndexTypes.Length ->
+                at.IndexTypes |> List.collect (fun ix -> List.replicate (max 1 ix.Rank) ix.Tag)
+            | Some (ArrayElem at) -> at.IndexTypes |> List.map (_.Tag)
+            | _ -> []
         let checkSpecialized (f: IRCallable) =
             let fname = f.SourceName
             paramTypes.Clear()
@@ -2246,6 +2257,23 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
             iterIRExpr (fun e ->
                 match e with
                 | IRLet (id, v, _) -> letValues[id] <- v
+                | _ -> ()) f.Body
+            // The bounds check on a subscript of a slot of R by a value of R
+            // (Zonk.guardIndex) compares the ordinal with the extent: the position
+            // is what it checks, so its two comparisons are no observation.
+            let boundsChecks = System.Collections.Generic.HashSet<IRExpr>(HashIdentity.Reference)
+            iterIRExpr (fun e ->
+                match e with
+                | IRIndex (arr, idxs, _) ->
+                    let slots = slotTagsOf arr idxs
+                    idxs |> List.iteri (fun k ix ->
+                        match ix with
+                        | IRLet (_, IRConstraintCheck (IRBinOp (_, IRAnd, lo, hi, _), "BL8006", _, _), IRVar _)
+                        | IRLet (_, _, IRLet (_, IRConstraintCheck (IRBinOp (_, IRAnd, lo, hi, _), "BL8006", _, _), IRVar _))
+                                when (keyTag ix).IsSome && List.tryItem k slots = Some (keyTag ix) ->
+                            boundsChecks.Add lo |> ignore
+                            boundsChecks.Add hi |> ignore
+                        | _ -> ())
                 | _ -> ()) f.Body
             let judge (e: IRExpr) =
                 let (ExprShape (children, _)) = e
@@ -2287,10 +2315,7 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
                             match arr with
                             | IRArrayLit (elems, _) -> elems |> List.forall (function IRLit (IRLitInt _) -> true | _ -> false)
                             | _ -> false
-                        let slots =
-                            match exprTypeIfKnown arr with
-                            | Some (ArrayElem at) -> at.IndexTypes |> List.map (_.Tag)
-                            | _ -> []
+                        let slots = slotTagsOf arr idxs
                         idxs |> List.iteri (fun k ix ->
                             match keyTag ix with
                             | Some t when not keyTable && List.tryItem k slots <> Some (Some t) ->
@@ -2321,7 +2346,7 @@ let refuseEnumKeyArithModule (programTypes: IRTypeDef list) (modul: IRModule) : 
                     | _ ->
                         let kind = (Microsoft.FSharp.Reflection.FSharpValue.GetUnionFields(e, typeof<IRExpr>) |> fst).Name
                         refuseIn fname Blade.Ast.noSpan tag $"the operation {kind}"
-            iterIRExpr judge f.Body
+            iterIRExpr (fun e -> if not (boundsChecks.Contains e) then judge e) f.Body
         modul.Functions |> List.filter (fun f -> f.Name.Contains "_HM") |> List.iter checkSpecialized
 
 /// Post-monomorphization: the EMPTY-PACK ARM of an arity-polymorphic function (`| 0 -> 1.0` in `cp(a: Poly<T^1>)`)
@@ -2871,17 +2896,6 @@ let rec private abOperandType e =
         match exprTypeIfKnown e with
         | Some (AnyPrimElem et) -> Some (IRTScalar et)
         | _ -> None
-// The scalar unary ops a generic body applies to a value of its own
-// signature type (`-x`, `sqrt(x)`, `Float64(x)`, `real(x)` over `x: T`):
-// the checker typed each as a SCALAR op on an open variable, and a clone
-// that makes `T` an array must lift it the way the checker lifts the op
-// over a concrete array (TExprArrayNegate / TExprArrayConjugate, the
-// `cos <@> A` map). Left raw, `-arr` and `std::sqrt(arr)` reached g++
-// (BL9002) and the interpreter refused them.
-let private abIsLiftableUnary (uop: IRUnaryOp) =
-    match uop with
-    | IRNeg | IRConj | IRReal | IRImag | IRArg | IRMath _ | IRCast _ -> true
-    | IRNot -> false
 // TRIGGER PRE-SCAN. `rewrite` below fires on exactly three operand-type
 // pairs -- (array, array), (array, scalar), (scalar, array) -- so a module
 // with no array-typed elementwise binop anywhere cannot be changed by this
@@ -2907,9 +2921,8 @@ let private abIsArrayBinOpTrigger (e: IRExpr) : bool =
     // A binary array op lowered before arity specialization may now
     // have a scalar base-case operand. Its original loop shape is stale.
     | IRApp (IRObjectFor _, [IRTuple [_; _]], _) -> true
-    // A scalar unary op over an operand the clone made an array (see the
-    // `rewrite` arm `liftUnary`).
-    | IRUnaryOp (uop, x) when abIsLiftableUnary uop ->
+    // A scalar unary op over an operand the clone made an array (abLiftUnary).
+    | IRUnaryOp (_, x) ->
         (match abOperandType x with
          | Some (ArrayElem _) -> true
          | _ -> false)
@@ -3069,8 +3082,15 @@ let private abRebuildLoweredBroadcast (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
              | _ -> e)
          | _ -> e)
     | _ -> e
-// A scalar unary op over an array operand, lifted (see isLiftableUnary):
-// negation and conjugation take the checker's whole-array nodes; the
+// The scalar unary ops a generic body applies to a value of its own
+// signature type (`-x`, `!x`, `sqrt(x)`, `Float64(x)`, `real(x)` over `x: T`):
+// the checker typed each as a SCALAR op on an open variable, and a clone
+// that makes `T` an array must lift it the way the checker lifts the op
+// over a concrete array (TExprArrayNegate / TExprArrayConjugate, the
+// `cos <@> A` map). Left raw, `-arr` and `std::sqrt(arr)` reached g++
+// (BL9002) and the interpreter refused them; `!arr` answered `false`, the
+// test of the array's pointer (gap G768).
+// Negation and conjugation take the checker's whole-array nodes; the
 // rest map a `lambda(__bx) -> op(__bx)` kernel over the one array, its
 // result element the scalar op's own type.
 let rec private abLiftUnary (ab: ArrayBinOps) (uop: IRUnaryOp) (x: IRExpr) (xt: IRType) (la: IRArrayType) : IRExpr =
@@ -3296,7 +3316,7 @@ let rec private abRewrite (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
             | _ -> e
         | _ -> e
     | IRLet (_, _, IRApp (IRObjectFor _, [ _ ], _)) -> abRebuildLoweredBroadcast ab e
-    | IRUnaryOp (uop, x) when abIsLiftableUnary uop ->
+    | IRUnaryOp (uop, x) ->
         (match abOperandType x with
          | Some ((ArrayElem la) as xt) -> abLiftUnary ab uop x xt la
          | _ -> e)

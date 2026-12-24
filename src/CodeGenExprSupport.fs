@@ -1167,12 +1167,24 @@ let tryGroupRowMap (cppName: string) : string option =
 // ("Seed 2 -- captures"), so a closure never reads a freed pool.
 //
 // A REBOUND capture (`n = n + k`, written by the closure or by its scope)
-// keeps `[&]`: copying it would give the closure its own `n`, silently
-// diverging from the interpreter's shared cell (Interp/Value.fs VClosure).
-// Such a closure is sound only while it cannot outlive the frame, which the
-// type checker enforces (TypeCheckValidate.collectMutCaptureEscapes, BL4005):
-// it may be called, used as a kernel, or let-bound, but never returned,
-// stored, or passed where it could be kept.
+// is taken by reference: copying it would give the closure its own `n`,
+// silently diverging from the interpreter's shared cell (Interp/Value.fs
+// VClosure). The mode is chosen PER NAME (gap G778), by where `n` lives:
+//
+//   - `n` a LOCAL: the type checker keeps the closure inside the scope of `n`
+//     (TypeCheckValidate.collectMutCaptureEscapes, BL4005): it may be called,
+//     used as a kernel, or let-bound, but never returned, stored, or passed
+//     where it could be kept. Everything it captures outlives it, and the
+//     clause is `[&]`.
+//   - `n` a MODULE binding: it lives as long as the program, so the checker
+//     lets the closure escape -- and only `n` may be a reference then. The
+//     other captures (the maker's parameters and lets) die with the maker's
+//     frame and are copied as above: `[=, &n = n] ... mutable`. The
+//     init-capture spells one reference for a main() local, a namespace-scope
+//     object (which a plain `&n` may not name) and a lifted callable's `T& n`
+//     parameter (the reference is to the object, not to the parameter).
+//     One `[&]` for the whole closure read a dead `k` in
+//     `function mk(k) = lambda(x) -> x * k + base` once `base` was reassigned.
 //
 // Element writes into an ARRAY (`a(i) = v`) are not rebinds -- the copied
 // wrapper shares the cells -- so they leave a capture copyable.
@@ -1201,8 +1213,8 @@ let computeReboundVarIds (modul: IRModule) : Set<IRId> =
     // The binding a store REBINDS, walking through fields; None once the walk
     // passes an array subscript (the store lands in shared cells). The type
     // checker's twin (TypeCheckValidate.collectMutCaptureEscapes, storeRoot)
-    // must judge at least these bindings rebound: it refuses the escapes that
-    // this `[&]` cannot survive. A tuple member is stored in its tuple, so a
+    // must judge at least the local ones rebound: it refuses the escapes that
+    // `[&]` cannot survive. A tuple member is stored in its tuple, so a
     // store through `t[0].x` rebinds `t`, as the twin's TExprTupleIndex arm says.
     // WALKER: spine -- follows an assignment target's chain (field, tuple projection, non-array subscript) to the binding it rebinds; default None = "rebinds no captured binding": the store lands in array cells a copied wrapper shares, or the root is an IRParam (no closure captures it by id), or the target is one renderAssignExpr refuses (LVOther), so a by-value capture never misses a write
     let rec storeRoot (e: IRExpr) =
@@ -1223,16 +1235,49 @@ let computeReboundVarIds (modul: IRModule) : Set<IRId> =
     for f in modul.Functions do iterIRExpr visit f.Body
     Set.ofSeq acc
 
-/// The capture clause and lambda specifier of a closure VALUE over a lifted
-/// callable with these captures: `("[=]", " mutable")` when none is rebound,
-/// `("[&]", "")` otherwise (see CLOSURE VALUES CAPTURE BY VALUE).
-let closureValueCaptureOf (ids: IRId list) : string * string =
-    let rebound = (reboundVarIdsCell ()).Value
-    if ids |> List.exists (fun id -> Set.contains id rebound) then ("[&]", "")
-    else ("[=]", " mutable")
+/// The emission state's `Facts.ReboundLocalIds` (CppEmission, CodeGenState.fs).
+let reboundLocalIdsCell () : Set<IRId> ref = (emission ()).Facts.ReboundLocalIds
 
-let closureValueCapture (caps: CaptureInfo list) : string * string =
-    closureValueCaptureOf (caps |> List.map (_.Id))
+/// The bindings of `rebound` that a let inside a function body or inside a module
+/// binding's value introduces. One this misses is captured by name, which is
+/// right for a local too: the set only keeps `[&]` where the checker made it sound.
+let computeReboundLocalIds (modul: IRModule) (rebound: Set<IRId>) : Set<IRId> =
+    if Set.isEmpty rebound then Set.empty else
+    let acc = System.Collections.Generic.HashSet<IRId>()
+    let visit (e: IRExpr) =
+        match e with
+        | IRLet (id, _, _) when rebound.Contains id -> acc.Add id |> ignore
+        | _ -> ()
+    for b in modul.Bindings do iterIRExpr visit b.Value
+    for f in modul.Functions do iterIRExpr visit f.Body
+    Set.ofSeq acc
+
+/// The capture clause and lambda specifier of a closure VALUE whose C++ body is
+/// `body` over these captures, each with the C++ name it has where the closure is
+/// formed: `("[=]", " mutable")` when none is rebound, `("[&]", "")` when a rebound
+/// one is a local (the closure stays in its scope) or when all of them are rebound
+/// module bindings, else `("[=, &n = n]", " mutable")` with the rebound names the
+/// body spells (see CLOSURE VALUES CAPTURE BY VALUE).
+let closureValueCaptureOf (body: string) (caps: (IRId * string) list) : string * string =
+    let rebound = (reboundVarIdsCell ()).Value
+    let locals = (reboundLocalIdsCell ()).Value
+    let (shared, copied) = caps |> List.partition (fun (id, _) -> Set.contains id rebound)
+    if List.isEmpty shared then ("[=]", " mutable")
+    elif List.isEmpty copied || shared |> List.exists (fun (id, _) -> Set.contains id locals) then ("[&]", "")
+    else
+        // Only a name the body spells is captured: a composition's operand may
+        // share a binding this scope has no name for (the operand holds it).
+        let names = shared |> List.map snd |> List.distinct |> List.filter (containsIdentToken body)
+        let refs = names |> List.map (fun n -> $", &{n} = {n}") |> String.concat ""
+        ($"[={refs}]", " mutable")
+
+/// `closureValueCaptureOf` for a forwarding closure over a lifted callable's
+/// captures; `args` is the argument text it forwards (`captureForwardArgs`). A
+/// grouped capture's gk side state is captured beside it, by value.
+let closureValueCapture (names: Map<IRId, string>) (args: string) (caps: CaptureInfo list) : string * string =
+    closureValueCaptureOf args
+        ((caps |> List.map (fun c -> (c.Id, captureForwardName names c)))
+         @ (groupedCaptureGks caps |> List.map (fun gk -> (gk, gkSidecarStem names gk))))
 
 /// Wrapper-emission helper: a local C++ closure mediating between a lifted
 /// function's signature (regular + capture params) and a consumer's expected

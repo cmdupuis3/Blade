@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-598 hand-written IR walkers in src/: 182 in state 2, 395 in state 3, 21 open findings, 0 unclassified.
+601 hand-written IR walkers in src/: 182 in state 2, 398 in state 3, 21 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -83,7 +83,8 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenBinding.fs | `genComputeApplyBinding` | 79 | 3 | evaluator -- forces deferred-name and inline-stage operands, captures and range sources; default = operand kept as named (stored, param, range), safe because IRLift.liftLoopAppOperand hoists every other computed operand |
 | src/CodeGenBinding.fs | `genComputeComposeMethBinding/resolveDeferred` | 7 | 3 | spine -- follows a deferred-alias chain; default = the node, safe because genComputeComposeMethBinding materializes it through genBinding (IRCompute) whatever it is |
 | src/CodeGenBinding.fs | `genComputeBindBinding/resolveDeferred` | 7 | 3 | spine -- follows a deferred-alias chain; default = the node, safe because genComputeBindBinding materializes it through genBinding (IRCompute) / resolveCallable, falling back to a refusal |
-| src/CodeGenBinding.fs | `genComputeGuardBinding` | 216 | 3 | evaluator -- guards a computation (kernel wrap for one map, else materialize then guard per cell); default (isComputation false) = the concrete-array arm, which computes the body via genBinding, same cells |
+| src/CodeGenBinding.fs | `genComputeGuardBinding/joined` | 8 | 3 | spine -- joins the conditions of guards nested directly (inline or a deferred name); default (cond, body) = "the guarded computation", safe because genGuardedComputation then judges it |
+| src/CodeGenBinding.fs | `genGuardedComputation` | 216 | 3 | evaluator -- guards a computation (kernel wrap for one map, else materialize then guard per cell); default (isComputation false) = the concrete-array arm, which computes the body via genBinding, same cells |
 | src/CodeGenBinding.fs | `genCompoundInitBinding` | 287 | 2 | exhaustive (no default arm) |
 | src/CodeGenBinding.fs | `forceDeferredArrayInput` | 73 | 3 | whitelist -- forces a deferred name (an alias through its source first), an inline computation or an inline deferred wrapper into storage; default = the operand is already stored (a name that is not deferred, a literal, a call result, a view of a stored array), and an inline object_for application renders through exprToCppCore, which refuses a loop object used as a value |
 | src/CodeGenBinding.fs | `materializeCompoundOperand` | 17 | 2 | exhaustive (no default arm) |
@@ -267,8 +268,8 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/EmitLlvm.fs | `forceCopyInputs/membersOf` | 5 | finding | K10b-F10 |
 | src/EmitLlvm.fs | `forcePrivatePrereqs` | 19 | finding | K10b-F11 |
 | src/EmitLlvm.fs | `markNamedInWith/walk` | 91 | 2 | generic descent |
-| src/EmitLlvm.fs | `applyRuntimeRanges` | 106 | 3 | evaluator -- reads the operands of one map; default refuses "beside an operand that is not a stored array's name" |
-| src/EmitLlvm.fs | `applyToArr` | 587 | finding | K10b-F11 |
+| src/EmitLlvm.fs | `applyRuntimeRanges` | 108 | 3 | evaluator -- reads the operands of one map; default refuses "beside an operand that is not a stored array's name" |
+| src/EmitLlvm.fs | `applyToArr` | 589 | finding | K10b-F11 |
 | src/EmitLlvm.fs | `emitReduceCore` | 242 | 3 | evaluator -- emits a fold; defaults: the compaction plan not taken -> the general fold, an inline operand consumed by emitArr, accTy from the operand, the rank-1 nest; every other operand shape is refused by name |
 | src/EmitLlvm.fs | `tryOrbitFold` | 41 | 2 | exhaustive (no default arm) |
 | src/EmitLlvm.fs | `forcePrivateOperandInputs/resolve` | 4 | 3 | spine -- follows a still-deferred module name to its value; default e = "not a deferred name", safe because leaves then treat it as one leaf, the same resolution as the C++ collectReduceDeferredCaptureIds.resolve |
@@ -345,7 +346,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/IRLift.fs | `tupleLeavesOf` | 4 | 3 | spine -- flattens nested IRTuple values; default [e] = "a leaf", correct for every non-tuple node (each leaf is then judged by memberMayFailOf) |
 | src/IRLift.fs | `arrayGuardArmOf/leafIsComputation` | 5 | 3 | spine -- strips nested guards to the leaf body; default = the leaf's own judgment (a deferred name, map or wrapper is a computation), safe because a leaf judged a computation leaves the arm as it was |
 | src/IRLift.fs | `ifNeedsOrderedArms/armNeeds` | 5 | 3 | spine -- follows nested `if` arms and tuple arms; default explicitComputeMemberOf / arrayGuardArmOf = the leaf judgment; other arm shapes are audited by Lowering's ifRuleBadRead, which refuses an arm forcing a deferred read |
-| src/IRMono.fs | `rawBinOpOperandType` | 37 | 3 | whitelist -- types a raw elementwise binop through compute/let/carried leaves; default None = "type unknown", safe because hmArgType -> collectHMCallSites / collectHMCallSiteReturnBindings then learn nothing from that arg (no spec; BL6001 at validation) |
+| src/IRMono.fs | `rawBinOpOperandType` | 40 | 3 | whitelist -- types a raw elementwise binop through compute/let/carried leaves; default None = "type unknown", safe because hmArgType -> collectHMCallSites / collectHMCallSiteReturnBindings then learn nothing from that arg (no spec; BL6001 at validation) |
 | src/IRMono.fs | `hmArgType` | 21 | 3 | spine -- follows an array guard / choice / fallback / stage, under compute, to the operand that carries its type; default = the known or raw-binop type, else None = "type unknown", from which a call site learns nothing (BL6001 at validation) |
 | src/IRMono.fs | `foldOperandElem` | 15 | 3 | whitelist -- reads an operand's element through abs/neg/conj/math only; default None = "element unknown", safe |
 | src/IRMono.fs | `learnFromInnerCallsAt` | 189 | 2 | generic descent |
@@ -391,7 +392,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/IRValidate.fs | `validateModule/spine` | 37 | 2 | exhaustive (no default arm) |
 | src/Interp/Core.fs | `shouldDeferBindingIn/leafIsDeferred` | 4 | 3 | spine -- follows a nested `guard` chain to its leaf body; default isDeferredOperand(leaf) = "the leaf's own deferral", safe because shouldDeferBindingIn then mirrors CodeGen computeDeferredIds' guard arm |
 | src/Interp/Core.fs | `groupKeysTypeInScope/scan` | 4 | 2 | generic descent |
-| src/Interp/Core.fs | `evalExpr` | 745 | 3 | evaluator -- interprets every IR node; default raises InterpUnsupported(nodeName) = "not interpreted", safe because test interp / REPL then skip (M0 parity) or fall back to the compiled lane |
+| src/Interp/Core.fs | `evalExpr` | 747 | 3 | evaluator -- interprets every IR node; default raises InterpUnsupported(nodeName) = "not interpreted", safe because test interp / REPL then skip (M0 parity) or fall back to the compiled lane |
 | src/Interp/Core.fs | `evalExpr/leafIsComp` | 4 | 3 | spine -- follows a nested `guard` chain to its leaf body; default isDeferredOperand(leaf) = "the leaf's own deferral", safe because evalExpr's IRGuard arm then mirrors genGuardBinding.leafIsComputation (same list) |
 | src/Interp/Core.fs | `evalApp` | 43 | 2 | exhaustive (no default arm) |
 | src/Interp/Core.fs | `evalTabulatedIndex` | 36 | 3 | evaluator -- evaluates one keyed read; a key it cannot classify as partial is evaluated whole by evalFullTabulatedKey, and any other base raises InterpUnsupported, safe because the differential reports it |
@@ -405,7 +406,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Interp/Loops.fs | `forceExpr` | 63 | 2 | exhaustive (no default arm) |
 | src/Interp/Loops.fs | `forceTreeShaped` | 17 | 2 | exhaustive (no default arm) |
 | src/Interp/Loops.fs | `forceLeaf` | 4 | 2 | exhaustive (no default arm) |
-| src/Interp/Loops.fs | `forceGuard` | 50 | 2 | exhaustive (no default arm) |
+| src/Interp/Loops.fs | `forceGuard` | 61 | 2 | exhaustive (no default arm) |
 | src/Interp/Loops.fs | `resolveContRef` | 7 | 3 | spine -- follows deferred vars to a bind continuation; default e = "end of chain", safe because forceBind then needs resolveCallable to succeed, else raises InterpUnsupported |
 | src/Interp/Loops.fs | `materializeComposeApply` | 156 | 3 | evaluator -- evaluates `>>@` compose-apply; its defaults raise InterpUnsupported or keep the flowing element type, safe because unknown shapes then are refused |
 | src/Interp/Loops.fs | `materializeComposeApply/resolveDef` | 14 | 3 | spine -- follows deferred vars / let-bound loop objects to the composition; default (e, en) = "end of chain", safe because materializeComposeApply then requires IRComposeObj, else raises InterpUnsupported |
@@ -487,10 +488,12 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Lowering.fs | `directCellWrites/visit` | 40 | 3 | channel -- every node through visitTopDown; default () = "no store, call or callable here", and the walk goes on below it |
 | src/Lowering.fs | `detachReturnedStorage/viewOfCall` | 4 | 3 | spine -- the base of a view; default false = "not a view of a call", safe because a view of a name is a view by design |
 | src/Lowering.fs | `detachReturnedStorage/memberHandsOut` | 8 | 3 | spine -- the members of a carrier literal, through selects and blocks; default false = "no such member", safe because a name or a view in a literal shares by design and a carrier CALL is handsOut's |
+| src/Lowering.fs | `detachReturnedStorage/go` | 41 | 3 | spine -- the values a body may return (lets, selects, computes, names bound here, calls); default = one value, judged by the storage it may be |
 | src/Lowering.fs | `detachReturnedStorage/arrays` | 6 | 3 | spine -- the members of a returned tuple or struct literal; default [] = a member with no array (a scalar) |
 | src/Lowering.fs | `detachReturnedStorage/detachMembers` | 15 | 3 | spine -- memberHandsOut's own walk; default = "as written", safe because only a value memberHandsOut admits reaches it |
 | src/Lowering.fs | `detachReturnedStorage/undoneArm` | 8 | 3 | spine -- an arm's let chain to its assignment; default None = "not one assignment", safe because the arms then stay as they are |
 | src/Lowering.fs | `detachReturnedStorage/detachedArm` | 4 | 3 | spine -- the same chain; default false = "no copy was made here" |
+| src/Lowering.fs | `detachReturnedStorage/arm` | 22 | 3 | spine -- nested selects down to their arms; default = the arm as written, safe because only a copy named by `copied` replaces one |
 | src/Lowering.fs | `ownReboundLocals/existing` | 6 | 3 | whitelist -- the arrays an assigned value names; default false = "an array made for the assignment", safe because the assignment then keeps the form it had |
 | src/Lowering.fs | `ownReboundLocals/walk` | 5 | 2 | generic descent |
 | src/Lowering.fs | `splitDeferredBodyReadsModule/admissible` | 11 | 2 | generic descent |

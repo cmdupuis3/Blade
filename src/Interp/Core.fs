@@ -511,6 +511,22 @@ let private isDeferredOperandIn (inner: Set<IRId>) (env: Env) (e: IRExpr) : bool
 let private isDeferredOperand (env: Env) (e: IRExpr) : bool =
     isDeferredOperandIn Set.empty env e
 
+/// May evaluating the guard `guard(cond, body)` write storage (the shared write
+/// analysis, following deferred names through the environment)? Its condition is
+/// then read once, before the body (G762): the C++ lane's genComputeGuardBinding.
+let internal guardMayWrite (env: Env) (cond: IRExpr) (body: IRExpr) : bool =
+    let facts : Blade.Optimize.WriteFacts =
+        { Resolve = resolveCallable
+          OuterLet = (fun id ->
+              match envTryFind env id with
+              | Some { V = VDeferred (e, _) } -> Some e
+              | _ -> None)
+          CopiedLet = (fun _ -> false)
+          UnknownIsWrite = true
+          MovesInto = (fun _ -> None)
+          Callbacks = (fun _ -> None) }
+    Blade.Optimize.exprMayWriteWith facts cond || Blade.Optimize.exprMayWriteWith facts body
+
 let private shouldDeferBindingIn (inner: Set<IRId>) (env: Env) (ty: IRType) (value: IRExpr) : bool =
     let isDeferredOperand (env: Env) (e: IRExpr) = isDeferredOperandIn inner env e
     // Mirror computeDeferredIds' resultIsArray rule: an array-typed combinator is a
@@ -1070,9 +1086,11 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
             // `guard(p, c)` is c where p holds, else the zero-filled array of c's
             // shape and element type -- never a scalar 0.0. The body is read
             // first and the condition after it, as Loops.forceGuard's concrete
-            // arm and the C++ lane's genComputeGuardBinding do.
+            // arm and the C++ lane's genGuardedComputation do; where one of them
+            // may write, the condition is read first (G762), in both lanes too.
+            let first = if guardMayWrite env cond body then Some (toBoolV (evalExpr st env cond)) else None
             let bodyVal = evalExpr st env body
-            if toBoolV (evalExpr st env cond) then bodyVal
+            if (match first with Some p -> p | None -> toBoolV (evalExpr st env cond)) then bodyVal
             else
                 match bodyVal with
                 | VArray a -> VArray (ArrayOps.allocDense a.ElemType a.IndexTypes a.Extents)

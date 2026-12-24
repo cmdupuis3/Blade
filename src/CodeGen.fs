@@ -4035,6 +4035,7 @@ let private installModuleFacts (modul: IRModule) : unit =
     facts.ProgramCallbackArgs.Value <- computeProgramCallbackArgs modul
     facts.ProgramMutableArrayLets.Value <- modul.MutableArrayLets
     facts.ReboundVarIds.Value <- computeReboundVarIds modul
+    facts.ReboundLocalIds.Value <- computeReboundLocalIds modul facts.ReboundVarIds.Value
     // Fresh member proofs use the shared write/retention checker and its tables.
     facts.FreshReturnFacts.Value <- computeFreshReturnFacts modul
     facts.CopyInPlaceMuts.Value <- computeCopyInPlaceMuts modul

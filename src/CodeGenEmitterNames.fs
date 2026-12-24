@@ -78,7 +78,7 @@ let familyPatterns : string list = [
     "__crl#"; "__cuda_@"; "__c#"
     "__dc@_F"; "__dc@_S#"; "__dc@_a"; "__dc@_b"; "__dc@_g#_#"; "__dc@_g#_#_log"; "__dc@_i0"; "__dc@_i1"; "__dc@_j0"; "__dc@_j1"; "__dc@_je"
     "__dc@_n"; "__dc@_p"; "__dc@_p#"; "__dc@_t"; "__dc@_z"; "__dc@_*#"; "__d#"
-    "__epl_acc_*_#"; "__epl_ls_*_#"; "__epl_part_*_#"; "__fb_t*"; "__fb#"; "__fp_@"; "__f#_#"
+    "__epl_acc_*_#"; "__epl_ls_*_#"; "__epl_part_*_#"; "__fb_t*"; "__fb#"; "__fe#"; "__fp_@"; "__f#_#"
     "__gacc#"; "__gk#"; "__gk#__ngroups"; "__gk#__offsets"; "__growj#"; "__g#"; "__hr_@"; "__hrc_@"; "__i#"
     "__jT_*"; "__ja#"; "__jhad_*"; "__jn_*"; "__jn@_#"; "__jpart#_*"; "__jp#_*"; "__jr#_#"; "__jshr#"
     "__jsrc#_*"; "__jx#"; "__kv#"; "__launch_@"; "__launch_@_begin"; "__launch_@_end"; "__lb#_#"; "__match_#"

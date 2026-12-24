@@ -856,6 +856,17 @@ and private forceGuard (st: InterpState) (env: Env) (cond: IRExpr) (body: IRExpr
     let (resolved, innerWrappers, renv) = resolveComp st env body []
     // innermost first: the body's own stages, then the ones around the guard
     let allWrappers = innerWrappers @ wrappers
+    // THE CONDITION IS ONE VALUE, read before the body it selects (G762, the C++
+    // lane's genComputeGuardBinding): folded into the kernel it would be read
+    // once per cell, so where it or the body may write it is evaluated here. A
+    // guard directly under this one is `guard(p && q, c)` (formalism 10.4).
+    let nested = resolved.IsIRGuard
+    if (nested || not cond.IsIRLit) && Core.guardMayWrite renv cond resolved then
+        let p = isNonZero (Core.evalExpr st env cond)
+        match resolved with
+        | IRGuard (q, c) -> forceGuard st renv (if p then q else IRLit (IRLitBool false)) c allWrappers
+        | _ -> forceGuard st env (IRLit (IRLitBool p)) body wrappers
+    else
     match resolved with
     | IRApplyCombinator info0 ->
         // a non-Reynolds kernel takes the stage stack first (the guard's zero

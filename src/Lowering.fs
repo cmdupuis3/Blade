@@ -8498,6 +8498,12 @@ let private callableWriteTable (wj: WriteJudgment) (allFuncs: IRCallable list) :
                 changed <- true
     table
 
+/// How a callable hands back an array its caller lent it for writing, over the values it may return
+/// (detachReturnedStorage's `handBack`): as itself, or as a value the caller owns with no copy made yet.
+type private HandBack = { Plain: bool; Asked: bool }
+let private neverHandedBack : HandBack = { Plain = false; Asked = false }
+let private joinHandBack (a: HandBack) (b: HandBack) : HandBack = { Plain = a.Plain || b.Plain; Asked = a.Asked || b.Asked }
+
 let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (modules: IRModule list) : IRModule list =
     // `t.v` is typed through the program's struct declarations, which no earlier
     // step has registered (IRLift does it per module, later)
@@ -8649,8 +8655,59 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
             let own = boundInside e
             let held = ids |> Set.filter (fun id -> not (own.Contains (carrierOr id)))
             if held.IsEmpty then None else Some { noWrites with Cells = held }
+    // HOW A CALLABLE HANDS BACK AN ARRAY ITS CALLER LENT IT (gap G758): `Plain`, the
+    // parameter itself, so the result IS the caller's array; or `Asked`, a value that
+    // is the caller's own (formalism 2.7) with no copy made for it yet: `x |> compute`,
+    // `x(1) |> compute`, the result of a callee that asks, or that was not lent the
+    // array for writing, a name bound to an `if` or `match`. New storage is neither, and so is a name already bound to a
+    // copy (`let c = x |> compute`, `let c = x`).
+    let handBack (c: IRCallable) (e: IRExpr) : HandBack =
+        // WALKER: spine -- the values a body may return (lets, selects, computes, names bound here, calls); default = one value, judged by the storage it may be
+        let rec go (calls: Set<IRId>) (names: Set<IRId>) (c: IRCallable) (asked: bool) (e: IRExpr) : HandBack =
+            StackGuard.check "returned storage" Blade.Ast.noSpan
+            let mut = wjMutPositions wj c
+            let lentHere = c.Params |> List.indexed |> List.filter (fst >> mut.Contains) |> List.map (fun (_, p) -> p.VarId) |> Set.ofList
+            let value (asked: bool) =
+                match swStorageOf wj.Walk 48 (Some c) e with
+                | None -> { Plain = true; Asked = false }
+                | Some ids ->
+                    let existing = ids |> Set.filter (fun id -> wj.Walk.ParamOwners.ContainsKey id || not (wjOwnedBy wj c id))
+                    if existing.IsEmpty then neverHandedBack
+                    elif not asked && Set.isSubset existing lentHere then { Plain = true; Asked = false }
+                    else { Plain = false; Asked = true }
+            let all (es: IRExpr list) = es |> List.fold (fun acc x -> joinHandBack acc (go calls names c asked x)) neverHandedBack
+            match e with
+            | IRCompute x -> go calls names c true x
+            | IRLet _ -> go calls names c asked (snd (IRLift.peelLetChain e))
+            | IRIf (_, a, b) -> all [ a; b ]
+            | IRMatch (_, cases) -> all (cases |> List.map _.Body)
+            | IRVar (id, _) when not asked && not (names.Contains id) && not (wj.Walk.ParamOwners.ContainsKey id)
+                                 && wjOwnedBy wj c id && wj.Walk.Lets.ContainsKey id ->
+                let held = wj.Walk.Lets[id] :: (match wj.Walk.Rebinds.TryGetValue id with | true, vs -> List.ofSeq vs | _ -> [])
+                held |> List.fold (fun acc v ->
+                    let copied =
+                        swIsProvedCopy wj.Walk id v
+                        || (match computedName v with Some (src, _) -> not (setup.Deferred.Contains src) | None -> false)
+                    // a bound `if` / `match` value is this callable's own (formalism 2.7):
+                    // its caller owns what it returns, as after a `|> compute`
+                    let select = match snd (IRLift.peelLetChain v) with IRIf _ | IRMatch _ -> true | _ -> false
+                    if copied then acc else joinHandBack acc (go calls (names.Add id) c select v)) neverHandedBack
+            | IRApp (f, args, _) ->
+                (match wj.Walk.Resolve f with
+                 | Some g when not (calls.Contains g.Id) && args.Length = g.Params.Length ->
+                    let given = go (calls.Add g.Id) Set.empty g false g.Body
+                    let lentOn =
+                        if not given.Plain then neverHandedBack
+                        else
+                            let lent = wjMutPositions wj g
+                            all (args |> List.indexed |> List.filter (fun (i, a) -> lent.Contains i && wj.Walk.HoldsStorage a) |> List.map snd)
+                    if given.Asked then joinHandBack lentOn (value true) else lentOn
+                 | _ -> value asked)
+            | _ -> value asked
+        go (Set.singleton c.Id) Set.empty c false e
     // Is every storage the callable may return here one its caller lent it for
-    // writing? `part` picks one member of a returned tuple or struct literal.
+    // writing, handed back as itself? `part` picks one member of a returned tuple
+    // or struct literal.
     let lent (part: (IRExpr -> IRExpr option) option) (e: IRExpr) =
         let lentOnly (c: IRCallable) (e: IRExpr) =
             match swStorageOf wj.Walk 48 (Some c) e with
@@ -8659,6 +8716,7 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
                 let mine = c.Params |> List.indexed |> List.filter (fst >> mut.Contains) |> List.map (fun (_, p) -> p.VarId) |> Set.ofList
                 let outside = ids |> Set.filter (fun id -> wj.Walk.ParamOwners.ContainsKey id || not (wjOwnedBy wj c id))
                 not outside.IsEmpty && Set.isSubset outside mine
+                && (let back = handBack c e in back.Plain || not back.Asked)
             | None -> false
         match bare e with
         | IRApp (f, _, _) ->
@@ -8919,6 +8977,66 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
             | IRAssign _ -> n
             | _ when isSite n -> detachOperands keptByCallee owner n
             | _ -> n) root
+    // A CALLABLE THAT SHARES IN ONE ARM AND COPIES IN ANOTHER, `if k > 0 then x else x |> compute`
+    // (gap G758): its caller cannot tell which it got, so the copy is made here, ahead of the select and
+    // after its condition, and the arm names it. Only an arm that is a computed name, or a view of one at
+    // literal positions, with nothing between it and the select that calls, writes or binds: reading it
+    // early cannot fail and reads the same cells. (An arm of another form stays as it is: gap G795.)
+    let copyAskedArms (c: IRCallable) (body: IRExpr) : IRExpr =
+        let (lets, tail) = IRLift.peelLetChain body
+        let select = match tail with IRIf _ | IRMatch _ -> isArr tail | _ -> false
+        if not select || (wjMutPositions wj c).IsEmpty then body
+        else
+        let back = handBack c c.Body
+        if not (back.Plain && back.Asked) then body
+        else
+        let quiet (e: IRExpr) = not (existsIRExpr (fun n -> match n with IRApp _ | IRAssign _ | IRLet _ -> true | _ -> false) e)
+        let bound = ResizeArray<IRId * IRType * IRExpr>()
+        // a name in scope ahead of the select (a pattern variable of an arm is not)
+        let ahead (id: IRId) =
+            not (setup.Deferred.Contains id)
+            && (c.Params |> List.exists (fun p -> p.VarId = id) || lets |> List.exists (fun (l, _, _) -> l = id))
+        let copied (arm: IRExpr) =
+            match arm, bare arm with
+            | IRCompute _, (IRVar (id, _) as name) when isArr name && ahead id -> Some name
+            | IRCompute _, (IRIndex (IRVar (id, _), at, _) as view)
+                when isArr view && ahead id && at |> List.forall (function IRLit (IRLitInt _) -> true | _ -> false) -> Some view
+            | _ -> None
+        // WALKER: spine -- nested selects down to their arms; default = the arm as written, safe because only a copy named by `copied` replaces one
+        let rec arm (e: IRExpr) : IRExpr =
+            match copied e with
+            | Some source ->
+                let ty = typeOf source
+                // (a `let` of a view is a view: the copy is of its name)
+                let name =
+                    match source with
+                    | IRVar _ -> source
+                    | _ ->
+                        let shared = builder.FreshId()
+                        bound.Add ((shared, ty, source))
+                        IRVar (shared, ty)
+                let copy = builder.FreshId()
+                copies.Add copy |> ignore
+                bound.Add ((copy, ty, name))
+                IRVar (copy, ty)
+            | None ->
+                match e with
+                | IRIf (cond, a, b) when quiet cond -> let a' = arm a in IRIf (cond, a', arm b)
+                | IRMatch (scrut, cases) when quiet scrut && cases |> List.forall (fun k -> k.Guard |> Option.forall quiet) ->
+                    IRMatch (scrut, cases |> List.map (fun k -> { k with Body = arm k.Body }))
+                | _ -> e
+        // the outer condition runs first, whatever it does
+        let first (cond: IRExpr) =
+            if quiet cond then [], cond
+            else let id, ty = builder.FreshId(), typeOf cond in [ (id, ty, cond) ], IRVar (id, ty)
+        let (before, tail') =
+            match tail with
+            | IRIf (cond, a, b) -> let (l, cond') = first cond in (l, (let a' = arm a in IRIf (cond', a', arm b)))
+            | IRMatch (scrut, cases) when cases |> List.forall (fun k -> k.Guard |> Option.forall quiet) ->
+                let (l, scrut') = first scrut
+                (l, IRMatch (scrut', cases |> List.map (fun k -> { k with Body = arm k.Body })))
+            | _ -> ([], tail)
+        if bound.Count = 0 then body else IRLift.wrapLets (lets @ before @ List.ofSeq bound) tail'
     // Every later module-level statement, for each module binding in run order.
     let later =
         lazy (
@@ -8956,7 +9074,7 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
                     else [ shared; { b with Value = IRVar (shared.Id, b.Type); IsMutable = true } ])
         let functions =
             m.Functions |> List.map (fun f ->
-                let body = rewrite (Some f) f.Body
+                let body = rewrite (Some f) f.Body |> copyAskedArms f
                 if obj.ReferenceEquals (body, f.Body) then f else { f with Body = body })
         { m with
             Bindings = bindings; Functions = functions

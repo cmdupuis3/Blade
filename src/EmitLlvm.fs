@@ -965,11 +965,14 @@ and private KArg =
 /// such a binding (`materializeExpr`, whole-array rebinding) outlives the
 /// scope and is kept by nulling its slot at the escape site.
 /// A counted loop being emitted (emitCountedLoopTo), for the private memo's
-/// HOISTED FILL (decision 6, L30 item 5): where its preheader ends (the body
+/// HOISTED FILL (decision 6, L30 item 5) and the outer operand reads of a
+/// writing kernel (readAtOwnLevel): where its preheader ends (the body
 /// list and the index of its `br` to the header), its trip count, its body's
 /// first block, and the slots already filled at its head.
 and private HoistFrame =
     { Body: ResizeArray<string>
+      /// The register its body reads the counter from ("" until it is named).
+      mutable Counter: string
       mutable InsertAt: int
       Trip: string
       BodyBlock: string
@@ -2537,11 +2540,12 @@ let private emitCountedLoopTo (c: Ctx) (bound: string) (body: string -> unit) : 
     let lCond = freshLbl c "loop.cond"
     let lBody = freshLbl c "loop.body"
     let lEnd = freshLbl c "loop.end"
-    let frame = { Body = c.Fn.Body; InsertAt = c.Fn.Body.Count; Trip = bound; BodyBlock = lBody; Filled = Dictionary(); Tainted = false }
+    let frame = { Body = c.Fn.Body; Counter = ""; InsertAt = c.Fn.Body.Count; Trip = bound; BodyBlock = lBody; Filled = Dictionary(); Tainted = false }
     c.Scope.HoistFrames.Add frame
     ln c (sprintf "br label %%%s" lCond)
     lbl c lCond
     let i = freshReg c
+    frame.Counter <- i
     ln c ($"{i} = load i64, ptr {iv}")
     let t = freshReg c
     ln c (renderCmp { Dest = t; Kind = "icmp"; Pred = "slt"; Ty = ScI64; Lhs = i; Rhs = bound })
@@ -3586,6 +3590,58 @@ let private emitSimplexR (c: Ctx) (r: int) (n: int64) (strict: bool) (tile: int6
     | Some b, 2 -> emitSimplex2 c n strict (Some b) onBlock (fun i p off -> body [ i; p ] off)
     | Some _, _ ->
         refuse ($"a BLOCKED rank-{r} simplex (the blocked schedule is rank-2 only; the serial rank-{r} nest is supported)")
+
+/// Emit `emit`'s code at the HEAD of the open loop `f` (its preheader), with
+/// only the pool scopes open there in force, and move every recorded position
+/// past it. No statement hoist runs inside: it would index the side list.
+let private emitAtLoopHead (c: Ctx) (f: HoistFrame) (emit: unit -> 'T) : 'T =
+    let outer = c.Fn.Body
+    let inner = c.Scope.PoolScopes |> Seq.filter (fun s -> s.At > f.InsertAt) |> List.ofSeq
+    c.Scope.PoolScopes.RemoveAll(fun s -> s.At > f.InsertAt) |> ignore
+    let stmtStart = c.Stmt.StmtStart
+    let side = ResizeArray<string>()
+    c.Fn.Body <- side
+    c.Stmt.StmtStart <- -1
+    let result =
+        try emit ()
+        finally
+            c.Fn.Body <- outer
+            c.Stmt.StmtStart <- stmtStart
+            for s in inner do c.Scope.PoolScopes.Add s
+    let k = side.Count
+    outer.InsertRange(f.InsertAt, side)
+    for s in c.Scope.PoolScopes do
+        if s.At > f.InsertAt then s.At <- s.At + k
+    if c.Stmt.StmtStart > f.InsertAt then c.Stmt.StmtStart <- c.Stmt.StmtStart + k
+    for g in c.Scope.HoistFrames do
+        if not (obj.ReferenceEquals(g, f)) && obj.ReferenceEquals(g.Body, outer) && g.InsertAt > f.InsertAt then g.InsertAt <- g.InsertAt + k
+    f.InsertAt <- f.InsertAt + k
+    result
+
+/// AN OUTER PARAMETER IS BOUND ONCE PER CELL OF ITS OWN LEVEL (G760). A map's
+/// producer runs once per cell of the whole nest, so its operand reads stand in
+/// the innermost body. For a kernel that may write (`writes`, the shared write
+/// analysis) an operand peeled at levels `.. last`, above the innermost one, is
+/// read where the C++ nest and the interpreter read it: at the head of the loop
+/// of level `last + 1`, which runs once per cell of level `last`. Read per inner
+/// cell it saw what the kernel wrote in between. A kernel that writes nothing
+/// keeps the read in its body.
+///
+/// `idxs` is the cell being produced, one coordinate per level. The read may
+/// move only when level `last + 1` is a loop open here and the coordinates
+/// before it are counters of loops around that one (or literals): any other
+/// consumer order is refused, and the C++ lane takes the program.
+let private readAtOwnLevel (c: Ctx) (writes: Lazy<bool>) (idxs: Val list) (last: int) (read: unit -> Val) : Val =
+    if last + 1 >= idxs.Length || not writes.Value then read ()
+    else
+        let frames = c.Scope.HoistFrames |> List.ofSeq
+        let openAt (v: Val) =
+            frames |> List.tryFindIndex (fun f -> f.Counter = v.Reg && obj.ReferenceEquals(f.Body, c.Fn.Body))
+        match openAt (idxs[last + 1]) with
+        | Some at when idxs |> List.take (last + 1) |> List.forall (fun v ->
+                            not (v.Reg.StartsWith "%") || (openAt v |> Option.exists (fun k -> k < at))) ->
+            emitAtLoopHead c (frames[at]) read
+        | _ -> refuse "a kernel that may write, under a consumer that does not walk its cells level by level (an outer parameter is bound once per cell of its own level)"
 
 /// Enumerate a whole shape's STORAGE coordinates, innermost group last,
 /// handing the body the coordinates and the pool offset. Dense groups are
@@ -8715,17 +8771,8 @@ and private hoistedFillRead (c: Ctx) (p: Blade.OptimizePlans.PrivateMemoPlan) (f
              c.Out.Globals.Add($"{slot} = internal global ptr null")
              c.Out.Globals.Add($"{flag} = internal global i1 false")
          memoCensus c p ($"applied (llvm, {Blade.OptimizePrivateMemo.fillModeName p.FillMode}: the fill is hoisted to the head of the traversal that reads the slot in every cell -- one flag test per traversal, none inside it)")
-         // emit the guarded fill into a side list, with only the scopes open
-         // at the loop's head, and no statement hoist (it would index the side list)
-         let outer = c.Fn.Body
-         let inner = c.Scope.PoolScopes |> Seq.filter (fun s -> s.At > f.InsertAt) |> List.ofSeq
-         c.Scope.PoolScopes.RemoveAll(fun s -> s.At > f.InsertAt) |> ignore
-         let stmtStart = c.Stmt.StmtStart
-         let side = ResizeArray<string>()
-         c.Fn.Body <- side
-         c.Stmt.StmtStart <- -1
          let result =
-             try
+             emitAtLoopHead c f (fun () ->
                  let t = freshReg c
                  ln c (renderCmp { Dest = t; Kind = "icmp"; Pred = "sgt"; Ty = ScI64; Lhs = f.Trip; Rhs = "0" })
                  let fl = freshReg c
@@ -8750,21 +8797,7 @@ and private hoistedFillRead (c: Ctx) (p: Blade.OptimizePlans.PrivateMemoPlan) (f
                  lbl c lJoin
                  let q = freshReg c
                  ln c ($"{q} = load ptr, ptr {slot}")
-                 { a with Src = APool q }
-             finally
-                 c.Fn.Body <- outer
-                 c.Stmt.StmtStart <- stmtStart
-                 for s in inner do c.Scope.PoolScopes.Add s
-         // splice the side list in at the loop's head and move every recorded
-         // position past it
-         let k = side.Count
-         outer.InsertRange(f.InsertAt, side)
-         for s in c.Scope.PoolScopes do
-             if s.At > f.InsertAt then s.At <- s.At + k
-         if c.Stmt.StmtStart > f.InsertAt then c.Stmt.StmtStart <- c.Stmt.StmtStart + k
-         for g in c.Scope.HoistFrames do
-             if not (obj.ReferenceEquals(g, f)) && obj.ReferenceEquals(g.Body, outer) && g.InsertAt > f.InsertAt then g.InsertAt <- g.InsertAt + k
-         f.InsertAt <- f.InsertAt + k
+                 { a with Src = APool q })
          f.Filled[p.MapId] <- result
          Some result)
     | _ -> None
@@ -9829,6 +9862,7 @@ and private applyRuntimeRanges (c: Ctx) (info: ApplyInfo) (cl: IRCallable) (cg: 
             match Blade.IR.stripUnits info.OutputType with
             | ArrayElem arr -> requireScalar "a combinator's element" arr.ElemType
             | t -> requireScalar "a combinator's result" t
+    let mapWrites = lazy (Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues (IRApplyCombinator info))
     { Elem = elem; Groups = levelGroups; RowOpBytes = 0L
       Src = AVirt (fun c2 idxs ->
         operands |> List.iteri (fun pos o ->
@@ -9838,7 +9872,8 @@ and private applyRuntimeRanges (c: Ctx) (info: ApplyInfo) (cl: IRCallable) (cg: 
                 for (li, el) in mine do
                     bindKernelParam c2 (paramOf el) (KScalar (addI64 c2 (idxs[li]) { Reg = start; Ty = ScI64 }))
             | Choice2Of2 v ->
-                let cell = readCell c2 v (mine |> List.map (fun (li, _) -> idxs[li]))
+                let last = mine |> List.map fst |> List.max
+                let cell = readAtOwnLevel c2 mapWrites idxs last (fun () -> readCell c2 v (mine |> List.map (fun (li, _) -> idxs[li])))
                 bindKernelParam c2 (paramOf (snd (List.head mine))) (KScalar cell))
         coerce c2 elem (withHoistKernel c2 cl cg.KernelExpr (fun () -> withPrivateBody c2 cl (fun () -> withKernelScope c2 cl.RetType cg.KernelParams (fun () -> emitExpr c2 cg.KernelExpr))))) }
 
@@ -10368,15 +10403,17 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                     let rawAxis =
                         [ for g in a.Groups do
                             for k in 0 .. grpRank g - 1 -> (grpCompact g && k > 0) ]
-                    let myIdxs =
+                    let myIdxs () =
                         mine |> List.mapi (fun d (li, _) ->
                             if d < rawAxis.Length && rawAxis[d] then idxs[li]
                             else absoluteAt c2 li idxs)
                     let arg =
-                        if (List.length myIdxs < a.Rank) <> rowOperands[pos] then
+                        if (List.length mine < a.Rank) <> rowOperands[pos] then
                             refuse "an apply whose scalar/array kernel argument disagrees with its input-rank metadata"
-                        if List.length myIdxs = List.length a.Extents then KScalar (readCell c2 a myIdxs)
-                        elif List.length myIdxs < List.length a.Extents then KArray (rowView c2 a myIdxs)
+                        if List.length mine = List.length a.Extents then
+                            let last = mine |> List.map fst |> List.max
+                            KScalar (readAtOwnLevel c2 consumerWrites idxs last (fun () -> readCell c2 a (myIdxs ())))
+                        elif List.length mine < List.length a.Extents then KArray (rowView c2 a (myIdxs ()))
                         else refuse "a loop nest that peels more levels than the array has"
                     match paramOf el0.ParamVarId with
                     | Some p -> bind p arg

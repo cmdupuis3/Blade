@@ -1,0 +1,24 @@
+// TEST: Guard Condition Is Read Before The Body Writes
+// Gap G762, the other half: the guarded map's kernel writes what the condition
+// reads. The condition is read once, before the map runs, so `kept` is whole (it
+// was [1, 2, 0, 0]). Guards nested directly are one guard, `guard(p && q, c)`:
+// the outer condition is read first (`outer`), and where it is false the map
+// under the inner one runs no cell (`idle`).
+type I = Idx<4>
+let y: Array<Int64 like I> = [1, 2, 3, 4]
+let yes: Bool = true
+let no: Bool = false
+let mut open_now: Bool = true
+let kept = guard(open_now, method_for(y) <@> lambda(v) -> { open_now = v < 2; v }) |> compute
+let mut m: Int64 = 0
+let nested = guard(y(0) == 1, guard(m < 2, method_for(y) <@> lambda(v) -> { m = m + 1; v })) |> compute
+let outer = guard(m == 4, guard(yes, method_for(y) <@> lambda(v) -> { m = m + 1; v })) |> compute
+let mut runs: Int64 = 0
+let idle = guard(no, guard(yes, method_for(y) <@> lambda(v) -> { runs = runs + 1; v })) |> compute
+// EXPECT: open_now = false
+// EXPECT: kept = [1, 2, 3, 4]
+// EXPECT: nested = [1, 2, 3, 4]
+// EXPECT: outer = [1, 2, 3, 4]
+// EXPECT: m = 8
+// EXPECT: idle = [0, 0, 0, 0]
+// EXPECT: runs = 0

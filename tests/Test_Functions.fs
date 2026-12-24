@@ -110,8 +110,10 @@ let runFactoryFlattenTests () : BlockResult =
 //
 // A closure VALUE copies its captures (`[=] ... mutable`) so it can outlive
 // the frame that made it; a consumer-local kernel wrapper keeps `[&]`; a
-// closure sharing a REBOUND binding keeps `[&]` (the type checker keeps it from
-// escaping). The corpus pins the values (functions/330-340); only the emitted
+// closure sharing a REBOUND local keeps `[&]` (the type checker keeps it from
+// escaping); one sharing a REBOUND module binding references that binding and
+// copies the rest (gap G778). The corpus pins the values (functions/330-340,
+// 1616-1618); only the emitted
 // text shows which capture each site chose -- a `[&]` closure over a live
 // frame prints the same numbers as a `[=]` one.
 //
@@ -280,6 +282,24 @@ let runClosureCaptureEmissionTests () : BlockResult =
             ""
     | Error e ->
         check "closure capture source lowers + generates" false e
+    // Gap G778: a reassigned MODULE binding is shared, the maker's parameter copied.
+    let shared =
+        "let mut base: Int64 = 1\n"
+        + "base = 2\n"
+        + "function mk(k: Int64) = lambda(x: Int64) -> x * k + base\n"
+        + "let plus = lambda(x: Int64) -> x + base\n"
+        + "let r = mk(4)(1) + plus(1)\n"
+    match cppOf "closure_capture_module" shared with
+    | Ok cpp ->
+        let lines = cpp.Split('\n') |> Array.map _.Trim()
+        let ret = lines |> Array.tryFind (fun l -> l.StartsWith "return [" && l.Contains "return __lambda_") |> Option.defaultValue "<no such line>"
+        check "a returned closure references a reassigned module binding and copies the rest"
+            (ret.StartsWith "return [=, &base = base](int64_t x) mutable {") ret
+        let plus = lines |> Array.tryFind (fun l -> l.Contains " plus = [") |> Option.defaultValue "<no such line>"
+        check "a closure over nothing but a reassigned module binding keeps [&]"
+            (plus.Contains " plus = [&](int64_t x) {") plus
+    | Error e ->
+        check "module-binding closure capture source lowers + generates" false e
     callableEmissionChecks check
     { Block = "Closure Capture Emission"
       Passed = passed

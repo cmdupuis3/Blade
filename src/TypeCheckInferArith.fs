@@ -88,9 +88,28 @@ let rec inferUnaryOp ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
         // swapping the operands transposes instead.
         | OpNeg, ArrayElem _ ->
             Ok (mkTyped (TExprArrayNegate tOp) tOp.Type)
+        // `!` over an ARRAY of Bools is NOT of each cell (formalism 2.4, 6.1),
+        // as `&&` / `||` / `==` are elementwise: re-synthesized as the map
+        // `(method_for(m) <@> lambda(b) -> !b) |> compute`, the way `cos(A)`
+        // is (gap G768: typed one Bool, it reached g++ as `!` of the array's
+        // pointer, so NOT of a mask selected nothing).
+        | OpNot, _ when (match IR.stripUnits (env.Shared.Subst.Resolve tOp.Type) with ArrayElem _ -> true | _ -> false) ->
+            let sp = operand.Span
+            let param : LambdaParam = { Name = "__notv"; Type = None; Default = None; NameSpan = noSpan }
+            let body = mkExpr sp (ExprUnaryOp (OpNot, mkExpr sp (ExprVar "__notv")))
+            inferExpr env (mkExpr sp (ExprCompute (mkExpr sp (ExprBinOp (Elementwise, OpApply,
+                mkExpr sp (ExprMethodFor [ operand ]),
+                mkExpr sp (ExprLambda ([ param ], None, body)))))))
         | _ ->
             let resTy = match op with
-                        | OpNot -> IRTScalar ETBool
+                        // An operand still OPEN in a generic body (`x: T`, a
+                        // caret `m: T^1`): "the operand's shape with element
+                        // Bool", the rule of `x && true`; each array instance
+                        // is lifted after monomorphization (IRMono.abLiftUnary).
+                        | OpNot ->
+                            let boolT = IRTScalar ETBool
+                            let tTrue = mkTypedSpan (TExprLit (LitBool true)) boolT operand.Span
+                            arithResultType env boolT OpAnd Elementwise (env.Shared.Subst.Resolve tOp.Type) boolT tOp tTrue true
                         | OpNeg -> tOp.Type
                         | OpConj -> tOp.Type
                         // OpReal/OpImag project a complex to its component

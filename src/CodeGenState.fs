@@ -476,6 +476,9 @@ type internal EmissionFacts =
       GroupedCaptureFacts: Map<IRId, IRId> ref
       /// See the note at `reboundVarIdsCell` in CodeGenExprSupport.fs.
       ReboundVarIds: Set<IRId> ref
+      /// The rebound bindings that are LOCAL (a let inside a function body or inside
+      /// a module binding's value): see closureValueCaptureOf in CodeGenExprSupport.fs.
+      ReboundLocalIds: Set<IRId> ref
       /// The PARAMETER ids of the program's source functions (lifted kernel lambdas
       /// excluded: their parameters are cells of the operands they peel). Shape
       /// monomorphization copies one argument's literal extent onto another
@@ -924,6 +927,7 @@ let internal newCppEmission () : CppEmission =
             ProgramMutableArrayLets = ref Set.empty
             GroupedCaptureFacts = ref Map.empty
             ReboundVarIds = ref Set.empty
+            ReboundLocalIds = ref Set.empty
             FunctionParamIds = ref Set.empty
             ExtentsOnlyGroupBys = ref Set.empty
             OwnedMoveAssigns = ref Map.empty

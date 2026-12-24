@@ -1989,6 +1989,12 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                       | _ -> ())
                  | TExprMatch (scr, cases) when cases |> List.exists (fun c -> hasLitPat c.Pattern) ->
                      note "a literal pattern" scr
+                 // A SUBSCRIPT names a cell by its written value (formalism 3.10),
+                 // and the read is judged once, in this body: an instance at the
+                 // EnumIdx would hand it positions (gap G750).
+                 | TExprIndex (arr, idxs, _) | TExprApp (arr, idxs)
+                         when (match env.Shared.Subst.Resolve arr.Type with ArrayElem _ -> true | _ -> false) ->
+                     idxs |> List.iter (note "a subscript")
                  | _ -> ())
                 typedExprChildren e |> List.iter walk
             walk tBody

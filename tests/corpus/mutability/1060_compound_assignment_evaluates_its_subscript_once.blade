@@ -1,0 +1,20 @@
+// TEST: A Compound Assignment Evaluates Its Subscript Once
+// Gap G761. `a(nx()) += 5` was read as `a(nx()) = a(nx()) + 5`: it read cell 0 and
+// wrote cell 1, in every lane. The target's subscripts are evaluated once, first, in
+// their written order; then the cell is read, then the value, then the store runs.
+let mut a: Array<Int64 like Idx<4>> = [10, 20, 30, 40]
+let mut n: Int64 = -1
+function nx() -> Int64 = { n = n + 1; n }
+a(nx()) += 5
+a(nx()) *= 3
+a(nx()) -= 4
+a(nx()) /= 8
+// rank 2: only the call is bound, the literal stays
+let mut g: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+let mut m: Int64 = 0
+function ny() -> Int64 = { m = m + 1; m % 2 }
+g(ny(), 0) += 100
+// EXPECT: a = [15, 60, 26, 5]
+// EXPECT: n = 3
+// EXPECT: g = [[1, 2, 3], [104, 5, 6]]
+// EXPECT: m = 1

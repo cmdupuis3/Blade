@@ -1,0 +1,15 @@
+// TEST: An Antisymmetric Array Over Labels, Integer And Text
+// Gap G752: with labels past the extent `K(1, 3)` read stray memory; a text
+// label's second coordinate never compiled (BL9002).
+type R = EnumIdx<[3, 1, 2]>
+let v: Array<Int64 like R> = [30, 10, 25]
+let K = method_for(v, v) <@> lambda(x, y) where anticomm(x, y) -> x - y |> compute
+let a = K(1, 3)
+// EXPECT: a = -20
+let b = K(3, 2)
+// EXPECT: b = 5
+type P = EnumIdx<["a", "b", "c"]>
+let q: Array<Float64 like P> = [1.5, 2.5, 4.0]
+let L = method_for(q, q) <@> lambda(x, y) where anticomm(x, y) -> x - y |> compute
+let l = L("b", "a")
+// EXPECT: l = 1.0

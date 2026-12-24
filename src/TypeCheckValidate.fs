@@ -1030,6 +1030,18 @@ let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : Comp
                 Span = at a; Context = []; Code = None } ]
         | TExprUnaryOp (OpNot, x) when (judgeNonBoolNot env x).IsSome ->
             [ { Error = TypeMismatchErr (judgeNonBoolNot env x).Value; Span = at x; Context = []; Code = None } ]
+        // `!` was typed ONE Bool over an operand that was still open (a lambda's
+        // undeclared parameter), and the operand turned out an array: the
+        // elementwise form (inferUnaryOp) was not chosen, so it is refused here
+        // rather than answered with one value (gap G768).
+        | TExprUnaryOp (OpNot, x) when
+                (match IR.stripUnits (env.Shared.Subst.Resolve expr.Type), IR.stripUnits (env.Shared.Subst.Resolve x.Type) with
+                 | IRTScalar ETBool, ArrayElem _ -> true
+                 | _ -> false) ->
+            [ { Error = TypeMismatchErr ("`!` meets an array here, and its operand was read as one Bool because the parameter it comes "
+                                         + "from has no declared type -- declare the parameter an array (`m: Array<Bool like I>`), and `!` "
+                                         + "negates each cell.")
+                Span = at x; Context = []; Code = None } ]
         | TExprUnaryOp (OpNeg, x) | TExprArrayNegate x when (judgeNonNumericNegation env x).IsSome ->
             [ { Error = TypeMismatchErr (judgeNonNumericNegation env x).Value; Span = at x; Context = []; Code = None } ]
         | TExprBinOp ((Elementwise | Outer), op, l, r) ->

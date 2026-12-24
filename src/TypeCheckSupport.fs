@@ -1748,15 +1748,6 @@ let demandNamedLoopOperand (env: TypeEnv) (tArg: TypedExpr) (opName: string) : T
 /// Pulled out as a separate helper so the same logic can run BOTH at the
 /// indexing call site (eager check via dispatchAppOrIndex) AND as a
 /// post-unification pass over a kernel body (revalidateBodyTagChecks).
-/// The index slot each POSITIONAL argument aligns to. One slot per arg --
-/// except a compound head, whose rank-k axis consumes k FLAT subscripts, so
-/// it repeats k times (mirroring the SymIdx-style flat consumption). Sparse
-/// heads stay 1:1 (one tuple arg fills the slot).
-let internal slotPerArg (arrTy: IRArrayType) : IRIndexType list =
-    match arrTy.IndexTypes with
-    | h :: rest when h.IxKind = IxKCompound -> List.replicate (max 1 h.Rank) h @ rest
-    | l -> l
-
 /// Is this subscript target a COMPILER-SYNTHESIZED buffer? Desugarings that
 /// build their own scratch arrays (`let rec`'s `__rec_x` / `__slice_x` /
 /// `__seed_x` / `__lag<k>_x`, rank-k `reduce`'s `__rksrc<uid>`) walk them with
@@ -2252,14 +2243,16 @@ let internal checkArrayIndexTags (env: TypeEnv) (tArr: TypedExpr) (arrTy: IRArra
 /// Restricted to STRING literals: int-valued EnumIdx keys are stored raw
 /// (foreign-key semantics, sql-foreign-keys corpus) and not position-folded.
 /// An unknown label is a type error naming the available labels; runtime
-/// (non-literal) label subscripts stay unsupported.
+/// (non-literal) label subscripts stay unsupported. Each argument meets the slot
+/// it addresses (Zonk.subscriptSlots): a compact group takes k of them, so every
+/// coordinate of `S(2, 2)` is a label and a later slot meets its own (gap G752).
 let internal foldEnumIdxLabels (env: TypeEnv) (arrTy: IRArrayType) (tArgs: TypedExpr list) : TypeResult<TypedExpr list> =
-    let slots = slotPerArg arrTy |> Array.ofList
-    tArgs
-    |> List.mapi (fun i a ->
-        if i >= slots.Length then Ok a
-        else
-            match a.Kind, slots[i].Tag with
+    List.zip tArgs (Blade.Zonk.subscriptSlots arrTy tArgs)
+    |> List.map (fun (a, slot) ->
+        match slot with
+        | None -> Ok a
+        | Some ix ->
+            match a.Kind, ix.Tag with
             | TExprLit (LitString s), Some tagName ->
                 (match Map.tryFind tagName env.TypeDefs with
                  | Some (TDIEnumIdx (_, _, values, _)) ->
@@ -4236,11 +4229,13 @@ let internal recordGenericNegationObligation (env: TypeEnv) (operand: TypedExpr)
         v |> Option.iter (fun v -> acc.Add(GONumericOperand (v, "-", false)))
     | None -> ()
 
-/// The mirror's generic half for !x over `x: T`.
+/// The mirror's generic half for !x over `x: T`, or over an array of `T` cells.
 let internal recordGenericNotObligation (env: TypeEnv) (operand: TypedExpr) : unit =
     match env.CurrentGenericObligations with
     | Some acc ->
-        match IR.stripUnits (env.Shared.Subst.Resolve operand.Type) with
+        let bare (t: IRType) = IR.stripUnits (env.Shared.Subst.Resolve t)
+        let cell = match bare operand.Type with ArrayElem arr -> bare arr.ElemType | t -> t
+        match cell with
         | IRTInfer v when env.Shared.Subst.IsPolymorphicId v
                           && (env.Shared.Subst.GetLiteralDefault v).IsNone
                           && (env.Shared.Subst.GetElemCast v).IsNone -> acc.Add(GOBoolOperand (v, "!"))

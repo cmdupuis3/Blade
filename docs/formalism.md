@@ -188,7 +188,8 @@ numeric cast: `Int64(b)` / `Float64(b)` is 1 / 0 (1.0 / 0.0, and `(1.0, 0.0)`
 for a complex target), element by element over a mask (`Float64(m)`), so
 `reduce(Int64(m), (+))` counts a mask's true cells. The logical
 operators mirror the rule: `!`, `&&` and `||` take Bools only (`!1` and
-`1 && 2` are BL3001, as `if 1 then ..` already was). A generic body is judged
+`1 && 2` are BL3001, as `if 1 then ..` already was), and over arrays of Bools
+they apply cell by cell (`!m` is the mask of the cells `m` leaves out). A generic body is judged
 per instance: `function inc(x) = x + 1` refuses `inc(true)` at the call (a
 nested generic function or a block lambda used at several types too), and an
 instance with no element class (a struct, a tuple, a function) is judged on
@@ -296,7 +297,9 @@ statement precedes any in a later one; (e) a serial write is an ordered side
 effect against every read and write of its storage, so no value and no write
 depends on the lane: call arguments and tuple members that write run left to
 right, and an element assignment `a(i, ..) = v` evaluates the value, then the
-target's subscripts in written order, then stores. What is NOT kept: when S
+target's subscripts in written order, then stores; a compound one,
+`a(i, ..) += v`, evaluates the subscripts first, ONCE, then reads the cell, then
+evaluates `v`, then stores into the cell it read. What is NOT kept: when S
 fails, WHICH of its failures is reported -- code, message, location, frames --
 may be the first failure of ANY admissible evaluation of S. That covers the two
 operands of an operator, the arguments of a call at any depth, the members of a
@@ -755,7 +758,8 @@ gives the new name cells of its own, except where the table says it shares.
 | `let t = (a, 1.0)`, `S { v = a }` written in place | **shares**: the tuple or struct holds the array named |
 
 `|> compute` on a value that shares (`bump(a) |> compute`, `G(0) |> compute`,
-`t.v |> compute`) is a copy. A call's result read in place is the caller's own as
+`t.v |> compute`) is a copy, also as the value of a function: `bump` ending in
+`x |> compute` returns a copy of the array lent to it. A call's result read in place is the caller's own as
 well: in `h() + h()`, or in `h(f(a))` where `h` writes `a`, the operand keeps the
 cells it had when it was evaluated. (An UNCOMPUTED map of that result borrows
 it like any array: `reduce(method_for(f(a)) <@> k, g)` with a `g` that writes `a`
@@ -1707,7 +1711,10 @@ anonymous-tagged value is never proof, a symbolic extent never matches, and
 everything else is checked -- with the three leftovers gap row G208 records (a write
 through a variable-less array expression of runtime extent, a runtime-extent plain slot
 beside a compact or sparse slot, and the anonymous ascription `(5 : Idx<3>)` itself,
-whose READS are checked but not the ascription). A plain slot beside a structured one (a compact
+whose READS are checked but not the ascription). A subscript whose type a call decides
+(`x(i)` with `i: S`, a cell of an `ix: S^1`, a bare `Nat`) is checked where it is written, as the
+integer every subscript is; over an `EnumIdx` axis it is a written value. Each coordinate of a COMPACT group is proven or
+checked against the group's extent, static or the one the array carries. A plain slot beside a structured one (a compact
 group read by its flat coordinates, a compound or sparse tuple key) is judged
 the same way against its static extent. The axis of a PER-GROUP RESULT --
 `let s = method_for(gv) <@> lambda(r) -> reduce(r, (+)) |> compute` over a
@@ -2741,7 +2748,8 @@ let first_row_positive = Q(0, 0) > 0.0 && Q(0, 1) > 0.0 && Q(0, 2) > 0.0
   apply over `A` whose row kernel is the fused fold over `B` -- and the
   |A| × |B| product is never materialized; the values are those of the
   materialized route (the same left fold per row).
-- `extents(A)` — rank-1: scalar; dense rank-k: tuple, outermost first;
+- `extents(A)` — rank-1: scalar; dense rank-k: tuple, outermost first; `A` is
+  evaluated once like any operand (a call runs), an uncomputed map not at all (10.2);
   compound: cardinality. Rejected where a per-dimension scalar doesn't exist
   (ragged/grouped) — use `extents(row)`.
 
@@ -4311,7 +4319,8 @@ the base case; together they characterize when the two entry points coincide.
     generation, the same refusal in the interpreter).
 - `guard(p, c)` — `c` if p, else zeros of c's shape. `p` is one `Bool`, as the
   condition of an `if` is: a number, a String, a tuple, a function or an array (a
-  mask included) is BL3001. `guard(p, guard(q, c)) ≡
+  mask included) is BL3001. `p` is read once, before `c`, whatever `c`'s
+  kernel writes. `guard(p, guard(q, c)) ≡
   guard(p && q, c)`; exhaustive guards compose to plain choice.
 - `c₁ <|> c₂` — first non-zero; associative, idempotent, `M <@> zero` is the
   identity.
@@ -4868,7 +4877,8 @@ is a DIRECT call by that name: it decides an open lambda's types as `name(a, b)`
 ### 15.9 Assorted
 
 Boolean ops `&& || !` (short-circuit; no keywords, no bitwise); fused
-assignment `+= -= *= /=` including array elements; single-wildcard partial
+assignment `+= -= *= /=` including array elements (the target is evaluated once,
+section 2.4); single-wildcard partial
 application; sectioned operators `(+)`, `(*)`, ... in kernel position, and as values
 bound to a name, where each is the lambda it abbreviates (section 5.2).
 

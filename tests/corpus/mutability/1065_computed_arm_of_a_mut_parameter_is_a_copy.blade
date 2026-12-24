@@ -1,0 +1,27 @@
+// TEST: A Computed Arm Of A `mut` Parameter Is A Copy, A Plain Arm Is The Array
+// Gap G758. `both` asks for a copy in either arm; `one` hands the array back in one arm
+// and a copy of it in the other, so the write through p reaches a and the one through q
+// does not.
+type I = Idx<3>
+type J = Idx<2>
+let mut a: Array<Int64 like I> = [1, 2, 3]
+function both(x: mut Array<Int64 like I>, k: Int64) -> Array<Int64 like I> = if k > 0 then (x |> compute) else (x |> compute)
+let mut u = both(a, 0)
+u(2) = 66
+let mut b: Array<Int64 like I> = [1, 2, 3]
+function one(x: mut Array<Int64 like I>, k: Int64) -> Array<Int64 like I> = if k > 0 then x else (x |> compute)
+let mut q = one(b, 0)
+q(2) = 77
+let mut p = one(b, 1)
+p(0) = 5
+let mut g: Array<Int64 like J, I> = [[1, 2, 3], [4, 5, 6]]
+function row(x: mut Array<Int64 like J, I>, k: Int64) -> Array<Int64 like I> = if k > 0 then x(0) else (x(1) |> compute)
+let mut r = row(g, 0)
+r(2) = 88
+// EXPECT: a = [1, 2, 3]
+// EXPECT: u = [1, 2, 66]
+// EXPECT: b = [5, 2, 3]
+// EXPECT: q = [1, 2, 77]
+// EXPECT: p = [5, 2, 3]
+// EXPECT: g = [[1, 2, 3], [4, 5, 6]]
+// EXPECT: r = [4, 5, 88]

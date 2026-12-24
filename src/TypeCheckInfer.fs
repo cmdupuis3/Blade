@@ -2161,6 +2161,130 @@ and inferTypedAnnotation (env: TypeEnv) (tyAnno: TypeExpr) (e: Expr) : TypeResul
 
 // ---- Assignment ----
 and inferAssignExpr (env: TypeEnv) (lhs: Expr) (rhs: Expr) : TypeResult<TypedExpr> =
+    inferPlainAssignExpr env lhs rhs |> Result.bind (fun plain ->
+        match rhs.Kind with
+        // `x op= v`: the parser writes the target a second time as the value's left operand. The two are
+        // equal SPANS INCLUDED only then, so a written-out `a(i()) = a(i()) + v` still evaluates `i()` twice.
+        | ExprKind.ExprBinOp (mode, op, read, v) when compoundTargetMayRepeat env plain && read = lhs ->
+            inferAssignOnce env lhs rhs (Some (mode, op)) v plain
+        | _ when checkedTargetWrites env plain -> inferAssignOnce env lhs rhs None rhs plain
+        | _ -> Ok plain)
+
+/// Does an assignment that checks its target afterwards (a constrained struct) name a target that writes? The
+/// check names the target again, so it would look at another cell than the one stored (gap G798). An array
+/// value is left as written: naming it first would copy it.
+and private checkedTargetWrites (env: TypeEnv) (plain: TypedExpr) : bool =
+    match plain.Kind with
+    | TExprBlock (TStmtExpr { Kind = TExprAssign (target, value) } :: _ :: _, _) ->
+        not (Blade.Effects.isRepeatable (effectsOfBody env None target))
+        && (match IR.stripUnits (env.Shared.Subst.Resolve value.Type) with ArrayElem _ -> false | _ -> true)
+    | _ -> false
+
+/// Can evaluating a compound assignment's target twice be told from once? Only a target with subscripts (or
+/// a computed base) has anything to evaluate, and only a write, an output or an unknown call somewhere in the
+/// statement -- in a subscript, or in the value between the read and the store -- can tell the two apart.
+and private compoundTargetMayRepeat (env: TypeEnv) (plain: TypedExpr) : bool =
+    match plain.Kind with
+    | TExprAssign (target, value)
+    | TExprBlock (TStmtExpr { Kind = TExprAssign (target, value) } :: _, _) ->
+        not target.Kind.IsTExprVar && not (Blade.Effects.isRepeatable (effectsOfBody env None value))
+    | _ -> false
+
+/// `target op= v` WITH ITS TARGET EVALUATED ONCE (gap G761). Each subscript -- each coordinate of a tuple
+/// key, and a base that is itself a call -- whose second evaluation could write again or read another value
+/// is bound to a let ahead of the assignment, in written order; the read and the store then name the lets.
+/// A literal, a name nothing in the statement can rebind and any other subscript with one value stay as
+/// written, and a target of only those keeps `plain`, today's `target = target op v`.
+/// Without an operator (`checkedTargetWrites`) the value runs first, as in any assignment: it takes the first let.
+and private inferAssignOnce (env: TypeEnv) (lhs: Expr) (rhs: Expr) (compound: (BinOpMode * BinOp) option) (v: Expr) (plain: TypedExpr) : TypeResult<TypedExpr> =
+    let shared = env.Shared
+    let lets = ResizeArray<TypedBinding>()
+    let isArray (t: IRType) = match IR.stripUnits (shared.Subst.Resolve t) with ArrayElem _ -> true | _ -> false
+    let repeatable (te: TypedExpr) = Blade.Effects.isRepeatable (effectsOfBody env None te)
+    // does the statement itself assign NAME (a block in it: `a(k) += { k = 1; 5 }`)?
+    let assignedHere (name: string) : bool =
+        let mutable found = false
+        let rec root (x: Expr) =
+            match x.Kind with
+            | ExprKind.ExprVar n -> n = name
+            | ExprKind.ExprApp (f, _) -> root f
+            | ExprKind.ExprField (y, _) | ExprKind.ExprTupleIndex (y, _) | ExprKind.ExprTyped (y, _) -> root y
+            | _ -> false
+        for e in [ lhs; v ] do
+            Blade.Unfold.mapExprPre (fun x ->
+                (match x.Kind with
+                 | ExprKind.ExprAssign (l, _) when root l -> found <- true
+                 | _ -> ())
+                None) e |> ignore
+        found
+    // may the statement rebind NAME? A callee can write only a `let mut` (formalism 2.7).
+    let rebindable (name: string) : bool =
+        match lookupVar name env with
+        | Some info -> info.Assign = MutPassable || (info.Assign = Assignable && assignedHere name)
+        | None -> false
+    // does a value depend on something a write in the statement can change?
+    let rec readsState (te: TypedExpr) : bool =
+        match te.Kind with
+        | TExprVar (name, _, _) -> isArray te.Type || rebindable name
+        | _ -> typedExprChildren te |> List.exists readsState
+    let bindOnce (x: Expr) (te: TypedExpr) : Expr =
+        let name = $"__cas{shared.Builder.FreshId()}"
+        let ty = shared.Subst.Resolve te.Type
+        lets.Add {
+            Name = name; VarId = shared.Builder.FreshId(); Type = ty
+            Identity = None; IsMutable = isArray ty; IsLetMut = false; Value = te
+            SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
+        { x with Kind = ExprKind.ExprVar name }
+    let rec subscript (x: Expr) : Expr =
+        match x.Kind with
+        | ExprKind.ExprLit _ | ExprKind.ExprWildcard | ExprKind.ExprQualified _ -> x
+        | ExprKind.ExprVar name when not (rebindable name) -> x
+        | ExprKind.ExprTuple coords -> { x with Kind = ExprKind.ExprTuple (coords |> List.map subscript) }
+        | _ ->
+            match inferExpr env x with
+            // a halo window's `w(k)` is a position, not a call
+            | Ok { Kind = TExprApp ({ Type = IRTIdxTagged _ }, _) } -> x
+            | Ok te when not (repeatable te) || readsState te -> bindOnce x te
+            | _ -> x
+    // is F a function, so that `F(..)` is a call and not a subscripted array?
+    let isCallee (f: Expr) : bool =
+        match inferExpr env f with
+        | Ok tf -> (match IR.stripUnits (shared.Subst.Resolve tf.Type) with FuncElem _ -> true | _ -> false)
+        | Error _ -> true
+    let rec target (x: Expr) : Expr =
+        match x.Kind with
+        | ExprKind.ExprVar _ | ExprKind.ExprQualified _ -> x
+        | ExprKind.ExprField (y, field) -> { x with Kind = ExprKind.ExprField (target y, field) }
+        | ExprKind.ExprTupleIndex (y, k) -> { x with Kind = ExprKind.ExprTupleIndex (target y, k) }
+        | ExprKind.ExprTyped (y, t) -> { x with Kind = ExprKind.ExprTyped (target y, t) }
+        | ExprKind.ExprApp (f, args) when not (isCallee f) ->
+            let f' = target f
+            { x with Kind = ExprKind.ExprApp (f', args |> List.map subscript) }
+        | _ ->
+            match inferExpr env x with
+            | Ok te when not (repeatable te) -> bindOnce x te
+            | _ -> x
+    let value =
+        match compound, plain.Kind with
+        | None, TExprBlock (TStmtExpr { Kind = TExprAssign (_, tv) } :: _, _) -> bindOnce v tv
+        | _ -> v
+    let valueLets = lets.Count
+    let lhs' = target lhs
+    if lets.Count = valueLets then Ok plain
+    else
+        let env' =
+            lets |> Seq.fold (fun e b ->
+                if b.IsMutable then bindVarFull b.Name b.VarId b.Type None Assignable (Some b.Value) e
+                else bindVarSimple b.Name b.VarId b.Type e) env
+        let rhs' =
+            match compound with
+            | Some (mode, op) -> { rhs with Kind = ExprKind.ExprBinOp (mode, op, lhs', value) }
+            | None -> value
+        inferPlainAssignExpr env' lhs' rhs'
+        |> Result.map (fun once ->
+            mkTyped (TExprBlock ([ for b in lets -> TStmtLet b ] @ [ TStmtExpr once ], None)) IRTUnit)
+
+and private inferPlainAssignExpr (env: TypeEnv) (lhs: Expr) (rhs: Expr) : TypeResult<TypedExpr> =
     inferExpr env lhs |> Result.bind (fun tL ->
     // Bidirectional: check the RHS against the target's type so literals
     // adapt (Int64 literal into an Int32 field) as in every other
@@ -3062,7 +3186,7 @@ and inferExtents (env: TypeEnv) array : TypeResult<TypedExpr> =
         | _ ->
         requireArrayArg env tArr "extents" |> Result.bind (fun arrTy ->
             if arrTy.IndexTypes.Length = 1 then
-                Ok (mkTyped (TExprExtents tArr) (IRTScalar ETInt64))
+                Ok (extentsOfEvaluated env tArr (IRTScalar ETInt64))
             else
                 // extents() is static-first: it answers from the ARGUMENT
                 // TYPE when possible (IRExtent emits a literal for
@@ -3096,7 +3220,41 @@ and inferExtents (env: TypeEnv) array : TypeResult<TypedExpr> =
                 // Multi-rank: tuple of Int64s, one per dimension
                 let n = arrTy.IndexTypes.Length
                 let tupleTy = IRTTuple (List.replicate n (IRTScalar ETInt64))
-                Ok (mkTyped (TExprExtents tArr) tupleTy)))
+                Ok (extentsOfEvaluated env tArr tupleTy)))
+
+/// `extents(a)`, ITS OPERAND EVALUATED ONCE (gap G763). The compiled lanes answer a static extent from the
+/// type and never render the operand, and a rank-k answer names the operand k times, so a call there ran no
+/// time, or k times. An operand that runs code not proved free of effects and failures is bound to a let
+/// first, as `let t = f(x)` then `extents(t)` is written. Left in place: a name, a field or a row of one, a
+/// range (its bounds ARE the answer), a store's read (its metadata answers), and an uncomputed map, whose
+/// extent evaluates nothing (formalism 10.2).
+and private extentsOfEvaluated (env: TypeEnv) (tArr: TypedExpr) (resultTy: IRType) : TypedExpr =
+    let droppable (te: TypedExpr) = Blade.Effects.isMovable (effectsOfBody env None te)
+    let rec runs (te: TypedExpr) : bool =
+        match te.Kind with
+        | TExprVar _ | TExprRange _ | TExprDotDot _ | TExprReverse _ | TExprZip _
+        | TExprMethodFor _ | TExprObjectFor _ | TExprApply _ | TExprFunctorMap _ | TExprCompose _
+        | TExprParallel _ | TExprFusion _ | TExprChoice _ | TExprFallback _ | TExprGuard _ | TExprBind _
+        | TExprPure _ | TExprSequence _ | TExprReplicate _ | TExprRead _ -> false
+        | TExprField (o, _, _) -> runs o
+        | TExprTupleIndex (o, k) -> runs o || runs k
+        | TExprIndex (a, idxs, _) -> runs a || idxs |> List.exists runs
+        // `|> compute` forces a NAMED map here
+        | TExprCompute { Kind = TExprVar (name, vid, _) } ->
+            (match lookupVar name env with
+             | Some { VarId = v; TypedValue = Some ({ Kind = TExprApply _ } as map) } when v = vid -> not (droppable map)
+             | _ -> env.Shared.DeferredAliasRoots.ContainsKey vid)
+        | _ -> not (droppable te)
+    let extentsOf (a: TypedExpr) = mkTyped (TExprExtents a) resultTy
+    if not (runs tArr) then extentsOf tArr
+    else
+        let name = $"__exs{env.Shared.Builder.FreshId()}"
+        let id = env.Shared.Builder.FreshId()
+        let tb : TypedBinding = {
+            Name = name; VarId = id; Type = tArr.Type
+            Identity = None; IsMutable = false; IsLetMut = false; Value = tArr
+            SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
+        mkTyped (TExprBlock ([ TStmtLet tb ], Some (extentsOf (mkTyped (TExprVar (name, id, None)) tArr.Type)))) resultTy
 
 
 

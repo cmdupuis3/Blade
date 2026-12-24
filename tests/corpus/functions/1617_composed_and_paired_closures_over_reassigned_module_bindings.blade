@@ -1,0 +1,26 @@
+// TEST: a composition and a tuple member that share a reassigned module binding
+// functions/1616's rule (gap G778) for the other two ways a closure leaves its
+// maker: composed with `>>`, and as a tuple member beside a local it captures.
+// `arr` is reassigned whole, so the closures share the variable, not a copy of it.
+let mut base: Int64 = 1
+base = 2
+let inc = lambda(x: Int64) -> x + base
+function mk(k: Int64) = inc >> (lambda(x: Int64) -> x * k)
+let f = mk(3)
+let g = mk(5)
+let a = f(1)
+let b = g(1)
+// EXPECT: a = 9
+// EXPECT: b = 15
+let mut arr: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let mkp = lambda(k: Float64) -> { let z = k * 2.0
+    (lambda(x: Float64) -> x * z + arr(0), z) }
+arr = [10.0, 20.0]
+let (p, zp) = mkp(1.0)
+let (q, zq) = mkp(3.0)
+let c = p(1.0)
+let d = q(1.0)
+// EXPECT: zp = 2.0
+// EXPECT: zq = 6.0
+// EXPECT: c = 12.0
+// EXPECT: d = 16.0

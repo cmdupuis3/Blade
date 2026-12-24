@@ -3053,8 +3053,41 @@ and private genComputeChoiceBinding (ctx: CodeGenContext) (binding: IRBinding) (
     (codeL @ [""] @ codeR @ [""] @ elemTypeErrCode @ [extentsAlias; allocDecl; ""] @ loopLines, ctx')
 
 /// genComputeBinding's guard (`guard(p, c) |> compute`).
-// WALKER: evaluator -- guards a computation (kernel wrap for one map, else materialize then guard per cell); default (isComputation false) = the concrete-array arm, which computes the body via genBinding, same cells
+///
+/// THE CONDITION IS ONE VALUE (formalism 10.4: `p` is one Bool, `c` if p), read
+/// before the computation it selects (2.4). The kernel wrap below spells it in
+/// the kernel, so every cell evaluated it: a condition that writes (`first()`
+/// counting its calls) wrote once per cell, and a kernel that writes what the
+/// condition reads changed its value halfway (G762). When either may write, the
+/// condition is bound here, once, ahead of the computation; a guard in which
+/// nothing writes has the same value at every cell and keeps its form.
+/// A guard directly under a guard is `guard(p && q, c)` (10.4), so `q` is read
+/// only where p holds, and before c runs.
 and private genComputeGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (inner: IRExpr) (ind: string) (name: string) (functorWrappers: IRExpr list) (applyFunctorWrappers: ApplyInfo -> IRExpr list -> ApplyInfo) (cond: IRExpr) (body: IRExpr) : string list * CodeGenContext =
+    let isArray (t: IRType) = (match stripUnits t with ArrayElem _ -> true | _ -> false)
+    // WALKER: spine -- joins the conditions of guards nested directly (inline or a deferred name); default (cond, body) = "the guarded computation", safe because genGuardedComputation then judges it
+    let rec joined (cond: IRExpr) (body: IRExpr) : IRExpr * IRExpr =
+        let form =
+            match body with
+            | IRVar (id, _) -> (match Map.tryFind id ctx.DeferredComputations with Some (IRGuard _ as g) -> g | _ -> body)
+            | _ -> body
+        match form with
+        | IRGuard (q, c) -> joined (IRBinOp (IRElementwise, IRAnd, cond, q, SrcLoc.Nowhere)) c
+        | _ -> (cond, body)
+    let (whole, guarded) = joined cond body
+    let mayWrite () = exprMayWriteIn ctx.DeferredComputations whole || exprMayWriteIn ctx.DeferredComputations guarded
+    if not whole.IsIRLit && (isArray binding.Type || isArray (inferExprType guarded) || guarded.IsIRApplyCombinator) && mayWrite () then
+        let once : IRBinding =
+            { Id = builder.FreshId(); Name = $"{name}__gonce"; Type = IRTScalar ETBool; Value = whole
+              IsConst = true; IsMutable = false }
+        let (onceCode, ctx) = genBinding ctx once builder
+        let (code, ctx') = genGuardedComputation ctx binding builder inner ind name functorWrappers applyFunctorWrappers (IRVar (once.Id, once.Type)) guarded
+        (onceCode @ code, ctx')
+    else genGuardedComputation ctx binding builder inner ind name functorWrappers applyFunctorWrappers cond body
+
+/// genComputeGuardBinding's computation, under a condition whose value does not change while it runs.
+// WALKER: evaluator -- guards a computation (kernel wrap for one map, else materialize then guard per cell); default (isComputation false) = the concrete-array arm, which computes the body via genBinding, same cells
+and private genGuardedComputation (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (inner: IRExpr) (ind: string) (name: string) (functorWrappers: IRExpr list) (applyFunctorWrappers: ApplyInfo -> IRExpr list -> ApplyInfo) (cond: IRExpr) (body: IRExpr) : string list * CodeGenContext =
     // guard(p, c) |> compute: conditionally execute computation
     // Strategy: wrap the kernel body with the guard condition
     // guard(cond, L <@> f) -> L <@> (lambdaargs -> cond ? f(args) : 0)
@@ -3100,7 +3133,7 @@ and private genComputeGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (b
                 { Id = builder.FreshId(); Name = $"{name}__staged"; Type = binding.Type; Value = IRCompute staged
                   IsConst = true; IsMutable = false }
             let (tmpCode, ctxT) = genBinding ctx tmp builder
-            let (code, ctx') = genComputeGuardBinding ctxT binding builder inner ind name [] applyFunctorWrappers cond (IRVar (tmp.Id, binding.Type))
+            let (code, ctx') = genGuardedComputation ctxT binding builder inner ind name [] applyFunctorWrappers cond (IRVar (tmp.Id, binding.Type))
             (tmpCode @ code, ctx')
         else
             (codegenError ctx ind "a `<$>` stage that may fail over a guard of a non-map body is not built in the C++ lane: its cells would be evaluated before the guard's condition, which evaluates the stage only where the condition holds (formalism 10.2 / 10.4): map the stage over a computed array under an `if` instead",
@@ -3207,7 +3240,7 @@ and private genComputeGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (b
                 { Id = builder.FreshId(); Name = $"{name}__gsrc"; Type = bodyTy; Value = IRCompute body
                   IsConst = true; IsMutable = false }
             let (tmpCode, ctxT) = genBinding ctx tmp builder
-            let (code, ctx') = genComputeGuardBinding ctxT binding builder inner ind name functorWrappers applyFunctorWrappers cond (IRVar (tmp.Id, bodyTy))
+            let (code, ctx') = genGuardedComputation ctxT binding builder inner ind name functorWrappers applyFunctorWrappers cond (IRVar (tmp.Id, bodyTy))
             (tmpCode @ code, ctx')
         | _ ->
             // Non-apply computation (parallel, fusion, etc.) -- fall back to scalar guard
@@ -11406,9 +11439,9 @@ and genVarAliasBindingCore (ctx: CodeGenContext) (binding: IRBinding) (builder: 
             let funcTypeStr =
                 $"""std::function<{retTypeStr}({(String.concat ", " paramTypes)})>"""
             // The binding is a closure VALUE (it may be returned or stored),
-            // so it copies its captures unless one is rebound
+            // so it copies its captures but the rebound ones
             // (closureValueCapture, "CLOSURE VALUES CAPTURE BY VALUE").
-            let (clause, spec) = closureValueCapture callable.Captures
+            let (clause, spec) = closureValueCapture ctx.VarNames allArgs callable.Captures
             // (an argument spelled like the binding is read as the closure
             // naming itself: fail closed)
             noteBoundClosure { Name = name; Erased = funcTypeStr; KeepErased = containsIdentToken allArgs name }
