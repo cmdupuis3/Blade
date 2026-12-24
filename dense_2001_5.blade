@@ -1,0 +1,9 @@
+let static n = 2001
+let static m = 5
+type I = Idx<n>
+type J = Idx<m>
+let Q: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) * 0.001 + Float64(j) * 0.01 + 1.0 |> compute
+let G: Array<Float64 like I, I> = method_for(Q, Q) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute
+let g1 = G(3, 5)
+let g2 = G(1999, 7)
+let g3 = G(7, 1999)

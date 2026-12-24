@@ -1,0 +1,6 @@
+**********************************************************************
+** Visual Studio 2022 Developer Command Prompt v17.4.3
+** Copyright (c) 2022 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
++ ifx /nologo  /O3 /QxHost /fp:precise -mllvm -fp-contract=fast /fpp /DBENCH_DUMP /Qopenmp-simd /fpp /F268435456 /I"C:\Users\cdupu\Documents\GitHub\Blade\.round4-worktrees\b-measurement\bench\fortran\." C:\Users\cdupu\Documents\GitHub\Blade\dump-build-repro\saxpy\smoke\serial-repro-native\ifx-expert\src\saxpy.f90  /Fo:"C:\Users\cdupu\Documents\GitHub\Blade\dump-build-repro\saxpy\smoke\serial-repro-native\ifx-expert\ifx-expert.exe.obj" /Fe:"C:\Users\cdupu\Documents\GitHub\Blade\dump-build-repro\saxpy\smoke\serial-repro-native\ifx-expert\ifx-expert.exe" 

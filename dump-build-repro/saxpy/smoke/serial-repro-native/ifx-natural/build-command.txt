@@ -1,0 +1,2 @@
+cmd /c C:\Users\cdupu\Documents\GitHub\Blade\.round4-worktrees\b-measurement\bench\fortran\build_ifx.cmd C:\Users\cdupu\Documents\GitHub\Blade\dump-build-repro\saxpy\smoke\serial-repro-native\ifx-natural\ifx-natural.exe /O3 /QxHost /fp:precise -mllvm -fp-contract=fast /fpp /DBENCH_DUMP /Qopenmp-simd -- C:\Users\cdupu\Documents\GitHub\Blade\dump-build-repro\saxpy\smoke\serial-repro-native\ifx-natural\src\saxpy.f90
+{}
