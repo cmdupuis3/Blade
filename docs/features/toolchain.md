@@ -42,7 +42,8 @@ With the explicit form LAPACK is used only if `BLADE_LAPACK_LINK` is also set, s
 come without it. For MKL set `BLADE_BLAS_FLAVOR=mkl`, because its headers have other names.
 
 `BLADE_BLAS_PREFER` decides who computes what both Blade and the library can: `native`, `library`, or
-automatic, which prefers the library only when it is MKL. `blade plan` names the choice.
+automatic, which prefers the library only when it is MKL. `--blas-prefer native|library|auto` sets it for
+one command, and says so when no library is on. `blade plan` names the choice.
 
 `blade setup` can configure the library for you:
 

@@ -478,28 +478,35 @@ static void bench_rankk(int n, const int* ks, int nk, int Jb){
 }
 
 /* How big may the column block Jb be?  The inner s-loop touches the k x Jb slice of X;
- * it is re-read once per row panel, so it must stay L2-resident (k*Jb*8 bytes). */
-static void sweep_jb(int n, int k){
+ * it is re-read once per row panel, so it must stay L2-resident (k*Jb*8 bytes).
+ * L2 is 512 KB on Zen 3 and 2 MB on Emerald Rapids.  Every Jb sums each cell in the
+ * same order, so every C must equal the first one bit for bit. */
+static int sweep_jb(int n, int k, int reps){
     size_t P = packed_size(n);
     double *C = (double*)_mm_malloc(sizeof(double)*P, 64);
     double *X = (double*)_mm_malloc(sizeof(double)*(size_t)n*k, 64);
-    if(!C||!X){ printf("alloc fail\n"); return; }
-    fill_int(X, n*k, 4242u);
-    printf("\n  Jb sweep, n=%d k=%d  (X slice = k*Jb*8 bytes must stay in L2 = 512 KB)\n", n, k);
-    printf("    %6s %12s %10s %10s\n","Jb","slice KB","ms","GF/s");
+    if(!C||!X){ printf("alloc fail\n"); return 1; }
+    fill_rand(X, n*k, 4242u);
+    printf("\n  Jb sweep, n=%d k=%d  (X slice = k*Jb*8 bytes must stay in L2)\n", n, k);
+    printf("    %6s %12s %10s %10s %6s\n","Jb","slice KB","ms","GF/s","bits");
+    uint64_t h0=0; int bad=0;
     const int jbs[] = {32,64,128,256,512,1024,4096};
     for(size_t q=0;q<sizeof(jbs)/sizeof(jbs[0]);q++){
         int Jb = jbs[q]; double best=1e30;
-        for(int r=0;r<3;r++){ memset(C,0,sizeof(double)*P); OBSERVE(C); OBSERVE(X);
+        for(int r=0;r<reps;r++){ memset(C,0,sizeof(double)*P); OBSERVE(C); OBSERVE(X);
             double t0=now_s(); syrk_blocked(n,k,1.0,X,C,Jb); OBSERVE(C); double d=now_s()-t0; if(d<best) best=d; }
-        printf("    %6d %12.0f %10.2f %10.2f\n", Jb, (double)k*Jb*8.0/1024.0, best*1e3,
-               2.0*(double)P*(double)k/best/1e9);
+        uint64_t h = bithash(C,sizeof(double)*P); if(!q) h0 = h; if(h!=h0) bad = 1;
+        printf("    %6d %12.0f %10.3f %10.2f %6s\n", Jb, (double)k*imin(Jb,n)*8.0/1024.0, best*1e3,
+               2.0*(double)P*(double)k/best/1e9, h==h0?"OK":"DIFFER");
     }
     _mm_free(C); _mm_free(X);
+    return bad;
 }
 
 int main(int argc, char** argv){
     int fast = (argc>1 && strcmp(argv[1],"--fast")==0);
+    if(argc>3 && strcmp(argv[1],"jb")==0)            /* jb <n> <k> [reps]: only the Jb sweep */
+        return sweep_jb(atoi(argv[2]), atoi(argv[3]), argc>4 ? atoi(argv[4]) : 3);
     printf("=== k6: packed symmetric syr / syrk ===\n\n[1] correctness (bitwise)\n");
     int bad=0;
     bad |= verify_small(1); bad |= verify_small(5); bad |= verify_small(61);
@@ -511,9 +518,9 @@ int main(int argc, char** argv){
     verify_rankk(257, 33, 128, 0);              /* informational: random doubles */
     verify_rankk(1001, 64, 256, 0);
     printf("\n[3] single-core memory roofline (same 16 B/elem traffic shape)\n");
-    bw_roofline(  262144, 20, "(L2, 2MB)");
-    bw_roofline( 1310720, 15, "(L3, 10MB)");
-    bw_roofline(18045028,  8, "(DRAM,138MB)");
+    bw_roofline(  262144, 20, "2MB");
+    bw_roofline( 1310720, 15, "10MB");
+    bw_roofline(18045028,  8, "138MB");
     printf("\n[4] rank-1 bandwidth  (arms interleaved round-robin, best-of-N)\n");
     bench_rank1(701, 40);
     bench_rank1(2003, 20);
@@ -522,8 +529,8 @@ int main(int argc, char** argv){
     { int ks[] = {1,2,4,8,16,32,64,256}; bench_rankk(2003, ks, 8, 256); }
     if(!fast){ int ks[] = {1,2,4,8,16,64}; bench_rankk(6007, ks, 6, 256); }
     printf("\n[6] column-block tuning\n");
-    sweep_jb(2003, 256);
-    sweep_jb(2003, 64);
+    bad |= sweep_jb(2003, 256, 3);
+    bad |= sweep_jb(2003, 64, 3);
     printf("\n%s\n", bad? "*** SOME CHECKS FAILED ***" : "all correctness checks passed");
     return bad;
 }

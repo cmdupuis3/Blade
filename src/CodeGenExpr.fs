@@ -5103,7 +5103,7 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
         // entry NAME and include line differ.
         let linalgCall = Blade.LinAlgPatterns.classify (IRGram (lExpr, rExpr, sameArray))
         let resolved0 = linalgCall |> Option.bind Blade.LinAlgPatterns.resolveNodeRoute
-        // BLAS-ON PRECEDENCE (bench gap G28; BLADE_BLAS_PREFER): a real f64
+        // BLAS-ON PRECEDENCE (bench gap G28; BLADE_BLAS_PREFER): a real
         // same-array gram the packed tile takes anyway (the SAME operand test
         // the tile arm below applies, `tileOperandOk`) goes to the side
         // `LinAlgPatterns.blasPreference` names -- the tile under `native`
@@ -5112,11 +5112,9 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
         let eligibleShape =
             sameArray
             && (match resolved0 with Some (Blade.LinAlgPatterns.HostBlas, _) -> true | _ -> false)
-            && not (isComplexElem outElem)
-            && outElemStr = "double"
-            && Blade.LinAlgPatterns.isDenseRealF64Rank2 la
-            && Blade.LinAlgPatterns.isDenseRealF64Rank2 ra
-            && syrkTileEligibleShape mExtent nExtent
+            && packedTileElem outElemStr
+            && Blade.LinAlgPatterns.areDenseRealRank2 la ra
+            && syrkTileEligibleShape outElemStr (fun _ -> RivalChain) mExtent nExtent
         let pref = Blade.LinAlgPatterns.blasPreference ()
         let tilePreempts = eligibleShape && pref.Prefer = Blade.LinAlgPatterns.PreferNative
         let resolved = if tilePreempts then None else resolved0
@@ -5212,9 +5210,9 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                     // the dense arm's reason (a 1.13x ceiling, non-bitwise at
                     // R = 2).
                     //
-                    // FIRST CHOICE, for a real f64 dense operand above the
+                    // FIRST CHOICE, for a real dense operand above the
                     // crossover: the packed-triangle SYRK tile
-                    // (blade_pgemm::dsyrk_tri, the same call the BLAS-off
+                    // (blade_pgemm::?syrk_tri, the same call the BLAS-off
                     // `comm` row-contraction nest emits; one rule,
                     // `packedTriWorth`, one knob, BLADE_SYRK_TILE). The
                     // jam's arithmetic per cell is `__gacc = 0; for k
@@ -5224,14 +5222,12 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                     // ascending, row i's factor first) is the same operation
                     // sequence: bitwise under -ffp-contract=off (raw-bit block
                     // `blade test syrk-tile`), one fma per step under =fast.
-                    // Complex (Hermitian, conjugating), float32 and non-dense
-                    // operands keep the jam below.
+                    // Complex (Hermitian, conjugating) and non-dense operands
+                    // keep the jam below.
                     let lit (s: string) = match System.Int64.TryParse s with | true, v -> Some v | _ -> None
                     let tileOperandOk =
-                        not (isComplexElem outElem)
-                        && outElemStr = "double"
-                        && Blade.LinAlgPatterns.isDenseRealF64Rank2 la
-                        && Blade.LinAlgPatterns.isDenseRealF64Rank2 ra
+                        packedTileElem outElemStr && Blade.LinAlgPatterns.areDenseRealRank2 la ra
+                    let entry = $"{(packedTileLetter outElemStr)}syrk_tri"
                     let tileLines =
                         if not tileOperandOk then None
                         elif not (syrkTileEnabled ()) then
@@ -5241,7 +5237,7 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                             None
                         else
                         match lit mExtent, lit nExtent with
-                        | Some p, Some k when packedTriWorth p k ->
+                        | Some p, Some k when packedTriWorth outElemStr RivalChain p k ->
                             (packedGemmUsedCell ()).Value <- true
                             let kc = syrkTileKc k
                             let g = syrkRowGroup ()
@@ -5253,7 +5249,7 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                             // row groups recorded as applied, or the knob's
                             // block marker (the jam's own census line).
                             let threadedArg = if ompThreadEmissionEnabled () then "true" else "false"
-                            let censusWhere = "dsyrk_tri row groups (gram node: rows owned exclusively, no licence needed): work units under schedule(dynamic), cells split across the team, sums never"
+                            let censusWhere = entry + " row groups (gram node: rows owned exclusively, no licence needed): work units under schedule(dynamic), cells split across the team, sums never"
                             let censusMarker =
                                 if ompThreadEmissionEnabled () then
                                     recordOmpConstruct varName "omp parallel num_threads(T) inside the tile driver" censusWhere
@@ -5262,15 +5258,15 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                                     recordCodegenDecision "omp" varName (Blade.Effects.Declined (ompThreadsSuppressedReason ())) [ censusWhere ]
                                     ompThreadsSuppressedBlockMarker () + " "
                             recordCodegenDecision "microkernel" varName Blade.Effects.Applied
-                                [ "packed syrk tile (blade_pgemm::dsyrk_tri, 6x8 register tile over the packed triangle)"
+                                [ $"packed syrk tile (blade_pgemm::{entry}, {(registerTileText outElemStr)}, over the packed triangle)"
                                   $"P={p} K={k} KC={kc} G={g}" ]
                             let edge = triTileEdge ()
-                            recordFoldForm varName $"syrk tile 6x8, KC={kc}, row groups of {g}{triEdgeNote edge}"
+                            recordFoldForm varName $"syrk tile, KC={kc}, row groups of {g}{triEdgeNote edge}"
                                 "gram(A, A) node (one ascending chain per cell; no reorder licence used)"
-                            Some [ $"{censusMarker}/* gram(A, A): packed-triangle syrk tile (blade_packed_gemm.hpp dsyrk_tri, 6x8, KC={kc}), row groups of {g}, per cell the serial chain */ blade_pgemm::dsyrk_tri((size_t)({mExtent}), (size_t)({nExtent}), {lName}.data, {varName}.data, 0, {threadedArg}, (size_t){syrkTileKcMax}, 0, 0.0, (size_t){g}, {edge});" ]
+                            Some [ $"{censusMarker}/* gram(A, A): packed-triangle syrk tile (blade_packed_gemm.hpp {entry}, KC={kc}), row groups of {g}, per cell the serial chain */ blade_pgemm::{entry}((size_t)({mExtent}), (size_t)({nExtent}), {lName}.data, {varName}.data, 0, {threadedArg}, (size_t){syrkTileKcMax}, 0, 0.0, (size_t){g}, {edge});" ]
                         | Some p, Some k ->
                             recordCodegenDecision "microkernel" varName
-                                (Blade.Effects.Declined "below the syrk-tile crossover (p >= 16, k >= 4): the triangular gram jam")
+                                (Blade.Effects.Declined "below the syrk-tile crossover (packedTriWorth): the triangular gram jam")
                                 [ "packed syrk tile"; $"P={p} K={k}" ]
                             None
                         | _ ->
@@ -5358,6 +5354,51 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                     [ sprintf "/* %s dispatch: gram(A, B) = A * B^T -> dense */ %s(%s, %s, %s, %s.data, %s, %s.data, %s, %s.data, (%s * %s));"
                           dispatchTag entry mExtent nExtent pExtent lName lCells rName rCells varName mExtent pExtent ]
                 | None ->
+                    // FIRST CHOICE, for real dense operands above the
+                    // `packedGramWorth` crossover: matmul's packed register
+                    // tile (blade_pgemm::?gemm_nt, B packed from its rows). Per
+                    // cell the jam's own chain -- +0.0, then acc += A[i][k] *
+                    // B[j][k] for k ascending -- so bitwise under
+                    // -ffp-contract=off (raw-bit block `blade test syrk-tile`)
+                    // and one fma per step under =fast. Rows are disjoint and
+                    // no sum is split, so the driver's team needs no licence.
+                    // Complex, non-dense and non-literal shapes run the jam
+                    // below.
+                    let lit (s: string) = match System.Int64.TryParse s with | true, v -> Some v | _ -> None
+                    let declineTile (why: string) (shape: string) =
+                        recordCodegenDecision "microkernel" varName
+                            (Blade.Effects.Declined why) [ "packed gemm (gram over two arrays)"; shape ]
+                        None
+                    let shapeText m k p = $"M={m} K={k} P={p}"
+                    let entry = $"{(packedTileLetter outElemStr)}gemm_nt"
+                    let tileLines =
+                        match lit mExtent, lit nExtent, lit pExtent with
+                        | _ when isComplexElem outElem -> None
+                        | Some m, Some k, Some p when not (gemmTileEnabled ()) ->
+                            declineTile "BLADE_GEMM_TILE=0/off: the dense gram jam (A/B knob)" (shapeText m k p)
+                        | Some m, Some k, Some p
+                            when not (packedTileElem outElemStr && Blade.LinAlgPatterns.areDenseRealRank2 la ra) ->
+                            declineTile "the packed gemm kernel takes two dense operands, both Float64 or both Float32: the dense gram jam" (shapeText m k p)
+                        | Some m, Some k, Some p when packedGramWorth outElemStr m k p ->
+                            (packedGemmUsedCell ()).Value <- true
+                            let threadedArg = if ompThreadEmissionEnabled () then "true" else "false"
+                            let censusWhere = entry + " row or column panels (gram over two arrays: cells split across the team, sums never)"
+                            let censusMarker =
+                                if ompThreadEmissionEnabled () then
+                                    recordOmpConstruct varName "omp parallel num_threads(T) inside the tile driver" censusWhere
+                                    ""
+                                else
+                                    recordCodegenDecision "omp" varName (Blade.Effects.Declined (ompThreadsSuppressedReason ())) [ censusWhere ]
+                                    ompThreadsSuppressedBlockMarker () + " "
+                            recordCodegenDecision "microkernel" varName Blade.Effects.Applied
+                                [ $"packed gemm (blade_pgemm::{entry}, {(registerTileText outElemStr)})"; shapeText m k p ]
+                            Some [ $"{censusMarker}/* gram(A, B): packed native kernel (blade_packed_gemm.hpp) */ blade_pgemm::{entry}((size_t)({mExtent}), (size_t)({nExtent}), (size_t)({pExtent}), {lName}.data, {rName}.data, {varName}.data, {threadedArg});" ]
+                        | Some m, Some k, Some p ->
+                            declineTile "below the packed-gram crossover (packedGramWorth): the dense gram jam" (shapeText m k p)
+                        | _ -> declineTile "non-literal extents: the dense gram jam" "non-literal extents"
+                    match tileLines with
+                    | Some lines -> lines
+                    | None ->
                     // Same threading argument as the same-array arm above, with
                     // the DEFAULT (static) schedule: this arm is rectangular, so
                     // every `__gi` costs `p * n` and a static split is already
@@ -5366,7 +5407,8 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                     // to gain from the i-t-j reorder matmul needs.
                     // BUILD KNOB -- see the same-array arm above.
                     // UNROLL-AND-JAM over the output axis `__gj`
-                    // (docs/plans/plan-unroll-and-jam.md). The fold over `__gk`
+                    // (docs/plans/plan-unroll-and-jam.md), for what the tile
+                    // above declines: Float32, small and non-literal shapes. The fold over `__gk`
                     // is a serial dependent chain -- one accumulator, ~0.25
                     // FMA/cycle, unvectorizable -- while `__gj` sits outside it
                     // as a perfectly independent axis contributing nothing. R
@@ -5773,14 +5815,14 @@ and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
                       "    }"
                       "}" ]
                 // PACKED KERNEL (cpp/blade_packed_gemm.hpp): B packed into
-                // 8-wide column panels, A into 6-tall row panels, a 6 x 8
-                // register tile, K blocked by 256. Byte-identical to the loop
+                // NR-wide column panels, A into MR-tall row panels, an MR x NR
+                // register tile (6 x 8, Float32 6 x 16; 8 x 24 and 8 x 48 with AVX-512), K blocked by 256. Byte-identical to the loop
                 // above -- every cell still starts at `T()` and adds its
                 // products in ascending t, and the tile is written in vector
                 // extensions so contraction follows the SAME flag -- measured
                 // bitwise under both -ffp-contract=off and =fast. 2-3.9x
                 // single-threaded from ~30^3 up; below the `packedGemmWorth`
-                // crossover (M >= 18, K >= 16, >= 32768 MACs) the loop wins
+                // crossover the loop wins
                 // and runs instead. The decision is made HERE, on
                 // literal extents: inferMatmul refuses operands whose extents
                 // are not static (BL5200), so a non-literal one cannot reach
@@ -5788,21 +5830,26 @@ and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
                 // thread knob rides in as the last argument (the header opens
                 // its own capped team), since the macro above is not the call's.
                 let threadedArg = if ompThreadEmissionEnabled () then "true" else "false"
+                let tileOk = packedTileElem outElemStr && irTypeToCpp ra.ElemType = outElemStr
+                let entry = $"{(packedTileLetter outElemStr)}gemm_nn"
                 let pgemmCall =
-                    $"blade_pgemm::dgemm_nn((size_t)({mExtent}), (size_t)({kExtent}), (size_t)({nExtent}), ({lName}).data, ({rName}).data, {varName}.data, {threadedArg});"
+                    $"blade_pgemm::{entry}((size_t)({mExtent}), (size_t)({kExtent}), (size_t)({nExtent}), ({lName}).data, ({rName}).data, {varName}.data, {threadedArg});"
                 let lit (s: string) = match System.Int64.TryParse s with | true, v -> Some v | _ -> None
-                let isDouble = (la.ElemType = IRTScalar ETFloat64)
                 match lit mExtent, lit kExtent, lit nExtent with
-                | Some m, Some k, Some n when not isDouble ->
-                    // The packed kernel is double only; a Float32 product keeps the i-t-j loop at its own width.
+                | Some m, Some k, Some n when not tileOk ->
                     recordCodegenDecision "microkernel" varName
-                        (Blade.Effects.Declined "the packed gemm kernel is double only: a Float32 product runs the i-t-j loop in float")
+                        (Blade.Effects.Declined "the packed gemm kernel takes two Float64 or two Float32 operands: the i-t-j loop")
                         [ "packed gemm"; $"M={m} K={k} N={n}" ]
                     itjLoop ()
-                | Some m, Some k, Some n when packedGemmWorth m k n ->
+                | Some m, Some k, Some n when not (gemmTileEnabled ()) ->
+                    recordCodegenDecision "microkernel" varName
+                        (Blade.Effects.Declined "BLADE_GEMM_TILE=0/off: the i-t-j loop (A/B knob)")
+                        [ "packed gemm"; $"M={m} K={k} N={n}" ]
+                    itjLoop ()
+                | Some m, Some k, Some n when packedGemmWorth outElemStr m k n ->
                     (packedGemmUsedCell ()).Value <- true
                     recordCodegenDecision "microkernel" varName Blade.Effects.Applied
-                        [ "packed gemm (blade_pgemm::dgemm_nn, 6x8 register tile)"; $"M={m} K={k} N={n}" ]
+                        [ $"packed gemm (blade_pgemm::{entry}, {(registerTileText outElemStr)})"; $"M={m} K={k} N={n}" ]
                     [ "/* matmul: packed native kernel (blade_packed_gemm.hpp) */ " + pgemmCall ]
                 | lm, lk, ln ->
                     let shape =
@@ -5810,7 +5857,7 @@ and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
                         | Some m, Some k, Some n -> $"M={m} K={k} N={n}"
                         | _ -> "non-literal extents"
                     recordCodegenDecision "microkernel" varName
-                        (Blade.Effects.Declined "below the packed-gemm crossover (M >= 18, K >= 16, M*N*K >= 32768): the i-t-j loop wins")
+                        (Blade.Effects.Declined "below the packed-gemm crossover (packedGemmWorth): the i-t-j loop wins")
                         [ "packed gemm"; shape ]
                     itjLoop ()
         Some (extentDecl @ [allocDecl] @ loop,

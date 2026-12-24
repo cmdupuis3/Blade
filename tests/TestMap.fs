@@ -42,7 +42,7 @@ let rows : Row list =
     // ---- the differentials: a corpus sample runs in the integration run
     [ sampled "opt-diff" (optimizer @ [ "src/Lowering.fs"; "src/IR"; "src/Grad"; "src/CodeGen"; "src/TypeCheckInferRecArray.fs" ])
       sampled "interp" ([ "src/Interp/"; "src/Lowering.fs"; "src/IR"; "src/cpp/blade_runtime.hpp"; "src/cpp/rand_runtime.hpp" ] @ generator)
-      sampled "llvm" [ "src/EmitLlvm.fs"; "src/SimplexBlocksCore.fs"; "src/cpp/blade_llvm"; "src/cpp/blade_tiles.h"; "src/cpp/blade_shortest.h"; "src/cpp/blade_member.h" ]
+      sampled "llvm" [ "src/EmitLlvm.fs"; "src/SimplexBlocksCore.fs"; "src/cpp/blade_llvm"; "src/cpp/blade_tiles.h"; "src/cpp/blade_tile_core.h"; "src/cpp/blade_shortest.h"; "src/cpp/blade_member.h" ]
       // ---- slow blocks of the default suite
       left "cell-epilogue" (optimizer @ generator @ [ "src/EmitLlvm.fs"; "src/cpp/blade_fold_lanes.hpp" ])
       left "orbit-scatter" [ "src/OrbitFold.fs"; "src/OptimizeOrbit.fs"; "src/CodeGenFusion.fs"; "src/EmitLlvm.fs"; "src/cpp/blade_orbit_scatter.hpp" ]

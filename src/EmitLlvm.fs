@@ -209,6 +209,8 @@ let private contractLicensed () : bool =
 let tilesSourceFileName = "blade_llvm_tiles.c"
 /// The arithmetic core both lanes include.
 let tilesHeaderFileName = "blade_tiles.h"
+/// The per-element text `tilesHeaderFileName` includes.
+let tilesCoreHeaderFileName = "blade_tile_core.h"
 /// The core's SYRK entry point (Float64, packed triangle, serial; M6).
 let tilesSymbol = "blade_dsyrk_tri_f64"
 /// The antisym pair's entry point (Float64, STRICT packed triangle; M7).
@@ -226,15 +228,19 @@ let tilesSymbols = [ tilesSymbol; antisymTileSymbol; simplexTileSymbol ]
 let tilesContractFlag () : string =
     if contractLicensed () then " -ffp-contract=fast" else " -ffp-contract=off"
 
+/// The register tile's two shapes (MR, NR), blade_tiles.h: the target decides.
+let tileShapes : (int64 * int64) list = [ (6L, 8L); (8L, 24L) ]
+
 /// The scratch the core needs for a p x p triangle in blocks of kc samples,
-/// in doubles: the B panel (kc x min(p, NC) padded to NR = 8) plus the A
-/// scratch (g row panels per group, MR = 6 x kc each). blade_llvm_tiles.c
-/// re-derives the same number and takes its scalar chain if handed less, so
-/// a drift here costs speed, never memory safety.
+/// in doubles: the B panel (kc x min(p, NC) padded to NR) plus the A scratch
+/// (g row panels per group, MR x kc each). The tile is 6 x 8, or 8 x 24 when
+/// clang's target has AVX-512, which the emitter does not know: the larger of
+/// the two needs. blade_llvm_tiles.c derives its own and takes its scalar
+/// chain if handed less, so a drift here costs speed, never memory safety.
+let syrkTileScratchNeed (p: int64) (kc: int64) (g: int64) (mr: int64, nr: int64) : int64 =
+    kc * ((min p 2048L + nr - 1L) / nr * nr) + (max 1L (min 8L g)) * mr * kc
 let syrkTileScratchCells (p: int64) (kc: int64) (g: int64) : int64 =
-    let nc = min p 2048L
-    let npad = (nc + 7L) / 8L * 8L
-    kc * npad + (max 1L (min 8L g)) * 6L * kc
+    tileShapes |> List.map (syrkTileScratchNeed p kc g) |> List.max
 
 /// The antisym core's column block (blade_llvm_tiles.c blade_llvm_anti_nc,
 /// the C++ driver's anti_nc): ~8 MB of B panels, a multiple of the tile's
@@ -248,20 +254,23 @@ let private antisymTileNc (n: int64) (w: int64) : int64 =
 /// over the whole sample range, n x min(NCb, p padded to NR) each, plus g
 /// row panels' X(i) and Y(i) panels (the group, BLADE_TILE_TUNE anti_g /
 /// `antisymRowGroup`), g x MR x n each. `paired` = the 4 x 4 schedule
-/// (MR = NR = 4), else the sequential 6 x 8. The core re-derives the same
-/// number and SILENTLY takes its scalar chain if handed less (same bits,
+/// (MR = NR = 4), else the sequential tile, the larger of its two shapes'
+/// needs. The core re-derives its own and SILENTLY takes its scalar chain if handed less (same bits,
 /// lost speed: `blade test llvm tiles` asserts the tile route).
-let antisymTileScratchCells (p: int64) (n: int64) (paired: bool) (g: int64) : int64 =
-    let rm, rn = if paired then 4L, 4L else 6L, 8L
+let antisymTileScratchNeed (p: int64) (n: int64) (g: int64) (rm: int64, rn: int64) : int64 =
     let ppad = (p + rn - 1L) / rn * rn
     let w = min (antisymTileNc n rn) ppad
     2L * n * w + 2L * (max 1L (min 8L g)) * rm * n
+let antisymTileScratchCells (p: int64) (n: int64) (paired: bool) (g: int64) : int64 =
+    (if paired then [ (4L, 4L) ] else tileShapes) |> List.map (antisymTileScratchNeed p n g) |> List.max
 
 /// The scratch the simplex core needs, in doubles: every X(k) row packed once
-/// into NR = 8-wide s-major panels (ceil(p / 8) * 8 * n) plus the W panel
-/// (MR = 6 x kc). Re-derived by the core, as above.
+/// into NR-wide s-major panels (ceil(p / NR) * NR * n) plus the W panel
+/// (MR x kc), the larger of the two shapes' needs, as above.
+let sym3TileScratchNeed (p: int64) (n: int64) (kc: int64) (mr: int64, nr: int64) : int64 =
+    (p + nr - 1L) / nr * nr * n + mr * kc
 let sym3TileScratchCells (p: int64) (n: int64) (kc: int64) : int64 =
-    (p + 7L) / 8L * 8L * n + 6L * kc
+    tileShapes |> List.map (sym3TileScratchNeed p n kc) |> List.max
 
 // Attribute-group indices. Groups rather than inline attribute lists because
 // every `define` in a Blade module carries the SAME set: one line at the
@@ -7989,7 +7998,7 @@ and private trySyrkTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
             None
         if not (Blade.CodeGenExprSupport.syrkTileEnabled ()) then
             decline "BLADE_SYRK_TILE=0/off: the brick nest with a per-cell dot (A/B knob)"
-        elif not (Blade.CodeGenExprSupport.packedTriWorth p k) then
+        elif not (Blade.CodeGenExprSupport.packedTriWorth "double" Blade.CodeGenExprSupport.RivalLlvmNest p k) then
             decline "below the syrk-tile crossover (p >= 16, k >= 4): the per-cell nest wins"
         elif c.Mod.Callables |> Map.exists (fun _ cl -> cl.IsRepro) then
             decline "a `where repro` function in the module (the tile object follows the build's contraction mode, not a function's)"
@@ -8024,7 +8033,7 @@ and private trySyrkTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
         let ro, nc =
             if factEnabled factParamAttrs then " readonly nocapture", " nocapture" else "", ""
         need c ($"declare void @{tilesSymbol}(i64{pa}, i64{pa}, ptr{pa}{ro}, i64{pa}, ptr{pa}{nc}, i64{pa}, i64{pa}, i64{pa}, i64{pa}, i64{pa}, double{pa}, ptr{pa}{nc}, i64{pa}){(attrRef c grpTileCore)}")
-        ln c ($"; syrk tile (shared C core blade_llvm_tiles.c over blade_tiles.h, 6x8, KC={kc}, row groups of {g}): per cell the serial prodsum")
+        ln c ($"; syrk tile (shared C core blade_llvm_tiles.c over blade_tiles.h, KC={kc}, row groups of {g}): per cell the serial prodsum")
         ln c (renderCall { Dest = None; RetTy = ScVoid; Callee = "@" + tilesSymbol
                            Args = [ ScI64, string p; ScI64, string k; ScStr, xPtr; ScI64, string k
                                     ScStr, out; ScI64, "0"
@@ -8034,10 +8043,10 @@ and private trySyrkTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
                                     ScI64, scaleMode; ScF64, scaleVal
                                     ScStr, scratch; ScI64, string scratchCells ] })
         record "microkernel" Blade.Effects.Applied
-            [ "packed syrk tile (shared C core blade_llvm_tiles.c over blade_tiles.h, 6x8 register tile over the packed triangle)"
+            [ "packed syrk tile (shared C core blade_llvm_tiles.c over blade_tiles.h, 6x8 register tile (8x24 with AVX-512) over the packed triangle)"
               $"P={p} K={k} KC={kc} G={g}" ]
         record "fold-form" Blade.Effects.Applied
-            [ $"fold form: syrk tile (shared C core) 6x8, KC={kc}, row groups of {g}{Blade.CodeGenExprSupport.triEdgeNote edge}{scaleNote}"
+            [ $"fold form: syrk tile (shared C core), KC={kc}, row groups of {g}{Blade.CodeGenExprSupport.triEdgeNote edge}{scaleNote}"
               "same-array comm row contraction (one ascending chain per cell; no reorder licence used; LLVM lane, serial)" ]
         Some { a with Src = APool out; RowOpBytes = 0L }
     | _ -> None
@@ -8121,7 +8130,7 @@ and private tryRowTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
             let paired = (sched = Blade.CodeGenExprSupport.AntiPaired4x4)
             let form =
                 if paired then "paired 4x4 (P and Q in one pass)"
-                else "sequential 6x8 (P pass, spill, Q pass)"
+                else "sequential (P pass, spill, Q pass)"
             let scaleMode, scaleVal = scaleArgs ()
             let zPtr = operandPtr ()
             let out = allocPool c ScF64 (string (shapeCells a.Groups))
@@ -8169,7 +8178,7 @@ and private tryRowTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
             let scratch = allocPool c ScF64 (string scratchCells)
             let edge = Blade.CodeGenExprSupport.triTileEdge ()
             need c ($"declare void @{simplexTileSymbol}(i64{pa}, i64{pa}, ptr{pa}{ro}, i64{pa}, ptr{pa}{ncap}, i64{pa}, i64{pa}, i64{pa}, double{pa}, ptr{pa}{ncap}, i64{pa}){(attrRef c grpTileCore)}")
-            ln c ($"; simplex tile (shared C core blade_llvm_tiles.c over blade_tiles.h, W panel + 6x8, KC={kc}): per cell the serial prodsum")
+            ln c ($"; simplex tile (shared C core blade_llvm_tiles.c over blade_tiles.h, W panel, KC={kc}): per cell the serial prodsum")
             ln c (renderCall { Dest = None; RetTy = ScVoid; Callee = "@" + simplexTileSymbol
                                Args = [ ScI64, string p; ScI64, string n; ScStr, xPtr; ScI64, string n
                                         ScStr, out
@@ -8178,10 +8187,10 @@ and private tryRowTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
                                         ScI64, scaleMode; ScF64, scaleVal
                                         ScStr, scratch; ScI64, string scratchCells ] })
             record "microkernel" Blade.Effects.Applied
-                [ "simplex tile (shared C core blade_llvm_tiles.c over blade_tiles.h, W = X(i) * X(j) panel x 6x8 register tile over k, packed SymIdx<3> pool)"
+                [ "simplex tile (shared C core blade_llvm_tiles.c over blade_tiles.h, W = X(i) * X(j) panel x 6x8 register tile (8x24 with AVX-512) over k, packed SymIdx<3> pool)"
                   $"P={p} N={n} KC={kc}" ]
             record "fold-form" Blade.Effects.Applied
-                [ $"fold form: simplex tile (shared C core) 6x8 with W panel, KC={kc}{Blade.CodeGenExprSupport.triEdgeNote edge}{scaleNote}"
+                [ $"fold form: simplex tile (shared C core) with W panel, KC={kc}{Blade.CodeGenExprSupport.triEdgeNote edge}{scaleNote}"
                   "same-array 3-way comm row contraction (one ascending (a*b)*c chain per cell; no reorder licence used; LLVM lane, serial)" ]
             Some { a with Src = APool out; RowOpBytes = 0L }
     | _ -> None
@@ -14493,7 +14502,7 @@ let deployShim (outputDir: string) : unit =
     // `.ll` that calls the core, so deploying them is a write, not a compile.
     // The headers the shim itself includes (shimIncludedHeaders: the
     // membership core) are deployed the same way.
-    for name in [ tilesSourceFileName; tilesHeaderFileName ] @ shimIncludedHeaders do
+    for name in [ tilesSourceFileName; tilesHeaderFileName; tilesCoreHeaderFileName ] @ shimIncludedHeaders do
         let dest = System.IO.Path.Combine(outputDir, name)
         let text = Blade.CodeGenLoopNest.readCppRuntimeHeader name
         let current =

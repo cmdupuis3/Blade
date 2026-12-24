@@ -163,7 +163,7 @@ let blasPrefer =
           v "library / blas" "the library for every shape it serves"
           v "<other>" "reads as auto" ]
         (ClearedAndPinned "native") Persisted true
-        "Who serves a contraction both a native Blade kernel (the packed syrk tile) and the BLAS library can serve."
+        "Who serves a contraction both a native Blade kernel (the packed syrk tile) and the BLAS library can serve. `--blas-prefer` sets it for one command."
 let blasFlavor =
     knob "BLADE_BLAS_FLAVOR" Infrastructure [ Compiler ] "unset"
         [ v "mkl" "the library is MKL: its headers, and the library preferred under BLADE_BLAS_PREFER=auto" ]
@@ -408,15 +408,18 @@ let orbitActions =
         "The rank-2 row orbit action: one pass over the canonical cells feeds every weighted row chain."
 
 // ---- the emission A/B arms ----
+let gemmTile =
+    armOn "BLADE_GEMM_TILE" []
+        "The packed register tile for the native matmul and gram(A, B) over two arrays; 0/off is the loop or the jam."
 let syrkTile =
     armOn "BLADE_SYRK_TILE" []
-        "The packed-triangle 6x8 register tile for the same-array comm row contraction and real-f64 gram(A, A)."
+        "The packed-triangle register tile for the same-array comm row contraction and real gram(A, A)."
 let antisymTile =
-    armOn "BLADE_ANTISYM_TILE" [ v "6x8" "the sequential 6x8 tile (the default)"; v "4x4 / paired" "the paired 4x4 tile" ]
-        "The antisym pair contraction's packed tile: the sequential 6x8 (default), the paired 4x4, or the plain nest."
+    armOn "BLADE_ANTISYM_TILE" [ v "6x8" "the sequential tile (the default; 8x24 with AVX-512)"; v "4x4 / paired" "the paired 4x4 tile" ]
+        "The antisym pair contraction's packed tile: the sequential one (default), the paired 4x4, or the plain nest."
 let simplexTile =
     armOn "BLADE_SIMPLEX_TILE" []
-        "The rank-3 simplex comm contraction's 6x8 tile with the W panel; 0/off is the plain per-cell nest."
+        "The rank-3 simplex comm contraction's tile with the W panel; 0/off is the plain per-cell nest."
 let tileTune =
     knob "BLADE_TILE_TUNE" AbArm [ Compiler ] "unset: each key's own default"
         [ v "syrk_g=<n>" "syrk tile row panels per group (1..8, default 4)"
@@ -722,7 +725,7 @@ let all : Knob list =
       joinProducer; streamGroupFold; streamMaskReplay; sortTerminal; streamFoldFuse
       keyedProjection; transposeElide; callElide; recompute; recFront; recWindow; groupView
       groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; modeProductDest; haloCache
-      foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; syrkTile; antisymTile; simplexTile; tileTune
+      foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; gemmTile; syrkTile; antisymTile; simplexTile; tileTune
       orbitFold; domainDiagonal; foldLanes; shortFolds; foldRowSlots; orbitScatter; orbitPull
       orbitActions; joinThreads; march; fpContract; stdlib; printSelection; printForm; printBits
       tileCache; tileCacheVerbose; runRecord; poolRetain; ownedMove; workspaceCensus

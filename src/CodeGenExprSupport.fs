@@ -2633,32 +2633,102 @@ let domainFoldOrderText (plan: DomainPlan) (order: DomainFoldOrder) : string =
     | DomainLexOrder why, _ -> $"order: lexicographic ({why})"
 
 
-/// Is the packed native matmul kernel (blade_packed_gemm.hpp's dgemm_nn)
+/// The element types the packed register tiles take, as the C++ type name.
+let packedTileElem (elemStr: string) : bool = elemStr = "double" || elemStr = "float"
+
+/// The BLAS-style letter of a packed-tile entry (`dgemm_nn` / `sgemm_nn`).
+let packedTileLetter (elemStr: string) : string = if elemStr = "float" then "s" else "d"
+
+let private roundUpTo (width: int64) (n: int64) : int64 = (n + width - 1L) / width * width
+
+/// Is the packed native matmul kernel (blade_packed_gemm.hpp's `?gemm_nn`)
 /// worth it for an M x K times K x N product? THE one statement of the rule:
 /// the matmul emitter decides at compile time on the literal extents, and the
-/// header carries no runtime copy to drift from it. Crossovers measured
-/// against the i-t-j loop: M below ~18 or K below ~16 wastes most of a 6 x 8
-/// tile or pays a C load/store per few MACs, and under ~32K MACs packing does
-/// not amortize. Small N is fine (the loop is at its worst there).
-let packedGemmWorth (m: int64) (k: int64) (n: int64) : bool =
-    m >= 18L && k >= 16L && m * n * k >= 32768L
+/// header carries no runtime copy to drift from it.
+///
+/// Float64: crossovers measured against the i-t-j loop. M below ~18 or K below
+/// ~16 wastes most of a 6 x 8 tile or pays a C load/store per few MACs, and
+/// under ~32K MACs packing does not amortize. Small N is fine (the loop is at
+/// its worst there).
+///
+/// Float32: a cost model in MACs. The loop runs twice as many lanes, so it is
+/// hard to beat on a short row; the tile pays 0.4 of a loop MAC per PADDED
+/// cell, 3.2 per packed cell, 2 per output cell and a fixed 800. Fitted to 301
+/// shapes (m 4..101, k 4..201, n 3..307; g++ 14, one thread, Emerald Rapids)
+/// under the 8 x 48 tile, the 6 x 16 tile and the 6 x 16 tile for znver3. Of
+/// the 157 shapes it takes, 8 run slower than 0.9 of the loop on one of them,
+/// the worst 0.71.
+let packedGemmWorth (elemStr: string) (m: int64) (k: int64) (n: int64) : bool =
+    if elemStr = "float" then
+        let mPad, nPad = roundUpTo 6L m, roundUpTo 16L n
+        5L * m * k * n > 2L * k * mPad * nPad + 16L * k * (mPad + nPad) + 10L * mPad * nPad + 4000L
+    else
+        m >= 18L && k >= 16L && m * n * k >= 32768L
 
+/// Is the same tile (`?gemm_nt`) worth it for gram(A, B) over two arrays, m
+/// rows by p rows over k samples? THE one statement of the rule, on the literal
+/// extents. A cost model in MACs, because the jam it replaces is much faster
+/// than matmul's loop: the tile pays for its PADDED cells, for packing both
+/// operands, for touching the output and a fixed cost. Fitted to 1001 shapes
+/// for Float64 (m 1..301, k 4..1001, p 2..303) and 560 for Float32, with g++
+/// 14 and one thread on Emerald Rapids, under all three tile texts: AVX-512,
+/// 32-byte, and 32-byte for x86-64-v3-class targets. Float64: of the 306
+/// shapes it takes, 5 run slower than 0.9 of the jam on one of them, the worst
+/// 0.72. Float32: 2 of 332, the worst 0.79. Below 6 rows, or 6 columns (4 for
+/// Float32), the tile is mostly padding.
+let packedGramWorth (elemStr: string) (m: int64) (k: int64) (p: int64) : bool =
+    let mPad = roundUpTo 6L m
+    if elemStr = "float" then
+        let pPad = roundUpTo 16L p
+        m >= 6L && p >= 4L
+        && 10L * m * k * p > k * mPad * pPad + 15L * k * (mPad + pPad) + 20L * mPad * pPad + 15000L
+    else
+        let pPad = roundUpTo 8L p
+        m >= 6L && p >= 6L
+        && 5L * m * k * p > k * mPad * pPad + 10L * k * (mPad + pPad) + 10L * mPad * pPad + 5000L
 
-/// Is the packed-triangle SYRK tile (blade_packed_gemm.hpp's dsyrk_tri over
-/// blade_tiles.h's 6 x 8 core) worth it for a p x p same-array row contraction
-/// over k samples? THE one statement of the rule, decided at compile time on
-/// the literal extents (the header carries no copy). Measured against the
-/// per-cell dot it replaces (default build, Zen 3, single thread, scratch
-/// sweep 2026-10-18): the tile wins from p = 16 at every k >= 4 (24 x 8 1.3x,
-/// 61 x 31 2.5x, 61 x 257 2.7x, 97 x 513 3.1x, 1601 x 1001 5.9x) and loses
-/// below (13 x 31 0.78x, 9 x 1001 0.56x) -- a 6 x 8 tile is mostly padding on a
-/// 13-row triangle. The serial call makes NO OpenMP runtime call, which is
-/// what moved the crossover down from the plan's first guess (an `if(false)`
-/// parallel region cost ~17 us per K block).
-let packedTriWorth (p: int64) (k: int64) : bool =
-    p >= 16L && k >= 4L
+/// The tile's shape as `blade plan` states it: the C++ compiler's target
+/// decides (blade_tiles.h), so the emitter names both.
+let registerTileText (elemStr: string) : string =
+    if elemStr = "float" then "6x16 register tile, 8x48 with AVX-512"
+    else "6x8 register tile, 8x24 with AVX-512"
 
-/// The tile's sample-block cap, passed to dsyrk_tri as its `kcMax` so the
+/// What the packed-triangle tile replaces. The three run at very different
+/// speeds, so each has its own crossover.
+type TriangleRival =
+    /// The unroll-and-jammed gram(A, A) nest, the inline chain of a short row,
+    /// or the serial fold of a repro build.
+    | RivalChain
+    /// The K-lane fold per cell (blade_fold_lanes.hpp).
+    | RivalLaneFold
+    /// The LLVM lane's brick nest with a per-cell dot.
+    | RivalLlvmNest
+
+/// Is the packed-triangle SYRK tile (blade_packed_gemm.hpp's `?syrk_tri`)
+/// worth it for a p x p same-array row contraction over k samples? THE one
+/// statement of the rule, decided at compile time on the literal extents (the
+/// header carries no copy). Cost models in MACs, fitted to 262 shapes per
+/// element type (p 4..201, k 4..1001; g++ 14, one thread, Emerald Rapids)
+/// under the AVX-512 tile, the 32-byte tile and the 32-byte tile for znver3.
+/// Against a chain the tile pays per row, per output cell and a fixed cost.
+/// Against the lane fold, which runs at the same width without packing, it
+/// wins later the longer the rows are: a Float32 fold over 1001 samples is
+/// the faster one up to p = 93. Its edge was then checked on 58 emitted
+/// programs of 11 to 101 samples, because a kernel bench reads the short folds
+/// too slow. Below p = 10 a tile is mostly padding.
+/// The LLVM lane's crossover was measured on the C++ nest of 2026-10-18 and
+/// has not been measured on its own.
+let packedTriWorth (elemStr: string) (rival: TriangleRival) (p: int64) (k: int64) : bool =
+    match rival with
+    | RivalLlvmNest -> p >= 16L && k >= 4L
+    | RivalChain when elemStr = "float" ->
+        p >= 10L && 7L * k * p * p > 40L * k * p + 40L * p * p + 20000L
+    | RivalChain ->
+        p >= 10L && 2L * k * p * p > 10L * k * p + 5L * p * p + 5000L
+    | RivalLaneFold when elemStr = "float" -> p >= 11L && p * (k + 280L) > 120L * k
+    | RivalLaneFold -> p >= 10L && p * (3L * k + 200L) > 120L * k + 900L
+
+/// The tile's sample-block cap, passed to `?syrk_tri` as its `kcMax` so the
 /// plan line and the header cannot disagree: k samples run in
 /// nkb = ceil(k / cap) BALANCED blocks of ceil(k / nkb) (k = 1001: 3 x 334).
 /// 336 keeps the 6 x KC A micro-panel (16 KB) resident in Zen 3's 32 KB L1d
@@ -2884,6 +2954,12 @@ let scatterColBlock () : int = int (max 8L (min 1024L (tileTune "scatter_b" 64L)
 /// Speed only (each lane is one chain either way); measured within noise.
 let scatterVectorRows () : bool = tileTune "scatter_vrow" 1L <> 0L
 
+/// BLADE_GEMM_TILE: unset / `1` / `on` = the packed register tile is the
+/// native arm of f64 matmul and of gram(A, B) over two arrays above their
+/// crossovers (default); `0` / `off` keeps the i-t-j loop and the dense gram
+/// jam, for A/B. A function, read per call.
+let gemmTileEnabled () : bool = Blade.Toolchain.envFlag Blade.Knobs.gemmTile true
+
 /// BLADE_SYRK_TILE: unset / `1` / `on` = the packed-triangle SYRK tile is the
 /// BLAS-off arm of the same-array `comm` row contraction (default); `0` / `off`
 /// keeps the plain per-cell nest, for A/B. A FUNCTION, read per call, so a
@@ -2892,14 +2968,14 @@ let scatterVectorRows () : bool = tileTune "scatter_vrow" 1L <> 0L
 let syrkTileEnabled () : bool = Blade.Toolchain.envFlag Blade.Knobs.syrkTile true
 
 /// BLAS-ON PRECEDENCE (bench gap G28, 2026-10-19): with the BLAS gate on, a
-/// real f64 same-array `comm` row contraction or `gram(A, A)` node that the
+/// real same-array `comm` row contraction or `gram(A, A)` node that the
 /// tile would take ANYWAY (literal extents above `packedTriWorth`, knob on)
 /// goes to the tile, not to host `?syrk`. Measured at the bench's gram shape
 /// (p = 1601, k = 1001, Zen 3): the tile 57.96 ms serial / 15.58 ms at 8
 /// threads against an explicit `dsyrk` caller's 62.5-65.4 / 19.3-20.0 ms --
 /// and the BLAS route additionally stages a dense p x p buffer and repacks
 /// it (blade_linalg.hpp). The library keeps everything the tile does not
-/// cover: complex (herk), float32, runtime extents, small shapes -- and an
+/// cover: complex (herk), runtime extents, small shapes -- and an
 /// explicit device route (BLADE_CUBLAS) is never preempted. BLADE_SYRK_TILE=0
 /// hands the eligible shapes back to `?syrk`. The values move from the
 /// library's blocked association to the serial chain per cell (ulps; the
@@ -2911,16 +2987,12 @@ let syrkTileEnabled () : bool = Blade.Toolchain.envFlag Blade.Knobs.syrkTile tru
 /// unless the library is identified as MKL) takes the tile; `library` keeps
 /// `?syrk`. `syrkTileEligibleShape` is the shape half alone, so a site can
 /// say in the plan that it skipped an eligible tile for the library.
-let syrkTileEligibleShape (p: string) (k: string) : bool =
+let syrkTileEligibleShape (elemStr: string) (rival: int64 -> TriangleRival) (p: string) (k: string) : bool =
     let lit (s: string) = match System.Int64.TryParse s with | true, v -> Some v | _ -> None
     syrkTileEnabled ()
     && (match lit p, lit k with
-        | Some p, Some k -> packedTriWorth p k
+        | Some p, Some k -> packedTriWorth elemStr (rival k) p k
         | _ -> false)
-
-let syrkTilePreferredOverBlas (p: string) (k: string) : bool =
-    syrkTileEligibleShape p k
-    && (Blade.LinAlgPatterns.blasPreference ()).Prefer = Blade.LinAlgPatterns.PreferNative
 
 /// The antisym pair's tile schedule (`LinAlgPatterns.AntiPair`, driver
 /// blade_pgemm::dantisym_tri), read from BLADE_ANTISYM_TILE per call:
@@ -3052,6 +3124,15 @@ let shortFoldAdmission (elemStr: string) (nExpr: string) : Result<int64, string>
         do! Blade.OptimizeGates.require (n < limit) $"{n} cells: from {limit} cells of {elemStr} the lane tree adds in another order than the ascending chain"
         return n
     }
+
+/// What a same-array `comm` nest runs per cell when the packed tile declines:
+/// `prodsum`'s own form at k samples.
+let commNestRival (elemStr: string) (k: int64) : TriangleRival =
+    if Blade.CodeGenState.fpReassocEnabled ()
+       && foldLanesMode () <> FoldLanesOff
+       && Result.isError (shortFoldAdmission elemStr (string k))
+    then RivalLaneFold
+    else RivalChain
 
 /// The C++ of the inline chain: `blade_fold::chain<T, n>::<kind>(p0, p1, ..)`.
 let shortFoldCall (elemStr: string) (n: int64) (kind: FoldVecKind) (ptrs: string list) : string =

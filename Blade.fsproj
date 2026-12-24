@@ -1048,6 +1048,10 @@
       <Link>cpp/blade_band_pipeline.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Include="src/cpp/blade_tile_core.h">
+      <Link>cpp/blade_tile_core.h</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="src/cpp/blade_tiles.h">
       <Link>cpp/blade_tiles.h</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

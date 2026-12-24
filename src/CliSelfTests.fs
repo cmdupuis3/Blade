@@ -91,7 +91,7 @@ let internal suiteClearedKnobs =
       "BLADE_TILE_CACHE"; "BLADE_TILE_CACHE_VERBOSE"
       "BLADE_LLVM"; "BLADE_LLVM_BRICKS"; "BLADE_LLVM_FACTS"
       "BLADE_AD_HALO_GATHER"; "BLADE_SHAPE_SPEC_CAP"; "BLADE_RUN_RECORD"
-      "BLADE_SYRK_TILE"; "BLADE_ANTISYM_TILE"; "BLADE_SIMPLEX_TILE"; "BLADE_ORBIT_FOLD"
+      "BLADE_GEMM_TILE"; "BLADE_SYRK_TILE"; "BLADE_ANTISYM_TILE"; "BLADE_SIMPLEX_TILE"; "BLADE_ORBIT_FOLD"
       "BLADE_DOMAIN_DIAGONAL"; "BLADE_TILE_TUNE"; "BLADE_FOLD_LANES"; "BLADE_FOLD_ROW_SLOTS"
       "BLADE_ORBIT_SCATTER"; "BLADE_ORBIT_PULL"; "BLADE_JOIN_THREADS"
       "BLADE_POOL_RETAIN"; "BLADE_OWNED_MOVE"; "BLADE_WORKSPACE_CENSUS"; "BLADE_PRIVATE_SPOOL"; "BLADE_INTERP_READING"
@@ -1167,6 +1167,27 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: (string | 
           Name = "cli: `--omp-min-length` takes a whole number of cells"
           Args = [ "run"; "minlen.blade"; "--omp-min-length"; "-5" ]
           Expect = [ ExitIs 1; ErrHas "--omp-min-length requires a whole number of cells, 0 or more (default 500000" ] }
+      // `--blas-prefer`: both sides of the switch, over an environment that says the opposite.
+      { cliCase with
+          Name = "cli: `emit --blas-prefer library` sends an eligible gram(A, A) to ?syrk"
+          Files = [ ("prefer.blade", "let A: Array<Float32 like Idx<24>, Idx<40>> = method_for(range<Idx<24>>, range<Idx<40>>) <@> lambda(i, s) -> Float32(i + s) |> compute\nlet G = gram(A, A)\n") ]
+          Args = [ "emit"; "prefer.blade"; "--blas-prefer"; "library" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_BLAS", "1"); ("BLADE_BLAS_PREFER", "native") ]
+          Expect = [ ExitIs 0; OutHas "blade_linalg::blade_gram_same_s("; OutLacks "blade_pgemm::ssyrk_tri(" ] }
+      { cliCase with
+          Name = "cli: `emit --blas-prefer native` keeps it on Blade's tile"
+          Args = [ "emit"; "--blas-prefer"; "native"; "prefer.blade" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_BLAS", "1"); ("BLADE_BLAS_PREFER", "library") ]
+          Expect = [ ExitIs 0; OutHas "blade_pgemm::ssyrk_tri("; OutLacks "blade_linalg::blade_gram_same_s(" ] }
+      { cliCase with
+          Name = "cli: `--blas-prefer library` with no BLAS library on says that it has no effect"
+          Args = [ "emit"; "prefer.blade"; "--blas-prefer"; "library" ]
+          Env = [ ("BLADE_LLVM", null); ("BLADE_BLAS", "0") ]
+          Expect = [ ExitIs 0; OutHas "blade_pgemm::ssyrk_tri("; ErrHas "--blas-prefer library has no effect" ] }
+      { cliCase with
+          Name = "cli: `--blas-prefer` refuses a stray value"
+          Args = [ "emit"; "prefer.blade"; "--blas-prefer"; "fastest" ]
+          Expect = [ ExitIs 1; ErrHas "--blas-prefer requires auto, native or library" ] }
       { cliCase with
           Name = "cli: `run` (C++ lane, memo off) a write through a returned module array (G364): the same values"
           Args = [ "run"; "gate_whole.blade"; "--print-form"; "test" ]
@@ -1378,7 +1399,7 @@ let private cliVerbsFoldFormCases (rowslotsSrc: string) (slotEnvKnob: (string | 
           Env = tileEnv null
           Expect =
             [ ExitIs 0
-              OutHas "fold form: syrk tile (shared C core) 6x8, KC=31"
+              OutHas "fold form: syrk tile (shared C core), KC=31"
               OutHas "[microkernel v1] g @ "
               OutHas ": applied [packed syrk tile (shared C core" ] }
       { cliCase with
@@ -1400,7 +1421,7 @@ let private cliVerbsRowTileCases (rowEnv: string -> (string | null) -> (string |
                   Env = rowEnv "BLADE_ANTISYM_TILE" null repro
                   Expect =
                     [ ExitIs 0
-                      OutHas "fold form: antisym tile (shared C core) sequential 6x8"
+                      OutHas "fold form: antisym tile (shared C core) sequential"
                       // the LLVM lane is the serial regime: anti_g's default is 1 there
                       OutHas ("whole chain per tile, " + Blade.CodeGenExprSupport.antisymSerialDefaultNote Blade.CodeGenExprSupport.antisymNoTeamRequested)
                       OutHas "[microkernel v1] l @ "
@@ -1412,7 +1433,7 @@ let private cliVerbsRowTileCases (rowEnv: string -> (string | null) -> (string |
                   Env = rowEnv "BLADE_SIMPLEX_TILE" null repro
                   Expect =
                     [ ExitIs 0
-                      OutHas "fold form: simplex tile (shared C core) 6x8 with W panel, KC=67, live-accumulator edges, then / d per cell"
+                      OutHas "fold form: simplex tile (shared C core) with W panel, KC=67, live-accumulator edges, then / d per cell"
                       OutHas "[microkernel v1] t @ "
                       OutHas ": applied [simplex tile (shared C core" ] }
       yield

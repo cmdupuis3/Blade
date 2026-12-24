@@ -822,6 +822,8 @@ let private k16bTables : (string * K16bReader * string * (string * string option
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("CodeGenExprSupport.foldRowSlotsPolicy", K16bFn ("Blade.CodeGenExprSupport", "foldRowSlotsPolicy", [  ]), "BLADE_FOLD_ROW_SLOTS", [  ],
        [ "RowSlotsAdmit"; "RowSlotsOff"; "RowSlotsPrefer" ], "000010111010000000000000000000000000000000000200000000000000")
+      ("CodeGenExprSupport.gemmTileEnabled", K16bFn ("Blade.CodeGenExprSupport", "gemmTileEnabled", [  ]), "BLADE_GEMM_TILE", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("CodeGenExprSupport.syrkTileEnabled", K16bFn ("Blade.CodeGenExprSupport", "syrkTileEnabled", [  ]), "BLADE_SYRK_TILE", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("CodeGenExprSupport.antisymTileSchedule", K16bFn ("Blade.CodeGenExprSupport", "antisymTileSchedule", [  ]), "BLADE_ANTISYM_TILE", [  ],

@@ -14,6 +14,7 @@
 // so all of them are bitwise against the reference nest by the same argument the
 // shipped jam uses.  The `==base` column is the check, not the argument.
 
+#include "mk_port.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -263,20 +264,7 @@ static void k_packnc4x8_alloc() {
     free(BTbuf);
 }
 
-static double calib_clock() {
-    const long iters = 100000000L;
-    double x = 1.0, c = 1.0000001;
-    auto t0 = clk::now();
-    for (long i = 0; i < iters; i += 4) {
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-    }
-    auto t1 = clk::now();
-    if (x == 12345.0) printf("");
-    return 3.0 * iters / secs(t0, t1);
-}
+static double calib_clock() { return mk_clock_hz(); }
 
 struct K { const char* name; void (*fn)(); int ib; int r; };
 static K kernels[] = {
@@ -319,7 +307,7 @@ int main(int argc, char** argv) {
         auto t0 = clk::now(); kernels[i].fn(); asm volatile("" ::: "memory"); auto t1 = clk::now();
         t[i].push_back(secs(t0, t1));
     }
-    printf("# elem=%s m=%d n=%d p=%d  clock=%.3f GHz\n", ELEMNAME, MM, NN, PP, hz / 1e9);
+    printf("# elem=%s m=%d n=%d p=%d  clock=%.3f GHz  cc=%s\n", ELEMNAME, MM, NN, PP, hz / 1e9, __VERSION__);
     printf("%-10s %5s %11s %9s %9s %9s %8s\n", "kernel", "MAC/ld", "median_s", "cyc/MAC", "GMAC/s", "vs_base", "==base");
     double base = 0;
     for (int i = 0; i < NK; i++) {
@@ -328,7 +316,7 @@ int main(int argc, char** argv) {
         if (i == 0) base = m;
         double macs = (double)MM * NN * PP;
         double ratio = (double)(kernels[i].ib * kernels[i].r) / (kernels[i].ib + kernels[i].r);
-        printf("%-10s %5.2f %11.6f %9.4f %9.4f %9.4f %8s\n", kernels[i].name, ratio, m,
+        printf("%-10s %5.2f %11.8f %9.4f %9.4f %9.4f %8s\n", kernels[i].name, ratio, m,
                m * hz / macs, macs / m / 1e9, base / m, bitok[i] ? "yes" : "NO");
     }
     return 0;

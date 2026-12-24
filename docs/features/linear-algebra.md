@@ -46,13 +46,17 @@ matrix would need all pairs of rows.
 You never call a library yourself. The compiler picks, and `blade plan` says what it picked:
 
 - **Blade's own tiles** compute several cells of the result at once, each still added first to last. They
-  are used for `gram(A, A)` and for `method_for(X, X)` with a `comm` kernel that is a row product. They
-  change no bits and need no permission to reorder. A first version, five cells at a time, ran 3.3 times
-  faster at rows of 257 and 3.5 at 2003 (2026-08-22). Current numbers are in `bench/results/stats.csv`.
+  are used for `gram(A, A)`, `gram(A, B)` and `matmul`, and for `method_for(X, X)` with a `comm` kernel
+  that is a row product, all in Float64 and Float32. They need no permission to reorder. On a CPU with
+  AVX-512 they use its wide vectors. Small sizes, and a `comm` nest over a few long rows, run a plainer
+  loop, because it is faster there. The LLVM back end has the tile for the Float64 `comm` nest only.
+  Current numbers are in `bench/results/stats.csv`.
 - **OpenBLAS or MKL** does the rest of `gram` and `matmul`, when it is installed.
 - **LAPACK** does solves and symmetric eigenvalues, when it is installed.
 
-`BLADE_BLAS=0` turns the libraries off, and `BLADE_BLAS_PREFER=library` prefers them over the tiles.
+`BLADE_BLAS=0` turns the libraries off. With a library on, `gram(A, A)` and the `comm` nest still use the
+tiles; `--blas-prefer library` gives them to the library for one command, and `BLADE_BLAS_PREFER=library`
+for good. Large sizes can be a little faster that way, depending on the CPU.
 Results from a library agree to rounding, not to the bit.
 
 ## Not built

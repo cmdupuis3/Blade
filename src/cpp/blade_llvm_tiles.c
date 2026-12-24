@@ -5,7 +5,7 @@
  * blade_pgemm::dsyrk_tri (blade_packed_gemm.hpp: thread team, thread_local
  * scratch); this is the LLVM lane's -- plain C, SERIAL, and allocation-free.
  * The tile arithmetic is NOT restated here: both drivers include the same
- * blade_tiles.h, so the 6 x 8 register tile, the transposing pack and the
+ * blade_tiles.h, so the MR x NR register tile, the transposing pack and the
  * stored-partial reload are one text.
  *
  * BUILD. Compiled by clang once per (source, header, clang, flags, target)
@@ -55,7 +55,7 @@
  * and antisym cores' `row_group` (row panels visited together against each
  * column panel, the C++ drivers' rowGroup), the antisym core's `kc_max` (the
  * sample block inside a tile visit) and the syrk and simplex cores' `edge`
- * (the edge tiles' kloop: 0 = full 6 x 8, 1 = live accumulators only;
+ * (the edge tiles' kloop: 0 = full MR x NR, 1 = live accumulators only;
  * blade_tiles.h blade_tri_tile_edge). Column / k panels are top-aligned in
  * every core (blade_tiles.h "PANEL ALIGNMENT").
  */
@@ -229,7 +229,7 @@ void blade_dsyrk_tri_f64(int64_t p_, int64_t k_, const double* x, int64_t ldx_,
 
 /* ===========================================================================
  * THE ANTISYM PAIR (review M7) -- the LLVM lane's driver over
- * blade_anti_tile_6x8 / _4x4, the C++ lane's blade_pgemm::dantisym_tri made
+ * blade_anti_tile_seq / _4x4, the C++ lane's blade_pgemm::dantisym_tri made
  * serial and allocation-free.
  *     L(i, j) = P(i, j) - Q(i, j),   i < j < p   (the STRICT triangle)
  *     P = sum_s X(i, s) Y(j, s),  Q = sum_s X(j, s) Y(i, s)
@@ -245,7 +245,7 @@ void blade_dsyrk_tri_f64(int64_t p_, int64_t k_, const double* x, int64_t ldx_,
  * the scale: bitwise the serial form under -ffp-contract=off, the
  * one-fma-per-step chains under =fast, the C++ tile's bits in both modes.
  *
- * variant: 0 = the sequential 6 x 8 (P pass, 48-double spill, Q pass),
+ * variant: 0 = the sequential MR x NR (P pass, spill, Q pass),
  * 1 = the paired 4 x 4 (P and Q in one pass) -- BLADE_ANTISYM_TILE's two
  * schedules, same bits. nc_max: 0 = the C++ driver's column block (anti_nc,
  * ~8 MB of B panels), else a cap (the raw-bit test forces several blocks).
@@ -380,7 +380,7 @@ void blade_dantisym_tri_f64(int64_t p_, int64_t n_, const double* z, int64_t ldi
                                 blade_anti_tile_4x4(n, axp + g * RM * n, ayp + g * RM * n, bxq, byq,
                                                     crow[g], i0, j0, mr, nr, sk, scale, kc_max);
                             else
-                                blade_anti_tile_6x8(n, axp + g * RM * n, ayp + g * RM * n, bxq, byq,
+                                blade_anti_tile_seq(n, axp + g * RM * n, ayp + g * RM * n, bxq, byq,
                                                     crow[g], i0, j0, mr, nr, sk, scale, kc_max);
                         }
                     }
@@ -421,8 +421,8 @@ void blade_dantisym_tri_f64(int64_t p_, int64_t n_, const double* z, int64_t ldi
  * (i, j) row starts at C(p+2, 3) - C(p+2-i, 3) + C(p+1-i, 2) - C(p+1-j, 2)
  * (falling binomials), cell k at row + k - j -- the LLVM lane's GSym(3, p)
  * offset. The serial chain's term is `(a*b)*c`, so W(r, s) =
- * round(X(i, s) * X(j0 + r, s)) is that first product formed ONCE per (i, 6-row
- * j block) and the 6 x 8 tile runs over k with W as the broadcast panel; K
+ * round(X(i, s) * X(j0 + r, s)) is that first product formed ONCE per (i, MR-row
+ * j block) and the MR x NR tile runs over k with W as the broadcast panel; K
  * blocks (balanced, <= kc_max) store and reload the exact UNSCALED partial
  * and the scale is applied once per cell after the last block. Bitwise the
  * serial form under -ffp-contract=off; `fma(a*b, c, acc)` per step under
@@ -445,7 +445,7 @@ static size_t blade_llvm_sym3_scratch(size_t p, size_t n, size_t kcn) {
     return nq * BLADE_TILE_NR * n + BLADE_TILE_MR * kcn;
 }
 
-/* edge: the edge tiles' kloop (0 = full 6 x 8, 1 = live accumulators only).
+/* edge: the edge tiles' kloop (0 = full MR x NR, 1 = live accumulators only).
  * Speed only: no bit depends on it. */
 void blade_dsym3_tri_f64(int64_t p_, int64_t n_, const double* x, int64_t ldx_,
                          double* c, int64_t kc_max_, int64_t edge_,

@@ -1,10 +1,10 @@
 // TEST: Syrk Tile Mul Tail At The Crossover
-// The smallest shape the packed-triangle syrk tile takes (p = 16, k = 4: the
-// crossover's own corner, packedTriWorth) with the kernel's `* s` scalar tail.
-// In the LLVM lane this is ONE call to the shared C core (blade_llvm_tiles.c
-// over blade_tiles.h, scale mode 2) instead of the brick nest; in the C++ lane
-// the dsyrk_tri tile then the multiply post-pass. Both apply the scalar to the
-// FINISHED sum, as the per-cell nest does.
+// The smallest shape the LLVM lane's syrk tile takes (p = 16, k = 4: the corner
+// of that lane's crossover, packedTriWorth) with the kernel's `* s` scalar tail:
+// ONE call to the shared C core (blade_llvm_tiles.c over blade_tiles.h, scale
+// mode 2) instead of the brick nest. The C++ lane keeps its nest here (four
+// samples are one inline chain, faster than the tile below 50 rows). Both apply
+// the scalar to the FINISHED sum.
 /// X(i, s) = ((7 i + 3 s) mod 5) - 2: small integers, so every product and every
 /// partial sum is an exact integer and ANY association gives the same G; the
 /// scale 0.5 is a power of two, so the scaled values are exact too -- the pins

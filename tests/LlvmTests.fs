@@ -352,7 +352,7 @@ let private withEnv (pins: (string * string option) list) (body: unit -> 'a) : '
 /// The knobs that change emitted text. Pinned OFF around any assertion about
 /// default emission; listed once so a knob added later is added in one place.
 let private numericKnobs =
-    [ "BLADE_FP_REASSOC"; "BLADE_FP_REPRO"; "BLADE_FP_CONTRACT"; "BLADE_LLVM_FACTS"; "BLADE_LLVM_BRICKS"; "BLADE_SYRK_TILE"; "BLADE_POOL_EARLY_RELEASE" ]
+    [ "BLADE_FP_REASSOC"; "BLADE_FP_REPRO"; "BLADE_FP_CONTRACT"; "BLADE_LLVM_FACTS"; "BLADE_LLVM_BRICKS"; "BLADE_GEMM_TILE"; "BLADE_SYRK_TILE"; "BLADE_POOL_EARLY_RELEASE" ]
 
 let private defaultEmissionEnv = numericKnobs |> List.map (fun k -> k, None)
 
@@ -2799,7 +2799,9 @@ let runLlvmTilesRawBitTests () : BlockResult =
                 if cap = 336 then Blade.CodeGenExprSupport.syrkTileKc (int64 k)
                 else balancedKc (int64 k) (int64 cap)
             let exact = EmitLlvm.syrkTileScratchCells (int64 p) kc (int64 g)
-            let scratch = match sk with 0 -> exact | 1 -> 0L | _ -> exact - 1L
+            // one short of the SMALLER shape's need: short whatever the target
+            let least = EmitLlvm.tileShapes |> List.map (EmitLlvm.syrkTileScratchNeed (int64 p) kc (int64 g)) |> List.min
+            let scratch = match sk with 0 -> exact | 1 -> 0L | _ -> least - 1L
             let route = if p = 0 || k = 0 then -1 elif sk = 0 then 1 else 0
             let sc = scale.ToString("R", Globalization.CultureInfo.InvariantCulture)
             let sc = if sc.Contains "." || sc.Contains "E" then sc else sc + ".0"
@@ -2885,7 +2887,10 @@ let runLlvmTilesRawBitTests () : BlockResult =
                 match sk with
                 | 0 -> exact
                 | 1 -> 0L
-                | 2 -> exact - 1L
+                | 2 ->
+                    (if v = 1 then [ (4L, 4L) ] else EmitLlvm.tileShapes)
+                    |> List.map (EmitLlvm.antisymTileScratchNeed (int64 p) (int64 n) (int64 g)) |> List.min
+                    |> fun least -> least - 1L
                 | _ -> EmitLlvm.antisymTileScratchCells (int64 p) (int64 n) (v = 1) 1L
             let route = if p <= 1 || n = 0 then -1 elif sk = 0 then 1 else 0
             $"    {{ {p}, {n}, {comps}, {cx}, {cy}, {v}, {ncmax}, {kcmax}, {g}, {scratch}, {route}, {mode}, {fmtScale scale}, {data} }},")
@@ -2936,7 +2941,8 @@ let runLlvmTilesRawBitTests () : BlockResult =
                 if cap = 336 then Blade.CodeGenExprSupport.syrkTileKc (int64 n)
                 else balancedKc (int64 n) (int64 cap)
             let exact = EmitLlvm.sym3TileScratchCells (int64 p) (int64 n) kc
-            let scratch = match sk with 0 -> exact | 1 -> 0L | _ -> exact - 1L
+            let least = EmitLlvm.tileShapes |> List.map (EmitLlvm.sym3TileScratchNeed (int64 p) (int64 n) kc) |> List.min
+            let scratch = match sk with 0 -> exact | 1 -> 0L | _ -> least - 1L
             let route = if p = 0 || n = 0 then -1 elif sk = 0 then 1 else 0
             $"    {{ {p}, {n}, {cap}, {edge}, {scratch}, {route}, {mode}, {fmtScale scale}, {data} }},")
     let totalCases = cases.Length + antiCases.Length + sym3Cases.Length

@@ -4790,11 +4790,11 @@ let internal tryGenGemvDispatch
 
 
 /// L3 dispatch at the apply-combinator site: the comm-licensed
-/// packed-covariance nest becomes ONE `blade_pgemm::dsyrk_tri` call (the
-/// packed-triangle 6 x 8 register tile, per cell bitwise the serial prodsum
+/// packed-covariance nest becomes ONE `blade_pgemm::?syrk_tri` call (the
+/// packed-triangle register tile, per cell bitwise the serial prodsum
 /// under -ffp-contract=off) when the literal extents clear `packedTriWorth`
 /// and BLADE_SYRK_TILE is not off -- with the BLAS gate on or off
-/// (`syrkTilePreferredOverBlas`) -- else, with the gate on, ONE
+/// (`syrkTileEligibleShape`) -- else, with the gate on, ONE
 /// `blade_gram_same_*` (`?syrk`) call; otherwise None and the ordinary nest.
 ///
 /// The twin of `tryGenGemvDispatch` one level up, and it turns the SAME
@@ -4827,14 +4827,19 @@ let internal tryGenSyrkDispatch
         // the side -- the tile under `native` (the default), the library under
         // `library`. The literal extents are read the same way the arms below
         // read them (the outer level's bound; A's trailing extent from its
-        // TYPE -- a literal needs no operand name). BlasL3 admits real f64
-        // only, so no precision test is needed here.
+        // TYPE -- a literal needs no operand name). BlasL3 admits real
+        // elements only, and the tile has both widths.
+        let elemStr =
+            match operandTypes with
+            | aTy :: _ -> irTypeToCpp aTy.ElemType
+            | [] -> "double"
+        let rival = commNestRival elemStr
         let (eligibleShape, shapeTxt) =
             match libraryEntry, codeGen.Bindings, operandTypes with
             | Some _, b0 :: _, aTy :: _ ->
                 let p = genLoopBoundExpr (compoundArrayNamesOf codeGen.Bindings) b0
                 let k = literalOrRuntimeExtentOfArray aTy "" 1
-                (syrkTileEligibleShape p k, $"P={p} K={k}")
+                (syrkTileEligibleShape elemStr rival p k, $"P={p} K={k}")
             | _ -> (false, "")
         let pref = Blade.LinAlgPatterns.blasPreference ()
         let tilePreempts = eligibleShape && pref.Prefer = Blade.LinAlgPatterns.PreferNative
@@ -4952,7 +4957,7 @@ let internal tryGenSyrkDispatch
                 | None ->
                 // BLAS GATE OFF, OR ON WITH THE TILE PREFERRED (`tilePreempts`
                 // above): the packed-triangle SYRK tile
-                // (blade_packed_gemm.hpp dsyrk_tri over blade_tiles.h's 6 x 8
+                // (blade_packed_gemm.hpp ?syrk_tri over blade_tiles.h's
                 // core), or -- below the crossover, on non-literal extents, or
                 // under BLADE_SYRK_TILE=0 -- the ordinary nest (None).
                 //
@@ -4983,11 +4988,12 @@ let internal tryGenSyrkDispatch
                     declineTile "BLADE_SYRK_TILE=0/off: the plain per-cell nest (A/B knob)" ""
                 else
                 match lit mExtent, lit nExtent with
-                | Some p, Some k when packedTriWorth p k ->
+                | Some p, Some k when packedTriWorth elemStr (rival k) p k ->
                     (packedGemmUsedCell ()).Value <- true
                     let kc = syrkTileKc k
                     let g = syrkRowGroup ()
                     let edge = triTileEdge ()
+                    let entry = $"{(packedTileLetter elemStr)}syrk_tri"
                     // Threads only where the source licenses them (`omp` on
                     // the kernel) AND the build emits thread-level OpenMP;
                     // cells are split across the team, sums never are. The
@@ -5000,7 +5006,7 @@ let internal tryGenSyrkDispatch
                         if not codeGen.OmpRequested then ""
                         elif ompThreadEmissionEnabled () then
                             recordOmpConstruct cName "omp parallel num_threads(T) inside the tile driver"
-                                "dsyrk_tri row groups: work units under schedule(dynamic), cells split across the team, sums never"
+                                (entry + " row groups: work units under schedule(dynamic), cells split across the team, sums never")
                             ""
                         else $"/* {(ompSuppressedPhrase (ompThreadsSuppressedReason ()))} */ "
                     let (sk, scTxt, scaleNote) =
@@ -5009,15 +5015,15 @@ let internal tryGenSyrkDispatch
                         | Some (1, t) -> (1, t, ", then / d per cell (fused into the last block's store)")
                         | Some (_, t) -> (2, t, ", then * s per cell (fused into the last block's store)")
                     recordCodegenDecision "microkernel" cName Blade.Effects.Applied
-                        [ "packed syrk tile (blade_pgemm::dsyrk_tri, 6x8 register tile over the packed triangle)"
+                        [ $"packed syrk tile (blade_pgemm::{entry}, {(registerTileText elemStr)}, over the packed triangle)"
                           $"P={p} K={k} KC={kc} G={g}" ]
-                    recordFoldForm cName $"syrk tile 6x8, KC={kc}, row groups of {g}{triEdgeNote edge}{scaleNote}"
+                    recordFoldForm cName $"syrk tile, KC={kc}, row groups of {g}{triEdgeNote edge}{scaleNote}"
                         "same-array comm row contraction (one ascending chain per cell; no reorder licence used)"
                     Some [ String.replicate indent "    "
                            + census
-                           + $"/* comm nest: packed-triangle syrk tile (blade_packed_gemm.hpp dsyrk_tri, 6x8, KC={kc}), row groups of {g}, per cell the serial prodsum */ blade_pgemm::dsyrk_tri((size_t)({mExtent}), (size_t)({nExtent}), {aName}.data, {cName}.data, 0, {threadedArg}, (size_t){syrkTileKcMax}, {sk}, (double)({scTxt}), (size_t){g}, {edge});" ]
+                           + $"/* comm nest: packed-triangle syrk tile (blade_packed_gemm.hpp {entry}, KC={kc}), row groups of {g}, per cell the serial prodsum */ blade_pgemm::{entry}((size_t)({mExtent}), (size_t)({nExtent}), {aName}.data, {cName}.data, 0, {threadedArg}, (size_t){syrkTileKcMax}, {sk}, ({elemStr})({scTxt}), (size_t){g}, {edge});" ]
                 | Some p, Some k ->
-                    declineTile "below the syrk-tile crossover (p >= 16, k >= 4): the per-cell nest wins" $"P={p} K={k}"
+                    declineTile "below the syrk-tile crossover (packedTriWorth): the per-cell nest wins" $"P={p} K={k}"
                 | _ ->
                     declineTile "non-literal extents: the per-cell nest" "non-literal extents"
             | _ -> None
@@ -5123,7 +5129,7 @@ let internal tryGenRowContractionTile
                 let (variant, form) =
                     match sched with
                     | AntiPaired4x4 -> (1, "paired 4x4 (P and Q in one pass)")
-                    | _ -> (0, "sequential 6x8 (P pass, spill, Q pass)")
+                    | _ -> (0, "sequential (P pass, spill, Q pass)")
                 let kcMax = antisymKcMax ()
                 let chainNote =
                     if kcMax = 0L || kcMax >= n then "whole chain per tile"
@@ -5156,13 +5162,13 @@ let internal tryGenRowContractionTile
                 let kc = syrkTileKc n
                 let edge = triTileEdge ()
                 recordCodegenDecision "microkernel" cName Blade.Effects.Applied
-                    [ "simplex tile (blade_pgemm::dsym3_tri, W = X(i) * X(j) panel x 6x8 register tile over k, packed SymIdx<3> pool)"
+                    [ "simplex tile (blade_pgemm::dsym3_tri, W = X(i) * X(j) panel x 6x8 register tile (8x24 with AVX-512) over k, packed SymIdx<3> pool)"
                       $"P={p} N={n} KC={kc}" ]
-                recordFoldForm cName $"simplex tile 6x8 with W panel, KC={kc}{triEdgeNote edge}{scaleNote sk}"
+                recordFoldForm cName $"simplex tile with W panel, KC={kc}{triEdgeNote edge}{scaleNote sk}"
                     "same-array 3-way comm row contraction (one ascending (a*b)*c chain per cell; no reorder licence used)"
                 Some [ String.replicate indent "    "
                        + ompCensus "dsym3_tri i sub-simplices"
-                       + $"/* comm nest: rank-3 simplex tile (blade_packed_gemm.hpp dsym3_tri, W panel + 6x8, KC={kc}), per cell the serial prodsum */ blade_pgemm::dsym3_tri((size_t)({mExtent}), (size_t)({nExtent}), {aName}.data, nested_array_utilities::pool_base({cName}.data), {sk}, (double)({scTxt}), {threadedArg}, (size_t){syrkTileKcMax}, {edge});" ]
+                       + $"/* comm nest: rank-3 simplex tile (blade_packed_gemm.hpp dsym3_tri, W panel, KC={kc}), per cell the serial prodsum */ blade_pgemm::dsym3_tri((size_t)({mExtent}), (size_t)({nExtent}), {aName}.data, nested_array_utilities::pool_base({cName}.data), {sk}, (double)({scTxt}), {threadedArg}, (size_t){syrkTileKcMax}, {edge});" ]
             | Some p, Some n ->
                 declineTile "below the simplex-tile crossover (p >= 24, n >= 4): the per-cell nest wins" $"P={p} N={n}"
             | _ -> declineTile "non-literal extents: the per-cell nest" "non-literal extents"
@@ -5314,6 +5320,7 @@ let runtimeHeaderNames : string list =
       // beside it, and hashed into the exe cache key with every other name in
       // this list.
       "blade_tiles.h"
+      "blade_tile_core.h"
       // Licensed front-ring pipeline, C++ only; included only for a band plan.
       "blade_band_pipeline.hpp"
       // The explicit K-lane vector fold forms (blade_fold::dot / sq / dot3 /

@@ -6913,6 +6913,12 @@ let private planMatmulSrc (m: int) (k: int) (n: int) =
     + $"let B: Array<Float64 like Idx<{k}>, Idx<{n}>> = method_for(range<Idx<{k}>>, range<Idx<{n}>>) <@> lambda(i, j) -> Float64(i * j) |> compute\n"
     + "let C = m.matmul(A, B)\n"
 
+/// gram over two arrays: m rows by p rows over k samples.
+let private planGramPairSrc (elem: string) (m: int) (k: int) (p: int) =
+    $"let A: Array<{elem} like Idx<{m}>, Idx<{k}>> = method_for(range<Idx<{m}>>, range<Idx<{k}>>) <@> lambda(i, j) -> {elem}(i + j) |> compute\n"
+    + $"let B: Array<{elem} like Idx<{p}>, Idx<{k}>> = method_for(range<Idx<{p}>>, range<Idx<{k}>>) <@> lambda(i, j) -> {elem}(i * j) |> compute\n"
+    + "let H = gram(A, B)\n"
+
 /// A partial row fold over a plain dense rank-2 array: the row-fold jam.
 let private planRowFoldSrc =
     "let M: Array<Float64 like Idx<9>, Idx<5>> = method_for(range<Idx<9>>, range<Idx<5>>) <@> lambda(i, j) -> Float64(i + j) |> compute\n"
@@ -6927,18 +6933,18 @@ let private planSyrkSrc (p: int) (n: int) =
     + "let k = lambda(a: Array<Float64 like S>, b: Array<Float64 like S>) where comm(a, b) -> prodsum(a, b)\n"
     + "let r = method_for(A, A) <@> k |> compute\n"
 
-let private planSyrkTileSrc = planSyrkSrc 20 8
+let private planSyrkTileSrc = planSyrkSrc 20 16
 
 /// The same shape with the kernel's `/ d` tail (fused into the tile's last
 /// block store on both lanes).
 let private planSyrkScaledSrc =
-    "type V = Idx<20>\ntype S = Idx<8>\n"
+    "type V = Idx<20>\ntype S = Idx<16>\n"
     + "let x = method_for(range<V>, range<S>) <@> lambda(i, s) -> Float64(i + s) |> compute\n"
     + "let g = method_for(x, x) <@> lambda(a: Array<Float64 like S>, b: Array<Float64 like S>) where comm(a, b) -> prodsum(a, b) / 4.0 |> compute\n"
 
-/// gram(A, A) at 20 x 8: the node's BLAS-off arm takes the syrk tile.
+/// gram(A, A) at 20 x 16: the node's BLAS-off arm takes the syrk tile.
 let private planGramTileSrc =
-    "let A: Array<Float64 like Idx<20>, Idx<8>> = method_for(range<Idx<20>>, range<Idx<8>>) <@> lambda(i, j) -> Float64(i + j) |> compute\n"
+    "let A: Array<Float64 like Idx<20>, Idx<16>> = method_for(range<Idx<20>>, range<Idx<16>>) <@> lambda(i, j) -> Float64(i + j) |> compute\n"
     + "let G = gram(A, A)\n"
 /// The antisym pair `prodsum(a(0), b(1)) - prodsum(b(0), a(1))` over the
 /// stacked Z(p, 2, n) (review item M7's spelling, bench/kernels/antisym).
@@ -7782,6 +7788,18 @@ let private planCases () =
       pinBlas "0" (fun () ->
           planCase "plan_packed_gemm_declined_small" (planMatmulSrc 3 3 3) "microkernel"
               (declinedMentioning "crossover") "packed gemm declined below the crossover")
+      // gram(A, B) over two arrays: the same tile above its own crossover, the
+      // dense jam below it and under the switch.
+      for (label, elem, m, k, p, knob, ok, what) in
+          ([ ("plan_gram_pair_tile_applied", "Float64", 61, 257, 25, null, true, "dgemm_nt")
+             ("plan_gram_pair_tile_declined_small", "Float64", 5, 7, 6, null, false, "packed-gram crossover")
+             ("plan_gram_pair_tile_float32", "Float32", 61, 257, 25, null, true, "sgemm_nt, 6x16 register tile")
+             ("plan_gram_pair_tile_declined_knob", "Float64", 61, 257, 25, "0", false, "BLADE_GEMM_TILE=0") ]
+           : (string * string * int * int * int * (string | null) * bool * string) list) do
+          pinBlas "0" (fun () ->
+           withGate "BLADE_GEMM_TILE" knob (fun () ->
+              planCase label (planGramPairSrc elem m k p) "microkernel"
+                  (if ok then (fun d -> applied d && evidenceMentioning what d) else declinedMentioning what) what))
       pinBlas "0" (fun () ->
           planCase "plan_row_fold_jam_applied" planRowFoldSrc "microkernel"
               (fun d -> applied d && evidenceMentioning "row-fold jam" d) "row-fold jam over the rows")
@@ -7794,18 +7812,18 @@ let private planCases () =
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
           planCase "plan_syrk_tile_applied" planSyrkTileSrc "microkernel"
-              (fun d -> applied d && evidenceMentioning "packed syrk tile" d && evidenceMentioning "KC=8" d)
+              (fun d -> applied d && evidenceMentioning "packed syrk tile" d && evidenceMentioning "KC=16" d)
               "packed syrk tile above the crossover"))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
           planCase "plan_syrk_tile_fold_form" planSyrkTileSrc "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: syrk tile 6x8, KC=8" d)
-              "fold form: syrk tile 6x8, KC=8"))
+              (fun d -> applied d && evidenceMentioning "fold form: syrk tile, KC=16" d)
+              "fold form: syrk tile, KC=16"))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
         withGate "BLADE_FP_REPRO" "1" (fun () ->
           planCase "plan_syrk_tile_applied_in_repro" planSyrkTileSrc "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: syrk tile 6x8" d)
+              (fun d -> applied d && evidenceMentioning "fold form: syrk tile" d)
               "the tile is ON under BLADE_FP_REPRO=1")))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
@@ -7818,13 +7836,13 @@ let private planCases () =
             withGate "BLADE_FP_REPRO" repro (fun () ->
               planCase (if isNull repro then "plan_gram_node_syrk_tile" else "plan_gram_node_syrk_tile_repro")
                   planGramTileSrc "fold-form"
-                  (fun d -> applied d && evidenceMentioning "fold form: syrk tile 6x8, KC=8" d
+                  (fun d -> applied d && evidenceMentioning "fold form: syrk tile, KC=16" d
                             && evidenceMentioning "gram(A, A) node" d)
-                  "gram(A, A): fold form: syrk tile 6x8, KC=8")))
+                  "gram(A, A): fold form: syrk tile, KC=16")))
       // The review's route shapes (bench/notes/microkernel-sketches-review.md (removed 2026-10-24; in git history at cf2028cc) M5):
-      // ragged triangles and multi-K-block chains tile; a 13-row triangle keeps
-      // the nest.
-      for (p, n, kc) in [ (61, 257, 257); (97, 513, 257); (29, 1001, 334); (61, 31, 31) ] do
+      // ragged triangles and multi-K-block chains tile; a 9-row triangle and a
+      // few long rows (whose lane fold is as fast) keep the nest.
+      for (p, n, kc) in [ (61, 257, 257); (97, 513, 257); (61, 1001, 334); (61, 31, 31) ] do
           pinBlas "0" (fun () ->
            withGate "BLADE_SYRK_TILE" null (fun () ->
               planCase $"plan_syrk_tile_route_{p}x{n}" (planSyrkSrc p n) "microkernel"
@@ -7832,8 +7850,18 @@ let private planCases () =
                   $"packed syrk tile at {p} x {n}, KC={kc}"))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
-          planCase "plan_syrk_tile_route_13x31_declines" (planSyrkSrc 13 31) "microkernel"
-              (declinedMentioning "syrk-tile crossover") "13 x 31 keeps the per-cell nest"))
+          planCase "plan_syrk_tile_route_9x31_declines" (planSyrkSrc 9 31) "microkernel"
+              (declinedMentioning "syrk-tile crossover") "9 x 31 keeps the per-cell nest"))
+      pinBlas "0" (fun () ->
+       withGate "BLADE_SYRK_TILE" null (fun () ->
+          planCase "plan_syrk_tile_route_29x1001_declines" (planSyrkSrc 29 1001) "microkernel"
+              (declinedMentioning "syrk-tile crossover") "29 x 1001 keeps the lane fold per cell"))
+      // The fold's crossover is not the chain's: a repro build has no lane fold.
+      pinBlas "0" (fun () ->
+       withGate "BLADE_SYRK_TILE" null (fun () ->
+        withGate "BLADE_FP_REPRO" "1" (fun () ->
+          planCase "plan_syrk_tile_route_29x1001_repro" (planSyrkSrc 29 1001) "microkernel"
+              (fun d -> applied d && evidenceMentioning "P=29 K=1001 KC=334" d) "29 x 1001 tiles against the serial chain")))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" "0" (fun () ->
           planCase "plan_syrk_tile_declined_knob" planSyrkTileSrc "microkernel"
@@ -7844,7 +7872,7 @@ let private planCases () =
       for (p, n) in [ (61, 401); (61, 600) ] do
           withGate "BLADE_ANTISYM_TILE" null (fun () ->
               planCase $"plan_antisym_tile_route_{p}x{n}" (planAntiSrc p n) "fold-form"
-                  (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential 6x8" d)
+                  (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential" d)
                   $"antisym tile at {p} x {n}")
       withGate "BLADE_ANTISYM_TILE" "4x4" (fun () ->
           planCase "plan_antisym_tile_paired_knob" (planAntiSrc 61 401) "fold-form"
@@ -7856,12 +7884,12 @@ let private planCases () =
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" "anti_kc=100" (fun () ->
           planCase "plan_antisym_tile_sample_blocks_knob" (planAntiSrc 61 401) "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential 6x8 (P pass, spill, Q pass), whole chain per tile in sample blocks of <= 100" d)
+              (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential (P pass, spill, Q pass), whole chain per tile in sample blocks of <= 100" d)
               "BLADE_TILE_TUNE anti_kc=100 blocks the chain inside the tile visit"))
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" null (fun () ->
           planCase "plan_antisym_tile_whole_chain_default" (planAntiSrc 61 401) "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential 6x8 (P pass, spill, Q pass), whole chain per tile" d
+              (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential (P pass, spill, Q pass), whole chain per tile" d
                         && not (evidenceMentioning "sample blocks" d))
               "unset: the whole chain in one block"))
       // Row-panel groups (BLADE_TILE_TUNE anti_g): forced, and the default
@@ -7881,7 +7909,7 @@ let private planCases () =
       // may. anti_g=0 / 1..8 force either regime's choice unconditionally.
       let serialBy (why: string) = Blade.CodeGenExprSupport.antisymSerialDefaultNote why
       let eligible (cap: int) = Blade.CodeGenExprSupport.antisymTeamEligibleNote (bigint cap)
-      let seq6x8 = "fold form: antisym tile sequential 6x8 (P pass, spill, Q pass), whole chain per tile, "
+      let seq6x8 = "fold form: antisym tile sequential (P pass, spill, Q pass), whole chain per tile, "
       let antiDefault (name: string) (src: string) (threads: string | null) (rule: string) (want: Blade.Effects.Decision -> bool) (describe: string) =
           withGate "BLADE_ANTISYM_TILE" null (fun () ->
            withGate "BLADE_TILE_TUNE" null (fun () ->
@@ -7931,7 +7959,7 @@ let private planCases () =
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" "anti_g=0" (fun () ->
           planCase "plan_antisym_tile_budget_auto" (planAntiSrc 61 401) "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential 6x8 (P pass, spill, Q pass), whole chain per tile, row groups of 4 (cache budget 200 KiB of 256 KiB)" d)
+              (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential (P pass, spill, Q pass), whole chain per tile, row groups of 4 (cache budget 200 KiB of 256 KiB)" d)
               "anti_g=0, n = 401: row groups of 4 by the cache budget"))
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" "anti_g=0" (fun () ->
@@ -7952,20 +7980,20 @@ let private planCases () =
        withGate "BLADE_SYRK_TILE" null (fun () ->
         withGate "BLADE_TILE_TUNE" "syrk_g=2, anti_kc=0" (fun () ->
           planCase "plan_syrk_tile_row_groups_knob" planSyrkTileSrc "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: syrk tile 6x8, KC=8, row groups of 2" d)
+              (fun d -> applied d && evidenceMentioning "fold form: syrk tile, KC=16, row groups of 2" d)
               "BLADE_TILE_TUNE syrk_g=2 names the row group")))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
         withGate "BLADE_TILE_TUNE" null (fun () ->
           planCase "plan_syrk_tile_row_groups_default" planSyrkTileSrc "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: syrk tile 6x8, KC=8, row groups of 4" d)
+              (fun d -> applied d && evidenceMentioning "fold form: syrk tile, KC=16, row groups of 4" d)
               "unset: row groups of 4")))
       // The kernel's `/ d` tail is the last K block's store, not a post-pass:
       // the plan says so, in the nest arm and the gram node's.
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
           planCase "plan_syrk_tile_fused_tail" planSyrkScaledSrc "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: syrk tile 6x8, KC=8" d
+              (fun d -> applied d && evidenceMentioning "fold form: syrk tile, KC=16" d
                         && evidenceMentioning "then / d per cell (fused into the last block's store)" d)
               "the syrk tile's `/ d` tail is fused into the last block's store"))
       // The gram(A, A) node's omp census (gap register G1 remnant): the
@@ -7997,20 +8025,20 @@ let private planCases () =
       for (p, n, kc) in [ (29, 67, 67); (29, 201, 201); (61, 11, 11); (61, 201, 201); (29, 700, 234) ] do
           withGate "BLADE_SIMPLEX_TILE" null (fun () ->
               planCase $"plan_simplex_tile_route_{p}x{n}" (planSym3Src p n) "fold-form"
-                  (fun d -> applied d && evidenceMentioning $"fold form: simplex tile 6x8 with W panel, KC={kc}, live-accumulator edges, then / d per cell" d)
+                  (fun d -> applied d && evidenceMentioning $"fold form: simplex tile with W panel, KC={kc}, live-accumulator edges, then / d per cell" d)
                   $"simplex tile at {p} x {n}, KC={kc}")
       // The edge tiles' kloop (BLADE_TILE_TUNE tri_edge): the plan names it
       // in both settings, in the simplex and the syrk arms.
       withGate "BLADE_SIMPLEX_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" "tri_edge=0" (fun () ->
           planCase "plan_simplex_tile_full_kloop_edges_knob" (planSym3Src 29 67) "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: simplex tile 6x8 with W panel, KC=67, full-kloop edges (BLADE_TILE_TUNE tri_edge=0)" d)
+              (fun d -> applied d && evidenceMentioning "fold form: simplex tile with W panel, KC=67, full-kloop edges (BLADE_TILE_TUNE tri_edge=0)" d)
               "BLADE_TILE_TUNE tri_edge=0 names the full kloop"))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
         withGate "BLADE_TILE_TUNE" null (fun () ->
           planCase "plan_syrk_tile_live_edges_default" planSyrkTileSrc "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: syrk tile 6x8, KC=8, row groups of 4, live-accumulator edges" d)
+              (fun d -> applied d && evidenceMentioning "fold form: syrk tile, KC=16, row groups of 4, live-accumulator edges" d)
               "unset: live-accumulator edges")))
       withGate "BLADE_SIMPLEX_TILE" null (fun () ->
        withGate "BLADE_FP_REPRO" "1" (fun () ->
