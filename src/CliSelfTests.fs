@@ -7632,6 +7632,8 @@ let internal testKeyTable : TestKeyRow list =
       // Zarr provider tests. Hermetic (fixtures generated on the fly); only
       // the e2e compile+run blocks need g++ and skip without it.
       { Keys = [ "zarr" ]; Run = Exits Blade.Tests.ZarrTests.runZarrTests }
+      // Four small Zarr programs: what the integration run holds of the block above.
+      { Keys = [ "zarr-sample" ]; Run = Blocks [ Blade.Tests.ZarrTests.runZarrStreamSample ] }
       // CSV provider tests. Fully hermetic; only the e2e compile+run blocks
       // need g++ and skip without it.
       { Keys = [ "csv" ]; Run = Exits Blade.Tests.CsvTests.runCsvTests }

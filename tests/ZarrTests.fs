@@ -5769,3 +5769,82 @@ let m2 = method_for(A, A) <@> lambda(x: Array<Float32 like xdim>, y: Array<Float
     // ---------------------------------------------------------------
     printStandaloneFooter "Zarr Provider" passed failed (SkipLines.take ())
     if failed > 0 then 1 else 0
+
+/// The integration run's Zarr programs: five small ones, compiled and run, over
+/// a store of 11 cells in chunks of 4, so the last chunk is partial. They cover
+/// the block loop of a streamed fold, a stored read, grouped folds over the chunks, both store versions and
+/// the private spool; `blade test zarr` is the whole provider.
+let runZarrStreamSample () : BlockResult =
+    let block = "Zarr Stream Sample"
+    printHeader block
+    let mutable passed = 0
+    let mutable failedNames : string list = []
+    let mutable skipped = 0
+    // absolute, inside the harness's own scratch directory: the compiler and the program open the same store
+    let work = Path.GetFullPath "./generated_cpp_tests/zarr_sample"
+    let spool = Path.Combine(work, "spool")
+    Directory.CreateDirectory spool |> ignore
+    let store (version: int) = Path.Combine(work, $"v{version}").Replace('\\', '/')
+    let vars : ZarrWrite.WriteVar list =
+        [ { Name = "x"; DimNames = Some [ "n" ]; Shape = [ 11L ]; Chunks = [ 4L ]; FillValue = FillFloat -1.0
+            Data = ZarrWrite.WF64 [| for i in 1..11 -> float i |]; OmitChunks = []; Blade = None } ]
+    for (version, writer) in [ (2, ZarrWrite.writeStoreV2); (3, ZarrWrite.writeStoreV3) ] do
+        (try Directory.Delete(store version, true) with :? DirectoryNotFoundException -> ())
+        writer (store version) vars
+    let joined = "let sh = method_for(x) <@> lambda(v) -> v * 2.0\nlet a, b = object_for(<&!>) <@> (reduce(sh, (+), 0.0), reduce(method_for(sh) <@> lambda(v) -> v * v, (+), 0.0))\n"
+    let spooled = "let p = method_for(x) <@> lambda(v) -> v * 2.0 |> compute\nlet t = reduce(p, (+), 0.0)\nlet m = t / Float64(extents(p))\nlet r = reduce(method_for(p) <@> lambda(v) -> (v - m) * (v - m), (+), 0.0)\n"
+    let grant : PrivateSpoolPolicy = { Root = spool; TrackedWorkspaceBytes = 1048576UL; LogicalDiskBytes = 1048576UL; BlockCells = 0UL; ResidentBytes = 0UL }
+    // two folds of one group with a scalar over an earlier value between them share one run loop
+    let groups = "type CX = Chunked<s.index.n, 4>\nlet scale: Float64 = 2.0\nlet y: Array<Float64 like CX> = s.vars.x |> z.stream\nlet seg = segments(CX)\nlet g = group_by(y, seg)\nlet p = method_for(g) <@> lambda(r) -> reduce(r, (+)) |> compute\nlet twice = scale * 2.0\nlet q = method_for(g) <@> lambda(r) -> reduce(r, lambda(a, b) -> if a > b then a else b) |> compute\n"
+    // (name, store version, verb, reproducible build, spool grant, program tail, text the C++ must hold, printed lines)
+    let cases =
+        [ "joined_folds_stream_v2_repro", 2, "stream", true, None, joined, "// rank1-zarr-joined-scalars", [ "a = 132.0"; "b = 2024.0" ]
+          "joined_folds_stream_v3_repro", 3, "stream", true, None, joined, "// rank1-zarr-joined-scalars", [ "a = 132.0"; "b = 2024.0" ]
+          "stored_read_v3", 3, "read", false, None, "let out = method_for(x) <@> lambda(v) -> v + v |> compute\nlet t = reduce(out, (+))\n", "std::ifstream", [ "t = 132.0" ]
+          "two_pass_statistic_spooled_v2", 2, "stream", true, Some grant, spooled, "// private-statistic-spool-v1:", [ "r = 440.0" ]
+          "grouped_folds_share_a_run_loop_v2", 2, "stream", false, None, groups, "folded in the first peel's run loop", [ "p = [10.0, 26.0, 30.0]"; "q = [4.0, 8.0, 11.0]" ] ]
+    for (name, version, verb, repro, policy, tail, marker, wanted) in cases do
+        let saved = [ "BLADE_FP_REPRO"; "BLADE_FP_CONTRACT"; "BLADE_PRINT" ] |> List.map (fun k -> k, Environment.GetEnvironmentVariable k)
+        try
+            if repro then
+                Environment.SetEnvironmentVariable("BLADE_FP_REPRO", "1")
+                Environment.SetEnvironmentVariable("BLADE_FP_CONTRACT", "off")
+            // only the pinned names print: the spool form requires it of its terminal, the grouped form of its folds
+            Environment.SetEnvironmentVariable("BLADE_PRINT", wanted |> List.map (fun l -> l.Substring(0, l.IndexOf ' ')) |> String.concat ",")
+            let read = if tail = groups then "" else $"let x = s.vars.x |> z.{verb}\n"
+            let source = $"import zarr as z\nlet s = z.load(\"{store version}\")\n{read}{tail}"
+            let outcome =
+                match Blade.Lowering.lower source with
+                | Error e -> Error $"does not lower: {e}"
+                | Ok ir ->
+                    let cpp = genSelfContainedProgramFromIRWithOptions { PrivateSpool = policy } ir ("zarr_sample_" + name) |> fst
+                    if not (cpp.Contains marker) then Error $"the C++ does not hold `{marker}`"
+                    else
+                    let file = Path.Combine(work, $"zarr_sample_{name}.cpp")
+                    deployRuntimeHeaders work
+                    File.WriteAllText(file, cpp)
+                    match compileCpp file work with
+                    | Error e when BuildFailure.isSkip e -> Ok (Some (BuildFailure.text e))
+                    | Error e -> Error (BuildFailure.text e)
+                    | Ok exe ->
+                        match runExecutable exe with
+                        | Error e -> Error (BuildFailure.text e)
+                        | Ok (code, out) ->
+                            let lines = out.Split('\n') |> Array.map _.Trim()
+                            let missing = wanted |> List.filter (fun l -> not (Array.contains l lines))
+                            if code = 0 && missing.IsEmpty then Ok None
+                            else Error $"exit {code}, expected {wanted}, printed: {out.Trim()}"
+            match outcome with
+            | Ok None ->
+                passed <- passed + 1
+                resultLine Pass name (String.concat ", " wanted)
+            | Ok (Some why) ->
+                skipped <- skipped + 1
+                resultLine Skip name why
+            | Error why ->
+                failedNames <- failedNames @ [ name ]
+                resultLine Fail name why
+        finally
+            for (k, v) in saved do Environment.SetEnvironmentVariable(k, v)
+    printFooter block [ $"{passed} passed"; $"{failedNames.Length} failed"; $"{skipped} skipped" ]
+    { Block = block; Passed = passed; Failed = failedNames.Length; Skipped = skipped; FailedNames = failedNames }

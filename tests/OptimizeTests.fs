@@ -13653,6 +13653,35 @@ let private joinAggCases () : bool list =
               if not (hj d26 |> List.exists (declinedMentioning "the mask `keep` over `matched` as an operand")) then yield "026: the keyed read through the mask is not declined"
               if hj dbl |> List.exists applied then yield "a block-local mask over J was certified"
               if not (hj dOff |> List.exists (declinedMentioning "`matched` as an operand of IRMask")) then yield "BLADE_JOIN_SELECTION=0 certifies a selection (the old default)" ])
+      // every complex intrinsic is the run-time library's (formalism 2.4), never std::'s, which g++ may fold
+      check "complex_intrinsics_are_the_run_time_librarys" (fun () ->
+        [ for f in [ "exp"; "log"; "sqrt"; "sin"; "cos"; "tan"; "sinh"; "cosh"; "tanh"; "asin"; "acos"; "atan" ] do
+            let src = $"let z: Array<Complex128 like Idx<2>> = [complex(3.0, 4.0), complex(0.0, 2.0)]\nlet r = method_for(z) <@> lambda(w) -> {f}(w) |> compute\n"
+            match cppOfSource ("complex_" + f) src with
+            | Error e -> yield $"{f}: {e}"
+            | Ok cpp -> if not (cpp.Contains $"blade_libm::{f}(") || cpp.Contains $"std::{f}(" then yield $"{f} is not blade_libm::{f}" ])
+      // a copy specialized from a generic function is judged at its ORIGIN's point, before the statement that
+      // stores the map, so the arm's force stays private to each copy
+      check "specialized_copy_reads_an_arm_map_privately" (fun () ->
+        let src = "let d: Array<Int64 like Idx<3>> = [1, 5, 2]\nlet g = method_for(d) <@> lambda(x) -> 10 / x\nfunction total(a: Array<Int64 like Idx<3>>) -> Int64 = reduce(a, (+))\nfunction f(v: T^1, c: Bool) -> Int64 = {\n    let w = if c then total(g) else 0\n    w + extents(v)\n}\nlet r = f([1.0, 2.0], false)\nlet r2 = f([1, 2, 3], true)\nlet z = g(1)\n"
+        match cppOfSource "specialized_copy_private" src with
+        | Error e -> [ e ]
+        | Ok cpp ->
+            let n = System.Text.RegularExpressions.Regex.Matches(cpp, @"\? total\(__bfa\d+_g\(\)\) :").Count
+            [ if n <> 2 then yield $"{n} of the 2 copies force g through a private helper in the arm" ])
+      // a mask over ANOTHER array, and the compounds built with it, are no use of J
+      check "hash_join_ignores_a_mask_over_another_array" (fun () ->
+        let src = joinAggSrc + "let big = mask(right_amount, lambda(v) -> v > 10)\nlet bigs = compound(right_amount, big)\n"
+        match decisionsOf src with
+        | Error e -> [ e ]
+        | Ok ds ->
+            [ if not (ds |> List.exists (fun d -> d.Rule = "hash-join" && d.Subject = "matched" && applied d)) then yield "a mask over right_amount declines the join" ])
+      // a mask's predicate runs where the mask stands, so a view it reads needs no copy
+      check "mask_predicate_reads_a_view_without_a_copy" (fun () ->
+        let src = "type I = Idx<4>\nlet xs: Array<Int64 like I> = [1, 2, 3, 4]\nfunction pick(a: Array<Int64 like I>, b: Array<Int64 like I>, c: Bool) -> Array<Int64 like I> = if c then a else b\nfunction f(q: mut Array<Int64 like I>, a: Array<Int64 like I>, c: Bool) -> Int64 = {\n    q(0) = 2\n    let t = pick(q, a, c)\n    let m = mask(a, lambda(v: Int64) -> v > t(0))\n    reduce(Int64(m), (+))\n}\nlet mut w: Array<Int64 like I> = [7, 7, 7, 7]\nlet r = f(w, xs, true)\n"
+        match cppOfSource "mask_view_no_copy" src with
+        | Error e -> [ e ]
+        | Ok cpp -> [ if cpp.Contains "std::copy_n(pool_base(" then yield "the picked array is copied before the mask reads it" ])
       // H1 / ST15: join -> payload predicate (a mask over J, the compound over
       // it) -> strict aggregate: the selection is never stored either
       check "join_aggregate_st15_selection_applied" (fun () ->

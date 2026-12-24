@@ -1522,7 +1522,8 @@ let runLinAlgProbeTests () : BlockResult =
           FailedNames = ["linalg_probe_tests.cpp missing"] }
     else
         let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
-        let exePath = Blade.Nullness.changeExtension testSrc exeExt
+        use bin = new BinaryDir()
+        let exePath = bin.File("linalg_probe_tests" + exeExt)
         // Compile IN cppDir so the `#include "blade_linalg_views.hpp"` resolves
         // to the shipped header the codegen path deploys — a stale copy would
         // defeat the point of running this at all. No -DBLADE_HAS_BLAS and no

@@ -107,5 +107,22 @@ let runBuildLineTests () : BlockResult =
      let resolved = Build.resolveClang ()
      check "BLADE_LLVM_CLANG is used verbatim (trimmed)" (resolved = Some "clang-of-mine") (Option.defaultValue "none" resolved))
 
+    // ---- the tile store's eviction: one tile over the cap leaves 3/4 of it, the newest ----
+    let tiles = Directory.CreateTempSubdirectory("blade-tiles-").FullName
+    try
+        for i in 0 .. Build.tileCacheMaxEntries do
+            let file = Path.Combine(tiles, $"{i}.tile")
+            File.WriteAllBytes(file, [||])
+            // only the first is dated: it is the oldest
+            if i = 0 then File.SetLastWriteTimeUtc(file, DateTime(2001, 2, 3, 4, 5, 6, DateTimeKind.Utc))
+        Build.evictTileCache tiles
+        let left = Directory.GetFiles(tiles, "*.tile").Length
+        check "an overfull tile store keeps three quarters of its cap" (left = Build.tileCacheMaxEntries * 3 / 4) $"{left} tiles left"
+        check "the oldest tile is evicted" (not (File.Exists(Path.Combine(tiles, "0.tile")))) "still there"
+        Build.evictTileCache tiles
+        check "a tile store under its cap is left alone" (Directory.GetFiles(tiles, "*.tile").Length = left) $"{left} before"
+    finally
+        try Directory.Delete(tiles, true) with :? IOException | :? UnauthorizedAccessException -> ()
+
     printFooter blockName [ $"{passed} passed"; $"{failed} failed" ]
     { Block = blockName; Passed = passed; Failed = failed; Skipped = 0; FailedNames = names }

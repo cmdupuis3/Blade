@@ -1046,9 +1046,9 @@ let tileCacheDir () : string option =
 ///
 /// The tile COUNT cap keeps the value the two stores shared (8192) when the
 /// exe cache's was raised: nothing has measured a tile store against it.
-let private tileCacheMaxEntries = 8192
+let tileCacheMaxEntries = 8192
 
-let private evictTileCache (dir: string) : unit =
+let evictTileCache (dir: string) : unit =
     try
         if Directory.Exists dir then
             let entries = DirectoryInfo(dir).GetFiles("*.tile", SearchOption.AllDirectories)

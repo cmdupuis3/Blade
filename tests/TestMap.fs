@@ -1,5 +1,5 @@
 // What `blade test integration` runs, samples and leaves out, and which source
-// files each block answers for (docs/plans/plan-test-tiers.md, P4).
+// files each block answers for (docs/testing.md).
 //
 // The integration run is the default suite without its few slow blocks, plus a
 // fixed sample of the three differentials. Its end, and `blade test affected`,
@@ -53,7 +53,7 @@ let rows : Row list =
       left "omp-coverage" (generator @ [ "src/LoopLength.fs"; "src/OptimizeSliceWrites.fs"; "src/cpp/blade_fold_lanes.hpp"; "src/cpp/blade_orbit_scatter.hpp" ])
       left "omp-reduce" (generator @ [ "src/LoopLength.fs"; "src/OrbitFold.fs"; "src/cpp/blade_fold_lanes.hpp" ])
       left "opt-diff-licensed" optimizer
-      left "zarr" [ "src/providers/ZarrProvider.fs"; "src/providers/ProviderRegistry.fs"; "src/ProviderStatics.fs"; "src/ProviderDesugar.fs"; "src/OptimizeStream"; "src/OptimizeSort.fs"; "src/OptimizePrivateSpool.fs"; "src/CodeGenPrivateSpool.fs"; "src/CodeGenCuda.fs"; "src/cpp/blade_private_spool.hpp"; "src/cpp/blade_external_sort.hpp"; "src/cpp/blade_tilecache.hpp" ]
+      sampled "zarr" [ "src/CodeGenBinding.fs"; "src/providers/ZarrProvider.fs"; "src/providers/ProviderRegistry.fs"; "src/ProviderStatics.fs"; "src/ProviderDesugar.fs"; "src/OptimizeStream"; "src/OptimizeSort.fs"; "src/OptimizePrivateSpool.fs"; "src/CodeGenPrivateSpool.fs"; "src/CodeGenCuda.fs"; "src/cpp/blade_private_spool.hpp"; "src/cpp/blade_external_sort.hpp"; "src/cpp/blade_tilecache.hpp" ]
       left "netcdf" [ "src/providers/NetcdfProvider.fs"; "src/providers/ProviderRegistry.fs"; "src/ProviderStatics.fs" ]
       left "csv" [ "src/providers/CsvProvider.fs"; "src/providers/ProviderRegistry.fs"; "src/ProviderStatics.fs" ]
       left "icechunk" [ "src/providers/Icechunk"; "src/ProviderDesugar.fs" ]
@@ -63,7 +63,6 @@ let rows : Row list =
       left "docs" [ "docs/"; "CLAUDE.md"; "src/Parser"; "src/Lexer.fs"; "stdlib/" ]
       left "examples" [ "examples/"; "stdlib/" ]
       left "stack-guard" [ "src/StackGuard.fs"; "src/Runtime.fs"; "src/Failure.fs"; "Blade.fsproj" ]
-      left "private-memo-plan" [ "src/OptimizePrivateMemo.fs"; "src/OptimizePlans.fs" ]
       left "borrow-oracle" [ "src/OptimizePrivateMemo.fs"; "src/Interp/"; "src/OptimizeStorage.fs" ]
       left "borrow-gen" [ "src/OptimizePrivateMemo.fs"; "src/OptimizeStorage.fs" ]
       // ---- whole-corpus forms of blocks whose fast part runs
@@ -79,7 +78,7 @@ let rows : Row list =
         [ "smoke"; "strict-pins"; "validation-codes"; "ring-prover"; "corpus-wiring"; "surfacing"; "surface"
           "ide-serve"; "ide-eval"; "ide-cells"; "ide-references"; "linalg"; "linalg-empty"; "build-lines"; "row-tile"; "syrk-tile"; "fold-lanes"
           "doctor"; "closure-capture"; "setup"; "multifile"; "module-resolve"; "shapespec"; "flatpath"
-          "instance-guards"; "access"; "rand-mirror"; "pch"; "optimize"; "lapack"; "normalize"; "display-frames"
+          "instance-guards"; "access"; "private-memo-plan"; "zarr-sample"; "rand-mirror"; "pch"; "optimize"; "lapack"; "normalize"; "display-frames"
           "gr-render"; "unify"; "validate-arrow"; "type-structure"; "attrs"; "subst"; "shape"; "spans"
           "diagnostics"; "rep-differential"; "rep-check"; "rep-reject"; "oracles"; "orbrank"; "treerank"
           "sympower"; "polyoracle"; "lietables"; "permspec"; "permoracle"; "structidx"; "structidxoracle"

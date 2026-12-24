@@ -320,6 +320,18 @@ let lineDetail (outcome: Outcome) (detail: string) : string =
         if flat.Length <= passDetailWidth then flat
         else $"{flat.Substring(0, passDetailWidth)} ... ({flat.Length - passDetailWidth} more characters)"
 
+/// A fresh directory for the binaries a block builds from a deployed test
+/// source, removed on disposal. Built beside the source, two runs of one
+/// compiler build overwrote each other's binary: "Permission denied", or a raw
+/// error that ended the whole run without a total.
+type BinaryDir() =
+    let dir = System.IO.Directory.CreateTempSubdirectory("blade-test-bin-").FullName
+    member _.File(name: string) : string = System.IO.Path.Combine(dir, name)
+    interface System.IDisposable with
+        member _.Dispose() =
+            try System.IO.Directory.Delete(dir, true)
+            with :? System.IO.IOException | :? System.UnauthorizedAccessException -> ()
+
 /// Render a single per-test line. `detail` "" means no trailing detail.
 /// Uses " -- " (ASCII) as the separator to avoid any console-encoding risk
 /// with an em-dash on Windows code pages.

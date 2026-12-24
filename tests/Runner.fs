@@ -1442,7 +1442,9 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
     { Block = name; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = failedNames }
 
 /// Run test category with full C++ compilation and execution
-let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDir: string) =
+/// `afterTest` sees each source and its result on the worker that produced it, outside the
+/// pipeline lock (InterpDiff.PinWalks).
+let runTestCategoryWith (afterTest: string -> FullTestResult -> unit) (name: string) (tests: (string * string) list) (outputDir: string) =
     printHeader ($"Blade-DSL: {name} Tests (Full C++ Pipeline)")
     
     // Check g++ availability
@@ -1481,6 +1483,7 @@ let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDi
             let testWatch = System.Diagnostics.Stopwatch.StartNew ()
             let result = runFullTest testName source outputDir gppAvailable
             Blade.Tests.TestHarness.Timings.recordTest testName testWatch.Elapsed.TotalSeconds
+            afterTest source result
             let status =
                 match result.CompileResult with
                 | Ok _ -> "ok"
@@ -1634,6 +1637,9 @@ let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDi
     // the "Verdict:" line above and as every per-test [PASS]/[FAIL]/[SKIP].
     { Block = name; Passed = passed; Failed = failed;
       Skipped = skipped; FailedNames = failedResults |> List.map (_.TestName) }
+
+/// `runTestCategoryWith` and nothing after a test.
+let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDir: string) = runTestCategoryWith (fun _ _ -> ()) name tests outputDir
 
 /// Run tests with C++ generation only (no compilation)
 let runTestCategoryGenOnly (name: string) (tests: (string * string) list) (outputDir: string) =

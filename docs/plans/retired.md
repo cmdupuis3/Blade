@@ -25,7 +25,7 @@ The seven structural plans, 01 to 07, have [their own page](structural/README.md
 | `plan-simplex-blocked-compute.md` | [symmetric-arrays.md](../features/symmetric-arrays.md) | an array stored block by block; dropping the row pointers |
 | `plan-unroll-and-jam.md` | [linear-algebra.md](../features/linear-algebra.md) | the same treatment for `prodsum` and `reduce` inside any map |
 | `plan-fortran-killer-2.md` | [intermediate-arrays.md](../features/intermediate-arrays.md), [linear-algebra.md](../features/linear-algebra.md), [random-numbers.md](../features/random-numbers.md), [input-records.md](../features/input-records.md) | in [plan-fortran-killer.md](plan-fortran-killer.md), which is shortened to its open part |
-| `plan-test-tiers.md` | [testing.md](../testing.md) | merged test programs, measuring what `test integration` misses |
+| `plan-test-tiers.md` | [testing.md](../testing.md) | merged test programs |
 
 ## The sections cited
 
@@ -189,6 +189,6 @@ The seven structural plans, 01 to 07, have [their own page](structural/README.md
 |---|---|
 | 3, D1 | Decided: a test counts as run if its program is run and checked, even when an unchanged program is not compiled again |
 | 7, D3 | Decided: joined test programs, about 25 tests each, one module per test. A trial with 25 programs of `basic` worked without renaming anything |
-| 8, D4 | How to check that `test integration` can be trusted: 10 double runs with equal results, each optimizer pass switched off once, 20 planted faults of which it must catch 90% |
+| 8, D4 | How to check that `test integration` can be trusted: 10 double runs with equal results, each optimizer pass switched off once, 20 planted faults of which it must catch 90%. Done in December 2026, except 7 of the double runs; the results are in [testing.md](../testing.md) |
 | D5 | Decided: the examples stay in their folder and run behind a flag |
-| P0 to P6 | Timing report; reuse of executables; comparisons in parallel; splitting the hand-written blocks (open); `test integration` and the table of keys; the check above (open); headers compiled once |
+| P0 to P6 | Timing report; reuse of executables; comparisons in parallel; splitting the hand-written blocks (open); `test integration` and the table of keys; the check above; headers compiled once |

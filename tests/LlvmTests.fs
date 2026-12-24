@@ -1015,6 +1015,21 @@ let runLlvmFactTests () : BlockResult =
     check "a band fold streams the affine nest (no pool, no table)" [] domainBandFoldSource
         [ "icmp sgt i64"; "select i1"; "fadd reassoc nsz contract double" ]
         [ "@.blade.roff"; "@blade_alloc_cells" ]
+    // Without a seed the FIRST cell seeds: the slot's "holds a value" bit picks
+    // the step, not the seed. Swapped arms still validate and print a wrong number.
+    (let src = domainBandFoldSource.Replace("reduce(method_for", "reduce((method_for").Replace("* 0.5, (+))", "* 0.5 |> compute), lambda(a, b) -> a - b)")
+     match emitUnder [] "facts" src with
+     | Error e -> fail "an unseeded band fold seeds from its first cell" e
+     | Ok raw ->
+         if System.Text.RegularExpressions.Regex.IsMatch(raw, @"br i1 %\w+, label %dfold\.step\d+, label %dfold\.seed\d+") then
+             pass "an unseeded band fold seeds from its first cell" "have -> step, else seed"
+         else fail "an unseeded band fold seeds from its first cell" "no branch have -> step, else seed")
+    // Two reads of one row of a deferred map, the first inside a loop: the loop's
+    // view of the row ends with the loop. Kept, it is an array rebound in a loop
+    // body, which the lane refuses: a quiet fall back to C++ everywhere else.
+    check "a deferred map's row read in a loop leaves the map's own slot" []
+        "let m: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]\nlet n: Int64 = 1\nlet d = method_for(m) <@> lambda(x) -> x / n\nfunction f(k: Int64) -> Int64 = {\n    let i: Int64 = k % 2\n    let a = reduce(method_for(0..3) <@> lambda(j) -> d(i)(j), (+))\n    a + d(1)(2)\n}\nlet u = f(2)\nlet v = f(3)\n"
+        [ "define internal i64 @bl_f" ] []
     // A KEYED read of a materialized domain array addresses it by lex rank
     // through a prefix table of the OUTER field only (one entry per row,
     // never per cell), behind the C++ key index's BL8006 membership abort.

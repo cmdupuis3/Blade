@@ -176,7 +176,8 @@ let runOrbWreathTests () : Blade.Tests.TestHarness.BlockResult =
         { Block = blockName; Passed = 0; Failed = 1; Skipped = 0; FailedNames = ["orb_wreath_tests.cpp missing"] }
     else
         let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
-        let exePath = Blade.Nullness.changeExtension testSrc exeExt
+        use bin = new BinaryDir()
+        let exePath = bin.File("orb_wreath_tests" + exeExt)
         // C++20: the header's level lists are template packs with `if constexpr`
         // sign dispatch (c++17 suffices for neither the pack idioms nor the
         // concepts-adjacent diagnostics the file leans on).
