@@ -293,7 +293,7 @@ let private runExeCapture (exeFile: string) : Result<int * string * string, stri
         let errTask = Blade.Runtime.readToEndOffPool proc.StandardError
         if proc.WaitForExit 60000 then Ok (proc.ExitCode, outTask.Result, errTask.Result)
         else
-            (try proc.Kill() with _ -> ())
+            (try proc.Kill true with _ -> ())
             Error "execution timed out after 60s"
     with ex -> Error ($"execution exception: {ex.Message}")
 

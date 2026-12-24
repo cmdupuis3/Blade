@@ -33,6 +33,16 @@ type PackedReadOpts = {
     Window: (int64 * int64) option
 }
 
+/// The C++ element type of a provider's pool. An Int64 is `int64_t`, the type
+/// every consumer names; `long long` is another type where `int64_t` is `long`
+/// (Linux, G621), so a library entry point that takes one casts at its call.
+let poolElemCpp (t: IRType) : string =
+    match t with
+    | IRTScalar ETFloat32 -> "float"
+    | IRTScalar ETInt32 -> "int"
+    | IRTScalar ETInt64 -> "int64_t"
+    | _ -> "double"
+
 /// THE PROVIDER BOUNDARY RULE: a missing value never crosses a provider
 /// boundary disguised as a number. One rule per stored variable, computed by
 /// the variable's provider from compile-time metadata (`ProviderSpec.

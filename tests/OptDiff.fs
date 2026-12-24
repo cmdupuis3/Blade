@@ -355,7 +355,7 @@ let private emitInWorkers (licensed: bool) (slice: Slice) (categories: string li
                     | None -> "an emission worker exited before it was ready"
                 lock gate (fun () -> startFailure.Value <- Some why)
             (try w.StandardInput.Close() with :? IOException -> ())
-            if not (w.WaitForExit 10000) then (try w.Kill() with _ -> ())
+            if not (w.WaitForExit 10000) then (try w.Kill true with _ -> ())
     let threads =
         [ for _ in 1 .. jobs do
             let t = System.Threading.Thread(lane)

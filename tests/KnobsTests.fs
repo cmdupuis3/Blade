@@ -61,9 +61,9 @@ let private fmtOrigin (o: (string * Toolchain.Origin) option) =
     | Some (v, Toolchain.FromEnv) -> "Env " + fmtStr v
     | Some (v, Toolchain.FromFile) -> "File " + fmtStr v
 let private normalize (s: string) =
-    let lad = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+    let stores = Platforms.cacheRoot () |> Option.defaultValue "<no cache root>"
     s.Replace(AppContext.BaseDirectory.Replace("\\", "\\\\"), (if OperatingSystem.IsWindows() then "<base>\\\\" else "<base>/"))
-     .Replace(lad.Replace("\\", "\\\\"), "<localappdata>")
+     .Replace(stores.Replace("\\", "\\\\"), (if OperatingSystem.IsWindows() then "<localappdata>\\\\Blade" else "<localappdata>/Blade"))
 
 /// The tables were recorded on Windows. Elsewhere a row's paths, in its setting
 /// and in the recorded text, are read as this system's: `C:\bt\cache` is
@@ -82,8 +82,6 @@ let private hostPathList (s: string) : string =
 
 let private hostTextOf (reader: string) : string -> string =
     match reader with
-    // the private spool takes a drive-letter root on every system
-    | "CodeGenPrivateSpool.knobPolicy" -> id
     | "LinAlgPatterns.blasCompileLink" | "LinAlgPatterns.lapackCompileLink" -> hostPathList
     | _ -> hostPaths
 

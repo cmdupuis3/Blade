@@ -1734,6 +1734,19 @@ let runLinAlgEmptyTests () : BlockResult =
     { Block = blockName; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = names }
 
 
+/// What the raw-bit tests' assembly censuses count, by instruction set: x86
+/// (AVX and FMA names) or AArch64 (Advanced SIMD and scalar names).
+module private AsmCensus =
+    let private arm64 = RuntimeInformation.ProcessArchitecture = Architecture.Arm64
+    let private any (names: string list) (line: string) = names |> List.exists line.Contains
+    /// A fused multiply-add or -subtract, scalar or packed.
+    let fused : string -> bool =
+        if arm64 then any [ "fmla"; "fmls"; "fmadd"; "fmsub"; "fnmadd"; "fnmsub" ] else any [ "vfmadd"; "vfmsub"; "vfnmadd" ]
+    let packedFusedF64 (line: string) =
+        if arm64 then line.Contains "fmla" && line.Contains ".2d" else any [ "vfmadd231pd"; "vfmadd132pd"; "vfmadd213pd" ] line
+    let packedAddF64 (line: string) = if arm64 then line.Contains "fadd" && line.Contains ".2d" else line.Contains "vaddpd"
+    let packedAddF32 (line: string) = if arm64 then line.Contains "fadd" && line.Contains ".4s" else line.Contains "vaddps"
+
 /// RAW-BIT tests of the packed-triangle SYRK tile (cpp/syrk_tile_tests.cpp over
 /// the SHIPPED blade_tiles.h + blade_packed_gemm.hpp): the BLAS-off arm of the
 /// same-array `comm` row contraction must reproduce the per-cell prodsum it
@@ -1827,16 +1840,15 @@ let runSyrkTileTests () : BlockResult =
             match runProc "g++" $"{flags} -S -o \"{asm}\" \"{testSrc}\"" 120000 with
             | Some 0, _, _ ->
                 let lines = File.ReadAllLines asm
-                let count (pat: string) = lines |> Array.filter (fun l -> l.Contains pat) |> Array.length
-                let anyFma = count "vfmadd" + count "vfmsub" + count "vfnmadd"
-                let packedFma = count "vfmadd231pd" + count "vfmadd132pd" + count "vfmadd213pd"
+                let anyFma = lines |> Array.filter AsmCensus.fused |> Array.length
+                let packedFma = lines |> Array.filter AsmCensus.packedFusedF64 |> Array.length
                 if mode = "off" then
-                    if anyFma = 0 then pass "vfmadd census contract=off" "0 fused instructions in the TU (mul + add, as the serial loop)"
-                    else fail "vfmadd census contract=off" ($"{anyFma} fused instruction(s) under -ffp-contract=off")
+                    if anyFma = 0 then pass "fused census contract=off" "0 fused instructions in the TU (mul + add, as the serial loop)"
+                    else fail "fused census contract=off" ($"{anyFma} fused instruction(s) under -ffp-contract=off")
                 else
-                    if packedFma >= 12 then pass "vfmadd census contract=fast" ($"{packedFma} packed vfmadd (tile s loop: 12 per step per variant)")
-                    else fail "vfmadd census contract=fast" ($"only {packedFma} packed vfmadd: the tile did not contract")
-            | _, o, e -> fail $"vfmadd census contract={mode}" ($"-S failed: {(o + e).Trim()}")
+                    if packedFma >= 12 then pass "fused census contract=fast" ($"{packedFma} packed vfmadd (tile s loop: 12 per step per variant)")
+                    else fail "fused census contract=fast" ($"only {packedFma} packed vfmadd: the tile did not contract")
+            | _, o, e -> fail $"fused census contract={mode}" ($"-S failed: {(o + e).Trim()}")
         (try Directory.Delete(work, true) with _ -> ())
         printFooter blockName [ $"{passed} passed"; $"{failed} failed" ]
         { Block = blockName; Passed = passed; Failed = failed; Skipped = 0; FailedNames = names }
@@ -1976,16 +1988,16 @@ let runFoldLanesTests () : BlockResult =
                     let m = labelRx.Match l
                     if m.Success && not (m.Groups[1].Value.StartsWith ".L") then current <- m.Groups[1].Value
                     elif current.Contains "10blade_fold" then
-                        if l.Contains "vfmadd" || l.Contains "vfmsub" || l.Contains "vfnmadd" then fmaIn <- fmaIn + 1
-                        if l.Contains "vaddpd" then addPd <- addPd + 1
-                        if l.Contains "vaddps" then addPs <- addPs + 1
+                        if AsmCensus.fused l then fmaIn <- fmaIn + 1
+                        if AsmCensus.packedAddF64 l then addPd <- addPd + 1
+                        if AsmCensus.packedAddF32 l then addPs <- addPs + 1
                 if fmaIn <> 0 then
-                    fail $"vfmadd census contract={mode}" ($"{fmaIn} fused instruction(s) inside blade_fold functions (a product was fused into its add)")
+                    fail $"fused census contract={mode}" ($"{fmaIn} fused instruction(s) inside blade_fold functions (a product was fused into its add)")
                 elif addPd < 8 || addPs < 8 then
-                    fail $"vfmadd census contract={mode}" ($"only {addPd} vaddpd / {addPs} vaddps inside blade_fold functions: the forms did not vectorize")
+                    fail $"fused census contract={mode}" ($"only {addPd} packed double / {addPs} packed float adds inside blade_fold functions: the forms did not vectorize")
                 else
-                    pass $"vfmadd census contract={mode}" ($"0 fused instructions in blade_fold functions; {addPd} vaddpd, {addPs} vaddps (rounded product, then add)")
-            | _, o, e -> fail $"vfmadd census contract={mode}" ($"-S failed: {(o + e).Trim()}")
+                    pass $"fused census contract={mode}" ($"0 fused instructions in blade_fold functions; {addPd} packed double, {addPs} packed float adds (rounded product, then add)")
+            | _, o, e -> fail $"fused census contract={mode}" ($"-S failed: {(o + e).Trim()}")
         (try Directory.Delete(work, true) with _ -> ())
         printFooter blockName [ $"{passed} passed"; $"{failed} failed" ]
         { Block = blockName; Passed = passed; Failed = failed; Skipped = 0; FailedNames = names }
@@ -2177,17 +2189,16 @@ let runRowContractionTileTests () : BlockResult =
             match runProc "g++" $"{flags} -S -o \"{asm}\" \"{testSrc}\"" 180000 with
             | Some 0, _, _ ->
                 let lines = File.ReadAllLines asm
-                let count (pat: string) = lines |> Array.filter (fun l -> l.Contains pat) |> Array.length
-                let anyFma = count "vfmadd" + count "vfmsub" + count "vfnmadd"
-                let packedFma = count "vfmadd231pd" + count "vfmadd132pd" + count "vfmadd213pd"
+                let anyFma = lines |> Array.filter AsmCensus.fused |> Array.length
+                let packedFma = lines |> Array.filter AsmCensus.packedFusedF64 |> Array.length
                 if mode = "off" then
-                    if anyFma = 0 then pass "vfmadd census contract=off" "0 fused instructions in the TU (mul + add, as the serial loops)"
-                    else fail "vfmadd census contract=off" ($"{anyFma} fused instruction(s) under -ffp-contract=off")
+                    if anyFma = 0 then pass "fused census contract=off" "0 fused instructions in the TU (mul + add, as the serial loops)"
+                    else fail "fused census contract=off" ($"{anyFma} fused instruction(s) under -ffp-contract=off")
                 else
                     // 12 per step per 6x8 kloop (P, Q, simplex) + 8 per paired 4x4 step
-                    if packedFma >= 20 then pass "vfmadd census contract=fast" ($"{packedFma} packed vfmadd (6x8 kloops: 12 per step; paired 4x4: 8)")
-                    else fail "vfmadd census contract=fast" ($"only {packedFma} packed vfmadd: the tiles did not contract")
-            | _, o, e -> fail $"vfmadd census contract={mode}" ($"-S failed: {(o + e).Trim()}")
+                    if packedFma >= 20 then pass "fused census contract=fast" ($"{packedFma} packed vfmadd (6x8 kloops: 12 per step; paired 4x4: 8)")
+                    else fail "fused census contract=fast" ($"only {packedFma} packed vfmadd: the tiles did not contract")
+            | _, o, e -> fail $"fused census contract={mode}" ($"-S failed: {(o + e).Trim()}")
         (try Directory.Delete(work, true) with _ -> ())
     printFooter blockName [ $"{passed} passed"; $"{failed} failed" ]
     { Block = blockName; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = names }
@@ -2328,7 +2339,7 @@ let runBlasTierTests () : BlockResult =
             File.WriteAllText(libPath, "")
             let (_, linkHalf2) = LinAlgPatterns.blasBuildFlags true false
             check "OpenBlasDir expansion, lib present -> direct path link"
-                (linkHalf2 = $" \"{libPath}\"")
+                (linkHalf2 = $" \"{libPath}\"" + Platforms.runtimePathArg libPath)
                 "Platforms.findSharedLib hit"
         finally
             try Directory.Delete(tmpPrefix, true) with _ -> ()

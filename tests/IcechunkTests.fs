@@ -1412,7 +1412,7 @@ let total = reduce(A, (+), axes = 2)
         (let missingDir = Path.Combine(Path.GetTempPath(), "blade_ic_missing_" + Guid.NewGuid().ToString("N"))
          Directory.CreateDirectory missingDir |> ignore
          try
-            let exeName = "icechunk_read_e2e_bare" + (if OperatingSystem.IsWindows() then ".exe" else "")
+            let exeName = "icechunk_read_e2e_bare" + (if OperatingSystem.IsWindows() then ".exe" else ".out")
             let builtExe = Path.Combine(e2eDir, exeName)
             if File.Exists builtExe then
                 let exeCopy = Path.Combine(missingDir, exeName)

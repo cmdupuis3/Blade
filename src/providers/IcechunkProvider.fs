@@ -2433,14 +2433,6 @@ module CppIcechunk =
           "#include <string>"
           "#include <limits>" ]
 
-    let private elemCppOf (t: IRType) : string =
-        match t with
-        | IRTScalar ETFloat32 -> "float"
-        | IRTScalar ETFloat64 -> "double"
-        | IRTScalar ETInt32 -> "int"
-        | IRTScalar ETInt64 -> "int64_t"
-        | _ -> "double"
-
     let private normPath (p: string) : string = p.Replace('\\', '/')
 
     /// A C++ string literal for a baked path: separators normalized (the
@@ -2717,7 +2709,7 @@ module CppIcechunk =
         if ra.Meta.Shape.IsEmpty then
             internalError $"icechunk codegen: variable '{varName}' is rank 0 -- rank-0 arrays are not supported by the icechunk provider (this indicates a typing inconsistency)"
         let v = cppVarName
-        let elemCpp = elemCppOf arrType.ElemType
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp arrType.ElemType
         let assemble = ZarrProvider.CppZarr.genAssembleFlatVia path (icechunkChunkFetch ra) ra.Meta v elemCpp
         assemble @ materializeFlat ra v elemCpp true true
 
@@ -2738,7 +2730,7 @@ module CppIcechunk =
         if ra.Meta.Shape.IsEmpty then
             internalError $"icechunk codegen: variable '{varName}' is rank 0 -- rank-0 arrays are not supported by the icechunk provider (this indicates a typing inconsistency)"
         let v = cppVarName
-        let elemCpp = elemCppOf arrType.ElemType
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp arrType.ElemType
         let fetch = icechunkChunkFetch ra
         let phase1 =
             [ $"size_t {v}__read1 = 0, {v}__read2 = 0;" ]
@@ -2786,7 +2778,7 @@ module CppIcechunk =
                  internalError $"icechunk codegen: variable '{varName}': the store declares an orbit (iterated-wreath) head, so the variable must type as a SOLE OrbIdx group")
             if opts.Distribute then
                 unsupported $"icechunk codegen: variable '{varName}': the MPI-distributed read is not defined for an OrbIdx (iterated-wreath) pool (spec_version 2 is the flat single-pool layout only)"
-            ZarrProvider.CppZarr.genAssembleFlatVia path (icechunkChunkFetch ra) meta cppVarName (elemCppOf arrType.ElemType)
+            ZarrProvider.CppZarr.genAssembleFlatVia path (icechunkChunkFetch ra) meta cppVarName (Blade.ProviderRegistry.poolElemCpp arrType.ElemType)
         | Some layout ->
             let g = layout.Group
             (match arrType.IndexTypes with
@@ -2805,7 +2797,7 @@ module CppIcechunk =
              | [] -> internalError $"icechunk codegen: variable '{varName}': packed read with no index types")
             // opts.Distribute is ignored for the flat pool layout, exactly as
             // the Zarr provider does: only the blocks assembler is rank-scoped.
-            ZarrProvider.CppZarr.genAssembleFlatVia path (icechunkChunkFetch ra) meta cppVarName (elemCppOf arrType.ElemType)
+            ZarrProvider.CppZarr.genAssembleFlatVia path (icechunkChunkFetch ra) meta cppVarName (Blade.ProviderRegistry.poolElemCpp arrType.ElemType)
 
     /// Writes are refused BY NAME: an Icechunk write is a COMMIT, not an
     /// in-place store write (§8, §11).

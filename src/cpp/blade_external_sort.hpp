@@ -1,8 +1,8 @@
 // The EXTERNAL STABLE SORT (round 4 wave 4, lane D item D1 / ST14; plan rule
 // `external-sort v1`). Runs only under the explicit private-spool grant
 // (BLADE_PRIVATE_SPOOL); every byte it puts on disk goes through
-// blade_private_spool.hpp's D06 protocol (private run directory, ownership
-// manifest, quotas, per-block CRCs, cleanup on every exit path).
+// blade_private_spool.hpp's D06 protocol (private owned scratch, quotas,
+// per-block CRCs, cleanup on every exit path).
 //
 // The contract is `sort(A, key)`'s (docs/features/sql.md section 9): stable
 // ascending under the TOTAL preorder of blade_rt::sort_key_less. Each key is
@@ -145,14 +145,10 @@ inline ps::Status sort(const char* root, std::uint64_t memory, std::uint64_t dis
   if (s) owner = 2;
   if (!s) return abort_with(s);
 #ifdef BLADE_PRIVATE_SPOOL_TESTING
-  if (testing::corrupt_block < stats.plan.blocks) { // flip one payload byte of a sealed block
-    if (std::FILE* f = std::fopen(ps::detail::active.data, "r+b")) {
-      const long at = static_cast<long>(ps::header_bytes + testing::corrupt_block * (ps::block_header_bytes + 16 * sh.block)
-                                        + ps::block_header_bytes + 3);
-      if (std::fseek(f, at, SEEK_SET) == 0) { const int c = std::fgetc(f); std::fseek(f, at, SEEK_SET); std::fputc(c ^ 0xff, f); }
-      std::fclose(f);
-    }
-  }
+  if (testing::corrupt_block < stats.plan.blocks) // flip one payload byte of a sealed block
+    (void)ps::detail::flip_byte(ps::detail::active,
+                                ps::header_bytes + testing::corrupt_block * (ps::block_header_bytes + 16 * sh.block)
+                                + ps::block_header_bytes + 3);
 #endif
   s = sealed.open(reader);
   if (s) owner = 3;

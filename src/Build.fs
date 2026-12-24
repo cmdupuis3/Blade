@@ -430,6 +430,12 @@ let internal resolveToolIn (dirs: string list) (tool: string) : string option =
         |> List.tryFind (fun p -> File.Exists p)
         |> Option.map (fun p -> Path.GetFullPath p)
 
+let private msys2Clang = @"C:\msys64\clang64\bin\clang.exe"
+
+/// The place besides PATH `resolveClang` looks, as a message says it.
+let internal clangFallbackNote : string =
+    if Platforms.os = Platforms.Windows then @" or at C:\msys64\clang64\bin" else ""
+
 /// Resolve the clang that compiles the BLADE_LLVM lane's `.ll`, in the
 /// documented order: the BLADE_LLVM_CLANG override (used VERBATIM, so a bad
 /// value fails loudly instead of being silently replaced), then `clang` on
@@ -442,8 +448,7 @@ let resolveClang () : string option =
     | null | "" ->
         if clangPathProbe.Value then Some (resolveToolIn (toolSearchDirs ()) "clang" |> Option.defaultValue "clang")
         else
-            let msys2 = @"C:\msys64\clang64\bin\clang.exe"
-            if File.Exists msys2 then Some msys2 else None
+            if Platforms.os = Platforms.Windows && File.Exists msys2Clang then Some msys2Clang else None
     | over -> Some (over.Trim())
 
 /// Whether g++ is actually present and runnable on PATH. Delegates to the
@@ -489,7 +494,7 @@ let runProc (exe: string) (args: string) (timeoutMs: int) : Result<unit, BuildFa
         let outT = Blade.Runtime.readToEndOffPool proc.StandardOutput
         let errT = Blade.Runtime.readToEndOffPool proc.StandardError
         if not (proc.WaitForExit(timeoutMs)) then
-            (try proc.Kill() with _ -> ())
+            (try proc.Kill true with _ -> ())
             Error (BuildFailure.processTimedOut exe timeoutMs)
         else
             let combined =
@@ -751,7 +756,7 @@ let compileCppMemcheck (srcText: string option) (extraLinkInputs: string list) (
 // re-compile into a file copy: key = SHA256 over everything g++ reads or is
 // told (compiler identity, command line, the .cpp, the 13 deployed runtime
 // headers, the identity of every explicitly-linked DLL), value = the produced
-// .exe under %LOCALAPPDATA%\Blade\exe-cache.
+// executable under <cache root>/exe-cache (Platforms.cacheRoot).
 //
 // The key errs toward OVER-invalidation: every emission-relevant env gate
 // (BLADE_MARCH / BLADE_FP_CONTRACT / BLADE_BLAS+OPENBLAS_DIR / BLADE_CUBLAS /
@@ -762,16 +767,13 @@ let compileCppMemcheck (srcText: string option) (extraLinkInputs: string list) (
 
 /// Where the cache lives, or `None` when it is off. Read PER CALL like every
 /// other env gate in this file (a harness may pin it mid-process):
-///   unset | `1` | `on` | `true`  -> %LOCALAPPDATA%\Blade\exe-cache
+///   unset | `1` | `on` | `true`  -> <cache root>/exe-cache
 ///   `0` | `off` | `false`        -> disabled
 ///   an ABSOLUTE path             -> that directory
 ///   anything else                -> disabled (an unreadable setting must not
 ///                                   silently serve stale binaries)
 let internal exeCacheDir () : string option =
-    let defaultDir () =
-        let root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-        if String.IsNullOrEmpty root then None
-        else Some (Path.Combine(root, "Blade", "exe-cache"))
+    let defaultDir () = Platforms.cacheRoot () |> Option.map (fun root -> Path.Combine(root, "exe-cache"))
     match Knobs.directory Knobs.exeCache true with
     | Knobs.Parse.DefaultDirectory -> defaultDir ()
     | Knobs.Parse.NoDirectory -> None
@@ -937,12 +939,14 @@ let private runtimeHeaderDigestFor (cppText: string) : string =
         |> String.concat " "
     with _ -> ""
 
-/// Size + mtime of every DLL named outright on the link line (netcdf.dll,
-/// libopenblas.dll). Their PATH is already in `args`, but their CONTENT is
+/// Size + mtime of every shared library named outright on the link line
+/// (netcdf.dll, libopenblas.so). Their PATH is already in `args`, but their CONTENT is
 /// not: a reinstalled OpenBLAS at the same path must invalidate.
 let private linkedDllStamp (args: string) : string =
     args.Split('"')
-    |> Array.filter _.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+    |> Array.filter (fun p ->
+        p.EndsWith(Platforms.sharedLibExtension, StringComparison.OrdinalIgnoreCase)
+        || (Platforms.os = Platforms.Linux && (Blade.Nullness.fileName p).Contains ".so."))
     |> Array.map (fun p ->
         try
             let fi = FileInfo(p)
@@ -1027,10 +1031,7 @@ let private evictExeCache (dir: string) : unit =
 // ---------------------------------------------------------------------------
 
 let tileCacheDir () : string option =
-    let defaultDir () =
-        let root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-        if String.IsNullOrEmpty root then None
-        else Some (Path.Combine(root, "Blade", "tile-cache"))
+    let defaultDir () = Platforms.cacheRoot () |> Option.map (fun root -> Path.Combine(root, "tile-cache"))
     match Knobs.directory Knobs.tileCache false with
     | Knobs.Parse.DefaultDirectory -> defaultDir ()
     | Knobs.Parse.NoDirectory -> None
@@ -1209,17 +1210,14 @@ let private storeExeCache (dir: string) (key: string) (exeFullPath: string) : un
 //   - The emitted text and the executable-cache key do not change: the output
 //     is the same program (the generated assembly was compared byte for byte).
 //
-// BLADE_PCH: unset / 1 / on = %LOCALAPPDATA%\Blade\pch-cache; 0 / off =
+// BLADE_PCH: unset / 1 / on = <cache root>/pch-cache; 0 / off =
 // disabled; an absolute path = that directory. Read per call.
 // Its `--verbose` lines carry the executable cache's `[cache]` prefix, which
 // the harnesses that compare a verbose run's stderr already strip.
 // ---------------------------------------------------------------------------
 
 let internal pchCacheDir () : string option =
-    let defaultDir () =
-        let root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-        if String.IsNullOrEmpty root then None
-        else Some (Path.Combine(root, "Blade", "pch-cache"))
+    let defaultDir () = Platforms.cacheRoot () |> Option.map (fun root -> Path.Combine(root, "pch-cache"))
     match Knobs.directory Knobs.pch true with
     | Knobs.Parse.DefaultDirectory -> defaultDir ()
     | Knobs.Parse.NoDirectory -> None
@@ -1329,7 +1327,7 @@ let private buildPrecompiledPrelude (dir: string) (keyDir: string) (compileHalf:
         let stdoutTask = Blade.Runtime.readToEndOffPool proc.StandardOutput
         let stderrTask = Blade.Runtime.readToEndOffPool proc.StandardError
         let finished = proc.WaitForExit(120000)
-        if not finished then (try proc.Kill() with _ -> ())
+        if not finished then (try proc.Kill true with _ -> ())
         stdoutTask.Result |> ignore
         let stderr = stderrTask.Result
         CompileStats.recordPchBuild watch.Elapsed
@@ -1355,7 +1353,6 @@ let private buildPrecompiledPrelude (dir: string) (keyDir: string) (compileHalf:
 /// build runs under one process-wide gate: the other workers that want the
 /// same prelude wait for it instead of each building their own.
 let private tryPrecompiledPrelude (compileHalf: string) (cppText: string) : (string * string) option =
-    if Platforms.os <> Platforms.Windows then None else
     match pchCacheDir () with
     | None -> None
     | Some dir ->
@@ -1413,6 +1410,42 @@ let private notePreludeOnlyFailure (key: string) : unit =
                 eprintfn "[cache] pch dropped %s after %d failures" (Path.GetFileName (Path.GetDirectoryName p)) strikes
         | _ -> pchMemo[key] <- PchUnusable
 
+/// The compile half and the link half of an MPI program's g++ line, each with a
+/// leading space per flag. Windows: MSYS2's `msmpi` package is on g++'s default
+/// paths. Elsewhere it is not (Debian and Fedora keep mpi.h in a directory of
+/// the implementation's own), so the implementation's compiler wrapper is asked:
+/// `mpicxx -show` prints the command it would run, in Open MPI and in MPICH.
+/// Only its search paths, libraries and linker options are taken, never its
+/// optimization flags. (`-Wl,` whole: a run path can be spelled as two of them,
+/// `-Wl,-rpath -Wl,/opt/openmpi/lib`.)
+let private mpiBuildFlags : Lazy<string * string> =
+    lazy (
+        let bare = ("", " " + Platforms.mpiLinkFlag)
+        if Platforms.os = Platforms.Windows then bare
+        else
+            try
+                let psi = ProcessStartInfo("mpicxx", "-show")
+                psi.RedirectStandardOutput <- true
+                psi.RedirectStandardError <- true
+                psi.UseShellExecute <- false
+                use proc = Blade.Nullness.startProcess psi
+                let out = Blade.Runtime.readToEndOffPool proc.StandardOutput
+                Blade.Runtime.readToEndOffPool proc.StandardError |> ignore
+                if not (proc.WaitForExit 10000) then
+                    (try proc.Kill true with _ -> ())
+                    bare
+                else
+                    let tokens = out.Result.Split([| ' '; '\t'; '\n' |], StringSplitOptions.RemoveEmptyEntries) |> Array.toList
+                    let pick (prefixes: string list) =
+                        tokens
+                        |> List.filter (fun t -> prefixes |> List.exists (fun p -> t.StartsWith(p, StringComparison.Ordinal)))
+                        |> List.map (fun t -> " " + t)
+                        |> String.concat ""
+                    match pick ["-l"] with
+                    | "" -> bare
+                    | _ -> (pick ["-I"], pick ["-L"; "-l"; "-Wl,"])
+            with _ -> bare)
+
 /// Compile a C++ file with g++. `extraLinkInputs` are appended after the
 /// source (linker order) -- e.g. the hybrid mpi+cuda build passes the
 /// nvcc-built device DLL here (MinGW links DLL export tables directly).
@@ -1463,14 +1496,9 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
         //     install: MSYS2 pacman, apt, brew).
         let needsNetcdf = cppText.Contains "#include <netcdf.h>"
 
-        // MPI programs include <mpi.h> and call the MPI C API -- the MPI
-        // dev package puts the header/import lib on g++'s default search
-        // paths in the supported installs (MSYS2 mingw-w64 `msmpi` on
-        // Windows, OpenMPI/MPICH elsewhere), so the bare per-OS link flag
-        // suffices (mirrors -lnetcdf above; Platforms.mpiLinkFlag owns the
-        // spelling).
+        // MPI programs include <mpi.h> and call the MPI C API (mpiBuildFlags).
         let needsMpi = cppText.Contains "#include <mpi.h>"
-        let mpiFlags = if needsMpi then " " + Platforms.mpiLinkFlag else ""
+        let (mpiCompileFlags, mpiFlags) = if needsMpi then mpiBuildFlags.Value else ("", "")
         let netcdfFlags =
             if not needsNetcdf then ""
             else
@@ -1480,7 +1508,7 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
                      let incFlag = sprintf " -I\"%s\"" (Path.Combine(dir, "include"))
                      let linkFlag =
                          match Platforms.findSharedLib dir "netcdf" with
-                         | Some lib -> $" \"{lib}\""
+                         | Some lib -> $" \"{lib}\"" + Platforms.runtimePathArg lib
                          | None -> sprintf " -L\"%s\" -lnetcdf" (Path.Combine(dir, "lib"))
                      incFlag + linkFlag)
 
@@ -1557,7 +1585,7 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
         // header is compiled (the precompiled prelude is built with exactly
         // it); `args` is the same text as before the split, so the executable
         // cache's keys are unchanged.
-        let compileHalf = $"-std=c++17 {optFlags ()}{rrDefines}{tileDefines} {ompFlag} {safetyFlags}{blasCompileFlags}"
+        let compileHalf = $"-std=c++17 {optFlags ()}{rrDefines}{tileDefines} {ompFlag} {safetyFlags}{blasCompileFlags}{mpiCompileFlags}"
         let linkHalf = $" -o \"{exeFullPath}\" \"{cppFullPath}\"{extraFlags}{netcdfFlags}{mpiFlags}{blasLinkFlags}"
         let args = compileHalf + linkHalf
         
@@ -1567,12 +1595,9 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
         //   - extra link inputs / the cuBLAS device half: the .dll or .so was
         //     built by another toolchain in this same run; its content is not
         //     in the key.
-        //   - non-Windows: %LOCALAPPDATA% has no counterpart here and no
-        //     consumer runs there yet.
         //   - memcheck: rerouted to compileCppMemcheck long before this point.
         let cacheSlot =
             if not (List.isEmpty extraLinkInputs) || not (List.isEmpty deviceInputs) then None
-            elif Platforms.os <> Platforms.Windows then None
             else
                 match exeCacheDir () with
                 | None -> None
@@ -1601,7 +1626,7 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
             // 300s: spectra-scale generated programs (rank-2 transforms, capped
             // at 65536 cells) can legitimately push g++ this long under -O3.
             if not (proc.WaitForExit(300000)) then
-                (try proc.Kill() with _ -> ())
+                (try proc.Kill true with _ -> ())
                 Error (BuildFailure.gppTimedOut ())
             else
                 let stdout = stdoutTask.Result
@@ -1692,7 +1717,7 @@ let compileCuda (cuFile: string) (_outputDir: string) : Result<string, BuildFail
         let stderrTask = Blade.Runtime.readToEndOffPool proc.StandardError
 
         if not (proc.WaitForExit(120000)) then
-            try proc.Kill() with _ -> ()
+            try proc.Kill true with _ -> ()
             Error (BuildFailure.nvccTimedOut ())
         else
 
@@ -2078,19 +2103,16 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
         | Ok (shimObj, shimIdentity) ->
             let args =
                 $"{(llvmOptFlags ())}{llvmOrderedReductionsFlag} -Wno-override-module -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}{clangLibmArg}"
-            // Windows-only for the same reason as the g++ arm; a key that
-            // cannot be built (unreadable .ll) just skips the cache, never
-            // the compile.
+            // A key that cannot be built (unreadable .ll) just skips the
+            // cache, never the compile.
             let cacheSlot =
-                if Platforms.os <> Platforms.Windows then None
-                else
-                    match exeCacheDir () with
-                    | None -> None
-                    | Some cdir ->
-                        try
-                            let llText = File.ReadAllText llFull
-                            Some (cdir, llvmExeCacheKey clang args llText (shimIdentity + tilesIdentity) shimObj exeFull llFull)
-                        with _ -> None
+                match exeCacheDir () with
+                | None -> None
+                | Some cdir ->
+                    try
+                        let llText = File.ReadAllText llFull
+                        Some (cdir, llvmExeCacheKey clang args llText (shimIdentity + tilesIdentity) shimObj exeFull llFull)
+                    with _ -> None
             match cacheSlot with
             | Some (cdir, key) when tryExeCacheHit cdir key exeFull -> Ok exeFull
             | _ ->
@@ -2248,7 +2270,7 @@ let runExecutableIn (cwd: string) (exeFile: string) : Result<int * string, Build
             let output = if String.IsNullOrEmpty(stderr) then stdout else stdout + "\n[stderr]: " + stderr
             Ok (proc.ExitCode, output)
         else
-            try proc.Kill() with _ -> ()
+            try proc.Kill true with _ -> ()
             // WHAT IT MANAGED TO SAY, before it stopped saying anything.
             //
             // A bare "timed out after 120s" is not a diagnosis: it cannot
@@ -2311,9 +2333,9 @@ let mpiexecPath : Lazy<string option> =
             if Path.IsPathRooted exe then File.Exists exe
             else probeToolLoose exe "-help" "mpi"))
 
-/// Whether g++ can compile+link an MPI program (Platforms.mpiLinkFlag
-/// resolvable -- the MSYS2 msmpi package on Windows, the OpenMPI/MPICH dev
-/// package elsewhere): one real link probe in a temp dir, lazy so ordinary
+/// Whether g++ can compile+link an MPI program (mpiBuildFlags resolvable --
+/// the MSYS2 msmpi package on Windows, the OpenMPI/MPICH dev package
+/// elsewhere): one real link probe in a temp dir, lazy so ordinary
 /// invocations never pay for it.
 let hasMpiLink : Lazy<bool> =
     lazy (
@@ -2324,7 +2346,8 @@ let hasMpiLink : Lazy<bool> =
             File.WriteAllText(src,
                 "#include <mpi.h>\nint main(int argc, char** argv){ MPI_Init(&argc,&argv); MPI_Finalize(); return 0; }\n")
             let exe = Path.Combine(dir, "mpi_probe" + Platforms.exeExtension)
-            let psi = ProcessStartInfo("g++", $"-std=c++17 \"{src}\" {Platforms.mpiLinkFlag} -o \"{exe}\"")
+            let (compileFlags, linkFlags) = mpiBuildFlags.Value
+            let psi = ProcessStartInfo("g++", $"-std=c++17{compileFlags} \"{src}\"{linkFlags} -o \"{exe}\"")
             psi.RedirectStandardOutput <- true
             psi.RedirectStandardError <- true
             psi.UseShellExecute <- false
@@ -2352,6 +2375,13 @@ let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cwd
             prependNetcdfBin psi
+            // The rank count is the user's own: Open MPI refuses more ranks than
+            // cores unless told otherwise (its 4.x name, then its 5.x name), and
+            // MS-MPI and MPICH do not. A value the user set stays.
+            if Platforms.os <> Platforms.Windows then
+                for (name, value) in [ "OMPI_MCA_rmaps_base_oversubscribe", "1"
+                                       "PRTE_MCA_rmaps_default_mapping_policy", ":oversubscribe" ] do
+                    if not (psi.Environment.ContainsKey name) then psi.Environment[name] <- value
             use proc = Blade.Nullness.startProcess psi
             let stdoutTask = Blade.Runtime.readToEndOffPool proc.StandardOutput
             let stderrTask = Blade.Runtime.readToEndOffPool proc.StandardError
@@ -2361,7 +2391,7 @@ let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int
                 let output = if String.IsNullOrEmpty(stderr) then stdout else stdout + "\n[stderr]: " + stderr
                 Ok (proc.ExitCode, output)
             else
-                try proc.Kill() with _ -> ()
+                try proc.Kill true with _ -> ()
                 Error (BuildFailure.mpiRunTimedOut ())
         with ex ->
             Error (BuildFailure.runException ex.Message)

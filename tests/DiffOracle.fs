@@ -72,7 +72,7 @@ let private runBlade (exePath: string) (srcFile: string) : Result<string, string
         let outT = Blade.Runtime.readToEndOffPool proc.StandardOutput
         let errT = Blade.Runtime.readToEndOffPool proc.StandardError
         if not (proc.WaitForExit(180000)) then
-            (try proc.Kill() with _ -> ())
+            (try proc.Kill true with _ -> ())
             Error "timed out (>180s)"
         elif proc.ExitCode <> 0 then
             Error ($"exit {proc.ExitCode}: {(errT.Result.Trim())}")

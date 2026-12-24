@@ -155,7 +155,7 @@ let private git (root: string) (args: string list) : Result<string list, string>
         let out = Runtime.readToEndOffPool p.StandardOutput
         let err = Runtime.readToEndOffPool p.StandardError
         if not (p.WaitForExit 30000) then
-            (try p.Kill() with _ -> ())
+            (try p.Kill true with _ -> ())
             Error "git did not answer within 30 s"
         elif p.ExitCode <> 0 then Error (err.Result.Trim())
         else

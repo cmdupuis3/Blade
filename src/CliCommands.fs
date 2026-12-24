@@ -53,10 +53,10 @@ let printUsage () =
     printfn "                                    source file's directory as its working directory"
     printfn "      --verbose                     ... keep the build directory and report its path"
     printfn "      --mpi <N>                     ... with `where mpi` kernels decomposed across"
-    printfn "                                    N ranks (compiled -lmsmpi, run under mpiexec)"
+    printfn "                                    N ranks (run under mpiexec)"
     printfn "      --memcheck                    ... as a Debug+AddressSanitizer build that prints"
     printfn "                                    a BLADE-MEMCHECK allocator-stats line on stderr"
-    printfn "                                    at exit (Windows: needs a vcvars64 environment;"
+    printfn "                                    at exit (Windows: needs MSYS2 clang64 or vcvars64;"
     printfn "                                    equivalently set BLADE_MEMCHECK=1)"
     printfn "      --cuda                        ... emitting `where cuda` kernels as device code"
     printfn "      --run-record <out.json>       ... writing the JSON run record (input manifest,"
@@ -141,8 +141,8 @@ let printUsage () =
     printfn "                 (BL4010, normally warnings). For CI: forces the pin"
     printfn "                 decision into source. check / compile / emit / run."
     printfn "  --no-cache     Always run g++, ignoring the content-addressed"
-    printfn "                 executable cache (%%LOCALAPPDATA%%\\Blade\\exe-cache;"
-    printfn "                 BLADE_EXE_CACHE=0 / a path override it). compile / run / test."
+    printfn "                 executable cache (under %%LOCALAPPDATA%%\\Blade on Windows, ~/.cache/blade"
+    printfn "                 elsewhere; BLADE_EXE_CACHE=0 / a path override it). compile / run / test."
     printfn "  --verbose      Show codegen warnings, keep build intermediates, and on an internal"
     printfn "                 error print the raw back-end log / .NET stack trace"
     printfn "  --help         Show this help"
@@ -785,7 +785,7 @@ let private runExeIn (cwd: string) (exeFile: string) : Result<int * string * str
         if proc.WaitForExit(60000) then
             Ok (proc.ExitCode, stdoutTask.Result, stderrTask.Result)
         else
-            (try proc.Kill() with _ -> ())
+            (try proc.Kill true with _ -> ())
             Error "Execution timed out after 60s"
     with ex ->
         Error $"Execution exception: {ex.Message}"

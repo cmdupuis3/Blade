@@ -15,7 +15,7 @@ the program is compiled through C++ as usual:
 [blade] llvm lane refused: ... ; falling back to C++
 ```
 
-It needs clang: the one on `PATH`, `C:\msys64\clang64\bin\clang.exe`, or `BLADE_LLVM_CLANG`.
+It needs clang: the one on `PATH`, on Windows also `C:\msys64\clang64\bin\clang.exe`, or `BLADE_LLVM_CLANG`.
 
 ## What it is for
 

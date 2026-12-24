@@ -3322,7 +3322,7 @@ let private cliSmokeHashJoin (ctx: CliSmokeContext) : unit =
                 use p = Blade.Nullness.startProcess psi
                 let o = Blade.Runtime.readToEndOffPool p.StandardOutput
                 let e = Blade.Runtime.readToEndOffPool p.StandardError
-                if p.WaitForExit 120000 then (p.ExitCode, o.Result, e.Result) else ((try p.Kill() with _ -> ()); (-1, o.Result, "timed out"))
+                if p.WaitForExit 120000 then (p.ExitCode, o.Result, e.Result) else ((try p.Kill true with _ -> ()); (-1, o.Result, "timed out"))
             let quiet : (string * (string | null)) list = [ ("BLADE_JOIN_REPORT", null); ("BLADE_MEMBER_VERBOSE", null) ]
             let loud = [ ("BLADE_JOIN_REPORT", "1"); ("BLADE_MEMBER_VERBOSE", "1") ]
             for (nm, lines, wantForm) in progs do
@@ -3886,7 +3886,7 @@ let internal runCliSmokeTestsWith (resolveTest: string list -> TestInvocation) (
             let e = Blade.Runtime.readToEndOffPool p.StandardError
             if p.WaitForExit 180000 then (p.ExitCode, o.Result, e.Result)
             else
-                (try p.Kill() with _ -> ())
+                (try p.Kill true with _ -> ())
                 (-1, o.Result, "timed out")
     let beside (dir: string) =
         Directory.GetFiles dir |> Array.map Blade.Nullness.fileName |> Array.sort |> List.ofArray
@@ -7458,7 +7458,7 @@ let internal testKeyTable : TestKeyRow list =
           WithResolver (fun resolve ->
               match resolveClang () with
               | None ->
-                  eprintfn "test --llvm-backend: no clang found (set BLADE_LLVM_CLANG, or install C:\\msys64\\clang64)."
+                  eprintfn "test --llvm-backend: no clang found (put one on PATH, or set BLADE_LLVM_CLANG)."
                   eprintfn "      An error, not a skip: without clang EVERY corpus test would skip and the run would look green."
                   1
               | Some clang ->
@@ -7732,7 +7732,7 @@ and internal dispatchTestClean (rest: string list) : int =
         // since a scoped lane fails fast and names what it covered.
         match resolveClang () with
         | None ->
-            eprintfn "test --llvm-backend: no clang found (set BLADE_LLVM_CLANG, or install C:\\msys64\\clang64)."
+            eprintfn "test --llvm-backend: no clang found (put one on PATH, or set BLADE_LLVM_CLANG)."
             1
         | Some clang ->
             printfn "Corpus back end: LLVM (clang: %s), category: %s" clang cat

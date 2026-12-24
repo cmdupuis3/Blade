@@ -217,6 +217,15 @@ let lapackAvailable () : bool =
     | TierExplicit -> (Toolchain.get Knobs.lapackLink.Name).IsSome
     | TierOpenBlasDir | TierSystem -> true
 
+/// LAPACKE where the distribution ships it apart from OpenBLAS (Debian and
+/// Ubuntu: `liblapacke-dev`); empty where the linker finds no such library, as
+/// when OpenBLAS bundles it. `--as-needed` leaves it out when OpenBLAS has
+/// already answered every call.
+let private lapackeOnLinkerPath : Lazy<bool> =
+    lazy (Platforms.os = Platforms.Linux && Platforms.linkerFinds "liblapacke.so")
+let private separateLapacke (wantsLapack: bool) : string =
+    if wantsLapack && lapackeOnLinkerPath.Value then " -Wl,--as-needed -llapacke" else ""
+
 /// The compile-half / link-half flag strings for a g++ line that must reach
 /// BLAS and/or LAPACK -- the EXPANSION of the resolved tier, separated from
 /// the cheap gates above because this half touches the filesystem
@@ -271,10 +280,10 @@ let blasBuildFlags (wantsBlas: bool) (wantsLapack: bool) : string * string =
         let incFlag = sprintf " -I\"%s\"" (System.IO.Path.Combine(dir, "include"))
         let linkFlags =
             match Platforms.findSharedLib dir "openblas" with
-            | Some lib -> $" \"{lib}\""
+            | Some lib -> $" \"{lib}\"" + Platforms.runtimePathArg lib
             | None -> sprintf " -L\"%s\" -lopenblas" (System.IO.Path.Combine(dir, "lib"))
-        (defines + incFlag, linkFlags)
-    | TierSystem -> (defines, " -lopenblas")
+        (defines + incFlag, linkFlags + separateLapacke wantsLapack)
+    | TierSystem -> (defines, " -lopenblas" + separateLapacke wantsLapack)
 
 /// The cuBLAS availability gate -- the device sibling of `blasAvailable`, with
 /// its own environment variable:

@@ -5897,7 +5897,7 @@ let providerIncludes (modul: IRModule) : string list =
 /// ids read by genPrintStatements, the include flags read below) start empty,
 /// and the deterministic-deallocation facts are reinstalled by genModule /
 /// genModuleSplit (they need the callables table first).
-let private genSelfContainedProgram (spool: Blade.OptimizePrivateSpool.Plan option) (modul: IRModule) (testName: string) : string =
+let private genSelfContainedProgram (planSpool: IRModule -> Blade.OptimizePrivateSpool.Plan option) (modul: IRModule) (testName: string) : string =
     let builder = IRBuilder()
     // Codegen-synthesized ids (sequence children, __s1 stages, __ret temps)
     // must not collide with typecheck/lowering ids arriving in the module --
@@ -5909,6 +5909,9 @@ let private genSelfContainedProgram (spool: Blade.OptimizePrivateSpool.Plan opti
     // is rebound), bindings through the raw-keyed rename table -- and the
     // emitter's minted names avoid the program's own spellings.
     let modul = installCppNameTable modul
+    // Planned on the module that is emitted: the plan holds its objects by
+    // identity, and a moved parameter above makes a new module.
+    let spool = planSpool modul
 
     let includes =
         // Provider reads/writes emit provider-specific runtime calls (nc_*,
@@ -6064,7 +6067,7 @@ let private genSelfContainedProgramFromIRWithOptionsUnguarded (options: ProgramE
          Blade.CodeGenPrivateSpool.validatePolicy policy
          (externalSortGrantCell ()).Value <- Some policy
      | _ -> ())
-    let spool =
+    let planSpool (program: IRProgram) =
         match options.PrivateSpool with
         | None -> None
         | Some policy ->
@@ -6112,8 +6115,9 @@ let private genSelfContainedProgramFromIRWithOptionsUnguarded (options: ProgramE
     let code =
         match program.Modules with
         | [] -> "// Empty program\nint main() { return 0; }\n"
-        | [modul] -> genSelfContainedProgram spool modul testName
+        | [modul] -> genSelfContainedProgram (fun m -> planSpool { program with Modules = [ m ] }) modul testName
         | modules ->
+            planSpool program |> ignore // records why a program of several modules has none
             // Multi-module: merge all modules into one for code generation
             // Functions and bindings from earlier modules come first
             let modules = disambiguateModuleFunctions modules
@@ -6136,7 +6140,7 @@ let private genSelfContainedProgramFromIRWithOptionsUnguarded (options: ProgramE
                 DerivedFuncOrigins = modules |> List.fold (fun acc m -> Map.fold (fun a k v -> Map.add k v a) acc m.DerivedFuncOrigins) Map.empty
                 FunctionAliasNames = modules |> List.fold (fun acc m -> Set.union acc m.FunctionAliasNames) Set.empty
             }
-            genSelfContainedProgram None merged testName
+            genSelfContainedProgram (fun _ -> None) merged testName
     // Expression-position refusals become real `#error` directives. They are
     // appended to the END of the translation unit rather than spliced at the
     // refusal site because the refusal site is an EXPRESSION and a preprocessor

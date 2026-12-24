@@ -5326,7 +5326,7 @@ let w = z.write("%s", C)
      if not zCaps.HasGpp then
          SkipLines.skipf "  SKIP zarr mpi differential: g++ not found"
      elif not Blade.Build.hasMpiLink.Value then
-         SkipLines.skipf "  SKIP zarr mpi differential: g++ cannot link MS-MPI (-lmsmpi)"
+         SkipLines.skipf "  SKIP zarr mpi differential: g++ cannot compile and link an MPI program"
      elif Blade.Build.mpiexecPath.Value.IsNone then
          SkipLines.skipf "  SKIP zarr mpi differential: mpiexec not found"
      else

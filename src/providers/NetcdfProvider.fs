@@ -699,13 +699,7 @@ module CppNetcdf =
             match arrType.ElemType with
             | IRTScalar et -> et
             | _ -> ETFloat64  // NetCDF doesn't support compound elem types yet.
-        let elemCpp =
-            match primElem with
-            | ETFloat32 -> "float"
-            | ETFloat64 -> "double"
-            | ETInt32   -> "int"
-            | ETInt64   -> "int64_t"
-            | _         -> "double"
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp (IRTScalar primElem)
 
         let extentsFromDims =
             arrType.IndexTypes
@@ -802,13 +796,7 @@ module CppNetcdf =
             match varArrType.ElemType with
             | IRTScalar et -> et
             | _ -> ETFloat64
-        let elemCpp =
-            match primElem with
-            | ETFloat32 -> "float"
-            | ETFloat64 -> "double"
-            | ETInt32   -> "int"
-            | ETInt64   -> "int64_t"
-            | _         -> "double"
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp (IRTScalar primElem)
         let maskElem =
             match maskArrType.ElemType with
             | IRTScalar et -> et
@@ -971,13 +959,7 @@ module CppNetcdf =
             match arrType.ElemType with
             | IRTScalar et -> et
             | _ -> ETFloat64
-        let elemCpp =
-            match primElem with
-            | ETFloat32 -> "float"
-            | ETFloat64 -> "double"
-            | ETInt32   -> "int"
-            | ETInt64   -> "int64_t"
-            | _         -> "double"
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp (IRTScalar primElem)
         let rank = arrType.IndexTypes.Length
         if rank < 2 then
             unsupported $"NetCDF stream of '{varName}': needs at least one site dim plus the trailing fiber axis (rank >= 2)"

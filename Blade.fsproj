@@ -1058,6 +1058,10 @@
       <Link>cpp/blade_orbit_scatter.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Include="tests/runtime/private_spool_tests.cpp">
+      <Link>cpp/private_spool_tests.cpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="src/cpp/fold_lanes_tests.cpp">
       <Link>cpp/fold_lanes_tests.cpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

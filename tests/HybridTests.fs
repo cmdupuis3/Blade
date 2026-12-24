@@ -178,7 +178,7 @@ let (u, v) = (method_for(A) <@> lambda(x) where %s -> x * 2.0 + 1.0) <&!> (metho
     if not hybCaps.HasGpp then
         SkipLines.skipf "  SKIP hybrid differentials: g++ not found"
     elif not Blade.Build.hasMpiLink.Value then
-        SkipLines.skipf "  SKIP hybrid differentials: g++ cannot link MS-MPI (-lmsmpi)"
+        SkipLines.skipf "  SKIP hybrid differentials: g++ cannot compile and link an MPI program"
     elif Blade.Build.mpiexecPath.Value.IsNone then
         SkipLines.skipf "  SKIP hybrid differentials: mpiexec not found"
     else
@@ -311,7 +311,7 @@ let m2 = method_for(A, A) <@> lambda(x, y) where comm(x, y), %s -> x * y |> comp
          // The host half of the hybrid build (and the serial oracle) is g++.
          SkipLines.skipf "  SKIP mpi+cuda: g++ not found (host half of the hybrid build)"
      elif not Blade.Build.hasMpiLink.Value then
-         SkipLines.skipf "  SKIP mpi+cuda: g++ cannot link MS-MPI (-lmsmpi)"
+         SkipLines.skipf "  SKIP mpi+cuda: g++ cannot compile and link an MPI program"
      elif Blade.Build.mpiexecPath.Value.IsNone then
          SkipLines.skipf "  SKIP mpi+cuda: mpiexec not found"
      else

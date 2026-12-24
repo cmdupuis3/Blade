@@ -28,7 +28,14 @@ git clone https://github.com/cmdupuis3/Blade && cd Blade && dotnet build -c Rele
 ```
 
 Running Blade programs additionally needs **g++ with OpenMP** (C++17; MSYS2
-UCRT64 on Windows, any recent GCC elsewhere). Check your environment with:
+UCRT64 on Windows, GCC 13 or later elsewhere). On Debian or Ubuntu, the compiler and
+every optional library but CUDA:
+
+```bash
+sudo apt install g++ libopenblas-dev liblapacke-dev libnetcdf-dev netcdf-bin libopenmpi-dev openmpi-bin clang
+```
+
+Check your environment with:
 
 ```bash
 blade doctor

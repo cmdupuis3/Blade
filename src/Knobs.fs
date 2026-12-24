@@ -499,7 +499,7 @@ let printBits =
         "A run-time test instrument: each printed float's raw IEEE-754 bit pattern after its decimal text."
 let tileCache =
     knob "BLADE_TILE_CACHE" Policy [ Compiler; CompiledProgram ] "off"
-        [ v "1 / on" "the store %LOCALAPPDATA%\\Blade\\tile-cache"; v "<absolute path>" "that store"; v "0 / off" "off"
+        [ v "1 / on" "the store %LOCALAPPDATA%\\Blade\\tile-cache (~/.cache/blade/tile-cache off Windows)"; v "<absolute path>" "that store"; v "0 / off" "off"
           v "<other>" "off (a relative path too), at every compiler site" ]
         Cleared EnvOnly true
         "Revision reuse of tiled bindings (structural/04): the compiler plans them and the program probes, loads and stores."
@@ -544,18 +544,18 @@ let llvm =
         Cleared EnvOnly true
         "Tries the direct LLVM back end first for run / compile / emit, falling back to the C++ lane when it declines."
 let llvmClang =
-    knob "BLADE_LLVM_CLANG" Infrastructure [ Compiler ] "clang on PATH, then C:\\msys64\\clang64\\bin\\clang.exe"
+    knob "BLADE_LLVM_CLANG" Infrastructure [ Compiler ] "clang on PATH, then (Windows) C:\\msys64\\clang64\\bin\\clang.exe"
         [ v "<path>" "this clang, used verbatim (trimmed)" ]
         Untouched EnvOnly true
         "The clang the LLVM lane uses, verbatim: a bad value fails loudly instead of being replaced."
 let exeCache =
-    knob "BLADE_EXE_CACHE" Infrastructure [ Compiler ] "on: %LOCALAPPDATA%\\Blade\\exe-cache"
+    knob "BLADE_EXE_CACHE" Infrastructure [ Compiler ] "on: %LOCALAPPDATA%\\Blade\\exe-cache (~/.cache/blade/exe-cache off Windows)"
         [ v "1 / on" "the default directory"; v "0 / off" "disabled (`--no-cache`)"; v "<absolute path>" "that directory"
           v "<relative path>" "disabled" ]
         Untouched EnvOnly true
         "The content-addressed executable cache, keyed on the emitted text and the CPU -march=native resolves to."
 let pch =
-    knob "BLADE_PCH" Infrastructure [ Compiler ] "on: %LOCALAPPDATA%\\Blade\\pch-cache"
+    knob "BLADE_PCH" Infrastructure [ Compiler ] "on: %LOCALAPPDATA%\\Blade\\pch-cache (~/.cache/blade/pch-cache off Windows)"
         [ v "1 / on" "the default directory"; v "0 / off" "disabled"; v "<absolute path>" "that directory" ]
         Untouched EnvOnly true
         "The precompiled prelude: a generated program's leading include block is compiled once per flag set."
@@ -674,7 +674,7 @@ let gradDump =
         Untouched EnvOnly false
         "Prints each synthesized ad.grad / ad.vjp / ad.jvp declaration (F# structural form) on stderr."
 let memcheckCxx =
-    knob "BLADE_MEMCHECK_CXX" Infrastructure [ Compiler ] "C:\\msys64\\clang64\\bin\\clang++.exe"
+    knob "BLADE_MEMCHECK_CXX" Infrastructure [ Compiler ] "Windows: C:\\msys64\\clang64\\bin\\clang++.exe; elsewhere g++"
         [ v "<path>" "the clang++ the memcheck profile tries first" ]
         Untouched EnvOnly false
         "The clang++ the memcheck profile tries before the MSYS2 clang64 default."
