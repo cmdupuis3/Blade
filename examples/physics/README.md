@@ -939,6 +939,44 @@ And the guard refuses: the Tsirelson B-marginal's Hankel has eigenvalue
 towers, obstructions for quantum ones: that pair of behaviors is the
 flat-extension guard the compiler slot wants.
 
+## Symmetry from noisy orbits
+
+The group recovery above starts from known invariants. Example `48` asks the
+earlier question: given only noisy positions, which symmetries does the force
+law have? For `x'' = F(x)` the maps `x → (1 + εA)x`, `t → (1 + ελ)t` are
+symmetries exactly when `J A x − A F + 2λF = 0` everywhere, which is linear in
+`(A, λ)`: a null space again. F and its Jacobian J are estimated from the
+positions by local fits, and multiplying the residuals of two independent
+halves of the data keeps the noise from adding up.
+
+`tools/noisy_orbits.py` repeats it in numpy (the two agree to 3e-11 on the same
+data). Correct counts out of 12 seeds, as correct / wrong / no verdict, with
+100 positions per orbit and σ in units where the orbit radius is about 1:
+
+| 400 orbits | symmetries | σ = 0 | σ = 0.003 | σ = 0.01 | σ = 0.03 |
+|---|---|---|---|---|---|
+| Kepler | 4 | 12/0/0 | 12/0/0 | 12/0/0 | 0/6/6 |
+| flattened | 2 | 12/0/0 | 12/0/0 | 12/0/0 | 4/3/5 |
+| no symmetry | 0 | 12/0/0 | 12/0/0 | 12/0/0 | 1/4/7 |
+| Plummer | 3 | 0/12/0 | 0/12/0 | 5/3/4 | 0/0/12 |
+
+What it does not do:
+
+- **It needs many orbits.** With 100 orbits Kepler is right on 7 of 12 seeds
+  even without noise, and on none at σ = 0.01.
+- **"No verdict" is not a guarantee.** It triggers on an eigenvalue below −0.01;
+  at σ = 0.03 a wrong count still gets through on 13 of 48 runs.
+- **An approximate symmetry counts as one.** The Plummer sphere is close to a
+  power law over the radii sampled, so it is given a scaling it does not have.
+  Comparing the scaling exponent of the inner and outer anchors tells the two
+  apart, but only as the fit radius shrinks from 0.45 to 0.2: Kepler's
+  difference falls from 0.09 to 0.02, Plummer's stays between 0.13 and 0.17.
+- **The exponent is biased.** It reads 1.41 at fit radius 0.45, 1.47 at 0.3 and
+  1.48 at 0.2 without noise, against 3/2 (Kepler's third law). A smaller radius
+  costs noise tolerance.
+- **It sees only linear maps of position.** Reflections and hidden symmetries
+  such as Laplace–Runge–Lenz are outside it.
+
 ## Running
 
 
@@ -951,4 +989,4 @@ powershell examples/physics/tools/validate_examples.ps1   # all EXPECT pins
 
 Run on the Release build (`bin/Release`); the deep `dist_map` chains overflow
 the Debug stack. `tools/validate_examples.ps1` checks every example against
-its pins (694 EXPECTs across 47 files).
+its pins (701 EXPECTs across 48 files).

@@ -34,7 +34,7 @@ Euler simulation), and several examples also pin internal cross-checks.
 
 Beyond the numbered tour: `lsdft.blade` and `lswosa.blade` are full Lomb-Scargle
 paper pipelines (the largest single programs in the repo), `lseof.bladenb` is their
-notebook-form EOF sibling, and `physics/` is a separate 47-program corpus of short
+notebook-form EOF sibling, and `physics/` is a separate 48-program corpus of short
 physics derivations with its own README.
 
 Four notebooks show equivariant networks whose symmetry is in the types
