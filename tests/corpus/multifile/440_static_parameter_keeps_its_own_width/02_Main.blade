@@ -1,0 +1,11 @@
+// TEST: A static function's parameter keeps its width beside a static of the same name
+// MODULE: Main
+// Gap G617: `k` is an Int32 static in Lib and an Int64 parameter in `less`. The
+// static evaluator read the parameter at the static's width, which cut it to 3.
+module Main
+from Lib import less, mine
+let static there = less(4294967298)
+let a = Int64(mine)
+let b = Int64(there)
+// EXPECT: a = 3
+// EXPECT: b = 2

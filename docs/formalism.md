@@ -102,16 +102,17 @@ ruled 2026-12-19). A dimension with no content WRITTEN IN THE SOURCE is
 refused where it is written, BL3039: a range whose static bounds satisfy
 lo >= hi (`0..0`, `3..1`; a bound is static when it is a literal or folds over
 `let static` names), an index type whose extent is statically zero (`Idx<0>`,
-`SymIdx<r, 0>`, `AntisymIdx<r, 0>`, `HermitianIdx<0>`; `range<I>` over such an
-`I` is refused at `I`), and an empty array literal `[]` written as a value. An
+`SymIdx<r, 0>`, `AntisymIdx<r, 0>`, `HermitianIdx<0>`, or a product with such a
+factor, `<Idx<3>, Idx<0>>`; `range<I>` over such an `I` is refused at `I`), and
+an empty array literal `[]` written as a value. An
 extent is statically zero when it folds to 0 at compile time. It is written
 over literals and names with `+ - * / ^`, and a `let static` it names counts
 whatever its initializer is: `4 % 4`, a static function call, an `if` whose
 condition is static (the arm taken decides), another module's static (`from Lib
 import n`, or `Lib.n` in the initializer), read in the module that defines it.
+A `let static` that integer overflow makes 0 is 0 here as everywhere.
 A length that does not fold is not judged: a run-time or generic one, whatever
-it turns out to be, one read from a provider's store, a 0 reached only by
-integer overflow.
+it turns out to be, or one read from a provider's store.
 The boundary is the SOURCE: an empty ROW of a literal is content of the
 enclosing array (the last row of a strict triangle, `[[1, 2], [3], []]`, a
 ragged literal's empty row), an extent the compiler deduces is not judged (a
@@ -123,6 +124,21 @@ keeps nothing, an argument of length zero -- is legal. `Idx<0>` names no
 dimension a program holds; it is the question a base case answers, and where
 the empty case is needed it is `zero`: a fold's starting value (§6.4) or a
 recursive array's `| zero -> zero` arm (§7.5).
+
+**A static extent fits its width** (gap G619). An extent is an Int64. One written
+over literals alone is computed there; one over `let static` names must fit the
+width the same expression has as a value (§2.4), so over Int32 statics it is at
+most 2147483647, and a power has the width of its base. One past its width is
+refused at the extent, BL4003, and never wrapped around to another length:
+
+```blade rejects
+let static a = 65536
+type Big = Idx<a * a>          // 4294967296: declare `let static a: Int64 = 65536`
+// ERROR: BL4003
+```
+
+The bounds of a static range `lo..hi` follow the same rule. An extent that folds below
+zero is BL4003 too.
 
 ### 2.4 Value types, casts, and promotion
 
@@ -1723,7 +1739,13 @@ slot too, counted by position: 0 .. the number of groups - 1. A value of an
 `EnumIdx` type, integer or text, does not index it (BL4003): the value is a key,
 as it is in `gv(p)`, and the axis has no keys. State the key type,
 `let s: Array<Float64 like R> = ...`, and `s(p)` reads p's group; a position is a
-plain integer. Compact, compound, sparse and ragged
+plain integer. A coordinate inside a RAGGED or dependent row is checked against
+that row's own length (BL8006), however the row is reached: a name, a call's
+result, an `if` or a `match` of rows, a window's cell. An element assignment there is refused
+(BL4003) when its check would have to evaluate the target twice -- the array is a
+call's result, or a called coordinate stands beside one that a call decides or may
+change: bind the coordinate first -- and so is a read of a row an expression
+computes in place, `(u(1) * 2.0)(j)`: compute with the cell, `u(1, j) * 2.0`. Compact, compound, sparse and ragged
 slots keep their own disciplines (a compact group's LITERAL coordinates are range-checked at
 compile time, each against the group's extent); compiler-synthesized buffers and indices (`let rec`
 prefixes, which read zero past the prefix by design, reduce desugars, AD
@@ -1828,7 +1850,8 @@ so each use takes its own instance: a direct call, an alias's call (`let s =
 h; s(1.5); s(2)`), a map's kernel (`... <@> h`). What keeps a binding ONE value
 is the value restriction, the same for every value of function type: `let
 mut`, a type ascription on the binding, an assignment to the name, a lambda
-whose parameters are all annotated (one type either way), and a lambda that is
+whose parameters are all annotated with concrete types (one type either way; a
+parameter written `v: T` is as open as an unannotated one), and a lambda that is
 not the whole value of its `let` (a block that returns it, a tuple member, an
 argument, a returned closure). Two more keep it one value for now, because a
 generic declaration is not yet instantiated there (the `function` spelling is
@@ -1844,8 +1867,9 @@ is the declaration, so it is refused exactly as `function getx(p) = p.x` is
 (BL3024: name the struct or tuple type it reads), in a block as at top level;
 an inline kernel and a directly applied lambda are typed by their operand
 instead. In a block, also a
-lambda with a `where` clause (its `comm` / `omp` metadata rides the value into
-a loop) or one another let-bound lambda of the block names in its body. Such a value is one body, so its first use
+lambda with a `cuda` clause, or one another let-bound lambda of the block names
+in its body (a `comm`, `anticomm` or `omp` clause is carried to each kernel
+instance, as a declaration's is). Such a value is one body, so its first use
 decides for every later one -- a direct call by the name it is bound to, or a
 kernel slot whose cells it meets; a call THROUGH a value use (a block that
 returns the lambda, a tuple member, an argument) is monomorphic at the
@@ -2011,7 +2035,11 @@ scalar-array arithmetic does, without the call expanding it. Arrays
 passed at one variable may differ in LENGTH: `T^k` fixes the element type, the rank and the symmetry, so each
 parameter has the length of its own argument, static or known only at run
 time, and no call requires two arguments to agree. A result returned at the
-variable has the length of the array the body returns. The fix the rank
+variable has the length of the array the body returns. A LITERAL length a
+parameter's written type states (`v: Array<Float64 like Idx<3>>`) is a claim: an
+argument of another literal length is BL3016 at compile time, and one whose
+length only the run knows is compared at the call, or at a kernel's row, and
+stops the program with BL8011 when it differs. The fix the rank
 refusal suggests is the caller's or the declaration's: pass a value of the
 declared rank, or declare the parameter `T`.
 
@@ -2619,7 +2647,9 @@ at compile time; `let static` values close over literals, other statics, and
 static applications. Static functions reach type positions through a
 `let static` (`let static m = triangle(n)` then `Idx<m>`; an index type's
 argument is a static expression over names and literals, plus `arity(p)`, not
-a general call, so `Idx<triangle(n)>` itself does not parse). No totality proofs (vs Idris/Agda); explicit marking
+a general call, so `Idx<triangle(n)>` itself does not parse). An imported
+static function folds in its importer (`from Lib import f`, or `Lib.f(3)`), its
+body over the statics of the module that declares it. No totality proofs (vs Idris/Agda); explicit marking
 (vs C++ constexpr's syntactic restrictions). `static type` functions
 (`Vec<N>`, **(planned)**; not parsed today) are compile-time-only: not storable, not passable, not returnable
 at runtime — keeping type-level computation decidable.

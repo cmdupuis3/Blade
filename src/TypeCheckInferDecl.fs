@@ -863,6 +863,11 @@ and checkImportDecl (env: TypeEnv) (qname: QualifiedName) (style: ImportStyle) :
             match style with
             | ImportQualified aliasOpt ->
                 let alias = aliasOpt |> Option.defaultValue (List.last qname)
+                // A SYNTHETIC import (TypeCheck.hiddenAliasOf: an alias no source
+                // text can spell) serves the qualified names of a spliced lambda
+                // only. The program did not write it, so it brings no BARE type,
+                // constructor or unit name into scope (G565).
+                let written = not (alias.EndsWith "'")
                 // Register all exported variables as alias.name
                 let mutable e = env
                 for kv in exports.Variables do
@@ -880,14 +885,15 @@ and checkImportDecl (env: TypeEnv) (qname: QualifiedName) (style: ImportStyle) :
                     match Map.tryFind kv.Value e.TypeDefs with
                     | Some info -> e <- registerTypeDef $"{alias}.{kv.Key}" info e
                     | None -> ()
-                    e <- bindImportedTypeName kv.Key kv.Value false e
+                    if written then e <- bindImportedTypeName kv.Key kv.Value false e
                 for kv in exports.CtorNames do
                     match Map.tryFind kv.Value e.VariantTags with
                     | Some tag -> e <- { e with VariantTags = Map.add $"{alias}.{kv.Key}" tag e.VariantTags }
                     | None -> ()
-                    e <- bindImportedCtorName kv.Key kv.Value false e
-                for kv in exports.Units do
-                    e <- { e with Units = Map.add kv.Key kv.Value e.Units }
+                    if written then e <- bindImportedCtorName kv.Key kv.Value false e
+                if written then
+                    for kv in exports.Units do
+                        e <- { e with Units = Map.add kv.Key kv.Value e.Units }
                 // Static functions: register under alias.name. Bare-name
                 // references to these would need parser support for
                 // dotted names in eta-reduced DepIdx position; for now,
@@ -1268,6 +1274,8 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
              env.Shared.Provenance[varId] <- Set.singleton (Blade.Constraints.paramProvenanceToken (declIdentity env funcDecl.Name) p.Name)
          | _ -> ())
         { Name = p.Name; Type = paramTypes[i]; Index = i; VarId = varId; Default = None; NameSpan = p.NameSpan } : TypedParam)
+    recordDeclaredLengths env (Some funcVarId)
+        (List.zip funcDecl.Params typedParams |> List.map (fun (p, tp) -> ((if fixedInst.ContainsKey tp.Index then None else p.Type), tp)))
     // A SHARING INSTANCE (checkSharingVariant): each relevant parameter is
     // its partition class's array for every identity question of the body
     // (TypeCheckSupport.loopOperandIdentity), spelled as written for records.

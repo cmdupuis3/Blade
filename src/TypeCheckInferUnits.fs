@@ -25,6 +25,8 @@ open Blade.TypedBuilder
 /// The type of a value of the EnumIdx a type NAME names: an integer one's
 /// ordinal carrier, a string one's text. None when `name` is no EnumIdx.
 let enumValueTypeOf (env: TypeEnv) (name: string) : IRType option =
+    // (its IDENTITY, D11: an imported `R` is `Lib.R` however the module spells it)
+    let name = match lookupTypeDef name env with Some (TDIEnumIdx (ident, _, _, _)) -> ident | _ -> name
     if (intEnumKeysOfTag env name).IsSome then Some (IRTIdxTagged (IRTScalar ETInt64, IRefNamed name))
     elif (textEnumLabelsOfTag env name).IsSome then Some (IRTIdxTagged (IRTScalar ETString, IRefNamed name))
     else None

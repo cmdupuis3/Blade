@@ -3618,6 +3618,26 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
     return applied
 }
 
+/// Is `vid` -- the open type of this kernel's value -- the type of an
+/// unannotated parameter of a lambda AROUND the kernel, and does the value read
+/// none of the kernel's own parameters? (A value over both, `lambda(j) -> i + j`,
+/// takes the left operand's variable while both are open: it says nothing of
+/// where the value comes from, and keeps the operand's element. A condition
+/// chooses a value and is no part of it.)
+and returnsEnclosingParam (env: TypeEnv) (lambdaInfo: TypedLambdaInfo) (vid: int) : bool =
+    let own = lambdaInfo.Params |> List.map (_.VarId) |> Set.ofList
+    // (any reference outside an `if` condition answers "reads it", which is the operand's element, as before)
+    let rec readsOwn (e: TypedExpr) : bool =
+        match e.Kind with
+        | TExprVar (_, v, _) -> own.Contains v
+        | TExprIf (_, a, b) -> readsOwn a || readsOwn b
+        | _ -> typedExprChildren e |> List.exists readsOwn
+    env.LambdaParamVars |> List.exists (List.exists (fun p ->
+        match IR.stripUnits (env.Shared.Subst.Resolve (IRTInfer p)) with
+        | IRTInfer v -> v = vid
+        | _ -> false))
+    && not (readsOwn lambdaInfo.Body)
+
 and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: ApplyGroups) (kernelShape: ApplyKernelShape) (paramIds: Set<IRId>) : TypeResult<TypedExpr> = typed {
     let { ApplyOperands.Arrays = arrays; ApplyOperands.Identities = identities
           ApplyOperands.ArrayTypes = arrayTypes; ApplyOperands.SharedIndexTypes = sharedIndexTypes
@@ -3966,6 +3986,12 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         // Only MARKED vars are kept: an ordinary unconstrained var is
         // monomorphic by construction and still takes the fallback.
         | IRTInfer vid when env.Shared.Subst.IsPolymorphicId vid -> resolved
+        // The same for an ENCLOSING LAMBDA'S parameter (gap G566): the value of
+        // `method_for(range<I>) <@> lambda(i) -> v` inside `lambda(v) -> ..` is
+        // v's, whose type the outer application decides later. The fallback
+        // typed it as the loop index of `range<I>`, and v beside it was refused
+        // as an index value beside a Float64 (BL3020).
+        | IRTInfer vid when returnsEnclosingParam env lambdaInfo vid -> resolved
         // The kernel's value is a halo window read (`lambda(w) -> w(1)`) that
         // was typed while its window was open and is not settled yet
         // (dischargeArrowApp): over an EnumIdx its cells are the neighbour's

@@ -1,0 +1,6 @@
+// TEST: A static function folds through a chain of imports
+// MODULE: Mid
+module Mid
+from Lib import after
+let static step: Int64 = 10
+static function twice_after(k: Int64) -> Int64 = after(after(k)) * step

@@ -455,6 +455,9 @@ let gv  = group_by(v, group_keys(region))   // BL3017: inline, no name to bind
 function mk(k) = group_keys(k)      // BL3017: returned
 ```
 
+The key array is not a grouping either: `group_by(v, region)` is `BL3007`, which
+names the binding to write (`let gk = group_keys(region)`).
+
 To move the **partition itself** around as ordinary data — past a function
 boundary, or into an AD transform — use `group_bucket(gk)` (§7a): the row →
 bucket map is a plain `Array<Int64>` with none of these restrictions.

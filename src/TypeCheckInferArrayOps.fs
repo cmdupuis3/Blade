@@ -1178,7 +1178,7 @@ and inferGroupBy ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) values 
                         let resultType = mkArrayArrow [outer'; member_] arrTy.ElemType None
                         Ok (mkTyped (TExprGroupBy (tVals, tGrouping)) resultType)
             | None ->
-            // Extract group structure from GroupKeys type, or fall back for raw key arrays
+            // Extract group structure from the GroupKeys type.
             let (outerIdx, memberIdx) =
                 match env.Shared.Subst.Resolve(tGrouping.Type) with
                 | IRTGroupKeys (outer, _, _) ->
@@ -1200,7 +1200,10 @@ and inferGroupBy ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) values 
                      | _ -> ())
                     (outer', member_)
                 | _ ->
-                    // Fallback: treat second arg as raw key array (backward compat)
+                    // Not (yet) a grouping. The type may still be open here (a
+                    // parameter), so the verdict is the post-zonk sweep's
+                    // (TypeCheckValidate.collectNonGroupings, G573); until then
+                    // the result has the shape a grouping gives.
                     let outer = {
                         Id = env.Shared.Builder.FreshId(); Rank = 1
                         Extent = IRParam ("__ngroups", 0, IRTNat None)
@@ -1492,16 +1495,8 @@ and inferReplicate ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) count
             match (throughFixedLiteral tC).Kind with
             | TExprLit (LitInt v) -> Some v
             | _ ->
-                let staticEnv : StaticEval.StaticEnv =
-                    { Values = env.StaticValues
-                      Globals = env.StaticValues
-                      Functions =
-                        env.StaticFunctions
-                        |> Map.map (fun _ (fd: FunctionDecl) -> StaticEval.staticFuncDefOf fd)
-                      CalledFunctions = ref Set.empty
-                      ProviderRoots = Map.empty
-                      Segments = Map.empty; Widths = Map.empty
-                      Structs = Map.empty }
+                let senv = staticEnvOf env
+                let staticEnv = { senv with Structs = Map.empty }
                 match StaticEval.evalExpr staticEnv StaticEval.maxSteps count with
                 | Ok (StaticEval.SVInt v) -> Some v
                 | _ -> None

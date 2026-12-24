@@ -255,6 +255,42 @@ let internal importedStaticSeed (env: TypeEnv) (decls: Located<Decl> list) : Map
             | None -> acc
         | _ -> acc) Map.empty
 
+/// The static FUNCTIONS this module's imports bring in, under the names their
+/// calls parse to (`f`, or `alias.f`), as the seed StaticEval.resolveStaticsWith
+/// reads: each with the folded statics of the module that declares it, which are
+/// what its body reads (G617) -- never a same-named static of this module. The
+/// imports are read in order and the later one binds the name, as in
+/// checkImportDecl; a name this module declares itself is its own.
+let internal importedStaticFunctions (env: TypeEnv) (decls: Located<Decl> list) : StaticEval.StaticEnv =
+    let own =
+        decls |> List.map (fun d ->
+            match d.Value with
+            | DeclLet b | DeclStatic b -> StaticEval.collectPatternBindings b.Pattern
+            | DeclFunction f -> Set.singleton f.Name
+            | _ -> Set.empty)
+        |> Set.unionMany
+    let bring (name: string) (found: FunctionDecl option) (seed: StaticEval.StaticEnv) : StaticEval.StaticEnv =
+        let def =
+            found |> Option.bind (fun fd ->
+                match env.Shared.StaticHomes.TryGetValue fd with
+                | true, home -> Map.tryFind fd.Name home.Functions |> Option.map (fun def -> (def, home))
+                | _ -> None)
+        match def with
+        | Some (def, home) when not (own.Contains name) ->
+            { seed with Functions = Map.add name def seed.Functions; Homes = Map.add name home seed.Homes }
+        | _ -> { seed with Functions = Map.remove name seed.Functions; Homes = Map.remove name seed.Homes }
+    decls |> List.fold (fun seed d ->
+        match d.Value with
+        | DeclImport (qname, style) ->
+            match Map.tryFind (String.concat "." qname) env.ModuleExports, style with
+            | Some exports, ImportQualified aliasOpt ->
+                let alias = aliasOpt |> Option.defaultValue (List.last qname)
+                exports.StaticFunctions |> Map.fold (fun seed n fd -> bring $"{alias}.{n}" (Some fd) seed) seed
+            | Some exports, ImportSelective names ->
+                names |> List.fold (fun seed n -> bring n (Map.tryFind n exports.StaticFunctions) seed) seed
+            | None, _ -> seed
+        | _ -> seed) (StaticEval.emptyStaticEnv ())
+
 /// Post-unification sweep for direct-application RANK disagreements -- the
 /// late half of the check whose eager half lives in `dispatchAppOrIndex`'s
 /// FuncElem arm (both call `firstArgRankClash`, so the rule exists once).
@@ -562,6 +598,21 @@ let internal declGroupKeysRoots (decl: TypedDecl) : (string option * TypedExpr) 
     | TDeclFunction f -> ofFunc f
     | TDeclImpl impl -> impl.Methods |> List.collect ofFunc
     | TDeclType _ | TDeclInterface _ | TDeclUnit _ | TDeclImport _ -> []
+
+/// Post-check sweep for a `group_by` whose second argument is NOT a grouping
+/// (gap G573): `group_by(xs, ks)` over the key ARRAY typed like the grouped
+/// form and died in g++ on `ks__offsets` (the interpreter: "grouping operand is
+/// not a group_keys value"). Judged on the zonked tree, where a parameter's
+/// type is as decided as it will ever be: a callable's own parameter is never a
+/// grouping (one cannot be passed, BL3017), so an open type is refused as well.
+let rec internal collectNonGroupings (subst: Subst) (expr: TypedExpr) : CompileError list =
+    let here =
+        match expr.Kind with
+        | TExprGroupBy (_, gk) when not (subst.Resolve gk.Type).IsIRTGroupKeys ->
+            let name = match gk.Kind with TExprVar (n, _, _) -> Some n | _ -> None
+            [ { Error = GroupByNotGrouping name; Span = gk.Span; Context = []; Code = None } ]
+        | _ -> []
+    here @ (typedExprChildren expr |> List.collect (collectNonGroupings subst))
 
 /// Does `ty` carry a GROUPED shape (deep review R7)? A group_by result -- and
 /// a per-group map of one -- is an array whose slots hold the group axis

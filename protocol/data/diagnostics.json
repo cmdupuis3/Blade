@@ -676,9 +676,10 @@
     },
     "BL4003": {
       "title": "index type violation",
-      "explanation": "The index TYPE is well formed but this USE cannot be served. Covers index-tag mismatches and the forbidden arithmetic on index tags (crossing nominal or anonymous index spaces), compound and sparse subscript forms (wildcard arity, over/under-supply, bare wildcards), ragged and orbit restrictions, irreps specs, and inverted or misplaced bounds. Deliberately NOT BL7001: both backends refuse, in the front end.",
-      "fix": "Fix the subscript form or the index type, not the backend. Arithmetic ON index tags is forbidden by design -- convert to a plain Nat first if you really mean value arithmetic.",
+      "explanation": "The index TYPE is well formed but this USE cannot be served. Covers index-tag mismatches and the forbidden arithmetic on index tags (crossing nominal or anonymous index spaces), compound and sparse subscript forms (wildcard arity, over/under-supply, bare wildcards), ragged and orbit restrictions, irreps specs, and inverted or misplaced bounds. A static extent past the width its arithmetic is computed at (`Idx<a * a>` with an Int32 `a` of 65536, `Idx<2^64>`), or a static range bound past it, is refused too: it would wrap around to another length. Deliberately NOT BL7001: both backends refuse, in the front end.",
+      "fix": "Fix the subscript form or the index type, not the backend. Arithmetic ON index tags is forbidden by design -- convert to a plain Nat first if you really mean value arithmetic. For an extent past Int32, compute it at Int64: `let static n: Int64 = 65536`.",
       "examples": [
+        "tests/corpus/static/159_extent_past_int32_over_int32_statics_rejects.blade",
         "tests/corpus/diagnostics/030_field_bounds_crossed.blade",
         "tests/corpus/diagnostics/046_bound_on_aggregate.blade",
         "tests/corpus/diagnostics/047_bound_on_aggregate_in_alias.blade"

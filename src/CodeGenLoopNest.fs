@@ -1680,7 +1680,8 @@ let rec arrayLitScalarLeaves (e: IRExpr) : IRExpr list option =
 
 /// Static cell count of an array type's axes `[first .. last]` (inclusive),
 /// when every one of them has a literal extent. `None` otherwise -- a runtime
-/// extent cannot be matched against a literal's fixed leaf count.
+/// extent cannot be matched against a literal's fixed leaf count, and neither can
+/// a count past Int32 (G619).
 let staticCellsOfAxes (at: IRArrayType) (first: int) (last: int) : int option =
     let axes = at.IndexTypes |> List.indexed |> List.filter (fun (i, _) -> i >= first && i <= last)
     if axes.Length <> last - first + 1 then None
@@ -1688,10 +1689,14 @@ let staticCellsOfAxes (at: IRArrayType) (first: int) (last: int) : int option =
         let ns =
             axes |> List.map (fun (_, ix) ->
                 match ix.Extent with
-                | IRLit (IRLitInt n) when n > 0L -> Some (int n)
+                | IRLit (IRLitInt n) when n > 0L -> Some n
                 | _ -> None)
         if ns |> List.exists Option.isNone then None
-        else Some (ns |> List.map Option.get |> List.fold (*) 1)
+        else
+            let limit = int64 System.Int32.MaxValue
+            // (the running product stops at the limit, so it cannot wrap)
+            let cells = ns |> List.map Option.get |> List.fold (fun acc n -> if acc > limit || n > limit then limit + 1L else acc * n) 1L
+            if cells > limit then None else Some (int cells)
 
 /// Reynolds kernel codegen result: C++ expression + dedup statistics.
 type ReynoldsResult = {
@@ -6208,7 +6213,7 @@ let internal staticDenseExtents (at: IRArrayType) : int list option =
                 if ix.Rank = 1 && ix.Symmetry = SymNone && ix.IxKind = IxKPlain
                    && List.isEmpty ix.Dependencies then
                     match ix.Extent with
-                    | IRLit (IRLitInt n) when n > 0L -> Some (int n)
+                    | IRLit (IRLitInt n) when n > 0L && n <= int64 System.Int32.MaxValue -> Some (int n)
                     | _ -> None
                 else None)
         if List.isEmpty slots || slots |> List.exists Option.isNone then None
@@ -8486,7 +8491,7 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
                     |> List.skip structuralDims.Length
                     |> List.map (fun ix ->
                         match ix.Extent with
-                        | IRLit (IRLitInt n) -> Some (int n)
+                        | IRLit (IRLitInt n) when n <= int64 System.Int32.MaxValue -> Some (int n)
                         | _ -> None)
                 if tail |> List.forall Option.isSome
                 then structuralDims @ (tail |> List.map Option.get)
@@ -8804,6 +8809,11 @@ and internal genScalarBindingWith (exprToCppOf: IRExpr -> string) (ctx: CodeGenC
             | IRIf (_, t, e) -> producesWrapperOf t && producesWrapperOf e
             // A match value renders as nested ternaries over its case bodies: the same rule (G420).
             | IRMatch (_, cases) -> not cases.IsEmpty && cases |> List.forall (fun c -> producesWrapperOf c.Body)
+            // One row of a ragged array is a RaggedRow<T> with its length, so a
+            // choice of rows is one too (raggedRowSubview above takes a single
+            // read; as a bare pointer the choice had no `.len`, G656).
+            | IRIndex (_, [ idx ], _) when not idx.IsIRTuple
+                                          && (match inferExprType value with ArrayElem row -> declaresAsRaggedRow row | _ -> false) -> true
             | IRIndex (a, (IRTuple coords) :: _, _) ->
                 // A PARTIAL sparse read (formalism 3.5) produces a wrapper:
                 // Sparse<T, RR> for a residual-rank >= 2 read

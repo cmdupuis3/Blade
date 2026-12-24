@@ -3569,6 +3569,173 @@ let mapModuleExecutablePayloads (body: IRExpr -> IRExpr) (side: IRExpr -> IRExpr
         CompoundInits = m.CompoundInits |> Map.map (fun _ (d, k) -> (side d, side k))
         SparseInits = m.SparseInits |> Map.map (fun _ e -> side e) }
 
+/// THE LENGTH A PARAMETER STATES, AGAINST ONE ONLY THE RUN KNOWS (gap G560). A
+/// literal length is ground truth to every lane -- loop bounds, allocations,
+/// subscripts -- and the checker compares it with another LITERAL only (BL3016,
+/// `staticExtentClash`): a run-time length met it unchecked, and the compiled
+/// lanes read past the end of a shorter array, or stopped short in a longer one.
+///
+/// A call, or a kernel's application, that hands such an array to an axis whose
+/// WRITTEN type states a length (Types.DeclaredLengthTable) is pointed, FOR THAT
+/// USE ONLY, at the callable's COMPARING TWIN: an exact copy, as
+/// reproFoldUsesProgram's twins are (parameter ids shared), whose body first
+/// compares the lengths. The arguments stay as they were written, so whoever
+/// owns one still does. A mismatch is BL8011, the co-iteration check's code, in
+/// every lane, which all read this one tree.
+///
+/// A length the COMPILER put in a type -- a specialization's, a deduced one, a
+/// leading-axis fold's state -- is never compared, and a program with no such use
+/// comes back as it was, down to the ids the builder mints. Runs over the whole
+/// program after the monomorphizers (every argument's type is final) and before
+/// the judgments and the optimizer.
+let compareDeclaredLengths (irModules: IRModule list) (builder: IRBuilder) : IRModule list * (IRId * IRId) list =
+    let funcs = irModules |> List.collect _.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+    let origins = irModules |> List.fold (fun acc m -> Map.fold (fun a k v -> Map.add k v a) acc m.DerivedFuncOrigins) Map.empty
+    // what a module-level name is DECLARED at: an occurrence may be typed at the
+    // slot it is handed to (a parameter default)
+    let moduleTypes = irModules |> List.collect _.Bindings |> List.map (fun b -> (b.Id, b.Type)) |> Map.ofList
+    let plain (ix: IRIndexType) = ix.Rank = 1 && ix.Symmetry = SymNone && ix.IxKind = IxKPlain
+    let isLambda (f: IRCallable) = f.Name.StartsWith "__lambda"
+    // the lengths the written type of `f`'s parameter i states and its type here
+    // still has: (axis, length)
+    let rec statedAt (f: IRCallable) (i: int) : (int * int64) list =
+        let p = f.Params[i]
+        let rec viaOrigin (seen: Set<IRId>) (id: IRId) =
+            match Blade.Types.DeclaredLengthTable.stated id |> List.filter (fun (name, _, _) -> name = p.Name) with
+            | [] ->
+                (match Map.tryFind id origins with
+                 | Some o when not (seen.Contains o) -> viaOrigin (seen.Add id) o
+                 | _ -> [])
+            | l -> l
+        let written =
+            match Blade.Types.DeclaredLengthTable.stated p.VarId with
+            // (a cloned lambda is filed under its enclosing function, for emission order only)
+            | [] when not (isLambda f) -> viaOrigin Set.empty f.Id |> List.map (fun (_, axis, n) -> (axis, n))
+            | [] -> forwardedAt f p
+            | l -> l |> List.map (fun (_, axis, n) -> (axis, n))
+        match stripUnits p.Type with
+        | ArrayElem at ->
+            written |> List.filter (fun (axis, n) ->
+                axis < at.IndexTypes.Length && plain at.IndexTypes[axis] && tryEvalIntIR at.IndexTypes[axis].Extent = Some n)
+        | _ -> []
+    // a NAMED kernel reaches its slot as the wrapper `lambda(__k) -> f(__k)`:
+    // what f's parameter states, the wrapper's does
+    and forwardedAt (f: IRCallable) (p: IRParam) : (int * int64) list =
+        // WALKER: spine -- the call an eta wrapper is; default e = "not a wrapper", safe because a user lambda's stated lengths are filed under its own parameters
+        let rec peel (e: IRExpr) = match e with IRLet (_, _, b) -> peel b | IRCompute x -> peel x | e -> e
+        match peel f.Body with
+        | IRApp (IRVar (id, _), args, _) when id <> f.Id ->
+            (match Map.tryFind id funcs, args |> List.tryFindIndex (function IRVar (v, _) -> v = p.VarId | _ -> false) with
+             | Some g, Some k when k < g.Params.Length && not (isLambda g) -> statedAt g k
+             | _ -> [])
+        | _ -> []
+    // the axes of an array value: is the length of each only known at run time?
+    // An `if` / `match` is typed by its first arm; its length is the run's as soon
+    // as one arm's is.
+    // WALKER: spine -- the value positions of a block; the default reads the node's own type
+    let rec runTimeAxes (e: IRExpr) : bool list option =
+        StackGuard.check "stated lengths" Blade.Ast.noSpan
+        let ofType (t: IRType) =
+            match stripUnits t with
+            | ArrayElem at -> Some (at.IndexTypes |> List.map (fun ix -> plain ix && (tryEvalIntIR ix.Extent).IsNone))
+            | _ -> None
+        let either (a: bool list option) (b: bool list option) =
+            match a, b with
+            | Some xs, Some ys when xs.Length = ys.Length -> Some (List.map2 (||) xs ys)
+            | _ -> a
+        match e with
+        | IRVar (id, ty) -> ofType (Map.tryFind id moduleTypes |> Option.defaultValue ty)
+        | IRIf (_, a, b) -> either (runTimeAxes a) (runTimeAxes b)
+        | IRMatch (_, first :: rest) -> rest |> List.fold (fun acc c -> either acc (runTimeAxes c.Body)) (runTimeAxes first.Body)
+        | IRLet (_, _, body) -> runTimeAxes body
+        | _ -> (try Some (typeOf e) with ex when not (Blade.Failure.mustSurface ex) -> None) |> Option.bind ofType
+    // parameter i of `f` against the trailing axes of what it is handed
+    let gapsAt (f: IRCallable) (i: int) (handed: IRExpr) : (int * int * int64) list =
+        match statedAt f i with
+        | [] -> []
+        | stated ->
+            match stripUnits f.Params[i].Type, runTimeAxes handed with
+            | ArrayElem pt, Some axes when axes.Length >= pt.IndexTypes.Length ->
+                let row = List.skip (axes.Length - pt.IndexTypes.Length) axes
+                stated |> List.filter (fun (axis, _) -> row[axis]) |> List.map (fun (axis, n) -> (i, axis, n))
+            | _ -> []
+    // a name bound to a callable is that callable, through any chain of such lets
+    let aliasOf =
+        let acc = System.Collections.Generic.Dictionary<IRId, IRId>()
+        let note (id: IRId) (v: IRExpr) = match v with IRVar (g, FuncElem _) -> acc[id] <- g | _ -> ()
+        for m in irModules do
+            for b in m.Bindings do note b.Id b.Value
+            for f in m.Functions do iterIRExpr (fun e -> match e with IRLet (id, v, _) -> note id v | _ -> ()) f.Body
+        let rec chase (seen: Set<IRId>) (id: IRId) =
+            match acc.TryGetValue id with
+            | true, g when not (seen.Contains g) && not (funcs.ContainsKey id) -> chase (seen.Add id) g
+            | _ -> id
+        chase Set.empty
+    // the declaration whose code is being rewritten: where a check in a lambda is reported
+    let mutable here = Blade.Ast.noSpan
+    // (origin, what is compared) -> the twin's id and where its checks are reported
+    let twins = System.Collections.Generic.Dictionary<IRId * (int * int * int64) list, IRId * Blade.Ast.Span>()
+    let twinOf (f: IRCallable) (gaps: (int * int * int64) list) : IRId =
+        match twins.TryGetValue ((f.Id, gaps)) with
+        | true, (t, _) -> t
+        | _ ->
+            let own =
+                let s = IR.declSpanOf f.Name
+                if s.StartLine > 0 then s else IR.declSpanOf f.SourceName
+            let t = builder.FreshId()
+            twins[(f.Id, gaps)] <- (t, (if own.StartLine > 0 then own else here))
+            t
+    let compared (f: IRCallable) (span: Blade.Ast.Span) (gaps: (int * int * int64) list) : IRExpr =
+        // the parameter with its compared axes left open, so the extent read is of
+        // the array's stored length and not of the stated one
+        let opened (i: int) =
+            match stripUnits f.Params[i].Type with
+            | ArrayElem at ->
+                mkArrayLike { at with IndexTypes = at.IndexTypes |> List.mapi (fun k ix ->
+                                                        if gaps |> List.exists (fun (j, axis, _) -> j = i && axis = k) then { ix with Extent = IRParam ("?", 0, IRTNat None) } else ix) }
+            | t -> t
+        List.foldBack (fun (i, axis, n) rest ->
+            let p = f.Params[i]
+            let what = if isLambda f || builder.IsCompilerName p.Name then $"parameter {i + 1} of the kernel" else $"parameter '{p.Name}' of {f.SourceName}"
+            let cond = IRBinOp (IRElementwise, IREq, IRExtent (IRVar (p.VarId, opened i), axis), IRLit (IRLitInt n), SrcLoc.Nowhere)
+            IRLet (builder.FreshId(), IRConstraintCheck (cond, "BL8011", $"extent mismatch: {what} is declared with length {n} on axis {axis + 1}, and the array it is given has another length", span), rest)) gaps f.Body
+    let rewriteNode (e: IRExpr) : IRExpr =
+        match e with
+        | IRAppAt (IRVar (id, fty), args, retTy, loc) ->
+            (match Map.tryFind (aliasOf id) funcs with
+             | Some f ->
+                (match args |> List.truncate f.Params.Length |> List.mapi (gapsAt f) |> List.concat with
+                 | [] -> e
+                 | gaps -> IRAppAt (IRVar (twinOf f gaps, fty), args, retTy, loc))
+             | None -> e)
+        | IRApplyCombinator ({ Kernel = IRVar (id, fty) } as info) ->
+            (match Map.tryFind (aliasOf id) funcs with
+             | Some f when f.Params.Length = info.Arrays.Length ->
+                (match info.Arrays |> List.mapi (gapsAt f) |> List.concat with
+                 | [] -> e
+                 | gaps -> IRApplyCombinator { info with Kernel = IRVar (twinOf f gaps, fty) })
+             | _ -> e)
+        | _ -> e
+    let rewrite = mapIRExpr rewriteNode
+    let rewritten =
+        irModules |> List.map (fun m ->
+            let m = mapModuleExecutablePayloads id rewrite m
+            { m with
+                Functions = m.Functions |> List.map (fun f -> here <- IR.declSpanOf f.Name; { f with Body = rewrite f.Body })
+                Bindings = m.Bindings |> List.map (fun b -> here <- IR.declSpanOf b.Name; { b with Value = rewrite b.Value }) })
+    if twins.Count = 0 then irModules, []
+    else
+        let made = twins |> Seq.map (fun kv -> (fst kv.Key, snd kv.Key, fst kv.Value, snd kv.Value)) |> List.ofSeq
+        let placed =
+            rewritten |> List.map (fun m ->
+                let twinsOf (f: IRCallable) =
+                    made |> List.choose (fun (origin, gaps, t, span) ->
+                        if origin = f.Id then Some { f with Id = t; Name = $"{f.Name}__lengths{t}"; Body = compared f span gaps } else None)
+                { m with
+                    Functions = m.Functions |> List.collect (fun f -> f :: twinsOf f)
+                    DerivedFuncOrigins = m.Functions |> List.fold (fun acc f -> twinsOf f |> List.fold (fun acc w -> Map.add w.Id f.Id acc) acc) m.DerivedFuncOrigins })
+        placed, (made |> List.map (fun (origin, _, t, _) -> (t, origin)))
+
 /// THE SHAPE OF A DEFERRED MAP, READ FROM ITS OPERANDS (gap G234; formalism
 /// 10.2, the G218 rule): an EXTENT read of a deferred map evaluates nothing --
 /// a static extent is a literal of its type, and a RUN-TIME extent (a map over
@@ -10576,6 +10743,8 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
     // R11: every call's arguments and every arithmetic operand, at the instance
     // (before the optimizer inlines a call boundary away).
     refuseArgumentConversions builder irModules
+    // G560: an argument whose length only the run knows meets a stated one
+    let (irModules, comparingTwins) = compareDeclaredLengths irModules builder
     // F12 (G349): a map in a value position whose consumer cannot take a
     // deferred map (a call argument, a block folded eagerly) is forced where it
     // stands, at module level as in every callable body (forceCallableBody),
@@ -10937,7 +11106,7 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
     let program = program |> qualifyModuleNames
     OptimizePrivateMemo.planProgram program.Modules
     // a repro twin is located at its origin's declaration (gap G80)
-    copyTwinDeclSpans program reproTwins
+    copyTwinDeclSpans program (comparingTwins @ reproTwins)
     // a kernel-invariant hoist's minted callables are located as the per-cell
     // evaluation was (gap G151)
     copyHoistDeclSpans program (Optimize.HoistDeclTable.all ())

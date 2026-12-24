@@ -60,8 +60,11 @@ let rec evalConstExpr (env: TypeEnv) (expr: Expr) : int64 option =
 /// immutable, and any change to `env.StaticFunctions` yields a different object,
 /// which misses the cache. The per-call `CalledFunctions` ref is deliberately
 /// NOT cached -- it accumulates per evaluation and must stay fresh.
+/// With it, the `Homes` of the imported ones (SharedTables.StaticHomes): a
+/// module's own functions have none while it is checked, and an importer's map
+/// is a new object, made after its imports were checked.
 let mutable internal staticFuncProjCache
-    : (obj * Map<string, StaticEval.StaticFuncDef>) option = None
+    : (obj * Map<string, StaticEval.StaticFuncDef> * Map<string, StaticEval.StaticEnv>) option = None
 
 /// Evaluate an expression to a compile-time int under the FULL static
 /// contract (the replicate-count rule): a literal, a Nat-typed var, a
@@ -69,33 +72,47 @@ let mutable internal staticFuncProjCache
 /// evalConstExpr first, then StaticEval against the StaticValues/
 /// StaticFunctions maps populated by checkModule's pre-pass. Shared by the
 /// Dist annotation order (lowerTypeExpr's TyDist arm) and the cumulant
-/// projection order (inferCumulantProj).
+/// projection order (inferCumulantProj). A value past Int32 is no answer, never
+/// a wrapped one; an EXTENT is folded by StaticEval.foldExtent instead (G619).
 let staticEnvOf (env: TypeEnv) : StaticEval.StaticEnv =
     let src = env.StaticFunctions
-    let projected =
+    let projected, homes =
         match staticFuncProjCache with
-        | Some (key, cached) when System.Object.ReferenceEquals (key, box src) -> cached
+        | Some (key, cached, homes) when System.Object.ReferenceEquals (key, box src) -> cached, homes
         | _ ->
+            let homes =
+                src |> Map.toList
+                |> List.choose (fun (name, fd) ->
+                    match env.Shared.StaticHomes.TryGetValue fd with
+                    | true, home -> Some (name, home)
+                    | _ -> None)
+                |> Map.ofList
+            // (an imported one is its module's own definition: the names that
+            // module imports are already folded into its body)
             let p =
                 src
-                |> Map.map (fun _ (fd: FunctionDecl) ->
-                    StaticEval.staticFuncDefOf fd)
-            staticFuncProjCache <- Some (Blade.Nullness.boxed src, p)
-            p
+                |> Map.map (fun name (fd: FunctionDecl) ->
+                    Map.tryFind name homes
+                    |> Option.bind (fun home -> Map.tryFind fd.Name home.Functions)
+                    |> Option.defaultWith (fun () -> StaticEval.staticFuncDefOf fd))
+            staticFuncProjCache <- Some (Blade.Nullness.boxed src, p, homes)
+            p, homes
     { Values = env.StaticValues
       Globals = env.StaticValues
       Functions = projected
+      Homes = homes
       CalledFunctions = ref Set.empty
       ProviderRoots = Map.empty
       Segments = Map.empty; Widths = Map.empty
       Structs = env.StructStatics }
 
 let evalStaticIntExpr (env: TypeEnv) (expr: Expr) : int option =
+    let fitting (n: int64) = if LiteralDefaults.intFits ETInt32 n then Some (int n) else None
     match evalConstExpr env expr with
-    | Some n -> Some (int n)
+    | Some n -> fitting n
     | None ->
         match StaticEval.evalExpr (staticEnvOf env) StaticEval.maxSteps expr with
-        | Ok (StaticEval.SVInt v) -> Some (int v)
+        | Ok (StaticEval.SVInt v) -> fitting v
         | _ -> None
 
 /// The full Int64 value of an integer expression over literals, `let static`
@@ -180,21 +197,24 @@ let rec provenanceOfSurface (env: TypeEnv) (e: Expr) : Set<string> =
 
 /// Lower an extent expression to IRExpr, preserving as much info as possible.
 let lowerExtentExpr (env: TypeEnv) (expr: Expr) : IRExpr =
-    match evalConstExpr env expr with
-    | Some n -> IRLit (IRLitInt n)
-    | None ->
-        // Full static contract (`let static`, static functions) BEFORE the
-        // symbolic fallbacks: `Idx<n_seg + 1>` with `let static n_seg = 10`
-        // must lower to the literal 11, not to a symbolic IRParam -- a
-        // symbolic extent survives to codegen sites (virtual-range extents
-        // fills, `extents(range<T>)`) that have no runtime object to read
-        // it from, and emits undeclared `__range<i>` references.
-        match evalStaticIntExpr env expr with
-        | Some n -> IRLit (IRLitInt (int64 n))
+    // Full static contract (`let static`, static functions) BEFORE the
+    // symbolic fallbacks: `Idx<n_seg + 1>` with `let static n_seg = 10`
+    // must lower to the literal 11, not to a symbolic IRParam -- a
+    // symbolic extent survives to codegen sites (virtual-range extents
+    // fills, `extents(range<T>)`) that have no runtime object to read
+    // it from, and emits undeclared `__range<i>` references.
+    match StaticEval.foldExtent (staticEnvOf env) expr with
+    | StaticEval.ExtentIs n -> IRLit (IRLitInt n)
+    // The walk over the program as written (TypeCheck.emptyDimensionErrors)
+    // refuses this first, at the extent; what it cannot read is refused here.
+    | StaticEval.ExtentPastWidth w ->
+        raise (TypeErrorRaised (IndexTypeErr (StaticEval.pastWidthMessage "the extent of this index type" w), None))
+    | StaticEval.ExtentUnread ->
+        match evalConstExpr env expr with
+        | Some n -> IRLit (IRLitInt n)
         | None ->
             match expr.Kind with
             | ExprKind.ExprVar name -> IRParam (name, 0, IRTNat None)
-            | ExprKind.ExprLit (LitInt n) -> IRLit (IRLitInt n)
             | _ -> IRParam ("?", 0, IRTNat None)
 
 /// Lower an extent expression with one bound parameter substituted for an IR
@@ -904,7 +924,7 @@ and symPowerAliasBase (env: TypeEnv) (extent: Expr) : IRIndexType option =
     match extent.Kind with
     | ExprKind.ExprVar name
             when (evalConstExpr env extent).IsNone
-                 && (evalStaticIntExpr env extent).IsNone ->
+                 && (evalStaticInt64Expr env extent).IsNone ->
         match lookupTypeDef name env with
         | Some (TDIIndexType _) | Some (TDIEnumIdx _) ->
             let rec' = lowerIndexType env 0 (TyNamed (name, []))
@@ -1469,6 +1489,22 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
                         match funcDecl.Body.Kind with
                         | ExprKind.ExprBlock ([], Some e) -> e
                         | _ -> funcDecl.Body
+                    // An imported function's body names the statics of ITS
+                    // module (G617): an integer one is its value here, so the
+                    // importer's scope never answers for the name.
+                    let bodyExpr =
+                        match env.Shared.StaticHomes.TryGetValue funcDecl with
+                        | true, home ->
+                            let statics =
+                                home.Globals |> Map.toList
+                                |> List.choose (fun (n, v) ->
+                                    match v with
+                                    | StaticEval.SVInt k when n <> funcParamName ->
+                                        Some (n, mkExpr bodyExpr.Span (ExprKind.ExprLit (LitInt k)))
+                                    | _ -> None)
+                                |> Map.ofList
+                            Blade.Unfold.substFree statics bodyExpr
+                        | _ -> bodyExpr
                     substituteAndLowerExtent env funcParamName outerVarRef bodyExpr
                 | _ ->
                     IRParam ("__depidx_inner", 0, IRTNat None)

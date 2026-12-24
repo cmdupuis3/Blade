@@ -5105,6 +5105,20 @@ let private aggregateCellPrint (modul: IRModule) (b: IRBinding) (lines: string l
          | CellScalar | CellFormless -> lines)
     | _ -> lines
 
+/// A binding that prints as a ragged ROW: a rank-1 ragged-family sub-view
+/// (`let row = r(i)`, `let g0 = grouped(i)`) is a RaggedRow<T> with an inline
+/// `.len`, and so is a choice of such rows (genScalarBindingWith declares it as
+/// one). Shared with the interpreter's printer.
+let isPrintedRaggedRow (arrType: IRArrayType) (value: IRExpr) : bool =
+    // WALKER: spine -- the arms of a choice of rows; default false = "no row binding", safe because it only withholds the print
+    let rec isRow (v: IRExpr) =
+        match v with
+        | IRIndex _ | IRVar _ -> true
+        | IRIf (_, t, e) -> declaresAsRaggedRow arrType && isRow t && isRow e
+        | IRMatch (_, cases) -> declaresAsRaggedRow arrType && not cases.IsEmpty && cases |> List.forall (fun c -> isRow c.Body)
+        | _ -> false
+    isRaggedRowType arrType && isRow value
+
 let genPrintStatements (modul: IRModule) : string list =
     let deferredIds = computeDeferredIds modul.Bindings
     // `--print <names>` (BLADE_PRINT, CodeGenState.printSelection): print only
@@ -5378,12 +5392,7 @@ let genPrintStatements (modul: IRModule) : string list =
                     (match unwrapMaterialization b.Value with
                      | IRApplyCombinator _ -> true
                      | _ -> false)
-                // A rank-1 ragged-family SUB-VIEW binding (`let row = r(i)`,
-                // `let g0 = grouped(i)`) is a RaggedRow<T> with an inline
-                // `.len`, so it is printable directly.
-                let isRaggedRowBinding =
-                    isRaggedRowType arrType &&
-                    (b.Value.IsIRIndex || b.Value.IsIRVar)
+                let isRaggedRowBinding = isPrintedRaggedRow arrType b.Value
                 // A GROUPED array (group_by, or a copy of one): rows are
                 // slices of one CSR pool whose lengths live in the grouping's
                 // offsets -- the value's own inner extent is the ragged

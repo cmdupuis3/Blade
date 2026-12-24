@@ -1,0 +1,7 @@
+// TEST: An extent past Int32 over Int32 statics is refused, not wrapped to zero (rejects)
+// Gap G619: the lowering cut the folded 4294967296 to its low 32 bits, 0.
+let static a = 65536
+type Big = Idx<a * a>
+let r = method_for(range<Big>) <@> lambda(i) -> Float64(i) |> compute
+// ERROR: BL4003 @ 3:16-3:21
+// ERROR-CONTAINS: does not fit Int32

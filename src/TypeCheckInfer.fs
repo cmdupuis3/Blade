@@ -1808,15 +1808,20 @@ and inferDotDotRange (env: TypeEnv) (lo: Expr) (hi: Expr) : TypeResult<TypedExpr
                 match lookupVar n env with
                 | Some vi -> vi.Assign = ReadOnly && vi.TypedValue.IsSome && env.StaticValues.ContainsKey n
                 | None -> true)
-        // Integer bounds only (the evaluators truncate a float literal),
-        // and a literal keeps its full Int64 value.
-        let foldBound (e: Expr) (t: TypedExpr) : int64 option =
+        // Integer bounds only (the evaluators truncate a float literal). A
+        // bound keeps its full Int64 value and must fit its own width (G619:
+        // `0..n` over an Int64 `n` past Int32 was cut to its low 32 bits).
+        let foldBound (e: Expr) (t: TypedExpr) : StaticEval.ExtentFold =
             match env.Shared.Subst.Resolve t.Type with
-            | IRTScalar (ETInt64 | ETInt32) when staticallyBound e ->
-                (match e.Kind with
-                 | ExprKind.ExprLit (LitInt n) -> Some n
-                 | _ -> evalStaticIntExpr env e |> Option.map int64)
-            | _ -> None
+            | IRTScalar ((ETInt64 | ETInt32) as width) when staticallyBound e ->
+                (match StaticEval.foldExtent (staticEnvOf env) e with
+                 | StaticEval.ExtentIs n when not (LiteralDefaults.intFits width n) -> StaticEval.ExtentPastWidth width
+                 | fold -> fold)
+            | _ -> StaticEval.ExtentUnread
+        let foldLo, foldHi = foldBound lo tLo, foldBound hi tHi
+        let pastWidth (e: Expr) (what: string) (width: ElemType) =
+            if e.Span.StartLine > 0 then setCurrentExprSpan e.Span
+            Error (IndexTypeErr (StaticEval.pastWidthMessage what width))
         // A folded range also hands Lowering its bounds as LITERALS, so the
         // range it builds carries the same literal extent and offset the
         // type does: `L..H` lowered to `H - L` over the static names, which
@@ -1827,17 +1832,20 @@ and inferDotDotRange (env: TypeEnv) (lo: Expr) (hi: Expr) : TypeResult<TypedExpr
         // dimension with no content written in the source: refused here, at
         // the range (design-finding note 4, ruled 2026-12-19). A bound known
         // only at run time may still give an empty range, which stays legal.
-        match foldBound lo tLo, foldBound hi tHi with
-        | Some a, Some b when b <= a ->
+        match foldLo, foldHi with
+        | StaticEval.ExtentPastWidth w, _ -> pastWidth lo "the lower bound of this range" w
+        | _, StaticEval.ExtentPastWidth w -> pastWidth hi "the upper bound of this range" w
+        | StaticEval.ExtentIs a, StaticEval.ExtentIs b when b <= a ->
             if lo.Span.StartLine > 0 then setCurrentExprSpan lo.Span
             Error (EmptyDimensionErr
                      ($"the range {a}..{b} holds no position: `lo..hi` counts lo, lo + 1, ..., hi - 1, so its bounds must satisfy lo < hi. "
                       + "A dimension with no content is never written in Blade; a range that turns out empty at run time is legal, "
                       + "and a fold over one needs a starting value (`reduce(xs, op, seed)`)."))
+        | StaticEval.ExtentIs a, StaticEval.ExtentIs b when b - a < 0L -> pastWidth hi "the length of this range" ETInt64
         | _ ->
         let (extentExpr, tLo, tHi) =
-            match foldBound lo tLo, foldBound hi tHi with
-            | Some a, Some b -> (IRLit (IRLitInt (b - a)), literalOf tLo a, literalOf tHi b)
+            match foldLo, foldHi with
+            | StaticEval.ExtentIs a, StaticEval.ExtentIs b -> (IRLit (IRLitInt (b - a)), literalOf tLo a, literalOf tHi b)
             | _ -> (IRParam ("?", 0, IRTNat None), tLo, tHi)
         let idx = {
             Id = env.Shared.Builder.FreshId()
@@ -4249,7 +4257,7 @@ and inferApplySeededKernel (env: TypeEnv) (left: Expr) (right: Expr) : TypeResul
     // seedOf below, for the named-function wrapper.
     let keySeedOf (o: Expr) =
         let rTy (n: string) =
-            if (intEnumKeysOfTag env n).IsSome then Some (IRTIdxTagged (IRTScalar ETInt64, IRefNamed n)) else None
+            if (intEnumKeysOfTag env n).IsSome then enumValueTypeOf env n else None
         match o.Kind with
         | ExprKind.ExprRange [ TyNamed (n, []) ] -> rTy n
         | ExprKind.ExprVar v ->
@@ -5227,54 +5235,7 @@ and inferApplyComposeObj (env: TypeEnv) (tRight: TypedExpr) (rL: TypedExpr) (tLe
 /// Recurses through all TypeExpr variants so names nested in
 /// `Array<T like Idx<n>>`, `(T, U)`, `T -> U`, etc. are collected too.
 and prescanTypeVarNames (env: TypeEnv) (types: TypeExpr option list) : unit =
-    let rec scan ty =
-        match ty with
-        // A caret head naming a DECLARED type (`Speed^1`) is that type's
-        // array, not a variable (TypeLower.isDeclaredCaretHead).
-        | TyVar (name, _) when isDeclaredCaretHead env name -> ()
-        | TyVar (name, _) ->
-            env.Shared.Subst.RegisterTypeVarName(name)
-        // CARET-FREE `T<u>` (owner ruling, 2026-08-09): the same head the
-        // `TyAbstractArray` arm below claims, one caret shorter. Registered
-        // here and its argument NOT scanned, for that arm's two reasons: the
-        // args-empty rule would miss the head, and the argument is a UNIT, not
-        // a type -- scanning it used to register `time` itself as a type-var
-        // name.
-        | TyNamed (name, args) when isUnitCarryingTypeVarHead env name args ->
-            env.Shared.Subst.RegisterTypeVarName(name)
-        | TyNamed (name, args) ->
-            // F#/OCaml-style implicit type vars: a bare name (no args) that
-            // isn't a registered type or builtin scalar is an implicit type
-            // variable. The check uses lookupTypeDef against the current
-            // env, so types declared earlier in the same module are
-            // correctly recognized as concrete (and not registered as vars).
-            // Forward references to types declared later remain unsupported
-            // in Blade -- same convention as F#/OCaml.
-            if args.IsEmpty
-               && not (isBuiltinScalar name)
-               && (lookupTypeDef name env).IsNone then
-                env.Shared.Subst.RegisterTypeVarName(name)
-            // Recurse into args regardless -- `Array<T like Idx<n>>` has
-            // `T` in a nested position.
-            args |> List.iter scan
-        // `T<u>^k` (array-expression plan bug #8): the caret makes the head a
-        // type VARIABLE even though it carries a unit argument, so the
-        // args-empty rule above would miss it. The argument is a UNIT, not a
-        // type, so it is deliberately not scanned.
-        | TyAbstractArray (TyNamed (name, args), _, _)
-                when not args.IsEmpty
-                     && not (isBuiltinScalar name)
-                     && (lookupTypeDef name env).IsNone ->
-            env.Shared.Subst.RegisterTypeVarName(name)
-        | TyAbstractArray (elemTy, _, _) -> scan elemTy
-        | TyFunc (args, ret) -> args |> List.iter scan; scan ret
-        | TyTuple ts -> ts |> List.iter scan
-        | TyArray (elemTy, idxTys) -> scan elemTy; idxTys |> List.iter scan
-        | TyPoly inner -> scan inner
-        | TyConstrained (inner, _) -> scan inner
-        | TyBounded (inner, _, _) -> scan inner
-        | _ -> ()
-    types |> List.iter (Option.iter scan)
+    types |> List.iter (Option.iter (typeVarNamesIn env >> List.iter env.Shared.Subst.RegisterTypeVarName))
 
 /// One prefix-partial expansion for synthesis and contextual checking alike.
 /// The latter seeds the residual parameter before literal bound arguments
@@ -5403,6 +5364,16 @@ and inferLambdaFullHinted env parms whereClause body (seeds: IRType option list)
             env.Shared.DeclaredTupleWidths[varId] <- w)
         paramEnv <- bindVarSimple p.Name varId ty paramEnv
         { Name = p.Name; Type = ty; Index = i; VarId = varId; Default = None; NameSpan = p.NameSpan } : TypedParam)
+    // G546: a block lambda kept ONE VALUE (generalizableBlockLambdas): a
+    // parameter written `v: T` is open as an unannotated one is, for the first
+    // use to decide -- two written `T` still share one type. (A `T^k` keeps its
+    // mark: a call does not give such a parameter its shape, gap G725.)
+    if env.Shared.OneValueLambdaBodies.Remove body then
+        for tp in typedParams do
+            match IR.stripUnits (env.Shared.Subst.Resolve tp.Type) with
+            | IRTInfer id when (env.Shared.Subst.GetArityConstraint id).IsNone -> env.Shared.Subst.ClearPolymorphic id
+            | _ -> ()
+    recordDeclaredLengths env None (List.zip (parms |> List.map (_.Type)) typedParams)
     // A lambda (a nested `function` among them) whose signature writes `T^0`
     // declares those positions scalar (note 5), keyed by its first parameter
     // (declaredScalarsOfCallee), as a `function` declaration's are.
@@ -5645,7 +5616,8 @@ and checkCompactArrayLit (env: TypeEnv) (arrTy: IRArrayType) (elems: Expr list) 
     let idxName = ppIndexType ix
     let rank = ix.Rank
     let strict = if ix.Symmetry = SymAntisymmetric then 1 else 0
-    let n = match ix.Extent with IRLit (IRLitInt v) -> int v | _ -> -1
+    // (no literal has more than Int32's cells: a longer extent matches none)
+    let n = match ix.Extent with IRLit (IRLitInt v) -> int (min v (int64 System.Int32.MaxValue)) | _ -> -1
     let width (seed: int) = max 0 (n - seed)
     let topName = "the literal"
     let childName (parent: string) (i: int) =
@@ -6103,11 +6075,11 @@ and checkArrayLitAgainst (env: TypeEnv) (arrTy: IRArrayType) (elems: Expr list) 
     // Length check: if extent is a literal, the count must match.
     let lengthOk =
         match outerIdx.Extent with
-        | IRLit (IRLitInt n) -> int n = elems.Length
+        | IRLit (IRLitInt n) -> n = int64 elems.Length
         | _ -> true  // dynamic / parametric extent: no static check
     if not lengthOk then
         let expectedN =
-            match outerIdx.Extent with IRLit (IRLitInt n) -> int n | _ -> -1
+            match outerIdx.Extent with IRLit (IRLitInt n) -> n | _ -> -1L
         // Name the offending axis by its index tag; suppress synthetic
         // (__anon / __-prefixed) tags, which carry no user-facing name.
         let axisTag =
@@ -8102,7 +8074,7 @@ and tryScalarFill (env: TypeEnv) (tE: TypedExpr) (expected: IRType) : TypedExpr 
         when arr.ElemType = IRTScalar se
              && not arr.IndexTypes.IsEmpty
              && arr.IndexTypes |> List.forall (fun ix ->
-                    match ix.Extent with IRLit (IRLitInt _) -> true | _ -> false) ->
+                    match ix.Extent with IRLit (IRLitInt n) -> n <= int64 System.Int32.MaxValue | _ -> false) ->
         // Build nested array literals: the outer index gives N rows, each row is
         // the fill over the remaining indices; the innermost row is N copies of
         // the scalar. Mirrors the array-literal checking arm so it declares a
@@ -8130,13 +8102,22 @@ and tryScalarFill (env: TypeEnv) (tE: TypedExpr) (expected: IRType) : TypedExpr 
 ///
 /// Eligible -- what makes a binding a variable rather than a declaration: a
 /// plain `let NAME = lambda(...)` (not `let mut`, no type ascription on the
-/// binding), some parameter unannotated (a lambda whose parameters are all
-/// annotated has one type either way), not self-referencing (a `let` does not
-/// see its own name), and NAME never assigned in the rest of the block (a
-/// reassigned binding holds several values of one type). Scope-aware: an inner
-/// binding of the same name is another variable.
+/// binding), some parameter unannotated or annotated with a type VARIABLE (a
+/// lambda whose parameters all have concrete types has one type either way),
+/// not self-referencing (a `let` does not see its own name), and NAME never
+/// assigned in the rest of the block (a reassigned binding holds several values
+/// of one type). Scope-aware: an inner binding of the same name is another
+/// variable.
+///
+/// A lambda whose parameters are all annotated (`lambda(v: T) -> v + v`, G546),
+/// or that has a `where` clause (G539), and whose ONE use is a map's kernel
+/// stays the value: that kernel binds its variables and reads its clause, and
+/// there is no second use to give an instance to.
+///
+/// One of these left a value for any reason below reads a bare `T` as an
+/// unannotated parameter (SharedTables.OneValueLambdaBodies).
 /// Returns the block's statements with the eligible bindings marked, or None.
-and private generalizableBlockLambdas (stmts: Stmt list) (finalExpr: Expr option) : Stmt list option =
+and private generalizableBlockLambdas (env: TypeEnv) (stmts: Stmt list) (finalExpr: Expr option) : Stmt list option =
     let mapPre = Blade.Unfold.mapExprPre
     let arr = List.toArray stmts
     // Is NAME (this binding, not an inner one of the same name) ASSIGNED in
@@ -8189,6 +8170,15 @@ and private generalizableBlockLambdas (stmts: Stmt list) (finalExpr: Expr option
         | _ -> ()
     let marked =
         arr |> Array.mapi (fun i raw ->
+          let isOnlyMapKernel (rest: Expr) =
+            match unwrapStmt raw with
+            | StmtLet { Pattern = { Kind = PatternKind.PatVar name } } ->
+                namedLambdaMapKernelUses name rest = 1
+                && not (namedLambdaUsedOutsideMapKernels name Set.empty rest)
+            | _ -> false
+          let noteOneValue (parms: LambdaParam list) (body: Expr) (rest: Expr) =
+            if parms |> List.exists (isBareTypeVarParam env) && not (isOnlyMapKernel rest) then
+                env.Shared.OneValueLambdaBodies.Add body |> ignore
           let decided =
             match unwrapStmt raw with
             | StmtLet b when b.Mutability = BindConst ->
@@ -8198,15 +8188,24 @@ and private generalizableBlockLambdas (stmts: Stmt list) (finalExpr: Expr option
                 raw
             | StmtLet b when b.Mutability = BindLet && b.Type.IsNone ->
                 (match b.Pattern.Kind, b.Value.Kind with
-                 // (A `where` clause is kernel metadata -- comm / omp -- that rides
-                 // the lambda VALUE into a loop; a nested function's kernel instance
-                 // does not carry it: basic/012's triangle came back square.)
-                 | PatternKind.PatVar name, ExprKind.ExprLambda (parms, None, body)
+                 // (A `where` clause -- comm / omp -- is kernel metadata: a nested
+                 // function's kernel instance takes it from the declaration's
+                 // record, noteNestedFunctionClause, G539.)
+                 | PatternKind.PatVar name, ExprKind.ExprLambda (parms, whereClause, body)
                        when not parms.IsEmpty
-                            && parms |> List.exists _.Type.IsNone
-                            && not (collectFreeVars (parms |> List.map (_.Name) |> Set.ofList) body
-                                    |> Set.exists (fun n -> nested.Contains n || letLambdas.Contains n)) ->
+                            && (parms |> List.exists _.Type.IsNone
+                                || (parms |> List.exists (openLambdaParam env)
+                                    // (a PACK parameter, `p: Poly<T^0>`, has no nested-function reading)
+                                    && not (parms |> List.exists (fun p -> match p.Type with Some (TyPoly _) -> true | _ -> false)))) ->
                      let rest = mkExpr noSpan (ExprKind.ExprBlock (List.ofArray (arr[i + 1 ..]), finalExpr))
+                     let namesNested =
+                         collectFreeVars (parms |> List.map (_.Name) |> Set.ofList) body
+                         |> Set.exists (fun n -> nested.Contains n || letLambdas.Contains n)
+                     // A parameter written with a bare variable (`c: T`) is judged as an
+                     // unannotated one by the declaration-gap test below.
+                     let gapParms =
+                         parms |> List.map (fun p -> if isBareTypeVarParam env p then { p with Type = None } else p)
+                     let annotated = parms |> List.forall _.Type.IsSome
                      let selfRef = Set.contains name (collectFreeVars (parms |> List.map (_.Name) |> Set.ofList) body)
                      // A body that uses an unannotated parameter where a declaration is
                      // typed differently (it applies it -- an arrow: a nested function's
@@ -8218,8 +8217,8 @@ and private generalizableBlockLambdas (stmts: Stmt list) (finalExpr: Expr option
                      // only called -- BL3024, as at top level (G542) --, and keeps the one-
                      // value reading under any other use, as at top level.)
                      let appliesArrow =
-                         namedLambdaGapOf false parms body
-                         || (namedLambdaGapOf true parms body && namedLambdaUsedAsValue name Set.empty rest)
+                         namedLambdaGapOf false gapParms body
+                         || (namedLambdaGapOf true gapParms body && namedLambdaUsedAsValue name Set.empty rest)
                      // ...and so does one the rest of the block holds as a VALUE
                      // somewhere a nested generic function is not instantiated (an
                      // argument, a tuple, a block's value, a kernel slot other than
@@ -8246,8 +8245,10 @@ and private generalizableBlockLambdas (stmts: Stmt list) (finalExpr: Expr option
                               | _ -> ())
                              None) rest |> ignore
                          found.Value
-                     if not selfRef && not appliesArrow && not (assignedIn name rest)
+                     if not namesNested && not selfRef && not appliesArrow && not (assignedIn name rest)
                         && not namedByLetLambda
+                        && clauseRidesNestedFunction whereClause
+                        && not ((annotated || whereClause.IsSome) && isOnlyMapKernel rest)
                         && not (namedLambdaHeldAsValue name Set.empty rest) then
                          any <- true
                          nested.Add name |> ignore
@@ -8255,15 +8256,21 @@ and private generalizableBlockLambdas (stmts: Stmt list) (finalExpr: Expr option
                          (match raw with
                           | StmtSpanned (_, sp) -> StmtSpanned (s, sp)
                           | _ -> s)
-                     else raw
+                     else
+                         noteOneValue parms body rest
+                         raw
                  | _ -> raw)
+            // (`let mut f = lambda(v: T) -> ..` is one value too)
+            | StmtLet ({ Mutability = BindMut; Type = None; Value = { Kind = ExprKind.ExprLambda (parms, _, body) } }) ->
+                noteOneValue parms body (mkExpr noSpan (ExprKind.ExprBlock (List.ofArray (arr[i + 1 ..]), finalExpr)))
+                raw
             | _ -> raw
           recordLetLambda raw
           decided)
     if any then Some (List.ofArray marked) else None
 
 and inferBlock env stmts finalExpr (expectedFinal: IRType option) : TypeResult<TypedExpr> =
-    match generalizableBlockLambdas stmts finalExpr with
+    match generalizableBlockLambdas env stmts finalExpr with
     | None -> inferBlockCore env stmts finalExpr expectedFinal
     | Some generalized -> inferBlockCore env generalized finalExpr expectedFinal
 
@@ -8449,6 +8456,16 @@ and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResu
                          (match outerReadsOfBody curEnv curEnv info.Body with
                           | [] -> curEnv.Shared.FuncOuterReads.Remove varId |> ignore
                           | rs -> curEnv.Shared.FuncOuterReads[varId] <- rs)
+                     | _ -> ())
+                    // G539: its `where` clause, for the kernel slots that take an
+                    // instance of it, and the verdict on what the clause claims.
+                    (match nestedFunction, tValue.Kind, binding.Pattern.Kind with
+                     | true, TExprLambda info, PatternKind.PatVar n when err.IsNone ->
+                         (match noteNestedFunctionClause curEnv n binding.Pattern.Span varId info with
+                          | Some e ->
+                              relocateErrorSpan e binding.Pattern.Span
+                              err <- Some e
+                          | None -> ())
                      | _ -> ())
                     (match selfInfo with
                      | Some (_, _, id) when id <> varId -> curEnv.Shared.FuncSigVarRange.Remove id |> ignore

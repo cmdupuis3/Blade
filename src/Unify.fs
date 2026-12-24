@@ -458,7 +458,7 @@ type TypeError =
     /// contracted extent from. `side` names the offender as a subject-verb
     /// clause ("the left operand carries", "both operands carry").
     | GramCompactOperand of side: string
-    | ArrayLitLength of got: int * expected: int * axisTag: string option
+    | ArrayLitLength of got: int * expected: int64 * axisTag: string option
     /// An array literal checked against a COMPACT index group (SymIdx /
     /// AntisymIdx / HermitianIdx, rank >= 2): ONE axis whose stored cells
     /// are a left-justified simplex (rows of length n, then n - i0 -
@@ -562,6 +562,10 @@ type TypeError =
     // BL3017's post-zonk sweep is what catches a gk escaping anywhere else.
     | GroupingNeedsName of intrinsic: string * got: string
     | GroupBucketNotGrouping of got: string
+    /// `group_by`'s second argument is not a grouping (gap G573): the key
+    /// ARRAY itself, a parameter, any other value. `keys` is its spelling when
+    /// it is a name. Raised by the post-zonk sweep `collectNonGroupings`.
+    | GroupByNotGrouping of keys: string option
     | CumulantOrderPositive of order: int
     | CumulantOrderExceeds of order: int * carried: int
     | CumulantNeedsDist of got: string
@@ -1051,6 +1055,12 @@ type Subst() =
     /// type at exactly the moment its shape becomes known.
     member _.MarkPolymorphic(id: int) =
         polymorphicIds <- Set.add id polymorphicIds
+
+    /// Take the mark off a variable a type-variable NAME minted: the lambda that
+    /// wrote it is one value, whose uses bind the variable (or zonk defaults
+    /// it), and no declaration monomorphization specializes (G546).
+    member _.ClearPolymorphic(id: int) =
+        polymorphicIds <- Set.remove id polymorphicIds
 
     /// The result variable of `target(e)` over an `e` whose type is the open
     /// variable `src` (see `elemCasts`): one per (src, target), polymorphic

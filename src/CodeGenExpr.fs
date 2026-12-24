@@ -3261,8 +3261,10 @@ and renderExtentExpr (subst: SubstMap) (names: Map<IRId, string>) arr dim : stri
     match inferExprType arr with
     | ArrayElem at when dim < at.IndexTypes.Length ->
         match tryEvalIntIR (at.IndexTypes[dim].Extent) with
-        | Some n -> int64LiteralToCpp n
-        | None ->
+        // (a dependent row carries its own length: `lambda(i) -> Idx<3>` states 3
+        // for every row, and a parameter of that type may be handed shorter ones)
+        | Some n when not (at.IndexTypes.Length = 1 && at.IndexTypes[0].IxKind = IxKDepInner) -> int64LiteralToCpp n
+        | _ ->
             let arrName = exprToCppCore subst names arr
             // A rank-1 ragged/dep-idx operand is a RaggedRow<T> (per
             // cppArrayTypeStr), which carries its length inline as `.len`,

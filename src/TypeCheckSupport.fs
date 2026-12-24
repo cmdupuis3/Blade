@@ -2133,10 +2133,10 @@ let internal subscriptSlotPairs (arrTy: IRArrayType) (args: TypedExpr list) : (T
                     else [ ix ])
         zipTrunc args slots
 
-/// A ragged (per-row extent) slot: a literal's inline lengths or a declared
-/// RaggedIdx.
+/// A ragged (per-row extent) slot: a literal's inline lengths, a declared
+/// RaggedIdx, or a DepIdx's inner axis.
 let internal isRaggedSlot (ix: IRIndexType) : bool =
-    ix.IxKind = IxKRaggedInline || ix.IxKind = IxKRagged
+    ix.IxKind = IxKRaggedInline || ix.IxKind = IxKRagged || ix.IxKind = IxKDepInner
 
 /// The row lengths of a ragged array whose VALUE is a literal the checker can
 /// see: the literal itself, or an immutable `let` bound to one.
@@ -3025,6 +3025,101 @@ let internal calleeQuantifier (env: TypeEnv) (tFunc: TypedExpr) : (int -> bool) 
              (fun v -> v >= lo && v < hi && env.Shared.Subst.IsPolymorphicId v), hi <> System.Int32.MaxValue
          | _ -> (fun _ -> false), false)
     | _ -> (fun _ -> false), false
+
+/// The names an annotation introduces as type VARIABLES, in the order met: a
+/// written `T^k` or `T<u>`, and a bare `T` that names no registered type (what
+/// prescanTypeVarNames registers for the signature it is part of).
+let internal typeVarNamesIn (env: TypeEnv) (annotation: TypeExpr) : string list =
+    let rec scan ty : string list =
+        match ty with
+        // A caret head naming a DECLARED type (`Speed^1`) is that type's
+        // array, not a variable (TypeLower.isDeclaredCaretHead).
+        | TyVar (name, _) when isDeclaredCaretHead env name -> []
+        | TyVar (name, _) -> [ name ]
+        // CARET-FREE `T<u>` (owner ruling, 2026-08-09): the same head the
+        // `TyAbstractArray` arm below claims, one caret shorter. Registered
+        // here and its argument NOT scanned, for that arm's two reasons: the
+        // args-empty rule would miss the head, and the argument is a UNIT, not
+        // a type -- scanning it used to register `time` itself as a type-var
+        // name.
+        | TyNamed (name, args) when isUnitCarryingTypeVarHead env name args -> [ name ]
+        | TyNamed (name, args) ->
+            // F#/OCaml-style implicit type vars: a bare name (no args) that
+            // isn't a registered type or builtin scalar is an implicit type
+            // variable. The check uses lookupTypeDef against the current
+            // env, so types declared earlier in the same module are
+            // correctly recognized as concrete (and not registered as vars).
+            // Forward references to types declared later remain unsupported
+            // in Blade -- same convention as F#/OCaml.
+            (if args.IsEmpty
+                && not (isBuiltinScalar name)
+                && (lookupTypeDef name env).IsNone then [ name ] else [])
+            // Recurse into args regardless -- `Array<T like Idx<n>>` has
+            // `T` in a nested position.
+            @ (args |> List.collect scan)
+        // `T<u>^k` (array-expression plan bug #8): the caret makes the head a
+        // type VARIABLE even though it carries a unit argument, so the
+        // args-empty rule above would miss it. The argument is a UNIT, not a
+        // type, so it is deliberately not scanned.
+        | TyAbstractArray (TyNamed (name, args), _, _)
+                when not args.IsEmpty
+                     && not (isBuiltinScalar name)
+                     && (lookupTypeDef name env).IsNone -> [ name ]
+        | TyAbstractArray (elemTy, _, _) -> scan elemTy
+        | TyFunc (args, ret) -> (args |> List.collect scan) @ scan ret
+        | TyTuple ts -> ts |> List.collect scan
+        | TyArray (elemTy, idxTys) -> scan elemTy @ (idxTys |> List.collect scan)
+        | TyPoly inner -> scan inner
+        | TyConstrained (inner, _) -> scan inner
+        | TyBounded (inner, _, _) -> scan inner
+        | _ -> []
+    scan annotation
+
+/// Is a lambda parameter's type decided by its uses: unannotated, or annotated
+/// with a type that holds a type variable (`v: T`, `v: T^1`, `p: (T, T)`)?
+let internal openLambdaParam (env: TypeEnv) (p: LambdaParam) : bool =
+    match p.Type with
+    | None -> true
+    | Some t -> not (typeVarNamesIn env t).IsEmpty
+
+/// Is a lambda parameter annotated with a type variable and nothing else:
+/// `v: T`, `v: T^0`, `v: T<u>`?
+let internal isBareTypeVarParam (env: TypeEnv) (p: LambdaParam) : bool =
+    match p.Type with
+    | Some (TyNamed (n, _) | TyVar (n, Some 0) as t) -> typeVarNamesIn env t = [ n ]
+    | _ -> false
+
+/// Does a nested function carry this clause to a kernel slot whole
+/// (noteNestedFunctionClause)? `comm`, `anticomm` and `omp` it does; `cuda`, an
+/// output dimension and a module's own conjunct (`ppl.indep`) are only read off
+/// a lambda or a top-level declaration.
+let internal clauseRidesNestedFunction (whereClause: WhereClause option) : bool =
+    match whereClause with
+    | None -> true
+    | Some wc -> wc.TDims.IsEmpty && wc.Custom.IsEmpty && wc.Parallel |> List.forall _.IsOmp
+
+/// How many times `e` names NAME as a map's kernel, `... <@> NAME`. (An inner
+/// binding of the same name is counted too: a caller that asks for exactly one
+/// is then only more careful.)
+let internal namedLambdaMapKernelUses (name: string) (e: Expr) : int =
+    let mutable n = 0
+    Blade.Unfold.mapExprPre (fun x ->
+        (match x.Kind with
+         | ExprKind.ExprBinOp (_, OpApply, _, { Kind = ExprKind.ExprVar k }) when k = name -> n <- n + 1
+         | _ -> ())
+        None) e |> ignore
+    n
+
+/// Does NAME occur free in `e` anywhere but as a map's kernel, `... <@> NAME`?
+/// Scope-aware (collectFreeVars).
+let internal namedLambdaUsedOutsideMapKernels (name: string) (bound: Set<string>) (e: Expr) : bool =
+    let mapPre = Blade.Unfold.mapExprPre
+    let rec dropKernels (x: Expr) : Expr option =
+        match x.Kind with
+        | ExprKind.ExprBinOp (m, OpApply, l, ({ Kind = ExprKind.ExprVar k } as r)) when k = name ->
+            Some (mkExpr x.Span (ExprKind.ExprBinOp (m, OpApply, mapPre dropKernels l, mkExpr r.Span (ExprKind.ExprLit (LitBool true)))))
+        | _ -> None
+    Set.contains name (collectFreeVars bound (mapPre dropKernels e))
 
 /// Does NAME (a named lambda) occur free in `e` anywhere but where a generic
 /// DECLARATION's value is used without trouble: the head of an application
@@ -5279,6 +5374,28 @@ let internal staticExtentClash (subst: Subst) (expected: IRType) (actual: IRType
             | Some e, Some a when e <> a -> Some (d, e, a)
             | _ -> None)
     | _ -> None
+
+/// The other half of staticExtentClash's rule for a PARAMETER: the literal
+/// lengths its WRITTEN type states are recorded, so an argument whose length
+/// only the run knows is compared with them there (Lowering.
+/// compareDeclaredLengths, BL8011; gap G560). `written` is None for a parameter
+/// with no annotation, or one an instance fixed: nobody stated its lengths.
+let internal recordDeclaredLengths (env: TypeEnv) (funcId: IRId option) (ps: (TypeExpr option * TypedParam) list) : unit =
+    let stated =
+        ps |> List.map (fun (written, p) ->
+            match written, env.Shared.Subst.Resolve p.Type with
+            | Some _, ArrayElem at ->
+                p, (at.IndexTypes |> List.indexed |> List.choose (fun (axis, ix) ->
+                        if ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 then
+                            tryEvalIntIR ix.Extent |> Option.map (fun n -> (p.Name, axis, n))
+                        else None))
+            | _ -> p, [])
+    for (p, lengths) in stated do
+        if not lengths.IsEmpty then env.Shared.DeclaredLengths[p.VarId] <- lengths
+    match funcId, stated |> List.collect snd with
+    | Some id, [] -> env.Shared.DeclaredLengths.Remove id |> ignore
+    | Some id, all -> env.Shared.DeclaredLengths[id] <- all
+    | None, _ -> ()
 
 /// THE CELLS OF A BRACKETED LITERAL ARE ONE LIST (formalism 2.4; gaps G572 and
 /// G596), at any depth and in any order: they are judged as the elements of the
@@ -11628,6 +11745,30 @@ let declSymmetryContradiction (env: TypeEnv) (owner: string) (ownerSpan: Span) (
                     recordGroups "anticomm" antisymGroups antiResults
                     None)
     contradiction
+
+/// THE `where` CLAUSE OF A NESTED FUNCTION (G539): a block's `function`, or a
+/// block lambda bound to a name. Its `comm` / `anticomm` groups and its parallel
+/// strategies are recorded under its binder id, where checkFunctionDecl records
+/// a top-level declaration's: a kernel slot takes an eta wrapper of it
+/// (etaExpandFunctionKernelSeeded), which reads the clause there -- unrecorded,
+/// the wrapper had none, so a commuting kernel's triangle came back a full
+/// square and an `omp` nest was emitted serial. The claim gets its verdict here
+/// too, as at any declaration: the wrapper's own check leaves it to this one.
+/// Returns the refusal of a claim the body contradicts (BL4013).
+let internal noteNestedFunctionClause (env: TypeEnv) (name: string) (nameSpan: Span) (varId: IRId)
+                                      (info: TypedLambdaInfo) : TypeError option =
+    if not info.CommGroups.IsEmpty then env.Shared.FuncCommGroups[varId] <- info.CommGroups
+    if not info.AntisymGroups.IsEmpty then env.Shared.FuncAntisymGroups[varId] <- info.AntisymGroups
+    if not info.Parallel.IsEmpty then
+        env.Shared.FuncParallel[varId] <- (info.Params |> List.map (_.Name), info.Parallel)
+    if info.CommGroups.IsEmpty && info.AntisymGroups.IsEmpty then None
+    else
+        let signResolver (calleeId: IRId) =
+            match env.Shared.FuncSignParities.TryGetValue calleeId with
+            | true, ps -> Some ps
+            | _ -> None
+        let deducedPairs = Blade.Deduce.deduceAdjacentPairs (witnessInlineFn env) signResolver info.Params info.Body
+        declSymmetryContradiction env name nameSpan info.Params deducedPairs info.CommGroups info.AntisymGroups info.Body
 
 /// The root binder of an assignment target -- `g`, `g(i)`, `s.f(i)`, `t[0]`.
 let rec internal assignRootVar (t: TypedExpr) : (string * IRId) option =

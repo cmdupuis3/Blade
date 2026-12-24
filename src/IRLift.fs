@@ -1729,7 +1729,8 @@ let private selectIntoBuffer (lc: LiftContext) (expr: IRExpr) : IRExpr option =
         let exts =
             at.IndexTypes |> List.map (fun ix ->
                 match ix.Extent with
-                | IRLit (IRLitInt n) when n > 0L && ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 -> Some (int n)
+                | IRLit (IRLitInt n) when n > 0L && n <= int64 System.Int32.MaxValue
+                                          && ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 -> Some (int n)
                 | _ -> None)
         if at.IsVirtual || exts.IsEmpty || exts |> List.exists Option.isNone then None
         else Some (exts |> List.map Option.get)

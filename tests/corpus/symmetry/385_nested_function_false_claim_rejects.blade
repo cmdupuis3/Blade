@@ -1,0 +1,12 @@
+// TEST: a nested function's comm claim is checked against its body (rejects)
+// ERROR: BL4013 @ 9:14
+// Gap G539: a nested function's clause licensed nothing and was never judged.
+// Now it is its kernels' clause, so it gets the verdict of a top-level
+// declaration's: `x - y` changes sign under the swap, and a triangle of it
+// would read half the square back wrong.
+let A = Float64([1.0, 2.0, 3.0])
+let r = {
+    let L = method_for(A, A)
+    function f(x, y) where comm(x, y) = x - y
+    L <@> f |> compute
+}

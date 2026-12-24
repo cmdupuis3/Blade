@@ -1,0 +1,14 @@
+// TEST: A static function folds through a chain of imports
+// MODULE: Main
+// Gap G617: `twice_after` reads Mid's `step`, 10, and the `after` it calls reads
+// Lib's, 1. (0 + 1 + 1) * 10 is 20.
+module Main
+from Mid import twice_after
+let static step: Int64 = 1000
+let static n = twice_after(0)
+let static rows = n / 10
+let a: Array<Float64 like Idx<rows>> = [1.0, 2.0]
+let sa = reduce(a, (+))
+let seen = n + step
+// EXPECT: sa = 3.0
+// EXPECT: seen = 1020

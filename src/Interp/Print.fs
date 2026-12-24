@@ -492,9 +492,7 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
         let isRaggedPeelOutput =
             Blade.CodeGen.isRaggedArrayType arrType
             && (match unwrapMaterialization b.Value with IRApplyCombinator _ -> true | _ -> false)
-        let isRaggedRowBinding =
-            Blade.CodeGen.isRaggedRowType arrType
-            && (b.Value.IsIRIndex || b.Value.IsIRVar)
+        let isRaggedRowBinding = Blade.CodeGen.isPrintedRaggedRow arrType b.Value
         if isRaggedPeelOutput || isRaggedRowBinding || isRaggedLiteralBinding then
             // Ragged literals, rank-1 ragged ROWS, and apply-produced ragged
             // PEEL OUTPUTS all render as the flat backing-pool value sequence,

@@ -576,6 +576,11 @@ and SharedTables() =
     /// false BL4005), and two modules' same-named functions judge each other.
     /// Shared by reference.
     member val MutParamPositions : System.Collections.Generic.Dictionary<IRId, int list> = System.Collections.Generic.Dictionary<IRId, int list>() with get
+    /// The literal lengths WRITTEN parameter types state on plain axes (parameter
+    /// name, axis, length), by the function's binder id and by each parameter's
+    /// (TypeCheckSupport.recordDeclaredLengths). A length the checker deduced is
+    /// never here. Published as Types.DeclaredLengthTable (gap G560).
+    member val DeclaredLengths : System.Collections.Generic.Dictionary<IRId, (string * int * int64) list> = System.Collections.Generic.Dictionary<IRId, (string * int * int64) list>() with get
     /// Function BINDER ID -> the bindings declared OUTSIDE it that its body
     /// reads or writes BY NAME, directly or through a callee (name, binder id).
     /// Read by the call-site no-alias check (N16): passing such a binding to a
@@ -735,6 +740,12 @@ and SharedTables() =
     /// drains it after every checkDecl). G537: an empty static struct, BL3040.
     /// Shared by reference.
     member val HeldDeclErrors : ResizeArray<TypeError> = ResizeArray<TypeError>() with get
+    /// `static function` DECLARATION -> the folded statics of the module that
+    /// declares it (its `Functions` holds this one), filled when that module is
+    /// checked. An importer's `StaticFunctions` holds the same declaration
+    /// object, so TypeLower.staticEnvOf finds the module a call must read (G617).
+    /// By reference: two modules may declare equal texts. Shared by reference.
+    member val StaticHomes : System.Collections.Generic.Dictionary<FunctionDecl, StaticEval.StaticEnv> = System.Collections.Generic.Dictionary<FunctionDecl, StaticEval.StaticEnv>(HashIdentity.Reference) with get
     /// Function BINDER ID -> (name, pack parameter id, pack parameter name,
     /// every parameter id, typed body) of a PURE function with ONE `Poly`
     /// pack parameter: the pack bodies the claim witness unrolls when a pack
@@ -1065,6 +1076,11 @@ and SharedTables() =
     /// anonymous generic `x: T` (formalism 4.3), not an inference variable the
     /// first call pins. A plain block `let f = lambda` is not registered (D5).
     member val NestedFunctionBodies : System.Collections.Generic.HashSet<Expr> = System.Collections.Generic.HashSet<Expr>(HashIdentity.Reference) with get
+    /// The BODIES (by reference) of block lambdas bound to a name that keep the
+    /// ONE-VALUE reading (TypeCheckInfer.generalizableBlockLambdas): their bare
+    /// type-variable annotations (`v: T`) are read as an unannotated parameter
+    /// is (G546). inferLambdaFullHinted takes the entry when it types the lambda.
+    member val OneValueLambdaBodies : System.Collections.Generic.HashSet<Expr> = System.Collections.Generic.HashSet<Expr>(HashIdentity.Reference) with get
     /// A `let rec`'s STEP ORDINAL (`n` in `| prefix :: n -> ..`) runs over the
     /// recursion's leading axis, so it is that axis's index value `Nat<I>` when
     /// the axis is a NAMED index type -- exactly the iteration index a
@@ -1696,6 +1712,10 @@ complex half)." where_
     | GroupedValueEscapes what -> $"{what} cannot be a GROUPED value: a `group_by` result, a per-group map of one, and each of its rows exist only under their grouped type. Their row lengths live in the grouping's side state (`<gk>__ngroups`, `<gk>__offsets`, `<gk>__perm`) in the scope that bound the grouping, which no function signature, plain array annotation or struct field carries -- the same reason a grouped value cannot be passed as an argument. Keep the grouped value unannotated where it is used, and hand on what you compute FROM the groups -- a per-group fold (`reduce(g, (+))` is one value per group, an ordinary array), a statistic of a row -- or group at the call site, where the values and keys are. (A per-group map's row kernel, `lambda(r) -> ...` over a row, may return a row.)"
     | GroupingNeedsName (intrinsic, got) -> $"{intrinsic}(gk) requires the BARE NAME of a `group_keys(...)` binding; got {got}. A grouping is not a value -- its state lives in locals named after the binding (`<gk>__ngroups`, `<gk>__offsets`, `<gk>__perm`), so it cannot be aliased, passed, returned, or built inline. Bind it once (`let gk = group_keys(...)`) and write `{intrinsic}(gk)`."
     | GroupBucketNotGrouping got -> $"group_bucket expects a `group_keys(...)` binding; '{got}' is not one. Bind the keys first: `let gk = group_keys(k)`, then `group_bucket(gk)`."
+    | GroupByNotGrouping keys ->
+        let got = match keys with Some k -> $"'{k}'" | None -> "this expression"
+        let k = keys |> Option.defaultValue "keys"
+        $"group_by's second argument must be the name of a `group_keys(...)` binding (or of a `segments(...)` / `files(...)` one); {got} is not one. Bind the keys first: `let gk = group_keys({k})`, then `group_by(values, gk)`. (A grouping cannot be passed to a function: pass the key array and call `group_keys` inside.)"
     | FallbackNeedsArrays (leftDesc, rightDesc) -> $"<|:> (allocated-fallback) reads the LEFT array where its storage holds a cell and the right array elsewhere, so both operands must be arrays; got {leftDesc} and {rightDesc}. For value-level choice (first nonzero wins) over scalars or computations, use <|>."
     | FallbackSymmetricLeft _ -> "<|:> over a symmetric/antisymmetric/Hermitian left operand is not yet supported: symmetric A requires symmetric allocation (formalism 2.6), which the compiler cannot yet verify. decompact(A, d) to dense first."
     | FallbackRightNotDense what -> $"<|:> right operand must be a plain dense array (it supplies the value for every cell the left side lacks); got {what}."
@@ -1953,7 +1973,7 @@ let diagnosticOfCompileError (e: CompileError) : Blade.Diagnostics.Diagnostic =
             | ObjectForKernel _ | ChainOpNeedsMethodFor _ | ChainOpBadKernel _
             | ChainOpUndecidable _
             | PlaceholderNeedsAllBound _ | GroupKeysRank1 _
-            | GroupingNeedsName _ | GroupBucketNotGrouping _
+            | GroupingNeedsName _ | GroupBucketNotGrouping _ | GroupByNotGrouping _
             | CumulantOrderPositive _
             | CumulantOrderExceeds _ | CumulantNeedsDist _ | DistOrderDisagree _
             | DistNotIndependent _ | DistOpUndefined _ | EnumIdxMixedKinds _

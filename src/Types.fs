@@ -1829,6 +1829,21 @@ module LiteralDefaults =
         | None -> floatText f
 
 
+/// The LITERAL lengths written parameter types state (TypeEnv.DeclaredLengths:
+/// `v: Array<Float64 like Idx<3>>` states 3 on axis 0), published by checkProgram
+/// for the run-time comparison of an argument whose length only the run knows
+/// (Lowering.compareDeclaredLengths, gap G560). Each entry is a parameter's
+/// name, the axis and the length, filed under the function's binder id and under
+/// the parameter's own. Per flow, as MutParamTable is.
+module DeclaredLengthTable =
+    let private slot = System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<IRId, (string * int * int64) list> | null>()
+    let publish (d: System.Collections.Generic.Dictionary<IRId, (string * int * int64) list>) : unit =
+        slot.Value <- System.Collections.Generic.Dictionary<IRId, (string * int * int64) list>(d)
+    let stated (id: IRId) : (string * int * int64) list =
+        match slot.Value with
+        | null -> []
+        | d -> match d.TryGetValue id with | true, l -> l | _ -> []
+
 /// G190 (c), round 4 wave 8: the DECLARED `mut` parameter positions of every
 /// callable the type checker saw (TypeEnv.MutParamPositions, keyed by the
 /// function's binder id -- the IRCallable id lowering gives it), published by
