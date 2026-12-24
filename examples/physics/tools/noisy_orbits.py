@@ -1,7 +1,7 @@
 """Independent numpy version of 48_symmetry_from_noisy_orbits, with the sweeps
 quoted in the README. Same method, its own integrator and random draws.
 
-    python noisy_orbits.py                  all cells (needs numpy; about 40 minutes on 4 cores)
+    python noisy_orbits.py                  all cells (needs numpy; about an hour on 4 cores)
     python noisy_orbits.py 0.01,100         one cell: noise, orbits
 """
 import os
@@ -10,9 +10,9 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 from multiprocessing import Pool
 import numpy as np
 
-DT, SEEDS, FIRST_SEED = 0.05, 12, 40000
-CENTRES, ANCHORS, TOL, STEPS = 1200, 150, 0.02, 3
-MARGIN, HIDDEN = 10.0, 0.35
+DT, SEEDS, FIRST_SEED = 0.05, 12, 50000
+CENTRES, ANCHORS, TOL, STEPS = 900, 225, 0.02, 3
+MARGIN, HIDDEN = 10.0, 0.40
 LAWS = {  # q, soft, push, power, number of symmetries
     "kepler": ([1, 1, 1], 0.0, [0, 0, 0], 1.5, 4),
     "plummer": ([1, 1, 1], 1.0, [0, 0, 0], 1.5, 3),
@@ -85,6 +85,37 @@ def kernel(a, c, slopes=False):
     return np.stack([k] + along, 1)
 
 
+def joint(a, b):
+    """Prior covariance of (value, gradient) at a with (value, gradient) at b: (na, 4, nb, 4)."""
+    x, e, s, de, ds = a
+    y, f, r, df, dr = b
+    w = (e**2)[:, None] + f**2
+    gap = x[:, None] - y
+    u = (gap**2).sum(2) / w
+    q = np.sqrt(10 * u)
+    size = (2 * e[:, None] * f / w) ** 1.5 * s[:, None] * r * np.exp(-q)
+    k0, k1, k2 = size * (1 + q + q * q / 3), -size * 5 / 3 * (1 + q), size * 25 / 3  # derivatives in u
+    t = 2 * (e**2)[:, None] / w
+    v = 2 - t
+    de, df = np.broadcast_to(de[:, None], gap.shape), np.broadcast_to(df, gap.shape)
+    a1 = ds[:, None] + 1.5 * de * (1 - t)[..., None]
+    b1 = dr - 1.5 * df * (1 - t)[..., None]
+    ua = 2 * gap / w[..., None] - (u * t)[..., None] * de
+    ub = -2 * gap / w[..., None] - (u * v)[..., None] * df
+
+    def outer(p, q, c):
+        return c[..., None, None] * p[..., :, None] * q[..., None, :]
+
+    out = np.empty(w.shape + (4, 4))
+    out[..., 0, 0] = k0
+    out[..., 1:, 0] = k0[..., None] * a1 + k1[..., None] * ua
+    out[..., 0, 1:] = k0[..., None] * b1 + k1[..., None] * ub
+    out[..., 1:, 1:] = (outer(a1, b1, k0) + outer(de, df, 1.5 * t * v * k0) + outer(a1, ub, k1) + outer(ua, b1, k1)
+                        + outer(ua, ub, k2) - (2 * k1 / w)[..., None, None] * np.eye(3)
+                        - outer(gap, df, 2 * v * k1 / w) - outer(de, ub, t * k1) + outer(de, df, u * t * v * k1))
+    return out.transpose(0, 2, 1, 3)
+
+
 def fit(a, y):
     n, samples, _ = y.shape
     cum = np.cumsum(1 / a[1])
@@ -119,9 +150,14 @@ def believe(y):
     bent = (x, 0.7 * size**-0.6, size, -0.6 * slope, slope)
     c, prior, (_, level, noise2, w, h) = fit(bent, y)
     at = (n * ((np.arange(ANCHORS) + 0.5) * (5**0.5 - 1) / 2 % 1)).astype(int)
-    phi = kernel(tuple(v[at] for v in bent), c, True).reshape(4 * ANCHORS, -1)
-    return (x[at], (phi @ w).reshape(ANCHORS, 4, 3), noise2 * phi @ np.linalg.solve(h, phi.T),
-            noise2 / level * phi @ np.linalg.solve(prior, phi.T))
+    near = tuple(v[at] for v in bent)
+    phi = kernel(near, c, True).reshape(4 * ANCHORS, -1)
+    # The centres cannot represent all of the prior at the anchors. What they miss
+    # is unknown, not zero: without it the fit is falsely certain.
+    exact = joint(near, near).reshape(4 * ANCHORS, -1)
+    missed = exact - phi @ np.linalg.solve(prior, phi.T)
+    return (x[at], (phi @ w).reshape(ANCHORS, 4, 3),
+            noise2 * phi @ np.linalg.solve(h, phi.T) + noise2 / level * missed, noise2 / level * exact)
 
 
 def split(e, z):  # generators -> A, and s with violation = s . (F, dF) - A F

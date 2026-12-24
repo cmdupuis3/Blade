@@ -949,43 +949,49 @@ symmetries exactly when `J A x − A F + 2λF = 0` everywhere, which is linear i
 
 Nothing is differentiated. Each coordinate is a straight line plus the double
 time integral of F plus noise, so F, a Gaussian process, is fitted linearly to
-the positions. Then m generators are imposed on F and the force refitted, for
-m = 0 to 5, and the Bayesian evidence picks m. The verdict is "cannot tell" if
-the runner-up is within 10 nats, or if the data alone could have missed a
-violation of 35%.
+the positions. Then m generators are imposed on F at sample points (anchors) and
+the force refitted, for m = 0 to 5, and the Bayesian evidence picks m. The
+verdict is "cannot tell" if the runner-up is within 10 nats, or if the data alone
+could have missed a violation of 40%.
 
-`tools/noisy_orbits.py` repeats it in numpy (on the same data the two agree to
-about 1e-5 in the evidence). Right / wrong / no verdict over 12 seeds, with 100
-positions per orbit and σ in units where the orbit radius is about 1. The seeds
-were not used while the method was developed:
+The fit uses a finite basis, which cannot represent every force the prior allows.
+What it misses must be added back to the uncertainty (`both` in the code).
+Without that the fit is falsely certain, and a true symmetry is rejected by a
+wide margin: Kepler's scaling was missed in 16 of 72 runs. With it, 15 of those
+16 give 4 and one gives no verdict.
+
+`tools/noisy_orbits.py` repeats it in numpy. Right / wrong / no verdict over 12
+seeds, with 100 positions per orbit and σ in units where the orbit radius is
+about 1. The seeds were not used to choose the method or its settings:
 
 | | symmetries | σ 0.003, 50 orbits | σ 0.01, 50 | σ 0.01, 100 | σ 0.01, 200 | σ 0.03, 100 | σ 0.03, 200 |
 |---|---|---|---|---|---|---|---|
-| Kepler | 4 | 9/2/1 | 2/4/6 | 12/0/0 | 10/1/1 | 5/4/3 | 5/5/2 |
-| force 1/r | 4 | 12/0/0 | 10/1/1 | 12/0/0 | 12/0/0 | 5/1/6 | 11/0/1 |
-| Plummer | 3 | 12/0/0 | 1/0/11 | 12/0/0 | 12/0/0 | 0/0/12 | 12/0/0 |
-| flattened | 2 | 11/1/0 | 9/1/2 | 11/1/0 | 12/0/0 | 10/2/0 | 10/1/1 |
-| no symmetry | 0 | 12/0/0 | 8/1/3 | 11/1/0 | 12/0/0 | 7/0/5 | 12/0/0 |
-| all | | 56/3/1 | 30/7/23 | 58/2/0 | 58/1/1 | 27/7/26 | 50/6/4 |
-| local fits, same data | | 0/4/56 | 0/0/60 | 2/7/51 | 39/7/14 | 0/0/60 | 0/2/58 |
+| Kepler | 4 | 11/0/1 | 7/0/5 | 12/0/0 | 12/0/0 | 6/2/4 | 12/0/0 |
+| force 1/r | 4 | 12/0/0 | 12/0/0 | 12/0/0 | 12/0/0 | 9/0/3 | 12/0/0 |
+| Plummer | 3 | 12/0/0 | 1/0/11 | 12/0/0 | 12/0/0 | 1/0/11 | 9/0/3 |
+| flattened | 2 | 12/0/0 | 9/0/3 | 12/0/0 | 12/0/0 | 9/0/3 | 12/0/0 |
+| no symmetry | 0 | 10/1/1 | 7/0/5 | 10/0/2 | 8/2/2 | 9/0/3 | 12/0/0 |
+| all | | 57/1/2 | 36/0/24 | 58/0/2 | 56/2/2 | 34/2/24 | 57/0/3 |
+| local fits, same data | | 1/1/58 | 0/0/60 | 2/9/49 | 37/5/18 | 0/0/60 | 3/5/52 |
 
-The last row is the estimator this example used before: local quadratic fits to
-smoothed accelerations, and an eigenvalue threshold. The scaling exponent now
-reads 1.49 for Kepler (3/2 is exact) and 1.00 for the 1/r force (1 is exact).
+The last row is the first version of this example: local quadratic fits to
+smoothed accelerations, and an eigenvalue threshold. The scaling exponent reads
+1.49 to 1.50 for Kepler (3/2 is exact) and 0.99 to 1.00 for the 1/r force (1 is
+exact).
 
 What it does not do:
 
-- **A verdict can be wrong, and with a wide margin.** Of the 26 wrong verdicts in the
-  table 24 miss a true symmetry and 2 invent one. The worst, Kepler at 200
-  orbits, misses one by 187 nats; the cause is not known.
-- **It needs about 100 orbits at σ = 0.01.** With 25 there is a verdict on 9 of
-  60 runs, and 8 of those are wrong.
-- **The 35% rule is needed.** Where the data cannot contradict a symmetry the
-  evidence prefers it: in development, at σ = 0.03 and 50 orbits, the force with
-  no symmetry was given one on 12 of 12 seeds, by 33 to 106 nats.
+- **A verdict can still be wrong.** Of the 5 in the table, 2 miss a symmetry of
+  Kepler and 3 invent one for the force that has none, by 10 to 20 nats.
+- **An invented symmetry can hold only at the anchors.** The two at 200 orbits
+  disappear with 320 anchors instead of 225. The cost grows as the cube.
+- **It needs about 100 orbits at σ = 0.01.** With 25 there is a verdict on 3 of
+  60 runs, and one of those is wrong.
+- **The 40% rule is needed.** Where the data cannot contradict a symmetry the
+  evidence prefers it: at 25 orbits the force with none is given one on 10 of 12
+  seeds before the rule.
 - **The settings are not derived.** Length scale, tolerance, anchors and both
-  thresholds were chosen on these laws except 1/r. With fewer anchors (the
-  example runs 100, the table 150) a false symmetry passes more often.
+  thresholds were chosen by trial, on these laws except 1/r.
 - **It sees only linear maps of position.** Reflections and hidden symmetries
   such as Laplace–Runge–Lenz are outside it.
 
