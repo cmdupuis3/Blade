@@ -1,0 +1,64 @@
+// TEST: Memfree Captures Under A Name That Stay
+// The neighbours of 565: a captured array that a returned function, a returned
+// alias, a deferred map or a later statement still reads.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+let xs: A = [3.0, 1.0, 2.0]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function half(u: A) -> A = method_for(range<C>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function sum_of(u: A) -> Float64 = {
+    let s = reduce(u, (+))
+    s
+}
+function scale(k: Int64) -> (Float64 -> Float64) = {
+    let w = make(Float64(k))
+    let f = lambda(x: Float64) -> x * w(1)
+    let t = f(1.0)
+    f
+}
+function both(k: Int64) -> (A, Float64) = {
+    let w = make(Float64(k))
+    let f = object_for(lambda(x: Float64) -> x * w(1))
+    let r = f <@> xs |> compute
+    (w, r(0))
+}
+// the function outlives the array's block
+function closed(k: Int64) -> Float64 = {
+    let f = scale(k)
+    let g = make(7.0)
+    f(2.0) + f(1.0) + g(0)
+}
+// a local function hands the array itself back
+function alias(k: Int64) -> Float64 = {
+    let w = make(Float64(k))
+    let h = lambda(z: Float64) -> w
+    let r = h(1.0)
+    let g = make(7.0)
+    sum_of(r) + r(0) + g(0)
+}
+// the captured array is returned
+function tupled(k: Int64) -> Float64 = {
+    let t = both(k)
+    let g = make(7.0)
+    sum_of(t[0]) + t[1] + g(0)
+}
+// the array is read after the object ran
+function later(k: Int64) -> Float64 = {
+    let w = make(Float64(k))
+    let f = object_for(lambda(x: Float64) -> x * w(1))
+    let m = f <@> xs
+    let g = make(7.0)
+    let r = m |> compute
+    sum_of(r) + w(0) + g(0)
+}
+let closed_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> closed(k), (+))
+let alias_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> alias(k), (+))
+let tupled_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> tupled(k), (+))
+let later_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> later(k), (+))
+let total = closed_sum + alias_sum + tupled_sum + later_sum
+// EXPECT: closed_sum = 2740.0
+// EXPECT: alias_sum = 3520.0
+// EXPECT: tupled_sum = 5200.0
+// EXPECT: later_sum = 5980.0
+// EXPECT: total = 17440.0

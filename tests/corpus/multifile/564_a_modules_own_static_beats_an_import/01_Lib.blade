@@ -1,0 +1,6 @@
+// TEST: A static the module declares is the one its name means
+// MODULE: Lib
+module Lib
+let static n: Int64 = 3
+static function f(k: Int64) -> Int64 = k + 1
+function g(k: Int64) -> Int64 = k + 100

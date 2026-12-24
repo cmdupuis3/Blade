@@ -1,0 +1,4 @@
+// TEST: a scalar literal in an arm beside a generic value refuses an array call (G941) (rejects)
+function pick(x: T, k: Int64) = if k > 0 then x else 0.5
+let r = pick([1.0, 2.0], 0)
+// ERROR: BL3001

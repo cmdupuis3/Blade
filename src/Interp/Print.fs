@@ -372,11 +372,12 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
             // keep)` -- prints its present cells' KEYS too (it printed the
             // positions in both lanes).
             | None, ArrayElem at, (VCompound _ | VSparse _) when mentionsKeys 8 at.ElemType ->
-                let mapFlat (st: Store) =
+                let rec mapFlat (st: Store) =
                     match st, keysOf at.ElemType with
                     | SInt a, Some keys -> SInt (a |> Array.map (fun p -> if p >= 0L && p < int64 keys.Length then keys[int p] else p))
                     | SInt32 a, Some keys -> SInt (a |> Array.map (fun p -> if p >= 0 && p < keys.Length then keys[p] else int64 p))
                     | SObj a, _ -> SObj (a |> Array.map (mapValue (fuel - 1) at.ElemType))
+                    | SNested rows, _ -> SNested (rows |> Array.map mapFlat)
                     | _ -> st
                 (match v with
                  | VCompound cv -> VCompound { cv with Data = mapFlat cv.Data }
@@ -442,20 +443,6 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
     // ArrayElem arms produce (byte-for-byte), routing to the ArrayOps emitters
     // for the dense cases and mirroring CodeGen's no-stdout / unsupported arms.
     // Print owns this dispatch; ArrayOps owns the traversal + line formatting.
-    // A FULL compound read bound to a dense trailing-row type is a raw T* view
-    // in C++ -- CodeGen does not auto-print it (comment only). Partial reads
-    // materialize real dense arrays and print normally.
-    let isCompoundRowSubview (b: IRBinding) : bool =
-        match b.Value with
-        | IRIndex (a, (IRTuple coords) :: _, _) ->
-            (match Blade.IR.typeOf a with
-             | ArrayElem at when Blade.CodeGen.isCompoundArrayType at || Blade.CodeGen.isSparseArrayType at ->
-                 let k = at.IndexTypes |> List.tryFind (fun ix -> ix.IxKind = IxKCompound || ix.IxKind = IxKSparse)
-                         |> Option.map _.Rank |> Option.defaultValue coords.Length
-                 (match Blade.IR.classifyCompoundIndexTuple k coords with
-                  | Blade.IR.CompoundFull -> true | Blade.IR.CompoundPartial _ -> false)
-             | _ -> false)
-        | _ -> false
 
     let printArrayBinding (b: IRBinding) (arrType: IRArrayType) : unit =
         // One cell of a tuple or struct array, spelled like its literal
@@ -478,8 +465,6 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
             | None -> ()
         elif Blade.CodeGen.isSparseArrayType arrType then
             ()   // CodeGen emits a diagnostic C++ comment only -> zero stdout.
-        elif isCompoundRowSubview b then
-            ()   // raw trailing-row T* view: not auto-printed.
         else
         // Ragged-family classification (mirrors genPrintStatements): the
         // three stdout-producing shapes defer (M2.7); a bare ragged sub-view

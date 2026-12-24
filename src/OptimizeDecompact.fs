@@ -176,7 +176,7 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
                     let axis = { oix with Kind = SDimension }
                     let param name : IRParam =
                         let id = builder.FreshId ()
-                        { Name = $"{name}_{id}"; VarId = id; Index = 0; Type = coordinateType axis }
+                        { Name = $"{name}_{id}"; VarId = id; Index = 0; Type = coordinateType axis; Stated = [] }
                     let ip, jp = param "__dcf_i", param "__dcf_j"
                     let iv, jv = IRVar (ip.VarId, ip.Type), IRVar (jp.VarId, jp.Type)
                     let poolCapture: CaptureInfo = { Id = sid; Name = sName; Type = sty; IsMutable = sMut }
@@ -189,7 +189,7 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
                     let cell = { cell with Name = $"__decompact_cell_{cell.Id}"; SourceName = anonymousCallableName (Some h.Subject) "lambda" }
                     let pa, pb = builder.FreshId (), builder.FreshId ()
                     let addParms : IRParam list =
-                        [ { Name = "__dcf_a"; Type = scalar64; Index = 0; VarId = pa }; { Name = "__dcf_b"; Type = scalar64; Index = 1; VarId = pb } ]
+                        [ { Name = "__dcf_a"; Type = scalar64; Index = 0; VarId = pa; Stated = [] }; { Name = "__dcf_b"; Type = scalar64; Index = 1; VarId = pb; Stated = [] } ]
                     let add =
                         { mkLambdaCallable builder addParms (IRBinOp (IRElementwise, IRAdd, IRVar (pa, scalar64), IRVar (pb, scalar64), SrcLoc.Nowhere)) scalar64 [] false [] [] false false 256 false
                             with SourceName = anonymousCallableName (Some h.Subject) "(+)" }
@@ -355,7 +355,7 @@ let decompactRowFoldModule (builder: IRBuilder) (programFuncs: IRCallable list) 
                         let axis = { oix with Kind = SDimension }
                         let param name : IRParam =
                             let id = builder.FreshId ()
-                            { Name = $"{name}_{id}"; VarId = id; Index = 0; Type = coordinateType axis }
+                            { Name = $"{name}_{id}"; VarId = id; Index = 0; Type = coordinateType axis; Stated = [] }
                         let ip, jp = param "__dcf_i", param "__dcf_j"
                         let iv, jv = IRVar (ip.VarId, ip.Type), IRVar (jp.VarId, jp.Type)
                         let poolCapture: CaptureInfo = { Id = sid; Name = sName; Type = sty; IsMutable = sMut }

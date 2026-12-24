@@ -414,8 +414,8 @@ let test_probe_in_let_value = {
 /// old shape of this test — it asserted the walker's output to be identical
 /// to no-walker-at-all.)
 let private crossProcCallee : IRCallable =
-    let arrP : IRParam = { Name = "arr"; Type = intTy; Index = 0; VarId = 77 }
-    let xP   : IRParam = { Name = "x";   Type = intTy; Index = 1; VarId = 78 }
+    let arrP : IRParam = { Name = "arr"; Type = intTy; Index = 0; VarId = 77; Stated = [] }
+    let xP   : IRParam = { Name = "x";   Type = intTy; Index = 1; VarId = 78; Stated = [] }
     let fBody =
         IRBinOp (IRElementwise, IRAdd,
             IRContains (IRVar (77, intTy), IRVar (78, intTy)),

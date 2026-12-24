@@ -1,0 +1,89 @@
+// TEST: Memfree Captures Under A Name Are Freed
+// Gap G705: an array a kernel captures, where the kernel runs through the name of a
+// loop object, of a composition, or of a local function that returns an array, and
+// where the function returns a tuple or a struct of numbers.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+let xs: A = [3.0, 1.0, 2.0]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function half(u: A) -> A = method_for(range<C>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function sum_of(u: A) -> Float64 = {
+    let s = reduce(u, (+))
+    s
+}
+struct Pt { x: Float64, y: Float64 }
+function pair(k: Int64) -> (Float64, Float64) = {
+    let w = make(Float64(k))
+    let h = lambda(c: Float64) -> w(1) * c
+    (h(2.0), 1.0)
+}
+function point(k: Int64) -> Pt = {
+    let w = make(Float64(k))
+    let f = object_for(lambda(x: Float64) -> x * w(1))
+    let r = f <@> xs |> compute
+    Pt { x = sum_of(r), y = w(2) }
+}
+function literal(k: Int64) -> A = {
+    let w = make(Float64(k))
+    let h = lambda(c: Float64) -> w(1) * c
+    [h(2.0), 1.0, h(3.0)]
+}
+function either(k: Int64) -> (Float64, Float64) = {
+    let w = make(Float64(k))
+    let r = w(1)
+    if k > 1 then (sum_of(w), r) else (w(0), 2.0)
+}
+// one object applied twice
+function object(k: Int64) -> Float64 = {
+    let w = make(Float64(k))
+    let f = object_for(lambda(x: Float64) -> x * w(1))
+    let r = f <@> xs |> compute
+    let q = f <@> r |> compute
+    sum_of(q)
+}
+// two objects in a named composition
+function chain(k: Int64) -> Float64 = {
+    let w = make(Float64(k))
+    let o1 = object_for(lambda(x: Float64) -> x * w(1))
+    let o2 = object_for(lambda(x: Float64) -> x + w(2))
+    let p = o1 >>@ o2
+    let r = p <@> xs |> compute
+    sum_of(r)
+}
+// a composition of functions
+function stage(k: Int64) -> Float64 = {
+    let w = make(Float64(k))
+    let f = lambda(x: Float64) -> x * w(1)
+    let g = lambda(x: Float64) -> x + 1.0
+    let both = f >> g
+    let r = both <$> xs |> compute
+    sum_of(r)
+}
+// a local function that returns a map
+function local(k: Int64) -> Float64 = {
+    let w = make(Float64(k))
+    function h(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> w(i) * c |> compute
+    let r = h(2.0)
+    sum_of(r) + reduce(h(3.0), (+))
+}
+// a tuple, a struct, a literal and an `if` of tuples
+function returned(k: Int64) -> Float64 = {
+    let p = pair(k)
+    let q = point(k)
+    let r = literal(k)
+    let s = either(k)
+    p[0] + p[1] + q.x + q.y + sum_of(r) + s[0] + s[1]
+}
+let object_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> object(k), (+))
+let chain_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> chain(k), (+))
+let stage_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> stage(k), (+))
+let local_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> local(k), (+))
+let returned_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> returned(k), (+))
+let total = object_sum + chain_sum + stage_sum + local_sum + returned_sum
+// EXPECT: object_sum = 132840.0
+// EXPECT: chain_sum = 7500.0
+// EXPECT: stage_sum = 5040.0
+// EXPECT: local_sum = 12300.0
+// EXPECT: returned_sum = 14873.0
+// EXPECT: total = 172553.0

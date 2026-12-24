@@ -348,9 +348,10 @@ and inferDecompact ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) array
                     // one of those would be a lie on a plain axis (the IR
                     // validator enforces the kind/Tag agreement, and
                     // orbitLevelsOf would keep answering with the level list).
+                    // Its name is the base axis's.
                     let denseAxis () =
                         { Id = env.Shared.Builder.FreshId(); Rank = 1; Extent = baseExtent
-                          Symmetry = SymNone; Tag = None; IxKind = IxKPlain
+                          Symmetry = SymNone; Tag = orbitBaseTag ix; IxKind = IxKPlain
                           Kind = SDimension; Dependencies = [] }
                     let newIndexTypes = List.init axes (fun _ -> denseAxis ())
                     let resultType = mkArrayArrow newIndexTypes arrTy.ElemType None

@@ -570,7 +570,8 @@ let private shouldDeferBindingIn (inner: Set<IRId>) (env: Env) (ty: IRType) (val
             | _ -> isDeferredOperand env e
         resultIsArray || leafIsDeferred body
     | IRSequence elems -> resultIsArray || (elems |> List.exists (isDeferredOperand env))
-    | IRTuple elems -> elems |> List.forall (isDeferredOperand env)
+    | IRTuple elems ->
+        elems |> List.forall (Blade.IRLift.isDeferredTupleMember (fun id -> isDeferredOperand env (IRVar (id, IRTUnit))))
     | IRTupleProj ((IRVar _ as parent), _, _) -> isDeferredOperand env parent
     | IRVar _ -> isDeferredOperand env value
     | _ -> false
@@ -917,14 +918,11 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
             | VDeferred _ -> true
             | VTuple vs -> vs.Length > 0 && vs |> Array.forall isDeferredValue
             | _ -> false
-        let isDeferredMember (e: IRExpr) =
-            match e with
-            | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ -> true
-            | IRVar (id, _) ->
-                (match envTryFind env id with
-                 | Some cell -> isDeferredValue cell.V
-                 | None -> false)
-            | _ -> false
+        let isDeferredMember =
+            Blade.IRLift.isDeferredTupleMember (fun id ->
+                match envTryFind env id with
+                | Some cell -> isDeferredValue cell.V
+                | None -> false)
         if exprs |> List.forall isDeferredMember then
             VTuple (exprs |> List.map (evalExpr st env) |> Array.ofList)
         else
@@ -1271,15 +1269,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     //      backend needed). Elements evaluate left-to-right, then pack/nest. A
     //      ROW that is a deferred map (`[e, a]`) is forced (forceLiteralMember).
     | IRArrayLit (elements, arrType) ->
-        // A stored row's cells are COPIED, as the generated code copies them: a
-        // later write to the literal never reaches the row it was built from.
-        let elemVals =
-            elements |> List.map (fun e ->
-                match e, forceLiteralMember st env (evalExpr st env e) with
-                | IRArrayLit _, v -> v
-                | _, VArray row -> VArray (copyBladeArray row)
-                | _, v -> v)
-        VArray (ArrayOps.arrayLitFromValues arrType elemVals)
+        evalArrayLitNamed st env "an array literal" elements arrType
 
     // ---- M2 virtual-array sources (range / reverse / blocked): no standalone
     //      store -- consumed only as nest inputs (ArraySource.SVirtual). The
@@ -1434,7 +1424,8 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         let stride = trailing |> List.fold (fun n ix -> n * Option.get (Blade.IRPrint.tryEvalIntIR ix.Extent)) 1L
         let pool = ArrayOps.allocDense at.ElemType [] [|card * stride|]
         VSparse { ElemType = at.ElemType; IndexTypes = at.IndexTypes; LeadRank = plan.Levels.Length
-                  Keys = keys; RankOf = rankOf; Cardinality = card; TrailingStride = stride; Data = pool.Data }
+                  Keys = keys; RankOf = rankOf; Cardinality = card; TrailingStride = stride
+                  Data = ArrayOps.tabulatedStore at.IndexTypes stride pool.Data }
     | IRUninit (ArrayElem at) ->
         let extents =
             at.IndexTypes
@@ -1467,6 +1458,49 @@ and private forceTupleMember (st: InterpState) (v: Value) : Value =
     | VTuple vs when vs |> Array.exists (fun x -> x.IsVDeferred || x.IsVTuple) ->
         VTuple (vs |> Array.map (forceTupleMember st))
     | v -> v
+
+/// An array literal's value. `owner` is the name its messages give it: the
+/// binding's, where one is known, as genArrayLiteral's sourceName is.
+///
+/// A COMPUTED row (not a nested bracket) must have the lengths the literal's type
+/// declares: the value-space twin of genArrayLiteral's guard on each copied axis
+/// (BL8006, with the same words). Nested brackets are checked statically. Rows are
+/// compared after all of them are evaluated, as the generated code copies them.
+and internal evalArrayLitNamed (st: InterpState) (env: Env) (owner: string) (elements: IRExpr list) (arrType: IRArrayType) : Value =
+    // Declared lengths, one per rank component; None = not a literal, not guarded
+    // (nor is a ragged or dependent literal: its rows have lengths of their own).
+    let declared =
+        if Blade.CodeGen.isRaggedArrayType arrType || Blade.CodeGen.isDepIdxArrayType arrType then []
+        else
+            arrType.IndexTypes |> List.collect (fun ix ->
+                List.replicate (max 1 ix.Rank) (match ix.Extent with IRLit (IRLitInt n) -> Some n | _ -> None))
+    let rows = ResizeArray<int list * int64[]>()
+    // WALKER: evaluator -- walks only IRArrayLit nesting (codegen walkLeaves twin); default = "a cell or a computed row", safe because evalExpr evaluates it and a row's lengths are compared below
+    let rec literal (path: int list) (elements: IRExpr list) (arrType: IRArrayType) : Value =
+        if not (Blade.StackGuard.sufficient ()) then raise (InterpPanic ("BL8017", Blade.StackGuard.programOverflowMessage, None, 0))
+        elements
+        |> List.mapi (fun i e ->
+            match e with
+            | IRArrayLit (cells, t) -> literal (path @ [ i ]) cells t
+            | _ ->
+                match forceLiteralMember st env (evalExpr st env e) with
+                // A stored row's cells are COPIED, as the generated code copies them: a
+                // later write to the literal never reaches the row it was built from.
+                | VArray row ->
+                    rows.Add (path @ [ i ], row.Extents)
+                    VArray (copyBladeArray row)
+                | v -> v)
+        |> ArrayOps.arrayLitFromValues arrType
+        |> VArray
+    let value = literal [] elements arrType
+    for (path, extents) in rows do
+        declared |> List.skip (min path.Length declared.Length) |> List.iteri (fun j d ->
+            match d with
+            | Some n when j < extents.Length && extents[j] <> n ->
+                let at = path |> List.map (sprintf "[%d]") |> String.concat ""
+                raise (InterpPanic ("BL8006", $"array literal row {at} of '{owner}' has extent {extents[j]} in dim {j}, but the declared type expects {n}", None, 0))
+            | _ -> ())
+    value
 
 /// One member of an array or struct LITERAL. A literal is an eager array
 /// operation, so a whole deferred map in it (`[e, a]`, `P { v = e }`) is forced
@@ -1879,17 +1913,11 @@ and evalAssign (st: InterpState) (env: Env) (target: IRExpr) (v: Value) : unit =
          | VCompound cv ->
              let key, offset = evalTabulatedStoreKey st env cv.LeadRank (cv.IndexTypes.Length - 1) cv.TrailingStride indices
              let r = ArrayOps.compoundLinearize cv key
-             let compact =
-                 { ElemType = cv.ElemType; IndexTypes = []
-                   Extents = [| cv.Cardinality * cv.TrailingStride |]; Data = cv.Data }
-             ArrayOps.writeCell compact [int64 r * cv.TrailingStride + offset] v
+             ArrayOps.writeTabulated cv.ElemType cv.Data cv.TrailingStride r offset v
          | VSparse sv ->
              let key, offset = evalTabulatedStoreKey st env sv.LeadRank (sv.IndexTypes.Length - 1) sv.TrailingStride indices
              let r = ArrayOps.sparseLinearize sv key
-             let compact =
-                 { ElemType = sv.ElemType; IndexTypes = []
-                   Extents = [| sv.Cardinality * sv.TrailingStride |]; Data = sv.Data }
-             ArrayOps.writeCell compact [int64 r * sv.TrailingStride + offset] v
+             ArrayOps.writeTabulated sv.ElemType sv.Data sv.TrailingStride r offset v
          | _ -> raise (InterpUnsupported "IRAssign to non-array index target"))
     | LVOther _ -> raise (InterpUnsupported "IRAssign to non-lvalue target")
 
@@ -1953,7 +1981,7 @@ and private buildGroupKeysValue (st: InterpState) (env: Env) (keys: IRExpr list)
             match ty with
             | IRTGroupKeys (outerIdx, _, enumValuesOpt) ->
                 let ngroupsOpt =
-                    match outerIdx.Extent with IRLit (IRLitInt n) -> Some (int n) | _ -> None
+                    match outerIdx.Extent with IRLit (IRLitInt n) -> Some (ArrayOps.cellCount n) | _ -> None
                 match ngroupsOpt, enumValuesOpt with
                 | None, _ -> ArrayOps.GKDynamic
                 | Some ng, None -> ArrayOps.GKPositional ng
@@ -1962,56 +1990,6 @@ and private buildGroupKeysValue (st: InterpState) (env: Env) (keys: IRExpr list)
     VGroupKeys (ArrayOps.buildGroupKeys keyArrs gkCase)
 
 // Defer-aware top-level binding driver (formalism 4).
-
-/// Runtime guard for COMPUTED rows in an array-literal binding -- the value-space
-/// twin of genArrayLiteral's per-copied-dim extent guard (CodeGen.fs:4383-4386):
-///
-///   if (src.extents[j] != n) { cerr << "Blade runtime: array literal row
-///   [path] of 'name' has extent E in dim j, but the declared type expects n";
-///   blade_rt::panic("BL8006", "array literal extent mismatch", nullptr, 0); }
-///
-/// Walks the literal EXPRESSION structure exactly as codegen's walkLeaves does
-/// (row-major; recursing only through nested IRArrayLit children): a leaf at
-/// a path SHORTER than the declared rank is a computed row whose remaining
-/// dims must equal the DECLARED extents; the first mismatch panics BL8006.
-/// Nested-literal rows are shape-checked statically and NOT guarded here. The
-/// InterpPanic message carries the cerr line's content so the abort gate's
-/// `// ABORT:` substring pins match.
-let private checkArrayLitRowExtents (varName: string) (elements: IRExpr list) (arrType: IRArrayType) (arr: BladeArray) : unit =
-    // Declared per-dim extents (multi-rank index types expand one entry per
-    // rank component); None = non-literal extent, not guarded (codegen renders
-    // the guard bound with %d from computeArrayDims' literal ints only).
-    let declaredDims =
-        arrType.IndexTypes
-        |> List.collect (fun ix ->
-            List.replicate (max 1 ix.Rank)
-                (match ix.Extent with IRLit (IRLitInt n) -> Some n | _ -> None))
-    let rank = declaredDims.Length
-    let formatPath (path: int list) = path |> List.map (sprintf "[%d]") |> String.concat ""
-    // WALKER: evaluator -- walks only IRArrayLit nesting (codegen walkLeaves twin); default () = "full-rank scalar leaf, no row to guard", safe because checkArrayLitRowExtents guards every shorter-path computed row above
-    let rec walk (path: int list) (e: IRExpr) : unit =
-        match e with
-        | IRArrayLit (children, _) ->
-            children |> List.iteri (fun i c -> walk (path @ [ i ]) c)
-        | _ when path.Length < rank ->
-            // Computed (array-valued) leaf: check its ACTUAL extents (read from
-            // the materialized value at `path`) against the declared remainder.
-            let subDims = declaredDims |> List.skip path.Length
-            let mutable cur : Value = VArray arr
-            for i in path do
-                cur <- (match cur with VArray a -> ArrayOps.peelDim a (int64 i) | v -> v)
-            (match cur with
-             | VArray row ->
-                 subDims |> List.iteri (fun j dOpt ->
-                     match dOpt with
-                     | Some n when j < row.Extents.Length && row.Extents[j] <> n ->
-                         raise (InterpPanic ("BL8006",
-                                 $"array literal row {(formatPath path)} of '{varName}' has extent {row.Extents[j]} in dim {j}, but the declared type expects {n}",
-                                 None, 0))
-                     | _ -> ())
-             | _ -> ())
-        | _ -> ()   // full-rank scalar leaf: no row to guard
-    walk [] (IRArrayLit (elements, arrType))
 
 /// Evaluate one top-level binding into a runtime value, reproducing
 /// CodeGen.genBinding's defer-vs-materialize-vs-loop-object decision so the
@@ -2055,21 +2033,11 @@ let rec evalBinding (st: InterpState) (env: Env) (b: IRBinding) : Value =
         // BINDING is classified eager -- the compiled binary materializes such a
         // binding inline, so the interpreter must too, or a scalar cell ends up
         // holding a suspension that Print (which never forces) chokes on.
-        let value = forceValue st env (evalExpr st env b.Value)
-        // Computed-row extent guard (genArrayLiteral, CodeGen.fs:4383-4386):
-        // an array-literal binding whose row is a COMPUTED array (not a nested
-        // literal) is copied against the DECLARED extents in C++, guarded per
-        // dim at runtime -- annotation-vs-actual mismatches are not (yet)
-        // rejected by unify, so the mismatch must be a loud BL8006 panic here
-        // too, not a silently mis-shaped array (func-arrays T12 abort probe).
-        (match b.Value, value with
-         | IRArrayLit (elements, arrType), VArray arr ->
-             // The BLADE name, as the C++ lane's guard spells it too
-             // (genArrayLiteral's sourceName). It used to go through
-             // sanitizeCppName, which reads whatever rename table this flow
-             // last installed -- a long REPL session could show `a_extents_`.
-             checkArrayLitRowExtents b.Name elements arrType arr
-         | _ -> ())
+        // (a literal's row messages give the BLADE name, as the C++ lane's do)
+        let value =
+            forceValue st env (match b.Value with
+                               | IRArrayLit (elements, arrType) -> evalArrayLitNamed st env b.Name elements arrType
+                               | v -> evalExpr st env v)
         // Copy semantics for assignable top-level array bindings whose
         // initializer references an existing array (`let U = Z`) -- the
         // differential twin of genVarAliasBinding's mut-copy path (every

@@ -289,7 +289,7 @@ and inferArithJudged (ie: InferEntries) (env: TypeEnv) (op: BinOp) (mode: BinOpM
         // `T<u>^0` lowers to a unit-annotated VAR but the caret already
         // said rank 0, so it pins just as a scalar does. A BARE var
         // pins nothing.
-        | IRTInfer _ -> (match t with IRTUnitAnnotated (IRTInfer _, _) -> true | _ -> false)
+        | IRTInfer _ -> (IR.getUnits t).IsSome
         | _ -> false
     match op with
     | (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret
@@ -428,6 +428,11 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
     // element type is stamped over the inferred pipeline type.
     let elemUnits t =
         match t with ArrayElem at -> IR.getUnits at.ElemType | _ -> None
+    // (an operand whose unit is still open decides nothing here: opUnitsAt)
+    let arrayOpUnits context lu ru =
+        match opUnitsAt env op tL tR with
+        | Some u -> Ok (Some u)
+        | None -> unitRulesForArrayOp context op lu ru (Some tR)
     // OUTER op on two arrays of which at least one is multi-axis:
     // `A [+] B` is `method_for(A, B) <@> lambda(a, b) -> a + b` --
     // the all-pairs product of the operands' CELLS (formalism 7.2:
@@ -443,7 +448,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
         | ArrayElem aL, ArrayElem aR -> aL.IndexTypes.Length > 1 || aR.IndexTypes.Length > 1
         | _ -> false
     if mode = Outer && bothArrays && isZipOp && multiAxis then
-        match unitRulesForArrayOp "an outer-product array operator" op (elemUnits lRes) (elemUnits rRes) (Some tR) with
+        match arrayOpUnits "an outer-product array operator" (elemUnits lRes) (elemUnits rRes) with
         | Error e -> Error e
         | Ok resUnits ->
             let sp = mergeSpan left.Span right.Span
@@ -528,7 +533,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
             | _ -> None
         match signRule, signBase with
         | Some (ixL, _, result), Some (baseExpr, baseIdxTy) ->
-            unitRulesForArrayOp "an elementwise array operator" op (elemUnits lRes) (elemUnits rRes) (Some tR)
+            arrayOpUnits "an elementwise array operator" (elemUnits lRes) (elemUnits rRes)
             |> Result.bind (fun resUnits ->
                 let sp = mergeSpan left.Span right.Span
                 let synAt k = mkExpr sp k
@@ -566,7 +571,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
                 inferExpr env synth |> Result.map (stampElemUnits env resUnits))
         | _ ->
         if zipable then
-            match unitRulesForArrayOp "an elementwise array operator" op (elemUnits lRes) (elemUnits rRes) (Some tR) with
+            match arrayOpUnits "an elementwise array operator" (elemUnits lRes) (elemUnits rRes) with
             | Error e -> Error e
             | Ok resUnits ->
                 let sp = mergeSpan left.Span right.Span
@@ -619,7 +624,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
     // resolve to an array, which is a zip, not a broadcast.
     let rankZeroQuantity t =
         match t with
-        | IRTUnitAnnotated (IRTInfer _, _) -> true
+        | IRTUnitAnnotated (IRTInfer _, u) -> not u.Open
         | _ -> false
     let arrayScalar =
         match lRes, rRes with
@@ -636,7 +641,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
         let arrU = elemUnits (if arrayOnLeft then lRes else rRes)
         let scalU = IR.getUnits (if arrayOnLeft then rRes else lRes)
         let luB, ruB = if arrayOnLeft then (arrU, scalU) else (scalU, arrU)
-        match unitRulesForArrayOp "an elementwise array/scalar operator" op luB ruB (Some tR) with
+        match arrayOpUnits "an elementwise array/scalar operator" luB ruB with
         | Error e -> Error e
         | Ok resUnits ->
         let sp = mergeSpan left.Span right.Span

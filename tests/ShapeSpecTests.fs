@@ -138,6 +138,15 @@ let private emissionCases : (string * (string * string) list * string list * str
           + "let r = outer(A)\n") ],
        [ "rowsums_HM_"; "_shape_" ],
        [ "_double(Array<double, 2> x)" ])
+      // G809: the rows a map hands its lambda have the length of the array's
+      // last axis, so the generic the lambda calls is specialized at it.
+      ("generic_called_from_a_row_lambda_specializes",
+       [ ("Main",
+          "function tot(row: T^1) -> T^0 = reduce(row, (+))\n"
+          + "let m: Array<Float64 like Idx<3>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]\n"
+          + "let r = method_for(m) <@> lambda(a) -> tot(a) + 1.0 |> compute\n") ],
+       [ "tot_HM_"; "_shape___reduce_inferred_n" ],
+       [ "row.extents[0]" ])
 
       // ---- Recursion ----
       // Self-recursive and SHAPE-PRESERVING: `a` is forwarded to the recursive

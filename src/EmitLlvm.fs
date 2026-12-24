@@ -5146,7 +5146,7 @@ and private tupleKeySubstituted (c: Ctx) (callable: IRCallable) (args: IRExpr li
                     List.zip ts es |> List.mapi (fun k (t, e) ->
                         c.Out.Counter <- c.Out.Counter + 1
                         let vid = -(1000000 + c.Out.Counter)
-                        { Name = $"__tk{p.Index}_{k}_{-vid}"; Type = t; Index = 0; VarId = vid }, e)
+                        { Name = $"__tk{p.Index}_{k}_{-vid}"; Type = t; Index = 0; VarId = vid; Stated = [] }, e)
                 p, Some comps
             | _ -> p, None)
     let tupleOf (comps: (IRParam * IRExpr) list) = IRTuple (comps |> List.map (fun (q, _) -> IRVar (q.VarId, q.Type)))
@@ -5520,6 +5520,10 @@ and private emitGroupKeysBinding (c: Ctx) (id: IRId) (keys: IRExpr list) (gkTy: 
         match keyArr.Groups with
         | [ GDense n ] -> n
         | _ -> refuse "group_keys over a key array that is not a dense rank-1 axis"
+    // (one table entry per group: the C++ lane refuses the same count, G736)
+    (match ngroupsOpt with
+     | Some n when n > int64 System.Int32.MaxValue -> refuse $"group_keys over an index type of {n} positions"
+     | _ -> ())
     let enumInts =
         enumValues
         |> Option.map (List.map (function
@@ -6183,6 +6187,18 @@ and private bindLetInValue (c: Ctx) (id: IRId) (value: IRExpr) (scope: IRExpr) :
     | IRRange ([ ix ], offset) when isRunTimeRange ix && c.Mod.Facts.ReadOnce.Contains id
                                     && scope |> existsIRExpr (function IRReduce (IRVar (r, _), _, _) -> r = id | _ -> false) ->
         c.Fn.ArrSlots[id] <- runTimeRangeArr c ix offset
+    // A SECOND NAME OF AN ARRAY, NOT A COPY: a let that is not assignable and is
+    // stored through all the same is the compiler's own, the array a compound
+    // assignment's target names (`a(i()) += v`, TypeCheckInfer.inferAssignOnce).
+    // bindNamed copies every rename, and the store then went to the copy (gap G922).
+    | IRVar (src, _) when not (Set.contains id (Blade.CodeGenExprSupport.programMutableArrayLetsCell ()).Value)
+                          && scope |> existsIRExpr (function IRAssign (IRIndex (IRVar (t, _), _, _), _) -> t = id | _ -> false) ->
+        // an owned slot frees the old pool when the name is assigned anew, while
+        // this name still holds it
+        (match c.Fn.ArrSlots.TryGetValue src with
+         | true, { Src = ASlot _ } -> refuse "a store through a second name of an array whose storage slot may be reassigned"
+         | _ -> ())
+        bindArray c id "" (materializeExpr c value)
     | _ -> bindLet c id value
 
 /// Bind a NAME to a value: the one entry point for both `IRLet` and a
@@ -12530,21 +12546,18 @@ and private emitTupleParts (c: Ctx) (e: IRExpr) : ValKind list =
     // C++ lane and the interpreter. The pack used to keep the producer and run
     // it only where the tuple was printed or projected.
     | IRTuple elems ->
-        let isDeferredElem (x: IRExpr) =
-            match x with
-            | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ -> true
-            | IRVar (id, _) ->
-                (match c.Fn.ArrSlots.TryGetValue id with
-                 | true, { Src = (AVirt _ | AVirtFlat _) } -> true
-                 | _ ->
-                     match c.Fn.TupleSlots.TryGetValue id with
-                     | true, parts ->
-                         not parts.IsEmpty
-                         && parts |> List.forall (function
-                             | VArray { Src = (AVirt _ | AVirtFlat _) } -> true
-                             | _ -> false)
-                     | _ -> false)
-            | _ -> false
+        let isDeferredElem =
+            Blade.IRLift.isDeferredTupleMember (fun id ->
+                match c.Fn.ArrSlots.TryGetValue id with
+                | true, { Src = (AVirt _ | AVirtFlat _) } -> true
+                | _ ->
+                    match c.Fn.TupleSlots.TryGetValue id with
+                    | true, parts ->
+                        not parts.IsEmpty
+                        && parts |> List.forall (function
+                            | VArray { Src = (AVirt _ | AVirtFlat _) } -> true
+                            | _ -> false)
+                    | _ -> false)
         if elems |> List.forall isDeferredElem then elems |> List.collect (emitTupleParts c)
         else
             let rec forcePart (p: ValKind) =
@@ -13480,42 +13493,7 @@ let private emitTuplePrint (c: Ctx) (label: string) (ap: Blade.CodeGen.Aggregate
 /// consumer LATER forced is a real array by program end and prints like any
 /// eager one -- that is what `Ctx.Forced` records.
 let private deferredBindingIds (bindings: IRBinding list) : HashSet<IRId> =
-    let ids = HashSet<IRId>()
-    let rec deferredValue (inner: Set<IRId>) (ty: IRType) (value: IRExpr) : bool =
-        let isDeferredExpr (e: IRExpr) =
-            match e with
-            | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _
-            | IRChoice _ | IRFallback _ | IRComposeObj _ | IRComposeMeth _ | IRBind _ | IRZip _
-            | IRSequence _ -> true
-            | IRVar (id, _) -> ids.Contains id || Set.contains id inner
-            | _ -> false
-        let resultIsArray = match Blade.IR.stripUnits ty with ArrayElem _ -> true | _ -> false
-        match value with
-        // A let chain defers when its final value does (computeDeferredIds'
-        // IRLet arm): IRLift hoists an inline operand of a deferred binding.
-        | IRLet _ ->
-            let (lets, finalExpr) = Blade.IRLift.peelLetChain value
-            let inner' =
-                lets |> List.fold (fun acc (id, lty, v) ->
-                    if deferredValue acc lty v then Set.add id acc else acc) inner
-            deferredValue inner' ty finalExpr
-        | _ ->
-            match value with
-            | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ -> true
-            | IRZip _ | IRComposeObj _ | IRFallback _ -> true
-            | IRBind (comp, _) -> resultIsArray || isDeferredExpr comp
-            | IRComposeMeth (l, r) -> resultIsArray || isDeferredExpr l || isDeferredExpr r
-            | IRFunctorMap (_, inner) -> resultIsArray || isDeferredExpr inner
-            | IRChoice (l, r) -> resultIsArray || isDeferredExpr l || isDeferredExpr r
-            | IRGuard (_, body) -> resultIsArray || isDeferredExpr body
-            | IRSequence elems -> resultIsArray || (elems |> List.exists isDeferredExpr)
-            | IRTuple elems -> elems |> List.forall isDeferredExpr
-            | ProjOfNamed (pid, _, _, _) -> ids.Contains pid || Set.contains pid inner
-            | IRVar (srcId, _) -> ids.Contains srcId || Set.contains srcId inner
-            | _ -> false
-    for b in bindings do
-        if deferredValue Set.empty b.Type b.Value then ids.Add b.Id |> ignore
-    ids
+    HashSet<IRId>(Blade.IRLift.computeDeferredIds bindings)
 
 /// `|> compute` of a deferred combinator is a forced materialization and
 /// always prints; `|> compute` of anything else prints exactly when the
@@ -14354,6 +14332,7 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
             // G92 reads these same per-emission facts in the C++ lane. beginEmission
             // above made fresh cells; neither map is inherited from an earlier run.
             (Blade.CodeGenExprSupport.reboundVarIdsCell ()).Value <- Blade.CodeGenExprSupport.computeReboundVarIds m
+            (Blade.CodeGenState.emission ()).Facts.LentParamIds.Value <- Blade.Lowering.lentParamIds m
             (Blade.CodeGenExprSupport.freshReturnFactsCell ()).Value <- Blade.CodeGenLoopNest.computeFreshReturnFacts m
             // A target a kernel captures is admitted too (G508's certificate: a serial scalar kernel folded on the spot):
             // this lane emits such a kernel in its reader's own frame, where the target's slot is the one slot there is;

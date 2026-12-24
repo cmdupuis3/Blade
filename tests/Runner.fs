@@ -1310,6 +1310,9 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
                 match Blade.Parser.parseMultiSource sources with
                 | Error e -> Some ([], e.Message)
                 | Ok program ->
+                    match Blade.ModuleResolve.unansweredImports program with
+                    | _ :: _ as ds -> Some (ds |> List.map (_.Code), ds |> List.map (_.Message) |> String.concat "\n")
+                    | [] ->
                     match Blade.TypeCheck.typeCheck program with
                     | Error errors ->
                         let ds = errors |> List.map Blade.TypeEnv.diagnosticOfCompileError

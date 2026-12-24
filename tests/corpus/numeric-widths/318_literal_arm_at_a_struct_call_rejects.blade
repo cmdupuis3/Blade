@@ -1,0 +1,5 @@
+// TEST: a float literal in an arm beside a generic value refuses a struct call in a kernel (G941) (rejects)
+struct P { x: Float64 }
+function pick(x: T) = if 1 > 0 then x else 0.5
+let r = method_for([P { x = 1.0 }, P { x = 2.0 }]) <@> lambda(p) -> pick(p) |> compute
+// ERROR: BL3001

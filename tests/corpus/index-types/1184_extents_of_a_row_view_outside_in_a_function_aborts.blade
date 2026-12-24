@@ -1,0 +1,9 @@
+// TEST: The extents of a rank 2 view outside the array abort in a function (aborts)
+// Gap G797: the tuple answer named the view and rendered none of it.
+// ABORT: BL8006
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let k = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+
+let G = method_for(range<Idx<2>>, range<Idx<3>>, range<Idx<2>>) <@> lambda(i, j, l) -> i + j + l |> compute
+function f(i: Int64) -> Int64 = extents(G(i))[1]
+let r = f(k)

@@ -1,0 +1,22 @@
+// TEST: Forward mode folds a let-bound map with no annotation
+// Gap G833: `reduce source 'y' has no statically-known extent`; ad.grad took it.
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+let x0: S = [1.0, 2.0, 3.0]
+
+function f(x: S) -> Float64 = {
+    let y = method_for(range<I>) <@> lambda(i: I) -> x(i) * x(i) |> compute
+    reduce(y, (+))
+}
+let (v, t) = ad.jvp(f)(x0, x0)
+// EXPECT: v = 14.0
+// EXPECT: t = 28.0
+function g(x: S) -> Float64 = {
+    let y = method_for(x) <@> lambda(p) -> p * p |> compute
+    let z = 2.0 * y
+    reduce(z, (+)) + reduce(method_for(z) <@> lambda(p) -> p + 1.0, (+))
+}
+let (vg, tg) = ad.jvp(g)(x0, x0)
+// EXPECT: vg = 59.0
+// EXPECT: tg = 112.0

@@ -1,0 +1,32 @@
+// TEST: Imported kernel lambdas name units, by name
+// MODULE: Main
+module Main
+from Lib import xs, ds, bounded, low, inline_bound, metres, area, same, range_of, pairs, counted, running
+// None of these is the name the lambdas mean.
+let lo = 100.0
+let static n = 7
+function widen(a: T, ys: Array<Float64 like Idx<3>>) = reduce(ys, same)
+let r1 = reduce(xs, bounded)
+let r2 = bounded(1.0, 2.0)
+let r3 = method_for(xs) <@> low |> compute
+let r4 = method_for(xs) <@> inline_bound |> compute
+let r5 = method_for(ds) <@> metres |> compute
+let r6 = method_for(ds) <@> area |> compute
+let r7 = reduce(xs, same)
+let r8 = widen(1, xs)
+let r9 = method_for(method_for(xs) <@> range_of |> compute) <@> lambda(r) -> r.b |> compute
+let r10 = method_for(xs) <@> pairs |> compute
+let r11 = method_for(xs) <@> counted |> compute
+let r12 = method_for(xs) <@> running |> compute
+// EXPECT: r1 = 6.0
+// EXPECT: r2 = 3.0
+// EXPECT: r3 = [2.0, 4.0, 6.0]
+// EXPECT: r4 = [3.0, 6.0, 9.0]
+// EXPECT: r5 = [1000.0, 2000.0, 3000.0]
+// EXPECT: r6 = [1000.0, 4000.0, 9000.0]
+// EXPECT: r7 = 6.0
+// EXPECT: r8 = 6.0
+// EXPECT: r9 = [2.0, 4.0, 6.0]
+// EXPECT: r10 = [2.0, 3.0, 4.0]
+// EXPECT: r11 = [4.0, 5.0, 6.0]
+// EXPECT: r12 = [3.0, 6.0, 9.0]

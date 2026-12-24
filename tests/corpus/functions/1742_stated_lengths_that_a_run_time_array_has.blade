@@ -1,0 +1,49 @@
+// TEST: A run-time array of the stated length passes every place that states one
+// Gap G720: the comparisons of 1729 to 1741 hold here, and every value is as before.
+// EXPECT: a = [1.0, 2.0, 3.0]
+// EXPECT: w = 12.0
+// EXPECT: r1 = 12.0
+// EXPECT: r2 = 6.0
+// EXPECT: r3 = 6.0
+// EXPECT: r4 = 6.0
+// EXPECT: r5 = 12.0
+// EXPECT: r6 = 6.0
+// EXPECT: r7 = 6.0
+// EXPECT: r8 = 6.0
+// EXPECT: r9 = 6.0
+// EXPECT: r10 = 6.0
+// EXPECT: r11 = 3.0
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 150.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+struct S { a: V3 }
+let e: V3 = [1.0, 2.0, 3.0]
+let a: V3 = d
+let m: V3 = method_for(d) <@> lambda(x) -> x * 2.0
+let w = reduce(m, (+))
+function twice(v: T^1) -> V3 = v * 2.0
+let r1 = reduce(twice(d), (+))
+function held(v: T^1) -> Float64 = {
+    let a: V3 = v
+    reduce(a, (+))
+}
+let r2 = held(d)
+let r3 = held(e)
+let s = S { a = d }
+let r4 = reduce(s.a, (+))
+function pair(t: (V3, Float64)) -> Float64 = reduce(t[0], (+)) * t[1]
+let r5 = pair((d, 2.0))
+let r6 = reduce(if n < 1 then e else d, (+))
+let r7 = reduce(match n with | 0 -> e | _ -> d, (+))
+function ap(f: T^1 -> Float64, v: T^1) -> Float64 = f(v)
+function s3(v: V3) -> Float64 = reduce(v, (+))
+let r8 = ap(s3, d)
+let r9 = reduce((d : V3), (+))
+let mut b: V3 = [4.0, 5.0, 6.0]
+b = d
+let r10 = reduce(b, (+))
+// a body may ask for the length before it states one
+function only3(v: T^1) -> Float64 =
+    if extents(v) == 3 then { let a: V3 = v; reduce(a, (+)) } else 0.5
+let r11 = only3([1.0, 1.0, 1.0]) + 0.0 * only3(xs)

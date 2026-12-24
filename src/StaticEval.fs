@@ -1987,6 +1987,95 @@ let resolveExactStatics (imported: StaticEnv) (decls: Located<Decl> list) : (Sta
     | Ok (env, _, wrapped) -> Some (env, wrapped)
     | Error _ -> None
 
+/// The static a config argument of an elaborated operation names, `n` or an
+/// imported `Lib.n`: the name it is looked up under in `StaticEnv.Values`.
+[<return: Struct>]
+let (|StaticName|_|) (e: ExprKind) : string voption =
+    match e with
+    | ExprKind.ExprVar n -> ValueSome n
+    | ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, n) -> ValueSome $"{alias}.{n}"
+    | _ -> ValueNone
+
+/// A module's folded statics, with the names of those whose own arithmetic
+/// wrapped; None when they do not resolve.
+type FoldedStatics = Lazy<(StaticEnv * Set<string>) option>
+
+/// What the declarations `decls` of one module import, as the seed
+/// `resolveStaticsWith` reads (`k`, or `Lib.k`), with the imported names whose
+/// value wrapped. `known` answers the folded statics of a module by its dotted
+/// name. An imported name is the value its own module gave it, and an imported
+/// static function reads that module's statics (`Homes`). A name two imports
+/// bring, or an import and this module, is not followed.
+let importedStatics (known: string -> FoldedStatics option) (decls: Located<Decl> list) : StaticEnv * Set<string> =
+    let imports =
+        decls |> List.choose (fun d ->
+            match d.Value with
+            | DeclImport (qname, style) -> known (String.concat "." qname) |> Option.map (fun from -> (qname, style, from))
+            | _ -> None)
+    let nothing = emptyStaticEnv ()
+    if imports.IsEmpty then nothing, Set.empty else
+    let rec binders (p: Pattern) =
+        match p.Kind with
+        | PatternKind.PatCons (h, t) -> Set.union (binders h) (binders t)
+        | PatternKind.PatTuple ps -> ps |> List.map binders |> Set.unionMany
+        | _ -> collectPatternBindings p
+    let own =
+        decls |> List.map (fun d ->
+            match d.Value with
+            | DeclLet b | DeclStatic b -> binders b.Pattern
+            | DeclFunction f -> Set.singleton f.Name
+            | _ -> Set.empty) |> Set.unionMany
+    let aliasOf (qname: QualifiedName) (alias: Ident option) = alias |> Option.defaultWith (fun () -> List.last qname)
+    let brought =
+        decls |> List.collect (fun d ->
+            match d.Value with
+            | DeclImport (qname, ImportQualified alias) -> [ aliasOf qname alias ]
+            | DeclImport (_, ImportSelective names) -> names
+            | _ -> []) |> List.countBy id |> Map.ofList
+    let single (n: string) = not (own.Contains n) && Map.tryFind n brought = Some 1
+    let entries =
+        imports |> List.collect (fun (qname, style, from) ->
+            match from.Value with
+            | None -> []
+            | Some (lib, libWrapped) ->
+                match style with
+                | ImportSelective names -> names |> List.filter single |> List.map (fun n -> (n, n, lib, libWrapped))
+                | ImportQualified alias when single (aliasOf qname alias) ->
+                    let prefix = aliasOf qname alias
+                    Seq.append (Map.keys lib.Values) (Map.keys lib.Functions) |> Seq.filter (fun k -> not (k.Contains "."))
+                    |> Seq.map (fun k -> ($"{prefix}.{k}", k, lib, libWrapped)) |> Seq.toList
+                | ImportQualified _ -> [])
+    let table (read: string -> StaticEnv -> 'v option) =
+        entries |> List.choose (fun (key, n, lib, _) -> read n lib |> Option.map (fun v -> (key, v))) |> Map.ofList
+    { nothing with
+        Values = table (fun n lib -> Map.tryFind n lib.Values)
+        Widths = table (fun n lib -> Map.tryFind n lib.Widths)
+        Functions = table (fun n lib -> Map.tryFind n lib.Functions)
+        // (a function `lib` itself imported keeps its own home)
+        Homes = table (fun n lib ->
+                    if Map.containsKey n lib.Functions then Some (Map.tryFind n lib.Homes |> Option.defaultValue lib)
+                    else None) },
+    entries |> List.choose (fun (key, n, _, wrapped) -> if wrapped.Contains n then Some key else None) |> Set.ofList
+
+/// resolveStatics for one module of a program that is being elaborated: the
+/// statics its own declarations fold to, seeded with what it imports from the
+/// program's `modules` (G737). Each imported module is folded at the first
+/// import that needs it, as it stands at this stage of the elaboration.
+let resolveModuleStatics (modules: ModuleDecl list) (decls: Located<Decl> list) : Result<StaticEnv * StaticFailure list, string> =
+    let folded = System.Collections.Generic.Dictionary<string, FoldedStatics>()
+    let known (name: string) =
+        match folded.TryGetValue name with
+        | true, f -> Some f
+        | _ -> None
+    // In program order, so a module sees those before it and no cycle can arise.
+    for m in modules do
+        let before = Map.ofSeq (folded |> Seq.map (fun kv -> (kv.Key, kv.Value)))
+        folded[String.concat "." m.Name] <-
+            lazy (match resolveStaticsWith (importedStatics (fun n -> Map.tryFind n before) m.Decls |> fst) m.Decls with
+                  | Ok (env, _) -> Some (env, Set.empty)
+                  | Error _ -> None)
+    resolveStaticsWith (importedStatics known decls |> fst) decls
+
 /// Convert a StaticValue to a printable string (for debugging)
 let rec ppStaticValue (v: StaticValue) : string =
     match v with

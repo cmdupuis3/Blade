@@ -1283,9 +1283,7 @@ let runLinAlgEmissionTests () : BlockResult =
     /// array, built directly so the classifier is tested without a parse.
     let unitOf (et: ElemType) =
         IRTUnitAnnotated (IRTScalar et,
-                          { Nominal = Some "meter"
-                            Dims = Map.ofList [ ("meter", 1) ]
-                            Scale = scaleOne })
+                          { unitOfDims (Map.ofList [ ("meter", 1) ]) with Nominal = Some "meter" })
     let precisionCases =
         [ "prec_f32_is_s",        IRTScalar ETFloat32,    Some LinAlgPatterns.PrecS
           "prec_f64_is_d",        IRTScalar ETFloat64,    Some LinAlgPatterns.PrecD

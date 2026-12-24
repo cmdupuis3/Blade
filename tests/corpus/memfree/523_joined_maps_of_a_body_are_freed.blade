@@ -1,0 +1,19 @@
+// TEST: Memfree Joined Maps Of A Body Are Freed
+// Gap G821: the arrays of two maps joined and computed in a function body are freed
+// by the body, and the array it returns by the caller.
+type Trips = Idx<40>
+type J = Idx<3>
+type A = Array<Float64 like J>
+let w: A = [1.0, 2.0, 3.0]
+function apart(x: A) -> A = {
+    let (a, b) = (method_for(x) <@> lambda(v) -> v * 2.0) <&!> (method_for(x) <@> lambda(v) -> v + 1.0) |> compute
+    a + b
+}
+function together(x: A) -> Float64 = {
+    let t = (method_for(x) <@> lambda(v) -> v * 2.0) <&!> (method_for(x) <@> lambda(v) -> v + 1.0) |> compute
+    reduce(t[1], (+)) + t[0](2)
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> reduce(apart(w), (+)) + together(w) |> compute
+let total = reduce(cells, (+))
+// 40 trips of 21 + 9 + 6
+// EXPECT: total = 1440.0

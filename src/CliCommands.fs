@@ -764,7 +764,8 @@ let runFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: stri
 //
 // A bare EXPRESSION snippet (`a`, `a + 1`) gets wrapped in a transient
 // binding (`let it = <expr>`), run, echoed, and discarded, so the session
-// stays untouched and repeating it echoes again. A bare identifier naming a
+// stays untouched and repeating it echoes again -- unless it wrote to a session
+// variable: then it is kept, as a reassignment is (formalism 10.2). A bare identifier naming a
 // session FUNCTION echoes its signature from the typechecker alone.
 //
 // Output lines are type-annotated by an in-process parse+typecheck(+lower,
@@ -826,7 +827,8 @@ let internal compiledReplLane (srcPath: string) (cwd: string) : Result<int * str
 
 let replLoop () : int =
     printfn "Blade REPL (v%s) -- each submission echoes its last binding's (typed) value." compilerVersion
-    printfn "A bare expression (e.g. `a`, `a + 1`) evaluates and echoes without joining the session."
+    printfn "A bare expression (e.g. `a`, `a + 1`) evaluates and echoes without joining the session,"
+    printfn "unless it writes to a session variable: that write stays."
     printfn "Commands: :reset (clear session)  :show (print session)  :quit"
     printfn "Multi-line: unbalanced brackets continue on the next line, or use :paste ... :end"
     let engine = RS.ReplSession(Directory.GetCurrentDirectory())
@@ -841,7 +843,8 @@ let replLoop () : int =
     /// the interpreter falls short) is the engine's; this is the PRINTING half
     /// of the old compileRunEcho, and every stream it writes to -- rendered
     /// diagnostics, the fallback notice, the annotated echo, `[snippet not
-    /// kept]` -- is in the same order it always was.
+    /// kept]` -- is in the same order it always was. A clean run is committed
+    /// here, as the engine says it leaves the session.
     ///
     /// `transient` is the synthetic name a bare expression was wrapped in
     /// (stripped in display), else None. Returns Some (lines, printedCount,
@@ -849,6 +852,7 @@ let replLoop () : int =
     let compileRunEcho (candidate: ResizeArray<string>) (current: RS.Placement) (targetName: string option) (transient: string option)
         : (string[] * int * Map<string, ReplTypes.Info>) option =
         let useColor = not Console.IsErrorRedirected
+        engine.NextTransients <- (if transient.IsSome then Set.singleton current.Index else Set.empty)
         match engine.EvalCandidate(candidate, targetName, None, eprintfn "%s", [ current ]) with
         | RS.CandidateRejected (ds, sm) ->
             // Front-end / validate rejection: same diagnostics as compileToExe's Error arm.
@@ -885,7 +889,9 @@ let replLoop () : int =
             | Some l -> printfn "%s" (ReplTypes.annotate r.Info transient l); printed <- 1
             | None -> ()
             if r.Stderr.Trim() <> "" then eprintfn "%s" (r.Stderr.Trim())
-            if r.ExitCode = 0 then Some (r.Lines, printed, r.Info)
+            if r.ExitCode = 0 then
+                engine.Commit r.Committed
+                Some (r.Lines, printed, r.Info)
             else
                 eprintfn "[exit %d -- snippet not kept]" r.ExitCode
                 None
@@ -897,7 +903,9 @@ let replLoop () : int =
         let trimmed = snippet.Trim()
         if trimmed = "" then () else
         engine.BeginSubmission None
-        if RS.declRe.IsMatch (RS.classifyTarget trimmed) then
+        let isDecl = RS.declRe.IsMatch (RS.classifyTarget trimmed)
+        let assigned = if isDecl then None else RS.assignedRoot trimmed
+        if isDecl then
             // Declaration: rebinding replaces the earlier definition IN PLACE
             // so later snippets referencing the name see the update.
             let (candidate, idx) = engine.DeclarationCandidate trimmed
@@ -923,26 +931,23 @@ let replLoop () : int =
                     | _ -> ()
                 | _ -> ()
                 if printed = 0 then printfn "(ok)"   // defs print nothing new
-                engine.Commit candidate
                 lastLines <- lines
-        elif RS.assignRe.IsMatch (RS.classifyTarget trimmed) then
+        elif assigned.IsSome then
             // Reassignment (`b = b + 1`, `b += 1`, etc.): the engine wraps it
             // in a hidden binding whose value IS the ExprAssign, and KEEPS the
             // wrapper so the mutation persists.
             let (candidate, idx, hidden, row) = engine.AssignmentCandidate trimmed
             let current : RS.Placement = { Index = idx; Prefix = $"let {hidden} = ".Length; PrefixRow = row; SubLine = 1 }
-            let root = (RS.assignRe.Match (RS.classifyTarget trimmed)).Groups[1].Value
-            match compileRunEcho candidate current (Some root) None with
+            match compileRunEcho candidate current assigned None with
             | None -> ()                                    // static/unknown/etc -> not kept
             | Some (lines, printed, _) ->
                 if printed = 0 then printfn "(ok)"          // e.g. array reassign isn't auto-printed
-                engine.Commit candidate
                 lastLines <- lines
         else
             // Bare expression: `blade run` semantics only print top-level
             // BINDINGS, so wrap the expression in a transient one, run, and
-            // echo its value WITHOUT keeping it, so re-entering the same
-            // expression echoes again rather than diffing to silence.
+            // echo its value. The engine keeps it only when it wrote to the
+            // session.
             let curInfo = lazy (ReplTypes.sessionInfo (String.concat "\n\n" session + "\n"))
             let asFuncName =
                 RS.bareIdentifier trimmed

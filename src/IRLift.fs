@@ -549,6 +549,12 @@ let internal isArrayFieldAccess (e: IRExpr) : bool =
     | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
     | IRBreakIf _ | IRReplayRow _ -> false
 
+/// The same for the operand of a loop form, which reads it by name: a member of a tuple too
+/// (`t[0] + t[1]`, `method_for(t[0])`), which the nest spelled `arr0`.
+let internal isArrayMemberAccess (e: IRExpr) : bool =
+    isArrayFieldAccess e
+    || (e.IsIRTupleProj && (match stripUnits (typeOf e) with ArrayElem _ -> true | _ -> false))
+
 /// A slot's lifted operand that is still an ARRAY guard, choice, fallback or
 /// sequence written in place (gaps G331, G667), bound COMPUTED to a let of its
 /// own, as writing `let t = guard(p, a) |> compute` first does. The slot reads
@@ -788,7 +794,7 @@ let liftDeferredOperand (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * 
 ///
 /// The predicate set is deliberately the SAME one the `IRMethodFor` /
 /// `IRApplyCombinator` / `IRComposeApply` arms apply to their `Arrays` slots
-/// (`isArrayFieldAccess`, `isNestedLoopComputeArg`, `isInlineArrayLitArg`,
+/// (`isArrayMemberAccess`, `isNestedLoopComputeArg`, `isInlineArrayLitArg`,
 /// `isArrayValuedSelect`, `isNestedLoopFormArg`, `isStatementShapedArraysArg`)
 /// -- the operand-naming rule is shared, so the hoisting rule has to be -- PLUS
 /// `isInlineForm`, which the loop forms exempt only because codegen
@@ -811,7 +817,7 @@ let liftLoopAppOperand (builder: IRBuilder) (child: IRExpr) : (IRId * IRType * I
         match inner with
         | IRArrayLit _ -> true
         | e ->
-            isInlineForm e || isArrayFieldAccess e || isNestedLoopComputeArg e
+            isInlineForm e || isArrayMemberAccess e || isNestedLoopComputeArg e
             || isInlineArrayLitArg e || isArrayValuedSelect e || isNestedLoopFormArg e
             || isStatementShapedArraysArg e
     if needsName then
@@ -2275,7 +2281,14 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
             | res -> bindStageOperand builder true res
         let liftArg =
             match fn' with
-            | IRObjectFor _ -> liftLoopAppOperand builder
+            | IRObjectFor _ ->
+                fun (arg: IRExpr) ->
+                    match peelLetChain arg with
+                    // the operands of an outer operator stand in one tuple (`t[0] [*] t[1]`)
+                    | (peeled, IRTuple es) ->
+                        let (binds, es') = es |> List.map (liftLoopAppOperand builder) |> orderLiftedSiblings lc
+                        (peeled @ binds, IRTuple es')
+                    | _ -> liftLoopAppOperand builder arg
             | _ -> liftCallArg
         // Arguments are evaluated left to right: an earlier argument that may
         // write is bound before a later one's hoisted lets (the sibling order).
@@ -2330,7 +2343,32 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
                 bindStageOperand builder holdsValue
         // (so is an array guard or choice, which the emitter computes itself in
         // a tuple it orders)
-        let liftOne = if lc.OrderedRoots.Contains expr then liftMember builder else liftChildIncludingArrayLit builder
+        // A tuple of nothing but computations is deferred (formalism 10.2). A choice, a fallback or another array
+        // combinator written in place in one is given a name (gap G815): a deferred member is then a map in place
+        // or a name (`isDeferredTupleMember`), in every lane.
+        let combinatorInPlace (m: IRExpr) =
+            match m with
+            | IRChoice _ | IRFallback _ | IRSequence _ | IRBind _ | IRComposeMeth _ ->
+                (match stripUnits (typeOf m) with ArrayElem _ -> true | _ -> false)
+            | _ -> false
+        let allDeferred =
+            lc.OrderedRoots.Contains expr
+            && es' |> List.exists combinatorInPlace
+            && es' |> List.forall (fun m ->
+                match m with
+                | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ -> true
+                | IRVar (v, ty) -> not (lc.StoredName v) && (match stripUnits ty with IRTScalar _ -> false | _ -> true)
+                | m -> combinatorInPlace m)
+        let liftOne =
+            if allDeferred then
+                fun (m: IRExpr) ->
+                    if combinatorInPlace m then
+                        let id = builder.FreshId()
+                        let ty = typeOf m
+                        ([ (id, ty, m) ], IRVar (id, ty))
+                    else liftMember builder m
+            elif lc.OrderedRoots.Contains expr then liftMember builder
+            else liftChildIncludingArrayLit builder
         let (binds, esFinal) =
             es' |> List.map (liftOne >> stage) |> orderLiftedSiblings lc
         wrapLets binds (IRTuple esFinal)
@@ -2549,7 +2587,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
     | IRSparseKeys (SkRuntime keys) -> IRSparseKeys (SkRuntime (liftExpr lc keys))
     | IRSparseKeys (SkStatic _) | IRSparseKeys (SkDomain _) -> expr
     // Only the base extent can hold a liftable inline form; the level list is data.
-    | IROrbitClass (levels, n) -> IROrbitClass (levels, liftExpr lc n)
+    | IROrbitClass (levels, n, baseTag) -> IROrbitClass (levels, liftExpr lc n, baseTag)
     // A WHOLE-ARRAY assignment whose right-hand side is an allocating form
     // (an array literal, a statement-shaped node, an elementwise or combinator
     // computation) has no expression rendering: `a = [3.0, x]` reached the
@@ -2621,7 +2659,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let (binds, arraysFinal) =
             arrays' |> List.map (fun a ->
                 let (peeled, inner) = peelLetChain a
-                if isArrayFieldAccess inner || isNestedLoopComputeArg inner || isInlineArrayLitArg inner
+                if isArrayMemberAccess inner || isNestedLoopComputeArg inner || isInlineArrayLitArg inner
                    || isArrayValuedSelect inner || isNestedLoopFormArg inner
                    // Statement-shaped forms (gram, decompact, transpose, the
                    // <|:> / sequence family, ...) have no inline rendering, so
@@ -2649,7 +2687,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let (binds, arraysFinal) =
             arrays' |> List.map (fun a ->
                 let (peeled, inner) = peelLetChain a
-                if isArrayFieldAccess inner || isNestedLoopComputeArg inner || isInlineArrayLitArg inner
+                if isArrayMemberAccess inner || isNestedLoopComputeArg inner || isInlineArrayLitArg inner
                    || isArrayValuedSelect inner || isNestedLoopFormArg inner
                    // Statement-shaped forms (gram, decompact, transpose, the
                    // <|:> / sequence family, ...) have no inline rendering, so
@@ -2678,7 +2716,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let (binds, arraysFinal) =
             arrays' |> List.map (fun a ->
                 let (peeled, inner) = peelLetChain a
-                if isArrayFieldAccess inner || isNestedLoopComputeArg inner || isInlineArrayLitArg inner
+                if isArrayMemberAccess inner || isNestedLoopComputeArg inner || isInlineArrayLitArg inner
                    || isArrayValuedSelect inner || isNestedLoopFormArg inner
                    // Statement-shaped forms (gram, decompact, transpose, the
                    // <|:> / sequence family, ...) have no inline rendering, so
@@ -2787,14 +2825,21 @@ let liftInlineFormsModuleWith (callbacks: IRId -> IRExpr list option) (programFu
     // body rendered as an expression, where these forms have no rendering
     // (BL7001 "no rule for IRSort in expression position"). Bound to a name it
     // takes the let route the block spelling `{ let r = sort(..); r }` already
-    // took (materializeInlineForm). Named functions return through their own
-    // statement-shaped return arm, so only lambdas are rewritten.
+    // took (materializeInlineForm). The same holds for every form that let
+    // route materializes (G836: `lambda(d) -> m.lu_solve(f, d)`), and for one
+    // that is the last expression of a block. Named functions return through
+    // their own statement-shaped return arm, so only lambdas are rewritten.
     let bindBareInlineBody (f: IRFuncDef) (body: IRExpr) =
-        match body with
-        | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _ when f.Name.StartsWith "__lambda" ->
+        if not (f.Name.StartsWith "__lambda") then body
+        else
+        let (lets, tail) = peelLetChain body
+        match tail with
+        | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _
+        | IRTranspose _ | IRDecompact _ | IRStack _ | IRJoin _ | IRArrayNegate _ | IRArrayConjugate _
+        | IRGram _ | IRGramApply _ | IRMatmul _ | IRSolve _ | IRLuSolve _ ->
             let id = builder.FreshId()
-            let ty = typeOf body
-            IRLet (id, body, IRVar (id, ty))
+            let ty = typeOf tail
+            wrapLets lets (IRLet (id, tail, IRVar (id, ty)))
         | _ -> body
     let liftedFunctions =
         modul.Functions |> List.map (fun f ->
@@ -2878,6 +2923,17 @@ let liftInlineFormsModule (modul: IRModule) (builder: IRBuilder) : IRModule =
 // and the lowering refusals share.
 // ---------------------------------------------------------------------------
 
+/// A member that leaves a tuple DEFERRED when every member is one (formalism 10.2): a map written in place, or a
+/// name `isDeferred` answers for. The one list: `computeDeferredIds`, `isWhollyDeferredTupleOf` and the
+/// interpreter's two tests ask it (gap G815: the first counted a choice, a scalar one too, and the others did not).
+/// Any other form is a value there, evaluated at the construction; the lift names an array combinator that stands
+/// among computations.
+let isDeferredTupleMember (isDeferred: IRId -> bool) (e: IRExpr) : bool =
+    match e with
+    | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ -> true
+    | IRVar (id, _) -> isDeferred id
+    | _ -> false
+
 /// Which top-level binding ids are deferred (no storage of their own until a
 /// forcing use materializes them). Moved here from CodeGen (which re-exports
 /// it) so the lowering refusals, the interpreter and the llvm lane read the
@@ -2934,7 +2990,7 @@ let computeDeferredIds (bindings: IRBinding list) : Set<int> =
                     | _ -> isDeferred ids e
                 resultIsArray || leafIsDeferred body
             | IRSequence elems -> resultIsArray || (elems |> List.exists (isDeferred ids))
-            | IRTuple elems -> elems |> List.forall (isDeferred ids)
+            | IRTuple elems -> elems |> List.forall (isDeferredTupleMember ids.Contains)
             | ProjOfNamed (pid, _, _, _) -> Set.contains pid ids
             | IRVar (srcId, _) -> Set.contains srcId ids
             | _ -> false
@@ -3136,11 +3192,7 @@ let deferredTupleMembersOf (dv: DeferredView) (e: IRExpr) : IRExpr list option =
 /// Every element of a tuple value is a deferred computation: the whole tuple
 /// is a deferred tuple.
 let isWhollyDeferredTupleOf (dv: DeferredView) (elems: IRExpr list) : bool =
-    elems |> List.forall (fun e ->
-        match e with
-        | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ -> true
-        | IRVar (id, _) -> dv.IsDeferred id
-        | _ -> false)
+    elems |> List.forall (isDeferredTupleMember dv.IsDeferred)
 
 /// Some leaf of a (possibly nested) tuple member is an explicit compute of an
 /// unforced array, a bare one, or a named deferred tuple.

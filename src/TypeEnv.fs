@@ -193,6 +193,15 @@ type TypeModuleExport = {
     /// The module's own variant constructors: source name -> identity.
     CtorNames: Map<string, string>
     Units: Map<string, UnitSig>
+    /// The aliases that carry a `min=` / `max=` bound, by identity, and the
+    /// module's `static struct`s, by identity. What a bound, or a struct's
+    /// constraint (in TypeDefs), reads of the module is spelled so that it
+    /// means the same in an importer: through HomeReads, or folded.
+    SurfaceAliases: Map<string, TypeExpr>
+    StructStatics: Map<string, StaticEval.StructStaticInfo>
+    /// The module's variables those texts read, under the synthetic qualified
+    /// name (`Lib'.lo`, TypeCheck.hiddenAliasOf). Every import binds them.
+    HomeReads: Map<string, VarInfo>
     /// Static function ASTs from this module, imported alongside Variables so
     /// an importing module's eta-reduced DepIdx can inline a static function
     /// defined here (needs the body; TypeEnv-side StaticFunctions is the consumer).
@@ -234,6 +243,11 @@ type GenericObligation =
     | GOPromotion of var: int * op: string * partner: ElemType * literal: bool
     /// A literal-only partner must fit the width selected by each instance.
     | GOLiteralFit of var: int * op: string * literal: TypedExpr
+    /// A FLOAT literal beside a value of the variable's type where both must be
+    /// one type (an arm of an `if` or a `match`, a cell of an array literal, the
+    /// seed of a fold): the literal is typed as the variable, so the instance
+    /// must be a Float32 or Float64 the literal fits (formalism 2.4).
+    | GOLiteralJoin of var: int * literal: TypedExpr
     /// `a * k` (any arithmetic op) between a generic ARRAY parameter whose
     /// element is a signature variable (`a: T^1`) and a concrete scalar
     /// `partner`: the broadcast's kernel is typed while the element is open,
@@ -357,6 +371,20 @@ type ArrowObligation = {
     Result: IRType
 }
 
+/// What a generic body does with the units of its arguments. The signatures are
+/// written over synthetic bases (TypeCheckSupport.unitProbeBase): base `i` is the
+/// unit of argument `i`, and base `Params + k` the square root of `Roots[k]`.
+type UnitScheme = {
+    Params: int
+    /// The result's unit; None is no claim.
+    Result: UnitSig option
+    /// Pairs that must be one unit in one scale: `x + y`, `x > y`, branches that
+    /// must agree, `exp(x / y)` (dimensionless).
+    Demands: (UnitSig * UnitSig) list
+    /// The arguments of `sqrt`: each must have a square root in the unit algebra.
+    Roots: UnitSig list
+}
+
 /// One co-iteration a function body performs over its own PARAMETERS
 /// (`SharedTables.FuncCoIterObligations`): every operand it walks as one index
 /// space must agree, and the call site -- or the kernel application, for a
@@ -466,12 +494,18 @@ type TypeEnv = {
     /// lowerIndexTypeList inline eta-reduced DepIdx bodies (`DepIdx<O, f>`
     /// desugars to `lambda(i) -> Idx<f(i)>`; substitution needs f's body).
     StaticFunctions: Map<string, FunctionDecl>
+    /// The binder id checkModule's pre-pass gave each `static function` and
+    /// `let static` of the module being checked. The declaration adopts it, and
+    /// an import never rebinds such a name: a static is in scope in its whole
+    /// module, so the module's own is the one its name means everywhere (G737).
+    ForwardStatics: Map<string, IRId>
     /// `let static x = ...` bindings, resolved once via StaticEval in
     /// checkModule's pre-pass, so compile-time-known scalars (e.g. a
     /// `replicate` count) resolve ahead of lowering's own resolveStatics.
     /// Best-effort: non-evaluable entries are simply absent.
     StaticValues: Map<string, StaticEval.StaticValue>
-    /// Type aliases' SURFACE bodies, by name. `TypeDefs` stores an alias as a
+    /// Type aliases' SURFACE bodies, by IDENTITY (and, for an imported alias, by
+    /// its qualified spelling `Lib.Pos`). `TypeDefs` stores an alias as a
     /// LOWERED `TDIAlias`, which loses `min=`/`max=`; the element-bound guard
     /// synthesis needs the bound EXPRESSIONS, so it resolves alias chains
     /// through this map instead. Populated by registerTypeDecl per `type X = ...`.
@@ -523,6 +557,10 @@ type TypeEnv = {
     /// a lambda annotation's `T^k` minted in the body, nor to another
     /// declaration's variable leaked through an unlinked call.
     CurrentSignature: IRType list
+    /// The parameter types of the NESTED generic function whose own body is being
+    /// checked (a block's `function f(z) = ..`, or a block lambda read as one);
+    /// empty in any other lambda's body, and outside one.
+    NestedSignature: IRType list
     /// The program's shared tables: ONE object per program (SharedTables), never replaced by a copy.
     Shared: SharedTables
 }
@@ -580,11 +618,6 @@ and SharedTables() =
     /// false BL4005), and two modules' same-named functions judge each other.
     /// Shared by reference.
     member val MutParamPositions : System.Collections.Generic.Dictionary<IRId, int list> = System.Collections.Generic.Dictionary<IRId, int list>() with get
-    /// The literal lengths WRITTEN parameter types state on plain axes (parameter
-    /// name, axis, length), by the function's binder id and by each parameter's
-    /// (TypeCheckSupport.recordDeclaredLengths). A length the checker deduced is
-    /// never here. Published as Types.DeclaredLengthTable (gap G560).
-    member val DeclaredLengths : System.Collections.Generic.Dictionary<IRId, (string * int * int64) list> = System.Collections.Generic.Dictionary<IRId, (string * int * int64) list>() with get
     /// Function BINDER ID -> the bindings declared OUTSIDE it that its body
     /// reads or writes BY NAME, directly or through a callee (name, binder id).
     /// Read by the call-site no-alias check (N16): passing such a binding to a
@@ -618,34 +651,22 @@ and SharedTables() =
     ///
     /// Keyed by binder id like MutParamPositions. Shared by reference.
     member val FuncCoIterObligations : System.Collections.Generic.Dictionary<IRId, CoIterObligation list> = System.Collections.Generic.Dictionary<IRId, CoIterObligation list>() with get
-    /// Callee BINDER ID -> how its return's UNIT is built from its arguments':
-    /// `(exponents, residual)` means the result measures
-    /// `residual * PROD_i (unit of argument i) ^ exponents[i]`.
+    /// Callee -> how a generic body treats its arguments' UNITS (UnitScheme):
+    /// the unit of its result, and what must agree. A generic signature's return
+    /// is DEDUCED, and a `T^1 -> T^0` pair shares ONE inference variable between
+    /// the parameter's element and the return -- but direct application never
+    /// unifies parameters against arguments (that variable has to stay open for
+    /// per-call-site monomorphization), so the substitution never learns the
+    /// caller's unit. Propagating the ARGUMENT's unit unchanged is not the fix:
+    /// `mean` preserves it, `variance` SQUARES it. What transfers is what the body
+    /// does, computed once by walking it with one synthetic base dimension per open
+    /// parameter (TypeCheckInferUnits.recordUnitScheme) and instantiated at each
+    /// call (TypeCheckSupport.unitSchemeAt).
     ///
-    /// A generic signature's return is DEDUCED, and a `T^1 -> T^0` pair shares
-    /// ONE inference variable between the parameter's element and the return --
-    /// but direct application never unifies parameters against arguments (that
-    /// variable has to stay open for per-call-site monomorphization), so the
-    /// substitution never learns the caller's unit and every unit rule read a
-    /// bare variable. Propagating the ARGUMENT's unit unchanged is not the fix:
-    /// `mean` preserves it, `variance` SQUARES it. What transfers is the
-    /// exponent the body derives, which is what this records.
-    ///
-    /// Computed once per declaration by probing the typed body with a synthetic
-    /// base dimension per generic parameter (checkFunctionDecl), consumed by
-    /// `unitStampedReturn` at the call site. Absent = no claim, which is the
-    /// pre-existing silence; a body the unit walk cannot read is never entered.
-    /// Keyed by binder id like MutParamPositions. Shared by reference.
-    member val FuncUnitTransform : System.Collections.Generic.Dictionary<IRId, int list * UnitSig> = System.Collections.Generic.Dictionary<IRId, int list * UnitSig>() with get
-    /// The unit EQUALITIES a generic body imposes among its arguments,
-    /// recorded by the same probe as FuncUnitTransform: `x + y`, `x > y`,
-    /// branches that must agree, `exp(x / y)` -- each an equation between two
-    /// unit signatures over the synthetic probe bases (one per parameter).
-    /// The transform DERIVES a return unit; these CHECK a call: substituted
-    /// with the arguments' units, both sides must agree (BL3006), which is
-    /// what `add(meters, seconds)` through `x: T^0, y: T^0` never did.
-    /// Keyed by binder id like MutParamPositions. Shared by reference.
-    member val FuncUnitEqualities : System.Collections.Generic.Dictionary<IRId, (UnitSig * UnitSig) list> = System.Collections.Generic.Dictionary<IRId, (UnitSig * UnitSig) list>() with get
+    /// Keyed by the binder id of a declared function, and by the id of its first
+    /// parameter for a LAMBDA, whichever name it has or none (unitSchemeOf).
+    /// Absent = no claim. Shared by reference.
+    member val FuncUnitSchemes : System.Collections.Generic.Dictionary<IRId, UnitScheme> = System.Collections.Generic.Dictionary<IRId, UnitScheme>() with get
     /// Named functions' `where comm(...)` groups (by param index): funcName ->
     /// int list list. Populated by checkFunctionDecl; must survive
     /// eta-expansion (etaExpandFunctionKernel) onto the loop-kernel wrapper, or
@@ -777,8 +798,11 @@ and SharedTables() =
     /// there is the call of an ARRAY INSTANCE (ArrowVariant) instead,
     /// checked with the parameter typed as that array, so the read is a
     /// subscript into the named axis: proven, or guarded (BL8006). Keyed by
-    /// id like FuncSigVarRange. Shared by reference.
-    member val FuncAxisSubscriptParams : System.Collections.Generic.Dictionary<IRId, Set<int>> = System.Collections.Generic.Dictionary<IRId, Set<int>>() with get
+    /// id like FuncSigVarRange. Each comes with the parameters of an OPEN type
+    /// the body subscripts it by (`i` of `x(i)`, `i: S`): the read is a read by
+    /// whatever type the call gives them, so the instance fixes them too.
+    /// Shared by reference.
+    member val FuncAxisSubscriptParams : System.Collections.Generic.Dictionary<IRId, Map<int, Set<int>>> = System.Collections.Generic.Dictionary<IRId, Map<int, Set<int>>>() with get
     /// Function BINDER ID -> the parameters declared at a SYMBOLIC rank
     /// (`x: T^k`) whose rank the body's routing decided (a `reduce` over an
     /// unshaped operand synthesizes rank 1). A call handing such a parameter
@@ -1093,9 +1117,10 @@ and SharedTables() =
     /// first call pins. A plain block `let f = lambda` is not registered (D5).
     member val NestedFunctionBodies : System.Collections.Generic.HashSet<Expr> = System.Collections.Generic.HashSet<Expr>(HashIdentity.Reference) with get
     /// The BODIES (by reference) of block lambdas bound to a name that keep the
-    /// ONE-VALUE reading (TypeCheckInfer.generalizableBlockLambdas): their bare
-    /// type-variable annotations (`v: T`) are read as an unannotated parameter
-    /// is (G546). inferLambdaFullHinted takes the entry when it types the lambda.
+    /// ONE-VALUE reading (TypeCheckInfer.generalizableBlockLambdas): the type
+    /// variables in their annotations (`v: T`, `x: T^1`) are read as an unannotated
+    /// parameter's is (G546, G725). inferLambdaFullHinted takes the entry when it
+    /// types the lambda.
     member val OneValueLambdaBodies : System.Collections.Generic.HashSet<Expr> = System.Collections.Generic.HashSet<Expr>(HashIdentity.Reference) with get
     /// A `let rec`'s STEP ORDINAL (`n` in `| prefix :: n -> ..`) runs over the
     /// recursion's leading axis, so it is that axis's index value `Nat<I>` when
@@ -1145,6 +1170,7 @@ let emptyEnv () = {
     AmbiguousTypes = Map.empty
     AmbiguousCtors = Map.empty
     StaticFunctions = Map.empty
+    ForwardStatics = Map.empty
     StaticValues = Map.empty
     SurfaceAliases = Map.empty
     StaticStructs = Set.empty
@@ -1156,6 +1182,7 @@ let emptyEnv () = {
     DenseAscription = false
     RandContextWidth = None
     CurrentSignature = []
+    NestedSignature = []
     Shared = SharedTables()
 }
 
@@ -1849,7 +1876,7 @@ the array's flat storage holds them in." shape detail
     // whole "a scalar" / "a rank-N array" tail, so the sentence stays exact.
     | RankBoundViolation (needed, got) -> $"this value flows into a position that requires a rank-{needed} (or higher) array, but it resolved to {got}"
     | ScalarPinnedArray got ->
-        $"rank mismatch: this generic value must be a scalar -- its elementwise result (a comparison or cast of it) is used as a scalar in the function (a declared scalar return such as `-> Bool`, or an `if` condition) -- but it is given {got}. A call neither broadcasts nor reduces rank: drop the scalar return annotation so the result follows the argument's rank (comparison and arithmetic are elementwise at every rank), or pass a scalar."
+        $"rank mismatch: this generic value must be a scalar -- its elementwise result (a comparison or cast of it) is used as a scalar in the function (a declared scalar return such as `-> Bool`, or an `if` condition), or it is of one type with a scalar literal (the arms of an `if` or a `match`, the cells of an array literal) -- but it is given {got}. A call neither broadcasts nor reduces rank: drop the scalar return annotation so the result follows the argument's rank (comparison and arithmetic are elementwise at every rank), or pass a scalar."
     | DeclaredScalarArray (name, got) ->
         $"rank mismatch: `{name}^0` declares a scalar, but it is given {got}. A call site neither broadcasts nor reduces rank, and a result is returned at its declared rank -- pass a scalar, or write the type variable bare (`{name}`), which takes a value of any rank whole."
     | ProviderImportByModule (suggestion, providers) -> $"provider modules are imported by module name -- write `import {suggestion} as <alias>` (the Providers.* spelling was removed; registered providers: {providers})"
@@ -2431,13 +2458,6 @@ type UnitResolveErr =
     /// are terminal: the nominal layer is exactly one level deep.
     | UResolveTerminal of quantity: string
 
-/// Render a UnitResolveErr for the channels that still degrade rather than
-/// reject (the defensive lowering fallback; annotation resolution).
-let ppUnitResolveErr (e: UnitResolveErr) : string =
-    match e with
-    | UResolveUnknown name -> $"Unknown unit '{name}'"
-    | UResolveTerminal q -> $"Quantity '{q}' cannot appear in a unit expression (quantities are terminal)"
-
 /// Resolve a UnitExpr AST node to a canonical UnitSig. Quantity names
 /// (Nominal = Some) are REJECTED in every position — a quantity is an
 /// identity, not a factor, so it can neither be composed (`speed * m`) nor
@@ -2473,6 +2493,7 @@ let rec resolveUnitExpr (units: Map<string, UnitSig>) (expr: UnitExpr) : Result<
 /// excluded: suggesting one would only trade BL3015 for BL3011. Shared with
 /// the ANNOTATION check in TypeCheck.fs, which raises the same BL3015.
 let unitSpellingCandidates (units: Map<string, UnitSig>) (name: string) : string list =
+    let units = units |> Map.filter (fun n _ -> n.Contains "." = name.Contains "." && not (n.Contains "'"))
     let close (a: string) (b: string) =
         // One transposition, or a one-character insert/delete/substitute --
         // enough for `pii`/`pi` and `metre`/`meter`, tight enough that an

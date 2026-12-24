@@ -72,11 +72,6 @@ function station(o: Int64) -> Int64 = 2 * o
 
 // ============================================================================
 // 1. The model and its derivatives.
-//
-// The elementwise maps in this section would read better as lifted arithmetic
-// (`x + h * k`). They must stay maps: inside a function given to `ad.grad`, a
-// lifted intermediate array compiles and yields a gradient of ZERO (gap
-// register G834), and `ad.jvp` refuses one that is read by element (G832).
 // ============================================================================
 function tendency(x: State, f: Float64) -> State = {
     let dxdt = method_for(range<Site>) <@> lambda(i: Site) ->
@@ -84,27 +79,19 @@ function tendency(x: State, f: Float64) -> State = {
     dxdt
 }
 
-function nudge(x: State, h: Float64, k: State) -> State = {
-    let moved = method_for(range<Site>) <@> lambda(i: Site) -> x(i) + h * k(i) |> compute
-    moved
-}
-
 /// One RK4 step: six hours.
 function step(x: State, f: Float64) -> State = {
     let k1 = tendency(x, f)
-    let k2 = tendency(nudge(x, 0.5 * DT, k1), f)
-    let k3 = tendency(nudge(x, 0.5 * DT, k2), f)
-    let k4 = tendency(nudge(x, DT, k3), f)
-    let y = method_for(range<Site>) <@> lambda(i: Site) ->
-        x(i) + (DT / 6.0) * (k1(i) + 2.0 * k2(i) + 2.0 * k3(i) + k4(i)) |> compute
-    y
+    let k2 = tendency(x + 0.5 * DT * k1, f)
+    let k3 = tendency(x + 0.5 * DT * k2, f)
+    let k4 = tendency(x + DT * k3, f)
+    x + (DT / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
 }
 
 /// <w, step(x, f)>. Its gradient in x IS the adjoint model applied to w.
 function pairing(x: State, f: Float64, w: State) -> Float64 = {
     let y = step(x, f)
-    let terms = method_for(range<Site>) <@> lambda(i: Site) -> w(i) * y(i) |> compute
-    reduce(terms, (+))
+    reduce(w * y, (+))
 }
 
 /// Tangent-linear model: how the perturbation v of x evolves over one step.

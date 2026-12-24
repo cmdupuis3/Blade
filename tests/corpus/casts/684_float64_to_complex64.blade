@@ -1,0 +1,17 @@
+// TEST: Float64 To Complex64 Rounds The Real Part
+// Gap G810: a value, an array, a literal and an expression.
+let x: Float64 = 1.1
+let one = Complex64(x)
+let sum = Complex64(x * 2.0 + 1.0)
+let xs: Array<Float64 like Idx<2>> = [1.5, 2.25]
+let many = Complex64(xs)
+let scaled = Complex64(xs * 2.0) + Complex64(1.0)
+function lift(v: Float64) -> Complex64 = Complex64(v)
+let called = lift(2.5)
+// 1.1 as a Float32, not as a Float64
+let rounded = one == Complex64(Float32(x))
+// EXPECT: sum = (3.2, 0.0)
+// EXPECT: many = [(1.5, 0.0), (2.25, 0.0)]
+// EXPECT: scaled = [(4.0, 0.0), (5.5, 0.0)]
+// EXPECT: called = (2.5, 0.0)
+// EXPECT: rounded = true

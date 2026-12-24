@@ -1121,7 +1121,9 @@ type Subst() =
 
     /// Instantiation: `toId` (the copy of `fromId`) is the element cast of
     /// `remap source` -- the call's copy of the source variable.
-    member _.CopyElemCast(fromId: int, toId: int, remap: int -> int) =
+    member this.CopyElemCast(fromId: int, toId: int, remap: int -> int) =
+        // (a source as it stands now, for CopyDerived's reason: `gt(z)` bound its copy of gt's parameter to z)
+        let remap (src: int) = remap (match IR.stripUnits (this.Resolve (IRTInfer src)) with IRTInfer l -> l | _ -> src)
         match Map.tryFind fromId elemCasts with
         | Some (src, tgt) ->
             let src' = remap src
@@ -1645,8 +1647,14 @@ let indexPairIncompatible (i1: IRIndexType) (i2: IRIndexType) : bool =
     // EXTENTS -- the BASE extent inside the marker is still not compared.
     let wreathLevels (ix: IRIndexType) =
         match ix.Extent with
-        | IROrbitClass (levels, _) -> Some levels
+        | IROrbitClass (levels, _, _) -> Some levels
         | _ -> None
+    // Two classes over differently named axes are different spaces, as `SymIdx`
+    // over them is.
+    let wreathBaseMismatch =
+        match orbitBaseTag i1, orbitBaseTag i2 with
+        | Some a, Some b -> a <> b
+        | _ -> false
     let wreathMismatch =
         match wreathLevels i1, wreathLevels i2 with
         | Some l1, Some l2 -> l1 <> l2
@@ -1657,6 +1665,7 @@ let indexPairIncompatible (i1: IRIndexType) (i2: IRIndexType) : bool =
         | _ -> false
     indexRankDiffers i1 i2 ||
     wreathMismatch ||
+    wreathBaseMismatch ||
     match i1.Tag, i2.Tag with
     | Some (BlockSpecTag (s1, n1)), Some (BlockSpecTag (s2, n2)) ->
         s1 <> s2 || (match n1, n2 with
@@ -1788,7 +1797,13 @@ let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
         when (match subst.Resolve inner |> stripTagAnnotation with
               | IRTInfer id2 -> id2 = id
               | _ -> false) -> Ok ()
+    // A value whose UNIT is open (UnitSig.Open) shares its number type with what it
+    // meets, not its unit: `x * h` meeting a `Float64<area>`, or `x + h` beside `x`,
+    // says `x` is a Float64 and leaves its unit to the cells.
+    | IRTUnitAnnotated (inner, u), other when u.Open -> unify subst inner (IR.dropElemUnits other)
+    | other, IRTUnitAnnotated (inner, u) when u.Open -> unify subst (IR.dropElemUnits other) inner
     | IRTInfer id, ty | ty, IRTInfer id ->
+        let ty = IR.dropOpenUnits ty
         if occursIn id ty then Error (TypeMismatchErr "Infinite type detected")
         else
             // A var-to-var bind must carry the HM-polymorphic flag to the

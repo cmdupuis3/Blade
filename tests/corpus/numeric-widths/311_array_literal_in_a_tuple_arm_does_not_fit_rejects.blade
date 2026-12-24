@@ -1,0 +1,4 @@
+// TEST: an array literal in a tuple arm that does not fit the other arm's Float32 is refused (G814) (rejects)
+let xs: Array<Float32 like Idx<2>> = [0.1, 0.2]
+let a = if xs(0) > 0.05 then (xs, 1) else ([0.3, 1e100], 2)
+// ERROR: BL3020

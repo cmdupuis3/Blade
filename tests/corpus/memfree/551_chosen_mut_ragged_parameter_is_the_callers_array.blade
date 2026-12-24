@@ -1,0 +1,20 @@
+// TEST: Memfree Chosen Mut Ragged Parameter Is The Callers Array
+// The ragged twin of memfree/550: the arm that names a `mut` parameter hands back
+// the caller's array, so the write after the call shows in the result.
+function chosen(up: Bool, a: mut Array<Float64 like Idx<2>, RaggedIdx<_>>) = {
+    let b: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[4.0], [5.0, 6.0]]
+    if up then a else b
+}
+function read_only(up: Bool, a: Array<Float64 like Idx<2>, RaggedIdx<_>>) = {
+    let b: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[4.0], [5.0, 6.0]]
+    if up then a else b
+}
+function run() -> Float64 = {
+    let mut x: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    let p = chosen(true, x)
+    let q = read_only(true, x)
+    x(1, 1) = 1000.0
+    p(1, 1) + q(1, 1) + chosen(false, x)(1, 1)
+}
+let shown = run()
+// EXPECT: shown = 1009.0

@@ -583,14 +583,22 @@ let private generalizeArrowLetLambdas (elsewhere: string -> (string * Located<De
 /// selective import, which brings none of them into scope, is given a
 /// synthetic qualified one, `hiddenAliasOf`), so it reads what the lambda
 /// reads. The types, index types, structs and constructors its text names are
-/// qualified the same way (`Lib.I`, G565: `qualifiedText`); a text with a name
-/// that has no qualified spelling (a unit, a type variable, an extent computed
-/// inside a type) is left to the unspliced reading there.
+/// qualified the same way (`Lib.I`, G565: `qualifiedText`), and so are its units
+/// and the statics its types read (G730); a type variable is renamed. A text with
+/// a type that means something only at home (crossingTypesOf) is left to the
+/// unspliced reading there.
 type private CrossingTypes =
     { /// The module's types a text may name through an import, and the
       /// constructors of its sum types.
       Types: Set<string>
-      Ctors: Set<string> }
+      Ctors: Set<string>
+      /// The units a type of this module may name: its own and those its imports bring.
+      Units: Set<string>
+      /// Its `let static` names, which a bound or an extent in a type may read.
+      Statics: Set<string>
+      /// Every other name a type of this module may mean something by: a type it
+      /// declares that does not cross, or one it imports.
+      Others: Set<string> }
 
 type private ExportedLambda =
     { /// The lambda as its own module spells it.
@@ -626,17 +634,24 @@ let private hiddenAliasOf (owner: QualifiedName) : string = String.concat "." ow
 
 /// The types of a module that mean the same read through an import of it (G565):
 /// those the checker holds as a finished definition (TypeEnv.TypeDefs, exported
-/// under the type's identity). Fail closed on what a definition loses or reads
-/// again where it is used: a `min=` / `max=` bound (kept in the declaring
-/// module's surface alias only), a dependent, product, ragged or chunked index
+/// under the type's identity), and those whose bounds or constraints read only
+/// the module's statics (exportedTypeTexts). Fail closed on what a definition
+/// reads again where it is used: a dependent, product, ragged or chunked index
 /// (its body is lowered at each use), an extent that is not static, a generic
-/// type, a `static struct` (its solution set belongs to its module's statics),
-/// a struct with constraints, a mutual group.
-let private crossingTypesOf (decls: Located<Decl> list) : CrossingTypes =
+/// type, a mutual group.
+let private crossingTypesOf (units: Set<string>) (importedNames: Set<string>) (decls: Located<Decl> list) : CrossingTypes =
     let statics =
         decls |> List.collect (fun d -> match d.Value with DeclStatic b -> patternNames b.Pattern | _ -> []) |> Set.ofList
     let fixedValue (e: Expr) = Set.isSubset (collectFreeVars Set.empty e) statics
-    decls |> List.fold (fun (acc: CrossingTypes) d ->
+    let foldable = StaticEval.knownBuiltinNames ()
+    // a bound or a constraint reads the type's fields and the module's statics
+    // (exportedTypeTexts folds them or reads them through the module)
+    let constraintText (fields: FieldDecl list) (e: Expr) =
+        Set.isSubset (StaticEval.collectFreeNames e) (Set.unionMany [ statics; foldable; fields |> List.map _.Name |> Set.ofList ])
+    let boundText fields (b: FieldBound) = [ b.Lo; b.Hi ] |> List.choose id |> List.forall (constraintText fields)
+    let declared = decls |> List.collect (fun d -> match d.Value with DeclType _ -> introducedNames d.Value | _ -> []) |> Set.ofList
+    let crossing =
+      decls |> List.fold (fun (acc: CrossingTypes) d ->
         let rec finished (t: TypeExpr) =
             match t with
             | TyInt32 | TyInt64 | TyFloat32 | TyFloat64 | TyComplex64 | TyComplex128 | TyBool | TyString -> true
@@ -646,14 +661,18 @@ let private crossingTypesOf (decls: Located<Decl> list) : CrossingTypes =
             | TySymIdx (_, SymBaseExtent e) | TyAntisymIdx (_, SymBaseExtent e) -> fixedValue e
             | TyArray (el, ixs) -> finished el && ixs |> List.forall finished
             | TyTuple ts -> ts |> List.forall finished
+            | TyBounded (inner, lo, hi) -> finished inner && [ lo; hi ] |> List.choose id |> List.forall fixedValue
             | _ -> false
         match d.Value with
         | DeclType (TyDeclAlias (n, [], body)) when finished body -> { acc with Types = acc.Types.Add n }
-        | DeclType (TyDeclStruct (n, [], fields, [], false)) when fields |> List.forall _.Bound.IsNone ->
+        | DeclType (TyDeclStruct (n, [], fields, constraints, _))
+                when fields |> List.forall (fun f -> f.Bound |> Option.forall (boundText fields))
+                     && constraints |> List.forall (constraintText fields) ->
             { acc with Types = acc.Types.Add n }
         | DeclType (TyDeclSum (n, [], variants)) ->
-            { Types = acc.Types.Add n; Ctors = variants |> List.fold (fun s v -> Set.add v.Name s) acc.Ctors }
-        | _ -> acc) { Types = Set.empty; Ctors = Set.empty }
+            { acc with Types = acc.Types.Add n; Ctors = variants |> List.fold (fun s v -> Set.add v.Name s) acc.Ctors }
+        | _ -> acc) { Types = Set.empty; Ctors = Set.empty; Units = units; Statics = statics; Others = Set.empty }
+    { crossing with Others = Set.union declared importedNames - crossing.Types }
 
 /// The lambda's text as a module that imports its own spells it: every type,
 /// struct and constructor of `crossing` in a type or pattern position is read
@@ -667,15 +686,70 @@ let private qualifiedText (crossing: CrossingTypes) (through: string) (lambda: E
     let refuse (x: 'a) : 'a = ok <- false; x
     let qualified (n: string) = named <- true; $"{through}.{n}"
     let closed (e: Expr) = Set.isEmpty (collectFreeVars Set.empty e)
+    // names the text binds: a type inside it may mean one of them
+    let bound = System.Collections.Generic.HashSet<string>()
+    let rec binders (e: Expr) =
+        Blade.Unfold.mapExprPre (fun x ->
+            (match x.Kind with
+             | ExprKind.ExprLambda (ps, _, _) -> for p in ps do bound.Add p.Name |> ignore
+             | ExprKind.ExprLet (b, _) -> bound.UnionWith (patternNames b.Pattern)
+             | ExprKind.ExprBlock (stmts, _) ->
+                 for s in stmts do
+                     match unwrapStmt s with
+                     | StmtLet b -> bound.UnionWith (patternNames b.Pattern)
+                     | StmtForIn (v, _, _) -> bound.Add v |> ignore
+                     | _ -> ()
+             | ExprKind.ExprMatch (_, cases) -> for c in cases do bound.UnionWith (patternNames c.Pattern)
+             | ExprKind.ExprRecArray def ->
+                 bound.UnionWith (def.Name :: def.PrefixVar :: def.StepVar :: def.StepRest @ (def.SeedArm |> Option.map fst |> Option.toList))
+             | _ -> ())
+            None) e |> ignore
+    binders lambda
+    // an expression inside a type: its names are the module's statics
+    let staticRead (e: Expr) : Expr =
+        let free = collectFreeVars Set.empty e
+        if not (Set.isSubset free crossing.Statics) || free |> Set.exists bound.Contains then refuse e
+        elif free.IsEmpty then e
+        else
+            named <- true
+            Blade.Unfold.substFree (free |> Seq.map (fun n -> (n, inheritSpan e (ExprKind.ExprField (inheritSpan e (ExprKind.ExprVar through), n)))) |> Map.ofSeq) e
+    // `T` of `lambda(x: T, y: T)`: a name that is nothing else in the module. It is
+    // renamed, for the importer may have a type or a unit of that name.
+    let isTypeVar (n: string) =
+        n.Substring 1 |> Seq.forall System.Char.IsDigit
+        && not (crossing.Types.Contains n || crossing.Units.Contains n || crossing.Others.Contains n)
+    let typeVar (n: string) = named <- true; $"{n}'"
+    let rec unit (u: UnitExpr) : UnitExpr =
+        match u with
+        | UnitNamed n when crossing.Units.Contains n -> UnitNamed (qualified n)
+        | UnitNamed _ -> refuse u
+        | UnitMul (a, b) -> UnitMul (unit a, unit b)
+        | UnitDiv (a, b) -> UnitDiv (unit a, unit b)
+        | UnitPow (a, n) -> UnitPow (unit a, n)
+        | UnitOne | UnitScaleLit _ -> u
+    let unitArg (t: TypeExpr) : TypeExpr option =
+        match t with
+        | TyNamed (n, []) when crossing.Units.Contains n -> Some (TyNamed (qualified n, []))
+        | TyVar (n, k) when crossing.Units.Contains n -> Some (TyVar (qualified n, k))
+        | TyUnitExpr u -> Some (TyUnitExpr (unit u))
+        | _ -> None
     let rec ty (t: TypeExpr) : TypeExpr =
         match t with
+        | TyNamed (n, [ arg ]) when (isBuiltinScalar n || isTypeVar n) && (unitArg arg).IsSome ->
+            TyNamed ((if isBuiltinScalar n then n else typeVar n), [ (unitArg arg).Value ])
+        // (a bare unit is read before a type of that name: lowerTypeExpr)
+        | TyNamed (n, []) when crossing.Units.Contains n -> TyNamed (qualified n, [])
+        | TyNamed (n, []) when isTypeVar n -> TyNamed (typeVar n, [])
+        | TyVar (n, k) when isTypeVar n -> TyVar (typeVar n, k)
+        | TyAbstractArray (inner, rank, sym) when closed rank -> TyAbstractArray (ty inner, rank, sym)
+        | TyBounded (inner, lo, hi) -> TyBounded (ty inner, Option.map staticRead lo, Option.map staticRead hi)
+        | TyIdx e -> TyIdx (staticRead e)
         | TyInt32 | TyInt64 | TyFloat32 | TyFloat64 | TyBool | TyRaggedIdxOpaque -> t
         | TyNamed (n, []) when isBuiltinScalar n -> t
         | TyNamed (n, []) when crossing.Types.Contains n -> TyNamed (qualified n, [])
         // the position type of an index (`Nat<I>`)
         | TyNamed (("Nat" | "Int32" | "Int64") as n, [ TyNamed (i, []) ]) when crossing.Types.Contains i ->
             TyNamed (n, [ TyNamed (qualified i, []) ])
-        | TyIdx { Kind = ExprKind.ExprLit (LitInt _) } -> t
         | TyArray (el, ixs) -> TyArray (ty el, List.map ty ixs)
         | TyTuple ts -> TyTuple (List.map ty ts)
         | _ -> refuse t
@@ -720,7 +794,7 @@ let private qualifiedText (crossing: CrossingTypes) (through: string) (lambda: E
         | ExprKind.ExprHalo (inner, offsets) when closed offsets -> re (ExprHalo (ty inner, offsets))
         | ExprKind.ExprStruct (n, fields, spread) when crossing.Types.Contains n ->
             re (ExprStruct (qualified n, fields |> List.map (fun (f, v) -> (f, text v)), Option.map text spread))
-        | ExprKind.ExprHalo _ | ExprKind.ExprStruct _ | ExprKind.ExprRecArray _ | ExprKind.ExprQualified _ | ExprKind.ExprStatic _
+        | ExprKind.ExprHalo _ | ExprKind.ExprStruct _ | ExprKind.ExprQualified _ | ExprKind.ExprStatic _
         | ExprKind.ExprAlign (_, Some { Boundary = Ast.BoundaryMode.BndPad _ }) -> refuse None
         | ExprKind.ExprTyped (e, t) -> re (ExprTyped (text e, ty t))
         | ExprKind.ExprLambda (ps, wc, body) ->
@@ -738,6 +812,128 @@ let private qualifiedText (crossing: CrossingTypes) (through: string) (lambda: E
     let spelled = text lambda
     if ok then Some (spelled, named) else None
 
+/// The names a module's types may use: its units, its own and those its imports
+/// bring (an importer gets them all), and the types it declares or imports.
+type private ModuleTypeNames = { Units: Set<string>; Types: Set<string> }
+
+let private importedTypeNames (known: Map<string, ModuleTypeNames>) (modul: ModuleDecl) : ModuleTypeNames =
+    modul.Decls |> List.fold (fun acc d ->
+        match d.Value with
+        | DeclUnit u -> { acc with Units = acc.Units.Add u.Name }
+        | DeclType _ -> { acc with Types = Set.union acc.Types (Set.ofList (introducedNames d.Value)) }
+        | DeclImport (qn, style) ->
+            let brought = Map.tryFind (String.concat "." qn) known |> Option.defaultValue { Units = Set.empty; Types = Set.empty }
+            (match style with
+             | ImportQualified _ -> { Units = Set.union acc.Units brought.Units; Types = Set.union acc.Types brought.Types }
+             | ImportSelective names ->
+                 let names = Set.ofList names
+                 { Units = Set.union acc.Units (Set.intersect names brought.Units)
+                   Types = Set.union acc.Types (names - brought.Units) })
+        | _ -> acc) { Units = Set.empty; Types = Set.empty }
+
+/// What a checked module exports of the texts its types carry (TypeModuleExport).
+type private ExportedTypeTexts =
+    { Defs: Map<string, TypeDefInfo>
+      Aliases: Map<string, TypeExpr>
+      Structs: Map<string, StaticEval.StructStaticInfo>
+      Reads: Map<string, VarInfo> }
+
+/// A constraint, or a `min=` / `max=` bound, is an expression its type carries to
+/// every use, so an importer types it in ITS scope: `where b <= lo` read the
+/// importer's own `lo`, or none. Here each variable of the module it names is read
+/// through the module (`Lib'.lo`, as a spliced lambda's are), and the static ones
+/// of a `static struct` are folded (it is enumerated, not run).
+let private exportedTypeTexts (env: TypeEnv) (owner: QualifiedName) : ExportedTypeTexts =
+    let through = hiddenAliasOf owner
+    let mutable reads : Map<string, VarInfo> = Map.empty
+    let read (at: Expr) (name: string) =
+        let key = $"{through}.{name}"
+        reads <- Map.add key env.Variables[name] reads
+        inheritSpan at (ExprKind.ExprField (inheritSpan at (ExprKind.ExprVar through), name))
+    // a qualified name of this module's own imports (`Math.pi`), and one that is
+    // already read through its module
+    let qualified (e: Expr) =
+        e |> Blade.Unfold.mapExprPre (fun x ->
+            match x.Kind with
+            | ExprKind.ExprField ({ Kind = ExprKind.ExprVar q }, n) when env.Variables.ContainsKey $"{q}.{n}" ->
+                if q.EndsWith "'" then
+                    reads <- Map.add $"{q}.{n}" env.Variables[$"{q}.{n}"] reads
+                    Some x
+                else Some (read x $"{q}.{n}")
+            | _ -> None)
+    let home (locals: Set<string>) (e: Expr) : Expr =
+        let e = qualified e
+        let names = collectFreeVars Set.empty e |> Set.filter (fun n -> not (locals.Contains n) && env.Variables.ContainsKey n)
+        Blade.Unfold.substFree (names |> Seq.map (fun n -> (n, read e n)) |> Map.ofSeq) e
+    let own = env.LocalTypeNames |> Map.toList
+    let ownIdents = own |> List.map snd |> Set.ofList
+    let defs =
+        env.TypeDefs |> Map.map (fun _ info ->
+            match info with
+            | TDIStruct (ident, ps, fields, constraints) when not constraints.IsEmpty ->
+                let read = if ownIdents.Contains ident then home (fields |> List.map fst |> Set.ofList) else qualified
+                TDIStruct (ident, ps, fields, constraints |> List.map read)
+            | _ -> info)
+    // the bounds of an alias; the types around them are read from TypeDefs
+    let rec bounds (t: TypeExpr) : TypeExpr option =
+        match resolveSurfaceAlias env 8 t with
+        | TyArray (elem, ixs) -> bounds elem |> Option.map (fun elem -> TyArray (elem, ixs))
+        | TyBounded (inner, lo, hi) -> Some (TyBounded (inner, Option.map (home Set.empty) lo, Option.map (home Set.empty) hi))
+        | _ -> None
+    let aliases =
+        own |> List.choose (fun (source, ident) ->
+            if env.SurfaceAliases.ContainsKey ident then bounds (TyNamed (source, [])) |> Option.map (fun b -> (ident, b))
+            else None)
+        |> Map.ofList
+    let foldable = StaticEval.knownBuiltinNames ()
+    // None = it reads something with no literal (a static function): the struct
+    // is then no index type in an importer, which refuses `range<..>` of it
+    let foldedDomain (info: StaticEval.StructStaticInfo) : StaticEval.StructStaticInfo option =
+        let fields = Set.ofList info.Fields
+        let literal (v: int64) =
+            let magnitude (n: int64) = mkExpr noSpan (ExprKind.ExprLit (LitInt n))
+            if v < 0L then mkExpr noSpan (ExprKind.ExprUnaryOp (OpNeg, magnitude (-v))) else magnitude v
+        let literals =
+            env.StaticValues |> Map.toSeq
+            |> Seq.choose (fun (n, v) ->
+                match v with
+                | _ when fields.Contains n -> None
+                | StaticEval.SVInt k -> Some (n, literal k)
+                | StaticEval.SVInt32 k -> Some (n, literal (int64 k))
+                | StaticEval.SVFloat f -> Some (n, mkExpr noSpan (ExprKind.ExprLit (LitFloat f)))
+                | StaticEval.SVBool b -> Some (n, mkExpr noSpan (ExprKind.ExprLit (LitBool b)))
+                | _ -> None)
+            |> Map.ofSeq
+        let mutable closed = true
+        let fold (e: Expr) =
+            let e = Blade.Unfold.substFree literals e
+            if not (Set.isSubset (StaticEval.collectFreeNames e) (Set.union fields foldable)) then closed <- false
+            e
+        let axis (t: TypeExpr) =
+            match t with
+            | TyNamed ("Nat", [ TyNamed (a, []) ]) ->
+                (match env.LocalTypeNames.TryFind a |> Option.orElse (env.ImportedTypeNames.TryFind a) with
+                 | Some ident -> TyNamed ("Nat", [ TyNamed (ident, []) ])
+                 | None -> t)
+            | _ -> t
+        let folded =
+            { info with
+                Conjuncts = List.map fold info.Conjuncts
+                Declared = List.map fold info.Declared
+                FieldDecls =
+                    info.FieldDecls |> List.map (fun f ->
+                        { f with
+                            Type = axis f.Type
+                            Bound = f.Bound |> Option.map (fun b -> { b with Lo = Option.map fold b.Lo; Hi = Option.map fold b.Hi }) }) }
+        if closed then Some folded else None
+    let structs =
+        own |> List.choose (fun (source, ident) ->
+            match Map.tryFind source env.StructStatics, Map.tryFind ident env.TypeDefs with
+            | Some info, Some (TDIStruct (_, _, _, _)) when info.IsStatic -> foldedDomain info |> Option.map (fun i -> (ident, i))
+            | _ -> None)
+        |> Map.ofList
+    { Defs = defs; Aliases = aliases; Structs = structs; Reads = reads }
+
 /// One module of the pass. `exported`: what the modules before it export, by
 /// module and name. Returns the module's declarations and its own exports.
 /// `defaulted`: per module, the callables it exports that take a DEFAULT
@@ -745,6 +941,7 @@ let private qualifiedText (crossing: CrossingTypes) (through: string) (lambda: E
 let private instantiateModuleLambdaKernels (elsewhere: string -> (string * Located<Decl> list) list)
                                            (exported: Map<string, Map<string, ExportedLambda>>)
                                            (defaulted: Map<string, Set<string>>)
+                                           (typeNames: Map<string, ModuleTypeNames>)
                                            (modul: ModuleDecl)
                                            : Located<Decl> list * Map<string, ExportedLambda> * Set<string> =
     let imports, decls = modul.Imports, modul.Decls
@@ -857,7 +1054,8 @@ let private instantiateModuleLambdaKernels (elsewhere: string -> (string * Locat
                     | _ -> None) lambda
             not (known && (Set.intersect imported (collectFreeVars Set.empty rest) |> Set.forall plain)))
     let arr = List.toArray decls
-    let crossing = crossingTypesOf decls
+    let brought = importedTypeNames typeNames modul
+    let crossing = crossingTypesOf brought.Units (brought.Types - brought.Units) decls
     // A splice must not detach an application from the one lambda value
     // retained by an alias, argument, tuple member or capture (formalism 4.3).
     // Erase only the kernel occurrences this pass can actually replace, then
@@ -1089,10 +1287,12 @@ let private instantiateModuleLambdaKernels (elsewhere: string -> (string * Locat
 let private instantiateLetLambdaKernels (program: Program) : Program =
     let elsewhere = usesElsewhere program
     let modules, _ =
-        program.Modules |> List.mapFold (fun (exported, defaulted) m ->
+        program.Modules |> List.mapFold (fun (exported, defaulted, typeNames) m ->
             let key = String.concat "." m.Name
-            let decls, exports, withDefaults = instantiateModuleLambdaKernels (elsewhere m) exported defaulted m
-            { m with Decls = decls }, (Map.add key exports exported, Map.add key withDefaults defaulted)) (Map.empty, Map.empty)
+            let decls, exports, withDefaults = instantiateModuleLambdaKernels (elsewhere m) exported defaulted typeNames m
+            { m with Decls = decls },
+            (Map.add key exports exported, Map.add key withDefaults defaulted, Map.add key (importedTypeNames typeNames m) typeNames))
+            (Map.empty, Map.empty, Map.empty)
     { program with Modules = modules }
 
 // ---- THE NEVER-WRITTEN PROOF: what one declaration's text says --------------
@@ -2040,12 +2240,14 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
                 let e' = bindVarSimple funcDecl.Name funcVarId funcType e
                 // Stash the AST so lowerIndexTypeList can inline the body when
                 // this function appears in an eta-reduced DepIdx position.
-                { e' with StaticFunctions = Map.add funcDecl.Name funcDecl e'.StaticFunctions }
+                { e' with StaticFunctions = Map.add funcDecl.Name funcDecl e'.StaticFunctions
+                          ForwardStatics = Map.add funcDecl.Name funcVarId e'.ForwardStatics }
             | DeclStatic binding ->
                 let name = match binding.Pattern.Kind with PatternKind.PatVar n -> n | _ -> "_"
                 let varId = e.Shared.Builder.FreshId()
-                bindVarSimple name varId (e.Shared.Subst.Fresh()) e
-            | _ -> e) env
+                let e' = bindVarSimple name varId (e.Shared.Subst.Fresh()) e
+                { e' with ForwardStatics = Map.add name varId e'.ForwardStatics }
+            | _ -> e) { env with ForwardStatics = Map.empty }
     
     let mutable currentEnv = preEnv
     let mutable decls = []
@@ -2397,7 +2599,7 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
                    Positions = assignedVars
                    // (a copy: Positions grows during zonk)
                    Assigned = System.Collections.Generic.HashSet<IRId>(assignedVars)
-                   LabelOrdinals = labelOrdinalParams isLabelType assignedVars typedModule
+                   LabelOrdinals = System.Collections.Generic.HashSet<IRId>()
                    IsCompilerName = currentEnv.Shared.Builder.IsCompilerName
                    Proven = System.Collections.Generic.HashSet<IRId>()
                    DataVars = System.Collections.Generic.HashSet<IRId>()
@@ -2435,6 +2637,10 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
                                  | None -> None)
                             | _ -> None)
                        | _ -> None }
+        // (read under the context above: a compound range's coordinates are
+        // named by its KeyedAxes)
+        subscriptGuardCtx.Value |> Option.iter (fun ctx ->
+            ctx.LabelOrdinals.UnionWith (labelOrdinalParams isLabelType assignedVars typedModule))
         try zonkModule currentEnv.Shared.Subst typedModule
         finally subscriptGuardCtx.Value <- saved
     // Late direct-application rank check, on the zonked tree -- see
@@ -2683,17 +2889,21 @@ let checkProgram (written: System.Collections.Generic.HashSet<string>) (program:
             finalEnv.LocalTypeNames.ContainsKey k || finalEnv.ImportedTypeNames.ContainsKey k
         let isCtorScopeKey (k: string) =
             finalEnv.LocalCtorNames.ContainsKey k || finalEnv.ImportedCtorNames.ContainsKey k
+        let typeTexts = exportedTypeTexts finalEnv modul.Name
         let export : TypeModuleExport = {
             Variables = finalEnv.Variables |> Map.filter (fun k _ -> not (k.Contains(".")))
             TypeDefs =
-                finalEnv.TypeDefs |> Map.filter (fun k _ ->
+                typeTexts.Defs |> Map.filter (fun k _ ->
                     Blade.Types.TypeOrigins.isQualified k || (not (k.Contains(".")) && not (isScopeKey k)))
             VariantTags =
                 finalEnv.VariantTags |> Map.filter (fun k _ ->
                     Blade.Types.TypeOrigins.isQualified k || (not (k.Contains(".")) && not (isCtorScopeKey k)))
             TypeNames = finalEnv.LocalTypeNames
             CtorNames = finalEnv.LocalCtorNames
-            Units = finalEnv.Units
+            Units = finalEnv.Units |> Map.filter (fun k _ -> not (k.Contains "."))
+            SurfaceAliases = typeTexts.Aliases
+            StructStatics = typeTexts.Structs
+            HomeReads = typeTexts.Reads
             StaticFunctions = finalEnv.StaticFunctions |> Map.filter (fun k _ -> not (k.Contains(".")))
             StaticValues = finalEnv.StaticValues |> Map.filter (fun k _ -> not (k.Contains(".")))
         }
@@ -2715,7 +2925,6 @@ let checkProgram (written: System.Collections.Generic.HashSet<string>) (program:
     let warnings = env.Shared.Warnings |> Seq.toList
     // G190 (c): the declared `mut` positions, for lowering's storage check
     Blade.Types.MutParamTable.publish env.Shared.MutParamPositions
-    Blade.Types.DeclaredLengthTable.publish env.Shared.DeclaredLengths
     ({ Modules = List.map fst finished; DerivedTypeVars = env.Shared.Subst.OpenDerivedVars }, env.Shared.Builder, allErrors, warnings)
 
 // 13. Public Entry Point
@@ -2960,58 +3169,12 @@ let private emptyDimensionErrors (program: Program) : CompileError list =
     // module that defines them: an imported name is the value its own module
     // gave it, an imported static function is evaluated over that module's
     // statics, and only a module before this one is known, as in checkModule.
-    let staticsOf = System.Collections.Generic.Dictionary<string, Lazy<(StaticEval.StaticEnv * Set<string>) option>>()
-    let foldStatics (m: ModuleDecl) : Lazy<(StaticEval.StaticEnv * Set<string>) option> =
-        let imports =
-            m.Decls |> List.choose (fun d ->
-                match d.Value with
-                | DeclImport (qname, style) ->
-                    (match staticsOf.TryGetValue (String.concat "." qname) with
-                     | true, from -> Some (qname, style, from)
-                     | _ -> None)
-                | _ -> None)
+    let staticsOf = System.Collections.Generic.Dictionary<string, StaticEval.FoldedStatics>()
+    let foldStatics (m: ModuleDecl) : StaticEval.FoldedStatics =
+        // (the modules folded so far: a later one is not this module's to read)
+        let before = staticsOf |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq
         lazy (
-            // A name two imports bring, or an import and this module, is not
-            // this module's to read: no import of it is followed.
-            let own =
-                m.Decls |> List.collect (fun d ->
-                    match d.Value with
-                    | DeclLet b | DeclStatic b -> Blade.Unfold.patternBinders b.Pattern |> Set.toList
-                    | DeclFunction f -> [ f.Name ]
-                    | _ -> []) |> Set.ofList
-            let aliasOf (qname: QualifiedName) (alias: Ident option) = alias |> Option.defaultWith (fun () -> List.last qname)
-            let brought =
-                m.Decls |> List.collect (fun d ->
-                    match d.Value with
-                    | DeclImport (qname, ImportQualified alias) -> [ aliasOf qname alias ]
-                    | DeclImport (_, ImportSelective names) -> names
-                    | _ -> []) |> List.countBy id |> Map.ofList
-            let single (n: string) = not (own.Contains n) && Map.tryFind n brought = Some 1
-            let entries =
-                imports |> List.collect (fun (qname, style, from) ->
-                    match from.Value with
-                    | None -> []
-                    | Some (lib, libWrapped) ->
-                        match style with
-                        | ImportSelective names -> names |> List.filter single |> List.map (fun n -> (n, n, lib, libWrapped))
-                        | ImportQualified alias when single (aliasOf qname alias) ->
-                            let prefix = aliasOf qname alias
-                            Seq.append (Map.keys lib.Values) (Map.keys lib.Functions) |> Seq.filter (fun k -> not (k.Contains "."))
-                            |> Seq.map (fun k -> ($"{prefix}.{k}", k, lib, libWrapped)) |> Seq.toList
-                        | ImportQualified _ -> [])
-            let table (read: string -> StaticEval.StaticEnv -> 'v option) =
-                entries |> List.choose (fun (key, n, lib, _) -> read n lib |> Option.map (fun v -> (key, v))) |> Map.ofList
-            let nothing = StaticEval.emptyStaticEnv ()
-            let imported : StaticEval.StaticEnv =
-                { nothing with
-                    Values = table (fun n lib -> Map.tryFind n lib.Values)
-                    Widths = table (fun n lib -> Map.tryFind n lib.Widths)
-                    Functions = table (fun n lib -> Map.tryFind n lib.Functions)
-                    // (a function `lib` itself imported keeps its own home)
-                    Homes = table (fun n lib ->
-                                if Map.containsKey n lib.Functions then Some (Map.tryFind n lib.Homes |> Option.defaultValue lib)
-                                else None) }
-            let importedWrapped = entries |> List.choose (fun (key, n, _, wrapped) -> if wrapped.Contains n then Some key else None) |> Set.ofList
+            let imported, importedWrapped = StaticEval.importedStatics (fun n -> Map.tryFind n before) m.Decls
             StaticEval.resolveExactStatics imported m.Decls
             |> Option.map (fun (env, wrapped) -> env, Set.union wrapped importedWrapped))
     let current = ref (lazy None)

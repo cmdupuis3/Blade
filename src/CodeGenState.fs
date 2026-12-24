@@ -334,6 +334,9 @@ type AllocScope = {
     mutable Allocs: TrackedAlloc list
     mutable Escapes: Set<IRId>
     mutable SuppressNames: Set<string>
+    /// The heap tables of lengths emitted while this frame was innermost, by their
+    /// C++ names (emitExtentsTable). A return may hand one on with its array.
+    mutable HeapTables: Set<string>
     mutable CurrentOwner: IRId option
     /// Streamed fiber buffers (`_fb_p*`) DECLARED while this frame was live.
     /// Their C++ names die with the frame's closing brace, so the pop (and the
@@ -487,6 +490,14 @@ type internal EmissionFacts =
       /// prodsum's guard reads this set -- the wave-end review of G249). Installed
       /// by CodeGen's program entries beside reboundVarIds.
       FunctionParamIds: Set<IRId> ref
+      /// The `mut` parameters (Lowering.lentParamIds): what a returned `if` may name
+      /// and hand back as itself, never as a copy (copiedChoice). Installed before
+      /// FreshReturnFacts, by both compiled lanes.
+      LentParamIds: Set<IRId> ref
+      /// The functions (and members of what they return) whose array comes with a
+      /// table of lengths fixed at compile time, though the declared type leaves one
+      /// open (CodeGenExprSupport.computeFixedTableReturns): nobody frees it.
+      FixedTableReturns: Set<IRId * FreshReturnMember option> ref
       /// See the note at `extentsOnlyGroupBysCell` in CodeGenExprSupport.fs.
       ExtentsOnlyGroupBys: Set<IRId> ref
       /// The admitted owned moves, `R -> T`: the assignment `T = R` (R a single-use
@@ -883,6 +894,11 @@ type internal EmissionScope =
       /// The frees of each admitted rebinding literal R, recorded when R's own let
       /// materializes (see KernelMoves).
       mutable KernelMoveFrees: Map<IRId, string list>
+      /// For a let on the chain of an expression block, the names whose own blocks end
+      /// where its block ends (gap G710): in `{ let mut a = ..; let s = sort(xs, k);
+      /// a = s; .. }` nothing reads `a` after the block of `s`, so `a = s` keeps `s` no
+      /// longer than its own let does. Set by the renderers of `a`'s block.
+      mutable BlockTails: Map<IRId, Set<IRId>>
       /// The dense pools the lets of an expression block own (gap G508), by emitted
       /// name: the template arguments of their `deallocate<>`. Such a pool has no
       /// allocation frame, so the owned move (`CodeGenLoopNest.renderOwnedMove`) reads
@@ -929,6 +945,8 @@ let internal newCppEmission () : CppEmission =
             ReboundVarIds = ref Set.empty
             ReboundLocalIds = ref Set.empty
             FunctionParamIds = ref Set.empty
+            LentParamIds = ref Set.empty
+            FixedTableReturns = ref Set.empty
             ExtentsOnlyGroupBys = ref Set.empty
             OwnedMoveAssigns = ref Map.empty
             OwnedMoveRenderer = (fun _ t r _ -> $"{t} = {r}")
@@ -995,6 +1013,7 @@ let internal newCppEmission () : CppEmission =
             InlinePools = Map.empty
             InlineSparsePools = Set.empty
             KernelMoveFrees = Map.empty
+            BlockTails = Map.empty
             StreamedMask = ref Set.empty
             DeferredMask = ref Set.empty } }
 

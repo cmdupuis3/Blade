@@ -1,0 +1,41 @@
+// TEST: Memfree Tables Fixed At Compile Time Are Nobodys
+// A generic function's declared type leaves the length open, but its body may fix it
+// (a literal, a map made for a known argument). Its table of lengths is then static:
+// no copy is made and nobody frees one, also through a tail call, a name or a tuple.
+// The operands here have a table of their own on the heap, freed before the result
+// is read.
+type J = Idx<4>
+type Trips = Idx<40>
+let w: Array<Float64 like J> = [4.0, 1.0, 3.0, 2.0]
+function counted(n: Int64) = Float64(0..n) + 1.0 |> compute
+function f_map(u: Array<Float64 like J>) = u + 1.0 |> compute
+function f_cmp(u: Array<Float64 like J>) = u > 2.0
+function f_sort(u: Array<Float64 like J>) = sort(u, lambda(x) -> 0.0 - x)
+function f_named(u: Array<Float64 like J>) = { let r = u * 2.0 |> compute; r }
+function f_tail(u: Array<Float64 like J>) = f_named(u)
+function g_map(u: T^1) = u + 1.0 |> compute
+function g_tail(u: T^1) = g_map(u)
+function g_lit(u: T^1) -> T^1 = [u(1), u(0)]
+function g_pair(u: T^1) = (u + 1.0 |> compute, g_lit(u))
+function t_sort(k: Int64) = { let a = counted(4); let d = f_sort(a); d }
+function t_map(k: Int64) = { let a = counted(4); let d = f_map(a); d }
+function t_tail(k: Int64) = { let a = counted(4); let d = f_tail(a); d }
+function t_gtail(k: Int64) = { let a = counted(3 + k % 3); let d = g_tail(a); d }
+function t_glit(k: Int64) = { let a = counted(3 + k % 3); let d = g_lit(a); d }
+function t_pair(k: Int64) = { let a = counted(3 + k % 3); let (p, q) = g_pair(a); p(0) + p(2) + q(0) + q(1) }
+function trip(k: Int64) -> Float64 = {
+    let a = counted(4)
+    let c = f_cmp(a)
+    let sorted = t_sort(k)
+    let mapped = t_map(k)
+    let tailed = t_tail(k)
+    let longer = t_gtail(k)
+    let swapped = t_glit(k)
+    let z = if k > 3 then g_tail(w) else g_lit(w)
+    let y = if k > 3 then g_tail(a) else g_lit(w)
+    let own = sorted(1) + mapped(3) + tailed(0) + longer(2) + swapped(1)
+    own + t_pair(k) + z(0) + y(1) + Float64(Int64(c(3)))
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let total = reduce(cells, (+))
+// EXPECT: total = 1308.0

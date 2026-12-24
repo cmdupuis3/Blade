@@ -429,6 +429,10 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRCallable.Parallelism", ChInert; "IRCallable.CudaBlockSize", ChInert; "IRCallable.Captures", ChContainer;
       // IRParam
       "IRParam.Type", ChCallable; "IRParam.Index", ChInert; "IRParam.VarId", ChBinder;
+      // (the lengths a written type states: numbers and tuple positions)
+      "IRParam.Stated", ChInert;
+      // StatedLength
+      "StatedLength.Path", ChInert; "StatedLength.Axis", ChInert;
       // CaptureInfo
       "CaptureInfo.Id", ChCallable; "CaptureInfo.Type", ChCallable;
       // IRBinding

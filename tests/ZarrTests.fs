@@ -513,11 +513,12 @@ let runZarrTests () =
         elif Blade.Tests.Runner.isSkipNote e then SkipLines.skipf "  SKIP %s: %s" what e
         else check ($"{what}: baseline builds and runs") false e
 
-    // Fixture stores live under tests/fixtures/zarr_stores/ (not the repo root).
+    // The stores this block writes live under generated_cpp_tests/zarr_stores/,
+    // outside the tracked tree (gap G813: a run rewrote tracked files).
     // The SAME relative string resolves at the compiler cwd (compile-time
     // metadata loads) and, mirrored under generated_cpp_tests, at the exe
     // cwd (runtime reads/writes) — ZarrWrite/create_directories make parents.
-    let fixStore (name: string) = "tests/fixtures/zarr_stores/" + name
+    let fixStore (name: string) = "generated_cpp_tests/zarr_stores/" + name
 
     // ---------------------------------------------------------------
     // 1. Dtype mapping (pure)
@@ -986,7 +987,7 @@ let runZarrTests () =
      let foldSource = """
 import zarr as z
 
-let sample = z.load("tests/fixtures/zarr_stores/zarr_fold_store")
+let sample = z.load("generated_cpp_tests/zarr_stores/zarr_fold_store")
 let static xd = sample.dims.x |> z.read
 let static n = length(xd)
 let static ps = prodsum(xd, xd)
@@ -1022,7 +1023,7 @@ let b = ps
      let bigSource = """
 import zarr as z
 
-let sample = z.load("tests/fixtures/zarr_stores/zarr_fold_big")
+let sample = z.load("generated_cpp_tests/zarr_stores/zarr_fold_big")
 let static v = sample.vars.big |> z.read
 """
      (try
@@ -1051,7 +1052,7 @@ let static v = sample.vars.big |> z.read
 import spectra as sp
 import zarr as z
 
-let sample = z.load("tests/fixtures/zarr_stores/zarr_fold_store")
+let sample = z.load("generated_cpp_tests/zarr_stores/zarr_fold_store")
 type X = %s
 type Sig = Array<Float64 like X>
 let A: Sig = sample.vars.A |> z.read
@@ -3573,7 +3574,7 @@ let w = z.write("%s", A)
          | on, off -> check $"{label}: both arms build and run" false (sprintf "on %A / off %A" on off)
      try
         // (1) the D03 control: N = 10, C = 4, radius 1 -- 7 fetches per window, 3 cached.
-        let seg = Path.GetFullPath("tests/fixtures/zarr_stores/zarr_segments").Replace("\\", "/")
+        let seg = Path.GetFullPath("generated_cpp_tests/zarr_stores/zarr_segments").Replace("\\", "/")
         pair "halo-cache N=10 C=4" seg [ "d = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]" ]
             [ "\"form\":\"halo-chunk-cache\",\"fetches\":3,\"fetched_bytes\":96,\"decoded_bytes\":96,\"hits\":4,\"slots\":3,\"slot_bytes\":96" ]
             [ "\"form\":\"per-window\",\"fetches\":7,\"fetched_bytes\":224,\"decoded_bytes\":224,\"hits\":0" ]
@@ -4061,7 +4062,7 @@ let w = z.write("%s", A)
      let lcSource = """
 import zarr as z
 
-let sample = z.load("tests/fixtures/zarr_stores/zarr_lc")
+let sample = z.load("generated_cpp_tests/zarr_stores/zarr_lc")
 let data = z.load_compound(sample.vars.A, sample.vars.M) |> z.read
 """
      match lower lcSource with
@@ -5246,12 +5247,12 @@ let w = z.write("%s", W)
             | Error e -> check ($"window {label}: lowers") false e
         with ex -> check ($"window {label} e2e") false ex.Message)
     check "window: out-of-range bounds rejected at typecheck"
-        ((typeErrOf "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_win_blocks\")\nlet W = z.read_window(s.vars.C, 2, 7)\n").Contains "bounds")
-        (typeErrOf "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_win_blocks\")\nlet W = z.read_window(s.vars.C, 2, 7)\n")
+        ((typeErrOf "import zarr as z\nlet s = z.load(\"generated_cpp_tests/zarr_stores/zarr_win_blocks\")\nlet W = z.read_window(s.vars.C, 2, 7)\n").Contains "bounds")
+        (typeErrOf "import zarr as z\nlet s = z.load(\"generated_cpp_tests/zarr_stores/zarr_win_blocks\")\nlet W = z.read_window(s.vars.C, 2, 7)\n")
     // The IDE payload agrees: a window read is a provider-read binding, so
     // the fast tier's `providerRead` names the store member (the 3-arg
     // read_window arm of Ide.readOperandProvenance).
-    (let ideSrc = "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_win_blocks\")\nlet W = z.read_window(s.vars.C, 2, 6)\n"
+    (let ideSrc = "import zarr as z\nlet s = z.load(\"generated_cpp_tests/zarr_stores/zarr_win_blocks\")\nlet W = z.read_window(s.vars.C, 2, 6)\n"
      let (ideJson, ideCode) = Blade.Ide.ideCheckSource "zarr_win_ide.blade" ideSrc
      check "window: ide payload providerRead = {store s, member vars.C}"
          (ideCode = 0 && ideJson.Contains "\"providerRead\":{\"store\":\"s\",\"member\":\"vars.C\"}")
@@ -5262,7 +5263,7 @@ let w = z.write("%s", W)
     // NetCDF and CSV: one field-access resolution site, not three.
     let wrongSection = """
 import zarr as z
-let store = z.load("tests/fixtures/zarr_stores/zarr_e2e_v2")
+let store = z.load("generated_cpp_tests/zarr_stores/zarr_e2e_v2")
 let bad = store.vars.x
 """
     check "wrong section: a coordinate under .vars is refused, naming .dims"
@@ -5271,7 +5272,7 @@ let bad = store.vars.x
         (typeErrOf wrongSection)
     let wrongSectionRev = """
 import zarr as z
-let store = z.load("tests/fixtures/zarr_stores/zarr_e2e_v2")
+let store = z.load("generated_cpp_tests/zarr_stores/zarr_e2e_v2")
 let bad = store.dims.A
 """
     check "wrong section: a data array under .dims is refused, naming .vars"
@@ -5279,8 +5280,8 @@ let bad = store.dims.A
          && (typeErrOf wrongSectionRev).Contains "store.vars.A")
         (typeErrOf wrongSectionRev)
     check "window: dense variables rejected with steering"
-        ((typeErrOf "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_e2e_v2\")\nlet W = z.read_window(s.vars.A, 0, 2)\n").Contains "PACKED")
-        (typeErrOf "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_e2e_v2\")\nlet W = z.read_window(s.vars.A, 0, 2)\n")
+        ((typeErrOf "import zarr as z\nlet s = z.load(\"generated_cpp_tests/zarr_stores/zarr_e2e_v2\")\nlet W = z.read_window(s.vars.A, 0, 2)\n").Contains "PACKED")
+        (typeErrOf "import zarr as z\nlet s = z.load(\"generated_cpp_tests/zarr_stores/zarr_e2e_v2\")\nlet W = z.read_window(s.vars.A, 0, 2)\n")
     // K15 finding: a v2 _ARRAY_DIMENSIONS entry that is the JSON null names no dimension (the array's
     // names are synthesized, as for a v3 null name); it used to end in a null dereference (BL2008).
     let nullDimSrc = "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_null_dim_v2\")\nlet a = s.vars.A\n"
@@ -5515,7 +5516,7 @@ let w = z.write("%s", C)
 import zarr as z
 
 type TimeIdx = Idx<3>
-let sd = z.load("tests/fixtures/zarr_stores/zarr_strm")
+let sd = z.load("generated_cpp_tests/zarr_stores/zarr_strm")
 let A = sd.vars.A |> z.%s
 let m2 = method_for(A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Float64 like TimeIdx>) where comm(x, y) -> prodsum(x, y) / 3.0 |> compute
 """
@@ -5525,7 +5526,7 @@ let m2 = method_for(A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Fl
 import zarr as z
 
 type TimeIdx = Idx<3>
-let sd = z.load("tests/fixtures/zarr_stores/zarr_strm")
+let sd = z.load("generated_cpp_tests/zarr_stores/zarr_strm")
 let A = sd.vars.A |> z.%s
 let m3 = method_for(A, A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Float64 like TimeIdx>, z2: Array<Float64 like TimeIdx>) where comm(x, y, z2) -> prodsum(x, y, z2) / 3.0 |> compute
 """
@@ -5536,7 +5537,7 @@ let m3 = method_for(A, A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array
 import zarr as z
 
 type TimeIdx = Idx<3>
-let sd = z.load("tests/fixtures/zarr_stores/zarr_strm")
+let sd = z.load("generated_cpp_tests/zarr_stores/zarr_strm")
 let A = sd.vars.A |> z.%s
 let mu = method_for(A) <@> lambda(x: Array<Float64 like TimeIdx>) -> prodsum(x, x) / 3.0 |> compute
 """
@@ -5547,7 +5548,7 @@ let mu = method_for(A) <@> lambda(x: Array<Float64 like TimeIdx>) -> prodsum(x, 
 import zarr as z
 
 type TimeIdx = Idx<3>
-let sd = z.load("tests/fixtures/zarr_stores/zarr_strm2")
+let sd = z.load("generated_cpp_tests/zarr_stores/zarr_strm2")
 let B = sd.vars.B |> z.%s
 let m2 = method_for(B, B) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Float64 like TimeIdx>) where comm(x, y) -> prodsum(x, y) / 3.0 |> compute
 """
@@ -5561,7 +5562,7 @@ let m2 = method_for(B, B) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Fl
 import zarr as z
 
 type TimeIdx = Idx<3>
-let sd = z.load("tests/fixtures/zarr_stores/zarr_strm")
+let sd = z.load("generated_cpp_tests/zarr_stores/zarr_strm")
 let A = sd.vars.A |> z.%s
 let (mu, m2) = (method_for(A) <@> lambda(x: Array<Float64 like TimeIdx>) -> prodsum(x, x) / 3.0) <&!> (method_for(A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Float64 like TimeIdx>) where comm(x, y) -> prodsum(x, y) / 3.0) |> compute
 """
@@ -5584,7 +5585,7 @@ let (mu, m2) = (method_for(A) <@> lambda(x: Array<Float64 like TimeIdx>) -> prod
 import zarr as z
 
 type TimeIdx = Idx<3>
-let sd = z.load("tests/fixtures/zarr_stores/zarr_strm")
+let sd = z.load("generated_cpp_tests/zarr_stores/zarr_strm")
 let A = sd.vars.A |> z.%s
 let (m2a, m2b) = (method_for(A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Float64 like TimeIdx>) where comm(x, y) -> prodsum(x, y) / 3.0) <&> (method_for(A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Float64 like TimeIdx>) where comm(x, y) -> prodsum(x, y) * 2.0) |> compute
 """
@@ -5605,7 +5606,7 @@ let (m2a, m2b) = (method_for(A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y:
      (let src = """
 import zarr as z
 
-let sd = z.load("tests/fixtures/zarr_stores/zarr_strm")
+let sd = z.load("generated_cpp_tests/zarr_stores/zarr_strm")
 let A = sd.vars.A |> z.stream
 let out = method_for(A) <@> lambda(x) -> x + x |> compute
 """

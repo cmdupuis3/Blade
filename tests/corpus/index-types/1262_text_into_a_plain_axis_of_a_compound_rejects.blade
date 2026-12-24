@@ -1,0 +1,8 @@
+// TEST: Text Into The Plain Axis Of A Compound Array Is Refused (rejects)
+// Beside an axis of labels: each coordinate is judged by its own axis.
+type P = EnumIdx<["a", "b", "c"]>
+type J = Idx<2>
+let t: Array<Int64 like P, J> = [[1, 2], [3, 4], [5, 6]]
+let B = compound(t, mask(t, lambda(x) -> x > 2))
+let x = B("b", "a")
+// ERROR: BL4003

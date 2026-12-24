@@ -6,6 +6,12 @@ module Blade.Types
 
 type IRId = int
 
+/// A LITERAL length a type states on a plain axis (`Array<Float64 like Idx<3>>`
+/// states 3 on axis 0), at a tuple path inside the type ([] = the array itself).
+/// It is a claim (formalism 8.2): every lane reads it as ground truth, so a value
+/// whose length only the run knows is compared with it where the two meet.
+type StatedLength = { Path: int list; Axis: int; Length: int64 }
+
 /// Symmetry class for index types
 type SymmetryClass =
     | SymNone          // No symmetry (dense)
@@ -1171,17 +1177,28 @@ let scaleToFloat (s: UnitScale) : float =
 /// interchangeable (unitSameScale). Values are never canonicalized into base
 /// units -- a `Float64<day>` holds a day-magnitude number -- so a conversion
 /// factor is materialized only where two magnitudes actually meet.
-type UnitSig = { Nominal: string option; Dims: Map<string, int>; Scale: UnitScale }
+///
+/// `Open` marks a unit that is NOT KNOWN YET (G838, G839): the value was
+/// computed from a parameter whose unit only a later application decides, so
+/// `x * h` over an open `x` is no `meter`. It is unitOpen and nothing else:
+/// every rule answers unitOpen for it, and it agrees with every signature, so
+/// nothing is claimed and nothing refused until the unit walk
+/// (TypeCheckInferUnits.kernelBodyUnits) recomputes the body with the
+/// parameters' units. A type without a unit is different: a bare number.
+type UnitSig = { Nominal: string option; Dims: Map<string, int>; Scale: UnitScale; Open: bool }
 
 /// Unit arithmetic: dimensionless (no nominal, empty dims, unity scale)
-let unitDimensionless : UnitSig = { Nominal = None; Dims = Map.empty; Scale = scaleOne }
+let unitDimensionless : UnitSig = { Nominal = None; Dims = Map.empty; Scale = scaleOne; Open = false }
+
+/// The unit of a value whose unit is decided later (see UnitSig.Open).
+let unitOpen : UnitSig = { unitDimensionless with Open = true }
 
 /// A structural (non-nominal) signature over the given dims, unity scale.
-let unitOfDims (dims: Map<string, int>) : UnitSig = { Nominal = None; Dims = dims; Scale = scaleOne }
+let unitOfDims (dims: Map<string, int>) : UnitSig = { unitDimensionless with Dims = dims }
 
 /// A structural signature over the given dims at an explicit magnitude.
 let unitOfDimsScaled (dims: Map<string, int>) (scale: UnitScale) : UnitSig =
-    { Nominal = None; Dims = dims; Scale = scale }
+    { unitDimensionless with Dims = dims; Scale = scale }
 
 /// Normalize: remove zero-exponent entries (nominal and scale untouched)
 let unitNormalize (u: UnitSig) : UnitSig =
@@ -1195,29 +1212,29 @@ let unitNormalize (u: UnitSig) : UnitSig =
 /// `Float64<day> * Float64<meter/second>` needs no runtime work, because the
 /// 86400 lands in the result TYPE rather than in the emitted expression.
 let unitMul (a: UnitSig) (b: UnitSig) : UnitSig =
+    if a.Open || b.Open then unitOpen else
     let merged =
         Map.fold (fun acc k v ->
             let existing = Map.tryFind k acc |> Option.defaultValue 0
             Map.add k (existing + v) acc) a.Dims b.Dims
-    unitNormalize { Nominal = None; Dims = merged; Scale = scaleMul a.Scale b.Scale }
+    unitNormalize (unitOfDimsScaled merged (scaleMul a.Scale b.Scale))
 
 /// Unit division: subtract exponents, DIVIDE scales (drops nominal, like unitMul)
 let unitDiv (a: UnitSig) (b: UnitSig) : UnitSig =
+    if a.Open || b.Open then unitOpen else
     let merged =
         Map.fold (fun acc k v ->
             let existing = Map.tryFind k acc |> Option.defaultValue 0
             Map.add k (existing - v) acc) a.Dims b.Dims
-    unitNormalize { Nominal = None; Dims = merged; Scale = scaleDiv a.Scale b.Scale }
+    unitNormalize (unitOfDimsScaled merged (scaleDiv a.Scale b.Scale))
 
 /// Unit power: scale all exponents and raise the magnitude (drops nominal).
 /// `(1000 * meter)^2` is 1e6 meter^2 -- the scale must be raised to the same
 /// power as the dims or `km^2` would silently read as `1000 m^2`.
 let unitPow (u: UnitSig) (n: int) : UnitSig =
     if n = 0 then unitDimensionless
-    else
-        unitNormalize { Nominal = None
-                        Dims = u.Dims |> Map.map (fun _ exp -> exp * n)
-                        Scale = scalePow u.Scale n }
+    elif u.Open then u
+    else unitNormalize (unitOfDimsScaled (u.Dims |> Map.map (fun _ exp -> exp * n)) (scalePow u.Scale n))
 
 /// Unit square root: halve the dimension exponents AND the magnitude, or
 /// refuse. The inverse of unitPow at n = 2, so it has to halve the same two
@@ -1232,7 +1249,8 @@ let unitPow (u: UnitSig) (n: int) : UnitSig =
 /// unitPow -- the square root of a quantity is not that quantity.
 let unitSqrt (u: UnitSig) : UnitSig option =
     let n = unitNormalize u
-    if n.Dims |> Map.forall (fun _ exp -> exp % 2 = 0) then
+    if u.Open then Some u
+    elif n.Dims |> Map.forall (fun _ exp -> exp % 2 = 0) then
         scaleSqrt n.Scale
         |> Option.map (fun sc -> unitOfDimsScaled (n.Dims |> Map.map (fun _ exp -> exp / 2)) sc)
     else None
@@ -1246,15 +1264,16 @@ let unitSqrt (u: UnitSig) : UnitSig option =
 /// factor relates them. Whether a seam may bridge that factor silently is a
 /// separate question each seam answers with unitSameScale.
 let unitCompatible (a: UnitSig) (b: UnitSig) : bool =
-    (unitNormalize a).Dims = (unitNormalize b).Dims
-    && (match a.Nominal, b.Nominal with
-        | Some na, Some nb -> na = nb
-        | _ -> true)
+    a.Open || b.Open
+    || ((unitNormalize a).Dims = (unitNormalize b).Dims
+        && (match a.Nominal, b.Nominal with
+            | Some na, Some nb -> na = nb
+            | _ -> true))
 
 /// Do two signatures share a MAGNITUDE, so that values of one can stand in
 /// for the other with no conversion factor? Every UnitScale is normalized,
 /// so this is exact rational-and-symbolic equality, never a float compare.
-let unitSameScale (a: UnitSig) (b: UnitSig) : bool = a.Scale = b.Scale
+let unitSameScale (a: UnitSig) (b: UnitSig) : bool = a.Open || b.Open || a.Scale = b.Scale
 
 /// The factor that converts a value FROM signature `src` INTO signature
 /// `dst` (multiply by it). Meaningful only for unitCompatible signatures.
@@ -1270,6 +1289,7 @@ let unitConversionFactor (src: UnitSig) (dst: UnitSig) : UnitScale =
 /// second` is a number of days.
 let unitJoin (a: UnitSig) (b: UnitSig) : UnitSig =
     match a.Nominal with
+    | _ when a.Open || b.Open -> unitOpen
     | Some _ -> a
     | None -> { a with Nominal = b.Nominal }
 
@@ -1278,6 +1298,7 @@ let unitJoin (a: UnitSig) (b: UnitSig) : UnitSig =
 /// empty structural signature prints "dimensionless".
 let ppUnitSig (u: UnitSig) : string =
     match u.Nominal with
+    | _ when u.Open -> "a unit not known yet"
     | Some n -> n
     | None ->
         let dims = u.Dims
@@ -1311,6 +1332,7 @@ let ppUnitSig (u: UnitSig) : string =
 /// unification (a dims-empty sig unifies freely either way).
 let ppUnitSigType (u: UnitSig) : string =
     match u.Nominal with
+    | _ when u.Open -> ppUnitSig u
     | Some n -> n
     | None ->
         // A SCALED dimensionless (`2 * pi`, from `Unit turn = 2 * pi`) is not
@@ -1828,21 +1850,6 @@ module LiteralDefaults =
         | Some s -> s
         | None -> floatText f
 
-
-/// The LITERAL lengths written parameter types state (TypeEnv.DeclaredLengths:
-/// `v: Array<Float64 like Idx<3>>` states 3 on axis 0), published by checkProgram
-/// for the run-time comparison of an argument whose length only the run knows
-/// (Lowering.compareDeclaredLengths, gap G560). Each entry is a parameter's
-/// name, the axis and the length, filed under the function's binder id and under
-/// the parameter's own. Per flow, as MutParamTable is.
-module DeclaredLengthTable =
-    let private slot = System.Threading.AsyncLocal<System.Collections.Generic.Dictionary<IRId, (string * int * int64) list> | null>()
-    let publish (d: System.Collections.Generic.Dictionary<IRId, (string * int * int64) list>) : unit =
-        slot.Value <- System.Collections.Generic.Dictionary<IRId, (string * int * int64) list>(d)
-    let stated (id: IRId) : (string * int * int64) list =
-        match slot.Value with
-        | null -> []
-        | d -> match d.TryGetValue id with | true, l -> l | _ -> []
 
 /// G190 (c), round 4 wave 8: the DECLARED `mut` parameter positions of every
 /// callable the type checker saw (TypeEnv.MutParamPositions, keyed by the

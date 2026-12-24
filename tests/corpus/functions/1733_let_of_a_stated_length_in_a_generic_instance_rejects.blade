@@ -1,0 +1,13 @@
+// TEST: A let of a stated length in a generic body refuses an instance of another length (rejects)
+// Gap G720: the declaration states the length of `v`, so the call is judged.
+// ERROR: BL3016
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+
+function f(v: T^1) -> Float64 = {
+    let a: V3 = v
+    reduce(a, (+))
+}
+let r = f(xs)

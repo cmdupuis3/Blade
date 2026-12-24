@@ -1220,7 +1220,7 @@ and inferApplyMethodForZero (env: TypeEnv) (mfInfo: TypedMethodForInfo) (tLeft: 
     let nArrays = mfInfo.Arrays.Length
     let params_ = List.init nArrays (fun i ->
         let pid = env.Shared.Builder.FreshId()
-        { Name = $"__z{i}"; Type = paramTy; Index = i; VarId = pid; Default = None; NameSpan = noSpan })
+        { Name = $"__z{i}"; Type = paramTy; Index = i; VarId = pid; Default = None; Stated = []; NameSpan = noSpan })
     let lambdaInfo : TypedLambdaInfo = {
         Params = params_
         Body = mkTyped zeroLit paramTy
@@ -1561,12 +1561,16 @@ and buildApplyInfo (env: TypeEnv)
                             | IRTTuple ts when ts.Length = w -> ts
                             | _ -> List.init w (fun _ -> env.Shared.Subst.Fresh())
                         let subs =
-                            elemTys |> List.map (fun ty ->
+                            elemTys |> List.mapi (fun i ty ->
                                 let sp : TypedParam =
                                     { Name = $"__tp{uid}_{p.Name}_{nextIdx}"
                                       Type = ty; Index = nextIdx
                                       VarId = env.Shared.Builder.FreshId()
-                                      Default = None; NameSpan = p.NameSpan }
+                                      Default = None; NameSpan = p.NameSpan
+                                      Stated = p.Stated |> List.choose (fun s ->
+                                                   match s.Path with
+                                                   | j :: rest when j = i -> Some { s with Path = rest }
+                                                   | _ -> None) }
                                 nextIdx <- nextIdx + 1
                                 sp)
                         wraps <- wraps @ [(p, subs)]
@@ -4002,6 +4006,10 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         // operand's EnumIdx, whose values are held as positions.
         | IRTIdxTagged (inner, IRefAny) when arrayTypes |> List.exists (feedsEnumKeys env) ->
             env.Shared.Subst.Resolve inner
+        // An index or a label of a named type is its own type's, whatever axis
+        // is walked: over `range<M, N>` the fallback below typed M's value as
+        // N's (gap G992).
+        | IRTIdxTagged (_, IRefNamed tag) when not (tag.StartsWith haloWinTagPrefix) -> resolved
         | _ ->
             // Fall back to common element type of input arrays when the
             // return type is unresolved (IRTInfer) or has no

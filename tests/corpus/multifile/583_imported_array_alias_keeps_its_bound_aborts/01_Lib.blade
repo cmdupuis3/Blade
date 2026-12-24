@@ -1,0 +1,7 @@
+// TEST: An imported array alias keeps its bound (aborts)
+// MODULE: Lib
+// The bound of an imported alias was dropped, and `s` held -1.0 (found with G730).
+module Lib
+let static lo: Float64 = 0.0
+type Pos = Float64<min=lo>
+type Cells = Array<Pos like Idx<2>>

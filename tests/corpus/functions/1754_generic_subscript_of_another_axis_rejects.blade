@@ -1,0 +1,8 @@
+// TEST: A generic subscript that is an index of another axis is refused (rejects)
+// Gap G788: the read was judged as an integer and accepted with a check; equal lengths do not make M an L.
+// ERROR: BL4003
+type L = Idx<4>
+type M = Idx<4>
+let a: Array<Float64 like L> = [1.0, 2.0, 3.0, 4.0]
+function g(m: T^1, k: S) = m(k)
+let r = method_for(range<M>) <@> lambda(i) -> g(a, i) |> compute

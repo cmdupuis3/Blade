@@ -32,6 +32,9 @@ type TypedParam = {
     /// the SURFACE default at the call site instead. None on required params
     /// and every synthesized param.
     Default: TypedExpr option
+    /// The literal lengths this parameter's type states at its declaration
+    /// (TypeCheckSupport.statedLengthsOf), kept through every instance.
+    Stated: StatedLength list
     /// Source span of the parameter's NAME TOKEN, carried through from
     /// Ast.ParamDecl/LambdaParam so `references[]` can point go-to-definition
     /// at it. `noSpan` on synthesized params (the kernels elaborators invent).
@@ -459,6 +462,8 @@ and TypedBinding = {
     /// Constraint guards run right after this binding (mutual-group joint
     /// checks). IRIds are allocated directly after the SubBinding ids, since
     /// module emission is IRId-ordered and later fresh ids would run too late.
+    /// A check whose id is BELOW the binding's runs before it: it reads what the
+    /// binding copies (TypeCheckSupport.takeLengthChecks).
     PostChecks: (IRId * TypedExpr) list
     /// The binding's REAL type when the checker emitted it INERT (`Type` =
     /// `IRTUnit`, `Value` a unit literal) -- today only a DEFERRED former,

@@ -321,6 +321,11 @@ let frontInteriorLoop (vid: IRId) : bool = (Blade.OptimizePlans.plans ()).FrontI
 /// math intrinsics UNQUALIFIED (`exp(x)`) since CUDA's device overloads live in
 /// the global namespace. Used by exprToCppCore.
 let renderUnaryOpTyped (op: IRUnaryOp) (operandTy: IRType) (inner: string) : string =
+    // std::complex<float>'s constructor takes a float: a Float64 rounds to one explicitly (gap G810).
+    let inner =
+        match op, scalarElemOf operandTy with
+        | IRCast (ETComplex64, _), Some ETFloat64 -> $"static_cast<float>({inner})"
+        | _ -> inner
     if inCudaDeviceDialect () then
         if isComplexType operandTy then
             match op with
@@ -624,6 +629,16 @@ let isFreeableSparseArrayType (at: IRArrayType) : bool =
     isSparseArrayType at && not at.IsVirtual
     && not (isCompoundArrayType at || isRaggedArrayType at || isDepIdxArrayType at)
     && Blade.Optimize.holdsNoStorage at.ElemType
+
+/// The storage `deallocate<promote<T, R>, nullptr>` frees: dense, every cell stored,
+/// a view of nothing. A layout check only, as isFreeableSparseArrayType is.
+let isPlainDensePool (ty: IRType) : bool =
+    match ty with
+    | ArrayElem at ->
+        isFreeableDenseArrayType at && not at.IsVirtual
+        && classifyOutputStorage ty = AllocDense
+        && not (hasRealSymmetry (buildSymmVec ty))
+    | _ -> false
 
 // Copy-in-place mut cell (analysis lives with the deallocation block further down)
 
@@ -1425,39 +1440,63 @@ let isRaggedPipeline (info: ComposeApplyInfo) : bool =
 /// argument is itself a call may be split into statements before it is emitted,
 /// and every place that asks must see one shape).
 // WALKER: whitelist -- the arms of a returned `if`; default None = "an arm that is neither a name nor a plain call", safe because no copy is made and the caller then frees nothing
-let rec private raggedChoiceArms (a: IRExpr) : IRExpr list option =
-    StackGuard.check "returned ragged choice" Blade.Ast.noSpan
+let rec private copiedChoiceArms (a: IRExpr) : IRExpr list option =
+    StackGuard.check "returned choice" Blade.Ast.noSpan
     match a with
     | IRVar _ | IRParam _ -> Some [ a ]
     | IRApp (IRVar _, args, _) when args |> List.forall (function IRVar _ | IRParam _ | IRLit _ -> true | _ -> false) -> Some [ a ]
-    | IRIf (_, x, y) -> Option.map2 (@) (raggedChoiceArms x) (raggedChoiceArms y)
+    | IRIf (_, x, y) -> Option.map2 (@) (copiedChoiceArms x) (copiedChoiceArms y)
     | _ -> None
 
-/// A returned `if` over ragged arrays the body copies (gaps G625, G640), so that
-/// the caller owns what it receives and every array an arm NAMES stays its
-/// owner's, taken or not:
+/// A returned `if` over arrays the body copies (ragged ones: gaps G625, G640;
+/// keyed ones: G527; dense ones: G706, G715), so that the caller owns what it
+/// receives and every array an arm NAMES stays its owner's, taken or not:
 ///   * every arm a name, one of this body's lets among them (`if first then a
 ///     else b`), or a let bound to such an `if` (`let r = if first then a else
 ///     b; r`): the arm taken is copied;
-///   * a name beside a call whose ragged array the caller would own (`ownedCall`;
+///   * a name beside a call whose array the caller would own (`ownedCall`;
 ///     `if first then a else make()`): the named arms are copied, each inside its
 ///     own arm, and a call's array is handed on.
-/// The copy is one pool under one row table, made before the body's frees
-/// (genFuncBodyScoped). Four places ask, and must agree: raggedPoolProof,
-/// computeFreshReturnFacts, the escape and heap rules (computeScopeEscapes,
-/// literalsLeavingScope), and that return. The answer reads the expression's
-/// shape, the body's lets and the fresh-return facts alone. A choice among
-/// parameters and module names only makes no copy.
-let private raggedChoiceWith (ownedCall: IRExpr -> bool) (scopeLets: (IRId * IRExpr) list) (e: IRExpr) : bool =
+/// The copy has a pool of its own (a ragged one a row table too, a keyed one a
+/// share of the key table), made before the body's frees (genFuncBodyScoped). Four
+/// places ask, and must agree: raggedPoolProof, computeFreshReturnFacts, the escape
+/// and heap rules (computeScopeEscapes, literalsLeavingScope), and that return. The
+/// answer reads the expression's shape, the body's lets and the facts alone. A choice
+/// among parameters and module names only makes no copy, except of keyed arrays; and
+/// none is made where an arm may be a `mut` parameter, which the function hands back
+/// as the caller's own array (formalism 2.7; `let r = if ..` is the body's own, and
+/// copied).
+let private choiceWith (ownedCall: IRExpr -> bool) (scopeLets: (IRId * IRExpr) list) (e: IRExpr) : bool =
+    let lent = (emission ()).Facts.LentParamIds.Value
+    // May this name be such a parameter, or part of one? A let is, when its value
+    // names one and makes no array of its own.
+    let rec mayBeLent (seen: Set<IRId>) (id: IRId) =
+        StackGuard.check "returned choice" Blade.Ast.noSpan
+        lent.Contains id
+        || (not (seen.Contains id)
+            && (let seen = seen.Add id
+                let names (v: IRExpr) = v |> existsIRExpr (function IRVar (i, _) -> mayBeLent seen i | IRParam _ -> true | _ -> false)
+                (match resolveCallable (IRVar (id, IRTUnit)) with
+                 | Some c -> c.Captures |> List.exists (fun cap -> mayBeLent seen cap.Id)
+                 | None -> false)
+                || scopeLets |> List.exists (fun (l, v) ->
+                    (l = id && not (isFreshPoolFormWith (fun _ -> false) v || (v.IsIRAppAt && ownedCall v)) && names v)
+                    || (v |> existsIRExpr (function IRAssign (LVVar t, r) when t = id -> names r | _ -> false)))))
+    let handsBackLent (arm: IRExpr) =
+        not lent.IsEmpty && (match arm with IRVar (id, _) -> mayBeLent Set.empty id | _ -> true)
     let copied (named: bool) (choice: IRExpr) =
-        match choice, inferExprType choice with
-        | IRIf _, ArrayElem at when isTwoLevelRagged at && Blade.Optimize.holdsNoStorage at.ElemType ->
-            (match raggedChoiceArms choice with
+        let ty = inferExprType choice
+        match choice, ty with
+        | IRIf _, ArrayElem at when (isTwoLevelRagged at || isFreeableSparseArrayType at || isPlainDensePool ty)
+                                    && Blade.Optimize.holdsNoStorage at.ElemType ->
+            (match copiedChoiceArms choice with
              | None -> false
              | Some arms ->
                  let (calls, names) = arms |> List.partition _.IsIRAppAt
-                 if calls.IsEmpty then
-                     names |> List.exists (function IRVar (id, _) -> scopeLets |> List.exists (fun (l, _) -> l = id) | _ -> false)
+                 if not named && names |> List.exists handsBackLent then false
+                 elif calls.IsEmpty then
+                     (isFreeableSparseArrayType at && not named)
+                     || names |> List.exists (function IRVar (id, _) -> scopeLets |> List.exists (fun (l, _) -> l = id) | _ -> false)
                  // (bound to a name, a call's array would be copied and dropped;
                  // a named `|> compute` in the condition has the return bound to one)
                  else
@@ -1474,7 +1513,7 @@ let private raggedChoiceWith (ownedCall: IRExpr -> bool) (scopeLets: (IRId * IRE
 /// Does a call of `callee` hand back a ragged array of ONE pool under ONE row
 /// table whose row 0 starts the pool, both made by the call (gaps G595, G628): a
 /// literal, an elementwise map (a `<$>` stage or a `>>@` pipeline over one, gap
-/// G628), or a copy of either (raggedChoiceWith)? Then
+/// G628), or a copy of either (choiceWith)? Then
 /// the caller frees both and nothing else: the length tables are `static
 /// constexpr` in every ragged producer, or the operand's own, which are static
 /// for the same reason. `fresh` judges a callee
@@ -1488,7 +1527,7 @@ let private raggedPoolProof (fresh: IRCallable -> bool) =
         | Some c when not (seen.Contains c.Id) && fresh c ->
             let (lets, retExpr) = deepUnrollBody c.Body
             let seen = seen.Add c.Id
-            raggedChoiceWith (ownedCall seen) lets retExpr || tail seen lets retExpr
+            choiceWith (ownedCall seen) lets retExpr || tail seen lets retExpr
         | _ -> false
     // WALKER: whitelist -- a call, judged by its callee; default false = "storage of another origin", as `tail`
     and ownedCall (seen: Set<IRId>) (e: IRExpr) =
@@ -1529,16 +1568,21 @@ let returnsRaggedPoolWith (fresh: IRCallable -> bool) (callee: IRExpr) : bool =
 let bindsRaggedPoolWith (fresh: IRCallable -> bool) (lets: (IRId * IRExpr) list) (value: IRExpr) : bool =
     snd (raggedPoolProof fresh) lets value
 
-/// raggedChoiceWith under a callee judgment: the facts under construction, or the
+/// choiceWith under a callee judgment: the facts under construction, or the
 /// installed ones.
-let copiedRaggedChoiceWith (fresh: IRCallable -> bool) (scopeLets: (IRId * IRExpr) list) (e: IRExpr) : bool =
-    raggedChoiceWith (function IRApp (f, _, _) -> returnsRaggedPoolWith fresh f | _ -> false) scopeLets e
+let copiedChoiceWith (fresh: IRCallable -> bool) (scopeLets: (IRId * IRExpr) list) (e: IRExpr) : bool =
+    let ownedCall (call: IRExpr) =
+        match call, inferExprType call with
+        | IRApp (f, _, _), ArrayElem at when isTwoLevelRagged at -> returnsRaggedPoolWith fresh f
+        | IRApp (f, _, _), _ -> resolveCallable f |> Option.exists fresh
+        | _ -> false
+    choiceWith ownedCall scopeLets e
 
 /// The installed fresh-return fact of a callable.
 let returnsFreshPool (c: IRCallable) : bool = freshReturnOf (IRVar (c.Id, IRTUnit)) = FreshPool
 
-let copiedRaggedChoice (scopeLets: (IRId * IRExpr) list) (e: IRExpr) : bool =
-    copiedRaggedChoiceWith returnsFreshPool scopeLets e
+let copiedChoice (scopeLets: (IRId * IRExpr) list) (e: IRExpr) : bool =
+    copiedChoiceWith returnsFreshPool scopeLets e
 
 /// Is this value a call whose result is a ragged array the caller owns?
 let ownsReturnedRagged (value: IRExpr) : bool =
@@ -1733,10 +1777,10 @@ let routeKernelBodyThroughCall (info: ApplyInfo) (cg: LoopNestCodeGen) : LoopNes
 /// variables, IRParam, non-arithmetic ops); used to produce the `_lens` table
 /// for DepIdx literals, where None currently errors out (no runtime eval yet).
 // WALKER: evaluator -- statically evaluates a DepIdx inner-extent formula (int literal, the outer var, + - * / %, negation); default None = "not static", safe because the _lens table builder then refuses the literal
-let rec evalDepIdxExtent (outerId: IRId) (i: int) (expr: IRExpr) : int option =
+let rec evalDepIdxExtent (outerId: IRId) (i: int) (expr: IRExpr) : int64 option =
     match expr with
-    | IRLit (IRLitInt n) -> Some (int n)
-    | IRVar (vid, _) when vid = outerId -> Some i
+    | IRLit (IRLitInt n) -> Some n
+    | IRVar (vid, _) when vid = outerId -> Some (int64 i)
     | IRBinOp (_, op, l, r, _) ->
         match evalDepIdxExtent outerId i l, evalDepIdxExtent outerId i r with
         | Some a, Some b ->
@@ -1744,8 +1788,8 @@ let rec evalDepIdxExtent (outerId: IRId) (i: int) (expr: IRExpr) : int option =
             | IRAdd -> Some (a + b)
             | IRSub -> Some (a - b)
             | IRMul -> Some (a * b)
-            | IRDiv when b <> 0 -> Some (a / b)
-            | IRMod when b <> 0 -> Some (a % b)
+            | IRDiv when b <> 0L -> Some (a / b)
+            | IRMod when b <> 0L -> Some (a % b)
             | _ -> None
         | _ -> None
     | IRUnaryOp (IRNeg, e) -> evalDepIdxExtent outerId i e |> Option.map (fun n -> -n)
@@ -1932,6 +1976,9 @@ let emitExtentsTable (ind: string) (extentsName: string) (rank: int)
         ([ $"""{ind}static constexpr const size_t {extentsName}[{rank}] = {{ {(dims |> List.map fst |> String.concat ", ")} }};""" ],
          None)
     else
+        match (emission ()).Tables.AllocScopeStack.Value with
+        | frame :: _ -> frame.HeapTables <- Set.add extentsName frame.HeapTables
+        | [] -> ()
         (($"{ind}size_t* {extentsName} = new size_t[{rank}];")
          :: (dims |> List.mapi (fun d (e, _) -> $"{ind}{extentsName}[{d}] = {e};")),
          Some extentsName)
@@ -1950,80 +1997,154 @@ let joinExtentDims (at: IRArrayType) (sources: (IRExpr * string) list) (dim: int
     [ for d in 0 .. at.IndexTypes.Length - 1 ->
         if d = dim then joined else extentDimOfArray at firstName d ]
 
-/// G515: a returned join owns its heap shape table as well as its data.
-/// This proves ONLY table provenance; each consumer still needs its existing
-/// FreshPool, layout and escape/retention admission before freeing anything.
-/// Inspect the emitting callee's body, never its caller-specialized result type.
-/// `fresh` judges a callee, as raggedPoolProof's does. Asked of a callee's own
-/// return, and of a member of the tuple or struct it returns.
-let private joinTableProof (fresh: IRCallable -> bool) =
-    let rec fromCall (seen: Set<IRId>) (f: IRExpr) =
-        StackGuard.check "returned join extents" Blade.Ast.noSpan
-        match resolveCallable f with
-        | Some c when not (seen.Contains c.Id) && fresh c ->
-            let (lets, retExpr) = deepUnrollBody c.Body
-            tail (seen.Add c.Id) lets retExpr
-        | _ -> false
-    // WALKER: whitelist -- a join, a forwarding call, a name bound to either, or an `if` whose arms are all such calls proves heap extents; every other return and recursion declines (leak, never a static/borrowed delete)
-    and tail (seen: Set<IRId>) (lets: (IRId * IRExpr) list) (e: IRExpr) =
-        StackGuard.check "returned join extents" Blade.Ast.noSpan
+/// WHO OWNS THE SHAPE TABLE OF A RETURNED ARRAY (gaps G515, G706). An `Array<T, R>`
+/// holds a pointer to its lengths, and the form that makes an array decides where
+/// they lie: a static table, a heap table of its own, or an operand's table. A
+/// caller sees none of that, so the return settles it. For a function whose array
+/// the caller owns (FreshPool, or a member of FreshMembers):
+///   * every length of the declared type is known at compile time, or the body
+///     itself fixes them all (computeFixedTableReturns): the caller frees the
+///     cells only;
+///   * a length only the run knows: the table is on the heap, it is the array's
+///     own, and the caller frees it after the cells.
+/// The callee's return keeps the promise (CodeGen.settleReturnedTable: an array
+/// with another table gets a copy of it, `with_own_extents`), and every place that
+/// frees such an array asks here, of the CALLEE's type: a caller may know a length
+/// its callee did not.
+let returnedTypeOwnsTable (ty: IRType) : bool =
+    match stripUnits ty with
+    | ArrayElem at when isPlainDensePool ty ->
+        [ 0 .. arrayRank at - 1 ] |> List.exists (fun d -> (literalExtentOfArray at d).IsNone)
+    | _ -> false
+
+/// The functions, and members of what they return, that fix every length at compile
+/// time though the declared type leaves one open (a generic `x > 0.0` made for a
+/// literal of three cells). Their table is static, so nobody frees it, and a copy on
+/// the heap would only be one more block to lose where a caller cannot free.
+/// Answered for the forms whose table emitExtentsTable makes from the type (a
+/// literal, a map) and for a tail call of such a function; every other form may hold
+/// an operand's table, and stays with the copy.
+let computeFixedTableReturns (modul: IRModule) : Set<IRId * FreshReturnMember option> =
+    // WALKER: whitelist -- a literal, a map, a name bound to one, or a tail call; default false = "a table of another origin", safe because the return then settles it
+    let rec fixedTable (seen: Set<IRId>) (lets: (IRId * IRExpr) list) (e: IRExpr) : bool =
+        StackGuard.check "returned shape table" Blade.Ast.noSpan
+        let fixedLengths (e: IRExpr) = isPlainDensePool (inferExprType e) && not (returnedTypeOwnsTable (inferExprType e))
         match e with
-        | IRJoin ((first :: _ as arrs), dim) ->
-            match inferExprType first with
-            | ArrayElem at when not at.IndexTypes.IsEmpty && dim >= 0 && dim < at.IndexTypes.Length ->
-                // Only the flags are used: no operand is rendered or evaluated.
-                joinExtentDims at (arrs |> List.map (fun a -> (a, ""))) dim
-                |> List.exists (snd >> not)
-            | _ -> false
-        | IRApp (f, _, _) -> fromCall seen f
-        // the arm that runs hands its callee's array on; a NAMED arm may be copied
-        | IRIf (_, a, b) ->
-            [ a; b ] |> List.forall (fun arm -> (arm.IsIRAppAt || arm.IsIRIf) && tail seen lets arm)
-        // the name of the wrapper the value made; a name for another name may be a
-        // copy of it, with a table of its own
-        | IRVar (id, _) ->
-            match lets |> List.tryFind (fun (i, _) -> i = id) with
-            | Some (_, v) when v.IsIRJoin || v.IsIRAppAt -> tail seen lets v
-            | _ -> false
+        | IRArrayLit _ | IRCompute (IRApplyCombinator _) -> fixedLengths e
+        | IRVar (id, _) when not (seen.Contains id) ->
+            lets |> List.tryPick (fun (l, v) -> if l = id then Some v else None)
+            |> Option.exists (fixedTable (seen.Add id) lets)
+        | IRApp (f, _, _) ->
+            (match resolveCallable f with
+             | Some c when not (seen.Contains c.Id) && freshReturnOf f = FreshPool ->
+                 not (returnedTypeOwnsTable c.RetType)
+                 || (let (lets, retExpr) = deepUnrollBody c.Body
+                     fixedTable (seen.Add c.Id) lets retExpr)
+             | _ -> false)
         | _ -> false
-    (fromCall Set.empty, tail Set.empty)
-
-/// joinTableProof of a value a body names, over that body's lets.
-let bindsJoinTableWith (fresh: IRCallable -> bool) (lets: (IRId * IRExpr) list) (value: IRExpr) : bool =
-    snd (joinTableProof fresh) lets value
-
-let private provedFresh (c: IRCallable) : bool = freshReturnOf (IRVar (c.Id, IRTUnit)) = FreshPool
-
-/// joinTableProof of a callee's return, over the installed facts.
-let freshReturnOwnsJoinExtents (callee: IRExpr) : bool = fst (joinTableProof provedFresh) callee
-
-/// Snapshot the ORIGINAL table of `wrapper` at a call binding named `name`. A
-/// later owned move can repoint the wrapper; scope exit must never delete that
-/// replacement's table. Registration keeps the table under the pool's existing
-/// owner/escape guard.
-let private snapshotJoinExtents (ind: string) (name: string) (wrapper: string) : string list * string option =
-    let ex = avoidUserSpelled (name + "__owned_extents")
-    ([ $"{ind}const size_t* {ex} = {wrapper}.extents;" ], Some ex)
-
-/// The table of an array a call hands back whole.
-let bindReturnedJoinExtents (ind: string) (callee: IRExpr) (name: string) : string list * string option =
-    if freshReturnOwnsJoinExtents callee then snapshotJoinExtents ind name name else ([], None)
-
-/// The table of the one array inside the tuple or struct a call hands back
-/// (FreshMember): `carrier` is the binding's name, `wrapper` the member's spelling.
-let bindReturnedMemberJoinExtents (ind: string) (callee: IRExpr) (path: FreshReturnMember) (carrier: string) (wrapper: string) : string list * string option =
-    let owns =
-        match resolveCallable callee with
-        | Some c ->
+    modul.Functions
+    |> List.collect (fun c ->
+        let callee = IRVar (c.Id, IRTUnit)
+        match freshReturnOf callee with
+        | NotFresh -> []
+        | fact ->
             let (lets, retExpr) = deepUnrollBody c.Body
-            let inMember =
-                match retExpr, path with
-                | IRTuple es, TupleReturnMember i -> List.tryItem i es
-                | IRStructLit (_, fields), StructReturnMember f -> fields |> List.tryFind (fst >> (=) f) |> Option.map snd
-                | _ -> None
-            inMember |> Option.exists (bindsJoinTableWith provedFresh lets)
-        | None -> false
-    if owns then snapshotJoinExtents ind carrier wrapper else ([], None)
+            let whole = Set.singleton c.Id
+            match fact, retExpr with
+            | FreshPool, _ -> if fixedTable whole lets retExpr then [ (c.Id, None) ] else []
+            | FreshMembers _, IRTuple es ->
+                es |> List.mapi (fun i e -> (TupleReturnMember i, e))
+                |> List.filter (snd >> fixedTable whole lets) |> List.map (fun (p, _) -> (c.Id, Some p))
+            | FreshMembers _, IRStructLit (_, fs) ->
+                fs |> List.filter (snd >> fixedTable whole lets) |> List.map (fun (f, _) -> (c.Id, Some (StructReturnMember f)))
+            | _ -> [])
+    |> Set.ofList
+
+/// Does this member of what the function returns bring a table to free?
+let memberOwnsTable (callee: IRId) (path: FreshReturnMember) (ty: IRType) : bool =
+    returnedTypeOwnsTable ty && not ((emission ()).Facts.FixedTableReturns.Value.Contains (callee, Some path))
+
+/// ... asked of the call that made the carrier.
+let returnsMemberTable (call: IRExpr) (path: FreshReturnMember) (ty: IRType) : bool =
+    match call with
+    | IRApp (f, _, _) ->
+        (match resolveCallable f with
+         | Some c -> memberOwnsTable c.Id path ty
+         | None -> false)
+    | _ -> false
+
+/// Does a call of `callee` hand its caller an array with a table to free?
+let returnsOwnTable (callee: IRExpr) : bool =
+    match resolveCallable callee with
+    // (a planned step may hand back the row it was given: OptimizeRowDest)
+    | Some c -> freshReturnOf callee = FreshPool && returnedTypeOwnsTable c.RetType && (rowDestPlanOf callee).IsNone
+                && not ((emission ()).Facts.FixedTableReturns.Value.Contains (c.Id, None))
+    | None -> false
+
+/// The table of an array a call hands back whole, for the binding `name`: the line
+/// that keeps the ORIGINAL table, and the name to free it by. A later owned move
+/// can repoint the wrapper; scope exit must never delete that replacement's table.
+/// Registration keeps the table under the pool's existing owner/escape guard.
+let bindReturnedTable (ind: string) (owns: bool) (name: string) : string list * string option =
+    if not owns then ([], None)
+    else
+        let ex = avoidUserSpelled (name + "__owned_extents")
+        ([ $"{ind}const size_t* {ex} = {name}.extents;" ], Some ex)
+
+/// An `if` whose every arm is a call returning storage of its own (`if c then f(a) else g(b)`, gap G527): one arm runs, so
+/// the value is that callee's fresh pool, whichever it is. `fresh` judges a callee: the facts under construction, or the
+/// installed ones.
+let freshCallChoice (fresh: IRExpr -> bool) (e: IRExpr) : bool =
+    // WALKER: whitelist -- the arms of a returned `if`; default false = "an arm that may name existing storage", safe because the caller then frees nothing
+    let rec arm (a: IRExpr) =
+        match a with
+        | IRApp (f, _, _) -> fresh f
+        | IRIf (_, x, y) -> arm x && arm y
+        | _ -> false
+    match e with
+    | IRIf _ -> arm e
+    | _ -> false
+
+/// freshCallChoice over the installed facts.
+let returnsFreshChoice (e: IRExpr) : bool =
+    freshCallChoice (fun f -> freshReturnOf f = FreshPool) e
+
+/// Such a choice of ragged arrays, each arm's one the caller owns (ownsReturnedRagged)?
+let choosesReturnedRagged (value: IRExpr) : bool =
+    match value, stripUnits (inferExprType value) with
+    | IRIf _, ArrayElem at when isTwoLevelRagged at -> freshCallChoice (returnsRaggedPoolWith returnsFreshPool) value
+    | _ -> false
+
+/// Such a choice as C++ text, and whether its array brings a heap table to free
+/// (returnsOwnTable): where one arm's callee makes one and another's does not, the
+/// other arm copies its own to the heap.
+let freshChoiceText (render: IRExpr -> string) (choice: IRExpr) : string * bool =
+    // WALKER: spine -- the arms freshCallChoice admitted, nested ifs down to the calls
+    let rec callees (e: IRExpr) =
+        match e with
+        | IRIf (_, a, b) -> callees a @ callees b
+        | IRApp (f, _, _) -> [ returnsOwnTable f ]
+        | _ -> [ false ]
+    // WALKER: evaluator -- the same arms, each rendered in its place; default = the arm as written
+    let rec select (e: IRExpr) : string =
+        StackGuard.check "returned choice" Blade.Ast.noSpan
+        match e with
+        | IRIf (c, a, b) -> $"(({render c}) ? {select a} : {select b})"
+        | IRApp (f, _, _) when returnsOwnTable f -> render e
+        | _ -> $"nested_array_utilities::with_own_extents({render e})"
+    let owned = callees choice
+    if owned |> List.forall not then (render choice, false)
+    elif owned |> List.forall id then (render choice, true)
+    else (select choice, true)
+
+/// Does every call a row value (rowValueIsFresh) may come from bring a heap table?
+// WALKER: spine -- the leaves rowValueIsFresh reads; a leaf that is no owned call brings none the caller frees
+let rec rowValueOwnsTable (body: IRExpr) : bool =
+    match body with
+    | IRApp (f, _, _) -> returnsOwnTable f
+    | IRLet (_, _, rest) -> rowValueOwnsTable rest
+    | IRIf (_, a, b) -> rowValueOwnsTable a && rowValueOwnsTable b
+    | _ -> false
 
 /// A `group_by` result's extents table (G1): `[ngroups, 0, offsets[0 ..
 /// ngroups]]` -- slot 1 is ragged, and the grouping's offsets ride along, so

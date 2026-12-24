@@ -680,6 +680,8 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
             // (F2: projections of the now-known parameters, as the array form)
             |> Result.map (fun () -> settleOpenProjections env tKernel)
             |> Result.bind (fun () ->
+            // (a literal seed over an open element takes its variable, as the array form)
+            let tInitOpt = tInitOpt |> Option.map (fun t -> joinLiteralToOpen env elem0 t |> Option.defaultValue t)
             (match tInitOpt with
              | Some tInit -> unify env.Shared.Subst tInit.Type elem0
              | None -> Ok ())
@@ -1528,8 +1530,11 @@ and reduceRankKDesugar ({ InferEntries.InferExpr = inferExpr } as ie) (env: Type
         // its prelude runs the captures before the seed (a captured spine
         // folds its snapshot). Module level and top-level blocks only (a
         // callable body's S2 stores the let; its fold reads the array).
-        let namedDeferredMap () =
-            array.Kind.IsExprVar && not env.InCallableBody
+        // Gap G808: a map written IN PLACE as the operand folds the same way,
+        // in a callable body too (nothing stores it there): the desugar would
+        // build the whole rank-k temporary for one fold to read.
+        let deferredMap () =
+            (not array.Kind.IsExprVar || not env.InCallableBody)
             && (let r = resolveTypedExpr env tArr0
                 match r.Kind with
                 // a WRITING map is stored at its definition (G45): its
@@ -1589,7 +1594,7 @@ and reduceRankKDesugar ({ InferEntries.InferExpr = inferExpr } as ie) (env: Type
                                    ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
                             && (env.Shared.Subst.Resolve at.ElemType).IsIRTScalar
                             && not (deferredWithOmpKernel ())
-                            && not (namedDeferredMap ()) ->
+                            && not (deferredMap ()) ->
             let extents =
                 at.IndexTypes |> List.map (fun ix ->
                     match ix.Extent with IRLit (IRLitInt n) -> Some n | _ -> None)

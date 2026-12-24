@@ -323,6 +323,37 @@ let rec private rawBinOpOperandType (e: IRExpr) : IRType option =
         | _ -> None
     | _ -> None
 
+/// A Float32 / Complex64 scalar computed beside float literals: the narrow type
+/// (`x - 5.0` over a Float32 `x`). The literals are still doubles at this pass;
+/// adaptFloatLiteralsModule narrows them after it, so the node's own type answers
+/// Float64, and `sq(x - 5.0)` called the Float64 instance of `sq` with a Float32
+/// (g++ refused it, BL9002). None where no such narrow type is certain.
+let internal literalAdaptedScalar (e: IRExpr) : IRType option =
+    // None = not decided here; Some None = float literals only; Some (Some t) = the type of the other leaves
+    // WALKER: whitelist -- joins the leaf types of arithmetic, math, conditionals and lets; default the leaf's own known scalar type, else None = "not decided", from which the caller keeps the node's own type
+    let rec leaves (e: IRExpr) : ElemType option option =
+        let join a b =
+            match a, b with
+            | Some None, x | x, Some None -> x
+            | Some (Some s), Some (Some t) when s = t -> a
+            | _ -> None
+        match e with
+        | IRLit (IRLitFloat _) -> Some None
+        | IRLet (_, _, body) -> leaves body
+        | IRUnaryOp (IRNeg, x) -> leaves x
+        | IRUnaryOp (IRMath _, x) ->
+            (match leaves x with
+             | Some (Some ETComplex64) -> None
+             | t -> t)
+        | IRBinOp (IRElementwise, (IRAdd | IRSub | IRMul | IRDiv), l, r, _) | IRIf (_, l, r) -> join (leaves l) (leaves r)
+        | _ ->
+            match exprTypeIfKnown e with
+            | Some (AnyPrimElem et) -> Some (Some et)
+            | _ -> None
+    match leaves e with
+    | Some (Some (ETFloat32 | ETComplex64 as et)) -> Some (IRTScalar et)
+    | _ -> None
+
 /// The type an HM call site's ARGUMENT is judged at: `exprTypeIfKnown`, plus
 /// the one untyped form a generic body can pass -- an elementwise binop over
 /// operands that were unshaped `T^k` variables at lowering. There `a * b`
@@ -346,6 +377,7 @@ let rec hmArgType (e: IRExpr) : IRType option =
         | Some (ArrayElem _) -> t
         | _ -> None
     match exprTypeIfKnown e with
+    | Some (AnyPrimElem (ETFloat64 | ETComplex128)) as wide -> literalAdaptedScalar e |> Option.orElse wide
     | Some t -> Some t
     | None ->
         match e with
@@ -471,7 +503,7 @@ let rec canonTypeKey (ty: IRType) : string =
             let ext, levelTag =
                 match idx.Extent with
                 | IRLit (IRLitInt n) -> string n, ""
-                | IROrbitClass (levels, n) ->
+                | IROrbitClass (levels, n, _) ->
                     (match n with IRLit (IRLitInt v) -> string v | _ -> "d"),
                     (levels |> List.map (fun (r, p) -> $"""{r}{(if p then "p" else "m")}""")
                             |> String.concat "")
@@ -562,6 +594,12 @@ let hmValueRefRewrite (hmFuncMap: Map<IRId, IRFuncDef>)
                     match a with
                     | IRVar (id, ownTy) when hmFuncMap.ContainsKey id ->
                         (match pTy, ownTy with
+                         // The checker's own type of the reference, where the
+                         // call decided all of it: the parameter's type here
+                         // is learned from the OTHER arguments, which say
+                         // nothing about a result variable of its own.
+                         | _, FuncElem _ when (collectInferIds ownTy).IsEmpty ->
+                             onRef id (learn (hmFuncMap[id]) ownTy) |> Option.defaultValue a
                          | FuncElem _, _ -> onRef id (learn (hmFuncMap[id]) pTy) |> Option.defaultValue a
                          // A parameter that does not NAME a function type
                          // (`function keep(f) = f`'s open `T`): the checker
@@ -683,9 +721,13 @@ let eliminateGenericAliases (modules: IRModule list) : IRModule list =
         else
             let redirect (e: IRExpr) =
                 match e with
-                | IRVar (id, _) when aliases.ContainsKey id ->
+                | IRVar (id, t) when aliases.ContainsKey id ->
+                    // (a value use keeps the type the checker gave THIS use, `ap(g, y)`:
+                    // it is what hmValueRefRewrite specializes the declaration at)
                     let f = hmIds[aliases[id]]
-                    IRVar (f.Id, mkFuncArrow (f.Params |> List.map _.Type) f.RetType)
+                    match IR.stripUnits t with
+                    | FuncElem (ps, _) when ps.Length = f.Params.Length -> IRVar (f.Id, t)
+                    | _ -> IRVar (f.Id, mkFuncArrow (f.Params |> List.map _.Type) f.RetType)
                 // A body-local alias: its references were redirected (the walk
                 // is bottom-up, so the body is done), and the let goes.
                 | IRLet (id, _, body) when aliases.ContainsKey id -> body
@@ -904,6 +946,12 @@ let rec private learnFromInnerCallsAt (derived: Map<int, (int * DerivedKind) lis
             | IRBinOp (IRElementwise, (IREq | IRNeq | IRLt | IRLe | IRGt | IRGe | IRAnd | IROr), l, r, _) ->
                 (match bodyTypeIfKnown l, bodyTypeIfKnown r with
                  | Some (ArrayElem at), _ | _, Some (ArrayElem at) ->
+                     Some (mkArrayLike { at with ElemType = IRTScalar ETBool; Identity = None; IsVirtual = false })
+                 | _ -> exprTypeIfKnown e)
+            // `!` is the same (`let t = !(z > 1)`, gap G800).
+            | IRUnaryOp (IRNot, x) ->
+                (match bodyTypeIfKnown x with
+                 | Some (ArrayElem at) ->
                      Some (mkArrayLike { at with ElemType = IRTScalar ETBool; Identity = None; IsVirtual = false })
                  | _ -> exprTypeIfKnown e)
             // AN OUTER PRODUCT (D4): rank A + rank B, the left element (the
@@ -2618,8 +2666,46 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
             match marker tree with
             | Some t -> Some t
             | None -> if literalOnly tree then find tree else None
+    // The literals a JOIN takes its value from -- an arm of an `if` or a `match`
+    // seen through its lets, a cell, a seed -- at the width the instance gave the
+    // join (the checker typed them as its variable, and judged them at the call:
+    // GOLiteralJoin). None = no literal there to narrow.
+    // WALKER: spine -- narrows the float literal trees an expression may yield; default None = "yields no bare literal", safe because the value then keeps its own width
+    let rec narrowYield (e: IRExpr) : IRExpr option =
+        match e with
+        | _ when floatTree e -> narrowLit e
+        | IRLet (id, v, body) -> narrowYield body |> Option.map (fun b -> IRLet (id, v, b))
+        | IRIf (c, a, b) ->
+            (match narrowYield a, narrowYield b with
+             | None, None -> None
+             | a', b' -> Some (IRIf (c, Option.defaultValue a a', Option.defaultValue b b')))
+        | IRMatch (s, cases) ->
+            let bodies = cases |> List.map (fun c -> narrowYield c.Body)
+            if bodies |> List.forall Option.isNone then None
+            else Some (IRMatch (s, List.map2 (fun (c: IRMatchCase) b -> { c with Body = Option.defaultValue c.Body b }) cases bodies))
+        | _ -> None
+    // The type of a value an expression may yield, where one is known narrow.
+    // WALKER: spine -- finds a Float32 / Complex64 value among the arms of a join; default the node's own known type, safe because an unknown one narrows nothing
+    let rec yieldsNarrow (e: IRExpr) : bool =
+        match e with
+        | IRLet (_, _, body) -> yieldsNarrow body
+        | IRIf (_, a, b) -> yieldsNarrow a || yieldsNarrow b
+        | IRMatch (_, cases) -> cases |> List.exists (fun c -> yieldsNarrow c.Body)
+        | _ -> isNarrow (exprTypeIfKnown e)
     let adapt (e: IRExpr) : IRExpr option =
         match e with
+        | IRIf _ | IRMatch _ when yieldsNarrow e -> narrowYield e
+        | IRArrayLit (cells, ty) when isNarrow (Some ty.ElemType) ->
+            let cells' = cells |> List.map narrowYield
+            if cells' |> List.forall Option.isNone then None
+            else Some (IRArrayLit (List.map2 Option.defaultValue cells cells', ty))
+        | IRReduce (arr, k, Some seed) when isNarrow (exprTypeIfKnown arr) ->
+            narrowYield seed |> Option.map (fun s -> IRReduce (arr, k, Some s))
+        | IRReduceCompute (comp, k, seed) when
+                (match exprTypeIfKnown k |> Option.map IR.stripUnits with
+                 | Some (FuncElem (acc :: _, _)) -> isNarrow (Some acc)
+                 | _ -> isNarrow (exprTypeIfKnown comp)) ->
+            narrowYield seed |> Option.map (fun s -> IRReduceCompute (comp, k, s))
         | IRBinOp ((IRElementwise | IROuter) as mode, op, l, r, loc) ->
             // R19 / G275 (2): a float literal tree beside a narrow partner is
             // judged BEFORE it is narrowed -- narrowLit rounds any double, so
@@ -3062,7 +3148,7 @@ let private abBroadcastScalar (ab: ArrayBinOps) op (arr: IRExpr) (arrTy: IRType)
         if scalarOnLeft then IRBinOp (IRElementwise, op, sOperand, xVar, SrcLoc.Nowhere)
         else IRBinOp (IRElementwise, op, xVar, sOperand, SrcLoc.Nowhere)
     let parms : IRParam list =
-        [ { Name = "__bx"; Type = IRTScalar arrElem; Index = 0; VarId = xId } ]
+        [ { Name = "__bx"; Type = IRTScalar arrElem; Index = 0; VarId = xId; Stated = [] } ]
     let lam = mkLambdaCallable ab.Builder parms kbody kernelRet caps false [] [] false false 256 false
               |> abShownAs ab (operatorFunctionName op)
     ab.NewLambdas.Add lam
@@ -3089,7 +3175,11 @@ let private abBroadcastScalar (ab: ArrayBinOps) op (arr: IRExpr) (arrTy: IRType)
 // `let` is left as written when `capturesOf` cannot move the scalar into
 // a kernel, or when the shape is not the one lowering builds (its
 // capture is named `__bc_s<id>`).
-let private abRebuildLoweredBroadcast (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
+//
+// A fixed operand that this instance made an ARRAY (`b * w` over a `b: U^1`
+// whose variable has no shape yet beside an array `w`) is no scalar at all:
+// `pairwise` makes the operation the two arrays mean.
+let private abRebuildLoweredBroadcast (ab: ArrayBinOps) (pairwise: IRExpr -> IRExpr) (e: IRExpr) : IRExpr =
     match e with
     | IRLet (sId, scalarE, IRApp (IRObjectFor o, [ arr ], resTy)) ->
         (match o.Kernel, resTy with
@@ -3099,7 +3189,13 @@ let private abRebuildLoweredBroadcast (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
                             && (match k.Captures with
                                 | [ c ] -> c.Id = sId && c.Name.StartsWith "__bc_s"
                                 | _ -> false) ->
-                (match abOperandType arr, abCapturesOf ab scalarE with
+                (match abOperandType scalarE, k.Body with
+                 | Some (ArrayElem _), IRBinOp (IRElementwise, op, a, b, loc) ->
+                    (match a, b with
+                     | IRVar (id, _), _ when id = sId -> pairwise (IRBinOp (IRElementwise, op, scalarE, arr, loc))
+                     | _ -> pairwise (IRBinOp (IRElementwise, op, arr, scalarE, loc)))
+                 | _ ->
+                 match abOperandType arr, abCapturesOf ab scalarE with
                  | Some (ArrayElem la), Some caps ->
                     let body =
                         mapIRExpr (fun n ->
@@ -3145,7 +3241,7 @@ and private abLiftUnaryKernel (ab: ArrayBinOps) (uop: IRUnaryOp) (mkBody: IRExpr
         let kbody = mkBody (IRVar (xId, IRTScalar elem))
         let kernelRet = typeOf kbody
         let parms : IRParam list =
-            [ { Name = "__bx"; Type = IRTScalar elem; Index = 0; VarId = xId } ]
+            [ { Name = "__bx"; Type = IRTScalar elem; Index = 0; VarId = xId; Stated = [] } ]
         let lam = mkLambdaCallable ab.Builder parms kbody kernelRet [] false [] [] false false 256 false
                   |> abShownAs ab (unaryFunctionName uop)
         ab.NewLambdas.Add lam
@@ -3171,8 +3267,8 @@ let private abCoIterationMap (ab: ArrayBinOps) op (l: IRExpr) (r: IRExpr) (loc: 
                  IRVar (aId, IRTScalar elemTypeL),
                  IRVar (bId, IRTScalar elemTypeR), loc)
     let parms : IRParam list =
-        [ { Name = "__zl"; Type = IRTScalar elemTypeL; Index = 0; VarId = aId }
-          { Name = "__zr"; Type = IRTScalar elemTypeR; Index = 1; VarId = bId } ]
+        [ { Name = "__zl"; Type = IRTScalar elemTypeL; Index = 0; VarId = aId; Stated = [] }
+          { Name = "__zr"; Type = IRTScalar elemTypeR; Index = 1; VarId = bId; Stated = [] } ]
     let lam =
         mkLambdaCallable ab.Builder parms kbody kernelRet [] false [] [] false false 256 false
         |> abShownAs ab (operatorFunctionName op)
@@ -3271,8 +3367,8 @@ let private abOuterProductMap (ab: ArrayBinOps) op (l: IRExpr) (r: IRExpr) (loc:
                  IRVar (aId, IRTScalar elemTypeL),
                  IRVar (bId, IRTScalar elemTypeR), loc)
     let parms : IRParam list =
-        [ { Name = "__ol"; Type = IRTScalar elemTypeL; Index = 0; VarId = aId }
-          { Name = "__or"; Type = IRTScalar elemTypeR; Index = 1; VarId = bId } ]
+        [ { Name = "__ol"; Type = IRTScalar elemTypeL; Index = 0; VarId = aId; Stated = [] }
+          { Name = "__or"; Type = IRTScalar elemTypeR; Index = 1; VarId = bId; Stated = [] } ]
     let lam =
         mkLambdaCallable ab.Builder parms kbody kernelRet [] false [] [] false false 256 false
         |> abShownAs ab (operatorFunctionName op)
@@ -3328,9 +3424,20 @@ let private abOuterProductMap (ab: ArrayBinOps) op (l: IRExpr) (r: IRExpr) (loc:
           IsCoIteration = false }
     let combined = IRCompute (IRApplyCombinator applyInfo)
     List.foldBack (fun (id, v) acc -> IRLet (id, v, acc)) prelude combined
+/// Whether `e` yields an already forced array, seen through its lets.
+// WALKER: spine -- follows let bodies to the yielded value; default false = "not forced", safe because the written force then stays
+let rec private abIsForced (e: IRExpr) : bool =
+    match e with
+    | IRCompute _ -> true
+    | IRLet (_, _, body) -> abIsForced body
+    | _ -> false
 // WALKER: rule -- one-node lift of an instance-array binop/outer/unary/objectfor cell op; default e = "not this rule's node", safe because lowerArrayBinOpsModule applies it bottom-up over every node via mapIRExpr
 let rec private abRewrite (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
     match e with
+    // `(b * w) |> compute`: the operation above is forced where it is made, so
+    // the written force around it, or around the lets it sits in, adds nothing.
+    // Left in place it hid the map from the statement forms (BL7004).
+    | IRCompute inner when abIsForced inner -> inner
     | IRApp (IRObjectFor o, [IRTuple [l; r]], _)
         when o.InputRanks = [0; 0] && o.OutputRank = 0 && o.CommGroups = [[0; 1]] ->
         // Recover only the exact cell operator synthesized by lowering.
@@ -3354,7 +3461,7 @@ let rec private abRewrite (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
                 | _ -> e
             | _ -> e
         | _ -> e
-    | IRLet (_, _, IRApp (IRObjectFor _, [ _ ], _)) -> abRebuildLoweredBroadcast ab e
+    | IRLet (_, _, IRApp (IRObjectFor _, [ _ ], _)) -> abRebuildLoweredBroadcast ab (abRewrite ab) e
     | IRUnaryOp (uop, x) ->
         (match abOperandType x with
          | Some ((ArrayElem la) as xt) -> abLiftUnary ab uop x xt la
@@ -5028,7 +5135,8 @@ let specializeFunction (func: IRFuncDef) (arities: int list) (funcMap: Map<IRId,
                         { Name = $"{polyParam.Name}_{i}"
                           Type = baseType
                           Index = 0  // recomputed below
-                          VarId = builder.FreshId() } : IRParam)
+                          VarId = builder.FreshId()
+                          Stated = polyParam.Stated } : IRParam)
                 (pidx, polyParam, baseType, newParams))
 
         // Expand param list: walk original, replace each Poly slot with its
@@ -5512,7 +5620,7 @@ let rec internal shapeRewriteExtent (subst: Map<string, int64>) (e: IRExpr) : IR
     | IRBinOp (mode, op, l, r, loc) ->
         IRBinOp (mode, op, shapeRewriteExtent subst l, shapeRewriteExtent subst r, loc)
     | IRUnaryOp (op, x) -> IRUnaryOp (op, shapeRewriteExtent subst x)
-    | IROrbitClass (levels, n) -> IROrbitClass (levels, shapeRewriteExtent subst n)
+    | IROrbitClass (levels, n, baseTag) -> IROrbitClass (levels, shapeRewriteExtent subst n, baseTag)
     | _ -> e
 
 let internal shapeRewriteIx (subst: Map<string, int64>) (ix: IRIndexType) : IRIndexType =
@@ -5676,15 +5784,15 @@ let internal shapeObservations (paramTy: IRType) (argTy: IRType) : (string * int
 /// `n` from `a` would install a wrong bound on `b`'s loop); agreement rules
 /// out the same call with a 3-array and a 5-array (unify never compares
 /// extents, so this typechecks today).
-let internal shapeSignatureAt (func: IRFuncDef) (args: IRExpr list) : (string * int64) list =
-    if args.Length <> func.Params.Length then [] else
+let internal shapeSignatureOf (func: IRFuncDef) (argTys: IRType option list) : (string * int64) list =
+    if argTys.Length <> func.Params.Length then [] else
     let paramTys = func.Params |> List.map _.Type
     let occ = shapeSymbolicOccurrences paramTys
     if Map.isEmpty occ then [] else
     let obs =
-        List.zip paramTys args
+        List.zip paramTys argTys
         |> List.collect (fun (pty, arg) ->
-            match exprTypeIfKnown arg with
+            match arg with
             | Some aty -> shapeObservations pty aty
             | None -> [])
     obs
@@ -5696,6 +5804,10 @@ let internal shapeSignatureAt (func: IRFuncDef) (args: IRExpr list) : (string * 
             Some (name, List.head lits)
         | _ -> None)
     |> List.sortBy fst
+
+let internal shapeSignatureAt (func: IRFuncDef) (args: IRExpr list) : (string * int64) list =
+    if args.Length <> func.Params.Length || Map.isEmpty (shapeSymbolicOccurrences (func.Params |> List.map _.Type)) then []
+    else shapeSignatureOf func (args |> List.map exprTypeIfKnown)
 
 /// Would a specialized copy actually pay? Only if the body iterates: the
 /// baked literal reaches the emitted C++ exclusively through loop bounds and
@@ -5860,6 +5972,79 @@ let internal shapeCallForwardsExtents (callerNames: Set<string>) (calleeParamTys
             | None -> ok <- false) calleeParamTys args
     ok
 
+/// A MAP HANDS ITS KERNEL ROWS OF ONE SHAPE (gap G809). A lambda whose parameter
+/// took its axis from a generic it calls (`method_for(m) <@> lambda(a) -> dbl(a)`)
+/// carries that generic's symbolic extent, while the map knows the row's length.
+/// A lambda written at its one map is typed at the map's rows here, in place, so
+/// the calls of its body pin the shapes a direct call would. The names baked must
+/// be its own, by the rule every specialization keeps (shapeSpecNamesAreOwn), and
+/// no captured value may carry one.
+let internal shapeKernelRows (modules: IRModule list) : IRModule list =
+    let lambdas =
+        modules |> List.collect _.Functions
+        |> List.filter (fun f ->
+            f.Name.StartsWith "__lambda_" && not f.IsArityPoly
+            && not (Map.isEmpty (shapeSymbolicOccurrences (f.Params |> List.map _.Type))))
+        |> List.map (fun f -> f.Id, f) |> Map.ofList
+    if lambdas.IsEmpty then modules else
+    let uses = System.Collections.Generic.Dictionary<IRId, int>()
+    // the rows of each map a lambda is the kernel of, with the uses that map makes of it
+    let rowsAt = System.Collections.Generic.Dictionary<IRId, (IRType option list * int) list>()
+    let mentions (id: IRId) (e: IRExpr) =
+        let mutable n = 0
+        iterIRExpr (fun x -> match x with IRVar (v, _) when v = id -> n <- n + 1 | _ -> ()) e
+        n
+    let scan =
+        iterIRExpr (fun e ->
+            match e with
+            | IRVar (id, _) when lambdas.ContainsKey id ->
+                uses[id] <- (match uses.TryGetValue id with | true, n -> n + 1 | _ -> 1)
+            | IRApplyCombinator ({ Kernel = IRVar (id, _) } as info)
+                    when lambdas.ContainsKey id && info.ArrayTypes.Length = lambdas[id].Params.Length ->
+                let rows =
+                    List.zip lambdas[id].Params info.ArrayTypes |> List.map (fun (p, at) ->
+                        match IR.stripUnits p.Type with
+                        | ArrayElem pt when pt.IndexTypes.Length < at.IndexTypes.Length ->
+                            Some (mkArrayLike { at with IndexTypes = at.IndexTypes |> List.skip (at.IndexTypes.Length - pt.IndexTypes.Length) })
+                        | _ -> None)
+                rowsAt[id] <- (rows, 1 + mentions id info.Loop) :: (match rowsAt.TryGetValue id with | true, seen -> seen | _ -> [])
+            | _ -> ())
+    for m in modules do
+        m.Functions |> List.iter (fun f -> scan f.Body)
+        m.Bindings |> List.iter (fun b -> scan b.Value)
+    let funcById = modules |> List.collect _.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+    let bindingIds = modules |> List.collect (fun m -> m.Bindings |> List.map _.Id) |> Set.ofList
+    // (the map names its kernel in the kernel slot, and may in its loop object)
+    let substs =
+        lambdas |> Map.toList |> List.choose (fun (id, lam) ->
+            match rowsAt.TryGetValue id, uses.TryGetValue id with
+            | (true, [ (rows, mapUses) ]), (true, n) when n = mapUses ->
+                let subst = shapeSignatureOf lam rows |> Map.ofList
+                let named (t: IRType) = shapeSymbolicNames t |> Set.exists subst.ContainsKey
+                if subst.IsEmpty || lam.Captures |> List.exists (fun c -> named c.Type)
+                   || not (shapeSpecNamesAreOwn funcById bindingIds subst lam.Body) then None
+                else Some (id, subst)
+            | _ -> None)
+        |> Map.ofList
+    if substs.IsEmpty then modules else
+    let retype =
+        mapIRExpr (fun e ->
+            match e with
+            | IRVar (id, ty) when substs.ContainsKey id -> IRVar (id, shapeRewriteType substs[id] ty)
+            | _ -> e)
+    modules |> List.map (fun m ->
+        { m with
+            Functions =
+                m.Functions |> List.map (fun f ->
+                    match Map.tryFind f.Id substs with
+                    | None -> { f with Body = retype f.Body }
+                    | Some subst ->
+                        { f with
+                            Params = f.Params |> List.map (fun p -> { p with Type = shapeRewriteType subst p.Type })
+                            RetType = shapeRewriteType subst f.RetType
+                            Body = retype (shapeRewriteExpr subst f.Body) })
+            Bindings = m.Bindings |> List.map (fun b -> { b with Value = retype b.Value }) })
+
 /// One planned specialization: the callee it copies, the name->literal map the
 /// copy bakes, and the fresh id/name the copy will carry.
 type internal ShapeSpec = {
@@ -5905,6 +6090,7 @@ type internal ShapeLambdaClone = {
 /// holding across the merge (the merged map is the union, and B's ids precede
 /// A's because a module can only import what was lowered before it).
 let shapeMonomorphizeModules (modules: IRModule list) (builder: IRBuilder) : IRModule list =
+    let modules = shapeKernelRows modules
     let debug = shapeSpecDebug ()
     let cap = shapeSpecCap ()
     let allFuncs = modules |> List.collect _.Functions

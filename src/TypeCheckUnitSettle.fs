@@ -21,7 +21,9 @@ type private Bound = Map<IRId, UnitSig option>
 /// OpenParams holds the lambda parameters nothing ever decided (a let-bound lambda
 /// spliced at its only use, a generic body's cells): zonk gave them a default
 /// type, which says nothing about their unit.
-type private Settle = { Env: TypeEnv; Errors: ResizeArray<CompileError>; OpenParams: System.Collections.Generic.HashSet<IRId> }
+/// Members holds the units of what a block's tuples were built of.
+type private Settle = { Env: TypeEnv; Errors: ResizeArray<CompileError>; OpenParams: System.Collections.Generic.HashSet<IRId>
+                        Members: System.Collections.Generic.Dictionary<IRId, UnitSig option list> }
 
 let private refuse (s: Settle) (span: Span) (e: TypeError) : unit =
     s.Errors.Add { Error = e; Span = span; Context = []; Code = None }
@@ -151,6 +153,7 @@ let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * U
         { e with Kind = TExprMatch (scrut', cases') }, units
     | TExprLet (name, id, value, body) ->
         let value', vu = whole value
+        nameMembers s bound id value
         let body', bu = settle s (Map.add id vu bound) body
         { e with Kind = TExprLet (name, id, value', body') }, bu
     | TExprBlock (stmts, final) ->
@@ -170,20 +173,25 @@ let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * U
          // A lambda applied where it is written: its body's unit is the call's.
          | _, TExprLambda _ -> { node with Type = withUnits s fu e.Type }, fu
          | FuncElem (_, ret), _ ->
+             // (its demands were judged where the call was typed, or by the map's unit walk)
              let derived =
-                 calleeDeclId s.Env f |> Option.bind (lookupUnitTransform s.Env)
-                 |> Option.bind (fun (exponents, residual) -> applyUnitTransform exponents residual (List.map snd settledArgs))
+                 match unitSchemeOf s.Env f |> Option.map (fun scheme -> unitSchemeAt "" scheme (List.map snd settledArgs)) with
+                 | Some (Ok u) -> u
+                 | _ -> None
              node, derived |> Option.orElseWith (fun () -> elemUnits s ret)
          | _ -> node, None)
     | TExprIndex (arr, idxs, id) ->
         let arr', au = whole arr
         { e with Kind = TExprIndex (arr', idxs |> List.map (whole >> fst), id) },
-        elemUnits s arr.Type |> Option.orElse au
+        au |> Option.orElseWith (fun () -> elemUnits s arr.Type)
     | TExprReduce (arr, kernel, init) ->
         let arr', au = whole arr
         let kernel' = fst (whole kernel)
         { e with Kind = TExprReduce (arr', kernel', init |> Option.map (whole >> fst)) },
-        elemUnits s arr.Type |> Option.orElse au
+        au |> Option.orElseWith (fun () -> elemUnits s arr.Type)
+    // A member of a tuple in reach (`let (p, q) = (x * x, t)`) is what was put there.
+    | TExprTupleIndex (value, { Kind = TExprLit (LitInt k) }) when (List.tryItem (int k) (memberUnits s bound value)).IsSome ->
+        typedExprMapChildren (whole >> fst) e, (memberUnits s bound value)[int k]
     | TExprField _ | TExprTupleIndex _ -> typedExprMapChildren (whole >> fst) e, projectionUnits s.Env e
     // A map inside a body: its kernel's parameters take the cells' units, which
     // the enclosing parameters decide.
@@ -209,7 +217,8 @@ let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * U
         let mutable units = None
         let node = typedExprMapChildren (fun c -> let c', u = whole c in units <- u; c') e
         node, units
-    | _ -> typedExprMapChildren (whole >> fst) e, None
+    // (any other form claims what the unit walk says of it)
+    | _ -> typedExprMapChildren (whole >> fst) e, ruled (kernelBodyUnits s.Env bound e)
 
 /// A value under a written type: converted into the written unit; a bare written
 /// type drops the unit.
@@ -217,6 +226,19 @@ and private settleInto (s: Settle) (context: string) (written: IRType) (units: U
     match elemUnits s written with
     | Some dst -> { into s context dst units value with Type = written }, Some dst
     | None -> { value with Type = written }, None
+
+/// The units of a tuple's members, where its text or its let is in reach; else none.
+and private memberUnits (s: Settle) (bound: Bound) (value: TypedExpr) : UnitSig option list =
+    match value.Kind with
+    // (settled for its unit only: its own visit reports what it refuses)
+    | TExprTuple parts -> parts |> List.map (settle { s with Errors = ResizeArray () } bound >> snd)
+    | TExprVar (_, id, _) -> (match s.Members.TryGetValue id with | true, units -> units | _ -> [])
+    | _ -> []
+
+and private nameMembers (s: Settle) (bound: Bound) (id: IRId) (value: TypedExpr) : unit =
+    match memberUnits s bound value with
+    | [] -> s.Members.Remove id |> ignore
+    | members -> s.Members[id] <- members
 
 and private withUnits (s: Settle) (units: UnitSig option) (t: IRType) : IRType =
     match units with
@@ -240,9 +262,21 @@ and private settleStmt (s: Settle) (bound: Bound) (stmt: TypedStmt) : TypedStmt 
         let value, units = settle s bound b.Value
         let value, units =
             if b.Ascribed && isNumber s b.Type then settleInto s "assignment" b.Type units value else value, units
+        if not b.Ascribed then nameMembers s bound b.VarId b.Value
+        // The names of `let (p, q) = ..`, each at its member's unit.
+        let rec along (path: int list) (value: TypedExpr) : UnitSig option option =
+            match path, value.Kind with
+            | [ k ], _ -> List.tryItem k (memberUnits s bound value)
+            | k :: rest, TExprTuple parts when k < parts.Length -> along rest parts[k]
+            | _ -> None
+        let parts =
+            match b.Destructure with
+            | DSTupleAt paths when paths.Length = b.SubBindings.Length && not b.Ascribed ->
+                List.zip b.SubBindings paths |> List.choose (fun ((_, id, _), path) -> along path b.Value |> Option.map (fun u -> (id, u)))
+            | _ -> []
         // (a lambda's own unit is its result's: no claim about the name)
         let units = if b.Value.Kind.IsTExprLambda then None else units
-        TStmtLet { b with Value = value }, Map.add b.VarId units bound
+        TStmtLet { b with Value = value }, parts |> List.fold (fun m (id, u) -> Map.add id u m) (Map.add b.VarId units bound)
     | TStmtAssign (target, value) ->
         let target', tu = settle s bound target
         let value', vu = settle s bound value
@@ -254,6 +288,12 @@ and private settleStmt (s: Settle) (bound: Bound) (stmt: TypedStmt) : TypedStmt 
         let hi' = fst (settle s bound hi)
         TStmtForIn (name, id, lo', hi', body |> List.mapFold (settleStmt s) bound |> fst), bound
 
+let rec private kernelParams (kernel: TypedExpr) : TypedParam list option =
+    match kernel.Kind with
+    | TExprLambda info -> Some info.Params
+    | TExprReynolds (inner, _) -> kernelParams inner
+    | _ -> None
+
 /// Every OUTERMOST lambda of an expression, settled. Code outside a lambda was
 /// converted as it was typed.
 let rec private settleLambdas (s: Settle) (e: TypedExpr) : TypedExpr =
@@ -261,6 +301,19 @@ let rec private settleLambdas (s: Settle) (e: TypedExpr) : TypedExpr =
     StackGuard.check "type checking" e.Span
     match e.Kind with
     | TExprLambda _ -> fst (settle s Map.empty e)
+    // A map's kernel, at the units of the cells THIS map hands it: one lambda may
+    // be the kernel of several (a parameter's own type says it where it can).
+    | TExprApply info ->
+        let bound =
+            match kernelParams info.Kernel with
+            | Some parms when parms.Length = info.Arrays.Length ->
+                List.zip parms info.Arrays |> List.fold (fun (m: Bound) (p, a) ->
+                    match elemUnits s a.Type with
+                    | Some u -> Map.add p.VarId (Some u) m
+                    | None -> m) Map.empty
+            | _ -> Map.empty
+        let kernel = info.Kernel
+        typedExprMapChildren (fun c -> if obj.ReferenceEquals (c, kernel) then fst (settle s bound c) else settleLambdas s c) e
     | _ -> typedExprMapChildren (settleLambdas s) e
 
 /// The parameters of `e`'s lambdas that are still open in the UNZONKED tree.
@@ -282,7 +335,8 @@ let rec private collectOpenParams (s: Settle) (e: TypedExpr) : unit =
 let settleModuleUnits (env: TypeEnv) (unzonked: TypedModule) (modul: TypedModule) : TypedModule * CompileError list =
     if Map.isEmpty env.Units then modul, []
     else
-        let s = { Env = env; Errors = ResizeArray (); OpenParams = System.Collections.Generic.HashSet<IRId> () }
+        let s = { Env = env; Errors = ResizeArray (); OpenParams = System.Collections.Generic.HashSet<IRId> ()
+                  Members = System.Collections.Generic.Dictionary<IRId, UnitSig option list> () }
         for decl in unzonked.Decls do
             match decl with
             | TDeclLet b | TDeclStatic b -> collectOpenParams s b.Value

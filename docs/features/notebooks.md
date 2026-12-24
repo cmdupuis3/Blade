@@ -5,6 +5,28 @@ while it runs. The four networks built this way are listed in
 [examples/README.md](../../examples/README.md); the operations they use are in
 [equivariant-nn.md](equivariant-nn.md).
 
+## What a cell leaves behind
+
+A session is one program: the cells you ran, in order. What each kind of cell adds to it:
+
+| A cell that | What later cells see |
+|---|---|
+| binds or defines (`let a = ...`, `function f ...`) | the binding; running it again replaces it where it stood |
+| assigns (`a = b`, `a(0) = 7`) | the new value |
+| is an expression that writes to a variable (`poke()`, `bump(a)` with a `mut` parameter, a block that assigns) | what it wrote, like an assignment |
+| is an expression that only computes (`a`, `reduce(a, (+))`) | nothing: it is shown and forgotten |
+
+```blade check
+let mut a: Array<Int64 like Idx<3>> = [1, 2, 3]
+function poke() -> Int64 = { a(0) = a(0) + 10; a(0) }
+poke()                       // in a cell of its own: shows 11, and `a` is [11, 2, 3] afterwards
+```
+
+Run the last cell twice and `a(0)` is 21, as it would be after two assignments. A write stays when an
+earlier cell is given a new definition: after `let mut a = ...` is run again with other numbers, the
+writes that followed it are made to the new array. Only binding the name again, below the write or by
+running the write's own `let r = poke()` cell with something else in it, takes a write away.
+
 ## A chart that updates while a cell runs
 
 ```blade check

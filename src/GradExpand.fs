@@ -244,7 +244,7 @@ let internal expandSort (fname: string) (_ctx: Ctx)
             let iotaN = sortIotaName name
             let permN = sortPermName name
             let invN = sortInvName name
-            let wantInv = (errMode.Value <> "jvp")
+            let wantInv = reverseMode ()
             // Already expanded? A composition round (`ad.jvp(ad.grad(f))`)
             // re-runs this pre-pass over a body this pass itself wrote, so
             // the plumbing is REUSED by name -- which is also what keeps the
@@ -417,7 +417,7 @@ let internal subsetHead =
 /// of them. Each message says what was met and the nearest spelling that
 /// works.
 let internal combinatorOpMsg (op: BinOp) : string =
-    let grad = (errMode.Value <> "jvp")   // grad and vjp share the reverse sweep
+    let grad = reverseMode ()
     match op with
     | OpApply ->
         if grad then
@@ -503,6 +503,7 @@ let rec internal walkExpr (fname: string) (ctx: Ctx) (onVar: string -> unit) (in
         arrs |> iterR (fun a ->
             match a.Kind with
             | ExprKind.ExprHalo _ | ExprKind.ExprRange _ -> Ok ()
+            | ExprKind.ExprZip es -> es |> iterR (walkExpr fname ctx onVar inKernel)
             | _ -> walkExpr fname ctx onVar inKernel a)
     // A let-bound `object_for(kern)` is a deferred iteration and gets no
     // tangent of its own -- but its kernel may CAPTURE differentiable data, and
@@ -548,6 +549,7 @@ let rec internal walkExpr (fname: string) (ctx: Ctx) (onVar: string -> unit) (in
         let walkOperand (a: Expr) =
             match a.Kind with
             | ExprKind.ExprHalo _ | ExprKind.ExprRange _ -> Ok ()
+            | ExprKind.ExprZip es -> es |> iterR (walkExpr fname ctx onVar inKernel)
             | _ -> walkExpr fname ctx onVar inKernel a
         // a var-bound loop side carries its binding's taint to the result
         (match lo2.Kind with ExprKind.ExprVar n -> onVar n | _ -> ())
@@ -617,7 +619,7 @@ let rec internal walkExpr (fname: string) (ctx: Ctx) (onVar: string -> unit) (in
     // LinearForms, admitted above -- and are listed only so a future grammar
     // change trips the exhaustiveness check rather than falling through.)
     | { Kind = ExprKind.ExprLambda _ } ->
-        err fname (if errMode.Value = "grad"
+        err fname (if reverseMode ()
                    then $"{subsetHead}; this kernel lambda is never applied to a loop object in a position reverse mode can lower, so there is nothing to differentiate it AGAINST -- apply it (`let m = <loop> <@> <kernel> |> compute`) where its result is used"
                    else $"{subsetHead}; a kernel lambda is differentiable only as the kernel of a `<@>` application, not as a value in its own right")
     | { Kind = ExprKind.ExprMethodFor _ } | { Kind = ExprKind.ExprObjectFor _ } ->
@@ -1485,7 +1487,7 @@ let rec internal staticDimsOf (ctx: Ctx) (denv: Map<string, int list>) (e: Expr)
     // its shape is the shrunk interior N - Shrink, from the surface
     // literals. Its FLOW is GradSweeps.adjointOfInit's gather arm (the
     // shape is only offered where that flow exists: reverse mode).
-    | _ when errMode.Value = "grad" && (soleHaloOf e).IsSome ->
+    | _ when reverseMode () && (soleHaloOf e).IsSome ->
         (match soleHaloOf e with
          | Some (inner, offs, _) ->
              haloAccessOfSurface ctx inner offs |> Option.map (fun (h, n) -> [ n - int h.Shrink ])
@@ -1536,7 +1538,68 @@ let rec internal staticDimsOf (ctx: Ctx) (denv: Map<string, int list>) (e: Expr)
     | ExprKind.ExprSort (a, _) -> staticDimsOf ctx denv a
     // a solve against LU factors: the right-hand side's shape
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, [ _; _; b ]) when isLuSolveName n -> staticDimsOf ctx denv b
+    // Lifted arithmetic: array operands of one operator have one shape (the
+    // checker refuses another), a scalar operand has none. The flow is
+    // GradSweeps.adjointOfInit's lifted arm.
+    | ExprKind.ExprBinOp (Elementwise, LiftedOp, l, r) ->
+        (match staticDimsOf ctx denv l with Some ds -> Some ds | None -> staticDimsOf ctx denv r)
+    | ExprKind.ExprUnaryOp (_, inner) -> staticDimsOf ctx denv inner
+    // a partial fold keeps the leading axes
+    | ExprKind.ExprReduce (src, _, _, axesOpt) ->
+        (match staticDimsOf ctx denv src, axesOpt with
+         | Some ds, None when ds.Length > 1 -> Some (List.take (ds.Length - 1) ds)
+         | Some ds, Some { Kind = ExprKind.ExprLit (LitInt k) } when k >= 1L && int k < ds.Length -> Some (List.take (ds.Length - int k) ds)
+         | _ -> None)
+    // a row, `A(i)` with fewer indices than A has axes
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, ixs) when Map.containsKey n denv ->
+        let ds = denv[n]
+        if ixs.Length < ds.Length && ixs |> List.forall (fun ix -> (staticDimsOf ctx denv ix).IsNone)
+        then Some (List.skip ixs.Length ds)
+        else None
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, args) when liftsOverArrays ctx n ->
+        args |> List.tryPick (staticDimsOf ctx denv)
     | _ -> None
+
+/// The value at `idx` of an array written as lifted arithmetic: every array
+/// operand becomes its read at `idx`, every scalar operand stays. This is the
+/// one meaning of such an array for both sweeps, so an active scalar operand
+/// is met once per cell. None when an operand has no cell rule (a combinator,
+/// a gather, an outer operator): the normalization binds those first.
+let rec internal liftedCell (ctx: Ctx) (dims: Map<string, int list>) (arrays: Set<string>) (idx: Expr list) (e: Expr) : Expr option =
+    let cell = liftedCell ctx dims arrays idx
+    let re k = Some (inheritSpan e k)
+    if not (producesArray ctx dims arrays e) then
+        Some e
+    else
+        match e.Kind with
+        | ExprKind.ExprVar _ -> re (ExprApp (e, idx))
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n } as f, ixs) when Set.contains n arrays ->
+            if ixs |> List.exists (producesArray ctx dims arrays) then None
+            else re (ExprApp (f, ixs @ idx))
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n } as f, args) when liftsOverArrays ctx n ->
+            traverseO cell args |> Option.bind (fun args' -> re (ExprApp (f, args')))
+        | ExprKind.ExprBinOp (Elementwise, (LiftedOp as op), l, r) ->
+            Option.map2 (fun l' r' -> inheritSpan e (ExprBinOp (Elementwise, op, l', r'))) (cell l) (cell r)
+        | ExprKind.ExprUnaryOp (op, inner) -> cell inner |> Option.bind (fun i -> re (ExprUnaryOp (op, i)))
+        | ExprKind.ExprCompute inner | ExprKind.ExprPure inner -> cell inner
+        // an array ascription says nothing about one cell that the operands do not
+        | ExprKind.ExprTyped (inner, _) when producesArray ctx dims arrays inner -> cell inner
+        | _ -> None
+
+/// Is `e` an array written as lifted arithmetic (or a row, or a chain of
+/// those) that `liftedCell` reads by cell? A bare name is an alias, which has
+/// a rule of its own.
+let internal isLiftedArray (ctx: Ctx) (dims: Map<string, int list>) (arrays: Set<string>) (e: Expr) : bool =
+    let rec strip (x: Expr) =
+        match x.Kind with
+        | ExprKind.ExprCompute i | ExprKind.ExprPure i | ExprKind.ExprTyped (i, _) -> strip i
+        | _ -> x
+    match (strip e).Kind with
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, _) when isLuSolveName n -> false
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, _) when Set.contains n arrays || liftsOverArrays ctx n ->
+        producesArray ctx dims arrays e
+    | ExprKind.ExprBinOp (_, LiftedOp, _, _) | ExprKind.ExprUnaryOp _ -> producesArray ctx dims arrays e
+    | _ -> false
 
 /// Zero array literal for a dims list (rank-general).
 let rec internal zerosOfDims (w: AdWidth) (dims: int list) : Expr =

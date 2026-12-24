@@ -193,7 +193,7 @@ let private isPointGroup (g: Group) = g.IsPoint
 let private staticArgValue (statics: StaticEnv) (e: Expr) : Result<StaticValue, string> =
     match e.Kind with
     | ExprKind.ExprLit (LitInt n) -> Ok (SVInt n)
-    | ExprKind.ExprVar name ->
+    | StaticName name ->
         match Map.tryFind name statics.Values with
         | Some sv -> Ok sv
         | None -> Error $"'{name}' is not a `let static` binding"
@@ -209,7 +209,7 @@ let private specOfArg (statics: StaticEnv) (what: string) (e: Expr) : Result<Spe
 let private pgGroupArgName (statics: StaticEnv) (e: Expr) : Result<string, string> =
     match e.Kind with
     | ExprKind.ExprLit (LitString s) -> Ok s
-    | ExprKind.ExprVar name ->
+    | StaticName name ->
         match Map.tryFind name statics.Values with
         | Some (SVString s) -> Ok s
         | Some _ -> Error ($"'{name}' is a `let static` binding but not a STRING -- GROUP names a registered point group, e.g. \"C4\"")

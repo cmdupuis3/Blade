@@ -900,6 +900,12 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
     let subst = env.Shared.Subst
     let mkErr (span: Span) (e: TypeError) : CompileError =
         { Error = e; Span = span; Context = []; Code = None }
+    let textCoordinate (a: TypedExpr) =
+        (match a.Kind with TExprTuple es -> es | _ -> [ a ])
+        |> List.tryFind (fun c ->
+            match IR.stripUnits (subst.Resolve c.Type) with
+            | IRTScalar ETString | IRTIdxTagged (IRTScalar ETString, _) -> true
+            | _ -> false)
     let judgeSubscripts (arr: TypedExpr) (arrTy: IRArrayType) (args: TypedExpr list) =
         let synthetic = isSynthesizedBuffer env arr
         subscriptSlotPairs arrTy args
@@ -908,6 +914,10 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
             | Some e -> Some (mkErr a.Span e)
             | None ->
                 match ix.Tag, IR.stripUnits (subst.Resolve a.Type) with
+                // text no axis of the compound looked up
+                | _ when ix.IxKind = IxKCompound && (textCoordinate a).IsSome ->
+                    let c = (textCoordinate a).Value
+                    Some (mkErr c.Span (SubscriptNotIntegral (ppIRType (subst.Resolve c.Type))))
                 | Some tag, IRTIdxTagged (_, IRefNamed argTag)
                     when not (tag.StartsWith "__") && argTag <> tag && not (slotIsEnumIdx env ix) ->
                     Some (mkErr a.Span (IndexTagMismatchNamed (tag, argTag)))
@@ -1024,6 +1034,19 @@ let internal defaultedParamArgument (env: TypeEnv) (f: TypedExpr) (args: TypedEx
 let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : CompileError list =
     let here =
         let at (o: TypedExpr) = if o.Span.StartLine > 0 then o.Span else expr.Span
+        // A float literal that took an open value's type (joinLiteralToOpen).
+        let joined =
+            match expr.Kind with
+            | TExprIf (_, a, b) -> [ a; b ]
+            | TExprMatch (_, cases) -> cases |> List.map _.Body
+            | TExprArrayLit (cells, _) -> cells
+            // (the identity the compiler seeds an unseeded fold with is no literal of the program)
+            | TExprReduce (_, _, Some seed) when not (isUnseededSeed seed) -> [ seed ]
+            | _ -> []
+            |> List.tryPick (fun p ->
+                let p = match p.Kind with TExprBlock (_, Some final) -> final | _ -> p
+                joinedLiteralClash env p |> Option.map (fun e -> { Error = e; Span = at p; Context = []; Code = None }))
+        if joined.IsSome then Option.toList joined else
         match expr.Kind with
         // The numbers-only rule's post-zonk half (formalism 2.4): an operand
         // that was open when the operator was typed (a kernel parameter, a

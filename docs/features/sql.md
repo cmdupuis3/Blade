@@ -93,7 +93,8 @@ present cells return their dense value; cardinality is the pass count.
 
 Canonical application form: FLAT positional subscripts like SymIdx — `B(lat, lon)`,
 with trailing regular dims appended (`B(lat, lon, t)`; omitting the trailing
-index yields the contiguous trailing-row sub-view). The historical tuple
+index yields the contiguous trailing row, a view). Of an array with several
+trailing dims a cell cannot be read by key (BL7001). The historical tuple
 spelling `B((lat, lon))` and every wildcard form are rejected with a steering
 diagnostic pointing at SparseIdx.
 

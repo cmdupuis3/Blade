@@ -1086,14 +1086,16 @@ and orbitIndexRecord env (id: IRId) (levels: (int * bool) list)
         // before it lands in the record's int field -- see mkWreathIndexRecord,
         // which both this producer and DEDUCTION share so the two cannot build
         // differently-shaped records for the same class.
-        let baseExtent =
+        let baseExtent, baseTag =
             match baseIdx with
-            | SymBaseExtent extent -> lowerExtentExpr env extent
-            | SymBaseIndex baseTy -> (lowerIndexType env 0 baseTy).Extent
+            | SymBaseExtent extent -> lowerExtentExpr env extent, None
+            | SymBaseIndex baseTy ->
+                let b = lowerIndexType env 0 baseTy
+                b.Extent, b.Tag
             // Deferred like the block-spec base: only the product EXTENT
             // survives under a wreath class (the record's Tag is "__orbidx").
-            | SymBaseProduct factorTys -> (productFrameIndexRecord env id 1 SymNone factorTys).Extent
-        mkWreathIndexRecord id normalized baseExtent
+            | SymBaseProduct factorTys -> (productFrameIndexRecord env id 1 SymNone factorTys).Extent, None
+        mkWreathIndexRecord id normalized baseExtent baseTag
 
 /// Resolve a SparseIdx keys expression to its (source, rank). Shared by the
 /// SparseIdx<keys> TYPE form (lowerIndexType, which raises TypeErrorRaised) and
@@ -1108,6 +1110,11 @@ and orbitIndexRecord env (id: IRId) (levels: (int * bool) list)
 ///   RUNTIME: a named variable of rank-1 tuple-element array type
 ///            (SkRuntime), mirroring the compound mask's deferred build.
 and resolveSparseKeysSource (env: TypeEnv) (keysExpr: Expr) : Result<SparseKeysSource * int, string> =
+    // a key held as a label's text is no position the key table can hold
+    let textKeyHint (ts: IRType list) =
+        let isText t = match IR.stripUnits t with IRTScalar ETString | IRTIdxTagged (IRTScalar ETString, _) -> true | _ -> false
+        if ts |> List.exists isText then ". Text labels are not sparse keys: give the axis an integer `EnumIdx`, or keep the cells with a mask over it, `compound(dense, mask)`"
+        else ""
     match evalStaticValueExpr env keysExpr with
     | Ok sv ->
         let decodeEntry (e: StaticEval.StaticValue) : Result<int64 list, string> =
@@ -1151,11 +1158,11 @@ and resolveSparseKeysSource (env: TypeEnv) (keysExpr: Expr) : Result<SparseKeysS
                                 | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), _) -> true
                                 | _ -> false
                             if ts |> List.forall natLike then Ok (SkRuntime (IRVar (vi.VarId, vi.Type)), ts.Length)
-                            else Error (sprintf "SparseIdx<%s>: key tuple components must be Nat-valued; '%s' has element type %s" name name (ppIRType arr.ElemType))
+                            else Error (sprintf "SparseIdx<%s>: key tuple components must be Nat-valued; '%s' has element type %s%s" name name (ppIRType arr.ElemType) (textKeyHint ts))
                         | IRTNat _ | IRTScalar ETInt64 | IRTScalar ETInt32 ->
                             Ok (SkRuntime (IRVar (vi.VarId, vi.Type)), 1)
                         | other ->
-                            Error (sprintf "SparseIdx<%s>: keys must be a rank-1 array of Nat tuples (Array<(Nat, ...) like ...>); '%s' has element type %s" name name (ppIRType other)))
+                            Error (sprintf "SparseIdx<%s>: keys must be a rank-1 array of Nat tuples (Array<(Nat, ...) like ...>); '%s' has element type %s%s" name name (ppIRType other) (textKeyHint [ other ])))
                    | ArrayElem _ ->
                        Error $"SparseIdx<{name}>: keys array must be rank 1 (one key tuple per entry)"
                    | other ->
@@ -1647,15 +1654,21 @@ let noteMaskedAxes (env: TypeEnv) (compoundTy: IRType) (maskArr: IRArrayType) =
     | ArrayElem { IndexTypes = h :: _ } -> env.Shared.KeyedAxisTags[h.Extent] <- coordinateTags maskArr.IndexTypes
     | _ -> ()
 
-/// keyedAxisTags, the coordinates over an INTEGER EnumIdx only, whose written
-/// values are not their positions: those a subscript must look up and a range
-/// must hand over as values of the type.
+/// keyedAxisTags, the coordinates over an EnumIdx only, whose written values
+/// (text, or integers) are not their positions: those a subscript must look up
+/// and a range must hand over as values of the type.
 let keyedEnumAxes (env: TypeEnv) (ix: IRIndexType) : string option list =
     keyedAxisTags env ix
     |> List.map (Option.filter (fun tag ->
         match intEnumKeysOfTag env tag with
         | Some keys -> not (Blade.Zonk.keysArePositions keys)
-        | None -> false))
+        | None -> (textEnumLabelsOfTag env tag).IsSome))
+
+/// A value of the EnumIdx `axis` as an iteration hands it over: text for a
+/// String one, else its position carrying the type's name.
+let private enumCoordinateType (env: TypeEnv) (axis: string) : IRType =
+    let inner = if (textEnumLabelsOfTag env axis).IsSome then ETString else ETInt64
+    IRTIdxTagged (IRTScalar inner, IRefNamed axis)
 
 /// Decide the element type for a virtual array iterating over a given
 /// index: the element values produced ARE positions in the indexed space,
@@ -1680,9 +1693,9 @@ let elemTypeForIterationIndex (env: TypeEnv) (idx: IRIndexType) : IRType =
         IRTIdxTagged (IRTScalar ETInt64, IRefNamed name)
     | _ ->
         // the one coordinate of a rank-1 compound or sparse range over an
-        // integer EnumIdx is a value of it (gap G753)
+        // EnumIdx is a value of it (gaps G753, G891)
         match (if idx.IxKind = IxKCompound || idx.IxKind = IxKSparse then keyedEnumAxes env idx else []) with
-        | [ Some axis ] -> IRTIdxTagged (IRTScalar ETInt64, IRefNamed axis)
+        | [ Some axis ] -> enumCoordinateType env axis
         | _ -> IRTScalar ETInt64
 
 /// A restricted product carries one provenance per field, even when two
@@ -1692,14 +1705,13 @@ let iterationComponentTypes (env: TypeEnv) (idx: IRIndexType) =
     | IRSparseKeys (SkDomain p) ->
         p.Levels |> List.map (fun l ->
             match l.Axis with
-            | Some axis when (textEnumLabelsOfTag env axis).IsSome -> IRTIdxTagged (IRTScalar ETString, IRefNamed axis)
-            | Some axis -> IRTIdxTagged (IRTScalar ETInt64, IRefNamed axis)
+            | Some axis -> enumCoordinateType env axis
             | None -> IRTScalar ETInt64)
     | _ ->
         let axes = if idx.IxKind = IxKCompound || idx.IxKind = IxKSparse then keyedEnumAxes env idx else []
         if idx.Rank >= 2 && axes.Length = idx.Rank && axes |> List.exists Option.isSome then
             axes |> List.map (function
-                | Some axis -> IRTIdxTagged (IRTScalar ETInt64, IRefNamed axis)
+                | Some axis -> enumCoordinateType env axis
                 | None -> IRTScalar ETInt64)
         else List.replicate idx.Rank (elemTypeForIterationIndex env idx)
 

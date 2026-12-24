@@ -2504,10 +2504,8 @@ let private partialRowsLlvmInputBoundary () =
     let scalarMap = prologue + "let P = method_for(M) <@> lambda(v: Float64) -> v * v + 1.0 |> compute\n"
     let scalarTerminal =
         "let x = Float64([1.0, 2.0, 3.0])\nlet total = reduce(method_for(x) <@> lambda(v: Float64) -> v * v + 1.0, (+), 7.0)\n"
-    // An unannotated full rank-2 fold takes TypeCheckInfer.rankKDesugar:
-    // bind the anonymous matrix, then index it in a serial IRForRange nest.
-    // This pre-existing topology is distinct from a direct scalar terminal.
-    let rankTwoMaterialized = partialRowsSrc.Replace("let rows =", "let total =").Replace("(+), 7.0)", "(+), 7.0, axes = 2)")
+    // The full fold of a map written in place is the same terminal over the map's two-level nest.
+    let rankTwoFullFold = partialRowsSrc.Replace("let rows =", "let total =").Replace("(+), 7.0)", "(+), 7.0, axes = 2)")
     let virtuals =
         "type I = Idx<3>\nlet forward = method_for(range<I>) <@> lambda(i: Int64) -> Float64(i) |> compute\n"
         + "let backward = method_for(reverse<I>) <@> lambda(i: Int64) -> Float64(i) |> compute\n"
@@ -2530,7 +2528,8 @@ let private partialRowsLlvmInputBoundary () =
           ("panicking_producer_row_input_forced", panicking, ["6x8"; "6x8"; "2x8"]);
           ("scalar_input_map_unchanged", scalarMap, ["6x8"; "6x8"]);
           ("rank1_direct_scalar_terminal_unchanged", scalarTerminal, ["3x8"]);
-          ("rank2_full_fold_materialized_desugar", rankTwoMaterialized, ["6x8"; "6x8"]);
+          // gap G808: the fold runs in the map's own nest, with no pool for the map
+          ("rank2_full_fold_of_a_map_in_place", rankTwoFullFold, ["6x8"]);
           ("virtual_scalar_range_and_reverse_unchanged", virtuals, ["3x8"; "3x8"]);
           ("virtual_multislot_range_unchanged", virtualMulti, ["6x8"]) ]
     [ for gate in ["on"; "0"] do
@@ -2564,7 +2563,7 @@ let private partialRowsLlvmInputBoundary () =
                                 | _ -> ()) b.Value
                     let topology =
                         if suffix = "rank1_direct_scalar_terminal_unchanged" then fused && not serialNest
-                        elif suffix = "rank2_full_fold_materialized_desugar" then serialNest && not fused && mapped.Overlaps indexed
+                        elif suffix = "rank2_full_fold_of_a_map_in_place" then fused && not serialNest
                         else true
                     if actual = expected && privateOutput && topology then
                         resultLine Pass name ($"pool layouts={actual}; topology verified; no extra row-input copy"); true
@@ -3522,7 +3521,7 @@ let private fullFoldRoute (m: IR.IRModule) =
 
 let private fullFoldEmission () =
     withTransposeRows (fun () ->
-        let name = "full_map_fold_cpp_and_real_llvm_elide_private_matrix"
+        let name = "full_map_fold_cpp_and_real_llvm_make_no_matrix"
         let emit gate =
             withGate "BLADE_FUSION" gate (fun () ->
                 match lower (fullFoldPrimary ()) with
@@ -3547,117 +3546,15 @@ let private fullFoldEmission () =
             let totalPrint =
                 totalLabel.Success && ll.Contains("call void @blade_print_f64(ptr " + totalLabel.Groups[1].Value + ", double ")
             checkAll name ll info
-                [ ("actual IRC route", fullFoldRoute md && not (fullFoldRoute old));
-                  ("required M only: " + info, rank2 cpp = 1 && rank2 off = 2 && rank2 demanded = 2);
-                  ("actual LLVM allocation cells: " + info, layouts ll = ["9x8"] && layouts oldLl = ["9x8"; "9x8"]);
+                [ ("fused terminal, whatever BLADE_FUSION says", fullFoldRoute md && fullFoldRoute old);
+                  ("required M only: " + info, rank2 cpp = 1 && rank2 off = 1 && rank2 demanded = 2);
+                  ("actual LLVM allocation cells: " + info, layouts ll = ["9x8"] && layouts oldLl = ["9x8"]);
                   ("source read participates in evaluation", sourceRead && evaluation.Contains "fmul double" && evaluation.Contains "fadd double");
                   ("one literal scalar seed", System.Text.RegularExpressions.Regex.Matches(cpp, @"double total = 7\.0;").Count = 1);
                   ("required original input and scalar print", cpp.Contains "\"M = [\"" && cpp.Contains "\"total = \"" && ll.Contains "M = [" && totalPrint);
                   ("demanded producer and rows print", demanded.Contains "\"P = [\"" && demanded.Contains "\"rows = [\"");
                   ("no new reassociation licence", not (ll.Contains "fadd reassoc") && not (ll.Contains "fmul reassoc")) ]
         | a, b, c -> resultLine Fail name ($"ON={a}; OFF={b}; demanded={c}"); false)
-
-let private fullFoldProofs () =
-    withTransposeRows (fun () ->
-        match withGate "BLADE_FUSION" "0" (fun () -> lower (fullFoldPrimary ())) with
-        | Error e -> resultLine Fail "full_map_fold_proof_setup" e; [false]
-        | Ok ir ->
-            let m = ir.Modules.Head
-            let host = m.Bindings |> List.find (fun b -> b.Name = "total")
-            let source = m.Bindings |> List.find (fun b -> b.Name = "M")
-            let builder () =
-                let b = IR.IRBuilder ()
-                b.EnsureAtLeast 1000000
-                b
-            let run foreign (md: IR.IRModule) = Optimize.optimizeModuleWithForeignCensus (builder ()) md.Functions true foreign md
-            let change value = { m with Bindings = m.Bindings |> List.map (fun b -> if b.Id = host.Id then { b with Value = value } else b) }
-            let hostMap f = change (IR.mapIRExpr f host.Value)
-            match host.Value with
-            | IR.IRLet (pid, IR.IRApplyCombinator info, IR.IRLet (acc, _, _)) ->
-                let map = match info.Kernel with IR.IRVar (id, _) -> m.Functions |> List.find (fun f -> f.Id = id) | _ -> failwith "map"
-                let fold = m.Functions |> List.find (fun f -> f.Id <> map.Id)
-                let alterFunction id f = { m with Functions = m.Functions |> List.map (fun c -> if c.Id = id then f c else c) }
-                let alterInfo f = hostMap (function IR.IRApplyCombinator i -> IR.IRApplyCombinator (f i) | e -> e)
-                let scalar = Blade.Types.IRTScalar Blade.Types.ETFloat64
-                let lit = IR.IRLit (IR.IRLitFloat 0.0)
-                let local = IR.IRVar (pid, info.OutputType)
-                let extra = { host with Id = 995001; Name = "extra" }
-                let writer =
-                    { host with
-                        Id = 995002
-                        Name = "writer"
-                        Type = Blade.Types.IRTUnit
-                        Value = IR.IRAssign (IR.IRIndex (IR.IRVar (source.Id, source.Type), [IR.IRLit (IR.IRLitInt 0L); IR.IRLit (IR.IRLitInt 0L)], None), lit) }
-                let hiddenIx =
-                    match info.OutputType with IR.ArrayElem a -> { a.IndexTypes.Head with Extent = local } | _ -> failwith "output"
-                let hiddenType = IR.mkArrayArrow [hiddenIx] scalar None
-                let observer =
-                    { map with
-                        Id = 995003
-                        Name = "unused"
-                        Body = lit
-                        Params = [{ map.Params.Head with VarId = 995004; Type = hiddenType }] }
-                let unknown = IR.IRApp (IR.IRVar (995099, IR.mkFuncArrow [scalar] scalar), [IR.IRVar (map.Params.Head.VarId, scalar)], scalar)
-                let cases: (string * IR.IRModule) list =
-                    [ ("shared_expression_other_host", { m with Bindings = m.Bindings @ [extra] });
-                      ("local_alias", { m with Bindings = m.Bindings @ [{ extra with Value = local; Type = info.OutputType }] });
-                      ("source_writer", { m with Bindings = m.Bindings @ [writer] });
-                      ("host_execution_payload", { m with SparseInits = m.SparseInits.Add(host.Id, lit) });
-                      ("local_execution_payload", { m with SparseInits = m.SparseInits.Add(pid, lit) });
-                      ("unused_parameter_extent", { m with Functions = m.Functions @ [observer] });
-                      ("unused_return_extent", { m with Functions = m.Functions @ [{ observer with Params = []; RetType = hiddenType }] });
-                      ("declared_type_extent", { m with Types = m.Types @ [IR.IRTDIndexType ("Hidden", hiddenIx)] });
-                      ("unknown_map", alterFunction map.Id (fun f -> { f with Body = unknown }));
-                      ("failing_map", alterFunction map.Id (fun f -> { f with Body = IR.IRUnaryOp (IR.IRMath "lgamma", IR.IRVar (f.Params.Head.VarId, scalar)) }));
-                      ("capture", alterFunction fold.Id (fun f -> { f with Captures = [{ Id = pid; Name = "hidden"; Type = info.OutputType; IsMutable = false }] }));
-                      ("parallel_fold", alterFunction fold.Id (fun f -> { f with IsOmpParallel = true; Parallelism = [(0, 1)] }));
-                      ("duplicate_unit_identity", hostMap (function IR.IRLet (_, (IR.IRAssign _ as v), b) -> IR.IRLet (acc, v, b) | e -> e));
-                      ("extra_final_read", hostMap (function IR.IRVar (id, ty) when id = acc -> IR.IRBinOp (IR.IRElementwise, IR.IRAdd, IR.IRVar (id, ty), lit, IR.SrcLoc.Nowhere) | e -> e));
-                      ("nonunit_continuation", hostMap (function IR.IRLit IR.IRLitUnit -> lit | e -> e));
-                      ("nonzero_lower_bound", hostMap (function IR.IRForRange (id, _, hi, b) -> IR.IRForRange (id, IR.IRLit (IR.IRLitInt 1L), hi, b) | e -> e));
-                      ("wrong_upper_bound", hostMap (function IR.IRForRange (id, lo, _, b) -> IR.IRForRange (id, lo, IR.IRLit (IR.IRLitInt 2L), b) | e -> e));
-                      ("swapped_equal_extent_axes", hostMap (function IR.IRIndex (IR.IRVar (id, ty), [a;b], identity) when id = pid -> IR.IRIndex (IR.IRVar (id, ty), [b;a], identity) | e -> e));
-                      ("reversed_fold_arguments", hostMap (function IR.IRApp (k, [a;b], ty) -> IR.IRApp (k, [b;a], ty) | e -> e));
-                      ("nonliteral_seed", hostMap (function IR.IRLet (id, _, b) when id = acc -> IR.IRLet (id, unknown, b) | e -> e));
-                      ("hidden_apply_metadata", alterInfo (fun i -> { i with SharedIndexTypes = [hiddenIx] }));
-                      ("hidden_method_metadata", alterInfo (fun i ->
-                          let loop =
-                              match i.Loop with
-                              | IR.IRMethodFor mf -> IR.IRMethodFor { mf with SharedIndexTypes = [hiddenIx] }
-                              | x -> x
-                          { i with Loop = loop }));
-                      ("malformed_mutable_identity", { m with MutableArrayLets = m.MutableArrayLets.Add acc }) ]
-                let changed = run Set.empty m
-                let actual = changed.Bindings |> List.find (fun b -> b.Id = host.Id)
-                let distinct =
-                    match source.Type, info.OutputType with
-                    | IR.ArrayElem input, IR.ArrayElem output ->
-                        (input.IndexTypes |> List.map _.Id) <> (output.IndexTypes |> List.map _.Id)
-                        && List.forall2 IRTotality.sameIndex input.IndexTypes output.IndexTypes
-                    | _ -> false
-                let positive =
-                    checkAll "full_map_fold_actual_unit_wrappers_and_complete_census" "" "known early shape; same index provenance despite distinct numeric IDs"
-                        [ ("new actual IRC route", fullFoldRoute changed);
-                          ("host identity unchanged and no callable minted", actual.Id = host.Id && actual.Name = host.Name && actual.Type = host.Type && changed.Functions.Length = m.Functions.Length);
-                          ("only eliminated p ownership entry removed", m.MutableArrayLets.Contains pid && changed.MutableArrayLets = m.MutableArrayLets.Remove pid);
-                          ("distinct axis IDs admitted by sameIndex", distinct);
-                          ("unknown summaries structurally proved", map.Effects.Unknown && fold.Effects.Unknown);
-                          ("missing complete census refuses", not (fullFoldRoute (Optimize.optimizeModule (builder ()) m.Functions true m)));
-                          ("foreign local demand refuses", not (fullFoldRoute (run (Set.singleton pid) m)));
-                          ("foreign source/version demand refuses", not (fullFoldRoute (run (Set.singleton source.Id) m)));
-                          ("default non-repro path refuses", withGate "BLADE_FP_REASSOC" null (fun () -> withGate "BLADE_FP_REPRO" null (fun () -> not (fullFoldRoute (run Set.empty m)))));
-                          ("per-call fusion off refuses", withGate "BLADE_FUSION" "0" (fun () -> not (fullFoldRoute (run Set.empty m)))) ]
-                let refusals =
-                    cases |> List.map (fun (suffix, md) ->
-                        let name = "full_map_fold_declines_" + suffix
-                        if not (fullFoldRoute (run Set.empty md)) then
-                            resultLine Pass name "exact proof declines"
-                            true
-                        else
-                            resultLine Fail name "unsupported region was rewritten"
-                            false)
-                positive :: refusals
-            | _ -> resultLine Fail "full_map_fold_proof_setup" "observed early topology changed"; [false])
 
 let private fullFoldValues () =
     let cases =
@@ -6397,6 +6294,16 @@ let private hoistSrc =
 let private hoistGuardedSrc =
     "function avg(row: T^1) -> Float64 = Float64(reduce(row, (+))) / Float64(extents(row))\n"
     + "function cov(a: T^1, b: T^1) where comm(a, b) -> Float64 = avg((a - avg(a)) * (b - avg(b)))\n"
+    + "let n = reduce(Int64([1, 1, 2]), (+))\n"
+    + "let R = method_for(range<Idx<3>>, 0..n) <@> lambda(i, j) -> Float64(i * j) |> compute\n"
+    + "let C = method_for(R, R) <@> cov |> compute\n"
+
+/// The same kernel over rows of a LITERAL length: the map types it at 4 cells
+/// (G809), so the nest always runs a cell and would evaluate `avg` there. The
+/// hoisted value needs no guard.
+let private hoistStaticRowsSrc =
+    "function avg(row: T^1) -> Float64 = Float64(reduce(row, (+))) / Float64(extents(row))\n"
+    + "function cov(a: T^1, b: T^1) where comm(a, b) -> Float64 = avg((a - avg(a)) * (b - avg(b)))\n"
     + "let R: Array<Float64 like Idx<3>, Idx<4>> = [[1.0, 2.0, 3.0, 6.0], [2.0, 4.0, 6.0, 8.0], [0.0, 1.0, 0.0, 1.0]]\n"
     + "let C = method_for(R, R) <@> cov |> compute\n"
 
@@ -6472,6 +6379,22 @@ let private hoistGuardsOnNonEmptyNest () =
             true
         else
             resultLine Fail name ($"expected 0 per-cell `avg` calls and 2 guarded lets, got {inNest} and {guarded}")
+            false
+
+/// Rows of a literal length: both invariants bound once, with no guard.
+let private hoistUnguardedOnStaticRows () =
+    let name = "hoist_unguarded_on_rows_of_a_literal_length"
+    match cppOfSource name hoistStaticRowsSrc with
+    | Error e -> resultLine Fail name e; false
+    | Ok cpp ->
+        let inNest = perCellAvgCalls cpp
+        let bound = System.Text.RegularExpressions.Regex.Matches(cpp, @"auto __v\d+ = avg").Count
+        let guarded = System.Text.RegularExpressions.Regex.Matches(cpp, @"\? avg").Count
+        if inNest = 0 && bound = 2 && guarded = 0 then
+            resultLine Pass name "two unconditional lets, no `avg` call in the nest"
+            true
+        else
+            resultLine Fail name ($"expected 0 per-cell `avg` calls, 2 unconditional lets and 0 guarded, got {inNest}, {bound} and {guarded}")
             false
 
 /// BLADE_HOIST=0: the call stays in the nest, as written.
@@ -14599,7 +14522,6 @@ let runOptimizeTests () =
           yield! sparseWildcardInterpreterWrites ()
           yield! sparseWildcardInterpreterWriteSources ()
           fullFoldEmission ()
-          yield! fullFoldProofs ()
           yield! fullFoldValues ()
           // Compaction fusion v2 (round 3 item T4: the gather at the mask
           // site, positions elided under the demand census).
@@ -14737,6 +14659,7 @@ let runOptimizeTests () =
           // reads only under a branch) and the escape hatch.
           hoistMovesCallOutOfNest ()
           hoistGuardsOnNonEmptyNest ()
+          hoistUnguardedOnStaticRows ()
           decisionCase "decision_hoist_applied" hoistSrc "invariant-hoist" applied "invariant-hoist applied"
           decisionCase "decision_hoist_guarded" hoistGuardedSrc "invariant-hoist"
               (fun d -> applied d && d.Evidence |> List.exists (fun e -> e.Contains "when the iteration space is non-empty"))

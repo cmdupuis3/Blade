@@ -1,0 +1,57 @@
+// TEST: A `mut` Parameter Handed Back Beside A Literal Arm Is Shared
+// Gap G871: the parameter's arm hands back the caller's array (formalism 2.7), and
+// the literal's arm makes a new one. The two arms were stored in one new buffer.
+type I = Idx<2>
+type A = Array<Int64 like I>
+function lit_last(k: Int64, x: mut A) -> A = if k == 0 then x else [7, 8]
+function lit_first(k: Int64, x: mut A) -> A = if k == 0 then [7, 8] else x
+function by_match(k: Int64, x: mut A) -> A = match k with
+    | 0 -> x
+    | 1 -> [7, 8]
+    | _ -> { let q = k * 2
+        [q, q + 1] }
+function touch(x: mut A) -> A = {
+    x(0) = x(0) + 100
+    x
+}
+function by_call(k: Int64, x: mut A) -> A = if k == 0 then touch(x) else [7, 8]
+// a name bound to the select is an array of the function's own
+function named(k: Int64, x: mut A) -> A = {
+    let r = if k == 0 then x else [7, 8]
+    r
+}
+let mut a: A = [1, 2]
+let mut r1 = lit_last(0, a)
+r1(0) = 50
+let a1 = a |> compute
+let mut r2 = lit_last(1, a)
+r2(0) = 51
+let a2 = a |> compute
+let mut r3 = by_match(0, a)
+r3(1) = 70
+let a3 = a |> compute
+let mut r4 = by_match(3, a)
+r4(1) = 71
+let mut r5 = by_match(1, a)
+r5(0) = 72
+let a4 = a |> compute
+let mut r6 = by_call(0, a)
+r6(1) = 73
+let a5 = a |> compute
+let mut r7 = lit_first(1, a)
+r7(0) = 74
+let a6 = a |> compute
+let mut r8 = named(0, a)
+r8(0) = 75
+let a7 = a |> compute
+// EXPECT: a1 = [50, 2]
+// EXPECT: r2 = [51, 8]
+// EXPECT: a2 = [50, 2]
+// EXPECT: a3 = [50, 70]
+// EXPECT: r4 = [6, 71]
+// EXPECT: r5 = [72, 8]
+// EXPECT: a4 = [50, 70]
+// EXPECT: a5 = [150, 73]
+// EXPECT: a6 = [74, 73]
+// EXPECT: r8 = [75, 73]
+// EXPECT: a7 = [74, 73]

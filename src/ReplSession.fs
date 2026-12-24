@@ -430,19 +430,31 @@ let wrapAtSignificantLine (prefix: string) (text: string) : string * int =
     wrapped[row] <- prefix + wrapped[row]
     (String.concat "\n" wrapped, row)
 
-/// A reassignment `x = e` (or `x(i) = e`, `x.f = e`, `x += e`, etc.): an
-/// lvalue followed by an assignment operator. `=(?!=)` matches `=` but not
-/// `==`, so `b == 1` stays a bare expression. Group 1 (leading identifier)
-/// is the ROOT variable to echo. Checked after declRe so `let ...` stays a declaration.
+/// The variable a REASSIGNMENT writes: `x` of `x = e`, `x(i) = e`,
+/// `x((0, 1)) = e`, `x.f = e`, `x += e`; None when `text` is no assignment.
+/// Asked after `declRe`, so `let ...` stays a declaration.
 ///
-/// `(...)` is in the suffix set because `()` is how Blade subscripts an array
-/// (`[]` is tuple/pack access): without it `arr(0) = 9.0` missed the
-/// reassignment lane, was wrapped as a bare expression, and its write was
-/// dropped from the session along with the transient wrapper. The trailing
-/// `\s*=` is what keeps the addition tight -- a call with no assignment after
-/// it (`f(x)`) still fails to match and stays an expression.
-let assignRe =
-    Regex(@"^\s*([A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z_][A-Za-z0-9_]*|\[[^\]]*\]|\([^)]*\))*\s*(?:\+=|-=|\*=|/=|=(?!=))")
+/// The PARSER answers, on the text the hidden wrapper will make of it. A
+/// pattern over the text missed the lvalues it did not list, and a missed one
+/// runs as a bare expression, whose write leaves with it: `W((0, 1)) = 5` on a
+/// sparse array was lost for every later cell that did not reuse the run
+/// (G892), as was an index that is itself a call, `x(f(0)) = 5`.
+let assignedRoot (text: string) : string option =
+    let rec rootOf (e: Blade.Ast.Expr) =
+        match e.Kind with
+        | Blade.Ast.ExprKind.ExprVar n -> Some n
+        | Blade.Ast.ExprKind.ExprQualified (n :: _) -> Some n
+        | Blade.Ast.ExprKind.ExprApp (b, _) | Blade.Ast.ExprKind.ExprTupleIndex (b, _)
+        | Blade.Ast.ExprKind.ExprField (b, _) | Blade.Ast.ExprKind.ExprTyped (b, _) -> rootOf b
+        | _ -> None
+    if not (text.Contains '=') then None
+    else
+        match Blade.Parser.parseProgram (fst (wrapAtSignificantLine "let __assign = " text)) with
+        | Ok { Modules = [ { Decls = [ { Value = Blade.Ast.DeclLet b } ] } ] } ->
+            (match b.Value.Kind with
+             | Blade.Ast.ExprKind.ExprAssign (target, _) -> rootOf target
+             | _ -> None)
+        | _ -> None
 
 /// A raw run-output line is `name = value`; grab the leading name so we can
 /// single out just the one binding we mean to echo.
@@ -598,6 +610,11 @@ type Lane =
 /// Everything one candidate evaluation produced, with nothing rendered.
 type CandidateRun =
     { ExitCode: int
+      /// The session this candidate leaves when it ran to exit 0: its snippets
+      /// without the bare expressions that only computed. A bare expression
+      /// that WROTE to the session stays, as the reassignment it amounts to
+      /// (formalism 10.2, "In a session").
+      Committed: ResizeArray<string>
       Lane: Lane
       /// Wall time across lowering AND evaluation -- the number a notebook cell
       /// badge means by "how long did this take".
@@ -1105,30 +1122,6 @@ let private spliceDeclaration (candidate: ResizeArray<string>) (text: string) : 
         candidate.Add text
         (candidate.Count - 1, id)
 
-/// Does this session declare NOTHING that can write through a binding it was
-/// handed? A `mut` parameter is the only such thing in Blade: it is array-only
-/// and its element writes alias the caller's storage, so a call can change a
-/// value that was bound earlier. Everything else either rebinds a name (which
-/// the snippet list already shows) or writes through a reassignment statement
-/// (which `assignRe` finds in the snippet text).
-///
-/// With no `mut` parameter anywhere, a snippet's effect on OTHER bindings is
-/// confined to what its own text says, which is what lets the session cache
-/// keep a proper prefix of an earlier run (see the prefix test in
-/// `EvalCandidate`). Top-level `function` declarations are the ONLY place a
-/// `mut` parameter can exist: lambda and nested-function parameters go through
-/// `parseLambdaParam`, whose grammar starts at the identifier and admits no
-/// modifier -- so checking `DeclFunction` params is complete, not shallow.
-let mutationFreeSession (prog: Blade.Ast.Program) : bool =
-    prog.Modules
-    |> List.forall (fun m ->
-        m.Decls
-        |> List.forall (fun d ->
-            match d.Value with
-            | Blade.Ast.DeclFunction f ->
-                f.Params |> List.forall (fun p -> p.Mutability <> Blade.Ast.Mutable)
-            | _ -> true))
-
 // Session directories and the processes that own them.
 //
 // A session's temp directory is removed by `Cleanup`, which only a process
@@ -1250,8 +1243,7 @@ type ReplSession(runCwd: string) =
             | true, o -> Some o
             | _ -> None
     /// Set by the caller immediately before `EvalCandidate`: the transient
-    /// positions of the candidate about to run. Consumed (reset) by it, so a
-    /// caller that does not know -- the interactive front end -- passes none.
+    /// positions of the candidate about to run. Consumed (reset) by it.
     member val NextTransients : Set<int> = Set.empty with get, set
 
     /// Where a COMPILED session executable runs. The interpreter lane ignores
@@ -1372,7 +1364,8 @@ type ReplSession(runCwd: string) =
                 // The wrapper goes on the first SIGNIFICANT line -- the same
                 // line `classifyTarget` classified on -- so a statement that
                 // opens with a comment still gets a parseable binding.
-                let isAssign = assignRe.IsMatch head
+                let assigned = assignedRoot text
+                let isAssign = assigned.IsSome
                 let hidden = freshName (if isAssign then "__assign" else "it")
                 let prefix = $"let {hidden} = "
                 let (wrapped, row) = wrapAtSignificantLine prefix text
@@ -1383,10 +1376,9 @@ type ReplSession(runCwd: string) =
                       Names =
                         // A reassignment echoes the variable it mutated; a bare
                         // expression echoes its value under the stripped name.
-                        (if isAssign then
-                            let root = (assignRe.Match head).Groups[1].Value
-                            [ (root, root) ]
-                         else [ ("", hidden) ])
+                        (match assigned with
+                         | Some root -> [ (root, root) ]
+                         | None -> [ ("", hidden) ])
                       NamedIdent = (if isAssign then None else bareIdentifier text)
                       Transient = not isAssign }
         (candidate, List.ofSeq slots)
@@ -1426,6 +1418,34 @@ type ReplSession(runCwd: string) =
         let (text, row) = wrapAtSignificantLine $"let {transient} = " trimmed
         candidate.Add text
         (candidate, candidate.Count - 1, transient, row)
+
+    /// Which of a candidate's transient wrappers stay in the session, given the
+    /// names whose evaluation writes: the candidate with those renamed to a
+    /// reassignment's hidden name, the positions still transient, and old name
+    /// -> new name. The current submission's placements follow the new text.
+    member private _.KeepWriting(candidate: ResizeArray<string>, transients: Set<int>, writers: Set<string>)
+        : string[] * Set<int> * Map<string, string> =
+        let texts = candidate.ToArray()
+        let mutable renamed = Map.empty
+        let mutable still = transients
+        for i in transients do
+            match (if i < texts.Length then bindingName texts[i] else None) with
+            | Some name when writers.Contains name ->
+                let inUse = texts |> Seq.choose bindingName |> Set.ofSeq
+                let fresh =
+                    Seq.initInfinite (fun k -> if k = 0 then "__assign" else $"__assign{k}")
+                    |> Seq.find (inUse.Contains >> not)
+                let before = $"let {name} = "
+                let at = texts[i].IndexOf before
+                let text = texts[i].Substring(0, at) + $"let {fresh} = " + texts[i].Substring(at + before.Length)
+                lastCurrent <-
+                    lastCurrent |> List.map (fun (t, p) ->
+                        if p.Index = i then (text, { p with Prefix = $"let {fresh} = ".Length }) else (t, p))
+                texts[i] <- text
+                renamed <- Map.add name fresh renamed
+                still <- Set.remove i still
+            | _ -> ()
+        (texts, still, renamed)
 
     /// Evaluate one candidate. INTERP-FIRST: the candidate lowers ONCE
     /// (shared with the type-annotation map), then runs under the tree-walking
@@ -1501,35 +1521,21 @@ type ReplSession(runCwd: string) =
                 // Two things must hold to keep the first `shared` values. Their
                 // own bindings must go, so the dropped snippets have to NAME
                 // themselves; and, because they ran AFTER the ones being kept,
-                // they must not have been able to change those. `MutationFree`
-                // rules out writes through a `let mut` array and the `assignRe`
-                // scan rules out a reassignment; anything left unproven drops
-                // the memo rather than guessing.
-                //
-                // A transient that ran BETWEEN two kept snippets is dropped
-                // under exactly the same two conditions, which are what make
-                // the later kept value independent of it: it names itself, and
-                // it could not have written anything the later snippet reads.
+                // they must not have written to those: none of their names is
+                // among the run's `Writers`. A transient that ran BETWEEN two
+                // kept snippets is dropped on the same terms.
                 let dropped = [ for i in shared .. kept.Length - 1 -> kept[i] ] @ transients
                 let names = dropped |> List.map topLevelBindingNames
                 let allNamed = names |> List.forall (List.isEmpty >> not)
-                // A COMMITTED reassignment is its wrapper, `let __assignN =
-                // x(0) = 5.0`, which `assignRe` (anchored at the lvalue) never
-                // matches: the wrapper's own name is what says it. Missing it
-                // adopted the written array's END state for a rebind placed
-                // before the write (a rebound `let s = x(0)` read 5.0 where the
-                // same session as a file reads 1.0).
-                let isReassignment (s: string) =
-                    assignRe.IsMatch(s.Trim())
-                    || (bindingName s |> Option.exists (fun n -> n.StartsWith "__assign"))
-                let reassigns = dropped |> List.exists isReassignment
-                if memo.MutationFree && allNamed && not reassigns then
+                let wrote = names |> List.concat |> List.exists memo.Writers.Contains
+                if allNamed && not wrote then
                     let gone = names |> List.concat |> Set.ofList
                     // Frames travel with their value: a name whose value is
                     // dropped must not keep a cached picture behind, or the
                     // map outlives every session that could replay from it.
                     { memo with
                         Values = memo.Values |> Map.filter (fun nm _ -> not (Set.contains nm gone))
+                        Ran = Set.difference memo.Ran gone
                         Frames = memo.Frames |> Map.filter (fun nm _ -> not (Set.contains nm gone)) }
                 else Blade.Interp.Run.emptyMemo
         let watch = System.Diagnostics.Stopwatch.StartNew()
@@ -1548,6 +1554,15 @@ type ReplSession(runCwd: string) =
             // AsyncLocal and reset per typeCheck, and nothing between this
             // point and the run touches them.
             let warnings = Blade.Lowering.typeCheckWarningDiagnostics false
+            let writers = Blade.Interp.Run.writingBindings lowered.Ir
+            // Bare expressions that write are statements of the session, as
+            // `x = e` is: they stay, under a reassignment's name, so that a
+            // later `let it = ...` of the user's cannot replace one.
+            let (ranList, transientsNow, renamed) = this.KeepWriting(candidate, transientsNow, writers)
+            /// The candidate's snippets that a clean run commits.
+            let committedOf () =
+                [| for i in 0 .. ranList.Length - 1 do
+                     if not (Set.contains i transientsNow) then ranList[i] |]
             let finish (lane: Lane) (code: int) (stdout: string) (stderr: string) =
                 watch.Stop()
                 let lines =
@@ -1561,7 +1576,7 @@ type ReplSession(runCwd: string) =
                             let m = outNameRe.Match l
                             m.Success && m.Groups[1].Value = tgt))
                 CandidateRan
-                    { ExitCode = code; Lane = lane; ElapsedMs = int watch.ElapsedMilliseconds
+                    { ExitCode = code; Committed = ResizeArray(committedOf ()); Lane = lane; ElapsedMs = int watch.ElapsedMilliseconds
                       Stdout = stdout; Stderr = stderr; Lines = lines; Echo = echo
                       Info = info
                       Warnings = (if lane = LaneInterp then warnings else [])
@@ -1573,11 +1588,6 @@ type ReplSession(runCwd: string) =
                 memoSnippets <- [||]
                 memoTransients <- Set.empty
                 memo <- Blade.Interp.Run.emptyMemo
-            /// The candidate's snippets that a clean run commits: all but the
-            /// transient wrappers.
-            let committedOf () =
-                [| for i in 0 .. candidate.Count - 1 do
-                     if not (Set.contains i transientsNow) then candidate[i] |]
             /// The compiled lane, or why it produced nothing.
             let runCompiled () : Result<int * string * string, string> =
                 match compiledLane with
@@ -1595,9 +1605,15 @@ type ReplSession(runCwd: string) =
                 // stopped partway, so the bindings after it never ran and the
                 // values it did produce are not a whole prefix's end state.
                 if r.ExitCode = Blade.Interp.Run.ExitOk then
-                    memoSnippets <- candidate.ToArray()
+                    memoSnippets <- ranList
                     memoTransients <- transientsNow
-                    memo <- { memoOut with MutationFree = mutationFreeSession lowered.Prog }
+                    let nameNow (n: string) = Map.tryFind n renamed |> Option.defaultValue n
+                    memo <-
+                        { Values = memoOut.Values |> Map.toSeq |> Seq.map (fun (n, v) -> (nameNow n, v)) |> Map.ofSeq
+                          Ran = Set.map nameNow memoOut.Ran
+                          Writers = Set.map nameNow writers
+                          FrameEmitters = Set.map nameNow memoOut.FrameEmitters
+                          Frames = memoOut.Frames |> Map.toSeq |> Seq.map (fun (n, v) -> (nameNow n, v)) |> Map.ofSeq }
                 else dropMemo ()
                 finish LaneInterp r.ExitCode r.Stdout r.Stderr
             /// The interpreter cannot evaluate this input at all: the compiled
@@ -1713,15 +1729,13 @@ type ReplSession(runCwd: string) =
         /// because one of those choices -- whether a bare identifier echoes
         /// from the declaration or from its transient wrapper -- turns on
         /// whether the identifier names a function, which only the map knows.
-        /// `commit` carries the list to ADOPT, which is the candidate itself
-        /// for the declaration and reassignment lanes, the candidate minus its
-        /// transient wrappers for a mixed cell, and None for the
-        /// bare-expression lane, which never joins the session.
+        /// `transients` are the wrappers of bare expressions, which join the
+        /// session only when they wrote to it: the run says what it leaves
+        /// (`CandidateRun.Committed`).
         let evalWith (candidate: ResizeArray<string>) (placements: Placement list)
                      (target: string option)
                      (reads: string list)
                      (wanted: Map<string, ReplTypes.Info> -> (string * string) list)
-                     (commit: ResizeArray<string> option)
                      (transients: Set<int>) =
             // `reads` is the static superset of session names this lane can
             // resolve against the run's output lines; the target rides along.
@@ -1756,9 +1770,7 @@ type ReplSession(runCwd: string) =
                     | Some (ReplTypes.RFunc s) -> s
                     | None -> ""
                 let kept = (r.ExitCode = 0)
-                match commit with
-                | Some adopt when kept -> this.Commit adopt
-                | _ -> ()
+                if kept then this.Commit r.Committed
                 // Display frames leave the text stream here, once, for every
                 // lane: both the interpreter and the compiled binary put them
                 // on stdout (that is what makes the REPL channel work at all),
@@ -1813,11 +1825,6 @@ type ReplSession(runCwd: string) =
         elif not (List.isEmpty (List.tail segments)) then
             let (candidate, slots) = this.MixedCandidate segments
             let drop = slots |> List.filter _.Transient |> List.map _.Index |> Set.ofList
-            let committed =
-                let out = ResizeArray<string>()
-                for i in 0 .. candidate.Count - 1 do
-                    if not (Set.contains i drop) then out.Add candidate[i]
-                out
             let placements =
                 slots |> List.map (fun s ->
                     { Index = s.Index; Prefix = s.Prefix; PrefixRow = s.PrefixRow; SubLine = s.SubLine })
@@ -1853,7 +1860,7 @@ type ReplSession(runCwd: string) =
                 match lastExpr with
                 | Some s -> (s.Names |> List.map snd) @ Option.toList s.NamedIdent
                 | None -> []
-            evalWith candidate placements None reads report (Some committed) drop
+            evalWith candidate placements None reads report drop
         elif declRe.IsMatch head then
             let (candidate, idx) = this.DeclarationCandidate trimmed
             // Declarations are silent (see the mixed lane's display rule): the
@@ -1863,15 +1870,15 @@ type ReplSession(runCwd: string) =
             // declaration still EVALUATES exactly as before (effects and
             // `|> compute` are program semantics, not display).
             evalWith candidate [ { Index = idx; Prefix = 0; PrefixRow = 0; SubLine = leadPad + 1 } ]
-                     None [] (fun _ -> []) (Some candidate) Set.empty
-        elif assignRe.IsMatch head then
+                     None [] (fun _ -> []) Set.empty
+        elif (assignedRoot trimmed).IsSome then
             let (candidate, idx, hidden, row) = this.AssignmentCandidate trimmed
             // A reassignment is a statement, not a value ask: silent, like a
             // declaration. The mutation itself persists (the wrapper commits).
             evalWith candidate
                      [ { Index = idx; Prefix = $"let {hidden} = ".Length
                          PrefixRow = row; SubLine = leadPad + 1 } ]
-                     None [] (fun _ -> []) (Some candidate) Set.empty
+                     None [] (fun _ -> []) Set.empty
         else
             // A bare identifier naming a session FUNCTION can't be let-bound
             // just to echo it; its signature comes straight from the
@@ -1906,7 +1913,7 @@ type ReplSession(runCwd: string) =
                                             | Some (ReplTypes.RFunc _) -> true
                                             | _ -> false) -> [ (n, n) ]
                              | _ -> [ ("", transient) ])
-                         None (Set.singleton idx)
+                         (Set.singleton idx)
 
 // Whole-notebook assembly: many cells in, one source out.
 //
@@ -1916,7 +1923,7 @@ type ReplSession(runCwd: string) =
 // every cell has to land exactly where an eval would have put it, or the
 // squiggles disagree with the kernel that will later run the same cells. So
 // the assembly below reuses the very rules the eval path uses: `classifyTarget`
-// and `declRe`/`assignRe` to decide a cell's shape, `bindingName` to find the
+// and `declRe` to decide a cell's shape, `bindingName` to find the
 // definition a rebind supersedes, and `DeclarationCandidate`'s dependency-aware
 // placement to decide where the rebind goes. This is the ONLY implementation of
 // those rules on the notebook path -- the extension used to keep its own copy of

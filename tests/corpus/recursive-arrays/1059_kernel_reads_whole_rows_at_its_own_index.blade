@@ -1,0 +1,68 @@
+// TEST: A Kernel In A Recursion Step Reads Whole Earlier Rows At Its Own Index
+// Gap G830. A partial prefix read was moved to the top of the step, where the
+// kernel's parameter is not in scope: BL2001, "Unbound variable: k". A read whose
+// index the top of the step cannot evaluate now binds its row where it runs.
+type J = Idx<4>
+type I = Idx<2>
+let rec u: Array<Float64 like J, I> =
+    match u with
+    | zero -> zero
+    | prefix :: j -> prefix :: {
+        let c = method_for(range<J>) <@> lambda(k) -> reduce(prefix(k), (+)) |> compute
+        method_for(range<I>) <@> lambda(i) -> 1.0 + c(0) + 10.0 * c(1) + 100.0 * c(2) |> compute
+    }
+// 1; 1 + 2; 1 + 2 + 60; 1 + 2 + 60 + 12600 (rows not built yet are zero)
+// EXPECT: u = [[1.0, 1.0], [3.0, 3.0], [63.0, 63.0], [12663.0, 12663.0]]
+
+// an index computed from the parameter, two kernels nested, a let of the kernel
+// body, a name bound by a match, and a read at the step's own `j - 1`
+let rec v: Array<Float64 like J, I> =
+    match v with
+    | zero -> zero
+    | prefix :: j -> prefix :: {
+        let last = prefix(j - 1)
+        let back = method_for(range<J>) <@> lambda(k) -> reduce(prefix(Int64(j) - Int64(k) - 1), (+)) |> compute
+        let two = method_for(range<J>, range<J>) <@> lambda(k, l) -> prodsum(prefix(k), prefix(l)) |> compute
+        let deep = method_for(range<J>) <@> lambda(k) -> {
+            let row = prefix(k)
+            let twice = method_for(range<I>) <@> lambda(i) -> 2.0 * row(i) + prefix(k, i) |> compute
+            let far = Int64(k) + 1
+            reduce(twice, (+)) + reduce(prefix(far), (+))
+        } |> compute
+        let pick = match Int64(j) % 2 with
+            | 0 -> reduce(prefix(0), (+))
+            | o -> reduce(prefix(o - 1), (+)) * 3.0
+        method_for(range<I>) <@> lambda(i) ->
+            1.0 + Float64(i) + last(i) + back(0) + 0.5 * back(1) + reduce(two(0), (+)) * 0.01 + deep(0) * 0.1 + deep(2) + pick |> compute
+    }
+// the same steps with scalar reads only
+let rec w: Array<Float64 like J, I> =
+    match w with
+    | zero -> zero
+    | prefix :: j -> prefix :: {
+        let s = method_for(range<J>) <@> lambda(k) -> prefix(k, 0) + prefix(k, 1) |> compute
+        let after = method_for(range<J>) <@> lambda(k) -> prefix(Int64(k) + 1, 0) + prefix(Int64(k) + 1, 1) |> compute
+        let two0 = method_for(range<J>) <@> lambda(l) -> prefix(0, 0) * prefix(l, 0) + prefix(0, 1) * prefix(l, 1) |> compute
+        let back0 = prefix(j - 1, 0) + prefix(j - 1, 1)
+        let back1 = prefix(j - 2, 0) + prefix(j - 2, 1)
+        let pick = if Int64(j) % 2 == 0 then s(0) else s(0) * 3.0
+        method_for(range<I>) <@> lambda(i) ->
+            1.0 + Float64(i) + prefix(j - 1, i) + back0 + 0.5 * back1 + reduce(two0, (+)) * 0.01
+                + (3.0 * s(0) + after(0)) * 0.1 + 3.0 * s(2) + after(2) + pick |> compute
+    }
+// EXPECT: v = [[1.0, 2.0], [14.95, 16.95], [56.9785, 59.9785], [557.154355, 561.154355]]
+// EXPECT: w = [[1.0, 2.0], [14.95, 16.95], [56.9785, 59.9785], [557.154355, 561.154355]]
+
+// a fold over a partial read of two axes, and of one
+type K3 = Idx<3>
+let rec t: Array<Float64 like J, K3, I> =
+    match t with
+    | zero -> zero
+    | prefix :: j -> prefix :: {
+        let c = method_for(range<J>) <@> lambda(k) -> reduce(prefix(k), (+), axes = 2) |> compute
+        let d = method_for(range<J>, range<K3>) <@> lambda(k, m) -> reduce(prefix(k, m), (+)) |> compute
+        method_for(range<K3>, range<I>) <@> lambda(m, i) -> 1.0 + reduce(c, (+)) + Float64(m) * d(0, m) + Float64(i) |> compute
+    }
+let totals = method_for(range<J>) <@> lambda(j) -> reduce(t(j), (+), axes = 2) |> compute
+// 9; 6 (1 + 9) + 3 + 2 (0 + 3 + 6) = 81; 6 * 91 + 21; 6 * 658 + 21
+// EXPECT: totals = [9.0, 81.0, 567.0, 3969.0]

@@ -86,6 +86,7 @@ let rec ppIRType = function
     // as its dims, and a dims-cancelled structural signature (`speed/speed`,
     // `m/m`) as `<Unitless>` — display provenance only, distinct from a bare
     // type that never had units.
+    | IRTUnitAnnotated (inner, units) when units.Open -> ppIRType inner
     | IRTUnitAnnotated (inner, units) -> $"{ppIRType inner}<{ppUnitSigType units}>"
     | IRTGroupKeys (outerIdx, sourceIdx, _) -> $"GroupKeys<{ppIndexType outerIdx}, {ppIndexType sourceIdx}>"
     | IRTArrow (slots, result, identity) ->

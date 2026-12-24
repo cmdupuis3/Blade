@@ -727,8 +727,8 @@ let private tnAbsorbPointwise (ctx: TnContext) (mintedKernels: ResizeArray<IRId 
                     substituteIRVars (List.zip (c.Params |> List.map _.VarId) reads |> Map.ofList) c.Body
                 else IRApp (info.Kernel, reads, c.RetType)
             let parms : IRParam list =
-                [ { Name = "__tnf_i"; Type = tagTy ix0; Index = 0; VarId = pi }
-                  { Name = "__tnf_j"; Type = tagTy ix1; Index = 1; VarId = pj } ]
+                [ { Name = "__tnf_i"; Type = tagTy ix0; Index = 0; VarId = pi; Stated = [] }
+                  { Name = "__tnf_j"; Type = tagTy ix1; Index = 1; VarId = pj; Stated = [] } ]
             let lam =
                 { mkLambdaCallable builder parms body c.RetType [] false [] [] false false 256 false
                     with SourceName = anonymousCallableName (Some b.Name) "lambda" }

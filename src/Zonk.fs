@@ -133,6 +133,8 @@ let rec zonkType (subst: Subst) (ty: IRType) : IRType =
                     ArrayTypes = lt.ArrayTypes |> List.map (zonkType subst)
                     KernelType = lt.KernelType |> Option.map (zonkType subst) }
     | IRTPoly (base', var) -> IRTPoly (zonkType subst base', var)
+    // (an open unit nothing decided is no claim: the bare type)
+    | IRTUnitAnnotated (inner, units) when units.Open -> IR.dropElemUnits (zonkType subst inner)
     | IRTUnitAnnotated (inner, units) -> IR.unitAnnotate (zonkType subst inner) units
     | IRTIdxTagged (inner, idxRef) -> IRTIdxTagged (zonkType subst inner, idxRef)
     | IRTDist (order, elem, axes) ->
@@ -245,8 +247,7 @@ type SubscriptGuardCtx = {
     /// The keys of an INTEGER-valued EnumIdx, in declaration (= ordinal)
     /// order; None for any other type name.
     EnumKeys: string -> int64 list option
-    /// The integer EnumIdx each coordinate of a compound or sparse record is
-    /// over (TypeLower.keyedEnumAxes); None for a coordinate over anything else.
+    /// The EnumIdx each coordinate of a compound or sparse record is over (TypeLower.keyedEnumAxes); None for a coordinate over anything else.
     KeyedAxes: IRIndexType -> string option list
     /// Lambda parameters a RANGE operand feeds (`method_for(range<I>) <@>
     /// lambda(i) -> ..`), collected over the whole module before zonk
@@ -780,12 +781,14 @@ let private isOpenIndexType (t: IRType) =
 
 /// A halo window's read `w(1)` whose own type is still open: the halo machinery
 /// owns the position (subscriptClassOrRangeError's rule), and nothing here says
-/// what it reads.
+/// what it reads. A head that is itself open is no window: a window is read only
+/// in the kernel its halo feeds, where it is typed (a call that hands one to an
+/// open parameter is refused), so `c(0)` of an open `c` is a call, and its answer
+/// a position like any other (gap G786).
 let private isOpenWindowRead (a: TypedExpr) =
     match a.Kind, IR.stripUnits a.Type with
-    | (TExprApp (w, [ o ]) | TExprIndex (w, [ o ], _)), IRTInfer _ ->
+    | (TExprApp (w, [ _ ]) | TExprIndex (w, [ _ ], _)), IRTInfer _ ->
         (match w.Type with
-         | IRTInfer _ -> isLiteralIndex o
          | IRTIdxTagged (_, IRefNamed t) -> t.StartsWith haloWinTagPrefix
          | _ -> false)
     | _ -> false
@@ -1268,7 +1271,7 @@ let private anonLiteralOutside (n: int64) : string =
 /// last slot.
 let internal subscriptSlots (at: IRArrayType) (idxs: TypedExpr list) : IRIndexType option list =
     let slots =
-        match at.IndexTypes, idxs with
+        match at.IndexTypes |> List.map IR.coordinateSlot, idxs with
         | h :: rest, a0 :: _ when (h.IxKind = IxKCompound || h.IxKind = IxKSparse) && a0.Kind.IsTExprTuple ->
             h :: rest
         | ixs, _ ->
@@ -1296,11 +1299,14 @@ let private labelSubscripts (arr: TypedExpr) (idxs: TypedExpr list) : TypedExpr 
         isLabelRead a || (match a.Kind with TExprTuple es -> es |> List.exists isLabelRead | _ -> false)
     match arr.Type with
     | ArrayElem arrTy when idxs |> List.exists mentions ->
-        List.map2 (fun (a: TypedExpr) (slot: IRIndexType option) ->
+        List.mapi2 (fun k (a: TypedExpr) (slot: IRIndexType option) ->
             match a.Kind, slot with
             | TExprTuple es, Some ix ->
                 let tags = rangeComponentTags [ ix ]
                 { a with Kind = TExprTuple (es |> List.mapi (fun k e -> at (List.tryItem k tags |> Option.flatten) e)) }
+            | _, Some ix when ix.IxKind = IxKCompound || ix.IxKind = IxKSparse ->
+                // (one coordinate, or a flat run of them: each is of its own axis)
+                at (List.tryItem k (rangeComponentTags [ ix ]) |> Option.flatten) a
             | _, Some ix -> at ix.Tag a
             | _, None -> a) idxs (subscriptSlots arrTy idxs)
     | _ -> idxs
@@ -1347,11 +1353,16 @@ let private asPlainGroupAxes (at: IRArrayType) : IRArrayType =
 /// trusted, so an index of another spec is checked too. (A per-group result's
 /// axis likewise: asPlainGroupAxes.) The OUTER axis of a dependent-index array
 /// (`DepIdx<Idx<3>, ..>`) counts its rows, so a row `t(k)` is judged there too.
+/// A wreath class is judged as the compact group its coordinates address
+/// (IR.coordinateSlot).
 let private asGuardedSlots (arrTy: IRArrayType) : IRArrayType =
     let at = asPlainGroupAxes arrTy
     let special (ix: IRIndexType) =
         ix.IxKind <> IxKPlain && (isDenseAxisKind ix.IxKind || ix.IxKind = IxKDepOuter)
         && ix.Symmetry = SymNone && ix.Rank <= 1
+    let at =
+        if at.IndexTypes |> List.exists (fun ix -> ix.Symmetry = SymWreath)
+        then { at with IndexTypes = at.IndexTypes |> List.map IR.coordinateSlot } else at
     if List.exists special at.IndexTypes then
         { at with IndexTypes = at.IndexTypes |> List.map (fun ix -> if special ix then { ix with Tag = None; IxKind = IxKPlain } else ix) }
     else at
@@ -1620,7 +1631,7 @@ let private labelCoordinate (ix: IRIndexType) (a: TypedExpr) : Choice<TypedExpr,
         | None -> Choice2Of2 a
 
 /// The coordinates of a COMPOUND or SPARSE access (gaps G753, G754). Its storage
-/// is keyed by position: a written value over an integer EnumIdx axis is looked up
+/// is keyed by position: a written value over an EnumIdx axis is looked up
 /// as a subscript of the plain axis is (`B(2)`, `S((0, k))`, a key held as one
 /// value), and a value of an EnumIdx on any other axis gives its written value.
 /// What is left is a position, handed on as a plain integer.
@@ -2293,6 +2304,29 @@ let rec private raggedCoordinates (e: TypedExpr) : TypedExpr list =
     | TExprField (b, _, _) | TExprTupleIndex (b, { Kind = TExprLit (Blade.Ast.LitInt _) }) -> raggedCoordinates b
     | _ -> []
 
+/// `extents(G(k))` of a row at a checked position (gap G797). The compiled lanes
+/// answer an extent off the type or off G's own table and never render the row, so
+/// the check of k went with it: a row whose coordinates are more than names and
+/// literals is bound first, as `let row = G(k)` then `extents(row)` is written.
+let private extentsOfChecked (arr: TypedExpr) (resultTy: IRType) : TypedExprKind =
+    let rec holdsCheck (e: TypedExpr) : bool =
+        match e.Kind with
+        | TExprBlock (stmts, Some last) -> not stmts.IsEmpty || holdsCheck last
+        | TExprIf (_, t, f) -> holdsCheck t || holdsCheck f
+        | TExprMatch (_, arms) -> arms |> List.exists (fun arm -> holdsCheck arm.Body)
+        | _ -> raggedCoordinates e |> List.exists (isPureIndexExpr >> not)
+    match subscriptGuardCtx.Value with
+    | Some ctx when holdsCheck arr ->
+        let vid = ctx.FreshId ()
+        let name = $"__exs{vid}"
+        let tb : TypedBinding = {
+            Name = name; VarId = vid; Type = arr.Type
+            Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = arr
+            SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
+        let v = mkTypedSpan (TExprVar (name, vid, None)) arr.Type arr.Span
+        TExprBlock ([ TStmtLet tb ], Some (mkTypedSpan (TExprExtents v) resultTy arr.Span))
+    | _ -> TExprExtents arr
+
 /// One cell of a ragged array or row, at coordinates that are positions of the
 /// author's (no hole, no compiler's walk).
 let private isRaggedCell (arr: TypedExpr) (idxs: TypedExpr list) : bool =
@@ -2892,7 +2926,7 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
         | TExprSolve (a, b) -> TExprSolve (z a, z b)
         | TExprArrayNegate a -> TExprArrayNegate (z a)
         | TExprArrayConjugate a -> TExprArrayConjugate (z a)
-        | TExprExtents a -> TExprExtents (z a)
+        | TExprExtents a -> extentsOfChecked (z a) (zt expr.Type)
         | TExprZero -> TExprZero
         | TExprReplicate (c, b) -> TExprReplicate (z c, z b)
         | TExprAssign (l, r) ->
