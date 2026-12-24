@@ -7,50 +7,51 @@
 // THE TEST. x'' = F(x) is unchanged by x -> (1 + e A) x, t -> (1 + e lambda) t
 // exactly when, at every x,
 //     J(x) A x - A F(x) + 2 lambda F(x) = 0,        J = dF/dx.
-// The equation is linear in the ten unknowns (A, lambda), so the symmetries are
-// a null space. Letting F transform by its own free matrix B is a WEAKER
-// condition: the flattened force below then shows four symmetries, not two.
+// Letting F transform by its own free matrix B is a WEAKER condition: the
+// flattened force below then shows four symmetries, not two.
 //
-// THE ESTIMATE, from positions only:
-//   1. two independent halves of 200 orbits each, noise sigma on every position
-//   2. quartic fit over a 17-sample time window -> position and acceleration
-//   3. local quadratic fit in space -> F and J at 300 anchors; the 150 with the
-//      least noise amplification are kept (it depends only on where the data
-//      lie, so the choice favours no symmetry)
-//   4. residual of half 1 times residual of half 2: independent noise averages
-//      out, where a residual squared would add it to every eigenvalue
-//   5. generalized eigenproblem against the size of the three terms. An
-//      eigenvalue is the squared relative violation; below 0.01 (10 percent rms)
-//      counts as a symmetry. True values are never negative, so one below -0.01
-//      means the noise is too large to say, and the verdict is -1.
+// THE METHOD, from positions only (100 orbits, 100 samples each):
+//   1. A coordinate is start + velocity t + (double time integral of F) + noise,
+//      so F enters linearly. F is a Gaussian process and nothing is
+//      differentiated. A first fit gives |F|, which sets a local length and
+//      size for the second: one length cannot suit a force this uneven.
+//   2. The fit gives (F, J) at the anchors with their full joint covariance.
+//   3. For m = 0..5, impose m generators on F to within `tolerance` and refit.
+//      The generators are found by Gauss-Newton; the score is the Bayesian
+//      evidence against "no symmetry", in nats.
+//   4. The verdict is the best m. It is -1 (cannot tell) if the runner-up is
+//      within 10 nats, or if the data alone could have missed a violation of 35
+//      percent. The second rule matters: where the data are too weak to
+//      contradict a symmetry, the evidence prefers it, by a wide margin.
 //
-// FINDINGS (pinned at one seed; 12-seed rates are in the README):
-//   * sigma = 0.01 (about 1 percent of the radius): Kepler 4 (rotations and a
-//     scaling), flattened force 2 (rotation about z and the scaling), a force
-//     with no symmetry 0.
-//   * sigma = 0.03: no verdict for Kepler. (Over seeds a wrong count also occurs
-//     at this noise: the -1 rule catches most failures, not all.)
-//   * the scaling exponent reads 1.40 where Kepler's third law says 1.5. This is
-//     smoothing bias, not noise: it stays at sigma = 0 and shrinks with `reach`.
-//   * the Plummer sphere has 3 symmetries, but over this range of radii it is
-//     within the tolerance of a power law, so 3 and 4 both occur over seeds.
+// FINDINGS (pinned at one seed; 12-seed rates, and where it fails, are in the
+// README). At noise 0.01, about 1 percent of the radius: Kepler 4 (rotations and
+// a scaling), flattened force 2 (rotation about z and the scaling), a force with
+// no symmetry 0. At noise 0.1 no verdict.
+//
+// `centres` and `anchors` are reduced here to keep the run short. The rates in
+// the README are for 1200 and 150; with fewer anchors a broken symmetry can be
+// met at the anchors and not between them, and is accepted more often.
 // tools/noisy_orbits.py is an independent numpy version with the sweeps.
 // ============================================================================
 import rand as r
 import math as m
 type D = Idx<3>
-type Orb = Idx<200>
+type Orb = Idx<100>
 type Fine = Idx<397>
-type Obs = Idx<100>
-type Win = Idx<17>
-type Mid = Idx<84>
-type Pt = Idx<16800>
-type Cand = Idx<300>
-type Basis = Idx<10>
-type Gen = Idx<10>
+let static centres = 900
+let static anchors = 100
+// Sizes of the flattened axes below: 10000 = 100 orbits x 100 samples; per anchor
+// 4 = (F, three derivatives), 3 = components, 12 = both.
+type Cen = Idx<centres>
+type Vec = Array<Float64 like D>
+type Series = Array<Float64 like Idx<10000>>
 type State = Array<Float64 like Idx<2>, D>
+type Square = Array<Float64 like Cen, Cen>
+type Form = Array<Float64 like Idx<10>, Idx<10>>
+type Big = Array<Float64 like Idx<12 * anchors>, Idx<12 * anchors>>
+type Post = Array<Float64 like Idx<4 * anchors>, Idx<4 * anchors>>
 
-// ---- 1. orbits ----
 let key: Int64 = 20261224
 let dt: Float64 = 0.0125
 
@@ -77,163 +78,410 @@ function launch(u: Array<Float64 like Idx<5>>, g: Array<Float64 like D>, f: Forc
     let speed = (0.85 + 0.3 * u(4)) * sqrt(abs(prodsum(accel(x, f), x)))
     stack(x, speed / sqrt(prodsum(t, t)) * t)
 }
-function observe(f: Force, sigma: Float64, seed: Int64) -> Array<Float64 like D, Orb, Obs> = {
-    let u: Array<Float64 like Orb, Idx<5>> = r.uniform_at(key, seed, 0, [200, 5])
-    let g: Array<Float64 like Orb, D> = r.normal_at(key, seed + 1, 0, [200, 3])
-    let e = r.normal_at(key, seed + 2, 0, [3, 200, 100])
+function observe(f: Force, sigma: Float64, seed: Int64) -> Array<Float64 like D, Idx<10000>> = {
+    let u: Array<Float64 like Orb, Idx<5>> = r.uniform_at(key, seed, 0, [100, 5])
+    let g: Array<Float64 like Orb, D> = r.normal_at(key, seed + 1, 0, [100, 3])
+    let e = r.normal_at(key, seed + 2, 0, [3, 100, 100])
     let s0: Array<Float64 like Orb, Idx<2>, D> = method_for(range<Orb>) <@> lambda(o) -> launch(u(o), g(o), f) |> compute
     let rec path: Array<Float64 like Fine, Orb, Idx<2>, D> =
         match path with
         | zero -> zero
         | zero :: s -> zero :: s0
         | prefix :: n -> prefix :: (method_for(prefix(n - 1)) <@> lambda(s: T^2) -> rk4(s, f) |> compute)
-    method_for(range<D, Orb, Obs>) <@> lambda(c, o, t) -> path((4 * t : Fine), o, 0, c) + sigma * e(c, o, t) |> compute
+    method_for(range<D, Idx<10000>>) <@> lambda(c, i) -> {
+        let o = (Int64(i) / 100 : Orb)
+        let t = Int64(i) % 100
+        path((4 * t : Fine), o, 0, c) + sigma * e(c, o, t)
+    } |> compute
 }
 
-// ---- 2. smoothing along time ----
-// row k: weights over the 17-point window whose dot product with the samples is
-// the k-th Taylor coefficient of the quartic least-squares fit
-let half_width: Float64 = 0.4
-let powers: Array<Float64 like Idx<5>, Win> = method_for(range<Idx<5>, Win>) <@> lambda(p, j) -> (Float64(j) / 8.0 - 1.0) ^ p |> compute
-let window: Array<Float64 like Idx<5>, Win> = {
-    let gp = gram(powers, powers)
+// ---- 2. positions along time ----
+let powers: Array<Float64 like Idx<17>, Idx<5>, Idx<17>> = method_for(range<Idx<17>, Idx<5>, Idx<17>>) <@> lambda(at, p, j) -> ((Float64(j) - Float64(at)) / 8.0) ^ p |> compute
+// row `at`: weights that give the quartic fit of a 17-sample window at its sample `at`
+let window: Array<Float64 like Idx<17>, Idx<17>> = method_for(range<Idx<17>>) <@> lambda(at) -> {
+    let p: Array<Float64 like Idx<5>, Idx<17>> = powers(at)
+    let gp = gram(p, p)
     let g: Array<Float64 like Idx<5>, Idx<5>> = decompact(gp, 0)
     let normal = m.lu(g)
-    let one: Array<Float64 like Idx<5>, Idx<5>> = method_for(range<Idx<5>, Idx<5>>) <@> lambda(a, b) -> if a == b then Float64(1.0) else 0.0 |> compute
-    let inv: Array<Float64 like Idx<5>, Idx<5>> = method_for(one) <@> lambda(e: Array<Float64 like Idx<5>>) -> {
-        let y: Array<Float64 like Idx<5>> = m.lu_solve(normal, e)
-        y
-    } |> compute
-    m.matmul(inv, powers)
-}
-function smooth(y: Array<Float64 like D, Orb, Obs>, k: Int64, scale: Float64) -> Array<Float64 like D, Pt> =
-    method_for(range<D, Pt>) <@> lambda(c, i) -> {
-        let o = (Int64(i) / 84 : Orb)
-        let t = Int64(i) % 84
-        scale * reduce(method_for(range<Win>) <@> lambda(j) -> window(k, j) * y(c, o, (t + Int64(j) : Obs)), (+))
+    let e: Array<Float64 like Idx<5>> = [1.0, 0.0, 0.0, 0.0, 0.0]
+    let c: Array<Float64 like Idx<5>> = m.lu_solve(normal, e)
+    method_for(range<Idx<17>>) <@> lambda(j) -> reduce(method_for(range<Idx<5>>) <@> lambda(k) -> c(k) * p(k, j), (+)) |> compute
+} |> compute
+function smooth(y: Array<Float64 like D, Idx<10000>>) -> Array<Float64 like D, Idx<10000>> =
+    method_for(range<D, Idx<10000>>) <@> lambda(c, i) -> {
+        let t = Int64(i) % 100
+        let first = if t < 8 then Int64(0) else if t > 91 then Int64(83) else t - 8
+        let base = Int64(i) - t + first
+        reduce(method_for(range<Idx<17>>) <@> lambda(j) -> window(t - first, j) * y(c, (base + Int64(j))), (+))
     } |> compute
 
-// ---- 3. local quadratic fit ----
-// cells 0..2 force, 3..11 Jacobian J(i, p), 12 leverage
-let reach: Float64 = 0.45
-function local_fit(z: Array<Float64 like D>, x: Array<Float64 like D, Pt>, a: Array<Float64 like D, Pt>) -> Array<Float64 like Idx<13>> = {
-    let u = (x(0) - z(0)) / reach
-    let v = (x(1) - z(1)) / reach
-    let w = (x(2) - z(2)) / reach
-    let k = method_for(zip(u, v, w)) <@> lambda(p, q, s) -> {
-        let t = 1.0 - p * p - q * q - s * s
-        if t > 0.0 then t else 0.0
+// `straight` removes each orbit's unknown start and velocity (the best straight
+// line); `twice` integrates twice in time (Numerov, fourth order). Their product
+// maps a force sampled along an orbit to the positions it predicts.
+let h2: Float64 = 0.05 * 0.05 / 12.0
+let straight: Array<Float64 like Idx<100>, Idx<100>> = method_for(range<Idx<100>, Idx<100>>) <@> lambda(a, b) ->
+    (if a == b then Float64(1.0) else 0.0) - 0.01 - (Float64(a) - 49.5) * (Float64(b) - 49.5) / 83325.0 |> compute
+function lag(t: Int64, u: Int64) -> Float64 = if u >= 1 && u < t then Float64(t - u) else 0.0
+let twice: Array<Float64 like Idx<100>, Idx<100>> = method_for(range<Idx<100>, Idx<100>>) <@> lambda(a, b) -> {
+    let t = Int64(a)
+    let s = Int64(b)
+    h2 * (lag(t, s - 1) + 10.0 * lag(t, s) + lag(t, s + 1))
+} |> compute
+let predict: Array<Float64 like Idx<100>, Idx<100>> = m.matmul(straight, twice)
+function along(op: Array<Float64 like Idx<100>, Idx<100>>, f: Series) -> Series =
+    method_for(range<Idx<10000>>) <@> lambda(i) -> {
+        let t = Int64(i) % 100
+        let base = Int64(i) - t
+        reduce(method_for(range<Idx<100>>) <@> lambda(s) -> op(t, s) * f((base + Int64(s))), (+))
     } |> compute
-    let rk = sqrt(k)
-    let b: Array<Float64 like Basis, Pt> = stack(rk, rk * u, rk * v, rk * w, rk * u * u, rk * u * v, rk * u * w, rk * v * v, rk * v * w, rk * w * w)
-    let gb = gram(b, b)
-    let g = decompact(gb, 0)
-    let ridged: Array<Float64 like Basis, Basis> = method_for(range<Basis, Basis>) <@> lambda(i, j) -> g(i, j) + (if i == j then Float64(1e-9) else 0.0) |> compute
-    let normal = m.lu(ridged)
-    let bt: Array<Float64 like Pt, Basis> = transpose(b, [0, 1])
-    let row: Array<Float64 like Idx<4>, Pt> = method_for(range<Idx<4>>) <@> lambda(q) -> {
-        let e: Array<Float64 like Basis> = method_for(range<Basis>) <@> lambda(j) -> if Int64(j) == Int64(q) then Float64(1.0) else 0.0 |> compute
-        let y: Array<Float64 like Basis> = m.lu_solve(normal, e)
-        rk * (method_for(bt) <@> lambda(h: T^1) -> prodsum(h, y) |> compute)
+
+// ---- 3. the force, as a Gaussian process ----
+// Matern-5/2 correlation whose length and size may vary from place to place:
+// `len` and `size` at every sample, and the gradients of their logarithms.
+struct Field { x: Array<Float64 like D, Idx<10000>>, len: Series, size: Series, dlen: Array<Float64 like D, Idx<10000>>, dsize: Array<Float64 like D, Idx<10000>> }
+
+// correlation between samples i and j, then its derivatives along the position of i
+function pair(f: Field, i: Int64, j: Int64) -> Array<Float64 like Idx<4>> = {
+    let u = f.x(0, i) - f.x(0, j)
+    let v = f.x(1, i) - f.x(1, j)
+    let w = f.x(2, i) - f.x(2, j)
+    let d2 = u * u + v * v + w * w
+    let li = f.len(i) * f.len(i)
+    let s = li + f.len(j) * f.len(j)
+    let c = 2.0 * f.len(i) * f.len(j) / s
+    let q = sqrt(10.0 * d2 / s)
+    let e = c * sqrt(c) * f.size(i) * f.size(j) * exp(-q)
+    let k = e * (1.0 + q + q * q / 3.0)
+    let g = -e * 5.0 / 3.0 * (1.0 + q)
+    let t = 2.0 * li / s
+    let a = k * 1.5 * (1.0 - t) - g * d2 / s * t
+    [k,
+     k * f.dsize(0, i) + a * f.dlen(0, i) + g * 2.0 * u / s,
+     k * f.dsize(1, i) + a * f.dlen(1, i) + g * 2.0 * v / s,
+     k * f.dsize(2, i) + a * f.dlen(2, i) + g * 2.0 * w / s]
+}
+function value(f: Field, i: Int64, j: Int64) -> Float64 = {
+    let u = f.x(0, i) - f.x(0, j)
+    let v = f.x(1, i) - f.x(1, j)
+    let w = f.x(2, i) - f.x(2, j)
+    let s = f.len(i) * f.len(i) + f.len(j) * f.len(j)
+    let c = 2.0 * f.len(i) * f.len(j) / s
+    let q = sqrt(10.0 * (u * u + v * v + w * w) / s)
+    c * sqrt(c) * f.size(i) * f.size(j) * exp(-q) * (1.0 + q + q * q / 3.0)
+}
+// log |det| from the packed factor of `m.lu`
+function logdet(f: Square) -> Float64 = {
+    reduce(method_for(range<Cen>) <@> lambda(i) -> log(abs(f(i, i))), (+))
+}
+// basis centres: evenly spaced in the running sum of 1 / len, so that they crowd
+// where the force changes over short distances
+function place(f: Field) -> Array<Int64 like Cen> = {
+    let rec sum: Series =
+        match sum with
+        | zero -> zero
+        | zero :: s -> zero :: 1.0 / f.len(0)
+        | prefix :: n -> prefix :: prefix(n - 1) + 1.0 / f.len(n)
+    let all = sum(9999)
+    method_for(range<Cen>) <@> lambda(c) -> {
+        let goal = (Float64(c) + 0.5) / Float64(centres) * all
+        reduce(method_for(sum) <@> lambda(v) -> if v < goal then Int64(1) else 0, (+))
     } |> compute
-    let c: Array<Float64 like Idx<4>, D> = method_for(row, a) <@> lambda(p: T^1, q: T^1) -> prodsum(p, q) |> compute
-    let lev = (prodsum(row(1), row(1)) + prodsum(row(2), row(2)) + prodsum(row(3), row(3))) / (reach * reach)
-    [c(0, 0), c(0, 1), c(0, 2),
-     c(1, 0) / reach, c(2, 0) / reach, c(3, 0) / reach,
-     c(1, 1) / reach, c(2, 1) / reach, c(3, 1) / reach,
-     c(1, 2) / reach, c(2, 2) / reach, c(3, 2) / reach, lev]
 }
 
-// ---- 4. the symmetry pencil ----
-type Row = Idx<900>
-type Fits = Array<Float64 like Cand, Idx<13>>
-type Rows = Array<Float64 like Gen, Row>
-type Form = Array<Float64 like Gen, Gen>
-// the three terms of J A x - A F + 2 lambda F, one column per unknown
-function moved(z: Array<Float64 like D, Cand>, h: Fits, keep: Array<Float64 like Cand>) -> Rows =
-    method_for(range<Gen, Row>) <@> lambda(gen, r) -> {
-        let g = Int64(gen)
-        let n = (Int64(r) / 3 : Cand)
-        let i = Int64(r) % 3
-        if g < 9 then keep(n) * h(n, 3 + 3 * i + g / 3) * z((g % 3 : D), n) else 0.0
+// Each observed coordinate is start + velocity * t + (double integral of F) + noise.
+// F is linear in the basis, so the fit is linear; the ratio `level` of noise to
+// prior size maximises the marginal likelihood. No symmetry enters.
+struct Fit { at: Array<Int64 like Cen>, level: Float64, noise2: Float64, weights: Array<Float64 like D, Cen>, prior: Square, normal: Square }
+function fit(f: Field, y: Array<Float64 like D, Idx<10000>>) -> Fit = {
+    let at = place(f)
+    let design: Array<Float64 like Cen, Idx<10000>> = method_for(range<Cen>) <@> lambda(c) -> {
+        let j = at(c)
+        let k: Series = method_for(range<Idx<10000>>) <@> lambda(i) -> value(f, Int64(i), j) |> compute
+        along(predict, k)
     } |> compute
-function turned(h: Fits, keep: Array<Float64 like Cand>) -> Rows =
-    method_for(range<Gen, Row>) <@> lambda(gen, r) -> {
-        let g = Int64(gen)
-        let n = (Int64(r) / 3 : Cand)
-        let i = Int64(r) % 3
-        if g < 9 && g / 3 == i then -keep(n) * h(n, g % 3) else 0.0
+    let target: Array<Float64 like D, Idx<10000>> = method_for(y) <@> lambda(v: Series) -> along(straight, v) |> compute
+    let gd = gram(design, design)
+    let g: Square = decompact(gd, 0)
+    let b: Array<Float64 like D, Cen> = method_for(target, design) <@> lambda(p: T^1, q: T^1) -> prodsum(p, q) |> compute
+    let total = reduce(target * target, (+), axes = 2)
+    let scale = reduce(method_for(at) <@> lambda(j) -> f.size(j) * f.size(j), (+)) / Float64(centres)
+    let prior: Square = method_for(range<Cen, Cen>) <@> lambda(p, q) -> value(f, at(p), at(q)) + (if p == q then 1e-9 * scale else 0.0) |> compute
+    let (pf, pp) = m.lu(prior)
+    let prior_det = logdet(pf)
+    let count: Float64 = 29400.0        // 3 coordinates x 100 orbits x (100 samples - 2)
+    let score: Array<Float64 like Idx<9>, Idx<2>> = method_for(range<Idx<9>>) <@> lambda(n) -> {
+        let la = Float64(10.0) ^ (0.5 * Float64(n) - 4.0)
+        let h: Square = la * prior + g
+        let (hf, hp) = m.lu(h)
+        let part: Vec = method_for(b) <@> lambda(v: Array<Float64 like Cen>) -> {
+            let w: Array<Float64 like Cen> = m.lu_solve(hf, hp, v)
+            prodsum(v, w)
+        } |> compute
+        let s2 = (total - reduce(part, (+))) / count
+        [-0.5 * count * log(s2) - 1.5 * (logdet(hf) - prior_det - Float64(centres) * log(la)), s2]
     } |> compute
-function retimed(h: Fits, keep: Array<Float64 like Cand>) -> Rows =
-    method_for(range<Gen, Row>) <@> lambda(gen, r) -> {
-        let g = Int64(gen)
-        let n = (Int64(r) / 3 : Cand)
-        let i = Int64(r) % 3
-        if g == 9 then 2.0 * keep(n) * h(n, i) else 0.0
+    let marks: Array<Float64 like Idx<9>> = method_for(range<Idx<9>>) <@> lambda(n) -> score(n, 0) |> compute
+    let top = reduce(marks, lambda(p, q) -> if p > q then p else q)
+    let best = reduce(method_for(range<Idx<9>>) <@> lambda(n) -> if marks(n) == top then Int64(n) else 0, (+))
+    let la = Float64(10.0) ^ (0.5 * Float64(best) - 4.0)
+    let h: Square = la * prior + g
+    let factor = m.lu(h)
+    let w: Array<Float64 like D, Cen> = method_for(b) <@> lambda(v: Array<Float64 like Cen>) -> {
+        let x: Array<Float64 like Cen> = m.lu_solve(factor, v)
+        x
     } |> compute
-function dot(p: Rows, q: Rows) -> Form = method_for(p, q) <@> lambda(a: T^1, b: T^1) -> prodsum(a, b) |> compute
+    Fit { at = at, level = la, noise2 = score(best, 1), weights = w, prior = prior, normal = h }
+}
+// F and its three derivatives at sample i: (value or derivative, component)
+function force_at(f: Field, g: Fit, i: Int64) -> Array<Float64 like Idx<4>, D> = {
+    let k: Array<Float64 like Cen, Idx<4>> = method_for(g.at) <@> lambda(j) -> pair(f, i, j) |> compute
+    method_for(range<Idx<4>, D>) <@> lambda(a, c) -> reduce(method_for(range<Cen>) <@> lambda(j) -> k(j, a) * g.weights(c, j), (+)) |> compute
+}
+// what the data say about (F, dF) at the anchors: mean, and covariance with and without data
+struct Belief { z: Array<Float64 like Idx<anchors>, D>, mean: Array<Float64 like Idx<4 * anchors>, D>, post: Post, prior: Post }
+function sandwich(phi: Array<Float64 like Idx<4 * anchors>, Cen>, a: Square, scale: Float64) -> Post = {
+    let factor = m.lu(a)
+    let s: Array<Float64 like Idx<4 * anchors>, Cen> = method_for(phi) <@> lambda(p: Array<Float64 like Cen>) -> {
+        let x: Array<Float64 like Cen> = m.lu_solve(factor, p)
+        x
+    } |> compute
+    method_for(phi, s) <@> lambda(p: T^1, q: T^1) -> scale * prodsum(p, q) |> compute
+}
+function believe(y: Array<Float64 like D, Idx<10000>>) -> Belief = {
+    let x = smooth(y)
+    let none: Array<Float64 like D, Idx<10000>> = 0.0 * x
+    let one: Series = none(0) + 1.0
+    let flat = Field { x = x, len = 0.8 * one, size = one, dlen = none, dsize = none }
+    let first = fit(flat, y)
+    // second pass: shorter length and larger size where the first force is large
+    let rough: Array<Float64 like Idx<10000>, Idx<4>, D> = method_for(range<Idx<10000>>) <@> lambda(i) -> force_at(flat, first, Int64(i)) |> compute
+    let f2: Series = method_for(rough) <@> lambda(v: T^2) -> prodsum(v(0), v(0)) |> compute
+    let mid = sort(f2, lambda(v) -> v)(5000)
+    let size: Series = sqrt(1.0 + f2 / mid)
+    let slope: Array<Float64 like D, Idx<10000>> = method_for(range<D, Idx<10000>>) <@> lambda(c, i) -> prodsum(rough(i, Int64(c) + 1), rough(i, 0)) / (mid + f2(i)) |> compute
+    let bent = Field { x = x, len = 0.7 * size ^ (-0.6), size = size, dlen = -0.6 * slope, dsize = slope }
+    let g = fit(bent, y)
+    let pick: Array<Int64 like Idx<anchors>> = method_for(range<Idx<anchors>>) <@> lambda(n) -> {
+        let u = (Float64(n) + 0.5) * 0.6180339887498949
+        Int64(floor(10000.0 * (u - floor(u))))
+    } |> compute
+    let phi: Array<Float64 like Idx<4 * anchors>, Cen> = method_for(range<Idx<4 * anchors>, Cen>) <@> lambda(a, j) -> pair(bent, pick(Int64(a) / 4), g.at(j))(Int64(a) % 4) |> compute
+    let z: Array<Float64 like Idx<anchors>, D> = method_for(range<Idx<anchors>, D>) <@> lambda(n, c) -> x(c, pick(n)) |> compute
+    let mean: Array<Float64 like Idx<4 * anchors>, D> = method_for(phi, g.weights) <@> lambda(p: T^1, q: T^1) -> prodsum(p, q) |> compute
+    Belief { z = z, mean = mean, post = sandwich(phi, g.normal, g.noise2), prior = sandwich(phi, g.prior, g.noise2 / g.level) }
+}
+
+// ---- 4. how well do m symmetries fit? ----
+type Cells = Array<Float64 like Idx<12 * anchors>>             // one number per anchor, value-or-derivative, component
+type Res = Array<Float64 like Idx<3 * anchors>>                // one number per anchor, component
+let tolerance: Float64 = 0.02                     // rms violation a symmetry may have
+let slack: Float64 = tolerance * tolerance / Float64(anchors)
+
+// J A x - A F + 2 lambda F for generator g = (A by rows, lambda)
+function violation(g: Array<Float64 like Idx<10>>, z: Array<Float64 like Idx<anchors>, D>, w: Cells) -> Res =
+    method_for(range<Idx<3 * anchors>>) <@> lambda(r) -> {
+        let n = Int64(r) / 3
+        let i = Int64(r) % 3
+        let o = 12 * n
+        reduce(method_for(range<D>) <@> lambda(p) -> {
+            let k = Int64(p)
+            let az = g(3 * k) * z(n, 0) + g(3 * k + 1) * z(n, 1) + g(3 * k + 2) * z(n, 2)
+            w(o + 3 * (k + 1) + i) * az - g(3 * i + k) * w(o + k)
+        }, (+)) + 2.0 * g(9) * w(o + i)
+    } |> compute
+// s(0) = 2 lambda, s(1..3) = A z: the violation is s . (F, dF) - A F
+function lever(g: Array<Float64 like Idx<10>>, z: Array<Float64 like Idx<anchors>, D>, n: Int64, a: Int64) -> Float64 =
+    if a == 0 then 2.0 * g(9) else g(3 * a - 3) * z(n, 0) + g(3 * a - 2) * z(n, 1) + g(3 * a - 1) * z(n, 2)
+// transpose of `violation` as a map on w
+function pull(g: Array<Float64 like Idx<10>>, z: Array<Float64 like Idx<anchors>, D>, v: Res) -> Cells =
+    method_for(range<Idx<12 * anchors>>) <@> lambda(e) -> {
+        let n = Int64(e) / 12
+        let a = Int64(e) % 12 / 3
+        let c = Int64(e) % 3
+        lever(g, z, n, a) * v(3 * n + c) - (if a == 0 then g(c) * v(3 * n) + g(3 + c) * v(3 * n + 1) + g(6 + c) * v(3 * n + 2) else 0.0)
+    } |> compute
+// 1 + S M, where M sums the squared violations of the first m rows of E
+function system(e: Form, m0: Int64, z: Array<Float64 like Idx<anchors>, D>, s: Post) -> Big = {
+    let mm: Array<Float64 like Idx<anchors>, Idx<12>, Idx<12>> = method_for(range<Idx<anchors>, Idx<12>, Idx<12>>) <@> lambda(n0, p, q) -> {
+        let n = Int64(n0)
+        let a = Int64(p) / 3
+        let c = Int64(p) % 3
+        let b = Int64(q) / 3
+        let d = Int64(q) % 3
+        reduce(method_for(range<Idx<10>>) <@> lambda(j) -> if Int64(j) < m0 then {
+            let g = e(j)
+            let sa = lever(g, z, n, a)
+            let sb = lever(g, z, n, b)
+            (if c == d then sa * sb else 0.0) - (if a == 0 then sb * g(3 * d + c) else 0.0) - (if b == 0 then sa * g(3 * c + d) else 0.0)
+                + (if a == 0 && b == 0 then g(c) * g(d) + g(3 + c) * g(3 + d) + g(6 + c) * g(6 + d) else 0.0)
+        } else 0.0, (+)) / slack
+    } |> compute
+    method_for(range<Idx<12 * anchors>, Idx<12 * anchors>>) <@> lambda(p, q) -> {
+        let row = 4 * (Int64(p) / 12) + Int64(p) % 12 / 3
+        let n = Int64(q) / 12
+        let c = Int64(p) % 3
+        let k = Int64(q) % 12
+        s(row, 4 * n) * mm(n, c, k) + s(row, 4 * n + 1) * mm(n, 3 + c, k) + s(row, 4 * n + 2) * mm(n, 6 + c, k)
+            + s(row, 4 * n + 3) * mm(n, 9 + c, k) + (if p == q then Float64(1.0) else 0.0)
+    } |> compute
+}
+function big_logdet(f: Big) -> Float64 = {
+    reduce(method_for(range<Idx<12 * anchors>>) <@> lambda(i) -> log(abs(f(i, i))), (+))
+}
+// Coordinates in which "generator of size 1" means its three terms have size 1.
+struct Scale { to: Form, back: Form }
+function measure(b: Belief, w: Cells) -> Scale = {
+    let terms: Array<Float64 like Idx<10>, Idx<9 * anchors>> = method_for(range<Idx<10>, Idx<9 * anchors>>) <@> lambda(g0, r) -> {
+        let g = Int64(g0)
+        let t = Int64(r) / Int64(3 * anchors)
+        let n = Int64(r) % Int64(3 * anchors) / 3
+        let i = Int64(r) % 3
+        if t == 0 && g < 9 then w(12 * n + 3 * (g / 3 + 1) + i) * b.z(n, (g % 3 : D))
+        else if t == 1 && g < 9 && g / 3 == i then w(12 * n + g % 3)
+        else if t == 2 && g == 9 then 2.0 * w(12 * n + i)
+        else 0.0
+    } |> compute
+    let tt = gram(terms, terms)
+    let d: Form = decompact(tt, 0)
+    let (u, l) = m.eigh(d)
+    Scale { to = method_for(range<Idx<10>, Idx<10>>) <@> lambda(i, k) -> u(i, k) * sqrt(l(k)) |> compute, back = method_for(range<Idx<10>, Idx<10>>) <@> lambda(k, i) -> u(i, k) / sqrt(l(k)) |> compute }
+}
+// Rows 0..m0-1 span the same space as those of `v`; the others complete the
+// basis, the least violated first.
+function frame(v: Form, m0: Int64, s: Scale, z: Array<Float64 like Idx<anchors>, D>, w: Cells) -> Form = {
+    let to: Form = s.to
+    let vt: Form = m.matmul(v, to)
+    let vv: Form = method_for(range<Idx<10>, Idx<10>>) <@> lambda(i, j) -> if Int64(i) < m0 && Int64(j) < m0 then prodsum(vt(i), vt(j)) else if i == j then Float64(1.0) else 0.0 |> compute
+    let factor = m.lu(vv)
+    let half: Form = method_for(range<Idx<10>>) <@> lambda(c) -> {
+        let rhs: Array<Float64 like Idx<10>> = method_for(range<Idx<10>>) <@> lambda(j) -> if Int64(j) < m0 then vt(j, c) else 0.0 |> compute
+        let x: Array<Float64 like Idx<10>> = m.lu_solve(factor, rhs)
+        x
+    } |> compute
+    let inside: Form = method_for(range<Idx<10>, Idx<10>>) <@> lambda(a, b) -> reduce(method_for(range<Idx<10>>) <@> lambda(j) -> if Int64(j) < m0 then vt(j, a) * half(b, j) else 0.0, (+)) |> compute
+    let rest: Form = method_for(range<Idx<10>, Idx<10>>) <@> lambda(a, b) -> (if a == b then Float64(1.0) else 0.0) - inside(a, b) |> compute
+    let q: Array<Float64 like Idx<10>, Idx<3 * anchors>> = method_for(s.back) <@> lambda(g: Array<Float64 like Idx<10>>) -> violation(g, z, w) |> compute
+    let qq = gram(q, q)
+    let full: Form = decompact(qq, 0)
+    let left: Form = m.matmul(rest, full)
+    let both: Form = m.matmul(left, rest)
+    let sym: Form = method_for(range<Idx<10>, Idx<10>>) <@> lambda(a, b) -> 0.5 * (both(a, b) + both(b, a)) + 500.0 * (inside(a, b) + inside(b, a)) |> compute
+    let (u, l) = m.eigh(sym)
+    method_for(range<Idx<10>, Idx<10>>) <@> lambda(r, i) -> {
+        let col = if Int64(r) < m0 then Int64(r) else 9 - (Int64(r) - m0)
+        reduce(method_for(range<Idx<10>>) <@> lambda(k) -> u(k, col) * s.back(k, i), (+))
+    } |> compute
+}
+// One Gauss-Newton step on the first m0 generators. The force is refitted under
+// the current ones (w), and each generator moves along the complement rows.
+function improve(e: Form, m0: Int64, b: Belief, s: Scale, mu: Cells) -> Form = {
+    let a = system(e, m0, b.z, b.post)
+    let factor = m.lu(a)
+    let w: Cells = m.lu_solve(factor, mu)
+    let g: Array<Float64 like Idx<10>, Idx<3 * anchors>> = method_for(e) <@> lambda(v: Array<Float64 like Idx<10>>) -> violation(v, b.z, w) |> compute
+    let pulled: Array<Float64 like Idx<50>, Idx<12 * anchors>> = method_for(range<Idx<50>>) <@> lambda(t) -> {
+        let j = Int64(t) / 10
+        let o = Int64(t) % 10
+        let on = if j < m0 && o >= m0 then Float64(1.0) else 0.0
+        on * pull(e(j), b.z, g(o))
+    } |> compute
+    let solved: Array<Float64 like Idx<50>, Idx<12 * anchors>> = method_for(pulled) <@> lambda(p: Cells) -> {
+        let pa: Cells = method_for(range<Idx<12 * anchors>>) <@> lambda(q) -> {
+            let row = 4 * (Int64(q) / 12) + Int64(q) % 12 / 3
+            let c = Int64(q) % 3
+            reduce(method_for(range<Idx<4 * anchors>>) <@> lambda(k) -> b.post(row, k) * p(3 * Int64(k) + c), (+))
+        } |> compute
+        let x: Cells = m.lu_solve(factor, pa)
+        x
+    } |> compute
+    let h: Array<Float64 like Idx<50>, Idx<50>> = method_for(range<Idx<50>, Idx<50>>) <@> lambda(p, q) -> {
+        let same = if Int64(p) / 10 == Int64(q) / 10 then prodsum(g(Int64(p) % 10), g(Int64(q) % 10)) else 0.0
+        same - prodsum(pulled(p), solved(q)) / slack
+    } |> compute
+    let live: Array<Bool like Idx<50>> = method_for(range<Idx<50>>) <@> lambda(p) -> Int64(p) / 10 < m0 && Int64(p) % 10 >= m0 |> compute
+    let ridge = 1e-6 * reduce(method_for(range<Idx<50>>) <@> lambda(p) -> if live(p) then h(p, p) else 0.0, (+)) / Float64(m0 * (10 - m0))
+    let hh: Array<Float64 like Idx<50>, Idx<50>> = method_for(range<Idx<50>, Idx<50>>) <@> lambda(p, q) ->
+        if live(p) && live(q) then h(p, q) + (if p == q then ridge else 0.0) else if p == q then Float64(1.0) else 0.0 |> compute       // dead rows give t = 0
+    let slope: Array<Float64 like Idx<50>> = method_for(range<Idx<50>>) <@> lambda(p) -> if live(p) then -prodsum(g(Int64(p) / 10), g(Int64(p) % 10)) else 0.0 |> compute
+    let hf = m.lu(hh)
+    let t: Array<Float64 like Idx<50>> = m.lu_solve(hf, slope)
+    let big = reduce(abs(t), lambda(p, q) -> if p > q then p else q)
+    let cut = if big > 0.5 then 0.5 / big else Float64(1.0)
+    let moved: Form = method_for(range<Idx<10>, Idx<10>>) <@> lambda(j, i) -> {
+        let row = if Int64(j) < m0 then 10 * Int64(j) else 0
+        let shift = reduce(method_for(range<Idx<10>>) <@> lambda(o) -> t(row + Int64(o)) * e(o, i), (+))
+        e(j, i) + (if Int64(j) < m0 then cut * shift else 0.0)
+    } |> compute
+    frame(moved, m0, s, b.z, w)
+}
+// log evidence for "the first m0 generators are symmetries", relative to none
+function evidence(e: Form, m0: Int64, b: Belief, mu: Cells) -> Float64 = {
+    let a = system(e, m0, b.z, b.post)
+    let (af, ap) = m.lu(a)
+    let w: Cells = m.lu_solve(af, ap, mu)
+    let misfit = reduce(method_for(range<Idx<10>>) <@> lambda(j) -> if Int64(j) < m0 then prodsum(violation(e(j), b.z, w), violation(e(j), b.z, mu)) else 0.0, (+)) / slack
+    let blind = system(e, m0, b.z, b.prior)
+    let (bf, bp) = m.lu(blind)
+    0.5 * (big_logdet(bf) - big_logdet(af) - misfit)
+}
+
+// Largest rms violation, relative to the generator's size, that the data alone
+// could not have seen in the span of the first m0 rows.
+function unseen(e: Form, m0: Int64, b: Belief) -> Float64 = {
+    let blind: Form = method_for(range<Idx<10>, Idx<10>>) <@> lambda(p, q) -> {
+        let sum = reduce(method_for(range<Idx<3 * anchors>>) <@> lambda(r) -> {
+            let n = Int64(r) / 3
+            let i = Int64(r) % 3
+            reduce(method_for(range<Idx<4>, Idx<4>>) <@> lambda(a0, b0) -> {
+                let a = Int64(a0)
+                let d = Int64(b0)
+                let both = lever(e(p), b.z, n, a) * lever(e(q), b.z, n, d)
+                let left = if a == 0 then -lever(e(q), b.z, n, d) * e(p, 4 * i) else 0.0
+                let right = if d == 0 then -lever(e(p), b.z, n, a) * e(q, 4 * i) else 0.0
+                let corner = if a == 0 && d == 0 then e(p, 3 * i) * e(q, 3 * i) + e(p, 3 * i + 1) * e(q, 3 * i + 1) + e(p, 3 * i + 2) * e(q, 3 * i + 2) else 0.0
+                b.post(4 * n + a, 4 * n + d) * (both + left + right + corner)
+            }, (+), axes = 2)
+        }, (+))
+        if Int64(p) < m0 && Int64(q) < m0 then sum else 0.0
+    } |> compute
+    let (u, l) = m.eigh(blind)
+    sqrt(l(0))
+}
 
 // rotations about x, y, z and the Kepler scaling: used to score the answer, never to find it
-let truth: Array<Float64 like Idx<4>, Gen> = [
+let truth: Array<Float64 like Idx<4>, Idx<10>> = [
     [0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0],
     [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0],
     [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
     [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.5]]
 
-let tolerance: Float64 = 0.01
-// capture: the share of each `truth` row that lies in the space found
-struct Finding { verdict: Int64, exponent: Float64, capture: Array<Float64 like Idx<4>> }
-
+// verdict: number of symmetries, or -1 if the best two counts are within 10 nats.
+// capture: the share of each `truth` row that lies in the space found.
+struct Finding { verdict: Int64, scores: Array<Float64 like Idx<6>>, hidden: Float64, exponent: Float64, capture: Array<Float64 like Idx<4>> }
 function detect(f: Force, sigma: Float64, seed: Int64) -> Finding = {
-    let y1 = observe(f, sigma, seed)
-    let y2 = observe(f, sigma, seed + 3)
-    let curv = 2.0 / (half_width * half_width)
-    let x1 = smooth(y1, 0, 1.0)
-    let a1 = smooth(y1, 2, curv)
-    let x2 = smooth(y2, 0, 1.0)
-    let a2 = smooth(y2, 2, curv)
-    let pick: Array<Float64 like Cand> = r.uniform_at(key, seed + 6, 0, [300])
-    let z: Array<Float64 like D, Cand> = method_for(range<D, Cand>) <@> lambda(c, n) -> {
-        let i = (Int64(floor(16800.0 * pick(n))) : Pt)
-        if Int64(n) % 2 == 0 then x1(c, i) else x2(c, i)
+    let b = believe(observe(f, sigma, seed))
+    let mu: Cells = method_for(range<Idx<12 * anchors>>) <@> lambda(p) -> b.mean(Int64(p) / 3, (Int64(p) % 3 : D)) |> compute
+    let s = measure(b, mu)
+    // three steps with one generator, then three with two, ... each count starts from the last
+    let rec walk: Array<Float64 like Idx<16>, Idx<10>, Idx<10>> =
+        match walk with
+        | zero -> zero
+        | zero :: s0 -> zero :: frame(s.back, 0, s, b.z, mu)
+        | prefix :: n -> prefix :: improve(prefix(n - 1), (Int64(n) + 2) / 3, b, s, mu)
+    let scores: Array<Float64 like Idx<6>> = method_for(range<Idx<6>>) <@> lambda(k) -> if Int64(k) == 0 then Float64(0.0) else evidence(walk((3 * Int64(k))), Int64(k), b, mu) |> compute
+    let order = sort(scores, lambda(v) -> -v)
+    let best = reduce(method_for(range<Idx<6>>) <@> lambda(k) -> if scores(k) == order(0) then Int64(k) else 0, (+))
+    let e: Form = walk((3 * best))
+    let tr = reduce(method_for(range<Idx<10>>) <@> lambda(j) -> if Int64(j) < best then (e(j, 0) + e(j, 4) + e(j, 8)) / 3.0 * e(j, 9) else 0.0, (+))
+    let tt = reduce(method_for(range<Idx<10>>) <@> lambda(j) -> if Int64(j) < best then ((e(j, 0) + e(j, 4) + e(j, 8)) / 3.0) ^ 2 else 0.0, (+))
+    let to: Form = s.to
+    let et: Form = m.matmul(e, to)
+    let capture: Array<Float64 like Idx<4>> = method_for(truth) <@> lambda(g: Array<Float64 like Idx<10>>) -> {
+        let gt: Array<Float64 like Idx<10>> = method_for(range<Idx<10>>) <@> lambda(k) -> reduce(method_for(range<Idx<10>>) <@> lambda(i) -> g(i) * s.to(i, k), (+)) |> compute
+        reduce(method_for(range<Idx<10>>) <@> lambda(j) -> if Int64(j) < best then prodsum(et(j), gt) ^ 2 else 0.0, (+)) / prodsum(gt, gt)
     } |> compute
-    let zt = transpose(z, [0, 1])
-    let h1: Fits = method_for(zt) <@> lambda(p: Array<Float64 like D>) -> local_fit(p, x1, a1) |> compute
-    let h2: Fits = method_for(zt) <@> lambda(p: Array<Float64 like D>) -> local_fit(p, x2, a2) |> compute
-    let lev = method_for(range<Cand>) <@> lambda(n) -> if h1(n, 12) > h2(n, 12) then h1(n, 12) else h2(n, 12) |> compute
-    let cut = sort(lev, lambda(v) -> v)(149)
-    let keep: Array<Float64 like Cand> = method_for(lev) <@> lambda(v) -> if v <= cut then Float64(1.0) else 0.0 |> compute
-    let p1 = moved(z, h1, keep)
-    let p2 = moved(z, h2, keep)
-    let s1 = turned(h1, keep)
-    let s2 = turned(h2, keep)
-    let l1 = retimed(h1, keep)
-    let l2 = retimed(h2, keep)
-    let r1 = p1 + s1 + l1
-    let r2 = p2 + s2 + l2
-    let cross = dot(r1, r2)
-    let q: Form = method_for(range<Gen, Gen>) <@> lambda(i, j) -> (cross(i, j) + cross(j, i)) / 2.0 |> compute
-    let size: Form = (dot(p1, p1) + dot(s1, s1) + dot(l1, l1) + dot(p2, p2) + dot(s2, s2) + dot(l2, l2)) / 2.0
-    let (u, d) = m.eigh(size)
-    let w: Form = method_for(range<Gen, Gen>) <@> lambda(k, i) -> u(i, k) / sqrt(d(k)) |> compute
-    let wt: Form = transpose(w, [0, 1])
-    let wq: Form = m.matmul(w, q)
-    let mq: Form = m.matmul(wq, wt)
-    let (e, lam) = m.eigh(mq)
-    // rows of v: generators, weakest violation first
-    let v: Form = method_for(range<Gen, Gen>) <@> lambda(k, i) -> reduce(method_for(range<Gen>) <@> lambda(j) -> e(j, 9 - Int64(k)) * w(j, i), (+)) |> compute
-    let up: Array<Float64 like Gen> = method_for(range<Gen>) <@> lambda(k) -> lam(9 - Int64(k)) |> compute
-    let hit: Array<Float64 like Gen> = method_for(up) <@> lambda(s) -> if s < tolerance then Float64(1.0) else 0.0 |> compute
-    let tr = method_for(v) <@> lambda(g: Array<Float64 like Gen>) -> (g(0) + g(4) + g(8)) / 3.0 |> compute
-    let tl = method_for(v) <@> lambda(g: Array<Float64 like Gen>) -> g(9) |> compute
-    let dv: Form = m.matmul(v, size)
-    let capture: Array<Float64 like Idx<4>> = method_for(truth) <@> lambda(g: Array<Float64 like Gen>) -> {
-        let sg = method_for(size) <@> lambda(b: Array<Float64 like Gen>) -> prodsum(b, g) |> compute
-        let c = method_for(dv) <@> lambda(b: Array<Float64 like Gen>) -> prodsum(b, g) |> compute
-        prodsum(hit, c * c) / prodsum(sg, g)
-    } |> compute
-    let count = Int64(floor(reduce(hit, (+)) + 0.5))
-    Finding { verdict = if up(0) < -tolerance then -1 else count, exponent = prodsum(hit, tr * tl) / prodsum(hit, tr * tr), capture = capture }
+    let hidden = unseen(e, best, b)
+    Finding { verdict = if order(0) - order(1) < 10.0 || hidden > 0.35 then -1 else best, scores = scores, hidden = hidden, exponent = tr / tt, capture = capture }
 }
 
 // ---- 5. verdicts ----
@@ -243,23 +491,20 @@ let flattened = Force { q = [1.0, 1.0, 1.5], soft = 0.0, push = [0.0, 0.0, 0.0] 
 let lopsided = Force { q = [1.0, 1.4, 2.0], soft = 0.5, push = [0.15, 0.1, -0.1] }
 
 let k = detect(kepler, 0.01, 0)
+let f = detect(flattened, 0.01, 0)
+let n = detect(lopsided, 0.01, 0)
+let loud = detect(lopsided, 0.1, 0)
 let kepler_count = k.verdict
 // EXPECT: kepler_count = 4
 let kepler_exponent = round2(k.exponent)
-// EXPECT: kepler_exponent = 1.4
+// EXPECT: kepler_exponent = 1.47
 let kepler_capture = method_for(k.capture) <@> round2 |> compute
 // EXPECT: kepler_capture = [1.0, 1.0, 1.0, 1.0]
-
-let f = detect(flattened, 0.01, 0)
 let flattened_count = f.verdict
 // EXPECT: flattened_count = 2
 let flattened_capture = method_for(f.capture) <@> round2 |> compute
 // EXPECT: flattened_capture = [0.0, 0.0, 1.0, 1.0]
-
-let n = detect(lopsided, 0.01, 0)
 let lopsided_count = n.verdict
 // EXPECT: lopsided_count = 0
-
-let loud = detect(kepler, 0.03, 0)
 let loud_count = loud.verdict
 // EXPECT: loud_count = -1

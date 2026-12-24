@@ -945,35 +945,47 @@ The group recovery above starts from known invariants. Example `48` asks the
 earlier question: given only noisy positions, which symmetries does the force
 law have? For `x'' = F(x)` the maps `x → (1 + εA)x`, `t → (1 + ελ)t` are
 symmetries exactly when `J A x − A F + 2λF = 0` everywhere, which is linear in
-`(A, λ)`: a null space again. F and its Jacobian J are estimated from the
-positions by local fits, and multiplying the residuals of two independent
-halves of the data keeps the noise from adding up.
+`(A, λ)`.
 
-`tools/noisy_orbits.py` repeats it in numpy (the two agree to 3e-11 on the same
-data). Correct counts out of 12 seeds, as correct / wrong / no verdict, with
-100 positions per orbit and σ in units where the orbit radius is about 1:
+Nothing is differentiated. Each coordinate is a straight line plus the double
+time integral of F plus noise, so F, a Gaussian process, is fitted linearly to
+the positions. Then m generators are imposed on F and the force refitted, for
+m = 0 to 5, and the Bayesian evidence picks m. The verdict is "cannot tell" if
+the runner-up is within 10 nats, or if the data alone could have missed a
+violation of 35%.
 
-| 400 orbits | symmetries | σ = 0 | σ = 0.003 | σ = 0.01 | σ = 0.03 |
-|---|---|---|---|---|---|
-| Kepler | 4 | 12/0/0 | 12/0/0 | 12/0/0 | 0/6/6 |
-| flattened | 2 | 12/0/0 | 12/0/0 | 12/0/0 | 4/3/5 |
-| no symmetry | 0 | 12/0/0 | 12/0/0 | 12/0/0 | 1/4/7 |
-| Plummer | 3 | 0/12/0 | 0/12/0 | 5/3/4 | 0/0/12 |
+`tools/noisy_orbits.py` repeats it in numpy (on the same data the two agree to
+about 1e-5 in the evidence). Right / wrong / no verdict over 12 seeds, with 100
+positions per orbit and σ in units where the orbit radius is about 1. The seeds
+were not used while the method was developed:
+
+| | symmetries | σ 0.003, 50 orbits | σ 0.01, 50 | σ 0.01, 100 | σ 0.01, 200 | σ 0.03, 100 | σ 0.03, 200 |
+|---|---|---|---|---|---|---|---|
+| Kepler | 4 | 9/2/1 | 2/4/6 | 12/0/0 | 10/1/1 | 5/4/3 | 5/5/2 |
+| force 1/r | 4 | 12/0/0 | 10/1/1 | 12/0/0 | 12/0/0 | 5/1/6 | 11/0/1 |
+| Plummer | 3 | 12/0/0 | 1/0/11 | 12/0/0 | 12/0/0 | 0/0/12 | 12/0/0 |
+| flattened | 2 | 11/1/0 | 9/1/2 | 11/1/0 | 12/0/0 | 10/2/0 | 10/1/1 |
+| no symmetry | 0 | 12/0/0 | 8/1/3 | 11/1/0 | 12/0/0 | 7/0/5 | 12/0/0 |
+| all | | 56/3/1 | 30/7/23 | 58/2/0 | 58/1/1 | 27/7/26 | 50/6/4 |
+| local fits, same data | | 0/4/56 | 0/0/60 | 2/7/51 | 39/7/14 | 0/0/60 | 0/2/58 |
+
+The last row is the estimator this example used before: local quadratic fits to
+smoothed accelerations, and an eigenvalue threshold. The scaling exponent now
+reads 1.49 for Kepler (3/2 is exact) and 1.00 for the 1/r force (1 is exact).
 
 What it does not do:
 
-- **It needs many orbits.** With 100 orbits Kepler is right on 7 of 12 seeds
-  even without noise, and on none at σ = 0.01.
-- **"No verdict" is not a guarantee.** It triggers on an eigenvalue below −0.01;
-  at σ = 0.03 a wrong count still gets through on 13 of 48 runs.
-- **An approximate symmetry counts as one.** The Plummer sphere is close to a
-  power law over the radii sampled, so it is given a scaling it does not have.
-  Comparing the scaling exponent of the inner and outer anchors tells the two
-  apart, but only as the fit radius shrinks from 0.45 to 0.2: Kepler's
-  difference falls from 0.09 to 0.02, Plummer's stays between 0.13 and 0.17.
-- **The exponent is biased.** It reads 1.41 at fit radius 0.45, 1.47 at 0.3 and
-  1.48 at 0.2 without noise, against 3/2 (Kepler's third law). A smaller radius
-  costs noise tolerance.
+- **A verdict can be wrong, and with a wide margin.** Of the 26 wrong verdicts in the
+  table 24 miss a true symmetry and 2 invent one. The worst, Kepler at 200
+  orbits, misses one by 187 nats; the cause is not known.
+- **It needs about 100 orbits at σ = 0.01.** With 25 there is a verdict on 9 of
+  60 runs, and 8 of those are wrong.
+- **The 35% rule is needed.** Where the data cannot contradict a symmetry the
+  evidence prefers it: in development, at σ = 0.03 and 50 orbits, the force with
+  no symmetry was given one on 12 of 12 seeds, by 33 to 106 nats.
+- **The settings are not derived.** Length scale, tolerance, anchors and both
+  thresholds were chosen on these laws except 1/r. With fewer anchors (the
+  example runs 100, the table 150) a false symmetry passes more often.
 - **It sees only linear maps of position.** Reflections and hidden symmetries
   such as Laplace–Runge–Lenz are outside it.
 
