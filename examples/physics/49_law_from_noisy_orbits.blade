@@ -15,15 +15,20 @@
 //      here, the axis is searched for, and the lowest information criterion wins.
 //      That needs a tenth of the orbits, but only works for laws in the list.
 //   5. The winner is refused if it leaves more than noise behind, or something
-//      smooth. If a different law is within 3 nats the answer is "cannot tell".
+//      smooth, or if a small smooth correction to it would help by more than
+//      chance: the mark of a law that only imitates the true one. If a different
+//      law is accepted within 3 nats the answer is "cannot tell".
+//   6. With the law comes the precision of the force itself, whatever its formula,
+//      and the radii it holds for.
 //
 // FINDINGS (one seed each; rates and failures over 12 seeds are in the README).
 // Kepler: one term, -1.00 x / R^3, all rotations. A flattened force about a tilted
 // axis: both terms, the shape 0.5 of its radius, and the axis to under a degree.
-// An oblate planet, whose quadrupole is not in the list: refused.
+// Kepler with a quadrupole of 1 percent, which is not in the list: refused.
 //
-// WHAT IT CANNOT SEE. A law outside the list can be imitated by one inside it
-// closely enough for these data. "Accepted" means "fits", not "is true".
+// WHAT IT CANNOT SEE. Two formulas can be the same function at the radii covered.
+// The Yukawa force is accepted here as two powers. The formula is wrong, but the
+// force is right to the half percent claimed. Do not use a law outside its radii.
 // tools/orbit_law.py is an independent numpy version with the sweep.
 // ============================================================================
 import rand as r
@@ -39,16 +44,18 @@ let key: Int64 = 20261225
 let step: Float64 = 0.05                                 // time between samples
 
 // ---- 1. the experiment: 10 orbits, 100 noisy positions each ----
-// F = -(x + flat a(a.x)) / (x.x + flat (a.x)^2)^(3/2), plus the quadrupole of an
-// oblate planet, which the term list below does not contain
-struct Force { axis: Vec, flat: Float64, oblate: Float64 }
+// F = -(x + flat a(a.x)) / (x.x + flat (a.x)^2)^(3/2). Two changes to it are not in
+// the term list below: the quadrupole of an oblate planet, and a Yukawa force,
+// which fades over the distance 1 / fade.
+struct Force { axis: Vec, flat: Float64, oblate: Float64, fade: Float64 }
 
 function accel(x: Vec, f: Force) -> Vec = {
     let h = prodsum(f.axis, x)
     let s = prodsum(x, x) + f.flat * h * h
     let d = prodsum(x, x)
     let d5 = d * d * sqrt(d)
-    let g = -1.0 / (s * sqrt(s))
+    let e = f.fade * sqrt(d)
+    let g = -(1.0 + f.fade) * (1.0 + e) * exp(-e) / (s * sqrt(s))
     g * (x + f.flat * h * f.axis) - f.oblate / d5 * ((1.0 - 5.0 * h * h / d) * x + 2.0 * h * f.axis)
 }
 type State = Array<Float64 like Idx<2>, Idx<3>>
@@ -355,7 +362,7 @@ function refine(v: Walk, n: Int64, y: Track, s: Shape) -> Walk = {
         else if good(i - 66) then 0.1 * v(i) else 10.0 * v(i)
     } |> compute
 }
-struct Law { misfit: Float64, smoothness: Float64, shared: Shared }
+struct Law { misfit: Float64, smoothness: Float64, found: Unknown }
 function match_orbits(s: Shape, guess: Shared, x: Track, y: Track) -> Law = {
     // the quick fit also gives each start: what is left after the double integral is a line
     let f: Track = method_for(range<Idx<30>, Idx<100>>) <@> lambda(i, t) -> {
@@ -379,7 +386,6 @@ function match_orbits(s: Shape, guess: Shared, x: Track, y: Track) -> Law = {
         | prefix :: n -> prefix :: refine(prefix(n - 1), Int64(n) - 1, y, s)
     let u: Unknown = method_for(range<Idx<66>>) <@> lambda(i) -> walk(16, i) |> compute
     let p = simulate(u, s)
-    let shared: Shared = method_for(range<Idx<6>>) <@> lambda(i) -> u(60 + Int64(i)) |> compute
     let misfit = reduce(misses(p, y, 100), (+))
     // what a wrong law leaves over is smooth in time, noise is not
     let left: Track = method_for(range<Idx<30>, Idx<100>>) <@> lambda(i, t) -> y(i, t) - p(0, Int64(i) / 3, 100 * (Int64(i) % 3) + Int64(t)) |> compute
@@ -391,17 +397,172 @@ function match_orbits(s: Shape, guess: Shared, x: Track, y: Track) -> Law = {
         let u = 96 + Int64(t) + Int64(l)
         if u < 100 then left(i, 95 + Int64(t)) * left(i, u) else 0.0
     }, (+), axes = 3)
-    Law { misfit = misfit, smoothness = (echo + tail) / misfit, shared = shared }
+    Law { misfit = misfit, smoothness = (echo + tail) / misfit, found = u }
 }
 
-// ---- 6. symmetry as a hypothesis ----
+// ---- 6. could a smooth correction improve the law? ----
+// A law outside the list can be imitated by one inside it. The imitation is then
+// wrong by a smooth function of position, so ask for one: how much would a small
+// correction, relative to the force's own size, improve the fit once every constant
+// and start has moved along? For the true law the answer is chance.
+//   group 3: along x, any function of the radius (6 Chebyshev terms in log r)
+//   group 1: along x, a and a cross x, functions of the radius and the height (36)
+//   group 0: any direction, second degree in x / r, linear in log r (54)
+function cheb(n: Int64, s: Float64) -> Float64 = {
+    let q = s * s
+    if n == 0 then Float64(1.0) else if n == 1 then s else if n == 2 then 2.0 * q - 1.0
+    else if n == 3 then s * (4.0 * q - 3.0) else if n == 4 then 8.0 * q * q - 8.0 * q + 1.0
+    else s * (16.0 * q * q - 20.0 * q + 5.0)
+}
+function harmonic(n: Int64, u: Vec) -> Float64 = {
+    if n == 0 then Float64(1.0) else if n < 4 then u(n - 1) else if n == 4 then u(0) * u(1) else if n == 5 then u(0) * u(2)
+    else if n == 6 then u(1) * u(2) else if n == 7 then u(0) * u(0) - u(1) * u(1) else 3.0 * u(2) * u(2) - 1.0
+}
+struct Range { low: Float64, high: Float64 }             // of log r over the data
+function correction(k: Int64, group: Int64, x: Vec, f: Vec, g: Range) -> Vec = {
+    let r1 = sqrt(prodsum(x, x))
+    let u = x / r1
+    let size = sqrt(prodsum(f, f))
+    let raw = 2.0 * (log(r1) - g.low) / (g.high - g.low) - 1.0
+    let s = if raw > 1.2 then 1.2 else if raw < -1.2 then -1.2 else raw
+    let way = if group == 3 then Int64(0) else if group == 1 then k / 12 else k / 18
+    let amount =
+        if group == 3 then (if k < 6 then cheb(k, s) else 0.0)
+        else if group == 1 then (if k < 36 then cheb(k % 12 / 3, s) * u(2) ^ (k % 3) else 0.0)
+        else harmonic(k % 9, u) * cheb(k / 9 % 2, s)
+    let e0 = if group == 0 then (if way == 0 then Float64(1.0) else 0.0) else if way == 0 then u(0) else if way == 1 then 0.0 else -u(1)
+    let e1 = if group == 0 then (if way == 1 then Float64(1.0) else 0.0) else if way == 0 then u(1) else if way == 1 then 0.0 else u(0)
+    let e2 = if group == 0 then (if way == 2 then Float64(1.0) else 0.0) else if way == 0 then u(2) else if way == 1 then Float64(1.0) else 0.0
+    [size * amount * e0, size * amount * e1, size * amount * e2]
+}
+// `leap` with correction k switched on by `nudge`; k < 0 is the law alone
+function push(z: State, w: Shared, s: Shape, k: Int64, group: Int64, g: Range) -> State = {
+    let f = pull(z(0), w, s)
+    let c = correction(if k < 0 then 0 else k, group, z(0), f, g)
+    let on = if k < 0 then 0.0 else nudge
+    stack(z(1), f + on * c)
+}
+function leap_with(z: State, w: Shared, s: Shape, k: Int64, group: Int64, g: Range, h: Float64) -> State = {
+    let k1 = push(z, w, s, k, group, g)
+    let k2 = push(z + h / 2.0 * k1, w, s, k, group, g)
+    let k3 = push(z + h / 2.0 * k2, w, s, k, group, g)
+    let k4 = push(z + h * k3, w, s, k, group, g)
+    z + h / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+}
+type Wide = Array<Float64 like Idx<61>, Idx<61>>
+type Fix = Array<Float64 like Idx<54>, Idx<54>>
+// The improvement as a chi-square, returned in standard errors above its mean
+// (Wilson and Hilferty). Then the relative error of the force, rms over the data,
+// if it may be any smooth force of this symmetry, and the radii this holds for.
+// Copies: the law, 6 starts, 6 constants, 54 corrections.
+function fault(u: Unknown, s: Shape, y: Track, group: Int64) -> Array<Float64 like Idx<4>> = {
+    let logs = sort(method_for(range<Idx<1000>>) <@> lambda(i) -> {
+        let o = 3 * (Int64(i) / 100)
+        let t = Int64(i) % 100
+        0.5 * log(y(o, t) * y(o, t) + y(o + 1, t) * y(o + 1, t) + y(o + 2, t) * y(o + 2, t))
+    } |> compute, lambda(v) -> v)
+    let g = Range { low = logs(10), high = logs(989) }
+    let w: Array<Float64 like Idx<67>, Idx<6>> = method_for(range<Idx<67>, Idx<6>>) <@> lambda(i, k) -> u(60 + Int64(k)) + (if Int64(i) == Int64(k) + 7 then nudge else 0.0) |> compute
+    let z0: Array<Float64 like Idx<670>, Idx<2>, Idx<3>> = method_for(range<Idx<670>, Idx<2>, Idx<3>>) <@> lambda(n, d, c) -> {
+        let k = 3 * Int64(d) + Int64(c)
+        u(6 * (Int64(n) % 10) + k) + (if Int64(n) / 10 == k + 1 then nudge else 0.0)
+    } |> compute
+    let rec path: Array<Float64 like Idx<199>, Idx<670>, Idx<2>, Idx<3>> =
+        match path with
+        | zero -> zero
+        | zero :: q -> zero :: z0
+        | prefix :: n -> prefix :: (method_for(range<Idx<670>>) <@> lambda(i) -> {
+            let c = Int64(i) / 10
+            leap_with(prefix(n - 1, i), w(c), s, if c < 13 then -1 else c - 13, group, g, step / 2.0)
+        } |> compute)
+    let turns: Array<Float64 like Idx<67>, Idx<3>, Idx<3>> = method_for(w) <@> lambda(v: Shared) -> turn(v(4), v(5)) |> compute
+    let p: Array<Float64 like Idx<67>, Idx<10>, Idx<300>> = method_for(range<Idx<67>, Idx<10>, Idx<300>>) <@> lambda(i, o, q) -> {
+        let c = Int64(q) / 100
+        let t = 2 * (Int64(q) % 100)
+        let n = 10 * Int64(i) + Int64(o)
+        path(t, n, 0, 0) * turns(i, 0, c) + path(t, n, 0, 1) * turns(i, 1, c) + path(t, n, 0, 2) * turns(i, 2, c)
+    } |> compute
+    // row 0 what is left over, then the response to each start, constant, correction
+    let slope: Array<Float64 like Idx<10>, Idx<67>, Idx<300>> = method_for(range<Idx<10>, Idx<67>, Idx<300>>) <@> lambda(o, i, q) ->
+        if Int64(i) == 0 then y(3 * Int64(o) + Int64(q) / 100, Int64(q) % 100) - p(0, o, q) else (p(i, o, q) - p(0, o, q)) / nudge |> compute
+    // each orbit without what its start explains; rows: left over, constants, corrections
+    let free: Array<Float64 like Idx<10>, Idx<61>, Idx<61>> = method_for(range<Idx<10>>) <@> lambda(o) -> {
+        let a: Array<Float64 like Idx<6>, Idx<6>> = method_for(range<Idx<6>, Idx<6>>) <@> lambda(i, k) -> prodsum(slope(o, 1 + Int64(i)), slope(o, 1 + Int64(k))) |> compute
+        let factor = m.lu(a)
+        let rows: Array<Float64 like Idx<61>, Idx<300>> = method_for(range<Idx<61>, Idx<300>>) <@> lambda(i, q) -> slope(o, if Int64(i) == 0 then 0 else 6 + Int64(i), q) |> compute
+        let c: Array<Float64 like Idx<61>, Idx<6>> = method_for(range<Idx<61>, Idx<6>>) <@> lambda(i, k) -> prodsum(rows(i), slope(o, 1 + Int64(k))) |> compute
+        let d: Array<Float64 like Idx<61>, Idx<6>> = method_for(c) <@> lambda(v: Array<Float64 like Idx<6>>) -> {
+            let x: Array<Float64 like Idx<6>> = m.lu_solve(factor, v)
+            x
+        } |> compute
+        method_for(range<Idx<61>, Idx<61>>) <@> lambda(i, k) -> prodsum(rows(i), rows(k)) - prodsum(c(i), d(k)) |> compute
+    } |> compute
+    let t: Wide = method_for(range<Idx<61>, Idx<61>>) <@> lambda(i, k) -> reduce(method_for(range<Idx<10>>) <@> lambda(o) -> free(o, i, k), (+)) |> compute
+    // the same for the law's constants
+    let a: Array<Float64 like Idx<6>, Idx<6>> = method_for(range<Idx<6>, Idx<6>>) <@> lambda(i, k) ->
+        if s.free(i) > 0.5 && s.free(k) > 0.5 then t(1 + Int64(i), 1 + Int64(k)) else if i == k then Float64(1.0) else 0.0 |> compute
+    let factor = m.lu(a)
+    let c: Array<Float64 like Idx<61>, Idx<6>> = method_for(range<Idx<61>, Idx<6>>) <@> lambda(i, k) -> if s.free(k) > 0.5 then t(i, 1 + Int64(k)) else 0.0 |> compute
+    let d: Array<Float64 like Idx<61>, Idx<6>> = method_for(c) <@> lambda(v: Array<Float64 like Idx<6>>) -> {
+        let x: Array<Float64 like Idx<6>> = m.lu_solve(factor, v)
+        x
+    } |> compute
+    let size: Array<Float64 like Idx<54>> = method_for(range<Idx<54>>) <@> lambda(k) -> if t(7 + Int64(k), 7 + Int64(k)) > 0.0 then 1.0 / sqrt(t(7 + Int64(k), 7 + Int64(k))) else 0.0 |> compute
+    let h: Fix = method_for(range<Idx<54>, Idx<54>>) <@> lambda(i, k) -> size(i) * size(k) * (t(7 + Int64(i), 7 + Int64(k)) - prodsum(c(7 + Int64(i)), d(7 + Int64(k)))) |> compute
+    let b: Array<Float64 like Idx<54>> = method_for(range<Idx<54>>) <@> lambda(i) -> size(i) * (t(7 + Int64(i), 0) - prodsum(c(7 + Int64(i)), d(0))) |> compute
+    let (v, l) = m.eigh(h)
+    let seen: Array<Bool like Idx<54>> = method_for(l) <@> lambda(e) -> e > 0.00000001 |> compute       // the rest the law already contains
+    let gain = reduce(method_for(range<Idx<54>>) <@> lambda(j) -> {
+        let e = reduce(method_for(range<Idx<54>>) <@> lambda(i) -> v(i, j) * b(i), (+))
+        if seen(j) then e * e / l(j) else 0.0
+    }, (+))
+    let k = Float64(reduce(Int64(seen), (+)))
+    let rest = t(0, 0) - prodsum(c(0), d(0)) - gain
+    let ratio = gain / k / (rest / (2940.0 - reduce(s.free, (+)) - k))
+    let spread = 2.0 / (9.0 * k)
+    let above = (exp(log(ratio) / 3.0) - 1.0 + spread) / sqrt(spread)
+    // the error of the force: the corrections alone, with the law's constants held
+    let law: Shared = method_for(range<Idx<6>>) <@> lambda(i) -> u(60 + Int64(i)) |> compute
+    let ways: Array<Float64 like Idx<54>, Idx<3000>> = method_for(range<Idx<54>, Idx<3000>>) <@> lambda(j, i) -> {
+        let n = Int64(i) / 300
+        let q = 2 * (Int64(i) / 3 % 100)
+        let x: Vec = [path(q, n, 0, 0), path(q, n, 0, 1), path(q, n, 0, 2)]
+        let f = pull(x, law, s)
+        size(j) * correction(Int64(j), group, x, f / sqrt(prodsum(f, f)), g)(Int64(i) % 3)
+    } |> compute
+    let h1: Fix = method_for(range<Idx<54>, Idx<54>>) <@> lambda(i, j) -> size(i) * size(j) * t(7 + Int64(i), 7 + Int64(j)) |> compute
+    let (v1, l1) = m.eigh(h1)
+    let gw = gram(ways, ways)
+    let mw: Fix = decompact(gw, 0)
+    let mv: Fix = m.matmul(mw, v1)
+    let sum = reduce(method_for(range<Idx<54>>) <@> lambda(j) -> {
+        let e = reduce(method_for(range<Idx<54>>) <@> lambda(i) -> v1(i, j) * mv(i, j), (+))
+        if l1(j) > 0.00000001 then e / l1(j) else 0.0
+    }, (+))
+    let noise = rest / (2940.0 - reduce(s.free, (+)) - k)
+    [above, sqrt(noise * sum / 1000.0), exp(g.low), exp(g.high)]
+}
+
+// ---- 7. symmetry as a hypothesis ----
 // Twelve hypotheses: {all rotations; rotation about a, kappa = 0; the same with
 // kappa free} x {soft = 0, free} x {one term, two}. The quick fit proposes the
 // terms of each, the full fit scores it, and the lowest cost wins.
 let kappas: Shared = [0.0, -0.5, -0.3, 0.4, 1.0, 2.0]
 let softs: Shared = [0.0, 0.1, 0.3, 0.6, 1.0, 1.8]
+// known: relative error of the force at the radii given, whatever its formula.
 // verdict: 1 a law, 0 cannot tell (a rival is as good), -1 no law of this form fits
-struct Finding { verdict: Int64, group: Int64, terms: Array<Int64 like Idx<2>>, shared: Shared, misfit: Float64, smoothness: Float64, rival: Float64, axis: Vec }
+struct Finding { verdict: Int64, group: Int64, terms: Array<Int64 like Idx<2>>, shared: Shared, misfit: Float64, smoothness: Float64, faults: Array<Float64 like Idx<2>>, known: Float64, radii: Array<Float64 like Idx<2>>, rival: Bool, axis: Vec }
+// hypothesis h: 0-3 all rotations, 4-7 one axis, 8-11 the same with kappa free;
+// odd h has two terms, and within each four the last two have soft free
+function shape_of(h: Int64, j: Int64, k: Int64) -> Shape = {
+    let bent = if h >= 8 then Float64(1.0) else 0.0
+    let soft = if h / 2 % 2 == 1 then Float64(1.0) else 0.0
+    let turned = if h >= 4 then Float64(1.0) else 0.0
+    Shape { j = j, k = k, free = [1.0, Float64(h % 2), bent, soft, turned, turned] }
+}
+function check(fits: Bool, u: Unknown, s: Shape, y: Track, group: Int64) -> Array<Float64 like Idx<4>> = {
+    if fits then { fault(u, s, y, group) } else { [1e30, 1e30, 0.0, 0.0] }
+}
 function discover(y0: Track) -> Finding = {
     let x0 = along(y0, smoother)
     let f = frame(find_axis(x0, y0))
@@ -412,8 +573,8 @@ function discover(y0: Track) -> Finding = {
         method_for(range<Idx<12>>) <@> lambda(h) -> choose(q, if Int64(h) < 4 then 7 else 28, Int64(h) % 2 == 1) |> compute
     } |> compute
     let sigma2 = noise2(y0)
-    // per hypothesis: cost, misfit in units of the noise, two terms, six shared constants
-    let table: Array<Float64 like Idx<12>, Idx<11>> = method_for(range<Idx<12>>) <@> lambda(h0) -> {
+    // per hypothesis: cost, misfit in units of the noise, smoothness, two terms, 66 unknowns
+    let table: Array<Float64 like Idx<12>, Idx<71>> = method_for(range<Idx<12>>) <@> lambda(h0) -> {
         let h = Int64(h0)
         let bent = h >= 8
         let soft = h / 2 % 2 == 1
@@ -423,37 +584,49 @@ function discover(y0: Track) -> Finding = {
         let at = reduce(method_for(range<Idx<36>>) <@> lambda(n) -> if gain(n) == top then Int64(n) else 0, (+))
         let j = Int64(floor(picks(at, h, 1)))
         let k = if h % 2 == 1 then Int64(floor(picks(at, h, 2))) else -1
-        let turned = if h >= 4 then Float64(1.0) else 0.0
-        let free: Shared = [1.0, Float64(h % 2), if bent then Float64(1.0) else 0.0, if soft then Float64(1.0) else 0.0, turned, turned]
-        let law = match_orbits(Shape { j = j, k = k, free = free }, [picks(at, h, 3), picks(at, h, 4), kappas(at / 6), softs(at % 6), 0.0, 0.0], x, y)
+        let law = match_orbits(shape_of(h, j, k), [picks(at, h, 3), picks(at, h, 4), kappas(at / 6), softs(at % 6), 0.0, 0.0], x, y)
         // Bayesian information criterion, plus the log of the number of term sets tried
         let pool = if h < 4 then Float64(7.0) else 28.0
         let sets = if k < 0 then pool else pool * (pool - 1.0) / 2.0
-        let cost = 1470.0 * log(law.misfit / 2940.0) + 0.5 * reduce(free, (+)) * log(2940.0) + log(sets)
-        [cost, law.misfit / (2940.0 * sigma2), Float64(j), Float64(k), law.shared(0), law.shared(1), law.shared(2), law.shared(3), law.shared(4), law.shared(5), law.smoothness]
+        let cost = 1470.0 * log(law.misfit / 2940.0) + 0.5 * reduce(shape_of(h, j, k).free, (+)) * log(2940.0) + log(sets)
+        method_for(range<Idx<71>>) <@> lambda(i0) -> {
+            let i = Int64(i0)
+            if i == 0 then cost else if i == 1 then law.misfit / (2940.0 * sigma2) else if i == 2 then law.smoothness
+            else if i == 3 then Float64(j) else if i == 4 then Float64(k) else law.found(i - 5)
+        } |> compute
     } |> compute
     let least = reduce(method_for(range<Idx<12>>) <@> lambda(h) -> if table(h, 0) == table(h, 0) then table(h, 0) else 1e30, lambda(p, q) -> if p < q then p else q, 1e30)
-    let w = reduce(method_for(range<Idx<12>>) <@> lambda(h) -> if table(h, 0) == least then Int64(h) else 0, (+))
-    let shared: Shared = method_for(range<Idx<6>>) <@> lambda(i) -> table(w, 4 + Int64(i)) |> compute
-    // the axis in the lab: frame transposed, times the fitted turn's image of z
-    let t = turn(shared(4), shared(5))
-    let axis: Vec = method_for(range<Idx<3>>) <@> lambda(c) -> t(2, 0) * f(0, c) + t(2, 1) * f(1, c) + t(2, 2) * f(2, c) |> compute
     // misfit: four standard errors, counting that of the noise estimate. Smoothness:
     // three, around the -0.1 that fitting each start leaves in pure noise.
     let spread: Float64 = 2.0 * 4.17 / 3000.0
     let echoes: Float64 = 5.0 / 3000.0
-    let fits: Array<Bool like Idx<12>> = method_for(range<Idx<12>>) <@> lambda(h) -> table(h, 1) < 1.0 + 4.0 * sqrt(spread) && table(h, 10) < 3.0 * sqrt(echoes) - 0.1 |> compute
-    // a rival is an accepted law that is not the best one with something added
-    let rival = reduce(method_for(range<Idx<12>>) <@> lambda(h) -> {
-        let has_j = table(h, 2) == table(w, 2) || table(h, 3) == table(w, 2)
-        let has_k = table(w, 3) < 0.0 || table(h, 3) == table(w, 3) || table(h, 2) == table(w, 3)
-        if fits(h) && !(has_j && has_k) then table(h, 0) - least else 1e30
-    }, lambda(p, q) -> if p < q then p else q, 1e30)
-    let verdict = if !fits(w) then Int64(-1) else if rival < 3.0 then Int64(0) else Int64(1)
-    Finding { verdict = verdict, group = if w < 4 then Int64(3) else Int64(1), terms = [Int64(floor(table(w, 2))), Int64(floor(table(w, 3)))], shared = shared, misfit = table(w, 1), smoothness = table(w, 10), rival = rival, axis = axis }
+    // for the laws within 3 nats of the best: corrections inside and outside the symmetry
+    let checks: Array<Float64 like Idx<12>, Idx<2>, Idx<4>> = method_for(range<Idx<12>, Idx<2>>) <@> lambda(h0, g) -> {
+        let h = Int64(h0)
+        let fits = table(h, 0) < least + 3.0 && table(h, 1) < 1.0 + 4.0 * sqrt(spread) && table(h, 2) < 3.0 * sqrt(echoes) - 0.1
+        let u: Unknown = method_for(range<Idx<66>>) <@> lambda(i) -> table(h, 5 + Int64(i)) |> compute
+        let s = shape_of(h, Int64(floor(table(h, 3))), Int64(floor(table(h, 4))))
+        check(fits, u, s, y, if Int64(g) == 1 then 0 else if h < 4 then 3 else 1)
+    } |> compute
+    let good: Array<Bool like Idx<12>> = method_for(range<Idx<12>>) <@> lambda(h) -> checks(h, 0, 0) < 3.0 && checks(h, 1, 0) < 3.0 |> compute
+    let any = reduce(Int64(good), (+)) > 0
+    let lowest = reduce(method_for(range<Idx<12>>) <@> lambda(h) -> if good(h) || !any && table(h, 0) == least then table(h, 0) else 1e30, lambda(p, q) -> if p < q then p else q, 1e30)
+    let w = reduce(method_for(range<Idx<12>>) <@> lambda(h) -> if table(h, 0) == lowest then Int64(h) else 0, (+))
+    let shared: Shared = method_for(range<Idx<6>>) <@> lambda(i) -> table(w, 65 + Int64(i)) |> compute
+    // the axis in the lab: the fitted turn's image of z, taken back through the frame
+    let t = turn(shared(4), shared(5))
+    let axis: Vec = method_for(range<Idx<3>>) <@> lambda(c) -> t(2, 0) * f(0, c) + t(2, 1) * f(1, c) + t(2, 2) * f(2, c) |> compute
+    // a rival is another accepted law that is not the best one with something added
+    let rivals = reduce(method_for(range<Idx<12>>) <@> lambda(h) -> {
+        let has_j = table(h, 3) == table(w, 3) || table(h, 4) == table(w, 3)
+        let has_k = table(w, 4) < 0.0 || table(h, 4) == table(w, 4) || table(h, 3) == table(w, 4)
+        if good(h) && !(has_j && has_k) then Int64(1) else Int64(0)
+    }, (+))
+    let verdict = if !any then Int64(-1) else if rivals > 0 then Int64(0) else Int64(1)
+    Finding { verdict = verdict, group = if w < 4 then Int64(3) else Int64(1), terms = [Int64(floor(table(w, 3))), Int64(floor(table(w, 4)))], shared = shared, misfit = table(w, 1), smoothness = table(w, 2), faults = [checks(w, 0, 0), checks(w, 1, 0)], known = checks(w, 0, 1), radii = [checks(w, 0, 2), checks(w, 0, 3)], rival = rivals > 0, axis = axis }
 }
 
-// ---- 7. the count against theory ----
+// ---- 8. the count against theory ----
 // How many linear maps vector -> vector commute with the group, and how many
 // constant vectors it leaves alone. For these a four-fold axis (C4) already
 // allows only what a full circle allows.
@@ -466,12 +639,13 @@ let static constant_axis = ml.pg_hom_dim("C4", [("A", 1)], on_axis)
 // EXPECT: linear_axis = 3
 // EXPECT: constant_axis = 1
 
-// ---- 8. verdicts ----
+// ---- 9. verdicts ----
 function round2(v: Float64) -> Float64 = floor(100.0 * v + 0.5) / 100.0
 let tilted: Vec = [0.48, 0.64, 0.6]
-let kepler = discover(observe(Force { axis = tilted, flat = 0.0, oblate = 0.0 }, 0.01, 0))
-let flattened = discover(observe(Force { axis = tilted, flat = 0.5, oblate = 0.0 }, 0.01, 10))
-let oblate = discover(observe(Force { axis = tilted, flat = 0.0, oblate = 0.15 }, 0.01, 20))
+let kepler = discover(observe(Force { axis = tilted, flat = 0.0, oblate = 0.0, fade = 0.0 }, 0.01, 0))
+let flattened = discover(observe(Force { axis = tilted, flat = 0.5, oblate = 0.0, fade = 0.0 }, 0.01, 10))
+let yukawa = discover(observe(Force { axis = tilted, flat = 0.0, oblate = 0.0, fade = 0.5 }, 0.01, 30))
+let oblate = discover(observe(Force { axis = tilted, flat = 0.0, oblate = 0.01, fade = 0.0 }, 0.01, 20))
 
 let kepler_verdict = kepler.verdict
 let kepler_group = kepler.group
@@ -495,3 +669,20 @@ let axis_within_a_degree = abs(prodsum(flattened.axis, tilted)) > 0.99985
 
 let oblate_verdict = oblate.verdict
 // EXPECT: oblate_verdict = -1
+
+// The Yukawa force is accepted here as a sum of two powers: these data cannot tell
+// them apart. The formula is wrong, the force is right to the precision claimed.
+let yukawa_verdict = yukawa.verdict
+let yukawa_terms = yukawa.terms                          // x / R^2 and x / R^3
+let off = method_for(range<Idx<50>>) <@> lambda(i) -> {
+    let d = yukawa.radii(0) + (yukawa.radii(1) - yukawa.radii(0)) * Float64(i) / 49.0
+    let x: Vec = [d, 0.0, 0.0]
+    let found = pull(x, yukawa.shared, Shape { j = yukawa.terms(0), k = yukawa.terms(1), free = yukawa.shared })(0)
+    let true_one = accel(x, Force { axis = tilted, flat = 0.0, oblate = 0.0, fade = 0.5 })(0)
+    (found / true_one - 1.0) ^ 2
+} |> compute
+let yukawa_off = sqrt(reduce(off, (+)) / 50.0)
+let yukawa_as_good_as_claimed = yukawa_off < 2.0 * yukawa.known && yukawa.known < 0.01
+// EXPECT: yukawa_verdict = 1
+// EXPECT: yukawa_terms = [2, 3]
+// EXPECT: yukawa_as_good_as_claimed = true

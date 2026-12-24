@@ -974,6 +974,10 @@ about 1. The seeds were not used to choose the method or its settings:
 | all | | 57/1/2 | 36/0/24 | 58/0/2 | 56/2/2 | 34/2/24 | 57/0/3 |
 | local fits, same data | | 1/1/58 | 0/0/60 | 2/9/49 | 37/5/18 | 0/0/60 | 3/5/52 |
 
+The table counts symmetries. They are also the right ones: at σ = 0.01 with 100 or
+200 orbits, in every run with the right count the space found is within 5.2 degrees
+of the true one. One development run had the right count and an axis 32 degrees off.
+
 The last row is the first version of this example: local quadratic fits to
 smoothed accelerations, and an eigenvalue threshold. The scaling exponent reads
 1.49 to 1.50 for Kepler (3/2 is exact) and 0.99 to 1.00 for the 1/r force (1 is
@@ -1005,37 +1009,57 @@ proposes the terms, then the law is integrated and matched to the raw positions.
 
 The symmetry is not taken from `48`. Each symmetry is a hypothesis, the axis is
 searched for, and the best information criterion wins. A law is refused if what
-it leaves over is larger than the noise or smooth in time. The answer is "cannot
-tell" if a different law is within 3 nats.
+it leaves over is larger than the noise or smooth in time. It is also refused if
+a small smooth correction would improve it by more than chance (3 standard
+errors), whether the correction keeps the law's symmetry or breaks it. The answer
+is "cannot tell" if a different law is accepted within 3 nats.
 
 `tools/orbit_law.py` repeats it in numpy; on the same data the accepted constants
 agree to 1e-7. Right / wrong / cannot tell / refused over 12 seeds not used
-before, each in a random orientation:
+before, each in a random orientation (the seeds, so the noise, are shared by the
+laws):
 
 | | σ 0.01, 5 orbits | σ 0.01, 10 | σ 0.01, 25 | σ 0.03, 10 | σ 0.03, 25 |
 |---|---|---|---|---|---|
-| Kepler | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 |
-| force 1/r | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 |
-| Plummer | 4/0/8/0 | 9/0/3/0 | 12/0/0/0 | 3/0/9/0 | 6/0/6/0 |
+| Kepler | 12/0/0/0 | 11/0/0/1 | 12/0/0/0 | 11/0/0/1 | 12/0/0/0 |
+| force 1/r | 12/0/0/0 | 11/0/0/1 | 12/0/0/0 | 11/0/0/1 | 12/0/0/0 |
+| Plummer | 4/1/7/0 | 6/0/5/1 | 12/0/0/0 | 2/1/8/1 | 7/0/5/0 |
 | flattened | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 |
-| Kepler in a uniform field | 11/0/0/1 | 12/0/0/0 | 11/0/0/1 | 11/0/0/1 | 12/0/0/0 |
-| *not in the list:* oblate planet | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 |
+| Kepler in a uniform field | 10/0/0/2 | 10/0/0/2 | 11/0/0/1 | 10/0/0/2 | 11/0/0/1 |
+| *not in the list:* quadrupole, 15% | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 |
 | *not in the list:* no symmetry | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 |
-| *not in the list:* Yukawa | 0/8/1/3 | 0/7/1/4 | 0/4/0/8 | 0/11/1/0 | 0/11/1/0 |
+| *not in the list:* quadrupole, 1% | 0/3/0/9 | 0/0/0/12 | 0/0/0/12 | 0/9/0/3 | 0/6/0/6 |
+| *not in the list:* fading swirl | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/2/0/10 | 0/0/0/12 |
+| *not in the list:* Yukawa | 0/8/0/4 | 0/3/0/9 | 0/0/0/12 | 0/11/0/1 | 0/6/1/5 |
+| *not in the list:* halo (NFW) | 0/8/4/0 | 0/9/2/1 | 0/10/2/0 | 0/9/2/1 | 0/9/3/0 |
+| *not in the list:* bulge (Hernquist) | 0/10/2/0 | 0/10/1/1 | 0/11/0/1 | 0/7/4/1 | 0/10/2/0 |
+
+The correction test halves the wrong verdicts where there is something to find:
+on the same seeds, Yukawa, swirl and the 1% quadrupole are wrongly accepted in 48
+of 180 runs with it and 94 without.
+
+**The halo and the bulge are not failures of the test.** At the radii covered (0.7
+to 2) two powers imitate them to about 0.1% of the force, which changes the fit by
+about one unit of chi-square. No test of these data can tell. So an accepted law
+comes with the precision of the force itself, computed for any smooth force of
+that symmetry, and the radii it holds for. Over 176
+accepted laws at (0.01, 10) and (0.03, 25), right and wrong together, the true
+force was within one such error in 157 and within two in all. The error is 0.3%
+to 2.4% on average, depending on the law and the noise.
 
 What it does not do:
 
-- **It cannot tell a law from a good imitation.** The Yukawa force is accepted as
-  a sum of two powers in 41 of 60 runs. The symmetry is right, the terms are not.
-  "Accepted" means that the law fits these data.
-- **It needs the law to be in the list.** `48` needs no list, and about ten times
-  the orbits. The two answer different questions.
+- **"Accepted" is a statement about the force, not the formula.** Use a law only
+  at the radii reported. Outside them, imitations go their own way.
+- **It needs the law to be in the list to name it.** `48` needs no list, and about
+  ten times the orbits. The two answer different questions.
+- **A true law is refused now and then**: 14 of 300 runs. Five of them are the
+  price of the correction test, eight are one noise draw that the laws share, and
+  one is a failed search for the axis.
 - **Symmetry is not what makes the fit possible when the axes are known.** In
   trials, a list of 84 terms with no symmetry imposed also found Kepler, Plummer
   and the flattened force from 10 orbits, in coordinates along their axes. In a
   rotated frame it failed on the flattened force: the law is not sparse there.
-- **The three refusals of a true law are failed searches.** The axis stopped 2 to
-  7 degrees away.
 
 ## Running
 
@@ -1049,4 +1073,4 @@ powershell examples/physics/tools/validate_examples.ps1   # all EXPECT pins
 
 Run on the Release build (`bin/Release`); the deep `dist_map` chains overflow
 the Debug stack. `tools/validate_examples.ps1` checks every example against
-its pins (714 EXPECTs across 49 files).
+its pins (717 EXPECTs across 49 files).
