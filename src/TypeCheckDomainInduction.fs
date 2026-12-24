@@ -880,7 +880,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
                     | None ->
                     let init =
                         TStmtLet { Name = buf; VarId = bufId; Type = annotTy; Identity = None
-                                   IsMutable = true; IsLetMut = true
+                                   IsMutable = true; IsLetMut = true; Ascribed = false
                                    Value = mkTypedSpan TExprZero annotTy span
                                    SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
                     Ok (RecFullTyped { tv with Kind = TExprBlock (init :: stmts, fin); Type = annotTy })

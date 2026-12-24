@@ -6604,6 +6604,36 @@ let private wjJudgedStorage (wj: WriteJudgment) (owner: IRCallable option) (node
                 |> Option.map (Set.add id)
             finally wj.Walk.CaptureMode.Value <- saved
         | _ -> normal ()
+// THE JUDGMENT of a store that may reach the binders `judged`: a protected
+// parameter or a captured plain `let` among them refuses it (BL4005).
+let private wjJudgeWrite (wj: WriteJudgment) (span: Blade.Ast.Span) (owner: IRCallable option) (judged: Set<IRId>) =
+    for id in judged do
+        if wj.JudgedWritten.Add id then wj.Changed.Value <- true
+    for id in judged do
+        (match wjProtectedParam wj id with
+         | Some (what, remedy) when wj.PendingParamRefusal.Value.IsNone ->
+             wj.PendingParamRefusal.Value <-
+                 Some (Blade.Diagnostics.mkError "BL4005" Blade.Diagnostics.PhConstraints span
+                         ($"a write through a view, an alias or a `mut` argument reaches {what}: it would change the array the caller passed (formalism 2.7). To write it, {remedy}."))
+         | _ -> ())
+        match wjCapturedPlainLet wj owner id with
+        | Some what ->
+            raise (Blade.Diagnostics.BladeDiagnosticException
+                    (Blade.Diagnostics.mkError "BL4005" Blade.Diagnostics.PhConstraints span
+                        ($"a write reaches {what} through a view, an alias or a `mut` argument, from a function, lambda or kernel that only captures it: a captured binding may be written only when it was declared `let mut` (formalism 2.7). Declare it `let mut`, or take a copy first (`let mut c = <it>`) and write the copy.")))
+        | None -> ()
+// The variable whose OWN value a field write changes: `w` of `w.x = v`,
+// `w.p.x = v`, `t[0].x = v`. A struct is a value, so `let mut w = z` copied it
+// and the write reaches no other name (gap G766). A subscript on the path
+// leaves the value for an array's cells: no such root.
+// WALKER: spine -- the fields and tuple members of a write target; default None = "through an array, or no variable", safe because the caller then judges every storage the target may reach
+let rec private wjValueRoot (target: IRExpr) : IRId option =
+    match target with
+    | IRFieldAccess (b, _) | IRTupleProj (b, _, _) ->
+        (match b with
+         | IRVar (id, _) -> Some id
+         | _ -> wjValueRoot b)
+    | _ -> None
 // `judgeCapture` is false for a whole `v = e` (any `v`: the callable's
 // own local or a captured `let mut`). That REBINDS the name (the old
 // array keeps its cells: measured in every lane), so it writes no storage
@@ -6624,22 +6654,7 @@ let private wjMarkWith (wj: WriteJudgment) (judgeCapture: bool) (span: Blade.Ast
     match swStorageOf wj.Walk 48 owner e with
     | Some ids ->
         if judgeCapture then
-            let judged = wjJudgedStorage wj owner node e |> Option.defaultValue ids
-            for id in judged do
-                if wj.JudgedWritten.Add id then wj.Changed.Value <- true
-            for id in judged do
-                (match wjProtectedParam wj id with
-                 | Some (what, remedy) when wj.PendingParamRefusal.Value.IsNone ->
-                     wj.PendingParamRefusal.Value <-
-                         Some (Blade.Diagnostics.mkError "BL4005" Blade.Diagnostics.PhConstraints span
-                                 ($"a write through a view, an alias or a `mut` argument reaches {what}: it would change the array the caller passed (formalism 2.7). To write it, {remedy}."))
-                 | _ -> ())
-                match wjCapturedPlainLet wj owner id with
-                | Some what ->
-                    raise (Blade.Diagnostics.BladeDiagnosticException
-                            (Blade.Diagnostics.mkError "BL4005" Blade.Diagnostics.PhConstraints span
-                                ($"a write reaches {what} through a view, an alias or a `mut` argument, from a function, lambda or kernel that only captures it: a captured binding may be written only when it was declared `let mut` (formalism 2.7). Declare it `let mut`, or take a copy first (`let mut c = <it>`) and write the copy.")))
-                | None -> ()
+            wjJudgeWrite wj span owner (wjJudgedStorage wj owner node e |> Option.defaultValue ids)
         let isRebind = match node with IRAssign (IRVar _, _) -> true | _ -> false
         for id in ids do
             if wj.Written.Add id then
@@ -6709,7 +6724,11 @@ let private wjRunFixpoint (wj: WriteJudgment) (sites: (Blade.Ast.Span * IRCallab
                 match n with
                 | IRAssign (target, _) ->
                     let wholeRebind = match target with IRVar _ -> true | _ -> false
-                    wjMarkWith wj (not wholeRebind) span owner n target
+                    match wjValueRoot target with
+                    | Some root ->
+                        wjJudgeWrite wj span owner (Set.singleton root)
+                        wjMarkWith wj false span owner n target
+                    | None -> wjMarkWith wj (not wholeRebind) span owner n target
 
                 | IRApp (f, args, _) ->
                     (match wj.Walk.Resolve f with
@@ -8893,6 +8912,8 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
              | None, _ -> false)
         | _ -> false
     let copies = System.Collections.Generic.HashSet<IRId>()
+    // minted names that are assigned (fillAskedArms), recorded as `let mut`s
+    let letMuts = System.Collections.Generic.HashSet<IRId>()
     // the names bound to a carrier a rebuilt copy reads (undoneArm)
     let carrierNames = System.Collections.Generic.HashSet<IRId>()
     // `let s = e; let c = s; finish c`
@@ -9148,7 +9169,8 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
     // (gap G758): its caller cannot tell which it got, so the copy is made here, ahead of the select and
     // after its condition, and the arm names it. Only an arm that is a computed name, or a view of one at
     // literal positions, with nothing between it and the select that calls, writes or binds: reading it
-    // early cannot fail and reads the same cells. (An arm of another form stays as it is: gap G795.)
+    // early cannot fail and reads the same cells. An arm of another form (`snap(x)`, `x(k) |> compute`, a
+    // block) runs where it stands and fills an array of the callable's own: `fillAskedArms`.
     let copyAskedArms (c: IRCallable) (body: IRExpr) : IRExpr =
         let (lets, tail) = IRLift.peelLetChain body
         let select = match tail with IRIf _ | IRMatch _ -> isArr tail | _ -> false
@@ -9163,6 +9185,74 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
         let ahead (id: IRId) =
             not (setup.Deferred.Contains id)
             && (c.Params |> List.exists (fun p -> p.VarId = id) || lets |> List.exists (fun (l, _, _) -> l = id))
+        // `if k > 0 then x else snap(x)` (gap G795), with every arm run once and where it stands:
+        //     let own = x      (a copy: storage for what the other arms make)
+        //     let arm = 0
+        //     if k > 0 then arm = 1 else own = <a copy of snap(x)>
+        //     if arm == 1 then x else own
+        // An arm that shares the lent array only notes its number, and its value stands after the select, with
+        // nothing in between. None: such a value names what its arm binds, or no array of the result's shape is
+        // in scope to start `own` from.
+        let fillAskedArms () : IRExpr option =
+            let shared = ResizeArray<IRExpr>()
+            let own, which = builder.FreshId(), builder.FreshId()
+            let int64Ty = IRTScalar ETInt64
+            let assignOwn (v: IRExpr) = IRAssign (IRVar (own, typeOf v), v)
+            let extents (t: IRType) = match stripUnits t with ArrayElem at -> Some (at.IndexTypes |> List.map (fun ix -> (ix.Rank, ix.Extent))) | _ -> None
+            let wholeParam (accept: IRId -> bool) (t: IRType) : IRExpr option =
+                c.Params |> List.tryFind (fun p -> accept p.VarId && extents p.Type = extents t) |> Option.map (fun p -> IRVar (p.VarId, p.Type))
+            let mutable placed = true
+            let share (value: IRExpr) =
+                let k =
+                    match shared |> Seq.tryFindIndex ((=) value) with
+                    | Some k -> k
+                    | None -> shared.Add value; shared.Count - 1
+                IRAssign (IRVar (which, int64Ty), IRLit (IRLitInt (int64 (k + 1))))
+            // `inArm`: the names the arm binds on the way to the value
+            // the values of nested selects and blocks, each replaced by a statement; any other form is one value, judged by how it hands its array back
+            let rec statement (inArm: Set<IRId>) (e: IRExpr) : IRExpr =
+                StackGuard.check "returned storage" Blade.Ast.noSpan
+                match e with
+                | IRIf (cond, a, b) -> let a' = statement inArm a in IRIf (cond, a', statement inArm b)
+                | IRMatch (scrut, cases) ->
+                    IRMatch (scrut, cases |> List.map (fun k -> { k with Body = statement (Set.union inArm (patternBoundIds k.Pattern)) k.Body }))
+                | IRLet (id, v, body) -> IRLet (id, v, statement (inArm.Add id) body)
+                | leaf ->
+                    let hands = handBack c leaf
+                    if hands.Plain then
+                        if Set.isEmpty (Set.intersect inArm (collectVarRefsIR leaf)) then share leaf
+                        else
+                            // a name the arm binds to one whole parameter
+                            let held = swStorageOf wj.Walk 48 (Some c) leaf |> Option.map (Set.filter wj.Walk.ParamOwners.ContainsKey)
+                            match leaf, held |> Option.filter (fun ids -> ids.Count = 1) |> Option.bind (fun ids -> wholeParam ids.Contains (typeOf leaf)) with
+                            | IRVar _, Some name when not hands.Asked -> share name
+                            | _ ->
+                                placed <- false
+                                leaf
+                    elif hands.Asked then copyOf leaf assignOwn
+                    else assignOwn leaf
+            let filled = statement Set.empty tail
+            // an array of the result's shape: a parameter, or the first row of one a sharing arm takes a row of
+            let start =
+                wholeParam (fun _ -> true) (typeOf tail)
+                |> Option.orElseWith (fun () ->
+                    shared |> Seq.tryPick (function
+                        | IRIndex (IRVar (id, _) as a, at, tag) when ahead id -> Some (IRIndex (a, at |> List.map (fun _ -> IRLit (IRLitInt 0L)), tag))
+                        | _ -> None))
+            if not placed || shared.Count = 0 || start.IsNone then None
+            else
+                copies.Add own |> ignore
+                letMuts.Add own |> ignore
+                letMuts.Add which |> ignore
+                let ty = typeOf tail
+                let source =
+                    match start.Value with
+                    | IRVar _ as name -> [ (own, ty, name) ]
+                    | view -> let v = builder.FreshId() in [ (v, ty, view); (own, ty, IRVar (v, ty)) ]
+                let isArm (k: int) = IRBinOp (IRElementwise, IREq, IRVar (which, int64Ty), IRLit (IRLitInt (int64 k)), SrcLoc.Nowhere)
+                let value =
+                    shared |> Seq.indexed |> Seq.fold (fun rest (k, leaf) -> IRIf (isArm (k + 1), leaf, rest)) (IRVar (own, ty))
+                Some (IRLift.wrapLets (lets @ source @ [ (which, int64Ty, IRLit (IRLitInt 0L)); (builder.FreshId(), IRTUnit, filled) ]) value)
         let copied (arm: IRExpr) =
             match arm, bare arm with
             | IRCompute _, (IRVar (id, _) as name) when isArr name && ahead id -> Some name
@@ -9192,6 +9282,20 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
                 | IRMatch (scrut, cases) when quiet scrut && cases |> List.forall (fun k -> k.Guard |> Option.forall quiet) ->
                     IRMatch (scrut, cases |> List.map (fun k -> { k with Body = arm k.Body }))
                 | _ -> e
+        // does the copy ahead of the select reach every arm that needs one?
+        // WALKER: spine -- `arm`'s own walk; default = an arm that hands back no value the caller owns, or is a call that settled it for itself (a select it does not enter: only the first)
+        let rec served (outer: bool) (e: IRExpr) : bool =
+            (copied e).IsSome
+            || (match e with
+                | IRIf (cond, a, b) when outer || quiet cond -> served false a && served false b
+                | IRMatch (scrut, cases) when (outer || quiet scrut) && cases |> List.forall (fun k -> k.Guard |> Option.forall quiet) ->
+                    cases |> List.forall (fun k -> served false k.Body)
+                | IRIf _ | IRMatch _ -> not (handBack c e).Asked
+                | _ -> let hands = handBack c e in hands.Plain || not hands.Asked)
+        let filled = if served true tail then None else fillAskedArms ()
+        match filled with
+        | Some body -> body
+        | None ->
         // the outer condition runs first, whatever it does
         let first (cond: IRExpr) =
             if quiet cond then [], cond
@@ -9218,6 +9322,7 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
             after)
     modules |> List.map (fun m ->
         copies.Clear()
+        letMuts.Clear()
         // (the emission order follows ids, through this table: a minted binding stands at its origin's place)
         let origins = System.Collections.Generic.Dictionary<IRId, IRId>()
         let bindings =
@@ -9246,7 +9351,8 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
         { m with
             Bindings = bindings; Functions = functions
             DerivedFuncOrigins = origins |> Seq.fold (fun acc kv -> Map.add kv.Key kv.Value acc) m.DerivedFuncOrigins
-            MutableArrayLets = Seq.fold (fun s id -> Set.add id s) m.MutableArrayLets copies })
+            MutableArrayLets = Seq.fold (fun s id -> Set.add id s) m.MutableArrayLets copies
+            LetMutBinders = Seq.fold (fun s id -> Set.add id s) m.LetMutBinders letMuts })
 
 /// A LOCAL ARRAY KEEPS STORAGE OF ITS OWN ACROSS A WHOLE ASSIGNMENT (gaps G78, G92). `let mut w = a` copies a; `w = a`
 /// with no write that could tell was left sharing a's pool, so w no longer owned what it held and neither the pool it

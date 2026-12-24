@@ -8107,6 +8107,12 @@ let renderOwnedMove (captured: bool) (tName: string) (rName: string) (staticShap
         match a with
         | PoolAlloc (_, "deallocate", args, ex, _) when args.EndsWith ", nullptr" -> Some (args, ex)
         | _ -> None
+    // R's pool is T's from this statement on, so R's own frame must not free it. computeScopeEscapes spares
+    // R by its id, and an allocation carries the id of the frame's OUTER let: a donor bound inside a block
+    // value (`p :: { keep = p(n - 1); .. }`) was freed at the end of the step (gap G757).
+    (match find rName with
+     | Some (Some frame, _) -> frame.SuppressNames <- Set.add rName frame.SuppressNames
+     | _ -> ())
     let plain () =
         (match find tName with
          | Some (Some frame, _) -> frame.SuppressNames <- Set.add tName frame.SuppressNames

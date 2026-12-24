@@ -1,0 +1,51 @@
+// TEST: a copied struct is a value: a field write changes one name only
+// Every way a struct gets a second name copies it: `let`, an array cell read or
+// written, a tuple or struct member, a parameter, a return, an `if`. The
+// interpreter wrote the field in place in the one struct all of them shared
+// (gap G766), so `b.k` below was 7 there and 1 in the compiled lanes.
+struct P { k: Int64, j: Int64 }
+struct Q { p: P, n: Int64 }
+let mut b = P { k = 1, j = 2 }
+let mut c = b
+c.k = 7
+let bk = b.k * 10 + c.k
+// an array cell read, then written
+let mut arr: Array<P like Idx<2>> = [P { k = 1, j = 1 }, P { k = 2, j = 2 }]
+let mut cell = arr(0)
+cell.k = 5
+let from_cell = arr(0).k * 10 + cell.k
+arr(1) = cell
+cell.k = 6
+let into_cell = arr(1).k * 10 + cell.k
+// a tuple member and a struct member
+let mut t = (b, 3)
+t[0].k = 8
+let in_tuple = b.k * 10 + t[0].k
+let mut q = Q { p = b, n = 1 }
+q.p.k = 9
+let in_struct = b.k * 10 + q.p.k
+let mut out_of_struct = q.p
+out_of_struct.k = 4
+let member = q.p.k * 10 + out_of_struct.k
+// a call and an `if`
+function same(p: P) -> P = p
+let mut r = same(b)
+r.k = 3
+let returned = b.k * 10 + r.k
+let mut s = if b.k > 0 then b else c
+s.k = 2
+let selected = b.k * 10 + s.k
+// a whole assignment
+let mut d = P { k = 0, j = 0 }
+d = b
+d.k = 6
+let assigned = b.k * 10 + d.k
+// EXPECT: bk = 17
+// EXPECT: from_cell = 15
+// EXPECT: into_cell = 56
+// EXPECT: in_tuple = 18
+// EXPECT: in_struct = 19
+// EXPECT: member = 94
+// EXPECT: returned = 13
+// EXPECT: selected = 12
+// EXPECT: assigned = 16

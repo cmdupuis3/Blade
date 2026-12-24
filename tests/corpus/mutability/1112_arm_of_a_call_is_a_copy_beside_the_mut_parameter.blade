@@ -1,0 +1,62 @@
+// TEST: One Arm Hands The `mut` Parameter Back, Another A Computed Copy
+// Gap G795: the copy is made in the arm that asks for it (a call, a row at a
+// run-time position, a block, a `match` arm behind a guard that calls), so a write
+// through it stays out of the caller's array. An arm that hands the parameter back
+// still shares it.
+type I = Idx<2>
+type A = Array<Int64 like I>
+type G = Array<Int64 like I, I>
+let mut calls = 0
+function snap(x: mut A) -> A = { x(0) = x(0) + 1; x |> compute }
+function odd(k: Int64) -> Bool = { calls = calls + 1; k % 2 == 1 }
+function by_call(k: Int64, x: mut A) -> A = if k > 0 then x else snap(x)
+function by_row(k: Int64, m: mut G, y: mut A) -> A = if k > 1 then y else (m((k : I)) |> compute)
+function by_block(k: Int64, x: mut A) -> A = if k > 0 then x else { let d = x(0) + 10
+    x(1) = d
+    x |> compute }
+function by_match(k: Int64, x: mut A, y: mut A) -> A = match k with
+    | n if odd(n) -> x
+    | 0 -> snap(x)
+    | 2 -> [7, 8]
+    | _ -> y
+let mut a: A = [1, 2]
+let mut b: A = [5, 6]
+let mut m: G = [[1, 2], [3, 4]]
+let mut r1 = by_call(0, a)
+r1(1) = 50
+let a1 = a |> compute
+let mut r2 = by_call(1, a)
+r2(1) = 60
+let a2 = a |> compute
+let mut r3 = by_row(1, m, b)
+r3(0) = 70
+let m1 = m |> compute
+let mut r4 = by_row(2, m, b)
+r4(0) = 80
+let b1 = b |> compute
+let mut r5 = by_block(0, a)
+r5(0) = 90
+let a3 = a |> compute
+let mut r6 = by_match(1, a, b)
+r6(0) = 91
+let mut r7 = by_match(0, a, b)
+r7(0) = 92
+let mut r8 = by_match(2, a, b)
+r8(0) = 93
+let mut r9 = by_match(4, a, b)
+r9(0) = 94
+// EXPECT: calls = 4
+// EXPECT: a1 = [2, 2]
+// EXPECT: r1 = [2, 50]
+// EXPECT: a2 = [2, 60]
+// EXPECT: r3 = [70, 4]
+// EXPECT: m1 = [[1, 2], [3, 4]]
+// EXPECT: b1 = [80, 6]
+// EXPECT: a3 = [2, 12]
+// EXPECT: r5 = [90, 12]
+// EXPECT: r6 = [92, 12]
+// EXPECT: r7 = [92, 12]
+// EXPECT: a = [92, 12]
+// EXPECT: r8 = [93, 8]
+// EXPECT: r9 = [94, 6]
+// EXPECT: b = [94, 6]

@@ -237,6 +237,9 @@ type SubscriptGuardCtx = {
     /// The keys of an INTEGER-valued EnumIdx, in declaration (= ordinal)
     /// order; None for any other type name.
     EnumKeys: string -> int64 list option
+    /// The integer EnumIdx each coordinate of a compound or sparse record is
+    /// over (TypeLower.keyedEnumAxes); None for a coordinate over anything else.
+    KeyedAxes: IRIndexType -> string option list
     /// Lambda parameters a RANGE operand feeds (`method_for(range<I>) <@>
     /// lambda(i) -> ..`), collected over the whole module before zonk
     /// (TypeCheck.rangeFedLambdaParams). Every OTHER user lambda parameter of
@@ -400,7 +403,13 @@ let private rangeComponentTags (ixs: IRIndexType list) : string option list =
     ixs |> List.collect (fun ix ->
         match ix.Extent with
         | IRSparseKeys (SkDomain p) -> p.Levels |> List.map (_.Axis)
-        | _ -> List.replicate ix.Rank ix.Tag)
+        | _ ->
+            let axes =
+                match ix.IxKind, subscriptGuardCtx.Value with
+                | (IxKCompound | IxKSparse), Some ctx -> ctx.KeyedAxes ix
+                | _ -> []
+            if axes.Length = ix.Rank && axes |> List.exists Option.isSome then axes
+            else List.replicate ix.Rank ix.Tag)
 
 /// The lambda an apply's operands feed: its kernel, or a composition's first stage.
 let fedLambda (info: TypedApplyInfo) : TypedLambdaInfo option =
@@ -738,7 +747,7 @@ let private guardIndex (a: TypedExpr) (ext: TypedExpr) (what: string) : TypedExp
             let v = mk (TExprVar (name, vid, None)) a.Type
             let tb : TypedBinding = {
                 Name = name; VarId = vid; Type = a.Type
-                Identity = None; IsMutable = false; IsLetMut = false; Value = a
+                Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = a
                 SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
             mk (TExprBlock ([ TStmtLet tb; guardOn v ], Some v)) a.Type
         | None ->
@@ -844,7 +853,7 @@ let private enumKeyOrdinal (ix: IRIndexType) (a: TypedExpr) : TypedExpr option =
                 |> Option.get
             let tb : TypedBinding = {
                 Name = name; VarId = vid; Type = a.Type
-                Identity = None; IsMutable = false; IsLetMut = false; Value = a
+                Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = a
                 SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
             Some (mk (TExprBlock ([ TStmtLet tb; check ], Some ordinal)) intTy)
         | _ -> None
@@ -1602,6 +1611,60 @@ let private labelCoordinate (ix: IRIndexType) (a: TypedExpr) : Choice<TypedExpr,
         | Some ordinal -> Choice1Of2 ordinal
         | None -> Choice2Of2 a
 
+/// The coordinates of a COMPOUND or SPARSE access (gaps G753, G754). Its storage
+/// is keyed by position: a written value over an integer EnumIdx axis is looked up
+/// as a subscript of the plain axis is (`B(2)`, `S((0, k))`, a key held as one
+/// value), and a value of an EnumIdx on any other axis gives its written value.
+/// What is left is a position, handed on as a plain integer.
+let private keyedCoordinates (arr: TypedExpr) (idxs: TypedExpr list) : TypedExpr list =
+    let int64Ty = IRTScalar ETInt64
+    let axisOf (h: IRIndexType) (tag: string option) = { h with Rank = 1; IxKind = IxKPlain; Symmetry = SymNone; Tag = tag }
+    let isKeyed (t: IRType) = (keyedType t).IsSome
+    // a coordinate of type `t` is no position of the axis as it stands
+    let translated (axis: string option) (t: IRType) =
+        match axis with
+        | Some _ -> (untaggedInt t).IsSome || (isKeyed t && keyedType t <> axis)
+        | None -> isKeyed t
+    let position (h: IRIndexType) (axis: string option) (a: TypedExpr) =
+        match labelCoordinate (axisOf h axis) a with
+        | Choice1Of2 ordinal -> ordinal
+        | Choice2Of2 a when isKeyed a.Type && not a.Kind.IsTExprWildcard -> { a with Type = int64Ty }
+        | Choice2Of2 a -> a
+    match arr.Type, idxs, subscriptGuardCtx.Value with
+    | ArrayElem { IndexTypes = h :: _ }, first :: rest, Some ctx
+            when (h.IxKind = IxKCompound || h.IxKind = IxKSparse)
+                 && (match h.Extent with IRSparseKeys (SkDomain _) -> false | _ -> true) ->
+        let axes = ctx.KeyedAxes h
+        let axisAt k = if axes.Length = h.Rank then List.tryItem k axes |> Option.flatten else None
+        let tupled (es: TypedExpr list) =
+            let es = es |> List.mapi (fun k e -> position h (axisAt k) e)
+            { first with Kind = TExprTuple es; Type = IRTTuple (es |> List.map _.Type) }
+        match first.Kind, IR.stripUnits first.Type with
+        | TExprTuple es, _ -> tupled es :: rest
+        // A key held as one value: its components are read off it. A cell of the
+        // key list itself is all positions.
+        | _, IRTTuple ts when ts |> List.indexed |> List.exists (fun (k, t) -> translated (axisAt k) t) ->
+            let span = first.Span
+            let parts (key: TypedExpr) =
+                ts |> List.mapi (fun k t ->
+                    mkTypedSpan (TExprTupleIndex (key, mkTypedSpan (TExprLit (Blade.Ast.LitInt (int64 k))) int64Ty span)) t span)
+            if first.Kind.IsTExprVar then tupled (parts first) :: rest
+            else
+                let vid = ctx.FreshId ()
+                let name = $"__key{vid}"
+                let tb : TypedBinding = {
+                    Name = name; VarId = vid; Type = first.Type
+                    Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = first
+                    SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
+                let key = tupled (parts (mkTypedSpan (TExprVar (name, vid, None)) first.Type span))
+                mkTypedSpan (TExprBlock ([ TStmtLet tb ], Some key)) key.Type span :: rest
+        | _, IRTTuple _ -> idxs
+        | _ when h.IxKind = IxKCompound && h.Rank > 1 ->
+            // (the flat spelling, where the reader has not packed it yet)
+            idxs |> List.mapi (fun k a -> if k < h.Rank then position h (axisAt k) a else a)
+        | _ -> position h (axisAt 0) first :: rest
+    | _ -> idxs
+
 /// Is coordinate `a` of a compact group PROVEN: a literal inside the group's
 /// static extent, a value of the group's own index type, or a position whose
 /// static bounds fit?
@@ -1681,7 +1744,7 @@ and private guardSubscriptsPlainAtWith (extentOf: Blade.Ast.Span -> int -> Typed
                 let v = mkAt a (TExprVar (name, vid, None)) a.Type
                 let tb : TypedBinding = {
                     Name = name; VarId = vid; Type = a.Type
-                    Identity = None; IsMutable = false; IsLetMut = false; Value = a
+                    Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = a
                     SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
                 match (checkedBlock v (condsOf v)).Kind with
                 | TExprBlock (check, final) -> mkAt a (TExprBlock (TStmtLet tb :: check, final)) a.Type
@@ -2052,7 +2115,7 @@ let private groupStorageRead (arr: TypedExpr) (idxs: TypedExpr list) (nodeTy: IR
             else
                 let letOf (name: string) (vid: IRId) (ty: IRType) (value: TypedExpr) =
                     TStmtLet { Name = name; VarId = vid; Type = ty
-                               Identity = None; IsMutable = false; IsLetMut = false; Value = value
+                               Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = value
                                SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
                 let gvid = ctx.FreshId ()
                 let gv = mkAt i (TExprVar ($"__gi{gvid}", gvid, None)) i1.Type
@@ -2196,7 +2259,7 @@ let private boundArrayRead (arr: TypedExpr) (idxs: TypedExpr list) (nodeTy: IRTy
         let v = mkTypedSpan (TExprVar (name, vid, None)) arr.Type arr.Span
         let tb : TypedBinding = {
             Name = name; VarId = vid; Type = arr.Type
-            Identity = None; IsMutable = false; IsLetMut = false; Value = arr
+            Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = arr
             SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
         let read = mkTypedSpan (mkRead v (guardSubscriptsPlainAt true v idxs)) nodeTy arr.Span
         mkTypedSpan (TExprBlock ([ TStmtLet tb ], Some read)) nodeTy arr.Span
@@ -2272,7 +2335,7 @@ let rec private boundRaggedRead (arr: TypedExpr) (idxs: TypedExpr list) (nodeTy:
             let name = $"{prefix}{vid}"
             stmts.Add(TStmtLet {
                 Name = name; VarId = vid; Type = e.Type
-                Identity = None; IsMutable = false; IsLetMut = false; Value = e
+                Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = e
                 SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None })
             mkTypedSpan (TExprVar (name, vid, None)) e.Type e.Span
         // with one coordinate that must be evaluated once, every other keeps its
@@ -2842,7 +2905,7 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
             // Lowering treats it as indexing, so install the same guards here.
             match f'.Type with
             | ArrayElem _ ->
-                let args'' = raggedRowOrdinals f' (foldProductSubscripts f' (labelSubscripts f' args'))
+                let args'' = raggedRowOrdinals f' (foldProductSubscripts f' (keyedCoordinates f' (labelSubscripts f' args')))
                 if not isTarget && not (isRaggedCell f' args'') && needsBoundArray f' args'' then
                     (boundArrayRead f' args'' (zt expr.Type) (fun a xs -> TExprApp (a, xs))).Kind
                 elif isTarget && needsBoundArray f' args'' then
@@ -2907,7 +2970,7 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
             // Per-dimension coordinates of a product-framed compact group
             // fold to compound positions here, after the judgment has seen
             // every coordinate against its factor; then the ordinary guards.
-            let idxs' = raggedRowOrdinals arr' (foldProductSubscripts arr' (labelSubscripts arr' (zs idxs)))
+            let idxs' = raggedRowOrdinals arr' (foldProductSubscripts arr' (keyedCoordinates arr' (labelSubscripts arr' (zs idxs))))
             if not isTarget && not (isRaggedCell arr' idxs') && needsBoundArray arr' idxs' then
                 (boundArrayRead arr' idxs' (zt expr.Type) (fun a xs -> TExprIndex (a, xs, id))).Kind
             elif isTarget && needsBoundArray arr' idxs' then

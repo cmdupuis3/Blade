@@ -1831,20 +1831,6 @@ let internal slotIsEnumIdx (env: TypeEnv) (ix: IRIndexType) : bool =
     | Some t -> (match Map.tryFind t env.TypeDefs with Some (TDIEnumIdx _) -> true | _ -> false)
     | None -> false
 
-/// The keys of the INTEGER-valued EnumIdx a tag names (through `type A = R`
-/// aliases), in declaration (= position) order. A value of such a type is a
-/// KEY represented as its POSITION (the D2 ruling).
-let internal intEnumKeysOfTag (env: TypeEnv) (tag: string) : int64 list option =
-    let rec go (fuel: int) (t: string) =
-        if fuel <= 0 then None else
-        match Map.tryFind t env.TypeDefs with
-        | Some (TDIEnumIdx (_, _, values, _))
-            when not values.IsEmpty && values |> List.forall (function EVInt _ -> true | _ -> false) ->
-            Some (values |> List.choose (function EVInt k -> Some k | _ -> None))
-        | Some (TDIAlias (IRTIdxTagged (_, IRefNamed t2))) when t2 <> t -> go (fuel - 1) t2
-        | _ -> None
-    go 16 tag
-
 /// An INTEGER-valued EnumIdx slot: its integer subscripts are KEYS (the D2
 /// ruling), looked up among the type's keys (Zonk.enumKeyOrdinal).
 let internal slotIsIntEnumIdx (env: TypeEnv) (ix: IRIndexType) : bool =
@@ -1974,7 +1960,7 @@ let internal checkedIndexConversion (env: TypeEnv) (tE: TypedExpr) (annoTy: IRTy
     let msg = $"index cast out of range: the value is outside {tag} (0 .. {n - 1L})"
     let tb : TypedBinding = {
         Name = ckName; VarId = ckId; Type = tE.Type
-        Identity = None; IsMutable = false; IsLetMut = false; Value = tE
+        Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = tE
         SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
     mk (TExprBlock ([ TStmtLet tb; TStmtExpr (mk (TExprConstraintCheck (cond, "BL8006", msg)) IRTUnit) ],
                     Some (mk (TExprVar (ckName, ckId, None)) annoTy)))
@@ -2032,7 +2018,7 @@ let internal enumKeyToPosition (env: TypeEnv) (tag: string) (keys: int64 list) (
         |> Option.get
     let tb : TypedBinding = {
         Name = name; VarId = vid; Type = intTy
-        Identity = None; IsMutable = false; IsLetMut = false; Value = a
+        Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = a
         SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
     mk (TExprBlock ([ TStmtLet tb; check ], Some ordinal)) (IRTIdxTagged (intTy, IRefNamed tag))
 
@@ -2246,9 +2232,11 @@ let internal checkArrayIndexTags (env: TypeEnv) (tArr: TypedExpr) (arrTy: IRArra
 /// (non-literal) label subscripts stay unsupported. Each argument meets the slot
 /// it addresses (Zonk.subscriptSlots): a compact group takes k of them, so every
 /// coordinate of `S(2, 2)` is a label and a later slot meets its own (gap G752).
+/// The coordinates of a compound or sparse head are over the axes of its mask or
+/// the components of its key type (keyedEnumAxes): those over an integer EnumIdx
+/// take labels too, inside a sparse key's tuple as well (gaps G753, G754).
 let internal foldEnumIdxLabels (env: TypeEnv) (arrTy: IRArrayType) (tArgs: TypedExpr list) : TypeResult<TypedExpr list> =
-    List.zip tArgs (Blade.Zonk.subscriptSlots arrTy tArgs)
-    |> List.map (fun (a, slot) ->
+    let foldOne (a: TypedExpr, slot: IRIndexType option) =
         match slot with
         | None -> Ok a
         | Some ix ->
@@ -2285,8 +2273,32 @@ let internal foldEnumIdxLabels (env: TypeEnv) (arrTy: IRArrayType) (tArgs: Typed
                      else
                          Error (EnumIdxUnknownKey (tagName, k, keys |> List.map string))
                  | _ -> Ok a)
-            | _ -> Ok a)
-    |> sequenceResults
+            | _ -> Ok a
+    let keyed =
+        match arrTy.IndexTypes with
+        | h :: _ when h.IxKind = IxKCompound || h.IxKind = IxKSparse ->
+            let axes = keyedEnumAxes env h
+            if axes.Length = h.Rank && axes |> List.exists Option.isSome then Some (h, axes) else None
+        | _ -> None
+    let slots = Blade.Zonk.subscriptSlots arrTy tArgs
+    match keyed with
+    | None -> List.zip tArgs slots |> List.map foldOne |> sequenceResults
+    | Some (h, axes) ->
+        let onAxis k (a: TypedExpr) =
+            match List.tryItem k axes |> Option.flatten with
+            | Some tag -> foldOne (a, Some { h with Rank = 1; IxKind = IxKPlain; Tag = Some tag })
+            | None -> Ok a
+        match tArgs with
+        | ({ Kind = TExprTuple es } as key) :: rest ->
+            es |> List.mapi onAxis |> sequenceResults
+            |> Result.bind (fun es ->
+                List.zip rest (List.tail slots) |> List.map foldOne |> sequenceResults
+                |> Result.map (fun rest -> { key with Kind = TExprTuple es; Type = IRTTuple (es |> List.map _.Type) } :: rest))
+        | _ ->
+            let taken = if h.IxKind = IxKCompound then h.Rank else 1
+            List.zip tArgs slots
+            |> List.mapi (fun k (a, slot) -> if k < taken then onAxis k a else foldOne (a, slot))
+            |> sequenceResults
 
 /// Index-arity validation for a CompoundIdx slot (formalism 4.5): when the
 /// NEXT slot is a compound of Rank k, the coordinate filling it must be a
@@ -5334,6 +5346,18 @@ let internal callableRefParamMeetsCells (env: TypeEnv) (k: TypedExpr) (cell: IRT
          | _ -> Ok ())
     | _ -> Ok ()
 
+/// An unannotated kernel parameter the body pinned to a bare number (`lambda(x) ->
+/// 0.0 - x`) keeps the unit of the cells it receives, for the unit walks
+/// (SharedTables.PinnedParamUnits; G769). `kernel` has met its cells already.
+let internal notePinnedParamUnits (env: TypeEnv) (kernel: TypedExpr) (cells: IRType list) : unit =
+    match kernel.Kind with
+    | TExprLambda info when info.Params.Length = cells.Length ->
+        List.iter2 (fun (p: TypedParam) cell ->
+            match p.Type, env.Shared.Subst.Resolve p.Type, IR.getUnits (env.Shared.Subst.Resolve cell) with
+            | IRTInfer _, IRTScalar _, Some u -> env.Shared.PinnedParamUnits[p.VarId] <- u
+            | _ -> ()) info.Params cells
+    | _ -> ()
+
 /// The one parameter of a `mask` predicate or a `sort` key meets the cells it is
 /// handed. A lambda's takes the cell type (an unannotated one learns it) -- but
 /// one declared `Int64` takes an index value as a map kernel's does: the index
@@ -5345,7 +5369,7 @@ let internal cellParamMeets (env: TypeEnv) (k: TypedExpr) (cell: IRType) : Resul
         (match IR.stripUnits (env.Shared.Subst.Resolve p), IR.stripUnits (env.Shared.Subst.Resolve cell) with
          | IRTScalar ETInt64, IRTIdxTagged (inner, _) when IR.stripUnits (env.Shared.Subst.Resolve inner) = IRTScalar ETInt64
                                                           && IR.getUnits (env.Shared.Subst.Resolve p) = IR.getUnits (env.Shared.Subst.Resolve cell) -> Ok ()
-         | _ -> unify env.Shared.Subst p cell)
+         | _ -> unify env.Shared.Subst p cell |> Result.map (fun () -> notePinnedParamUnits env k [ cell ]))
     | _ -> callableRefParamMeetsCells env k cell
 
 /// SHARED STATIC-EXTENT REFINEMENT. Extents are deliberately NOT part of type
@@ -5859,6 +5883,117 @@ let typedExprChildren (expr: TypedExpr) : TypedExpr list =
         | TExprReplicate (c, b) -> [c; b]
         | TExprAlign (es, _) -> es
         | TExprPartialApp (_, a, _) -> [a]
+
+/// The rebuilding twin of `typedExprChildren`: the node with `f` applied to each
+/// immediate sub-expression, in evaluation order. Total over TExpr kinds; types
+/// and patterns are left as they are.
+let typedExprMapChildren (f: TypedExpr -> TypedExpr) (expr: TypedExpr) : TypedExpr =
+    let fs = List.map f
+    let kind =
+        match expr.Kind with
+        | TExprLit _ | TExprVar _ | TExprQualified _ | TExprSection _
+        | TExprWildcard
+        | TExprZero | TExprRange _ | TExprReverse _ | TExprArity _
+        | TExprSegments _ | TExprSegmentsGrid _ -> expr.Kind
+        | TExprUnaryOp (op, e) -> TExprUnaryOp (op, f e)
+        | TExprBinOp (m, op, l, r) -> let l = f l in TExprBinOp (m, op, l, f r)
+        | TExprApp (g, args) -> let g = f g in TExprApp (g, fs args)
+        | TExprTupleIndex (t, i) -> let t = f t in TExprTupleIndex (t, f i)
+        | TExprPolyTail (p, drop) -> TExprPolyTail (f p, drop)
+        | TExprField (e, name, i) -> TExprField (f e, name, i)
+        | TExprLambda info -> TExprLambda { info with Body = f info.Body }
+        | TExprLet (n, id, v, b) -> let v = f v in TExprLet (n, id, v, f b)
+        | TExprMatch (s, cases) ->
+            let s = f s
+            TExprMatch (s, cases |> List.map (fun c -> { c with Guard = Option.map f c.Guard; Body = f c.Body }))
+        | TExprIf (c, t, e) -> let c = f c in let t = f t in TExprIf (c, t, f e)
+        | TExprTuple es -> TExprTuple (fs es)
+        | TExprArrayLit (es, at) -> TExprArrayLit (fs es, at)
+        | TExprZip es -> TExprZip (fs es)
+        | TExprStack es -> TExprStack (fs es)
+        | TExprSequence es -> TExprSequence (fs es)
+        | TExprJoin (es, d) -> TExprJoin (fs es, d)
+        | TExprComplexLit (re, im) -> let re = f re in TExprComplexLit (re, f im)
+        | TExprFma (a, b, c) -> let a = f a in let b = f b in TExprFma (a, b, f c)
+        | TExprMethodFor info -> TExprMethodFor { info with Arrays = fs info.Arrays }
+        | TExprObjectFor info -> TExprObjectFor { info with Kernel = f info.Kernel }
+        | TExprApply info ->
+            let loop = f info.Loop
+            let kernel = f info.Kernel
+            TExprApply { info with Loop = loop; Kernel = kernel; Arrays = fs info.Arrays }
+        | TExprBind (a, b) -> let a = f a in TExprBind (a, f b)
+        | TExprParallel (a, b) -> let a = f a in TExprParallel (a, f b)
+        | TExprFusion (a, b) -> let a = f a in TExprFusion (a, f b)
+        | TExprChoice (a, b) -> let a = f a in TExprChoice (a, f b)
+        | TExprFallback (a, b) -> let a = f a in TExprFallback (a, f b)
+        | TExprFunctorMap (g, c) -> let g = f g in TExprFunctorMap (g, f c)
+        | TExprCompose (op, l, r) -> let l = f l in TExprCompose (op, l, f r)
+        | TExprDotDot (lo, hi) -> let lo = f lo in TExprDotDot (lo, f hi)
+        | TExprPure e -> TExprPure (f e)
+        | TExprCompute e -> TExprCompute (f e)
+        | TExprRead e -> TExprRead (f e)
+        | TExprFillRandom e -> TExprFillRandom (f e)
+        | TExprRank e -> TExprRank (f e)
+        | TExprExtents e -> TExprExtents (f e)
+        | TExprReynolds (e, a) -> TExprReynolds (f e, a)
+        | TExprRandGen (k, key, pars, weights, address, dims, inl) ->
+            let key = f key
+            let pars = fs pars
+            let address = address |> Option.map (fun (s, o) -> let s = f s in (s, f o))
+            TExprRandGen (k, key, pars, weights |> Option.map (fun (w, n) -> (f w, n)), address, dims, Option.map f inl)
+        | TExprGuard (c, b) -> let c = f c in TExprGuard (c, f b)
+        | TExprMask (a, p) -> let a = f a in TExprMask (a, f p)
+        | TExprIntersect (a, b) -> let a = f a in TExprIntersect (a, f b)
+        | TExprUnion (a, b) -> let a = f a in TExprUnion (a, f b)
+        | TExprGroupBy (a, k) -> let a = f a in TExprGroupBy (a, f k)
+        | TExprSort (a, k) -> let a = f a in TExprSort (a, f k)
+        | TExprCompound (a, m) -> let a = f a in TExprCompound (a, f m)
+        | TExprSparse (v, k) -> let v = f v in TExprSparse (v, f k)
+        | TExprReduce (a, k, i) -> let a = f a in let k = f k in TExprReduce (a, k, Option.map f i)
+        | TExprProdSum args -> TExprProdSum (fs args)
+        | TExprUnique a -> TExprUnique (f a)
+        | TExprTranspose (a, d1, d2) -> TExprTranspose (f a, d1, d2)
+        | TExprDecompact (a, d) -> TExprDecompact (f a, d)
+        | TExprGram (l, r, s) -> let l = f l in TExprGram (l, f r, s)
+        | TExprGramApply (l, r, x) -> let l = f l in let r = f r in TExprGramApply (l, r, f x)
+        | TExprMatmul (l, r) -> let l = f l in TExprMatmul (l, f r)
+        | TExprEigh a -> TExprEigh (f a)
+        | TExprLu a -> TExprLu (f a)
+        | TExprLuSolve (l, p, b, t) -> let l = f l in let p = f p in TExprLuSolve (l, p, f b, t)
+        | TExprSolve (a, b) -> let a = f a in TExprSolve (a, f b)
+        | TExprArrayNegate a -> TExprArrayNegate (f a)
+        | TExprArrayConjugate a -> TExprArrayConjugate (f a)
+        | TExprContains (a, v) -> let a = f a in TExprContains (a, f v)
+        | TExprDisplayEmit (h, q, d, m, idOpt) -> let d = f d in TExprDisplayEmit (h, q, d, m, Option.map f idOpt)
+        | TExprDisplayJson (r, d) -> TExprDisplayJson (r, f d)
+        | TExprDisplayNum d -> TExprDisplayNum (f d)
+        | TExprDisplayStr d -> TExprDisplayStr (f d)
+        | TExprGroupKeys keys -> TExprGroupKeys (fs keys)
+        | TExprGroupBucket gk -> TExprGroupBucket (f gk)
+        | TExprUngroup (g, src) -> TExprUngroup (f g, src)
+        | TExprUngroupRows (rows, offs, src) -> TExprUngroupRows (fs rows, offs, src)
+        | TExprUngroupGrid (g, srcs, b) -> TExprUngroupGrid (f g, srcs, b)
+        | TExprStruct (n, fields) -> TExprStruct (n, fields |> List.map (fun (fieldName, e) -> (fieldName, f e)))
+        | TExprIndex (arr, idxs, id) -> let arr = f arr in TExprIndex (arr, fs idxs, id)
+        | TExprBlock (stmts, final) ->
+            let rec stmt (s: TypedStmt) : TypedStmt =
+                match s with
+                | TStmtLet b -> TStmtLet { b with Value = f b.Value }
+                | TStmtAssign (l, r) -> let l = f l in TStmtAssign (l, f r)
+                | TStmtExpr e -> TStmtExpr (f e)
+                | TStmtForIn (n, id, lo, hi, body) ->
+                    let lo = f lo
+                    let hi = f hi
+                    TStmtForIn (n, id, lo, hi, List.map stmt body)
+            let stmts = List.map stmt stmts
+            TExprBlock (stmts, Option.map f final)
+        | TExprAssign (l, r) -> let l = f l in TExprAssign (l, f r)
+        | TExprConstraintCheck (c, code, msg) -> TExprConstraintCheck (f c, code, msg)
+        | TExprBreakIf c -> TExprBreakIf (f c)
+        | TExprReplicate (c, b) -> let c = f c in TExprReplicate (c, f b)
+        | TExprAlign (es, sp) -> TExprAlign (fs es, sp)
+        | TExprPartialApp (op, a, isLeft) -> TExprPartialApp (op, f a, isLeft)
+    { expr with Kind = kind }
 
 /// F2 (floor round, 2026-11-19): a FIELD read `q.x` or a literal TUPLE
 /// projection `p[k]` of a value whose type was still OPEN when the read was
@@ -8292,6 +8427,12 @@ let private tryCoordinateSubscript (env: TypeEnv) (tFunc: TypedExpr) (tArgs: Typ
                     | _ -> IRLit IRLitUnit
                 let residualFragment =
                     tabulatedResidualType headSlot parentIR j (fun () -> env.Shared.Builder.FreshId())
+                // A residual that is keyed still knows what its coordinates name.
+                (match residualFragment, keyedAxisTags env headSlot with
+                 | [ r ], tags when r.IxKind = headSlot.IxKind && tags.Length = k ->
+                     let free = if List.isEmpty wildPositions then [ j .. k - 1 ] else wildPositions
+                     env.Shared.KeyedAxisTags[r.Extent] <- free |> List.map (fun p -> tags[p])
+                 | _ -> ())
                 // Remaining args after the compound tuple consume trailing slots.
                 let remainingArgs = List.tail tArgs
                 let trailingRemaining =

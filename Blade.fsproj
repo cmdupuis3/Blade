@@ -563,6 +563,7 @@
          TypeCheckInferReduce.fs, the reduce rules). A group that only
          calls the chain goes AFTER it
          (TypeCheckInferDecl.fs, the declaration checkers).
+         TypeCheckUnitSettle.fs converts units inside lambda bodies, after zonk.
          TypeCheckValidate.fs holds the post-zonk sweeps. TypeCheck.fs
          (checkModule/checkProgram/typeCheck) keeps the public module name and
          must stay last: its driver registers the DeduceRep EngineDischarge
@@ -572,6 +573,7 @@
     <Compile Include="src/TypeLower.fs" />
     <Compile Include="src/TypeCheckSupport.fs" />
     <Compile Include="src/TypeCheckInferUnits.fs" />
+    <Compile Include="src/TypeCheckUnitSettle.fs" />
     <Compile Include="src/TypeCheckInferApply.fs" />
     <Compile Include="src/TypeCheckInferEntries.fs" />
     <Compile Include="src/TypeCheckDomainInduction.fs" />

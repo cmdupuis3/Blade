@@ -36,6 +36,7 @@ let rec inferLoadCompound ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv
         | ArrayElem varArr, ArrayElem maskArr ->
             (match compoundViewType (env.Shared.Builder.FreshId()) varArr maskArr (IRLit IRLitUnit) with
              | Ok compoundTy ->
+                 noteMaskedAxes env compoundTy maskArr
                  let aliasVi = (lookupVar alias env).Value
                  let tAlias = mkTyped (TExprVar (alias, aliasVi.VarId, aliasVi.Identity)) aliasVi.Type
                  let tField = mkTyped (TExprField (tAlias, "load_compound", 0)) compoundTy
@@ -358,6 +359,10 @@ and inferAbsCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: E
             // abs preserves the operand's unit annotation -- a unitful
             // scalar is a perfectly good abs operand.
             Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) t)
+        | IRTUnitAnnotated (IRTScalar (ETComplex64 | ETComplex128 as cet), u) ->
+            // ...and the magnitude of a unitful complex has its unit.
+            let part = IRTScalar (if cet = ETComplex64 then ETFloat32 else ETFloat64)
+            Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) (IRTUnitAnnotated (part, u)))
         // An index value is an integer carrying its index type (G289): abs
         // of it is a POSITION of that type, as the unannotated kernel
         // parameter's `abs(i - 2)` has always been typed.
@@ -530,26 +535,47 @@ and inferLeavesCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg
 and inferFmaCall ({ InferEntries.InferExpr = inferExpr; InferEntries.CheckExpr = checkExpr }) (env: TypeEnv) (aExpr: Expr) (bExpr: Expr) (cExpr: Expr) : TypeResult<TypedExpr> =
     // Round 6: three FLOAT32 scalars (a literal-only one taking the
     // others' width) are a Float32 fma; everything else is the Float64 one.
+    let inferred = inferExpr env aExpr, inferExpr env bExpr, inferExpr env cExpr
+    // (asked before the checks below pin an open operand to a bare number)
+    let unitsOpen =
+        match inferred with
+        | Ok a, Ok b, Ok c -> [ a; b; c ] |> List.exists (unitsStillOpen env)
+        | _ -> false
+    let fmaNode = fmaNode env unitsOpen
     let f32 =
-        match inferExpr env aExpr, inferExpr env bExpr, inferExpr env cExpr with
+        match inferred with
         | Ok a, Ok b, Ok c ->
-            let isF32 (t: TypedExpr) = (match env.Shared.Subst.Resolve t.Type with IRTScalar ETFloat32 -> true | _ -> false)
+            let isF32 (t: TypedExpr) = (match IR.stripUnits (env.Shared.Subst.Resolve t.Type) with IRTScalar ETFloat32 -> true | _ -> false)
             let nonLit = [ a; b; c ] |> List.filter (fun t -> (literalOnlyElem env.Shared.Subst t).IsNone)
             if not nonLit.IsEmpty && nonLit |> List.forall isF32 then
                 match adaptLiteralPeers env [ a; b; c ] with
                 | [ a; b; c ] when isF32 a && isF32 b && isF32 c ->
-                    Some (mkTyped (TExprFma (a, b, c)) (IRTScalar ETFloat32))
+                    Some (fmaNode ETFloat32 a b c)
                 | _ -> None
             else None
         | _ -> None
     match f32 with
-    | Some node -> Ok node
+    | Some node -> node
     | None ->
     let f64 = IRTScalar ETFloat64
     checkExpr env f64 aExpr |> Result.bind (fun tA ->
     checkExpr env f64 bExpr |> Result.bind (fun tB ->
-    checkExpr env f64 cExpr |> Result.map (fun tC ->
-        mkTyped (TExprFma (tA, tB, tC)) f64)))
+    checkExpr env f64 cExpr |> Result.bind (fun tC -> fmaNode ETFloat64 tA tB tC)))
+
+/// `fma(a, b, c)` at one float width, with the unit rule of `a * b + c` (G774): the
+/// addend is converted into the product's scale. Operands still open (a kernel's
+/// parameter) are judged with the kernel's body (kernelBodyUnits).
+and fmaNode (env: TypeEnv) (unitsOpen: bool) (width: ElemType) (a: TypedExpr) (b: TypedExpr) (c: TypedExpr) : TypeResult<TypedExpr> =
+    let unitsOf (t: TypedExpr) = IR.getUnits (env.Shared.Subst.Resolve t.Type)
+    if unitsOpen then
+        Ok (mkTyped (TExprFma (a, b, c)) (IRTScalar width))
+    else
+        fmaUnits (unitsOf a) (unitsOf b) (unitsOf c) |> Result.bind (fun units ->
+            match units with
+            | None -> Ok (mkTyped (TExprFma (a, b, c)) (IRTScalar width))
+            | Some u ->
+                convertScaleTo env "fma(a, b, c)" u c |> Result.map (fun c ->
+                    mkTyped (TExprFma (a, b, c)) (IRTUnitAnnotated (IRTScalar width, u))))
 
 // ---- complex(re, im): complex literal constructor ----
 // The one way to construct a complex value. As a plain call this
@@ -569,24 +595,32 @@ and inferComplexCtorCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Che
     // widths) takes the original Float64-checked path below.
     let scalarFloat (t: TypedExpr) =
         match env.Shared.Subst.Resolve t.Type with
-        | IRTScalar (ETFloat32 | ETFloat64 as et) -> Some et
+        | IRTScalar (ETFloat32 | ETFloat64 as et)
+        | IRTUnitAnnotated (IRTScalar (ETFloat32 | ETFloat64 as et), _) -> Some et
         | _ -> None
+    let inferred = inferExpr env reExpr, inferExpr env imExpr
+    // (asked before the checks below pin an open part to a bare number)
+    let unitsOpen =
+        match inferred with
+        | Ok r, Ok i -> [ r; i ] |> List.exists (unitsStillOpen env)
+        | _ -> false
+    let node = complexOfParts env unitsOpen
     let byWidth =
-        match inferExpr env reExpr, inferExpr env imExpr with
+        match inferred with
         | Ok r0, Ok i0 when (scalarFloat r0).IsSome && (scalarFloat i0).IsSome ->
             (match adaptLiteralPeers env [ r0; i0 ] with
              | [ r; i ] ->
                  (match scalarFloat r, scalarFloat i with
                   | Some a, Some b when a = b ->
-                      Some (mkTyped (TExprComplexLit (r, i)) (IRTScalar (if a = ETFloat32 then ETComplex64 else ETComplex128)))
+                      Some (node (if a = ETFloat32 then ETComplex64 else ETComplex128) r i)
                   | _ -> None)
              | _ -> None)
         | _ -> None
     match byWidth with
-    | Some node -> Ok node
+    | Some built -> built
     | None ->
     (match checkExpr env (IRTScalar ETFloat64) reExpr, checkExpr env (IRTScalar ETFloat64) imExpr with
-     | Ok tRe, Ok tIm -> Ok (mkTyped (TExprComplexLit (tRe, tIm)) (IRTScalar ETComplex128))
+     | Ok tRe, Ok tIm -> node ETComplex128 tRe tIm
      | scalarRe, scalarIm ->
         // ARRAY LIFT. A component that is an ARRAY makes `complex` an
         // elementwise constructor, lifted exactly the way the elementwise
@@ -606,7 +640,20 @@ and inferComplexCtorCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Che
             | Ok t -> (match env.Shared.Subst.Resolve t.Type with ArrayElem _ -> true | _ -> false)
             | Error _ -> false
         let sp = mergeSpan reExpr.Span imExpr.Span
-        let cparam n : LambdaParam = { Name = n; Type = Some TyFloat64; Default = None; NameSpan = noSpan }
+        // (Float64 cells that carry a unit leave the parameter open: written
+        // `Float64` it would drop the unit the constructor joins, G774)
+        let cparam n (cells: Expr) : LambdaParam =
+            let carriesUnit =
+                match inferExpr env cells with
+                | Ok t ->
+                    (match env.Shared.Subst.Resolve t.Type with
+                     | ArrayElem at ->
+                         (match env.Shared.Subst.Resolve at.ElemType with
+                          | IRTUnitAnnotated (IRTScalar ETFloat64, _) -> true
+                          | _ -> false)
+                     | _ -> false)
+                | Error _ -> false
+            { Name = n; Type = (if carriesUnit then None else Some TyFloat64); Default = None; NameSpan = noSpan }
         let cvar n = mkExpr sp (ExprVar n)
         let cbody re im = mkExpr sp (ExprApp (mkExpr sp (ExprVar "complex"), [re; im]))
         let apply former ps body =
@@ -617,12 +664,12 @@ and inferComplexCtorCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Che
         match arrayOperand reExpr, arrayOperand imExpr with
         | true, true ->
             apply (mkExpr sp (ExprMethodFor [mkExpr sp (ExprZip [reExpr; imExpr])]))
-                  [cparam "__cre"; cparam "__cim"]
+                  [cparam "__cre" reExpr; cparam "__cim" imExpr]
                   (cbody (cvar "__cre") (cvar "__cim"))
         | true, false ->
-            apply (mkExpr sp (ExprMethodFor [reExpr])) [cparam "__cre"] (cbody (cvar "__cre") imExpr)
+            apply (mkExpr sp (ExprMethodFor [reExpr])) [cparam "__cre" reExpr] (cbody (cvar "__cre") imExpr)
         | false, true ->
-            apply (mkExpr sp (ExprMethodFor [imExpr])) [cparam "__cim"] (cbody reExpr (cvar "__cim"))
+            apply (mkExpr sp (ExprMethodFor [imExpr])) [cparam "__cim" imExpr] (cbody reExpr (cvar "__cim"))
         | false, false ->
             // Neither component is an array: report the scalar rejection.
             match scalarRe, scalarIm with

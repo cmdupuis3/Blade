@@ -1,0 +1,25 @@
+// TEST: complex(re, im) Carries The Unit Of Its Parts (G774)
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 7.0
+let far = h > 1.0
+// The imaginary part is converted into the real part's scale, or both into the written one.
+let left = complex(d, h)
+let into: Complex128<meter> = complex(d, h)
+let bare_part = complex(d, 1.0)
+let size: Float64<meter> = abs(complex(h, h * 0.0))
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let in_kernel = method_for(xs) <@> lambda(x) -> imag(complex(x, h)) |> compute
+let ys: Array<Float64<meter> like Idx<2>> = [500.0, 100.0]
+let both = complex(xs, ys)
+let one: Array<Complex128<km> like Idx<2>> = complex(xs, h)
+// EXPECT: both = [(1.0,0.5), (2.0,0.1)]
+// EXPECT: one = [(1.0,0.5), (2.0,0.5)]
+// EXPECT: left = (2.0,0.5)
+// EXPECT: into = (2000.0,500.0)
+// EXPECT: bare_part = (2.0,1.0)
+// EXPECT: size = 500.0
+// EXPECT: in_kernel = [0.5, 0.5]

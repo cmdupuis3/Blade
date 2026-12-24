@@ -81,7 +81,7 @@ let rec internal wrapBoundedSignatureChecks (bodyEnv: TypeEnv) (funcDecl: Functi
                 else
                     let tb : TypedBinding = {
                         Name = retName; VarId = retId; Type = tBody.Type
-                        Identity = None; IsMutable = false; IsLetMut = false; Value = tBody
+                        Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = tBody
                         SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
                     mkTypedSpan (TExprBlock (TStmtLet tb :: (rChecks |> List.map TStmtExpr),
                                              Some (mkTypedSpan (TExprVar (retName, retId, None)) tBody.Type span)))
@@ -467,7 +467,7 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
         let tb : TypedBinding = {
             Name = name; VarId = varId
             Type = (if isDeferredFormer then IRTUnit else env.Shared.Subst.Resolve(tValue.Type))
-            Identity = identity; IsMutable = (assign <> ReadOnly); IsLetMut = (assign = MutPassable)
+            Identity = identity; IsMutable = (assign <> ReadOnly); IsLetMut = (assign = MutPassable); Ascribed = binding.Type.IsSome
             Value = (if isDeferredFormer then mkTyped (TExprLit LitUnit) IRTUnit else tValue)
             SubBindings = subBindings |> List.map (fun (n, id, ty) -> (n, id, env.Shared.Subst.Resolve ty))
             Destructure = destructure
@@ -648,7 +648,7 @@ and checkStaticDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * T
         if patternError.IsSome then Error patternError.Value else
         let tb : TypedBinding = {
             Name = name; VarId = varId; Type = env.Shared.Subst.Resolve(tValue.Type)
-            Identity = None; IsMutable = false; IsLetMut = false; Value = tValue
+            Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = tValue
             SubBindings = subBindings |> List.map (fun (n, id, ty) -> (n, id, env.Shared.Subst.Resolve ty))
             Destructure = destructure
             PostChecks = []; ErasedType = None

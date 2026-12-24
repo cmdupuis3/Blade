@@ -899,7 +899,9 @@ type private ArrVal =
       /// construction by the producer that knows (applyToArr); everything
       /// else says 0. Consulted only by brickTileEdge's BrickAuto branch --
       /// a plain map's cells read scalars, so maps carry 0 and never brick
-      /// by default, which is the second-block verdict.
+      /// by default, which is the second-block verdict. `orderedCells` in
+      /// place of a size: evaluating a cell may write storage outside the
+      /// producer, so its cells run in storage order.
       RowOpBytes: int64 }
     /// Per-AXIS extents, outermost first: a rank-2 compact group contributes
     /// its extent twice. Length = the array's rank, which is what every
@@ -3440,10 +3442,15 @@ let private brickKnob () : BrickKnob =
 /// probe exists.
 let [<Literal>] reuseThresholdBytes = 8388608L
 
+/// ArrVal.RowOpBytes of a producer whose cells may write storage outside it.
+/// Another order of its cells is another program, so no nest visits them brick
+/// by brick, by hint or by BLADE_LLVM_BRICKS (gap G792).
+let [<Literal>] private orderedCells = -1L
+
 /// The tile edge for a domain of extent `n`, or None for "run the serial
 /// triangle". `licensed` is the fold-reordering licence: a MAP passes true
-/// unconditionally (its cells are distinct and its writes independent -- plan
-/// section 7, "brick order free"), a FOLD passes `foldReorderLicensed`,
+/// unless its cells write (`orderedCells`: otherwise they are distinct and
+/// their stores independent -- plan section 7, "brick order free"), a FOLD passes `foldReorderLicensed`,
 /// because grouping the fold by brick reassociates it. `rowOpBytes` is the
 /// construction-time reuse hint (ArrVal.RowOpBytes): every plain map carries
 /// 0 and so never bricks by default -- the second-block verdict -- while a
@@ -7218,6 +7225,16 @@ and private classifyValue (c: Ctx) (e: IRExpr) : ValKind =
 // Array-valued expressions
 // ---------------------------------------------------------------------------
 
+/// May evaluating an operand of `l <|> r` write storage outside itself? A
+/// name already stored has nothing left to evaluate.
+and private choiceWrites (c: Ctx) (l: IRExpr) (r: IRExpr) : bool =
+    [ l; r ] |> List.exists (fun x ->
+        match x with
+        | IRVar (id, _) when (match c.Fn.ArrSlots.TryGetValue id with
+                              | true, { Src = (APool _ | ASlot _) } -> true
+                              | _ -> false) -> false
+        | _ -> Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues x)
+
 // WALKER: evaluator -- emits the array value of each listed IR node; final default refuses "the IR node <case> in array position -- no arm in the llvm lane"; inner defaults are per-arm refusals
 and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
     spineStatement c e |> ignore
@@ -7382,6 +7399,8 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
                 else markNamedInWith c false (Some id) (c.Mod.BindingValues[id])
                 materialize c (emitArr c inner))
         copyArr c a
+    // (each operand of such a choice is a copy of its own, below)
+    | IRCompute (IRChoice (l, r) as inner) when choiceWrites c l r -> materialize c (emitArr c inner)
     | IRCompute inner ->
         forceCopyInputs c inner
         materialize c (emitArr c inner)
@@ -7466,8 +7485,15 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
     // right. Value-keyed, not allocation-keyed -- that distinction is what
     // separates `<|>` from `<|:>` (which stays refused).
     | IRChoice (l, r) ->
-        let a = emitArr c l
-        let b = emitArr c r
+        // An operand that writes runs WHOLE, and so does the other one: the
+        // left into storage, then the right, then the cells are chosen, as in
+        // the C++ lane and the interpreter (gap G765; formalism 10.4).
+        let writes = choiceWrites c l r
+        if writes && c.Scope.BuildingDeferred then
+            refuse "an uncomputed choice whose operand writes storage outside itself"
+        let whole (x: IRExpr) = if writes then IRCompute x else x
+        let a = emitArr c (whole l)
+        let b = emitArr c (whole r)
         if a.Groups <> b.Groups then refuse "a choice between arrays of different static shapes"
         { a with Src = AVirt (fun c2 idxs ->
                     let lv = readCell c2 a idxs
@@ -7784,8 +7810,9 @@ and private fillDensePool (c: Ctx) (ptr: string) (a: ArrVal) : ArrVal =
 ///     is the elementwise path the blocked-simplex plan tells us to leave
 ///     alone (section 6): zero coordinate arithmetic, whatever the shape;
 ///   * one rank-2 compact group      -> the BLOCKED SIMPLEX nest. A map's
-///     cells are distinct and its writes independent, so brick order is free
-///     and needs no licence (section 7, "Maps: brick order free");
+///     cells are distinct and their stores independent, so brick order is free
+///     and needs no licence (section 7, "Maps: brick order free"), unless a
+///     cell writes something else (`orderedCells`: the serial triangle);
 ///   * anything else                 -> the shape's plain nest.
 and private materialize (c: Ctx) (a: ArrVal) : ArrVal =
     match a.Src with
@@ -7848,11 +7875,12 @@ and private materialize (c: Ctx) (a: ArrVal) : ArrVal =
         (match soleSimplexR a.Groups with
          | Some (r, n, strict) ->
              // A MAP's cells are independent, so the brick order is free (no
-             // licence question); the tile edge is the reuse policy's call.
+             // licence question) unless they write; the tile edge is the reuse
+             // policy's call.
              // Blocking is defined at rank 2 only, so rank 3+ takes `None` and
              // runs the serial simplex rather than refusing a shape it can
              // perfectly well emit.
-             let tile = if r = 2 then brickTileEdge true a.RowOpBytes n else None
+             let tile = if r = 2 then brickTileEdge (a.RowOpBytes <> orderedCells) a.RowOpBytes n else None
              emitSimplexR c r n strict tile (fun emit -> emit ())
                  (fun coords off ->
                      let v = coerce c a.Elem (readCell c a coords)
@@ -10232,9 +10260,11 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                 let a = Option.get (List.item pos operands)
                 mine |> List.forall (fun (_, el) -> el.Virtual = RealArray)
                 && List.length mine = List.length a.Extents))
+    // Evaluating a cell may write: this kernel, or an operand still streamed.
+    let cellsWrite = consumerWrites.Value || operands |> List.exists (Option.exists (fun a -> a.RowOpBytes = orderedCells))
     if flatEligible then
         { Elem = elem; Groups = outGroups
-          RowOpBytes = 0L
+          RowOpBytes = (if cellsWrite then orderedCells else 0L)
           Src = AVirtFlat (fun c2 k ->
             for pos in positions do
                 let a = Option.get (List.item pos operands)
@@ -10253,6 +10283,7 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
     // own test -- fewer peeled levels than the operand has extents -- and is
     // evaluated ONCE at construction, never per cell.
     let rowOpBytes =
+        if cellsWrite then orderedCells else
         positions
         |> List.choose (fun pos ->
             match List.item pos operands with
@@ -10568,18 +10599,19 @@ and private objectForApply (c: Ctx) (objInfo: ObjectForInfo) (args: IRExpr list)
         parts |> List.forall hasFlatRead
         && (parts |> List.exists (fun p ->
                 p.Groups |> List.exists (fun g -> grpCompact g || isRaggedGrp g)))
+    let rowOpBytes = if ops |> List.exists (fun a -> a.RowOpBytes = orderedCells) then orderedCells else 0L
     match objInfo.InputRanks, ops with
     | [ 0; 0 ], [ a; b ] ->
         if a.Groups <> b.Groups then
             refuse "an elementwise operator over arrays of different static shapes"
         if congruentFlat [ a; b ] then
             { Elem = elem; Groups = a.Groups
-              RowOpBytes = 0L
+              RowOpBytes = rowOpBytes
               Src = AVirtFlat (fun c2 k ->
                         coerce c2 elem (applyKernel c2 cl [ KScalar (readFlat c2 a k); KScalar (readFlat c2 b k) ])) }
         else
         { Elem = elem; Groups = a.Groups
-          RowOpBytes = 0L
+          RowOpBytes = rowOpBytes
           Src = AVirt (fun c2 idxs ->
                     coerce c2 elem (applyKernel c2 cl [ KScalar (readCell c2 a idxs); KScalar (readCell c2 b idxs) ])) }
     | [ 1; 1 ], [ a; b ] ->
@@ -10587,7 +10619,7 @@ and private objectForApply (c: Ctx) (objInfo: ObjectForInfo) (args: IRExpr list)
             refuse "an outer product over compact or ragged storage"
         let ra = a.Rank
         { Elem = elem; Groups = a.Groups @ b.Groups
-          RowOpBytes = 0L
+          RowOpBytes = rowOpBytes
           Src = AVirt (fun c2 idxs ->
                     let ia = idxs |> List.truncate ra
                     let ib = idxs |> List.skip ra
@@ -10595,12 +10627,12 @@ and private objectForApply (c: Ctx) (objInfo: ObjectForInfo) (args: IRExpr list)
     | [ 0 ], [ a ] ->
         if congruentFlat [ a ] then
             { Elem = elem; Groups = a.Groups
-              RowOpBytes = 0L
+              RowOpBytes = rowOpBytes
               Src = AVirtFlat (fun c2 k ->
                         coerce c2 elem (applyKernel c2 cl [ KScalar (readFlat c2 a k) ])) }
         else
         { Elem = elem; Groups = a.Groups
-          RowOpBytes = 0L
+          RowOpBytes = rowOpBytes
           Src = AVirt (fun c2 idxs ->
                     coerce c2 elem (applyKernel c2 cl [ KScalar (readCell c2 a idxs) ])) }
     | ranks, _ ->

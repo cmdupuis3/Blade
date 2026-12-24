@@ -1,0 +1,24 @@
+// TEST: `a(next()).k = v` evaluates its subscript once
+// A field write through an array element replaces the struct in that element.
+// The subscript names the element once, for the read and for the store (the
+// interpreter's place update of gap G766); the untouched field and the other
+// elements stay.
+struct P { k: Int64, j: Int64 }
+let mut calls = Int64(0)
+function next() -> Int64 = {
+    calls = calls + 1
+    calls
+}
+let mut a: Array<P like Idx<3>> = [P { k = 1, j = 10 }, P { k = 2, j = 20 }, P { k = 3, j = 30 }]
+a(next()).k = 50
+let mut keep = a(1)
+a(1).j = 60
+let first = a(0).k + a(0).j
+let second = a(1).k + a(1).j
+let third = a(2).k + a(2).j
+let kept = keep.k + keep.j
+// EXPECT: calls = 1
+// EXPECT: first = 11
+// EXPECT: second = 110
+// EXPECT: third = 33
+// EXPECT: kept = 70

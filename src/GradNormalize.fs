@@ -786,6 +786,40 @@ let internal preNormalizeBody (fname: string) (ctx: Ctx) (fd0: FunctionDecl) : R
         | None ->
             Ok (inheritSpan fd.Body (ExprBlock (dropDeadLoopBindings stmts' None, None))))
 
+/// A STORE'S SUBSCRIPTS RUN ONCE (gap G799 (b)). The sweeps name a store's target several
+/// times, and the parsed form of `a(nx()) += v` names it twice, so a subscript that calls a
+/// function which writes module state moved that state again and read one cell and wrote
+/// another. Such a subscript is bound to a let ahead of the store, in written order; in a
+/// plain `a(nx()) = v` whose value calls too, the value is bound first. Any other subscript
+/// (a loop variable, an index array's cell, a pure call) stays as it was written.
+let rec internal subscriptsOnce (ctx: Ctx) (stmts: NStmt list) : NStmt list =
+    let rec reachesState (seen: Set<string>) (name: string) : bool =
+        ctx.ModuleMuts.Contains name
+        || (not (seen.Contains name)
+            && (match Map.tryFind name ctx.Decls with
+                | Some fd -> allVarsDeep fd.Body |> Set.exists (reachesState (seen.Add name))
+                | None -> false))
+    let callsWriter (e: Expr) =
+        allVarsDeep e |> Set.exists (fun n -> ctx.Decls.ContainsKey n && reachesState Set.empty n)
+    let bind (prefix: string) (e: Expr) =
+        let name = fresh ctx prefix
+        (NLet (name, false, e), inheritSpan e (ExprVar name))
+    stmts |> List.collect (fun s ->
+        match s with
+        | NAssign ({ Kind = ExprKind.ExprApp (target, subs) } as lhs, rhs) when subs |> List.exists callsWriter ->
+            let parts = subs |> List.map (fun x -> if callsWriter x then (let (l, x') = bind "__sub" x in ([ l ], x')) else ([], x))
+            let lets = parts |> List.collect fst
+            let lhs' = { lhs with Kind = ExprKind.ExprApp (target, parts |> List.map snd) }
+            (match rhs.Kind with
+             | ExprKind.ExprBinOp (mode, op, read, v) when read = lhs ->
+                 lets @ [ NAssign (lhs', { rhs with Kind = ExprKind.ExprBinOp (mode, op, lhs', v) }) ]
+             | _ when callsWriter rhs ->
+                 let (valueLet, value) = bind "__val" rhs
+                 valueLet :: lets @ [ NAssign (lhs', value) ]
+             | _ -> lets @ [ NAssign (lhs', rhs) ])
+        | NFor (var, lo, hi, body) -> [ NFor (var, lo, hi, subscriptsOnce ctx body) ]
+        | s -> [ s ])
+
 /// How deep call substitution may nest before the transform gives up. One
 /// constant for BOTH inliners -- `normalizeBody`'s statement-level one and
 /// `kernelCallBody`'s expression-level one -- because they cap the same
@@ -1050,6 +1084,7 @@ and internal normalizeBodyUncached (fname: string) (ctx: Ctx) (depth: int) (fd: 
     let written = ResizeArray<string * TypeExpr option>()
     let declared = System.Collections.Generic.Dictionary<string, TypeExpr>()
     convertBody fname (fun n ty -> written.Add (n, ty)) body' |> Result.bind (fun (stmts, finalE) ->
+    let stmts = subscriptsOnce ctx stmts
     // hoist calls inside the final expression too
     hoistCalls fname ctx finalE |> Result.bind (fun (finalHoist, finalE') ->
     let rec normStmts (ss: NStmt list) : Result<NStmt list, string> =

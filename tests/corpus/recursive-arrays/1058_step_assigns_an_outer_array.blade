@@ -1,0 +1,28 @@
+// TEST: A Recursion Step Assigns An Outer Array
+// Gap G757: the step copies the row for `keep`, which takes the copy's storage;
+// the step's scope then freed that storage too, so `keep` read freed memory (one
+// step) or the program died of a double free (two or more).
+type I = Idx<4>
+type T = Idx<2>
+type U = Idx<6>
+let sd: Array<Int64 like I> = [1, 2, 3, 4]
+let mut keep: Array<Int64 like I> = [0, 0, 0, 0]
+let rec p: Array<Int64 like T, I> =
+    match p with
+    | zero -> zero
+    | zero :: s -> zero :: sd
+    | p :: n -> p :: { keep = p(n - 1); method_for(p(n - 1)) <@> lambda(v) -> v + 1 |> compute }
+// takes the storage a wrong free gives back
+let other = method_for(sd) <@> lambda(v) -> v * 7 |> compute
+let mut last: Array<Int64 like I> = [0, 0, 0, 0]
+let rec q: Array<Int64 like U, I> =
+    match q with
+    | zero -> zero
+    | zero :: s -> zero :: sd
+    | q :: n -> q :: { last = q(n - 1); method_for(q(n - 1)) <@> lambda(v) -> v * 2 |> compute }
+let again = method_for(sd) <@> lambda(v) -> v * 9 |> compute
+// EXPECT: keep = [1, 2, 3, 4]
+// EXPECT: p = [[1, 2, 3, 4], [2, 3, 4, 5]]
+// EXPECT: other = [7, 14, 21, 28]
+// EXPECT: last = [16, 32, 48, 64]
+// EXPECT: again = [9, 18, 27, 36]

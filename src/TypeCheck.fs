@@ -2196,6 +2196,7 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
                        | _ -> None
                    EnumLabels = textEnumLabelsOfTag currentEnv
                    EnumKeys = fun tag -> intEnumKeysOfTag currentEnv tag
+                   KeyedAxes = fun ix -> Blade.TypeLower.keyedEnumAxes currentEnv ix
                    IndexExtent = fun tag ->
                        match Map.tryFind tag currentEnv.TypeDefs with
                        | Some (TDIIndexType (_, idx, _)) when idx.IxKind = IxKPlain && idx.Symmetry = SymNone ->
@@ -2349,7 +2350,13 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
                               |> List.collect (collectGenericProjectionErrors currentEnv)
                               |> List.truncate 1
         else []
-    (zonked, staticAssertErrors @ errors @ rankErrors @ treeArgErrors @ subscriptErrors @ mixErrors @ enumKeyErrors @ zeroErrors @ writeErrors @ groupKeysErrors @ nonGroupingErrors @ groupedReturnErrors @ mutCaptureErrors @ numericMetErrors @ genericProjectionErrors)
+    // The unit conversions inside lambda bodies (TypeCheckUnitSettle), last: the
+    // walk reads the types every sweep above has judged.
+    let settled, unitErrors =
+        if [ errors; staticAssertErrors; rankErrors; subscriptErrors; mixErrors ] |> List.forall List.isEmpty then
+            Blade.TypeCheckUnitSettle.settleModuleUnits currentEnv typedModule zonked
+        else zonked, []
+    (settled, staticAssertErrors @ errors @ rankErrors @ treeArgErrors @ subscriptErrors @ mixErrors @ enumKeyErrors @ zeroErrors @ writeErrors @ groupKeysErrors @ nonGroupingErrors @ groupedReturnErrors @ mutCaptureErrors @ numericMetErrors @ genericProjectionErrors @ unitErrors)
 
 /// BL2009 for a C++ GLOBAL TYPE name two origins define (deep review R1, a
 /// D11 leftover). A provider load's generated types (`<b>__vars`, `<b>__dims`,

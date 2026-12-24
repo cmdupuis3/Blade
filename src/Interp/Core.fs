@@ -440,6 +440,20 @@ let rec private projectFlat (v: Value) (flatIdx: int) : Value =
         | None -> raise (InterpPanic ("BL8003", "tuple projection index out of range", None, 0))
     | leaf -> leaf   // flat index into a leaf: the value is itself the sole leaf
 
+/// The tuple with one projected member replaced (a new tuple: values are never
+/// written in place). `update` gets the member, addressed as projectStruct /
+/// projectFlat address it.
+let rec private replaceProjected (isFlat: bool) (update: Value -> Value) (v: Value) (i: int) : Value =
+    match v with
+    | VTuple els when not isFlat && i >= 0 && i < els.Length ->
+        VTuple (els |> Array.mapi (fun k e -> if k = i then update e else e))
+    | VTuple els when isFlat && i >= 0 && i < countLeaves v ->
+        let starts = els |> Array.scan (fun acc e -> acc + countLeaves e) 0
+        VTuple (els |> Array.mapi (fun k e ->
+            if i >= starts[k] && i < starts[k + 1] then replaceProjected true update e (i - starts[k]) else e))
+    | VTuple _ -> raise (InterpPanic ("BL8003", "tuple projection index out of range", None, 0))
+    | leaf -> update leaf
+
 // Variant construction, mirroring Lowering.fs:164-176 / 654-655. A
 // payload-less variant constructor (`North`) lowers to a bare IRParam whose
 // type is the sum type (IRTNamed); a payload constructor (`Some x`) lowers to
@@ -1801,8 +1815,44 @@ and private evalTabulatedStoreKey (st: InterpState) (env: Env) rank trailingDims
         coords, offset
     | [] -> raise (InterpUnsupported "a tabulated store requires a full key")
 
+/// Replace the value a PLACE holds: a variable's cell, a field of a place, a
+/// member of a tuple place, or one array element. A struct is a value (its C++
+/// twin is copied by every binding, store and return), so a field write builds
+/// a new struct and stores it where the old one stood; writing the shared
+/// field array changed every other name of the struct (gap G766). An element's
+/// array and subscripts are evaluated once, then read and written.
+// WALKER: spine -- the places an assignment target is made of (a name, fields, tuple members, one subscript); default raises InterpUnsupported = "not a place", safe because the type checker admits no other target (TypeCheckSupport.assignRootName)
+and private updatePlace (st: InterpState) (env: Env) (place: IRExpr) (update: Value -> Value) : unit =
+    match place with
+    | LVVar id ->
+        match envTryFind env id with
+        | Some cell -> cell.V <- update (forceValue st env cell.V)
+        | None -> raise (InterpUnsupported "assignment to a field of an unbound variable")
+    | LVField (obj, field) ->
+        updatePlace st env obj (fun v ->
+            match v with
+            | VStruct (name, fields) ->
+                match fields |> Array.tryFindIndex (fun (n, _) -> n = field) with
+                | Some i -> VStruct (name, fields |> Array.mapi (fun k (n, x) -> if k = i then (n, update x) else (n, x)))
+                | None -> raise (InterpPanic ("BL8003", $"no field '{field}' on struct", None, 0))
+            | _ -> raise (InterpUnsupported "assignment to non-struct field target"))
+    | IRTupleProj (obj, i, isFlat) ->
+        updatePlace st env obj (fun v -> replaceProjected isFlat update v i)
+    | IRIndex (arrExpr, indices, ty) ->
+        let scope = envChild env
+        let bindOnce (e: IRExpr) (v: Value) =
+            let id = st.Builder.FreshId()
+            envBind scope id v |> ignore
+            IRVar (id, typeOf e)
+        let arr = bindOnce arrExpr (forceValue st env (evalExpr st env arrExpr))
+        let subscripts = indices |> List.map (fun e -> bindOnce e (evalExpr st env e))
+        let element = IRIndex (arr, subscripts, ty)
+        evalAssign st scope element (update (forceValue st env (evalExpr st scope element)))
+    | _ -> raise (InterpUnsupported "assignment to non-struct field target")
+
 /// Write `v` through an assignment target's cell. Locals write their existing
-/// cell (aliasing/closure-visible); a struct field mutates in place.
+/// cell (aliasing/closure-visible); a struct field replaces the struct its
+/// place holds (updatePlace).
 and evalAssign (st: InterpState) (env: Env) (target: IRExpr) (v: Value) : unit =
     match target with
     | LVVar id ->
@@ -1810,12 +1860,7 @@ and evalAssign (st: InterpState) (env: Env) (target: IRExpr) (v: Value) : unit =
         | Some cell -> cell.V <- v
         | None -> envBind env id v |> ignore
     | LVField (obj, field) ->
-        match evalExpr st env obj with
-        | VStruct (_, fields) ->
-            match fields |> Array.tryFindIndex (fun (n, _) -> n = field) with
-            | Some i -> let (n, _) = fields[i] in fields[i] <- (n, v)
-            | None -> raise (InterpPanic ("BL8003", $"no field '{field}' on struct", None, 0))
-        | _ -> raise (InterpUnsupported "assignment to non-struct field target")
+        updatePlace st env (IRFieldAccess (obj, field)) (fun _ -> v)
     | LVIndex (arrExpr, indices) ->
         // An array-valued RHS is a value at the store, including a deferred map.
         let v = forceValue st env v

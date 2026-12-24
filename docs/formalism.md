@@ -315,7 +315,8 @@ depends on the lane: call arguments and tuple members that write run left to
 right, and an element assignment `a(i, ..) = v` evaluates the value, then the
 target's subscripts in written order, then stores; a compound one,
 `a(i, ..) += v`, evaluates the subscripts first, ONCE, then reads the cell, then
-evaluates `v`, then stores into the cell it read. What is NOT kept: when S
+evaluates `v`, then stores into the cell it read (of the array `a` named before
+any of it ran, if `v` or a subscript assigns the name). What is NOT kept: when S
 fails, WHICH of its failures is reported -- code, message, location, frames --
 may be the first failure of ANY admissible evaluation of S. That covers the two
 operands of an operator, the arguments of a call at any depth, the members of a
@@ -710,7 +711,15 @@ types and distributes elementwise over arrays.
 `Unit velocity = meters / seconds`, `Float64<velocity>`. Unit arithmetic checks
 addition (same unit) and composes under `*`/`/` -- elementwise, outer
 (`a [*] b` is meters·seconds), in `prodsum`, and across the elements of an
-array literal (one element type, one unit). Through a GENERIC function the
+array literal (one element type, one unit). Two scales of one unit
+(`Unit km = 1000 * meter`) meet in a scalar `+`, `-` or comparison: the right
+operand is converted into the left one's scale, inside a lambda too, whether or
+not its parameters are annotated. `fma(a, b, c)` has the units of `a * b + c`,
+and the two parts of `complex(re, im)` share one unit. An annotated `let`
+converts its value into the written unit; of an `if`, a `match` or a block, it
+converts each value the expression may take. `intersect` and `union` take two
+arrays of one element type and one unit, scale included. Through a GENERIC
+function the
 body's demands are recorded once per declaration and judged at every call:
 `function add(x: T^0, y: T^0) = x + y` requires its two arguments to share a
 unit (as do comparisons, branch results, and a transcendental's argument
@@ -785,6 +794,14 @@ not made, so a getter called in a loop costs nothing for a write made before the
 loop. A REPL or notebook session, where a later cell may write, makes the copy of
 a top-level value. NOT COVERED: an array held by a sum value's payload, or by the
 structs of an array, is shared with the array the callee put there.
+
+**A struct is a value too.** Every way it gets a second name copies it: `let c = b`,
+an assignment, a cell read or stored, a member of a tuple or struct, an
+argument, a result, an `if`. So `c.k = 7` leaves `b.k` as it was. A parameter is
+read-only, but `let mut w = z` is a copy of it, and `w.x = v` writes the copy. The
+copy is of the fields: an array field still names the array stored in it (the
+table above), so `w.a(0) = v` writes the array `z.a` names, and is refused
+(BL4005) where `z` is a parameter.
 
 ```blade
 type I = Idx<3>
@@ -869,7 +886,9 @@ immutable row-length tables shared; design-finding note 2). The copy is made
 only where a write that runs while the value is read could tell: the
 read-only alias plan removes it where neither name is ever written. Two
 things share by design: a `mut` parameter handed back (`let w = bump(arr)`
-is `arr`) and a partial index bound directly (`let t = G(0)` is a view).
+is `arr`) and a partial index bound directly (`let t = G(0)` is a view). A
+function may do both: of `if k > 0 then x else (x(k) |> compute)` the first arm
+is the caller's array and the second a copy.
 
 ### 2.8 Tuples and argument packs
 
@@ -1697,7 +1716,11 @@ same R (hidden ordinals and written values are in bijection, so equal
 ordinals are equal written values). A literal of type `R` must be one of its
 written values (BL4003). A plain integer or a string subscripting an `EnumIdx`
 slot is a written value looked up among R's at run time, one that is none of
-them stopping with BL8006. The checks
+them stopping with BL8006. A compound or sparse array over such an axis is read
+and written by written values too, on every coordinate that is over an integer
+`EnumIdx`: `B(100)` for a mask over R, `S((100, 200))` for keys declared
+`(Nat<R>, Nat<R>)`, what a partial read leaves free included; `range<CompoundIdx<m>>`
+and `range<SparseIdx<keys>>` hand the kernel values of R. The checks
 are what the BL4003 untagged-integer advice points at: iterating with `range<I>` (or `halo<I, ...>` for neighbors)
 removes them. The guarantee follows a named array into a generic parameter:
 an array parameter whose UNNAMED axis (`m: T^1`, `Float64^1`, an anonymous
@@ -4354,6 +4377,8 @@ the base case; together they characterize when the two entry points coincide.
   guard(p && q, c)`; exhaustive guards compose to plain choice.
 - `c₁ <|> c₂` — first non-zero; associative, idempotent, `M <@> zero` is the
   identity.
+  Between arrays both sides are computed whole, `c₁` first, and the
+  cells are chosen after; between scalars `c₂` runs only when `c₁` is zero.
 
 **Laws (the checked set — proofs.md §Monad):**
 

@@ -1594,6 +1594,69 @@ let textEnumLabelsOfTag (env: TypeEnv) (tag: string) : string list option =
         | _ -> None
     go 16 tag
 
+/// The keys of the INTEGER-valued EnumIdx a tag names (through `type A = R`
+/// aliases), in declaration (= position) order. A value of such a type is a
+/// KEY represented as its POSITION (the D2 ruling).
+let intEnumKeysOfTag (env: TypeEnv) (tag: string) : int64 list option =
+    let rec go (fuel: int) (t: string) =
+        if fuel <= 0 then None else
+        match Map.tryFind t env.TypeDefs with
+        | Some (TDIEnumIdx (_, _, values, _))
+            when not values.IsEmpty && values |> List.forall (function EVInt _ -> true | _ -> false) ->
+            Some (values |> List.choose (function EVInt k -> Some k | _ -> None))
+        | Some (TDIAlias (IRTIdxTagged (_, IRefNamed t2))) when t2 <> t -> go (fuel - 1) t2
+        | _ -> None
+    go 16 tag
+
+/// The tag of each coordinate of an index list.
+let coordinateTags (slots: IRIndexType list) : string option list =
+    slots |> List.collect (fun s -> List.replicate (max 1 s.Rank) s.Tag)
+
+/// The index type each coordinate of a KEYED record (compound, sparse) names,
+/// one entry per coordinate: the mask's axes, the components of the key type.
+/// Read off the record where it carries its mask or its keys (a written
+/// `CompoundIdx<m>`, `SparseIdx<keys>`), else recorded where the record was built
+/// (SharedTables.KeyedAxisTags). [] = nothing known.
+let keyedAxisTags (env: TypeEnv) (ix: IRIndexType) : string option list =
+    let ofKey (t: IRType) =
+        match IR.stripUnits (env.Shared.Subst.Resolve t) with
+        | IRTIdxTagged (_, IRefNamed tag) -> Some tag
+        | _ -> None
+    match env.Shared.KeyedAxisTags.TryGetValue ix.Extent with
+    | _ when ix.Tag |> Option.exists (fun t -> t.StartsWith haloWinTagPrefix) -> [] // a window's slot, no coordinate
+    | true, tags when tags.Length = ix.Rank -> tags
+    | _ ->
+        match ix.Extent with
+        | IRCompoundMask (IRVar (_, ty)) ->
+            (match env.Shared.Subst.Resolve ty with
+             | ArrayElem mask -> coordinateTags mask.IndexTypes
+             | _ -> [])
+        | IRSparseKeys (SkRuntime (IRVar (_, ty))) ->
+            (match env.Shared.Subst.Resolve ty with
+             | ArrayElem keys ->
+                 (match IR.stripUnits (env.Shared.Subst.Resolve keys.ElemType) with
+                  | IRTTuple ts -> ts |> List.map ofKey
+                  | t -> [ ofKey t ])
+             | _ -> [])
+        | _ -> []
+
+/// The compound a `compound(dense, mask)` / `load_compound` builds remembers the
+/// axes of its mask (keyedAxisTags).
+let noteMaskedAxes (env: TypeEnv) (compoundTy: IRType) (maskArr: IRArrayType) =
+    match compoundTy with
+    | ArrayElem { IndexTypes = h :: _ } -> env.Shared.KeyedAxisTags[h.Extent] <- coordinateTags maskArr.IndexTypes
+    | _ -> ()
+
+/// keyedAxisTags, the coordinates over an INTEGER EnumIdx only, whose written
+/// values are not their positions: those a subscript must look up and a range
+/// must hand over as values of the type.
+let keyedEnumAxes (env: TypeEnv) (ix: IRIndexType) : string option list =
+    keyedAxisTags env ix
+    |> List.map (Option.filter (fun tag ->
+        match intEnumKeysOfTag env tag with
+        | Some keys -> not (Blade.Zonk.keysArePositions keys)
+        | None -> false))
+
 /// Decide the element type for a virtual array iterating over a given
 /// index: the element values produced ARE positions in the indexed space,
 /// so they carry that space's tag when it has a user-named identity
@@ -1616,7 +1679,11 @@ let elemTypeForIterationIndex (env: TypeEnv) (idx: IRIndexType) : IRType =
     | Some name when not (name.StartsWith("__")) ->
         IRTIdxTagged (IRTScalar ETInt64, IRefNamed name)
     | _ ->
-        IRTScalar ETInt64
+        // the one coordinate of a rank-1 compound or sparse range over an
+        // integer EnumIdx is a value of it (gap G753)
+        match (if idx.IxKind = IxKCompound || idx.IxKind = IxKSparse then keyedEnumAxes env idx else []) with
+        | [ Some axis ] -> IRTIdxTagged (IRTScalar ETInt64, IRefNamed axis)
+        | _ -> IRTScalar ETInt64
 
 /// A restricted product carries one provenance per field, even when two
 /// factors have the same extent. Other multi-component slots share one base.
@@ -1628,7 +1695,13 @@ let iterationComponentTypes (env: TypeEnv) (idx: IRIndexType) =
             | Some axis when (textEnumLabelsOfTag env axis).IsSome -> IRTIdxTagged (IRTScalar ETString, IRefNamed axis)
             | Some axis -> IRTIdxTagged (IRTScalar ETInt64, IRefNamed axis)
             | None -> IRTScalar ETInt64)
-    | _ -> List.replicate idx.Rank (elemTypeForIterationIndex env idx)
+    | _ ->
+        let axes = if idx.IxKind = IxKCompound || idx.IxKind = IxKSparse then keyedEnumAxes env idx else []
+        if idx.Rank >= 2 && axes.Length = idx.Rank && axes |> List.exists Option.isSome then
+            axes |> List.map (function
+                | Some axis -> IRTIdxTagged (IRTScalar ETInt64, IRefNamed axis)
+                | None -> IRTScalar ETInt64)
+        else List.replicate idx.Rank (elemTypeForIterationIndex env idx)
 
 // Co-iteration shape agreement (multi-axis co-iteration)
 

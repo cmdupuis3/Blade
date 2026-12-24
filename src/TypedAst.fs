@@ -442,6 +442,9 @@ and TypedBinding = {
     /// are assignable in their scope). Read by lowering for the rule on who
     /// may write a captured binding (formalism 2.7; deep review D9).
     IsLetMut: bool
+    /// The binding carries a written type (`let r: Float64<meter> = ..`): its
+    /// unit is the annotation's, whatever the value's nodes say (the unit walks).
+    Ascribed: bool
     Value: TypedExpr
     /// Destructured sub-bindings: (name, varId, type) for PatTuple/PatCons/PatStruct
     SubBindings: (string * IRId * IRType) list

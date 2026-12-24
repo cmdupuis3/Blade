@@ -941,25 +941,34 @@ let private flatLeaves (arr: BladeArray) : Value[] =
     loop 0 []
     out.ToArray()
 
+/// The fold of `count` cells, in order.
+/// Each cell is read when the fold reaches it: a kernel that writes the array
+/// it folds sees its own writes, as the compiled loops do (gap G764).
+let private foldLive (count: int) (cell: int -> Value) (fold: Value -> Value -> Value) (init: Value option) : Value =
+    match init with
+    | Some seed ->
+        let mutable acc = seed
+        for k in 0 .. count - 1 do
+            acc <- fold acc (cell k)
+        acc
+    | None ->
+        if count = 0 then
+            raise (InterpPanic ("BL8003", "reduce: empty array, no reduction possible", None, 0))
+        let mutable acc = cell 0
+        for k in 1 .. count - 1 do
+            acc <- fold acc (cell k)
+        acc
+
 /// reduce(arr, fold[, init]) over a materialized array (genReduceBinding
 /// parity, m2-design 5). Without init: seed = arr[0], fold i=1..n-1; empty
 /// panics BL8003 "reduce: empty array, no reduction possible" (matches
 /// blade_rt). With init: seed = init, fold all i from 0; empty result is init.
 let reduceArray (arr: BladeArray) (fold: Value -> Value -> Value) (init: Value option) : Value =
-    let leaves = flatLeaves arr
-    match init with
-    | Some seed ->
-        let mutable acc = seed
-        for v in leaves do
-            acc <- fold acc v
-        acc
-    | None ->
-        if leaves.Length = 0 then
-            raise (InterpPanic ("BL8003", "reduce: empty array, no reduction possible", None, 0))
-        let mutable acc = leaves[0]
-        for k in 1 .. leaves.Length - 1 do
-            acc <- fold acc (leaves[k])
-        acc
+    match arr.Extents with
+    | [| n |] -> foldLive (int n) (fun k -> readCell arr [ int64 k ]) fold init
+    | _ ->
+        let leaves = flatLeaves arr
+        foldLive leaves.Length (fun k -> leaves[k]) fold init
 
 /// prodsum(x1..xk) = sum_t prod_l xl[t] over rank-1 equal-extent arrays; seed
 /// 0; empty extent = 0 (IRProdSum, m2-design 0.8). Uses Numerics for
@@ -971,7 +980,11 @@ let prodSum (args: BladeArray list) : Value =
         let n = if first.Extents.Length >= 1 then int (first.Extents[0]) else 0
         let zero =
             match elemThrough first.ElemType with
-            | Some (ETFloat64 | ETFloat32) -> VFloat 0.0
+            // the element type's own zero: the sum is rounded, or wraps, at
+            // the element's width after every step (gap G776)
+            | Some ETFloat32 -> VFloat32 0.0f
+            | Some ETInt32 -> VInt32 0
+            | Some ETFloat64 -> VFloat 0.0
             | Some ETComplex128 -> VComplex (0.0, 0.0)
             | Some ETComplex64 -> VComplex64 (0.0f, 0.0f)
             | _ -> VInt 0L
@@ -1767,9 +1780,14 @@ let private compactCell (data: Store) (i: int) : Value =
 /// positions at rank 1). A tuple that is not present is the out-of-key-set
 /// read, BL8006 with the runtime header's exact text (BLADE_OUT_OF_KEY_SET,
 /// index_types.h) -- the same code and message the sparse twin raises, so a
-/// `// ABORT:` pin holds in every lane (corpus index-types/514).
+/// `// ABORT:` pin holds in every lane (corpus index-types/514). Every
+/// coordinate is tested against its own axis first: the flat offset of a
+/// coordinate outside its axis is another cell's offset (gap G755).
 let compoundLinearize (cv: CompoundValue) (coords: int64[]) : int =
-    match cv.RankOf.TryGetValue(compoundMaskOffset cv.LeadExtents coords) with
+    let inRange =
+        coords.Length = cv.LeadExtents.Length
+        && Array.forall2 (fun c e -> c >= 0L && c < e) coords cv.LeadExtents
+    match (if inRange then cv.RankOf.TryGetValue(compoundMaskOffset cv.LeadExtents coords) else (false, 0)) with
     | true, r -> r
     | _ -> raise (InterpPanic ("BL8006", "index out of bounds: a key outside the sparse key set", None, 0))
 
@@ -1862,7 +1880,7 @@ let compoundToDense (cv: CompoundValue) : BladeArray =
 /// reduce over a compound's present cells (init required for the always-emitted
 /// empty guard; without init, empty panics -- matching genReduceBinding).
 let compoundReduce (cv: CompoundValue) (fold: Value -> Value -> Value) (init: Value option) : Value =
-    reduceArray (compoundToDense cv) fold init
+    foldLive (compoundCompactCount cv) (compoundCompactCell cv) fold init
 
 /// `S <|:> D` compound-left allocated fallback: a dense array shaped like D,
 /// in which each of S's present leading cells overwrites its trailing block
@@ -2024,7 +2042,7 @@ let sparseToDense (sv: SparseValue) : BladeArray =
 
 /// reduce over a sparse's cells (key order; init drives the empty guard).
 let sparseReduce (sv: SparseValue) (fold: Value -> Value -> Value) (init: Value option) : Value =
-    reduceArray (sparseToDense sv) fold init
+    foldLive (sparseCompactCount sv) (sparseCompactCell sv) fold init
 
 // 8 group_keys / group_by (CSR grouping): build + read. group_keys builds a
 // CSR structure (offsets + group-contiguous member perm); group_by gathers

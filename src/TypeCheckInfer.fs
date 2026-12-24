@@ -715,8 +715,8 @@ and intrinsicForms : (string list * IntrinsicForm) list =
           else ValueNone)
       // ---- fma(a, b, c): fused multiply-add ----
       // a*b + c rounded ONCE. Plain-call intrinsic, shadowable like abs/complex.
-      // Float64 scalars only (checkExpr against Float64, so a unit-carrying or
-      // integer operand is refused rather than promoted): this is the
+      // Floating scalars only (an integer operand is refused rather than
+      // promoted), with the unit rule of a*b + c (fmaNode): this is the
       // building block of the error-free transformations (TwoProd:
       // `e = fma(a, b, -(a*b))` is the exact rounding error of a*b) that
       // double-double arithmetic is made of, and those are written on plain
@@ -1929,6 +1929,7 @@ and inferCompoundExpr (env: TypeEnv) (dense: Expr) (mask: Expr) : TypeResult<Typ
                      | TExprVar (name, vid, _) -> maskRoot (Set.singleton vid) name vid
                      | _ -> env.Shared.Builder.FreshId()
                  env.Shared.CompoundMaskTokens[cid] <- token
+                 noteMaskedAxes env compoundTy maskArr
                  Ok (mkTyped (TExprCompound (tDense, tMask)) compoundTy)
              | Error msg -> Error (BuiltinArgErr msg))
         | _ -> Error (BuiltinArgErr "compound(dense, mask) expects two array arguments: a dense array and a bool mask covering its leading dimensions")))
@@ -1978,18 +1979,34 @@ and inferSetOpExpr (env: TypeEnv) (expr: Expr) (a: Expr) (b: Expr) : TypeResult<
     inferExpr env a |> Result.bind (fun tA ->
     inferExpr env b |> Result.bind (fun tB ->
         requireArrayArg env tA opName |> Result.bind (fun arrTy ->
-            // Drive inference for the second array too -- both should be
-            // arrays of compatible elem type.
-            requireArrayArg env tB opName |> Result.bind (fun _arrTyB ->
+            requireArrayArg env tB opName |> Result.bind (fun _ ->
+            // Both arrays hold values of ONE element type and unit (G772): a
+            // literal array takes the other's width, as an operand does; the
+            // elements are then compared cell with cell, so nothing converts.
+            adaptArrayLiteralPeers env [ tA; tB ] |> Result.bind (fun adapted ->
+            let tA, tB = match adapted with [ x; y ] -> x, y | _ -> tA, tB
+            let cellsOf (t: TypedExpr) =
+                match env.Shared.Subst.Resolve t.Type with
+                | ArrayElem at -> at.ElemType
+                | _ -> arrTy.ElemType
+            unify env.Shared.Subst (cellsOf tA) (cellsOf tB)
+            |> withUnifyContext $"the elements of the two arrays of {opName}"
+            |> Result.bind (fun () ->
+                let elemA, elemB = cellsOf tA, cellsOf tB
+                // (a bare array adopts the other's unit)
+                let elemTy =
+                    match IR.getUnits (env.Shared.Subst.Resolve elemA), IR.getUnits (env.Shared.Subst.Resolve elemB) with
+                    | None, Some _ -> elemB
+                    | _ -> elemA
                 let resultIdx = {
                     Id = env.Shared.Builder.FreshId(); Rank = 1
                     Extent = IRParam ((if isIntersect then "__isect" else "__union"), 0, IRTNat None)
                     Symmetry = SymNone; Tag = None; IxKind = IxKPlain
                     Kind = SDimension; Dependencies = []
                 }
-                let resultType = mkArrayArrow [resultIdx] arrTy.ElemType None
+                let resultType = mkArrayArrow [resultIdx] elemTy None
                 let texpr = if isIntersect then TExprIntersect (tA, tB) else TExprUnion (tA, tB)
-                Ok (mkTyped texpr resultType)))))
+                Ok (mkTyped texpr resultType)))))))
 
 // contains(A, x) -- membership test. Returns Bool. The value's type
 // must unify with the array's element type; mismatch (e.g., looking
@@ -2161,7 +2178,7 @@ and inferTypedAnnotation (env: TypeEnv) (tyAnno: TypeExpr) (e: Expr) : TypeResul
             else
                 let tb : TypedBinding = {
                     Name = ascName; VarId = ascId; Type = annoTy
-                    Identity = None; IsMutable = false; IsLetMut = false; Value = tE
+                    Identity = None; IsMutable = false; IsLetMut = false; Ascribed = true; Value = tE
                     SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
                 mkTypedSpan (TExprBlock (TStmtLet tb :: (checks |> List.map TStmtExpr),
                                          Some (mkTypedSpan (TExprVar (ascName, ascId, None)) annoTy span)))
@@ -2207,6 +2224,7 @@ and private compoundTargetMayRepeat (env: TypeEnv) (plain: TypedExpr) : bool =
 and private inferAssignOnce (env: TypeEnv) (lhs: Expr) (rhs: Expr) (compound: (BinOpMode * BinOp) option) (v: Expr) (plain: TypedExpr) : TypeResult<TypedExpr> =
     let shared = env.Shared
     let lets = ResizeArray<TypedBinding>()
+    let aliases = System.Collections.Generic.HashSet<IRId>()
     let isArray (t: IRType) = match IR.stripUnits (shared.Subst.Resolve t) with ArrayElem _ -> true | _ -> false
     let repeatable (te: TypedExpr) = Blade.Effects.isRepeatable (effectsOfBody env None te)
     // does the statement itself assign NAME (a block in it: `a(k) += { k = 1; 5 }`)?
@@ -2240,7 +2258,7 @@ and private inferAssignOnce (env: TypeEnv) (lhs: Expr) (rhs: Expr) (compound: (B
         let ty = shared.Subst.Resolve te.Type
         lets.Add {
             Name = name; VarId = shared.Builder.FreshId(); Type = ty
-            Identity = None; IsMutable = isArray ty; IsLetMut = false; Value = te
+            Identity = None; IsMutable = isArray ty; IsLetMut = false; Ascribed = false; Value = te
             SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
         { x with Kind = ExprKind.ExprVar name }
     let rec subscript (x: Expr) : Expr =
@@ -2259,6 +2277,17 @@ and private inferAssignOnce (env: TypeEnv) (lhs: Expr) (rhs: Expr) (compound: (B
         match inferExpr env f with
         | Ok tf -> (match IR.stripUnits (shared.Subst.Resolve tf.Type) with FuncElem _ -> true | _ -> false)
         | Error _ -> true
+    // THE ARRAY IS THE ONE NAMED WHERE THE TARGET IS WRITTEN (formalism 2.4, gap G799): when a call in a
+    // subscript or in the value may assign the name, `a(0) += swp()` reads and stores through a let that
+    // keeps the array (no copy: the let is a second name of its storage).
+    let mayBeRebound (name: string) : bool =
+        match compound, lookupVar name env with
+        | Some _, Some info when info.Assign = MutPassable && isArray info.Type ->
+            let statement = match plain.Kind with TExprBlock (TStmtExpr assign :: _, _) -> assign | _ -> plain
+            let value = match statement.Kind with TExprAssign (_, value) -> value | _ -> statement
+            outerWritesOfBody env env value |> List.exists (fun (_, id) -> id = info.VarId)
+            || (effectsOfBody env None value).Unknown
+        | _ -> false
     let rec target (x: Expr) : Expr =
         match x.Kind with
         | ExprKind.ExprVar _ | ExprKind.ExprQualified _ -> x
@@ -2266,7 +2295,18 @@ and private inferAssignOnce (env: TypeEnv) (lhs: Expr) (rhs: Expr) (compound: (B
         | ExprKind.ExprTupleIndex (y, k) -> { x with Kind = ExprKind.ExprTupleIndex (target y, k) }
         | ExprKind.ExprTyped (y, t) -> { x with Kind = ExprKind.ExprTyped (target y, t) }
         | ExprKind.ExprApp (f, args) when not (isCallee f) ->
-            let f' = target f
+            let f' =
+                match f.Kind with
+                | ExprKind.ExprVar name when mayBeRebound name ->
+                    (match inferExpr env f with
+                     | Ok tf ->
+                         let kept = bindOnce f tf
+                         let last = lets.Count - 1
+                         lets[last] <- { lets[last] with IsMutable = false }
+                         aliases.Add lets[last].VarId |> ignore
+                         kept
+                     | Error _ -> f)
+                | _ -> target f
             { x with Kind = ExprKind.ExprApp (f', args |> List.map subscript) }
         | _ ->
             match inferExpr env x with
@@ -2282,7 +2322,7 @@ and private inferAssignOnce (env: TypeEnv) (lhs: Expr) (rhs: Expr) (compound: (B
     else
         let env' =
             lets |> Seq.fold (fun e b ->
-                if b.IsMutable then bindVarFull b.Name b.VarId b.Type None Assignable (Some b.Value) e
+                if b.IsMutable || aliases.Contains b.VarId then bindVarFull b.Name b.VarId b.Type None Assignable (Some b.Value) e
                 else bindVarSimple b.Name b.VarId b.Type e) env
         let rhs' =
             match compound with
@@ -2603,7 +2643,7 @@ and enumKeyArgTyped (env: TypeEnv) (a: TypedExpr) : TypeResult<TypedExpr> =
         |> Result.map (fun tMap ->
             let tb : TypedBinding = {
                 Name = name; VarId = vid; Type = a.Type
-                Identity = None; IsMutable = false; IsLetMut = false; Value = a
+                Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = a
                 SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
             mkTypedSpan (TExprBlock ([ TStmtLet tb ], Some tMap)) tMap.Type a.Span)
 
@@ -3260,7 +3300,7 @@ and private extentsOfEvaluated (env: TypeEnv) (tArr: TypedExpr) (resultTy: IRTyp
         let id = env.Shared.Builder.FreshId()
         let tb : TypedBinding = {
             Name = name; VarId = id; Type = tArr.Type
-            Identity = None; IsMutable = false; IsLetMut = false; Value = tArr
+            Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = tArr
             SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
         mkTyped (TExprBlock ([ TStmtLet tb ], Some (extentsOf (mkTyped (TExprVar (name, id, None)) tArr.Type)))) resultTy
 
@@ -4252,6 +4292,17 @@ and inferApplySeededKernel (env: TypeEnv) (left: Expr) (right: Expr) : TypeResul
                   | _ -> None)
              | None -> None)
         | _ -> None
+    // The integer EnumIdx the one coordinate of `range<CompoundIdx<m>>` is a
+    // value of (TypeLower.keyedEnumAxes), read off the mask's name (gap G753).
+    let maskedKeyOf (mask: Expr) =
+        match mask.Kind with
+        | ExprKind.ExprVar m ->
+            lookupVar m env |> Option.bind (fun vi ->
+                match env.Shared.Subst.Resolve vi.Type with
+                | ArrayElem { IndexTypes = [ { Rank = 1; Tag = Some n } ] }
+                    when intEnumKeysOfTag env n |> Option.exists (keysArePositions >> not) -> Some n
+                | _ -> None)
+        | _ -> None
     // R3: the R key seed of one operand (`range<R>`, or a named rank-1
     // array of R keys) -- the integer EnumIdx half of the lambda arm's
     // seedOf below, for the named-function wrapper.
@@ -4260,6 +4311,7 @@ and inferApplySeededKernel (env: TypeEnv) (left: Expr) (right: Expr) : TypeResul
             if (intEnumKeysOfTag env n).IsSome then enumValueTypeOf env n else None
         match o.Kind with
         | ExprKind.ExprRange [ TyNamed (n, []) ] -> rTy n
+        | ExprKind.ExprRange [ TyCompoundIdx mask ] -> maskedKeyOf mask |> Option.bind rTy
         | ExprKind.ExprVar v ->
             (match lookupVar v env with
              | Some vi ->
@@ -4289,6 +4341,7 @@ and inferApplySeededKernel (env: TypeEnv) (left: Expr) (right: Expr) : TypeResul
         let seedOf (o: Expr) =
             match o.Kind with
             | ExprKind.ExprRange [ TyNamed (n, []) ] -> enumValueTypeOf env n
+            | ExprKind.ExprRange [ TyCompoundIdx mask ] -> maskedKeyOf mask |> Option.bind (enumValueTypeOf env)
             | ExprKind.ExprVar v ->
                 (match lookupVar v env with
                  | Some vi ->
@@ -6014,9 +6067,14 @@ and checkExprInner (env: TypeEnv) (expected: IRType) (expr: Expr) : TypeResult<T
             match cet with
             | ETComplex64 -> IRTScalar ETFloat32
             | _ -> IRTScalar ETFloat64
+        let unitsOpen =
+            env.InLambdaBody
+            && [ reExpr; imExpr ] |> List.exists (fun part ->
+                match inferExpr env part with
+                | Ok t -> unitsStillOpen env t
+                | Error _ -> false)
         checkExpr env componentTy reExpr |> Result.bind (fun tRe ->
-        checkExpr env componentTy imExpr |> Result.map (fun tIm ->
-            mkTyped (TExprComplexLit (tRe, tIm)) (IRTScalar cet)))
+        checkExpr env componentTy imExpr |> Result.bind (fun tIm -> complexOfParts env unitsOpen cet tRe tIm))
 
     // A 2-tuple checked against a Complex type gets a steering error rather
     // than a generic mismatch: complex values are built with complex(re, im),
@@ -6068,6 +6126,45 @@ and checkExprInner (env: TypeEnv) (expected: IRType) (expr: Expr) : TypeResult<T
 
     | _ ->
         checkExprDefault env expr expected
+
+/// A value checked against a SCALAR of the unit `dst` (an annotated `let`): `bare`
+/// is the scalar's type without the unit. A value that chooses -- an `if`, a
+/// `match`, a block's last expression, the two parts of `complex(re, im)` -- hands
+/// the target to each value it may be, so each is converted, or refused, by its own
+/// unit (G771); everything else is checked bare and converted once.
+and checkIntoUnit (env: TypeEnv) (bare: IRType) (dst: UnitSig) (value: Expr) : TypeResult<TypedExpr> =
+    // TAILCALLS-OFF: grows with the depth of nested expressions; guarded by StackGuard.
+    StackGuard.check "type checking" value.Span
+    let into = checkIntoUnit env bare dst
+    let annotated = IRTUnitAnnotated (bare, dst)
+    match value.Kind with
+    | ExprKind.ExprIf (cond, thenBr, elseBr) ->
+        checkExpr env (IRTScalar ETBool) cond |> Result.bind (fun tCond ->
+        into thenBr |> Result.bind (fun tThen ->
+        into elseBr |> Result.map (fun tElse ->
+            mkTypedSpan (TExprIf (tCond, tThen, tElse)) annotated value.Span)))
+    | ExprKind.ExprMatch (scrutinee, cases) ->
+        matchWith env scrutinee cases annotated (fun caseEnv body -> checkIntoUnit caseEnv bare dst body)
+        |> Result.map (fun tMatch -> { tMatch with Span = value.Span })
+    | ExprKind.ExprBlock (stmts, Some finalExpr) ->
+        inferBlockWith env stmts (Some finalExpr) (fun blockEnv final -> checkIntoUnit blockEnv bare dst final)
+        |> Result.map (fun tBlock -> { tBlock with Span = value.Span })
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar "complex" }, [ re; im ])
+            when (match bare with IRTScalar (ETComplex64 | ETComplex128) -> true | _ -> false)
+                 && (lookupVar "complex" env).IsNone ->
+        let part = IRTScalar (if bare = IRTScalar ETComplex64 then ETFloat32 else ETFloat64)
+        checkIntoUnit env part dst re |> Result.bind (fun tRe ->
+        checkIntoUnit env part dst im |> Result.map (fun tIm ->
+            mkTypedSpan (TExprComplexLit (tRe, tIm)) annotated value.Span))
+    | _ ->
+        checkExpr { env with UnitTarget = Some dst } bare value
+        |> Result.bind (convertScaleTo env "assignment" dst)
+        |> Result.map (fun t ->
+            // (an open value inside a lambda has no unit yet: the written one
+            // stands on the node, and the settled body converts to it)
+            if env.InLambdaBody && (IR.getUnits (env.Shared.Subst.Resolve t.Type)).IsNone then
+                { t with Type = annotated; IdentityBoundary = true }
+            else t)
 
 and checkArrayLitAgainst (env: TypeEnv) (arrTy: IRArrayType) (elems: Expr list) : TypeResult<TypedExpr> =
     let outerIdx = arrTy.IndexTypes.Head
@@ -7018,8 +7115,7 @@ and inferLetBindingValueCore (env: TypeEnv) (binding: Binding) : TypeResult<Type
                 // to do. It stays a fallback, not a replacement: an RHS that
                 // is not an additive binop (a bare variable, a call) still
                 // gets its single conversion here.
-                checkExpr { env with UnitTarget = Some dst } (IR.stripUnits annotTy) binding.Value
-                |> Result.bind (convertScaleTo env "assignment" dst)
+                checkIntoUnit env (IR.stripUnits annotTy) dst binding.Value
         checkedValue |> Result.bind (fun tv ->
             // G190 (a), the ASCRIPTION boundary (Codex design review of C3):
             // `let r: Array<T like RaggedIdx<_>> = d` over a DENSE `d` would
@@ -8270,11 +8366,20 @@ and private generalizableBlockLambdas (env: TypeEnv) (stmts: Stmt list) (finalEx
     if any then Some (List.ofArray marked) else None
 
 and inferBlock env stmts finalExpr (expectedFinal: IRType option) : TypeResult<TypedExpr> =
-    match generalizableBlockLambdas env stmts finalExpr with
-    | None -> inferBlockCore env stmts finalExpr expectedFinal
-    | Some generalized -> inferBlockCore env generalized finalExpr expectedFinal
+    // Push a checking-position expected type into the final expression
+    // so a block that ends in a literal/match arm flexes (bidirectional).
+    inferBlockWith env stmts finalExpr (fun curEnv e ->
+        match expectedFinal with
+        | Some ty -> checkExpr curEnv ty e
+        | None -> inferExpr curEnv e)
 
-and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResult<TypedExpr> =
+/// A block whose last expression `judgeFinal` types, in the block's own scope.
+and inferBlockWith env stmts finalExpr (judgeFinal: TypeEnv -> Expr -> TypeResult<TypedExpr>) : TypeResult<TypedExpr> =
+    match generalizableBlockLambdas env stmts finalExpr with
+    | None -> inferBlockCore env stmts finalExpr judgeFinal
+    | Some generalized -> inferBlockCore env generalized finalExpr judgeFinal
+
+and inferBlockCore env stmts finalExpr (judgeFinal: TypeEnv -> Expr -> TypeResult<TypedExpr>) : TypeResult<TypedExpr> =
     let mutable curEnv = env
     let mutable err : TypeError option = None
     // ResizeArray, not `typedStmts <- typedStmts @ [s]`: the append copied the
@@ -8574,7 +8679,7 @@ and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResu
                     let tb : TypedBinding = {
                         Name = name; VarId = varId
                         Type = (if isDeferredFormer then IRTUnit else tValue.Type)
-                        Identity = identity; IsMutable = (assign <> ReadOnly); IsLetMut = (assign = MutPassable)
+                        Identity = identity; IsMutable = (assign <> ReadOnly); IsLetMut = (assign = MutPassable); Ascribed = binding.Type.IsSome
                         Value = (if isDeferredFormer then mkTyped (TExprLit LitUnit) IRTUnit else tValue)
                         SubBindings = subBindings |> List.map (fun (n, id, ty) -> (n, id, curEnv.Shared.Subst.Resolve ty))
                         Destructure = destructure
@@ -8617,13 +8722,7 @@ and inferBlockCore env stmts finalExpr (expectedFinal: IRType option) : TypeResu
     | None ->
         match finalExpr with
         | Some e ->
-            // Push a checking-position expected type into the final expression
-            // so a block that ends in a literal/match arm flexes (bidirectional).
-            let tFR =
-                match expectedFinal with
-                | Some ty -> checkExpr curEnv ty e
-                | None -> inferExpr curEnv e
-            tFR |> Result.map (fun tF ->
+            judgeFinal curEnv e |> Result.map (fun tF ->
                 mkTyped (TExprBlock (List.ofSeq typedStmts, Some tF)) tF.Type)
         | None -> Ok (mkTyped (TExprBlock (List.ofSeq typedStmts, None)) IRTUnit)
 
@@ -8763,7 +8862,7 @@ and inferForIn (env: TypeEnv) (varName: string) (rangeExpr: Expr) (bodyStmts: St
                                 destructure <- shape)
                             let tb : TypedBinding = {
                                 Name = bName; VarId = bId; Type = tValue.Type
-                                Identity = None; IsMutable = (assign <> ReadOnly); IsLetMut = (assign = MutPassable); Value = tValue
+                                Identity = None; IsMutable = (assign <> ReadOnly); IsLetMut = (assign = MutPassable); Ascribed = false; Value = tValue
                                 SubBindings = subBindings |> List.map (fun (n, id, ty) -> (n, id, bodyEnv.Shared.Subst.Resolve ty))
                                 Destructure = destructure; PostChecks = []; ErasedType = None
                             }

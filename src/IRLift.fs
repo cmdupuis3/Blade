@@ -618,6 +618,37 @@ let bindStageOperand (builder: IRBuilder) (bare: bool) (binds: (IRId * IRType * 
             (binds @ [ (id, ty, IRCompute w) ], IRVar (id, ty))
         | None -> (binds, residual)
 
+/// AN ARRAY GUARD THAT A FOLD READS IN PLACE (gap G791: `reduce(guard(p, m), (+))`),
+/// bare, under `|> compute`, or as a side of a choice: bound to a let of its own and
+/// computed there, as a call's argument is (G331). The fold reads its operand by
+/// name, and no expression renders a guard. A `<$>` stage over one likewise, when it
+/// keeps the type of the cells (a bound stage that changes it is gap G317).
+let private bindGuardOperand (builder: IRBuilder) (binds: (IRId * IRType * IRExpr) list, residual: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    // WALKER: spine -- the sides of a computation down to a guard; default false = "no guard here", safe because the operand then keeps the form it had
+    let rec overGuard (e: IRExpr) =
+        match e with
+        | IRGuard _ -> isArrayGuard e
+        | IRCompute x | IRFunctorMap (_, x) -> overGuard x
+        | IRChoice (a, b) | IRFallback (a, b) -> overGuard a || overGuard b
+        | _ -> false
+    // WALKER: spine -- the array under the stages; default = the node's own type
+    let rec cellUnderStages (e: IRExpr) =
+        match e with
+        | IRCompute x | IRFunctorMap (_, x) | IRGuard (_, x) | IRChoice (x, _) | IRFallback (x, _) -> cellUnderStages x
+        | x -> (match stripUnits (typeOf x) with ArrayElem at -> Some (stripUnits at.ElemType) | _ -> None)
+    let operand =
+        if not (overGuard residual) then None
+        else
+            match arrayStageInPlace residual with
+            | Some (stage, (ArrayElem at as ty)) when cellUnderStages stage = Some (stripUnits at.ElemType) -> Some (stage, ty)
+            | Some _ -> None
+            | None -> arrayWrapperInPlace residual |> Option.map (fun w -> (w, typeOf w))
+    match operand with
+    | Some (w, ty) ->
+        let id = builder.FreshId()
+        (binds @ [ (id, ty, IRCompute w) ], IRVar (id, ty))
+    | None -> (binds, residual)
+
 /// Like `liftChild`, but ALSO hoists a SYNTHESIZED ELEMENTWISE LOOP
 /// APPLICATION -- `IRApp(IRObjectFor ..., [A])`, what an array/scalar
 /// broadcast `x - s` lowers to when TypeCheck's `method_for(A) <@>
@@ -2011,7 +2042,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let arr' = liftExpr lc arr
         let kernel' = liftExpr lc kernel
         let init' = init |> Option.map (liftExpr lc)
-        let (binds, arrFinal) = liftChildIncludingLoopApp builder arr'
+        let (binds, arrFinal) = liftChildIncludingLoopApp builder arr' |> bindGuardOperand builder
         refuseFoldRebindingItsOperand lc [ arrFinal ] (kernel' :: Option.toList init')
         // a seed holding a map is bound before the fold, after the operand's
         // own hoisted lets (operand, then seed: the evaluation order) -- and

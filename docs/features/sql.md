@@ -280,6 +280,9 @@ Full **SQL set semantics** — value-based and deduplicating:
 - `intersect`: distinct values present in both, in first-occurrence order
   **from A**; multiplicity in B is irrelevant (membership only).
 - `union`: distinct values from either; A's first occurrences before B's.
+- Both arrays hold one element type and one unit, scale included. `Int32` with
+  `Int64` is BL3001, km with metres BL3006: convert one array first. A literal
+  array takes the other's width.
 
 Result extent is dynamic (runtime cardinality). Implementation: two-pass
 `unordered_set`. VALUE EQUALITY is the class of §9's key order, in every lane:

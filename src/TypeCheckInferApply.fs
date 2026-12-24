@@ -952,6 +952,7 @@ and functorMapOutputType (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : TypeRe
          (match env.Shared.Subst.Resolve p with
           | IRTInfer _ -> unify env.Shared.Subst p arr.ElemType |> ignore
           | _ -> ())
+         notePinnedParamUnits env (resolveTypedExprDeep env tF) [ arr.ElemType ]
      | _ -> ())
     // (F2: the wrapper's field reads / tuple projections of its now-known
     // parameter take their types before its return is read)
@@ -3101,6 +3102,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                               widthDesc steer))
 
     do! kernelParamUnifyResult
+    let _ = schemaRows |> Option.iter (notePinnedParamUnits env (mkTyped (TExprLambda lambdaInfo) IRTUnit))
     // THE CLAIM CHECK, rows as rows (kernelClaimCheck): the kernel's input
     // ranks are known and its parameters unified with the rows, so a row
     // parameter is sampled as a small array of its rank (Deduce.checkSwapLaw)

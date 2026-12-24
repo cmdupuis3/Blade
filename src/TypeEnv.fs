@@ -896,6 +896,11 @@ and SharedTables() =
     /// that hands that parameter an enclosing generic declaration's own variable
     /// moves the demand onto it (GONumericOperand), judged at each of its calls.
     member val OpenNumericDemands : System.Collections.Generic.Dictionary<int, string * bool> = System.Collections.Generic.Dictionary<int, string * bool>() with get
+    /// Unannotated kernel parameters the body pinned to a bare number while they
+    /// were open (`lambda(x) -> fma(x, 1.0, h)`), with the unit of the cells the
+    /// map hands them (G769): the unit walks read a reference to one here, where
+    /// its type has none.
+    member val PinnedParamUnits : System.Collections.Generic.Dictionary<IRId, UnitSig> = System.Collections.Generic.Dictionary<IRId, UnitSig>() with get
     /// Open parameters of a one-value callee (an alias, a section, a lambda
     /// applied where written) a NUMERIC argument met without binding them
     /// (R10): a later Bool / String / struct argument is refused there instead
@@ -986,6 +991,13 @@ and SharedTables() =
     /// by maps that keep the index, so its Id names the compound everywhere.
     /// Shared by reference.
     member val CompoundMaskTokens : System.Collections.Generic.Dictionary<IRId, IRId> = System.Collections.Generic.Dictionary<IRId, IRId>() with get
+    /// The index type each coordinate of a KEYED index record names, where the
+    /// record does not carry its mask or keys: the masked axes of a
+    /// `compound(dense, mask)`, the free axes of a partial read. By the record's
+    /// EXTENT node, one per construction, which a map over the array hands to its
+    /// result while the Id is renewed. Read through TypeLower.keyedAxisTags (gaps
+    /// G753, G754).
+    member val KeyedAxisTags : System.Collections.Generic.Dictionary<IRExpr, string option list> = System.Collections.Generic.Dictionary<IRExpr, string option list>(HashIdentity.Reference) with get
     /// The binder ids of the MODULE-LEVEL variable lets (checkDecl), the only
     /// binders the stored-alias never-written proof judges: a mask alias is
     /// resolved to its root for CompoundMaskTokens only between two of these

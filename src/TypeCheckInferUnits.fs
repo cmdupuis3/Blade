@@ -160,6 +160,7 @@ and enumKeyMapAst (env: TypeEnv) (e: Expr) : Expr =
 /// unconstrained (the `*`-fold escape hatch); a kernel whose form the walk
 /// cannot read (named function, captured value) is left alone.
 and reduceKernelUnitCheck (env: TypeEnv) (tKernel: TypedExpr) (elemTy: IRType) : TypeResult<unit> =
+    notePinnedParamUnits env (resolveTypedExpr env tKernel) [ elemTy; elemTy ]
     match IR.getUnits (env.Shared.Subst.Resolve elemTy) with
     | Some eu when not (Map.isEmpty (unitNormalize eu).Dims) ->
         let kernelUnits =
@@ -1252,6 +1253,93 @@ and unitRulesForUnaryOp (op: UnaryOp) (u: UnitSig option) : TypeResult<UnitSig o
         requireDimensionless
             $"{name}() argument (a transcendental sums powers of its argument, so it is defined only on dimensionless values; divide by a reference quantity first)"
 
+/// A factor `convertScaleTo` put in: the value, and the unit it was converted
+/// into. Its literal has no span, where a factor the user wrote has one.
+and unitConversionOf (e: TypedExpr) : (TypedExpr * UnitSig) option =
+    match e.Kind with
+    | TExprBinOp (Elementwise, OpMul, inner, { Kind = TExprLit _; Span = s }) when s.StartLine = 0 ->
+        (match IR.getUnits e.Type, IR.getUnits inner.Type with
+         | Some dst, Some src when unitCompatible src dst && not (unitSameScale src dst) -> Some (inner, dst)
+         | _ -> None)
+    | _ -> None
+
+/// An ascribed value as it was before its written type: a variable's own type is
+/// no longer on its node, so the walk reads its unit off the binding.
+and withoutAscription (env: TypeEnv) (e: TypedExpr) : TypedExpr =
+    { e with IdentityBoundary = false; Type = IR.stripUnits (env.Shared.Subst.Resolve e.Type) }
+
+/// The unit of a field read or a tuple projection, off the value it is read from:
+/// the read may have been typed, or pinned, while that value was open.
+and projectionUnits (env: TypeEnv) (e: TypedExpr) : UnitSig option =
+    let resolve = env.Shared.Subst.Resolve
+    let declared =
+        match e.Kind with
+        | TExprField (value, field, _) ->
+            (match IR.stripUnits (resolve value.Type) with
+             | IRTNamed typeName ->
+                 (match lookupTypeDef typeName env with
+                  | Some (TDIStruct (_, _, fields, _)) ->
+                      fields |> List.tryPick (fun (n, t) -> if n = field then IR.getUnits (resolve t) else None)
+                  | _ -> None)
+             | _ -> None)
+        | TExprTupleIndex (value, { Kind = TExprLit (LitInt k) }) ->
+            (match IR.stripUnits (resolve value.Type) with
+             | IRTTuple parts -> List.tryItem (int k) parts |> Option.bind (fun t -> IR.getUnits (resolve t))
+             | _ -> None)
+        | _ -> None
+    declared |> Option.orElseWith (fun () -> IR.getUnits (resolve e.Type))
+
+/// The unit a WRITTEN type gives a value whose own unit the walk computed as
+/// `computed`: the written one. A bare written type drops the unit; another
+/// dimension is refused.
+and ascribedUnits (env: TypeEnv) (written: IRType) (computed: UnitSig option) : TypeResult<UnitSig option> =
+    let declared =
+        match env.Shared.Subst.Resolve written with
+        | ArrayElem at -> IR.getUnits at.ElemType
+        | t -> IR.getUnits t
+    match declared, computed with
+    | Some d, Some c when not (unitCompatible d c) ->
+        if recordProbeEquality d c then Ok declared
+        else Error (UnitMismatch ("assignment", ppUnitSig d, ppUnitSig c))
+    | _ -> Ok declared
+
+/// `fma(a, b, c)` has the unit rule of `a * b + c`.
+and fmaUnits (a: UnitSig option) (b: UnitSig option) (c: UnitSig option) : TypeResult<UnitSig option> =
+    unitRulesForOp OpMul a b |> Result.bind (fun product ->
+        match product, c with
+        | Some p, Some u when not (unitCompatible p u) ->
+            Error (UnitMismatch ("fma(a, b, c), which is a * b + c (the product and the addend)", ppUnitSig p, ppUnitSig u))
+        | _ -> unitRulesForOp OpAdd product c)
+
+/// Inside a lambda body: does the value depend on an unannotated parameter, whose
+/// unit is known only where the lambda is applied? A parameter an earlier use
+/// pinned to a bare number (SharedTables.PinnedParamUnits) counts too.
+and unitsStillOpen (env: TypeEnv) (e: TypedExpr) : bool =
+    let rec readsOpenParam (x: TypedExpr) =
+        // TAILCALLS-OFF: recurses over one expression; guarded by StackGuard.
+        StackGuard.check "type checking" x.Span
+        match x.Kind with
+        | TExprVar (name, _, _) ->
+            (match lookupVar name env |> Option.map (_.Type) with
+             | Some (IRTInfer v) -> env.LambdaParamVars |> List.exists (List.contains v)
+             | _ -> false)
+        | _ -> typedExprChildren x |> List.exists readsOpenParam
+    env.InLambdaBody && (typedExprHasProvisionalUnits env e || readsOpenParam e)
+
+/// `complex(re, im)` at one width. The two parts are one value of one unit
+/// (G774): the imaginary part is converted into the real part's scale, as the
+/// right operand of `+` is.
+and complexOfParts (env: TypeEnv) (unitsOpen: bool) (width: ElemType) (re: TypedExpr) (im: TypedExpr) : TypeResult<TypedExpr> =
+    let unitsOf (t: TypedExpr) = IR.getUnits (env.Shared.Subst.Resolve t.Type)
+    let node (units: UnitSig option) (im: TypedExpr) =
+        let bare = IRTScalar width
+        mkTyped (TExprComplexLit (re, im)) (match units with Some u -> IRTUnitAnnotated (bare, u) | None -> bare)
+    if unitsOpen then Ok (node None im)
+    else
+        match unitsOf re, unitsOf im with
+        | None, u | u, None -> Ok (node u im)
+        | Some u, Some _ -> convertScaleTo env "the two parts of complex(re, im)" u im |> Result.map (node (Some u))
+
 /// Unit-only second pass over a KERNEL BODY, run by buildApplyInfo after
 /// parameter unification has bound the parameter types. The body was
 /// type-inferred while its params were still unresolved inference
@@ -1279,7 +1367,6 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
             else Ok (Some (unitJoin ua ub))
         | Some u, None | None, Some u -> Ok (Some u)
         | None, None -> Ok None
-    let ofType (t: IRType) = IR.getUnits (env.Shared.Subst.Resolve t)
     let elemOfType (t: IRType) =
         match env.Shared.Subst.Resolve t with
         | ArrayElem at -> IR.getUnits at.ElemType
@@ -1287,17 +1374,35 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
     // Walk a subtree only for its ERRORS (mismatched ops inside call args,
     // assignment right-hand sides, conditions), discarding the signature.
     let errorsOnly sub = kernelBodyUnits env bound sub |> Result.map ignore
+    // A binding's unit: its written type's, else its value's.
+    let bindingUnits (b: TypedBinding) (vu: UnitSig option) =
+        if b.Ascribed then ascribedUnits env b.Type vu else Ok vu
     match e.Kind with
-    | TExprLit _ | TExprComplexLit _ -> Ok None
+    // An ascription `(e : Float64<meter>)` of a scalar has the written unit.
+    | _ when e.IdentityBoundary && (IR.stripUnits (env.Shared.Subst.Resolve e.Type)).IsIRTScalar ->
+        kernelBodyUnits env bound (withoutAscription env e) |> Result.bind (ascribedUnits env e.Type)
+    | TExprLit _ -> Ok None
+    | TExprComplexLit (re, im) ->
+        kernelBodyUnits env bound re |> Result.bind (fun ru ->
+        kernelBodyUnits env bound im |> Result.bind (fun iu ->
+        match ru, iu with
+        | Some r, Some i when unitCompatible r i -> Ok ru
+        | _ -> combineBranches "the two parts of complex(re, im)" ru iu))
+    | _ when (unitConversionOf e).IsSome ->
+        let inner, dst = (unitConversionOf e).Value
+        errorsOnly inner |> Result.map (fun () -> Some dst)
     | TExprFma (a, b, c) ->
-        // Dimensionless by construction (inference checks all three against
-        // plain Float64); walk the operands for their own errors only.
-        errorsOnly a |> Result.bind (fun () -> errorsOnly b)
-                     |> Result.bind (fun () -> errorsOnly c)
-                     |> Result.map (fun () -> None)
+        kernelBodyUnits env bound a |> Result.bind (fun ua ->
+        kernelBodyUnits env bound b |> Result.bind (fun ub ->
+        kernelBodyUnits env bound c |> Result.bind (fun uc ->
+        match fmaUnits ua ub uc, unitRulesForOp OpMul ua ub, uc with
+        | Error _, Ok (Some p), Some u when recordProbeEquality p u -> Ok (Some p)
+        | r, _, _ -> r)))
     | TExprVar (_, varId, _) ->
         match Map.tryFind varId bound with
         | Some u -> Ok u
+        | None when (elemOfType e.Type).IsNone && env.Shared.PinnedParamUnits.ContainsKey varId ->
+            Ok (Some (env.Shared.PinnedParamUnits[varId]))
         // ELEMENT-aware, like the TExprIndex / TExprReduce arms below: an
         // ARRAY-typed var carries no TOP-level annotation (`getUnits` only
         // reads IRTUnitAnnotated), so `ofType` reported None for one and a
@@ -1317,6 +1422,11 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
         | Error _, (OpAdd | OpSub | OpMod), Some a, Some b when recordProbeEquality a b -> Ok (Some a)
         | Error _, (OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpMath2 "atan2"), Some a, Some b
             when recordProbeEquality a b -> Ok None
+        // Two scales of one unit: the settled body converts the right operand
+        // (TypeCheckUnitSettle), which a differentiated body cannot.
+        | Ok _, (OpAdd | OpSub | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some a, Some b
+            when unitCompatible a b && not (unitSameScale a b) && Blade.Constraints.inAdBody () ->
+            requireSameScale "an operator inside a differentiated body" a b |> Result.map (fun () -> None)
         | res, _, _, _ -> res))
     | TExprUnaryOp (op, inner) ->
         kernelBodyUnits env bound inner |> Result.bind (fun u ->
@@ -1330,6 +1440,12 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
         kernelBodyUnits env bound thenBr |> Result.bind (fun tu ->
         kernelBodyUnits env bound elseBr |> Result.bind (fun eu ->
         combineBranches "conditional branches" tu eu)))
+    | TExprMatch (scrut, cases) ->
+        errorsOnly scrut |> Result.bind (fun () ->
+            cases |> List.fold (fun acc case ->
+                acc |> Result.bind (fun (sofar: UnitSig option) ->
+                    kernelBodyUnits env bound case.Body |> Result.bind (combineBranches "the arms of this `match`" sofar)))
+                (Ok None))
     | TExprLet (_, varId, value, body) ->
         kernelBodyUnits env bound value |> Result.bind (fun vu ->
         kernelBodyUnits env (Map.add varId vu bound) body)
@@ -1339,6 +1455,7 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
                 match stmt with
                 | TStmtLet binding ->
                     kernelBodyUnits env b binding.Value
+                    |> Result.bind (bindingUnits binding)
                     |> Result.map (fun vu -> Map.add binding.VarId vu b)
                 | TStmtAssign (_, rhs) ->
                     kernelBodyUnits env b rhs |> Result.map (fun _ -> b)
@@ -1420,7 +1537,7 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
         (match elemOfType arr.Type with
          | Some u -> Ok (Some u)
          | None -> kernelBodyUnits env bound arr)
-    | TExprField _ | TExprTupleIndex _ -> Ok (ofType e.Type)
+    | TExprField _ | TExprTupleIndex _ -> Ok (projectionUnits env e)
     // NESTED ELEMENTWISE MAP inside a kernel body (`lambda(w) -> { let e =
     // exp <@> (i * w * ts); ... }`). Without an arm here this fell to the
     // no-claim catch-all, which is why the nested apply's OWN unit check had
