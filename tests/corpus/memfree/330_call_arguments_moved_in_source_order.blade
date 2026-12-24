@@ -1,0 +1,54 @@
+// TEST: A call argument made ahead of the statement keeps its place in the order
+// G682: the array a call makes as an argument gets a let of its own, freed with
+// the step or the function. The let ran ahead of an earlier argument that writes
+// what the call reads, or before a name it changes was read.
+type T = Idx<3>
+type I = Idx<4>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+let mut count: Float64 = 1.0
+function inner(u: A) -> A = method_for(range<I>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function mix(s: Float64, v: A) -> A = method_for(range<I>) <@> lambda(i) -> v(i) + s * 0.25 |> compute
+function bump(u: mut A) -> Float64 = {
+    u(0) = u(0) + 1.0
+    u(0)
+}
+function tick(u: A) -> A = {
+    count = count + 1.0
+    method_for(range<I>) <@> lambda(i) -> u(i) * 0.5 |> compute
+}
+function total_of(u: A) -> Float64 = {
+    let s = reduce(u, (+))
+    s
+}
+// the step IS the call: `bump` writes c, then `inner` reads it
+function stepped(u: A) -> Float64 = {
+    let mut c = method_for(range<I>) <@> lambda(i) -> u(i) |> compute
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | zero :: t -> zero :: u
+        | prefix :: t -> prefix :: mix(bump(c), inner(c))
+    reduce(x((2 : T)), (+))
+}
+// one call down, in a function body
+function nested(u: A) -> Float64 = {
+    let mut c = method_for(range<I>) <@> lambda(i) -> u(i) |> compute
+    total_of(mix(bump(c), inner(c)))
+}
+// a name read before the call that changes it
+function named(u: A) -> Float64 = total_of(mix(count, tick(u)))
+let p = stepped(a)
+let q = nested(a)
+let r = named(a)
+let after = count
+let visits = method_for(range<Trips>) <@> lambda(k) -> stepped(a) + nested(a) + Float64(k) |> compute
+let total = reduce(visits, (+))
+// the last row is [2.25, 1.75, 2.25, 2.75]
+// EXPECT: p = 9.0
+// EXPECT: q = 7.5
+// EXPECT: r = 6.0
+// EXPECT: after = 2.0
+// 40 * 16.5 + 780
+// EXPECT: total = 1440.0

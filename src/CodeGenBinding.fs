@@ -1773,7 +1773,8 @@ and genScalarExprBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
 /// left once: the one pass of a loop's body (genForRangeBinding), with the same
 /// escape analysis and the same per-let owners, so an array the arm computes is
 /// freed at the lambda's end and one that leaves it (a write to an outer name)
-/// is not. (A function body renders its arms with genFuncBody instead.)
+/// is not. (A function body renders its arms with genFuncBody instead.) An array
+/// the arm ends in (a call's, gap G681) leaves it, as a function's result does.
 and genStatementArm (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId, string>) (arm: IRExpr) : string =
     let armCtx = { ctx with VarNames = names; Indent = ctx.Indent + 1 }
     let resultTy = inferExprType arm
@@ -1782,12 +1783,15 @@ and genStatementArm (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId,
     let lets =
         lets @ [ (resultId, final) ]
         |> List.collect (fun (id, v) ->
-            let (hoisted, v') = hoistFreshPoolCallArgs builder v
+            let (hoisted, v') = hoistFreshPoolCallArgs ctx builder v
             hoisted @ [ (id, v') ])
-    let escapes = computeScopeEscapes armCtx LoopScope lets
+    let kind =
+        if Blade.Optimize.holdsNoStorage resultTy then LoopScope
+        else FuncScope (Some (IRVar (resultId, resultTy)))
+    let escapes = computeScopeEscapes armCtx kind lets
     let allocDepth = allocScopeDepth ()
     pushAllocScope SLoop escapes
-    noteLeavingLets (literalsLeavingScope armCtx LoopScope lets)
+    noteLeavingLets (literalsLeavingScope armCtx kind lets)
     try
         let (code, ctxA) =
             lets |> List.fold (fun (accCode, accCtx) (id, value) ->
@@ -1801,7 +1805,7 @@ and genStatementArm (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId,
         let frees = popAllocScopeFrees (indentStr armCtx)
         if Map.containsKey resultId ctxA.DeferredComputations then
             exprError "unevaluated computation used as value - use |> compute"
-        else calledLambda (irTypeToCpp resultTy) (code @ frees @ [ $"{indentStr armCtx}return {localVarName resultId};" ])
+        else calledLambda (statementArmType resultTy) (code @ frees @ [ $"{indentStr armCtx}return {localVarName resultId};" ])
     finally truncateAllocScopeStack allocDepth
 
 /// This emitter's view of deferred binders for the SHARED member-order
@@ -11800,7 +11804,7 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
     // and recycled instead of leaking once per trip.
     let bodyLets =
         bodyLets |> List.collect (fun (id, v) ->
-            let (hv, v') = hoistFreshPoolCallArgs builder v
+            let (hv, v') = hoistFreshPoolCallArgs ctx builder v
             hv @ [(id, v')])
     // E-G5: the TIME loop of a threaded `let rec` step -- one persistent team
     // (or the plain loop behind a census line).
@@ -11861,6 +11865,8 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                 | _ -> declined "the cell loop's shape changed after planning (its last statement is not the planned store)"
     let cfcName = match cellChain with Some (e, _) -> $"__cfc_{e.FoldLetId}" | None -> ""
     let chainBlock = match cellChain with Some _ -> cellEpiBlockR () | None -> 0L
+    // carriers of fresh arrays the body receives and keeps to itself (G640)
+    let memberOwners = ownedReturnMembers bodyLets (IRLit IRLitUnit)
     let allocDepth = allocScopeDepth ()
     pushAllocScope SLoop escapes
     noteLeavingLets (literalsLeavingScope ctx LoopScope bodyLets)
@@ -11897,6 +11903,7 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                     let (code, ctx') =
                         withI64SplitScope (i64SplitInScope () || frontInteriorLoop vid) (fun () ->
                             genBinding { accCtx with Indent = ctx.Indent + 1 } tempBinding builder)
+                    memberOwners |> Map.tryFind id |> Option.iter (registerReturnedMembers ctx'.VarNames tempName (IRVar (id, tempBinding.Type)))
                     // ROW DESTINATION: the result is the trajectory's own row,
                     // nothing to free
                     rowDest |> Option.iter (fun p ->
@@ -11992,7 +11999,7 @@ and genFrontBandPipeline (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
                 declined "band pipeline: the tile no longer ends in unit"
             else
             let tileLets = tileLets |> List.collect (fun (id,v) ->
-                let hv, v = hoistFreshPoolCallArgs builder v
+                let hv, v = hoistFreshPoolCallArgs ctx builder v
                 hv @ [(id, v)])
             let jName, aName = $"__kv{vid}", $"__kv{av}"
             let tileCtx = ctx |> addVarName vid jName |> addVarName av aName

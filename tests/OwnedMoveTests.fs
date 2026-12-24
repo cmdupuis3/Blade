@@ -185,7 +185,7 @@ let runOwnedMoveTests () : BlockResult =
     // returned join's extents table. The pool-reuse plan can hand a leaked pool
     // to a later array, so the count is taken with it on and off.
     // G518 / G519: the rows and arrays a kernel gets from the functions it calls.
-    // G522: a recursion a function returns.
+    // G522: a recursion a function returns. G680: the kernels of any statement.
     for (file, gaps, at40, at4) in
         [ "118_computed_map_kernel_captures_freed.blade", "memfree/118 (G515)", "total = 2540.0", "total = 182.0"
           "120_kernel_rows_and_arrays_made_by_calls_freed.blade", "memfree/120 (G518, G519)", "total = 9670.0", "total = 247.0"
@@ -196,7 +196,11 @@ let runOwnedMoveTests () : BlockResult =
           "129_keyed_maps_outlive_their_source.blade", "memfree/129 (G527)", "total = 48860", "total = 4526"
           // (the printed totals have more digits: the pins stop before the last ones)
           "281_step_kernel_captures_freed.blade", "memfree/281 (G675)", "total = 4561.5686035", "total = 384.156860351"
-          "283_step_block_call_arguments_freed.blade", "memfree/283 (G676)", "total = 54407.407226", "total = 5368.740722" ] do
+          "283_step_block_call_arguments_freed.blade", "memfree/283 (G676)", "total = 54407.407226", "total = 5368.740722"
+          "302_kernels_of_any_statement_free_their_captures.blade", "memfree/302 (G680)", "total = 5530.0", "total = 481.0"
+          "303_kernels_of_array_statements_free_their_captures.blade", "memfree/303 (G680)", "total = 3880.0", "total = 316.0"
+          "305_returned_joins_under_a_name_and_in_a_tuple.blade", "memfree/305 (G515)", "total = 456.0", "total = 31.5"
+          "306_returned_joins_through_an_if_and_controls.blade", "memfree/306 (G515)", "total = 460.0", "total = 40.0" ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail gaps "corpus file not found"
          | Some src ->
@@ -222,7 +226,8 @@ let runOwnedMoveTests () : BlockResult =
           "126_returned_recursion_copy_controls.blade", "memfree/126 (G523): a copy a view or a keeper still needs stays a copy", [ "result = 105.0"; "after = 103.0"; "saved_sum = 9.0" ]
           "128_keyed_arrays_moved_or_chosen.blade", "memfree/128 (G527): moved, chosen and tupled keyed arrays are not freed early", [ "m = 369"; "even = 393"; "odd = 405" ]
           "282_step_kernel_capture_controls.blade", "memfree/282 (G675): what a step's kernel read and something later names stays alive", [ "f2 = 5.9375"; "again = 14.453125"; "sum_kept = 9.84375" ]
-          "284_step_block_call_argument_controls.blade", "memfree/284 (G676): a call argument handed on, kept or ordered is safe", [ "h = 75.9375"; "k = 8.0625"; "o = 11.958984375"; "sum_saved = 4.0625" ] ] do
+          "284_step_block_call_argument_controls.blade", "memfree/284 (G676): a call argument handed on, kept or ordered is safe", [ "h = 75.9375"; "k = 8.0625"; "o = 11.958984375"; "sum_saved = 4.0625" ]
+          "304_kernel_captures_something_later_names.blade", "memfree/304 (G680): a captured array a closure, a tuple or the result still names stays alive", [ "r2 = 3.0"; "q2 = 1.5"; "again = 26.5" ] ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail what "corpus file not found"
          | Some src ->

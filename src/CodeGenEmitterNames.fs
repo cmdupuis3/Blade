@@ -97,7 +97,7 @@ let familyPatterns : string list = [
 /// that ends a string literal continued by `+` must have a row here.
 let builtInSteps : (string * string) list = [
     "__gath", "__gath*_#"           // CodeGenExpr: "__gath" + fnv text + "_" + string i
-    "__rcall", "__rcall*"           // CodeGenExpr: "__rcall" + fnv text
+    "__rcall", "__rcall*"           // CodeGenExpr: "__rcall" + fnv text (and + "_" + string i, an argument's)
     "__omp_maxth", "__omp_maxth*"   // CodeGenLoopNest: "__omp_maxth" + covSfx
     "__omp_seen", "__omp_seen*"
     "__omp_team", "__omp_team*" ]

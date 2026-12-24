@@ -590,6 +590,23 @@ and private applyWrappersToValue (st: InterpState) (env: Env) (staticElem: IRTyp
 /// allocated at the FIRST cell (stageResultElem may need that cell's value);
 /// an empty input allocates from the static or declared type alone.
 and private stageWalk (a: BladeArray) (staticElem: IRType option) (wrappers: IRExpr list) (cellFn: Value -> Value) : BladeArray =
+    match a.Data with
+    | SRagged (rows, lens, offsets) ->
+        // each row has its own length (the inner extent is a placeholder), so the
+        // stage runs row by row; the result keeps the lengths and the grouping
+        let outRows = Array.init rows.Length (fun g ->
+                match A.peelDim a (int64 g) with
+                | VArray row -> stageWalk row staticElem wrappers cellFn
+                | _ -> raise (InterpUnsupported "a stage over a ragged array whose row is no array"))
+        let elemTy =
+            match outRows |> Array.tryFind (fun r -> r.Extents |> Array.forall (fun n -> n > 0L)) with
+            | Some r -> r.ElemType
+            | None -> stageResultElem staticElem wrappers a.ElemType None
+        { ElemType = elemTy
+          IndexTypes = a.IndexTypes
+          Extents = Array.copy a.Extents
+          Data = SRagged (outRows |> Array.map _.Data, Array.copy lens, offsets) }
+    | _ ->
     let rank = a.Extents.Length
     let out : BladeArray option ref = ref None
     let rec walk (level: int) (acc: int64 list) =
@@ -1067,7 +1084,15 @@ and private materializeComposeApply (st: InterpState) (env: Env) (cinfo: Compose
             // they are on the compiled side.
             let r1 = composeStageInputRank (kernelOf o1)
             let r2 = composeStageInputRank (kernelOf o2)
-            if r1 > 0 || r2 > 0 then
+            // (two scalar stages over a RAGGED array too, gap G628: the walk below
+            // reads one inner extent, and each row has its own)
+            let raggedInput =
+                match a.Data with
+                | SRagged _ -> true
+                | _ -> false
+            if raggedInput && not wrappers.IsEmpty then
+                raise (InterpUnsupported "functor-map wrapper over a ragged pipeline")
+            if r1 > 0 || r2 > 0 || raggedInput then
                 let fail (what: string) : 'a = raise (InterpUnsupported $"staged `>>@` over {what}")
                 let srcAt =
                     match typeOf arrExpr with
@@ -1889,8 +1914,17 @@ and private tryRowPeelMap (info: ApplyInfo) : bool =
 /// placeholder inner extent), so `g(0)`, `reduce(g, +)` and `extents(g)` in
 /// the body all see an ordinary rank-1 row.
 and private materializeRowPeelMap (st: InterpState) (env: Env) (info: ApplyInfo) (wrappers: IRExpr list) : Value =
-    if not (List.isEmpty wrappers) then
-        raise (InterpUnsupported "functor-map wrapper over a row-peel map")
+    // a `<$>` stage is composed into the kernel, as the compiled lane does
+    // before its peel. A kernel that returns a whole ROW is left out: the stage
+    // is a function of one cell.
+    let returnsRow =
+        match info.OutputType with
+        | ArrayElem at ->
+            at.IndexTypes.Length >= 2 && at.IndexTypes |> List.skip 1 |> List.forall (fun ix -> ix.IxKind = IxKPlain)
+        | _ -> false
+    if returnsRow && not wrappers.IsEmpty then
+        raise (InterpUnsupported "functor-map wrapper over a row-peel map of whole rows")
+    let info = applyFunctorWrappers st info wrappers
     let grouped =
         match resolveArraySource st env (info.Arrays[0]) with
         | SReal a -> a

@@ -1,0 +1,37 @@
+// TEST: A returned join bound to a name or put in a tuple is freed by its caller
+// Gap G515, the part left: a join whose length is known only at run time,
+// returned under a name, handed on by a second function, or beside a number in a
+// tuple. The caller freed neither the cells nor the shape table.
+type Trips = Idx<40>
+function span(n: Int64) = {
+    let r = Float64(0..n) * 0.5 |> compute
+    join(r, r, 0)
+}
+function named(n: Int64) = {
+    let r = Float64(0..n) * 0.5 |> compute
+    let j = join(r, r, 0)
+    j
+}
+function handed(n: Int64) = {
+    let j = span(n)
+    j
+}
+function pair(n: Int64) = {
+    let r = Float64(0..n) * 0.5 |> compute
+    let j = join(r, r, 0)
+    (j, n)
+}
+function visit(k: Int64) -> Float64 = {
+    let n = k % 5 + 1
+    let a = named(n)
+    let b = handed(n)
+    let (j, m) = pair(n)
+    reduce(a, (+)) + reduce(b, (+)) + j(1) + Float64(m)
+}
+let first = named(3)
+let one = visit(4)
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> visit(Int64(k)), (+))
+// r is [0, 0.5, ..], so a join of two sums to n(n - 1) / 2
+// EXPECT: first = [0.0, 0.5, 1.0, 0.0, 0.5, 1.0]
+// EXPECT: one = 25.5
+// EXPECT: total = 456.0

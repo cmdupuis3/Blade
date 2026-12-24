@@ -274,10 +274,11 @@ type FreshReturnMember =
 type FreshReturn =
     | NotFresh
     | FreshPool
-    // A literal carrier's ONE fresh array member. This is deliberately not
+    // EVERY array member of a returned tuple or struct literal, each a pool of
+    // its own that no other member names (gap G640). This is deliberately not
     // FreshPool: neither the carrier nor an arbitrary projection owns a pool.
     // Caller admission must prove the carrier and its borrowed reads die here.
-    | FreshMember of FreshReturnMember * IRType
+    | FreshMembers of (FreshReturnMember * IRType) list
 
 /// One tracked allocation, with everything needed to free it recorded at
 /// REGISTRATION time. TemplateArgs in particular is stored verbatim rather than

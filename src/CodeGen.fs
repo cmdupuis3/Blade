@@ -232,6 +232,36 @@ let private withModuleStageCompositions (modul: IRModule) (ctx: CodeGenContext) 
         | IRCompose _ -> { c with StageCompositions = Map.add b.Id b.Value c.StageCompositions }
         | _ -> c)
 
+/// The statements that bind `rv` to the copy of a returned ragged choice
+/// (copiedRaggedChoice): the arm taken by the stored-copy form every other copy of
+/// a ragged array uses; or, where an arm is a call that makes its array (gap
+/// G640), one select whose named arms are each copied inside their own arm.
+let private raggedChoiceCopy (render: IRExpr -> string) (names: Map<IRId, string>) (rv: string) (choice: IRExpr) : string list =
+    let copyOf (name: string) (source: IRExpr) : string list =
+        match inferExprType source with
+        | ArrayElem at ->
+            (match materializeArrayCopyForm emptySubst names name (elemTypeToCpp at.ElemType) source with
+             | Some (copy, _leavesWithValue) -> copy
+             | None -> Blade.Failure.unreachable "function body return" "a two-level ragged array has a stored-copy form")
+        | _ -> Blade.Failure.unreachable "function body return" "a ragged choice is an array"
+    let copies = ref 0
+    // WALKER: evaluator -- the arms raggedChoiceArms admitted (calls, nested ifs, names); default = a name, copied
+    let rec select (e: IRExpr) : string =
+        StackGuard.check "returned ragged choice" Blade.Ast.noSpan
+        match e with
+        | IRIf (c, a, b) -> $"(({render c}) ? {select a} : {select b})"
+        | IRApp _ -> render e
+        | _ ->
+            let name = $"{rv}_c{copies.Value}"
+            copies.Value <- copies.Value + 1
+            $$"""([&]() { {{joinedStmts (copyOf name e)}} return {{name}}; }())"""
+    // WALKER: whitelist -- the nested ifs of the choice; default = the arm itself, a call or not
+    let rec hasCall (e: IRExpr) =
+        match e with
+        | IRIf (_, a, b) -> hasCall a || hasCall b
+        | _ -> e.IsIRAppAt
+    if hasCall choice then [ $"auto {rv} = {select choice};" ] else copyOf rv choice
+
 let rec private genFuncBodyScoped
         (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId, string>) (indent: string)
         (sameCell: SameCellCandidate option)
@@ -289,7 +319,7 @@ let rec private genFuncBodyScoped
     let exprToCpp (names: Map<IRId, string>) (e: IRExpr) : string =
         exprToCppWithArms (fun scope arm ->
             let armCtx = { armBase with VarNames = scope; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren }
-            calledLambda (irTypeToCpp (inferExprType arm)) (genFuncBody armCtx builder scope "" arm)) names e
+            calledLambda (statementArmType (inferExprType arm)) (genFuncBody armCtx builder scope "" arm)) names e
     // Indentation for genApplyCombinator emissions: the function body lives one
     // level deeper than the function declaration's ctx.Indent.
     let bodyIndent = ctx.Indent + 1
@@ -950,28 +980,13 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
             currentTupleChildren <- ctxAfter.TupleChildren
             currentNames <- Map.add id varName currentNames
             code
-        // A proved fresh member of a non-escaping carrier: the carrier owns
-        // one pool, all projected wrappers borrow it until this frame exits.
-        | IRApp _ when Map.containsKey id memberOwners ->
+        // The proved fresh members of a non-escaping carrier: the carrier owns
+        // their pools, all projected wrappers borrow them until this frame exits.
+        | IRApp (fn, _, _) when Map.containsKey id memberOwners ->
             let valStr = exprToCpp currentNames value
             currentNames <- Map.add id varName currentNames
-            let (path, ty) = memberOwners[id]
-            let carrier = IRVar (id, inferExprType value)
-            let memberExpr =
-                match path with
-                | TupleReturnMember i -> IRTupleProj (carrier, i, false)
-                | StructReturnMember f -> IRFieldAccess (carrier, f)
-            let memberName = exprToCpp currentNames memberExpr
-            (match ty with
-             | ArrayElem at when isFreeableSparseArrayType at ->
-                 registerShapedAlloc varName "deallocate_sparse" memberName
-             | ArrayElem at when isTwoLevelRagged at ->
-                 registerShapedAlloc varName "deallocate_ragged_storage" (raggedStorageArgs memberName)
-             | ArrayElem at ->
-                 registerPoolAlloc AllocDense (elemTypeToCpp at.ElemType) (arrayRank at)
-                     "nullptr" (varName + "_extents") memberName None
-             | _ -> ())
-            [$"{indent}auto {varName} = {valStr};"]
+            let extentBinds = registerReturnedMembersAt indent fn currentNames varName (IRVar (id, inferExprType value)) memberOwners[id]
+            [$"{indent}auto {varName} = {valStr};"] @ extentBinds
         // Deterministic deallocation, site 3b: the FUNCTION-BODY twin of
         // site 3 (`let r = f(a)` where the CALLEE allocated the pool).
         // Sparse owns both data and index; dense keeps the nullptr guard.
@@ -1804,12 +1819,37 @@ or return a scalar and materialize at the call site"
             // The ragged choice (gap G625): the arm taken is copied, by the
             // stored-copy form every other copy of a ragged array uses, and the
             // copy leaves with the value.
-            | ArrayElem at when copiedRaggedChoice lets retExpr ->
+            | ArrayElem _ when copiedRaggedChoice lets retExpr ->
                 let rv = $"__ret{builder.FreshId()}"
-                (match materializeArrayCopyForm emptySubst currentNames rv (elemTypeToCpp at.ElemType) retExpr with
-                 | Some (copy, _leavesWithValue) ->
-                     stmts @ (copy |> List.map (fun s -> indent + s)) @ popAllocScopeFrees indent @ [ $"{indent}return {rv};" ]
-                 | None -> Blade.Failure.unreachable "function body return" "a two-level ragged array has a stored-copy form")
+                let copy = raggedChoiceCopy (exprToCpp currentNames) currentNames rv retExpr
+                stmts @ (copy |> List.map (fun s -> indent + s)) @ popAllocScopeFrees indent @ [ $"{indent}return {rv};" ]
+            // A tuple or struct literal with such a choice as a member (gap G640):
+            // the copies, then the literal into a local, then the frees. The other
+            // array members are names that leave with it.
+            | _ when not (copiedRaggedMembers lets retExpr).IsEmpty ->
+                let rv = $"__ret{builder.FreshId()}"
+                let copied = copiedRaggedMembers lets retExpr |> List.mapi (fun i path -> (path, $"{rv}_m{i}"))
+                let choices = ResizeArray<string>()
+                let literal =
+                    replaceReturnedMembers retExpr (fun path ->
+                        copied |> List.tryFind (fun (p, _) -> p = path) |> Option.map (fun (_, name) ->
+                            let choice =
+                                match path, retExpr with
+                                | TupleReturnMember i, IRTuple es -> es[i]
+                                | StructReturnMember f, IRStructLit (_, fs) -> fs |> List.find (fun (g, _) -> g = f) |> snd
+                                | _ -> Blade.Failure.unreachable "function body return" "a copied member of a returned literal"
+                            choices.AddRange (raggedChoiceCopy (exprToCpp currentNames) currentNames name choice)
+                            IRParam (name, 0, inferExprType choice)))
+                let text = nestedTupleReturn (inferExprType retExpr) (exprToCpp currentNames literal) currentTupleChildren
+                for m in handedOnMembers (copied |> List.map fst) retExpr do
+                    let memberText = exprToCpp currentNames m
+                    for n in registeredAllocNames () do
+                        if containsIdentToken memberText n then suppressAllocName n
+                stmts
+                @ (choices |> Seq.map (fun s -> indent + s) |> List.ofSeq)
+                @ [ $"{indent}auto {rv} = {text};" ]
+                @ popAllocScopeFrees indent
+                @ [ $"{indent}return {rv};" ]
             | ArrayElem sat when (returnedInteriorView lets retExpr).IsSome ->
                 let retVarName = $"__ret{builder.FreshId()}"
                 let viewName = retVarName + "_vw"
@@ -2007,9 +2047,9 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
     // Runs before computeScopeEscapes so the minted lets are in its domain.
     let lets =
         lets |> List.collect (fun (id, v) ->
-            let (hv, v') = hoistFreshPoolCallArgs builder v
+            let (hv, v') = hoistFreshPoolCallArgs ctx builder v
             hv @ [(id, v')])
-    let (retHoist, retExpr) = hoistFreshPoolCallArgs builder retExpr
+    let (retHoist, retExpr) = hoistFreshPoolCallArgs ctx builder retExpr
     let lets = lets @ retHoist
     // G190 (e): a body RETURNING a bare range (`function make(n: Int64) =
     // 0..n`) had no rendering (BL7001, "no rule for IRRange in expression
@@ -2037,8 +2077,10 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
         // v = e }`, `[P { v = e |> compute }]`): the field keeps the storage the
         // map is evaluated into, so the literal is bound to a let that owns it
         // and escapes (the literal copies an array's cells, never a struct's).
+        // (one with copied members is evaluated whole before the frees: G640)
         | IRStructLit _ | IRArrayLit _ | IRTuple _
             when not (Map.isEmpty ctx.DeferredComputations)
+                 && (copiedRaggedMembers lets retExpr).IsEmpty
                  && existsIRExpr (function IRStructLit _ -> true | _ -> false) retExpr
                  && existsIRExpr (function IRVar (id, _) -> Map.containsKey id ctx.DeferredComputations | _ -> false) retExpr ->
             let tmp = builder.FreshId()

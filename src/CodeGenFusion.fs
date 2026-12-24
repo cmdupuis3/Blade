@@ -911,7 +911,7 @@ let genComposeApply
     let namedStage (k: IRExpr) = match k with IRVar (id, _) -> Map.containsKey id ctx.VarNames | _ -> false
     let stage2Prelude : IRId list =
         match stageForce, resolvedComposition, info.InputArrays with
-        | Some _, IRComposeObj (o1, o2), [ _ ] ->
+        | Some _, IRComposeObj (o1, o2), [ _ ] when not (isRaggedPipeline info) ->
             let k1 = stageKernelOf o1
             let k2 = stageKernelOf o2
             if namedStage k1 && namedStage k2
@@ -993,8 +993,17 @@ the pipeline is applied where the C++ lane has no capture prelude for its stages
         // materializeComposeApply builds too (buildComposeStageApplyInfo).
         let r1 = composeStageInputRank kernel1
         let r2 = composeStageInputRank kernel2
+        // Two scalar stages over a RAGGED array (gap G628) are two applies as
+        // well: the sweeps below walk an `Array<T, 2>` by its extents, and a
+        // `Ragged<T>` has neither an inner extent nor a dense pool.
+        let raggedInput = isRaggedPipeline info && r1 = 0 && r2 = 0
+        let unaryStage (k: IRExpr) = match resolveCallable k with Some c -> c.Params.Length = 1 | None -> false
         match arrays with
-        | [ src ] when r1 > 0 || r2 > 0 ->
+        | [ _ ] when raggedInput && not (unaryStage kernel1 && unaryStage kernel2) ->
+            (codegenError ctx ind
+                "a pipeline over a ragged array is built from two one-argument stages: force the stages separately \
+(`let s = (o1 >>@ o2) <@> A |> compute` then `object_for(k3) <@> s |> compute`)", ctx)
+        | [ src ] when r1 > 0 || r2 > 0 || raggedInput ->
             let s1Name = $"{name}__s1"
             let s1Id = builder.FreshId()
             let finalOut = match outputType with ArrayElem _ -> Some outputType | _ -> None
@@ -1011,7 +1020,13 @@ the pipeline is applied where the C++ lane has no capture prelude for its stages
                 | _ -> Error "a pipeline over a non-array input"
             match stages with
             | Ok (i1, i2) ->
+                // the first stage's ragged array stays this scope's where the
+                // result leaves it: the result takes no storage of it, only the
+                // operand's static length tables, so it owns itself (setAllocOwner)
+                let owner = currentAllocScope () |> Option.bind _.CurrentOwner
+                if raggedInput then setAllocOwner (Some s1Id)
                 let code1 = genApplyCombinator ctx s1Name i1 builder
+                if raggedInput then setAllocOwner owner
                 let ctx1 = addVarName s1Id s1Name ctx
                 let code2 = genApplyCombinator ctx1 name i2 builder
                 (code1 @ [""] @ code2, ctx1)
@@ -1104,14 +1119,17 @@ the pipeline is applied where the C++ lane has no capture prelude for its stages
                                Symm = "nullptr"; Strict = None; Extents = s1Name + "_extents" } ]
                 @ stageSweep arrName s1Name (directName ctx.VarNames k1 kernel1)
             // Deterministic deallocation, site 5e: the `>>@` two-stage pipeline.
-            // Both stages allocate dense/nullptr under a borrowed extents pointer
-            // (`s1` aliases the input's, `name` aliases `s1`'s), so neither owns
-            // extents, and reverse-registration order frees `name` before `s1` --
-            // the pointer `name.extents` borrows is still live at that moment.
+            // `s1` borrows the input's extents and stays this scope's. The result
+            // has a table of its own: a returned one is a fresh pool
+            // (isFreshPoolFormWith), so the scope frees the input, table included,
+            // and a borrowed pointer would be read after that free (gap G717).
             // `arrRank`/`arrName` are only meaningful for the single-array case.
             let singleArray = match arrays with [_] -> true | _ -> false
             if singleArray then
+                let owner = currentAllocScope () |> Option.bind _.CurrentOwner
+                setAllocOwner (Some (builder.FreshId()))
                 registerPoolAlloc AllocDense s1Elem arrRank "nullptr" (s1Name + "_extents") s1Name None
+                setAllocOwner owner
             // stage 2's deferred captures, forced here: after stage 1's sweep,
             // before stage 2's first cell (G242, the per-stage prelude)
             // (the context the force returns goes back to the caller: the forced
@@ -1121,14 +1139,20 @@ the pipeline is applied where the C++ lane has no capture prelude for its stages
                 match stageForce with
                 | Some force when not stage2Prelude.IsEmpty -> force ctx $"{name}__s2cap" stage2Prelude
                 | _ -> ([], ctx)
+            let (extentsDecl, ownedExtents) =
+                emitExtentsTable ind (name + "_extents") arrRank
+                    [ for d in 0 .. arrRank - 1 ->
+                        match arrays |> List.map inferExprType with
+                        | ArrayElem at :: _ -> extentDimOfArray at s1Name d
+                        | _ -> ($"{s1Name}.extents[{d}]", false) ]
             let s2Code =
                 s2Force @
-                [ $"{ind}const size_t* {name}_extents = {s1Name}.extents;"
-                  arrayAlloc { Ind = ind; Elem = s2Elem; Rank = arrRank; Name = name
+                extentsDecl @
+                [ arrayAlloc { Ind = ind; Elem = s2Elem; Rank = arrRank; Name = name
                                Symm = "nullptr"; Strict = None; Extents = name + "_extents" } ]
                 @ stageSweep s1Name name (directName s2Ctx.VarNames k2 kernel2)
             if singleArray then
-                registerPoolAlloc AllocDense s2Elem arrRank "nullptr" (name + "_extents") name None
+                registerPoolAlloc AllocDense s2Elem arrRank "nullptr" (name + "_extents") name ownedExtents
             (elemTypeErrCode @ s1Code @ [""] @ s2Code, s2Ctx)
         | _ when not (stageEmittable kernelName1 kernel1 && stageEmittable kernelName2 kernel2) ->
             // STAGED EMISSION IS TWO-STAGE (v1), and `IRComposeObj` NESTS. A

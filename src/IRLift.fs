@@ -1647,6 +1647,48 @@ let private storedNamesOf (modul: IRModule) : IRId -> bool =
             stored)
     fun id -> census.Value.Contains id
 
+/// THE CALLS INSIDE AN ARM'S ARRAY (gap G660). `selectIntoBuffer` binds an arm that is
+/// no literal to a name and copies it. Where that value is a row, a field or a member
+/// of a call's result (`grid(x)(0)`, `boxed(x).v`, `pair(x)[0]`), or a call with calls
+/// among its arguments (`f(g(x))`), each such call gets a let of its own in the arm,
+/// so that its array has a statement to be freed at: `let g = grid(x) in g(0)`. The
+/// base of a subscript is evaluated before the subscripts anyway; the arguments of a
+/// call are named only when none of them may write, so no read moves across a write.
+let private nameCalls (lc: LiftContext) (value: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    let holdsArray (e: IRExpr) =
+        match stripUnits (typeOf e) with
+        | ArrayElem _ | IRTTuple _ | IRTNamed _ -> true
+        | _ -> false
+    let named (binds: (IRId * IRType * IRExpr) list, call: IRExpr) =
+        let id = lc.Builder.FreshId()
+        let ty = typeOf call
+        (binds @ [ (id, ty, call) ], IRVar (id, ty))
+    // WALKER: whitelist -- the call a view, a field or a member is taken from, and a call's arguments; default ([], e) = "left as written", safe because the value is then evaluated in its place and only its storage may leak
+    let rec inside (e: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+        StackGuard.check "calls inside an arm" Blade.Ast.noSpan
+        match e with
+        | IRIndex (b, idxs, ident) ->
+            let (binds, b') = from b
+            (binds, IRIndex (b', idxs, ident))
+        | IRFieldAccess (b, field) ->
+            let (binds, b') = from b
+            (binds, IRFieldAccess (b', field))
+        | IRTupleProj (b, i, flat) ->
+            let (binds, b') = from b
+            (binds, IRTupleProj (b', i, flat))
+        | IRApp (IRObjectFor _, _, _) -> ([], e)
+        | IRAppAt (f, args, ty, loc) when not (args |> List.exists lc.MayWrite) ->
+            let parts = args |> List.map from
+            (parts |> List.collect fst, IRAppAt (f, parts |> List.map snd, ty, loc))
+        | _ -> ([], e)
+    // the same, `e` itself named when it is a call that hands back storage
+    and from (e: IRExpr) =
+        match e with
+        | IRApp (IRObjectFor _, _, _) -> ([], e)
+        | IRApp _ when holdsArray e -> named (inside e)
+        | _ -> inside e
+    inside value
+
 /// AN ARRAY LITERAL IN AN ARM (gap G631): `if c then [1.0, 2.0] else xs`. A
 /// literal is a statement in the C++ back end (an allocation and its stores), and
 /// an arm renders as the operand of a ternary, so the literal had no rendering
@@ -1766,9 +1808,10 @@ let private selectIntoBuffer (lc: LiftContext) (expr: IRExpr) : IRExpr option =
                 | (IRVar _ | IRParam _), _ ->
                     positions rest |> List.map (fun ixs -> store (cell @ ixs) (IRIndex (e, ixs, None)))
                 | _ ->
+                    let (calls, value) = nameCalls lc e
                     let id = lc.Builder.FreshId()
                     let name = IRVar (id, typeOf e)
-                    [ IRLet (id, e, inOrder [| for ixs in positions rest -> store (cell @ ixs) (IRIndex (name, ixs, None)) |]) ]
+                    [ wrapLets calls (IRLet (id, value, inOrder [| for ixs in positions rest -> store (cell @ ixs) (IRIndex (name, ixs, None)) |])) ]
             // WALKER: spine -- the same values as armsFit, each replaced by its stores; default = the leaf `fits` admitted
             let rec intoBuffer (e: IRExpr) =
                 match e with
@@ -1820,6 +1863,13 @@ let holdsSelectBuffer (body: IRExpr) : bool =
 [<return: Struct>]
 let (|SelectBufferLet|_|) (e: IRExpr) : IRExpr voption =
     let naming (buf: IRId) (x: IRExpr) = x |> existsIRExpr (fun n -> match n with IRVar (v, _) -> v = buf | _ -> false)
+    // the same, a use through a callable's captures included (existsIRExpr reads no callable)
+    let usedBy (buf: IRId) (x: IRExpr) =
+        naming buf x
+        || x |> existsIRExpr (fun n ->
+            match resolveCallable n with
+            | Some c -> c.Captures |> List.exists (fun cap -> cap.Id = buf)
+            | None -> false)
     let rec rename (buf: IRId) (id: IRId) (x: IRExpr) : IRExpr =
         StackGuard.check "array literal in an arm" Blade.Ast.noSpan
         match x with
@@ -1828,7 +1878,7 @@ let (|SelectBufferLet|_|) (e: IRExpr) : IRExpr voption =
         | ExprShape (children, rebuild) -> rebuild (children |> List.map (rename buf id))
     match e with
     | IRLet (buf, cells, IRLet (u, fill, IRLet (id, IRVar (named, _), body)))
-            when named = buf && isSelectBuffer cells fill && not (naming buf body) ->
+            when named = buf && isSelectBuffer cells fill && not (usedBy buf body) ->
         ValueSome (IRLet (id, cells, IRLet (u, rename buf id fill, body)))
     | IRLet (id, (IRLet _ as value), body) ->
         (match peelLetChain value with

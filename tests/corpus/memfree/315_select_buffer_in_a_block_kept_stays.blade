@@ -1,0 +1,37 @@
+// TEST: Memfree Select Buffer In A Block Kept By A Call Stays
+// Gap G661 controls: the buffer is stored in a module struct, or a name of it is
+// handed back; the arm's own array is named by neither copy.
+type I = Idx<2>
+type A = Array<Float64 like I>
+struct Box { a: A }
+let mut box = Box { a = [0.0, 0.0] }
+let xs: A = [7.0, 8.0]
+function keep(u: A) -> Float64 = {
+    box.a = u
+    u(0)
+}
+function same(u: A) -> A = u
+function stored(k: Int64) -> Float64 = {
+    let r = if k > 0 then {
+        let a: A = if k > 1 then [1.0, 2.0] else [3.0, 4.0]
+        keep(a)
+    } else 0.0
+    r
+}
+function handed(k: Int64) -> Float64 = {
+    let r = if k > 0 then {
+        let a: A = if k > 1 then [1.0, 2.0] else xs
+        let b = same(a)
+        b(0) + a(1)
+    } else 0.0
+    r
+}
+let one = stored(1)
+// EXPECT: one = 3.0
+let two = handed(1)
+// EXPECT: two = 15.0
+let three = handed(2)
+// EXPECT: three = 3.0
+let held = box.a(0) * 10.0 + box.a(1)
+// EXPECT: held = 34.0
+// EXPECT: xs = [7.0, 8.0]

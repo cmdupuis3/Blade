@@ -935,14 +935,13 @@ let runCellEpilogueTests () : BlockResult =
      // Each file's `kernel` allocates and frees EXACTLY the pinned pool counts:
      // every pool freed where the captured `y` is read only by a proved-
      // synchronous kernel slot (031 the return-position fold, 035 an
-     // object_for kernel counted once, 860 a fold let followed by a direct read
-     // of `y`); `y` kept where a closure over it escapes (029 a scalar-
+     // object_for kernel counted once, 859 one kernel in two object_for folds,
+     // both slots (G680), 860 a fold let followed by a direct read of `y`); `y`
+     // kept where a closure over it escapes (029 a scalar-
      // arithmetic tail store, 030 a tail call, 032 a return fold beside a
-     // stored closure, 033 one kernel referenced twice, 034 a writing return
-     // fold kernel, 858 a fold SEED that stores a closure -- each closure
-     // invoked after `kernel` returned) or where the slot is not proved (859
-     // one kernel in two object_for folds: two references, `y` pinned, a
-     // conservative leak; `t` freed). Plain build: the emission + the pinned
+     // stored closure, 033 one kernel also handed to a call that stores it, 034 a
+     // return fold kernel that stores a closure, 858 a fold SEED that stores one
+     // -- each closure invoked after `kernel` returned). Plain build: the emission + the pinned
      // values; BLADE_MEMCHECK=1: ASan clean with the same values.
      for (rel, fname, (wantAllocs, wantFrees), want) in
            [ ("memfree/029_scalar_return_call_stores_closure_keeps_capture.blade", "kernel", (1, 0), [ "r = 120.0"; "v = 60.0" ])
@@ -953,7 +952,7 @@ let runCellEpilogueTests () : BlockResult =
              ("memfree/034_return_fold_writing_kernel_keeps_capture.blade", "kernel", (1, 0), [ "r = 40.0"; "v = 38.0" ])
              ("memfree/035_object_for_kernel_capture_freed.blade", "kernel", (2, 2), [ "k2 = 180.0"; "k3 = 390.0" ])
              ("functions/858_fold_seed_stores_closure_keeps_capture.blade", "kernel", (1, 0), [ "r = 120.0"; "v = 60.0" ])
-             ("functions/859_one_kernel_two_object_for_folds_keeps_capture.blade", "kernel", (2, 1), [ "k2 = 361.0"; "k3 = 781.0" ])
+             ("functions/859_one_kernel_two_object_for_folds_keeps_capture.blade", "kernel", (2, 2), [ "k2 = 361.0"; "k3 = 781.0" ])
              // (1, 1) since compute elision (BLADE_COMPUTE_ELIDE, plan-identity-
              // transpose-compute P3): `t`'s single pointwise consumer `y` reads
              // its map in place, so the kernel owns ONE pool (`y`), freed once;
@@ -970,8 +969,8 @@ let runCellEpilogueTests () : BlockResult =
              ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "kwr", (1, 1), [ "vw = 4.0"; "total = 4300.0" ])
              ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "kwrx", (1, 0), [ "vx = 4.0"; "vc = 32.0" ])
              ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "kesc", (1, 0), [ "re = 59.0"; "ve = 32.0" ])
-             ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "kidxw", (1, 0), [ "ri = 4.0"; "cc = 2" ])
-             ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "krhsw", (1, 0), [ "rr = 4.0"; "cc = 2" ]) ] do
+             ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "kidxw", (1, 1), [ "ri = 4.0"; "cc = 2" ])
+             ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "krhsw", (1, 1), [ "rr = 4.0"; "cc = 2" ]) ] do
          let name = $"""{rel.Substring(0, rel.IndexOf('_'))} (G54 slots): {fname} allocates {wantAllocs}, frees {wantFrees}; values; ASan clean"""
          match srcOf rel with
          | None -> fail name "corpus file not found"

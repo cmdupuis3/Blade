@@ -162,6 +162,23 @@ let private literalCells (value: IRExpr) : (int * int64) option =
         else None
     | _ -> None
 
+/// A value of this type names no array and no function: scalars, and tuples and
+/// structs of those. `arraysToo`: a type whose arrays are allowed, their cells
+/// judged the same way (see blockReleases). A sum type, whose payloads no table here
+/// lists, and a struct that holds itself answer no.
+let private namesNoStorage (arraysToo: bool) (ty: IRType) : bool =
+    let rec go (seen: Set<string>) (t: IRType) =
+        Blade.Optimize.holdsNoStorage t
+        || (match stripUnits t with
+            | ArrayElem at -> arraysToo && go seen at.ElemType
+            | IRTTuple ts -> ts |> List.forall (go seen)
+            | IRTNamed n when not (seen.Contains n) ->
+                (match IR.tryLookupStructFieldsByName n with
+                 | Some fields -> fields |> List.forall (fun (_, f) -> go (seen.Add n) f)
+                 | None -> false)
+            | _ -> false)
+    go Set.empty ty
+
 /// G245 (a): the admission of a kernel-block let `id = value` in `body` (see
 /// Scope.KernelMoves): Some (the admitted rebinding literals) when every use of
 /// `id` is in place or an admitted rebinding, the value is a dense plain array
@@ -267,7 +284,7 @@ let private kernelOwnedLetIn (statement: bool) (id: IRId) (value: IRExpr) (body:
         | IRApp (f, args, _) when args |> List.exists isId
                                   && freshReturnOf f = FreshPool
                                   && (match stripUnits (inferExprType e) with
-                                      | ArrayElem at -> Blade.Optimize.holdsNoStorage at.ElemType
+                                      | ArrayElem at -> namesNoStorage false at.ElemType
                                       | _ -> false)
                                   && not (exprMayRetain e) ->
             // FreshPool (computeFreshReturnFacts) excludes a returned parameter
@@ -297,6 +314,98 @@ let private statementOwnedLet (id: IRId) (value: IRExpr) (body: IRExpr) : bool =
     (match value with IRApp (f, _, _) -> (rowDestPlanOf f).IsNone | _ -> true)
     && kernelOwnedLetIn true id value body = Some []
 
+/// The frees of everything a form allocated for a block's let, in the order the form
+/// lists it: materializedFreeLines, and the kinds only a scope exit freed (gap G267).
+/// None when one of them has no free here, and then nothing is freed. Asked LAST: a
+/// packed pool's arguments may hoist a mask into the file.
+let private allMaterializedFrees (allocs: MaterializedAlloc list) : string list option =
+    let table (owned: string option) = match owned with Some ex -> [ $"delete[] {ex};" ] | None -> []
+    let one (m: MaterializedAlloc) =
+        match m with
+        | MatPool (n, elem, rank, symm, Some strict, owned) ->
+            Some ($"deallocate_strict<typename promote<{elem}, {rank}>::type, {symm}, {strict}>({n}.data, {n}.extents);" :: table owned)
+        | MatPoolSpec (n, spec, elem, rank, symm, extentsName, owned) ->
+            (match deallocArgsFor spec elem rank symm extentsName with
+             | Ok (routine, args) -> Some ($"{routine}<{args}>({n}.data, {n}.extents);" :: table owned)
+             | Error _ -> None)
+        | MatDomain n -> Some [ $"nested_array_utilities::deallocate_sparse({n});" ]
+        | MatRawBuf n -> Some [ $"delete[] {n};" ]
+        | _ -> materializedFreeLines m
+    let lines = allocs |> List.map one
+    if lines.IsEmpty || lines |> List.exists Option.isNone then None
+    else Some (lines |> List.collect Option.get)
+
+/// May the block that binds `id` to storage it allocated itself free it at its end
+/// (gaps G267, G661), however the block uses it -- a view, a second name, an
+/// argument, a kernel's capture? Yes when nothing the block leaves behind can name
+/// the storage:
+///   * the block's value is a statement, or plain data (namesNoStorage);
+///   * the shared retention analysis (gap G221) proves the block stores no
+///     reference to it anywhere that outlives the block. The storage is the
+///     block's own, so a store into one of its cells is private to it;
+///   * no whole assignment re-points `id`, and none hands a name of the block an
+///     array but a literal: an owned move frees what its target holds.
+/// A cell read out of the storage is a COPY of the cell. It can name other arrays
+/// (`struct S { v: A }`) but not this one, whose cells are of its own type; so the
+/// retention question is asked with each such read replaced by its subscripts, and
+/// with a copy-in-place assignment (a std::copy_n, never a pointer) left out.
+let private blockReleases (id: IRId) (body: IRExpr) : bool =
+    let typeIs (p: IRType -> bool) (e: IRExpr) =
+        try p (inferExprType e) with ex when not (Blade.Failure.mustSurface ex) -> false
+    if not (isUnitValue body || typeIs (namesNoStorage false) body) then false else
+    // the names of the block for the storage, a part or a view of it
+    let bases = System.Collections.Generic.HashSet<IRId>([ id ])
+    // WALKER: spine -- a view, member or field down to the name it is of; default false = "not a part of the storage", safe because the read is then judged as it was written, which only declines more
+    let rec rooted (e: IRExpr) =
+        match e with
+        | IRVar (v, _) -> bases.Contains v
+        | IRIndex (b, _, _) | IRTupleProj (b, _, _) | IRFieldAccess (b, _) -> rooted b
+        | _ -> false
+    body |> visitTopDown (fun n ->
+        (match n with
+         | IRLet (v, value, _) when rooted value -> bases.Add v |> ignore
+         | _ -> ())
+        true)
+    let rec copied (e: IRExpr) : IRExpr =
+        e |> rewriteTopDown (fun n ->
+            match n with
+            | IRAssign (target, value) when (copyInPlaceAssign target value).IsSome -> ValueSome (IRLit IRLitUnit)
+            // a store's target stays as written: it is no read
+            | IRAssign (target, value) -> ValueSome (withAssignParts n (target, copied value))
+            | IRIndex (b, idxs, _)
+                when rooted b && not (typeIs (fun t -> match stripUnits t with ArrayElem _ -> true | _ -> false) n)
+                     && typeIs (namesNoStorage true) n -> ValueSome (IRTuple idxs)
+            | _ -> ValueNone)
+    let roots = copied body :: Blade.Optimize.embeddedExtentExprs body
+    let literals = System.Collections.Generic.HashSet<IRId>()
+    for r in roots do
+        iterIRExpr (fun n -> match n with IRLet (v, value, _) when value.IsIRArrayLit -> literals.Add v |> ignore | _ -> ()) r
+    let handsOver (n: IRExpr) =
+        match n with
+        // the storage's own name, a second name or a view of it re-pointed; or the
+        // storage handed whole to another name of the block, which an owned move
+        // would then free a second time (lead's review). A copy in place and a
+        // full cell read are gone from these roots already (`copied`).
+        | IRAssign (LVVar t, _) when bases.Contains t -> true
+        | IRAssign (_, value) when rooted value -> true
+        | IRAssign (LVVar _, IRVar (v, _)) when literals.Contains v -> false
+        | IRAssign (LVVar _, value) -> not (typeIs (namesNoStorage false) value)
+        | _ -> false
+    let retains = retentionCheckerMoving Map.empty
+    not (roots |> List.exists (existsIRExpr handsOver))
+    && not (roots |> List.exists (retains Set.empty (Set.singleton id)))
+
+/// blockReleases for a let of a block, or the let is the target of an admitted owned
+/// move (ownedMoveTarget: whatever pool it holds last dies with the block). Not for
+/// a literal a rebinding frees (Scope.KernelMoves), nor for a pool another array
+/// takes over (the scratch-reuse plan).
+let private blockFreesLet (id: IRId) (value: IRExpr) (body: IRExpr) : bool =
+    not ((kernelMoves ()).ContainsKey id)
+    && not (Blade.OptimizePlans.PoolReuseTable.donors () |> Map.exists (fun reuser donor -> reuser = id || donor = id))
+    && (blockReleases id body
+        || (ownedMoveTarget id value && ownedMoveStaticShape value
+            && (isUnitValue body || (try Blade.Optimize.holdsNoStorage (inferExprType body) with ex when not (Blade.Failure.mustSurface ex) -> false))))
+
 /// The frees of a call's array bound to the C++ name `name`, when the CALLER owns
 /// it; "" when it may be somebody else's. A NotFresh callee may hand back its own
 /// parameter. Whether a use of `name` keeps the array is the caller's question.
@@ -314,7 +423,78 @@ let private ownedCallFree (call: IRExpr) (name: string) : string =
              && not (hasRealSymmetry (buildSymmVec ty)) ->
         let tableFree = if freshReturnOwnsJoinExtents f then $" delete[] {name}.extents;" else ""
         $" deallocate<typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr>({name}.data, {name}.extents);" + tableFree
+    // the arrays a returned tuple or struct literal holds (FreshMembers: every one
+    // of them proved, or none), each freed through the carrier as a function body
+    // frees it (ownedReturnMembers, gap G660). A join member's own shape table is
+    // not freed here (a leak).
+    | IRApp (f, _, _), _ ->
+        (match freshReturnOf f with
+         | FreshMembers members when members |> List.forall (fun (_, ty) -> match ty with ArrayElem _ -> true | _ -> false) ->
+             members
+             |> List.map (fun (path, ty) ->
+                 let member' =
+                     match path with
+                     | TupleReturnMember i -> $"std::get<{i}>({name})"
+                     | StructReturnMember field -> $"{name}.{fieldCppName field}"
+                 match ty with
+                 | ArrayElem at when isFreeableSparseArrayType at -> $" nested_array_utilities::deallocate_sparse({member'});"
+                 | ArrayElem at when isTwoLevelRagged at -> $" nested_array_utilities::deallocate_ragged_storage({raggedStorageArgs member'});"
+                 | ArrayElem at -> $" deallocate<typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr>({member'}.data, {member'}.extents);"
+                 | _ -> "")
+             |> String.concat ""
+         | _ -> "")
     | _ -> ""
+
+/// Is `call` a call whose array the CALLER owns, a temporary nobody can name? (A
+/// planned step's call may hand back the trajectory row it was given,
+/// OptimizeRowDest: not one.)
+let private ownsCallArray (call: IRExpr) : bool =
+    match call with
+    | InlineArrayCall _ ->
+        (match call with IRApp (f, _, _) -> (rowDestPlanOf f).IsNone | _ -> false)
+        && ownedCallFree call "" <> ""
+    | _ -> false
+
+/// The arrays calls make for the ARGUMENTS of a call written in an expression
+/// (`total(make()) + 1.0`, gap G627; a row of one too, `row_sum(make()(1))`): per
+/// argument, the call to bind and the argument read off its name. Such an array is
+/// a C++ temporary no scope registers. A function body and a loop's statements
+/// name theirs first (hoistFreshPoolCallArgs); what reaches this rendering is an
+/// operand, an arm, or the body of a kernel rendered as one expression.
+///
+/// [] keeps the plain call, and the leak: when the outer call may keep an argument
+/// or hand one back (its value holds storage and is no fresh pool of storage-free
+/// cells), returns nothing, or writes into a planned row; and when an argument may
+/// write, since binding one ahead of its siblings would reorder the write. With no
+/// write among them every argument is evaluated once, on the one path the call is
+/// on, and which of several failing ones is reported is not specified.
+let private ownedCallArguments (call: IRExpr) : (IRExpr * (IRExpr -> IRExpr)) option list =
+    let ownedArg (arg: IRExpr) =
+        match arg with
+        | IRApp _ when ownsCallArray arg -> Some (arg, id)
+        | IRIndex ((IRApp _ as made), idxs, ident)
+                when ownsCallArray made
+                     && not (idxs |> List.exists _.IsIRTuple)
+                     && (match stripUnits (inferExprType arg) with ArrayElem _ -> true | _ -> false) ->
+            Some (made, fun op -> IRIndex (op, idxs, ident))
+        | _ -> None
+    match call with
+    | IRApp (IRVar _ as f, args, _) when args |> List.exists (function IRApp _ | IRIndex (IRApp _, _, _) -> true | _ -> false) ->
+        let owned = args |> List.map ownedArg
+        let resultKeepsNone =
+            not (isUnitValue call)
+            && (Blade.Optimize.holdsNoStorage (inferExprType call)
+                || (freshReturnOf f = FreshPool
+                    && (match stripUnits (inferExprType call) with
+                        | ArrayElem at -> namesNoStorage false at.ElemType
+                        | _ -> false)))
+        if owned |> List.exists Option.isSome
+           && resultKeepsNone
+           && (rowDestPlanOf f).IsNone
+           && not (args |> List.exists exprMayWrite)
+           && not (exprMayRetain call) then owned
+        else []
+    | _ -> []
 
 /// `let b = f([3.0, 4.0])` as a statement (gap G646): the lift leaves the
 /// argument's let INSIDE b's value. As one chain, `let t = [..]; let b = f(t)`,
@@ -328,6 +508,46 @@ let private (|HoistedCallLet|_|) (e: IRExpr) : IRExpr voption =
         (match peelLetChain value with
          | (before, (IRApp _ as call)) when ownedCallFree call "" <> "" ->
              ValueSome (wrapLets before (IRLet (id, call, body)))
+         | _ -> ValueNone)
+    | _ -> ValueNone
+
+/// The frees of what a let's value hands its block, when the block owns it and is done
+/// with it at its end: a call's array (a planned step's call aside, see
+/// statementOwnedLet), or the gather of a partial sparse read. "" otherwise.
+let private valueLetFrees (id: IRId) (value: IRExpr) (body: IRExpr) (name: string) : string =
+    let value = match value with IRCompute (IRApp _ as call) -> call | _ -> value
+    let frees =
+        match value with
+        | IRApp (f, _, _) when (rowDestPlanOf f).IsNone -> ownedCallFree value name
+        | GatherTeardown routine -> $" nested_array_utilities::{routine}({name});"
+        | _ -> ""
+    // statementOwnedLet was written for a statement's let, whose body is no value:
+    // in a block that has one, the value must be plain data too (lead's review)
+    let plainBody =
+        isUnitValue body
+        || (try Blade.Optimize.holdsNoStorage (inferExprType body) with ex when not (Blade.Failure.mustSurface ex) -> false)
+    if frees <> "" && ((plainBody && statementOwnedLet id value body) || blockFreesLet id value body) then frees else ""
+
+/// `let a = { let t = sort(xs, k); t } in ..`, and a recursion bound in a block
+/// (`let w = { let buf = ..; ..; buf }`): the storage's own let sits INSIDE a's
+/// value and hands the storage out of it, so no block could free it (gaps G267,
+/// G661). As one chain, `let t = sort(xs, k); let a = t in ..`, the let that
+/// allocates it has the whole block for its body. The values run in the same order;
+/// ids are unique. A value that holds no storage keeps its block, which frees for
+/// itself.
+[<return: Struct>]
+let private (|ChainedLet|_|) (e: IRExpr) : IRExpr voption =
+    let allocates (v: IRExpr) =
+        match v with
+        | IRUninit _ | IRArrayLit _ | IRRange _ | GatherTeardown _ -> true
+        | IRApp _ -> ownedCallFree v "" <> ""
+        | _ -> isStatementShaped v
+    match e with
+    | IRLet (id, (IRLet _ as value), body) when not (isUnitValue value) ->
+        (match peelLetChain value with
+         | (lets, tail) when lets |> List.exists (fun (_, _, v) -> allocates v)
+                             && not (try Blade.Optimize.holdsNoStorage (inferExprType tail) with ex when not (Blade.Failure.mustSurface ex) -> true) ->
+             ValueSome (wrapLets lets (IRLet (id, tail, body)))
          | _ -> ValueNone)
     | _ -> ValueNone
 
@@ -640,10 +860,12 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
          | Some local -> local
          | None -> renderIndexExpr subst names arr indices)
     | IRApp (func, args, _) ->
-        renderAppExpr subst names func args
+        (match ownedCallArguments expr with
+         | [] -> renderAppExpr subst names func args
+         | owned -> bindOwnedCallArguments subst names func args owned)
     | IRBeginPoolScope _ | IRReleasePools _ ->
         exprError "inline lifetime event requires a statement renderer (retained inline must be declined)"
-    | SelectBufferLet chain -> exprToCppCore subst names chain
+    | SelectBufferLet chain | ChainedLet chain -> exprToCppCore subst names chain
     | IRLet (id, value, body) ->
         renderLetExpr subst names id value body
     | IRMethodFor _ -> exprError "loop object used as value"
@@ -920,7 +1142,12 @@ and private renderBinOpExpr (subst: SubstMap) (names: Map<IRId, string>) (op: IR
     // (int32AdaptedLiterals: the 32-bit width on every data model).
     let (la, ra) = int32AdaptedLiterals inferExprType l r
     let lStr = match l with IRLit (IRLitInt n) when la -> int32LiteralToCpp n | _ -> exprToCppCore subst names l
-    let rStr = match r with IRLit (IRLitInt n) when ra -> int32LiteralToCpp n | _ -> exprToCppCore subst names r
+    let rStr =
+        match op, r with
+        | _, IRLit (IRLitInt n) when ra -> int32LiteralToCpp n
+        // it may not run: an arm of a conditional (statementArmsOf)
+        | (IRAnd | IROr), _ -> exprToCppArm subst names r
+        | _ -> exprToCppCore subst names r
     // WRITE ORDER (writeOrderedBinds): C++ leaves the two operands of every
     // operator but `&&` / `||` unsequenced (and a call-shaped rendering --
     // `pow`, `blade_rt::idiv`, a math intrinsic -- is a call); `&&` / `||`
@@ -2610,6 +2837,31 @@ and bindInlineArrayCall (subst: SubstMap) (names: Map<IRId, string>) (retains: b
     let free = if retains then "" else ownedCallFree call cname
     $$"""([&]() { auto {{cname}} = {{text}}; auto __rcres = {{inner}};{{free}} return __rcres; }())"""
 
+/// A CALL WHOSE ARGUMENTS MAKE ARRAYS, in expression position (gap G627): each
+/// array ownedCallArguments names is bound in an IIFE in the call's place, the call
+/// is made over the names, and the arrays are freed once its value is held
+/// (bindInlineArrayCall's shape, one binding per argument position: two equal
+/// spellings are two calls).
+and private bindOwnedCallArguments (subst: SubstMap) (names: Map<IRId, string>) (func: IRExpr) (args: IRExpr list) (owned: (IRExpr * (IRExpr -> IRExpr)) option list) : string =
+    let fnv (t: string) =
+        let mutable h = 2166136261u
+        for c in t do
+            h <- (h ^^^ uint32 c) * 16777619u
+        h.ToString("x8")
+    let bound =
+        List.zip args owned |> List.mapi (fun i (arg, o) ->
+            match o with
+            | None -> (None, arg)
+            | Some (made, over) ->
+                let text = exprToCppCore subst names made
+                let cname = "__rcall" + fnv text + "_" + string i
+                (Some ($"auto {cname} = {text};", ownedCallFree made cname), over (IRParam (cname, 0, inferExprType made))))
+    let binds = bound |> List.choose fst
+    let decls = binds |> List.map fst |> String.concat " "
+    let frees = binds |> List.rev |> List.map snd |> String.concat ""
+    let inner = renderAppExpr subst names func (bound |> List.map snd)
+    $$"""([&]() { {{decls}} auto __rcres = {{inner}};{{frees}} return __rcres; }())"""
+
 /// INLINE PARTIAL SPARSE READS in expression position (a fold, a prodsum or
 /// an extent of `S((k, _))`). Each is an allocating gather, and the consumers
 /// above spell their operand repeatedly -- a fold at every element read -- so
@@ -2673,9 +2925,9 @@ and bindInlineGathers (subst: SubstMap) (names: Map<IRId, string>) (retains: boo
 /// cell. The copy is FREED at the scope's end only when it provably dies
 /// there: the scope's value holds no storage and every use of the name is a
 /// full element read / write, an extent, or an argument of a call that keeps no
-/// storage and returns none (`exprMayRetain`) -- no view, no rebinding. Otherwise it is left to the IIFE leak convention
-/// (materializeInlineForm's expression-position consumers): never a
-/// dangling read.
+/// storage and returns none (`exprMayRetain`), or blockReleases proves that the
+/// block leaves no name of it behind -- no rebinding. Otherwise it is left to the
+/// IIFE leak convention: never a dangling read.
 // WALKER: spine -- copies an assignable kernel-local let mut c = G of a supported stored array; the effect visitor flags every IRAssign, call (IRApp view covers IRAppAt) and callable reference; defaults keep the plain binding exactly where the interpreter aliases
 and kernelLetCopy (subst: SubstMap) (names: Map<IRId, string>) (id: IRId) (value: IRExpr) (body: IRExpr) : (string list * string list) option =
     match value with
@@ -2731,18 +2983,8 @@ and kernelLetCopy (subst: SubstMap) (names: Map<IRId, string>) (id: IRId) (value
                             | IRVar (j, _) when j = id -> false
                             | ExprShape (children, _) -> children |> List.forall elementOnly
                         let frees =
-                            if scalarBody && (elementOnly body || ownedMoveTarget id value) then
-                                allocs |> List.collect (fun m ->
-                                    match m with
-                                    | MatDomain n -> [ $"nested_array_utilities::deallocate_sparse({n});" ]
-                                    | MatRaggedPool (n, pool) -> [ $"nested_array_utilities::deallocate_ragged_storage({n}.data, {pool});" ]
-                                    | MatPoolSpec (n, spec, elem, rank, symm, extentsName, ownedExtents) ->
-                                        (match deallocArgsFor spec elem rank symm extentsName with
-                                         | Ok (routine, args) ->
-                                             [ $"{routine}<{args}>({n}.data, {n}.extents);" ]
-                                             @ (match ownedExtents with Some ex -> [ $"delete[] {ex};" ] | None -> [])
-                                         | Error _ -> [])
-                                    | _ -> [])
+                            if (scalarBody && (elementOnly body || ownedMoveTarget id value)) || blockFreesLet id value body then
+                                allMaterializedFrees allocs |> Option.defaultValue []
                             else []
                         Some (stmts, frees)
                     | None -> None
@@ -2799,8 +3041,8 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
                 lazy (inferInlineElemTypeStr "IRLet inline form" form)
             match materializeInlineForm subst names ((localVarName id)) (inlineElemTypeStr value) value with
             // Expression position: the materialization is spliced into an IIFE, so
-            // there is no statement scope whose exit could carry a free. Drop the
-            // descriptors (unchanged pre-existing leak).
+            // there is no statement scope whose exit could carry a free. The block
+            // frees what it is proved to be done with, and drops the rest (a leak).
             | Some (preludeStmts, allocs) ->
                 let prelude = joinedStmts preludeStmts
                 // G245 (a): an admitted rebinding literal records its frees for the
@@ -2815,6 +3057,9 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
                     | [ Some fl ], Some admitted
                         when not (isUnitValue body) && admitted |> List.forall (fun r -> not ((kernelMoves ()).ContainsKey r)) ->
                         Some (fl, admitted)
+                    // any other form, and any other use the block outlives (gap G267)
+                    | _ when not (isUnitValue body) && blockFreesLet id value body ->
+                        allMaterializedFrees allocs |> Option.map (fun fl -> (fl, []))
                     | _ -> None
                 match owned with
                 | Some (frees, admitted) ->
@@ -2832,7 +3077,8 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
                 // a statement body (an assignment of the materialized value, gap
                 // G227) is RENDERED, never dropped as a no-op
                 if isUnitValue body then
-                    $$"""([&]() { {{prelude}} {{(renderUnitStmts subst names' body)}} }())"""
+                    let frees = if blockFreesLet id value body then allMaterializedFrees allocs |> Option.defaultValue [] else []
+                    $$"""([&]() { {{([ prelude; renderUnitStmts subst names' body ] @ frees |> String.concat " ")}} }())"""
                 else
                     $$"""([&]() { {{prelude}} return {{(exprToCppCore subst names' body)}}; }())"""
             | None ->
@@ -2856,7 +3102,7 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
                     // Unit-typed but effectful tail (assignment / for-in as the
                     // block's last statement): emit its statement form rather
                     // than a `return` of a statement expression.
-                    $$"""([&]() { auto {{(localVarName id)}} = {{valStr}}; {{(renderUnitStmts subst names' b)}} }())"""
+                    $$"""([&]() { auto {{(localVarName id)}} = {{valStr}}; {{(renderUnitStmts subst names' b)}}{{valueLetFrees id value b (localVarName id)}} }())"""
                 | _ ->
                     let bodyStr = exprToCppCore subst names' body
                     match value, stripUnits (inferExprType value) with
@@ -2876,7 +3122,11 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
                         let tableFree = if freshReturnOwnsJoinExtents f then $" delete[] {v}.extents;" else ""
                         $$"""([&]() { auto {{v}} = {{valStr}}; auto __r{{id}} = {{bodyStr}}; deallocate<typename promote<{{(elemTypeToCpp at.ElemType)}}, {{(arrayRank at)}}>::type, nullptr>({{v}}.data, {{v}}.extents);{{tableFree}} return __r{{id}}; }())"""
                     | _ ->
-                    $$"""([&]() { auto {{(localVarName id)}} = {{valStr}}; return {{bodyStr}}; }())""")
+                    // ... or any other use of it the block outlives (gap G267)
+                    let v = localVarName id
+                    match valueLetFrees id value body v with
+                    | "" -> $$"""([&]() { auto {{v}} = {{valStr}}; return {{bodyStr}}; }())"""
+                    | frees -> $$"""([&]() { auto {{v}} = {{valStr}}; auto __r{{id}} = {{bodyStr}};{{frees}} return __r{{id}}; }())""")
 
 
 /// Render a unit-typed side-effecting expression -- a STATEMENT that
@@ -2923,7 +3173,7 @@ and renderUnitStmts (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) 
         let simd =
             if frontInteriorLoop vid then "\nBLADE_IVDEP\n" else ""
         simd + $$"""for (int64_t {{varName}} = {{loStr}}; {{varName}} < {{hiStr}}; {{varName}}++) { {{bodyStmts}} }"""
-    | SelectBufferLet chain | HoistedCallLet chain -> $"{{ {renderUnitStmts subst names chain} }}"
+    | SelectBufferLet chain | HoistedCallLet chain | ChainedLet chain -> $"{{ {renderUnitStmts subst names chain} }}"
     | IRLet (letId, value, body) ->
         // Statement-position let chain (a nested block): declare non-unit
         // values, splice unit statements, continue down the chain. Inline
@@ -2940,7 +3190,7 @@ and renderUnitStmts (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) 
                 match materializeInlineForm subst names ((localVarName letId)) (lazy (inferInlineElemTypeStr "statement-position let" value)) value with
                 // Inline statement TEXT for an enclosing IIFE: no scope exit, so
                 // a let that owns its array frees it after its body's statements
-                // (gap G646) and any other drops the frees, as renderLetExpr does.
+                // (gaps G646, G267) and any other drops the frees, as renderLetExpr does.
                 | Some (prelude, allocs) ->
                     // G245 (a): an admitted rebinding literal bound in statement
                     // position records its frees for the assignment that consumes
@@ -2953,6 +3203,8 @@ and renderUnitStmts (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) 
                         match allocs |> List.map materializedFreeLines with
                         | [ Some fl ] when not ((kernelMoves ()).ContainsKey letId) && statementOwnedLet letId value body ->
                             String.concat " " fl
+                        | _ when blockFreesLet letId value body ->
+                            allMaterializedFrees allocs |> Option.defaultValue [] |> String.concat " "
                         | _ -> ""
                     (joinedStmts prelude, frees)
                 | None ->
@@ -2961,7 +3213,7 @@ and renderUnitStmts (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr) 
                     | Some (copyStmts, fr) -> (copyStmts |> String.concat " ", fr |> String.concat " ")
                     | None ->
                         let v = localVarName letId
-                        let frees = if statementOwnedLet letId value body then (ownedCallFree value v).TrimStart() else ""
+                        let frees = (valueLetFrees letId value body v).TrimStart()
                         ($"auto {v} = {(exprToCppCore subst names value)};", frees)
         [valueStmt; renderUnitStmts subst names' body; frees]
         |> List.filter (fun s -> s <> "")
