@@ -1025,17 +1025,17 @@ laws):
 | force 1/r | 12/0/0/0 | 11/0/0/1 | 12/0/0/0 | 11/0/0/1 | 12/0/0/0 |
 | Plummer | 4/1/7/0 | 6/0/5/1 | 12/0/0/0 | 2/1/8/1 | 7/0/5/0 |
 | flattened | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 | 12/0/0/0 |
-| Kepler in a uniform field | 10/0/0/2 | 10/0/0/2 | 11/0/0/1 | 10/0/0/2 | 11/0/0/1 |
+| Kepler in a uniform field | 11/0/0/1 | 10/0/0/2 | 11/0/0/1 | 10/0/0/2 | 11/0/0/1 |
 | *not in the list:* quadrupole, 15% | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 |
 | *not in the list:* no symmetry | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 |
-| *not in the list:* quadrupole, 1% | 0/3/0/9 | 0/0/0/12 | 0/0/0/12 | 0/9/0/3 | 0/6/0/6 |
+| *not in the list:* quadrupole, 1% | 0/3/1/8 | 0/1/0/11 | 0/0/0/12 | 0/9/0/3 | 0/6/1/5 |
 | *not in the list:* fading swirl | 0/0/0/12 | 0/0/0/12 | 0/0/0/12 | 0/2/0/10 | 0/0/0/12 |
 | *not in the list:* Yukawa | 0/8/0/4 | 0/3/0/9 | 0/0/0/12 | 0/11/0/1 | 0/6/1/5 |
 | *not in the list:* halo (NFW) | 0/8/4/0 | 0/9/2/1 | 0/10/2/0 | 0/9/2/1 | 0/9/3/0 |
-| *not in the list:* bulge (Hernquist) | 0/10/2/0 | 0/10/1/1 | 0/11/0/1 | 0/7/4/1 | 0/10/2/0 |
+| *not in the list:* bulge (Hernquist) | 0/10/2/0 | 0/11/0/1 | 0/11/0/1 | 0/9/2/1 | 0/10/2/0 |
 
 The correction test halves the wrong verdicts where there is something to find:
-on the same seeds, Yukawa, swirl and the 1% quadrupole are wrongly accepted in 48
+on the same seeds, Yukawa, swirl and the 1% quadrupole are wrongly accepted in 49
 of 180 runs with it and 94 without.
 
 **The halo and the bulge are not failures of the test.** At the radii covered (0.7
@@ -1045,7 +1045,31 @@ comes with the precision of the force itself, computed for any smooth force of
 that symmetry, and the radii it holds for. Over 176
 accepted laws at (0.01, 10) and (0.03, 25), right and wrong together, the true
 force was within one such error in 157 and within two in all. The error is 0.3%
-to 2.4% on average, depending on the law and the noise.
+to 2.4% on average, depending on the law and the noise. (These counts, and the 94 above,
+predate a fix to the trajectory fit that moved the table by a run or two per cell.)
+
+**Which orbits to measure next.** One as near the center and one as far out as you
+can, not more of the same. The effect of adding orbits to 10 at σ = 0.01, with starts
+allowed from radius 0.5 to 4 and 12 new seeds per law:
+
+| added | wrong law accepted, of 12: Yukawa / halo / bulge | right law named, of 48: Kepler, Plummer, flattened, uniform field |
+|---|---|---|
+| nothing | 4 / 11 / 9 | 44 |
+| two more like the others | 3 / 10 / 10 | 47 |
+| one near | 4 / 8 / 5 | 48 |
+| one far | 2 / 3 / 6 | 48 |
+| one near, one far | 3 / 0 / 7 | 48 |
+| two chosen by calculation | 0 / 1 / 11 | 48 |
+
+The calculation (`tools/next_orbit.py`) looks for the orbit on which the best law would
+fail most clearly if a competitor were true. Overall it is no better than the simple
+rule, so the example shows only the rule: with one near and one far orbit among its
+10, the Yukawa imitation it had accepted is refused. That is one case; Yukawa is not
+exposed every time, and the bulge stays hard, because two powers imitate it over the
+whole range.
+
+Keep the whole orbit above radius 0.3 or so. Closer in, the integrator's step is too
+coarse for a noise of 0.01, and true laws are refused.
 
 What it does not do:
 
@@ -1053,9 +1077,8 @@ What it does not do:
   at the radii reported. Outside them, imitations go their own way.
 - **It needs the law to be in the list to name it.** `48` needs no list, and about
   ten times the orbits. The two answer different questions.
-- **A true law is refused now and then**: 14 of 300 runs. Five of them are the
-  price of the correction test, eight are one noise draw that the laws share, and
-  one is a failed search for the axis.
+- **A true law is refused now and then**: 13 of 300 runs. Five of them are the
+  price of the correction test, eight are one noise draw that the laws share.
 - **Symmetry is not what makes the fit possible when the axes are known.** In
   trials, a list of 84 terms with no symmetry imposed also found Kepler, Plummer
   and the flattened force from 10 orbits, in coordinates along their axes. In a
@@ -1073,4 +1096,4 @@ powershell examples/physics/tools/validate_examples.ps1   # all EXPECT pins
 
 Run on the Release build (`bin/Release`); the deep `dist_map` chains overflow
 the Debug stack. `tools/validate_examples.ps1` checks every example against
-its pins (717 EXPECTs across 49 files).
+its pins (718 EXPECTs across 49 files).

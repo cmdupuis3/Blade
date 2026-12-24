@@ -37,6 +37,10 @@ def orbits(n, law, rng, samples=100, sub=20):
     v -= x * (v * x).sum(1, keepdims=True) / (x**2).sum(1, keepdims=True)
     v /= np.linalg.norm(v, axis=1, keepdims=True)
     v *= np.sqrt(np.abs((accel(x, law) * x).sum(1, keepdims=True))) * rng.uniform(0.85, 1.15, (n, 1))
+    return fly(x, v, law, samples, sub)
+
+
+def fly(x, v, law, samples=100, sub=20):
     out, h = [], DT / sub
     for _ in range(samples):
         out.append(x)

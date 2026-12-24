@@ -228,7 +228,7 @@ function place(f: Field) -> Array<Int64 like Cen> = {
 struct Fit { at: Array<Int64 like Cen>, level: Float64, noise2: Float64, weights: Array<Float64 like D, Cen>, prior: Square, normal: Square }
 function fit(f: Field, y: Array<Float64 like D, Idx<10000>>) -> Fit = {
     let at = place(f)
-    let design: Array<Float64 like Cen, Idx<10000>> = method_for(range<Cen>) <@> lambda(c) -> {
+    let design: Array<Float64 like Cen, Idx<10000>> = method_for(range<Cen>) <@> lambda(c) where omp(c: 1) -> {
         let j = at(c)
         let k: Series = method_for(range<Idx<10000>>) <@> lambda(i) -> value(f, Int64(i), j) |> compute
         along(predict, k)
@@ -243,7 +243,7 @@ function fit(f: Field, y: Array<Float64 like D, Idx<10000>>) -> Fit = {
     let (pf, pp) = m.lu(prior)
     let prior_det = logdet(pf)
     let count: Float64 = 29400.0        // 3 coordinates x 100 orbits x (100 samples - 2)
-    let score: Array<Float64 like Idx<9>, Idx<2>> = method_for(range<Idx<9>>) <@> lambda(n) -> {
+    let score: Array<Float64 like Idx<9>, Idx<2>> = method_for(range<Idx<9>>) <@> lambda(n) where omp(n: 1) -> {
         let la = Float64(10.0) ^ (0.5 * Float64(n) - 4.0)
         let h: Square = la * prior + g
         let (hf, hp) = m.lu(h)
@@ -275,11 +275,11 @@ function force_at(f: Field, g: Fit, i: Int64) -> Array<Float64 like Idx<4>, D> =
 struct Belief { z: Array<Float64 like Idx<anchors>, D>, mean: Array<Float64 like Idx<4 * anchors>, D>, post: Post, prior: Post }
 function sandwich(phi: Array<Float64 like Idx<4 * anchors>, Cen>, a: Square, scale: Float64) -> Post = {
     let factor = m.lu(a)
-    let s: Array<Float64 like Idx<4 * anchors>, Cen> = method_for(phi) <@> lambda(p: Array<Float64 like Cen>) -> {
+    let s: Array<Float64 like Idx<4 * anchors>, Cen> = method_for(phi) <@> lambda(p: Array<Float64 like Cen>) where omp(p: 1) -> {
         let x: Array<Float64 like Cen> = m.lu_solve(factor, p)
         x
     } |> compute
-    method_for(phi, s) <@> lambda(p: T^1, q: T^1) -> scale * prodsum(p, q) |> compute
+    method_for(phi, s) <@> lambda(p: T^1, q: T^1) where omp(p: 1) -> scale * prodsum(p, q) |> compute
 }
 function believe(y: Array<Float64 like D, Idx<10000>>) -> Belief = {
     let x = smooth(y)
@@ -288,7 +288,7 @@ function believe(y: Array<Float64 like D, Idx<10000>>) -> Belief = {
     let flat = Field { x = x, len = 0.8 * one, size = one, dlen = none, dsize = none }
     let first = fit(flat, y)
     // second pass: shorter length and larger size where the first force is large
-    let rough: Array<Float64 like Idx<10000>, Idx<4>, D> = method_for(range<Idx<10000>>) <@> lambda(i) -> force_at(flat, first, Int64(i)) |> compute
+    let rough: Array<Float64 like Idx<10000>, Idx<4>, D> = method_for(range<Idx<10000>>) <@> lambda(i) where omp(i: 1) -> force_at(flat, first, Int64(i)) |> compute
     let f2: Series = method_for(rough) <@> lambda(v: T^2) -> prodsum(v(0), v(0)) |> compute
     let mid = sort(f2, lambda(v) -> v)(5000)
     let size: Series = sqrt(1.0 + f2 / mid)
@@ -304,7 +304,7 @@ function believe(y: Array<Float64 like D, Idx<10000>>) -> Belief = {
     let mean: Array<Float64 like Idx<4 * anchors>, D> = method_for(phi, g.weights) <@> lambda(p: T^1, q: T^1) -> prodsum(p, q) |> compute
     // The centres cannot represent all of the prior at the anchors. What they miss
     // is unknown, not zero: without it the fit is falsely certain.
-    let blocks: Array<Float64 like Idx<anchors>, Idx<anchors>, Idx<4>, Idx<4>> = method_for(range<Idx<anchors>, Idx<anchors>>) <@> lambda(n, k) -> both(bent, pick(n), pick(k)) |> compute
+    let blocks: Array<Float64 like Idx<anchors>, Idx<anchors>, Idx<4>, Idx<4>> = method_for(range<Idx<anchors>, Idx<anchors>>) <@> lambda(n, k) where omp(n: 1) -> both(bent, pick(n), pick(k)) |> compute
     let scale = g.noise2 / g.level
     let exact: Post = method_for(range<Idx<4 * anchors>, Idx<4 * anchors>>) <@> lambda(p, q) -> scale * blocks(Int64(p) / 4, Int64(q) / 4, Int64(p) % 4, Int64(q) % 4) |> compute
     let post: Post = sandwich(phi, g.normal, g.noise2) + exact - sandwich(phi, g.prior, scale)
@@ -356,7 +356,7 @@ function system(e: Form, m0: Int64, z: Array<Float64 like Idx<anchors>, D>, s: P
                 + (if a == 0 && b == 0 then g(c) * g(d) + g(3 + c) * g(3 + d) + g(6 + c) * g(6 + d) else 0.0)
         } else 0.0, (+)) / slack
     } |> compute
-    method_for(range<Idx<12 * anchors>, Idx<12 * anchors>>) <@> lambda(p, q) -> {
+    method_for(range<Idx<12 * anchors>, Idx<12 * anchors>>) <@> lambda(p, q) where omp(p: 1) -> {
         let row = 4 * (Int64(p) / 12) + Int64(p) % 12 / 3
         let n = Int64(q) / 12
         let c = Int64(p) % 3
@@ -425,7 +425,7 @@ function improve(e: Form, m0: Int64, b: Belief, s: Scale, mu: Cells) -> Form = {
         let on = if j < m0 && o >= m0 then Float64(1.0) else 0.0
         on * pull(e(j), b.z, g(o))
     } |> compute
-    let solved: Array<Float64 like Idx<50>, Idx<12 * anchors>> = method_for(pulled) <@> lambda(p: Cells) -> {
+    let solved: Array<Float64 like Idx<50>, Idx<12 * anchors>> = method_for(pulled) <@> lambda(p: Cells) where omp(p: 1) -> {
         let pa: Cells = method_for(range<Idx<12 * anchors>>) <@> lambda(q) -> {
             let row = 4 * (Int64(q) / 12) + Int64(q) % 12 / 3
             let c = Int64(q) % 3
@@ -508,7 +508,7 @@ function detect(f: Force, sigma: Float64, seed: Int64) -> Finding = {
         | zero -> zero
         | zero :: s0 -> zero :: frame(s.back, 0, s, b.z, mu)
         | prefix :: n -> prefix :: improve(prefix(n - 1), (Int64(n) + 2) / 3, b, s, mu)
-    let scores: Array<Float64 like Idx<6>> = method_for(range<Idx<6>>) <@> lambda(k) -> if Int64(k) == 0 then Float64(0.0) else evidence(walk((3 * Int64(k))), Int64(k), b, mu) |> compute
+    let scores: Array<Float64 like Idx<6>> = method_for(range<Idx<6>>) <@> lambda(k) where omp(k: 1) -> if Int64(k) == 0 then Float64(0.0) else evidence(walk((3 * Int64(k))), Int64(k), b, mu) |> compute
     let order = sort(scores, lambda(v) -> -v)
     let best = reduce(method_for(range<Idx<6>>) <@> lambda(k) -> if scores(k) == order(0) then Int64(k) else 0, (+))
     let e: Form = walk((3 * best))

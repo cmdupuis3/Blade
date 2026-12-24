@@ -139,8 +139,18 @@ def simulate(start, shared, js, sub=2, extra=None, among=None):
     w = np.repeat(shared, n, 0)
     x, v, h, out = start[..., :3].reshape(-1, 3), start[..., 3:].reshape(-1, 3), DT / sub, []
 
-    def f(x):
-        g = np.einsum("nik,nk->ni", terms(x, js, w[:, 2], w[:, 3]), w[:, : len(js)])
+    def f(x):  # the same as `terms` times the constants, written out for speed
+        z = x[:, 2]
+        r2 = np.maximum((x * x).sum(1) + w[:, 2] * z * z + np.maximum(w[:, 3], 0), 1e-3)
+        g = np.zeros_like(x)
+        for i, j in enumerate(js):
+            size = w[:, i] * r2 ** (-0.5 * (j % 7))
+            if j < 7:
+                g += size[:, None] * x
+            elif j // 7 == 2:
+                g += size[:, None] * (x @ MATS[j])
+            else:
+                g[:, 2] += size * z if j < 14 else size
         return g if extra is None else g + np.einsum("nik,nk->ni", corrections(x, g, *among), e)
 
     e = None if extra is None else np.repeat(extra, n, 0)
@@ -160,18 +170,25 @@ def simulate(start, shared, js, sub=2, extra=None, among=None):
     return np.stack([o @ turn(*s[4:]) for o, s in zip(out, shared)])
 
 
-def match(js, free, guess, x, y):
-    """Least squares over the law's constants and every start. Starts first, on the
-    first third of each orbit and then on all of it; then everything."""
-    n, js, free = len(y), np.array(js), np.array(free, bool)
-    f = np.einsum("nik,k->ni", terms(x.reshape(-1, 3), js, guess[2], guess[3]), guess[: len(js)]).reshape(y.shape)
-    line = np.einsum("pt,ntc->npc", np.linalg.pinv(np.vander(np.arange(100) * DT, 2, increasing=True)), y - twice(f))
-    start = np.concatenate([line[:, 0], line[:, 1] - DT / 2 * f[:, 0]], 1)
-    shared, lam, nudge = np.array(guess, float), np.full(n, 1e-3), 1e-5
-    live = np.flatnonzero(free)
-    for it in range(16):
-        horizon, joint = 34 if it < 4 else 100, it >= 8
-        moves = live if joint else live[:0]
+STRETCHES = [17, 30, 55, 100]  # samples of each orbit in view
+
+
+def match(js, free, guess, x, y, start=None):
+    """Least squares over the law's constants and every start. It begins with a short
+    stretch of each orbit and takes a longer one when the noise is all that is left:
+    a wrong phase late in the orbit is otherwise a trap. A `start` from another law
+    that fits skips to the whole orbit."""
+    n, js = len(y), np.array(js)
+    stretch, tries, warm, lam, nudge = 0, 0, 2, 1e-3, 1e-5
+    if start is None:
+        f = np.einsum("nik,k->ni", terms(x.reshape(-1, 3), js, guess[2], guess[3]), guess[: len(js)]).reshape(y.shape)
+        line = np.einsum("pt,ntc->npc", np.linalg.pinv(np.vander(np.arange(20) * DT, 2, increasing=True)), (y - twice(f))[:, :20])
+        start = np.concatenate([line[:, 0], line[:, 1] - DT / 2 * f[:, 0]], 1)
+    else:
+        stretch, warm = 3, 0
+    shared, live, sigma2 = np.array(guess, float), np.flatnonzero(free), (np.diff(y, 6, axis=1) ** 2).mean() / 924
+    while True:
+        horizon, moves = STRETCHES[stretch], live[:0] if warm else live
         s = np.repeat(start[None], 7 + len(moves), 0)
         w = np.repeat(shared[None], len(s), 0)
         for i in range(6):
@@ -186,23 +203,27 @@ def match(js, free, guess, x, y):
         h = jac @ jac.transpose(0, 2, 1)
         g = np.einsum("nit,nt->ni", jac, r)
         a, c = h[:, :6, :6].copy(), h[:, :6, 6:]
-        a[:, range(6), range(6)] *= 1 + lam[:, None]
+        a[:, range(6), range(6)] *= 1 + lam
         solved = np.linalg.solve(a, np.concatenate([c, g[:, :6, None]], 2))
-        step = np.zeros(len(moves))
-        if joint:
-            left = h[:, 6:, 6:].sum(0) - np.einsum("nia,nib->ab", c, solved[:, :, :-1])
-            left[np.diag_indices(len(moves))] += lam[0] * np.diag(h[:, 6:, 6:].sum(0))
-            step = np.linalg.lstsq(left, g[:, 6:].sum(0) - np.einsum("nia,ni->a", c, solved[:, :, -1]), rcond=1e-13)[0]
-        new = start + solved[:, :, -1] - solved[:, :, :-1] @ step
-        w = shared.copy()
+        left = h[:, 6:, 6:].sum(0) - np.einsum("nia,nib->ab", c, solved[:, :, :-1])
+        left[np.diag_indices(len(moves))] += lam * np.diag(h[:, 6:, 6:].sum(0))
+        step = np.linalg.lstsq(left, g[:, 6:].sum(0) - np.einsum("nia,ni->a", c, solved[:, :, -1]), rcond=1e-13)[0] if len(moves) else np.zeros(0)
+        new, w = start + solved[:, :, -1] - solved[:, :, :-1] @ step, shared.copy()
         w[moves] += step
-        q = simulate(new[None], w[None], js)[0, :, :horizon].reshape(n, -1)
-        was, now = (r**2).sum(1), ((y[:, :horizon].reshape(n, -1) - q) ** 2).sum(1)
-        good = np.full(n, now.sum() < was.sum()) if joint else now < was
-        start = np.where(good[:, None], new, start)
-        if joint and good[0]:
-            shared = w
-        lam = np.where(good, 0.1 * lam, 10 * lam)
+        was, now = (r**2).sum(), ((y[:, :horizon].reshape(n, -1) - simulate(new[None], w[None], js)[0, :, :horizon].reshape(n, -1)) ** 2).sum()
+        better = now < was
+        if better:
+            start, shared = new, w
+        lam = max(0.1 * lam, 1e-7) if better else 10 * lam
+        if warm:
+            warm -= 1
+            continue
+        tries += 1
+        done = better and was - now < 0.05 * sigma2
+        if stretch < 3 and (done or tries >= 8 or min(was, now) < 1.15 * sigma2 * 3 * n * horizon):
+            stretch, tries, lam = stretch + 1, 0, 1e-3
+        elif stretch == 3 and (done or tries >= 24 or lam > 1e6):
+            break
     r = y - simulate(start[None], shared[None], js)[0]
     total = (r**2).sum()
     # left over from a wrong law is smooth in time, noise is not
@@ -286,7 +307,7 @@ def discover(y):
     # a rival is another accepted law that is not the best one with something added
     rivals = [t for t in good[1:] if not set(best[3]) <= set(t[3])]
     axis = Z @ turn(*best[4][4:]) @ f
-    return bool(good), 3 if best[2] < 4 else 1, best, axis, rivals[0] if rivals else None, z, band, radii, f
+    return bool(good), 3 if best[2] < 4 else 1, best, axis, rivals[0] if rivals else None, z, band, radii, f, table
 
 
 def trial(job):
@@ -297,7 +318,7 @@ def trial(job):
     q = np.linalg.qr(rng.normal(size=(3, 3)))[0]
     q *= np.sign(np.linalg.det(q))
     with np.errstate(all="ignore"):
-        fits, group, best, axis, rival, z, band, radii, f = discover(y @ q.T)
+        fits, group, best, axis, rival, z, band, radii, f, _ = discover(y @ q.T)
     truth = TRUTH[law]
     right = truth is not None and (group, best[3], best[2] // 2 % 2 == 1) == truth
     if truth and law == "flattened":

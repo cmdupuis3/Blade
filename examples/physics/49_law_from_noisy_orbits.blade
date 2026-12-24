@@ -29,7 +29,10 @@
 // WHAT IT CANNOT SEE. Two formulas can be the same function at the radii covered.
 // The Yukawa force is accepted here as two powers. The formula is wrong, but the
 // force is right to the half percent claimed. Do not use a law outside its radii.
-// tools/orbit_law.py is an independent numpy version with the sweep.
+// The cure is orbits from elsewhere: with one of the 10 near the center and one far
+// out, the same imitation is refused.
+// tools/orbit_law.py is an independent numpy version with the sweep;
+// tools/next_orbit.py compares ways to choose the next orbits.
 // ============================================================================
 import rand as r
 import math as m
@@ -67,19 +70,23 @@ function advance(s: State, f: Force, h: Float64) -> State = {
     let k4 = rate(s + h * k3, f)
     s + h / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
 }
-// a start at radius 0.8 to 1.5, near circular speed
-function launch(u: Array<Float64 like Idx<5>>, g: Vec, f: Force) -> State = {
+// a start in a random plane: at the given radius and circular speed, or, for radius 0,
+// at a random radius from 0.8 to 1.5 and near circular speed
+function launch(u: Array<Float64 like Idx<5>>, g: Vec, f: Force, radius: Float64) -> State = {
     let e: Vec = [2.8 * u(0) - 1.4, 2.4 * u(1) - 1.2, 1.5 * u(2) - 0.6]
-    let x = (0.8 + 0.7 * u(3)) / sqrt(prodsum(e, e)) * e
+    let size = if radius > 0.0 then radius else 0.8 + 0.7 * u(3)
+    let x = size / sqrt(prodsum(e, e)) * e
     let t = g - prodsum(g, x) / prodsum(x, x) * x
-    let speed = (0.85 + 0.3 * u(4)) * sqrt(abs(prodsum(accel(x, f), x)))
+    let factor = if radius > 0.0 then 1.0 else 0.85 + 0.3 * u(4)
+    let speed = factor * sqrt(abs(prodsum(accel(x, f), x)))
     stack(x, speed / sqrt(prodsum(t, t)) * t)
 }
-function observe(f: Force, sigma: Float64, seed: Int64) -> Track = {
+// near and far: the radii of the last two orbits, 0 for random like the others
+function observe(f: Force, sigma: Float64, seed: Int64, near: Float64, far: Float64) -> Track = {
     let u: Array<Float64 like Idx<10>, Idx<5>> = r.uniform_at(key, seed, 0, [10, 5])
     let g: Array<Float64 like Idx<10>, Idx<3>> = r.normal_at(key, seed + 1, 0, [10, 3])
     let e: Array<Float64 like Idx<30>, Idx<100>> = r.normal_at(key, seed + 2, 0, [30, 100])
-    let s0: Array<Float64 like Idx<10>, Idx<2>, Idx<3>> = method_for(range<Idx<10>>) <@> lambda(o) -> launch(u(o), g(o), f) |> compute
+    let s0: Array<Float64 like Idx<10>, Idx<2>, Idx<3>> = method_for(range<Idx<10>>) <@> lambda(o) -> launch(u(o), g(o), f, if Int64(o) == 8 then near else if Int64(o) == 9 then far else 0.0) |> compute
     let rec path: Array<Float64 like Idx<397>, Idx<10>, Idx<2>, Idx<3>> =
         match path with
         | zero -> zero
@@ -220,7 +227,7 @@ function find_axis(x: Track, y: Track) -> Vec = {
         let q = sqrt(1.0 - z * z)
         [q * cos(p), q * sin(p), z]
     } |> compute
-    let gains: Array<Float64 like Idx<288>> = method_for(range<Idx<288>>) <@> lambda(n) -> {
+    let gains: Array<Float64 like Idx<288>> = method_for(range<Idx<288>>) <@> lambda(n) where omp(n: 1) -> {
         let i = Int64(n)
         gain_at(dirs(i / 12), x, y, trial_kappa(i / 3 % 4), trial_soft(i % 3))
     } |> compute
@@ -243,7 +250,7 @@ function find_axis(x: Track, y: Track) -> Vec = {
                 let e: Vec = d + h * (cos(p) * f(0) + sin(p) * f(1))
                 e / sqrt(prodsum(e, e))
             } |> compute
-            let g: Array<Float64 like Idx<6>> = method_for(near) <@> lambda(e: Vec) -> gain_at(e, x, y, kappa, soft) |> compute
+            let g: Array<Float64 like Idx<6>> = method_for(near) <@> lambda(e: Vec) where omp(e: 1) -> gain_at(e, x, y, kappa, soft) |> compute
             let best = reduce(g, lambda(p, q) -> if p > q then p else q)
             let i = reduce(method_for(range<Idx<6>>) <@> lambda(k) -> if g(k) == best then Int64(k) else 0, (+))
             let better = best > prefix(n - 1, 3)
@@ -313,14 +320,18 @@ function misses(p: Sheet, y: Track, horizon: Int64) -> Miss = method_for(range<I
         if t < horizon then d * d else 0.0
     }, (+)) |> compute
 
-// One damped Gauss-Newton step. The state is the 66 unknowns, then a damping per
-// orbit. Steps 0 to 7 move only the starts, orbit by orbit, and the first four of
-// those see only the first third of the orbit: a wrong phase late in the orbit is
-// otherwise a trap. Later steps move everything.
-type Walk = Array<Float64 like Idx<76>>
-function refine(v: Walk, n: Int64, y: Track, s: Shape) -> Walk = {
-    let horizon = if n < 4 then Int64(34) else Int64(100)
-    let joint = n >= 8
+// One damped Gauss-Newton step over the starts and the constants. The fit begins
+// with a short stretch of each orbit and takes a longer one when the noise is all
+// that is left: a wrong phase late in the orbit is otherwise a trap, above all when
+// it passes close to the center. The first two steps move only the starts.
+// The state: 66 unknowns, then the damping, the stretch in view, the tries on it,
+// the starts-only steps left, and whether the fit is done.
+type Walk = Array<Float64 like Idx<71>>
+let stretches: Array<Int64 like Idx<4>> = [Int64(17), Int64(30), Int64(55), Int64(100)]
+function refine(v: Walk, y: Track, s: Shape, sigma2: Float64) -> Walk = {
+    let stretch = Int64(floor(v(67) + 0.5))
+    let horizon = stretches(stretch)
+    let joint = v(69) < 0.5
     let u: Unknown = method_for(range<Idx<66>>) <@> lambda(i) -> v(i) |> compute
     let p = simulate(u, s)
     let old = misses(p, y, horizon)
@@ -341,8 +352,7 @@ function refine(v: Walk, n: Int64, y: Track, s: Shape) -> Walk = {
             else if i < 60 then blocks(i / 6, 1 + i % 6, k - 53)
             else if k < 60 then blocks(k / 6, 1 + k % 6, i - 53)
             else sums(i - 53, k - 53)
-        let damp = if i != k then 0.0 else 1.0 + v(66 + (if i < 60 then i / 6 else 0))
-        if live(i) && live(k) then (if i == k then plain * damp + 1e-12 else plain) else if i == k then Float64(1.0) else 0.0
+        if live(i) && live(k) then (if i == k then plain * (1.0 + v(66)) + 1e-12 else plain) else if i == k then Float64(1.0) else 0.0
     } |> compute
     let b: Unknown = method_for(range<Idx<66>>) <@> lambda(i0) -> {
         let i = Int64(i0)
@@ -352,39 +362,51 @@ function refine(v: Walk, n: Int64, y: Track, s: Shape) -> Walk = {
     let move: Unknown = m.lu_solve(factor, b)
     let next: Unknown = u + move
     let after = simulate(next, s)
-    let new = misses(after, y, horizon)
-    let all_better = reduce(new, (+)) < reduce(old, (+))
-    let good: Array<Bool like Idx<10>> = method_for(range<Idx<10>>) <@> lambda(o) -> if joint then all_better else new(o) < old(o) |> compute
-    method_for(range<Idx<76>>) <@> lambda(i0) -> {
+    let was = reduce(old, (+))
+    let now = reduce(misses(after, y, horizon), (+))
+    let better = now < was
+    let damping = if !better then 10.0 * v(66) else if v(66) > 0.000001 then 0.1 * v(66) else 0.0000001
+    let tries = v(68) + 1.0
+    let settled = better && was - now < 0.05 * sigma2
+    let longer = joint && stretch < 3 && (settled || tries > 7.5 || (if better then now else was) < 1.15 * sigma2 * 30.0 * Float64(horizon))
+    let done = joint && stretch == 3 && (settled || tries > 23.5 || damping > 1000000.0)
+    method_for(range<Idx<71>>) <@> lambda(i0) -> {
         let i = Int64(i0)
-        if i < 60 then (if good(i / 6) then next(i) else u(i))
-        else if i < 66 then (if joint && all_better then next(i) else u(i))
-        else if good(i - 66) then 0.1 * v(i) else 10.0 * v(i)
+        if i < 66 then (if better then next(i) else u(i))
+        else if i == 66 then (if longer then 0.001 else damping)
+        else if i == 67 then (if longer then v(67) + 1.0 else v(67))
+        else if i == 68 then (if joint && !longer then tries else 0.0)
+        else if i == 69 then (if joint then 0.0 else v(69) - 1.0)
+        else Float64(Int64(done))
     } |> compute
 }
 struct Law { misfit: Float64, smoothness: Float64, found: Unknown }
 function match_orbits(s: Shape, guess: Shared, x: Track, y: Track) -> Law = {
-    // the quick fit also gives each start: what is left after the double integral is a line
+    // the quick fit also gives each start: what is left after the double integral is a
+    // line. Its first 20 samples do, before errors of the double integral build up.
     let f: Track = method_for(range<Idx<30>, Idx<100>>) <@> lambda(i, t) -> {
         let o = Int64(i) / 3 * 3
         pull([x(o, t), x(o + 1, t), x(o + 2, t)], guess, s)(Int64(i) % 3)
     } |> compute
     let line = y - along(f, twice)
-    let v0: Walk = method_for(range<Idx<76>>) <@> lambda(i0) -> {
+    let settings: Array<Float64 like Idx<5>> = [0.001, 0.0, 0.0, 2.0, 0.0]
+    let v0: Walk = method_for(range<Idx<71>>) <@> lambda(i0) -> {
         let i = Int64(i0)
         let row = if i < 60 then i / 6 * 3 + i % 3 else 0
-        let tilt = reduce(method_for(range<Idx<100>>) <@> lambda(t) -> (Float64(t) - 49.5) * line(row, t), (+))
-        let speed = tilt / (83325.0 * step)
-        let mean = reduce(line(row), (+)) / 100.0
-        if i >= 66 then 0.001 else if i >= 60 then guess(i - 60)
-        else if i % 6 < 3 then mean - 49.5 * step * speed else speed - 0.5 * step * f(row, 0)
+        let tilt = reduce(method_for(range<Idx<20>>) <@> lambda(t) -> (Float64(t) - 9.5) * line(row, Int64(t)), (+))
+        let speed = tilt / (665.0 * step)
+        let mean = reduce(method_for(range<Idx<20>>) <@> lambda(t) -> line(row, Int64(t)), (+)) / 20.0
+        if i >= 60 then (if i < 66 then guess(i - 60) else settings(i - 66))
+        else if i % 6 < 3 then mean - 9.5 * step * speed else speed - 0.5 * step * f(row, 0)
     } |> compute
-    let rec walk: Array<Float64 like Idx<17>, Idx<76>> =
+    let sigma2 = noise2(y)
+    // at most 2 steps for the starts, 8 on each of three stretches, 24 on the whole orbit
+    let rec walk: Array<Float64 like Idx<51>, Idx<71>> =
         match walk with
         | zero -> zero
         | zero :: q -> zero :: v0
-        | prefix :: n -> prefix :: refine(prefix(n - 1), Int64(n) - 1, y, s)
-    let u: Unknown = method_for(range<Idx<66>>) <@> lambda(i) -> walk(16, i) |> compute
+        | prefix :: n while prefix(n - 1, 70) < 0.5 -> prefix :: refine(prefix(n - 1), y, s, sigma2)
+    let u: Unknown = method_for(range<Idx<66>>) <@> lambda(i) -> walk(50, i) |> compute
     let p = simulate(u, s)
     let misfit = reduce(misses(p, y, 100), (+))
     // what a wrong law leaves over is smooth in time, noise is not
@@ -568,13 +590,13 @@ function discover(y0: Track) -> Finding = {
     let f = frame(find_axis(x0, y0))
     let x = rotate(x0, f)
     let y = rotate(y0, f)
-    let picks: Array<Float64 like Idx<36>, Idx<12>, Idx<5>> = method_for(range<Idx<36>>) <@> lambda(n) -> {
+    let picks: Array<Float64 like Idx<36>, Idx<12>, Idx<5>> = method_for(range<Idx<36>>) <@> lambda(n) where omp(n: 1) -> {
         let q = normal(x, y, kappas(Int64(n) / 6), softs(Int64(n) % 6))
         method_for(range<Idx<12>>) <@> lambda(h) -> choose(q, if Int64(h) < 4 then 7 else 28, Int64(h) % 2 == 1) |> compute
     } |> compute
     let sigma2 = noise2(y0)
     // per hypothesis: cost, misfit in units of the noise, smoothness, two terms, 66 unknowns
-    let table: Array<Float64 like Idx<12>, Idx<71>> = method_for(range<Idx<12>>) <@> lambda(h0) -> {
+    let table: Array<Float64 like Idx<12>, Idx<71>> = method_for(range<Idx<12>>) <@> lambda(h0) where omp(h0: 1) -> {
         let h = Int64(h0)
         let bent = h >= 8
         let soft = h / 2 % 2 == 1
@@ -642,10 +664,11 @@ let static constant_axis = ml.pg_hom_dim("C4", [("A", 1)], on_axis)
 // ---- 9. verdicts ----
 function round2(v: Float64) -> Float64 = floor(100.0 * v + 0.5) / 100.0
 let tilted: Vec = [0.48, 0.64, 0.6]
-let kepler = discover(observe(Force { axis = tilted, flat = 0.0, oblate = 0.0, fade = 0.0 }, 0.01, 0))
-let flattened = discover(observe(Force { axis = tilted, flat = 0.5, oblate = 0.0, fade = 0.0 }, 0.01, 10))
-let yukawa = discover(observe(Force { axis = tilted, flat = 0.0, oblate = 0.0, fade = 0.5 }, 0.01, 30))
-let oblate = discover(observe(Force { axis = tilted, flat = 0.0, oblate = 0.01, fade = 0.0 }, 0.01, 20))
+let kepler = discover(observe(Force { axis = tilted, flat = 0.0, oblate = 0.0, fade = 0.0 }, 0.01, 0, 0.0, 0.0))
+let flattened = discover(observe(Force { axis = tilted, flat = 0.5, oblate = 0.0, fade = 0.0 }, 0.01, 10, 0.0, 0.0))
+let yukawa = discover(observe(Force { axis = tilted, flat = 0.0, oblate = 0.0, fade = 0.5 }, 0.01, 30, 0.0, 0.0))
+let yukawa_wider = discover(observe(Force { axis = tilted, flat = 0.0, oblate = 0.0, fade = 0.5 }, 0.01, 30, 0.5, 4.0))
+let oblate = discover(observe(Force { axis = tilted, flat = 0.0, oblate = 0.01, fade = 0.0 }, 0.01, 20, 0.0, 0.0))
 
 let kepler_verdict = kepler.verdict
 let kepler_group = kepler.group
@@ -686,3 +709,8 @@ let yukawa_as_good_as_claimed = yukawa_off < 2.0 * yukawa.known && yukawa.known 
 // EXPECT: yukawa_verdict = 1
 // EXPECT: yukawa_terms = [2, 3]
 // EXPECT: yukawa_as_good_as_claimed = true
+
+// The cure is data from elsewhere. Of the same 10 orbits, one now starts near the
+// center and one far out.
+let yukawa_wider_verdict = yukawa_wider.verdict
+// EXPECT: yukawa_wider_verdict = -1
