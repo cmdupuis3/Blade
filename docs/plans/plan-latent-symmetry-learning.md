@@ -151,6 +151,43 @@ one at 0.08 or more, in units of their variance. That needs a quantity known bef
 rows must play the same part, on data not used for training, and an encoder trained without
 them must be scored beside it.
 
+**Build note 6 (2026-12-25): cell T1 in three dimensions, prototype only (JAX; nothing in Blade
+yet).** Each sample is a state and its next state, seen through one distortion. A symmetry of
+the dynamics turns both together, so the count of Build note 4 runs on pairs with one generator
+for both members. An encoder is trained to make `so(3)` or `so(2)` look exact on pairs, and
+symmetries are counted on 2000 held-out pairs. 3000 steps, four seeds (`checks/check_pairs.py`):
+
+| law | true count | aim `so(3)` | aim `so(2)` | cap from the screen, 20 samples |
+|---|---|---|---|---|
+| spindle | 1 | 0 0 0 0 | 1 1 1 1 | 1 |
+| round | 3 | 3 3 −1 −1 | 3 −1 −1 −1 | no isolated fixed point |
+| shrink: next state 0.6 × state | 0 | not run (1500 steps, three seeds: 0 0 −1) | 1 1 1 −1 | 3 |
+| still: real rates 0.45, 0.6, 0.75 | 0 | 0 −1 −1 −1 | 1 1 1 −1 | 1 |
+| apart: real rates 0.25, 0.6, 0.95 | 0 | 0 0 0 0 | 1 1 1 1 | 0 |
+| none: moves round a closed loop | 0 | not run (1500 steps, three seeds: 0 0 0) | 1 0 0 −1 | 1 (17), no answer (3) |
+
+The dynamics did stop the invented `so(3)`. They did NOT stop an invented circle: held-out pairs
+pass it at the 1% resolution, even for `apart`, where an exact one is impossible. So the
+expectation in §3.5 that dynamics identify the symmetry fails in practice for `so(2)`.
+
+The screen (`checks/check_screen.py`) needs no encoder. At an isolated fixed point a connected
+compact symmetry acts linearly in suitable coordinates and commutes with the Jacobian, whose
+eigenvalues do not depend on the coordinates. In three dimensions, three different real
+eigenvalues allow 0, a triple one 3, anything else at most 1. A count is ruled out when the
+fitted Jacobian is more than 3 uncertainties (disagreement between local fits and resamples) from
+every matrix that allows it. The factor was 2 at first and wrongly capped `shrink` at 1; scored
+again on new draws, 100 random laws of each kind at `N = 2000`, no possible symmetry was ruled out,
+and laws that allow none were capped at 0 in 72, at 1 in 17, with no answer in 11.
+
+What it does not do: a cap is not a count; it needs an isolated fixed point inside the data;
+rates that are close together (`still`) stay undecided. And `shrink` shows that dynamics can
+allow a symmetry the law lacks, where neither check helps.
+
+Two corrections to §5. A rotation about the current axis fixes the state, so it is no dynamics:
+for a single vector in three dimensions every `so(3)`-equivariant map is `f(|z|)·z`. Such maps
+commute with many others, so a count of 3 there is weakly supported whatever the encoder. A
+convincing `so(3)` cell needs a richer state, such as position and velocity.
+
 ## 0. The pitch
 
 LieGAN (Yang et al., ICML 2023) learns Lie-algebra generators of a data symmetry by
@@ -721,8 +758,8 @@ radial scale-mixture — `heavy` — already exists in
 `examples/tools/make_moments_zarr.fsx`; it is `so(3)`-invariant with non-Gaussian
 order-4 moments, so the order-4 algebra is exactly `so(3)` — dimension 3 — with no
 `so(d)` inflation from whitening). A latent DYNAMICS `z_{t+1} = F(z_t)` that is
-rotation-EQUIVARIANT and non-linear (a radial-dependent rotation about the
-current axis, say) supplies Mode B's task rows. Observation `x = Ψ(z) ∈ R¹⁶` for a
+rotation-EQUIVARIANT and non-linear (NOT a rotation about the current axis, which
+fixes `z`: Build note 6) supplies Mode B's task rows. Observation `x = Ψ(z) ∈ R¹⁶` for a
 fixed random smooth embedding (two `tanh` layers, full-rank Jacobian — the data
 symmetry is NONLINEAR in `x`). `N ≈ 2000` samples, seeded, one `.fsx`, one zarr
 store.
