@@ -1,0 +1,9 @@
+// TEST: An imported operator section folds EnumIdx keys as its own module's fold does
+// MODULE: Lib
+// Gap G302: `reduce(codes, op)` with `let op = (+)` is `reduce(codes, (+))`;
+// read as `Lib.op` it was the generic lambda, refused over keys (BL4003).
+module Lib
+type C = EnumIdx<[10, 20, 30]>
+let op = (+)
+let codes: Array<C like Idx<3>> = [10, 20, 30]
+let t = reduce(codes, op)

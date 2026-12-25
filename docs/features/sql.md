@@ -20,6 +20,20 @@ let out = sort(hot, lambda(t) -> -t)
 // EXPECT: out = [30.5, 28.0, 26.0]
 ```
 
+A selection keeps the names of its axes. Over an axis of an `EnumIdx` it is still read by label, and a
+range over the kept cells hands out labels:
+
+```blade
+type R = EnumIdx<[2, 0, 1]>
+let v: Array<Int64 like R> = [10, 20, 40]
+let big = mask(v, lambda(x) -> x > 10)
+let kept = compound(v, big)
+let one = kept(1)
+let labels = method_for(range<CompoundIdx<big>>) <@> lambda(r) -> r |> compute
+// EXPECT: one = 40
+// EXPECT: labels = [0, 1]
+```
+
 | SQL | Blade |
 |-----|-------|
 | `WHERE p` | `compound(A, mask(A, p))` |
@@ -93,7 +107,9 @@ present cells return their dense value; cardinality is the pass count.
 
 Canonical application form: FLAT positional subscripts like SymIdx — `B(lat, lon)`,
 with trailing regular dims appended (`B(lat, lon, t)`; omitting the trailing
-index yields the contiguous trailing-row sub-view). The historical tuple
+index yields the contiguous trailing row, a view). With several trailing dims,
+give each a subscript, or all but the last; leaving two free is refused
+(BL7001). The historical tuple
 spelling `B((lat, lon))` and every wildcard form are rejected with a steering
 diagnostic pointing at SparseIdx.
 
@@ -280,6 +296,10 @@ Full **SQL set semantics** — value-based and deduplicating:
 - `intersect`: distinct values present in both, in first-occurrence order
   **from A**; multiplicity in B is irrelevant (membership only).
 - `union`: distinct values from either; A's first occurrences before B's.
+- Both arrays hold one element type and one unit, scale included, as for
+  `contains` and `join`. `Int32` with `Int64`, or numbers with Bools, is BL3001,
+  km with metres or seconds BL3006: convert one array first (`Int64(xs)`). A
+  literal array takes the other's width.
 
 Result extent is dynamic (runtime cardinality). Implementation: two-pass
 `unordered_set`. VALUE EQUALITY is the class of §9's key order, in every lane:
@@ -432,6 +452,8 @@ array's annotation:
 Multi-key form requires rank-1 key arrays over the same outer extent; the
 compound key is always dynamic (tuple-keyed hash).
 
+A key array may be written in place: `let g = group_keys(Int64([0, 1, 0, 1]))`.
+
 ### A `group_keys` result is name-keyed, not a value
 
 `group_keys` and `group_by` are joined by a **binding name**. Codegen stores the
@@ -454,6 +476,9 @@ let s   = per_group(v, gk)          // BL3017: function argument
 let gv  = group_by(v, group_keys(region))   // BL3017: inline, no name to bind
 function mk(k) = group_keys(k)      // BL3017: returned
 ```
+
+The key array is not a grouping either: `group_by(v, region)` is `BL3007`, which
+names the binding to write (`let gk = group_keys(region)`).
 
 To move the **partition itself** around as ordinary data — past a function
 boundary, or into an AD transform — use `group_bucket(gk)` (§7a): the row →
@@ -559,19 +584,23 @@ With the within-group rank, this is the **ungroup**: `gv(bucket(i), rank(i))`
 recovers the original value at row `i` by ordinary gather. That is what lets a
 per-group aggregation be re-expressed as a dense gather through `bucket`, the
 shape reverse-mode AD needs through `group_by`
-(`docs/plans/plan-ad-combinators.md` §2.17a). A surface accessor for `rank` does not
+([automatic-differentiation.md](automatic-differentiation.md#groups)). A surface accessor for `rank` does not
 exist yet. The rule that makes this compose: a plain integer subscript of a grouped
 value is a group POSITION (what `group_bucket` returns), checked against the group count,
 while a value of the grouping's key type (`Nat<R>` over an `EnumIdx R` grouping) is a KEY,
 mapped to its position (the D2 rule); the row coordinate is checked against that group's
 own length (BL8006 at run time, BL4003 for a literal past a static group count).
+A per-group RESULT, `let s = method_for(gv) <@> lambda(r) -> reduce(r, (+)) |> compute`,
+has the group axis without the keys: it is indexed by position (checked, BL8006), and a
+value of the `EnumIdx R` is refused there (BL4003) until the result states its key type,
+`let s: Array<Float64 like R> = ...`.
 
 Under `ad.grad` / `ad.jvp` you no longer write that gather yourself: a fully
 reduced per-group loss over a group-linear peel kernel (`reduce(r, (+))`,
 `reduce(r, (+)) / extents(r)`, `extents(r)`) is **auto-lowered** to exactly this
 form — one loop over the source index space subscripted by `group_bucket(gk)`
 and `extents(gk)`, with the group axis never materialized
-(`docs/plans/plan-ad-combinators.md` §2.17c).
+([automatic-differentiation.md](automatic-differentiation.md#groups)).
 
 Tests: `sql-group-by` cases "Group Bucket Roundtrip", "Group Bucket Negative
 Key", and the four refusals "Group Bucket Inline Argument", "Group Bucket Non
@@ -625,7 +654,7 @@ pinned by the "Group Gather Elision" block in `tests/Test_Sqlish.fs`.
 ## 7c. `segments(A)`, `files(A)`, `ungroup` — structural groupings of a segmented axis
 
 A chunked dimension is a grouping of its axis whose keys are given by STRUCTURE
-rather than by values (docs/plans/structural/07). The surface is one type and
+rather than by values (the decisions: [chunked-data.md](chunked-data.md)). The surface is one type and
 three name-keyed forms:
 
 ```blade sketch
@@ -691,10 +720,11 @@ let tiles = group_by(T, segments(T))          // each tile one window read; with
   materialized array -- runs one block of the leading chunk edge at a time (a
   band of rows above rank 1), each streamed operand its own window; a halo map
   over `A`'s axis runs one segment at a time, reading each run plus the ghost
-  cells its reach demands (docs/plans/structural/07 §2.3). The traversal order is
+  cells its reach demands. The traversal order is
   the store's own. A fiber kernel over a streamed rank-2 variable keeps the older
   fiber path; a key grouping over a streamed variable keeps its refusal. Zarr
-  today; the hooks exist for the other providers.
+  today; NetCDF streams a rank-2 variable's elementwise consumers (bands of rows,
+  at most 4096 rows and 2^20 cells each) and its fiber kernels, nothing of rank 1.
 - `ungroup(G)` restores the axis from a `group_by(_, segments(A))` result;
   `ungroup(G, A)` names the axis when G derives from one (a map over it keeps
   neither the outer id nor the grouping registration). `ungroup([r1, .., rF], A)`
@@ -721,8 +751,8 @@ let b = ungroup(h, CI)
 ```
 
 Not yet: the scatter `ungroup` of a key grouping (G90 v2); streaming
-of rank >= 3 variables, of a rank-2 stencil, and of netcdf/icechunk stores (zarr
-today); a stencil streaming MORE than one source; a two-dimensional mosaic of
+of rank >= 3 variables, of a rank-2 stencil, of rank-1 netcdf variables and of
+icechunk stores; a stencil streaming MORE than one source; a two-dimensional mosaic of
 stores; string-label indexing of the `files` outer axis; static `segments` for
 provider axes; chunk edges for netcdf and icechunk (zarr only). Tests:
 `tests/corpus/segments/`, and `blade test zarr` sections 10c (inherited edge),
@@ -857,7 +887,8 @@ sort : Array<T like I> × (T -> K) -> Array<T>   // fresh anonymous rank-1 index
 ```
 
 Takes a **key extractor**, not a comparator; ascending by key
-(`lambda(t) -> -t` for descending). Stable. The key order is a **total
+(`lambda(t) -> -t` for descending); a function of two parameters is refused
+(BL3002), as it is for a `mask`. Stable. The key order is a **total
 preorder**, the same in every lane: every NaN key orders before every other
 key and all NaNs tie (they keep their input order), `-0.0` and `+0.0` tie,
 other keys compare by `<`; String keys compare by Unicode CODE POINT (the
@@ -881,6 +912,9 @@ let sk = method_for(perm) <@> lambda(i) -> k(i) |> compute
 // EXPECT: perm = [4, 1, 3, 2, 0]
 // EXPECT: sk = [0.5, 1.0, 1.0, 2.0, 3.0]
 ```
+
+The key may be a function the caller passes (`function by(k, v: T^1) = sort(v, k)`,
+`sql-sort/123`), and so may the predicate of a `mask` (`sql-masks/992`).
 
 On a compound operand, sorts the
 compact buffer; the result is honestly **dense** — sorting discards coordinate
@@ -929,6 +963,10 @@ between "seed 2" and "fold 2 axes". `n` must be an integer literal: the result
 rank is `rank(A) − n`, part of the type, so a symbolic count has no static
 result type (deferred, and refused explicitly).
 
+The lengths of the folded axes may be literals, known at run time only, or the
+caller's (`function whole(x: T^2) -> T^0 = reduce(x, (+), axes = 2)`), and the
+cells may carry a unit.
+
 The row-wise `<@>` spelling remains exactly equivalent to the default, and is
 still the form to reach for when the row kernel does more than fold:
 
@@ -973,7 +1011,7 @@ under the default `axes = 1` -- `reduce(method_for(A, B) <@> lambda(a, b) ->
 f(a, b), op[, init])` with two named rank-1 plain sources, no `where` clause on
 the map kernel, and a `(+)`/`(*)` section or a seeded fold -- is rewritten into
 an outer apply over `A` whose row kernel is the fused fold over `B`, so the
-|A| x |B| product is never materialized (docs/plans/structural/03, piece D;
+|A| x |B| product is never materialized ([streaming-reductions.md](streaming-reductions.md);
 `tests/corpus/loops/206` pins it bit-for-bit against the forced spelling). A
 named operand, a `where comm` map kernel, or three or more sources keep the
 materialized route.
@@ -1025,8 +1063,8 @@ extents : Array<T like I>          -> Int64          // rank-1
 extents : Array<T like I₁,...,Iₖ>  -> (Int64, ...)   // dense rank-k, outermost first
 ```
 
-Static-first: emits a compile-time literal when statically evaluable, else a
-runtime read. On a rank-1 compound it returns the **cardinality** — the
+Static-first: emits a compile-time literal when the type states the length, else a
+runtime read. `let static n = extents(xs)` is accepted when it does (formalism 5.4). On a rank-1 compound it returns the **cardinality** — the
 `COUNT(*) ... WHERE` idiom. Rejected (with guidance to use `extents(row)`) on
 ragged/grouped/multi-rank-compound arrays, where a scalar answer per dimension
 does not exist.

@@ -1,0 +1,8 @@
+// TEST: A Literal Integer Into A Compound Array Of Text Labels (rejects)
+// Gap G1007: `C(1)` read the cell at position 1, though 1 is no value of the enum.
+type P = EnumIdx<["a", "b", "c"]>
+let w: Array<Int64 like P> = [10, 20, 40]
+let C = compound(w, mask(w, lambda(x) -> x > 0))
+let c = C(1)
+// ERROR: BL4003
+// ERROR-CONTAINS: one of its values, text

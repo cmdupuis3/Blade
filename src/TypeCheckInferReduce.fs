@@ -634,16 +634,16 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
                 let rs = elems |> List.map env.Shared.Subst.Resolve
                 let kernels = rs |> List.map (fun e -> mkTyped (TExprSection op) (mkFuncArrow [e; e] e))
                 List.zip kernels rs
-                |> List.fold (fun acc (k, e) -> acc |> Result.bind (fun () -> reduceKernelUnitCheck env k e)) (Ok ())
+                |> List.fold (fun acc (k, e) -> acc |> Result.bind (fun () -> reduceKernelUnitCheck env k e |> Result.map ignore)) (Ok ())
                 |> Result.map (fun () ->
                     let seeds =
                         rs |> List.map (fun e ->
                             let et = match e with AnyPrimElem x -> x | _ -> ETFloat64
                             let lit =
                                 match op, et with
-                                | OpMul, (ETInt32 | ETInt64) -> LitInt 1L
+                                | OpMul, (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> LitInt 1L
                                 | OpMul, _ -> LitFloat 1.0
-                                | _, (ETInt32 | ETInt64) -> LitInt 0L
+                                | _, (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> LitInt 0L
                                 | _ -> LitFloat 0.0
                             // an unseeded `(+)` / `(*)` leg's seed carries the
                             // UNSEEDED mark (gap G74; TypedAst.markUnseeded):
@@ -671,12 +671,19 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
             // (same unification the array form performs).
             (match env.Shared.Subst.Resolve(tKernel.Type) with
              | FuncElem (paramTys, _) ->
-                paramTys |> List.fold (fun acc pTy ->
-                    acc |> Result.bind (fun () -> unify env.Shared.Subst pTy elem0)) (Ok ())
+                List.indexed paramTys |> List.fold (fun acc (k, pTy) ->
+                    acc |> Result.bind (fun () ->
+                        unify env.Shared.Subst pTy elem0
+                        |> nameMemberClash env (fun () -> kernelSlotLabel env tKernel k) pTy elem0))
+                    (cellSlotMeets env tKernel tArr elems)
              | _ -> Ok ())
             // (F2: projections of the now-known parameters, as the array form)
             |> Result.map (fun () -> settleOpenProjections env tKernel)
+            // (the kernel keeps the cells' unit, as the array form)
+            |> Result.bind (fun () -> reduceKernelUnitCheck env tKernel elem0)
             |> Result.bind (fun () ->
+            // (a literal seed over an open element takes its variable, as the array form)
+            let tInitOpt = tInitOpt |> Option.map (fun t -> joinLiteralToOpen env elem0 t |> Option.defaultValue t)
             (match tInitOpt with
              | Some tInit -> unify env.Shared.Subst tInit.Type elem0
              | None -> Ok ())
@@ -699,7 +706,7 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
                         // folded into a Float64 accumulator.
                         let lit =
                             if isOpenElemType env elem0 then TExprZero
-                            else match et with ETInt32 | ETInt64 -> TExprLit (LitInt 0L) | _ -> TExprLit (LitFloat 0.0)
+                            else match et with ETInt32 | ETInt64 | ETNat32 | ETNat64 -> TExprLit (LitInt 0L) | _ -> TExprLit (LitFloat 0.0)
                         // The fold is UNSEEDED: its value is the left fold of
                         // its cells. The base seed above is what every
                         // licensed route keeps; the mark lets Lowering give a
@@ -710,7 +717,7 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
                         // UNSEEDED too (design-finding note 4: over no cells
                         // the fold fails); the one is the exact identity, so
                         // every route keeps it (Lowering.resolveUnseededSeedsModule)
-                        let lit = match et with ETInt32 | ETInt64 -> TExprLit (LitInt 1L) | _ -> TExprLit (LitFloat 1.0)
+                        let lit = match et with ETInt32 | ETInt64 | ETNat32 | ETNat64 -> TExprLit (LitInt 1L) | _ -> TExprLit (LitFloat 1.0)
                         Ok (markUnseeded (mkTyped lit elem0))
                      | TExprSection _ ->
                         Error (ReductionFormErr "reduce() over a deferred computation requires an explicit init for this kernel (3-arg form `reduce(c, op, init)`) -- only (+) and (*) carry implicit identities")
@@ -920,6 +927,9 @@ and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferRed
                     Some (TypeMismatchErr ($"arithmetic is defined on numbers only: reduce() folds `({opName})` over {noun} "
                                            + $"cells, which are not numbers, and Blade converts nothing implicitly.{advice}"))
                 | Some _ -> None
+                | None when sop = OpMod && (complexOperandOf env elem).IsSome ->
+                    let what = (complexOperandOf env elem).Value
+                    Some (TypeMismatchErr (complexModuloMessage "reduce() folds `(%)` over cells that are each" what))
                 | None ->
                     (match env.CurrentGenericObligations, IR.stripUnits (env.Shared.Subst.Resolve elem) with
                      | Some acc, IRTInfer v when env.Shared.Subst.IsPolymorphicId v && (env.Shared.Subst.GetLiteralDefault v).IsNone ->
@@ -1007,6 +1017,12 @@ and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferRed
         let span = array.Span
         let mk k = mkExpr span k
         let viaDecompact () =
+            // At a length only the run knows, which cells a fold over packed storage takes is not decided (review item
+            // L11): the dense fold of such a length exists, and is the program's to ask for, by `decompact`.
+            if (tryEvalIntIR ix.Extent).IsNone then
+                if kernel.Span.StartLine > 0 then setCurrentExprSpan kernel.Span
+                Error (ReductionFormErr $"reduce: the full fold (`axes = {n}`) over packed symmetric storage needs a length known at compile time. For the fold of the logical (mirrored) cells, write `reduce(decompact(A, 0), op, axes = {n})`")
+            else
             let dense = List.fold (fun (e: Expr) d -> mk (ExprDecompact (e, d))) array [ 0 .. n - 2 ]
             inferReduceCore ie env dense kernel init axes
         // The name the loops range over, and the scope it is bound in.
@@ -1018,8 +1034,25 @@ and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferRed
                 let axisType = TDIIndexType (name, { ix with Rank = 1; Symmetry = SymNone }, TyIdx (mk (ExprLit (LitInt extent))))
                 Some (name, { env with TypeDefs = Map.add name axisType env.TypeDefs })
             | _ -> None
+        // A name of a top-level block bound to a map that has not run (`{ let t =
+        // method_for(D, D) <@> k; ..`): each read of it in the nest below would
+        // run the whole map, so it is forced once, ahead of the nest. A map local
+        // to a callable's body is forced once where the nest names it already
+        // (reduceComputeLeaves), and a module's own map has a slot its reads
+        // share, over every call (OptimizePrivateMemo).
+        let waiting =
+            match tArrCache.Force() with
+            | Ok ({ Kind = TExprVar (name, vid, _) } as t)
+                    when not (bodyLocalBinding name env || env.Shared.ModuleLetBinders.Contains vid) ->
+                (match (resolveTypedExpr env t).Kind with
+                 | TExprApply _ -> true
+                 | _ -> false)
+            | _ -> false
         match array.Kind, axis, kernel.Kind with
         | ExprKind.ExprVar _, Some (axisName, env), ExprKind.ExprSection OpAdd ->
+            let stored = "__fold_operand"
+            let outer = array
+            let array = if waiting then mk (ExprVar stored) else array
             let vars = [ for t in 1 .. n -> $"__orbit_i{t}_{span.StartLine}_{span.StartCol}" ]
             let read = mk (ExprApp (array, vars |> List.map (fun v -> mk (ExprVar v))))
             let nested =
@@ -1029,6 +1062,11 @@ and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferRed
                     let mapped = mk (ExprBinOp (Elementwise, OpApply, loop, lam))
                     mk (ExprReduce (mapped, kernel, (if t = 1 then init else None), None)))
                     (List.indexed vars |> List.map (fun (i, v) -> (i + 1, v))) read
+            let nested =
+                if not waiting then nested
+                else
+                    let forced = { Pattern = mkPat span (PatternKind.PatVar stored); Type = None; Value = mk (ExprCompute outer); Mutability = BindLet }
+                    mk (ExprBlock ([ StmtLet forced ], Some nested))
             (match inferExpr env nested with
              | Ok te -> Ok te
              | Error _ -> viaDecompact ())
@@ -1102,7 +1140,7 @@ and reducePartialFold ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (a
         match operandElem () with
         | Some et ->
             (match inferExpr env kernel with
-             | Ok tk -> reduceKernelUnitCheck env tk et
+             | Ok tk -> reduceKernelUnitCheck env tk et |> Result.map ignore
              | Error _ -> Ok ())
         | None -> Ok ()
     // COMPACT FOLDED AXES. The rank-1 form refuses to fold a
@@ -1276,7 +1314,7 @@ and reducePartialFold ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (a
             Ok annot
         else
             let bail () =
-                Error (ReductionFormErr $"reduce: `axes = {n}` over a rank-{r} operand needs the folded slice to be dense (plain, untagged, non-compact) with static extents and a unitless scalar element -- write the row-wise form explicitly instead: `method_for(A) <@> lambda(row: <the slice type>) -> reduce(row, op, axes = {n}) |> compute`")
+                Error (ReductionFormErr $"reduce: `axes = {n}` over a rank-{r} operand needs the folded slice to be dense (plain, non-compact) with a scalar element -- write the row-wise form explicitly instead: `method_for(A) <@> lambda(row: <the slice type>) -> reduce(row, op, axes = {n}) |> compute`")
             match tArrCache.Force() |> Result.map (fun t -> env.Shared.Subst.Resolve t.Type) with
             | Ok (ArrayElem at) when at.IndexTypes.Length = r ->
                 let innerDims = at.IndexTypes |> List.skip (r - n)
@@ -1288,6 +1326,7 @@ and reducePartialFold ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (a
                     | IRTScalar ETFloat32, _ -> Some TyFloat32
                     | IRTScalar ETInt64, _ -> Some TyInt64
                     | IRTScalar ETInt32, _ -> Some TyInt32
+                    | IRTScalar (ETNat32 | ETNat64 as et), _ -> typeExprOfElem et
                     | IRTScalar ETComplex128, _ -> Some TyComplex128
                     | IRTScalar ETComplex64, _ -> Some TyComplex64
                     | IRTScalar ETBool, _ -> Some TyBool
@@ -1303,7 +1342,15 @@ and reducePartialFold ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (a
                 match elemTE with
                 | Some et when slotTEs |> List.forall Option.isSome ->
                     Ok (Some (TyArray (et, slotTEs |> List.map Option.get)))
+                // lengths the run knows, a named axis, a unit: the row states its rank, and the apply the rest
+                | _ when innerDims |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1) ->
+                    (match elemTE, IR.stripUnits elemTy with
+                     | Some et, _ -> Ok (Some (TyAbstractArray (et, synAt (ExprLit (LitInt (int64 n))), None)))
+                     | None, (IRTScalar _ | IRTInfer _) -> Ok (Some (TyVar ($"T__pf{uid}", Some n)))
+                     | _ -> bail ())
                 | _ -> bail ()
+            // a `T^r` parameter the body has not shaped: its rows have the other n axes
+            | Ok (OpenVar v) when env.Shared.Subst.GetArityConstraint v = Some r -> Ok (Some (TyVar ($"T__pf{uid}", Some n)))
             | _ -> bail ()
     match rowAnnotR with
     | Error e -> Some (Error e)
@@ -1525,8 +1572,11 @@ and reduceRankKDesugar ({ InferEntries.InferExpr = inferExpr } as ie) (env: Type
         // its prelude runs the captures before the seed (a captured spine
         // folds its snapshot). Module level and top-level blocks only (a
         // callable body's S2 stores the let; its fold reads the array).
-        let namedDeferredMap () =
-            array.Kind.IsExprVar && not env.InCallableBody
+        // Gap G808: a map written IN PLACE as the operand folds the same way,
+        // in a callable body too (nothing stores it there): the desugar would
+        // build the whole rank-k temporary for one fold to read.
+        let deferredMap () =
+            (not array.Kind.IsExprVar || not env.InCallableBody)
             && (let r = resolveTypedExpr env tArr0
                 match r.Kind with
                 // a WRITING map is stored at its definition (G45): its
@@ -1569,7 +1619,7 @@ and reduceRankKDesugar ({ InferEntries.InferExpr = inferExpr } as ie) (env: Type
         let ompOverMaterialized () =
             not (operandIsDeferred ()) && kernelAsksOmpSurface ()
             && (match axes with Some _ -> true | None -> false)
-        if ompOverMaterialized () then
+        let overIdentity (source: Expr) =
             let span = array.Span
             let synAt k = mkExpr span k
             let cell = $"__rkc{env.Shared.Builder.FreshId()}"
@@ -1577,8 +1627,41 @@ and reduceRankKDesugar ({ InferEntries.InferExpr = inferExpr } as ie) (env: Type
                 synAt (ExprLambda ([{ Name = cell; Type = None; Default = None; NameSpan = span }], None,
                                    synAt (ExprVar cell)))
             let deferred =
-                synAt (ExprBinOp (Elementwise, OpApply, synAt (ExprMethodFor [array]), identity))
+                synAt (ExprBinOp (Elementwise, OpApply, synAt (ExprMethodFor [source]), identity))
             Some (inferReduceCore ie env deferred kernel init axes)
+        // The nest below needs what it writes into its loops: literal lengths, and an element whose identity is a
+        // literal. A plain array of run-time lengths, one whose cells carry a unit, and a parameter whose shape or
+        // element is the caller's (`x: T^2`, `Array<Float64 like Idx<a>, Idx<b>>`) fold through the same terminal: its
+        // walk reads the lengths when it runs and stops an unseeded fold of no cells (BL8003). A waiting map of scalar
+        // cells is what the terminal folds already and is left to it; one of row kernels is stored first, as the nest
+        // stores it. So the operand made here is never rewritten again.
+        let waitingScalarCells () =
+            match (resolveTypedExpr env tArr0).Kind with
+            | TExprApply info -> info.KernelOutputRank = 0 && info.KernelInputRanks |> List.forall (fun k -> k = 0)
+            | TExprFusion _ -> true
+            | _ -> false
+        let foldsOverIdentity () =
+            let plain (at: IRArrayType) =
+                at.IndexTypes.Length >= 2
+                && at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1)
+            match env.Shared.Subst.Resolve tArr0.Type with
+            | ArrayElem at when plain at ->
+                (at.IndexTypes |> List.exists (fun ix -> not ix.Extent.IsIRLit)
+                 || not (env.Shared.Subst.Resolve at.ElemType).IsIRTScalar)
+                && (match IR.stripUnits (env.Shared.Subst.Resolve at.ElemType) with
+                    | IRTScalar _ | IRTInfer _ -> true
+                    | _ -> false)
+            | OpenVar v ->
+                (match env.Shared.Subst.GetArityConstraint v, axes |> Option.map _.Kind with
+                 | Some k, _ -> k >= 2
+                 // a kernel's own parameter, which this fold says is an array of that many axes
+                 | None, Some (ExprKind.ExprLit (LitInt k)) when k >= 2L && not (env.Shared.Subst.IsPolymorphicId v) ->
+                     requireArrayArgMinRank env tArr0 "reduce" (int k) |> Result.isOk
+                 | _ -> false)
+            | _ -> false
+        if ompOverMaterialized () then overIdentity array
+        elif axes.IsSome && not (waitingScalarCells ()) && not (deferredWithOmpKernel ()) && foldsOverIdentity () then
+            overIdentity (if operandIsDeferred () then mkExpr array.Span (ExprCompute array) else array)
         else
         match env.Shared.Subst.Resolve tArr0.Type with
         | ArrayElem at when at.IndexTypes.Length >= 2
@@ -1586,7 +1669,7 @@ and reduceRankKDesugar ({ InferEntries.InferExpr = inferExpr } as ie) (env: Type
                                    ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
                             && (env.Shared.Subst.Resolve at.ElemType).IsIRTScalar
                             && not (deferredWithOmpKernel ())
-                            && not (namedDeferredMap ()) ->
+                            && not (deferredMap ()) ->
             let extents =
                 at.IndexTypes |> List.map (fun ix ->
                     match ix.Extent with IRLit (IRLitInt n) -> Some n | _ -> None)
@@ -1609,7 +1692,7 @@ and reduceRankKDesugar ({ InferEntries.InferExpr = inferExpr } as ie) (env: Type
                 let zeroOf () =
                     match elemTy with
                     | IRTScalar (ETFloat64 | ETFloat32) -> Some (synAt (ExprLit (LitFloat -0.0)))
-                    | IRTScalar (ETInt64 | ETInt32) -> Some (synAt (ExprLit (LitInt 0L)))
+                    | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> Some (synAt (ExprLit (LitInt 0L)))
                     | IRTScalar (ETComplex128 | ETComplex64) ->
                         Some (synAt (ExprApp (synAt (ExprVar "complex"),
                                               [synAt (ExprLit (LitFloat -0.0)); synAt (ExprLit (LitFloat -0.0))])))
@@ -1617,7 +1700,7 @@ and reduceRankKDesugar ({ InferEntries.InferExpr = inferExpr } as ie) (env: Type
                 let oneOf () =
                     match elemTy with
                     | IRTScalar (ETFloat64 | ETFloat32) -> Some (synAt (ExprLit (LitFloat 1.0)))
-                    | IRTScalar (ETInt64 | ETInt32) -> Some (synAt (ExprLit (LitInt 1L)))
+                    | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> Some (synAt (ExprLit (LitInt 1L)))
                     | _ -> None
                 let seedOpt =
                     match init, kernel.Kind with
@@ -1646,6 +1729,7 @@ and reduceRankKDesugar ({ InferEntries.InferExpr = inferExpr } as ie) (env: Type
                             | IRTScalar ETFloat32 -> Some TyFloat32
                             | IRTScalar ETInt64 -> Some TyInt64
                             | IRTScalar ETInt32 -> Some TyInt32
+                            | IRTScalar (ETNat32 | ETNat64 as et) -> typeExprOfElem et
                             | IRTScalar ETComplex64 -> Some TyComplex64
                             | IRTScalar ETComplex128 -> Some TyComplex128
                             | _ -> None

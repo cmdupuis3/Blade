@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,12 +31,24 @@ namespace grr {
 
 enum class Kind { ContourFill, ContourLines, Heatmap, Scatter };
 
+// One stop of an inline colorscale: a position in [0,1] and a colour.
+struct Stop {
+  double pos, r, g, b;  // channels in [0,1]
+};
+
 struct Trace {
   Kind kind = Kind::Scatter;
   std::vector<double> x, y;  // grid axes, or scatter point coordinates
   std::vector<double> z;     // row-major ny*nx (grid traces only)
   int nx = 0, ny = 0;
   std::string colorscale = "Viridis";
+  // An INLINE colorscale: plotly's `[[pos, "colour"], ...]` form, which is how
+  // stdlib/plot.blade spells a scale that has no plotly name (its Depth map).
+  // Non-empty means it wins over `colorscale`; it then runs from position 0
+  // to position 1 with strictly increasing positions in between.
+  std::vector<Stop> stops;
+  // The series name (scatter traces): its legend entry.
+  std::string name;
   int ncontours = 10;
   bool lines = false, markers = false;
   // Fixed color range (plotly zmin/zmax on a grid trace). When set, colors,
@@ -50,6 +63,9 @@ struct Trace {
 struct Figure {
   std::vector<Trace> traces;
   std::string title, xlabel, ylabel;
+  // layout.showlegend: 1 / 0 as given, -1 when absent. Absent follows plotly:
+  // a legend appears once there are two series to tell apart.
+  int showlegend = -1;
 };
 
 namespace detail {
@@ -59,6 +75,95 @@ inline std::vector<double> numArray(const bj::Value &v, const char *what) {
   std::vector<double> out;
   out.reserve(v.items.size());
   for (const bj::Value &e : v.items) out.push_back(bj::asNumber(e, what));
+  return out;
+}
+
+// One CSS colour as plotly writes them in a colorscale: `#rgb`, `#rrggbb`,
+// `rgb(r, g, b)` or `rgba(r, g, b, a)` (the alpha is dropped: a colormap entry
+// is opaque). False for anything else, named colours included.
+inline bool parseColor(const std::string &text, double &r, double &g, double &b) {
+  std::string s;
+  for (char c : text)
+    if (c != ' ' && c != '\t') s += char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+  auto hex = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+  };
+  if (!s.empty() && s[0] == '#') {
+    if (s.size() == 4) {
+      int v[3];
+      for (int i = 0; i < 3; ++i)
+        if ((v[i] = hex(s[std::size_t(i) + 1])) < 0) return false;
+      r = v[0] * 17 / 255.0;
+      g = v[1] * 17 / 255.0;
+      b = v[2] * 17 / 255.0;
+      return true;
+    }
+    if (s.size() == 7) {
+      int v[6];
+      for (int i = 0; i < 6; ++i)
+        if ((v[i] = hex(s[std::size_t(i) + 1])) < 0) return false;
+      r = (v[0] * 16 + v[1]) / 255.0;
+      g = (v[2] * 16 + v[3]) / 255.0;
+      b = (v[4] * 16 + v[5]) / 255.0;
+      return true;
+    }
+    return false;
+  }
+  const bool rgba = s.compare(0, 5, "rgba(") == 0;
+  if (!rgba && s.compare(0, 4, "rgb(") != 0) return false;
+  if (s.back() != ')') return false;
+  const std::string body = s.substr(rgba ? 5 : 4, s.size() - (rgba ? 6 : 5));
+  double ch[4] = {0, 0, 0, 1};
+  int n = 0;
+  std::size_t at = 0;
+  while (at <= body.size() && n < 4) {
+    std::size_t comma = body.find(',', at);
+    if (comma == std::string::npos) comma = body.size();
+    const std::string part = body.substr(at, comma - at);
+    if (part.empty()) return false;
+    char *end = nullptr;
+    ch[n] = std::strtod(part.c_str(), &end);
+    if (end == part.c_str() || *end != '\0' || !std::isfinite(ch[n])) return false;
+    ++n;
+    at = comma + 1;
+  }
+  if (at <= body.size() || n != (rgba ? 4 : 3)) return false;
+  auto unit = [](double v) { return v < 0 ? 0.0 : v > 255 ? 1.0 : v / 255.0; };
+  r = unit(ch[0]);
+  g = unit(ch[1]);
+  b = unit(ch[2]);
+  return true;
+}
+
+// plotly's inline colorscale, `[[pos, "colour"], ...]`, as stops that run from
+// 0 to 1 with strictly increasing positions -- or nothing at all. A scale that
+// cannot be read whole (a stop that is not a pair, a colour this reader does
+// not know, positions out of order or out of range) is dropped, and the trace
+// keeps its named scale: a colormap is presentation, not data, so a bad one is
+// never an error. Two stops at the same position are plotly's spelling of a
+// hard edge; the second is moved up by less than one colormap entry.
+inline std::vector<Stop> readStops(const bj::Value &cs) {
+  std::vector<Stop> out;
+  if (!cs.is(bj::Type::Array) || cs.items.size() < 2) return out;
+  for (const bj::Value &item : cs.items) {
+    if (!item.is(bj::Type::Array) || item.items.size() != 2) return {};
+    const bj::Value &pos = item.items[0];
+    const bj::Value &col = item.items[1];
+    if (!pos.is(bj::Type::Number) || !col.is(bj::Type::String)) return {};
+    Stop s{pos.number, 0, 0, 0};
+    if (!std::isfinite(s.pos) || s.pos < 0.0 || s.pos > 1.0) return {};
+    if (!parseColor(col.text, s.r, s.g, s.b)) return {};
+    if (!out.empty()) {
+      if (s.pos < out.back().pos) return {};
+      if (s.pos == out.back().pos) s.pos = out.back().pos + 1e-4;
+      if (s.pos > 1.0) return {};
+    }
+    out.push_back(s);
+  }
+  if (out.front().pos > 0.0) out.insert(out.begin(), Stop{0.0, out.front().r, out.front().g, out.front().b});
+  if (out.back().pos < 1.0) out.push_back(Stop{1.0, out.back().r, out.back().g, out.back().b});
   return out;
 }
 
@@ -182,6 +287,7 @@ inline Figure readFigure(const bj::Value &root) {
     Trace t;
     const bj::Value *cs = tr.get("colorscale");
     if (cs && cs->is(bj::Type::String)) t.colorscale = cs->text;
+    else if (cs) t.stops = detail::readStops(*cs);
 
     if (type == "contour") {
       std::string coloring = "fill";
@@ -210,6 +316,8 @@ inline Figure readFigure(const bj::Value &root) {
       t.lines = mode.find("lines") != std::string::npos;
       t.markers = mode.find("markers") != std::string::npos;
       if (!t.lines && !t.markers) t.lines = true;  // "none" etc: draw something
+      const bj::Value *nm = tr.get("name");
+      if (nm && nm->is(bj::Type::String)) t.name = nm->text;
       const bj::Value *xv = tr.get("x");
       const bj::Value *yv = tr.get("y");
       if (!yv) throw bj::Error("scatter trace: 'y' is required");
@@ -237,6 +345,8 @@ inline Figure readFigure(const bj::Value &root) {
     const bj::Value *ya = layout->get("yaxis");
     if (xa && xa->is(bj::Type::Object)) fig.xlabel = detail::titleText(xa);
     if (ya && ya->is(bj::Type::Object)) fig.ylabel = detail::titleText(ya);
+    const bj::Value *sl = layout->get("showlegend");
+    if (sl && sl->is(bj::Type::Bool)) fig.showlegend = sl->boolean ? 1 : 0;
   }
   return fig;
 }

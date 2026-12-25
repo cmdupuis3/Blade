@@ -1,0 +1,26 @@
+// TEST: A full fold over a parameter whose shape is the caller's, and over cells with a unit
+// Both were refused: the fold wanted literal lengths and a bare number per cell.
+Unit second
+type R = Idx<2>
+type C = Idx<3>
+let m: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let i: Array<Int32 like Idx<2>, Idx<2>> = [[1, 2], [3, 4]]
+let t: Array<Float64<second> like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let g: Array<Float64 like Idx<2>, R, C> = [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]]
+function whole(x: T^2) -> T^0 = reduce(x, (+), axes = 2)
+function sized(x: Array<Float64 like Idx<a>, Idx<b>>) -> Float64 = reduce(x, (+), axes = 2) / Float64(extents(x)[0])
+function faced(x: T^3) = reduce(x, (+), axes = 2)
+let own = faced(g)
+let a = whole(m)
+let b: Int32 = whole(i)
+let c = sized(m)
+let d: Float64<second> = reduce(t, (+), axes = 2)
+let faces = reduce(g, (+), axes = 2)
+let inner = method_for(g) <@> lambda(face) -> reduce(face, (+), axes = 2) |> compute
+// EXPECT: own = [21.0, 57.0]
+// EXPECT: a = 21.0
+// EXPECT: b = 10
+// EXPECT: c = 10.5
+// EXPECT: d = 21.0
+// EXPECT: faces = [21.0, 57.0]
+// EXPECT: inner = [21.0, 57.0]

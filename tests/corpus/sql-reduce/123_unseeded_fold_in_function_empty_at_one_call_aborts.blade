@@ -1,0 +1,7 @@
+// TEST: An unseeded fold in a function fails at the call whose range is empty (aborts)
+// Gap G536: the test is the fold's, at each evaluation: total(3) = 1 + 2 + 3
+// passes it, total(0) folds no cell and fails BL8003.
+function total(n: Int64) -> Int64 = reduce(method_for(0..n) <@> lambda(i) -> i + 1, (+))
+let a = total(3)
+let b = total(0)
+// ABORT: BL8003

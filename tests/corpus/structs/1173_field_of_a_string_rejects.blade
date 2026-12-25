@@ -1,0 +1,5 @@
+// TEST: A field read of a String (rejects)
+// ERROR: BL3018
+// ERROR-CONTAINS: a value of type String
+let s = "abc"
+let r = s.foo

@@ -1,5 +1,5 @@
 // TEST: parallel callback supplied through a second-order call, reversed order (rejects)
-// ERROR: BL4005 @ 13:1
+// ERROR: BL4005 @ 13:123
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G41, Codex review W2F-7 finding 25: mutability-errors/036 with the two
 // calls swapped -- the indirect writer comes first, the direct pure call

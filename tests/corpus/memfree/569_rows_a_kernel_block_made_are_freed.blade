@@ -1,0 +1,46 @@
+// TEST: Memfree Rows A Kernel Block Made Are Freed
+// Gap G710: a kernel that yields an array its block made from others the block made,
+// and one whose rows have a length known only when the program runs.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+let xs: A = [3.0, 1.0, 2.0]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function half(u: A) -> A = method_for(range<C>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function sum_of(u: A) -> Float64 = {
+    let s = reduce(u, (+))
+    s
+}
+type R = Idx<2>
+let grid: Array<Float64 like R, C> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+function falling(g: T^2) -> Float64 = {
+    let r = method_for(g) <@> lambda(row: T^1) -> sort(row, lambda(x) -> -x) |> compute
+    r(1, 0) + r(0, 1)
+}
+function twice(g: T^2) -> Float64 = {
+    let r = method_for(g) <@> lambda(row: T^1) -> { let q = sort(row, lambda(x) -> -x); let z = sort(q, lambda(x) -> x); z } |> compute
+    r(1, 0) + r(0, 1)
+}
+// a sort of a literal, and one that reads a mask
+function chained(k: Int64) -> Float64 = {
+    let g = method_for(range<R>) <@> lambda(i) -> { let r: A = [Float64(k), 3.0, 2.0]; let s = sort(r, lambda(x) -> x); s } |> compute
+    let h = method_for(range<R>) <@> lambda(i) -> { let r: A = [Float64(k), 3.0, 2.0]; let m = mask(r, lambda(x) -> x > 1.0); let s = sort(r, lambda(x) -> if m(0) then x else -x); s } |> compute
+    g((1 : R), (2 : C)) + h((0 : R), (0 : C)) * 100.0
+}
+// a literal of numbers read off the block's arrays
+function counted(k: Int64) -> Float64 = {
+    let g = method_for(range<R>) <@> lambda(i) -> { let u: A = [Float64(k), 3.0, Float64(i)]; let s = sort(u, lambda(x) -> x); [s(0) + u(1), s(1), s(2)] } |> compute
+    g((1 : R), (0 : C)) + g((0 : R), (2 : C))
+}
+// rows of a grid whose shape the caller gives
+function runtime(k: Int64) -> Float64 = {
+    falling(grid) + twice(grid) * 10.0 + Float64(k)
+}
+let chained_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> chained(k), (+))
+let counted_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> counted(k), (+))
+let runtime_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> runtime(k), (+))
+let total = chained_sum + counted_sum + runtime_sum
+// EXPECT: chained_sum = 8986.0
+// EXPECT: counted_sum = 945.0
+// EXPECT: runtime_sum = 3500.0
+// EXPECT: total = 13431.0

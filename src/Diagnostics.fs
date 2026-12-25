@@ -313,6 +313,9 @@ module Codes =
             // store on disk is the problem. At the load site itself the same
             // failure is still BL2008.
             "BL2011", "a store or file the program names cannot be read"
+            // BL2012: a type name no declaration, import or type variable
+            // answers, wherever a type is written.
+            "BL2012", "unknown type name"
             // BL3xxx: types
             "BL3001", "type mismatch"
             "BL3002", "arity mismatch"
@@ -383,8 +386,10 @@ module Codes =
             // target (project with real/imag/abs first), a float->int cast
             // whose rounding is not visible at the cast site (only
             // `Int64(floor(x))` / `Int64(ceil(x))` truncate on license), a
-            // non-numeric operand, an operand whose type is not yet known,
-            // or a wrong arity.
+            // non-numeric operand (a label of an EnumIdx of Strings
+            // included: a cast observes its written value, which is text,
+            // never its position, formalism 3.10), an operand whose type is
+            // not yet known, or a wrong arity.
             "BL3019", "invalid numeric cast"
             // BL3020: an ERROR (formalism 2.4, the mixing rule). Nothing
             // converts implicitly: an integer beside a float or complex in
@@ -429,8 +434,9 @@ module Codes =
             "BL3035", "array read with tuple brackets"
             "BL3036", "tuple or pack read with array parentheses"
             // BL3039: design-finding note 4 (ruled 2026-12-19) -- a dimension
-            // with no content written in the source is refused; one empty at
-            // run time stays legal.
+            // with no content written in the source is refused (an extent that
+            // folds to 0 at compile time included, G615); one empty at run
+            // time stays legal.
             "BL3039", "dimension with no content"
             // BL3040: G537, the owner's ruling of 2026-12-20 -- the
             // constraints of a static struct admit no cell of its box.
@@ -673,9 +679,8 @@ module Codes =
             // raises it as a panic before its .NET stack runs out
             // (Interp/Core.fs evalCall, through StackGuard.sufficient, and its
             // call-depth budget); a compiled program dies with the OS status
-            // 0xC00000FD; on Windows it first writes its own BL8017 line naming
-            // the function its shadow stack recorded (a vectored handler set up
-            // at start, nothing per call: blade_runtime.hpp, blade_llvm_shim.c),
+            // 0xC00000FD (SIGSEGV on POSIX), after writing its own BL8017 line naming
+            // the function its shadow stack recorded (a handler set up at start, nothing per call: blade_runtime.hpp, blade_llvm_shim.c),
             // and `blade run` reports the exit under this code
             // (Build.describeCrashExitAfter).
             "BL8017", "stack overflow"
@@ -932,3 +937,14 @@ module Render =
 
     let renderAll (useColor: bool) (sm: SourceMap option) (ds: Diagnostic list) : string =
         ds |> List.map (render useColor sm) |> String.concat "\n\n"
+
+/// Why a driver produced nothing: the text it prints, and the diagnostics that text renders -- none when the
+/// failure is not about the program (no g++, a time-out), and the text says all there is.
+type DriverFailure =
+    { Text: string
+      Diagnostics: Diagnostic list }
+
+module DriverFailure =
+    let ofText (text: string) : DriverFailure = { Text = text; Diagnostics = [] }
+    let ofDiagnostics (useColor: bool) (sm: SourceMap option) (ds: Diagnostic list) : DriverFailure =
+        { Text = Render.renderAll useColor sm ds; Diagnostics = ds }

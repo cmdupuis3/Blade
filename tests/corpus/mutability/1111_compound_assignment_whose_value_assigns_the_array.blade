@@ -1,0 +1,52 @@
+// TEST: Compound Assignment Whose Value Assigns The Array
+// Gap G799 (a): `a(0) += swp()` reads a cell of the array `a` named where the
+// target is written, and stores into that array. `swp` gives the name another
+// array, which the statement leaves alone.
+type I = Idx<2>
+type A = Array<Int64 like I>
+let mut a: A = [1, 2]
+function swp() -> Int64 = { a = [10, 20]; 5 }
+a(0) += swp()
+// EXPECT: a = [10, 20]
+// a view keeps the first array: the store shows there
+let mut g: Array<Int64 like I, I> = [[1, 2], [3, 4]]
+let row = g(1)
+function fresh() -> Int64 = { g = [[10, 20], [30, 40]]; 5 }
+g(1, 0) *= fresh()
+// EXPECT: row = [15, 4]
+// EXPECT: g = [[10, 20], [30, 40]]
+// the subscript assigns the name
+let mut h: Array<Int64 like Idx<2>> = [1, 2]
+function at(k: Int64) -> Int64 = { h = [30, 40]; k }
+h(at(1)) += 5
+// EXPECT: h = [30, 40]
+// a local array and a nested function
+function inside() -> Int64 = {
+    let mut v: A = [1, 2]
+    function swap() -> Int64 = {
+        v = [10, 20]
+        Int64(5)
+    }
+    v(0) += swap()
+    v(1) -= 3
+    v(0) * 100 + v(1)
+}
+let local = inside()
+// EXPECT: local = 1017
+// a function parameter that does it
+let mut c: A = [1, 2]
+function run(f: (Int64) -> Int64) -> Int64 = { c(0) += f(1); c(0) }
+let got = run(lambda(k: Int64) -> { c = [7, 8]; k })
+// EXPECT: got = 7
+// EXPECT: c = [7, 8]
+// writes to cells are no assignment of the name: the store lands in the array
+let mut b: A = [1, 2]
+function poke() -> Int64 = { b(1) = 100; 1 }
+b(1) += poke()
+b(0) += poke()
+// EXPECT: b = [2, 100]
+// written out, the store runs after the value and takes the new array
+let mut d: A = [1, 2]
+function swd() -> Int64 = { d = [10, 20]; 5 }
+d(0) = d(0) + swd()
+// EXPECT: d = [6, 20]

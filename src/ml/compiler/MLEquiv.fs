@@ -182,7 +182,7 @@ let private isBuiltinScalarName (n: string) =
         [ "Int"; "Int32"; "Int64"
           "Float"; "Float32"; "Float64"; "Double"
           "Complex64"; "Complex128"
-          "Bool"; "Nat"; "Char" ]
+          "Bool"; "Nat"; "Nat32"; "Nat64"; "Char" ]
 
 let private groupStr (g: Group) = match g with O3 -> "O3" | SO3 -> "SO3" | Point n -> n
 
@@ -193,7 +193,7 @@ let private isPointGroup (g: Group) = g.IsPoint
 let private staticArgValue (statics: StaticEnv) (e: Expr) : Result<StaticValue, string> =
     match e.Kind with
     | ExprKind.ExprLit (LitInt n) -> Ok (SVInt n)
-    | ExprKind.ExprVar name ->
+    | StaticName name ->
         match Map.tryFind name statics.Values with
         | Some sv -> Ok sv
         | None -> Error $"'{name}' is not a `let static` binding"
@@ -209,7 +209,7 @@ let private specOfArg (statics: StaticEnv) (what: string) (e: Expr) : Result<Spe
 let private pgGroupArgName (statics: StaticEnv) (e: Expr) : Result<string, string> =
     match e.Kind with
     | ExprKind.ExprLit (LitString s) -> Ok s
-    | ExprKind.ExprVar name ->
+    | StaticName name ->
         match Map.tryFind name statics.Values with
         | Some (SVString s) -> Ok s
         | Some _ -> Error ($"'{name}' is a `let static` binding but not a STRING -- GROUP names a registered point group, e.g. \"C4\"")
@@ -519,7 +519,7 @@ let private o3OpNames =
 let private shapeOfStatic (sv: StaticValue) : InvShape =
     match sv with
     | SVInt _ | SVFloat _ | SVBool _ -> InvScalar
-    | SVTuple _ -> InvAgg None
+    | SVCells _ -> InvAgg None
     | _ -> InvShapeUnknown
 
 /// The scalar builtins a certified body may apply to invariants.
@@ -550,6 +550,13 @@ let rec private judge (ctx: Ctx) (env: Map<string, RepStatus>) (e: Expr)
                     | Rep _ -> reject "a representation-typed value may not be packed into a literal aggregate -- the aggregate does not transform as a rep"
                     | Opaque -> Ok Opaque)))
             (Ok (Inv (InvAgg None)))
+    // a subset of an invariant array is one; a representation's components are not to be taken apart
+    | ExprKind.ExprSubset (a, _, _) ->
+        j a |> Result.bind (fun sa ->
+            match sa with
+            | Inv _ -> Ok (Inv (InvAgg None))
+            | Rep _ -> reject "a subset of a representation-typed value is some of its basis-dependent components -- it does not transform as a rep"
+            | Opaque -> Ok Opaque)
     | ExprKind.ExprVar n ->
         match Map.tryFind n env with
         | Some st -> Ok st

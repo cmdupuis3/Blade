@@ -1,0 +1,15 @@
+// TEST: a capturing function called per cell and also passed as a value
+// B5: one use of the name as a value (the argument of `ap`)
+// keeps the closure's declared std::function type, which the callee's parameter
+// has; the calls beside it read the same closure.
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let k: Float64 = 10.0
+function shifted(x: Float64) -> Float64 = x + k
+function ap(f: Float64 -> Float64, x: Float64) -> Float64 = f(x) * 2.0
+let cells = method_for(xs) <@> lambda(x) -> shifted(x) * 3.0 |> compute
+let passed = ap(shifted, 1.0)
+let g = shifted
+let named = g(2.0) + shifted(3.0)
+// EXPECT: cells = [33.0, 36.0, 42.0]
+// EXPECT: passed = 22.0
+// EXPECT: named = 25.0

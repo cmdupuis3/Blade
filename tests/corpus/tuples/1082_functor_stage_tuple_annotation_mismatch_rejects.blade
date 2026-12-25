@@ -1,0 +1,6 @@
+// TEST: A Stage's Tuple Annotation Meets The Cells (rejects)
+// ERROR: BL3001
+// Gap G622: a `<$>` stage's written tuple parameter was never compared with the
+// cells it maps.
+let ts = [(Int64(1), Float64(2.0)), (Int64(3), Float64(4.0))]
+let bad = ((lambda(p: (Int32, Float64)) -> p[1]) <$> ts) |> compute

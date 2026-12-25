@@ -30,6 +30,20 @@
 #include <vector>
 #include "blade_shortest.h"  // the display print form's float spelling (P3-26)
 #if !defined(__CUDA_ARCH__)
+// ---- AddressSanitizer builds (--memcheck, GCC and clang) ------------------
+// LeakSanitizer (Linux) would report every module-level binding, leaked by
+// design, and turn a clean exit into a failure; blade_memcheck.hpp's report
+// does the leak accounting. ASAN_OPTIONS=detect_leaks=1 brings it back.
+#if defined(__SANITIZE_ADDRESS__)
+#  define BLADE_ASAN_BUILD 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define BLADE_ASAN_BUILD 1
+#  endif
+#endif
+#if defined(BLADE_ASAN_BUILD) && !defined(_MSC_VER)
+extern "C" __attribute__((used, weak)) const char* __asan_default_options() { return "detect_leaks=0"; }
+#endif
 // ---- libm, evaluated at RUN TIME (docs/formalism.md section 2.4) ----------
 //
 // The contract: a transcendental intrinsic's value is the PLATFORM libm's,
@@ -299,33 +313,44 @@ namespace blade_arith {
   // StaticEval.floatPowInt at compile time -- so the lanes agree bit for bit
   // (no fast-math reassociation exists to reorder it). A literal exponent
   // constant-propagates to the multiply chain (`x ^ 2` is x * x).
-  inline double fpowi(double x, int64_t e) {
-    uint64_t n = e < 0 ? 0ULL - static_cast<uint64_t>(e) : static_cast<uint64_t>(e);
+  // fpown / cpown take the unsigned exponent (Nat32, Nat64), which is never
+  // negative and may be past Int64's range.
+  inline double fpown(double x, uint64_t n) {
     double y = (n & 1ULL) ? x : 1.0;
     while ((n >>= 1) != 0) {
       x = x * x;
       if (n & 1ULL) y = y * x;
     }
-    return e < 0 ? 1.0 / y : y;
+    return y;
+  }
+  inline double fpowi(double x, int64_t e) {
+    return e < 0 ? 1.0 / fpown(x, 0ULL - static_cast<uint64_t>(e)) : fpown(x, static_cast<uint64_t>(e));
   }
   // Float32 base: evaluated in double and rounded ONCE to float, the fpowf rule.
   inline float fpowif(double x, int64_t e) { return static_cast<float>(fpowi(x, e)); }
+  inline float fpownf(double x, uint64_t n) { return static_cast<float>(fpown(x, n)); }
   // Complex base: the same squaring over std::complex's multiply (libgcc's
   // __muldc3 semantics, which the interpreter's complexMul ports) and the
   // reciprocal through its divide (__divdc3, the interpreter's complexDiv).
-  inline std::complex<double> cpowi(std::complex<double> x, int64_t e) {
-    uint64_t n = e < 0 ? 0ULL - static_cast<uint64_t>(e) : static_cast<uint64_t>(e);
+  inline std::complex<double> cpown(std::complex<double> x, uint64_t n) {
     std::complex<double> y = (n & 1ULL) ? x : std::complex<double>(1.0, 0.0);
     while ((n >>= 1) != 0) {
       x = x * x;
       if (n & 1ULL) y = y * x;
     }
-    return e < 0 ? std::complex<double>(1.0, 0.0) / y : y;
+    return y;
+  }
+  inline std::complex<double> cpowi(std::complex<double> x, int64_t e) {
+    return e < 0 ? std::complex<double>(1.0, 0.0) / cpown(x, 0ULL - static_cast<uint64_t>(e)) : cpown(x, static_cast<uint64_t>(e));
   }
   // Complex64: evaluated as Complex128, each component rounded once (the
   // blade_libm complex<float> rule).
   inline std::complex<float> cpowi(std::complex<float> x, int64_t e) {
     std::complex<double> r = cpowi(std::complex<double>(x), e);
+    return std::complex<float>(static_cast<float>(r.real()), static_cast<float>(r.imag()));
+  }
+  inline std::complex<float> cpown(std::complex<float> x, uint64_t n) {
+    std::complex<double> r = cpown(std::complex<double>(x), n);
     return std::complex<float>(static_cast<float>(r.real()), static_cast<float>(r.imag()));
   }
   // NON-template entry points are what codegen emits: the shadow-frame scan
@@ -512,8 +537,13 @@ namespace blade_rt {
 // line is available without changing every emitted body, so none is printed.
 // Not covered, falling back to `blade run`'s exit-code report: an OpenMP worker
 // or any other thread (the handler answers the main thread only, whose stack
-// guarantee it set), a CUDA program (nvcc host passes skip this block), and
-// POSIX, where catching SIGSEGV on an alternate stack is not equally small.
+// guarantee it set) and a CUDA program (nvcc host passes skip this block).
+// POSIX has the same report from a SIGSEGV / SIGBUS handler on an alternate
+// stack: the fault is the main thread's overflow when its address lies in the
+// region the stack limit allows below the frame that installed the handler
+// (the stack grows on demand, so an access inside it never faults), and the
+// handler, reset on entry, returns to the same access, so the process still
+// dies of the signal (exit 139). No report under an unlimited stack.
 // The declarations are hand-written, as in blade_run_record.hpp: <windows.h>
 // would drag its macros into every program; these redeclare the SDK's own
 // entry points compatibly in either include order.
@@ -570,6 +600,55 @@ namespace blade_rt {
     so_stack = stack;
     so_depth = &depth;
     return AddVectoredExceptionHandler(1, &so_handler) != nullptr;
+  }
+  inline const bool so_installed = install_stack_overflow_report();
+}
+#elif !defined(_WIN32) && !defined(__CUDACC__) && !defined(BLADE_NO_STACK_REPORT)
+#include <signal.h>
+#include <sys/resource.h>
+#include <unistd.h>
+namespace blade_rt {
+  inline Frame* so_stack = nullptr;
+  inline int* so_depth = nullptr;
+  inline std::uintptr_t so_top = 0, so_low = 0;   // the main thread's stack region
+  alignas(16) inline char so_altstack[64 * 1024];
+  inline void so_write(const char* s) {
+    std::size_t n = 0;
+    while (s[n]) ++n;
+    if (::write(2, s, n) < 0) return;
+  }
+  inline void so_handler(int, siginfo_t* info, void*) {
+    const std::uintptr_t at = reinterpret_cast<std::uintptr_t>(info->si_addr);
+    if (at < so_low || at >= so_top) return;
+    so_write("error[BL8017]: the program overflowed its stack: unbounded or very deep recursion\n");
+    const int d = so_depth ? *so_depth : 0;
+    if (d > 0 && so_stack) {
+      const char* fn = so_stack[d - 1 < 64 ? d - 1 : 64].fn;
+      const bool recursing = d > 64 && so_stack[63].fn == so_stack[64].fn;
+      so_write(recursing ? "  in `" : "  under `");
+      so_write(fn ? fn : "?");
+      so_write(recursing ? "`, still recursing when the stack ran out\n"
+                         : "`, the innermost function that keeps a frame\n");
+    }
+  }
+  inline bool install_stack_overflow_report() {
+    struct rlimit lim;
+    if (::getrlimit(RLIMIT_STACK, &lim) != 0 || lim.rlim_cur == RLIM_INFINITY) return false;
+    so_stack = stack;
+    so_depth = &depth;
+    so_top = reinterpret_cast<std::uintptr_t>(&lim);
+    // 1 MiB more than the limit: the access that overflows may be a frame past it
+    const std::uintptr_t span = static_cast<std::uintptr_t>(lim.rlim_cur) + 1024 * 1024;
+    so_low = so_top > span ? so_top - span : 0;
+    stack_t alt{};
+    alt.ss_sp = so_altstack;
+    alt.ss_size = sizeof so_altstack;
+    if (::sigaltstack(&alt, nullptr) != 0) return false;
+    struct sigaction act{};
+    act.sa_sigaction = so_handler;
+    act.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+    sigemptyset(&act.sa_mask);
+    return ::sigaction(SIGSEGV, &act, nullptr) == 0 && ::sigaction(SIGBUS, &act, nullptr) == 0;
   }
   inline const bool so_installed = install_stack_overflow_report();
 }
@@ -711,7 +790,11 @@ namespace blade_rt {
       std::size_t size() const { return static_cast<std::size_t>(pptr() - pbase()); }
     };
     template <class F>
-    iter_type put_marked(iter_type out, std::ios_base& io, char fill, F v) const {
+    iter_type put_marked(iter_type out, std::ios_base& io, char fill, F x) const {
+      // Every NaN prints "nan" (formalism 2.4). The sign bit goes before the
+      // base facet formats: glibc writes "-nan" where ucrt writes "nan". The
+      // bit suffix below reads the value as it came.
+      const F v = std::isnan(x) ? std::fabs(x) : x;
       // Only the defaultfloat layout drops the point; fixed/scientific/
       // hexfloat and showpoint keep theirs, and a huge precision is left
       // to the base facet rather than the fixed sink.
@@ -739,7 +822,7 @@ namespace blade_rt {
         if constexpr (std::is_same<F, double>::value) {
           if (bits_ && n + 20 < sizeof s.b) {
             unsigned long long u;
-            std::memcpy(&u, &v, sizeof u);
+            std::memcpy(&u, &x, sizeof u);
             n += (std::size_t)std::snprintf(s.b + n, sizeof s.b - n, " #%016llx", u);
           }
         }
@@ -888,6 +971,28 @@ namespace blade_rt {
       panic("BL8014", "float-to-integer conversion of NaN or an out-of-range value", file, line);
     return static_cast<T>(x);
   }
+  // The unsigned integers, Nat32 and Nat64: no -1 arm, and a value held in
+  // [0, 2^w). An exponent is signed (and may be negative) or unsigned (and may not).
+  template <typename T> inline T idivn(T a, T b, const char* file, int line) {
+    if (b == 0) panic("BL8013", "integer division by zero", file, line);
+    return a / b;
+  }
+  template <typename T> inline T imodn(T a, T b, const char* file, int line) {
+    if (b == 0) panic("BL8013", "integer modulo by zero", file, line);
+    return a % b;
+  }
+  template <typename T> inline T f2in(double x, const char* file, int line) {
+    constexpr double lim = 2.0 * static_cast<double>(T(1) << (sizeof(T) * 8 - 1));
+    if (!(x > -1.0 && x < lim))
+      panic("BL8014", "float-to-integer conversion of NaN or an out-of-range value", file, line);
+    return static_cast<T>(x);
+  }
+  inline uint64_t idivn64(uint64_t a, uint64_t b, const char* file = nullptr, int line = 0) { return idivn<uint64_t>(a, b, file, line); }
+  inline uint32_t idivn32(uint32_t a, uint32_t b, const char* file = nullptr, int line = 0) { return idivn<uint32_t>(a, b, file, line); }
+  inline uint64_t imodn64(uint64_t a, uint64_t b, const char* file = nullptr, int line = 0) { return imodn<uint64_t>(a, b, file, line); }
+  inline uint32_t imodn32(uint32_t a, uint32_t b, const char* file = nullptr, int line = 0) { return imodn<uint32_t>(a, b, file, line); }
+  inline uint64_t f2in64(double x, const char* file = nullptr, int line = 0) { return f2in<uint64_t>(x, file, line); }
+  inline uint32_t f2in32(double x, const char* file = nullptr, int line = 0) { return f2in<uint32_t>(x, file, line); }
   inline int64_t idiv64(int64_t a, int64_t b, const char* file = nullptr, int line = 0) { return idiv<int64_t>(a, b, file, line); }
   inline int32_t idiv32(int32_t a, int32_t b, const char* file = nullptr, int line = 0) { return idiv<int32_t>(a, b, file, line); }
   inline int64_t imod64(int64_t a, int64_t b, const char* file = nullptr, int line = 0) { return imod<int64_t>(a, b, file, line); }

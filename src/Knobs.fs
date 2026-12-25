@@ -163,7 +163,7 @@ let blasPrefer =
           v "library / blas" "the library for every shape it serves"
           v "<other>" "reads as auto" ]
         (ClearedAndPinned "native") Persisted true
-        "Who serves a contraction both a native Blade kernel (the packed syrk tile) and the BLAS library can serve."
+        "Who serves a contraction both a native Blade kernel (the packed syrk tile) and the BLAS library can serve. `--blas-prefer` sets it for one command."
 let blasFlavor =
     knob "BLADE_BLAS_FLAVOR" Infrastructure [ Compiler ] "unset"
         [ v "mkl" "the library is MKL: its headers, and the library preferred under BLADE_BLAS_PREFER=auto" ]
@@ -400,20 +400,32 @@ let oneCellRead =
 let privateMirror =
     gateOn "BLADE_PRIVATE_MIRROR" []
         "Private mirror: a computed pair space under a declared dense layout, its pair law proved exact, is compiled as its triangle and reconstructed."
+let shortFolds =
+    gateOn "BLADE_SHORT_FOLDS" []
+        "Short folds: a dot-class fold of a known length below two vectors is an inline chain, not a call of the lane routine."
+let stackCells =
+    gateOn "BLADE_STACK_CELLS" []
+        "Small storage: an array of fixed shape, at most 64 cells, that one scope makes and frees lives in the frame, and a call's result is written there."
+let ownedMove =
+    gateOn "BLADE_OWNED_MOVE" []
+        "The owned move: a whole-array reassignment of an owning binding frees its previous pool and takes the new one."
 let orbitActions =
     gateOn "BLADE_ORBIT_ACTIONS" [ v "strict" "strict builds only (a licensed build keeps the licensed walk)" ]
         "The rank-2 row orbit action: one pass over the canonical cells feeds every weighted row chain."
 
 // ---- the emission A/B arms ----
+let gemmTile =
+    armOn "BLADE_GEMM_TILE" []
+        "The packed register tile for the native matmul and gram(A, B) over two arrays; 0/off is the loop or the jam."
 let syrkTile =
     armOn "BLADE_SYRK_TILE" []
-        "The packed-triangle 6x8 register tile for the same-array comm row contraction and real-f64 gram(A, A)."
+        "The packed-triangle register tile for the same-array comm row contraction and real gram(A, A)."
 let antisymTile =
-    armOn "BLADE_ANTISYM_TILE" [ v "6x8" "the sequential 6x8 tile (the default)"; v "4x4 / paired" "the paired 4x4 tile" ]
-        "The antisym pair contraction's packed tile: the sequential 6x8 (default), the paired 4x4, or the plain nest."
+    armOn "BLADE_ANTISYM_TILE" [ v "6x8" "the sequential tile (the default; 8x24 with AVX-512)"; v "4x4 / paired" "the paired 4x4 tile" ]
+        "The antisym pair contraction's packed tile: the sequential one (default), the paired 4x4, or the plain nest."
 let simplexTile =
     armOn "BLADE_SIMPLEX_TILE" []
-        "The rank-3 simplex comm contraction's 6x8 tile with the W panel; 0/off is the plain per-cell nest."
+        "The rank-3 simplex comm contraction's tile with the W panel; 0/off is the plain per-cell nest."
 let tileTune =
     knob "BLADE_TILE_TUNE" AbArm [ Compiler ] "unset: each key's own default"
         [ v "syrk_g=<n>" "syrk tile row panels per group (1..8, default 4)"
@@ -471,6 +483,12 @@ let fpContract =
         Cleared EnvOnly true
         "The g++ -ffp-contract= mode (default fast); off is the per-build reproducible mode; the LLVM lane follows the same default."
 
+let gccPermGuard =
+    knob "BLADE_GCC_PERM_GUARD" Policy [ Compiler ] "on with g++ 15 and later"
+        [ v "off / 0" "neither guard: no flag, and no pragma in the runtime header" ]
+        Cleared EnvOnly true
+        "Guards against two faults of g++ that give wrong values: no forwprop pass (15 and later), -ffp-contract=on for fast (15.0 to 15.2)."
+
 // ---- paths, printing, records ----
 let stdlib =
     knob "BLADE_STDLIB" Infrastructure [ Compiler ] "unset: the checkout's stdlib/, then the deployed copy"
@@ -496,7 +514,7 @@ let printBits =
         "A run-time test instrument: each printed float's raw IEEE-754 bit pattern after its decimal text."
 let tileCache =
     knob "BLADE_TILE_CACHE" Policy [ Compiler; CompiledProgram ] "off"
-        [ v "1 / on" "the store %LOCALAPPDATA%\\Blade\\tile-cache"; v "<absolute path>" "that store"; v "0 / off" "off"
+        [ v "1 / on" "the store %LOCALAPPDATA%\\Blade\\tile-cache (~/.cache/blade/tile-cache off Windows)"; v "<absolute path>" "that store"; v "0 / off" "off"
           v "<other>" "off (a relative path too), at every compiler site" ]
         Cleared EnvOnly true
         "Revision reuse of tiled bindings (structural/04): the compiler plans them and the program probes, loads and stores."
@@ -516,12 +534,10 @@ let poolRetain =
           v "0 / off / false" "the pre-wave-6 limits, 4 MB / 8 MB"
           v "1 / on / true" "the probe arm, 64 MB / 96 MB"
           v "<maxMB>:<budgetMB>" "an explicit pair, 0 < max <= budget <= 1048576"
+          v "small / <policy>+small" "the default limits, or that policy's, and the small-block cache: freed blocks of at most 512 B are kept too"
           v "<other>" "the default, with a warning" ]
         (ClearedAndPinned "default") Persisted true
-        "The runtime allocator's pool-retention policy: the largest retained block and the retained-bytes budget."
-let ownedMove =
-    armOn "BLADE_OWNED_MOVE" []
-        "The owned move: a whole-array reassignment of an owning binding frees its previous pool and takes the new one."
+        "The runtime allocator's pool-retention policy: the largest retained block, the retained-bytes budget, and the opt-in small-block cache."
 let workspaceCensus =
     knob "BLADE_WORKSPACE_CENSUS" Instrumentation [ Compiler ] "off: no census code"
         [ v "1 / on" "count per-worker scratch of threaded sites into the run record's `workspace` member" ]
@@ -540,18 +556,18 @@ let llvm =
         Cleared EnvOnly true
         "Tries the direct LLVM back end first for run / compile / emit, falling back to the C++ lane when it declines."
 let llvmClang =
-    knob "BLADE_LLVM_CLANG" Infrastructure [ Compiler ] "clang on PATH, then C:\\msys64\\clang64\\bin\\clang.exe"
+    knob "BLADE_LLVM_CLANG" Infrastructure [ Compiler ] "clang on PATH, then (Windows) C:\\msys64\\clang64\\bin\\clang.exe"
         [ v "<path>" "this clang, used verbatim (trimmed)" ]
         Untouched EnvOnly true
         "The clang the LLVM lane uses, verbatim: a bad value fails loudly instead of being replaced."
 let exeCache =
-    knob "BLADE_EXE_CACHE" Infrastructure [ Compiler ] "on: %LOCALAPPDATA%\\Blade\\exe-cache"
+    knob "BLADE_EXE_CACHE" Infrastructure [ Compiler ] "on: %LOCALAPPDATA%\\Blade\\exe-cache (~/.cache/blade/exe-cache off Windows)"
         [ v "1 / on" "the default directory"; v "0 / off" "disabled (`--no-cache`)"; v "<absolute path>" "that directory"
           v "<relative path>" "disabled" ]
         Untouched EnvOnly true
         "The content-addressed executable cache, keyed on the emitted text and the CPU -march=native resolves to."
 let pch =
-    knob "BLADE_PCH" Infrastructure [ Compiler ] "on: %LOCALAPPDATA%\\Blade\\pch-cache"
+    knob "BLADE_PCH" Infrastructure [ Compiler ] "on: %LOCALAPPDATA%\\Blade\\pch-cache (~/.cache/blade/pch-cache off Windows)"
         [ v "1 / on" "the default directory"; v "0 / off" "disabled"; v "<absolute path>" "that directory" ]
         Untouched EnvOnly true
         "The precompiled prelude: a generated program's leading include block is compiled once per flag set."
@@ -575,11 +591,21 @@ let interpTimeoutMs =
         [ v "<ms>" "a positive per-test ceiling; a malformed value is the default" ]
         Untouched EnvOnly true
         "The per-test ceiling of the interpreter differential, in milliseconds."
+let testJobs =
+    knob "BLADE_TEST_JOBS" TestHarness [ Harness ] "the processor count"
+        [ v "<n>" "n >= 1 tests in flight"; v "1" "one test at a time" ]
+        Untouched EnvOnly true
+        "How many corpus and documentation tests the harness compiles and runs at once."
 let interpJobs =
     knob "BLADE_INTERP_JOBS" TestHarness [ Harness ] "the processor count"
         [ v "<n>" "n >= 1 tests prepared ahead"; v "1" "one test at a time (the A/B arm)" ]
         Untouched EnvOnly true
-        "How many tests' compiled side the interpreter differential prepares ahead of the test it judges."
+        "How many tests' compiled side the interpreter and LLVM differentials prepare ahead of the test they judge."
+let optDiffJobs =
+    knob "BLADE_OPT_DIFF_JOBS" TestHarness [ Harness ] "half the processor count, fewer when free memory is short"
+        [ v "<n>" "n >= 1 emission worker processes"; v "1" "emit in this process, one program at a time (the A/B arm)" ]
+        Untouched EnvOnly true
+        "How many worker processes emit the corpus for the optimizer differentials."
 let interpReading =
     knob "BLADE_INTERP_READING" TestHarness [ Compiler ] "unset: the interpreter's own forcing schedule, unchanged"
         [ v "binding" "reading A: an uncomputed array binding is evaluated at its binding and kept"
@@ -587,6 +613,12 @@ let interpReading =
           v "<other>" "reads as unset" ]
         Cleared EnvOnly true
         "Test instrument (borrow oracle): which evaluation reading the interpreter gives an uncomputed array binding; set alone, those bindings do not print."
+let sessionInterpSteps =
+    knob "BLADE_SESSION_INTERP_STEPS" Policy [ Compiler ] "1000000000: the interpreter's own ceiling"
+        [ v "<n>" "n >= 1 interpreter steps one notebook or REPL input may take before it is compiled instead"
+          v "<other>" "reads as unset" ]
+        Cleared EnvOnly true
+        "How many interpreter steps one notebook or REPL input may take before it moves to compiled evaluation."
 let netcdfDir =
     knob "NETCDF_DIR" Infrastructure [ Compiler ] "unset: bare -lnetcdf"
         [ v "<dir>" "the NetCDF include / link root" ]
@@ -660,7 +692,7 @@ let gradDump =
         Untouched EnvOnly false
         "Prints each synthesized ad.grad / ad.vjp / ad.jvp declaration (F# structural form) on stderr."
 let memcheckCxx =
-    knob "BLADE_MEMCHECK_CXX" Infrastructure [ Compiler ] "C:\\msys64\\clang64\\bin\\clang++.exe"
+    knob "BLADE_MEMCHECK_CXX" Infrastructure [ Compiler ] "Windows: C:\\msys64\\clang64\\bin\\clang++.exe; elsewhere g++"
         [ v "<path>" "the clang++ the memcheck profile tries first" ]
         Untouched EnvOnly false
         "The clang++ the memcheck profile tries before the MSYS2 clang64 default."
@@ -702,12 +734,12 @@ let all : Knob list =
       joinProducer; streamGroupFold; streamMaskReplay; sortTerminal; streamFoldFuse
       keyedProjection; transposeElide; callElide; recompute; recFront; recWindow; groupView
       groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; modeProductDest; haloCache
-      foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; syrkTile; antisymTile; simplexTile; tileTune
-      orbitFold; domainDiagonal; foldLanes; foldRowSlots; orbitScatter; orbitPull
-      orbitActions; joinThreads; march; fpContract; stdlib; printSelection; printForm; printBits
+      foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; gemmTile; syrkTile; antisymTile; simplexTile; tileTune
+      orbitFold; domainDiagonal; foldLanes; shortFolds; stackCells; foldRowSlots; orbitScatter; orbitPull
+      orbitActions; joinThreads; march; fpContract; gccPermGuard; stdlib; printSelection; printForm; printBits
       tileCache; tileCacheVerbose; runRecord; poolRetain; ownedMove; workspaceCensus
       privateSpool; llvm; llvmClang; exeCache; pch; toolchainFile; perfCounters
-      phaseTiming; interpTimeoutMs; interpJobs; interpReading; netcdfDir; blasFlavor; memberVerbose
+      phaseTiming; interpTimeoutMs; testJobs; interpJobs; optDiffJobs; interpReading; sessionInterpSteps; netcdfDir; blasFlavor; memberVerbose
       poolEarlyRelease
       blasLink; blasInclude; lapackLink; lapackInclude; msmpiBin; llvmBricks; llvmFacts
       llvmDumpIr; shapeSpecCap; debugShapeSpec; gradDump; memcheckCxx; exeCacheVerbose
@@ -892,6 +924,13 @@ let rawInScope (k: Knob) (scope: EnvironmentVariableTarget) : string | null =
 let fpContractMode () : string =
     Parse.fpContractMode (raw fpContract)
 
+/// BLADE_GCC_PERM_GUARD's setting, trimmed and lower-cased; unset, empty or all
+/// blanks is "" (the default: by the version of g++, Build.permutationGuardFlags).
+let gccPermGuardMode () : string =
+    match raw gccPermGuard with
+    | null -> ""
+    | v -> v.Trim().ToLowerInvariant()
+
 /// Does this build CONTRACT (`a*b + c` may become one FMA)? At `fast` (the
 /// default), `on` and `1`: the LLVM lane's per-instruction `contract` flag
 /// and g++'s fast / on modes. Every other mode (`off`, `0`, an unknown word)
@@ -922,6 +961,13 @@ let ompMinLengthDefault = 500000L
 /// thread team. Unset, negative or malformed = the default.
 let ompMinLengthValue () : int64 =
     Parse.int64OrMore 0L (raw ompMinLength) |> Option.defaultValue ompMinLengthDefault
+
+/// BLADE_SESSION_INTERP_STEPS: how many interpreter steps one notebook or REPL
+/// input may take before the session compiles it instead. `None` when unset or
+/// malformed: the interpreter's own ceiling (`Interp.Value.defaultLimits`) is
+/// then the budget, and reaching it moves the input to the compiled lane all
+/// the same.
+let sessionInterpStepsValue () : int64 option = Parse.int64OrMore 1L (raw sessionInterpSteps)
 
 /// Positive band overrides; read on each admission, never cached.
 let recBandRowsValue () : int64 option = Parse.int64OrMore 1L (raw recBandRows)

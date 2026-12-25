@@ -1,0 +1,19 @@
+// TEST: an untyped kernel parameter beside a typed value keeps no unit of its own (G993)
+// The cell's element is known before the body is typed, its unit is not the
+// product's: `w * t` is a plain number, `real(v * k)` over complex cells a real.
+Unit second
+let ts: Array<Float64<second> like Idx<2>> = [1.0, 4.0]
+let w: Float64<1/second> = 2.0
+let k: Float64 = 2.0
+let z: Array<Complex128 like Idx<2>> = [complex(1.0, 2.0), complex(3.0, 4.0)]
+let cs: Array<Complex128<second> like Idx<2>> = [complex(1.0, 2.0), complex(3.0, 4.0)]
+let roots = ts <@> lambda(t) -> sqrt(w * t * 8.0) |> compute
+let nested = ts <@> lambda(t) -> reduce(ts <@> lambda(u) -> sqrt(w * u * 8.0) + t * w, (+)) |> compute
+let total: Float64<second> = reduce(ts <@> lambda(t) -> t * k, (+))
+let parts = z <@> lambda(v) -> real(v * k) |> compute
+let phases = cs <@> lambda(v) -> real(v * w) + 1.0 |> compute
+// EXPECT: roots = [4.0, 8.0]
+// EXPECT: nested = [16.0, 28.0]
+// EXPECT: total = 10.0
+// EXPECT: parts = [2.0, 6.0]
+// EXPECT: phases = [3.0, 7.0]

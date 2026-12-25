@@ -1,0 +1,39 @@
+// TEST: Guard Over A Ragged Array
+// Gap G822: refused in the C++ lane (BL7004), and computed but not printed in the interpreter. Zeros have the
+// row lengths of the guarded array.
+type I = Idx<3>
+let lens: Array<Int64 like I> = [2, 1, 3]
+type Rag = Array<Float64 like I, RaggedIdx<lens>>
+let rg: Rag = [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0]]
+let whole = [[1, 2], [3], [4, 5, 6]]
+let n = Int64(floor(3.5))
+function pass(k: Int64, r: Rag) -> Rag = guard(k > 2, r)
+function total(k: Int64, r: Rag) -> Float64 = {
+    let g = guard(k > 2, r)
+    let sums = method_for(g) <@> lambda(q) -> reduce(q, (+)) |> compute
+    reduce(sums, (+))
+}
+let kept = guard(n > 2, whole) |> compute
+let zeros = guard(n > 9, whole) |> compute
+let map_kept = guard(n > 2, method_for(whole) <@> lambda(e) -> e + 1) |> compute
+let map_zeros = guard(n > 9, method_for(whole) <@> lambda(e) -> e + 1) |> compute
+let twice = guard(n > 1, guard(n > 2, rg)) |> compute
+let row = guard(n > 2, whole(2)) |> compute
+let row_zeros = guard(n > 9, whole(2)) |> compute
+let from_call = pass(n, rg)
+let from_call_zeros = pass(0, rg)
+let t = total(n, rg) + 100.0 * total(0, rg)
+let folded = method_for(guard(n > 2, whole)) <@> lambda(r) -> reduce(r, (+)) |> compute
+let source = whole
+// EXPECT: kept = [[1, 2], [3], [4, 5, 6]]
+// EXPECT: zeros = [[0, 0], [0], [0, 0, 0]]
+// EXPECT: map_kept = [[2, 3], [4], [5, 6, 7]]
+// EXPECT: map_zeros = [[0, 0], [0], [0, 0, 0]]
+// EXPECT: twice = [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0]]
+// EXPECT: row = [4, 5, 6]
+// EXPECT: row_zeros = [0, 0, 0]
+// EXPECT: from_call = [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0]]
+// EXPECT: from_call_zeros = [[0.0, 0.0], [0.0], [0.0, 0.0, 0.0]]
+// EXPECT: t = 21.0
+// EXPECT: folded = [3, 3, 15]
+// EXPECT: source = [[1, 2], [3], [4, 5, 6]]

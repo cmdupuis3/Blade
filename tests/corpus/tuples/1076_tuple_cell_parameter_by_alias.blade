@@ -1,0 +1,10 @@
+// TEST: A Tuple Alias Names A Kernel's Tuple Cell
+// Gap G622: an alias of a tuple type is the tuple it names, on a lambda's
+// parameter and on a named function's.
+type Cell = (Int64, Float64)
+let ts = [(Int64(1), Float64(2.0)), (Int64(3), Float64(4.0))]
+let seconds = (method_for(ts) <@> lambda(p: Cell) -> p[1]) |> compute
+function thirds(p: Cell) -> Float64 = p[1] * 3.0
+let named = (method_for(ts) <@> thirds) |> compute
+// EXPECT: seconds = [2.0, 4.0]
+// EXPECT: named = [6.0, 12.0]

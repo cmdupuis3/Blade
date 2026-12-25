@@ -1,0 +1,13 @@
+// TEST: Static bounds past Int32 keep their Int64 value, and an extent may pass Int32 on the way
+// Gap G619, the near misses. `lo` and `hi` are Int64 statics: the range counted
+// from 0, their low 32 bits. `w * w` is past Int32, but the extent it is divided
+// down to is 2.
+let static n: Int64 = 65536
+let static lo = n * n
+let static hi = lo + 3
+let r = method_for(lo..hi) <@> lambda(i) -> Float64(i) - 4294967296.0 |> compute
+let static w = 50000
+let v: Array<Float64 like Idx<w * w / 1250000000>> = [1.0, 2.0]
+let s = reduce(v, (+))
+// EXPECT: r = [0.0, 1.0, 2.0]
+// EXPECT: s = 3.0

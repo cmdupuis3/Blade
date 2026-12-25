@@ -10,4 +10,4 @@ let p = method_for(x) <@> lambda(v) -> v * 2.0
 let qq = { let z: Float64 = 0.0; method_for(p) <@> lambda(v) -> v + 1.0 + z }
 let s = reduce(p, lambda(a, b) -> a + b + Float64(extents(qq)), { x(0) = 10.0; Float64(0) })
 let w = p(0)
-// ERROR: BL4005 @ 10:1
+// ERROR: BL4005 @ 10:67

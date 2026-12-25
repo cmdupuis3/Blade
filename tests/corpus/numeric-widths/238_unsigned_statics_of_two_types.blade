@@ -1,0 +1,39 @@
+// TEST: Unsigned Statics Of Two Types
+// Gap G825: two integer statics of different types take one type, at compile time and
+// at run time: Nat32 widens to Nat64, a signed one takes the unsigned type. The C++
+// lane computed `narrow - wide` in 32 bits, the interpreter in 64; `count - step` was
+// -2 as a static and 18446744073709551614 at run time.
+let static narrow: Nat32 = 5
+let static wide: Nat64 = 7
+let static count: Nat = 5
+let static step: Int64 = 7
+let static small: Int32 = 7
+let static s1 = narrow - wide
+let r1 = narrow - wide
+let static s2 = count - step
+let r2 = count - step
+let static s3 = narrow - small
+let r3 = narrow - small
+let static s4 = small - count
+let r4 = small - count
+let static s5 = count < step
+let r5 = count < step
+let n: Nat32 = 5
+let beside_run = n - wide
+// EXPECT: narrow = 5
+// EXPECT: wide = 7
+// EXPECT: count = 5
+// EXPECT: step = 7
+// EXPECT: small = 7
+// EXPECT: s1 = 18446744073709551614
+// EXPECT: r1 = 18446744073709551614
+// EXPECT: s2 = 18446744073709551614
+// EXPECT: r2 = 18446744073709551614
+// EXPECT: s3 = 4294967294
+// EXPECT: r3 = 4294967294
+// EXPECT: s4 = 2
+// EXPECT: r4 = 2
+// EXPECT: s5 = true
+// EXPECT: r5 = true
+// EXPECT: n = 5
+// EXPECT: beside_run = 4294967294

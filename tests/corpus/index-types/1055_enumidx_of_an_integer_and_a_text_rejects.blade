@@ -1,0 +1,4 @@
+// TEST: An EnumIdx Of An Integer And A Text (rejects)
+// Gap G1001: refused before too, at the declaration.
+// ERROR: BL3007
+type M = EnumIdx<[1, "a"]>

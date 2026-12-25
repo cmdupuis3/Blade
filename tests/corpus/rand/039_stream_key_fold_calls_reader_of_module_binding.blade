@@ -1,0 +1,15 @@
+// TEST: A Stream Key Written As A Fold Whose Kernel Reads A Module Binding
+// ----------------------------------------------------------------------------
+// G410's class: a random fill's key is a side-table operand of its binding,
+// like a compound's mask, so a kernel lambda named only there must be defined
+// ahead of the fill. The key is 3 + 4 * 2 = 11, so both fills draw the same
+// numbers.
+// ----------------------------------------------------------------------------
+import rand as r
+let ks: Array<Int64 like Idx<2>> = [3, 4]
+let lim: Array<Int64 like Idx<1>> = [2]
+function off(q: Int64) -> Int64 = lim(0) + q
+let u = r.uniform(reduce(ks, lambda(a: Int64, b: Int64) -> a + b * off(0)), 4)
+let w = r.uniform(11, 4)
+let d = reduce(abs(u - w), (+))
+// EXPECT: d = 0.0

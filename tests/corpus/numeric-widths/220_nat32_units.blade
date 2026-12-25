@@ -1,0 +1,22 @@
+// TEST: Nat32 Units
+// Gap G825: a unit rides on both unsigned types as on the signed ones.
+Unit meters
+let d: Nat32<meters> = 7
+let e: Nat64<meters> = 7
+let s = d + d
+let area = e * e
+function twice(d: Nat32<meters>) -> Nat32<meters> = d + d
+let t = twice(3)
+let under = d - 8 * (1 : meters)
+let bare = Nat32(d)
+let static p: Nat32<meters> = 5
+let static q = p + p
+// EXPECT: d = 7
+// EXPECT: e = 7
+// EXPECT: s = 14
+// EXPECT: area = 49
+// EXPECT: t = 6
+// EXPECT: under = 4294967295
+// EXPECT: bare = 7
+// EXPECT: p = 5
+// EXPECT: q = 10

@@ -89,7 +89,7 @@ let private cppOf (lapackOn: bool) (testName: string) (src: string) : Result<str
     try
         match lower src with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir testName))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 let private lapackInclude = "#include \"blade_lapack.hpp\""

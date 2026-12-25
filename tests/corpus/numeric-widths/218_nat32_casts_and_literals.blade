@@ -1,0 +1,53 @@
+// TEST: Nat32 Casts And Literals
+// Gap G825: casts into and out of the two unsigned types, and literals up to the top
+// of each.
+let k: Int64 = 0 - 1
+let small = Nat32(k)
+let large = Nat64(k)
+let widened = Nat64(small)
+let narrowed = Nat32(large)
+let to_int64 = Int64(small)
+let to_int32 = Int32(small)
+let to_double = Float64(small)
+let to_float = Float32(large)
+let floored = Nat32(floor(2.7))
+let flag = Nat32(true)
+let cells = Nat32([1, 2, 3])
+let written = Nat32(5000000000)
+let n: Nat32 = 2 + 3
+let back: Nat32 = 3 - 5 + 4
+let hex: Nat32 = 0xFFFFFFFF
+let x: Float64 = 4294967295.5
+let top = Nat32(floor(x))
+let chosen = if n > 3 then 4294967295 else n
+let row = [n, 7, 4294967295]
+let named = match top with
+    | 4294967295 -> 1
+    | _ -> 0
+let widest: Nat64 = 18446744073709551615
+let named64 = match widest with
+    | 18446744073709551615 -> 1
+    | _ -> 0
+// EXPECT: k = -1
+// EXPECT: small = 4294967295
+// EXPECT: large = 18446744073709551615
+// EXPECT: widened = 4294967295
+// EXPECT: narrowed = 4294967295
+// EXPECT: to_int64 = 4294967295
+// EXPECT: to_int32 = -1
+// EXPECT: to_double = 4294967295.0
+// EXPECT: to_float = 1.84467e+19
+// EXPECT: floored = 2
+// EXPECT: flag = 1
+// EXPECT: cells = [1, 2, 3]
+// EXPECT: written = 705032704
+// EXPECT: n = 5
+// EXPECT: back = 2
+// EXPECT: hex = 4294967295
+// EXPECT: x = 4294967295.5
+// EXPECT: top = 4294967295
+// EXPECT: chosen = 4294967295
+// EXPECT: row = [5, 7, 4294967295]
+// EXPECT: named = 1
+// EXPECT: widest = 18446744073709551615
+// EXPECT: named64 = 1

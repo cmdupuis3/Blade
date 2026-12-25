@@ -1,0 +1,15 @@
+// TEST: A Stored Alias Read By Position In A Function Keeps Its Identity
+// Gap G612. `a(0)` of a parameter annotated as an array reads a cell; the
+// never-written proof took it for a call of a function parameter, which may
+// write, so B was a second array and P a dense square. An unannotated
+// parameter's application still counts as such a call (func-arrays/960).
+let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let B = A
+function ends(a: Array<Float64 like Idx<3>>) -> Float64 = a(0) + a(2)
+function head(a: T^1) -> T^0 = a(0)
+let r1 = ends(B)
+let r2 = head(A)
+let P = method_for(A, B) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+// EXPECT: r1 = 4.0
+// EXPECT: r2 = 1.0
+// EXPECT: P = [[1.0, 2.0, 3.0], [4.0, 6.0], [9.0]]

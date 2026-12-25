@@ -1,0 +1,6 @@
+// TEST: a generic function returning an array is no (T^1) -> T^0 argument (G804) (rejects)
+let y: Array<Float32 like Idx<3>> = [1.0, 2.0, 3.0]
+function twice(row: T^1) = row * 2.0
+function ap(f: (T^1) -> T^0, x: T^1) = f(x)
+let a = ap(twice, y)
+// ERROR: BL3001 @ 4:12

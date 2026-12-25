@@ -1,0 +1,6 @@
+// TEST: A Compound Coordinate Below Its Axis (aborts)
+// Gap G755: `(1, -1)` was `(0, 2)` in the interpreter.
+// ABORT: BL8006
+let M = [[10, 20, 30], [40, 50, 60]]
+let B = compound(M, mask(M, lambda(x) -> x > 0))
+let x = B(1, -1)

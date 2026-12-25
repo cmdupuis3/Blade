@@ -223,7 +223,7 @@ The following engineering and validation work is still open.
   only under its own reorder licence or a proof of identical order.
 - Implement a bounded-memory chunk writer. Alignment with chunk boundaries
   alone still allocates the result. A pending Zarr write terminal is
-  described in `plan-rec-array-windowing.md`. (The face exchange exists for
+  listed as open in [recursive-array-storage](../features/recursive-array-storage.md). (The face exchange exists for
   the ring, section 8.4; tiles of a stored array still store all of it.)
 - Extend the induction development in `proofs/BladeInduction.v` to the
   finite-key reindexing lemma and certify projection and ring liveness.
@@ -392,6 +392,6 @@ of three or more factors and for a kept column whose rows have weight zero.
 - L. Lamport, "The parallel execution of DO loops", Comm. ACM 17 (1974).
 - M. E. Wolf, M. S. Lam, "A loop transformation theory and an algorithm to maximize
   parallelism", IEEE TPDS 2 (1991).
-- `bench/mypi/README.md` (the measurements), `plan-rec-array-windowing.md` (storage),
-  `structural/06-enumerable-domains.md` (domains), `structural/07-segmented-domains.md` (chunks),
+- `bench/mypi/README.md` (the measurements), [recursive-array-storage](../features/recursive-array-storage.md) (storage),
+  [domains](../features/domains.md), [chunked data](../features/chunked-data.md),
   `plan-fastest-way-principles.md` (derived, parametric and licensed decisions).

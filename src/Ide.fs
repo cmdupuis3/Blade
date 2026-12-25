@@ -765,7 +765,7 @@ let builtinCallNames : string list =
     [ "hermitian"; "conj"; "method_for"; "object_for"; "pure"; "compute"; "read"
       "guard"; "reynolds"; "zero"; "rank"; "arity"; "extents"; "reduce"; "mask"
       "compound"; "sparse"; "zip"; "stack"; "sort"; "unique"; "intersect"; "union"
-      "contains"; "display.emit"; "group_by"; "group_keys"; "transpose"; "decompact"
+      "contains"; "display.emit"; "group_by"; "group_keys"; "transpose"; "decompact"; "subset"
       "gram"; "gram_apply"; "matmul"; "eigh"; "solve"; "lu"; "lu_solve"; "lu_solve_t"; "sequence"; "replicate"; "complex"
       "prodsum"; "fill_random" ]
 
@@ -815,6 +815,7 @@ let private builtinCallOf (te: TypedExpr) : (string * TypedExpr list) option =
     | TExprGroupBucket gk -> Some ("group_bucket", [gk])
     | TExprTranspose (a, _, _) -> Some ("transpose", [a])
     | TExprDecompact (a, _) -> Some ("decompact", [a])
+    | TExprSubset (a, _, _, _) -> Some ("subset", [a])
     | TExprGram (l, r, _) -> Some ("gram", [l; r])
     | TExprGramApply (l, r, x) -> Some ("gram_apply", [l; r; x])
     | TExprMatmul (l, r) -> Some ("matmul", [l; r])

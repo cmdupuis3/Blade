@@ -1,0 +1,11 @@
+// TEST: private-memo 203: maps that read cells of other total maps
+// `v` reads `w` by cell and `u` reads `v`; none of the three can fail, so each
+// is filled at its own binding and no use tests a flag (gap G415 (a)).
+type I = Idx<5>
+let x: Array<Float64 like I> = [1.0, 2.0, 4.0, 8.0, 16.0]
+let w = method_for(x) <@> lambda(v) -> v * 0.5 + 1.0
+let v = method_for(range<I>) <@> lambda(i) -> w(i) * 10.0 + 1.0
+let u = method_for(range<I>) <@> lambda(i) -> v(i) - w(i)
+function f(q: Int64) -> Float64 = reduce(method_for(range<I>) <@> lambda(i) -> u(i) + v(i), (+)) + Float64(q)
+let a = f(0)
+// EXPECT: a = 399.5

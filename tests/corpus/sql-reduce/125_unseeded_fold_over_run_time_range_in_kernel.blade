@@ -1,0 +1,7 @@
+// TEST: An unseeded fold over a run-time range in a map's kernel
+// Gap G536: the row's fold is tested and run per outer cell. Two columns:
+// row r is 20 r + (0 + 1).
+type R = Idx<3>
+let c = Int64(floor(2.5))
+let rows = method_for(range<R>) <@> lambda(r) -> reduce(method_for(0..c) <@> lambda(j) -> Int64(j) + Int64(r) * 10, (+)) |> compute
+// EXPECT: rows = [1, 21, 41]

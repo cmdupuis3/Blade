@@ -1,0 +1,51 @@
+// TEST: A scalar recursion's step may fold a map
+// Gap G699. A cell's store has no place for the fold's loop, so a step that
+// folds a map was refused (BL7004), in every spelling below. The map's lets
+// and the fold now run ahead of the store.
+type T = Idx<6>
+type I = Idx<4>
+type A = Array<Float64 like I>
+let w: A = [1.0, 2.0, 3.0, 4.0]
+// the fold inside arithmetic, over a lifted product
+let rec x: Array<Float64 like T> =
+    match x with
+    | zero -> zero
+    | prefix :: t -> prefix :: reduce(w * prefix(t - 1), (+)) * 0.125 + 1.0
+// the fold is the whole step
+function whole(u: A) -> Array<Float64 like T> = {
+    let rec y: Array<Float64 like T> =
+        match y with
+        | zero -> zero
+        | zero :: t -> zero :: 1.0
+        | prefix :: t -> prefix :: reduce(method_for(range<I>) <@> lambda(i) -> u(i) * prefix(t - 1), (+))
+    y
+}
+// a let of the step's block
+function named(u: A) -> Array<Float64 like T> = {
+    let rec y: Array<Float64 like T> =
+        match y with
+        | zero -> zero
+        | prefix :: t -> prefix :: {
+            let s = reduce(method_for(range<I>) <@> lambda(i) -> u(i) * prefix(t - 1), (+))
+            s * 0.125 + 1.0
+        }
+    y
+}
+// a computed map bound in the block, then folded
+function stored(u: A) -> Array<Float64 like T> = {
+    let rec y: Array<Float64 like T> =
+        match y with
+        | zero -> zero
+        | prefix :: t -> prefix :: {
+            let m = method_for(range<I>) <@> lambda(i) -> u(i) * prefix(t - 1) |> compute
+            reduce(m, (+)) * 0.125 + 1.0
+        }
+    y
+}
+let p = whole(w)
+let q = named(w)
+let r = stored(w)
+// EXPECT: x = [1.0, 2.25, 3.8125, 5.765625, 8.20703125, 11.2587890625]
+// EXPECT: p = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0]
+// EXPECT: q = [1.0, 2.25, 3.8125, 5.765625, 8.20703125, 11.2587890625]
+// EXPECT: r = [1.0, 2.25, 3.8125, 5.765625, 8.20703125, 11.2587890625]

@@ -1,0 +1,7 @@
+// TEST: An unseeded fold over an outer product with one empty range fails (aborts)
+// Gap G536: a rank-2 nest has no cell when EITHER extent is zero; the outer
+// range alone has three. g(3, 4) = 18 + 12 passes, g(3, 0) fails BL8003.
+function g(n: Int64, m: Int64) -> Int64 = reduce(method_for(0..n, 0..m) <@> lambda(i, j) -> i * j + 1, (+), axes = 2)
+let a = g(3, 4)
+let b = g(3, 0)
+// ABORT: BL8003

@@ -1,0 +1,6 @@
+// TEST: Rows of two fixed widths are refused (rejects)
+// Gap G596: `[a, b]` is refused at rank 1, and so are the rows that hold them.
+let a: Int32 = 1
+let b: Int64 = 2
+let m = [[a, 3], [b, 4]]
+// ERROR: BL3001

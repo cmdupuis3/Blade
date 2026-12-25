@@ -1,0 +1,20 @@
+// TEST: An integer label and a wildcard integer in one place (rejects)
+// One is held as its position, the other is a plain integer, and the wildcard let
+// the two types through: neither reading fits both. Two branches, two cells of a
+// literal, the elements of a fold, and a function slot in each direction.
+// ERROR: BL4003 @ 12:41
+// ERROR: BL4003 @ 13:40
+// ERROR: BL4003 @ 14:23
+// ERROR: BL4003 @ 17:13
+// ERROR: BL4003 @ 19:19
+type R = EnumIdx<[10, 20]>
+type I = Idx<3>
+let codes: Array<R like I> = [20, 10, 20]
+function branch(n: Nat<_>, c: Nat<R>) = if true then n else c
+function cells(n: Nat<_>, c: Nat<R>) = [n, c]
+let f = reduce(codes, lambda(a: Nat<_>, b: Nat<_>) -> a)
+function app(h: Int64 -> Int64) -> Int64 = h(1)
+function on_label(r: Nat<R>) -> Int64 = Int64(r)
+let g = app(on_label)
+function app_label(h: (Nat<R>) -> Int64) -> Int64 = h(10)
+let h = app_label(lambda(n: Int64) -> n)

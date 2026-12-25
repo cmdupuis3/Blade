@@ -1,0 +1,8 @@
+// TEST: a key of labels the sparse array does not hold (aborts)
+// Gap G754: (1, 1) is the position of (0, 0), whose entry it read.
+type R = EnumIdx<[2, 0, 1]>
+let keys: Array<(Nat<R>, Nat<R>) like Idx<3>> = [(2, 0), (0, 1), (0, 0)]
+let vals: Array<Int64 like Idx<3>> = [77, 88, 99]
+let S = sparse(vals, keys)
+let x = S((1, 1))
+// ABORT: BL8006

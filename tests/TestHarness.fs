@@ -24,6 +24,33 @@ module Blade.Tests.TestHarness
 /// Width of the major divider rule. One constant so headers and footers agree.
 let ruleWidth = 70
 
+/// A job-count knob's value: n >= 1 as written, the processor count when it is
+/// unset or malformed.
+let jobsOf (knob: Blade.Knobs.Knob) : int =
+    match Blade.Knobs.raw knob with
+    | null -> max 1 System.Environment.ProcessorCount
+    | s ->
+        match System.Int32.TryParse s with
+        | true, n when n >= 1 -> n
+        | _ -> max 1 System.Environment.ProcessorCount
+
+/// `Array.mapi` with at most BLADE_TEST_JOBS items in flight, started in index
+/// order. For work that waits on g++ or on the program it built: under
+/// `Array.Parallel` the thread pool reads such a wait as a stalled thread and
+/// adds another, without limit, so a long block reached 128 compilers on 4
+/// cores and ran out of memory. Each item has a thread of its own (LongRunning),
+/// so no item inherits what another left in the execution context.
+let mapInFlight (work: int -> 'T -> 'U) (items: 'T[]) : 'U[] =
+    use slots = new System.Threading.SemaphoreSlim(jobsOf Blade.Knobs.testJobs)
+    let started =
+        items
+        |> Array.mapi (fun i item ->
+            slots.Wait ()
+            System.Threading.Tasks.Task.Factory.StartNew<'U>(
+                System.Func<'U>(fun () -> try work i item finally slots.Release () |> ignore),
+                System.Threading.Tasks.TaskCreationOptions.LongRunning))
+    System.Threading.Tasks.Task.WhenAll(started).GetAwaiter().GetResult()
+
 /// Version string is injected by Main at startup (the test modules don't own
 /// it). Defaults to empty; Main sets it once before any block runs.
 let mutable version : string = ""
@@ -155,6 +182,19 @@ module Timings =
             with ex ->
                 eprintfn "test: could not write the timings file %s: %s" path ex.Message
 
+/// The skips of a block that reports each one as a printed line instead of a
+/// case of its own (the provider blocks, whose cases are inline code): `skipf`
+/// prints the line and counts it, `take` reads the count and starts the next
+/// block's at zero. A skip printed and not counted made a run without its
+/// toolchain read as a full pass.
+module SkipLines =
+    let private count = ref 0
+    let skipf (format: Printf.StringFormat<'a, unit>) : 'a =
+        Printf.kprintf (fun line ->
+            System.Threading.Interlocked.Increment count |> ignore
+            printfn "%s" line) format
+    let take () : int = System.Threading.Interlocked.Exchange(count, 0)
+
 /// Major section header: blank line, full rule, indented title (+ version if
 /// set), full rule, blank line. This is the canonical block header.
 let printHeader (title: string) =
@@ -227,6 +267,13 @@ let printFooter (label: string) (parts: string list) =
     printfn "%s" rule
     printfn "%s: %s" label (String.concat ", " parts)
 
+/// The summary of a block that is a whole `blade test <key>` of its own: the
+/// footer, then the TOTAL line every other run ends with.
+let printStandaloneFooter (blockName: string) (passed: int) (failed: int) (skipped: int) =
+    printFooter blockName [ $"{passed} passed"; $"{failed} failed"; $"{skipped} skipped" ]
+    let skipNote = if skipped > 0 then $", {skipped} skipped" else ""
+    printfn "  TOTAL: %d passed, %d failed%s" passed failed skipNote
+
 // ============================================================================
 // Per-test result lines
 // ============================================================================
@@ -273,6 +320,18 @@ let lineDetail (outcome: Outcome) (detail: string) : string =
         if flat.Length <= passDetailWidth then flat
         else $"{flat.Substring(0, passDetailWidth)} ... ({flat.Length - passDetailWidth} more characters)"
 
+/// A fresh directory for the binaries a block builds from a deployed test
+/// source, removed on disposal. Built beside the source, two runs of one
+/// compiler build overwrote each other's binary: "Permission denied", or a raw
+/// error that ended the whole run without a total.
+type BinaryDir() =
+    let dir = System.IO.Directory.CreateTempSubdirectory("blade-test-bin-").FullName
+    member _.File(name: string) : string = System.IO.Path.Combine(dir, name)
+    interface System.IDisposable with
+        member _.Dispose() =
+            try System.IO.Directory.Delete(dir, true)
+            with :? System.IO.IOException | :? System.UnauthorizedAccessException -> ()
+
 /// Render a single per-test line. `detail` "" means no trailing detail.
 /// Uses " -- " (ASCII) as the separator to avoid any console-encoding risk
 /// with an em-dash on Windows code pages.
@@ -299,12 +358,103 @@ type BlockResult =
       Skipped: int
       FailedNames: string list }
 
+// ============================================================================
+// What the compiler prints about itself
+// ============================================================================
+//
+// A line `internal: ...` on the compiler's stderr says that two of its phases
+// disagree. The program may still run and print the right values, so every pin
+// holds, and one such line was printed 18 times in a run that passed. The line
+// is a failure here: of the test whose compile printed it (`during`, the corpus
+// runners), or of the run (`strays`: any other block, an emission worker).
+module InternalLines =
+    let private marker = "internal:"
+    let private gate = obj ()
+    /// The lines of the test this flow runs; a thread the test starts inherits it.
+    let private ofTest = System.Threading.AsyncLocal<ResizeArray<string> option>()
+    let private strayLines = ResizeArray<string>()
+    let mutable private anyStray = false
+
+    /// stderr, line by line: an `internal:` line goes to its test, which prints it
+    /// in its verdict, or to the strays; every other line passes.
+    type private Watch(inner: System.IO.TextWriter) =
+        inherit System.IO.TextWriter()
+        // the unfinished line of each thread, so that two writers never mix
+        let partial = System.Collections.Concurrent.ConcurrentDictionary<int, System.Text.StringBuilder>()
+        let lineOf () = partial.GetOrAdd(System.Environment.CurrentManagedThreadId, fun _ -> System.Text.StringBuilder())
+        let finish (line: string) =
+            if line.StartsWith(marker, System.StringComparison.Ordinal) then
+                lock gate (fun () ->
+                    match ofTest.Value with
+                    | Some lines -> lines.Add line
+                    | None -> strayLines.Add line)
+            else inner.WriteLine line
+        override _.Encoding = inner.Encoding
+        override _.Write(c: char) =
+            let line = lineOf ()
+            if c = '\n' then
+                let text = line.ToString().TrimEnd '\r'
+                line.Clear() |> ignore
+                finish text
+            else line.Append c |> ignore
+        override _.Flush() =
+            let line = lineOf ()
+            if line.Length > 0 && not (line.ToString().StartsWith marker) then
+                inner.Write(line.ToString())
+                line.Clear() |> ignore
+            inner.Flush()
+
+    /// Run `f` with stderr watched.
+    let watching (f: unit -> 'a) : 'a =
+        let prior = System.Console.Error
+        use watch = new Watch(prior)
+        System.Console.SetError watch
+        try f ()
+        finally
+            System.Console.Error.Flush()
+            System.Console.SetError prior
+
+    /// Run a test's compile: its result, and the `internal:` lines it printed.
+    let during (f: unit -> 'a) : 'a * string list =
+        let prior = ofTest.Value
+        let lines = ResizeArray<string>()
+        ofTest.Value <- Some lines
+        try
+            let r = f ()
+            (r, lock gate (fun () -> List.ofSeq lines |> List.distinct))
+        finally ofTest.Value <- prior
+
+    /// The lines no test took, and forget them.
+    let strays () : string list =
+        lock gate (fun () ->
+            let found = List.ofSeq strayLines
+            strayLines.Clear()
+            anyStray <- anyStray || not found.IsEmpty
+            found)
+
+    /// Has `strays` found any in this process? A run's exit code is 1 then.
+    let reportedStrays () : bool = anyStray
+
 /// How many failed-test names the grand-total roll-up lists before summarizing
 /// the rest as a count. One constant so the cap is tunable in one place.
 let failedRollUpCap = 40
 
+/// The `internal:` lines that belong to no test, as a block of their own: one
+/// failure for each distinct line. None when there are none.
+let internalLinesBlock () : BlockResult option =
+    match InternalLines.strays () |> List.countBy id with
+    | [] -> None
+    | lines ->
+        let block = "Compiler stderr"
+        printHeader "Compiler stderr (an `internal:` line is a failure)"
+        for (line, times) in lines do
+            resultLine Fail line (if times = 1 then "printed once" else $"printed {times} times")
+        printFooter block [ $"{lines.Length} failed" ]
+        Some { Block = block; Passed = 0; Failed = lines.Length; Skipped = 0; FailedNames = lines |> List.map fst }
+
 /// Print the final grand-total report across all blocks.
 let printGrandTotal (blocks: BlockResult list) =
+    let blocks = blocks @ Option.toList (internalLinesBlock ())
     let rule = String.replicate ruleWidth "="
     printfn "\n%s" rule
     if version <> "" then printfn "  Grand Total (v%s)" version
@@ -375,6 +525,15 @@ let ompConstructView (cpp: string) : string =
             | "PARALLEL_FOR_SIMD" -> "#pragma omp parallel for simd"
             | "PARALLEL_FOR" -> "#pragma omp parallel for"
             | _ -> "#pragma omp simd")
+
+/// Emit with every function of the program WRITTEN, the uncalled ones included
+/// (CodeGenState.setKeepUncalled). For a block that reads the text of a
+/// function: the generic copy its calls left for a specialization, the lifted
+/// kernel its nest inlined. Without it the assembler leaves those out
+/// (CodeGen.settleCallables; its own checks are Test_Functions').
+let withUncalled (emit: unit -> 'a) : 'a =
+    Blade.CodeGen.setKeepUncalled true
+    try emit () finally Blade.CodeGen.setKeepUncalled false
 
 /// `cpp` carries `pin`, in its own spelling or in the construct view.
 let hasOmpPin (cpp: string) (pin: string) : bool =

@@ -105,6 +105,32 @@ module private Ucrt =
     // Only for the mingw-w64 catanh port below (its log1p call binds here).
     [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern double log1p(double x)
 
+/// A C `double _Complex`: two doubles in sequence, which the x86-64 (System V)
+/// and ARM64 calling conventions pass and return exactly as they do the C type.
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type private C99Complex =
+    val Re: float
+    val Im: float
+    new (re, im) = { Re = re; Im = im }
+
+/// The platform library's complex functions: glibc's and libSystem's, the ones
+/// blade_libm's complex overloads bind by name. Never called on Windows, where
+/// the compiled program does not take them from ucrtbase (see mingwCatanh).
+module private CLibm =
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex cexp(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex clog(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex csqrt(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex csin(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex ccos(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex ctan(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex csinh(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex ccosh(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex ctanh(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex casin(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex cacos(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex catan(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex cpow(C99Complex z, C99Complex w)
+
 /// Per-intrinsic backend. `Managed` = .NET Math.* (exact/correctly-rounded and
 /// identical to ucrt for these; cheaper, no marshalling). `Ucrt` = the
 /// platform libm P/Invoke (provably what g++ calls -- ucrtbase.dll on Windows,
@@ -374,6 +400,8 @@ let scalarElem (v: Value) : ElemType option =
     match v with
     | VInt _ -> Some ETInt64
     | VInt32 _ -> Some ETInt32
+    | VNat32 _ -> Some ETNat32
+    | VNat64 _ -> Some ETNat64
     | VFloat _ -> Some ETFloat64
     | VFloat32 _ -> Some ETFloat32
     | VComplex _ -> Some ETComplex128
@@ -392,6 +420,8 @@ let private asF64 (v: Value) : float =
     | VFloat32 f -> float f
     | VInt n -> float n
     | VInt32 n -> float n
+    | VNat32 n -> float n
+    | VNat64 n -> float n
     | VComplex (r, _) -> r
     | VComplex64 (r, _) -> float r
     | VBool b -> if b then 1.0 else 0.0
@@ -404,6 +434,8 @@ let private asF32 (v: Value) : float32 =
     | VFloat f -> float32 f
     | VInt n -> float32 n
     | VInt32 n -> float32 n
+    | VNat32 n -> float32 n
+    | VNat64 n -> float32 n
     | VChar c -> float32 (int c)
     | _ -> nan |> float32
 
@@ -412,16 +444,31 @@ let private asI64 (v: Value) : int64 =
     match v with
     | VInt n -> n
     | VInt32 n -> int64 n
+    | VNat32 n -> int64 n
+    | VNat64 n -> int64 n
     | VFloat f -> int64 f
     | VFloat32 f -> int64 (float f)
     | VBool b -> if b then 1L else 0L
     | VChar c -> int64 (int c)
     | _ -> 0L
 
+let private asNat (v: Value) : uint64 =
+    match v with
+    | VNat32 n -> uint64 n
+    | VNat64 n -> n
+    | VFloat f -> uint64 f
+    | VFloat32 f -> uint64 (float f)
+    | _ -> uint64 (asI64 v)
+
+let private asNat32 (v: Value) : uint32 =
+    match v with VNat32 n -> n | _ -> uint32 (asNat v)
+
 let private asI32 (v: Value) : int32 =
     match v with
     | VInt32 n -> n
     | VInt n -> int32 n
+    | VNat32 n -> int32 n
+    | VNat64 n -> int32 n
     | VFloat f -> int32 f
     | VFloat32 f -> int32 (float f)
     | VBool b -> if b then 1 else 0
@@ -468,11 +515,11 @@ let private asComplex64 (v: Value) : float32 * float32 =
 
 // C++ usual-arithmetic-conversion type: the type C++ evaluates a real binop
 // in (distinct from the Blade node type, IR.promoteElemType). Ranks: Float64
-// > Float32 > Int64 > Int32, higher-ranked operand wins -- where `int64 +
+// > Float32 > Nat64 > Int64 > Nat32 > Int32 (unsigned wins over signed of its width), higher-ranked operand wins -- where `int64 +
 // float32` becomes `float`, then converts to the Float64 result.
 let private numRank (et: ElemType) =
     match et with
-    | ETFloat64 -> 5 | ETFloat32 -> 4 | ETInt64 -> 3 | ETInt32 -> 2 | _ -> 1
+    | ETFloat64 -> 7 | ETFloat32 -> 6 | ETNat64 -> 5 | ETInt64 -> 4 | ETNat32 -> 3 | ETInt32 -> 2 | _ -> 1
 
 let cppArithElem (le: ElemType) (re: ElemType) : ElemType =
     if numRank le >= numRank re then le else re
@@ -531,6 +578,7 @@ let realPow (b: float) (e: float) : float =
 /// Real `^` an INTEGER exponent: repeated squaring (blade_arith::fpowi), the
 /// one algorithm every lane runs -- StaticEval.floatPowInt is the definition.
 let realPowInt (b: float) (e: int64) : float = Blade.StaticEval.floatPowInt b e
+let private realPowNat (b: float) (e: uint64) : float = Blade.StaticEval.floatPowNat b e
 
 /// Float -> integer conversion: truncation toward zero of a value the target
 /// can hold; NaN / +-inf / out of [-2^(w-1), 2^(w-1)) panics BL8014
@@ -550,6 +598,23 @@ let intPow32 (b: int32) (e: int32) : int32 = intPow32At SrcLoc.Nowhere b e
 let floatToInt64 (x: float) : int64 = floatToInt64At SrcLoc.Nowhere x
 let floatToInt32 (x: float) : int32 = floatToInt32At SrcLoc.Nowhere x
 
+/// The unsigned twins: a value is held in [0, 2^32) or [0, 2^64), so `-0.5` truncates to 0.
+let private floatToNat32At (loc: SrcLoc) (x: float) : uint32 =
+    if not (x > -1.0 && x < 4294967296.0) then f2iFaultAt loc
+    else uint32 x
+let private floatToNatAt (loc: SrcLoc) (x: float) : uint64 =
+    if not (x > -1.0 && x < 18446744073709551616.0) then f2iFaultAt loc
+    else uint64 x
+
+/// `b ^ e` for an unsigned exponent, exact modulo 2^64 (blade_arith::ipow_nn).
+let private natPow (b: uint64) (e: uint64) : uint64 =
+    let mutable r, x, n = 1UL, b, e
+    while n <> 0UL do
+        if n &&& 1UL <> 0UL then r <- r * x
+        x <- x * x
+        n <- n >>> 1
+    r
+
 /// Convert a computed value to a target scalar ElemType (the Blade node type).
 /// Post-arithmetic this is either identity or a Float32->Float64 widening (exact)
 /// or, for `^`, a double->int truncation.
@@ -557,6 +622,8 @@ let private convertTo (target: ElemType) (v: Value) : Value =
     match target with
     | ETInt32 -> VInt32 (asI32 v)
     | ETInt64 -> VInt (asI64 v)
+    | ETNat32 -> VNat32 (asNat32 v)
+    | ETNat64 -> VNat64 (asNat v)
     | ETFloat32 -> VFloat32 (asF32 v)
     | ETFloat64 -> VFloat (asF64 v)
     | ETComplex128 -> let (r, i) = asComplex v in VComplex (r, i)
@@ -586,6 +653,26 @@ let private computeReal (loc: SrcLoc) (op: IRBinOp) (comp: ElemType) (l: Value) 
             elif b = -1 then VInt32 0
             else VInt32 (a % b)
         | _ -> VInt32 0
+    | ETNat32 ->
+        let a = asNat32 l
+        let b = asNat32 r
+        match op with
+        | IRAdd -> VNat32 (a + b)
+        | IRSub -> VNat32 (a - b)
+        | IRMul -> VNat32 (a * b)
+        | IRDiv -> if b = 0u then intFaultAt loc "integer division by zero" else VNat32 (a / b)
+        | IRMod -> if b = 0u then intFaultAt loc "integer modulo by zero" else VNat32 (a % b)
+        | _ -> VNat32 0u
+    | ETNat64 ->
+        let a = asNat l
+        let b = asNat r
+        match op with
+        | IRAdd -> VNat64 (a + b)
+        | IRSub -> VNat64 (a - b)
+        | IRMul -> VNat64 (a * b)
+        | IRDiv -> if b = 0UL then intFaultAt loc "integer division by zero" else VNat64 (a / b)
+        | IRMod -> if b = 0UL then intFaultAt loc "integer modulo by zero" else VNat64 (a % b)
+        | _ -> VNat64 0UL
     | ETInt64 ->
         let a = asI64 l
         let b = asI64 r
@@ -610,7 +697,7 @@ let private computeReal (loc: SrcLoc) (op: IRBinOp) (comp: ElemType) (l: Value) 
         | IRSub -> VFloat32 (a - b)
         | IRMul -> VFloat32 (a * b)
         | IRDiv -> VFloat32 (a / b)
-        | IRMod -> VFloat32 (a % b)   // unreachable for well-typed IR (C++ has no float %)
+        | IRMod -> VFloat32 (a % b)   // .NET's float `%` is C's fmod: truncated, exact, NaN for a zero divisor
         | _ -> VFloat32 0.0f
     | _ (* ETFloat64 *) ->
         let a = asF64 l
@@ -620,7 +707,7 @@ let private computeReal (loc: SrcLoc) (op: IRBinOp) (comp: ElemType) (l: Value) 
         | IRSub -> VFloat (a - b)
         | IRMul -> VFloat (a * b)
         | IRDiv -> VFloat (a / b)
-        | IRMod -> VFloat (a % b)     // unreachable for well-typed IR
+        | IRMod -> VFloat (a % b)     // fmod, as above
         | _ -> VFloat 0.0
 
 /// A complex intrinsic this module cannot reproduce bit-exactly yet.
@@ -658,10 +745,9 @@ exception NumericsUnsupported of string
 // ucrtbase functions through `Ucrt` -- bit-identical by construction, and
 // pinned by a hex battery against g++ plus intrinsics/015, 022 and 023.
 //
-// Every other OS keeps the earlier behavior: best-effort textbook forms for
-// exp/log/sqrt and `^` (NOT bit-verified), and a loud decline for the rest --
-// glibc/libSystem complex functions are different algorithms, and
-// bit-identity is a per-platform claim.
+// On Linux and macOS the compiled side takes the thirteen functions from the
+// system's own shared math library, so this side calls the same functions of
+// the same library (CLibm, above): nothing is ported and nothing can differ.
 
 /// mingw-w64 `catanh` (libmingwex, ucrt64), transcribed from its object code.
 /// Special-value arms first (fpclassify order: NaN/Inf/zero), then the three
@@ -1006,59 +1092,70 @@ let private polarU (r: float) (t: float) : float * float = (r * Ucrt.cos t, r * 
 
 let private onWindows () = Blade.Platforms.os = Blade.Platforms.Windows
 
-let complexMath (name: string) (re: float) (im: float) : float * float =
+let private viaCLibm (f: C99Complex -> C99Complex) (re: float) (im: float) : float * float =
+    let r = f (C99Complex (re, im))
+    (r.Re, r.Im)
+
+/// clog, csqrt, ... of the library the compiled program uses: the ports on
+/// Windows, the system's functions elsewhere.
+let private platClog (re: float) (im: float) : float * float =
+    if onWindows () then mingwClog re im else viaCLibm CLibm.clog re im
+
+let private platCpow (xr: float) (xi: float) (yr: float) (yi: float) : float * float =
+    if onWindows () then mingwCpow xr xi yr yi
+    else
+        let r = CLibm.cpow (C99Complex (xr, xi), C99Complex (yr, yi))
+        (r.Re, r.Im)
+
+let private mingwComplexMath (name: string) (re: float) (im: float) : (float * float) option =
     match name with
-    // Windows: the C99 library functions the compiled side calls through
-    // blade_libm's complex overloads (blade_runtime.hpp), ported above.
-    | "exp" when onWindows () -> mingwCexp re im
-    | "log" when onWindows () -> mingwClog re im
-    | "sqrt" when onWindows () -> mingwCsqrt re im
-    | "sinh" when onWindows () -> mingwCsinh re im
-    | "cosh" when onWindows () -> mingwCcosh re im
-    | "tanh" when onWindows () -> mingwCtanh re im
+    | "exp" -> Some (mingwCexp re im)
+    | "log" -> Some (mingwClog re im)
+    | "sqrt" -> Some (mingwCsqrt re im)
+    | "sinh" -> Some (mingwCsinh re im)
+    | "cosh" -> Some (mingwCcosh re im)
+    | "tanh" -> Some (mingwCtanh re im)
     // sin/cos/tan: the -i f(iz) rotations of the hyperbolic ones (csin.o,
     // ccos.o, ctan.o): csin = (im, -re) of csinh(-y + ix); ccos = ccosh(-y +
     // ix) unrotated; ctan = (im, -re) of ctanh(-y + ix).
-    | "sin" when onWindows () -> let (hr, hi) = mingwCsinh (-im) re in (hi, -hr)
-    | "cos" when onWindows () -> mingwCcosh (-im) re
-    | "tan" when onWindows () -> let (hr, hi) = mingwCtanh (-im) re in (hi, -hr)
-    | "exp" ->
-        let e = math1 "exp" re
-        (e * math1 "cos" im, e * math1 "sin" im)
-    | "log" ->
-        (math1 "log" (complexAbs re im), complexArg re im)
-    | "sqrt" ->
-        // libstdc++ std::sqrt(complex<double>) is Kahan's branch algorithm (NOT
-        // the polar m*(cos(t/2),sin(t/2)) formula, which loses the exact-zero
-        // real part: sqrt(-1+0i) came out (6.12e-17, 1) instead of (0, 1)).
-        // Ported arm-for-arm from libstdc++ <complex>, bit-verified against
-        // g++ -O2 over 11 operands (incl. neg1, 3+4i, -3-4i, 2i, subnormal
-        // 1e-300): every hex pair identical.
-        let x = re
-        let y = im
-        if x = 0.0 then
-            let t = math1 "sqrt" (abs y / 2.0)
-            (t, (if y < 0.0 then -t else t))
-        else
-            let t = math1 "sqrt" (2.0 * (complexAbs x y + abs x))
-            let u = t / 2.0
-            if x > 0.0 then (u, y / t)
-            else (abs y / t, (if y < 0.0 then -u else u))
-    | "atan" when Blade.Platforms.os = Blade.Platforms.Windows ->
-        // mingw-w64 catan: catanh(-y + i x), then (im, -re). See above.
-        let (hr, hi) = mingwCatanh (-im) re
-        (hi, -hr)
-    | "asin" when Blade.Platforms.os = Blade.Platforms.Windows ->
-        mingwCasin re im
-    | "acos" when Blade.Platforms.os = Blade.Platforms.Windows ->
-        // mingw-w64 cacos: (pi/2 - casin(z).re, -casin(z).im).
+    | "sin" -> let (hr, hi) = mingwCsinh (-im) re in Some (hi, -hr)
+    | "cos" -> Some (mingwCcosh (-im) re)
+    | "tan" -> let (hr, hi) = mingwCtanh (-im) re in Some (hi, -hr)
+    // mingw-w64 catan: catanh(-y + i x), then (im, -re). See above.
+    | "atan" -> let (hr, hi) = mingwCatanh (-im) re in Some (hi, -hr)
+    | "asin" -> Some (mingwCasin re im)
+    // mingw-w64 cacos: (pi/2 - casin(z).re, -casin(z).im).
+    | "acos" ->
         let (sr, si) = mingwCasin re im
-        (BitConverter.Int64BitsToDouble 0x3ff921fb54442d18L - sr, -si)
-    | _ ->
+        Some (BitConverter.Int64BitsToDouble 0x3ff921fb54442d18L - sr, -si)
+    | _ -> None
+
+let private systemComplexMath (name: string) (re: float) (im: float) : (float * float) option =
+    match name with
+    | "exp" -> Some (viaCLibm CLibm.cexp re im)
+    | "log" -> Some (viaCLibm CLibm.clog re im)
+    | "sqrt" -> Some (viaCLibm CLibm.csqrt re im)
+    | "sin" -> Some (viaCLibm CLibm.csin re im)
+    | "cos" -> Some (viaCLibm CLibm.ccos re im)
+    | "tan" -> Some (viaCLibm CLibm.ctan re im)
+    | "sinh" -> Some (viaCLibm CLibm.csinh re im)
+    | "cosh" -> Some (viaCLibm CLibm.ccosh re im)
+    | "tanh" -> Some (viaCLibm CLibm.ctanh re im)
+    | "asin" -> Some (viaCLibm CLibm.casin re im)
+    | "acos" -> Some (viaCLibm CLibm.cacos re im)
+    | "atan" -> Some (viaCLibm CLibm.catan re im)
+    | _ -> None
+
+/// The C99 library functions the compiled side calls through blade_libm's
+/// complex overloads (blade_runtime.hpp).
+let complexMath (name: string) (re: float) (im: float) : float * float =
+    match (if onWindows () then mingwComplexMath name re im else systemComplexMath name re im) with
+    | Some r -> r
+    | None ->
         raise (NumericsUnsupported
                 $"complex intrinsic '{name}' is not yet bit-verified in the interpreter")
 
-/// z ^ w for complex. On Windows, the twin of blade_libm::pow's three
+/// z ^ w for complex: the twin of blade_libm::pow's three
 /// overloads (blade_runtime.hpp), chosen by which operand is complex exactly
 /// as the emitted call's overload resolution chooses (a real operand, integer
 /// or not, is cast to double first in both lanes):
@@ -1067,7 +1164,6 @@ let complexMath (name: string) (re: float) (im: float) : float * float =
 ///                       : polar(exp(y * log(z).re), y * log(z).im)
 ///   real ^ complex    = x > 0 ? polar(pow(x, w.re), w.im * log(x))
 ///                       : cpow((x, 0), w)
-/// Elsewhere the old best-effort exp(w * log z) (NOT bit-verified).
 let rec private complexCaret (l: Value) (r: Value) : Value =
     let isC (v: Value) = match v with VComplex _ | VComplex64 _ -> true | _ -> false
     let wide (v: Value) = match v with VComplex64 (a, b) -> VComplex (float a, float b) | VFloat32 f -> VFloat (float f) | _ -> v
@@ -1082,9 +1178,10 @@ let rec private complexCaret (l: Value) (r: Value) : Value =
     // multiply (blade_arith::cpowi -- libstdc++'s pow(complex, int) over a
     // 64-bit exponent), every platform: complexMul is libgcc's __muldc3 and
     // the reciprocal is __divdc3 of (1, 0) by the power.
-    | VComplex (zr, zi), (VInt _ | VInt32 _) ->
-        let e = asI64 r
-        let mutable n = if e < 0L then 0UL - uint64 e else uint64 e
+    | VComplex (zr, zi), (VInt _ | VInt32 _ | VNat32 _ | VNat64 _) ->
+        // (an unsigned exponent is never negative)
+        let e = match r with VNat32 _ | VNat64 _ -> 0L | _ -> asI64 r
+        let mutable n = if e = 0L then asNat r elif e < 0L then 0UL - uint64 e else uint64 e
         let mutable xr = zr
         let mutable xi = zi
         let mutable yr = if n &&& 1UL <> 0UL then zr else 1.0
@@ -1101,31 +1198,23 @@ let rec private complexCaret (l: Value) (r: Value) : Value =
             n <- n >>> 1
         if e < 0L then VComplex (complexDiv 1.0 0.0 yr yi) else VComplex (yr, yi)
     | _ ->
-    if onWindows () then
-        match isC l, isC r with
-        | true, true ->
-            let (zr, zi) = asComplex l
-            let (wr, wi) = asComplex r
-            VComplex (mingwCpow zr zi wr wi)
-        | true, false ->
-            let (zr, zi) = asComplex l
-            let y = asF64 r
-            if zi = 0.0 && zr > 0.0 then VComplex (Ucrt.pow (zr, y), 0.0)
-            else
-                let (tr, ti) = mingwClog zr zi
-                VComplex (polarU (Ucrt.exp (y * tr)) (y * ti))
-        | _ ->
-            let x = asF64 l
-            let (wr, wi) = asComplex r
-            if x > 0.0 then VComplex (polarU (Ucrt.pow (x, wr)) (wi * Ucrt.log x))
-            else VComplex (mingwCpow x 0.0 wr wi)
-    else
-    let (zr, zi) = asComplex l
-    let (wr, wi) = asComplex r
-    let (lr, li) = complexMath "log" zr zi
-    let (pr, pi) = complexMul wr wi lr li   // w * log z
-    let (er, ei) = complexMath "exp" pr pi
-    VComplex (er, ei)
+    match isC l, isC r with
+    | true, true ->
+        let (zr, zi) = asComplex l
+        let (wr, wi) = asComplex r
+        VComplex (platCpow zr zi wr wi)
+    | true, false ->
+        let (zr, zi) = asComplex l
+        let y = asF64 r
+        if zi = 0.0 && zr > 0.0 then VComplex (Ucrt.pow (zr, y), 0.0)
+        else
+            let (tr, ti) = platClog zr zi
+            VComplex (polarU (Ucrt.exp (y * tr)) (y * ti))
+    | _ ->
+        let x = asF64 l
+        let (wr, wi) = asComplex r
+        if x > 0.0 then VComplex (polarU (Ucrt.pow (x, wr)) (wi * Ucrt.log x))
+        else VComplex (platCpow x 0.0 wr wi)
 
 // Scalar binop / unaryop dispatch (mirrors CodeGen's IRBinOp / IRUnaryOp).
 
@@ -1216,10 +1305,17 @@ let private evalArith (loc: SrcLoc) (op: IRBinOp) (l: Value) (r: Value) : Value 
                 // A REAL base ^ an INTEGER exponent keeps the base's type and
                 // is repeated squaring (blade_arith::fpowi / fpowif): Float32
                 // evaluates in double and rounds once.
-                let isIntE = match re with ETInt32 | ETInt64 -> true | _ -> false
+                let isIntE = match re with ETInt32 | ETInt64 | ETNat32 | ETNat64 -> true | _ -> false
                 (match le with
+                 | ETFloat64 when isUnsigned re -> VFloat (realPowNat (asF64 l) (asNat r))
+                 | ETFloat32 when isUnsigned re -> VFloat32 (float32 (realPowNat (asF64 l) (asNat r)))
                  | ETFloat64 when isIntE -> VFloat (realPowInt (asF64 l) (asI64 r))
                  | ETFloat32 when isIntE -> convertTo resElem (VFloat32 (float32 (realPowInt (asF64 l) (asI64 r))))
+                 // an unsigned exponent is never negative; an unsigned base keeps its type
+                 // (the residue modulo 2^64 holds the one modulo 2^32)
+                 | (ETNat32 | ETNat64 | ETInt32 | ETInt64) when isUnsigned re ->
+                     convertTo le (VNat64 (natPow (asNat l) (asNat r)))
+                 | (ETNat32 | ETNat64) when isIntE -> convertTo le (VInt (intPow64At loc (asI64 l) (asI64 r)))
                  | _ ->
                  match cppArithElem le re with
                  | ETInt64 -> VInt (intPow64At loc (asI64 l) (asI64 r))
@@ -1251,6 +1347,9 @@ let private cmpF32 op (a: float32) (b: float32) =
     match op with
     | IREq -> a = b | IRNeq -> a <> b | IRLt -> a < b | IRLe -> a <= b | IRGt -> a > b | IRGe -> a >= b | _ -> false
 let private cmpI64 op (a: int64) (b: int64) =
+    match op with
+    | IREq -> a = b | IRNeq -> a <> b | IRLt -> a < b | IRLe -> a <= b | IRGt -> a > b | IRGe -> a >= b | _ -> false
+let private cmpNat op (a: uint64) (b: uint64) =
     match op with
     | IREq -> a = b | IRNeq -> a <> b | IRLt -> a < b | IRLe -> a <= b | IRGt -> a > b | IRGe -> a >= b | _ -> false
 let private cmpI32 op (a: int32) (b: int32) =
@@ -1321,12 +1420,13 @@ let rec private evalCompare (op: IRBinOp) (l: Value) (r: Value) : Value =
             match cppArithElem le re with
             | ETInt32 -> VBool (cmpI32 op (asI32 l) (asI32 r))
             | ETInt64 -> VBool (cmpI64 op (asI64 l) (asI64 r))
+            | ETNat32 | ETNat64 -> VBool (cmpNat op (asNat l) (asNat r))
             | ETFloat32 -> VBool (cmpF32 op (asF32 l) (asF32 r))
             | _ -> VBool (cmpF64 op (asF64 l) (asF64 r))
         | _ -> raise (InterpPanic("BL9001", "unsupported operand types for comparison", None, 0))
 
 let private toBool (v: Value) : bool =
-    match v with VBool b -> b | VInt n -> n <> 0L | VInt32 n -> n <> 0 | _ -> false
+    match v with VBool b -> b | VInt n -> n <> 0L | VInt32 n -> n <> 0 | VNat64 n -> n <> 0UL | _ -> false
 
 /// Value-level `&&` / `||`. The evaluator is responsible for short-circuiting
 /// side-effecting operands upstream; this is the pure boolean combiner.
@@ -1437,6 +1537,8 @@ let private evalCast (loc: SrcLoc) (target: ElemType) (v: Value) : Value =
         match v with
         | VInt n -> float n
         | VInt32 n -> float n
+        | VNat32 n -> float n
+        | VNat64 n -> float n
         | VFloat f -> f
         | VFloat32 f -> float f
         | _ -> bad ()
@@ -1448,6 +1550,8 @@ let private evalCast (loc: SrcLoc) (target: ElemType) (v: Value) : Value =
         (match v with
          | VInt n -> VFloat32 (float32 n)
          | VInt32 n -> VFloat32 (float32 n)
+         | VNat32 n -> VFloat32 (float32 n)
+         | VNat64 n -> VFloat32 (float32 n)
          | VFloat f -> VFloat32 (float32 f)
          | VFloat32 f -> VFloat32 f
          | _ -> bad ())
@@ -1455,6 +1559,8 @@ let private evalCast (loc: SrcLoc) (target: ElemType) (v: Value) : Value =
         (match v with
          | VInt n -> VInt n
          | VInt32 n -> VInt (int64 n)
+         | VNat32 n -> VInt (int64 n)
+         | VNat64 n -> VInt (int64 n)
          | VFloat f -> VInt (floatToInt64At loc f)
          | VFloat32 f -> VInt (floatToInt64At loc (float f))
          | _ -> bad ())
@@ -1462,8 +1568,29 @@ let private evalCast (loc: SrcLoc) (target: ElemType) (v: Value) : Value =
         (match v with
          | VInt n -> VInt32 (int32 n)
          | VInt32 n -> VInt32 n
+         | VNat32 n -> VInt32 (int32 n)
+         | VNat64 n -> VInt32 (int32 n)
          | VFloat f -> VInt32 (floatToInt32At loc f)
          | VFloat32 f -> VInt32 (floatToInt32At loc (float f))
+         | _ -> bad ())
+    | ETNat32 ->
+        (match v with
+         | VNat32 _ -> v
+         | VNat64 n -> VNat32 (uint32 n)
+         | VInt n -> VNat32 (uint32 n)
+         | VInt32 n -> VNat32 (uint32 n)
+         | VFloat f -> VNat32 (floatToNat32At loc f)
+         | VFloat32 f -> VNat32 (floatToNat32At loc (float f))
+         | _ -> bad ())
+    | ETNat64 ->
+        // a signed integer wraps, as Int64 -> Int32 does
+        (match v with
+         | VNat64 _ -> v
+         | VNat32 n -> VNat64 (uint64 n)
+         | VInt n -> VNat64 (uint64 n)
+         | VInt32 n -> VNat64 (uint64 (int64 n))
+         | VFloat f -> VNat64 (floatToNatAt loc f)
+         | VFloat32 f -> VNat64 (floatToNatAt loc (float f))
          | _ -> bad ())
     | ETComplex128 ->
         (match v with
@@ -1477,6 +1604,8 @@ let private evalCast (loc: SrcLoc) (target: ElemType) (v: Value) : Value =
          // An Int64 converts straight to float (static_cast<float>), never
          // through a double.
          | VInt n -> VComplex64 (float32 n, 0.0f)
+         | VNat32 n -> VComplex64 (float32 n, 0.0f)
+         | VNat64 n -> VComplex64 (float32 n, 0.0f)
          | VFloat32 f -> VComplex64 (f, 0.0f)
          | _ -> VComplex64 (float32 (asRealF64 ()), 0.0f))
     | ETBool | ETUnit | ETString -> bad ()
@@ -1488,6 +1617,8 @@ let evalUnaryOp (op: IRUnaryOp) (v: Value) : Value =
         match v with
         | VInt n -> VInt (0L - n)
         | VInt32 n -> VInt32 (0 - n)
+        | VNat32 n -> VNat32 (0u - n)
+        | VNat64 n -> VNat64 (0UL - n)
         | VFloat f -> VFloat (-f)
         | VFloat32 f -> VFloat32 (-f)
         | VComplex (r, i) -> VComplex (-r, -i)

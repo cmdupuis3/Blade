@@ -1,0 +1,29 @@
+// TEST: Memfree Ragged Member Of A Returned Carrier
+// Gap G625: the caller of a function returning a tuple or a struct frees the one
+// ragged member it holds, a literal's storage or a map's, once each trip.
+type Trips = Idx<40>
+struct Table { rows: Array<Float64 like Idx<2>, RaggedIdx<_>>, tag: Int64 }
+function paired(k: Int64) -> (Array<Float64 like Idx<2>, RaggedIdx<_>>, Int64) = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    (r, k)
+}
+function tabled(k: Int64) -> Table = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    Table { rows = r, tag = k }
+}
+function mapped(a: Array<Float64 like Idx<2>, RaggedIdx<_>>, k: Int64) -> (Array<Float64 like Idx<2>, RaggedIdx<_>>, Int64) = {
+    let m = method_for(a) <@> lambda(e) -> e * 2.0 |> compute
+    (m, k)
+}
+function trip(a: Array<Float64 like Idx<2>, RaggedIdx<_>>, k: Int64) -> Float64 = {
+    let (w, n) = paired(k)
+    let t = tabled(k)
+    let (m, j) = mapped(a, k)
+    w(1, 1) + Float64(n) + t.rows(1, 0) + Float64(t.tag) + m(1, 1) + Float64(j)
+}
+let base: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+let total_trips = reduce(method_for(range<Trips>) <@> lambda(k) -> trip(base, k), (+))
+// a trip is 3 + 2 + 6 + 3 * k: 40 * 11 + 3 * 780
+// EXPECT: total_trips = 2780.0
+let left = base(1, 1)
+// EXPECT: left = 3.0

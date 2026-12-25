@@ -605,6 +605,19 @@ function pick(x: Float64) -> Float64 = {
      let ds = diagsOf src
      check "a block-local rebinding of the handle is not flagged" (List.isEmpty ds) $"%A{ds}")
 
+    // And for a name a match arm binds, inside a constructor pattern.
+    (let src = """
+import icechunk as ic
+type Item = | Name : Int64 | Nothing
+
+let repo = ic.load("r")
+function pick(v: Item) -> Int64 = match v with
+    | Name(repo) -> repo.checkout("main")
+    | Nothing -> 0
+"""
+     let ds = diagsOf src
+     check "a match arm's name shadowing the handle is not flagged" (List.isEmpty ds) $"%A{ds}")
+
     // And a receiver that was never a handle stays nobody's business wherever
     // it appears -- the pass must not start refusing every `.checkout` in a
     // program that happens to import icechunk.
@@ -710,6 +723,16 @@ function pick(x: Float64) -> Float64 = {
      let ds = diagsOf src
      check "read_present of a non-store operand is refused (BL3007, operand)"
          (ds |> List.exists (fun (code, msg) -> code = "BL3007" && msg.Contains "store.vars.<name>")) $"%A{ds}")
+
+    // ---------------------------------------------------------------
+    // The NetCDF provider's packing refusal names the VARIABLE and lists the
+    // attributes. A pure function, so it needs no libnetcdf and runs here; the
+    // provider's own block (`blade test netcdf`) is not in the default suite.
+    // ---------------------------------------------------------------
+    (let r = Blade.NetcdfProvider.unreadableReason { Name = "temp"; Dims = []; TypeCode = 6; CfAttrs = [ "scale_factor"; "add_offset" ] }
+     check "netcdf: the packing refusal names the variable, then its attributes"
+         (r |> Option.exists (fun m -> m.Contains "variable 'temp' carries the CF packing attribute(s) scale_factor, add_offset"))
+         $"%A{r}")
 
     // ---------------------------------------------------------------
     // Summary

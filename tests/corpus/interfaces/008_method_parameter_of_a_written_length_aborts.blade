@@ -1,0 +1,12 @@
+// TEST: A Method Whose Parameter States A Length (aborts)
+// Gap G560.
+// ABORT: BL8011
+// ABORT: extent mismatch
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 250.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+interface Norm { function norm(self, v: V3) -> Float64 }
+struct Q { k: Float64 }
+impl Norm for Q { function norm(self: Q, v: V3) -> Float64 = reduce(v, (+)) * self.k }
+let r = Q { k = 1.0 }.norm(d)

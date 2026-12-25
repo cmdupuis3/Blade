@@ -168,7 +168,7 @@ let planStreamGroupAggregate (programFuncs: IRCallable list) (programBindingName
                              match stripUnits (typeOf e) with
                              | ArrayElem a ->
                                  (match scalarOf a.ElemType with
-                                  | Some (ETInt64 | ETInt32 | ETBool) -> true
+                                  | Some (ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool) -> true
                                   | _ -> (match stripUnits a.ElemType with IRTScalar ETString -> true | _ -> false))
                              | _ -> false
                          match keyOps with
@@ -214,7 +214,7 @@ let planStreamGroupAggregate (programFuncs: IRCallable list) (programBindingName
                         do! sgaSeed noEmptyGroups f
                         // (before K9 this test was evaluated even when the seed failed,
                         // and discarded: it reads the kernel and the build flags only)
-                        do! sgaSerialChain (let exactInt = (match elemEt with Some (ETInt64 | ETInt32) -> true | _ -> false) && (builtinOp c).IsSome
+                        do! sgaSerialChain (let exactInt = (match elemEt with Some (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> true | _ -> false) && (builtinOp c).IsSome
                                             exactInt || Blade.Toolchain.fpReproEnabled () || not (licensed c)) f }
                     |> declineOf
             let folds = readers |> List.map foldOf

@@ -34,6 +34,11 @@
  * program on compact-map fixtures: plan-simplex-blocked-compute.md section 0b).
  */
 
+/* -std=c11 hides sigaltstack / sigaction (the BL8017 report) without this. */
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE 1
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,6 +126,50 @@ __attribute__((constructor)) static void blade_so_install(void) {
     blade_so_main_thread = GetCurrentThreadId();
     AddVectoredExceptionHandler(1, blade_so_handler);
 }
+#elif !defined(BLADE_NO_STACK_REPORT)
+#include <signal.h>
+#include <sys/resource.h>
+#include <unistd.h>
+static uintptr_t blade_so_top = 0, blade_so_low = 0; /* the main thread's stack region */
+static _Alignas(16) char blade_so_altstack[64 * 1024];
+static void blade_so_write(const char *s) {
+    size_t n = 0;
+    while (s[n]) ++n;
+    if (write(2, s, n) < 0) return;
+}
+static void blade_so_handler(int sig, siginfo_t *info, void *context) {
+    uintptr_t at = (uintptr_t)info->si_addr;
+    (void)sig;
+    (void)context;
+    if (at < blade_so_low || at >= blade_so_top) return;
+    blade_so_write("error[BL8017]: the program overflowed its stack: unbounded or very deep recursion\n");
+    int d = blade_frame_depth;
+    if (d > 0) {
+        const char *fn = blade_frame_stack[d - 1 < 64 ? d - 1 : 64];
+        int recursing = d > 64 && blade_frame_stack[63] == blade_frame_stack[64];
+        blade_so_write(recursing ? "  in `" : "  under `");
+        blade_so_write(fn ? fn : "?");
+        blade_so_write(recursing ? "`, still recursing when the stack ran out\n"
+                                 : "`, the innermost function that keeps a frame\n");
+    }
+}
+__attribute__((constructor)) static void blade_so_install(void) {
+    struct rlimit lim;
+    if (getrlimit(RLIMIT_STACK, &lim) != 0 || lim.rlim_cur == RLIM_INFINITY) return;
+    blade_so_top = (uintptr_t)&lim;
+    uintptr_t span = (uintptr_t)lim.rlim_cur + 1024 * 1024;
+    blade_so_low = blade_so_top > span ? blade_so_top - span : 0;
+    stack_t alt = {0};
+    alt.ss_sp = blade_so_altstack;
+    alt.ss_size = sizeof blade_so_altstack;
+    if (sigaltstack(&alt, NULL) != 0) return;
+    struct sigaction act = {0};
+    act.sa_sigaction = blade_so_handler;
+    act.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+    sigemptyset(&act.sa_mask);
+    sigaction(SIGSEGV, &act, NULL);
+    sigaction(SIGBUS, &act, NULL);
+}
 #endif
 
 /* Mirrors blade_rt::panic's shape: the caller passes the whole rendered
@@ -188,14 +237,17 @@ double blade_fpow(double x, double e) { return e == 2.0 ? x * x : pow(x, e); }
  * llvm.powi: its multiplication order is unspecified, its exponent is i32,
  * and on x86_64-w64-mingw32 clang lowers a run-time-exponent powi to a call
  * of libm pow (measured: it differs from this loop in most cases). */
-double blade_fpowi(double x, long long e) {
-    unsigned long long n = e < 0 ? 0ULL - (unsigned long long)e : (unsigned long long)e;
+double blade_fpown(double x, unsigned long long n) { /* an unsigned exponent (blade_arith::fpown) */
     double y = (n & 1ULL) ? x : 1.0;
     while ((n >>= 1) != 0) {
         x = x * x;
         if (n & 1ULL) y = y * x;
     }
-    return e < 0 ? 1.0 / y : y;
+    return y;
+}
+
+double blade_fpowi(double x, long long e) {
+    return e < 0 ? 1.0 / blade_fpown(x, 0ULL - (unsigned long long)e) : blade_fpown(x, (unsigned long long)e);
 }
 
 /* Float -> Int64: truncation of a value the target holds; NaN / +-inf / out
@@ -239,6 +291,52 @@ int blade_f2i32(double x, const char *file, long long line) {
     if (!(x >= -2147483648.0 && x < 2147483648.0))
         blade_panic_at("error[BL8014]: float-to-integer conversion of NaN or an out-of-range value", file, line);
     return (int)x;
+}
+
+/* The unsigned integers, Nat64 and Nat32 (blade_rt::idivn / imodn / f2in,
+ * blade_arith::ipow_nn over uint64_t): no -1 arm, a value held in [0, 2^w), and
+ * an exponent that cannot be negative. The registers are the signed ones', so
+ * the parameters are unsigned here and `i64` / `i32` in the emitted IR. */
+unsigned long long blade_idivn64(unsigned long long a, unsigned long long b, const char *file, long long line) {
+    if (b == 0) blade_panic_at("error[BL8013]: integer division by zero", file, line);
+    return a / b;
+}
+
+unsigned long long blade_imodn64(unsigned long long a, unsigned long long b, const char *file, long long line) {
+    if (b == 0) blade_panic_at("error[BL8013]: integer modulo by zero", file, line);
+    return a % b;
+}
+
+unsigned blade_idivn32(unsigned a, unsigned b, const char *file, long long line) {
+    if (b == 0) blade_panic_at("error[BL8013]: integer division by zero", file, line);
+    return a / b;
+}
+
+unsigned blade_imodn32(unsigned a, unsigned b, const char *file, long long line) {
+    if (b == 0) blade_panic_at("error[BL8013]: integer modulo by zero", file, line);
+    return a % b;
+}
+
+unsigned long long blade_ipown(unsigned long long x, unsigned long long n) {
+    unsigned long long r = 1;
+    while (n != 0) {
+        if (n & 1ULL) r *= x;
+        x *= x;
+        n >>= 1;
+    }
+    return r;
+}
+
+unsigned long long blade_f2n64(double x, const char *file, long long line) {
+    if (!(x > -1.0 && x < 18446744073709551616.0))
+        blade_panic_at("error[BL8014]: float-to-integer conversion of NaN or an out-of-range value", file, line);
+    return (unsigned long long)x;
+}
+
+unsigned blade_f2n32(double x, const char *file, long long line) {
+    if (!(x > -1.0 && x < 4294967296.0))
+        blade_panic_at("error[BL8014]: float-to-integer conversion of NaN or an out-of-range value", file, line);
+    return (unsigned)x;
 }
 
 /* ---- allocation ------------------------------------------------------- */
@@ -338,6 +436,22 @@ int blade_f2i32(double x, const char *file, long long line) {
 #define BLADE_CACHE_MIN      ((size_t)16 << 10)
 #define BLADE_CACHE_SLOTS    16
 
+/* SMALL BLOCKS (gap G677), the twin of the C++ lane's arm: only when
+ * BLADE_POOL_RETAIN is `small` or `<policy>+small` does Build.fs compile this
+ * shim with -DBLADE_POOL_SMALL=1. Freed payloads of 64 .. 512 bytes (eight
+ * rounded sizes) are kept, eight a size, last in first out: at most 18 KB, for
+ * the process. The size a block is filed under is its header's, written at its
+ * allocation, so a hit is exactly as large as the request. This lane's arrays
+ * have no row tables: one block an array. */
+#if defined(BLADE_POOL_SMALL) && BLADE_POOL_SMALL && BLADE_POOL_CACHE_ON
+#  define BLADE_SMALL_ON 1
+#else
+#  define BLADE_SMALL_ON 0
+#endif
+#define BLADE_SMALL_CLASSES 8
+#define BLADE_SMALL_DEPTH   8
+#define BLADE_SMALL_MAX     ((size_t)BLADE_SMALL_CLASSES * (size_t)BLADE_POOL_ALIGN)
+
 #if defined(BLADE_POOL_CACHE_STATS) && BLADE_POOL_CACHE_STATS
 /* Test builds only: fresh (eligible miss) / reused / retained / evicted. */
 static long long g_pool_stats[4];
@@ -355,8 +469,42 @@ void blade_pool_cache_policy(long long *out) {
     out[1] = (long long)BLADE_CACHE_BUDGET;
     out[2] = BLADE_CACHE_RETAIN_ARM;
 }
+/* out[0..2] = small blocks reused, retained, freed by the exit flush;
+ * out[3] = the small-block cache on (1) / off (0). */
+static long long g_small_stats[3];
+#  define BLADE_SMALL_COUNT(k) (g_small_stats[(k)]++)
+void blade_pool_small_stats(long long *out) {
+    int k;
+    for (k = 0; k < 3; k++) out[k] = g_small_stats[k];
+    out[3] = BLADE_SMALL_ON;
+}
 #else
+#  define BLADE_SMALL_COUNT(k) ((void)0)
 #  define BLADE_POOL_COUNT(k) ((void)0)
+#endif
+
+/* THE POOL CENSUS (gap G78), on in a memcheck build only (Build.fs,
+ * llvmShimDefines): what this allocator handed out and what came back, printed
+ * on stderr at exit as the C++ lane's line (blade_memcheck.hpp), so that one
+ * reader compares two trip counts in either lane. `asan=0`: no sanitizer watches
+ * this lane. A freed pool is filled with 0xA5 first, so that a read after the
+ * free shows in the values instead of finding the old ones. */
+#if defined(BLADE_POOL_CENSUS) && BLADE_POOL_CENSUS
+static long long g_census_allocs, g_census_frees, g_census_bytes;
+static void blade_census_report(void) {
+    fprintf(stderr,
+            "BLADE-MEMCHECK: baseline_bytes=0 final_bytes=%lld outstanding_bytes=%lld "
+            "outstanding_blocks=%lld allocs=%lld frees=%lld asan=0\n",
+            g_census_bytes, g_census_bytes, g_census_allocs - g_census_frees, g_census_allocs, g_census_frees);
+}
+__attribute__((constructor)) static void blade_census_install(void) { atexit(blade_census_report); }
+#  define BLADE_CENSUS_ALLOC(bytes) (g_census_allocs++, g_census_bytes += (long long)(bytes))
+#  define BLADE_CENSUS_FREE(raw) \
+    (g_census_frees++, g_census_bytes -= (long long)(*(size_t *)(raw)), \
+     memset((char *)(raw) + BLADE_POOL_HDR, 0xA5, *(size_t *)(raw)))
+#else
+#  define BLADE_CENSUS_ALLOC(bytes) ((void)0)
+#  define BLADE_CENSUS_FREE(raw) ((void)0)
 #endif
 
 static void *blade_raw_alloc(size_t bytes) {
@@ -400,6 +548,21 @@ static void blade_cache_flush(void) {
 }
 #endif
 
+#if BLADE_SMALL_ON
+static char *g_small_raw[BLADE_SMALL_CLASSES][BLADE_SMALL_DEPTH];   /* true bases, by payload size / 64 - 1 */
+static int   g_small_n[BLADE_SMALL_CLASSES];
+static int   g_small_hooked;
+
+static void blade_small_flush(void) {
+    int c;
+    for (c = 0; c < BLADE_SMALL_CLASSES; c++)
+        while (g_small_n[c] > 0) {
+            blade_raw_free(g_small_raw[c][--g_small_n[c]]);
+            BLADE_SMALL_COUNT(2);
+        }
+}
+#endif
+
 static void *blade_alloc_aligned(size_t bytes) {
     char *raw;
     /* A zero-cell pool still gets storage: the emitted code may hold the
@@ -411,7 +574,16 @@ static void *blade_alloc_aligned(size_t bytes) {
     size_t rounded = (want + (size_t)(BLADE_POOL_ALIGN - 1))
                      & ~(size_t)(BLADE_POOL_ALIGN - 1);
     if (rounded < want || rounded + BLADE_POOL_HDR < rounded)
-        blade_panic("error[BL8006]: allocation size overflow");
+        blade_panic("error[BL8005]: allocation size overflow");
+#if BLADE_SMALL_ON
+    if (rounded <= BLADE_SMALL_MAX) {
+        int c = (int)(rounded / (size_t)BLADE_POOL_ALIGN) - 1;
+        if (g_small_n[c] > 0) {
+            BLADE_SMALL_COUNT(0);
+            return g_small_raw[c][--g_small_n[c]] + BLADE_POOL_HDR;
+        }
+    }
+#endif
 #if BLADE_POOL_CACHE_ON
     if (rounded >= BLADE_CACHE_MIN && rounded <= BLADE_CACHE_MAXBLOCK) {
         int k;
@@ -439,8 +611,15 @@ static void *blade_alloc_aligned(size_t bytes) {
         raw = (char *)blade_raw_alloc(rounded + BLADE_POOL_HDR);
     }
 #endif
-    if (!raw) blade_panic("error[BL8006]: out of memory");
+#if BLADE_SMALL_ON
+    if (!raw) {
+        blade_small_flush();
+        raw = (char *)blade_raw_alloc(rounded + BLADE_POOL_HDR);
+    }
+#endif
+    if (!raw) blade_panic("error[BL8005]: out of memory");
     *(size_t *)raw = rounded;
+    BLADE_CENSUS_ALLOC(rounded);
     /* NO memset. Zeros the language promises (a recursive array's unbuilt
      * prefix, guard's else arm) are explicit stores in the emitted IR -- the
      * same contract the C++ lane's uninitialized `new T[]` pools live by. A
@@ -457,11 +636,12 @@ static void *blade_alloc_aligned(size_t bytes) {
  * subsequent write run off the end. */
 static size_t blade_pool_bytes(long long n, long long elemBytes) {
     size_t cells, each;
-    if (n < 0 || elemBytes <= 0) blade_panic("error[BL8006]: negative allocation length");
+    if (n < 0 || elemBytes <= 0) blade_panic("error[BL8005]: negative allocation length");
     cells = (size_t)n;
     each = (size_t)elemBytes;
-    if (cells != 0 && cells > (size_t)-1 / each)
-        blade_panic("error[BL8006]: allocation size overflow");
+    /* (the C++ lane's limit too, blade_pool::require_bytes_fit) */
+    if (cells != 0 && cells > ((size_t)-1 / 2) / each)
+        blade_panic("error[BL8005]: allocation size overflow");
     return cells * each;
 }
 
@@ -488,6 +668,20 @@ void blade_free(void *p) {
     char *raw;
     if (!p) return;
     raw = (char *)p - BLADE_POOL_HDR;
+#if BLADE_SMALL_ON
+    {
+        size_t b = *(size_t *)raw;
+        if (b <= BLADE_SMALL_MAX) {
+            int c = (int)(b / (size_t)BLADE_POOL_ALIGN) - 1;
+            if (g_small_n[c] < BLADE_SMALL_DEPTH) {
+                if (!g_small_hooked) { g_small_hooked = 1; atexit(blade_small_flush); }
+                g_small_raw[c][g_small_n[c]++] = raw;
+                BLADE_SMALL_COUNT(1);
+                return;
+            }
+        }
+    }
+#endif
 #if BLADE_POOL_CACHE_ON
     {
         size_t b = *(size_t *)raw;
@@ -504,6 +698,7 @@ void blade_free(void *p) {
         }
     }
 #endif
+    BLADE_CENSUS_FREE(raw);
     blade_raw_free(raw);
 }
 
@@ -637,6 +832,10 @@ void blade_print_i64(const char *name, long long v) {
     printf("%s = %lld\n", name, v);
 }
 
+void blade_print_u64(const char *name, unsigned long long v) {
+    printf("%s = %llu\n", name, v);
+}
+
 void blade_print_f64(const char *name, double v) {
     char buf[64];
     blade_fmt_f64(buf, sizeof buf, v);
@@ -662,6 +861,8 @@ void blade_print_str(const char *name, const char *v) {
 void blade_out_str(const char *s) { fputs(s ? s : "", stdout); }
 
 void blade_out_i64(long long v) { printf("%lld", v); }
+
+void blade_out_u64(unsigned long long v) { printf("%llu", v); }
 
 void blade_out_f64(double v) {
     char buf[64];

@@ -1,0 +1,5 @@
+// TEST: An extent that `^` makes zero is a dimension with no content (rejects)
+// Gap G615: `^` is the one operator beyond `+ - * /` an extent itself may hold.
+type Nothing = Idx<0^2>
+let r = method_for(range<Nothing>) <@> lambda(i) -> Float64(i) |> compute
+// ERROR: BL3039 @ 2:20-2:23

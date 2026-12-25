@@ -11,4 +11,4 @@ let mut m: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0
 let p = method_for(m) <@> lambda(v) -> v + 1.0
 let s = reduce(p, lambda(a, b) -> a + b + p(0, 0), { m(0, 0) = 10.0; Float64(0) }, axes = 2)
 let w = p(0, 0)
-// ERROR: BL4005 @ 11:1
+// ERROR: BL4005 @ 11:54

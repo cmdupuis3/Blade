@@ -1,0 +1,16 @@
+// TEST: The extents of rows at checked positions inside the array
+// Gap G797: the row is named first, and its length is the answer.
+// EXPECT: r1 = 3
+// EXPECT: r2 = 3
+// EXPECT: r3 = (3, 2)
+// EXPECT: r4 = 4
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let k = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+
+let G: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+let H = method_for(range<Idx<2>>, range<Idx<3>>, range<Idx<2>>) <@> lambda(i, j, l) -> i + j + l |> compute
+let V = method_for(range<Idx<2>>, 0..k) <@> lambda(i, j) -> i + j |> compute
+let r1 = extents(G(1))
+let r2 = extents(G(k - 3))
+let r3 = extents(H(k - 4))
+let r4 = extents(V(k - 3))

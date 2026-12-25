@@ -1,0 +1,7 @@
+// TEST: A Subscript Of A Generic Type Is Checked (aborts)
+// Gap G750: the type of `i` and `j` is open where `pick` is declared, so no
+// check was placed and `pick(t, 0, 3)` read the next row's cell, 4.
+// ABORT: BL8006
+let t: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+function pick(x: T^2, i: S, j: S) -> T^0 = x(i, j)
+let a = pick(t, 0, 3)

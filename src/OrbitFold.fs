@@ -213,7 +213,7 @@ let rec private scalarElem (t: IRType) : ElemType option =
 
 let private realNumeric (et: ElemType) =
     match et with
-    | ETFloat64 | ETFloat32 | ETInt64 | ETInt32 -> true
+    | ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 -> true
     | _ -> false
 
 /// The compact group of a source array's type: (rank, extent, strict, elem,
@@ -451,6 +451,81 @@ let recogniseWalk (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable o
           Levels = levels
           LevelIds = levelIds
           LevelNames = Set.ofList (levels |> List.map _.ParamName) }
+
+/// Does every evaluation of the cell function `body` (a WalkShape's, the array read replaced by `readVarId`) read the
+/// array? A waiting map may be evaluated ahead of a walk only if the walk would have evaluated it.
+// WALKER: whitelist -- the read on a path every evaluation takes; default false = "maybe not read", safe because the walk is then kept as written
+let rec readsEveryCell (body: IRExpr) : bool =
+    match body with
+    | IRVar (id, _) -> id = readVarId
+    | IRBinOp (_, (IRAnd | IROr), a, _, _) -> readsEveryCell a
+    | IRBinOp (_, _, a, b, _) -> readsEveryCell a || readsEveryCell b
+    | IRUnaryOp (_, a) -> readsEveryCell a
+    | IRFma (a, b, c) -> readsEveryCell a || readsEveryCell b || readsEveryCell c
+    | IRIf (c, a, b) -> readsEveryCell c || (readsEveryCell a && readsEveryCell b)
+    | IRLet (_, v, b) -> readsEveryCell v || readsEveryCell b
+    | _ -> false
+
+/// The walk's map kernels, outermost first: whose cells read the compact array.
+// WALKER: spine -- follows the nested level folds recogniseWalk accepted; default [] = "no kernel here", safe because a lane that finds no served kernel keeps the logical walk
+let rec walkKernels (resolve: IRExpr -> IRExpr) (resolveCl: IRExpr -> IRCallable option) (comp: IRExpr) : IRCallable list =
+    match resolve comp with
+    | IRApplyCombinator info ->
+        (match resolveCl info.Kernel with
+         | Some k -> k :: (match k.Body with IRReduceCompute (inner, _, _) -> walkKernels resolve resolveCl inner | _ -> [])
+         | None -> [])
+    | _ -> []
+
+/// `resolveCl` with every READ HELPER call of the body read back as the subscript it stands for: `__bfr(i, j)` as
+/// `d(i, j)`, `binderOf` naming the map `d` a helper reads. `hit` is set when a body had one.
+let readBackHelpers (binderOf: IRId -> IRExpr option) (hit: bool ref) (resolveCl: IRExpr -> IRCallable option) (e: IRExpr) : IRCallable option =
+    let isHelperCall (n: IRExpr) = match n with IRApp (IRVar (h, _), _, _) -> (binderOf h).IsSome | _ -> false
+    resolveCl e |> Option.map (fun (c: IRCallable) ->
+        if not (existsIRExpr isHelperCall c.Body) then c
+        else
+        hit.Value <- true
+        // the lift binds a helper call to a let ahead of its use
+        // (`let __v = __bfr(j); g(i, j) * __v`): the let is dropped and its
+        // uses read the subscript, so the recogniser sees `g(i, j) * w(j)`
+        // (and the lets the lift binds the other reads and the coordinates to,
+        // `let v60 = i; let v61 = g(v60, j)`, are read back the same way: the
+        // recogniser reads `g(i, j) * w(j)` as it did before the lift bound
+        // them -- recognition only: nothing read back is emitted)
+        let bound = System.Collections.Generic.Dictionary<IRId, IRExpr>()
+        iterIRExpr (fun n ->
+            match n with
+            | IRLet (id, IRApp (IRVar (h, _), args, _), _) when (binderOf h).IsSome -> bound[id] <- IRIndex ((binderOf h).Value, args, None)
+            | IRLet (id, ((IRVar _ | IRParam _ | IRIndex _) as v), _) -> bound[id] <- v
+            | _ -> ()) c.Body
+        // a read-back value may name another read-back let (`g(v60, j)`)
+        let refersBound (e: IRExpr) = e |> existsIRExpr (function IRVar (id, _) -> bound.ContainsKey id | _ -> false)
+        let rec settle (fuel: int) (e: IRExpr) =
+            if fuel = 0 || not (refersBound e) then e
+            else settle (fuel - 1) (e |> rewriteTopDown (fun n -> match n with IRVar (id, _) when bound.ContainsKey id -> ValueSome bound[id] | _ -> ValueNone))
+        for id in List.ofSeq bound.Keys do bound[id] <- settle 16 bound[id]
+        let rec back (n: IRExpr) : IRExpr voption =
+            match n with
+            | IRLet (id, _, body) when bound.ContainsKey id -> ValueSome (rewriteTopDown back body)
+            | IRVar (id, _) when bound.ContainsKey id -> ValueSome bound[id]
+            | IRApp (IRVar (h, _), args, _) when (binderOf h).IsSome -> ValueSome (IRIndex ((binderOf h).Value, args, None))
+            | _ -> ValueNone
+        { c with Body = rewriteTopDown back c.Body })
+
+/// MAY THE ORBIT-CLASS FOLD WALK THE PRIVATE-MEMO SLOT OF THE WAITING MAP A WALK READS (gap G1021)? `kernels` are the
+/// walk's (walkKernels, as they stand), `body` its cell function, `binderOf` the maps read helpers read, `served` the
+/// callables the slot's plan serves.
+///   * One of the kernels, or a read helper it calls, is served: only for those is the slot proved to hold the map's
+///     value here.
+///   * A slot not yet filled (not `eager`) is filled ahead of the pass, so every cell must read the map: the walk's
+///     first cell would then have filled it (recogniseWalk: the group has a cell).
+///   * No kernel binds another array's cell to a name: readBackHelpers drops such a binding, and with it the failure of
+///     a read nothing uses.
+let slotServesWalk (eager: bool) (binderOf: IRId -> IRExpr option) (served: IRId -> bool) (kernels: IRCallable list) (body: IRExpr) : bool =
+    let callsServed (n: IRExpr) = match n with IRApp (IRVar (h, _), _, _) -> (binderOf h).IsSome && served h | _ -> false
+    let bindsACell (n: IRExpr) = match n with IRLet (_, IRIndex _, _) -> true | _ -> false
+    (eager || readsEveryCell body)
+    && kernels |> List.exists (fun k -> served k.Id || existsIRExpr callsServed k.Body)
+    && not (kernels |> List.exists (fun k -> existsIRExpr bindsACell k.Body))
 
 /// THE LICENSED PLAN (the orbit-class fold): today's vetoes, in today's order
 /// and words -- a builtin `+` at every level with its reorder licence, +0

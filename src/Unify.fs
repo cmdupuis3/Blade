@@ -14,6 +14,15 @@ open Blade.Types
 
 // Error Types (public -- consumed by Lowering.fs and Main.fs)
 
+/// Why a type name answers nothing (UnknownTypeName, BL2012).
+type UnknownTypeReason =
+    /// `isGeneric`: written with type arguments. `candidates`: near spellings.
+    | NoSuchType of isGeneric: bool * candidates: string list
+    /// A single capital outside every signature.
+    | VariableOutsideSignature
+    | TypeDeclaredLater of line: int
+    | TypeContainsItself
+
 type TypeError =
     | UnboundVariable of string
     /// BL2009. A second top-level `function` declaration reusing a name its
@@ -260,6 +269,14 @@ type TypeError =
     | JoinDimRange of dim: int * totalDims: int
     | JoinShapeMismatch of pos: int * detail: string
     | StackJoinCompactSlot of op: string * slot: int
+    // subset / split (BL4004). A split is two subsets, so its refusals are theirs.
+    /// The surface form is not one of the two spellings (SubsetForms); the message says which it is.
+    | SubsetForm of message: string
+    /// The bounds do not fold at compile time; `toEnd`: a split's second part over an axis whose length is not known then.
+    | SubsetBoundsNotStatic of toEnd: bool
+    | SubsetDimRange of dim: int * totalDims: int
+    | SubsetOutOfRange of lo: int64 * hi: int64 * dim: int * extent: int64 option
+    | SubsetVirtual of got: string
     /// G67: a map whose KERNEL returns a compact (SymIdx / AntisymIdx /
     /// HermitianIdx) array -- a row map with a packed cell. No lane stores it
     /// (a grouped compact output is not built); refused by name. cell names
@@ -271,8 +288,10 @@ type TypeError =
     /// BL3010: a function parameter declared with a QUANTITY (nominal unit)
     /// received an argument that does not carry that quantity — bare and
     /// structurally-dimensioned arguments are both rejected; the caller must
-    /// ascribe (`x : speed`). `got` describes the argument's signature.
-    | QuantityArgMismatch of pos: int * quantity: string * got: string
+    /// ascribe (`x : speed`). `where` names the argument, and the member of a
+    /// tuple argument (`argument 1, component 2 (`p[1]`)`); `got` describes
+    /// the value's signature.
+    | QuantityArgMismatch of where: string * quantity: string * got: string
     /// BL3016: a parameter's index slot and the argument's BOTH carry a
     /// compile-time-literal extent, and they differ. Codegen bakes a literal
     /// parameter extent into loop bounds and result allocations (a symbolic
@@ -386,6 +405,9 @@ type TypeError =
     /// neither a declared unit nor a built-in scale constant. `candidates`
     /// holds near-miss spellings already in scope, for the message.
     | UnknownUnitName of name: string * declName: string * candidates: string list
+    /// BL2012: a type name (an alias's body, a field, a parameter, an
+    /// annotation) that no declaration above it, import or type variable answers.
+    | UnknownTypeName of name: string * why: UnknownTypeReason
     // Parameter defaults (BL3012)
     /// A required (default-less) parameter follows a defaulted one: defaults
     /// are TRAILING (classic rule), or omitted-argument calls would be
@@ -456,7 +478,7 @@ type TypeError =
     /// contracted extent from. `side` names the offender as a subject-verb
     /// clause ("the left operand carries", "both operands carry").
     | GramCompactOperand of side: string
-    | ArrayLitLength of got: int * expected: int * axisTag: string option
+    | ArrayLitLength of got: int * expected: int64 * axisTag: string option
     /// An array literal checked against a COMPACT index group (SymIdx /
     /// AntisymIdx / HermitianIdx, rank >= 2): ONE axis whose stored cells
     /// are a left-justified simplex (rows of length n, then n - i0 -
@@ -560,13 +582,17 @@ type TypeError =
     // BL3017's post-zonk sweep is what catches a gk escaping anywhere else.
     | GroupingNeedsName of intrinsic: string * got: string
     | GroupBucketNotGrouping of got: string
+    /// `group_by`'s second argument is not a grouping (gap G573): the key
+    /// ARRAY itself, a parameter, any other value. `keys` is its spelling when
+    /// it is a name. Raised by the post-zonk sweep `collectNonGroupings`.
+    | GroupByNotGrouping of keys: string option
     | CumulantOrderPositive of order: int
     | CumulantOrderExceeds of order: int * carried: int
     | CumulantNeedsDist of got: string
     | DistOrderDisagree of op: string * leftOrder: int * rightOrder: int
     | DistNotIndependent of op: string * source1: string * source2: string * steering: string
     | DistOpUndefined of left: string * right: string
-    | EnumIdxMixedKinds of name: string
+    | EnumIdxMixedKinds of name: string * problem: string
     | EnumIdxUnknownLabel of enumName: string * label: string * available: string list
     | ImplMissingMethods of iface: string * typeName: string * methods: string
     // <|:> allocated-fallback operand violations (BL3007)
@@ -588,6 +614,10 @@ type TypeError =
     /// (empty when there is none) -- e.g. a provider `<mod>__vars` access
     /// whose name is really filed under the sibling `<mod>__dims`.
     | StructFieldUnknown of structName: string * field: string * available: string list * steering: string
+    /// BL3018 too: a field read `v.f` whose object is a value of a type without
+    /// fields (a number, an array, a tuple, a function, a sum type).
+    /// `receiver` says what it is, `advice` what to write instead ("" for none).
+    | FieldOfNonStruct of field: string * receiver: string * advice: string
     | StructSpreadBase of structName: string
     | StructSpreadNotStruct of structName: string * got: string
     | StructSpreadRedundant of structName: string
@@ -718,6 +748,11 @@ type TypeError =
     | ExtentErr of string
     /// BL2002: a store axis path (`store.index.dim`) that names nothing.
     | UnknownAxisPathErr of string
+    /// BL2002: `alias.name` where `alias` is an imported module without that member.
+    | UnknownMemberErr of string
+    /// BL2001: an unbound name whose place says what the user meant by it (a
+    /// module that is not imported, a named argument).
+    | UnboundNameErr of string
     /// BL4001: a declared constraint that is violated or cannot be enforced.
     | ConstraintErr of string
     /// BL4002: a `let static` that does not evaluate at compile time.
@@ -730,6 +765,9 @@ type TypeError =
     | InternalErr of string
     /// BL3024: one generic type variable (or caret rank claim) bound two incompatible ways.
     | GenericVarErr of string
+    /// BL3024 too: a call gives the spellings of one letter (`T`, `T^0`, `T^k`) two element types. It names what
+    /// disagrees, so the call's judgment keeps it, where a caret's rank claim is an argument's plain mismatch.
+    | LetterElementErr of string
     /// BL3025: a reduce / prodsum / reduction-join form the fold rules refuse.
     | ReductionFormErr of string
     /// BL3026: an operation that would read compact (SymIdx / AntisymIdx / HermitianIdx) storage wrongly.
@@ -755,8 +793,8 @@ type TypeError =
     /// BL3036: a tuple or a pack read with `()` (its components are read with `[]`).
     | TupleParenErr of string
     /// BL3039: a dimension with no content written in the source (`0..0`, a
-    /// reversed static range, `Idx<0>`, an empty literal `[]`;
-    /// design-finding note 4).
+    /// reversed static range, an index extent that folds to 0, an empty
+    /// literal `[]`; design-finding note 4, G615).
     | EmptyDimensionErr of string
     /// BL3040: the constraints of a static struct admit no cell of its box
     /// (G537, the owner's ruling of 2026-12-20).
@@ -780,7 +818,7 @@ type TypeResult<'T> = Result<'T, TypeError>
 /// Two elements of one numeric class (int / float / complex), or equal.
 let sameNumericClass (a: ElemType) (b: ElemType) : bool =
     let cls = function
-        | ETInt32 | ETInt64 -> 0
+        | ETInt32 | ETInt64 | ETNat32 | ETNat64 -> 0
         | ETFloat32 | ETFloat64 -> 1
         | ETComplex64 | ETComplex128 -> 2
         | _ -> -1
@@ -825,6 +863,8 @@ type Subst() =
     let mutable literalDefaults : Map<int, ElemType> = Map.empty
     let mutable wideDefaultVars : Set<int> = Set.empty
     let mutable knownTypeVarNames : Set<string> = Set.empty
+    /// The declarations around the one in scope, innermost first: their type variables' names and what each spells.
+    let mutable enclosingTypeVars : (Set<string> * Map<string, IRType * int>) list = []
     /// IDs of type variables HM-polymorphic at a function boundary:
     /// preserved by zonking (not defaulted to Float64) so IR-phase HM
     /// monomorphization can substitute at call sites. Populated lazily as
@@ -844,6 +884,12 @@ type Subst() =
     /// subscript sweep judges whatever it finally became. Travels on
     /// var-to-var binds like the polymorphic mark.
     let mutable indexDefaults : Set<int> = Set.empty
+    /// Axis record id of a lambda parameter -> what its uses hand that UNNAMED axis:
+    /// the integer EnumIdx that names an operand's axis, or None for any other. A
+    /// lambda is one body with no instance per use, so an axis that only ever meets
+    /// one such type counts its labels (TypeCheckSupport.noteLabelAxes). Filled at
+    /// module end, after inference.
+    let labelAxes = System.Collections.Generic.Dictionary<int, Set<string option>>()
     /// Inference vars passed as an ARGUMENT to a parameter of a concrete
     /// scalar type (`f(k)` with `f(i: Int64)`, the residual `__pa` of a
     /// partial application reaching an array instance's `i: Int64`): if
@@ -870,17 +916,23 @@ type Subst() =
     /// (`a: T, b: U`) give the shape of whichever is an array -- the other
     /// broadcasts -- so the entry has a second source here; and a comparison
     /// drops the operand's unit (a cast keeps it).
-    /// REAL COUNTERPARTS of a generic value (D4, 2026-12-15): `abs(x)` over `x: T` is "T with its element made real" --
-    /// the identity at a real instance, the component width at a complex one (Complex64 -> Float32, Complex128 ->
-    /// Float64), the shape and unit kept. A fresh variable `r` is recorded here as `r -> T` and bound when `T`
-    /// resolves (SettleRealPart), as an element cast is; a call's copy of the pair follows (CopyRealPart).
-    let mutable realParts : Map<int, int> = Map.empty
-    let mutable realPartMemo : Map<int, int> = Map.empty
-    /// The real-counterpart variables being settled right now (a reentrancy guard, not state).
-    let mutable realPartsSettling : Set<int> = Set.empty
-    /// A var-to-var bind of two real counterparts keeps one relation in `realParts`; the other source is kept here
-    /// (survivor, source) so the declaration still requires both sources' real parts to agree (D4, G465).
-    let mutable realPartExtras : (int * int) list = []
+    /// DERIVED VARIABLES: a type a rule states about a variable that is still open, recorded as `r -> (source, kind)`
+    /// and bound when the source resolves (SettleDerived), as an element cast is; a call's copy of the pair follows
+    /// (CopyDerived).
+    ///   RealCounterpart (D4, 2026-12-15): `abs(x)` over `x: T` is "T with its element made real" -- the identity at a
+    ///     real instance, the component width at a complex one (Complex64 -> Float32, Complex128 -> Float64), the
+    ///     shape and unit kept.
+    ///   ElementOf (G454): a generic callee whose parameter is already `Array<E, ..>`, called with a `T^k` the caller's
+    ///     body has not shaped: the callee's `E` at that call is "the element of T". The caller's parameter keeps its
+    ///     unshaped spelling (shaping it mid-body re-routes the expressions typed after it).
+    ///   CellOf (G1092): `T^0` beside a bare `T`, whose value has any rank: an array's element, a scalar itself.
+    let mutable derived : Map<int, int * DerivedKind> = Map.empty
+    let mutable derivedMemo : Map<int * DerivedKind, int> = Map.empty
+    /// The derived variables being settled right now (a reentrancy guard, not state).
+    let mutable derivedSettling : Set<int> = Set.empty
+    /// A var-to-var bind of two derived variables keeps one relation in `derived`; the other is kept here (survivor,
+    /// source, kind) so the declaration still requires both sources to agree (D4, G465).
+    let mutable derivedExtras : (int * int * DerivedKind) list = []
     let mutable elemCastPartner : Map<int, int> = Map.empty
     let mutable elemCastDropUnits : Set<int> = Set.empty
     let mutable elemBoolMemo : Map<int * int * ElemType, int> = Map.empty
@@ -911,11 +963,11 @@ type Subst() =
     member _.NextId = nextId
 
     member this.Bind(id, ty) =
-        // A real-counterpart relation (Subst.RealPartVar) travels with a var-to-var bind on EVERY path that binds, not
+        // A derived variable's relation (`derived`) travels with a var-to-var bind on EVERY path that binds, not
         // only unify's (D4, G491: a fold's result bound through another path lost it, so a complex row's abs fold
         // came back complex).
         (match ty with
-         | IRTInfer id2 when id2 <> id -> this.MoveRealPart(id, id2)
+         | IRTInfer id2 when id2 <> id -> this.MoveDerived(id, id2)
          | _ -> ())
         // POLYMORPHIC MARK PROPAGATION (var-to-var only). The mark says "zonk
         // must keep this var open; IR-phase HM monomorphization substitutes
@@ -974,6 +1026,18 @@ type Subst() =
          | _ -> ())
         map <- Map.add id ty map
 
+    member _.NoteLabelAxis(axis: int, name: string option) =
+        let known = match labelAxes.TryGetValue axis with | true, s -> s | _ -> Set.empty
+        labelAxes[axis] <- Set.add name known
+
+    /// What the uses of a lambda parameter's unnamed axis hand it (NoteLabelAxis).
+    member _.LabelAxisUses(axis: int) : Set<string option> =
+        match labelAxes.TryGetValue axis with | true, s -> s | _ -> Set.empty
+
+    /// The integer EnumIdx whose labels an unnamed axis counts, if one does.
+    member s.LabelAxisName(axis: int) : string option =
+        match Set.toList (s.LabelAxisUses axis) with [ name ] -> name | _ -> None
+
     member _.MarkIndexDefault(id: int) =
         indexDefaults <- Set.add id indexDefaults
 
@@ -996,8 +1060,12 @@ type Subst() =
     member _.TryFind(id) =
         Map.tryFind id map
 
-    member this.LookupOrCreateTypeVar(name: string, arity: int, _builder: IRBuilder) : IRType =
-        let key = name + "^" + string arity
+    /// The variable a type-variable NAME is in the declaration in scope, by its spelling (formalism 5.1): `arity` k >= 1
+    /// for `T^k`, 0 for `T^0`, bareLetter for a bare `T`, which has no rank of its own. ONE LETTER IS ONE ELEMENT TYPE:
+    /// `T^0` is the element of a `T^k` and the cell of a bare `T` beside it (LinkLetter).
+    member private this.LetterVar(name: string, arity: int) : IRType =
+        let keyOf (k: int) = if k = Subst.BareLetter then name + "^*" else name + "^" + string k
+        let key = keyOf arity
         match Map.tryFind key typeVarScope with
         | Some (tv, _) -> tv
         | None ->
@@ -1006,26 +1074,49 @@ type Subst() =
                 match tv with
                 | IRTInfer id -> arityConstraints <- Map.add id arity arityConstraints
                 | _ -> ()
+            let others =
+                typeVarScope |> Map.toList
+                |> List.choose (fun (k, v) -> if k.StartsWith (name + "^", System.StringComparison.Ordinal) then Some v else None)
             typeVarScope <- Map.add key (tv, arity) typeVarScope
             // Track HM-polymorphic names here too (see polymorphicIds doc).
             if Set.contains name knownTypeVarNames then
                 match tv with
                 | IRTInfer id -> polymorphicIds <- Set.add id polymorphicIds
                 | _ -> ()
+            if not others.IsEmpty then
+                if arity = 0 then
+                    // (a caret first: `T^k` has a cell whatever its argument is)
+                    for (other, k) in others |> List.sortByDescending snd do this.LinkLetter(tv, other, k)
+                else
+                    match Map.tryFind (keyOf 0) typeVarScope with
+                    | Some (cell, _) -> this.LinkLetter(cell, tv, arity)
+                    | None -> this.LetterVar(name, 0) |> ignore
             tv
 
-    member this.LookupOrCreateTypeVar(name: string) : IRType =
-        let key = name + "^0"
-        match Map.tryFind key typeVarScope with
-        | Some (tv, _) -> tv
-        | None ->
-            let tv = this.Fresh()
-            typeVarScope <- Map.add key (tv, 0) typeVarScope
-            if Set.contains name knownTypeVarNames then
-                match tv with
-                | IRTInfer id -> polymorphicIds <- Set.add id polymorphicIds
-                | _ -> ()
-            tv
+    /// The arity `TypeVarsNamed` and the scope record for a bare `T`.
+    static member BareLetter : int = -1
+
+    member this.LookupOrCreateTypeVar(name: string, arity: int, _builder: IRBuilder) : IRType = this.LetterVar(name, arity)
+
+    member this.LookupOrCreateTypeVar(name: string) : IRType = this.LetterVar(name, Subst.BareLetter)
+
+    /// `cell`, the variable `T^0` names, is the element of `other`, the letter's `T^k` variable, or the cell of its bare
+    /// `T`: derived from it (`derived`), or, where it is another spelling's already, a second source (`derivedExtras`),
+    /// which the declaration then requires to agree.
+    member private this.LinkLetter(cell: IRType, other: IRType, arity: int) =
+        let kind = if arity = Subst.BareLetter then CellOf else ElementOf
+        match IR.stripUnits (this.Resolve cell), other with
+        | IRTInfer s, IRTInfer source when s <> source ->
+            match Map.tryFind s derived with
+            | Some known -> if known <> (source, kind) then derivedExtras <- (s, source, kind) :: derivedExtras
+            | None ->
+                derived <- Map.add s (source, kind) derived
+                derivedMemo <- Map.add (source, kind) s derivedMemo
+        | _ -> ()
+
+    /// The spellings of each letter the declaration in scope has used: (letter, arity as LetterVar's, variable).
+    member _.LettersInScope : (string * int * IRType) list =
+        [ for KeyValue (key, (tv, arity)) in typeVarScope do yield (key.Substring (0, key.LastIndexOf '^'), arity, tv) ]
 
     /// The `T^k` spelling of a type, when it IS the current signature's caret
     /// variable (`x: T^1` reads back as `T^1`, not as the array shape the
@@ -1049,6 +1140,12 @@ type Subst() =
     /// type at exactly the moment its shape becomes known.
     member _.MarkPolymorphic(id: int) =
         polymorphicIds <- Set.add id polymorphicIds
+
+    /// Take the mark off a variable a type-variable NAME minted: the lambda that
+    /// wrote it is one value, whose uses bind the variable (or zonk defaults
+    /// it), and no declaration monomorphization specializes (G546).
+    member _.ClearPolymorphic(id: int) =
+        polymorphicIds <- Set.remove id polymorphicIds
 
     /// The result variable of `target(e)` over an `e` whose type is the open
     /// variable `src` (see `elemCasts`): one per (src, target), polymorphic
@@ -1099,7 +1196,9 @@ type Subst() =
 
     /// Instantiation: `toId` (the copy of `fromId`) is the element cast of
     /// `remap source` -- the call's copy of the source variable.
-    member _.CopyElemCast(fromId: int, toId: int, remap: int -> int) =
+    member this.CopyElemCast(fromId: int, toId: int, remap: int -> int) =
+        // (a source as it stands now, for CopyDerived's reason: `gt(z)` bound its copy of gt's parameter to z)
+        let remap (src: int) = remap (match IR.stripUnits (this.Resolve (IRTInfer src)) with IRTInfer l -> l | _ -> src)
         match Map.tryFind fromId elemCasts with
         | Some (src, tgt) ->
             let src' = remap src
@@ -1172,58 +1271,100 @@ type Subst() =
                 | None -> None
         | None -> None
 
-    /// The real counterpart of the open variable `src` (see `realParts`): one per source, polymorphic when `src` is.
-    member this.RealPartVar(src: int) : IRType =
-        match Map.tryFind src realPartMemo with
+    member private this.DerivedVar(src: int, kind: DerivedKind) : IRType =
+        match Map.tryFind (src, kind) derivedMemo with
         | Some r when (this.TryFind r).IsNone -> IRTInfer r
         | _ ->
             match this.Fresh() with
             | IRTInfer r ->
-                realParts <- Map.add r src realParts
-                realPartMemo <- Map.add src r realPartMemo
+                derived <- Map.add r (src, kind) derived
+                derivedMemo <- Map.add (src, kind) r derivedMemo
                 if Set.contains src polymorphicIds then polymorphicIds <- Set.add r polymorphicIds
                 IRTInfer r
             | t -> t
 
-    /// A var-to-var bind of 'fromId' to 'toId': the survivor inherits 'fromId''s real-counterpart relation, unless it
-    /// has one, or IS the source (a real counterpart equal to its source is no relation: a real instance).
-    member _.MoveRealPart(fromId: int, toId: int) =
-        match Map.tryFind fromId realParts with
-        | Some src when src <> toId && not (Map.containsKey toId realParts) ->
-            realParts <- Map.add toId src realParts
-            realPartMemo <- Map.add src toId realPartMemo
-        | Some src when src <> toId && Map.tryFind toId realParts <> Some src ->
-            realPartExtras <- (toId, src) :: realPartExtras
+    /// The real counterpart of the open variable `src` (see `derived`): one per source, polymorphic when `src` is.
+    member this.RealPartVar(src: int) : IRType = this.DerivedVar(src, RealCounterpart)
+
+    /// The element of the array the open variable `src` is (see `derived`): one per source, polymorphic when `src` is.
+    /// An element cast's element is its target, and a real counterpart's is the real counterpart of its source's.
+    member this.ElementVar(src: int) : IRType =
+        match Map.tryFind src elemCasts, Map.tryFind src derived with
+        | Some (_, target), _ -> IRTScalar target
+        | None, Some (s, RealCounterpart) ->
+            (match this.Resolve (IRTInfer s) with
+             | IRTInfer leaf when leaf <> src ->
+                 (match this.ElementVar leaf with
+                  | IRTInfer e -> this.RealPartVar e
+                  | IRTScalar ETComplex64 -> IRTScalar ETFloat32
+                  | IRTScalar ETComplex128 -> IRTScalar ETFloat64
+                  | t -> t)
+             | _ -> this.DerivedVar(src, ElementOf))
+        | _ -> this.DerivedVar(src, ElementOf)
+
+    /// The cell of the value the open variable `src` is (CellOf).
+    member this.CellVar(src: int) : IRType = this.DerivedVar(src, CellOf)
+
+    /// A var-to-var bind of 'fromId' to 'toId': the survivor inherits 'fromId''s relation, unless it has one, or IS
+    /// the source (a real counterpart equal to its source is no relation: a real instance).
+    member this.MoveDerived(fromId: int, toId: int) =
+        // The survivor's own source is `fromId` (`mean(row) + abs(mean(row))`, a value beside its real counterpart): its
+        // relation would lead to itself, so it takes `fromId`'s, the way on to the row.
+        let leadsBack =
+            match Map.tryFind toId derived with
+            | Some (s, _) -> (match IR.stripUnits (this.Resolve (IRTInfer s)) with IRTInfer leaf -> leaf = fromId | _ -> false)
+            | None -> false
+        match Map.tryFind fromId derived with
+        | Some (src, kind) when src <> toId && leadsBack ->
+            derived <- Map.add toId (src, kind) derived
+            derivedMemo <- Map.add (src, kind) toId derivedMemo
+        | Some (src, kind) when src <> toId && not (Map.containsKey toId derived) ->
+            derived <- Map.add toId (src, kind) derived
+            derivedMemo <- Map.add (src, kind) toId derivedMemo
+        | Some (src, kind) when src <> toId && Map.tryFind toId derived <> Some (src, kind) ->
+            derivedExtras <- (toId, src, kind) :: derivedExtras
         | _ -> ()
 
-    /// The source of a real-counterpart variable (none for any other variable).
-    member _.GetRealPartSources(id: int) : int list = match Map.tryFind id realParts with Some s -> [ s ] | None -> []
+    /// The relation of a derived variable (none for any other variable).
+    member _.GetDerived(id: int) : (int * DerivedKind) option = Map.tryFind id derived
+    member _.GetDerivedSources(id: int) : int list = match Map.tryFind id derived with Some (s, _) -> [ s ] | None -> []
 
-    /// Every (counterpart, source) relation whose counterpart was minted at or after `lo` (one declaration's), the
-    /// merged ones included (`realPartExtras`).
-    member _.RealPartPairs(lo: int) : (int * int) list =
-        [ for KeyValue (r, s) in realParts do if r >= lo then yield (r, s)
-          for (r, s) in realPartExtras do if r >= lo then yield (r, s) ]
+    /// Every (variable, source, kind) relation whose variable was minted at or after `lo` (one declaration's), the
+    /// merged ones included (`derivedExtras`).
+    member _.DerivedPairs(lo: int) : (int * int * DerivedKind) list =
+        [ for KeyValue (r, (s, k)) in derived do if r >= lo then yield (r, s, k)
+          for (r, s, k) in derivedExtras do if r >= lo then yield (r, s, k) ]
 
-    /// Instantiation: `toId` (the copy of `fromId`) is the real counterpart of `remap source`.
-    member this.CopyRealPart(fromId: int, toId: int, remap: int -> int) =
-        match Map.tryFind fromId realParts with
-        | Some src ->
+    /// Every derived variable still open, by the open variable it is derived from: what a call that binds the source
+    /// says of them (TypedProgram.DerivedTypeVars).
+    member this.OpenDerivedVars : Map<int, (int * DerivedKind) list> =
+        let leaf (id: int) = match this.Resolve (IRTInfer id) with IRTInfer v -> Some v | _ -> None
+        [ for KeyValue (r, (s, k)) in derived do
+            match leaf r, leaf s with
+            | Some r, Some s when r <> s -> yield (s, (r, k))
+            | _ -> () ]
+        |> List.distinct |> List.groupBy fst |> List.map (fun (s, rs) -> (s, List.map snd rs)) |> Map.ofList
+
+    /// Instantiation: `toId` (the copy of `fromId`) is derived from `remap source`.
+    member this.CopyDerived(fromId: int, toId: int, remap: int -> int) =
+        match Map.tryFind fromId derived with
+        | Some (src, kind) ->
             // The source as it stands now (a variable it was bound to since), so the copy follows the CALL's copy of it.
             let leaf = match IR.stripUnits (this.Resolve (IRTInfer src)) with IRTInfer l -> l | _ -> src
             let src' = remap leaf
-            realParts <- Map.add toId src' realParts
-            if not (Map.containsKey src' realPartMemo) then realPartMemo <- Map.add src' toId realPartMemo
+            derived <- Map.add toId (src', kind) derived
+            if not (Map.containsKey (src', kind) derivedMemo) then derivedMemo <- Map.add (src', kind) toId derivedMemo
         | None -> ()
 
-    /// An unbound real-counterpart variable whose source now has a shape is bound here to that shape with its element
-    /// made real (an array's still-open element becomes that element's own real counterpart).
-    member private this.SettleRealPart(id: int) : IRType option =
-        match Map.tryFind id realParts with
+    /// An unbound derived variable whose source now has a shape is bound here: a real counterpart to that shape with its
+    /// element made real (an array's still-open element becomes that element's own real counterpart), an element to
+    /// the array's element (bare: units are the unit rules', as in the call judgment).
+    member private this.SettleDerived(id: int) : IRType option =
+        match Map.tryFind id derived with
         // Being settled already (the source was unified with its own real counterpart): nothing to bind yet.
-        | Some _ when Set.contains id realPartsSettling -> None
-        | Some src ->
-          realPartsSettling <- Set.add id realPartsSettling
+        | Some _ when Set.contains id derivedSettling -> None
+        | Some (src, kind) ->
+          derivedSettling <- Set.add id derivedSettling
           try
             let rec realOf (t: IRType) : IRType option =
                 match t with
@@ -1235,15 +1376,40 @@ type Subst() =
                 | ArrayElem arr -> realOf (this.Resolve arr.ElemType) |> Option.map (fun e -> mkArrayLike { arr with ElemType = e })
                 | _ -> None
             match this.Resolve (IRTInfer src) with
+            // The source was bound to another variable (a call's copy linked to the caller's own): the relation is that
+            // variable's, one per source, with its polymorphic mark.
+            | IRTInfer leaf when leaf <> src ->
+                (match (match kind with RealCounterpart -> this.RealPartVar leaf | ElementOf -> this.ElementVar leaf | CellOf -> this.CellVar leaf) with
+                 | IRTInfer v when v = id || leaf = id -> None
+                 | t ->
+                     map <- Map.add id t map
+                     Some t)
             | IRTInfer _ | IRTUnitAnnotated (IRTInfer _, _) -> None
             | srcTy ->
-                match realOf srcTy with
+                let settled =
+                    match kind with
+                    | RealCounterpart -> realOf srcTy
+                    | ElementOf ->
+                        match IR.stripUnits srcTy with
+                        | ArrayElem arr ->
+                            (match IR.stripUnits (this.Resolve arr.ElemType) with
+                             | IRTInfer v when v = id -> None
+                             | e -> Some e)
+                        | _ -> None
+                    | CellOf ->
+                        match IR.stripUnits srcTy with
+                        | ArrayElem arr ->
+                            (match IR.stripUnits (this.Resolve arr.ElemType) with
+                             | IRTInfer v when v = id -> None
+                             | e -> Some e)
+                        | t -> Some t
+                match settled with
                 | Some r ->
                     map <- Map.add id r map
                     Some r
                 | None -> None
           finally
-            realPartsSettling <- Set.remove id realPartsSettling
+            derivedSettling <- Set.remove id derivedSettling
         | None -> None
 
     member _.CopyPolymorphic(fromId: int, toId: int) =
@@ -1319,23 +1485,30 @@ type Subst() =
         Set.contains name knownTypeVarNames
 
     /// The variables the declaration in scope spells with this name: (variable, caret arity) per spelling met so far
-    /// (`T` is arity 0, `T^1` arity 1). Read by the type-variable cast `T(x)`.
+    /// (`T^0` is arity 0, `T^1` arity 1, a bare `T` BareLetter). Read by the type-variable cast `T(x)`. A lambda or nested
+    /// function whose own signature does not use the name reads the variable of the declaration around it.
     member _.TypeVarsNamed(name: string) : (IRType * int) list =
-        typeVarScope |> Map.toList |> List.choose (fun (key, v) ->
-            match key.LastIndexOf '^' with
-            | k when k > 0 && key.Substring (0, k) = name -> Some v
-            | _ -> None)
+        let named (scope: Map<string, IRType * int>) =
+            scope |> Map.toList |> List.choose (fun (key, v) ->
+                match key.LastIndexOf '^' with
+                | k when k > 0 && key.Substring (0, k) = name -> Some v
+                | _ -> None)
+        if Set.contains name knownTypeVarNames then named typeVarScope
+        else enclosingTypeVars |> List.tryPick (fun (names, scope) -> if Set.contains name names then Some (named scope) else None)
+             |> Option.defaultValue []
 
-    member _.PushTypeVarScope() : Map<string, IRType * int> * Set<string> =
-        let savedScope = typeVarScope
-        let savedNames = knownTypeVarNames
+    member _.PushTypeVarScope() : Map<string, IRType * int> * Set<string> * (Set<string> * Map<string, IRType * int>) list =
+        let saved = (typeVarScope, knownTypeVarNames, enclosingTypeVars)
+        enclosingTypeVars <- (knownTypeVarNames, typeVarScope) :: enclosingTypeVars
         typeVarScope <- Map.empty
         knownTypeVarNames <- Set.empty
-        (savedScope, savedNames)
+        saved
 
-    member _.PopTypeVarScope(saved: Map<string, IRType * int> * Set<string>) =
-        typeVarScope <- fst saved
-        knownTypeVarNames <- snd saved
+    member _.PopTypeVarScope(saved: Map<string, IRType * int> * Set<string> * (Set<string> * Map<string, IRType * int>) list) =
+        let (scope, names, enclosing) = saved
+        typeVarScope <- scope
+        knownTypeVarNames <- names
+        enclosingTypeVars <- enclosing
 
     /// The whole substitution state (every table is a persistent map or set,
     /// so this is a handful of references), for a SPECULATIVE check whose
@@ -1344,22 +1517,23 @@ type Subst() =
     /// is NOT rolled back -- ids minted by the discarded attempt stay unused,
     /// so nothing it built can collide with what is minted next.
     member _.Snapshot() : obj =
-        Blade.Nullness.boxed (map, typeVarScope, arityConstraints, literalDefaults, wideDefaultVars, knownTypeVarNames, polymorphicIds,
+        Blade.Nullness.boxed (map, (typeVarScope, enclosingTypeVars), arityConstraints, literalDefaults, wideDefaultVars, knownTypeVarNames, polymorphicIds,
              rankLowerBounds, indexDefaults, paramDefaults,
-             (elemCasts, elemCastMemo, elemCastPartner, elemCastDropUnits, elemBoolMemo, scalarPins), (elemHints, realParts, realPartMemo, realPartExtras))
+             (elemCasts, elemCastMemo, elemCastPartner, elemCastDropUnits, elemBoolMemo, scalarPins), (elemHints, derived, derivedMemo, derivedExtras))
 
     member _.Restore(s: obj) =
-        let (m, tvs, ac, ld, wd, kn, poly, rlb, idd, pd, (ec, ecm, ecp, ecd, ebm, sp), (eh, rp, rpm, rpx)) =
-            unbox<Map<int, IRType> * Map<string, IRType * int> * Map<int, int> * Map<int, ElemType> * Set<int> * Set<string>
+        let (m, (tvs, etv), ac, ld, wd, kn, poly, rlb, idd, pd, (ec, ecm, ecp, ecd, ebm, sp), (eh, rp, rpm, rpx)) =
+            unbox<Map<int, IRType> * (Map<string, IRType * int> * (Set<string> * Map<string, IRType * int>) list) * Map<int, int> * Map<int, ElemType> * Set<int> * Set<string>
                   * Set<int> * Map<int, int> * Set<int> * Map<int, ElemType>
                   * (Map<int, int * ElemType> * Map<int * ElemType, int> * Map<int, int> * Set<int>
-                     * Map<int * int * ElemType, int> * Set<int>) * (Map<int, ElemType> * Map<int, int> * Map<int, int> * (int * int) list)> s
+                     * Map<int * int * ElemType, int> * Set<int>) * (Map<int, ElemType> * Map<int, int * DerivedKind> * Map<int * DerivedKind, int> * (int * int * DerivedKind) list)> s
         elemHints <- eh
-        realParts <- rp
-        realPartMemo <- rpm
-        realPartExtras <- rpx
+        derived <- rp
+        derivedMemo <- rpm
+        derivedExtras <- rpx
         map <- m
         typeVarScope <- tvs
+        enclosingTypeVars <- etv
         arityConstraints <- ac
         literalDefaults <- ld
         wideDefaultVars <- wd
@@ -1389,9 +1563,9 @@ type Subst() =
             | Some next -> this.WalkInferChain(next, hops + 1)
             | None ->
                 PerfCounters.resolveChain hops
-                if elemCasts.IsEmpty && realParts.IsEmpty then t
+                if elemCasts.IsEmpty && derived.IsEmpty then t
                 else
-                    match this.SettleElemCast id |> Option.orElseWith (fun () -> this.SettleRealPart id) with
+                    match this.SettleElemCast id |> Option.orElseWith (fun () -> this.SettleDerived id) with
                     | Some r -> this.Resolve r
                     | None -> t
         | other ->
@@ -1408,9 +1582,9 @@ type Subst() =
             match this.TryFind id with
             | Some ty' -> this.Resolve ty'
             | None ->
-                if elemCasts.IsEmpty && realParts.IsEmpty then ty
+                if elemCasts.IsEmpty && derived.IsEmpty then ty
                 else
-                    match this.SettleElemCast id |> Option.orElseWith (fun () -> this.SettleRealPart id) with
+                    match this.SettleElemCast id |> Option.orElseWith (fun () -> this.SettleDerived id) with
                     | Some r -> this.Resolve r
                     | None -> ty
         | IRTTuple ts -> IRTTuple (ts |> List.map this.Resolve)
@@ -1428,7 +1602,8 @@ type Subst() =
                 | SIdx idx -> SIdx idx
                 | SIdxVirt idx -> SIdxVirt idx
                 | SVal ty -> SVal (this.Resolve ty)
-            IRTArrow (slots |> List.map resolveSlot, this.Resolve result, identity)
+            let settled = IRTArrow (slots |> List.map resolveSlot, this.Resolve result, identity)
+            if result.IsIRTArrow then settled else IR.flattenArrayArrow settled
         | _ -> ty
 
     member this.ResolveIdx (idx: IRIndexType) = idx  // Index extents are IRExpr, not IRType
@@ -1477,12 +1652,11 @@ let stripTagAnnotation (ty: IRType) : IRType =
     | other -> other
 
 /// Unify two types under the current substitution; mutates `subst` to bind
-/// inference variables. Both sides pass through `normalize ToNested` first
+/// inference variables. Both sides pass through `normalizeToNested` first
 /// (sec. 5.3 mixed-slot identity): concrete-equal pairs short-circuit via
 /// `=`, flat-mixed-slot types unify against their split-nested equivalent,
 /// genuine mismatches (slot kind, index identity, rank) still reject. NOT
-/// bridged: sec. 5.2 uniform-kind array identity needs a `ToFlat`
-/// normalization mode, not yet built.
+/// bridged: sec. 5.2 uniform-kind array identity (irTypeEquiv says the same).
 
 /// A BLOCK-SPEC tag, generalized over the family's two members: the O(3)
 /// irreps tag `__irreps:<name>:<l,p,m|...>` and the point-group tag
@@ -1567,8 +1741,14 @@ let indexPairIncompatible (i1: IRIndexType) (i2: IRIndexType) : bool =
     // EXTENTS -- the BASE extent inside the marker is still not compared.
     let wreathLevels (ix: IRIndexType) =
         match ix.Extent with
-        | IROrbitClass (levels, _) -> Some levels
+        | IROrbitClass (levels, _, _) -> Some levels
         | _ -> None
+    // Two classes over differently named axes are different spaces, as `SymIdx`
+    // over them is.
+    let wreathBaseMismatch =
+        match orbitBaseTag i1, orbitBaseTag i2 with
+        | Some a, Some b -> a <> b
+        | _ -> false
     let wreathMismatch =
         match wreathLevels i1, wreathLevels i2 with
         | Some l1, Some l2 -> l1 <> l2
@@ -1579,6 +1759,7 @@ let indexPairIncompatible (i1: IRIndexType) (i2: IRIndexType) : bool =
         | _ -> false
     indexRankDiffers i1 i2 ||
     wreathMismatch ||
+    wreathBaseMismatch ||
     match i1.Tag, i2.Tag with
     | Some (BlockSpecTag (s1, n1)), Some (BlockSpecTag (s2, n2)) ->
         s1 <> s2 || (match n1, n2 with
@@ -1641,11 +1822,58 @@ let flipMismatch (r: TypeResult<'a>) : TypeResult<'a> =
     | Error (UnitMismatch (c, l, rr)) -> Error (UnitMismatch (c, rr, l))
     | _ -> r
 
+/// The variable at the end of an inference chain that holds an ARRAY, with
+/// that array: what a second array met through the variable is compared with.
+[<TailCall>]
+let rec private findLeafInferArray (subst: Subst) (ty: IRType) : (int * IRArrayType) option =
+    match ty with
+    | IRTInfer id ->
+        match subst.TryFind id with
+        | Some (IRTInfer _ as next) -> findLeafInferArray subst next
+        | Some (ArrayElem at) -> Some (id, at)
+        | _ -> None
+    | _ -> None
+
+/// ONE VARIABLE, TWO LENGTHS (G534). A type variable standing for an array
+/// may meet a second array of another length: `T^r` fixes element, rank and
+/// symmetry, never an extent, so `shift(v: T^1, w: T^1)` takes a 3-array and a
+/// 5-array. The variable then has NO static extent on that axis -- it types
+/// both arrays, and whatever the callee returns at it. Keeping the first
+/// array's literal typed the second one (a kernel's second row, a result that
+/// is the second argument) at a length it does not have, and every walk and
+/// compile-time subscript judgment downstream trusted it. The variable is
+/// rebound with the unknown extent (`?`, read from the array at run time), as
+/// the scalar arm above rebinds one to a promoted width.
+///
+/// `held` is the array the variable holds, `met` the one it met. A literal
+/// against ANOTHER literal always disagrees. Against an extent that is no
+/// literal it disagrees when `metIsValue`: the variable is the expectation
+/// (unify's first side) and `met` is a value of unknown length. The other way
+/// round the unknown belongs to a DECLARATION (`Idx<n>`, a `T^1` axis), which
+/// claims nothing about the value. Dense plain records only: a compound or
+/// orbit record's Extent is its class, not a length.
+let private loosenHeldExtents (subst: Subst) (id: int) (held: IRArrayType) (met: IRArrayType) (metIsValue: bool) : unit =
+    let plain (ix: IRIndexType) = ix.Rank = 1 && ix.Symmetry = SymNone && ix.IxKind = IxKPlain
+    let disagrees (h: IRIndexType) (m: IRIndexType) =
+        plain h && plain m
+        && (match tryEvalIntIR h.Extent, tryEvalIntIR m.Extent with
+            | Some a, Some b -> a <> b
+            | Some _, None -> metIsValue
+            | None, _ -> false)
+    if List.exists2 disagrees held.IndexTypes met.IndexTypes then
+        let ixs =
+            List.map2 (fun h m -> if disagrees h m then { h with Extent = IRParam ("?", 0, IRTNat None) } else h)
+                held.IndexTypes met.IndexTypes
+        subst.Bind (id, mkArrayLike { held with IndexTypes = ixs })
+
+/// The refusal of a type that would contain itself.
+let infiniteType = "Infinite type detected"
+
 let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
     let orig1 = t1
     let orig2 = t2
-    let t1 = subst.Resolve t1 |> normalize ToNested
-    let t2 = subst.Resolve t2 |> normalize ToNested
+    let t1 = subst.Resolve t1 |> normalizeToNested
+    let t2 = subst.Resolve t2 |> normalizeToNested
     // sec. 5.3 fast path: post-normalization, structural equality holds
     // iff the surface forms are equivalent under the mixed-slot identity --
     // catches concrete-on-both-sides cases without entering recursion.
@@ -1666,8 +1894,14 @@ let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
         when (match subst.Resolve inner |> stripTagAnnotation with
               | IRTInfer id2 -> id2 = id
               | _ -> false) -> Ok ()
+    // A value whose UNIT is open (UnitSig.Open) shares its number type with what it
+    // meets, not its unit: `x * h` meeting a `Float64<area>`, or `x + h` beside `x`,
+    // says `x` is a Float64 and leaves its unit to the cells.
+    | IRTUnitAnnotated (inner, u), other when u.Open -> unify subst inner (IR.dropElemUnits other)
+    | other, IRTUnitAnnotated (inner, u) when u.Open -> unify subst (IR.dropElemUnits other) inner
     | IRTInfer id, ty | ty, IRTInfer id ->
-        if occursIn id ty then Error (TypeMismatchErr "Infinite type detected")
+        let ty = IR.dropOpenUnits ty
+        if occursIn id ty then Error (TypeMismatchErr infiniteType)
         else
             // A var-to-var bind must carry the HM-polymorphic flag to the
             // SURVIVING var. `polymorphicIds` is populated only at
@@ -1680,9 +1914,9 @@ let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
             (match ty with
              | IRTInfer id2 ->
                  subst.CopyPolymorphic(id, id2)
-                 // ...and a real-counterpart relation (abs(x) over x: T) to the survivor, or a call's
+                 // ...and a derived variable's relation (abs(x) over x: T) to the survivor, or a call's
                  // instantiation would no longer copy it.
-                 subst.MoveRealPart(id, id2)
+                 subst.MoveDerived(id, id2)
              | _ -> ())
             // Rank lower bound (stage-2 deduction): validate/propagate before
             // any bind. A too-low-rank array or a scalar violates the bound;
@@ -1788,6 +2022,9 @@ let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
                         // literal is no float (formalism 2.4); a float one
                         // embeds in a complex.
                         | Some p when p = targetE && literalMayMean litE targetE -> subst.Bind(id, ty); Ok ()
+                        // an unsigned type too; the literal's own value is judged against
+                        // it per instance (IRMono), as against Int32
+                        | _ when isUnsigned targetE && (litE = ETInt32 || (litE = ETInt64 && targetE = ETNat64)) -> subst.Bind(id, ty); Ok ()
                         | _ -> Error (TypeMismatch (t1, t2))                    // narrow / incompatible
                     | _ ->
                         // arrays (-> fill coercion), tuples, funcs, idx/nat, strings...
@@ -1847,6 +2084,9 @@ let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
                 // genuine mismatches error (same silent-narrowing hazard
                 // scalar unification guards against).
                 unify subst a1.ElemType a2.ElemType
+                |> Result.map (fun () ->
+                    findLeafInferArray subst orig1 |> Option.iter (fun (id, held) -> loosenHeldExtents subst id held a2 true)
+                    findLeafInferArray subst orig2 |> Option.iter (fun (id, held) -> loosenHeldExtents subst id held a1 false))
     | IRTTuple ts1, IRTTuple ts2 when ts1.Length = ts2.Length ->
         List.zip ts1 ts2 |> List.fold (fun acc (a, b) ->
             acc |> Result.bind (fun () -> unify subst a b)) (Ok ())

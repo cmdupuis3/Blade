@@ -1,0 +1,5 @@
+// TEST: A Tuple Cell Annotation With A Narrower Member (rejects)
+// ERROR: BL3001
+// Gap G622: the annotation is judged against the cell, and nothing converts.
+let ts = [(Int64(1), Float64(2.0)), (Int64(3), Float64(4.0))]
+let bad = (method_for(ts) <@> lambda(p: (Int32, Float64)) -> p[1]) |> compute

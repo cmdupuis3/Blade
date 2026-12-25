@@ -1,0 +1,11 @@
+// TEST: An unseeded fold in a function over a range whose length is a module binding
+// Gap G536: the function reads `n` only in the range's extent. The extent is
+// evaluated once, at the fold; n = 3, so scaled(10) = 0 + 10 + 20.
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let w = compound(xs, mask(xs, lambda(x) -> x > 150.0))
+let n = extents(w)
+function scaled(k: Int64) -> Int64 = reduce(method_for(0..n) <@> lambda(i) -> i * k, (+))
+let a = scaled(10)
+let b = scaled(-1)
+// EXPECT: a = 30
+// EXPECT: b = -3

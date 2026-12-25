@@ -1,0 +1,34 @@
+// TEST: Two arguments of one type variable and two lengths, at two widths
+// `pick(a: T^1, b: T^1)` given two lengths returns an array whose length only the run knows. The call was typed with the
+// declaration's own variable, so a fold of the result was BL6001 and an ascription fixed `pick`'s width for every other
+// call (ledger G454, G534).
+function ve(row: T^1) = reduce(row, (+))
+function sd(row: T^1) = sqrt(ve(row))
+let x32: Array<Float32 like Idx<3>> = [1.0, 2.0, 6.0]
+let y64: Array<Float64 like Idx<2>> = [7.0, 9.0]
+function pick(a: T^1, b: T^1) -> T^1 = b
+let s: Array<Float64 like Idx<3>> = pick(y64, [1.5, 2.5, 3.5])
+let t = pick(x32, Float32([1.0, 2.0]))
+let a = reduce(s, (+))
+let b = reduce(t, (+))
+let c = sd(pick(x32, Float32([1.0, 2.0, 5.0, 8.0])))
+let d = extents(t)
+// The axis both share keeps its length, and a row of the result is a row.
+function pick2(a: T^2, b: T^2) -> T^2 = b
+let u = pick2(Float64([[1.0, 2.0]]), Float64([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]))
+let e = method_for(u) <@> ve |> compute
+let f = u(2)
+// A type computed from the shared one.
+function above(a: T^1, b: T^1) = b > 2.0
+let g = above(y64, [1.5, 2.5, 3.5])
+let h = above(x32, Float32([3.0, 2.0]))
+// EXPECT: s = [1.5, 2.5, 3.5]
+// EXPECT: t = [1.0, 2.0]
+// EXPECT: a = 7.5
+// EXPECT: b = 3.0
+// EXPECT: c = 4.0
+// EXPECT: d = 2
+// EXPECT: e = [3.0, 7.0, 11.0]
+// EXPECT: f = [5.0, 6.0]
+// EXPECT: g = [false, true, true]
+// EXPECT: h = [true, false]

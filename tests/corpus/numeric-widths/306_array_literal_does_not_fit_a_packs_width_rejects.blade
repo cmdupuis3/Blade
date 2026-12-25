@@ -1,0 +1,5 @@
+// TEST: an array literal that does not fit the pack's Float32 is refused (G806) (rejects)
+let y: Array<Float32 like Idx<2>> = [1.0, 2.0]
+function second(args: Poly<T^1>) -> T^0 = args[1](0)
+let b = second(y, [0.1, 1e100])
+// ERROR: BL3020

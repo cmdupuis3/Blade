@@ -1,0 +1,11 @@
+// TEST: Maps and per-row folds over a ragged literal of tuples
+// Gap G572: an elementwise map takes each cell, a row kernel folds each row.
+let rg: Array<(Int64, Float64) like Idx<2>, RaggedIdx<_>> = [[(1, 2.0)], [(3, 4.0), (5, 6.0)]]
+let firsts = method_for(rg) <@> lambda(p) -> p[0] * 2 |> compute
+let last_first = firsts(1, 1)
+// EXPECT: last_first = 10
+let products = method_for(rg) <@> lambda(row: Array<(Int64, Float64) like RaggedIdx<_>>) -> {
+    let t = reduce(row, lambda(a, b) -> (a[0] + b[0], a[1] * b[1]))
+    t[1]
+} |> compute
+// EXPECT: products = [2.0, 24.0]

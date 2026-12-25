@@ -1,0 +1,30 @@
+// TEST: The value of an inner kernel does not take the unit of a parameter it was made from (G1120)
+// `cos(f * t)` is a plain number, `t * t` a square: neither has the unit of `f` or `t`, whose types are open
+// while the inner kernel is typed. The first of these was refused at `sqrt`.
+Unit second
+let k: Float64 = 6.0
+let m: Array<Float64<second> like Idx<2>, Idx<2>> = [[0.0, 0.0], [0.0, 0.0]]
+let q: Array<Float64<second> like Idx<2>, Idx<2>> = [[3.0, 4.0], [6.0, 8.0]]
+let fs: Array<Float64<1/second> like Idx<2>> = [0.5, 0.25]
+let typed: Array<Float64 like Idx<2>> = fs <@> lambda(f) -> {
+    let w = k * f
+    let cells = method_for(m) <@> lambda(row) -> { let c = row <@> lambda(t) -> cos(w * t)
+      prodsum(c, c) } |> compute
+    sqrt(cells(0) + 7.0) } |> compute
+let open_all: Array<Float64 like Idx<2>> = fs <@> lambda(f) -> {
+    let cells = method_for(m) <@> lambda(row) -> { let c = row <@> lambda(t) -> cos(f * t)
+      prodsum(c, c) } |> compute
+    sqrt(cells(0) + 7.0) } |> compute
+function waves(ts: T<second>^1, freqs: T<1/second>^1) = freqs <@> lambda(f) -> {
+    let c = ts <@> lambda(t) -> cos(6.0 * f * t)
+    sqrt(reduce(c, (+)) + 7.0) } |> compute
+let generic: Array<Float64 like Idx<2>> = waves(m(0), fs)
+let lengths: Array<Float64<second> like Idx<2>> = method_for(q) <@> lambda(row) -> { let c = row <@> lambda(t) -> t * t
+  sqrt(reduce(c, (+))) } |> compute
+function squares(x: T<second>^1) = x <@> lambda(t) -> t * t |> compute
+let sq: Array<Float64<second^2> like Idx<2>> = squares(q(0))
+// EXPECT: typed = [3.0, 3.0]
+// EXPECT: open_all = [3.0, 3.0]
+// EXPECT: generic = [3.0, 3.0]
+// EXPECT: lengths = [5.0, 10.0]
+// EXPECT: sq = [9.0, 16.0]

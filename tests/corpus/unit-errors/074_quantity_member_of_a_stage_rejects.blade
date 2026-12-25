@@ -1,0 +1,14 @@
+// TEST: A Quantity Member Of A Stage Parameter (rejects)
+// ERROR: BL3010
+// ERROR-CONTAINS: argument 1, component 1 (`p[0]`)
+// Gap G636: a `<$>` stage over the array a call returns, which is not fused into
+// a map before type checking. It meets the cells as the map does.
+Unit meters
+Unit seconds
+Unit mps = meters / seconds
+Unit speed: mps
+let n: Float64 = 1.0
+let ts = [(Float64(4.0), n), (Float64(6.0), n)]
+function same(a: Array<(Float64, Float64) like Idx<2>>) = a
+let cells = same(ts)
+let bad = ((lambda(p: (Float64<speed>, Float64)) -> p[1]) <$> cells) |> compute

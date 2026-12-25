@@ -20,4 +20,4 @@ let mut G: Array<Float64 like K> = method_for(range<K>) <@> lambda(k) -> 0.0 |> 
 let total = reduce(method_for(range<I>) <@> lambda(i) where omp(i: 1) -> reduce(method_for(range<I>) <@> lambda(j) -> G((0 : K)) + Float64(i), (+)),
                    lambda(a, b) where comm(a, b) -> { G((0 : K)) = G((0 : K)) + 1.0; a + b }, 0.0)
 let g0 = G((0 : K))
-// ERROR: BL4005 @ 19:1
+// ERROR: BL4005 @ 20:55

@@ -14,10 +14,10 @@ let compilerVersion = Blade.RunRecord.bladeVersion
 /// and a sample of the corpus-category keys (one per tests/corpus/<dir>;
 /// multiword ones also accept the unhyphenated spelling). Listed for `--help`.
 let internal usageTestBlockKeys =
-    [ "access"; "alloc"; "attrs"; "cell-epilogue"; "cli"; "closure-capture"; "corpus-wiring"; "csv"; "cuda"; "diagnostics"; "display-frames"
-      "docs"; "doctor"; "emitter-names"
+    [ "access"; "alloc"; "attrs"; "build-lines"; "cell-epilogue"; "cli"; "closure-capture"; "corpus-wiring"; "csv"; "cuda"; "diagnostics"; "display-frames"
+      "docs"; "doctor"; "emitter-names"; "examples"
       "flatpath"; "gr-render"; "hybrid"; "icechunk"; "ide-cells"; "ide-eval"; "ide-references"
-      "ide-serve"; "instance-guards"; "knobs"; "lapack"; "lietables"; "linalg"; "llvm"; "llvm-bench"; "module-resolve"; "mpi"
+      "ide-serve"; "instance-guards"; "knobs"; "lapack"; "lietables"; "linalg"; "linalg-empty"; "llvm"; "llvm-bench"; "module-resolve"; "mpi"
       "multifile"; "netcdf"; "normalize"; "omp-coverage"; "omp-pragma"; "omp-reduce"; "optimize"; "orbit-scatter"; "owned-move"; "pch"; "print-form"
       "oracles"; "orbrank"; "orbwreath"; "permoracle"; "permspec"; "pgoracle"; "pgspec"; "polyoracle"; "rec-step"
       "provider-desugar"; "rand-mirror"; "rep-check"; "rep-differential"; "rep-reject"; "row-tile"; "run-record"
@@ -53,10 +53,10 @@ let printUsage () =
     printfn "                                    source file's directory as its working directory"
     printfn "      --verbose                     ... keep the build directory and report its path"
     printfn "      --mpi <N>                     ... with `where mpi` kernels decomposed across"
-    printfn "                                    N ranks (compiled -lmsmpi, run under mpiexec)"
+    printfn "                                    N ranks (run under mpiexec)"
     printfn "      --memcheck                    ... as a Debug+AddressSanitizer build that prints"
     printfn "                                    a BLADE-MEMCHECK allocator-stats line on stderr"
-    printfn "                                    at exit (Windows: needs a vcvars64 environment;"
+    printfn "                                    at exit (Windows: needs MSYS2 clang64 or vcvars64;"
     printfn "                                    equivalently set BLADE_MEMCHECK=1)"
     printfn "      --cuda                        ... emitting `where cuda` kernels as device code"
     printfn "      --run-record <out.json>       ... writing the JSON run record (input manifest,"
@@ -95,7 +95,11 @@ let printUsage () =
     printfn "to the working directory, so never run two suites from one directory):"
     printfn "  test                              Run the default full suite. Missing toolchain pieces"
     printfn "                                    SKIP rather than fail: read the ', N skipped' total"
-    printfn "  test --omp --cuda --mpi --timing --interp --diff-oracle"
+    printfn "  test integration                  The routine check: the default suite without its slow"
+    printfn "                                    blocks, plus a corpus sample of interp / opt-diff / llvm;"
+    printfn "                                    ends with the blocks your change still calls for"
+    printfn "  test affected [<ref>]             Print those blocks for the change since <ref> (master)"
+    printfn "  test --omp --cuda --mpi --timing --interp --diff-oracle --examples"
     printfn "                                    ... opting the named blocks into the full suite (any"
     printfn "                                    combination)"
     printfn "  test --ir-only                    IR-only tests (fast, no C++ compilation)"
@@ -110,6 +114,10 @@ let printUsage () =
     printfn "                                    Interpreter readings A (at the binding) vs B (at each use)"
     printfn "  test borrow-gen [--seed N] [--count K] [--out <dir>] [--interp-only] [--strict]"
     printfn "                                    Seeded borrow-class programs: readings A vs B, C++ vs interp"
+    printfn "  test program-gen [<class>...] [--seed N] [--count K] [--only P] [--lanes interp,cpp,llvm,repro,nogates]"
+    printfn "                                    [--out <dir>] [--emit] [--refusals]"
+    printfn "                                    Seeded programs with known values on every lane; the classes:"
+    printfn "                                    guards choices structs functions everyday"
     printfn "  test docs [<page>]                Check every ```blade block in CLAUDE.md and docs/"
     printfn "                                    (run it when it pins values; <page> filters by path)"
     printfn "  test smoke                        A fixed sample of the corpus (every directory's first file"
@@ -133,12 +141,16 @@ let printUsage () =
     printfn "                 The shortest loop a `where omp` licence opens a thread team for, in cells"
     printfn "                 of simple arithmetic (default %d; a division counts as 1 cell more, an exp" Blade.Knobs.ompMinLengthDefault
     printfn "                 or sin as 32 more). 0 threads every licensed loop (BLADE_OMP_MIN_LENGTH)."
+    printfn "  --blas-prefer auto|native|library"
+    printfn "                 Who computes gram(A, A) and `comm` row products when a BLAS library is on:"
+    printfn "                 Blade's own tile (native, and auto unless the library is MKL) or the library."
+    printfn "                 Results agree to rounding, not to the bit (BLADE_BLAS_PREFER)."
     printfn "  --strict-pins  Fail the build on unpinned confirm-and-pin deductions"
     printfn "                 (BL4010, normally warnings). For CI: forces the pin"
     printfn "                 decision into source. check / compile / emit / run."
     printfn "  --no-cache     Always run g++, ignoring the content-addressed"
-    printfn "                 executable cache (%%LOCALAPPDATA%%\\Blade\\exe-cache;"
-    printfn "                 BLADE_EXE_CACHE=0 / a path override it). compile / run / test."
+    printfn "                 executable cache (under %%LOCALAPPDATA%%\\Blade on Windows, ~/.cache/blade"
+    printfn "                 elsewhere; BLADE_EXE_CACHE=0 / a path override it). compile / run / test."
     printfn "  --verbose      Show codegen warnings, keep build intermediates, and on an internal"
     printfn "                 error print the raw back-end log / .NET stack trace"
     printfn "  --help         Show this help"
@@ -282,7 +294,7 @@ let internal parseVerbArgs (verb: string) (toks: string list) : Result<VerbArgs,
 /// `mark` is the phase-timing sink; the caller owns the stopwatch so the marks
 /// of both halves land on one timeline.
 let private frontEndToIR (filePath: string) (strictPins: bool) (mark: string -> unit)
-        : Result<Blade.IR.IRProgram * Blade.Diagnostics.SourceMap, string> =
+        : Result<Blade.IR.IRProgram * Blade.Diagnostics.SourceMap, Blade.Diagnostics.DriverFailure> =
     // Env-gated compiler perf counters (BLADE_PERF_COUNTERS=1); refreshed
     // here so the gate is live before the front end runs. See
     // docs/plan-compile-speed.md Stage 5.
@@ -299,12 +311,12 @@ let private frontEndToIR (filePath: string) (strictPins: bool) (mark: string -> 
     | Error ds, sm ->
         // A file with a hard error has still EARNED every warning the checker produced before it failed.
         printTypeCheckWarnings useColor (Some sm) false
-        Error (Blade.Diagnostics.Render.renderAll useColor (Some sm) ds)
+        Error (Blade.Diagnostics.DriverFailure.ofDiagnostics useColor (Some sm) ds)
     | Ok (ir, _), sm ->
         // Strict mode fails here, before codegen: the pin suggestions
         // REPLACE their warning twins (which are therefore not printed).
         match strictPinFailure strictPins useColor (Some sm) with
-        | Some rendered -> Error rendered
+        | Some rendered -> Error (Blade.Diagnostics.DriverFailure.ofText rendered)
         | None ->
         printTypeCheckWarnings useColor (Some sm) false
         let validated = IRValidate.validateIR ir
@@ -312,7 +324,7 @@ let private frontEndToIR (filePath: string) (strictPins: bool) (mark: string -> 
         match validated with
         | Error errs ->
             let ds = errs |> List.map IRValidate.diagnosticOfValidationMessage
-            Error (Blade.Diagnostics.Render.renderAll useColor (Some sm) ds)
+            Error (Blade.Diagnostics.DriverFailure.ofDiagnostics useColor (Some sm) ds)
         | Ok ir -> Ok (ir, sm)
 
 /// Print (and drain) the coded warnings the lane that produced the artifact
@@ -327,7 +339,7 @@ let private printEmitterWarnings (useColor: bool) (sm: Blade.Diagnostics.SourceM
 let private cppBackendOfIR (options: Blade.CodeGenState.ProgramEmissionOptions)
                            (ir: Blade.IR.IRProgram) (testName: string) (sm: Blade.Diagnostics.SourceMap)
                            (verbose: bool) (timing: bool) (swAll: System.Diagnostics.Stopwatch)
-                           (mark: string -> unit) : Result<string * string list, string> =
+                           (mark: string -> unit) : Result<string * string list, Blade.Diagnostics.DriverFailure> =
     let useColor = not Console.IsErrorRedirected
     // `options` carries the BLADE_PRIVATE_SPOOL grant ONLY from the verb
     // dispatch (Cli.fs: run / compile / emit / plan); the REPL, notebook, IDE
@@ -342,7 +354,7 @@ let private cppBackendOfIR (options: Blade.CodeGenState.ProgramEmissionOptions)
     // they keep their `#error` guard and their own wording.
     match CodeGen.takeUnhandledIRNodeDiagnostics () with
     | (_ :: _) as ds ->
-        Error (Blade.Diagnostics.Render.renderAll useColor (Some sm) ds)
+        Error (Blade.Diagnostics.DriverFailure.ofDiagnostics useColor (Some sm) ds)
     | [] ->
     // DELIBERATE refusals (BL7004): the same messages the emitted
     // `#error` directives carry, reported as coded diagnostics
@@ -352,7 +364,7 @@ let private cppBackendOfIR (options: Blade.CodeGenState.ProgramEmissionOptions)
     // program whose translation unit is clean.
     match CodeGen.takeCodegenRefusalDiagnostics cppCode with
     | (_ :: _) as ds ->
-        Error (Blade.Diagnostics.Render.renderAll useColor (Some sm) ds)
+        Error (Blade.Diagnostics.DriverFailure.ofDiagnostics useColor (Some sm) ds)
     | [] ->
     mark "post-codegen-scans"
     if timing then
@@ -402,8 +414,10 @@ let compileFile (filePath: string) (verbose: bool) (strictPins: bool) : Result<s
         let testName = Blade.Nullness.fileStem filePath
         let (timing, swAll, mark) = phaseTimers ()
         match frontEndToIR filePath strictPins mark with
-        | Error e -> Error e
-        | Ok (ir, sm) -> cppBackendOfIR Blade.CodeGenState.defaultProgramEmissionOptions ir testName sm verbose timing swAll mark
+        | Error e -> Error e.Text
+        | Ok (ir, sm) ->
+            cppBackendOfIR Blade.CodeGenState.defaultProgramEmissionOptions ir testName sm verbose timing swAll mark
+            |> Result.mapError _.Text
 
 /// What a back end produced for one program: a C++ translation unit (with its
 /// codegen warnings) or the LLVM lane's textual `.ll`.
@@ -420,9 +434,9 @@ type BackendArtifact =
 /// program to the C++ lane unchanged. The lane can therefore only be
 /// all-correct or absent, which is what lets it grow against a byte-pinned
 /// corpus without ever half-compiling anything.
-let private compileArtifactWithUnguarded (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, string> =
+let private compileArtifactWithUnguarded (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, Blade.Diagnostics.DriverFailure> =
     if not (File.Exists filePath) then
-        Error $"File not found: {filePath}"
+        Error (Blade.Diagnostics.DriverFailure.ofText $"File not found: {filePath}")
     else
         let testName = Blade.Nullness.fileStem filePath
         let (timing, swAll, mark) = phaseTimers ()
@@ -458,13 +472,13 @@ let private compileArtifactWithUnguarded (options: Blade.CodeGenState.ProgramEmi
 /// The artifact verbs' pipeline (emit, compile, run) as ONE COMPILE UNIT (TAILCALLS-OFF, StackGuard.compileUnit):
 /// a BL7006 raised out of it, or swallowed by a catch-all inside it (front end, validation, either back end), is
 /// the verb's coded failure instead of an artifact.
-let compileArtifactWith (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, string> =
+let compileArtifactWith (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, Blade.Diagnostics.DriverFailure> =
     Blade.StackGuard.compileUnit (fun () -> compileArtifactWithUnguarded options filePath verbose strictPins) (fun d ->
         let sm = try Some (Blade.Diagnostics.SourceMap.ofSources [ (filePath, File.ReadAllText filePath) ]) with _ -> None
-        Error (Blade.Diagnostics.Render.render (not Console.IsErrorRedirected) sm d))
+        Error (Blade.Diagnostics.DriverFailure.ofDiagnostics (not Console.IsErrorRedirected) sm [ d ]))
 
 /// The default-options spelling: no private-spool grant.
-let compileArtifact (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, string> =
+let compileArtifact (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, Blade.Diagnostics.DriverFailure> =
     compileArtifactWith Blade.CodeGenState.defaultProgramEmissionOptions filePath verbose strictPins
 
 // ---------------------------------------------------------------------------
@@ -552,7 +566,7 @@ let internal backendRejection (failure: BuildFailure) (srcFile: string) : string
 
 /// Render a back-end rejection (see backendRejection) as a BL9002 diagnostic,
 /// keeping the raw log on disk (and on stderr under --verbose).
-let internal reportBackendRejection (firstError: string) (rawLog: string) (srcFile: string) (buildDir: string) (verbose: bool) : string =
+let internal reportBackendRejection (firstError: string) (rawLog: string) (srcFile: string) (buildDir: string) (verbose: bool) : Blade.Diagnostics.DriverFailure =
     let logPath = Path.Combine(buildDir, "backend-errors.log")
     (try File.WriteAllText(logPath, rawLog) with _ -> ())
     let d =
@@ -560,14 +574,13 @@ let internal reportBackendRejection (firstError: string) (rawLog: string) (srcFi
             $"the C++ back end rejected the code Blade generated for this program, which passed type checking: {firstError}"
         |> Blade.Diagnostics.withNote $"generated source kept at {srcFile}; the full compiler log is {logPath} (--verbose prints it)"
     let useColor = not Console.IsErrorRedirected
-    let rendered = Blade.Diagnostics.Render.render useColor None d
-    if verbose then rendered + "\n" + rawLog else rendered
+    let failure = Blade.Diagnostics.DriverFailure.ofDiagnostics useColor None [ d ]
+    if verbose then { failure with Text = failure.Text + "\n" + rawLog } else failure
 
-/// Why `compileInto` failed: the failure text as printed, and whether it is a
-/// back-end rejection (BL9002, `reportBackendRejection`) whose build directory
+/// Why `compileInto` failed, and whether it is a back-end rejection (BL9002, `reportBackendRejection`) whose build directory
 /// must outlive the command because the diagnostic names files in it. A typed
 /// flag (K17), where the text used to be searched for "BL9002".
-type private CompileFailure = { Text: string; KeepBuildDir: bool }
+type private CompileFailure = { Failure: Blade.Diagnostics.DriverFailure; KeepBuildDir: bool }
 
 /// Compile `filePath` inside `buildDir` (a private scratch directory): the
 /// generated source, the runtime headers, and the executable all land there.
@@ -580,7 +593,7 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
     // must not change what is emitted.
     let baseName = Blade.Nullness.fileStem filePath
     match compileArtifactWith options filePath verbose strictPins with
-    | Error e -> Error { Text = e; KeepBuildDir = false }
+    | Error e -> Error { Failure = e; KeepBuildDir = false }
     | Ok (LlvmArtifact ll) ->
         // The LLVM lane's whole back half: write the .ll where the .cpp would
         // have gone, deploy the C shim beside it (the link input), and let
@@ -591,7 +604,7 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
         if verbose then
             eprintfn "[Emit] %s" llFile
         match Build.compileLlvmProgram llFile buildDir with
-        | Error e -> Error { Text = $"Compilation failed:\n{BuildFailure.text e}"; KeepBuildDir = false }
+        | Error e -> Error { Failure = Blade.Diagnostics.DriverFailure.ofText $"Compilation failed:\n{BuildFailure.text e}"; KeepBuildDir = false }
         | Ok exePath -> Ok exePath
     | Ok (CppArtifact (cppCode, _warnings)) ->
         // Infer backend from generated source: device kernels -> .cu + nvcc.
@@ -629,8 +642,8 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
                 |> List.choose id
                 |> List.tryPick (fun f -> backendRejection e f |> Option.map (fun first -> (first, f)))
             match rejectedIn with
-            | Some (first, f) -> Error { Text = reportBackendRejection first (BuildFailure.text e) f buildDir verbose; KeepBuildDir = true }
-            | None -> Error { Text = $"Compilation failed:\n{BuildFailure.text e}"; KeepBuildDir = false }
+            | Some (first, f) -> Error { Failure = reportBackendRejection first (BuildFailure.text e) f buildDir verbose; KeepBuildDir = true }
+            | None -> Error { Failure = Blade.Diagnostics.DriverFailure.ofText $"Compilation failed:\n{BuildFailure.text e}"; KeepBuildDir = false }
         | Ok exePath -> Ok exePath
 
 
@@ -642,8 +655,8 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
 /// directory is removed afterwards unless `verbose` (kept for inspection, and
 /// named) or the back end rejected the generated code (BL9002 names files in
 /// it).
-let compileToExeWith (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (outputPath: string option) (verbose: bool) (strictPins: bool) : Result<string, string> =
-    if not (File.Exists filePath) then Error $"File not found: {filePath}"
+let compileToExeWith (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (outputPath: string option) (verbose: bool) (strictPins: bool) : Result<string, Blade.Diagnostics.DriverFailure> =
+    if not (File.Exists filePath) then Error (Blade.Diagnostics.DriverFailure.ofText $"File not found: {filePath}")
     else
     let buildDir = freshBuildDir filePath
     let result =
@@ -669,18 +682,19 @@ let compileToExeWith (options: Blade.CodeGenState.ProgramEmissionOptions) (fileP
                 if verbose then
                     eprintfn "[Compile] %s" dest
                 Ok dest
-            with ex -> Error { Text = $"Failed to place the executable at {dest}: {ex.Message}"; KeepBuildDir = false }
+            with ex -> Error { Failure = Blade.Diagnostics.DriverFailure.ofText $"Failed to place the executable at {dest}: {ex.Message}"; KeepBuildDir = false }
     match result with
     | Error f when f.KeepBuildDir -> ()
     | _ ->
         if verbose then eprintfn "[Build] kept %s" buildDir
         else removeBuildDir buildDir
-    result |> Result.mapError _.Text
+    result |> Result.mapError _.Failure
 
 /// The default-options spelling (no private-spool grant): the REPL, the
 /// notebook / IDE render lanes and the test helpers come through here.
 let compileToExe (filePath: string) (outputPath: string option) (verbose: bool) (strictPins: bool) : Result<string, string> =
     compileToExeWith Blade.CodeGenState.defaultProgramEmissionOptions filePath outputPath verbose strictPins
+    |> Result.mapError _.Text
 
 /// One stderr line naming an OS-level crash of the compiled program
 /// (Build.describeCrashExit); the exit code itself is passed through unchanged.
@@ -722,7 +736,7 @@ let runFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: stri
             match compileInto options filePath buildDir verbose strictPins with
             | Error f ->
                 if f.KeepBuildDir then keep <- true
-                reportFailure f.Text
+                reportFailure f.Failure.Text
             | Ok exePath ->
                 let ran =
                     match mpiRanks with
@@ -756,7 +770,8 @@ let runFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: stri
 //
 // A bare EXPRESSION snippet (`a`, `a + 1`) gets wrapped in a transient
 // binding (`let it = <expr>`), run, echoed, and discarded, so the session
-// stays untouched and repeating it echoes again. A bare identifier naming a
+// stays untouched and repeating it echoes again -- unless it wrote to a session
+// variable: then it is kept, as a reassignment is (formalism 10.2). A bare identifier naming a
 // session FUNCTION echoes its signature from the typechecker alone.
 //
 // Output lines are type-annotated by an in-process parse+typecheck(+lower,
@@ -781,7 +796,7 @@ let private runExeIn (cwd: string) (exeFile: string) : Result<int * string * str
         if proc.WaitForExit(60000) then
             Ok (proc.ExitCode, stdoutTask.Result, stderrTask.Result)
         else
-            (try proc.Kill() with _ -> ())
+            (try proc.Kill true with _ -> ())
             Error "Execution timed out after 60s"
     with ex ->
         Error $"Execution exception: {ex.Message}"
@@ -796,29 +811,40 @@ module ReplTypes = Blade.ReplSession.ReplTypes
 
 /// The g++ fallback lane, handed to the engine because `compileToExe` sits on
 /// top of Build.fs and is unreachable from a file that compiles this early.
-/// The two failure messages are composed exactly as the REPL has always
-/// printed them, so the caller only has to add `[snippet not kept]`.
+/// A refusal keeps its diagnostics (gap G994); the other failures are composed
+/// exactly as the REPL has always printed them, so the caller only has to add
+/// `[snippet not kept]`.
+let private compileForSession (srcPath: string) : Result<string, Blade.Diagnostics.DriverFailure> =
+    // A code generator's refusal may arrive as an exception, which the verbs
+    // leave to `Cli.dispatch`. A session has no such boundary.
+    try compileToExeWith Blade.CodeGenState.defaultProgramEmissionOptions srcPath None false false
+    with ex ->
+        let d = Blade.Lowering.funnelDiagnosticIn "code generation" "BL2011" ex
+        let sm = try Some (Blade.Diagnostics.SourceMap.ofSources [ (srcPath, File.ReadAllText srcPath) ]) with _ -> None
+        Error (Blade.Diagnostics.DriverFailure.ofDiagnostics false sm [ d ])
+
 /// The RENDER lane's two halves (IdeServe's `render` command): build a source
 /// into an executable and hand back its PATH, and run an executable already
 /// built. Split apart because the whole point of that lane is to do the second
 /// WITHOUT the first -- a camera change re-runs a binary it compiled once.
 let internal renderCompileLane (srcPath: string) : Result<string, string> =
-    compileToExe srcPath None false false
+    compileForSession srcPath |> Result.mapError _.Text
 
 let internal renderRunLane (cwd: string) (exeFile: string) : Result<int * string * string, string> =
     runExeIn cwd exeFile
 
-let internal compiledReplLane (srcPath: string) (cwd: string) : Result<int * string * string, string> =
-    match compileToExe srcPath None false false with
+let internal compiledReplLane (srcPath: string) (cwd: string) : Result<int * string * string, Blade.Diagnostics.DriverFailure> =
+    match compileForSession srcPath with
     | Error e -> Error e
     | Ok exePath ->
         match runExeIn cwd exePath with
-        | Error e -> Error $"Runtime error: {e}"
+        | Error e -> Error (Blade.Diagnostics.DriverFailure.ofText $"Runtime error: {e}")
         | Ok triple -> Ok triple
 
 let replLoop () : int =
     printfn "Blade REPL (v%s) -- each submission echoes its last binding's (typed) value." compilerVersion
-    printfn "A bare expression (e.g. `a`, `a + 1`) evaluates and echoes without joining the session."
+    printfn "A bare expression (e.g. `a`, `a + 1`) evaluates and echoes without joining the session,"
+    printfn "unless it writes to a session variable: that write stays."
     printfn "Commands: :reset (clear session)  :show (print session)  :quit"
     printfn "Multi-line: unbalanced brackets continue on the next line, or use :paste ... :end"
     let engine = RS.ReplSession(Directory.GetCurrentDirectory())
@@ -833,7 +859,8 @@ let replLoop () : int =
     /// the interpreter falls short) is the engine's; this is the PRINTING half
     /// of the old compileRunEcho, and every stream it writes to -- rendered
     /// diagnostics, the fallback notice, the annotated echo, `[snippet not
-    /// kept]` -- is in the same order it always was.
+    /// kept]` -- is in the same order it always was. A clean run is committed
+    /// here, as the engine says it leaves the session.
     ///
     /// `transient` is the synthetic name a bare expression was wrapped in
     /// (stripped in display), else None. Returns Some (lines, printedCount,
@@ -841,9 +868,10 @@ let replLoop () : int =
     let compileRunEcho (candidate: ResizeArray<string>) (current: RS.Placement) (targetName: string option) (transient: string option)
         : (string[] * int * Map<string, ReplTypes.Info>) option =
         let useColor = not Console.IsErrorRedirected
+        engine.NextTransients <- (if transient.IsSome then Set.singleton current.Index else Set.empty)
         match engine.EvalCandidate(candidate, targetName, None, eprintfn "%s", [ current ]) with
-        | RS.CandidateRejected (ds, sm) ->
-            // Front-end / validate rejection: same diagnostics as compileToExe's Error arm.
+        | RS.CandidateRejected (_, ds, sm) ->
+            // The same diagnostics as compileToExe's Error arm.
             eprintfn "%s" (Blade.Diagnostics.Render.renderAll useColor (Some sm) ds)
             eprintfn "[snippet not kept]"
             None
@@ -877,7 +905,9 @@ let replLoop () : int =
             | Some l -> printfn "%s" (ReplTypes.annotate r.Info transient l); printed <- 1
             | None -> ()
             if r.Stderr.Trim() <> "" then eprintfn "%s" (r.Stderr.Trim())
-            if r.ExitCode = 0 then Some (r.Lines, printed, r.Info)
+            if r.ExitCode = 0 then
+                engine.Commit r.Committed
+                Some (r.Lines, printed, r.Info)
             else
                 eprintfn "[exit %d -- snippet not kept]" r.ExitCode
                 None
@@ -889,7 +919,9 @@ let replLoop () : int =
         let trimmed = snippet.Trim()
         if trimmed = "" then () else
         engine.BeginSubmission None
-        if RS.declRe.IsMatch (RS.classifyTarget trimmed) then
+        let isDecl = RS.declRe.IsMatch (RS.classifyTarget trimmed)
+        let assigned = if isDecl then None else RS.assignedRoot trimmed
+        if isDecl then
             // Declaration: rebinding replaces the earlier definition IN PLACE
             // so later snippets referencing the name see the update.
             let (candidate, idx) = engine.DeclarationCandidate trimmed
@@ -915,26 +947,23 @@ let replLoop () : int =
                     | _ -> ()
                 | _ -> ()
                 if printed = 0 then printfn "(ok)"   // defs print nothing new
-                engine.Commit candidate
                 lastLines <- lines
-        elif RS.assignRe.IsMatch (RS.classifyTarget trimmed) then
+        elif assigned.IsSome then
             // Reassignment (`b = b + 1`, `b += 1`, etc.): the engine wraps it
             // in a hidden binding whose value IS the ExprAssign, and KEEPS the
             // wrapper so the mutation persists.
             let (candidate, idx, hidden, row) = engine.AssignmentCandidate trimmed
             let current : RS.Placement = { Index = idx; Prefix = $"let {hidden} = ".Length; PrefixRow = row; SubLine = 1 }
-            let root = (RS.assignRe.Match (RS.classifyTarget trimmed)).Groups[1].Value
-            match compileRunEcho candidate current (Some root) None with
+            match compileRunEcho candidate current assigned None with
             | None -> ()                                    // static/unknown/etc -> not kept
             | Some (lines, printed, _) ->
                 if printed = 0 then printfn "(ok)"          // e.g. array reassign isn't auto-printed
-                engine.Commit candidate
                 lastLines <- lines
         else
             // Bare expression: `blade run` semantics only print top-level
             // BINDINGS, so wrap the expression in a transient one, run, and
-            // echo its value WITHOUT keeping it, so re-entering the same
-            // expression echoes again rather than diffing to silence.
+            // echo its value. The engine keeps it only when it wrote to the
+            // session.
             let curInfo = lazy (ReplTypes.sessionInfo (String.concat "\n\n" session + "\n"))
             let asFuncName =
                 RS.bareIdentifier trimmed
@@ -1118,6 +1147,10 @@ let internal llvmLaneDecision (d: Blade.Effects.Decision) : Blade.Effects.Decisi
                              $"C++ lane {cppForm}" ] @ List.tail (if d.Evidence.IsEmpty then [ "" ] else d.Evidence) }
     | "microkernel" | "tile-cache" when d.Outcome = Blade.Effects.Applied ->
         declined $"C++-lane {d.Rule}: the LLVM lane emits its own loop nest" []
+    // The short form replaces a call of the C++ lane's fold routine. This lane
+    // has no such routine (EmitLlvm.emitProdSum, emitReduce).
+    | "short-fold" ->
+        declined "C++-lane short-fold: the LLVM lane calls no fold routine, every fold is a loop in place, with a constant trip count when the length is known" []
     // The compound REPRESENTATION (rule `compound`, bench gap G9) holds for
     // both lanes as recorded: the LLVM lane emits exactly the compounds the
     // C++ lane compacts (a rank-1 mask over one dense axis, no trailing dims
@@ -1326,11 +1359,12 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                         match retention.Malformed with
                         | Some v -> Blade.Effects.Decisions.jsonString v
                         | None -> "null"
+                    let smallJs = if retention.Small then $"\"small_block\":{Blade.Toolchain.poolSmallBlockBytes}," else ""
                     let poolRuntime =
                         match poolLane with
                         | Blade.Toolchain.PoolLaneLlvm -> "llvm-shim"
                         | Blade.Toolchain.PoolLaneCpp -> "cpp-blade_pool"
-                    $",\"build\":{{\"pool_retain\":{{\"arm\":\"{retention.Arm}\",\"setting\":{Blade.Effects.Decisions.jsonString retention.Setting},\"source\":{Blade.Effects.Decisions.jsonString retention.Source},\"max_block\":{retention.MaxBlockBytes},\"budget\":{retention.BudgetBytes},\"budget_scope\":\"{Blade.Toolchain.poolBudgetScope poolLane}\",\"runtime\":\"{poolRuntime}\",\"malformed\":{malformed}}},\"print_form\":{Blade.Effects.Decisions.jsonString (Blade.PrintForm.describe ())}}}"
+                    $",\"build\":{{\"pool_retain\":{{\"arm\":\"{retention.Arm}\",\"setting\":{Blade.Effects.Decisions.jsonString retention.Setting},\"source\":{Blade.Effects.Decisions.jsonString retention.Source},\"max_block\":{retention.MaxBlockBytes},\"budget\":{retention.BudgetBytes},\"budget_scope\":\"{Blade.Toolchain.poolBudgetScope poolLane}\",\"runtime\":\"{poolRuntime}\",{smallJs}\"malformed\":{malformed}}},\"print_form\":{Blade.Effects.Decisions.jsonString (Blade.PrintForm.describe ())}}}"
                 // `{"file":..,"decisions":[..]}` -> add the manifest as a sibling.
                 let claimsJs =
                     let cjs = Blade.Effects.Decisions.renderJson filePath claims
@@ -1449,7 +1483,7 @@ let checkFile (filePath: string) (strictPins: bool) : int =
 /// the BLADE_LLVM lane took the program.
 let emitFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (outputPath: string option) (verbose: bool) (strictPins: bool) : int =
     match compileArtifactWith options filePath verbose strictPins with
-    | Error e -> reportFailure e
+    | Error e -> reportFailure e.Text
     | Ok artifact ->
         let text = match artifact with CppArtifact (src, _) -> src | LlvmArtifact ll -> ll
         match outputPath with

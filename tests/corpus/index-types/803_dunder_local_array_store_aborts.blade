@@ -1,0 +1,11 @@
+// TEST: Store Past A Local Array Spelled With Two Underscores (aborts)
+// ============================================================================
+// G409. `__` prefixes every name the compiler mints, and the author may write it
+// too. A subscript of an array so named was taken for the compiler's own walk and
+// never checked; whose a name is is now read off the program as written.
+// A function body's own array.
+let ks: Array<Int64 like Idx<2>> = [5, 9]
+let k = ks(0)
+function f(q: Int64) -> Float64 = { let mut __x = Float64([1.0, 2.0, 3.0]); __x(q) = 4.0; __x(0) }
+let r = f(k)
+// ABORT: BL8006

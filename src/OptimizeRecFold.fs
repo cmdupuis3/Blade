@@ -265,7 +265,7 @@ type RecFoldChannel =
     /// LetMutBinders (D9): the rec desugar's buffer is a surface `let mut`
     /// (TypeCheckInfer's bufLet), so its id is there; the ring keeps that id
     /// (the rewritten `IRLet (bufId, IRUninit ringT, ..)`), and every reader of
-    /// the set runs BEFORE the optimizer (IRMono.monomorphizeModule carries it
+    /// the set runs BEFORE the optimizer (IRMono.specializePacks carries it
     /// onto pack-unroll copies, Lowering.refuseDeferredWritesAndUnorderedIfs
     /// judges captured plain lets); after it the set is only unioned into
     /// merged module records (CodeGen / EmitLlvm), never looked up -- admitted.
@@ -282,7 +282,9 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRModule.Types", ChContainer; "IRModule.Functions", ChContainer; "IRModule.Bindings", ChContainer;
       "IRModule.ProviderReads", ChModule; "IRModule.ProviderWrites", ChModule; "IRModule.RandomInits", ChModule;
       "IRModule.CompoundInits", ChModule; "IRModule.SparseInits", ChModule; "IRModule.MutableArrayLets", ChAdmitted; "IRModule.LetMutBinders", ChAdmitted;
-      "IRModule.DerivedFuncOrigins", ChInert;
+      // (StaticTables: the ids of folded `let static` tuples and arrays, literals and so
+      // never a trajectory or its buffer; the print passes ask only whether an id is in it)
+      "IRModule.DerivedFuncOrigins", ChInert; "IRModule.StaticTables", ChInert;
       // IRTypeDef
       "IRTypeDef.IRTDAlias.ty", ChModule; "IRTypeDef.IRTDStruct.fields", ChModule;
       "IRTypeDef.IRTDVariant.variants", ChModule; "IRTypeDef.IRTDIndexType.idx", ChModule;
@@ -305,8 +307,7 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRExpr.IRVar.id", ChRef; "IRExpr.IRVar.ty", ChType; "IRExpr.IRParam.idx", ChParam; "IRExpr.IRParam.ty", ChType;
       "IRExpr.IRBinOp.Item3", ChChild; "IRExpr.IRBinOp.Item4", ChChild; "IRExpr.IRUnaryOp.Item2", ChChild;
       "IRExpr.IRArrayLit.Item1", ChChild; "IRExpr.IRArrayLit.Item2", ChType; "IRExpr.IRIndex.array", ChChild;
-      "IRExpr.IRIndex.index", ChChild; "IRExpr.IRIndex.identity", ChInert; "IRExpr.IRSlice.array", ChChild;
-      "IRExpr.IRSlice.dim", ChInert; "IRExpr.IRSlice.start", ChChild; "IRExpr.IRSlice.stop", ChChild;
+      "IRExpr.IRIndex.index", ChChild; "IRExpr.IRIndex.identity", ChInert;
       "IRExpr.IRCurry.array", ChChild; "IRExpr.IRCurry.index", ChChild; "IRExpr.IRCurry.resultRank", ChInert;
       "IRExpr.IRAppAt.func", ChChild; "IRExpr.IRAppAt.args", ChChild; "IRExpr.IRAppAt.retType", ChType;
       "IRExpr.IRTuple.Item", ChChild; "IRExpr.IRComplex.re", ChChild; "IRExpr.IRComplex.im", ChChild;
@@ -346,6 +347,7 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRExpr.IRReduceCompute.init", ChChild; "IRExpr.IRProdSum.args", ChChild; "IRExpr.IRZip.Item", ChChild;
       "IRExpr.IRAlign.arrays", ChChild; "IRExpr.IRAlign.spec", ChContainer; "IRExpr.IRStack.Item", ChChild;
       "IRExpr.IRTranspose.array", ChChild; "IRExpr.IRTranspose.dim1", ChInert; "IRExpr.IRTranspose.dim2", ChInert;
+      "IRExpr.IRSubset.array", ChChild; "IRExpr.IRSubset.dim", ChInert;
       "IRExpr.IRDecompact.array", ChChild; "IRExpr.IRDecompact.dim", ChInert; "IRExpr.IRGram.left", ChChild;
       "IRExpr.IRGram.right", ChChild; "IRExpr.IRGramApply.left", ChChild; "IRExpr.IRGramApply.right", ChChild;
       "IRExpr.IRGramApply.vec", ChChild; "IRExpr.IRMatmul.left", ChChild; "IRExpr.IRMatmul.right", ChChild;
@@ -355,8 +357,7 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRExpr.IRArrayConjugate.array", ChChild; "IRExpr.IRReverse.array", ChChild; "IRExpr.IRReverse.dim", ChInert;
       "IRExpr.IRShift.array", ChChild; "IRExpr.IRShift.dim", ChInert; "IRExpr.IRShift.offset", ChChild;
       "IRExpr.IRShift.boundary", ChContainer; "IRExpr.IRDiag.array", ChChild; "IRExpr.IRJoin.arrays", ChChild;
-      "IRExpr.IRJoin.dim", ChInert; "IRExpr.IRSubset.array", ChChild; "IRExpr.IRSubset.dim", ChInert;
-      "IRExpr.IRSubset.start", ChChild; "IRExpr.IRSubset.length", ChChild; "IRExpr.IRRange.Item1", ChType;
+      "IRExpr.IRJoin.dim", ChInert; "IRExpr.IRRange.Item1", ChType;
       "IRExpr.IRRange.offset", ChChild; "IRExpr.IRVirtualReverse.Item", ChType; "IRExpr.IRHaloUnhash.window", ChChild;
       "IRExpr.IRArity.resolved", ChInert; "IRExpr.IRZero.ty", ChType; "IRExpr.IRUnseededSeed.baseSeed", ChChild;
       "IRExpr.IRUnseededSeed.ty", ChType; "IRExpr.IRNonEmptySeed.seed", ChChild;
@@ -366,7 +367,7 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRExpr.IRRaggedLookup.lengths", ChChild; "IRExpr.IRCompoundMask.mask", ChChild;
       "IRExpr.IRCompoundProject.parent", ChChild; "IRExpr.IRCompoundProject.prefixLen", ChInert;
       "IRExpr.IRSparseKeys.source", ChContainer; "IRExpr.IROrbitClass.levels", ChInert;
-      "IRExpr.IROrbitClass.extent", ChChild; "IRExpr.IRAssign.target", ChChild; "IRExpr.IRAssign.value", ChChild;
+      "IRExpr.IROrbitClass.extent", ChChild; "IRExpr.IRAssignAt.target", ChChild; "IRExpr.IRAssignAt.value", ChChild;
       "IRExpr.IRForRange.varId", ChBinder; "IRExpr.IRForRange.lo", ChChild; "IRExpr.IRForRange.hi", ChChild;
       "IRExpr.IRForRange.body", ChChild; "IRExpr.IRConstraintCheck.cond", ChChild;
       "IRExpr.IRConstraintCheck.span", ChInert; "IRExpr.IRBreakIf.cond", ChChild;
@@ -409,7 +410,8 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       // BoundaryMode
       "BoundaryMode.BndPad.Item", ChChild;
       // SparseKeysSource
-      "SparseKeysSource.SkRuntime.keys", ChChild; "SparseKeysSource.SkDomain.plan", ChInert;
+      "SparseKeysSource.SkRuntime.keys", ChChild;
+      "SparseKeysSource.SkDomain.plan", ChInert;
       // DomainPlan
       "DomainPlan.Levels", ChInert;
       // DomainLevel
@@ -431,6 +433,10 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRCallable.Parallelism", ChInert; "IRCallable.CudaBlockSize", ChInert; "IRCallable.Captures", ChContainer;
       // IRParam
       "IRParam.Type", ChCallable; "IRParam.Index", ChInert; "IRParam.VarId", ChBinder;
+      // (the lengths a written type states: numbers and tuple positions)
+      "IRParam.Stated", ChInert;
+      // StatedLength
+      "StatedLength.Path", ChInert; "StatedLength.Axis", ChInert;
       // CaptureInfo
       "CaptureInfo.Id", ChCallable; "CaptureInfo.Type", ChCallable;
       // IRBinding
@@ -1293,7 +1299,7 @@ let windowRecFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: I
         modul.Bindings
         |> List.choose (fun b ->
             match b.Value with
-            | (IRLit (IRLitInt v) | IRUnaryOp (IRCast ((ETInt64 | ETInt32), _), IRLit (IRLitInt v))) when b.IsConst && not b.IsMutable && not (assigned.Contains b.Id) -> Some (b.Id, v)
+            | (IRLit (IRLitInt v) | IRUnaryOp (IRCast ((ETInt64 | ETInt32 | ETNat32 | ETNat64), _), IRLit (IRLitInt v))) when b.IsConst && not b.IsMutable && not (assigned.Contains b.Id) -> Some (b.Id, v)
             | _ -> None)
         |> Map.ofList
     /// The value of an integer expression over literals and `intConsts`, None
@@ -1304,7 +1310,7 @@ let windowRecFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: I
         match e with
         | IRLit (IRLitInt v) -> fits v
         | IRVar (id, _) -> Map.tryFind id env |> Option.orElse (Map.tryFind id intConsts) |> Option.bind fits
-        | IRUnaryOp (IRCast ((ETInt64 | ETInt32), _), x) when (match typeOf x with IRTScalar (ETInt64 | ETInt32) -> true | _ -> false) -> constInt env x
+        | IRUnaryOp (IRCast ((ETInt64 | ETInt32 | ETNat32 | ETNat64), _), x) when (match typeOf x with IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> true | _ -> false) -> constInt env x
         | IRBinOp (IRElementwise, op, a, b, _) ->
             (match op, constInt env a, constInt env b with
              | IRAdd, Some x, Some y -> fits (x + y)

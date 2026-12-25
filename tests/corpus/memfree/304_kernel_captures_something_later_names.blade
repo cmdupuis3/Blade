@@ -1,0 +1,66 @@
+// TEST: A captured array that something later still names stays alive
+// Controls of gap G680: the same kernels as memfree/302, beside a use that
+// outlives the statement. Every value is read after the function has returned.
+type I = Idx<4>
+type One = Idx<1>
+type A = Array<Float64 like I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+let mut out: Array<(Float64 -> Float64) like One> = [lambda(z: Float64) -> z]
+function stash(o: mut Array<(Float64 -> Float64) like One>, f: Float64 -> Float64) -> Float64 = {
+    o(0) = f
+    0.0
+}
+// the closure is called here and then handed back
+function returned(u: A) -> (Float64 -> Float64) = {
+    let w = u * 0.5 |> compute
+    let k = lambda(v: Float64) -> v * w(1) + w(0)
+    let s = k(1.0)
+    k
+}
+// ... or stored by a call, beside the calls and the map that run it here
+function stored(o: mut Array<(Float64 -> Float64) like One>, u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let k = lambda(v: Float64) -> v * w(1)
+    let m = method_for(u) <@> k |> compute
+    let s = k(1.0) + stash(o, k)
+    reduce(m, (+)) + s
+}
+// a kernel whose own body stores a closure over `w`
+function stored_by_a_kernel(o: mut Array<(Float64 -> Float64) like One>, u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let s = 2.0 * reduce(method_for(range<I>) <@> lambda(i) -> {
+        o(0) = lambda(z: Float64) -> w(3) - z
+        w(i)
+    }, (+))
+    s
+}
+// `w` itself is handed back beside a number its kernel made
+function beside(u: A) = {
+    let w = u * 0.5 |> compute
+    let s = 2.0 * reduce(u, lambda(p, q) -> p + q * w(0), 0.0)
+    (w, s)
+}
+// the last call stands in a returned tuple, which is built after the frees
+function in_a_tuple(u: A) = {
+    let w = u * 0.5 |> compute
+    let k = lambda(v: Float64) -> v * w(1)
+    let s = k(3.0)
+    (k(4.0), s)
+}
+let f = returned(a)
+let f2 = f(2.0)
+let r = stored(out, a)
+let r2 = out(0)(3.0)
+let q = stored_by_a_kernel(out, a)
+let q2 = out(0)(0.5)
+let (bw, bs) = beside(a)
+let (t4, t3) = in_a_tuple(a)
+let again = f(4.0) + reduce(bw, (+)) + bs + t4 + t3
+// EXPECT: f2 = 2.5
+// EXPECT: r = 11.0
+// EXPECT: r2 = 3.0
+// EXPECT: q = 10.0
+// EXPECT: q2 = 1.5
+// EXPECT: bw = [0.5, 1.0, 1.5, 2.0]
+// EXPECT: bs = 10.0
+// EXPECT: again = 26.5

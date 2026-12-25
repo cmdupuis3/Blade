@@ -1,0 +1,12 @@
+// TEST: A Named Lambda Passed To A Function Converts Nothing (rejects)
+// ERROR: BL3006
+// Gap G849: this gave 502.0, a raw sum of 2 km and 500 meters; the direct call `k(q)` is refused.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let t: Float64<second> = 1.5
+function ap(f: Float64<km> -> Float64<km>, v: Float64<km>) -> Float64<km> = f(v)
+let k = lambda(x) -> x + h
+let r = ap(k, q)

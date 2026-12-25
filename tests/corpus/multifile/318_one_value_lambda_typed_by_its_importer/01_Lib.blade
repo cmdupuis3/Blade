@@ -1,0 +1,10 @@
+// TEST: A lambda held as one value takes its type from another module's call
+// MODULE: Lib
+// Gap G302: a lambda that is ONE value (a block's result, a `let mut`) takes its
+// type from its uses, and a use in another module is one of them. It was
+// closed at Float64 at the end of Lib, and every call below was BL3001.
+module Lib
+let id = { lambda(v) -> v }
+let sq = { lambda(v) -> v * v }
+let mut cube = lambda(v) -> v * v * v
+let flag = { lambda(v) -> v }

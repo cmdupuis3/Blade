@@ -1,0 +1,8 @@
+// TEST: A wildcard coordinate of a longer range named an index type is checked (aborts)
+// The kernel twin of index-types/795: the range proves `n` a coordinate of `Big`,
+// which `Nat<_>` declines to say, so it is no proof of `Lat`.
+// ABORT: error[BL8006]: index out of bounds: a position outside Lat (0 .. 2)
+type Lat = Idx<3>
+type Big = Idx<9>
+let t: Array<Float64 like Lat> = [1.5, 2.5, 3.5]
+let bad = method_for(range<Big>) <@> lambda(n: Nat<_>) -> { let r: Nat<Lat> = n; t(r) } |> compute

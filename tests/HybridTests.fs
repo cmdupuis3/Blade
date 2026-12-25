@@ -176,11 +176,11 @@ let (u, v) = (method_for(A) <@> lambda(x) where %s -> x * 2.0 + 1.0) <&!> (metho
     // an ambiguous "maybe the toolchain is missing" skip.
     let hybCaps = Blade.Build.capabilities.Value
     if not hybCaps.HasGpp then
-        printfn "  SKIP hybrid differentials: g++ not found"
+        SkipLines.skipf "  SKIP hybrid differentials: g++ not found"
     elif not Blade.Build.hasMpiLink.Value then
-        printfn "  SKIP hybrid differentials: g++ cannot link MS-MPI (-lmsmpi)"
+        SkipLines.skipf "  SKIP hybrid differentials: g++ cannot compile and link an MPI program"
     elif Blade.Build.mpiexecPath.Value.IsNone then
-        printfn "  SKIP hybrid differentials: mpiexec not found"
+        SkipLines.skipf "  SKIP hybrid differentials: mpiexec not found"
     else
         let hybridDifferential (label: string) (src: string) (expectMarkers: (string * string) list) =
             match compileRunSerial ($"hyb_{label}_ref") src with
@@ -192,7 +192,7 @@ let (u, v) = (method_for(A) <@> lambda(x) where %s -> x * 2.0 + 1.0) <&!> (metho
             // hybrid side already used the skip test for exactly this distinction;
             // this applies the same rule to the oracle side.
             | Error e when Blade.Tests.Runner.isSkipNote e ->
-                printfn "  SKIP hybrid %s: serial reference unavailable (%s)" label e
+                SkipLines.skipf "  SKIP hybrid %s: serial reference unavailable (%s)" label e
             | Error e ->
                 check ($"hybrid {label}: serial reference builds and runs") false e
             | Ok refOut when String.IsNullOrWhiteSpace (normalize refOut) ->
@@ -215,7 +215,7 @@ let (u, v) = (method_for(A) <@> lambda(x) where %s -> x * 2.0 + 1.0) <&!> (metho
                             File.WriteAllText(f, cpp)
                             (match compileCpp f outDir with
                              | Error e ->
-                                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP hybrid %s (compile skipped): %s" label (Blade.Build.BuildFailure.text e)
+                                 if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP hybrid %s (compile skipped): %s" label (Blade.Build.BuildFailure.text e)
                                  else check ($"hybrid {label}: compiles") false (Blade.Build.BuildFailure.text e)
                              | Ok exe ->
                                  for ranks in [1; 3] do
@@ -306,20 +306,20 @@ let m2 = method_for(A, A) <@> lambda(x, y) where comm(x, y), %s -> x * y |> comp
 """
                                           clause
      if not (caps.HasNvcc && caps.HasGpu && caps.HasCl) then
-         printfn "  SKIP mpi+cuda: requires nvcc + GPU + cl.exe (nvcc=%b, gpu=%b, cl=%b)" caps.HasNvcc caps.HasGpu caps.HasCl
+         SkipLines.skipf "  SKIP mpi+cuda: requires nvcc + GPU + cl.exe (nvcc=%b, gpu=%b, cl=%b)" caps.HasNvcc caps.HasGpu caps.HasCl
      elif not caps.HasGpp then
          // The host half of the hybrid build (and the serial oracle) is g++.
-         printfn "  SKIP mpi+cuda: g++ not found (host half of the hybrid build)"
+         SkipLines.skipf "  SKIP mpi+cuda: g++ not found (host half of the hybrid build)"
      elif not Blade.Build.hasMpiLink.Value then
-         printfn "  SKIP mpi+cuda: g++ cannot link MS-MPI (-lmsmpi)"
+         SkipLines.skipf "  SKIP mpi+cuda: g++ cannot compile and link an MPI program"
      elif Blade.Build.mpiexecPath.Value.IsNone then
-         printfn "  SKIP mpi+cuda: mpiexec not found"
+         SkipLines.skipf "  SKIP mpi+cuda: mpiexec not found"
      else
          match compileRunSerial "hyb_mpicuda_ref" (mpicudaSrc "mpi, cuda(block: 64)") with
          // Toolchain absence is already ruled out by the gates above, so a
          // failing oracle here is a real failure, not a skip. (It used to print
          // SKIP, which deleted every mpi+cuda assertion below it.)
-         | Error e when Blade.Tests.Runner.isSkipNote e -> printfn "  SKIP mpi+cuda: serial reference unavailable (%s)" e
+         | Error e when Blade.Tests.Runner.isSkipNote e -> SkipLines.skipf "  SKIP mpi+cuda: serial reference unavailable (%s)" e
          | Error e -> check "mpi+cuda: serial reference builds and runs" false e
          | Ok refOut when String.IsNullOrWhiteSpace (normalize refOut) ->
              check "mpi+cuda: serial reference produced output" false
@@ -351,7 +351,7 @@ let m2 = method_for(A, A) <@> lambda(x, y) where comm(x, y), %s -> x * y |> comp
                              File.WriteAllText(cuFile, cu)
                              (match compileCudaMpiHybrid cuFile cppFile outDir with
                               | Error e ->
-                                  if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP mpi+cuda (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                                  if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP mpi+cuda (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                                   else check "mpi+cuda: hybrid build (nvcc DLL + g++ host)" false (Blade.Build.BuildFailure.text e)
                               | Ok exe ->
                                   check "mpi+cuda: hybrid build (nvcc DLL + g++ host)" true ""
@@ -400,5 +400,5 @@ let m2 = method_for(A, A) <@> lambda(x, y) where comm(x, y), %s -> x * y |> comp
                      CodeGen.setCudaEmitMode false
              with ex -> check "mpi+cuda hybrid" false ex.Message)
 
-    printFooter "Mixed Parallelism (hybrid)" [$"{passed} passed"; $"{failed} failed"]
+    printStandaloneFooter "Mixed Parallelism (hybrid)" passed failed (SkipLines.take ())
     if failed > 0 then 1 else 0

@@ -1,0 +1,23 @@
+// TEST: Memfree Ragged Choice Between Names
+// Gap G625: an if between named ragged arrays returns a copy of the arm it takes,
+// which the caller frees. The arm not taken stays its function's, and a parameter
+// stays its caller's: `mine` is read after both choices.
+type Trips = Idx<40>
+function chosen(first: Bool) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    let a: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    let b: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[4.0], [5.0, 6.0]]
+    if first then a else b
+}
+function either(first: Bool, p: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    let a: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    if first then a else p
+}
+function trip(k: Int64) -> Float64 = {
+    let mine: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[7.0], [8.0, 9.0]]
+    let x = chosen(k % 2 == 0)
+    let y = either(k % 2 == 1, mine)
+    x(1, 0) + y(1, 1) + mine(0, 0)
+}
+let total_trips = reduce(method_for(range<Trips>) <@> lambda(k) -> trip(k), (+))
+// an even trip is 2 + 9 + 7 and an odd one 5 + 3 + 7: 20 * 18 + 20 * 15
+// EXPECT: total_trips = 660.0

@@ -24,7 +24,8 @@ them as assets: edit deliberately, never regenerate mechanically.
   TUPLE or STRUCT binding prints spelled like its literal, and its pin is
   compared as exact text: `// EXPECT: t = (1, 2.0, true)`,
   `// EXPECT: p = P { a = 1.0, b = 2 }`, and an array of structs prints each
-  element the same way, `// EXPECT: ps = [P { a = 1.0 }, P { a = 2.0 }]` (a two-number tuple reads as a
+  element the same way, `// EXPECT: ps = [P { a = 1.0 }, P { a = 2.0 }]`, as does an array of tuples,
+  `// EXPECT: ts = [(1, true), (2, false)]`, a rank-2 one row by row (a two-number tuple reads as a
   complex pair, which checks the same values and spellings).
 - **Numbers are spelled as their type prints** (docs/formalism.md 3.9): a
   float with a decimal point or exponent (`2.0`, `[1.0, 0.5]`, `(1.0, -2.0)`,

@@ -1,0 +1,30 @@
+// TEST: An if or a match written as an argument takes the parameter's width
+// Gap G631: every arm takes it or none does. BL3001 before.
+let n: Int64 = 1
+let xs: Array<Float64 like Idx<2>> = [7.0, 8.0]
+function scale(i: Int64) -> Int64 = i * 5000000000
+let by_if = scale(if n > 0 then 1 else 2)
+// EXPECT: by_if = 5000000000
+let by_match = scale((match n with
+    | 0 -> 1
+    | _ -> 2))
+// EXPECT: by_match = 10000000000
+let by_chain = scale(if n > 1 then 1 else if n > 0 then 3 else 4)
+// EXPECT: by_chain = 15000000000
+function first(p: (Int64, Float64)) -> Int64 = p[0]
+let pair = first(if n > 0 then (5, 2.0) else (6, 4.0))
+// EXPECT: pair = 5
+function digits(a: Array<Float64 like Idx<2>>) -> Float64 = a(0) * 10.0 + a(1)
+let cells = digits(if n > 0 then [1.0, 2.0] else [3.0, 4.0])
+// EXPECT: cells = 12.0
+let beside = digits(if n > 1 then [1.0, 2.0] else xs)
+// EXPECT: beside = 78.0
+// A generic parameter takes the width another argument fixes, and with none
+// the literals keep their default.
+function plus(a: T^0, b: T^0) -> T^0 = a + b
+let x64: Float64 = 0.25
+let taught = plus(if n > 0 then 1.5 else 2.5, x64)
+// EXPECT: taught = 1.75
+function same(a) = a
+let alone = same(if n > 0 then 1.5 else 2.5)
+// EXPECT: alone = 1.5

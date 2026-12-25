@@ -76,11 +76,12 @@ let blasFlavor () : BlasFlavor =
 /// BLADE_BLAS_PREFER: who serves a contraction that BOTH a native Blade
 /// kernel and the configured BLAS library can serve, when the BLAS gate is
 /// on. Today that is the same-array `comm` row contraction and the
-/// `gram(A, A)` node at shapes the packed syrk tile takes (real f64, literal
+/// `gram(A, A)` node at shapes the packed syrk tile takes (real, literal
 /// extents above `packedTriWorth`) -- no other native kernel preempts a
 /// library route. Read through `Toolchain.getWithOrigin`, so the env var wins
 /// and `blade.toolchain.json` (key spelled the same) is the per-machine
-/// setting `blade setup` persists:
+/// setting `blade setup` persists; `--blas-prefer` sets the variable for one
+/// command:
 ///
 ///   unset / `auto`  -> `native`, unless the library is IDENTIFIED as MKL
 ///                      (BLADE_BLAS_FLAVOR=mkl -- the setting an MKL build
@@ -88,8 +89,10 @@ let blasFlavor () : BlasFlavor =
 ///                      reliable), then `library`. No other library is
 ///                      identified: OPENBLAS_DIR / BLADE_BLAS_LINK name a
 ///                      path, not a vendor, and guessing from it would not be
-///                      honest. Not a measured rule -- the bench measured
-///                      OpenBLAS only (the tile beat it, bench gap G28).
+///                      honest. The side is the owner's choice (2026-12-24),
+///                      not a measured rule: against OpenBLAS on one thread the
+///                      tile won at 1601 x 1001 on Zen 3 (bench gap G28) and lost
+///                      by up to 1.2x at 401 x 1001 on an AVX-512 Xeon.
 ///   `native`        -> the native kernel where it is eligible (the default).
 ///   `library`       -> the library for every shape it serves, even where a
 ///                      native kernel exists (`blas` is accepted as a spelling).
@@ -217,6 +220,15 @@ let lapackAvailable () : bool =
     | TierExplicit -> (Toolchain.get Knobs.lapackLink.Name).IsSome
     | TierOpenBlasDir | TierSystem -> true
 
+/// LAPACKE where the distribution ships it apart from OpenBLAS (Debian and
+/// Ubuntu: `liblapacke-dev`); empty where the linker finds no such library, as
+/// when OpenBLAS bundles it. `--as-needed` leaves it out when OpenBLAS has
+/// already answered every call.
+let private lapackeOnLinkerPath : Lazy<bool> =
+    lazy (Platforms.os = Platforms.Linux && Platforms.linkerFinds "liblapacke.so")
+let private separateLapacke (wantsLapack: bool) : string =
+    if wantsLapack && lapackeOnLinkerPath.Value then " -Wl,--as-needed -llapacke" else ""
+
 /// The compile-half / link-half flag strings for a g++ line that must reach
 /// BLAS and/or LAPACK -- the EXPANSION of the resolved tier, separated from
 /// the cheap gates above because this half touches the filesystem
@@ -271,10 +283,10 @@ let blasBuildFlags (wantsBlas: bool) (wantsLapack: bool) : string * string =
         let incFlag = sprintf " -I\"%s\"" (System.IO.Path.Combine(dir, "include"))
         let linkFlags =
             match Platforms.findSharedLib dir "openblas" with
-            | Some lib -> $" \"{lib}\""
+            | Some lib -> $" \"{lib}\"" + Platforms.runtimePathArg lib
             | None -> sprintf " -L\"%s\" -lopenblas" (System.IO.Path.Combine(dir, "lib"))
-        (defines + incFlag, linkFlags)
-    | TierSystem -> (defines, " -lopenblas")
+        (defines + incFlag, linkFlags + separateLapacke wantsLapack)
+    | TierSystem -> (defines, " -lopenblas" + separateLapacke wantsLapack)
 
 /// The cuBLAS availability gate -- the device sibling of `blasAvailable`, with
 /// its own environment variable:
@@ -879,7 +891,7 @@ let recordRoute (span: Blade.Ast.Span) (subject: string) (call: LinAlgCall) (res
               Subject = subject; Outcome = outcome; Evidence = evidence }
 
 /// A route the library COULD take that Blade's own packed tile preempts
-/// (`CodeGenExprSupport.syrkTilePreferredOverBlas`, under the native
+/// (`CodeGenExprSupport.syrkTileEligibleShape`, under the native
 /// `blasPreference`): recorded as a declined route naming the entry point it
 /// passed over and the preference with its source, so `blade plan` shows the
 /// choice and the two ways back (BLADE_BLAS_PREFER=library keeps the tile
@@ -888,7 +900,7 @@ let recordTilePreferred (span: Blade.Ast.Span) (subject: string) (call: LinAlgCa
     if Blade.Effects.Decisions.active () then
         Blade.Effects.Decisions.record
             { Rule = "blas-routing"; Version = 1; Span = span; Subject = subject
-              Outcome = Blade.Effects.Declined "Blade's packed syrk tile preferred over host ?syrk (no dense staging; BLADE_BLAS_PREFER=library or BLADE_SYRK_TILE=0 routes it to the library)"
+              Outcome = Blade.Effects.Declined "Blade's packed syrk tile preferred over host ?syrk (no dense staging; --blas-prefer library, BLADE_BLAS_PREFER=library or BLADE_SYRK_TILE=0 routes it to the library)"
               Evidence = [ $"{call.Routine} ({call.Level}, {precisionLetter call.Precision})"; $"passed over: {entry}"; shape
                            describeBlasPreference pref ] }
 
@@ -1228,13 +1240,15 @@ let private denseBlasArrayOfRank (rank: int) (t: IRArrayType) : Precision option
     elif not (t.IndexTypes |> List.forall isPlainDenseAxis) then None
     else precisionOf t.ElemType
 
-/// A real f64 operand of exactly two ordinary dense axes (non-virtual): the
-/// row skeleton `blade_pgemm::dsyrk_tri` reads (`X.data[i]` = row i, n
-/// contiguous samples). The gram NODE's BLAS-off arm asks this before
-/// handing its operand to the packed-triangle tile; units erase at codegen, so
-/// a `Float64<u>` element answers yes.
-let isDenseRealF64Rank2 (t: IRArrayType) : bool =
-    denseBlasArrayOfRank 2 t = Some PrecD
+/// Two real operands of ONE precision, each of exactly two ordinary dense axes
+/// (non-virtual): the row skeletons the packed register tiles read (`X.data[i]`
+/// = row i, n contiguous samples). The gram NODE's BLAS-off arms ask this
+/// before handing their operands to a tile; units erase at codegen, so a
+/// `Float64<u>` element answers yes.
+let areDenseRealRank2 (a: IRArrayType) (b: IRArrayType) : bool =
+    match denseBlasArrayOfRank 2 a, denseBlasArrayOfRank 2 b with
+    | Some pa, Some pb -> pa = pb && not (isComplexPrecision pa)
+    | _ -> false
 
 /// A rank-1 f64 operand that is only ever READ elementwise -- never iterated
 /// as a loop level and never peeled. `IxKIrreps` is admitted HERE and nowhere
@@ -1526,12 +1540,12 @@ let (|ProdSumScaled|_|) (e: IRExpr) : (IRExpr list * NestScale option) voption =
 ///     SAME axis (`BoundDependencies = [0]`, `StrictOffset = 0` -- the
 ///     INCLUSIVE triangle syrk writes, never the strict one an antisymmetric
 ///     nest iterates), neither level fused;
-///   * exactly TWO input array slots naming the SAME array, real f64, of TWO
-///     ordinary dense axes;
+///   * exactly TWO input array slots naming the SAME array, real (f32 or f64),
+///     of TWO ordinary dense axes;
 ///   * one element binding per level, each a real peel of dim 0 of that array
 ///     (`ArrayRank (2) > depth (1)` at its level makes it a FIBER, not a
 ///     scalar leaf);
-///   * the output is a real f64 array of ONE rank-2 `SymSymmetric` group --
+///   * the output is an array of the same element in ONE rank-2 `SymSymmetric` group --
 ///     Blade's PACKED upper triangle, which is byte-for-byte the layout
 ///     `blade_gram_same_*` already writes (proven in `blade_linalg.hpp`, so
 ///     the route needs zero staging on C);
@@ -1559,11 +1573,8 @@ let (|ProdSumScaled|_|) (e: IRExpr) : (IRExpr list * NestScale option) voption =
 /// matrix. A conjugating surface form would be a DIFFERENT match, not a
 /// precision widening.
 ///
-/// F64 ONLY, deliberately, in this increment. `blade_gram_same_s` exists and
-/// is layout-identical, and the NODE route already reaches it -- so widening
-/// is the single conjunct below plus its emission test, and is left as that
-/// rather than landed unexercised. Every other precision declines to the
-/// existing nest, which costs the optimisation and changes no value.
+/// F32 and F64 alike: `blade_gram_same_s` is layout-identical to `_d`, and the
+/// packed tile has both widths.
 let (|BlasL3|_|) ((streamedCount, ompRequested, operandTypes, cg): int * bool * IRArrayType list * LoopNestCodeGen)
         : LinAlgCall option =
     if cg.FoldWrapper.IsSome || cg.FoldChunk.IsSome then None
@@ -1584,10 +1595,8 @@ let (|BlasL3|_|) ((streamedCount, ompRequested, operandTypes, cg): int * bool * 
              && l0.ExtentDimRef = l1.ExtentDimRef
              && extentsAgree l0.Extent l1.Extent ->
         match denseBlasArrayOfRank 2 aTy, denseBlasArrayOfRank 2 bTy with
-        // `PrecD` and nothing else (see the two notes above): complex is a
-        // DIFFERENT operation here, and f32 is an unexercised widening.
-        // Relaxing to `not (isComplexPrecision pa)` is what admits `ssyrk`.
-        | Some pa, Some pb when pa = pb && pa = PrecD ->
+        // Real only (see COMPLEX DECLINES above): complex is a DIFFERENT operation here.
+        | Some pa, Some pb when pa = pb && not (isComplexPrecision pa) ->
             let prec = pa
             // Output: ONE rank-2 SymSymmetric group -- Blade's packed upper
             // triangle -- of the SAME precision. A dense rank-2 output, an

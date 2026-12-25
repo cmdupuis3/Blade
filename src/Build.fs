@@ -205,11 +205,78 @@ let private marchFlag () =
 let private fpContractFlag () =
     $" -ffp-contract={Knobs.fpContractMode ()}"
 
+/// The first line of `g++ --version`, "" when g++ does not answer. Memoized for the process, as `gppIdentity`
+/// (which reads it) is.
+let private gppVersionLine : Lazy<string> =
+    lazy (
+        try
+            let psi = ProcessStartInfo("g++", "--version")
+            psi.RedirectStandardOutput <- true
+            psi.RedirectStandardError <- true
+            psi.UseShellExecute <- false
+            psi.CreateNoWindow <- true
+            use proc = Blade.Nullness.startProcess psi
+            let out = Blade.Runtime.readToEndOffPool proc.StandardOutput
+            Blade.Runtime.readToEndOffPool proc.StandardError |> ignore
+            proc.WaitForExit(10000) |> ignore
+            match out.Result.Split('\n') |> Array.tryHead with
+            | Some l -> l.Trim()
+            | None -> ""
+        with _ -> "")
+
+/// The version (major, minor) in a `g++ --version` line: the first dotted number outside the parentheses (the
+/// vendor's note, `(Ubuntu 14.2.0-4ubuntu2) 14.2.0`). None for a clang that answers to the name, or an unknown
+/// spelling.
+let internal gppVersionOf (versionLine: string) : (int * int) option =
+    if versionLine.Contains "clang" then None
+    else
+        let bare = System.Text.RegularExpressions.Regex.Replace(versionLine, @"\([^)]*\)", " ")
+        let m = System.Text.RegularExpressions.Regex.Match(bare, @"(?<![\w.])(\d+)\.(\d+)")
+        if m.Success then Some (int m.Groups[1].Value, int m.Groups[2].Value) else None
+
+/// The major version alone.
+let internal gppMajorOf (versionLine: string) : int option =
+    gppVersionOf versionLine |> Option.map fst
+
+/// THE g++ 15 / 16 PERMUTATION FAULT (gap G780; the account is in src/cpp/blade_portability.hpp, which turns the
+/// faulty pass off in the source, for programs compiled by hand). The same option on Blade's own command line covers
+/// the code of the standard headers that come before that pragma. For g++ 15 and later, no upper bound: no fixed
+/// release is known. BLADE_GCC_PERM_GUARD=off drops both guards.
+let internal permutationGuardFlagsFor (setting: string) (major: int option) : string =
+    match setting, major with
+    | ("off" | "0"), _ -> " -DBLADE_KEEP_FORWPROP"
+    | _, Some n when n >= 15 -> " -fno-tree-forwprop"
+    | _ -> ""
+
+/// THE g++ 15.0 to 15.2 ALTERNATING-FMA FAULT (gap G1066, GCC PR 124802; the default g++ of Ubuntu 26.04 is 15.2).
+/// Under `-ffp-contract=fast` and an FMA -march, the vectorizer's pattern for `a * b -+ c` (vfmaddsub) takes a
+/// permutation of a product for the product, so the program computes `(a*b) * (a*b) -+ c`, without a message. The
+/// pattern asks for `fast`, so `on` (contraction inside one expression only) never reaches it. The flag comes after
+/// `fpContractFlag`'s, and the last one counts. The header has the same guard for programs compiled by hand;
+/// -DBLADE_KEEP_FP_CONTRACT tells it that this command line has decided. BLADE_GCC_PERM_GUARD=off drops this one too.
+let internal contractGuardFlagsFor (setting: string) (mode: string) (version: (int * int) option) : string =
+    match version with
+    | Some (15, minor) when minor < 3 ->
+        match setting, mode with
+        | ("off" | "0"), _ -> " -DBLADE_KEEP_FP_CONTRACT"
+        | _, "fast" -> " -ffp-contract=on"
+        | _ -> " -DBLADE_KEEP_FP_CONTRACT"
+    | _ -> ""
+
+/// The guards against the permutation faults of the g++ on PATH.
+let internal permutationGuardFlags () : string =
+    let setting = Knobs.gccPermGuardMode ()
+    let version = gppVersionOf gppVersionLine.Value
+    permutationGuardFlagsFor setting (version |> Option.map fst)
+    + contractGuardFlagsFor setting (Knobs.fpContractMode ()) version
+
 /// Host-compiler optimization flags shared by every g++ invocation.
 /// Currently `-O3 -march=native -ffp-contract=fast -fno-math-errno
 /// -fno-trapping-math -fwrapv` by default (see the env vars above; the errno,
-/// trapping and wrapv flags are unconditional). Re-evaluated per call so harness env pins take effect.
-let optFlags () = "-O3" + marchFlag () + fpContractFlag () + " -fno-math-errno -fno-trapping-math -fwrapv"
+/// trapping and wrapv flags are unconditional), and the permutation guards on a
+/// g++ that needs them. Re-evaluated per call so harness env pins take effect.
+let optFlags () =
+    "-O3" + marchFlag () + fpContractFlag () + " -fno-math-errno -fno-trapping-math -fwrapv" + permutationGuardFlags ()
 
 // ---------------------------------------------------------------------------
 // The BLADE_LLVM lane's gates (docs/plans/plan-llvm-backend.md section 5).
@@ -392,18 +459,63 @@ let detectCapabilities () : Capabilities =
 /// Capabilities are environment-global; one shared view for every consumer.
 let capabilities = lazy (detectCapabilities ())
 
+/// Where a process launch looks for a tool given by bare name, in order: this
+/// executable's directory, the working directory, on Windows the system
+/// directories, then PATH.
+let private toolSearchDirs () : string list =
+    let exeDir =
+        match Environment.ProcessPath with
+        | null -> []
+        | p -> Blade.Nullness.directoryOf p |> Option.toList
+    let systemDirs =
+        if Platforms.os = Platforms.Windows then
+            [ Environment.SystemDirectory
+              Environment.GetFolderPath(Environment.SpecialFolder.Windows) ]
+        else []
+    let pathDirs =
+        match Environment.GetEnvironmentVariable "PATH" with
+        | null -> []
+        | p -> p.Split(Path.PathSeparator) |> Array.map (fun d -> d.Trim().Trim('"')) |> Array.toList
+    exeDir @ [ Environment.CurrentDirectory ] @ systemDirs @ pathDirs
+    |> List.filter (fun d -> d <> "")
+
+/// The file a launch of `tool` runs: `tool` itself (as spelled) when it names
+/// a file by path, else the full path of the first match in `dirs`. Windows
+/// runs a name without an extension as `<name>.exe`. None when there is no
+/// such file.
+let internal resolveToolIn (dirs: string list) (tool: string) : string option =
+    let spellings (p: string) =
+        if Platforms.os <> Platforms.Windows then [ p ]
+        elif Path.HasExtension p then [ p; p + ".exe" ]
+        else [ p + ".exe" ]
+    if tool = "" then None
+    elif tool.IndexOfAny([| '/'; '\\' |]) >= 0 then
+        spellings tool |> List.tryFind (fun p -> File.Exists p)
+    else
+        dirs
+        |> List.collect (fun d -> spellings (Path.Combine(d, tool)))
+        |> List.tryFind (fun p -> File.Exists p)
+        |> Option.map (fun p -> Path.GetFullPath p)
+
+let private msys2Clang = @"C:\msys64\clang64\bin\clang.exe"
+
+/// The place besides PATH `resolveClang` looks, as a message says it.
+let internal clangFallbackNote : string =
+    if Platforms.os = Platforms.Windows then @" or at C:\msys64\clang64\bin" else ""
+
 /// Resolve the clang that compiles the BLADE_LLVM lane's `.ll`, in the
 /// documented order: the BLADE_LLVM_CLANG override (used VERBATIM, so a bad
 /// value fails loudly instead of being silently replaced), then `clang` on
 /// PATH, then the MSYS2 clang64 root the memcheck lane already depends on.
+/// The PATH answer is the FULL PATH of the file found, so the clang that is
+/// launched is the one `clangStamp` identifies.
 /// A function, not a value: the override is an environment variable.
 let resolveClang () : string option =
     match Knobs.raw Knobs.llvmClang with
     | null | "" ->
-        if clangPathProbe.Value then Some "clang"
+        if clangPathProbe.Value then Some (resolveToolIn (toolSearchDirs ()) "clang" |> Option.defaultValue "clang")
         else
-            let msys2 = @"C:\msys64\clang64\bin\clang.exe"
-            if File.Exists msys2 then Some msys2 else None
+            if Platforms.os = Platforms.Windows && File.Exists msys2Clang then Some msys2Clang else None
     | over -> Some (over.Trim())
 
 /// Whether g++ is actually present and runnable on PATH. Delegates to the
@@ -449,7 +561,7 @@ let runProc (exe: string) (args: string) (timeoutMs: int) : Result<unit, BuildFa
         let outT = Blade.Runtime.readToEndOffPool proc.StandardOutput
         let errT = Blade.Runtime.readToEndOffPool proc.StandardError
         if not (proc.WaitForExit(timeoutMs)) then
-            (try proc.Kill() with _ -> ())
+            (try proc.Kill true with _ -> ())
             Error (BuildFailure.processTimedOut exe timeoutMs)
         else
             let combined =
@@ -475,6 +587,38 @@ let cudaSharedHostFlags (onWindows: bool) : string =
 let cudaProgramHostFlags (onWindows: bool) : string =
     if onWindows then "-Xcompiler /Zc:preprocessor"
     else "-Xcompiler -Werror=float-conversion,-Werror=narrowing,-fwrapv"
+
+/// nvcc's DEVICE contraction flag (leading space included, or ""). nvcc fuses
+/// `a*b + c` in device code unless told not to (`-fmad=true` is its default),
+/// so a build that does not contract passes `-fmad=false`; a contracting build
+/// adds nothing. `Knobs.fpContracting` is the reading, so the device follows
+/// BLADE_FP_CONTRACT exactly where the host lanes do.
+let cudaContractFlag () : string =
+    if Knobs.fpContracting () then "" else " -fmad=false"
+
+// The nvcc command lines that compile DEVICE code, one function each, so
+// `blade test build-lines` can read them without a GPU. The host-only `.cpp`
+// half and the link step of the split build (compileCudaSplit) carry no device
+// code to contract and take no such flag.
+
+/// The cuBLAS shim's shared library (buildCublasDevice).
+let internal cublasDeviceArgs (onWindows: bool) (libFile: string) (cuFile: string) : string =
+    $"-std=c++17 -O2{cudaContractFlag ()} {cudaSharedHostFlags onWindows} -o \"{libFile}\" \"{cuFile}\" -lcublas"
+
+/// A whole-program `.cu` (compileCuda).
+let internal cudaProgramArgs (onWindows: bool) (exeFile: string) (cuFile: string) : string =
+    $"-std=c++17 -O2{cudaContractFlag ()} {cudaProgramHostFlags onWindows} -o \"{exeFile}\" \"{cuFile}\""
+
+/// The `.cu` half of the split build (compileCudaSplit). `/Zc:preprocessor`:
+/// CCCL refuses MSVC's traditional preprocessor. `-fwrapv`: integer overflow
+/// WRAPS on every g++ host half (optFlags); MSVC has no such flag.
+let internal cudaObjectArgs (onWindows: bool) (objFile: string) (cuFile: string) : string =
+    let host = if onWindows then "/Zc:preprocessor" else "-fwrapv"
+    $"-std=c++17 -O2{cudaContractFlag ()} -Xcompiler {host} -c -o \"{objFile}\" \"{cuFile}\""
+
+/// The device DLL of the hybrid MPI + CUDA build (compileCudaMpiHybrid).
+let internal cudaSharedArgs (onWindows: bool) (libFile: string) (cuFile: string) : string =
+    $"-std=c++17 -O2{cudaContractFlag ()} {cudaSharedHostFlags onWindows} -o \"{libFile}\" \"{cuFile}\""
 
 /// The include line a cuBLAS-dispatching program carries, analogous to the
 /// `blade_linalg.hpp` / `blade_lapack.hpp` sniffs below: codegen writes it
@@ -529,10 +673,7 @@ let buildCublasDevice (cppFullPath: string) : Result<string, BuildFailure> =
         | None ->
         // /Zc:preprocessor: CCCL headers refuse MSVC's traditional
         // preprocessor (same rule as compileCudaSplit / compileCudaMpiHybrid).
-        let sharedFlags = cudaSharedHostFlags onWindows
-        let args =
-            $"-std=c++17 -O2 {sharedFlags} -o \"{libFile}\" \"{cuFile}\" -lcublas"
-        match runProc "nvcc" args 300000 with
+        match runProc "nvcc" (cublasDeviceArgs onWindows libFile cuFile) 300000 with
         | Error e -> Error e
         | Ok () -> Ok libFile
 
@@ -664,8 +805,8 @@ let compileCppMemcheck (srcText: string option) (extraLinkInputs: string list) (
                     Ok exeFullPath
         else
             // Linux/macOS: g++/clang++ carry ASan natively; -O0 -g mirrors
-            // the /Od /Zi profile. LeakSanitizer (where the platform has it)
-            // comes for free on top of the BLADE-MEMCHECK report line.
+            // the /Od /Zi profile. LeakSanitizer is off by default
+            // (blade_runtime.hpp's __asan_default_options).
             let args =
                 $"-std=c++17 -O0 -g -fwrapv -fopenmp -fsanitize=address -Werror=float-conversion -Werror=narrowing -DBLADE_POOL_CACHE_OFF=1 -o \"{exeFullPath}\" \"{cppFullPath}\""
             match runProc "g++" args 300000 with
@@ -682,7 +823,7 @@ let compileCppMemcheck (srcText: string option) (extraLinkInputs: string list) (
 // re-compile into a file copy: key = SHA256 over everything g++ reads or is
 // told (compiler identity, command line, the .cpp, the 13 deployed runtime
 // headers, the identity of every explicitly-linked DLL), value = the produced
-// .exe under %LOCALAPPDATA%\Blade\exe-cache.
+// executable under <cache root>/exe-cache (Platforms.cacheRoot).
 //
 // The key errs toward OVER-invalidation: every emission-relevant env gate
 // (BLADE_MARCH / BLADE_FP_CONTRACT / BLADE_BLAS+OPENBLAS_DIR / BLADE_CUBLAS /
@@ -693,16 +834,13 @@ let compileCppMemcheck (srcText: string option) (extraLinkInputs: string list) (
 
 /// Where the cache lives, or `None` when it is off. Read PER CALL like every
 /// other env gate in this file (a harness may pin it mid-process):
-///   unset | `1` | `on` | `true`  -> %LOCALAPPDATA%\Blade\exe-cache
+///   unset | `1` | `on` | `true`  -> <cache root>/exe-cache
 ///   `0` | `off` | `false`        -> disabled
 ///   an ABSOLUTE path             -> that directory
 ///   anything else                -> disabled (an unreadable setting must not
 ///                                   silently serve stale binaries)
 let internal exeCacheDir () : string option =
-    let defaultDir () =
-        let root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-        if String.IsNullOrEmpty root then None
-        else Some (Path.Combine(root, "Blade", "exe-cache"))
+    let defaultDir () = Platforms.cacheRoot () |> Option.map (fun root -> Path.Combine(root, "exe-cache"))
     match Knobs.directory Knobs.exeCache true with
     | Knobs.Parse.DefaultDirectory -> defaultDir ()
     | Knobs.Parse.NoDirectory -> None
@@ -735,23 +873,7 @@ let private gppIdentity : Lazy<string> =
                             let c = Path.Combine(d.Trim(), exeName)
                             if File.Exists c then Some c else None
                     with _ -> None)
-        let version =
-            try
-                let psi = ProcessStartInfo("g++", "--version")
-                psi.RedirectStandardOutput <- true
-                psi.RedirectStandardError <- true
-                psi.UseShellExecute <- false
-                psi.CreateNoWindow <- true
-                use proc = Blade.Nullness.startProcess psi
-                let out = Blade.Runtime.readToEndOffPool proc.StandardOutput
-                Blade.Runtime.readToEndOffPool proc.StandardError |> ignore
-                proc.WaitForExit(10000) |> ignore
-                let text = out.Result
-                match text.Split('\n') |> Array.tryHead with
-                | Some l -> l.Trim()
-                | None -> ""
-            with _ -> ""
-        $"""{(defaultArg resolved "g++")}|{version}""")
+        $"""{(defaultArg resolved "g++")}|{gppVersionLine.Value}""")
 
 /// What `-march=native` ACTUALLY SELECTED on this machine, hashed.
 ///
@@ -868,12 +990,14 @@ let private runtimeHeaderDigestFor (cppText: string) : string =
         |> String.concat " "
     with _ -> ""
 
-/// Size + mtime of every DLL named outright on the link line (netcdf.dll,
-/// libopenblas.dll). Their PATH is already in `args`, but their CONTENT is
+/// Size + mtime of every shared library named outright on the link line
+/// (netcdf.dll, libopenblas.so). Their PATH is already in `args`, but their CONTENT is
 /// not: a reinstalled OpenBLAS at the same path must invalidate.
 let private linkedDllStamp (args: string) : string =
     args.Split('"')
-    |> Array.filter _.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+    |> Array.filter (fun p ->
+        p.EndsWith(Platforms.sharedLibExtension, StringComparison.OrdinalIgnoreCase)
+        || (Platforms.os = Platforms.Linux && (Blade.Nullness.fileName p).Contains ".so."))
     |> Array.map (fun p ->
         try
             let fi = FileInfo(p)
@@ -958,10 +1082,7 @@ let private evictExeCache (dir: string) : unit =
 // ---------------------------------------------------------------------------
 
 let tileCacheDir () : string option =
-    let defaultDir () =
-        let root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-        if String.IsNullOrEmpty root then None
-        else Some (Path.Combine(root, "Blade", "tile-cache"))
+    let defaultDir () = Platforms.cacheRoot () |> Option.map (fun root -> Path.Combine(root, "tile-cache"))
     match Knobs.directory Knobs.tileCache false with
     | Knobs.Parse.DefaultDirectory -> defaultDir ()
     | Knobs.Parse.NoDirectory -> None
@@ -976,9 +1097,9 @@ let tileCacheDir () : string option =
 ///
 /// The tile COUNT cap keeps the value the two stores shared (8192) when the
 /// exe cache's was raised: nothing has measured a tile store against it.
-let private tileCacheMaxEntries = 8192
+let tileCacheMaxEntries = 8192
 
-let private evictTileCache (dir: string) : unit =
+let evictTileCache (dir: string) : unit =
     try
         if Directory.Exists dir then
             let entries = DirectoryInfo(dir).GetFiles("*.tile", SearchOption.AllDirectories)
@@ -1140,17 +1261,14 @@ let private storeExeCache (dir: string) (key: string) (exeFullPath: string) : un
 //   - The emitted text and the executable-cache key do not change: the output
 //     is the same program (the generated assembly was compared byte for byte).
 //
-// BLADE_PCH: unset / 1 / on = %LOCALAPPDATA%\Blade\pch-cache; 0 / off =
+// BLADE_PCH: unset / 1 / on = <cache root>/pch-cache; 0 / off =
 // disabled; an absolute path = that directory. Read per call.
 // Its `--verbose` lines carry the executable cache's `[cache]` prefix, which
 // the harnesses that compare a verbose run's stderr already strip.
 // ---------------------------------------------------------------------------
 
 let internal pchCacheDir () : string option =
-    let defaultDir () =
-        let root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-        if String.IsNullOrEmpty root then None
-        else Some (Path.Combine(root, "Blade", "pch-cache"))
+    let defaultDir () = Platforms.cacheRoot () |> Option.map (fun root -> Path.Combine(root, "pch-cache"))
     match Knobs.directory Knobs.pch true with
     | Knobs.Parse.DefaultDirectory -> defaultDir ()
     | Knobs.Parse.NoDirectory -> None
@@ -1260,7 +1378,7 @@ let private buildPrecompiledPrelude (dir: string) (keyDir: string) (compileHalf:
         let stdoutTask = Blade.Runtime.readToEndOffPool proc.StandardOutput
         let stderrTask = Blade.Runtime.readToEndOffPool proc.StandardError
         let finished = proc.WaitForExit(120000)
-        if not finished then (try proc.Kill() with _ -> ())
+        if not finished then (try proc.Kill true with _ -> ())
         stdoutTask.Result |> ignore
         let stderr = stderrTask.Result
         CompileStats.recordPchBuild watch.Elapsed
@@ -1286,7 +1404,6 @@ let private buildPrecompiledPrelude (dir: string) (keyDir: string) (compileHalf:
 /// build runs under one process-wide gate: the other workers that want the
 /// same prelude wait for it instead of each building their own.
 let private tryPrecompiledPrelude (compileHalf: string) (cppText: string) : (string * string) option =
-    if Platforms.os <> Platforms.Windows then None else
     match pchCacheDir () with
     | None -> None
     | Some dir ->
@@ -1344,6 +1461,42 @@ let private notePreludeOnlyFailure (key: string) : unit =
                 eprintfn "[cache] pch dropped %s after %d failures" (Path.GetFileName (Path.GetDirectoryName p)) strikes
         | _ -> pchMemo[key] <- PchUnusable
 
+/// The compile half and the link half of an MPI program's g++ line, each with a
+/// leading space per flag. Windows: MSYS2's `msmpi` package is on g++'s default
+/// paths. Elsewhere it is not (Debian and Fedora keep mpi.h in a directory of
+/// the implementation's own), so the implementation's compiler wrapper is asked:
+/// `mpicxx -show` prints the command it would run, in Open MPI and in MPICH.
+/// Only its search paths, libraries and linker options are taken, never its
+/// optimization flags. (`-Wl,` whole: a run path can be spelled as two of them,
+/// `-Wl,-rpath -Wl,/opt/openmpi/lib`.)
+let private mpiBuildFlags : Lazy<string * string> =
+    lazy (
+        let bare = ("", " " + Platforms.mpiLinkFlag)
+        if Platforms.os = Platforms.Windows then bare
+        else
+            try
+                let psi = ProcessStartInfo("mpicxx", "-show")
+                psi.RedirectStandardOutput <- true
+                psi.RedirectStandardError <- true
+                psi.UseShellExecute <- false
+                use proc = Blade.Nullness.startProcess psi
+                let out = Blade.Runtime.readToEndOffPool proc.StandardOutput
+                Blade.Runtime.readToEndOffPool proc.StandardError |> ignore
+                if not (proc.WaitForExit 10000) then
+                    (try proc.Kill true with _ -> ())
+                    bare
+                else
+                    let tokens = out.Result.Split([| ' '; '\t'; '\n' |], StringSplitOptions.RemoveEmptyEntries) |> Array.toList
+                    let pick (prefixes: string list) =
+                        tokens
+                        |> List.filter (fun t -> prefixes |> List.exists (fun p -> t.StartsWith(p, StringComparison.Ordinal)))
+                        |> List.map (fun t -> " " + t)
+                        |> String.concat ""
+                    match pick ["-l"] with
+                    | "" -> bare
+                    | _ -> (pick ["-I"], pick ["-L"; "-l"; "-Wl,"])
+            with _ -> bare)
+
 /// Compile a C++ file with g++. `extraLinkInputs` are appended after the
 /// source (linker order) -- e.g. the hybrid mpi+cuda build passes the
 /// nvcc-built device DLL here (MinGW links DLL export tables directly).
@@ -1394,14 +1547,9 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
         //     install: MSYS2 pacman, apt, brew).
         let needsNetcdf = cppText.Contains "#include <netcdf.h>"
 
-        // MPI programs include <mpi.h> and call the MPI C API -- the MPI
-        // dev package puts the header/import lib on g++'s default search
-        // paths in the supported installs (MSYS2 mingw-w64 `msmpi` on
-        // Windows, OpenMPI/MPICH elsewhere), so the bare per-OS link flag
-        // suffices (mirrors -lnetcdf above; Platforms.mpiLinkFlag owns the
-        // spelling).
+        // MPI programs include <mpi.h> and call the MPI C API (mpiBuildFlags).
         let needsMpi = cppText.Contains "#include <mpi.h>"
-        let mpiFlags = if needsMpi then " " + Platforms.mpiLinkFlag else ""
+        let (mpiCompileFlags, mpiFlags) = if needsMpi then mpiBuildFlags.Value else ("", "")
         let netcdfFlags =
             if not needsNetcdf then ""
             else
@@ -1411,7 +1559,7 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
                      let incFlag = sprintf " -I\"%s\"" (Path.Combine(dir, "include"))
                      let linkFlag =
                          match Platforms.findSharedLib dir "netcdf" with
-                         | Some lib -> $" \"{lib}\""
+                         | Some lib -> $" \"{lib}\"" + Platforms.runtimePathArg lib
                          | None -> sprintf " -L\"%s\" -lnetcdf" (Path.Combine(dir, "lib"))
                      incFlag + linkFlag)
 
@@ -1488,7 +1636,7 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
         // header is compiled (the precompiled prelude is built with exactly
         // it); `args` is the same text as before the split, so the executable
         // cache's keys are unchanged.
-        let compileHalf = $"-std=c++17 {optFlags ()}{rrDefines}{tileDefines} {ompFlag} {safetyFlags}{blasCompileFlags}"
+        let compileHalf = $"-std=c++17 {optFlags ()}{rrDefines}{tileDefines} {ompFlag} {safetyFlags}{blasCompileFlags}{mpiCompileFlags}"
         let linkHalf = $" -o \"{exeFullPath}\" \"{cppFullPath}\"{extraFlags}{netcdfFlags}{mpiFlags}{blasLinkFlags}"
         let args = compileHalf + linkHalf
         
@@ -1498,12 +1646,9 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
         //   - extra link inputs / the cuBLAS device half: the .dll or .so was
         //     built by another toolchain in this same run; its content is not
         //     in the key.
-        //   - non-Windows: %LOCALAPPDATA% has no counterpart here and no
-        //     consumer runs there yet.
         //   - memcheck: rerouted to compileCppMemcheck long before this point.
         let cacheSlot =
             if not (List.isEmpty extraLinkInputs) || not (List.isEmpty deviceInputs) then None
-            elif Platforms.os <> Platforms.Windows then None
             else
                 match exeCacheDir () with
                 | None -> None
@@ -1532,7 +1677,7 @@ let compileCppWithExtraSource (srcText: string option) (extraLinkInputs: string 
             // 300s: spectra-scale generated programs (rank-2 transforms, capped
             // at 65536 cells) can legitimately push g++ this long under -O3.
             if not (proc.WaitForExit(300000)) then
-                (try proc.Kill() with _ -> ())
+                (try proc.Kill true with _ -> ())
                 Error (BuildFailure.gppTimedOut ())
             else
                 let stdout = stdoutTask.Result
@@ -1610,9 +1755,7 @@ let compileCuda (cuFile: string) (_outputDir: string) : Result<string, BuildFail
         // front-end doesn't accept -Werror=float-conversion, so route it via
         // -Xcompiler (cl.exe uses different flag spellings, so Windows drops
         // the g++-specific ones and relies on nvcc/cl defaults).
-        let hostWarn = cudaProgramHostFlags (Platforms.os = Platforms.Windows)
-
-        let args = $"-std=c++17 -O2 {hostWarn} -o \"{exeFullPath}\" \"{cuFullPath}\""
+        let args = cudaProgramArgs (Platforms.os = Platforms.Windows) exeFullPath cuFullPath
 
         let psi = ProcessStartInfo("nvcc", args)
         psi.RedirectStandardOutput <- true
@@ -1625,7 +1768,7 @@ let compileCuda (cuFile: string) (_outputDir: string) : Result<string, BuildFail
         let stderrTask = Blade.Runtime.readToEndOffPool proc.StandardError
 
         if not (proc.WaitForExit(120000)) then
-            try proc.Kill() with _ -> ()
+            try proc.Kill true with _ -> ()
             Error (BuildFailure.nvccTimedOut ())
         else
 
@@ -1654,7 +1797,7 @@ let compileCudaSplit (cuFile: string) (cppFile: string) (outputDir: string) : Re
     let cuFull = Path.GetFullPath(cuFile)
     let cppFull = Path.GetFullPath(cppFile)
     let objExt = Platforms.objExtension
-    let cuObj = Path.ChangeExtension(cuFull, ".cu" + objExt)
+    let cuObj = Blade.Nullness.changeExtension cuFull (".cu" + objExt)
     let cppObj = Path.ChangeExtension(cppFull, ".cpp" + objExt)
     let exeFull = Path.GetFullPath(Path.Combine(outputDir, (Blade.Nullness.fileStem cppFile) + exeExt))
     if onWindows then
@@ -1664,7 +1807,7 @@ let compileCudaSplit (cuFile: string) (cppFile: string) (outputDir: string) : Re
         // on PATH. No OpenMP here: the rank-1 cuda host half has no
         // parallel loop. /Zc:preprocessor (CCCL refuses MSVC's traditional
         // preprocessor) applies to the .cu compile only.
-        let nvccCu  = $"-std=c++17 -O2 -Xcompiler /Zc:preprocessor -c -o \"{cuObj}\" \"{cuFull}\""
+        let nvccCu  = cudaObjectArgs true cuObj cuFull
         let nvccCpp = $"-std=c++17 -O2 -c -o \"{cppObj}\" \"{cppFull}\""
         let nvccLink = $"-std=c++17 -O2 -o \"{exeFull}\" \"{cuObj}\" \"{cppObj}\""
         match runProc "nvcc" nvccCu 120000 with
@@ -1682,7 +1825,7 @@ let compileCudaSplit (cuFile: string) (cppFile: string) (outputDir: string) : Re
         // `-fwrapv` on both host halves: integer overflow WRAPS (formalism
         // section 2.4), as on every other g++ line (optFlags). MSVC hosts (the
         // Windows arm above) have no such flag and are outside that clause.
-        let nvccCu = $"-std=c++17 -O2 -Xcompiler -fwrapv -c -o \"{cuObj}\" \"{cuFull}\""
+        let nvccCu = cudaObjectArgs false cuObj cuFull
         let gppCpp = $"-std=c++17 -O2 -fwrapv -fopenmp -Werror=float-conversion -Werror=narrowing -c -o \"{cppObj}\" \"{cppFull}\""
         let nvccLink = $"-std=c++17 -O2 -Xcompiler -fopenmp -o \"{exeFull}\" \"{cuObj}\" \"{cppObj}\""
         match runProc "nvcc" nvccCu 120000 with
@@ -1711,21 +1854,32 @@ let compileCudaMpiHybrid (cuFile: string) (cppFile: string) (outputDir: string) 
         let dllFull = Path.Combine(Path.GetFullPath outputDir, Blade.Nullness.fileStem cuFile + "_cuda" + dllExt)
         // /Zc:preprocessor on Windows: CCCL (thrust/complex.h) refuses MSVC's
         // traditional preprocessor (see compileCudaSplit).
-        let sharedFlags = cudaSharedHostFlags (caps.Platform = PWindows)
-        let nvccArgs = $"-std=c++17 -O2 {sharedFlags} -o \"{dllFull}\" \"{cuFull}\""
-        match runProc "nvcc" nvccArgs 180000 with
+        match runProc "nvcc" (cudaSharedArgs (caps.Platform = PWindows) dllFull cuFull) 180000 with
         | Error e -> Error e
         | Ok () -> compileCppWithExtra [dllFull] cppFile outputDir
 
 /// Identity stamp for one clang binary without spawning it: path, size,
 /// mtime ticks. A replaced or upgraded clang changes the stamp — the same
 /// stamp-not-hash choice `linkedDllStamp` makes for toolchain binaries.
-let private clangStamp (clang: string) : string =
+///
+/// The stamp is of the FILE the name launches: a bare name (BLADE_LLVM_CLANG
+/// is used verbatim, so it may be one) is looked up in `dirs` first, and a
+/// link is followed. It used to stamp the name as given, so a clang found on
+/// PATH was always `clang:missing` and an upgrade kept every cached program.
+let internal clangStampIn (dirs: string list) (clang: string) : string =
     try
-        let fi = System.IO.FileInfo(clang)
-        if fi.Exists then $"{clang}:{fi.Length}:{fi.LastWriteTimeUtc.Ticks}"
-        else $"{clang}:missing"
+        match resolveToolIn dirs clang with
+        | None -> $"{clang}:missing"
+        | Some path ->
+            let target =
+                match File.ResolveLinkTarget(path, true) with
+                | null -> path
+                | t -> t.FullName
+            let fi = FileInfo(target)
+            $"{target}:{fi.Length}:{fi.LastWriteTimeUtc.Ticks}"
     with _ -> $"{clang}:?"
+
+let private clangStamp (clang: string) : string = clangStampIn (toolSearchDirs ()) clang
 
 /// The preprocessor defines the shim is compiled with, beyond `-c -O2`. A
 /// memcheck build (BLADE_MEMCHECK=1) compiles the allocator with its
@@ -1733,6 +1887,7 @@ let private clangStamp (clang: string) : string =
 /// cached free is no free at all to a leak counter, and it hides a
 /// use-after-free. The ENVIRONMENT setting is not a C define by itself; this is
 /// where it becomes one. Read per call, like every environment gate here.
+/// BLADE_POOL_CENSUS turns the shim's count of blocks on beside it (gap G78).
 ///
 /// BLADE_POOL_RETAIN (round-3 A4, gap G52): a NON-default pool-retention
 /// policy becomes `-DBLADE_POOL_MAX_BLOCK=<bytes> -DBLADE_POOL_BUDGET=<bytes>`
@@ -1740,6 +1895,7 @@ let private clangStamp (clang: string) : string =
 /// emitted text instead. They are part of `flags`, so they enter the shim
 /// object's identity hash and, through it, `llvmExeCacheKey`. The default
 /// adds nothing (the default shim object and its key are unchanged in shape).
+/// Its `small` arm (gap G677) adds `-DBLADE_POOL_SMALL=1` the same way.
 let internal llvmShimDefines () : string =
     let retention = Blade.Toolchain.poolRetention ()
     Blade.Toolchain.warnPoolRetention retention
@@ -1747,7 +1903,94 @@ let internal llvmShimDefines () : string =
         Blade.Toolchain.poolRetentionDefines retention
         |> List.map (fun (name, bytes) -> $" -D{name}={bytes}")
         |> String.concat ""
-    (if CodeGen.memcheckEnabled () then " -DBLADE_POOL_CACHE_OFF=1" else "") + pool
+    (if CodeGen.memcheckEnabled () then " -DBLADE_POOL_CACHE_OFF=1 -DBLADE_POOL_CENSUS=1" else "") + pool
+
+/// What a clang link of the shim adds: clang links no libm by itself, and on
+/// Windows it is part of ucrt.
+let internal clangLibmArg = if Platforms.os = Platforms.Windows then "" else " -lm"
+
+/// What `-march=native` ACTUALLY SELECTED for one clang on this machine,
+/// hashed -- the LLVM lane's twin of `nativeTargetIdentity`, and missing from
+/// its key until the same failure found it. `llvmOptFlags` passes `-march=native`
+/// as TEXT, identical on every runner, while the vector ISA behind it is not:
+/// a binary built on an AVX-512 Xeon runner, cached, and restored onto one
+/// without AVX-512 dies at STATUS_ILLEGAL_INSTRUCTION (-1073741795) -- and
+/// only the programs whose hot loops vectorized with EVEX-only instructions
+/// do, so a few tests per night went red on a lane that "compiles and links"
+/// every time, because a cache hit is a file copy, not a compile.
+///
+/// Asks CLANG, not g++ (this lane runs with no g++ in the loop, and the two
+/// may not resolve `native` alike): `-###` prints the cc1 line without
+/// compiling, and only its `-target-cpu` / `-target-feature` tokens are kept,
+/// so the working directory and the input name the line also carries cannot
+/// perturb the key. One subprocess per clang path per run; empty on failure,
+/// the same choice `nativeTargetIdentity` makes.
+let private clangFacts =
+    System.Collections.Concurrent.ConcurrentDictionary<string, struct (string * int option)>()
+
+/// The major version in what clang prints about itself ("Ubuntu clang version
+/// 18.1.3 (1ubuntu1)" is 18), or None when it names none.
+let internal clangMajorIn (text: string) : int option =
+    let m = System.Text.RegularExpressions.Regex.Match(text, @"\bclang version (\d+)")
+    if m.Success then Some (int m.Groups[1].Value) else None
+
+/// The `-###` line's two answers: the native target's identity (above) and the
+/// compiler's major version, which clang prints ahead of it.
+let private clangFactsOf (clang: string) : struct (string * int option) =
+    clangFacts.GetOrAdd(clang, fun clang ->
+        try
+            let devNull = if Platforms.os = Platforms.Windows then "NUL" else "/dev/null"
+            let psi = ProcessStartInfo(clang, $"-### -march=native -x c -c - -o {devNull}")
+            psi.RedirectStandardInput <- true
+            psi.RedirectStandardOutput <- true
+            psi.RedirectStandardError <- true
+            psi.UseShellExecute <- false
+            psi.CreateNoWindow <- true
+            use proc = Blade.Nullness.startProcess psi
+            proc.StandardInput.Close()
+            Blade.Runtime.readToEndOffPool proc.StandardOutput |> ignore
+            let err = Blade.Runtime.readToEndOffPool proc.StandardError
+            proc.WaitForExit(10000) |> ignore
+            let tokens =
+                err.Result.Split([| ' '; '\t'; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                |> Array.map _.Trim('"')
+            let selected =
+                tokens
+                |> Array.pairwise
+                |> Array.choose (fun (flag, value) ->
+                    if flag = "-target-cpu" || flag = "-target-feature" then Some $"{flag} {value}" else None)
+            let identity =
+                if selected.Length = 0 then ""
+                else
+                    use sha = System.Security.Cryptography.SHA256.Create()
+                    sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(String.concat "\n" selected))
+                    |> Array.map _.ToString("x2")
+                    |> String.concat ""
+            struct (identity, clangMajorIn err.Result)
+        with _ -> struct ("", None))
+
+let private clangNativeTargetIdentity (clang: string) : string =
+    let struct (identity, _) = clangFactsOf clang
+    identity
+
+/// The first clang major version whose SLP vectorizer this lane trusts.
+let internal clangSlpTrustedFrom = 19
+
+/// The flag that keeps an OLDER clang's SLP vectorizer off the lane's code (gap
+/// G802, owner's ruling 2026-12-24): clang 18 compiles a licensed three-cell fold
+/// wrongly for AVX-512 (the third product of each sum is dropped, silently), and
+/// is right with the flag; 19.1.1 and 20.1.2 are right without it. Any target,
+/// and also a clang that does not say its version: the fault gives a wrong value
+/// and no sign of it. The loop vectorizer stays on.
+let internal clangSlpFlagFor (major: int option) : string =
+    match major with
+    | Some m when m >= clangSlpTrustedFrom -> ""
+    | _ -> " -fno-slp-vectorize"
+
+let internal clangSlpFlag (clang: string) : string =
+    let struct (_, major) = clangFactsOf clang
+    clangSlpFlagFor major
+
 
 /// Build the BLADE_LLVM lane's runtime shim into `outputDir`, returning the
 /// object to link and its IDENTITY (a hash of everything the `clang -c` reads
@@ -1770,7 +2013,7 @@ let internal buildLlvmShim (clang: string) (outputDir: string) : Result<string *
     if not (File.Exists src) then
         Error (BuildFailure.toolMissing "llvm shim" $"llvm shim source missing at {src} (EmitLlvm.deployShim should have written it)")
     else
-        let flags = "-c -O2" + llvmShimDefines ()
+        let flags = "-c -O2" + clangSlpFlag clang + llvmShimDefines ()
         let srcText = File.ReadAllText src
         // The headers the shim #includes from its own directory (deployed
         // beside it by EmitLlvm.deployShim): their text is part of what the
@@ -1812,56 +2055,6 @@ let internal buildLlvmShim (clang: string) (outputDir: string) : Result<string *
                     (try File.Delete tmp with _ -> ())
                     if File.Exists obj then Ok (obj, identity)
                     else Error (BuildFailure.fileStepFailed obj ex.Message $"llvm shim object could not be placed at {obj}: {ex.Message}")
-
-/// What `-march=native` ACTUALLY SELECTED for one clang on this machine,
-/// hashed -- the LLVM lane's twin of `nativeTargetIdentity`, and missing from
-/// its key until the same failure found it. `llvmOptFlags` passes `-march=native`
-/// as TEXT, identical on every runner, while the vector ISA behind it is not:
-/// a binary built on an AVX-512 Xeon runner, cached, and restored onto one
-/// without AVX-512 dies at STATUS_ILLEGAL_INSTRUCTION (-1073741795) -- and
-/// only the programs whose hot loops vectorized with EVEX-only instructions
-/// do, so a few tests per night went red on a lane that "compiles and links"
-/// every time, because a cache hit is a file copy, not a compile.
-///
-/// Asks CLANG, not g++ (this lane runs with no g++ in the loop, and the two
-/// may not resolve `native` alike): `-###` prints the cc1 line without
-/// compiling, and only its `-target-cpu` / `-target-feature` tokens are kept,
-/// so the working directory and the input name the line also carries cannot
-/// perturb the key. One subprocess per clang path per run; empty on failure,
-/// the same choice `nativeTargetIdentity` makes.
-let private clangNativeTargetIdentities =
-    System.Collections.Concurrent.ConcurrentDictionary<string, string>()
-
-let private clangNativeTargetIdentity (clang: string) : string =
-    clangNativeTargetIdentities.GetOrAdd(clang, fun clang ->
-        try
-            let devNull = if Platforms.os = Platforms.Windows then "NUL" else "/dev/null"
-            let psi = ProcessStartInfo(clang, $"-### -march=native -x c -c - -o {devNull}")
-            psi.RedirectStandardInput <- true
-            psi.RedirectStandardOutput <- true
-            psi.RedirectStandardError <- true
-            psi.UseShellExecute <- false
-            psi.CreateNoWindow <- true
-            use proc = Blade.Nullness.startProcess psi
-            proc.StandardInput.Close()
-            Blade.Runtime.readToEndOffPool proc.StandardOutput |> ignore
-            let err = Blade.Runtime.readToEndOffPool proc.StandardError
-            proc.WaitForExit(10000) |> ignore
-            let tokens =
-                err.Result.Split([| ' '; '\t'; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
-                |> Array.map _.Trim('"')
-            let selected =
-                tokens
-                |> Array.pairwise
-                |> Array.choose (fun (flag, value) ->
-                    if flag = "-target-cpu" || flag = "-target-feature" then Some $"{flag} {value}" else None)
-            if selected.Length = 0 then ""
-            else
-                use sha = System.Security.Cryptography.SHA256.Create()
-                sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(String.concat "\n" selected))
-                |> Array.map _.ToString("x2")
-                |> String.concat ""
-        with _ -> "")
 
 /// The LLVM lane's twin of `exeCacheKey` (Stage 4.1). Differences, each
 /// deliberate: the compiler identity is the clang STAMP, not `gppIdentity`;
@@ -1932,16 +2125,16 @@ let private llvmTilesKey (clang: string) (flags: string) (srcText: string) (hdrT
 
 /// Build (or reuse) the tile-core object in `outputDir` for the CURRENT
 /// policy, returning its path and its key. Expects EmitLlvm.deployShim to have
-/// written blade_llvm_tiles.c and blade_tiles.h beside the `.ll`.
+/// written blade_llvm_tiles.c and its two headers beside the `.ll`.
 let buildLlvmTilesObject (clang: string) (outputDir: string) : Result<string * string, BuildFailure> =
     let dir = Path.GetFullPath outputDir
     let src = Path.Combine(dir, EmitLlvm.tilesSourceFileName)
-    let hdr = Path.Combine(dir, EmitLlvm.tilesHeaderFileName)
-    if not (File.Exists src) || not (File.Exists hdr) then
+    let hdrs = [ EmitLlvm.tilesHeaderFileName; EmitLlvm.tilesCoreHeaderFileName ] |> List.map (fun h -> Path.Combine(dir, h))
+    if not (File.Exists src) || not (hdrs |> List.forall File.Exists) then
         Error (BuildFailure.toolMissing "llvm tile core" $"llvm tile core source missing at {src} (EmitLlvm.deployShim should have written it)")
     else
-        let flags = llvmTilesFlags ()
-        let key = llvmTilesKey clang flags (File.ReadAllText src) (File.ReadAllText hdr)
+        let flags = llvmTilesFlags () + clangSlpFlag clang
+        let key = llvmTilesKey clang flags (File.ReadAllText src) (hdrs |> List.map File.ReadAllText |> String.concat "\n")
         let obj =
             Path.Combine(dir, Blade.Nullness.fileStem EmitLlvm.tilesSourceFileName
                               + "-" + key.Substring(0, 16) + Platforms.objExtension)
@@ -1994,20 +2187,17 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
         | Error e -> Error e
         | Ok (shimObj, shimIdentity) ->
             let args =
-                $"{(llvmOptFlags ())}{llvmOrderedReductionsFlag} -Wno-override-module -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}"
-            // Windows-only for the same reason as the g++ arm; a key that
-            // cannot be built (unreadable .ll) just skips the cache, never
-            // the compile.
+                $"{(llvmOptFlags ())}{(clangSlpFlag clang)}{llvmOrderedReductionsFlag} -Wno-override-module -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}{clangLibmArg}"
+            // A key that cannot be built (unreadable .ll) just skips the
+            // cache, never the compile.
             let cacheSlot =
-                if Platforms.os <> Platforms.Windows then None
-                else
-                    match exeCacheDir () with
-                    | None -> None
-                    | Some cdir ->
-                        try
-                            let llText = File.ReadAllText llFull
-                            Some (cdir, llvmExeCacheKey clang args llText (shimIdentity + tilesIdentity) shimObj exeFull llFull)
-                        with _ -> None
+                match exeCacheDir () with
+                | None -> None
+                | Some cdir ->
+                    try
+                        let llText = File.ReadAllText llFull
+                        Some (cdir, llvmExeCacheKey clang args llText (shimIdentity + tilesIdentity) shimObj exeFull llFull)
+                    with _ -> None
             match cacheSlot with
             | Some (cdir, key) when tryExeCacheHit cdir key exeFull -> Ok exeFull
             | _ ->
@@ -2090,7 +2280,7 @@ let describeCrashExit (exitCode: int) : string option =
         | 0xC0000094u -> nt "STATUS_INTEGER_DIVIDE_BY_ZERO" ""
         | 0xC0000095u -> nt "STATUS_INTEGER_OVERFLOW" ""
         // The program's own recursion ran out of stack: the interpreter's BL8017 panic, said by the
-        // OS. On Windows the compiled program reports it itself first, naming the function its
+        // OS. The compiled program reports it itself first, naming the function its
         // shadow stack holds (blade_runtime.hpp / blade_llvm_shim.c, a vectored handler installed at
         // start: nothing per call); describeCrashExitAfter then adds only the note. This line is the
         // report when the program could not (another thread, a CUDA program, a build without it).
@@ -2122,12 +2312,15 @@ let describeCrashExit (exitCode: int) : string option =
         | _ -> None
 
 /// describeCrashExit, given what the program wrote: a program that already reported its own stack
-/// overflow (the `error[BL8017]` line of its vectored handler, naming the function) gets only the note,
+/// overflow (the `error[BL8017]` line of its handler, naming the function) gets only the note,
 /// so the sentence is never printed twice.
 let describeCrashExitAfter (exitCode: int) (programOutput: string) : string option =
     if Platforms.os = Platforms.Windows && uint32 exitCode = 0xC00000FDu
        && programOutput.Contains "error[BL8017]: " then
         Some (stackOverflowNote.TrimStart() + " (STATUS_STACK_OVERFLOW, 0xC00000FD)")
+    elif Platforms.os <> Platforms.Windows && (exitCode = 139 || exitCode = 135)
+         && programOutput.Contains "error[BL8017]: " then
+        Some (stackOverflowNote.TrimStart() + $" (exit {exitCode})")
     else describeCrashExit exitCode
 /// Run a compiled executable with an explicit working directory. `blade run`
 /// builds in a private scratch directory but runs the program where its SOURCE
@@ -2162,7 +2355,7 @@ let runExecutableIn (cwd: string) (exeFile: string) : Result<int * string, Build
             let output = if String.IsNullOrEmpty(stderr) then stdout else stdout + "\n[stderr]: " + stderr
             Ok (proc.ExitCode, output)
         else
-            try proc.Kill() with _ -> ()
+            try proc.Kill true with _ -> ()
             // WHAT IT MANAGED TO SAY, before it stopped saying anything.
             //
             // A bare "timed out after 120s" is not a diagnosis: it cannot
@@ -2225,9 +2418,9 @@ let mpiexecPath : Lazy<string option> =
             if Path.IsPathRooted exe then File.Exists exe
             else probeToolLoose exe "-help" "mpi"))
 
-/// Whether g++ can compile+link an MPI program (Platforms.mpiLinkFlag
-/// resolvable -- the MSYS2 msmpi package on Windows, the OpenMPI/MPICH dev
-/// package elsewhere): one real link probe in a temp dir, lazy so ordinary
+/// Whether g++ can compile+link an MPI program (mpiBuildFlags resolvable --
+/// the MSYS2 msmpi package on Windows, the OpenMPI/MPICH dev package
+/// elsewhere): one real link probe in a temp dir, lazy so ordinary
 /// invocations never pay for it.
 let hasMpiLink : Lazy<bool> =
     lazy (
@@ -2238,7 +2431,8 @@ let hasMpiLink : Lazy<bool> =
             File.WriteAllText(src,
                 "#include <mpi.h>\nint main(int argc, char** argv){ MPI_Init(&argc,&argv); MPI_Finalize(); return 0; }\n")
             let exe = Path.Combine(dir, "mpi_probe" + Platforms.exeExtension)
-            let psi = ProcessStartInfo("g++", $"-std=c++17 \"{src}\" {Platforms.mpiLinkFlag} -o \"{exe}\"")
+            let (compileFlags, linkFlags) = mpiBuildFlags.Value
+            let psi = ProcessStartInfo("g++", $"-std=c++17{compileFlags} \"{src}\"{linkFlags} -o \"{exe}\"")
             psi.RedirectStandardOutput <- true
             psi.RedirectStandardError <- true
             psi.UseShellExecute <- false
@@ -2266,6 +2460,13 @@ let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int
             psi.CreateNoWindow <- true
             psi.WorkingDirectory <- cwd
             prependNetcdfBin psi
+            // The rank count is the user's own: Open MPI refuses more ranks than
+            // cores unless told otherwise (its 4.x name, then its 5.x name), and
+            // MS-MPI and MPICH do not. A value the user set stays.
+            if Platforms.os <> Platforms.Windows then
+                for (name, value) in [ "OMPI_MCA_rmaps_base_oversubscribe", "1"
+                                       "PRTE_MCA_rmaps_default_mapping_policy", ":oversubscribe" ] do
+                    if not (psi.Environment.ContainsKey name) then psi.Environment[name] <- value
             use proc = Blade.Nullness.startProcess psi
             let stdoutTask = Blade.Runtime.readToEndOffPool proc.StandardOutput
             let stderrTask = Blade.Runtime.readToEndOffPool proc.StandardError
@@ -2275,7 +2476,7 @@ let runExecutableMpiIn (cwd: string) (ranks: int) (exeFile: string) : Result<int
                 let output = if String.IsNullOrEmpty(stderr) then stdout else stdout + "\n[stderr]: " + stderr
                 Ok (proc.ExitCode, output)
             else
-                try proc.Kill() with _ -> ()
+                try proc.Kill true with _ -> ()
                 Error (BuildFailure.mpiRunTimedOut ())
         with ex ->
             Error (BuildFailure.runException ex.Message)

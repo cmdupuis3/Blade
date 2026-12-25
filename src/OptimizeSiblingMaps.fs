@@ -173,7 +173,7 @@ let planSiblingMaps (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (si
             (match stripUnits info.OutputType, resolve info.Kernel with
              | ArrayElem outAt, Some k when denseLiteral outAt && not info.HasReynolds && info.KernelTDims.IsEmpty && info.KernelOutputRank = 0 ->
                  let outExt = staticExtents outAt |> List.map Option.get
-                 let cells = outExt |> List.fold (*) 1L
+                 let cells = Blade.OrbRank.cellsOrMax outExt
                  let kernelOk () =
                      admission {
                          do! require (kernelPlain k) "the kernel declares symmetry, a device or MPI strategy, arity polymorphism or is static"

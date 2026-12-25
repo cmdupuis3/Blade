@@ -1,0 +1,41 @@
+// TEST: Imported kernel lambdas name units, bounds and type variables
+// MODULE: Lib
+// Gap G730: a lambda whose text names a unit, a bounded type, a type variable or
+// a constrained struct was not spliced at an importer's kernel.
+module Lib
+Unit meter
+Unit km = 1000 * meter
+let static n: Int64 = 3
+let static lo: Float64 = 0.0
+type I = Idx<n>
+type Pos = Float64<min=0.0>
+type Low = Float64<min=lo>
+struct Range {
+    a: Float64,
+    b: Float64
+} where a <= b
+static struct Pair {
+    i: Int64 in 0 .. n,
+    j: Int64 in 0 .. n
+} where i + j == n - 1
+let xs: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let ds: Array<Float64<km> like I> = [1.0, 2.0, 3.0]
+let bounded = lambda(x, y) -> { let s: Pos = x + y
+    s }
+let low = lambda(x) -> { let s: Low = x * 2.0
+    s }
+let inline_bound = lambda(x) -> { let s: Float64<min=lo> = x * 3.0
+    s }
+let metres = lambda(x: Float64<km>) -> { let s: Float64<meter> = x
+    s }
+let area = lambda(x) -> { let s: Float64<meter * km> = x * x
+    s }
+let same = lambda(x: T, y: T) -> x + y
+let range_of = lambda(x) -> Range { a = x, b = x * 2.0 }
+let pairs = lambda(x) -> x + reduce(method_for(range<Pair>) <@> lambda(i, j) -> Float64(i * j), (+))
+let counted = lambda(x) -> x + reduce(method_for(range<Idx<n>>) <@> lambda(i) -> Float64(i), (+))
+let running = lambda(x) -> { let rec q: Array<Float64 like I> = match q with
+        | zero -> zero
+        | prefix :: k -> prefix :: prefix(k - 1) + x
+    q(2) }
+let folded = reduce(xs, bounded)

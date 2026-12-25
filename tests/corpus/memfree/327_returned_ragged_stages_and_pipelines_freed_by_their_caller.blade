@@ -1,0 +1,44 @@
+// TEST: Memfree Returned Ragged Stages And Pipelines Freed By Their Caller
+// Gap G628: a ragged map returned through a `<$>` stage or a `>>@` pipeline,
+// directly and under a name. The stage functions have block bodies, which are not
+// fused into one map, so the stage and both steps of the pipeline are emitted as
+// written. A pipeline's first array is its own function's to free. The dense stage
+// is the same rule.
+type I = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+function bump(x: Float64) -> Float64 = {
+    let y = x + 1.0
+    y
+}
+function twice(x: Float64) -> Float64 = {
+    let y = x * 2.0
+    y
+}
+function make() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+function staged(a: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = bump <$> (method_for(a) <@> lambda(e) -> e * 2.0) |> compute
+function staged_named(a: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    let c = method_for(a) <@> lambda(e) -> e * 2.0
+    let s = bump <$> c |> compute
+    s
+}
+function piped(a: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = (object_for(bump) >>@ object_for(twice)) <@> a |> compute
+function piped_named(a: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    let s = (object_for(bump) >>@ object_for(twice)) <@> a |> compute
+    s
+}
+function dense_staged(u: A) -> A = bump <$> (method_for(u) <@> lambda(e) -> e * 2.0) |> compute
+function total(r: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Float64 = r(0, 0) + r(1, 0) + r(1, 1)
+function trip(u: A, k: Int64) -> Float64 = {
+    let r = make()
+    let s = staged(r)
+    let t = staged_named(r)
+    let p = piped(r)
+    let q = piped_named(r)
+    let d = dense_staged(u)
+    total(s) + total(t) + p(1, 1) + total(q) + reduce(d, (+)) + Float64(k)
+}
+let v: A = [1.0, 2.0, 3.0]
+let total_trips = reduce(method_for(range<Trips>) <@> lambda(k) -> trip(v, k), (+))
+// a trip is 15 + 15 + 8 + 18 + 15 + k: 40 * 71 + 780
+// EXPECT: total_trips = 3620.0

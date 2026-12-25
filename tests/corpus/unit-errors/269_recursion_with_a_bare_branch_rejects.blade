@@ -1,0 +1,9 @@
+// TEST: A Recursion That Multiplies By A Quantity, From A Bare 1.0 (rejects)
+// ERROR: BL3006
+// Gap G1057: the result's unit depends on `n`; it was a bare number, which the
+// annotation took.
+Unit meters
+Unit seconds
+function power(x, n: Int64) = if n <= 0 then 1.0 else x * power(x, n - 1)
+let q: Float64<meters> = 3.0
+let r: Float64<seconds> = power(q, 2)

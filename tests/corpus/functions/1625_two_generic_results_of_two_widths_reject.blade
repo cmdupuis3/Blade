@@ -1,0 +1,10 @@
+// TEST: Two generic results of two widths that meet in the body (rejects)
+// ERROR: BL3019 @ 9:16
+// The sum of a Float32 and a Float64 is an implicit conversion; the generated C++ was refused before (BL9002).
+function ve(row: T^1) = reduce(row, (+))
+function sd(row: T^1) = sqrt(ve(row))
+let x32: Array<Float32 like Idx<3>> = [1.0, 2.0, 6.0]
+let y64: Array<Float64 like Idx<2>> = [7.0, 9.0]
+function g(x: T^1, y: U^1) = ve(x) + ve(y)
+let a = g(y64, y64)
+let b = g(x32, y64)

@@ -1,0 +1,8 @@
+// TEST: An index alias imported by its name alone
+// MODULE: Lib
+module Lib
+let static n = 4
+type I = Idx<n>
+type Dp = DepIdx<I, lambda(i) -> Idx<n - i>>
+type Pr = <I, Idx<2>>
+type Ch = Chunked<I, 3>

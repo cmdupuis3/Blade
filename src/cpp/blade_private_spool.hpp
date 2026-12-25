@@ -1,5 +1,14 @@
 // Private sequential Float64 intermediate. No compiler admission or default
 // disk policy. Callers grant every resource explicitly; errors are statuses.
+//
+// One file format and one API over two file layers, which differ in how the
+// scratch is owned:
+//   Windows  a private run directory, an exclusively opened ownership manifest
+//            and the data file. A killed process leaves them; recover() retires
+//            them once the recorded owner is proved dead.
+//   Linux    one file with no name (O_TMPFILE, or unlinked right after it is
+//            created). The kernel frees it when the process ends, however it
+//            ends, so there is no manifest, no exit hook and nothing to recover.
 #pragma once
 #include "blade_runtime.hpp"
 #include <cstdint>
@@ -39,12 +48,26 @@
 #pragma pop_macro("pascal")
 #pragma pop_macro("near")
 #pragma pop_macro("far")
+#elif defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/vfs.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+#if defined(_WIN32) || defined(__linux__)
+#define BLADE_PRIVATE_SPOOL_NATIVE 1
 #endif
 
 namespace blade_private_spool {
 constexpr std::size_t path_capacity = 240;
 constexpr std::uint64_t header_bytes = 72, block_header_bytes = 64;
-constexpr std::uint64_t footer_bytes = 64, manifest_bytes = 128;
+constexpr std::uint64_t footer_bytes = 64;
+#if defined(__linux__)
+constexpr std::uint64_t manifest_bytes = 0; // a nameless file needs none
+#else
+constexpr std::uint64_t manifest_bytes = 128;
+#endif
 constexpr std::uint64_t max_block_cells = 1048576;
 
 enum class Code {
@@ -60,7 +83,7 @@ struct Status {
 };
 struct Grant {
   bool permitted = false;
-  const char* root = nullptr; // existing, absolute, ASCII local-drive root
+  const char* root = nullptr; // existing, absolute, ASCII directory on a local drive
   std::uint64_t memory_bytes = 0, disk_bytes = 0;
   std::uint64_t cells = 0, block_cells = 0, axis = 0;
 };
@@ -141,6 +164,8 @@ struct Control {
   HANDLE root_handle = INVALID_HANDLE_VALUE, directory_handle = INVALID_HANDLE_VALUE;
   HANDLE file = INVALID_HANDLE_VALUE, lock = INVALID_HANDLE_VALUE, auxiliary = INVALID_HANDLE_VALUE;
   HANDLE find = INVALID_HANDLE_VALUE;
+#elif defined(__linux__)
+  int root_handle = -1, file = -1;
 #endif
 };
 static_assert(sizeof(Control) <= 4096, "private spool fixed control metadata exceeds its stack reserve");
@@ -200,6 +225,7 @@ struct Faults {
   bool allocation = false, exit_registration = false;
   bool directory_remove = false, manifest_remove = false;
   bool lock_close = false, lock_close_after_success = false;
+  bool no_nameless_open = false; // Linux: take the create-then-unlink route
 };
 inline Faults faults;
 }
@@ -207,17 +233,16 @@ inline Faults faults;
 
 namespace detail {
 inline Status cleanup() noexcept;
+#if defined(_WIN32)
 inline void exit_cleanup() noexcept {
   Guard guard;
   const auto s = guard ? cleanup() : Status{Code::busy};
   if (!s) {
-#if defined(_WIN32)
     constexpr char pending[] = "private spool: owned scratch cleanup incomplete; explicit recovery requires recognized evidence\n";
     constexpr char retired[] = "private spool: cleanup reported failure after scratch retirement\n";
     const char* warning = guard && active.phase == Phase::idle ? retired : pending;
     DWORD written = 0;
     (void)WriteFile(GetStdHandle(STD_ERROR_HANDLE), warning, static_cast<DWORD>(std::strlen(warning)), &written, nullptr);
-#endif
   }
 }
 inline Status install_hooks() noexcept {
@@ -234,8 +259,6 @@ inline Status install_hooks() noexcept {
   }
   return {};
 }
-
-#if defined(_WIN32)
 inline Status win(Code code) noexcept { return {code, static_cast<std::uint32_t>(GetLastError())}; }
 inline bool path(char* dst, const char* base, const char* leaf) noexcept {
   const auto a = std::strlen(base), b = std::strlen(leaf);
@@ -336,42 +359,17 @@ inline Status close_handle(HANDLE& h, bool inject = false) noexcept {
 #endif
   return {};
 }
-inline Status transfer(Control& c, HANDLE file, unsigned char* bytes, std::uint64_t length,
-                       bool writing, bool data) noexcept {
-  std::uint64_t at = 0;
-  while (at < length) {
-    auto take = (length - at > (1u << 30)) ? std::uint64_t(1u << 30) : length - at;
-#ifdef BLADE_PRIVATE_SPOOL_TESTING
-    if (data) {
-      const auto done = writing ? c.counters.data_written : c.counters.data_read;
-      const auto error = writing ? testing::faults.write_error_at : testing::faults.read_error_at;
-      const auto zero = writing ? testing::faults.zero_write_at : testing::faults.zero_read_at;
-      if (done >= error) return {writing ? Code::write : Code::read};
-      if (done >= zero) return {Code::zero_progress};
-      if (take > error - done) take = error - done;
-      if (take > zero - done) take = zero - done;
-      if (take > testing::faults.max_transfer) take = testing::faults.max_transfer;
-      if (!take) return {Code::zero_progress};
-    }
-#endif
-    DWORD transferred = 0;
-    const BOOL ok = writing ? WriteFile(file, bytes + at, static_cast<DWORD>(take), &transferred, nullptr)
-                            : ReadFile(file, bytes + at, static_cast<DWORD>(take), &transferred, nullptr);
-    if (!ok) return win(writing ? Code::write : Code::read);
-    if (!transferred) return {Code::zero_progress};
-    if (transferred > take) return {Code::integrity};
-    at += transferred;
-    if (!data && writing && at > c.counters.logical_disk_high_water)
-      c.counters.logical_disk_high_water = at; // Manifest exists before data.
-    if (data) {
-      if (writing) { c.counters.data_written += transferred;
-        const auto high = manifest_bytes + c.counters.data_written;
-        if (high > c.counters.logical_disk_high_water) c.counters.logical_disk_high_water = high;
-      } else c.counters.data_read += transferred;
-    }
-  }
-  return {};
+// One native read or write of at most 1 GiB; `moved` is what it transferred.
+inline bool transfer_once(HANDLE file, unsigned char* bytes, std::uint64_t take, bool writing, std::uint64_t& moved) noexcept {
+  DWORD transferred = 0;
+  const BOOL ok = writing ? WriteFile(file, bytes, static_cast<DWORD>(take), &transferred, nullptr)
+                          : ReadFile(file, bytes, static_cast<DWORD>(take), &transferred, nullptr);
+  moved = transferred; return ok != 0;
 }
+inline std::uint32_t last_error() noexcept { return static_cast<std::uint32_t>(GetLastError()); }
+using native_file = HANDLE;
+inline Status transfer(Control& c, native_file file, unsigned char* bytes, std::uint64_t length,
+                       bool writing, bool data) noexcept;
 inline Status flush(HANDLE file, bool inject) noexcept {
 #ifdef BLADE_PRIVATE_SPOOL_TESTING
   if (inject && testing::faults.flush) return {Code::flush};
@@ -392,11 +390,7 @@ inline HANDLE create_file(const char* p) noexcept {
 inline HANDLE read_file(const char* p) noexcept {
   return CreateFileA(p, GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
 }
-inline void header(Control& c, unsigned char* h) noexcept {
-  std::memset(h, 0, header_bytes); std::memcpy(h, "BLSP001", 7);
-  put(h + 8, 1); put(h + 16, c.n); put(h + 24, c.b); put(h + 32, c.plan.blocks);
-  put(h + 40, c.axis); put(h + 48, c.nonce[0]); put(h + 56, c.nonce[1]); put(h + 64, crc(h, 64));
-}
+inline void header(Control& c, unsigned char* h) noexcept;
 inline void manifest(Control& c, unsigned char* h) noexcept {
   std::memset(h, 0, manifest_bytes); std::memcpy(h, "BLSPMAN1", 8);
   put(h + 8, 1); put(h + 16, c.pid); put(h + 24, c.start);
@@ -578,151 +572,31 @@ inline Status begin_native(const Grant& g) noexcept {
   if (!s) { fail(c, s.code, s.os_error); (void)cleanup(); }
   return s;
 }
-inline Status append(std::uint64_t generation, const double* values, std::uint64_t count) noexcept {
-  if (!matches(generation) || active.phase != Phase::writing) return {Code::state};
-  auto& c = active;
-  const auto expected = c.n - c.origin < c.b ? c.n - c.origin : c.b;
-  if (!values || !count || count != expected) return fail(c, Code::state);
-  for (std::uint64_t i = 0; i < count; ++i) {
-    std::uint64_t bits = 0; std::memcpy(&bits, values + i, 8); put(c.buffer + i * 8, bits);
-  }
-  unsigned char h[block_header_bytes] = {};
-  put(h, c.sequence); put(h + 8, c.origin); put(h + 16, count); put(h + 24, count * 8);
-  put(h + 32, c.nonce[0]); put(h + 40, c.nonce[1]); put(h + 48, crc(c.buffer, static_cast<std::size_t>(count * 8)));
-  put(h + 56, crc(h, 56));
-  auto s = transfer(c, c.file, h, block_header_bytes, true, true);
-  if (s) s = transfer(c, c.file, c.buffer, count * 8, true, true);
-  if (!s) return fail(c, s.code, s.os_error);
-  c.rolling = crc(c.buffer, static_cast<std::size_t>(count * 8), c.rolling);
-  c.origin += count; ++c.sequence; c.counters.payload_written += count * 8; return {};
-}
-inline Status seal(std::uint64_t generation) noexcept {
-  if (!matches(generation) || active.phase != Phase::writing) return {Code::state};
-  auto& c = active;
-  if (c.origin != c.n || c.sequence != c.plan.blocks) return fail(c, Code::state);
-  unsigned char f[footer_bytes] = {}; std::memcpy(f, "BLEND001", 8);
-  put(f + 8, c.n); put(f + 16, c.sequence); put(f + 24, c.n * 8); put(f + 32, c.rolling);
-  put(f + 40, c.nonce[0]); put(f + 48, c.nonce[1]); put(f + 56, crc(f, 56));
-  auto s = transfer(c, c.file, f, footer_bytes, true, true);
-  if (s) s = flush(c.file, true);
-  if (s && !exact_size(c.file, c.plan.file_bytes)) s = {Code::integrity};
-  const auto closed = close_handle(c.file, true); if (s) s = closed;
-  if (!s) return fail(c, s.code, s.os_error);
-  c.phase = Phase::sealed; return {};
-}
-inline Status open_reader(std::uint64_t generation) noexcept {
-  if (!matches(generation) || active.phase != Phase::sealed) return {Code::state};
-  auto& c = active; c.file = read_file(c.data);
-  if (c.file == INVALID_HANDLE_VALUE) return fail(c, Code::open, GetLastError());
+// The sealed file is closed, then reopened read-only and identified again.
+inline Status close_sealed(Control& c) noexcept { return close_handle(c.file, true); }
+inline Status reopen(Control& c) noexcept {
+  c.file = read_file(c.data);
+  if (c.file == INVALID_HANDLE_VALUE) return {Code::open, last_error()};
   std::uint64_t volume = 0, id = 0;
   if (!identity(c.file, volume, id, false) || volume != c.data_volume || id != c.data_id
       || !same_directory(c.root_handle, c.root, c.root_volume, c.root_id)
-      || !same_directory(c.directory_handle, c.directory, c.run_volume, c.run_id)) return fail(c, Code::ownership);
-  if (!exact_size(c.file, c.plan.file_bytes)) return fail(c, Code::integrity);
-  unsigned char expected[header_bytes] = {}, actual[header_bytes] = {}; header(c, expected);
-  auto s = transfer(c, c.file, actual, header_bytes, false, true);
-  if (!s) return fail(c, s.code, s.os_error);
-  if (std::memcmp(actual, expected, header_bytes)) return fail(c, Code::integrity);
-  c.origin = 0; c.sequence = 0; c.rolling = 0; c.phase = Phase::reading; return {};
+      || !same_directory(c.directory_handle, c.directory, c.run_volume, c.run_id)) return {Code::ownership};
+  return {};
 }
-inline Status next(std::uint64_t generation, double* values, std::uint64_t capacity, std::uint64_t& count) noexcept {
-  count = 0;
-  if (!matches(generation) || active.phase != Phase::reading) return {Code::state};
-  auto& c = active;
-  if (c.random) return fail(c, Code::state); // one replay mode per generation
-  if (c.origin == c.n) {
-    unsigned char f[footer_bytes] = {};
-    auto s = transfer(c, c.file, f, footer_bytes, false, true);
-    if (!s) return fail(c, s.code, s.os_error);
-    if (std::memcmp(f, "BLEND001", 8) || get(f + 8) != c.n || get(f + 16) != c.sequence
-        || get(f + 24) != c.n * 8 || get(f + 32) != c.rolling || get(f + 40) != c.nonce[0]
-        || get(f + 48) != c.nonce[1] || get(f + 56) != crc(f, 56) || !exact_size(c.file, c.plan.file_bytes))
-      return fail(c, Code::integrity);
-    unsigned char byte = 0; DWORD got = 0;
-    if (!ReadFile(c.file, &byte, 1, &got, nullptr)) return fail(c, Code::read, GetLastError());
-    if (got) return fail(c, Code::integrity);
-    c.phase = Phase::checked; return {};
-  }
-  const auto length = c.n - c.origin < c.b ? c.n - c.origin : c.b;
-  if (!values || capacity < length) return fail(c, Code::state);
-  unsigned char h[block_header_bytes] = {};
-  auto s = transfer(c, c.file, h, block_header_bytes, false, true);
-  if (!s) return fail(c, s.code, s.os_error);
-  if (get(h) != c.sequence || get(h + 8) != c.origin || get(h + 16) != length
-      || get(h + 24) != length * 8 || get(h + 32) != c.nonce[0] || get(h + 40) != c.nonce[1]
-      || get(h + 56) != crc(h, 56)) return fail(c, Code::integrity);
-  s = transfer(c, c.file, c.buffer, length * 8, false, true);
-  if (!s) return fail(c, s.code, s.os_error);
-  if (get(h + 48) != crc(c.buffer, static_cast<std::size_t>(length * 8))) return fail(c, Code::integrity);
-  for (std::uint64_t i = 0; i < length; ++i) {
-    const auto bits = get(c.buffer + i * 8); std::memcpy(values + i, &bits, 8);
-  }
-  c.rolling = crc(c.buffer, static_cast<std::size_t>(length * 8), c.rolling);
-  c.origin += length; ++c.sequence; c.counters.payload_read += length * 8; count = length; return {};
-}
-// RANDOM-ACCESS REPLAY (round 4 wave 4 D1, the external sort's bounded-fan-in
-// merge): block k of the sealed file, read at its arithmetic offset (fixed-width
-// regular blocks: header + k * (block header + 8 b)), its header validated
-// against (k, k * b, length, nonce, header CRC) and its payload against the
-// block CRC. Only before any sequential next(); the two modes never mix.
-inline Status read_block(std::uint64_t generation, std::uint64_t k, double* values,
-                         std::uint64_t capacity, std::uint64_t& count) noexcept {
-  count = 0;
-  if (!matches(generation) || active.phase != Phase::reading) return {Code::state};
-  auto& c = active;
-  if (c.origin != 0 || c.sequence != 0 || k >= c.plan.blocks) return fail(c, Code::state);
-  const auto origin = k * c.b;
-  const auto length = c.n - origin < c.b ? c.n - origin : c.b;
-  if (!values || capacity < length) return fail(c, Code::state);
-  std::uint64_t at = 0, stride = 0;
-  if (!add(block_header_bytes, c.b * 8, stride) || !mul(k, stride, at) || !add(at, header_bytes, at)
-      || at > std::uint64_t(INT64_MAX)) return fail(c, Code::overflow);
+inline bool seek(native_file file, std::uint64_t at) noexcept {
   LARGE_INTEGER position{}; position.QuadPart = static_cast<LONGLONG>(at);
-  if (!SetFilePointerEx(c.file, position, nullptr, FILE_BEGIN)) return fail(c, Code::read, GetLastError());
-  unsigned char h[block_header_bytes] = {};
-  auto s = transfer(c, c.file, h, block_header_bytes, false, true);
-  if (!s) return fail(c, s.code, s.os_error);
-  if (get(h) != k || get(h + 8) != origin || get(h + 16) != length
-      || get(h + 24) != length * 8 || get(h + 32) != c.nonce[0] || get(h + 40) != c.nonce[1]
-      || get(h + 56) != crc(h, 56)) return fail(c, Code::integrity);
-  s = transfer(c, c.file, c.buffer, length * 8, false, true);
-  if (!s) return fail(c, s.code, s.os_error);
-  if (get(h + 48) != crc(c.buffer, static_cast<std::size_t>(length * 8))) return fail(c, Code::integrity);
-  for (std::uint64_t i = 0; i < length; ++i) {
-    const auto bits = get(c.buffer + i * 8); std::memcpy(values + i, &bits, 8);
-  }
-  c.random = true; ++c.random_count; c.random_sum += k; c.random_sq += k * k;
-  c.counters.payload_read += length * 8; count = length; return {};
+  return SetFilePointerEx(file, position, nullptr, FILE_BEGIN) != 0;
 }
-// The random replay's close: every block read exactly once (count, index sum
-// and square sum -- a backstop; the merge reads each run's blocks in order by
-// construction), then the footer (all fields but the ORDER-DEPENDENT rolling
-// CRC, which only a sequential replay can recompute; every block's own CRC was
-// checked) and EOF. Leaves the phase `checked`, so finish() retires the scratch.
-inline Status finish_random(std::uint64_t generation) noexcept {
-  if (!matches(generation) || active.phase != Phase::reading) return {Code::state};
-  auto& c = active;
-  if (!c.random && c.plan.blocks != 0) return fail(c, Code::state);
-  std::uint64_t es = 0, eq = 0;
-  for (std::uint64_t k = 0; k < c.plan.blocks; ++k) { es += k; eq += k * k; }
-  if (c.random_count != c.plan.blocks || c.random_sum != es || c.random_sq != eq) return fail(c, Code::integrity);
-  std::uint64_t at = 0, headers = 0, payload = 0;
-  if (!mul(c.plan.blocks, block_header_bytes, headers) || !mul(c.n, 8, payload)
-      || !add(header_bytes, headers, at) || !add(at, payload, at) || at > std::uint64_t(INT64_MAX)) return fail(c, Code::overflow);
-  LARGE_INTEGER position{}; position.QuadPart = static_cast<LONGLONG>(at);
-  if (!SetFilePointerEx(c.file, position, nullptr, FILE_BEGIN)) return fail(c, Code::read, GetLastError());
-  unsigned char f[footer_bytes] = {};
-  auto s = transfer(c, c.file, f, footer_bytes, false, true);
-  if (!s) return fail(c, s.code, s.os_error);
-  if (std::memcmp(f, "BLEND001", 8) || get(f + 8) != c.n || get(f + 16) != c.plan.blocks
-      || get(f + 24) != c.n * 8 || get(f + 40) != c.nonce[0]
-      || get(f + 48) != c.nonce[1] || get(f + 56) != crc(f, 56) || !exact_size(c.file, c.plan.file_bytes))
-    return fail(c, Code::integrity);
-  unsigned char byte = 0; DWORD got = 0;
-  if (!ReadFile(c.file, &byte, 1, &got, nullptr)) return fail(c, Code::read, GetLastError());
-  if (got) return fail(c, Code::integrity);
-  c.phase = Phase::checked; return {};
+#ifdef BLADE_PRIVATE_SPOOL_TESTING
+inline bool flip_byte(Control& c, std::uint64_t at) noexcept { // of the sealed, closed file
+  std::FILE* f = std::fopen(c.data, "r+b");
+  if (!f) return false;
+  bool ok = std::fseek(f, static_cast<long>(at), SEEK_SET) == 0;
+  const int byte = ok ? std::fgetc(f) : EOF;
+  ok = byte != EOF && std::fseek(f, static_cast<long>(at), SEEK_SET) == 0 && std::fputc(byte ^ 0xff, f) != EOF;
+  return std::fclose(f) == 0 && ok;
 }
+#endif
 inline Status owner_dead(Control& c) noexcept {
 #ifdef BLADE_PRIVATE_SPOOL_TESTING
   if (testing::faults.owner_unknown) return {Code::uncertain};
@@ -811,6 +685,170 @@ inline Status recover(const Grant& grant, const char* name) noexcept {
   }
   return s;
 }
+#elif defined(__linux__)
+using native_file = int;
+static_assert(sizeof(off_t) == 8, "the private spool needs 64-bit file offsets");
+inline std::uint32_t last_error() noexcept { return static_cast<std::uint32_t>(errno); }
+inline bool transfer_once(int file, unsigned char* bytes, std::uint64_t take, bool writing, std::uint64_t& moved) noexcept {
+  ssize_t n;
+  do n = writing ? ::write(file, bytes, static_cast<std::size_t>(take)) : ::read(file, bytes, static_cast<std::size_t>(take));
+  while (n < 0 && errno == EINTR);
+  moved = n < 0 ? 0 : static_cast<std::uint64_t>(n); return n >= 0;
+}
+inline Status transfer(Control& c, native_file file, unsigned char* bytes, std::uint64_t length,
+                       bool writing, bool data) noexcept;
+inline void header(Control& c, unsigned char* h) noexcept;
+// close() frees the descriptor whatever it answers, so it is never retried.
+inline Status close_handle(int& h) noexcept {
+  if (h < 0) return {};
+  const int answer = ::close(h); h = -1;
+  return answer == 0 || errno == EINTR ? Status{} : Status{Code::close, last_error()};
+}
+// No fsync: only this process ever reads the file, through the page cache or
+// from the disk, and a block a failed write-back lost fails its checksum.
+inline Status flush(int, bool inject) noexcept {
+#ifdef BLADE_PRIVATE_SPOOL_TESTING
+  if (inject && testing::faults.flush) return {Code::flush};
+#else
+  (void)inject;
+#endif
+  return {};
+}
+inline bool exact_size(int file, std::uint64_t size) noexcept {
+  const off_t here = ::lseek(file, 0, SEEK_CUR), end = ::lseek(file, 0, SEEK_END);
+  return here >= 0 && end >= 0 && ::lseek(file, here, SEEK_SET) == here && std::uint64_t(end) == size;
+}
+inline bool seek(int file, std::uint64_t at) noexcept {
+  return ::lseek(file, static_cast<off_t>(at), SEEK_SET) == static_cast<off_t>(at);
+}
+// A nameless file cannot be opened again: the one descriptor is the ownership,
+// so it stays open through the replay.
+inline Status close_sealed(Control&) noexcept {
+#ifdef BLADE_PRIVATE_SPOOL_TESTING
+  if (testing::faults.close) return {Code::close};
+#endif
+  return {};
+}
+inline Status reopen(Control& c) noexcept { return seek(c.file, 0) ? Status{} : Status{Code::open, last_error()}; }
+#ifdef BLADE_PRIVATE_SPOOL_TESTING
+inline bool flip_byte(Control& c, std::uint64_t at) noexcept {
+  unsigned char byte = 0;
+  if (::pread(c.file, &byte, 1, static_cast<off_t>(at)) != 1) return false;
+  byte ^= 0xff; return ::pwrite(c.file, &byte, 1, static_cast<off_t>(at)) == 1;
+}
+#endif
+// Where the scratch would not be what the grant says: storage that is memory
+// (the spool exists to spare it), or a file system that is remote or run by
+// another process, where the file may outlive this one.
+inline const char* refused_storage(int directory) noexcept {
+  struct statfs info;
+  if (::fstatfs(directory, &info) != 0) return "storage that cannot be identified";
+  switch (static_cast<std::uint32_t>(info.f_type)) {
+    case 0x01021994u: case 0x858458f6u: return "a memory file system (tmpfs)";
+    case 0x00006969u: case 0x0000517bu: case 0xfe534d42u: case 0xff534d42u: case 0x00c36400u:
+    case 0x0bd00bd0u: case 0x47504653u: case 0x5346414fu: case 0x73757245u: case 0x01021997u:
+      return "a network file system";
+    case 0x65735546u: return "a FUSE file system";
+    default: return nullptr;
+  }
+}
+// The root, opened one component at a time from `/`: no symbolic link, `.`,
+// `..` or empty component is followed or normalized.
+inline Status root_open(Control& c, const char* root) noexcept {
+  std::size_t n = 0;
+  if (!root) return {Code::root};
+  for (; n < path_capacity && root[n]; ++n)
+    if (static_cast<unsigned char>(root[n]) < 32 || static_cast<unsigned char>(root[n]) > 126) return {Code::root};
+  if (n < 1 || n >= path_capacity || root[0] != '/') return {Code::root};
+  if (n > 1 && root[n - 1] == '/') --n;
+  std::memcpy(c.root, root, n); c.root[n] = 0;
+  c.root_handle = ::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (c.root_handle < 0) return {Code::root, last_error()};
+  for (std::size_t at = 1; at < n;) {
+    char leaf[path_capacity] = {};
+    std::size_t end = at;
+    while (end < n && root[end] != '/') ++end;
+    std::memcpy(leaf, root + at, end - at);
+    if (!leaf[0] || !std::strcmp(leaf, ".") || !std::strcmp(leaf, "..")) return {Code::root};
+    const int next = ::openat(c.root_handle, leaf, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (next < 0) return {Code::root, last_error()};
+    (void)close_handle(c.root_handle); c.root_handle = next;
+    at = end + 1;
+  }
+  if (const char* why = refused_storage(c.root_handle)) {
+    std::fprintf(stderr, "private spool: the granted root %s is on %s; grant a directory on a local disk\n", c.root, why);
+    return {Code::unsupported, EOPNOTSUPP};
+  }
+  return {};
+}
+inline Status create_nameless(Control& c) noexcept {
+  bool nameless = true;
+#ifdef BLADE_PRIVATE_SPOOL_TESTING
+  nameless = !testing::faults.no_nameless_open;
+#endif
+  if (nameless) {
+    c.file = ::openat(c.root_handle, ".", O_TMPFILE | O_RDWR | O_EXCL | O_CLOEXEC, 0600);
+    if (c.file >= 0) return {};
+    // What a kernel or file system without O_TMPFILE answers.
+    if (errno != EOPNOTSUPP && errno != EISDIR && errno != ENOENT && errno != EINVAL) return {Code::create, last_error()};
+  }
+  // Created under a name that must be new, and unlinked while still empty.
+  std::snprintf(c.name, sizeof c.name, "blade-spool-v1-%016llx%016llx",
+                static_cast<unsigned long long>(c.nonce[0]), static_cast<unsigned long long>(c.nonce[1]));
+  c.file = ::openat(c.root_handle, c.name, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (c.file < 0) return {Code::create, last_error()};
+  if (::unlinkat(c.root_handle, c.name, 0) != 0) return {Code::remove, last_error()};
+  return {};
+}
+// Closing the file is what frees it. Everything is retired whatever close
+// answers, so no owner is ever left pending here.
+inline Status cleanup() noexcept {
+  if (active.phase == Phase::idle) return {};
+  auto status = close_handle(active.file);
+  const auto root = close_handle(active.root_handle); if (status) status = root;
+#ifdef BLADE_PRIVATE_SPOOL_TESTING
+  if (status && testing::faults.lock_close_after_success) status = {Code::close};
+#endif
+  delete[] active.buffer; active.buffer = nullptr;
+  active.cleanup_status = status; last_cleanup = status;
+  if (!status && active.primary) active.primary = status;
+  active.phase = Phase::idle;
+  return status;
+}
+inline Status begin_native(const Grant& g) noexcept {
+  if (active.phase != Phase::idle) return {Code::busy};
+  Plan p; auto s = plan(g, p); if (!s) return s;
+  if (next_generation == UINT64_MAX) return {Code::overflow};
+  active = Control{}; auto& c = active;
+  c.generation = ++next_generation; c.phase = Phase::writing;
+  c.n = g.cells; c.b = g.block_cells; c.axis = g.axis; c.plan = p;
+  c.counters.workspace_capacity = p.workspace_bytes;
+  c.counters.available = true;
+  c.pid = static_cast<std::uint64_t>(::getpid());
+  struct timespec now{};
+  if (::clock_gettime(CLOCK_REALTIME, &now) != 0) s = {Code::unsupported, last_error()};
+  c.start = static_cast<std::uint64_t>(now.tv_sec) * UINT64_C(1000000000) + static_cast<std::uint64_t>(now.tv_nsec);
+  c.nonce[0] = c.start; c.nonce[1] = (c.pid << 32) ^ c.generation;
+  if (s) s = root_open(c, g.root);
+  if (s) {
+#ifdef BLADE_PRIVATE_SPOOL_TESTING
+    if (testing::faults.allocation) s = {Code::allocation};
+#endif
+  }
+  if (s) {
+    c.buffer = new (std::nothrow) unsigned char[static_cast<std::size_t>(c.b * 8)];
+    if (!c.buffer) s = {Code::allocation};
+  }
+  if (s) s = create_nameless(c);
+  if (s) {
+    unsigned char h[header_bytes] = {}; header(c, h);
+    s = transfer(c, c.file, h, header_bytes, true, true);
+  }
+  if (!s) { fail(c, s.code, s.os_error); (void)cleanup(); }
+  return s;
+}
+// Nothing outlives its process, so there is never anything to recover.
+inline Status recover(const Grant&, const char*) noexcept { return {Code::unsupported}; }
 #else
 inline Status cleanup() noexcept { return {}; }
 inline Status begin_native(const Grant&) noexcept { return {Code::unsupported}; }
@@ -821,6 +859,188 @@ inline Status next(std::uint64_t, double*, std::uint64_t, std::uint64_t& n) noex
 inline Status read_block(std::uint64_t, std::uint64_t, double*, std::uint64_t, std::uint64_t& n) noexcept { n = 0; return {Code::unsupported}; }
 inline Status finish_random(std::uint64_t) noexcept { return {Code::unsupported}; }
 inline Status recover(const Grant&, const char*) noexcept { return {Code::unsupported}; }
+#endif
+
+#ifdef BLADE_PRIVATE_SPOOL_NATIVE
+// ---- the file format, over either layer's primitives ----
+inline Status transfer(Control& c, native_file file, unsigned char* bytes, std::uint64_t length,
+                       bool writing, bool data) noexcept {
+  std::uint64_t at = 0;
+  while (at < length) {
+    auto take = (length - at > (1u << 30)) ? std::uint64_t(1u << 30) : length - at;
+#ifdef BLADE_PRIVATE_SPOOL_TESTING
+    if (data) {
+      const auto done = writing ? c.counters.data_written : c.counters.data_read;
+      const auto error = writing ? testing::faults.write_error_at : testing::faults.read_error_at;
+      const auto zero = writing ? testing::faults.zero_write_at : testing::faults.zero_read_at;
+      if (done >= error) return {writing ? Code::write : Code::read};
+      if (done >= zero) return {Code::zero_progress};
+      if (take > error - done) take = error - done;
+      if (take > zero - done) take = zero - done;
+      if (take > testing::faults.max_transfer) take = testing::faults.max_transfer;
+      if (!take) return {Code::zero_progress};
+    }
+#endif
+    std::uint64_t transferred = 0;
+    if (!transfer_once(file, bytes + at, take, writing, transferred)) return {writing ? Code::write : Code::read, last_error()};
+    if (!transferred) return {Code::zero_progress};
+    if (transferred > take) return {Code::integrity};
+    at += transferred;
+    if (!data && writing && at > c.counters.logical_disk_high_water)
+      c.counters.logical_disk_high_water = at; // Manifest exists before data.
+    if (data) {
+      if (writing) { c.counters.data_written += transferred;
+        const auto high = manifest_bytes + c.counters.data_written;
+        if (high > c.counters.logical_disk_high_water) c.counters.logical_disk_high_water = high;
+      } else c.counters.data_read += transferred;
+    }
+  }
+  return {};
+}
+inline void header(Control& c, unsigned char* h) noexcept {
+  std::memset(h, 0, header_bytes); std::memcpy(h, "BLSP001", 7);
+  put(h + 8, 1); put(h + 16, c.n); put(h + 24, c.b); put(h + 32, c.plan.blocks);
+  put(h + 40, c.axis); put(h + 48, c.nonce[0]); put(h + 56, c.nonce[1]); put(h + 64, crc(h, 64));
+}
+inline Status append(std::uint64_t generation, const double* values, std::uint64_t count) noexcept {
+  if (!matches(generation) || active.phase != Phase::writing) return {Code::state};
+  auto& c = active;
+  const auto expected = c.n - c.origin < c.b ? c.n - c.origin : c.b;
+  if (!values || !count || count != expected) return fail(c, Code::state);
+  for (std::uint64_t i = 0; i < count; ++i) {
+    std::uint64_t bits = 0; std::memcpy(&bits, values + i, 8); put(c.buffer + i * 8, bits);
+  }
+  unsigned char h[block_header_bytes] = {};
+  put(h, c.sequence); put(h + 8, c.origin); put(h + 16, count); put(h + 24, count * 8);
+  put(h + 32, c.nonce[0]); put(h + 40, c.nonce[1]); put(h + 48, crc(c.buffer, static_cast<std::size_t>(count * 8)));
+  put(h + 56, crc(h, 56));
+  auto s = transfer(c, c.file, h, block_header_bytes, true, true);
+  if (s) s = transfer(c, c.file, c.buffer, count * 8, true, true);
+  if (!s) return fail(c, s.code, s.os_error);
+  c.rolling = crc(c.buffer, static_cast<std::size_t>(count * 8), c.rolling);
+  c.origin += count; ++c.sequence; c.counters.payload_written += count * 8; return {};
+}
+inline Status seal(std::uint64_t generation) noexcept {
+  if (!matches(generation) || active.phase != Phase::writing) return {Code::state};
+  auto& c = active;
+  if (c.origin != c.n || c.sequence != c.plan.blocks) return fail(c, Code::state);
+  unsigned char f[footer_bytes] = {}; std::memcpy(f, "BLEND001", 8);
+  put(f + 8, c.n); put(f + 16, c.sequence); put(f + 24, c.n * 8); put(f + 32, c.rolling);
+  put(f + 40, c.nonce[0]); put(f + 48, c.nonce[1]); put(f + 56, crc(f, 56));
+  auto s = transfer(c, c.file, f, footer_bytes, true, true);
+  if (s) s = flush(c.file, true);
+  if (s && !exact_size(c.file, c.plan.file_bytes)) s = {Code::integrity};
+  const auto closed = close_sealed(c); if (s) s = closed;
+  if (!s) return fail(c, s.code, s.os_error);
+  c.phase = Phase::sealed; return {};
+}
+inline Status open_reader(std::uint64_t generation) noexcept {
+  if (!matches(generation) || active.phase != Phase::sealed) return {Code::state};
+  auto& c = active; auto s = reopen(c);
+  if (!s) return fail(c, s.code, s.os_error);
+  if (!exact_size(c.file, c.plan.file_bytes)) return fail(c, Code::integrity);
+  unsigned char expected[header_bytes] = {}, actual[header_bytes] = {}; header(c, expected);
+  s = transfer(c, c.file, actual, header_bytes, false, true);
+  if (!s) return fail(c, s.code, s.os_error);
+  if (std::memcmp(actual, expected, header_bytes)) return fail(c, Code::integrity);
+  c.origin = 0; c.sequence = 0; c.rolling = 0; c.phase = Phase::reading; return {};
+}
+inline Status next(std::uint64_t generation, double* values, std::uint64_t capacity, std::uint64_t& count) noexcept {
+  count = 0;
+  if (!matches(generation) || active.phase != Phase::reading) return {Code::state};
+  auto& c = active;
+  if (c.random) return fail(c, Code::state); // one replay mode per generation
+  if (c.origin == c.n) {
+    unsigned char f[footer_bytes] = {};
+    auto s = transfer(c, c.file, f, footer_bytes, false, true);
+    if (!s) return fail(c, s.code, s.os_error);
+    if (std::memcmp(f, "BLEND001", 8) || get(f + 8) != c.n || get(f + 16) != c.sequence
+        || get(f + 24) != c.n * 8 || get(f + 32) != c.rolling || get(f + 40) != c.nonce[0]
+        || get(f + 48) != c.nonce[1] || get(f + 56) != crc(f, 56) || !exact_size(c.file, c.plan.file_bytes))
+      return fail(c, Code::integrity);
+    unsigned char byte = 0; std::uint64_t got = 0;
+    if (!transfer_once(c.file, &byte, 1, false, got)) return fail(c, Code::read, last_error());
+    if (got) return fail(c, Code::integrity);
+    c.phase = Phase::checked; return {};
+  }
+  const auto length = c.n - c.origin < c.b ? c.n - c.origin : c.b;
+  if (!values || capacity < length) return fail(c, Code::state);
+  unsigned char h[block_header_bytes] = {};
+  auto s = transfer(c, c.file, h, block_header_bytes, false, true);
+  if (!s) return fail(c, s.code, s.os_error);
+  if (get(h) != c.sequence || get(h + 8) != c.origin || get(h + 16) != length
+      || get(h + 24) != length * 8 || get(h + 32) != c.nonce[0] || get(h + 40) != c.nonce[1]
+      || get(h + 56) != crc(h, 56)) return fail(c, Code::integrity);
+  s = transfer(c, c.file, c.buffer, length * 8, false, true);
+  if (!s) return fail(c, s.code, s.os_error);
+  if (get(h + 48) != crc(c.buffer, static_cast<std::size_t>(length * 8))) return fail(c, Code::integrity);
+  for (std::uint64_t i = 0; i < length; ++i) {
+    const auto bits = get(c.buffer + i * 8); std::memcpy(values + i, &bits, 8);
+  }
+  c.rolling = crc(c.buffer, static_cast<std::size_t>(length * 8), c.rolling);
+  c.origin += length; ++c.sequence; c.counters.payload_read += length * 8; count = length; return {};
+}
+// RANDOM-ACCESS REPLAY (round 4 wave 4 D1, the external sort's bounded-fan-in
+// merge): block k of the sealed file, read at its arithmetic offset (fixed-width
+// regular blocks: header + k * (block header + 8 b)), its header validated
+// against (k, k * b, length, nonce, header CRC) and its payload against the
+// block CRC. Only before any sequential next(); the two modes never mix.
+inline Status read_block(std::uint64_t generation, std::uint64_t k, double* values,
+                         std::uint64_t capacity, std::uint64_t& count) noexcept {
+  count = 0;
+  if (!matches(generation) || active.phase != Phase::reading) return {Code::state};
+  auto& c = active;
+  if (c.origin != 0 || c.sequence != 0 || k >= c.plan.blocks) return fail(c, Code::state);
+  const auto origin = k * c.b;
+  const auto length = c.n - origin < c.b ? c.n - origin : c.b;
+  if (!values || capacity < length) return fail(c, Code::state);
+  std::uint64_t at = 0, stride = 0;
+  if (!add(block_header_bytes, c.b * 8, stride) || !mul(k, stride, at) || !add(at, header_bytes, at)
+      || at > std::uint64_t(INT64_MAX)) return fail(c, Code::overflow);
+  if (!seek(c.file, at)) return fail(c, Code::read, last_error());
+  unsigned char h[block_header_bytes] = {};
+  auto s = transfer(c, c.file, h, block_header_bytes, false, true);
+  if (!s) return fail(c, s.code, s.os_error);
+  if (get(h) != k || get(h + 8) != origin || get(h + 16) != length
+      || get(h + 24) != length * 8 || get(h + 32) != c.nonce[0] || get(h + 40) != c.nonce[1]
+      || get(h + 56) != crc(h, 56)) return fail(c, Code::integrity);
+  s = transfer(c, c.file, c.buffer, length * 8, false, true);
+  if (!s) return fail(c, s.code, s.os_error);
+  if (get(h + 48) != crc(c.buffer, static_cast<std::size_t>(length * 8))) return fail(c, Code::integrity);
+  for (std::uint64_t i = 0; i < length; ++i) {
+    const auto bits = get(c.buffer + i * 8); std::memcpy(values + i, &bits, 8);
+  }
+  c.random = true; ++c.random_count; c.random_sum += k; c.random_sq += k * k;
+  c.counters.payload_read += length * 8; count = length; return {};
+}
+// The random replay's close: every block read exactly once (count, index sum
+// and square sum -- a backstop; the merge reads each run's blocks in order by
+// construction), then the footer (all fields but the ORDER-DEPENDENT rolling
+// CRC, which only a sequential replay can recompute; every block's own CRC was
+// checked) and EOF. Leaves the phase `checked`, so finish() retires the scratch.
+inline Status finish_random(std::uint64_t generation) noexcept {
+  if (!matches(generation) || active.phase != Phase::reading) return {Code::state};
+  auto& c = active;
+  if (!c.random && c.plan.blocks != 0) return fail(c, Code::state);
+  std::uint64_t es = 0, eq = 0;
+  for (std::uint64_t k = 0; k < c.plan.blocks; ++k) { es += k; eq += k * k; }
+  if (c.random_count != c.plan.blocks || c.random_sum != es || c.random_sq != eq) return fail(c, Code::integrity);
+  std::uint64_t at = 0, headers = 0, payload = 0;
+  if (!mul(c.plan.blocks, block_header_bytes, headers) || !mul(c.n, 8, payload)
+      || !add(header_bytes, headers, at) || !add(at, payload, at) || at > std::uint64_t(INT64_MAX)) return fail(c, Code::overflow);
+  if (!seek(c.file, at)) return fail(c, Code::read, last_error());
+  unsigned char f[footer_bytes] = {};
+  auto s = transfer(c, c.file, f, footer_bytes, false, true);
+  if (!s) return fail(c, s.code, s.os_error);
+  if (std::memcmp(f, "BLEND001", 8) || get(f + 8) != c.n || get(f + 16) != c.plan.blocks
+      || get(f + 24) != c.n * 8 || get(f + 40) != c.nonce[0]
+      || get(f + 48) != c.nonce[1] || get(f + 56) != crc(f, 56) || !exact_size(c.file, c.plan.file_bytes))
+    return fail(c, Code::integrity);
+  unsigned char byte = 0; std::uint64_t got = 0;
+  if (!transfer_once(c.file, &byte, 1, false, got)) return fail(c, Code::read, last_error());
+  if (got) return fail(c, Code::integrity);
+  c.phase = Phase::checked; return {};
+}
 #endif
 inline void abandon(std::uint64_t generation) noexcept {
   Guard guard;
@@ -927,12 +1147,13 @@ inline std::uint64_t reserved_disk() noexcept {
   return detail::active.phase != Phase::idle ? detail::active.plan.reserved_disk : 0;
 }
 // Explicit recognized directory only. No enumeration/sweep API is provided.
+// `unsupported` where a dead process leaves nothing behind (Linux).
 inline Status recover(const Grant& grant, const char* run_name) noexcept {
   detail::Guard guard; if (!guard) return {Code::busy};
   return detail::recover(grant, run_name);
 }
 inline bool supported() noexcept {
-#if defined(_WIN32)
+#ifdef BLADE_PRIVATE_SPOOL_NATIVE
   return true;
 #else
   return false;

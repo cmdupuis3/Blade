@@ -1,0 +1,10 @@
+// TEST: A Parameter's Function Type States The Length (aborts)
+// Gap G560: the length stands in the type of `f`, and the lambda handed to it
+// states none. The body is generic, so only its copy knows the clash.
+// ABORT: BL8011
+// ABORT: extent mismatch: parameter 1 of the function value is declared with length 3 on axis 1, and the array it is given has another length
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 250.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+function ap(f: Array<Float64 like Idx<3>> -> Float64, v: T^1) -> Float64 = f(v)
+let r = ap(lambda(v) -> reduce(v, (+)), d)

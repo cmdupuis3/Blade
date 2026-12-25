@@ -1,0 +1,12 @@
+// TEST: Array Spelled Like A Recursion Buffer (aborts)
+// ============================================================================
+// G409. `__` prefixes every name the compiler mints, and the author may write it
+// too. A subscript of an array so named was taken for the compiler's own walk and
+// never checked; whose a name is is now read off the program as written.
+// `__ring_z` is how a windowed recurrence names its ring, whose leading
+// coordinate the recurrence owns.
+let ks: Array<Int64 like Idx<2>> = [5, 9]
+let k = ks(0)
+let __ring_z = Float64([1.0, 2.0, 3.0])
+let r = __ring_z(k)
+// ABORT: BL8006

@@ -55,7 +55,7 @@ let internal recordSegmentStreaming (modul: IRModule) : unit =
             let elem =
                 match stripUnits s.VarType.ElemType with
                 | IRTScalar (ETFloat64 | ETInt64) -> Some 8L
-                | IRTScalar (ETFloat32 | ETInt32) -> Some 4L
+                | IRTScalar (ETFloat32 | ETInt32 | ETNat32) -> Some 4L
                 | IRTScalar ETComplex128 -> Some 16L
                 | IRTScalar ETComplex64 -> Some 8L
                 | IRTScalar ETBool -> Some 1L
@@ -106,8 +106,10 @@ let internal recordSegmentStreaming (modul: IRModule) : unit =
                     | IRApplyCombinator info ->
                         (match info.Arrays |> List.tryPick (function IRVar (vid, _) when Map.containsKey vid streamed -> Some (streamed[vid]) | _ -> None) with
                          | Some s ->
+                             // NetCDF metadata gives no chunk edge: its bands are bounded by memory
+                             let block = if s.Provider = "zarr" then "one block of the store's chunk edge" else "one block of rows"
                              decide b.Name Blade.Effects.Applied
-                                 [ $"the elementwise consumer of the streamed variable '{s.VarName}' runs one block of the store's chunk edge at a time (a band of rows above rank 1), each block its own window; nothing else of the variable is ever in memory"
+                                 [ $"the elementwise consumer of the streamed variable '{s.VarName}' runs {block} at a time (a band of rows above rank 1), each block its own window; nothing else of the variable is ever in memory"
                                    materializedBytes s ]
                          | None -> ())
                     | _ -> ()) value

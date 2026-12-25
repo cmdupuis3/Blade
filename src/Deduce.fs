@@ -1443,7 +1443,16 @@ let rec private parityOf (resolver: IRId -> SignParity list option)
                  | _ -> PBottom)
             | _ -> PBottom
     | TExprReduce (arr, kernel, init) ->
+        // The kernel is part of the fold: one that reads the swapped pair
+        // (`reduce(xs, lambda(a, b) -> a + b * y)`) folds another function
+        // after the swap, unless its own body is invariant.
+        let kernelInvariant =
+            not (usesVar pi kernel || usesVar pj kernel)
+            || (match kernel.Kind with
+                | TExprLambda li -> par li.Body = PInv
+                | _ -> false)
         (match par arr, init with
+         | _ when not kernelInvariant -> PBottom
          | PInv, None -> PInv
          | PInv, Some i -> (match par i with PInv -> PInv | _ -> PBottom)
          | PNeg, None when (match kernel.Kind with TExprSection OpAdd -> true | _ -> false) ->
@@ -1928,6 +1937,33 @@ let private exchanges (doms: string list) : int list list =
     if n > 3 then [ same ]
     else perms same |> List.filter (fun p -> List.forall2 (fun (a: int) (b: int) -> doms[a] = doms[b]) p same)
 
+/// Does the node compute in an element `ok` accepts? Its resolved type answers;
+/// where that is still open (a kernel's body before its operands decide its
+/// parameters, a generic body) its operands do: nothing converts implicitly, so
+/// one float operand makes the operation a float one (`(a * 0.5) / b`).
+let rec private computesIn (ok: ElemType -> bool) (resolve: IRType -> IRType) (e: TypedExpr) : bool =
+    StackGuard.check "type checking" e.Span
+    let rec known (t: IRType) =
+        match stripUnits (resolve t) with
+        | IRTScalar et -> Some (ok et)
+        | ArrayElem at -> known at.ElemType
+        | IRTInfer _ -> None
+        | _ -> Some false
+    match known e.Type with
+    | Some answer -> answer
+    | None ->
+        match e.Kind with
+        | TExprLit (LitFloat _) -> ok ETFloat64
+        | TExprBinOp (Elementwise, (OpAdd | OpSub | OpMul | OpDiv | OpMod), l, r) ->
+            computesIn ok resolve l || computesIn ok resolve r
+        | TExprBinOp (Elementwise, OpCaret, x, _) | TExprUnaryOp (OpNeg, x) | TExprArrayNegate x
+        | TExprCompute x | TExprPure x | TExprBlock ([], Some x) -> computesIn ok resolve x
+        | _ -> false
+
+/// Floating-point arithmetic, complex included: such a division cannot fail.
+let computesInFloats (resolve: IRType -> IRType) (e: TypedExpr) : bool =
+    computesIn (function ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 -> true | _ -> false) resolve e
+
 // TAILCALLS-OFF: `nfWith` recurses over the body (and every inlined callee
 // body); it carries a StackGuard line, and `ringPairLaws` abstains (no proof)
 // when the guard trips.
@@ -1948,14 +1984,7 @@ let private polyNormalFormWith (ctx: NfCtx) (ren0: IRId -> IRId) (body: TypedExp
              | IRTScalar (ETInt32 | ETInt64) -> true
              | _ -> false)
         | _ -> false
-    let isFloatNode (e: TypedExpr) =
-        match stripUnits (resolve e.Type) with
-        | IRTScalar (ETFloat32 | ETFloat64) -> true
-        | ArrayElem at ->
-            (match stripUnits at.ElemType with
-             | IRTScalar (ETFloat32 | ETFloat64) -> true
-             | _ -> false)
-        | _ -> false
+    let isFloatNode (e: TypedExpr) = computesIn (function ETFloat32 | ETFloat64 -> true | _ -> false) resolve e
     // A cast to a float, or a type-variable cast (`T(n)`, floating instances
     // only): a float whatever its node's type still is in a generic body.
     let isFloatCast (e: TypedExpr) =
@@ -4530,7 +4559,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
             | OpSub -> Some (WFloat (atWidth kind (p - q)))
             | OpMul -> Some (WFloat (atWidth kind (p * q)))
             | OpDiv -> Some (WFloat (atWidth kind (p / q)))
-            | OpMod -> Some (WFloat (atWidth kind (p - q * System.Math.Truncate (p / q))))
+            | OpMod -> Some (WFloat (atWidth kind (p % q)))   // C's fmod, exact
             | OpCaret ->
                 (match b with
                  | WInt n -> Some (WFloat (atWidth kind (floatPowInt p n)))

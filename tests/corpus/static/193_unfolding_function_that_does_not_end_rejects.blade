@@ -1,0 +1,5 @@
+// TEST: A static value whose unfolding does not evaluate (rejects)
+// ERROR: BL4002
+// ERROR-CONTAINS: `let static n` does not evaluate at compile time
+static function rep(x, k) = if k <= 1 then x else (x, rep(x, k - 1))
+let static n = rep(1, unknown)

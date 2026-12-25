@@ -1,0 +1,11 @@
+// TEST: a row-kernel call of a lambda that is also kept as a value, over Float32 rows
+// G226 member (f), lane B's row: `h` is also kept as a value (a tuple member).
+// It was one value then, so its open parameter kept the Float64 default and the
+// Float32 prodsum the row kernel hands it was refused (BL3020; before G275 it
+// was converted silently). Since gap G538 each use is its own instance, and the
+// call is the Float32 one (formalism 4.3).
+let m32: Array<Float32 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let h = lambda(z) -> z + 1.0
+let kept = (h, 1)
+let r = method_for(m32) <@> lambda(row) -> h(prodsum(row, row)) |> compute
+// EXPECT: r = [15.0, 78.0]

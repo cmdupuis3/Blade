@@ -1,0 +1,19 @@
+// TEST: A Width-Only Function Is A Stage At Two Cell Types
+// Gap G637: `twice <$> xs` used the declaration itself, whose members no use may
+// decide, where `method_for(xs) <@> twice` takes an instance (tuples/1077). Each
+// stage is now that instance, so two cell types, a map and a call are four
+// independent uses. A sort's result is not fused into a map before type checking,
+// so the stage reaches the `<$>` seam.
+let ts = [(Int64(1), Float64(2.0)), (Int64(3), Float64(4.0))]
+let fs = [(Float64(1.5), Int64(7)), (Float64(2.5), Int64(8))]
+let by_int = sort(ts, lambda(p: (Int64, Float64)) -> p[0])
+let by_float = sort(fs, lambda(p: (Float64, Int64)) -> p[0])
+function twice(p: Tuple<2>) = p[0] + p[0]
+let ints = twice <$> by_int |> compute
+let floats = twice <$> by_float |> compute
+let mapped = (method_for(ts) <@> twice) |> compute
+let called = twice((Int64(5), Float64(1.0)))
+// EXPECT: ints = [2, 6]
+// EXPECT: floats = [3.0, 5.0]
+// EXPECT: mapped = [2, 6]
+// EXPECT: called = 10

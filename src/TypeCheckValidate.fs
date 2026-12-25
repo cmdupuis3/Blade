@@ -37,23 +37,10 @@ open Blade.TypeCheckInferUnits
 // validation; this pre-pass covers the inline cases that the aliased check
 // can't see, e.g. `let x: Array<EnumIdx<[1, "two"]> like ...> = ...`.
 
-let internal isMixedEnumIdxValues (valuesExpr: Expr) : bool =
-    match valuesExpr.Kind with
-    | ExprKind.ExprArrayLit elems ->
-        let isInt (e: Expr) =
-            match e.Kind with
-            | ExprKind.ExprLit (LitInt _) | AstNegIntLit _ -> true
-            | _ -> false
-        let isString (e: Expr) = match e.Kind with ExprKind.ExprLit (LitString _) -> true | _ -> false
-        let hasInt = elems |> List.exists isInt
-        let hasString = elems |> List.exists isString
-        hasInt && hasString
-    | _ -> false
-
 let rec internal walkTypeExprForMixedEnumIdx (ty: TypeExpr) : Expr list =
     let here =
         match ty with
-        | TyEnumIdx v when isMixedEnumIdxValues v -> [v]
+        | TyEnumIdx v when (enumValuesProblem v).IsSome -> [v]
         | _ -> []
     let children =
         match ty with
@@ -104,6 +91,194 @@ let collectMixedEnumIdxInDecl (decl: Decl) : Expr list =
             @ walkOpt m.ReturnType)
     | DeclInterface _ | DeclImport _ | DeclUnit _ -> []
 
+/// What `unknownTypeNames` found in one declaration: the type names nothing
+/// answers (BL2012; a unit slot's name, BL3015), each at the expression or
+/// parameter that writes it, and whether the declaration names a type whose own
+/// declaration was refused.
+type internal TypeNameFindings = { Unknown: (Span * TypeError) list; NamesFailed: bool }
+
+/// EVERY TYPE NAME A DECLARATION WRITES must be a built-in type, a declared or
+/// imported one, a unit, an interface or a type variable in scope. A type
+/// variable is a single capital, or one with a number (formalism 2.4), bound by a signature: a
+/// function's, a lambda's, an interface method's, or a generic type's
+/// parameters; with a caret or a unit (`T^1`, `T<day>`) it is one anywhere. Lowering (TypeLower.lowerTypeExpr) has no error channel and reads
+/// an unknown name as a nominal type of that name, or an axis of its own, so a
+/// misspelling passed the check and was g++'s to refuse, or nobody's.
+/// `env` is the scope the declaration is checked in; `declaredLater` the types
+/// this module declares after it, by line (a type is declared before it is
+/// used); `failed` the names of refused type declarations and bindings.
+let internal unknownTypeNames (env: TypeEnv) (declaredLater: Map<string, int>) (failed: Set<string>) (span: Span) (decl: Decl) : TypeNameFindings =
+    let found = ResizeArray<Span * TypeError>()
+    let mutable namesFailed = false
+    // `T`, `T1`; and `T'`, the `T` of an imported lambda spliced here (TypeCheck
+    // respells the signature another module wrote).
+    let isVariableName (n: string) =
+        n <> "" && System.Char.IsUpper n[0]
+        && (n.Substring 1).TrimEnd '\'' |> Seq.forall System.Char.IsDigit
+    // The type this declaration itself introduces.
+    let own =
+        match decl with
+        | DeclType (TyDeclAlias (n, _, _) | TyDeclStruct (n, _, _, _, _) | TyDeclSum (n, _, _)) -> Set.singleton n
+        | _ -> Set.empty
+    let members = match decl with DeclType (TyDeclMutualGroup (ms, _)) -> ms |> List.map fst |> Set.ofList | _ -> Set.empty
+    let report (at: Span) (err: TypeError) =
+        found.Add ((if at.StartLine > 0 then at else span), err)
+    let unknown (at: Span) (name: string) (isGeneric: bool) =
+        let isPath = name.Contains "."
+        // A store's axis (`store.index.y`) has its own message, which lists the store's.
+        if name.Contains ".index." then report at (UnknownAxisPathErr (unknownAxisPathMessage name))
+        else
+        let why =
+            if own.Contains name then TypeContainsItself
+            else
+            match Map.tryFind name declaredLater with
+            | Some line -> TypeDeclaredLater line
+            | None when isVariableName name && not isGeneric -> VariableOutsideSignature
+            | None ->
+                let builtins = builtinScalarNames |> List.filter (fun n -> n <> "Void" && n <> "Poly")
+                let known =
+                    builtins
+                    @ (Map.toList env.TypeDefs |> List.map fst |> List.filter (fun n -> n.Contains "." = isPath && not (n.StartsWith "__")))
+                    @ (declaredLater |> Map.toList |> List.map fst)
+                // `Int`, `float`: a built-in name without its width.
+                let widths =
+                    if name.Length < 3 then [] else
+                    builtins |> List.filter (fun n -> n.Length = name.Length + 2 && n.StartsWith (name, System.StringComparison.OrdinalIgnoreCase))
+                NoSuchType (isGeneric, List.distinct (widths @ spellingCandidates known name))
+        report at (UnknownTypeName (name, why))
+    let resolves (bound: Set<string>) (name: string) =
+        // (`store.index.y`: the axis of a store that did not load)
+        if failed.Contains name || failed.Contains (name.Split '.' |> Array.head) then namesFailed <- true; true
+        else
+        bound.Contains name || members.Contains name
+        || (not (own.Contains name)
+            && (isConcreteTypeBaseName name || (lookupTypeDef name env).IsSome
+                || env.AmbiguousTypes.ContainsKey name || env.Units.ContainsKey name || env.Interfaces.ContainsKey name))
+        || name.StartsWith "__"
+    // `signature`: a single capital here is a type variable, not a name to find.
+    let rec walkTy (at: Span) (signature: bool) (bound: Set<string>) (ty: TypeExpr) : unit =
+        let go = walkTy at signature bound
+        let name (n: string) (isGeneric: bool) =
+            if not (resolves bound n || (signature && isVariableName n)) then unknown at n isGeneric
+        // An axis may also be named by a value: `like n`, an extent.
+        let axis (t: TypeExpr) =
+            match t with
+            | TyNamed (n, []) when (lookupVar n env).IsSome || env.StaticValues.ContainsKey n -> ()
+            | t -> go t
+        match ty with
+        // A unit slot (`Float64<secnd>`, `T<secnd>`): the unit judgment's own
+        // refusal. The unit marks `T` as a variable wherever it is written, as a
+        // caret does (`T^1`).
+        | TyNamed (n, ((_ :: _) as args))
+                when unitSlotBases.Contains n || isUnitCarryingTypeVarHead env n args
+                     || (isVariableName n && (lookupTypeDef n env).IsNone && (unitAnnoError env ty).IsSome) ->
+            unitAnnoError env ty |> Option.iter (report at)
+        | TyNamed (n, args) ->
+            name n (not args.IsEmpty)
+            args |> List.iter (fun a -> match a with TyWildcard | TyUnitExpr _ -> () | TyNamed (u, []) | TyVar (u, _) when env.Units.ContainsKey u -> () | a -> go a)
+        | TyVar (n, _) -> if not (isVariableName n) then name n false
+        | TyArray (el, ixs) -> go el; ixs |> List.iter axis
+        | TyDist (_, el, axes) -> go el; axes |> List.iter axis
+        | TyProduct ts -> ts |> List.iter axis
+        | TyTuple ts -> ts |> List.iter go
+        | TySymIdx (_, b) | TyAntisymIdx (_, b) | TyOrbIdx (_, b) ->
+            (match b with
+             | SymBaseExtent _ -> ()
+             | SymBaseIndex t -> axis t
+             | SymBaseProduct ts -> ts |> List.iter axis)
+        | TyFunc (args, ret) -> args |> List.iter go; go ret
+        | TyAbstractArray (t, _, _) | TyConstrained (t, _) | TyPoly t | TyBounded (t, _, _) -> go t
+        | TyChunked (t, _) | TyHalo (t, _) -> axis t
+        // The inner index type is a function of the outer position: `body`'s
+        // head may be a static function (`DepIdx<I, row_of>`).
+        | TyDepIdx (o, p, body) ->
+            axis o
+            (match body with
+             | TyNamed (f, _) when (lookupVar f env).IsSome || env.StaticFunctions.ContainsKey f -> ()
+             | body -> walkTy at signature (Set.add p bound) body)
+        | _ -> ()
+    // The type variables a signature binds, in scope in the body under it.
+    let variablesOf (types: TypeExpr option list) =
+        types |> List.choose id |> List.collect (typeVarNamesIn env) |> List.filter isVariableName |> Set.ofList
+    let rec walk (bound: Set<string>) (e: Expr) : unit =
+        Blade.Unfold.mapExprPre (fun x ->
+            match x.Kind with
+            | ExprKind.ExprTyped (_, ty) -> walkTy x.Span false bound ty; None
+            | ExprKind.ExprRange tys ->
+                walkTy x.Span false bound (TyProduct tys); None
+            | ExprKind.ExprReverse ty | ExprKind.ExprHalo (ty, _) -> walkTy x.Span false bound (TyProduct [ ty ]); None
+            | ExprKind.ExprLambda (ps, _, body) -> walk (walkLambdaParams bound ps) body; Some x
+            | ExprKind.ExprLet (b, body) -> walkBinding bound b; walk bound body; Some x
+            | ExprKind.ExprBlock (stmts, final) ->
+                stmts |> List.iter (walkStmt bound)
+                final |> Option.iter (walk bound)
+                Some x
+            | ExprKind.ExprMatch (_, cases) ->
+                for c in cases do walkPattern bound c.Pattern
+                None
+            | _ -> None) e |> ignore
+    and walkStmt (bound: Set<string>) (s: Stmt) : unit =
+        match s with
+        | StmtLet b -> walkBinding bound b
+        | StmtAssign (l, _, r) -> walk bound l; walk bound r
+        | StmtExpr x -> walk bound x
+        | StmtForIn (_, range, body) -> walk bound range; body |> List.iter (walkStmt bound)
+        | StmtSpanned (inner, _) -> walkStmt bound inner
+    and walkLambdaParams (bound: Set<string>) (ps: LambdaParam list) : Set<string> =
+        for p in ps do
+            p.Default |> Option.iter (walk bound)
+            p.Type |> Option.iter (walkTy p.NameSpan true bound)
+        Set.union bound (variablesOf (ps |> List.map (_.Type)))
+    // A local `function` is a binding of a lambda whose annotation is its return type.
+    and walkBinding (bound: Set<string>) (b: Binding) : unit =
+        let signature, inner =
+            match b.Value.Kind with
+            | ExprKind.ExprLambda (ps, _, _) -> true, Set.union bound (variablesOf (b.Type :: (ps |> List.map (_.Type))))
+            | _ -> false, bound
+        b.Type |> Option.iter (walkTy b.Pattern.Span signature bound)
+        walkPattern bound b.Pattern
+        walk inner b.Value
+    and walkPattern (bound: Set<string>) (p: Pattern) : unit =
+        match p.Kind with
+        | PatternKind.PatTyped (q, ty) -> walkTy p.Span false bound ty; walkPattern bound q
+        | PatternKind.PatTuple ps -> ps |> List.iter (walkPattern bound)
+        | PatternKind.PatCons (h, t) -> walkPattern bound h; walkPattern bound t
+        | PatternKind.PatStruct (_, fs) -> fs |> List.iter (snd >> walkPattern bound)
+        | PatternKind.PatVariant (_, q) -> q |> Option.iter (walkPattern bound)
+        | PatternKind.PatGuarded (q, g) -> walkPattern bound q; walk bound g
+        | _ -> ()
+    let walkSignature (bound: Set<string>) (ps: ParamDecl list) (ret: (Span * TypeExpr) option) : Set<string> =
+        for p in ps do
+            p.Default |> Option.iter (walk bound)
+            p.Type |> Option.iter (walkTy p.NameSpan true bound)
+        ret |> Option.iter (fun (at, t) -> walkTy at true bound t)
+        Set.union bound (variablesOf ((ret |> Option.map snd) :: (ps |> List.map (_.Type))))
+    let walkFn (f: FunctionDecl) =
+        let bound = Set.ofList f.TypeParams
+        walk (walkSignature bound f.Params (f.ReturnType |> Option.map (fun t -> f.NameSpan, t))) f.Body
+    match decl with
+    | DeclFunction f -> walkFn f
+    | DeclLet b | DeclStatic b -> walkBinding Set.empty b
+    | DeclImpl impl ->
+        walkTy span false Set.empty impl.ForType
+        impl.Methods |> List.iter walkFn
+    | DeclInterface i ->
+        for m in i.Methods do walkSignature (Set.ofList i.TypeParams) m.Params (Some (span, m.ReturnType)) |> ignore
+    | DeclType (TyDeclAlias (_, tps, body)) -> walkTy span false (Set.ofList tps) body
+    | DeclType (TyDeclStruct (_, tps, fields, constraints, _)) ->
+        for f in fields do
+            walkTy span false (Set.ofList tps) f.Type
+            f.Default |> Option.iter (walk Set.empty)
+        constraints |> List.iter (walk Set.empty)
+    | DeclType (TyDeclSum (_, tps, variants)) ->
+        for v in variants do v.Data |> Option.iter (walkTy span false (Set.ofList tps))
+    | DeclType (TyDeclMutualGroup (ms, constraints)) ->
+        for (_, t) in ms do walkTy span false Set.empty t
+        constraints |> List.iter (walk Set.empty)
+    | DeclImport _ | DeclUnit _ -> ()
+    // One name, however often written, is one mistake.
+    { Unknown = found |> Seq.distinctBy (snd >> formatTypeError) |> List.ofSeq; NamesFailed = namesFailed }
+
 // Cross-module static value visibility (checkModule's import-seeding
 // pre-pass). KNOWN GAP being closed: `let static k = 5` in module M wasn't
 // visible to module Main's own static resolution -- `let static x = M.k +
@@ -120,24 +295,6 @@ let collectMixedEnumIdxInDecl (decl: Decl) : Expr list =
 // `ExprLit (LitInt 3L)`. Only that copy is rewritten; the decls used for
 // ordinary type-checking are untouched, so `let v = M.k` still goes
 // through the ordinary qualified-value-access path.
-
-/// Render a folded StaticValue back into surface `Expr` literal form, for
-/// splicing into another module's decls ahead of static resolution. The
-/// TypedExpr analog of this conversion (checkDecl's DeclStatic
-/// "RESOLVED-VALUE SHORTCUT") runs one stage later, on already-typed trees;
-/// this one runs pre-typing, directly on the surface AST.
-let rec internal staticValueToImportExpr sp (v: StaticEval.StaticValue) : Expr =
-    match v with
-    | StaticEval.SVInt i -> mkExpr sp (ExprApp (mkExpr sp (ExprVar "Int64"), [mkExpr sp (ExprLit (LitInt i))]))
-    | StaticEval.SVInt32 i -> mkExpr sp (ExprApp (mkExpr sp (ExprVar "Int32"), [mkExpr sp (ExprLit (LitInt (int64 i)))]))
-    | StaticEval.SVFloat f -> mkExpr sp (ExprApp (mkExpr sp (ExprVar "Float64"), [mkExpr sp (ExprLit (LitFloat f))]))
-    | StaticEval.SVFloat32 f -> mkExpr sp (ExprApp (mkExpr sp (ExprVar "Float32"), [mkExpr sp (ExprLit (LitFloat (float f)))]))
-    | StaticEval.SVBool b -> mkExpr sp (ExprLit (LitBool b))
-    | StaticEval.SVString s -> mkExpr sp (ExprLit (LitString s))
-    | StaticEval.SVUnit -> mkExpr sp (ExprLit LitUnit)
-    | StaticEval.SVTuple vs -> mkExpr sp (ExprTuple (vs |> List.map (staticValueToImportExpr sp)))
-    | StaticEval.SVStruct (n, fs) ->
-        mkExpr sp (ExprStruct (n, fs |> List.map (fun (fn, v) -> (fn, staticValueToImportExpr sp v)), None))
 
 /// Substitute references to cross-module static values (keyed in `seed` as
 /// "alias.name" for a qualified import, "name" for a selective one) with
@@ -157,11 +314,11 @@ let rec internal rewriteImportedStaticRefs (seed: Map<string, StaticEval.StaticV
     match expr.Kind with
     | ExprKind.ExprVar name ->
         match Map.tryFind name seed with
-        | Some sv -> staticValueToImportExpr expr.Span sv
+        | Some sv -> StaticEval.staticValueToExpr expr.Span sv
         | None -> expr
     | ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, field) ->
         match Map.tryFind $"{alias}.{field}" seed with
-        | Some sv -> staticValueToImportExpr expr.Span sv
+        | Some sv -> StaticEval.staticValueToExpr expr.Span sv
         | None -> expr
     | ExprKind.ExprField (obj, field) -> inheritSpan expr (ExprField (go obj, field))
     | ExprKind.ExprBinOp (mode, op, l, r) -> inheritSpan expr (ExprBinOp (mode, op, go l, go r))
@@ -224,12 +381,26 @@ let internal importedStaticSeed (env: TypeEnv) (decls: Located<Decl> list) : Map
     // Exported static values are normalized for structural consumers. Their
     // checked variable types retain the numeric widths; restore those widths
     // solely for reifying the expressions fed to the next module's evaluator.
+    // (and its unit, which is on the type alone)
     let rec atType ty value =
+        let bare = atBareType ty value
+        match IR.getUnits (env.Shared.Subst.Resolve ty) with
+        | Some u -> StaticEval.SVQuantity (bare, u)
+        | None -> bare
+    and atBareType ty value =
         match IR.stripUnits (env.Shared.Subst.Resolve ty), value with
         | IRTScalar ETInt32, StaticEval.SVInt n -> StaticEval.SVInt32 (int32 n)
+        | IRTScalar ETNat32, StaticEval.SVInt n -> StaticEval.SVNat32 (uint32 n)
+        | IRTScalar ETNat64, StaticEval.SVInt n -> StaticEval.SVNat64 (uint64 n)
         | IRTScalar ETFloat32, StaticEval.SVFloat f -> StaticEval.SVFloat32 (float32 f)
         | IRTTuple ts, StaticEval.SVTuple vs when ts.Length = vs.Length ->
             StaticEval.SVTuple (List.map2 atType ts vs)
+        | ArrayElem at, StaticEval.SVArray vs ->
+            let rec cells v =
+                match v with
+                | StaticEval.SVArray vs -> StaticEval.SVArray (List.map cells vs)
+                | v -> atType at.ElemType v
+            StaticEval.SVArray (List.map cells vs)
         | _ -> value
     let exportValue (exports: TypeModuleExport) name value =
         match Map.tryFind name exports.Variables with
@@ -254,6 +425,42 @@ let internal importedStaticSeed (env: TypeEnv) (decls: Located<Decl> list) : Map
                         | None -> acc2) acc
             | None -> acc
         | _ -> acc) Map.empty
+
+/// The static FUNCTIONS this module's imports bring in, under the names their
+/// calls parse to (`f`, or `alias.f`), as the seed StaticEval.resolveStaticsWith
+/// reads: each with the folded statics of the module that declares it, which are
+/// what its body reads (G617) -- never a same-named static of this module. The
+/// imports are read in order and the later one binds the name, as in
+/// checkImportDecl; a name this module declares itself is its own.
+let internal importedStaticFunctions (env: TypeEnv) (decls: Located<Decl> list) : StaticEval.StaticEnv =
+    let own =
+        decls |> List.map (fun d ->
+            match d.Value with
+            | DeclLet b | DeclStatic b -> StaticEval.collectPatternBindings b.Pattern
+            | DeclFunction f -> Set.singleton f.Name
+            | _ -> Set.empty)
+        |> Set.unionMany
+    let bring (name: string) (found: FunctionDecl option) (seed: StaticEval.StaticEnv) : StaticEval.StaticEnv =
+        let def =
+            found |> Option.bind (fun fd ->
+                match env.Shared.StaticHomes.TryGetValue fd with
+                | true, home -> Map.tryFind fd.Name home.Functions |> Option.map (fun def -> (def, home))
+                | _ -> None)
+        match def with
+        | Some (def, home) when not (own.Contains name) ->
+            { seed with Functions = Map.add name def seed.Functions; Homes = Map.add name home seed.Homes }
+        | _ -> { seed with Functions = Map.remove name seed.Functions; Homes = Map.remove name seed.Homes }
+    decls |> List.fold (fun seed d ->
+        match d.Value with
+        | DeclImport (qname, style) ->
+            match Map.tryFind (String.concat "." qname) env.ModuleExports, style with
+            | Some exports, ImportQualified aliasOpt ->
+                let alias = aliasOpt |> Option.defaultValue (List.last qname)
+                exports.StaticFunctions |> Map.fold (fun seed n fd -> bring $"{alias}.{n}" (Some fd) seed) seed
+            | Some exports, ImportSelective names ->
+                names |> List.fold (fun seed n -> bring n (Map.tryFind n exports.StaticFunctions) seed) seed
+            | None, _ -> seed
+        | _ -> seed) (StaticEval.emptyStaticEnv ())
 
 /// Post-unification sweep for direct-application RANK disagreements -- the
 /// late half of the check whose eager half lives in `dispatchAppOrIndex`'s
@@ -563,6 +770,21 @@ let internal declGroupKeysRoots (decl: TypedDecl) : (string option * TypedExpr) 
     | TDeclImpl impl -> impl.Methods |> List.collect ofFunc
     | TDeclType _ | TDeclInterface _ | TDeclUnit _ | TDeclImport _ -> []
 
+/// Post-check sweep for a `group_by` whose second argument is NOT a grouping
+/// (gap G573): `group_by(xs, ks)` over the key ARRAY typed like the grouped
+/// form and died in g++ on `ks__offsets` (the interpreter: "grouping operand is
+/// not a group_keys value"). Judged on the zonked tree, where a parameter's
+/// type is as decided as it will ever be: a callable's own parameter is never a
+/// grouping (one cannot be passed, BL3017), so an open type is refused as well.
+let rec internal collectNonGroupings (subst: Subst) (expr: TypedExpr) : CompileError list =
+    let here =
+        match expr.Kind with
+        | TExprGroupBy (_, gk) when not (subst.Resolve gk.Type).IsIRTGroupKeys ->
+            let name = match gk.Kind with TExprVar (n, _, _) -> Some n | _ -> None
+            [ { Error = GroupByNotGrouping name; Span = gk.Span; Context = []; Code = None } ]
+        | _ -> []
+    here @ (typedExprChildren expr |> List.collect (collectNonGroupings subst))
+
 /// Does `ty` carry a GROUPED shape (deep review R7)? A group_by result -- and
 /// a per-group map of one -- is an array whose slots hold the group axis
 /// (IxKGroupOuter) and the ragged member axis (IxKGroupMember); one of its
@@ -682,7 +904,12 @@ let internal collectMutCaptureEscapes (subst: Subst) (rootPos: string option) (r
     let rec carriesFn (t: IRType) =
         match IR.stripUnits (subst.Resolve t) with
         | IRTScalar _ | IRTUnit | IRTIdxTagged _ -> false
-        | ArrayElem at -> carriesFn at.ElemType
+        | ArrayElem at ->
+            // (an array whose element is an open type variable, a `T^1` row: a closure's own type is a function type,
+            // which would have bound the variable had one been put there)
+            (match subst.Resolve at.ElemType with
+             | IRTInfer _ -> false
+             | elem -> carriesFn elem)
         | IRTTuple ts -> ts |> List.exists carriesFn
         | _ -> true
     // Every expression and statement-carried expression, depth first.
@@ -850,8 +1077,8 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
     let mkErr (span: Span) (e: TypeError) : CompileError =
         { Error = e; Span = span; Context = []; Code = None }
     let judgeSubscripts (arr: TypedExpr) (arrTy: IRArrayType) (args: TypedExpr list) =
-        let synthetic = isSynthesizedBuffer arr
-        subscriptSlotPairs arrTy args
+        let synthetic = isSynthesizedBuffer env arr
+        subscriptSlotPairs env arrTy args
         |> List.tryPick (fun (a, ix) ->
             match subscriptClassOrRangeError env synthetic ix a with
             | Some e -> Some (mkErr a.Span e)
@@ -871,7 +1098,7 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
         // named type is refused (a position is an integer), and so is a
         // non-integer.
         | TExprBlock ([ TStmtLet tb; TStmtExpr { Kind = TExprConstraintCheck (_, "BL8006", _) } ], Some _)
-            when tb.Name.StartsWith indexCastBindingPrefix ->
+            when tb.Name.StartsWith indexCastBindingPrefix && env.Shared.Builder.IsCompilerName tb.Name ->
             (match IR.stripUnits (subst.Resolve expr.Type), IR.stripUnits (subst.Resolve tb.Value.Type) with
              | IRTIdxTagged (_, IRefNamed tag), IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), IRefNamed src)
                  when src <> tag && not (src.StartsWith "__") && not (isIndexPositionExpr tb.Value) ->
@@ -964,15 +1191,73 @@ let internal defaultedParamArgument (env: TypeEnv) (f: TypedExpr) (args: TypedEx
         |> List.tryPick (fun (p, a) -> if openParam p then what a |> Option.map (fun w -> (a, w)) else None)
     | _ -> None
 
+/// Does this expression name a function that takes a parameter pack (`xs: Poly<T>`)?
+let private namesPackFunction (env: TypeEnv) (e: TypedExpr) : bool =
+    match e.Kind, env.Shared.Subst.Resolve e.Type with
+    | TExprVar _, FuncElem (ps, _) -> ps |> List.exists (fun p -> (env.Shared.Subst.Resolve p).IsIRTPoly)
+    | _ -> false
+
+/// `let g = pk`, never assigned again: another name for the function (IRMono.eliminateAliasesOf).
+let internal isPackAlias (env: TypeEnv) (b: TypedBinding) : bool =
+    namesPackFunction env b.Value && not b.IsLetMut && not (env.Shared.AssignedNames.Contains b.Name)
+
+/// A FUNCTION WITH A PARAMETER PACK IS NOT A VALUE (gap G947): its arity is each call's to give, and a value of
+/// function type has one type (formalism 4.3). Its name is a call's head, or has another name bound to it; in a
+/// tuple, an argument, a branch, a `let mut` it named a function no instance of which exists (BL6001).
+let rec internal collectPackValueErrors (env: TypeEnv) (expr: TypedExpr) : CompileError list =
+    let children = typedExprChildren expr
+    let inner =
+        match expr.Kind with
+        | TExprApp (f, args) when namesPackFunction env f -> args
+        | TExprLet (name, _, value, body) when namesPackFunction env value && not (env.Shared.AssignedNames.Contains name) -> [ body ]
+        | TExprBlock (stmts, _) ->
+            let aliases =
+                stmts |> List.choose (function TStmtLet b when isPackAlias env b -> Some b.Value | _ -> None)
+            children |> List.filter (fun c -> not (aliases |> List.exists (fun a -> obj.ReferenceEquals (a, c))))
+        | _ -> children
+    match expr.Kind with
+    | TExprVar (name, _, _) when namesPackFunction env expr ->
+        [ { Error = NotYetSupportedErr ($"'{name}' takes a parameter pack, so each call gives its number of arguments, and it cannot be held as a value, "
+                                        + $"which has one type. Write a lambda that calls it with the arguments wanted (`lambda(x) -> {name}(x)`), or call '{name}' by name.")
+            Span = expr.Span; Context = []; Code = None } ]
+    | _ -> inner |> List.collect (collectPackValueErrors env)
+
 /// THE MIXING RULE's post-zonk half (formalism 2.4): every arithmetic
 /// operator and comparison whose operands' elements are now known is judged
 /// by `numericMixOffender` -- the operators whose operand was an open
 /// variable when inferBinOp met them (a lambda kernel's parameter outside
 /// the apply seam, a let-bound lambda) included. One error per expression
 /// tree: the innermost offender is the root cause.
+///
+/// A parameter that a call THROUGH a value gave a number and nothing decided (`let t = (lambda(x) -> x / 2, 1)`,
+/// `t[0](3.0)`; SharedTables.NumericMetOpenParams) is compiled at its default, Float64: a literal of the other class
+/// beside it is that conversion too (gap G925).
 let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : CompileError list =
+    let atDefault (o: TypedExpr) =
+        match IR.stripUnits (env.Shared.Subst.Resolve o.Type) with
+        | IRTInfer v when env.Shared.NumericMetOpenParams.Count > 0
+                          && not (env.Shared.Subst.IsPolymorphicId v) && (env.Shared.Subst.GetLiteralDefault v).IsNone
+                          && env.Shared.NumericMetOpenParams.Keys |> Seq.exists (fun k ->
+                              match IR.stripUnits (env.Shared.Subst.Resolve (IRTInfer k)) with
+                              | IRTInfer r -> r = v
+                              | _ -> false) ->
+            { o with Type = IRTScalar ETFloat64 }
+        | _ -> o
     let here =
         let at (o: TypedExpr) = if o.Span.StartLine > 0 then o.Span else expr.Span
+        // A float literal that took an open value's type (joinLiteralToOpen).
+        let joined =
+            match expr.Kind with
+            | TExprIf (_, a, b) -> [ a; b ]
+            | TExprMatch (_, cases) -> cases |> List.map _.Body
+            | TExprArrayLit (cells, _) -> cells
+            // (the identity the compiler seeds an unseeded fold with is no literal of the program)
+            | TExprReduce (_, _, Some seed) when not (isUnseededSeed seed) -> [ seed ]
+            | _ -> []
+            |> List.tryPick (fun p ->
+                let p = match p.Kind with TExprBlock (_, Some final) -> final | _ -> p
+                joinedLiteralClash env p |> Option.map (fun e -> { Error = e; Span = at p; Context = []; Code = None }))
+        if joined.IsSome then Option.toList joined else
         match expr.Kind with
         // The numbers-only rule's post-zonk half (formalism 2.4): an operand
         // that was open when the operator was typed (a kernel parameter, a
@@ -992,6 +1277,11 @@ let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : Comp
                  let (leftOff, msg) = (judgeNonNumericOperand env op a b).Value
                  [ { Error = TypeMismatchErr msg; Span = at (if leftOff then a else b); Context = []; Code = None } ]
              | _ -> [])
+        // A numeric cast whose operand was open when it was typed (a kernel
+        // parameter) and is a text label: BL3019 at the operand. IRValidate's
+        // cast sweep, behind it, knows no location.
+        | TExprUnaryOp (OpCast name, x) when (textLabelCastRefusal env name x.Type).IsSome ->
+            [ { Error = (textLabelCastRefusal env name x.Type).Value; Span = at x; Context = []; Code = None } ]
         // A math intrinsic whose operand was open when it was typed (a kernel
         // parameter): BL3007, as `sin(true)` is.
         | TExprUnaryOp (OpMath name, x) when (nonNumericOperandOf env x.Type).IsSome ->
@@ -1025,10 +1315,22 @@ let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : Comp
                 Span = at a; Context = []; Code = None } ]
         | TExprUnaryOp (OpNot, x) when (judgeNonBoolNot env x).IsSome ->
             [ { Error = TypeMismatchErr (judgeNonBoolNot env x).Value; Span = at x; Context = []; Code = None } ]
+        // `!` was typed ONE Bool over an operand that was still open (a lambda's
+        // undeclared parameter), and the operand turned out an array: the
+        // elementwise form (inferUnaryOp) was not chosen, so it is refused here
+        // rather than answered with one value (gap G768).
+        | TExprUnaryOp (OpNot, x) when
+                (match IR.stripUnits (env.Shared.Subst.Resolve expr.Type), IR.stripUnits (env.Shared.Subst.Resolve x.Type) with
+                 | IRTScalar ETBool, ArrayElem _ -> true
+                 | _ -> false) ->
+            [ { Error = TypeMismatchErr ("`!` meets an array here, and its operand was read as one Bool because the parameter it comes "
+                                         + "from has no declared type -- declare the parameter an array (`m: Array<Bool like I>`), and `!` "
+                                         + "negates each cell.")
+                Span = at x; Context = []; Code = None } ]
         | TExprUnaryOp (OpNeg, x) | TExprArrayNegate x when (judgeNonNumericNegation env x).IsSome ->
             [ { Error = TypeMismatchErr (judgeNonNumericNegation env x).Value; Span = at x; Context = []; Code = None } ]
         | TExprBinOp ((Elementwise | Outer), op, l, r) ->
-            (match judgeNumericMix env op l r with
+            (match judgeNumericMix env op (atDefault l) (atDefault r) with
              | Some (leftOff, msg) ->
                  let o = if leftOff then l else r
                  [ { Error = ImplicitNumericMix msg
@@ -1053,6 +1355,10 @@ let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : Comp
 /// the declaration must say which type it reads. Judged on the UNZONKED tree,
 /// where a generic variable is still open; a read whose object a kernel slot or
 /// a call already decided (F2's settleOpenProjections) never reaches here.
+///
+/// The read of a value whose type was open when the read was typed and turned
+/// out to have no fields is refused here too, BL3018, when no kernel seam met it
+/// first.
 let rec internal collectGenericProjectionErrors (env: TypeEnv) (expr: TypedExpr) : CompileError list =
     // A component of a width-only `Tuple<N>` parameter is known in every
     // instance that reads it (SharedTables.TupleWidthSlotVars): each call
@@ -1060,6 +1366,11 @@ let rec internal collectGenericProjectionErrors (env: TypeEnv) (expr: TypedExpr)
     let genericObj (t: TypedExpr) =
         match IR.stripUnits (env.Shared.Subst.Resolve t.Type) with
         | IRTInfer v -> env.Shared.Subst.IsPolymorphicId v && not (env.Shared.TupleWidthSlotVars.Contains v)
+        | _ -> false
+    // `store.write(..)`: the provider verbs' own spelling, no field of a value.
+    let isProviderAlias (t: TypedExpr) =
+        match t.Kind with
+        | TExprVar (n, _, _) -> (providerAliasName env n).IsSome
         | _ -> false
     let here =
         let at = expr.Span
@@ -1069,6 +1380,10 @@ let rec internal collectGenericProjectionErrors (env: TypeEnv) (expr: TypedExpr)
                                        + "no instance would know the field's type, so each one would compute it at a default numeric type and convert the field "
                                        + "(Blade converts nothing implicitly, formalism 2.4). Annotate the parameter with the struct it reads (`r: Rec`)")
                 Span = at; Context = []; Code = None } ]
+        | TExprField (obj, field, _) when not (isProviderAlias obj) ->
+            fieldlessReceiverError env obj.Type field
+            |> Option.map (fun err -> ({ Error = err; Span = at; Context = []; Code = None } : CompileError))
+            |> Option.toList
         | TExprTupleIndex (t, { Kind = TExprLit (LitInt k) }) when genericObj t ->
             [ { Error = GenericVarErr ($"this declaration reads component {k} (`[{k}]`) of a value whose type is one of its GENERIC parameters' -- "
                                        + "no instance would know the component's type, so each one would compute it at a default numeric type and convert it "

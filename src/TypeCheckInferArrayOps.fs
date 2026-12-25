@@ -113,7 +113,7 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                 // the raw IRTArrow rather than prodsum's own rank guidance.
                 let materialize =
                     match env.Shared.Subst.Resolve t.Type with
-                    | IRTInfer vid when env.Shared.Subst.GetArityConstraint vid = Some 1
+                    | OpenVar vid when env.Shared.Subst.GetArityConstraint vid = Some 1
                                         || (env.Shared.Subst.GetArityConstraint vid).IsNone ->
                         requireArrayArg env t "prodsum" |> Result.map ignore
                     | _ -> Ok ()
@@ -201,16 +201,22 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                             // is the #18 miscompile.
                             | IRTScalar _, IRTInfer _ -> Ok acc
                             | IRTInfer _, IRTScalar _ -> Ok next
-                            | _ -> unify env.Shared.Subst acc next |> Result.map (fun () -> acc)
+                            // (Without the units: `U^1` beside `T<day>^1` took on `day`.)
+                            | a, b -> unify env.Shared.Subst a b |> Result.map (fun () -> acc)
                         // UNITS MULTIPLY: prodsum is a sum of PRODUCTS, so the
                         // result's element unit is the product of the operands'
                         // (as for `a * b`), not the first operand's -- the
                         // promotion join above keeps `acc` whole, unit included,
                         // which typed prodsum(meters, seconds) as meters.
                         let joinElemUnits (acc: IRType) (next: IRType) : Result<IRType, TypeError> =
+                            // (cells whose unit a later application decides give a sum whose unit it decides too:
+                            // a bare variable would claim the unit of the parameter it came from)
+                            let isOpen (t: IRType) = carriedUnits env t |> Option.exists _.Open
+                            let anyOpen = isOpen acc || isOpen next
                             joinElem acc next |> Result.bind (fun joined ->
-                                unitRulesForOpWith OpMul (IR.getUnits (env.Shared.Subst.Resolve acc))
-                                                         (IR.getUnits (env.Shared.Subst.Resolve next)) None
+                                (if anyOpen then Ok (Some unitOpen)
+                                 else unitRulesForOpWith OpMul (IR.getUnits (env.Shared.Subst.Resolve acc))
+                                                               (IR.getUnits (env.Shared.Subst.Resolve next)) None)
                                 |> Result.map (fun u ->
                                     let bare = IR.stripUnits (env.Shared.Subst.Resolve joined)
                                     match u with
@@ -348,9 +354,10 @@ and inferDecompact ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) array
                     // one of those would be a lie on a plain axis (the IR
                     // validator enforces the kind/Tag agreement, and
                     // orbitLevelsOf would keep answering with the level list).
+                    // Its name is the base axis's.
                     let denseAxis () =
                         { Id = env.Shared.Builder.FreshId(); Rank = 1; Extent = baseExtent
-                          Symmetry = SymNone; Tag = None; IxKind = IxKPlain
+                          Symmetry = SymNone; Tag = orbitBaseTag ix; IxKind = IxKPlain
                           Kind = SDimension; Dependencies = [] }
                     let newIndexTypes = List.init axes (fun _ -> denseAxis ())
                     let resultType = mkArrayArrow newIndexTypes arrTy.ElemType None
@@ -952,6 +959,8 @@ and stackJoinOperandTypes
         match rest with
         | [] -> Ok (List.rev acc)
         | te :: tl ->
+            // (a `T^k` parameter is an array of rank k)
+            materializeArityVar env te opName
             match env.Shared.Subst.Resolve te.Type with
             | ArrayElem at ->
                 match at.IndexTypes |> List.tryFindIndex (isDenseStackableSlot >> not) with
@@ -1055,6 +1064,52 @@ and inferJoin ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arrays: E
                 let resultType = mkArrayArrow resultIndexTypes first.ElemType None
                 mkTyped (TExprJoin (tExprs, dim)) resultType)))
 
+/// subset(A, d, lo..hi): a copy of the positions lo..hi of axis d. The range is judged as any `lo..hi` is (an
+/// integer range that folds, BL3039 when it holds nothing), and its bounds must fold: they are the length of the
+/// result's axis, which is a new unnamed one, as a join's is. An axis whose length only the run knows is checked
+/// then (BL8006, in every lane).
+and inferSubset ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (array: Expr) (dim: int) (range: Expr) : TypeResult<TypedExpr> =
+    typed {
+        let! tArr = inferExpr env array
+        let! arrTy = requireArrayArgMinRank env tArr "subset" (dim + 1)
+        match arrTy.IndexTypes |> List.tryFindIndex (isDenseStackableSlot >> not) with
+        | Some bad -> return! Error (StackJoinCompactSlot ("subset", bad))
+        | None ->
+        if dim >= arrTy.IndexTypes.Length then
+            return! Error (SubsetDimRange (dim, arrTy.IndexTypes.Length))
+        elif arrTy.IsVirtual then
+            return! Error (SubsetVirtual (ppIRType tArr.Type))
+        else
+        let slot = arrTy.IndexTypes[dim]
+        let extent = tryEvalIntIR slot.Extent
+        let toEnd, lo, hi =
+            match range.Kind with
+            | ExprKind.ExprDotDot (lo, { Kind = ExprKind.ExprWildcard }) -> true, lo, lo
+            | ExprKind.ExprDotDot (lo, hi) -> false, lo, hi
+            | _ -> false, range, range
+        let folded (r: Expr) =
+            inferExpr env r |> Result.map (fun t ->
+                match t.Kind with
+                | TExprDotDot ({ Kind = TExprLit (LitInt a) }, { Kind = TExprLit (LitInt b) }) -> Some (a, b)
+                | _ -> None)
+        // (a split's second part: its start is the end of the first part, `0..i`, already judged there)
+        let! bounds =
+            if toEnd then folded (inheritSpan range (ExprKind.ExprDotDot (inheritSpan lo (ExprKind.ExprLit (LitInt 0L)), lo)))
+            else folded (inheritSpan range (ExprKind.ExprDotDot (lo, hi)))
+        let! (lo, hi) =
+            match bounds, toEnd, extent with
+            | None, _, _ -> Error (SubsetBoundsNotStatic false)
+            | Some (_, i), true, Some n -> Ok (i, n)
+            | Some _, true, None -> Error (SubsetBoundsNotStatic true)
+            | Some b, false, _ -> Ok b
+        if lo < 0L || hi <= lo || (match extent with Some n -> hi > n | None -> false) then
+            return! Error (SubsetOutOfRange (lo, hi, dim, extent))
+        else
+        let shaped = subsetArrayType arrTy dim (hi - lo)
+        let slots = shaped.IndexTypes |> List.mapi (fun d ix -> if d = dim then { ix with Id = env.Shared.Builder.FreshId() } else ix)
+        return mkTyped (TExprSubset (tArr, dim, lo, hi - lo)) (mkArrayArrow slots arrTy.ElemType None)
+    }
+
 and inferTranspose ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) array d1 d2 : TypeResult<TypedExpr> =
     inferExpr env array |> Result.bind (fun tArr ->
         // minRank: transpose needs at least 2 dimensions, and specifically
@@ -1154,7 +1209,7 @@ and inferGroupBy ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) values 
             match gridCase with
             | Some (outer, aliasKey) ->
                 let aliases = aliasKey.Split(',') |> List.ofArray
-                let segs = aliases |> List.choose (fun a -> Map.tryFind a env.Segmentations)
+                let segs = aliases |> List.choose (segmentationOf env >> Option.map snd)
                 if arrTy.IndexTypes.Length <> 2 then
                     Error (SegmentedDomainErr $"group_by over segments({aliasKey}): the values must be a rank-2 array over those two axes (got rank {arrTy.IndexTypes.Length})")
                 elif segs.Length <> 2 then
@@ -1178,7 +1233,7 @@ and inferGroupBy ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) values 
                         let resultType = mkArrayArrow [outer'; member_] arrTy.ElemType None
                         Ok (mkTyped (TExprGroupBy (tVals, tGrouping)) resultType)
             | None ->
-            // Extract group structure from GroupKeys type, or fall back for raw key arrays
+            // Extract group structure from the GroupKeys type.
             let (outerIdx, memberIdx) =
                 match env.Shared.Subst.Resolve(tGrouping.Type) with
                 | IRTGroupKeys (outer, _, _) ->
@@ -1200,7 +1255,10 @@ and inferGroupBy ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) values 
                      | _ -> ())
                     (outer', member_)
                 | _ ->
-                    // Fallback: treat second arg as raw key array (backward compat)
+                    // Not (yet) a grouping. The type may still be open here (a
+                    // parameter), so the verdict is the post-zonk sweep's
+                    // (TypeCheckValidate.collectNonGroupings, G573); until then
+                    // the result has the shape a grouping gives.
                     let outer = {
                         Id = env.Shared.Builder.FreshId(); Rank = 1
                         Extent = IRParam ("__ngroups", 0, IRTNat None)
@@ -1358,7 +1416,7 @@ and requireGroupingName ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) 
 /// applied to explicit rows, one per store in declaration order, each a
 /// bare name over its own store's axis with that store's extent.
 and inferUngroupRows ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (rows: Expr list) (alias: string) : TypeResult<TypedExpr> =
-    match Map.tryFind alias env.Segmentations with
+    match segmentationOf env alias |> Option.map snd with
     | None -> Error (SegmentedDomainErr $"ungroup([..], {alias}): '{alias}' is not a `Chunked<..>` index alias in scope")
     | Some seg ->
         match segmentationFileOffsets seg with
@@ -1415,7 +1473,7 @@ and inferUngroup ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (groupe
                 if a.Contains "," then
                     // a grid grouping's result: two axes come back
                     let aliases = a.Split(',') |> List.ofArray
-                    let segs = aliases |> List.choose (fun x -> Map.tryFind x env.Segmentations)
+                    let segs = aliases |> List.choose (segmentationOf env >> Option.map snd)
                     if segs.Length <> 2 then Error (SegmentedDomainErr $"ungroup: the tile grouping's axes {a} are not both in scope")
                     else
                         let bounds = segs |> List.map segmentationOffsets
@@ -1440,7 +1498,7 @@ and inferUngroup ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (groupe
                     let what = if env.Shared.GroupRowMapOuters.ContainsKey outer.Id then "a per-group row map over a KEY grouping" else "a KEY grouping (group_keys)"
                     Error (SegmentedDomainErr $"ungroup(_, {a}): the grouped array is {what}, whose rows are in the grouping's permuted order; restoring the axis is a scatter by its permutation, not built (G90 v2). ungroup restores the axis of a structural grouping (`group_by(_, segments(A))`) and of row maps over one")
                 else
-                match Map.tryFind a env.Segmentations with
+                match segmentationOf env a |> Option.map snd with
                 | None -> Error (SegmentedDomainErr $"ungroup(_, {a}): '{a}' is not a `Chunked<..>` index alias in scope")
                 | Some seg ->
                     let g = int64 (List.length (segmentationOffsets seg) - 1)
@@ -1489,20 +1547,10 @@ and inferReplicate ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) count
         // phase uses. env.StaticValues/StaticFunctions were populated in the
         // checkModule pre-pass.
         let n =
-            match tC.Kind with
+            match (throughFixedLiteral tC).Kind with
             | TExprLit (LitInt v) -> Some v
             | _ ->
-                let staticEnv : StaticEval.StaticEnv =
-                    { Values = env.StaticValues
-                      Globals = env.StaticValues
-                      Functions =
-                        env.StaticFunctions
-                        |> Map.map (fun _ (fd: FunctionDecl) -> StaticEval.staticFuncDefOf fd)
-                      CalledFunctions = ref Set.empty
-                      ProviderRoots = Map.empty
-                      Segments = Map.empty; Widths = Map.empty
-                      Structs = Map.empty }
-                match StaticEval.evalExpr staticEnv StaticEval.maxSteps count with
+                match StaticEval.evalExpr { staticEnvOf env with Structs = Map.empty } StaticEval.maxSteps count with
                 | Ok (StaticEval.SVInt v) -> Some v
                 | _ -> None
         // Normalize the resolved count to a literal in the typed tree, so the
@@ -1521,6 +1569,7 @@ and inferReplicate ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) count
             // replicate(1, c) == c
             Ok tB
         | Some n when n >= 2L ->
+            materializeArityVar env tB "replicate"
             let resolved = env.Shared.Subst.Resolve(tB.Type)
             // Create anonymous Idx<N> for the replicate dimension
             let seqIdx = {
@@ -1536,12 +1585,13 @@ and inferReplicate ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) count
                 match resolved with
                 | ArrayElem arrTy ->
                     mkArrayLike { arrTy with IndexTypes = seqIdx :: arrTy.IndexTypes }
-                | IRTScalar et ->
-                    mkArrayArrow [seqIdx] (IRTScalar et) None
+                | IRTScalar _ | IRTUnitAnnotated _ | IRTIdxTagged _ | IRTNat _ | IRTTuple _ | IRTNamed _ ->
+                    mkArrayArrow [seqIdx] resolved None
                 // `replicate(n, pure(c))` over a scalar c: c's element (G461: it fell to the Float64 fallback below, a
                 // Float32 or integer constant included).
                 | IRTComputation (IRTScalar et) ->
                     mkArrayArrow [seqIdx] (IRTScalar et) None
+                | IRTInfer _ -> mkArrayArrow [seqIdx] resolved None
                 | _ ->
                     // Same fallback as the sequence case above.
                     mkArrayArrow [seqIdx] (IRTScalar ETFloat64) None

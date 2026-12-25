@@ -1,0 +1,15 @@
+// TEST: A function declared after an import of its name
+// MODULE: Main
+// An import and a later declaration are two functions; they were emitted under one
+// name (BL9002, gap G737).
+module Main
+from Lib import g, n
+import Lib
+function g(k: Int64) -> Int64 = k + 10
+let static n: Int64 = 9
+let mine = g(Int64(1))
+let theirs = Lib.g(Int64(1))
+// EXPECT: mine = 11
+// EXPECT: theirs = 101
+let read = n
+// EXPECT: read = 9

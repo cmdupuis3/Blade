@@ -1,0 +1,17 @@
+// TEST: Masks, Sort Keys And Fold Kernels Convert Too (G769)
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 7.0
+let far = h > 1.0
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let above = mask(xs, lambda(x) -> x > h)
+let sorted = sort(xs, lambda(x) -> if x > h then 0.0 - x else x)
+let folded = reduce(xs, lambda(a, b) -> a + b + h)
+let chosen = method_for(xs) <@> lambda(x) -> match x > h with | true -> x + h | false -> x - h |> compute
+// EXPECT: above = [true, true]
+// EXPECT: sorted = [2.0, 1.0]
+// EXPECT: folded = 3.5
+// EXPECT: chosen = [1.5, 2.5]

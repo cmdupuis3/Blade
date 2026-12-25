@@ -1,0 +1,75 @@
+// TEST: the members of a tuple a function returns carry the units its body gives them
+// ============================================================================
+// Gaps G1016 and G1065: a tuple returned by a function with open parameters was
+// typed without units, at a direct call and as the value of a kernel, so an
+// annotation in another scale converted nothing.
+// ============================================================================
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let t: Float64<second> = 1.5
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function two(x) = (x, x * 2.0)
+function nest(x, y) = ((x, x * y), y)
+function ap(f, x) = f(x)
+let dup = lambda(x) -> (x, x * 2.0)
+// direct calls: by name, through a lambda, a passed function, a member
+let a1: Float64<meter> = two(q)[1]
+let a2: Float64<meter> = dup(q)[1]
+let (p, p2) = two(q)
+let a3: Float64<meter> = p2
+let a4: Float64<meter * second> = nest(q, t)[0][1]
+let v = ap(two, q)
+let a5: Float64<meter> = v[1]
+let a6 = two(q)[1] + h
+let a7 = h + two(q)[1]
+let a9: Float64<meter> = (lambda(f, x) -> f(x))(two, q)[1]
+function held(f, x) = { let y = f(x)
+  y }
+let a10: Float64<meter> = held(two, q)[1]
+// one that calls itself and keeps its units
+function swap_n(n: Int64, x, y) = if n <= 0 then (x, y) else swap_n(n - 1, y, x)
+let a8: Float64<meter> = swap_n(3, q, q)[0]
+// a kernel that ends in such a call
+let maps = method_for(d) <@> lambda(x) -> two(x) |> compute
+let b1: Float64<meter> = maps(1)[1]
+let named = method_for(d) <@> dup |> compute
+let b2: Float64<meter> = named(1)[1]
+let nested = method_for(d) <@> lambda(x) -> nest(x, t) |> compute
+let b3: Float64<meter * second> = nested(1)[0][1]
+let bound = method_for(d) <@> lambda(x) -> { let w = two(x)
+  w } |> compute
+let b4: Float64<meter> = bound(1)[1]
+// a kernel that takes one apart
+let c1 = method_for(d) <@> lambda(x) -> two(x)[1] + h |> compute
+let c2 = method_for(d) <@> lambda(x) -> { let (u, w) = two(x)
+  w + h } |> compute
+let c3 = method_for(d) <@> lambda(x) -> { let w = ap(two, x)
+  w[1] + h } |> compute
+// in a function, and an array of tuples it returns
+function f(x: Float64<km>) -> Float64<km> = { let w = two(x)
+  w[1] + h }
+let e1 = f(q)
+function squares(xs) = method_for(xs) <@> lambda(x) -> (x, x * x) |> compute
+let e2: Float64<meter^2> = squares(d)(1)[1]
+// EXPECT: a1 = 4000.0
+// EXPECT: a2 = 4000.0
+// EXPECT: a3 = 4000.0
+// EXPECT: a4 = 3000.0
+// EXPECT: a5 = 4000.0
+// EXPECT: a6 = 4.5
+// EXPECT: a7 = 4500.0
+// EXPECT: a8 = 2000.0
+// EXPECT: a9 = 4000.0
+// EXPECT: a10 = 4000.0
+// EXPECT: b1 = 4000.0
+// EXPECT: b2 = 4000.0
+// EXPECT: b3 = 3000.0
+// EXPECT: b4 = 4000.0
+// EXPECT: c1 = [2.5, 4.5]
+// EXPECT: c2 = [2.5, 4.5]
+// EXPECT: c3 = [2.5, 4.5]
+// EXPECT: e1 = 4.5
+// EXPECT: e2 = 4000000.0

@@ -576,7 +576,7 @@ let planRecPrintReplays (modul: IRModule) : unit =
                 | ArrayElem at ->
                     let elemOk =
                         match IR.stripUnits at.ElemType with
-                        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32) -> true
+                        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64) -> true
                         | _ -> false
                     let lits =
                         at.IndexTypes |> List.map (fun ix ->
@@ -683,7 +683,7 @@ let planRecPrintReplays (modul: IRModule) : unit =
                     | _ -> false) rb.Value
             let longStep =
                 hasOmp && ompThreadEmissionEnabled ()
-                && (let cells = extents.Tail |> List.fold (*) 1L
+                && (let cells = Blade.OrbRank.cellsOrMax extents.Tail
                     let bodies = reach |> List.filter _.IsOmpParallel |> List.map _.Body
                     match Blade.LoopLength.perIteration Set.empty resolveCallable (fun _ -> None) bodies with
                     | Some (perCell, _) -> perCell * float cells >= float (Blade.Knobs.ompMinLengthValue ())
@@ -718,7 +718,7 @@ let planRecPrintReplays (modul: IRModule) : unit =
                       Snapshots = snaps |> List.map (fun (p, b) -> (p, b.Id, bindingCppName b)) }
                 cell.Value <- cell.Value @ [ plan ]
                 let n = extents.Head
-                let rowCells = extents.Tail |> List.fold (*) 1L
+                let rowCells = Blade.OrbRank.cellsOrMax extents.Tail
                 let snapText =
                     if snaps.IsEmpty then ""
                     else " (filling the snapshots of rows " + (snaps |> List.map (fst >> string) |> String.concat ", ") + ")"
@@ -761,7 +761,7 @@ let extentAgreementGuard (ind: string) (what: string) (lhsLabel: string) (lhs: s
 /// scalar folds and the loop read `.data` of a scalar (BL9002). A binding the
 /// type checker typed keeps its type; a scalar-typed one whose value is such a
 /// stage takes the array type. None when the value is no stage over an array.
-let private stagedArrayType (ctx: CodeGenContext) (value: IRExpr) : IRType option =
+let internal stagedArrayType (ctx: CodeGenContext) (value: IRExpr) : IRType option =
     // WALKER: evaluator -- the array type of a staged value through compute / stage / choice / guard; default = the node's own inferExprType when an array, else None, safe because stagedArrayType then keeps the binding's checked type
     let rec arrayOf (e: IRExpr) : IRType option =
         match e with
@@ -772,16 +772,26 @@ let private stagedArrayType (ctx: CodeGenContext) (value: IRExpr) : IRType optio
                 | Some t -> Some t
                 | None -> (match inferExprType f with FuncElem (_, r) -> Some r | _ -> None)
             match arrayOf c, cellTy with
-            | Some (ArrayElem arr), Some t when (match stripUnits t with IRTScalar _ -> true | _ -> false) ->
+            | Some (ArrayElem arr), Some t when isClosedCellType t ->
                 Some (mkArrayLike { arr with ElemType = t })
             | Some (ArrayElem _ as at), _ -> Some at
             | _ -> None
         | IRChoice (l, _) -> arrayOf l
         | IRGuard (_, b) -> arrayOf b
         | _ -> (match stripUnits (inferExprType e) with ArrayElem _ as t -> Some t | _ -> None)
-    match value with
-    | IRCompute (IRFunctorMap _) | IRFunctorMap _ -> arrayOf value
+    match Blade.IRLift.stripComputes value with
+    | IRFunctorMap _ as stage -> arrayOf stage
     | _ -> None
+
+/// The type a computed member is bound at: a name's own, and a `<$>` stage's
+/// ARRAY type, which `inferExprType` does not answer (gap G590).
+let internal computedMemberType (ctx: CodeGenContext) (c: IRExpr) : IRType =
+    match c with
+    | IRVar (_, t) -> t
+    | _ ->
+        match stagedArrayType ctx c with
+        | Some t -> t
+        | None -> inferExprType c
 
 /// Read a name at its own position of an ordered emission
 /// (CodeGenExprSupport.nameReadBeforeLaterWrite): `auto <tmp> = <name>;` and
@@ -810,7 +820,7 @@ let private reduceSeedIsGuarded (seed: IRExpr) : bool = isGuardedFoldSeed seed
 /// level bounded by an outer index has no bound to read outside the nest; the
 /// deferred fold refuses those inputs). A leaf it cannot read is a coded
 /// refusal, never a fold that returns its seed over nothing.
-let private reduceNonEmptyGuard (ctx: CodeGenContext) (builder: IRBuilder) (ind: string) (compExpr: IRExpr) (_kernelExpr: IRExpr) : string list =
+let private reduceNonEmptyTest (ctx: CodeGenContext) (builder: IRBuilder) (ind: string) (compExpr: IRExpr) : Result<string list, string> =
     // WALKER: spine -- follows a fold's computation to its leaf applies; default Error = "no readable leaf", safe because the guard then refuses the fold (coded) instead of dropping the test
     let rec leaves (seen: Set<IRId>) (e: IRExpr) : Result<string list, string> =
         match e with
@@ -854,7 +864,7 @@ let private reduceNonEmptyGuard (ctx: CodeGenContext) (builder: IRBuilder) (ind:
                 let levelConds (b: LoopIndexBinding) : Result<string list, string> =
                     match domainPlanOfLevel b with
                     // a closed-form domain level: its static count decides
-                    // (an empty domain warns at check time and fails here)
+                    // (an empty domain is BL3040 at its declaration; fail closed)
                     | Some plan -> if plan.Card >= 1L then Ok [] else Ok [ "0" ]
                     | None ->
                     // a level bounded by an outer index has no bound to read
@@ -887,12 +897,52 @@ let private reduceNonEmptyGuard (ctx: CodeGenContext) (builder: IRBuilder) (ind:
                     | Error w, _ | _, Error w -> Error w) (Ok [])
         | _ -> Error "a leaf that is not a map application"
     match leaves Set.empty compExpr with
-    | Ok [] -> []
+    | Ok [] -> Ok []
     | Ok conds ->
         let test = conds |> List.distinct |> List.map (fun c -> $"({c}) == 0") |> String.concat " || "
-        [ $"{ind}if ({test}) {{ blade_rt::panic(\"BL8003\", \"reduce: empty array, no reduction possible\", {declPanicArgs ()}); }}" ]
+        Ok [ $"{ind}if ({test}) {{ blade_rt::panic(\"BL8003\", \"reduce: empty array, no reduction possible\", {declPanicArgs ()}); }}" ]
+    | Error why -> Error why
+
+/// reduceNonEmptyTest for a fold that runs its own pass: a leaf it cannot read
+/// is the coded refusal.
+let private reduceNonEmptyGuard (ctx: CodeGenContext) (builder: IRBuilder) (ind: string) (compExpr: IRExpr) (_kernelExpr: IRExpr) : string list =
+    match reduceNonEmptyTest ctx builder ind compExpr with
+    | Ok lines -> lines
     | Error why ->
         codegenError ctx ind $"the unseeded fold over a computation that may have no cell cannot read its extents here ({why}); give the fold a starting value, `reduce(c, op, seed)` (design-finding note 4)"
+
+/// The group count of a grouping by position, `Idx<N>` keys: one entry per
+/// position in each of its tables, so a count that no table can hold is refused
+/// here. It used to wrap to 32 bits, and a legal key was then out of bounds
+/// (gap G736).
+let private groupCount (n: int64) : int64 =
+    if n > int64 System.Int32.MaxValue then
+        Blade.Failure.unsupported $"group_keys over an index type of {n} positions is not supported: the grouping keeps one entry per position, and at most {System.Int32.MaxValue}"
+    n
+
+/// A per-group table of a grouping whose count is static: on the stack while it
+/// is small, else from the heap as the discovered groupings' tables are -- three
+/// tables of a million groups overflowed the stack (gap G991).
+let private groupTable (ind: string) (name: string) (table: string) (cells: int64) (zeroed: bool) : string =
+    if cells <= 4097L then
+        let init = if zeroed then " = {0}" else ""
+        $"{ind}size_t {name}__{table}[{cells}]{init};"
+    else
+        let init = if zeroed then "()" else ""
+        $"{ind}size_t* {name}__{table} = new size_t[{cells}]{init};"
+
+/// An `if` arm that is a block, through nested `if`s: `{ let q = 1.0; y }`.
+// WALKER: spine -- a block arm through nested `if` arms; default false = "not a block", safe because the arm then keeps the emission it had
+let rec private armIsBlock (e: IRExpr) : bool =
+    match e with
+    | IRLet _ -> true
+    | IRIf (_, t, f) -> armIsBlock t || armIsBlock f
+    | _ -> false
+
+/// Emit the array a guard reads its cells from: freed with the frame when the result
+/// keeps nothing of it (a plain dense pool under a table of its own).
+let private guardSource (result: IRType) (builder: IRBuilder) (emit: unit -> 'T) : 'T =
+    if isPlainDensePool result then asTemporaries builder emit else emit ()
 
 let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) : string list * CodeGenContext =
     // TAILCALLS-OFF: grows with the nesting of blocks and lets inside a binding's value; guarded by
@@ -902,6 +952,12 @@ let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilde
         match stripUnits binding.Type, stagedArrayType ctx binding.Value with
         | ArrayElem _, _ | _, None -> binding
         | _, Some t -> { binding with Type = t }
+    // (`let v = t[0]` itself is genTupleProjBinding's)
+    let (ctx, binding) =
+        if binding.Value.IsIRTupleProj then (ctx, binding)
+        else
+            let (named, value) = nameProjectedMembers ctx builder binding.Value
+            (named, { binding with Value = value })
     let (startCode, ctx, binding) = forceStatementStart ctx binding builder
     let (code, ctx') =
         withLoopLength (fun id -> Map.tryFind id ctx.DeferredComputations) binding.Value (fun () -> genBindingDispatch ctx binding builder)
@@ -919,6 +975,41 @@ let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilde
          cell.Value <- Set.add binding.Id cell.Value
      | _ -> ())
     (code, ctx')
+
+/// A member of a deferred tuple IS that computation (formalism 10.2), and the tuple has no
+/// C++ object: a projection inside a value (`t[0] |> compute`, `reduce(t[1], (+))`) reads
+/// the member by its name. A member written in place gets one here, at its first such use.
+/// Asked at module level (genBinding) and of every statement of a body (genFuncBodyScoped).
+and nameProjectedMembers (ctx: CodeGenContext) (builder: IRBuilder) (value: IRExpr) : CodeGenContext * IRExpr =
+    if not (ctx.DeferredComputations |> Map.exists (fun _ d -> d.IsIRTuple)) then (ctx, value)
+    else
+    let isTuple (e: IRExpr) = match stripUnits (typeOf e) with IRTTuple _ -> true | _ -> false
+    let memberOf (ctx: CodeGenContext) (e: IRExpr) =
+        match e with
+        | IRTupleProj (IRVar (id, _), i, isFlat) ->
+            (match Map.tryFind id ctx.DeferredComputations with
+             | Some (IRTuple es) when i < es.Length && not (isFlat && List.exists isTuple es) -> Some (id, es, i)
+             | _ -> None)
+        | _ -> None
+    let mutable named = ctx
+    iterIRExpr (fun e ->
+        match memberOf named e with
+        | Some (id, es, i) when not es[i].IsIRVar ->
+            let (fresh, ty) = (builder.FreshId(), typeOf es[i])
+            let tuple = Map.tryFind id named.VarNames |> Option.defaultValue (localVarName id)
+            let withName = addVarName fresh $"{tuple}__{i}_{fresh}" named
+            named <-
+                { withName with
+                    DeferredComputations =
+                        withName.DeferredComputations
+                        |> Map.add fresh es[i]
+                        |> Map.add id (IRTuple (es |> List.mapi (fun j e -> if j = i then IRVar (fresh, ty) else e))) }
+        | _ -> ()) value
+    let ctx = named
+    (ctx, value |> mapIRExpr (fun e ->
+        match memberOf ctx e with
+        | Some (_, es, i) -> es[i]
+        | None -> e))
 
 /// THE STATEMENT PRE-PASS OF THE WHOLE-VALUE FORMS. Every emitter of
 /// genBindingDispatch that renders a part of its value through exprToCpp names
@@ -968,7 +1059,7 @@ and startReadsOf (ctx: CodeGenContext) (value: IRExpr) : IRId list option =
     | IRArrayLit _ | IRStructLit _ | IRConstraintCheck _ | IRRange _ | IRProdSum _
     | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _
     | IRGroupKeys _ | IRGroupBy _ | IRUngroupGrid _ | IRUngroup _ | IRUngroupRows _
-    | IRTranspose _ | IRDecompact _ | IRStack _ | IRJoin _ | IRArrayNegate _ | IRArrayConjugate _
+    | IRTranspose _ | IRDecompact _ | IRStack _ | IRJoin _ | IRSubset _ | IRArrayNegate _ | IRArrayConjugate _
     | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _ | IRLuSolve _ ->
         Some (collectDeferredPositionalReads ctx value)
     | _ -> None
@@ -1001,8 +1092,8 @@ and materializeLiteralMembers (ctx: CodeGenContext) (builder: IRBuilder) (name: 
         | IRVar _ | IRCompute (IRVar _) when not inTuple -> e
         | leaf ->
             match explicitComputeTupleMember accCtx leaf with
-            | Some c -> bindTemp c (inferExprType c)
-            | None when bareDeferredTupleMember accCtx leaf -> bindTemp leaf (inferExprType leaf)
+            | Some c -> bindTemp c (computedMemberType accCtx c)
+            | None when bareDeferredTupleMember accCtx leaf -> bindTemp leaf (computedMemberType accCtx leaf)
             | None -> leaf
     match value with
     | IRArrayLit _ | IRStructLit _ ->
@@ -1141,6 +1232,8 @@ and genBindingDispatch (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
         genStackJoinBinding ctx binding builder arrs None
     | IRJoin (arrs, dim) ->
         genStackJoinBinding ctx binding builder arrs (Some dim)
+    | IRSubset (arrExpr, dim, start, length) ->
+        genSubsetBinding ctx binding builder arrExpr dim start length
     | IRDecompact (arrExpr, d) ->
         genDecompactBinding ctx binding builder arrExpr d
     | IRArrayNegate arrExpr | IRArrayConjugate arrExpr ->
@@ -1177,7 +1270,7 @@ and genBindingDispatch (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
         let ctx' = addVarName binding.Id name ctx
         (code, ctx')
     | IRArrayLit (elements, arrType) ->
-        let code = genArrayLiteral ctx name binding.Name elements arrType
+        let code = genArrayLiteral ctx name binding.Name (letLeavesItsFrame binding.Id) elements arrType
         let ctx' = addVarName binding.Id name ctx
         (code, ctx')
     | IRUninit _ ->
@@ -1344,6 +1437,8 @@ and genBindingDispatch (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
         genVarAliasBinding ctx binding builder srcId
     | IRBind (comp, cont) ->
         genBindChainBinding ctx binding builder comp cont
+    | IRIf _ | IRMatch _ when (match binding.Type with ArrayElem at -> Blade.TypeLower.isGroupedRaggedShape at.IndexTypes | _ -> false) ->
+        genGroupedChoiceBinding ctx binding builder ind name
     | IRTuple _ | IRComplex _ | IRFma _ | IRRandAt _ | IRFieldAccess _ | IRLit _ | IRBinOp _ | IRUnaryOp _ | IRIf _ | IRApp _ | IRParam _ | IRMatch _
     // display.emit is a Bool-valued scalar like the rest of this group -- the
     // frame write is a side effect of evaluating it, and it lands in main()'s
@@ -1384,8 +1479,8 @@ and genBindingDispatch (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
         // positionally in it (`x(0) = g(1)`) is forced first, at the
         // statement, as in every other binding. (A write THROUGH a deferred
         // binding is refused at lowering, BL4005, gap G60.)
-        let (forceCode, ctx) = forceDeferredPositionalReads ctx builder ($"{name}__def") binding.Value
-        let code = [$"{ind}{(exprToCppCtx ctx binding.Value)};"]
+        let (forceCode, ctx) = forceDeferredPositionalReads ctx builder ($"{name}__def") (outsideStatementArms ctx.VarNames binding.Value)
+        let code = [$"{ind}{(exprToCppWithArms (genStatementArm ctx builder) ctx.VarNames binding.Value)};"]
         let ctx' = addVarName binding.Id name ctx
         (forceCode @ code, ctx')
 
@@ -1510,19 +1605,23 @@ and private genReduceComputeDispatch (ctx: CodeGenContext) (binding: IRBinding) 
     // seed (evaluated here, as the joined pass did) combined with the
     // lane partial through the leg's wrapper. The same leaf names and
     // tuple as genReduceJoinCore, so the projections are unchanged.
-    // A GUARDED fold (design-finding note 4) takes the fold's own form, which
-    // tests its extents after it (reduceNonEmptyGuard): a producer-carried
-    // form below has no nest of the fold's own to test, so its publication,
-    // if any, is set aside.
-    let guarded = reduceSeedIsGuarded seedExpr
-    if guarded then
+    // A GUARDED fold (design-finding note 4) whose producer carried it tests
+    // the extents at its own statement, ahead of the published values (gap
+    // G602): what it folds is stored by then, so its nest's bounds are read
+    // from the operands themselves. Where they cannot be read the publication
+    // is set aside and the fold runs its own pass, which tests after it.
+    let carriedTest =
+        if reduceSeedIsGuarded seedExpr then reduceNonEmptyTest ctx builder ind compExpr else Ok []
+    let setAside = Result.isError carriedTest
+    let carriedTest = Result.defaultValue [] carriedTest
+    if setAside then
         (match Blade.Optimize.EpilogueLegTable.tryJoin binding.Id with
          | Some lp -> lp.EmittedCpp.Value <- None
          | None -> ())
         (match Blade.Optimize.HotRowTable.tryConsumer binding.Id with
          | Some plan -> plan.EmittedCpp.Value <- None
          | None -> ())
-    let legPlan = if guarded then None else Blade.Optimize.EpilogueLegTable.tryJoin binding.Id
+    let legPlan = if setAside then None else Blade.Optimize.EpilogueLegTable.tryJoin binding.Id
     match legPlan, kernelExpr, seedExpr with
     | Some lp, IRTuple ks, IRTuple ss when lp.EmittedCpp.Value.IsSome && ks.Length = lp.Legs.Length && ss.Length = lp.Legs.Length ->
         let published = lp.EmittedCpp.Value.Value
@@ -1551,7 +1650,7 @@ and private genReduceComputeDispatch (ctx: CodeGenContext) (binding: IRBinding) 
         let tupleLine = $"""{ind}auto {name} = std::make_tuple({(leafNames |> String.concat ", ")});"""
         let ctx' = addVarName binding.Id name ctx
         let ctxOut = { ctx' with TupleChildren = Map.add name leafNames ctx'.TupleChildren }
-        (lines @ [ tupleLine ], ctxOut)
+        (carriedTest @ lines @ [ tupleLine ], ctxOut)
     | _ ->
     (match legPlan with
      | Some lp when not lp.DecidedCpp.Value ->
@@ -1563,7 +1662,7 @@ and private genReduceComputeDispatch (ctx: CodeGenContext) (binding: IRBinding) 
                 | Some call -> [ $"{call} stays inlined (planned for these legs under the OPT-IN BLADE_EPILOGUE_LEGS=1 arm, whose lifetime audit is incomplete, G69); its pools are still released once at the call's return-boundary event (IRReleasePools)" ]
                 | None -> []))
      | _ -> ())
-    match (if guarded then None else Blade.Optimize.HotRowTable.tryConsumer binding.Id) with
+    match (if setAside then None else Blade.Optimize.HotRowTable.tryConsumer binding.Id) with
     // B1 (round-2 cell epilogues): the producer's flat sweep already fed
     // this fold (CodeGenLoopNest.tryGenFlatEpilogueNest published the
     // form). What remains is the CONSUMER's own part, at the consumer's
@@ -1613,7 +1712,7 @@ and private genReduceComputeDispatch (ctx: CodeGenContext) (binding: IRBinding) 
                         decl
                         @ [ $"{ind}// cell epilogue: the lane-tree partial was fed behind `{plan.ProducerName}`'s stores; the seed and the combine stay here"
                             $"{ind}{name} = {wname}({name}, {part});" ]
-            (code, addVarName binding.Id name ctx)
+            (carriedTest @ code, addVarName binding.Id name ctx)
         | _ ->
             // Unreachable (buildFlatEpilogue resolved the same kernel);
             // loud rather than a silent two-pass over consumed partials.
@@ -1639,7 +1738,7 @@ and private genReduceComputeDispatch (ctx: CodeGenContext) (binding: IRBinding) 
         let note =
             [ $"{ind}// hot-row fold: the row values of `{plan.ProducerName}`'s row map were computed behind each produced row into {rsName} (Blade.Optimize.planHotRowFolds); this is the outer combine over them, same order, same seed" ]
         let (code, ctx') = genReduceBinding ctxR binding builder rsVar kernelExpr (Some seedExpr)
-        (note @ code, ctx')
+        (carriedTest @ note @ code, ctx')
     | _ ->
     genReduceComputeBinding ctx binding builder compExpr kernelExpr seedExpr
 
@@ -1667,6 +1766,19 @@ and genScalarExprBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
     // member, inside its own arm -- never both branches' producers ahead of
     // the condition.
     | IRIf _ when ifNeedsMemberOrder ctx binding.Value ->
+        genMemberOrderedIfBinding ctx binding builder
+    // An `if` at main's top level with an array guard, or a `<$>` stage over an
+    // array (gap G590), inside an arm (`if p then tot(guard(q, a)) else 0.0`,
+    // gap G331): the lift bound it to a let INSIDE the arm (an untaken arm
+    // evaluates nothing), and a C++ conditional expression has no room for the
+    // array it is computed into, so each arm is emitted in its own branch, as an
+    // array-valued arm is.
+    // (In a function body the return arm of genFuncBodyScoped does this.)
+    | IRIf (_, t, f) when (currentAllocScope ()).IsNone
+                          && (match stripUnits binding.Type with IRTScalar ETUnit | IRTUnit -> false | IRTScalar _ | ArrayElem _ | IRTTuple _ -> true | _ -> false)
+                          && (IRLift.armNeedsStatements t || IRLift.armNeedsStatements f
+                              // an ARRAY arm that is a block: its lets are statements (gap G1060)
+                              || ((match stripUnits binding.Type with ArrayElem _ -> true | _ -> false) && (armIsBlock t || armIsBlock f))) ->
         genMemberOrderedIfBinding ctx binding builder
     // A call whose argument is an explicit compute of an unforced array,
     // `f(m1 |> compute, 2.0)` (gap G57): the arguments are evaluated left to
@@ -1705,7 +1817,8 @@ and genScalarExprBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
     // below; this pre-pass covers reads nested in binops / ifs / calls / match.
     // After forcing, those bases are no longer in DeferredComputations, so the
     // IRIndex arm's guard falls through to the plain by-name render.
-    let (forceCode, ctx) = forceDeferredPositionalReads ctx builder ($"{name}__def") binding.Value
+    // (An arm rendered as statements of its own forces its reads itself.)
+    let (forceCode, ctx) = forceDeferredPositionalReads ctx builder ($"{name}__def") (outsideStatementArms ctx.VarNames binding.Value)
     let prepend (code, ctx') = (forceCode @ code, ctx')
     // Check if it's a tuple of deferred computations
     prepend <|
@@ -1739,11 +1852,63 @@ and genScalarExprBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
         let code = genScalarBinding ctx name (IRIndex (arrExpr', indices, identity)) binding.Type
         let ctx' = addVarName binding.Id name ctx
         (forceCode @ code, ctx')
+    | IRIf _ | IRMatch _ when isUnitValue binding.Value && not (statementArmsOf ctx.VarNames binding.Value).IsEmpty ->
+        // writes in arms that need statements (statementArmsOf)
+        let code = [ indentStr ctx + renderUnitStmtsWithArms (genStatementArm ctx builder) ctx.VarNames binding.Value ]
+        (code, addVarName binding.Id name ctx)
     | _ ->
         // Scalar expressions including tuples, field access, match, bind, pure
-        let code = genScalarBinding ctx name binding.Value binding.Type
+        let code = genScalarBindingWith (exprToCppWithArms (genStatementArm ctx builder) ctx.VarNames) ctx name binding.Value binding.Type
         let ctx' = addVarName binding.Id name ctx
         (code, ctx')
+
+/// An arm of a conditional that needs statements (statementArmsOf, gap G591), as
+/// a lambda called in its place: the arm's let chain through the ordinary let
+/// path, then the scalar it ends in. The lets are a scope of their own, run and
+/// left once: the one pass of a loop's body (genForRangeBinding), with the same
+/// escape analysis and the same per-let owners, so an array the arm computes is
+/// freed at the lambda's end and one that leaves it (a write to an outer name)
+/// is not. (A function body renders its arms with genFuncBody instead.) An array
+/// the arm ends in (a call's, gap G681) leaves it, as a function's result does.
+and genStatementArm (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId, string>) (arm: IRExpr) : string =
+    let armCtx = { ctx with VarNames = names; Indent = ctx.Indent + 1 }
+    let resultTy = inferExprType arm
+    let (lets, final) = unrollLetChain arm
+    let resultId = builder.FreshId()
+    let lets =
+        lets @ [ (resultId, final) ]
+        |> List.collect (fun (id, v) ->
+            let (hoisted, v') = hoistFreshPoolCallArgs ctx builder v
+            hoisted @ [ (id, v') ])
+    let kind =
+        if Blade.Optimize.holdsNoStorage resultTy then LoopScope
+        else FuncScope (Some (IRVar (resultId, resultTy)))
+    let escapes = computeScopeEscapes armCtx kind lets
+    let allocDepth = allocScopeDepth ()
+    pushAllocScope SLoop escapes
+    keepGivenUpHere lets escapes None (fun _ -> escapes)
+    let frame = currentAllocScope ()
+    if kind.IsLoopScope then holdHere lets (IRLit IRLitUnit)
+    noteLeavingLets (literalsLeavingScope armCtx kind lets)
+    try
+        let (code, ctxA) =
+            lets |> List.fold (fun (accCode, accCtx) (id, value) ->
+                setAllocOwner (Some id)
+                let mark = allocRegistrationMark ()
+                let tmp : IRBinding =
+                    { Id = id; Name = localVarName id; Type = (if id = resultId then resultTy else inferExprType value)
+                      Value = value; IsConst = true; IsMutable = false }
+                let (lines, ctx') = genBinding accCtx tmp builder
+                (accCode @ lines @ holdPinned (indentStr armCtx) mark, addVarName id (localVarName id) ctx')) ([], armCtx)
+        setAllocOwner None
+        if not kind.IsLoopScope then spareReturnedName lets (IRVar (resultId, resultTy)) (localVarName resultId) localVarName
+        let frees = popAllocScopeFrees (indentStr armCtx)
+        if Map.containsKey resultId ctxA.DeferredComputations then
+            exprError "unevaluated computation used as value - use |> compute"
+        else
+            let result = if isUnitValue final then [] else [ $"{indentStr armCtx}return {localVarName resultId};" ]
+            calledLambda (statementArmType resultTy) (givenUpStores (indentStr armCtx) frame @ code @ frees @ result)
+    finally truncateAllocScopeStack allocDepth
 
 /// This emitter's view of deferred binders for the SHARED member-order
 /// predicates (IRLift.DeferredView; Codex second look of W4-1, finding 4):
@@ -1759,7 +1924,7 @@ and deferredViewOf (ctx: CodeGenContext) : IRLift.DeferredView =
 and isWhollyDeferredTuple (ctx: CodeGenContext) (elems: IRExpr list) : bool =
     IRLift.isWhollyDeferredTupleOf (deferredViewOf ctx) elems
 
-// WALKER: spine -- peels IRCompute wrappers; default = the node itself, safe because arrayGuardMember / genMemberOrderedTupleBinding then classify it or bind it through the general genBinding path
+// WALKER: spine -- peels IRCompute wrappers; default = the node itself, safe because computedWrapperMember / genMemberOrderedTupleBinding then classify it or bind it through the general genBinding path
 and stripComputeWrappers (e: IRExpr) : IRExpr =
     match e with
     | IRCompute inner -> stripComputeWrappers inner
@@ -1832,20 +1997,17 @@ and memberNeedsOrder (ctx: CodeGenContext) (e: IRExpr) : bool =
     IRLift.memberNeedsOrderOf (deferredViewOf ctx) e
 
 /// The ARRAY-valued guard written in place as a tuple member, under any
-/// `|> compute` (lane x3: `(guard(false, cf), cf2)`). A tuple evaluates its
-/// members at its construction (formalism 10.2), and the guard is the body's
-/// cells or zeros of its shape (10.4): no expression renders that (the scalar
-/// conditional `(p ? cf : 0.0)` was a g++ error), so the member is computed
-/// into a temporary at its own position (genMemberOrderedTupleBinding).
-and arrayGuardMember (e: IRExpr) : bool =
-    match stripComputeWrappers e with
-    | IRGuard _ as g -> (match stripUnits (inferExprType g) with ArrayElem _ -> true | _ -> false)
-    | _ -> false
+/// `|> compute` (lane x3: `(guard(false, cf), cf2)`), and the array choice or
+/// fallback (`(a <|> b, 1.0)`, gap G592). A tuple evaluates its members at its
+/// construction (formalism 10.2), and no expression renders such an array
+/// (IRLift.isArrayWrapper), so the member is computed into a temporary at its own
+/// position (genMemberOrderedTupleBinding). In a tuple of nothing but
+/// computations the lift gave it a name (IRLift.isDeferredTupleMember).
+and computedWrapperMember (e: IRExpr) : bool =
+    IRLift.isArrayWrapper (stripComputeWrappers e)
 
 and tupleHoldsArrayGuard (value: IRExpr) : bool =
-    match value with
-    | IRTuple es -> es |> List.exists tupleHoldsArrayGuard
-    | e -> arrayGuardMember e
+    IRLift.tupleLeavesOf value |> List.exists computedWrapperMember
 
 /// A module- or block-level tuple value that holds an explicit compute of an
 /// unforced array (round-3 W1-3; the shape `(h |> compute, y |> compute)`
@@ -1929,13 +2091,9 @@ and genMemberOrderedTupleBinding (ctx: CodeGenContext) (binding: IRBinding) (bui
                 if Map.containsKey tmp.Id ctx'.DeferredComputations then refused.Value <- true
                 ((accCode @ code, ctx'), IRVar (tmp.Id, ty))
             match explicitComputeTupleMember accCtx leaf with
-            | Some c ->
-                let ty = match c with IRVar (_, t) -> t | _ -> inferExprType c
-                bindTemp (IRCompute c) ty
-            | None when bareDeferredTupleMember accCtx leaf ->
-                let ty = match leaf with IRVar (_, t) -> t | _ -> inferExprType leaf
-                bindTemp (IRCompute leaf) ty
-            | None when arrayGuardMember leaf ->
+            | Some c -> bindTemp (IRCompute c) (computedMemberType accCtx c)
+            | None when bareDeferredTupleMember accCtx leaf -> bindTemp (IRCompute leaf) (computedMemberType accCtx leaf)
+            | None when computedWrapperMember leaf ->
                 let g = stripComputeWrappers leaf
                 bindTemp (IRCompute g) (inferExprType g)
             | None ->
@@ -1997,6 +2155,8 @@ and genMemberOrderedIfBinding (ctx: CodeGenContext) (binding: IRBinding) (builde
         // (BL6002, every lane); this is the emitter's own backstop.
         let inFrame = (currentAllocScope ()).IsSome
         let arm (k: int) (e: IRExpr) =
+            // an array guard or choice is computed in its branch (gaps G331, G592)
+            let e = match IRLift.arrayWrapperArmOf (deferredViewOf ctxC) e with Some w -> IRCompute w | None -> e
             let tmp : IRBinding =
                 { Id = builder.FreshId(); Name = $"{name}__arm{k}"; Type = binding.Type; Value = e
                   IsConst = true; IsMutable = false }
@@ -2058,9 +2218,7 @@ and genOrderedCallBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: I
                     let (c, ctx') = genBinding accCtx tmp builder
                     (accCode @ c, ctx', acc @ [ IRVar (tmp.Id, ty) ])
                 match explicitComputeTupleMember accCtx a with
-                | Some c ->
-                    let ty = match c with IRVar (_, t) -> t | _ -> inferExprType c
-                    bindTemp (IRCompute c) ty
+                | Some c -> bindTemp (IRCompute c) (computedMemberType accCtx c)
                 | None ->
                     match a with
                     | IRVar (id, _) when Map.containsKey id accCtx.DeferredComputations ->
@@ -2172,7 +2330,7 @@ and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IR
         | IRTGroupKeys (outerIdx, _, enumValuesOpt) ->
             let ngroupsOpt =
                 match outerIdx.Extent with
-                | IRLit (IRLitInt n) -> Some (int n)
+                | IRLit (IRLitInt n) -> Some (groupCount n)
                 | _ -> None
             match ngroupsOpt, enumValuesOpt with
             | None, _ ->
@@ -2229,19 +2387,19 @@ and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IR
                     keysElemErrCode
                     [ $"{ind}// group_keys: {ngroups} groups, positional buckets (Idx<N> keys)"
                       $"{ind}size_t {name}__ngroups = {ngroups};"
-                      $$"""{{ind}}size_t {{name}}__counts[{{ngroups}}] = {0};""" ]
+                      groupTable ind name "counts" ngroups true ]
                     openPass
                     // A key past the last bucket is not a position of the
                     // key type: abort (BL8006, the interpreter's twin in
                     // ArrayOps.buildGroupKeys) instead of writing past the
-                    // stack counts array. Negative keys already dropped.
-                    [ $$"""{{ind}}    if ((size_t)__k >= {{ngroups}}) blade_rt::panic("BL8006", "index out of bounds: a group_keys key outside 0 .. {{ngroups - 1}}", {{declPanicArgs ()}});"""
+                    // counts table. Negative keys already dropped.
+                    [ $$"""{{ind}}    if ((size_t)__k >= {{ngroups}}) blade_rt::panic("BL8006", "index out of bounds: a group_keys key outside 0 .. {{ngroups - 1L}}", {{declPanicArgs ()}});"""
                       $"{ind}    {name}__counts[__k]++;"
                       $"{ind}}}"
-                      $"{ind}size_t {name}__offsets[{ngroups + 1}];"
+                      groupTable ind name "offsets" (ngroups + 1L) false
                       $"{ind}{name}__offsets[0] = 0;"
                       $"{ind}for (size_t __gi = 0; __gi < {ngroups}; __gi++) {name}__offsets[__gi + 1] = {name}__offsets[__gi] + {name}__counts[__gi];"
-                      $$"""{{ind}}size_t {{name}}__fill[{{ngroups}}] = {0};"""
+                      groupTable ind name "fill" ngroups true
                       $"{ind}size_t* {name}__perm = new size_t[{keysBound}];" ]
                     openPass
                     [ $"{ind}    size_t __g = (size_t)__k;"
@@ -2289,14 +2447,14 @@ and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IR
                     $"{ind}size_t {name}__ngroups = {ngroups};"
                     $"{ind}{bucketMapDecl}"
                     $"{ind}{bucketLambdaDecl}"
-                    $$"""{{ind}}size_t {{name}}__counts[{{ngroups}}] = {0};"""
+                    groupTable ind name "counts" ngroups true
                     $$"""{{ind}}for (size_t __ki = 0; __ki < {{keysBound}}; __ki++) {"""
                     $"""{ind}    {name}__counts[{name}__bucket({(keysAt "__ki")})]++;"""
                     $"{ind}}}"
-                    $"{ind}size_t {name}__offsets[{ngroups + 1}];"
+                    groupTable ind name "offsets" (ngroups + 1L) false
                     $"{ind}{name}__offsets[0] = 0;"
                     $"{ind}for (size_t __gi = 0; __gi < {ngroups}; __gi++) {name}__offsets[__gi + 1] = {name}__offsets[__gi] + {name}__counts[__gi];"
-                    $$"""{{ind}}size_t {{name}}__fill[{{ngroups}}] = {0};"""
+                    groupTable ind name "fill" ngroups true
                     $"{ind}size_t* {name}__perm = new size_t[{keysBound}];"
                     $$"""{{ind}}for (size_t __ki = 0; __ki < {{keysBound}}; __ki++) {"""
                     $"""{ind}    size_t __g = {name}__bucket({(keysAt "__ki")});"""
@@ -2572,11 +2730,23 @@ and genComputeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
         // value-space twin of the interpreter's applyWrappersToValue.
         let firstWrapper = List.head functorWrappers
         let restWrappers = List.tail functorWrappers
-        let baseInfo = buildSimpleApplyInfo [resolved] firstWrapper binding.Type
+        // the map reads its operand by name: a call written in place under a guard or a choice
+        // (`dbl <$> guard(p, half(xs))`, gap G698) is bound here, where the guard or choice computes this side
+        let (operandCode, ctx, operand) =
+            match resolved with
+            | IRVar _ | IRParam _ -> ([], ctx, resolved)
+            | _ ->
+                let ty = inferExprType resolved
+                let tmp : IRBinding =
+                    { Id = builder.FreshId(); Name = $"{name}__operand"; Type = ty; Value = resolved
+                      IsConst = true; IsMutable = false }
+                let (code, ctx') = genBinding ctx tmp builder
+                (code, ctx', IRVar (tmp.Id, ty))
+        let baseInfo = buildSimpleApplyInfo [operand] firstWrapper binding.Type
         let finalInfo = applyFunctorWrappers baseInfo restWrappers
         let code = genApplyCombinator ctx name finalInfo builder
         let ctx' = addVarName binding.Id name ctx
-        (code, ctx')
+        (operandCode @ code, ctx')
 
     | _ ->
         // Other compute expressions - treat as scalar. A CALL `|> compute`d
@@ -2643,8 +2813,8 @@ and private genComputeApplyBinding (ctx: CodeGenContext) (binding: IRBinding) (b
             | IRRange (ixs, _) ->
                 ixs |> List.choose (fun ix ->
                     match ix.Extent with
-                    | IRSparseKeys (SkRuntime (IRVar (kid, _))) -> Some kid
-                    | IRCompoundMask (IRVar (mid, _)) -> Some mid
+                    | IRSparseKeys (SkRuntime (IRVar (kid, _), _)) -> Some kid
+                    | IRCompoundMask (IRVar (mid, _), _) -> Some mid
                     | _ -> None)
             | _ -> [])
         // ... and a deferred map a range BOUND reads (`method_for(0..e(1))`)
@@ -2790,10 +2960,12 @@ and private genComputeComposeMethBinding (ctx: CodeGenContext) (binding: IRBindi
             match s1Type with
             | ArrayElem at -> literalOrRuntimeExtentOfArray at s1Name 0
             | _ -> $"{s1Name}.extents[0]"
+        let (boundDecls, bounds) = readBoundsOnce (kernelMayWrite rightKernel) [ s2Bound ]
         let s2Code = [
             $"{ind}const size_t* {name}_extents = {s1Name}.extents;"
             $$"""{{ind}}Array<{{elemType}}, {{arrRank}}> {{name}} = { allocate<typename promote<{{elemType}}, {{arrRank}}>::type, nullptr>({{name}}_extents), {{name}}_extents };"""
-            $$"""{{ind}}for (size_t __i0 = 0; __i0 < {{s2Bound}}; __i0++) {"""
+            yield! boundDecls |> List.map (fun l -> ind + l)
+            $$"""{{ind}}for (size_t __i0 = 0; __i0 < {{bounds[0]}}; __i0++) {"""
             $"{ind}    {name}[__i0] = {kName}({s1Name}[__i0]);"
             $"{ind}}}"
         ]
@@ -2890,7 +3062,10 @@ and private genComputeChoiceBinding (ctx: CodeGenContext) (binding: IRBinding) (
     let bindingR = { Id = idR; Name = nameR; Type = binding.Type; Value = IRCompute right'; IsConst = true; IsMutable = false }
     let ind = indentStr ctx
     let rank = match binding.Type with ArrayElem arr -> arrayRank arr | _ -> 0
-    let (codeL, ctxL) = genBinding ctx bindingL builder
+    // the two sides of an ARRAY choice are read cell by cell below and are nobody
+    // else's: they belong to this statement, not to the name it binds
+    let side (f: unit -> string list * CodeGenContext) = if rank = 0 then f () else asTemporaries builder f
+    let (codeL, ctxL) = side (fun () -> genBinding ctx bindingL builder)
     // A SCALAR choice evaluates its right operand only when the left one does
     // not supply the value (formalism 10.4: first non-zero; the interpreter's
     // reading). The right side's statements run inside the else-branch, in an
@@ -2929,7 +3104,7 @@ and private genComputeChoiceBinding (ctx: CodeGenContext) (binding: IRBinding) (
             @ [ $"{ind}}}" ]
         (codeL @ [""] @ code, addVarName binding.Id name ctxL)
     else
-    let (codeR, ctxR) = genBinding ctxL bindingR builder
+    let (codeR, ctxR) = side (fun () -> genBinding ctxL bindingR builder)
     // The ARRAY choice (rank >= 1; the scalar one returned above). A type
     // that is not an array here is an upstream typechecker bug.
     let (elemType, elemTypeErrCode) =
@@ -2946,39 +3121,37 @@ and private genComputeChoiceBinding (ctx: CodeGenContext) (binding: IRBinding) (
         let elemIsComplex = match binding.Type with ArrayElem arr -> isComplexType arr.ElemType | _ -> false
         if elemIsComplex then $"{elemType}(0)" else "0"
     // Array choice: allocate result, element-wise combine.
-    // Read the source's shape via the wrapper's .extents
-    // member; populate name_extents alias for the allocate<>
-    // template (which still takes a const size_t*). The
+    // The result has a table of lengths of its own (ownTableLike), so it outlives
+    // both sides (forcedChoiceOwnsItsPool). The
     // choice of two same-shaped arrays is rectangular at this layer;
     // pass nullptr for SYMM (a symmetric <|> would need the operand's
     // hoisted symm name, which isn't threaded here -- out of scope and
     // not currently produced). This avoids referencing a nonexistent
     // function-local `nameL_symm` after the symm-hoist refactor.
-    let extentsAlias = $"{ind}const size_t* {name}_extents = {nameL}.extents;"
+    let (extentsDecl, ownedExtents) = ownTableLike ind name rank binding.Type nameL
     let allocDecl = $"{ind}Array<{elemType}, {rank}> {name} = {{ allocate<typename promote<{elemType}, {rank}>::type, nullptr>({name}_extents), {name}_extents }};"
     // Deterministic deallocation, site 5b: `<|>` array result. rank > 0
-    // here (the scalar arm returned above). The extents alias borrows
-    // `<name>__lhs.extents`, so nothing is owned; the operands registered
-    // first (genBinding above), so reverse order frees this result before
-    // the lhs whose pointer it holds.
+    // here (the scalar arm returned above).
     (match binding.Type with
      | ArrayElem at when isFreeableDenseArrayType at ->
-         registerPoolAlloc AllocDense elemType rank "nullptr" (name + "_extents") name None
+         registerPoolAlloc AllocDense elemType rank "nullptr" (name + "_extents") name ownedExtents
      | _ -> ())
 
     // Generate nested loops for element-wise choice
-    let mutable loopLines = []
+    // The result's own declared type carries the pinned extents; `name` is the
+    // just-allocated output, so its records are the binding's. The loop calls
+    // nothing: both operands are stored.
+    let (boundDecls, bounds) =
+        readBoundsOnce false
+            [ for i in 0 .. rank - 1 ->
+                match binding.Type with
+                | ArrayElem at -> literalOrRuntimeExtentOfArray at name i
+                | _ -> $"{name}.extents[{i}]" ]
+    let mutable loopLines = boundDecls |> List.map (fun l -> ind + l)
     let mutable depth = ctx.Indent
     let indD d = String.replicate d "    "
     for i in 0 .. rank - 1 do
-        // The result's own declared type carries the pinned extents;
-        // `name` is the just-allocated output, so its records are the
-        // binding's.
-        let bound =
-            match binding.Type with
-            | ArrayElem at -> literalOrRuntimeExtentOfArray at name i
-            | _ -> $"{name}.extents[{i}]"
-        loopLines <- loopLines @ [$$"""{{(indD depth)}}for (size_t __i{{i}} = 0; __i{{i}} < {{bound}}; __i{{i}}++) {"""]
+        loopLines <- loopLines @ [$$"""{{(indD depth)}}for (size_t __i{{i}} = 0; __i{{i}} < {{bounds[i]}}; __i{{i}}++) {"""]
         depth <- depth + 1
 
     let idxStr = [for i in 0 .. rank - 1 -> $"[__i{i}]"] |> String.concat ""
@@ -2991,11 +3164,44 @@ and private genComputeChoiceBinding (ctx: CodeGenContext) (binding: IRBinding) (
         loopLines <- loopLines @ [$"{(indD depth)}}}"]
 
     let ctx' = addVarName binding.Id name ctxR
-    (codeL @ [""] @ codeR @ [""] @ elemTypeErrCode @ [extentsAlias; allocDecl; ""] @ loopLines, ctx')
+    (codeL @ [""] @ codeR @ [""] @ elemTypeErrCode @ extentsDecl @ [allocDecl; ""] @ loopLines, ctx')
 
 /// genComputeBinding's guard (`guard(p, c) |> compute`).
-// WALKER: evaluator -- guards a computation (kernel wrap for one map, else materialize then guard per cell); default (isComputation false) = the concrete-array arm, which computes the body via genBinding, same cells
+///
+/// THE CONDITION IS ONE VALUE (formalism 10.4: `p` is one Bool, `c` if p), read
+/// before the computation it selects (2.4). The kernel wrap below spells it in
+/// the kernel, so every cell evaluated it: a condition that writes (`first()`
+/// counting its calls) wrote once per cell, and a kernel that writes what the
+/// condition reads changed its value halfway (G762). When either may write, the
+/// condition is bound here, once, ahead of the computation; a guard in which
+/// nothing writes has the same value at every cell and keeps its form.
+/// A guard directly under a guard is `guard(p && q, c)` (10.4), so `q` is read
+/// only where p holds, and before c runs.
 and private genComputeGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (inner: IRExpr) (ind: string) (name: string) (functorWrappers: IRExpr list) (applyFunctorWrappers: ApplyInfo -> IRExpr list -> ApplyInfo) (cond: IRExpr) (body: IRExpr) : string list * CodeGenContext =
+    let isArray (t: IRType) = (match stripUnits t with ArrayElem _ -> true | _ -> false)
+    // WALKER: spine -- joins the conditions of guards nested directly (inline or a deferred name); default (cond, body) = "the guarded computation", safe because genGuardedComputation then judges it
+    let rec joined (cond: IRExpr) (body: IRExpr) : IRExpr * IRExpr =
+        let form =
+            match body with
+            | IRVar (id, _) -> (match Map.tryFind id ctx.DeferredComputations with Some (IRGuard _ as g) -> g | _ -> body)
+            | _ -> body
+        match form with
+        | IRGuard (q, c) -> joined (IRBinOp (IRElementwise, IRAnd, cond, q, SrcLoc.Nowhere)) c
+        | _ -> (cond, body)
+    let (whole, guarded) = joined cond body
+    let mayWrite () = exprMayWriteIn ctx.DeferredComputations whole || exprMayWriteIn ctx.DeferredComputations guarded
+    if not whole.IsIRLit && (isArray binding.Type || isArray (inferExprType guarded) || guarded.IsIRApplyCombinator) && mayWrite () then
+        let once : IRBinding =
+            { Id = builder.FreshId(); Name = $"{name}__gonce"; Type = IRTScalar ETBool; Value = whole
+              IsConst = true; IsMutable = false }
+        let (onceCode, ctx) = genBinding ctx once builder
+        let (code, ctx') = genGuardedComputation ctx binding builder inner ind name functorWrappers applyFunctorWrappers (IRVar (once.Id, once.Type)) guarded
+        (onceCode @ code, ctx')
+    else genGuardedComputation ctx binding builder inner ind name functorWrappers applyFunctorWrappers cond body
+
+/// genComputeGuardBinding's computation, under a condition whose value does not change while it runs.
+// WALKER: evaluator -- guards a computation (kernel wrap for one map, else materialize then guard per cell); default (isComputation false) = the concrete-array arm, which computes the body via genBinding, same cells
+and private genGuardedComputation (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (inner: IRExpr) (ind: string) (name: string) (functorWrappers: IRExpr list) (applyFunctorWrappers: ApplyInfo -> IRExpr list -> ApplyInfo) (cond: IRExpr) (body: IRExpr) : string list * CodeGenContext =
     // guard(p, c) |> compute: conditionally execute computation
     // Strategy: wrap the kernel body with the guard condition
     // guard(cond, L <@> f) -> L <@> (lambdaargs -> cond ? f(args) : 0)
@@ -3026,7 +3232,26 @@ and private genComputeGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (b
     // anything else stays a coded refusal. A guard over ONE map application
     // keeps the kernel wrap below, which composes the stage into the guarded
     // kernel.
-    if not functorWrappers.IsEmpty && not resolvedApply then
+    //
+    // A body of STATIC shape runs only where the condition holds (G790), its stage
+    // with it: the zeros need no run of it.
+    let inert = (match body with IRVar (id, _) -> not (Map.containsKey id ctx.DeferredComputations) | IRParam _ -> true | _ -> false)
+    let packed = (match classifyOutputStorage binding.Type with AllocSymmetric | AllocAntisymmetric | AllocPerGroupStrict _ -> true | _ -> false)
+    let alwaysTaken = (match cond with IRLit (IRLitBool true) -> true | _ -> false)
+    if not resolvedApply && not alwaysTaken && not (inert && functorWrappers.IsEmpty && not packed) && (IRLift.staticGuardShape binding.Type).IsSome then
+        let staged (e: IRExpr) = functorWrappers |> List.fold (fun acc w -> IRFunctorMap (w, acc)) e
+        // (a stage reads its array by name: a call, a view or a literal under one is bound first)
+        let (lets, tail) = IRLift.peelLetChain body
+        let guarded =
+            match tail with
+            | IRVar _ -> body |> staged
+            | _ when functorWrappers.IsEmpty || isComputation -> body |> staged
+            | IRApplyCombinator _ | IRComposeApply _ | IRChoice _ | IRFallback _ | IRFunctorMap _ | IRGuard _ | IRSequence _ -> IRLift.wrapLets lets (staged tail)
+            | _ ->
+                let id, ty = builder.FreshId(), inferExprType tail
+                IRLift.wrapLets (lets @ [ (id, ty, tail) ]) (staged (IRVar (id, ty)))
+        genTakenGuard ctx binding builder ind name cond guarded
+    elif not functorWrappers.IsEmpty && not resolvedApply then
         let staged = functorWrappers |> List.fold (fun acc w -> IRFunctorMap (w, acc)) body
         let stageTotal (w: IRExpr) =
             match resolveCallable w with
@@ -3040,8 +3265,8 @@ and private genComputeGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (b
             let tmp : IRBinding =
                 { Id = builder.FreshId(); Name = $"{name}__staged"; Type = binding.Type; Value = IRCompute staged
                   IsConst = true; IsMutable = false }
-            let (tmpCode, ctxT) = genBinding ctx tmp builder
-            let (code, ctx') = genComputeGuardBinding ctxT binding builder inner ind name [] applyFunctorWrappers cond (IRVar (tmp.Id, binding.Type))
+            let (tmpCode, ctxT) = guardSource binding.Type builder (fun () -> genBinding ctx tmp builder)
+            let (code, ctx') = genGuardedComputation ctxT binding builder inner ind name [] applyFunctorWrappers cond (IRVar (tmp.Id, binding.Type))
             (tmpCode @ code, ctx')
         else
             (codegenError ctx ind "a `<$>` stage that may fail over a guard of a non-map body is not built in the C++ lane: its cells would be evaluated before the guard's condition, which evaluates the stage only where the condition holds (formalism 10.2 / 10.4): map the stage over a computed array under an `if` instead",
@@ -3067,6 +3292,7 @@ and private genComputeGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (b
                 match retTy with
                 | IRTScalar ETBool -> IRLit (IRLitBool false)
                 | IRTScalar ETInt64 | IRTScalar ETInt32 -> IRLit (IRLitInt 0L)
+                | IRTScalar (ETNat32 | ETNat64 as et) -> IRUnaryOp (IRCast (et, SrcLoc.Nowhere), IRLit (IRLitInt 0L))
                 | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), _) -> IRLit (IRLitInt 0L)
                 | t when scalarElemOf t = Some ETFloat32 -> IRLit (IRLitFloat32 0.0f)
                 | _ -> IRLit (IRLitFloat 0.0)
@@ -3091,11 +3317,31 @@ and private genComputeGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (b
                 if composeFirst then
                     functorWrapperRetType (List.last functorWrappers) |> Option.defaultValue c.RetType
                 else c.RetType
+            // A kernel whose body is not one C++ expression is CALLED from the
+            // nest (kernelBodyNeedsCall), and the guarded wrapper is a callable
+            // of this use site with no emitted definition: the call named it
+            // undeclared (`__v1073741824`, gap G423). The wrapper calls the
+            // lifted kernel instead, in its taken arm. A stage composed first
+            // is itself such a wrapper, so it keeps the old form.
+            // (a kernel that names a deferred module value is called for the same
+            // reason: its lifted body evaluates the map privately, so the
+            // wrapper drops that capture marker)
+            let isCalled (c: IRCallable) =
+                not composeFirst && not rdesc.HasReynolds && not c.Params.IsEmpty
+                && (kernelBodyNeedsCall c.Body || c.Captures |> List.exists (fun cap -> isDeferredCaptureMarker cap.Id))
+            let bodyOf (c: IRCallable) : IRExpr =
+                let args = c.Params |> List.map (fun p -> IRVar (p.VarId, p.Type))
+                IRApp (IRVar (c.Id, mkFuncArrow (c.Params |> List.map _.Type) c.RetType), args, c.RetType)
             let buildGuarded (c: IRCallable) : IRExpr =
                 let zeroVal = zeroForReturnType (zeroType c)
                 let synthetic =
-                    { c with Id = builder.FreshId()
-                             Body = IRIf (cond, c.Body, zeroVal) }
+                    if isCalled c then
+                        { c with Id = builder.FreshId()
+                                 Captures = c.Captures |> List.filter (fun cap -> not (isDeferredCaptureMarker cap.Id))
+                                 Body = IRIf (cond, bodyOf c, zeroVal) }
+                    else
+                        { c with Id = builder.FreshId()
+                                 Body = IRIf (cond, c.Body, zeroVal) }
                 registerSyntheticCallable synthetic
             // `mapKernelInner` peels any `IRReynolds` wrapper,
             // applies `buildGuarded` to the inner callable, and
@@ -3127,8 +3373,8 @@ and private genComputeGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (b
             let tmp : IRBinding =
                 { Id = builder.FreshId(); Name = $"{name}__gsrc"; Type = bodyTy; Value = IRCompute body
                   IsConst = true; IsMutable = false }
-            let (tmpCode, ctxT) = genBinding ctx tmp builder
-            let (code, ctx') = genComputeGuardBinding ctxT binding builder inner ind name functorWrappers applyFunctorWrappers cond (IRVar (tmp.Id, bodyTy))
+            let (tmpCode, ctxT) = guardSource binding.Type builder (fun () -> genBinding ctx tmp builder)
+            let (code, ctx') = genGuardedComputation ctxT binding builder inner ind name functorWrappers applyFunctorWrappers cond (IRVar (tmp.Id, bodyTy))
             (tmpCode @ code, ctx')
         | _ ->
             // Non-apply computation (parallel, fusion, etc.) -- fall back to scalar guard
@@ -3144,11 +3390,26 @@ and private genComputeGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (b
         // (cond ? A : zeros). A scalar body keeps the exprToCpp ternary (the
         // historical `(cond ? A : 0.0)` emission was a type error over arrays).
         match binding.Type with
+        // a `group_by` result: its rows live in its grouping's offsets, so the copy is made
+        // from the grouped array itself, then its rows are zeroed
+        | ArrayElem arr when Blade.TypeLower.isGroupedRaggedShape arr.IndexTypes ->
+            let held = match body with IRVar _ | IRGroupBy _ -> body | _ -> IRCompute body
+            let once : IRBinding =
+                { Id = builder.FreshId(); Name = $"{name}__gcond"; Type = inferExprType cond; Value = cond; IsConst = true; IsMutable = false }
+            let (codeC, ctxC) = genBinding ctx once builder
+            let (copyCode, ctxR) = genBinding ctxC { binding with Value = held; IsMutable = true } builder
+            (match Map.tryFind name ctxR.GroupedArrays with
+             | Some gk ->
+                (codeC @ copyCode
+                 @ [ $"{ind}if (!{once.Name}) for (size_t __r = 0; __r < {gk}__ngroups; __r++) std::fill_n(&{name}[__r][0], {gk}__offsets[__r + 1] - {gk}__offsets[__r], {elemTypeToCpp arr.ElemType}(0));" ], ctxR)
+             | None ->
+                (codegenError ctx ind "a guard over a `group_by` result whose grouping has no name here: bind the grouped array to a name of its own first", ctxR))
         | ArrayElem arr ->
             let bodyName = $"{name}__gbody"
             let bodyId = builder.FreshId()
             let bodyBinding = { Id = bodyId; Name = bodyName; Type = binding.Type; Value = IRCompute body; IsConst = true; IsMutable = false }
-            let (codeB, ctxB) = genBinding ctx bodyBinding builder
+            let ownsTable = isPlainDensePool binding.Type
+            let (codeB, ctxB) = guardSource binding.Type builder (fun () -> genBinding ctx bodyBinding builder)
             // Materialize the scalar predicate once into its own temp.
             let condName = $"{name}__gcond"
             let condId = builder.FreshId()
@@ -3161,23 +3422,51 @@ and private genComputeGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (b
                 | IRTScalar ETBool -> "false"
                 | t when scalarElemOf t = Some ETInt32 -> "0"
                 | t when scalarElemOf t = Some ETInt64 -> "0LL"
+                | t when scalarElemOf t = Some ETNat32 -> "0U"
+                | t when scalarElemOf t = Some ETNat64 -> "0ULL"
                 | t when scalarElemOf t = Some ETFloat32 -> "0.0f"
                 | _ -> "0.0"
             let extentsAlias = $"{ind}const size_t* {name}_extents = {bodyName}.extents;"
             let allocDecl = $$"""{{ind}}Array<{{elemType}}, {{rank}}> {{name}} = { allocate<typename promote<{{elemType}}, {{rank}}>::type, nullptr>({{name}}_extents), {{name}}_extents };"""
             // Deterministic deallocation, site 5c: `guard` over a CONCRETE
-            // array. Extents borrowed from `<name>__gbody`, which registered
-            // above via genBinding, so reverse order frees this result first.
+            // array. A plain dense result has a table of lengths of its own; a packed
+            // one borrows `<name>__gbody`'s, which registered above via genBinding, so
+            // reverse order frees this result first.
+            if packed then
+                // a packed pool holds only its canonical cells: the pool is copied, or
+                // zeroed, whole (a loop over every (i, j) ran past its end, gap G1005)
+                let (spec, symmArg, allocRhs, countExpr) = poolLike name elemType rank (name + "_extents") binding.Type
+                registerMaterializedAllocs [ MatPoolSpec (name, spec, elemType, rank, symmArg, name + "_extents", None) ]
+                let ctx' = addVarName binding.Id name ctxC
+                (codeB @ codeC @ [ ""; extentsAlias; $"{ind}Array<{elemType}, {rank}> {name} = {allocRhs};"
+                                   $"{ind}if ({condName}) std::copy_n(nested_array_utilities::pool_base({bodyName}.data), {countExpr}, nested_array_utilities::pool_base({name}.data));"
+                                   $"{ind}else std::fill_n(nested_array_utilities::pool_base({name}.data), {countExpr}, {elemType}(0));" ], ctx')
+            elif isCompoundArrayType arr || isSparseArrayType arr then
+                // the kept cells copied over the shared key table (formalism 2.7), then zeroed
+                let (copyCode, ctxR) = genBinding ctxC { binding with Value = IRVar (bodyId, binding.Type); IsMutable = true } builder
+                (codeB @ codeC @ copyCode @ [ $"{ind}if (!{condName}) std::fill_n({name}.data, {name}.size(), {elemType}(0));" ], ctxR)
+            elif isRaggedArrayType arr || isDepIdxArrayType arr then
+                // the rows copied at their own lengths (formalism 2.7), then zeroed
+                let (copyCode, ctxR) = genBinding ctxC { binding with Value = IRVar (bodyId, binding.Type); IsMutable = true } builder
+                let zeroed =
+                    if declaresAsRaggedRow arr then $"std::fill_n({name}.data, {name}.len, {elemType}(0));"
+                    else $"for (size_t __r = 0; __r < {name}.extents[0]; __r++) std::fill_n({name}.data[__r], {name}.lens[__r], {elemType}(0));"
+                (codeB @ codeC @ copyCode @ [ $"{ind}if (!{condName}) {zeroed}" ], ctxR)
+            else
+            let (extentsDecl, ownedExtents) =
+                if ownsTable then ownTableLike ind name rank binding.Type bodyName else ([ extentsAlias ], None)
             if isFreeableDenseArrayType arr then
-                registerPoolAlloc AllocDense elemType rank "nullptr" (name + "_extents") name None
-            let mutable loopLines = []
+                registerPoolAlloc AllocDense elemType rank "nullptr" (name + "_extents") name ownedExtents
+            // `arr` is the guarded array's type; the result borrows its shape
+            // wholesale (aliased extents, same rank). The loop calls nothing: the
+            // condition and the body are stored.
+            let (boundDecls, bounds) =
+                readBoundsOnce false [ for i in 0 .. rank - 1 -> literalOrRuntimeExtentOfArray arr name i ]
+            let mutable loopLines = boundDecls |> List.map (fun l -> ind + l)
             let mutable depth = ctx.Indent
             let indD d = String.replicate d "    "
             for i in 0 .. rank - 1 do
-                // `arr` is the guarded array's type; the result borrows its
-                // shape wholesale (aliased extents, same rank).
-                let bound = literalOrRuntimeExtentOfArray arr name i
-                loopLines <- loopLines @ [$$"""{{(indD depth)}}for (size_t __i{{i}} = 0; __i{{i}} < {{bound}}; __i{{i}}++) {"""]
+                loopLines <- loopLines @ [$$"""{{(indD depth)}}for (size_t __i{{i}} = 0; __i{{i}} < {{bounds[i]}}; __i{{i}}++) {"""]
                 depth <- depth + 1
             let idxStr = [for i in 0 .. rank - 1 -> $"[__i{i}]"] |> String.concat ""
             loopLines <- loopLines @ [$"{(indD depth)}{name}{idxStr} = ({condName}) ? {bodyName}{idxStr} : {zeroStr};"]
@@ -3185,12 +3474,80 @@ and private genComputeGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (b
                 depth <- depth - 1
                 loopLines <- loopLines @ [$"{(indD depth)}}}"]
             let ctx' = addVarName binding.Id name ctxC
-            (codeB @ codeC @ [""] @ [extentsAlias; allocDecl; ""] @ loopLines, ctx')
+            (codeB @ codeC @ [""] @ extentsDecl @ [allocDecl; ""] @ loopLines, ctx')
         | _ ->
             let guardExpr = IRGuard (cond, body)
             let code = genScalarBinding ctx name guardExpr binding.Type
             let ctx' = addVarName binding.Id name ctx
             (code, ctx')
+
+/// A choice of `group_by` results. A grouped array's row lengths live in its grouping, not in the value, so
+/// the arms are named arrays of ONE grouping; the binding owns a copy of the rows chosen.
+and private genGroupedChoiceBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (ind: string) (name: string) : string list * CodeGenContext =
+    // WALKER: spine -- the arms of a choice, each to the grouping of the array it names; default [ None ] = "no grouping known here", safe because the choice is then refused
+    let rec groupings (e: IRExpr) =
+        match e with
+        | IRIf (_, t, f) -> groupings t @ groupings f
+        | IRMatch (_, cases) -> cases |> List.collect (fun c -> groupings c.Body)
+        | IRVar (id, _) -> [ Map.tryFind id ctx.VarNames |> Option.bind (fun n -> Map.tryFind n ctx.GroupedArrays) ]
+        | _ -> [ None ]
+    match groupings binding.Value |> List.distinct with
+    | [ Some gk ] ->
+        let chosen = $"{name}__copy_source"
+        let chosenId = builder.FreshId()
+        let ctxC = addVarName chosenId chosen ctx
+        let ctxC = { ctxC with GroupedArrays = Map.add chosen gk ctxC.GroupedArrays }
+        let (code, ctx') = genBinding ctxC { binding with Value = IRVar (chosenId, binding.Type); IsMutable = true } builder
+        ($"{ind}auto {chosen} = {exprToCppCtx ctx binding.Value};" :: code, ctx')
+    | _ ->
+        (codegenError ctx ind "an `if` or `match` between `group_by` results that are not named arrays of one grouping: the row lengths live in the grouping. Group the chosen values instead (`group_by(if c then a else b, gk)`), or fold the rows before the branch",
+         addVarName binding.Id name ctx)
+
+/// A guard whose body runs only where its condition holds (formalism 10.4, G790): the
+/// result's array, then the condition, then the body in a branch of its own, its cells
+/// copied out before the branch's arrays are freed, or zeros. The deferred names the
+/// body forces are forced ahead of the branch (IRLift.guardNamedInputs says why).
+and private genTakenGuard (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (ind: string) (name: string) (cond: IRExpr) (body: IRExpr) : string list * CodeGenContext =
+    let (elemType, axes) =
+        match IRLift.staticGuardShape binding.Type with
+        | Some (at, axes) -> (elemTypeToCpp at.ElemType, axes)
+        | None -> Blade.Failure.unreachable "C++ generator (guard)" "genTakenGuard: a guard of a shape only its body tells"
+    let extentsName = $"{name}_extents"
+    let (extentsDecl, ownedExtents) = emitExtentsTable ind extentsName axes.Length (axes |> List.map (fun n -> (string n, true)))
+    let (spec, symmArg, allocRhs, countExpr) = poolLike name elemType axes.Length extentsName binding.Type
+    let cells = if spec = AllocDense then string (Blade.OrbRank.cellsOrMax axes) else countExpr
+    // `let t = f(x) in <map>`, an operand the lift bound: the map is what is computed
+    let (lets, tail) = IRLift.peelLetChain body
+    let value = IRLift.wrapLets lets (match tail with IRCompute _ -> tail | _ -> IRCompute tail)
+    let bodyName = $"{name}__gbody"
+    let branch (ctx: CodeGenContext) =
+        let tmp : IRBinding =
+            { Id = builder.FreshId(); Name = bodyName; Type = binding.Type; Value = value; IsConst = true; IsMutable = false }
+        let allocDepth = allocScopeDepth ()
+        pushAllocScope SLoop Set.empty
+        try
+            let (code, inner) = genBinding { ctx with Indent = ctx.Indent + 1 } tmp builder
+            let copied = $"{ind}    std::copy_n(nested_array_utilities::pool_base({bodyName}.data), {cells}, nested_array_utilities::pool_base({name}.data));"
+            let left = ctx.DeferredComputations |> Map.toList |> List.map fst |> List.filter (fun id -> not (inner.DeferredComputations.ContainsKey id))
+            (code @ [ copied ] @ popAllocScopeFrees (ind + "    "), left)
+        finally truncateAllocScopeStack allocDepth
+    // (a name the body still forced inside the branch is forced ahead of it, and the branch rendered again)
+    let rec settled (ctx: CodeGenContext) (forced: IRId list) (accCode: string list) =
+        let (code, ctx) = forceDeferredBindingIds ctx builder ($"{name}__def") forced
+        match branch ctx with
+        | (lines, []) -> (accCode @ code, lines, ctx)
+        | (_, left) -> settled ctx left (accCode @ code)
+    let allocated = extentsDecl @ [ $"{ind}Array<{elemType}, {axes.Length}> {name} = {allocRhs};" ]
+    registerMaterializedAllocs [ MatPoolSpec (name, spec, elemType, axes.Length, symmArg, extentsName, ownedExtents) ]
+    let once : IRBinding =
+        { Id = builder.FreshId(); Name = $"{name}__gcond"; Type = IRTScalar ETBool; Value = cond; IsConst = true; IsMutable = false }
+    let (condCode, ctx) = genBinding ctx once builder
+    let (forceCode, taken, ctx) = settled ctx (IRLift.guardNamedInputs (fun id -> Map.tryFind id ctx.DeferredComputations) body) []
+    (allocated @ condCode @ forceCode
+     @ [ $"{ind}if ({name}__gcond) {{   // {name}: the guarded computation runs only where its condition holds" ]
+     @ taken
+     @ [ $"{ind}}} else std::fill_n(nested_array_utilities::pool_base({name}.data), {cells}, {elemType}(0));" ],
+     addVarName binding.Id name ctx)
 
 /// genComputeBinding's homogeneous n-ary sequence.
 and private genComputeSequenceBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (ind: string) (name: string) (functorWrappers: IRExpr list) (elems: IRExpr list) : string list * CodeGenContext =
@@ -3223,7 +3580,7 @@ and private genComputeSequenceBinding (ctx: CodeGenContext) (binding: IRBinding)
         (elems, childNames) ||> List.map2 (fun elem childName ->
             let (wrappedElem, childType) = childTypeOf elem
             let childBinding = { Id = builder.FreshId(); Name = childName; Type = childType; Value = IRCompute wrappedElem; IsConst = true; IsMutable = false }
-            genBinding ctx childBinding builder)
+            asTemporaries builder (fun () -> genBinding ctx childBinding builder))
         |> List.fold (fun (accCode, accNames) (code, newCtx) ->
             (accCode @ code @ [""], Map.fold (fun a k v -> Map.add k v a) accNames newCtx.VarNames)
         ) ([], ctx.VarNames)
@@ -3232,10 +3589,10 @@ and private genComputeSequenceBinding (ctx: CodeGenContext) (binding: IRBinding)
     let (childElemType, childRank, childTypeErrCode) =
         match childType with
         | ArrayElem arr -> (elemTypeToCpp arr.ElemType, arrayRank arr, [])
-        | IRTScalar et -> (primTypeToCpp et, 0, [])
+        | IRTScalar _ | IRTUnitAnnotated _ | IRTIdxTagged _ | IRTNat _ | IRTTuple _ | IRTNamed _ -> (elemTypeToCpp childType, 0, [])
         | t ->
             (elemTypeToCpp (IRTScalar ETFloat64), 0,
-             codegenError ctx ind (sprintf "IRSequence: child has non-array, non-scalar type %s (likely a typechecker or IR bug)" (Blade.IRPrint.ppIRType t)))
+             codegenError ctx ind $"a `sequence` or `replicate` whose members are neither arrays nor cells (their type is {Blade.IRPrint.ppIRType t})")
     let outerRank = childRank + 1
     // Build extents array: [N, child_extents...].
     //
@@ -3251,27 +3608,17 @@ and private genComputeSequenceBinding (ctx: CodeGenContext) (binding: IRBinding)
     // where the sole extent is the child count) and `new size_t[R]`
     // otherwise -- both outlive the frame.
     //
-    // Neither the heap table nor the pool below is registered for freeing.
-    // The original reason was that the cells ALIASED the children's storage,
-    // so a free here would race the children's own frees -- and, for a
-    // sequence RETURNED from a frame, the escape analysis had to spare the
-    // children's pools too or it would delete the rows out from under the
-    // value that just escaped (corpus sequence-combinators/006). The copy
-    // nest below retires that argument: the pool is exclusively this
-    // binding's and the children are dead the moment they are copied.
-    //
-    // Left unregistered anyway, because that is a LEAK and this commit is a
-    // correctness fix -- registering is what frees too early, and 006 is the
-    // test that would crash rather than merely grow. The follow-up is to
-    // report `MatPool (name, childElemType, outerRank, "nullptr", None,
-    // ownedExtents)` (what materializeStackForm reports) AND to stop sparing
-    // the children, which must land together: sparing them while freeing the
-    // outer pool leaks strictly more than today.
+    // The pool below is this binding's alone and is registered for freeing; the
+    // children are read by the copy and are the frame's (asTemporaries), so a
+    // sequence that leaves the frame leaves without them (gap G963).
     let extentsName = name + "_extents"
     let extentsDims =
         (string n, true)
-        :: [for d in 0 .. childRank - 1 -> ($"{(List.head childNames)}.extents[{d}]", false)]
-    let (extentsDeclLines, _ownedExtents) = emitExtentsTable ind extentsName outerRank extentsDims
+        :: [ for d in 0 .. childRank - 1 ->
+                match List.head childTypes with
+                | ArrayElem st -> extentDimOfArray st (List.head childNames) d
+                | _ -> ($"{(List.head childNames)}.extents[{d}]", false) ]
+    let (extentsDeclLines, ownedExtents) = emitExtentsTable ind extentsName outerRank extentsDims
     // ARRAY children: one dense pool of this binding's OWN plus a per-child
     // copy nest -- the same fresh-pool discipline materializeStackForm uses,
     // and for the same two reasons it was moved onto it.
@@ -3293,14 +3640,11 @@ and private genComputeSequenceBinding (ctx: CodeGenContext) (binding: IRBinding)
     // a rank-2 child failed to compile as C++ (`new double*[2]` for an
     // `Array<double,3>`). The nest below carries any child rank.
     //
-    // SCALAR children keep their value array: `new T[n]` filled by
-    // assignment is already one contiguous pool, which is the invariant.
+    // SCALAR children fill the one row of such a pool by assignment.
     let allocDecl =
-        if childRank > 0 then
-            arrayAlloc { Ind = ind; Elem = childElemType; Rank = outerRank; Name = name
-                         Symm = "nullptr"; Strict = None; Extents = extentsName }
-        else
-            $$"""{{ind}}Array<{{childElemType}}, 1> {{name}} = { new {{childElemType}}[{{n}}], {{name}}_extents };"""
+        arrayAlloc { Ind = ind; Elem = childElemType; Rank = outerRank; Name = name
+                     Symm = "nullptr"; Strict = None; Extents = extentsName }
+    registerMaterializedAllocs [ MatPool (name, childElemType, outerRank, "nullptr", None, ownedExtents) ]
     let assignLines =
         if childRank = 0 then
             childNames |> List.mapi (fun i cn ->
@@ -3319,9 +3663,11 @@ and private genComputeSequenceBinding (ctx: CodeGenContext) (binding: IRBinding)
                     match cty with
                     | ArrayElem st -> literalOrRuntimeExtentOfArray st cn d
                     | _ -> $"{cn}.extents[{d}]"
+                let (boundDecls, bounds) = readBoundsOnce false [ for d in 0 .. childRank - 1 -> boundAt d ]
                 let opens =
-                    [ for d in 0 .. childRank - 1 ->
-                        $"""{ind}{(String.replicate d "    ")}for (size_t {(loopVar d)} = 0; {(loopVar d)} < {(boundAt d)}; {(loopVar d)}++) {{""" ]
+                    (boundDecls |> List.map (fun l -> ind + l))
+                    @ [ for d in 0 .. childRank - 1 ->
+                        $"""{ind}{(String.replicate d "    ")}for (size_t {(loopVar d)} = 0; {(loopVar d)} < {bounds[d]}; {(loopVar d)}++) {{""" ]
                 let sub =
                     [ for d in 0 .. childRank - 1 -> $"[{(loopVar d)}]" ] |> String.concat ""
                 let body =
@@ -4064,7 +4410,7 @@ and genCompoundInitBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: 
             let tmpName = $"{name}__masksrc"
             (match genStreamedMask ctx ind tmpName vn spec n block predExpr None with
              | Some (stmts, _) -> (stmts, tmpName, ctx)
-             | None -> ([ refusalErrorLine ind "mask: predicate must resolve to a single-parameter callable" ], tmpName, ctx))
+             | None -> ([ refusalErrorLine ind (cellFunctionRefusal "mask") ], tmpName, ctx))
         | IRMask (srcExpr, predExpr) ->
             let tmpName = $"{name}__masksrc"
             let (forceCode, ctxF, srcExpr') = forceDeferredArrayInput ctx builder ($"{tmpName}__arr") srcExpr
@@ -4276,7 +4622,7 @@ and genCompoundInitBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: 
                  // rank 1: gather by kept position; rank >= 2: scatter present
                  // leading cells (row-major prefix-popcount)
                  compactScatter { Ind = ind; Name = name; IdxName = idxName; ScalarTrail = trailTerms.IsEmpty; Rank1 = rank1 }
-                 $$"""{{ind}}nested_array_utilities::Compound<{{elemCpp}}, {{leadRank}}> {{name}} { {{name}}_compact, {{idxName}}, {{name}}_trail };""" ]
+                 $$"""{{ind}}nested_array_utilities::Compound<{{elemCpp}}, {{leadRank}}{{tabulatedTrailArg trailingDimCount}}> {{name}} { {{name}}_compact, {{idxName}}, {{name}}_trail{{tabulatedTrailInit trailTerms}} };""" ]
          // Owns BOTH the compact buffer and the freshly built index. (BL6002
          // restricts compound() to top-level lets today, where the empty
          // scope stack makes this a no-op -- registered anyway so a future
@@ -4795,7 +5141,7 @@ and genSparseInitBinding (ctx: CodeGenContext) (binding: IRBinding) : string lis
          let idxLines =
              match sparseIx.Extent with
              | IRSparseKeys ((SkStatic _ | SkDomain _) as src) -> genSparseIndexFromKeys src None leadRank idxName
-             | IRSparseKeys (SkRuntime (IRVar (kid, _)) as src) ->
+             | IRSparseKeys (SkRuntime (IRVar (kid, _), _) as src) ->
                  genSparseIndexFromKeys src (Map.tryFind kid ctx.VarNames) leadRank idxName
              | _ -> [ refusalErrorLine "" ($"sparse() binding '{name}': keys source is not a SparseIdx extent") ]
          let trailTerms =
@@ -4808,7 +5154,7 @@ and genSparseInitBinding (ctx: CodeGenContext) (binding: IRBinding) : string lis
                  $"{ind}{elemCpp}* {name}_valpool = nested_array_utilities::pool_base({valuesName}.data);"
                  $"{ind}{elemCpp}* {name}_compact = new {elemCpp}[{idxName}->cardinality * {name}_trail];"
                  $"{ind}for (size_t __r = 0; __r < {idxName}->cardinality * {name}_trail; __r++) {name}_compact[__r] = {name}_valpool[__r];"
-                 $$"""{{ind}}nested_array_utilities::Sparse<{{elemCpp}}, {{leadRank}}> {{name}} { {{name}}_compact, {{idxName}}, {{name}}_trail };""" ]
+                 $$"""{{ind}}nested_array_utilities::Sparse<{{elemCpp}}, {{leadRank}}{{tabulatedTrailArg trailingDimCount}}> {{name}} { {{name}}_compact, {{idxName}}, {{name}}_trail{{tabulatedTrailInit trailTerms}} };""" ]
          // Owns BOTH the compact buffer and the freshly built index.
          registerShapedAlloc name "deallocate_sparse" name
          (lines, addVarName binding.Id name ctx)
@@ -4941,6 +5287,9 @@ and memoFillLines (ctx: CodeGenContext) (builder: IRBuilder) (slot: MemoSlot) (f
     let allocDepth = allocScopeDepth ()
     pushAllocScope SLoop Set.empty
     let mark = Blade.Effects.Decisions.mark ()
+    // the slot outlives the function whose body fills it
+    let framePools = (emission ()).Scope.FramePools
+    (emission ()).Scope.FramePools <- None
     let body =
         try
             setAllocOwner (Some tmp.Id)
@@ -4971,6 +5320,7 @@ and memoFillLines (ctx: CodeGenContext) (builder: IRBuilder) (slot: MemoSlot) (f
                 else memoStoreInto bodyInd slot tmpCpp ctxF.VarNames
             code @ store @ popAllocScopeFrees bodyInd
         finally
+            (emission ()).Scope.FramePools <- framePools
             truncateAllocScopeStack allocDepth
     memoFillDecisionsAsMap mark slot
     memoGuarded ind slot body
@@ -5013,6 +5363,25 @@ and memoStoreInto (ind: string) (slot: MemoSlot) (src: string) (names: Map<IRId,
         @ (match owned with Some o -> [ $"{ind}delete[] {o};" ] | None -> [])
     | _ -> Blade.Failure.internalError "C++ emitter (private memo)" "a compact slot type with no stored-copy form"
 
+/// A deep copy of a filled slot under the C++ name `name`, owned by the body.
+and memoCopyLines (ctx: CodeGenContext) (builder: IRBuilder) (slot: MemoSlot) (name: string) : string list =
+    let ind = indentStr ctx
+    let slotRef = builder.FreshId()
+    match materializeArrayCopyForm emptySubst (Map.add slotRef slot.Slot ctx.VarNames) name slot.Elem (IRVar (slotRef, slot.Type)) with
+    | Some (stmts, allocs) ->
+        registerMaterializedAllocs allocs
+        [ $"{ind}// private-memo v1: `{slot.Plan.MapName}` read through a copy of its slot (the value escapes here)" ]
+        @ (stmts |> List.map (fun s -> ind + s))
+    | None -> Blade.Failure.unreachable "C++ emitter (private memo)" "a dense slot type with no copy form"
+
+/// `let c = g |> compute` in a function the memo of g serves: the slot, filled if it is
+/// not yet, copied into an array of c's own.
+and memoSlotCopy (ctx: CodeGenContext) (builder: IRBuilder) (slot: MemoSlot) (srcId: IRId) (name: string) : string list =
+    let fill = if slot.Eager then [] else memoFillLines ctx builder slot srcId
+    let copy = memoCopyLines ctx builder slot name
+    noteDeferredStored srcId
+    fill @ copy
+
 /// A PRIVATE FORCE SERVED BY THE MEMO (forceDeferredArrayInput's memo arm): the
 /// slot is filled if it is not yet, then the use's holder -- under the name the
 /// private force would declare -- reads it IN PLACE (a wrapper over the slot's
@@ -5036,13 +5405,7 @@ and memoServedForce (ctx: CodeGenContext) (builder: IRBuilder) (slot: MemoSlot) 
         | _ -> true
     let holder =
         if copy then
-            let slotRef = builder.FreshId()
-            match materializeArrayCopyForm emptySubst (Map.add slotRef slot.Slot ctx.VarNames) srcName slot.Elem (IRVar (slotRef, ty)) with
-            | Some (stmts, allocs) ->
-                registerMaterializedAllocs allocs
-                [ $"{ind}// private-memo v1: `{slot.Plan.MapName}` read through a copy of its slot (the value escapes here)" ]
-                @ (stmts |> List.map (fun s -> ind + s))
-            | None -> Blade.Failure.unreachable "C++ emitter (private memo)" "a dense slot type with no copy form"
+            memoCopyLines ctx builder slot srcName
         else
             [ $"{ind}{slot.CppType} {srcName} = {slot.Slot};  // private-memo v1: `{slot.Plan.MapName}` read in place from its slot" ]
     noteDeferredStored srcId
@@ -5131,8 +5494,8 @@ and treeLeafInputForces (ctx: CodeGenContext) (builder: IRBuilder) (name: string
                     | IRRange (ixs, _) ->
                         ixs |> List.choose (fun ix ->
                             match ix.Extent with
-                            | IRSparseKeys (SkRuntime (IRVar (kid, _))) -> Some kid
-                            | IRCompoundMask (IRVar (mid, _)) -> Some mid
+                            | IRSparseKeys (SkRuntime (IRVar (kid, _), _)) -> Some kid
+                            | IRCompoundMask (IRVar (mid, _), _) -> Some mid
                             | _ -> None)
                     | _ -> [])
                 |> List.filter (fun id -> Map.containsKey id ctx.DeferredComputations)
@@ -5160,8 +5523,9 @@ and forceDeferredPositionalReads (ctx: CodeGenContext) (builder: IRBuilder) (tmp
 /// plain range with no deferred structural source, or another such binder.
 /// Forcing one has no observable effect but its cells, so it may run earlier
 /// than its use; under the borrow rule (formalism 10.2) its cells are the
-/// same wherever it runs. Anything else (a zip, a composition, a choice, a
-/// map over a run-time keyed range, an unresolved kernel) answers false.
+/// same wherever it runs. Arrays walked together must be proved equal in length
+/// (coIterationAgrees). Anything else (a composition, a choice, a map over a
+/// run-time keyed range, an unresolved kernel) answers false.
 and deferredBinderIsTotal (ctx: CodeGenContext) (id: IRId) : bool =
     let isDef (i: IRId) = Map.containsKey i ctx.DeferredComputations
     // WALKER: whitelist -- admits alias chains to a total map over stored / param / plain-range inputs; default false = "may fail", safe because hoistNamedComputeSlots then keeps the force at its use
@@ -5190,8 +5554,8 @@ and deferredBinderIsTotal (ctx: CodeGenContext) (id: IRId) : bool =
                 (match offset with Some o -> boundOk o | None -> true)
                 && ixs |> List.forall (fun ix ->
                     match ix.Extent with
-                    | IRSparseKeys (SkRuntime (IRVar (kid, _))) -> not (isDef kid) && storedOk kid
-                    | IRCompoundMask (IRVar (mid, _)) -> not (isDef mid) && storedOk mid
+                    | IRSparseKeys (SkRuntime (IRVar (kid, _), _)) -> not (isDef kid) && storedOk kid
+                    | IRCompoundMask (IRVar (mid, _), _) -> not (isDef mid) && storedOk mid
                     | e -> boundOk e)
             let inputOk (a: IRExpr) =
                 match a with
@@ -5216,6 +5580,7 @@ and deferredBinderIsTotal (ctx: CodeGenContext) (id: IRId) : bool =
                     | Some callee when callee.Id = c.Id -> inCallables.Contains c.Id || callee.Captures |> List.forall (captureOk (inCallables.Add c.Id))
                     | _ -> Blade.Optimize.holdsNoStorage c.Type || storedOk c.Id
             Blade.IRTotality.auditApply resolveCallable (fun i -> Map.tryFind i ctx.DeferredComputations) isDef info = Ok ()
+            && coIterationAgrees ctx.ParamIds.Contains info
             && List.forall inputOk info.Arrays
             && (collectDeferredKernelCaptures ctx info.Kernel |> List.forall (go seen))
             && (match resolveCallable info.Kernel with
@@ -5288,7 +5653,8 @@ and forceDeferredBindingIds (ctx: CodeGenContext) (builder: IRBuilder) (tmpBase:
         // IRVar arm carries the IRVar's type onto the synthesized binding).
         let ty =
             match Map.tryFind id accCtx.DeferredComputations with
-            | Some defExpr -> inferExprType defExpr
+            // (a `<$>` stage's is the array of its cells)
+            | Some defExpr -> computedMemberType accCtx defExpr
             | None -> IRTUnit
         let (code, ctx', _) = forceDeferredArrayInput accCtx builder ($"{tmpBase}_{id}") (IRVar (id, ty))
         (accCode @ code, ctx')
@@ -5371,9 +5737,8 @@ and genStreamedSweepCounted (ind: string) (tag: string) (vn: string) (spec: Prov
 /// never exist as an array. Returns the lines, the allocation and whether it
 /// counted.
 and genStreamedMask (ctx: CodeGenContext) (ind: string) (varName: string) (vn: string) (spec: ProviderReadSpec) (n: int64) (block: int64) (predExpr: IRExpr) (countVar: string option) : (string list * MaterializedAlloc list) option =
-    match resolveCallable predExpr with
-    | Some callable when callable.Params.Length = 1 ->
-        let (wrapperCode, wname) = genCallableWrapper ctx.VarNames varName callable
+    match cellFunctionCall emptySubst ctx.VarNames varName predExpr with
+    | Some (wrapperCode, wname, _) ->
         let (extentsDecl, owned) = emitExtentsTable "" ($"{varName}_extents") 1 [ ($"{n}", true) ]
         let body (v: string) (i: string) =
             [ $"const bool __{varName}_k = {wname}({v});"
@@ -5398,15 +5763,11 @@ and genMaskBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilde
     // predicate-callable validation happen here at the call site; the
     // shared `materializeInlineForm` helper just emits the C++ template.
     //
-    // Validation accepts any predicate that resolves to a
-    // single-parameter callable through resolveCallable.
+    // The predicate is any function of one cell (cellFunctionCall).
     let (forceCode, ctx, arrExpr) = forceDeferredArrayInput ctx builder ($"{name}__arr") arrExpr
     let (elemET, elemErrCode) = inferElemTypeStrict ctx ind arrExpr "mask"
     let elemStr = elemTypeToCpp elemET
-    let predErrCode =
-        match resolveCallable predExpr with
-        | Some callable when callable.Params.Length = 1 -> []
-        | _ -> codegenError ctx ind "mask: predicate must resolve to a single-parameter callable; got something else (typechecker or IR bug)"
+    let predErrCode = if isCellFunction predExpr then [] else codegenError ctx ind (cellFunctionRefusal "mask")
     // Compaction fusion (Blade.Optimize.planCompactionFusion): a planned mask
     // also COUNTS its kept cells in this pass, and publishes the count's name
     // for the compound that consumes it (which then skips its count pass).
@@ -5687,7 +6048,7 @@ and genGroupAggKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (key: IREx
         | _ when not dynamic ->
             let ngroups =
                 match plan.Regime with
-                | Blade.Optimize.GroupAggRegime.GaPositional n -> n
+                | Blade.Optimize.GroupAggRegime.GaPositional n -> groupCount n
                 | Blade.Optimize.GroupAggRegime.GaEnum vs -> int64 vs.Length
                 | Blade.Optimize.GroupAggRegime.GaDynamic -> 0L
             let accDecls =
@@ -5718,10 +6079,10 @@ and genGroupAggKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (key: IREx
             let (rowGroup, enumDecls) = groupOf
             header
             @ [ $"{ind}size_t {name}__ngroups = {ngroups};"
-                $$"""{{ind}}size_t {{name}}__counts[{{ngroups}}] = {0};""" ]
+                groupTable ind name "counts" ngroups true ]
             @ enumDecls @ accDecls @ wrapperLines @ okDecl
             @ openRow @ rowGroup @ stepLines @ closeRow
-            @ [ $"{ind}size_t {name}__offsets[{ngroups + 1L}];"
+            @ [ groupTable ind name "offsets" (ngroups + 1L) false
                 $"{ind}{name}__offsets[0] = 0;"
                 $"{ind}for (size_t __gi = 0; __gi < {ngroups}; __gi++) {name}__offsets[__gi + 1] = {name}__offsets[__gi] + {name}__counts[__gi];" ]
             @ tail
@@ -5880,7 +6241,7 @@ and genGroupByBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
                     [ $"{ind}if ((uint64_t){gkName}__ngroups >= (uint64_t)0xFFFFFFFFu) throw std::length_error(\"group_by: more than 2^32 - 2 groups over a streamed variable\");"
                       $"{ind}uint32_t* {name}__rowg = new uint32_t[{gkName}__nsrc + 1];"
                       $"{ind}for (size_t __r = 0; __r < {gkName}__nsrc; __r++) {name}__rowg[__r] = 0xFFFFFFFFu; // dropped unless the CSR places it"
-                      $"{ind}for (size_t __g = 0; __g < {gkName}__ngroups; __g++) for (size_t __p = {gkName}__offsets[__g]; __p < {gkName}__offsets[__g + 1]; __p++) {name}__rowg[{gkName}__perm[__p]] = (uint32_t)__g;" ]
+                      $"{ind}for (size_t __g = 0; __g < {gkName}__ngroups; __g++) for (size_t __p = {gkName}__offsets[__g], __pe = {gkName}__offsets[__g + 1]; __p < __pe; __p++) {name}__rowg[{gkName}__perm[__p]] = (uint32_t)__g;" ]
                     @ (Blade.ProviderRegistry.tallyDeclCpp missRule tally |> List.map (fun l -> ind + l))
                 let rowGroupDone =
                     (Blade.ProviderRegistry.tallyReportCpp missRule tally spec.VarName spec.FilePath [ $"{nVar}UL" ] |> List.map (fun l -> ind + l))
@@ -6488,7 +6849,7 @@ and genGroupBucketBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: 
         @ [ $$"""{{ind}}Array<{{elemStr}}, 1> {{name}} = { allocate<promote<{{elemStr}}, 1>::type>({{name}}_extents), {{name}}_extents };"""
             $"{ind}for (size_t __i = 0; __i < {gkName}__nsrc; __i++) {name}[__i] = -1;"
             $$"""{{ind}}for (size_t __g = 0; __g < {{gkName}}__ngroups; __g++) {"""
-            $$"""{{ind}}    for (size_t __p = {{gkName}}__offsets[__g]; __p < {{gkName}}__offsets[__g + 1]; __p++) {"""
+            $$"""{{ind}}    for (size_t __p = {{gkName}}__offsets[__g], __pe = {{gkName}}__offsets[__g + 1]; __p < __pe; __p++) {"""
             $"{ind}        {name}[{gkName}__at(__p)] = ({elemStr})__g;"
             $$"""{{ind}}    }"""
             $"{ind}}}" ]
@@ -6551,13 +6912,8 @@ and genSortBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilde
         | ArrayElem at -> (at.ElemType, [])
         | _ -> inferElemTypeStrict ctx ind arrExpr "sort"
     let elemStr = elemTypeToCpp elemET
-    // Validate single-param key callable. Helper falls back to a 0L key
-    // (preserving input order); the #error here surfaces the IR bug
-    // before the silently-wrong sort runs.
-    let keyErrCode =
-        match resolveCallable keyExpr with
-        | Some callable when callable.Params.Length = 1 -> []
-        | _ -> codegenError ctx ind "sort: key must resolve to a single-parameter callable; got something else (typechecker or IR bug)"
+    // (any function of one cell: cellFunctionCall)
+    let keyErrCode = if isCellFunction keyExpr then [] else codegenError ctx ind (cellFunctionRefusal "sort")
     // The grant-bound external form (ST14, `external-sort v1`) when a grant
     // is present and the site is admitted; every admission failure under a
     // grant is recorded, and the ordinary resident form runs.
@@ -6780,6 +7136,19 @@ and genTransposeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRB
     (code, ctx')
 
 
+
+/// `let w = subset(A, d, lo..hi)`: the source forced first when it is a map still waiting, then the copy.
+and genSubsetBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (arrExpr: IRExpr) (dim: int) (start: int64) (length: int64) : string list * CodeGenContext =
+    let ind = indentStr ctx
+    let name = bindingCppName binding
+    let (forceCode, ctx, arrExpr) = forceDeferredArrayInput ctx builder ($"{name}__arr") arrExpr
+    let (elemET, elemErrCode) = inferElemTypeStrict ctx ind arrExpr "subset"
+    let matStmts =
+        match materializeInlineForm emptySubst ctx.VarNames name (lazy (elemTypeToCpp elemET)) (IRSubset (arrExpr, dim, start, length)) with
+        | Some (s, allocs) -> registerMaterializedAllocs allocs; s
+        | None -> []
+    let code = forceCode @ elemErrCode @ [$"{ind}// subset: positions {start}..{start + length} of dim {dim} (dense alloc + copy)"] @ (matStmts |> List.map (fun s -> ind + s))
+    (code, addVarName binding.Id name ctx)
 
 and genStackJoinBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (arrs: IRExpr list) (joinDim: int option) : string list * CodeGenContext =
     match genAssemblyDestFill ctx binding builder with
@@ -7205,6 +7574,19 @@ and genReduceBindingInner (ctx: CodeGenContext) (binding: IRBinding) (builder: I
         let viewLine = $"{ind}auto {vname} = {exprToCppCtx ctx arrExpr};"
         let (lines, ctx') = genReduceBinding ctx binding builder (IRParam (vname, 0, ty)) kernelExpr initExpr
         ([ viewLine ] @ lines, ctx')
+    // A row or a member of what a call returns (gap G1067): the call is bound once, as a
+    // whole one's is, and what the caller owns of it is freed after the fold.
+    | ReadOffCall (call, readOf), _ ->
+        let ind = indentStr ctx
+        let cname = (bindingCppName binding) + "__call"
+        let fold = IRReduce (arrExpr, kernelExpr, initExpr)
+        let (keep, frees) =
+            if exprMayRetain fold || not (Blade.Optimize.holdsNoStorage (inferExprType fold)) then ("", "")
+            else callArrayFrees (exprToCppCtx ctx) call cname
+        let line (text: string) = if text.Trim() = "" then [] else [ ind + text.Trim() ]
+        let callLine = $"{ind}auto {cname} = {exprToCppCtx ctx call};"
+        let (lines, ctx') = genReduceBinding ctx binding builder (readOf (IRParam (cname, 0, inferExprType call))) kernelExpr initExpr
+        ([ callLine ] @ line keep @ lines @ line frees, ctx')
     // Compaction fusion (B4a/c): the fold of a planned `y * y` reads `y`'s
     // compact buffer (CodeGenExpr.renderCompactionFold); its map let emitted
     // only a comment.
@@ -7326,7 +7708,7 @@ and genReduceBindingInner (ctx: CodeGenContext) (binding: IRBinding) (builder: I
         match parallelFold with
         | Some c ->
             (match elemType with
-             | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32) ->
+             | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64) ->
                 foldKernelBuiltinOp c |> Option.bind (fun op ->
                     ompReductionOperator op |> Option.map (fun r -> (op, r)))
              | _ -> None)
@@ -7480,8 +7862,17 @@ and private genReduceOverInlineCall (ctx: CodeGenContext) (binding: IRBinding) (
     let ty = inferExprType arrExpr
     let callLine = $"{ind}auto {cname} = {exprToCppCtx ctx arrExpr};"
     let (lines, ctx') = genReduceBinding ctx binding builder (IRParam (cname, 0, ty)) kernelExpr initExpr
+    // (an array the call may have handed back is told from a new one right after it,
+    // gap G964)
+    let (flag, mayBeNewFrees) =
+        match mayBeNewCall arrExpr with
+        | Some _ when not (exprMayRetain (IRReduce (arrExpr, kernelExpr, initExpr))) ->
+            let (flag, frees) = callArrayFrees (exprToCppCtx ctx) arrExpr cname
+            ([ ind + flag.TrimStart() ], [ ind + frees.TrimStart() ])
+        | _ -> ([], [])
     let free =
         match arrExpr, stripUnits ty with
+        | _ when not mayBeNewFrees.IsEmpty -> mayBeNewFrees
         | IRApp (f, _, _), ArrayElem at
                 when freshReturnOf f = FreshPool && isFreeableSparseArrayType at
                      && not (exprMayRetain (IRReduce (arrExpr, kernelExpr, initExpr))) ->
@@ -7493,9 +7884,9 @@ and private genReduceOverInlineCall (ctx: CodeGenContext) (binding: IRBinding) (
                  && classifyOutputStorage ty = AllocDense
                  && not (hasRealSymmetry (buildSymmVec ty)) ->
             [ $"{ind}deallocate<typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr>({cname}.data, {cname}.extents);" ]
-            @ (if freshReturnOwnsJoinExtents f then [ $"{ind}delete[] {cname}.extents;" ] else [])
+            @ (if returnsOwnTable f then [ $"{ind}delete[] {cname}.extents;" ] else [])
         | _ -> []
-    ([ callLine ] @ lines @ free, ctx')
+    ([ callLine ] @ flag @ lines @ free, ctx')
 
 /// genReduceBindingInner's STREAMED fold over a rank-1 `.stream` variable (its comment is at the call):
 /// None when the operand is not streamed.
@@ -7922,14 +8313,14 @@ and genReduceComputeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder:
     let guarded = reduceSeedIsGuarded seedExpr
     match holders with
     | None ->
-        let (code, ctx') = genReduceComputeBindingUnheld ctx binding builder compExpr kernelExpr seedExpr
-        (code @ (if guarded then reduceNonEmptyGuard ctx' builder (indentStr ctx) compExpr kernelExpr else []), ctx')
+        let (code, ctx', readCtx) = genReduceComputeBindingUnheld ctx binding builder compExpr kernelExpr seedExpr
+        (code @ (if guarded then reduceNonEmptyGuard readCtx builder (indentStr ctx) compExpr kernelExpr else []), ctx')
     | Some (compExpr, hs) ->
         let decls = hs |> List.map (fun (_, _, plan) -> plan)
         for (a, n, _) in hs do (emission ()).Handoffs.ReduceRangeHolders[a] <- n
         (emission ()).Handoffs.ReduceRangeHolderDecls[binding.Id] <- decls
         try
-            let (code, ctx') = genReduceComputeBindingUnheld ctx binding builder compExpr kernelExpr seedExpr
+            let (code, ctx', readCtx) = genReduceComputeBindingUnheld ctx binding builder compExpr kernelExpr seedExpr
             // the unheld emitter places the declarations at the operand stage
             // and consumes the entry; a route that did not (no operand stage
             // reached) is a recorded backend limit, never an undeclared name
@@ -7937,12 +8328,16 @@ and genReduceComputeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder:
                 raise (Blade.Diagnostics.BladeDiagnosticException
                         (Blade.Diagnostics.Codes.backendLimit Blade.Ast.noSpan
                             ($"the fold `{bindingCppName binding}` over a range with a run-time bound takes a route that does not evaluate the range at its operand stage (gap G209)")))
-            (code @ (if guarded then reduceNonEmptyGuard ctx' builder (indentStr ctx) compExpr kernelExpr else []), ctx')
+            (code @ (if guarded then reduceNonEmptyGuard readCtx builder (indentStr ctx) compExpr kernelExpr else []), ctx')
         finally
             (emission ()).Handoffs.ReduceRangeHolderDecls.Remove binding.Id |> ignore
             for (a, _, _) in hs do (emission ()).Handoffs.ReduceRangeHolders.Remove a |> ignore
 
-and genReduceComputeBindingUnheld (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (compExpr: IRExpr) (kernelExpr: IRExpr) (seedExpr: IRExpr) : string list * CodeGenContext =
+/// The fold itself: its lines, the context after it, and the context whose names the empty-fold test
+/// reads. The two differ in the operands this fold evaluated privately: deferred again after it, but
+/// their extents stand in `<fold>__in<id>` (gap G982).
+and genReduceComputeBindingUnheld (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (compExpr: IRExpr) (kernelExpr: IRExpr) (seedExpr: IRExpr) : string list * CodeGenContext * CodeGenContext =
+    let sameNames (code: string list, c: CodeGenContext) = (code, c, c)
     // HOISTED-OPERAND PRELUDE. The lift pass pulls a synthesized loop
     // application out of a combinator's `Arrays` slot into its own let
     // (`liftChildIncludingLoopApp`), so a deferred computation whose operand is
@@ -7981,15 +8376,17 @@ and genReduceComputeBindingUnheld (ctx: CodeGenContext) (binding: IRBinding) (bu
     // compute` emits) and fold the temporary with the same kernel and seed --
     // the fused terminal's left fold from its seed, so the value is the
     // written program's (under BLADE_FP_REPRO=1 bitwise; a licensed fold
-    // keeps its licence over the pool). Every other shape over a stream (a
-    // fusion tree, a rank >= 2 map: the fused terminal folds every cell, a
-    // stored fold of a rank-2 array peels one axis) is REFUSED here, BL7004,
-    // instead of reaching g++.
+    // keeps its licence over the pool). A leaf map of rank >= 2 is staged the
+    // same way (gap G1017): the fused terminal folds every cell, a stored fold
+    // of a rank-2 array peels one axis, so its temporary is folded through the
+    // stored-leaf traversal, the nest the same fold over a stored operand has.
+    // Every other shape over a stream (a fusion tree, a compact leaf) is
+    // REFUSED here, BL7004, instead of reaching g++.
     let streamedLeaf = planReduceStreamedLeaf ctx compExpr kernelExpr seedExpr
     match streamedLeaf with
-    | Some (Error why) -> (prelude @ codegenError ctx (indentStr ctx) why, addVarName binding.Id (bindingCppName binding) ctx)
+    | Some (Error why) -> sameNames (prelude @ codegenError ctx (indentStr ctx) why, addVarName binding.Id (bindingCppName binding) ctx)
     | Some (Ok (leaf, leafTy)) ->
-        genReduceStreamedLeafFold ctx binding builder prelude kernelExpr seedExpr leaf leafTy
+        sameNames (genReduceStreamedLeafFold ctx binding builder prelude kernelExpr seedExpr leaf leafTy)
     | None ->
     // DEFERRED OPERANDS (G12, bench llvm-acceptance-B F5). A leaf map whose
     // OPERAND is itself a still-deferred map -- `let r = method_for(x) <@>
@@ -8002,10 +8399,14 @@ and genReduceComputeBindingUnheld (ctx: CodeGenContext) (binding: IRBinding) (bu
     // interpreter's twin (Interp/Loops.resolveFusedArraySource) forces the
     // operand without registering it, so it does not join the auto-print list
     // and a later consumer still sees it deferred. The operand is restored to
-    // the deferred map after the fold for the same reason. A REDUCTION JOIN
-    // (tuple kernel + tuple seed) is left alone: its legs SHARE a named
-    // deferred operand by design (genReduceJoinCore's join-share leaf), and an
-    // id that is itself a leaf is never forced (it must stay an unforced apply).
+    // the deferred map after the fold for the same reason. An operand that is a
+    // named GUARD, CHOICE or FALLBACK of a map (`let h = guard(p, ok)`, gap
+    // G423) is the same class: it was not listed, so the nest read `h`
+    // undeclared. A REDUCTION JOIN (tuple kernel + tuple seed) keeps its MAP
+    // operands: its legs SHARE a named deferred map by design
+    // (genReduceJoinCore's join-share leaf); a guard, choice or fallback is no
+    // share leaf, so a leg's own and a share's are materialized here too. An id
+    // that is itself a leaf is never forced (it must stay an unforced apply).
     let isJoin =
         match kernelExpr, joinSeedsOf seedExpr with
         | IRTuple ks, Some ss -> ks.Length = ss.Length && ks.Length >= 2
@@ -8255,7 +8656,7 @@ and genReduceComputeBindingUnheld (ctx: CodeGenContext) (binding: IRBinding) (bu
             let (code, c1) = genBinding ctxForced sb builder
             (code, c1, IRVar (sid, sty))
         else ([], ctxForced, seedExpr)
-    let (code, outCtx) = genReduceComputeBindingCore ctxForced binding builder compExpr kernelExpr seedExpr
+    let (code, readCtx) = genReduceComputeBindingCore ctxForced binding builder compExpr kernelExpr seedExpr
     let outCtx =
         deferredOperandIds |> List.fold (fun (c: CodeGenContext) id ->
             { c with
@@ -8263,11 +8664,11 @@ and genReduceComputeBindingUnheld (ctx: CodeGenContext) (binding: IRBinding) (bu
                 VarNames =
                     match Map.tryFind id ctx.VarNames with
                     | Some n -> Map.add id n c.VarNames
-                    | None -> Map.remove id c.VarNames }) outCtx
-    (prelude @ forceLines @ seedLines @ code, outCtx)
+                    | None -> Map.remove id c.VarNames }) readCtx
+    (prelude @ forceLines @ seedLines @ code, outCtx, readCtx)
 
 /// The streamed-operand decision of genReduceComputeBindingUnheld (its comment is at the call): None when no
-/// leaf map reads a `.stream` variable, else the one rank-1 leaf to stage or the refusal.
+/// leaf map reads a `.stream` variable, else the one leaf to stage or the refusal.
 and private planReduceStreamedLeaf (ctx: CodeGenContext) (compExpr: IRExpr) (kernelExpr: IRExpr) (seedExpr: IRExpr) : Result<IRExpr * IRType, string> option =
     let streamedOperandOf (info: ApplyInfo) : string option =
         if Map.isEmpty ctx.StreamedArrays then None else
@@ -8327,10 +8728,10 @@ and private planReduceStreamedLeaf (ctx: CodeGenContext) (compExpr: IRExpr) (ker
         match ls, kernelExpr, seedExpr with
         | [ IRApplyCombinator _ as leaf ], k, s when (match k, joinSeedsOf s with IRTuple _, Some _ -> false | _ -> true) ->
             (match stripUnits (inferExprType leaf) with
-             | ArrayElem at when at.IndexTypes.Length = 1 && at.IndexTypes.Head.Rank = 1 ->
+             | ArrayElem at when (at.IndexTypes.Length = 1 && at.IndexTypes.Head.Rank = 1) || Blade.IRStorage.hasStoredLeafTraversal at ->
                  if foldTotal || writeFree leaf then Some (Ok (leaf, inferExprType leaf))
                  else Some (Error $"reduce over a map of the streamed variable '{var}' whose map, fold kernel or seed may write is not streamed (staging the map would reorder the write against the other side's reads) -- bind the map with |> compute and reduce the array")
-             | _ -> Some (Error $"reduce over a rank >= 2 computation of the streamed variable '{var}' is not streamed (the fused terminal folds every cell) -- bind the map with |> compute and reduce the array"))
+             | _ -> Some (Error $"reduce over a computation of the streamed variable '{var}' whose axes are not all plain and dense is not streamed (the fused terminal folds every cell) -- bind the map with |> compute and reduce the array"))
         | _ -> Some (Error $"reduce over a fused tree or join reading the streamed variable '{var}' is not streamed -- bind each map with |> compute and reduce the arrays")
 
 /// The streamed fold's kernel and seed are CLOSED-TOTAL: a literal seed and a
@@ -8378,7 +8779,7 @@ and private admitStreamFoldFuse (ctx: CodeGenContext) (kernelExpr: IRExpr) (seed
              // parameter) with a real output, in a non-MPI, non-CUDA build
              let realOut =
                  match stripUnits leafTy with
-                 | ArrayElem at -> (match stripUnits at.ElemType with IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32) -> true | _ -> false)
+                 | ArrayElem at -> (match stripUnits at.ElemType with IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64) -> true | _ -> false)
                  | _ -> false
              if fk.IsOmpParallel || not fk.Parallelism.IsEmpty || mk.IsOmpParallel || not mk.Parallelism.IsEmpty || mk.IsCudaKernel || fk.IsCudaKernel then
                  Error "a parallel kernel (the stored fold takes Path A / B, whose association v1 does not reproduce)"
@@ -8464,13 +8865,24 @@ and private genReduceStreamedLeafFold (ctx: CodeGenContext) (binding: IRBinding)
     let tmp = $"{bindingCppName binding}__strm"
     let matBinding = { Id = tmpId; Name = tmp; Type = leafTy; Value = IRCompute leaf; IsConst = true; IsMutable = false }
     let (matCode, c1) = genBinding ctx matBinding builder
-    let (foldCode, c2) = genReduceBinding c1 binding builder (IRVar (tmpId, leafTy)) kernelExpr (Some seedExpr)
+    let stored = IRVar (tmpId, leafTy)
+    let (foldCode, c2) =
+        match stripUnits leafTy with
+        | ArrayElem at as plainTy when at.IndexTypes |> List.sumBy _.Rank > 1 ->
+            // every cell of a rank >= 2 leaf (planReduceStreamedLeaf admitted its traversal)
+            (match Blade.IRStorage.storedLeafTraversal builder (IRVar (tmpId, plainTy)) with
+             | Some cells ->
+                 let (code, c2, _) = genReduceComputeBindingUnheld c1 binding builder cells kernelExpr seedExpr
+                 (code, c2)
+             | None -> Blade.Failure.internalError "genReduceStreamedLeafFold" "an admitted streamed leaf has no stored-leaf traversal")
+        | _ -> genReduceBinding c1 binding builder stored kernelExpr (Some seedExpr)
     (prelude @ [ $"{indentStr ctx}// reduce over a map of a streamed variable: the map is materialized through its segment route (the stored `|> compute` contract), then folded (G135 item 2)" ] @ matCode @ foldCode, c2)
 
-/// The leaf operands of genReduceComputeBindingUnheld that are still-deferred maps, off the leaf walk's own
-/// spine (the DEFERRED OPERANDS comment is at the call).
+/// The leaf operands of genReduceComputeBindingUnheld that are still-deferred maps, guards, choices or
+/// fallbacks, off the leaf walk's own spine (the DEFERRED OPERANDS comment is at the call). In a reduction
+/// join a deferred MAP operand is a share the joint nest evaluates, so only the wrapper operands are listed:
+/// a leg's, and a share's own.
 and private collectReduceDeferredOperandIds (ctx: CodeGenContext) (compExpr: IRExpr) (isJoin: bool) : IRId list =
-    if isJoin then [] else
     // WALKER: spine -- follows a deferred-alias chain; default = the node, safe because leaves treats it as a leaf
     let rec resolve e =
         match e with
@@ -8484,15 +8896,24 @@ and private collectReduceDeferredOperandIds (ctx: CodeGenContext) (compExpr: IRE
         match resolve e with
         | IRFusion (l, r) -> leaves l @ leaves r
         | other -> [ other ]
+    let operandsOf (info: ApplyInfo) : IRId list =
+        info.Arrays |> List.collect (function
+            | IRVar (id, _) ->
+                (match Map.tryFind id ctx.DeferredComputations with
+                 | Some (IRGuard _ | IRChoice _ | IRFallback _) -> [ id ]
+                 | Some (IRApplyCombinator share) when isJoin ->
+                     share.Arrays |> List.choose (function
+                         | IRVar (sid, _) ->
+                             (match Map.tryFind sid ctx.DeferredComputations with
+                              | Some (IRGuard _ | IRChoice _ | IRFallback _) -> Some sid
+                              | _ -> None)
+                         | _ -> None)
+                 | Some (IRApplyCombinator _ | IRComposeApply _ | IRFunctorMap _) when not isJoin -> [ id ]
+                 | _ -> [])
+            | _ -> [])
     leaves compExpr
     |> List.collect (function
-        | IRApplyCombinator info ->
-            info.Arrays |> List.choose (function
-                | IRVar (id, _) ->
-                    (match Map.tryFind id ctx.DeferredComputations with
-                     | Some (IRApplyCombinator _ | IRComposeApply _ | IRFunctorMap _) -> Some id
-                     | _ -> None)
-                | _ -> None)
+        | IRApplyCombinator info -> operandsOf info
         | _ -> [])
     |> List.distinct
     |> List.filter (fun id ->
@@ -8594,7 +9015,7 @@ and private collectReduceDeferredCaptureIds (ctx: CodeGenContext) (compExpr: IRE
 /// of its stored-leaf traversal (G233); None when nothing is captured or nothing is stored yet.
 // WALKER: spine -- the captured-spine route: forces a named spine, folds one stored leaf or the stored-leaf traversal; default None / ([], ctx, compExpr) = "no spine route", safe because the ordinary fold path runs
 and private tryReduceSpineRoute (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (compExpr: IRExpr) (kernelExpr: IRExpr) (seedExpr: IRExpr)
-        (prelude: string list) (spineCaptured: bool) (fname: string) (dLeaves: Map<IRId, IRExpr> -> IRExpr -> IRExpr list) : (string list * CodeGenContext) option =
+        (prelude: string list) (spineCaptured: bool) (fname: string) (dLeaves: Map<IRId, IRExpr> -> IRExpr -> IRExpr list) : (string list * CodeGenContext * CodeGenContext) option =
     if not spineCaptured then None else
     let (spineForce, ctxS, stored) =
         match compExpr with
@@ -8607,7 +9028,7 @@ and private tryReduceSpineRoute (ctx: CodeGenContext) (binding: IRBinding) (buil
         recordCodegenDecision "deferred-capture-force" fname Blade.Effects.Applied
             [ $"the fold operand `{Map.tryFind sid ctxS.VarNames |> Option.defaultValue (string sid)}` is captured by a kernel: forced once under its own name (a snapshot, G214), the fold reads the stored array" ]
         let (foldCode, ctxF) = genReduceBinding ctxS binding builder stored kernelExpr (Some seedExpr)
-        Some (prelude @ spineForce @ foldCode, ctxF)
+        Some (prelude @ spineForce @ foldCode, ctxF, ctxF)
     | _ ->
         // G233 (round 4 wave 10): any other stored spine or leaf -- a rank
         // >= 2 spine, a leaf of a `<&!>` tree, a join leg -- folds through
@@ -8619,8 +9040,8 @@ and private tryReduceSpineRoute (ctx: CodeGenContext) (binding: IRBinding) (buil
         | Some (rewritten, true) ->
             recordCodegenDecision "deferred-capture-force" fname Blade.Effects.Applied
                 [ "a fold leaf is captured (or read by the seed) and forced once under its own name (a snapshot, G214): the traversal folds the stored array through the identity map over it (G233)" ]
-            let (foldCode, ctxF) = genReduceComputeBindingUnheld ctxS binding builder rewritten kernelExpr seedExpr
-            Some (prelude @ spineForce @ foldCode, ctxF)
+            let (foldCode, ctxF, readCtx) = genReduceComputeBindingUnheld ctxS binding builder rewritten kernelExpr seedExpr
+            Some (prelude @ spineForce @ foldCode, ctxF, readCtx)
         // NOTHING stored yet (wave-10 fable review): a kept leaf the SEED
         // reads (seedReadsSpine) that only a PRIVATE OPERAND's kernel
         // capture stores, at the operand stage below -- the ordinary path
@@ -9093,40 +9514,12 @@ and genOrbitPullCpp (ctx: CodeGenContext) (ind: string) (name: string) (gName: s
 /// map is such a call, so a recogniser of compact walks and orbit forms no longer
 /// sees the array it reads and would leave the fold with no record; asked again
 /// through this resolver it recognises the walk and DECLINES with its true reason
-/// (the map is deferred). A form recognised only this way is never taken.
+/// (the map is deferred). A form recognised only this way is taken in one case: the orbit-class fold over the map's
+/// private-memo slot (memoWalkSource).
 and resolveThroughReadHelpers (hit: bool ref) (e: IRExpr) : IRCallable option =
     let helpers = readHelperMaps ()
-    let isHelperCall (n: IRExpr) = match n with IRApp (IRVar (h, _), _, _) -> helpers.ContainsKey h | _ -> false
-    resolveCallable e |> Option.map (fun (c: IRCallable) ->
-        if helpers.IsEmpty || not (existsIRExpr isHelperCall c.Body) then c
-        else
-            hit.Value <- true
-            // the lift binds a helper call to a let ahead of its use
-            // (`let __v = __bfr(j); g(i, j) * __v`): the let is dropped and its
-            // uses read the subscript, so the recogniser sees `g(i, j) * w(j)`
-            // (and the lets the lift binds the other reads and the coordinates to,
-            // `let v60 = i; let v61 = g(v60, j)`, are read back the same way: the
-            // recogniser reads `g(i, j) * w(j)` as it did before the lift bound
-            // them -- recognition only: nothing read back is emitted)
-            let bound = System.Collections.Generic.Dictionary<IRId, IRExpr>()
-            iterIRExpr (fun n ->
-                match n with
-                | IRLet (id, IRApp (IRVar (h, _), args, _), _) when helpers.ContainsKey h -> bound[id] <- IRIndex (helpers[h], args, None)
-                | IRLet (id, ((IRVar _ | IRParam _ | IRIndex _) as v), _) -> bound[id] <- v
-                | _ -> ()) c.Body
-            // a read-back value may name another read-back let (`g(v60, j)`)
-            let refersBound (e: IRExpr) = e |> existsIRExpr (function IRVar (id, _) -> bound.ContainsKey id | _ -> false)
-            let rec settle (fuel: int) (e: IRExpr) =
-                if fuel = 0 || not (refersBound e) then e
-                else settle (fuel - 1) (e |> rewriteTopDown (fun n -> match n with IRVar (id, _) when bound.ContainsKey id -> ValueSome bound[id] | _ -> ValueNone))
-            for id in List.ofSeq bound.Keys do bound[id] <- settle 16 bound[id]
-            let rec back (n: IRExpr) : IRExpr voption =
-                match n with
-                | IRLet (id, _, body) when bound.ContainsKey id -> ValueSome (rewriteTopDown back body)
-                | IRVar (id, _) when bound.ContainsKey id -> ValueSome bound[id]
-                | IRApp (IRVar (h, _), args, _) when helpers.ContainsKey h -> ValueSome (IRIndex (helpers[h], args, None))
-                | _ -> ValueNone
-            { c with Body = rewriteTopDown back c.Body })
+    Blade.OrbitFold.readBackHelpers (fun h -> Map.tryFind h helpers) hit resolveCallable e
+
 
 and tryGenOrbitActionCpp (ctx: CodeGenContext) (binding: IRBinding) (info: ApplyInfo) : string list option =
     let ind = indentStr ctx
@@ -9268,7 +9661,11 @@ and genReduceComputeBindingCore (ctx: CodeGenContext) (binding: IRBinding) (buil
              | Some d -> resolveDeferred d
              | None -> e)
         | _ -> e
-    let orbitPlan, orbitWhy = planReduceOrbitFold ctx name resolveDeferred compExpr kernelExpr seedExpr
+    // A waiting map the private memo serves HAS a pool: its slot. The orbit-class fold sees the map as stored there and
+    // is emitted behind the slot's fill; every other form keeps the context as it was (the ordered scatter over such a
+    // source is gap G373).
+    let ctxWalk, slotSource, slotFill = memoWalkSource ctx builder resolveDeferred compExpr kernelExpr seedExpr
+    let orbitPlan, orbitWhy = planReduceOrbitFold ctxWalk slotSource name resolveDeferred compExpr kernelExpr seedExpr
     let scatterPlan = planReduceOrbitScatter ctx name resolveDeferred compExpr kernelExpr seedExpr orbitWhy
     recordReduceActionWalk ctx name resolveDeferred compExpr kernelExpr seedExpr scatterPlan orbitWhy
     let compactRows = consumeCompactRowParts binding orbitPlan
@@ -9278,10 +9675,38 @@ and genReduceComputeBindingCore (ctx: CodeGenContext) (binding: IRBinding) (buil
     | _ ->
     match orbitPlan with
     | Some (p, gName) ->
+        // (`blade plan` names the map, and says which pool of it the pass walks)
+        let p =
+            match memoSlotOf p.SourceId with
+            | Some slot when slotSource = Some p.SourceId -> { p with SourceName = $"{slot.Plan.MapName}, its private-memo slot" }
+            | _ -> p
         Blade.OrbitFold.recordTaken name p
-        (genOrbitFoldCpp ctx ind name gName p, addVarName binding.Id name ctx)
+        (slotFill () @ genOrbitFoldCpp ctxWalk ind name gName p, addVarName binding.Id name ctx)
     | None ->
     genReduceComputeNest ctx binding builder ind name resolveDeferred compExpr kernelExpr seedExpr orbitWhy scatterPlan
+
+/// The array a logical walk reads, when it is a deferred map whose compact private-memo slot the orbit-class fold may
+/// walk (OrbitFold.slotServesWalk): `ctx` with the map stored under the slot's name, the map, and the lines that fill the
+/// slot (none for an eager one). Otherwise `ctx`, None and no lines.
+and private memoWalkSource (ctx: CodeGenContext) (builder: IRBuilder) (resolveDeferred: IRExpr -> IRExpr) (compExpr: IRExpr) (kernelExpr: IRExpr) (seedExpr: IRExpr) : CodeGenContext * IRId option * (unit -> string list) =
+    let stays = (ctx, None, fun () -> [])
+    if (memoSlots ()).IsEmpty then stays else
+    let sourceName id = Map.tryFind id ctx.VarNames |> Option.defaultValue (localVarName id)
+    match Blade.OrbitFold.recogniseWalk resolveDeferred (resolveThroughReadHelpers (ref false)) sourceName compExpr kernelExpr seedExpr with
+    | Blade.OrbitFold.Walk shape when ctx.DeferredComputations.ContainsKey shape.SourceId ->
+        let helpers = readHelperMaps ()
+        let kernels = lazy (Blade.OrbitFold.walkKernels resolveDeferred resolveCallable compExpr)
+        (match memoSlotOf shape.SourceId with
+         | Some slot when slot.Compact
+                          && not ((emission ()).Tables.MemoFilling.Value.Contains slot.Plan.MapId)
+                          && Blade.OrbitFold.slotServesWalk slot.Eager (fun h -> Map.tryFind h helpers) (fun c -> slot.Eager || slot.Served.Contains c) (kernels.Force()) shape.Body ->
+             let stored = addVarName shape.SourceId slot.Slot { ctx with DeferredComputations = Map.remove shape.SourceId ctx.DeferredComputations }
+             let fill () =
+                 [ $"{indentStr ctx}// private-memo v1: the fold walks the slot of `{slot.Plan.MapName}`" ]
+                 @ (if slot.Eager then [] else memoFillLines ctx builder slot shape.SourceId)
+             (stored, Some shape.SourceId, fill)
+         | _ -> stays)
+    | _ -> stays
 
 /// The first attempt of genReduceComputeBindingCore: the join encodings, one fold per leg.
 // WALKER: spine -- recognises tuple kernel + tuple / let-wrapped tuple seed; default ValueNone = "not a join", safe because genReduceComputeBindingCore's later attempts refuse a tuple kernel (coded)
@@ -9317,10 +9742,11 @@ and private tryReduceJoinEncoding (ctx: CodeGenContext) (binding: IRBinding) (bu
 // over a compact array it turned away (BLADE_FP_REPRO=1, BLADE_ORBIT_FOLD=0,
 // ...) -- the G35 row-slot record below names it, because what that form
 // threads is then the logical walk's own rows.
-and private planReduceOrbitFold (ctx: CodeGenContext) (name: string) (resolveDeferred: IRExpr -> IRExpr) (compExpr: IRExpr) (kernelExpr: IRExpr) (seedExpr: IRExpr) : (Blade.OrbitFold.OrbitPlan * string) option * string option =
+// `slotSource`: the waiting map `ctx` holds stored in its private-memo slot (memoWalkSource).
+and private planReduceOrbitFold (ctx: CodeGenContext) (slotSource: IRId option) (name: string) (resolveDeferred: IRExpr -> IRExpr) (compExpr: IRExpr) (kernelExpr: IRExpr) (seedExpr: IRExpr) : (Blade.OrbitFold.OrbitPlan * string) option * string option =
     let sourceName id = Map.tryFind id ctx.VarNames |> Option.defaultValue (localVarName id)
-    // a walk whose reads are read-helper calls is recognised through them and
-    // declined (resolveThroughReadHelpers), never taken
+    // a walk whose reads are read-helper calls is recognised through them, and
+    // taken only over a private-memo slot (resolveThroughReadHelpers)
     let throughHelper = ref false
     let recognised =
         match Blade.OrbitFold.recognise resolveDeferred resolveCallable sourceName compExpr kernelExpr seedExpr with
@@ -9333,7 +9759,7 @@ and private planReduceOrbitFold (ctx: CodeGenContext) (name: string) (resolveDef
             let why = "the compact array is a deferred computation (no pool to walk)"
             Blade.OrbitFold.recordDeclined name why
             None, Some why
-        elif throughHelper.Value then
+        elif throughHelper.Value && slotSource <> Some p.SourceId then
             let why = "the walk reads a deferred map privately through a read helper (no stored pool or array in scope)"
             Blade.OrbitFold.recordDeclined name why
             None, Some why
@@ -10129,8 +10555,14 @@ and private genReduceLanesRowView (ctx: CodeGenContext) (ind: string) (name: str
         |> withCaptureNames EnclosingNamesWin cg.Captures
     let uStr = exprToCpp nameMap rv.Base
     let ixStr = exprToCpp nameMap rv.Subscript
+    // The row's helper call folds the cells after the head (unseeded) or all of
+    // them (seeded); a short count is the inline chain, same bits (G678).
+    let helperCells = if rv.Seed.IsSome then rv.Cells else rv.Cells - 1L
+    let short = shortFoldAdmission elemStr (string helperCells)
     let sumOf (p: string) (cnt: int64) =
-        foldVecCall elemStr k VecSum [ p ] ("(size_t)" + string cnt)
+        match short with
+        | Ok n -> shortFoldCall elemStr n VecSum [ p ]
+        | Error _ -> foldVecCall elemStr k VecSum [ p ] ("(size_t)" + string cnt)
     let rowValue =
         match rv.Seed with
         | Some s ->
@@ -10150,10 +10582,16 @@ and private genReduceLanesRowView (ctx: CodeGenContext) (ind: string) (name: str
     (foldLanesUsedCell ()).Value <- true
     // An unseeded one-cell row is its cell: no helper call.
     let noHelper = rv.Seed.IsNone && rv.Cells = 1L
-    let label = if noHelper then "one-cell rows, no helper call" else $"blade_fold::sum<{elemStr}, {k}> per row"
-    let treeWord = if noHelper then "its one cell, no lane tree" else "one vector lane tree"
+    if not noHelper then recordShortFold name short "each row of a threaded row-view fold (Path B)"
+    let label =
+        match short with
+        | _ when noHelper -> "one-cell rows, no helper call"
+        | Ok n -> $"blade_fold::chain<{elemStr}, {n}> per row"
+        | Error _ -> $"blade_fold::sum<{elemStr}, {k}> per row"
+    let treeWord = if noHelper then "its one cell, no lane tree" elif Result.isOk short then "one inline ascending chain from +0 (the lane tree's own order at this length)" else "one vector lane tree"
     let rowPhrase =
         if noHelper then "each row's fold is its one cell"
+        elif Result.isOk short then $"each row's fold one inline blade_fold::chain<{elemStr}, {helperCells}> over its contiguous cells"
         else $"each row's fold one blade_fold::sum<{elemStr}, {k}> call over its contiguous cells"
     recordOmpConstruct name "omp parallel num_threads(T) + fixed-order combine"
         $"comm-licensed parallel fold: outer level chunked per thread (Path B), licensed row-view folds: {label}, no omp simd on the row loop"
@@ -10391,17 +10829,25 @@ and private genReduceLanesDomain (ind: string) (name: string) (elemStr: string) 
 // does; the call's own chains start at +0.
 and private genReduceLanesDotVector (ind: string) (name: string) (wname: string) (elemStr: string) (chunkNote: string list) (aliasDecls: string list) (srcAliases: Map<string, string>) (boundStr: string) (kind: FoldVecKind) (ops: string list) : string list option =
     let k = foldVecLanes kind
-    let label = foldVecLabel kind k
     let streamsWord = if foldVecStreams kind = 1 then "1 operand stream" else $"{(foldVecStreams kind)} operand streams"
     let ptrs = ops |> List.map (fun nm -> Map.tryFind nm srcAliases |> Option.defaultValue $"{nm}.data")
-    let call = foldVecCall elemStr k kind ptrs "__rhi"
+    let where = "reduce over a deferred computation (one level)"
+    // A short literal length: the inline chain, same bits (G678).
+    let short = shortFoldAdmission elemStr boundStr
+    recordShortFold name short where
+    let (call, label, shape, boundDecl) =
+        match short with
+        | Ok n -> (shortFoldCall elemStr n kind ptrs, $"inline chain({n}) {(foldVecKindName kind)}", "ascending from +0, the lane tree's own order at this length", [])
+        | Error _ ->
+            (foldVecCall elemStr k kind ptrs "__rhi", foldVecLabel kind k, "explicit vector lane tree, licensed reorder",
+             [ $"{ind}    const size_t __rhi = {boundStr};" ])
     (foldLanesUsedCell ()).Value <- true
-    recordFoldForm name label "reduce over a deferred computation (one level)"
+    recordFoldForm name label where
     Some (
         chunkNote @
-        [ $"""{ind}/* reduce over computation: {label} (explicit vector lane tree, licensed reorder, {streamsWord}) */"""
-          $"{ind}{{"
-          $"{ind}    const size_t __rhi = {boundStr};" ]
+        [ $"""{ind}/* reduce over computation: {label} ({shape}, {streamsWord}) */"""
+          $"{ind}{{" ]
+        @ boundDecl
         @ (aliasDecls |> List.map (fun s -> ind + "    " + s))
         @ [ $"{ind}    {name} = {wname}({name}, {call});"
             $"{ind}}}" ])
@@ -10963,6 +11409,11 @@ and genReduceJoinCore (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
              | t -> t)
         | None -> IRTScalar ETFloat64
     let leafNames = infos |> List.mapi (fun i _ -> $"{name}_{i}")
+    // A leg whose fold kernel may write keeps the join's run-time bounds in the
+    // loop header (hoistNestBounds), as a fold of its own does.
+    let foldWrites (i: int) =
+        if callableMayWrite callables[i] then Some "the fold kernel writes a captured binding (its applications are ordered side effects)"
+        else None
     let leafCgs =
         List.mapi (fun i (info: ApplyInfo) ->
             match leafVarIds[i] |> Option.bind (fun sid -> sharedIds |> List.tryFind (fun (s, _) -> s = sid)) with
@@ -10974,7 +11425,8 @@ and genReduceJoinCore (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
                 let cg0 = routeKernelBodyThroughCall di (buildLoopNestCodeGen di (arrayNamesOf di) (leafNames[i]) builder)
                 { cg0 with KernelExpr = IRVar (sid, sharedElemTy sid)
                            OutputType = callables[i].RetType
-                           FoldWrapper = Some (wnames[i]) }
+                           FoldWrapper = Some (wnames[i])
+                           FoldOmpDecline = foldWrites i }
             | None ->
             let (info', moved) = repoint info
             let cg0 = routeKernelBodyThroughCall info' (buildLoopNestCodeGen info' (arrayNamesOf info') (leafNames[i]) builder)
@@ -10992,7 +11444,8 @@ and genReduceJoinCore (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
                         substVar pid (IRVar (sid, sharedElemTy sid)) acc) body) cg0.KernelExpr
             { cg0 with KernelExpr = kernelExpr
                        OutputType = callables[i].RetType
-                       FoldWrapper = Some (wnames[i]) })
+                       FoldWrapper = Some (wnames[i])
+                       FoldOmpDecline = foldWrites i })
             infos
     match checkJoinCompatible (shareCgs @ leafCgs) with
     | Error reason ->
@@ -11269,15 +11722,17 @@ and genVarAliasBindingCore (ctx: CodeGenContext) (binding: IRBinding) (builder: 
             let regularArgs = callable.Params |> List.map (_.Name)
             let captureArgs = captureForwardArgs ctx.VarNames callable.Captures
             let allArgs = (regularArgs @ captureArgs) |> String.concat ", "
-            // Wrapper type: `std::function<Ret(P1, P2, ...)>`. Explicit
-            // type per the codegen convention (auto reserved for thin
-            // forwarding wrappers prefixed `__wrap_*`). std::function
-            // is required when the wrapper itself flows into another
-            // function's capture slot -- the receiving function takes
-            // captures as `std::function<...>&`, which can't bind to
-            // an rvalue temporary if we emit raw closures via auto.
-            // std::function gives the binding a stable lvalue type
-            // that matches the capture-slot signature.
+            // Wrapper type: `std::function<Ret(P1, P2, ...)>`, the one
+            // type a closure used as a VALUE needs: it flows into another
+            // function's capture slot (`const std::function<...>&`, which a
+            // raw closure would fill through a temporary built per call), is
+            // passed, returned, stored in an array or picked by a ternary
+            // (two closures share no type otherwise), or is reassigned.
+            // A binding the finished unit only ever calls needs none of
+            // that, and is re-declared `auto` (noteBoundClosure below;
+            // CodeGen.settleCallables): the parameters are spelled in the
+            // closure itself, and its one `return` forwards a call whose
+            // declared type is the return type spelled here.
             let paramTypes =
                 callable.Params
                 |> List.map (fun p ->
@@ -11291,9 +11746,12 @@ and genVarAliasBindingCore (ctx: CodeGenContext) (binding: IRBinding) (builder: 
             let funcTypeStr =
                 $"""std::function<{retTypeStr}({(String.concat ", " paramTypes)})>"""
             // The binding is a closure VALUE (it may be returned or stored),
-            // so it copies its captures unless one is rebound
+            // so it copies its captures but the rebound ones
             // (closureValueCapture, "CLOSURE VALUES CAPTURE BY VALUE").
-            let (clause, spec) = closureValueCapture callable.Captures
+            let (clause, spec) = closureValueCapture ctx.VarNames allArgs callable.Captures
+            // (an argument spelled like the binding is read as the closure
+            // naming itself: fail closed)
+            noteBoundClosure { Name = name; Erased = funcTypeStr; KeepErased = containsIdentToken allArgs name }
             let code = [$$"""{{ind}}{{funcTypeStr}} {{name}} = {{clause}}({{paramSig}}){{spec}} { return {{safeName}}({{allArgs}}); };"""]
             let ctx' = addVarName binding.Id name ctx
             (capForceCode @ code, ctx')
@@ -11457,7 +11915,7 @@ and genFallbackMaterialize (ctx: CodeGenContext) (binding: IRBinding) (builder: 
             let subName = $"{name}__{tag}"
             let subBinding = { Id = builder.FreshId(); Name = subName; Type = subTy
                                Value = IRCompute e; IsConst = true; IsMutable = false }
-            let (code, ctx') = genBinding ctxIn subBinding builder
+            let (code, ctx') = asTemporaries builder (fun () -> genBinding ctxIn subBinding builder)
             (code, ctx', subName, subTy)
     let (codeL, ctxL, nameL, tyL) = prepOperand ctx left "lhs"
     let (codeR, ctxR, nameR, _tyR) = prepOperand ctxL right "rhs"
@@ -11576,6 +12034,7 @@ and genGuardBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuild
     let rec leafIsComputation e =
         match e with
         | IRGuard (_, inner) -> leafIsComputation inner
+        | IRChoice _ when IRLift.isScalarChoice e -> false
         | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ | IRChoice _ | IRFallback _ | IRComposeObj _ | IRComposeMeth _ | IRBind _ | IRSequence _ -> true
         | IRVar (id, _) -> Map.containsKey id ctx.DeferredComputations
         | _ -> false
@@ -11686,8 +12145,12 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
     // and recycled instead of leaking once per trip.
     let bodyLets =
         bodyLets |> List.collect (fun (id, v) ->
-            let (hv, v') = hoistFreshPoolCallArgs builder v
-            hv @ [(id, v')])
+            let (hv, v') = hoistFreshPoolCallArgs ctx builder v
+            // A block that receives a tuple of arrays (`{ let (a, b) = pair(x); .. }`)
+            // gives its lets to the loop body, whose frame frees the tuple's arrays.
+            let inner, last =
+                if v'.IsIRLet && isUnitValue v' && bindsCarrier v' then deepUnrollBody v' else ([], v')
+            hv @ inner @ [ (id, last) ])
     // E-G5: the TIME loop of a threaded `let rec` step -- one persistent team
     // (or the plain loop behind a census line).
     let recStep =
@@ -11747,8 +12210,14 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                 | _ -> declined "the cell loop's shape changed after planning (its last statement is not the planned store)"
     let cfcName = match cellChain with Some (e, _) -> $"__cfc_{e.FoldLetId}" | None -> ""
     let chainBlock = match cellChain with Some _ -> cellEpiBlockR () | None -> 0L
+    // carriers of fresh arrays the body receives and keeps to itself (G640)
+    let memberOwners = ownedReturnMembers bodyLets (IRLit IRLitUnit)
     let allocDepth = allocScopeDepth ()
     pushAllocScope SLoop escapes
+    keepGivenUpHere bodyLets escapes None (fun _ -> escapes)
+    let frame = currentAllocScope ()
+    holdHere bodyLets (IRLit IRLitUnit)
+    noteLeavingLets (literalsLeavingScope ctx LoopScope bodyLets)
     let (bodyCode, frees) =
         try
             let (code, _) =
@@ -11756,6 +12225,7 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                     // See setAllocOwner: this let owns every allocation emitted
                     // while it renders, sub-temporaries included.
                     setAllocOwner (Some id)
+                    let mark = allocRegistrationMark ()
                     let tempName = (localVarName id)
                     // B2r, the fold-let half: a planned prodsum whose cell loop
                     // (emitted just above, in this body) carried the chain.
@@ -11774,7 +12244,7 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                     | Some p when p.Taken.Value -> (accCode, accCtx)   // row-dest: the step wrote the row
                     | _ ->
                     let rowDest = Blade.OptimizeRowDest.RowDestTable.trySlice id
-                    rowDest |> Option.iter (fun p -> p.Taken.Value <- true)
+                    rowDest |> Option.iter (fun p -> p.Taken.Value <- not p.Second)
                     let tempBinding = {
                         Id = id; Name = tempName; Type = inferExprType value
                         Value = value; IsConst = true; IsMutable = false
@@ -11782,11 +12252,25 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                     let (code, ctx') =
                         withI64SplitScope (i64SplitInScope () || frontInteriorLoop vid) (fun () ->
                             genBinding { accCtx with Indent = ctx.Indent + 1 } tempBinding builder)
+                    memberOwners |> Map.tryFind id |> Option.iter (registerReturnedMembers ctx'.VarNames tempName value (IRVar (id, tempBinding.Type)))
+                    let members =
+                        if memberOwners.ContainsKey id then [] else holdReturnedMembers (ind + "    ") ctx'.VarNames tempName id value
                     // ROW DESTINATION: the result is the trajectory's own row,
-                    // nothing to free
+                    // nothing to free. A step function named elsewhere too is called
+                    // through its second body, once its call is a line of its own.
+                    let code =
+                        match rowDest with
+                        | Some p when p.Second ->
+                            let row = exprToCpp accCtx.VarNames p.Row
+                            let (code, matched) = Blade.CodeGenSmallStorage.callInto tempName (rowDestElem p) p.Cells $"({row}).data" code
+                            p.Taken.Value <- matched
+                            code
+                        | _ -> code
                     rowDest |> Option.iter (fun p ->
-                        suppressAllocName tempName
-                        Blade.OptimizeRowDest.recordRowDestTaken p)
+                        if p.Taken.Value then
+                            suppressAllocName tempName
+                            Blade.OptimizeRowDest.recordRowDestTaken p
+                        else Blade.OptimizeRowDest.recordRowDestMissed p)
                     // B2r, the cell-loop half: right behind the planned store.
                     let chainLine =
                         match cellChain, value with
@@ -11798,10 +12282,11 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                                 | Blade.Optimize.CellTerm.Plain -> $"{cfcName} += {sv};"
                             [ $"{ind}    {step}" ]
                         | _ -> []
-                    (accCode @ code @ chainLine, { ctx' with Indent = ctx.Indent })
+                    (accCode @ code @ chainLine @ holdPinned (ind + "    ") mark @ members, { ctx' with Indent = ctx.Indent })
                 ) ([], innerCtx)
             setAllocOwner None
-            (code, popAllocScopeFrees (ind + "    "))
+            let frees = popAllocScopeFrees (ind + "    ")
+            (givenUpStores (ind + "    ") frame @ code, frees)
         finally truncateAllocScopeStack allocDepth
     let (chainHead, loopHead, loopTail) =
         match cellChain with
@@ -11877,7 +12362,7 @@ and genFrontBandPipeline (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
                 declined "band pipeline: the tile no longer ends in unit"
             else
             let tileLets = tileLets |> List.collect (fun (id,v) ->
-                let hv, v = hoistFreshPoolCallArgs builder v
+                let hv, v = hoistFreshPoolCallArgs ctx builder v
                 hv @ [(id, v)])
             let jName, aName = $"__kv{vid}", $"__kv{av}"
             let tileCtx = ctx |> addVarName vid jName |> addVarName av aName
@@ -11890,13 +12375,14 @@ and genFrontBandPipeline (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
             let escapes = computeScopeEscapes tileCtx LoopScope tileLets
             let depth = allocScopeDepth ()
             pushAllocScope SLoop escapes
+            noteLeavingLets (literalsLeavingScope tileCtx LoopScope tileLets)
             let tileCode, frees =
                 try
                     let code, _ =
                         tileLets |> List.fold (fun (acc, accCtx) (id,value) ->
                             setAllocOwner (Some id)
                             let tempName = localVarName id
-                            let rowDest = Blade.OptimizeRowDest.RowDestTable.trySlice id
+                            let rowDest = Blade.OptimizeRowDest.RowDestTable.trySlice id |> Option.filter (fun p -> not p.Second)
                             rowDest |> Option.iter (fun p -> p.Taken.Value <- true)
                             let temp = { Id = id; Name = tempName; Type = inferExprType value
                                          Value = value; IsConst = true; IsMutable = false }
@@ -12097,6 +12583,7 @@ and genRecStepTimeLoop (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
         let escapes = computeScopeEscapes ctx LoopScope lets
         let allocDepth = allocScopeDepth ()
         pushAllocScope SLoop escapes
+        noteLeavingLets (literalsLeavingScope ctx LoopScope lets)
         try
             let code = render ()
             (code, popAllocScopeFrees indent)

@@ -1,0 +1,9 @@
+// TEST: A text label bound to an integer (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: expected Int64, got (String)<P>
+// `let p: Int64 = i` dropped the index type and kept the position, [0, 1].
+type P = EnumIdx<["a", "b"]>
+let y = method_for(range<P>) <@> lambda(i) -> {
+    let p: Int64 = i
+    p
+} |> compute

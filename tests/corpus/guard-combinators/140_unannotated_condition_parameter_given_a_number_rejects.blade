@@ -1,0 +1,7 @@
+// TEST: A number given to the parameter a guard uses as its condition (rejects)
+// The use makes the parameter a Bool (guard-combinators/139), so the call is
+// judged: the number was accepted and tested against zero.
+// ERROR: BL3001
+function keep(c, x: Float64) -> Float64 = guard(c, x)
+let n: Int64 = 2
+let a = keep(n, 2.5)

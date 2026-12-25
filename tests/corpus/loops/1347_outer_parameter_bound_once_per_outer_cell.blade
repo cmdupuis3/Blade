@@ -1,0 +1,40 @@
+// TEST: outer parameter bound once per outer cell
+// Gap G760: a parameter of an outer level of a nest is bound once per cell of
+// its own level, so a write of the kernel is seen from the next outer cell on.
+// The LLVM lane read the outer array again for every inner cell ([[11, 121], ..]).
+// `counted` writes only a counter: nothing about its values moves.
+type I = Idx<2>
+let mut y: Array<Int64 like I> = [1, 2]
+let z: Array<Int64 like I> = [10, 20]
+let r = method_for(y, z) <@> lambda(a, b) -> { y(0) = y(0) + 100; a + b } |> compute
+let mut u: Array<Int64 like I> = [1, 2]
+function bump(i: Int64) -> Int64 = { u(0) = u(0) + 100; i }
+let same = method_for(u, u) <@> lambda(a, b) -> bump(1) * a * 10 + b |> compute
+let mut p: Array<Int64 like I> = [1, 2]
+let mut q: Array<Int64 like I> = [10, 20]
+let s: Array<Int64 like I> = [100, 200]
+let cube = method_for(p, q, s) <@> lambda(a, b, c) -> {
+    p(0) = p(0) + 1000
+    q(0) = q(0) + 1000
+    a + b + c
+} |> compute
+let c001 = cube(0, 0, 1)
+let c011 = cube(0, 1, 1)
+let c100 = cube(1, 0, 0)
+let c101 = cube(1, 0, 1)
+let c111 = cube(1, 1, 1)
+let mut n: Int64 = 0
+let counted = method_for(z, s) <@> lambda(a, b) -> { n = n + 1; a + b + n } |> compute
+// EXPECT: y = [401, 2]
+// EXPECT: r = [[11, 21], [12, 22]]
+// EXPECT: u = [401, 2]
+// EXPECT: same = [[11, 12], [221, 22]]
+// EXPECT: p = [8001, 2]
+// EXPECT: q = [8010, 20]
+// EXPECT: c001 = 211
+// EXPECT: c011 = 221
+// EXPECT: c100 = 4112
+// EXPECT: c101 = 4212
+// EXPECT: c111 = 222
+// EXPECT: n = 4
+// EXPECT: counted = [[111, 212], [123, 224]]

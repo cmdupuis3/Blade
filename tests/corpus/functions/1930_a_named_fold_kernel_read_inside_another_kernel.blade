@@ -1,0 +1,13 @@
+// TEST: Functions: a named fold kernel read inside a nested kernel, at two element types
+// The nested kernel captures the name, so it is an instance's own as well (BL3020
+// before: the kernel of the other instance met this one's pairs).
+function twice_largest(row: T^1) = {
+    let later = lambda(a, b) -> if b[0] > a[0] then b else a
+    let per = method_for(0..2) <@> lambda(j) -> { let r = reduce(method_for(row) <@> lambda(x) -> (x, x), later, (row(0), row(0))); r[0] } |> compute
+    per
+}
+let i = twice_largest([3, 1])
+let xs: Array<Float64 like Idx<2>> = [0.25, 0.75]
+let d = twice_largest(xs)
+// EXPECT: i = [3, 3]
+// EXPECT: d = [0.75, 0.75]

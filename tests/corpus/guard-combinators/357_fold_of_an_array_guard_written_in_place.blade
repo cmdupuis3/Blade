@@ -1,0 +1,84 @@
+// TEST: A Fold Of An Array Guard Written In Place
+// Gap G667: `reduce(guard(p, a), (+))` read its operand through an expression,
+// where an array guard has no spelling: BL7004, at a statement's root and inside
+// a larger expression. The guard is computed first, where the fold is evaluated:
+// the maps of `idle` and `top_idle` divide by zero, and the untaken arm runs
+// none of it. The same slot elsewhere: `prodsum`, a fold's seed, a running
+// store, the operand of a sort, the base of a subscript, a row of a literal.
+type I = Idx<3>
+let a: Array<Float64 like I> = [1.5, 0.0, -2.0]
+let b: Array<Float64 like I> = [9.0, 4.0, 3.0]
+let ci: Array<Int64 like I> = [4, 5, 6]
+let xs: Array<Float64 like Idx<2>> = [1.0, -1.0]
+let nil: Int64 = 0
+let one: Int64 = 1
+let yes: Bool = true
+let no: Bool = false
+function root(q: Bool, x: Array<Float64 like I>) -> Float64 = reduce(guard(q, x), (+))
+function summed(q: Bool, x: Array<Float64 like I>) -> Float64 = 1.0 + reduce(guard(q, x), (+))
+function arm(p: Bool, q: Bool, x: Array<Float64 like I>) -> Float64 =
+    if p then 1.0 + reduce(guard(q, x), (+)) else x(0)
+function both(p: Bool, x: Array<Float64 like I>) -> Bool = p && reduce(guard(p, x), (+)) > 10.0
+function dot(q: Bool, x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = prodsum(guard(q, x), y)
+function seeded(q: Bool, x: Array<Float64 like I>) -> Float64 = reduce(x, (+), reduce(guard(q, x), (+)))
+function added(q: Bool, x: Array<Float64 like I>) -> Float64 = {
+    let mut acc: Float64 = 1.0
+    acc = acc + reduce(guard(q, x), (+))
+    acc
+}
+function least(q: Bool, x: Array<Float64 like I>) -> Float64 = {
+    let s = sort(guard(q, x), lambda(v) -> v)
+    s(0)
+}
+function idle(p: Bool, n: Int64) -> Int64 =
+    if p then 1 + reduce(guard(p, method_for(ci) <@> lambda(v: Int64) -> v / n), (+)) else 7
+let root_on = root(yes, b)
+let root_off = root(no, b)
+let summed_on = summed(yes, b)
+let summed_off = summed(no, b)
+let arm_on = arm(yes, yes, b)
+let arm_zero = arm(yes, no, b)
+let arm_else = arm(no, yes, b)
+let both_on = both(yes, b)
+let both_off = both(no, b)
+let dot_on = dot(yes, a, b)
+let dot_off = dot(no, a, b)
+let seeded_on = seeded(yes, b)
+let seeded_off = seeded(no, b)
+let added_on = added(yes, b)
+let least_on = least(yes, b)
+let idle_off = idle(no, nil)
+let idle_on = idle(yes, one)
+let per_cell = method_for(xs) <@> lambda(x) -> x + reduce(guard(x > 0.0, b), (+)) |> compute
+let top_root = reduce(guard(yes, b), (+))
+let top = 1.0 + reduce(guard(yes, b), (+))
+let top_off = 1.0 + reduce(guard(no, b), (+))
+let top_map = 1.0 + reduce(guard(yes, method_for(b) <@> lambda(v) -> v * 2.0), (+))
+let top_idle = if no then 1 + reduce(guard(yes, method_for(ci) <@> lambda(v: Int64) -> v / nil), (+)) else 7
+let cell = 1.0 + (guard(yes, b) |> compute)(1)
+let rows = [guard(no, b), a]
+// EXPECT: root_on = 16.0
+// EXPECT: root_off = 0.0
+// EXPECT: summed_on = 17.0
+// EXPECT: summed_off = 1.0
+// EXPECT: arm_on = 17.0
+// EXPECT: arm_zero = 1.0
+// EXPECT: arm_else = 9.0
+// EXPECT: both_on = true
+// EXPECT: both_off = false
+// EXPECT: dot_on = 7.5
+// EXPECT: dot_off = 0.0
+// EXPECT: seeded_on = 32.0
+// EXPECT: seeded_off = 16.0
+// EXPECT: added_on = 17.0
+// EXPECT: least_on = 3.0
+// EXPECT: idle_off = 7
+// EXPECT: idle_on = 16
+// EXPECT: per_cell = [17.0, -1.0]
+// EXPECT: top_root = 16.0
+// EXPECT: top = 17.0
+// EXPECT: top_off = 1.0
+// EXPECT: top_map = 33.0
+// EXPECT: top_idle = 7
+// EXPECT: cell = 5.0
+// EXPECT: rows = [[0.0, 0.0, 0.0], [1.5, 0.0, -2.0]]

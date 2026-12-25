@@ -1,0 +1,64 @@
+// TEST: Memfree Members That Leave Their Caller Stay
+// Gap G640's controls: a member stored in a module binding, returned, or captured
+// by a returned closure; a carrier holding its function's own parameter; one array
+// under two names; and an `if` between two parameters. None is freed.
+let mut kept: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[0.0], [0.0, 0.0]]
+function both() -> (Array<Float64 like Idx<2>, RaggedIdx<_>>, Array<Float64 like Idx<2>, RaggedIdx<_>>) = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    let s: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[4.0], [5.0, 6.0]]
+    (r, s)
+}
+function store() -> Float64 = {
+    let (r, s) = both()
+    kept = r
+    s(0, 0)
+}
+function forward() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    let (r, s) = both()
+    s
+}
+function reader() -> (Int64 -> Float64) = {
+    let (r, s) = both()
+    lambda(j: Int64) -> r(1, j) + s(1, j)
+}
+function lend(p: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> (Array<Float64 like Idx<2>, RaggedIdx<_>>, Array<Float64 like Idx<2>, RaggedIdx<_>>) = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    (r, p)
+}
+function use_lend(p: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Float64 = {
+    let (r, q) = lend(p)
+    r(0, 0) + q(1, 1)
+}
+function twice() -> (Array<Float64 like Idx<2>, RaggedIdx<_>>, Array<Float64 like Idx<2>, RaggedIdx<_>>) = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    let s = r
+    (r, s)
+}
+function use_twice() -> Float64 = {
+    let (r, s) = twice()
+    r(1, 0) + s(1, 1)
+}
+function either(first: Bool, p: Array<Float64 like Idx<2>, RaggedIdx<_>>, q: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> (Array<Float64 like Idx<2>, RaggedIdx<_>>, Int64) = (if first then p else q, 1)
+function use_either(p: Array<Float64 like Idx<2>, RaggedIdx<_>>, q: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Float64 = {
+    let (r, n) = either(true, p, q)
+    r(0, 0) + Float64(n)
+}
+let base: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[10.0], [20.0, 30.0]]
+let n = store()
+// EXPECT: n = 4.0
+let u = kept(0, 0) + kept(1, 1)
+// EXPECT: u = 4.0
+let fw = forward()
+let fc = fw(1, 0)
+// EXPECT: fc = 5.0
+let f = reader()
+let v = f(0) + f(1)
+// EXPECT: v = 16.0
+let lent = use_lend(base) + use_lend(base)
+// EXPECT: lent = 62.0
+let shared = use_twice()
+// EXPECT: shared = 5.0
+let chosen = use_either(base, kept) + use_either(base, kept)
+// EXPECT: chosen = 22.0
+let left = base(0, 0) + base(1, 0) + base(1, 1)
+// EXPECT: left = 60.0

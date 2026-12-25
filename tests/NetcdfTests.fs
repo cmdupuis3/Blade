@@ -47,6 +47,9 @@ let runNetcdfTests () =
             printfn "  FAIL: %s â€” %s" name detail
             failed <- failed + 1
 
+    // The second lane: every program this test runs is run by the interpreter too, over the same stores.
+    let secondLane = Blade.Tests.ProviderOracle.Oracle check
+
     // ------------------------------------------------------------------
     // SKIP-vs-FAIL policy for the live-load blocks below.
     //
@@ -66,9 +69,9 @@ let runNetcdfTests () =
     let unexpected (what: string) (ex: exn) =
         match ex with
         | :? System.DllNotFoundException ->
-            printfn "  SKIP %s: libnetcdf not available" what
+            SkipLines.skipf "  SKIP %s: libnetcdf not available" what
         | :? System.IO.FileNotFoundException ->
-            printfn "  SKIP %s: sample.nc not found" what
+            SkipLines.skipf "  SKIP %s: sample.nc not found" what
         | _ ->
             check ($"{what}: no unexpected exception") false
                 ($"{(ex.GetType().Name)}: {ex.Message}")
@@ -164,7 +167,7 @@ let runNetcdfTests () =
     // "redeclared as different kind of entity". The Blade-visible index type
     // is still named `time` (asserted above); only the emitted C++ spelling
     // moves, and only for names that actually collide.
-    let mockTypeDefLines = genTypeDefs modul
+    let mockTypeDefLines = genTypeDefs (Blade.CodeGenState.installCppNameTable modul)
     let mockUsings = mockTypeDefLines |> List.filter (fun l -> l.StartsWith "using")
     check "dim `time` emits a mangled C++ alias, never a bare `using time =`"
         (List.contains "using time_ = int64_t;" mockUsings
@@ -570,7 +573,7 @@ let runNetcdfTests () =
     // compact index (idx->cardinality), not a dense .extents entry, and carries
     // no triangular subtraction (a compound axis is its own group, no deps).
     let compBinding : LoopIndexBinding =
-        { Level = 0; IndexName = "__i0"; Extent = IRCompoundMask (IRLit IRLitUnit)
+        { Level = 0; IndexName = "__i0"; Extent = IRCompoundMask (IRLit IRLitUnit, [])
           ExtentArrayRef = "data"; ExtentDimRef = 0
           BoundDependencies = []; StrictOffset = 0; FusedRank = None; IsParallel = false
           State = SCNeither; Elements = [] }
@@ -659,7 +662,7 @@ let runNetcdfTests () =
         match lower "let r = method_for(range<Idx<5>>) <@> lambda(i) -> i + 1 |> compute\n" with
         | Ok ir ->
             check "range<I> map: lowers" true ""
-            let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir "range_map_baseline"
+            let (cpp, _) = secondLane.Emit ir "range_map_baseline"
             let outDir = "./generated_cpp_tests"
             if not (Directory.Exists outDir) then Directory.CreateDirectory outDir |> ignore
             CodeGen.deployRuntimeHeaders outDir
@@ -668,12 +671,12 @@ let runNetcdfTests () =
             (match compileCpp cppFile outDir with
              | Ok exe ->
                  check "range<I> map: compiles" true ""
-                 (match runExecutable exe with
+                 (match secondLane.Run exe with
                   | Ok (0, _) -> check "range<I> map: runs (exit 0)" true ""
                   | Ok (c, o) -> check "range<I> map: runs (exit 0)" false ($"exit {c}: {o}")
                   | Error e -> check "range<I> map: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP range<I> map compile: %s" (Blade.Build.BuildFailure.text e)
+                 if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP range<I> map compile: %s" (Blade.Build.BuildFailure.text e)
                  else check "range<I> map: compiles" false (Blade.Build.BuildFailure.text e))
         | Error e -> check "range<I> map: lowers" false e
      with ex -> unexpected "range<I> map" ex)
@@ -686,7 +689,7 @@ let runNetcdfTests () =
         match lower "let r = method_for(range<Idx<3>, Idx<4>>) <@> lambda(i, j) -> i + j |> compute\n" with
         | Ok ir ->
             check "range<I1,I2> map: lowers (per-slot params bind)" true ""
-            let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir "range2_map"
+            let (cpp, _) = secondLane.Emit ir "range2_map"
             let outDir = "./generated_cpp_tests"
             if not (Directory.Exists outDir) then Directory.CreateDirectory outDir |> ignore
             CodeGen.deployRuntimeHeaders outDir
@@ -695,12 +698,12 @@ let runNetcdfTests () =
             (match compileCpp cppFile outDir with
              | Ok exe ->
                  check "range<I1,I2> map: compiles" true ""
-                 (match runExecutable exe with
+                 (match secondLane.Run exe with
                   | Ok (0, _) -> check "range<I1,I2> map: runs (exit 0)" true ""
                   | Ok (c, o) -> check "range<I1,I2> map: runs (exit 0)" false ($"exit {c}: {o}")
                   | Error e -> check "range<I1,I2> map: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP range2 compile: %s" (Blade.Build.BuildFailure.text e)
+                 if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP range2 compile: %s" (Blade.Build.BuildFailure.text e)
                  else check "range<I1,I2> map: compiles" false (Blade.Build.BuildFailure.text e))
         | Error e -> check "range<I1,I2> map: lowers (per-slot params bind)" false e
      with ex -> unexpected "range<I1,I2> map" ex)
@@ -720,7 +723,7 @@ let runNetcdfTests () =
     (try
         match lower "let s = method_for(range<SymIdx<2, 5>>) <@> lambda(i, j) -> i + j |> compute\n" with
         | Ok ir ->
-            let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir "range_sym_probe"
+            let (cpp, _) = secondLane.Emit ir "range_sym_probe"
             let outDir = "./generated_cpp_tests"
             if not (Directory.Exists outDir) then Directory.CreateDirectory outDir |> ignore
             CodeGen.deployRuntimeHeaders outDir
@@ -728,7 +731,7 @@ let runNetcdfTests () =
             File.WriteAllText(f, cpp)
             (match compileCpp f outDir with
              | Ok exe ->
-                 (match runExecutable exe with
+                 (match secondLane.Run exe with
                   | Ok (0, _) -> check "range<SymIdx<2,N>> map: runs (multi-rank params bind)" true ""
                   | Ok (c, o) ->
                       check "range<SymIdx<2,N>> map: runs (multi-rank params bind)" false
@@ -736,11 +739,11 @@ let runNetcdfTests () =
                   | Error e ->
                       check "range<SymIdx<2,N>> map: runs (multi-rank params bind)" false
                           ($"compiled, but could not be run: {e}"))
-             | Error e when Blade.Build.BuildFailure.isSkip e -> printfn "  SKIP range<SymIdx> compile: %s" (Blade.Build.BuildFailure.text e)
+             | Error e when Blade.Build.BuildFailure.isSkip e -> SkipLines.skipf "  SKIP range<SymIdx> compile: %s" (Blade.Build.BuildFailure.text e)
              // A codegen gap for a symmetric range output is a known frontier;
              // keep it a SKIP, but say so explicitly rather than by omission.
-             | Error e -> printfn "  SKIP range<SymIdx> compile (known codegen frontier): %s" (Blade.Build.BuildFailure.text e))
-        | Error e -> printfn "  SKIP range<SymIdx> lower (known lowering frontier): %s" e
+             | Error e -> SkipLines.skipf "  SKIP range<SymIdx> compile (known codegen frontier): %s" (Blade.Build.BuildFailure.text e))
+        | Error e -> SkipLines.skipf "  SKIP range<SymIdx> lower (known lowering frontier): %s" e
      with ex -> unexpected "range<SymIdx<2,N>>" ex)
 
     // ---------------------------------------------------------------
@@ -1042,6 +1045,13 @@ let _ = nc.write("out.nc", A)
     check "genReadCompoundVar(Float32 var) reads via nc_get_var_float" (f32Has "nc_get_var_float") ""
     check "genReadCompoundVar(Float32 var) bundles Compound<float" (f32Has "nested_array_utilities::Compound<float,") ""
 
+    // An Int64 pool is `int64_t`, the type every consumer names, cast at the call
+    // (`int64_t` is `long` on Linux, G621).
+    let i64Code =
+        NetcdfProvider.CppNetcdf.genReadCompoundVar "f.nc" "B" "B_mask" "B" { crVarArr with ElemType = IRTScalar ETInt64 } crMaskArr
+    let i64Has (sub: string) = i64Code |> List.exists (fun s -> s.Contains sub)
+    check "genReadCompoundVar(Int64 var): an int64_t pool, cast at nc_get_var_longlong"
+        (i64Has "Compound<int64_t, 2> B" && i64Has "int64_t* B_dense" && i64Has "(long long*)B_dense") ""
     // Mask-type coverage: an Int32 mask reads via nc_get_var_int into an int buffer.
     let crMaskI32 = { crMaskArr with ElemType = IRTScalar ETInt32 }
     let i32Code = NetcdfProvider.CppNetcdf.genReadCompoundVar "f.nc" "B" "B_mask" "B" crVarArr crMaskI32
@@ -1184,7 +1194,7 @@ let sample = NetCDF.load("tests/fixtures/sample.nc")
                 check "vars struct has field A" varAExists ""
 
             | Error e when nativeLibUnavailable e ->
-                printfn "  SKIP Lower succeeds: %s" e
+                SkipLines.skipf "  SKIP Lower succeeds: %s" e
             | Error e ->
                 printfn "  Lower error: %s" e
                 check "Lower succeeds" false e
@@ -1224,7 +1234,7 @@ let data = NetCDF.load_compound(sample.vars.B, sample.vars.B_mask) |> NetCDF.rea
                  check "load_compound|>read: recovered mask name B_mask"
                      (spec.MaskName = Some "B_mask") (sprintf "got %A" spec.MaskName)
              | None -> ())
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "load_compound_e2e"
+            let (cppCode, _) = secondLane.Emit ir "load_compound_e2e"
             check "load_compound|>read: codegen emits compound_index_t"
                 (cppCode.Contains "compound_index_t<") ""
             check "load_compound|>read: codegen emits int->bool mask conversion"
@@ -1247,12 +1257,12 @@ let data = NetCDF.load_compound(sample.vars.B, sample.vars.B_mask) |> NetCDF.rea
                  check "load_compound e2e: compiles and links libnetcdf" true ""
                  Directory.CreateDirectory(Path.Combine(lcOutDir, "tests", "fixtures")) |> ignore
                  File.Copy("tests/fixtures/sample.nc", Path.Combine(lcOutDir, "tests", "fixtures", "sample.nc"), true)
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, _) -> check "load_compound e2e: runs to completion (exit 0)" true ""
                   | Ok (code, out) -> check "load_compound e2e: runs to completion (exit 0)" false ($"exit {code}: {out}")
                   | Error e -> check "load_compound e2e: runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP load_compound e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP load_compound e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                  else check "load_compound e2e: compiles and links libnetcdf" false (Blade.Build.BuildFailure.text e))
         | Error e ->
             // A lowering error is a FAILURE, not a skip -- except the BL2007
@@ -1262,7 +1272,7 @@ let data = NetCDF.load_compound(sample.vars.B, sample.vars.B_mask) |> NetCDF.rea
             // raises FileNotFoundException (handled below), and a sample.nc
             // lacking B/B_mask is a broken fixture the block must report, since
             // every assertion above depends on it.
-            if nativeLibUnavailable e then printfn "  SKIP load_compound|>read: %s" e
+            if nativeLibUnavailable e then SkipLines.skipf "  SKIP load_compound|>read: %s" e
             else check "load_compound|>read: lowers" false ($"lower error: {e}")
     with ex -> unexpected "load_compound|>read" ex
 
@@ -1289,7 +1299,7 @@ let out = method_for(data) <@> lambda(x) -> x + x |> compute
     try
         match lower lcMapSource with
         | Ok ir ->
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "compound_map_e2e"
+            let (cppCode, _) = secondLane.Emit ir "compound_map_e2e"
             check "compound map: output alloc sizes by cardinality + shares the input idx"
                 (cppCode.Contains "data.idx->cardinality * data.trailing_stride") ""
             check "compound map: writes the compact output subscript (r*stride + t)"
@@ -1304,15 +1314,15 @@ let out = method_for(data) <@> lambda(x) -> x + x |> compute
                  check "compound map e2e: compiles and links libnetcdf" true ""
                  Directory.CreateDirectory(Path.Combine(lcOutDir, "tests", "fixtures")) |> ignore
                  File.Copy("tests/fixtures/sample.nc", Path.Combine(lcOutDir, "tests", "fixtures", "sample.nc"), true)
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, _) -> check "compound map e2e: runs to completion (exit 0)" true ""
                   | Ok (code, runOut) -> check "compound map e2e: runs to completion (exit 0)" false ($"exit {code}: {runOut}")
                   | Error e -> check "compound map e2e: runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP compound map e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP compound map e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                  else check "compound map e2e: compiles and links libnetcdf" false (Blade.Build.BuildFailure.text e))
         | Error e when nativeLibUnavailable e ->
-            printfn "  SKIP compound map: %s" e
+            SkipLines.skipf "  SKIP compound map: %s" e
         | Error e ->
             check "compound map: lowers (method_for over a compound)" false
                 ($"lower error: {e}")
@@ -1347,7 +1357,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                 (let modul = ir.Modules[0]
                  modul.ProviderReads |> Map.exists (fun _ spec -> spec.VarName = "A" && spec.MaskName = None))
                 "expected a maskless ProviderRead for A"
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "dense_read_e2e"
+            let (cppCode, _) = secondLane.Emit ir "dense_read_e2e"
             check "dense read: codegen emits genReadVar (nc_open + nc_get_var_float)"
                 (cppCode.Contains "nc_open" && cppCode.Contains "nc_get_var_float") ""
             check "dense read: codegen materializes a nested Array (allocate + promote)"
@@ -1362,7 +1372,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                  check "dense read e2e: compiles and links libnetcdf" true ""
                  Directory.CreateDirectory(Path.Combine(drOutDir, "tests", "fixtures")) |> ignore
                  File.Copy("tests/fixtures/sample.nc", Path.Combine(drOutDir, "tests", "fixtures", "sample.nc"), true)
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, runOut) ->
                       check "dense read e2e: runs to completion (exit 0)" true ""
                       // Value assertion: the exit code alone cannot catch a bad read
@@ -1416,7 +1426,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                       (try
                           let exeCopy = Path.Combine(missingDir, Blade.Nullness.fileName exePath)
                           File.Copy(exePath, exeCopy, true)
-                          (match runExecutable exeCopy with
+                          (match secondLane.Run exeCopy with
                            | Ok (code, missOut) ->
                                check "dense read e2e: missing sample.nc at runtime fails loudly (nonzero exit + NetCDF error)"
                                    (code <> 0 && missOut.Contains "NetCDF error")
@@ -1428,10 +1438,10 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                   | Ok (code, runOut) -> check "dense read e2e: runs to completion (exit 0)" false ($"exit {code}: {runOut}")
                   | Error e -> check "dense read e2e: runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP dense read e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP dense read e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                  else check "dense read e2e: compiles and links libnetcdf" false (Blade.Build.BuildFailure.text e))
         | Error e when nativeLibUnavailable e ->
-            printfn "  SKIP dense read: %s" e
+            SkipLines.skipf "  SKIP dense read: %s" e
         | Error e ->
             check "dense read: lowers (plain provider var read)" false ($"lower error: {e}")
     with ex -> unexpected "dense read" ex
@@ -1484,7 +1494,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
     try
         match lower shapeGuardSource with
         | Ok ir ->
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "shape_guard_e2e"
+            let (cppCode, _) = secondLane.Emit ir "shape_guard_e2e"
             let iRank = cppCode.IndexOf "nc_inq_varndims"
             let iRead = cppCode.IndexOf "nc_get_var_float"
             check "shape guard: codegen queries rank + dimension lengths BEFORE nc_get_var (BL8012)"
@@ -1500,7 +1510,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                  check "shape guard e2e: compiles and links libnetcdf" true ""
                  Directory.CreateDirectory(Path.Combine(sgOutDir, "tests", "fixtures")) |> ignore
                  File.Copy("tests/fixtures/sample.nc", Path.Combine(sgOutDir, "tests", "fixtures", "sample.nc"), true)
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, _) -> check "shape guard e2e: the unchanged fixture still reads (exit 0, no false positive)" true ""
                   | Ok (code, runOut) ->
                       check "shape guard e2e: the unchanged fixture still reads (exit 0, no false positive)" false
@@ -1513,12 +1523,12 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                      try
                          let badNc = Path.Combine(badDir, "tests", "fixtures", "sample.nc")
                          match tryNcgen cdl badNc with
-                         | None -> printfn "  SKIP shape guard e2e (%s): ncgen not found (NETCDF_DIR\\bin or PATH)" label
+                         | None -> SkipLines.skipf "  SKIP shape guard e2e (%s): ncgen not found (NETCDF_DIR\\bin or PATH)" label
                          | Some (Error e) -> check $"shape guard e2e ({label}): ncgen builds the mismatched fixture" false e
                          | Some (Ok ()) ->
                              let exeCopy = Path.Combine(badDir, Blade.Nullness.fileName exePath)
                              File.Copy(exePath, exeCopy, true)
-                             (match runExecutable exeCopy with
+                             (match secondLane.Run exeCopy with
                               | Ok (code, badOut) ->
                                   let name = $"shape guard e2e ({label}): aborts with BL8012 before reading, prints no data"
                                   check name
@@ -1540,10 +1550,10 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                      "netcdf sample {\ndimensions:\n ydim = 30 ;\n xdim = 20 ;\nvariables:\n float A(xdim, ydim) ;\n}\n"
                      "has rank 2"
              | Error e ->
-                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP shape guard e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP shape guard e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                  else check "shape guard e2e: compiles and links libnetcdf" false (Blade.Build.BuildFailure.text e))
         | Error e when nativeLibUnavailable e ->
-            printfn "  SKIP shape guard: %s" e
+            SkipLines.skipf "  SKIP shape guard: %s" e
         | Error e ->
             check "shape guard: lowers (plain provider var read)" false ($"lower error: {e}")
     with ex -> unexpected "shape guard" ex
@@ -1578,7 +1588,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                 (match tryNcgen
                         "netcdf sample {\ndimensions:\n zdim = 50 ;\n ydim = 30 ;\n xdim = 21 ;\nvariables:\n float A(xdim, ydim, zdim) ;\n}\n"
                         itNc with
-                 | None -> printfn "  SKIP shape guard interp (negative): ncgen not found (NETCDF_DIR\\bin or PATH)"
+                 | None -> SkipLines.skipf "  SKIP shape guard interp (negative): ncgen not found (NETCDF_DIR\\bin or PATH)"
                  | Some (Error e) -> check "shape guard interp: ncgen rebuilds the private copy" false e
                  | Some (Ok ()) ->
                      let bad = run ()
@@ -1588,7 +1598,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                           && bad.Stderr.Contains "length 21"
                           && not (bad.Stdout.Contains "out = "))
                          ($"exit {bad.ExitCode}: {(bad.Stderr.Substring(0, min 400 bad.Stderr.Length))}"))
-            | Error e when nativeLibUnavailable e -> printfn "  SKIP shape guard interp: %s" e
+            | Error e when nativeLibUnavailable e -> SkipLines.skipf "  SKIP shape guard interp: %s" e
             | Error e -> check "shape guard interp: lowers (plain provider var read)" false ($"lower error: {e}")
         with ex -> unexpected "shape guard interp" ex
     finally
@@ -1614,7 +1624,7 @@ let _ = nc.write("dp_out.nc", A)
     try
         match lower dpSource with
         | Ok ir ->
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "dest_passing_write"
+            let (cppCode, _) = secondLane.Emit ir "dest_passing_write"
             check "destination passing: the dense write aliases pool_base and allocates no flat copy"
                 (cppCode.Contains "_flat = pool_base(" && not (cppCode.Contains "_flat = new "))
                 (if cppCode.Contains "_flat = new " then "a `_flat = new` allocation survives" else "no pool_base alias emitted")
@@ -1628,7 +1638,7 @@ let _ = nc.write("dp_out.nc", A)
                  check "destination passing e2e: compiles and links libnetcdf" true ""
                  let outNc = Path.Combine((Blade.Nullness.directoryOf exePath |> Option.defaultValue ""), "dp_out.nc")
                  (try File.Delete outNc with _ -> ())
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, _) ->
                       check "destination passing e2e: the write runs to completion (exit 0)" true ""
                       (match NetcdfProvider.readVarData outNc "A" with
@@ -1642,9 +1652,9 @@ let _ = nc.write("dp_out.nc", A)
                   | Ok (code, runOut) -> check "destination passing e2e: the write runs to completion (exit 0)" false ($"exit {code}: {(runOut.Substring(0, min 300 runOut.Length))}")
                   | Error e -> check "destination passing e2e: the write runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP destination passing e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP destination passing e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                  else check "destination passing e2e: compiles and links libnetcdf" false (Blade.Build.BuildFailure.text e))
-        | Error e when nativeLibUnavailable e -> printfn "  SKIP destination passing: %s" e
+        | Error e when nativeLibUnavailable e -> SkipLines.skipf "  SKIP destination passing: %s" e
         | Error e -> check "destination passing: lowers (nc.write of a dense literal)" false ($"lower error: {e}")
     with ex -> unexpected "destination passing" ex
 
@@ -1671,7 +1681,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                 (let modul = ir.Modules[0]
                  not (Map.isEmpty modul.RandomInits))
                 "expected a RandomInits entry for A"
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "fill_random_e2e"
+            let (cppCode, _) = secondLane.Emit ir "fill_random_e2e"
             check "fill_random: codegen emits allocate + fill_random"
                 (cppCode.Contains "fill_random(" && cppCode.Contains "allocate<typename promote<") ""
             let frOutDir = "./generated_cpp_tests"
@@ -1682,12 +1692,12 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
             (match compileCpp frCppFile frOutDir with
              | Ok exePath ->
                  check "fill_random e2e: compiles" true ""
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, _) -> check "fill_random e2e: runs to completion (exit 0)" true ""
                   | Ok (code, runOut) -> check "fill_random e2e: runs to completion (exit 0)" false ($"exit {code}: {runOut}")
                   | Error e -> check "fill_random e2e: runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP fill_random e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP fill_random e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                  else check "fill_random e2e: compiles" false (Blade.Build.BuildFailure.text e))
         | Error e ->
             check "fill_random: lowers" false ($"lower error: {e}")
@@ -1730,7 +1740,7 @@ let top = ranked(0)
         match lower relSource with
         | Ok ir ->
             check "relational pipeline: lowers" true ""
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "provider_relational_e2e"
+            let (cppCode, _) = secondLane.Emit ir "provider_relational_e2e"
             // The same marker, asserted in the OPPOSITE direction from the
             // pin it replaces. With the accessor corrected the extent folds to
             // a literal (`size_t xd_extent_0 = 20;`), so a placeholder here is
@@ -1751,7 +1761,7 @@ let top = ranked(0)
                  check "relational pipeline e2e: compiles and links libnetcdf" true ""
                  Directory.CreateDirectory(Path.Combine(relOutDir, "tests", "fixtures")) |> ignore
                  File.Copy("tests/fixtures/sample.nc", Path.Combine(relOutDir, "tests", "fixtures", "sample.nc"), true)
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, runOut) ->
                       check "relational pipeline e2e: runs to completion (exit 0)" true ""
                       let hasLine (expect: string) =
@@ -1765,10 +1775,10 @@ let top = ranked(0)
                   | Ok (code, runOut) -> check "relational pipeline e2e: runs to completion (exit 0)" false ($"exit {code}: {runOut}")
                   | Error e -> check "relational pipeline e2e: runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
              | Error e ->
-                 if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP relational pipeline e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+                 if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP relational pipeline e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
                  else check "relational pipeline e2e: compiles and links libnetcdf" false (Blade.Build.BuildFailure.text e))
         | Error e when nativeLibUnavailable e ->
-            printfn "  SKIP relational pipeline: %s" e
+            SkipLines.skipf "  SKIP relational pipeline: %s" e
         | Error e ->
             check "relational pipeline: lowers" false ($"lower error: {e}")
     with ex -> unexpected "relational pipeline" ex
@@ -1804,7 +1814,7 @@ let s = reduce(xd, (+))
             check "wrong section accessor: sample.vars.xdim is rejected" false
                 "the program typechecked -- a field that does not exist on sample__vars resolved to a fresh type variable"
         | Error e when nativeLibUnavailable e ->
-            printfn "  SKIP wrong section accessor: %s" e
+            SkipLines.skipf "  SKIP wrong section accessor: %s" e
         | Error e ->
             check "wrong section accessor: the diagnostic names the missing field and its struct"
                 (e.Contains "struct sample__vars has no field 'xdim'")
@@ -1824,9 +1834,9 @@ let s = reduce(xd, (+))
     printfn "\n--- provider statics: shapeValue + live fold ---"
     (let v = Blade.ProviderStatics.shapeValue [2; 3] (fun i -> Blade.StaticEval.SVInt (int64 i))
      let expected =
-         Blade.StaticEval.SVTuple [
-             Blade.StaticEval.SVTuple [Blade.StaticEval.SVInt 0L; Blade.StaticEval.SVInt 1L; Blade.StaticEval.SVInt 2L]
-             Blade.StaticEval.SVTuple [Blade.StaticEval.SVInt 3L; Blade.StaticEval.SVInt 4L; Blade.StaticEval.SVInt 5L] ]
+         Blade.StaticEval.SVArray [
+             Blade.StaticEval.SVArray [Blade.StaticEval.SVInt 0L; Blade.StaticEval.SVInt 1L; Blade.StaticEval.SVInt 2L]
+             Blade.StaticEval.SVArray [Blade.StaticEval.SVInt 3L; Blade.StaticEval.SVInt 4L; Blade.StaticEval.SVInt 5L] ]
      check "shapeValue: 2x3 row-major nesting" (v = expected) (sprintf "got %A" v)
      let scalar = Blade.ProviderStatics.shapeValue [] (fun _ -> Blade.StaticEval.SVFloat 7.5)
      check "shapeValue: rank-0 folds to the bare scalar" (scalar = Blade.StaticEval.SVFloat 7.5) (sprintf "got %A" scalar))
@@ -1851,7 +1861,7 @@ let b = ps
         | Ok program ->
             match TypeCheck.typeCheck program with
             | Error errs when errs |> List.exists (TypeEnv.formatCompileError >> nativeLibUnavailable) ->
-                printfn "  SKIP static fold: %s"
+                SkipLines.skipf "  SKIP static fold: %s"
                     (errs |> List.map TypeEnv.formatCompileError |> String.concat "; ")
             | Error errs ->
                 check "static fold: typechecks (fold succeeded)" false
@@ -1887,7 +1897,7 @@ let b = ps
             "import netcdf as nc\nlet m = nc.load(\"" + ms + "\")\n" + body + "\n"
         let run (name: string) (body: string) = Blade.Tests.ProviderBoundaryTests.bothLanes outDir name [ ms ] (prog body)
         let skipOrFail (what: string) (e: string) =
-            if nativeLibUnavailable e then printfn "  SKIP %s: %s" what e
+            if nativeLibUnavailable e then SkipLines.skipf "  SKIP %s: %s" what e
             else check ($"{what}: lowers") false e
         // The rule record itself, per variable.
         let rule v = NetcdfProvider.missingRuleOf ms v
@@ -1933,7 +1943,7 @@ let b = ps
         (match run "nc_boundary_compound" "let d = nc.load_compound(m.vars.fill, m.vars.iraw) |> nc.read" with
          | Ok r ->
              (match r.Compiled with
-              | None -> printfn "  SKIP netcdf load_compound refusal: toolchain unavailable"
+              | None -> SkipLines.skipf "  SKIP netcdf load_compound refusal: toolchain unavailable"
               | Some (Ok (code, out)) ->
                   check "netcdf: load_compound refuses missing PRESENT cells (BL8015)"
                       (code <> 0 && out.Contains "error[BL8015]: provider read of 'fill'" && out.Contains "2 cell(s)" && out.Contains "first at [0, 1]") out
@@ -1942,7 +1952,7 @@ let b = ps
         (match run "nc_boundary_compound_mask" "let d = nc.load_compound(m.vars.ok, m.vars.ifill) |> nc.read" with
          | Ok r ->
              (match r.Compiled with
-              | None -> printfn "  SKIP netcdf load_compound mask refusal: toolchain unavailable"
+              | None -> SkipLines.skipf "  SKIP netcdf load_compound mask refusal: toolchain unavailable"
               | Some (Ok (code, out)) ->
                   check "netcdf: load_compound refuses a mask holding its own _FillValue (BL8015)"
                       (code <> 0 && out.Contains "error[BL8015]: provider read of 'ifill'" && out.Contains "first at [0, 2]") out
@@ -1950,21 +1960,81 @@ let b = ps
          | Error e -> skipOrFail "netcdf load_compound mask refusal" e)
         // A STREAMED read checks each fiber as it is read (no pre-scan at
         // open): the refusal comes from inside the nest and names the site.
-        (match run "nc_boundary_stream" "let A = m.vars.nanv |> nc.stream\nlet s = method_for(A) <@> lambda(x: Array<Float64 like c>) -> reduce(x, (+)) |> compute" with
+        (match run "nc_boundary_stream" "type Cols = m.index.c\nlet A = m.vars.nanv |> nc.stream\nlet s = method_for(A) <@> lambda(x: Array<Float64 like Cols>) -> reduce(x, (+)) |> compute" with
          | Ok r ->
              (match r.Compiled with
-              | None -> printfn "  SKIP netcdf stream refusal: toolchain unavailable"
+              | None -> SkipLines.skipf "  SKIP netcdf stream refusal: toolchain unavailable"
               | Some (Ok (code, out)) ->
                   check "netcdf: a streamed fiber holding NaN refuses (BL8015, site + cell coordinates)"
                       (code <> 0 && out.Contains "error[BL8015]: provider read of 'nanv'" && out.Contains "1 cell(s)" && out.Contains "first at [0, 1]") out
               | Some (Error e) -> check "netcdf: stream refusal runs" false e)
          | Error e -> skipOrFail "netcdf stream refusal" e)
+        // An ELEMENTWISE consumer of a streamed rank-2 variable (gap G406): it was
+        // BL9002, a loop over slab bounds nothing declared. It reads one band of
+        // rows at a time. Compiled lane only (the interpreter runs no `.stream`).
+        // ok = [[1, 2, 3], [4, 5, 6]]; iraw = [[1, -2147483647, 3], [4, 5, 6]];
+        // nanv = [[1, NaN, 3], [4, 5, 6]] (gen_netcdf_fixtures.py).
+        let cellwise (name: string) (label: string) (body: string) (needles: string list) =
+            match run name body with
+            | Error e -> skipOrFail $"netcdf {name}" e
+            | Ok r ->
+                check $"{label}: the store is read by bands of rows (nc_get_vara), never whole"
+                    (r.Cpp.Contains "elementwise over segments" && r.Cpp.Contains "nc_get_vara_" && not (r.Cpp.Contains "A_flat = new")) ""
+                match r.Compiled with
+                | None -> SkipLines.skipf "  SKIP %s: toolchain unavailable" label
+                | Some (Ok (code, out)) ->
+                    check $"{label}: exits 0" (code = 0) out
+                    for n in needles do check $"{label}: prints `{n}`" (out.Contains n) out
+                | Some (Error e) -> check $"{label}: compiles and runs" false e
+        let okStream = "let A = m.vars.ok |> nc.stream\n"
+        let doubled = okStream + "let g = method_for(A) <@> lambda(x: Float64) -> x * 2.0\n"
+        cellwise "nc_cell_fold" "netcdf: a cellwise map of a stream, folded" (doubled + "let s = reduce(g, (+))")
+            [ "s = [12.0, 30.0]" ]
+        cellwise "nc_cell_compute" "netcdf: a cellwise map of a stream, computed" (doubled + "let c = g |> compute")
+            [ "c = [[2.0, 4.0, 6.0], [8.0, 10.0, 12.0]]" ]
+        cellwise "nc_cell_binop" "netcdf: a stream times a scalar" (okStream + "let d = A * 2.0 |> compute")
+            [ "d = [[2.0, 4.0, 6.0], [8.0, 10.0, 12.0]]" ]
+        cellwise "nc_cell_read" "netcdf: a cellwise map of a stream, read by position" (doubled + "let t = g(1, 2)")
+            [ "t = 12.0" ]
+        cellwise "nc_cell_function" "netcdf: a cellwise map of a stream, read in a function"
+            (doubled + "function rd(i: Int64) -> Float64 = g(i, 0)\nlet a = rd(1)")
+            [ "a = 8.0" ]
+        cellwise "nc_cell_again" "netcdf: a cellwise map of a stream, mapped again"
+            (doubled + "let h = method_for(g) <@> lambda(y: Float64) -> y + 1.0 |> compute")
+            [ "h = [[3.0, 5.0, 7.0], [9.0, 11.0, 13.0]]" ]
+        cellwise "nc_cell_zip_streams" "netcdf: two streams co-iterated (Float64 and Int64)"
+            (okStream + "let B = m.vars.iraw |> nc.stream\nlet z = method_for(zip(A, B)) <@> lambda(x: Float64, y: Int64) -> x + Float64(y) |> compute")
+            [ "z = [[2.0, -2147483645.0, 6.0], [8.0, 10.0, 12.0]]" ]
+        cellwise "nc_cell_zip_read" "netcdf: a stream co-iterated with a materialized read"
+            (okStream + "let R = m.vars.ok |> nc.read\nlet z = method_for(zip(A, R)) <@> lambda(x: Float64, y: Float64) -> x * y |> compute")
+            [ "z = [[1.0, 4.0, 9.0], [16.0, 25.0, 36.0]]" ]
+        // the outer product: 21 x (1 + 10)
+        cellwise "nc_cell_outer" "netcdf: an outer product led by a stream"
+            (okStream + "let v: Array<Float64 like Idx<2>> = [1.0, 10.0]\nlet o = method_for(A, v) <@> lambda(x: Float64, y: Float64) -> x * y |> compute\nlet t = reduce(o, (+), axes = 3)")
+            [ "t = 231.0" ]
+        (match run "nc_cell_missing" "let A = m.vars.nanv |> nc.stream\nlet g = method_for(A) <@> lambda(x: Float64) -> x * 2.0\nlet s = reduce(g, (+))" with
+         | Ok r ->
+             (match r.Compiled with
+              | None -> SkipLines.skipf "  SKIP netcdf cellwise refusal: toolchain unavailable"
+              | Some (Ok (code, out)) ->
+                  check "netcdf: a streamed band holding NaN refuses (BL8015, the variable's coordinates)"
+                      (code <> 0 && out.Contains "error[BL8015]: provider read of 'nanv'" && out.Contains "1 cell(s)" && out.Contains "first at [0, 1]") out
+              | Some (Error e) -> check "netcdf: cellwise refusal runs" false e)
+         | Error e -> skipOrFail "netcdf cellwise refusal" e)
+        // The rows of a stream walked by an INNER loop are not in the band: refused by name.
+        (try
+            match run "nc_cell_inner" (okStream + "let v: Array<Float64 like Idx<5>> = [1.0, 2.0, 3.0, 4.0, 5.0]\nlet o = method_for(v, A) <@> lambda(y: Float64, x: Float64) -> x * y |> compute") with
+            | Ok _ -> check "netcdf: an outer product with the stream inside is refused (BL7001)" false "generated without a refusal"
+            | Error e -> skipOrFail "netcdf stream inside an outer product" e
+         with Blade.Diagnostics.BladeDiagnosticException d ->
+            check "netcdf: an outer product with the stream inside is refused (BL7001)"
+                (d.Code = "BL7001" && d.Message.Contains "one band of rows at a time") $"{d.Code}: {d.Message}")
         // The static fold refuses BEFORE folding, in its own phase (the `let static` assertion,
         // BL4002),
         // with the runtime sentence.
         (match lower (prog "let static V = m.vars.fill |> nc.read") with
          | Ok _ -> check "netcdf: static fold of a filled variable refused" false "lowered without error"
-         | Error e when nativeLibUnavailable e -> printfn "  SKIP netcdf fold refusal: %s" e
+         | Error e when nativeLibUnavailable e -> SkipLines.skipf "  SKIP netcdf fold refusal: %s" e
          | Error e ->
              check "netcdf: static fold refuses with the BL8015 sentence (the `let static` assertion)"
                  (e.Contains "does not evaluate at compile time" && e.Contains "provider read of 'fill'" && e.Contains "2 cell(s) hold a missing value") e)
@@ -1990,7 +2060,7 @@ let b = ps
                 (sha a = "2b50196f2b4f3ccb476fc0bdfb0f6f1bb6402ad01d4c7b12f3d78967e12f53fc") (sha a)
             check "sample.nc: B is bit-identical to the pre-regeneration fixture"
                 (sha b = "31326bf6cc8fb3b8ba3775bbc566d676fa9a42f2bfafe462f2105be5510c3808") (sha b)
-        | _ -> printfn "  SKIP sample.nc payload hash: libnetcdf / fixture unavailable"
+        | _ -> SkipLines.skipf "  SKIP sample.nc payload hash: libnetcdf / fixture unavailable"
      with ex -> unexpected "sample.nc payload hash" ex)
 
     // ---------------------------------------------------------------
@@ -2026,6 +2096,7 @@ let arrays = NetCDF.load("definitely_absent_9f3a.nc")
     // ---------------------------------------------------------------
     // Summary
     // ---------------------------------------------------------------
-    printFooter "NetCDF Provider" [$"{passed} passed"; $"{failed} failed"]
+    secondLane.Finish "netcdf" 3 0
+    printStandaloneFooter "NetCDF Provider" passed failed (SkipLines.take ())
     if failed > 0 then 1 else 0
 

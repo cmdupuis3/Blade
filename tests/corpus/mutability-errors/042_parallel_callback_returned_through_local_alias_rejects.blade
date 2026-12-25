@@ -1,5 +1,5 @@
 // TEST: parallel callback returned through a local alias of a callback parameter (rejects)
-// ERROR: BL4005 @ 18:1
+// ERROR: BL4005 @ 18:84
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G47 (Codex review W2F-9 finding 29), writing twin of loops/514: the
 // callback table follows RETURN FLOW, so passthrough(launch) evaluates to

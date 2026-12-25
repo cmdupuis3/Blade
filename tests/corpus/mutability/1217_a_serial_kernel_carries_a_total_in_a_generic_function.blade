@@ -1,0 +1,21 @@
+// TEST: Mutability: a kernel that writes a local of a generic function
+// The kernel runs inside the function that owns `total`, as it does where the row
+// has a written element type. Over `T^1` it was refused (BL4005): an array of an
+// open element type was taken for a value that might hold the closure.
+function running(row: T^1) = {
+    let mut total = row(0) - row(0)
+    let r = method_for(row) <@> lambda(x) -> { total = total + x; total } |> compute
+    r
+}
+function running_f(row: Float64^1) = {
+    let mut total = row(0) - row(0)
+    let r = method_for(row) <@> lambda(x) -> { total = total + x; total } |> compute
+    r
+}
+let a = running([1, 2, 3])
+let xs: Array<Float64 like Idx<3>> = [0.5, 1.5, 2.5]
+let b = running(xs)
+let c = running_f(xs)
+// EXPECT: a = [1, 3, 6]
+// EXPECT: b = [0.5, 2.0, 4.5]
+// EXPECT: c = [0.5, 2.0, 4.5]

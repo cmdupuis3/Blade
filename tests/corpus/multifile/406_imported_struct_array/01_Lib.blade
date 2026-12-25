@@ -1,0 +1,6 @@
+// TEST: Arrays of a struct declared in another module
+// MODULE: Lib
+module Lib
+struct P { x: Float64 }
+function mk(v: Float64) -> P = P { x = v }
+let ps = [P { x = 1.0 }, P { x = 2.0 }]

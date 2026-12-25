@@ -1,0 +1,27 @@
+// TEST: A Quotient Of Generic Values Under A Math Function Keeps Every Width
+// Gap G454. The quotient of two generic values carries a unit (dimensionless),
+// and `sqrt`, `exp` and `floor` of it had a Float64 result at every instance;
+// `abs` of it was refused.
+function ratio(row: T^1) = reduce(row, (+)) / row(0)
+function root(row: T^1) = sqrt(ratio(row))
+function size(row: T^1) = abs(ratio(row))
+function down(row: T^1) = floor(ratio(row))
+function direct(row: T^1) = sqrt(row(1) / row(0))
+let y64: Array<Float64 like Idx<3>> = [2.0, 8.0, 8.0]
+let y32 = Float32(y64)
+let a: Float64 = root(y64)
+let b: Float32 = root(y32)
+let c: Float64 = size(0.0 - y64)
+let d: Float32 = size(0.0 - y32)
+let e: Float64 = down(y64 / Float64(4.0))
+let f: Float32 = down(y32)
+let g: Float64 = direct(y64)
+let h: Float32 = direct(y32)
+// EXPECT: a = 3.0
+// EXPECT: b = 3.0
+// EXPECT: c = 9.0
+// EXPECT: d = 9.0
+// EXPECT: e = 9.0
+// EXPECT: f = 9.0
+// EXPECT: g = 2.0
+// EXPECT: h = 2.0

@@ -1,0 +1,4 @@
+// TEST: Literal Expression Below Zero Under Nat (rejects)
+// Both literals fit; the value does not (formalism 2.4).
+let n: Nat = 0 - 5
+// ERROR: BL3020

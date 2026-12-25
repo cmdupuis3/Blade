@@ -73,7 +73,10 @@ let interpExpectedUnsupported : (string * string) list =
       "A map whose kernel takes its first operand WHOLE inside a function body", "reduce over a non-array value"
       "A top-level map whose kernel takes one operand WHOLE, in either position", "reduce over a non-array value"
       // a map over a STORED keyed array; a map over its domain and keyed reads are interpreted
-      "A map over a keyed array shares its key table and may outlive it", "apply over ragged/grouped/compound input" ]
+      "A map over a keyed array shares its key table and may outlive it", "apply over ragged/grouped/compound input"
+      // G736: an array past the interpreter's cell limit is no failure of the program: it has no room for it and says so
+      // (ArrayOps.cellCount), and a session runs the program compiled. The compiled lanes stop at the allocation, BL8005.
+      "Run-time lengths that multiply past a 64-bit count (aborts)", "error[BL7001]: the interpreter holds at most" ]
       // (The G199 entry loops/690, "A Reynolds-wrapped fold map kernel reads a deferred map, then a write under the borrow", left this
       // list in the borrow round, 2026-11-23: loops/690 is a (rejects) probe now -- it wrote x while d
       // was still used -- so the interpreter differential never evaluates it.)
@@ -247,20 +250,17 @@ let private pinFpContractOff () =
 /// the ` #<hex>` suffixes first (the pins spell the decimal text).
 let printBitsCategories : string list = [ "numeric-widths" ]
 
+/// The bits of a NaN are not compared: which NaN an operation gives is the processor's and the C library's choice
+/// (`a % 0.0`, a folded `0.0 / 0.0`: gaps G847, G1045), and no program can see it but through this channel.
+let private nanBits = System.Text.RegularExpressions.Regex("\\bnan #[0-9a-f]{8}(?:[0-9a-f]{8})?\\b")
+
 let private bitsSuffix = System.Text.RegularExpressions.Regex(" #[0-9a-f]{8}(?:[0-9a-f]{8})?\\b")
 
 /// How many tests' compiled side may be in flight ahead of the test being
 /// judged. BLADE_INTERP_JOBS: unset (or malformed) = the processor count; `1` =
 /// one test at a time, the order this gate had before 2026-11-15 (the A/B arm).
 /// A harness knob: no emission reads it. Read once per gate run.
-let private interpJobs () : int =
-    let dflt = max 1 Environment.ProcessorCount
-    match Blade.Knobs.raw Blade.Knobs.interpJobs with
-    | null | "" -> dflt
-    | s ->
-        match Int32.TryParse s with
-        | true, v when v >= 1 -> v
-        | _ -> dflt
+let private interpJobs () : int = jobsOf Blade.Knobs.interpJobs
 
 /// Run `work` over `items` with a bounded number in flight, and hand each result
 /// back by index. The caller asks for the indices in ASCENDING order: asking for
@@ -269,8 +269,9 @@ let private interpJobs () : int =
 /// moment (each carries an IRProgram) are bounded by the window, and a category's
 /// environment (BLADE_PRINT_BITS) is never read by a later category's work.
 /// Each item runs on its own thread (LongRunning): the work blocks on g++ and on
-/// the pipeline lock, which would starve the shared pool.
-let private runAhead (items: 'A[]) (work: 'A -> 'B) : int -> 'B =
+/// the pipeline lock, which would starve the shared pool. The LLVM differential
+/// (tests/LlvmTests.fs) runs its cases through it too.
+let runAhead (items: 'A[]) (work: 'A -> 'B) : int -> 'B =
     let jobs = interpJobs ()
     let tasks : Task<'B>[] = Array.zeroCreate items.Length
     let mutable started = 0
@@ -296,7 +297,7 @@ type private MultiFileSide =
     /// The toolchain is missing: the build was not attempted (BuildFailure.isSkip), with its sentence.
     | MfSkipped of string
 
-let runInterpDiffTests (categories: string list) : BlockResult =
+let runInterpDiffTestsOver (slice: Slice) (categories: string list) : BlockResult =
     printHeader "Interpreter Differential (M0)"
     let blockName = "Interp Diff"
     use _fpPin = pinFpContractOff ()
@@ -397,14 +398,19 @@ let runInterpDiffTests (categories: string list) : BlockResult =
             elif (rawPointerLine interp.Stdout).IsSome then
                 fail name ($"interp output prints a raw pointer: {(rawPointerLine interp.Stdout).Value}")
             else
-                let mine = normalize interp.Stdout
-                let theirs = normalize compiledOut
+                let compared (out: string) =
+                    let out = normalize out
+                    if Blade.Interp.CppFormat.printBitsRequested () then nanBits.Replace(out, "nan") else out
+                let mine = compared interp.Stdout
+                let theirs = compared compiledOut
                 if mine <> theirs then
                     fail name "stdout diverges from compiled binary"
-                    printfn "    interp:   %s"
-                        (mine.Split('\n') |> Array.truncate 3 |> String.concat " | ")
-                    printfn "    compiled: %s"
-                        (theirs.Split('\n') |> Array.truncate 3 |> String.concat " | ")
+                    // From the first line that differs.
+                    let ours, others = mine.Split('\n'), theirs.Split('\n')
+                    let same = Seq.zip ours others |> Seq.takeWhile (fun (a, b) -> a = b) |> Seq.length
+                    let excerpt (lines: string[]) = lines |> Array.skip (min same lines.Length) |> Array.truncate 3 |> String.concat " | "
+                    printfn "    interp:   (line %d) %s" (same + 1) (excerpt ours)
+                    printfn "    compiled: (line %d) %s" (same + 1) (excerpt others)
                 else
                     // Second gate: EXPECT values vs interp output (the bits
                     // channel's suffixes stripped: the pins spell the text).
@@ -543,7 +549,9 @@ let runInterpDiffTests (categories: string list) : BlockResult =
             // Every test in a reject-only category is a compile-reject probe,
             // even without the "(rejects)" name marker (see rejectOnlyCategories).
             let catRejectOnly = rejectOnlyCategories.Contains cat
-            let tests = categoryTests cat |> Array.ofList
+            let tests =
+                let ts = sliceTests slice cat
+                (if catRejectOnly then asRejectProbes ts else ts) |> Array.ofList
             // ONE locked, large-stack pipeline pass -> IRProgram + compiled run,
             // prepared up to interpJobs () tests ahead of the one being judged.
             let compiledSide =
@@ -757,3 +765,73 @@ let runInterpDiffTests (categories: string list) : BlockResult =
           Failed = failed
           Skipped = skipped + unsupported
           FailedNames = failedNames }
+
+/// The gate over whole directories (`blade test interp`).
+let runInterpDiffTests (categories: string list) : BlockResult =
+    runInterpDiffTestsOver EveryFile categories
+
+/// The gate over the smoke sample (`blade test integration`): the single-file
+/// directories of the slice.
+let runInterpDiffSample () : BlockResult =
+    let multi = Set.ofList (multiFileCategories ())
+    runInterpDiffTestsOver SmokeFiles (currentSlice () |> List.filter (multi.Contains >> not))
+
+/// The step budget of one `PinWalks` walk. A program that needs more is left to
+/// `blade test interp`, and counted.
+let private pinWalkSteps = 2_000_000L
+
+/// The corpus run's programs, interpreted in the same pass and held to their own
+/// `// EXPECT:` / `// ABORT:` pins (`blade test integration`). `Walk` is the
+/// corpus run's per-test hook (Runner.runTestCategoryWith): it takes the program
+/// that run lowered, so the whole corpus reaches the interpreter for the price
+/// of the walks alone, which run on the corpus run's own workers. It cannot see
+/// what the byte comparison of `blade test interp` can: a difference the pins do
+/// not spell (an unpinned binding, a digit past the pins' 1e-9). A program the
+/// corpus run fails is that run's failure and is not judged again here.
+type PinWalks () =
+    let expectedUnsupported = Map.ofList interpExpectedUnsupported
+    let excluded = lazy (interpExcluded |> List.collect (fst >> category) |> List.map fst |> Set.ofList)
+    // (the test, the seconds of its walk, its verdict: the failure, or was it judged)
+    let walks = System.Collections.Concurrent.ConcurrentBag<struct (string * float * Result<string, string>)>()
+    let judge (source: string) (result: FullTestResult) (program: IRProgram) : Result<string, string> =
+        let limits = { Blade.Interp.Value.defaultLimits with MaxSteps = pinWalkSteps }
+        let r = withLoweredPlans result.LoweredPlans (fun () -> Run.runProgram program result.TestName limits)
+        match planTransportProblem r with
+        | Some problem -> Error problem
+        | None when r.StepBudgetExceeded -> Ok "over budget"
+        | None when r.ExitCode = Run.ExitUnsupported ->
+            let feature = unsupportedFeature r
+            (match expectedUnsupported.TryFind result.TestName with
+             | Some prefix when feature.StartsWith prefix -> Ok "unsupported"
+             | _ -> Error ($"interp-unsupported: {feature}"))
+        | None when isAbortProbe result ->
+            if r.ExitCode <> 0 && abortPinsHold r.Stderr result.AbortExpectation then Ok "held"
+            else Error (sprintf "interp did not abort with pinned message (exit %d): %s" r.ExitCode (firstLine r.Stderr))
+        | None when r.ExitCode <> 0 -> Error ($"interp exited {r.ExitCode}: {firstLine r.Stderr}")
+        | None ->
+            checkExpectedValues (parseExpectedValues source) r.Stdout
+            |> Result.map (fun () -> "held")
+            |> Result.mapError (String.concat "; ")
+    member _.Walk (source: string) (result: FullTestResult) : unit =
+        match result.IRResult with
+        | Ok program when not (isRejectProbe result || excluded.Value.Contains result.TestName) && classify result <> Fail ->
+            let watch = System.Diagnostics.Stopwatch.StartNew ()
+            let verdict =
+                try Blade.Runtime.runOnLargeStack (fun () -> judge source result program)
+                with ex -> Error ($"the walk raised: {ex.Message}")
+            walks.Add (struct (result.TestName, watch.Elapsed.TotalSeconds, verdict))
+        | _ -> ()
+    /// The block of every walk made so far.
+    member _.Report () : BlockResult =
+        printHeader "Interpreter Pins (the corpus run's programs, interpreted against their pins)"
+        let blockName = "Interp Pins"
+        let all = walks.ToArray () |> Array.sortBy (fun (struct (name, _, _)) -> name)
+        let count (v: string) = all |> Array.sumBy (fun (struct (_, _, r)) -> if r = Ok v then 1 else 0)
+        let failures = all |> Array.choose (fun (struct (name, _, r)) -> match r with Error e -> Some (name, e) | Ok _ -> None)
+        for (name, e) in failures do resultLine Fail name e
+        let seconds = all |> Array.sumBy (fun (struct (_, t, _)) -> t)
+        printfn "  %d walk(s), %.1f s summed; %d over the %d-step budget (left to `blade test interp`)" all.Length seconds (count "over budget") pinWalkSteps
+        let skipped = count "over budget" + count "unsupported"
+        let held = count "held"
+        printFooter blockName [ $"{held} passed"; $"{failures.Length} failed"; $"{skipped} skipped" ]
+        { Block = blockName; Passed = held; Failed = failures.Length; Skipped = skipped; FailedNames = failures |> Array.map fst |> List.ofArray }

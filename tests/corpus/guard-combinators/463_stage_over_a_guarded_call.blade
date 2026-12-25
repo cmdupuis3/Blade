@@ -1,0 +1,27 @@
+// TEST: A `<$>` Stage Over A Guard Or A Choice Of A Call
+// Gap G698: the call stands in place under the guard, the choice or the fallback. The
+// stage reads the same array as without it, and the guard decides as without it.
+type A = Array<Float64 like Idx<3>>
+let xs: A = [1.0, 0.0, 3.0]
+let ys: A = [10.0, 20.0, 30.0]
+let p = true
+let q = false
+function up(x: A, k: Float64) -> A = x + k
+function dbl(v: Float64) -> Float64 = v * 2.0
+let held = dbl <$> guard(p, up(xs, 1.0)) |> compute
+let blank = dbl <$> guard(q, up(xs, 1.0)) |> compute
+let plain = guard(q, up(xs, 1.0)) |> compute
+let left = dbl <$> (up(xs, 0.0) <|> ys) |> compute
+let right = dbl <$> (xs <|> up(ys, 5.0)) |> compute
+let twice = dbl <$> (dbl <$> guard(p, up(xs, 1.0))) |> compute
+function inner(x: A, w: Bool) -> A = (lambda(v) -> v * 3.0) <$> guard(w, up(x, 1.0)) |> compute
+let on = inner(xs, true)
+let off = inner(xs, false)
+// EXPECT: held = [4.0, 2.0, 8.0]
+// EXPECT: blank = [0.0, 0.0, 0.0]
+// EXPECT: plain = [0.0, 0.0, 0.0]
+// EXPECT: left = [2.0, 40.0, 6.0]
+// EXPECT: right = [2.0, 50.0, 6.0]
+// EXPECT: twice = [8.0, 4.0, 16.0]
+// EXPECT: on = [6.0, 3.0, 12.0]
+// EXPECT: off = [0.0, 0.0, 0.0]

@@ -1,0 +1,24 @@
+// TEST: Index Types A Stage Over A Stored Ragged Array
+// Gap G719: a `<$>` stage over a ragged array that is already stored. The
+// interpreter walked the array as a rectangle and read past the short rows.
+function bump(x: Float64) -> Float64 = { let y = x + 1.0
+    y }
+function f(g: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = { let c = method_for(g) <@> lambda(e) -> e * 2.0 |> compute
+    bump <$> c |> compute }
+let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+let q = f(r)
+let z = q(1, 1)
+
+function big(x: Float64) -> Bool = { let y = x > 4.0
+    y }
+function h(g: Array<Float64 like Idx<3>, RaggedIdx<_>>) -> Array<Bool like Idx<3>, RaggedIdx<_>> = { let c = method_for(g) <@> lambda(e) -> e * 2.0 |> compute
+    big <$> c |> compute }
+let r3: Array<Float64 like Idx<3>, RaggedIdx<_>> = [[], [1.0], [2.0, 3.0]]
+let q3 = h(r3)
+let z3 = q3(2, 1)
+let z4 = extents(q3(0))
+let rows = bump <$> (method_for(r) <@> lambda(row) -> reduce(row, (+))) |> compute
+// EXPECT: z = 7.0
+// EXPECT: z3 = true
+// EXPECT: z4 = 0
+// EXPECT: rows = [2.0, 6.0]

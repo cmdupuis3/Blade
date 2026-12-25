@@ -1,0 +1,77 @@
+// TEST: The gradient passes through an array written as arithmetic
+// Gap G834: `y = 2.0 * x` was not tracked as an array, so a later read of `y(i)`
+// dropped its term and the gradient came back zero, with the right value. Every
+// shape below is a closed form at x = [1, 2, 3].
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+let x0: S = [1.0, 2.0, 3.0]
+function scaled(x: S) -> Float64 = {
+    let y = 2.0 * x |> compute
+    let z = method_for(range<I>) <@> lambda(i: I) -> y(i) * y(i) |> compute
+    reduce(z, (+))
+}
+let mut d_scaled: S = [0.0, 0.0, 0.0]
+let v_scaled = ad.grad(scaled)(x0, d_scaled)
+// EXPECT: v_scaled = 56.0
+// EXPECT: d_scaled = [8.0, 16.0, 24.0]
+// a term beside it survived, so the answer looked plausible
+function beside(x: S) -> Float64 = {
+    let y = 2.0 * x
+    let z = method_for(range<I>) <@> lambda(i: I) -> y(i) * y(i) + x(i) * x(i) |> compute
+    reduce(z, (+))
+}
+let mut d_beside: S = [0.0, 0.0, 0.0]
+let v_beside = ad.grad(beside)(x0, d_beside)
+// EXPECT: v_beside = 70.0
+// EXPECT: d_beside = [10.0, 20.0, 30.0]
+// y0 y1, with no map at all
+function twice(x: S) -> Float64 = {
+    let y = x + x
+    y(0) * y(1)
+}
+let mut d_twice: S = [0.0, 0.0, 0.0]
+let v_twice = ad.grad(twice)(x0, d_twice)
+// EXPECT: v_twice = 8.0
+// EXPECT: d_twice = [8.0, 4.0, 0.0]
+function negated(x: S) -> Float64 = {
+    let y = -x
+    y(0) * y(1)
+}
+let mut d_negated: S = [0.0, 0.0, 0.0]
+let v_negated = ad.grad(negated)(x0, d_negated)
+// EXPECT: v_negated = 2.0
+// EXPECT: d_negated = [2.0, 1.0, 0.0]
+function squared(x: S) -> Float64 = {
+    let y = x ^ 2
+    y(0) * y(1)
+}
+let mut d_squared: S = [0.0, 0.0, 0.0]
+let v_squared = ad.grad(squared)(x0, d_squared)
+// EXPECT: v_squared = 4.0
+// EXPECT: d_squared = [8.0, 4.0, 0.0]
+function annotated(x: S) -> Float64 = {
+    let y: S = 2.0 * x
+    y(0) * y(1)
+}
+let mut d_annotated: S = [0.0, 0.0, 0.0]
+let v_annotated = ad.grad(annotated)(x0, d_annotated)
+// EXPECT: v_annotated = 8.0
+// EXPECT: d_annotated = [8.0, 4.0, 0.0]
+function quotient(x: S) -> Float64 = {
+    let y = 6.0 / x
+    y(0) * y(1)
+}
+let mut d_quotient: S = [0.0, 0.0, 0.0]
+let v_quotient = ad.grad(quotient)(x0, d_quotient)
+// EXPECT: v_quotient = 18.0
+// EXPECT: d_quotient = [-18.0, -9.0, 0.0]
+// exp(x0) exp(x1): both partials are the value
+function lifted(x: S) -> Float64 = {
+    let y = exp(x)
+    y(0) * y(1)
+}
+let mut d_lifted: S = [0.0, 0.0, 0.0]
+let v_lifted = ad.grad(lifted)(x0, d_lifted)
+let lifted_ok = abs(d_lifted(0) - v_lifted) < 1e-12 && abs(d_lifted(1) - v_lifted) < 1e-12 && d_lifted(2) == 0.0
+// EXPECT: lifted_ok = true

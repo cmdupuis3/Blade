@@ -1,10 +1,12 @@
 // CSV provider tests. Fully hermetic: fixtures are plain-text files written
 // on the fly (CsvProvider.CsvWrite / File.WriteAllText — no external
-// library, no committed fixture). Only the e2e compile+run blocks need g++,
-// and they skip gracefully without it (Build.BuildFailure.isSkip), mirroring
-// ZarrTests' discipline. Fixtures are written TWICE — at the compiler cwd
-// (compile-time metadata) and under ./generated_cpp_tests (exe cwd) — the
-// same split as NetcdfTests' sample.nc / ZarrTests' stores.
+// library) into the scratch tree, never into the checkout (G363); the one
+// committed fixture, ms_nan.csv, is only read. Only the e2e compile+run
+// blocks need g++, and they skip gracefully without it
+// (Build.BuildFailure.isSkip), mirroring ZarrTests' discipline. Fixtures are
+// written TWICE — at the path as the compiler cwd resolves it (compile-time
+// metadata, interpreted reads) and as the exe cwd, ./generated_cpp_tests,
+// resolves it (compiled reads) — the split RunRecordTests uses.
 module Blade.Tests.CsvTests
 
 open System
@@ -37,13 +39,19 @@ let runCsvTests () =
             printfn "  FAIL: %s — %s" name detail
             failed <- failed + 1
 
+    // The second lane: every program this test runs is run by the interpreter too, over the same stores.
+    let secondLane = Blade.Tests.ProviderOracle.Oracle check
+
     let isError (r: Result<'a, string>) (needle: string) =
         match r with
         | Error e -> e.Contains needle
         | Ok _ -> false
 
-    // Fixture files live under tests/fixtures/csv_files/ (not the repo root).
-    let fixDir = "tests/fixtures/csv_files"
+    // Fixtures and outputs live in the SCRATCH tree, never in the checkout:
+    // this block used to write into tests/fixtures/csv_files, so a run rewrote
+    // tracked files and left new ones there (G363). The relative path is the
+    // same text at both resolution roots, so a program source names one path.
+    let fixDir = "generated_cpp_tests/csv_fixtures"
     Directory.CreateDirectory fixDir |> ignore
     let fixFile (name: string) = fixDir + "/" + name
     let e2eDir = "./generated_cpp_tests"
@@ -397,7 +405,7 @@ let _ = c.write("%s", V)
          check "e2e: ProviderReads specs (provider=csv, var=data)"
              (ir.Modules[0].ProviderReads |> Map.forall (fun _ s -> s.Provider = "csv" && s.VarName = "data"))
              ""
-         let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "csv_read_e2e"
+         let (cppCode, _) = secondLane.Emit ir "csv_read_e2e"
          check "e2e: emits fstream reads, no netcdf dependency"
              (cppCode.Contains "std::ifstream" && not (cppCode.Contains "netcdf.h")) ""
          CodeGen.deployRuntimeHeaders e2eDir
@@ -406,7 +414,7 @@ let _ = c.write("%s", V)
          (match compileCpp cppFile e2eDir with
           | Ok exePath ->
               check "e2e: compiles (pure std C++ — no link flags)" true ""
-              (match runExecutable exePath with
+              (match secondLane.Run exePath with
                | Ok (0, runOut) ->
                    check "e2e: runs (exit 0)" true ""
                    check "e2e: label subscript t1 = 16.5" (runOut.Contains "t1 = 16.5") runOut
@@ -430,7 +438,7 @@ let _ = c.write("%s", V)
                    let orig = File.ReadAllText runtimeFix
                    (try
                        File.WriteAllText(runtimeFix, orig + "3.0,15.5,100.9\n")
-                       (match runExecutable exePath with
+                       (match secondLane.Run exePath with
                         | Ok (code, driftOut) ->
                             check "e2e: runtime row-count drift aborts loudly"
                                 (code <> 0 && driftOut.Contains "CSV error" && driftOut.Contains "more data rows")
@@ -444,7 +452,7 @@ let _ = c.write("%s", V)
                    (try
                        let exeCopy = Path.Combine(missingDir, Blade.Nullness.fileName exePath)
                        File.Copy(exePath, exeCopy, true)
-                       (match runExecutable exeCopy with
+                       (match secondLane.Run exeCopy with
                         | Ok (code, missOut) ->
                             check "e2e: missing file at runtime fails loudly (nonzero + CSV error)"
                                 (code <> 0 && missOut.Contains "CSV error")
@@ -455,7 +463,7 @@ let _ = c.write("%s", V)
                | Ok (code, runOut) -> check "e2e: runs (exit 0)" false ($"exit {code}: {runOut}")
                | Error e -> check "e2e: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
           | Error e ->
-              if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP csv read e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+              if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP csv read e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
               else check "e2e: compiles" false (Blade.Build.BuildFailure.text e))
      | Error e -> check "e2e: lowers" false e)
 
@@ -482,12 +490,12 @@ let _ = c.write("%s", K)
      | Ok ir ->
          check "write e2e: ProviderWrites specs recorded"
              (ir.Modules[0].ProviderWrites |> Map.count = 2) ""
-         let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "csv_write_e2e"
+         let (cppCode, _) = secondLane.Emit ir "csv_write_e2e"
          let cppFile = Path.Combine(e2eDir, "csv_write_e2e.cpp")
          File.WriteAllText(cppFile, cppCode)
          (match compileCpp cppFile e2eDir with
           | Ok exePath ->
-              (match runExecutable exePath with
+              (match secondLane.Run exePath with
                | Ok (0, _) ->
                    check "write e2e: runs (exit 0)" true ""
                    // The exe cwd is generated_cpp_tests — outputs land there.
@@ -526,7 +534,7 @@ let total = reduce(rowsums, (+))
                | Ok (code, runOut) -> check "write e2e: runs (exit 0)" false ($"exit {code}: {runOut}")
                | Error e -> check "write e2e: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
           | Error e ->
-              if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP csv write e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+              if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP csv write e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
               else check "write e2e: compiles" false (Blade.Build.BuildFailure.text e))
      | Error e -> check "write e2e: lowers" false e)
 
@@ -547,12 +555,12 @@ again
                            (fixFile "wr_void_out.csv")
      match lower voidSource with
      | Ok ir ->
-         let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "csv_write_void"
+         let (cppCode, _) = secondLane.Emit ir "csv_write_void"
          let cppFile = Path.Combine(e2eDir, "csv_write_void.cpp")
          File.WriteAllText(cppFile, cppCode)
          (match compileCpp cppFile e2eDir with
           | Ok exePath ->
-              (match runExecutable exePath with
+              (match secondLane.Run exePath with
                | Ok (0, _) ->
                    check "write e2e: references to a write's unit result compile, and the write still runs"
                        (File.Exists (Path.Combine(e2eDir, fixFile "wr_void_out.csv"))) "output file missing"
@@ -560,7 +568,7 @@ again
                    check "write e2e: references to a write's unit result compile and run" false ($"exit {code}: {runOut}")
                | Error e -> check "write e2e: references to a write's unit result compile and run" false (Blade.Build.BuildFailure.text e))
           | Error e ->
-              if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP csv write unit-result e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+              if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP csv write unit-result e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
               else check "write e2e: references to a write's unit result compile" false (Blade.Build.BuildFailure.text e))
      | Error e -> check "write e2e: references to a write's unit result lower" false e)
 
@@ -578,7 +586,7 @@ let out = method_for(V) <@> lambda(x) -> x + 0.0 |> compute
      match lower streamSource with
      | Ok ir ->
          (try
-             CodeGen.genSelfContainedProgramFromIR ir "csv_stream_reject" |> ignore
+             secondLane.Emit ir "csv_stream_reject" |> ignore
              check "reject: .stream on csv fails loudly" false "codegen accepted it"
           with ex ->
              check "reject: .stream on csv fails loudly"
@@ -620,13 +628,13 @@ let _ = c.write("%s", final)
                         (fixFile "wr_kw_in.csv") (fixFile "wr_kw_out.csv")
      match lower kwSource with
      | Ok ir ->
-         let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "csv_write_kw"
+         let (cppCode, _) = secondLane.Emit ir "csv_write_kw"
          let cppFile = Path.Combine(e2eDir, "csv_write_kw.cpp")
          File.WriteAllText(cppFile, cppCode)
          (match compileCpp cppFile e2eDir with
           | Ok exePath ->
               check "kw-name: reserved-word bindings compile (g++)" true ""
-              (match runExecutable exePath with
+              (match secondLane.Run exePath with
                | Ok (0, runOut) ->
                    // Labels keep the SOURCE spelling; only the C++ identifier
                    // is mangled. A corpus EXPECT pin reads these lines.
@@ -642,7 +650,7 @@ let _ = c.write("%s", final)
                | Ok (code, runOut) -> check "kw-name: runs (exit 0)" false ($"exit {code}: {runOut}")
                | Error e -> check "kw-name: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
           | Error e ->
-              if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP kw-name e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+              if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP kw-name e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
               else check "kw-name: reserved-word bindings compile (g++)" false (Blade.Build.BuildFailure.text e))
      | Error e -> check "kw-name: lowers" false e)
 
@@ -822,13 +830,13 @@ let static B = b.vars.data |> c.read
              (r.ExitCode = Blade.Interp.Run.ExitOk) (sprintf "%A: %s" r.ExitCode r.Stderr)
          check "agree: interpreter values (wsum = 10.0, big = 1e+20, ksum = 10)"
              (r.Stdout.Contains "wsum = 10.0" && r.Stdout.Contains "big = 1e+20" && r.Stdout.Contains "ksum = 10") r.Stdout
-         let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "csv_agree_e2e"
+         let (cppCode, _) = secondLane.Emit ir "csv_agree_e2e"
          CodeGen.deployRuntimeHeaders e2eDir
          let cppFile = Path.Combine(e2eDir, "csv_agree_e2e.cpp")
          File.WriteAllText(cppFile, cppCode)
          (match compileCpp cppFile e2eDir with
           | Ok exePath ->
-              (match runExecutable exePath with
+              (match secondLane.Run exePath with
                | Ok (0, runOut) ->
                    check "agree: compiled values match the interpreter (wsum = 10.0, big = 1e+20, ksum = 10)"
                        (runOut.Contains "wsum = 10.0" && runOut.Contains "big = 1e+20" && runOut.Contains "ksum = 10") runOut
@@ -839,7 +847,7 @@ let static B = b.vars.data |> c.read
                    let orig = File.ReadAllText runtimeFix
                    (try
                        File.WriteAllText(runtimeFix, "1,2\n3,99999999999999999999\n")
-                       (match runExecutable exePath with
+                       (match secondLane.Run exePath with
                         | Ok (code, driftOut) ->
                             check "agree: an out-of-range integer at run time aborts loudly (no saturation)"
                                 (code <> 0 && driftOut.Contains "CSV error" && driftOut.Contains "outside the Int64 range"
@@ -851,7 +859,7 @@ let static B = b.vars.data |> c.read
                | Ok (code, runOut) -> check "agree: compiled reader runs (exit 0)" false ($"exit {code}: {runOut}")
                | Error e -> check "agree: compiled reader runs (exit 0)" false (Blade.Build.BuildFailure.text e))
           | Error e ->
-              if Blade.Build.BuildFailure.isSkip e then printfn "  SKIP csv agreement e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
+              if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP csv agreement e2e (compile skipped): %s" (Blade.Build.BuildFailure.text e)
               else check "agree: compiles" false (Blade.Build.BuildFailure.text e))
      | Error e -> check "agree: lowers" false e)
 
@@ -864,7 +872,9 @@ let static B = b.vars.data |> c.read
     // ---------------------------------------------------------------
     printfn "\n--- boundary rule (BL8015) + masked read, both lanes ---"
     Blade.Tests.ProviderBoundaryTests.predicateParity check e2eDir
-    let msFix = fixFile "ms_nan.csv"   // 2 x 3: 1.5,nan,4.0 / 2.0,3.0,inf
+    // The committed fixture (docs/features/sql.md and ProviderDesugarTests name
+    // it too): read here, and staged under the exe cwd by `bothLanes`.
+    let msFix = "tests/fixtures/csv_files/ms_nan.csv"   // 2 x 3: 1.5,nan,4.0 / 2.0,3.0,inf
     (match Blade.Tests.ProviderBoundaryTests.bothLanes e2eDir "csv_boundary_refuse" [ msFix ] (sprintf """
 import csv as c
 let obs = c.load("%s")
@@ -950,7 +960,7 @@ let _ = c.write("%s", bad)
 """                                                                                        (fixFile "ms_wr_out.csv")) with
      | Ok r ->
          (match r.Compiled with
-          | None -> printfn "  SKIP csv write refusal: toolchain unavailable"
+          | None -> SkipLines.skipf "  SKIP csv write refusal: toolchain unavailable"
           | Some (Ok (code, out)) ->
               check "csv: a write of NaN cells is refused (BL8015)"
                   (code <> 0 && out.Contains "error[BL8015]: provider write of 'bad'" && out.Contains "3 cell(s) are NaN or infinite") out
@@ -959,5 +969,6 @@ let _ = c.write("%s", bad)
 
     (try Directory.Delete(tmp, true) with _ -> ())
 
-    printfn "\n=== CSV Provider Tests: %d passed, %d failed ===" passed failed
+    secondLane.Finish "csv" 7 4
+    printStandaloneFooter "CSV Provider" passed failed (SkipLines.take ())
     if failed = 0 then 0 else 1

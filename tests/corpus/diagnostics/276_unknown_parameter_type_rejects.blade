@@ -1,0 +1,6 @@
+// TEST: A parameter of an unknown type (rejects)
+// ERROR: BL2012
+// ERROR-CONTAINS: Did you mean: Float64?
+// A type variable is a single capital: a longer name was taken for one, and any argument was accepted.
+function f(x: Flaot64) -> Int64 = 3
+let r = f(2)

@@ -1,0 +1,29 @@
+// TEST: Array literals in the arms of a function's if
+// Gap G631: a declared return, a body's `let`, a block's final value, a kernel's
+// `let` and a kernel's row.
+type J = Idx<3>
+function ret(n: Int64) -> Array<Float64 like Idx<2>> = if n > 0 then [1.0, 2.0] else [3.0, 4.0]
+let r1 = ret(1)
+let r0 = ret(0)
+// EXPECT: r1 = [1.0, 2.0]
+// EXPECT: r0 = [3.0, 4.0]
+function local(n: Int64) -> Float64 = {
+    let a: Array<Float64 like Idx<2>> = if n > 0 then [1.0, 2.0] else [3.0, 4.0]
+    a(0) * 10.0 + a(1)
+}
+let l0 = local(0)
+// EXPECT: l0 = 34.0
+function ends(n: Int64) -> Array<Float64 like Idx<2>> = {
+    let k = Float64(n) + 1.0
+    if n > 0 then [k, 2.0] else [3.0, k]
+}
+let e1 = ends(4)
+// EXPECT: e1 = [5.0, 2.0]
+let cells = method_for(range<J>) <@> lambda(i) -> {
+    let a: Array<Float64 like Idx<2>> = if Int64(i) > 1 then [1.0, 2.0] else [3.0, 4.0]
+    a(0) * 10.0 + a(1)
+} |> compute
+// EXPECT: cells = [34.0, 34.0, 12.0]
+let xs: Array<Float64 like Idx<2>> = [7.0, 8.0]
+let rows = method_for(range<J>) <@> lambda(i) -> (if Int64(i) > 0 then xs else [3.0, 4.0]) |> compute
+// EXPECT: rows = [[3.0, 4.0], [7.0, 8.0], [7.0, 8.0]]

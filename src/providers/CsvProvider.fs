@@ -325,6 +325,7 @@ let loadAsModule (builder: IRBuilder) (moduleName: string) (path: string) : IRMo
         LetMutBinders = Set.empty
         DerivedFuncOrigins = Map.empty
         FunctionAliasNames = Set.empty
+        StaticTables = Set.empty
     }
 
 // Fingerprint / version stamp (single-file provenance)
@@ -341,13 +342,6 @@ let fileVersionStamp (path: string) : int64 =
 // C++ code generation (pure std C++17: <fstream>, <sstream>)
 
 module CppCsv =
-
-    let private elemCppOf (t: IRType) : string =
-        match t with
-        | IRTScalar ETInt64 -> "long long"
-        | IRTScalar ETInt32 -> "int"
-        | IRTScalar ETFloat32 -> "float"
-        | _ -> "double"
 
     /// C++ string literal for a path (forward slashes; backslashes normalized).
     let private cppPath (p: string) = p.Replace("\\", "/")
@@ -429,7 +423,7 @@ module CppCsv =
         let rows = int64 (match f.Shape with CsvTable (_, r) -> r | CsvMatrix (r, _) -> r)
         let cols = int64 (colCount f)
         let v = cppVarName
-        let elemCpp = elemCppOf arrType.ElemType
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp arrType.ElemType
         let isInt = (f.Elem = ETInt64)
         let assemble =
             genParseFill path v elemCpp isInt headered rows cols
@@ -469,8 +463,8 @@ module CppCsv =
             | [r] -> (r, 1L)
             | [r; c] -> (r, c)
             | _ -> unsupported $"CSV write of '{varName}': rank {extents.Length} is not supported (rank 1 or 2 only)"
-        let elemCpp = elemCppOf arrType.ElemType
-        let isInt = (elemCpp = "long long" || elemCpp = "int")
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp arrType.ElemType
+        let isInt = (elemCpp = "int64_t" || elemCpp = "int")
         let cellExpr =
             if isInt then
                 [ $"        if ({v}_c) {v}_out << ',';"
@@ -534,6 +528,7 @@ let spec : Blade.ProviderRegistry.ProviderSpec = {
     GenReadVar = CppCsv.genReadVar
     GenReadPacked = None       // packed groups: not representable in CSV
     ReadWreathPool = None      // OrbIdx pools: likewise (CSV has no pool axis)
+    ReadPackedPool = None
     GenReadCompoundVar = None  // load_compound: rejected loudly
     GenWriteVar = CppCsv.genWriteVar
     GenStreamOpen = None       // streaming: future arc (rejected loudly)

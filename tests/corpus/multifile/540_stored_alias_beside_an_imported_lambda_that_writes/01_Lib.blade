@@ -1,0 +1,8 @@
+// TEST: Stored alias beside an imported lambda that writes
+// MODULE: Lib
+module Lib
+let mut seen: Array<Float64 like Idx<1>> = [0.0]
+let note = lambda(x: Float64) -> {
+    seen(0) = x
+    x + 1.0
+}

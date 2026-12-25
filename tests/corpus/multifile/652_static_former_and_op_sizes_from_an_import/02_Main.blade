@@ -1,0 +1,26 @@
+// TEST: static method_for parts and operation sizes imported by name
+// MODULE: Main
+module Main
+from Lib import ks, n, s2, rep, double
+import ml as ml
+import ppl as ppl
+import math as m
+import rand as r
+let A = [1.0, 2.0]
+let s3 = static method_for(rep(A, ks)) <@> lambda(x, y, z) -> x + 2.0 * y + 4.0 * z |> compute
+let c011 = s3(0, 1, 1)
+let lout = ml.linear(s2, s2, Float64([2.0, 1.0, 0.0, 3.0]), Float64([5.0, 7.0]))
+let u = r.uniform(7, [n])
+let nu = extents(u)
+let static sweeps = double(8)
+let B: Array<Float64 like Idx<2>, Idx<2>> = [[3.0, 0.0], [4.0, 5.0]]
+let (U, S, V) = m.svd(B, sweeps)
+let P: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let static two = double(1)
+let m2 = ppl.moments(P, two)
+// EXPECT: c011 = 13.0
+// EXPECT: lout = [17.0, 21.0]
+// EXPECT: nu = 4
+// EXPECT: sweeps = 16
+// EXPECT: S = [6.7082039324993694, 2.2360679774997894]
+// EXPECT: m2 = [2.5, 5.5, 12.5]

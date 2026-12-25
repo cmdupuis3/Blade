@@ -1,0 +1,11 @@
+// TEST: A Grouping By Position Over Many Groups Keeps Its Tables Off The Stack
+// Gap G991: three tables of three million entries overflowed it (BL8017).
+type G = Idx<3000000>
+let keys: Array<Nat<G> like Idx<4>> = [(0 : G), (2999999 : G), (5 : G), (5 : G)]
+let v: Array<Int64 like Idx<4>> = [1, 2, 3, 4]
+let gk = group_keys(keys)
+let sums = method_for(group_by(v, gk)) <@> lambda(r) -> reduce(r, (+), 0) |> compute
+let at5 = sums((5 : G))
+// EXPECT: at5 = 7
+let total = reduce(sums, (+))
+// EXPECT: total = 10

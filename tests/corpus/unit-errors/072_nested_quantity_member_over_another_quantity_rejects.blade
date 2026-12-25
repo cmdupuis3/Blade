@@ -1,0 +1,14 @@
+// TEST: A Nested Quantity Member Over Another Quantity (rejects)
+// ERROR: BL3010
+// ERROR-CONTAINS: argument 1, component 1, component 2 (`p[0][1]`)
+// Gap G636, a tuple inside the tuple: a plain kernel parameter over cells of
+// another quantity is BL3010, and so is a member at any depth.
+Unit meters
+Unit seconds
+Unit mps = meters / seconds
+Unit speed: mps
+Unit drift: mps
+let n: Float64 = 1.0
+let d: Float64<drift> = 4.0
+let ts = [((n, d), n), ((n, d), n)]
+let bad = (method_for(ts) <@> lambda(p: ((Float64, Float64<speed>), Float64)) -> p[1]) |> compute

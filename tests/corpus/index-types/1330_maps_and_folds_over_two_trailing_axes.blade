@@ -1,0 +1,21 @@
+// TEST: Maps And Folds Over A Filtered Array With Two Trailing Axes
+// Beside 1258: a map over the cells, and one over the rows, was BL9002: a cell's
+// block was peeled as if it had one axis.
+type R = Idx<3>
+type J = Idx<2>
+type K = Idx<4>
+let g: Array<Bool like R> = [true, false, true]
+let v = method_for(range<R, J, K>) <@> lambda(a, b, c) -> Int64(a) * 100 + Int64(b) * 10 + Int64(c) |> compute
+let B = compound(v, g)
+let C = method_for(B) <@> lambda(x) -> x * 2 |> compute
+let c = C(2, 1, 3)
+let F = reduce(B, (+))
+let f = F(2, 1)
+let static keys = [1, 5]
+let u = method_for(range<J, J, K>) <@> lambda(a, b, c) -> Int64(a) * 100 + Int64(b) * 10 + Int64(c) |> compute
+let S = sparse(u, keys)
+let T = method_for(S) <@> lambda(x) -> x * 2 |> compute
+let t = T(5, 1, 3)
+// EXPECT: c = 426
+// EXPECT: f = 846
+// EXPECT: t = 226

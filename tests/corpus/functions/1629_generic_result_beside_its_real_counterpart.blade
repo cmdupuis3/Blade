@@ -1,0 +1,27 @@
+// TEST: A Generic Result Beside Its Real Counterpart Keeps Every Width
+// Gap G454. `total(row) + size(row)` adds the row's element to its magnitude:
+// the two are one type at a real row and Complex beside its real part at a
+// complex one, and the caller's result follows the row it is given.
+function total(row: T^1) = reduce(row, (+))
+function size(row: T^1) = abs(reduce(row, (+)))
+function both(row: T^1) = total(row) + size(row)
+function swapped(row: T^1) = size(row) + total(row)
+function chosen(row: T^1) = if size(row) > total(row) then size(row) else total(row)
+let y64: Array<Float64 like Idx<2>> = [7.0, 9.0]
+let y32 = Float32(y64)
+let a: Float64 = both(y64)
+let b: Float32 = both(y32)
+let c: Float64 = swapped(y64)
+let d: Float32 = swapped(y32)
+let e: Float64 = chosen(0.0 - y64)
+let f: Float32 = chosen(0.0 - y32)
+let g = both(Complex64(y32))
+let h = swapped(Complex128(y64))
+// EXPECT: a = 32.0
+// EXPECT: b = 32.0
+// EXPECT: c = 32.0
+// EXPECT: d = 32.0
+// EXPECT: e = 16.0
+// EXPECT: f = 16.0
+// EXPECT: g = (32.0,0.0)
+// EXPECT: h = (32.0,0.0)

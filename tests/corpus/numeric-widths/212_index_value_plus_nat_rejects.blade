@@ -1,0 +1,5 @@
+// TEST: Index Value Plus Nat (rejects)
+type I = Idx<3>
+let n: Nat = 5
+let ys = method_for(range<I>) <@> lambda(i) -> i + n |> compute
+// ERROR: BL3020

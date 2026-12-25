@@ -1,0 +1,6 @@
+// TEST: A text label at a Nat<_> parameter (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: expected Int64, got String
+// `Nat<_>` takes an index value of any type as an integer; a label is text.
+type P = EnumIdx<["a", "b"]>
+let y = method_for(range<P>) <@> lambda(n: Nat<_>) -> Int64(n) |> compute

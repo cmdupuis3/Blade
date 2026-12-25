@@ -1,0 +1,10 @@
+// TEST: one held instance cannot have a generic function's type variable for its type (rejects)
+// Beside gap G927: `ap` ties the held function's type to `x`'s, which every call of
+// `outer` decides anew.
+// ERROR: BL3024
+// ERROR-CONTAINS: 'dbl' is held here as one value
+function dbl(x) = x + x
+function ap(f: (T) -> T, x: T) = f(x)
+let t = (dbl, 1)
+function outer(x) = ap(t[0], x)
+let r = outer(Float64(3.0))

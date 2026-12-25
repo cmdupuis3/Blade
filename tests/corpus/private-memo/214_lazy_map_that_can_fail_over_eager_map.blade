@@ -1,0 +1,14 @@
+// TEST: private-memo 214: a map that can fail reads the slot of a map that cannot
+// `v` is filled where it is bound. `w` divides by its cells, so it waits: its
+// first use fills it and reads `v`'s slot. `bad`, which divides by a zero cell of `v`, is never
+// used, and nothing fails.
+type I = Idx<5>
+let x: Array<Int64 like I> = [1, 2, 4, 8, 16]
+let v = method_for(x) <@> lambda(e) -> e * 3 - 6
+let w = method_for(range<I>) <@> lambda(i) -> 60 / (v(i) + 5)
+let bad = method_for(range<I>) <@> lambda(i) -> 60 / v(i)
+function f(k: Nat<I>, q: Int64) -> Int64 = if q > 0 then w(k) + v(k) else bad(k)
+let a = f(0, 1) + f(3, 1)
+let s = reduce(w, (+))
+// EXPECT: a = 47
+// EXPECT: s = 50

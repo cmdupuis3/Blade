@@ -1,0 +1,58 @@
+// TEST: A generic that another generic calls keeps every width, whatever a caller ascribes
+// `sd` calls `ve` with its own row, whose shape is not known in the body. The call was typed with `ve`'s OWN result
+// variable, so the first ascription of a result gave `ve` and `sd` one width for the whole program (ledger G454: BL3001
+// at the next width; G726: BL3020 at an earlier call). The call's result is now the element of the caller's row.
+function ve(row: T^1) = reduce(row, (+))
+function sd(row: T^1) = sqrt(ve(row))
+let x32: Array<Float32 like Idx<3>> = [1.0, 2.0, 6.0]
+let y64: Array<Float64 like Idx<2>> = [7.0, 9.0]
+let a: Float32 = ve(x32)
+let b: Float64 = ve(y64)
+let c: Float32 = sd(x32)
+let d: Float64 = sd(y64)
+// The result inside the caller: beside the row's own cells, converted, through `abs`, from a converted row.
+function centered(row: T^1) = row - ve(row)
+let e = centered(x32)
+let f = centered(y64)
+function half(row: T^1) = Float64(ve(row)) * 0.5
+let g = half(x32)
+let h = half(y64)
+function folds(row: T^1) = ve(abs(row)) + abs(ve(row)) + ve(exp(row * 0.0))
+let i = folds(x32)
+let j = folds(y64)
+function wide(row: T^1) = ve(Float64(row))
+let k = wide(x32)
+let l = wide([1, 2])
+// An unannotated parameter is as generic as a `T^1` one.
+function un(row) = ve(row)
+let m = un(x32)
+let n = un(y64)
+let o = un([1, 2, 3])
+// Two type variables, each with its own element.
+function both(x: T^1, y: U^1) = (ve(x), sd(y))
+let p = both(x32, y64)
+let q = both(y64, x32)
+// A complex row: the element is complex, its magnitude real.
+let z = ve([complex(1.0, 2.0), complex(2.0, 2.0)])
+function mag(row: T^1) = abs(ve(row))
+let r = mag([complex(1.0, 2.0), complex(2.0, 2.0)])
+let s = mag(y64)
+// EXPECT: a = 9.0
+// EXPECT: b = 16.0
+// EXPECT: c = 3.0
+// EXPECT: d = 4.0
+// EXPECT: e = [-8.0, -7.0, -3.0]
+// EXPECT: f = [-9.0, -7.0]
+// EXPECT: g = 4.5
+// EXPECT: h = 8.0
+// EXPECT: i = 21.0
+// EXPECT: j = 34.0
+// EXPECT: k = 9.0
+// EXPECT: l = 3.0
+// EXPECT: m = 9.0
+// EXPECT: n = 16.0
+// EXPECT: o = 6
+// EXPECT: p = (9.0, 4.0)
+// EXPECT: q = (16.0, 3.0)
+// EXPECT: r = 5.0
+// EXPECT: s = 16.0

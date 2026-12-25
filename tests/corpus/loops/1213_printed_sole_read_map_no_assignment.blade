@@ -1,0 +1,29 @@
+// TEST: A Printed Deferred Map Read Once In A Program Without Assignments
+// Gap G328. Nothing here is assigned, and each deferred map has exactly one
+// read, by a consumer that cannot fail: prodsum, a read by position, a
+// transpose, an alias read by prodsum. Each map prints, so the LLVM lane
+// stores it at that read, as the C++ lane does; it used to consume the map in
+// place and run its kernel again at the print. The values are the same either
+// way: `blade test llvm facts` counts the emitted kernels.
+type I = Idx<3>
+let x: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let y: Array<Float64 like I> = [1.0, 1.0, 1.0]
+let g = method_for(x) <@> lambda(v) -> v * 2.0
+let s = prodsum(g, y)
+let p = method_for(x) <@> lambda(v) -> v + 0.5
+let a = p((1 : I))
+let A: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let w = method_for(A) <@> lambda(v) -> v * 0.5
+let t = transpose(w, [0, 1])
+let h = method_for(x) <@> lambda(v) -> v - 1.0
+let h2 = h
+let u = prodsum(h2, x)
+// EXPECT: g = [2.0, 4.0, 6.0]
+// EXPECT: s = 12.0
+// EXPECT: p = [1.5, 2.5, 3.5]
+// EXPECT: a = 2.5
+// EXPECT: w = [[0.5, 1.0, 1.5], [2.0, 2.5, 3.0]]
+// EXPECT: t = [[0.5, 2.0], [1.0, 2.5], [1.5, 3.0]]
+// EXPECT: h = [0.0, 1.0, 2.0]
+// EXPECT: h2 = [0.0, 1.0, 2.0]
+// EXPECT: u = 8.0

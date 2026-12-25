@@ -22,6 +22,17 @@ let stableDescPerm (keys: float[]) : int[] =
                 perm[j + 1] <- a
     perm
 
+/// The sign convention of a singular / eigen vector (the generated
+/// `MathDecls.leadingSignFlip`): the factor, 1 or -1, that makes the LEADING
+/// component -- the first whose magnitude is at least 1/e of the largest --
+/// positive. Never "the largest component": several components of one
+/// magnitude would leave the sign to rounding.
+let leadingSignFlip (x: float[]) : float =
+    let lead = 0.36787944117144233 * (x |> Array.fold (fun acc e -> max acc (abs e)) 0.0)
+    match x |> Array.tryFind (fun e -> abs e >= lead) with
+    | Some e when e < 0.0 -> -1.0
+    | _ -> 1.0
+
 /// Thin SVD, m >= n: returns (U mxn, S length-n descending, V nxn) with
 /// A ~= U*diag(S)*V^T, i.e. A[i,j] = Sigma_k U[i,k]*S[k]*V[j,k].
 let svd (sweeps: int) (a: float[,]) : float[,] * float[] * float[,] =
@@ -72,16 +83,9 @@ let svd (sweeps: int) (a: float[,]) : float[,] * float[] * float[,] =
     for j in 0 .. n - 1 do
         let inv = if s[j] > 1.0e-300 then 1.0 / s[j] else 0.0
         for i in 0 .. m - 1 do u[i, j] <- w[i, j] * inv
-    // sign fix: first row attaining max |entry| per U column made positive
+    // sign fix: the V column decides (U's is noise for a null direction), U and V flip together
     for j in 0 .. n - 1 do
-        let mutable bigv = 0.0
-        let mutable best = 0
-        for i in 0 .. m - 1 do
-            let mag = abs (u[i, j])
-            if mag > bigv then
-                best <- i
-                bigv <- mag
-        let flip = if u[best, j] < 0.0 then -1.0 else 1.0
+        let flip = leadingSignFlip (Array.init n (fun i -> vv[i, j]))
         for i in 0 .. m - 1 do u[i, j] <- u[i, j] * flip
         for i in 0 .. n - 1 do vv[i, j] <- vv[i, j] * flip
     (u, s, vv)
@@ -125,15 +129,8 @@ let eigh (sweeps: int) (s0: float[,]) : float[,] * float[] =
     let perm = stableDescPerm ld
     let lam = Array.init n (fun k -> ld[perm[k]])
     let q = Array2D.init n n (fun i j -> q[i, perm[j]])
-    // sign fix: first row attaining max |entry| per column made positive
+    // sign fix: each column's leading component made positive
     for j in 0 .. n - 1 do
-        let mutable bigv = 0.0
-        let mutable best = 0
-        for i in 0 .. n - 1 do
-            let mag = abs (q[i, j])
-            if mag > bigv then
-                best <- i
-                bigv <- mag
-        let flip = if q[best, j] < 0.0 then -1.0 else 1.0
+        let flip = leadingSignFlip (Array.init n (fun i -> q[i, j]))
         for i in 0 .. n - 1 do q[i, j] <- q[i, j] * flip
     (q, lam)

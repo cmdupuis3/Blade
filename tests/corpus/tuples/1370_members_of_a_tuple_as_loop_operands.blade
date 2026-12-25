@@ -1,0 +1,29 @@
+// TEST: Members Of A Tuple As Loop Operands
+// Gap G960: a projection written in place as an operand, of a tuple of arrays and of a
+// tuple of waiting maps.
+type I = Idx<3>
+type A = Array<Float64 like I>
+function two(x: A) -> (A, A) = (x * 2.0, x + 1.0)
+function body(x: A) -> Float64 = { let t = two(x)
+    reduce(t[0] * t[1], (+)) }
+let x: A = [1.0, 2.0, 3.0]
+let t = two(x)
+let sum = t[0] + t[1]
+let zipped = method_for(zip(t[0], t[1])) <@> lambda(a, b) -> a * b |> compute
+let crossed = method_for(t[0], t[1]) <@> lambda(a, b) -> a - b |> compute
+let outer = t[0] [*] t[1]
+let folded = body(x)
+let d = (method_for(x) <@> lambda(v) -> v * 2.0, method_for(x) <@> lambda(v) -> v + 1.0)
+let early = reduce(d[1], (+))
+let forced = d[0] |> compute
+let waiting = d[0] + d[1]
+let last = reduce(d[1], (+))
+// EXPECT: sum = [4.0, 7.0, 10.0]
+// EXPECT: zipped = [4.0, 12.0, 24.0]
+// EXPECT: crossed = [[0.0, -1.0, -2.0], [2.0, 1.0, 0.0], [4.0, 3.0, 2.0]]
+// EXPECT: outer = [[4.0, 6.0, 8.0], [8.0, 12.0, 16.0], [12.0, 18.0, 24.0]]
+// EXPECT: folded = 40.0
+// EXPECT: early = 9.0
+// EXPECT: forced = [2.0, 4.0, 6.0]
+// EXPECT: waiting = [4.0, 7.0, 10.0]
+// EXPECT: last = 9.0

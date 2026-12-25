@@ -1,0 +1,7 @@
+// TEST: A static extent that `%` makes zero is a dimension with no content (rejects)
+// Gap G615: the check read a `let static` initializer through `+ - * /` only,
+// so this extent was folded to 0 by the lowering and never refused.
+let static n = 4 % 4
+type Nothing = Idx<n>
+let r = method_for(range<Nothing>) <@> lambda(i) -> Float64(i) |> compute
+// ERROR: BL3039 @ 4:20-4:21

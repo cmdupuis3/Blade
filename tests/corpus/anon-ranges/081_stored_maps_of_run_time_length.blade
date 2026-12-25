@@ -1,0 +1,25 @@
+// TEST: stored maps over a run-time length: folds, maps of maps, zips, an outer product
+// Gap G600: the LLVM lane stores such a pool itself; the values are the other lanes'.
+let n = Int64(floor(4.5))
+let xs: Array<Float64 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+let a = method_for(0..n) <@> lambda(i) -> Float64(i) |> compute
+let c = method_for(zip(xs, a)) <@> lambda(x, y) -> x + y |> compute
+let d = method_for(zip(a, xs)) <@> lambda(x, y) -> x - y
+let s = reduce(d, (+))
+let o = method_for(a, xs) <@> lambda(x, y) -> x * y |> compute
+let m = method_for(a) <@> lambda(x) -> x + 1.0
+let m2 = method_for(m) <@> lambda(x) -> x * x |> compute
+let a2 = a + a
+let a3 = a * 2.0 + 1.0
+let mx = reduce(a, lambda(p, q) -> if p > q then p else q)
+// EXPECT: n = 4
+// EXPECT: xs = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: a = [0.0, 1.0, 2.0, 3.0]
+// EXPECT: c = [1.0, 3.0, 5.0, 7.0]
+// EXPECT: s = -4.0
+// EXPECT: o = [[0.0, 0.0, 0.0, 0.0], [1.0, 2.0, 3.0, 4.0], [2.0, 4.0, 6.0, 8.0], [3.0, 6.0, 9.0, 12.0]]
+// EXPECT: m = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: m2 = [1.0, 4.0, 9.0, 16.0]
+// EXPECT: a2 = [0.0, 2.0, 4.0, 6.0]
+// EXPECT: a3 = [1.0, 3.0, 5.0, 7.0]
+// EXPECT: mx = 3.0

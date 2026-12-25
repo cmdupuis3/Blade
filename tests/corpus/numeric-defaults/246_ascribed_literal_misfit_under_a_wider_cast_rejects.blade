@@ -1,0 +1,5 @@
+// TEST: A literal that does not fit its ascribed width is refused under a wider cast too (rejects)
+// Gap G567: the ascription is the context the fit is judged in.
+// ERROR: BL3020
+// ERROR-CONTAINS: 5000000000
+let v = Int64((5000000000 : Int32))

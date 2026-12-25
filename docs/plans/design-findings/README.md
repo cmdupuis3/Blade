@@ -3,8 +3,9 @@
 **Status:** BUILT 2026-12-20 on `claude/design-findings` (master fd3ae94a merged in first). The owner
 ruled on all ten notes on 2026-12-19 and asked for the build the same day; nine notes are built and
 note 10 is no action. On 2026-12-20 the owner ruled on the four questions the build had left, and
-those are built too ("The rulings of 2026-12-20" below). Each note quotes its ruling and carries its
-own Status line. "What was built" below is the short form; "Left open" lists what the build did not
+those are built too ("The rulings of 2026-12-20" below). Notes 1, 2, 5, 6 and 10 are finished and their
+files are removed ("Removed notes" below); the others quote their rulings and carry their own Status
+line. "What was built" below is the short form; "Left open" lists what the build did not
 reach.
 
 ## Where these come from
@@ -38,16 +39,30 @@ rests on Codex's reading of the source and was not run, the note says so.
 
 | # | Note | What was wrong on 2026-12-19 | Verdict |
 |---|---|---|---|
-| 1 | [`range<SymIdx>` parameters](01-symidx-range-parameters.md) | The natural kernel computes wrong cells, silently, in every lane | **RULED:** canonical indices |
-| 2 | [A second name of a ragged array](02-second-name-storage.md) | Shared in C++ and the interpreter, copied in LLVM: two answers for one program | **RULED:** copy |
+| 1 | `range<SymIdx>` parameters | The natural kernel computes wrong cells, silently, in every lane | **RULED:** canonical indices |
+| 2 | A second name of a ragged array | Shared in C++ and the interpreter, copied in LLVM: two answers for one program | **RULED:** copy |
 | 3 | [Lambda and function typing](03-lambda-function-typing.md) | An alias of a lambda is monomorphic where an alias of a function is generic; a block refuses what the top level accepts | **RULED:** lambdas behave as functions; a performance gate first |
 | 4 | [Empty unseeded fold](04-empty-unseeded-fold.md) | `\|> compute` turns 0.0 into BL8003 with no write involved | **RULED:** an unseeded fold over no cells fails in both spellings; a seeded one returns its seed; a dimension with no content written in the source (`0..0`, `Idx<0>`) is a compile-time error (new code) |
-| 5 | [`T^0`](05-caret-zero.md) | A signature that says "scalar" accepts and returns arrays | **RULED:** `^0` means rank 0 |
-| 6 | [Integer literal width](06-integer-literal-width.md) | Naming a literal makes `extents(a) * k` a refusal | **RULED:** the Int, Float and Complex defaults stay together (Int32 stays); the better message remains |
+| 5 | `T^0` | A signature that says "scalar" accepts and returns arrays | **RULED:** `^0` means rank 0 |
+| 6 | Integer literal width | Naming a literal makes `extents(a) * k` a refusal | **RULED:** the Int, Float and Complex defaults stay together (Int32 stays); the better message remains |
 | 7 | [Width-only `Tuple<N>`](07-width-only-tuple.md) | Array components pass `check`, run in the interpreter, and are an internal error (BL9002) in C++ | **RULED:** the wrong bracket is a compile error; `Tuple<N>` is a partial type and must work for any components; patterns match the top-level width, with nested patterns; splice kept, regroup retired |
 | 8 | [`EnumIdx` observation](08-enumidx-observation.md) | A function that looks at its argument and returns it changes a later grouping order | **RULED:** the value keeps its `EnumIdx` type, as the annotated twin already does; plus one defect to ledger |
 | 9 | [`reynolds` licence](09-reynolds-licence.md) | Nothing; the formalism still calls it open | **RULED:** keep the explicit licence and advise |
-| 10 | [`<\|>` and zero](10-choice-zero.md) | Nothing new | **RULED:** no action |
+| 10 | `<\|>` and zero | Nothing new | **RULED:** no action |
+
+## Removed notes
+
+Source comments, corpus headers and the formalism cite these notes by number ("design-finding note
+5"); this table is what the number means now. The full text of each, options and research included, is
+in git: `git show 2a5d2f36:docs/plans/design-findings/<file>`.
+
+| Note | The rule, and why it is settled | Where it lives | File in git |
+|---|---|---|---|
+| 1 | `range<SymIdx>` and `range<AntisymIdx>` hand the kernel a canonical index tuple, not storage coordinates. The unmerged branch `feat/lie-stdlib-p0`, written against the old coordinates, was migrated when master was merged into it (a1cab37e) | formalism 7.3 | `01-symidx-range-parameters.md` |
+| 2 | A second name of a stored array is a copy in every lane, ragged and dependent-index arrays included. Grouped cell writes stay BL7004 in C++ | formalism 2.7 | `02-second-name-storage.md` |
+| 5 | A written `T^0` declares a scalar. A bare `T` keeps any rank, so it may stand for a whole array. **SUPERSEDED IN PART by the owner's ruling of 2026-12-25 (gap G1092):** the note read a bare `T` beside a written `T^0` as the same variable, a scalar; it is rank-free there too, and `T`, `T^0` and `T^k` share one element type. The note's reading "was written before it was clear they'd need to be distinguished" | formalism 5.1, `arity/511`-`523` | `05-caret-zero.md` |
+| 6 | A named integer literal stays Int32: the Int, Float and Complex defaults move together or not at all, so Int64 for integers alone is out. The BL3020 message names the binding instead | formalism 2.4, `numeric-defaults/179`-`181` | `06-integer-literal-width.md` |
+| 10 | `<\|>` keeps taking the first non-zero cell. No action, and not to be raised again without new evidence: programs use zero as the fallback signal on purpose, the laws of formalism 10.4 are stated for it, and data with real missing values has `compound` and `<\|:>` | formalism 10.4 | `10-choice-zero.md` |
 
 ## What was built
 
@@ -89,16 +104,14 @@ owned the notes (L, S, T), merged in that order.
 
 Each of these is a row of the gap ledger (`bench/notes/gap-register.md`, G533 and after).
 
-- **Note 3, exclusions.** A named lambda stays ONE value where the `function` spelling itself fails
-  today: the name passed as an argument, held in a tuple, or used in a fold, `reynolds`, `mask`,
-  `sort` or `object_for` slot; a body that applies a parameter, reads a field or tuple component of
-  one, or hands one to a binary math intrinsic; in a block, a lambda with a `where` clause or one
-  another let-bound lambda names. Closing them means instantiating generic declarations as values.
-- **Note 8, lambda values and static callees** still receive an `Int64` copy of an `EnumIdx` array.
+- **Note 3, exclusions.** CLOSED 2026-12-24 (G538, G540): a generic declaration is instantiated at
+  each use as a value. What stays one value is stated in formalism 4.3.
+- **Note 8, lambda values and static callees.** CLOSED 2026-12-24 (G533): both keep the `EnumIdx` type.
 - **Note 3, block against top level.** The owner's principle of 2026-12-20 is wider than field
   reads: six more differences between a block-bound lambda and the same lambda at top level are
-  listed in G547 and are not ruled. G546 (a block-bound lambda annotated with a type variable
-  reaches BL6001) is one of them and is older than this work.
+  listed in G547 and are not ruled. Since 2026-12-24 all six pairs give the same answer; one other
+  difference (a literal against the instance's width) is noted there. G546 (a block-bound lambda
+  annotated with a type variable reaches BL6001) is one of them and is older than this work.
 - **Note 7, direct calls.** CLOSED 2026-12-20: the regroup is retired (see above).
 - **Note 7, join chains.** CLOSED 2026-12-20: a join is the flat tuple of its legs (see above). Not
   probed: an INFIX join one of whose legs has a bare tuple as its own type (a tuple-seeded fold);

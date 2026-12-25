@@ -1,0 +1,19 @@
+// TEST: Which NaN An Operation Gives Is Not Compared
+// G1045 (and G847): the interpreter differential compares this folder bit for
+// bit. A NaN's own bits are the processor's and the C library's choice (g++
+// folds `0.0 / 0.0` to another NaN than the division gives), so they are left
+// out; the bits of the numbers beside it are compared.
+let nought: Float64 = 0.0
+let b: Float64 = 2.0
+let quotient = nought / nought
+let passed_on = quotient % b
+let by_zero = b % nought
+let single: Float32 = 0.0
+let quotient32 = single / single
+let third: Float64 = 1.0
+let row = [third / 3.0, nought / nought]
+// EXPECT: quotient = nan
+// EXPECT: passed_on = nan
+// EXPECT: by_zero = nan
+// EXPECT: quotient32 = nan
+// EXPECT: row = [0.333333333333333, nan]

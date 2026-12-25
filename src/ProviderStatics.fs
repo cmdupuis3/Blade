@@ -36,7 +36,7 @@ let private fileHash (path: string) : string =
 /// fold/residualize/stream table in ppl/NOTES.md).
 let foldCeiling = 65536
 
-/// Shape a flat row-major buffer into nested SVTuples by dim extents
+/// Shape a flat row-major buffer into nested SVArrays by dim extents
 /// (a rank-0 variable folds to its bare scalar).
 let shapeValue (lens: int list) (leaf: int -> StaticValue) : StaticValue =
     let rec go (lens: int list) (offset: int) : StaticValue * int =
@@ -49,7 +49,7 @@ let shapeValue (lens: int list) (leaf: int -> StaticValue) : StaticValue =
                     let (v, off') = go rest off
                     off <- off'
                     v ]
-            (SVTuple items, off)
+            (SVArray items, off)
     fst (go lens 0)
 
 // NetCDF ProviderSpec (surface module name "netcdf"); assembled here so
@@ -71,13 +71,17 @@ let netcdfSpec : Blade.ProviderRegistry.ProviderSpec = {
     GenReadVar = Blade.NetcdfProvider.CppNetcdf.genReadVar
     GenReadPacked = None  // packed (SymIdx/AntisymIdx) NetCDF I/O: future arc
     ReadWreathPool = None // OrbIdx (iterated-wreath) NetCDF I/O: same arc, refused
+    ReadPackedPool = None
     GenReadCompoundVar = Some Blade.NetcdfProvider.CppNetcdf.genReadCompoundVar
     GenWriteVar = Blade.NetcdfProvider.CppNetcdf.genWriteVar
     GenStreamOpen = Some Blade.NetcdfProvider.CppNetcdf.genStreamOpen
     GenStreamFiber = Some Blade.NetcdfProvider.CppNetcdf.genStreamFiber
+    // Rank 2 and up only (gap G406): the elementwise run loop reads bands of
+    // rows under GenStreamOpen's prologue. A RANK-1 stream has no opener here,
+    // so its binding is refused (BL7001) before any reader is asked for (G585).
     GenStreamRowsOpen = None
-    GenStreamRows = None
-    StreamRowsBlock = None
+    GenStreamRows = Some Blade.NetcdfProvider.CppNetcdf.genStreamRows
+    StreamRowsBlock = Some Blade.NetcdfProvider.CppNetcdf.streamRowsBlock
     GenStreamWindow = None
     Includes = Blade.NetcdfProvider.CppNetcdf.genIncludes
     VarDimNames = fun path varName ->

@@ -17,13 +17,13 @@
 // fallback cannot live here changes: for solve it simply lives somewhere better.
 //
 // NUMERICS -- LAPACK ROUTES ARE PERMANENTLY OUTSIDE BYTE-IDENTITY. Unlike the BLAS routes, which differ from Blade's
-// loops only in the last ULP, an eigensolver's OUTPUT IS NOT UNIQUE: eigenvector signs are arbitrary, and within a
+// loops only in the last ULP, an eigensolver's OUTPUT IS NOT UNIQUE: eigenvector signs (phases) are arbitrary, and within a
 // degenerate eigenvalue's subspace any orthonormal basis is a correct answer. The entry points below remove the two
 // determinate parts of that freedom so a gate-on build lands as close to the native path as it can --
 //
 //   * eigenvalues are returned DESCENDING (LAPACK produces ascending), and
-//   * each eigenvector is sign-fixed so the component of largest magnitude is positive (real) / has positive real
-//     part (complex),
+//   * each eigenvector is sign-fixed so its LEADING component -- the first whose magnitude is at least 1/e of the
+//     largest -- is positive (real) / real and positive (complex: a unit phase is as free as a sign),
 //
 // which are exactly the conventions `MathDecls.eighDecl` documents. What CANNOT be normalised away is the basis
 // choice inside a degenerate subspace. So: gate-on results are correct but not bit-reproducible against the native
@@ -70,12 +70,36 @@
 
 namespace blade_lapack {
 
+    // ORDER 0 NEVER REACHES THE LIBRARY. Every leading dimension below is n, and LAPACK asks for at least max(1, n), so an
+    // empty system came back as a bad-argument `info` and the caller reported it as singular (BL8007) or as an
+    // eigensolver failure (BL8008). There is nothing to compute or to write: each adapter returns 0 (success).
+
     // Shared post-processing: LAPACK order/sign -> Blade's documented convention.
     //
     // LAPACK returns eigenvalues ASCENDING and eigenvectors column-major (eigenvector k occupies z[k*n .. k*n+n-1]).
     // `MathDecls.eighDecl` documents DESCENDING eigenvalues, Q's COLUMNS as the eigenvectors, and a sign fix making
-    // the largest-magnitude component positive. These helpers are the translation, applied identically by every arm
+    // the leading component positive. These helpers are the translation, applied identically by every arm
     // so the four precisions cannot drift.
+
+    /// The leading component of a vector is the first whose magnitude is at least this fraction (1/e) of the largest:
+    /// `MathDecls.leadingFraction`, which says why it is neither 1 nor a simple fraction (components of equal magnitude
+    /// would leave the choice, and so the sign, to rounding). Keep the two equal.
+    constexpr double kLeadingFraction = 0.36787944117144233;
+
+    /// The unit factor that makes the leading component `c` positive: a sign, or the conjugate of its phase.
+    template <typename R>
+    inline R unit_flip(R c) { return c < R(0) ? R(-1) : R(1); }
+    template <typename R>
+    inline std::complex<R> unit_flip(const std::complex<R>& c) {
+        const R mag = std::abs(c);
+        return mag > R(0) ? std::conj(c) / mag : std::complex<R>(R(1));
+    }
+
+    /// The leading component after its flip: exactly real for a complex vector (the product leaves a rounding residue).
+    template <typename R>
+    inline R flipped_lead(R c) { return std::abs(c); }
+    template <typename R>
+    inline std::complex<R> flipped_lead(const std::complex<R>& c) { return std::complex<R>(std::abs(c)); }
 
     /// Copy z (column-major, ascending) into Blade's row-major V with columns as eigenvectors, REVERSING the order,
     /// and sign-fix each column. `V[i][k]` = component i of the k-th eigenvector, k descending by value.
@@ -83,16 +107,14 @@ namespace blade_lapack {
     inline void emit_vectors_desc(size_t n, const std::vector<T>& z, T** V) {
         for (size_t k = 0; k < n; k++) {
             const T* src = z.data() + (n - 1 - k) * n;   // ascending -> descending
-            // Sign fix: the component of largest magnitude is made positive (for complex, given positive real part).
-            size_t best = 0;
-            double bigv = -1.0;
-            for (size_t i = 0; i < n; i++) {
-                double mag = std::abs(src[i]);
-                if (mag > bigv) { bigv = mag; best = i; }
-            }
-            T flip = T(1);
-            if (std::real(src[best]) < 0.0) flip = T(-1);
+            // Sign / phase fix: the leading component is made positive.
+            double bigv = 0.0;
+            for (size_t i = 0; i < n; i++) bigv = std::max(bigv, (double)std::abs(src[i]));
+            size_t lead = 0;
+            while (lead + 1 < n && (double)std::abs(src[lead]) < kLeadingFraction * bigv) lead++;
+            const T flip = unit_flip(src[lead]);
             for (size_t i = 0; i < n; i++) V[i][k] = src[i] * flip;
+            V[lead][k] = flipped_lead(src[lead]);
         }
     }
 
@@ -112,6 +134,7 @@ namespace blade_lapack {
 
     inline int blade_eigh_packed_s(size_t n, const float* ap_pool,
                                    float* lam, float** V) {
+        if (n == 0) return 0;
         const size_t cells = n * (n + 1) / 2;
         std::vector<float> ap(ap_pool, ap_pool + cells);     // self-dual: verbatim
         std::vector<float> w(n), z(n * n);
@@ -123,6 +146,7 @@ namespace blade_lapack {
 
     inline int blade_eigh_packed_d(size_t n, const double* ap_pool,
                                    double* lam, double** V) {
+        if (n == 0) return 0;
         const size_t cells = n * (n + 1) / 2;
         std::vector<double> ap(ap_pool, ap_pool + cells);    // self-dual: verbatim
         std::vector<double> w(n), z(n * n);
@@ -138,6 +162,7 @@ namespace blade_lapack {
 
     inline int blade_eigh_packed_c(size_t n, const std::complex<float>* ap_pool,
                                    float* lam, std::complex<float>** V) {
+        if (n == 0) return 0;
         const size_t cells = n * (n + 1) / 2;
         std::vector<std::complex<float>> ap(cells);
         for (size_t k = 0; k < cells; k++) ap[k] = std::conj(ap_pool[k]);
@@ -154,6 +179,7 @@ namespace blade_lapack {
 
     inline int blade_eigh_packed_z(size_t n, const std::complex<double>* ap_pool,
                                    double* lam, std::complex<double>** V) {
+        if (n == 0) return 0;
         const size_t cells = n * (n + 1) / 2;
         std::vector<std::complex<double>> ap(cells);
         for (size_t k = 0; k < cells; k++) ap[k] = std::conj(ap_pool[k]);
@@ -179,6 +205,7 @@ namespace blade_lapack {
     // Blade's own loops use, so a staged or sliced operand contributes exactly the values the native path read.
 
     inline int blade_eigh_dense_s(size_t n, float** Arows, float* lam, float** V) {
+        if (n == 0) return 0;
         std::vector<float> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[i * n + j] = Arows[i][j];
@@ -190,6 +217,7 @@ namespace blade_lapack {
     }
 
     inline int blade_eigh_dense_d(size_t n, double** Arows, double* lam, double** V) {
+        if (n == 0) return 0;
         std::vector<double> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[i * n + j] = Arows[i][j];
@@ -202,6 +230,7 @@ namespace blade_lapack {
 
     inline int blade_eigh_dense_c(size_t n, std::complex<float>** Arows,
                                   float* lam, std::complex<float>** V) {
+        if (n == 0) return 0;
         std::vector<std::complex<float>> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[i * n + j] = std::conj(Arows[i][j]);
@@ -215,6 +244,7 @@ namespace blade_lapack {
 
     inline int blade_eigh_dense_z(size_t n, std::complex<double>** Arows,
                                   double* lam, std::complex<double>** V) {
+        if (n == 0) return 0;
         std::vector<std::complex<double>> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[i * n + j] = std::conj(Arows[i][j]);
@@ -290,6 +320,7 @@ namespace blade_lapack {
 
     template <typename T>
     inline int blade_solve_t(size_t n, T** Arows, const T* b, T* x) {
+        if (n == 0) return 0;
         std::vector<T> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[j * n + i] = Arows[i][j];   // row-major in -> col-major scratch
@@ -310,6 +341,7 @@ namespace blade_lapack {
 
     template <typename T>
     inline int blade_lu_t(size_t n, T** Arows, T** LUrows, int64_t* piv) {
+        if (n == 0) return 0;
         std::vector<T> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[j * n + i] = Arows[i][j];
@@ -325,6 +357,7 @@ namespace blade_lapack {
 
     template <typename T>
     inline int blade_lu_solve_t(size_t n, T** LUrows, const int64_t* piv, const T* b, T* x, int trans) {
+        if (n == 0) return 0;
         std::vector<T> a(n * n);
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) a[j * n + i] = LUrows[i][j];
@@ -369,6 +402,7 @@ namespace blade_lapack {
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) cm.a[j * n + i] = Arows[i][j];
         cm.ipiv.assign(n ? n : 1, 0);
+        if (n == 0) return 0;
         lapack_int info = detail::getrf((lapack_int)n, cm.a.data(), cm.ipiv.data());
         for (size_t i = 0; i < n; i++)
             for (size_t j = 0; j < n; j++) LUrows[i][j] = cm.a[j * n + i];

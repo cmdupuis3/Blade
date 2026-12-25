@@ -367,7 +367,7 @@ let private sfAdmit (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -
                     let elemTy = at.ElemType
                     let leafF () =
                         let pid = builder.FreshId()
-                        let parms : IRParam list = [ { Name = "__sfx"; Type = elemTy; Index = 0; VarId = pid } ]
+                        let parms : IRParam list = [ { Name = "__sfx"; Type = elemTy; Index = 0; VarId = pid; Stated = [] } ]
                         let lam =
                             { mkLambdaCallable builder parms (IRVar (pid, elemTy)) elemTy [] false [] [] false false 256 false
                                 with SourceName = anonymousCallableName (Some subject) "lambda" }
@@ -405,12 +405,12 @@ let private sfAdmit (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -
             let a = builder.FreshId()
             let b = builder.FreshId()
             let parms : IRParam list =
-                [ { Name = "__sfa"; Type = f64; Index = 0; VarId = a }; { Name = "__sfb"; Type = f64; Index = 1; VarId = b } ]
+                [ { Name = "__sfa"; Type = f64; Index = 0; VarId = a; Stated = [] }; { Name = "__sfb"; Type = f64; Index = 1; VarId = b; Stated = [] } ]
             { mkLambdaCallable builder parms (IRBinOp (IRElementwise, IRAdd, IRVar (a, f64), IRVar (b, f64), SrcLoc.Nowhere)) f64 [] false [] [] false false 256 false
                 with SourceName = anonymousCallableName (Some subject) "(+)" }
         let leafF () =
             let pids = args |> List.map (fun _ -> builder.FreshId())
-            let parms : IRParam list = pids |> List.mapi (fun i p -> { Name = $"__sfp{i}"; Type = f64; Index = i; VarId = p })
+            let parms : IRParam list = pids |> List.mapi (fun i p -> { Name = $"__sfp{i}"; Type = f64; Index = i; VarId = p; Stated = [] })
             let prod =
                 pids |> List.map (fun p -> IRVar (p, f64))
                 |> List.reduce (fun l r -> IRBinOp (IRElementwise, IRMul, l, r, SrcLoc.Nowhere))
@@ -1655,7 +1655,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
 
     // ---- the totality judge (closed, typed whitelist) ----------------------
     let isFloatish (t: IRType) = match t with AnyPrimElem (ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true | _ -> false
-    let isIntish (t: IRType) = match t with AnyPrimElem (ETInt32 | ETInt64 | ETBool) -> true | _ -> false
+    let isIntish (t: IRType) = match t with AnyPrimElem (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETBool) -> true | _ -> false
     let rec sfTotal (visited: Set<IRId>) (e: IRExpr) : bool =
         let tot = sfTotal visited
         match e with
@@ -1674,12 +1674,12 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
             // classifier cannot see its producer; fail closed
             && not (foreignDeferred id) && not (foreignDeferred (resolveAlias 64 id))
             && (match t with IRTLoop _ | IRTComputation _ -> false | _ -> true)
-        | IRBinOp (_, (IRDiv | IRMod as op), l, r, _) ->
+        | IRBinOp (_, (IRDiv | IRMod), l, r, _) ->
             tot l && tot r
-            && (not (irNodeMayAbort e) || (op = IRDiv && isFloatish (typeOf l) && isFloatish (typeOf r)))
+            && (not (irNodeMayAbort e) || (isFloatish (typeOf l) && isFloatish (typeOf r)))
         | IRBinOp (_, IRCaret, l, r, _) -> tot l && tot r && (not (irNodeMayAbort e) || isFloatish (typeOf l))
         | IRBinOp (_, _, l, r, _) -> tot l && tot r
-        | IRUnaryOp (IRCast ((ETInt64 | ETInt32), _), x) -> tot x && isIntish (typeOf x)
+        | IRUnaryOp (IRCast ((ETInt64 | ETInt32 | ETNat32 | ETNat64), _), x) -> tot x && isIntish (typeOf x)
         | IRUnaryOp (IRMath ("lgamma" | "digamma"), _) -> false
         | IRUnaryOp (_, x) -> tot x
         | IRFma (a, b, c) -> tot a && tot b && tot c
@@ -1735,7 +1735,7 @@ let shareSiblingFoldsModule (blasGateProbe: unit -> bool) (builder: IRBuilder) (
     let axisName (ix: IRIndexType) = match ix.Tag with Some t when not (t.StartsWith "__") -> t | _ -> "axis"
     let bareElem (t: IRType) : ElemType option =
         match t with
-        | IRTScalar ((ETFloat64 | ETFloat32 | ETInt64 | ETInt32) as et) -> Some et
+        | IRTScalar ((ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64) as et) -> Some et
         | _ -> None
     // WALKER: spine -- splits an IRFusion tree into its leaves; default [x] = "one leaf", safe because sfAdmit and foldTotal accept only IRApplyCombinator plain leaves and decline any other leaf
     let rec leavesOf (e: IRExpr) =

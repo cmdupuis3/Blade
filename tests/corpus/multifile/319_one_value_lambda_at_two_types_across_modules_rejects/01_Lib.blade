@@ -1,0 +1,6 @@
+// TEST: A lambda held as one value is refused at two types in two modules (rejects)
+// MODULE: Lib
+// Gap G302: one value has one type over the whole program: Mid's Int64 call and
+// Main's Float64 call clash exactly as they do in one module.
+module Lib
+let sq = { lambda(v) -> v * v }

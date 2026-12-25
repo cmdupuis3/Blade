@@ -1,0 +1,8 @@
+// TEST: An unseeded fold over a range with a run-time start
+// Gap G536: the start is added to every cell's index, once evaluated:
+// span(2, 5) = 2 + 3 + 4, span(-1, 1) = -1 + 0.
+function span(lo: Int64, hi: Int64) -> Int64 = reduce(method_for(lo..hi) <@> lambda(i) -> Int64(i), (+))
+let a = span(2, 5)
+let b = span(-1, 1)
+// EXPECT: a = 9
+// EXPECT: b = -1

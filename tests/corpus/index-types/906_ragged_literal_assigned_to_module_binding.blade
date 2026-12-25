@@ -1,0 +1,12 @@
+// TEST: A ragged literal assigned to a module binding outlives the function
+// Gap G595: a whole assignment to a name outside the function takes the storage.
+let mut kept: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[0.0], [0.0, 0.0]]
+function keep() -> Int64 = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[7.0], [8.0, 9.0]]
+    kept = r
+    1
+}
+let n = keep()
+// EXPECT: n = 1
+let u = kept(0, 0) + kept(1, 1)
+// EXPECT: u = 16.0

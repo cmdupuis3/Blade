@@ -22,12 +22,12 @@
 //   * dense arrays          -> ArrayOps.emitFlat (genPrintArrayFlat: rank 2
 //                              nested, every other rank >= 1 one flat run)
 //   * rank 0                -> `<rank-0>` placeholder
-//   * rank-1 struct arrays -> per-field print loop
-//       `name = [{f1: V1, f2: [a, b]}, ...]` (mirrors genPrintStatements;
-//       array fields print their values, CodeGen.structFieldPrint)
+//   * tuple / struct arrays -> the same walkers, each cell spelled like its
+//                              literal (CodeGen.arrayCellPrint, formatAggregate):
+//                              `ts = [(1, 2.5), (3, 4.5)]`
 // and mirrors CodeGen's no-stdout (C++ comment only) arms as zero output:
-//   compound arrays, function-valued arrays, struct arrays (rank>1/no fields),
-//   ragged sub-views.
+//   arrays whose elements have no printed form (functions, sum types in the
+//   test form), sparse arrays, ragged sub-views.
 // The still-unrendered stdout-producing kinds are gated with PrintUnsupported so
 // the caller classifies the whole program SKIP-UNSUPPORTED (never wrong bytes).
 // No kind prints a POINTER in either lane any more, and the differential
@@ -64,7 +64,7 @@ exception PrintUnsupported of string
 /// Everything else (ETUnit) falls through to no output.
 let private isPrintableScalarEt (et: ElemType) : bool =
     match et with
-    | ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool
+    | ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool
     | ETComplex64 | ETComplex128 | ETString -> true
     | ETUnit -> false
 
@@ -100,6 +100,8 @@ let private formatScalar (name: string) (et: ElemType) (v: Value) : string =
         | VFloat32 f -> formatFloat15 (float f)
         | VInt n -> formatFloat15 (float n)
         | VInt32 n -> formatFloat15 (float n)
+        | VNat32 n -> formatFloat15 (float n)
+        | VNat64 n -> formatFloat15 (float n)
         | _ -> bad ()
     | ETFloat32 ->
         match v with
@@ -107,11 +109,21 @@ let private formatScalar (name: string) (et: ElemType) (v: Value) : string =
         | VFloat f -> formatFloat32 (float32 f)
         | VInt n -> formatFloat32 (float32 n)
         | VInt32 n -> formatFloat32 (float32 n)
+        | VNat32 n -> formatFloat32 (float32 n)
+        | VNat64 n -> formatFloat32 (float32 n)
         | _ -> bad ()
     | ETInt64 ->
         match v with
         | VInt n -> formatInt64 n
         | VInt32 n -> formatInt64 (int64 n)
+        | VNat32 n -> formatInt64 (int64 n)
+        | VNat64 n -> formatInt64 (int64 n)
+        | _ -> bad ()
+    | ETNat32 | ETNat64 ->
+        match v with
+        | VNat32 n -> formatNat (uint64 n)
+        | VNat64 n -> formatNat n
+        | VInt n -> formatNat (if et = ETNat32 then uint64 (uint32 n) else uint64 n)
         | _ -> bad ()
     | ETInt32 ->
         match v with
@@ -142,6 +154,8 @@ let private formatScalar (name: string) (et: ElemType) (v: Value) : string =
         | VFloat32 f -> fc (float f) 0.0
         | VInt n -> fc (float n) 0.0
         | VInt32 n -> fc (float n) 0.0
+        | VNat32 n -> fc (float n) 0.0
+        | VNat64 n -> fc (float n) 0.0
         | _ -> bad ()
     // ETUnit is never a printable scalar (skipped before reaching here).
     | ETUnit -> bad ()
@@ -172,6 +186,10 @@ let rec private formatAggregate (name: string) (types: IRTypeDef list) (ap: Blad
             match elemThrough at.ElemType with
             | Some et -> ArrayOps.formatDenseArrayText fa et
             | None -> bad "an array component has no scalar element type"
+        | _ -> bad "an array component holds no array value"
+    | Blade.CodeGen.APArrayOf (_, cell) ->
+        match stripUnits t, v with
+        | ArrayElem at, VArray fa -> ArrayOps.formatDenseCellsText fa (formatAggregate name types cell at.ElemType)
         | _ -> bad "an array component holds no array value"
     | Blade.CodeGen.APOpaque text -> text
     | Blade.CodeGen.APTuple parts ->
@@ -367,12 +385,13 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
             // R3: a COMPOUND (or sparse) array of R values -- `compound(codes,
             // keep)` -- prints its present cells' KEYS too (it printed the
             // positions in both lanes).
-            | None, ArrayElem at, (VCompound _ | VSparse _) when (keysOf at.ElemType).IsSome ->
-                let keys = (keysOf at.ElemType).Value
-                let mapFlat (st: Store) =
-                    match st with
-                    | SInt a -> SInt (a |> Array.map (fun p -> if p >= 0L && p < int64 keys.Length then keys[int p] else p))
-                    | SInt32 a -> SInt (a |> Array.map (fun p -> if p >= 0 && p < keys.Length then keys[p] else int64 p))
+            | None, ArrayElem at, (VCompound _ | VSparse _) when mentionsKeys 8 at.ElemType ->
+                let rec mapFlat (st: Store) =
+                    match st, keysOf at.ElemType with
+                    | SInt a, Some keys -> SInt (a |> Array.map (fun p -> if p >= 0L && p < int64 keys.Length then keys[int p] else p))
+                    | SInt32 a, Some keys -> SInt (a |> Array.map (fun p -> if p >= 0 && p < keys.Length then keys[p] else int64 p))
+                    | SObj a, _ -> SObj (a |> Array.map (mapValue (fuel - 1) at.ElemType))
+                    | SNested rows, _ -> SNested (rows |> Array.map mapFlat)
                     | _ -> st
                 (match v with
                  | VCompound cv -> VCompound { cv with Data = mapFlat cv.Data }
@@ -438,119 +457,69 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
     // ArrayElem arms produce (byte-for-byte), routing to the ArrayOps emitters
     // for the dense cases and mirroring CodeGen's no-stdout / unsupported arms.
     // Print owns this dispatch; ArrayOps owns the traversal + line formatting.
-    // A FULL compound read bound to a dense trailing-row type is a raw T* view
-    // in C++ -- CodeGen does not auto-print it (comment only). Partial reads
-    // materialize real dense arrays and print normally.
-    let isCompoundRowSubview (b: IRBinding) : bool =
-        match b.Value with
-        | IRIndex (a, (IRTuple coords) :: _, _) ->
-            (match Blade.IR.typeOf a with
-             | ArrayElem at when Blade.CodeGen.isCompoundArrayType at || Blade.CodeGen.isSparseArrayType at ->
-                 let k = at.IndexTypes |> List.tryFind (fun ix -> ix.IxKind = IxKCompound || ix.IxKind = IxKSparse)
-                         |> Option.map _.Rank |> Option.defaultValue coords.Length
-                 (match Blade.IR.classifyCompoundIndexTuple k coords with
-                  | Blade.IR.CompoundFull -> true | Blade.IR.CompoundPartial _ -> false)
-             | _ -> false)
-        | _ -> false
 
     let printArrayBinding (b: IRBinding) (arrType: IRArrayType) : unit =
-        let rank = Blade.CodeGen.arrayRank arrType
-        if Blade.CodeGen.isCompoundArrayType arrType then
+        // One cell of a tuple or struct array, spelled like its literal
+        // (CodeGen.aggregateCellPrint's twin); None for scalar cells.
+        let cellPrint = Blade.CodeGen.arrayCellPrint irModule.Types arrType.ElemType
+        let aggregate =
+            match cellPrint with
+            | Blade.CodeGen.CellAggregate ap -> Some (formatAggregate b.Name irModule.Types ap arrType.ElemType)
+            | Blade.CodeGen.CellScalar | Blade.CodeGen.CellFormless -> None
+        if cellPrint.IsCellFormless then
+            ()   // no element print form, in any store: comment only.
+        elif Blade.CodeGen.isCompoundArrayType arrType then
             // G22: a compound prints its present cells (CodeGen's compound arm);
-            // a non-scalar element has no printed form (comment only).
-            match Blade.CodeGen.compoundPrintShape arrType with
+            match Blade.CodeGen.compoundPrintShape irModule.Types arrType with
             | Some nested ->
                 match lookup b.Id with
-                | Some (VCompound cv) -> ArrayOps.printCompoundCells b.Name cv nested sb
+                | Some (VCompound cv) -> ArrayOps.printCompoundCells b.Name cv nested aggregate sb
                 | Some _ -> raise (PrintUnsupported $"compound binding '{b.Name}': value is not a VCompound")
                 | None -> raise (PrintUnsupported $"compound binding '{b.Name}': no evaluated value")
             | None -> ()
         elif Blade.CodeGen.isSparseArrayType arrType then
             ()   // CodeGen emits a diagnostic C++ comment only -> zero stdout.
-        elif isCompoundRowSubview b then
-            ()   // raw trailing-row T* view: not auto-printed.
         else
-        match arrType.ElemType with
-        | FuncElem _ ->
-            ()   // arrays of function values: comment only (std::function unstreamable).
-        | IRTNamed _ ->
-            // A rank-1 array of structs prints each ELEMENT spelled like its
-            // literal through the aggregate formatter a struct value uses
-            // (formatAggregate over CodeGen.aggregatePrintOf) -- the twin of
-            // genPrintStatements' arm: `pts = [P { x = 1.0, y = 2.0 }, ...]`.
-            // No element print form, or rank > 1 -> CodeGen comment, nothing.
-            match Blade.CodeGen.aggregatePrintOfForm irModule.Types arrType.ElemType with
-            | Some ap when rank = 1 ->
-                match lookup b.Id with
-                | Some (VArray ba) ->
-                    let n = if ba.Extents.Length = 0 then 0L else ba.Extents[0]
-                    // Render every element FIRST: an element this printer
-                    // cannot render defers the whole program before any byte
-                    // of the line is written.
-                    let items =
-                        [ for i in 0L .. n - 1L ->
-                            formatAggregate b.Name irModule.Types ap arrType.ElemType (ArrayOps.readCell ba [ i ]) ]
-                    sb.Append(b.Name).Append(" = [").Append(String.concat ", " items).Append("]").Append('\n') |> ignore
-                | Some _ ->
-                    raise (PrintUnsupported $"rank-1 struct array '{b.Name}': value is not a VArray")
-                | None ->
-                    raise (PrintUnsupported $"rank-1 struct array '{b.Name}': no evaluated value")
-            | _ -> ()
-        | IRTTuple _ ->
-            // Arrays of TUPLE elements are comment-only in CodeGen
-            // (genPrintStatements: "std::tuple has no operator<<") -> zero
-            // stdout. The tuple-returning kernel (e.g. loops/070's
-            // `lambda(x) -> (x, x*10)`) already MATERIALIZES correctly; only the
-            // auto-print is suppressed, and value-checks read components via
-            // destructuring (`let (a, b) = T(i)`). Emit nothing to match.
-            ()
-        | _ ->
-            // Ragged-family classification (mirrors genPrintStatements): the
-            // three stdout-producing shapes defer (M2.7); a bare ragged sub-view
-            // is comment-only (no stdout).
-            // (a second name, `let s = r`, owns a copy of r's rows and prints
-            // like the literal: genPrintStatements' case (d))
-            let isRaggedLiteralBinding =
-                (Blade.CodeGen.isRaggedArrayType arrType || Blade.CodeGen.isDepIdxArrayType arrType)
-                && (b.Value.IsIRArrayLit || b.Value.IsIRVar)
-            let isRaggedPeelOutput =
-                Blade.CodeGen.isRaggedArrayType arrType
-                && (match unwrapMaterialization b.Value with IRApplyCombinator _ -> true | _ -> false)
-            let isRaggedRowBinding =
-                Blade.CodeGen.isRaggedRowType arrType
-                && (b.Value.IsIRIndex || b.Value.IsIRVar)
-            if isRaggedPeelOutput || isRaggedRowBinding || isRaggedLiteralBinding then
-                // Ragged literals, rank-1 ragged ROWS, and apply-produced ragged
-                // PEEL OUTPUTS all render as the flat backing-pool value sequence,
-                // which ArrayOps.printArrayBinding (byte-verified on the literal
-                // path) reproduces: a ragged LITERAL / rank>=2 elementwise-map
-                // peel output shares lens+prefix-offsets metadata (CodeGen
-                // iterates via .lens, ArrayOps flattens SRagged identically); a
-                // rank-1 PEEL OUTPUT is rank-1 RECTANGULAR at runtime, matching
-                // genPrintArrayFlat 1 byte-for-byte. GATED on a materialized
-                // VArray: if the ragged-apply layer has not produced one, the
-                // whole program SKIP-classifies before Print runs.
-                match lookup b.Id with
-                | Some (VArray ba) -> ArrayOps.printArrayBinding b ba sb
-                | _ -> raise (PrintUnsupported $"ragged/dep-idx array '{b.Name}' print: no materialized value yet (M2.7 ragged apply gated upstream)")
-            elif Blade.CodeGen.isRaggedArrayType arrType then
-                ()   // ragged sub-view: CodeGen comment only.
-            else
-                // DENSE (rank 2 nested, every other rank flat) OR
-                // symmetric-aware: delegate the array-LINE emission to
-                // ArrayOps.printArrayBinding (byte-verified against the
-                // compiled binary; owns the flat/nested +
-                // genPrintArraySymAware formats, and its own
-                // ragged/non-scalar backstop -> ArrayOpUnsupported).
-                // The materialized value must be a VArray (else defer: the
-                // interpreter has not produced a printable image yet).
-                match lookup b.Id with
-                | Some (VArray ba) ->
-                    ArrayOps.printArrayBinding b ba sb
-                | Some _ ->
-                    raise (PrintUnsupported $"array binding '{b.Name}': value is not a VArray")
-                | None ->
-                    raise (PrintUnsupported $"array binding '{b.Name}': no evaluated value")
+        // Ragged-family classification (mirrors genPrintStatements): the
+        // three stdout-producing shapes defer (M2.7); a bare ragged sub-view
+        // is comment-only (no stdout).
+        let isRaggedLiteralBinding = Blade.CodeGen.isPrintedRaggedRows arrType b.Value
+        let isRaggedPeelOutput =
+            Blade.CodeGen.isRaggedArrayType arrType
+            && (match unwrapMaterialization b.Value with IRApplyCombinator _ -> true | _ -> false)
+        let isRaggedRowBinding = Blade.CodeGen.isPrintedRaggedRow arrType b.Value
+        if isRaggedPeelOutput || isRaggedRowBinding || isRaggedLiteralBinding then
+            // Ragged literals, rank-1 ragged ROWS, and apply-produced ragged
+            // PEEL OUTPUTS all render as the flat backing-pool value sequence,
+            // which ArrayOps.printArrayBinding (byte-verified on the literal
+            // path) reproduces: a ragged LITERAL / rank>=2 elementwise-map
+            // peel output shares lens+prefix-offsets metadata (CodeGen
+            // iterates via .lens, ArrayOps flattens SRagged identically); a
+            // rank-1 PEEL OUTPUT is rank-1 RECTANGULAR at runtime, matching
+            // genPrintArrayFlat 1 byte-for-byte. GATED on a materialized
+            // VArray: if the ragged-apply layer has not produced one, the
+            // whole program SKIP-classifies before Print runs.
+            match lookup b.Id with
+            | Some (VArray ba) -> ArrayOps.printArrayBinding b ba aggregate sb
+            | _ -> raise (PrintUnsupported $"ragged/dep-idx array '{b.Name}' print: no materialized value yet (M2.7 ragged apply gated upstream)")
+        elif Blade.CodeGen.isRaggedArrayType arrType then
+            ()   // ragged sub-view: CodeGen comment only.
+        else
+            // DENSE (rank 2 nested, every other rank flat) OR
+            // symmetric-aware: delegate the array-LINE emission to
+            // ArrayOps.printArrayBinding (byte-verified against the
+            // compiled binary; owns the flat/nested +
+            // genPrintArraySymAware formats, and its own
+            // ragged/non-scalar backstop -> ArrayOpUnsupported).
+            // The materialized value must be a VArray (else defer: the
+            // interpreter has not produced a printable image yet).
+            match lookup b.Id with
+            | Some (VArray ba) ->
+                ArrayOps.printArrayBinding b ba aggregate sb
+            | Some _ ->
+                raise (PrintUnsupported $"array binding '{b.Name}': value is not a VArray")
+            | None ->
+                raise (PrintUnsupported $"array binding '{b.Name}': no evaluated value")
 
     // THE DISPLAY PRINT FORM (P3-26; Blade.PrintForm): floats at their
     // shortest digits for the whole pass (CppFormat.withDisplay), and each
@@ -603,7 +572,7 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
             | Some names -> Set.contains b.Name names
             // Elaborator-internal `__` names are not echoed (genPrintStatements'
             // twin, CodeGen.isInternalBindingName).
-            | None -> not (Blade.CodeGen.isInternalBindingName b.Name)
+            | None -> not (Blade.CodeGen.isInternalBindingName b.Name || irModule.StaticTables.Contains b.Id)
         if isPrintable && wanted then
             // Type dispatch mirrors genPrintStatements after IR.stripUnits.
             match stripUnits b.Type with

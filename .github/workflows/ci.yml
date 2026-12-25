@@ -5,7 +5,8 @@
 # story is written against (MSYS2 ucrt64 g++, MSYS2 clang64 clang, MS-MPI, the
 # OpenBLAS prebuilt). They use the stock `windows-latest` image plus what
 # .github/actions/setup-blade-toolchain installs -- no container is involved.
-# The cheap default gate runs on Linux; the `build` job says why.
+# The cheap default gate runs on Linux (the `build` job says why), and so does a
+# second copy of the smoke sample, `smoke-linux`.
 #
 # WHAT RUNS BY DEFAULT IS DELIBERATELY SMALL. Every push and pull request gets
 # the `build` job -- `dotnet build`, then the byte-pinned LLVM emission
@@ -55,9 +56,10 @@
 #              gate OFF against ON. The optimizer runs before the split into the
 #              two evaluators, so a pass that changes a value makes BOTH lanes
 #              print the same wrong answer and `interp` stays green; this is the
-#              only reference that can see it. Cheap -- it emits everything
-#              in-process and compiles only the pairs whose C++ differs (a few
-#              dozen) -- so it rides the pull-request opt-ins too.
+#              only reference that can see it. NOT cheap: it emits every
+#              program about eighteen times (gates on, gates off, each mirror
+#              arm) in worker processes, then compiles the pairs whose C++
+#              differs (about 1500).
 #              `lanes: differentials` selects interp and opt-diff together.
 #   docs       `blade test docs`: every `blade` code block in CLAUDE.md and
 #              docs/ checked through the corpus front end, and compiled + run
@@ -273,6 +275,60 @@ jobs:
           path: ci-logs
           retention-days: 7
           if-no-files-found: ignore
+
+  # ------------------------------------------------------------------------
+  # The same sample on Linux, with the distribution's g++ and libraries. What it
+  # sees and the Windows lanes cannot: int64_t is `long` there, not `long long`;
+  # glibc's names and math; libraries and MPI found the Linux way; and another
+  # g++ than MSYS2's (15.2 on ubuntu-26.04, whose alternating-FMA fault this lane
+  # found: gap G1066). No executable cache: a cold run is about 2 minutes on 4 cores.
+  # ------------------------------------------------------------------------
+  smoke-linux:
+    name: corpus smoke sample (C++ lane, Linux)
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'labeled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Native toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ clang libopenblas-dev liblapacke-dev libnetcdf-dev netcdf-bin libopenmpi-dev openmpi-bin
+
+      - name: Build
+        run: dotnet build Blade.fsproj -c Release
+
+      # BLADE_BLAS=1 for the probes only: `blade test` pins the BLAS route itself.
+      - name: Assert the toolchain is complete
+        shell: pwsh
+        env:
+          BLADE_BLAS: '1'
+        run: >
+          ./.github/scripts/Assert-Toolchain.ps1
+          -Blade ./bin/Release/net10.0/Blade
+          -Require gpp,llvm,blas,lapack,netcdf,mpi
+
+      - name: Corpus smoke sample
+        timeout-minutes: 20
+        shell: pwsh
+        run: >
+          ./.github/scripts/Invoke-BladeTest.ps1
+          -Blade ./bin/Release/net10.0/Blade
+          -Name 'blade test smoke (Linux)'
+          -BladeArgs 'test','smoke'
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: logs-smoke-linux
+          path: ci-logs
+          retention-days: 7
+          if-no-files-found: ignore
   # ------------------------------------------------------------------------
   # Decide which heavy lanes this event asks for, and emit the matrix. Runs on
   # Linux because it is pure arithmetic over the event payload -- no checkout,
@@ -397,12 +453,14 @@ jobs:
               verbs       = 'test interp'
               nightlyOnly = $true
             }
-            # The optimizer differential: gates OFF vs ON. Emission-only for
-            # the programs the optimizer leaves alone, so most of its cost is
-            # the lane's fixed setup; cheap enough for the pull-request opt-ins.
+            # The optimizer differential: gates OFF vs ON. Most of its cost is
+            # the emission of the whole corpus under every arm, split over
+            # BLADE_OPT_DIFF_JOBS worker processes (below). It was one process
+            # and a 45-minute limit until 2026-12-22, and the four nightlies
+            # before that were all cancelled at the limit: no verdict at all.
             'opt-diff' = @{
               title       = 'Optimizer differential (gates off vs on)'
-              timeout     = 45
+              timeout     = 120
               verbs       = 'test opt-diff'
               nightlyOnly = $false
             }
@@ -517,15 +575,12 @@ jobs:
       # identity, link flags and source text, so a stale entry can only miss,
       # never lie.
       BLADE_EXE_CACHE: ${{ github.workspace }}\.blade-exe-cache
-      # -------------------------------------------------------------------
-      # FFT-MISCOMPILE HOOK (placeholder -- deliberately NOT implemented).
-      # A g++ flag or per-function attribute from the FFT-miscompile
-      # investigation lands in Build.fs (the one place every lane's compile
-      # flags come from), not here: a flag set only in CI would make CI
-      # green on binaries no developer builds. If it must ALSO be pinned
-      # per lane, it goes in this env block, named here, so the lanes and
-      # the local toolchain are visibly held to the same flags.
-      # -------------------------------------------------------------------
+      # Every processor of the runner emits for `test opt-diff`: nothing else
+      # shares the machine (the default leaves half of a developer's free).
+      BLADE_OPT_DIFF_JOBS: 4
+      # The flags against g++'s own faults (no forwprop pass, contraction `on`
+      # for 15.0 to 15.2) are in Build.fs, where every lane's compile flags come
+      # from: a flag set only here would make CI green on binaries no user builds.
 
     steps:
       - uses: actions/checkout@v5

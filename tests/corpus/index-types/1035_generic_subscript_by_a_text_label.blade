@@ -1,0 +1,29 @@
+// TEST: A Generic Subscript That A Call Makes A Text Label
+// Gap G785: `pick(w, "z")` was refused as a comparison of a String and a number. The call is
+// that of the declaration checked at the label's type, so the read looks it up.
+type P = EnumIdx<["x", "y", "z"]>
+type I = Idx<2>
+let w: Array<Int64 like P> = [10, 20, 40]
+let ls: Array<P like I> = ["z", "x"]
+function pick(x: T^1, i: S) -> T^0 = x(i)
+function gather(x: T^1, ix: S^1) -> T^1 = method_for(ix) <@> lambda(k) -> x(k) |> compute
+function here(i: S) = w(i)
+function twice(x: T^1, i: S) = pick(x, i) * 2
+function open_pick(x, i) = x(i)
+let literal = pick(w, "z")
+let s = "y"
+let named = pick(w, s)
+let gathered = gather(w, ls)
+let captured = here("y")
+let ranged = method_for(range<P>) <@> lambda(p) -> pick(w, p) |> compute
+let cells = method_for(ls) <@> lambda(p) -> pick(w, p) |> compute
+let through = twice(w, "y")
+let unannotated = open_pick(w, "z")
+// EXPECT: literal = 40
+// EXPECT: named = 20
+// EXPECT: gathered = [40, 10]
+// EXPECT: captured = 20
+// EXPECT: ranged = [10, 20, 40]
+// EXPECT: cells = [40, 10]
+// EXPECT: through = 40
+// EXPECT: unannotated = 40

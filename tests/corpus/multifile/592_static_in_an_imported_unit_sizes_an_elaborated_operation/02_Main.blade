@@ -1,0 +1,11 @@
+// TEST: A Static In An Imported Unit Sizes An Elaborated Operation
+// MODULE: Main
+// G737 with G770: the elaborators fold the module's statics themselves, and read
+// what an import measures as the checker does.
+module Main
+import rand as r
+import Lib as L
+let static w: Int64<L.meter> = L.k
+let a = r.uniform(7, w)
+let len = Int64(extents(a))
+// EXPECT: len = 1000

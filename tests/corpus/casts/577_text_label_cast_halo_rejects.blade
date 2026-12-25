@@ -1,0 +1,6 @@
+// TEST: A numeric cast of a halo window's text label (rejects)
+// ERROR: BL3019
+// ERROR-CONTAINS: this operand is a label of 'P'
+// A window over P reads P's labels. All three lanes returned the position.
+type P = EnumIdx<["a", "b"]>
+let y = method_for(halo<P, [-1, 0]>) <@> lambda(w) -> Int64(w(0)) |> compute

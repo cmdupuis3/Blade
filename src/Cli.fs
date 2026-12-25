@@ -122,7 +122,29 @@ let private dispatchInner (args: string[]) : int =
         match ompMinFlagIdx with
         | Some i when ompMinFlagErr.IsNone && args[0] <> "test" -> Array.append args[.. i - 1] args[i + 2 ..]
         | _ -> args
-    match printFlagErr |> Option.orElse printFormFlagErr |> Option.orElse ompMinFlagErr with
+    // `--blas-prefer auto|native|library`: who serves a contraction both a
+    // native tile and the BLAS library can. A MODE like `--print`: pinned as
+    // BLADE_BLAS_PREFER for the process (so it outranks blade.toolchain.json)
+    // and stripped as a pair from argv. The variable reads a stray spelling as
+    // `auto`; the flag refuses one. It chooses between the two and does not
+    // turn the library on, so asking for a library that is off is said aloud.
+    let blasPreferFlagIdx = args |> Array.tryFindIndex (fun a -> a = "--blas-prefer")
+    let blasPreferFlagErr =
+        match blasPreferFlagIdx with
+        | None -> None
+        | Some i ->
+            match (if i + 1 < args.Length then args[i + 1].Trim().ToLowerInvariant() else "") with
+            | "auto" | "native" | "library" as side ->
+                System.Environment.SetEnvironmentVariable(Blade.Knobs.blasPrefer.Name, side)
+                if side = "library" && not (Blade.LinAlgPatterns.blasAvailable ()) then
+                    eprintfn "Warning: --blas-prefer library has no effect: no BLAS library is on (set OPENBLAS_DIR or BLADE_BLAS=1; see `blade doctor`)"
+                None
+            | _ -> Some "--blas-prefer requires auto, native or library (e.g. run prog.blade --blas-prefer library)"
+    let args =
+        match blasPreferFlagIdx with
+        | Some i when blasPreferFlagErr.IsNone && args[0] <> "test" -> Array.append args[.. i - 1] args[i + 2 ..]
+        | _ -> args
+    match printFlagErr |> Option.orElse printFormFlagErr |> Option.orElse ompMinFlagErr |> Option.orElse blasPreferFlagErr with
     | Some msg -> eprintfn "Error: %s" msg; 1
     | None ->
     match args with
@@ -210,7 +232,7 @@ let private dispatchInner (args: string[]) : int =
                 inSourceDir f (fun () ->
                     match compileToExeWith opts f o.Output o.Verbose strictPins with
                     | Ok path -> printfn "%s" path; 0
-                    | Error e -> reportFailure e))
+                    | Error e -> reportFailure e.Text))
             | "emit", Some f -> withGrant (fun opts -> inSourceDir f (fun () -> emitFile opts f o.Output o.Verbose strictPins))
             | "check", Some f -> inSourceDir f (fun () -> checkFile f strictPins)
             | _, Some f -> withGrant (fun opts -> inSourceDir f (fun () -> planFile opts f o.Json))
@@ -247,10 +269,9 @@ let private dispatchInner (args: string[]) : int =
 
     | _ -> usageFailure ($"""unrecognized command: {(String.Join(" ", args))}""")
 
-/// The source StackGuard's BL7006 (which can rise from any phase, past the verbs' own rendering) is
-/// rendered against when it escapes a verb: the span's own file when it names one, else the file a file
-/// verb was given, so the report carries its snippet. None for every other code (their rendering here is
-/// pinned as it was) and when no source can be read.
+/// The source a diagnostic that escapes a verb by exception (a BL7006 from any phase, a code generator's
+/// refusal) is rendered against: the span's own file when it names one, else the file a file verb was given,
+/// so the report carries its snippet. None without a span, and when no source can be read.
 let private escapedSourceMap (args: string[]) (d: Blade.Diagnostics.Diagnostic) : Blade.Diagnostics.SourceMap option =
     let fileArg =
         match args with
@@ -259,7 +280,7 @@ let private escapedSourceMap (args: string[]) (d: Blade.Diagnostics.Diagnostic) 
         | _ -> None
     let file = match d.Span.File with Some f when File.Exists f -> Some f | _ -> fileArg
     match file with
-    | Some f when d.Span.StartLine > 0 && d.Code = Blade.StackGuard.Code ->
+    | Some f when d.Span.StartLine > 0 ->
         (try Some (Blade.Diagnostics.SourceMap.ofSources [ (f, File.ReadAllText f) ]) with _ -> None)
     | _ -> None
 

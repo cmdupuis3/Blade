@@ -53,6 +53,18 @@ module DegenerateFloatLiterals =
         | true, s -> Some s
         | _ -> None
 
+/// An integer literal past Int64's range that 64 unsigned bits hold (`18446744073709551615`),
+/// the top half of `Nat` (formalism 2.4): its LitInt carries the 64 BITS, a negative int64,
+/// and its span object is marked here, by reference as above, so every literal-fit judgment
+/// can tell it from a signed value.
+module WideIntLiterals =
+    let private table = System.Runtime.CompilerServices.ConditionalWeakTable<Span, objnull>()
+    let record (span: Span) = table.AddOrUpdate(span, (null: objnull))
+    let isWide (span: Span) : bool =
+        match table.TryGetValue span with
+        | true, _ -> true
+        | _ -> false
+
 /// G275: the numeric CASTS A USER WROTE (`Float64(x)`, `x |> Int32`), marked
 /// on the span object of the application node the PARSER builds, keyed by
 /// REFERENCE as DegenerateFloatLiterals is. An explicit cast is a fixed-width
@@ -62,7 +74,7 @@ module DegenerateFloatLiterals =
 /// masquerade as one the user wrote.
 module UserCasts =
     let private table = System.Runtime.CompilerServices.ConditionalWeakTable<Span, objnull>()
-    let private heads = set [ "Int32"; "Int64"; "Float32"; "Float64"; "Complex64"; "Complex128" ]
+    let private heads = set [ "Int32"; "Int64"; "Nat"; "Nat32"; "Nat64"; "Float32"; "Float64"; "Complex64"; "Complex128" ]
     /// Mark `span` (the application node's own span object) when `head` names
     /// a numeric cast and the application has exactly one argument.
     let recordIfCast (head: string) (argCount: int) (span: Span) =
@@ -570,6 +582,11 @@ and ExprKind =
     | ExprStack of Expr list
     // Join: concatenate n same-rank arrays along dimension d (formalism 2.6)
     | ExprJoin of arrays: Expr list * dim: int
+    /// subset(A, d, lo..hi): the positions lo, ..., hi - 1 of axis d (formalism 2.6). `range` is the written
+    /// `ExprDotDot (lo, hi)`; an `ExprWildcard` in place of hi means "to the end of the axis", which only the
+    /// right half of `let (l, r) = split(A, d, i)` spells. Both forms are plain calls to the parser: the pass
+    /// SubsetForms builds this node before any other pass runs.
+    | ExprSubset of array: Expr * dim: int * range: Expr
     // Combinators
     | ExprPure of Expr
     | ExprCompute of Expr                  // expr |> compute
@@ -876,6 +893,10 @@ type Program = {
     Modules: ModuleDecl list
 }
 
+/// The parameter of the lambda an OPERAND SECTION abbreviates (`(+ s)` is
+/// `lambda(x) -> x + s`): the one variable the parser itself mints.
+let sectionParameterName = "__section_x"
+
 /// Strip a statement's StmtSpanned annotation (recursively, defensively --
 /// the parser emits exactly one layer). Walkers that don't report locations
 /// match on `unwrapStmt stmt` instead of adding a StmtSpanned arm.
@@ -943,6 +964,19 @@ let boundedConjuncts (subject: Expr) (ty: TypeExpr) : Expr list =
         @ (hi |> Option.map (fun h -> inheritSpan h (ExprBinOp (Elementwise, OpLe, subject, h))) |> Option.toList)
     | _ -> []
 
+/// A field typed by an ALIAS of a bounded primitive (`p: Prob` with `type Prob =
+/// Float64<min=0.0, max=1.0>`) carries the alias's bound, as if it were written
+/// on the field (G775). `resolve` follows alias chains. A bound the field writes
+/// itself stands.
+let inheritAliasBounds (resolve: TypeExpr -> TypeExpr) (fields: FieldDecl list) : FieldDecl list =
+    fields |> List.map (fun f ->
+        match f.Bound, f.Type with
+        | None, TyNamed (_, []) ->
+            (match resolve f.Type with
+             | TyBounded (_, lo, hi) when lo.IsSome || hi.IsSome -> { f with Bound = Some { Lo = lo; Hi = hi; HiInclusive = true } }
+             | _ -> f)
+        | _ -> f)
+
 /// The half-open box `[lo, hi)` of a field, from EITHER bound spelling:
 /// `in lo .. hi` is already half-open; `max=b` is inclusive, so the
 /// exclusive upper endpoint is `b + 1`. Declared where-conjuncts are NOT
@@ -991,6 +1025,12 @@ let structConjuncts (fields: FieldDecl list) (declared: Expr list) : Expr list =
                 @ (b.Hi |> Option.map (fun hi -> inheritSpan hi (ExprBinOp (Elementwise, boundHiOp b, inheritSpan hi (ExprVar f.Name), hi))) |> Option.toList)
             | None -> [])
     declared @ boundConjuncts
+
+/// Does `outer` cover `inner`? (Two spans of one source file.)
+let spanContains (outer: Span) (inner: Span) : bool =
+    outer.File = inner.File
+    && (outer.StartLine, outer.StartCol) <= (inner.StartLine, inner.StartCol)
+    && (inner.EndLine, inner.EndCol) <= (outer.EndLine, outer.EndCol)
 
 /// Union of two spans: min start, max end. noSpan is the identity; the
 /// filename comes from whichever side has one.

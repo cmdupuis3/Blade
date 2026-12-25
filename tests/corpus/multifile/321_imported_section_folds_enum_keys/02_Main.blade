@@ -1,0 +1,9 @@
+// TEST: An imported operator section folds EnumIdx keys as its own module's fold does
+// MODULE: Main
+module Main
+import Lib
+let z = reduce(Lib.codes, Lib.op)
+let y = Lib.op(1, 2)
+// EXPECT: Lib.t = 60
+// EXPECT: z = 60
+// EXPECT: y = 3

@@ -1,0 +1,60 @@
+// TEST: What the kernels of a function's array statements read is freed with it
+// Gap G680: a partial fold, a `<$>` stage, a composition, a sort key, a map two
+// joined folds share, and a local function called directly. Each leaked `w`, the
+// array its kernels read, once a call.
+type K = Idx<3>
+type I = Idx<4>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+type G = Array<Float64 like K, I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+let g: G = [[1.0, 2.0, 3.0, 4.0], [0.0, 1.0, 0.0, 1.0], [2.0, 2.0, 2.0, 2.0]]
+function partial(h: G, u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let r = reduce(h, lambda(p, q) -> p + q * w(0), 0.0)
+    reduce(r, (+))
+}
+function staged(u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let lift = lambda(x: Float64) -> x + w(0)
+    let c = lift <$> (method_for(range<I>) <@> lambda(i) -> w(i)) |> compute
+    reduce(c, (+))
+}
+function composed(u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let c = (object_for(lambda(x: Float64) -> x * w(1)) >>@ object_for(lambda(x: Float64) -> x + w(0))) <@> u |> compute
+    reduce(c, (+))
+}
+function sorted(u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let s = sort(u, lambda(v: Float64) -> 0.0 - v * w(3))
+    s(0)
+}
+function shared(u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let m = method_for(u) <@> lambda(x) -> x * w(1)
+    let z, d = object_for(<&!>) <@> (reduce(m, (+)), prodsum(m, u))
+    z + d
+}
+function local_function(u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    function pick(i: Nat<I>) -> Float64 = w(i) + 1.0
+    let p = pick((1 : I))
+    p + pick((2 : I))
+}
+let r1 = partial(g, a)
+let r2 = staged(a)
+let r3 = composed(a)
+let r4 = sorted(a)
+let r5 = shared(a)
+let r6 = local_function(a)
+function visit(k: Int64) -> Float64 =
+    partial(g, a) + staged(a) + composed(a) + sorted(a) + shared(a) + local_function(a) + Float64(k)
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> visit(Int64(k)), (+))
+// EXPECT: r1 = 10.0
+// EXPECT: r2 = 7.0
+// EXPECT: r3 = 12.0
+// EXPECT: r4 = 4.0
+// EXPECT: r5 = 40.0
+// EXPECT: r6 = 4.5
+// EXPECT: total = 3880.0

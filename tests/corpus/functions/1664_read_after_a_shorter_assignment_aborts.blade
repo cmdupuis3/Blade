@@ -1,0 +1,9 @@
+// TEST: A Read Past A Shorter Array Assigned To A Name Its Literal Fixed (aborts)
+// Gap G720: `s(3)` is inside the four cells the literal fixed, so nothing else
+// checks it; it printed what lay past the two cells of `0..n`.
+// ABORT: BL8011
+// ABORT: extent mismatch: the declared type has length 4 on axis 1, and this array has another length
+let n = 2
+let mut s = Float64([1.0, 2.0, 3.0, 4.0])
+s = Float64(0..n) |> compute
+let r = s(3)

@@ -1,0 +1,9 @@
+// TEST: A Negative Coordinate Of A Packed Array Of Run-Time Extent Is Checked (aborts)
+// Gap G751: `S(2, -1)` answered S(0, 2), 300.
+// ABORT: BL8006
+function cell(v: T^1, i: Int64, j: Int64) -> T^0 = {
+    let S = method_for(v, v) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+    S(i, j)
+}
+let A: Array<Int64 like Idx<3>> = [10, 20, 30]
+let negative = cell(A, 2, -1)

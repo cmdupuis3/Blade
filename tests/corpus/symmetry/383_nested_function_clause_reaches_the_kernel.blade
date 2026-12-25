@@ -1,0 +1,31 @@
+// TEST: a nested function's comm and anticomm clauses reach the kernel it is used as
+// ============================================================================
+// Gap G539: a kernel slot takes an eta wrapper of a named function, and the
+// wrapper reads the `where` clause from the declaration's record. A block's
+// `function` had no record, so the clause was dropped with no message and the
+// packed triangle came back as the full 3 x 3 square. The programs are basic/012
+// and 023 with the kernel declared in a block.
+// ============================================================================
+let A = Float64([1.0, 2.0, 3.0])
+
+// Generic parameters.
+let r1 = {
+    let L = method_for(A, A)
+    function f(x, y) where comm(x, y) = x * y
+    L <@> f |> compute
+}
+// EXPECT: r1 = [1.0, 2.0, 3.0, 4.0, 6.0, 9.0]
+
+// Declared types, and the object former.
+let r2 = {
+    function g(x: Float64, y: Float64) where comm(x, y) -> Float64 = x + y
+    object_for(g) <@> (A, A) |> compute
+}
+// EXPECT: r2 = [2.0, 3.0, 4.0, 4.0, 5.0, 6.0]
+
+// The strict triangle.
+let r3 = {
+    function d(x, y) where anticomm(x, y) = x - y
+    object_for(d) <@> (A, A) |> compute
+}
+// EXPECT: r3 = [-1.0, -2.0, -1.0]

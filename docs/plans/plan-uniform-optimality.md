@@ -16,7 +16,7 @@ of the nearest system (SySTeC) was wrong in the first draft and over-corrected
 in the second, and §7.1 now says only what the paper's text supports; five
 items remain unverified and are listed as such (§7.3).
 
-Companions: `plan-rank-r-former.md` and `structural/05-structured-operators.md`
+Companions: `plan-rank-r-former.md` and `structural/05` (Gram actions)
 sit exactly on the far side of the boundary §5.2 draws;
 `plan-compact-sym-folds.md` is the fold corollary's customer; the design-only
 `plan-fastest-way-principles.md` owns the

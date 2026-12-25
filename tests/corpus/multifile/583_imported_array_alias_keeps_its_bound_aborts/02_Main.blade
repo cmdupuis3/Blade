@@ -1,0 +1,6 @@
+// TEST: An imported array alias keeps its bound (aborts)
+// MODULE: Main
+// ABORT: error[BL8001]
+module Main
+import Lib as L
+let s: L.Cells = [1.0, 0.0 - 1.0]

@@ -1,0 +1,12 @@
+// TEST: A Passed Function Is Handed Kilometers For Its Meters (rejects)
+// ERROR: BL3006
+// Gap G849: `ap` writes no type, and `k` got 2 km as 2 meters: 502.0.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let t: Float64<second> = 1.5
+function ap(f, v) = f(v)
+let k = lambda(x: Float64<meter>) -> x + h
+let r = ap(k, q)

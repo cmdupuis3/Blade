@@ -18,9 +18,11 @@
 //     or REFUSED by name -- the task is then not cached (the planner declines
 //     it and says why);
 //   * literals round-trip with their type (`f64:` "R", `f32:` "R", `i:`, ...);
-//   * records are printed field by field, and each record printer first checks
-//     the record's field COUNT by reflection, so a field added later makes the
-//     task unkeyable instead of silently left out of the key;
+//   * records are printed field by field, and `placedFields` lists every field
+//     of them: a field added later is not in the list, which makes the task
+//     unkeyable instead of silently leaving the field out of the key, and fails
+//     the test that asks `unplacedFields` (gap G1018: a field added to IRParam
+//     had switched the whole cache off, and only a slow test key saw it);
 //   * callables are numbered `f0` (the kernel), `f1`, ... in first-reference
 //     order, each printed once with its signature and body; binders (callable
 //     parameters, lets, match-pattern variables) `v0`, `v1`, ... in
@@ -44,6 +46,28 @@ open Blade.IR
 /// A node or field the key cannot carry exactly: the task is not cached.
 exception TileKeyRefused of string
 
+/// Every record the key prints, with each of its fields: printed below, or left
+/// out because it cannot change the values a tile holds (the names, the
+/// positions, the licences and strategies the planner refuses in a kernel, and
+/// the facts derived from the body).
+let private placedFields : (Type * string list) list =
+    [ typeof<IRIndexType>, [ "Id"; "Rank"; "Extent"; "Symmetry"; "Tag"; "Kind"; "IxKind"; "Dependencies" ]
+      typeof<IRMatchCase>, [ "Pattern"; "Guard"; "Body" ]
+      typeof<IRParam>, [ "Name"; "Type"; "Index"; "VarId"; "Stated" ]
+      typeof<StatedLength>, [ "Path"; "Axis"; "Length" ]
+      typeof<IRCallable>,
+          [ "Id"; "Name"; "SourceName"; "Params"; "RetType"; "Body"; "IsStatic"; "IsCommutative"; "CommGroups"; "AntisymGroups"
+            "FoldAssoc"; "Parallelism"; "IsOmpParallel"; "IsCudaKernel"; "CudaBlockSize"; "IsMpiParallel"; "IsArityPoly"
+            "ArityParam"; "IsRepro"; "Captures"; "SignParities"; "Effects"; "HoistFrame" ] ]
+
+/// The fields of the records above that nobody has placed, `Record.Field`: a
+/// task is not keyed while there is one. Empty in a compiler whose tests pass.
+let unplacedFields () : string list =
+    placedFields |> List.collect (fun (t, placed) ->
+        FSharpType.GetRecordFields(t, true) |> Array.toList
+        |> List.map _.Name |> List.filter (fun n -> not (List.contains n placed))
+        |> List.map (fun n -> $"{t.Name}.{n}"))
+
 let private quote (s: string) = "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\""
 
 let private caseName (e: obj) (t: Type) =
@@ -57,9 +81,6 @@ type private Printer(callables: IRId -> IRCallable option, bindingOf: IRId -> IR
     let funcs = Dictionary<IRId, int>()
     let idxIds = Dictionary<IRId, int>()
     let pending = Queue<IRCallable>()
-    let requireFields (t: Type) (n: int) =
-        if FSharpType.GetRecordFields(t, true).Length <> n then
-            raise (TileKeyRefused $"the record {t.Name} has fields the key does not print")
     member _.Out (s: string) = sb.Append(s) |> ignore
     member _.Text = sb.ToString()
     member _.Bind (id: IRId) : int =
@@ -91,7 +112,6 @@ type private Printer(callables: IRId -> IRCallable option, bindingOf: IRId -> IR
     member _.NextPending () : IRCallable option = if pending.Count = 0 then None else Some (pending.Dequeue())
     member _.Resolve (id: IRId) = callables id
     member _.BindingOf (id: IRId) = bindingOf id
-    member _.RequireFields (t: Type) (n: int) = requireFields t n
 
 let private lit (p: Printer) (l: IRLit) =
     match l with
@@ -149,7 +169,6 @@ and private slot (p: Printer) (s: IRArrowSlot) : unit =
     | SVal t -> p.Out "v"; ty p t
 
 and private indexType (p: Printer) (ix: IRIndexType) : unit =
-    p.RequireFields typeof<IRIndexType> 8
     p.Out ("{x" + string (p.IdxNumber ix.Id) + ";r" + string ix.Rank + ";e")
     expr p ix.Extent
     p.Out (";" + Blade.StableKey.text ix.Symmetry + ";" + Blade.StableKey.text ix.Tag + ";" + Blade.StableKey.text ix.Kind
@@ -231,7 +250,6 @@ and private expr (p: Printer) (e: IRExpr) : unit =
     | IRMatch (scrut, cases) ->
         p.Out "match("; expr p scrut
         for c in cases do
-            p.RequireFields typeof<IRMatchCase> 3
             p.Out "|"; pattern p c.Pattern; p.Out " when "
             (match c.Guard with Some g -> expr p g | None -> p.Out "-")
             p.Out " -> "; expr p c.Body
@@ -246,7 +264,7 @@ and private expr (p: Printer) (e: IRExpr) : unit =
     // Refused: array-producing, deferred, effectful, provider, pool, grouping,
     // linear-algebra and statement forms -- none is admitted into a pure scalar
     // tile kernel today; if one ever reaches here the task is not cached.
-    | IRArrayLit _ | IRIndex _ | IRSlice _ | IRCurry _ | IRTupleCons _ | IRTupleDecons _
+    | IRArrayLit _ | IRIndex _ | IRCurry _ | IRTupleCons _ | IRTupleDecons _
     | IRBeginPoolScope _ | IRReleasePools _ | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _
     | IRComposeApply _ | IRBind _ | IRParallel _ | IRFusion _ | IRChoice _ | IRFallback _ | IRArrayProduct _
     | IRComposeObj _ | IRComposeMeth _ | IRCompose _ | IRFunctorMap _ | IRPure _ | IRCompute _ | IRReynolds _
@@ -255,10 +273,10 @@ and private expr (p: Printer) (e: IRExpr) : unit =
     | IRGroupBucket _ | IRSegments _ | IRSegmentsGrid _ | IRUngroupGrid _ | IRUngroupRows _ | IRUngroup _
     | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _ | IRStack _
     | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _
-    | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _
-    | IRSubset _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRUnseededSeed _ | IRNonEmptySeed _
+    | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _ | IRSubset _
+    | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRUnseededSeed _ | IRNonEmptySeed _
     | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
-    | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssign _ | IRForRange _
+    | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _
     | IRBreakIf _ | IRReplayRow _ ->
         raise (TileKeyRefused $"a `{caseName (Blade.Nullness.boxed e) typeof<IRExpr>}` node is not keyed")
 
@@ -267,15 +285,23 @@ let private callable (p: Printer) (n: int) (c: IRCallable) : unit =
     p.Out ("\nf" + string n + "(")
     c.Params |> List.iteri (fun i prm ->
         p.Out ((if i > 0 then "," else "") + "v" + string (p.Bind prm.VarId) + "#" + string prm.Index + ":")
-        ty p prm.Type)
-    p.Out ") -> "; ty p c.RetType; p.Out " = "; expr p c.Body
+        ty p prm.Type
+        // the lengths its written type states (a parameter without one prints as it always did)
+        for s in prm.Stated do
+            p.Out ("!" + (s.Path |> List.map string |> String.concat ".") + "/" + string s.Axis + "=" + string s.Length))
+    p.Out ")"
+    // `where repro` fixes the operations of the body: its bits may differ from the same body's without it
+    if c.IsRepro then p.Out " repro"
+    p.Out " -> "; ty p c.RetType; p.Out " = "; expr p c.Body
 
 /// The exact text of a tiled task, or why it cannot be keyed exactly.
 let taskText (callables: IRId -> IRCallable option) (bindingOf: IRId -> IRBinding option)
              (kernel: IRCallable) (arity: int) (coiter: bool) (outType: IRType) : Result<string, string> =
+    match unplacedFields () with
+    | (_ :: _) as fields -> Error $"""the key does not print {String.concat ", " fields}"""
+    | [] ->
     let p = Printer(callables, bindingOf)
     try
-        p.RequireFields typeof<IRParam> 4
         p.Out ("arity=" + string arity + ";coiter=" + (if coiter then "true" else "false") + ";out=")
         ty p outType
         ignore (p.FuncNumber kernel)

@@ -1,0 +1,10 @@
+// TEST: An unseeded fold over a run-time range with an omp licence, and beside a stored array
+// Gap G536: a licence changes no value here (integers), and a stored operand of
+// an outer product is read cell by cell: a = 0 + 1 + 2; over i < 3 and
+// ys = [10, 20], b = 2 * (0 + 1 + 2) + 3 * 30.
+let n = Int64(floor(3.5))
+let ys: Array<Int64 like Idx<2>> = [10, 20]
+let a = reduce(method_for(0..n) <@> lambda(i) where omp(i: 1) -> Int64(i), (+))
+let b = reduce(method_for(0..n, ys) <@> lambda(i, y) -> Int64(i) + y, (+), axes = 2)
+// EXPECT: a = 3
+// EXPECT: b = 96

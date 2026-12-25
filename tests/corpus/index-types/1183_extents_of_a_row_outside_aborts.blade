@@ -1,0 +1,8 @@
+// TEST: The extents of a row outside the array abort (aborts)
+// Gap G797: the compiled lanes answered 3 from the type and dropped the check of k.
+// ABORT: BL8006
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let k = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+
+let G: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+let r = extents(G(k))

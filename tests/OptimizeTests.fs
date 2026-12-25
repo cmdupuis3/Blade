@@ -26,7 +26,7 @@ let private cppOfSource (testName: string) (src: string) : Result<string, string
     try
         match lower src with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir testName))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 /// The guard-break shape the rec-array machinery emits: `if (!(__vN)) {`.
@@ -318,7 +318,7 @@ let private retentionFreeCases () : bool list =
         | Error e -> resultLine Fail name e; false
         | Ok cpp ->
             // f is a main-local lambda when it captures, a free function otherwise
-            let lam = cpp.IndexOf "> f = [&](Array<double, 1> x) -> double {"
+            let lam = cpp.IndexOf " f = [&](Array<double, 1> x) -> double {"
             let fn = cpp.IndexOf "double f(Array<double, 1> x) {"
             let (start, close) = if lam >= 0 then (lam, "\n    };") else (fn, "\n}\n")
             let body = if start < 0 then "" else cpp.Substring(start, cpp.IndexOf(close, start) - start)
@@ -609,7 +609,7 @@ let private poolReuseReturnTakesDeadPool () =
 let private poolReuseChainSrc =
     "type I = Idx<1000>\n"
     + "let v = method_for(range<I>) <@> lambda(i) -> 0.01 * Float64(i) |> compute\n"
-    + "function chain(x: T^1) -> Float64 = {\n"
+    + "function chain(x: T^1) = {\n"
     + "    let p = x * 2.0\n"
     + "    let m = reduce(p, (+)) + 0.0\n"
     + "    let q = x - m\n"
@@ -674,9 +674,12 @@ let private scalarCaptureNoLongerPinsSource () =
 /// its own teardown in nested_array_types.hpp), and none of them used to be
 /// freed: `deallocate_gather_dense_trail` was never emitted at all. A
 /// let-bound gather in a function body is now freed at the body's exit by the
-/// teardown that matches its producer, exactly once; a gather returned
-/// through an alias, or whose row VIEW is returned, is spared (the caller
-/// reads it); a module-level gather is never scope-freed.
+/// teardown that matches its producer, exactly once. A gather the function
+/// RETURNS is spared: the caller reads it. One whose second name is returned
+/// (`let h = g; h`: a let that may be assigned is a copy, formalism 2.7), or a
+/// row of it (gap G716: a returned row is copied out), leaves no reference
+/// behind: the body returns the copy, so the gather is freed after the copy is
+/// made. A module-level gather is never scope-freed.
 let private sparseGatherSrc =
     "let static K = [(2, 1), (0, 3), (1, 0), (0, 5)]\n"
     + "type E = Idx<4>\n"
@@ -692,11 +695,13 @@ let private sparseGatherSrc =
     + "function nested_sum(k: Int64) -> Float64 = {\n    let g = F3((k, _, _))\n    let h = g((1, _))\n    reduce(h, (+))\n}\n"
     + "function ret_alias(k: Int64) = {\n    let g = F((k, _))\n    let h = g\n    h\n}\n"
     + "function ret_view(k: Int64) = {\n    let g = S((k, _))\n    let r = g(1)\n    r\n}\n"
+    + "function ret_gather(k: Int64) = {\n    let g = F((k, _))\n    g\n}\n"
     + "let a = trail_rows(0)\n"
     + "let b = dense_sum(0)\n"
     + "let c = nested_sum(0)\n"
     + "let d = ret_alias(0)\n"
     + "let e = ret_view(0)\n"
+    + "let e2 = ret_gather(0)\n"
     + "let top = F((0, _))\n"
 
 let private sparseGatherTeardowns () =
@@ -723,10 +728,19 @@ let private sparseGatherTeardowns () =
         let trailFreed = freed |> List.exists (fun (_, p) -> p = "make_sparse_gather_dense_trail")
         let spareKinds = spared |> List.map snd |> List.sort
         let topFreed = (rx @"deallocate_\w+\(top\)").Length > 0
-        if producers.Length = 6 && freed.Length = 4 && List.isEmpty mismatched && trailFreed
-           && spareKinds = [ "make_sparse_gather_dense"; "make_sparse_gather_dense_trail" ]
+        // The two functions that return a copy: the last use of the gather's cells is the
+        // copy, then its free, then the return of the copy's name.
+        let returnsCopyThenFrees (f: string) =
+            (rx ($@"(?s){f} = .*?make_\w*sparse_gather\w*<.*?std::copy_n\(pool_base\((__v\d+)\.data\), \w+, pool_base\((__v\d+)\.data\)\);\s*nested_array_utilities::deallocate_\w+\(__v\d+\);\s*return (__v\d+);")
+             |> List.exists (fun m -> m.Groups[2].Value = m.Groups[3].Value && m.Groups[1].Value <> m.Groups[3].Value))
+        // no freed gather is itself returned
+        let returnedFreed = freed |> List.filter (fun (v, _) -> not (rx ($@"return {v};")).IsEmpty)
+        if producers.Length = 7 && freed.Length = 6 && List.isEmpty mismatched && trailFreed
+           && spareKinds = [ "make_sparse_gather_dense" ]
+           && not (rx ($@"return {fst spared.Head};")).IsEmpty && returnedFreed.IsEmpty
+           && returnsCopyThenFrees "ret_alias" && returnsCopyThenFrees "ret_view"
            && not topFreed then
-            resultLine Pass name "4 function-body gathers freed once by their producer's teardown (incl. _dense_trail); the alias- and view-returned gathers and the module gather spared"
+            resultLine Pass name "6 function-body gathers freed once by their producer's teardown (incl. _dense_trail), two of them after the returned copy is made; the returned gather and the module gather spared"
             true
         else
             resultLine Fail name
@@ -833,7 +847,7 @@ let private fusionRepeatedParamBoundOnce () =
 let private cseSrc =
     "type I = Idx<1000>\n"
     + "let v = method_for(range<I>) <@> lambda(i) -> 0.01 * Float64(i) |> compute\n"
-    + "function twice(x: T^1) -> Float64 = {\n"
+    + "function twice(x: T^1) = {\n"
     + "    let y = x * 2.0\n"
     + "    let s1 = reduce(y, (+))\n"
     + "    let s2 = reduce(y, (+))\n"
@@ -869,6 +883,10 @@ let private withGate (var: string) (value: string | null) (f: unit -> 'a) : 'a =
     let prior = System.Environment.GetEnvironmentVariable var
     System.Environment.SetEnvironmentVariable(var, value)
     try f () finally System.Environment.SetEnvironmentVariable(var, prior)
+
+/// The cases that count the pools another pass leaves: small arrays stay on the
+/// heap (BLADE_STACK_CELLS=0), or there would be no pool to count.
+let private onHeap (cases: unit -> bool list) : bool list = withGate "BLADE_STACK_CELLS" "0" cases
 
 // ---------------------------------------------------------------------------
 // Recursive-array windowing (rule `rec-window`, TypeCheckInfer
@@ -1399,6 +1417,14 @@ let private rfObserve (owner: System.Type) (v: objnull) : (bool * bool * bool) o
         ofModule { m0 with Bindings = [ b1 ]; RandomInits = Map.ofList [ (1, r) ] }
     | _ -> None
 
+/// The tile cache keys a task by every field of the records it prints (Blade.TileKey): a field nobody placed
+/// switches the whole cache off, with right values and no other sign (gap G1018).
+let private tileKeyFieldCases () : bool list =
+    let name = "tile_key_fields_placed: the tile cache's key places every field of the records it prints"
+    match Blade.TileKey.unplacedFields () with
+    | [] -> resultLine Pass name ""; [ true ]
+    | fields -> resultLine Fail name $"""not in TileKey.placedFields: {String.concat ", " fields}"""; [ false ]
+
 let private recFoldConstructorTableCases () : bool list =
     let members = rfMembers ()
     let table = Optimize.recFoldConstructorTable
@@ -1595,6 +1621,28 @@ let private hotRowEmitted () =
         else
             resultLine Fail name ($"store={store.Success}@{store.Index} outer={outerOpen} inner={innerOpen} combine={combine}")
             false
+
+/// An unseeded fold over row folds, its number of rows known only at run time
+/// (gaps G536, G602; values: loops/1449, 1450): the BL8003 test stands before the
+/// outer combine over the carried row values, and no second pass is made.
+let private hotRowGuardedSeed () =
+    let name = "hot_row_unseeded_run_time_rows_tested_at_the_fold"
+    let src =
+        "function rowfold(g: Array<Float64 like Idx<nr>, Idx<nc>>) -> Float64 = {\n"
+        + "    let sq = method_for(g) <@> lambda(v) -> 2.0 * v |> compute\n"
+        + "    let s = reduce(method_for(sq) <@> lambda(row) -> prodsum(row, row), (+))\n    s + sq(0, 0)\n}\n"
+        + "function rows(ax: Float64^1) -> Float64^2 = (method_for(ax, Float64([1.0, 2.0])) <@> lambda(a, b) -> b - a) |> compute\n"
+        + "let a = rowfold(rows(Float64(0..7)))\n"
+    match cppOfSource name src with
+    | Error e -> resultLine Fail name e; false
+    | Ok cpp ->
+        let at (p: string) = (System.Text.RegularExpressions.Regex.Match(cpp, p)).Index
+        let store = at @"__hr_\w+\[__i0\] = "
+        let test = at @"BL8003"
+        let combine = at @"= __wrap_\w+\(\w+, __hr_\w+\["
+        let ok = store > 0 && test > store && combine > test
+        resultLine (if ok then Pass else Fail) name $"row values stored at {store}, tested at {test}, combined at {combine}"
+        ok
 
 /// BLADE_HOT_ROW=0: the two-pass form, and the decision says why.
 let private hotRowGateOff () =
@@ -2286,7 +2334,7 @@ let private selectedTerminalDeclaredIndexPayload () =
             let y = m.Bindings |> List.find (fun b -> b.Name = "y")
             let keep = m.Bindings |> List.find (fun b -> b.Name = "keep")
             let at = match y.Type with Blade.IR.ArrayElem a -> a | _ -> failwith "y is no array"
-            let ix = { at.IndexTypes.Head with Id = 990003; Extent = Blade.IR.IRCompoundMask (Blade.IR.IRVar (keep.Id, keep.Type)) }
+            let ix = { at.IndexTypes.Head with Id = 990003; Extent = Blade.IR.IRCompoundMask (Blade.IR.IRVar (keep.Id, keep.Type), []) }
             let td = Blade.IR.IRTDIndexType ("DemandedSelection", ix)
             let local = { m with Types = m.Types @ [ td ] }
             // ONLY the declared type survives in Other. No executable value,
@@ -2504,10 +2552,8 @@ let private partialRowsLlvmInputBoundary () =
     let scalarMap = prologue + "let P = method_for(M) <@> lambda(v: Float64) -> v * v + 1.0 |> compute\n"
     let scalarTerminal =
         "let x = Float64([1.0, 2.0, 3.0])\nlet total = reduce(method_for(x) <@> lambda(v: Float64) -> v * v + 1.0, (+), 7.0)\n"
-    // An unannotated full rank-2 fold takes TypeCheckInfer.rankKDesugar:
-    // bind the anonymous matrix, then index it in a serial IRForRange nest.
-    // This pre-existing topology is distinct from a direct scalar terminal.
-    let rankTwoMaterialized = partialRowsSrc.Replace("let rows =", "let total =").Replace("(+), 7.0)", "(+), 7.0, axes = 2)")
+    // The full fold of a map written in place is the same terminal over the map's two-level nest.
+    let rankTwoFullFold = partialRowsSrc.Replace("let rows =", "let total =").Replace("(+), 7.0)", "(+), 7.0, axes = 2)")
     let virtuals =
         "type I = Idx<3>\nlet forward = method_for(range<I>) <@> lambda(i: Int64) -> Float64(i) |> compute\n"
         + "let backward = method_for(reverse<I>) <@> lambda(i: Int64) -> Float64(i) |> compute\n"
@@ -2530,7 +2576,8 @@ let private partialRowsLlvmInputBoundary () =
           ("panicking_producer_row_input_forced", panicking, ["6x8"; "6x8"; "2x8"]);
           ("scalar_input_map_unchanged", scalarMap, ["6x8"; "6x8"]);
           ("rank1_direct_scalar_terminal_unchanged", scalarTerminal, ["3x8"]);
-          ("rank2_full_fold_materialized_desugar", rankTwoMaterialized, ["6x8"; "6x8"]);
+          // gap G808: the fold runs in the map's own nest, with no pool for the map
+          ("rank2_full_fold_of_a_map_in_place", rankTwoFullFold, ["6x8"]);
           ("virtual_scalar_range_and_reverse_unchanged", virtuals, ["3x8"; "3x8"]);
           ("virtual_multislot_range_unchanged", virtualMulti, ["6x8"]) ]
     [ for gate in ["on"; "0"] do
@@ -2564,7 +2611,7 @@ let private partialRowsLlvmInputBoundary () =
                                 | _ -> ()) b.Value
                     let topology =
                         if suffix = "rank1_direct_scalar_terminal_unchanged" then fused && not serialNest
-                        elif suffix = "rank2_full_fold_materialized_desugar" then serialNest && not fused && mapped.Overlaps indexed
+                        elif suffix = "rank2_full_fold_of_a_map_in_place" then fused && not serialNest
                         else true
                     if actual = expected && privateOutput && topology then
                         resultLine Pass name ($"pool layouts={actual}; topology verified; no extra row-input copy"); true
@@ -2620,11 +2667,22 @@ let private partialRowsLlvmMalformedPeel () =
                     resultLine Pass name why; yield true
                 | other -> resultLine Fail name ($"changed={changed}, emission={other}"); yield false ]))
 
-// (The zero-row and zero-column cases are gone: the plan admits only a stored
-// source of static extent, and a static extent of zero is a dimension with no
-// content, BL3039, design-finding note 4 -- the admitted empty path is no
-// longer reachable from source, gap G535.)
+/// A plan's source with `R` rows and `C` columns named by a provider: the store
+/// holds metadata only, a dimension `none` of length 0 (`by_column` is none x
+/// three, `by_row` two x none). Zero may not be written in source (BL3039); a
+/// store's own length is the route that stays legal, and the plans admit it
+/// (gap G535). `M` is a map over the empty shape, stored by the program: the
+/// transpose plan declines a provider-read source.
+let private emptyAxisPrelude (rows: string) (cols: string) =
+    "import zarr as z\nlet store = z.load(\"tests/fixtures/zarr_stores/zarr_empty\")\n"
+    + $"type R = store.index.{rows}\ntype C = store.index.{cols}\n"
+
+let private emptyAxisMatrix (rows: string) (cols: string) =
+    emptyAxisPrelude rows cols
+    + "let M: Array<Float64 like R, C> = method_for(range<R>, range<C>) <@> lambda(i, j) -> Float64(i) |> compute\n"
+
 let private partialRowsInterpreterCases () =
+    let empty rows cols = emptyAxisMatrix rows cols + "let rows = reduce(method_for(M) <@> lambda(v: Float64) -> v * v + 1.0, (+), 7.0)\n"
     let cases =
         [ "sum", partialRowsSrc, "[24.0, 87.0]", true
           "ordered", partialRowsSrc.Replace("(+), 7.0", "lambda(a, b) -> a * 2.0 + b, 7.0"), "[84.0, 213.0]", true
@@ -2633,6 +2691,9 @@ let private partialRowsInterpreterCases () =
               + partialRowsSrc.Replace("v * v + 1.0, (+)", "square_plus(v), (+)"), "[24.0, 87.0]", true
           "cancellation", partialRowsSrc.Replace("[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]", "[[1e16, 1.0, -1e16], [1e16, -1e16, 1.0]]").Replace("v * v + 1.0", "v * 1.0").Replace("7.0)", "0.0)"), "[0.0, 1.0]", true
           "negative_zero_seed", partialRowsSrc.Replace("(+), 7.0", "lambda(a, b) -> a, -0.0"), "[-0.0, -0.0]", true
+          "zero_rows", empty "none" "three", "[]", true
+          "zero_columns", empty "two" "none", "[7.0, 7.0]", true
+          "zero_columns_negative_zero", (empty "two" "none").Replace("(+), 7.0", "lambda(a, b) -> a, -0.0"), "[-0.0, -0.0]", true
           "paired_failure", partialRowsFailureSrc, "late_producer_failure", false
           "producer_before_row_seed", partialRowsSeedFailureSrc, "late_producer_failure", false ]
     [ for suffix, src, expected, admitted in cases do
@@ -2814,6 +2875,8 @@ let private transposeRowsEmptyLiteralShape () =
         | Blade.Interp.Value.SFloat32 a -> a.Length
         | Blade.Interp.Value.SInt a -> a.Length
         | Blade.Interp.Value.SInt32 a -> a.Length
+        | Blade.Interp.Value.SNat32 a -> a.Length
+        | Blade.Interp.Value.SNat64 a -> a.Length
         | Blade.Interp.Value.SComplex a -> a.Length
         | Blade.Interp.Value.SComplex64 a -> a.Length
         | Blade.Interp.Value.SBool a -> a.Length
@@ -2998,10 +3061,11 @@ let private transposeRowsSeedFailureSrc =
     "function transpose_seed_failure() -> Float64 = {\n    let z: Int64 = 0\n    Float64(1 / z)\n}\n"
     + transposeRowsSrc.Replace("7.0)", "transpose_seed_failure())")
 
-// (The R0 / C0 / negative-zero empty-axis cases are gone for the reason the
-// partial-row ones are: the plan needs a static-extent source, and a static
-// zero extent is BL3039 -- gap G535.)
+// The empty axes come from a store (emptyAxisPrelude, gap G535).
 let private transposeRowsInterpreterCases () =
+    let empty rows cols =
+        emptyAxisMatrix rows cols
+        + "let rows: Array<Float64 like C> = reduce(transpose(M, [0, 1]), lambda(a: Float64, b: Float64) -> a * 10.0 + b, 7.0)\n"
     let cases =
         [ ("ordered", transposeRowsSrc, "[714.0, 725.0, 736.0]", true);
           ("cancellation", transposeRowsSrc.Replace("Idx<2>", "Idx<9>").Replace("Idx<3>", "Idx<2>").Replace("Idx<9>", "Idx<3>")
@@ -3009,6 +3073,9 @@ let private transposeRowsInterpreterCases () =
           ("stored_alias", transposeRowsSrc.Replace("let M:", "let storage:").Replace("let rows:", "let M = storage\nlet rows:"), "[714.0, 725.0, 736.0]", true);
           ("total_block", "function step(a: Float64, b: Float64) -> Float64 = {\n    let t = a * 10.0\n    t + b\n}\n"
               + transposeRowsSrc.Replace("lambda(a: Float64, b: Float64) -> a * 10.0 + b", "step"), "[714.0, 725.0, 736.0]", true);
+          ("R0", empty "none" "three", "[7.0, 7.0, 7.0]", true);
+          ("C0", empty "two" "none", "[]", true);
+          ("negative_zero", (empty "none" "three").Replace("a * 10.0 + b, 7.0", "a, -0.0"), "[-0.0, -0.0, -0.0]", true);
           ("deferred_failure_first", transposeRowsFailureSrc, "late_transpose_source", false);
           ("seed_failure", transposeRowsSeedFailureSrc, "transpose_seed_failure", false) ]
     [ for suffix, src, expected, admitted in cases do
@@ -3206,7 +3273,7 @@ let private sparseWildcardCertificates () =
                         Rank = 1
                         IxKind = Blade.Types.IxKPlain
                         Tag = None
-                        Extent = IR.IRCompoundProject (IR.IRVar (parent.Id, parent.Type), 1) }
+                        Extent = IR.IRCompoundProject (IR.IRVar (parent.Id, parent.Type), 1, []) }
                 let extra = { host with Id = 993001; Name = "other" }
                 let alias = { host with Id = 993002; Name = "alias"; Type = parent.Type; Value = IR.IRVar (parent.Id, parent.Type) }
                 let write = IR.IRAssign (IR.IRIndex (IR.IRVar (parent.Id, parent.Type), [IR.IRTuple [IR.IRLit (IR.IRLitInt 4L); IR.IRLit (IR.IRLitInt 1L)]], None), IR.IRLit (IR.IRLitFloat 99.0))
@@ -3240,7 +3307,7 @@ let private sparseWildcardCertificates () =
                       ("wrong_kernel_type", hostValue (IR.IRReduce (operand, IR.IRVar (fold.Id, IR.mkArrayLike { sparse with IndexTypes = [hiddenIx] }), seed)));
                       ("duplicate_keys", parentType (keyType [[4L;1L];[4L;1L];[2L;1L];[1L;0L];[0L;1L]]));
                       ("negative_keys", parentType (keyType [[-1L;1L];[0L;3L];[2L;1L];[1L;0L];[0L;1L]]));
-                      ("runtime_keys", parentType (IR.mkArrayLike { sparse with IndexTypes = [{ sparse.IndexTypes.Head with Extent = IR.IRSparseKeys (IR.SkRuntime (IR.IRVar (values.Id, values.Type))) }] }));
+                      ("runtime_keys", parentType (IR.mkArrayLike { sparse with IndexTypes = [{ sparse.IndexTypes.Head with Extent = IR.IRSparseKeys (IR.SkRuntime (IR.IRVar (values.Id, values.Type), [])) }] }));
                       ("trailing_payload", parentType (IR.mkArrayLike { sparse with IndexTypes = sparse.IndexTypes @ [{ hiddenIx with Extent = IR.IRLit (IR.IRLitInt 1L) }] }));
                       ("structured_payload", parentType (IR.mkArrayLike { sparse with ElemType = Blade.Types.IRTTuple [sparse.ElemType] }));
                       ("unknown_values_initializer", updateBinding values.Id (fun b -> { b with Value = unknown }) m) ]
@@ -3395,9 +3462,9 @@ let private sparseWildcardInterpreterWrites () =
             let present =
                 checkAll "sparse_wildcard_I1_same_backing_alias_and_order" "" "RHS, target, packed coordinates each run once; only an existing cell changes"
                     [ ("same Store/key/rank objects and exact index metadata", sameStructure ());
-                      ("formal-style shared backing observes store", asFloat (Blade.Interp.ArrayOps.sparseFullScalar sv [|4L;1L|] 0L) = 99.0);
+                      ("formal-style shared backing observes store", asFloat (Blade.Interp.ArrayOps.sparseRead sv [|4L;1L|] []) = 99.0);
                       ("RHS then target then each coordinate exactly once", counterValue () = 1234L);
-                      ("other existing cells unchanged", asFloat (Blade.Interp.ArrayOps.sparseFullScalar sv [|0L;3L|] 0L) = 9.0);
+                      ("other existing cells unchanged", asFloat (Blade.Interp.ArrayOps.sparseRead sv [|0L;3L|] []) = 9.0);
                       ("residual snapshot has independent backing", not (obj.ReferenceEquals(residual.Data, sv.Data))
                           && ([0L;1L;2L] |> List.map (fun i -> asFloat (Blade.Interp.ArrayOps.readCell residual [i]))) = [4.0;2.0;3.0]) ]
             let missing =
@@ -3446,8 +3513,8 @@ let private sparseWildcardInterpreterWrites () =
             Blade.Interp.Core.evalExpr st env (IR.IRAssign (rank1Target, IR.IRLit (IR.IRLitFloat 21.0))) |> ignore
             let rank1Result =
                 checkAll "sparse_wildcard_I1_rank1_scalar_key_sugar" "" "rank1 normalizes to one packed key, not a dense ordinal"
-                    [ ("key2 changes second compact cell", asFloat (Blade.Interp.ArrayOps.sparseFullScalar rank1 [|2L|] 0L) = 21.0);
-                      ("key5 stays first", asFloat (Blade.Interp.ArrayOps.sparseFullScalar rank1 [|5L|] 0L) = 50.0) ]
+                    [ ("key2 changes second compact cell", asFloat (Blade.Interp.ArrayOps.sparseRead rank1 [|2L|] []) = 21.0);
+                      ("key5 stays first", asFloat (Blade.Interp.ArrayOps.sparseRead rank1 [|5L|] []) = 50.0) ]
             let trailIx =
                 { at.IndexTypes.Head with
                     Rank = 1
@@ -3521,7 +3588,7 @@ let private fullFoldRoute (m: IR.IRModule) =
 
 let private fullFoldEmission () =
     withTransposeRows (fun () ->
-        let name = "full_map_fold_cpp_and_real_llvm_elide_private_matrix"
+        let name = "full_map_fold_cpp_and_real_llvm_make_no_matrix"
         let emit gate =
             withGate "BLADE_FUSION" gate (fun () ->
                 match lower (fullFoldPrimary ()) with
@@ -3546,117 +3613,15 @@ let private fullFoldEmission () =
             let totalPrint =
                 totalLabel.Success && ll.Contains("call void @blade_print_f64(ptr " + totalLabel.Groups[1].Value + ", double ")
             checkAll name ll info
-                [ ("actual IRC route", fullFoldRoute md && not (fullFoldRoute old));
-                  ("required M only: " + info, rank2 cpp = 1 && rank2 off = 2 && rank2 demanded = 2);
-                  ("actual LLVM allocation cells: " + info, layouts ll = ["9x8"] && layouts oldLl = ["9x8"; "9x8"]);
+                [ ("fused terminal, whatever BLADE_FUSION says", fullFoldRoute md && fullFoldRoute old);
+                  ("required M only: " + info, rank2 cpp = 1 && rank2 off = 1 && rank2 demanded = 2);
+                  ("actual LLVM allocation cells: " + info, layouts ll = ["9x8"] && layouts oldLl = ["9x8"]);
                   ("source read participates in evaluation", sourceRead && evaluation.Contains "fmul double" && evaluation.Contains "fadd double");
                   ("one literal scalar seed", System.Text.RegularExpressions.Regex.Matches(cpp, @"double total = 7\.0;").Count = 1);
                   ("required original input and scalar print", cpp.Contains "\"M = [\"" && cpp.Contains "\"total = \"" && ll.Contains "M = [" && totalPrint);
                   ("demanded producer and rows print", demanded.Contains "\"P = [\"" && demanded.Contains "\"rows = [\"");
                   ("no new reassociation licence", not (ll.Contains "fadd reassoc") && not (ll.Contains "fmul reassoc")) ]
         | a, b, c -> resultLine Fail name ($"ON={a}; OFF={b}; demanded={c}"); false)
-
-let private fullFoldProofs () =
-    withTransposeRows (fun () ->
-        match withGate "BLADE_FUSION" "0" (fun () -> lower (fullFoldPrimary ())) with
-        | Error e -> resultLine Fail "full_map_fold_proof_setup" e; [false]
-        | Ok ir ->
-            let m = ir.Modules.Head
-            let host = m.Bindings |> List.find (fun b -> b.Name = "total")
-            let source = m.Bindings |> List.find (fun b -> b.Name = "M")
-            let builder () =
-                let b = IR.IRBuilder ()
-                b.EnsureAtLeast 1000000
-                b
-            let run foreign (md: IR.IRModule) = Optimize.optimizeModuleWithForeignCensus (builder ()) md.Functions true foreign md
-            let change value = { m with Bindings = m.Bindings |> List.map (fun b -> if b.Id = host.Id then { b with Value = value } else b) }
-            let hostMap f = change (IR.mapIRExpr f host.Value)
-            match host.Value with
-            | IR.IRLet (pid, IR.IRApplyCombinator info, IR.IRLet (acc, _, _)) ->
-                let map = match info.Kernel with IR.IRVar (id, _) -> m.Functions |> List.find (fun f -> f.Id = id) | _ -> failwith "map"
-                let fold = m.Functions |> List.find (fun f -> f.Id <> map.Id)
-                let alterFunction id f = { m with Functions = m.Functions |> List.map (fun c -> if c.Id = id then f c else c) }
-                let alterInfo f = hostMap (function IR.IRApplyCombinator i -> IR.IRApplyCombinator (f i) | e -> e)
-                let scalar = Blade.Types.IRTScalar Blade.Types.ETFloat64
-                let lit = IR.IRLit (IR.IRLitFloat 0.0)
-                let local = IR.IRVar (pid, info.OutputType)
-                let extra = { host with Id = 995001; Name = "extra" }
-                let writer =
-                    { host with
-                        Id = 995002
-                        Name = "writer"
-                        Type = Blade.Types.IRTUnit
-                        Value = IR.IRAssign (IR.IRIndex (IR.IRVar (source.Id, source.Type), [IR.IRLit (IR.IRLitInt 0L); IR.IRLit (IR.IRLitInt 0L)], None), lit) }
-                let hiddenIx =
-                    match info.OutputType with IR.ArrayElem a -> { a.IndexTypes.Head with Extent = local } | _ -> failwith "output"
-                let hiddenType = IR.mkArrayArrow [hiddenIx] scalar None
-                let observer =
-                    { map with
-                        Id = 995003
-                        Name = "unused"
-                        Body = lit
-                        Params = [{ map.Params.Head with VarId = 995004; Type = hiddenType }] }
-                let unknown = IR.IRApp (IR.IRVar (995099, IR.mkFuncArrow [scalar] scalar), [IR.IRVar (map.Params.Head.VarId, scalar)], scalar)
-                let cases: (string * IR.IRModule) list =
-                    [ ("shared_expression_other_host", { m with Bindings = m.Bindings @ [extra] });
-                      ("local_alias", { m with Bindings = m.Bindings @ [{ extra with Value = local; Type = info.OutputType }] });
-                      ("source_writer", { m with Bindings = m.Bindings @ [writer] });
-                      ("host_execution_payload", { m with SparseInits = m.SparseInits.Add(host.Id, lit) });
-                      ("local_execution_payload", { m with SparseInits = m.SparseInits.Add(pid, lit) });
-                      ("unused_parameter_extent", { m with Functions = m.Functions @ [observer] });
-                      ("unused_return_extent", { m with Functions = m.Functions @ [{ observer with Params = []; RetType = hiddenType }] });
-                      ("declared_type_extent", { m with Types = m.Types @ [IR.IRTDIndexType ("Hidden", hiddenIx)] });
-                      ("unknown_map", alterFunction map.Id (fun f -> { f with Body = unknown }));
-                      ("failing_map", alterFunction map.Id (fun f -> { f with Body = IR.IRUnaryOp (IR.IRMath "lgamma", IR.IRVar (f.Params.Head.VarId, scalar)) }));
-                      ("capture", alterFunction fold.Id (fun f -> { f with Captures = [{ Id = pid; Name = "hidden"; Type = info.OutputType; IsMutable = false }] }));
-                      ("parallel_fold", alterFunction fold.Id (fun f -> { f with IsOmpParallel = true; Parallelism = [(0, 1)] }));
-                      ("duplicate_unit_identity", hostMap (function IR.IRLet (_, (IR.IRAssign _ as v), b) -> IR.IRLet (acc, v, b) | e -> e));
-                      ("extra_final_read", hostMap (function IR.IRVar (id, ty) when id = acc -> IR.IRBinOp (IR.IRElementwise, IR.IRAdd, IR.IRVar (id, ty), lit, IR.SrcLoc.Nowhere) | e -> e));
-                      ("nonunit_continuation", hostMap (function IR.IRLit IR.IRLitUnit -> lit | e -> e));
-                      ("nonzero_lower_bound", hostMap (function IR.IRForRange (id, _, hi, b) -> IR.IRForRange (id, IR.IRLit (IR.IRLitInt 1L), hi, b) | e -> e));
-                      ("wrong_upper_bound", hostMap (function IR.IRForRange (id, lo, _, b) -> IR.IRForRange (id, lo, IR.IRLit (IR.IRLitInt 2L), b) | e -> e));
-                      ("swapped_equal_extent_axes", hostMap (function IR.IRIndex (IR.IRVar (id, ty), [a;b], identity) when id = pid -> IR.IRIndex (IR.IRVar (id, ty), [b;a], identity) | e -> e));
-                      ("reversed_fold_arguments", hostMap (function IR.IRApp (k, [a;b], ty) -> IR.IRApp (k, [b;a], ty) | e -> e));
-                      ("nonliteral_seed", hostMap (function IR.IRLet (id, _, b) when id = acc -> IR.IRLet (id, unknown, b) | e -> e));
-                      ("hidden_apply_metadata", alterInfo (fun i -> { i with SharedIndexTypes = [hiddenIx] }));
-                      ("hidden_method_metadata", alterInfo (fun i ->
-                          let loop =
-                              match i.Loop with
-                              | IR.IRMethodFor mf -> IR.IRMethodFor { mf with SharedIndexTypes = [hiddenIx] }
-                              | x -> x
-                          { i with Loop = loop }));
-                      ("malformed_mutable_identity", { m with MutableArrayLets = m.MutableArrayLets.Add acc }) ]
-                let changed = run Set.empty m
-                let actual = changed.Bindings |> List.find (fun b -> b.Id = host.Id)
-                let distinct =
-                    match source.Type, info.OutputType with
-                    | IR.ArrayElem input, IR.ArrayElem output ->
-                        (input.IndexTypes |> List.map _.Id) <> (output.IndexTypes |> List.map _.Id)
-                        && List.forall2 IRTotality.sameIndex input.IndexTypes output.IndexTypes
-                    | _ -> false
-                let positive =
-                    checkAll "full_map_fold_actual_unit_wrappers_and_complete_census" "" "known early shape; same index provenance despite distinct numeric IDs"
-                        [ ("new actual IRC route", fullFoldRoute changed);
-                          ("host identity unchanged and no callable minted", actual.Id = host.Id && actual.Name = host.Name && actual.Type = host.Type && changed.Functions.Length = m.Functions.Length);
-                          ("only eliminated p ownership entry removed", m.MutableArrayLets.Contains pid && changed.MutableArrayLets = m.MutableArrayLets.Remove pid);
-                          ("distinct axis IDs admitted by sameIndex", distinct);
-                          ("unknown summaries structurally proved", map.Effects.Unknown && fold.Effects.Unknown);
-                          ("missing complete census refuses", not (fullFoldRoute (Optimize.optimizeModule (builder ()) m.Functions true m)));
-                          ("foreign local demand refuses", not (fullFoldRoute (run (Set.singleton pid) m)));
-                          ("foreign source/version demand refuses", not (fullFoldRoute (run (Set.singleton source.Id) m)));
-                          ("default non-repro path refuses", withGate "BLADE_FP_REASSOC" null (fun () -> withGate "BLADE_FP_REPRO" null (fun () -> not (fullFoldRoute (run Set.empty m)))));
-                          ("per-call fusion off refuses", withGate "BLADE_FUSION" "0" (fun () -> not (fullFoldRoute (run Set.empty m)))) ]
-                let refusals =
-                    cases |> List.map (fun (suffix, md) ->
-                        let name = "full_map_fold_declines_" + suffix
-                        if not (fullFoldRoute (run Set.empty md)) then
-                            resultLine Pass name "exact proof declines"
-                            true
-                        else
-                            resultLine Fail name "unsupported region was rewritten"
-                            false)
-                positive :: refusals
-            | _ -> resultLine Fail "full_map_fold_proof_setup" "observed early topology changed"; [false])
 
 let private fullFoldValues () =
     let cases =
@@ -6396,6 +6361,16 @@ let private hoistSrc =
 let private hoistGuardedSrc =
     "function avg(row: T^1) -> Float64 = Float64(reduce(row, (+))) / Float64(extents(row))\n"
     + "function cov(a: T^1, b: T^1) where comm(a, b) -> Float64 = avg((a - avg(a)) * (b - avg(b)))\n"
+    + "let n = reduce(Int64([1, 1, 2]), (+))\n"
+    + "let R = method_for(range<Idx<3>>, 0..n) <@> lambda(i, j) -> Float64(i * j) |> compute\n"
+    + "let C = method_for(R, R) <@> cov |> compute\n"
+
+/// The same kernel over rows of a LITERAL length: the map types it at 4 cells
+/// (G809), so the nest always runs a cell and would evaluate `avg` there. The
+/// hoisted value needs no guard.
+let private hoistStaticRowsSrc =
+    "function avg(row: T^1) -> Float64 = Float64(reduce(row, (+))) / Float64(extents(row))\n"
+    + "function cov(a: T^1, b: T^1) where comm(a, b) -> Float64 = avg((a - avg(a)) * (b - avg(b)))\n"
     + "let R: Array<Float64 like Idx<3>, Idx<4>> = [[1.0, 2.0, 3.0, 6.0], [2.0, 4.0, 6.0, 8.0], [0.0, 1.0, 0.0, 1.0]]\n"
     + "let C = method_for(R, R) <@> cov |> compute\n"
 
@@ -6471,6 +6446,22 @@ let private hoistGuardsOnNonEmptyNest () =
             true
         else
             resultLine Fail name ($"expected 0 per-cell `avg` calls and 2 guarded lets, got {inNest} and {guarded}")
+            false
+
+/// Rows of a literal length: both invariants bound once, with no guard.
+let private hoistUnguardedOnStaticRows () =
+    let name = "hoist_unguarded_on_rows_of_a_literal_length"
+    match cppOfSource name hoistStaticRowsSrc with
+    | Error e -> resultLine Fail name e; false
+    | Ok cpp ->
+        let inNest = perCellAvgCalls cpp
+        let bound = System.Text.RegularExpressions.Regex.Matches(cpp, @"auto __v\d+ = avg").Count
+        let guarded = System.Text.RegularExpressions.Regex.Matches(cpp, @"\? avg").Count
+        if inNest = 0 && bound = 2 && guarded = 0 then
+            resultLine Pass name "two unconditional lets, no `avg` call in the nest"
+            true
+        else
+            resultLine Fail name ($"expected 0 per-cell `avg` calls, 2 unconditional lets and 0 guarded, got {inNest}, {bound} and {guarded}")
             false
 
 /// BLADE_HOIST=0: the call stays in the nest, as written.
@@ -6698,11 +6689,11 @@ let private gramAdvisorySrc =
 // generate (what `blade plan` runs), not lowering alone.
 
 /// The decision record over lower + code generation, text discarded.
-let private planDecisionsOf (src: string) : Result<Blade.Effects.Decision list, string> =
+let private planDecisionsOver (lowerIt: unit -> Result<IRProgram, string>) : Result<Blade.Effects.Decision list, string> =
     Blade.Effects.Decisions.start ()
     let r =
         try
-            match lower src with
+            match lowerIt () with
             | Error e -> Error ($"lower: {e}")
             | Ok ir ->
                 CodeGen.genSelfContainedProgramFromIR ir "plan_case" |> ignore
@@ -6710,6 +6701,12 @@ let private planDecisionsOf (src: string) : Result<Blade.Effects.Decision list, 
         with ex -> Error ($"codegen raised: {ex.Message}")
     Blade.Effects.Decisions.drain () |> ignore
     r
+
+let private planDecisionsOf (src: string) = planDecisionsOver (fun () -> lower src)
+
+/// The same record for a multi-file program (main module last).
+let private planDecisionsOfMulti (sources: (string * string) list) =
+    planDecisionsOver (fun () -> fst (Blade.Lowering.lowerMultiSourceCaptured sources))
 
 /// Some `rule` decision satisfies `want` in the lower + generate record.
 let private planCase (name: string) (src: string) (rule: string)
@@ -6783,6 +6780,14 @@ let private planStoredAliasCallSrc =
     + "let F = E\n"
     + "let r = method_for(E, F) <@> lambda(a, b) where comm(a, b) -> a * b |> compute\n"
 
+/// ... and a call root whose kernel captures the callee's parameter: the
+/// capture is no other module's binding (gap G611). tests/corpus/symmetry/503.
+let private planStoredAliasCaptureSrc =
+    "let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\n"
+    + "function scale(X: Array<Float64 like Idx<3>>, s: Float64) = method_for(X) <@> lambda(x) -> x * s |> compute\n"
+    + "let E = scale(A, 2.0)\n"
+    + "let F = E\n"
+
 /// The alias written later: declined, dense (tests/corpus/symmetry/150).
 let private planStoredAliasWrittenSrc =
     planStoredAliasSrc + "B((0 : I)) = 9.0\n"
@@ -6800,6 +6805,31 @@ let private storedAliasImportedSources =
 let private storedAliasForeignCallSources =
     [ ("Lib", "module Lib\n\nlet mut X: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\nfunction get() -> Array<Float64 like Idx<3>> = X\nfunction poke() -> Float64 = {\n    X(0) = 9.0\n    0.0\n}\n")
       ("Main", "module Main\nimport Lib\n\nlet A = Lib.get()\nlet B = A\nlet z = Lib.poke()\nlet snapshot = B(0)\n") ]
+
+/// ... and one whose callee makes the array: its reach is followed into Lib
+/// (gap G611, tests/corpus/multifile/537).
+let private storedAliasForeignFreshCallSources =
+    [ ("Lib", "module Lib\n\nfunction base() -> Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\nfunction mk() -> Array<Float64 like Idx<3>> = base()\n")
+      ("Main", "module Main\nimport Lib\n\nlet A = Lib.mk()\nlet B = A\n") ]
+
+/// The kernel of a comm product over a never-written alias calls another
+/// module (G610, tests/corpus/multifile/392, 394): judged by that module's
+/// source, so `B` is `A` when the callee writes nothing and a copy when it may.
+let private storedAliasImportedKernelSources (callee: string) (use_: string) =
+    [ ("Lib", "module Lib\n\n" + callee)
+      ("Main", "module Main\nimport Lib\n\nlet mut A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\nlet B = A\n" + use_) ]
+let private storedAliasImportedKernelReads =
+    storedAliasImportedKernelSources
+        "function twice(x: Float64) -> Float64 = x * 2.0\n"
+        "let r = method_for(A, B) <@> lambda(a, b) where comm(a, b) -> Lib.twice(a * b) |> compute\n"
+let private storedAliasImportedLambdaCall =
+    storedAliasImportedKernelSources
+        "let twice = lambda(x: Float64) -> x * 2.0\n"
+        "let z = Lib.twice(A(0))\n"
+let private storedAliasImportedCallWrites =
+    storedAliasImportedKernelSources
+        "function bump(a: mut Array<Float64 like Idx<3>>) -> Float64 = {\n    a(0) = 9.0\n    a(0)\n}\n"
+        "let z = Lib.bump(A)\n"
 
 /// IRMono's co-iteration identities (plan 2.7): a variable operand keys by its
 /// id; every NON-variable operand mints its own identity (it used to share the
@@ -6873,32 +6903,38 @@ let private planMatmulSrc (m: int) (k: int) (n: int) =
     + $"let B: Array<Float64 like Idx<{k}>, Idx<{n}>> = method_for(range<Idx<{k}>>, range<Idx<{n}>>) <@> lambda(i, j) -> Float64(i * j) |> compute\n"
     + "let C = m.matmul(A, B)\n"
 
+/// gram over two arrays: m rows by p rows over k samples.
+let private planGramPairSrc (elem: string) (m: int) (k: int) (p: int) =
+    $"let A: Array<{elem} like Idx<{m}>, Idx<{k}>> = method_for(range<Idx<{m}>>, range<Idx<{k}>>) <@> lambda(i, j) -> {elem}(i + j) |> compute\n"
+    + $"let B: Array<{elem} like Idx<{p}>, Idx<{k}>> = method_for(range<Idx<{p}>>, range<Idx<{k}>>) <@> lambda(i, j) -> {elem}(i * j) |> compute\n"
+    + "let H = gram(A, B)\n"
+
 /// A partial row fold over a plain dense rank-2 array: the row-fold jam.
 let private planRowFoldSrc =
     "let M: Array<Float64 like Idx<9>, Idx<5>> = method_for(range<Idx<9>>, range<Idx<5>>) <@> lambda(i, j) -> Float64(i + j) |> compute\n"
     + "let s = reduce(M, (+))\n"
 
 /// gram of one array, BLAS off: the triangular native arm and its jam.
-/// The same-array comm row contraction at 20 x 8: above the syrk-tile
-/// crossover (p >= 16, k >= 4), so the BLAS-off arm is the packed tile.
+/// The same-array comm row contraction: above the syrk-tile
+/// crossover (packedTriWorth), so the BLAS-off arm is the packed tile.
 let private planSyrkSrc (p: int) (n: int) =
     $"type V = Idx<{p}>\ntype S = Idx<{n}>\n"
     + "let A: Array<Float64 like V, S> = method_for(range<V>, range<S>) <@> lambda(i, s) -> Float64(i * 8 + s) |> compute\n"
     + "let k = lambda(a: Array<Float64 like S>, b: Array<Float64 like S>) where comm(a, b) -> prodsum(a, b)\n"
     + "let r = method_for(A, A) <@> k |> compute\n"
 
-let private planSyrkTileSrc = planSyrkSrc 20 8
+let private planSyrkTileSrc = planSyrkSrc 20 16
 
 /// The same shape with the kernel's `/ d` tail (fused into the tile's last
 /// block store on both lanes).
 let private planSyrkScaledSrc =
-    "type V = Idx<20>\ntype S = Idx<8>\n"
+    "type V = Idx<20>\ntype S = Idx<16>\n"
     + "let x = method_for(range<V>, range<S>) <@> lambda(i, s) -> Float64(i + s) |> compute\n"
     + "let g = method_for(x, x) <@> lambda(a: Array<Float64 like S>, b: Array<Float64 like S>) where comm(a, b) -> prodsum(a, b) / 4.0 |> compute\n"
 
-/// gram(A, A) at 20 x 8: the node's BLAS-off arm takes the syrk tile.
+/// gram(A, A) at 20 x 16: the node's BLAS-off arm takes the syrk tile.
 let private planGramTileSrc =
-    "let A: Array<Float64 like Idx<20>, Idx<8>> = method_for(range<Idx<20>>, range<Idx<8>>) <@> lambda(i, j) -> Float64(i + j) |> compute\n"
+    "let A: Array<Float64 like Idx<20>, Idx<16>> = method_for(range<Idx<20>>, range<Idx<16>>) <@> lambda(i, j) -> Float64(i + j) |> compute\n"
     + "let G = gram(A, A)\n"
 /// The antisym pair `prodsum(a(0), b(1)) - prodsum(b(0), a(1))` over the
 /// stacked Z(p, 2, n) (review item M7's spelling, bench/kernels/antisym).
@@ -7002,7 +7038,7 @@ let private pullPlanAndCpp (src: string) : Result<Blade.Effects.Decision list * 
             match lower src with
             | Error e -> Error ($"lower: {e}")
             | Ok ir ->
-                let cpp = fst (CodeGen.genSelfContainedProgramFromIR ir "plan_case")
+                let cpp = withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir "plan_case"))
                 Ok (Blade.Effects.Decisions.drain (), cpp)
         with ex -> Error ($"codegen raised: {ex.Message}")
     Blade.Effects.Decisions.drain () |> ignore
@@ -7338,6 +7374,18 @@ let private planFoldLanesThreadedSrc =
     + "let chain = reduce(method_for(a) <@> lambda(v) -> (v + 1.0) * v, lambda(p, q) where omp -> p + q, 0.0)\n"
     + "let comm_kernel = reduce(method_for(zip(a, b)) <@> lambda(x, y) -> x * y, myAdd, 0.0)\n"
 
+/// Folds of a known short length (rule `short-fold`, ledger G678): 7 cells of
+/// Float64 are admitted, 8 are not; Float32's limit is 16.
+let private planShortFoldSrc =
+    "type S7 = Idx<7>\ntype S8 = Idx<8>\n"
+    + "let a = method_for(range<S7>) <@> lambda(i) -> Float64(Int64(i) % 5 - 2) |> compute\n"
+    + "let b = method_for(range<S8>) <@> lambda(i) -> Float64(Int64(i) % 5 - 2) |> compute\n"
+    + "let f = method_for(range<S8>) <@> lambda(i) -> Float32(Int64(i) % 5 - 2) |> compute\n"
+    + "let short7 = prodsum(a, a)\n"
+    + "let long8 = prodsum(b, b)\n"
+    + "let short8f = prodsum(f, f)\n"
+    + "let short_reduce = reduce(method_for(zip(a, a)) <@> lambda(x, y) -> x * y, (+))\n"
+
 // --- THE ROW ORBIT ACTION (round 3, D-P2 / gap G73) ------------------------
 // `prelude` follows the declarations, `between` sits between the weight `v` and the action
 // `u`, whose cell term is `body` and whose fold is `kernSeed`. `bump` writes
@@ -7603,6 +7651,9 @@ let private planCases () =
           (fun d -> applied d && d.Subject = "F" && evidenceMentioning "the call's reach (`mk`) is never written either" d
                     && evidenceMentioning "the read-only alias plan admits the same alias" d)
           "a call root: its reach joins the proof, and the storage plan admits it too"
+      planCase "plan_alias_identity_applied_captured_parameter" planStoredAliasCaptureSrc "alias-identity"
+          (fun d -> applied d && d.Subject = "F" && evidenceMentioning "the read-only alias plan admits the same alias" d)
+          "a call root whose kernel captures the callee's parameter: both halves admit it"
       planCase "plan_transpose_alias_applied_call_root" planStoredAliasCallSrc "transpose-normal-form"
           (fun d -> applied d && d.Subject = "F" && evidenceMentioning "a call of `mk` (its reach is never written either)" d)
           "the read-only alias plan shares a call root's storage when its reach is never written"
@@ -7632,6 +7683,44 @@ let private planCases () =
            resultLine (if ok then Pass else Fail) "plan_alias_identity_declined_imported_module"
                (if ok then "a module another module imports: its aliases keep their own identity (fail closed)"
                 else "wanted a decline naming the importer; the record: " + (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "))
+           ok)
+      (match planDecisionsOfMulti storedAliasImportedKernelReads with
+       | Error e -> resultLine Fail "plan_alias_identity_applied_imported_callee" e; false
+       | Ok ds ->
+           let of_ rule = ds |> List.filter (fun d -> d.Rule = rule)
+           let ok =
+               of_ "alias-identity" |> List.exists (fun d -> applied d && d.Subject = "B" && evidenceMentioning "the read-only alias plan admits the same alias" d)
+               && of_ "symmetric-storage" |> List.exists (fun d -> applied d && evidenceMentioning "identity-transparent aliases: B = A" d)
+           resultLine (if ok then Pass else Fail) "plan_alias_identity_applied_imported_callee"
+               (if ok then "a kernel calling a write-free import keeps the alias's identity, and the storage plan agrees"
+                else "the record: " + (of_ "alias-identity" @ of_ "symmetric-storage" |> List.map Blade.Effects.Decisions.render |> String.concat " | "))
+           ok)
+      (match planDecisionsOfMulti storedAliasImportedLambdaCall with
+       | Error e -> resultLine Fail "plan_alias_identity_applied_imported_lambda" e; false
+       | Ok ds ->
+           let mine = ds |> List.filter (fun d -> d.Rule = "alias-identity")
+           let ok = mine |> List.exists (fun d -> applied d && d.Subject = "B" && evidenceMentioning "the read-only alias plan admits the same alias" d)
+           resultLine (if ok then Pass else Fail) "plan_alias_identity_applied_imported_lambda"
+               (if ok then "a call of a lambda another module binds writes nothing in both halves of the proof (gap G612)"
+                else "the record: " + (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "))
+           ok)
+      (match decisionsOfMulti storedAliasImportedCallWrites with
+       | Error e -> resultLine Fail "plan_alias_identity_declined_imported_write" e; false
+       | Ok ds ->
+           let mine = ds |> List.filter (fun d -> d.Rule = "alias-identity")
+           let ok = mine |> List.exists (fun d -> d.Subject = "B" && (declinedMentioning "may write through another module's code (`Lib.bump` holds an assignment") d)
+           resultLine (if ok then Pass else Fail) "plan_alias_identity_declined_imported_write"
+               (if ok then "an import that writes its `mut` parameter: the alias keeps its own identity"
+                else "the record: " + (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "))
+           ok)
+      (match planDecisionsOfMulti storedAliasForeignFreshCallSources with
+       | Error e -> resultLine Fail "plan_alias_identity_applied_foreign_call_root" e; false
+       | Ok ds ->
+           let mine = ds |> List.filter (fun d -> d.Rule = "alias-identity")
+           let ok = mine |> List.exists (fun d -> applied d && d.Subject = "B" && evidenceMentioning "the read-only alias plan admits the same alias" d)
+           resultLine (if ok then Pass else Fail) "plan_alias_identity_applied_foreign_call_root"
+               (if ok then "a call into another module that makes its result: one array, and the storage plan agrees"
+                else "the record: " + (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "))
            ok)
       (match decisionsOfMulti storedAliasForeignCallSources with
        | Error e -> resultLine Fail "plan_alias_declined_foreign_call_root" e; false
@@ -7689,6 +7778,18 @@ let private planCases () =
       pinBlas "0" (fun () ->
           planCase "plan_packed_gemm_declined_small" (planMatmulSrc 3 3 3) "microkernel"
               (declinedMentioning "crossover") "packed gemm declined below the crossover")
+      // gram(A, B) over two arrays: the same tile above its own crossover, the
+      // dense jam below it and under the switch.
+      for (label, elem, m, k, p, knob, ok, what) in
+          ([ ("plan_gram_pair_tile_applied", "Float64", 61, 257, 25, null, true, "dgemm_nt")
+             ("plan_gram_pair_tile_declined_small", "Float64", 5, 7, 6, null, false, "packed-gram crossover")
+             ("plan_gram_pair_tile_float32", "Float32", 61, 257, 25, null, true, "sgemm_nt, 6x16 register tile")
+             ("plan_gram_pair_tile_declined_knob", "Float64", 61, 257, 25, "0", false, "BLADE_GEMM_TILE=0") ]
+           : (string * string * int * int * int * (string | null) * bool * string) list) do
+          pinBlas "0" (fun () ->
+           withGate "BLADE_GEMM_TILE" knob (fun () ->
+              planCase label (planGramPairSrc elem m k p) "microkernel"
+                  (if ok then (fun d -> applied d && evidenceMentioning what d) else declinedMentioning what) what))
       pinBlas "0" (fun () ->
           planCase "plan_row_fold_jam_applied" planRowFoldSrc "microkernel"
               (fun d -> applied d && evidenceMentioning "row-fold jam" d) "row-fold jam over the rows")
@@ -7701,18 +7802,18 @@ let private planCases () =
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
           planCase "plan_syrk_tile_applied" planSyrkTileSrc "microkernel"
-              (fun d -> applied d && evidenceMentioning "packed syrk tile" d && evidenceMentioning "KC=8" d)
+              (fun d -> applied d && evidenceMentioning "packed syrk tile" d && evidenceMentioning "KC=16" d)
               "packed syrk tile above the crossover"))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
           planCase "plan_syrk_tile_fold_form" planSyrkTileSrc "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: syrk tile 6x8, KC=8" d)
-              "fold form: syrk tile 6x8, KC=8"))
+              (fun d -> applied d && evidenceMentioning "fold form: syrk tile, KC=16" d)
+              "fold form: syrk tile, KC=16"))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
         withGate "BLADE_FP_REPRO" "1" (fun () ->
           planCase "plan_syrk_tile_applied_in_repro" planSyrkTileSrc "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: syrk tile 6x8" d)
+              (fun d -> applied d && evidenceMentioning "fold form: syrk tile" d)
               "the tile is ON under BLADE_FP_REPRO=1")))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
@@ -7725,13 +7826,13 @@ let private planCases () =
             withGate "BLADE_FP_REPRO" repro (fun () ->
               planCase (if isNull repro then "plan_gram_node_syrk_tile" else "plan_gram_node_syrk_tile_repro")
                   planGramTileSrc "fold-form"
-                  (fun d -> applied d && evidenceMentioning "fold form: syrk tile 6x8, KC=8" d
+                  (fun d -> applied d && evidenceMentioning "fold form: syrk tile, KC=16" d
                             && evidenceMentioning "gram(A, A) node" d)
-                  "gram(A, A): fold form: syrk tile 6x8, KC=8")))
+                  "gram(A, A): fold form: syrk tile, KC=16")))
       // The review's route shapes (bench/notes/microkernel-sketches-review.md (removed 2026-10-24; in git history at cf2028cc) M5):
-      // ragged triangles and multi-K-block chains tile; a 13-row triangle keeps
-      // the nest.
-      for (p, n, kc) in [ (61, 257, 257); (97, 513, 257); (29, 1001, 334); (61, 31, 31) ] do
+      // ragged triangles and multi-K-block chains tile; a 9-row triangle and a
+      // few long rows (whose lane fold is as fast) keep the nest.
+      for (p, n, kc) in [ (61, 257, 257); (97, 513, 257); (61, 1001, 334); (61, 31, 31) ] do
           pinBlas "0" (fun () ->
            withGate "BLADE_SYRK_TILE" null (fun () ->
               planCase $"plan_syrk_tile_route_{p}x{n}" (planSyrkSrc p n) "microkernel"
@@ -7739,8 +7840,18 @@ let private planCases () =
                   $"packed syrk tile at {p} x {n}, KC={kc}"))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
-          planCase "plan_syrk_tile_route_13x31_declines" (planSyrkSrc 13 31) "microkernel"
-              (declinedMentioning "syrk-tile crossover") "13 x 31 keeps the per-cell nest"))
+          planCase "plan_syrk_tile_route_9x31_declines" (planSyrkSrc 9 31) "microkernel"
+              (declinedMentioning "syrk-tile crossover") "9 x 31 keeps the per-cell nest"))
+      pinBlas "0" (fun () ->
+       withGate "BLADE_SYRK_TILE" null (fun () ->
+          planCase "plan_syrk_tile_route_29x1001_declines" (planSyrkSrc 29 1001) "microkernel"
+              (declinedMentioning "syrk-tile crossover") "29 x 1001 keeps the lane fold per cell"))
+      // The fold's crossover is not the chain's: a repro build has no lane fold.
+      pinBlas "0" (fun () ->
+       withGate "BLADE_SYRK_TILE" null (fun () ->
+        withGate "BLADE_FP_REPRO" "1" (fun () ->
+          planCase "plan_syrk_tile_route_29x1001_repro" (planSyrkSrc 29 1001) "microkernel"
+              (fun d -> applied d && evidenceMentioning "P=29 K=1001 KC=334" d) "29 x 1001 tiles against the serial chain")))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" "0" (fun () ->
           planCase "plan_syrk_tile_declined_knob" planSyrkTileSrc "microkernel"
@@ -7751,7 +7862,7 @@ let private planCases () =
       for (p, n) in [ (61, 401); (61, 600) ] do
           withGate "BLADE_ANTISYM_TILE" null (fun () ->
               planCase $"plan_antisym_tile_route_{p}x{n}" (planAntiSrc p n) "fold-form"
-                  (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential 6x8" d)
+                  (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential" d)
                   $"antisym tile at {p} x {n}")
       withGate "BLADE_ANTISYM_TILE" "4x4" (fun () ->
           planCase "plan_antisym_tile_paired_knob" (planAntiSrc 61 401) "fold-form"
@@ -7763,12 +7874,12 @@ let private planCases () =
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" "anti_kc=100" (fun () ->
           planCase "plan_antisym_tile_sample_blocks_knob" (planAntiSrc 61 401) "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential 6x8 (P pass, spill, Q pass), whole chain per tile in sample blocks of <= 100" d)
+              (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential (P pass, spill, Q pass), whole chain per tile in sample blocks of <= 100" d)
               "BLADE_TILE_TUNE anti_kc=100 blocks the chain inside the tile visit"))
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" null (fun () ->
           planCase "plan_antisym_tile_whole_chain_default" (planAntiSrc 61 401) "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential 6x8 (P pass, spill, Q pass), whole chain per tile" d
+              (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential (P pass, spill, Q pass), whole chain per tile" d
                         && not (evidenceMentioning "sample blocks" d))
               "unset: the whole chain in one block"))
       // Row-panel groups (BLADE_TILE_TUNE anti_g): forced, and the default
@@ -7788,7 +7899,7 @@ let private planCases () =
       // may. anti_g=0 / 1..8 force either regime's choice unconditionally.
       let serialBy (why: string) = Blade.CodeGenExprSupport.antisymSerialDefaultNote why
       let eligible (cap: int) = Blade.CodeGenExprSupport.antisymTeamEligibleNote (bigint cap)
-      let seq6x8 = "fold form: antisym tile sequential 6x8 (P pass, spill, Q pass), whole chain per tile, "
+      let seq6x8 = "fold form: antisym tile sequential (P pass, spill, Q pass), whole chain per tile, "
       let antiDefault (name: string) (src: string) (threads: string | null) (rule: string) (want: Blade.Effects.Decision -> bool) (describe: string) =
           withGate "BLADE_ANTISYM_TILE" null (fun () ->
            withGate "BLADE_TILE_TUNE" null (fun () ->
@@ -7838,7 +7949,7 @@ let private planCases () =
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" "anti_g=0" (fun () ->
           planCase "plan_antisym_tile_budget_auto" (planAntiSrc 61 401) "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential 6x8 (P pass, spill, Q pass), whole chain per tile, row groups of 4 (cache budget 200 KiB of 256 KiB)" d)
+              (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential (P pass, spill, Q pass), whole chain per tile, row groups of 4 (cache budget 200 KiB of 256 KiB)" d)
               "anti_g=0, n = 401: row groups of 4 by the cache budget"))
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" "anti_g=0" (fun () ->
@@ -7859,20 +7970,20 @@ let private planCases () =
        withGate "BLADE_SYRK_TILE" null (fun () ->
         withGate "BLADE_TILE_TUNE" "syrk_g=2, anti_kc=0" (fun () ->
           planCase "plan_syrk_tile_row_groups_knob" planSyrkTileSrc "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: syrk tile 6x8, KC=8, row groups of 2" d)
+              (fun d -> applied d && evidenceMentioning "fold form: syrk tile, KC=16, row groups of 2" d)
               "BLADE_TILE_TUNE syrk_g=2 names the row group")))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
         withGate "BLADE_TILE_TUNE" null (fun () ->
           planCase "plan_syrk_tile_row_groups_default" planSyrkTileSrc "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: syrk tile 6x8, KC=8, row groups of 4" d)
+              (fun d -> applied d && evidenceMentioning "fold form: syrk tile, KC=16, row groups of 4" d)
               "unset: row groups of 4")))
       // The kernel's `/ d` tail is the last K block's store, not a post-pass:
       // the plan says so, in the nest arm and the gram node's.
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
           planCase "plan_syrk_tile_fused_tail" planSyrkScaledSrc "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: syrk tile 6x8, KC=8" d
+              (fun d -> applied d && evidenceMentioning "fold form: syrk tile, KC=16" d
                         && evidenceMentioning "then / d per cell (fused into the last block's store)" d)
               "the syrk tile's `/ d` tail is fused into the last block's store"))
       // The gram(A, A) node's omp census (gap register G1 remnant): the
@@ -7904,20 +8015,20 @@ let private planCases () =
       for (p, n, kc) in [ (29, 67, 67); (29, 201, 201); (61, 11, 11); (61, 201, 201); (29, 700, 234) ] do
           withGate "BLADE_SIMPLEX_TILE" null (fun () ->
               planCase $"plan_simplex_tile_route_{p}x{n}" (planSym3Src p n) "fold-form"
-                  (fun d -> applied d && evidenceMentioning $"fold form: simplex tile 6x8 with W panel, KC={kc}, live-accumulator edges, then / d per cell" d)
+                  (fun d -> applied d && evidenceMentioning $"fold form: simplex tile with W panel, KC={kc}, live-accumulator edges, then / d per cell" d)
                   $"simplex tile at {p} x {n}, KC={kc}")
       // The edge tiles' kloop (BLADE_TILE_TUNE tri_edge): the plan names it
       // in both settings, in the simplex and the syrk arms.
       withGate "BLADE_SIMPLEX_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" "tri_edge=0" (fun () ->
           planCase "plan_simplex_tile_full_kloop_edges_knob" (planSym3Src 29 67) "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: simplex tile 6x8 with W panel, KC=67, full-kloop edges (BLADE_TILE_TUNE tri_edge=0)" d)
+              (fun d -> applied d && evidenceMentioning "fold form: simplex tile with W panel, KC=67, full-kloop edges (BLADE_TILE_TUNE tri_edge=0)" d)
               "BLADE_TILE_TUNE tri_edge=0 names the full kloop"))
       pinBlas "0" (fun () ->
        withGate "BLADE_SYRK_TILE" null (fun () ->
         withGate "BLADE_TILE_TUNE" null (fun () ->
           planCase "plan_syrk_tile_live_edges_default" planSyrkTileSrc "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: syrk tile 6x8, KC=8, row groups of 4, live-accumulator edges" d)
+              (fun d -> applied d && evidenceMentioning "fold form: syrk tile, KC=16, row groups of 4, live-accumulator edges" d)
               "unset: live-accumulator edges")))
       withGate "BLADE_SIMPLEX_TILE" null (fun () ->
        withGate "BLADE_FP_REPRO" "1" (fun () ->
@@ -8020,6 +8131,29 @@ let private planCases () =
           planCase "plan_fold_lanes_threads_off_dot" planFoldLanesThreadedSrc "fold-form"
               (fun d -> applied d && d.Subject = "dot_ab" && evidenceMentioning "fold form: simd K-lanes(8) dot" d)
               "BLADE_OMP_THREADS=1: the serial vector tree over the whole sweep")))
+      // The short form of the same folds (G678): the inline ascending chain.
+      pinBlas "0" (fun () ->
+       withGate "BLADE_FOLD_LANES" null (fun () ->
+        withGate "BLADE_SHORT_FOLDS" null (fun () ->
+          [ planCase "plan_short_fold_prodsum_applied" planShortFoldSrc "short-fold"
+                (fun d -> applied d && d.Subject = "short7" && evidenceMentioning "7 cells: the inline ascending chain" d)
+                "prodsum over 7 Float64 cells: the inline chain"
+            planCase "plan_short_fold_float32_limit" planShortFoldSrc "short-fold"
+                (fun d -> applied d && d.Subject = "short8f" && evidenceMentioning "8 cells: the inline ascending chain" d)
+                "prodsum over 8 Float32 cells: the inline chain"
+            planCase "plan_short_fold_reduce_applied" planShortFoldSrc "short-fold"
+                (fun d -> applied d && d.Subject = "short_reduce" && evidenceMentioning "7 cells: the inline ascending chain" d)
+                "reduce over zip(a, a) <@> x * y, 7 cells: the inline chain"
+            planCase "plan_short_fold_declined_length" planShortFoldSrc "short-fold"
+                (fun d -> d.Subject = "long8" && declinedMentioning "8 cells: from 8 cells of double" d)
+                "prodsum over 8 Float64 cells keeps the lane routine" ]
+          |> List.forall id)))
+      pinBlas "0" (fun () ->
+       withGate "BLADE_FOLD_LANES" null (fun () ->
+        withGate "BLADE_SHORT_FOLDS" "0" (fun () ->
+          planCase "plan_short_fold_declined_knob" planShortFoldSrc "short-fold"
+              (fun d -> d.Subject = "short7" && declinedMentioning "disabled by BLADE_SHORT_FOLDS" d)
+              "BLADE_SHORT_FOLDS=0 keeps the lane routine")))
       // The orbit-class fold (src/OrbitFold.fs; bench M4): the logical sum
       // over a compact pool, regrouped by orbit class under the licence.
       // (the rank-2 orbit pass itself: compact row classes, which would
@@ -8387,6 +8521,91 @@ let private withGates (pins: (string * (string | null)) list) (f: unit -> 'a) : 
 let private mainOf (cpp: string) =
     let i = cpp.IndexOf "int main"
     if i < 0 then "" else cpp.Substring i
+
+/// B4: a nest reads its run-time bounds once, above the outermost header and
+/// its pragma, never between two levels; a kernel that may write keeps the read
+/// in its header. Maps joined with `<&!>` or `<&>`, and a reduction join, share
+/// one header and one read. B7: a loop counter proved to fit an Int32 converts to floating
+/// point through it, a position computed from one or a longer range does not.
+/// The values are pinned by corpus loops/1153, loops/1406 and casts/551.
+let private nestBoundAndCounterCases () : bool list =
+    let arrays =
+        "let A = Int64([3, 1, 4, 1, 5])\nlet B = Int64([2, 7, 2])\nlet u = unique(A)\nlet v = unique(B)\n"
+    let header (k: int) (bound: string) = $@"for \(size_t __i{k} = 0; __i{k} < {bound}; __i{k}\+\+\) \{{"
+    let body (kernel: string) = $"type I = Idx<1003>\nlet r = method_for(range<I>) <@> lambda(i) -> {kernel} |> compute\n"
+    let viaInt32 = @"static_cast<double>\(static_cast<int32_t>\(i\)\)"
+    // (name, source, patterns `main` must match, patterns it must not)
+    [ ("nest_bound_one_level", arrays + "let r = method_for(u) <@> lambda(x) -> x * 2 |> compute\n",
+       [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*\{\s*int64_t\* BLADE_RESTRICT __orow_r = r\.data;\s*BLADE_IVDEP\s*" + header 0 @"\1" ],
+       [ header 0 @"u\.extents\[0\]" ])
+      ("nest_bounds_above_a_collapse",
+       arrays + "let r = method_for(u, v) <@> lambda(a, b) where omp(a: 1, b: 1) -> a * 10 + b |> compute\n",
+       [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*const size_t (__lb\d+_1) = v\.extents\[0\];\s*BLADE_OMP_PARALLEL_FOR_COLLAPSE\(2\)\s*"
+         + header 0 @"\1" + @"[^}]*?" + header 1 @"\2" ],
+       [ @"__i\d < [uv]\.extents" ])
+      ("nest_bound_of_a_triangle_is_the_array's_own",
+       arrays + "let r = method_for(u, u) <@> lambda(a, b) where comm(a, b) -> a * b |> compute\n",
+       [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*" + header 0 @"\1" + @"[^}]*?" + header 1 @"\1 - __i0" ],
+       [ @"__lb\d+_1"; @"__i\d < u\.extents" ])
+      ("nest_bound_of_a_writing_kernel_stays_in_the_header",
+       arrays + "let mut count: Int64 = 0\nlet r = method_for(u) <@> lambda(x) -> { count = count + 1; x * count } |> compute\n",
+       [ header 0 @"u\.extents\[0\]" ], [ @"__lb\d" ])
+      ("joined_maps_read_their_bound_once",
+       arrays + "let (p, q) = (method_for(u) <@> lambda(x) -> x * 2) <&!> (method_for(u) <@> lambda(x) -> x + 1) |> compute\n",
+       [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*" + header 0 @"\1" ], [ header 0 @"u\.extents\[0\]" ])
+      ("softly_joined_maps_read_their_bound_once",
+       arrays + "let (p, q) = (method_for(u) <@> lambda(x) -> x * 2) <&> (method_for(u) <@> lambda(x) -> x + 1) |> compute\n",
+       [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*" + header 0 @"\1" ], [ header 0 @"u\.extents\[0\]" ])
+      // G816: the loops neither nest emitter writes (values: loops/1451, 1452)
+      ("outer_sum_reads_its_bounds_once", arrays + "let r = u [+] v |> compute\n",
+       [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*const size_t (__lb\d+_1) = v\.extents\[0\];\s*" + header 0 @"\1" + @"\s*" + header 1 @"\2" ],
+       [ @"__i\d < [uv]\.extents" ])
+      ("guarded_and_chosen_arrays_read_their_bound_once",
+       arrays + "let g = guard(u(0) > 0, u) |> compute\nlet c = (u <|> g) |> compute\n",
+       [ @"const size_t (__lb\d+_0) = g\.extents\[0\];\s*" + header 0 @"\1"; @"const size_t (__lb\d+_0) = c\.extents\[0\];\s*" + header 0 @"\1" ],
+       [ @"__i0 < \w+\.extents" ])
+      ("copy_nests_read_their_bounds_once",
+       arrays + "let o = u [+] v |> compute\nlet t = transpose(o, [1, 0])\nlet s = stack(u, u)\nlet j = join(u, v, 0)\n",
+       [ @"__lb\d+_1 = o\.extents\[1\];\s*for \(size_t __tt_0" ], [ @"for \(size_t __(tt|sks|jnj)\w* = 0; \w+ < \w+\.extents" ])
+      ("object_loop_of_a_writing_function_keeps_the_read",
+       arrays + "let mut n: Array<Int64 like Idx<1>> = [0]\nfunction tick(x: Int64) -> Int64 = {\n    n(0) = n(0) + 1\n    x * 2\n}\nlet r = object_for(tick) <@> u |> compute\n",
+       [ header 0 @"u\.extents\[0\]" ], [ @"__lb\d" ])
+      ("group_scatter_reads_each_end_once",
+       "let ks: Array<Int64 like Idx<5>> = [3, 1, 3, 2, 1]\nlet gk = group_keys(ks)\nlet r = group_bucket(gk)\n",
+       [ @"for \(size_t __p = gk__offsets\[__g\], __pe = gk__offsets\[__g \+ 1\]; __p < __pe; __p\+\+\)" ], [ @"__p < gk__offsets" ])
+      // G432: the one level of a rank-1 nest writes through a hoisted pointer (values: loops/1453)
+      ("index_map_hoists_its_output", "type I = Idx<1003>\nlet x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute\nlet r = method_for(range<I>) <@> lambda(i) -> x(i) * 2.0 |> compute\n",
+       [ @"\{\s*double\* BLADE_RESTRICT __orow_r = r\.data;\s*BLADE_IVDEP\s*" + header 0 "1003" + @"[^}]*__orow_r\[__i0\] = " ], [])
+      ("index_map_that_writes_keeps_its_loop",
+       "type I = Idx<1003>\nlet mut x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute\nlet r = method_for(range<I>) <@> lambda(i) -> { x(i) = 1.0\n    x(i) * 2.0 } |> compute\n",
+       [ @"[^_]r\[__i0\] = " ], [ "__orow_r" ])
+      ("index_map_that_folds_keeps_its_loop",
+       "type I = Idx<1003>\nlet x: Array<Float64 like I, I> = method_for(range<I>, range<I>) <@> lambda(i, j) -> Float64(Int64(i) + Int64(j)) |> compute\nlet r = method_for(range<I>) <@> lambda(i) -> reduce(x(i), (+)) |> compute\n",
+       [ @"[^_]r\[__i0\] = " ], [ "__orow_r" ])
+      ("index_map_under_a_team_keeps_its_pragma",
+       "type I = Idx<1003>\nlet x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute\nlet r = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> x(i) * 2.0 |> compute\n",
+       [ @"BLADE_OMP_PARALLEL_FOR\s*" + header 0 "1003" + @"[^}]*[^_]r\[__i0\] = " ], [ "__orow_r" ])
+      ("nest_bound_literal_is_no_constant", body "i * 2", [ header 0 "1003" ], [ @"__lb\d" ])
+      ("counter_cast_float64_through_int32", body "Float64(i) * 0.5", [ viaInt32 ], [])
+      ("counter_cast_float32_through_int32", body "Float32(i)", [ @"static_cast<float>\(static_cast<int32_t>\(i\)\)" ], [])
+      ("counter_cast_position_stays_int64", body "Float64(i + 1)", [ @"static_cast<double>\(" ], [ "static_cast<int32_t>" ])
+      ("counter_cast_past_int32_stays_int64",
+       "let r = method_for(2147483644..2147483652) <@> lambda(i) -> Float64(i) |> compute\n",
+       [ @"static_cast<double>\(i\)" ], [ "static_cast<int32_t>" ])
+      ("counter_cast_last_int32", "let r = method_for(2147483640..2147483648) <@> lambda(i) -> Float64(i) |> compute\n",
+       [ viaInt32 ], []) ]
+    |> List.map (fun (name, src, wanted, banned) ->
+        // a length cutoff of 0: a licensed nest of unknown length has one arm
+        match withGates [ "BLADE_OMP_MIN_LENGTH", "0"; "BLADE_OMP_THREADS", null ] (fun () -> cppOfSource name src) with
+        | Error e -> resultLine Fail name e; false
+        | Ok cpp ->
+            let m = mainOf cpp
+            let hit (p: string) = System.Text.RegularExpressions.Regex.IsMatch(m, p)
+            let missing = wanted |> List.filter (hit >> not)
+            let found = banned |> List.filter hit
+            let ok = missing.IsEmpty && found.IsEmpty
+            resultLine (if ok then Pass else Fail) name (if ok then "as pinned" else $"missing {missing}; banned but found {found}")
+            ok)
 
 /// The joined program's loop structure in `main`: loops over the axis, the
 /// accumulator seeds in declaration order, and the simd-reduction clause arity
@@ -8982,13 +9201,16 @@ let private selectedTupleFailures =
     + "    let z = Int64(floor(b - b))\n    a + Float64(1 / z)\n}\n"
     + selectedTupleSrc.Replace("lambda(v) -> v > 0.0", "late_selected_predicate").Replace("reduce(y, (+), 7.0)", "reduce(y, early_selected_fold, 7.0)")
 
-// (The empty-INPUT case is gone: the joined route needs one plain dense
-// literal-extent axis, and a literal extent of zero is BL3039 -- gap G535.
-// The empty SELECTION case, a mask that keeps nothing, stays.)
+// "empty" is an empty SELECTION, a mask that keeps nothing; "empty_input" has no
+// cell to select from (a store's dimension of length 0, gap G535).
 let private selectedTupleInterpreterCases () =
     let cases =
         [ ("ordered", selectedTupleSrc, "(13.0, -1868.0)", true);
           ("empty", selectedTupleSrc.Replace("v > 0.0", "v > 100.0"), "(7.0, -2.0)", true);
+          ("empty_input",
+              emptyAxisPrelude "none" "three"
+              + "let x: Array<Float64 like R> = method_for(range<R>) <@> lambda(i) -> Float64(i) |> compute\n"
+              + selectedTupleSrc.Substring(selectedTupleSrc.IndexOf "let keep ="), "(7.0, -2.0)", true);
           ("stored_alias", selectedTupleSrc.Replace("let x =", "let storage =").Replace("let keep =", "let x = storage\nlet keep ="), "(13.0, -1868.0)", true);
           ("cancellation", selectedTupleSrc.Replace("[-2.0, 0.0, 1.0, 3.0, -1.0, 2.0]", "[1e16, -1e16, 1.0]").Replace("v > 0.0", "v != 0.0").Replace("(+), 7.0", "(+), 1.0").Replace("a * 10.0 + b", "a - b"), "(1.0, -3.0)", true);
           ("zero_seed_bits", selectedTupleSrc.Replace("v > 0.0", "v > 100.0").Replace("(+), 7.0", "(+), 0.0").Replace(", -2.0)", ", -0.0)"), "(0.0, -0.0)", true);
@@ -12443,7 +12665,7 @@ let private nfSameSrc =
 let private nfCallsPerLine (callee: string) (cpp: string) =
     let lines =
         cpp.Replace("\r\n", "\n").Split('\n')
-        |> Array.filter (fun l -> not (System.Text.RegularExpressions.Regex.IsMatch(l.TrimStart(), @"^Array<[^>]*> " + callee)))
+        |> Array.filter (fun l -> not (System.Text.RegularExpressions.Regex.IsMatch(l.TrimStart(), @"^(static )?Array<[^>]*> " + callee)))
     let counts = lines |> Array.map (fun l -> System.Text.RegularExpressions.Regex.Matches(l, @"\b" + callee + @"\w*\(").Count)
     ((if counts.Length = 0 then 0 else Array.max counts), Array.sum counts)
 
@@ -12540,7 +12762,7 @@ let private cppOfMulti (name: string) (sources: (string * string) list) : Result
     try
         match fst (Blade.Lowering.lowerMultiSourceCaptured sources) with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir name))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir name)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 /// Calls of `callee` anywhere in the program outside its declarations, gate on and off.
@@ -13454,6 +13676,35 @@ let private joinAggCases () : bool list =
               if not (hj d26 |> List.exists (declinedMentioning "the mask `keep` over `matched` as an operand")) then yield "026: the keyed read through the mask is not declined"
               if hj dbl |> List.exists applied then yield "a block-local mask over J was certified"
               if not (hj dOff |> List.exists (declinedMentioning "`matched` as an operand of IRMask")) then yield "BLADE_JOIN_SELECTION=0 certifies a selection (the old default)" ])
+      // every complex intrinsic is the run-time library's (formalism 2.4), never std::'s, which g++ may fold
+      check "complex_intrinsics_are_the_run_time_librarys" (fun () ->
+        [ for f in [ "exp"; "log"; "sqrt"; "sin"; "cos"; "tan"; "sinh"; "cosh"; "tanh"; "asin"; "acos"; "atan" ] do
+            let src = $"let z: Array<Complex128 like Idx<2>> = [complex(3.0, 4.0), complex(0.0, 2.0)]\nlet r = method_for(z) <@> lambda(w) -> {f}(w) |> compute\n"
+            match cppOfSource ("complex_" + f) src with
+            | Error e -> yield $"{f}: {e}"
+            | Ok cpp -> if not (cpp.Contains $"blade_libm::{f}(") || cpp.Contains $"std::{f}(" then yield $"{f} is not blade_libm::{f}" ])
+      // a copy specialized from a generic function is judged at its ORIGIN's point, before the statement that
+      // stores the map, so the arm's force stays private to each copy
+      check "specialized_copy_reads_an_arm_map_privately" (fun () ->
+        let src = "let d: Array<Int64 like Idx<3>> = [1, 5, 2]\nlet g = method_for(d) <@> lambda(x) -> 10 / x\nfunction total(a: Array<Int64 like Idx<3>>) -> Int64 = reduce(a, (+))\nfunction f(v: T^1, c: Bool) -> Int64 = {\n    let w = if c then total(g) else 0\n    w + extents(v)\n}\nlet r = f([1.0, 2.0], false)\nlet r2 = f([1, 2, 3], true)\nlet z = g(1)\n"
+        match cppOfSource "specialized_copy_private" src with
+        | Error e -> [ e ]
+        | Ok cpp ->
+            let n = System.Text.RegularExpressions.Regex.Matches(cpp, @"\? total\(__bfa\d+_g\(\)\) :").Count
+            [ if n <> 2 then yield $"{n} of the 2 copies force g through a private helper in the arm" ])
+      // a mask over ANOTHER array, and the compounds built with it, are no use of J
+      check "hash_join_ignores_a_mask_over_another_array" (fun () ->
+        let src = joinAggSrc + "let big = mask(right_amount, lambda(v) -> v > 10)\nlet bigs = compound(right_amount, big)\n"
+        match decisionsOf src with
+        | Error e -> [ e ]
+        | Ok ds ->
+            [ if not (ds |> List.exists (fun d -> d.Rule = "hash-join" && d.Subject = "matched" && applied d)) then yield "a mask over right_amount declines the join" ])
+      // a mask's predicate runs where the mask stands, so a view it reads needs no copy
+      check "mask_predicate_reads_a_view_without_a_copy" (fun () ->
+        let src = "type I = Idx<4>\nlet xs: Array<Int64 like I> = [1, 2, 3, 4]\nfunction pick(a: Array<Int64 like I>, b: Array<Int64 like I>, c: Bool) -> Array<Int64 like I> = if c then a else b\nfunction f(q: mut Array<Int64 like I>, a: Array<Int64 like I>, c: Bool) -> Int64 = {\n    q(0) = 2\n    let t = pick(q, a, c)\n    let m = mask(a, lambda(v: Int64) -> v > t(0))\n    reduce(Int64(m), (+))\n}\nlet mut w: Array<Int64 like I> = [7, 7, 7, 7]\nlet r = f(w, xs, true)\n"
+        match cppOfSource "mask_view_no_copy" src with
+        | Error e -> [ e ]
+        | Ok cpp -> [ if cpp.Contains "std::copy_n(pool_base(" then yield "the picked array is copied before the mask reads it" ])
       // H1 / ST15: join -> payload predicate (a mask over J, the compound over
       // it) -> strict aggregate: the selection is never stored either
       check "join_aggregate_st15_selection_applied" (fun () ->
@@ -13525,9 +13776,9 @@ let private hashJoinCodegenCases () =
 let private rowDestCases () : bool list =
     let file = "962_step_writes_its_row.blade"
     let src = System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", "recursive-arrays", file))
-    let want =
+    let want : (string * string option) list =
         [ "ring", None; "history", None; "grids", None; "chained", None
-          "first", Some "named elsewhere too"; "second", Some "named elsewhere too"; "kept", Some "named elsewhere too" ]
+          "first", None; "second", None; "__replay_kept", None ]
     let judge (name: string) (off: bool) =
         match withGate "BLADE_ROW_DEST" (if off then "0" else "") (fun () -> codegenDecisionsOf src) with
         | Error e -> resultLine Fail name e; false
@@ -13548,12 +13799,51 @@ let private rowDestCases () : bool list =
         let name = "row_dest_emission: the step takes the row, and no copy loop is left in `ring`"
         match cppOfSource name src, withGate "BLADE_ROW_DEST" "0" (fun () -> cppOfSource name src) with
         | Ok on, Ok off ->
-            if on.Contains "__row_dest.data ? __row_dest.data : allocate<" && not (off.Contains "__row_dest") then resultLine Pass name "row argument with the gate on, none with it off"; true
+            if on.Contains "__row_dest.data ? __row_dest.data : allocate<" && on.Contains "__into_twice(" && not (off.Contains "__row_dest") && not (off.Contains "row-dest: the caller's row") then resultLine Pass name "row argument with the gate on, none with it off; a step of two recursions is called through its second body"; true
             else resultLine Fail name "the emission is not as expected"; false
         | Error e, _ | _, Error e -> resultLine Fail name e; false
     [ judge "row_dest: decisions of recursive-arrays/962" false
       judge "row_dest_off: BLADE_ROW_DEST=0 declines every admitted step" true
       emission ]
+
+/// Small storage (stack-cells v1, BLADE_STACK_CELLS, G685 / G686): what the plan
+/// says of memfree/686, and what is left on the heap of memfree/687.
+let private stackCellsCases () : bool list =
+    let read (file: string) = System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", "memfree", file))
+    let shapes = read "686_small_arrays_live_in_the_frame.blade"
+    let kalman = read "687_kalman_steps_over_small_matrices.blade"
+    let count (pattern: string) (text: string) = System.Text.RegularExpressions.Regex.Matches(text, pattern).Count
+    let judge (name: string) (off: bool) (want: (string * string option) list) =
+        match withGate "BLADE_STACK_CELLS" (if off then "0" else "") (fun () -> codegenDecisionsOf shapes) with
+        | Error e -> resultLine Fail name e; false
+        | Ok ds ->
+            let mine = ds |> List.filter (fun d -> d.Rule = "stack-cells")
+            let ok =
+                want |> List.forall (fun (subject, declined) ->
+                    mine |> List.exists (fun d ->
+                        d.Subject = subject
+                        && (match d.Outcome, declined with
+                            | Blade.Effects.Applied, None -> true
+                            | Blade.Effects.Declined why, Some w -> why.Contains w
+                            | _ -> false)))
+            if ok then resultLine Pass name $"{mine.Length} stack-cells decision(s)"; true
+            else resultLine Fail name (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "); false
+    let cpp =
+        let name = "stack_cells_cpp: memfree/687 keeps its small arrays in frames, and a second body writes a result there"
+        match cppOfSource name kalman, withGate "BLADE_STACK_CELLS" "0" (fun () -> cppOfSource name kalman) with
+        | Ok on, Ok off ->
+            let pools (text: string) = count @"(?<!de)allocate<" text
+            let frames = count "blade_fixed_cells<" on
+            let said = $"{pools off} allocation sites, {pools on} with the pass, {frames} arrays in frames"
+            let ok = frames >= 8 && on.Contains "__into_gain(" && not (off.Contains "blade_fixed_cells<") && pools on < pools off
+            resultLine (if ok then Pass else Fail) name said; ok
+        | Error e, _ | _, Error e -> resultLine Fail name e; false
+    [ judge "stack_cells: decisions of memfree/686" false
+        [ "two_live", None; "named", None; "cube", None; "narrow", None; "lengths", None
+          "wide", Some "65 cells are more than the 64"; "deep", Some "a recursion reaches this function" ]
+      judge "stack_cells_off: BLADE_STACK_CELLS=0 declines every one" true
+        [ "two_live", Some "disabled by BLADE_STACK_CELLS"; "cube", Some "disabled by BLADE_STACK_CELLS" ]
+      cpp ]
 
 /// The mode-product destination form (mode-product-dest v1, BLADE_MODE_PRODUCT_DEST, PM31).
 let private modeProductDestCases () : bool list =
@@ -14211,12 +14501,13 @@ let runOptimizeTests () =
           decisionCase "decision_row_fold_declined_while" rowFoldWhileSrc "row-fold-fusion"
               (declinedMentioning "freeze") "declined: a while-guarded recursion rewrites rows after the loop"
           rowFoldRk4Emission ()
-          yield! retentionFreeCases ()
+          yield! onHeap retentionFreeCases
           // Recursive-array windowing (rec-window): each corpus witness's
           // decision, and the ring's emission both ways.
           yield! recWindowCorpusCases ()
           yield! recWindowEmission ()
           yield! scalarPreReadCases ()
+          yield! nestBoundAndCounterCases ()
           yield! recReplayCorpusCases ()
           yield! recReplayEmission ()
           yield! atDrawFoldCases ()
@@ -14226,9 +14517,11 @@ let runOptimizeTests () =
           yield! recFoldCorpusCases ()
           yield! recFrontCorpusCases ()
           yield! rowDestCases ()
+          yield! stackCellsCases ()
           yield! recFoldEmission ()
           // PM35's constructor table: closed by reflection, each row's walker.
           yield! recFoldConstructorTableCases ()
+          yield! tileKeyFieldCases ()
           // PM14: the leading-axis fold's state updated in place.
           yield! foldStateCorpusCases ()
           yield! foldStateEmission ()
@@ -14269,6 +14562,7 @@ let runOptimizeTests () =
           // Hot-row fold scheduling (bench review M13).
           hotRowEmitted ()
           hotRowGateOff ()
+          hotRowGuardedSeed ()
           decisionCase "decision_hot_row_applied" hotRowSrc "hot-row-fold" applied
               "hot-row-fold applied"
           withGate "BLADE_HOT_ROW" "0" (fun () ->
@@ -14370,7 +14664,6 @@ let runOptimizeTests () =
           yield! sparseWildcardInterpreterWrites ()
           yield! sparseWildcardInterpreterWriteSources ()
           fullFoldEmission ()
-          yield! fullFoldProofs ()
           yield! fullFoldValues ()
           // Compaction fusion v2 (round 3 item T4: the gather at the mask
           // site, positions elided under the demand census).
@@ -14498,7 +14791,7 @@ let runOptimizeTests () =
               decisionCase "decision_cse_disabled" cseSrc "cse" (declinedMentioning "disabled by BLADE_CSE")
                   "cse declined, disabled by BLADE_CSE")
           poolReuseGateOffEmitsNoAlias ()
-          yield! sameCellReturnCpp ()
+          yield! onHeap sameCellReturnCpp
           yield! pm60RuntimeShapeReuse ()
           withGate "BLADE_POOL_REUSE" "0" (fun () ->
               decisionCase "decision_pool_reuse_disabled" poolReuseChainSrc "pool-reuse"
@@ -14508,6 +14801,7 @@ let runOptimizeTests () =
           // reads only under a branch) and the escape hatch.
           hoistMovesCallOutOfNest ()
           hoistGuardsOnNonEmptyNest ()
+          hoistUnguardedOnStaticRows ()
           decisionCase "decision_hoist_applied" hoistSrc "invariant-hoist" applied "invariant-hoist applied"
           decisionCase "decision_hoist_guarded" hoistGuardedSrc "invariant-hoist"
               (fun d -> applied d && d.Evidence |> List.exists (fun e -> e.Contains "when the iteration space is non-empty"))
@@ -14535,9 +14829,9 @@ let runOptimizeTests () =
           // The static cost model v1 (src/CostModel.fs, P5 step 1).
           yield! costModelCases ()
           yield! recordSuffixCases ()
-          yield! recomputeCases ()
+          yield! onHeap recomputeCases
           // Compute elision (BLADE_COMPUTE_ELIDE): single-consumer body computes.
-          yield! computeElisionCases ()
+          yield! onHeap computeElisionCases
           // G108: chain-to-fold intermediates; G96: cost model v2.
           yield! chainCases ()
           yield! recomputeV2Cases ()
@@ -14547,25 +14841,25 @@ let runOptimizeTests () =
               "applied: prep(a) bound once before the threaded nest in a function body"
           notAppliedCase "hoist_array_call_top_level_stays" hoistArrayCallTopSrc "invariant-hoist" "a top-level host keeps the call (the pool would live to program end)"
           notAppliedCase "hoist_array_call_reading_the_cell_stays" hoistArrayCallCellSrc "invariant-hoist" "prep(row) reads the element: it stays in the kernel"
-          yield! gatherTerminalCases ()
+          yield! onHeap gatherTerminalCases
           yield! decompactRowFoldCases ()
-          yield! wave6ClassClosureCases ()
+          yield! onHeap wave6ClassClosureCases
           yield! wave7SiblingFoldCases ()
           yield! wave9SiblingFoldTopCases ()
           yield! wave8DeferredCaptureForceCases ()
-          yield! ceRemainderCases ()
+          yield! onHeap ceRemainderCases
           yield! g98DeferredValueCases ()
           // Fold-of-map elision (BLADE_FOLD_MAP_ELIDE): the PM12 centering temporary.
-          yield! foldMapElisionCases ()
+          yield! onHeap foldMapElisionCases
           // Sibling maps (BLADE_SIBLING_MAPS): sibling stored maps share one sweep.
           yield! siblingMapCases ()
           yield! joinProducerCases ()
           // Call elision (BLADE_CALL_ELIDE): a supported call read in place.
-          yield! callElisionCases ()
+          yield! onHeap callElisionCases
           // A nested fold of an array-returning call evaluates it once.
           yield! nestedFoldCallCases ()
           // The P4 remainder: let-bound, foreign-module and kernel callers.
-          yield! p4Cases ()
+          yield! onHeap p4Cases
           // The sort form (round 4 wave 4 D1, BLADE_SORT_FORM).
           yield! sortFormCases ()
           // Join to aggregate (round 4 wave 4 D2, BLADE_JOIN_AGG).

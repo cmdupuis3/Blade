@@ -1,0 +1,9 @@
+// TEST: A mask as the condition of a guard (rejects)
+// The condition of a guard is ONE Bool (formalism 10.4): it keeps or zeroes the
+// whole value. A mask selects cells, which is `compound` or an `if` in a kernel.
+// The mask passed the type check.
+// ERROR: BL3001 @ 8:15-8:16
+// ERROR-CONTAINS: the condition of a `guard` must be one Bool
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let m = mask(xs, lambda(x) -> x > 1.5)
+let r = guard(m, xs) |> compute

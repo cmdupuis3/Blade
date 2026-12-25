@@ -1,0 +1,10 @@
+// TEST: `extents` Of A Caret Parameter's Row At A Position Outside The Array (aborts)
+// Gap G797: a caret parameter, whose length is known per instance only. The compiled lanes answered the length the type states and dropped
+// the subscript with its check, so they went on where the interpreter stopped.
+let G: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+let H: Array<Int64 like Idx<2>, Idx<3>, Idx<2>> = [[[1, 2], [3, 4], [5, 6]], [[1, 2], [3, 4], [5, 6]]]
+function of_row(A: T^2, q: Int64) = extents(A(q))
+let ks: Array<Int64 like Idx<1>> = [5]
+let k = ks(0)
+let n = of_row(G, k)
+// ABORT: BL8006

@@ -1,0 +1,28 @@
+// TEST: An ascribed literal keeps its width in arrays, function bodies, lambdas and kernels
+// Gap G567: the same rule in every position; an ascribed array literal fixes
+// each of its cells, and an ascribed cell fixes the cells beside it.
+type I = Idx<2>
+let a: Array<Float64 like I> = [0.0, 1.0]
+let cells = Float64([(0.1 : Float32), 0.2])
+let table = Float64(([0.1, 0.2] : Array<Float32 like Idx<2>>))
+let nest = Float64(([[0.1, 0.2], [0.3, 0.4]] : Array<Float32 like Idx<2>, Idx<2>>))
+function f(x: Float64) -> Float64 = x + Float64((0.1 : Float32))
+function g(x: Float64) -> Float64 = { let s = (0.1 : Float32); x + Float64(s) }
+let h = lambda(x: Float64) -> x + Float64((0.1 : Float32))
+let from_function = f(0.0)
+let from_block = g(0.0)
+let from_lambda = h(0.0)
+let from_kernel = method_for(a) <@> lambda(x) -> x + Float64((0.1 : Float32)) |> compute
+let folded = reduce(a, (+), (0.25 : Float64))
+let filled = replicate((3 : Int64), pure((0.5 : Float64))) |> compute
+let squared = a * a + (2.0 : Float64) ^ (3 : Int32)
+// EXPECT: cells = [0.100000001490116, 0.200000002980232]
+// EXPECT: table = [0.100000001490116, 0.200000002980232]
+// EXPECT: nest = [[0.100000001490116, 0.200000002980232], [0.300000011920929, 0.400000005960464]]
+// EXPECT: from_function = 0.100000001490116
+// EXPECT: from_block = 0.100000001490116
+// EXPECT: from_lambda = 0.100000001490116
+// EXPECT: from_kernel = [0.100000001490116, 1.10000000149012]
+// EXPECT: folded = 1.25
+// EXPECT: filled = [0.5, 0.5, 0.5]
+// EXPECT: squared = [8.0, 9.0]

@@ -1,0 +1,7 @@
+// TEST: An arm of an if argument that does not fit the parameter is refused (rejects)
+// Gap G631: judged arm by arm, as a literal argument is.
+let n: Int64 = 1
+function keep(i: Int32) -> Int32 = i
+let v = keep(if n > 0 then 1 else 5000000000)
+// ERROR: BL3020
+// ERROR-CONTAINS: 5000000000

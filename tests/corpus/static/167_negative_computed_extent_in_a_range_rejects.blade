@@ -1,0 +1,6 @@
+// TEST: A computed extent below zero is refused where a range states it (rejects)
+// Gap G735: only an alias of it was refused; here it went on as the length -4.
+let static n = 0 - 4
+let e = extents(range<Idx<n>>)
+// ERROR: BL4003 @ 3:27-3:28
+// ERROR-CONTAINS: folds to -4

@@ -95,6 +95,46 @@ module AliasElideTable =
     let record (id: IRId) = updatePlans (fun p -> { p with AliasElide = Set.add id (get ()) })
     let contains (id: IRId) : bool = Set.contains id (get ())
 
+/// A `let` THAT NAMES A CALLABLE, PROGRAM-WIDE (`let f = lambda ..`, an alias
+/// of one): a call `Lib.f(x)` names Lib's BINDING, which the never-written
+/// closure of the calling module cannot look up in its own bindings (gap
+/// G612). Lowering installs the whole program's before the per-module passes;
+/// a name some statement assigns is left out (what it calls is not one
+/// callable), and so is a name whose value is anything but a callable. Empty
+/// until installed: a foreign head then stays unresolved, fail closed.
+module CallableLetProgram =
+    let install (modules: IRModule list) : unit =
+        let funcs = modules |> List.collect _.Functions
+        let funcIds = funcs |> List.map _.Id |> Set.ofList
+        let lets =
+            modules |> List.collect (fun m ->
+                m.Bindings |> List.choose (fun b -> match b.Value with IRVar (x, _) -> Some (b.Id, x) | _ -> None))
+            |> Map.ofList
+        let rec callable (seen: Set<IRId>) (x: IRId) : IRId option =
+            if funcIds.Contains x then Some x
+            elif seen.Contains x then None
+            else Map.tryFind x lets |> Option.bind (callable (seen.Add x))
+        let named = lets |> Map.toList |> List.choose (fun (id, x) -> callable (Set.singleton id) x |> Option.map (fun f -> (id, f)))
+        if not named.IsEmpty then
+            let mutable assigned = Set.empty
+            let scan (root: IRExpr) =
+                iterIRExpr (fun n ->
+                    match n with
+                    | IRAssign (t, _) -> assigned <- Set.union assigned (collectVarRefsIR t)
+                    | _ -> ()) root
+            for m in modules do
+                for b in m.Bindings do scan b.Value
+                for f in m.Functions do scan f.Body
+            // An alias of an assigned name goes with it: a chain is followed
+            // only through names no statement assigns.
+            let rec stable (seen: Set<IRId>) (id: IRId) =
+                funcIds.Contains id
+                || (not (assigned.Contains id) && not (seen.Contains id)
+                    && (match Map.tryFind id lets with Some x -> stable (seen.Add id) x | None -> false))
+            let kept = named |> List.filter (fst >> stable Set.empty) |> Map.ofList
+            updatePlans (fun p -> { p with CallableLets = kept })
+    let callableOf (id: IRId) : IRId option = Map.tryFind id (plans ()).CallableLets
+
 let private recordTransposeNF (subject: string) (outcome: Blade.Effects.DecisionOutcome) (evidence: string list) =
     Blade.Effects.Decisions.record
         { Blade.Effects.Rule = "transpose-normal-form"; Version = 1
@@ -305,30 +345,63 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
     // write-free too, transitively.
     let funcsById = callables |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let letValue = arr |> Array.map (fun b -> (b.Id, b.Value)) |> Map.ofArray
-    // WALKER: spine -- follows top-level let aliases to a callable; default None = "not a callable", safe because aliasWriteClosure's directlyWrites1 counts an unresolved call head as a write, and refsOf keeps the id's own edges
+    // Follows top-level let aliases to a callable; None = "not a callable", safe because aliasWriteClosure's directlyWrites1 counts an unresolved call head as a write, and refsOf keeps the id's own edges
     let rec resolveId (seen: Set<IRId>) (id: IRId) : IRCallable option =
         match Map.tryFind id funcsById with
         | Some f -> Some f
         | None ->
             match Map.tryFind id letValue with
             | Some (IRVar (j, _)) when not (seen.Contains j) -> resolveId (seen.Add id) j
-            | _ -> None
-    let directlyWrites1 (e: IRExpr) =
-        let mutable hit = false
-        iterIRExpr (fun n ->
-            match n with
-            // Rebinding a SCALAR name (a lowered fold's accumulator) touches
-            // no array storage; every other assignment counts.
-            | IRAssign (IRVar (_, vty), _) when (try holdsNoStorage vty with _ -> false) -> ()
-            | IRAssign _ -> hit <- true
-            | IRApp (h, _, _) ->
-                (match h with
-                 | IRVar (hid, _) when (resolveId Set.empty hid).IsSome -> ()
-                 | IRObjectFor _ | IRMethodFor _ | IRCompose _ | IRComposeObj _ | IRComposeMeth _ -> ()
-                 | _ -> hit <- true)
-            | _ -> ()) e
-        hit
-    let directlyWrites (es: IRExpr list) = es |> List.exists directlyWrites1
+            | Some _ -> None
+            | None -> CallableLetProgram.callableOf id |> Option.bind (fun f -> Map.tryFind f funcsById)
+    // A CALL WHOSE HEAD IS NOT A CALLABLE'S NAME (`let sq = lambda ..` inside a
+    // body, then `sq(x)`: the head is the local let; `pick(0)(x)`; a match
+    // binder). A function value comes from a name, a lambda (a callable named
+    // here) or a parameter, so when every name in the head's value that may
+    // carry code is a callable, a binding of this module or a local value of
+    // the same kind, whatever it calls is REFERENCED by the code that reads it,
+    // and the write fixpoint below judges it through those references. A
+    // parameter, a name some statement assigns and another module's value stay
+    // possible writes. (The checker's half reads the same source and never
+    // counted the local call: the two disagreed, BL9001, gap G611.)
+    let mayCarryCode (t: IRType) =
+        not ((try holdsNoStorage t with _ -> false)
+             || (match stripUnits t with
+                 | ArrayElem at -> (try holdsNoStorage at.ElemType with _ -> false)
+                 | _ -> false))
+    let isLoopHead (h: IRExpr) =
+        match h with
+        | IRObjectFor _ | IRMethodFor _ | IRCompose _ | IRComposeObj _ | IRComposeMeth _ -> true
+        | _ -> false
+    // A sum type's constructor is no binding (Lowering's variable arm keeps it
+    // by name): it builds a value and writes nothing.
+    let isConstructor =
+        let paramNames = callables |> List.collect (fun f -> f.Params |> List.map _.Name) |> Set.ofList
+        fun (e: IRExpr) ->
+            match e with
+            | IRParam (nm, _, (IRTNamed _ | FuncElem (_, IRTNamed _))) -> not (nm.Contains '.' || paramNames.Contains nm)
+            | _ -> false
+    let resolvedHead (h: IRExpr) =
+        match h with
+        | IRVar (hid, _) -> (resolveId Set.empty hid).IsSome
+        | h -> isLoopHead h || isConstructor h
+    // The values local names hold, when some call has such a head (most
+    // modules have none, and this costs them nothing).
+    let localValues : Map<IRId, IRExpr> =
+        let everything = List.append (List.ofArray payX) (callableX |> Map.toList |> List.map snd)
+        let isOpen (n: IRExpr) = match n with IRApp (h, _, _) -> not (resolvedHead h) | _ -> false
+        if not (everything |> List.exists (List.exists (existsIRExpr isOpen))) then Map.empty
+        else
+            let acc = System.Collections.Generic.Dictionary<IRId, IRExpr>()
+            let note (n: IRExpr) =
+                match n with
+                | IRLet (id, v, _) when (try mayCarryCode (typeOf v) with _ -> true) -> acc[id] <- v
+                | IRMatch (scrut, cases) ->
+                    for c in cases do
+                        for id in patternBoundIds c.Pattern do acc[id] <- scrut
+                | _ -> ()
+            for es in everything do List.iter (iterIRExpr note) es
+            acc |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq
     // The least fixpoint of "may write" over every callable AND every module
     // binding: a name's definition runs where the name is used when it is a
     // callable, a let alias of one, or a deferred value (a named composition
@@ -339,6 +412,8 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
     // to the use (a stored binding's own payload is judged as a statement).
     let bodyOf =
         (callables |> List.map (fun f -> (f.Id, callableX[f.Id])))
+        // a function value a body binds, for the lambda that captures it
+        @ (localValues |> Map.toList |> List.map (fun (id, v) -> (id, [ v ])))
         @ (arr |> Array.mapi (fun i b -> (b, payX[i]))
                |> Array.filter (fun (b, _) ->
                    isDeferredForm b.Value || (match b.Value with IRVar _ -> true | _ -> false)
@@ -353,9 +428,10 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
             | Some f -> [ id; f.Id ]
             | None -> [ id ])
         |> List.filter bodyOf.ContainsKey
-    let writingDefs =
-        let edges = bodyOf |> Map.map (fun _ body -> refsOf body)
-        let mutable s = bodyOf |> Map.filter (fun _ body -> directlyWrites body) |> Map.keys |> Set.ofSeq
+    let edges = lazy (bodyOf |> Map.map (fun _ body -> refsOf body))
+    let spread (direct: IRExpr list -> bool) : Set<IRId> =
+        let edges = edges.Value
+        let mutable s = bodyOf |> Map.filter (fun _ body -> direct body) |> Map.keys |> Set.ofSeq
         let mutable changed = true
         while changed do
             changed <- false
@@ -364,6 +440,44 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
                     s <- s.Add id
                     changed <- true
         s
+    // The definitions that name, directly or through others, a value that may
+    // carry code and that nothing here resolves (another module's loop object).
+    let openDefs =
+        lazy (
+            let paramIds = callables |> List.collect (fun f -> f.Params |> List.map _.VarId) |> Set.ofList
+            spread (List.exists (existsIRExpr (fun n ->
+                match n with
+                | IRVar (id, t) ->
+                    mayCarryCode t
+                    && not (letValue.ContainsKey id || localValues.ContainsKey id || paramIds.Contains id)
+                    && (resolveId Set.empty id).IsNone
+                | _ -> false))))
+    let rec codeIsNamed (seen: Set<IRId>) (value: IRExpr) : bool =
+        not (value |> existsIRExpr (fun n ->
+            match n with
+            | IRVar (id, t) when mayCarryCode t && not (seen.Contains id) ->
+                (match resolveId Set.empty id with
+                 | Some f -> openDefs.Value.Contains f.Id || assigned.Contains id
+                 | None ->
+                     assigned.Contains id || openDefs.Value.Contains id
+                     || (match Map.tryFind id localValues with
+                         | Some v -> not (codeIsNamed (seen.Add id) v)
+                         | None -> not (letValue.ContainsKey id)))
+            | IRParam (_, _, t) -> mayCarryCode t && not (isConstructor n)
+            | _ -> false))
+    let directlyWrites1 (e: IRExpr) =
+        let mutable hit = false
+        iterIRExpr (fun n ->
+            match n with
+            // Rebinding a SCALAR name (a lowered fold's accumulator) touches
+            // no array storage; every other assignment counts.
+            | IRAssign (IRVar (_, vty), _) when (try holdsNoStorage vty with _ -> false) -> ()
+            | IRAssign _ -> hit <- true
+            | IRApp (h, _, _) -> if not (resolvedHead h || codeIsNamed Set.empty h) then hit <- true
+            | _ -> ()) e
+        hit
+    let directlyWrites (es: IRExpr list) = es |> List.exists directlyWrites1
+    let writingDefs = spread directlyWrites
     let writes (es: IRExpr list) = directlyWrites es || (refsOf es |> List.exists writingDefs.Contains)
     let nameOf =
         let m1 = arr |> Array.map (fun b -> (b.Id, b.Name)) |> Map.ofArray
@@ -372,6 +486,23 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
             match Map.tryFind id m1 with
             | Some n -> n
             | None -> match Map.tryFind id m2 with Some n -> n | None -> $"__v{id}"
+    // A name another module uses is a writer this closure cannot see when it
+    // leads to this module's storage: one of its bindings, or a callable that
+    // names one. A call root's reach (aliasPlanChain) also holds OTHER modules'
+    // functions, which their own module names freely: their bodies are judged
+    // above like any callable's, and they reach no binding of this one (G611).
+    let leadsHere =
+        lazy (
+            let own = letValue |> Map.keys |> Set.ofSeq
+            let mutable s = own
+            let mutable changed = true
+            while changed do
+                changed <- false
+                for (f, refs) in calleeRefs do
+                    if not (s.Contains f.Id) && not (Set.isEmpty (Set.intersect refs s)) then
+                        s <- s.Add f.Id
+                        changed <- true
+            s)
     fun (seeds: Set<IRId>) ->
         match unwalkable.Value with
         | Some why -> Error $"the closure cannot judge the module: {why}"
@@ -393,7 +524,9 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
                     changed <- true
         let named (ids: Set<IRId>) = ids |> Set.toList |> List.map (fun id -> $"`{nameOf id}`") |> String.concat ", "
         let assignedHit = Set.intersect members assigned
-        let foreignHit = Set.intersect members foreignRefs
+        let foreignHit =
+            let hit = Set.intersect members foreignRefs
+            if hit.IsEmpty then hit else Set.intersect hit leadsHere.Value
         match admission {
                   do! tnNoneAssigned assignedHit.Count (named assignedHit)
                   do! tnNoneForeign foreignHit.Count (named foreignHit) } with
@@ -594,8 +727,8 @@ let private tnAbsorbPointwise (ctx: TnContext) (mintedKernels: ResizeArray<IRId 
                     substituteIRVars (List.zip (c.Params |> List.map _.VarId) reads |> Map.ofList) c.Body
                 else IRApp (info.Kernel, reads, c.RetType)
             let parms : IRParam list =
-                [ { Name = "__tnf_i"; Type = tagTy ix0; Index = 0; VarId = pi }
-                  { Name = "__tnf_j"; Type = tagTy ix1; Index = 1; VarId = pj } ]
+                [ { Name = "__tnf_i"; Type = tagTy ix0; Index = 0; VarId = pi; Stated = [] }
+                  { Name = "__tnf_j"; Type = tagTy ix1; Index = 1; VarId = pj; Stated = [] } ]
             let lam =
                 { mkLambdaCallable builder parms body c.RetType [] false [] [] false false 256 false
                     with SourceName = anonymousCallableName (Some b.Name) "lambda" }
@@ -1376,33 +1509,49 @@ let private aliasPlanChain (programFuncs: IRCallable list) (modul: IRModule) : I
     // visited body (a parameter, a let, a match or loop binder) is another
     // module's binding or something unjudged: the reach FAILS CLOSED on it
     // (Codex review of this rule, finding 3: `Lib.get()` returning Lib's own
-    // array, written by `Lib.poke()`, used to drop out of the reach).
-    let localBinders (e: IRExpr) : Set<IRId> =
+    // array, written by `Lib.poke()`, used to drop out of the reach). Two
+    // things are accounted for:
+    //   * a binder of ANY visited body, not of the naming one alone: a lambda
+    //     lifted out of `scale` reads `scale`'s parameter as a capture, and
+    //     the parameter's argument is in the reach already. Read as unknown it
+    //     was a BL9001 on a program with no import (gap G611);
+    //   * a number of another module: it has no cells to share. An array of
+    //     one stays unknown (its writes are judged in its own module only).
+    let boundIn (e: IRExpr) : Set<IRId> =
         let mutable s = Set.empty
         iterIRExpr (fun n ->
             match n with
-            | IRLet (id, _, _) -> s <- s.Add id
+            | BinderShape (_, scopes) -> for (ids, _) in scopes do s <- Set.union s ids
             | _ -> ()) e
         s
+    let cellFree (t: IRType) = try holdsNoStorage t with _ -> false
     let reachOf (root: IRExpr) : Result<Set<IRId>, Set<IRId>> =
         let mutable seen = Set.empty
-        let mutable unknown = Set.empty
-        let rec visitIn (locals: Set<IRId>) (id: IRId) =
+        let mutable open_ = Set.empty
+        let mutable bound = Set.empty
+        let rec visitBody (e: IRExpr) =
+            bound <- Set.union bound (boundIn e)
+            let mutable numbers = Set.empty
+            iterIRExpr (fun n -> match n with IRVar (id, t) when cellFree t -> numbers <- numbers.Add id | _ -> ()) e
+            for r in collectVarRefsIR e do visit (numbers.Contains r) r
+        and visit (isNumber: bool) (id: IRId) =
             if not (seen.Contains id) then
-                match Map.tryFind id payById, Map.tryFind id funcsById with
-                | Some p, _ ->
+                match Map.tryFind id payById, Map.tryFind id funcsById, CallableLetProgram.callableOf id with
+                | Some p, _, _ ->
                     seen <- seen.Add id
-                    let ls = localBinders p
-                    for r in collectVarRefsIR p do visitIn ls r
-                | None, Some f ->
+                    visitBody p
+                | None, Some f, _ ->
                     seen <- seen.Add id
-                    let ls = Set.union (localBinders f.Body) (f.Params |> List.map _.VarId |> Set.ofList)
-                    for r in collectVarRefsIR f.Body do visitIn ls r
-                    for c in f.Captures do visitIn Set.empty c.Id
-                | None, None ->
-                    if not (locals.Contains id) then unknown <- unknown.Add id
-        let rootLocals = localBinders root
-        for r in collectVarRefsIR root do visitIn rootLocals r
+                    bound <- Set.union bound (f.Params |> List.map _.VarId |> Set.ofList)
+                    visitBody f.Body
+                    for c in f.Captures do visit (cellFree c.Type) c.Id
+                | None, None, Some fid when funcsById.ContainsKey fid ->
+                    seen <- seen.Add id
+                    visit false fid
+                | None, None, _ ->
+                    if not isNumber then open_ <- open_.Add id
+        visitBody root
+        let unknown = Set.difference open_ bound
         if unknown.IsEmpty then Ok seen else Error unknown
     // WALKER: whitelist -- follows aliases to a call of a module callable or a non-fresh compute and computes its fail-closed reach; default None = "not admitted", safe because aliasPlanChain then returns freshStoredChain's Error (the copy stays)
     let rec callRoot (seen: Set<IRId>) (b: IRBinding) : Result<string * IRBinding list * Set<IRId>, string> option =

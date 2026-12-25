@@ -1,0 +1,18 @@
+// TEST: a module's own function or let static hides an imported name everywhere in it
+// MODULE: Main
+module Main
+from Lib import ks, f, g
+let c = ks
+let static ks = 7
+static function f(n: Int64) -> Int64 = n + 100
+function g(x) = x + 100.0
+let r = replicate(f(-97), 1.0) |> compute
+let a = f(1)
+let b = g(2.0)
+let static d = f(ks)
+// EXPECT: c = 7
+// EXPECT: ks = 7
+// EXPECT: r = [1.0, 1.0, 1.0]
+// EXPECT: a = 101
+// EXPECT: b = 102.0
+// EXPECT: d = 107

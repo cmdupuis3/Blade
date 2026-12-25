@@ -1,0 +1,7 @@
+// TEST: An imported kernel lambda's literal call is refused as in one module (rejects)
+// MODULE: Main
+module Main
+import Lib
+let w = method_for(Lib.ys) <@> Lib.sc |> compute
+let z = Lib.sc(2)
+// ERROR: BL3019

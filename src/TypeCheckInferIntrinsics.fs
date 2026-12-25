@@ -194,14 +194,15 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
                 // means dropping the SIGNATURE, never the complex width.
                 Ok (mkTyped (TExprUnaryOp (OpMath name, tArg)) (IR.stripUnits resolvedArg))
             else
-                unitRulesForUnaryOp (OpMath name) (IR.getUnits resolvedArg)
+                intrinsicOperand env name resolvedArg tArg |> Result.bind (fun (units, tArg) ->
+                unitRulesForUnaryOp (OpMath name) units
                 |> Result.map (fun resUnits ->
                     let baseTy = IR.stripUnits resolvedArg
                     let resTy =
                         match resUnits with
                         | Some u -> IRTUnitAnnotated (baseTy, u)
                         | None -> baseTy
-                    mkTyped (TExprUnaryOp (OpMath name, tArg)) resTy)
+                    mkTyped (TExprUnaryOp (OpMath name, tArg)) resTy))
         | IRTScalar ETBool | IRTScalar ETString ->
             Error (IntrinsicNeedsNumeric name)
         // The numbers-only rule (formalism 2.4): a struct, a tuple, a sum-type
@@ -220,12 +221,16 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
             // truncation for an integer one (`function r(x: T^0) -> T^0 =
             // sqrt(x)` at Int64 emitted `int64_t r(int64_t x) { return
             // std::sqrt(x); }`). Record the demand; each call judges it.
-            if not env.InLambdaBody && env.Shared.Subst.IsPolymorphicId vid then
+            if typesDeclarationBody env && env.Shared.Subst.IsPolymorphicId vid then
                 (match env.CurrentGenericObligations with
                  | Some acc ->
                      acc.Add(GOFractionalMath (vid, name))
                  | None -> ())
             Ok (mkTyped (TExprUnaryOp (OpMath name, tArg)) tArg.Type)
+        // ...and the same open kernel value under an open unit (`sqrt(r * w)`): its shape and element stay the
+        // parameter's, its unit is the walk's (kernelBodyUnits).
+        | OpenVar vid when isComplexMathIntrinsic name && env.InLambdaBody && not (env.Shared.Subst.IsPolymorphicId vid) ->
+            Ok (mkTyped (TExprUnaryOp (OpMath name, tArg)) (env.Shared.Subst.Resolve tArg.Type))
         // The same in a named GENERIC body for the REAL-only intrinsics
         // (floor/ceil/log10/lgamma/digamma): the operand is a signature
         // variable, and an array instance lifts the intrinsic over its
@@ -237,10 +242,37 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
         // instance would truncate a Float64 result, and a complex one
         // has no overload. The cast around it still sees the floor, so
         // its rounding license flows through (castRoundingLicensed).
-        | IRTInfer vid when not env.InLambdaBody && env.Shared.Subst.IsPolymorphicId vid
+        | IRTInfer vid when typesDeclarationBody env && env.Shared.Subst.IsPolymorphicId vid
                             && env.CurrentGenericObligations.IsSome ->
             env.CurrentGenericObligations.Value.Add(GOFractionalMath (vid, name))
             Ok (mkTyped (TExprUnaryOp (OpMath name, tArg)) tArg.Type)
+        // ...and the same generic operand with a unit on it (`sqrt(row(1) / row(0))`: the quotient is dimensionless, its
+        // element is still the caller's): the unit rule judges the unit, each call the element.
+        | IRTUnitAnnotated _ as t when typesDeclarationBody env && env.CurrentGenericObligations.IsSome
+                                       && (match IR.stripUnits t with
+                                           | IRTInfer vid -> env.Shared.Subst.IsPolymorphicId vid
+                                           | _ -> false) ->
+            let judged =
+                match unitRulesForUnaryOp (OpMath name) (IR.getUnits t), IR.getUnits t with
+                // Its unit is partly the caller's: judged at each call
+                // (SharedTables.DeferredUnitErrors). `sqrt` has no such equation.
+                | Error e, Some u when name <> "sqrt" ->
+                    env.Shared.DeferredUnitErrors.Add((u, e))
+                    Ok None
+                | r, _ -> r
+            judged |> Result.map (fun resUnits ->
+                let elem = IR.stripUnits t
+                (match elem with
+                 | IRTInfer vid -> env.CurrentGenericObligations.Value.Add(GOFractionalMath (vid, name))
+                 | _ -> ())
+                let resTy = match resUnits with Some u -> IRTUnitAnnotated (elem, u) | None -> elem
+                mkTyped (TExprUnaryOp (OpMath name, tArg)) resTy)
+        // ...and the REAL-only ones over an open kernel value whose cells are known to be a float (`reduce(floor(r),
+        // (+))` over the rows `r` of a matrix): the value's own shape and element. Their result has no unit.
+        | OpenVar vid when env.InLambdaBody && not (env.Shared.Subst.IsPolymorphicId vid)
+                           && (match env.Shared.Subst.GetElemHint vid with Some (ETFloat32 | ETFloat64) -> true | _ -> false) ->
+            let shape = IRTInfer vid
+            Ok (mkTyped (TExprUnaryOp (OpMath name, tArg)) (if Map.isEmpty env.Units then shape else IR.unitAnnotate shape unitOpen))
         | IRTInfer _ when not env.InLambdaBody ->
             // floor/ceil/log10 have no complex overload -- the operand
             // really is real; pin it to Float64, the intrinsic's natural
@@ -299,7 +331,8 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
                 match IR.stripUnits resolvedArg with
                 | IRTScalar ETFloat32 -> ETFloat32
                 | _ -> ETFloat64
-            unitRulesForUnaryOp (OpMath name) (IR.getUnits resolvedArg)
+            intrinsicOperand env name resolvedArg tArg |> Result.bind (fun (units, tArg) ->
+            unitRulesForUnaryOp (OpMath name) units
             |> Result.map (fun resUnits ->
                 let resTy =
                     match resUnits with
@@ -307,7 +340,17 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
                     | None -> IRTScalar resElem
                 // A literal-only call is widened by its exact value
                 // (`exp(100.0)` is past Float32's range: Float64).
-                mkTyped (TExprUnaryOp (OpMath name, tArg)) resTy |> widenLiteralOnlyByValue env.Shared.Subst))
+                mkTyped (TExprUnaryOp (OpMath name, tArg)) resTy |> widenLiteralOnlyByValue env.Shared.Subst)))
+
+/// The operand of a math intrinsic with its signature: a pure number that
+/// carries a magnitude at magnitude 1 (pureNumberOperand; sqrt takes the root of
+/// the magnitude itself).
+and private intrinsicOperand (env: TypeEnv) (name: string) (resolvedArg: IRType) (tArg: TypedExpr) : TypeResult<UnitSig option * TypedExpr> =
+    let units = IR.getUnits resolvedArg
+    if name = "sqrt" then Ok (units, tArg)
+    else
+        pureNumberOperand env $"{name}()" units tArg
+        |> Result.map (fun t -> (IR.getUnits (env.Shared.Subst.Resolve t.Type), t))
 
 // ---- abs(x): polymorphic numeric intrinsic ----
 // Deliberately NOT in mathIntrinsics (those are real-valued, typed
@@ -319,7 +362,7 @@ and inferAbsCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: E
     // R3: a value of an integer EnumIdx is observed as its key (Int64).
     inferExpr env arg |> Result.map (observeEnumKeyTyped env) |> Result.bind (fun tArg ->
         match env.Shared.Subst.Resolve tArg.Type with
-        | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64) as sc ->
+        | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64) as sc ->
             Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) sc)
         | IRTScalar (ETComplex64 | ETComplex128 as cet) ->
             // abs of a complex is its real magnitude (std::abs(complex<T>)
@@ -354,16 +397,26 @@ and inferAbsCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: E
             | _ ->
             let resTy = if env.Shared.Subst.IsPolymorphicId vid then env.Shared.Subst.RealPartVar vid else tArg.Type
             Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) resTy)
-        | IRTUnitAnnotated (IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64), _) as t ->
+        // The same operand with a unit on it (a quotient of two generic values): the unit stays, as below.
+        | IRTUnitAnnotated (IRTInfer vid, u) when env.Shared.Subst.IsPolymorphicId vid ->
+            env.CurrentGenericObligations |> Option.iter (fun acc -> acc.Add(GONumericOperand (vid, "abs()", false)))
+            Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) (IRTUnitAnnotated (env.Shared.Subst.RealPartVar vid, u)))
+        // ...as an open kernel value's does (`abs(r * w)`).
+        | OpenVar _ as t -> Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) t)
+        | IRTUnitAnnotated (IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64), _) as t ->
             // abs preserves the operand's unit annotation -- a unitful
             // scalar is a perfectly good abs operand.
             Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) t)
+        | IRTUnitAnnotated (IRTScalar (ETComplex64 | ETComplex128 as cet), u) ->
+            // ...and the magnitude of a unitful complex has its unit.
+            let part = IRTScalar (if cet = ETComplex64 then ETFloat32 else ETFloat64)
+            Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) (IRTUnitAnnotated (part, u)))
         // An index value is an integer carrying its index type (G289): abs
         // of it is a POSITION of that type, as the unannotated kernel
         // parameter's `abs(i - 2)` has always been typed.
         | IRTIdxTagged (inner, (IRefNamed _ | IRefAnon _)) as t
             when (match IR.stripUnits (env.Shared.Subst.Resolve inner) with
-                  | IRTScalar (ETInt32 | ETInt64) -> true
+                  | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
                   | _ -> false) ->
             Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) t)
         | ArrayElem arr ->
@@ -372,7 +425,7 @@ and inferAbsCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: E
             // judged here so the message still names abs; anything abs
             // accepts as a scalar, it accepts as an element.
             (match IR.stripUnits (env.Shared.Subst.Resolve arr.ElemType) with
-             | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128)
+             | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128)
              | IRTInfer _ ->
                  let sp = arg.Span
                  let synth =
@@ -391,7 +444,7 @@ and inferAbsCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: E
              | IRTIdxTagged (inner, (IRefNamed _ | IRefAnon _)) as t
                  when not (intEnumValueType env t)
                       && (match IR.stripUnits (env.Shared.Subst.Resolve inner) with
-                          | IRTScalar (ETInt32 | ETInt64) -> true
+                          | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
                           | _ -> false) ->
                  let sp = arg.Span
                  let synth =
@@ -442,7 +495,7 @@ and inferComplexPartCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv)
                     | Some u -> IRTUnitAnnotated (IRTScalar width, u)
                     | None -> IRTScalar width
                 mkTyped (TExprUnaryOp (op, tArg)) resTy)
-        | IRTInfer _ ->
+        | OpenVar _ ->
             // Unresolved operand (unannotated kernel/lambda parameter):
             // DEFER the complex requirement -- the apply-site unification
             // binds the param to the iterated element type. Result is
@@ -530,26 +583,47 @@ and inferLeavesCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg
 and inferFmaCall ({ InferEntries.InferExpr = inferExpr; InferEntries.CheckExpr = checkExpr }) (env: TypeEnv) (aExpr: Expr) (bExpr: Expr) (cExpr: Expr) : TypeResult<TypedExpr> =
     // Round 6: three FLOAT32 scalars (a literal-only one taking the
     // others' width) are a Float32 fma; everything else is the Float64 one.
+    let inferred = inferExpr env aExpr, inferExpr env bExpr, inferExpr env cExpr
+    // (asked before the checks below pin an open operand to a bare number)
+    let unitsOpen =
+        match inferred with
+        | Ok a, Ok b, Ok c -> [ a; b; c ] |> List.exists (unitsStillOpen env)
+        | _ -> false
+    let fmaNode = fmaNode env unitsOpen
     let f32 =
-        match inferExpr env aExpr, inferExpr env bExpr, inferExpr env cExpr with
+        match inferred with
         | Ok a, Ok b, Ok c ->
-            let isF32 (t: TypedExpr) = (match env.Shared.Subst.Resolve t.Type with IRTScalar ETFloat32 -> true | _ -> false)
+            let isF32 (t: TypedExpr) = (match IR.stripUnits (env.Shared.Subst.Resolve t.Type) with IRTScalar ETFloat32 -> true | _ -> false)
             let nonLit = [ a; b; c ] |> List.filter (fun t -> (literalOnlyElem env.Shared.Subst t).IsNone)
             if not nonLit.IsEmpty && nonLit |> List.forall isF32 then
                 match adaptLiteralPeers env [ a; b; c ] with
                 | [ a; b; c ] when isF32 a && isF32 b && isF32 c ->
-                    Some (mkTyped (TExprFma (a, b, c)) (IRTScalar ETFloat32))
+                    Some (fmaNode ETFloat32 a b c)
                 | _ -> None
             else None
         | _ -> None
     match f32 with
-    | Some node -> Ok node
+    | Some node -> node
     | None ->
     let f64 = IRTScalar ETFloat64
     checkExpr env f64 aExpr |> Result.bind (fun tA ->
     checkExpr env f64 bExpr |> Result.bind (fun tB ->
-    checkExpr env f64 cExpr |> Result.map (fun tC ->
-        mkTyped (TExprFma (tA, tB, tC)) f64)))
+    checkExpr env f64 cExpr |> Result.bind (fun tC -> fmaNode ETFloat64 tA tB tC)))
+
+/// `fma(a, b, c)` at one float width, with the unit rule of `a * b + c` (G774): the
+/// addend is converted into the product's scale. Operands still open (a kernel's
+/// parameter) are judged with the kernel's body (kernelBodyUnits).
+and fmaNode (env: TypeEnv) (unitsOpen: bool) (width: ElemType) (a: TypedExpr) (b: TypedExpr) (c: TypedExpr) : TypeResult<TypedExpr> =
+    let unitsOf (t: TypedExpr) = IR.getUnits (env.Shared.Subst.Resolve t.Type)
+    if unitsOpen then
+        Ok (mkTyped (TExprFma (a, b, c)) (IRTScalar width))
+    else
+        fmaUnits (unitsOf a) (unitsOf b) (unitsOf c) |> Result.bind (fun units ->
+            match units with
+            | None -> Ok (mkTyped (TExprFma (a, b, c)) (IRTScalar width))
+            | Some u ->
+                convertScaleTo env "fma(a, b, c)" u c |> Result.map (fun c ->
+                    mkTyped (TExprFma (a, b, c)) (IRTUnitAnnotated (IRTScalar width, u))))
 
 // ---- complex(re, im): complex literal constructor ----
 // The one way to construct a complex value. As a plain call this
@@ -565,28 +639,36 @@ and inferComplexCtorCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Che
     // Complex64, Float64 pair a Complex128 -- a literal-only component
     // taking the other's width (adaptLiteralPeers), two literal-only ones
     // joining to the widest default (`complex(1.0, 2.0)` is a defaulted
-    // Complex64). Anything else (arrays, units, open components, mixed
+    // Complex64). Anything else (arrays, open components, mixed
     // widths) takes the original Float64-checked path below.
     let scalarFloat (t: TypedExpr) =
         match env.Shared.Subst.Resolve t.Type with
-        | IRTScalar (ETFloat32 | ETFloat64 as et) -> Some et
+        | IRTScalar (ETFloat32 | ETFloat64 as et)
+        | IRTUnitAnnotated (IRTScalar (ETFloat32 | ETFloat64 as et), _) -> Some et
         | _ -> None
+    let inferred = inferExpr env reExpr, inferExpr env imExpr
+    // (asked before the checks below pin an open part to a bare number)
+    let unitsOpen =
+        match inferred with
+        | Ok r, Ok i -> [ r; i ] |> List.exists (unitsStillOpen env)
+        | _ -> false
+    let node = complexOfParts env unitsOpen
     let byWidth =
-        match inferExpr env reExpr, inferExpr env imExpr with
+        match inferred with
         | Ok r0, Ok i0 when (scalarFloat r0).IsSome && (scalarFloat i0).IsSome ->
             (match adaptLiteralPeers env [ r0; i0 ] with
              | [ r; i ] ->
                  (match scalarFloat r, scalarFloat i with
                   | Some a, Some b when a = b ->
-                      Some (mkTyped (TExprComplexLit (r, i)) (IRTScalar (if a = ETFloat32 then ETComplex64 else ETComplex128)))
+                      Some (node (if a = ETFloat32 then ETComplex64 else ETComplex128) r i)
                   | _ -> None)
              | _ -> None)
         | _ -> None
     match byWidth with
-    | Some node -> Ok node
+    | Some built -> built
     | None ->
     (match checkExpr env (IRTScalar ETFloat64) reExpr, checkExpr env (IRTScalar ETFloat64) imExpr with
-     | Ok tRe, Ok tIm -> Ok (mkTyped (TExprComplexLit (tRe, tIm)) (IRTScalar ETComplex128))
+     | Ok tRe, Ok tIm -> node ETComplex128 tRe tIm
      | scalarRe, scalarIm ->
         // ARRAY LIFT. A component that is an ARRAY makes `complex` an
         // elementwise constructor, lifted exactly the way the elementwise
@@ -606,7 +688,20 @@ and inferComplexCtorCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Che
             | Ok t -> (match env.Shared.Subst.Resolve t.Type with ArrayElem _ -> true | _ -> false)
             | Error _ -> false
         let sp = mergeSpan reExpr.Span imExpr.Span
-        let cparam n : LambdaParam = { Name = n; Type = Some TyFloat64; Default = None; NameSpan = noSpan }
+        // (Float64 cells that carry a unit leave the parameter open: written
+        // `Float64` it would drop the unit the constructor joins, G774)
+        let cparam n (cells: Expr) : LambdaParam =
+            let carriesUnit =
+                match inferExpr env cells with
+                | Ok t ->
+                    (match env.Shared.Subst.Resolve t.Type with
+                     | ArrayElem at ->
+                         (match env.Shared.Subst.Resolve at.ElemType with
+                          | IRTUnitAnnotated (IRTScalar ETFloat64, _) -> true
+                          | _ -> false)
+                     | _ -> false)
+                | Error _ -> false
+            { Name = n; Type = (if carriesUnit then None else Some TyFloat64); Default = None; NameSpan = noSpan }
         let cvar n = mkExpr sp (ExprVar n)
         let cbody re im = mkExpr sp (ExprApp (mkExpr sp (ExprVar "complex"), [re; im]))
         let apply former ps body =
@@ -617,12 +712,12 @@ and inferComplexCtorCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Che
         match arrayOperand reExpr, arrayOperand imExpr with
         | true, true ->
             apply (mkExpr sp (ExprMethodFor [mkExpr sp (ExprZip [reExpr; imExpr])]))
-                  [cparam "__cre"; cparam "__cim"]
+                  [cparam "__cre" reExpr; cparam "__cim" imExpr]
                   (cbody (cvar "__cre") (cvar "__cim"))
         | true, false ->
-            apply (mkExpr sp (ExprMethodFor [reExpr])) [cparam "__cre"] (cbody (cvar "__cre") imExpr)
+            apply (mkExpr sp (ExprMethodFor [reExpr])) [cparam "__cre" reExpr] (cbody (cvar "__cre") imExpr)
         | false, true ->
-            apply (mkExpr sp (ExprMethodFor [imExpr])) [cparam "__cim"] (cbody reExpr (cvar "__cim"))
+            apply (mkExpr sp (ExprMethodFor [imExpr])) [cparam "__cim" imExpr] (cbody reExpr (cvar "__cim"))
         | false, false ->
             // Neither component is an array: report the scalar rejection.
             match scalarRe, scalarIm with
@@ -1012,7 +1107,7 @@ and inferDisplayJsonArray ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv
                 Error (BuiltinArgErr "display.json_array: the array must be plain dense on every axis (compact symmetric/ragged storage has no JSON layout) -- decompact(A, d) first")
             else
                 (match IR.stripUnits (env.Shared.Subst.Resolve at.ElemType) with
-                 | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32)
+                 | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64)
                  // Unresolved element (an abstract-rank param shaped just
                  // above, or a generic slice): defer -- the concrete call
                  // site supplies it, and both serializers reject

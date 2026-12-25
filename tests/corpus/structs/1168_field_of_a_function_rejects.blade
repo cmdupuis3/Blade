@@ -1,0 +1,5 @@
+// TEST: A field read of a function (rejects)
+// ERROR: BL3018
+// ERROR-CONTAINS: a function
+function g(x: Int64) -> Int64 = x + 1
+let r = g.foo

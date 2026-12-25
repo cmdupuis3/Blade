@@ -1,0 +1,10 @@
+// TEST: A row kernel over rows shorter than its parameter states aborts (aborts)
+// Gap G560: the kernel read past each row.
+// ABORT: BL8011
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 250.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+let s2 = Float64([1.0, 2.0])
+let m = method_for(s2, d) <@> lambda(a, b) -> a * b |> compute
+function f3(v: Array<Float64 like Idx<3>>) -> Float64 = reduce(v, (+))
+let r = method_for(m) <@> f3 |> compute

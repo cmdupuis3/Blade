@@ -13,6 +13,7 @@
 // the sibling interpreter modules directly.
 module Blade.Interp.Run
 
+open System
 open System.Text
 open Blade.Types
 open Blade.IR
@@ -34,7 +35,12 @@ type InterpResult =
       /// program's (lead ruling L27; Core.InterpState.IgnoredPlan): the first
       /// plan's map that does not belong. None: the plans that reached the run
       /// were the program's own, or there were none. Test harnesses assert None.
-      IgnoredPlanTable: string option }
+      IgnoredPlanTable: string option
+      /// The run stopped because it used up `InterpLimits.MaxSteps`, and for no
+      /// other reason. Its exit code and stderr are the BL8005 panic's, as they
+      /// always were; this says the PROGRAM has no fault, only more work than
+      /// the budget allows, which is what lets a session compile it instead.
+      StepBudgetExceeded: bool }
 
 /// What a completed run leaves behind for the NEXT run of a session that
 /// EXTENDS it (`ReplSession`, notebook/REPL lanes).
@@ -49,7 +55,14 @@ type InterpResult =
 /// and skip their initializers, which is what turns a session's cost from
 /// quadratic in cell count into linear.
 ///
-/// CORRECTNESS RESTS ON THE CALLER'S PREFIX RULE: a memo may only be offered to
+/// NOT EVERY VALUE CAN BE CARRIED (`memoizableValue`), and a binding that is
+/// not carried runs again, on top of the END state of the prefix. That is only
+/// the same as its first run when it writes nothing and reads nothing that was
+/// written after it. `planRestore` decides it before anything runs, and offers
+/// the memo as a whole or not at all: a session whose prefix cannot be restored
+/// runs from the start, which is always right.
+///
+/// CORRECTNESS ALSO RESTS ON THE CALLER'S PREFIX RULE: a memo may only be offered to
 /// a run whose session snippets START WITH exactly the snippets that produced
 /// it (ReplSession.EvalCandidate). Then these values are the true end state of
 /// running that prefix -- including any mutation a later prefix binding
@@ -60,20 +73,15 @@ type InterpResult =
 type SessionMemo =
     { /// name -> (the IR type the binding had when cached, its value).
       Values: Map<string, IRType * Value>
-      /// Could a snippet write THROUGH an earlier binding, rather than just
-      /// rebinding a name? Only a `mut` array parameter can (element writes
-      /// alias the caller), so this is set by the caller from the session's
-      /// own declarations. It licenses reusing a PROPER prefix of the cached
-      /// snippets: without it, a cached snippet the new candidate drops might
-      /// have written into a binding being kept, and the kept values would no
-      /// longer describe the prefix alone.
-      ///
-      /// Deliberately NOT derived from IRModule.MutableArrayLets: that set
-      /// exists for `let mut a = Z` deep-copy semantics and also catches the
-      /// buffer a `let rec` array is built in, which is the compiler's own
-      /// scratch space and no hazard at all. Using it made every recursive-
-      /// array session opt out of the prefix reuse for no reason.
-      MutationFree: bool
+      /// Every top-level name that ran, carried or not: what tells a binding
+      /// that would run a SECOND time from one that is new.
+      Ran: Set<string>
+      /// The names whose evaluation may write storage bound outside them
+      /// (`writingBindings`), filled in by the caller. It licenses reusing a
+      /// PROPER prefix of the cached snippets: a cached snippet that the new
+      /// candidate drops may have written into a binding being kept, and then
+      /// the kept values do not describe the prefix alone.
+      Writers: Set<string>
       /// Names whose evaluation is what produces this session's display frames
       /// (see the `emitted` bracketing in execProgram). Recorded so the fact
       /// survives into later runs: such a binding may only be adopted when
@@ -93,7 +101,7 @@ type SessionMemo =
       Frames: Map<string, (string * bool * bool) list> }
 
 let emptyMemo : SessionMemo =
-    { Values = Map.empty; MutationFree = false; FrameEmitters = Set.empty; Frames = Map.empty }
+    { Values = Map.empty; Ran = Set.empty; Writers = Set.empty; FrameEmitters = Set.empty; Frames = Map.empty }
 
 /// INSTRUMENT (session-memo tests only; the compiler never reads them). How
 /// many top-level bindings the most recent `runProgramMemo` ADOPTED from its
@@ -145,17 +153,148 @@ let private memoTypeAgrees (cachedTy: IRType) (nowTy: IRType) : bool =
 /// anything yet -- so refusing them costs nothing. The expense this memo exists
 /// to remove sits in `|> compute`-materialized arrays, which carry no env.
 ///
-/// VCompound/VSparse are excluded deliberately rather than by oversight: they
-/// pair a buffer with an index table, and until that pairing is shown to be
-/// env-free the conservative answer is to recompute them.
+/// Compound and sparse arrays, sum values and group keys are such data too: a
+/// buffer beside a table of integers, with no environment in either. A write
+/// to one goes into that buffer, so leaving them out lost the write (G850).
 let rec private memoizableValue (v: Value) : bool =
     match v with
-    | VInt _ | VInt32 _ | VFloat _ | VFloat32 _ | VComplex _ | VComplex64 _
+    | VInt _ | VInt32 _ | VNat32 _ | VNat64 _ | VFloat _ | VFloat32 _ | VComplex _ | VComplex64 _
     | VBool _ | VString _ | VChar _ | VUnit -> true
-    | VArray _ -> true
+    | VArray _ | VCompound _ | VSparse _ | VGroupKeys _ -> true
     | VTuple vs -> Array.forall memoizableValue vs
     | VStruct (_, fields) -> fields |> Array.forall (snd >> memoizableValue)
-    | _ -> false
+    | VVariant (_, _, payload) -> payload |> Option.forall memoizableValue
+    | VClosure _ | VLoopObj _ | VDeferred _ -> false
+
+/// Assemble the printable module for a (possibly multi-module) program. M0
+/// corpus programs are single-module; for a merged multi-module program the
+/// printer runs over one synthetic module carrying every binding in module
+/// order, exactly as CodeGen.genSelfContainedProgramFromIR merges modules
+/// (functions first, bindings concatenated in module order).
+let private printableModule (program: IRProgram) : IRModule =
+    match program.Modules with
+    | [ single ] -> single
+    | many ->
+        // Every per-module table merges, as codegen's merge does -- TYPES
+        // included: taking the head module's alone left the printer unable to
+        // see a struct any later module (main, typically) declared, while the
+        // compiled lane's merged module could.
+        let mergeMaps (pick: IRModule -> Map<'k, 'v>) =
+            many |> List.fold (fun acc m -> Map.fold (fun a k v -> Map.add k v a) acc (pick m)) Map.empty
+        { many.Head with
+            Types = many |> List.collect _.Types
+            Functions = many |> List.collect _.Functions
+            Bindings = many |> List.collect _.Bindings
+            ProviderReads = mergeMaps _.ProviderReads
+            ProviderWrites = mergeMaps _.ProviderWrites
+            RandomInits = mergeMaps _.RandomInits
+            CompoundInits = mergeMaps _.CompoundInits
+            SparseInits = mergeMaps _.SparseInits
+            MutableArrayLets = many |> List.fold (fun acc m -> Set.union acc m.MutableArrayLets) Set.empty
+            LetMutBinders = many |> List.fold (fun acc m -> Set.union acc m.LetMutBinders) Set.empty
+            DerivedFuncOrigins = mergeMaps _.DerivedFuncOrigins
+            FunctionAliasNames = many |> List.fold (fun acc m -> Set.union acc m.FunctionAliasNames) Set.empty
+            StaticTables = many |> List.map _.StaticTables |> Set.unionMany }
+
+/// Bound without being evaluated: a loop object, an uncomputed map, another
+/// name for one. It reads its operands where it is used.
+let private bindsOnly (deferred: Set<IRId>) (b: IRBinding) : bool =
+    match b.Value with
+    | IRMethodFor _ | IRObjectFor _ | IRVar _ -> true
+    | _ -> deferred.Contains b.Id
+
+/// Which top-level bindings may write, when they are evaluated, storage bound
+/// outside them: an assignment, a call of a function that writes a variable of
+/// the session or a `mut` parameter, a block with either in it. A binding that
+/// only fills storage of its own does not count.
+let private writingBindingsOf (merged: IRModule) : IRBinding -> bool =
+    let hasAssign (e: IRExpr) =
+        e :: Blade.OptimizeAnalysis.embeddedExtentExprs e |> List.exists (existsIRExpr (function IRAssign _ -> true | _ -> false))
+    let payload (b: IRBinding) = Blade.Optimize.bindingPayloadExpr merged b
+    let deferred = Blade.CodeGen.computeDeferredIds merged.Bindings
+    // what runs where it is named
+    let code =
+        dict [ for f in merged.Functions do yield (f.Id, f.Body)
+               for b in merged.Bindings do if bindsOnly deferred b then yield (b.Id, payload b) ]
+    // No assignment in reach is proof enough; the write analysis also answers
+    // "may write" for a function value it cannot follow.
+    let reachesAssign (root: IRExpr) =
+        let seen = System.Collections.Generic.HashSet<IRId>()
+        let work = System.Collections.Generic.Stack<IRExpr>([ root ])
+        let mutable found = false
+        while not found && work.Count > 0 do
+            let e = work.Pop()
+            if hasAssign e then found <- true
+            else
+                for r in e :: Blade.OptimizeAnalysis.embeddedExtentExprs e do
+                    iterIRExpr (function
+                        | IRVar (id, _) when code.ContainsKey id && seen.Add id -> work.Push code[id]
+                        | _ -> ()) r
+        found
+    let mayWrite = lazy (Blade.Optimize.scheduleMayWriteWithCallbacksIn [] merged)
+    if not (code.Values |> Seq.exists hasAssign || merged.Bindings |> List.exists (payload >> hasAssign)) then fun _ -> false
+    else fun b -> (let e = payload b in reachesAssign e && mayWrite.Force () e)
+
+/// The names of `writingBindingsOf` over a whole program. What a hidden binding
+/// writes is said of the one it was split off from.
+let writingBindings (program: IRProgram) : Set<string> =
+    let merged = printableModule program
+    let writes = writingBindingsOf merged
+    let names = merged.Bindings |> List.map (fun b -> (b.Id, b.Name)) |> Map.ofList
+    merged.Bindings
+    |> List.filter writes
+    |> List.map (fun b ->
+        Map.tryFind b.Id merged.DerivedFuncOrigins
+        |> Option.bind (fun origin -> Map.tryFind origin names)
+        |> Option.defaultValue b.Name)
+    |> Set.ofList
+
+/// The part of a memo a run may use, decided over the whole program before
+/// anything runs.
+type private Restore =
+    { /// The memo itself, or `emptyMemo` when the prefix cannot be restored.
+      Memo: SessionMemo
+      /// Bindings that are not evaluated at all: a hidden one a pass split off
+      /// (`__shared_r`, the call behind `let r = snap(a)`) whose only readers
+      /// are adopted. Running it again ran the user's call twice (G870).
+      Skip: Set<IRId> }
+
+/// May the bindings of `merged` that the memo does not carry run (again) on the
+/// state the memo describes? `adopts` says which ones it does carry.
+let private planRestore (merged: IRModule) (memo: SessionMemo) (adopts: IRBinding -> bool) : Restore =
+    let bindings = merged.Bindings |> List.filter (fun b -> not (isRecReplayBinding b)) |> Array.ofList
+    let adopted = bindings |> Array.map adopts
+    if memo.Ran.IsEmpty then { Memo = emptyMemo; Skip = Set.empty }
+    elif Array.forall id adopted then { Memo = memo; Skip = Set.empty }
+    else
+    let synthesized (b: IRBinding) = Map.containsKey b.Id merged.DerivedFuncOrigins
+    let payloads = lazy (bindings |> Array.map (Blade.Optimize.bindingPayloadExpr merged))
+    let names (id: IRId) (e: IRExpr) =
+        e :: Blade.OptimizeAnalysis.embeddedExtentExprs e |> List.exists (existsIRExpr (function IRVar (v, _) -> v = id | _ -> false))
+    let skip =
+        bindings
+        |> Array.filter (fun b ->
+            synthesized b
+            && not (merged.Functions |> List.exists (fun f -> names b.Id f.Body))
+            && (let readers = [ for i in 0 .. bindings.Length - 1 do if names b.Id (payloads.Force()[i]) then i ]
+                not readers.IsEmpty && readers |> List.forall (fun i -> adopted[i])))
+        |> Array.map _.Id
+        |> Set.ofArray
+    // The prefix: everything up to the last binding that is known to have run.
+    // A name the memo does not know in there (one a pass spelled differently
+    // this time) is judged like the others.
+    let last = bindings |> Array.tryFindIndexBack (fun b -> memo.Ran.Contains b.Name) |> Option.defaultValue -1
+    let writes = lazy (writingBindingsOf merged)
+    let writesAt = Array.init bindings.Length (fun i -> lazy (writes.Force () bindings[i]))
+    let deferred = lazy (Blade.CodeGen.computeDeferredIds merged.Bindings)
+    let harmless (i: int) =
+        not (writesAt[i].Force ())
+        && (bindsOnly (deferred.Force ()) bindings[i]
+            || seq { i + 1 .. last } |> Seq.forall (fun j -> skip.Contains bindings[j].Id || not (writesAt[j].Force ())))
+    let rerunsHarmless =
+        seq { 0 .. last }
+        |> Seq.forall (fun i -> adopted[i] || skip.Contains bindings[i].Id || harmless i)
+    if rerunsHarmless then { Memo = memo; Skip = skip } else { Memo = emptyMemo; Skip = Set.empty }
 
 // Exit-code protocol (mirrors the C++ runtime plus a private interpreter lane):
 //   0   - normal completion.
@@ -198,33 +337,6 @@ let private formatPanic (code: string) (msg: string) (file: string option) (line
         sb.Append("  at ").Append(fn).Append('\n') |> ignore
     sb.ToString()
 
-/// Assemble the printable module for a (possibly multi-module) program. M0
-/// corpus programs are single-module; for a merged multi-module program the
-/// printer runs over one synthetic module carrying every binding in module
-/// order, exactly as CodeGen.genSelfContainedProgramFromIR merges modules
-/// (functions first, bindings concatenated in module order).
-let private printableModule (program: IRProgram) : IRModule =
-    match program.Modules with
-    | [ single ] -> single
-    | many ->
-        // Every per-module table merges, as codegen's merge does -- TYPES
-        // included: taking the head module's alone left the printer unable to
-        // see a struct any later module (main, typically) declared, while the
-        // compiled lane's merged module could.
-        let mergeMaps (pick: IRModule -> Map<'k, 'v>) =
-            many |> List.fold (fun acc m -> Map.fold (fun a k v -> Map.add k v a) acc (pick m)) Map.empty
-        { many.Head with
-            Types = many |> List.collect _.Types
-            Functions = many |> List.collect _.Functions
-            Bindings = many |> List.collect _.Bindings
-            ProviderReads = mergeMaps _.ProviderReads
-            ProviderWrites = mergeMaps _.ProviderWrites
-            RandomInits = mergeMaps _.RandomInits
-            CompoundInits = mergeMaps _.CompoundInits
-            SparseInits = mergeMaps _.SparseInits
-            MutableArrayLets = many |> List.fold (fun acc m -> Set.union acc m.MutableArrayLets) Set.empty
-            FunctionAliasNames = many |> List.fold (fun acc m -> Set.union acc m.FunctionAliasNames) Set.empty }
-
 // Random-fill bindings (rand.<fam>, RandomInits/RandGen).
 //
 // Lowering records a `let A = rand.<kind>(key, params.., shape)` binding with a
@@ -242,6 +354,8 @@ let private keyToInt64 (v: Value) : int64 =
     match v with
     | VInt n -> n
     | VInt32 n -> int64 n
+    | VNat32 n -> int64 n
+    | VNat64 n -> int64 n
     | VFloat f -> int64 f
     | VFloat32 f -> int64 (float f)
     | VBool b -> if b then 1L else 0L
@@ -257,6 +371,8 @@ let private parToFloat (v: Value) : float =
     | VFloat32 f -> float f
     | VInt n -> float n
     | VInt32 n -> float n
+    | VNat32 n -> float n
+    | VNat64 n -> float n
     | VBool b -> if b then 1.0 else 0.0
     | VChar c -> float (int c)
     | _ -> 0.0
@@ -302,7 +418,7 @@ let private materializeRandGen (state: Core.InterpState) (root: Env) (binding: I
                     (match idx.Extent with
                      | IRLit (IRLitInt n) -> n
                      | _ -> raise (Core.InterpUnsupported "rand binding with a non-literal extent")))
-        let card = extents |> List.fold (*) 1L
+        let card = int64 (ArrayOps.denseLength (Array.ofList extents))
         let key = keyToInt64 (Core.evalExpr state root keyExpr)
         // Params are evaluated ONCE, before the fill, left-to-right -- matching
         // the single C++ call whose arguments are evaluated before the loop.
@@ -356,13 +472,127 @@ let private materializeRandGen (state: Core.InterpState) (root: Env) (binding: I
 // NetcdfTests/ZarrTests use). An absolute path is cwd-independent and always
 // agrees. ReadVarData is called with the path verbatim (no rewriting).
 //
-// SCOPE: only dense whole-variable reads are mirrored. The packed
-// (SymIdx/AntisymIdx) arm needs compact-pool storage and ReadVarData refuses
-// packed vars; the compound (load_compound mask) arm produces a
-// Compound<T,rank>; windowed reads are packed sub-simplices; a streamed read
-// is never materialized (consuming nests inline fibers). Each raises
-// InterpUnsupported so the whole program SKIP-classifies rather than risk
-// wrong bytes. Provider writes (alias.write) are a side effect, gated by the caller.
+// SCOPE: dense whole-variable reads, packed (SymIdx/AntisymIdx) reads and
+// their windows, and OrbIdx pools are mirrored. The compound (load_compound
+// mask) arm produces a Compound<T,rank> and raises InterpUnsupported, so the
+// whole program SKIP-classifies rather than risk wrong bytes.
+//
+// STREAMS AND WRITES are interpreted only for a caller that asks for them
+// (`runProgramWithStores`, the provider tests' second lane). A `.stream` holds
+// the same cells as a `.read`, which that caller reads whole; a session keeps
+// the compiled lane, which holds one block at a time. A write is a side
+// effect: this lane never touches a file, it hands the cells it would write
+// back to the caller.
+
+/// The cells an `alias.write` hands its provider, in the order the store holds
+/// them: row-major for a dense array, the canonical pool for a packed one.
+type StoreWrite =
+    { Spec: ProviderWriteSpec
+      Cells: Blade.ProviderRegistry.ProviderPayload }
+
+/// A numeric payload as a store of `elemTy`'s cells: the cell the compiled
+/// lane's pool holds (one rounding for a Float32, a wrap for an Int32).
+let private payloadStore (what: string) (elemTy: IRType) (payload: Blade.ProviderRegistry.ProviderPayload) : Store =
+    match ArrayOps.elemThrough elemTy, payload with
+    | Some ETFloat64, Blade.ProviderRegistry.PFloats xs -> SFloat xs
+    | Some ETFloat64, Blade.ProviderRegistry.PInts xs -> SFloat (xs |> Array.map float)
+    | Some ETInt64, Blade.ProviderRegistry.PInts xs -> SInt xs
+    // an integer variable's cells are integers: only a file that changed after the program was lowered answers floats
+    | Some (ETInt64 | ETInt32), Blade.ProviderRegistry.PFloats _ ->
+        raise (InterpPanic ("BL2011", $"{what}: a cell is not an integer in the Int64 range -- file changed since compilation?", None, 0))
+    | Some ETFloat32, Blade.ProviderRegistry.PFloats xs -> SFloat32 (xs |> Array.map float32)
+    | Some ETFloat32, Blade.ProviderRegistry.PInts xs -> SFloat32 (xs |> Array.map float32)
+    | Some ETInt32, Blade.ProviderRegistry.PInts xs -> SInt32 (xs |> Array.map int32)
+    | _ -> raise (Core.InterpUnsupported $"{what} into a non-numeric element type")
+
+/// The packed (SymIdx/AntisymIdx) read: the canonical pool, or of a window
+/// [lo, hi) the cells whose packed coordinates all lie in it, moved down by lo.
+let private materializePackedRead (state: Core.InterpState) (spec: ProviderReadSpec) : Value =
+    let what = $"provider read of '{spec.VarName}'"
+    match Blade.ProviderRegistry.tryFind spec.Provider |> Option.bind (fun p -> p.ReadPackedPool |> Option.map (fun read -> (p, read))) with
+    | None -> raise (Core.InterpUnsupported $"{what}: provider '{spec.Provider}' has no packed pool reader")
+    | Some (pspec, readPool) ->
+    match readPool spec.FilePath spec.VarName with
+    | Error e -> raise (Core.InterpUnsupported $"{what} from '{spec.FilePath}': {e}")
+    | Ok data ->
+        let idxTys = spec.VarType.IndexTypes
+        let extents =
+            idxTys |> List.collect (fun ix ->
+                match ix.Extent with
+                | IRLit (IRLitInt n) -> List.replicate (max 1 ix.Rank) n
+                | _ -> raise (Core.InterpUnsupported $"{what}: a packed read of a length known only at run time"))
+            |> Array.ofList
+        let isPacked = idxTys |> List.collect (fun ix -> List.replicate (max 1 ix.Rank) (ix.Symmetry <> SymNone && ix.Rank >= 2)) |> Array.ofList
+        let (lo, stored) =
+            match spec.Window with
+            | None -> (0L, extents)
+            | Some (lo, hi) ->
+                // the store's own packed length: its pool walks every tuple of it
+                let rank = isPacked |> Array.filter id |> Array.length
+                let strict = idxTys |> List.exists (fun ix -> ix.Symmetry = SymAntisymmetric)
+                let card = int64 (List.head data.DimLengths)
+                let cells n = if strict then Blade.OrbRank.binomOrZero n rank else Blade.OrbRank.binomOrZero (n + int64 rank - 1L) rank
+                let rec lengthOf n = if cells n >= card then n else lengthOf (n + 1L)
+                let n = lengthOf hi
+                (lo, Array.map2 (fun packed e -> if packed then n else e) isPacked extents)
+        let picked = ResizeArray<int64 list * int>()
+        let mutable k = 0
+        ArrayOps.forEachStorageCell idxTys stored (fun _ logical ->
+            let moved = logical |> List.mapi (fun d c -> if isPacked[d] then c - lo else c)
+            if List.forall2 (fun c e -> c >= 0L && c < e) moved (List.ofArray extents) then picked.Add (moved, k)
+            k <- k + 1)
+        if k <> (data.DimLengths |> List.fold (*) 1) then
+            Blade.Failure.environment (Blade.Diagnostics.ResourceStore (spec.Provider, spec.FilePath)) $"{what}: the store's pool holds {data.DimLengths |> List.fold (*) 1} cells but its declared type has {k}"
+        let payload =
+            match data.Payload with
+            | Blade.ProviderRegistry.PFloats xs -> Blade.ProviderRegistry.PFloats (picked |> Seq.map (fun (_, i) -> xs[i]) |> Array.ofSeq)
+            | Blade.ProviderRegistry.PInts xs -> Blade.ProviderRegistry.PInts (picked |> Seq.map (fun (_, i) -> xs[i]) |> Array.ofSeq)
+        // the boundary rule over the cells this read hands on (BL8015)
+        (match Blade.ProviderRegistry.checkPayload (pspec.MissingRuleOf spec.FilePath spec.VarName) spec.VarName spec.FilePath [ picked.Count ] payload with
+         | Some refusal -> raise (InterpPanic ("BL8015", refusal, None, 0))
+         | None -> ())
+        let flat = payloadStore what spec.VarType.ElemType payload
+        let (osym, ostrict) = buildSymmVecWithStrict (mkArrayLike spec.VarType)
+        let arr = ArrayOps.allocCompact spec.VarType.ElemType idxTys extents (Array.ofList osym) (Array.ofList ostrict)
+        let cells = ArrayOps.mkDenseArray spec.VarType.ElemType [] [| int64 picked.Count |] flat
+        picked |> Seq.iteri (fun i (coords, _) -> ArrayOps.writeCompact arr coords (ArrayOps.readCell cells [ int64 i ]))
+        state.Cells <- state.Cells + int64 picked.Count
+        VArray arr
+
+/// The cells an `alias.write` binding hands its provider. A waiting map is
+/// forced under its own name first, as every use by name does (gap G104).
+let private capturedWrite (state: Core.InterpState) (root: Env) (spec: ProviderWriteSpec) : StoreWrite =
+    let what = $"provider write of '{spec.VarName}'"
+    let source =
+        match envTryFind root spec.SourceId with
+        | Some cell -> Loops.force state root cell.V
+        | None -> Blade.Failure.internalError "Interp.Run.capturedWrite" $"{what}: its source has no value"
+    let arr =
+        match source with
+        | VArray arr -> arr
+        | _ -> raise (Core.InterpUnsupported $"{what}: a source that is not a dense or packed array")
+    let cells = ResizeArray<Value>()
+    if ArrayOps.hasWreath arr.IndexTypes then
+        for i in 0 .. ArrayOps.wreathCellCount arr - 1 do cells.Add (ArrayOps.readCell arr [ int64 i ])
+    else
+        ArrayOps.forEachStorageCell arr.IndexTypes arr.Extents (fun storage _ -> cells.Add (ArrayOps.readCell arr storage))
+    let payload =
+        match ArrayOps.elemThrough spec.SourceType.ElemType with
+        | Some (ETFloat64 | ETFloat32) -> Blade.ProviderRegistry.PFloats (cells |> Seq.map ArrayOps.toF64v |> Array.ofSeq)
+        | Some (ETInt64 | ETInt32) -> Blade.ProviderRegistry.PInts (cells |> Seq.map ArrayOps.toI64v |> Array.ofSeq)
+        | _ -> raise (Core.InterpUnsupported $"{what}: a non-numeric element type")
+    // blade_rt::refuse_nonfinite_write, before any file effect
+    (match payload with
+     | Blade.ProviderRegistry.PFloats xs ->
+         (match xs |> Array.filter (Double.IsFinite >> not) |> Array.length with
+          | 0 -> ()
+          | n ->
+              let first = xs |> Array.findIndex (Double.IsFinite >> not)
+              raise (InterpPanic ("BL8015",
+                                  $"{what} to '{spec.FilePath}': {n} cell(s) are NaN or infinite (first at flat cell {first}) -- a read of the store would refuse them; mask or replace them before writing",
+                                  None, 0)))
+     | Blade.ProviderRegistry.PInts _ -> ())
+    { Spec = spec; Cells = payload }
 
 /// Materialize a deferred provider read as CodeGen.genProviderReadBinding's DENSE
 /// arm does, but in-process (see the section header for the cwd asymmetry and
@@ -370,13 +600,11 @@ let private materializeRandGen (state: Core.InterpState) (root: Env) (binding: I
 /// element/index types come from the spec's VarType. Narrow element types
 /// widen into the wide store (Float32 -> SFloat, Int32 -> SInt); Print
 /// narrows back at format time, matching `cout << (float)` / `(int32_t)`.
-let private materializeProviderRead (state: Core.InterpState) (_binding: IRBinding) (spec: ProviderReadSpec) : Value =
-    if spec.Streamed then
+let private materializeProviderRead (streams: bool) (state: Core.InterpState) (_binding: IRBinding) (spec: ProviderReadSpec) : Value =
+    if spec.Streamed && not streams then
         raise (Core.InterpUnsupported "streamed provider read (.stream -- per-fiber reads not interpreted)")
     elif spec.MaskName.IsSome then
         raise (Core.InterpUnsupported "compound (load_compound) provider read (M2.7 compound family)")
-    elif spec.Window.IsSome then
-        raise (Core.InterpUnsupported "windowed packed provider read (read_window)")
     // Ahead of the packed gate (which a wreath group also trips) so the wreath
     // arm owns it: a wreath array is a flat pool, not an Array-with-a-skeleton,
     // and `mkDenseArray` below would shape it as a dense prod(ri)-axis tensor.
@@ -436,7 +664,7 @@ let private materializeProviderRead (state: Core.InterpState) (_binding: IRBindi
                 state.Cells <- state.Cells + int64 cells
                 VArray arr
     elif spec.VarType.IndexTypes |> List.exists (fun ix -> ix.Symmetry <> SymNone && ix.Rank >= 2) then
-        raise (Core.InterpUnsupported "packed (symmetric/antisymmetric) provider read")
+        materializePackedRead state spec
     else
         match Blade.ProviderRegistry.tryFind spec.Provider with
         | None ->
@@ -486,21 +714,7 @@ let private materializeProviderRead (state: Core.InterpState) (_binding: IRBindi
                     | Some refusal -> raise (InterpPanic ("BL8015", refusal, None, 0))
                     | None -> ()
                 let extents = observed |> Array.ofList
-                let store =
-                    match ArrayOps.elemThrough arrTy.ElemType, data.Payload with
-                    | Some ETFloat64, Blade.ProviderRegistry.PFloats xs -> SFloat xs
-                    | Some ETFloat64, Blade.ProviderRegistry.PInts xs -> SFloat (xs |> Array.map float)
-                    | Some ETInt64, Blade.ProviderRegistry.PInts xs -> SInt xs
-                    | Some ETInt64, Blade.ProviderRegistry.PFloats xs -> SInt (xs |> Array.map int64)
-                    // Float32 / Int32 elements: the cell the compiled lane's
-                    // `float` / `int32_t` pool holds (one rounding / a wrap).
-                    | Some ETFloat32, Blade.ProviderRegistry.PFloats xs -> SFloat32 (xs |> Array.map float32)
-                    | Some ETFloat32, Blade.ProviderRegistry.PInts xs -> SFloat32 (xs |> Array.map float32)
-                    | Some ETInt32, Blade.ProviderRegistry.PInts xs -> SInt32 (xs |> Array.map int32)
-                    | Some ETInt32, Blade.ProviderRegistry.PFloats xs -> SInt32 (xs |> Array.map int32)
-                    | _ ->
-                        raise (Core.InterpUnsupported
-                                $"provider read of '{spec.VarName}' into a non-numeric element type")
+                let store = payloadStore $"provider read of '{spec.VarName}'" arrTy.ElemType data.Payload
                 let card = extents |> Array.fold (fun acc e -> acc * e) 1L
                 state.Cells <- state.Cells + card
                 VArray (ArrayOps.mkDenseArray arrTy.ElemType arrTy.IndexTypes extents store)
@@ -522,6 +736,7 @@ let private materializeProviderRead (state: Core.InterpState) (_binding: IRBindi
 let private execProgram (state: Core.InterpState) (merged: IRModule) (program: IRProgram)
                         (testName: string) (memoIn: SessionMemo)
                         (printOnly: Set<string> option) (printDeferred: Set<string> option)
+                        (stores: ResizeArray<StoreWrite> option)
                         : InterpResult * SessionMemo * Set<string> =
     // Display frames are per-RUN state (their `meta.id` ordinals restart), so
     // a re-run of the same session produces the same ids and the editor's plot
@@ -531,6 +746,22 @@ let private execProgram (state: Core.InterpState) (merged: IRModule) (program: I
     // ids stay the dense 0..n-1 sequence the editor expects.
     Blade.Display.Frame.resetRun ()
     let root = envNew ()
+    // A binding an optimizer pass SYNTHESIZED (filed in DerivedFuncOrigins: the
+    // top-level sibling-fold carriers `__sfj<id>`) is never adopted from the
+    // memo: its name derives from an IR id, so after a later cell shifts the
+    // ids the same name may hold another computation (round 4 wave 9, lane A,
+    // A4, Codex 0d750baf member 1: `c = 6.0` for 14.0).
+    let adoptable (memo: SessionMemo) (synthesized: bool) (b: IRBinding) : Value option =
+        if synthesized then None
+        else
+            match Map.tryFind b.Name memo.Values with
+            | Some (cachedTy, cachedV) when memoTypeAgrees cachedTy b.Type
+                                            && (not (Set.contains b.Name memo.FrameEmitters)
+                                                || Map.containsKey b.Name memo.Frames) -> Some cachedV
+            | _ -> None
+    let restore =
+        planRestore merged memoIn (fun b -> (adoptable memoIn (Map.containsKey b.Id merged.DerivedFuncOrigins) b).IsSome)
+    let memoIn = restore.Memo
     // Bindings whose evaluation emitted a display frame this run. They are
     // barred from the outgoing memo so that they re-run next time; a restored
     // binding produces no frame, and a plot that stopped re-emitting would
@@ -560,19 +791,16 @@ let private execProgram (state: Core.InterpState) (merged: IRModule) (program: I
           // under the old type would then be the wrong shape. Shapes differ ->
           // fall through and recompute (`memoTypeAgrees` says what "differ"
           // means, and why it is not `=`).
+          // Named BEFORE the binding runs or is adopted: the frames it emits
+          // or replays are filed under it, and a run that stops inside it
+          // leaves the name behind for the session to read.
+          Blade.Display.Frame.setOwner b.Name
           let framesBefore = Blade.Display.Frame.emitted ()
           let producedBefore = Blade.Display.Frame.producedCount ()
-          // A binding an optimizer pass SYNTHESIZED (filed in
-          // DerivedFuncOrigins: the top-level sibling-fold carriers `__sfj<id>`)
-          // is never adopted from the memo: its name derives from an IR id, so
-          // after a later cell shifts the ids the same name may hold another
-          // computation (round 4 wave 9, lane A, A4, Codex 0d750baf member 1:
-          // `c = 6.0` for 14.0).
-          let synthesized = Map.containsKey b.Id m.DerivedFuncOrigins
-          match (if synthesized then None else Map.tryFind b.Name memoIn.Values) with
-          | Some (cachedTy, cachedV) when memoTypeAgrees cachedTy b.Type
-                                          && (not (Set.contains b.Name memoIn.FrameEmitters)
-                                              || Map.containsKey b.Name memoIn.Frames) ->
+          if restore.Skip.Contains b.Id then ()
+          else
+          match adoptable memoIn (Map.containsKey b.Id m.DerivedFuncOrigins) b with
+          | Some cachedV ->
               // An emitter is adopted only WITH its frames, which are replayed
               // here, in the binding's own position -- so the run's frame
               // sequence, ids included, is the one it would have computed.
@@ -584,7 +812,7 @@ let private execProgram (state: Core.InterpState) (merged: IRModule) (program: I
               | _ -> ()
               lastMemoAdopted <- lastMemoAdopted + 1
               envBind root b.Id cachedV |> ignore
-          | _ ->
+          | None ->
             lastMemoEvaluated <- lastMemoEvaluated + 1
             // Defer-aware: a deferred combinator binding stores VDeferred (no
             // eager force); a method_for/object_for binding stores VLoopObj;
@@ -599,14 +827,14 @@ let private execProgram (state: Core.InterpState) (merged: IRModule) (program: I
               try
                 match Map.tryFind b.Id m.ProviderReads with
                 | Some spec ->
-                    materializeProviderRead state b spec
+                    materializeProviderRead stores.IsSome state b spec
                 | None ->
                 match Map.tryFind b.Id m.ProviderWrites with
-                | Some _ ->
-                    // alias.write("path", A): a filesystem side effect. The
-                    // interpreter never writes (side-effect policy -- flag-gated
-                    // later), so the whole program SKIP-classifies.
-                    raise (Core.InterpUnsupported "provider write (alias.write -- side effect; flag-gated later)")
+                | Some spec ->
+                    match stores with
+                    | Some sink -> sink.Add (capturedWrite state root spec); VUnit
+                    // a filesystem side effect: the whole program SKIP-classifies
+                    | None -> raise (Core.InterpUnsupported "provider write (alias.write -- a side effect, left to the compiled program)")
                 | None ->
                 match Map.tryFind b.Id m.RandomInits with
                 | Some (RandGen (kind, keyExpr, parExprs, weightsExpr, addressExpr)) ->
@@ -739,10 +967,11 @@ let private execProgram (state: Core.InterpState) (merged: IRModule) (program: I
             | _ -> acc) Map.empty
 
     // state.Err collects any non-fatal interpreter diagnostics -> stderr.
-    ({ ExitCode = ExitOk; Stdout = sb.ToString(); Stderr = state.Err.ToString(); IgnoredPlanTable = state.IgnoredPlan },
+    ({ ExitCode = ExitOk; Stdout = sb.ToString(); Stderr = state.Err.ToString(); IgnoredPlanTable = state.IgnoredPlan; StepBudgetExceeded = false },
      { Values = outValues
-       // Filled in by the caller, which can see the session's declarations.
-       MutationFree = memoIn.MutationFree
+       Ran = program.Modules |> List.collect _.Bindings |> List.map _.Name |> Set.ofList
+       // Filled in by the caller, which asks before it knows which lane runs.
+       Writers = Set.empty
        FrameEmitters = Set.ofSeq frameEmitters
        Frames = outFrames |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq },
      printedDeferred)
@@ -764,13 +993,14 @@ let private execProgram (state: Core.InterpState) (merged: IRModule) (program: I
 /// `runProgramMemo` below reads it from BLADE_INTERP_READING.
 let rec runProgramMemoReading (reading: DeferReading) (program: IRProgram) (testName: string) (limits: InterpLimits)
                               (memoIn: SessionMemo) (printOnly: Set<string> option) : InterpResult * SessionMemo =
-    let (r, memo, _) = runProgramCore reading None program testName limits memoIn printOnly
+    let (r, memo, _) = runProgramCore reading None program testName limits memoIn printOnly None
     (r, memo)
 
 /// The run itself: `runProgramMemoReading` plus the oracle's print set in and
 /// the printed uncomputed binding names out (execProgram's `printDeferred`).
 and runProgramCore (reading: DeferReading) (printDeferred: Set<string> option) (program: IRProgram) (testName: string)
                    (limits: InterpLimits) (memoIn: SessionMemo) (printOnly: Set<string> option)
+                   (stores: ResizeArray<StoreWrite> option)
                    : InterpResult * SessionMemo * Set<string> =
     Blade.Runtime.runOnLargeStack (fun () ->
         // The private mirror is a compiled-lane form (rule `private-mirror
@@ -805,30 +1035,30 @@ and runProgramCore (reading: DeferReading) (printDeferred: Set<string> option) (
                       ForceCell = Loops.forceCell }
                 state.Hooks <- Some hooks
                 stateRef.Value <- Some state
-                execProgram state merged program testName memoIn printOnly printDeferred
+                execProgram state merged program testName memoIn printOnly printDeferred stores
             finally
                 Blade.IR.restoreAnalysisContext savedCtx
         with
         | InterpPanic (code, msg, file, line) ->
             let frames = match stateRef.Value with Some st -> Core.capturedFrames st | None -> []
-            ({ ExitCode = ExitPanic; Stdout = ""; Stderr = formatPanic code msg file line frames; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitPanic; Stdout = ""; Stderr = formatPanic code msg file line frames; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None); StepBudgetExceeded = (code = "BL8005" && msg = StepBudgetMessage) }, emptyMemo, Set.empty)
         | Core.InterpUnsupported feature ->
-            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None); StepBudgetExceeded = false }, emptyMemo, Set.empty)
         // Array layer's own "not yet interpreted" signal: ArrayOps compiles
         // before Core, so it raises its own ArrayOpUnsupported instead, which
         // must SKIP-classify identically (Interp/ArrayOps.fs CONTRACT NOTE (2)).
         | ArrayOps.ArrayOpUnsupported feature ->
-            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None); StepBudgetExceeded = false }, emptyMemo, Set.empty)
         | Print.PrintUnsupported feature ->
-            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None); StepBudgetExceeded = false }, emptyMemo, Set.empty)
         // Scalar-numerics layer's own signal, on the same footing and for the
         // same reason (Numerics.fs compiles before Core, so it cannot raise
         // InterpUnsupported): a complex intrinsic this build cannot reproduce
         // bit-exactly is a gap in the INTERPRETER, not a fault in the program.
         | Numerics.NumericsUnsupported feature ->
-            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty)
+            ({ ExitCode = ExitUnsupported; Stdout = ""; Stderr = $"interp-unsupported: {feature}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None); StepBudgetExceeded = false }, emptyMemo, Set.empty)
         | ex ->
-            ({ ExitCode = ExitInterpBug; Stdout = ""; Stderr = $"interp-error: {ex.Message}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None) }, emptyMemo, Set.empty))
+            ({ ExitCode = ExitInterpBug; Stdout = ""; Stderr = $"interp-error: {ex.Message}"; IgnoredPlanTable = (match stateRef.Value with Some st -> st.IgnoredPlan | None -> None); StepBudgetExceeded = false }, emptyMemo, Set.empty))
 
 /// `runProgramMemoReading` under the reading BLADE_INTERP_READING selects now.
 let runProgramMemo (program: IRProgram) (testName: string) (limits: InterpLimits)
@@ -841,6 +1071,15 @@ let runProgramMemo (program: IRProgram) (testName: string) (limits: InterpLimits
 let runProgram (program: IRProgram) (testName: string) (limits: InterpLimits) : InterpResult =
     fst (runProgramMemo program testName limits emptyMemo None)
 
+/// The one-shot form that also reads streams (whole) and interprets provider
+/// writes, by returning what each would write; no file is touched. The writes
+/// of a run that stopped are the ones it reached. The provider tests compare
+/// them with the stores the compiled program wrote.
+let runProgramWithStores (program: IRProgram) (testName: string) (limits: InterpLimits) : InterpResult * StoreWrite list =
+    let stores = ResizeArray<StoreWrite>()
+    let (r, _, _) = runProgramCore (deferReadingFromKnob ()) None program testName limits emptyMemo None (Some stores)
+    (r, List.ofSeq stores)
+
 /// The one-shot form under an explicit evaluation reading (the borrow oracle).
 let runProgramReading (reading: DeferReading) (program: IRProgram) (testName: string) (limits: InterpLimits) : InterpResult =
     fst (runProgramMemoReading reading program testName limits emptyMemo None)
@@ -850,5 +1089,5 @@ let runProgramReading (reading: DeferReading) (program: IRProgram) (testName: st
 /// the uncomputed bindings the run printed.
 let runProgramPrinting (reading: DeferReading) (printDeferred: Set<string> option) (program: IRProgram)
                        (testName: string) (limits: InterpLimits) : InterpResult * Set<string> =
-    let (r, _, printed) = runProgramCore reading printDeferred program testName limits emptyMemo None
+    let (r, _, printed) = runProgramCore reading printDeferred program testName limits emptyMemo None None
     (r, printed)

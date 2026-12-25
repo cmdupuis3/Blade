@@ -1,0 +1,29 @@
+// TEST: a block's named lambda that calls a generic function takes its own instance (G804)
+// `h` took the declared result of `f`, which the first call of `f` then typed
+// for every other use: BL3020 at the map, BL9002 at the call.
+let w: Array<Float64 like Idx<2>> = [1.5, 2.0]
+let y: Array<Float32 like Idx<2>> = [1.5, 2.0]
+function f(x) = x + x
+let kernel = {
+    let a = f(y(0))
+    let h = lambda(v) -> f(v)
+    method_for(w) <@> h |> compute
+}
+let called = {
+    let a = f(y(0))
+    let h = lambda(v) -> f(v)
+    (h(w(0)), h(y(1)), h(3))
+}
+function outer(b) = {
+    let g = lambda(x) -> x * 2.0
+    let a = g(1.0)
+    let s = g
+    let h = lambda(v) -> s(v)
+    reduce(method_for(b) <@> h, (+))
+}
+let o64 = outer(w)
+let o32 = outer(y)
+// EXPECT: kernel = [3.0, 4.0]
+// EXPECT: called = (3.0, 4.0, 6)
+// EXPECT: o64 = 7.0
+// EXPECT: o32 = 7.0

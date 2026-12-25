@@ -113,7 +113,7 @@ let rec freeVars (bound: Set<string>) (e: Expr) : Set<string> =
     | ExprKind.ExprReynolds (i, _) | ExprKind.ExprStatic i
     | ExprKind.ExprPartialApp (_, i, _)
     | ExprKind.ExprHalo (_, i) -> fv i
-    | ExprKind.ExprBinOp (_, _, l, r) | ExprKind.ExprDotDot (l, r)
+    | ExprKind.ExprBinOp (_, _, l, r) | ExprKind.ExprDotDot (l, r) | ExprKind.ExprSubset (l, _, r)
     | ExprKind.ExprTupleIndex (l, r) | ExprKind.ExprGuard (l, r)
     | ExprKind.ExprReplicate (l, r) | ExprKind.ExprMask (l, r)
     | ExprKind.ExprCompound (l, r) | ExprKind.ExprSparse (l, r) | ExprKind.ExprIntersect (l, r)

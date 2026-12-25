@@ -1,0 +1,95 @@
+// TEST: Memfree Rebound Block Arrays That Stay
+// The neighbours of 567: an array of the block that an outer name, a struct or the
+// name itself still refers to after the block, or that one trip only assigns.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+let xs: A = [3.0, 1.0, 2.0]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function half(u: A) -> A = method_for(range<C>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function sum_of(u: A) -> Float64 = {
+    let s = reduce(u, (+))
+    s
+}
+struct Pr { v: A, z: Float64 }
+// the outer name takes the first array, then the new one
+function outer(k: Int64) -> Float64 = {
+    let mut o: A = [0.0, 0.0, 0.0]
+    let mut q: A = [0.0, 0.0, 0.0]
+    let r = if k > 1 then {
+        let mut a: A = [1.0, 2.0, Float64(k)]
+        o = a
+        a = sort(xs, lambda(x) -> x)
+        q = a
+        a(0)
+    } else 0.0
+    let g = make(7.0)
+    r + sum_of(o) + q(2) + g(0)
+}
+// a struct bound outside takes it
+function field(k: Int64) -> Float64 = {
+    let z0: A = [0.0, 0.0, 0.0]
+    let mut o = Pr { v = z0, z = 1.0 }
+    let r = if k > 1 then {
+        let mut a: A = [1.0, 2.0, Float64(k)]
+        a = sort(xs, lambda(x) -> x)
+        let p = Pr { v = a, z = 2.0 }
+        o = p
+        a(0)
+    } else 0.0
+    let g = make(7.0)
+    r + sum_of(o.v) + g(0)
+}
+// an inner block assigns the outer block's name
+function inner(k: Int64) -> Float64 = {
+    if k > 1 then {
+        let mut a: A = [1.0, 2.0, Float64(k)]
+        let q = { let s = sort([Float64(k), 1.0, 0.5], lambda(x) -> x); a = s; s(0) }
+        let g = make(7.0)
+        q + sum_of(a) + g(0)
+    } else 0.0
+}
+// one trip assigns, another writes a cell
+function some(k: Int64) -> Float64 = {
+    if k > 1 then {
+        let mut a: A = [1.0, 2.0, Float64(k)]
+        if k > 3 then { let s = sort([Float64(k), 1.0, 0.5], lambda(x) -> x); a = s } else { a(0) = 7.0 }
+        let g = make(7.0)
+        sum_of(a) + g(0)
+    } else 0.0
+}
+// the assignment stands in the bound of a range
+function hidden(k: Int64) -> Float64 = {
+    let r = method_for(0..2) <@> lambda(i) -> {
+        let mut a: A = [Float64(k), 2.0, 0.0]
+        let n = extents(0..{ a = xs; 3 })
+        a(0) + Float64(n)
+    } |> compute
+    reduce(r, (+)) + xs(0)
+}
+// two names change places
+function swapped(k: Int64) -> Float64 = {
+    if k > 1 then {
+        let mut a: A = [1.0, 2.0, Float64(k)]
+        let mut b: A = sort(xs, lambda(x) -> x)
+        let c = a
+        a = b
+        b = c
+        a(0) = 5.0
+        sum_of(a) + b(2) + c(0)
+    } else 0.0
+}
+let outer_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> outer(k), (+))
+let field_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> field(k), (+))
+let inner_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> inner(k), (+))
+let some_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> some(k), (+))
+let hidden_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> hidden(k), (+))
+let swapped_sum = reduce(method_for(range<Trips>) <@> lambda(k) -> swapped(k), (+))
+let total = outer_sum + field_sum + inner_sum + some_sum + hidden_sum + swapped_sum
+// EXPECT: outer_sum = 1325.0
+// EXPECT: field_sum = 546.0
+// EXPECT: inner_sum = 1121.0
+// EXPECT: some_sum = 1117.0
+// EXPECT: hidden_sum = 600.0
+// EXPECT: swapped_sum = 1197.0
+// EXPECT: total = 5906.0

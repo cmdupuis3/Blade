@@ -306,6 +306,7 @@ let rec private anyExpr (p: Expr -> bool) (e: Expr) : bool =
     | ExprKind.ExprIf (c, t, f) -> any c || any t || any f
     | ExprKind.ExprTuple es | ExprKind.ExprArrayLit es | ExprKind.ExprZip es | ExprKind.ExprStack es | ExprKind.ExprSequence es -> List.exists any es
     | ExprKind.ExprJoin (es, _) -> List.exists any es
+    | ExprKind.ExprSubset (a, _, rng) -> any a || any rng
     | ExprKind.ExprBlock (stmts, fin) ->
         let stmtAny s =
             let rec go s =
@@ -4284,6 +4285,7 @@ let rec private stripQualified (aliases: Set<string>) (e: Expr) : Expr =
     | ExprKind.ExprGroupBucket g -> inheritSpan e (ExprGroupBucket (r g))
     | ExprKind.ExprAlign (es, spec) -> inheritSpan e (ExprAlign (List.map r es, spec))
     | ExprKind.ExprJoin (es, d) -> inheritSpan e (ExprJoin (List.map r es, d))
+    | ExprKind.ExprSubset (a, d, rng) -> inheritSpan e (ExprSubset (r a, d, r rng))
     | ExprKind.ExprTupleIndex (t, i) -> inheritSpan e (ExprTupleIndex (r t, r i))
     | ExprKind.ExprGuard (c, b) -> inheritSpan e (ExprGuard (r c, r b))
     | ExprKind.ExprReplicate (c, b) -> inheritSpan e (ExprReplicate (r c, r b))
@@ -4363,10 +4365,10 @@ let private expandModuleCore (modules: ModuleDecl list) (decls: Located<Decl> li
             match d.Value with
             | DeclImport (["ad"], ImportQualified aliasOpt) -> Some (defaultArg aliasOpt "ad")
             | _ -> None)
-    match resolveStatics decls with
+    match Blade.ElabShapes.elaborationStatics modules decls with
     | Error e -> Error $"PPL elaboration: static resolution failed: {e}"
     // Fold failures are the type-checker's to report (assertion semantics).
-    | Ok (statics, _) ->
+    | Ok statics ->
         // Pass 0.5: strip indep(...) conjuncts out of struct where-invariants (static licenses, not runtime propositions);
         // residual invariants keep their construction-time validate().
         let mutable structIndep : Map<string, (string * string) list> = Map.empty

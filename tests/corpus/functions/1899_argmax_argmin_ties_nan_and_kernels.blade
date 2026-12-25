@@ -1,0 +1,21 @@
+// TEST: Functions: arrays.argmax and argmin: ties, NaN, integers, per row
+// The first of several equal cells, the first NaN when there is one. As a kernel
+// each answers per row. The row may be over a named axis; the answer is a plain
+// position.
+from arrays import argmax, argmin
+type K = Idx<5>
+let xs: Array<Float64 like K> = [4.0, 1.0, 5.0, 5.0, 1.0]
+let nan = 0.0 / 0.0
+let a = argmax(xs)
+let b = argmin(xs)
+let c = argmax([1.0, nan, 3.0, nan])
+let d = argmin([1.0, 0.5, nan])
+let e = argmin([3, -1, 2])
+let m: Array<Float32 like Idx<2>, Idx<3>> = [[4.0, 2.0, 1.0], [1.0, 1.0, 3.0]]
+let f = method_for(m) <@> argmax |> compute
+// EXPECT: a = 2
+// EXPECT: b = 1
+// EXPECT: c = 1
+// EXPECT: d = 2
+// EXPECT: e = 1
+// EXPECT: f = [0, 2]

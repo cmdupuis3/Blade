@@ -1773,10 +1773,9 @@ let readVarData (path: string) (varName: string) : Result<Blade.ProviderRegistry
                     ZarrProvider.readArrayDataFrom (icechunkChunkSource ra) ra.Meta
                     |> Result.map adaptVarData))
 
-/// Wreath (OrbIdx depth >= 2) canonical pool read. Presence of this function
-/// in the spec is the provider's wreath CAPABILITY flag at every seam; the
-/// pool itself rides the shared chunk-source core.
-let readWreathPool (path: string) (varName: string) : Result<Blade.ProviderRegistry.ProviderVarData, string> =
+/// The canonical pool of a variable whose packed layout `accept` takes.
+let private readPoolWhere (accept: ZarrProvider.BladeLayout -> Result<unit, string>) (otherwise: string)
+                          (path: string) (varName: string) : Result<Blade.ProviderRegistry.ProviderVarData, string> =
     match load path with
     | Error e -> Error e
     | Ok (LoadedRepo _) ->
@@ -1785,13 +1784,28 @@ let readWreathPool (path: string) (varName: string) : Result<Blade.ProviderRegis
         findArray ck varName
         |> Result.bind (fun (_, meta) ->
             match meta.Blade with
-            | Some l when l.Group.Sym = SymWreath ->
-                resolveArray path varName
+            | Some l ->
+                accept l
+                |> Result.mapError (fun what -> $"variable '{varName}' has {what}")
+                |> Result.bind (fun () -> resolveArray path varName)
                 |> Result.bind (fun ra ->
                     ZarrProvider.readPackedPoolFrom (icechunkChunkSource ra) ra.Meta
                     |> Result.map adaptVarData)
-            | Some _ -> Error $"variable '{varName}' has a depth-1 packed (sym/antisym) layout, not an orbit head"
-            | None -> Error $"variable '{varName}' is an ordinary dense array, not an orbit (iterated-wreath) pool")
+            | None -> Error $"variable '{varName}' is an ordinary dense array, not {otherwise}")
+
+/// Wreath (OrbIdx depth >= 2) canonical pool read. Presence of this function
+/// in the spec is the provider's wreath CAPABILITY flag at every seam; the
+/// pool itself rides the shared chunk-source core.
+let readWreathPool : string -> string -> Result<Blade.ProviderRegistry.ProviderVarData, string> =
+    readPoolWhere
+        (fun l -> if l.Group.Sym = SymWreath then Ok () else Error "a depth-1 packed (sym/antisym) layout, not an orbit head")
+        "an orbit (iterated-wreath) pool"
+
+/// The canonical pool of a depth-1 packed variable (ProviderSpec.ReadPackedPool).
+let readPackedPool : string -> string -> Result<Blade.ProviderRegistry.ProviderVarData, string> =
+    readPoolWhere
+        (fun l -> if l.Group.Sym <> SymWreath then Ok () else Error "an orbit (iterated-wreath) head, not a depth-1 packed layout")
+        "a packed pool"
 
 // ---------------------------------------------------------------------------
 // Axis identity: the coordinate fingerprint (plan §5.2)
@@ -2216,6 +2230,7 @@ let emptyRepoModule (moduleName: string) : IRModule = {
     LetMutBinders = Set.empty
     DerivedFuncOrigins = Map.empty
     FunctionAliasNames = Set.empty
+    StaticTables = Set.empty
 }
 
 /// The dims/vars module for a resolved checkout. Node user data is verbatim
@@ -2432,14 +2447,6 @@ module CppIcechunk =
           "#include <cstdint>"
           "#include <string>"
           "#include <limits>" ]
-
-    let private elemCppOf (t: IRType) : string =
-        match t with
-        | IRTScalar ETFloat32 -> "float"
-        | IRTScalar ETFloat64 -> "double"
-        | IRTScalar ETInt32 -> "int"
-        | IRTScalar ETInt64 -> "long long"
-        | _ -> "double"
 
     let private normPath (p: string) : string = p.Replace('\\', '/')
 
@@ -2717,7 +2724,7 @@ module CppIcechunk =
         if ra.Meta.Shape.IsEmpty then
             internalError $"icechunk codegen: variable '{varName}' is rank 0 -- rank-0 arrays are not supported by the icechunk provider (this indicates a typing inconsistency)"
         let v = cppVarName
-        let elemCpp = elemCppOf arrType.ElemType
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp arrType.ElemType
         let assemble = ZarrProvider.CppZarr.genAssembleFlatVia path (icechunkChunkFetch ra) ra.Meta v elemCpp
         assemble @ materializeFlat ra v elemCpp true true
 
@@ -2738,7 +2745,7 @@ module CppIcechunk =
         if ra.Meta.Shape.IsEmpty then
             internalError $"icechunk codegen: variable '{varName}' is rank 0 -- rank-0 arrays are not supported by the icechunk provider (this indicates a typing inconsistency)"
         let v = cppVarName
-        let elemCpp = elemCppOf arrType.ElemType
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp arrType.ElemType
         let fetch = icechunkChunkFetch ra
         let phase1 =
             [ $"size_t {v}__read1 = 0, {v}__read2 = 0;" ]
@@ -2786,7 +2793,7 @@ module CppIcechunk =
                  internalError $"icechunk codegen: variable '{varName}': the store declares an orbit (iterated-wreath) head, so the variable must type as a SOLE OrbIdx group")
             if opts.Distribute then
                 unsupported $"icechunk codegen: variable '{varName}': the MPI-distributed read is not defined for an OrbIdx (iterated-wreath) pool (spec_version 2 is the flat single-pool layout only)"
-            ZarrProvider.CppZarr.genAssembleFlatVia path (icechunkChunkFetch ra) meta cppVarName (elemCppOf arrType.ElemType)
+            ZarrProvider.CppZarr.genAssembleFlatVia path (icechunkChunkFetch ra) meta cppVarName (Blade.ProviderRegistry.poolElemCpp arrType.ElemType)
         | Some layout ->
             let g = layout.Group
             (match arrType.IndexTypes with
@@ -2805,7 +2812,7 @@ module CppIcechunk =
              | [] -> internalError $"icechunk codegen: variable '{varName}': packed read with no index types")
             // opts.Distribute is ignored for the flat pool layout, exactly as
             // the Zarr provider does: only the blocks assembler is rank-scoped.
-            ZarrProvider.CppZarr.genAssembleFlatVia path (icechunkChunkFetch ra) meta cppVarName (elemCppOf arrType.ElemType)
+            ZarrProvider.CppZarr.genAssembleFlatVia path (icechunkChunkFetch ra) meta cppVarName (Blade.ProviderRegistry.poolElemCpp arrType.ElemType)
 
     /// Writes are refused BY NAME: an Icechunk write is a COMMIT, not an
     /// in-place store write (§8, §11).
@@ -2838,6 +2845,7 @@ let spec : Blade.ProviderRegistry.ProviderSpec = {
     // via the shared chunk-source core).
     GenReadPacked = Some CppIcechunk.genReadPacked
     ReadWreathPool = Some readWreathPool
+    ReadPackedPool = Some readPackedPool
     GenReadCompoundVar = None  // load_compound: refused loudly, as Zarr
     GenWriteVar = CppIcechunk.genWriteVar
     GenStreamOpen = None       // `.stream`: deferred (the baked table makes fiber reads easy later)

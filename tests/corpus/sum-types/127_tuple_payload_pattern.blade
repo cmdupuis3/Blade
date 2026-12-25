@@ -1,0 +1,11 @@
+// TEST: A tuple payload is taken apart by a tuple pattern in its own parentheses
+// ============================================================================
+// The spelling 126's message gives.
+type Shape = Rect : (Float64, Float64) | Dot
+function area(s: Shape) -> Float64 = match s with
+    | Rect((w, h)) -> w * h
+    | Dot -> 0.0
+let a = area(Rect((Float64(2.0), Float64(3.0))))
+let b = area(Dot)
+// EXPECT: a = 6.0
+// EXPECT: b = 0.0

@@ -1,0 +1,62 @@
+// TEST: Memfree Members Read By Callers Of Every Kind
+// Gap G640, the caller's side: a body that receives a carrier of fresh arrays and
+// returns an array, lends a member or the whole carrier to a call, folds a row, a
+// recursion's step, and a kernel. Each frees the members once.
+type Trips = Idx<40>
+type Step = Idx<4>
+struct Pair { left: Array<Float64 like Idx<2>, RaggedIdx<_>>, right: Array<Float64 like Idx<2>, RaggedIdx<_>>, tag: Int64 }
+function both() -> (Array<Float64 like Idx<2>, RaggedIdx<_>>, Array<Float64 like Idx<2>, RaggedIdx<_>>) = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    let s: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[4.0], [5.0, 6.0]]
+    (r, s)
+}
+function paired() -> Pair = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    let s: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[4.0], [5.0, 6.0]]
+    Pair { left = r, right = s, tag = 2 }
+}
+function total(r: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Float64 = r(0, 0) + r(1, 0) + r(1, 1)
+function doubled(a: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = method_for(a) <@> lambda(e) -> e * 2.0 |> compute
+function corners(p: Pair) -> Float64 = p.left(0, 0) + p.right(1, 1)
+function cells() -> Array<Float64 like Idx<2>> = {
+    let (r, s) = both()
+    [r(0, 0) + r(1, 1), s(1, 0)]
+}
+function lent() -> Float64 = {
+    let (r, s) = both()
+    let d = doubled(s)
+    total(r) + reduce(s(1), (+)) + d(1, 1)
+}
+function carried() -> Float64 = {
+    let t = paired()
+    corners(t) + Float64(t.tag)
+}
+function steps() -> Float64 = {
+    let rec x: Array<Float64 like Step> =
+        match x with
+        | zero -> zero
+        | prefix :: n -> prefix :: {
+            let (r, s) = both()
+            prefix(n - 1) * 0.5 + r(1, 0) + s(0, 0)
+        }
+    reduce(x, (+))
+}
+let one = cells()
+// EXPECT: one = [4.0, 5.0]
+let two = lent()
+// 6 + 11 + 12
+// EXPECT: two = 29.0
+let three = carried()
+// EXPECT: three = 9.0
+let four = steps()
+// 6 + 9 + 10.5 + 11.25
+// EXPECT: four = 36.75
+let inner = reduce(method_for(range<Trips>) <@> lambda(k) -> {
+    let (r, s) = both()
+    r(1, 1) + s(0, 0) + Float64(k)
+}, (+))
+// 40 * 7 + 780
+// EXPECT: inner = 1060.0
+let trips = reduce(method_for(range<Trips>) <@> lambda(k) -> reduce(cells(), (+)) + lent() + carried() + steps() + Float64(k), (+))
+// 40 * 83.75 + 780
+// EXPECT: trips = 4130.0

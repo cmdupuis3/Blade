@@ -26,34 +26,10 @@ let streamedOperandWhy = "an operand of the producer is a streamed provider read
 /// (the inline-forms lift compiles before this file and reads the same channel).
 let irTypeExtentExprs (t: IRType) : IRExpr list = IRLift.typeExtentExprs t
 
-/// Every type and index expression embedded in the nodes of `e` -- a
-/// variable's or call's type, an array literal's, an apply's output, operand
-/// and shared index types, a range's index records, an `ungroup`'s source
-/// index records -- as extent expressions; and, recursively, those embedded
-/// in the extracted extents themselves, to COMPLETION (types are finite
-/// trees; each extent object is expanded once, by reference, which also keeps
-/// it linear on a type shared by many nodes). Each extent object is returned
-/// once. The per-node half is ONE definition, `IRLift.nodeExtentExprs` (its
-/// exhaustive constructor table; OptimizeTests
-/// `rec_fold_ring_constructor_table_walkers` pins every type-carrying field
-/// against this function).
-let embeddedExtentExprs (e: IRExpr) : IRExpr list =
-    let acc = ResizeArray<IRExpr>()
-    let seen = System.Collections.Generic.HashSet<IRExpr>(HashIdentity.Reference)
-    let rec visit (depth: int) (root: IRExpr) =
-        let found = ResizeArray<IRExpr>()
-        iterIRExpr (fun n -> found.AddRange(IRLift.nodeExtentExprs n)) root
-        for x in found do
-            // COMPLETE (gap G89, lane-D review): every extent is expanded
-            // once, by reference -- extents are subterms of finite type
-            // trees, so this terminates without a depth bound (the old bound
-            // of 8 let a write nested deeper slip past every client: the
-            // never-written closure, the foreign-reference census).
-            if seen.Add x then
-                acc.Add x
-                visit (depth + 1) x
-    visit 0 e
-    List.ofSeq acc
+/// Every extent expression the types and index records in `e` carry, to
+/// completion: `IRLift.embeddedExtentExprs` (IRMono, which compiles before
+/// this file, reads the same channel).
+let embeddedExtentExprs (e: IRExpr) : IRExpr list = IRLift.embeddedExtentExprs e
 
 /// A kernel reference resolved through the module's own function table
 /// (the AsyncLocal CallablesTable is not installed at this point in the
@@ -261,7 +237,7 @@ let private writeJoin (a: WriteProvenance) (b: WriteProvenance) =
 let allocationFreeValueType (t: IRType) : bool =
     let rec go (t: IRType) =
         match stripUnits t with
-        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool | ETComplex64 | ETComplex128) -> true
+        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool | ETComplex64 | ETComplex128) -> true
         // an index tag is judged by its INNER type (a string-valued EnumIdx label
         // is a std::string in C++); bare Nat is excluded (no LLVM scalar arm)
         | IRTIdxTagged (inner, _) -> go inner
@@ -298,38 +274,60 @@ let internal isDeferredForm (e: IRExpr) : bool =
 /// (`|> compute`, a stored value). Shared by the write analysis and the
 /// retention analysis (gap G221).
 let private outerDeferredValue (facts: WriteFacts) (id: IRId) : IRExpr option =
-    // WALKER: spine -- follows a read of an outer let through aliases, tuple projections, array views, tuples and let chains (the IRLift rule) to the deferred computation it runs; default None = "a stored value, nothing runs at the read": every other form is evaluated at its binding by IRLift.computeDeferredIds
-    let rec chase (seen: Set<IRId>) (x: IRExpr) =
+    // The computations each name leads to, found once per name: a chain of
+    // tuples that repeat an alias (`let p2 = (y1, y1, y1); let y2 = p2[0]; ..`)
+    // names one value along exponentially many paths (gap G270). An answer the
+    // cycle cut below shortened depends on where the chase began and is not kept.
+    let known = System.Collections.Generic.Dictionary<IRId, IRExpr list>()
+    let mutable cut = false
+    // WALKER: spine -- follows a read of an outer let through aliases, tuple projections, array views, tuples and let chains (the IRLift rule) to the deferred computation it runs; default [] = "a stored value, nothing runs at the read": every other form is evaluated at its binding by IRLift.computeDeferredIds
+    let rec chase (seen: Set<IRId>) (x: IRExpr) : IRExpr list =
         match x with
-        | IRVar (j, _) when not (seen.Contains j) ->
-            (match facts.OuterLet j with
-             | Some v -> chase (seen.Add j) v
-             | None -> None)
+        | IRVar (j, _) ->
+            (match known.TryGetValue j with
+             | true, live -> live
+             | _ when seen.Contains j ->
+                cut <- true
+                []
+             | _ ->
+                match facts.OuterLet j with
+                | None -> []
+                | Some v ->
+                    let cutBefore = cut
+                    cut <- false
+                    let live = chase (seen.Add j) v
+                    if not cut then known[j] <- live
+                    cut <- cut || cutBefore
+                    live)
         // a projection of a deferred pack runs the pack
         | IRTupleProj (b, _, _) -> chase seen b
-        // an array VIEW (partial index `m(i)`, slice,
+        // an array VIEW (partial index `m(i)`,
         // shift, reverse, curry) of a deferred value is
         // virtual too: reading it runs the producer
         // (EmitLlvm rowView keeps AVirt / AVirtFlat).
         // An explicit `|> compute` stays the boundary.
-        | IRIndex (b, _, _) | IRSlice (b, _, _, _) | IRShift (b, _, _, _)
+        | IRIndex (b, _, _) | IRShift (b, _, _, _)
         | IRReverse (b, _) | IRCurry (b, _, _) when not (try holdsNoStorage (typeOf x) with _ -> true) ->
             chase seen b
         | IRTuple es ->
             // every component is chased by the SAME
             // rules (names, projections, views,
             // deferred forms); a stored component
-            // (evaluated at its let) drops out
-            let live = es |> List.choose (chase seen)
-            if live.IsEmpty then None else Some (IRTuple live)
+            // (evaluated at its let) drops out, and a
+            // component named twice counts once
+            let taken = System.Collections.Generic.HashSet<IRExpr>(HashIdentity.Reference)
+            es |> List.collect (chase seen) |> List.filter taken.Add
         // a let CHAIN defers exactly when its final value does
         // (IRLift.computeDeferredIds): IRLift wraps a deferred binding this
         // way when it hoists an inline operand (`method_for([1.0, 2.0]) <@> k`);
         // the whole chain is what a read runs, prelude included
-        | IRLet (_, _, b) -> chase seen b |> Option.map (fun _ -> x)
-        | v when isDeferredForm v -> Some v
-        | _ -> None
-    facts.OuterLet id |> Option.bind (chase (Set.singleton id))
+        | IRLet (_, _, b) -> if (chase seen b).IsEmpty then [] else [ x ]
+        | v when isDeferredForm v -> [ v ]
+        | _ -> []
+    match facts.OuterLet id |> Option.map (chase (Set.singleton id)) with
+    | None | Some [] -> None
+    | Some [ one ] -> Some one
+    | Some live -> Some (IRTuple live)
 
 /// THE WRITE ANALYSIS (gaps G41 / G43; exprMayWriteWith / callableMayWriteWith): does evaluating `root` write storage
 /// that another evaluation can observe? Shared by codegen's reorder licence
@@ -413,6 +411,13 @@ let private writeAnalyzer (facts: WriteFacts) =
             s
     /// The writes of one body, as a provenance summary over its parameters.
     and walkBody (paramIdx: Map<IRId, int>) (paramNames: Map<string, int>) (body: IRExpr) : WriteProvenance =
+        let struct (s, _, _) = walkBodyAt paramIdx paramNames body
+        s
+    /// The same, with the first node found writing at all, and the first
+    /// found writing outside the body (an assignment, a call, a callable
+    /// named as a kernel): what `writeSiteOf` reports a refusal at.
+    and walkBodyAt (paramIdx: Map<IRId, int>) (paramNames: Map<string, int>) (body: IRExpr)
+        : struct (WriteProvenance * IRExpr voption * IRExpr voption) =
         let locals = System.Collections.Generic.Dictionary<IRId, IRExpr>()
         let walkedLets = System.Collections.Generic.HashSet<IRId>()
         // THE ROOTS: the body AND the extents its types carry (a range bound
@@ -469,7 +474,7 @@ let private writeAnalyzer (facts: WriteFacts) =
                     writeJoin fromInit (rebound seen id)
             | _ when scalarTyped -> writeNone
             | IRVar _ | IRParam _ -> { writeNone with External = true }
-            | IRIndex (b, _, _) | IRFieldAccess (b, _) | IRSlice (b, _, _, _) | IRShift (b, _, _, _)
+            | IRIndex (b, _, _) | IRFieldAccess (b, _) | IRShift (b, _, _, _)
             | IRReverse (b, _) | IRCurry (b, _, _) -> prov seen b
             | IRTupleProj (IRTuple es, i, false) when i >= 0 && i < es.Length -> prov seen (es[i])
             | IRTupleProj (b, _, _) -> prov seen b
@@ -487,8 +492,14 @@ let private writeAnalyzer (facts: WriteFacts) =
             | IRIndex (b, _, _) | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> targetBase b
             | other -> other
         let mutable acc = writeNone
-        let add (p: WriteProvenance) = acc <- writeJoin acc p
+        let mutable firstWrite : IRExpr voption = ValueNone
+        let mutable firstExternal : IRExpr voption = ValueNone
+        let addAt (node: IRExpr) (p: WriteProvenance) =
+            if firstWrite.IsNone && (p.External || not p.Params.IsEmpty) then firstWrite <- ValueSome node
+            if firstExternal.IsNone && p.External then firstExternal <- ValueSome node
+            acc <- writeJoin acc p
         let rec visit (e: IRExpr) =
+            let add (p: WriteProvenance) = addAt e p
             if not acc.External then
                 match e with
                 // A print-replay row (rec-print-replay v1) writes STORAGE
@@ -573,11 +584,11 @@ let private writeAnalyzer (facts: WriteFacts) =
         // writes (round 4 wave 6, the G186 diff review: a helper hiding such a
         // bound slipped past the join producer's interval audit)
         for r in roots do visit r
-        acc
-    (summaryOf, walkBody)
+        struct (acc, firstWrite, firstExternal)
+    (summaryOf, walkBody, walkBodyAt)
 
 let exprMayWriteWith (facts: WriteFacts) (root: IRExpr) : bool =
-    let (_, walkBody) = writeAnalyzer facts
+    let (_, walkBody, _) = writeAnalyzer facts
     let s = walkBody Map.empty Map.empty root
     s.External || not s.Params.IsEmpty
 
@@ -588,8 +599,29 @@ let exprMayWriteWith (facts: WriteFacts) (root: IRExpr) : bool =
 /// that treats the two differently (Lowering's parallel-body refusal: a
 /// `mut` parameter is the caller's to grant, a capture is a race).
 let callableWriteSummaryWith (facts: WriteFacts) (c: IRCallable) : WriteProvenance =
-    let (summaryOf, _) = writeAnalyzer facts
+    let (summaryOf, _, _) = writeAnalyzer facts
     summaryOf c
+
+/// WHERE a write these analyses found is written, for a refusal (G305): the
+/// span of the assignment, or of the call that makes it. `params` are the
+/// parameters `root` is a body of (a kernel's own; none for an expression), and
+/// a callable named as a kernel is followed into its body. None when the first
+/// writing node carries no location (a synthesized store, an unreadable name).
+let writeSiteOf (facts: WriteFacts) (ps: IRParam list) (root: IRExpr) : Blade.Ast.Span option =
+    let (_, _, walkBodyAt) = writeAnalyzer facts
+    let rec siteIn (seen: Set<IRId>) (ps: IRParam list) (root: IRExpr) : Blade.Ast.Span option =
+        let paramIdx = ps |> List.mapi (fun i p -> (p.VarId, i)) |> Map.ofList
+        let paramNames = ps |> List.mapi (fun i p -> (p.Name, i)) |> Map.ofList
+        let struct (_, firstWrite, firstExternal) = walkBodyAt paramIdx paramNames root
+        let located (loc: SrcLoc) = if loc.Span.StartLine > 0 then Some loc.Span else None
+        match (if firstExternal.IsSome then firstExternal else firstWrite) with
+        | ValueSome (IRAssignAt (_, _, loc)) | ValueSome (IRAppAt (_, _, _, loc)) -> located loc
+        | ValueSome n ->
+            (match facts.Resolve n with
+             | Some c when not (seen.Contains c.Id) -> siteIn (seen.Add c.Id) c.Params c.Body
+             | _ -> None)
+        | ValueNone -> None
+    siteIn Set.empty ps root
 
 /// An ABSTRACT FUNCTION VALUE for the callback table: the callables an
 /// expression may denote (`Fns`, by callable id), whether it may denote
@@ -846,7 +878,7 @@ let callbackTable (resolve: IRExpr -> IRCallable option) (funcs: IRCallable list
         |> Map.ofSeq
 
 let callableMayWriteWith (facts: WriteFacts) (c: IRCallable) : bool =
-    let (summaryOf, _) = writeAnalyzer facts
+    let (summaryOf, _, _) = writeAnalyzer facts
     let s = summaryOf c
     s.External || not s.Params.IsEmpty
 
@@ -872,7 +904,11 @@ let callableMayWriteWith (facts: WriteFacts) (c: IRCallable) : bool =
 ///   * a named outer deferred computation read here whose kernels may retain.
 /// Recursion: the least fixpoint from "retains nothing" (summaries computed
 /// during an unfinished iteration are dropped, as in the write analysis).
-let private retentionAnalyzer (facts: WriteFacts) =
+/// `frame`: the lets of one function's body, when the question is whether storage
+/// outlives a CALL of that function (callKeepsNothingWith): a closure of the body that
+/// assigns one of them, or a store into a field of one that is a tuple or a struct
+/// (which hold their members by value), keeps nothing beyond the call.
+let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
     let summaries = System.Collections.Generic.Dictionary<IRId, bool>()
     let carries (e: IRExpr) = not (try holdsNoStorage (typeOf e) with _ -> false)
     let rec retainsOf (c: IRCallable) : bool =
@@ -923,6 +959,12 @@ let private retentionAnalyzer (facts: WriteFacts) =
                 | IRAssign (IRVar (id, _), _) -> rebound.Add id |> ignore
                 | _ -> ()) r
         let privateRoot (id: IRId) = fresh.Contains id && not (rebound.Contains id)
+        // WALKER: spine -- a member of a tuple or struct down to the name that holds it; default false = "somebody else's storage", safe because the store then counts as kept
+        let rec memberOfFrame (e: IRExpr) =
+            match e with
+            | IRVar (id, _) -> frame.Contains id
+            | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> memberOfFrame b
+            | _ -> false
         let mutable found = false
         let rec visit (e: IRExpr) =
             if not found then
@@ -930,9 +972,10 @@ let private retentionAnalyzer (facts: WriteFacts) =
                 | IRReplayRow (_, row) -> visit row
                 | IRAssign (target, value) ->
                     (match target with
-                     | IRVar (id, _) when locals.Contains id -> ()
+                     | IRVar (id, _) when locals.Contains id || frame.Contains id -> ()
                      | IRVar (id, _) when (match value with IRVar (r, _) -> facts.MovesInto r = Some id | _ -> false) -> ()
                      | IRParam (nm, _, _) when outerNames.Contains nm -> ()
+                     | IRFieldAccess _ | IRTupleProj _ when memberOfFrame target -> ()
                      | IndexOfNamed (id, _, _, _) when privateRoot id -> ()
                      // a whole row's cells are COPIED: the target keeps no reference to the value
                      | _ when (match rowStoreOf target with Some (_, at, _) -> holdsNoStorage at.ElemType | None -> false) -> ()
@@ -993,7 +1036,7 @@ let private retentionAnalyzer (facts: WriteFacts) =
 
 /// May a call of `c` retain a reference to storage it was handed (G221)?
 let callableMayRetainWith (facts: WriteFacts) (c: IRCallable) : bool =
-    let (retainsOf, _) = retentionAnalyzer facts
+    let (retainsOf, _) = retentionAnalyzer facts Set.empty
     retainsOf c
 
 /// A checker over statements, sharing one summary table: may evaluating
@@ -1002,8 +1045,22 @@ let callableMayRetainWith (facts: WriteFacts) (c: IRCallable) : bool =
 /// `privates` are the scope lets whose cells a direct store may fill without
 /// retaining the stored value (eager fresh pools never whole-rebound).
 let retentionCheckerWith (facts: WriteFacts) : Set<IRId> -> Set<IRId> -> IRExpr -> bool =
-    let (_, walk) = retentionAnalyzer facts
+    let (_, walk) = retentionAnalyzer facts Set.empty
     fun (locals: Set<IRId>) (privates: Set<IRId>) (root: IRExpr) -> walk locals Set.empty privates root
+
+/// Is every reference to storage a call of `c` makes or is handed gone when the call
+/// ends, but for the value it returns? `frame`: the lets of its body (see
+/// retentionAnalyzer); empty for a function that may run inside itself and be handed a
+/// closure of its other call, where such a let is one of several calls'.
+let callKeepsNothingWith (facts: WriteFacts) (frame: Set<IRId>) (c: IRCallable) : bool =
+    let (retainsOf, _) = retentionAnalyzer facts frame
+    not (retainsOf c)
+
+/// The same of a block of statements, whose own lets are `lets`; a closure of it that
+/// assigns one of them answers no.
+let blockKeepsNothingWith (facts: WriteFacts) (lets: Set<IRId>) (block: IRExpr) : bool =
+    let (_, walk) = retentionAnalyzer facts Set.empty
+    not (walk lets Set.empty Set.empty block)
 
 /// The operands a module SIDE TABLE executes at binding `id`'s own site: a
 /// `compound(dense, mask)`'s two operands, a `sparse(values, keys)`'s values,
@@ -1235,18 +1292,23 @@ let scheduleHasLifetimeBarrierIn (programFuncs: IRCallable list) (modul: IRModul
     for b in modul.Bindings do values[b.Id] <- bindingPayloadExpr modul b
     for e in (modul.Bindings |> List.map _.Value) @ ((programFuncs @ modul.Functions) |> List.map _.Body) do
         iterIRExpr (function IRLet (id, v, _) -> values[id] <- v | _ -> ()) e
-    let rec go seen e =
+    // (each name entered once per question: a second path to it finds nothing new)
+    let rec go (seen: System.Collections.Generic.HashSet<IRId>) e =
         match e with
         | IRBeginPoolScope _ | IRReleasePools _ -> true
-        | IRVar (id, _) when not (Set.contains id seen) ->
+        | IRVar (id, _) when not (seen.Contains id) ->
             match Map.tryFind id funcs with
-            | Some f -> go (Set.add id seen) f.Body
+            | Some f ->
+                seen.Add id |> ignore
+                go seen f.Body
             | None ->
                 match values.TryGetValue id with
-                | true, v when isDeferredForm v || isFunctionTyped (typeOf v) -> go (Set.add id seen) v
+                | true, v when isDeferredForm v || isFunctionTyped (typeOf v) ->
+                    seen.Add id |> ignore
+                    go seen v
                 | _ -> false
         | ExprShape (children, _) -> children |> List.exists (go seen)
-    go Set.empty
+    fun e -> go (System.Collections.Generic.HashSet<IRId>()) e
 
 /// THE COPY OF A STORED ARRAY (formalism 10.2; round K, lane k10b, design A of
 /// the lead's ruling): `a |> compute` over a STORED array `a` is that array's

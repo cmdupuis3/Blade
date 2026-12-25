@@ -1,0 +1,5 @@
+// TEST: Subset Of An Empty Range (rejects)
+// A static range that holds no position is refused as everywhere (formalism 2.3); a backward one is the same case.
+// ERROR: BL3039
+let v = Float64([1.0, 2.0, 3.0])
+let w = subset(v, 0, 2..2)

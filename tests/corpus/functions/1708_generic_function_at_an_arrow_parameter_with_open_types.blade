@@ -1,0 +1,35 @@
+// TEST: a generic function named as an argument takes its instance with the call (G804)
+// `ap(tot, y)` over `f: (T^1) -> T^0` typed the argument at `tot`'s own
+// variables, which nothing at the call binds: BL6001, and one width for every
+// call of `ap`. The argument is a use of `tot`, decided with the call's.
+let y: Array<Float32 like Idx<3>> = [1.0, 2.0, 3.0]
+let w: Array<Float64 like Idx<2>> = [4.0, 5.0]
+let n: Array<Int64 like Idx<2>> = [4, 5]
+let M: Array<Float32 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+function tot(row: T^1) = reduce(row, (+))
+function twice(row: T^1) = row * 2.0
+function ap(f: (T^1) -> T^0, x: T^1) = f(x)
+function pa(x: T^1, f: (T^1) -> T^1) = f(x)
+function outer(q: T^1) = ap(tot, q)
+function chain(q: T^1) = ap(tot, pa(q, twice))
+let a32 = ap(tot, y)
+let a64 = ap(tot, w)
+let ai = ap(tot, n)
+let g = tot
+let alias = ap(g, y)
+let o32 = outer(y)
+let o64 = outer(w)
+let c32 = chain(y)
+let c64 = chain(w)
+let k = method_for(M) <@> lambda(r) -> ap(tot, r) |> compute
+let kw = method_for(M) <@> outer |> compute
+// EXPECT: a32 = 6.0
+// EXPECT: a64 = 9.0
+// EXPECT: ai = 9
+// EXPECT: alias = 6.0
+// EXPECT: o32 = 6.0
+// EXPECT: o64 = 9.0
+// EXPECT: c32 = 12.0
+// EXPECT: c64 = 18.0
+// EXPECT: k = [3.0, 7.0]
+// EXPECT: kw = [3.0, 7.0]

@@ -1,5 +1,5 @@
 // TEST: parallel callback forwarded through a recursive helper (rejects)
-// ERROR: BL4005 @ 12:1
+// ERROR: BL4005 @ 12:92
 // ERROR-CONTAINS: a parallel kernel (`where omp` / cuda) writes storage captured from outside it
 // Gap G41, Codex review W2F-6 finding 23: the kernel hands its callback to a
 // self-recursive helper that finally calls it; the only candidate writes G.

@@ -1,8 +1,7 @@
 // TEST: private-memo 149 (LLVM emission): an eager map read by another map's producer (order of fills)
-// Decision-6 round, lead ruling L30 (lane v, the LLVM lane's eager fill): v's producer reads w: w is eager
-// (filled at its binding), v is lazy (the planner judges a producer that reads a deferred map through its
-// cell-read helper as may-fail), so v's slot is filled at its first executed use and that fill reads w's
-// stored cells.
+// Decision-6 round, lead ruling L30 (lane v, the LLVM lane's eager fill): v's producer reads w. Both are total,
+// so both are eager: w is filled at its binding, then v at its own, and v's fill reads w's stored cells (v was
+// lazy until gap G415 (a): a read of another deferred map was not audited).
 type I = Idx<5>
 let x: Array<Float64 like I> = [1.0, 2.0, 4.0, 8.0, 16.0]
 let w = method_for(x) <@> lambda(v) -> v * 0.5 + 1.0

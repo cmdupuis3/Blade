@@ -1,0 +1,49 @@
+// TEST: Reverse Mode Through A Cell Overwritten From Its Own Old Value
+// Gap G869. The sweep evaluated the right side again after the store: `a(0) *= x`
+// gave (9.0, 18.0) for (9.0, 6.0). The old value is bound ahead of the store.
+import ad
+type A = Array<Float64 like Idx<2>>
+function times(x: Float64) -> Float64 = {
+    let mut a: A = [1.0, 2.0]
+    a(0) *= x
+    a(0) * a(0)
+}
+function squared(x: Float64) -> Float64 = {
+    let mut a: A = [1.0, 2.0]
+    a(0) = x * x
+    a(0) = a(0) * a(0)
+    a(0)
+}
+// what is added reads the cell too: (64.0, 128.0) before
+function grown(x: Float64) -> Float64 = {
+    let mut a: A = [2.0, 2.0]
+    a(0) += a(0) * x
+    a(0) * a(0)
+}
+// several stores, each reading what others write
+function mixed(x: Float64) -> Float64 = {
+    let mut a: A = [1.0, 2.0]
+    a(0) = x * x
+    a(1) = a(0) * a(1) + a(1) * x
+    a(0) /= a(1)
+    a(1) -= a(0) * a(1)
+    a(0) * a(1)
+}
+let g1 = ad.grad(times)(3.0)
+let j1 = ad.jvp(times)(3.0, 1.0)
+let g2 = ad.grad(squared)(3.0)
+let j2 = ad.jvp(squared)(3.0, 1.0)
+let g3 = ad.grad(grown)(3.0)
+let j3 = ad.jvp(grown)(3.0, 1.0)
+let g4 = ad.grad(mixed)(3.0)
+let j4 = ad.jvp(mixed)(3.0, 1.0)
+let h1 = ad.jvp(ad.grad(times))(3.0, 1.0)
+// EXPECT: g1 = (9.0, 6.0)
+// EXPECT: j1 = (9.0, 6.0)
+// EXPECT: g2 = (81.0, 108.0)
+// EXPECT: j2 = (81.0, 108.0)
+// EXPECT: g3 = (64.0, 32.0)
+// EXPECT: j3 = (64.0, 32.0)
+// EXPECT: g4 = (5.625, 3.46875)
+// EXPECT: j4 = (5.625, 3.46875)
+// EXPECT: h1 = (9.0, 6.0, 6.0, 2.0)

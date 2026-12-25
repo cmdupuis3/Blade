@@ -1,0 +1,5 @@
+// TEST: An integer label past Int32 at an Int32 kernel parameter (rejects)
+// Nothing converts a written value to another number: 5000000000 fits no Int32.
+// ERROR: BL4003 @ 4:54
+type B = EnumIdx<[5000000000, 1]>
+let d = method_for(range<B>) <@> lambda(n: Int32) -> n |> compute

@@ -1,0 +1,19 @@
+// TEST: Math det: row exchanges, a singular matrix, one cell
+// Each row exchange of the elimination changes the sign once: the 3-cycle is an
+// even permutation, the swap an odd one. A singular matrix has the determinant
+// 0.0 (it is not refused, as a solve would be).
+import math as m
+let cycle: Array<Float64 like Idx<3>, Idx<3>> = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]
+let swap: Array<Float64 like Idx<2>, Idx<2>> = [[0.0, 1.0], [1.0, 0.0]]
+let singular: Array<Float64 like Idx<3>, Idx<3>> = [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [1.0, 0.0, 1.0]]
+let a = m.det(cycle)
+let b = m.det(swap)
+let c = m.det(singular)
+let d = m.det([[-3.0]])
+let zeros: Array<Float64 like Idx<2>, Idx<2>> = [[0.0, 0.0], [0.0, 0.0]]
+let e = m.det(zeros)
+// EXPECT: a = 1.0
+// EXPECT: b = -1.0
+// EXPECT: c = 0.0
+// EXPECT: d = -3.0
+// EXPECT: e = 0.0

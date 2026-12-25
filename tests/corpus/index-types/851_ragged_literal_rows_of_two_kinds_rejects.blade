@@ -1,0 +1,8 @@
+// TEST: A ragged literal whose rows hold two element types (rejects)
+// Gap G572: the element type of a literal was read off its first row and the
+// other rows were never compared with it, so the second row's Float64 cells
+// would be stored through an Int64.
+let n: Int64 = 2
+let x: Float64 = 1.5
+let r = [[n], [x, x]]
+// ERROR: BL3001

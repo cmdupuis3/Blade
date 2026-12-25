@@ -1,0 +1,8 @@
+// TEST: A static function whose result grows through another function, called at run time (rejects)
+// ERROR: BL4002
+// ERROR-CONTAINS: static function 'three' only unfolds
+// Gap G921: this was BL3001 at the declaration of `rep`, which has no fault.
+static function pair(a, b) = (a, b)
+static function rep(x, k) = if k <= 1 then x else pair(x, rep(x, k - 1))
+static function three(x) = rep(x, 3)
+let z = three(1)

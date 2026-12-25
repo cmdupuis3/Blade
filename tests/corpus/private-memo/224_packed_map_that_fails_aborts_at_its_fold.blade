@@ -1,0 +1,9 @@
+// TEST: private-memo 224: a waiting packed map that fails, folded over all axes (aborts)
+// ABORT: error[BL8013]
+// The slot is filled when the fold starts, so the failure is the fold's, and the
+// binding ahead of it has already run.
+type I = Idx<3>
+let xs: Array<Int64 like I> = [1, 2, 0]
+let t = method_for(xs, xs) <@> lambda(a, b) where comm(a, b) -> 12 / (a * b)
+let before = xs(0) + 1
+let h = reduce(t, (+), axes = 2)

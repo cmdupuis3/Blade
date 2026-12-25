@@ -1,0 +1,15 @@
+// TEST: A Compound Assignment Stores Into The Cell It Read
+// Gap G761. The VALUE writes what the subscript reads: the subscript keeps the value it
+// had before, so the cell read is the cell written.
+let mut k: Int64 = 0
+function step() -> Int64 = { k = k + 1; 5 }
+let mut a: Array<Int64 like Idx<3>> = [10, 20, 30]
+a(k) += step()
+let mut pos: Array<Int64 like Idx<1>> = [1]
+function move() -> Int64 = { pos(0) = 2; 7 }
+let mut b: Array<Int64 like Idx<3>> = [10, 20, 30]
+b(pos(0)) += move()
+// EXPECT: k = 1
+// EXPECT: a = [15, 20, 30]
+// EXPECT: pos = [2]
+// EXPECT: b = [10, 27, 30]

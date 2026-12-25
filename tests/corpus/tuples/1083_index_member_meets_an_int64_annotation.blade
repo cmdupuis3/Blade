@@ -1,0 +1,7 @@
+// TEST: An Index Member Meets An Int64 Annotation
+// Gap G622: a cell holding an index value hands a member declared `Int64` the
+// position it is, as an `Int64` kernel parameter takes one.
+type I = Idx<3>
+let cells = (method_for(range<I>) <@> lambda(i) -> (i, Float64(1.5))) |> compute
+let twice = (method_for(cells) <@> lambda(p: (Int64, Float64)) -> p[0] * 2) |> compute
+// EXPECT: twice = [0, 2, 4]

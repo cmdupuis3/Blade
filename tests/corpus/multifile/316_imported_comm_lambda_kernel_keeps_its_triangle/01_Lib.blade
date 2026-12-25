@@ -1,0 +1,7 @@
+// TEST: An imported lambda kernel keeps its comm claim and the packed triangle
+// MODULE: Lib
+// Gap G302: a lambda's `where` clause crosses the import with it. Read as
+// `Lib.m` the kernel had lost its `comm` and filled a dense square.
+module Lib
+let m = lambda(x, y) where comm(x, y) -> x * y
+let ys: Array<Int64 like Idx<3>> = [1, 2, 3]

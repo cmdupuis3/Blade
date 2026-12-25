@@ -1,0 +1,7 @@
+// TEST: An Unannotated Subscript That A Call Makes An Integer, Over Text Labels (rejects)
+// Gap G1001, for a parameter with no declared type.
+// ERROR: BL4003
+type P = EnumIdx<["a", "b"]>
+let w: Array<Int64 like P> = [10, 20]
+function at(x, i) = x(i)
+let z = at(w, 0)

@@ -1,0 +1,40 @@
+// TEST: rank-1 maps that take their index
+// The loop of a map over `range<I>`, a zip with a range or a halo writes its new
+// array through one pointer hoisted above it, and is told that its cells are
+// independent (gap G432). That holds because the output is always another array
+// than any the kernel reads: also when a name is bound again to a map of itself,
+// when a dead array's storage is taken over, when the kernel reads other
+// subscripts than its own, or a row of a larger array. A kernel that writes, or
+// that folds, keeps the plain loop.
+type I = Idx<6>
+let mut x: Array<Int64 like I> = method_for(range<I>) <@> lambda(i) -> Int64(i) * 10 + 1 |> compute
+x = method_for(range<I>) <@> lambda(i) -> x(i) + 1 |> compute
+let once = 1 * x |> compute
+x = method_for(range<I>) <@> lambda(i) -> x((5 - Int64(i) : I)) |> compute
+let twice = 1 * x |> compute
+let pairs = method_for(zip(range<I>, x)) <@> lambda(i, v) -> v - once(i) |> compute
+let steps = method_for(halo<I, [-1, 0, 1]>) <@> lambda(w) -> once(w(1)) - once(w(-1)) + w(0) |> compute
+let m = method_for(range<I>, range<I>) <@> lambda(i, j) -> Int64(i) * 100 + Int64(j) |> compute
+let row = m(2)
+let view = method_for(range<I>) <@> lambda(i) -> row(i) + m(i, 3) |> compute
+let folds = method_for(range<I>) <@> lambda(i) -> reduce(m(i), (+)) |> compute
+function chain(a: Array<Int64 like I>) -> Array<Int64 like I> = {
+    let b = method_for(range<I>) <@> lambda(i) -> a(i) + 1 |> compute
+    let c = method_for(range<I>) <@> lambda(i) -> b((5 - Int64(i) : I)) * 2 |> compute
+    let d = method_for(range<I>) <@> lambda(i) -> c((5 - Int64(i) : I)) - 1 |> compute
+    d
+}
+let chained = chain(once)
+let mut seen: Array<Int64 like I> = 0 * once |> compute
+let writes = method_for(range<I>) <@> lambda(i) -> {
+    seen(i) = once(i) * 2
+    seen(i) + 1
+} |> compute
+// EXPECT: once = [2, 12, 22, 32, 42, 52]
+// EXPECT: twice = [52, 42, 32, 22, 12, 2]
+// EXPECT: pairs = [50, 30, 10, -10, -30, -50]
+// EXPECT: steps = [21, 22, 23, 24]
+// EXPECT: view = [203, 304, 405, 506, 607, 708]
+// EXPECT: folds = [15, 615, 1215, 1815, 2415, 3015]
+// EXPECT: chained = [5, 25, 45, 65, 85, 105]
+// EXPECT: writes = [5, 25, 45, 65, 85, 105]

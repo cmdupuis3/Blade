@@ -1,0 +1,13 @@
+// TEST: A label does not index an unannotated per-group result (rejects)
+// The axis of a per-group result is counted by position; its key type is stated
+// where it is wanted (index-types/777). The C++ lane rejected the text (BL9002).
+// ERROR: BL4003
+// ERROR-CONTAINS: a label of 'P' does not index a per-group result
+type P = EnumIdx<["a", "b"]>
+type I = Idx<3>
+let c: Array<P like I> = ["b", "a", "b"]
+let v: Array<Float64 like I> = [1.0, 2.0, 4.0]
+let gk = group_keys(c)
+let gv = group_by(v, gk)
+let s = method_for(gv) <@> lambda(r) -> reduce(r, (+)) |> compute
+let y = method_for(range<P>) <@> lambda(p) -> s(p) |> compute

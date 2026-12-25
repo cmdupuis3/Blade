@@ -76,7 +76,7 @@ let private cppOf (testName: string) (src: string) : Result<string, string> =
     try
         match fst (lowerCaptured src) with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir testName))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 /// A kernel body and the two arrays it folds over, spelled once. Each case
@@ -922,8 +922,8 @@ let private ompThreadsKnobCases : (string * string * string list * string list) 
       // form: this arm's lines may be space-joined into a kernel-body IIFE).
       ("knob_map_licensed_fold_simd_and_census",
        arr + "let s = reduce(method_for(A) <@> lambda(a) where omp(a: 1) -> a * a, (+))\n",
-       // A self-dot body: the vector form since M9; the census line stays.
-       [ "/* [omp] requested but emitted serial: BLADE_OMP_THREADS=1"; "blade_fold::sq<double, 8>(" ],
+       // A self-dot body over seven cells: the inline chain (G678); the census line stays.
+       [ "/* [omp] requested but emitted serial: BLADE_OMP_THREADS=1"; "blade_fold::chain<double, 7>::sq(" ],
        [ "#pragma omp parallel"; "omp_get_"; "outer level chunked" ])
       // `axes = 2` for the reason spelled out at `reduce_over_computation_chunked`:
       // without it this is a partial fold that never had a chunk plan to drop,
@@ -1012,7 +1012,8 @@ let private ompMinLengthCases : (string * string * string * string list * string
        + "let g = method_for(a, b) <@> lambda(u, v) where omp(v: 1) -> u * v |> compute\n",
        [ "a team would open on every pass of the loops outside this level" ], [ team ])
       // a length only the run knows is tested there; both forms are emitted
-      ("min_length_run_time_map", "5000", "function half(a: T^1) -> T^1 = method_for(a) <@> lambda(v) where omp(v: 1) -> v * 0.5 |> compute\n" + vec 7 + "let y = half(x)\n",
+      // (a declared element: a generic `half` is emitted only at its instances, whose length is known)
+      ("min_length_run_time_map", "5000", "function half(a: Float64^1) -> Float64^1 = method_for(a) <@> lambda(v) where omp(v: 1) -> v * 0.5 |> compute\n" + vec 7 + "let y = half(x)\n",
        [ "if ((size_t)(a.extents[0]) >= 4445UL) {"; team; "[omp] requested but emitted serial: chosen at run time" ], [])
       ("min_length_run_time_fold", "5000",
        vec 4001 + "let m = compound(x, mask(x, lambda(v) -> v > 3.0))\nlet s = reduce(m, lambda(u, v) where omp, comm(u, v) -> u + v, 0.0)\n",
@@ -1085,6 +1086,15 @@ let private rowSlotSym2 (p: int) (outer: string) (body: string) =
 
 let private rowSlotOmpOuter = "lambda(u, v) where omp -> u + v"
 
+/// The same walk over no row: the axis is a store's dimension of length 0 (gap
+/// G535; zero may not be written in source, BL3039). The inner fold carries its
+/// seed, so no emptiness test stands in the row body.
+let private rowSlotSym2ZeroRows (outer: string) (body: string) =
+    (rowSlotSym2 1 outer body)
+        .Replace("type Var = Idx<1>\n",
+                 "import zarr as z\nlet store = z.load(\"tests/fixtures/zarr_stores/zarr_empty\")\ntype Var = store.index.none\n")
+        .Replace("(+)), ", "(+), 0.0), ")
+
 /// The outer-kernel-write counterexample (Codex diff review, blocker 1): the
 /// MAP carries the thread request, the fold kernel is a serial `comm` kernel
 /// that bumps G(0) once per application, and row i reads G(0) = i in the
@@ -1145,7 +1155,7 @@ let private planAndCppOf (testName: string) (src: string) : Result<Blade.Effects
             match fst (lowerCaptured src) with
             | Error e -> Error ($"lower: {e}")
             | Ok ir ->
-                let cpp = fst (CodeGen.genSelfContainedProgramFromIR ir testName)
+                let cpp = withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName))
                 Ok (Blade.Effects.Decisions.drain (), cpp)
         with ex -> Error ($"codegen raised: {ex.Message}")
     Blade.Effects.Decisions.drain () |> ignore
@@ -1287,6 +1297,12 @@ let private rowSlotCases : (string * (string * string) list * string * (Blade.Ef
       ("row_slots_float_division_admitted", reproPrefer,
        rowSlotSym2 521 rowSlotOmpOuter "g(i, j) / (1.0 + abs(g(i, j)))",
        applied, "fold-form applied with a float `/` body",
+       [ "__rslot_s[__i0] = " ], [ reproCensus ])
+      // ...and so is float `%`, which is fmod: NaN for a zero divisor, no panic
+      // (G843; integer `%` is the refusal above).
+      ("row_slots_float_remainder_admitted", reproPrefer,
+       rowSlotSym2 521 rowSlotOmpOuter "g(i, j) % (1.0 + abs(g(i, j)))",
+       applied, "fold-form applied with a float `%` body",
        [ "__rslot_s[__i0] = " ], [ reproCensus ])
       // THE OUTER FOLD KERNEL is audited too (Codex diff review, blocker 1):
       // a `comm`-declared serial kernel may write a captured array the rows
@@ -1499,7 +1515,13 @@ let private rowSlotCases : (string * (string * string) list * string * (Blade.Ef
        [ "const double __rv = __rrow[0];" ], [ "blade_fold::sum<"; "BLADE_OMP_SIMD_REDUCTION" ])
       ("row_view_licensed_singleton_rows_seeded", [],
        rowViewSrcRC 521 1 "reduce(u(i), (+), 0.25)" rowSlotOmpOuter,
-       rowViewLicensed, "fold-form applied: a seeded one-cell row is seed + sum(row, 1)",
+       (fun d -> d.Rule = "fold-form" && d.Outcome = Blade.Effects.Applied
+                 && d.Evidence |> List.exists (fun e -> e.StartsWith "fold form: threaded(Path B chunks, blade_fold::chain<double, 1> per row: licensed row-view folds")),
+       "fold-form applied: a seeded one-cell row is seed + sum(row, 1), the inline chain (G678)",
+       [ "const double __rv = (0.25) + blade_fold::chain<double, 1>::sum(__rrow);" ], [ "blade_fold::sum<" ])
+      ("row_view_licensed_singleton_rows_seeded_short_folds_off", [ ("BLADE_SHORT_FOLDS", "0") ],
+       rowViewSrcRC 521 1 "reduce(u(i), (+), 0.25)" rowSlotOmpOuter,
+       rowViewLicensed, "BLADE_SHORT_FOLDS=0: the same row through the lane routine",
        [ "const double __rv = (0.25) + blade_fold::sum<double, 8>(__rrow, (size_t)1);" ], [])
       ("row_view_licensed_lanes_knob_k4", [ ("BLADE_FOLD_LANES", "4") ],
        rowViewSrc 521 "reduce(u(i), (+))" rowSlotOmpOuter,
@@ -2181,7 +2203,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
               ("mixed_partial_comm", mixedSrc)
               ("comm_licensed_fold", foldSrc)
               ("function_body_scalar_fold_let", fnBodyFoldSrc) ]
-        let outputDir = "./generated_omp_coverage"
+        let outputDir = "./generated_cpp_tests/omp_coverage"
         Directory.CreateDirectory(outputDir) |> ignore
         // Write runtime headers into the output dir so the generated programs'
         // #include "nested_array_utilities.hpp" / "nested_array_types.hpp"
@@ -2324,10 +2346,8 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
         // one and make the identity checks vacuous): at T = 4 and 7 the team
         // must have > 1 member and > 1 thread must have done rows. A small rn
         // (3 rows, gate lowered) pins the clamp T = min(T, rn). Every run's
-        // checksum line must equal the T = 1 run's. (The rn = 0 case, the
-        // empty guard, is gone: the row slots need a static row count, and a
-        // static count of zero is a dimension with no content, BL3039,
-        // design-finding note 4.)
+        // checksum line must equal the T = 1 run's. The rn = 0 case pins the
+        // empty guard: no team opens and the seed is the value.
         // -------------------------------------------------------------------
         // (name, source, BLADE_TILE_TUNE, BLADE_FOLD_ROW_SLOTS, max team size
         // the clamp allows, expected `s` line or ""). The two rowSlotSym2 walks
@@ -2338,6 +2358,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
         let rowSlotCoverage : (string * string * (string | null) * (string | null) * int * string) list =
             [ ("row_slots_team_rank2", rowSlotSym2 521 rowSlotOmpOuter "g(i, j) * g(i, j)", null, "prefer", 64, "")
               ("row_slots_team_small_rn_clamped", rowSlotSym2 3 rowSlotOmpOuter "g(i, j) * g(i, j)", "rowslots_min=1", "prefer", 3, "")
+              ("row_slots_zero_rows_keeps_seed", rowSlotSym2ZeroRows rowSlotOmpOuter "g(i, j) * g(i, j)", "rowslots_min=0", "prefer", 0, "s = 0.25")
               // G51: the stencil checksum shape -- row-view folds -- observed too
               // (quarter-integer data: the value is exact, 66298.5 = 0.5 + sum u)
               ("row_slots_team_row_view", rowViewSrc 521 "reduce(u(i), (+))" rowSlotOmpOuter, null, null, 64, "s = 66298.5") ]
@@ -2581,7 +2602,9 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
                      match lower src with
                      | Error e -> Error ($"lower failed: {e}")
                      | Ok ir ->
-                         let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir name
+                         // (the heads are compared as text, and each form
+                         // leaves a different lambda uncalled)
+                         let (cpp, _) = withUncalled (fun () -> CodeGen.genSelfContainedProgramFromIR ir name)
                          let srcAbs = Path.GetFullPath(Path.Combine(outputDir, sanitizeFileName (name + tag) + ".cpp"))
                          File.WriteAllText(srcAbs, cpp)
                          let exeAbs = Blade.Nullness.changeExtension srcAbs (if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out")
@@ -3475,7 +3498,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
         printfn "Skipped: g++ not found (cannot compile the -fopenmp reduction programs)."
         { Block = "OpenMP Reduce"; Passed = 0; Failed = 0; Skipped = 1; FailedNames = [] }
     else
-        let outputDir = "./generated_omp_reduce"
+        let outputDir = "./generated_cpp_tests/omp_reduce"
         Directory.CreateDirectory(outputDir) |> ignore
         CodeGen.deployRuntimeHeaders outputDir
         let forcedThreads = "4"
@@ -4418,7 +4441,12 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
              use _o = pinEnv "BLADE_ORBIT_SCATTER" scatter
              use _g = pinEnv "BLADE_TILE_TUNE" null
              use _t = pinEnv "BLADE_OMP_THREADS" threads
-             compileProgramModeWith false (rawBitTransform "\n    double s1 = " pokes rawScalars) outputDir (name + "_" + tag) src
+             // The reference walk is compiled without inlining: which of two NaN
+             // operands survives an addition is g++'s choice (payloads are
+             // outside the contract, formalism 2.4), and it swaps them in an
+             // inlined walk. Uninlined, the payload is the first one met.
+             let asWritten cpp = if tag = "walk" then "#pragma GCC optimize (\"no-inline\")\n" + cpp else cpp
+             compileProgramModeWith false (rawBitTransform "\n    double s1 = " pokes rawScalars >> Result.map asWritten) outputDir (name + "_" + tag) src
          let routeOf (cpp: string) (s: string) =
              let scattered = System.Text.RegularExpressions.Regex.IsMatch(cpp, $@"\b{s} = blade_scatter::scatter[23]<")
              let slotted = cpp.Contains $"__rslot_{s}[__i0] = "
@@ -4923,8 +4951,8 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
             finally for (k, v) in priors do System.Environment.SetEnvironmentVariable(k, v)
         let funcBody (cpp: string) (fname: string) =
             let cpp = cpp.Replace("\r\n", "\n")
-            // the DEFINITION (`double f(...) {`), not the forward declaration
-            let m = System.Text.RegularExpressions.Regex.Match(cpp, "\ndouble " + fname + @"\([^;{]*\) \{\n")
+            // the DEFINITION (`static double f(...) {`), not the forward declaration
+            let m = System.Text.RegularExpressions.Regex.Match(cpp, "\nstatic double " + fname + @"\([^;{]*\) \{\n")
             let defAt = if m.Success then m.Index + m.Length - 2 else -1
             let endAt = if defAt < 0 then -1 else cpp.IndexOf("\n}\n", defAt)
             if endAt < 0 then None else Some (cpp.Substring(defAt, endAt - defAt))

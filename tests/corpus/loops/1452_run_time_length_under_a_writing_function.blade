@@ -1,0 +1,17 @@
+// TEST: a loop over a run-time length whose function writes
+// The control of 1451: `tick` writes a captured array, so the loops that call it
+// read the length in their header as before.
+type C = Idx<1>
+let q = unique(Int64([3, 1, 4, 1, 5]))
+let mut calls: Array<Int64 like C> = [0]
+function tick(x: Int64) -> Int64 = {
+    calls(0) = calls(0) + 1
+    x * 2
+}
+function inc(x: Int64) -> Int64 = x + 1
+let one = object_for(tick) <@> q |> compute
+let two = (object_for(tick) >>@ object_for(inc)) <@> q |> compute
+let count = calls(0)
+// EXPECT: one = [6, 2, 8, 10]
+// EXPECT: two = [7, 3, 9, 11]
+// EXPECT: count = 8

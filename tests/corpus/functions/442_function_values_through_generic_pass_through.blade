@@ -4,9 +4,11 @@
 // closure, a GENERIC named function (instantiated by the result's uses -- it
 // used to die BL6001), and through two pass-throughs. The returned value is
 // one function, so its uses decide its open parameter: Int64 calls stay Int64.
+// (`dbl` was `x * 2`; its Float64 instance is refused since G538, BL3019, as the
+// call `dbl(1.25)` always was: `2` is an integer.)
 function keep(f) = f
 function inc(x: Int64) -> Int64 = x + 1
-function dbl(x) = x * 2
+function dbl(x) = x + x
 function make_adder(n: Int64) = {
     let m = n * 10
     keep(lambda(x: Int64) -> x + m)

@@ -398,9 +398,53 @@ void run_row_values(const char* tname) {
     }
 }
 
+// THE SHORT FORM (ledger G678): blade_fold::chain<T, N> against the routine it
+// replaces (K = 4 and 8) and the scalar model, for every N it admits.
+// `run_chain_fused` is the reason its plain sum rounds each cell: the products
+// are formed right before the inlined sum, where g++ could fuse them into it.
+template <typename T, int N> __attribute__((noinline)) T produced_then_chain(const T* a, const T* b) {
+    T p[N];
+    for (int i = 0; i < N; i++) p[i] = a[i] * b[i];
+    return blade_fold::chain<T, N>::sum(p);
+}
+
+template <typename T, int N>
+void run_chain_at(const char* tname) {
+    Buf<T> A(64), B(64), C(64);
+    for (int di = 0; di < DataCount; di++) {
+        const Data d = (Data)di;
+        Rng r(0x5607ULL + di * 6151ULL + N * 131ULL + sizeof(T));
+        for (int rep = 0; rep < 200; rep++) {
+            for (size_t i = 0; i < 64; i++) { A.base[i] = B.base[i] = C.base[i] = std::numeric_limits<T>::quiet_NaN(); }
+            T* a = A.base + rep % 8; T* b = B.base + rep % 8; T* c = C.base + rep % 8;
+            for (int i = 0; i < N; i++) { a[i] = gen<T>(r, d); b[i] = gen<T>(r, d); c[i] = gen<T>(r, d); }
+            char tag[160];
+            std::snprintf(tag, sizeof tag, "%s %s N=%d rep=%d", tname, dataName(d), N, rep);
+            typedef blade_fold::chain<T, N> S;
+            // Two NaNs of different payload may be added in either operand
+            // order, so a NaN is compared as a NaN.
+            auto same = [](T x, T y) { return bits_equal(x, y) || (std::isnan((double)x) && std::isnan((double)y)); };
+            const T s = S::sum(a), p = S::dot(a, b), q = S::sq(a), t = S::dot3(a, b, c);
+            check(same(s, blade_fold::sum<T, 8>(a, N)) && same(s, blade_fold::sum<T, 4>(a, N)) && same(s, ref_sum<T, 8>(a, N)), std::string("chain sum ") + tag);
+            check(same(p, blade_fold::dot<T, 8>(a, b, N)) && same(p, blade_fold::dot<T, 4>(a, b, N)) && same(p, ref_dot<T, 8>(a, b, N)), std::string("chain dot ") + tag);
+            check(same(q, blade_fold::sq<T, 8>(a, N)) && same(q, blade_fold::sq<T, 4>(a, N)) && same(q, ref_sq<T, 8>(a, N)), std::string("chain sq ") + tag);
+            check(same(t, blade_fold::dot3<T, 8>(a, b, c, N)) && same(t, blade_fold::dot3<T, 4>(a, b, c, N)) && same(t, ref_dot3<T, 8>(a, b, c, N)), std::string("chain dot3 ") + tag);
+            check(same(produced_then_chain<T, N>(a, b), blade_fold::dot<T, 8>(a, b, N)), std::string("chain sum of products just formed ") + tag);
+        }
+    }
+}
+
+template <typename T, int N>
+void run_chain(const char* tname) {
+    run_chain_at<T, N>(tname);
+    if constexpr (N > 1) run_chain<T, N - 1>(tname);
+}
+
 } // namespace
 
 int main() {
+    run_chain<double, 7>("f64");
+    run_chain<float, 15>("f32");
     run_forms<double, 4>("f64");
     run_forms<double, 8>("f64");
     run_forms<float, 4>("f32");

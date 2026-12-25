@@ -1,0 +1,8 @@
+// TEST: A label does not index an axis of another type (rejects)
+// A label is text, and an anonymous axis is read by position. It reached g++ as a
+// text subscript (BL9002), and the interpreter read the label's ordinal.
+// ERROR: BL4003
+// ERROR-CONTAINS: an array subscript must be an integer or an index value
+type P = EnumIdx<["a", "b"]>
+let v = [10.0, 20.0]
+let y = method_for(range<P>) <@> lambda(i) -> v(i) |> compute

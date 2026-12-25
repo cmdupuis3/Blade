@@ -6,13 +6,10 @@ into its `function` declaration (value uses, defaults, `where` clauses and captu
 longer exclude it; a binding whose kernel uses were all spliced and that has no use left stays a
 lambda). Blocks: `inferBlock` marks every eligible named lambda a nested function (BindConst) with
 no monomorphic-first check and no retries; a nested function in a kernel slot now takes an instance
-as a top-level function does (`isNestedGenericFunction`). Two exclusions remain, implementation gaps
-rather than rules (see "Narrowed during the build"): a named lambda held as a value where a generic
-declaration is not instantiated (`TypeCheckSupport.namedLambdaHeldAsValue`: an argument, a tuple
-member, a non-map kernel slot), and a lambda whose body applies an unannotated parameter (an arrow)
-used anywhere but in a direct call; both keep the one-value reading, because the `function`
-spelling of each is an internal failure on master (a nested function's array instance of an arrow
-parameter is not built either: its result falls to Float64). G454 is real (it
+as a top-level function does (`isNestedGenericFunction`). The exclusions
+that build left (a named lambda held as a value; one that applies an unannotated parameter, used
+anywhere but in a direct call) went on 2026-12-24 with gap G538: a generic declaration is instantiated
+at every use as a value, and a nested one has array instances too. G454 is real (it
 reproduces in one file) but the new rule does not depend on it: a lambda and a function behave the
 same there. The structural rows of the performance gate were run; see "Performance gate, results".
 
@@ -40,7 +37,8 @@ has one type in either reading. A `let` does not see its own name, so a self-ref
 another program than the recursive `function` and is not converted. An unbound lambda in a kernel
 slot is checked against its slot, as before.
 
-**Narrowed during the build (2026-12-19):** two more uses keep a named lambda one value, because a
+**Narrowed during the build (2026-12-19), and widened again on 2026-12-24 (G538, G540):** the uses below
+are instances now; what is still one value is listed in formalism 4.3. The first build's record: two more uses keep a named lambda one value, because a
 generic declaration is not instantiated there today and the `function` spelling is an internal
 failure on master (BL6001 / BL9001 / BL9002, measured): the name held as a value other than as an
 alias or a map's kernel (an argument, a tuple or array member, a block's value, a fold / reynolds /
@@ -67,10 +65,10 @@ Lambdas take no `mut` parameters; a function's `mut` parameter is unchanged. A c
 | `function f(v) = v` | top level | `f(1.5)`, `f(2)` | accepted, two instances | same |
 | `let f = lambda(v) -> v` | top level | `f(1.5)`, `f(2)` | accepted (arrow-let declaration) | same |
 | `let f = lambda(v) -> v` | top level | alias `let s = f; s(1.5); s(2)` | BL3020 at `s(2)` | accepted; `s` is `(T) -> T` |
-| `let f = lambda(v) -> v` | top level | `let t = (f, 1); f(2.5); f(2)` | BL3020 | BL3020: held in a tuple, one value (built: a generic `function` in a tuple is BL6001 on master) |
-| `let g = lambda(v) -> v * 2.0` | top level | `ap(g, xs)` into a declared slot | as the slot decides | unchanged: passed as an argument, one value (the generic `function` spelling is BL9001 / BL6001 on master) |
-| `let k = lambda(v) -> v > 0.1` | block | `mask(x, k)`, `sort(x, k)`, `reynolds(k)`, `object_for(k)`, a fold kernel | one value | unchanged, one value (a nested generic function there is not emitted in scope on master) |
-| `let u = lambda(c) -> c(0) + 1.0` | top level / block | used anywhere but a direct call | one value | unchanged, one value: an arrow parameter's array instance is not built for a declaration named as a value (BL9001 on master) |
+| `let f = lambda(v) -> v` | top level | `let t = (f, 1); f(2.5); f(2)` | BL3020 | accepted since 2026-12-24: the member is its own instance; `t[0]` at two types is BL3020 |
+| `let g = lambda(v) -> v * 2.0` | top level | `ap(g, xs)` into a declared slot | as the slot decides | since 2026-12-24 the instance at the slot's type |
+| `let k = lambda(v) -> v > 0.1` | block | `mask(x, k)`, `sort(x, k)`, `reynolds(k)`, `object_for(k)`, a fold kernel | one value | since 2026-12-24 an instance at each use |
+| `let u = lambda(c) -> c(0) + 1.0` | top level / block | used anywhere but a direct call | one value | since 2026-12-24 an instance at each use |
 | `let f = lambda(v) -> v * v` | top level | kernel slot, then `f(3)` | accepted | accepted (the kernel use is spliced, typed at its use) |
 | `let f = lambda(v) -> v * v` | top level | kernel slot, then `f(3)`, `f(2.5)` | BL3020 | accepted |
 | `let f = lambda(v) -> v * v` | block | kernel slot, then `f(3)` | BL3020 | accepted |
@@ -144,7 +142,7 @@ Read from the source by Codex, not run.
 - An alias of a declaration keeps generic dispatch; an alias of a lambda does not get the direct-call
   decision (`TypeCheckSupport.instantiateGenericValueUse`, `judgeOpenParams`), which is the first witness.
 - G454 is a separate leak: `instantiatedReturn` lets a declaration's own variables into a call's
-  instance.
+  instance. (Fixed 2026-12-24; its row in `bench/notes/gap-register.md` says how.)
 
 ## Options
 

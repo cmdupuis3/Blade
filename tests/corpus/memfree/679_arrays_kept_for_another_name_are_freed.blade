@@ -1,0 +1,108 @@
+// TEST: Memfree Arrays Kept For Another Name Are Freed
+// Gap G964: `x = <new array>` while another name of the body may stand for the array x held. That array is kept
+// until the body ends and freed there. The owned-move test counts the blocks left at 40 and at 4 trips.
+type Trips = Idx<40>
+type J = Idx<3>
+type M = Idx<2>
+type J4 = Idx<4>
+type Steps = Idx<5>
+type A = Array<Float64 like J>
+type AA = Array<Float64 like M, J>
+static struct Cells { p: Nat<J>, k: Nat<J4> } where k >= p
+type Keyed = Array<Int64 like Cells>
+type Rows = Array<Float64 like Idx<2>, RaggedIdx<_>>
+function snap(x: A) = x |> compute
+function halved(x: A) = x * 0.5 |> compute
+function same(x: mut A) -> A = x
+function pick(k: Int64, x: mut A) -> A = if k > 1 then x else halved(x)
+function pick_same(k: Int64, x: mut A) -> A = if k > 1 then x else snap(x)
+function make(s: Int64) -> Keyed = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * Int64(k) + s |> compute
+function keyed(k: Int64, a: mut Keyed) = if k > 1 then a else make(5)
+function ragged(k: Int64, a: mut Rows) = { let b: Rows = [[4.0], [5.0, 6.0]]; if k > 1 then a else b }
+function lent(k: Int64) -> Float64 = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let r = pick(k, x)
+    x = pick(k, x)
+    let s = pick(k + 1, x)
+    x = pick(k + 1, x)
+    r(0) + s(1) + x(2)
+}
+function lent_same(k: Int64) -> Float64 = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let r = pick_same(k, x)
+    x = pick_same(k, x)
+    r(0) + x(1)
+}
+function second_name(k: Int64) -> Float64 = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    let r = same(x)
+    x = halved(x)
+    x = halved(x)
+    r(2) + x(2)
+}
+function row_view(k: Int64) -> Float64 = {
+    let mut m: AA = [[1.0, 2.0, 3.0], [4.0, 5.0, Float64(k)]]
+    let r = m(1)
+    m = m + 1.0
+    let q = m(0)
+    m = m * 2.0
+    reduce(r, (+)) + q(0) + m(0, 0)
+}
+function captured(k: Int64) -> Float64 = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    let g = lambda(z: Float64) -> z * x(1)
+    let a = g(2.0)
+    x = halved(x)
+    a + g(2.0)
+}
+function in_steps(k: Int64) -> Float64 = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let r = pick(k, x)
+    let rec s: Array<Float64 like Steps> =
+        match s with
+        | zero -> zero
+        | prefix :: i -> prefix :: {
+            x = halved(x)
+            x(1) + r(1) }
+    reduce(s, (+)) + r(0)
+}
+function in_arms(k: Int64) -> Float64 = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let y = pick(k, x)
+    if k > 1 then { x = halved(x) } else { x = halved(y) }
+    x(1) + y(2)
+}
+function keys(k: Int64) -> Float64 = {
+    let mut x: Keyed = make(1)
+    let r = keyed(k, x)
+    x = keyed(k, x)
+    Float64(r((1, 1)) + x((1, 2)))
+}
+function rows(k: Int64) -> Float64 = {
+    let mut x: Rows = [[1.0], [2.0, 3.0]]
+    let r = ragged(k, x)
+    x = ragged(k, x)
+    x = ragged(k + 1, x)
+    r(1, 1) + x(0, 0)
+}
+function returned(k: Int64) -> A = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let r = pick(k, x)
+    x = pick(k, x)
+    x(0) = r(1) + x(0)
+    x
+}
+function other_name(k: Int64) -> A = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let r = pick(k, x)
+    x = halved(x)
+    x = halved(x)
+    r(0) = r(0) + x(0)
+    r
+}
+function step(k: Int64) -> Float64 =
+    lent(k) + lent_same(k) + second_name(k) + row_view(k) + captured(k) + in_steps(k) + in_arms(k) + keys(k) + rows(k) + returned(k)(0) + reduce(returned(k), (+)) + reduce(other_name(k), (+))
+let each = [lent(0), lent_same(0), second_name(3), row_view(3), captured(0), in_steps(0), in_arms(0), keys(0), rows(0), returned(0)(0), other_name(0)(0), other_name(3)(0)]
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> step(k % 4), (+))
+// EXPECT: each = [1.75, 3.0, 3.75, 18.0, 6.0, 7.4375, 2.0, 13.0, 10.0, 1.5, 0.75, 1.25]
+// EXPECT: total = 2950.0

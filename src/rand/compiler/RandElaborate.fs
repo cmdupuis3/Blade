@@ -61,7 +61,7 @@ let private narrowExtent (what: string) (n: int64) : Result<int, string> =
 let private staticInt (statics: StaticEnv) (what: string) (e: Expr) : Result<int, string> =
     match e.Kind with
     | ExprKind.ExprLit (LitInt n) -> narrowExtent what n
-    | ExprKind.ExprVar name ->
+    | StaticName name ->
         match Map.tryFind name statics.Values with
         | Some (SVInt n) -> narrowExtent what n
         | Some _ -> Error $"{what}: '{name}' is not a static int"
@@ -335,6 +335,7 @@ let rec private rewriteExpr (statics: StaticEnv) (aliases: Set<string>) (e: Expr
     | ExprKind.ExprGroupBucket g -> r g |> Result.map (fun g' -> inheritSpan e (ExprGroupBucket g'))
     | ExprKind.ExprAlign (es, spec) -> rList es |> Result.map (fun es' -> inheritSpan e (ExprAlign (es', spec)))
     | ExprKind.ExprJoin (es, d) -> rList es |> Result.map (fun es' -> inheritSpan e (ExprJoin (es', d)))
+    | ExprKind.ExprSubset (a, d, rng) -> r a |> Result.bind (fun a' -> r rng |> Result.map (fun g -> inheritSpan e (ExprSubset (a', d, g))))
     | ExprKind.ExprTupleIndex (t, i) ->
         r t |> Result.bind (fun t' -> r i |> Result.map (fun i' -> inheritSpan e (ExprTupleIndex (t', i'))))
     | ExprKind.ExprGuard (c, b) ->
@@ -402,15 +403,15 @@ let private randAliasesOf (decls: Located<Decl> list) : Result<Set<string>, stri
             | _ -> Ok set))
         (Ok Set.empty)
 
-let private expandModule (decls: Located<Decl> list) : Result<Located<Decl> list, string> =
+let private expandModule (modules: ModuleDecl list) (decls: Located<Decl> list) : Result<Located<Decl> list, string> =
     randAliasesOf decls |> Result.bind (fun aliases ->
     // Import-gated: with no `import rand`, this pass is a strict no-op.
     if Set.isEmpty aliases then Ok decls
     else
         let declsNoImport = decls |> List.filter (not << isRandImport)
-        match resolveStatics declsNoImport with
+        match Blade.ElabShapes.elaborationStatics modules declsNoImport with
         | Error e -> Error $"rand elaboration: static resolution failed: {e}"
-        | Ok (statics, _) ->
+        | Ok statics ->
             declsNoImport |> List.fold (fun acc d ->
                 acc |> Result.bind (fun out ->
                     // Stamp the user decl's span so every syn-built node attributes to this declaration's source line.
@@ -418,13 +419,13 @@ let private expandModule (decls: Located<Decl> list) : Result<Located<Decl> list
                     let mapped =
                         match d.Value with
                         | DeclFunction fd ->
-                            rewriteExpr statics aliases fd.Body
+                            rewriteExpr (Blade.Unfold.hideLocalStatics statics fd.Params fd.Body) aliases fd.Body
                             |> Result.map (fun b -> DeclFunction { fd with Body = b })
                         | DeclLet binding ->
-                            rewriteExpr statics aliases binding.Value
+                            rewriteExpr (Blade.Unfold.hideLocalStatics statics [] binding.Value) aliases binding.Value
                             |> Result.map (fun v' -> DeclLet { binding with Value = v' })
                         | DeclStatic binding ->
-                            rewriteExpr statics aliases binding.Value
+                            rewriteExpr (Blade.Unfold.hideLocalStatics statics [] binding.Value) aliases binding.Value
                             |> Result.map (fun v' -> DeclStatic { binding with Value = v' })
                         | other -> Ok other
                     mapped |> Result.map (fun value -> out @ [{ d with Value = value }])))
@@ -436,7 +437,7 @@ let private expandStr (program: Program) : Result<Program, string> =
     program.Modules
     |> List.fold (fun acc m ->
         acc |> Result.bind (fun ms ->
-            expandModule m.Decls |> Result.map (fun ds -> ms @ [{ m with Decls = ds }])))
+            expandModule program.Modules m.Decls |> Result.map (fun ds -> ms @ [{ m with Decls = ds }])))
         (Ok [])
     |> Result.map (fun ms -> { program with Modules = ms })
 

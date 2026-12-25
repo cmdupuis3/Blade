@@ -1,0 +1,26 @@
+// TEST: A Choice Whose Operands Write, In Every Place
+// Gap G765: a map that writes on the right runs over every cell too, where the
+// left already won, and a nested choice, a function's result, a loop operand and
+// a choice inside a kernel keep the order of loops/1408.
+let y: Array<Int64 like Idx<4>> = [0, 2, 0, 4]
+let mut n: Int64 = 0
+let right = ((method_for(y) <@> lambda(v) -> v) <|> (method_for(y) <@> lambda(v) -> { n = n + 1; n * 10 })) |> compute
+// EXPECT: right = [10, 2, 30, 4]
+let after_right = n
+// EXPECT: after_right = 4
+let both = ((method_for(y) <@> lambda(v) -> { n = n + 1; v }) <|> (method_for(y) <@> lambda(v) -> { n = n + 1; n * 10 })) |> compute
+// EXPECT: both = [90, 2, 110, 4]
+let nested = ((method_for(y) <@> lambda(v) -> { n = n + 1; v }) <|> ((method_for(y) <@> lambda(v) -> n * v) <|> (method_for(y) <@> lambda(v) -> n * 10))) |> compute
+// EXPECT: nested = [160, 2, 160, 4]
+function f(k: Int64) -> Array<Int64 like Idx<4>> = (method_for(y) <@> lambda(v) -> { n = n + 1; v }) <|> (method_for(y) <@> lambda(v) -> n * k)
+let fc = f(Int64(10))
+// EXPECT: fc = [200, 2, 200, 4]
+let operand = method_for((method_for(y) <@> lambda(v) -> { n = n + 1; v }) <|> (method_for(y) <@> lambda(v) -> n * 10)) <@> lambda(z) -> z + 1 |> compute
+// EXPECT: operand = [241, 3, 241, 5]
+let inside = method_for(range<Idx<2>>) <@> lambda(r) -> {
+    let q = ((method_for(y) <@> lambda(v) -> { n = n + 1; v }) <|> (method_for(y) <@> lambda(v) -> n * 10)) |> compute
+    reduce(q, (+))
+} |> compute
+// EXPECT: inside = [566, 646]
+let seen = n
+// EXPECT: seen = 32

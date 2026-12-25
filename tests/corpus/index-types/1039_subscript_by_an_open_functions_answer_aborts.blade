@@ -1,0 +1,8 @@
+// TEST: A Subscript By What An Open Function Answers (aborts)
+// Gap G786: `x(c(0))` was not checked, because a halo window's read has the same shape. A window
+// is never handed to a function, so the answer is a position like any other.
+// ABORT: BL8006
+let u = [10, 20, 40]
+function shift(k: Int64) -> Int64 = k + 5
+function f(x: T^1, c) = x(c(0))
+let a = f(u, shift)

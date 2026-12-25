@@ -1,0 +1,14 @@
+// TEST: A computed position past the groups of a per-group result aborts (aborts)
+// The axis of a per-group result is an anonymous slot (formalism 3.10): a position
+// is proven or checked. No rule covered the axis, so `s(5)` over two groups read
+// the memory beyond them. The number of groups is static here (`G` has 2).
+// ABORT: error[BL8006]: index out of bounds: a position outside the array (0 .. 1)
+type G = Idx<2>
+type I = Idx<3>
+let c: Array<G like I> = [1, 0, 1]
+let v: Array<Float64 like I> = [1.0, 2.0, 4.0]
+let gk = group_keys(c)
+let gv = group_by(v, gk)
+let s = method_for(gv) <@> lambda(r) -> reduce(r, (+)) |> compute
+let ks: Array<Int64 like Idx<2>> = [1, 5]
+let bad = method_for(ks) <@> lambda(k) -> s(k) |> compute

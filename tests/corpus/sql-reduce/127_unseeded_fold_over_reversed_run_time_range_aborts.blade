@@ -1,0 +1,6 @@
+// TEST: An unseeded fold over a range that ends before it starts fails (aborts)
+// Gap G536: a run-time range with hi < lo is an EMPTY range, never a huge
+// one, so the fold has no cell: BL8003.
+function span(lo: Int64, hi: Int64) -> Int64 = reduce(method_for(lo..hi) <@> lambda(i) -> Int64(i), (+))
+let a = span(5, 2)
+// ABORT: BL8003

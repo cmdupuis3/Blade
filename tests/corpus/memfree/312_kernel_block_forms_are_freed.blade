@@ -1,0 +1,51 @@
+// TEST: Memfree Forms Bound In A Kernel Block Are Freed
+// Gap G267: a sort, a mask, a range or a literal bound in a block inside an
+// expression, read through a second name, a view, a call or a kernel's capture.
+// The block frees it after its value is read out. A kernel that yields a sort has
+// its row freed after the copy.
+type R = Idx<2>
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+let xs: A = [3.0, 1.0, 2.0]
+function sum_of(u: T^1) -> T^0 = reduce(u, (+))
+let sorted = reduce(method_for(range<Trips>) <@> lambda(k) -> {
+    let s = sort(xs, lambda(x) -> x)
+    let t = s
+    sum_of(s) + t(2) + Float64(k)
+}, (+))
+// 40 * (6 + 3) + 780
+// EXPECT: sorted = 1140.0
+let masked = reduce(method_for(range<Trips>) <@> lambda(k) -> {
+    let m = mask(xs, lambda(x) -> x > 1.5)
+    let t = m
+    if m(1) then 0.0 else if t(0) then Float64(k) else 0.0
+}, (+))
+// EXPECT: masked = 780.0
+let ranged = reduce(method_for(range<Trips>) <@> lambda(k) -> {
+    let r = 0..4
+    Float64(reduce(r, (+))) + Float64(k)
+}, (+))
+// 40 * 6 + 780
+// EXPECT: ranged = 1020.0
+let viewed = reduce(method_for(range<Trips>) <@> lambda(k) -> {
+    let m: Array<Float64 like R, C> = [[1.0, 2.0, 3.0], [4.0, 5.0, Float64(k)]]
+    let v = m((1 : R))
+    v((2 : C)) + reduce(v, (+))
+}, (+))
+// 40 * 9 + 2 * 780
+// EXPECT: viewed = 1920.0
+function trip(k: Int64) -> Float64 = {
+    let a = if k % 2 == 0 then {
+        let s = sort(xs, lambda(x) -> x)
+        reduce(xs, lambda(p, x) -> p + x * s(1), 0.0) + s(0)
+    } else 0.0
+    a + 1.0
+}
+let captured = reduce(method_for(range<Trips>) <@> lambda(k) -> trip(k), (+))
+// 20 * (12 + 1) + 40
+// EXPECT: captured = 300.0
+let rows = method_for(range<Trips>) <@> lambda(k) -> sort(xs, lambda(x) -> x) |> compute
+let by_row = reduce(rows, (+), axes = 2)
+// EXPECT: by_row = 240.0
+// EXPECT: xs = [3.0, 1.0, 2.0]

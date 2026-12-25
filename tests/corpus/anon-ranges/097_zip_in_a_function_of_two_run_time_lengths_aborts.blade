@@ -1,0 +1,8 @@
+// TEST: A function that walks two run-time lengths together compares them (aborts)
+// Gap G536.
+function axpy(a: Float64, x: T^1, y: T^1) -> T^1 = method_for(zip(x, y)) <@> lambda(u, v) -> a * u + v |> compute
+let k: Array<Int64 like Idx<2>> = [5, 4]
+let a = method_for(0..k(0)) <@> lambda(i) -> Float64(i) |> compute
+let b = method_for(0..k(1)) <@> lambda(i) -> Float64(i) |> compute
+let c = axpy(1.0, a, b)
+// ABORT: BL8011

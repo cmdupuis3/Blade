@@ -9,6 +9,8 @@
 
 **Linux multithread session (2026-11-01):** 13 kernels, blade-cpp / gfortran-expert / ifx-expert at serial, mt1, mt2, mt4 on a 4-vCPU cloud VM, through the first Linux port of the harness -- see **§18** (label `cloud-xeon4`, 258 rows, 33 live).
 
+**Microkernels on a second CPU family (2026-12-24):** the shipped tiles and the prototypes on an AVX-512 cloud VM, with the claims that hold and the ones that flip -- see **§21** (label `cloud-mk-emr`, 7,374 rows).
+
 **Round 2 (2026-10-20):** two more waves of microkernels plus an effect-analysis hardening track -- see **§15** (what landed, the wave-1 A/B, the wave-2 A/B, the gap rows it opened). Integration branch `worktree-bench-fortran`, final tip f1910060.
 
 **Status (2026-10-19):** sessions **1a** (serial x licensed x native: gram, comoment3,
@@ -3335,6 +3337,195 @@ row-pointer table; LLVM extra resident array), G184 (LLVM lane does not release 
 kernel lambda), G185 (defaults the controls question: pool block size, membership chooser thresholds, the compaction
 gather arm), G186 (join producer vs sibling-fold inlining). Not measured: per-worker retained bytes (PM53), cache /
 TLB counters (PM50), physical DRAM traffic (all), run-length mask encoding (PM56), the ST05 spool.
+
+## 21. Microkernels on a second CPU family (2026-12-24) -- Emerald Rapids cloud VM, serial
+
+Cells: `stats.csv` label `cloud-mk-emr` (7,374 rows, kernels `mk:*`; `median_s` is SECONDS PER UNIT OF WORK, the unit is
+the end of `size`, cycles are in `note`). Driver: `src/microkernels/campaign.py`. Until now every number in
+`src/microkernels/README.md` came from one Zen 3 laptop, and so did the tuning of the shipped tiles.
+
+Machine: a Claude Code cloud VM, Intel family 6 model 207, 4 vCPU, 48 KB L1d, 2 MB L2, AVX-512, 2.9 GHz measured
+(2.68-3.35 over the session). 77 jobs, 5 passes, 1,185 processes, one at a time, pinned; builds rotated in each pass.
+Every process checks its own values: 0 failures. Steal time about 0. Interquartile spread of a row: median 3.7%, 10% of
+rows above 13.5%. Ratios below are medians of the within-process ratio, five passes. Everything is single-threaded.
+
+Builds: gcc 15.2 and clang 22.1.8 (the README's compilers) and g++ 14.2 (what Blade uses here). `znver3` is the laptop's
+instruction text run on this CPU, `native` is Blade's flags, `zmm` adds `-mprefer-vector-width=512`.
+OpenBLAS is 0.3.26 on one thread with its AVX-512 kernels.
+
+**A. Shipped tiles** (g++ 14.2 native; cycles per MAC)
+
+| shape | loop | shipped tile | prototype 8x24 zmm | OpenBLAS | loop / tile (Zen 3) | tile / prototype |
+|---|---|---|---|---|---|---|
+| gemm 61x2003x61 | 0.560 | 0.204 | 0.134 | 0.151 | 2.7x (2.1x) | 1.52x |
+| gemm 203x157x211 | 0.570 | 0.154 | 0.091 | 0.094 | 3.7x (2.8x) | 1.71x |
+| gemm 257x255x253 | 0.573 | 0.153 | 0.096 | 0.096 | 3.7x (2.9x) | 1.59x |
+| gemm 1003x1001x997 | 0.854 | 0.183 | 0.097 | 0.084 | 4.7x (3.4x) | 1.94x |
+| syrk 97x513 | 1.756 | 0.226 | - | 0.148 | 7.7x (3.1x) | - |
+| syrk 1601x1001 | 1.925 | 0.169 | - | 0.084 | 11.3x (5.9x) | - |
+| antisym 1201x401 | 1.866 | 0.201 (G=1), 0.172 (G=4) | - | 0.091 | 9.3x | - |
+| simplex 171x401 | 1.744 | 0.180 | - | - | 9.7x | - |
+
+- The tiles win by more than on Zen 3. gemm runs at 69-83% of this CPU's 256-bit FMA peak from 203x157x211 up.
+- **They use half the machine.** The tile is written with 32-byte vectors, so no flag widens it. The measured 512-bit peak
+  is 1.72x the 256-bit one. The prototype (`shipped_tiles.cpp`, gemm only, 64-byte vectors) has the same bits as the loop
+  and is level with or faster than OpenBLAS up to 401x399x397; at about 1000^3 OpenBLAS is 1.15x faster. Gap G880.
+- **antisym row groups**: G = 4 is 1.20x FASTER than the serial default G = 1 at 1201x401 (Zen 3: 1-2% slower), and 1.09x
+  and 1.18x faster at n = 1001 and 3001, where the 256 KiB budget forbids it. No difference at p <= 193. Gap G882.
+- syrk G = 4 against 8 and all KC choices: within about 5%, except KC = 1008 at p = 401 (13% slower).
+- Gates: most tile gates are on the safe side. Not syrk's at 4 and 5 samples: at 16x4 and 17x5 the tile is about 2.1x SLOWER
+  than the nest (a correction: this line first said every gate was safe). gemm wins at all 15 shapes tried around
+  its gate (1.6-2.3x; 1.07-2.1x with `-fopenmp`). syrk now wins at 13x31 (1.43x, Zen 3 0.78x) and
+  9x1001 (1.65x, Zen 3 0.56x). With znver3 text gemm still loses at 17x23x23 and 23x23x23.
+- Folds: K = 4 and K = 8 tie in L1. K = 8 gains up to 15% beyond L1, so the K = 8 rule holds, though not for its stated reason.
+- Rank-2 scatter: column blocks of 16 beat the shipped 64 by 1.29x (n = 1001) and 1.14x (n = 3001).
+
+**B. The dense gram jam** (`gram(a, b)`, two arrays). The width rule picks the wrong width here.
+
+Over 17 output extents the rule's width against the best width: median 1.42x slower for double and 1.14x for float
+(gcc 15.2 native), worst 1.77x and 1.39x. On the laptop it was within 2%. The best width for double is almost
+always 3 (2 at some small p). For float, at p = 8, 16, 24 and 32 the rule's jam is about 6% SLOWER THAN NO JAM.
+Under clang the rule is within 2% at 15 of 17 extents (p = 24 is 1.11x off, p = 11 is 1.84x off).
+
+The same check on C++ that Blade emitted (`BLADE_BLAS=0`, Blade's flags, g++ 14.2, one thread, m = 301, n = 257; medians
+of 7 processes; only the tile width was edited). These rows are here only, not in `stats.csv`:
+
+| program | no jam | R = 2 | R = 3 | the rule | rule / R = 3 |
+|---|---|---|---|---|---|
+| Float64, p = 303 | 0.499 ns/MAC | 0.271 | 0.227 | 0.338 (R = 6) | 1.49x |
+| Float64, p = 24 | 0.490 | 0.265 | 0.229 | 0.419 (R = 8) | 1.83x |
+| Float32, p = 24 | 0.470 | - | 0.225 | 0.502 (R = 8) | 2.24x |
+
+- Two causes. Hardware: with the laptop's own text R = 3 already wins (0.25 against 0.30 at p = 303 and 0.33 at p = 24). Code
+  generation: `native` makes R = 6 and 8 slower still. A likely reason is shuffles per cycle; there are no counters
+  here to prove it.
+- The better fix is not a new width. The packed 6x8 tile that serves matmul runs 301x299x307 at 0.158 cycles per MAC; the
+  jam at 301x257x303 takes about 1.0. `gram(a, b)` does not use the tile, while `gram(a, a)` has its own. Gap G881.
+
+**C. Prototypes** (gcc 15.2 native unless stated)
+
+| claim | Zen 3 | here | verdict |
+|---|---|---|---|
+| packed operand over the plain nest, double / float (n = 257) | 6.65x / 10.6x | 5.4x / 8.7x | holds |
+| the same over the shipped width (R = 6) | 1.9x / 3.5x | 3.7x / 6.7x | larger |
+| KRS former, share of 256-bit peak | 72.6% | 68% at 256x1024, 59% at 61x2003 | holds; 37% and 32% of the 512-bit peak |
+| KRS repack | 0.82-0.93x | 0.87x, 0.89x | holds: do not build |
+| bitwise rank-k, n = 2003 k = 256 | 5.80x | 4.6x | holds |
+| bitwise rank-k at n = 61 | loses to the jam | 2.0x FASTER than the R = 5 jam | **flips** |
+| best Jb | 256 | flat from 128 to 512 | holds |
+| hardware gather against scalar loads | loses 1.09-1.65x | wins 1.14x (n = 401), 1.26x (701), 1.06x (2003); ties at 61; loses 3% at 6007 | **flips, modestly** |
+| address recurrence | wins from n = 2003, loses below 700 | wins from n = 401 to 2003 (1.13-1.56x), loses 4% at 6007 | moves |
+| branchless compaction against branchy | 4.4x at p = 0.5 | 5.1x (4M), 13x (100k) | holds |
+| branchless as a share of SIMD, doubles, p = 0.5 | 95.6% | 71% (4M), 76% (100k) | **worse: SIMD now pays** |
+| vcompress over branchless | - | 1.2-1.9x at p = 0.10-0.75; level with the AVX2 form | new |
+| 4x4 transpose for `decompact` | 1.3x faster | 2.0x SLOWER, all four builds | **flips** |
+| packed symv over dense | 2.4x | 1.9x (n = 2003), 2.3x (n = 6007) | holds |
+| multiplicity fold | 11-20x | 9-15x | holds |
+| fused segments over `group_by` + `reduce` | 19-37x | 7-21x | smaller |
+| plain segment fold against the prefix trap | plain wins | plain wins or ties, except G = 525,337 (trap 1.4x faster, still inaccurate) | holds |
+| fixed small solve over the heap form, n = 2 / 4 / 8 | 13.3x ... 1.46x | 7.9x / 1.3x / 1.2x | mostly gone from n = 3 |
+| batched solves over the heap form | 5.5-32x | 4.9-8.2x (`K blk4`) | smaller |
+| 3x3 eigen, guarded | 4.2x | 3.5x | holds |
+| accumulators to saturate adds | 5-6 | 6 (4 give 85%) | holds |
+| single-core read | 28.5-30.2 GB/s | 14.4-15.0 GB/s | half |
+| non-temporal write | 35-43 GB/s | 18 GB/s | half |
+
+- The small-solve and segmented-fold ratios mix two changes: removing glibc's malloc saves 2-15 ns a solve here against 56-59 ns
+  for the Windows heap, and the CPU is different. This session cannot separate them.
+- `zmm` is not a free switch. It slows the plain nest (2.35 against 1.51 cycles per MAC) and every jam width.
+- No large clock drop under 512-bit code: 0-5% on a scalar chain run beside zmm FMAs. For the first microseconds after a
+  zmm burst scalar code reads 1.32x slow; after 40 us it is back within 3%.
+
+**D. After the fix: one tile shape per target, and `gram(a, b)` on the tile** (gaps G880, G881)
+
+The register tile is 8x24 with 64-byte vectors where the compiler's target has AVX-512, and 6x8 with 32-byte vectors
+elsewhere: gemm, syrk, antisym and simplex, both lanes. `gram(a, b)` over two Float64 arrays runs matmul's tile above
+`packedGramWorth`. Each cell is still one chain, so the bits do not depend on the shape.
+
+Programs that Blade emitted (`BLADE_BLAS=0`, Blade's flags, g++ 14.2; medians of 5 processes, microseconds a call). "No tile"
+is `BLADE_GEMM_TILE=0 BLADE_SYRK_TILE=0`; for `gram(a, b)` that is the code before the change. These rows are here only:
+
+| program | threads | 8x24 tile | 6x8 tile | no tile | no tile / 8x24 | no tile / 6x8 |
+|---|---|---|---|---|---|---|
+| `gram(a, b)` 301x257x303 | 1 | 639 | 1110 | 7077 | 11.1x | 6.4x |
+| | 4 | 281 | 346 | 2239 | 8.0x | 6.5x |
+| `gram(a, b)` 301x257x24 | 1 | 69.9 | 113 | 714 | 10.2x | 6.3x |
+| | 4 | 36.6 | 44.9 | 201 | 5.5x | 4.5x |
+| `gram(a, b)` 61x61x61 | 1 | 10.7 | 15.7 | 70.3 | 6.6x | 4.5x |
+| `gram(a, b)` 24x65x24 | 1 | 2.56 | 3.38 | 15.3 | 6.0x | 4.5x |
+| `gram(a, b)` 12x31x16 | 1 | 1.15 | 1.06 | 2.34 | 2.0x | 2.2x |
+| `gram(a, b)` 301x257x24, Float32 | 1 | 912 | 836 | 918 | no tile | no tile |
+| `gram(a, a)` 301x257 | 1 | 387 | 591 | 3667 | 9.5x | 6.2x |
+| `matmul` 301x299x307 | 1 | 776 | 1426 | 5022 | 6.5x | 3.5x |
+
+- The gate is a cost model fitted to 1001 shapes under three tile texts (8x24, 6x8, 6x8 for `znver3`). Of the 306 shapes it takes,
+  5 run slower than 0.9 of the jam on one of the three, the worst 0.72. All were timed on this CPU: Zen 3 itself, and other AVX-512 CPUs, are not measured.
+- Kernels alone (`stats.csv`, label `cloud-mk-emr-8x24`, g++ 14.2, one thread): OpenBLAS is level with the 8x24 gemm tile at
+  61x2003x61 and 203x157x211, 1.2x faster at 257 to 401 and 1.4x at 1000^3. For syrk it is 1.1x to 1.3x faster, for antisym
+  1.3x to 1.7x.
+- Float32 `gram(a, b)` ran the jam at this point, 13 times slower here than Float64 of the same shape. Part F is the fix.
+- The 8x24 shape needed masked edges and per-vector live rows. Without them small triangles were slower than with 6x8.
+- Threads: a matmul or `gram(a, b)` team now needs 2^18 MACs a thread on Linux (2^20 on Windows, as measured there), and takes
+  column panels when there are fewer than two row panels a thread.
+- `<immintrin.h>`, for the masks, adds about 0.3 s to the compile of a program that uses a tile on an AVX-512 machine.
+
+**E. Corrections made on the way**
+
+- Eight prototypes took the clock from a `vaddsd` chain at "3 cycles". Golden Cove takes 2, so their cycle counts would
+  have read 1.5x high. `mk_port.h` uses `imul`, 3 cycles on both. Zen 3 numbers are not affected.
+- `align_probe.c`: clang moved the timed sums out of the repeat loop and printed about 0 ns. Fixed.
+- The jam is bitwise in all emitted programs tried: fold lengths 257-260, g++ 14.2 and gcc 15.2, native and znver3,
+  contraction on and off. It is NOT when the fold length is a run-time value, n mod 4 is 2 or 3, and the target is znver3
+  under `=fast`. Blade wrote a literal fold length in every program tried, generic functions included, so no program
+  is known to reach this.
+
+**F. The tile in Float32, and a corrected gate** (gaps G881, G883)
+
+The same tile text now serves Float32: 6x16 with 32-byte vectors, 8x48 with AVX-512. It runs Float32 `matmul`,
+`gram(a, b)`, `gram(a, a)` and the `comm` row product. Programs that Blade emitted (`BLADE_BLAS=0`, Blade's flags, g++ 14.2;
+medians of 3 processes, microseconds a call). "Before" is the compiler of part D. These rows are here only:
+
+| Float32 program | threads | before | 6x16 tile | 8x48 tile | before / 8x48 |
+|---|---|---|---|---|---|
+| `gram(a, b)` 301x257x303 | 1 | 8411 | 616 | 402 | 20.9x |
+| | 4 | 4179 (2191 in another run) | 190 | 138 | 16x to 30x |
+| `gram(a, b)` 301x257x24 | 1 | 931 | 75.8 | 62.9 | 14.8x |
+| | 4 | 242 | 30.3 | 33.6 | 7.2x |
+| `gram(a, b)` 61x61x61 | 1 | 79.0 | 9.68 | 7.90 | 10.0x |
+| `gram(a, a)` 301x257 | 1 | 4236 | 332 | 242 | 17.5x |
+| | 4 | 1092 | 112 | 92.5 | 11.8x |
+| `gram(a, a)` 61x31 | 1 | 17.7 | 3.75 | 2.74 | 6.5x |
+| `matmul` 301x299x307 | 1 | 2712 | 763 | 436 | 6.2x |
+| | 4 | 701 | 225 | 152 | 4.6x |
+| `matmul` 61x61x61 | 1 | 16.9 | 8.88 | 6.41 | 2.6x |
+| `comm` row product 301x257 | 1 | 878 | 335 | 245 | 3.6x |
+| `comm` row product 61x31 | 1 | 12.7 | 3.69 | 2.71 | 4.7x |
+
+- Each cell is one ascending chain, so the bits do not depend on the tile's shape or the team. They differ in the last
+  place from the old Float32 forms under `=fast`.
+- **The Float64 syrk gate of part D was wrong.** It took every triangle with p >= 16 and k >= 4. The tile was up to 2.8 times
+  SLOWER than what it replaced on small ones (17x4), and about 2 times slower than the K-lane fold at 17x201. It also
+  missed wins at p = 11 to 15: `gram(a, a)` at 12x257 now takes 5.5 instead of 8.1 microseconds. There are now separate rules
+  for what the tile replaces: a chain or jam, the K-lane fold, and the LLVM lane's nest.
+- The K-lane fold is a strong rival for a `comm` nest over long rows. Over 1001 samples it is the faster form up to p = 40
+  in Float64 and p = 93 in Float32, and the nest keeps it there.
+- The gates are cost models fitted to this CPU under three tile texts (8-row AVX-512, 32-byte, 32-byte for `znver3`), one thread.
+  Of the shapes they take, 2 of 332 (`gram(a, b)`) and 8 of 157 (`matmul`) run slower than 0.9 of the rival; the worst are 0.79
+  and 0.71. The fold's edge was checked on 58 emitted programs of 11 to 101 samples: the worst shape taken is 12x17 in
+  Float64, 0.85.
+- `shipped_tiles.cpp syrk` reads the K-lane fold too slow at short rows (0.29 against 0.18 ns a MAC at k = 31 in an emitted
+  program). The cause is not known. From k = 201 the two agree.
+- Against OpenBLAS in emitted programs, one thread, `gram(a, a)` in Float32: 61x31 2.6 (tile) and 4.1 (library) microseconds,
+  301x257 219 and 203, 401x1001 1453 and 1210. The tile is the default where both can serve, so at large sizes on this
+  CPU `--blas-prefer library` is up to 1.2x faster. The default stays the tile (the owner's decision, 2026-12-24). Float64 behaves the same (2911 and 2488 at 401x1001).
+- Kernels alone (`stats.csv`, label `cloud-mk-emr-f32`, 351 rows, one thread, 5 passes, g++ 14.2 native): gemm 0.018 ns a MAC
+  from 203x157x211 up, 5.6 to 8.7 times faster than the loop; OpenBLAS is 1.04x to 1.25x faster. syrk 0.054, 0.040 and
+  0.020 at 61x257, 97x513 and 1601x1001; OpenBLAS is 1.10x to 1.27x faster. The slowest of five passes was often 1.5 times the
+  fastest, so read these to about 10%.
+- The LLVM lane calls the tile for Float64 only and keeps its nest for Float32. Its gate has not been measured there.
+
+**Not claimed.** One VM on a shared host, one session. No thread runs. The laptop was not re-run, so its column is the
+README's record; the `znver3` build stands in for its instruction text, not for its caches or memory.
 
 ## 12. Decisions put to the user — BOTH DECIDED (2026-10-18)
 

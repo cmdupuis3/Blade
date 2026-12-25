@@ -34,12 +34,12 @@ let runMpiTests () : Blade.Tests.TestHarness.BlockResult =
         printfn "Skipped: requires g++, not found."
         skipResult
     elif not hasMpiLink.Value then
-        printfn "Skipped: g++ cannot link MS-MPI (-lmsmpi)."
-        printfn "         Install it with: pacman -S mingw-w64-ucrt-x86_64-msmpi (MSYS2)."
+        printfn "Skipped: g++ cannot compile and link an MPI program."
+        printfn "         Install the dev package (%s)." Platforms.mpiDevHint
         skipResult
     elif mpiexecPath.Value.IsNone then
         printfn "Skipped: mpiexec not found."
-        printfn "         Install the MS-MPI runtime (msmpisetup.exe, microsoft/Microsoft-MPI releases)."
+        printfn "         To get it: %s." Platforms.mpiRuntimeHint
         skipResult
     else
         let outputDir = "./generated_cpp_tests"

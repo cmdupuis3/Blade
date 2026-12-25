@@ -1,6 +1,6 @@
 # Cloud benchmark campaign
 
-Status: DRAFT 2026-10-31. Nothing run, nothing built. D2 DECIDED 2026-10-31: Windows VMs for B1, B2 and B4 (B3 on Windows where the fp64 GPU class has a Windows image, else B3 alone on Linux). D1, D3, D4 open (section 5). 2026-11-01: a 4-core B2 subset ran on a cloud VM through the new Linux harness port (`bench/RESULTS.md` §18); the 32+-core B2 and B1/B3 remain.
+Status: DRAFT 2026-10-31. Nothing run, nothing built. D2 DECIDED 2026-10-31: Windows VMs for B1, B2 and B4 (B3 on Windows where the fp64 GPU class has a Windows image, else B3 alone on Linux). D1, D3, D4 open (section 5). 2026-11-01: a 4-core B2 subset ran on a cloud VM through the new Linux harness port (`bench/RESULTS.md` §18); the 32+-core B2 and B1/B3 remain. 2026-12-24: the microkernels and shipped tiles were timed serially on a cloud VM (§21).
 
 A plan for spending cloud credits on Blade. The question was "CUDA optimization or a
 generic benchmark run?"; the answer here is a TARGETED benchmark campaign with one

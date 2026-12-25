@@ -1,0 +1,14 @@
+// TEST: A Packed Array Over An Integer EnumIdx Is Written By Its Labels
+// Gap G752: `S(2, 2) = 99` stored in the cell of labels 2 and 1.
+type R = EnumIdx<[2, 0, 1]>
+let mut S: Array<Int64 like SymIdx<2, R>> = [[1, 2, 3], [4, 5], [6]]
+S(2, 2) = 99
+let ks: Array<Int64 like Idx<2>> = [2, 1]
+let k = ks(0)
+let c = S(k, k)
+// EXPECT: c = 99
+S(ks(1), k) = 77
+let d = S(2, 1)
+// EXPECT: d = 77
+let kept = S(0, 0)
+// EXPECT: kept = 4

@@ -1,0 +1,9 @@
+// TEST: A function as the condition of a guard on the left of a choice (rejects)
+// The guard's condition is judged where the guard stands, inside a choice too
+// (formalism 10.4): this one always held, so the right side was never read.
+// ERROR: BL3001 @ 8:15-8:21
+// ERROR-CONTAINS: the condition of a `guard` must be one Bool
+function enough(x: Float64) -> Bool = x > 9.0
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let ys: Array<Float64 like Idx<3>> = [4.0, 5.0, 6.0]
+let r = guard(enough, xs) <|> ys |> compute

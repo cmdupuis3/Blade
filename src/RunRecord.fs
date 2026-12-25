@@ -58,6 +58,8 @@ let private elemName (t: IRType) : string * string option =
         | IRTScalar ETFloat32 -> "Float32", unit
         | IRTScalar ETInt64 -> "Int64", unit
         | IRTScalar ETInt32 -> "Int32", unit
+        | IRTScalar ETNat32 -> "Nat32", unit
+        | IRTScalar ETNat64 -> "Nat64", unit
         | IRTScalar ETComplex128 -> "Complex128", unit
         | IRTScalar ETComplex64 -> "Complex64", unit
         | IRTScalar ETBool -> "Bool", unit

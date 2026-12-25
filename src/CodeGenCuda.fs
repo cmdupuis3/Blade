@@ -103,7 +103,7 @@ let internal deviceParamRef (expr: IRExpr) : string option =
 /// exponent renders as the exact wrapping `blade_dev_ipow` instead
 /// (renderContractBinOp's device arm).
 let internal deviceVariableIntPow (expr: IRExpr) : bool =
-    let isInt (t: IRType) = match scalarElemOf t with Some (ETInt32 | ETInt64) -> true | _ -> false
+    let isInt (t: IRType) = match scalarElemOf t with Some (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true | _ -> false
     let mutable hit = false
     let rec go (e: IRExpr) =
         if hit then () else
@@ -139,6 +139,8 @@ let cudaDeviceBodyRefusal (declared: Set<IRId>) (names: Map<IRId, string>) (body
     let spell id = Map.tryFind id names |> Option.defaultValue ((localVarName id))
     if not (kernelBodyIsExpressionShaped body) then
         Some "a kernel-local array materialization"
+    elif bindsRaggedLiteral body then
+        Some "a kernel-local ragged literal"
     elif deviceVariableIntPow body then
         Some "an integer `^` with a non-literal exponent (its negative-exponent panic, BL8013, has no device form)"
     elif deviceConstraintCheck body then
@@ -2534,8 +2536,14 @@ let coIterationGuardLines (ctx: CodeGenContext) (ind: string) (info: ApplyInfo)
                 let trusted =
                     not param0 && not (isParamOperand e.ArrayPosition)
                     && lit0.IsSome && litOf e = lit0
+                // (`row + row`: one array's axis is as long as itself)
+                let itself =
+                    e.DimIndex = e0.DimIndex
+                    && (match List.tryItem e0.ArrayPosition info.Arrays, List.tryItem e.ArrayPosition info.Arrays with
+                        | Some (IRVar (a, _)), Some (IRVar (b, _)) -> a = b
+                        | _ -> false)
                 match e.Virtual with
-                | RealArray when hasExtents e.ArrayPosition && not trusted ->
+                | RealArray when hasExtents e.ArrayPosition && not trusted && not itself ->
                     [ $$"""{{ind}}if ((int64_t)({{e.ArrayName}}.extents[{{e.DimIndex}}]) != {{boundText}}) {"""
                       $"{ind}    std::cerr << \"Blade runtime: co-iteration over '{e0.ArrayName}' and '{e.ArrayName}' needs equal extents on axis {e.DimIndex}, but '{e0.ArrayName}' has \" << {e0.ArrayName}.extents[{e0.DimIndex}] << \" and '{e.ArrayName}' has \" << {e.ArrayName}.extents[{e.DimIndex}] << \" -- the walk is bounded by the first operand, so the shorter one would be read past its end\" << std::endl;"
                       $"{ind}    blade_rt::panic(\"BL8011\", \"co-iteration extent mismatch\", {(declPanicArgs ())});"
@@ -2884,6 +2892,8 @@ let private genRaggedElementwisePeel (ctx: CodeGenContext) (info: ApplyInfo) (na
     let nameMap =
         withCaptureNames EnclosingNamesWin callable.Captures nameMap0
     let bodyStr = exprToCpp nameMap callable.Body
+    // a row's length, read once above its cells
+    let (rowLenDecls, rowLens) = readBoundsOnce (callableMayWrite callable) [ $"{arrName}.lens[__g]" ]
     let code =
         [ $"{ind}// ragged elementwise map over '{arrName}' (shape-preserving; shares extents/lens/offsets)"
           $"{ind}{outElemStr}* {name}__pool = new {outElemStr}[{arrName}.offsets[{arrName}.extents[0]]];"
@@ -2915,7 +2925,8 @@ let private genRaggedElementwisePeel (ctx: CodeGenContext) (info: ApplyInfo) (na
         @ peelLengthPragma ctx info peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
         @ [ $$"""{{ind}}for (size_t __g = 0; __g < {{arrName}}.extents[0]; __g++) {"""
             $"{ind}    {name}__rows[__g] = {name}__pool + {arrName}.offsets[__g];"
-            $$"""{{ind}}    for (size_t __k = 0; __k < {{arrName}}.lens[__g]; __k++) {"""
+            yield! rowLenDecls |> List.map (fun l -> $"{ind}    {l}")
+            $$"""{{ind}}    for (size_t __k = 0; __k < {{rowLens[0]}}; __k++) {"""
             $"{ind}        const {inElemStr} {eName} = {arrName}[__g][__k];"
             $"{ind}        {name}__rows[__g][__k] = {bodyStr};"
             $$"""{{ind}}    }"""
@@ -3474,7 +3485,7 @@ let private materializeApplyOperands (ctx: CodeGenContext) (name: string) (ind: 
                 (match idxTys with
                  | [ix] ->
                      (match ix.Extent with
-                      | IRCompoundMask (IRVar (mid, mty)) ->
+                      | IRCompoundMask (IRVar (mid, mty), _) ->
                           (match Map.tryFind mid tempCtx.VarNames with
                            | Some maskName ->
                                // A mask over a COMPOUND (G128) is a `Compound<bool, R>`
@@ -3533,7 +3544,7 @@ let private materializeApplyOperands (ctx: CodeGenContext) (name: string) (ind: 
                                    $"closed-form affine nest ({plan.Levels.Length} level(s): {domainPlanSummary plan}), {plan.Card} cell(s)"
                                    "consumer: map (the fill streams the nest; the materialized array keeps a sparse key view of the same lex order for keyed reads)"
                            | _ -> ())
-                      | IRSparseKeys (SkRuntime (IRVar (kid, _)) as src) ->
+                      | IRSparseKeys (SkRuntime (IRVar (kid, _), _) as src) ->
                           (match Map.tryFind kid tempCtx.VarNames with
                            | Some keysName ->
                                let idxLines = genSparseIndexFromKeys src (Some keysName) ix.Rank ($"{rname}_cidx")
@@ -3820,7 +3831,7 @@ let private planApplySegmentRun (ctx: CodeGenContext) (info: ApplyInfo) (codeGen
                     | ArrayElem at ->
                         match stripUnits at.ElemType with
                         | IRTScalar (ETFloat64 | ETInt64) -> 8I
-                        | IRTScalar (ETFloat32 | ETInt32) -> 4I
+                        | IRTScalar (ETFloat32 | ETInt32 | ETNat32) -> 4I
                         | _ -> windowRefusal "unsupported output element type"
                     | _ -> windowRefusal "requires rank-one array output"
                 if bigint n * bytes > maxBytes then windowRefusal "output allocation capacity overflows"
@@ -3830,6 +3841,28 @@ let private planApplySegmentRun (ctx: CodeGenContext) (info: ApplyInfo) (codeGen
                 | Some f -> max 1L (f s0.FilePath s0.VarName)
                 | None -> 4096L
             let runs = [ for b in 0L .. block .. n - 1L -> b ] @ [ n ]
+            // The run loop rewrites the OUTERMOST level's bounds and holds one band of rows, so every streamed
+            // operand's rows must be what that level walks: in an outer product (or a joint level of a comm
+            // pair) another level walks a streamed operand's rows, and they are not in the band. One run over
+            // the whole of every source is the exception: then all rows are live. A rank-1 source is judged by
+            // its own certificate (planApplyRank1Window).
+            if sources |> List.forall (fun (_, s) -> s.VarType.IndexTypes.Length = 2) then
+                let streamedNames = sources |> List.map fst |> Set.ofList
+                let rowsOf (b: LoopIndexBinding) =
+                    b.Elements
+                    |> List.filter (fun e -> e.RankComponent = 0 && streamedNames.Contains e.ArrayName)
+                    |> List.map _.ArrayName |> Set.ofList
+                let bandsFit =
+                    match codeGen.Bindings with
+                    | [] -> true
+                    | head :: _ when head.FusedRank.IsSome -> false
+                    | head :: rest ->
+                        (rowsOf head = streamedNames && rest |> List.forall (fun b -> (rowsOf b).IsEmpty))
+                        || (runs.Length <= 2 && head.Extent = IRLit (IRLitInt n)
+                            && sources |> List.forall (fun (_, s) -> s.VarType.IndexTypes.Head.Extent = IRLit (IRLitInt n)))
+                if not bandsFit then
+                    raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendLimit (decisionSpan ())
+                        $"an elementwise loop over the streamed variable '{s0.VarName}' reads it one band of rows at a time, but here the rows of a streamed operand are not walked by the outermost loop alone (an outer product, or a symmetric pair); bind it with .read, or put the streamed variable first and .read the others"))
             Some (SegmentTable.ExplicitRuns runs, 0L, n, 0L, 0L, 0L, sources, "elementwise")
 
 // Certify BOTH direct halo loads and scalar operand peels before any
@@ -3853,7 +3886,7 @@ let private planApplyRank1Window (ctx: CodeGenContext) (name: string) (info: App
         let elemBytes ty =
             match stripUnits ty with
             | IRTScalar (ETFloat64 | ETInt64) -> 8I
-            | IRTScalar (ETFloat32 | ETInt32) -> 4I
+            | IRTScalar (ETFloat32 | ETInt32 | ETNat32) -> 4I
             | _ -> windowRefusal "unsupported source/output element type"
         if rLo > 0L || rHi < 0L || bigint start <> -(bigint rLo)
            || cMin <> start || bigint cMax <> bigint n - bigint rHi
@@ -3989,6 +4022,19 @@ let private applyTrailingExtentDims (ctx: CodeGenContext) (tempCtx: CodeGenConte
                                     + "or declare it over a concrete index type (Array<Float64<u> like I>)"
                                 let errLine = codegenError ctx "" msg |> String.concat "\n"
                                 ($"0\n{errLine}\n", false)
+                            // A COMPILER-MINTED length no operand carries, alone
+                            // or inside an extent expression, is no C++ name
+                            // either (G561: `__elementwise_inferred_n_6`, BL9002).
+                            | e when existsIRExpr (function
+                                                   | IRParam (pn, _, _) -> pn.StartsWith "__" && pn.Contains "_inferred_n"
+                                                   | _ -> false) e ->
+                                let msg =
+                                    "the row kernel returns an array whose length cannot be known before the loop runs: "
+                                    + "it cannot be traced to one of the rows the kernel is handed. "
+                                    + "Return a row the kernel's own body makes from one of its parameters, "
+                                    + "or declare the returned row over a concrete index type (Array<Float64 like I>)"
+                                let errLine = codegenError ctx "" msg |> String.concat "\n"
+                                ($"0\n{errLine}\n", false)
                             | _ -> (exprToCppCtx tempCtx ix.Extent, false))
                 extentDims @ trailing
             | None -> extentDims
@@ -4050,8 +4096,10 @@ let private genApplySegmentLoop (name: string) (ind: string) (loopCode: string l
             sources |> List.tryFind (fun (_, s) -> ((Blade.ProviderRegistry.tryFind s.Provider).Value).GenStreamRows.IsNone)
         match missing with
         | Some (_, s) ->
-            recordCodegenRefusal $"provider '{s.Provider}' does not support per-segment streamed reads ('{s.VarName}' -- bind with .read)"
-            loopCode
+            // Raised, not recorded: a recorded refusal reaches the user only behind a marker in the text, and the
+            // loop text alone names slab bounds that nothing here declares (G406 was that: BL9002)
+            raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendLimit (decisionSpan ())
+                $"provider '{s.Provider}' does not support an elementwise loop over a streamed variable ('{s.VarName}' -- bind with .read, or use a kernel over the trailing axis)"))
         | None ->
             let runExtent =
                 match runShape with
@@ -4256,7 +4304,9 @@ let private genApplySegmentLoop (name: string) (ind: string) (loopCode: string l
                 let winElem = match sources with (_, s) :: _ -> elemTypeToCpp s.VarType.ElemType | [] -> "double"
                 [ (if kind = "stencil"
                    then $"{ind}// stencil over segments: {what} streamed one run at a time, each run read with its ghost cells [{rLo}, {rHi}] (HaloAccess.haloDemand); no whole-array buffer"
-                   else $"{ind}// elementwise over segments: {what} streamed one run at a time (the store's chunk edge), each run its own window; no whole-array buffer") ]
+                   else
+                       let edge = match sources with (_, s) :: _ when s.Provider <> "zarr" -> "a band of rows" | _ -> "the store's chunk edge"
+                       $"{ind}// elementwise over segments: {what} streamed one run at a time ({edge}), each run its own window; no whole-array buffer") ]
                 @ (if siblings.IsEmpty then []
                    else [ $"""{ind}// sibling maps (E1 / G106): ONE run loop for {String.concat ", " ((siblings |> List.map (fun s -> s.GName)) @ [ name ])} -- one window, one chunk cache, one read and BL8015 scan per run""" ])
                 @ runDecl
@@ -4514,6 +4564,11 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
     // loop nest writes every present cell, so no zero-init is needed; the
     // dense extents/alloc lines above are unused on this path. The shared
     // idx pointer is non-owning, matching the manual-free memory model.
+    // The extents table of an output with several trailing axes: the input's own,
+    // or the loop bounds where another operand's axes are among them.
+    let outputTrailInit (at: IRArrayType) (inName: string) =
+        if (compoundOutputStride codeGen.Bindings inName).IsSome then tabulatedTrailInit (compoundOutputTrailing codeGen.Bindings)
+        else tabulatedTrailOf inName at
     match codeGen.OutputType with
     | ArrayElem at when isCompoundArrayType at ->
         let inName = codeGen.InputArrayNames |> List.tryHead |> Option.defaultValue name
@@ -4536,8 +4591,9 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
             | Some stride -> stride
             | None -> if inputIsCompoundRange then "1" else $"{inName}.trailing_stride"
         let compDecl =
-            sprintf "%snested_array_utilities::Compound<%s, %d> %s = { new %s[%s->cardinality * %s], %s, %s };"
-                ind outputElemType leadRank name outputElemType idxExpr strideExpr idxExpr strideExpr
+            sprintf "%snested_array_utilities::Compound<%s, %d%s> %s = { new %s[%s->cardinality * %s], %s, %s%s };"
+                ind outputElemType leadRank (tabulatedTrailArg (at.IndexTypes.Length - 1)) name outputElemType idxExpr strideExpr idxExpr strideExpr
+                (outputTrailInit at inName)
         // Owns the data buffer ONLY -- the idx is the input compound's
         // (or the range driver's, freed by its own registration).
         // deallocate_compound here would free an index the input still
@@ -4572,8 +4628,9 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
             if sparseMapOwnsIndex info && not inputIsSparseRange then $"nested_array_utilities::share_sparse_index({idxExpr})"
             else idxExpr
         let compDecl =
-            sprintf "%snested_array_utilities::Sparse<%s, %d> %s = { new %s[%s->cardinality * %s], %s, %s };"
-                ind outputElemType leadRank name outputElemType idxExpr strideExpr ownedIdx strideExpr
+            sprintf "%snested_array_utilities::Sparse<%s, %d%s> %s = { new %s[%s->cardinality * %s], %s, %s%s };"
+                ind outputElemType leadRank (tabulatedTrailArg (at.IndexTypes.Length - 1)) name outputElemType idxExpr strideExpr ownedIdx strideExpr
+                (outputTrailInit at inName)
         let teardown =
             if sparseMapOwnsIndex info then "deallocate_sparse"
             else "deallocate_sparse_shared_index"
@@ -4926,6 +4983,10 @@ and private genApplyCombinatorPriced (ctx: CodeGenContext) (name: string) (info:
                     at.IndexTypes
                     |> List.tryFindIndex (fun ix -> ix.Extent = extent)
                     |> Option.map (fun d -> $"{an}.extents[{d}]")))
+            // ... or the axis of an array the kernel captures (gap G670)
+            |> Option.orElseWith (fun () ->
+                resolveKernel info.Kernel |> Option.bind (fun rk ->
+                    capturedAxisCarrying rk.Callable extent |> Option.map (exprToCppCtx tempCtx)))
         | _ -> None
 
     preCode <- applyHaloExtentGuard ctx tempCtx ind info preCode

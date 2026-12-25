@@ -1,0 +1,11 @@
+// TEST: `intersect` Bound At A Written Length It Does Not Have (aborts)
+// The set forms of gap G1059, inside a function.
+// ABORT: BL8011
+// ABORT: extent mismatch: 's' is declared with length 4 on axis 1, and this array has another length
+let xs = [3, 1, 3, 1, 3]
+let w: Array<Int32 like Idx<4>> = [1, 1, 1, 1]
+function f(a: Array<Int32 like Idx<5>>, b: Array<Int32 like Idx<3>>) -> Int32 = {
+    let s: Array<Int32 like Idx<4>> = intersect(a, b)
+    prodsum(s, w)
+}
+let r = f(xs, [1, 3, 9])

@@ -33,6 +33,16 @@ type PackedReadOpts = {
     Window: (int64 * int64) option
 }
 
+/// The C++ element type of a provider's pool. An Int64 is `int64_t`, the type
+/// every consumer names; `long long` is another type where `int64_t` is `long`
+/// (Linux, G621), so a library entry point that takes one casts at its call.
+let poolElemCpp (t: IRType) : string =
+    match t with
+    | IRTScalar ETFloat32 -> "float"
+    | IRTScalar ETInt32 -> "int"
+    | IRTScalar ETInt64 -> "int64_t"
+    | _ -> "double"
+
 /// THE PROVIDER BOUNDARY RULE: a missing value never crosses a provider
 /// boundary disguised as a number. One rule per stored variable, computed by
 /// the variable's provider from compile-time metadata (`ProviderSpec.
@@ -247,6 +257,13 @@ type ProviderSpec = {
     /// DimLengths = `[cardinality]` (the pool as one axis) with the payload
     /// in ascending-lex canonical order. Args: store path, variable name.
     ReadWreathPool: (string -> string -> Result<ProviderVarData, string>) option
+    /// The F#-side canonical-pool reader of a depth-1 PACKED (SymIdx/AntisymIdx)
+    /// variable: the pool a GenReadPacked read assembles, whatever the store's
+    /// layout. DimLengths = `[cardinality; trailing dense lengths]`, the cells
+    /// ascending-lex and row-major. Some exactly when GenReadPacked is; the
+    /// interpreter materializes from it, and the provider tests read back what
+    /// a program wrote. Args: store path, variable name.
+    ReadPackedPool: (string -> string -> Result<ProviderVarData, string>) option
     /// Runtime C++ compound (masked) reader; None rejects load_compound
     /// loudly. Args: path, varName, maskName, cppVarName, varArrType, maskArrType.
     GenReadCompoundVar: (string -> string -> string -> string -> IRArrayType -> IRArrayType -> string list) option
@@ -271,7 +288,10 @@ type ProviderSpec = {
     /// cppVarName, arrType (the prologue: metadata probe, chunk scratch
     /// buffer, fill value). Rows args: path, varName, cppVarName, destination
     /// pointer expression, lo and hi C++ expressions (the run [lo, hi) in
-    /// the variable's own ordinals), arrType. None: rank-1 streams refuse.
+    /// the variable's own ordinals), arrType. No Open: rank-1 streams refuse.
+    /// Rows also serve the bands of an elementwise consumer of a rank-2
+    /// variable, under GenStreamOpen's prologue; a provider with GenStreamOpen
+    /// and no Rows streams fibers only (the elementwise consumer is BL7001).
     GenStreamRowsOpen: (string -> string -> string -> IRArrayType -> string list) option
     GenStreamRows: (string -> string -> string -> string -> string -> string -> IRArrayType -> string list) option
     /// The natural block of a streamed variable along its LEADING axis --
@@ -354,6 +374,7 @@ let private resolving (spec: ProviderSpec) : ProviderSpec =
         ReadVarData = fun path varName -> spec.ReadVarData (r path) varName
         MissingRuleOf = fun path varName -> spec.MissingRuleOf (r path) varName
         ReadWreathPool = spec.ReadWreathPool |> Option.map (fun f -> fun path varName -> f (r path) varName)
+        ReadPackedPool = spec.ReadPackedPool |> Option.map (fun f -> fun path varName -> f (r path) varName)
         StreamRowsBlock = spec.StreamRowsBlock |> Option.map (fun f -> fun path varName -> f (r path) varName)
         VarDimNames = fun path varName -> spec.VarDimNames (r path) varName
         Fingerprint = fun path -> spec.Fingerprint (r path)

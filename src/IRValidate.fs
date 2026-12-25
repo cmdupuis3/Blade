@@ -18,7 +18,7 @@ type IRValidationError = {
 /// default, not a traversal); recursion into children is the canonical
 /// ExprShape fold, so no variant's subtree can be silently skipped. (A bare
 /// `| _ -> []` catchall would stop RECURSION at whichever variants it didn't
-/// enumerate -- IRSlice, IRShift, IRMask, IRZip, ... -- hiding any unresolved
+/// enumerate -- IRShift, IRMask, IRZip, ... -- hiding any unresolved
 /// types below them from the validator.)
 let collectTypesInExpr (expr: IRExpr) : IRType list =
     let rec go (e: IRExpr) : IRType list =
@@ -216,7 +216,17 @@ let numbersOnlyClashes (e: IRExpr) : string list =
     // `exprTypeIfKnown`'s scalar-only answers leave open), never throwing.
     let tyOf (e: IRExpr) : IRType option =
         try Some (typeOf e) with _ -> exprTypeIfKnown e
+    let complexT (e: IRExpr) =
+        let rec cx (t: IRType) =
+            match t with
+            | Tagged inner -> cx inner
+            | IRTScalar (ETComplex64 | ETComplex128) -> true
+            | ArrayElem arr -> cx arr.ElemType
+            | _ -> false
+        tyOf e |> Option.exists cx
     (match e with
+     | IRBinOp (_, (IRLt | IRLe | IRGt | IRGe), l, r, _) when complexT l || complexT r ->
+         addError ctx "BL3001: complex numbers have no order, and an ordering comparison meets one here (a generic function instantiated at a complex number) -- compare a real number of them, `abs(z)` or `real(z)`"
      | IRBinOp (_, (IRAdd | IRSub | IRMul | IRDiv | IRMod | IRCaret as op), l, r, _) ->
          let lt = tyOf l |> Option.bind nonNumeric
          let rt = tyOf r |> Option.bind nonNumeric
@@ -227,7 +237,7 @@ let numbersOnlyClashes (e: IRExpr) : string list =
          let rec numericT (t: IRType) =
              match t with
              | Tagged inner -> numericT inner
-             | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true
+             | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true
              | ArrayElem arr -> numericT arr.ElemType
              | _ -> false
          let knownNotString (e: IRExpr) =
@@ -235,6 +245,8 @@ let numbersOnlyClashes (e: IRExpr) : string list =
              | Some t -> numericT t || (match nonNumeric t with Some k -> k <> "String" | None -> false)
              | None -> false
          (match lt, rt with
+          | None, None when op = IRMod && (complexT l || complexT r) ->
+              addError ctx "BL3001: `%` is the remainder of two integers or two floats, and it meets a complex number here (a generic function instantiated at one)"
           | Some "String", _ when op = IRAdd && not (knownNotString r) -> ()
           | _, Some "String" when op = IRAdd && not (knownNotString l) -> ()
           | Some k, _ | _, Some k ->
@@ -250,7 +262,7 @@ let numbersOnlyClashes (e: IRExpr) : string list =
          let rec numericT (t: IRType) =
              match t with
              | Tagged inner -> numericT inner
-             | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true
+             | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true
              | IRTNat _ -> true
              | ArrayElem arr -> numericT arr.ElemType
              | _ -> false
@@ -262,6 +274,30 @@ let numbersOnlyClashes (e: IRExpr) : string list =
           | None, Some k when num l ->
               addError ctx $"BL3001: a comparison converts nothing: it meets a {k} value and a number (a generic function instantiated at a non-numeric type) -- compare values of one type"
           | _ -> ())
+     // A float literal in one arm of an `if` or a `match`, in one cell of an
+     // array literal, or as a fold's seed, beside a non-number (a generic
+     // `if c then x else 0.0` at a struct).
+     | IRReduce (_, k, Some (IRLit (IRLitFloat _))) | IRReduceCompute (_, k, IRLit (IRLitFloat _)) ->
+         (match exprTypeIfKnown k with
+          | Some (FuncElem (acc :: _, _)) ->
+              (match nonNumeric acc with
+               | Some k when k <> "unit" ->
+                   addError ctx $"BL3001: a fold over {k} values is seeded with a float literal (a generic function instantiated at a non-numeric type), and Blade converts nothing implicitly -- pass floating-point values"
+               | _ -> ())
+          | _ -> ())
+     | IRIf _ | IRMatch _ | IRArrayLit _ ->
+         let parts =
+             match e with
+             | IRIf (_, a, b) -> [ a; b ]
+             | IRMatch (_, cases) -> cases |> List.map _.Body
+             | IRArrayLit (cells, _) -> cells
+             | _ -> []
+         let isFloatLit (p: IRExpr) = match p with IRLit (IRLitFloat _) -> true | _ -> false
+         if parts |> List.exists isFloatLit then
+             match parts |> List.tryPick (fun p -> if isFloatLit p then None else tyOf p |> Option.bind nonNumeric) with
+             | Some k when k <> "unit" ->
+                 addError ctx $"BL3001: a float literal and a {k} value are of one type here (the arms of an `if` or a `match`, or the cells of an array literal, in a generic function instantiated at a non-numeric type), and Blade converts nothing implicitly -- pass a floating-point value"
+             | _ -> ()
      // A math intrinsic of a non-number (a generic `sin(x)` at a struct).
      | IRUnaryOp (IRMath name, x) ->
          (match tyOf x |> Option.bind nonNumeric with
@@ -425,7 +461,7 @@ let validateModule (externalIds: Set<IRId>) (modul: IRModule) : IRValidationErro
                  match operand with
                  | IRUnaryOp (IRMath ("floor" | "ceil"), _) -> true
                  | _ -> false
-             let isInt = function ETInt32 | ETInt64 -> true | _ -> false
+             let isInt = function ETInt32 | ETInt64 | ETNat32 | ETNat64 -> true | _ -> false
              let isFloat = function ETFloat32 | ETFloat64 -> true | _ -> false
              let isComplex = function ETComplex64 | ETComplex128 -> true | _ -> false
              (match src with
@@ -465,7 +501,7 @@ let validateModule (externalIds: Set<IRId>) (modul: IRModule) : IRValidationErro
     // Scope threads through every binder via BinderShape (IRLet's body,
     // IRForRange's body, a match case's guard and body) and recursion is the
     // ExprShape fold, so no variant's subtree is skipped -- the old hand list
-    // stopped at IRGram, IRMatmul, IRSolve, IRSlice, IRShift, IRMask, IRZip,
+    // stopped at IRGram, IRMatmul, IRSolve, IRShift, IRMask, IRZip,
     // IRStack, IRJoin, IRGroupBy, IRCurry, IRReverse, IRContains, ... and
     // never looked below them.
     let rec checkScope (scope: Set<IRId>) (ctx: string) (expr: IRExpr) =

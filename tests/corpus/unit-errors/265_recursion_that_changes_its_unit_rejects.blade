@@ -1,0 +1,8 @@
+// TEST: A Recursion Whose Unit Depends On How Often It Runs (rejects)
+// ERROR: BL3006
+// Found with G1054: the call was typed at the unit of its first branch, and
+// printed `81.0 meters`.
+Unit meters
+function pw(x, n: Int64) = if n <= 0 then x else pw(x * x, n - 1)
+let q: Float64<meters> = 3.0
+let r = pw(q, 2)

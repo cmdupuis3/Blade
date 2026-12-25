@@ -1,0 +1,20 @@
+// TEST: Stored alias packs through a chain of imports
+// MODULE: Main
+// Gap G610: the never-written proof follows an imported name to its
+// declaration, and that declaration's own imports in turn. `dot` calls `total`
+// of a third module; both are generic and instantiated here; `Lib.shift` is
+// another module's number. Nothing writes, so R, R2 and R3 are one array.
+module Main
+from Lib import dot
+import Lib as L
+let R: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let R2 = R
+let R3 = R2
+function k(a: T^1, b: T^1) where comm(a, b) = dot(a, b)
+let P = method_for(R, R2) <@> k |> compute
+let Q = method_for(R3, R) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> L.dot(a, b) |> compute
+let s = reduce(R2, (+), axes = 2) * L.shift
+// EXPECT: Lib.shift = 0.5
+// EXPECT: P = [[5.0, 11.0], [25.0]]
+// EXPECT: Q = [[5.0, 11.0], [25.0]]
+// EXPECT: s = 5.0

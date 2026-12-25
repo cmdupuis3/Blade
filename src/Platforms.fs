@@ -14,6 +14,7 @@
 // right after Runtime.fs, so every later module can reach it.
 module Blade.Platforms
 
+open System
 open System.IO
 open System.Reflection
 open System.Runtime.InteropServices
@@ -64,7 +65,33 @@ let libmName : string =
     | Linux -> "libm.so.6"
     | MacOS -> "libSystem.dylib"
 
-/// MPI link flag for the g++ line (no leading space; callers add spacing).
+/// The directory Blade keeps its stores in (the executable cache, the
+/// precompiled preludes, the tile store), or None when the account has none:
+/// %LOCALAPPDATA%\Blade on Windows, ~/.cache/blade elsewhere. A compiled
+/// program resolves the tile store itself (`resolve_dir`, blade_tilecache.hpp)
+/// and must name the same directory, or the compiler prunes one the programs
+/// never write to.
+let cacheRoot () : string option =
+    let under (folder: Environment.SpecialFolder) (rest: string list) =
+        // DoNotVerify: a missing directory is created later; without it .NET
+        // answers "" for one that does not exist yet.
+        match Environment.GetFolderPath(folder, Environment.SpecialFolderOption.DoNotVerify) with
+        | "" -> None
+        | root -> Some (Path.Combine(List.toArray (root :: rest)))
+    match os with
+    | Windows -> under Environment.SpecialFolder.LocalApplicationData ["Blade"]
+    | Linux | MacOS -> under Environment.SpecialFolder.UserProfile [".cache"; "blade"]
+
+/// The link argument (leading space) that lets a program linked against the
+/// shared library `libFile` find it when it runs. Empty on Windows, which has
+/// no such record: there PATH decides (Build.prependNetcdfBin).
+let runtimePathArg (libFile: string) : string =
+    match os, Path.GetDirectoryName libFile with
+    | Windows, _ | _, (null | "") -> ""
+    | (Linux | MacOS), dir -> $" \"-Wl,-rpath,{dir}\""
+
+/// MPI link flag for the g++ line (no leading space; callers add spacing) when
+/// no MPI compiler wrapper answers (Build.mpiBuildFlags).
 /// MS-MPI's import library on Windows (the MSYS2 `msmpi` package puts
 /// mpi.h/libmsmpi.a on g++'s default search paths); the OpenMPI/MPICH
 /// convention elsewhere.
@@ -76,6 +103,13 @@ let mpiRuntimeHint : string =
     match os with
     | Windows -> "install the MS-MPI runtime"
     | Linux | MacOS -> "install OpenMPI or MPICH"
+
+/// The package that lets g++ compile and link an MPI program.
+let mpiDevHint : string =
+    match os with
+    | Windows -> "MSYS2: mingw-w64-ucrt-x86_64-msmpi"
+    | Linux -> "Debian / Ubuntu: libopenmpi-dev"
+    | MacOS -> "brew install open-mpi"
 
 /// Subdirectories of a library install prefix that hold its RUNNABLE shared
 /// libraries -- what must be on PATH (Windows) / LD_LIBRARY_PATH (Linux) /
@@ -119,6 +153,23 @@ let findSharedLib (prefix: string) (stem: string) : string option =
                     try Directory.GetFiles(dir, pat) |> Array.sort |> Array.tryHead
                     with _ -> None)
     searchDirs |> List.tryPick tryDir
+
+/// Whether g++'s linker finds a library file of this name on its default search
+/// path: `-print-file-name` answers the full path, or echoes the name.
+let linkerFinds (fileName: string) : bool =
+    try
+        let psi = System.Diagnostics.ProcessStartInfo("g++", $"-print-file-name={fileName}")
+        psi.RedirectStandardOutput <- true
+        psi.UseShellExecute <- false
+        psi.CreateNoWindow <- true
+        match System.Diagnostics.Process.Start psi with
+        | null -> false
+        | proc ->
+            use proc = proc
+            let out = proc.StandardOutput.ReadToEnd().Trim()
+            proc.WaitForExit()
+            Path.IsPathRooted out && File.Exists out
+    with _ -> false
 
 // ---------------------------------------------------------------------------
 // The process-wide DllImport resolver

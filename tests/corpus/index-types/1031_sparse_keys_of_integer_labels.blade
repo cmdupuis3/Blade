@@ -1,0 +1,29 @@
+// TEST: A Sparse Array Whose Keys Are Integer Labels
+// Gap G754: a literal key was looked up by position, and the range walk handed out positions
+// typed as plain integers. A key's coordinates are labels of their own axes, in a full key, a
+// partial one, a residual and a key held by a name.
+type R = EnumIdx<[2, 0, 1]>
+let v: Array<Int64 like R> = [10, 20, 40]
+let keys: Array<(Nat<R>, Nat<R>) like Idx<3>> = [(2, 0), (0, 1), (0, 0)]
+let vals = [77, 88, 99]
+let S = sparse(vals, keys)
+let full = S((0, 1))
+let partial = S((0, _)) |> compute
+let i: Int64 = 0
+let j: Int64 = 1
+let computed = S((i, j))
+let held = keys(1)
+let by_held = S(held)
+let plain: (Int64, Int64) = (0, 1)
+let by_plain = S(plain)
+function key() -> (Int64, Int64) = (0, 0)
+let by_call = S(key())
+let W = method_for(range<SparseIdx<keys>>) <@> lambda(i, j) -> v(i) * 100 + v(j) |> compute
+let walked = (W((2, 0)), W((0, 1)), W((0, 0)))
+// EXPECT: full = 88
+// EXPECT: partial = [88, 99]
+// EXPECT: computed = 88
+// EXPECT: by_held = 88
+// EXPECT: by_plain = 88
+// EXPECT: by_call = 99
+// EXPECT: walked = (1020, 2040, 2020)

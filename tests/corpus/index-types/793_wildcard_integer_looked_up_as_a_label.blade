@@ -1,0 +1,21 @@
+// TEST: A wildcard integer is looked up where it is named an integer EnumIdx
+// `Nat<_>` names no index type, so its value is a plain integer (formalism 3.10):
+// as a subscript over R, in a `let` or an assignment of type R, and as an argument
+// of a `Nat<R>` parameter it is a written value. It was taken for a position.
+type R = EnumIdx<[10, 20]>
+let t: Array<Float64 like R> = [1.5, 2.5]
+function look(n: Nat<_>) = t(n)
+let a = look(20)
+// EXPECT: a = 2.5
+function by_let(n: Nat<_>) -> Float64 = { let r: Nat<R> = n; t(r) }
+let b = by_let(20)
+// EXPECT: b = 2.5
+function by_assignment(n: Nat<_>) -> Float64 = { let mut r: Nat<R> = 10; r = n; t(r) }
+let c = by_assignment(20)
+// EXPECT: c = 2.5
+function takes(r: Nat<R>) -> Float64 = t(r)
+function by_call(n: Nat<_>) -> Float64 = takes(n)
+let d = by_call(20)
+// EXPECT: d = 2.5
+let e = method_for(range<R>) <@> lambda(n: Nat<_>) -> takes(n) + t(n) |> compute
+// EXPECT: e = [3.0, 5.0]

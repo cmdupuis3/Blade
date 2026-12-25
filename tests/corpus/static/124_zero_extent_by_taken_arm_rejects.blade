@@ -1,0 +1,7 @@
+// TEST: A static extent whose taken `if` arm is zero is a dimension with no content (rejects)
+// Gap G615: the condition is static, so only the arm it takes decides.
+let static wide = false
+let static n = if wide then 8 else 0
+type Nothing = Idx<n>
+let r = method_for(range<Nothing>) <@> lambda(i) -> Float64(i) |> compute
+// ERROR: BL3039 @ 4:20-4:21

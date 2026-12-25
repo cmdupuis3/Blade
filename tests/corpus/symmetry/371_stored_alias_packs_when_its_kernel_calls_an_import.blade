@@ -1,0 +1,14 @@
+// TEST: Stored Alias Packs When Its Kernel Calls An Imported Function
+// Gap G610 (L14 of the review page). `R2` is a never-written alias of `R`, so
+// the two are one array (symmetry/154). The kernel calls `mean` of another
+// module, whose body is judged by the never-written proof like one written
+// here: it writes nothing, so C is the packed triangle `method_for(R, R)` is.
+// It used to be a dense 3 x 3 square, and packed only with `mean` in this file.
+from stats import mean
+function cov(a: T^1, b: T^1) where comm(a, b) = mean((a - mean(a)) * (b - mean(b)))
+let R: Array<Float64 like Idx<3>, Idx<4>> = [[1.0, 2.0, 4.0, 8.0], [2.0, 1.0, 0.0, 5.0], [3.0, 3.0, 1.0, 2.0]]
+let R2 = R
+let C = method_for(R, R2) <@> cov |> compute
+let D = method_for(R, R) <@> cov |> compute
+// EXPECT: C = [[7.1875, 3.5, -1.1875], [3.5, 0.25], [0.6875]]
+// EXPECT: D = [[7.1875, 3.5, -1.1875], [3.5, 0.25], [0.6875]]

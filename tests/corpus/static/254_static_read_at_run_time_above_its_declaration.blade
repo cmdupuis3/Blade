@@ -1,0 +1,23 @@
+// TEST: Code that runs may read a static declared below it
+// Gap G866: a binding was BL6001 where a type or a unit stood between the two, a static function
+// BL9002 in C++, and either kind of function "unbound variable" in the interpreter.
+let u = w + 1
+type A = Idx<3>
+static function up(n: Int64) -> Int64 = n + v
+function up2(n: Int64) -> Int64 = up(n) * 2
+let r = up2(3)
+let k: Int64 = 3
+let q = up(k)
+let folded = reduce(method_for(range<A>) <@> lambda(i) -> table(i) * w, (+))
+let scaled = far * 0.5
+Unit km
+let static w = 2
+let static v: Int64 = 2
+let static table = [1, 2, 3]
+let static far: Float64<km> = 3.0
+// EXPECT: u = 3
+// EXPECT: r = 10
+// EXPECT: q = 5
+// EXPECT: folded = 12
+// EXPECT: scaled = 1.5
+// EXPECT: w = 2

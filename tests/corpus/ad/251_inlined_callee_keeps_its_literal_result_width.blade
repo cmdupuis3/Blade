@@ -1,0 +1,43 @@
+// TEST: An inlined callee whose value is a literal keeps its declared return type
+// Gap G269: the AD inliner spliced `bump`'s body without its `-> Float64`, so
+// `let z = 0.0` was a Float32 beside `x * x` and the derivative was BL3020.
+import ad as ad
+type R = Float64
+let n: Int64 = 3000000000
+let mut backing: Array<Float64 like Idx<1>> = [0.125]
+function bump() -> Float64 = { backing(0) = 0.25; 0.0 }
+function third() -> Float64 = 1.0 / 3.0
+function tenth() -> R = 0.1
+function minus() -> Float64 = -0.1
+function tail() -> Float64 = { let a: Float64 = 0.5; 0.3 }
+function nested() -> Float64 = tenth()
+function two() -> Int64 = 2
+function f_bump(x: Float64) -> Float64 = { let z = bump(); x * x + z }
+function f_third(x: Float64) -> Float64 = { let z = third(); x * x * z }
+function f_tenth(x: Float64) -> Float64 = { let z = tenth(); x * x * z }
+function f_minus(x: Float64) -> Float64 = { let z = minus(); x * z }
+function f_tail(x: Float64) -> Float64 = { let z = tail(); x * z }
+function f_nested(x: Float64) -> Float64 = { let z = nested(); x * z }
+function f_two(x: Float64) -> Float64 = { let k = two(); x * Float64(k * n) }
+let x0: Float64 = 0.5
+let one: Float64 = 1.0
+let g_bump = ad.grad(f_bump)(x0)
+let g_third = ad.grad(f_third)(x0)
+let g_tenth = ad.grad(f_tenth)(x0)
+let g_minus = ad.grad(f_minus)(x0)
+let g_tail = ad.grad(f_tail)(x0)
+let g_nested = ad.grad(f_nested)(x0)
+let g_two = ad.grad(f_two)(x0)
+let j_bump = ad.jvp(f_bump)(x0, one)
+let j_third = ad.jvp(f_third)(x0, one)
+let j_two = ad.jvp(f_two)(x0, one)
+// EXPECT: g_bump = (0.25, 1.0)
+// EXPECT: g_third = (0.0833333333333333, 0.333333333333333)
+// EXPECT: g_tenth = (0.025, 0.1)
+// EXPECT: g_minus = (-0.05, -0.1)
+// EXPECT: g_tail = (0.15, 0.3)
+// EXPECT: g_nested = (0.05, 0.1)
+// EXPECT: g_two = (3000000000.0, 6000000000.0)
+// EXPECT: j_bump = (0.25, 1.0)
+// EXPECT: j_third = (0.0833333333333333, 0.333333333333333)
+// EXPECT: j_two = (3000000000.0, 6000000000.0)

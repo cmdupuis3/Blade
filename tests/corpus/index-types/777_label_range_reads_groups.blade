@@ -1,0 +1,17 @@
+// TEST: A label range over a grouping by the same labels
+// A label is a key of the grouping (sql.md 7a), so `gv(p, 0)` reads p's group; a
+// per-group result annotated with the key type is indexed by the label.
+type P = EnumIdx<["a", "b"]>
+type I = Idx<3>
+let c: Array<P like I> = ["b", "a", "b"]
+let v: Array<Float64 like I> = [1.0, 2.0, 4.0]
+let gk = group_keys(c)
+let gv = group_by(v, gk)
+let s: Array<Float64 like P> = method_for(gv) <@> lambda(r) -> reduce(r, (+)) |> compute
+// EXPECT: s = [2.0, 5.0]
+let twice = method_for(range<P>) <@> lambda(p) -> s(p) * 2.0 |> compute
+// EXPECT: twice = [4.0, 10.0]
+let back = method_for(c) <@> lambda(p) -> s(p) |> compute
+// EXPECT: back = [5.0, 2.0, 5.0]
+let firsts = method_for(range<P>) <@> lambda(p) -> gv(p, 0) |> compute
+// EXPECT: firsts = [2.0, 1.0]

@@ -1,0 +1,22 @@
+// TEST: A Printed Chain Of Deferred Maps In A Program Without Assignments
+// Gap G328, the chain. Forcing q forces its input d under its own name, so d,
+// q and q's alias all print. The LLVM lane stores d, then q over d's stored
+// cells, as the C++ lane does; it used to run d's kernel inside q's and again
+// at d's print. `h |> compute` is a copy of h: it forces h's input g, and h
+// itself stays deferred and does not print. `blade test llvm facts` counts the
+// emitted kernels.
+type I = Idx<3>
+let x: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let d = method_for(x) <@> lambda(v) -> v * 2.0
+let q = method_for(d) <@> lambda(v) -> v + 1.0
+let q2 = q
+let s = prodsum(q, x)
+let g = method_for(x) <@> lambda(v) -> v * 0.5
+let h = method_for(g) <@> lambda(v) -> v - 1.0
+let b = h |> compute
+// EXPECT: d = [2.0, 4.0, 6.0]
+// EXPECT: q = [3.0, 5.0, 7.0]
+// EXPECT: q2 = [3.0, 5.0, 7.0]
+// EXPECT: s = 34.0
+// EXPECT: g = [0.5, 1.0, 1.5]
+// EXPECT: b = [-0.5, 0.0, 0.5]

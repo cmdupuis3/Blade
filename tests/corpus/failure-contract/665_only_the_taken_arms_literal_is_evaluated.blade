@@ -1,0 +1,11 @@
+// TEST: Only the taken arm's array literal is evaluated
+// Gap G631: the other arm divides by zero (BL8013 if it ran).
+let n: Int64 = 1
+let z: Int64 = 0
+let a: Array<Int64 like Idx<2>> = if n > 0 then [1, 2] else [n / z, 3]
+// EXPECT: a = [1, 2]
+function pick(d: Int64) -> Array<Int64 like Idx<2>> = if d == 0 then [0, 0] else [10 / d, d]
+let none = pick(0)
+let some_cells = pick(5)
+// EXPECT: none = [0, 0]
+// EXPECT: some_cells = [2, 5]

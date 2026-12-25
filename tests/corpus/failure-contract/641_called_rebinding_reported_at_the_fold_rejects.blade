@@ -1,0 +1,12 @@
+// TEST: Called Rebinding Reported At The Fold (rejects)
+// G305: the rebinding is in a function the fold kernel calls. The function is
+// fine by itself, so the fold is reported, with the assignment as a note.
+let mut arr: Array<Int64 like Idx<3>> = [1, 2, 3]
+function swp(k: Int64) -> Int64 = {
+    arr = [10, 11, 12]
+    k
+}
+let r = reduce(arr, lambda(a, b) -> a + b + swp(0))
+// ERROR: BL6002 @ 8:1
+// ERROR-CONTAINS: `arr` is rebound by a whole assignment
+// REJECT-AT: lower

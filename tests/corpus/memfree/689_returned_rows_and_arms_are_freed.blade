@@ -1,0 +1,64 @@
+// TEST: Memfree Returned Rows And Arms Are Freed
+// Gaps G715, G716: a row a function names and returns is copied out of the array the
+// function made, and every arm of a returned `if` or match is an array of the caller's:
+// a name, a call, a call of a call, a row. What the body made besides dies with it.
+type Trips = Idx<40>
+type J = Idx<4>
+type A = Array<Float64 like J>
+type M = Array<Float64 like J, J>
+let w: A = [4.0, 1.0, 3.0, 2.0]
+function dbl(x: A) -> A = x * 2.0
+function inc(x: A) -> A = x + 1.0
+function counted(n: Int64) = Float64(0..n) |> compute
+function table(k: Int64) -> M = method_for(range<J>, range<J>) <@> lambda(i, j) -> Float64(i * 4 + j + k) |> compute
+function grid(n: Int64) = method_for(0..n, 0..n) <@> lambda(i, j) -> Float64(i + j) |> compute
+function named_row(k: Int64) -> A = { let r = table(k); let s = r(1); s }
+function row_read_first(k: Int64) -> A = { let r = table(k); let s = r(1); let z = s(0); let t = s; if z > 1000.0 then { let e = z } else { let e = z }
+    t }
+function row_off_a_call(k: Int64) -> A = { let s = table(k)(2); s }
+function assignable_row(k: Int64) -> A = { let r = table(k); let mut s = r(1); s(0) = s(0) + 1.0; s }
+function row_of_some_length(n: Int64) = { let r = grid(n); let s = r(1); s }
+function two_rows(k: Int64) = { let r = table(k); let s = r(2); (r(1), s, Float64(k)) }
+function either_row(k: Int64) -> A = { let r = table(k); if k > 9 then r(1) else r(2) }
+function row_or_call(x: A, k: Int64) -> A = { let r = table(k); if k > 9 then r(1) else dbl(x) }
+function name_or_call_of_call(x: A, k: Int64) -> A = { let b = x * 3.0 |> compute; if k > 9 then b else dbl(inc(x)) }
+function argument_or_call(x: A, k: Int64) -> A = if k > 9 then x else dbl(inc(x))
+function map_in_an_arm(x: A, k: Int64) -> A = { let r = table(k); if k > 9 then dbl(x * r(0, 1)) else inc(x) }
+function under_a_name(x: A, k: Int64) -> A = { let b = x * 3.0 |> compute; let r = if k > 9 then b else dbl(b); r }
+function matched(x: A, k: Int64) -> A = match k with | 0 -> dbl(x) | 1 -> inc(x) | _ -> dbl(inc(x))
+function matched_names(x: A, k: Int64) -> A = { let a = x * 2.0 |> compute; let b = x + 1.0 |> compute; match k with | 0 -> a | _ -> b }
+function matched_under_a_name(x: A, k: Int64) -> A = { let r = match k with | 0 -> dbl(x) | _ -> inc(x)
+    r }
+function matched_lengths(n: Int64, k: Int64) = match k with | 0 -> counted(n) | 1 -> counted(n + 1) | _ -> counted(n + 2)
+function matched_member(x: A, k: Int64) = { let a = x * 2.0 |> compute; let b = x + 1.0 |> compute; (match k with | 0 -> a | _ -> b, Float64(k)) }
+function called_member(x: A, k: Int64) = (if k > 9 then dbl(inc(x)) else inc(x), Float64(k))
+function trip(k: Int64) -> Float64 = {
+    let a = named_row(k)
+    let b = row_read_first(k)
+    let c = row_off_a_call(k)
+    let d = assignable_row(k)
+    let e = row_of_some_length(4)
+    let (f, g, h) = two_rows(k)
+    let i = either_row(k)
+    let j = row_or_call(w, k)
+    let l = name_or_call_of_call(w, k)
+    let m = argument_or_call(w, k)
+    let n = map_in_an_arm(w, k)
+    let o = under_a_name(w, k)
+    let p = matched(w, k)
+    let q = matched_names(w, k)
+    let r = matched_under_a_name(w, k)
+    let s = matched_lengths(4, k)
+    let (t, u) = matched_member(w, k)
+    let (v, x) = called_member(w, k)
+    let rows = a(0) + b(1) + c(2) + d(0) + e(3) + f(0) + g(1) + h + i(0) + j(1)
+    let arms = l(0) + m(0) + n(0) + o(0) + p(0) + q(0) + r(0) + s(3) + t(0) + u + v(0) + x
+    rows + arms
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let first = trip(0)
+let last = trip(39)
+let total = reduce(cells, (+))
+// EXPECT: first = 140.0
+// EXPECT: last = 865.0
+// EXPECT: total = 19467.0

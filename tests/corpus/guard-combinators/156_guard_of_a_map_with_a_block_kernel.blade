@@ -1,0 +1,17 @@
+// TEST: Guard Of A Map With A Block Kernel
+// G423, the second undeclared name: a guard of a map wraps the map's kernel in
+// `if p then cell else 0`. A kernel that computes an array of its own is called
+// from the loop nest, not inlined, and the wrapper has no definition to call
+// (`__v1073741824`, BL9002). The wrapper calls the lifted kernel in its taken
+// arm.
+type I = Idx<3>
+let on: Int64 = 1
+let a1: Array<Int64 like I> = [1, 2, 3]
+let rows = method_for(a1) <@> lambda(v) -> {
+    let m = method_for(a1) <@> lambda(u) -> u * v |> compute
+    reduce(m, (+)) + m(0)
+}
+let w_on = guard(on > 0, rows) |> compute
+let w_off = guard(on > 1, rows) |> compute
+// EXPECT: w_on = [7, 14, 21]
+// EXPECT: w_off = [0, 0, 0]

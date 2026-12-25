@@ -398,6 +398,10 @@
          `static method_for/object_for/for` before every elaboration stage.
          Needs Ast + StaticEval only; runs first in typeCheck's pipeline. -->
     <Compile Include="src/Unfold.fs" />
+    <!-- `subset` / `split` as words of the language where the program binds
+         no such name; the first pass over a parsed program (needs Unfold's
+         scoped walk), before TypeCheck.fs's other elaborations. -->
+    <Compile Include="src/SubsetForms.fs" />
     <!-- Open where-clause constraint registry: extension modules register
          handlers for constraint keywords (PPL: indep); the checker
          dispatches WhereClause.Custom conjuncts through it. -->
@@ -563,6 +567,7 @@
          TypeCheckInferReduce.fs, the reduce rules). A group that only
          calls the chain goes AFTER it
          (TypeCheckInferDecl.fs, the declaration checkers).
+         TypeCheckUnitSettle.fs converts units inside lambda bodies, after zonk.
          TypeCheckValidate.fs holds the post-zonk sweeps. TypeCheck.fs
          (checkModule/checkProgram/typeCheck) keeps the public module name and
          must stay last: its driver registers the DeduceRep EngineDischarge
@@ -570,8 +575,13 @@
          compiled. -->
     <Compile Include="src/TypeCheckIde.fs" />
     <Compile Include="src/TypeLower.fs" />
+    <!-- Reynolds permutation term-plan (enumeration/dedup/ordering), shared by the
+         checker, CodeGen and the interpreter. Pure int/list logic; no IR/Types
+         dependency. -->
+    <Compile Include="src/ReynoldsCore.fs" />
     <Compile Include="src/TypeCheckSupport.fs" />
     <Compile Include="src/TypeCheckInferUnits.fs" />
+    <Compile Include="src/TypeCheckUnitSettle.fs" />
     <Compile Include="src/TypeCheckInferApply.fs" />
     <Compile Include="src/TypeCheckInferEntries.fs" />
     <Compile Include="src/TypeCheckDomainInduction.fs" />
@@ -601,10 +611,6 @@
     <Compile Include="src/Ide.fs" />
     <Compile Include="src/Lowering.fs" />
     <Compile Include="src/EmitCpp.fs" />
-    <!-- Reynolds permutation term-plan (enumeration/dedup/ordering), extracted
-         from CodeGen so a future IR interpreter can reuse the exact plan. Pure
-         int/list logic; no IR/Types dependency, so it can precede CodeGen. -->
-    <Compile Include="src/ReynoldsCore.fs" />
     <!-- The C++ emitter, eight layers in dependency order. CodeGenState.fs
          (AsyncLocal cells, env gates as functions, shape predicates, type
          rendering) is what the interpreter and Build/Cli reach through the
@@ -622,8 +628,15 @@
          C++ emitter (CodeGenBinding) and the LLVM lane (EmitLlvm); needs the
          fold-licence predicates of CodeGenExprSupport. -->
     <Compile Include="src/OrbitFold.fs" />
+    <!-- Small arrays in the frame (BLADE_STACK_CELLS) and second bodies that
+         write a result in place: a pass over the finished text of both compiled
+         lanes. Needs Knobs, OptimizeGates, IR and Effects only. -->
+    <Compile Include="src/CodeGenSmallStorage.fs" />
     <Compile Include="src/CodeGenExpr.fs" />
     <Compile Include="src/CodeGenLoopNest.fs" />
+    <!-- What a function returns, rewritten into the forms whose storage the caller is
+         proved to own; its one caller is CodeGen. -->
+    <Compile Include="src/CodeGenReturns.fs" />
     <Compile Include="src/CodeGenCuda.fs" />
     <Compile Include="src/CodeGenFusion.fs" />
     <!-- Revision reuse (docs/plans/structural/04): the tile PLANNER: which
@@ -695,6 +708,7 @@
     <Compile Include="tests/InterpDiff.fs" />
     <Compile Include="tests/BorrowOracle.fs" />
     <Compile Include="tests/BorrowGen.fs" />
+    <Compile Include="tests/ProgramGen.fs" />
     <Compile Include="tests/Test_Basic.fs" />
     <Compile Include="tests/Test_Loops.fs" />
     <Compile Include="tests/Test_Symmetry.fs" />
@@ -826,6 +840,7 @@
          (`blade test ir-traversal`). In-process, no toolchain; standalone only. -->
     <Compile Include="tests/IRTraversalTests.fs" />
     <Compile Include="tests/PchTests.fs" />
+    <Compile Include="tests/BuildLineTests.fs" />
     <!-- Wave 3 (E-G5) threaded let-rec step: the threaded build vs the
          threads-off build by raw bits at fixed team sizes. g++. -->
     <Compile Include="tests/RecStepTests.fs" />
@@ -848,6 +863,8 @@
          refusal/value judges and the isMissing/missingCpp parity probe, shared by
          the netcdf/zarr/csv/icechunk blocks below. -->
     <Compile Include="tests/ProviderBoundaryTests.fs" />
+    <!-- The interpreter as the second lane of the provider tests below. -->
+    <Compile Include="tests/ProviderOracle.fs" />
     <Compile Include="tests/NetcdfTests.fs" />
     <Compile Include="tests/PrivateSpoolTests.fs" />
     <Compile Include="tests/ZarrTests.fs" />
@@ -878,6 +895,9 @@
     <Compile Include="tests/RingProverTests.fs" />
     <!-- `blade test private-memo-plan`: the private memo v1's record per corpus witness (tests/corpus/private-memo). -->
     <Compile Include="tests/PrivateMemoTests.fs" />
+    <Compile Include="tests/ExamplesTests.fs" />
+    <Compile Include="tests/TestMap.fs" />
+    <Compile Include="tests/CheckoutGuard.fs" />
     <Compile Include="tests/RunAll.fs" />
     <!-- The CLI, three layers in dependency order: CliCommands.fs (compile/run/
          check/emit + the REPL loop), CliSelfTests.fs (the `blade test` blocks
@@ -938,6 +958,7 @@
          generated by tools/cpp-reserved-names/generate.sh; read by
          CodeGenState.installCppNameTable. -->
     <EmbeddedResource Include="src/CppReservedNames.txt" LogicalName="CppReservedNames.txt" />
+    <EmbeddedResource Include="src/CppReservedNames.linux.txt" LogicalName="CppReservedNames.linux.txt" />
   </ItemGroup>
 
   <!-- The Blade standard library, in Blade source. This copy is what makes
@@ -1042,6 +1063,10 @@
       <Link>cpp/blade_band_pipeline.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Include="src/cpp/blade_tile_core.h">
+      <Link>cpp/blade_tile_core.h</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="src/cpp/blade_tiles.h">
       <Link>cpp/blade_tiles.h</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -1052,6 +1077,10 @@
     </None>
     <None Include="src/cpp/blade_orbit_scatter.hpp">
       <Link>cpp/blade_orbit_scatter.hpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="tests/runtime/private_spool_tests.cpp">
+      <Link>cpp/private_spool_tests.cpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Include="src/cpp/fold_lanes_tests.cpp">
@@ -1156,6 +1185,12 @@
          Blade.Tests.LinAlgTests.runLinAlgProbeTests (`blade test linalg`). -->
     <None Include="src/cpp/linalg_probe_tests.cpp">
       <Link>cpp/linalg_probe_tests.cpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <!-- Empty extents on the BLAS / LAPACK adapters, compiled and run by
+         Blade.Tests.LinAlgTests.runLinAlgEmptyTests (`blade test linalg`). -->
+    <None Include="src/cpp/linalg_empty_tests.cpp">
+      <Link>cpp/linalg_empty_tests.cpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>

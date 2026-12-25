@@ -1,0 +1,10 @@
+// TEST: A row of another width than the result the body fixes (rejects)
+// ERROR: BL3019 @ 9:13
+// `rms` declares its result Float64 and computes it at the row's element, so a Float32 row would need a conversion.
+function ve(row: T^1) = reduce(row, (+))
+function sd(row: T^1) = sqrt(ve(row))
+let x32: Array<Float32 like Idx<3>> = [1.0, 2.0, 6.0]
+let y64: Array<Float64 like Idx<2>> = [7.0, 9.0]
+function rms(row: T^1) -> Float64 = sqrt(ve(row))
+let a = rms(y64)
+let b = rms(x32)

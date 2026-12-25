@@ -1,0 +1,16 @@
+// TEST: A ragged literal of calls, names and arithmetic
+// Gap G572: a cell that is not written as a plain number met the BL7004 refusal
+// too. The cells of the whole literal share one element type, as the elements of
+// a rank-1 literal do: the `1` of `wide` takes the width of the Int64 names in
+// the other row.
+function f(v: Int64) -> Int64 = v * 10
+let x: Int64 = 2
+let y: Int64 = 3
+let big: Int64 = 5000000000
+let calls = [[f(1)], [x, y + 1]]
+// EXPECT: calls = [[10], [2, 4]]
+let wide = [[1], [big, x]]
+// EXPECT: wide = [[1], [5000000000, 2]]
+let v: Array<Float64 like Idx<2>> = [0.5, 1.5]
+let reads = [[v(0)], [v(1), v(0) + v(1)], [reduce(v, (*))]]
+// EXPECT: reads = [[0.5], [1.5, 2.0], [0.75]]

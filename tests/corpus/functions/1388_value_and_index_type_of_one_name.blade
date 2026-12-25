@@ -1,0 +1,25 @@
+// TEST: A value, a parameter and an index type of one name
+// ============================================================================
+// A coordinate named like its axis (gap G696): `using lat = int64_t;` beside a
+// lifted `lat` was BL9002, and a parameter `lat` hid the type from the next
+// one. `time` is a library name as well, so both the type and the value move.
+// ============================================================================
+type lat = Idx<3>
+type time = Idx<2>
+static struct Pair {
+    j: Int32<min=0, max=2>,
+    k: Int32<min=0, max=2>
+} where j < k
+let lat: Array<Float64 like lat> = [1.0, 2.0, 3.0]
+let time: Array<Float64 like time> = [10.0, 20.0]
+function f(x: Float64) -> Float64 = x * lat((2 : lat)) * time((0 : time))
+function g(q: Array<Float64 like lat>) -> Float64 =
+    reduce(method_for(range<Pair>) <@> lambda(j, k) -> f(q((j : lat)) * q((k : lat))), (+))
+let g0 = g(lat)
+function h(lat: Nat<lat>, other: Nat<lat>) -> Float64 = Float64(lat) + 10.0 * Float64(other)
+let v = h((1 : lat), (2 : lat))
+let t = method_for(range<lat, time>) <@> lambda(lat, k) -> g0 * Float64(lat) + time(k) |> compute
+// EXPECT: lat = [1.0, 2.0, 3.0]
+// EXPECT: time = [10.0, 20.0]
+// EXPECT: v = 21.0
+// EXPECT: t = [[10.0, 20.0], [340.0, 350.0], [670.0, 680.0]]

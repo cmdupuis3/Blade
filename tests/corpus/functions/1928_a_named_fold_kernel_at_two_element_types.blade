@@ -1,0 +1,16 @@
+// TEST: Functions: a lambda bound to a name folds pairs in two instances of one function
+// Each instance has its own kernel. Both names were looked up in one table, so the
+// Float64 instance folded its pairs through the Int32 kernel and gave 0.0.
+function largest(row: T^1) = {
+    let later = lambda(a, b) -> if b[0] > a[0] then b else a
+    let r = reduce(method_for(row) <@> lambda(x) -> (x, x), later, (row(0), row(0)))
+    r[0]
+}
+let i = largest([3, 1])
+let xs: Array<Float64 like Idx<2>> = [0.25, 0.75]
+let d = largest(xs)
+let ys: Array<Float64 like Idx<3>> = [0.5, 0.125, 0.25]
+let e = largest(ys)
+// EXPECT: i = 3
+// EXPECT: d = 0.75
+// EXPECT: e = 0.5

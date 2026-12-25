@@ -40,20 +40,20 @@ let emitterReservedPrefix (s: string) = s.StartsWith "__blade_" || s.StartsWith 
 /// OPEN fixed spellings (outside the reserved prefixes).
 let fixedNames : string list = [
     "__BLADE_FRAME_END__"; "__BLADE_FRAME__"; "__a"; "__acc"; "__args"; "__b"; "__b1"; "__bm"; "__bo"
-    "__byOuter"; "__c"; "__c_hi"; "__c_lo"; "__call"; "__cbe"; "__cbk"; "__cep"; "__cep_b"; "__cep_e"
+    "__byOuter"; "__c"; "__c_hi"; "__c_lo"; "__call"; "__carrier"; "__cbe"; "__cbk"; "__cep"; "__cep_b"; "__cep_e"
     "__cep_ls"; "__choice_l"; "__ci"; "__compound_dst"; "__compound_rhs"; "__crk"; "__crl0"; "__crl1"; "__crl2"; "__crl3"; "__crl4"; "__crl5"
     "__crl6"; "__crl7"; "__crn"; "__crp"; "__crx"; "__cs"; "__cv"; "__cx"; "__d"; "__dT"; "__dacc"; "__dci"
     "__dcj"; "__dcz0"; "__dcz1"; "__declspec"; "__device__"; "__dlo"; "__dn"; "__dpart"; "__ek"; "__expr"
-    "__f0"; "__f1"; "__fb_t"; "__ffirst"; "__first"; "__fk"; "__fnbody_group_n"; "__fp_cells"; "__fr_i"
-    "__fr_pool"; "__g"; "__g249"; "__gacc"; "__gath"; "__gi"; "__gj"; "__gjr"; "__gk"; "__global__"
+    "__fb_t"; "__ffirst"; "__first"; "__fk"; "__fnbody_group_n"; "__fp_cells"; "__fr_i"
+    "__fr_held"; "__fr_pool"; "__fr_pools"; "__fr_value"; "__g"; "__g249"; "__gacc"; "__gath"; "__gi"; "__gj"; "__gjr"; "__gk"; "__global__"; "__gone"
     "__gres"; "__growi"; "__growj"; "__gspan"; "__gv_base"; "__gx"; "__halowin"; "__has_include"; "__hi"
-    "__hi0"; "__hi1"; "__host__"; "__hr"; "__i"; "__i0"; "__i1"; "__ib"; "__ie"; "__j"; "__ja0"; "__jb"
-    "__je"; "__jk"; "__jm"; "__jn"; "__k"; "__ka"; "__kb"; "__ki"; "__lambda"; "__launch_"; "__len"
+    "__hi0"; "__hi1"; "__host__"; "__hr"; "__i"; "__i0"; "__i1"; "__ib"; "__ie"; "__into"; "__j"; "__ja0"; "__jb"
+    "__is_new"; "__je"; "__jk"; "__jm"; "__jn"; "__k"; "__ka"; "__kb"; "__ki"; "__lambda"; "__launch_"; "__len"
     "__lo"; "__lo0"; "__lo1"; "__ma"; "__mbrow"; "__mcrow"; "__mi"; "__mj"; "__mp"; "__ms"; "__mt"; "__n"
-    "__nt"; "__o"; "__oT"; "__oTact"; "__ob"; "__oc1"; "__of0"; "__off"; "__ohi"; "__ok"; "__olen"
+    "__nt"; "__o"; "__oT"; "__oTact"; "__ob"; "__oc1"; "__of0"; "__off"; "__ohi"; "__ok"; "__old"; "__olen"
     "__olo"; "__omp_distinct"; "__omp_maxth"; "__omp_seen"; "__omp_team"; "__omp_teamsz"; "__ont"; "__oo"
     "__opart"; "__opool"; "__orbc"; "__orbk"; "__orbrd"; "__ori"; "__orow"; "__ot"; "__ototal"; "__out"
-    "__ow_i"; "__owned_extents"; "__ox"; "__oxn"; "__p"; "__pc_i"; "__pc_pool"; "__perm"; "__pi"; "__pl"; "__pn"; "__pool"
+    "__ow_i"; "__owned_extents"; "__ox"; "__oxn"; "__p"; "__pc_i"; "__pc_pool"; "__pe"; "__perm"; "__pi"; "__pl"; "__pn"; "__pool"
     "__ps"; "__ps_c"; "__ps_cell"; "__ps_extra"; "__ps_fail"; "__ps_grant"; "__ps_hi"; "__ps_i"; "__ps_lo"
     "__ps_next"; "__ps_plan"; "__ps_primary"; "__ps_remaining"; "__ps_state"; "__ps_status"; "__ps_step"
     "__ps_term"; "__pt"; "__pv"; "__q"; "__r"; "__rT"; "__rTact"; "__racc"; "__rbody"; "__rcnt"; "__rcres"
@@ -74,22 +74,22 @@ let fixedNames : string list = [
 /// run of identifier characters.
 let familyPatterns : string list = [
     "__af_*"; "__ak_*"; "__apool_*"; "__aw#o_*"; "__aw#p_*"; "__bfh#_@"; "__bl_member_#_#"
-    "__cap#_#"; "__cep_T_*"; "__cep_acc_*"; "__cep_had_*"; "__cep_part_*"; "__cfc_#"; "__cpsrc_*"; "__cp#"; "__crc#_*"
+    "__cap#_#"; "__cells_@"; "__cep_T_*"; "__cep_acc_*"; "__cep_had_*"; "__cep_part_*"; "__cfc_#"; "__cpsrc_*"; "__cp#"; "__crc#_*"
     "__crl#"; "__cuda_@"; "__c#"
     "__dc@_F"; "__dc@_S#"; "__dc@_a"; "__dc@_b"; "__dc@_g#_#"; "__dc@_g#_#_log"; "__dc@_i0"; "__dc@_i1"; "__dc@_j0"; "__dc@_j1"; "__dc@_je"
     "__dc@_n"; "__dc@_p"; "__dc@_p#"; "__dc@_t"; "__dc@_z"; "__dc@_*#"; "__d#"
-    "__epl_acc_*_#"; "__epl_ls_*_#"; "__epl_part_*_#"; "__fb_t*"; "__fb#"; "__fp_@"; "__f#"
-    "__gacc#"; "__gk#"; "__gk#__ngroups"; "__gk#__offsets"; "__growj#"; "__g#"; "__hr_@"; "__hrc_@"; "__i#"
+    "__epl_acc_*_#"; "__epl_ls_*_#"; "__epl_part_*_#"; "__fb_t*"; "__fb#"; "__fe#"; "__fp_@"; "__f#_#"
+    "__gacc#"; "__gk#"; "__gk#__ngroups"; "__gk#__offsets"; "__growj#"; "__g#"; "__hr_@"; "__hrc_@"; "__into_@"; "__i#"
     "__jT_*"; "__ja#"; "__jhad_*"; "__jn_*"; "__jn@_#"; "__jpart#_*"; "__jp#_*"; "__jr#_#"; "__jshr#"
-    "__jsrc#_*"; "__jx#"; "__kv#"; "__launch_@"; "__launch_@_begin"; "__launch_@_end"; "__match_#"
+    "__jsrc#_*"; "__jx#"; "__kv#"; "__launch_@"; "__launch_@_begin"; "__launch_@_end"; "__lb#_#"; "__match_#"
     "__oa#"; "__oc#"; "__odc@_c"; "__odc@_#"; "__oend_*_#"; "__ohi_*_#"; "__omp_maxth_*"; "__omp_seen_*"
-    "__omp_team_*"; "__ooff_*_#"; "__opool_*"; "__orb_@_#"; "__ord#"; "__orow_@"; "__ot#"
-    "__pa#"; "__pg#"; "__pr#"; "__p#"; "__p#_a#"
+    "__omp_team_*"; "__ooff_*_#"; "__opool_*"; "__orb_@_#"; "__ord#"; "__orow_@"; "__ot#"; "__own#"
+    "__pa#"; "__pg#"; "__pg#_made"; "__pr#"; "__p#"; "__p#_a#"
     "__rT_*"; "__racc_*"; "__range#"; "__range#_r#"; "__range#_@"; "__retv#"; "__ret#"; "__rev#"; "__rhad_*"
     "__rhas_*"; "__rlane#"; "__rn_*"; "__rng#"; "__rp_i#"; "__rp_row*"; "__rpart_*"; "__rsT_#"; "__rslot_*"
     "__rsn_#"; "__rsnt_#"; "__rspart_#"; "__rsrc#"; "__rsrc#_*"; "__rsslot_#"; "__rsum#"; "__r#"
     "__sf_*"; "__sga#_first"; "__sga#_k"; "__sga#_state"; "__sibpf#"; "__sibpf#_#"; "__sk#_*"; "__sk@_#"
-    "__spool_*"; "__sq@_#"; "__srun_*"; "__tup_#"; "__tv#"; "__tw#"; "__t#"; "__t@_#"; "__v#__def"
+    "__spool_*"; "__sq@_#"; "__srun_*"; "__tab_trail#"; "__tup_#"; "__tv#"; "__tw#"; "__t#"; "__t@_#"; "__v#__def"
     "__wrap_#"; "__wrap_#_*"; "__wsrc#"; "__z#"; "__@_bound"; "__@_k"; "__@_x" ]
 
 /// OPEN NAMES BUILT IN MORE THAN ONE STEP, which the source extraction cannot
@@ -97,7 +97,8 @@ let familyPatterns : string list = [
 /// that ends a string literal continued by `+` must have a row here.
 let builtInSteps : (string * string) list = [
     "__gath", "__gath*_#"           // CodeGenExpr: "__gath" + fnv text + "_" + string i
-    "__rcall", "__rcall*"           // CodeGenExpr: "__rcall" + fnv text
+    "__rcall", "__rcall*"           // CodeGenExpr: "__rcall" + fnv text (and + "_" + string i, an argument's)
+    "__rarg", "__rarg*_#"           // CodeGenExpr: "__rarg" + fnv text + "_" + string i
     "__omp_maxth", "__omp_maxth*"   // CodeGenLoopNest: "__omp_maxth" + covSfx
     "__omp_seen", "__omp_seen*"
     "__omp_team", "__omp_team*" ]
@@ -105,7 +106,8 @@ let builtInSteps : (string * string) list = [
 /// CLOSED names: declared only inside a helper whose body holds no emitted user
 /// code and no user declaration, over its own parameters (pattern, the scope
 /// argument). Not reserved.
-let closedNames : (string * string) list = [ ]
+let closedNames : (string * string) list = [
+    ("__tab", "CodeGenExpr.renderLiteralTableRead: a static of the label table's lambda, whose body is the literals and one read") ]
 
 /// Names the emitter MINTS AVOIDING the program's spellings (pattern, how).
 /// Not reserved: the minted side steps aside, so the user spelling keeps its

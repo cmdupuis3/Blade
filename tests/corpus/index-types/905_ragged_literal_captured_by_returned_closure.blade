@@ -1,0 +1,11 @@
+// TEST: A ragged literal captured by a returned closure outlives the call
+// Gap G595: the closure copies the wrapper and keeps reading the cells.
+function mk() -> (Int64 -> Float64) = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    lambda(j: Int64) -> r(1, j)
+}
+let f = mk()
+let u = f(1)
+// EXPECT: u = 3.0
+let v = f(0)
+// EXPECT: v = 2.0

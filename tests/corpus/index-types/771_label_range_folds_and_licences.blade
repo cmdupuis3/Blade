@@ -1,0 +1,30 @@
+// TEST: A label range under folds, joins, deferral, symmetry and omp
+// ============================================================================
+// The shapes of 770 where the kernel is not evaluated into a stored array: a
+// streamed fold, two joined folds, a deferred map used twice, a threaded map, a
+// symmetrized kernel and the canonical pairs of a SymIdx over labels.
+// ============================================================================
+type P = EnumIdx<["a", "b"]>
+type I = Idx<3>
+let x: Array<Float64 like P> = [1.5, 2.5]
+let r: Array<Float64 like P, I> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+
+let total = reduce(method_for(range<P>) <@> lambda(i) -> x(i), (+))
+// EXPECT: total = 4.0
+let (s1, s2) = reduce((method_for(range<P>) <@> lambda(i) -> x(i)) <&!> (method_for(range<P>) <@> lambda(i) -> x(i) * x(i)), (+))
+// EXPECT: s1 = 4.0
+// EXPECT: s2 = 8.5
+let g = method_for(range<P>) <@> lambda(i) -> x(i) * 2.0
+let g0 = g |> compute
+// EXPECT: g0 = [3.0, 5.0]
+let g1 = reduce(g, (+))
+// EXPECT: g1 = 8.0
+let nested = method_for(range<P>) <@> lambda(p) -> reduce(method_for(range<I>) <@> lambda(i) -> r(p, i) * x(p), (+)) |> compute
+// EXPECT: nested = [9.0, 37.5]
+let threaded = method_for(range<P>) <@> lambda(i) where omp(i: 1) -> x(i) * 2.0 |> compute
+// EXPECT: threaded = [3.0, 5.0]
+// each cell adds the kernel in both argument orders: 2 * (3 * x) on the diagonal
+let both = method_for(range<P>, range<P>) <@> reynolds(lambda(i, j) -> x(i) * 2.0 + x(j)) |> compute
+// EXPECT: both = [[9.0, 12.0], [12.0, 15.0]]
+let pairs = method_for(range<SymIdx<2, P>>) <@> lambda(i, j) -> x(i) * x(j) |> compute
+// EXPECT: pairs = [[2.25, 3.75], [6.25]]

@@ -1,0 +1,28 @@
+// TEST: a returned closure over its maker's parameter and a reassigned module binding
+// Gap G778. `base` is reassigned, so every closure shares that one variable; `k`
+// is a parameter of the maker, whose frame ends when the closure is returned, so
+// each closure holds its own copy. One capture mode for the whole closure read a
+// dead `k` in the compiled lane.
+let mut base: Int64 = 1
+base = 2
+function mk(k: Int64) = lambda(x: Int64) -> x * k + base
+let c = mk(4)(1)
+// EXPECT: c = 6
+let f = mk(3)
+let f1 = f(10)
+// EXPECT: f1 = 32
+// The closure made before the write reads the new value: it shares `base`.
+base = 7
+let f2 = f(10)
+// EXPECT: f2 = 37
+// The maker called and applied in a kernel.
+let d = method_for(range<Idx<3>>) <@> lambda(i) -> mk(Int64(i))(10) |> compute
+// EXPECT: d = [7, 17, 27]
+// A lambda that returns a lambda.
+let mkl = lambda(k: Int64) -> lambda(x: Int64) -> x * k + base
+let m2 = mkl(2)
+let m3 = mkl(3)
+let a = m2(5)
+let b = m3(5)
+// EXPECT: a = 17
+// EXPECT: b = 22

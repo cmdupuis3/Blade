@@ -1,0 +1,7 @@
+// TEST: A read at the answer of a function parameter outside the array aborts (aborts)
+// Gap G786: `c(0)` of an open c was taken for a halo window's read, and x(7) read past the array.
+// ABORT: BL8006
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+function c(i: Int64) -> Int64 = i + 7
+function f(x: T^1, c) = x(c(0))
+let r = f(xs, c)

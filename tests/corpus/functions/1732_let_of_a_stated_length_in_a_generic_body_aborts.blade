@@ -1,0 +1,13 @@
+// TEST: A let of a stated length in a generic body aborts for a run-time array (aborts)
+// Gap G720: the length of v is known only when the call is.
+// ABORT: BL8011
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+
+function f(v: T^1) -> Float64 = {
+    let a: V3 = v
+    reduce(a, (+))
+}
+let r = f(d)

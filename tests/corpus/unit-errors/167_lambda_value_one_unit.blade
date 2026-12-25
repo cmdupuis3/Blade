@@ -1,0 +1,11 @@
+// TEST: A Lambda Value That Is Called Converts Nothing (rejects)
+// ERROR: BL3006
+// G769: as a `function` with this body, a lambda that is called refuses kilometres beside its metres.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 1.5
+let one_d: Float64<km> = 2.0
+let b = { let mut k = lambda(x) -> x + h; k(one_d) }

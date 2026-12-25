@@ -29,10 +29,19 @@ open System.Globalization
 /// The explicit Trim is redundant with AllowLeadingWhite/AllowTrailingWhite but
 /// kept so every former call site (each of which trimmed first) is visibly
 /// unchanged rather than relying on the NumberStyles flags to be equivalent.
+///
+/// An infinity is spelled `inf` / `-inf`, as every lane prints it. .NET reads
+/// `nan` in any case but knows an infinity only as `Infinity`, so a pin
+/// `x = -inf` was reported as malformed although the program prints exactly that
+/// (isFloatSpelled and floatEquals had always allowed for it).
 let internal tryParseInvariant (s: string) : float option =
-    match Double.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture) with
-    | true, v -> Some v
-    | false, _ -> None
+    match s.Trim() with
+    | "inf" | "+inf" -> Some Double.PositiveInfinity
+    | "-inf" -> Some Double.NegativeInfinity
+    | t ->
+        match Double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture) with
+        | true, v -> Some v
+        | false, _ -> None
 
 /// Where a "(rejects)" probe is required to be rejected.
 ///
@@ -394,6 +403,23 @@ let private expectLines (source: string) : (string * string) list =
 /// reportable condition (see parseMalformedExpectLines), never as "no pin
 /// here": a dropped pin is an assertion that silently stops being checked.
 let private tryParseExpectPin (payload: string) : ExpectedValue option =
+    // An array whose cells are tuples or structs, rank 1 or a rank-2 nest:
+    // `[(1, "a")]` prints `[(1, a)]`, `[[P { x = 1.0 }], [P { x = 2.0 }]]`.
+    // Exact text, like a tuple's or a struct's own pin. Tried where the numeric
+    // readings have failed (an array of two-NUMBER tuples reads as complex);
+    // unbalanced brackets are not a pin.
+    let aggregateArray (name: string) (value: string) =
+        let depths =
+            (0, value) ||> Seq.scan (fun d c ->
+                match c with
+                | '[' | '(' | '{' -> d + 1
+                | ']' | ')' | '}' -> d - 1
+                | _ -> d)
+            |> Seq.toList
+        let closesAtEnd = List.last depths = 0 && depths |> List.skip 1 |> List.take (value.Length - 1) |> List.forall (fun d -> d > 0)
+        if closesAtEnd && System.Text.RegularExpressions.Regex.IsMatch(value, @"^\[\[?(\(.*, .*\)|[A-Za-z_][A-Za-z0-9_]* \{ .* \})\]\]?$")
+        then Some (ExpectedAggregate (name, value))
+        else None
     match payload.Split([|'='|], 2) with
     | [| name; value |] ->
         let name = name.Trim()
@@ -413,7 +439,9 @@ let private tryParseExpectPin (payload: string) : ExpectedValue option =
                 // rank-2 comparison result -- flattened like the complex one
                 // (tryParseNestedBoolPin). Without this arm the pin was
                 // reported malformed although the program printed it exactly.
-                | None -> tryParseNestedBoolPin value |> Option.map (fun bs -> ExpectedArray1DBool (name, bs))
+                | None ->
+                    tryParseNestedBoolPin value |> Option.map (fun bs -> ExpectedArray1DBool (name, bs))
+                    |> Option.orElseWith (fun () -> aggregateArray name value)
         elif System.Text.RegularExpressions.Regex.IsMatch(value, @"^\[[A-Za-z_][A-Za-z0-9_]* \{ .* \}\]$") then
             // An array of structs, each element spelled like its literal:
             // `[P { a = 1.0 }, P { a = 2.0 }]` -- exact text, like a struct pin.
@@ -422,7 +450,7 @@ let private tryParseExpectPin (payload: string) : ExpectedValue option =
             // Complex array: [(r1,i1), (r2,i2), ...]
             match parseComplexArray value with
             | Some pairs -> Some (ExpectedArray1DComplex (name, pairs))
-            | None -> None
+            | None -> aggregateArray name value
         elif value.StartsWith("[\"") then
             // String array: ["a", "b", ...]
             match tryParseStringArray value with
@@ -476,7 +504,8 @@ let private tryParseExpectPin (payload: string) : ExpectedValue option =
 /// Format: // EXPECT: varname = (1, 2.0, true)                    (Tuple -- exact text; a 2-number one reads as complex)
 /// Format: // EXPECT: varname = P { a = 1.0, b = 2 }              (Struct -- exact text)
 /// Format: // EXPECT: varname = [P { a = 1.0 }, P { a = 2.0 }]  (Array of structs -- exact text)
-/// Format: // EXPECT: varname = [(1.0, 0.0), (0.0, 1.0)]          (Complex array)
+/// Format: // EXPECT: varname = [(1.0, 0.0), (0.0, 1.0)]          (Complex array, or one of two-number tuples)
+/// Format: // EXPECT: varname = [(1, true), (2, false)]           (Array of tuples -- exact text; rank 2 nests)
 /// Format: // EXPECT: varname = "hello"                           (String scalar — quotes required)
 /// Format: // EXPECT: varname = ["a", "b", "c"]                   (String array — quotes around each element)
 /// Format: // EXPECT: varname = [true, false, true]               (Bool array — literal true/false per element)

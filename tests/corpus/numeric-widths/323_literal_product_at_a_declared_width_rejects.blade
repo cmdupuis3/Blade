@@ -1,0 +1,7 @@
+// TEST: a Float32 value beside a literal is no Float64 argument in a generic kernel (rejects)
+// Refused outside a generic function; at a Float32 row it converted silently.
+function h(p: Float64) = p + 1.0
+function rows(a: T^1) = method_for(a) <@> lambda(v) -> h(v * 2.0) |> compute
+let xs: Array<Float32 like Idx<3>> = [1.0, 2.0, 3.0]
+let r = rows(xs)
+// ERROR: BL3020

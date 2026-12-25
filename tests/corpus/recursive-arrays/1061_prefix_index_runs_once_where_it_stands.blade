@@ -1,0 +1,71 @@
+// TEST: The Index Of A Prefix Read Runs Once, Where The Read Stands
+// Gap G830: the bounds tests repeated the index, so a call in it ran up to five
+// times (`calls = 14` for 2), and a row read ran at the top of the step, ahead of
+// the writes before it and in branches that skip it.
+type J = Idx<4>
+type I = Idx<2>
+let one: Array<Float64 like I> = [1.0, 1.0]
+let mut calls: Int64 = -1
+function nx() -> Int64 = { calls = calls + 1; 0 }
+let rec v: Array<Float64 like J> =
+    match v with
+    | zero -> zero
+    | zero :: n -> zero :: 1.0
+    | prefix :: n -> prefix :: 1.0 + prefix(nx())
+// EXPECT: calls = 2
+// EXPECT: v = [1.0, 2.0, 2.0, 2.0]
+// the step writes the name its index reads
+let mut m: Int64 = 0
+let rec u: Array<Float64 like J, I> =
+    match u with
+    | zero -> zero
+    | zero :: n -> zero :: one
+    | prefix :: n -> prefix :: {
+        m = Int64(n) - 1
+        let p = prefix(m)
+        p + 1.0
+    }
+// EXPECT: u = [[1.0, 1.0], [2.0, 2.0], [3.0, 3.0], [4.0, 4.0]]
+// a branch that skips the read skips its index: a call, and a division by zero
+let mut taken: Int64 = 0
+function tick() -> Int64 = { taken = taken + 1; 0 }
+let tbl: Array<Int64 like Idx<4>> = [0, 0, 1, 1]
+let rec w: Array<Float64 like Idx<4>, I> =
+    match w with
+    | zero -> zero
+    | prefix :: n -> prefix :: {
+        let a = if Int64(n) > 1 then prefix(tick()) else prefix(n - 1)
+        let b = prefix(tbl(n)) + 1.0
+        let k = Int64(n) - 1
+        let c = prefix(k)
+        let q = Int64(n)
+        let d = if q > 0 then prefix(6 / q - 2) else c
+        a + 2.0 * b + 10.0 * c + 100.0 * d
+    }
+// EXPECT: taken = 2
+// EXPECT: w = [[2.0, 2.0], [28.0, 28.0], [3140.0, 3140.0], [31660.0, 31660.0]]
+// a prefix read inside an index follows the same zero history
+let rec chain: Array<Int64 like Idx<8>> =
+    match chain with
+    | zero -> zero
+    | prefix :: n -> prefix :: prefix(prefix(n - 2)) + 1
+// EXPECT: chain = [1, 2, 3, 4, 5, 6, 7, 8]
+// a guarded row of a rank-3 family as an operand
+let rec t: Array<Float64 like J, Idx<3>, I> =
+    match t with
+    | zero -> zero
+    | prefix :: j -> prefix :: {
+        let r = prefix(j - 1, 1) + 1.0
+        method_for(range<Idx<3>>, range<I>) <@> lambda(m, i) -> 1.0 + r(i) |> compute
+    }
+let first = method_for(range<J>) <@> lambda(j) -> t(j, 0, 0) |> compute
+// EXPECT: first = [2.0, 4.0, 6.0, 8.0]
+// a `while` guard whose kernel reads earlier rows
+let rec g: Array<Float64 like Idx<8>, I> =
+    match g with
+    | zero -> zero
+    | zero :: n -> zero :: one
+    | prefix :: n while reduce(method_for(range<Idx<8>>) <@> lambda(k) -> reduce(prefix(k), (+)), (+)) < 20.0 -> prefix :: 2.0 * prefix(n - 1)
+let stopped = method_for(range<Idx<8>>) <@> lambda(n) -> g(n, 0) |> compute
+// row sums 2 + 4 + 8 + 16 reach 20 at step 4, which repeats row 3
+// EXPECT: stopped = [1.0, 2.0, 4.0, 8.0, 8.0, 8.0, 8.0, 8.0]

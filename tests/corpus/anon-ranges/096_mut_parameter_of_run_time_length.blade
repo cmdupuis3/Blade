@@ -1,0 +1,7 @@
+// TEST: A mut parameter of run-time length is the caller's array
+// Gap G536.
+function scale(x: mut Array<Float64 like Idx<m>>, c: Float64) = { x(1) = x(1) * c }
+let k: Array<Int64 like Idx<1>> = [4]
+let mut a = method_for(0..k(0)) <@> lambda(i) -> Float64(i) |> compute
+scale(a, 10.0)
+// EXPECT: a = [0.0, 10.0, 2.0, 3.0]

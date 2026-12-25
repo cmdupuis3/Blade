@@ -90,7 +90,7 @@ let rec private stmtVarsOf (s: Stmt) : Set<string> =
 /// REVERSE MODE ONLY: forward mode resolves let-bound loop objects at their
 /// APPLICATION sites (`noteLoopBinding`), so the bindings are live there.
 let private dropDeadLoopBindings (stmts: Stmt list) (fin: Expr option) : Stmt list =
-    if errMode.Value <> "grad" then stmts else
+    if not (reverseMode ()) then stmts else
     let seed = match fin with Some e -> allVarsDeep e | None -> Set.empty
     List.foldBack (fun s (acc, used) ->
         match loopPlumbingName s with
@@ -152,7 +152,10 @@ let internal haloGatherPlan (ctx: Ctx) (resolve: string -> Expr option) (value: 
                                      [ { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar w' }, [ off ]) } ])
                          when w' = w && f <> w && not (Map.containsKey f ctx.Decls) ->
                      (literalOffsetOf off).IsSome
-                 | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, args) when f <> w && not (Map.containsKey f ctx.Decls) ->
+                 // an intrinsic or a cast. A read at a fixed subscript, `x(0)`,
+                 // has a cotangent target the gather does not own.
+                 | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, args)
+                         when f <> w && (liftsOverArrays ctx f || (isTernaryMathIntrinsic f && not (Map.containsKey f ctx.Decls))) ->
                      args |> List.forall ok
                  | ExprKind.ExprApp _ -> false
                  | ExprKind.ExprBinOp (_, op, l, r) -> not (isCombinatorOp op) && ok l && ok r
@@ -194,7 +197,7 @@ let internal expandEagerMap (fname: string) (ctx: Ctx)
                            (loopEnv: Map<string, Expr>)
                            (name: string) (annot: TypeExpr option) (value: Expr)
     : Result<(Stmt list * int list) option, string> =
-    if errMode.Value <> "grad" then Ok None else
+    if not (reverseMode ()) then Ok None else
     // `|> compute` is a materialization barrier with no value content; a
     // deferred binding read by index materializes anyway. Both strip.
     let rec strip (e: Expr) =
@@ -293,13 +296,11 @@ let internal expandEagerMap (fname: string) (ctx: Ctx)
             | _ -> None
         let classify (op: Expr) : Result<MapSlot, string> =
             match op.Kind with
-            | ExprKind.ExprRange [t] ->
-                (match literalIdxExtent ctx t with
-                 | Some n -> Ok { Axes = [n]; Readers = [ fun ixs -> List.head ixs ]; Window = None }
+            | ExprKind.ExprRange ts ->
+                (match ts |> traverseO (literalIdxExtent ctx) with
+                 | Some ns -> Ok { Axes = ns; Readers = ns |> List.mapi (fun k _ -> fun ixs -> List.item k ixs); Window = None }
                  | None ->
                      err fname "reverse mode lowers `range<I>` loops over a literal `Idx<n>` only (v1): a `SymIdx`/`AntisymIdx`/compound range builds a PACKED or masked array (its canonical cells only), whose cells a dense construction loop over the iteration space does not address")
-            | ExprKind.ExprRange _ ->
-                err fname "reverse mode lowers single-index `range<I>` loops only (v1); a multi-index `range<I, J>` is not supported -- spell it as `method_for(range<I>, range<J>)`"
             | ExprKind.ExprVar n ->
                 (match arrayDims n with
                  | Some ds -> Ok { Axes = ds; Readers = [ fun ixs -> syn (ExprApp (v n, ixs)) ]; Window = None }
@@ -448,12 +449,76 @@ let private mapIterDims (ctx: Ctx) (denv: Map<string, int list>) (e: Expr) : int
     | MapApply mv when not mv.Ops.IsEmpty && cellwise mv.Kern ->
         let opDims (op: Expr) =
             match op.Kind with
-            | ExprKind.ExprRange [t] -> literalIdxExtent ctx t |> Option.map (fun n -> [n])
+            | ExprKind.ExprRange ts -> ts |> traverseO (literalIdxExtent ctx)
             | ExprKind.ExprVar n -> Map.tryFind n denv
             | ExprKind.ExprZip ({ Kind = ExprKind.ExprVar n } :: _) -> Map.tryFind n denv
             | _ -> None
         mv.Ops |> List.fold (fun acc op ->
             acc |> Option.bind (fun ds -> opDims op |> Option.map (fun d -> ds @ d))) (Some [])
+    | _ -> None
+
+/// The FULL static dims of every array the body can read by name: the module's
+/// bindings (constant data), overlaid with the parameters, which shadow them.
+let internal visibleDims (ctx: Ctx) (fd: FunctionDecl) : Map<string, int list> =
+    let ofTy (t: TypeExpr option) =
+        t |> Option.bind (fun t ->
+            match arrayLiteralExtents (resolveArrayTy ctx t) with
+            | Some (_, ds) -> Some ds
+            | None -> None)
+    let floatDims (t: TypeExpr option) =
+        t |> Option.bind (fun t ->
+            match arrayLiteralExtents (resolveArrayTy ctx t) with
+            | Some (true, ds) -> Some ds
+            | _ -> None)
+    let moduleDims =
+        ctx.ModuleLets |> Map.toSeq
+        |> Seq.choose (fun (n, ml) ->
+            match floatDims ml.Ty with
+            | Some ds -> Some (n, ds)
+            | None -> staticDimsOf ctx Map.empty ml.Value |> Option.map (fun ds -> (n, ds)))
+        |> Map.ofSeq
+    fd.Params |> List.fold (fun acc p ->
+        match ofTy p.Type with
+        | Some ds -> Map.add p.Name ds acc
+        | None -> Map.remove p.Name acc) moduleDims
+
+/// The static dims of what a call of a module function returns: the declared
+/// ones, else (a generic `-> T^1`, no annotation) those its body computes from
+/// the dims of the arguments. None when neither says; a function met again
+/// inside its own body answers None.
+let rec private callDims (ctx: Ctx) (within: Set<string>) (denv: Map<string, int list>) (e: Expr) : int list option =
+    match e.Kind with
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, args) when Map.containsKey f ctx.Decls && not (Set.contains f within) ->
+        let fd = ctx.Decls[f]
+        let literalDims (t: TypeExpr option) =
+            t |> Option.bind (fun t -> arrayLiteralExtents (resolveArrayTy ctx t)) |> Option.map snd
+        match literalDims fd.ReturnType with
+        | Some ds -> Some ds
+        | None when args.Length <> fd.Params.Length -> None
+        | None ->
+            let dimsOf env x =
+                staticDimsOf ctx env x
+                |> Option.orElseWith (fun () -> mapIterDims ctx env x)
+                |> Option.orElseWith (fun () -> callDims ctx (Set.add f within) env x)
+            let env0 =
+                List.zip fd.Params args |> List.fold (fun env (p, a) ->
+                    match literalDims p.Type |> Option.orElseWith (fun () -> dimsOf denv a) with
+                    | Some ds -> Map.add p.Name ds env
+                    | None -> Map.remove p.Name env) (visibleDims ctx fd)
+            let rec body env (x: Expr) =
+                match x.Kind with
+                | ExprKind.ExprBlock (stmts, Some fin) ->
+                    let env' =
+                        stmts |> List.fold (fun env s ->
+                            match (match s with StmtSpanned (i, _) -> i | s -> s) with
+                            | StmtLet { Pattern = { Kind = PatternKind.PatVar n }; Type = t; Value = value } ->
+                                (match literalDims t |> Option.orElseWith (fun () -> body env value) with
+                                 | Some ds -> Map.add n ds env
+                                 | None -> Map.remove n env)
+                            | _ -> env) env
+                    body env' fin
+                | _ -> dimsOf env x
+            body env0 fd.Body
     | _ -> None
 
 /// Lower a PARTIAL additive fold bound by a `let` --
@@ -532,6 +597,198 @@ let internal expandPartialFold (fname: string) (ctx: Ctx) (dimsOf: string -> int
         | _ -> Ok None
     | _ -> Ok None
 
+/// The names the body can read that are bound to an array: the module's (by
+/// annotation or by value) and the parameters declared as one.
+let internal visibleArrays (ctx: Ctx) (fd: FunctionDecl) : Set<string> =
+    let rec settle (known: Set<string>) =
+        let next =
+            ctx.ModuleLets |> Map.fold (fun acc n ml ->
+                match ml.Ty with
+                | Some t -> if isArrayTy ctx t then Set.add n acc else acc
+                | None -> if producesArray ctx Map.empty known ml.Value then Set.add n acc else acc) known
+        if Set.count next = Set.count known then known else settle next
+    fd.Params |> List.fold (fun acc p ->
+        if p.Type |> Option.exists (isArrayTy ctx) then Set.add p.Name acc else Set.remove p.Name acc)
+        (settle Set.empty)
+
+/// Name the array operands the later rules read BY NAME. The rules for a map,
+/// a fold, `gram` or a solve take a named array, and an array written as
+/// lifted arithmetic is read cell by cell (GradExpand.liftedCell), which a
+/// combinator inside it does not offer. So:
+///
+///     reduce(x * x, (+))              ->  let t = x * x;  reduce(t, (+))
+///     2.0 * (method_for(..) <@> k)    ->  let t = method_for(..) <@> k |> compute;  2.0 * t
+///     x [*] y                         ->  method_for(x, y) <@> lambda(a, b) -> a * b |> compute
+///
+/// Every binding goes directly in front of the statement that reads it, and
+/// the walk enters no lambda, branch, guard or short-circuiting operand, so
+/// nothing is computed that was not computed before.
+let private nameArrayOperands (ctx: Ctx) (dims0: Map<string, int list>) (arrays0: Set<string>)
+                              (stmts: Stmt list) (fin: Expr option) : Stmt list * Expr option =
+    let mutable arrays = arrays0
+    let mutable dims = dims0
+    let isArr e = producesArray ctx dims arrays e
+    let note (n: string) (annot: TypeExpr option) (e: Expr) =
+        if (match annot with Some t -> isArrayTy ctx t | None -> isArr e) then arrays <- Set.add n arrays
+        let known =
+            match annot |> Option.bind (fun t -> arrayLiteralExtents (resolveArrayTy ctx t)) with
+            | Some (_, ds) -> Some ds
+            | None ->
+                staticDimsOf ctx dims e
+                |> Option.orElseWith (fun () -> mapIterDims ctx dims e)
+                |> Option.orElseWith (fun () -> callDims ctx Set.empty dims e)
+        match known with
+        | Some ds -> dims <- Map.add n ds dims
+        | None -> ()
+    let bind (e: Expr) : Stmt list * Expr =
+        let n = fresh ctx "__aw"
+        note n None e
+        ([ StmtLet { Mutability = BindLet; Pattern = synPat (PatVar n); Type = None; Value = e } ], inheritSpan e (ExprVar n))
+    let rec strip (e: Expr) =
+        match e.Kind with
+        | ExprKind.ExprCompute i | ExprKind.ExprPure i | ExprKind.ExprTyped (i, _) -> strip i
+        | _ -> e
+    let isMap (e: Expr) = match (strip e).Kind with ExprKind.ExprBinOp (_, OpApply, _, _) -> true | _ -> false
+    let isCall (e: Expr) =
+        match (strip e).Kind with
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, _) -> Map.containsKey f ctx.Decls && isArr e
+        | _ -> false
+    // `Float64([0.1, 0.2])` reads its literals at the cast's width, so the two
+    // are named as one.
+    let isCastLiteral (e: Expr) =
+        match (strip e).Kind with
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, [ x ]) when (Blade.Types.castTargetOf f).IsSome && not (Map.containsKey f ctx.Decls) ->
+            (match (strip x).Kind with ExprKind.ExprArrayLit _ -> true | _ -> false)
+        | _ -> false
+    let forced (e: Expr) =
+        match e.Kind with
+        | ExprKind.ExprCompute _ -> e
+        | _ when isMap e -> inheritSpan e (ExprCompute e)
+        | _ -> e
+    let rec value (e: Expr) : Stmt list * Expr =
+        let re k = inheritSpan e k
+        let one f mk x = let (p, x') = f x in (p, re (mk x'))
+        let two f mk x y = let (p, x') = f x in let (q, y') = f y in (p @ q, re (mk x' y'))
+        let many f mk xs = let rs = List.map f xs in (List.collect fst rs, re (mk (List.map snd rs)))
+        match e.Kind with
+        // a fold with `axes`, or of a rank >= 2 array, is lowered as the whole
+        // initializer of a `let`
+        | ExprKind.ExprReduce (_, _, _, axes) ->
+            let (p, r) = fold e
+            let wide =
+                match r.Kind with
+                | ExprKind.ExprReduce (src, _, _, _) -> (match staticDimsOf ctx dims src with Some ds -> ds.Length > 1 | None -> false)
+                | _ -> false
+            if wide || axes.IsSome then (let (b, n) = bind r in (p @ b, n)) else (p, r)
+        | ExprKind.ExprBinOp (_, (OpAnd | OpOr), _, _) -> ([], e)
+        | _ when isCastLiteral e -> ([], e)
+        | ExprKind.ExprBinOp (Outer, (LiftedOp as op), l, r) when isArr l && isArr r ->
+            let (p, l') = name l
+            let (q, r') = name r
+            let ps = [ for _ in 1 .. 2 -> fresh ctx "__ob" ]
+            let kern =
+                syn (ExprLambda (ps |> List.map (fun n -> { Name = n; Type = None; Default = None; NameSpan = noSpan }), None,
+                                 re (ExprBinOp (Elementwise, op, v ps[0], v ps[1]))))
+            (p @ q, re (ExprCompute (re (ExprBinOp (Elementwise, OpApply, syn (ExprMethodFor [ l'; r' ]), kern)))))
+        | ExprKind.ExprBinOp (m, (LiftedOp as op), l, r) -> two cellOperand (fun a b -> ExprBinOp (m, op, a, b)) l r
+        | ExprKind.ExprUnaryOp (op, x) -> one cellOperand (fun a -> ExprUnaryOp (op, a)) x
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f } as head, args) when f = "__math_lu" || isLuSolveName f ->
+            many operand (fun args' -> ExprApp (head, args')) args
+        // a literal handed to a function takes its element type from the
+        // parameter; the inliner writes that type, a name here would lose it
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f } as head, args) when Map.containsKey f ctx.Decls ->
+            let arg (x: Expr) = match (strip x).Kind with ExprKind.ExprArrayLit _ -> value x | _ -> cellOperand x
+            many arg (fun args' -> ExprApp (head, args')) args
+        | ExprKind.ExprApp (head, args) -> many cellOperand (fun args' -> ExprApp (head, args')) args
+        | ExprKind.ExprMethodFor ops -> many operand ExprMethodFor ops
+        | ExprKind.ExprZip es -> many operand ExprZip es
+        | ExprKind.ExprBinOp (m, OpApply, lo, rhs) ->
+            let (p, lo') = value lo
+            let (q, rhs') =
+                match rhs.Kind with
+                | ExprKind.ExprTuple es -> many operand ExprTuple es
+                | _ -> operand rhs
+            (p @ q, re (ExprBinOp (m, OpApply, lo', rhs')))
+        // `compute` of a call has nothing left to force, and hides the call
+        // from the inliner
+        | ExprKind.ExprCompute x when isCall x -> value x
+        | ExprKind.ExprCompute x -> one value ExprCompute x
+        | ExprKind.ExprPure x -> one value ExprPure x
+        | ExprKind.ExprTyped (x, t) -> one value (fun a -> ExprTyped (a, t)) x
+        | ExprKind.ExprTranspose (x, a, b) -> one value (fun y -> ExprTranspose (y, a, b)) x
+        | ExprKind.ExprStack es -> many cellOperand ExprStack es
+        | ExprKind.ExprSequence es -> many cellOperand ExprSequence es
+        | ExprKind.ExprJoin (es, d) -> many cellOperand (fun es' -> ExprJoin (es', d)) es
+        | ExprKind.ExprSubset (x, d, rng) -> one subsetSource (fun y -> ExprSubset (y, d, rng)) x
+        | ExprKind.ExprArrayLit es -> many value ExprArrayLit es
+        | ExprKind.ExprTuple es -> many value ExprTuple es
+        | ExprKind.ExprGram (a, b) -> two operand (fun x y -> ExprGram (x, y)) a b
+        | ExprKind.ExprGramApply (a, b, x) ->
+            many operand (function [ a'; b'; x' ] -> ExprGramApply (a', b', x') | _ -> e.Kind) [ a; b; x ]
+        | ExprKind.ExprSort (a, k) -> one operand (fun a' -> ExprSort (a', k)) a
+        | _ -> ([], e)
+    and fold (e: Expr) : Stmt list * Expr =
+        match e.Kind with
+        | ExprKind.ExprReduce (src, k, init, axes) ->
+            let (p, src') = foldSource src
+            let (q, init') = match init with Some i -> (let (q, i') = value i in (q, Some i')) | None -> ([], None)
+            (p @ q, inheritSpan e (ExprReduce (src', k, init', axes)))
+        | _ -> value e
+    /// An operand of lifted arithmetic: what `liftedCell` reads by cell stays,
+    /// any other array is named.
+    and cellOperand (e: Expr) : Stmt list * Expr =
+        let (p, e') = value e
+        let stays =
+            match (strip e').Kind with
+            | ExprKind.ExprVar _ | ExprKind.ExprExtents _ | ExprKind.ExprGroupBucket _ -> true
+            | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, _) when Set.contains n arrays -> true
+            | _ when isCastLiteral e' -> false
+            | _ -> not (isArr e') || isLiftedArray ctx dims arrays e'
+        if stays then (p, e') else (let (b, n) = bind (forced e') in (p @ b, n))
+    /// An operand a rule reads by name: arithmetic, a call and an outer
+    /// operator are named; any other form keeps the rule's own answer.
+    and operand (e: Expr) : Stmt list * Expr =
+        let outer = match (strip e).Kind with ExprKind.ExprBinOp (Outer, LiftedOp, _, _) -> true | _ -> false
+        let (p, e') = value e
+        if outer || isCall e' || isLiftedArray ctx dims arrays e' then
+            (let (b, n) = bind (forced e') in (p @ b, n))
+        else (p, e')
+    /// What `subset` cuts from: a name, or another subset (their offsets add up).
+    and subsetSource (e: Expr) : Stmt list * Expr =
+        match (strip e).Kind with
+        | ExprKind.ExprSubset _ -> value e
+        | _ -> name e
+    and foldSource (e: Expr) : Stmt list * Expr =
+        let (p, e') = operand e
+        if isMap e' then (let (b, n) = bind (forced e') in (p @ b, n)) else (p, e')
+    and name (e: Expr) : Stmt list * Expr =
+        let (p, e') = value e
+        match e'.Kind with
+        | ExprKind.ExprVar _ -> (p, e')
+        | _ -> (let (b, n) = bind (forced e') in (p @ b, n))
+    let rec stmt (s: Stmt) : Stmt list =
+        match s with
+        | StmtSpanned (inner, sp) ->
+            (match List.rev (stmt inner) with
+             | last :: pre -> List.rev (StmtSpanned (last, sp) :: pre)
+             | [] -> [])
+        | StmtLet ({ Pattern = { Kind = PatternKind.PatVar n } } as b) ->
+            let (p, x) = fold b.Value
+            note n b.Type x
+            p @ [ StmtLet { b with Value = x } ]
+        | StmtLet b -> (let (p, x) = value b.Value in p @ [ StmtLet { b with Value = x } ])
+        | StmtExpr ({ Kind = ExprKind.ExprAssign (l, r) } as e) ->
+            (let (p, r') = value r in p @ [ StmtExpr (inheritSpan e (ExprAssign (l, r'))) ])
+        | StmtAssign (l, op, r) -> (let (p, r') = value r in p @ [ StmtAssign (l, op, r') ])
+        | StmtForIn (i, rng, body) -> [ StmtForIn (i, rng, List.collect stmt body) ]
+        | StmtExpr _ -> [ s ]
+    let stmts' = List.collect stmt stmts
+    match fin with
+    // vjp seeds a buffer, and only a named array has one: arithmetic or a map
+    // returned as it stands is named here
+    | Some fe -> (let (p, fe') = (if errMode.Value = "vjp" then foldSource fe else value fe) in (stmts' @ p, Some fe'))
+    | None -> (stmts', None)
+
 /// The pre-pass proper: rewrite one function body's statements, expanding
 /// recursive-array lets and hoisting reduces, threading an extent env so
 /// reduce sources can recover their loop bound.
@@ -606,8 +863,9 @@ let internal preNormalizeBody (fname: string) (ctx: Ctx) (fd0: FunctionDecl) : R
         let rec scan (ss: Stmt list) : string option =
             ss |> List.tryPick (fun s ->
                 match unwrapStmt s with
-                | StmtLet { Pattern = { Kind = PatternKind.PatVar nm }; Type = Some t }
-                        when (elemUnitOf ctx t).IsSome -> Some nm
+                // (a literal takes the unit it is annotated with: no conversion)
+                | StmtLet { Pattern = { Kind = PatternKind.PatVar nm }; Type = Some t; Value = value }
+                        when (elemUnitOf ctx t).IsSome && not (literalDecides value) -> Some nm
                 | StmtForIn (_, _, body) -> scan body
                 | _ -> None)
         match scan stmts0 with
@@ -625,31 +883,8 @@ let internal preNormalizeBody (fname: string) (ctx: Ctx) (fd0: FunctionDecl) : R
         collect Set.empty stmts0
     // FULL static dims per named array, for the eager-map lowering: it sizes
     // a construction buffer and bounds its loops, where the extent env above
-    // needs only the leading axis. Seeded from the module bindings (constant
-    // data a kernel may read or iterate) and overlaid with the parameters,
-    // which shadow them.
-    let paramDims =
-        fd.Params |> List.choose (fun p ->
-            match p.Type with
-            | Some t -> (match arrayLiteralExtents (resolveArrayTy ctx t) with
-                         | Some (true, ds) -> Some (p.Name, ds)
-                         | _ -> None)
-            | None -> None)
-        |> Map.ofList
-    let initDims =
-        let moduleDims =
-            ctx.ModuleLets |> Map.toSeq
-            |> Seq.choose (fun (n, ml) ->
-                let byAnn =
-                    ml.Ty |> Option.bind (fun t ->
-                        match arrayLiteralExtents (resolveArrayTy ctx t) with
-                        | Some (true, ds) -> Some ds
-                        | _ -> None)
-                match byAnn with
-                | Some ds -> Some (n, ds)
-                | None -> staticDimsOf ctx Map.empty ml.Value |> Option.map (fun ds -> (n, ds)))
-            |> Map.ofSeq
-        paramDims |> Map.fold (fun acc n ds -> Map.add n ds acc) moduleDims
+    // needs only the leading axis.
+    let initDims = visibleDims ctx fd
     // (extent env, dims env, let-bound loop objects / kernel lambdas)
     let rec goStmts (st0: Map<string, int> * Map<string, int list> * Map<string, Expr>) (ss: Stmt list)
         : Result<(Map<string, int> * Map<string, int list> * Map<string, Expr>) * Stmt list, string> =
@@ -696,7 +931,7 @@ let internal preNormalizeBody (fname: string) (ctx: Ctx) (fd0: FunctionDecl) : R
                 // been rewritten away, so a shape the lowering declined still
                 // meets the combinator refusal it met before.
                 | StmtLet ({ Pattern = { Kind = PatternKind.PatVar nm } } as b)
-                        when errMode.Value = "grad" && (loopPlumbingName s).IsSome ->
+                        when reverseMode () && (loopPlumbingName s).IsSome ->
                     Ok ((env, Map.remove nm denv, Map.add nm b.Value loopEnv), outp @ [s])
                 | StmtLet ({ Pattern = { Kind = PatternKind.PatVar nm } } as b) ->
                     noNestedSort $"the initializer of '{nm}'" b.Value |> Result.bind (fun () ->
@@ -710,27 +945,31 @@ let internal preNormalizeBody (fname: string) (ctx: Ctx) (fd0: FunctionDecl) : R
                                 match b.Type with
                                 | Some t -> arrayLiteralExtents (resolveArrayTy ctx t)
                                 | None -> None
-                            let env' =
-                                let byAnnLead = match byAnn with Some (true, [n]) -> Some n | _ -> None
-                                let byLit = staticExtentOf ctx env value'
-                                match (match byAnnLead with Some _ -> byAnnLead | None -> byLit) with
-                                | Some cnt -> Map.add nm cnt env
-                                | None -> env
                             let denv0, loopEnv' = rebound nm
                             // Forward mode keeps an eager map as a loop object,
-                            // so its dims come from the iteration space (the
-                            // partial-fold lowering reads them); reverse mode
-                            // lowered every map it can before reaching here.
-                            let denv' =
-                                match (match byAnn with
-                                       | Some (true, ds) -> Some ds
-                                       | _ ->
-                                           match staticDimsOf ctx denv0 value' with
-                                           | Some ds -> Some ds
-                                           | None when errMode.Value = "jvp" -> mapIterDims ctx denv0 value'
-                                           | None -> None) with
-                                | Some ds -> Map.add nm ds denv0
-                                | None -> denv0
+                            // so its dims come from the iteration space; reverse
+                            // mode lowered every map it can before reaching here.
+                            let dims =
+                                match byAnn with
+                                | Some (true, ds) -> Some ds
+                                | _ ->
+                                    match staticDimsOf ctx denv0 value' with
+                                    | Some ds -> Some ds
+                                    | None ->
+                                    match callDims ctx Set.empty denv0 value' with
+                                    | Some ds -> Some ds
+                                    | None -> if reverseMode () then None else mapIterDims ctx denv0 value'
+                            let denv' = match dims with Some ds -> Map.add nm ds denv0 | None -> denv0
+                            // The fold's bound is the leading extent, whichever
+                            // table knows it (G833: an unannotated map's is its
+                            // iteration space, which only the dims table read).
+                            let env' =
+                                match dims with
+                                | Some (n :: _) -> Map.add nm n env
+                                | _ ->
+                                    match staticExtentOf ctx env value' with
+                                    | Some cnt -> Map.add nm cnt env
+                                    | None -> env
                             ((env', denv', loopEnv'), outp @ pre @ [StmtLet { b with Value = value' }]))
                     expandEagerMap fname ctx env denv loopEnv nm b.Type b.Value
                     |> Result.bind (fun mapped ->
@@ -774,16 +1013,88 @@ let internal preNormalizeBody (fname: string) (ctx: Ctx) (fd0: FunctionDecl) : R
                         ((env, denv, loopEnv), outp @ [StmtForIn (var, range, body')]))
                 | StmtSpanned _ -> Ok ((env, denv, loopEnv), outp @ [s])))
             (Ok (st0, []))
+    // Sorts were located in the body as written; naming the operands of the
+    // arithmetic around them moves none of them.
+    let stmts1, finalOpt1 = nameArrayOperands ctx initDims (visibleArrays ctx fd) stmts0 finalOpt
     unitLetCheck
-    |> Result.bind (fun () -> goStmts (paramExtents, initDims, Map.empty) stmts0)
+    |> Result.bind (fun () -> goStmts (paramExtents, initDims, Map.empty) stmts1)
     |> Result.bind (fun ((env, denvEnd, _), stmts') ->
-        match finalOpt with
+        match finalOpt1 with
         | Some fe ->
             noNestedSort "the returned expression" fe |> Result.bind (fun () ->
             hoistReduces fname ctx env denvEnd fe |> Result.map (fun (pre, fe') ->
                 inheritSpan fd.Body (ExprBlock (dropDeadLoopBindings (stmts' @ pre) (Some fe'), Some fe'))))
         | None ->
             Ok (inheritSpan fd.Body (ExprBlock (dropDeadLoopBindings stmts' None, None))))
+
+/// The name of a store's subscript bound ahead of the store (`subscriptsOnce`), as
+/// it is or with the prefix an inlined body gives its names (`inlineCall`).
+let private subscriptLet = "__sub"
+let internal isSubscriptLet (name: string) : bool =
+    name.StartsWith subscriptLet || (name.StartsWith "__in" && name.Contains ("_" + subscriptLet))
+
+/// A STORE'S SUBSCRIPTS ARE EVALUATED ONCE, IN WRITTEN ORDER (formalism 2.4; gaps
+/// G799 (b), G868). The sweeps name a store's target several times, and the parsed
+/// form of `a(nx()) += v` names it twice, so a subscript that calls a function which
+/// writes module state moved that state again and read one cell and wrote another.
+/// Such a subscript is bound to a let ahead of the store, and with it each one
+/// evaluated earlier that reads what a later part writes: a later subscript
+/// (`a(k(0), nx())`), or the value of an `op=` (`a(k(0)) += step(x)`). The
+/// coordinates of a tuple key are subscripts of their own. In a plain `a(nx()) = v`
+/// the value comes first, and is bound when it calls such a function too or reads
+/// what the subscripts write. Any other subscript (a loop variable, an index
+/// array's cell, a pure call) stays as it was written.
+let rec internal subscriptsOnce (ctx: Ctx) (stmts: NStmt list) : NStmt list =
+    let rec reachesState (seen: Set<string>) (name: string) : bool =
+        ctx.ModuleMuts.Contains name
+        || (not (seen.Contains name)
+            && (match Map.tryFind name ctx.Decls with
+                | Some fd -> allVarsDeep fd.Body |> Set.exists (reachesState (seen.Add name))
+                | None -> false))
+    let callsWriter (e: Expr) =
+        allVarsDeep e |> Set.exists (fun n -> ctx.Decls.ContainsKey n && reachesState Set.empty n)
+    let writesOf (es: Expr list) = writtenByHoisted ctx (es |> List.map (fun e -> NLet ("", false, e)))
+    let bind (prefix: string) (e: Expr) =
+        let name = fresh ctx prefix
+        (NLet (name, false, e), inheritSpan e (ExprVar name))
+    let rec coordinates (sub: Expr) =
+        match sub.Kind with
+        | ExprKind.ExprTuple es -> es |> List.collect coordinates
+        | _ -> [ sub ]
+    // the lets of the target's subscripts, `after` being what runs after them, and
+    // the target that names them
+    let bindSubscripts (after: Expr list) (lhs: Expr) (target: Expr) (subs: Expr list) : NStmt list * Expr =
+        let rec bound (coords: Expr list) =
+            match coords with
+            | [] -> []
+            | x :: later when callsWriter x || readsWritten (writesOf (later @ after)) x ->
+                let (l, x') = bind subscriptLet x
+                ([ l ], x') :: bound later
+            | x :: later -> ([], x) :: bound later
+        let parts = bound (subs |> List.collect coordinates)
+        let names = System.Collections.Generic.Queue<Expr>(parts |> List.map snd)
+        let rec place (sub: Expr) =
+            match sub.Kind with
+            | ExprKind.ExprTuple es -> inheritSpan sub (ExprTuple (es |> List.map place))
+            | _ -> names.Dequeue ()
+        (List.collect fst parts, { lhs with Kind = ExprKind.ExprApp (target, subs |> List.map place) })
+    stmts |> List.collect (fun s ->
+        match s with
+        | NAssign ({ Kind = ExprKind.ExprApp (target, subs) } as lhs, rhs) when callsWriter rhs || subs |> List.exists callsWriter ->
+            (match rhs.Kind with
+             | ExprKind.ExprBinOp (mode, op, read, v) when read = lhs ->
+                 (match bindSubscripts [ v ] lhs target subs with
+                  | ([], _) -> [ s ]
+                  | (lets, lhs') -> lets @ [ NAssign (lhs', { rhs with Kind = ExprKind.ExprBinOp (mode, op, lhs', v) }) ])
+             | _ ->
+                 match bindSubscripts [] lhs target subs with
+                 | ([], _) -> [ s ]
+                 | (lets, lhs') when callsWriter rhs || readsWritten (writesOf subs) rhs ->
+                     let (valueLet, value) = bind "__val" rhs
+                     valueLet :: lets @ [ NAssign (lhs', value) ]
+                 | (lets, lhs') -> lets @ [ NAssign (lhs', rhs) ])
+        | NFor (var, lo, hi, body) -> [ NFor (var, lo, hi, subscriptsOnce ctx body) ]
+        | s -> [ s ])
 
 /// How deep call substitution may nest before the transform gives up. One
 /// constant for BOTH inliners -- `normalizeBody`'s statement-level one and
@@ -910,8 +1221,114 @@ let internal ssaRebindLets (ctx: Ctx) (fd: FunctionDecl) : Result<FunctionDecl, 
                 { fd with Body = inheritSpan fd.Body (ExprBlock (List.rev stmts', fe')) }))
     | _ -> Ok fd
 
+// What an inlined callee's DECLARATION says about its types (G269). A splice
+// replaces the call by the callee's text, and a literal in that text -- or one
+// passed as an argument -- took its width from the declaration: `bump() ->
+// Float64 = { ...; 0.0 }` is a Float64 at the call and `let z = 0.0` is not.
+
+/// The SCALAR numeric type a declaration gives (a unit included), None for
+/// anything else: a type variable says nothing here.
+let rec internal declaredScalar (ctx: Ctx) (declared: TypeExpr option) : TypeExpr option =
+    match declared |> Option.map (resolveTy ctx) with
+    | Some (TyFloat32 | TyFloat64 | TyInt32 | TyInt64 | TyComplex64 | TyComplex128 as t)
+    | Some (TyNamed (("Float32" | "Float64" | "Int32" | "Int64" | "Nat" | "Nat32" | "Nat64" | "Complex64" | "Complex128"), ([] | [ _ ])) as t) -> Some t
+    | Some (TyBounded (b, _, _)) -> declaredScalar ctx (Some b)
+    | _ -> None
+
+/// The type an unannotated `let` gives a value of literals (formalism 2.4: the
+/// smaller width, the wider only for a literal that does not fit); None when
+/// literals do not decide it.
+let internal literalDefault (e: Expr) : TypeExpr option =
+    if not (literalDecides e) then None
+    else
+        let mutable isFloat = false
+        let mutable wide = false
+        let rec look (x: Expr) =
+            match x.Kind with
+            | ExprKind.ExprLit (LitFloat v) ->
+                isFloat <- true
+                if v <> 0.0 && (abs v > float System.Single.MaxValue || float32 v = 0.0f) then wide <- true
+            | ExprKind.ExprLit (LitInt n) -> if n > int64 System.Int32.MaxValue then wide <- true
+            | ExprKind.ExprUnaryOp (_, a) -> look a
+            | ExprKind.ExprBinOp (_, OpCaret, a, _) -> look a
+            | ExprKind.ExprBinOp (_, _, a, b) -> look a; look b
+            | ExprKind.ExprApp (_, args) -> isFloat <- true; args |> List.iter look
+            | ExprKind.ExprIf (_, a, b) -> look a; look b
+            | ExprKind.ExprMatch (_, cases) -> cases |> List.iter (fun c -> look c.Body)
+            | ExprKind.ExprBlock (_, Some final) -> look final
+            | ExprKind.ExprLet (_, body) -> look body
+            | _ -> ()
+        look e
+        Some (match isFloat, wide with
+              | true, false -> TyFloat32
+              | true, true -> TyFloat64
+              | false, false -> TyInt32
+              | false, true -> TyInt64)
+
+/// The type a callee's declaration gives a value literals would decide: its
+/// `declared` type, or with nothing declared the literals' default.
+let internal literalTypeAt (ctx: Ctx) (declared: TypeExpr option) (e: Expr) : TypeExpr option =
+    match declared with
+    | Some _ -> if literalDecides e then declaredScalar ctx declared else None
+    | None -> literalDefault e
+
+/// Does the type mean in the differentiated function what it means in the
+/// callee's declaration? Its extents may name neither the callee's parameters
+/// nor anything the differentiated function binds; no type variable. Plain
+/// index types only (fail closed).
+let internal closedInCaller (ctx: Ctx) (fname: string) (callee: FunctionDecl) (ty: TypeExpr) : bool =
+    let boundIn (fd: FunctionDecl) =
+        let rec ofStmts (ss: Stmt list) =
+            ss |> List.collect (fun s ->
+                match unwrapStmt s with
+                | StmtLet { Pattern = { Kind = PatternKind.PatVar n } } -> [ n ]
+                | StmtForIn (v, _, body) -> v :: ofStmts body
+                | _ -> [])
+        (fd.Params |> List.map _.Name)
+        @ (match fd.Body.Kind with ExprKind.ExprBlock (ss, _) -> ofStmts ss | _ -> [])
+    let taken =
+        lazy (Set.ofList (boundIn callee @ (match Map.tryFind fname ctx.Decls with Some fd -> boundIn fd | None -> [])))
+    let typeVar (n: string) =
+        List.contains n callee.TypeParams
+        || (n.Length = 1 && System.Char.IsUpper n[0] && not (Map.containsKey n ctx.TypeAliases))
+    let closedExtent (x: Expr) =
+        match x.Kind with
+        | ExprKind.ExprLit _ -> true
+        | _ -> Map.containsKey fname ctx.Decls && not (mentionsDeep taken.Value x)
+    match resolveTy ctx ty with
+    | TyArray (elem, idxs) ->
+        (match elem with
+         | TyNamed (n, _) | TyVar (n, _) when typeVar n -> false
+         | _ ->
+             (declaredScalar ctx (Some elem)).IsSome)
+        && idxs |> List.forall (fun i ->
+            match i with
+            | TyNamed (n, _) | TyVar (n, _) when typeVar n -> false
+            | _ -> (match resolveTy ctx i with TyIdx x -> closedExtent x | _ -> false))
+    | t -> (declaredScalar ctx (Some t)).IsSome
+
+/// The ARRAY type a declaration gives, where it means the same after the splice.
+let internal declaredArrayType (ctx: Ctx) (fname: string) (callee: FunctionDecl) (declared: TypeExpr option) : TypeExpr option =
+    declared |> Option.filter (fun t ->
+        (match resolveTy ctx t with TyArray _ -> true | _ -> false) && closedInCaller ctx fname callee t)
+
+/// What the calls inside one operand of a subscript let had to have read first
+/// (`pinBefore`), named as subscript lets too: `a(k(0), k(0) * nx())`, G868.
+let private pinsOfSubscript (hoisted: NStmt list) (value: Expr) : Result<NStmt list * Expr, string> =
+    let names =
+        hoisted |> List.choose (function
+            | NLet (n, _, _) when n.StartsWith "__hv" -> Some (n, subscriptLet + n)
+            | _ -> None) |> Map.ofList
+    if names.IsEmpty then Ok (hoisted, value)
+    else
+        renameNStmts names hoisted |> Result.bind (fun hoisted' ->
+        renameExpr names value |> Result.map (fun value' -> (hoisted', value')))
+
 /// Normalize + inline a function body to the flat NStmt fragment:
 /// all user calls inlined, all statements validated.
+///
+/// The third component is the annotations of the body's lets (`letAnnotations`),
+/// an inlined callee's included, by the names they have in the returned statements.
 ///
 /// MEMOIZED per (callee, depth), which is what stops a helper CHAIN from
 /// costing exponentially: `f` calling `g` twice, `g` calling `h` twice, is
@@ -932,7 +1349,7 @@ let internal ssaRebindLets (ctx: Ctx) (fd: FunctionDecl) : Result<FunctionDecl, 
 /// call-site-unique `__in<N>_` prefix -- so one shared fragment cannot leak
 /// a name from one site to another.
 let rec internal normalizeBody (fname: string) (ctx: Ctx) (depth: int) (fd: FunctionDecl)
-    : Result<NStmt list * Expr, string> =
+    : Result<NStmt list * Expr * Map<string, TypeExpr>, string> =
     if depth > maxInlineDepth then
         err fname $"call inlining exceeded depth {maxInlineDepth} (recursive functions are not differentiable)"
     else
@@ -943,14 +1360,19 @@ let rec internal normalizeBody (fname: string) (ctx: Ctx) (depth: int) (fd: Func
     |> Result.map (fun r -> ctx.NormMemo[(fd.Name, depth)] <- r; r)
 
 and internal normalizeBodyUncached (fname: string) (ctx: Ctx) (depth: int) (fd: FunctionDecl)
-    : Result<NStmt list * Expr, string> =
+    : Result<NStmt list * Expr * Map<string, TypeExpr>, string> =
     // Lower the imperative-free surface constructs (recursive arrays, reduce)
     // into accumulation/construction statements before the NFor pipeline runs.
     // SSA the let rebinds first: every name-keyed pass below assumes unique
     // binders (see `ssaRebindLets`). Rename refusals carry the mode prefix.
     (match ssaRebindLets ctx fd with Ok v -> Ok v | Error m -> err fname m) |> Result.bind (fun fd ->
     preNormalizeBody fname ctx fd |> Result.bind (fun body' ->
-    convertBody fname body' |> Result.bind (fun (stmts, finalE) ->
+    // The annotation each let of this body wrote, and what the declarations of
+    // the calls spliced into it say of the names they bind.
+    let written = ResizeArray<string * TypeExpr option>()
+    let declared = System.Collections.Generic.Dictionary<string, TypeExpr>()
+    convertBody fname (fun n ty -> written.Add (n, ty)) body' |> Result.bind (fun (stmts, finalE) ->
+    let stmts = subscriptsOnce ctx stmts
     // hoist calls inside the final expression too
     hoistCalls fname ctx finalE |> Result.bind (fun (finalHoist, finalE') ->
     let rec normStmts (ss: NStmt list) : Result<NStmt list, string> =
@@ -966,10 +1388,12 @@ and internal normalizeBodyUncached (fname: string) (ctx: Ctx) (depth: int) (fd: 
                     |> Result.map (fun pairs -> (pairs |> List.collect fst, pairs |> List.map snd))
                 argsFolded |> Result.bind (fun (argHoists, args') ->
                 normStmts argHoists |> Result.bind (fun argHoists' ->
-                inlineCall fname ctx depth callee args' name isMut
+                inlineCall fname ctx depth callee args' name isMut declared
                 |> Result.map (fun inlined -> argHoists' @ inlined)))
             | NLet (name, isMut, value) ->
-                hoistCalls fname ctx value |> Result.bind (fun (hoisted, value') ->
+                hoistCalls fname ctx value
+                |> Result.bind (fun (hoisted, value') -> if isSubscriptLet name then pinsOfSubscript hoisted value' else Ok (hoisted, value'))
+                |> Result.bind (fun (hoisted, value') ->
                 // `hoisted` contains only direct-call lets, which the
                 // arm above inlines without further hoisting.
                 normStmts hoisted |> Result.map (fun hoisted' ->
@@ -982,20 +1406,39 @@ and internal normalizeBodyUncached (fname: string) (ctx: Ctx) (depth: int) (fd: 
                 normStmts body |> Result.map (fun body' ->
                     [NFor (var, lo, hi, body')]))
         |> Result.map List.concat
-    normStmts (stmts @ finalHoist) |> Result.map (fun ns -> (ns, finalE'))))))
+    normStmts (stmts @ finalHoist) |> Result.map (fun ns ->
+        let own =
+            written |> List.ofSeq |> List.groupBy fst |> List.map (fun (n, tys) ->
+                (n, (match tys with
+                     | [ (_, None) ] -> (match declared.TryGetValue n with | true, ty -> Some ty | _ -> None)
+                     | [ (_, ty) ] -> ty
+                     | _ -> None)))
+            |> Map.ofList
+        let spliced = declared |> Seq.choose (fun (KeyValue (n, ty)) -> if own.ContainsKey n then None else Some (n, ty))
+        let annotations =
+            Seq.append spliced (own |> Map.toSeq |> Seq.choose (fun (n, ty) -> ty |> Option.map (fun t -> (n, t))))
+            |> Map.ofSeq
+        (ns, finalE', annotations))))))
 
 /// Inline `let target = callee(args)`: bind arguments to fresh param names,
 /// splice the callee's own normalized body with all its binders renamed,
 /// and bind the callee's final expression to `target` (or rename in place
 /// when the final expression is just a local variable -- avoiding an array
 /// alias, which the adjoint bookkeeping cannot track).
+///
+/// The callee's declaration still decides the types it decided at the call
+/// (G269), as annotations of the lets the splice makes (`annotations`): a
+/// literal argument has its parameter's declared type, a literal result the
+/// declared return type, a literal local the width a `let` gives it, and an
+/// array its declared type.
 and internal inlineCall (fname: string) (ctx: Ctx) (depth: int)
                        (callee: string) (args: Expr list)
                        (target: string) (targetMut: bool)
+                       (annotations: System.Collections.Generic.Dictionary<string, TypeExpr>)
     : Result<NStmt list, string> =
     let fd = ctx.Decls[callee]
     checkInlinable fname fd args.Length |> Result.bind (fun () ->
-    normalizeBody fname ctx (depth + 1) fd |> Result.bind (fun (calleeStmts, calleeFinal) ->
+    normalizeBody fname ctx (depth + 1) fd |> Result.bind (fun (calleeStmts, calleeFinal, calleeAnnotations) ->
         let tag = freshTag ctx "__in"
         // Param binding: plain-var arguments bind by RENAMING the callee
         // param to the caller's variable (no let) -- this is what routes
@@ -1016,21 +1459,45 @@ and internal inlineCall (fname: string) (ctx: Ctx) (depth: int)
             |> List.map (fun n -> (n, $"{tag}_{n}"))
             |> Map.ofList
         let ren = Map.fold (fun acc k v -> Map.add k v acc) paramRen localRen
+        let annotate (name: string) (ty: TypeExpr option) = ty |> Option.iter (fun t -> annotations[name] <- t)
+        // An unannotated let of literals has its own width, whatever name the
+        // splice gives it (a compiler-made name leaves the literal open).
+        let rec settle (ss: NStmt list) =
+            for s in ss do
+                match s with
+                | NLet (n, _, value) when not (n.StartsWith "__") ->
+                    Map.tryFind n localRen |> Option.iter (fun n' -> annotate n' (literalDefault value))
+                | NFor (_, _, _, body) -> settle body
+                | _ -> ()
+        settle calleeStmts
+        for KeyValue (n, ty) in calleeAnnotations do
+            match Map.tryFind n localRen with
+            | Some n' when closedInCaller ctx fname fd ty -> annotations[n'] <- ty
+            | _ -> ()
         // Rename refusals (binder capture) carry the mode prefix via `err`
         // so the expand boundary codes them BL5500/BL5501 correctly.
         let viaErr res = match res with Ok v -> Ok v | Error m -> err fname m
         viaErr (renameNStmts ren calleeStmts) |> Result.bind (fun renStmts ->
         viaErr (renameExpr ren calleeFinal) |> Result.bind (fun renFinal ->
         let paramLets =
-            paramBinds |> List.choose (fun (_, target, argOpt) ->
-                argOpt |> Option.map (fun a -> NLet (target, false, a)))
+            List.zip fd.Params paramBinds |> List.choose (fun (p, (_, target, argOpt)) ->
+                argOpt |> Option.map (fun a ->
+                    annotate target (declaredArrayType ctx fname fd p.Type)
+                    if p.Type.IsSome then annotate target (literalTypeAt ctx p.Type a)
+                    NLet (target, false, a)))
         match renFinal.Kind with
         | ExprKind.ExprVar localName when (localRen |> Map.exists (fun _ v2 -> v2 = localName)) ->
             // Final expr is a callee-local: rename that local to the target
             // name instead of emitting `let target = local` (array-alias).
             let ren2 = Map.ofList [(localName, target)]
+            (match annotations.TryGetValue localName with
+             | true, ty -> annotations[target] <- ty
+             | _ -> ())
+            annotate target (declaredArrayType ctx fname fd fd.ReturnType)
             viaErr (renameNStmts ren2 renStmts) |> Result.map (fun renStmts2 -> paramLets @ renStmts2)
         | _ ->
+            annotate target (declaredArrayType ctx fname fd fd.ReturnType)
+            annotate target (literalTypeAt ctx fd.ReturnType renFinal)
             Ok (paramLets @ renStmts @ [NLet (target, targetMut, renFinal)])))))
 
 // Classification: differentiable variables, array-ness
@@ -1127,9 +1594,32 @@ let internal binaryDerivRule (name: string) (a: Expr) (b: Expr) : Expr * Expr =
 
 // Taint analysis
 
+/// The static dims of every named array of a normalized body: what `seed`
+/// knows of the parameters and the module, then the locals in order, those of
+/// a loop body included. A let whose initializer does not say has the extents
+/// its annotation gives.
+let rec internal dimsOfStmts (fname: string) (ctx: Ctx) (seed: Map<string, int list>) (stmts: NStmt list) : Map<string, int list> =
+    stmts |> List.fold (fun m st ->
+        match st with
+        | NLet (n, _, value) ->
+            let ds =
+                match staticDimsOf ctx m value with
+                | Some ds -> Some ds
+                | None ->
+                    let byMap = if reverseMode () then None else mapIterDims ctx m value
+                    byMap |> Option.orElseWith (fun () ->
+                        letArrayAnnotation ctx fname n
+                        |> Option.bind (fun t -> arrayLiteralExtents (resolveArrayTy ctx t))
+                        |> Option.map snd)
+            (match ds with Some ds -> Map.add n ds m | None -> m)
+        | NFor (_, _, _, body) -> dimsOfStmts fname ctx m body
+        | NAssign _ -> m) seed
+
 /// Variables carrying differentiable (Float) dataflow, and which of those
-/// are arrays. Two passes for loop-carried taint.
+/// are arrays (`arrayParams` seeds them with the parameters' and the module's
+/// arrays). Two passes for loop-carried taint.
 let internal analyze (fname: string) (ctx: Ctx)
+                    (dims: Map<string, int list>)
                     (diffParams: Set<string>) (arrayParams: Set<string>)
                     (stmts: NStmt list) (finalE: Expr)
     : Result<Set<string> * Set<string>, string> =
@@ -1165,7 +1655,9 @@ let internal analyze (fname: string) (ctx: Ctx)
                  // C1: a local bound to a linear combinator is an array
                  // if the form produces one -- without this its element
                  // reads would silently yield no tangent.
-                 | _ when producesArray arrays value -> arrays <- Set.add name arrays
+                 | _ when producesArray ctx dims arrays value -> arrays <- Set.add name arrays
+                 // `let y: A = s` fills an array with a number
+                 | _ when (letArrayAnnotation ctx fname name).IsSome -> arrays <- Set.add name arrays
                  | _ -> ())
                 // FLOAT array literals are differentiable carriers even
                 // before any diff flow reaches them (their cotangents
@@ -1212,65 +1704,300 @@ let rec internal assignedNames (stmts: NStmt list) : Set<string> =
         | NAssign _ -> acc
         | NFor (_, _, _, body) -> Set.union acc (assignedNames body)) Set.empty
 
+/// The same name, or the same cell written the same way.
+let rec private sameRead (a: Expr) (b: Expr) : bool =
+    match a, b with
+    | { Kind = ExprKind.ExprVar x }, { Kind = ExprKind.ExprVar y } -> x = y
+    | { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar x }, ix) }, { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar y }, iy) } ->
+        x = y && ix.Length = iy.Length && List.forall2 sameRead ix iy
+    | { Kind = ExprKind.ExprLit l1 }, { Kind = ExprKind.ExprLit l2 } -> l1 = l2
+    | { Kind = ExprKind.ExprBinOp (_, o1, a1, b1) }, { Kind = ExprKind.ExprBinOp (_, o2, a2, b2) } ->
+        o1 = o2 && sameRead a1 a2 && sameRead b1 b2
+    | { Kind = ExprKind.ExprTyped (i1, _) }, i2 | i1, { Kind = ExprKind.ExprTyped (i2, _) } -> sameRead i1 i2
+    | _ -> false
+
 /// `x = x + e` / `x = x - e` (and element forms), the additive-self
 /// pattern, which the same-direction adjoint loop handles exactly.
-/// Returns (sign, e) when matched: +1.0 for add; -1.0 for sub.
-let internal additiveSelf (lhs: Expr) (rhs: Expr) : (float * Expr) option =
-    let rec sameLhs (a: Expr) (b: Expr) =
-        match a, b with
-        | { Kind = ExprKind.ExprVar x }, { Kind = ExprKind.ExprVar y } -> x = y
-        | { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar x }, ix) }, { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar y }, iy) } ->
-            x = y && ix.Length = iy.Length && List.forall2 sameLhs ix iy
-        | { Kind = ExprKind.ExprLit l1 }, { Kind = ExprKind.ExprLit l2 } -> l1 = l2
-        | { Kind = ExprKind.ExprBinOp (_, o1, a1, b1) }, { Kind = ExprKind.ExprBinOp (_, o2, a2, b2) } ->
-            o1 = o2 && sameLhs a1 a2 && sameLhs b1 b2
-        | { Kind = ExprKind.ExprTyped (i1, _) }, i2 | i1, { Kind = ExprKind.ExprTyped (i2, _) } -> sameLhs i1 i2
-        | _ -> false
+/// Returns (sign, e, rebuild) when matched: +1.0 for add; -1.0 for sub.
+/// `rebuild` is the right side with another target and another `e`.
+let private additiveParts (lhs: Expr) (rhs: Expr) : (float * Expr * (Expr -> Expr -> Expr)) option =
+    let first m op = fun l e -> { rhs with Kind = ExprKind.ExprBinOp (m, op, l, e) }
     match rhs.Kind with
-    | ExprKind.ExprBinOp (_, OpAdd, l, e) when sameLhs l lhs -> Some (1.0, e)
-    | ExprKind.ExprBinOp (_, OpAdd, e, l) when sameLhs l lhs -> Some (1.0, e)
-    | ExprKind.ExprBinOp (_, OpSub, l, e) when sameLhs l lhs -> Some (-1.0, e)
+    | ExprKind.ExprBinOp (m, OpAdd, l, e) when sameRead l lhs -> Some (1.0, e, first m OpAdd)
+    | ExprKind.ExprBinOp (m, OpAdd, e, l) when sameRead l lhs ->
+        Some (1.0, e, fun l e -> { rhs with Kind = ExprKind.ExprBinOp (m, OpAdd, e, l) })
+    | ExprKind.ExprBinOp (m, OpSub, l, e) when sameRead l lhs -> Some (-1.0, e, first m OpSub)
     | _ -> None
+
+let internal additiveSelf (lhs: Expr) (rhs: Expr) : (float * Expr) option =
+    additiveParts lhs rhs |> Option.map (fun (sign, e, _) -> (sign, e))
+
+/// The names a statement list declares itself, a nested loop's left out.
+let private declaredIn (stmts: NStmt list) : Set<string> =
+    stmts |> List.choose (function NLet (n, _, _) -> Some n | _ -> None) |> Set.ofList
+
+/// The last position in `stmts` that writes each name; a whole loop is one position.
+let private lastWrites (stmts: NStmt list) : Map<string, int> =
+    stmts
+    |> List.mapi (fun i s -> assignedNames [ s ] |> Set.toList |> List.map (fun n -> (n, i)))
+    |> List.concat |> Map.ofList
+
+/// A call that writes nothing: an intrinsic or a conversion.
+let private isPureCall (ctx: Ctx) (f: string) : bool =
+    liftsOverArrays ctx f || (isTernaryMathIntrinsic f && not (ctx.Decls.ContainsKey f))
+
+/// What the reverse sweep must know of the names of a normalized body to say
+/// which of their values it can keep (`saveOverwritten`).
+type internal BodyNames =
+    { Dims: Map<string, int list>
+      Arrays: Set<string>
+      /// The names known to hold one number.
+      Scalars: Set<string>
+      Diff: Set<string> }
+
+/// The names of `stmts` known to hold one number, beside `seed`: a let annotated
+/// as a number, or of a literal, a cell, or arithmetic over numbers.
+let internal scalarNames (ctx: Ctx) (dims: Map<string, int list>) (arrays: Set<string>) (seed: Set<string>) (stmts: NStmt list) : Set<string> =
+    let rec scalar (known: Set<string>) (e: Expr) =
+        match e.Kind with
+        | ExprKind.ExprLit _ -> true
+        | ExprKind.ExprVar n -> known.Contains n
+        | ExprKind.ExprTyped (inner, t) -> (declaredScalar ctx (Some t)).IsSome || scalar known inner
+        | ExprKind.ExprUnaryOp (_, a) -> scalar known a
+        | ExprKind.ExprBinOp (Elementwise, LiftedOp, a, b) -> scalar known a && scalar known b
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar a }, idxs) when arrays.Contains a ->
+            (match Map.tryFind a dims with
+             | Some ds -> ds.Length = idxs.Length && idxs |> List.forall (scalar known)
+             | None -> false)
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, args) when isPureCall ctx f -> args |> List.forall (scalar known)
+        | _ -> false
+    let rec go (known: Set<string>) (ss: NStmt list) =
+        ss |> List.fold (fun known s ->
+            match s with
+            | NLet (n, _, _) when arrays.Contains n -> known
+            | NLet (n, _, value) ->
+                if scalar known value || (declaredScalar ctx (restoredLetAnnotation n)).IsSome then known.Add n else known
+            | NAssign _ -> known
+            | NFor (var, _, _, body) -> go (known.Add var) body) known
+    go seed stmts
+
+/// A read whose value a let can hold: a number, a cell, or a whole array of
+/// known extents (which the let copies).
+let private savableRead (ctx: Ctx) (names: BodyNames) (e: Expr) : bool =
+    match e.Kind with
+    | ExprKind.ExprVar n when names.Arrays.Contains n -> names.Dims.ContainsKey n
+    | ExprKind.ExprVar n -> names.Scalars.Contains n
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar a }, idxs) when names.Arrays.Contains a ->
+        (match Map.tryFind a names.Dims with
+         | Some ds -> ds.Length = idxs.Length && idxs |> List.forall (producesArray ctx names.Dims names.Arrays >> not)
+         | None -> false)
+    | _ -> false
+
+let private readName (e: Expr) : string option =
+    match e.Kind with
+    | ExprKind.ExprVar n | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, _) -> Some n
+    | _ -> None
+
+let private literalIndex (e: Expr) = match e.Kind with ExprKind.ExprLit (LitInt n) -> Some n | _ -> None
+
+/// Two cells of one array whose literal subscripts say they are not the same.
+let private otherCell (a: Expr) (b: Expr) : bool =
+    match a.Kind, b.Kind with
+    | ExprKind.ExprApp (_, ia), ExprKind.ExprApp (_, ib) when ia.Length = ib.Length ->
+        List.exists2 (fun x y ->
+            match literalIndex x, literalIndex y with
+            | Some m, Some n -> m <> n
+            | _ -> false) ia ib
+    | _ -> false
+
+/// Replace the reads in `e` for which `lost` holds, evaluated wherever `e` is,
+/// by what `keep` makes of them. A read evaluated only sometimes (the right side of
+/// `&&`), inside a kernel or inside a form not listed stays, and `checkWriteAfterRead`
+/// refuses it.
+let private replaceReads (ctx: Ctx) (names: BodyNames) (lost: Expr -> bool) (keep: Expr -> Expr) (e: Expr) : Expr =
+    let isReadOf (e: Expr) = savableRead ctx names e
+    let rec go (e: Expr) : Expr =
+        match e.Kind with
+        | ExprKind.ExprVar _ -> if isReadOf e && lost e then keep e else e
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar a } as f, idxs) when names.Arrays.Contains a ->
+            let e' = { e with Kind = ExprKind.ExprApp (f, idxs |> List.map go) }
+            if isReadOf e && lost e then keep e' else e'
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n } as f, args) when isPureCall ctx n ->
+            { e with Kind = ExprKind.ExprApp (f, args |> List.map go) }
+        | ExprKind.ExprTyped (inner, t) -> { e with Kind = ExprKind.ExprTyped (go inner, t) }
+        | ExprKind.ExprUnaryOp (op, inner) -> { e with Kind = ExprKind.ExprUnaryOp (op, go inner) }
+        | ExprKind.ExprBinOp (Elementwise, (OpAnd | OpOr), _, _) -> e
+        | ExprKind.ExprBinOp (Elementwise, (LiftedOp as op), l, r) -> { e with Kind = ExprKind.ExprBinOp (Elementwise, op, go l, go r) }
+        | ExprKind.ExprArrayLit es -> { e with Kind = ExprKind.ExprArrayLit (es |> List.map go) }
+        | _ -> e
+    go e
+
+/// Does `e` call something that is neither an array, an intrinsic nor a
+/// conversion? Such a call may write, so no read may move across it.
+let private callsUnknown (ctx: Ctx) (names: BodyNames) (e: Expr) : bool =
+    let rec go (e: Expr) =
+        match e.Kind with
+        | ExprKind.ExprLit _ | ExprKind.ExprVar _ -> false
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, args) -> not (names.Arrays.Contains n || isPureCall ctx n) || List.exists go args
+        | ExprKind.ExprTyped (inner, _) | ExprKind.ExprUnaryOp (_, inner) -> go inner
+        | ExprKind.ExprBinOp (_, _, l, r) -> go l || go r
+        | ExprKind.ExprArrayLit es -> List.exists go es
+        | ExprKind.ExprExtents { Kind = ExprKind.ExprVar _ } -> false
+        | _ -> true
+    go e
+
+/// May `e`, the right side of a store into `target`, read the cell the store
+/// writes? (Its `x` of `x += e` is not part of `e`.)
+let private readsTarget (ctx: Ctx) (names: BodyNames) (target: Expr) (e: Expr) : bool =
+    match readName target with
+    | None -> false
+    | Some a ->
+        let rec go (e: Expr) =
+            match e.Kind with
+            | ExprKind.ExprVar n -> n = a
+            | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, idxs) when names.Arrays.Contains n ->
+                (n = a && not (otherCell e target)) || List.exists go idxs
+            | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, args) when isPureCall ctx n -> List.exists go args
+            | ExprKind.ExprTyped (inner, _) | ExprKind.ExprUnaryOp (_, inner) -> go inner
+            | ExprKind.ExprBinOp (_, LiftedOp, l, r) -> go l || go r
+            | ExprKind.ExprArrayLit es -> List.exists go es
+            | ExprKind.ExprExtents { Kind = ExprKind.ExprVar _ } -> false
+            | _ -> mentionsDeep (Set.singleton a) e
+        go e
+
+/// THE VALUES THE REVERSE SWEEP NEEDS AND THE BODY OVERWRITES, KEPT (gap G869).
+/// The sweep evaluates forward expressions again after the whole body has run, so
+/// `a(0) *= x` followed by `a(0) * a(0)` took the derivative of `a(0) * x` at the new
+/// `a(0)`. Each read of a number, a cell or a whole array that its own statement or a
+/// later one overwrites is bound to a let ahead of the statement, and the statement
+/// names the let. The let's own adjoint adds to the cotangent of what it read and
+/// needs no value. A loop body is treated the same way for the names it declares:
+/// the sweep replays the body, so there too it sees the values of the body's end.
+/// A read that cannot be moved stays, and `checkWriteAfterRead` refuses it.
+let rec internal saveOverwritten (ctx: Ctx) (names: BodyNames) (owned: string -> bool) (stmts: NStmt list) : NStmt list =
+    let last = lastWrites stmts
+    let writtenFrom (i: int) (e: Expr) =
+        match readName e with
+        | Some n when owned n -> (match Map.tryFind n last with Some j -> j >= i | None -> false)
+        | _ -> false
+    // the lets one statement needs, one for each different read
+    let saver () =
+        let saved = ResizeArray<Expr * string>()
+        let keep (read: Expr) =
+            match saved |> Seq.tryFind (fun (r, _) -> sameRead r read) with
+            | Some (_, n) -> inheritSpan read (ExprVar n)
+            | None ->
+                let n = fresh ctx "__old"
+                saved.Add (read, n)
+                inheritSpan read (ExprVar n)
+        (keep, fun () -> saved |> Seq.map (fun (r, n) -> NLet (n, false, r)) |> List.ofSeq)
+    stmts |> List.mapi (fun i s ->
+        let later = writtenFrom (i + 1)
+        match s with
+        | NLet (_, _, value) when savableRead ctx names value || callsUnknown ctx names value -> [ s ]
+        | NLet (n, m, value) ->
+            let keep, lets = saver ()
+            let value' = replaceReads ctx names later keep value
+            lets () @ [ NLet (n, m, value') ]
+        | NAssign (_, rhs) when callsUnknown ctx names rhs -> [ s ]
+        | NAssign (lhs, rhs) ->
+            let keep, lets = saver ()
+            let active = match readName lhs with Some n -> names.Diff.Contains n | None -> false
+            let own (read: Expr) = active && writtenFrom i read && readName read = readName lhs && not (otherCell read lhs)
+            let value = replaceReads ctx names (fun r -> later r || own r) keep
+            let lhs' =
+                match lhs.Kind with
+                | ExprKind.ExprApp (a, idxs) -> { lhs with Kind = ExprKind.ExprApp (a, idxs |> List.map value) }
+                | _ -> lhs
+            let rhs' =
+                match additiveParts lhs rhs with
+                | Some (_, e, rebuild) -> rebuild lhs' (value e)
+                | None -> value rhs
+            lets () @ [ NAssign (lhs', rhs') ]
+        | NFor (var, lo, hi, body) ->
+            let keep, lets = saver ()
+            let bound = replaceReads ctx names (writtenFrom i) keep
+            let lo', hi' = (if callsUnknown ctx names lo then lo else bound lo), (if callsUnknown ctx names hi then hi else bound hi)
+            // a read inside the loop is taken ahead of it only when that is the same
+            // read in every pass and cannot fail where no pass runs
+            let inLoop = assignedNames body
+            let rec unknownIn (ss: NStmt list) =
+                ss |> List.exists (function
+                    | NLet (_, _, v) -> callsUnknown ctx names v
+                    | NAssign (l, r) -> callsUnknown ctx names l || callsUnknown ctx names r
+                    | NFor (_, l, h, b) -> callsUnknown ctx names l || callsUnknown ctx names h || unknownIn b)
+            let mayMove = not (unknownIn body)
+            let fixedCell (e: Expr) =
+                match e.Kind with
+                | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar a }, idxs) ->
+                    (match Map.tryFind a names.Dims with
+                     | Some ds when ds.Length = idxs.Length ->
+                         List.forall2 (fun ix (d: int) -> match literalIndex ix with Some k -> k >= 0L && k < int64 d | None -> false) idxs ds
+                     | _ -> false)
+                | _ -> true
+            let lost (e: Expr) = mayMove && later e && fixedCell e && (match readName e with Some n -> not (inLoop.Contains n) | None -> false)
+            let value = replaceReads ctx names lost keep
+            let rec inBody (ss: NStmt list) =
+                ss |> List.map (fun s ->
+                    match s with
+                    | NLet (n, m, v) -> NLet (n, m, value v)
+                    | NAssign (l, r) ->
+                        let l' =
+                            match l.Kind with
+                            | ExprKind.ExprApp (a, idxs) -> { l with Kind = ExprKind.ExprApp (a, idxs |> List.map value) }
+                            | _ -> l
+                        (match additiveParts l r with
+                         | Some (_, e, rebuild) -> NAssign (l', rebuild l' (value e))
+                         | None -> NAssign (l', value r))
+                    | NFor (v, l, h, b) -> NFor (v, value l, value h, inBody b))
+            let body' = inBody body
+            let declared = declaredIn body
+            lets () @ [ NFor (var, lo', hi', saveOverwritten ctx names declared.Contains body') ])
+    |> List.concat
 
 /// Straight-line ordering discipline: the adjoint sweep re-evaluates
 /// forward expressions, which see each variable's FINAL value. That is only
 /// sound when no differentiable expression reads a mutable variable that is
-/// written again LATER in forward order. Whole loops count as one position
-/// (intra-loop ordering is checkLoopDiscipline's job). The additive-self
-/// lhs occurrence is exempt (its derivative is 1 regardless of value).
-let internal checkWriteAfterRead (fname: string) (ctx: Ctx) (stmts: NStmt list) : Result<unit, string> =
-    // last write position per var, loops opaque
-    let lastWrite = System.Collections.Generic.Dictionary<string, int>()
-    stmts |> List.iteri (fun i s ->
-        let record n = lastWrite[n] <- i
-        match s with
-        | NLet _ -> ()
-        | NAssign ({ Kind = ExprKind.ExprVar n }, _) -> record n
-        | NAssign ({ Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar a }, _) }, _) -> record a
-        | NAssign _ -> ()
-        | NFor (_, _, _, body) -> assignedNames body |> Set.iter record)
+/// written again LATER in forward order, or by its own statement (gap G869);
+/// `saveOverwritten` has bound the reads it can. Whole loops count as one position
+/// (intra-loop ordering is checkLoopDiscipline's job), and the names a loop body
+/// declares are held to the same order inside it. The additive-self
+/// lhs occurrence is exempt (its derivative is 1 regardless of value), and so are a
+/// let whose value the sweep only names, `readOnce`: a store's subscript bound
+/// ahead of it, outside a loop and with no derivative of its own (gap G868); and
+/// a let of one name or one cell, whose adjoint needs the subscripts only.
+let rec internal checkWriteAfterRead (fname: string) (ctx: Ctx) (names: BodyNames) (readOnce: string -> bool) (owned: string -> bool) (stmts: NStmt list) : Result<unit, string> =
+    let last = lastWrites stmts
+    let overwritten (n: string) : Result<unit, string> =
+        err fname $"'{n}' is read here but written again later; the reverse sweep evaluates forward expressions again at FINAL values. It keeps the old value of a number, a cell or a whole array that is overwritten, but not of a row or view, and not of a read inside a loop, a kernel or a condition (bind a fresh let instead)"
     let checkExprAt (i: int) (e: Expr) : Result<unit, string> =
         let mutable bad = None
         walkExpr fname ctx (fun n ->
-            if bad.IsNone then
-                match lastWrite.TryGetValue n with
-                | true, j when j > i -> bad <- Some n
+            if bad.IsNone && owned n then
+                match Map.tryFind n last with
+                | Some j when j > i -> bad <- Some n
                 | _ -> ()) false e
         |> Result.bind (fun () ->
             match bad with
-            | Some n -> err fname $"'{n}' is read here but written again later; the reverse sweep re-evaluates forward expressions at FINAL values, so read-then-rewrite of a mutable is not differentiable (bind a fresh let instead)"
+            | Some n -> overwritten n
             | None -> Ok ())
+    let checkSubscripts (i: int) (target: Expr) =
+        match target.Kind with
+        | ExprKind.ExprApp (_, idxs) -> idxs |> iterR (checkExprAt i)
+        | _ -> Ok ()
     stmts |> List.mapi (fun i s -> (i, s)) |> iterR (fun (i, s) ->
         match s with
+        | NLet (name, _, _) when readOnce name -> Ok ()
+        | NLet (_, _, value) when savableRead ctx names value -> checkSubscripts i value
         | NLet (_, _, value) -> checkExprAt i value
         | NAssign (lhs, rhs) ->
-            (match additiveSelf lhs rhs with
-             | Some (_, e) -> checkExprAt i e
-             | None -> checkExprAt i rhs)
+            let value = match additiveSelf lhs rhs with Some (_, e) -> e | None -> rhs
+            checkExprAt i value
+            |> Result.bind (fun () -> checkSubscripts i lhs)
             |> Result.bind (fun () ->
-                // index expressions of an element write
-                match lhs.Kind with
-                | ExprKind.ExprApp (_, idxs) -> idxs |> iterR (checkExprAt i)
+                match readName lhs with
+                | Some n when owned n && names.Diff.Contains n && readsTarget ctx names lhs value ->
+                    err fname $"the value stored into '{n}' reads what the store overwrites, in a form the reverse sweep cannot keep the old value of; bind that part to a `let` of its own first"
                 | _ -> Ok ())
         | NFor (_, lo, hi, body) ->
             checkExprAt i lo
@@ -1290,7 +2017,10 @@ let internal checkWriteAfterRead (fname: string) (ctx: Ctx) (stmts: NStmt list) 
                             checkExprAt i l2
                             |> Result.bind (fun () -> checkExprAt i h2)
                             |> Result.bind (fun () -> checkBody b2))
-                checkBody body))
+                checkBody body)
+            |> Result.bind (fun () ->
+                let declared = declaredIn body
+                checkWriteAfterRead fname ctx names readOnce declared.Contains body))
 
 /// `for t in lo..hi { lets*; s(t) = s(t - 1) + INC }` -- the additive carry
 /// the recursive-array pre-pass emits (GradExpand.expandRecArray) -- and,
@@ -1365,18 +2095,19 @@ let internal (|CarryLoop|_|) (s: NStmt) : (string * string * Expr * Expr * NStmt
          | _ -> None)
     | _ -> None
 
-/// Non-additive reassignment of a differentiable SCALAR is rejected
-/// everywhere: its adjoint needs the pre-statement value, which the
-/// re-evaluating reverse sweep cannot see. (Array ELEMENT writes stay legal
-/// as construction; their adjoints never read the overwritten value.)
-let internal checkNoScalarOverwrite (fname: string) (diff: Set<string>) (stmts: NStmt list) : Result<unit, string> =
+/// Non-additive reassignment of a differentiable name the sweep knows neither as a
+/// number nor as an array of known extents is rejected. The others are overwritten as
+/// a cell is: `saveOverwritten` kept what the right side reads, and the cotangent is
+/// taken, zeroed, and flows into the right side.
+let internal checkNoOpaqueOverwrite (fname: string) (names: BodyNames) (stmts: NStmt list) : Result<unit, string> =
+    let known (x: string) = names.Scalars.Contains x || (names.Arrays.Contains x && names.Dims.ContainsKey x)
     let rec check ss =
         ss |> iterR (fun s ->
             match s with
-            | NAssign (({ Kind = ExprKind.ExprVar x } as lhs), rhs) when Set.contains x diff ->
+            | NAssign (({ Kind = ExprKind.ExprVar x } as lhs), rhs) when names.Diff.Contains x && not (known x) ->
                 (match additiveSelf lhs rhs with
                  | Some _ -> Ok ()
-                 | None -> err fname $"non-additive reassignment of '{x}' is not differentiable (the reverse sweep sees final values); bind a fresh `let` instead")
+                 | None -> err fname $"non-additive reassignment of '{x}' is not differentiable in reverse mode; bind a fresh `let` instead")
             | NFor (_, _, _, body) -> check body
             | _ -> Ok ())
     check stmts
@@ -1410,17 +2141,29 @@ let internal checkLoopDiscipline (fname: string) (ctx: Ctx) (loops: NStmt list) 
                          | None -> Ok ())
                  | None ->
                      match lhs.Kind with
+                     // declared in this very body, which the sweep replays: held to
+                     // the order inside it by checkWriteAfterRead
+                     | ExprKind.ExprVar a | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar a }, _) when not (Set.contains a loopAccums) ->
+                         let mutable bad = None
+                         walkExpr fname ctx (fun n -> if Set.contains n loopAccums && bad.IsNone then bad <- Some n) false rhs
+                         |> Result.bind (fun () ->
+                             match bad with
+                             | Some n -> err fname $"a store reads accumulator '{n}' mutated in the same loop (mid-iteration values are not recoverable; restructure)"
+                             | None -> Ok ())
                      | ExprKind.ExprVar x ->
                          err fname $"loop-carried reassignment of '{x}' is not additive (`{x} = {x} +/- e`); only additive accumulation is differentiable in loops (v1)"
                      | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar a }, _) ->
                          // plain element write inside a loop: allowed as
                          // construction, but the rhs may not read the
-                         // array being written (array recurrence)
-                         let mutable bad = false
-                         walkExpr fname ctx (fun n -> if n = a then bad <- true) false rhs
+                         // array being written (array recurrence), nor
+                         // another name the loop changes from pass to pass
+                         let mutable bad = None
+                         walkExpr fname ctx (fun n -> if Set.contains n loopAccums && bad <> Some a then bad <- Some n) false rhs
                          |> Result.bind (fun () ->
-                             if bad then err fname $"array recurrence on '{a}' (element write whose rhs reads the same array) is not differentiable (v1)"
-                             else Ok ())
+                             match bad with
+                             | Some n when n = a -> err fname $"array recurrence on '{a}' (element write whose rhs reads the same array) is not differentiable (v1)"
+                             | Some n -> err fname $"a store reads accumulator '{n}' mutated in the same loop (mid-iteration values are not recoverable; restructure)"
+                             | None -> Ok ())
                      | _ -> err fname "unsupported assignment target")
             | NAssign _ -> Ok ()
             | CarryLoop (_, _, _, _, lets, inc) ->

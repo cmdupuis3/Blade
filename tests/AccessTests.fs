@@ -32,12 +32,19 @@ let private withGate (value: string option) (f: unit -> 'a) : 'a =
     System.Environment.SetEnvironmentVariable(gateVar, (Option.toObj value))
     try f () finally System.Environment.SetEnvironmentVariable(gateVar, prev)
 
+/// The cases that read the pools of an emission: small arrays stay on the heap
+/// (BLADE_STACK_CELLS=0), or a small extent would leave none to read.
+let private onHeap (f: unit -> 'a) : 'a =
+    let prev = System.Environment.GetEnvironmentVariable "BLADE_STACK_CELLS"
+    System.Environment.SetEnvironmentVariable("BLADE_STACK_CELLS", "0")
+    try f () finally System.Environment.SetEnvironmentVariable("BLADE_STACK_CELLS", prev)
+
 let private cppOf (name: string) (gate: string option) (src: string) : Result<string, string> =
     withGate gate (fun () ->
         try
             match lower src with
             | Error e -> Error $"lower: {e}"
-            | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir name))
+            | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir name)))
         with ex -> Error $"codegen raised: {ex.Message}")
 
 /// The gather loop's window guard, `((0LL <= __vN) && (__vN < MLL))`:
@@ -137,7 +144,8 @@ let private computedOffsetDeclines () =
 let private outputDir = Path.Combine("generated_cpp_tests", "access")
 
 /// Compile and run `src` under `gate`: the printed lines minus the timing
-/// line. `Error (true, <the build's sentence>)` when the toolchain is missing (decided by the build failure's type).
+/// line. Without contraction: what is compared is the accumulation ORDER, and
+/// g++ fuses a multiply-add differently in each inlined copy of a body. `Error (true, <the build's sentence>)` when the toolchain is missing (decided by the build failure's type).
 let private runUnder (name: string) (gate: string option) (src: string) : Result<string list, bool * string> =
     match cppOf name gate src with
     | Error e -> Error (false, e)
@@ -148,7 +156,12 @@ let private runUnder (name: string) (gate: string option) (src: string) : Result
         CodeGen.deployRuntimeHeaders outputDir
         let cppFile = Path.Combine(outputDir, name + ".cpp")
         File.WriteAllText(cppFile, cpp)
-        match Build.compileCpp cppFile outputDir with
+        let compiled =
+            let var = "BLADE_FP_CONTRACT"
+            let prev = System.Environment.GetEnvironmentVariable var
+            System.Environment.SetEnvironmentVariable(var, "off")
+            try Build.compileCpp cppFile outputDir finally System.Environment.SetEnvironmentVariable(var, prev)
+        match compiled with
         | Error e when Blade.Build.BuildFailure.isSkip e -> Error (true, Blade.Build.BuildFailure.text e)
         | Error e -> Error (false, $"compile ({cppFile}): {e}")
         | Ok exe ->
@@ -419,13 +432,13 @@ let private zeroFillCase (c: ZeroFillCase) : bool option list =
             match zeroFillIrFacts ir dims with
             | Error e -> Error $"n = {n}: IR: {e}"
             | Ok () ->
-            match (try Ok (fst (CodeGen.genSelfContainedProgramFromIR ir $"{name}_{n}")) with ex -> Error ex.Message) with
+            match (try Ok (onHeap (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir $"{name}_{n}"))) with ex -> Error ex.Message) with
             | Error e -> Error $"n = {n}: codegen: {e}"
             | Ok cpp ->
             match zeroFillCppFacts cpp dims with
             | Error e -> Error $"n = {n}: C++: {e}"
             | Ok () ->
-            match (try EmitLlvm.tryEmitProgramNamed $"{name}_{n}" ir with ex -> Error ("raised: " + ex.Message)) with
+            match (try onHeap (fun () -> EmitLlvm.tryEmitProgramNamed $"{name}_{n}" ir) with ex -> Error ("raised: " + ex.Message)) with
             | Error why -> Error $"n = {n}: the LLVM lane refused the program (it must take it): {why}"
             | Ok ll ->
             match zeroFillLlvmFacts ll dims with
@@ -559,7 +572,7 @@ let private g78Case (name: string) (src: Result<string, string>) (fns: string li
     match (try lower src with ex -> Error ex.Message) with
     | Error e -> resultLine Fail name $"lower: {e}"; false
     | Ok ir ->
-    match (try EmitLlvm.tryEmitProgramNamed name ir with ex -> Error ("raised: " + ex.Message)) with
+    match (try onHeap (fun () -> EmitLlvm.tryEmitProgramNamed name ir) with ex -> Error ("raised: " + ex.Message)) with
     | Error why -> resultLine Fail name $"the LLVM lane refused the program (it must take it): {why}"; false
     | Ok ll ->
         let results =
@@ -1156,11 +1169,11 @@ let private ckCases () : bool option list =
 /// are PER PROGRAM (GradCommon.FlowCell over AsyncLocal), not process
 /// globals keyed by function name. Two syntheses of SAME-NAMED functions in
 /// parallel tasks -- a host compiling two programs at once -- each install
-/// their own state (as `Grad.expand` does), note `sin` with their own
+/// their own state (as `Grad.expand` does), install `sin` with their own
 /// annotation, wait for the other at a barrier, and must read back their own
 /// annotation and mode. The barrier forces the interleaving the old globals
-/// lost (the second task's reset cleared the first's entry; its note made
-/// the name ambiguous).
+/// lost (the second task's reset cleared the first's entry, and its own
+/// replaced it).
 let private gradStatePerProgram () : bool =
     let name = "ad_state_per_program: two same-named syntheses in parallel keep their own annotations (G193)"
     let barrier = new System.Threading.Barrier(2)
@@ -1169,7 +1182,7 @@ let private gradStatePerProgram () : bool =
             GradCommon.installProgramState ()
             GradCommon.errMode.Value <- mode
             GradCommon.resetLetAnnotations "f"
-            GradCommon.noteLetAnnotation "f" "sin" (Some (Blade.Ast.TyNamed (tag, [])))
+            GradCommon.setLetAnnotations "f" (Map.ofList [ ("sin", Blade.Ast.TyNamed (tag, [])) ])
             GradCommon.letAnnotationOwner.Value <- "f"
             barrier.SignalAndWait()
             let back = GradCommon.restoredLetAnnotation "sin"

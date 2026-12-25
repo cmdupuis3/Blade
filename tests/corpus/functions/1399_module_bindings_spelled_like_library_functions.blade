@@ -1,0 +1,14 @@
+// TEST: Module Bindings Spelled Like C Library Functions, Read By A File-Scope Function
+// `base` is called from the kernel inside `total`, which captures `a`, so both
+// are file-scope C++ functions and the bindings they read are declared at
+// namespace scope: `double time;` and, on glibc, `double gamma;` redeclared the
+// library's functions (BL9002).
+let time: Float64 = 2.0
+let gamma: Float64 = 3.0
+let w: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+function base(x: Float64) -> Float64 = x * time * gamma
+function total(a: Float64) -> Float64 = reduce(method_for(w) <@> lambda(v) -> base(v) + a, (+))
+let r = method_for(w) <@> lambda(v) -> total(v) |> compute
+// EXPECT: time = 2.0
+// EXPECT: gamma = 3.0
+// EXPECT: r = [39.0, 42.0, 45.0]

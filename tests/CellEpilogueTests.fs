@@ -172,7 +172,7 @@ let private injectProbe (p: Program) (cpp0: string) : string option =
         match p.LocalPool with
         | None -> Some cpp
         | Some fname ->
-            let fAt = cpp.IndexOf($"\ndouble {fname}(")
+            let fAt = cpp.IndexOf($"\nstatic double {fname}(")
             if fAt < 0 then None else
             let defAt = cpp.IndexOf("{\n", fAt)
             let m = System.Text.RegularExpressions.Regex.Match(cpp.Substring(defAt), @"Array<double, 2> (__v\d+) = \{ allocate")
@@ -276,7 +276,6 @@ let runCellEpilogueTests () : BlockResult =
     let skip (n: string) (detail: string) =
         skipped <- skipped + 1
         resultLine Skip n detail
-    use _exeCache = pinEnv "BLADE_EXE_CACHE" "0"
     use _blas = pinEnv "BLADE_BLAS" "0"
     use _lanes = pinEnv "BLADE_FOLD_LANES" null
     use _tune = pinEnv "BLADE_TILE_TUNE" null
@@ -796,6 +795,8 @@ let runCellEpilogueTests () : BlockResult =
             elif not censusOk then fail name ($"census on {cOn} off {cOff}")
             elif values vOn <> values vOff || values vOn <> values tOn then fail name "printed values differ between gate on / off or between the cache-on and cache-off builds"
             else pass name ($"ASan clean; census on {cOn} off {cOff} (allocs, frees, outstanding bytes); values equal with the pool cache on and off")
+    // (These count a function's pools and their frees, so small arrays stay pools here.)
+    use _heap = pinEnv "BLADE_STACK_CELLS" "0"
     // G54 (W4-2 + its fix round). memfree/027: a function-local `y` read ONLY
     // through a capture in a PROVED-SYNCHRONOUS fold kernel (the map kernel of
     // a scalar fold let: one reference, writes nothing, returns no function)
@@ -936,14 +937,13 @@ let runCellEpilogueTests () : BlockResult =
      // Each file's `kernel` allocates and frees EXACTLY the pinned pool counts:
      // every pool freed where the captured `y` is read only by a proved-
      // synchronous kernel slot (031 the return-position fold, 035 an
-     // object_for kernel counted once, 860 a fold let followed by a direct read
-     // of `y`); `y` kept where a closure over it escapes (029 a scalar-
+     // object_for kernel counted once, 859 one kernel in two object_for folds,
+     // both slots (G680), 860 a fold let followed by a direct read of `y`); `y`
+     // kept where a closure over it escapes (029 a scalar-
      // arithmetic tail store, 030 a tail call, 032 a return fold beside a
-     // stored closure, 033 one kernel referenced twice, 034 a writing return
-     // fold kernel, 858 a fold SEED that stores a closure -- each closure
-     // invoked after `kernel` returned) or where the slot is not proved (859
-     // one kernel in two object_for folds: two references, `y` pinned, a
-     // conservative leak; `t` freed). Plain build: the emission + the pinned
+     // stored closure, 033 one kernel also handed to a call that stores it, 034 a
+     // return fold kernel that stores a closure, 858 a fold SEED that stores one
+     // -- each closure invoked after `kernel` returned). Plain build: the emission + the pinned
      // values; BLADE_MEMCHECK=1: ASan clean with the same values.
      for (rel, fname, (wantAllocs, wantFrees), want) in
            [ ("memfree/029_scalar_return_call_stores_closure_keeps_capture.blade", "kernel", (1, 0), [ "r = 120.0"; "v = 60.0" ])
@@ -954,7 +954,7 @@ let runCellEpilogueTests () : BlockResult =
              ("memfree/034_return_fold_writing_kernel_keeps_capture.blade", "kernel", (1, 0), [ "r = 40.0"; "v = 38.0" ])
              ("memfree/035_object_for_kernel_capture_freed.blade", "kernel", (2, 2), [ "k2 = 180.0"; "k3 = 390.0" ])
              ("functions/858_fold_seed_stores_closure_keeps_capture.blade", "kernel", (1, 0), [ "r = 120.0"; "v = 60.0" ])
-             ("functions/859_one_kernel_two_object_for_folds_keeps_capture.blade", "kernel", (2, 1), [ "k2 = 361.0"; "k3 = 781.0" ])
+             ("functions/859_one_kernel_two_object_for_folds_keeps_capture.blade", "kernel", (2, 2), [ "k2 = 361.0"; "k3 = 781.0" ])
              // (1, 1) since compute elision (BLADE_COMPUTE_ELIDE, plan-identity-
              // transpose-compute P3): `t`'s single pointwise consumer `y` reads
              // its map in place, so the kernel owns ONE pool (`y`), freed once;
@@ -971,8 +971,8 @@ let runCellEpilogueTests () : BlockResult =
              ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "kwr", (1, 1), [ "vw = 4.0"; "total = 4300.0" ])
              ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "kwrx", (1, 0), [ "vx = 4.0"; "vc = 32.0" ])
              ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "kesc", (1, 0), [ "re = 59.0"; "ve = 32.0" ])
-             ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "kidxw", (1, 0), [ "ri = 4.0"; "cc = 2" ])
-             ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "krhsw", (1, 0), [ "rr = 4.0"; "cc = 2" ]) ] do
+             ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "kidxw", (1, 1), [ "ri = 4.0"; "cc = 2" ])
+             ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "krhsw", (1, 1), [ "rr = 4.0"; "cc = 2" ]) ] do
          let name = $"""{rel.Substring(0, rel.IndexOf('_'))} (G54 slots): {fname} allocates {wantAllocs}, frees {wantFrees}; values; ASan clean"""
          match srcOf rel with
          | None -> fail name "corpus file not found"
@@ -1002,7 +1002,11 @@ let runCellEpilogueTests () : BlockResult =
     // (the same program, `Steps = Idx<4>`), both branches taken along the way;
     // the outstanding BYTES differ by exactly the longer trajectory (36 x 8 =
     // 288), where a per-call `y` would add 36 blocks / 1440 bytes.
-    for (rel, wantTotal) in [ ("functions/548_memfree_fold_below_scalar_if_return_freed.blade", "total = 5300.0"); ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "total = 4300.0") ] do
+    for (rel, wantTotal) in [ ("functions/548_memfree_fold_below_scalar_if_return_freed.blade", "total = 5300.0"); ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "total = 4300.0")
+                              // what a function returns: rows, arms, tuples, computed choices (G712, G715, G716, G963)
+                              ("memfree/689_returned_rows_and_arms_are_freed.blade", "total = 19467.0")
+                              ("memfree/691_nested_and_chosen_tuples_are_freed.blade", "total = 13595.5")
+                              ("memfree/693_computed_guards_and_choices_are_freed.blade", "total = 5290.0") ] do
      let name = $"""{rel.Substring(0, rel.IndexOf('_'))} (G54 slots): outstanding blocks do not grow with the call count (40 vs 4 steps, ASan)"""
      let path =
          [ Path.Combine(Directory.GetCurrentDirectory(), "tests", "corpus", rel)
@@ -1011,7 +1015,7 @@ let runCellEpilogueTests () : BlockResult =
      | None -> fail name "corpus file not found"
      | Some p ->
      let src40 = (let s = File.ReadAllText p in s.Substring(s.IndexOf '\n' + 1))
-     let src4 = src40.Replace("type Steps = Idx<40>", "type Steps = Idx<4>")
+     let src4 = src40.Replace("type Steps = Idx<40>", "type Steps = Idx<4>").Replace("type Trips = Idx<40>", "type Trips = Idx<4>")
      let outstanding (tag: string) (src: string) =
          use _m = pinEnv "BLADE_MEMCHECK" "1"
          match emitCpp { saxpySq with Name = tag; Source = src } tag with

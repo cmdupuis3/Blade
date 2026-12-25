@@ -1,0 +1,20 @@
+// TEST: A Lambda Stage Takes The Width Of Its Cells
+// Gap G818: `f <$> c` typed the lambda before the cells, so `x + 1.0` over
+// Float32 was Float64. It is the kernel of `method_for(c) <@> f`.
+let xs: Array<Float32 like Idx<3>> = [3.0, 1.0, 2.0]
+let ns: Array<Int32 like Idx<3>> = [3, 1, 2]
+type Codes = EnumIdx<[10, 20, 30]>
+let codes: Array<Codes like Idx<3>> = [30, 10, 20]
+let sorted = sort(xs, lambda(x) -> x)
+let a: Array<Float32 like Idx<3>> = (lambda(x) -> x + 1.0) <$> sorted |> compute
+let b: Array<Int32 like Idx<3>> = (lambda(n) -> n * 2) <$> ns |> compute
+let c: Array<Float32 like Idx<3>> = (lambda(x) -> x + 1.0) <$> ((lambda(x) -> x * 0.5) <$> xs) |> compute
+let d = (lambda(r) -> r + 1) <$> codes |> compute
+let e: Array<Float32 like Idx<3>> = object_for(<$>) <@> (lambda(x) -> x + 1.0, lambda(x) -> x * 0.5, xs) |> compute
+let f: Array<Float32 like Idx<3>> = (lambda(x) -> x + 1.0) <$> (method_for(xs) <@> lambda(x) -> x * 0.5) |> compute
+// EXPECT: a = [2.0, 3.0, 4.0]
+// EXPECT: b = [6, 2, 4]
+// EXPECT: c = [2.5, 1.5, 2.0]
+// EXPECT: d = [31, 11, 21]
+// EXPECT: e = [2.5, 1.5, 2.0]
+// EXPECT: f = [2.5, 1.5, 2.0]

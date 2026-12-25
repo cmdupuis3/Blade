@@ -1,0 +1,59 @@
+// TEST: Shared Type Variable Beside A Run-Time Length
+// ============================================================================
+// G534. `both(v: T^1, w: T^1)` names one type variable for two parameters, and
+// `T^1` fixes element type, rank and symmetry, never a length. Called with a
+// 3-array and an array whose length only the run knows, the callee was
+// specialized at the FIRST argument's length for both: `both(s3, d4)` folded 3
+// of d4's 4 cells, `both(s3, d2)` read past d2's end. Each parameter is walked
+// at its own length, in either order, through a generic callee, a recursive
+// one, a lambda, a tuple parameter, a pack, and beside a named axis.
+type Trio = Idx<3>
+Unit meters
+function total(row: T^1) -> T^0 = reduce(row, (+))
+function both(v: T^1, w: T^1) -> T^0 = total(v) * 100.0 + total(w)
+function outer(v: T^1, w: T^1) -> T^0 = both(w, v)
+function swap(v: T^1, w: T^1, n: Int64) -> T^0 = if n <= 0 then both(v, w) else swap(w, v, n - 1)
+function pair(t: (T^1, T^1)) -> T^0 = total(t[0]) * 100.0 + total(t[1])
+function pack(A: Poly<T^1>) -> T^0 = total(A[0]) * 100.0 + total(A[1])
+function three(u: T^1, v: T^1, w: T^1) -> T^0 = both(u, v) * 100.0 + total(w)
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n0 = reduce(Int64(mask(xs, lambda(x) -> x > 900.0)), (+))
+let n2 = reduce(Int64(mask(xs, lambda(x) -> x > 250.0)), (+))
+let n4 = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+let s3 = Float64([1.0, 2.0, 3.0])
+let s5 = Float64([1.0, 2.0, 3.0, 4.0, 5.0])
+let d2 = Float64(1..(n2 + 1)) |> compute
+let d4 = Float64(1..(n4 + 1)) |> compute
+let t3: Array<Float64 like Trio> = [1.0, 2.0, 3.0]
+let m3: Array<Float64<meters> like Idx<3>> = [1.0, 2.0, 3.0]
+let one: Float64<meters> = 1.0
+let m4 = d4 * one |> compute
+let longer = both(s3, d4)
+// EXPECT: longer = 610.0
+let shorter = both(s3, d2)
+// EXPECT: shorter = 603.0
+let first = both(d4, s3)
+// EXPECT: first = 1006.0
+let metres = both(m3, m4)
+// EXPECT: metres = 610.0
+let runtime = both(d4, d2)
+// EXPECT: runtime = 1003.0
+let fixed = both(s3, s5)
+// EXPECT: fixed = 615.0
+let through = outer(s3, d4)
+// EXPECT: through = 1006.0
+let again = swap(s3, d4, 1)
+// EXPECT: again = 1006.0
+let tupled = pair((s3, d4))
+// EXPECT: tupled = 610.0
+let packed = pack(s3, d4)
+// EXPECT: packed = 610.0
+let of3 = three(s3, d4, d2)
+// EXPECT: of3 = 61003.0
+let named = both(t3, d4)
+// EXPECT: named = 610.0
+let mixed = both(t3, s5)
+// EXPECT: mixed = 615.0
+let lam = lambda(a: T^1, b: T^1) -> total(a) * 100.0 + total(b)
+let bound = lam(s3, d4)
+// EXPECT: bound = 610.0

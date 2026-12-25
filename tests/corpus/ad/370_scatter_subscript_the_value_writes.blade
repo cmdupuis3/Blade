@@ -1,0 +1,21 @@
+// TEST: A Scatter Whose Value Writes What Its Subscript Reads
+// Gaps G799, G868. `a(k(0)) += step(x)` with `step` writing k: the cell is the one named
+// before the value ran. The derivative scattered into the other (19.0 for f = 31.0);
+// the subscript is bound ahead of the value now.
+import ad
+let mut k: Array<Int64 like Idx<1>> = [0]
+function step(q: Float64) -> Float64 = { k(0) = 1; q * q }
+function f(x: Array<Float64 like Idx<2>>) -> Float64 = {
+    let mut a: Array<Float64 like Idx<2>> = [1.0, 2.0]
+    a(k(0)) += step(x(0))
+    a(0) * a(0) + 3.0 * a(1)
+}
+let v = Float64([2.0, 2.0])
+let mut dr = Float64([0.0, 0.0])
+let r = ad.grad(f)(v, dr)
+k(0) = 0
+let t = ad.jvp(f)(v, [1.0, 0.0])
+// a(0) = 1 + 4 = 5: 25 + 6, and d/dx0 = 2 * 5 * 2 x0
+// EXPECT: r = 31.0
+// EXPECT: dr = [40.0, 0.0]
+// EXPECT: t = (31.0, 40.0)

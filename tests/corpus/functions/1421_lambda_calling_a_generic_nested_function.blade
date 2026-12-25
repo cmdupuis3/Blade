@@ -1,0 +1,25 @@
+// TEST: A Lambda Calls A Generic Nested Function That Captures
+// `step` is generic and reads its function's parameter `w`; each lambda calls an
+// instance of it, so each must be handed `w` (it was BL9002: the lambda still
+// captured the abstract `step`).
+type I = Idx<3>
+let a: Array<Float64 like I> = [1.5, 0.0, -2.0]
+function app(f: (Float64) -> Float64, v: Float64) -> Float64 = f(v)
+function folded(x: Array<Float64 like I>, w: Float64) -> Float64 = {
+    function step(p) = p * w
+    reduce(x, lambda(p: Float64, q: Float64) -> p + step(q))
+}
+function sorted(x: Array<Float64 like I>, w: Float64) -> Array<Float64 like I> = {
+    function step(p) = p * w
+    sort(x, lambda(p: Float64) -> step(p))
+}
+function passed(x: Array<Float64 like I>, w: Float64) -> Float64 = {
+    function step(p) = p * w
+    app(lambda(p: Float64) -> step(p), x(0))
+}
+let r1 = folded(a, 2.0)
+let r2 = sorted(a, -1.0)
+let r3 = passed(a, 2.0)
+// EXPECT: r1 = -2.5
+// EXPECT: r2 = [1.5, 0.0, -2.0]
+// EXPECT: r3 = 3.0

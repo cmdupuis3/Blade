@@ -37,7 +37,7 @@ let private cppOfSource (testName: string) (src: string) : Result<string, string
     try
         match lower src with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir testName))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 /// The multi-module twin. `lowerMultiSource` is the only door to a program with
@@ -46,7 +46,7 @@ let private cppOfModules (testName: string) (sources: (string * string) list) : 
     try
         match lowerMultiSource sources with
         | Error e -> Error ($"lower: {e}")
-        | Ok ir -> Ok (fst (CodeGen.genSelfContainedProgramFromIR ir testName))
+        | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
 // ---------------------------------------------------------------------------
@@ -138,6 +138,31 @@ let private emissionCases : (string * (string * string) list * string list * str
           + "let r = outer(A)\n") ],
        [ "rowsums_HM_"; "_shape_" ],
        [ "_double(Array<double, 2> x)" ])
+      // G809: the rows a map hands its lambda have the length of the array's
+      // last axis, so the generic the lambda calls is specialized at it.
+      ("generic_called_from_a_row_lambda_specializes",
+       [ ("Main",
+          "function tot(row: T^1) -> T^0 = reduce(row, (+))\n"
+          + "let m: Array<Float64 like Idx<3>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]\n"
+          + "let r = method_for(m) <@> lambda(a) -> tot(a) + 1.0 |> compute\n") ],
+       [ "tot_HM_"; "_shape___reduce_inferred_n" ],
+       [ "row.extents[0]" ])
+      // ...and array arithmetic is a loop of its own: `row + row` gets the copy, and one array's axis is not
+      // compared with itself when it runs.
+      ("elementwise_generic_specializes",
+       [ ("Main",
+          "function dbl(row: T^1) = row + row\n"
+          + "let x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\n"
+          + "let r = dbl(x)\n") ],
+       [ "// flat elementwise: 3 cells" ],
+       [ "row.extents[0]" ])
+      ("elementwise_generic_called_from_a_row_lambda_specializes",
+       [ ("Main",
+          "function dbl(row: T^1) = row + row\n"
+          + "let m: Array<Float64 like Idx<3>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]\n"
+          + "let r = method_for(m) <@> lambda(a) -> dbl(a) + 1.0 |> compute\n") ],
+       [ "// flat elementwise: 2 cells" ],
+       [ "row.extents[0]" ])
 
       // ---- Recursion ----
       // Self-recursive and SHAPE-PRESERVING: `a` is forwarded to the recursive
@@ -386,7 +411,7 @@ let private lambdaCloneCountOf (cpp: string) =
     cpp.Split('\n')
     |> Array.filter (fun l ->
         let l = l.Trim()
-        l.StartsWith "double __lambda_" && l.Contains "_shape_" && l.EndsWith "{")
+        l.StartsWith "static double __lambda_" && l.Contains "_shape_" && l.EndsWith "{")
     |> Array.length
 
 let private runLambdaCapCase (name: string) (envValue: string option) (expected: int) =

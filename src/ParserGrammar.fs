@@ -498,10 +498,11 @@ and parsePrimary (tokens: Token list) : ParseResult<Expr> =
     | Some (TokIdent name) ->
         let afterName = advance tokens
         match peek afterName with
-        | Some TokLBrace when not noStructLiteralCtx.Value ->
+        | Some TokLBrace when not noStructLiteralCtx.Value && (List.head afterName).Line = (List.head tokens).Line ->
             // Struct construction: Name { field1 = val1, ... }, suppressed in
             // for-in range headers (see noStructLiteralCtx). Widen the span
-            // to include the leading type name.
+            // to include the leading type name. A brace on a later line opens a
+            // block, a statement of its own (`let a = x`, then `{ .. }`; gap G1083).
             parseStructExpr name afterName >>= fun e remaining ->
             success { e with Span = rangeSpan tokens remaining } remaining
         | Some TokDot when not noStructLiteralCtx.Value
@@ -650,7 +651,7 @@ and parsePrimary (tokens: Token list) : ParseResult<Expr> =
     | Some (TokKeyword KwMask) ->
         advance tokens |> expect TokLParen >>= fun _ afterLParen ->
         parseExprImpl afterLParen >>= fun arr afterArr ->
-        expect TokComma afterArr >>= fun _ afterComma ->
+        expectNextArg "`mask` takes its predicate as a second argument: `mask(xs, lambda(x) -> x > 0.0)`." afterArr >>= fun _ afterComma ->
         parseExprImpl afterComma >>= fun pred afterPred ->
         expect TokRParen afterPred >>= fun _ remaining ->
         success (mkE tokens remaining (ExprMask (arr, pred))) remaining
@@ -658,7 +659,7 @@ and parsePrimary (tokens: Token list) : ParseResult<Expr> =
     | Some (TokKeyword KwCompound) ->
         advance tokens |> expect TokLParen >>= fun _ afterLParen ->
         parseExprImpl afterLParen >>= fun dense afterDense ->
-        expect TokComma afterDense >>= fun _ afterComma ->
+        expectNextArg "`compound` takes the mask of the cells to keep as a second argument: `compound(data, m)`, where `m` is a `mask(...)`." afterDense >>= fun _ afterComma ->
         parseExprImpl afterComma >>= fun mask afterMask ->
         expect TokRParen afterMask >>= fun _ remaining ->
         success (mkE tokens remaining (ExprCompound (dense, mask))) remaining
@@ -706,7 +707,7 @@ and parsePrimary (tokens: Token list) : ParseResult<Expr> =
     | Some (TokKeyword KwGroupBy) ->
         advance tokens |> expect TokLParen >>= fun _ afterLParen ->
         parseExprImpl afterLParen >>= fun vals afterVals ->
-        expect TokComma afterVals >>= fun _ afterComma ->
+        expectNextArg "`group_by` takes the grouping as a second argument: `group_by(vals, gk)` after `let gk = group_keys(keys)`." afterVals >>= fun _ afterComma ->
         parseExprImpl afterComma >>= fun keys afterKeys ->
         expect TokRParen afterKeys >>= fun _ remaining ->
         success (mkE tokens remaining (ExprGroupBy (vals, keys))) remaining
@@ -731,7 +732,7 @@ and parsePrimary (tokens: Token list) : ParseResult<Expr> =
     | Some (TokKeyword KwSort) ->
         advance tokens |> expect TokLParen >>= fun _ afterLParen ->
         parseExprImpl afterLParen >>= fun array afterArr ->
-        expect TokComma afterArr >>= fun _ afterComma ->
+        expectNextArg "`sort` takes its key as a second argument: `sort(v, lambda(x) -> x)` puts v in ascending order, `sort(v, lambda(x) -> -x)` in descending order. There is no form without a key." afterArr >>= fun _ afterComma ->
         parseExprImpl afterComma >>= fun key afterKey ->
         expect TokRParen afterKey >>= fun _ remaining ->
         success (mkE tokens remaining (ExprSort (array, key))) remaining
@@ -742,7 +743,7 @@ and parsePrimary (tokens: Token list) : ParseResult<Expr> =
     | Some (TokKeyword KwTranspose) ->
         advance tokens |> expect TokLParen >>= fun _ afterLParen ->
         parseExprImpl afterLParen >>= fun array afterArr ->
-        expect TokComma afterArr >>= fun _ afterComma ->
+        expectNextArg "`transpose` takes the two axes it swaps as a second argument: `transpose(A, [0, 1])`." afterArr >>= fun _ afterComma ->
         expect TokLBracket afterComma >>= fun _ afterLBrack ->
         (match peek afterLBrack with
          | Some (TokInt d1) ->
@@ -778,7 +779,7 @@ and parsePrimary (tokens: Token list) : ParseResult<Expr> =
     | Some (TokKeyword KwGram) ->
         advance tokens |> expect TokLParen >>= fun _ afterLParen ->
         parseExprImpl afterLParen >>= fun left afterLeft ->
-        expect TokComma afterLeft >>= fun _ afterComma ->
+        expectNextArg "`gram` takes two arrays, and the Gram matrix of one array names it twice: `gram(A, A)`." afterLeft >>= fun _ afterComma ->
         parseExprImpl afterComma >>= fun right afterRight ->
         expect TokRParen afterRight >>= fun _ remaining ->
         success (mkE tokens remaining (ExprGram (left, right))) remaining
@@ -1528,7 +1529,7 @@ and tryLeftOperandSection (tokens: Token list) : ParseResult<Expr> option =
 /// of the body -- copied into an escaping closure, and a reassigned local
 /// refused at the escape (BL4005), the same rules a hand-written lambda gets.
 and mkOperandSection (sp: Span) (binOp: BinOp) (operand: Expr) (operandOnLeft: bool) : Expr =
-    let pname = "__section_x"
+    let pname = sectionParameterName
     let parm : LambdaParam = { Name = pname; Type = None; Default = None; NameSpan = sp }
     let x = mkExpr sp (ExprVar pname)
     let body =

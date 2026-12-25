@@ -1,0 +1,16 @@
+// TEST: A DepIdx literal of tuples and computed cells
+// Gap G572: the dependent-index literal flattened its cells the same way, and
+// refused the same ones (BL7004).
+let r: Array<(Int64, Float64) like DepIdx<Idx<3>, lambda(i) -> Idx<3 - i>>> = [
+    [(1, 1.0), (2, 2.0), (3, 3.0)],
+    [(4, 4.0), (5, 5.0)],
+    [(6, 6.0)]
+]
+let a = r(1, 1)[0]
+let b = r(2, 0)[1]
+// EXPECT: a = 5
+// EXPECT: b = 6.0
+let x: Float64 = 2.0
+let c: Array<Float64 like DepIdx<Idx<2>, lambda(i) -> Idx<2 - i>>> = [[x, x + 1.0], [x * x]]
+let d = c(0, 1) + c(1, 0)
+// EXPECT: d = 7.0

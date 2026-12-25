@@ -1,0 +1,23 @@
+// TEST: A Name For A Compound Or Sparse Axis Is An Index Type
+// Found with G931: `type Kept = CompoundIdx<g>` (formalism 4.5) registered no index
+// type, so `range<Kept>` was BL3028.
+type R = Idx<4>
+let g: Array<Bool like R> = [true, false, true, true]
+type Kept = CompoundIdx<g>
+let static ks = [(0, 1), (2, 3)]
+type Listed = SparseIdx<ks>
+type Again = Listed
+let a = method_for(range<Kept>) <@> lambda(i) -> Int64(i) |> compute
+let b = method_for(range<Listed>) <@> lambda(i, j) -> Int64(i) * 10 + Int64(j) |> compute
+let c = method_for(range<Again>) <@> lambda(i, j) -> Int64(i) * Int64(j) |> compute
+let sa = reduce(a, (+), 0)
+let sb = reduce(b, (+), 0)
+let sc = reduce(c, (+), 0)
+let xs: Array<Float64 like R> = [1.0, 2.0, 3.0, 4.0]
+function total(ys: Array<Float64 like Kept>) = reduce(ys, (+), 0.0)
+let kept = compound(xs, g)
+let d = total(kept)
+// EXPECT: sa = 5
+// EXPECT: sb = 24
+// EXPECT: sc = 6
+// EXPECT: d = 8.0

@@ -77,8 +77,7 @@ let private knownFindingsK10b : (string * string * string) list =
       "src/EmitLlvm.fs", "forcePrivatePrereqs", "K10b-F11"
       "src/EmitLlvm.fs", "applyToArr", "K10b-F11"
       "src/EmitLlvm.fs", "forcePrivateOperandInputs/isMapCapture", "K10b-F12"
-      "src/EmitLlvm.fs", "forceComputeOperandsAtTop/resolve", "K10b-F14"
-      "src/EmitLlvm.fs", "deferredBindingIds/deferredValue", "K10b-F15" ]
+      "src/EmitLlvm.fs", "forceComputeOperandsAtTop/resolve", "K10b-F14" ]
 
 let private allKnownFindings = knownFindings @ knownFindingsK10b
 
@@ -93,7 +92,7 @@ let private categoryList = String.concat "|" categories
 let private heads : Set<string> =
     let cases = FSharpType.GetUnionCases(typeof<Blade.IR.IRExpr>) |> Array.map _.Name |> Set.ofArray
     Set.union cases
-        (Set.ofList [ "IRApp"; "CallOfNamed"; "IndexOfNamed"; "ReduceOfNamed"; "ProjOfNamed"; "NegIntLit"
+        (Set.ofList [ "IRApp"; "IRAssign"; "CallOfNamed"; "IndexOfNamed"; "ReduceOfNamed"; "ProjOfNamed"; "NegIntLit"
                       "ExprShape"; "BinderShape"; "CarriedType"; "TypeVia"; "IntValued" ])
 
 let private armRe = Regex(@"^(\s*)\|\s*(?:\(\s*)*(?:ValueSome\s*\(?\s*|Some\s*\(?\s*)?([A-Z]\w*)\b", RegexOptions.Compiled)

@@ -133,6 +133,16 @@ module Decisions =
         | null -> ()
         | l -> if not (l.Contains d) then l.Add d
 
+    /// The generator could not carry out the applied decision of `rule` on `subject`:
+    /// its record becomes a declined one, in its place.
+    let withdraw (rule: string) (subject: string) (why: string) (evidence: string list) =
+        match cell.Value with
+        | null -> ()
+        | l ->
+            for i in 0 .. l.Count - 1 do
+                if l[i].Rule = rule && l[i].Subject = subject && l[i].Outcome = Applied then
+                    l[i] <- { l[i] with Outcome = Declined why; Evidence = evidence }
+
     /// How many decisions are recorded so far (0 without a collector): a mark
     /// `rollback` cuts back to, for a speculative check whose result is
     /// discarded (TypeCheckInfer.checkUnderDeclaredLayout).

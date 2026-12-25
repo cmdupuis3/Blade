@@ -1,0 +1,27 @@
+// TEST: An array literal in an if arm takes the declared width
+// Gap G631: BL3001 before (each arm was read alone, as Float32 or Int32), and
+// BL7001 once the widths were spelled out.
+let n: Int64 = 1
+let xs: Array<Float64 like Idx<2>> = [7.0, 8.0]
+let a: Array<Float64 like Idx<2>> = if n > 0 then [0.1, 2.0] else [3.0, 4.0]
+let exact = a(0) == Float64(0.1)
+// EXPECT: exact = true
+let wide: Array<Int64 like Idx<2>> = if n > 0 then [1, 5000000000] else [2, 3]
+// EXPECT: wide = [1, 5000000000]
+let chain: Array<Float64 like Idx<2>> = if n > 1 then [1.0, 2.0] else if n > 0 then [3.0, 4.0] else [5.0, 6.0]
+// EXPECT: chain = [3.0, 4.0]
+// An arm that is a name, and a literal whose row is one.
+let named: Array<Float64 like Idx<2>> = if n > 1 then [1.0, 2.0] else xs
+// EXPECT: named = [7.0, 8.0]
+let rows: Array<Float64 like Idx<2>, Idx<2>> = if n > 0 then [xs, [1.0, 2.0]] else [[3.0, 4.0], [5.0, 6.0]]
+// EXPECT: rows = [[7.0, 8.0], [1.0, 2.0]]
+// An `if` inside a `match` arm, and a `match` inside an `if` arm.
+let inner_if: Array<Float64 like Idx<2>> = match n with
+    | 0 -> [1.0, 2.0]
+    | 1 -> if n > 5 then [3.0, 4.0] else [5.0, 6.0]
+    | _ -> xs
+// EXPECT: inner_if = [5.0, 6.0]
+let inner_match: Array<Float64 like Idx<2>> = if n > 0 then (match n with
+    | 0 -> [1.0, 2.0]
+    | _ -> [3.0, 4.0]) else xs
+// EXPECT: inner_match = [3.0, 4.0]

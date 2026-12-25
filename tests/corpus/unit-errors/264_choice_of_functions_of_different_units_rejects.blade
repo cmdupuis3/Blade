@@ -1,0 +1,9 @@
+// TEST: A Call Of One Of Two Functions Whose Results Differ In Unit (rejects)
+// ERROR: BL3006
+// Gap G1054: which of the two runs is known only at run time.
+Unit meters
+function dbl(v) = v * 2.0
+function sq(v) = v * v
+function pick(c: Bool) = if c then dbl else sq
+let q: Float64<meters> = 3.0
+let r = pick(q > 1.0 : meters)(q)

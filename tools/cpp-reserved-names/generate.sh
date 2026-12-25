@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Regenerates src/CppReservedNames.txt: the identifiers the C++ translation unit
+# Regenerates src/CppReservedNames.txt (on Linux src/CppReservedNames.linux.txt;
+# the compiler reads both): the identifiers the C++ translation unit
 # Blade emits can see that a user spelling must not take (gap G252). Run from
 # the repo root with the MSYS2 ucrt64 g++ first on PATH:
 #     bash -o igncr tools/cpp-reserved-names/generate.sh
+# On Linux: `bash tools/cpp-reserved-names/generate.sh` (g++, the OpenBLAS, LAPACKE and NetCDF headers).
 # (`-o igncr`: with core.autocrlf and no .gitattributes the checkout is CRLF,
 # which MSYS2 bash otherwise refuses.)
 # It writes a TU including every standard and runtime header the emitter can
@@ -16,6 +18,8 @@
 set -euo pipefail
 root=$(pwd)
 out="$root/src/CppReservedNames.txt"
+if [ "$(uname -s)" = Linux ]; then out="$root/src/CppReservedNames.linux.txt"; fi
+native() { if command -v cygpath >/dev/null; then cygpath -u "$1"; else echo "$1"; fi; }
 work=$(mktemp -d)
 cd "$work"
 std="cstdint cstdlib cstddef cstdio cstring cerrno cmath complex functional tuple variant string iostream
@@ -30,8 +34,8 @@ rt="nested_array_utilities.hpp nested_array_types.hpp orbit_wreath_utilities.hpp
 # spool program sees -- recorded in gap row G268) and the CUDA / MPI device headers.
 flags=(-std=c++17 -fopenmp -DBLADE_HAS_BLAS -DBLADE_HAS_LAPACK "-I$root/src/cpp")
 # The BLAS / LAPACK and NetCDF roots the emitter's own builds use (CLAUDE.md env table).
-if [ -n "${OPENBLAS_DIR:-}" ]; then flags+=("-I$(cygpath -u "$OPENBLAS_DIR")/include"); fi
-if [ -n "${NETCDF_DIR:-}" ]; then flags+=("-I$(cygpath -u "$NETCDF_DIR")/include"); fi
+if [ -n "${OPENBLAS_DIR:-}" ]; then flags+=("-I$(native "$OPENBLAS_DIR")/include"); fi
+if [ -n "${NETCDF_DIR:-}" ]; then flags+=("-I$(native "$NETCDF_DIR")/include"); fi
 : > tu.cpp
 skipped=""
 for h in $std; do echo "#include <$h>" > one.cpp
@@ -43,7 +47,7 @@ g++ "${flags[@]}" -fsyntax-only -fdump-lang-raw tu.cpp
 # The emitter's own preamble defines (TIME, TIME_DIFF, ...), `NAME(` for a function-like one.
 grep -ohE '"#define +[A-Za-z_][A-Za-z0-9_]*\(?' "$root"/src/*.fs "$root"/src/*/*.fs "$root"/src/*/*/*.fs 2>/dev/null \
   | sed -E 's/^"#define +//' | sort -u > emitter-macros.txt
-"${PYTHON:-python}" -I "$root/tools/cpp-reserved-names/extract.py" macros.txt $(ls *.raw | head -n 1) \
+"${PYTHON:-$(command -v python || command -v python3)}" -I "$root/tools/cpp-reserved-names/extract.py" macros.txt $(ls *.raw | head -n 1) \
   "$(g++ --version | head -n 1)" "$skipped" emitter-macros.txt > "$out"
 cd "$root"; rm -rf "$work"
 echo "wrote $out (skipped:$skipped)"

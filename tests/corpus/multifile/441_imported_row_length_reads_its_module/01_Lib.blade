@@ -1,0 +1,5 @@
+// TEST: An imported row length function reads the static of its own module
+// MODULE: Lib
+module Lib
+let static n: Int64 = 3
+static function tri_extent(i: Int64) -> Int64 = n - i

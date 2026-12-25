@@ -1,0 +1,21 @@
+// TEST: A Compound Array With Two Trailing Axes Is Read By Key
+// Gap G990: `B(2, 1, 1)` took its first trailing index for the cell's offset and
+// answered another cell (9, where the cell holds 11); then it was refused (BL7001).
+type R = Idx<3>
+type J = Idx<2>
+type K = Idx<4>
+let g: Array<Bool like R> = [true, false, true]
+let v = method_for(range<R, J, K>) <@> lambda(a, b, c) -> Int64(a) * 100 + Int64(b) * 10 + Int64(c) |> compute
+let B = compound(v, g)
+let y = B(2, 1, 1)
+let z = B(0, 1, 3)
+let row = B(2, 1)
+let total = reduce(B(2, 1), (+))
+let picked = method_for(range<K>) <@> lambda(c) -> B(2, 0, c) + B(0, 1, c) |> compute
+let same = reduce(method_for(range<J, K>) <@> lambda(b, c) -> Int64(B(2, b, c) == v(2, b, c)), (+), axes = 2)
+// EXPECT: y = 211
+// EXPECT: z = 13
+// EXPECT: row = [210, 211, 212, 213]
+// EXPECT: total = 846
+// EXPECT: picked = [210, 212, 214, 216]
+// EXPECT: same = 8

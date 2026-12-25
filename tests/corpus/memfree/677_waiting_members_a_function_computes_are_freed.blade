@@ -1,0 +1,53 @@
+// TEST: Memfree Computed Waiting Members Are Freed
+// A function that returns waiting maps computes them (formalism 10.2, gap G961), a map
+// of the module or a member of its own tuple, named once or twice: each is an array the
+// caller owns (gap G963).
+type Trips = Idx<40>
+type J = Idx<3>
+type A = Array<Float64 like J>
+function f(v: Float64) -> Float64 = v * 2.0
+function h(v: Float64) -> Float64 = v + 1.0
+let a: A = [1.0, 2.0, 3.0]
+let g = method_for(a) <@> f
+let q = method_for(a) <@> lambda(x) -> x + 1.0
+let both = (g, q)
+function maps() -> (A, A) = (g, q)
+function beside(k: Int64) -> (A, Float64) = (g, Float64(k))
+function computed() -> (A, A) = (g |> compute, q |> compute)
+function twice() -> (A, A) = (g, g)
+function of_module() -> (A, A) = both
+function pair(b: A) -> (A, A) = { let t = (method_for(b) <@> f, method_for(b) <@> h)
+    (t[1], t[0]) }
+function whole(b: A) -> (A, A) = { let t = (method_for(b) <@> f, method_for(b) <@> h)
+    let u = t
+    u }
+function captured(b: A, k: Int64) -> (A, A) = { let c = b * Float64(k) |> compute
+    let t = (method_for(b) <@> lambda(v) -> v + c(0), method_for(c) <@> h)
+    (t[0], t[1]) }
+function one(b: A) -> A = { let t = (method_for(b) <@> f, method_for(b) <@> h)
+    t[0] }
+function beside_stored(b: A) -> (A, A) = { let t = (method_for(b) <@> f, method_for(b) <@> h)
+    let s = t[1] |> compute
+    (s, t[0]) }
+function handed_on(b: A) = { let (x, y) = pair(b); (y, x) }
+function trip(k: Int64) -> Float64 = {
+    let (a1, a2) = maps()
+    let (b1, b2) = beside(k)
+    let (c1, c2) = computed()
+    let (d1, d2) = twice()
+    let (e1, e2) = of_module()
+    let (f1, f2) = pair(a)
+    let (g1, g2) = whole(a)
+    let (h1, h2) = captured(a, k)
+    let (i1, i2) = beside_stored(a)
+    let (j1, j2) = handed_on(a)
+    let first = a1(0) + a2(1) + b1(2) + b2 + c1(0) + c2(1) + d1(0) + d2(1) + e1(0) + e2(1)
+    first + f1(0) + f2(1) + g1(0) + g2(1) + h1(0) + h2(1) + i1(0) + i2(1) + j1(0) + j2(1) + one(a)(2)
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let first = [trip(0), trip(1)]
+let total = reduce(cells, (+))
+let still_there = reduce(g, (+)) + reduce(a, (+))
+// EXPECT: first = [57.0, 61.0]
+// EXPECT: total = 5400.0
+// EXPECT: still_there = 18.0

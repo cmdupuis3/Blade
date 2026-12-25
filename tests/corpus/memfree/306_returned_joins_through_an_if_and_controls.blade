@@ -1,0 +1,48 @@
+// TEST: A returned join chosen by an if is freed; shared and static tables stay
+// Gap G515, the part left: both arms of a returned `if` are calls that hand back
+// a join, so the caller owns the one that ran, its shape table included. The
+// controls own less: an arm that is a name, an array in both members of a tuple,
+// a join of literal lengths (its table is static) and one a module binding keeps.
+type Trips = Idx<40>
+type I = Idx<2>
+type J = Idx<4>
+type A = Array<Float64 like I>
+type B = Array<Float64 like J>
+let a: A = [1.0, 2.0]
+let mut kept: B = [0.0, 0.0, 0.0, 0.0]
+function span(n: Int64) = {
+    let r = Float64(0..n) * 0.5 |> compute
+    join(r, r, 0)
+}
+function chosen(c: Bool, n: Int64) = if c then span(n) else span(n + 1)
+function fixed(u: A) -> B = {
+    let j = join(u, u, 0)
+    j
+}
+function borrowed(c: Bool, u: B, v: A) -> B = {
+    let j: B = join(v, v, 0)
+    if c then j else u
+}
+function both(n: Int64) = {
+    let j = span(n)
+    (j, j)
+}
+function keeps(u: A) -> Float64 = {
+    let j: B = join(u, u, 0)
+    kept = j
+    reduce(j, (+))
+}
+function visit(k: Int64) -> Float64 = {
+    let x = chosen(k % 2 == 0, k % 5 + 1)
+    let y = fixed(a)
+    reduce(x, (+)) + reduce(y, (+))
+}
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> visit(Int64(k)), (+))
+let x = borrowed(false, kept, a)
+let y = borrowed(true, kept, a)
+let (p, q) = both(3)
+let s = keeps(a)
+let after = reduce(x, (+)) + reduce(y, (+)) + reduce(p, (+)) + reduce(q, (+)) + reduce(kept, (+))
+// EXPECT: total = 460.0
+// EXPECT: s = 6.0
+// EXPECT: after = 18.0

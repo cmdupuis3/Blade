@@ -22,6 +22,22 @@ open Blade.TypeLower
 open Blade.TypeCheckSupport
 open Blade.TypedBuilder
 
+/// The type of a value of the EnumIdx a type NAME names: an integer one's
+/// ordinal carrier, a string one's text. None when `name` is no EnumIdx.
+let enumValueTypeOf (env: TypeEnv) (name: string) : IRType option =
+    // (its IDENTITY, D11: an imported `R` is `Lib.R` however the module spells it)
+    let name = match lookupTypeDef name env with Some (TDIEnumIdx (ident, _, _, _)) -> ident | _ -> name
+    if (intEnumKeysOfTag env name).IsSome then Some (IRTIdxTagged (IRTScalar ETInt64, IRefNamed name))
+    elif (textEnumLabelsOfTag env name).IsSome then Some (IRTIdxTagged (IRTScalar ETString, IRefNamed name))
+    else None
+
+/// ...the same for an array's ELEMENT type, when its cells are such values.
+let enumValueTypeOfElem (env: TypeEnv) (elem: IRType) : IRType option =
+    match IR.stripUnits (env.Shared.Subst.Resolve elem) with
+    | IntTaggedIndex name when (intEnumKeysOfTag env name).IsSome -> enumValueTypeOf env name
+    | IRTIdxTagged (IRTScalar ETString, IRefNamed name) when (textEnumLabelsOfTag env name).IsSome -> enumValueTypeOf env name
+    | _ -> None
+
 /// R3 (deep review; the D2 ruling): a value of an INTEGER EnumIdx `R` is one
 /// of R's keys, represented as its POSITION. True when `t` is such a value
 /// (`R` itself, resolved through the substitution).
@@ -29,6 +45,36 @@ let rec intEnumValueType (env: TypeEnv) (t: IRType) : bool =
     match IR.stripUnits (env.Shared.Subst.Resolve t) with
     | IntTaggedIndex tag -> (intEnumKeysOfTag env tag).IsSome
     | _ -> false
+
+/// Is `t` a value of an integer EnumIdx whose keys are not its positions (one
+/// where the value held and the value meant differ), with the type's keys?
+and keyedEnumType (env: TypeEnv) (t: IRType) : (string * int64 list) option =
+    match IR.stripUnits (env.Shared.Subst.Resolve t) with
+    | IntTaggedIndex tag ->
+        intEnumKeysOfTag env tag |> Option.filter (keysArePositions >> not) |> Option.map (fun ks -> (tag, ks))
+    | _ -> None
+
+/// Would reading a value of type `have` as `want` read such a value as a
+/// `Nat<_>` integer INSIDE an array, a tuple or a function type? unify lets the
+/// wildcard meet any tag; only a scalar has a place to produce the written value.
+and wildcardHidesKeys (env: TypeEnv) (want: IRType) (have: IRType) : bool =
+    let rec hides (w: IRType) (h: IRType) =
+        match IR.stripUnits (env.Shared.Subst.Resolve w), IR.stripUnits (env.Shared.Subst.Resolve h) with
+        | ArrayElem wa, ArrayElem ha -> hides wa.ElemType ha.ElemType
+        | IRTTuple ws, IRTTuple hs when ws.Length = hs.Length -> List.exists2 hides ws hs
+        | FuncElem (ws, wr), FuncElem (hs, hr) when ws.Length = hs.Length ->
+            List.exists2 (fun a b -> hides a b || hides b a) (wr :: ws) (hr :: hs)
+        | IRTIdxTagged (_, IRefAny), _ -> (keyedEnumType env h).IsSome
+        | _ -> false
+    hides want have
+
+/// Does an operand hand its kernel such values: its element, or a coordinate
+/// of the range it is?
+and feedsEnumKeys (env: TypeEnv) (at: IRArrayType) : bool =
+    let cells =
+        if at.IsVirtual then at.IndexTypes |> List.collect (iterationComponentTypes env)
+        else [ at.ElemType ]
+    cells |> List.exists (fun t -> (keyedEnumType env t).IsSome)
 
 /// A typed value of an integer EnumIdx, OBSERVED: `Int64(t)`, the key (zonk
 /// reads it off the position). Anything else -- and a literal, whose R type
@@ -114,13 +160,27 @@ and enumKeyMapAst (env: TypeEnv) (e: Expr) : Expr =
 /// unconstrained (the `*`-fold escape hatch); a kernel whose form the walk
 /// cannot read (named function, captured value) is left alone.
 and reduceKernelUnitCheck (env: TypeEnv) (tKernel: TypedExpr) (elemTy: IRType) : TypeResult<unit> =
-    match IR.getUnits (env.Shared.Subst.Resolve elemTy) with
+    notePinnedParamUnits env (resolveTypedExpr env tKernel) [ elemTy; elemTy ]
+    foldKeepsUnit env Map.empty tKernel (IR.getUnits (env.Shared.Subst.Resolve elemTy))
+
+/// Does the fold kernel `tKernel` give back the unit of the cells it folds? Asked
+/// where the fold is typed, and again by the unit walk (kernelBodyUnits), where
+/// the cells' unit is one an enclosing parameter decides. `bound` holds what the
+/// walk knows of the names around it.
+and foldKeepsUnit (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (tKernel: TypedExpr) (cell: UnitSig option) : TypeResult<unit> =
+    match cell with
     | Some eu when not (Map.isEmpty (unitNormalize eu).Dims) ->
         let kernelUnits =
             match (resolveTypedExpr env tKernel).Kind with
             | TExprSection op -> Some (unitRulesForOp op (Some eu) (Some eu))
-            | TExprLambda info -> Some (kernelBodyUnits env Map.empty info.Body)
-            | _ -> None
+            | TExprLambda info ->
+                Some (kernelBodyUnits env (info.Params |> List.fold (fun m p -> Map.add p.VarId (Some eu) m) bound) info.Body)
+            // (a function by name, or the one a call passed: `fold((*), xs)`)
+            | _ ->
+                match calledUnits env bound tKernel [ None; None ] [ cell; cell ] with
+                | Ok (Some (Some u)) -> Some (Ok (Some u))
+                | Ok _ -> None
+                | Error e -> Some (Error e)
         match kernelUnits with
         | None -> Ok ()
         | Some computed ->
@@ -131,7 +191,7 @@ and reduceKernelUnitCheck (env: TypeEnv) (tKernel: TypedExpr) (elemTy: IRType) :
                     // typed at its element's signature, so a kernel that
                     // returned a different magnitude would mislabel the
                     // accumulator with no factor anywhere to fix it.
-                    | Some u -> unitCompatible u eu && unitSameScale u eu
+                    | Some u -> (unitCompatible u eu && unitSameScale u eu) || recordUnitDemand u eu
                     | None -> false
                 if preserves then Ok ()
                 else
@@ -175,6 +235,17 @@ and castOfLiteralOnly (env: TypeEnv) (span: Span) (target: ElemType) (tArg: Type
         nest tArg
 
 and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr) (tR: TypedExpr) (lRes: IRType) (rRes: IRType) (isZipOp: bool) : TypeResult<TypedExpr> =
+    // An exponent is a PURE NUMBER, and so is a base under an exponent that is no
+    // literal integer (pureNumberOperand; G773).
+    let resolved (t: TypedExpr) = env.Shared.Subst.Resolve t.Type
+    match op, IR.getUnits lRes, IR.getUnits rRes with
+    | OpCaret, lu, ru when (lu.IsSome || ru.IsSome) ->
+        pureNumberOperand env "the exponent of ^" ru tR |> Result.bind (fun tR ->
+        (if (staticPowExponent tR).IsSome then Ok tL else pureNumberOperand env "the base of ^" lu tL) |> Result.bind (fun tL ->
+        inferArithScalarAt env mode op tL tR (resolved tL) (resolved tR) isZipOp))
+    | _ -> inferArithScalarAt env mode op tL tR lRes rRes isZipOp
+
+and private inferArithScalarAt (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr) (tR: TypedExpr) (lRes: IRType) (rRes: IRType) (isZipOp: bool) : TypeResult<TypedExpr> =
     // (Literal width adaptation -- `a32 * 1.0` stays Float32, `i32 + 1`
     // is Int32 -- happened above, adaptLiteralOperands, in both
     // directions; this site also serves the array/scalar broadcast arm
@@ -204,7 +275,7 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
         if (literalOnlyElem env.Shared.Subst te).IsSome || (IR.getUnits (env.Shared.Subst.Resolve te.Type)).IsSome then None
         else
             match env.Shared.Subst.Resolve te.Type with
-            | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as t -> Some t
+            | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as t -> Some t
             | _ -> None
     if mode = Elementwise && (match op with OpAdd | OpSub | OpMul | OpDiv | OpMod -> true | _ -> false) then
         // Two open PARAMETERS of one lambda have ONE RANK, as the two
@@ -259,14 +330,14 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
         // as the base, so the exponent must not promote it.
         let concreteElem (t: IRType) =
             match IR.stripUnits (env.Shared.Subst.Resolve t) with
-            | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 as et) -> Some et
+            | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 as et) -> Some et
             | ArrayElem arr ->
                 (match IR.stripUnits (env.Shared.Subst.Resolve arr.ElemType) with
-                 | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 as et) -> Some et
+                 | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 as et) -> Some et
                  | _ -> None)
             | _ -> None
         match env.CurrentGenericObligations with
-        | Some acc when not env.InLambdaBody ->
+        | Some acc when typesDeclarationBody env ->
             (match genVar tL.Type, genVar tR.Type, concreteElem tL.Type with
              | Some b, Some e, _ when b <> e -> acc.Add(GOPowExponent (b, e))
              | None, Some e, Some be -> acc.Add(GOPowBase (e, be))
@@ -293,16 +364,19 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
         // scalar beside an array is the call's elementwise lift.
         (match op with
          | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpAnd | OpOr
-                when env.CurrentGenericObligations.IsSome && not env.InLambdaBody ->
+                when env.CurrentGenericObligations.IsSome && typesDeclarationBody env ->
              (match genVar tL.Type, genVar tR.Type with
               | Some a, Some b when a <> b
-                                   && (env.Shared.Subst.GetElemCast a).IsNone && (env.Shared.Subst.GetElemCast b).IsNone ->
+                                   && (env.Shared.Subst.GetElemCast a).IsNone && (env.Shared.Subst.GetElemCast b).IsNone
+                                   && not (recordOwnBesideEnclosing env op a b) ->
                   unify env.Shared.Subst (IRTInfer a) (IRTInfer b) |> ignore
               | _ -> ())
          | _ -> ())
         if isArithOp then
             match genVar tL.Type, genVar tR.Type with
-            | Some a, Some b when a <> b -> unify env.Shared.Subst (IRTInfer a) (IRTInfer b) |> ignore
+            | Some a, Some b when a <> b ->
+                if not (recordOwnBesideEnclosing env op a b) then
+                    unify env.Shared.Subst (IRTInfer a) (IRTInfer b) |> ignore
             | _ ->
             // Two generic variables the arm above cannot make one --
             // a caret `T^k` stands for its whole array, so `a + b`
@@ -317,11 +391,11 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
             // A variable a PARAMETER is declared as (CurrentSignature
             // ends with the return type, which is no argument).
             let paramTop (vid: int) =
-                let sigTys =
-                    env.CurrentSignature
-                    |> List.map (fun t -> env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits)
-                let paramTys = if sigTys.IsEmpty then [] else List.take (sigTys.Length - 1) sigTys
-                paramTys |> List.exists (fun t -> match t with IRTInfer r -> r = vid | _ -> false)
+                currentParamTypes env
+                |> List.exists (fun t ->
+                    match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
+                    | IRTInfer r -> r = vid
+                    | _ -> false)
             let anyGenVar (t: IRType) =
                 match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
                 | IRTInfer vid when env.Shared.Subst.IsPolymorphicId vid
@@ -349,6 +423,12 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
     let lArith, rArith =
         if mode = Outer then env.Shared.Subst.Resolve tL.Type, env.Shared.Subst.Resolve tR.Type
         else tL.Type, tR.Type
+    // An operand whose unit is still open: so is the result's (opUnitsAt), and the
+    // operand types go in without their units.
+    let openUnits = opUnitsAt env op tL tR
+    let lArith, rArith =
+        if openUnits.IsSome then IR.dropElemUnits (env.Shared.Subst.Resolve lArith), IR.dropElemUnits (env.Shared.Subst.Resolve rArith)
+        else lArith, rArith
     inferArithType env.Shared.Builder mode op lArith rArith (Some tR) |> Result.bind (fun resTy0 ->
         // (A mixed-elem-type op was refused above -- BL3020, the
         // mixing rule -- so no implicit conversion reaches here.)
@@ -434,8 +514,8 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
                 // body (a settled base, `Poly<Float64^1>`, gives a
                 // concrete head beside the call's open result).
                 let inPackBody =
-                    env.CurrentSignature
-                    |> List.exists (fun t -> (env.Shared.Subst.Resolve t).IsIRTPoly)
+                    env.CurrentSignature :: env.EnclosingSignatures
+                    |> List.exists (List.exists (fun t -> (env.Shared.Subst.Resolve t).IsIRTPoly))
                 if (openVar lArith).IsSome || (openVar rArith).IsSome then
                     if polyOpen lArith || polyOpen rArith || inPackBody then
                         match env.Shared.Subst.Fresh() with
@@ -451,6 +531,13 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
             | Some t -> t
             | None ->
             arithResultType env resTy0 op mode lRes rRes tL tR isZipOp
+        let resTy =
+            match openUnits, env.Shared.Subst.Resolve resTy with
+            // A variable known to be an array stays one: the intrinsics give a bare
+            // variable its shape, and it says "open" by itself (unitsStillOpen).
+            | Some _, (IRTInfer _ as v) when isKnownArrayVar env v -> v
+            | Some u, t -> IR.unitAnnotate t u
+            | None, _ -> resTy
         // A generic ELEMENT variable (an array parameter's cell, the
         // `reduce(row, (+))` of a `row: T^1`) beside a concrete real
         // scalar keeps the promotion rules' SCALAR result (`/ 2.0`
@@ -460,7 +547,7 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
         // Float64 slot (BL9002) -- so record what each call must keep
         // true (GOBroadcastElem, judged per instance); the mixing
         // rule's own GOPromotion refuses the integer instances.
-        (if mode = Elementwise && not env.InLambdaBody then
+        (if mode = Elementwise && typesDeclarationBody env then
             match env.CurrentGenericObligations, binOpMixName op, IR.stripUnits (env.Shared.Subst.Resolve resTy) with
             | Some acc, Some opName, IRTScalar result when op <> OpCaret && result <> ETBool ->
                 let elemVar (t: IRType) =
@@ -489,7 +576,8 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
         // no signature to aim at.
         let natural =
             match op with
-            | OpAdd | OpSub -> IR.getUnits (env.Shared.Subst.Resolve resTy)
+            | _ when openUnits.IsSome -> None
+            | OpAdd | OpSub | OpMod -> IR.getUnits (env.Shared.Subst.Resolve resTy)
             | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe ->
                 IR.getUnits (env.Shared.Subst.Resolve tL.Type)
             | _ -> None
@@ -508,7 +596,7 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
         | Some dst ->
             let ctx =
                 match op with
-                | OpAdd -> "addition" | OpSub -> "subtraction"
+                | OpAdd -> "addition" | OpSub -> "subtraction" | OpMod -> "remainder"
                 | _ -> "comparison"
             // The result now carries the magnitude actually computed
             // in, which is `dst` whenever an annotation redirected
@@ -516,11 +604,20 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
             // hours value as days. Comparisons keep resTy (Bool).
             let resTy' =
                 match op, env.Shared.Subst.Resolve resTy with
-                | (OpAdd | OpSub), IRTUnitAnnotated (inner, _) -> IRTUnitAnnotated (inner, dst)
+                | (OpAdd | OpSub | OpMod), IRTUnitAnnotated (inner, _) -> IRTUnitAnnotated (inner, dst)
                 | _ -> resTy
             convertScaleTo env ctx dst tL |> Result.bind (fun tL' ->
             convertScaleTo env ctx dst tR |> Result.map (fun tR' ->
                 mkTyped (TExprBinOp (mode, op, tL', tR')) resTy')))
+
+and isKnownArrayVar (env: TypeEnv) (t: IRType) : bool =
+    match IR.stripUnits t with
+    | IRTInfer vid ->
+        (match env.Shared.Subst.GetRankLowerBound vid, env.Shared.Subst.GetArityConstraint vid with
+         | Some k, _ when k >= 1 -> true
+         | _, Some k when k >= 1 -> true
+         | _ -> false)
+    | _ -> false
 
 and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode) (lRes: IRType) (rRes: IRType) (tL: TypedExpr) (tR: TypedExpr) (isZipOp: bool) : IRType =
     let unboundVar t = (IR.stripUnits t).IsIRTInfer
@@ -538,14 +635,7 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
     // (arity/031: `Array<double,1> * double` in g++). The
     // result is shaped like the var; its element stays the
     // var's (monomorphization substitutes it).
-    let knownArrayVar (t: IRType) =
-        match IR.stripUnits t with
-        | IRTInfer vid ->
-            (match env.Shared.Subst.GetRankLowerBound vid, env.Shared.Subst.GetArityConstraint vid with
-             | Some k, _ when k >= 1 -> true
-             | _, Some k when k >= 1 -> true
-             | _ -> false)
-        | _ -> false
+    let knownArrayVar = isKnownArrayVar env
     let isScalarTy (t: IRType) = (IR.stripUnits t).IsIRTScalar
     // A COMPARISON / LOGICAL op over a still-unshaped caret
     // var (`a > b` over two `T^1` parameters: neither side
@@ -585,6 +675,14 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
             | Some k, _ | None, Some k -> Some k
             | None, None -> None
         else None
+    // A nested function's own variable beside one of a declaration around it.
+    let ownOfNested =
+        match op, IR.stripUnits lRes, IR.stripUnits rRes with
+        | (OpAdd | OpSub | OpMul | OpDiv | OpMod), IRTInfer a, IRTInfer b
+                when mode = Elementwise && a <> b
+                     && env.Shared.Subst.IsPolymorphicId a && env.Shared.Subst.IsPolymorphicId b
+                     && (caretRank lRes).IsNone && (caretRank rRes).IsNone -> ownBesideEnclosing env a b
+        | _ -> None
     let abstractBoolArray (k: int) =
         let axes =
             List.init k (fun _ ->
@@ -595,6 +693,12 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
         mkArrayArrow axes (IRTScalar ETBool) None
     match deferredBoolRank with
     | Some k -> abstractBoolArray k
+    | None ->
+    match ownOfNested with
+    | Some v ->
+        (match IR.getUnits resTy0 with
+         | Some u -> IRTUnitAnnotated (IRTInfer v, u)
+         | None -> IRTInfer v)
     | None ->
     // A COMPARISON / LOGICAL op over a bare PARAMETER variable
     // (`function gt0(a: T^0, b: T^0) = a > b`; `T^0` is `T`,
@@ -615,16 +719,19 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
     // than truncated. Only a variable a PARAMETER is declared
     // as (or an element cast of one): an array's element var,
     // a caret `T^k` (deferredBoolRank above) and a lambda's
-    // own parameter keep their answers.
+    // own parameter keep their answers. A NESTED generic function
+    // is a declaration here (gap G800): typed one
+    // Bool, `{ let gt = lambda(z) -> z > 1.0; gt([0.5, 2.0]) }` was
+    // `true`, the test of an array's pointer.
     let genericBool =
-        if mode <> Elementwise || not isCmpOrLogical || env.InLambdaBody
+        if mode <> Elementwise || not isCmpOrLogical || not (typesDeclarationBody env)
            || env.CurrentGenericObligations.IsNone
            || IR.stripUnits resTy0 <> IRTScalar ETBool then None
         else
-            let sigTys =
-                env.CurrentSignature
-                |> List.map (fun t -> env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits)
-            let paramTys = if sigTys.IsEmpty then [] else List.take (sigTys.Length - 1) sigTys
+            let resolved (ts: IRType list) =
+                ts |> List.map (fun t -> env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits)
+            let sigTys = resolved env.CurrentSignature
+            let paramTys = resolved (currentParamTypes env)
             let isTop (vid: int) (t: IRType) = match t with IRTInfer r -> r = vid | _ -> false
             let paramTop (vid: int) =
                 List.exists (isTop vid) paramTys
@@ -644,8 +751,18 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
                 match IR.stripUnits (env.Shared.Subst.Resolve t) with
                 | IRTScalar _ | IRTNat _ | IRTIdxTagged _ -> true
                 | _ -> false
+            // ...and beside any other open value a nested function reads: a kernel's parameter
+            // it captures (`z > u`), whose operand decides it later, or one of the function
+            // around it.
+            let capturedOpen (t: IRType) =
+                match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
+                | IRTInfer vid when env.InNestedDeclaration && (env.Shared.Subst.GetArityConstraint vid).IsNone
+                                    && (env.Shared.Subst.GetLiteralDefault vid).IsNone -> Some vid
+                | _ -> None
             match openVar lRes, openVar rRes with
             | Some a, Some b -> Some (env.Shared.Subst.ElemBoolVar(a, b, ETBool))
+            | Some a, None when (capturedOpen rRes).IsSome -> Some (env.Shared.Subst.ElemBoolVar(a, (capturedOpen rRes).Value, ETBool))
+            | None, Some b when (capturedOpen lRes).IsSome -> Some (env.Shared.Subst.ElemBoolVar((capturedOpen lRes).Value, b, ETBool))
             | Some a, None when scalarSide rRes -> Some (env.Shared.Subst.ElemBoolVar(a, a, ETBool))
             | None, Some b when scalarSide lRes -> Some (env.Shared.Subst.ElemBoolVar(b, b, ETBool))
             | _ -> None
@@ -693,7 +810,7 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
             match op with
             | OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret -> true
             | _ -> false
-        if mode <> Elementwise || not isArithOp || env.InLambdaBody
+        if mode <> Elementwise || not isArithOp || not (typesDeclarationBody env)
            || env.CurrentGenericObligations.IsNone then None
         else
             // Only a variable a PARAMETER is declared as,
@@ -746,7 +863,7 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
                 | IRTScalar (ETFloat64 | ETFloat32 as et) -> Some et
                 // (not `^`: its integer exponent is legal with
                 // any base -- powpoly's GOPowExponent judges it)
-                | IRTScalar (ETInt64 | ETInt32 as et) when op <> OpCaret -> Some et
+                | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64 as et) when op <> OpCaret -> Some et
                 | _ -> None
             let isFloatLit (te: TypedExpr) = isNumericLiteralOperand te
             // A literal also follows an open scalar element or arrow-result
@@ -773,8 +890,8 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
         | None -> IRTInfer vid
     | None ->
     // G275 (2): a LITERAL-ONLY operand beside a still-OPEN plain
-    // variable (a let-bound lambda's own parameter, typed before
-    // its first call decides it) takes that variable's width
+    // variable (a lambda's own parameter, typed before its first
+    // call or its operand decides it) takes that variable's width
     // (formalism 2.4: the literal says the class, its partner
     // the width). adaptLiteralOperands keeps the literal at the
     // class's WIDE width as the representation (IRMono's
@@ -786,6 +903,13 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
     // parameter Float32 -- an implicit conversion of the body's
     // value. A partner of another class is the mixing rule's
     // (the post-zonk sweep refuses it).
+    // A kernel parameter whose operand's element is known (an element
+    // hint) takes a TYPED real partner in the same way where the pair
+    // keeps that element (gap G993): `v * one` over Complex128 cells is
+    // Complex128, not the Float64 of `one`, and `r * one` over the rows
+    // of a matrix is a row. The variable is its operand's UNIT too, which a
+    // partner with a unit changes (`t * w`): the caller marks that result's
+    // unit open (opUnitsAt), and the walk of the finished body decides it.
     let literalBesideOpen =
         let isArithOp =
             match op with
@@ -793,35 +917,46 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
             | _ -> false
         if (mode <> Elementwise && mode <> Outer) || not isArithOp then None
         else
-            let openPlain (t: IRType) =
-                match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
-                | IRTInfer v when not (env.Shared.Subst.IsPolymorphicId v)
-                                  && (env.Shared.Subst.GetLiteralDefault v).IsNone
-                                  && (env.Shared.Subst.GetElemCast v).IsNone
-                                  && (env.Shared.Subst.GetElemHint v).IsNone
-                                  && not (env.Shared.Subst.IsIndexDefault v)
-                                  && (env.Shared.Subst.GetArityConstraint v).IsNone
-                                  && (env.Shared.Subst.GetRankLowerBound v).IsNone
-                                  // a LET-BOUND lambda value's own
-                                  // parameter (a kernel lambda's is
-                                  // decided at its apply site, and a
-                                  // generic body's by its instance)
-                                  && (env.Shared.LetLambdaParamVars |> Seq.exists (fun p ->
-                                        match env.Shared.Subst.Resolve (IRTInfer p) |> IR.stripUnits with
-                                        | IRTInfer r -> r = v
-                                        | _ -> false)) -> Some v
-                | _ -> None
             // An integer or float literal (a COMPLEX literal makes
             // a real partner's result complex: not this rule).
             let literalOnly (te: TypedExpr) =
                 match literalOnlyElem env.Shared.Subst te with
                 | Some le -> litClassOf le = 0 || litClassOf le = 1
                 | None -> false
-            match openPlain tL.Type, literalOnly tR, openPlain tR.Type, literalOnly tL with
-            | Some v, true, _, _ -> Some v
+            let openPlain (literal: TypedExpr) (t: IRType) =
+                match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
+                | IRTInfer v when (env.Shared.Subst.GetLiteralDefault v).IsNone
+                                  && (env.Shared.Subst.GetElemCast v).IsNone
+                                  && not (env.Shared.Subst.IsIndexDefault v)
+                                  && (env.Shared.Subst.GetArityConstraint v).IsNone
+                                  && (env.Shared.Subst.GetRankLowerBound v).IsNone ->
+                    match env.Shared.Subst.GetElemHint v with
+                    | Some h -> if partnerKeepsElem env.Shared.Subst h literal then Some v else None
+                    | _ when hasNarrowHint env.Shared.Subst v || not (literalOnly literal) -> None
+                    | _ ->
+                    // a LET-BOUND lambda value's own parameter
+                    let ofLetLambda () =
+                        env.Shared.LetLambdaParamVars |> Seq.exists (fun p ->
+                            match env.Shared.Subst.Resolve (IRTInfer p) |> IR.stripUnits with
+                            | IRTInfer r -> r = v
+                            | _ -> false)
+                    // ...a generic value read in a lambda's body (`a(i) *
+                    // 0.5` over `a: T^1`): its width is the instance's (the
+                    // demand is recordGenericMixObligation's)
+                    if env.Shared.Subst.IsPolymorphicId v then (if env.InLambdaBody then Some v else None)
+                    // ...and any other open value there, a KERNEL's own
+                    // parameter (gap G807): its operand decides it at the
+                    // apply site. A FLOAT literal only: beside an integer one
+                    // the value may be an index, whose arithmetic is an Int64
+                    // and no index.
+                    elif ofLetLambda () || (env.InLambdaBody && literalOnlyElem env.Shared.Subst literal |> Option.exists (fun le -> litClassOf le = 1)) then Some v
+                    else None
+                | _ -> None
+            match openPlain tR tL.Type, openPlain tL tR.Type with
+            | Some v, _ -> Some v
             // (`^` is typed as its BASE: only an open base takes
             // the result; a literal base keeps its own width)
-            | _, _, Some v, true when op <> OpCaret -> Some v
+            | _, Some v when op <> OpCaret -> Some v
             | _ -> None
     match literalBesideOpen with
     | Some vid ->
@@ -894,14 +1029,16 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
 /// everything else (&&, ||, ...) drops units.
 and unitRulesForOp (op: BinOp) (lUnits: UnitSig option) (rUnits: UnitSig option) : TypeResult<UnitSig option> =
     match op with
-    | OpAdd | OpSub ->
+    // (a remainder is what is left of its LEFT operand, in the same unit: 7 m % 3 m
+    // is 1 m, and 7 m % 3 s is nothing; G840)
+    | OpAdd | OpSub | OpMod ->
         match lUnits, rUnits with
         | Some lu, Some ru ->
             // unitCompatible also demands NOMINAL agreement (same quantity,
             // or one side structural); unitJoin keeps whichever nominal is
             // present, so `speed + m/s-value` stays `speed`.
             if unitCompatible lu ru then Ok (Some (unitJoin lu ru))
-            else Error (UnitMismatch ((if op = OpAdd then "addition" else "subtraction"), ppUnitSig lu, ppUnitSig ru))
+            else Error (UnitMismatch ((match op with OpAdd -> "addition" | OpSub -> "subtraction" | _ -> "remainder"), ppUnitSig lu, ppUnitSig ru))
         | Some u, None | None, Some u -> Ok (Some u)
         | None, None -> Ok None
     | OpMul ->
@@ -912,7 +1049,7 @@ and unitRulesForOp (op: BinOp) (lUnits: UnitSig option) (rUnits: UnitSig option)
         | Some lu, Some ru -> Ok (Some (unitMul lu ru))
         | Some u, None | None, Some u -> Ok (Some { u with Nominal = None })
         | None, None -> Ok None
-    | OpDiv | OpMod ->
+    | OpDiv ->
         match lUnits, rUnits with
         | Some lu, Some ru -> Ok (Some (unitDiv lu ru))
         | Some u, None -> Ok (Some { u with Nominal = None })
@@ -977,7 +1114,7 @@ and unitRulesForOp (op: BinOp) (lUnits: UnitSig option) (rUnits: UnitSig option)
 /// static exponent", which the caller treats as a rejection, so the cap
 /// cannot silently drop a signature.
 and staticPowExponent (e: TypedExpr) : int option =
-    match e.Kind with
+    match (throughFixedLiteral e).Kind with
     | TExprLit (LitInt n) when n >= -1024L && n <= 1024L -> Some (int n)
     | TExprLit (LitFloat f) when System.Double.IsFinite f && f = floor f && abs f <= 1024.0 ->
         Some (int f)
@@ -1007,6 +1144,11 @@ and unitRulesForCaret (lUnits: UnitSig option) (rUnits: UnitSig option) (powExp:
         Error (UnitMismatch ("exponent of ^ (an exponent must be dimensionless)", "dimensionless", ppUnitSig ru))
     | None ->
         match dimensioned lUnits, powExp with
+        // A pure number with a magnitude (a percentage) has a magnitude after a
+        // whole power too; under any other exponent its caller converted it
+        // (pureNumberOperand).
+        | None, Some n when (match lUnits with Some s -> not (unitSameScale s unitDimensionless) | None -> false) ->
+            Ok (lUnits |> Option.map (fun lu -> unitPow lu n))
         | None, _ -> Ok None
         | Some lu, Some n -> Ok (Some (unitPow lu n))
         | Some lu, None ->
@@ -1038,8 +1180,14 @@ and unitRulesForOpWith (op: BinOp) (lUnits: UnitSig option) (rUnits: UnitSig opt
 and unitRulesForArrayOp (context: string) (op: BinOp) (lu: UnitSig option) (ru: UnitSig option) (rExpr: TypedExpr option) : TypeResult<UnitSig option> =
     let scaleGuard =
         match op, lu, ru with
-        | (OpAdd | OpSub | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some a, Some b
+        | (OpAdd | OpSub | OpMod | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some a, Some b
                 when unitCompatible a b -> requireSameScale context a b
+        // An operand that must be a PURE number cannot be converted here either.
+        | OpCaret, _, Some b when isScaledNumber b -> requireSameScale context unitDimensionless b
+        | OpCaret, Some a, _ when isScaledNumber a && (rExpr |> Option.bind staticPowExponent).IsNone ->
+            requireSameScale context unitDimensionless a
+        | OpMath2 name, Some s, _ | OpMath2 name, _, Some s when name <> "atan2" && isScaledNumber s ->
+            requireSameScale context unitDimensionless s
         | _ -> Ok ()
     scaleGuard |> Result.bind (fun () -> unitRulesForOpWith op lu ru rExpr)
 
@@ -1084,11 +1232,12 @@ and convertScaleTo (env: TypeEnv) (context: string) (dst: UnitSig) (t: TypedExpr
                 context (ppUnitSig src) (ppUnitSig dst) (ppUnitScale (unitConversionFactor src dst))))
     | Some src when unitCompatible src dst && not (unitSameScale src dst) ->
         let factor = unitConversionFactor src dst
-        let scaled et lit =
-            Ok (mkTyped (TExprBinOp (Elementwise, OpMul, t, mkTyped (TExprLit lit) (IRTScalar et)))
+        let scaledAs litEt et lit =
+            Ok (mkTyped (TExprBinOp (Elementwise, OpMul, t, mkTyped (TExprLit lit) (IRTScalar litEt)))
                         (IRTUnitAnnotated (IRTScalar et, dst)))
+        let scaled et lit = scaledAs et et lit
         match IR.stripUnits resolved with
-        | IRTScalar ((ETInt32 | ETInt64) as et) ->
+        | IRTScalar ((ETInt32 | ETInt64 | ETNat32 | ETNat64) as et) ->
             let exact =
                 factor.Den.IsOne && Map.isEmpty factor.Consts
                 && abs factor.Num <= bigint System.Int64.MaxValue
@@ -1098,10 +1247,36 @@ and convertScaleTo (env: TypeEnv) (context: string) (dst: UnitSig) (t: TypedExpr
                         "converting %s to %s in %s would scale an integer by %s, which is not a whole number; use a float element type, or annotate the result as %s"
                         (ppUnitSig src) (ppUnitSig dst) context (ppUnitScale factor) (ppUnitSig src)))
         | IRTScalar ((ETFloat32 | ETFloat64) as et) -> scaled et (LitFloat (scaleToFloat factor))
+        // A complex value is scaled by a real factor of its component width.
+        | IRTScalar (ETComplex64 as et) -> scaledAs ETFloat32 et (LitFloat (scaleToFloat factor))
+        | IRTScalar (ETComplex128 as et) -> scaledAs ETFloat64 et (LitFloat (scaleToFloat factor))
         | other ->
             Error (UnitMagnitudeErr (sprintf
                     "%s relates %s and %s, which differ by the factor %s, but a %s value cannot carry a unit conversion"
                     context (ppUnitSig src) (ppUnitSig dst) (ppUnitScale factor) (IRPrint.ppIRType other)))
+    | _ -> Ok t
+
+/// A dimensionless signature with a magnitude: km / meter, percent, degree.
+and isScaledNumber (s: UnitSig) : bool =
+    (unitNormalize s).Dims.IsEmpty && not (unitSameScale s unitDimensionless)
+
+/// The operand of a function that is defined on PURE NUMBERS (`exp`, `sin`,
+/// `floor`, an exponent, ...): a dimensionless value that carries a magnitude --
+/// km / meter, a percentage, an angle in degrees -- is converted to magnitude 1
+/// (formalism 2.4; G773). A dimensioned one is left for the caller's rule to
+/// refuse. `u` is the value's signature, which its type may not carry yet.
+and pureNumberOperand (env: TypeEnv) (context: string) (u: UnitSig option) (t: TypedExpr) : TypeResult<TypedExpr> =
+    match u with
+    | Some s when isScaledNumber s ->
+        let bare = IR.stripUnits (env.Shared.Subst.Resolve t.Type)
+        let at (et: IRType) = IRTUnitAnnotated (et, { s with Nominal = None })
+        // An integer has no fractional factor to scale by, and these functions
+        // read it as a Float64 anyway.
+        let t =
+            match bare with
+            | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> mkTyped (TExprUnaryOp (OpCast "Float64", { t with Type = at bare })) (at (IRTScalar ETFloat64))
+            | _ -> { t with Type = at bare }
+        convertScaleTo env context unitDimensionless t
     | _ -> Ok t
 
 /// Reject a magnitude difference at a seam that does NOT yet insert a
@@ -1124,16 +1299,27 @@ and requireSameScale (context: string) (expected: UnitSig) (actual: UnitSig) : T
 /// comparisons produce Bool elements, and `^` over a dimensionless base
 /// has no signature to stamp (a dimensioned base either composes through
 /// unitPow or rejects; see unitRulesForCaret).
+/// The map INSIDE is stamped too: a fold takes the `|> compute` off its operand
+/// and reads the map's own output type, which held the kernel's unit without
+/// its parameter's -- `reduce(d * t, (+))` over metres and seconds was in
+/// seconds, and `reduce(km * 2.0, (+)) + metres` added bare numbers (gap G1093).
 and stampElemUnits env (resUnits: UnitSig option) (t: TypedExpr) : TypedExpr =
-    match env.Shared.Subst.Resolve t.Type with
-    | ArrayElem arr ->
-        let bare = IR.stripUnits arr.ElemType
-        let elem =
-            match resUnits with
-            | Some u -> IRTUnitAnnotated (bare, u)
-            | None -> bare
-        { t with Type = mkArrayLike { arr with ElemType = elem } }
-    | _ -> t
+    let stamped (ty: IRType) =
+        match env.Shared.Subst.Resolve ty with
+        | ArrayElem arr ->
+            let bare = IR.stripUnits arr.ElemType
+            let elem =
+                match resUnits with
+                | Some u -> IRTUnitAnnotated (bare, u)
+                | None -> bare
+            mkArrayLike { arr with ElemType = elem }
+        | _ -> ty
+    let kind =
+        match t.Kind with
+        | TExprCompute inner -> TExprCompute (stampElemUnits env resUnits inner)
+        | TExprApply info -> TExprApply { info with OutputType = stamped info.OutputType }
+        | kind -> kind
+    { t with Kind = kind; Type = stamped t.Type }
 
 /// Unit rules for the unary and math-intrinsic ops, shared by
 /// scalar-position intrinsic inference and the kernel-body walk. Split by
@@ -1206,6 +1392,109 @@ and unitRulesForUnaryOp (op: UnaryOp) (u: UnitSig option) : TypeResult<UnitSig o
         requireDimensionless
             $"{name}() argument (a transcendental sums powers of its argument, so it is defined only on dimensionless values; divide by a reference quantity first)"
 
+/// A factor `convertScaleTo` put in: the value, and the unit it was converted
+/// into. Its literal has no span, where a factor the user wrote has one.
+and unitConversionOf (e: TypedExpr) : (TypedExpr * UnitSig) option =
+    match e.Kind with
+    | TExprBinOp (Elementwise, OpMul, inner, { Kind = TExprLit _; Span = s }) when s.StartLine = 0 ->
+        (match IR.getUnits e.Type, IR.getUnits inner.Type with
+         | Some dst, Some src when unitCompatible src dst && not (unitSameScale src dst) -> Some (inner, dst)
+         | _ -> None)
+    | _ -> None
+
+/// An ascribed value as it was before its written type: a variable's own type is
+/// no longer on its node, so the walk reads its unit off the binding.
+and withoutAscription (env: TypeEnv) (e: TypedExpr) : TypedExpr =
+    { e with IdentityBoundary = false; Type = IR.stripUnits (env.Shared.Subst.Resolve e.Type) }
+
+/// The unit of a field read or a tuple projection, off the value it is read from:
+/// the read may have been typed, or pinned, while that value was open.
+and projectionUnits (env: TypeEnv) (e: TypedExpr) : UnitSig option =
+    let resolve = env.Shared.Subst.Resolve
+    let declared =
+        match e.Kind with
+        | TExprField (value, field, _) ->
+            (match IR.stripUnits (resolve value.Type) with
+             | IRTNamed typeName ->
+                 (match lookupTypeDef typeName env with
+                  | Some (TDIStruct (_, _, fields, _)) ->
+                      fields |> List.tryPick (fun (n, t) -> if n = field then IR.getUnits (resolve t) else None)
+                  | _ -> None)
+             | _ -> None)
+        | TExprTupleIndex (value, { Kind = TExprLit (LitInt k) }) ->
+            (match IR.stripUnits (resolve value.Type) with
+             | IRTTuple parts -> List.tryItem (int k) parts |> Option.bind (fun t -> IR.getUnits (resolve t))
+             | _ -> None)
+        | _ -> None
+    declared |> Option.orElseWith (fun () -> IR.getUnits (resolve e.Type))
+
+/// The unit a WRITTEN type gives a value whose own unit the walk computed as
+/// `computed`: the written one. A bare written type drops the unit; another
+/// dimension is refused.
+and ascribedUnits (env: TypeEnv) (written: IRType) (computed: UnitSig option) : TypeResult<UnitSig option> =
+    let declared =
+        match env.Shared.Subst.Resolve written with
+        | ArrayElem at -> IR.getUnits at.ElemType
+        | t -> IR.getUnits t
+    match declared, computed with
+    | Some d, Some c when not (unitCompatible d c) ->
+        if recordUnitDemand d c then Ok declared
+        else Error (UnitMismatch ("assignment", ppUnitSig d, ppUnitSig c))
+    | _ -> Ok declared
+
+/// `fma(a, b, c)` has the unit rule of `a * b + c`.
+and fmaUnits (a: UnitSig option) (b: UnitSig option) (c: UnitSig option) : TypeResult<UnitSig option> =
+    unitRulesForOp OpMul a b |> Result.bind (fun product ->
+        match product, c with
+        | Some p, Some u when not (unitCompatible p u) ->
+            Error (UnitMismatch ("fma(a, b, c), which is a * b + c (the product and the addend)", ppUnitSig p, ppUnitSig u))
+        | _ -> unitRulesForOp OpAdd product c)
+
+/// The unit of `l op r` where the operator is typed, when only a later application
+/// decides it: Some unitOpen, never the known operand's unit alone (G838, G839). The
+/// walk of the finished body (kernelBodyUnits) asks the unit rules. None: the rules
+/// answer here -- or no operand carries a unit, and the type, a parameter's variable
+/// or a bare number, says all there is.
+and opUnitsAt (env: TypeEnv) (op: BinOp) (tL: TypedExpr) (tR: TypedExpr) : UnitSig option =
+    match op with
+    | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpAnd | OpOr | OpMath2 _ -> None
+    | _ ->
+        let carried = [ tL; tR ] |> List.choose (fun t -> carriedUnits env t.Type)
+        if not carried.IsEmpty && (carried |> List.exists (_.Open) || unitsStillOpen env tL || unitsStillOpen env tR)
+        then Some unitOpen
+        else None
+
+/// `complex(re, im)` at one width. The two parts are one value of one unit
+/// (G774): the imaginary part is converted into the real part's scale, as the
+/// right operand of `+` is.
+and complexOfParts (env: TypeEnv) (unitsOpen: bool) (width: ElemType) (re: TypedExpr) (im: TypedExpr) : TypeResult<TypedExpr> =
+    let unitsOf (t: TypedExpr) = IR.getUnits (env.Shared.Subst.Resolve t.Type)
+    let node (units: UnitSig option) (im: TypedExpr) =
+        let bare = IRTScalar width
+        mkTyped (TExprComplexLit (re, im)) (match units with Some u -> IRTUnitAnnotated (bare, u) | None -> bare)
+    if unitsOpen then Ok (node None im)
+    else
+        match unitsOf re, unitsOf im with
+        | None, u | u, None -> Ok (node u im)
+        | Some u, Some _ -> convertScaleTo env "the two parts of complex(re, im)" u im |> Result.map (node (Some u))
+
+/// The unit of two values of which the program takes one (or fills one array).
+and joinBranchUnits (context: string) (a: UnitSig option) (b: UnitSig option) : TypeResult<UnitSig option> =
+    match a, b with
+    | Some ua, Some ub when (not (unitCompatible ua ub) || not (unitSameScale ua ub))
+                            && recordUnitDemand ua ub ->
+        // Probe run: the branches must agree for the CALL's units.
+        Ok (Some ua)
+    | Some ua, Some ub ->
+        if not (unitCompatible ua ub) then Error (UnitMismatch (context, ppUnitSig ua, ppUnitSig ub))
+        // The walk RECOMPUTES signatures over an already-typed kernel
+        // body; it rewrites nothing, so a magnitude difference between
+        // branches has no place to put a factor.
+        elif not (unitSameScale ua ub) then requireSameScale context ua ub |> Result.map (fun () -> None)
+        else Ok (Some (unitJoin ua ub))
+    | Some u, None | None, Some u -> Ok (Some u)
+    | None, None -> Ok None
+
 /// Unit-only second pass over a KERNEL BODY, run by buildApplyInfo after
 /// parameter unification has bound the parameter types. The body was
 /// type-inferred while its params were still unresolved inference
@@ -1218,40 +1507,65 @@ and unitRulesForUnaryOp (op: UnaryOp) (u: UnitSig option) : TypeResult<UnitSig o
 /// var types are as stale as the intermediate nodes). Constructs the walk
 /// doesn't model return None (no claim) -- only op rules error.
 and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedExpr) : TypeResult<UnitSig option> =
-    let combineBranches context (a: UnitSig option) (b: UnitSig option) =
-        match a, b with
-        | Some ua, Some ub when (not (unitCompatible ua ub) || not (unitSameScale ua ub))
-                                && recordProbeEquality ua ub ->
-            // Probe run: the branches must agree for the CALL's units.
-            Ok (Some ua)
-        | Some ua, Some ub ->
-            if not (unitCompatible ua ub) then Error (UnitMismatch (context, ppUnitSig ua, ppUnitSig ub))
-            // This walk RECOMPUTES signatures over an already-typed kernel
-            // body; it rewrites nothing, so a magnitude difference between
-            // branches has no place to put a factor.
-            elif not (unitSameScale ua ub) then requireSameScale context ua ub |> Result.map (fun () -> None)
-            else Ok (Some (unitJoin ua ub))
-        | Some u, None | None, Some u -> Ok (Some u)
-        | None, None -> Ok None
-    let ofType (t: IRType) = IR.getUnits (env.Shared.Subst.Resolve t)
-    let elemOfType (t: IRType) =
-        match env.Shared.Subst.Resolve t with
-        | ArrayElem at -> IR.getUnits at.ElemType
-        | resolved -> IR.getUnits resolved
+    let combineBranches = joinBranchUnits
+    // (a unit the first pass left open is what this walk is for)
+    let elemOfType (t: IRType) = carriedUnits env t |> Option.filter (fun u -> not u.Open)
+    // The unit of the cells of `arr`, whose walk gave `walked`. (The type of a kernel
+    // parameter that shares its variable with another may carry the OTHER's unit:
+    // PinnedParamUnits, G945.)
+    let cellsOf (arr: TypedExpr) (walked: UnitSig option) =
+        match arr.Kind with
+        | TExprVar (_, id, _) when env.Shared.PinnedParamUnits.ContainsKey id -> walked
+        | _ -> walked |> Option.orElse (elemOfType arr.Type)
     // Walk a subtree only for its ERRORS (mismatched ops inside call args,
     // assignment right-hand sides, conditions), discarding the signature.
     let errorsOnly sub = kernelBodyUnits env bound sub |> Result.map ignore
+    let childrenOf (parts: TypedExpr list) =
+        parts |> List.fold (fun acc part -> acc |> Result.bind (fun () -> errorsOnly part)) (Ok ())
+    let productUnits (factors: TypedExpr list) =
+        factors |> List.fold (fun acc factor ->
+            acc |> Result.bind (fun (sofar: UnitSig option) ->
+                kernelBodyUnits env bound factor |> Result.bind (unitRulesForOp OpMul sofar))) (Ok None)
+    // What a variable is given has its unit; another scale is converted by the
+    // settled body (TypeCheckUnitSettle), which a differentiated body cannot.
+    let assignmentUnits (target: TypedExpr) (value: TypedExpr) =
+        kernelBodyUnits env bound target |> Result.bind (fun tu ->
+        kernelBodyUnits env bound value |> Result.bind (fun vu ->
+            match tu, vu with
+            | Some t, Some v when not (unitCompatible t v) || not (unitSameScale t v) ->
+                if recordUnitDemand t v then Ok ()
+                elif not (unitCompatible t v) then Error (UnitMismatch ("assignment", ppUnitSig t, ppUnitSig v))
+                elif Blade.Constraints.inAdBody () then requireSameScale "assignment" t v
+                else Ok ()
+            | _ -> Ok ()))
     match e.Kind with
-    | TExprLit _ | TExprComplexLit _ -> Ok None
+    // An ascription `(e : Float64<meter>)` of a scalar has the written unit.
+    | _ when e.IdentityBoundary && (IR.stripUnits (env.Shared.Subst.Resolve e.Type)).IsIRTScalar ->
+        kernelBodyUnits env bound (withoutAscription env e) |> Result.bind (ascribedUnits env e.Type)
+    // (`let q = 2.0 : m` keeps the ascription in the literal's own type; a unit that
+    // came to the literal through its variable, from the value beside it, is not its own.)
+    | TExprLit _ when e.Type.IsIRTInfer -> Ok None
+    | TExprLit _ -> Ok (IR.getUnits (env.Shared.Subst.Resolve e.Type))
+    | TExprComplexLit (re, im) ->
+        kernelBodyUnits env bound re |> Result.bind (fun ru ->
+        kernelBodyUnits env bound im |> Result.bind (fun iu ->
+        match ru, iu with
+        | Some r, Some i when unitCompatible r i -> Ok ru
+        | _ -> combineBranches "the two parts of complex(re, im)" ru iu))
+    | _ when (unitConversionOf e).IsSome ->
+        let inner, dst = (unitConversionOf e).Value
+        errorsOnly inner |> Result.map (fun () -> Some dst)
     | TExprFma (a, b, c) ->
-        // Dimensionless by construction (inference checks all three against
-        // plain Float64); walk the operands for their own errors only.
-        errorsOnly a |> Result.bind (fun () -> errorsOnly b)
-                     |> Result.bind (fun () -> errorsOnly c)
-                     |> Result.map (fun () -> None)
+        kernelBodyUnits env bound a |> Result.bind (fun ua ->
+        kernelBodyUnits env bound b |> Result.bind (fun ub ->
+        kernelBodyUnits env bound c |> Result.bind (fun uc ->
+        match fmaUnits ua ub uc, unitRulesForOp OpMul ua ub, uc with
+        | Error _, Ok (Some p), Some u when recordUnitDemand p u -> Ok (Some p)
+        | r, _, _ -> r)))
     | TExprVar (_, varId, _) ->
         match Map.tryFind varId bound with
         | Some u -> Ok u
+        | None when env.Shared.PinnedParamUnits.ContainsKey varId -> Ok env.Shared.PinnedParamUnits[varId]
         // ELEMENT-aware, like the TExprIndex / TExprReduce arms below: an
         // ARRAY-typed var carries no TOP-level annotation (`getUnits` only
         // reads IRTUnitAnnotated), so `ofType` reported None for one and a
@@ -1259,122 +1573,132 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
         // operand's signature -- `let wt = w * ts` computed 1/day instead of
         // 1/day * day = dimensionless, and a nested `sin <@> wt` then
         // rejected on the param's own unit. A kernel body reads an array
-        // elementwise, so the element signature is the right claim.
-        | None -> Ok (elemOfType e.Type)
+        // elementwise, so the element signature is the right claim. (What
+        // depends on a parameter of an enclosing lambda, open while that lambda is
+        // typed, is unitOpen: no rule judges it before that lambda's own walk.)
+        | None -> Ok (argumentUnit env e)
+    // Two tuples compare member by member, and nothing there converts.
+    | TExprBinOp (_, (OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), l, r) when (env.Shared.Subst.Resolve l.Type).IsIRTTuple ->
+        let members (t: TypedExpr) =
+            errorsOnly t |> Result.bind (fun () -> tupleUnits env bound t |> Result.map (orWritten env t.Type >> Some))
+        members l |> Result.bind (fun lt ->
+        members r |> Result.bind (fun rt -> joinTrees "a comparison of tuples" [ lt; rt ] |> Result.map (fun _ -> None)))
     | TExprBinOp (_, op, l, r) ->
         kernelBodyUnits env bound l |> Result.bind (fun lu ->
         kernelBodyUnits env bound r |> Result.bind (fun ru ->
         match unitRulesForOpWith op lu ru (Some r), op, lu, ru with
-        // Probe run (funcUnitTransform): an equality op between two
+        // While a scheme is computed (recordUnitScheme): an equality op between two
         // probe-dependent signatures is an EQUATION the call must satisfy,
         // not a failure of the body -- record it and carry on.
-        | Error _, (OpAdd | OpSub | OpMod), Some a, Some b when recordProbeEquality a b -> Ok (Some a)
+        | Error _, (OpAdd | OpSub | OpMod), Some a, Some b when recordUnitDemand a b -> Ok (Some a)
         | Error _, (OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpMath2 "atan2"), Some a, Some b
-            when recordProbeEquality a b -> Ok None
+            when recordUnitDemand a b -> Ok None
+        // A logarithm's two operands are each dimensionless at the call.
+        | Error _, OpMath2 _, _, _
+            when [ lu; ru ] |> List.choose id
+                 |> List.forall (fun u -> (unitNormalize u).Dims.IsEmpty || recordUnitDemand u unitDimensionless) -> Ok None
+        // Two scales of one unit: the settled body converts the right operand
+        // (TypeCheckUnitSettle), which a differentiated body cannot.
+        | Ok _, (OpAdd | OpSub | OpMod | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some a, Some b
+            when unitCompatible a b && not (unitSameScale a b) && Blade.Constraints.inAdBody () ->
+            requireSameScale "an operator inside a differentiated body" a b |> Result.map (fun () -> None)
         | res, _, _, _ -> res))
     | TExprUnaryOp (op, inner) ->
         kernelBodyUnits env bound inner |> Result.bind (fun u ->
             match unitRulesForUnaryOp op u, op, u with
             // A transcendental of a probe-dependent value: the argument must
             // be dimensionless at the call.
-            | Error _, OpMath name, Some s when name <> "sqrt" && recordProbeEquality s unitDimensionless -> Ok None
+            | Error e, OpMath "sqrt", Some s -> unitRootOrDemand s |> Option.map (Some >> Ok) |> Option.defaultValue (Error e)
+            | Error _, OpMath _, Some s when recordUnitDemand s unitDimensionless -> Ok None
             | res, _, _ -> res)
     | TExprIf (cond, thenBr, elseBr) ->
         errorsOnly cond |> Result.bind (fun () ->
         kernelBodyUnits env bound thenBr |> Result.bind (fun tu ->
         kernelBodyUnits env bound elseBr |> Result.bind (fun eu ->
         combineBranches "conditional branches" tu eu)))
-    | TExprLet (_, varId, value, body) ->
+    | TExprMatch (scrut, cases) ->
+        errorsOnly scrut |> Result.bind (fun () ->
+            cases |> List.fold (fun acc case ->
+                acc |> Result.bind (fun (sofar: UnitSig option) ->
+                    childrenOf (Option.toList case.Guard) |> Result.bind (fun () ->
+                    kernelBodyUnits env bound case.Body) |> Result.bind (combineBranches "the arms of this `match`" sofar)))
+                (Ok None))
+    | TExprLet (name, varId, value, body) ->
         kernelBodyUnits env bound value |> Result.bind (fun vu ->
-        kernelBodyUnits env (Map.add varId vu bound) body)
+        kernelBodyUnits (passLet env bound name varId value) (Map.add varId vu bound) body)
     | TExprBlock (stmts, finalOpt) ->
-        let foldStmt acc stmt =
-            acc |> Result.bind (fun (b: Map<IRId, UnitSig option>) ->
-                match stmt with
-                | TStmtLet binding ->
-                    kernelBodyUnits env b binding.Value
-                    |> Result.map (fun vu -> Map.add binding.VarId vu b)
-                | TStmtAssign (_, rhs) ->
-                    kernelBodyUnits env b rhs |> Result.map (fun _ -> b)
-                | TStmtExpr sub ->
-                    kernelBodyUnits env b sub |> Result.map (fun _ -> b)
-                | TStmtForIn _ -> Ok b)
-        stmts |> List.fold foldStmt (Ok bound) |> Result.bind (fun b ->
+        walkStatements env bound e stmts |> Result.bind (fun (env, b) ->
             match finalOpt with
             | Some f -> kernelBodyUnits env b f
             | None -> Ok None)
-    // A CALL composes: the callee's own recorded unit transform, applied to the
-    // signatures this walk computes for the arguments. Without it every call
-    // was a dead end ("no claim"), which is why `sqrt(variance(row))` could say
-    // nothing about its result even though both halves are known. Anything
-    // unrecorded still returns None, so this only ever replaces silence.
+    // A read of an array's cells, written as an application.
+    | TExprApp (f, args) when (match env.Shared.Subst.Resolve f.Type with ArrayElem _ -> true | _ -> false) ->
+        childrenOf args |> Result.bind (fun () ->
+        kernelBodyUnits env bound f |> Result.map (cellsOf f))
     | TExprApp (f, args) ->
-        args |> List.fold (fun acc a ->
-            acc |> Result.bind (fun () -> errorsOnly a)) (Ok ())
-        |> Result.bind (fun () ->
-            // The callee's own recorded EQUALITIES, at the units this walk
-            // computes for the arguments: a generic calling a generic
-            // composes them (recorded again when still probe-dependent), and
-            // a kernel body calling one with concrete units is judged here.
-            let equalities =
-                match f.Kind with
-                | TExprVar (n, _, _) ->
-                    (match calleeDeclId env f |> Option.map (fun fid -> env.Shared.FuncUnitEqualities.TryGetValue fid) |> Option.defaultValue (false, []) with
-                     | true, eqs when not eqs.IsEmpty -> Some (n, eqs)
-                     | _ -> None)
-                | _ -> None
-            let equalityCheck =
-                match equalities with
-                | None -> Ok ()
-                | Some (n, eqs) ->
-                    args
-                    |> List.fold (fun acc a ->
-                        acc |> Result.bind (fun (us: UnitSig option list) ->
-                            kernelBodyUnits env bound a |> Result.map (fun u -> u :: us)))
-                        (Ok [])
-                    |> Result.bind (fun rev ->
-                        let argUnits = List.rev rev
-                        eqs
-                        |> List.fold (fun acc (x, y) ->
-                            acc |> Result.bind (fun () ->
-                                match instantiateProbeSig x argUnits, instantiateProbeSig y argUnits with
-                                | Some a, Some b when not (unitCompatible a b) || not (unitSameScale a b) ->
-                                    if recordProbeEquality a b then Ok ()
-                                    else Error (UnitMismatch ($"the arguments of '{n}', whose body combines them as one quantity", ppUnitSig a, ppUnitSig b))
-                                | _ -> Ok ()))
-                            (Ok ()))
-            equalityCheck |> Result.bind (fun () ->
-            match f.Kind with
-            | TExprVar _ ->
-                (match calleeDeclId env f |> Option.bind (lookupUnitTransform env) with
-                 | None -> Ok None
-                 | Some (exponents, residual) ->
-                     // The argument signatures this walk computes, not the ones
-                     // their TYPES carry: inside a body an argument is very
-                     // often a parameter, whose unit lives in `bound`.
-                     args
-                     |> List.fold (fun acc a ->
-                         acc |> Result.bind (fun (us: UnitSig option list) ->
-                             kernelBodyUnits env bound a |> Result.map (fun u -> u :: us)))
-                         (Ok [])
-                     |> Result.map (fun rev ->
-                         applyUnitTransform exponents residual (List.rev rev)))
-            | _ -> Ok None))
+        argumentUnits env bound args |> Result.bind (fun argUnits -> callUnits env bound f args argUnits)
     // ELEMENT-aware like the TExprVar arm: an array PARAMETER carries its unit
     // in `bound`, not on its type, so reading only the type reported "no claim"
-    // for `reduce(row, (+))` -- the whole body of `mean`. Falling back to the
-    // walk covers both that (a var head resolves through `bound`) and an
-    // operand that is itself an expression (`reduce(centered * centered, (+))`,
-    // the body of `variance`, whose element unit is the product's).
-    | TExprIndex (arr, _, _) ->
-        (match elemOfType arr.Type with
-         | Some u -> Ok (Some u)
-         | None -> kernelBodyUnits env bound arr)
-    | TExprReduce (arr, _, _) ->
-        (match elemOfType arr.Type with
-         | Some u -> Ok (Some u)
-         | None -> kernelBodyUnits env bound arr)
-    | TExprField _ | TExprTupleIndex _ -> Ok (ofType e.Type)
+    // for `reduce(row, (+))` -- the whole body of `mean`. The operand is walked
+    // for its own errors in any case (G672, G817), and what the walk says comes first:
+    // the type of `r * r` over a row with no annotation is the row's own.
+    | TExprIndex (arr, idxs, _) ->
+        childrenOf idxs |> Result.bind (fun () ->
+        kernelBodyUnits env bound arr |> Result.map (cellsOf arr))
+    | TExprReduce (arr, kernel, init) ->
+        kernelBodyUnits env bound arr |> Result.bind (fun au ->
+        let cell = cellsOf arr au
+        foldKeepsUnit env bound kernel cell |> Result.bind (fun () ->
+        match init with
+        | Some seed -> kernelBodyUnits env bound seed |> Result.bind (combineBranches "the seed of a fold and the cells it folds" cell) |> Result.map (fun _ -> cell)
+        | None -> Ok cell))
+    // The predicate of a mask and the key of a sort meet the operand's cells; what
+    // comes back is those cells.
+    | TExprMask (arr, slot) | TExprSort (arr, slot) ->
+        kernelBodyUnits env bound arr |> Result.bind (fun au ->
+        let cell = cellsOf arr au
+        argumentsMeet env slot [ cell ] |> Result.bind (fun () ->
+        kernelUnitsAt env bound slot [ cell ] |> Result.map (fun _ -> cell)))
+    // Contractions: sums of products.
+    | TExprProdSum operands -> productUnits operands |> Result.map (fun u -> u |> Option.orElse (elemOfType e.Type))
+    | TExprGram (l, r, _) -> productUnits [ l; r ] |> Result.map (fun u -> u |> Option.orElse (elemOfType e.Type))
+    | TExprGramApply (l, r, v) -> productUnits [ l; r; v ] |> Result.map (fun u -> u |> Option.orElse (elemOfType e.Type))
+    | TExprArrayLit (cells, _) ->
+        cells |> List.fold (fun acc cell ->
+            acc |> Result.bind (fun (sofar: UnitSig option) ->
+                kernelBodyUnits env bound cell |> Result.bind (combineBranches "the elements of an array literal" sofar)))
+            (Ok None)
+    // A field takes its value as a parameter takes its argument.
+    | TExprStruct (typeName, fields) ->
+        let declared =
+            match lookupTypeDef typeName env with
+            | Some (TDIStruct (_, _, fieldTypes, _)) -> Map.ofList fieldTypes
+            | _ -> Map.empty
+        fields |> List.fold (fun acc (name, value) ->
+            acc |> Result.bind (fun () ->
+                kernelBodyUnits env bound value |> Result.bind (fun u ->
+                    match Map.tryFind name declared with
+                    | Some fieldTy -> slotMeets env $"field '{name}'" fieldTy value.Type u
+                    | None -> Ok ())))
+            (Ok ())
+        |> Result.map (fun () -> None)
+    // A member of a tuple in reach (`let (p, q) = (x * x, t)`) is what was put there.
+    | TExprTupleIndex (value, { Kind = TExprLit (LitInt k) })
+            when (match value.Kind with TExprVar (_, id, _) -> not (env.TupleUnits.ContainsKey id) | _ -> true) && (tupleMember env value k).IsSome ->
+        errorsOnly value |> Result.bind (fun () -> kernelBodyUnits env bound (tupleMember env value k).Value)
+    // ...and one of a tuple a call returns, or a choice gives, has the unit computed for it.
+    | TExprTupleIndex (value, _) ->
+        errorsOnly value |> Result.bind (fun () ->
+        tupleUnits env bound e |> Result.map (function
+            | Some (UnitLeaf (Some u)) -> Some u
+            | _ -> projectionUnits env e |> Option.filter (fun u -> not u.Open)))
+    | TExprField (value, _, _) ->
+        errorsOnly value |> Result.map (fun () -> projectionUnits env e |> Option.filter (fun u -> not u.Open))
+    | TExprAssign (target, value) -> assignmentUnits target value |> Result.map (fun () -> None)
+    // A lambda that is a value here: its own open parameters are open in it.
+    | TExprLambda info ->
+        let inner = info.Params |> List.fold (fun m p -> if p.Type.IsIRTInfer then Map.add p.VarId (Some unitOpen) m else m) bound
+        kernelBodyUnits env inner info.Body |> Result.map (fun _ -> None)
     // NESTED ELEMENTWISE MAP inside a kernel body (`lambda(w) -> { let e =
     // exp <@> (i * w * ts); ... }`). Without an arm here this fell to the
     // no-claim catch-all, which is why the nested apply's OWN unit check had
@@ -1388,90 +1712,883 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
     // operand carries no TOP-level unit annotation, so the plain scalar walk
     // read every nested map as "no claim".
     | TExprApply info -> nestedApplyElemUnits env bound info
+    // A `<$>` STAGE written in a kernel body is the same map (gap G672): a clash
+    // of its body is deferred while the enclosing parameters are open
+    // (functorMapOutputType), and this is where it is judged.
+    | TExprFunctorMap (f, c) -> nestedStageElemUnits env bound f c e.Type
+    // A stage or a map under a guard or a choice, for its errors only: the
+    // form itself claims no unit, as before.
+    | TExprGuard (cond, body) -> errorsOnly cond |> Result.bind (fun () -> errorsOnly body) |> Result.map (fun () -> None)
+    | TExprChoice (l, r) -> errorsOnly l |> Result.bind (fun () -> errorsOnly r) |> Result.map (fun () -> None)
     // `compute` is unit-transparent: it forces a computation to a value.
     | TExprCompute inner -> kernelBodyUnits env bound inner
     // A whole-array negation or conjugate changes no unit (c * conj(c) over meters cells is meters^2).
     | TExprArrayNegate inner | TExprArrayConjugate inner -> kernelBodyUnits env bound inner
+    // Any other form is walked for its errors and claims no unit (G817).
+    | _ -> childrenOf (typedExprChildren e) |> Result.map (fun () -> None)
+
+/// The statements of the block `at`, walked in order: the names and the units known
+/// after them.
+and walkStatements (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (at: TypedExpr) (stmts: TypedStmt list) : TypeResult<TypeEnv * Map<IRId, UnitSig option>> =
+    stmts |> List.fold (fun acc stmt ->
+        acc |> Result.bind (fun (env: TypeEnv, b: Map<IRId, UnitSig option>) ->
+            match stmt with
+            | TStmtLet binding ->
+                kernelBodyUnits env b binding.Value
+                // (a binding's unit: its written type's, else its value's)
+                |> Result.bind (fun vu -> if binding.Ascribed then ascribedUnits env binding.Type vu else Ok vu)
+                |> Result.bind (fun vu ->
+                    destructuredUnits env b binding |> Result.map (fun parts ->
+                        (nameStatement env b stmt, parts |> List.fold (fun m (id, u) -> Map.add id u m) (Map.add binding.VarId vu b))))
+            | TStmtAssign (target, rhs) ->
+                kernelBodyUnits env b { at with Kind = TExprAssign (target, rhs); IdentityBoundary = false } |> Result.map (fun _ -> (env, b))
+            | TStmtExpr sub ->
+                kernelBodyUnits env b sub |> Result.map (fun _ -> (env, b))
+            | TStmtForIn _ -> Ok (env, b))) (Ok (env, bound))
+
+/// What a statement of a block names for the walk. A tuple under a written type is
+/// known by that type.
+and nameStatement (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (stmt: TypedStmt) : TypeEnv =
+    match stmt with
+    | TStmtLet b when b.Ascribed && (b.Value.Kind.IsTExprTuple || (memberTypes env b.Value.Type).IsSome) ->
+        { env with TupleUnits = Map.add b.VarId None env.TupleUnits }
+    | TStmtLet b -> passLet env bound b.Name b.VarId b.Value
+    | _ -> env
+
+/// The environment under a `let` the walk passes: its function (nameStageLet), and
+/// the units of its members. Found here once: a chain of lets that take the last
+/// one apart would walk each value for every member read of it.
+and passLet (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (name: string) (varId: IRId) (value: TypedExpr) : TypeEnv =
+    let named = nameStageLet env name varId value
+    // (what a passed function returns may have no type yet: `let y = f(x)` in `ap(f, x)`)
+    let mayHoldTuple = (memberTypes env value.Type).IsSome || (not env.ParamFunctions.IsEmpty && (env.Shared.Subst.Resolve value.Type).IsIRTInfer)
+    if not mayHoldTuple then named
+    else { named with TupleUnits = Map.add varId (tupleUnits env bound value |> Result.defaultValue None) named.TupleUnits }
+
+and argumentUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (args: TypedExpr list) : TypeResult<UnitSig option list> =
+    args
+    |> List.fold (fun acc a ->
+        acc |> Result.bind (fun (us: UnitSig option list) ->
+            kernelBodyUnits env bound a |> Result.map (fun u -> u :: us)))
+        (Ok [])
+    |> Result.map List.rev
+
+/// The unit of a CALL in a walked body, its arguments' units being `argUnits`: what
+/// the function VALUES it goes through give (calledUnits), where it goes through any;
+/// else the body of a lambda in reach walked at them, else the callee's recorded
+/// UnitScheme (whose demands are judged at them, or recorded again for this body's own
+/// scheme), else the unit its declared result carries.
+and callUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (f: TypedExpr) (args: TypedExpr list) (argUnits: UnitSig option list) : TypeResult<UnitSig option> =
+    argumentsMeet env f argUnits |> Result.bind (fun () ->
+    let ofCallee () =
+        match (stageFunction env f).Kind with
+        | TExprLambda info when info.Params.Length = args.Length ->
+            // (a NAMED one that is called converts nothing: its demands are judged as at
+            // any call of it, before its body is walked)
+            let judged =
+                match f.Kind with
+                | TExprVar (name, _, _) -> unitSchemeOf env f |> Option.map (fun scheme -> unitSchemeAt name scheme argUnits) |> Option.defaultValue (Ok None)
+                | _ -> Ok None
+            judged |> Result.bind (fun _ ->
+            (if f.Kind.IsTExprVar then judgeCaptured env { Scope = env; Known = bound; Function = stageFunction env f } argUnits else Ok ())
+            |> Result.bind (fun () -> kernelUnitsAt env bound f argUnits))
+        | _ ->
+        let name = match f.Kind with TExprVar (n, _, _) -> n | _ -> "the function"
+        match unitSchemeOf env f |> Option.map (fun scheme -> unitSchemeAt name scheme argUnits) with
+        | Some (Error e) -> Error e
+        | Some (Ok (Some u)) -> Ok (Some u)
+        | _ ->
+            match env.Shared.Subst.Resolve f.Type with
+            | FuncElem (_, ret) -> Ok (carriedUnits env ret |> Option.filter (fun u -> not u.Open))
+            | _ -> Ok None
+    // (a kernel's rows, and a predicate's or a key's cells, are given by their units alone)
+    let functions =
+        if args.Length = argUnits.Length then args |> List.map (functionsHeldBy env bound) else argUnits |> List.map (fun _ -> None)
+    let adopting = unitSchemeOf env f |> Option.exists (fun scheme -> adoptsUnits scheme argUnits)
+    if not adopting && not (calledThroughValue env f functions) then ofCallee ()
+    else
+        calledUnits env bound f functions argUnits |> Result.bind (function
+            | Some u -> Ok u
+            // (a name the program assigns: its record is the first function's only)
+            | None when (reassignedCallee env f).IsSome -> Ok None
+            | None -> ofCallee ()))
+
+/// Is the unit of the call of `f` read off the function VALUES it goes through (gap
+/// G1054), and not off one body or record: `f` is no plain name of a function, or
+/// `functions`, what its arguments hold, are functions too?
+and calledThroughValue (env: TypeEnv) (f: TypedExpr) (functions: FunctionValue list option list) : bool =
+    // (A block's recursive function that reads a name nothing has settled has no
+    // record: recordNestedUnits.)
+    let unrecordedRecursion =
+        calleeDeclId env f |> Option.exists (fun vid ->
+            env.Shared.RecursiveNestedFunctions.Contains vid && not (env.Shared.FuncUnitSchemes.ContainsKey vid))
+    functions |> List.exists Option.isSome
+    || (reassignedCallee env f).IsSome
+    || unrecordedRecursion
+    || (match (stageFunction env f).Kind with
+        | TExprLambda _ -> false
+        | TExprVar (_, vid, _) -> env.ParamFunctions.ContainsKey vid
+        | _ -> true)
+
+/// Do values of the units `given` fit the parameters `f` declares (a call's
+/// arguments, a kernel's rows, the cells a predicate or a key reads)? A parameter
+/// written without a type takes any unit: its body says what follows.
+and argumentsMeet (env: TypeEnv) (f: TypedExpr) (given: UnitSig option list) : TypeResult<unit> =
+    let written =
+        match (stageFunction env f).Kind, env.Shared.Subst.Resolve f.Type with
+        | TExprLambda info, _ -> info.Params |> List.map (_.Type)
+        | _, FuncElem (paramTys, _) -> paramTys
+        | _ -> []
+    List.zip (List.truncate given.Length written) (List.truncate written.Length given)
+    |> List.indexed
+    |> List.fold (fun acc (i, (paramTy, u)) ->
+        acc |> Result.bind (fun () ->
+            if paramTy.IsIRTInfer then Ok () else slotMeets env $"argument {i + 1}" paramTy paramTy u)) (Ok ())
+
+/// Does a value of unit `given`, computed by the walk, fit a slot of type `slotTy`?
+/// The call judgment's rules (unitSlotClash, quantitySlotClash).
+and slotMeets (env: TypeEnv) (where: string) (slotTy: IRType) (valueTy: IRType) (given: UnitSig option) : TypeResult<unit> =
+    match carriedUnits env slotTy, given with
+    | Some want, Some u when not want.Open && not u.Open ->
+        let valueTy = IRTUnitAnnotated (IR.stripUnits (env.Shared.Subst.Resolve valueTy), u)
+        (match unitSlotClash env where slotTy valueTy |> Option.orElseWith (fun () -> quantitySlotClash env where slotTy valueTy) with
+         | Some e when not (recordUnitDemand want u) -> Error e
+         | _ -> Ok ())
+    | _ -> Ok ()
+
+/// The unit a lambda, or a function in reach by name, gives back for arguments of
+/// the units `given`: its body walked at them. No claim for any other function.
+and kernelUnitsAt (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (f: TypedExpr) (given: UnitSig option list) : TypeResult<UnitSig option> =
+    match (stageFunction env f).Kind with
+    | TExprLambda info when info.Params.Length = given.Length ->
+        // (a recursive one reads its own calls off its record, not its body again)
+        let env =
+            match f.Kind, info.SelfBinding with
+            | TExprVar (name, vid, _), Some _ -> bindVarSimple name vid f.Type env
+            | _ -> env
+        kernelBodyUnits env (List.fold2 (fun m (p: TypedParam) u -> Map.add p.VarId u m) bound info.Params given) info.Body
+    | TExprLambda _ | TExprSection _ -> Ok None
+    | _ -> if f.Kind.IsTExprVar then callUnits env bound f [] given else Ok None
+
+/// The units of the members of the tuple `e`, by the walk; None: its text is out of
+/// reach, and its type says what is known. A name has the units found where the walk
+/// passed its let (passLet; the type of any other name is settled), a call those of the
+/// record of its callee (UnitScheme.Members) or of its body.
+and tupleUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedExpr) : TypeResult<UnitTree option> =
+    // TAILCALLS-OFF: recurses over one expression; guarded by StackGuard.
+    StackGuard.check "type checking" e.Span
+    let anyOf (context: string) (values: TypedExpr list) =
+        values |> List.map (tupleUnits env bound) |> sequenceResults |> Result.bind (joinTrees context)
+    match e.Kind with
+    // (a written type says its members' units)
+    | _ when e.IdentityBoundary -> Ok None
+    | TExprTuple parts ->
+        parts
+        |> List.map (fun part ->
+            if (memberTypes env part.Type).IsSome then tupleUnits env bound part |> Result.map (Option.defaultValue (UnitLeaf None))
+            else kernelBodyUnits env bound part |> Result.map UnitLeaf)
+        |> sequenceResults |> Result.map (UnitNode >> Some)
+    | TExprVar (_, vid, _) -> Ok (Map.tryFind vid env.TupleUnits |> Option.flatten)
+    | TExprTupleIndex (inner, { Kind = TExprLit (LitInt k) }) ->
+        tupleUnits env bound inner |> Result.map (function
+            | Some (UnitNode parts) -> List.tryItem (int k) parts
+            | _ -> None)
+    | TExprBlock (stmts, Some last) ->
+        walkStatements env bound e stmts |> Result.bind (fun (env, bound) -> tupleUnits env bound last)
+    | TExprLet (name, varId, value, body) ->
+        let env', bound' = enterLet env bound name varId value
+        tupleUnits env' bound' body
+    | TExprIf (_, a, b) -> anyOf "conditional branches" [ a; b ]
+    | TExprMatch (_, cases) -> anyOf "the arms of this `match`" (cases |> List.map _.Body)
+    // (a call, of a parameter too, whose type stays open: `f(x)` in `ap(f, x)`)
+    | TExprApp (f, args) when (match env.Shared.Subst.Resolve f.Type with ArrayElem _ -> false | _ -> true) ->
+        argumentUnits env bound args |> Result.bind (fun argUnits ->
+            let functions = args |> List.map (functionsHeldBy env bound)
+            match functionValues env bound f with
+            | None -> Ok None
+            | Some callees ->
+                callees |> List.map (calleeTupleUnits env functions argUnits) |> sequenceResults
+                |> Result.bind (joinTrees "the results of the functions this call may reach"))
+    // An array of tuples has its cells' units: a map's are what its kernel gives.
+    | TExprArrayLit (cells, _) -> anyOf "the elements of an array literal" cells
+    | TExprCompute inner | TExprIndex (inner, _, _) | TExprApp (inner, _) -> tupleUnits env bound inner
+    | TExprApply info ->
+        nestedKernelBody env bound info |> Result.bind (function
+            | Some (inKernel, body) -> tupleUnits env inKernel body
+            | None -> Ok None)
     | _ -> Ok None
 
-/// Derive, ONCE per declaration, how a function builds its return's unit out of
-/// its arguments' -- the record `unitStampedReturn` consumes at every call site.
+/// The members' units of a tuple that is one of several, which must agree.
+and joinTrees (context: string) (trees: UnitTree option list) : TypeResult<UnitTree option> =
+    let rec join (a: UnitTree) (b: UnitTree) : TypeResult<UnitTree> =
+        match a, b with
+        | UnitLeaf x, UnitLeaf y -> joinBranchUnits context x y |> Result.map UnitLeaf
+        | UnitNode xs, UnitNode ys when xs.Length = ys.Length -> List.map2 join xs ys |> sequenceResults |> Result.map UnitNode
+        | UnitNode _, _ -> Ok a
+        | _ -> Ok b
+    trees |> List.choose id |> function
+        | [] -> Ok None
+        | first :: rest -> rest |> List.fold (fun acc t -> acc |> Result.bind (fun a -> join a t)) (Ok first) |> Result.map Some
+
+/// The members' units of the tuple `callee` returns for arguments of these units,
+/// holding these functions: its record's, or its body's where the record does not
+/// hold the answer (calledOneUnits); a member neither says has its written unit.
+and calleeTupleUnits (env: TypeEnv) (functions: FunctionValue list option list) (argUnits: UnitSig option list)
+                     (callee: FunctionValue) : TypeResult<UnitTree option> =
+    let throughBody () =
+        let walk = { Callee = callee.Function; EnteredAt = argUnits; EnteredWith = functions; Assumed = None; Consulted = false }
+        match enterCallee env callee functions argUnits walk with
+        | Some (env', bound', body) -> tupleUnits env' bound' body
+        | None -> Ok None
+    match callee.Function.Kind with
+    | TExprCompose (OpCompose, f, g) ->
+        let one (stage: TypedExpr) = functionValues { callee.Scope with UnitWalks = env.UnitWalks } callee.Known stage
+        (match one f, one g with
+         | Some [ first ], Some [ second ] ->
+             calledOneUnits env first functions argUnits
+             |> Result.bind (fun u -> calleeTupleUnits env [ None ] [ Option.flatten u ] second)
+         | _ -> Ok None)
+    | kind ->
+        let recorded =
+            match kind with
+            | TExprVar (name, vid, _) ->
+                (match env.Shared.FuncUnitSchemes.TryGetValue vid with
+                 | true, scheme when scheme.Members.IsSome && not (callsUnknown scheme) && not (adoptsUnits scheme argUnits)
+                                     && not (List.exists Option.isSome functions) -> Some (unitSchemeTreeAt name scheme argUnits |> Result.map snd)
+                 | _ -> None)
+            | _ -> None
+        recorded |> Option.defaultWith throughBody |> Result.map (fun tree ->
+            match env.Shared.Subst.Resolve callee.Function.Type with
+            | FuncElem (_, ret) when not kind.IsTExprLambda && (memberTypes env ret).IsSome -> Some (orWritten env ret tree)
+            | _ -> tree)
+
+/// `tree`, and the units the type `t` carries where the tree claims none.
+and orWritten (env: TypeEnv) (t: IRType) (tree: UnitTree option) : UnitTree =
+    match memberTypes env t, tree with
+    | Some parts, Some (UnitNode trees) when parts.Length = trees.Length -> UnitNode (List.map2 (fun p u -> orWritten env p (Some u)) parts trees)
+    | Some parts, _ -> UnitNode (parts |> List.map (fun p -> orWritten env p None))
+    | None, Some (UnitLeaf (Some u)) -> UnitLeaf (Some u)
+    | None, _ -> UnitLeaf (carriedUnits env t |> Option.filter (fun u -> not u.Open))
+
+/// Derive, ONCE per generic function or lambda, what its body does with the units of
+/// its arguments (UnitScheme): the record every call instantiates (unitSchemeAt).
 ///
 /// PROBE, don't guess. The body is walked with each GENERIC parameter seeded to
 /// its own synthetic base dimension (`unitProbeBase`), so the exponent that
 /// dimension carries out of the body is exactly the power the body applies to
 /// that argument: `mean` returns `probe0^1`, `variance` returns `probe0^2`, and
 /// `covariance(a, b)` returns `probe0 * probe1`. Concrete parameters are seeded
-/// with the unit they actually declare instead, so they land in the RESIDUAL
-/// (`residual * PROD argUnit_i ^ e_i`) rather than being invented as free
-/// variables. This is the whole reason the fix is not "propagate the argument's
-/// unit": three of those four answers are not the argument's unit.
+/// with the unit they actually declare instead, so they land beside the bases as
+/// known dimensions. This is the whole reason the fix is not "propagate the
+/// argument's unit": three of those four answers are not the argument's unit.
 ///
-/// A DERIVATION, NEVER A CHECK. `Ok None` (a construct the walk does not model)
-/// and `Error` alike record nothing, leaving the call site silent. An `Error`
-/// here is very often the probe's own fault rather than the program's -- a body
-/// calling `exp` on a value that is dimensionless in every real call is
-/// dimensioned under the probe, and `unitRulesForUnaryOp` rightly rejects that
-/// -- so surfacing it would reject correct programs. The body's genuine unit
-/// errors belong to the ordinary inference pass, which has already run.
+/// What only a call can judge (a sum, a comparison, `exp`, `sqrt`) is recorded as a
+/// demand. An `Error` of the walk is one no call can satisfy; it records no result,
+/// and the ordinary inference pass has already said it where it could.
 ///
-/// Only a DEDUCED return is probed: a concrete return type either carries its
-/// own signature or legitimately has none, and either way the call site leaves
-/// it alone.
-and funcUnitTransform (env: TypeEnv) (funcId: IRId) (unannotatedReturn: bool) (parms: TypedParam list)
-                      (retTy: IRType) (body: TypedExpr) : unit =
-    let openElem (t: IRType) =
-        match env.Shared.Subst.Resolve t with
-        | ArrayElem at -> (env.Shared.Subst.Resolve at.ElemType).IsIRTInfer
-        | IRTInfer _ -> true
-        | _ -> false
+/// `parms`, and a declaration's `retTy`, have the types of the signature, unresolved:
+/// a variable there says that nothing was written. Only a DEDUCED return has a result
+/// unit: a concrete return type either carries its own signature, which the body must
+/// then have, or legitimately has none.
+and recordUnitScheme (env: TypeEnv) (key: IRId) (unannotatedReturn: bool) (parms: TypedParam list)
+                     (retTy: IRType) (body: TypedExpr) : unit =
+    deriveUnitScheme env None key unannotatedReturn parms retTy body
+    |> Option.iter (fun scheme -> env.Shared.FuncUnitSchemes[key] <- scheme)
+
+/// `recordUnitScheme` without the record; at a call (judgeCaptured), `captured` holds
+/// the units of the names around the body.
+and deriveUnitScheme (env: TypeEnv) (captured: Map<IRId, UnitSig option> option) (key: IRId) (unannotatedReturn: bool) (parms: TypedParam list)
+                     (retTy: IRType) (body: TypedExpr) : UnitScheme option =
+    let isOpen (t: IRType) =
+        match carriedUnits env t with
+        // (one the body tied to a captured name's variable, `y + w`, has w's unit from
+        // that name's cells: it is still the call's to give)
+        | Some u -> u.Open || (captured.IsSome && t.IsIRTInfer)
+        | None ->
+            // (declared without a type: open in its unit, whatever number a use made it)
+            t.IsIRTInfer
+            || (match env.Shared.Subst.Resolve t with
+                | ArrayElem at -> (env.Shared.Subst.Resolve at.ElemType).IsIRTInfer
+                | r -> r.IsIRTInfer)
+    if not (parms |> List.exists (fun p -> isOpen p.Type)) then None
+    else
+        // (A LAMBDA's key is its first parameter, which is no name of the lambda. What
+        // its body asks of a function that is not known here is a call's to say, which
+        // reads that body again: calledUnits.)
+        let ofLambda = parms |> List.exists (fun p -> p.VarId = key)
+        let env = { env with InLambdaBody = ofLambda }
+        let bound =
+            parms
+            |> List.mapi (fun i p ->
+                (p.VarId, if isOpen p.Type then Some (unitOfDims (Map.ofList [ (unitProbeBase i, 1) ])) else carriedUnits env p.Type))
+            |> List.fold (fun m (id, u) -> Map.add id u m) (Option.defaultValue Map.empty captured)
+        // The members of a tuple result, each by the rules of a plain result below.
+        let rec ofReturn (t: IRType) (tree: UnitTree) : UnitTree =
+            match memberTypes env t, tree with
+            | Some ts, UnitNode trees when ts.Length = trees.Length -> UnitNode (List.map2 ofReturn ts trees)
+            | _, UnitLeaf (Some u) ->
+                (match carriedUnits env t with
+                 | Some written when not written.Open && not (unannotatedReturn && unitSigMentionsProbe u) ->
+                     (if not (unitCompatible written u) || not (unitSameScale written u) then recordUnitDemand written u |> ignore)
+                     UnitLeaf None
+                 | _ -> UnitLeaf (if unannotatedReturn || isOpen t then Some u else None))
+            | _ -> tree
+        let returnsTuple = (memberTypes env body.Type).IsSome
+        let probe () =
+            let demands = { Arity = parms.Length; Equal = ResizeArray (); Roots = ResizeArray () }
+            let slot = unitDemandsInWalk.Value
+            let saved = slot.Value
+            slot.Value <- Some demands
+            let mutable members = None
+            let walked =
+                try
+                    (if returnsTuple then
+                        members <- tupleUnits env bound body |> Result.defaultValue None |> Option.map (ofReturn retTy))
+                    match kernelBodyUnits env bound body, carriedUnits env retTy with
+                    | Error e, _ -> Error e
+                    // (The unit an unannotated return's type carries was written by nobody, and
+                    // is one operand's only where the result depends on an argument too:
+                    // `prodsum(a, b)` over a day array and an open one is typed `<day>`; G945.)
+                    | Ok (Some u), Some written when not written.Open && not (unannotatedReturn && unitSigMentionsProbe u) ->
+                        (if not (unitCompatible written u) || not (unitSameScale written u) then recordUnitDemand written u |> ignore)
+                        Ok None
+                    // ...or an UNANNOTATED return the body made concrete through a generic
+                    // cast (`Float64(reduce(row, (+))) / Float64(extents(row))`, stats.mean):
+                    // the cast keeps its operand's unit, so the result still measures what
+                    // the arguments measure, and nothing written on the signature says
+                    // otherwise.
+                    | Ok (Some u), _ when unannotatedReturn || isOpen retTy -> Ok (Some u)
+                    | Ok _, _ -> Ok None
+                finally slot.Value <- saved
+            walked, members, demands
+        let schemeOf (walked: TypeResult<UnitSig option>) (members: UnitTree option) (demands: UnitDemands) : UnitScheme =
+            { Params = parms.Length; Result = Result.defaultValue None walked; Members = members
+              Demands = List.ofSeq demands.Equal; Roots = List.ofSeq demands.Roots }
+        let callsItself = not ofLambda && readsName key body
+        let scheme =
+            match probe () with
+            // The body calls itself, and the first walk knew nothing of that
+            // call's unit: a second one takes the unit the first computed. Where
+            // the two differ (`x * power(x, n - 1)`), the unit would depend on how
+            // often the body runs, so a call must make them agree (G1057). (A unit
+            // that is a root's base is numbered by its own walk only.)
+            | Ok first, members, demands when callsItself && demands.Roots.Count = 0
+                                              && (first |> Option.exists unitSigMentionsProbe || members.IsSome) ->
+                env.Shared.FuncUnitSchemes[key] <- { Params = parms.Length; Result = first; Members = members; Demands = []; Roots = [] }
+                let again, membersAgain, demands = probe ()
+                env.Shared.FuncUnitSchemes.Remove key |> ignore
+                let agree (u: UnitSig) (v: UnitSig) = if not (unitCompatible u v) || not (unitSameScale u v) then demands.Equal.Add((u, v))
+                let rec treesAgree (a: UnitTree) (b: UnitTree) =
+                    match a, b with
+                    | UnitLeaf (Some u), UnitLeaf (Some v) -> agree u v
+                    | UnitNode xs, UnitNode ys when xs.Length = ys.Length -> List.iter2 treesAgree xs ys
+                    | _ -> ()
+                (match first, again with
+                 | Some u, Ok (Some v) -> agree u v
+                 | _ -> ())
+                (match members, membersAgain with
+                 | Some a, Some b -> treesAgree a b
+                 | _ -> ())
+                schemeOf (again |> Result.map (fun _ -> first)) members demands
+            | walked, members, demands -> schemeOf walked members demands
+        if scheme.Result.IsSome || scheme.Members.IsSome || not scheme.Demands.IsEmpty || not scheme.Roots.IsEmpty then Some scheme
+        else None
+
+/// Does `e` read a name that has a unit, by `known` or by its type?
+and readsQuantity (env: TypeEnv) (known: Map<IRId, UnitSig option>) (e: TypedExpr) : bool =
+    // TAILCALLS-OFF: recurses over one expression; guarded by StackGuard.
+    StackGuard.check "type checking" e.Span
+    match e.Kind with
+    | TExprVar (_, vid, _) -> (Map.tryFind vid known |> Option.flatten |> Option.orElseWith (fun () -> argumentUnit env e)).IsSome
+    | _ -> typedExprChildren e |> List.exists (readsQuantity env known)
+
+/// The demands of a function that reads names whose units only this walk knows
+/// (`w`, the kernel's own, in `{ let k = lambda(y) -> y + w; k(h) }`; `b` in the
+/// lambda `mk(b)` returned), judged at arguments of these units: its record was made
+/// without them, and it converts nothing.
+and judgeCaptured (env: TypeEnv) (callee: FunctionValue) (argUnits: UnitSig option list) : TypeResult<unit> =
+    let found =
+        match callee.Function.Kind with
+        | TExprLambda li -> Some (callee.Scope, "the function", li.Params, li.Body)
+        | TExprVar (name, vid, _) ->
+            (match env.Shared.FuncUnitBodies.TryGetValue vid with
+             | true, (scope, parms, body) -> Some (scope, name, parms, body)
+             | _ -> None)
+        | _ -> None
+    let entered = env.UnitWalks |> List.exists (fun (w: UnitWalk) -> sameFunction w.Callee callee.Function)
+    match found with
+    // (a scheme under computation records what two units demand as it meets them)
+    | Some (scope, name, first :: rest, body)
+            when unitDemandsInWalk.Value.Value.IsNone && not entered && rest.Length + 1 = argUnits.Length
+                 && readsQuantity scope callee.Known body ->
+        let walk = { Callee = callee.Function; EnteredAt = argUnits; EnteredWith = argUnits |> List.map (fun _ -> None); Assumed = None; Consulted = false }
+        (match deriveUnitScheme { scope with UnitWalks = walk :: env.UnitWalks } (Some callee.Known) first.VarId true (first :: rest) body.Type body with
+         | Some scheme -> unitSchemeAt name scheme argUnits |> Result.map ignore
+         | None -> Ok ())
+    | _ -> Ok ()
+
+/// Does the lambda with this record call a function its record does not know, one the
+/// program may still assign to a name (calledUnits)? A pair of open units, which every
+/// call meets, says so in its demands: the record is not the whole of the body then,
+/// and a call reads the body itself.
+and callsUnknown (scheme: UnitScheme) : bool = scheme.Demands |> List.exists (fun (a, _) -> a.Open)
+
+/// Does `e` read the name bound as `id`?
+and readsName (id: IRId) (e: TypedExpr) : bool =
+    // TAILCALLS-OFF: recurses over one expression; guarded by StackGuard.
+    StackGuard.check "type checking" e.Span
+    match e.Kind with
+    | TExprVar (_, vid, _) -> vid = id
+    | _ -> typedExprChildren e |> List.exists (readsName id)
+
+/// The units of a function declared in a block, by its binder id. Its lambda has its
+/// UnitScheme already (recordUnitScheme, by the first parameter), which is made the
+/// function's own; one that calls itself is walked again, now that the name in its
+/// body is known to be itself. Its body may read a name of an enclosing lambda or
+/// function whose unit nothing has settled yet (a kernel's `w`): it gets no record
+/// then, and the walk of the enclosing body reads this one in place (callUnits).
+/// Settled is a `let`, of settled names. The body is kept for the calls that need
+/// it: one that is handed a function, and a recursion without a record.
+and recordNestedUnits (env: TypeEnv) (funcId: IRId) (unannotatedReturn: bool) (info: TypedLambdaInfo) : unit =
+    let seen = System.Collections.Generic.HashSet<IRId> [ funcId ]
+    let own = info.Params |> List.map _.VarId |> Set.ofList
+    let rec settled (inside: Set<IRId>) (e: TypedExpr) =
+        match e.Kind with
+        | TExprVar (_, vid, _) when inside.Contains vid || env.Shared.DeclaredFuncIds.Contains vid -> true
+        | TExprVar (name, vid, _) ->
+            not (seen.Add vid)
+            || (match env.Shared.BinderValues.TryGetValue vid with
+                | true, value -> settled inside value
+                | _ ->
+                    match lookupVar name env with
+                    | Some { VarId = v; TypedValue = Some value } when v = vid -> settled inside value
+                    | _ -> false)
+        | TExprLambda li ->
+            let inner = li.Params |> List.map _.VarId |> Set.ofList
+            typedExprChildren e |> List.forall (settled (Set.union inside inner))
+        | _ -> typedExprChildren e |> List.forall (settled inside)
+    env.Shared.FuncUnitSchemes.Remove funcId |> ignore
+    env.Shared.FuncUnitBodies.Remove funcId |> ignore
+    let inBody = enterCallableBody env
+    if settled own info.Body then
+        if readsName funcId info.Body then
+            recordUnitScheme inBody funcId unannotatedReturn info.Params info.ReturnType info.Body
+        else
+            info.Params |> List.tryHead |> Option.iter (fun p ->
+                match env.Shared.FuncUnitSchemes.TryGetValue p.VarId with
+                | true, scheme -> env.Shared.FuncUnitSchemes[funcId] <- scheme
+                | _ -> ())
+    env.Shared.FuncUnitBodies[funcId] <- (inBody, info.Params, info.Body)
+
+/// Is a value of this type a function, or a tuple or an array that holds one?
+and holdsFunction (env: TypeEnv) (t: IRType) : bool =
+    match env.Shared.Subst.Resolve t with
+    | FuncElem _ -> true
+    | IRTTuple parts -> parts |> List.exists (holdsFunction env)
+    | ArrayElem at -> holdsFunction env at.ElemType
+    | _ -> false
+
+/// The functions the value `e` may be (gap G1054), each a lambda, a composition or
+/// a declaration's name -- or the tuples and array literals that hold them. A
+/// name is followed through its lets and through the parameters the walk has
+/// entered with; a member, an element and the result of a call are read off what
+/// they are taken from; a choice may be either side. None: `e` is out of reach (a
+/// parameter of the declaration being checked, a name the program assigns).
+and functionValues (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedExpr) : FunctionValue list option =
+    // TAILCALLS-OFF: recurses over one expression; guarded by StackGuard.
+    StackGuard.check "type checking" e.Span
+    let self = Some [ { Scope = env; Known = bound; Function = e } ]
+    let each (read: FunctionValue -> FunctionValue list option) (values: FunctionValue list) =
+        values |> List.fold (fun acc v ->
+            match acc with
+            | Some found -> read v |> Option.map (fun more -> found @ more)
+            | None -> None) (Some [])
+    let anyOf (v: FunctionValue) (es: TypedExpr list) =
+        es |> List.map (fun x -> { v with Function = x }) |> each (fun x -> functionValues x.Scope x.Known x.Function)
+    let here = { Scope = env; Known = bound; Function = e }
+    let isDeclaration vid =
+        env.Shared.DeclaredFuncIds.Contains vid || env.Shared.FuncUnitSchemes.ContainsKey vid
+        || env.Shared.RecursiveNestedFunctions.Contains vid
+    match e.Kind with
+    | TExprLambda _ | TExprSection _ | TExprCompose (OpCompose, _, _) | TExprTuple _ | TExprArrayLit _ -> self
+    | TExprVar (_, vid, _) when env.ParamFunctions.ContainsKey vid -> Some env.ParamFunctions[vid]
+    | TExprVar (_, vid, _) when isDeclaration vid -> self
+    // A name the program assigns: any of the functions it was given so far.
+    | TExprVar (name, vid, _) when env.Shared.AssignedNames.Contains name ->
+        (match lookupVar name env with
+         // (A name whose functions are read off the name itself is out of reach.)
+         | Some { VarId = v; TypedValue = Some value }
+                when v = vid && not (assignedLater env name) && not (List.contains vid env.FollowedNames) ->
+             let given =
+                 match env.Shared.AssignedFunctions.TryGetValue vid with
+                 | true, more -> List.ofSeq more
+                 | _ -> []
+             { here with Function = value } :: given
+             |> each (fun g ->
+                 let scope = { g.Scope with UnitWalks = env.UnitWalks; FollowedNames = vid :: env.FollowedNames; InLambdaBody = env.InLambdaBody }
+                 functionValues scope g.Known g.Function)
+         | _ -> None)
+    | TExprVar (name, vid, _) ->
+        (match lookupVar name env with
+         | Some { VarId = v; TypedValue = Some value }
+                when v = vid && not (env.Shared.AssignedNames.Contains name)
+                     && (match value.Kind with TExprVar (_, w, _) -> w <> vid | _ -> true) ->
+             functionValues env bound value
+         | _ -> if env.Shared.FuncSigVarRange.ContainsKey vid then self else None)
+    | TExprTupleIndex (tuple, { Kind = TExprLit (LitInt k) }) ->
+        functionValues env bound tuple |> Option.bind (each (fun v ->
+            match v.Function.Kind with
+            | TExprTuple parts when int k < parts.Length -> anyOf v [ parts[int k] ]
+            | _ -> None))
+    | TExprIndex (arr, _, _) ->
+        functionValues env bound arr |> Option.bind (each (fun v ->
+            match v.Function.Kind with
+            | TExprArrayLit (elems, _) -> anyOf v elems
+            | _ -> None))
+    | TExprIf (_, a, b) -> anyOf here [ a; b ]
+    | TExprMatch (_, cases) -> anyOf here (cases |> List.map _.Body)
+    | TExprLet (name, varId, value, body) ->
+        let env', bound' = enterLet env bound name varId value
+        functionValues env' bound' body
+    | TExprBlock (stmts, Some final) ->
+        let env', bound' =
+            stmts |> List.fold (fun (env, bound) stmt ->
+                match stmt with
+                | TStmtLet b -> enterLet env bound b.Name b.VarId b.Value
+                | _ -> (env, bound)) (env, bound)
+        functionValues env' bound' final
+    | TExprApp (f, args) ->
+        (match args |> List.map (kernelBodyUnits env bound) |> sequenceResults with
+         | Error _ -> None
+         | Ok argUnits ->
+             let functions = args |> List.map (functionsHeldBy env bound)
+             functionValues env bound f |> Option.bind (each (fun callee ->
+                 match env.UnitWalks |> List.tryFind (fun (w: UnitWalk) -> sameFunction w.Callee callee.Function) with
+                 // A function that returns what its own call returns adds nothing
+                 // of its own; one that hands that call other functions is not followed.
+                 | Some walk -> if sameFunctions walk.EnteredWith functions then Some [] else None
+                 | None ->
+                     enterCallee env callee functions argUnits { Callee = callee.Function; EnteredAt = argUnits; EnteredWith = functions; Assumed = None; Consulted = false }
+                     |> Option.bind (fun (env', bound', body) -> functionValues env' bound' body))))
+    | _ -> None
+
+/// Is `name` read in a function's body from outside it? Then an assignment written
+/// after the body may run before it.
+and assignedLater (env: TypeEnv) (name: string) : bool = env.InCallableBody && Map.containsKey name env.OuterScope
+
+/// The name the program assigns whose value `f` is or is taken from.
+and reassignedCallee (env: TypeEnv) (f: TypedExpr) : string option =
+    match f.Kind with
+    | TExprVar (name, _, _) when env.Shared.AssignedNames.Contains name -> Some name
+    | TExprTupleIndex (inner, _) | TExprIndex (inner, _, _) -> reassignedCallee env inner
+    | _ -> None
+
+/// The same declaration, or the same lambda of the text?
+and sameFunction (a: TypedExpr) (b: TypedExpr) : bool =
+    match a.Kind, b.Kind with
+    | TExprVar (_, v, _), TExprVar (_, w, _) -> v = w
+    | _ -> obj.ReferenceEquals (a, b)
+
+/// Are the functions two calls hand over the same ones, argument by argument?
+and sameFunctions (a: FunctionValue list option list) (b: FunctionValue list option list) : bool =
+    let same (p: FunctionValue) (q: FunctionValue) = obj.ReferenceEquals (p.Function, q.Function)
+    a.Length = b.Length
+    && List.forall2 (fun (x: FunctionValue list option) (y: FunctionValue list option) ->
+        match x, y with
+        | Some xs, Some ys -> xs.Length = ys.Length && List.forall2 same xs ys
+        | None, None -> true
+        | _ -> false) a b
+
+/// The functions an argument hands over (none in the list: out of reach); None for
+/// an argument that holds no function.
+and functionsHeldBy (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (arg: TypedExpr) : FunctionValue list option =
+    if holdsFunction env arg.Type then Some (functionValues env bound arg |> Option.defaultValue [])
+    // (A generic body hands on a parameter whose type is still open.)
+    elif (env.Shared.Subst.Resolve arg.Type).IsIRTInfer then functionValues env bound arg |> Option.filter (List.isEmpty >> not)
+    else None
+
+/// A `let` the walk passes on its way to a function: its name, and its unit for a
+/// closure that reads it.
+and enterLet (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (name: string) (varId: IRId) (value: TypedExpr) =
+    let units = kernelBodyUnits env bound value |> Result.defaultValue None
+    (passLet env bound name varId value, Map.add varId units bound)
+
+/// The body of a function value and what is known in it when it is called with
+/// arguments of these units and functions: the scope, the units by binder, the
+/// body. A parameter written with a type has that type's unit, not its argument's.
+/// None: no body is recorded, or the walk is deep in a recursion (`recursionDepth`).
+and enterCallee (caller: TypeEnv) (callee: FunctionValue) (functions: FunctionValue list option list)
+                (argUnits: UnitSig option list) (walk: UnitWalk) : (TypeEnv * Map<IRId, UnitSig option> * TypedExpr) option =
+    let found =
+        match callee.Function.Kind with
+        | TExprLambda li -> Some (callee.Scope, callee.Known, li.Params, li.Body, id)
+        | TExprVar (_, vid, _) ->
+            (match caller.Shared.FuncUnitBodies.TryGetValue vid with
+             | true, (scope, parms, body) -> Some (scope, callee.Known, parms, body, id)
+             | _ -> None)
+        | _ -> None
+    match found with
+    // (A function entered a fourth time changes its units with each recursive call.)
+    | Some (scope, units, parms, body, typeOf)
+            when parms.Length = argUnits.Length && recursionDepth caller callee < 3
+                 && (callee.Function.Kind.IsTExprLambda || caller.UnitWalks.Length < 32) ->
+        let paramUnits (p: TypedParam) (arg: UnitSig option) =
+            match typeOf p.Type with
+            | IRTInfer _ -> arg
+            | ArrayElem at when (typeOf at.ElemType).IsIRTInfer -> arg
+            | ArrayElem at -> IR.getUnits (caller.Shared.Subst.Resolve at.ElemType)
+            | t -> IR.getUnits (caller.Shared.Subst.Resolve t)
+        let held =
+            List.zip parms functions |> List.fold (fun m (p, fs) ->
+                match fs with
+                | Some fs -> Map.add p.VarId fs m
+                | None -> Map.remove p.VarId m) scope.ParamFunctions
+        let bound = List.fold2 (fun m (p: TypedParam) u -> Map.add p.VarId (paramUnits p u) m) units parms argUnits
+        // (InLambdaBody says what the walk records for, so it is the caller's: recordUnitScheme.)
+        Some ({ scope with ParamFunctions = held; UnitWalks = walk :: caller.UnitWalks; FollowedNames = []; InLambdaBody = caller.InLambdaBody }, bound, body)
+    | _ -> None
+
+/// How often the walk is inside of this function already.
+and recursionDepth (env: TypeEnv) (callee: FunctionValue) : int =
+    env.UnitWalks |> List.filter (fun (w: UnitWalk) -> sameFunction w.Callee callee.Function) |> List.length
+
+/// The unit of the call of `f` at arguments of these units, holding these functions
+/// (functionsHeldBy), computed from the functions `f` may be: Some u is what they give it (u = None, no claim, is a bare
+/// number); None, nothing is known of `f`. A unit rule a body breaks is the call's
+/// error, and so are two functions, one of which the program chooses, whose results
+/// differ in unit. A declared function's record (UnitScheme) stands for its body,
+/// except for one that takes a function: its unit is computed from the function
+/// this call passes.
+and calledUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (f: TypedExpr) (functions: FunctionValue list option list)
+                (argUnits: UnitSig option list) : TypeResult<UnitSig option option> =
+    // Not all the functions the name may hold are known: a parameter without a
+    // written unit takes no quantity, whose unit nothing could give the result.
+    let unknown () : TypeResult<UnitSig option option> =
+        match reassignedCallee env f, env.Shared.Subst.Resolve f.Type with
+        | Some name, FuncElem (paramTys, _) ->
+            let bare (t: IRType) =
+                match env.Shared.Subst.Resolve t with
+                | ArrayElem at -> (IR.getUnits (env.Shared.Subst.Resolve at.ElemType)).IsNone
+                | r -> (IR.getUnits r).IsNone
+            // (Recorded for a LAMBDA, whose body each call reads again when more is
+            // known: no demand, but the mark of an unknown callee, callsUnknown.)
+            let leftToCalls (u: UnitSig) =
+                match unitDemandsInWalk.Value.Value with
+                | Some demands when env.InLambdaBody && unitSigMentionsProbe u ->
+                    demands.Equal.Add((unitOpen, unitOpen))
+                    true
+                | _ -> false
+            List.truncate argUnits.Length paramTys
+            |> List.zip (List.truncate paramTys.Length argUnits)
+            |> List.fold (fun acc (u, p) ->
+                acc |> Result.bind (fun () ->
+                    match u with
+                    | Some u when bare p && not (unitCompatible u unitDimensionless) && not (leftToCalls u) && not (recordUnitDemand u unitDimensionless) ->
+                        Error (UnitMismatch ($"the argument of a call through '{name}', a function the program assigns again and that writes no unit for it", ppUnitSig unitDimensionless, ppUnitSig u))
+                    | _ -> Ok ())) (Ok ())
+            |> Result.map (fun () -> None)
+        | _ -> Ok None
+    // A lambda that is not applied where it is written converts nothing: what its body
+    // demands of two scales is judged first, as at any call of it (callUnits; G1015).
+    // (Not through a name the program assigns: the record was made before all the
+    // functions of the names its body calls were known.)
+    let judged (callee: FunctionValue) =
+        if f.Kind.IsTExprLambda || not callee.Function.Kind.IsTExprLambda || (reassignedCallee env f).IsSome then Ok None
+        else
+            let name = match f.Kind with TExprVar (n, _, _) -> n | _ -> "the function"
+            unitSchemeOf callee.Scope callee.Function
+            |> Option.map (fun scheme -> unitSchemeAt name scheme argUnits) |> Option.defaultValue (Ok None)
+    match functionValues env bound f with
+    | None -> unknown ()
+    | Some callees ->
+        callees
+        |> List.map (fun callee ->
+            judged callee
+            |> Result.bind (fun _ -> if f.Kind.IsTExprLambda then Ok () else judgeCaptured env callee argUnits)
+            |> Result.bind (fun () -> calledOneUnits env callee functions argUnits))
+        |> sequenceResults
+        |> Result.bind (fun results ->
+            if results.IsEmpty || results |> List.exists Option.isNone then unknown ()
+            else
+                results |> List.choose id |> List.fold (fun acc u ->
+                    acc |> Result.bind (fun (sofar: UnitSig option) ->
+                        match sofar, u with
+                        | Some a, Some b when not (unitCompatible a b) || not (unitSameScale a b) ->
+                            if recordUnitDemand a b then Ok sofar
+                            else Error (UnitMismatch ("the results of the functions this call may reach", ppUnitSig a, ppUnitSig b))
+                        | _ -> Ok (sofar |> Option.orElse u))) (Ok None)
+                |> Result.map Some)
+
+/// `calledUnits` for one function.
+and calledOneUnits (env: TypeEnv) (callee: FunctionValue) (functions: FunctionValue list option list)
+                   (argUnits: UnitSig option list) : TypeResult<UnitSig option option> =
+    argumentsMeet env callee.Function argUnits |> Result.bind (fun () ->
     let elemUnits (t: IRType) =
         match env.Shared.Subst.Resolve t with
         | ArrayElem at -> IR.getUnits (env.Shared.Subst.Resolve at.ElemType)
         | r -> IR.getUnits r
-    // Probe whenever some parameter is generic: the return transform needs a
-    // deduced return, but the EQUALITIES (FuncUnitEqualities) are demands on
-    // the arguments whatever the return type is.
-    if not parms.IsEmpty && (parms |> List.exists (fun p -> openElem p.Type)) then
-        let bound =
-            parms
-            |> List.mapi (fun i p ->
-                (p.VarId,
-                 if openElem p.Type then Some (unitOfDims (Map.ofList [ (unitProbeBase i, 1) ]))
-                 else elemUnits p.Type))
-            |> Map.ofList
-        let collected = ResizeArray<UnitSig * UnitSig>()
-        let slot = unitProbeEqualities.Value
-        let saved = slot.Value
-        slot.Value <- Some collected
-        let walked =
-            try kernelBodyUnits env bound body
-            finally slot.Value <- saved
-        if collected.Count > 0 then
-            env.Shared.FuncUnitEqualities[funcId] <- List.ofSeq collected
-        // The TRANSFORM is derived for a deduced return as before. A walk that
-        // recorded equations still yields one (`hyp(a, b) = sqrt(a*a + b*b)`
-        // returns unit(a)): the call judges the equations before the
-        // transform is applied, so a call that reaches the stamp satisfies them.
-        match walked with
-        // ...or an UNANNOTATED return the body made concrete through a generic
-        // cast (`Float64(reduce(row, (+))) / Float64(extents(row))`, stats.mean):
-        // the cast keeps its operand's unit, so the result still measures what
-        // the arguments measure, and nothing written on the signature says
-        // otherwise.
-        | Ok (Some u) when openElem retTy || unannotatedReturn ->
-            let n = unitNormalize u
-            let exponents =
-                parms |> List.mapi (fun i _ ->
-                    Map.tryFind (unitProbeBase i) n.Dims |> Option.defaultValue 0)
-            // Strip the probes back out; the SCALE stays (a body that divides by
-            // a `km` constant really does change the caller's magnitude).
-            let residual =
-                { n with
-                    Nominal = None
-                    Dims = n.Dims |> Map.filter (fun k _ -> not (k.StartsWith "__unit_probe_")) }
-            env.Shared.FuncUnitTransform[funcId] <- (exponents, residual)
-        | _ -> ()
+    let returnType (t: IRType) = match env.Shared.Subst.Resolve t with FuncElem (_, r) -> Some r | _ -> None
+    // The unit of the function's body at these arguments. A lambda calls itself
+    // through a name the program assigns.
+    let throughBody (name: string) =
+        match env.UnitWalks |> List.tryFind (fun (w: UnitWalk) -> sameFunction w.Callee callee.Function && w.EnteredAt = argUnits && sameFunctions w.EnteredWith functions) with
+        | Some walk ->
+            walk.Consulted <- true
+            Ok (Some walk.Assumed)
+        | None ->
+            let atAssumed (assumed: UnitSig option) =
+                let walk = { Callee = callee.Function; EnteredAt = argUnits; EnteredWith = functions; Assumed = assumed; Consulted = false }
+                match enterCallee env callee functions argUnits walk with
+                | None -> Ok None
+                | Some (env', bound', body) ->
+                    kernelBodyUnits env' bound' body
+                    |> Result.bind (fun u ->
+                        match returnType callee.Function.Type with
+                        // A written unit is the result's, and the body must have it.
+                        | Some r when not callee.Function.Kind.IsTExprLambda && (elemUnits r).IsSome -> ascribedUnits env' r u
+                        | _ -> Ok u)
+                    |> Result.map (fun u -> Some (u, walk.Consulted))
+            atAssumed None |> Result.bind (function
+                // The body calls itself: what it gives must hold with
+                // that call's result of the same unit.
+                | Some (Some u, true) ->
+                    atAssumed (Some u) |> Result.bind (function
+                        | Some (Some again, _) when not (unitCompatible u again) || not (unitSameScale u again) ->
+                            if recordUnitDemand u again then Ok (Some (Some u))
+                            else Error (UnitMismatch ($"the result of {name}, which calls itself: its unit changes with each call", ppUnitSig u, ppUnitSig again))
+                        | _ -> Ok (Some (Some u)))
+                | first -> Ok (first |> Option.map fst))
+    match callee.Function.Kind with
+    | TExprLambda _ -> throughBody "the function"
+    // An operator handed over, `sec((+), x)`: it runs where nothing converts.
+    | TExprSection op ->
+        (match argUnits with
+         | [ a; b ] ->
+             (match unitRulesForOp op a b, op, a, b with
+              | r, (OpAdd | OpSub | OpMod | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some x, Some y
+                    when Result.isError r || not (unitSameScale x y) ->
+                  if recordUnitDemand x y then Ok (Some (match op with OpAdd | OpSub | OpMod -> a | _ -> None))
+                  else Error (UnitMismatch ("the operands of an operator passed as a function, which converts nothing", ppUnitSig x, ppUnitSig y))
+              | r, _, _, _ -> r |> Result.map Some)
+         | _ -> Ok None)
+    | TExprCompose (OpCompose, f, g) ->
+        let part (stage: TypedExpr) functions units =
+            match functionValues { callee.Scope with UnitWalks = env.UnitWalks } callee.Known stage with
+            | Some [ one ] -> calledOneUnits env one functions units
+            | _ -> Ok None
+        part f functions argUnits |> Result.bind (function
+            | Some first -> part g [ None ] [ first ]
+            | None -> Ok None)
+    | TExprVar (name, vid, _) ->
+        let scheme =
+            match env.Shared.FuncUnitSchemes.TryGetValue vid with
+            | true, scheme -> Some scheme
+            | _ -> None
+        scheme |> Option.map (fun scheme -> unitSchemeAt name scheme argUnits) |> Option.defaultValue (Ok None)
+        |> Result.bind (fun recorded ->
+            if functions |> List.exists (function Some fs -> List.isEmpty fs | None -> false) then Ok None
+            elif env.Shared.FuncUnitBodies.ContainsKey vid
+                 && (functions |> List.exists Option.isSome
+                     || (env.Shared.RecursiveNestedFunctions.Contains vid && scheme.IsNone)
+                     || scheme |> Option.exists (fun s -> callsUnknown s || adoptsUnits s argUnits)) then
+                throughBody $"'{name}'"
+            else
+                match scheme with
+                | Some { Result = Some _ } -> Ok (recorded |> Option.map Some)
+                | _ -> Ok (returnType callee.Function.Type |> Option.bind elemUnits |> Option.map Some))
+    | _ -> Ok None)
+
+/// A call whose unit the dispatch could not read off a declaration's record (gap
+/// G1054): the callee is a VALUE -- a member of a tuple, an element of an array, a
+/// choice, a composition -- or one that is passed a function. Its unit is computed
+/// here from the functions it may be and put on the result, which without one is a
+/// bare number any annotation takes. A function argument is judged against the
+/// units its parameter's arrow writes. Left as it is while an argument's unit is
+/// open: the walk of the enclosing body, or its call, reads this one again. So is a
+/// call of a function or a lambda with a record of its own (UnitScheme), which the
+/// dispatch has judged and stamped -- not one through a name the program assigns,
+/// whose record is the first function's only, nor of a lambda whose record is not the
+/// whole of its body (callsUnknown).
+and stampValueCall (env: TypeEnv) (node: TypedExpr) : TypeResult<TypedExpr> =
+    let calleeType = match node.Kind with TExprApp (f, _) -> env.Shared.Subst.Resolve f.Type | _ -> IRTUnit
+    match node.Kind, calleeType with
+    | TExprApp (f, args), FuncElem (paramTys, retTy) ->
+        let elemOf (t: IRType) =
+            match env.Shared.Subst.Resolve t with
+            | ArrayElem at -> env.Shared.Subst.Resolve at.ElemType
+            | r -> r
+        let named =
+            match f.Kind, calleeDeclId env f with
+            | TExprVar _, Some vid -> env.Shared.DeclaredFuncIds.Contains vid || env.Shared.FuncSigVarRange.ContainsKey vid
+            | _ -> false
+        let handsFunction = args |> List.exists (fun a -> holdsFunction env a.Type)
+        let isOpen (a: TypedExpr) = not (holdsFunction env a.Type) && ((elemOf a.Type).IsIRTInfer || unitsStillOpen env a)
+        let answered =
+            (reassignedCallee env f).IsNone
+            && (match unitSchemeOf env f with
+                | Some scheme -> not (callsUnknown scheme || adoptsUnits scheme (args |> List.map (argumentUnit env)))
+                | None -> named)
+        if (answered && not handsFunction) || args |> List.exists isOpen then Ok node
+        else
+        let clash =
+            if not handsFunction || paramTys.Length <> args.Length then Ok ()
+            else
+                List.zip paramTys args |> List.fold (fun acc (p, a) ->
+                    acc |> Result.bind (fun () -> arrowUnitsClash env p a)) (Ok ())
+        clash |> Result.bind (fun () ->
+        calledUnits env Map.empty f (args |> List.map (functionsHeldBy env Map.empty)) (args |> List.map (fun a -> IR.getUnits (elemOf a.Type)))
+        |> Result.bind (fun claimed ->
+            match claimed with
+            | _ when (memberTypes env node.Type).IsSome || (env.Shared.Subst.Resolve node.Type).IsIRTInfer && (Option.flatten claimed).IsNone ->
+                tupleUnits env Map.empty node |> Result.map (function
+                    | Some (UnitNode _ as tree) ->
+                        // (`ap(two, q)`: the call's own type learns that it is a tuple later)
+                        let rec shape (tree: UnitTree) =
+                            match tree with
+                            | UnitLeaf _ -> env.Shared.Subst.Fresh ()
+                            | UnitNode parts -> IRTTuple (List.map shape parts)
+                        (if (env.Shared.Subst.Resolve node.Type).IsIRTInfer then
+                            unify env.Shared.Subst node.Type (shape tree) |> ignore)
+                        { node with Type = stampMembers env tree node.Type }
+                    | _ -> node)
+            | Some (Some u) ->
+                let recorded = unitSchemeOf env f |> Option.exists (_.Result.IsSome)
+                (match IR.getUnits (elemOf retTy) with
+                 // (A lambda writes none: what its type carries came with its body.)
+                 | Some written when not recorded && not f.Kind.IsTExprLambda ->
+                     if unitCompatible written u then Ok node
+                     else Error (UnitMismatch ("the result of this call, by the function it is given", ppUnitSig written, ppUnitSig u))
+                 | _ ->
+                     match env.Shared.Subst.Resolve node.Type with
+                     | ArrayElem _ -> Ok (stampElemUnits env (Some u) node)
+                     | t when (match IR.stripUnits t with IRTScalar _ | IRTInfer _ -> true | _ -> false) -> Ok { node with Type = IRTUnitAnnotated (IR.stripUnits t, u) }
+                     | _ -> Ok node)
+            | _ -> Ok node))
+    | _ -> Ok node
+
+/// Does the function value `a` give the units the arrow `arrow` writes? BL3006 when
+/// its body breaks a unit rule at the arrow's parameters, or computes another unit
+/// than the arrow's result.
+and arrowUnitsClash (env: TypeEnv) (arrow: IRType) (a: TypedExpr) : TypeResult<unit> =
+    let elemUnits (t: IRType) =
+        match env.Shared.Subst.Resolve t with
+        | ArrayElem at -> IR.getUnits (env.Shared.Subst.Resolve at.ElemType)
+        | r -> IR.getUnits r
+    match env.Shared.Subst.Resolve arrow with
+    | FuncElem (ps, r) when ps |> List.exists (fun p -> (elemUnits p).IsSome) && not (ps |> List.exists (holdsFunction env)) ->
+        (match functionValues env Map.empty a with
+         | None -> Ok ()
+         | Some values ->
+             values |> List.fold (fun acc v ->
+                 acc |> Result.bind (fun () ->
+                     calledOneUnits env v (ps |> List.map (fun _ -> None)) (ps |> List.map elemUnits)
+                     |> Result.bind (fun u ->
+                         match elemUnits r, u with
+                         | Some written, Some (Some computed) when not (unitCompatible written computed) || not (unitSameScale written computed) ->
+                             if a.Span.StartLine > 0 then setCurrentExprSpan a.Span
+                             Error (UnitMismatch ("the result of a function given where an arrow writes its units", ppUnitSig written, ppUnitSig computed))
+                         | _ -> Ok ()))) (Ok ()))
+    | _ -> Ok ()
 
 /// ELEMENT-level sibling of `kernelBodyUnits`, for the array operands of a
 /// nested map. The scalar walk answers about SCALAR positions and reads a
@@ -1488,13 +2605,16 @@ and funcUnitTransform (env: TypeEnv) (funcId: IRId) (unannotatedReturn: bool) (p
 /// is typed `Float64`), so the array-ness is in the expression SHAPE, not the
 /// type. The walk dispatches on shape for exactly that reason.
 and nestedOperandElemUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedExpr) : TypeResult<UnitSig option> =
-    let elemOfType (t: IRType) =
-        match env.Shared.Subst.Resolve t with
-        | ArrayElem at -> IR.getUnits at.ElemType
-        | resolved -> IR.getUnits resolved
     match e.Kind with
     | TExprCompute inner -> nestedOperandElemUnits env bound inner
     | TExprApply info -> nestedApplyElemUnits env bound info
+    | TExprFunctorMap (f, c) -> nestedStageElemUnits env bound f c e.Type
+    // The cells of a guard are its body's, a choice's are either side's: read
+    // there, since the form's own stamp may be provisional too.
+    | TExprGuard (_, body) -> nestedOperandElemUnits env bound body
+    | TExprChoice (l, r) ->
+        nestedOperandElemUnits env bound l |> Result.bind (fun lu ->
+        nestedOperandElemUnits env bound r |> Result.map (fun ru -> lu |> Option.orElse ru))
     // RECOMPUTE rather than read the stamp: a synthesized elementwise binop
     // (`w * ts`) carries a first-pass element annotation computed while the
     // captured param was unresolved. Leaves stay elem-aware, so a scalar
@@ -1507,11 +2627,12 @@ and nestedOperandElemUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e:
         nestedOperandElemUnits env bound inner |> Result.bind (unitRulesForUnaryOp op)
     // A whole-array negation or conjugate keeps its operand's cells' unit.
     | TExprArrayNegate inner | TExprArrayConjugate inner -> nestedOperandElemUnits env bound inner
-    | TExprVar (_, varId, _) ->
-        match Map.tryFind varId bound with
-        | Some u -> Ok u
-        | None -> Ok (elemOfType e.Type)
-    | _ -> Ok (elemOfType e.Type)
+    // (a parameter whose type may carry another's unit: PinnedParamUnits, G945)
+    | TExprVar (_, id, _) when env.Shared.PinnedParamUnits.ContainsKey id -> kernelBodyUnits env bound e
+    // What the type carries, else what the walk computes (its errors either way).
+    | _ ->
+        kernelBodyUnits env bound e |> Result.map (fun walked ->
+            carriedUnits env e.Type |> Option.filter (fun u -> not u.Open) |> Option.orElse walked)
 
 /// The element signature a nested `<@>` map PRODUCES: bind the kernel's params
 /// to its operands' element signatures (recomputed, not read off the
@@ -1523,6 +2644,12 @@ and nestedOperandElemUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e:
 /// Anything not modelled (non-lambda kernel, arity disagreement, co-iteration
 /// index params) returns None -- no claim, exactly as before.
 and nestedApplyElemUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (info: TypedApplyInfo) : TypeResult<UnitSig option> =
+    nestedKernelBody env bound info |> Result.bind (function
+        | Some (inKernel, body) -> kernelBodyUnits env inKernel body
+        | None -> Ok None)
+
+/// The body of a nested map's kernel, and the units its parameters have there.
+and nestedKernelBody (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (info: TypedApplyInfo) : TypeResult<(Map<IRId, UnitSig option> * TypedExpr) option> =
     let rec kernelLambda (k: TypedExpr) =
         match k.Kind with
         | TExprLambda li -> Some li
@@ -1534,14 +2661,110 @@ and nestedApplyElemUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (info
         | a :: tl ->
             nestedOperandElemUnits env bound a
             |> Result.bind (fun u -> collect (u :: acc) tl)
-    collect [] info.Arrays
+    // (A kernel with a parameter per member walks `zip(a, b)` as a and b.)
+    let operands =
+        match kernelLambda info.Kernel with
+        | Some li when li.Params.Length <> info.Arrays.Length ->
+            info.Arrays |> List.collect (fun a -> match a.Kind with TExprZip members -> members | _ -> [ a ])
+        | _ -> info.Arrays
+    collect [] operands
     |> Result.bind (fun inputUnits ->
         match kernelLambda info.Kernel with
         | Some li when li.Params.Length = inputUnits.Length ->
             let bound' =
                 List.fold2 (fun m (p: TypedParam) u -> Map.add p.VarId u m) bound li.Params inputUnits
-            kernelBodyUnits env bound' li.Body
+            argumentsMeet env info.Kernel inputUnits |> Result.map (fun () -> Some (bound', li.Body))
         | _ -> Ok None)
+
+/// Is `e` a `<$>` stage, bare or under `|> compute`?
+and isStageForm (e: TypedExpr) : bool =
+    match e.Kind with
+    | TExprFunctorMap _ -> true
+    | TExprCompute inner -> isStageForm inner
+    | _ -> false
+
+/// A block's `let f = <a function, a tuple, or a value that holds a function>` while the unit walk is under
+/// that let: a stage names its function (`f <$> c`), and the walk runs at the
+/// enclosing kernel's application, where the block's own names are not in scope.
+and nameStageLet (env: TypeEnv) (name: string) (varId: IRId) (value: TypedExpr) : TypeEnv =
+    match value.Kind with
+    | TExprLambda _ | TExprCompose (OpCompose, _, _) | TExprTuple _ ->
+        bindVarFull name varId value.Type None ReadOnly (Some value) env
+    | _ when holdsFunction env value.Type || (match value.Kind with TExprVar (_, v, _) -> env.ParamFunctions.ContainsKey v | _ -> false) ->
+        bindVarFull name varId value.Type None ReadOnly (Some value) env
+    | _ -> env
+
+/// The function a stage names, through its lets, each matched on the variable
+/// and not on the name alone: the walk may run in another scope than the one the
+/// stage was written in. A name out of reach is returned as it is.
+and stageFunction (env: TypeEnv) (stage: TypedExpr) : TypedExpr =
+    let rec chase (fuel: int) (e: TypedExpr) =
+        match e.Kind with
+        | TExprVar (name, vid, _) when fuel > 0 ->
+            (match lookupVar name env with
+             | Some { VarId = v; TypedValue = Some value } when v = vid -> chase (fuel - 1) value
+             | _ -> e)
+        | _ -> e
+    chase 64 stage
+
+/// The names a `let` takes a tuple apart into (`let (p, q) = (x * x, t)`), each with
+/// the unit of the member it names; none where the tuple's text is out of reach, or a
+/// type is written.
+and destructuredUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (b: TypedBinding) : TypeResult<(IRId * UnitSig option) list> =
+    match b.Destructure with
+    | DSTupleAt paths when paths.Length = b.SubBindings.Length && not b.Ascribed ->
+        let rec along (tree: UnitTree) (path: int list) =
+            match tree, path with
+            | UnitLeaf u, [] -> Some u
+            | UnitNode parts, k :: rest -> List.tryItem k parts |> Option.bind (fun part -> along part rest)
+            | _ -> None
+        tupleUnits env bound b.Value |> Result.map (function
+            | Some tree -> List.zip b.SubBindings paths |> List.choose (fun ((_, id, _), path) -> along tree path |> Option.map (fun u -> (id, u)))
+            | None -> [])
+    | _ -> Ok []
+
+/// The member `k` of a tuple value, through its lets.
+and tupleMember (env: TypeEnv) (value: TypedExpr) (k: int64) : TypedExpr option =
+    match (stageFunction env value).Kind with
+    | TExprTuple parts when k >= 0L && k < int64 parts.Length -> Some parts[int k]
+    | _ -> None
+
+/// The unit of the cells the stage `tF` yields over cells of the unit `cell`
+/// (None: the one its parameter's type carries), computed from its BODY as a
+/// map kernel's is (kernelBodyUnits): Some u is what
+/// the walk computed (u = None, no claim, is a bare number, as for the kernel);
+/// None, the stage is a declared function of concrete types, whose signature
+/// carries its unit. The parts of a composition `f >> g` are walked in order,
+/// g's parameter at the unit f's cells have. An operation the units forbid is
+/// the map's error. `bound` holds what the walk knows of the names around it.
+and stageBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (cell: UnitSig option option) (tF: TypedExpr) : TypeResult<UnitSig option option> =
+    let resolved = stageFunction env tF
+    match resolved.Kind with
+    | TExprLambda { Params = [ p ]; Body = body } ->
+        let bound = match cell with Some u -> Map.add p.VarId u bound | None -> bound
+        kernelBodyUnits env bound body |> Result.map Some
+    | TExprCompose (OpCompose, f, g) ->
+        stageBodyUnits env bound cell f |> Result.bind (fun first ->
+            let handed =
+                match first, env.Shared.Subst.Resolve f.Type with
+                | Some u, _ -> u
+                | None, FuncElem (_, r) -> IR.getUnits (env.Shared.Subst.Resolve r)
+                | None, _ -> None
+            stageBodyUnits env bound (handed |> Option.map Some) g)
+    | _ -> Ok None
+
+/// The stage twin of nestedApplyElemUnits (gap G672): `tF <$> tC` inside a
+/// kernel body, its cells' unit recomputed and its body walked at it. `ty` is
+/// the stage's own type, read for a declared function.
+and nestedStageElemUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (tF: TypedExpr) (tC: TypedExpr) (ty: IRType) : TypeResult<UnitSig option> =
+    nestedOperandElemUnits env bound tC |> Result.bind (fun cell ->
+        stageBodyUnits env bound (Some cell) tF |> Result.map (fun walked ->
+            match walked with
+            | Some u -> u
+            | None ->
+                match env.Shared.Subst.Resolve ty with
+                | ArrayElem at -> IR.getUnits (env.Shared.Subst.Resolve at.ElemType)
+                | r -> IR.getUnits r))
 
 /// `rExpr` is the right operand's typed expr, carried only so the `^` unit
 /// rule can read its exponent VALUE (see unitRulesForCaret); every other op
@@ -1644,7 +2867,11 @@ and inferArithType (builder: IRBuilder) mode op leftTy rightTy (rExpr: TypedExpr
 compares as its data POINTER, not element-wise, so two structurally equal arrays would answer \
 `false`. Compare the array components directly (`x == y` is elementwise and yields an array of \
 Bool) and combine the results, or compare tuples of scalars.")
-        | _ -> unitRulesForOp op (IR.getUnits l) (IR.getUnits r) |> Result.map ignore
+        | _ ->
+            unitRulesForOp op (IR.getUnits l) (IR.getUnits r) |> Result.bind (fun _ ->
+                match IR.getUnits l, IR.getUnits r with
+                | Some a, Some b -> requireSameScale "a comparison of tuples" a b
+                | _ -> Ok ())
     match op with
     | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe ->
         // Comparisons require compatible units (unitRulesForOp errors on
@@ -1698,7 +2925,7 @@ Bool) and combine the results, or compare tuples of scalars.")
         let isIndexType (t: IRType) = t.IsIRTIdxTagged
         let isIntegerScalar (t: IRType) =
             match t with
-            | IRTScalar (ETInt32 | ETInt64) -> true
+            | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
             | _ -> false
         let indexTypeName t =
             match t with

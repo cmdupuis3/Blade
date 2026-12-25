@@ -1,0 +1,7 @@
+// TEST: A Compound Read By A Literal That Is No Label (rejects)
+// Gap G753: a compound's coordinate over an EnumIdx axis is one of its labels.
+// ERROR: BL4003
+type R = EnumIdx<[3, 1, 2]>
+let v: Array<Int64 like R> = [10, 20, 40]
+let B = compound(v, mask(v, lambda(x) -> x > 0))
+let a = B(0)

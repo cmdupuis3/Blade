@@ -1,0 +1,31 @@
+// TEST: Memfree Calls Inside An Arm That Write Keep Their Order
+// Gap G660 controls: an argument writes the array another argument reads, so no
+// call of that arm is named ahead of the others; and an arm whose call hands its
+// argument back copies it before the argument is freed.
+type I = Idx<2>
+type A = Array<Float64 like I>
+let xs: A = [7.0, 8.0]
+function half(u: A) -> A = u * 0.5
+function same(u: A) -> A = u
+function bump(u: mut A) -> Float64 = {
+    u(0) = u(0) + 1.0
+    u(0)
+}
+function mix(s: Float64, v: A) -> A = v + s
+function ordered(k: Int64) -> Float64 = {
+    let mut c = xs * 1.0 |> compute
+    let a: A = if k == 0 then [1.0, 2.0] else mix(bump(c), half(c))
+    a(0) * 100.0 + a(1)
+}
+function handed(k: Int64) -> Float64 = {
+    let a: A = if k == 0 then [1.0, 2.0] else same(half(xs))
+    a(0) + a(1)
+}
+let p = ordered(1)
+// c is [8, 8] when half reads it: [4, 4] + 8
+// EXPECT: p = 1212.0
+let q = ordered(0)
+// EXPECT: q = 102.0
+let r = handed(1)
+// EXPECT: r = 7.5
+// EXPECT: xs = [7.0, 8.0]

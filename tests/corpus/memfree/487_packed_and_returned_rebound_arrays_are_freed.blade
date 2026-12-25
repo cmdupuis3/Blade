@@ -1,0 +1,43 @@
+// TEST: packed arrays, and arrays a function returns after a rebinding, are freed
+// Gap G981: a caller frees a packed array a call made with what the callee's own allocation recorded, and a rebound packed
+// name frees its previous pool; a function whose returned name was rebound only by owned moves hands its caller a pool.
+// The owned-move test counts the blocks at 40 and at 4 trips.
+type I = Idx<4>
+type Trips = Idx<40>
+type V = Array<Float64 like I>
+type S = Array<Float64 like SymIdx<2, 4>>
+type N = Array<Float64 like AntisymIdx<2, 4>>
+let a: V = [1.0, 2.0, 3.0, 4.0]
+function sym(k: Float64) -> S = method_for(a, a) <@> lambda(x, y) where comm(x, y) -> x * y + k |> compute
+function anti(k: Float64) -> N = method_for(a, a) <@> lambda(x, y) where anticomm(x, y) -> (x - y) * k |> compute
+function halve(m: S) -> S = method_for(m) <@> lambda(x) -> x * 0.5 |> compute
+function through(k: Float64) -> S = sym(k + 2.0)
+function fresh(u: V) -> V = u * 0.5 + 1.0
+function rebound(k: Float64) -> V = {
+    let mut w: V = [k, 2.0, 3.0, 4.0]
+    w = fresh(w)
+    w = fresh(w)
+    w
+}
+function rebound_twice(k: Float64) -> V = {
+    let mut w = rebound(k)
+    w = fresh(w)
+    w
+}
+function rebound_packed(k: Float64) -> S = {
+    let mut w = sym(k)
+    w = halve(w)
+    w
+}
+function visit(k: Float64) -> Float64 = {
+    let mut m = sym(k)
+    m = halve(m)
+    m = through(k)
+    let mut q = anti(k)
+    q = anti(k + 1.0)
+    let r = rebound_packed(k)
+    let v = rebound_twice(k)
+    m(0, 1) + q(2, 1) + r(3, 2) + reduce(v, (+))
+}
+let total = reduce(method_for(range<Trips>) <@> lambda(t) -> visit(Float64(t)), (+))
+// EXPECT: total = 2812.5

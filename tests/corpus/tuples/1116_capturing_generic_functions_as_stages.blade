@@ -1,0 +1,28 @@
+// TEST: Capturing Generic Functions As Stages
+// Gap G637: a generic declaration that reads a module binding, and a nested one
+// that reads its function's parameter, each a stage over a call's result; and an alias of the first.
+type I = Idx<3>
+let a: Array<Float64 like I> = [1.5, 0.0, -2.0]
+let n: Array<Int64 like I> = [1, 2, 3]
+let doubled: Bool = true
+function same(x: Array<Float64 like I>) -> Array<Float64 like I> = x
+function same_int(x: Array<Int64 like I>) -> Array<Int64 like I> = x
+function pick(z: T^0) = if doubled then z + z else z
+let fa = same(a)
+let na = same_int(n)
+let floats = pick <$> fa |> compute
+let ints = pick <$> na |> compute
+let same_pick = pick
+let aliased = same_pick <$> na |> compute
+function inside(x: Array<Float64 like I>, big: Bool) -> Array<Float64 like I> = {
+    function choose(z) = if big then z * z else z
+    let y = same(x)
+    choose <$> y |> compute
+}
+let squared = inside(a, true)
+let kept = inside(a, false)
+// EXPECT: floats = [3.0, 0.0, -4.0]
+// EXPECT: ints = [2, 4, 6]
+// EXPECT: aliased = [2, 4, 6]
+// EXPECT: squared = [2.25, 0.0, 4.0]
+// EXPECT: kept = [1.5, 0.0, -2.0]

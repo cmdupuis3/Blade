@@ -1,0 +1,10 @@
+// TEST: private-memo 207: a row kernel that can fail
+// The negative twin of 206: the kernel divides integers after its `prodsum`, and
+// the sum of the last row is zero. The use is not reached, so nothing fails.
+type I = Idx<2>
+type K = Idx<3>
+let x: Array<Int64 like I, K> = [[1, 2, 3], [0, 0, 0]]
+let t = method_for(x) <@> lambda(p: Array<Int64 like K>) -> 28 / prodsum(p, p)
+function f(q: Int64) -> Int64 = if q > 0 then t((0 : I)) else -1
+let a = f(0)
+// EXPECT: a = -1
