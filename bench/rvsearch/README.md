@@ -45,14 +45,30 @@ compared between the two programs only.
 
 ## Known limits
 
-- **Not benchmarked.** The timings the programs print are not a comparison. In single
-  untuned runs of 22 Dec 2026 Blade was much slower, nearly all of it in step 1. The first
-  suspect was that the 3 x 3 and 4 x 4 matrices of each epoch were allocated on the heap,
-  where the Fortran uses fixed local arrays. Since 25 Dec the compiler keeps most of them on
-  the stack; the 3 x 3 result of `precision` is still allocated at every epoch. The effect
-  on the time has not been measured.
+- **Slower than Fortran.** Median process time on a Ryzen 5800HS, 7 interleaved runs, 25 Dec
+  2026 (label `rvsearch` in `bench/results/stats.csv`):
+
+  | | 1 thread | 8 threads |
+  |---|---:|---:|
+  | Blade | 2.70 s | 0.64 s |
+  | gfortran 16 | 0.31 s | 0.09 s |
+  | ifx 2026.1 | 0.32 s | 0.09 s |
+
+  Nearly all of it is the noise fit. Keeping small matrices on the stack and writing short
+  sums in place made Blade 2.3 times faster than without them; the rest is not explained yet.
+- **The noise fit can stop at the wrong solution**, in both programs. On 400 synthetic stars
+  (half with a 0.30 m/s planet) 84 fits ended more than 3 below the best known log
+  likelihood, the worst by 34; more generations did not help. Pulling each candidate toward a
+  random one of the best 6, instead of the single best, left 14 at the same cost. Detection
+  rates did not change. Not adopted yet.
 - The noise is fitted with no planet in the model, so it absorbs part of the signal (z0
-  drops from 74.0 to 39.8). Refitting with the candidate included is the usual cure.
+  drops from 74.0 to 39.8). Refitting with the candidate included did **not** find more
+  planets on the same 400 stars (44% against 49% at 10% false alarms): z0 rises, but so does
+  the threshold.
+- Rounding is not a limit here: about 13 digits or better at 200, 600 and 1000 nights. It
+  would be for data about 1000 times more precise than the activity signal, where the joint
+  3 x 3 inverse keeps 3 to 5 digits and handling one series at a time about 9 (tested in a
+  Python model of the filter, not in these programs).
 - One planet, circular orbit, one instrument. The false-alarm bound treats the fitted noise
   as known.
 - Sizes are compile-time constants: change every `SIZE` line in both programs together.

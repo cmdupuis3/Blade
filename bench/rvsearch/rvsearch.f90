@@ -233,11 +233,10 @@ contains
   subroutine fit(best_th, best_l)                    ! differential evolution [P8]
     real(dp), intent(out) :: best_th(n_par), best_l
     real(dp) :: now(n_par, n_pop), nxt(n_par, n_pop), l(n_pop), ln(n_pop), v
-    type(star_model), allocatable :: m
+    type(star_model) :: m                            ! private to each thread: ifx 2026.1 fails on a private allocatable
     integer :: g, i, c, best, a, b, forced
     integer(int64) :: key
     !$omp parallel private(m, i, c, key, a, b, forced, v, g)
-    allocate (m)
     !$omp do schedule(static)
     do i = 1, n_pop
       do c = 1, n_par
