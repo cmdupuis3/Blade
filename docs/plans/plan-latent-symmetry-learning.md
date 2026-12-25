@@ -280,19 +280,45 @@ Every wrong cap was 1 for a law that allows 3. So the danger is one bad sensor t
 data: the scatter shrinks and the bias stays. Otherwise noise costs power, not correctness: laws that
 allow none are capped at 0 in 69 of 100 without noise, 61 at 1%, 28 at 3%, none at 10%.
 
-The remedy: the bias is at most (size of the Jacobian) × (noise variance) / (local spread of the
-points), and the residual variance of the fit stands in for the noise variance, which is right when
-both steps are measured equally well. The uncertainty is the larger of this and the disagreement. On
-the same laws the 11 and 24 wrong caps become 0 and 1, and at 0 to 3% noise with 2000 samples no
-count in the table of caps changes. It is in `check_screen.py`
-(`guard`) and in `lie.allowed` (`lie.slope_bias`, equal to numpy on the data of `lie/019`). Two of the 24
-laws were run through Blade: cap 1 before, 3 after. For a map that is itself random the bound is too
-large, which costs power only.
+A first remedy (commit e24288d1) bounded the bias by (size of the Jacobian) × (residual variance) / (spread
+inside the fitting window). It brought the 11 and 24 down to 0 and 1, but failed when the next state
+is measured without noise. Build note 10 replaces it.
 
 Position and velocity: 4000 samples, 0.3% to 10% on all coordinates, 0 wrong of 360; 12000 samples,
 3% and 10%, all or one coordinate, 0 wrong of 144; 8000 samples, one coordinate at 20% and 30%, 1 wrong
-of 60. The remedy is too blunt there: it gives no answer at all in the last case, and without noise
-caps at 0 fall from 13 to 10 of 16. A better bound would treat each block and direction by itself.
+of 60.
+
+**Build note 10 (2026-12-25): a limit on the noise bias, for both caps.** With noise of covariance N
+in the measured state, the true state lies on average `N ∇log p(x)` from the measured one (Tweedie), so
+the slopes lose `J N H`, `H = −∇∇log p`. Three things follow.
+
+- The bias depends on the density of the points, not on the width of the fit. `H` is the inverse
+  covariance of the weighted samples less `1/h²`.
+- N is not known, but the fit's residual covariance is `R = N' + J N Jᵀ`, N' the noise of the next
+  state. So `J N` is at most `R J⁻ᵀ`, however the noise is shared, and the limit is `R J⁻ᵀ H`.
+- It is a matrix. The position and velocity cap reads each 3 × 3 block of it by itself.
+
+The uncertainty is the larger of the fits' disagreement and this limit. It is in `lie.allowed`
+(`lie.slope_bias`), `check_screen.py` and `check_motion.py`. Terms with the curvature of the lens are
+left out, so it is a limit to first order in N.
+
+Wrong caps out of the laws that allow all three rotations (every other kind had none, but for 2 of 40
+`pair` laws without a limit in the second row):
+
+| cap | noise, on one coordinate | samples | no limit | first remedy | this limit |
+|---|---|---|---|---|---|
+| state | 20% / 30%, both steps | 16000 | 11 / 24 of 60 | 0 / 1 | 0 / 0 |
+| state | 30%, current state only | 16000 | 37 of 40 | 6 | 0 |
+| position, velocity | 20%, both steps | 12000 | 1 of 16 | not run | 0 |
+| position, velocity | 20%, current state only | 12000 | 1 of 16 | not run | 0 |
+
+The cost: none up to 3% noise (the tables of caps are the same), more answers of "no answer" under
+heavy noise. In the first row at 20% `pair` laws get their cap of 1 in 0 of 60 where 38 did without
+a limit.
+
+Two other ways were tried and are worse: solving `R = N + J N Jᵀ`, which assumes equal noise in both
+steps and left 7 and 14 wrong in the first row, and adding the estimated noise again and refitting (SIMEX), which
+makes the same assumption and left 5 and 12.
 
 ## 0. The pitch
 

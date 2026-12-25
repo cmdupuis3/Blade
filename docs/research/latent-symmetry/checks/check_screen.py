@@ -41,15 +41,15 @@ def merge(J):
     for i in range(6):A[:,:,i,i]-=zs[:,None]
     for i in range(3):A[:,:,i,i+3]=g[None]
     return np.linalg.svd(A,compute_uv=False)[:,:,4].max(1).min()
-def bias(X,Y,c,J,F,h,deg):
-    """noise in the measured state pulls every fitted slope towards 0, all fits alike, so their
-    disagreement misses it. Bound: |J| * noise variance / local spread, with the fit's own
-    residual variance for the noise (right when both steps are measured equally well)"""
-    d=(X-c)/h;w=np.exp(-(d*d).sum(1)/4);G=F(d,deg)*w[:,None];A=G.T@G
-    b=np.linalg.solve(A+1e-10*np.trace(A)/len(A)*np.eye(len(A)),G.T@((Y-c)*w[:,None]));e=(Y-c)*w[:,None]-G@b
-    m=(X-(w*w)@X/(w*w).sum())*w[:,None];q=(w**4).sum()/(w*w).sum()
-    dof=max((w*w).sum()-q*len(A),1.)
-    return np.linalg.norm(J,2)*np.linalg.norm(e.T@e/dof,2)/np.linalg.eigvalsh(m.T@m/(w*w).sum())[0]
+def pull(X,Y,c,J,F,h,deg):
+    """a limit on what noise in the measured state does to the Jacobian. All fits share it, so
+    their disagreement misses it. E[true | measured x] = x + N grad log p(x) (Tweedie), so the
+    slopes lose J N H with H = -hess log p. The fit's residual is R = N' + J N J^T, N' the noise of
+    the next state, so J N <= R J^-T whatever N' is; the samples' weighted covariance is
+    (H + 1/h^2)^-1."""
+    d=(X-c)/h;w=np.exp(-(d*d).sum(1)/4);G=F(d,deg)*w[:,None];A=G.T@G;T=(Y-c)*w[:,None];t=(w*w).sum()
+    e=T-G@np.linalg.solve(A+1e-10*np.trace(A)/len(A)*np.eye(len(A)),G.T@T);m=(X-(w*w)@X/t)*w[:,None]
+    return e.T@e/max(t-(w**4).sum()/t*len(A),1.)@np.linalg.inv(J).T@(np.linalg.inv(m.T@m/t)-np.eye(len(J))/h**2)
 def screen(X,Y,g,boots=6,guard=False):
     m=X.mean(0);l,v=np.linalg.eigh(np.cov(X.T));R=v/np.sqrt(l);X=(X-m)@R;Y=(Y-m)@R
     b=point(X,Y,*FITS[0][::-1])
@@ -61,7 +61,7 @@ def screen(X,Y,g,boots=6,guard=False):
             q=point(X[k],Y[k],h,d,b[0])
             if q is not None and q[2]>=60:Js.append(q[1])
     if len(Js)<.8*28:return None
-    J=np.mean(Js,0);r=max(max(np.linalg.norm(a-J,2) for a in Js),bias(X,Y,b[0],J,feats,.6,4) if guard else 0)
+    J=np.mean(Js,0);r=max(max(np.linalg.norm(a-J,2) for a in Js),np.linalg.norm(pull(X,Y,b[0],J,feats,.6,4),2) if guard else 0)
     iso=np.linalg.svd(np.eye(3)-J,compute_uv=False)[-1]/r
     return np.linalg.svd(J-np.trace(J)/3*np.eye(3),compute_uv=False)[0]/r,merge(J)/r,iso,r
 def randlaw(kind,g):

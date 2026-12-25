@@ -504,10 +504,12 @@ function local_fit(x: T^2, y: T^2, c: T^1, h: Float64, table: S^2, most: Int64) 
     (value, J, prodsum(F(0), F(0)))
 }
 
-/// A bound on what noise in the measured x does to the slopes of the fit: it pulls them
-/// towards 0, by |J| · (variance of the noise) / (spread of the samples near c). The
-/// residual variance of the fit stands for that of the noise, which is right when x and
-/// y are measured equally well, and too large when the map itself is random.
+/// A limit on what noise in the measured x does to the fitted Jacobian J: the largest
+/// singular value of R·J⁻ᵀ·H. On average the true state lies N·∇log p(x) from the measured
+/// one (Tweedie), N the covariance of the noise, so the slopes lose J·N·H with
+/// H = −∇∇log p. The fit's residual covariance is R = N' + J·N·Jᵀ, N' the noise of y, so
+/// J·N is at most R·J⁻ᵀ, however the noise is shared between x and y. H is the inverse
+/// covariance of the weighted samples less 1/h².
 function slope_bias(x: T^2, y: T^2, c: T^1, J: U^2, h: Float64, table: S^2, most: Int64) -> Float64 = {
     let n = extents(x)[0]
     let d = extents(x)[1]
@@ -518,10 +520,23 @@ function slope_bias(x: T^2, y: T^2, c: T^1, J: U^2, h: Float64, table: S^2, most
     let total = prodsum(F(0), F(0))
     let fourth = reduce(method_for(0..n) <@> lambda(a) -> F(0, a)^4.0, (+))
     let free = total - fourth / total * Float64(most)
-    let noise = singular(left, 0)^2.0 / (if free > 1.0 then free else 1.0)
+    let scale = 1.0 / (if free > 1.0 then free else 1.0)
+    let R = gram(left, left)
     let centre = method_for(0..d) <@> lambda(i) -> reduce(method_for(0..n) <@> lambda(a) -> F(0, a) * F(0, a) * x(a, i), (+)) / total |> compute
     let near = method_for(0..d, 0..n) <@> lambda(i, a) -> F(0, a) * (x(a, i) - centre(i)) |> compute
-    singular(J, 0) * noise * total / singular(near, d - 1)^2.0
+    let packed = gram(near, near)
+    let S = method_for(0..d, 0..d) <@> lambda(i, j) -> packed(i, j) |> compute
+    let one = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then Float64(1.0) else Float64(0.0) |> compute
+    let inverse = spd_solve(S, one)
+    let H = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then inverse(i, j) * total - 1.0 / (h * h) else inverse(i, j) * total |> compute
+    // R·J⁻ᵀ by the normal equations
+    let Jt = method_for(0..d, 0..d) <@> lambda(i, j) -> J(j, i) |> compute
+    let JJ = gram(Jt, Jt)
+    let A = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then JJ(i, j) + 1e-14 else JJ(i, j) |> compute
+    let RJ = method_for(0..d, 0..d) <@> lambda(i, j) -> scale * reduce(method_for(0..d) <@> lambda(k) -> R(i, k) * J(k, j), (+)) |> compute
+    let JN = spd_solve(A, RJ)
+    let loss = gram(JN, H)
+    singular(loss, 0)
 }
 
 function newton_step(x: T^2, y: T^2, c: Array<Float64 like Idx<9>>, h: Float64, table: S^2, terms: Int64) -> Array<Float64 like Idx<9>> = {
@@ -593,8 +608,8 @@ function fit_row(x: T^2, y: T^2, c0: Array<Float64 like Idx<9>>, h: Float64, tab
 /// eigenvalue (0 for complex ones), and to the nearest one with eigenvalue 1. Each
 /// must exceed 3 to count. The uncertainty is the largest disagreement between
 /// four local fits on the sample and on six resamples of it,
-/// or, if that is larger, a bound on the bias that noise in `now` gives all fits alike
-/// (`slope_bias`; plan, Build note 9). It expects both steps to be measured equally well.
+/// or, if that is larger, a limit on the bias that noise in `now` gives all fits alike
+/// (`slope_bias`; plan, Build notes 9 and 10).
 function allowed(now: T^2, next: T^2, key: Int64) = {
     let n = extents(now)[0]
     let d = extents(now)[1]

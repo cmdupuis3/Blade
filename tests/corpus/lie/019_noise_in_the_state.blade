@@ -1,8 +1,10 @@
 // TEST: lie: the bound on the bias that noise in the measured state gives every fit
 // Scaling by 0.6 allows the rotation of the plane. With noise of 0.2 on the first
-// coordinate, now and next, its fitted slope is too small by about 0.6 * 0.04 / (local
-// spread, here near 0.25), and the two slopes look different. Without noise the bound
-// is nothing. The wrong caps this prevents need thousands of samples: plan, Build note 9.
+// coordinate, now and next, its fitted slope is too small by about 0.6 * 0.04, and the
+// two slopes look different. The limit is larger, by 1 + 1 / 0.6^2 if it puts all the noise
+// on the state: about 0.09 on average, and 0.0638 on this sample, as numpy finds
+// (check_screen.pull). Without noise it is nothing. The wrong caps this prevents need
+// thousands of samples: plan, Build notes 9 and 10.
 import lie
 import rand as r
 type N = Idx<200>
@@ -18,6 +20,6 @@ let table = lie.monomials(2)
 let clean = lie.slope_bias(x, next, rest, J, 0.6, table, 10)
 let noisy = lie.slope_bias(now_noisy, next_noisy, rest, J, 0.6, table, 10)
 let nothing = clean < 1e-9
-let about = noisy > 0.06 && noisy < 0.25
+let about = noisy > 0.0637 && noisy < 0.0639
 // EXPECT: nothing = true
 // EXPECT: about = true
