@@ -1,9 +1,9 @@
 // Lie-algebra helpers over matrices stacked along a leading generator axis, as
 // Blade source. The forward half of docs/plans/plan-latent-symmetry-learning.md
 // §4.2 (P0): everything here is generic over extents and runs on dense rank-2
-// generators; the nullspace / eigen steps (`m.svd`, `m.eigh`) need a DECLARED
-// operand shape and therefore live in the program that knows its extents --
-// the corpus directory tests/corpus/lie/ shows each of them spelled out.
+// generators; steps that use `m.svd` need a DECLARED operand shape and therefore
+// live in the program that knows its extents -- the corpus directory
+// tests/corpus/lie/ shows each of them spelled out.
 //
 //     import lie
 //     let Ls: Array<Float64 like G, D, D> = stack(Lx, Ly, Lz)
@@ -31,6 +31,9 @@
 // (B2.2). A V-statistic over paired samples is biased toward the identity
 // transform (RIGOR.md B2.6): descend the U forms.
 module lie
+
+import math as m
+import rand as r
 
 /// p·q for rank-2 p, q (Gram against the transpose).
 function mm(p: T^2, q: T^2) -> T^2 = {
@@ -217,4 +220,155 @@ function poly_hessian_pair(xa: T^1, axa: T^1, xb: T^1, axb: T^1, c: Float64, k: 
     let g = c + prodsum(xa, xb)
     let kf = Float64(k)
     kf * g ^ (k - 1) * prodsum(axa, axb) + kf * (kf - 1.0) * g ^ (k - 2) * prodsum(axa, xb) * prodsum(xa, axb)
+}
+
+/// Centre a sample set (rows = samples) and give it unit covariance:
+/// (Z, R, Rinv) with Z(a) = R·(x(a) − mean), R symmetric. A generator L found on
+/// Z acts on the data around their mean as Rinv·L·R. The covariance must have
+/// full rank: drop constant or dependent coordinates first.
+function whiten(x: T^2) = {
+    let n = extents(x)[0]
+    let d = extents(x)[1]
+    let xt = transpose(x, [0, 1])
+    let mu = method_for(xt) <@> lambda(col: T^1) -> reduce(col, (+)) / Float64(n) |> compute
+    let xc = method_for(x) <@> lambda(row: T^1) -> row - mu |> compute
+    let xct = transpose(xc, [0, 1])
+    let C: Array<Float64 like Idx<d>, Idx<d>> = gram(xct, xct) / Float64(n)
+    let (Q, l) = m.eigh(C)
+    let rs = method_for(0..d, 0..d) <@> lambda(i, k) -> Q(i, k) / sqrt(l(k)) |> compute
+    let is = method_for(0..d, 0..d) <@> lambda(i, k) -> Q(i, k) * sqrt(l(k)) |> compute
+    let R = gram(rs, Q)
+    let Rinv = gram(is, Q)
+    let Z = gram(xc, R)
+    (Z, R, Rinv)
+}
+
+// ---------------------------------------------------------------------------
+// How many symmetries does a SAMPLE show? (plan §4.3)
+//
+// The gap in an eigenvalue ladder cannot answer: there is always a largest gap,
+// so "none" is never found, and a weakly broken direction sits between the
+// exact ones and the rest. `discover` tests each count m = d(d−1)/2, .., 1
+// against the sample's own noise: under "the m lowest directions are exact
+// symmetries" the sum of their eigenvalues is a degenerate U-statistic, whose
+// law the wild (random-sign) bootstrap reproduces once two estimated things are
+// projected out -- the directions themselves and the centre they turn about.
+// The answer is the largest count that is not rejected.
+//
+// The thresholds were set on development laws and then frozen; their scores on
+// other laws and seeds are in docs/research/latent-symmetry/checks/check_count.py.
+
+/// The sample × sample Gaussian kernel, its diagonal pairs dropped.
+function kernel_offdiag(z: T^2, s2: Float64) = {
+    let n = extents(z)[0]
+    method_for(0..n, 0..n) <@> lambda(a, b) -> if a == b then 0.0 else gauss_kernel(z(a), z(b), s2) |> compute
+}
+
+/// Σ_ab w(c, a) h(a, b) w(c, b) for each draw c, h the Hessian pair kernel of the
+/// field u(a) (one direction evaluated at every sample).
+function signed_forms(u: T^2, z: T^2, K: T^2, w: T^2, s2: Float64) -> Array<Float64 like Idx<400>> = {
+    let uu = gram(u, u)
+    let uz = gram(u, z)
+    let n = extents(z)[0]
+    let own = method_for(zip(u, z)) <@> lambda(p: T^1, q: T^1) -> prodsum(p, q) |> compute
+    let h = method_for(0..n, 0..n) <@> lambda(a, b) ->
+        K(a, b) * (uu(a, b) / s2 - (own(a) - uz(a, b)) * (uz(b, a) - own(b)) / (s2 * s2)) |> compute
+    let wh = gram(w, h)
+    method_for(range<Idx<400>>) <@> lambda(c) -> prodsum(wh(c), w(c)) |> compute
+}
+
+/// Standard deviation (population form).
+function spread(v: T^1) -> T^0 = {
+    let c = Float64(extents(v))
+    let mu = reduce(v, (+)) / c
+    sqrt(reduce((v - mu) ^ 2, (+)) / c)
+}
+
+/// The symmetries of the law a sample came from: (count, L, rungs).
+///
+/// `count` is the number of independent rotations that preserve the law, or −1
+/// for "cannot tell from this sample". L(k), k < count, are the generators in
+/// the whitened coordinates of `whiten(x)`, unit Frobenius norm; at −1 they are
+/// the unsettled candidates. Row k of
+/// `rungs` is the evidence for a count of k + 1 (rows below the answer split equal
+/// directions and say nothing against it): its p-value; the break per
+/// direction it would have seen, and the direction's own ladder value, both as
+/// fractions of the ladder value of a direction that is no symmetry.
+///
+/// The count is −1 when p-value levels of 5% and 1/401 give different counts,
+/// when the visible break exceeds 0.01, or when the directions do
+/// not close into a Lie algebra within 0.1. A break weaker than the
+/// resolution IS counted as a symmetry. Compact symmetries only (RIGOR.md B1);
+/// work and memory grow as n².
+function discover(x: T^2, key: Int64) = {
+    let resolution: Float64 = 0.01      // the largest unseen break per direction of a settled count
+    let closure: Float64 = 0.1          // the largest closure defect per direction of one
+    let n = extents(x)[0]
+    let d = extents(x)[1]
+    let e = d + 1
+    let p = d * e
+    let top = d * (d - 1) / 2
+    let s2 = Float64(d) / 3.0
+    let pairs = Float64(n) * (Float64(n) - 1.0)
+    let (z, wr, wi) = whiten(x)
+    // z with a column of ones: a generator is a d × (d + 1) matrix, rotation and shift
+    let z1 = method_for(0..n, 0..e) <@> lambda(a, s) -> if s < d then z(a, s) else 1.0 |> compute
+    let K = kernel_offdiag(z, s2)
+    // T(a, rlt) = Σ_b K(a, b) z1(b, r) z1(b, l) z1(b, t)
+    let cubic = method_for(0..(e * e * e), 0..n) <@> lambda(q, b) -> z1(b, q / (e * e)) * z1(b, (q / e) % e) * z1(b, q % e) |> compute
+    let T3 = gram(K, cubic)
+    // W(a, r, lt): the Hessian kernel summed over the second sample
+    let W = method_for(0..n, 0..d, 0..p) <@> lambda(a, r, q) -> {
+        let l = q / e
+        let t = q % e
+        let one = T3(a, (d * e + d) * e + t)
+        let same = if r == l then one / s2 else 0.0
+        let far = z(a, r) * z(a, l) * one - z(a, r) * T3(a, (d * e + l) * e + t) - z(a, l) * T3(a, (r * e + d) * e + t) + T3(a, (r * e + l) * e + t)
+        same - far / (s2 * s2)
+    } |> compute
+    // the Hessian form on generators, and its ladder from the bottom
+    let Wq = method_for(0..p, 0..(n * d)) <@> lambda(q, ar) -> W(ar / d, ar % d, q) |> compute
+    let Zq = method_for(0..p, 0..(n * d)) <@> lambda(q, ar) -> if ar % d == q / e then z1(ar / d, q % e) else 0.0 |> compute
+    let H0 = gram(Zq, Wq) / pairs
+    let H: Array<Float64 like Idx<p>, Idx<p>> = method_for(0..p, 0..p) <@> lambda(i, j) -> (H0(i, j) + H0(j, i)) / 2.0 |> compute
+    let (Q, desc) = m.eigh(H)
+    let lam = method_for(0..p) <@> lambda(i) -> desc(p - 1 - i) |> compute
+    let B = method_for(0..p, 0..p) <@> lambda(i, q) -> Q(q, p - 1 - i) |> compute
+    // the scale: the mean form over unit off-diagonal symmetric directions
+    let offdiag = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then 0.0 else H(i * e + j, i * e + j) + H(i * e + j, j * e + i) |> compute
+    let ref = reduce(reduce(offdiag, (+)), (+)) / (Float64(d) * Float64(d - 1))
+    // random signs, one row of draws per sample
+    let signs = method_for(0..n) <@> lambda(a) -> 2.0 * Float64(floor(2.0 * r.uniform_at(key, 0, a * 400, 400))) - 1.0 |> compute
+    let w = transpose(signs, [0, 1])
+    // u(k, a) = direction k at sample a; P(k·p + j, a) pairs it with direction j there
+    let U = method_for(0..top, 0..n, 0..d) <@> lambda(k, a, r1) -> reduce(method_for(0..e) <@> lambda(s) -> B(k, r1 * e + s) * z1(a, s), (+)) |> compute
+    let WB = gram(B, transpose(Wq, [0, 1]))
+    let P = method_for(0..(top * p), 0..n) <@> lambda(kj, a) -> reduce(method_for(0..d) <@> lambda(r1) -> U(kj / p, a, r1) * WB(kj % p, a * d + r1), (+)) / pairs |> compute
+    let Z = gram(P, w)
+    // base(k, c): the signed statistic of direction k in draw c
+    let base = method_for(0..top) <@> lambda(k) -> signed_forms(U(k), z, K, w, s2) / pairs |> compute
+    let nul = method_for(0..top, 0..400) <@> lambda(k, c) -> {
+        let plain = reduce(method_for(0..(k + 1)) <@> lambda(i) -> base(i, c), (+))
+        let fitted = reduce(method_for(0..(k + 1)) <@> lambda(i) -> reduce(method_for((k + 1)..p) <@> lambda(j) -> Z(i * p + j, c) * Z(i * p + j, c) / (if lam(j) > 1e-12 then lam(j) else 1e-12), (+)), (+))
+        plain - fitted
+    } |> compute
+    let above = method_for(0..top) <@> lambda(k) -> {
+        let stat = reduce(method_for(0..(k + 1)) <@> lambda(i) -> lam(i), (+))
+        reduce(Int64(nul(k) >= stat), (+))
+    } |> compute
+    let rungs = method_for(0..top, 0..3) <@> lambda(k, c) -> {
+        if c == 0 then (1.0 + Float64(above(k))) / 401.0
+        else if c == 1 then 3.0 * spread(nul(k)) / (ref * Float64(k + 1))
+        else lam(k) / ref
+    } |> compute
+    let most = reduce(method_for(0..top) <@> lambda(k) -> if above(k) > 0 then k + 1 else 0, lambda(a, b) -> if a > b then a else b, Int64(0))
+    let sure = reduce(method_for(0..top) <@> lambda(k) -> if rungs(k, 0) > 0.05 then k + 1 else 0, lambda(a, b) -> if a > b then a else b, Int64(0))
+    let size = method_for(0..top) <@> lambda(k) -> sqrt(reduce(method_for(0..d, 0..d) <@> lambda(i, j) -> B(k, i * e + j) * B(k, i * e + j), (+), axes = 2)) |> compute
+    let L = method_for(0..most, 0..d, 0..d) <@> lambda(k, i, j) -> B(k, i * e + j) / size(k) |> compute
+    let count = if most != sure then -1
+                else if most == 0 then 0
+                else if rungs(most - 1, 1) > resolution then -1
+                else if closure_defect(L) > 2.0 * closure * Float64(most) then -1
+                else most
+    (count, L, rungs)
 }

@@ -880,17 +880,18 @@ and intrinsicForms : (string list * IntrinsicForm) list =
       // is a literal so both lanes print the same text. The three-argument form
       // `__math_converged(cond, "message", "BL8010")` is the iteration-BUDGET
       // verdict (eig's Francis QR on a finite operand: the language's "budget ran
-      // out" code, as a `while`-guarded recursion's); no other code is admitted.
+      // out" code, as a `while`-guarded recursion's); "BL8001" is a run-time
+      // sized operand of the wrong shape. No other code is admitted.
       [ "__math_converged" ], (fun env _ _ args ->
           match args with
           | [ condE; { Kind = ExprKind.ExprLit (LitString msg) } ] ->
               ValueSome (
                   checkExpr env (IRTScalar ETBool) condE
                   |> Result.map (fun tCond -> mkTyped (TExprConstraintCheck (tCond, "BL8008", msg)) IRTUnit))
-          | [ condE; { Kind = ExprKind.ExprLit (LitString msg) }; { Kind = ExprKind.ExprLit (LitString "BL8010") } ] ->
+          | [ condE; { Kind = ExprKind.ExprLit (LitString msg) }; { Kind = ExprKind.ExprLit (LitString ("BL8010" | "BL8001" as code)) } ] ->
               ValueSome (
                   checkExpr env (IRTScalar ETBool) condE
-                  |> Result.map (fun tCond -> mkTyped (TExprConstraintCheck (tCond, "BL8010", msg)) IRTUnit))
+                  |> Result.map (fun tCond -> mkTyped (TExprConstraintCheck (tCond, code, msg)) IRTUnit))
           | _ -> ValueNone)
 
       // ---- __display_emit(head, quoted, data, metaTail): display module ----

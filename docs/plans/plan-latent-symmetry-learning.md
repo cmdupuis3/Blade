@@ -95,6 +95,34 @@ a statistic, and its realism term is the Hessian form only (the finite-`t` paire
 gradients for the Hessian term and agrees to the digits printed. Costs: 0.6 s compiled, 34 s
 in the interpreter differential (a busy box).
 
+**Build note 4 (2026-12-25): counting symmetries from a sample, `lie.discover`.** §4.3 reads
+the count off the largest gap in the ladder. On random samples that rule is wrong for most
+laws: it cannot answer 0, and it called a law with one rotation three in 48 of 48 runs at
+`N = 2000`. `lie.discover(x, key)` replaces it with a test, and returns −1 when the sample
+cannot tell. For `m = d(d−1)/2 .. 1` the statistic is the sum of the `m` lowest eigenvalues of
+the Gaussian Hessian form over affine generators `(A, b)` (diagonal pairs dropped, `σ² = d/3`);
+its null law comes from 400 random-sign draws with the estimated directions projected out
+(`−Σ Z_ij²/λ_j` over the other directions `j`). The projection is a first-order argument, not a
+theorem; its calibration was checked by simulation only. The count is the largest `m` not
+rejected. It is −1 when the 5% and 1/401 levels disagree, when three null standard deviations
+per direction exceed 1% of a non-symmetry's eigenvalue, or when the directions do not close.
+Scores with the thresholds frozen (`checks/check_count.py`; 20 runs per law, 15 laws in 3 to 6
+dimensions, three of them new):
+
+| N | right | cannot tell | wrong |
+|---|---|---|---|
+| 1000 | 164 | 131 | 5 |
+| 2000 | 285 | 15 | 0 |
+
+Four of the five wrong counts are one new law (two vectors turned together, `d = 6`, 4 for 3).
+At `N = 500` it almost always says −1 unless the count is 0. What a count does NOT say: a
+break weaker than about 1% is counted as a symmetry, and discrete symmetries stay invisible
+(§3.4). Rows of the evidence table below the answer are not evidence against it: they split
+equal directions. Cost grows as `N²`: 2.5 s at `d = 3`, 12 s at `d = 6`, one thread. Not
+built: the functional rows of §4.3 step 2, the `G_ψ` normalization, and classification.
+`m.eigh` now also takes operands whose size is known only at run time (`math/319`, `320`), so a
+library function can call it. Pins: `lie/015`, `examples/12_counting_symmetries.blade`.
+
 ## 0. The pitch
 
 LieGAN (Yang et al., ICML 2023) learns Lie-algebra generators of a data symmetry by

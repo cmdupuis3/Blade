@@ -17,6 +17,25 @@ Tests: `tests/corpus/math/`, `blade test linalg`, `blade test lapack`, `blade te
 
 The names with `m.` need `import math as m`.
 
+The matrix size must be known when the program is compiled, except for `m.eigh`: inside a function that
+takes arrays of any size, give the operand a type with the length read from the array.
+
+```blade
+import math as m
+function largest(s: T^2) = {
+    let d = extents(s)[0]
+    let S: Array<Float64 like Idx<d>, Idx<d>> = s
+    let (Q, l) = m.eigh(S)
+    l(0)
+}
+let A: Array<Float64 like Idx<2>, Idx<2>> = [[2.0, 1.0], [1.0, 2.0]]
+let top = largest(A)
+// EXPECT: top = 3.0
+```
+
+A matrix that turns out not to be square stops the program (BL8001). Such a call always runs Blade's own
+routine, also when LAPACK is installed.
+
 ## Factor once, solve many times
 
 ```blade

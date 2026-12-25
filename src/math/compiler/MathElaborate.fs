@@ -17,7 +17,7 @@
 ///   m.lu_solve(f, b) | m.lu_solve(LU, piv, b)      -- A.x = b from the factors, bitwise m.solve(A, b)
 ///   m.lu_solve_t(f, b) | m.lu_solve_t(LU, piv, b)  -- A^T.x = b from the same factors
 ///   m.svd(A) | m.svd(A, SWEEPS)    -- thin SVD, m >= n -> (U, S, V), S descending
-///   m.eigh(S) | m.eigh(S, SWEEPS)  -- symmetric -> (Q, LAM), LAM descending
+///   m.eigh(S) | m.eigh(S, SWEEPS)  -- symmetric -> (Q, LAM), LAM descending; S's size may be known only at run time
 ///   m.expm(A)                      -- matrix exponential, A n x n (scaled Taylor-18 + squarings)
 ///   m.unfold(X, MODE)              -- Kolda-Bader mode-n matricization
 ///   m.mode_product(X, U, MODE)     -- tensor x matrix along MODE
@@ -230,6 +230,14 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
     | "eigh", (aE :: rest) ->
         let markerRoute = List.isEmpty rest && Blade.LinAlgPatterns.lapackAvailable ()
         sweepsArg statics "eigh" rest |> Result.bind (fun sweeps ->
+        match shapeOf env scope aE with
+        // Rank 2 with a length the program knows only when it runs: one routine for every size. It is the Jacobi
+        // routine with the LAPACK gate on too.
+        | Ok (VArray ({ Extents = [ r; c ] } as s)) when r.IsNone || c.IsNone ->
+            elemWidth env "eigh" (labelOf env aE) s |> Result.bind (fun _ ->
+                ensure st (fingerprint "eigh" (box ("runtime", sweeps, widthKey p))) "eigh" (fun nm -> Ok (eighRuntimeDecl p nm sweeps)))
+            |> Result.map (fun nm -> syn (ExprApp (v nm, [aE])))
+        | _ ->
         (if markerRoute then dimsOfMarker else dimsOf) env scope "eigh" aE |> Result.bind (fun dims ->
             match dims with
             | [n; n2] when n = n2 ->

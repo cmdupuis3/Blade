@@ -1,0 +1,26 @@
+// TEST: lie: discover finds no symmetry in a square, and says when a sample is too small to tell
+// Three laws. A square filled evenly: turning it by a small angle changes it,
+// so none. A noisy ring keeps one rotation: 240 points find it (its test does
+// not reject, its generator is the quarter turn) but could hide a break above
+// the resolution, so the count is -1. Forty points of a round cloud: -1 too.
+// Settled counts of 1 and 3 need about 2000 points and are in
+// examples/12_counting_symmetries.blade; scores over many seeds are in
+// docs/research/latent-symmetry/checks/check_count.py.
+import lie
+import rand as r
+let radius = 1.0 + 0.1 * r.normal_at(11, 1, 0, 240)
+let angle = 6.283185307179586 * r.uniform_at(11, 2, 0, 240)
+let ring: Array<Float64 like Idx<240>, Idx<2>> = method_for(range<Idx<240>>, range<Idx<2>>) <@> lambda(a, i) -> radius(a) * (if i == 0 then cos(angle(a)) else sin(angle(a))) |> compute
+let square: Array<Float64 like Idx<240>, Idx<2>> = r.uniform_at(11, 3, 0, [240, 2])
+let cloud: Array<Float64 like Idx<40>, Idx<3>> = r.normal_at(11, 4, 0, [40, 3])
+let (ring_count, Lr, er) = lie.discover(ring, 5)
+let (square_count, Ls, es) = lie.discover(square, 5)
+let (cloud_count, Lc, ec) = lie.discover(cloud, 5)
+// the ring's generator is the quarter turn, up to sign
+let turn = abs(abs(Lr(0, 0, 1)) - sqrt(0.5)) < 0.05 && abs(Lr(0, 0, 1) + Lr(0, 1, 0)) < 0.1
+let ring_keeps = er(0, 0) > 0.05
+// EXPECT: ring_keeps = true
+// EXPECT: ring_count = -1
+// EXPECT: square_count = 0
+// EXPECT: cloud_count = -1
+// EXPECT: turn = true

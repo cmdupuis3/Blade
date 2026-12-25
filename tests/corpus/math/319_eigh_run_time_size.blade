@@ -1,0 +1,30 @@
+// TEST: Math eigh: a matrix whose size is known only at run time gives the fixed-size answer
+// Inside a function over T^2 the operand has no static length. One generated
+// routine serves every size: here 3 and 2, and Float32. S's eigenpairs are those of math/021
+// ([[2, 1, 0], [1, 2, 1], [0, 1, 2]]: 2 + sqrt 2, 2, 2 - sqrt 2).
+import math as m
+function spectrum(s: T^2) = {
+    let d = extents(s)[0]
+    let S: Array<Float64 like Idx<d>, Idx<d>> = s
+    let (Q, l) = m.eigh(S)
+    (Q, l)
+}
+function top32(s: T^2) = {
+    let d = extents(s)[0]
+    let S: Array<Float32 like Idx<d>, Idx<d>> = s
+    let (Q, l) = m.eigh(S)
+    l(0)
+}
+let S: Array<Float64 like Idx<3>, Idx<3>> = [[2.0, 1.0, 0.0], [1.0, 2.0, 1.0], [0.0, 1.0, 2.0]]
+let (Qf, lf) = m.eigh(S)
+let (Q, l) = spectrum(S)
+let P: Array<Float64 like Idx<2>, Idx<2>> = [[2.0, 1.0], [1.0, 2.0]]
+let (Q2, l2) = spectrum(P)
+let F: Array<Float32 like Idx<2>, Idx<2>> = [[2.0, 1.0], [1.0, 2.0]]
+let ok32 = abs(top32(F) - 3.0) < 0.00001
+let dq = method_for(range<Idx<3>>, range<Idx<3>>) <@> lambda(i, j) -> abs(Q(i, j) - Qf(i, j)) |> compute
+let same = reduce(reduce(dq, (+)), (+)) + abs(l(0) - lf(0)) + abs(l(1) - lf(1)) + abs(l(2) - lf(2)) < 1e-14
+let ok2 = abs(l2(0) - 3.0) < 1e-14 && abs(l2(1) - 1.0) < 1e-14
+// EXPECT: same = true
+// EXPECT: ok2 = true
+// EXPECT: ok32 = true

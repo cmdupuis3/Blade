@@ -1,0 +1,46 @@
+// How many symmetries does a data set have?
+//
+// A law keeps some rotations and breaks the rest. From a sample alone every
+// rotation looks slightly broken, so the question is statistical: which breaks
+// are larger than the sample's own noise? `lie.discover` answers with a count,
+// or with -1 when the sample cannot tell.
+//
+// Four laws in three dimensions, 2000 points each:
+//   round    every rotation keeps it                        3
+//   spindle  only turns about the third axis keep it        1
+//   box      no small rotation keeps it                     0
+//   round, but only its first 300 points                   -1
+
+import lie
+import rand as r
+
+let static n = 2000
+type Sample = Idx<n>
+type Space = Idx<3>
+type Few = Idx<300>
+
+let g: Array<Float64 like Sample, Space> = r.normal_at(3, 1, 0, [n, 3])
+let u: Array<Float64 like Sample, Space> = r.uniform_at(3, 2, 0, [n, 3])
+let pick = r.uniform_at(3, 3, 0, n)
+// Two kinds of point, near and far, so that the clouds are not Gaussian: a
+// Gaussian has every rotation once its axes are rescaled, whatever made it.
+let size: Array<Float64 like Sample> = method_for(range<Sample>) <@> lambda(a) -> if pick(a) < 0.5 then Float64(0.5) else Float64(1.5) |> compute
+
+let round: Array<Float64 like Sample, Space> = method_for(range<Sample>, range<Space>) <@> lambda(a, i) -> size(a) * g(a, i) |> compute
+let spindle: Array<Float64 like Sample, Space> = method_for(range<Sample>, range<Space>) <@> lambda(a, i) -> if i == 2 then g(a, i) else size(a) * g(a, i) |> compute
+let few: Array<Float64 like Few, Space> = method_for(range<Few>, range<Space>) <@> lambda(a, i) -> round((Int64(a) : Sample), i) |> compute
+
+let (round_count, round_gens, round_evidence) = lie.discover(round, 1)
+let (spindle_count, spindle_gens, spindle_evidence) = lie.discover(spindle, 1)
+let (box_count, box_gens, box_evidence) = lie.discover(u, 1)
+let (few_count, few_gens, few_evidence) = lie.discover(few, 1)
+
+// The spindle's generator turns the first two axes into each other.
+let axis_error = abs(spindle_gens(0, 0, 2)) + abs(spindle_gens(0, 1, 2))
+let axis_found = axis_error < 0.1
+
+// EXPECT: round_count = 3
+// EXPECT: spindle_count = 1
+// EXPECT: box_count = 0
+// EXPECT: few_count = -1
+// EXPECT: axis_found = true
