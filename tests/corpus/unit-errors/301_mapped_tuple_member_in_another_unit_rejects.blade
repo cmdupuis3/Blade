@@ -1,0 +1,13 @@
+// TEST: A Member Of A Tuple Cell That A Call Returns (rejects)
+// ERROR: BL3006
+// Gap G1016: the member had the unit of the kernel's cell, km, where the body gives km^2.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let t: Float64<second> = 1.5
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function two(x) = (x, x * x)
+let pairs = method_for(d) <@> lambda(x) -> two(x) |> compute
+let s: Float64<km> = pairs(0)[1]

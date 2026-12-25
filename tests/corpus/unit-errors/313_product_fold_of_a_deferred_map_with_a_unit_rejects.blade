@@ -1,0 +1,6 @@
+// TEST: A product fold of a waiting map whose cells carry a unit (rejects)
+// The stored form is refused, and so is this one (G1114): two metres multiplied are no metre.
+Unit m
+let t: Array<Float64<m> like Idx<2>> = [1.0, 2.0]
+let r = reduce(t <@> lambda(c) -> c, (*))
+// ERROR: BL3006

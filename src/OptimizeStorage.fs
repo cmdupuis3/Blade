@@ -318,20 +318,8 @@ type private LengthSource =
     | OfBinding of IRId
     | OfRange of IRExpr list
 
-/// ARE THE ARRAYS A CO-ITERATION WALKS TOGETHER PROVED EQUAL IN LENGTH? (gap G984.)
-/// Their lengths are compared when the walk starts (BL8011, the co-iteration
-/// guard), so a map whose lengths are not proved equal can fail before its first
-/// cell, whatever its kernel does. Every reading of "this map cannot fail" asks
-/// here: the private memo's eager fill, Lowering's placement of a deferred read
-/// (BL6002) and the C++ generator's early force. Proved:
-///   * literal extents, equal on every axis walked together. A PARAMETER's
-///     literal is another argument's copied by the specializer, so `isParam`
-///     operands are not judged by it (the guard compares them as well);
-///   * one LENGTH SOURCE for all: the same array, scalar maps over one array
-///     (through aliases), ranges of the same bounds. No name on the way may be
-///     bound to a value again, or be annotated with another literal length.
-/// An application that walks no two arrays together compares nothing: true.
-let coIterationAgrees (modules: IRModule list) : (IRId -> bool) -> ApplyInfo -> bool =
+/// What fixes the length of a top-level array, and of an operand of a walk (LengthSource).
+let private lengthSources (modules: IRModule list) : (IRId -> LengthSource) * (IRExpr -> LengthSource option) =
     let owner = ownersOf modules
     let rebound = reboundIn modules
     // the computation under `|> compute`; any other form is itself, and `sourceOf` follows only the forms it names
@@ -377,6 +365,23 @@ let coIterationAgrees (modules: IRModule list) : (IRId -> bool) -> ApplyInfo -> 
         | IRVar (id, _) -> Some (sourceOf seen id)
         | IRRange (ixs, _) -> rangeSource ixs
         | _ -> None
+    (sourceOf Set.empty, operandSource Set.empty)
+
+/// ARE THE ARRAYS A CO-ITERATION WALKS TOGETHER PROVED EQUAL IN LENGTH? (gap G984.)
+/// Their lengths are compared when the walk starts (BL8011, the co-iteration
+/// guard), so a map whose lengths are not proved equal can fail before its first
+/// cell, whatever its kernel does. Every reading of "this map cannot fail" asks
+/// here: the private memo's eager fill, Lowering's placement of a deferred read
+/// (BL6002) and the C++ generator's early force. Proved:
+///   * literal extents, equal on every axis walked together. A PARAMETER's
+///     literal is another argument's copied by the specializer, so `isParam`
+///     operands are not judged by it (the guard compares them as well);
+///   * one LENGTH SOURCE for all: the same array, scalar maps over one array
+///     (through aliases), ranges of the same bounds. No name on the way may be
+///     bound to a value again, or be annotated with another literal length.
+/// An application that walks no two arrays together compares nothing: true.
+let coIterationAgrees (modules: IRModule list) : (IRId -> bool) -> ApplyInfo -> bool =
+    let (_, operandSource) = lengthSources modules
     fun isParam info ->
         if info.Arrays.Length < 2 || not (info.IsCoIteration || not info.SharedIndexTypes.IsEmpty) then true
         else
@@ -393,9 +398,35 @@ let coIterationAgrees (modules: IRModule list) : (IRId -> bool) -> ApplyInfo -> 
                         | [ Some _ ] -> true
                         | _ -> false))
             literalsAgree
-            || (match info.Arrays |> List.map (operandSource Set.empty) |> List.distinct with
+            || (match info.Arrays |> List.map operandSource |> List.distinct with
                 | [ Some _ ] -> true
                 | _ -> false)
+
+/// THE LENGTHS ONLY THE RUN KNOWS, for the private memo's totality reading (IRTotality.ModuleMapFacts, gap G413): the
+/// top-level array an array's length comes from, when that one is evaluated at its statement and never bound again (an
+/// array literal's or a stored map's own, a file read's, a call result's), and the axis whose length a scalar name holds
+/// (`let n = extents(xs)`). `isDeferred`: the module's waiting maps, whose own cells do not exist yet.
+let runTimeLengths (modules: IRModule list) (isDeferred: IRId -> bool) : (IRId -> IRId option) * (IRId -> (IRId * int) option) =
+    let owner = ownersOf modules
+    let rebound = reboundIn modules
+    let (sourceOf, _) = lengthSources modules
+    let root (id: IRId) =
+        // (an array built over a range is its own source: the range has no binding to name)
+        let r = match sourceOf id with OfBinding r -> r | OfRange _ -> id
+        match owner.TryGetValue r with
+        | true, (_, { Type = t }) when not (rebound r || isDeferred r) ->
+            (match stripUnits t with ArrayElem at when not at.IsVirtual -> Some r | _ -> None)
+        | _ -> None
+    // WALKER: whitelist -- a scalar bound to one axis's length, through aliases; default None = "some other number", safe because a range up to it is then not proved inside the array
+    let rec axisOf (seen: Set<IRId>) (id: IRId) : (IRId * int) option =
+        match owner.TryGetValue id with
+        | true, (_, b) when not (seen.Contains id || rebound id) ->
+            (match b.Value with
+             | IRExtent (IRVar (g, _), k) -> root g |> Option.map (fun r -> (r, k))
+             | IRVar (src, _) when not (rebound src) -> axisOf (seen.Add id) src
+             | _ -> None)
+        | _ -> None
+    (root, axisOf Set.empty)
 
 /// A PURE, TOTAL scalar body over the parameters `ps`: literals, the
 /// parameters, arithmetic that cannot trap (no integer `/` `%` `^`, no

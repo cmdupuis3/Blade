@@ -156,7 +156,8 @@ let rec zonkType (subst: Subst) (ty: IRType) : IRType =
         // (LABEL ORDINALS below); only a kernel's operand stays a range.
         (match slots, ret' with
          | [ SIdxVirt ix ], IRTIdxTagged (IRTScalar ETString, IRefNamed _) -> IRTArrow ([ SIdx (zonkIndexType subst ix) ], ret', identity)
-         | _ -> IRTArrow (slots |> List.map zonkSlot, ret', identity))
+         | _ when ret.IsIRTArrow -> IRTArrow (slots |> List.map zonkSlot, ret', identity)
+         | _ -> IR.flattenArrayArrow (IRTArrow (slots |> List.map zonkSlot, ret', identity)))
     | IRTGroupKeys (outer, source, enumValues) -> IRTGroupKeys (zonkIndexType subst outer, zonkIndexType subst source, enumValues)
 
 /// (Extents are IRExpr, not IRType.) An unnamed axis of a lambda parameter that
@@ -3065,11 +3066,13 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
                  ctx.EnumKeyErrors.Add((expr.Span, "RaggedIdx requires at least one prior index in the array's index list: an array literal typed with a leading `RaggedIdx<_>` has no outer axis for its row lengths to vary over (formalism 4.4; the opaque form is the type of a row PEELED from a ragged parent). Add an outer index, e.g. Array<T like Idx<n>, RaggedIdx<lens>>."))
              | _ -> ())
             TExprArrayLit (es |> List.map (fun e -> literalRow.Value <- true; z e),
-                           { arrTy with ElemType = zt arrTy.ElemType
-                                        IndexTypes = arrTy.IndexTypes |> List.map (zonkIndexType subst) })
+                           IR.flattenArrayCells
+                               { arrTy with ElemType = zt arrTy.ElemType
+                                            IndexTypes = arrTy.IndexTypes |> List.map (zonkIndexType subst) })
         | TExprZip es -> TExprZip (zs es)
         | TExprStack es -> TExprStack (zs es)
         | TExprJoin (es, d) -> TExprJoin (zs es, d)
+        | TExprSubset (a, d, lo, n) -> TExprSubset (z a, d, lo, n)
         | TExprSequence es -> TExprSequence (zs es)
         | TExprAlign (es, sp) -> TExprAlign (zs es, sp)
         // Structured
@@ -3187,7 +3190,10 @@ let rec zonkExpr (subst: Subst) (expr: TypedExpr) : TypedExpr =
     // its open operand gave it, because the guard (guardSubscripts) trusts no
     // type -- only the closed PROVEN list -- and retyping a value node without
     // its binding / kernel return / apply output would only make them disagree.
-    let zonked = intEnumEdges { expr with Kind = kind; Type = zt expr.Type } |> labelEdges |> labelValue expr
+    // (a unit that reached a bare literal through its variable, `if far then t * t else
+    // 0.0` over cells t, is the other value's: the settle pass would read it as written)
+    let zonkedType = match expr.Kind, expr.Type with TExprLit _, IRTInfer _ -> IR.stripUnits (zt expr.Type) | _ -> zt expr.Type
+    let zonked = intEnumEdges { expr with Kind = kind; Type = zonkedType } |> labelEdges |> labelValue expr
     // An index cast `(e : I)` whose operand was still OPEN when it was typed
     // got the checked conversion (TypeCheckInfer.inferIndexCast); when the
     // operand turned out to be a PROVEN index of I itself (a same-tag

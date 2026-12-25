@@ -4,7 +4,8 @@
 // pack (`h(args)`) would be copied with a pack the specialization no longer
 // has. Refused at lowering, like the rolled form (arity/491).
 // ERROR: BL7004
-// ERROR-CONTAINS: passes the pack
+// ERROR-CONTAINS: subscripted by an index that is not known in this specialization
+// (A named lambda is a declaration, so `h` takes an instance per arity since G947: `p[k]` is refused there.)
 // REJECT-AT: lower
 function polySum(args: Poly<T^0>) -> T^0 = {
     let terms = method_for(range<Idx<arity(args)>>) <@> lambda(k) -> {

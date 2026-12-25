@@ -1,0 +1,7 @@
+// TEST: a block's lambda refuses a call that its integer literal does not fit, as at top level (rejects)
+// Gap G925 (G547's rule: the same declaration answers the same in a block).
+// ERROR: BL3019
+let r = {
+    let f = lambda(x) -> x / 2
+    f(3.0)
+}

@@ -1,0 +1,27 @@
+// TEST: A Match Over Arrays Written As A Map's Operand
+// Gap G1073. The `match` was left in the operand's place, and the C++ read an array
+// that was never declared (BL9002). An `if` there has always had a name of its own.
+type I = Idx<3>
+let xs: Array<Float64 like I> = [1.0, 2.0, 0.0]
+let ys: Array<Float64 like I> = [4.0, -1.0, 3.0]
+let ks: Array<Int64 like I> = [1, 2, 3]
+let mapped = method_for(match ks(0) with | 3 -> xs | _ -> ys) <@> lambda(v) -> v + v |> compute
+let guarded = method_for(match ks(2) with | 0 -> xs | n if n > 2 -> ys | _ -> xs) <@> lambda(v) -> v * 3.0 |> compute
+let summed = (match ks(1) with | 2 -> xs | _ -> ys) + 1.0 |> compute
+let folded = reduce(method_for(match ks(0) with | 1 -> xs | _ -> ys) <@> lambda(v) -> v * v, (+))
+let zipped = method_for(zip(match ks(0) with | 1 -> xs | _ -> ys, ks)) <@> lambda(v, k) -> v * Float64(k) |> compute
+let applied = object_for(lambda(v: Float64) -> v - 1.0) <@> (match ks(0) with | 3 -> xs | _ -> ys) |> compute
+function in_a_body(k: Int64) -> Float64 = {
+    let a = method_for(match k with | 1 -> xs | _ -> ys) <@> lambda(v) -> v + 1.0 |> compute
+    a(0) + reduce(a, (+))
+}
+let first = in_a_body(1)
+let second = in_a_body(2)
+// EXPECT: mapped = [8.0, -2.0, 6.0]
+// EXPECT: guarded = [12.0, -3.0, 9.0]
+// EXPECT: summed = [2.0, 3.0, 1.0]
+// EXPECT: folded = 5.0
+// EXPECT: zipped = [1.0, 4.0, 0.0]
+// EXPECT: applied = [3.0, -2.0, 2.0]
+// EXPECT: first = 8.0
+// EXPECT: second = 14.0

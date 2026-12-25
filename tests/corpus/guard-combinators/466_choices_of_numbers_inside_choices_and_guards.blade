@@ -1,0 +1,26 @@
+// TEST: Choices Of Numbers Inside Choices, Guards And Arithmetic
+// Gap G1101. A choice whose operand is itself a choice of numbers was taken for a map that
+// waits: at the top level it was not printed, and in arithmetic the interpreter stopped.
+let s: Float64 = 4.0
+let z: Float64 = 0.0
+let k: Int64 = 0
+let nested = (z <|> z) <|> s
+let right = z <|> (z <|> s)
+let product = s * ((z <|> s) <|> s)
+let guarded = guard(true, z <|> s)
+let closed = guard(false, s <|> z)
+let whole = (k <|> Int64(3)) + (k <|> (k <|> Int64(4)))
+function in_a_body(x: Float64) -> Float64 = {
+    let c = (x <|> x) <|> s
+    c + guard(x > 1.0, (z <|> x) <|> s)
+}
+let first = in_a_body(0.0)
+let second = in_a_body(2.0)
+// EXPECT: nested = 4.0
+// EXPECT: right = 4.0
+// EXPECT: product = 16.0
+// EXPECT: guarded = 4.0
+// EXPECT: closed = 0.0
+// EXPECT: whole = 7
+// EXPECT: first = 4.0
+// EXPECT: second = 4.0

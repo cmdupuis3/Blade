@@ -1,0 +1,5 @@
+// TEST: an integer literal beside `<|>` does not become a float (rejects)
+// Gap G1086's other side: a literal adapts in width, never in class (formalism 2.4).
+// ERROR: BL3001
+let s: Float64 = 0.5
+let a = s <|> 1

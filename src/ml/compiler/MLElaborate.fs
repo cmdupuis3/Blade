@@ -1942,6 +1942,7 @@ let rec private rewriteExpr (st: ElabState) (statics: StaticEnv) (aliases: Set<s
     | ExprKind.ExprGroupBucket g -> r g |> Result.map (fun g' -> inheritSpan e (ExprGroupBucket g'))
     | ExprKind.ExprAlign (es, spec) -> rList es |> Result.map (fun es' -> inheritSpan e (ExprAlign (es', spec)))
     | ExprKind.ExprJoin (es, d) -> rList es |> Result.map (fun es' -> inheritSpan e (ExprJoin (es', d)))
+    | ExprKind.ExprSubset (a, d, rng) -> r a |> Result.bind (fun a' -> r rng |> Result.map (fun g -> inheritSpan e (ExprSubset (a', d, g))))
     | ExprKind.ExprTupleIndex (t, i) ->
         r t |> Result.bind (fun t' -> r i |> Result.map (fun i' -> inheritSpan e (ExprTupleIndex (t', i'))))
     | ExprKind.ExprGuard (c, b) ->
@@ -2092,9 +2093,9 @@ let private expandModule (modules: ModuleDecl list) (decls: Located<Decl> list) 
         (mapDecls emptyStatics false None declsNoImport |> Result.mapError Choice1Of2) |> Result.bind (fun decls1 ->
         // Fold failures are the type-checker's to report; elaboration only
         // needs the successfully folded environment.
-        match Blade.StaticEval.resolveModuleStatics modules decls1 with
+        match Blade.ElabShapes.elaborationStatics modules decls1 with
         | Error e -> Error (Choice1Of2 (err5000 $"ML elaboration: static resolution failed: {e}"))
-        | Ok (statics, _) ->
+        | Ok statics ->
             // The equiv judgment runs HERE, at the pass-1/pass-2 seam: `ml.*`
             // op calls are still surface-visible, and specs resolve through
             // the identical static machinery pass 2 uses, so judgment and

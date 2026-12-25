@@ -1,0 +1,9 @@
+// TEST: A Fold Of Metres Times Seconds Is Not In Seconds (rejects)
+// Gap G1093: accepted, since the metres of the cells were lost.
+Unit m
+Unit s
+type I = Idx<3>
+let d: Array<Float64<m> like I> = [1.0, 2.0, 0.0]
+let t: Float64<s> = 2.0
+let q = reduce(d * t, (+)) + t
+// ERROR: BL3006

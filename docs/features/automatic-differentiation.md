@@ -57,14 +57,15 @@ Forward mode takes more, because its derivatives run in program order.
 |---|---|---|
 | Elementwise and outer-product maps, `zip`, `halo` | yes | yes, bound to a `let` and computed |
 | Arrays written as arithmetic: `2.0 * x`, `-x`, `x ^ 2`, `exp(x)`, `x [*] y` | yes | yes |
-| `transpose`, `stack`, `sequence`, `replicate`, `join`, `guard`, `sort`, `gram`, `gram_apply` | yes | yes |
+| `transpose`, `stack`, `sequence`, `replicate`, `join`, `subset`, `split`, `guard`, `sort`, `gram`, `gram_apply` | yes | yes |
 | LU solves, `m.lu_solve` | yes | yes |
 | Pipelines, `>>@`, `@>>`, `<$>` | yes | yes |
 | Sums and means over the groups of `group_by` | yes | yes |
 | A map whose kernel has a `where` clause; `reynolds(...)` | yes | no |
 | Kernels that take whole rows, or a pack `Poly<T^k>` | yes | no |
 | `if` / `else` | yes | no |
-| Overwriting a variable; `reduce(..., (*))` | yes | no |
+| Overwriting a number, a cell or a whole array: `s = s * x`, `a(0) *= x`, `y = 3.0 * y` | yes | yes, in straight-line code |
+| `reduce(..., (*))` | yes | no |
 | `compound`, `<\|:>` | yes, except a fold over the compacted array | no |
 | Joins `<&>`, `<&!>`; `>>=`; `match`; a `while`-guarded recursive array | no | no |
 | `<\|>` | never | never |
@@ -209,6 +210,11 @@ it too. The cost of this choice is that a rule exists only where Blade can alrea
   storage, which is why a `where` clause is refused there.
 - **`grad` and `jvp` check each other.** For any direction, the gradient's product with it must equal
   the directional derivative. The tests of each rule pin that difference at zero.
+
+- **Reverse mode evaluates forward expressions again**, after the whole body has run. So before a
+  statement that overwrites a number, a cell or a whole array which was read, it keeps the old value in
+  a `let` (`GradNormalize.saveOverwritten`). It cannot do that for a row (`let r = a(0)`, then a store
+  into `a`) or for a read inside a loop, a kernel or a condition: those are refused, BL5500.
 
 ## Not built
 

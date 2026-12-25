@@ -519,7 +519,7 @@ let private o3OpNames =
 let private shapeOfStatic (sv: StaticValue) : InvShape =
     match sv with
     | SVInt _ | SVFloat _ | SVBool _ -> InvScalar
-    | SVTuple _ -> InvAgg None
+    | SVCells _ -> InvAgg None
     | _ -> InvShapeUnknown
 
 /// The scalar builtins a certified body may apply to invariants.
@@ -550,6 +550,13 @@ let rec private judge (ctx: Ctx) (env: Map<string, RepStatus>) (e: Expr)
                     | Rep _ -> reject "a representation-typed value may not be packed into a literal aggregate -- the aggregate does not transform as a rep"
                     | Opaque -> Ok Opaque)))
             (Ok (Inv (InvAgg None)))
+    // a subset of an invariant array is one; a representation's components are not to be taken apart
+    | ExprKind.ExprSubset (a, _, _) ->
+        j a |> Result.bind (fun sa ->
+            match sa with
+            | Inv _ -> Ok (Inv (InvAgg None))
+            | Rep _ -> reject "a subset of a representation-typed value is some of its basis-dependent components -- it does not transform as a rep"
+            | Opaque -> Ok Opaque)
     | ExprKind.ExprVar n ->
         match Map.tryFind n env with
         | Some st -> Ok st

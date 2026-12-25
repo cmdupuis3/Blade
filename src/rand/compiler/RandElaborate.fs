@@ -335,6 +335,7 @@ let rec private rewriteExpr (statics: StaticEnv) (aliases: Set<string>) (e: Expr
     | ExprKind.ExprGroupBucket g -> r g |> Result.map (fun g' -> inheritSpan e (ExprGroupBucket g'))
     | ExprKind.ExprAlign (es, spec) -> rList es |> Result.map (fun es' -> inheritSpan e (ExprAlign (es', spec)))
     | ExprKind.ExprJoin (es, d) -> rList es |> Result.map (fun es' -> inheritSpan e (ExprJoin (es', d)))
+    | ExprKind.ExprSubset (a, d, rng) -> r a |> Result.bind (fun a' -> r rng |> Result.map (fun g -> inheritSpan e (ExprSubset (a', d, g))))
     | ExprKind.ExprTupleIndex (t, i) ->
         r t |> Result.bind (fun t' -> r i |> Result.map (fun i' -> inheritSpan e (ExprTupleIndex (t', i'))))
     | ExprKind.ExprGuard (c, b) ->
@@ -408,9 +409,9 @@ let private expandModule (modules: ModuleDecl list) (decls: Located<Decl> list) 
     if Set.isEmpty aliases then Ok decls
     else
         let declsNoImport = decls |> List.filter (not << isRandImport)
-        match resolveModuleStatics modules declsNoImport with
+        match Blade.ElabShapes.elaborationStatics modules declsNoImport with
         | Error e -> Error $"rand elaboration: static resolution failed: {e}"
-        | Ok (statics, _) ->
+        | Ok statics ->
             declsNoImport |> List.fold (fun acc d ->
                 acc |> Result.bind (fun out ->
                     // Stamp the user decl's span so every syn-built node attributes to this declaration's source line.

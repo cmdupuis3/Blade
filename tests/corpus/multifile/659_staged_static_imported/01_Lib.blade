@@ -1,0 +1,6 @@
+// TEST: A static tuple of functions imported from a library is selected in a static former
+// MODULE: Lib
+module Lib
+let static k = 3.0
+let static kernels = (lambda(x) -> x + 1.0, lambda(x) -> x * k)
+let static unused_width = 2

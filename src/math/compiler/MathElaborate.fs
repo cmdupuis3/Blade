@@ -16,6 +16,10 @@
 ///   m.lu(A)                        -- the factorization KEPT: (LU, piv), LU n x n Float64, piv n Int64
 ///   m.lu_solve(f, b) | m.lu_solve(LU, piv, b)      -- A.x = b from the factors, bitwise m.solve(A, b)
 ///   m.lu_solve_t(f, b) | m.lu_solve_t(LU, piv, b)  -- A^T.x = b from the same factors
+///   m.det(A)                       -- the determinant (0 for a singular matrix)
+///   m.inv(A)                       -- the inverse, from one LU factorization (singular: BL8007)
+///   m.cholesky(A)                  -- symmetric positive definite -> lower L, A = L L^T (else BL8008)
+///   m.qr(A)                        -- thin QR -> (Q, R), Q m x r, R r x n, r = min(m, n), R's diagonal >= 0
 ///   m.svd(A) | m.svd(A, SWEEPS)    -- thin SVD, m >= n -> (U, S, V), S descending
 ///   m.eigh(S) | m.eigh(S, SWEEPS)  -- symmetric -> (Q, LAM), LAM descending
 ///   m.unfold(X, MODE)              -- Kolda-Bader mode-n matricization
@@ -106,7 +110,7 @@ let private staticInt (statics: StaticEnv) (what: string) (e: Expr) : Result<int
 
 // Op elaboration
 
-let private opList = "matmul, solve, lu, lu_solve, lu_solve_t, svd, eigh, eig, unfold, mode_product, hosvd"
+let private opList = "matmul, solve, lu, lu_solve, lu_solve_t, det, inv, cholesky, qr, svd, eigh, eig, unfold, mode_product, hosvd"
 
 /// The width part of a generated routine's fingerprint: one routine per (op, shape, config, width).
 let private widthKey (p: Prec) = widthName p.Width
@@ -204,6 +208,28 @@ let private elabOp (st: GenState) (env: Env) (scope: Scope) (op: string) (args: 
         Ok (syn (ExprApp (v marker, [luE; pivE; bE])))
     | ("lu_solve" | "lu_solve_t"), _ ->
         Error $"{op}: expected {op}(f, b) with f = lu(A), or {op}(LU, piv, b) -- b a length-n vector, returning x"
+    | ("det" | "inv" | "cholesky"), [ aE ] ->
+        // (inv's body factors with the `__math_lu` marker and is generated all the same: its operand is the routine's
+        // own parameter, so an inline literal argument needs no refusal here.)
+        dimsOf env scope op aE |> Result.bind (fun dims ->
+            match dims with
+            | [ n; n2 ] when n = n2 ->
+                let decl = match op with "det" -> detDecl | "inv" -> invDecl | _ -> choleskyDecl
+                ensure st (fingerprint op (box (n, widthKey p))) op (fun nm -> Ok (decl p nm n))
+                |> Result.map (fun nm -> syn (ExprApp (v nm, [ aE ])))
+            | [ n; n2 ] -> Error $"{op}: the argument must be square (got {n}x{n2})"
+            | _ -> Error $"{op}: the argument must be rank-2 square (Array<Float64 like Idx<n>, Idx<n>>)")
+    | "det", _ -> Error "det: expected det(A) -- A an n x n matrix, returning its determinant"
+    | "inv", _ -> Error "inv: expected inv(A) -- A an n x n matrix, returning its inverse (to solve A.x = b use solve(A, b))"
+    | "cholesky", _ -> Error "cholesky: expected cholesky(A) -- A symmetric positive definite, returning the lower-triangular L with A = L.L^T"
+    | "qr", [ aE ] ->
+        dimsOf env scope "qr" aE |> Result.bind (fun dims ->
+            match dims with
+            | [ m; n ] ->
+                ensure st (fingerprint "qr" (box (m, n, widthKey p))) "qr" (fun nm -> Ok (qrDecl p nm m n))
+                |> Result.map (fun nm -> syn (ExprApp (v nm, [ aE ])))
+            | _ -> Error "qr: the argument must be rank-2 (Array<Float64 like Idx<m>, Idx<n>>)")
+    | "qr", _ -> Error "qr: expected qr(A) -- returning (Q, R) with A = Q.R"
     | "svd", (aE :: rest) ->
         sweepsArg statics "svd" rest |> Result.bind (fun sweeps ->
         dimsOf env scope "svd" aE |> Result.bind (fun dims ->

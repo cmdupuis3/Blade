@@ -1773,10 +1773,9 @@ let readVarData (path: string) (varName: string) : Result<Blade.ProviderRegistry
                     ZarrProvider.readArrayDataFrom (icechunkChunkSource ra) ra.Meta
                     |> Result.map adaptVarData))
 
-/// Wreath (OrbIdx depth >= 2) canonical pool read. Presence of this function
-/// in the spec is the provider's wreath CAPABILITY flag at every seam; the
-/// pool itself rides the shared chunk-source core.
-let readWreathPool (path: string) (varName: string) : Result<Blade.ProviderRegistry.ProviderVarData, string> =
+/// The canonical pool of a variable whose packed layout `accept` takes.
+let private readPoolWhere (accept: ZarrProvider.BladeLayout -> Result<unit, string>) (otherwise: string)
+                          (path: string) (varName: string) : Result<Blade.ProviderRegistry.ProviderVarData, string> =
     match load path with
     | Error e -> Error e
     | Ok (LoadedRepo _) ->
@@ -1785,13 +1784,28 @@ let readWreathPool (path: string) (varName: string) : Result<Blade.ProviderRegis
         findArray ck varName
         |> Result.bind (fun (_, meta) ->
             match meta.Blade with
-            | Some l when l.Group.Sym = SymWreath ->
-                resolveArray path varName
+            | Some l ->
+                accept l
+                |> Result.mapError (fun what -> $"variable '{varName}' has {what}")
+                |> Result.bind (fun () -> resolveArray path varName)
                 |> Result.bind (fun ra ->
                     ZarrProvider.readPackedPoolFrom (icechunkChunkSource ra) ra.Meta
                     |> Result.map adaptVarData)
-            | Some _ -> Error $"variable '{varName}' has a depth-1 packed (sym/antisym) layout, not an orbit head"
-            | None -> Error $"variable '{varName}' is an ordinary dense array, not an orbit (iterated-wreath) pool")
+            | None -> Error $"variable '{varName}' is an ordinary dense array, not {otherwise}")
+
+/// Wreath (OrbIdx depth >= 2) canonical pool read. Presence of this function
+/// in the spec is the provider's wreath CAPABILITY flag at every seam; the
+/// pool itself rides the shared chunk-source core.
+let readWreathPool : string -> string -> Result<Blade.ProviderRegistry.ProviderVarData, string> =
+    readPoolWhere
+        (fun l -> if l.Group.Sym = SymWreath then Ok () else Error "a depth-1 packed (sym/antisym) layout, not an orbit head")
+        "an orbit (iterated-wreath) pool"
+
+/// The canonical pool of a depth-1 packed variable (ProviderSpec.ReadPackedPool).
+let readPackedPool : string -> string -> Result<Blade.ProviderRegistry.ProviderVarData, string> =
+    readPoolWhere
+        (fun l -> if l.Group.Sym <> SymWreath then Ok () else Error "an orbit (iterated-wreath) head, not a depth-1 packed layout")
+        "a packed pool"
 
 // ---------------------------------------------------------------------------
 // Axis identity: the coordinate fingerprint (plan §5.2)
@@ -2216,6 +2230,7 @@ let emptyRepoModule (moduleName: string) : IRModule = {
     LetMutBinders = Set.empty
     DerivedFuncOrigins = Map.empty
     FunctionAliasNames = Set.empty
+    StaticTables = Set.empty
 }
 
 /// The dims/vars module for a resolved checkout. Node user data is verbatim
@@ -2830,6 +2845,7 @@ let spec : Blade.ProviderRegistry.ProviderSpec = {
     // via the shared chunk-source core).
     GenReadPacked = Some CppIcechunk.genReadPacked
     ReadWreathPool = Some readWreathPool
+    ReadPackedPool = Some readPackedPool
     GenReadCompoundVar = None  // load_compound: refused loudly, as Zarr
     GenWriteVar = CppIcechunk.genWriteVar
     GenStreamOpen = None       // `.stream`: deferred (the baked table makes fiber reads easy later)

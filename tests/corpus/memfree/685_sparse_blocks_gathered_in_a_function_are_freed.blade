@@ -1,0 +1,25 @@
+// TEST: Memfree Blocks Gathered From A Sparse Array Are Freed
+// Beside gap G990: a partial key over an array with two trailing axes copies whole blocks
+// into an array of its own, or a sparse one, and a block of that is a view. Each call
+// frees the pools, the row tables and the key table it made.
+type Trips = Idx<40>
+type I = Idx<3>
+type J = Idx<2>
+type K = Idx<3>
+let t = method_for(range<I, J, K>) <@> lambda(a, b, c) -> Int64(a) * 100 + Int64(b) * 10 + Int64(c) |> compute
+let keys: Array<(Int64, Int64) like I> = [(0, 1), (2, 0), (0, 0)]
+let S = sparse(t, keys)
+let k3: Array<(Int64, Int64, Int64) like I> = [(0, 1, 1), (0, 2, 5), (1, 1, 1)]
+let T = sparse(t, k3)
+let base = S((2, 0))(1)(2)
+function trip(i: Int64) -> Int64 = {
+    let g = S((0, _))
+    let r = T((0, _, _))
+    let b = r((2, 5))
+    let c = b(1)
+    g(1, 1, 2) + c(2) + i
+}
+let cells = method_for(range<Trips>) <@> lambda(i) -> trip(Int64(i)) |> compute
+let total = reduce(cells, (+))
+// EXPECT: base = 112
+// EXPECT: total = 13740

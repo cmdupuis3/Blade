@@ -1,0 +1,9 @@
+// TEST: Split Over An Axis Whose Length Is Not Known At Compile Time (rejects)
+// The second part runs to the end of the axis, so its length would not be known either.
+// ERROR: BL4004
+// ERROR-CONTAINS: the length of the axis is not known at compile time here
+function rest(w: T^1) -> T^1 = {
+    let (a, b) = split(w, 0, 2)
+    b
+}
+let r = rest(Float64([1.0, 2.0, 3.0]))

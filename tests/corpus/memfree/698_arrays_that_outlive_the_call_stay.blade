@@ -1,0 +1,102 @@
+// TEST: arrays that outlive the call stay
+// The neighbours of 695 to 697: what a call frees at its end is never what somebody still reads.
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+type M = Array<Float64 like Idx<2>, C>
+struct Hold { a: A }
+let glob: A = [1.0, 2.0, 3.0]
+let mut kept: A = [0.0, 0.0, 0.0]
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function mat(c: Float64) -> M = method_for(range<Idx<2>>, range<C>) <@> lambda(j, i) -> c + Float64(i) * Float64(j) |> compute
+// the caller's own array, or one the call made
+function n_reconf(u: A, k: Float64) -> A = {
+    let mut a = make(k)
+    if k > 2.0 then { a = u } else { a(0) = 1.0 }
+    a
+}
+function n_recon(k: Float64) -> Float64 = reduce(n_reconf(glob, k), (+)) + glob(1)
+// a row of an earlier value, returned
+function n_rowf(k: Float64) -> A = {
+    let mut a = mat(k)
+    let r = a(1)
+    a = mat(k + 1.0)
+    r
+}
+function n_row(k: Float64) -> Float64 = reduce(n_rowf(k), (+))
+// a field assigned, and the struct returned
+function x_holdf(k: Float64) -> Hold = {
+    let w = make(k)
+    let mut h = Hold { a = make(1.0) }
+    h.a = w
+    h
+}
+function x_hold(k: Float64) -> Float64 = { 
+  let h = x_holdf(k)
+  h.a(1) }
+// a module variable takes one
+function save(k: Float64) -> Float64 = {
+    let w = make(k)
+    let mut a = w
+    a = make(k + 1.0)
+    kept = a
+    w(0)
+}
+function stays_module(k: Float64) -> Float64 = {
+    let c = save(k)
+    let g = make(7.0)
+    kept(1) + c + g(0)
+}
+// a returned closure keeps one
+function reader(k: Float64) = {
+    let w = make(k)
+    let v = w
+    lambda(c: Float64) -> v(1) * c
+}
+function stays_closure(k: Float64) -> Float64 = {
+    let f = reader(k)
+    let g = make(7.0)
+    f(2.0) + g(0)
+}
+// an inner function returns a copy of the outer one's
+function stays_nested(k: Float64) -> Float64 = {
+    let mut w = make(k)
+    function inner(c: Float64) -> A = {
+        let mut a = make(c)
+        let v = w
+        a = v
+        a }
+    let a = inner(1.0)
+    let g = make(7.0)
+    w = make(0.0)
+    reduce(a, (+)) + g(0) + w(1)
+}
+// an array and what its name held before
+function pairf(u: A, k: Float64) -> (A, A) = {
+    let mut a = make(k)
+    let r = a
+    a = make(k + 1.0)
+    (r, a)
+}
+function stays_pair(k: Float64) -> Float64 = {
+    let (x, y) = pairf(glob, k)
+    let g = make(7.0)
+    x(0) + y(0) + g(0)
+}
+let n_recon_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> n_recon(Float64(t)), (+))
+let n_row_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> n_row(Float64(t)), (+))
+let x_hold_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> x_hold(Float64(t)), (+))
+let stays_module_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> stays_module(Float64(t)), (+))
+let stays_closure_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> stays_closure(Float64(t)), (+))
+let stays_nested_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> stays_nested(Float64(t)), (+))
+let stays_pair_sum = reduce(method_for(range<Trips>) <@> lambda(t) -> stays_pair(Float64(t)), (+))
+let total = n_recon_sum + n_row_sum + x_hold_sum + stays_module_sum + stays_closure_sum + stays_nested_sum + stays_pair_sum
+// EXPECT: kept = [40.0, 41.0, 42.0]
+// EXPECT: n_recon_sum = 320.0
+// EXPECT: n_row_sum = 2460.0
+// EXPECT: x_hold_sum = 820.0
+// EXPECT: stays_module_sum = 1920.0
+// EXPECT: stays_closure_sum = 1920.0
+// EXPECT: stays_nested_sum = 2780.0
+// EXPECT: stays_pair_sum = 1880.0
+// EXPECT: total = 12100.0

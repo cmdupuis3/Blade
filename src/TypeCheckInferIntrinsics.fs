@@ -227,6 +227,10 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
                      acc.Add(GOFractionalMath (vid, name))
                  | None -> ())
             Ok (mkTyped (TExprUnaryOp (OpMath name, tArg)) tArg.Type)
+        // ...and the same open kernel value under an open unit (`sqrt(r * w)`): its shape and element stay the
+        // parameter's, its unit is the walk's (kernelBodyUnits).
+        | OpenVar vid when isComplexMathIntrinsic name && env.InLambdaBody && not (env.Shared.Subst.IsPolymorphicId vid) ->
+            Ok (mkTyped (TExprUnaryOp (OpMath name, tArg)) (env.Shared.Subst.Resolve tArg.Type))
         // The same in a named GENERIC body for the REAL-only intrinsics
         // (floor/ceil/log10/lgamma/digamma): the operand is a signature
         // variable, and an array instance lifts the intrinsic over its
@@ -263,6 +267,12 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
                  | _ -> ())
                 let resTy = match resUnits with Some u -> IRTUnitAnnotated (elem, u) | None -> elem
                 mkTyped (TExprUnaryOp (OpMath name, tArg)) resTy)
+        // ...and the REAL-only ones over an open kernel value whose cells are known to be a float (`reduce(floor(r),
+        // (+))` over the rows `r` of a matrix): the value's own shape and element. Their result has no unit.
+        | OpenVar vid when env.InLambdaBody && not (env.Shared.Subst.IsPolymorphicId vid)
+                           && (match env.Shared.Subst.GetElemHint vid with Some (ETFloat32 | ETFloat64) -> true | _ -> false) ->
+            let shape = IRTInfer vid
+            Ok (mkTyped (TExprUnaryOp (OpMath name, tArg)) (if Map.isEmpty env.Units then shape else IR.unitAnnotate shape unitOpen))
         | IRTInfer _ when not env.InLambdaBody ->
             // floor/ceil/log10 have no complex overload -- the operand
             // really is real; pin it to Float64, the intrinsic's natural
@@ -391,6 +401,8 @@ and inferAbsCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: E
         | IRTUnitAnnotated (IRTInfer vid, u) when env.Shared.Subst.IsPolymorphicId vid ->
             env.CurrentGenericObligations |> Option.iter (fun acc -> acc.Add(GONumericOperand (vid, "abs()", false)))
             Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) (IRTUnitAnnotated (env.Shared.Subst.RealPartVar vid, u)))
+        // ...as an open kernel value's does (`abs(r * w)`).
+        | OpenVar _ as t -> Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) t)
         | IRTUnitAnnotated (IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64), _) as t ->
             // abs preserves the operand's unit annotation -- a unitful
             // scalar is a perfectly good abs operand.
@@ -483,7 +495,7 @@ and inferComplexPartCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv)
                     | Some u -> IRTUnitAnnotated (IRTScalar width, u)
                     | None -> IRTScalar width
                 mkTyped (TExprUnaryOp (op, tArg)) resTy)
-        | IRTInfer _ ->
+        | OpenVar _ ->
             // Unresolved operand (unannotated kernel/lambda parameter):
             // DEFER the complex requirement -- the apply-site unification
             // binds the param to the iterated element type. Result is

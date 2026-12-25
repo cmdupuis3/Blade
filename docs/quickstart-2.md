@@ -381,9 +381,20 @@ let s1 = s(1)
 // EXPECT: t = [[1.0, 3.0], [2.0, 4.0]]
 ```
 
-Not built yet (see [plans/plan-subset-split.md](plans/plan-subset-split.md)):
-`subset` / `split` (range extraction — the inverse of `join`), array-valued
-`shift` / `reverse(A, d)`, and `align` / `stencil` (bundled shifted copies).
+`subset(A, d, lo..hi)` takes a stretch of one axis, and `split` cuts an array
+in two, the inverse of `join` ([features/subset-split.md](features/subset-split.md)):
+
+```blade
+let v = Float64([1.0, 2.0, 3.0, 4.0, 5.0])
+let inner = subset(v, 0, 1..4)
+let (head, rest) = split(v, 0, 2)
+// EXPECT: inner = [2.0, 3.0, 4.0]
+// EXPECT: head = [1.0, 2.0]
+// EXPECT: rest = [3.0, 4.0, 5.0]
+```
+
+Not built yet: array-valued `shift` / `reverse(A, d)`, and `align` / `stencil`
+(bundled shifted copies).
 Today, neighbor access is `halo<I, [offsets]>` (above) and reversal is the
 `reverse<I>` virtual array.
 

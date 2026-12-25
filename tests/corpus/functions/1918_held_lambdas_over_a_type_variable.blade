@@ -1,0 +1,15 @@
+// TEST: a lambda over `T^1` in a tuple, an array, a branch, or returned
+// Gap G946: each was BL6001, "unresolved type variable".
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let t = (lambda(a: T^1) -> prodsum(a, a), 1)
+let r1 = t[0](xs)
+let gs = [lambda(a: T^1) -> prodsum(a, a), lambda(a: T^1) -> reduce(a, (+))]
+let r2 = gs(1)(xs)
+let h = if xs(0) > 5.0 then lambda(a: T^1) -> prodsum(a, a) else lambda(a: T^1) -> reduce(a, (+))
+let r3 = h(xs)
+function mk(k: Int64) = lambda(a: T^1) -> prodsum(a, a)
+let r4 = mk(1)(xs)
+// EXPECT: r1 = 14.0
+// EXPECT: r2 = 6.0
+// EXPECT: r3 = 6.0
+// EXPECT: r4 = 14.0

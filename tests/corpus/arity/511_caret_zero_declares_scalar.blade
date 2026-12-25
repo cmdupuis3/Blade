@@ -3,7 +3,7 @@
 // dimensions, so `T^0` is the variable `T` declared rank 0 -- the reading of
 // a concrete `Float64^0`. A bare `T` still takes a value of any rank whole
 // (D1: the body decides the output rank). A bare `T` in a signature that also
-// writes `T^0` is the same variable, a scalar. A scalar beside an array at an
+// writes `T^0` keeps any rank, and shares its element type (G1092). A scalar beside an array at an
 // any-rank position still lifts (arity/036); the scalar position stays scalar.
 function idg(a: T^0) -> T^0 = a
 function anyr(a: T) = a * 2.0

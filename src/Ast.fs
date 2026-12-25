@@ -582,6 +582,11 @@ and ExprKind =
     | ExprStack of Expr list
     // Join: concatenate n same-rank arrays along dimension d (formalism 2.6)
     | ExprJoin of arrays: Expr list * dim: int
+    /// subset(A, d, lo..hi): the positions lo, ..., hi - 1 of axis d (formalism 2.6). `range` is the written
+    /// `ExprDotDot (lo, hi)`; an `ExprWildcard` in place of hi means "to the end of the axis", which only the
+    /// right half of `let (l, r) = split(A, d, i)` spells. Both forms are plain calls to the parser: the pass
+    /// SubsetForms builds this node before any other pass runs.
+    | ExprSubset of array: Expr * dim: int * range: Expr
     // Combinators
     | ExprPure of Expr
     | ExprCompute of Expr                  // expr |> compute

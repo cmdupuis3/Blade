@@ -56,7 +56,7 @@ let rows : Row list =
       sampled "zarr" [ "src/CodeGenBinding.fs"; "src/providers/ZarrProvider.fs"; "src/providers/ProviderRegistry.fs"; "src/ProviderStatics.fs"; "src/ProviderDesugar.fs"; "src/OptimizeStream"; "src/OptimizeSort.fs"; "src/OptimizePrivateSpool.fs"; "src/CodeGenPrivateSpool.fs"; "src/CodeGenCuda.fs"; "src/cpp/blade_private_spool.hpp"; "src/cpp/blade_external_sort.hpp"; "src/cpp/blade_tilecache.hpp" ]
       left "netcdf" [ "src/providers/NetcdfProvider.fs"; "src/providers/ProviderRegistry.fs"; "src/ProviderStatics.fs" ]
       left "csv" [ "src/providers/CsvProvider.fs"; "src/providers/ProviderRegistry.fs"; "src/ProviderStatics.fs" ]
-      left "icechunk" [ "src/providers/Icechunk"; "src/ProviderDesugar.fs" ]
+      left "icechunk" [ "src/providers/Icechunk"; "src/ProviderDesugar.fs"; "src/CodeGenTiles.fs"; "src/TileKey.fs" ]
       left "mpi" [ "src/CodeGenCuda.fs"; "src/CodeGenLoopNest.fs"; "src/Platforms.fs" ]
       left "hybrid" [ "src/CodeGenCuda.fs"; "src/CodeGenLoopNest.fs"; "src/Platforms.fs" ]
       left "cuda" [ "src/CodeGenCuda.fs"; "src/cpp/blade_linalg_cuda.hpp"; "src/cpp/blade_dll_panic.hpp" ]
@@ -65,6 +65,7 @@ let rows : Row list =
       left "stack-guard" [ "src/StackGuard.fs"; "src/Runtime.fs"; "src/Failure.fs"; "Blade.fsproj" ]
       left "borrow-oracle" [ "src/OptimizePrivateMemo.fs"; "src/Interp/"; "src/OptimizeStorage.fs" ]
       left "borrow-gen" [ "src/OptimizePrivateMemo.fs"; "src/OptimizeStorage.fs" ]
+      left "program-gen" [ "src/TypeCheck"; "src/Lowering.fs"; "src/CodeGen"; "src/EmitLlvm.fs"; "src/Interp/"; "src/Optimize" ]
       // ---- whole-corpus forms of blocks whose fast part runs
       left "emitter-names" [ "src/CodeGenEmitterNames.fs"; "src/CodeGenState.fs" ]
       left "ir-traversal" [ "src/IR.fs" ]
@@ -108,6 +109,7 @@ let private testFiles : Map<string, string> =
         "private-memo-plan", "tests/PrivateMemoTests.fs"
         "borrow-oracle", "tests/BorrowOracle.fs"
         "borrow-gen", "tests/BorrowGen.fs"
+        "program-gen", "tests/ProgramGen.fs"
         "emitter-names", "tests/EmitterNameTests.fs"
         "ir-traversal", "tests/IRWalkerCensus.fs"
         "omp-coverage", "tests/OmpTests.fs"
@@ -141,7 +143,7 @@ let calledFor (files: string list) : (Row * string list) list =
             | hits -> Some (row, hits))
 
 /// The stdout lines of `git <args>` in `root`, or why there are none.
-let private git (root: string) (args: string list) : Result<string list, string> =
+let internal git (root: string) (args: string list) : Result<string list, string> =
     try
         let psi = ProcessStartInfo("git")
         for a in args do psi.ArgumentList.Add a

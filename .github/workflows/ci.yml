@@ -279,8 +279,9 @@ jobs:
   # ------------------------------------------------------------------------
   # The same sample on Linux, with the distribution's g++ and libraries. What it
   # sees and the Windows lanes cannot: int64_t is `long` there, not `long long`;
-  # glibc's names and math; libraries and MPI found the Linux way. No executable
-  # cache: a cold run is about 2 minutes on 4 cores.
+  # glibc's names and math; libraries and MPI found the Linux way; and another
+  # g++ than MSYS2's (15.2 on ubuntu-26.04, whose alternating-FMA fault this lane
+  # found: gap G1066). No executable cache: a cold run is about 2 minutes on 4 cores.
   # ------------------------------------------------------------------------
   smoke-linux:
     name: corpus smoke sample (C++ lane, Linux)
@@ -577,15 +578,9 @@ jobs:
       # Every processor of the runner emits for `test opt-diff`: nothing else
       # shares the machine (the default leaves half of a developer's free).
       BLADE_OPT_DIFF_JOBS: 4
-      # -------------------------------------------------------------------
-      # FFT-MISCOMPILE HOOK (placeholder -- deliberately NOT implemented).
-      # A g++ flag or per-function attribute from the FFT-miscompile
-      # investigation lands in Build.fs (the one place every lane's compile
-      # flags come from), not here: a flag set only in CI would make CI
-      # green on binaries no developer builds. If it must ALSO be pinned
-      # per lane, it goes in this env block, named here, so the lanes and
-      # the local toolchain are visibly held to the same flags.
-      # -------------------------------------------------------------------
+      # The flags against g++'s own faults (no forwprop pass, contraction `on`
+      # for 15.0 to 15.2) are in Build.fs, where every lane's compile flags come
+      # from: a flag set only here would make CI green on binaries no user builds.
 
     steps:
       - uses: actions/checkout@v5

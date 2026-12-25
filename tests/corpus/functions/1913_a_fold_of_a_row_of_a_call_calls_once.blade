@@ -1,0 +1,50 @@
+// TEST: Functions A Fold Of A Row Of A Call Calls Once
+// Gap G1067: a fold, a product or a length over a row, or a member, of what a call returns ran the call once per
+// cell in the C++ lane. The callee counts its calls here.
+type J = Idx<3>
+type K = Idx<4>
+let mut count: Int64 = 0
+function rows(n: Int64) -> Array<Float64 like J, K> = {
+    count = count + 1
+    method_for(range<J>, range<K>) <@> lambda(i, j) -> Float64(i) + Float64(j) + Float64(n) |> compute
+}
+function run_time(n: Int64) = {
+    count = count + 1
+    method_for(range<J>, 0..n) <@> lambda(i, j) -> Float64(i) + Float64(j) |> compute
+}
+function pair(n: Int64) = (rows(n)(0), rows(n + 1))
+function static_row(n: Int64) -> Float64 = reduce(rows(n)(1), (+))
+function run_time_row(n: Int64) -> Float64 = reduce(run_time(n)(1), (+))
+function named(n: Int64) -> Float64 = { let s = reduce(run_time(n)(1), (+)); s + 1.0 }
+function ordered(n: Int64) -> Float64 = reduce(rows(n)(1), lambda(a, b) -> a - b)
+function product(n: Int64) -> Float64 = prodsum(run_time(n)(1), run_time(n)(2))
+function length(n: Int64) -> Int64 = extents(run_time(n)(1))
+function member(n: Int64) -> Float64 = reduce(pair(n)[1](2), (+))
+let a1 = static_row(4)
+let c1 = count
+let a2 = run_time_row(4)
+let a3 = named(4)
+let a4 = ordered(4)
+let c4 = count
+let a5 = product(4)
+let a6 = length(4)
+let c6 = count
+let a7 = member(4)
+let c7 = count
+let a8 = reduce(run_time(5)(1), (+))
+let a9 = reduce(rows(5)(1), (+))
+let c9 = count
+// EXPECT: a1 = 26.0
+// EXPECT: c1 = 1
+// EXPECT: a2 = 10.0
+// EXPECT: a3 = 11.0
+// EXPECT: a4 = -16.0
+// EXPECT: c4 = 4
+// EXPECT: a5 = 40.0
+// EXPECT: a6 = 4
+// EXPECT: c6 = 7
+// EXPECT: a7 = 34.0
+// EXPECT: c7 = 9
+// EXPECT: a8 = 15.0
+// EXPECT: a9 = 30.0
+// EXPECT: c9 = 11

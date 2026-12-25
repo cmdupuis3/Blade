@@ -436,6 +436,8 @@ let private generalizeArrowLetLambdas (elsewhere: string -> (string * Located<De
         | TyVar (n, _) | TyAbstractArray (TyVar (n, _), _, _) | TyNamed (n, []) -> isVar n
         | TyTuple ts -> ts |> List.exists openAnnotation
         | TyFunc (args, ret) -> List.exists openAnnotation (ret :: args)
+        // A parameter pack (`xs: Poly<Float64>`): each call gives its arity.
+        | TyPoly _ -> true
         | _ -> false
     // Every expression a declaration holds, with the names its own binders
     // bind around it (a function's parameters shadow a module name).
@@ -494,8 +496,7 @@ let private generalizeArrowLetLambdas (elsewhere: string -> (string * Located<De
             match b.Pattern.Kind, b.Value.Kind with
             | PatternKind.PatVar name, ExprKind.ExprLambda (parms, whereClause, body)
                     when not parms.IsEmpty
-                         && parms |> List.exists (_.Type >> Option.forall openAnnotation)
-                         && not (parms |> List.exists (fun p -> match p.Type with Some (TyPoly _) -> true | _ -> false)) ->
+                         && parms |> List.exists (_.Type >> Option.forall openAnnotation) ->
                 let captured = collectFreeVars (parms |> List.map (_.Name) |> Set.ofList) body
                 // Every later use: this module's, then -- under the name it
                 // goes by there -- each importer's (G302).
@@ -1667,7 +1668,7 @@ let private unresolvedCallee (arrays: Set<string>) (scopes: (Set<string> * Expr)
         | ExprKind.ExprTyped (x, _) -> isArrayValue x
         | ExprKind.ExprCompute _ | ExprKind.ExprArrayLit _ | ExprKind.ExprDotDot _ | ExprKind.ExprRange _
         | ExprKind.ExprReverse _ | ExprKind.ExprTranspose _ | ExprKind.ExprDecompact _ | ExprKind.ExprGram _
-        | ExprKind.ExprGramApply _ | ExprKind.ExprStack _ | ExprKind.ExprJoin _ | ExprKind.ExprSort _
+        | ExprKind.ExprGramApply _ | ExprKind.ExprStack _ | ExprKind.ExprJoin _ | ExprKind.ExprSubset _ | ExprKind.ExprSort _
         | ExprKind.ExprUnique _ | ExprKind.ExprMask _ | ExprKind.ExprUnaryOp _
         | ExprKind.ExprBinOp (_, (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret), _, _) -> true
         | _ -> false
@@ -2436,9 +2437,14 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
                 |> Option.defaultValue noSpan
             env, [locateError span env (StaticEvalErr msg)]
     // Pre-pass: register static functions and static values with placeholder types
-    // so forward references and mutual recursion resolve correctly.
+    // so forward references and mutual recursion resolve correctly. The values first: a
+    // static function may read a static written below it, and C++ declares in the order of
+    // the ids (G866). A folded value says its type; under a written one the declaration does.
+    let isStaticLambda (b: Binding) = match b.Value.Kind with ExprKind.ExprLambda _ -> true | _ -> false
+    let valuesFirst =
+        modul.Decls |> List.partition (fun d -> match d.Value with DeclStatic b -> not (isStaticLambda b) | _ -> false) |> fun (a, b) -> a @ b
     let preEnv =
-        modul.Decls |> List.fold (fun (e: TypeEnv) locDecl ->
+        valuesFirst |> List.fold (fun (e: TypeEnv) locDecl ->
             match locDecl.Value with
             | DeclFunction funcDecl when funcDecl.IsStatic ->
                 let paramTypes = funcDecl.Params |> List.map (fun p ->
@@ -2455,10 +2461,19 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
                 { e' with StaticFunctions = Map.add funcDecl.Name funcDecl e'.StaticFunctions
                           ForwardStatics = Map.add funcDecl.Name funcVarId e'.ForwardStatics }
             | DeclStatic binding ->
-                let name = match binding.Pattern.Kind with PatternKind.PatVar n -> n | _ -> "_"
-                let varId = e.Shared.Builder.FreshId()
-                let e' = bindVarSimple name varId (e.Shared.Subst.Fresh()) e
-                { e' with ForwardStatics = Map.add name varId e'.ForwardStatics }
+                let isWritten = binding.Type.IsSome
+                // (the names a static takes apart are constants, or not in scope ahead of it)
+                let names = patternNames binding.Pattern
+                let known = binding.Pattern.Kind.IsPatVar || names |> List.forall statics.Values.ContainsKey
+                (if known then names else []) |> List.fold (fun (e: TypeEnv) name ->
+                    let varId = e.Shared.Builder.FreshId()
+                    let folded = Map.tryFind name statics.Values |> Option.map (StaticEval.atRecordedWidth statics name)
+                    let ty =
+                        match folded with
+                        | Some v when not (isWritten && StaticEval.holdsArray v) -> typeOfStaticValue e v
+                        | _ -> e.Shared.Subst.Fresh()
+                    let e' = bindVarSimple name varId ty e
+                    { e' with ForwardStatics = Map.add name varId e'.ForwardStatics }) e
             // (a signature that names a static still to be settled: its placeholder is as open as an unwritten one)
             | _ -> e) { env with TypeStatics = Map.empty; ForwardStatics = Map.empty }
     env.Shared.StaticTypeReads <- Some Blade.TypeCheckInfer.staticTypeReader
@@ -2750,7 +2765,7 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
 
 /// The static functions with no one run-time type (SharedTables.UnfoldingOnly, gap
 /// G1055), once every module is checked: one the program uses at run time is an
-/// error of the module that declares it. A static function that only such a one
+/// error where it is used. A static function that only such a one
 /// needs (`function twice(x) = rep(x, 2)`), and that nothing else uses, is for
 /// unfolding too, and is not emitted.
 let private settleUnfoldingOnly (modules: CheckedModule list) : CheckedModule list =
@@ -2759,13 +2774,14 @@ let private settleUnfoldingOnly (modules: CheckedModule list) : CheckedModule li
     | Some last when last.Env.Shared.UnfoldingOnly.Count = 0 -> modules
     | Some last ->
     let held = last.Env.Shared.UnfoldingOnly
-    let usedBy (d: TypedDecl) : Set<IRId> =
-        let ids = System.Collections.Generic.HashSet<IRId>()
+    // (where each name stands first)
+    let usedBy (d: TypedDecl) : Map<IRId, Span> =
+        let ids = System.Collections.Generic.Dictionary<IRId, Span>()
         let rec walk (e: TypedExpr) =
             // TAILCALLS-OFF: recurses over one expression; guarded by StackGuard.
             StackGuard.check "type checking" e.Span
             match e.Kind with
-            | TExprVar (_, id, _) -> ids.Add id |> ignore
+            | TExprVar (_, id, _) -> ids.TryAdd (id, e.Span) |> ignore
             | _ -> typedExprChildren e |> List.iter walk
         (match d with
          | TDeclLet b | TDeclStatic b ->
@@ -2774,8 +2790,9 @@ let private settleUnfoldingOnly (modules: CheckedModule list) : CheckedModule li
          | TDeclFunction f -> walk f.Body
          | TDeclImpl i -> for m in i.Methods do walk m.Body
          | TDeclType _ | TDeclInterface _ | TDeclUnit _ | TDeclImport _ -> ())
-        Set.ofSeq ids
-    let uses = modules |> List.collect (fun m -> m.Decls @ List.map snd m.Variants) |> List.map (fun d -> (d, usedBy d))
+        ids |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+    let sites = modules |> List.collect (fun m -> m.Decls @ List.map snd m.Variants) |> List.map (fun d -> (d, usedBy d))
+    let uses = sites |> List.map (fun (d, at) -> (d, at |> Map.keys |> Set.ofSeq))
     let statics = uses |> List.choose (fun (d, ids) -> match d with TDeclFunction f when f.IsStatic -> Some (f.FuncId, ids) | _ -> None) |> Map.ofList
     let rec grow (step: Set<IRId> -> Set<IRId>) (ids: Set<IRId>) =
         let more = step ids
@@ -2790,6 +2807,18 @@ let private settleUnfoldingOnly (modules: CheckedModule list) : CheckedModule li
         uses |> List.filter (fun (d, _) -> not (isNeeding d)) |> List.map snd |> Set.unionMany
         |> grow (fun ids ->
             statics |> Map.fold (fun acc id its -> if needing.Contains id && acc.Contains id then Set.union acc its else acc) ids)
+    // The first run-time use of a function that needs `id`: that function's name and the place.
+    let useOf (id: IRId) =
+        let reaches =
+            Set.singleton id |> grow (fun ids ->
+                statics |> Map.fold (fun acc f its -> if needing.Contains f && not (Set.isEmpty (Set.intersect its ids)) then Set.add f acc else acc) ids)
+        let nameOf (f: IRId) =
+            match held.TryGetValue f with
+            | true, (n, _) -> Some n
+            | _ -> sites |> List.tryPick (fun (d, _) -> match d with TDeclFunction fd when fd.FuncId = f -> Some fd.Name | _ -> None)
+        sites |> List.tryPick (fun (d, at) ->
+            if isNeeding d then None
+            else at |> Map.tryPick (fun f span -> if reaches.Contains f then nameOf f |> Option.map (fun n -> (n, span)) else None))
     // (After another error, a use may stand in a declaration that did not check.)
     let otherErrors = modules |> List.exists (fun m -> not m.Errors.IsEmpty)
     modules |> List.map (fun m ->
@@ -2800,10 +2829,9 @@ let private settleUnfoldingOnly (modules: CheckedModule list) : CheckedModule li
                         d.Span = at && (match d.Value with DeclFunction fd -> fd.Name = name | _ -> false))
                 if declaredHere
                    && (live.Contains id || (otherErrors && modules |> List.exists (fun o -> Blade.Unfold.referencedIn o.Module.Decls name))) then
-                    let refusal =
-                        TypeMismatchErr $"static function '{name}' has no one run-time type: the type of its result grows with each call of itself. It can be used where the compiler unfolds it (inside `static method_for(..)` or `static object_for(..)`, or in a `let static`), and the program also uses it at run time"
+                    let used, where = useOf id |> Option.defaultValue (name, at)
                     resetCurrentStmtSpan ()
-                    yield locateError at m.Env refusal ]
+                    yield locateError (if where.StartLine > 0 then where else at) m.Env (StaticEvalErr (Blade.Unfold.onlyUnfolds used)) ]
         { m with
             Errors = m.Errors @ refused
             Decls = m.Decls |> List.filter (fun d -> not (isNeeding d && not (match d with TDeclFunction f -> live.Contains f.FuncId | _ -> false))) })
@@ -3072,6 +3100,13 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
                               |> List.collect (collectNumericMixErrors currentEnv)
                          |> List.truncate 1
         else []
+    // A function with a parameter pack held as a value (collectPackValueErrors).
+    let packValueErrors =
+        if List.isEmpty errors && List.isEmpty staticAssertErrors then
+            typedModule.Decls |> List.collect (function
+                | TDeclLet b when isPackAlias currentEnv b -> []
+                | d -> declExprs d |> List.collect (collectPackValueErrors currentEnv))
+        else []
     // Misplaced provider writes: structural, inference-independent (an
     // unresolved receiver simply fails the IRTNamed match), so unlike the rank
     // sweep it runs even when the module already has errors.
@@ -3165,7 +3200,7 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
         if [ errors; staticAssertErrors; rankErrors; subscriptErrors; mixErrors ] |> List.forall List.isEmpty then
             Blade.TypeCheckUnitSettle.settleModuleUnits currentEnv typedModule zonked
         else zonked, []
-    (settled, staticAssertErrors @ errors @ rankErrors @ treeArgErrors @ subscriptErrors @ mixErrors @ enumKeyErrors @ zeroErrors @ writeErrors @ groupKeysErrors @ nonGroupingErrors @ groupedReturnErrors @ mutCaptureErrors @ numericMetErrors @ genericProjectionErrors @ unitErrors)
+    (settled, staticAssertErrors @ errors @ rankErrors @ treeArgErrors @ subscriptErrors @ mixErrors @ packValueErrors @ enumKeyErrors @ zeroErrors @ writeErrors @ groupKeysErrors @ nonGroupingErrors @ groupedReturnErrors @ mutCaptureErrors @ numericMetErrors @ genericProjectionErrors @ unitErrors)
 
 /// BL2009 for a C++ GLOBAL TYPE name two origins define (deep review R1, a
 /// D11 leftover). A provider load's generated types (`<b>__vars`, `<b>__dims`,
@@ -4055,6 +4090,10 @@ and private typeCheckStages (program: Program) : Result<TypedProgram * IRBuilder
     | [] ->
     // Whose a `__` name is, read before any pass mints one (G409).
     let writtenReservedNames = Blade.Unfold.reservedNamesWritten program
+    // `subset` and `split` get their meaning first: every pass below sees the node and plain bindings.
+    match Blade.SubsetForms.expand writtenReservedNames program with
+    | Error misspelled -> Error (misspelled |> List.map (fun (at, msg) -> { Error = SubsetForm msg; Span = at; Context = []; Code = None }))
+    | Ok program ->
     // G288 (a): a section bound to a name is the lambda it abbreviates.
     let program = sectionValuesAsLambdas program
     // Provider checkout desugar BEFORE EVERYTHING: `repo.checkout("v1.0",
@@ -4073,6 +4112,8 @@ and private typeCheckStages (program: Program) : Result<TypedProgram * IRBuilder
     Blade.Math.Elaborate.registerShapes ()
     Blade.Spectra.Elaborate.registerShapes ()
     Blade.ML.Elaborate.registerShapes ()
+    // (and the `ml` sizes, which the unfolding of a static former may count by: G737)
+    Blade.ML.Statics.install ()
     match Blade.ProviderDesugar.expand program with
     | Error diags -> Error (diags |> List.map (compileErrorOfDiagnostic ["provider checkout desugar"]))
     | Ok program ->
@@ -4080,7 +4121,7 @@ and private typeCheckStages (program: Program) : Result<TypedProgram * IRBuilder
     // method_for/object_for/for` argument lists elaborate to plain formers
     // before any other stage (ML/PPL/math/grad and the checker never see
     // ExprStatic).
-    match Blade.Unfold.expand program with
+    match Blade.Unfold.expand Blade.ElabShapes.resolveStaticsByShapes program with
     | Error diags -> Error (diags |> List.map (compileErrorOfDiagnostic ["static unfold"]))
     | Ok program ->
     match Blade.ML.Elaborate.expand program with

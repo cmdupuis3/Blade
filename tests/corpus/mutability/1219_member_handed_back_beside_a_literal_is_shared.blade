@@ -1,0 +1,57 @@
+// TEST: A Member Handed Back Beside An Array Literal Is Shared
+// Gap G829: as a member of a returned tuple or struct literal, a select whose arms are
+// the `mut` parameter and an array literal stored both in one new array, so the member
+// was a copy of the caller's array (formalism 2.7). What the members before it do still
+// runs first.
+type I = Idx<2>
+type A = Array<Int64 like I>
+struct B { v: A, n: Int64 }
+function f(k: Int64, x: mut A) -> (A, Int64) = ((if k == 0 then x else [7, 8]), k)
+function g(k: Int64, x: mut A) -> B = B { v = if k == 0 then [7, 8] else x, n = k }
+let mut hits: Int64 = 0
+function note(n: Int64) -> Int64 = { hits = hits * 10 + n; hits }
+function ordered(k: Int64, x: mut A) -> (Int64, A, Int64) = (note(1), (if note(2) == 12 then x else [7, 8]), note(3))
+function twice_(k: Int64, x: mut A, y: mut A) -> (A, (A, Int64)) = ((if k == 0 then x else [1, 1]), ((match k with
+    | 0 -> [2, 2]
+    | _ -> y), k))
+let mut a: A = [1, 2]
+let mut b: A = [3, 4]
+let t = f(0, a)
+a(0) = 50
+let t0 = t[0](0)
+// EXPECT: t0 = 50
+let u = f(1, a)
+a(0) = 51
+let u0 = u[0]
+// EXPECT: u0 = [7, 8]
+let s = g(1, a)
+a(1) = 52
+let s1 = s.v(1)
+// EXPECT: s1 = 52
+let s2 = g(0, a).v
+// EXPECT: s2 = [7, 8]
+let o = ordered(0, a)
+a(0) = 53
+let o1 = (o[0], o[1](0), o[2])
+// EXPECT: o1 = (1, 53, 123)
+let w = twice_(0, a, b)
+let z = twice_(1, a, b)
+a(0) = 54
+b(0) = 55
+let w1 = (w[0](0), w[1][0](0))
+// EXPECT: w1 = (54, 2)
+let z1 = (z[0](0), z[1][0](0))
+// EXPECT: z1 = (1, 55)
+function snap(x: mut A) -> A = { x(0) = x(0) + 1; x |> compute }
+function in_an_arm(k: Int64, x: mut A) -> (A, Int64) = if k > 5 then ([3, 3], k) else ((if k == 0 then x else [7, 8]), k)
+function copy_in_an_arm(k: Int64, x: mut A) -> B = match k with
+    | 9 -> B { v = [3, 3], n = k }
+    | _ -> B { v = if k == 0 then x else snap(x), n = k }
+let p = in_an_arm(0, a)
+let q = copy_in_an_arm(0, a)
+let q1 = copy_in_an_arm(1, a)
+a(0) = 56
+let p1 = (p[0](0), in_an_arm(1, a)[0](0), in_an_arm(6, a)[0](0))
+// EXPECT: p1 = (56, 7, 3)
+let q2 = (q.v(0), q1.v(0), copy_in_an_arm(9, a).v(0))
+// EXPECT: q2 = (56, 55, 3)

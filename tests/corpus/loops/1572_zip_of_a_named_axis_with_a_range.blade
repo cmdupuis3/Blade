@@ -1,0 +1,24 @@
+// TEST: Loops: a named axis walked together with an unnamed one
+// A range has no name, so it numbers the cells of any axis of its length; so does
+// what `sort` returns. All of these were refused (BL3027) under the compiler's own
+// word for "no name". Two arrays of two unnamed axes agree as well.
+type K = Idx<3>
+let z: Array<Float64 like K> = [3.0, 1.0, 2.0]
+let a = method_for(zip(z, 0..3)) <@> lambda(x, i) -> x * Float64(i) |> compute
+let b = method_for(zip(0..extents(z), z)) <@> lambda(i, x) -> x - Float64(i) |> compute
+let c: Array<Float64 like K> = z + Float64(0..3)
+let d = z - sort(z, lambda(x) -> x)
+function weighted(row: T^1) = {
+    let n = extents(row)
+    reduce(method_for(zip(row, 1..(n + 1))) <@> lambda(x, i: Int64) -> x * T(i), (+))
+}
+let e = weighted(z)
+let m: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let made = method_for(0..2, 0..2) <@> lambda(i, j) -> Float64(i * 2 + j) |> compute
+let f = m - made
+// EXPECT: a = [0.0, 1.0, 4.0]
+// EXPECT: b = [3.0, 0.0, 0.0]
+// EXPECT: c = [3.0, 2.0, 4.0]
+// EXPECT: d = [2.0, -1.0, -1.0]
+// EXPECT: e = 11.0
+// EXPECT: f = [[1.0, 1.0], [1.0, 1.0]]

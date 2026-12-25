@@ -322,7 +322,7 @@ let private goldenNames = [ "scalar_arith"; "function_branch"; "array_reduce" ]
 
 /// Env gate, read per call (never a module-level `let`, per the repo's
 /// environment discipline): rewrite the goldens instead of asserting them.
-let private goldenUpdateEnabled () : bool =
+let internal goldenUpdateEnabled () : bool =
     match Blade.Knobs.raw Blade.Knobs.llvmGoldenUpdate with
     | "1" | "on" -> true
     | _ -> false
@@ -412,11 +412,14 @@ let runLlvmGoldenTests () : BlockResult =
                                 if expected = actual then
                                     pass name ($"{(actual.Split('\n').Length)} lines pinned")
                                 else
-                                    // Park the actual beside the pin so the
-                                    // reader can diff two files instead of
+                                    // Park the actual in the scratch folder so
+                                    // the reader can diff two files instead of
                                     // reading a truncated message.
-                                    let actualPath = pinPath + ".actual"
-                                    (try File.WriteAllText(actualPath, ll) with _ -> ())
+                                    let actualPath = Path.Combine("generated_cpp_tests", "llvm_drift", Blade.Nullness.fileName pinPath)
+                                    (try
+                                        Blade.Nullness.directoryOf actualPath |> Option.iter (Directory.CreateDirectory >> ignore)
+                                        File.WriteAllText(actualPath, ll)
+                                     with _ -> ())
                                     let el = expected.Split('\n')
                                     let al = actual.Split('\n')
                                     let firstDiff =
@@ -1497,12 +1500,12 @@ let total = reduce(row, (+), 0.0)
     // kernel's read of a DEFERRED cell-congruent producer, forced before the
     // fold. A kernel now reads a deferred value privately where a cell executes
     // the read (formalism 10.2): the read is a read-helper call, so the pure
-    // deferred source takes the licensed logical walk, and the orbit-class fold
-    // over such a source is not recovered in this round (the owner's decision,
-    // ledger G373). A STORED source (`|> compute`) takes the licensed
+    // deferred source is computed once into its private-memo slot, and the
+    // orbit-class fold passes over that slot's pool (gap G1021; the ordered
+    // scatter over such a source is still not taken, ledger G373). A STORED source (`|> compute`) takes the licensed
     // accumulator chain in this lane (the C++ lane's compact forms are not
-    // emitted here), so no positive orbit control is left for this shape. The
-    // fact keeps what holds: no source of the shape takes the orbit-class fold,
+    // emitted here). The fact: the pure deferred source takes the orbit-class
+    // fold, a writing one never does,
     // and the named writer folds exactly like its `|> compute` twin: the same
     // fast-math flag sets on the fold's `fadd`s, with a fold present in each
     // (so the comparison is not between two empty answers). Its counter (stored once at its let, 3) is
@@ -1524,7 +1527,7 @@ let seen = G(0)
      // named writer and the materialized one must emit the same fold.
      let writer = "{\n    G(0) = G(0) + 1.0\n    G(0)\n}"
      let orbitLine = "the logical sum over the pool of"
-     let name = "G41-13 / G45: a named writing orbit source folds like its stored twin; a deferred source read by a kernel takes no orbit-class fold"
+     let name = "G41-13 / G45: a named writing orbit source folds like its stored twin; a pure deferred source read by a kernel takes the orbit-class fold over its memo slot"
      // the fast-math flag sets of the fold's `fadd`s (the writer programs fold
      // Float32 cells, so `float` as well as `double`)
      let chainFlags (ll: string) =
@@ -1537,12 +1540,12 @@ let seen = G(0)
            emitUnder [] "g4113m" (orbit writer " |> compute") with
      | Error e, _, _ | _, Error e, _ | _, _, Error e -> fail name e
      | Ok w, Ok p, Ok m ->
-         if p.Contains orbitLine then fail name "the pure deferred source took the orbit-class fold (a kernel read of it is private: ledger G373 says this form is not recovered)"
+         if not (p.Contains orbitLine) then fail name "the pure deferred source did not take the orbit-class fold over its private-memo slot (gap G1021)"
          elif w.Contains orbitLine || m.Contains orbitLine then fail name "a writing source took the orbit-class fold (it would drop evaluations)"
          elif List.isEmpty (chainFlags m) then fail name "materialized writing control: no floating-point fold emitted (the comparison would be vacuous)"
          elif chainFlags w <> chainFlags m then
              fail name "the named writing source and its `|> compute` twin took different fold forms (is the named one still virtual?)"
-         else pass name ($"""named writer folds like its materialized twin (fadd flags {String.concat " / " (chainFlags m)}); no orbit-class fold over a writing or a kernel-read deferred source"""))
+         else pass name ($"""named writer folds like its materialized twin (fadd flags {String.concat " / " (chainFlags m)}); the orbit-class fold over the pure deferred source's slot, none over a writing one"""))
 
     // ---- gap G42: the three-leaf join projections run NATIVELY here ---------
     // corpus tuples/032's shape must be emitted by this lane, not handed back
@@ -1560,8 +1563,8 @@ let (m0, m1, m2) = t
      match emitUnder [] "g42" src with
      | Error e -> fail name ($"the lane refused it: {e}")
      | Ok ll -> if ll.Contains "define" then pass name "native module emitted" else fail name "no function emitted")    // ---- the syrk tile core (microkernel review item M6) --------------------
-    // A same-array comm row contraction at or above the crossover (p >= 16,
-    // k >= 4) materializes through ONE call to blade_llvm_tiles.c, with the
+    // A same-array comm row contraction above the crossover (the C++ lane's
+    // rule, `packedTriWorth`; gap G883) materializes through ONE call to blade_llvm_tiles.c, with the
     // emitter's argument recipe: p, k, the operand pool, ldx = k, the output
     // pool, strict 0, the kc cap, the scale mode + value, the scratch pool and
     // its capacity (EmitLlvm.syrkTileScratchCells). The declaration carries the
@@ -1601,6 +1604,12 @@ let t = reduce(method_for(range<V>) <@> lambda(i) -> g(i, i), (+))
         [ ("BLADE_SYRK_TILE", None) ] (gramSrc 13 31 "" "x") [] [ tileSym ]
     check "syrk tile: k below the crossover (61 x 3) keeps the nest"
         [ ("BLADE_SYRK_TILE", None) ] (gramSrc 61 3 "" "x") [] [ tileSym ]
+    check "syrk tile: few short rows (17 x 4) keep the nest, as in the C++ lane"
+        [ ("BLADE_SYRK_TILE", None) ] (gramSrc 17 4 "" "x") [] [ tileSym ]
+    check "syrk tile: few long rows (20 x 201) keep the nest, as in the C++ lane"
+        [ ("BLADE_SYRK_TILE", None) ] (gramSrc 20 201 "" "x") [] [ tileSym ]
+    check "syrk tile: 12 x 16 takes the tile, as in the C++ lane"
+        [ ("BLADE_SYRK_TILE", None) ] (gramSrc 12 16 "" "x") [ $"call void {tileSym}(i64 12, i64 16, ptr " ] []
     check "syrk tile: BLADE_SYRK_TILE=0 keeps the nest (the A/B knob)"
         [ ("BLADE_SYRK_TILE", Some "0") ] (gramSrc 61 31 "" "x") [] [ tileSym ]
     check "syrk tile: two DIFFERENT arrays are not a same-array contraction"
@@ -1771,7 +1780,8 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
     // A scalar/array IRApp nested in a tuple must use its ordinary ABI;
     // only actual tuple results need emitTupleParts' inline tuple ABI.
     let memberPins =
-        [ "BLADE_FP_REPRO", Some "1"; "BLADE_OMP_THREADS", Some "1"; "BLADE_BLAS", Some "off"
+        [ "BLADE_STACK_CELLS", Some "0"   // the pools are what is asked about, so they stay pools
+          "BLADE_FP_REPRO", Some "1"; "BLADE_OMP_THREADS", Some "1"; "BLADE_BLAS", Some "off"
           "BLADE_EPILOGUE_LEGS", Some "0"; "BLADE_SIBLING_FOLDS", Some "0"; "BLADE_CSE", Some "0" ]
     let memberCases =
         [ "Repeated scalar calls in tuple members keep outlined pool cleanup", "member_scalar"
@@ -1843,7 +1853,8 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
 
     // A03: existing return plan -> exact owned backing in the ordinary ABI.
     let returnPins reuse =
-        [ "BLADE_FP_REPRO", Some "1"; "BLADE_FP_CONTRACT", Some "off"; "BLADE_OMP_THREADS", Some "1"
+        [ "BLADE_STACK_CELLS", Some "0"   // the pools are what is asked about, so they stay pools
+          "BLADE_FP_REPRO", Some "1"; "BLADE_FP_CONTRACT", Some "off"; "BLADE_OMP_THREADS", Some "1"
           "BLADE_BLAS", Some "off"; "BLADE_CSE", Some "0"; "BLADE_POOL_REUSE", Some reuse
           // since the round-4 merge master's compute elision fuses the fixture's
           // single-reader map into its fold, which leaves A03 no donor pool; the
@@ -2437,7 +2448,7 @@ let one = contains(evens, Int64(44))
            |> List.tryFind (fun (n, _) -> n = "An Array Returning Call Folded Inside A Kernel Is Freed Per Cell (G184)") with
      | None -> fail "g184_kernel_call_result_freed_per_application" "missing corpus witness memfree/055"
      | Some (_, src) ->
-         match emitUnder [ ("BLADE_CALL_ELIDE", Some "0") ] "facts" src with
+         match emitUnder [ ("BLADE_CALL_ELIDE", Some "0"); ("BLADE_STACK_CELLS", Some "0") ] "facts" src with
          | Error e -> fail "g184_kernel_call_result_freed_per_application" e
          | Ok ll ->
              match g184Proof ll "main", g184Proof ll @"bl_per_\d+" with
@@ -2630,12 +2641,17 @@ let one = contains(evens, Int64(44))
     g600 "g600_extent_read_forces_a_deferred_map"
         "let m = method_for(0..n) <@> lambda(i: Int64) -> Int64(8) / i\nlet a = extents(m)\n"
         (emitted sizedByRegister.IsMatch "the map is stored where its length is read")
-    g600 "g600_function_returning_a_run_time_length_refused"
+    // G536: a named function hands a run-time length back through a pointer passed after
+    // its arguments, and takes one as an i64 beside the pool
+    g600 "g536_function_returning_a_run_time_length"
         "function f(k: Int64) = {\n    method_for(0..k) <@> lambda(i) -> Float64(i) |> compute\n}\nlet a = f(n)\n"
-        (function
-         | Error e when e.Contains "the llvm lane handles arrays over static Idx<n> axes" -> Ok "refused by name; the C++ lane takes it"
-         | Error e -> Error ("refused for another reason: " + e)
-         | Ok _ -> Error "emitted: a call has no way to hand back a run-time length")
+        (emitted (fun ll -> ll.Contains ", ptr %rn0" || ll.Contains ", ptr noundef %rn0") "the length handed back through a pointer")
+    g600 "g536_function_taking_a_run_time_length"
+        "function total(x: T^1) -> T^0 = reduce(x, (+))\nlet m = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0 |> compute\nlet a = total(m)\n"
+        (emitted (fun ll -> ll.Contains "%a0n0") "the length beside the pool")
+    g600 "g536_triangular_map_over_a_run_time_length"
+        "let m = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0 |> compute\nlet g = method_for(m, m) <@> lambda(p, q) where comm(p, q) -> p * q |> compute\nlet a = g(1, 0)\n"
+        (emitted sizedByRegister.IsMatch "a packed triangle sized by a register")
     // G205 (round 4 wave 7): a let-bound lambda spliced at each KERNEL use
     // stays INLINE -- the kernels never call the binding (its std::function
     // value, kept for other uses, is never invoked in the C++ lane), no

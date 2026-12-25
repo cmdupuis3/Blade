@@ -1421,6 +1421,13 @@ let buildLoopNestCodeGen
         FoldOmpDecline = None
     }
 
+/// A plain dense unsymmetric scalar-element array type: what `storedLeafTraversal` answers for.
+let hasStoredLeafTraversal (at: IRArrayType) : bool =
+    not at.IsVirtual
+    && not at.IndexTypes.IsEmpty
+    && at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
+    && (match stripUnits at.ElemType with IRTScalar _ -> true | _ -> false)
+
 /// THE STORED-LEAF TRAVERSAL (gap G233, round 4 wave 10). A fused terminal
 /// (`IRReduceCompute`) whose tree keeps a leaf's NAME (`IRVar p`: the checker's
 /// kept spine / kept leaf, a join leg written `reduce(p, op)`) folds the
@@ -1438,10 +1445,7 @@ let storedLeafTraversal (builder: IRBuilder) (leaf: IRExpr) : IRExpr option =
     match leaf with
     | IRVar (_, ty) ->
         (match ty with
-         | ArrayElem at when not at.IsVirtual
-                             && not at.IndexTypes.IsEmpty
-                             && at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
-                             && (match stripUnits at.ElemType with IRTScalar _ -> true | _ -> false) ->
+         | ArrayElem at when hasStoredLeafTraversal at ->
             let sd = at.IndexTypes |> List.sumBy (_.Rank)
             let pid = builder.FreshId ()
             let p : IRParam = { Name = $"__sl_{pid}"; VarId = pid; Index = 0; Type = at.ElemType; Stated = [] }

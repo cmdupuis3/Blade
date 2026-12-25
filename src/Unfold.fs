@@ -88,6 +88,7 @@ let rec mapExprPre (f: Expr -> Expr option) (e: Expr) : Expr =
         | ExprKind.ExprAlign (es, spec) -> re (ExprAlign (List.map g es, spec))
         | ExprKind.ExprStack es -> re (ExprStack (List.map g es))
         | ExprKind.ExprJoin (es, d) -> re (ExprJoin (List.map g es, d))
+        | ExprKind.ExprSubset (a, d, rng) -> re (ExprSubset (g a, d, g rng))
         | ExprKind.ExprPure x -> re (ExprPure (g x))
         | ExprKind.ExprCompute x -> re (ExprCompute (g x))
         | ExprKind.ExprRead x -> re (ExprRead (g x))
@@ -144,7 +145,7 @@ and mapStmtPre (f: Expr -> Expr option) (s: Stmt) : Stmt =
 /// Every ExprVar name in the tree (FULL coverage, unlike the conservative
 /// StaticEval.collectFreeNames -- shadowing is ignored, which for the
 /// staged-escape check only risks a false positive on a shadowed name).
-let private collectAllVars (e: Expr) : Set<string> =
+let internal collectAllVars (e: Expr) : Set<string> =
     let mutable seen = Set.empty
     mapExprPre (fun x ->
         (match x.Kind with ExprKind.ExprVar n -> seen <- Set.add n seen | _ -> ())
@@ -424,6 +425,7 @@ let rec private staticValueToExpr (sv: StaticValue) : Expr =
     | SVString s -> syn (ExprLit (LitString s))
     | SVUnit -> syn (ExprLit LitUnit)
     | SVTuple vs -> syn (ExprTuple (vs |> List.map staticValueToExpr))
+    | SVArray vs -> syn (ExprArrayLit (vs |> List.map staticValueToExpr))
     | SVStruct (n, fs) -> syn (ExprStruct (n, fs |> List.map (fun (fn, v) -> (fn, staticValueToExpr v)), None))
 
 let rec private uvalueToExpr (v: UValue) : Expr =
@@ -496,6 +498,26 @@ let private topLevelNames (m: ModuleDecl) : Set<string> =
         | DeclImport (_, ImportSelective names) -> Set.ofList names
         | _ -> Set.empty) |> Set.unionMany
 
+/// `e`, a runtime expression that module `home` wrote, as an importer may hold it: the
+/// ground statics of that module go with it as their values. A run-time value of that
+/// module has no name in the importer. `what` is the imported name.
+let private takenFrom (home: ModuleDecl) (homeEnv: StaticEnv) (what: string) : Expr -> Expr =
+    let homeNames = topLevelNames home
+    // (a static with a unit has no spelling here)
+    let literals =
+        homeNames |> Seq.choose (fun n ->
+            match Map.tryFind n homeEnv.Values with
+            | Some v when not (Map.tryFind n homeEnv.Quantities |> Option.exists carriesUnit) ->
+                Some (n, staticValueToExpr (atRecordedWidth homeEnv n v))
+            | _ -> None) |> Map.ofSeq
+    fun e ->
+        let e = substFree literals e
+        match Set.intersect (collectAllVars e) homeNames |> Set.toList with
+        | n :: _ ->
+            let homeName = String.concat "." home.Name
+            raise (UnfoldError $"static unfolding: '{what}' is imported, and what it builds reads '{n}' of its own module '{homeName}' at run time, and a run-time value of its own module has no name here; pass that value as an argument, or build it in '{homeName}'")
+        | [] -> e
+
 /// Rewrite every runtime expression a staged value holds.
 let rec private mapOpaque (f: Expr -> Expr) (v: UValue) : UValue =
     match v with
@@ -520,6 +542,7 @@ let rec private ueval (ctx: UCtx) (staged: Map<string, UValue>)
                 when Map.containsKey $"{alias}.{f}" ctx.Env.Functions ->
             ueval ctx staged inInline fuel (inheritSpan expr (ExprApp (inheritSpan head (ExprVar $"{alias}.{f}"), args)))
         | ExprKind.ExprVar n when Map.containsKey n staged -> staged[n]
+        | ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, n) when Map.containsKey $"{alias}.{n}" staged -> staged[$"{alias}.{n}"]
         | ExprKind.ExprTuple es -> UTuple (es |> List.map recur)
         | ExprKind.ExprTupleIndex (head, idxE) ->
             (match recur head with
@@ -555,23 +578,9 @@ let rec private ueval (ctx: UCtx) (staged: Map<string, UValue>)
                 let call = inheritSpan expr (ExprApp (inheritSpan expr (ExprVar fd.Name), hidden))
                 let built = ueval homeCtx Map.empty true (fuel - 1) call
                 for n in homeCtx.Inlined do ctx.InlinedImports.Add ((home.Name, n)) |> ignore
-                let homeNames = topLevelNames home
-                // Runtime code it builds may read a ground static of that module:
-                // the value goes with it. (One with a unit has no spelling here.)
-                let literals =
-                    homeNames |> Seq.choose (fun n ->
-                        match Map.tryFind n homeEnv.Values with
-                        | Some v when not (Map.containsKey n homeEnv.Quantities) ->
-                            Some (n, staticValueToExpr (atRecordedWidth homeEnv n v))
-                        | _ -> None) |> Map.ofSeq
-                let putBack (e: Expr) =
-                    let e = substFree literals e
-                    match Set.intersect (collectAllVars e) homeNames |> Set.toList with
-                    | n :: _ ->
-                        let homeName = String.concat "." home.Name
-                        raise (UnfoldError $"static unfolding: '{fname}' is imported, and what it builds reads '{n}' of its own module '{homeName}' at run time, and a run-time value of its own module has no name here; pass that value as an argument, or build it in '{homeName}'")
-                    | [] -> substFree (passed |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq) e
-                mapOpaque putBack built
+                let taken = takenFrom home homeEnv fname
+                let arguments = passed |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq
+                mapOpaque (taken >> substFree arguments) built
             | _ ->
             ctx.Inlined.Add fname |> ignore
             let inst = ctx.Counter.Value
@@ -637,6 +646,10 @@ let internal referencedIn (decls: Located<Decl> list) (fname: string) : bool =
             constraints |> List.exists (fun e -> Set.contains fname (collectAllVars e))
         | _ -> false)
 
+/// The refusal of a run-time use of a function that only unfolds.
+let internal onlyUnfolds (f: string) : string =
+    $"static function '{f}' only unfolds: each step of it returns a wider value than the last, so it has no run-time type and cannot be called at run time. Use it where it unfolds at compile time -- in a `let static` whose value is known there, or inside a static former (`static method_for({f}(...))`)"
+
 /// THE STATIC FUNCTIONS THAT ONLY UNFOLD, of every module (G921). `rep(x, k) = if
 /// k <= 1 then x else (x, rep(x, k - 1))` returns a wider tuple at each step, so
 /// its result type would contain itself: no run-time type, no run-time form. It
@@ -644,7 +657,8 @@ let internal referencedIn (decls: Located<Decl> list) (fname: string) : bool =
 /// Found by shape: a cycle of result-position calls, one of them inside a tuple,
 /// an array literal or a lambda; and with it every static function whose body
 /// names such a one, which could run no better. (A result that grows through
-/// another function's hands is not seen: the checker refuses its type.)
+/// another function's hands is not seen here: the checker finds it by its
+/// infinite type, TypeCheck.settleUnfoldingOnly.)
 let private unfoldOnlyFunctions (modules: ModuleDecl list) : Map<QualifiedName, Set<string>> =
     // The static functions a body returns the value of, and whether inside an aggregate.
     let returned (statics: Set<string>) (fd: FunctionDecl) : (string * bool) list =
@@ -723,13 +737,90 @@ let private unfoldOnlyVisibleIn (only: Map<QualifiedName, Set<string>>) (m: Modu
     |> List.append (bare (ofModule m.Name))
     |> Map.ofList
 
-let private unfoldModule (modules: ModuleDecl list) (inlinedImports: System.Collections.Generic.HashSet<QualifiedName * string>)
-                         (unfoldOnly: Set<string>) (m: ModuleDecl) : ModuleDecl =
+/// The staged statics of one module: `let static qs = (lambda..., ...)`, a tuple with
+/// opaque leaves, or a bare loop-object former. `known` are those it imports. Ground
+/// statics and single lambdas are not among them.
+let private stagedStatics (ctx: UCtx) (known: Map<string, UValue>) (decls: Located<Decl> list) : Map<string, UValue> =
+    decls |> List.fold (fun staged d ->
+        // Ground literals folded during staged-static classification take this
+        // decl's span (staticValueToExpr / uvalueToExpr read the ambient).
+        Blade.Ast.setSynthSpan (d.Span)
+        match d.Value with
+        | DeclStatic (({ Pattern = { Kind = PatternKind.PatVar name } } as b))
+            when not (Map.containsKey name ctx.Env.Values) && not (isLambdaValued b.Value) ->
+            let v =
+                try Some (ueval ctx staged false unfoldFuel b.Value)
+                with UnfoldError _ -> None
+            (match v with
+             | Some uv when isStagedValue uv -> Map.add name uv staged
+             | _ -> staged)  // not staged: leave for checkModule's fold-or-fail
+        | _ -> staged) known
+
+/// What an elaborator folds a module's statics with: `StaticEval.resolveModuleStaticsWith`,
+/// or that with an answer for the reads of a type (ElabShapes.elaborationStatics).
+type StaticsOf = ModuleDecl list -> Located<Decl> list -> Result<StaticEnv * StaticFailure list, string>
+
+/// The staged statics each module imports, by the name it uses for them (`qs`, `Lib.qs`);
+/// only those it names. A staged static is made of the code its module wrote, so what an
+/// importer reads is that code with the module's own statics put in.
+let private stagedImports (staticsOf: StaticsOf) (modules: ModuleDecl list) : ModuleDecl -> Map<string, UValue> =
+    let made = System.Collections.Generic.Dictionary<QualifiedName, (StaticEnv * Map<string, UValue>) option>()
+    let rec stagedOf (home: ModuleDecl) =
+        match made.TryGetValue home.Name with
+        | true, known -> known
+        | _ ->
+            // (a module that imports itself through others has none)
+            made[home.Name] <- None
+            let answer =
+                match staticsOf modules home.Decls with
+                | Ok (senv, _) ->
+                    let ctx = { Env = senv; Counter = ref 0; Inlined = System.Collections.Generic.HashSet<string>()
+                                Modules = modules; InlinedImports = System.Collections.Generic.HashSet<QualifiedName * string>() }
+                    Some (senv, stagedStatics ctx (importsOf home) home.Decls)
+                | Error _ -> None
+            made[home.Name] <- answer
+            answer
+    and importsOf (m: ModuleDecl) =
+        let mentioned =
+            lazy (m.Decls |> List.map (fun d ->
+                    match d.Value with
+                    | DeclLet b | DeclStatic b -> collectAllNames b.Value
+                    | DeclFunction fd -> collectAllNames fd.Body
+                    | _ -> Set.empty) |> Set.unionMany)
+        let own = lazy (topLevelNames { m with Decls = m.Decls |> List.filter (fun d -> not d.Value.IsDeclImport) })
+        m.Decls |> List.collect (fun d ->
+            match d.Value with
+            | DeclImport (q, style) ->
+                (match modules |> List.tryFind (fun h -> h.Name = q && h.Name <> m.Name) with
+                 // (only a tuple or a loop former can be staged)
+                 | Some home when home.Decls |> List.exists (fun d -> d.Value.IsDeclStatic) ->
+                    let wanted =
+                        match style with
+                        | ImportSelective names -> names |> List.filter (own.Value.Contains >> not) |> List.map (fun n -> n, n)
+                        | ImportQualified alias ->
+                            let through = alias |> Option.defaultWith (fun () -> List.last q)
+                            home.Decls |> List.collect (fun d -> match d.Value with DeclStatic b -> patternBinders b.Pattern |> Set.toList | _ -> [])
+                            |> List.map (fun n -> $"{through}.{n}", n)
+                    (match wanted |> List.filter (fst >> mentioned.Value.Contains) with
+                     | [] -> []
+                     | wanted ->
+                        match stagedOf home with
+                        | None -> []
+                        | Some (senv, staged) ->
+                            wanted |> List.choose (fun (key, n) ->
+                                Map.tryFind n staged |> Option.map (fun v -> key, mapOpaque (takenFrom home senv n) v)))
+                 | _ -> [])
+            | _ -> [])
+        |> Map.ofList
+    importsOf
+
+let private unfoldModule (staticsOf: StaticsOf) (modules: ModuleDecl list) (inlinedImports: System.Collections.Generic.HashSet<QualifiedName * string>)
+                         (unfoldOnly: Set<string>) (importedStaged: Map<string, UValue>) (m: ModuleDecl) : ModuleDecl =
     // Phase 1: ground statics + static functions via the existing resolver.
     // Fold failures are NOT reported here -- checkModule owns the fold-or-fail
     // assertion; we only need the ground environment.
     let senv, failures =
-        match resolveModuleStatics modules m.Decls with
+        match staticsOf modules m.Decls with
         | Ok result -> result
         | Error cycleMsg -> raise (UnfoldError cycleMsg)
     let ctx = { Env = senv; Counter = ref 0; Inlined = System.Collections.Generic.HashSet<string>()
@@ -739,21 +830,7 @@ let private unfoldModule (modules: ModuleDecl list) (inlinedImports: System.Coll
     // qs = (lambda..., ...)` (tuple with opaque leaves, or a bare
     // loop-object former) is consumed here; ground and single-lambda
     // statics keep their existing paths untouched.
-    let mutable staged : Map<string, UValue> = Map.empty
-    for d in m.Decls do
-        // Ground literals folded during staged-static classification take this
-        // decl's span (staticValueToExpr / uvalueToExpr read the ambient).
-        Blade.Ast.setSynthSpan (d.Span)
-        match d.Value with
-        | DeclStatic (({ Pattern = { Kind = PatternKind.PatVar name } } as b))
-            when not (Map.containsKey name senv.Values) && not (isLambdaValued b.Value) ->
-            let v =
-                try Some (ueval ctx staged false unfoldFuel b.Value)
-                with UnfoldError _ -> None
-            (match v with
-             | Some uv when isStagedValue uv -> staged <- Map.add name uv staged
-             | _ -> ())  // not staged: leave for checkModule's fold-or-fail
-        | _ -> ()
+    let staged = stagedStatics ctx importedStaged m.Decls
 
     // Phase 3: rewrite every static former, innermost-first (a static
     // former's arguments may themselves contain static formers). Errors
@@ -766,6 +843,9 @@ let private unfoldModule (modules: ModuleDecl list) (inlinedImports: System.Coll
             // sits outside the former's argument list) -- k must be a
             // compile-time integer; the selected element splices in place.
             | ExprKind.ExprTupleIndex ({ Kind = ExprKind.ExprVar n }, _) when Map.containsKey n staged ->
+                Some (uvalueToExpr (ueval ctx staged false unfoldFuel x))
+            | ExprKind.ExprTupleIndex ({ Kind = ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, n) }, _)
+                    when Map.containsKey $"{alias}.{n}" staged ->
                 Some (uvalueToExpr (ueval ctx staged false unfoldFuel x))
             | ExprKind.ExprStatic inner ->
                 let inner' =
@@ -796,7 +876,7 @@ let private unfoldModule (modules: ModuleDecl list) (inlinedImports: System.Coll
                         when not (Map.containsKey n staged)
                              && not (Set.isEmpty (Set.intersect unfoldOnly (collectAllNames b.Value))) ->
                     (match Map.tryFind n senv.Values, failures |> List.tryFind (fun f -> List.contains n f.Names) with
-                     | Some v, _ -> DeclStatic { b with Value = staticValueToExpr v }
+                     | Some v, _ -> DeclStatic { b with Value = staticValueToExpr (atRecordedWidth senv n v) }
                      | None, Some f -> raise (UnfoldError $"`let static {n}` does not evaluate at compile time: {f.Reason}")
                      | None, None -> DeclStatic { b with Value = rewriteIn line b.Value })
                 | DeclStatic b -> DeclStatic { b with Value = rewriteIn line b.Value }
@@ -815,8 +895,8 @@ let private unfoldModule (modules: ModuleDecl list) (inlinedImports: System.Coll
             if not isStagedDecl then
                 let vars =
                     match d.Value with
-                    | DeclLet b | DeclStatic b -> collectAllVars b.Value
-                    | DeclFunction fd -> collectAllVars fd.Body
+                    | DeclLet b | DeclStatic b -> collectAllNames b.Value
+                    | DeclFunction fd -> collectAllNames fd.Body
                     | _ -> Set.empty
                 for KeyValue (n, _) in staged do
                     if Set.contains n vars then
@@ -895,7 +975,7 @@ let private dropUnfoldOnly (modules: ModuleDecl list) : ModuleDecl list =
                         match named x with
                         | Some f ->
                             Blade.Ast.setSynthSpan (if x.Span.StartLine > 0 then x.Span else d.Span)
-                            raise (UnfoldError $"static function '{f}' only unfolds: each step of it returns a wider value than the last, so it has no run-time type and cannot be called at run time. Use it where it unfolds at compile time -- in a `let static` whose value is known there, or inside a static former (`static method_for({f}(...))`)")
+                            raise (UnfoldError (onlyUnfolds f))
                         | None -> None) e |> ignore
     kept |> List.map (fun m ->
         { m with
@@ -911,7 +991,7 @@ let private dropUnfoldOnly (modules: ModuleDecl list) : ModuleDecl list =
 /// The pass entry point -- same shape as the other elaborators. Modules
 /// with neither a static former nor a function that only unfolds pass through untouched (so existing `let
 /// static` semantics, including fold-or-fail rejects, are byte-identical).
-let private expandStr (program: Program) : Result<Program, string> =
+let private expandStr (staticsOf: StaticsOf) (program: Program) : Result<Program, string> =
     try
         let usesStaticFormers (m: ModuleDecl) =
             m.Decls |> List.exists (fun d ->
@@ -921,10 +1001,42 @@ let private expandStr (program: Program) : Result<Program, string> =
                 | _ -> false)
         let unfoldOnly = unfoldOnlyFunctions program.Modules
         let inlinedImports = System.Collections.Generic.HashSet<QualifiedName * string>()
+        // The staged statics that cross a module boundary, and the modules they come from:
+        // there too they are consumed, though that module may use no static former.
+        let importedStaged =
+            if program.Modules.Length < 2 || not (program.Modules |> List.exists usesStaticFormers) then fun _ -> Map.empty
+            else
+                let importsOf = stagedImports staticsOf program.Modules
+                let byModule = program.Modules |> List.map (fun m -> m.Name, importsOf m) |> Map.ofList
+                fun (m: ModuleDecl) -> byModule[m.Name]
+        let importedNamesOf (m: ModuleDecl) =
+            let staged = importedStaged m
+            m.Decls |> List.collect (fun d ->
+                match d.Value with
+                | DeclImport (q, ImportSelective names) -> names |> List.filter staged.ContainsKey |> List.map (fun n -> q, n)
+                | DeclImport (q, ImportQualified alias) ->
+                    let through = alias |> Option.defaultWith (fun () -> List.last q)
+                    staged |> Map.toList |> List.choose (fun (key, _) -> if key.StartsWith (through + ".") then Some (q, key.Substring (through.Length + 1)) else None)
+                | _ -> [])
+        let givesStaged = program.Modules |> List.collect importedNamesOf |> List.map fst |> Set.ofList
         let modules' =
             program.Modules |> List.map (fun m ->
                 let only = unfoldOnlyVisibleIn unfoldOnly m |> Map.toList |> List.map fst |> Set.ofList
-                if usesStaticFormers m || not only.IsEmpty then unfoldModule program.Modules inlinedImports only m else m)
+                let staged = importedStaged m
+                if usesStaticFormers m || not only.IsEmpty || not staged.IsEmpty || givesStaged.Contains m.Name then
+                    let m = unfoldModule staticsOf program.Modules inlinedImports only staged m
+                    if staged.IsEmpty then m else
+                    // (the declaration is consumed, so the import of its name goes)
+                    { m with
+                        Decls =
+                            m.Decls |> List.choose (fun d ->
+                                match d.Value with
+                                | DeclImport (q, ImportSelective names) when names |> List.exists staged.ContainsKey ->
+                                    (match names |> List.filter (staged.ContainsKey >> not) with
+                                     | [] -> None
+                                     | left -> Some { d with Value = DeclImport (q, ImportSelective left) })
+                                | _ -> Some d) }
+                else m)
         // A static function that lived only to be unfolded in an importer goes
         // the way of a local one: deleted when nothing names it any more, and
         // with it the import of its name.
@@ -969,9 +1081,9 @@ let private expandStr (program: Program) : Result<Program, string> =
 /// Boundary: string-errored internals -> coded diagnostics. The span is the
 /// ambient synthSpan -- stamped per-decl by expandStr, so a mid-elaboration
 /// failure points at the offending declaration.
-let expand (program: Program) : Result<Program, Blade.Diagnostics.Diagnostic list> =
+let expand (staticsOf: StaticsOf) (program: Program) : Result<Program, Blade.Diagnostics.Diagnostic list> =
     Blade.Ast.setSynthSpan (Blade.Ast.noSpan)
-    expandStr program
+    expandStr staticsOf program
     |> Result.mapError (fun msg ->
         [ Blade.Diagnostics.mkError "BL4002" (Blade.Diagnostics.Codes.phaseOfCode "BL4002") (Blade.Ast.synthSpan ()) msg ])
 

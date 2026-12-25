@@ -265,7 +265,7 @@ type RecFoldChannel =
     /// LetMutBinders (D9): the rec desugar's buffer is a surface `let mut`
     /// (TypeCheckInfer's bufLet), so its id is there; the ring keeps that id
     /// (the rewritten `IRLet (bufId, IRUninit ringT, ..)`), and every reader of
-    /// the set runs BEFORE the optimizer (IRMono.monomorphizeModule carries it
+    /// the set runs BEFORE the optimizer (IRMono.specializePacks carries it
     /// onto pack-unroll copies, Lowering.refuseDeferredWritesAndUnorderedIfs
     /// judges captured plain lets); after it the set is only unioned into
     /// merged module records (CodeGen / EmitLlvm), never looked up -- admitted.
@@ -282,7 +282,9 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRModule.Types", ChContainer; "IRModule.Functions", ChContainer; "IRModule.Bindings", ChContainer;
       "IRModule.ProviderReads", ChModule; "IRModule.ProviderWrites", ChModule; "IRModule.RandomInits", ChModule;
       "IRModule.CompoundInits", ChModule; "IRModule.SparseInits", ChModule; "IRModule.MutableArrayLets", ChAdmitted; "IRModule.LetMutBinders", ChAdmitted;
-      "IRModule.DerivedFuncOrigins", ChInert;
+      // (StaticTables: the ids of folded `let static` tuples and arrays, literals and so
+      // never a trajectory or its buffer; the print passes ask only whether an id is in it)
+      "IRModule.DerivedFuncOrigins", ChInert; "IRModule.StaticTables", ChInert;
       // IRTypeDef
       "IRTypeDef.IRTDAlias.ty", ChModule; "IRTypeDef.IRTDStruct.fields", ChModule;
       "IRTypeDef.IRTDVariant.variants", ChModule; "IRTypeDef.IRTDIndexType.idx", ChModule;
@@ -345,6 +347,7 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRExpr.IRReduceCompute.init", ChChild; "IRExpr.IRProdSum.args", ChChild; "IRExpr.IRZip.Item", ChChild;
       "IRExpr.IRAlign.arrays", ChChild; "IRExpr.IRAlign.spec", ChContainer; "IRExpr.IRStack.Item", ChChild;
       "IRExpr.IRTranspose.array", ChChild; "IRExpr.IRTranspose.dim1", ChInert; "IRExpr.IRTranspose.dim2", ChInert;
+      "IRExpr.IRSubset.array", ChChild; "IRExpr.IRSubset.dim", ChInert;
       "IRExpr.IRDecompact.array", ChChild; "IRExpr.IRDecompact.dim", ChInert; "IRExpr.IRGram.left", ChChild;
       "IRExpr.IRGram.right", ChChild; "IRExpr.IRGramApply.left", ChChild; "IRExpr.IRGramApply.right", ChChild;
       "IRExpr.IRGramApply.vec", ChChild; "IRExpr.IRMatmul.left", ChChild; "IRExpr.IRMatmul.right", ChChild;
@@ -407,7 +410,8 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       // BoundaryMode
       "BoundaryMode.BndPad.Item", ChChild;
       // SparseKeysSource
-      "SparseKeysSource.SkRuntime.keys", ChChild; "SparseKeysSource.SkDomain.plan", ChInert;
+      "SparseKeysSource.SkRuntime.keys", ChChild;
+      "SparseKeysSource.SkDomain.plan", ChInert;
       // DomainPlan
       "DomainPlan.Levels", ChInert;
       // DomainLevel

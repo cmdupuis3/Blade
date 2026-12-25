@@ -1,0 +1,8 @@
+// TEST: A row parameter without a type plus a typed real of another unit (rejects)
+// The sum is judged once the rows give the parameter its unit (G993).
+Unit second
+Unit meter
+let v: Float64<meter> = 2.0
+let m: Array<Float64<second> like Idx<3>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+let a = method_for(m) <@> lambda(r) -> reduce(r + v, (+)) |> compute
+// ERROR: BL3006

@@ -325,6 +325,7 @@ let loadAsModule (builder: IRBuilder) (moduleName: string) (path: string) : IRMo
         LetMutBinders = Set.empty
         DerivedFuncOrigins = Map.empty
         FunctionAliasNames = Set.empty
+        StaticTables = Set.empty
     }
 
 // Fingerprint / version stamp (single-file provenance)
@@ -527,6 +528,7 @@ let spec : Blade.ProviderRegistry.ProviderSpec = {
     GenReadVar = CppCsv.genReadVar
     GenReadPacked = None       // packed groups: not representable in CSV
     ReadWreathPool = None      // OrbIdx pools: likewise (CSV has no pool axis)
+    ReadPackedPool = None
     GenReadCompoundVar = None  // load_compound: rejected loudly
     GenWriteVar = CppCsv.genWriteVar
     GenStreamOpen = None       // streaming: future arc (rejected loudly)

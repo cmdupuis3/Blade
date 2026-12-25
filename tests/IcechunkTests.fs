@@ -6,7 +6,7 @@
 //
 // Sections 9-11 add the other half: REAL spec-2 repos, written on the fly by
 // `Blade.IcechunkWrite` (src/providers/IcechunkWrite.fs) into
-// tests/fixtures/icechunk_repos/ -- the ZarrWrite discipline, applied to a
+// generated_cpp_tests/icechunk_repos/ -- the ZarrWrite discipline, applied to a
 // versioned store. Section 9 pins the WRITER without the provider in the loop
 // (layout, byte-level headers, base32 file-name shapes, id determinism and
 // reuse); section 10 drives the PROVIDER'S public surface against those repos
@@ -48,6 +48,9 @@ let runIcechunkTests () =
         else
             printfn "  FAIL: %s — %s" name detail
             failed <- failed + 1
+
+    // The second lane: every program this test runs is run by the interpreter too, over the same stores.
+    let secondLane = Blade.Tests.ProviderOracle.Oracle check
 
     let isError (r: Result<'a, string>) (needle: string) =
         match r with
@@ -98,11 +101,11 @@ let runIcechunkTests () =
         elif Blade.Tests.Runner.isSkipNote e then SkipLines.skipf "  SKIP %s: %s" what e
         else check ($"{what}: baseline builds and runs") false e
 
-    // Fixture repos live under tests/fixtures/icechunk_repos/ (see the README
-    // there). The SAME relative string resolves at the compiler cwd
+    // The repos this block writes live under generated_cpp_tests/icechunk_repos/,
+    // outside the tracked tree (tests/fixtures/icechunk_repos/ has a README on them). The SAME relative string resolves at the compiler cwd
     // (compile-time ref resolution and metadata loads) and, mirrored under
     // generated_cpp_tests, at the exe cwd (runtime chunk reads).
-    let fixRepo (name: string) = "tests/fixtures/icechunk_repos/" + name
+    let fixRepo (name: string) = "generated_cpp_tests/icechunk_repos/" + name
 
     // ---------------------------------------------------------------
     // 1. The 39-byte metadata header (golden bytes)
@@ -1379,7 +1382,7 @@ let total = reduce(A, (+), axes = 2)
                     (ir.Modules[0].ProviderReads
                      |> Map.exists (fun _ s -> s.Provider = "icechunk" && s.VarName = "temp"))
                     ""
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir ($"icechunk_read_e2e_{label}")
+                let (cppCode, _) = secondLane.Emit ir ($"icechunk_read_e2e_{label}")
                 // The whole point of resolving at compile time: no Icechunk
                 // logic reaches the binary -- no FlatBuffers, no zstd, just
                 // std::ifstream over baked offsets.
@@ -1393,7 +1396,7 @@ let total = reduce(A, (+), axes = 2)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
                      check ($"e2e {label}: compiles (pure std C++ -- no link flags)") true ""
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           check ($"e2e {label}: runs (exit 0)") true ""
                           check ($"e2e {label}: total = sum over the checked-out snapshot = {expectedTotal}")
@@ -1417,7 +1420,7 @@ let total = reduce(A, (+), axes = 2)
             if File.Exists builtExe then
                 let exeCopy = Path.Combine(missingDir, exeName)
                 File.Copy(builtExe, exeCopy, true)
-                match runExecutable exeCopy with
+                match secondLane.Run exeCopy with
                 | Ok (code, missOut) ->
                     let headOfOut = missOut.Substring(0, min 200 missOut.Length)
                     check "e2e: a repo missing at run time fails loudly (nonzero exit)"
@@ -1784,13 +1787,13 @@ let total = reduce(d, (+), axes = 2)
                   |> Map.filter (fun _ s -> s.Provider = "icechunk" && s.VarName = "temp")
                   |> Map.count) = 2)
                 (sprintf "%d icechunk temp reads" (ir.Modules[0].ProviderReads |> Map.count))
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "icechunk_axis_diff"
+            let (cppCode, _) = secondLane.Emit ir "icechunk_axis_diff"
             CodeGen.deployRuntimeHeaders e2eDir
             let cppFile = Path.Combine(e2eDir, "icechunk_axis_diff.cpp")
             File.WriteAllText(cppFile, cppCode)
             (match compileCpp cppFile e2eDir with
              | Ok exePath ->
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, runOut) ->
                       check "axis e2e: total = sum(tempV2 - tempV1) = 1890"
                           (match printedScalar "total" runOut with
@@ -1946,14 +1949,14 @@ let total = reduce(d, (+), axes = 2)
         match lower src with
         | Error e -> Error $"lower: {e}"
         | Ok ir ->
-            let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir label
+            let (cpp, _) = secondLane.Emit ir label
             CodeGen.deployRuntimeHeaders e2eDir
             let cppFile = Path.Combine(e2eDir, label + ".cpp")
             File.WriteAllText(cppFile, cpp)
             match compileCpp cppFile e2eDir with
             | Error e -> Error (Blade.Build.BuildFailure.text e)
             | Ok exePath ->
-                match runExecutable exePath with
+                match secondLane.Run exePath with
                 | Ok (0, out) -> Ok out
                 | Ok (code, out) -> Error $"exit {code}: {out}"
                 | Error e -> Error (Blade.Build.BuildFailure.text e)
@@ -3751,7 +3754,7 @@ let total = reduce(F, (+), axes = 2)
         (match lower srcS1 with
          | Error e -> check "tiles: E lowers" false e
          | Ok ir ->
-             let (cppOff, _) = CodeGen.genSelfContainedProgramFromIR ir "ic_tiles_off"
+             let (cppOff, _) = secondLane.Emit ir "ic_tiles_off"
              check "tiles: with BLADE_TILE_CACHE unset the emission carries no tile code"
                  (not (cppOff.Contains "blade_tiles") && not (cppOff.Contains "blade_tilecache.hpp")) "")
 
@@ -3767,7 +3770,7 @@ let total = reduce(F, (+), axes = 2)
                 match lower src with
                 | Error e -> Error $"lower: {e}"
                 | Ok ir ->
-                    let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir label
+                    let (cpp, _) = secondLane.Emit ir label
                     CodeGen.deployRuntimeHeaders e2eDir
                     let cppFile = Path.Combine(e2eDir, label + ".cpp")
                     File.WriteAllText(cppFile, cpp)
@@ -3775,7 +3778,7 @@ let total = reduce(F, (+), axes = 2)
                     | Error e -> Error (Blade.Build.BuildFailure.text e)
                     | Ok exe -> Ok (exe, cpp)
             let runTiled (exe: string) : Result<string, string> =
-                match runExecutable exe with
+                match secondLane.Run exe with
                 | Ok (0, out) -> Ok out
                 | Ok (code, out) -> Error $"exit {code}: {out}"
                 | Error e -> Error (Blade.Build.BuildFailure.text e)
@@ -3945,7 +3948,7 @@ let total = reduce(F, (+), axes = 2)
                     (match lower (srcK "let sc: Float64 = 2.0\nfunction ks(x: Float64) -> Float64 = x * sc" "ks") with
                      | Error e -> check "tiles: exact key -- a plain `let` read by name lowers" false e
                      | Ok ir ->
-                         let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir "ic_key_plain"
+                         let (cpp, _) = secondLane.Emit ir "ic_key_plain"
                          check "tiles: exact key -- a kernel reading a plain `let` by name is not cached (no tile code)"
                              (not (cpp.Contains "blade_tiles")) "")
                 finally
@@ -3998,5 +4001,6 @@ let total = reduce(F, (+), axes = 2)
     // ---------------------------------------------------------------
     // Summary
     // ---------------------------------------------------------------
+    secondLane.Finish "icechunk" 24 0
     printStandaloneFooter "Icechunk Provider" passed failed (SkipLines.take ())
     if failed > 0 then 1 else 0

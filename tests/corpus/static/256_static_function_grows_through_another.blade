@@ -1,0 +1,14 @@
+// TEST: A static function whose result grows through another function unfolds
+// Gap G921. `nest` calls `pair` twice and does not grow, so it runs.
+static function pair(a, b) = (a, b)
+static function rep(x, k) = if k <= 1 then x else pair(x, rep(x, k - 1))
+static function nest(x) = pair(pair(x, 1), 2)
+let static t = rep(2, 3)
+let s = t[1][0] + 1
+let k = 3
+let u = nest(k)
+let A = Float64([1.0, 2.0])
+let c = static method_for(rep(A, 2)) <@> lambda(x, y) -> x * 2.0 + y |> compute
+// EXPECT: s = 3
+// EXPECT: u = ((3, 1), 2)
+// EXPECT: c = [[3.0, 4.0], [5.0, 6.0]]

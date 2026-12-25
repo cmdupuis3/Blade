@@ -1,0 +1,7 @@
+// TEST: `T^0` is one cell, whatever rank the bare `T` beside it has (rejects)
+// Gap G1092's ruling (2026-12-25).
+// ERROR: BL3001
+// ERROR-CONTAINS: rank mismatch
+function at(k: T^0, y: T) = y
+let xs: Array<Float64 like Idx<2>> = [2.0, 3.0]
+let r = at(xs, xs)

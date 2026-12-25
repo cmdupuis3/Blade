@@ -913,6 +913,9 @@ let sk = method_for(perm) <@> lambda(i) -> k(i) |> compute
 // EXPECT: sk = [0.5, 1.0, 1.0, 2.0, 3.0]
 ```
 
+The key may be a function the caller passes (`function by(k, v: T^1) = sort(v, k)`,
+`sql-sort/123`), and so may the predicate of a `mask` (`sql-masks/992`).
+
 On a compound operand, sorts the
 compact buffer; the result is honestly **dense** — sorting discards coordinate
 meaning, so the output gets a fresh anonymous index of the same extent. Sort
@@ -959,6 +962,10 @@ argument is already the seed — a bare `reduce(A, op, 2)` would be ambiguous
 between "seed 2" and "fold 2 axes". `n` must be an integer literal: the result
 rank is `rank(A) − n`, part of the type, so a symbolic count has no static
 result type (deferred, and refused explicitly).
+
+The lengths of the folded axes may be literals, known at run time only, or the
+caller's (`function whole(x: T^2) -> T^0 = reduce(x, (+), axes = 2)`), and the
+cells may carry a unit.
 
 The row-wise `<@>` spelling remains exactly equivalent to the default, and is
 still the form to reach for when the row kernel does more than fold:

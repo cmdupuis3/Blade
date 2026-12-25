@@ -38,6 +38,8 @@ open Blade.OptimizeAnalysis
 ///  * a DEFERRED let (a bare apply left for a join to consume) attributes
 ///    its reads to its consumers, and a callable's captures are reads the
 ///    callable performs when it runs, so liveness sees through both;
+///  * a pool that has a reuser takes another only while that reuser is itself
+///    unaliased by the rule above;
 ///  * the reuser does not read the donor (so the flat nest's restrict
 ///    pointers never alias), and no member of the donor's pool -- the root
 ///    and every earlier reuser of it -- is read at or after the reuser.
@@ -234,7 +236,7 @@ let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: 
                 let ty = typeOf (collapse v)
                 match densePoolShape ty with
                 | Some (elem, exts) ->
-                    let bytes = (poolReuseElemBytes elem |> Option.defaultValue 0L) * (exts |> List.fold (*) 1L)
+                    let bytes = Blade.OrbRank.cellsOrMax ((poolReuseElemBytes elem |> Option.defaultValue 0L) :: exts)
                     Some (elem, exts |> List.map (fun n -> $"{n}"), bytes, false)
                 | None when runtimeOn ->
                     match runtimeDenseShape ty with
@@ -348,7 +350,10 @@ let planPoolReuse (mayRetain: Set<IRId> -> Set<IRId> -> IRExpr -> bool) (modul: 
                     |> List.filter (fun (r, (relem, rexts, _, _)) ->
                         r < k && relem = elem && rexts = exts
                         && pools.ContainsKey r
-                        && (match idAt r with Some a -> unaliased r a | None -> false)
+                        // every member, not only the root: a reuser that an assignment
+                        // moved into a `let mut` (`a = a + b`) is dead by its own name
+                        // while its cells live on as `a` (gap G1071)
+                        && (pools[r] |> List.forall (fun m -> match idAt m with Some a -> unaliased m a | None -> false))
                         && deadFrom (pools[r]) k
                         && (not runtime
                             || (match runtimeOk k (pools[r]) with

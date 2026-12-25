@@ -1,0 +1,7 @@
+// TEST: Math cholesky: a matrix that is not positive definite (aborts)
+// ABORT: error[BL8008]
+// ABORT: cholesky: the matrix is not positive definite
+// Symmetric, with eigenvalues 3 and -1.
+import math as m
+let A: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [2.0, 1.0]]
+let L = m.cholesky(A)

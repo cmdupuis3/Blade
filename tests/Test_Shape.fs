@@ -40,6 +40,7 @@ let private battery : (string * IRExpr) list = [
     "zip", IRZip [vX; vY]
     "stack", IRStack [vX; vY]
     "join", IRJoin ([vX; vY], 0)
+    "subset", IRSubset (vX, 0, 0L, 1L)
     "shift pad", IRShift (vX, 0, vY, BndPad vZ)
     "shift shrink", IRShift (vX, 0, vY, BndShrink)
     "align pad", IRAlign ([vX; vY], { Offsets = [(0, 1)]; Boundary = BndPad vZ })

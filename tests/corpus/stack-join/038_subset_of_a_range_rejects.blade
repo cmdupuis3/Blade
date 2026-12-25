@@ -1,0 +1,5 @@
+// TEST: Subset Of A Range (rejects)
+// A range has no stored cells; the smaller range is written itself.
+// ERROR: BL4004
+// ERROR-CONTAINS: the array is a range
+let w = subset(0..10, 0, 2..4)

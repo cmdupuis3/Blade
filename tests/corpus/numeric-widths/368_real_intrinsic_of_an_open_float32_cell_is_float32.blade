@@ -1,0 +1,17 @@
+// TEST: A real intrinsic of a Float32 cell or row whose parameter has no type is a Float32
+// `exp(x) + x` was refused as a Float64 beside a Float32, and `floor` of a Float32 array gave Float64 cells.
+let m: Array<Float32 like Idx<2>, Idx<2>> = [[1.5, 2.5], [3.5, 4.5]]
+let d: Array<Float64 like Idx<2>, Idx<2>> = [[1.5, 2.5], [3.5, 4.5]]
+let a: Array<Float32 like Idx<2>, Idx<2>> = floor(m)
+let g: Array<Float32 like Idx<2>, Idx<2>> = floor <@> m |> compute
+let h: Array<Float32 like Idx<2>, Idx<2>> = m <@> log10 |> compute
+let b: Array<Float32 like Idx<2>, Idx<2>> = m <@> lambda(x) -> ceil(x) + x |> compute
+let c: Array<Float32 like Idx<2>, Idx<2>> = m <@> lambda(x) -> exp(x - x) + x |> compute
+let e: Array<Float32 like Idx<2>> = method_for(m) <@> lambda(r) -> reduce(floor(r), (+)) |> compute
+let f: Array<Float64 like Idx<2>> = method_for(d) <@> lambda(r) -> reduce(floor(r) * 0.5, (+)) |> compute
+// EXPECT: a = [[1.0, 2.0], [3.0, 4.0]]
+// EXPECT: g = [[1.0, 2.0], [3.0, 4.0]]
+// EXPECT: b = [[3.5, 5.5], [7.5, 9.5]]
+// EXPECT: c = [[2.5, 3.5], [4.5, 5.5]]
+// EXPECT: e = [3.0, 7.0]
+// EXPECT: f = [1.5, 3.5]

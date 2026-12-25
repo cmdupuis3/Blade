@@ -1,0 +1,19 @@
+// TEST: The Gradient Through A Subset Of Each Axis Of A Matrix
+import ad
+type R = Idx<3>
+type C = Idx<3>
+function cols(a: Array<Float64 like R, C>) -> Float64 = {
+    let w = subset(a, 1, 1..3)
+    reduce(w * w, (+), axes = 2)
+}
+function rows(a: Array<Float64 like R, C>) -> Float64 = {
+    let w = subset(a, 0, 1..2)
+    reduce(w * w, (+), axes = 2)
+}
+let a: Array<Float64 like R, C> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]
+let mut gc: Array<Float64 like R, C> = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+let mut gr: Array<Float64 like R, C> = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+let lc = ad.grad(cols)(a, gc)
+let lr = ad.grad(rows)(a, gr)
+// EXPECT: gc = [[0.0, 4.0, 6.0], [0.0, 10.0, 12.0], [0.0, 16.0, 18.0]]
+// EXPECT: gr = [[0.0, 0.0, 0.0], [8.0, 10.0, 12.0], [0.0, 0.0, 0.0]]

@@ -1,0 +1,22 @@
+// TEST: An Assignable Local That Starts As A Choice Of Two Numbers
+// Gap G1074. A choice of two numbers is a number, computed at its `let`; a block and a
+// function body took it for a map that waits, and refused the assignment (BL4005).
+let s: Float64 = 2.0
+let z: Int64 = 0
+let block = {
+    let mut m: Float64 = s <|> s
+    let before = m
+    m = m + 3.0
+    before * 10.0 + m
+}
+function pick(a: Int64, b: Int64) -> Int64 = {
+    let mut k: Int64 = a <|> b
+    k += 1
+    k = k * 2
+    k
+}
+let first = pick(z, 5)
+let second = pick(3, z)
+// EXPECT: block = 25.0
+// EXPECT: first = 12
+// EXPECT: second = 8

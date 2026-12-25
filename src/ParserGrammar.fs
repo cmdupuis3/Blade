@@ -498,10 +498,11 @@ and parsePrimary (tokens: Token list) : ParseResult<Expr> =
     | Some (TokIdent name) ->
         let afterName = advance tokens
         match peek afterName with
-        | Some TokLBrace when not noStructLiteralCtx.Value ->
+        | Some TokLBrace when not noStructLiteralCtx.Value && (List.head afterName).Line = (List.head tokens).Line ->
             // Struct construction: Name { field1 = val1, ... }, suppressed in
             // for-in range headers (see noStructLiteralCtx). Widen the span
-            // to include the leading type name.
+            // to include the leading type name. A brace on a later line opens a
+            // block, a statement of its own (`let a = x`, then `{ .. }`; gap G1083).
             parseStructExpr name afterName >>= fun e remaining ->
             success { e with Span = rangeSpan tokens remaining } remaining
         | Some TokDot when not noStructLiteralCtx.Value

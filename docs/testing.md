@@ -40,6 +40,9 @@ run one after another.
 | `test opt-diff` | every program with all optimizer passes off and on, in the reproducible build | errors that need the fast folds |
 | `test opt-diff-licensed` | the same in the default build, to 1e-9 | differences smaller than that |
 | `test llvm <dir>` | the LLVM back end with the C++ one | programs LLVM declines, which are skipped |
+| `test zarr`, `csv`, `netcdf`, `icechunk` | each program they run, in C++, with the interpreter: the printed values and every store written | programs the interpreter does not run, which each key lists at its end |
+
+| `test program-gen` | generated programs whose values the generator knows: the interpreter, the C++ lane and the LLVM lane, each with the known value | errors in what the generator does not write (see below) |
 
 `blade test --interp` is something else: the whole ordinary suite, with the comparison added at the end.
 Printed numbers have 15 digits, so a change in the last bits needs a test that prints the bits
@@ -68,6 +71,29 @@ catches. The new errors are the fair measure, and they give 7 of 8: just short, 
 The stored executables were checked by running the suite with and without them, three times: every result was
 the same.
 
+## Generated programs
+
+`blade test program-gen` writes small random programs and runs each on every lane. The generator computes the
+value of every binding itself, so it also sees an error that all lanes share, such as one in the type checker.
+A program that goes wrong is cut down to a few lines, printed, and saved with its `// EXPECT:` pins, ready to be
+moved into `tests/corpus/`.
+
+- Without arguments it runs 25 programs in a minute or two: five of each class. The classes are `guards`, `choices`,
+  `structs`, `functions` (functions as values) and `everyday` (means, anomalies, masks, running totals, matrix
+  products, groups, units). Name one to run it alone.
+- `--seed N --count K` runs other programs. `--only P` repeats one. A new seed is a new search, so use one after a
+  change to the type checker, the lowering or a generator.
+- `--lanes interp,cpp,llvm,repro,nogates` picks the lanes. The first three are the default; `repro` is the
+  reproducible build, `nogates` the build with every optimizer pass off.
+- A program that the front end refuses is counted by its code. `--refusals` cuts each of them down and prints it: some
+  are right refusals of a rule the generator does not know, and some are errors.
+- It is not part of `blade test` or of the nightly run, because a new seed may find an old error.
+
+`blade test borrow-gen` does the same for one class: writes around uncomputed values.
+
+Not generated yet: compact, compound and ragged arrays as values, `let rec` apart from running totals, and generic
+functions other than a few fixed ones.
+
 ## Writing a test
 
 One program per file, in the folder of its subject. The files are found, not listed.
@@ -85,6 +111,10 @@ One program per file, in the folder of its subject. The files are found, not lis
 - Corpus and example files are compared byte for byte. Do not let an editor reformat them.
 - The examples in `docs/` and `CLAUDE.md` are tests too: `blade test docs [<page>]`. The flags after
   ```` ```blade ```` are explained at the top of `tests/DocTests.fs`.
+
+A test writes under `generated_cpp_tests/`, or into a folder of its own in the system's temporary directory.
+A run that leaves or changes a file anywhere else in the checkout fails, in a block of its own, "Checkout"
+(`tests/CheckoutGuard.fs`).
 
 The suite clears every setting that changes the generated code and pins a few, among them BLAS off and
 threads for every licensed loop. A test about a setting sets it itself.

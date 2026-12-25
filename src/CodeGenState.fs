@@ -254,10 +254,14 @@ type BoundClosure =
       /// caller whose contraction licence would re-fuse it).
       KeepErased: bool }
 
-/// A direct member of a returned tuple or struct literal.
-type FreshReturnMember =
+/// One step into a returned tuple or struct.
+type FreshReturnStep =
     | TupleReturnMember of int
     | StructReturnMember of string
+
+/// A member of a returned tuple or struct literal: the steps to it from outside, one
+/// for a direct member, more for a tuple inside a tuple (gap G715).
+type FreshReturnMember = FreshReturnStep list
 
 /// Whether a callee's return value is a pool the CALLER owns. `FreshPool` means
 /// every return hands back storage this call allocated; `NotFresh` means it may
@@ -329,6 +333,40 @@ type TrackedAlloc =
 
 type AllocScopeKind = SFunc | SLoop
 
+/// How an array handed over to the end of its function (CodeGenExpr.holdToEnd) is told
+/// from what the function returns.
+type HeldKey =
+    /// A dense or packed pool; the text that counts its cells, "0" for a packed one.
+    | HeldPool of cells: string
+    /// A heap table, or another bare block.
+    | HeldTable
+    /// A keyed, ragged or compound array: only beside a value that holds no array.
+    | HeldShape
+
+/// The `frame_pools` of the function body being rendered (Scope.FramePools).
+type FramePools = {
+    /// Its value holds no dense or packed array, so storage of any shape may be held: a
+    /// keyed array is returned whole or not at all. Otherwise only a pool the return can
+    /// be compared with, a row of it too: `leave` spares the one it names.
+    AnyShape: bool
+    /// The function's own body frame is open (or was): every later one is a part of it,
+    /// an arm or a block, which hands its array to the statement around it.
+    mutable BodyOpen: bool
+    /// The C++ names of the arrays handed over so far, for what the plan says of them.
+    mutable Held: Set<string>
+    /// What the plan is told once the body is written (settleFramePools): a block hands an
+    /// array over behind the statements that name it.
+    mutable Reports: (Set<string> -> unit) list }
+
+/// The body these belong to is written: tell the plan what became of its arrays.
+let settleFramePools (pools: FramePools option) : unit =
+    match pools with
+    | Some p ->
+        let reports = List.rev p.Reports
+        p.Reports <- []
+        for report in reports do report p.Held
+    | None -> ()
+
 /// One live scope's bookkeeping. Mutable because registration happens deep inside
 /// string-building code that cannot thread a return value back out; the frame is
 /// reached through the emission state's stack instead.
@@ -347,6 +385,20 @@ type AllocScope = {
     /// on some runs only (an array a call may have made or handed back, gap G964).
     mutable Guards: Map<string, string>
     mutable CurrentOwner: IRId option
+    /// The owners asTemporaries stamped: storage a statement makes to build its
+    /// value from, which the value does not refer to. It is freed here even where
+    /// the value leaves.
+    mutable Temporaries: Set<IRId>
+    /// The targets of whole-array assignments whose previous arrays this frame may keep
+    /// and free at its end: nothing of them outlives it (genFuncBody, gap G964).
+    mutable Keeps: Set<IRId>
+    /// The C++ names of the `GivenUp` stores the frame's assignments use, one a target;
+    /// the body declares them at its top (CodeGenLoopNest.givenUpStores).
+    mutable GivenUp: Set<string>
+    /// The C++ name of the array the body returns, when it may be one of the arrays kept.
+    mutable Returned: string option
+    /// Does this frame's renderer declare them?
+    mutable DeclaresGivenUp: bool
     /// Streamed fiber buffers (`_fb_p*`) DECLARED while this frame was live.
     /// Their C++ names die with the frame's closing brace, so the pop (and the
     /// exception-path truncate) retires them from streamBufDeclsCell -- a later
@@ -357,6 +409,11 @@ type AllocScope = {
     /// whose cells are automatic arrays unless it is named here. Not `Escapes`:
     /// that set also pins what a kernel of the frame merely reads.
     mutable Leaves: Set<IRId>
+    /// Where the frame's statements may hand a pinned array to the end of the function
+    /// (CodeGenLoopNest.holdPinned): the lets that leave with its value under their own
+    /// names, which need no such care. None: an arm or a block whose own value is an array
+    /// may hand it to the statement around it, so nothing of it is held.
+    mutable Holds: Set<IRId> option
 }
 
 type internal SibStash =
@@ -511,6 +568,13 @@ type internal EmissionFacts =
       /// table of lengths fixed at compile time, though the declared type leaves one
       /// open (CodeGenExprSupport.computeFixedTableReturns): nobody frees it.
       FixedTableReturns: Set<IRId * FreshReturnMember option> ref
+      /// The functions no array of which outlives a call but in what it returns
+      /// (CodeGenLoopNest.computeClosedFrames): each may free, when it ends, an array
+      /// whose last name it cannot place.
+      ClosedFrames: Set<IRId> ref
+      /// The lets of those functions that a closure of theirs assigns: the closure hands
+      /// what it assigns to its maker's `frame_pools` (framePoolsParam).
+      FrameTargets: Map<IRId, bool> ref
       /// See the note at `extentsOnlyGroupBysCell` in CodeGenExprSupport.fs.
       ExtentsOnlyGroupBys: Set<IRId> ref
       /// The admitted owned moves, `R -> T`: the assignment `T = R` (R a single-use
@@ -522,6 +586,9 @@ type internal EmissionFacts =
       /// The values among them that may be the target's own array handed back (`x =
       /// pick(k, x)`, LentOrNew, gap G964): the move compares the two first.
       OwnedMoveLent: Set<IRId> ref
+      /// The targets of admitted moves whose previous array another name of the body
+      /// may stand for: the C++ lane keeps it until the body ends (gap G964).
+      OwnedMoveHeld: Set<IRId> ref
       /// The statement text of an admitted owned move, `T = R` -> `deallocate(T);
       /// T = R` (no trailing `;`), given (T, R) and their emitted names. Installed per
       /// program by CodeGen (it reads the allocation frames, which live in
@@ -835,9 +902,10 @@ type internal EmissionTables =
       /// known to be static. Written by `CodeGenLoopNest.registerAlloc`; read by the
       /// two owners such a pool passes to, a caller and an owned move (gap G981).
       PackedPools: System.Collections.Generic.Dictionary<string, string * string * bool>
-      /// The free of the packed pool each emitted function returns, taken from the
-      /// allocation itself: a caller cannot derive it from its own type (gap G981).
-      ReturnedPacked: System.Collections.Generic.Dictionary<IRId, string * string>
+      /// The free of the packed pool each emitted function returns, whole (None) or as
+      /// a member of a tuple or a struct (gap G980), taken from the allocation itself:
+      /// a caller cannot derive it from its own type (gap G981).
+      ReturnedPacked: System.Collections.Generic.Dictionary<struct (IRId * FreshReturnMember option), string * string>
       /// The emitted functions whose returned array brings a HEAP extents table, made
       /// for that array alone: whoever frees the pool deletes the table (gap G1050).
       ReturnedTables: System.Collections.Generic.HashSet<IRId> }
@@ -935,8 +1003,14 @@ type internal EmissionScope =
       /// allocation frame, so the owned move (`CodeGenLoopNest.renderOwnedMove`) reads
       /// its registration here. Set by renderLetExpr around the block it renders.
       mutable InlinePools: Map<string, string>
+      /// The names in InlinePools whose table of lengths is on the heap and their own:
+      /// what a call made at a run-time length (gap G1050).
+      mutable InlineTables: Set<string>
       /// Expression-local owning sparse wrappers, scoped like InlinePools.
       mutable InlineSparsePools: Set<string>
+      /// The function body being rendered may hold an array to its end (Facts.ClosedFrames,
+      /// CodeGenLoopNest.holdToEnd). None: main's top level, or a body that cannot.
+      mutable FramePools: FramePools option
       /// See the note at `streamedMaskCell` in CodeGenState.fs.
       StreamedMask: Set<string> ref
       /// See the note at `deferredMaskCell` in CodeGenState.fs.
@@ -979,9 +1053,12 @@ let internal newCppEmission () : CppEmission =
             FunctionParamIds = ref Set.empty
             LentParamIds = ref Set.empty
             FixedTableReturns = ref Set.empty
+            ClosedFrames = ref Set.empty
+            FrameTargets = ref Map.empty
             ExtentsOnlyGroupBys = ref Set.empty
             OwnedMoveAssigns = ref Map.empty
             OwnedMoveLent = ref Set.empty
+            OwnedMoveHeld = ref Set.empty
             OwnedMoveRenderer = (fun _ t r _ -> $"{t} = {r}")
             I64SplitReach = Set.empty
             RecReplayPlans = ref [] }
@@ -1031,7 +1108,7 @@ let internal newCppEmission () : CppEmission =
             AllocScopeStack = ref []
             MainAllocLedger = ref Map.empty
             PackedPools = System.Collections.Generic.Dictionary<string, string * string * bool>()
-            ReturnedPacked = System.Collections.Generic.Dictionary<IRId, string * string>()
+            ReturnedPacked = System.Collections.Generic.Dictionary<struct (IRId * FreshReturnMember option), string * string>()
             ReturnedTables = System.Collections.Generic.HashSet<IRId>() }
       Handoffs =
           { HotRowPending = System.Collections.Generic.Dictionary<string, Blade.Optimize.HotRowPlan>()
@@ -1048,9 +1125,11 @@ let internal newCppEmission () : CppEmission =
             I64SplitScope = false
             KernelMoves = Map.empty
             InlinePools = Map.empty
+            InlineTables = Set.empty
             InlineSparsePools = Set.empty
             KernelMoveFrees = Map.empty
             BlockTails = Map.empty
+            FramePools = None
             StreamedMask = ref Set.empty
             DeferredMask = ref Set.empty } }
 

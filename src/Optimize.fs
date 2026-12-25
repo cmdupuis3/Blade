@@ -184,6 +184,8 @@ let callableWriteSummaryWith (facts: WriteFacts) (c: IRCallable) : WriteProvenan
 let writeSiteOf (facts: WriteFacts) (ps: IRParam list) (root: IRExpr) : Blade.Ast.Span option = OptimizeAnalysis.writeSiteOf facts ps root
 let callableMayWriteWith (facts: WriteFacts) (c: IRCallable) : bool = OptimizeAnalysis.callableMayWriteWith facts c
 let callableMayRetainWith (facts: WriteFacts) (c: IRCallable) : bool = OptimizeAnalysis.callableMayRetainWith facts c
+let callKeepsNothingWith (facts: WriteFacts) (frame: Set<IRId>) (c: IRCallable) : bool = OptimizeAnalysis.callKeepsNothingWith facts frame c
+let blockKeepsNothingWith (facts: WriteFacts) (lets: Set<IRId>) (block: IRExpr) : bool = OptimizeAnalysis.blockKeepsNothingWith facts lets block
 let retentionCheckerWith (facts: WriteFacts) : Set<IRId> -> Set<IRId> -> IRExpr -> bool = OptimizeAnalysis.retentionCheckerWith facts
 let bindingSideOperands (modul: IRModule) (id: IRId) : IRExpr list = OptimizeAnalysis.bindingSideOperands modul id
 let bindingPayload (modul: IRModule) (b: IRBinding) : IRExpr list = OptimizeAnalysis.bindingPayload modul b

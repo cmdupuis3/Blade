@@ -1280,6 +1280,7 @@ let zarrStoreToModuleWith
         LetMutBinders = Set.empty
         DerivedFuncOrigins = Map.empty
         FunctionAliasNames = Set.empty
+        StaticTables = Set.empty
     }
 
 /// The historical four-argument spelling: no pool-provenance hook, which is
@@ -2887,6 +2888,16 @@ let spec : Blade.ProviderRegistry.ProviderSpec = {
                     Error $"variable '{varName}' has a depth-1 packed (sym/antisym) layout, not an orbit head"
                 | None ->
                     Error $"variable '{varName}' is an ordinary dense array, not an orbit (iterated-wreath) pool"
+        with ex when not (Blade.Failure.mustSurface ex) -> Error ex.Message)
+    ReadPackedPool = Some (fun path varName ->
+        try
+            match tryFindArray (load path) varName with
+            | None -> Error $"variable '{varName}' not found in Zarr store '{path}'"
+            | Some m ->
+                match m.Blade with
+                | Some l when l.Group.Sym <> SymWreath -> readPackedPool m |> Result.map adaptVarData
+                | Some _ -> Error $"variable '{varName}' has an orbit (iterated-wreath) head, not a depth-1 packed layout"
+                | None -> Error $"variable '{varName}' is an ordinary dense array, not a packed pool"
         with ex when not (Blade.Failure.mustSurface ex) -> Error ex.Message)
     GenReadCompoundVar = None  // load_compound: rejected loudly in v1
     GenWriteVar = CppZarr.genWriteVar

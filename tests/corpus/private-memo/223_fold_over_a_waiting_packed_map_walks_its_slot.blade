@@ -1,0 +1,17 @@
+// TEST: private-memo 223: a fold over all axes of a waiting packed map
+// The fold walks the pool of the map's memo slot once, each stored cell weighted by
+// the number of logical cells it stands for (gap G1021). It used to read the slot
+// once for every one of the 25 (125, 25) cells. The expected totals are the sums
+// over the full arrays, computed by plain loops in Python.
+type I = Idx<5>
+type J = Idx<3>
+let D: Array<Float64 like I, J> = method_for(range<I, J>) <@> lambda(i, j) -> Float64(Int64(i) * 3 + Int64(j) * 2 + 1) |> compute
+let sym = method_for(D, D) <@> lambda(a, b) where comm(a, b) -> reduce(a * b, (+))
+let cube = method_for(D, D, D) <@> lambda(a, b, c) where comm(a, b, c) -> reduce(a * b * c, (+))
+let total = reduce(sym, (+), axes = 2)
+let triple = reduce(cube, (+), axes = 3)
+function again(q: Float64) -> Float64 = { let s = reduce(sym, (+), axes = 2); s + q }
+let twice = again(1.0) + again(2.0)
+// EXPECT: total = 6275.0
+// EXPECT: triple = 300375.0
+// EXPECT: twice = 12553.0

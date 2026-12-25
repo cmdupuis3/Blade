@@ -562,7 +562,7 @@ let rec internal mentionsDeep (names: Set<string>) (e: Expr) : bool =
     | ExprKind.ExprAlign (es, _) | ExprKind.ExprJoin (es, _) -> any es
     | ExprKind.ExprBlock (ss, fe) -> (ss |> List.exists (stmtMentionsDeep names)) || opt fe
     | ExprKind.ExprObjectFor k -> m k
-    | ExprKind.ExprDotDot (l, h) -> m l || m h
+    | ExprKind.ExprDotDot (l, h) | ExprKind.ExprSubset (l, _, h) -> m l || m h
     | ExprKind.ExprHalo (_, o) -> m o
     | ExprKind.ExprPure i | ExprKind.ExprCompute i | ExprKind.ExprRead i
     | ExprKind.ExprRank i | ExprKind.ExprUnique i | ExprKind.ExprGroupBucket i
@@ -629,7 +629,7 @@ let rec internal allVarsDeep (e: Expr) : Set<string> =
     | ExprKind.ExprBlock (ss, fe) ->
         ss |> List.fold (fun acc s -> Set.union acc (stmtAllVarsDeep s)) (opt fe)
     | ExprKind.ExprObjectFor k -> allVarsDeep k
-    | ExprKind.ExprDotDot (l, h) -> any [l; h]
+    | ExprKind.ExprDotDot (l, h) | ExprKind.ExprSubset (l, _, h) -> any [l; h]
     | ExprKind.ExprHalo (_, o) -> allVarsDeep o
     | ExprKind.ExprPure i | ExprKind.ExprCompute i | ExprKind.ExprRead i
     | ExprKind.ExprRank i | ExprKind.ExprUnique i | ExprKind.ExprGroupBucket i
@@ -725,6 +725,7 @@ let rec internal substKernMany (subs: Map<string, Expr>) (e: Expr) : Expr option
     | ExprKind.ExprAlign (es, spec) -> sList es |> Option.bind (fun es' -> re (ExprAlign (es', spec)))
     | ExprKind.ExprStack es -> sList es |> Option.bind (fun es' -> re (ExprStack es'))
     | ExprKind.ExprJoin (es, d) -> sList es |> Option.bind (fun es' -> re (ExprJoin (es', d)))
+    | ExprKind.ExprSubset (a, d, rng) -> s2 (fun x y -> ExprSubset (x, d, y)) a rng
     | ExprKind.ExprSequence es -> sList es |> Option.bind (fun es' -> re (ExprSequence es'))
     | ExprKind.ExprGroupKeys es -> sList es |> Option.bind (fun es' -> re (ExprGroupKeys es'))
     | ExprKind.ExprPure i -> s1 (fun a -> ExprPure a) i
@@ -997,6 +998,22 @@ let internal zeroFormerOfCount (n: int64) (ty: TypeExpr) : Expr =
                                       syn (ExprMethodFor [ syn (ExprRange [ TyIdx (syn (ExprLit (LitInt n))) ]) ]),
                                       syn (ExprLambda (ps, None, syn (ExprTyped (syn (ExprLit (LitFloat 0.0)), ty))))))))
 
+/// The bounds of a `subset`'s range: lo, and hi unless it runs to the end of the axis. None when one is not a
+/// literal here (SubsetForms has already written every bound over module statics as its value).
+let internal subsetBounds (range: Expr) : (int * int option) option =
+    match range.Kind with
+    | ExprKind.ExprDotDot ({ Kind = ExprKind.ExprLit (LitInt lo) }, { Kind = ExprKind.ExprLit (LitInt hi) }) when 0L <= lo && lo < hi -> Some (int lo, Some (int hi))
+    | ExprKind.ExprDotDot ({ Kind = ExprKind.ExprLit (LitInt lo) }, { Kind = ExprKind.ExprWildcard }) when 0L <= lo -> Some (int lo, None)
+    | _ -> None
+
+/// The length of an axis of `extent` positions under `subset`; None for bounds the checker will refuse.
+let internal subsetLength (range: Expr) (extent: int) : int option =
+    match subsetBounds range with
+    | Some (lo, hi) ->
+        let hi = defaultArg hi extent
+        if lo < hi && hi <= extent then Some (hi - lo) else None
+    | None -> None
+
 /// The C1 LINEAR CLOSURE: combinator forms that only REINDEX or WRAP, so
 /// their tangent is the same form applied to the tangents of their
 /// differentiable operands, with non-differentiable operands (masks,
@@ -1018,6 +1035,7 @@ let internal (|LinearForm|_|) (e: Expr) : (Expr list * (Expr list -> Expr)) opti
     | ExprKind.ExprStack es -> Some (es, fun ts -> re (ExprStack ts))
     | ExprKind.ExprSequence es -> Some (es, fun ts -> re (ExprSequence ts))
     | ExprKind.ExprJoin (es, d) -> Some (es, fun ts -> re (ExprJoin (ts, d)))
+    | ExprKind.ExprSubset (a, d, rng) -> Some ([a], fun ts -> re (ExprSubset (List.head ts, d, rng)))
     | ExprKind.ExprReplicate (cnt, body) -> Some ([body], fun ts -> re (ExprReplicate (cnt, List.head ts)))
     | ExprKind.ExprTranspose (a, d1, d2) -> Some ([a], fun ts -> re (ExprTranspose (List.head ts, d1, d2)))
     | ExprKind.ExprDecompact (a, d) -> Some ([a], fun ts -> re (ExprDecompact (List.head ts, d)))
@@ -1110,7 +1128,7 @@ let rec internal producesArray (ctx: Ctx) (dims: Map<string, int list>) (arrays:
         (match Map.tryFind n ctx.Decls |> Option.bind _.ReturnType with
          | Some t -> isArrayTy ctx t
          | None -> false)
-    | ExprKind.ExprStack _ | ExprKind.ExprSequence _ | ExprKind.ExprJoin _
+    | ExprKind.ExprStack _ | ExprKind.ExprSequence _ | ExprKind.ExprJoin _ | ExprKind.ExprSubset _
     | ExprKind.ExprReplicate _ | ExprKind.ExprTranspose _ | ExprKind.ExprDecompact _
     | ExprKind.ExprCompound _ | ExprKind.ExprGroupBy _ | ExprKind.ExprMask _
     | ExprKind.ExprSort _ | ExprKind.ExprUnique _

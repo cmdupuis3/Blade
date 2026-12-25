@@ -1,0 +1,24 @@
+// TEST: Subset Keeps The Element Type And The Unit
+Unit meters
+struct P { k: Int64, x: Float64 }
+let flags = subset([true, false, true, true], 0, 1..3)
+let names = subset(["a", "bb", "ccc"], 0, 1..3)
+let named = names(0) == "bb" && names(1) == "ccc"
+let whole = subset(Int64([1, 2, 3]), 0, 0..2)
+let narrow = subset([1.5, 2.5, 3.5], 0, 1..3)
+let z = subset([complex(1.0, 2.0), complex(3.0, -1.0)], 0, 1..2)
+let len: Array<Float64<meters> like Idx<3>> = [1.0, 2.0, 3.0]
+let kept: Array<Float64<meters> like Idx<2>> = subset(len, 0, 1..3)
+let area: Array<Float64<meters^2> like Idx<2>> = kept * kept
+let ps = subset([P { k = 1, x = 0.5 }, P { k = 2, x = 1.5 }], 0, 1..2)
+let px = ps(0).x
+let pairs = subset([(Int64(1), 2.0), (Int64(3), 4.0)], 0, 1..2)
+// EXPECT: flags = [false, true]
+// EXPECT: named = true
+// EXPECT: whole = [1, 2]
+// EXPECT: narrow = [2.5, 3.5]
+// EXPECT: z = [(3.0,-1.0)]
+// EXPECT: kept = [2.0, 3.0]
+// EXPECT: area = [4.0, 9.0]
+// EXPECT: px = 1.5
+// EXPECT: pairs = [(3, 4.0)]

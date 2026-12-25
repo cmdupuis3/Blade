@@ -1,0 +1,11 @@
+// TEST: A Recursion That Changes The Unit Of A Member (rejects)
+// ERROR: BL3006
+// Gap G1065: which unit the first member has depends on n.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let t: Float64<second> = 1.5
+function step(n: Int64, x, y) = if n <= 0 then (x, y) else step(n - 1, x * x, y)
+let s = step(3, q, q)[0]
