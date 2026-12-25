@@ -8,7 +8,7 @@ program rvsearch
   integer, parameter :: dp = real64
   integer, parameter :: n = 200                      ! SIZE: rows of the data file
   integer, parameter :: n_blocks = 64, n_lanes = 64  ! SIZE: frequency blocks, lanes per block
-  integer, parameter :: n_pop = 64, n_gen = 150, n_par = 11
+  integer, parameter :: n_pop = 64, n_gen = 150, n_top = 6, n_par = 11
   real(dp), parameter :: two_pi = 6.283185307179586_dp, f_lo = 0.005_dp, df = 0.00001_dp
   integer, parameter :: prot = 1, qf = 2, fh = 3, vc = 4, vr = 5, lc = 6, bc = 7, br = 8, jrv = 9
   type :: star_model
@@ -234,9 +234,10 @@ contains
     real(dp), intent(out) :: best_th(n_par), best_l
     real(dp) :: now(n_par, n_pop), nxt(n_par, n_pop), l(n_pop), ln(n_pop), v
     type(star_model) :: m                            ! private to each thread: ifx 2026.1 fails on a private allocatable
-    integer :: g, i, c, best, a, b, forced
+    integer :: g, i, c, best, a, b, forced, lead, ranked(n_top)
+    logical :: free(n_pop)
     integer(int64) :: key
-    !$omp parallel private(m, i, c, key, a, b, forced, v, g)
+    !$omp parallel private(m, i, c, key, a, b, forced, lead, v, g)
     !$omp do schedule(static)
     do i = 1, n_pop
       do c = 1, n_par
@@ -247,17 +248,20 @@ contains
     !$omp end do
     do g = 1, n_gen - 1
       !$omp single
-      best = maxloc(l, 1)
+      free = .true.
+      do c = 1, n_top
+        ranked(c) = maxloc(l, 1, free); free(ranked(c)) = .false.
+      end do
       !$omp end single
       !$omp do schedule(static)
       do i = 1, n_pop
         key = 1000000_int64 * g + 100_int64 * (i - 1)
         a = int(lcg(key + 50) * n_pop) + 1; b = int(lcg(key + 51) * n_pop) + 1
-        forced = int(lcg(key + 52) * 11) + 1
+        forced = int(lcg(key + 52) * 11) + 1; lead = ranked(int(lcg(key + 53) * n_top) + 1)
         do c = 1, n_par
           nxt(c, i) = now(c, i)
           if (lcg(key + c - 1) < 0.9_dp .or. c == forced) then
-            v = now(c, i) + 0.6_dp * (now(c, best) - now(c, i)) + 0.6_dp * (now(c, a) - now(c, b))
+            v = now(c, i) + 0.6_dp * (now(c, lead) - now(c, i)) + 0.6_dp * (now(c, a) - now(c, b))
             nxt(c, i) = max(0.0_dp, min(1.0_dp, abs(v), 2 - v))
           end if
         end do

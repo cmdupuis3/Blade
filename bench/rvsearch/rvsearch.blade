@@ -9,6 +9,7 @@ let static n_blocks: Int64 = 64           // SIZE: frequency blocks
 let static n_lanes: Int64 = 64            // frequencies scanned together
 let static n_pop: Int64 = 64              // candidate noise models kept
 let static n_gen: Int64 = 150             // rounds of improving them
+let static n_top: Int64 = 6               // the best few, which the others follow
 type Epoch = Idx<n_epochs>
 type Block = Idx<n_blocks>
 type Lane = Idx<n_lanes>
@@ -202,8 +203,9 @@ function decode(u: Point) -> Theta = {
 function min(a: Float64, b: Float64) -> Float64 = if a < b then a else b
 function clip(u: Point) -> Point = (u <@> lambda(v) -> if v < 0.0 then 0.0 else if v > 1.0 then 1.0 else v) |> compute
 
-/// Differential evolution, current-to-best/1/bin [P8]: each candidate moves toward the best
-/// one and along the difference of two others, and keeps the move if the likelihood rises.
+/// Differential evolution, current-to-pbest/1/bin [P8]: each candidate moves toward one of the
+/// best few, drawn at random, and along the difference of two others, and keeps the move if the
+/// likelihood rises. Following the single best gets stuck six times as often (README.md).
 /// Row g is generation g: eleven coordinates, then the log likelihood.
 type Pop = Idx<n_pop>
 type Cell = Idx<12>
@@ -223,15 +225,16 @@ let rec evo: Array<Float64 like Idx<n_gen>, Pop, Cell> =
         scored((range<Coord> <@> lambda(i) -> lcg(Int64(m) * 11 + Int64(i))) |> compute)) |> compute)
     | prefix :: g -> prefix :: {
         let now = prefix(g - 1)
-        let best = best_of(now)
+        let ranked = sort(range<Pop>, lambda(m) -> -now(m, 11))
         (range<Pop> <@> lambda(m) where omp(m: 1) -> {
             let key = 1000000 * Int64(g) + 100 * Int64(m)
             let a = Int64(floor(lcg(key + 50) * Float64(n_pop)))
             let b = Int64(floor(lcg(key + 51) * Float64(n_pop)))
             let forced = Int64(floor(lcg(key + 52) * 11.0))
+            let lead = Int64(ranked(Int64(floor(lcg(key + 53) * Float64(n_top)))))
             let trial: Point = (range<Coord> <@> lambda(i) -> {
                 let c = Int64(i)
-                let v = now(m, c) + 0.6 * (now(best, c) - now(m, c)) + 0.6 * (now(a, c) - now(b, c))
+                let v = now(m, c) + 0.6 * (now(lead, c) - now(m, c)) + 0.6 * (now(a, c) - now(b, c))
                 let kept = lcg(key + c) < 0.9 || c == forced
                 // a move that leaves the cube is reflected back in
                 if kept then min(abs(v), 2.0 - v) else now(m, c)
