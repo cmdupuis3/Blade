@@ -3246,6 +3246,58 @@ let private ompCensusRe =
     System.Text.RegularExpressions.Regex(
         @"\[omp\][^\r\n]*?(?=\s*\*/|\s*[\r\n]|\s*$)", System.Text.RegularExpressions.RegexOptions.Compiled)
 
+/// A name a closure can be reached by: the local it is bound to (under a declared
+/// type, or as a block's plain `auto` in the text numbered `text`), or a parameter
+/// (by position) of a file-scope function that is handed one.
+[<Struct>]
+type private ClosureName =
+    | BoundAs of local: string
+    | BlockLocal of text: int * name: string
+    | HandedTo of callee: string * position: int
+
+/// A parameter of a file-scope function declared under a closure's type.
+type private ClosureParam = { Param: string; Type: string; ByReference: bool }
+
+let private closureParamRe =
+    System.Text.RegularExpressions.Regex(@"^(const )?(std::function<.*>)(&)? (\w+)$", System.Text.RegularExpressions.RegexOptions.Compiled)
+/// What a body whose parameter's type is a template's may not spell: there it
+/// would need a `template` or `typename` of its own.
+let private needsDependentWordRe =
+    System.Text.RegularExpressions.Regex(@"\bdecltype\(|(?:\.|->)\w+<\w", System.Text.RegularExpressions.RegexOptions.Compiled)
+
+/// The parameters of a file-scope function that take a closure, by position, and
+/// how many parameters it has. None when it takes none, or its text cannot be a
+/// template's (a `where repro` function keeps the call that is not inlined).
+let private closureParamsOf (name: string) (it: EmittedItem) : (Map<int, ClosureParam> * int) option =
+    match it.Lines with
+    | header :: body when it.Forward <> "" && header.Contains "std::function<" && not (header.StartsWith "BLADE_REPRO_FN") ->
+        let at = header.IndexOf($" {name}(", System.StringComparison.Ordinal)
+        if at < 0 || body |> List.exists needsDependentWordRe.IsMatch then None else
+        listPieces header (at + name.Length + 2)
+        |> Option.map (fun pieces ->
+            let taken =
+                pieces |> List.indexed |> List.choose (fun (i, (_, p)) ->
+                    let m = closureParamRe.Match p
+                    if m.Success && m.Groups[1].Success = m.Groups[3].Success then
+                        Some (i, { Param = m.Groups[4].Value; Type = m.Groups[2].Value; ByReference = m.Groups[3].Success })
+                    else None)
+            (Map.ofList taken, pieces.Length))
+        |> Option.filter (fun (taken, _) -> not taken.IsEmpty)
+    | _ -> None
+
+/// The signature of `name` with the parameters at `positions` typed by a template.
+let private templateSignature (name: string) (positions: Map<int, ClosureParam>) (signature: string) : string =
+    let typeAt (i: int) = $"__Fn{i}"
+    let retyped =
+        positions |> Map.fold (fun (s: string) i p ->
+            let was = if p.ByReference then $"const {p.Type}& {p.Param}" else $"{p.Type} {p.Param}"
+            let now = if p.ByReference then $"{typeAt i}& {p.Param}" else $"{typeAt i} {p.Param}"
+            let list = s.IndexOf($" {name}(", System.StringComparison.Ordinal)
+            let at = s.IndexOf(was, list, System.StringComparison.Ordinal)
+            s.Substring(0, at) + now + s.Substring(at + was.Length)) signature
+    let types = positions |> Map.toList |> List.map (fun (i, _) -> $"class {typeAt i}") |> String.concat ", "
+    $"template <{types}> {retyped}"
+
 /// THE CALLABLES OF THE FINISHED UNIT. Emission writes every function of the
 /// module; what the program does with each is only settled once all of it is
 /// written, so it is read off the TEXT -- the one place every channel that names
@@ -3264,7 +3316,14 @@ let private ompCensusRe =
 ///      every use of its name is a call: the parameter list and the return type
 ///      are spelled in the closure either way, so each call converts the same
 ///      arguments to the same types, and the definition already precedes every
-///      use. A name used any other way, or in its own body, keeps the type.
+///      use. Handing the name to a file-scope function counts as a call when
+///      that parameter is itself only called (or handed on in the same way) and
+///      every call of the function hands it a closure by name: the parameter's type
+///      is then a template's, so the closure is called directly there too (the
+///      step of a recursion that calls a local function, G1152). A name used any
+///      other way, or in its own body, keeps the type. A block's own closure is
+///      `auto` already; handed to such a parameter it is no longer converted to a
+///      `std::function` built, and freed, at every call.
 ///
 /// WHAT A DROPPED FUNCTION LEAVES BEHIND. Its body was emitted, so its
 /// warnings, refusals and plan decisions are recorded already. A body holding a
@@ -3283,32 +3342,110 @@ let private settleCallables (outside: string list) (device: string list) (m: Emi
     // closure name -> the declared types of its definitions (two blocks can
     // each bind a closure of one name)
     let closures = System.Collections.Generic.Dictionary<string, System.Collections.Generic.HashSet<string>>()
-    let usedAsValue = System.Collections.Generic.HashSet<string>()
+    let keptErased = System.Collections.Generic.HashSet<string>()
     for c in boundClosures () do
         (match closures.TryGetValue c.Name with
          | true, types -> types.Add c.Erased |> ignore
          | _ -> closures[c.Name] <- System.Collections.Generic.HashSet<string>([ c.Erased ]))
-        if c.KeepErased then usedAsValue.Add c.Name |> ignore
+        if c.KeepErased then keptErased.Add c.Name |> ignore
+    // the file-scope functions handed closures: name -> (parameters, how many)
+    let takers = System.Collections.Generic.Dictionary<string, Map<int, ClosureParam> * int>()
+    let literals = closureLiterals () |> List.groupBy _.Callee |> Map.ofList
+    if closures.Count > 0 || not literals.IsEmpty then
+        for it in m.Functions do
+            match it.Callable with
+            | Some name when definitions[name].Count = 1 -> closureParamsOf name it |> Option.iter (fun ps -> takers[name] <- ps)
+            | _ -> ()
+    // where each name is handed on (None: used in some other way), and what each
+    // parameter is handed (None: something that is no such name)
+    let uses = System.Collections.Generic.Dictionary<ClosureName, ResizeArray<ClosureName option>>()
+    let sources = System.Collections.Generic.Dictionary<ClosureName, ResizeArray<ClosureName option>>()
+    let note (table: System.Collections.Generic.Dictionary<ClosureName, ResizeArray<ClosureName option>>) (key: ClosureName) (entry: ClosureName option) =
+        match table.TryGetValue key with
+        | true, entries -> entries.Add entry
+        | _ -> table[key] <- ResizeArray<ClosureName option>([ entry ])
+    let refuseTaker (name: string) =
+        for KeyValue (i, _) in fst takers[name] do note uses (HandedTo (name, i)) None
     let written = System.Collections.Generic.HashSet<EmittedItem>(HashIdentity.Reference)
-    let pending = System.Collections.Generic.Queue<string>()
-    let write (it: EmittedItem) = if written.Add it then pending.Enqueue(String.concat "\n" it.Lines)
+    let pending = System.Collections.Generic.Queue<EmittedItem>()
+    let write (it: EmittedItem) = if written.Add it then pending.Enqueue it
     // is the name at `start` the declarator of `<erased> <name> = [`?
     let declares (text: string) (start: int) (name: string) (erased: string) =
         let at = start - 1 - erased.Length
         at >= 0 && text[start - 1] = ' '
         && System.String.CompareOrdinal(text, at, erased, 0, erased.Length) = 0
         && System.String.CompareOrdinal(text, start + name.Length, " = [", 0, 4) = 0
-    let read (text: string) =
+    // the closure literal the declaration `auto <name> = ..` at `start` binds
+    let boundLiteral (text: string) (start: int) (name: string) : ClosureLiteral option =
+        let from = start + name.Length + 3
+        if start < 5 || System.String.CompareOrdinal(text, start - 5, "auto ", 0, 5) <> 0
+           || System.String.CompareOrdinal(text, from - 3, " = [", 0, 4) <> 0 then None
+        else
+            let callOf = " { return "
+            let at = text.IndexOf(callOf, from, System.StringComparison.Ordinal)
+            let paren = if at < 0 then -1 else text.IndexOf('(', at + callOf.Length)
+            if paren < 0 then None else
+            Map.tryFind (text.Substring(at + callOf.Length, paren - at - callOf.Length)) literals
+            |> Option.bind (List.tryFind (fun l ->
+                System.String.CompareOrdinal(text, from, l.Text, 0, l.Text.Length) = 0
+                && from + l.Text.Length < text.Length && text[from + l.Text.Length] = ';'))
+    // the closures a block binds, with the types they convert to
+    let blockLocals = System.Collections.Generic.Dictionary<ClosureName, System.Collections.Generic.HashSet<string>>()
+    let mutable texts = 0
+    // `owner`: the function whose text this is, with the length of its header
+    let read (owner: (string * int) option) (text: string) =
+        texts <- texts + 1
+        let here = texts
+        let ownParams =
+            match owner with
+            | Some (f, _) when takers.ContainsKey f -> [ for KeyValue (i, p) in fst takers[f] -> (p.Param, HandedTo (f, i)) ]
+            | _ -> []
+        let nameOf (name: string) : ClosureName option =
+            match ownParams |> List.tryFind (fun (p, _) -> p = name) with
+            | Some (_, handed) -> Some handed
+            | None ->
+                if blockLocals.ContainsKey (BlockLocal (here, name)) then Some (BlockLocal (here, name))
+                elif closures.ContainsKey name then Some (BoundAs name)
+                else None
+        let headerEnd = match owner with Some (_, n) -> n | None -> 0
+        // the places in this text where a name is an argument, and whose
+        let handedAt = System.Collections.Generic.Dictionary<int, ClosureName>()
         visitCppIdentifiers text (fun start name ->
             (match definitions.TryGetValue name with
              | true, its -> for it in its do write it
              | _ -> ())
-            match closures.TryGetValue name with
-            | true, types ->
-                let next = start + name.Length
-                let called = next < text.Length && text[next] = '('
-                if not called && not (types |> Seq.exists (declares text start name)) then
-                    usedAsValue.Add name |> ignore
+            if start < headerEnd then () else
+            let next = start + name.Length
+            let called = next < text.Length && text[next] = '('
+            (match takers.TryGetValue name with
+             | true, (ps, count) ->
+                (match (if called then listPieces text (next + 1) else None) with
+                 | Some args when args.Length = count ->
+                    for KeyValue (i, _) in ps do
+                        let (at, arg) = args[i]
+                        let handed = nameOf arg
+                        note sources (HandedTo (name, i)) handed
+                        if handed.IsSome then handedAt[at] <- HandedTo (name, i)
+                 | _ -> refuseTaker name)
+             | _ -> ())
+            let bound = if takers.Count = 0 || called then None else boundLiteral text start name
+            match bound with
+            | Some literal ->
+                let key = BlockLocal (here, name)
+                (match blockLocals.TryGetValue key with
+                 | true, types -> types.Add literal.Erased |> ignore
+                 | _ -> blockLocals[key] <- System.Collections.Generic.HashSet<string>([ literal.Erased ]))
+            | None ->
+            match nameOf name with
+            | Some key when not called ->
+                let declared =
+                    match key with
+                    | BoundAs _ -> closures[name] |> Seq.exists (declares text start name)
+                    | BlockLocal _ | HandedTo _ -> false
+                if not declared then
+                    note uses key (match handedAt.TryGetValue start with
+                                   | true, handed -> Some handed
+                                   | _ -> None)
             | _ -> ())
     let deviceNames = System.Collections.Generic.HashSet<string>()
     visitCppIdentifiers (String.concat "\n" device) (fun _ name -> deviceNames.Add name |> ignore)
@@ -3316,13 +3453,56 @@ let private settleCallables (outside: string list) (device: string list) (m: Emi
     let refuses (it: EmittedItem) =
         it.Lines |> List.exists (fun l -> l.Contains "#error" || l.Contains "BLADE_CODEGEN_ERROR_")
     let keepAll = keepUncalledEnabled ()
-    read (String.concat "\n" (outside @ m.Preamble))
+    read None (String.concat "\n" (outside @ m.Preamble))
     for it in items do
         if keepAll || it.Callable.IsNone || namedByDevice it || refuses it then write it
-    while pending.Count > 0 do read (pending.Dequeue())
+    while pending.Count > 0 do
+        let it = pending.Dequeue()
+        let owner =
+            match it.Callable, it.Lines with
+            | Some name, header :: _ when it.Forward <> "" -> Some (name, header.Length)
+            | _ -> None
+        read owner (String.concat "\n" it.Lines)
+    for name in List.ofSeq takers.Keys do
+        if deviceNames.Contains name then refuseTaker name
+    // the names that are only called, directly or where they are handed: what is
+    // left when no use, source or type speaks against one (a block's own closure
+    // is `auto` whatever its uses are)
+    let direct = System.Collections.Generic.HashSet<ClosureName>()
+    for KeyValue (name, _) in closures do
+        if not (keptErased.Contains name) then direct.Add (BoundAs name) |> ignore
+    for key in blockLocals.Keys do direct.Add key |> ignore
+    for KeyValue (name, (ps, _)) in takers do
+        for KeyValue (i, _) in ps do
+            if sources.ContainsKey (HandedTo (name, i)) then direct.Add (HandedTo (name, i)) |> ignore
+    let typeOf (key: ClosureName) : string option =
+        match key with
+        | BoundAs name -> (match List.ofSeq closures[name] with [ t ] -> Some t | _ -> None)
+        | BlockLocal _ -> (match List.ofSeq blockLocals[key] with [ t ] -> Some t | _ -> None)
+        | HandedTo (f, i) -> fst takers[f] |> Map.tryFind i |> Option.map _.Type
+    let sameType (key: ClosureName) (other: ClosureName) = (typeOf key).IsSome && typeOf key = typeOf other
+    let holds (key: ClosureName) =
+        let all (table: System.Collections.Generic.Dictionary<ClosureName, ResizeArray<ClosureName option>>) (ok: ClosureName -> bool) =
+            match table.TryGetValue key with
+            | true, entries -> entries |> Seq.forall (function Some other -> sameType key other && ok other | None -> false)
+            | _ -> true
+        // a source that keeps its declared type is one more type for the template
+        all uses direct.Contains && all sources (fun _ -> true)
+    let rec settleDirect () =
+        match direct |> Seq.filter (holds >> not) |> List.ofSeq with
+        | [] -> ()
+        | gone ->
+            direct.ExceptWith gone
+            settleDirect ()
+    settleDirect ()
+    let templated =
+        [ for KeyValue (name, (ps, _)) in takers do
+            let positions = ps |> Map.filter (fun i _ -> direct.Contains (HandedTo (name, i)))
+            if not positions.IsEmpty then yield (name, positions) ]
+        |> Map.ofList
     let called =
         [ for KeyValue (name, types) in closures do
-            if not (usedAsValue.Contains name) then
+            if direct.Contains (BoundAs name) then
                 for erased in types do
                     yield ($"{erased} {name} = [", $"auto {name} = [") ]
     let redeclare (line: string) =
@@ -3332,7 +3512,11 @@ let private settleCallables (outside: string list) (device: string list) (m: Emi
         let lines = it.Lines |> List.map redeclare
         match lines with
         | header :: body when it.Forward <> "" && not (namedByDevice it) ->
-            { it with Forward = "static " + it.Forward; Lines = ("static " + header) :: body }
+            let signature (text: string) =
+                match it.Callable |> Option.bind (fun name -> Map.tryFind name templated |> Option.map (fun ps -> (name, ps))) with
+                | Some (name, positions) -> templateSignature name positions ("static " + text)
+                | None -> "static " + text
+            { it with Forward = signature it.Forward; Lines = signature header :: body }
         | _ -> { it with Lines = lines }
     let keep (its: EmittedItem list) = its |> List.filter written.Contains |> List.map settle
     let census =

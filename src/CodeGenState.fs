@@ -254,6 +254,16 @@ type BoundClosure =
       /// caller whose contraction licence would re-fuse it).
       KeepErased: bool }
 
+/// The closure a lifted lambda with captures is rendered as where it stands for a
+/// value (CodeGenExpr.renderVarExpr). A block's `let f = lambda(..) -> ..` is
+/// `auto f = <Text>;`, which CodeGen.settleCallables reads back.
+type ClosureLiteral =
+    { /// The lifted function it calls.
+      Callee: string
+      Text: string
+      /// The `std::function` type it converts to where it is a value.
+      Erased: string }
+
 /// One step into a returned tuple or struct.
 type FreshReturnStep =
     | TupleReturnMember of int
@@ -843,6 +853,8 @@ type internal EmissionTables =
       /// Every closure bound under a `std::function` type so far
       /// (BoundClosure, above; CodeGen.settleCallables).
       BoundClosures: System.Collections.Generic.List<BoundClosure>
+      /// Every closure literal rendered so far (ClosureLiteral, above).
+      ClosureLiterals: System.Collections.Generic.HashSet<ClosureLiteral>
       /// THE SLOT READERS (the private memo's run-time loop versioning): per read
       /// helper served by a built slot, (the helper's C++ name, its reader's -- a
       /// file-scope function that reads the cell from the slot with no flag test --
@@ -1097,6 +1109,7 @@ let internal newCppEmission () : CppEmission =
             DeferredCaptureValues = ref Map.empty
             ReadHelperMaps = ref Map.empty
             BoundClosures = System.Collections.Generic.List<BoundClosure>()
+            ClosureLiterals = System.Collections.Generic.HashSet<ClosureLiteral>()
             MemoSlotReaders = ref []
             MemoFilling = ref Set.empty
             TopLevelStored = ref (fun _ -> None)
@@ -2486,6 +2499,10 @@ let boundClosures () : BoundClosure list = (emission ()).Tables.BoundClosures |>
 
 /// Record one, where its definition is rendered.
 let noteBoundClosure (c: BoundClosure) : unit = (emission ()).Tables.BoundClosures.Add c
+
+/// The closure literals rendered so far (ClosureLiteral), and one more.
+let closureLiterals () : ClosureLiteral list = (emission ()).Tables.ClosureLiterals |> List.ofSeq
+let noteClosureLiteral (c: ClosureLiteral) : unit = (emission ()).Tables.ClosureLiterals.Add c |> ignore
 
 /// Install the slot readers (CodeGen.installMemoSlotReaders).
 let setMemoSlotReaders (rs: (string * string * string) list) : unit = (emission ()).Tables.MemoSlotReaders.Value <- rs

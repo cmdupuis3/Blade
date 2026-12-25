@@ -13838,7 +13838,19 @@ let private stackCellsCases () : bool list =
             let ok = frames >= 8 && on.Contains "__into_gain(" && not (off.Contains "blade_fixed_cells<") && pools on < pools off
             resultLine (if ok then Pass else Fail) name said; ok
         | Error e, _ | _, Error e -> resultLine Fail name e; false
-    [ judge "stack_cells: decisions of memfree/686" false
+    let literals =
+        let name = "stack_cells_literals: memfree/700 leaves no small matrix on the heap, spelled `{2, 2}` or `{ 2, 2 }`"
+        match cppOfSource name (read "700_returned_literal_matrices_live_in_the_frame.blade") with
+        | Ok text ->
+            // what is left: the recursion's own 40 rows
+            let heap =
+                text.Replace("\r\n", "\n").Split '\n'
+                |> Array.filter (fun l -> System.Text.RegularExpressions.Regex.IsMatch(l, @"(?<!de)allocate<typename promote<double, [23]>") && not (l.Contains "__ret"))
+            let ok = heap.Length <= 1 && text.Contains "__into_turn(" && text.Contains "__into_inverse("
+            resultLine (if ok then Pass else Fail) name (String.concat " | " heap); ok
+        | Error e -> resultLine Fail name e; false
+    [ literals
+      judge "stack_cells: decisions of memfree/686" false
         [ "two_live", None; "named", None; "cube", None; "narrow", None; "lengths", None
           "wide", Some "65 cells are more than the 64"; "deep", Some "a recursion reaches this function" ]
       judge "stack_cells_off: BLADE_STACK_CELLS=0 declines every one" true

@@ -57,7 +57,8 @@ compared between the two programs only.
 
   These runs used the earlier search rule; the present one takes the same time within 2%
   (Blade, 1 thread). Compile with a print list, as `check.py` does: printing every array
-  adds about 1.4 s. The last section says where the time goes.
+  adds about 1.4 s. Two compiler fixes made since bring Blade on 1 thread to 2.10 s, from
+  2.89 s in the same session. The last section says where the time goes.
 - **The noise fit can stop at the wrong solution**, in both programs. Each candidate is
   pulled toward a random one of the best 6. On 200 synthetic stars with two seeds each, 9 of
   400 fits ended more than 3 below the best known log likelihood; pulling toward the single
@@ -86,7 +87,7 @@ removes one more thing from the generated C++; the answer agrees to 13 digits th
 
 | | Time |
 |---|---:|
-| As generated | 2.2 s |
+| As generated before the fixes | 2.2 s |
 | `side`, a local function used inside a recursion, called directly instead of through `std::function` | 1.85 s |
 | and the matrices `transition` and `precision` return, written as literals, kept off the heap | 1.55 s |
 | and no call record for error messages | 1.35 s |
@@ -94,8 +95,13 @@ removes one more thing from the generated C++; the answer agrees to 13 digits th
 | and S^-1 and K computed once per epoch, not twice, by a rewritten source | 0.87 s |
 | gfortran, same algorithm | 0.31 s |
 
-About 40% of the time as generated is the system heap. The last 0.55 s has no single cause
+The compiler now does the first two itself (gaps G1152 and G1153), and the fit takes 1.5 s
+when built with `BLADE_PCH=0`. Blade's default build still takes 2.1 s: g++ compiles the
+program less well when it reads Blade's headers precompiled (gap G1154, open).
+
+About 40% of the time before the fixes was the system heap. The last 0.55 s has no single cause
 found: it is spread over the small matrix sums, with no line above 10%. These were not the
 cause: the disabled GCC pass (`BLADE_GCC_PERM_GUARD`) and the rounding of each product in
-a short sum. `BLADE_POOL_RETAIN=small`, which needs no change, gives 1.87 s. The program keeps
+a short sum. `BLADE_POOL_RETAIN=small`, which needs no change, gave 1.87 s before the fixes and 1.48 s
+after them. The program keeps
 its readable form: the rewrite packs three matrices into one 37-cell row.

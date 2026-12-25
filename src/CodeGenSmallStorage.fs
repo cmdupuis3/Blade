@@ -75,6 +75,50 @@ let internal visitCppIdentifiers (text: string) (visit: int -> string -> unit) :
             i <- (if close < 0 then n else close + 2)
         else i <- i + 1
 
+/// The top-level pieces of an argument or parameter list, `at` just past its
+/// opening parenthesis: each piece's start and trimmed text. None when the list
+/// does not close. A `<` that touches a name opens a template's list (the
+/// emitters write a comparison with spaces).
+let internal listPieces (text: string) (at: int) : (int * string) list option =
+    let pieces = ResizeArray<int * string>()
+    let opens = Stack<char>()
+    let isPart (c: char) = System.Char.IsLetterOrDigit c || c = '_'
+    let add (start: int) (stop: int) =
+        let raw = text.Substring(start, stop - start)
+        pieces.Add (start + raw.Length - raw.TrimStart().Length, raw.Trim())
+    let rec literalEnd (q: char) (i: int) : int =
+        if i >= text.Length then i
+        elif text[i] = '\\' then literalEnd q (i + 2)
+        elif text[i] = q then i + 1
+        else literalEnd q (i + 1)
+    let mutable start = at
+    let mutable i = at
+    let mutable closed = false
+    while not closed && i < text.Length do
+        let c = text[i]
+        if c = '"' || (c = '\'' && not (isPart (text[i - 1]))) then i <- literalEnd c (i + 1)
+        elif c = '/' && i + 1 < text.Length && text[i + 1] = '*' then
+            let close = text.IndexOf("*/", i + 2, System.StringComparison.Ordinal)
+            i <- (if close < 0 then text.Length else close + 2)
+        elif c = '/' && i + 1 < text.Length && text[i + 1] = '/' then
+            let close = text.IndexOf('\n', i)
+            i <- (if close < 0 then text.Length else close)
+        else
+            (match c with
+             | '(' | '[' | '{' -> opens.Push c
+             | '<' when isPart (text[i - 1]) && i + 1 < text.Length && (isPart (text[i + 1]) || text[i + 1] = '>') -> opens.Push c
+             | '>' when opens.Count > 0 && opens.Peek() = '<' && text[i - 1] <> '-' -> opens.Pop() |> ignore
+             | ')' when opens.Count = 0 ->
+                (if pieces.Count > 0 || text.Substring(start, i - start).Trim() <> "" then add start i)
+                closed <- true
+             | ')' | ']' | '}' -> if opens.Count > 0 then opens.Pop() |> ignore
+             | ',' when opens.Count = 0 ->
+                add start i
+                start <- i + 1
+             | _ -> ())
+            i <- i + 1
+    if closed then Some (List.ofSeq pieces) else None
+
 let private spelledIn (text: string) : HashSet<string> =
     let names = HashSet<string>(System.StringComparer.Ordinal)
     visitCppIdentifiers text (fun _ name -> names.Add name |> ignore)
@@ -154,8 +198,9 @@ let private callRe =
     Regex(@"^(\s*)(?:auto|Array<.+, \d+>) (\w+) = (\w+)\((.*)\);\s*$", RegexOptions.Compiled)
 let private returnCallRe = Regex(@"^(\s*)return (\w+)\((.*)\);\s*$", RegexOptions.Compiled)
 let private returnNameRe = Regex(@"^\s*return (\w+);\s*$", RegexOptions.Compiled)
+/// A table of fixed lengths: `{ 3, 3 }`, or `{3, 3}` as an array literal's is written.
 let private tableRe =
-    Regex(@"^\s*static constexpr const size_t (\w+)\[\d+\] = \{ (\d+(?:, \d+)*) \};", RegexOptions.Compiled)
+    Regex(@"^\s*static constexpr const size_t (\w+)\[\d+\] = \{ ?(\d+(?:, \d+)*) ?\};", RegexOptions.Compiled)
 let private headerRe = Regex(@"^(\s*)((?:BLADE_REPRO_FN )?)(\S.*?) (\w+)\((.*)\) \{$", RegexOptions.Compiled)
 let private closureRe = Regex(@"^(\s*)std::function<.*> (\w+) = \[&\]\((.*)\) -> (.+?) \{$", RegexOptions.Compiled)
 let private bindsNewNameRe = Regex(@"(?:^|[;{(]\s*|\s)(?:auto|auto&&|auto&|const auto|const auto&|Array<[^;={}]*>)\s+\w+\s*=$", RegexOptions.Compiled)
@@ -272,9 +317,9 @@ let private placesOf (lines: string[]) : Place[] option =
             { Depth = depth; Fewest = fewest; Lambdas = lams })
     if readable && not comment && opens.Count = 0 then Some places else None
 
-/// What a line does with the array `n`, when that is more than reading or
+/// What a line itself does with the array `n`, when that is more than reading or
 /// writing its cells or lending it to a call: the text that ends the proof.
-let private handsOn (n: string) (line: string) : string option =
+let private handsOnHere (n: string) (line: string) : string option =
     if not (line.Contains(n, System.StringComparison.Ordinal)) then None else
     let mutable why : string option = None
     let bad (reason: string) = if why.IsNone then why <- Some reason
@@ -300,6 +345,66 @@ let private handsOn (n: string) (line: string) : string option =
     if spelled && why.IsNone && (line.Contains "deallocate" || line.Contains "delete" || line.Contains "swap(" || line.Contains "std::move(") then
         bad "it is freed or handed on inside an expression"
     why
+
+let private lentParamRe = Regex(@"^Array<.*>& (\w+)$", RegexOptions.Compiled)
+
+/// WHAT A CALL MAY DO WITH AN ARRAY LENT TO IT. A parameter `Array<..>&` is the
+/// caller's own variable: a kernel that assigns the captured array (`a = [9, 9]`)
+/// frees its cells and points it at others, which cells of a frame do not survive
+/// (memfree/112, 132, 133, gap G1153). For each callable of the unit, the
+/// positions whose array it, or one it lends it to, gives other storage. A
+/// recursion that lends its own parameter on counts as one that does, and so does a
+/// name two callables share (`shared`).
+type private Lending(bodies: Dictionary<string, CppItem>, shared: HashSet<string>) =
+    let known = Dictionary<string, Set<int>>()
+    let rec repointed (f: string) : Set<int> =
+        match known.TryGetValue f with
+        | true, ps -> ps
+        | _ ->
+            StackGuard.check "small storage" Blade.Ast.noSpan
+            match bodies.TryGetValue f with
+            | true, item ->
+                let header = item.Lines.Head
+                let at = header.IndexOf($" {f}", System.StringComparison.Ordinal)
+                let paren = if at < 0 then -1 else header.IndexOf('(', at)
+                let lent =
+                    (if paren < 0 then None else listPieces header (paren + 1))
+                    |> Option.defaultValue []
+                    |> List.indexed
+                    |> List.choose (fun (i, (_, p)) ->
+                        let m = lentParamRe.Match p
+                        if m.Success then Some (i, m.Groups[1].Value) else None)
+                known[f] <- lent |> List.map fst |> Set.ofList
+                let given = lent |> List.filter (fun (_, p) -> item.Lines.Tail |> List.exists (fun l -> gives p l)) |> List.map fst |> Set.ofList
+                known[f] <- given
+                given
+            | _ -> Set.empty
+    and gives (p: string) (line: string) : bool =
+        match handsOnHere p line with
+        | Some why when why <> "it is returned" && why <> "another name takes its storage" -> true
+        | _ -> lendsToOneThatGives p line
+    and lendsToOneThatGives (n: string) (line: string) : bool =
+        if not (line.Contains(n, System.StringComparison.Ordinal)) then false else
+        let mutable found = false
+        visitCppIdentifiers line (fun start name ->
+            let next = start + name.Length
+            if not found && next < line.Length && line[next] = '(' then
+                let f = if name.StartsWith intoPrefix && not (bodies.ContainsKey name) then name.Substring intoPrefix.Length else name
+                let positions = if bodies.ContainsKey f then repointed f else Set.empty
+                if shared.Contains f || not positions.IsEmpty then
+                    match listPieces line (next + 1) with
+                    | Some args -> if args |> List.indexed |> List.exists (fun (i, (_, a)) -> a = n && (shared.Contains f || positions.Contains i)) then found <- true
+                    | None -> found <- true)
+        found
+    /// Is the array `n` lent on this line to a call that may give it other storage?
+    member _.LendsAway (n: string) (line: string) : bool = lendsToOneThatGives n line
+
+/// `handsOnHere`, and what the calls of the line may do with the array.
+let private handsOn (lending: Lending) (n: string) (line: string) : string option =
+    match handsOnHere n line with
+    | Some why -> Some why
+    | None when lending.LendsAway n line -> Some "a call may give the name other storage"
+    | None -> None
 
 /// ROW DESTINATION (Blade.OptimizeRowDest) of a step function named elsewhere too:
 /// the statement `name = f(args)` becomes the call of `f`'s second body, writing
@@ -359,7 +464,7 @@ let private allocatedShape (tables: Dictionary<string, int64 list>) (line: strin
 
 /// Rewrite the small arrays of one body. `intoOf` answers for a callee whose
 /// result can be written into storage of the caller.
-let private settleBody (intoOf: string -> Into option) (refused: string option) (text: string[]) : Settled =
+let private settleBody (lending: Lending) (intoOf: string -> Into option) (refused: string option) (text: string[]) : Settled =
     let nothing = { Lines = List.ofArray text; Kept = []; Written = []; Left = [] }
     if not (text |> Array.exists (fun l -> l.Contains "deallocate<")) then nothing else
     // read by statement: a block written on one line is taken apart, and joined again
@@ -410,7 +515,7 @@ let private settleBody (intoOf: string -> Into option) (refused: string option) 
                         else
                             seq { i + 1 .. close - 1 }
                             |> Seq.filter (fun j -> not (List.contains j frees))
-                            |> Seq.tryPick (fun j -> handsOn name (lines[j]))
+                            |> Seq.tryPick (fun j -> handsOn lending name (lines[j]))
                 match problem with
                 | Some why -> left.Add (shape, why)
                 | None ->
@@ -481,7 +586,7 @@ let private renamedMarker (f: string) (line: string) : string =
 /// call this holds for. None for any other body, and for a `where repro` closure of
 /// main: only the call through its erased type keeps its body out of a caller that
 /// may contract.
-let private deriveInto (intoOf: string -> Into option) (f: string) (item: CppItem) : Into option =
+let private deriveInto (lending: Lending) (intoOf: string -> Into option) (f: string) (item: CppItem) : Into option =
     let lines = item.Lines |> Array.ofList
     let bodyEnd =
         if lines |> Array.exists (fun l -> l.Contains reproClosureNote) then None
@@ -528,7 +633,7 @@ let private deriveInto (intoOf: string -> Into option) (f: string) (item: CppIte
                             (g.Result, [ (j, $"{ind}Array<{g.Result.Elem}, {rankOf g.Result}> {x} = {intoCall (made.Groups[3].Value) (made.Groups[4].Value) intoParam};") ]))
                     | _ -> None
                 (match [ for j in 1 .. r - 1 do if places[j].Depth = 1 then match declares j with Some d -> yield (j, d) | None -> () ] with
-                 | [ (j, (shape, changes)) ] when seq { 1 .. r - 1 } |> Seq.forall (fun k -> k = j || (handsOn x (lines[k])).IsNone) ->
+                 | [ (j, (shape, changes)) ] when seq { 1 .. r - 1 } |> Seq.forall (fun k -> k = j || (handsOn lending x (lines[k])).IsNone) ->
                     finish shape (edit changes |> Array.collect (fun l -> l.Split '\n'))
                  | _ -> None)
             else None
@@ -633,6 +738,7 @@ let settleCpp (tagged: ('tag * CppItem) list) : ('tag * CppItem) list =
         | Some n when it.Lines.Length > 1 -> if not (raw.TryAdd(n, it)) then twice.Add n |> ignore
         | _ -> ()
     for n in twice do raw.Remove n |> ignore
+    let lending = Lending (raw, twice)
     let edges = Dictionary<string, HashSet<string>>()
     for KeyValue(n, it) in raw do
         let names = spelledIn (String.concat "\n" it.Lines.Tail)
@@ -649,7 +755,7 @@ let settleCpp (tagged: ('tag * CppItem) list) : ('tag * CppItem) list =
             intos[f] <- None   // (a recursion has none)
             let made =
                 match raw.TryGetValue f with
-                | true, it when not (recursive.Contains f) && not (it.Lines |> List.exists (fun l -> l.Contains "[omp]")) -> deriveInto intoOf f it
+                | true, it when not (recursive.Contains f) && not (it.Lines |> List.exists (fun l -> l.Contains "[omp]")) -> deriveInto lending intoOf f it
                 | _ -> None
             intos[f] <- made
             made
@@ -659,7 +765,7 @@ let settleCpp (tagged: ('tag * CppItem) list) : ('tag * CppItem) list =
         | Some n when twice.Contains n -> Some "two functions of the program share its C++ name"
         | Some n when recursive.Contains n -> Some recursionReason
         | _ -> None
-    let settled = items |> List.map (fun it -> (it, settleBody intoOf (refusedFor it.Name) (Array.ofList it.Lines)))
+    let settled = items |> List.map (fun it -> (it, settleBody lending intoOf (refusedFor it.Name) (Array.ofList it.Lines)))
     for (it, s) in settled do
         if it.Name.IsSome then recordStackCells (subjectOf it) s.Kept s.Written s.Left
     let ofMain = settled |> List.filter (fun (it, _) -> it.Name.IsNone) |> List.map snd
@@ -676,10 +782,10 @@ let settleCpp (tagged: ('tag * CppItem) list) : ('tag * CppItem) list =
                         let f = name.Substring intoPrefix.Length
                         if not (raw.ContainsKey f) then Blade.Failure.internalError "C++ generator (small storage)" $"no body for `{f}`"
                         if not (demanded.ContainsKey f) then
-                            let derived = match intoOf f with Some i -> Some i.Item | None -> match deriveInto intoOf f (raw[f]) with Some i -> Some i.Item | None -> copyingInto f (raw[f])
+                            let derived = match intoOf f with Some i -> Some i.Item | None -> match deriveInto lending intoOf f (raw[f]) with Some i -> Some i.Item | None -> copyingInto f (raw[f])
                             match derived with
                             | Some item ->
-                                let body = settleBody intoOf (refusedFor (Some f)) (Array.ofList item.Lines)
+                                let body = settleBody lending intoOf (refusedFor (Some f)) (Array.ofList item.Lines)
                                 demanded[f] <- { item with Lines = body.Lines }
                                 demand body.Lines
                             | None -> Blade.Failure.internalError "C++ generator (small storage)" $"no second body for `{f}`")

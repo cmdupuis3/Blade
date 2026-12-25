@@ -1,0 +1,38 @@
+// TEST: A small matrix a function writes out as a literal lives in the caller's frame
+// G1153 (bench/rvsearch): `turn` and `inverse` end in an array literal, whose table of
+// lengths is spelled `{2, 2}`; stack-cells read only the `{ 2, 2 }` of a map's, so
+// each call was a heap block or more. The literal as a local, as a result of a
+// function called from a recursion and from a map, of one axis, and of three.
+type A = Idx<2>
+type Step = Idx<40>
+type M = Array<Float64 like A, A>
+function turn(t: Float64) -> M = {
+    let c = cos(t)
+    let s = sin(t)
+    [[c, s], [-s, c]]
+}
+function inverse(m: M) -> M = {
+    let d = 1.0 / (m((0 : A), (0 : A)) * m((1 : A), (1 : A)) - m((0 : A), (1 : A)) * m((1 : A), (0 : A)))
+    [[m((1 : A), (1 : A)) * d, -m((0 : A), (1 : A)) * d], [-m((1 : A), (0 : A)) * d, m((0 : A), (0 : A)) * d]]
+}
+function times(p: M, q: M) -> M = (range<A, A> <@> lambda(i, j) -> reduce(range<A> <@> lambda(l) -> p(i, l) * q(l, j), (+))) |> compute
+function pair(x: Float64) -> Array<Float64 like A> = [x, x * 2.0]
+function weighted(x: Float64) -> Float64 = {
+    let w: Array<Float64 like A> = [x, 1.0 - x]
+    let t: Array<Float64 like A, A, A> = [[[x, 1.0], [2.0, 3.0]], [[4.0, 5.0], [6.0, 7.0]]]
+    prodsum(w, pair(x)) + reduce(t, (+), axes = 3)
+}
+function trace(m: M) -> Float64 = m((0 : A), (0 : A)) + m((1 : A), (1 : A))
+function run() -> Float64 = {
+    let rec p: Array<Float64 like Step, A, A> =
+        match p with
+        | zero -> zero
+        | zero :: s -> zero :: turn(0.0)
+        | prefix :: n -> prefix :: times(prefix(n - 1), turn(0.1))
+    let back = inverse(p((39 : Step)))
+    trace(times(back, p((39 : Step)))) + trace(p((39 : Step)))
+}
+let angle = run()
+let each = method_for([1.0, 2.0, 3.0]) <@> lambda(x) -> weighted(Float64(x)) + trace(inverse(turn(Float64(x)))) |> compute
+// EXPECT: angle = 0.548135391599716
+// EXPECT: each = [31.0806046117363, 29.1677063269057, 26.0200150067991]

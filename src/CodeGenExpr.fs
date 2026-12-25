@@ -1479,19 +1479,20 @@ and private renderVarExpr (_subst: SubstMap) (names: Map<IRId, string>) (expr: I
     match resolveCallable expr with
     | Some callable when callable.Id = id && not (List.isEmpty callable.Captures) ->
         let safeName = sanitizeCppName callable.Name
-        let paramSig =
-            callable.Params
-            |> List.map (fun p ->
-                match p.Type with
-                | ArrayElem arr -> $"{(cppArrayTypeStr arr)} {p.Name}"
-                | _ -> $"{(irTypeToCpp p.Type)} {p.Name}")
-            |> String.concat ", "
+        let typeText (t: IRType) =
+            match t with
+            | ArrayElem arr -> cppArrayTypeStr arr
+            | _ -> irTypeToCpp t
+        let paramSig = callable.Params |> List.map (fun p -> $"{typeText p.Type} {p.Name}") |> String.concat ", "
         let allArgs =
             (callable.Params |> List.map (_.Name))
             @ (captureForwardArgs names callable.Captures)
             |> String.concat ", "
         let (clause, spec) = closureValueCapture names allArgs callable.Captures
-        $$"""{{clause}}({{paramSig}}){{spec}} { return {{safeName}}({{allArgs}}); }"""
+        let text = $$"""{{clause}}({{paramSig}}){{spec}} { return {{safeName}}({{allArgs}}); }"""
+        let paramTypes = callable.Params |> List.map (fun p -> typeText p.Type) |> String.concat ", "
+        noteClosureLiteral { Callee = safeName; Text = text; Erased = $"std::function<{typeText callable.RetType}({paramTypes})>" }
+        text
     | _ ->
         match Map.tryFind id names with
         | Some name ->
