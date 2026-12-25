@@ -188,6 +188,31 @@ for a single vector in three dimensions every `so(3)`-equivariant map is `f(|z|)
 commute with many others, so a count of 3 there is weakly supported whatever the encoder. A
 convincing `so(3)` cell needs a richer state, such as position and velocity.
 
+**Build note 7 (2026-12-25): the screen and the pair counter in Blade.** `lie.allowed(now, next,
+key)` is the screen of Build note 6, for up to 8 coordinates. It needs no general eigenvalue
+routine: all eigenvalues are real and different exactly when the matrix of traces `tr(J^(i+j))` is
+positive definite (Hermite), and the distance to a double eigenvalue is a singular value
+(Malyshev), so `m.eigh` does everything. Above three dimensions the middle cap is coarse.
+`lie.discover_steps(x, key)` counts on samples of several steps, `x(step, sample, coordinate)`;
+`lie.discover` is now its one-step case, with the same evidence to rounding. On the samples of
+`examples/14_symmetries_of_dynamics.blade` its ladders equal the numpy ones to the four digits
+compared.
+
+The screen is stricter than in Build note 6: the fixed point must be shown to be isolated (the
+Jacobian more than 3 uncertainties from having the eigenvalue 1), as the argument requires. So
+that note's `apart` law, with a rate of 0.95, now gets no answer instead of 0. Scores of the
+stricter screen on new draws, 100 laws a row, `N = 2000` (`checks/check_screen.py`):
+
+| the motion allows | cap 0 | cap 1 | cap 3 | no answer |
+|---|---|---|---|---|
+| 0 | 62 | 12 | 0 | 26 |
+| 1, two equal rates | 0 | 92 | 8 | 0 |
+| 1, a complex pair | 0 | 100 | 0 | 0 |
+| 3 | 0 | 0 | 100 | 0 |
+
+No cap was below the truth. Pins: `lie/016` to `018`, example 14. Not built: training against
+pairs in Blade, and a law with position and velocity.
+
 ## 0. The pitch
 
 LieGAN (Yang et al., ICML 2023) learns Lie-algebra generators of a data symmetry by

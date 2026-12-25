@@ -284,11 +284,14 @@ function spread(v: T^1) -> T^0 = {
     sqrt(reduce((v - mu) ^ 2, (+)) / c)
 }
 
-/// The symmetries of the law a sample came from: (count, L, rungs).
+/// The symmetries of the law a sample came from: (count, L, rungs), for samples
+/// x(step, sample, coordinate) of one or more steps. One rotation, about one
+/// centre, turns all steps of a sample together: with `stack(now, next)` these are
+/// the symmetries that a law and its dynamics share.
 ///
 /// `count` is the number of independent rotations that preserve the law, or −1
 /// for "cannot tell from this sample". L(k), k < count, are the generators in
-/// the whitened coordinates of `whiten(x)`, unit Frobenius norm; at −1 they are
+/// the whitened coordinates of `whiten`, all steps pooled, unit Frobenius norm; at −1 they are
 /// the unsettled candidates. Row k of
 /// `rungs` is the evidence for a count of k + 1 (rows below the answer split equal
 /// directions and say nothing against it): its p-value; the break per
@@ -300,35 +303,44 @@ function spread(v: T^1) -> T^0 = {
 /// not close into a Lie algebra within 0.1. A break weaker than the
 /// resolution IS counted as a symmetry. Compact symmetries only (RIGOR.md B1);
 /// work and memory grow as n².
-function discover(x: T^2, key: Int64) = {
+function discover_steps(x: T^3, key: Int64) = {
     let resolution: Float64 = 0.01      // the largest unseen break per direction of a settled count
     let closure: Float64 = 0.1          // the largest closure defect per direction of one
-    let n = extents(x)[0]
-    let d = extents(x)[1]
+    let steps = extents(x)[0]
+    let n = extents(x)[1]
+    let d = extents(x)[2]
     let e = d + 1
     let p = d * e
+    let v = steps * d                   // coordinates of a whole sample: step s, axis i at s * d + i
     let top = d * (d - 1) / 2
-    let s2 = Float64(d) / 3.0
+    let s2 = Float64(v) / 3.0
     let pairs = Float64(n) * (Float64(n) - 1.0)
-    let (z, wr, wi) = whiten(x)
-    // z with a column of ones: a generator is a d × (d + 1) matrix, rotation and shift
-    let z1 = method_for(0..n, 0..e) <@> lambda(a, s) -> if s < d then z(a, s) else 1.0 |> compute
+    let pooled = method_for(0..(steps * n), 0..d) <@> lambda(sa, i) -> x(sa / n, sa % n, i) |> compute
+    let (white, wr, wi) = whiten(pooled)
+    let z = method_for(0..n, 0..v) <@> lambda(a, c) -> white((c / d) * n + a, c % d) |> compute
+    // each step with a one appended: a generator is a d × (d + 1) matrix, rotation and shift
+    let z1 = method_for(0..n, 0..(steps * e)) <@> lambda(a, c) -> if c % e < d then z(a, (c / e) * d + c % e) else 1.0 |> compute
     let K = kernel_offdiag(z, s2)
-    // T(a, rlt) = Σ_b K(a, b) z1(b, r) z1(b, l) z1(b, t)
-    let cubic = method_for(0..(e * e * e), 0..n) <@> lambda(q, b) -> z1(b, q / (e * e)) * z1(b, (q / e) % e) * z1(b, q % e) |> compute
-    let T3 = gram(K, cubic)
-    // W(a, r, lt): the Hessian kernel summed over the second sample
-    let W = method_for(0..n, 0..d, 0..p) <@> lambda(a, r, q) -> {
-        let l = q / e
+    // own(a, rt) = Σ_s z(a, s, r) z1(a, s, t); then the kernel sums Σ_b K(a, b) · of
+    // z1, own, z ⊗ z1 and z ⊗ own
+    let own = method_for(0..n, 0..p) <@> lambda(a, q) -> reduce(method_for(0..steps) <@> lambda(s) -> z(a, s * d + q / e) * z1(a, s * e + q % e), (+)) |> compute
+    let K1 = gram(K, transpose(z1, [0, 1]))
+    let Ko = gram(K, transpose(own, [0, 1]))
+    let zz1 = method_for(0..(v * steps * e), 0..n) <@> lambda(c, b) -> z(b, c / (steps * e)) * z1(b, c % (steps * e)) |> compute
+    let Kz1 = gram(K, zz1)
+    let zown = method_for(0..(v * p), 0..n) <@> lambda(c, b) -> z(b, c / p) * own(b, c % p) |> compute
+    let Kzo = gram(K, zown)
+    // W(a, c, q): the Hessian kernel summed over the second sample
+    let W = method_for(0..n, 0..v, 0..p) <@> lambda(a, c, q) -> {
+        let r1 = q / e
         let t = q % e
-        let one = T3(a, (d * e + d) * e + t)
-        let same = if r == l then one / s2 else 0.0
-        let far = z(a, r) * z(a, l) * one - z(a, r) * T3(a, (d * e + l) * e + t) - z(a, l) * T3(a, (r * e + d) * e + t) + T3(a, (r * e + l) * e + t)
-        same - far / (s2 * s2)
+        let same = if c % d == r1 then K1(a, (c / d) * e + t) / s2 else 0.0
+        let turned = reduce(method_for(0..steps) <@> lambda(s) -> z(a, s * d + r1) * (z(a, c) * K1(a, s * e + t) - Kz1(a, c * steps * e + s * e + t)), (+))
+        same - (turned - z(a, c) * Ko(a, q) + Kzo(a, c * p + q)) / (s2 * s2)
     } |> compute
     // the Hessian form on generators, and its ladder from the bottom
-    let Wq = method_for(0..p, 0..(n * d)) <@> lambda(q, ar) -> W(ar / d, ar % d, q) |> compute
-    let Zq = method_for(0..p, 0..(n * d)) <@> lambda(q, ar) -> if ar % d == q / e then z1(ar / d, q % e) else 0.0 |> compute
+    let Wq = method_for(0..p, 0..(n * v)) <@> lambda(q, ac) -> W(ac / v, ac % v, q) |> compute
+    let Zq = method_for(0..p, 0..(n * v)) <@> lambda(q, ac) -> if (ac % v) % d == q / e then z1(ac / v, ((ac % v) / d) * e + q % e) else 0.0 |> compute
     let H0 = gram(Zq, Wq) / pairs
     let H: Array<Float64 like Idx<p>, Idx<p>> = method_for(0..p, 0..p) <@> lambda(i, j) -> (H0(i, j) + H0(j, i)) / 2.0 |> compute
     let (Q, desc) = m.eigh(H)
@@ -341,9 +353,9 @@ function discover(x: T^2, key: Int64) = {
     let signs = method_for(0..n) <@> lambda(a) -> 2.0 * Float64(floor(2.0 * r.uniform_at(key, 0, a * 400, 400))) - 1.0 |> compute
     let w = transpose(signs, [0, 1])
     // u(k, a) = direction k at sample a; P(k·p + j, a) pairs it with direction j there
-    let U = method_for(0..top, 0..n, 0..d) <@> lambda(k, a, r1) -> reduce(method_for(0..e) <@> lambda(s) -> B(k, r1 * e + s) * z1(a, s), (+)) |> compute
+    let U = method_for(0..top, 0..n, 0..v) <@> lambda(k, a, c) -> reduce(method_for(0..e) <@> lambda(t) -> B(k, (c % d) * e + t) * z1(a, (c / d) * e + t), (+)) |> compute
     let WB = gram(B, transpose(Wq, [0, 1]))
-    let P = method_for(0..(top * p), 0..n) <@> lambda(kj, a) -> reduce(method_for(0..d) <@> lambda(r1) -> U(kj / p, a, r1) * WB(kj % p, a * d + r1), (+)) / pairs |> compute
+    let P = method_for(0..(top * p), 0..n) <@> lambda(kj, a) -> reduce(method_for(0..v) <@> lambda(c) -> U(kj / p, a, c) * WB(kj % p, a * v + c), (+)) / pairs |> compute
     let Z = gram(P, w)
     // base(k, c): the signed statistic of direction k in draw c
     let base = method_for(0..top) <@> lambda(k) -> signed_forms(U(k), z, K, w, s2) / pairs |> compute
@@ -371,4 +383,244 @@ function discover(x: T^2, key: Int64) = {
                 else if closure_defect(L) > 2.0 * closure * Float64(most) then -1
                 else most
     (count, L, rungs)
+}
+
+/// `discover_steps` for plain samples x(sample, coordinate).
+function discover(x: T^2, key: Int64) = {
+    let n = extents(x)[0]
+    let d = extents(x)[1]
+    let one = method_for(0..1, 0..n, 0..d) <@> lambda(s, a, i) -> x(a, i) |> compute
+    discover_steps(one, key)
+}
+
+// ---------------------------------------------------------------------------
+// How many symmetries can DYNAMICS allow? (plan, Build note 6)
+//
+// A connected compact symmetry of a map fixes each of its isolated fixed points
+// and commutes with the Jacobian there. No change of coordinates alters that
+// Jacobian's eigenvalues, so they bound the count before any encoder is trained:
+// all real and different allow none, all equal allow every rotation.
+
+/// Solve the symmetric positive definite system A·c = b(k) for each row b(k).
+function spd_solve(A: T^2, b: T^2) = {
+    let p = extents(A)[0]
+    let S: Array<Float64 like Idx<p>, Idx<p>> = A
+    let (Q, l) = m.eigh(S)
+    let rows = extents(b)[0]
+    let bq = gram(b, transpose(Q, [0, 1]))
+    let scaled = method_for(0..rows, 0..p) <@> lambda(k, i) -> bq(k, i) / l(i) |> compute
+    gram(scaled, Q)
+}
+
+/// The largest singular value of A (`which` = 0), or the k-th largest (`which` = k).
+function singular(A: T^2, which: Int64) -> T^0 = {
+    let p = extents(A)[0]
+    let S: Array<Float64 like Idx<p>, Idx<p>> = gram(A, A)
+    let (Q, l) = m.eigh(S)
+    sqrt(if l(which) > 0.0 then l(which) else 0.0)
+}
+
+/// Are all eigenvalues of J real and different? By Hermite's theorem, exactly when
+/// the matrix of traces tr(J^(i + j)) is positive definite. Up to 8 dimensions.
+function real_and_apart(J: T^2) -> Bool = {
+    let d = extents(J)[0]
+    let mean = reduce(method_for(0..d) <@> lambda(i) -> J(i, i), (+)) / Float64(d)
+    let C = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then J(i, j) - mean else J(i, j) |> compute
+    let scale = singular(C, 0) + 1e-300
+    // padded with zeros to 8 axes, which changes no trace but that of the identity
+    let unit: Array<Float64 like Idx<8>, Idx<8>> = method_for(range<Idx<8>>, range<Idx<8>>) <@> lambda(i, j) -> if Int64(i) < d && Int64(j) < d then C(Int64(i), Int64(j)) / scale else 0.0 |> compute
+    let ut = transpose(unit, [0, 1])
+    let rec powers: Array<Float64 like Idx<16>, Idx<8>, Idx<8>> =
+        match powers with
+        | zero -> zero
+        | zero :: k -> zero :: unit
+        | prefix :: k -> prefix :: gram(prefix(k - 1), ut)
+    let H: Array<Float64 like Idx<d>, Idx<d>> = method_for(0..d, 0..d) <@> lambda(i, j) -> if i + j == 0 then Float64(d) else reduce(method_for(0..8) <@> lambda(q) -> powers(i + j - 1, q, q), (+)) |> compute
+    let (Q, l) = m.eigh(H)
+    l(d - 1) > 1e-12
+}
+
+/// The 2-norm distance from J to the nearest matrix with a double eigenvalue
+/// (Malyshev's formula, on a grid over the eigenvalue and the coupling).
+function merge_distance(J: T^2) -> T^0 = {
+    let d = extents(J)[0]
+    let mean = reduce(method_for(0..d) <@> lambda(i) -> J(i, i), (+)) / Float64(d)
+    let C = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then J(i, j) - mean else J(i, j) |> compute
+    let reach = singular(C, 0)
+    let best = method_for(0..81) <@> lambda(u) -> {
+        let shift = reach * (Float64(u) / 40.0 - 1.0)
+        let couplings = method_for(0..46) <@> lambda(g) -> {
+            let coupling = if g == 0 then 0.0 else exp(11.0 * Float64(g - 1) / 44.0 - 9.0)
+            let M = method_for(0..(2 * d), 0..(2 * d)) <@> lambda(i, j) -> {
+                let block = if i / d == j / d then C(i % d, j % d) else 0.0
+                let diag = if i == j then block - shift else block
+                if j == i + d then coupling else diag
+            } |> compute
+            singular(M, 2 * d - 2)
+        }
+        reduce(couplings, lambda(a, b) -> if a > b then a else b)
+    }
+    reduce(best, lambda(a, b) -> if a < b then a else b)
+}
+
+/// The monomials of degree up to 4 in d variables, one row of four factors each;
+/// factor 0 is the constant 1. Row 0 is 1, rows 1..d the variables, and the
+/// monomials of degree up to 3 come before the others.
+function monomials(d: Int64) = {
+    let e = d + 1
+    let codes = e * e * e * e
+    let digit = method_for(0..codes, 0..4) <@> lambda(q, k) -> if k == 0 then q / (e * e * e) else if k == 1 then (q / (e * e)) % e else if k == 2 then (q / e) % e else q % e |> compute
+    let sorted = method_for(0..codes) <@> lambda(q) -> Int64(digit(q, 0) <= digit(q, 1) && digit(q, 1) <= digit(q, 2) && digit(q, 2) <= digit(q, 3)) |> compute
+    let place = method_for(0..codes) <@> lambda(q) -> reduce(method_for(0..(q + 1)) <@> lambda(p) -> sorted(p), (+)) - 1 |> compute
+    let count = reduce(sorted, (+))
+    method_for(0..count, 0..4) <@> lambda(f, k) -> reduce(method_for(0..codes) <@> lambda(q) -> if sorted(q) == 1 && place(q) == f then digit(q, k) else 0, (+)) |> compute
+}
+
+/// A polynomial fit of the map x(a) → y(a) around c, samples weighted by a Gaussian
+/// of width h, on the first `terms` monomials: (value at c minus c, Jacobian at c,
+/// total weight).
+function local_fit(x: T^2, y: T^2, c: T^1, h: Float64, table: S^2, most: Int64) = {
+    let terms = most + 0
+    let n = extents(x)[0]
+    let d = extents(x)[1]
+    let u = method_for(0..n, 0..(d + 1)) <@> lambda(a, i) -> if i == 0 then 1.0 else (x(a, i - 1) - c(i - 1)) / h |> compute
+    let w = method_for(0..n) <@> lambda(a) -> exp(-reduce(method_for(0..d) <@> lambda(i) -> u(a, i + 1) * u(a, i + 1), (+)) / 4.0) |> compute
+    let F = method_for(0..terms, 0..n) <@> lambda(f, a) -> w(a) * u(a, table(f, 0)) * u(a, table(f, 1)) * u(a, table(f, 2)) * u(a, table(f, 3)) |> compute
+    let G = method_for(0..d, 0..n) <@> lambda(i, a) -> w(a) * (y(a, i) - c(i)) |> compute
+    let FF = gram(F, F)
+    let ridge = 1e-10 * reduce(method_for(0..terms) <@> lambda(f) -> FF(f, f), (+)) / Float64(terms) + 1e-200
+    let A = method_for(0..terms, 0..terms) <@> lambda(f, g) -> if f == g then FF(f, g) + ridge else FF(f, g) |> compute
+    let GF = gram(G, F)
+    let coef = spd_solve(A, GF)
+    let value = method_for(0..d) <@> lambda(i) -> coef(i, 0) |> compute
+    let J = method_for(0..d, 0..d) <@> lambda(i, j) -> coef(i, j + 1) / h |> compute
+    (value, J, prodsum(w, w))
+}
+
+function newton_step(x: T^2, y: T^2, c: Array<Float64 like Idx<9>>, h: Float64, table: S^2, terms: Int64) -> Array<Float64 like Idx<9>> = {
+    let d = extents(x)[1]
+    let here = method_for(0..d) <@> lambda(i) -> c(i) |> compute
+    let (value, J, weight) = local_fit(x, y, here, h, table, terms)
+    // (I - J)·step = value, by the normal equations
+    let Mt = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then 1.0 - J(j, i) else -J(j, i) |> compute
+    let MM = gram(Mt, Mt)
+    let A = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then MM(i, j) + 1e-14 else MM(i, j) |> compute
+    let right = method_for(0..1, 0..d) <@> lambda(o, i) -> reduce(method_for(0..d) <@> lambda(j) -> Mt(i, j) * value(j), (+)) |> compute
+    let step = spd_solve(A, right)
+    let size = sqrt(reduce(method_for(0..d) <@> lambda(i) -> step(0, i) * step(0, i), (+)))
+    let part = if size > 0.5 then 0.5 / size else 1.0
+    method_for(range<Idx<9>>) <@> lambda(i) -> {
+        if Int64(i) == 8 then size
+        else if Int64(i) >= d then 0.0
+        else {
+            let to = c(i) + part * step(0, Int64(i))
+            if to > 6.0 then 6.0 else if to < -6.0 then -6.0 else to
+        }
+    } |> compute
+}
+
+/// Up to 25 Newton steps from c0 towards a fixed point of the fitted map; the first d
+/// entries are the point, entry 8 the length of the last step (1 at the start).
+function fixed_point(x: T^2, y: T^2, c0: Array<Float64 like Idx<9>>, h: Float64, table: S^2, terms: Int64) -> Array<Float64 like Idx<9>> = {
+    let rec path: Array<Float64 like Idx<26>, Idx<9>> =
+        match path with
+        | zero -> zero
+        | zero :: k -> zero :: c0
+        | prefix :: k -> prefix :: (if prefix(k - 1, 8) > 1e-9 then newton_step(x, y, prefix(k - 1), h, table, terms) else prefix(k - 1))
+    path(25)
+}
+
+function one_draw(key: Int64, stream: Int64, a: Int64) -> Float64 = {
+    let u = r.uniform_at(key, stream, a, 1)
+    u(0)
+}
+
+/// The fixed point near c0 and the fit there, as one row: the Jacobian in 8 × 8
+/// cells, the point (64 to 71), the last Newton step (72), the total weight (73).
+function fit_row(x: T^2, y: T^2, c0: Array<Float64 like Idx<9>>, h: Float64, table: S^2, terms: Int64) -> Array<Float64 like Idx<74>> = {
+    let d = extents(x)[1]
+    let c = fixed_point(x, y, c0, h, table, terms)
+    let here = method_for(0..d) <@> lambda(i) -> c(i) |> compute
+    let (value, J, weight) = local_fit(x, y, here, h, table, terms)
+    method_for(range<Idx<74>>) <@> lambda(q) -> {
+        let k = Int64(q)
+        if k == 73 then weight
+        else if k >= 64 then c(k - 64)
+        else if k / 8 < d && k % 8 < d then J(k / 8, k % 8)
+        else 0.0
+    } |> compute
+}
+
+/// The most symmetries that the dynamics now(a) → next(a) allow: (cap, evidence).
+/// No encoder is needed, and the answer does not depend on the coordinates.
+///
+/// In d ≤ 8 coordinates the cap is 0 when the Jacobian at an isolated fixed point
+/// has real, different eigenvalues, d(d − 1)/2 when it can be a multiple of the
+/// identity, and max((d − 1)(d − 2)/2, floor(d/2)²) otherwise (in three dimensions 0, 3
+/// and 1). It is −1 for "no answer": no fixed point inside the data, or one that
+/// may not be isolated. A cap is not a count, and a law can break a symmetry that
+/// its dynamics allow.
+///
+/// `evidence` holds distances from the fitted Jacobian, in units of its uncertainty:
+/// to the nearest multiple of the identity, to the nearest matrix with a double
+/// eigenvalue (0 for complex ones), and to the nearest one with eigenvalue 1. Each
+/// must exceed 3 to count. The uncertainty is the largest disagreement between
+/// four local fits on the sample and on six resamples of it.
+function allowed(now: T^2, next: T^2, key: Int64) = {
+    let n = extents(now)[0]
+    let d = extents(now)[1]
+    // both steps in the coordinates that whiten `now`
+    let (x, wr, wi) = whiten(now)
+    let nt = transpose(now, [0, 1])
+    let mu = method_for(0..d) <@> lambda(i) -> reduce(nt(i), (+)) / Float64(n) |> compute
+    let centred = method_for(0..n, 0..d) <@> lambda(a, i) -> next(a, i) - mu(i) |> compute
+    let y = gram(centred, wr)
+    let table = monomials(d)
+    let quartic = extents(table)[0]
+    let cubic = quartic * 4 / (d + 4)         // C(d + 3, 3) of the C(d + 4, 4)
+    let need = 60.0 * Float64(quartic) / 35.0
+    // start where the state moves least; keep the best of the four stillest samples
+    let moved = method_for(0..n) <@> lambda(a) -> reduce(method_for(0..d) <@> lambda(i) -> (y(a, i) - x(a, i)) * (y(a, i) - x(a, i)), (+)) |> compute
+    let stillness = method_for(0..n) <@> lambda(a) -> reduce(method_for(0..n) <@> lambda(b) -> Int64(moved(b) < moved(a)), (+)) |> compute
+    let tries = method_for(0..4) <@> lambda(k) -> {
+        let c0 = method_for(range<Idx<9>>) <@> lambda(i) -> if Int64(i) < d then reduce(method_for(0..n) <@> lambda(a) -> if stillness(a) == k then x(a, Int64(i)) else 0.0, (+)) else 1.0 |> compute
+        fit_row(x, y, c0, 0.45, table, cubic)
+    } |> compute
+    let score = method_for(0..4) <@> lambda(k) -> if tries(k, 72) < 1e-6 then tries(k, 73) else 0.0 |> compute
+    let top = reduce(score, lambda(a, b) -> if a > b then a else b)
+    let pick = reduce(method_for(0..4) <@> lambda(k) -> if score(k) == top then k else 0, lambda(a, b) -> if a > b then a else b, Int64(0))
+    let base: Array<Float64 like Idx<9>> = method_for(range<Idx<9>>) <@> lambda(i) -> if Int64(i) < 8 then tries(pick, 64 + Int64(i)) else 1.0 |> compute
+    // the sample and six resamples, four fits each
+    let fits = method_for(0..28) <@> lambda(q) -> {
+        let draw = q / 4
+        let u = method_for(0..n) <@> lambda(a) -> one_draw(key, draw, a) |> compute
+        let chosen = method_for(0..n) <@> lambda(a) -> if draw == 0 then a else Int64(floor(u(a) * Float64(n))) |> compute
+        let xs = method_for(0..n, 0..d) <@> lambda(a, i) -> x(chosen(a), i) |> compute
+        let ys = method_for(0..n, 0..d) <@> lambda(a, i) -> y(chosen(a), i) |> compute
+        let h: Float64 = if q % 4 == 0 then 0.45 else if q % 4 == 3 then 0.8 else 0.6
+        fit_row(xs, ys, base, h, table, if q % 4 < 2 then cubic else quartic)
+    } |> compute
+    let good = method_for(0..28) <@> lambda(q) -> Int64(fits(q, 72) < 1e-6 && fits(q, 73) >= need) |> compute
+    let used = reduce(good, (+))
+    let share = 1.0 / Float64(if used > 0 then used else 1)
+    let J = method_for(0..d, 0..d) <@> lambda(i, j) -> reduce(method_for(0..28) <@> lambda(q) -> if good(q) == 1 then fits(q, i * 8 + j) else 0.0, (+)) * share |> compute
+    let off = method_for(0..28) <@> lambda(q) -> {
+        let D = method_for(0..d, 0..d) <@> lambda(i, j) -> if good(q) == 1 then fits(q, i * 8 + j) - J(i, j) else 0.0 |> compute
+        singular(D, 0)
+    } |> compute
+    let doubt = reduce(off, lambda(a, b) -> if a > b then a else b) + 1e-12
+    let mean = reduce(method_for(0..d) <@> lambda(i) -> J(i, i), (+)) / Float64(d)
+    let round = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then J(i, j) - mean else J(i, j) |> compute
+    let moving = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then J(i, j) - 1.0 else J(i, j) |> compute
+    let to_round = singular(round, 0) / doubt
+    let to_double = if real_and_apart(J) then merge_distance(J) / doubt else 0.0
+    let to_moving = singular(moving, d - 1) / doubt
+    let evidence: Array<Float64 like Idx<3>> = [to_round, to_double, to_moving]
+    let real_part = (d - 1) * (d - 2) / 2
+    let complex_part = (d / 2) * (d / 2)
+    let cap = if d > 8 || top < need || used < 23 || to_moving < 3.0 then -1
+              else if to_double > 3.0 then 0
+              else if to_round > 3.0 then (if real_part > complex_part then real_part else complex_part)
+              else d * (d - 1) / 2
+    (cap, evidence)
 }

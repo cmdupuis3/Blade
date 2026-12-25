@@ -1,0 +1,16 @@
+// TEST: lie: a state and its next state are turned together, and forty points give no cap
+// A round cloud keeps its rotation; the motion at two different rates does not, so
+// the pairs have none. The cap needs enough points near the fixed point.
+import lie
+import rand as r
+type N = Idx<200>
+type D = Idx<2>
+let x: Array<Float64 like N, D> = r.normal_at(16, 1, 0, [200, 2])
+let rates: Array<Float64 like N, D> = method_for(range<N>, range<D>) <@> lambda(a, i) -> if Int64(i) == 0 then 0.8 * x(a, i) + 0.1 * x(a, 1) * x(a, 1) else 0.3 * x(a, i) |> compute
+let pairs = stack(x, rates)
+let (pair_count, gens, rungs) = lie.discover_steps(pairs, 5)
+let few: Array<Float64 like Idx<40>, D> = r.normal_at(16, 1, 0, [40, 2])
+let few_next: Array<Float64 like Idx<40>, D> = 0.5 * few
+let (few_cap, evidence) = lie.allowed(few, few_next, 5)
+// EXPECT: pair_count = 0
+// EXPECT: few_cap = -1

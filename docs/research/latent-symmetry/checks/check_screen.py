@@ -7,7 +7,8 @@ anything else 1. The Jacobian is fitted from pairs; a count is ruled out only wh
 Jacobian is more than 3 times its uncertainty away from every matrix that allows it.
 The factor was 2 at first and was raised after `shrink` failed; the scores below are on
 laws drawn after that. Lines: what the law allows, sample size, the caps found (`None`:
-no usable fixed point). `*` marks the laws of check_pairs.py. Under a minute.
+no usable fixed point, or one that may not be isolated). `lie.allowed` in
+stdlib/lie.blade is the same screen. `*` marks the laws of check_pairs.py. Under a minute.
 """
 import os; os.environ["OPENBLAS_NUM_THREADS"] = "1"
 import numpy as np, itertools
@@ -29,32 +30,31 @@ def point(X,Y,h,deg,c=None):
         if q<1e-6 and (best is None or n>best[2]):best=(c1,J,n)
     return best
 FITS=((3,.45),(3,.6),(4,.6),(4,.8))
-def merge_distance(A):
-    """2-norm distance to the nearest matrix with a double eigenvalue (Malyshev)."""
-    n=len(A);I=np.eye(n)
-    def f(z):
-        M=A-z*I
-        s=lambda t:np.linalg.svd(np.block([[M,np.exp(t)*I],[0*I,M]]),compute_uv=False)[2*n-2]
-        ts=np.linspace(-9,2,23);v=[s(t) for t in ts];k=int(np.argmax(v));a,b=ts[max(k-1,0)],ts[min(k+1,22)]
-        for _ in range(14):
-            c,d=a+(b-a)/3,b-(b-a)/3
-            if s(c)<s(d):a=c
-            else:b=d
-        return s((a+b)/2)
-    e=np.sort(np.linalg.eigvals(A).real);return min(f(z) for u,v in zip(e[:-1],e[1:]) for z in np.linspace(u,v,13))
+def merge(J):
+    I=np.eye(3);m=np.trace(J)/3;R=np.linalg.norm(J-m*I,2);Z=[]
+    P=[np.trace(np.linalg.matrix_power((J-m*I)/max(R,1e-300),k)) for k in range(5)]
+    if np.linalg.eigvalsh(np.array([[P[i+j] for j in range(3)] for i in range(3)]))[0]<=1e-12:return 0.
+    zs=np.linspace(m-R,m+R,81);g=np.r_[0,np.exp(np.linspace(-9,2,45))]
+    A=np.zeros((81,46,6,6))
+    for i in range(3):
+        for j in range(3):A[:,:,i,j]=J[i,j];A[:,:,i+3,j+3]=J[i,j]
+    for i in range(6):A[:,:,i,i]-=zs[:,None]
+    for i in range(3):A[:,:,i,i+3]=g[None]
+    return np.linalg.svd(A,compute_uv=False)[:,:,4].max(1).min()
 def screen(X,Y,g,boots=6):
-    m=X.mean(0);l,v=np.linalg.eigh(np.cov(X.T));R=v/np.sqrt(l);X=(X-m)@R;Y=(Y-m)@R;Js=[];c=[]
+    m=X.mean(0);l,v=np.linalg.eigh(np.cov(X.T));R=v/np.sqrt(l);X=(X-m)@R;Y=(Y-m)@R
+    b=point(X,Y,*FITS[0][::-1])
+    if b is None or b[2]<60:return None
+    Js=[]
     for i in range(boots+1):
         k=np.arange(len(X)) if i==0 else g.integers(0,len(X),len(X))
         for d,h in FITS:
-            b=point(X[k],Y[k],h,d,c[0] if c else None)
-            if b is None or b[2]<60:continue
-            Js.append(b[1]);c.append(b[0])
-    if len(Js)<.8*(boots+1)*len(FITS):return None
-    J=np.mean(Js,0);r=max(np.linalg.norm(a-J,2) for a in Js);e=np.linalg.eigvals(J)
-    s3=np.linalg.svd(J-np.trace(J)/3*np.eye(3),compute_uv=False)[0]
-    circle=0. if abs(e.imag).max()>1e-9 else merge_distance(J)
-    return s3/r,circle/r,np.sort_complex(e).round(3),r
+            q=point(X[k],Y[k],h,d,b[0])
+            if q is not None and q[2]>=60:Js.append(q[1])
+    if len(Js)<.8*28:return None
+    J=np.mean(Js,0);r=max(np.linalg.norm(a-J,2) for a in Js)
+    iso=np.linalg.svd(np.eye(3)-J,compute_uv=False)[-1]/r
+    return np.linalg.svd(J-np.trace(J)/3*np.eye(3),compute_uv=False)[0]/r,merge(J)/r,iso,r
 def randlaw(kind,g):
     """dynamics with a known Jacobian at 0, seen through a random smooth change of coordinates"""
     from scipy.spatial.transform import Rotation as Ro
@@ -76,20 +76,13 @@ def randlaw(kind,g):
     def draw(n):
         z=g.normal(size=(n,3))*np.where(g.random(n)<.5,.6,1.3)[:,None];return ob(z),ob(nl(z)@D.T)
     return draw,D
-def cap(s):
-    if s is None:return None
-    return 0 if s[1]>3 else 1 if s[0]>3 else 3
-def jb(a):
-    kind,k,n=a
-    if kind in TRUE and k>=1000:
-        g=np.random.default_rng([78,k,n]);X,Y,_,_=pairs(kind,n,g);s=screen(X,Y,g)
-    else:
-        g=np.random.default_rng([900,k,n,len(kind),ord(kind[0])]);dr,D=randlaw(kind,g);X,Y=dr(n);s=screen(X,Y,g)
-    return kind+('*' if k>=1000 else ''),n,cap(s),s and (round(s[0],1),round(s[1],1))
+def job(a):
+    kind,k,n=a;g=np.random.default_rng([1300,k,n,len(kind),ord(kind[0])])
+    X,Y=pairs(kind,n,g)[:2] if k>=1000 else randlaw(kind,g)[0](n)
+    s=screen(X,Y,g);return kind+('*' if k>=1000 else ''),n,None if s is None or s[2]<3 else 0 if s[1]>3 else 1 if s[0]>3 else 3
 if __name__=='__main__':
     from multiprocessing import Pool;from collections import Counter
-    J=[(t,1000+k,2000) for t in TRUE for k in range(20)]+[(t,k,n) for n in(1000,2000) for t in('all','pair','turn','apart') for k in range(100)]
-    o={}
+    J=[(t,1000+k,2000) for t in TRUE for k in range(20)]+[(t,k,n) for n in(1000,2000) for t in('all','pair','turn','apart') for k in range(100)];o={}
     with Pool(4) as p:
-        for a,n,c,s in p.imap_unordered(jb,J,chunksize=4):o.setdefault((a,n),[]).append((c,s))
-    for k,v in o.items():print(k,dict(Counter(str(c) for c,_ in v)),[s for _,s in v][:4] if '*' in k[0] else '')
+        for a,n,c in p.imap_unordered(job,J,chunksize=4):o.setdefault((a,n),[]).append(str(c))
+    for k,v in o.items():print(k,dict(Counter(v)))
