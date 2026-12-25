@@ -1,0 +1,6 @@
+// TEST: a nested function's argument beside an enclosing value of another type is refused (rejects)
+// Each call of `f` gives `b` its type; `m(1.0)` beside an Int32 `b` would convert it.
+function f(b) = { let m = lambda(z) -> z + b; m(1.0) }
+let ok = f(2.0)
+let r = f(2)
+// ERROR: BL3019 @ 4:11

@@ -262,7 +262,15 @@ let rec substituteAndLowerExtent (env: TypeEnv) (paramName: Ident) (subst: IRExp
     match expr.Kind with
     | ExprKind.ExprVar n when n = paramName -> subst
     | _ ->
-        match evalConstExpr env expr with
+        // a part that does not read the parameter is an extent of its own
+        // (`n` and `f(3)` of `n - f(3) - i`), read under the full static contract
+        let ownPart =
+            if (StaticEval.collectFreeNames expr).Contains paramName then None
+            else
+                match StaticEval.foldExtent (staticEnvOf env) expr with
+                | StaticEval.ExtentIs k -> Some k
+                | _ -> None
+        match ownPart |> Option.orElseWith (fun () -> evalConstExpr env expr) with
         | Some k -> IRLit (IRLitInt k)
         | None ->
             match expr.Kind with
@@ -286,6 +294,99 @@ let rec substituteAndLowerExtent (env: TypeEnv) (paramName: Ident) (subst: IRExp
                 IRUnaryOp (IRNeg, substituteAndLowerExtent env paramName subst e)
             | _ ->
                 IRParam ("?", 0, IRTNat None)
+
+// ---------------------------------------------------------------------------
+// Closed-RaggedIdx lens resolution
+// ---------------------------------------------------------------------------
+
+/// The two ways a closed `RaggedIdx<lens>` can name its per-row lengths,
+/// split the way `resolveSparseKeysSource` splits SparseIdx's keys: a lens
+/// whose values the compiler can hold (`RlStatic`), and one that exists only
+/// once the program runs (`RlRuntime`).
+///
+/// Unlike SparseIdx the verdict is NOT stored in the IR. `IRRaggedLookup`'s
+/// payload has no consumer in CodeGen*/Interp -- ragged construction bakes
+/// its `_lens`/`_offsets` companions from the LITERAL's own nesting -- and
+/// putting the resolved values into the index record's `Extent` would change
+/// index-type IDENTITY: two separate lens bindings holding equal values would
+/// start unifying. So the resolution stays on demand, at the one seam that
+/// has something to check a lens against.
+type RaggedLensSource =
+    | RlStatic of int64 list
+    | RlRuntime
+
+/// Resolve the lengths reference of a closed `RaggedIdx<lens>` -- the IRExpr
+/// inside its `IRRaggedLookup` extent. `lowerExtentExpr` leaves that as the
+/// bare NAME (`IRParam (name, ...)`): an array-valued lens folds to no
+/// integer, so both of its constant-folding tiers are skipped.
+///
+/// Two static sources, and the second is the load-bearing one. A `let static`
+/// entry in `StaticValues` is the branch resolveSparseKeysSource's Ok side
+/// takes, but a lens is conventionally a plain `let` (every closed-lens site
+/// in the corpus spells it that way) and a plain `let` never reaches
+/// StaticValues -- so the checked binding's own value is consulted too.
+///
+/// A lens of another module (`Lib.lens`, raggedLensExtent) was resolved where
+/// that module wrote it.
+let resolveRaggedLensSource (env: TypeEnv) (lengths: IRExpr) : RaggedLensSource =
+    let allInts (xs: int64 option list) =
+        if not xs.IsEmpty && List.forall Option.isSome xs
+        then Some (xs |> List.map Option.get) else None
+    let ofStaticValue (sv: StaticEval.StaticValue) =
+        match sv with
+        | StaticEval.SVTuple comps ->
+            comps |> List.map (function StaticEval.SVInt v -> Some v | _ -> None) |> allInts
+        | _ -> None
+    // The checked value of a plain `let`. A negative entry resolves rather
+    // than falling through to RlRuntime: a negative row length is nonsense,
+    // and reporting it as "the lens disagrees with the literal" beats "the
+    // lens is not compile-time", which sends the reader after the wrong fix.
+    let rec ofTypedValue (te: TypedExpr) =
+        match te.Kind with
+        // Explicit array casts retain a checked value boundary. A materialized
+        // integer literal underneath is still a compile-time lens.
+        | TExprCompute inner -> ofTypedValue inner
+        | TExprArrayLit (rows, _) ->
+            rows
+            |> List.map (fun e ->
+                match e.Kind with
+                | TExprLit (LitInt v) -> Some v
+                | TNegIntLit v -> Some (-v)
+                | _ -> None)
+            |> allInts
+        | _ -> None
+    match lengths with
+    | IRParam (name, _, _) when env.Shared.ModuleLenses.ContainsKey name ->
+        (match env.Shared.ModuleLenses[name] with
+         | Some vs -> RlStatic vs
+         | None -> RlRuntime)
+    // A synthesized (`__`-prefixed) or unresolved (`?`) name is not a lens
+    // anyone wrote: the inline and opaque ragged forms both land there.
+    | IRParam (name, _, _) when name <> "?" && not (name.StartsWith "__") ->
+        match Map.tryFind name env.StaticValues |> Option.bind ofStaticValue with
+        | Some vs -> RlStatic vs
+        | None ->
+            match lookupVar name env |> Option.bind (_.TypedValue) |> Option.bind ofTypedValue with
+            | Some vs -> RlStatic vs
+            | None -> RlRuntime
+    | _ -> RlRuntime
+
+/// The lengths reference of a written `RaggedIdx<lens>`. A lens that is a
+/// binding of a module other than the program's main one is spelled through the
+/// module (`Lib.lens`) and resolved here (SharedTables.ModuleLenses): the type
+/// may be used where that name means nothing, or another array.
+let private raggedLensExtent (env: TypeEnv) (lengths: Expr) : IRExpr =
+    let extent = lowerExtentExpr env lengths
+    match env.ModuleQualifier, extent, lengths.Kind with
+    | Some home, IRParam (name, d, ty), ExprKind.ExprVar n
+            when name = n
+                 && (match lookupVar n env with
+                     | Some v -> not env.InCallableBody || (match Map.tryFind n env.OuterScope with Some o -> o.VarId = v.VarId | None -> false)
+                     | None -> false) ->
+        let qualified = $"{home}.{n}"
+        env.Shared.ModuleLenses[qualified] <- (match resolveRaggedLensSource env extent with RlStatic vs -> Some vs | RlRuntime -> None)
+        IRParam (qualified, d, ty)
+    | _ -> extent
 
 // 4. AST TypeExpr -> IRType (with extent preservation)
 
@@ -391,21 +492,30 @@ let isDeclaredArrayAlias (env: TypeEnv) (name: string) : bool =
     | Some (TDIAlias t) -> (match t with ArrayElem _ -> true | _ -> false)
     | _ -> false
 
+/// The environment an index alias's body means something in: the one it was
+/// declared in (SharedTables.IndexAliasHomes). An axis a provider minted has none.
+let aliasHome (env: TypeEnv) (ident: string) : TypeEnv =
+    match env.Shared.IndexAliasHomes.TryGetValue ident with
+    | true, home -> home
+    | _ -> env
+
 /// Products associate in their written order. Expand a named subproduct
 /// before computing the tag, the subscript arity or the induction pattern.
-let productFactors env factors =
-    let rec expand seen ty =
+/// Each factor comes with the environment it is written in: a named
+/// subproduct's are its alias's (aliasHome).
+let productFactors env factors : (TypeEnv * TypeExpr) list =
+    let rec expand env seen ty =
         match ty with
-        | TyProduct xs -> List.collect (expand seen) xs
+        | TyProduct xs -> List.collect (expand env seen) xs
         | TyNamed (n, []) ->
             match lookupTypeDef n env with
-            | Some (TDIIndexType (_, _, TyProduct xs)) ->
-                if Set.contains n seen then
+            | Some (TDIIndexType (ident, _, TyProduct xs)) ->
+                if Set.contains ident seen then
                     raise (TypeErrorRaised (IndexTypeErr $"cyclic product factor '{n}'", None))
-                List.collect (expand (Set.add n seen)) xs
-            | _ -> [ty]
-        | _ -> [ty]
-    List.collect (expand Set.empty) factors
+                List.collect (expand (aliasHome env ident) (Set.add ident seen)) xs
+            | _ -> [(env, ty)]
+        | _ -> [(env, ty)]
+    List.collect (expand env Set.empty) factors
 
 let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
     match ty with
@@ -1057,14 +1167,14 @@ and productFrameIndexRecord env (id: IRId) (rank: int) (symmetry: SymmetryClass)
                             (factorTys: TypeExpr list) : IRIndexType =
     let factorTys = productFactors env factorTys
     if symmetry = SymNone && rank = 1 then
-        for ty in factorTys do
+        for (home, ty) in factorTys do
             match ty with
             | TyNamed (n, []) ->
-                match lookupTypeDef n env with
+                match lookupTypeDef n home with
                 | Some (TDIIndexType _) | Some (TDIEnumIdx _) -> ()
                 | _ -> raise (TypeErrorRaised (IndexTypeErr $"expected an index type for product factor '{n}'", None))
             | _ -> ()
-    let factors = factorTys |> List.map (lowerIndexType env 0)
+    let factors = factorTys |> List.map (fun (home, ty) -> lowerIndexType home 0 ty)
     let admissible (r: IRIndexType) =
         r.Rank = 1 && r.Symmetry = SymNone && List.isEmpty r.Dependencies
         && (match r.IxKind with
@@ -1249,7 +1359,7 @@ and lowerIndexType env (_position: int) (ty: TypeExpr) : IRIndexType =
         // gets the correct rank. The structural tag `__raggedidx` is preserved
         // so codegen predicates (isRaggedArrayType etc.) keep detecting the
         // ragged form through alias indirection.
-        let lengthsIR = lowerExtentExpr env lengthsExpr
+        let lengthsIR = raggedLensExtent env lengthsExpr
         { Id = id; Rank = 1; Extent = IRRaggedLookup lengthsIR
           Symmetry = SymNone; Tag = Some "__raggedidx"; IxKind = IxKRagged
           Kind = SDimension; Dependencies = [] }
@@ -1587,7 +1697,7 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
         // least one prior index. The malformedness check happens at the
         // TyArray level (see lowerTypeExpr), not here, since this function
         // doesn't see the surrounding context.
-        let lengthsIR = lowerExtentExpr env lengthsExpr
+        let lengthsIR = raggedLensExtent env lengthsExpr
         [{
             Id = env.Shared.Builder.FreshId()
             Rank = 1
@@ -1614,7 +1724,7 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
         }]
     | TyProduct factors ->
         productFrameIndexRecord env (env.Shared.Builder.FreshId()) 1 SymNone factors |> ignore
-        productFactors env factors |> List.mapi (fun i t -> lowerIndexType env (position + i) t)
+        productFactors env factors |> List.mapi (fun i (home, t) -> lowerIndexType home (position + i) t)
     | TyNamed (n, _) ->
         // DepIdx aliases: recurse on the stored body so the multi-record
         // expansion (outer + inner, linked by Dependencies) runs at the use
@@ -1623,12 +1733,10 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
         // DepIdx. Other aliases are structurally one record and skip
         // recursion deliberately: the alias name is baked into the stored
         // idx's Tag (nominative identity for ETIndexRef foreign keys), and
-        // re-walking would lose it. Chained aliases (`type B = A` where
-        // `type A = DepIdx<...>`) are not handled: registerTypeDecl routes
-        // that to TDIAlias, not TDIIndexType.
+        // re-walking would lose it.
         match lookupTypeDef n env with
-        | Some (TDIIndexType (_, _, ((TyProduct _ | TyDepIdx _) as body))) ->
-            lowerIndexTypeList env position body
+        | Some (TDIIndexType (ident, _, ((TyProduct _ | TyDepIdx _) as body))) ->
+            lowerIndexTypeList (aliasHome env ident) position body
         | _ ->
             [lowerIndexType env position ty]
     | _ -> [lowerIndexType env position ty]
@@ -1944,6 +2052,21 @@ let private zipHeadClash (arrayTypes: IRArrayType list) : TypeError option =
                                         (axisSplitSuffix h0 h)))
                             else None)
 
+/// `indexShapesAgree` for the operands of a multi-axis zip: a dense axis whose length only
+/// the run knows (a `T^2` parameter's, minted or abstract) may agree with any other of its
+/// kind and tag. The walk compares the two lengths before it starts (BL8011), as it does for
+/// rank-1 operands, whose rule (`zipHeadClash`) compares literal lengths only.
+let private indexShapesMayAgree (xs: IRIndexType list) (ys: IRIndexType list) : bool =
+    let knownAtRunTime (ix: IRIndexType) =
+        match ix.Extent with
+        | IRParam (n, _, _) -> n = "?" || (n.StartsWith "__" && n.Contains "_inferred_n")
+        | _ -> false
+    let mayAgree (a: IRIndexType) (b: IRIndexType) =
+        indexRecordsAgree a b
+        || (isPlainDenseIx a && isPlainDenseIx b && (knownAtRunTime a || knownAtRunTime b)
+            && indexRecordsAgree { a with Extent = b.Extent } b)
+    xs.Length = ys.Length && List.forall2 mayAgree xs ys
+
 /// Shared iteration records for a zip co-iteration, from the operands' array
 /// types. Single-record operands (dense rank-1, packed symmetric) co-iterate
 /// the FIRST operand's record, and every other operand's head record must
@@ -2001,7 +2124,7 @@ let zipSharedRecords (arrayTypes: IRArrayType list) : Result<IRIndexType list, T
                      + "and the lower-rank operand has no cells on the extra axes. To pair each row of the higher-rank operand with one cell of the lower-rank one, "
                      + "iterate the shared leading axis and read both: `method_for(range<I>) <@> lambda(i) -> A(i) + t(i)`."))
             else Ok (if minRank > 0 then [shape0.Head] else [])
-        elif not (rest |> List.forall (fun at -> indexShapesAgree at.IndexTypes shape0)) then
+        elif not (rest |> List.forall (fun at -> indexShapesMayAgree at.IndexTypes shape0)) then
             Error (IndexSpaceErr (multiAxisShapeClash shape0 rest))
         elif isGroupedRaggedShape shape0 then
             // All operands grouped: the ragged member axis is NOT a product
@@ -2071,7 +2194,7 @@ let haloSlotsOf (env: TypeEnv) (innerTy: TypeExpr) (offsetsExpr: Expr) : TypeRes
             // emitter looks the runs up by (docs/plans/structural/07 §2.3).
             let innerName =
                 match innerTy with
-                | TyNamed (n, []) when Map.containsKey n env.Segmentations -> n
+                | TyNamed (n, []) when (segmentationOf env n).IsSome -> fst (segmentationOf env n).Value
                 | _ ->
                     match inner.Tag with
                     | Some n when not (n.StartsWith("__")) -> n
@@ -2117,71 +2240,3 @@ let haloSlotsOf (env: TypeEnv) (innerTy: TypeExpr) (offsetsExpr: Expr) : TypeRes
         | _ -> Error (HaloFormErr "halo<...>: offsets must be a compile-time array of integer literals, e.g. [-1, 0, 1]")
 
 
-// ---------------------------------------------------------------------------
-// Closed-RaggedIdx lens resolution
-// ---------------------------------------------------------------------------
-
-/// The two ways a closed `RaggedIdx<lens>` can name its per-row lengths,
-/// split the way `resolveSparseKeysSource` splits SparseIdx's keys: a lens
-/// whose values the compiler can hold (`RlStatic`), and one that exists only
-/// once the program runs (`RlRuntime`).
-///
-/// Unlike SparseIdx the verdict is NOT stored in the IR. `IRRaggedLookup`'s
-/// payload has no consumer in CodeGen*/Interp -- ragged construction bakes
-/// its `_lens`/`_offsets` companions from the LITERAL's own nesting -- and
-/// putting the resolved values into the index record's `Extent` would change
-/// index-type IDENTITY: two separate lens bindings holding equal values would
-/// start unifying. So the resolution stays on demand, at the one seam that
-/// has something to check a lens against.
-type RaggedLensSource =
-    | RlStatic of int64 list
-    | RlRuntime
-
-/// Resolve the lengths reference of a closed `RaggedIdx<lens>` -- the IRExpr
-/// inside its `IRRaggedLookup` extent. `lowerExtentExpr` leaves that as the
-/// bare NAME (`IRParam (name, ...)`): an array-valued lens folds to no
-/// integer, so both of its constant-folding tiers are skipped.
-///
-/// Two static sources, and the second is the load-bearing one. A `let static`
-/// entry in `StaticValues` is the branch resolveSparseKeysSource's Ok side
-/// takes, but a lens is conventionally a plain `let` (every closed-lens site
-/// in the corpus spells it that way) and a plain `let` never reaches
-/// StaticValues -- so the checked binding's own value is consulted too.
-let resolveRaggedLensSource (env: TypeEnv) (lengths: IRExpr) : RaggedLensSource =
-    let allInts (xs: int64 option list) =
-        if not xs.IsEmpty && List.forall Option.isSome xs
-        then Some (xs |> List.map Option.get) else None
-    let ofStaticValue (sv: StaticEval.StaticValue) =
-        match sv with
-        | StaticEval.SVTuple comps ->
-            comps |> List.map (function StaticEval.SVInt v -> Some v | _ -> None) |> allInts
-        | _ -> None
-    // The checked value of a plain `let`. A negative entry resolves rather
-    // than falling through to RlRuntime: a negative row length is nonsense,
-    // and reporting it as "the lens disagrees with the literal" beats "the
-    // lens is not compile-time", which sends the reader after the wrong fix.
-    let rec ofTypedValue (te: TypedExpr) =
-        match te.Kind with
-        // Explicit array casts retain a checked value boundary. A materialized
-        // integer literal underneath is still a compile-time lens.
-        | TExprCompute inner -> ofTypedValue inner
-        | TExprArrayLit (rows, _) ->
-            rows
-            |> List.map (fun e ->
-                match e.Kind with
-                | TExprLit (LitInt v) -> Some v
-                | TNegIntLit v -> Some (-v)
-                | _ -> None)
-            |> allInts
-        | _ -> None
-    match lengths with
-    // A synthesized (`__`-prefixed) or unresolved (`?`) name is not a lens
-    // anyone wrote: the inline and opaque ragged forms both land there.
-    | IRParam (name, _, _) when name <> "?" && not (name.StartsWith "__") ->
-        match Map.tryFind name env.StaticValues |> Option.bind ofStaticValue with
-        | Some vs -> RlStatic vs
-        | None ->
-            match lookupVar name env |> Option.bind (_.TypedValue) |> Option.bind ofTypedValue with
-            | Some vs -> RlStatic vs
-            | None -> RlRuntime
-    | _ -> RlRuntime

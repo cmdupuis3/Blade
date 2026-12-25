@@ -1,0 +1,8 @@
+// TEST: The Pairs Of A Dependent Index As A Constrained Domain
+// What the refusal of 1333 says to write.
+let static n = 4
+static struct Pairs { i: Int64 in 0 .. n, j: Int64 in 0 .. n } where i + j < n
+let s = reduce(method_for(range<Pairs>) <@> lambda(i, j) -> i * 10 + j, (+))
+let k = reduce(method_for(range<Pairs>) <@> lambda(i, j) -> 1, (+))
+// EXPECT: s = 110
+// EXPECT: k = 10

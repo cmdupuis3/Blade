@@ -1,0 +1,5 @@
+// TEST: A constructor payload of an unknown type (rejects)
+// ERROR: BL2012
+// ERROR-CONTAINS: `Nope`
+type V = One : Nope | Two
+let x = 1

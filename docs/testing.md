@@ -76,6 +76,8 @@ One program per file, in the folder of its subject. The files are found, not lis
   `blade run --print-form test`. A test that pins nothing must say why, with `// NOPINS:`.
 - A warning must be pinned, and a pinned warning must appear. When you fix a false warning, remove its
   pin in the same change.
+- A line that starts with `internal:` on the compiler's stderr fails the test that printed it, whatever
+  the program prints. One printed outside a test fails the run, in a block of its own, "Compiler stderr".
 - Values are compared to 1e-9 relative, with fast folds on. For a value that nearly cancels, use whole
   numbers. Do not loosen a pin.
 - A test that stops with an error pins one failure. Which of two failures is reported first is not

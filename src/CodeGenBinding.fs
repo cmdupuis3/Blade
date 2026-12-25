@@ -932,7 +932,12 @@ let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilde
         match stripUnits binding.Type, stagedArrayType ctx binding.Value with
         | ArrayElem _, _ | _, None -> binding
         | _, Some t -> { binding with Type = t }
-    let (ctx, binding) = nameProjectedMembers ctx binding builder
+    // (`let v = t[0]` itself is genTupleProjBinding's)
+    let (ctx, binding) =
+        if binding.Value.IsIRTupleProj then (ctx, binding)
+        else
+            let (named, value) = nameProjectedMembers ctx builder binding.Value
+            (named, { binding with Value = value })
     let (startCode, ctx, binding) = forceStatementStart ctx binding builder
     let (code, ctx') =
         withLoopLength (fun id -> Map.tryFind id ctx.DeferredComputations) binding.Value (fun () -> genBindingDispatch ctx binding builder)
@@ -954,9 +959,9 @@ let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilde
 /// A member of a deferred tuple IS that computation (formalism 10.2), and the tuple has no
 /// C++ object: a projection inside a value (`t[0] |> compute`, `reduce(t[1], (+))`) reads
 /// the member by its name. A member written in place gets one here, at its first such use.
-/// `let v = t[0]` itself is genTupleProjBinding's.
-and nameProjectedMembers (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) : CodeGenContext * IRBinding =
-    if binding.Value.IsIRTupleProj || not (ctx.DeferredComputations |> Map.exists (fun _ d -> d.IsIRTuple)) then (ctx, binding)
+/// Asked at module level (genBinding) and of every statement of a body (genFuncBodyScoped).
+and nameProjectedMembers (ctx: CodeGenContext) (builder: IRBuilder) (value: IRExpr) : CodeGenContext * IRExpr =
+    if not (ctx.DeferredComputations |> Map.exists (fun _ d -> d.IsIRTuple)) then (ctx, value)
     else
     let isTuple (e: IRExpr) = match stripUnits (typeOf e) with IRTTuple _ -> true | _ -> false
     let memberOf (ctx: CodeGenContext) (e: IRExpr) =
@@ -979,14 +984,12 @@ and nameProjectedMembers (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
                         withName.DeferredComputations
                         |> Map.add fresh es[i]
                         |> Map.add id (IRTuple (es |> List.mapi (fun j e -> if j = i then IRVar (fresh, ty) else e))) }
-        | _ -> ()) binding.Value
+        | _ -> ()) value
     let ctx = named
-    let value =
-        binding.Value |> mapIRExpr (fun e ->
-            match memberOf ctx e with
-            | Some (_, es, i) -> es[i]
-            | None -> e)
-    (ctx, { binding with Value = value })
+    (ctx, value |> mapIRExpr (fun e ->
+        match memberOf ctx e with
+        | Some (_, es, i) -> es[i]
+        | None -> e))
 
 /// THE STATEMENT PRE-PASS OF THE WHOLE-VALUE FORMS. Every emitter of
 /// genBindingDispatch that renders a part of its value through exprToCpp names
@@ -4546,7 +4549,7 @@ and genCompoundInitBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: 
                  // rank 1: gather by kept position; rank >= 2: scatter present
                  // leading cells (row-major prefix-popcount)
                  compactScatter { Ind = ind; Name = name; IdxName = idxName; ScalarTrail = trailTerms.IsEmpty; Rank1 = rank1 }
-                 $$"""{{ind}}nested_array_utilities::Compound<{{elemCpp}}, {{leadRank}}> {{name}} { {{name}}_compact, {{idxName}}, {{name}}_trail };""" ]
+                 $$"""{{ind}}nested_array_utilities::Compound<{{elemCpp}}, {{leadRank}}{{tabulatedTrailArg trailingDimCount}}> {{name}} { {{name}}_compact, {{idxName}}, {{name}}_trail{{tabulatedTrailInit trailTerms}} };""" ]
          // Owns BOTH the compact buffer and the freshly built index. (BL6002
          // restricts compound() to top-level lets today, where the empty
          // scope stack makes this a no-op -- registered anyway so a future
@@ -5078,7 +5081,7 @@ and genSparseInitBinding (ctx: CodeGenContext) (binding: IRBinding) : string lis
                  $"{ind}{elemCpp}* {name}_valpool = nested_array_utilities::pool_base({valuesName}.data);"
                  $"{ind}{elemCpp}* {name}_compact = new {elemCpp}[{idxName}->cardinality * {name}_trail];"
                  $"{ind}for (size_t __r = 0; __r < {idxName}->cardinality * {name}_trail; __r++) {name}_compact[__r] = {name}_valpool[__r];"
-                 $$"""{{ind}}nested_array_utilities::Sparse<{{elemCpp}}, {{leadRank}}> {{name}} { {{name}}_compact, {{idxName}}, {{name}}_trail };""" ]
+                 $$"""{{ind}}nested_array_utilities::Sparse<{{elemCpp}}, {{leadRank}}{{tabulatedTrailArg trailingDimCount}}> {{name}} { {{name}}_compact, {{idxName}}, {{name}}_trail{{tabulatedTrailInit trailTerms}} };""" ]
          // Owns BOTH the compact buffer and the freshly built index.
          registerShapedAlloc name "deallocate_sparse" name
          (lines, addVarName binding.Id name ctx)
@@ -5283,6 +5286,25 @@ and memoStoreInto (ind: string) (slot: MemoSlot) (src: string) (names: Map<IRId,
         @ (match owned with Some o -> [ $"{ind}delete[] {o};" ] | None -> [])
     | _ -> Blade.Failure.internalError "C++ emitter (private memo)" "a compact slot type with no stored-copy form"
 
+/// A deep copy of a filled slot under the C++ name `name`, owned by the body.
+and memoCopyLines (ctx: CodeGenContext) (builder: IRBuilder) (slot: MemoSlot) (name: string) : string list =
+    let ind = indentStr ctx
+    let slotRef = builder.FreshId()
+    match materializeArrayCopyForm emptySubst (Map.add slotRef slot.Slot ctx.VarNames) name slot.Elem (IRVar (slotRef, slot.Type)) with
+    | Some (stmts, allocs) ->
+        registerMaterializedAllocs allocs
+        [ $"{ind}// private-memo v1: `{slot.Plan.MapName}` read through a copy of its slot (the value escapes here)" ]
+        @ (stmts |> List.map (fun s -> ind + s))
+    | None -> Blade.Failure.unreachable "C++ emitter (private memo)" "a dense slot type with no copy form"
+
+/// `let c = g |> compute` in a function the memo of g serves: the slot, filled if it is
+/// not yet, copied into an array of c's own.
+and memoSlotCopy (ctx: CodeGenContext) (builder: IRBuilder) (slot: MemoSlot) (srcId: IRId) (name: string) : string list =
+    let fill = if slot.Eager then [] else memoFillLines ctx builder slot srcId
+    let copy = memoCopyLines ctx builder slot name
+    noteDeferredStored srcId
+    fill @ copy
+
 /// A PRIVATE FORCE SERVED BY THE MEMO (forceDeferredArrayInput's memo arm): the
 /// slot is filled if it is not yet, then the use's holder -- under the name the
 /// private force would declare -- reads it IN PLACE (a wrapper over the slot's
@@ -5306,13 +5328,7 @@ and memoServedForce (ctx: CodeGenContext) (builder: IRBuilder) (slot: MemoSlot) 
         | _ -> true
     let holder =
         if copy then
-            let slotRef = builder.FreshId()
-            match materializeArrayCopyForm emptySubst (Map.add slotRef slot.Slot ctx.VarNames) srcName slot.Elem (IRVar (slotRef, ty)) with
-            | Some (stmts, allocs) ->
-                registerMaterializedAllocs allocs
-                [ $"{ind}// private-memo v1: `{slot.Plan.MapName}` read through a copy of its slot (the value escapes here)" ]
-                @ (stmts |> List.map (fun s -> ind + s))
-            | None -> Blade.Failure.unreachable "C++ emitter (private memo)" "a dense slot type with no copy form"
+            memoCopyLines ctx builder slot srcName
         else
             [ $"{ind}{slot.CppType} {srcName} = {slot.Slot};  // private-memo v1: `{slot.Plan.MapName}` read in place from its slot" ]
     noteDeferredStored srcId
@@ -7751,8 +7767,17 @@ and private genReduceOverInlineCall (ctx: CodeGenContext) (binding: IRBinding) (
     let ty = inferExprType arrExpr
     let callLine = $"{ind}auto {cname} = {exprToCppCtx ctx arrExpr};"
     let (lines, ctx') = genReduceBinding ctx binding builder (IRParam (cname, 0, ty)) kernelExpr initExpr
+    // (an array the call may have handed back is told from a new one right after it,
+    // gap G964)
+    let (flag, mayBeNewFrees) =
+        match mayBeNewCall arrExpr with
+        | Some _ when not (exprMayRetain (IRReduce (arrExpr, kernelExpr, initExpr))) ->
+            let (flag, frees) = callArrayFrees (exprToCppCtx ctx) arrExpr cname
+            ([ ind + flag.TrimStart() ], [ ind + frees.TrimStart() ])
+        | _ -> ([], [])
     let free =
         match arrExpr, stripUnits ty with
+        | _ when not mayBeNewFrees.IsEmpty -> mayBeNewFrees
         | IRApp (f, _, _), ArrayElem at
                 when freshReturnOf f = FreshPool && isFreeableSparseArrayType at
                      && not (exprMayRetain (IRReduce (arrExpr, kernelExpr, initExpr))) ->
@@ -7766,7 +7791,7 @@ and private genReduceOverInlineCall (ctx: CodeGenContext) (binding: IRBinding) (
             [ $"{ind}deallocate<typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr>({cname}.data, {cname}.extents);" ]
             @ (if returnsOwnTable f then [ $"{ind}delete[] {cname}.extents;" ] else [])
         | _ -> []
-    ([ callLine ] @ lines @ free, ctx')
+    ([ callLine ] @ flag @ lines @ free, ctx')
 
 /// genReduceBindingInner's STREAMED fold over a rank-1 `.stream` variable (its comment is at the call):
 /// None when the operand is not streamed.

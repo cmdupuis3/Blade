@@ -1088,6 +1088,21 @@ let specializeHMFunction (derived: Map<int, (int * DerivedKind) list>) (func: IR
     // via `varIdRemap`/`bindings`, body's IRVar refs via the combined map.
     // The original lambda stays in module.Functions unchanged.
     let origParamIds = func.Params |> List.map _.VarId |> Set.ofList
+    // A NESTED FUNCTION BELONGS TO THIS INSTANCE when it captures one of this
+    // function's parameters, a value typed at one of its variables, or another
+    // nested function that does (`m(z) = n(z)` over `n(z) = z + q`): applied or
+    // not, it is cloned, once per instance. A clone whose OWN variables are still
+    // open is a generic function like any other: its calls specialize it
+    // (monomorphizeHMFunctions adds it to the generic functions).
+    let ownVars =
+        func.Params |> List.fold (fun s p -> Set.union s (collectInferIds p.Type)) (keyBindings |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
+    let rec ofThisInstance (seen: Set<IRId>) (c: IRCallable) : bool =
+        let mentions (t: IRType) = not (Set.isEmpty (Set.intersect ownVars (collectInferIds t)))
+        c.Id <> func.Id
+        && (c.Captures |> List.exists (fun cap ->
+                origParamIds.Contains cap.Id || mentions cap.Type
+                || (not (seen.Contains cap.Id)
+                    && Map.tryFind cap.Id callables |> Option.exists (ofThisInstance (seen.Add cap.Id)))))
     let lambdaClones = System.Collections.Generic.Dictionary<IRId, IRCallable>()
     // Ids applied directly in a body (heads of IRApp). These go through the
     // module-level call-site rewrite + memoized spec path, so we must NOT
@@ -1131,7 +1146,7 @@ let specializeHMFunction (derived: Map<int, (int * DerivedKind) list>) (func: IR
     let needsClone (appliedIds: System.Collections.Generic.HashSet<IRId>)
                    (valueRefIds: System.Collections.Generic.HashSet<IRId>)
                    (enclosingRemap: Map<IRId, IRId>) (c: IRCallable) : bool =
-        // (a) closures capturing one of this function's params, or (b)
+        // (a) closures of this instance (ofThisInstance), or (b)
         // HM-polymorphic callables referenced as first-class values (e.g. an
         // operator-section lambda passed as a `reduce` kernel): the
         // module-level pass drops every un-applied HM function, so without a
@@ -1145,7 +1160,7 @@ let specializeHMFunction (derived: Map<int, (int * DerivedKind) list>) (func: IR
                       (collectInferIds c.RetType)
         let viaValueRef =
             valueRefIds.Contains c.Id && (sigVars |> Set.forall (fun v -> not (bindings.ContainsKey v)))
-        (c.Captures |> List.exists (fun cap -> Set.contains cap.Id origParamIds))
+        ofThisInstance (Set.singleton c.Id) c
         // (c) closures capturing a PARAMETER of an enclosing lambda that was
         // itself cloned, i.e. rebound under a fresh id (`enclosingRemap`, see
         // the worklist below). Without a clone the inner closure, which is
@@ -1351,11 +1366,14 @@ let monomorphizeHMFunctions (derived: Map<int, (int * DerivedKind) list>) (modul
     // kernel `lambda(x) -> hmHelper(x)` whose params are concrete but whose
     // return echoes the helper's abstract return) stay in newFunctions, where
     // their body is call-site-rewritten and their return type substituted.
-    let hmFuncs = modul.Functions |> List.filter hasTypeVarsInParams
-    if hmFuncs.IsEmpty then modul
+    let declaredHmFuncs = modul.Functions |> List.filter hasTypeVarsInParams
+    if declaredHmFuncs.IsEmpty then modul
     else
-    let hmFuncMap = hmFuncs |> List.map (fun f -> (f.Id, f)) |> Map.ofList
-    let hmFuncIdSet = hmFuncs |> List.map _.Id |> Set.ofList
+    // The generic functions of the program: the declared ones, and the clones of
+    // nested functions an instance of their enclosing function made that are
+    // generic in variables of their own (specializeHMFunction, ofThisInstance).
+    let genericFuncs = System.Collections.Generic.List<IRFuncDef>(declaredHmFuncs)
+    let mutable genericMap = declaredHmFuncs |> List.map (fun f -> (f.Id, f)) |> Map.ofList
 
     // 2. Iterate to fixpoint: each round inspects the original module's
     //    expressions AND earlier-round spec bodies (an HM call's arg types
@@ -1386,6 +1404,7 @@ let monomorphizeHMFunctions (derived: Map<int, (int * DerivedKind) list>) (modul
     while changed && iterationGuard < MAX_ITERATIONS do
         changed <- false
         iterationGuard <- iterationGuard + 1
+        let hmFuncMap = genericMap
 
         // Sources of call sites: original module + already-generated specs.
         // Spec bodies need scanning because an outer spec's body, after type
@@ -1464,7 +1483,7 @@ let monomorphizeHMFunctions (derived: Map<int, (int * DerivedKind) list>) (modul
             if allConcrete && paramVarsCovered && not (Map.containsKey key specMap) then
                 let bindingMap = sortedBindings |> Map.ofList
                 let availableCallables =
-                    modul.Functions @ (lambdaClones |> List.ofSeq)
+                    modul.Functions @ (genericFuncs |> List.ofSeq) @ (lambdaClones |> List.ofSeq)
                     |> List.map (fun f -> (f.Id, f))
                     |> Map.ofList
                 // A RESULT variable no parameter mentions (the real counterpart of the element, abs(x) over x: T,
@@ -1493,14 +1512,22 @@ let monomorphizeHMFunctions (derived: Map<int, (int * DerivedKind) list>) (modul
                         learned
                 let (spec, clones) = specializeHMFunction derived origFunc bindingMap builder availableCallables
                 specMap <- Map.add key spec specMap
-                lambdaClones.AddRange(clones)
+                let genericClones, plainClones = clones |> List.partition hasTypeVarsInParams
+                lambdaClones.AddRange(plainClones)
+                genericFuncs.AddRange(genericClones)
+                for c in genericClones do genericMap <- Map.add c.Id c genericMap
                 // Both the spec and every lambda it cloned belong at the
                 // ORIGIN's program point: the spec replaces calls the origin
                 // served, and the clones are referenced only from the spec.
-                derivedOrigins <- Map.add spec.Id origFunc.Id derivedOrigins
+                // (The origin of a generic clone's instance is the clone's own.)
+                let origin = Map.tryFind origFunc.Id derivedOrigins |> Option.defaultValue origFunc.Id
+                derivedOrigins <- Map.add spec.Id origin derivedOrigins
                 for c in clones do
-                    derivedOrigins <- Map.add c.Id origFunc.Id derivedOrigins
+                    derivedOrigins <- Map.add c.Id origin derivedOrigins
                 changed <- true
+    let hmFuncs = List.ofSeq genericFuncs
+    let hmFuncMap = genericMap
+    let hmFuncIdSet = hmFuncs |> List.map _.Id |> Set.ofList
 
     // The declaration a call being rewritten sits in, for the span of an
     // arity-decided result's refusal (arityResultClash).
@@ -1815,28 +1842,56 @@ let monomorphizeHMFunctions (derived: Map<int, (int * DerivedKind) list>) (modul
     // choose(z) = if big then ..`, a kernel or lambda calling `choose`) captured
     // the abstract original, which is gone: its body now calls instances. What it
     // must hand them is what THEY capture (`big`), so each such capture is
-    // replaced by the captures of the instances the body names, transitively.
+    // replaced by the captures of the instances the body names, transitively. The same
+    // for a clone that captured a nested function cloned with it: its body names the
+    // clone.
     let repairCaptures : IRFuncDef -> IRFuncDef =
         let rescued = rescuedHmFuncs |> List.map _.Id |> Set.ofList
         let replaced = Set.difference hmFuncIdSet rescued
-        let specById = specFuncs |> List.map (fun s -> (s.Id, s)) |> Map.ofList
+        let instanceById = specFuncs @ cloneFuncs |> List.map (fun s -> (s.Id, s)) |> Map.ofList
+        let functionIds = modul.Functions |> List.map _.Id |> Set.ofList
+        let stale (f: IRFuncDef) =
+            let named = lazy (collectVarRefsIR f.Body)
+            fun (c: CaptureInfo) ->
+                replaced.Contains c.Id
+                || (instanceById.ContainsKey f.Id && functionIds.Contains c.Id && not (named.Value.Contains c.Id))
         let rec capturesOf (seen: Set<IRId>) (body: IRExpr) : CaptureInfo list =
             StackGuard.check "generic captures" Blade.Ast.noSpan
             collectVarRefsIR body |> Set.toList |> List.collect (fun id ->
-                match Map.tryFind id specById with
+                match Map.tryFind id instanceById with
                 | Some s when not (seen.Contains id) ->
-                    (s.Captures |> List.filter (fun c -> not (replaced.Contains c.Id))) @ capturesOf (seen.Add id) s.Body
+                    (s.Captures |> List.filter (stale s >> not)) @ capturesOf (seen.Add id) s.Body
                 | _ -> [])
         fun f ->
-            if not (f.Captures |> List.exists (fun c -> replaced.Contains c.Id)) then f
+            let stale = stale f
+            if not (f.Captures |> List.exists stale) then f
             else
                 let own = f.Params |> List.map _.VarId |> Set.ofList
-                let kept = f.Captures |> List.filter (fun c -> not (replaced.Contains c.Id))
+                let kept = f.Captures |> List.filter (stale >> not)
                 let gained = capturesOf (Set.singleton f.Id) f.Body |> List.filter (fun c -> not (own.Contains c.Id))
                 { f with Captures = kept @ gained |> List.distinctBy _.Id }
 
+    // What only the generic ORIGINAL of an enclosing function reaches goes with it. The
+    // original's body calls its nested functions too, at the types it wrote (`m(1)`), so
+    // instances of them are made that no instance of the enclosing function names, and
+    // they read the original's own parameter. A callable that captures is reachable only
+    // from inside the scope it captures from.
+    let functions =
+        let all = newFunctions @ rescuedHmFuncs @ specFuncs @ cloneFuncs |> List.map repairCaptures
+        let byId = all |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+        let reached = System.Collections.Generic.HashSet<IRId>()
+        let pending = System.Collections.Generic.Queue<IRId>()
+        let reach (ids: Set<IRId>) = for id in ids do if byId.ContainsKey id && reached.Add id then pending.Enqueue id
+        for b in newBindings do reach (collectVarRefsIR b.Value)
+        for f in all do if f.Captures.IsEmpty then reach (Set.singleton f.Id)
+        while pending.Count > 0 do
+            let f = byId[pending.Dequeue()]
+            reach (collectVarRefsIR f.Body)
+            for c in f.Captures do reach (Set.singleton c.Id)
+        all |> List.filter (fun f -> reached.Contains f.Id)
+
     { modul with
-        Functions = newFunctions @ rescuedHmFuncs @ specFuncs @ cloneFuncs |> List.map repairCaptures
+        Functions = functions
         Bindings = newBindings
         DerivedFuncOrigins =
             derivedOrigins
@@ -3524,7 +3579,8 @@ let rec private abRewrite (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
 let private abFuseRoundedCasts (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
     match e with
     | IRUnaryOp ((IRCast _ as c), (IRUnaryOp ((IRMath ("floor" | "ceil") as r), x))) ->
-        (match abOperandType x with
+        // (arithmetic over arrays, `Int64(floor(x * 1.5))`, is still raw here)
+        (match abOperandType x |> Option.orElseWith (fun () -> rawBinOpOperandType x) with
          | Some ((ArrayElem la) as xt) ->
              abLiftUnaryKernel ab c (fun v -> IRUnaryOp (c, IRUnaryOp (r, v))) x xt la
          | _ -> e)

@@ -207,6 +207,8 @@ type TypeModuleExport = {
     /// The module's variables those texts read, under the synthetic qualified
     /// name (`Lib'.lo`, TypeCheck.hiddenAliasOf). Every import binds them.
     HomeReads: Map<string, VarInfo>
+    /// The segmentations of the `Chunked` aliases it declares or imports, by identity.
+    Segmentations: Map<string, Segmentation>
     /// Static function ASTs from this module, imported alongside Variables so
     /// an importing module's eta-reduced DepIdx can inline a static function
     /// defined here (needs the body; TypeEnv-side StaticFunctions is the consumer).
@@ -300,6 +302,10 @@ type GenericObligation =
     /// Float64 array would type the Float64 sum Int64 (g++ refused the
     /// narrowing, BL9002; an Int32/Int64 mix wrapped silently).
     | GOElemAgree of var: int * other: int * op: string
+    /// The same between a variable and a type `other` already known: what a call hands a
+    /// nested function whose body reads a value of the declaration around it (`z + q` over
+    /// `n(z)`), or the target of a cast beside one.
+    | GOElemMeets of var: int * other: IRType * op: string
     /// The result of a generic call over the variable, which the body itself fixes to one element (`function rms(row:
     /// T^1) -> Float64 = sqrt(total(row))`, G454): the callee computes in the instance's element, so the instance's
     /// element must be that one.
@@ -532,8 +538,9 @@ type TypeEnv = {
     /// synthesis needs the bound EXPRESSIONS, so it resolves alias chains
     /// through this map instead. Populated by registerTypeDecl per `type X = ...`.
     SurfaceAliases: Map<string, TypeExpr>
-    /// Segmentations registered by `type A = Chunked<I, spec>`, by alias
-    /// (docs/plans/structural/07). Read by `segments(A)`.
+    /// Segmentations registered by `type A = Chunked<I, spec>`, by the alias's
+    /// IDENTITY (docs/plans/structural/07), an importer's with its exports.
+    /// Read by `segments(A)`, through segmentationOf.
     Segmentations: Map<string, Segmentation>
     /// Names declared `static struct` (the static-eligibility fence).
     /// Registration validates fields against StaticValue shapes and records
@@ -578,11 +585,17 @@ type TypeEnv = {
     /// declaration's own signature, as far as it has been resolved) -- not to
     /// a lambda annotation's `T^k` minted in the body, nor to another
     /// declaration's variable leaked through an unlinked call.
+    /// The declaration is the INNERMOST one: a NESTED function's (a block's
+    /// `function f(z) = ..`, or a block lambda read as one) while its body is
+    /// checked, the kernels in that body included.
     CurrentSignature: IRType list
-    /// The parameter types of the NESTED generic function whose own body is being
-    /// checked (a block's `function f(z) = ..`, or a block lambda read as one);
-    /// empty in any other lambda's body, and outside one.
-    NestedSignature: IRType list
+    /// The signatures of the declarations around that one, innermost first: a
+    /// nested function's body may name their parameters.
+    EnclosingSignatures: IRType list list
+    /// True in a NESTED function's own body, false again in a kernel written
+    /// there. Such a body is a lambda's in what it captures (`InLambdaBody`), and
+    /// a declaration's in how it is typed (`typesDeclarationBody`).
+    InNestedDeclaration: bool
     /// The program's shared tables: ONE object per program (SharedTables), never replaced by a copy.
     Shared: SharedTables
 }
@@ -799,6 +812,17 @@ and SharedTables() =
     /// object, so TypeLower.staticEnvOf finds the module a call must read (G617).
     /// By reference: two modules may declare equal texts. Shared by reference.
     member val StaticHomes : System.Collections.Generic.Dictionary<FunctionDecl, StaticEval.StaticEnv> = System.Collections.Generic.Dictionary<FunctionDecl, StaticEval.StaticEnv>(HashIdentity.Reference) with get
+    /// INDEX ALIAS identity -> the environment its body was written in. A
+    /// dependent or product alias (and an alias of an alias) is lowered from its
+    /// BODY at each use, so the names the body reads -- its module's statics,
+    /// static functions and index types -- are looked up there, never among
+    /// what the use's scope calls by them (TypeLower.aliasHome). Shared by
+    /// reference.
+    member val IndexAliasHomes : System.Collections.Generic.Dictionary<string, TypeEnv> = System.Collections.Generic.Dictionary<string, TypeEnv>() with get
+    /// The lengths array a `RaggedIdx<lens>` of a non-main module names, by its
+    /// qualified name -> its row lengths, None when only the run knows them
+    /// (TypeLower.raggedLensExtent). Shared by reference.
+    member val ModuleLenses : System.Collections.Generic.Dictionary<string, int64 list option> = System.Collections.Generic.Dictionary<string, int64 list option>() with get
     /// Function BINDER ID -> (name, pack parameter id, pack parameter name,
     /// every parameter id, typed body) of a PURE function with ONE `Poly`
     /// pack parameter: the pack bodies the claim witness unrolls when a pack
@@ -1224,7 +1248,8 @@ let emptyEnv () = {
     DenseAscription = false
     RandContextWidth = None
     CurrentSignature = []
-    NestedSignature = []
+    EnclosingSignatures = []
+    InNestedDeclaration = false
     Shared = SharedTables()
 }
 
@@ -1725,6 +1750,18 @@ class IS implemented, and the dense result folds like any other array." op level
             else $"unit '{declName}'"
         sprintf "%s: '%s' is not a declared unit or a known scale constant. A unit expression composes names already in scope -- only a numeric LITERAL may appear without being declared -- so declare '%s' first (`Unit %s`), import the module that exports it, or fix the spelling.%s" where name name name
             (if List.isEmpty candidates then "" else $""" Did you mean: {(String.concat ", " candidates)}?""")
+    | UnknownTypeName (name, why) ->
+        (match why with
+         | NoSuchType (isGeneric, candidates) ->
+             let what = if isGeneric then "generic type" else "type"
+             let near = if candidates.IsEmpty then "" else $""" Did you mean: {(String.concat ", " candidates)}?"""
+             $"unknown type name `{name}`: this module neither declares nor imports a {what} of that name.{near}"
+         | VariableOutsideSignature ->
+             $"unknown type name `{name}`: a single capital is a type variable only in the signature of a function or a lambda and in the body under it, and no type of that name is declared"
+         | TypeDeclaredLater line ->
+             $"the type `{name}` is used above its declaration, which is at line {line}: a type is declared before it is used, so move the declaration up"
+         | TypeContainsItself ->
+             $"the type `{name}` contains itself: a value of it would hold another one without end")
     | DefaultParamOrder (func, requiredParam, defaultedParam) ->
         $"{func}: parameter '{requiredParam}' has no default but follows the defaulted parameter '{defaultedParam}'. Defaults are TRAILING: once a parameter has a default, every later parameter needs one too (otherwise an omitted-argument call is ambiguous). Reorder the parameters or give '{requiredParam}' a default."
     | DefaultParamScope (func, param, referenced) ->
@@ -1825,6 +1862,8 @@ complex half)." where_
             | [] -> "; it declares no fields"
             | fs -> $"""; available fields: {(fs |> String.concat ", ")}"""
         $"struct {structName} has no field '{field}'{steering}{avail}"
+    | FieldOfNonStruct (field, receiver, advice) ->
+        $"`.{field}` reads a field, and its object is {receiver}, which has no fields: only a struct value has them{advice}"
     | StructSpreadBase structName -> $"struct {structName}: a spread base must be a variable or field path -- bind it with let first"
     | StructSpreadNotStruct (structName, got) -> $"struct {structName}: spread base must be a {structName} value, got {got}"
     | StructSpreadRedundant structName -> $"struct {structName}: every field is provided explicitly -- the '..' spread is redundant"
@@ -2021,6 +2060,7 @@ let diagnosticOfCompileError (e: CompileError) : Blade.Diagnostics.Diagnostic =
             // so it lives in the BL2xxx resolution band, not BL3xxx.
             | DuplicateFunctionDecl _ | DuplicateDecl _ | ProviderTypeClash _ -> "BL2009"
             | AmbiguousImport _ -> "BL2010"
+            | UnknownTypeName _ -> "BL2012"
             // Environment condition, not a type judgment: the provider's
             // native library is unloadable, so the store's names cannot
             // resolve -- same band as BL2004's "module not found".
@@ -2070,7 +2110,7 @@ let diagnosticOfCompileError (e: CompileError) : Blade.Diagnostics.Diagnostic =
             // Field ACCESS gets its own code: BL3008 reads "struct
             // construction error", and this one is raised nowhere near a
             // constructor.
-            | StructFieldUnknown _ -> "BL3018"
+            | StructFieldUnknown _ | FieldOfNonStruct _ -> "BL3018"
             // Explicit numeric cast refusals get their own code: BL3007's
             // "invalid builtin argument" bucket would bury the one message
             // users need (how to license the conversion they meant).
@@ -2244,6 +2284,21 @@ let bindVarPoly name varId ty identity assign typedValue scheme env =
 let lookupVar name env = Map.tryFind name env.Variables
 let lookupTypeDef name env = Map.tryFind name env.TypeDefs
 
+/// An index alias given as an argument, `segments(A)` or `segments(Lib.A)`: its spelling.
+[<return: Struct>]
+let (|IndexAliasArg|_|) (arg: Expr) : string voption =
+    match arg.Kind with
+    | ExprKind.ExprVar n -> ValueSome n
+    | ExprKind.ExprField ({ Kind = ExprKind.ExprVar through }, n) -> ValueSome $"{through}.{n}"
+    | _ -> ValueNone
+
+/// The segmentation of a `Chunked` alias as this scope spells it (`A`,
+/// `Lib.A`), with the alias's identity. None = no `Chunked` alias.
+let segmentationOf (env: TypeEnv) (name: string) : (string * Segmentation) option =
+    match lookupTypeDef name env with
+    | Some (TDIIndexType (ident, _, _)) -> Map.tryFind ident env.Segmentations |> Option.map (fun s -> (ident, s))
+    | _ -> None
+
 /// Convert AST BindingMut to Assignability.
 let assignOfBindingMut = function
     | BindConst -> ReadOnly    // static / let const -> immutable
@@ -2264,6 +2319,18 @@ let enterCallableBody env =
         InCallableBody = true
         DenseAscription = false
         RandContextWidth = None }
+
+/// Is the body being typed a DECLARATION's own -- a top-level function's or a nested
+/// one's (formalism 4.3: a function declared in a block is generic as a top-level one
+/// is) -- and not a kernel's? An open signature variable in it is decided by each call:
+/// a result over one keeps the variable's shape (a cast, a comparison, a scalar
+/// partner), and what an instance must satisfy is recorded as an obligation.
+let typesDeclarationBody (env: TypeEnv) = not env.InLambdaBody || env.InNestedDeclaration
+
+/// The parameter types of the innermost declaration being checked: CurrentSignature
+/// without the return type that ends it.
+let currentParamTypes (env: TypeEnv) : IRType list =
+    if env.CurrentSignature.IsEmpty then [] else List.take (env.CurrentSignature.Length - 1) env.CurrentSignature
 
 /// Was `name` bound INSIDE the callable body currently being inferred?
 ///
@@ -2489,35 +2556,38 @@ let ctorIdentityOfKey (env: TypeEnv) (parent: string) (key: string) : string =
             | i -> key.Substring(i + 1)
     ctorIdentityIn env parent source |> Option.defaultValue key
 
+/// One transposition, or a one-character insert/delete/substitute -- enough
+/// for `pii`/`pi` and `metre`/`meter`, tight enough that an unrelated name
+/// never shows up as a suggestion.
+let private closeSpelling (a: string) (b: string) =
+    if abs (a.Length - b.Length) > 1 then false
+    elif a.Length = b.Length then
+        let diffs = Seq.zip a b |> Seq.filter (fun (x, y) -> x <> y) |> Seq.toList
+        match diffs with
+        | [] | [_] -> true
+        | [(x1, y1); (x2, y2)] -> x1 = y2 && x2 = y1  // transposition
+        | _ -> false
+    else
+        let short, long = if a.Length < b.Length then a, b else b, a
+        // One deletion turns `long` into `short`.
+        [0 .. long.Length - 1]
+        |> List.exists (fun i -> long.Remove(i, 1) = short)
+
+/// The names of `known` that `name` plausibly misspells.
+let spellingCandidates (known: string list) (name: string) : string list =
+    let lowered = name.ToLowerInvariant()
+    known
+    |> List.filter (fun n -> n <> name && (n.ToLowerInvariant() = lowered || closeSpelling n name))
+    |> List.distinct
+    |> List.sort
+
 /// Names already in scope that a misspelling plausibly meant. Quantities are
 /// excluded: suggesting one would only trade BL3015 for BL3011. Shared with
 /// the ANNOTATION check in TypeCheck.fs, which raises the same BL3015.
 let unitSpellingCandidates (units: Map<string, UnitSig>) (name: string) : string list =
     let units = units |> Map.filter (fun n _ -> n.Contains "." = name.Contains "." && not (n.Contains "'"))
-    let close (a: string) (b: string) =
-        // One transposition, or a one-character insert/delete/substitute --
-        // enough for `pii`/`pi` and `metre`/`meter`, tight enough that an
-        // unrelated unit never shows up as a suggestion.
-        if abs (a.Length - b.Length) > 1 then false
-        elif a.Length = b.Length then
-            let diffs = Seq.zip a b |> Seq.filter (fun (x, y) -> x <> y) |> Seq.toList
-            match diffs with
-            | [] | [_] -> true
-            | [(x1, y1); (x2, y2)] -> x1 = y2 && x2 = y1  // transposition
-            | _ -> false
-        else
-            let short, long = if a.Length < b.Length then a, b else b, a
-            // One deletion turns `long` into `short`.
-            [0 .. long.Length - 1]
-            |> List.exists (fun i -> long.Remove(i, 1) = short)
-    let lowered = name.ToLowerInvariant()
-    Map.toList units
-    |> List.filter (fun (_, s) -> s.Nominal.IsNone)
-    |> List.map fst
-    |> List.append (Map.toList unitScaleConstants |> List.map fst)
-    |> List.filter (fun n -> n <> name && (n.ToLowerInvariant() = lowered || close n name))
-    |> List.distinct
-    |> List.sort
+    let structural = Map.toList units |> List.filter (fun (_, s) -> s.Nominal.IsNone) |> List.map fst
+    spellingCandidates ((Map.toList unitScaleConstants |> List.map fst) @ structural) name
 
 /// Register a unit declaration in the environment. A `Unit` right-hand side
 /// composes names already in scope, so a name that is neither a declared unit

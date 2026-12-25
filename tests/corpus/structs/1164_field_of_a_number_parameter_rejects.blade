@@ -1,0 +1,5 @@
+// TEST: A field read of a number parameter (rejects)
+// ERROR: BL3018
+// ERROR-CONTAINS: a value of type Int64
+function f(v: Int64) -> Int64 = v.foo
+let r = f(3)

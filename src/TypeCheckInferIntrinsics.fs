@@ -221,7 +221,7 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
             // truncation for an integer one (`function r(x: T^0) -> T^0 =
             // sqrt(x)` at Int64 emitted `int64_t r(int64_t x) { return
             // std::sqrt(x); }`). Record the demand; each call judges it.
-            if not env.InLambdaBody && env.Shared.Subst.IsPolymorphicId vid then
+            if typesDeclarationBody env && env.Shared.Subst.IsPolymorphicId vid then
                 (match env.CurrentGenericObligations with
                  | Some acc ->
                      acc.Add(GOFractionalMath (vid, name))
@@ -238,13 +238,13 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
         // instance would truncate a Float64 result, and a complex one
         // has no overload. The cast around it still sees the floor, so
         // its rounding license flows through (castRoundingLicensed).
-        | IRTInfer vid when not env.InLambdaBody && env.Shared.Subst.IsPolymorphicId vid
+        | IRTInfer vid when typesDeclarationBody env && env.Shared.Subst.IsPolymorphicId vid
                             && env.CurrentGenericObligations.IsSome ->
             env.CurrentGenericObligations.Value.Add(GOFractionalMath (vid, name))
             Ok (mkTyped (TExprUnaryOp (OpMath name, tArg)) tArg.Type)
         // ...and the same generic operand with a unit on it (`sqrt(row(1) / row(0))`: the quotient is dimensionless, its
         // element is still the caller's): the unit rule judges the unit, each call the element.
-        | IRTUnitAnnotated _ as t when not env.InLambdaBody && env.CurrentGenericObligations.IsSome
+        | IRTUnitAnnotated _ as t when typesDeclarationBody env && env.CurrentGenericObligations.IsSome
                                        && (match IR.stripUnits t with
                                            | IRTInfer vid -> env.Shared.Subst.IsPolymorphicId vid
                                            | _ -> false) ->

@@ -1,0 +1,9 @@
+// TEST: A library of functions that only unfold
+// MODULE: Main
+module Main
+from Lib import rep, triangle
+let static m = triangle(3)
+let a = triangle(4)
+let y = m
+// EXPECT: a = 10
+// EXPECT: y = 6

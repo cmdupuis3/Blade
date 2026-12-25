@@ -1380,9 +1380,10 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                      recordPhysicalAxis ba.IndexTypes dim |> Option.defaultValue dim
                  else dim
              VInt (ba.Extents[if axis < ba.Extents.Length then axis else dim])
-         | VCompound cv -> VInt cv.Cardinality
-         | VSparse sv -> VInt sv.Cardinality
-         | _ -> raise (InterpUnsupported "IRExtent"))
+         | v ->
+             match ArrayOps.tabulatedExtent v dim with
+             | Some n -> VInt n
+             | None -> raise (InterpUnsupported "IRExtent"))
 
     // ---- Compound-halo window read `w(o)`: the COORDINATE of the present cell at
     //      ordinal (center + o) -- IRHaloUnhash's `w[(o)][0]` over the compound's
@@ -1453,11 +1454,11 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     | IRUninit (ArrayElem ({ IndexTypes = { Extent = IRSparseKeys (SkDomain plan) } :: trailing } as at)) ->
         let keys = Blade.Types.enumerateDomain plan |> Array.ofList
         let rankOf, card = ArrayOps.buildSparseIndex keys
-        let stride = trailing |> List.fold (fun n ix -> n * Option.get (Blade.IRPrint.tryEvalIntIR ix.Extent)) 1L
-        let pool = ArrayOps.allocDense at.ElemType [] [|card * stride|]
+        let extents = trailing |> List.map (fun ix -> Option.get (Blade.IRPrint.tryEvalIntIR ix.Extent)) |> Array.ofList
+        let pool = ArrayOps.allocDense at.ElemType [] [| Array.fold (*) card extents |]
         VSparse { ElemType = at.ElemType; IndexTypes = at.IndexTypes; LeadRank = plan.Levels.Length
-                  Keys = keys; RankOf = rankOf; Cardinality = card; TrailingStride = stride
-                  Data = ArrayOps.tabulatedStore at.IndexTypes stride pool.Data }
+                  Keys = keys; RankOf = rankOf; Cardinality = card; TrailingExtents = extents
+                  Data = ArrayOps.tabulatedStore extents pool.Data }
     | IRUninit (ArrayElem at) ->
         let extents =
             at.IndexTypes
@@ -1480,7 +1481,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
 /// 1.0)`); a nested tuple's deferred members likewise (a deferred tuple
 /// member, G58, forces to a tuple of computations). A function value
 /// (a suspended `f >> g`) and a loop object are values already.
-and private forceTupleMember (st: InterpState) (v: Value) : Value =
+and internal forceTupleMember (st: InterpState) (v: Value) : Value =
     match v with
     | VDeferred (IRCompose _, _) -> v
     | VDeferred (e, denv) ->
@@ -1719,6 +1720,8 @@ and evalCall (st: InterpState) (callable: IRCallable) (captures: Map<IRId, Value
             match r with
             | VDeferred (e, _) when (try (match stripUnits (typeOf e) with ArrayElem _ -> true | _ -> false) with ex when not (Blade.Failure.mustSurface ex) -> false) ->
                 forceValue st frame r
+            // ... and so are the waiting members of a returned tuple
+            | VDeferred (IRTuple _, _) | VTuple _ -> forceTupleMember st r
             | r -> r
         with
         | InterpPanic (code, msg, None, 0) when not anonymous ->
@@ -1834,20 +1837,18 @@ and evalFullTabulatedKey (st: InterpState) (env: Env) (rank: int) (key: IRExpr) 
 /// base a second time (nor any key expressions inside that base).
 // WALKER: evaluator -- evaluates one keyed read; a key it cannot classify as partial is evaluated whole by evalFullTabulatedKey, and any other base raises InterpUnsupported, safe because the differential reports it
 and evalTabulatedIndex (st: InterpState) (env: Env) (value: Value) (indices: IRExpr list) : Value =
-    let full rank (indexTypes: IRIndexType list) scalar row =
+    let full rank (indexTypes: IRIndexType list) (read: int64[] -> int64 list -> Value) =
         match indices with
         | key :: trailing ->
             let coords = evalFullTabulatedKey st env rank key
             let concrete = trailing |> List.filter (function IRLit IRLitUnit -> false | _ -> true)
-            match concrete, indexTypes.Tail with
-            | [], [] -> scalar coords 0L
-            | [t], [_] -> scalar coords (toI64 (evalExpr st env t))
-            | [], [_] -> row coords
-            | _ -> raise (InterpUnsupported "multiple trailing axes on a tabulated read")
+            if concrete.Length > indexTypes.Length - 1 then
+                raise (InterpUnsupported "a tabulated read with more subscripts than the array has axes")
+            read coords (concrete |> List.map (fun t -> toI64 (evalExpr st env t)))
         | [] -> raise (InterpUnsupported "a tabulated read requires a key")
     match value with
     | VCompound cv ->
-        full cv.LeadRank cv.IndexTypes (ArrayOps.compoundFullScalar cv) (ArrayOps.compoundRow cv)
+        full cv.LeadRank cv.IndexTypes (ArrayOps.compoundRead cv)
     | VSparse sv ->
         let packed =
             match sv.LeadRank, indices with
@@ -1867,24 +1868,23 @@ and evalTabulatedIndex (st: InterpState) (env: Env) (value: Value) (indices: IRE
                 raise (InterpUnsupported "partial sparse indexing with supplied trailing indices")
             let pinnedVals = pinned |> List.map (fun (pos, c) -> (pos, toI64 (evalExpr st env c)))
             ArrayOps.sparsePartial sv pinnedVals freePos
-        | None -> full sv.LeadRank sv.IndexTypes (ArrayOps.sparseFullScalar sv) (ArrayOps.sparseRow sv)
+        | None -> full sv.LeadRank sv.IndexTypes (ArrayOps.sparseRead sv)
     | _ -> raise (InterpUnsupported "a tabulated read requires a sparse or compound value")
 
-/// Store order is RHS (already evaluated), base, key, then trailing offset.
-and private evalTabulatedStoreKey (st: InterpState) (env: Env) rank trailingDims stride indices =
+/// Store order is RHS (already evaluated), base, key, then the trailing subscripts.
+and private evalTabulatedStoreKey (st: InterpState) (env: Env) rank (extents: int64[]) indices =
     match indices with
     | key :: trailing ->
         let coords = evalFullTabulatedKey st env rank key
-        let offset =
-            match trailing, trailingDims with
-            | [], 0 -> 0L
-            | [t], 1 ->
-                let offset = toI64 (evalExpr st env t)
-                if offset < 0L || offset >= stride then
+        if trailing.Length <> extents.Length then
+            raise (InterpUnsupported "a tabulated store requires all trailing subscripts")
+        let subscripts =
+            trailing |> List.mapi (fun d t ->
+                let i = toI64 (evalExpr st env t)
+                if i < 0L || i >= extents[d] then
                     raise (InterpPanic ("BL8006", "index out of bounds", None, 0))
-                offset
-            | _ -> raise (InterpUnsupported "a tabulated store requires all trailing subscripts")
-        coords, offset
+                i)
+        coords, subscripts
     | [] -> raise (InterpUnsupported "a tabulated store requires a full key")
 
 /// Replace the value a PLACE holds: a variable's cell, a field of a place, a
@@ -1945,13 +1945,13 @@ and evalAssign (st: InterpState) (env: Env) (target: IRExpr) (v: Value) : unit =
              let coords = indices |> List.map (fun e -> toI64 (evalExpr st env e))
              ArrayOps.writeIndexed ba coords v
          | VCompound cv ->
-             let key, offset = evalTabulatedStoreKey st env cv.LeadRank (cv.IndexTypes.Length - 1) cv.TrailingStride indices
+             let key, trailing = evalTabulatedStoreKey st env cv.LeadRank cv.TrailingExtents indices
              let r = ArrayOps.compoundLinearize cv key
-             ArrayOps.writeTabulated cv.ElemType cv.Data cv.TrailingStride r offset v
+             ArrayOps.writeTabulated cv.ElemType cv.Data r trailing v
          | VSparse sv ->
-             let key, offset = evalTabulatedStoreKey st env sv.LeadRank (sv.IndexTypes.Length - 1) sv.TrailingStride indices
+             let key, trailing = evalTabulatedStoreKey st env sv.LeadRank sv.TrailingExtents indices
              let r = ArrayOps.sparseLinearize sv key
-             ArrayOps.writeTabulated sv.ElemType sv.Data sv.TrailingStride r offset v
+             ArrayOps.writeTabulated sv.ElemType sv.Data r trailing v
          | _ -> raise (InterpUnsupported "IRAssign to non-array index target"))
     // a tuple's member, `w[0] = 5` (gap G863)
     | LVOther (IRTupleProj _) -> updatePlace st env target (fun _ -> v)

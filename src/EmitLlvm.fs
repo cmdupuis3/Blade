@@ -10276,6 +10276,23 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                     | _ -> false)) then
         applyRuntimeRanges c info rk.Callable cg
     else
+    // A CO-ITERATION WHOSE OPERANDS HAVE TWO LENGTHS on an axis it walks: legal to
+    // write where a generic body did not know them, and stopped when it runs (BL8011).
+    // The walk is bounded by the first operand and this lane has no such test here.
+    (if info.IsCoIteration then
+        let walked =
+            info.ArrayTypes |> List.mapi (fun i at ->
+                let taken = info.KernelInputRanks |> List.tryItem i |> Option.defaultValue 0
+                at.IndexTypes
+                |> List.truncate (max 0 (at.IndexTypes.Length - taken))
+                |> List.map (fun ix -> if ix.Symmetry = SymNone then Blade.IRPrint.tryEvalIntIR ix.Extent else None))
+        match walked with
+        | first :: rest ->
+            for other in rest do
+                if List.zip (List.truncate other.Length first) (List.truncate first.Length other)
+                   |> List.exists (function Some a, Some b -> a <> b | _ -> false) then
+                    refuse "a co-iteration over operands of two lengths (the C++ lane raises BL8011)"
+        | [] -> ())
     let extents =
         cg.Bindings |> List.map (fun b ->
             match Blade.IRPrint.tryEvalIntIR b.Extent with
@@ -14424,7 +14441,7 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
             // A target a kernel captures is admitted too (G508's certificate: a serial scalar kernel folded on the spot):
             // this lane emits such a kernel in its reader's own frame, where the target's slot is the one slot there is;
             // a kernel emitted out of line does not see it, and refuses.
-            let moves, _ = Blade.CodeGenLoopNest.computeOwnedMoveAssigns m
+            let moves = (Blade.CodeGenLoopNest.computeOwnedMoveAssigns false true m).Moves
             let c = newCtx callables (computeModuleFacts m callables) moves
             // Which bodies take the Int64 -> Float64 split: the C++ lane's set
             // (CodeGenExprSupport, "WHERE `Float64(x)`"), read per body below.

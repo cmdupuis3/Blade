@@ -1,0 +1,5 @@
+// TEST: An unknown type in a function type (rejects)
+// ERROR: BL2012
+// ERROR-CONTAINS: `Nope`
+type F = (Int64, Nope) -> Int64
+let x = 1

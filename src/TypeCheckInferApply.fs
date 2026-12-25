@@ -1136,12 +1136,12 @@ and noteStagedReynolds (env: TypeEnv) (tC: TypedExpr) : unit =
 /// Returns None when `kernelExpr` is not a bare function reference -- callers
 /// then fall back to their ordinary `inferExpr env kernelExpr`. Gated to
 /// kernel positions only, so bare function VALUES elsewhere are unaffected.
-/// G114: the NARROW element (Float32 / Int32 / Complex64) a map operand
+/// G114: the element (any `hintableElem`) a map operand
 /// expression delivers, read syntactically WITHOUT typing it (the operand is
 /// typed after its kernel): a named array (any rank) or scalar, elementwise
 /// `+ - * /` and negation of such leaves and literals, every non-literal
 /// leaf the same element. Anything else (a call, a mixed width) is None, so
-/// the kernel parameter keeps today's wide literal partners. A hint only, so
+/// the kernel parameter's literal partners are wide. A hint only, so
 /// a wrong guess cannot change a shape: the parameter stays open.
 and operandElemHint (env: TypeEnv) (e: Expr) : ElemType option =
     // Some (Some et): an operand of element et; Some None: a literal.
@@ -1169,7 +1169,7 @@ and operandElemHint (env: TypeEnv) (e: Expr) : ElemType option =
              | _ -> None)
         | _ -> None
     match guess 32 e with
-    | Some (Some (ETFloat32 | ETInt32 | ETNat32 | ETNat64 | ETComplex64 as et)) -> Some et
+    | Some (Some et) when hintableElem et -> Some et
     | _ -> None
 
 /// Pick the zero literal for an element type. ETIndexRef _ requires looking up
@@ -3626,12 +3626,19 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
 /// none of the kernel's own parameters? (A value over both, `lambda(j) -> i + j`,
 /// takes the left operand's variable while both are open: it says nothing of
 /// where the value comes from, and keeps the operand's element. A condition
-/// chooses a value and is no part of it.)
+/// chooses a value and is no part of it. A part of the value that is typed, and leaves
+/// the element that parameter is hinted with as it is, says nothing either: the value of
+/// `a + Float64(t)` over Float64 cells `a` is a's.)
 and returnsEnclosingParam (env: TypeEnv) (lambdaInfo: TypedLambdaInfo) (vid: int) : bool =
     let own = lambdaInfo.Params |> List.map (_.VarId) |> Set.ofList
     // (any reference outside an `if` condition answers "reads it", which is the operand's element, as before)
+    // (a program with units: the answer is that parameter's unit too, `sin(w * t)`'s is not)
+    let keepsHinted (e: TypedExpr) =
+        Map.isEmpty env.Units
+        && env.Shared.Subst.GetElemHint vid |> Option.exists (fun h -> partnerKeepsElem env.Shared.Subst h e)
     let rec readsOwn (e: TypedExpr) : bool =
         match e.Kind with
+        | _ when keepsHinted e -> false
         | TExprVar (_, v, _) -> own.Contains v
         | TExprIf (_, a, b) -> readsOwn a || readsOwn b
         | _ -> typedExprChildren e |> List.exists readsOwn

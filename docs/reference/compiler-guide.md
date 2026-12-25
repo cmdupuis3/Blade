@@ -122,6 +122,9 @@ There are three kinds (`Diagnostics.Codes.kindOf`, `src/Failure.fs`):
   `StackGuard.abstainOnInternal` and says why that is right.
 - An exception out of lowering is reported by `Lowering.funnelDiagnostic`. A failed build or run is a
   `Build.BuildFailure`: decide by its case, never by its text.
+- A driver hands a refusal on as a `Diagnostics.DriverFailure`: the diagnostics with their text. A session
+  (`blade repl`, `ide serve`) turns every exception of an evaluation into the diagnostic it carries, with the
+  lane and the place; an internal failure is shown as BL9001, never taken for "no compiled lane".
 - Codes are pinned by tests. Changing a code or message means changing the pins in the same change. A new
   code needs an entry in `protocol/data/diagnostics.json`.
 

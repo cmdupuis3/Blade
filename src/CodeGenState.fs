@@ -279,6 +279,12 @@ type FreshReturn =
     // FreshPool: neither the carrier nor an arbitrary projection owns a pool.
     // Caller admission must prove the carrier and its borrowed reads die here.
     | FreshMembers of (FreshReturnMember * IRType) list
+    /// The array handed in at one of these argument positions (a `mut` parameter,
+    /// which a function hands back as itself, formalism 2.7), or a row of it; or,
+    /// when `mayBeNew`, an array this call made that nobody else names. Not
+    /// FreshPool: only the caller can tell which came back, by comparing it with
+    /// what it handed in (gap G964, `mayBeNewCall`).
+    | LentOrNew of positions: int list * mayBeNew: bool
 
 /// One tracked allocation, with everything needed to free it recorded at
 /// REGISTRATION time. TemplateArgs in particular is stored verbatim rather than
@@ -337,6 +343,9 @@ type AllocScope = {
     /// The heap tables of lengths emitted while this frame was innermost, by their
     /// C++ names (emitExtentsTable). A return may hand one on with its array.
     mutable HeapTables: Set<string>
+    /// The condition a free waits for, by the tracked name: storage the frame owns
+    /// on some runs only (an array a call may have made or handed back, gap G964).
+    mutable Guards: Map<string, string>
     mutable CurrentOwner: IRId option
     /// Streamed fiber buffers (`_fb_p*`) DECLARED while this frame was live.
     /// Their C++ names die with the frame's closing brace, so the pop (and the
@@ -455,6 +464,10 @@ type internal EmissionFacts =
       /// Filled by `computeCopyInPlaceMuts` (below, where the freshness helpers live);
       /// read here so `exprToCppCore`'s IRAssign arm can consult it.
       CopyInPlaceMuts: Map<IRId, int> ref
+      /// The waiting maps of the module that a function computes for what it returns
+      /// (CodeGenLoopNest.placeReturnedCarriers): `let c = g |> compute` in a body is
+      /// then an array of the body's own, whichever way it is made (CodeGen's arm).
+      ComputedModuleMaps: Set<IRId> ref
       /// Every let-bound value of the module being emitted (module bindings and the
       /// lets inside every function body; ids are unique per program), installed by
       /// each emitter's program entry (CodeGen.genModule*, EmitLlvm) so the write
@@ -506,11 +519,14 @@ type internal EmissionFacts =
       /// by computeScopeEscapes (R is spared from its scope's frees, T is not
       /// pinned) and by the two statement-position IRAssign emitters.
       OwnedMoveAssigns: Map<IRId, IRId> ref
+      /// The values among them that may be the target's own array handed back (`x =
+      /// pick(k, x)`, LentOrNew, gap G964): the move compares the two first.
+      OwnedMoveLent: Set<IRId> ref
       /// The statement text of an admitted owned move, `T = R` -> `deallocate(T);
-      /// T = R` (no trailing `;`), given T's and R's emitted names. Installed per
+      /// T = R` (no trailing `;`), given (T, R) and their emitted names. Installed per
       /// program by CodeGen (it reads the allocation frames, which live in
       /// CodeGenLoopNest, compiled after this file): `CodeGenLoopNest.renderOwnedMove`.
-      mutable OwnedMoveRenderer: IRId -> string -> string -> bool -> string
+      mutable OwnedMoveRenderer: IRId * IRId -> string -> string -> bool -> string
       /// The bodies that take the Int64 -> Float64 split (CodeGenExprSupport,
       /// i64SplitReachOf), installed once per module before any body is rendered.
       mutable I64SplitReach: Set<IRId>
@@ -938,6 +954,7 @@ let internal newCppEmission () : CppEmission =
       Facts =
           { FreshReturnFacts = ref Map.empty
             CopyInPlaceMuts = ref Map.empty
+            ComputedModuleMaps = ref Set.empty
             ProgramLetValues = ref Map.empty
             ProgramCallbackArgs = ref Map.empty
             ProgramMutableArrayLets = ref Set.empty
@@ -949,6 +966,7 @@ let internal newCppEmission () : CppEmission =
             FixedTableReturns = ref Set.empty
             ExtentsOnlyGroupBys = ref Set.empty
             OwnedMoveAssigns = ref Map.empty
+            OwnedMoveLent = ref Set.empty
             OwnedMoveRenderer = (fun _ t r _ -> $"{t} = {r}")
             I64SplitReach = Set.empty
             RecReplayPlans = ref [] }
@@ -1149,6 +1167,11 @@ let recordCodegenDecision (rule: string) (subject: string) (outcome: Blade.Effec
                    | Some s -> s
                    | None -> shownDeclName (if subject = "" then decl else subject))
               Outcome = outcome; Evidence = evidence }
+
+/// Turn the applied record of `rule` on `subject` into a declined one: the emission did
+/// not carry it out after all.
+let withdrawCodegenDecision (rule: string) (subject: string) (why: string) (evidence: string list) : unit =
+    Blade.Effects.Decisions.withdraw rule (shownDeclName subject) why evidence
 
 /// The emission state's `Channels.ExprWarnings` (CppEmission, CodeGenState.fs).
 let exprWarningsCell () : string list ref = (emission ()).Channels.ExprWarnings
@@ -3447,6 +3470,16 @@ let declaresAsRaggedRow (arrTy: IRArrayType) : bool =
     (isRaggedArrayType arrTy || isDepIdxArrayType arrTy)
     && arrTy.IndexTypes.Length = 1
 
+/// The TRAIL argument of a compound or sparse wrapper with `trailing` trailing
+/// axes, and the initializer of its extents: written for two or more only (one
+/// axis's extent is the wrapper's stride).
+let tabulatedTrailArg (trailing: int) : string = if trailing >= 2 then $", {trailing}" else ""
+let tabulatedTrailInit (extents: string list) : string =
+    if extents.Length >= 2 then ", {{ " + String.concat ", " extents + " }}" else ""
+/// The extents initializer of a wrapper shaped as the wrapper `source` is.
+let tabulatedTrailOf (source: string) (at: IRArrayType) : string =
+    if at.IndexTypes.Length > 2 then $", {source}.trailing_extents" else ""
+
 /// Convert an IRType in array-element position to a C++ type string.
 /// Dispatches via active patterns:
 ///   - PrimElem / AnyPrimElem: render the primitive (with units erased).
@@ -3630,7 +3663,7 @@ and cppArrayTypeStr (arr: IRArrayType) : string =
             |> List.tryFind (fun idx -> idx.IxKind = IxKCompound)
             |> Option.map (_.Rank)
             |> Option.defaultValue (arrayRank arr)
-        $"Compound<{(elemTypeToCpp arr.ElemType)}, {rank}>"
+        $"Compound<{(elemTypeToCpp arr.ElemType)}, {rank}{tabulatedTrailArg (arr.IndexTypes.Length - 1)}>"
     elif isSparseArrayType arr then
         // Sparse<T, RANK>: an explicit key enumeration. RANK is the key tuple
         // arity, carried on the sparse index type's Rank -- same read-off
@@ -3640,7 +3673,7 @@ and cppArrayTypeStr (arr: IRArrayType) : string =
             |> List.tryFind (fun idx -> idx.IxKind = IxKSparse)
             |> Option.map (_.Rank)
             |> Option.defaultValue (arrayRank arr)
-        $"Sparse<{(elemTypeToCpp arr.ElemType)}, {rank}>"
+        $"Sparse<{(elemTypeToCpp arr.ElemType)}, {rank}{tabulatedTrailArg (arr.IndexTypes.Length - 1)}>"
     elif declaresAsRaggedRow arr then
         // Rank-1 peeled row: carries its length inline as `.len`. Shared with
         // the peel's row bindings via `declaresAsRaggedRow` (see its doc for

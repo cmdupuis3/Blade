@@ -389,6 +389,20 @@ let runDiagnosticsCoreTests () : BlockResult =
         check "describeCrashExit: SIGSEGV (128 + 11) is named"
             (crashLine 139 |> Option.exists (fun s -> s.Contains "SIGSEGV")) ""
 
+    // -- an `internal:` line on stderr fails the test that printed it -----------
+    // (TestHarness.InternalLines: from any thread the compile starts, whatever
+    // else is printed around it; another line is no failure)
+    let (watched, internalLines) =
+        InternalLines.watching (fun () ->
+            InternalLines.during (fun () ->
+                let t = System.Threading.Thread(fun () -> eprintfn "internal: unit '%s' resolved in one phase only" "m")
+                t.Start()
+                t.Join()
+                7))
+    check "harness: an `internal:` line printed during a test's compile is caught and belongs to that test"
+        (watched = 7 && internalLines = [ "internal: unit 'm' resolved in one phase only" ])
+        (String.concat " | " internalLines)
+
     // -- the failure channel (K17, src/Failure.fs) ------------------------------
     // Three kinds, one reader (Codes.kindOf), one carrier (BladeDiagnosticException,
     // whose Message is the diagnostic's). An internal failure is BL9001 and is

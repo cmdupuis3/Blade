@@ -211,7 +211,12 @@ let runOwnedMoveTests () : BlockResult =
           "563_call_arguments_in_every_place_are_freed.blade", "memfree/563 (G700)", "total = 8998.5", "total = 133.5"
           "565_captures_under_a_name_are_freed.blade", "memfree/565 (G705)", "total = 172553.0", "total = 689.0"
           "567_rebound_block_arrays_are_freed.blade", "memfree/567 (G710, G711)", "total = 115167.0", "total = 933.0"
-          "569_rows_a_kernel_block_made_are_freed.blade", "memfree/569 (G710)", "total = 13431.0", "total = 1317.0" ] do
+          "569_rows_a_kernel_block_made_are_freed.blade", "memfree/569 (G710)", "total = 13431.0", "total = 1317.0"
+          "671_returned_tuples_under_a_name_are_freed.blade", "memfree/671 (G963)", "total = 9500.0", "total = 878.0"
+          "673_arrays_beside_a_handed_back_parameter_are_freed.blade", "memfree/673 (G964)", "totals = [3780.0, 1610.0, 347.5, 170.0, 6880.0, 20160.0]", "totals = [378.0, 161.0, 34.75, 17.0, 688.0, 2016.0]"
+          "675_a_call_result_named_and_then_assigned_is_moved.blade", "memfree/675 (G971)", "total = 4720.0", "total = 184.0"
+          "676_cells_read_off_a_call_are_freed.blade", "memfree/676 (G972)", "total = 3230.0", "total = 323.0"
+          "677_waiting_members_a_function_computes_are_freed.blade", "memfree/677 (G961, G963)", "total = 5400.0", "total = 252.0" ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail gaps "corpus file not found"
          | Some src ->
@@ -230,6 +235,18 @@ let runOwnedMoveTests () : BlockResult =
                     | Some b, Some s when b = s -> pass name ($"outstanding blocks {b} at 40 and at 4 calls; ASan clean")
                     | Some b, Some s -> fail name ($"outstanding blocks {b} at 40 calls vs {s} at 4: a per-call block survives")
                     | _ -> fail name "no pool census line")
+    // G961 with G963: a map of the module a function returns in a tuple is kept by its
+    // memo slot and copied from it a call, never computed again (no value shows it).
+    (let name = "memfree/677 (G961): a returned map of the module is a copy of its memo slot"
+     match corpusSrc "memfree/677_waiting_members_a_function_computes_are_freed.blade" with
+     | None -> fail name "corpus file not found"
+     | Some src ->
+        match emit src with
+        | Error e -> fail name e
+        | Ok (cpp, _) ->
+            // maps, beside, computed, twice and of_module name g or q nine times in all
+            let copies = Text.RegularExpressions.Regex.Matches(cpp, "read through a copy of its slot").Count
+            if copies = 9 then pass name ($"{copies} copies") else fail name ($"{copies} copies of a slot, want 9"))
     // G706: a choice with a named arm is freed by nobody. Each call may lose the two
     // arrays its two choices made, and no table of lengths with them.
     (match corpusSrc "memfree/555_a_declined_choice_loses_no_table.blade" with
@@ -268,7 +285,9 @@ let runOwnedMoveTests () : BlockResult =
           "564_call_arguments_that_stay.blade", "memfree/564 (G700): an argument handed back, named or in written order is safe", [ "ordered_sum = 89860.0"; "handed_sum = 760.0"; "named_sum = 67360.0" ]
           "566_captures_under_a_name_that_stay.blade", "memfree/566 (G705): a captured array a function, an alias, a tuple or a deferred map still reads stays alive", [ "closed_sum = 2740.0"; "alias_sum = 3520.0"; "tupled_sum = 5200.0"; "later_sum = 5980.0" ]
           "568_rebound_block_arrays_that_stay.blade", "memfree/568 (G710, G711): a rebound array something else names stays alive", [ "outer_sum = 1325.0"; "field_sum = 546.0"; "inner_sum = 1121.0"; "some_sum = 1117.0"; "hidden_sum = 600.0"; "swapped_sum = 1197.0" ]
-          "570_rows_a_kernel_block_names_twice_stay.blade", "memfree/570 (G710): a row that is a second name, a view or one of two arrays is copied whole", [ "second_sum = 780.0"; "assigned_sum = 825.0"; "view_sum = 400.0"; "sides_sum = 39.0" ] ] do
+          "570_rows_a_kernel_block_names_twice_stay.blade", "memfree/570 (G710): a row that is a second name, a view or one of two arrays is copied whole", [ "second_sum = 780.0"; "assigned_sum = 825.0"; "view_sum = 400.0"; "sides_sum = 39.0" ]
+          "672_returned_tuples_somebody_else_holds_stay.blade", "memfree/672 (G963): a member that is a parameter, a second name, kept or assigned over is freed once or not at all", [ "second = 197.0"; "still_there = 10.0" ]
+          "674_handed_back_parameters_stay.blade", "memfree/674 (G964): an array a call hands back stays its owner's", [ "held = [106.0, 124.0, 5.0, 17.0, 5.0, 17.0]"; "still_there = 75.0" ] ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail what "corpus file not found"
          | Some src ->
@@ -447,6 +466,48 @@ let runOwnedMoveTests () : BlockResult =
             | Some b40, Some b4 when b40 = b4 -> pass name ($"outstanding blocks {b40} at 40 trips = {b4} at 4; ASan clean")
             | Some b40, Some b4 -> fail name ($"outstanding blocks {b40} at 40 trips vs {b4} at 4: a per-trip pool survives")
             | _ -> fail name ($"no census line: {t40}")
+    // ---- the plan and the C++ agree (gap G971) -------------------------------
+    // Every move the plan calls applied is in the emitted program: the target's pool
+    // freed and the value's taken, or the value's cells copied in and its pool freed
+    // (a literal of a kernel block, G245). Over every corpus program that assigns a
+    // whole name of its own; `memfree/675` is the shape the plan used to claim alone.
+    (let name = "G971: every owned move the plan reports is in the emitted C++"
+     let assignsAName (src: string) =
+         Text.RegularExpressions.Regex.Matches(src, @"let mut (\w+)")
+         |> Seq.map (fun m -> m.Groups[1].Value) |> Seq.distinct
+         |> Seq.exists (fun x -> Text.RegularExpressions.Regex.IsMatch(src, @"(?m)(^|[;{])\s*" + x + @" = "))
+     let corpusRoot =
+         [ Path.Combine(Directory.GetCurrentDirectory(), "tests", "corpus"); Path.Combine(AppContext.BaseDirectory, "tests", "corpus") ]
+         |> List.tryFind Directory.Exists
+     let taken = Text.RegularExpressions.Regex(@"(?:deallocate<[^;\n]*>|deallocate_sparse)\((\w+)(?:\.data, \1\.extents)?\);(?: delete\[\] \w+;)? \1 = (\w+);")
+     let copiedIn = Text.RegularExpressions.Regex(@"std::copy_n\(pool_base\((\w+)\.data\), \d+, pool_base\((\w+)\.data\)\); (?:deallocate<[^;\n]*>\(|delete\[\] )\1\.data")
+     let planned = Text.RegularExpressions.Regex(@"C\+\+ lane: (\d+) whole-array")
+     match corpusRoot with
+     | None -> fail name "corpus folder not found"
+     | Some root ->
+        let mutable programs = 0
+        let mutable moves = 0
+        let missing = ResizeArray<string>()
+        for file in Directory.GetFiles(root, "*.blade", SearchOption.AllDirectories) |> Array.sort do
+            let src = File.ReadAllText file
+            if not (src.Contains "ERROR:") && assignsAName src then
+                match emit (src.Substring(src.IndexOf '\n' + 1)) with
+                | Error _ -> ()
+                | Ok (cpp, ds) ->
+                    let want =
+                        records ds |> List.filter (fun d -> d.Outcome = Effects.Applied)
+                        |> List.sumBy (fun d -> d.Evidence |> List.sumBy (fun e -> let m = planned.Match e in if m.Success then int (m.Groups[1].Value) else 0))
+                    if want > 0 then
+                        let made =
+                            (taken.Matches cpp |> Seq.map (fun m -> m.Groups[1].Value, m.Groups[2].Value) |> List.ofSeq)
+                            @ (copiedIn.Matches cpp |> Seq.map (fun m -> m.Groups[2].Value, m.Groups[1].Value) |> List.ofSeq)
+                            |> List.distinct |> List.length
+                        programs <- programs + 1
+                        moves <- moves + want
+                        if made < want then missing.Add ($"{Path.GetFileName file}: {want} planned, {made} emitted")
+        if missing.Count > 0 then fail name (String.concat " | " missing)
+        elif programs < 30 then fail name ($"only {programs} programs with an applied move: the check found nothing to compare")
+        else pass name ($"{moves} moves of {programs} programs"))
     (let name = "BLADE_OWNED_MOVE=0: every candidate declines, the emission keeps the pointer move"
      match corpusSrc "memfree/050_owned_move_function_reassign.blade" with
      | None -> fail name "corpus file not found"

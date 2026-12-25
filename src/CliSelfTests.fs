@@ -633,7 +633,7 @@ let private cliSmokeFlagsHelpIce (ctx: CliSmokeContext) : unit =
     (let dir = Path.Combine(Path.GetTempPath(), "blade_ice_" + Guid.NewGuid().ToString("N"))
      Directory.CreateDirectory dir |> ignore
      try
-         let r = reportBackendRejection "error: redeclaration of 'double scale'" gxx cppPath dir false
+         let r = reportBackendRejection "error: redeclaration of 'double scale'" gxx cppPath dir false |> _.Text
          recordCase "ICE: rendered as BL9002, naming the first error, the source and the kept log"
              (r.Contains "BL9002" && r.Contains "redeclaration of 'double scale'" && r.Contains cppPath
               && r.Contains "not in your program" && File.Exists(Path.Combine(dir, "backend-errors.log"))) (if r.Contains "BL9002" then "" else r)
@@ -6187,7 +6187,7 @@ let shown = d.emit(\"image/png\", \"AA==\")"
             // the write's line in the assembled session (snippets joined by a blank line)
             let writeLine = 1 + (cand |> Seq.take idx |> Seq.sumBy (fun s -> s.Split('\n').Length + 1))
             match probe.EvalCandidate(cand, None, None, ignore, [ placed ]) with
-            | Blade.ReplSession.CandidateRejected ([ d ], _)
+            | Blade.ReplSession.CandidateRejected (_, [ d ], _)
                 when ok && d.Code = "BL4005"
                      && d.Message.Contains $"a write to `x` in this input while `g`, bound uncomputed in an earlier input (line 1: `{bg}`)"
                      && d.Message.Contains "in that input; run it again, then this one"
@@ -6321,7 +6321,7 @@ let shown = d.emit(\"image/png\", \"AA==\")"
             fun srcPath _ ->
                 compiledCalls.Value <- compiledCalls.Value + 1
                 match answer with
-                | Error e -> Error e
+                | Error e -> Error (Blade.Diagnostics.DriverFailure.ofText e)
                 | Ok () ->
                     let names = Blade.ReplSession.topLevelBindingNames (File.ReadAllText srcPath)
                     Ok (0, (names |> List.map (fun n -> $"{n} = 777\n") |> String.concat ""), "")
@@ -6432,6 +6432,65 @@ let shown = d.emit(\"image/png\", \"AA==\")"
                  && quiet.Contains "\"displayOwn\":[false,false]" ->
             record name TH.Pass ""
         | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+
+        // 36. A REFUSAL OF THE COMPILED LANE (gap G994). The interpreter declines
+        // a group_by result passed as an argument, and the C++ generator
+        // refuses it by exception (sql-group-by/054): the cell gets the
+        // diagnostic `blade run` prints, at the declaration, and the session
+        // goes on. It used to answer an uncoded request error.
+        let grouped =
+            "function rowsums(g: T^2) = method_for(g) <@> lambda(r: T^1) -> reduce(r, (+)) |> compute\n"
+            + "let region = Int64([0, 1, 0, 1])\nlet a = Float64([1.0, 2.0, 3.0, 4.0])\n"
+            + "let gk = group_keys(region)\nlet ga = group_by(a, gk)"
+        let (code, responses, _) =
+            drive [ evalReq 1 "nb" grouped; evalReq 2 "nb" "// the call\nlet s = rowsums(ga)"; evalReq 3 "nb" "region(1)"; shutdownReq ]
+        let name = "a refusal of the C++ generator is a diagnostic of the cell: its code, its lane, its line"
+        match responses with
+        | [decl; call; after]
+            when code = 0
+                 && decl.Contains "\"kept\":true"
+                 && call.Contains "\"kept\":false" && call.Contains "\"lane\":\"gpp\""
+                 && call.Contains "\"code\":\"BL7004\"" && call.Contains "\"severity\":\"error\",\"line\":2,"
+                 && call.Contains "cannot be passed as a function argument"
+                 && after.Contains "\"value\":\"1\"" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+
+        // 37. ...and an INTERNAL failure of that lane is shown, never taken for
+        // "no compiled lane": alone it rejects the cell, and beside an answer
+        // of the interpreter it is a warning.
+        let contradiction : Blade.Diagnostics.Diagnostic =
+            Blade.Diagnostics.Codes.internalFailure { Component = "test"; Message = "a contradiction"; Subject = None; Span = Blade.Ast.noSpan }
+        let failing : Blade.ReplSession.CompiledLane =
+            fun _ _ -> Error (Blade.Diagnostics.DriverFailure.ofDiagnostics false None [ contradiction ])
+        underBudget (Some "3000") failing (fun () ->
+            let (code, responses, _) =
+                drive [ evalReq 1 "short" grouped; evalReq 2 "short" "let s = rowsums(ga)"
+                        evalReq 3 "nb" counter; evalReq 4 "nb" "count(2000, 0)"; shutdownReq ]
+            let name = "an internal failure of the compiled lane is reported: the cell's error, or a warning beside the interpreter's answer"
+            match responses with
+            | [_; short; _; heavy]
+                when code = 0
+                     && short.Contains "\"kept\":false" && short.Contains "\"code\":\"BL9001\"" && short.Contains "\"severity\":\"error\""
+                     && heavy.Contains "\"lane\":\"interp\"" && heavy.Contains "\"value\":\"2000\""
+                     && heavy.Contains "\"severity\":\"warning\"" && heavy.Contains "\"code\":\"BL9001\"" ->
+                record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses)))
+
+        // 38. An exception out of any phase of an eval is that eval's
+        // diagnostic, and the session outlives it.
+        let raising : Blade.ReplSession.CompiledLane = fun _ _ -> Blade.Failure.internalError "test" "a contradiction"
+        underBudget (Some "3000") raising (fun () ->
+            let (code, responses, _) =
+                drive [ evalReq 1 "nb" counter; evalReq 2 "nb" "count(2000, 0)"; evalReq 3 "nb" "count(3, 0)"; shutdownReq ]
+            let name = "an internal failure raised during an eval is BL9001 on the cell, and the next cell runs"
+            match responses with
+            | [_; heavy; after]
+                when code = 0
+                     && heavy.Contains "\"id\":2,\"kept\":false" && heavy.Contains "\"code\":\"BL9001\""
+                     && after.Contains "\"value\":\"3\"" ->
+                record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses)))
 
         try Directory.Delete(tmpDir, true) with _ -> ()
     finally
@@ -7878,7 +7937,12 @@ let rec internal dispatchTest (rest: string list) : int =
             (Some (rest[i + 1]), (rest |> List.take i) @ (rest |> List.skip (i + 2)))
         | Some i -> (None, rest |> List.take i)
         | None -> (None, rest)
-    let code = withSuiteEnvironment false (fun () -> dispatchTestClean rest)
+    let code =
+        TH.InternalLines.watching (fun () ->
+            let code = withSuiteEnvironment false (fun () -> dispatchTestClean rest)
+            // (a full run's total has them already)
+            TH.internalLinesBlock () |> Option.iter (fun block -> TH.printGrandTotal [ block ])
+            if TH.InternalLines.reportedStrays () then 1 else code)
     TH.Timings.report timingsPath
     code
 

@@ -710,7 +710,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
             // Float64 cells, exact; a complex row (or a Float64 row
             // times a Float32) is refused at the call instead of
             // reaching g++ (BL9002).
-            (if not env.InLambdaBody then
+            (if typesDeclarationBody env then
                 match env.CurrentGenericObligations with
                 | Some acc ->
                     let arrTy, scalTe = if arrayOnLeft then lRes, tR else rRes, tL

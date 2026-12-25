@@ -3397,9 +3397,9 @@ let private sparseWildcardInterpreterWrites () =
             let present =
                 checkAll "sparse_wildcard_I1_same_backing_alias_and_order" "" "RHS, target, packed coordinates each run once; only an existing cell changes"
                     [ ("same Store/key/rank objects and exact index metadata", sameStructure ());
-                      ("formal-style shared backing observes store", asFloat (Blade.Interp.ArrayOps.sparseFullScalar sv [|4L;1L|] 0L) = 99.0);
+                      ("formal-style shared backing observes store", asFloat (Blade.Interp.ArrayOps.sparseRead sv [|4L;1L|] []) = 99.0);
                       ("RHS then target then each coordinate exactly once", counterValue () = 1234L);
-                      ("other existing cells unchanged", asFloat (Blade.Interp.ArrayOps.sparseFullScalar sv [|0L;3L|] 0L) = 9.0);
+                      ("other existing cells unchanged", asFloat (Blade.Interp.ArrayOps.sparseRead sv [|0L;3L|] []) = 9.0);
                       ("residual snapshot has independent backing", not (obj.ReferenceEquals(residual.Data, sv.Data))
                           && ([0L;1L;2L] |> List.map (fun i -> asFloat (Blade.Interp.ArrayOps.readCell residual [i]))) = [4.0;2.0;3.0]) ]
             let missing =
@@ -3448,8 +3448,8 @@ let private sparseWildcardInterpreterWrites () =
             Blade.Interp.Core.evalExpr st env (IR.IRAssign (rank1Target, IR.IRLit (IR.IRLitFloat 21.0))) |> ignore
             let rank1Result =
                 checkAll "sparse_wildcard_I1_rank1_scalar_key_sugar" "" "rank1 normalizes to one packed key, not a dense ordinal"
-                    [ ("key2 changes second compact cell", asFloat (Blade.Interp.ArrayOps.sparseFullScalar rank1 [|2L|] 0L) = 21.0);
-                      ("key5 stays first", asFloat (Blade.Interp.ArrayOps.sparseFullScalar rank1 [|5L|] 0L) = 50.0) ]
+                    [ ("key2 changes second compact cell", asFloat (Blade.Interp.ArrayOps.sparseRead rank1 [|2L|] []) = 21.0);
+                      ("key5 stays first", asFloat (Blade.Interp.ArrayOps.sparseRead rank1 [|5L|] []) = 50.0) ]
             let trailIx =
                 { at.IndexTypes.Head with
                     Rank = 1

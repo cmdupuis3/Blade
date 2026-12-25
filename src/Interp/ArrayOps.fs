@@ -183,6 +183,12 @@ let private storeLen (s: Store) : int =
     | SNested r -> r.Length
     | SRagged (r, _, _) -> r.Length
 
+/// The scalar cells of a store, those of its rows for a nested one.
+let rec private storeCells (s: Store) : int =
+    match s with
+    | SNested rows -> rows |> Array.sumBy storeCells
+    | s -> storeLen s
+
 /// Copy a contiguous slice out of a FLAT store (used to partition a flat backing
 /// into rows when reshaping). Nested/ragged stores are never sliced this way.
 let private sliceStore (s: Store) (start: int) (len: int) : Store =
@@ -277,10 +283,11 @@ let rec private reshapeFlat (extents: int64[]) (dim: int) (flat: Store) : Store 
 /// The buffer of a compound or sparse array: flat when the masked axes are all
 /// it has, one store per present cell when a trailing axis follows them -- so a
 /// row view (compoundRow, sparseRow) aliases the array, as `Compound::row` does.
-let tabulatedStore (indexTypes: IRIndexType list) (stride: int64) (flat: Store) : Store =
-    match indexTypes with
-    | _ :: _ :: _ when stride > 0L -> reshapeFlat [| int64 (storeLen flat) / stride; stride |] 0 flat
-    | _ -> flat
+let tabulatedStore (trailing: int64[]) (flat: Store) : Store =
+    let stride = Array.fold (*) 1L trailing
+    if trailing.Length > 0 && stride > 0L then
+        reshapeFlat (Array.append [| int64 (storeLen flat) / stride |] trailing) 0 flat
+    else flat
 
 /// Wrap a FLAT row-major store as a rank-N dense BladeArray: rank<=1 keeps the
 /// flat store; rank>=2 reshapes into SNested rows (m2-design 1).
@@ -1852,7 +1859,7 @@ let buildCompoundIndex (leadExtents: int64[]) (maskBits: bool[]) : int64[][] * D
 /// Read compact-buffer cell `i` as a Value (mirrors the stored element type).
 let rec private compactCell (data: Store) (i: int) : Value =
     match data with
-    | SNested rows -> let w = storeLen rows[0] in compactCell rows[i / w] (i % w)
+    | SNested rows -> let w = storeCells rows[0] in compactCell rows[i / w] (i % w)
     | SFloat a -> VFloat (a[i])
     | SInt a -> VInt (a[i])
     | SFloat32 a -> VFloat32 (a[i])
@@ -1865,17 +1872,21 @@ let rec private compactCell (data: Store) (i: int) : Value =
     | SObj a -> a[i]
     | _ -> raise (InterpPanic ("BL8003", "compound read: unexpected backing store", None, 0))
 
-/// The trailing row of present cell `r`: that cell's own store, or a copy out
-/// of a buffer that is one flat run.
-let private compactRow (elemTy: IRType) (data: Store) (stride: int64) (r: int) : Store =
-    match data with
-    | SNested rows -> rows[r]
-    | _ -> storeOfValues elemTy (Array.init (int stride) (fun t -> compactCell data (r * int stride + t)))
+/// The trailing block of present cell `r` as a dense array over the trailing
+/// axes: that cell's own store (tabulatedStore), or a copy out of a buffer that
+/// is one flat run.
+let private compactBlock (elemTy: IRType) (trailingTypes: IRIndexType list) (trailing: int64[]) (data: Store) (r: int) : BladeArray =
+    let cells =
+        match data with
+        | SNested rows -> rows[r]
+        | _ ->
+            let stride = int (Array.fold (*) 1L trailing)
+            reshapeFlat trailing 0 (storeOfValues elemTy (Array.init stride (fun t -> compactCell data (r * stride + t))))
+    { ElemType = elemTy; IndexTypes = trailingTypes; Extents = trailing; Data = cells }
 
-/// Store `v` in compact-buffer cell `r * stride + offset`.
-let writeTabulated (elemTy: IRType) (data: Store) (stride: int64) (r: int) (offset: int64) (v: Value) : unit =
-    let coords = match data with SNested _ -> [ int64 r; offset ] | _ -> [ int64 r * stride + offset ]
-    writeCell { ElemType = elemTy; IndexTypes = []; Extents = [||]; Data = data } coords v
+/// Store `v` in present cell `r` at its trailing subscripts.
+let writeTabulated (elemTy: IRType) (data: Store) (r: int) (trailing: int64 list) (v: Value) : unit =
+    writeCell { ElemType = elemTy; IndexTypes = []; Extents = [||]; Data = data } (int64 r :: trailing) v
 
 /// linearize(tuple) -> compact rank via the reverse map (compound_index_t::
 /// linearize: the reverse hash at rank >= 2, a binary search over the kept
@@ -1908,11 +1919,9 @@ let buildCompound (arrType: IRArrayType) (dense: BladeArray) (mask: BladeArray) 
     let leadExtents = mask.Extents
     let maskBits = flatLeaves mask |> Array.map toBoolv
     let (table, rankOf, card) = buildCompoundIndex leadExtents maskBits
-    let trail =
-        [ leadRank .. dense.Extents.Length - 1 ]
-        |> List.fold (fun acc d -> acc * dense.Extents[d]) 1L
+    let trailing = dense.Extents |> Array.skip (min leadRank dense.Extents.Length)
     let denseVals = flatLeaves dense
-    let itrail = int trail
+    let itrail = int (Array.fold (*) 1L trailing)
     let compact = Array.create (int card * itrail) VUnit
     for r in 0 .. int card - 1 do
         let off = int (compoundMaskOffset leadExtents (table[r]))
@@ -1926,30 +1935,40 @@ let buildCompound (arrType: IRArrayType) (dense: BladeArray) (mask: BladeArray) 
       Table = table
       RankOf = rankOf
       Cardinality = card
-      TrailingStride = trail
-      Data = storeOfValues arrType.ElemType compact |> tabulatedStore arrType.IndexTypes trail }
+      TrailingExtents = trailing
+      Data = storeOfValues arrType.ElemType compact |> tabulatedStore trailing }
+
+/// The extent of record `dim` of a compound or sparse array: the present cells
+/// for the masked or keyed record, else a trailing axis's. None for other values.
+let tabulatedExtent (v: Value) (dim: int) : int64 option =
+    let at (cardinality: int64) (trailing: int64[]) =
+        if dim = 0 then Some cardinality
+        elif dim <= trailing.Length then Some trailing[dim - 1]
+        else None
+    match v with
+    | VCompound cv -> at cv.Cardinality cv.TrailingExtents
+    | VSparse sv -> at sv.Cardinality sv.TrailingExtents
+    | _ -> None
 
 /// The trailing (regular) index types of a compound (everything after the
 /// compound head slot); used to shape a trailing-row / residual sub-view.
 let private trailingIndexTypes (cv: CompoundValue) : IRIndexType list =
     match cv.IndexTypes with _ :: t -> t | [] -> []
 
-/// Full-tuple SCALAR read: `data[linearize(coords)*trailing_stride + trailOffset]`
-/// (Compound::operator(), nested_array_types.hpp:145).
-let compoundFullScalar (cv: CompoundValue) (coords: int64[]) (trailOffset: int64) : Value =
-    let r = compoundLinearize cv coords
-    compactCell cv.Data (r * int cv.TrailingStride + int trailOffset)
+/// The read at a full lead tuple and any number of trailing subscripts: the
+/// cell (Compound::operator()), or the dense VIEW over the trailing axes left
+/// free (Compound::row; formalism 2.7).
+let private tabulatedRead (elemTy: IRType) (trailingTypes: IRIndexType list) (trailing: int64[]) (data: Store) (r: int) (subscripts: int64 list) : Value =
+    if trailing.Length = 0 then compactCell data r
+    else
+        subscripts |> List.fold (fun (v: Value) t ->
+            match v with
+            | VArray a when t >= 0L && t < a.Extents[0] -> peelDim a t
+            | _ -> raise (InterpPanic ("BL8006", "index out of bounds", None, 0)))
+            (VArray (compactBlock elemTy trailingTypes trailing data r))
 
-/// Trailing-ROW sub-view for a resolved lead tuple (Compound::row): the
-/// contiguous span of `trailing_stride` cells at data + linearize(coords)*trail.
-/// A dense rank-1 VIEW over the (single) trailing dim (formalism 2.7).
-let compoundRow (cv: CompoundValue) (coords: int64[]) : Value =
-    let r = compoundLinearize cv coords
-    VArray
-        { ElemType = cv.ElemType
-          IndexTypes = trailingIndexTypes cv
-          Extents = [| cv.TrailingStride |]
-          Data = compactRow cv.ElemType cv.Data cv.TrailingStride r }
+let compoundRead (cv: CompoundValue) (coords: int64[]) (subscripts: int64 list) : Value =
+    tabulatedRead cv.ElemType (trailingIndexTypes cv) cv.TrailingExtents cv.Data (compoundLinearize cv coords) subscripts
 
 // There is no compoundPartial: partial/wildcard reads are a SparseIdx
 // feature (sparsePartial in 7b below). A CompoundPartial classification on a
@@ -2031,9 +2050,7 @@ let buildSparse (arrType: IRArrayType) (values: BladeArray) (keys: int64[][])
         |> Option.defaultValue (if keys.Length > 0 then keys[0].Length else 1)
     if values.Extents.Length < 1 || values.Extents[0] <> card then
         raise (InterpPanic ("BL8001", "sparse(values, keys): values length does not match key count", None, 0))
-    let trail =
-        [ 1 .. values.Extents.Length - 1 ]
-        |> List.fold (fun acc d -> acc * values.Extents[d]) 1L
+    let trailing = Array.tail values.Extents
     let valueCells = flatLeaves values
     { ElemType = arrType.ElemType
       IndexTypes = arrType.IndexTypes
@@ -2041,10 +2058,10 @@ let buildSparse (arrType: IRArrayType) (values: BladeArray) (keys: int64[][])
       Keys = keys
       RankOf = rankOf
       Cardinality = card
-      TrailingStride = trail
+      TrailingExtents = trailing
       Data =
-          storeOfValues arrType.ElemType (Array.sub valueCells 0 (int card * int trail))
-          |> tabulatedStore arrType.IndexTypes trail }
+          storeOfValues arrType.ElemType (Array.sub valueCells 0 (int (Array.fold (*) card trailing)))
+          |> tabulatedStore trailing }
 
 /// linearize(tuple) -> rank via the structural hash (sparse_index_t::linearize
 /// = a tuple_to_rank lookup). A missing key is an out-of-domain read: BL8006
@@ -2057,20 +2074,20 @@ let sparseLinearize (sv: SparseValue) (coords: int64[]) : int =
 let private sparseTrailingIndexTypes (sv: SparseValue) : IRIndexType list =
     match sv.IndexTypes with _ :: t -> t | [] -> []
 
-/// Full-key SCALAR read (Sparse::operator()).
-let sparseFullScalar (sv: SparseValue) (coords: int64[]) (trailOffset: int64) : Value =
-    let r = sparseLinearize sv coords
-    compactCell sv.Data (r * int sv.TrailingStride + int trailOffset)
+/// The read at a full key and any number of trailing subscripts (compoundRead).
+let sparseRead (sv: SparseValue) (coords: int64[]) (subscripts: int64 list) : Value =
+    tabulatedRead sv.ElemType (sparseTrailingIndexTypes sv) sv.TrailingExtents sv.Data (sparseLinearize sv coords) subscripts
 
-/// Trailing-ROW sub-view for a resolved key (Sparse::row), a VIEW like
-/// compoundRow.
-let sparseRow (sv: SparseValue) (coords: int64[]) : Value =
-    let r = sparseLinearize sv coords
-    VArray
-        { ElemType = sv.ElemType
-          IndexTypes = sparseTrailingIndexTypes sv
-          Extents = [| sv.TrailingStride |]
-          Data = compactRow sv.ElemType sv.Data sv.TrailingStride r }
+/// The block of present cell `r` of a compound or sparse array, over all its
+/// trailing axes (compactBlock), with what a map over it keeps: the present
+/// cells, the trailing extents. None for other values.
+let tabulatedBlocks (v: Value) : (int * int64[] * (int -> BladeArray)) option =
+    match v with
+    | VCompound cv ->
+        Some (int cv.Cardinality, cv.TrailingExtents, compactBlock cv.ElemType (trailingIndexTypes cv) cv.TrailingExtents cv.Data)
+    | VSparse sv ->
+        Some (int sv.Cardinality, sv.TrailingExtents, compactBlock sv.ElemType (sparseTrailingIndexTypes sv) sv.TrailingExtents sv.Data)
+    | _ -> None
 
 /// Partial (residual) sparse indexing: always a gather -- one pass over Keys in
 /// key order keeping the entries whose pinned axes match. Residual keys are the
@@ -2122,8 +2139,8 @@ let sparsePartial (sv: SparseValue) (pinned: (int * int64) list) (freePos: int l
               Keys = subKeys
               RankOf = subRankOf
               Cardinality = subCard
-              TrailingStride = sv.TrailingStride
-              Data = storeOfValues sv.ElemType compact |> tabulatedStore sv.IndexTypes sv.TrailingStride }
+              TrailingExtents = sv.TrailingExtents
+              Data = storeOfValues sv.ElemType compact |> tabulatedStore sv.TrailingExtents }
 
 /// Cell `i` of a sparse array's compact buffer (key order), read in place --
 /// the twin of compoundCompactCell, for the same `contains` contract.

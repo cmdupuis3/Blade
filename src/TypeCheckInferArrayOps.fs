@@ -1155,7 +1155,7 @@ and inferGroupBy ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) values 
             match gridCase with
             | Some (outer, aliasKey) ->
                 let aliases = aliasKey.Split(',') |> List.ofArray
-                let segs = aliases |> List.choose (fun a -> Map.tryFind a env.Segmentations)
+                let segs = aliases |> List.choose (segmentationOf env >> Option.map snd)
                 if arrTy.IndexTypes.Length <> 2 then
                     Error (SegmentedDomainErr $"group_by over segments({aliasKey}): the values must be a rank-2 array over those two axes (got rank {arrTy.IndexTypes.Length})")
                 elif segs.Length <> 2 then
@@ -1362,7 +1362,7 @@ and requireGroupingName ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) 
 /// applied to explicit rows, one per store in declaration order, each a
 /// bare name over its own store's axis with that store's extent.
 and inferUngroupRows ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (rows: Expr list) (alias: string) : TypeResult<TypedExpr> =
-    match Map.tryFind alias env.Segmentations with
+    match segmentationOf env alias |> Option.map snd with
     | None -> Error (SegmentedDomainErr $"ungroup([..], {alias}): '{alias}' is not a `Chunked<..>` index alias in scope")
     | Some seg ->
         match segmentationFileOffsets seg with
@@ -1419,7 +1419,7 @@ and inferUngroup ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (groupe
                 if a.Contains "," then
                     // a grid grouping's result: two axes come back
                     let aliases = a.Split(',') |> List.ofArray
-                    let segs = aliases |> List.choose (fun x -> Map.tryFind x env.Segmentations)
+                    let segs = aliases |> List.choose (segmentationOf env >> Option.map snd)
                     if segs.Length <> 2 then Error (SegmentedDomainErr $"ungroup: the tile grouping's axes {a} are not both in scope")
                     else
                         let bounds = segs |> List.map segmentationOffsets
@@ -1444,7 +1444,7 @@ and inferUngroup ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (groupe
                     let what = if env.Shared.GroupRowMapOuters.ContainsKey outer.Id then "a per-group row map over a KEY grouping" else "a KEY grouping (group_keys)"
                     Error (SegmentedDomainErr $"ungroup(_, {a}): the grouped array is {what}, whose rows are in the grouping's permuted order; restoring the axis is a scatter by its permutation, not built (G90 v2). ungroup restores the axis of a structural grouping (`group_by(_, segments(A))`) and of row maps over one")
                 else
-                match Map.tryFind a env.Segmentations with
+                match segmentationOf env a |> Option.map snd with
                 | None -> Error (SegmentedDomainErr $"ungroup(_, {a}): '{a}' is not a `Chunked<..>` index alias in scope")
                 | Some seg ->
                     let g = int64 (List.length (segmentationOffsets seg) - 1)

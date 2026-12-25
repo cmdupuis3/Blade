@@ -1,0 +1,36 @@
+// TEST: a fold's lambda, and a block's, may read the kernel's parameter (G932)
+// The parameter is spelled as the cell the nest reads through a `const` pointer,
+// and a captured value was taken by a plain reference: BL9002. A captured value
+// is `const` now unless something assigns it.
+struct Pair { a: Float64, b: Float64 }
+let xs = [1.0, 2.0]
+let ys: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let ns: Array<Int64 like Idx<3>> = [1, 2, 3]
+let m: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let zs: Array<Complex128 like Idx<2>> = [complex(1.0, 2.0), complex(3.0, 4.0)]
+let ps = [Pair { a = 1.0, b = 2.0 }, Pair { a = 3.0, b = 4.0 }]
+let ss = ["a", "b"]
+let folded = xs <@> lambda(x) -> reduce(xs, lambda(a, b) -> a + b * x) |> compute
+let tested = xs <@> lambda(x) -> { let gt = lambda(z) -> z > x - 0.1; gt(x) } |> compute
+let whole = ns <@> lambda(n) -> reduce(ns, lambda(a, b) -> a + b * n) |> compute
+let cells = m <@> lambda(c) -> reduce(ys, lambda(a, b) -> a + b * c) |> compute
+let rows = m <@> lambda(r: T^1) -> reduce(ys, lambda(a, b) -> a + b * r(1)) |> compute
+let complexes = zs <@> lambda(z) -> reduce(zs, lambda(a, b) -> a + b * z) |> compute
+let fields = ps <@> lambda(p: Pair) -> reduce(ys, lambda(a, b) -> a + b * p.a + p.b) |> compute
+let joined = ss <@> lambda(s) -> { let f = lambda(t) -> t + s; f("x") } |> compute
+let seeded = ys <@> lambda(x) -> reduce(ys, lambda(a, b) -> a + b * x, 10.0 : Float64) |> compute
+let both = method_for(xs, xs) <@> lambda(x, y) -> reduce(xs, lambda(a, b) -> a * x + b * y) |> compute
+let computed = (ys * 2.0) <@> lambda(x) -> reduce(ys, lambda(a, b) -> a + b * x) |> compute
+let deep = ys <@> lambda(x) -> reduce(ys <@> lambda(y) -> reduce(ys, lambda(a, b) -> a + b * x * y), (+)) |> compute
+// EXPECT: folded = [3.0, 5.0]
+// EXPECT: tested = [true, true]
+// EXPECT: whole = [6, 11, 16]
+// EXPECT: cells = [[3.0, 5.0], [7.0, 9.0]]
+// EXPECT: rows = [5.0, 9.0]
+// EXPECT: complexes = [(-4.0, 12.0), (-6.0, 26.0)]
+// EXPECT: fields = [5.0, 11.0]
+// EXPECT: joined = ["xa", "xb"]
+// EXPECT: seeded = [13.0, 16.0]
+// EXPECT: both = [[3.0, 5.0], [4.0, 6.0]]
+// EXPECT: computed = [5.0, 9.0]
+// EXPECT: deep = [8.0, 14.0]

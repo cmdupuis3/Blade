@@ -33,17 +33,17 @@ let bandWork (name: string) =
 /// Recover the boundary between the leading index and its slice before
 /// unrestricted products erase to ordinary, row-major dense axes.
 let private shape env (at: IRArrayType) head =
-    let resolved =
+    let home, resolved =
         match head with
         | TyNamed (n, []) ->
             match lookupTypeDef n env with
-            | Some (TDIIndexType (_, _, body)) -> body
-            | _ -> head
-        | _ -> head
+            | Some (TDIIndexType (ident, _, body)) -> Blade.TypeLower.aliasHome env ident, body
+            | _ -> env, head
+        | _ -> env, head
     match resolved, at.IndexTypes with
     | _, { Extent = IRSparseKeys (SkDomain p) } :: tail -> Ok (p, true, tail)
     | TyProduct factors, axes ->
-        let factors = Blade.TypeLower.productFactors env factors
+        let factors = Blade.TypeLower.productFactors home factors
         if factors.Length > axes.Length then Error "missing product factors in the lowered array" else
         let leading, tail = List.splitAt factors.Length axes
         let constant c = [{ Const = c; Coefs = []; Divisor = 1L }]
@@ -376,21 +376,23 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
         // coordinate is divided by its tile edge. Different tiles on the
         // same tile diagonal are therefore disjoint and independent.
         let axisEdge = function
-            | TyNamed (alias, []) ->
-                match Map.tryFind alias env.Segmentations with
-                | Some { Levels = [SegRegular k] } -> Some k
+            | (home, TyNamed (alias, [])) ->
+                match segmentationOf home alias with
+                | Some (_, { Levels = [SegRegular k] }) -> Some k
                 | _ -> None
             | _ -> None
         let factors =
             match head with
-            | TyProduct factors -> factors
+            | TyProduct factors -> factors |> List.map (fun f -> (env, f))
             | TyNamed (alias, []) ->
                 match lookupTypeDef alias env with
-                | Some (TDIIndexType (_,_,TyProduct factors)) -> factors
+                | Some (TDIIndexType (ident,_,TyProduct factors)) ->
+                    let home = Blade.TypeLower.aliasHome env ident
+                    factors |> List.map (fun f -> (home, f))
                 | _ ->
                     match env.StructStatics.TryFind alias with
                     | Some info -> info.FieldDecls |> List.map (fun f ->
-                        match f.Type with TyNamed ("Nat",[t]) -> t | _ -> f.Type)
+                        (env, match f.Type with TyNamed ("Nat",[t]) -> t | _ -> f.Type))
                     | None -> []
             | _ -> []
         let factorEdges = List.map axisEdge factors

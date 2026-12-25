@@ -1,0 +1,6 @@
+// TEST: a cell-wise zip of generic matrices of two shapes stops (aborts)
+function cells(a: T^2, b: U^2) = method_for(zip(a, b)) <@> lambda(x, y) -> x * y |> compute
+let a: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let wide: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 1.0], [3.0, 4.0, 1.0]]
+let r = cells(a, wide)
+// ABORT: BL8011

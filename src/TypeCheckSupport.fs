@@ -1871,6 +1871,24 @@ let demandNamedLoopOperand (env: TypeEnv) (tArg: TypedExpr) (opName: string) : T
              | _ -> Ok ())
     | _ -> Ok ()
 
+/// The array types a loop former iterates, one per operand: each operand is given the
+/// shape its iteration demands (a caret variable's, a generic parameter's, a kernel
+/// parameter's: the three demands above) BEFORE its type is read. An operand whose
+/// shape stays unknown is read through `fallback`, by position, and that shape is
+/// linked to nothing: every former takes its types from here (gap G943: a zip of two
+/// `T^1` rows read the fallback, whose element is a Float64 for every instance).
+let loopOperandArrayTypes (env: TypeEnv) (opName: string) (fallback: int -> IRArrayType) (operands: TypedExpr list)
+                          : TypeResult<IRArrayType list> =
+    for ta in operands do
+        materializeArityVar env ta opName
+        materializeGenericLoopOperand env ta opName
+    operands |> List.map (fun ta -> demandNamedLoopOperand env ta opName) |> sequenceResults
+    |> Result.map (fun _ -> operands |> List.mapi (fun i ta -> loopOperandArrayType env (fun () -> fallback i) ta.Type))
+
+/// The fallback of an operand with no surface expression to read a shape from.
+let unshapedOperand (_: int) : IRArrayType =
+    { ElemType = IRTScalar ETFloat64; IndexTypes = []; IsVirtual = false; Identity = None }
+
 /// Tag-check helper: validate that each index argument's nominal tag (if any)
 /// agrees with the corresponding array slot's nominal tag. Slot tags starting
 /// with "__" are internal synthetic markers and skipped. Untagged ints into
@@ -3672,6 +3690,14 @@ let internal numericMixMessage (opName: string) (offender: TypedExpr) (oe: ElemT
     | None ->
         $"{head}. Convert one of them with the type in call position -- {pS}({operandName}) -- or the other operand to {oS}."
 
+/// Does the operator compute a value from two values: arithmetic, a comparison, a
+/// logical operator? (The others build and combine computations.)
+let internal isValueOperator (op: BinOp) : bool =
+    match op with
+    | OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret
+    | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpAnd | OpOr -> true
+    | _ -> false
+
 /// The operators the mixing rule judges, as written: arithmetic (except `^`,
 /// whose exponent is polymorphic) and the comparisons.
 let internal binOpMixName (op: BinOp) : string option =
@@ -3762,6 +3788,22 @@ let internal nonBoolOperandOf (env: TypeEnv) (t: IRType) : string option =
         match nonNumericOperandOf env t with
         | Some n when n.NKind <> "Bool" -> Some n.NWhat
         | _ -> None
+
+/// `%` is the remainder of two integers or of two floats of one width (formalism 2.4:
+/// C's fmod, the owner's ruling, G843); a complex number has none. What an operand of
+/// `%` is when it is a KNOWN complex, or an array of them; None otherwise.
+let internal complexOperandOf (env: TypeEnv) (t: IRType) : string option =
+    match operandMixElem env t with
+    | Some (et, isArr) when litClassOf et >= 2 ->
+        let s = ppIRType (IRTScalar et)
+        Some (if isArr then $"an array of {s} elements" else $"a {s}")
+    | _ -> None
+
+/// The refusal of `%` over complex numbers, `subject` naming what meets them.
+let internal complexModuloMessage (subject: string) (what: string) : string =
+    $"`%%` is the remainder of two integers or two floats: {subject} {what}, and a complex number has none -- "
+    + "take it of a component, `real(z) % m`."
+
 /// The numbers-only rule over one operator node: `Some (leftIsOffender,
 /// message)` when an arithmetic operator (`+ - * / % ^`, elementwise or
 /// outer) has a non-numeric operand -- `+` between two Strings is
@@ -4267,6 +4309,33 @@ let internal peerLiteralMisfit (env: TypeEnv) (target: ElemType) (peer: TypedExp
         Some (ImplicitNumericMix (LiteralDefaults.misfitMessage target text))
     | None -> None
 
+/// The element types a kernel parameter is HINTED with (Subst.SetElemHint: the
+/// element of the operand it meets, known before the kernel's body is typed). Not
+/// Int64: it is what an open integer partner already gives, and a position's type.
+let internal hintableElem (et: ElemType) : bool =
+    match et with
+    | ETInt32 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 -> true
+    | _ -> false
+
+/// Is the parameter hinted with an element narrower than its class's default? A literal
+/// beside it has taken that width already; one beside any other open value is wide.
+let internal hasNarrowHint (subst: Subst) (v: int) : bool =
+    match subst.GetElemHint v with
+    | Some (ETInt32 | ETNat32 | ETNat64 | ETFloat32 | ETComplex64) -> true
+    | _ -> false
+
+/// Is arithmetic between a value whose element is `h` and `partner`, a real scalar,
+/// typed as that value (formalism 2.4)? The same width, a float literal, which takes
+/// the width of what it meets, or a real beside a complex: its own component width
+/// keeps the element, and any other is the mixing rule's to refuse (BL3020).
+let internal partnerKeepsElem (subst: Subst) (h: ElemType) (partner: TypedExpr) : bool =
+    match literalOnlyElem subst partner with
+    | Some le -> litClassOf le = 1 && litClassOf h >= 1 || litClassOf le = 0 && litClassOf h = 0
+    | None ->
+        match IR.stripUnits (subst.Resolve partner.Type) with
+        | IRTScalar p -> p = h || (litClassOf p = 1 && litClassOf h = 2)
+        | _ -> false
+
 /// A FLOAT literal at a place where it must be of ONE TYPE with a value still
 /// open in a generic body (`if x > 0.0 then x else 0.0` over `x: T`, the seed of
 /// a fold over `row: T^1`): typed as that value's variable, which every instance
@@ -4282,7 +4351,7 @@ let internal joinLiteralToOpen (env: TypeEnv) (openTy: IRType) (literal: TypedEx
     | Some le, (IRTInfer v as var)
         when litClassOf le = 1
              && (if subst.IsPolymorphicId v then env.CurrentGenericObligations.IsSome
-                 else env.InLambdaBody && (subst.GetElemHint v).IsNone && not (subst.IsIndexDefault v))
+                 else env.InLambdaBody && not (hasNarrowHint subst v) && not (subst.IsIndexDefault v))
              && (subst.GetLiteralDefault v).IsNone && (subst.GetElemCast v).IsNone
              && (subst.GetArityConstraint v).IsNone && (subst.GetRankLowerBound v).IsNone ->
         retypeLiteralOnly subst ETFloat64 literal
@@ -4763,7 +4832,7 @@ let internal textLabelCastRefusal (env: TypeEnv) (name: string) (t: IRType) : Ty
 /// first; its second is read by the judgment itself).
 let internal genericObligationVar (ob: GenericObligation) : int =
     match ob with
-    | GOCast (v, _, _, _) | GOFractionalMath (v, _) | GOPromotion (v, _, _, _) | GOElemAgree (v, _, _) | GOElemIs (v, _)
+    | GOCast (v, _, _, _) | GOFractionalMath (v, _) | GOPromotion (v, _, _, _) | GOElemAgree (v, _, _) | GOElemMeets (v, _, _) | GOElemIs (v, _)
     | GOLiteralFit (v, _, _) | GOLiteralJoin (v, _)
     | GOBroadcastElem (v, _, _, _) | GOPowExponent (v, _) | GOPowBase (v, _) -> v
     | GONumericOperand (v, _, _) -> v
@@ -4790,6 +4859,27 @@ let internal powExponentClash (baseElem: ElemType) (expElem: ElemType) : string 
                 Some $"{bS} ^ {eS} is a {ppIRType (IRTScalar r)} power, which the {bS}-typed result would truncate"
             | None -> Some $"^ is not defined between {bS} and {eS}"
 
+/// The element a (resolved) type carries, when it is concrete -- an array's
+/// own element included: a generic obligation on `x: T` judges the ELEMENT an
+/// array instance gives `T` (`sqrt(xs)` over Int64 elements truncates just as
+/// `sqrt(n)` does).
+let internal concreteElemOf (subst: Subst) (t: IRType) : ElemType option =
+    let rec go (t: IRType) =
+        match IR.stripUnits (subst.Resolve t) with
+        | IRTScalar et -> Some et
+        | IRTIdxTagged (inner, _) ->
+            (match IR.stripUnits (subst.Resolve inner) with IRTScalar et -> Some et | _ -> None)
+        | ArrayElem arr -> go arr.ElemType
+        | _ -> None
+    go t
+
+/// The element of a type a call hands a parameter: `concreteElemOf`, and a literal's
+/// default where nothing has given it a width yet.
+let internal argumentElemOf (subst: Subst) (t: IRType) : ElemType option =
+    match concreteElemOf subst t, IR.stripUnits (subst.Resolve t) with
+    | None, IRTInfer v -> subst.GetLiteralDefault v
+    | e, _ -> e
+
 /// The GENERIC OBLIGATIONS of a callee (TypeEnv.GenericObligation), judged
 /// against one instance: `instanceOf v` is the concrete element the call
 /// gives declaration variable `v` (None = still open: not judged here).
@@ -4815,6 +4905,27 @@ let internal judgeGenericObligationsCore (env: TypeEnv) (fname: string) (obligat
                     | RealCounterpart, ETComplex128 -> ETFloat64
                     | _ -> e)
             | None -> None
+    // Two values whose elements arithmetic makes one type, `src` and `src2` at this call.
+    let elementsMeet (src: ElemType) (src2: ElemType option) (opName: string) =
+        match src2 with
+        | Some src2 when src2 <> src ->
+            let s1 = ppIRType (IRTScalar src)
+            let s2 = ppIRType (IRTScalar src2)
+            let conv =
+                match IR.promoteElemType src src2 with
+                | Some t when t = src || t = src2 ->
+                    let from = if t = src then s2 else s1
+                    let tn = ppIRType (IRTScalar t)
+                    $"convert the {from} argument with the type in call position, {tn}(xs) for an array "
+                    + $"(elementwise) or {tn}(x) for a scalar."
+                | _ -> "convert one of them with the type in call position, Float64(xs)."
+            // BL3019, the generic-obligation family's code (GOPromotion's).
+            Some (InvalidCast ($"'{fname}' applies {opName} between values of two of its generic parameter types, "
+                               + $"and this call gives their elements two types, {s1} and {s2}: arguments whose "
+                               + "elements meet through arithmetic must agree EXACTLY -- no argument is converted "
+                               + "implicitly, and a literal's CLASS is its spelling (`1` is an integer, `1.0` a "
+                               + "float). To compute in one type, " + conv))
+        | _ -> None
     obligations |> List.tryPick (fun ob ->
         let vid = genericObligationVar ob
         match rootOf vid |> Option.bind instanceVia with
@@ -4964,6 +5075,8 @@ let internal judgeGenericObligationsCore (env: TypeEnv) (fname: string) (obligat
                                             + "this call makes that type String: arithmetic is defined on numbers only "
                                             + "(`+` between two Strings joins them; no other operator applies to a String). "
                                             + "Pass a number."))
+                 | _ when (opName = "%" || opName = "(%)") && litClassOf src >= 2 ->
+                     Some (TypeMismatchErr (complexModuloMessage $"'{fname}' applies it to a value of its generic parameter type, and this call makes that type" (ppIRType (IRTScalar src))))
                  | _ -> None)
             | GOBoolOperand (_, opName) when src <> ETBool ->
                 Some (TypeMismatchErr ($"'{fname}' applies `{opName}` to a value of its generic parameter type, and "
@@ -4993,45 +5106,13 @@ let internal judgeGenericObligationsCore (env: TypeEnv) (fname: string) (obligat
                                    + $"the result as {elemS}, and this call makes that type {srcS}: the result would be "
                                    + $"{srcS}, and Blade converts nothing implicitly. Convert the argument first -- "
                                    + $"{elemS}(xs) -- or leave the type of that result to the call."))
-            | GOElemAgree (_, other, opName) ->
-                match rootOf other |> Option.bind instanceOf with
-                | Some src2 when src2 <> src ->
-                    let s1 = ppIRType (IRTScalar src)
-                    let s2 = ppIRType (IRTScalar src2)
-                    let conv =
-                        match IR.promoteElemType src src2 with
-                        | Some t when t = src || t = src2 ->
-                            let from = if t = src then s2 else s1
-                            let tn = ppIRType (IRTScalar t)
-                            $"convert the {from} argument with the type in call position, {tn}(xs) for an array "
-                            + $"(elementwise) or {tn}(x) for a scalar."
-                        | _ -> "convert one of them with the type in call position, Float64(xs)."
-                    // BL3019, the generic-obligation family's code (GOPromotion's).
-                    Some (InvalidCast ($"'{fname}' applies {opName} between values of two of its generic parameter types, "
-                                       + $"and this call gives their elements two types, {s1} and {s2}: arguments whose "
-                                       + "elements meet through arithmetic must agree EXACTLY -- no argument is converted "
-                                       + "implicitly, and a literal's CLASS is its spelling (`1` is an integer, `1.0` a "
-                                       + "float). To compute in one type, " + conv))
-                | _ -> None)
+            | GOElemAgree (_, other, opName) -> elementsMeet src (rootOf other |> Option.bind instanceOf) opName
+            | GOElemMeets (_, other, opName) -> elementsMeet src (argumentElemOf env.Shared.Subst other) opName)
 
 /// judgeGenericObligationsCore, one obligation at a time (the first refusal).
 let internal judgeGenericObligations (env: TypeEnv) (fname: string) (obligations: GenericObligation list)
                                      (instanceOf: int -> ElemType option) : TypeError option =
     obligations |> List.tryPick (fun ob -> judgeGenericObligationsCore env fname [ ob ] instanceOf)
-
-/// The element a (resolved) type carries, when it is concrete -- an array's
-/// own element included: a generic obligation on `x: T` judges the ELEMENT an
-/// array instance gives `T` (`sqrt(xs)` over Int64 elements truncates just as
-/// `sqrt(n)` does).
-let internal concreteElemOf (subst: Subst) (t: IRType) : ElemType option =
-    let rec go (t: IRType) =
-        match IR.stripUnits (subst.Resolve t) with
-        | IRTScalar et -> Some et
-        | IRTIdxTagged (inner, _) ->
-            (match IR.stripUnits (subst.Resolve inner) with IRTScalar et -> Some et | _ -> None)
-        | ArrayElem arr -> go arr.ElemType
-        | _ -> None
-    go t
 
 /// GENERIC OBLIGATIONS at a call, judged against the call judgment's
 /// instantiation: `mapping` is its declaration-variable -> copy map, and a
@@ -5076,6 +5157,16 @@ let internal genericObligationClash (env: TypeEnv) (tFunc: TypedExpr) (paramTys:
                 match ob with
                 | GOPowBase (v, _) when isArr (instShape v) -> Some (refuse ())
                 | GOPowExponent (b, e) when isArr (instShape e) && isScalarTy (instShape b) -> Some (refuse ())
+                // A nested function called with a SCALAR reads this value beside it, and
+                // its result is typed as its own argument (ownBesideEnclosing).
+                | GOElemMeets (v, other, opName) when (opName = "+" || opName = "-" || opName = "*" || opName = "/" || opName = "%")
+                                                      && isArr (instShape v)
+                                                      && (match env.Shared.Subst.Resolve other |> IR.stripUnits with
+                                                          | IRTScalar _ | IRTInfer _ -> true
+                                                          | _ -> false) ->
+                    Some (InvalidCast ($"a function nested in '{fname}' applies {opName} between its own scalar argument and a value of '{fname}'s "
+                                       + "generic parameter type, and this call makes that type an ARRAY: the nested function's result is typed "
+                                       + "as its own argument, so there is no array for the cells to land in. Hand it the array as an argument."))
                 | _ -> None
             // The numbers-only rule at an instance with NO ELEMENT CLASS -- a
             // struct, a sum-type value, a tuple, a function (`outer(lambda(x) ->
@@ -5234,6 +5325,20 @@ let internal propagateGenericObligations (env: TypeEnv) (tFunc: TypedExpr)
                       | Some (IRTInfer c) when env.Shared.Subst.IsPolymorphicId c && c <> r -> Some c
                       | _ -> None)
                  | _ -> None
+             // The caller's variable for one of the callee's, or the type the call gives it.
+             // A nested function's obligation may also name a variable of a declaration
+             // around it, which no call maps.
+             let side (x: int) : Choice<int, IRType> option =
+                 match callerVar x, env.Shared.Subst.Resolve (IRTInfer x) |> IR.stripUnits with
+                 | Some c, _ -> Some (Choice1Of2 c)
+                 | None, IRTInfer r ->
+                     (match Map.tryFind r inst with
+                      | Some t -> if (argumentElemOf env.Shared.Subst t).IsSome then Some (Choice2Of2 t) else None
+                      | None ->
+                          if env.CurrentSignature :: env.EnclosingSignatures |> List.concat
+                             |> List.exists (fun t -> (freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve t)).Contains r)
+                          then Some (Choice1Of2 r) else None)
+                 | None, _ -> None
              for ob in obs do
                  match ob with
                  | GOCast (v, h, t, rd) ->
@@ -5282,8 +5387,16 @@ let internal propagateGenericObligations (env: TypeEnv) (tFunc: TypedExpr)
                  | GOElemIs (v, e) ->
                      callerVar v |> Option.iter (fun c -> acc.Add(GOElemIs (c, e)))
                  | GOElemAgree (v, w, o) ->
-                     match callerVar v, callerVar w with
-                     | Some c, Some d when c <> d -> acc.Add(GOElemAgree (c, d, o))
+                     // Each side is the caller's variable for it, or a type: what the call
+                     // hands a parameter.
+                     (match side v, side w with
+                      | Some (Choice1Of2 c), Some (Choice1Of2 d) when c <> d -> acc.Add(GOElemAgree (c, d, o))
+                      | Some (Choice1Of2 c), Some (Choice2Of2 t) | Some (Choice2Of2 t), Some (Choice1Of2 c) ->
+                          acc.Add(GOElemMeets (c, t, o))
+                      | _ -> ())
+                 | GOElemMeets (v, t, o) ->
+                     match side v with
+                     | Some (Choice1Of2 c) -> acc.Add(GOElemMeets (c, t, o))
                      | _ -> ()
          | _ -> ())
     | _ -> ()
@@ -6223,15 +6336,61 @@ let internal coIterHeadName (h: IRIndexType) : string =
 // ---------------------------------------------------------------------------
 
 /// Is the variable `vid` one of the parameters of the declaration whose body is
-/// being checked (TypeEnv.CurrentSignature)?
+/// being checked (TypeEnv.CurrentSignature), or of one around it?
 let internal isCurrentDeclParam (env: TypeEnv) (vid: int) : bool =
-    match List.rev env.CurrentSignature with
-    | _ret :: ps ->
-        ps |> List.exists (fun p ->
-            match env.Shared.Subst.Resolve p with
-            | IRTInfer pid -> pid = vid
-            | _ -> false)
-    | [] -> false
+    env.CurrentSignature :: env.EnclosingSignatures
+    |> List.exists (fun signature ->
+        match List.rev signature with
+        | _ret :: ps ->
+            ps |> List.exists (fun p ->
+                match env.Shared.Subst.Resolve p with
+                | IRTInfer pid -> pid = vid
+                | _ -> false)
+        | [] -> false)
+
+/// Two open variables that meet in a NESTED function's body, one its own and one of a
+/// declaration around it (`z + q` in `{ let n = lambda(z) -> z + q; .. }`): the own one.
+/// The enclosing variable has one type for every call of the nested function, and the own
+/// one is each call's to decide -- an array beside a scalar `q` -- so the two are not one
+/// variable, and the result has the own one's shape. None for any other pair. Their
+/// elements meet as any two do: recordOwnBesideEnclosing.
+let internal ownBesideEnclosing (env: TypeEnv) (a: int) (b: int) : int option =
+    if env.EnclosingSignatures.IsEmpty then None
+    else
+        let subst = env.Shared.Subst
+        let varsOf (ts: IRType list) = ts |> List.map (subst.Resolve >> freeInferVars subst) |> Set.unionMany
+        let own = varsOf (currentParamTypes env)
+        let enclosing = Set.difference (varsOf (List.concat env.EnclosingSignatures)) own
+        // (an element cast's variable, `Float64(z)`, belongs where its source does)
+        let rec within (fuel: int) (vars: Set<int>) (v: int) =
+            vars.Contains v
+            || (fuel > 0 && subst.GetElemCastSources v @ subst.GetDerivedSources v
+                            |> List.exists (fun s ->
+                                match IR.stripUnits (subst.Resolve (IRTInfer s)) with
+                                | IRTInfer leaf -> within (fuel - 1) vars leaf
+                                | _ -> false))
+        let isOwn = within 16 own
+        let isEnclosing v = within 16 enclosing v && not (isOwn v)
+        if isOwn a && isEnclosing b then Some a
+        elif isOwn b && isEnclosing a then Some b
+        else None
+
+/// Do `a` and `b` meet as ownBesideEnclosing says? Then their elements must be one type at
+/// every instance, as two variables that arithmetic makes one are: recorded against the
+/// nested function (GOElemAgree), judged where its call or the enclosing one decides both.
+let internal recordOwnBesideEnclosing (env: TypeEnv) (op: BinOp) (a: int) (b: int) : bool =
+    match ownBesideEnclosing env a b, binOpMixName op, env.CurrentGenericObligations with
+    | None, _, _ -> false
+    | Some own, Some opName, Some acc ->
+        let other = if own = a then b else a
+        let target (v: int) = env.Shared.Subst.GetElemCast v |> Option.map snd
+        (match target own, target other with
+         | None, None -> acc.Add(GOElemAgree (own, other, opName))
+         | Some t, None -> acc.Add(GOElemMeets (other, IRTScalar t, opName))
+         | None, Some t -> acc.Add(GOElemMeets (own, IRTScalar t, opName))
+         | Some _, Some _ -> ())
+        true
+    | Some _, _, _ -> true
 
 /// Could this argument be an INDEX -- an integer, an index value, `_`, or a
 /// still-open variable (a parameter used only as a subscript is an index,
@@ -6625,6 +6784,33 @@ let typedExprMapChildren (f: TypedExpr -> TypedExpr) (expr: TypedExpr) : TypedEx
         | TExprPartialApp (op, a, isLeft) -> TExprPartialApp (op, f a, isLeft)
     { expr with Kind = kind }
 
+/// The refusal (BL3018) of a field read `v.field` whose object's type is KNOWN
+/// and has no fields: a number, a Bool, a String, a complex, an index value, an
+/// array, a tuple, a function, a sum type. None for a struct (its own field list
+/// answers), for a type still open and for one no declaration here describes.
+let internal fieldlessReceiverError (env: TypeEnv) (receiver: IRType) (field: string) : TypeError option =
+    let show (t: IRType) = ppIRType (env.Shared.Subst.Resolve t)
+    let refuse what advice = Some (FieldOfNonStruct (field, what, advice))
+    let isStruct (t: IRType) =
+        match IR.stripUnits (env.Shared.Subst.Resolve t) with
+        | IRTNamed n -> (match lookupTypeDef n env with Some (TDIStruct _) -> true | _ -> false)
+        | _ -> false
+    match IR.stripUnits (env.Shared.Subst.Resolve receiver) with
+    | IRTScalar (ETComplex64 | ETComplex128) ->
+        refuse $"a value of type {show receiver}" "; the parts of a complex number are `real(z)` and `imag(z)`"
+    | IRTScalar _ | IRTNat _ | IRTIdxTagged _ -> refuse $"a value of type {show receiver}" ""
+    | ArrayElem arr when isStruct arr.ElemType ->
+        refuse $"an array, {show receiver}," $"; read one cell's (`a(i).{field}`) or map over the cells (`method_for(a) <@> lambda(p) -> p.{field}`)"
+    | ArrayElem _ -> refuse $"an array, {show receiver}," ""
+    | IRTTuple _ -> refuse $"a tuple, {show receiver}," "; a tuple's components are read by position, `t[0]`"
+    | FuncElem _ -> refuse $"a function, {show receiver}," ""
+    | IRTNamed n ->
+        (match lookupTypeDef n env with
+         | Some (TDIVariant _) ->
+             refuse $"a value of the sum type {Blade.Types.TypeOrigins.sourceName n}" "; read a constructor's payload with `match`"
+         | _ -> None)
+    | _ -> None
+
 /// F2 (floor round, 2026-11-19): a FIELD read `q.x` or a literal TUPLE
 /// projection `p[k]` of a value whose type was still OPEN when the read was
 /// typed -- an unannotated kernel parameter, typed before its slot unified it
@@ -6637,15 +6823,20 @@ let typedExprMapChildren (f: TypedExpr -> TypedExpr) (expr: TypedExpr) : TypedEx
 /// object's type is known, the read's type IS the field's / the component's:
 /// called at every seam that has just unified a kernel's parameters (and at a
 /// direct application), it binds each such read whose own variable is still
-/// unresolved, innermost first (`q.a.b`). Nothing is converted and nothing is
-/// refused here: a read whose variable another constraint already resolved
-/// keeps it (the class judgments downstream see the reconstructed types).
+/// unresolved, innermost first (`q.a.b`). Nothing is converted: a read whose
+/// variable another constraint already resolved keeps it (the class judgments
+/// downstream see the reconstructed types). A field read whose object turns out
+/// to have no such field is this declaration's error (TypeErrorRaised), before a
+/// later judgment refuses the program for the type the read never had.
 let rec internal settleOpenProjections (env: TypeEnv) (expr: TypedExpr) : unit =
     for child in typedExprChildren expr do settleOpenProjections env child
     let openVar (t: IRType) =
         match env.Shared.Subst.Resolve t with
         | IRTInfer v -> not (env.Shared.Subst.IsPolymorphicId v)
         | _ -> false
+    let raiseAt (at: TypedExpr) (err: TypeError) : unit =
+        if at.Span.StartLine > 0 then setCurrentExprSpan at.Span
+        raise (TypeErrorRaised (err, None))
     match expr.Kind with
     | TExprField (obj, field, _) when openVar expr.Type ->
         (match IR.stripUnits (env.Shared.Subst.Resolve obj.Type) with
@@ -6654,9 +6845,9 @@ let rec internal settleOpenProjections (env: TypeEnv) (expr: TypedExpr) : unit =
               | Some (TDIStruct (_, _, fields, _)) ->
                   (match fields |> List.tryFind (fun (n, _) -> n = field) with
                    | Some (_, fieldTy) -> unify env.Shared.Subst expr.Type fieldTy |> ignore
-                   | None -> ())
-              | _ -> ())
-         | _ -> ())
+                   | None -> raiseAt expr (StructFieldUnknown (typeName, field, fields |> List.map fst, "")))
+              | _ -> fieldlessReceiverError env obj.Type field |> Option.iter (raiseAt expr))
+         | _ -> fieldlessReceiverError env obj.Type field |> Option.iter (raiseAt expr))
     | TExprTupleIndex (tuple, { Kind = TExprLit (LitInt k) }) when openVar expr.Type ->
         (match IR.stripUnits (env.Shared.Subst.Resolve tuple.Type) with
          | IRTTuple ts when k >= 0L && int k < ts.Length -> unify env.Shared.Subst expr.Type (ts[int k]) |> ignore
@@ -8233,8 +8424,8 @@ let internal haloWindowReadType (env: TypeEnv) (tag: string) : IRType option =
         else IRTIdxTagged (IRTScalar ETInt64, IRefNamed name)
     match tag with
     | HaloWinTag (false, inner, _) ->
-        match Map.tryFind inner env.Segmentations with
-        | Some seg -> Some (positionOf (defaultArg seg.Source.Tag ""))
+        match segmentationOf env inner with
+        | Some (_, seg) -> Some (positionOf (defaultArg seg.Source.Tag ""))
         | None -> Some (positionOf inner)
     | HaloWinTag (true, inner, _) when inner <> "" -> Some (positionOf inner)
     | _ -> None
@@ -10667,7 +10858,7 @@ let private instantiatedReturn (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedEx
         // lambda annotation's `T^k` minted in the body.
         let isOwn (aid: int) =
             env.Shared.Subst.IsPolymorphicId aid
-            && ((env.CurrentSignature @ env.NestedSignature
+            && ((env.CurrentSignature :: env.EnclosingSignatures |> List.concat
                  |> List.exists (fun t -> (freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve t)).Contains aid))
                 // (a let-bound lambda typed as the declaration it abbreviates, formalism 4.3: its parameters are its
                 // signature. `let h = lambda(y) -> f(y)` took `f`'s declared return, which `f`'s first call then typed.)
@@ -14287,22 +14478,26 @@ let internal providerSectionSteering (env: TypeEnv) (structName: string) (field:
         | _ -> ""
     | None -> ""
 
-/// Resolve a field ACCESS (`v.f`, `v.f(i)`) against a named type.
+/// Resolve a field ACCESS (`v.f`, `v.f(i)`) against its object's type.
 ///
 ///   `Ok (Some (ty, idx))` -- the name is a declared field.
 ///   `Error (StructFieldUnknown ...)` -- the type IS a struct and the name is
 ///       not one of its fields (BL3018).
-///   `Ok None` -- NO VERDICT. Every other named type reaches field syntax too
-///       (aliases, variants, provider index types), and there the historical
-///       fresh-type-variable fallback is still the right answer. Only a
-///       resolved struct has the field list needed to refuse.
+///   `Error (FieldOfNonStruct ...)` -- the type is known and has no fields.
+///   `Ok None` -- NO VERDICT: the type is still open (a kernel's parameter,
+///       settled by settleOpenProjections; a generic one, BL3024), or a name
+///       only a provider describes. The read answers a fresh type variable.
 ///
 /// Before this existed both call sites defaulted a miss to `Fresh(), 0`, so
 /// `sample.vars.xdim` typechecked into an array of unknown extent and failed
 /// (if at all) in the provider emitter, describing a symptom.
-let internal structFieldAccess (env: TypeEnv) (typeName: string) (field: string)
+let internal structFieldAccess (env: TypeEnv) (receiver: IRType) (field: string)
                                : Result<(IRType * int) option, TypeError> =
-    match lookupTypeDef typeName env with
+    let typeName, def =
+        match env.Shared.Subst.Resolve receiver with
+        | IRTNamed n -> n, lookupTypeDef n env
+        | _ -> "", None
+    match def with
     | Some (TDIStruct (_, _, fields, _)) ->
         match fields |> List.tryFindIndex (fun (n, _) -> n = field) with
         | Some idx -> Ok (Some (snd (fields[idx]), idx))
@@ -14310,7 +14505,10 @@ let internal structFieldAccess (env: TypeEnv) (typeName: string) (field: string)
             Error (StructFieldUnknown (typeName, field,
                                        fields |> List.map fst,
                                        providerSectionSteering env typeName field))
-    | _ -> Ok None
+    | _ ->
+        match fieldlessReceiverError env receiver field with
+        | Some err -> Error err
+        | None -> Ok None
 
 // Recursive-array windowing (docs/plans/plan-rec-array-windowing.md, P1;
 // bench/notes/peakmem-microkernel-plan.md PM33/PM34)

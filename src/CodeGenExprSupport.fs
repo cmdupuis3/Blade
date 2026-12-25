@@ -1642,6 +1642,7 @@ let rowDestPlanOf (callee: IRExpr) : Blade.OptimizePlans.RowDestPlan option =
     match callee with
     | IRVar (fid, _) -> Blade.OptimizeRowDest.RowDestTable.tryCallee fid
     | _ -> None
+
 let rowDestParams (f: IRId) : (string * string) list =
     match Blade.OptimizeRowDest.RowDestTable.tryCallee f with
     | Some p -> [ ($"Array<{rowDestElem p}, {p.Cells.Length}>", "__row_dest") ]
@@ -2145,6 +2146,61 @@ let bindReturnedTable (ind: string) (owns: bool) (name: string) : string list * 
     else
         let ex = avoidUserSpelled (name + "__owned_extents")
         ([ $"{ind}const size_t* {ex} = {name}.extents;" ], Some ex)
+
+/// A CALL THAT MAKES AN ARRAY OR HANDS AN ARGUMENT'S BACK (LentOrNew, gap G964):
+/// `let r = pick(k, x)` with `function pick(k, x: mut A) = if k > 0 then x else
+/// snap(x)`. Some the arguments whose storage may come back: the array is the
+/// caller's to free exactly when it stands in none of them (`newArrayTest`, asked
+/// right after the call). None when the call never makes one, or when the test
+/// could not be asked: an argument that is no name, or a name something the call
+/// runs points at another array.
+let mayBeNewCall (call: IRExpr) : IRExpr list option =
+    // does anything the call runs assign a whole array to `id`?
+    let repoints (id: IRId) =
+        let seen = System.Collections.Generic.HashSet<IRId>()
+        let rec within (e: IRExpr) =
+            StackGuard.check "call that may hand an array back" Blade.Ast.noSpan
+            e |> existsIRExpr (fun n ->
+                match n with
+                | IRAssign (LVVar t, _) -> t = id
+                | _ ->
+                    match resolveCallable n with
+                    | Some c when seen.Add c.Id -> within c.Body
+                    | _ -> false)
+        within call
+    match call, inferExprType call with
+    | IRApp (f, args, _), (ArrayElem at as ty)
+            when Blade.Optimize.holdsNoStorage at.ElemType && (isFreeableSparseArrayType at || isTwoLevelRagged at || isPlainDensePool ty) ->
+        (match freshReturnOf f, resolveCallable f with
+         | LentOrNew (positions, true), Some c when (rowDestPlanOf f).IsNone && args.Length = c.Params.Length ->
+             let lent = positions |> List.map (fun i -> List.item i args)
+             let named (e: IRExpr) =
+                 match e with
+                 | IRVar (id, _) -> not ((reboundVarIdsCell ()).Value.Contains id) || not (repoints id)
+                 | _ -> false
+             if lent |> List.forall named then Some lent else None
+         | _ -> None)
+    | _ -> None
+
+/// Does the array such a call made bring a heap table of lengths? (One it hands
+/// back brings its owner's.)
+let newArrayOwnsTable (call: IRExpr) : bool =
+    match call with
+    | IRApp (f, _, _) -> resolveCallable f |> Option.exists (fun c -> returnedTypeOwnsTable c.RetType)
+    | _ -> false
+
+/// The C++ test that the array `name`, just returned, stands in no pool of the
+/// arguments `lent`: a whole array handed back is the argument's own storage, a row
+/// of it points into the argument's pool.
+let newArrayTest (render: IRExpr -> string) (call: IRExpr) (lent: IRExpr list) (name: string) : string =
+    let rankOf (e: IRExpr) = match inferExprType e with ArrayElem at -> arrayRank at | _ -> 0
+    lent |> List.map (fun arg ->
+        if rankOf arg = rankOf call then $"{name}.data != {render arg}.data"
+        else $"!nested_array_utilities::stands_in({name}, {render arg})")
+    |> String.concat " && "
+
+/// The name of the flag that holds that test.
+let isNewFlag (name: string) : string = avoidUserSpelled (name + "__is_new")
 
 /// An `if` whose every arm is a call returning storage of its own (`if c then f(a) else g(b)`, gap G527): one arm runs, so
 /// the value is that callee's fresh pool, whichever it is. `fresh` judges a callee: the facts under construction, or the

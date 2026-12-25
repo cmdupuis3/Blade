@@ -14,6 +14,15 @@ open Blade.Types
 
 // Error Types (public -- consumed by Lowering.fs and Main.fs)
 
+/// Why a type name answers nothing (UnknownTypeName, BL2012).
+type UnknownTypeReason =
+    /// `isGeneric`: written with type arguments. `candidates`: near spellings.
+    | NoSuchType of isGeneric: bool * candidates: string list
+    /// A single capital outside every signature.
+    | VariableOutsideSignature
+    | TypeDeclaredLater of line: int
+    | TypeContainsItself
+
 type TypeError =
     | UnboundVariable of string
     /// BL2009. A second top-level `function` declaration reusing a name its
@@ -388,6 +397,9 @@ type TypeError =
     /// neither a declared unit nor a built-in scale constant. `candidates`
     /// holds near-miss spellings already in scope, for the message.
     | UnknownUnitName of name: string * declName: string * candidates: string list
+    /// BL2012: a type name (an alias's body, a field, a parameter, an
+    /// annotation) that no declaration above it, import or type variable answers.
+    | UnknownTypeName of name: string * why: UnknownTypeReason
     // Parameter defaults (BL3012)
     /// A required (default-less) parameter follows a defaulted one: defaults
     /// are TRAILING (classic rule), or omitted-argument calls would be
@@ -594,6 +606,10 @@ type TypeError =
     /// (empty when there is none) -- e.g. a provider `<mod>__vars` access
     /// whose name is really filed under the sibling `<mod>__dims`.
     | StructFieldUnknown of structName: string * field: string * available: string list * steering: string
+    /// BL3018 too: a field read `v.f` whose object is a value of a type without
+    /// fields (a number, an array, a tuple, a function, a sum type).
+    /// `receiver` says what it is, `advice` what to write instead ("" for none).
+    | FieldOfNonStruct of field: string * receiver: string * advice: string
     | StructSpreadBase of structName: string
     | StructSpreadNotStruct of structName: string * got: string
     | StructSpreadRedundant of structName: string

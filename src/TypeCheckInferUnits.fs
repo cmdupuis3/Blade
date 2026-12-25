@@ -332,7 +332,7 @@ and private inferArithScalarAt (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL:
                  | _ -> None)
             | _ -> None
         match env.CurrentGenericObligations with
-        | Some acc when not env.InLambdaBody ->
+        | Some acc when typesDeclarationBody env ->
             (match genVar tL.Type, genVar tR.Type, concreteElem tL.Type with
              | Some b, Some e, _ when b <> e -> acc.Add(GOPowExponent (b, e))
              | None, Some e, Some be -> acc.Add(GOPowBase (e, be))
@@ -359,16 +359,19 @@ and private inferArithScalarAt (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL:
         // scalar beside an array is the call's elementwise lift.
         (match op with
          | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpAnd | OpOr
-                when env.CurrentGenericObligations.IsSome && not env.InLambdaBody ->
+                when env.CurrentGenericObligations.IsSome && typesDeclarationBody env ->
              (match genVar tL.Type, genVar tR.Type with
               | Some a, Some b when a <> b
-                                   && (env.Shared.Subst.GetElemCast a).IsNone && (env.Shared.Subst.GetElemCast b).IsNone ->
+                                   && (env.Shared.Subst.GetElemCast a).IsNone && (env.Shared.Subst.GetElemCast b).IsNone
+                                   && not (recordOwnBesideEnclosing env op a b) ->
                   unify env.Shared.Subst (IRTInfer a) (IRTInfer b) |> ignore
               | _ -> ())
          | _ -> ())
         if isArithOp then
             match genVar tL.Type, genVar tR.Type with
-            | Some a, Some b when a <> b -> unify env.Shared.Subst (IRTInfer a) (IRTInfer b) |> ignore
+            | Some a, Some b when a <> b ->
+                if not (recordOwnBesideEnclosing env op a b) then
+                    unify env.Shared.Subst (IRTInfer a) (IRTInfer b) |> ignore
             | _ ->
             // Two generic variables the arm above cannot make one --
             // a caret `T^k` stands for its whole array, so `a + b`
@@ -383,11 +386,11 @@ and private inferArithScalarAt (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL:
             // A variable a PARAMETER is declared as (CurrentSignature
             // ends with the return type, which is no argument).
             let paramTop (vid: int) =
-                let sigTys =
-                    env.CurrentSignature
-                    |> List.map (fun t -> env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits)
-                let paramTys = if sigTys.IsEmpty then [] else List.take (sigTys.Length - 1) sigTys
-                paramTys |> List.exists (fun t -> match t with IRTInfer r -> r = vid | _ -> false)
+                currentParamTypes env
+                |> List.exists (fun t ->
+                    match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
+                    | IRTInfer r -> r = vid
+                    | _ -> false)
             let anyGenVar (t: IRType) =
                 match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
                 | IRTInfer vid when env.Shared.Subst.IsPolymorphicId vid
@@ -506,8 +509,8 @@ and private inferArithScalarAt (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL:
                 // body (a settled base, `Poly<Float64^1>`, gives a
                 // concrete head beside the call's open result).
                 let inPackBody =
-                    env.CurrentSignature
-                    |> List.exists (fun t -> (env.Shared.Subst.Resolve t).IsIRTPoly)
+                    env.CurrentSignature :: env.EnclosingSignatures
+                    |> List.exists (List.exists (fun t -> (env.Shared.Subst.Resolve t).IsIRTPoly))
                 if (openVar lArith).IsSome || (openVar rArith).IsSome then
                     if polyOpen lArith || polyOpen rArith || inPackBody then
                         match env.Shared.Subst.Fresh() with
@@ -539,7 +542,7 @@ and private inferArithScalarAt (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL:
         // Float64 slot (BL9002) -- so record what each call must keep
         // true (GOBroadcastElem, judged per instance); the mixing
         // rule's own GOPromotion refuses the integer instances.
-        (if mode = Elementwise && not env.InLambdaBody then
+        (if mode = Elementwise && typesDeclarationBody env then
             match env.CurrentGenericObligations, binOpMixName op, IR.stripUnits (env.Shared.Subst.Resolve resTy) with
             | Some acc, Some opName, IRTScalar result when op <> OpCaret && result <> ETBool ->
                 let elemVar (t: IRType) =
@@ -667,6 +670,14 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
             | Some k, _ | None, Some k -> Some k
             | None, None -> None
         else None
+    // A nested function's own variable beside one of a declaration around it.
+    let ownOfNested =
+        match op, IR.stripUnits lRes, IR.stripUnits rRes with
+        | (OpAdd | OpSub | OpMul | OpDiv | OpMod), IRTInfer a, IRTInfer b
+                when mode = Elementwise && a <> b
+                     && env.Shared.Subst.IsPolymorphicId a && env.Shared.Subst.IsPolymorphicId b
+                     && (caretRank lRes).IsNone && (caretRank rRes).IsNone -> ownBesideEnclosing env a b
+        | _ -> None
     let abstractBoolArray (k: int) =
         let axes =
             List.init k (fun _ ->
@@ -677,6 +688,12 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
         mkArrayArrow axes (IRTScalar ETBool) None
     match deferredBoolRank with
     | Some k -> abstractBoolArray k
+    | None ->
+    match ownOfNested with
+    | Some v ->
+        (match IR.getUnits resTy0 with
+         | Some u -> IRTUnitAnnotated (IRTInfer v, u)
+         | None -> IRTInfer v)
     | None ->
     // A COMPARISON / LOGICAL op over a bare PARAMETER variable
     // (`function gt0(a: T^0, b: T^0) = a > b`; `T^0` is `T`,
@@ -698,18 +715,18 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
     // as (or an element cast of one): an array's element var,
     // a caret `T^k` (deferredBoolRank above) and a lambda's
     // own parameter keep their answers. A NESTED generic function
-    // (NestedSignature) is a declaration here (gap G800): typed one
+    // is a declaration here (gap G800): typed one
     // Bool, `{ let gt = lambda(z) -> z > 1.0; gt([0.5, 2.0]) }` was
     // `true`, the test of an array's pointer.
     let genericBool =
-        if mode <> Elementwise || not isCmpOrLogical || (env.InLambdaBody && env.NestedSignature.IsEmpty)
+        if mode <> Elementwise || not isCmpOrLogical || not (typesDeclarationBody env)
            || env.CurrentGenericObligations.IsNone
            || IR.stripUnits resTy0 <> IRTScalar ETBool then None
         else
             let resolved (ts: IRType list) =
                 ts |> List.map (fun t -> env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits)
-            let sigTys = resolved (if env.InLambdaBody then env.NestedSignature else env.CurrentSignature)
-            let paramTys = if env.InLambdaBody then sigTys elif sigTys.IsEmpty then [] else List.take (sigTys.Length - 1) sigTys
+            let sigTys = resolved env.CurrentSignature
+            let paramTys = resolved (currentParamTypes env)
             let isTop (vid: int) (t: IRType) = match t with IRTInfer r -> r = vid | _ -> false
             let paramTop (vid: int) =
                 List.exists (isTop vid) paramTys
@@ -729,8 +746,18 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
                 match IR.stripUnits (env.Shared.Subst.Resolve t) with
                 | IRTScalar _ | IRTNat _ | IRTIdxTagged _ -> true
                 | _ -> false
+            // ...and beside any other open value a nested function reads: a kernel's parameter
+            // it captures (`z > u`), whose operand decides it later, or one of the function
+            // around it.
+            let capturedOpen (t: IRType) =
+                match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
+                | IRTInfer vid when env.InNestedDeclaration && (env.Shared.Subst.GetArityConstraint vid).IsNone
+                                    && (env.Shared.Subst.GetLiteralDefault vid).IsNone -> Some vid
+                | _ -> None
             match openVar lRes, openVar rRes with
             | Some a, Some b -> Some (env.Shared.Subst.ElemBoolVar(a, b, ETBool))
+            | Some a, None when (capturedOpen rRes).IsSome -> Some (env.Shared.Subst.ElemBoolVar(a, (capturedOpen rRes).Value, ETBool))
+            | None, Some b when (capturedOpen lRes).IsSome -> Some (env.Shared.Subst.ElemBoolVar((capturedOpen lRes).Value, b, ETBool))
             | Some a, None when scalarSide rRes -> Some (env.Shared.Subst.ElemBoolVar(a, a, ETBool))
             | None, Some b when scalarSide lRes -> Some (env.Shared.Subst.ElemBoolVar(b, b, ETBool))
             | _ -> None
@@ -778,7 +805,7 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
             match op with
             | OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret -> true
             | _ -> false
-        if mode <> Elementwise || not isArithOp || env.InLambdaBody
+        if mode <> Elementwise || not isArithOp || not (typesDeclarationBody env)
            || env.CurrentGenericObligations.IsNone then None
         else
             // Only a variable a PARAMETER is declared as,
@@ -871,6 +898,13 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
     // parameter Float32 -- an implicit conversion of the body's
     // value. A partner of another class is the mixing rule's
     // (the post-zonk sweep refuses it).
+    // A kernel parameter whose operand's element is known (an element
+    // hint) takes a TYPED real partner in the same way where the pair
+    // keeps that element (gap G993): `v * one` over Complex128 cells is
+    // Complex128, not the Float64 of `one`, and `r * one` over the rows
+    // of a matrix is a row. In a program without units: the variable is
+    // its operand's unit too, which a unit-carrying partner changes
+    // (`t * w`); there a complex hint gives its element alone, below.
     let literalBesideOpen =
         let isArithOp =
             match op with
@@ -878,14 +912,23 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
             | _ -> false
         if (mode <> Elementwise && mode <> Outer) || not isArithOp then None
         else
+            // An integer or float literal (a COMPLEX literal makes
+            // a real partner's result complex: not this rule).
+            let literalOnly (te: TypedExpr) =
+                match literalOnlyElem env.Shared.Subst te with
+                | Some le -> litClassOf le = 0 || litClassOf le = 1
+                | None -> false
             let openPlain (literal: TypedExpr) (t: IRType) =
                 match env.Shared.Subst.Resolve (IR.stripUnits t) |> IR.stripUnits with
                 | IRTInfer v when (env.Shared.Subst.GetLiteralDefault v).IsNone
                                   && (env.Shared.Subst.GetElemCast v).IsNone
-                                  && (env.Shared.Subst.GetElemHint v).IsNone
                                   && not (env.Shared.Subst.IsIndexDefault v)
                                   && (env.Shared.Subst.GetArityConstraint v).IsNone
                                   && (env.Shared.Subst.GetRankLowerBound v).IsNone ->
+                    match env.Shared.Subst.GetElemHint v with
+                    | Some h when Map.isEmpty env.Units -> if partnerKeepsElem env.Shared.Subst h literal then Some v else None
+                    | _ when hasNarrowHint env.Shared.Subst v || not (literalOnly literal) -> None
+                    | _ ->
                     // a LET-BOUND lambda value's own parameter
                     let ofLetLambda () =
                         env.Shared.LetLambdaParamVars |> Seq.exists (fun p ->
@@ -904,23 +947,35 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
                     elif ofLetLambda () || (env.InLambdaBody && literalOnlyElem env.Shared.Subst literal |> Option.exists (fun le -> litClassOf le = 1)) then Some v
                     else None
                 | _ -> None
-            // An integer or float literal (a COMPLEX literal makes
-            // a real partner's result complex: not this rule).
-            let literalOnly (te: TypedExpr) =
-                match literalOnlyElem env.Shared.Subst te with
-                | Some le -> litClassOf le = 0 || litClassOf le = 1
-                | None -> false
-            match openPlain tR tL.Type, literalOnly tR, openPlain tL tR.Type, literalOnly tL with
-            | Some v, true, _, _ -> Some v
+            match openPlain tR tL.Type, openPlain tL tR.Type with
+            | Some v, _ -> Some v
             // (`^` is typed as its BASE: only an open base takes
             // the result; a literal base keeps its own width)
-            | _, _, Some v, true when op <> OpCaret -> Some v
+            | _, Some v when op <> OpCaret -> Some v
             | _ -> None
     match literalBesideOpen with
     | Some vid ->
         match IR.getUnits resTy0 with
         | Some u -> IRTUnitAnnotated (IRTInfer vid, u)
         | None -> IRTInfer vid
+    | None ->
+    // A complex cell beside a real, in a program with units.
+    let hintedComplex =
+        let cellOf (t: IRType) (partner: TypedExpr) =
+            match IR.stripUnits t with
+            | IRTInfer v when not (env.Shared.Subst.IsPolymorphicId v) ->
+                env.Shared.Subst.GetElemHint v
+                |> Option.filter (fun h -> litClassOf h = 2 && partnerKeepsElem env.Shared.Subst h partner)
+            | _ -> None
+        match op with
+        | OpAdd | OpSub | OpMul | OpDiv when mode = Elementwise && (IR.stripUnits resTy0).IsIRTScalar ->
+            cellOf lRes tR |> Option.orElseWith (fun () -> cellOf rRes tL)
+        | _ -> None
+    match hintedComplex with
+    | Some et ->
+        (match IR.getUnits resTy0 with
+         | Some u -> IRTUnitAnnotated (IRTScalar et, u)
+         | None -> IRTScalar et)
     | None ->
     if zeroBesideCaret then rRes
     elif mode = Elementwise && isZipOp && isScalarTy resTy0

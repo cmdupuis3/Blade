@@ -173,8 +173,9 @@ and [<ReferenceEquality>] GroupKeysValue = {
 ///   RankOf         - linearize: mask_offset(tuple) -> compact rank (O(1) reverse
 ///                    of Table; mask_offset is a unique per-grid-cell key).
 ///   Cardinality    - popcount(Mask) = |Table| (runtime, not closed form).
-///   TrailingStride - product of the trailing regular extents; 1 when the mask
-///                    covers all dims (the all-dims compound).
+///   TrailingExtents - the trailing regular extents, outermost first; empty when
+///                    the mask covers all dims (the all-dims compound).
+///   TrailingStride - their product, the cells of one present cell's block.
 ///   Data           - compact backing buffer, length Cardinality*TrailingStride,
 ///                    present cells in Table order, each followed by its trailing
 ///                    block (data[r*trailing_stride + t]).
@@ -189,9 +190,10 @@ and [<ReferenceEquality>] CompoundValue = {
     Table: int64[][]
     RankOf: Dictionary<int64, int>
     Cardinality: int64
-    TrailingStride: int64
+    TrailingExtents: int64[]
     Data: Store
-}
+} with
+    member v.TrailingStride = Array.fold (*) 1L v.TrailingExtents
 
 /// A sparse (explicit key enumeration) index value: formalism 3.5 SparseIdx
 /// (IRSparseKeys) / runtime `Sparse<T,RANK>` + `sparse_index_t`. The compound
@@ -212,9 +214,10 @@ and [<ReferenceEquality>] SparseValue = {
     Keys: int64[][]
     RankOf: Dictionary<int64[], int>
     Cardinality: int64
-    TrailingStride: int64
+    TrailingExtents: int64[]
     Data: Store
-}
+} with
+    member v.TrailingStride = Array.fold (*) 1L v.TrailingExtents
 
 // Environment.
 //

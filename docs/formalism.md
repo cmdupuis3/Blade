@@ -721,8 +721,12 @@ fold policy (no wider accumulator): over a long sample its rounding grows as
 any Float32 sum's does. `lgamma` and `digamma` at Float32 are the Float64
 series rounded once. `import sgs`'s formers (`grad`, `box_filter`, `stress`)
 take the field's width the same way, their generated routine typed at it.
-Type variables (single capitals) are universally quantified within a
-signature; the same letter denotes the same type. There is no promotion TYPE
+Type variables (single capitals, or numbered ones: `T`, `T1`) are universally quantified within a
+signature; the same letter denotes the same type. Any other type name is a
+built-in type, a type (or index type, unit or interface) this module declares
+above its use, or an imported one; a name that is none of these is refused
+where it is written (BL2012), and so is a bare single capital outside a
+signature and the body under it. There is no promotion TYPE
 in signatures: where two type variables would mix, the caller converts one
 with the target type in call position, so the signature names one variable
 (arithmetic between two bare variables -- `x + y` over `x: T, y: U` -- makes
@@ -1327,8 +1331,11 @@ let view = compound(dense, mask)           // runtime builder route (§15, sql.m
 **Indexing is flat and full-arity, like SymIdx.** A rank-k compound axis
 consumes k positional subscripts — `B(lat, lon)`, with trailing regular dims
 appended (`B(lat, lon, t)`; omitting the trailing index yields the contiguous
-trailing row, a view as every partial index is, §2.7). An array with SEVERAL
-trailing dims is mapped and printed whole; an access by key is refused (BL7001). Reading an absent (mask-false) tuple is a runtime
+trailing row, a view as every partial index is, §2.7). With SEVERAL trailing
+dims a read or a store takes a subscript for each (`B(lat, lon, t, z)`), or for
+all but the last, whose row is again a view; a read that leaves two or more of
+them free is refused by the compiled lanes (BL7001): a cell's block is one flat
+run without the row table such a view needs. Reading an absent (mask-false) tuple is a runtime
 error; the storage-keyed fallback is `<|:>`. The historical tuple spelling
 `B((lat, lon))` and every wildcard/partial form (short prefixes, interior
 holes, residual reads) are **type errors steering to SparseIdx** — partial
@@ -1479,7 +1486,9 @@ type IrrepsIdx<spec> = DepIdx<...>                              // ML blocks
 
 (`DepIdx` is the semantic model, not a surface type: the instances are
 written with their own names, and ragged arrays come from literals and
-`group_by`.) `RaggedIdx` exists in closed form (lengths visible) and opaque form (lengths
+`group_by`. An array may be declared over a written `DepIdx`; `range<DepIdx<..>>`,
+an iteration without an array, is refused (BL4003): a constrained domain, §3.5,
+gives the same pairs.) `RaggedIdx` exists in closed form (lengths visible) and opaque form (lengths
 abstract at function boundaries); both support reduce/extents/indexing, and
 ragged literals construct them directly.
 
@@ -2051,11 +2060,10 @@ is the declaration, so it is refused exactly as `function getx(p) = p.x` is
 (BL3024: name the struct or tuple type it reads), in a block as at top level;
 an inline kernel and a directly applied lambda are typed by their operand
 instead. In a block, also a
-lambda with a `cuda` clause, or one another let-bound lambda of the block names
-in its body (a `comm`, `anticomm` or `omp` clause is carried to each kernel
-instance, as a declaration's is). Such a value is one body, so its first use
-decides for every later one -- a direct call by the name it is bound to, or a
-kernel slot whose cells it meets; a call THROUGH a value use (a block that
+lambda with a `cuda` clause (a `comm`, `anticomm` or `omp` clause is carried to
+each kernel instance, as a declaration's is). Such a value is one body, so its
+first use decides for every later one -- a direct call by the name it is bound to,
+or a kernel slot whose cells it meets; a call THROUGH a value use (a block that
 returns the lambda, a tuple member, an argument) is monomorphic at the
 lambda's binding and decides nothing: its argument meets the width the
 parameter already has, or its default, and converts nothing (BL3020; `let h =
@@ -2065,6 +2073,13 @@ ONE value from the application: a higher-rank array (a partial read) or a
 function returning an array is refused at the argument, as is a scalar, or a
 function whose parameter is not an integer where the body passes one. An
 application nothing ever reaches is read as a function.
+A lambda or `function` of a block may name another one of the block: a use of
+the outer one at a new type is a use of the inner one at the type it hands on
+(`{ let n = lambda(z) -> z + 1; let m = lambda(z) -> n(z); (m([1, 2]), m(3)) }`
+is `([2, 3], 4)`). An instance of either is judged at its call by the mixing
+rule, as a top-level declaration's is (section 2.4, BL3019): `{ let h =
+lambda(c) -> c * k; h(2.0) }` over a Float64 `k` is refused, `2.0` being a
+Float32; write `h(Float64(2.0))`, or `c: Float64`.
 A program means the same however it is split into modules: a use of the name in
 ANOTHER module (`Lib.op`, `from Lib import op`, a re-export) counts as a later
 use of it in every rule of this paragraph -- a kernel use there is its own
@@ -2072,9 +2087,12 @@ instance, a use as a value there keeps the lambda one value, and one value takes
 its type from the first use over the modules in import order. A type nothing in
 the whole program decides takes its default.
 What a type of a module reads it reads there: the bound of an imported alias
-(`type Pos = Float64<min=lo>`) and the constraint of an imported struct use the
-declaring module's names, and an imported `static struct` is an index type in
-the importer. A type or a unit of a module imported whole may be written with
+(`type Pos = Float64<min=lo>`), the constraint of an imported struct and the
+body of an imported index alias (`type Tri = DepIdx<I, lambda(i) -> Idx<n - i>>`,
+`type Grid = <I, J>`, `type S = SymIdx<2, n>`) use the declaring module's names,
+whatever the importer calls by them, and so does an alias of such an alias. An
+imported `static struct` is an index type in the importer, and an imported
+`Chunked` axis keeps its grid (`segments(Lib.A)`). A type or a unit of a module imported whole may be written with
 the module's name: `Lib.Pos`, `Float64<Lib.meter / Lib.second>`.
 
 ```blade
@@ -2734,7 +2752,7 @@ over the index variables (the least form over the exchanges of axes with one
 range, when every axis is folded); a typed zero is 0, and a fold seeded with its
 own identity is unseeded. A
 comparison, an `if`, a `match`, a sort, a fold with a user kernel or a discontinuous float operation (`floor`,
-`ceil`, a float-to-integer cast, float `%`) is outside it: such an expression is a
+`ceil`, a float-to-integer cast) is outside it: such an expression is a
 symbol named by its EXACT structure (the operands of `+ * == !=` in either order,
 which IEEE arithmetic makes exactly), equal only to the same computation on the
 same inputs, so `sort(a, k)` and `sort(b, k)` trade places under the swap and
@@ -2877,7 +2895,13 @@ static function folds in its importer (`from Lib import f`, or `Lib.f(3)`), its
 body over the statics of the module that declares it. An imported static also
 unfolds in a `static method_for(...)` and sizes an `ml`, `ppl`, `math` or `rand`
 operation. A static the module declares itself is the one its name means in
-the whole module, whatever is imported under that name. No totality proofs (vs Idris/Agda); explicit marking
+the whole module, whatever is imported under that name. A static function whose
+value grows at each step (`static function rep(x, k) = if k <= 1 then x else (x,
+rep(x, k - 1))`) only UNFOLDS: its result would have an infinite type, so it has
+no run-time form. Declaring one is legal, used or not, in the program or in a
+module it imports; it is used in a `let static` whose value is known at compile
+time and inside a static former, and named anywhere else it is refused, BL4002.
+No totality proofs (vs Idris/Agda); explicit marking
 (vs C++ constexpr's syntactic restrictions). `static type` functions
 (`Vec<N>`, **(planned)**; not parsed today) are compile-time-only: not storable, not passable, not returnable
 at runtime — keeping type-level computation decidable.
@@ -4450,7 +4474,9 @@ to its END, so every lane judges a long chain alike (gap G59: it stopped after
 ..; (m, m) }`) by its result (`loops/574`, `functions/854`); a chain that revisits a binder is refused. A tuple ALL of
 whose members are deferred is deferred in a FUNCTION body too: binding it
 evaluates nothing (gap G58, `tuples/068`; the C++ lane named the module map in
-a value tuple, BL9002). The consequence is deliberate: a failing member fails
+a value tuple, BL9002). A RETURNED tuple is a value: the callee computes each
+waiting member, or the waiting tuple it returns whole, into storage of its own
+(`tuples/1454`), and `t |> compute` does the same in place (`tuples/1451`). The consequence is deliberate: a failing member fails
 at the construction even when the program never projects it -- `let held =
 (g, 1.0)` with `g` dividing by zero fails at `held`, before a later failing
 statement (`tuples/041`). Pinned by `tuples/041`, `044`-`079`.

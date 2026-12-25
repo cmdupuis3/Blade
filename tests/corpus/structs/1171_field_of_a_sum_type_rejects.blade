@@ -1,0 +1,7 @@
+// TEST: A field read of a sum type value (rejects)
+// ERROR: BL3018
+// ERROR-CONTAINS: the sum type C
+// ERROR-CONTAINS: `match`
+type C = Red | Blue : Int64
+let c = Red
+let r = c.foo

@@ -925,6 +925,9 @@ and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferRed
                     Some (TypeMismatchErr ($"arithmetic is defined on numbers only: reduce() folds `({opName})` over {noun} "
                                            + $"cells, which are not numbers, and Blade converts nothing implicitly.{advice}"))
                 | Some _ -> None
+                | None when sop = OpMod && (complexOperandOf env elem).IsSome ->
+                    let what = (complexOperandOf env elem).Value
+                    Some (TypeMismatchErr (complexModuloMessage "reduce() folds `(%)` over cells that are each" what))
                 | None ->
                     (match env.CurrentGenericObligations, IR.stripUnits (env.Shared.Subst.Resolve elem) with
                      | Some acc, IRTInfer v when env.Shared.Subst.IsPolymorphicId v && (env.Shared.Subst.GetLiteralDefault v).IsNone ->
@@ -1023,8 +1026,25 @@ and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferRed
                 let axisType = TDIIndexType (name, { ix with Rank = 1; Symmetry = SymNone }, TyIdx (mk (ExprLit (LitInt extent))))
                 Some (name, { env with TypeDefs = Map.add name axisType env.TypeDefs })
             | _ -> None
+        // A name of a top-level block bound to a map that has not run (`{ let t =
+        // method_for(D, D) <@> k; ..`): each read of it in the nest below would
+        // run the whole map, so it is forced once, ahead of the nest. A map local
+        // to a callable's body is forced once where the nest names it already
+        // (reduceComputeLeaves), and a module's own map has a slot its reads
+        // share, over every call (OptimizePrivateMemo).
+        let waiting =
+            match tArrCache.Force() with
+            | Ok ({ Kind = TExprVar (name, vid, _) } as t)
+                    when not (bodyLocalBinding name env || env.Shared.ModuleLetBinders.Contains vid) ->
+                (match (resolveTypedExpr env t).Kind with
+                 | TExprApply _ -> true
+                 | _ -> false)
+            | _ -> false
         match array.Kind, axis, kernel.Kind with
         | ExprKind.ExprVar _, Some (axisName, env), ExprKind.ExprSection OpAdd ->
+            let stored = "__fold_operand"
+            let outer = array
+            let array = if waiting then mk (ExprVar stored) else array
             let vars = [ for t in 1 .. n -> $"__orbit_i{t}_{span.StartLine}_{span.StartCol}" ]
             let read = mk (ExprApp (array, vars |> List.map (fun v -> mk (ExprVar v))))
             let nested =
@@ -1034,6 +1054,11 @@ and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferRed
                     let mapped = mk (ExprBinOp (Elementwise, OpApply, loop, lam))
                     mk (ExprReduce (mapped, kernel, (if t = 1 then init else None), None)))
                     (List.indexed vars |> List.map (fun (i, v) -> (i + 1, v))) read
+            let nested =
+                if not waiting then nested
+                else
+                    let forced = { Pattern = mkPat span (PatternKind.PatVar stored); Type = None; Value = mk (ExprCompute outer); Mutability = BindLet }
+                    mk (ExprBlock ([ StmtLet forced ], Some nested))
             (match inferExpr env nested with
              | Ok te -> Ok te
              | Error _ -> viaDecompact ())

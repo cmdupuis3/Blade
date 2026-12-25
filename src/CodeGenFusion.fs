@@ -303,7 +303,7 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
     // the other the wrapper, the codes would differ and both would be emitted
     // (a g++ redeclaration). So a (level, ArrayName, RankComponent) key is
     // blocked unless EVERY leaf touching it agrees on the raw peel.
-    let leafRestrictSites = leafCgs |> List.map (fun cg -> restrictPeelSites cg.Bindings) |> List.toArray
+    let leafRestrictSites = leafCgs |> List.map (fun cg -> rawRowPeelSites cg.Bindings) |> List.toArray
     let blockedRawKeys =
         seq {
             for lk in 0 .. leafCgs.Length - 1 do

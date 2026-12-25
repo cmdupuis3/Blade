@@ -841,6 +841,7 @@ and private importTypeTexts (exports: TypeModuleExport) (alias: string option) (
             | _ -> None)
         |> Map.ofList
     { env with
+        Segmentations = exports.Segmentations |> Map.fold (fun m ident s -> Map.add ident s m) env.Segmentations
         SurfaceAliases =
             exports.SurfaceAliases |> Map.fold (fun m ident body -> Map.add ident body m) numbers
             |> Map.fold (fun m ident body ->
@@ -2106,6 +2107,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                 | GOBoolOperand (v, _)
                 | GOKeyObserve (v, _)
                 | GOSubscript (v, _)
+                | GOElemMeets (v, _, _)
                 | GOFloatInstanceCast (v, _)
                 | GOPowBase (v, _) ->
                     (match env.Shared.Subst.Resolve (IRTInfer v) |> IR.stripUnits with
@@ -2366,6 +2368,7 @@ and registerAliasDecl (env: TypeEnv) (srcName: Ident) (body: TypeExpr) : TypeRes
     // written inside an alias (see TypeEnv.SurfaceAliases).
     // (an imported static struct of this name is shadowed)
     let env = { env with SurfaceAliases = Map.add name body env.SurfaceAliases
+                         Segmentations = Map.remove name env.Segmentations
                          StructStatics = Map.remove srcName env.StructStatics }
     // Chase one level of alias indirection: if the body is `TyNamed n`
     // where n is itself a registered TDIIndexType or TDIEnumIdx alias,
@@ -2386,6 +2389,17 @@ and registerAliasDecl (env: TypeEnv) (srcName: Ident) (body: TypeExpr) : TypeRes
             | Some (TDIEnumIdx (_, _, _, refBody)) -> refBody
             | _ -> body
         | _ -> body
+    /// Where the names of `chasedBody` mean something: here, or where the
+    /// referenced alias was declared (`type S = Lib.Sym2` over `SymIdx<2, n>`
+    /// reads Lib's `n`). Every later use of this alias looks there too.
+    let home =
+        match body with
+        | TyNamed (referencedName, _) ->
+            match Map.tryFind referencedName env.TypeDefs with
+            | Some (TDIIndexType (ident, _, _)) | Some (TDIEnumIdx (ident, _, _, _)) -> Blade.TypeLower.aliasHome env ident
+            | _ -> env
+        | _ -> env
+    env.Shared.IndexAliasHomes[name] <- home
     /// The referenced definition's own index RECORD, when this alias
     /// chased one. `chasedBody` keeps the referenced SURFACE body, and for
     /// a PROVIDER-registered axis (`<binding>.index.<dim>`) that body is a
@@ -2549,7 +2563,7 @@ and registerAliasDecl (env: TypeEnv) (srcName: Ident) (body: TypeExpr) : TypeRes
         // derived axes.
         | TyIdx _ | TySymIdx _ | TyAntisymIdx _ | TyOrbIdx _ | TyHermitianIdx _ | TyBoundedIdx _
         | TyLeafIdx _ | TyNodeIdx _ ->
-            let idx = indexRecordFor env chasedBody
+            let idx = indexRecordFor home chasedBody
             // An extent is a COUNT. The literal spellings are refused by
             // the IndexTypeValidator; this catches a computed one (`let
             // static n = 0 - 4; type I = Idx<n>`), which folds only here.
@@ -2648,8 +2662,8 @@ and registerAliasDecl (env: TypeEnv) (srcName: Ident) (body: TypeExpr) : TypeRes
                           | None -> false) -> idx
                 | _ -> { idx with Tag = Some name; IxKind = ixKindOfTag (Some name) }
             Ok (TDIIndexType (name, named, chasedBody))
-        | TyProduct _ | TyDepIdx _ | TyRaggedIdx _ | TyRaggedIdxOpaque ->
-            let idx = lowerIndexType env 0 chasedBody
+        | TyProduct _ | TyDepIdx _ | TyRaggedIdx _ | TyRaggedIdxOpaque | TyCompoundIdx _ | TySparseIdx _ ->
+            let idx = lowerIndexType home 0 chasedBody
             Ok (TDIIndexType (name, idx, chasedBody))
         | TyIrrepsIdx _ ->
             // Nominative-alias rule: the alias name is FOLDED INTO the
@@ -2660,7 +2674,7 @@ and registerAliasDecl (env: TypeEnv) (srcName: Ident) (body: TypeExpr) : TypeRes
             // would drop the spec payload and break Tag<->IxKind
             // agreement. A bad-spec marker keeps its error tag so the
             // consumption-site check still fires through the alias.
-            let idx = lowerIndexType env 0 chasedBody
+            let idx = lowerIndexType home 0 chasedBody
             let named =
                 match idx.Tag with
                 | Some (IrrepsTag (_, triples)) ->
@@ -2680,7 +2694,7 @@ and registerAliasDecl (env: TypeEnv) (srcName: Ident) (body: TypeExpr) : TypeRes
             // agreement the IR validator enforces. A bad-spec marker keeps
             // its error tag so the consumption-site check still fires
             // through the alias.
-            let idx = lowerIndexType env 0 chasedBody
+            let idx = lowerIndexType home 0 chasedBody
             let named =
                 match idx.Tag with
                 | Some (PgIrrepsTag (group, _, entries)) ->
@@ -2698,7 +2712,7 @@ and registerAliasDecl (env: TypeEnv) (srcName: Ident) (body: TypeExpr) : TypeRes
             // validator enforces. A bad-shape marker keeps its error tag so
             // the consumption-site diagnostic still fires through the alias
             // -- that is the T1 alias-laundering gate.
-            let idx = lowerIndexType env 0 chasedBody
+            let idx = lowerIndexType home 0 chasedBody
             let named =
                 match idx.Tag with
                 | Some (TreeTag (_, degs)) ->
@@ -2745,7 +2759,7 @@ and registerAliasDecl (env: TypeEnv) (srcName: Ident) (body: TypeExpr) : TypeRes
                 match s.Levels with
                 | [SegRegular k] -> Blade.Types.SegmentTable.recordUniform name s.Extent k
                 | _ -> Blade.Types.SegmentTable.record name (segmentationOffsets s)
-                { env' with Segmentations = Map.add srcName s env'.Segmentations }
+                { env' with Segmentations = Map.add name s env'.Segmentations }
             | None -> env'))
 
 and registerStructDecl (env: TypeEnv) (srcName: Ident) (fields: FieldDecl list) (isStatic: bool) (constraints: Expr list) (typeParams: Ident list) : TypeResult<TypeEnv> =

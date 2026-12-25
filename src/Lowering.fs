@@ -2196,7 +2196,14 @@ let lowerTypedTypeDef (_env: TypedLowerEnv) (ttd: TypedTypeDef) : IRTypeDef =
     | TTDIndexType (name, idx) ->
         // Map to IRTDIndexType so CodeGen.genTypeDefs emits a typedef
         // (using Name = int64_t;) and ETIndexRef Name renders as the alias.
-        IRTDIndexType (name, idx)
+        // The definition reads no array: a compound or run-time sparse axis names
+        // its mask or keys in the record of each type that USES it, so an alias
+        // nobody uses demands neither (the optimizer's census reads the operands
+        // of declared types, OptimizeStorage).
+        match idx.Extent with
+        | IRCompoundMask _ -> IRTDIndexType (name, { idx with Extent = IRParam ("compound", 0, IRTNat None) })
+        | IRSparseKeys (SkRuntime _) -> IRTDIndexType (name, { idx with Extent = IRParam ("sparse", 0, IRTNat None) })
+        | _ -> IRTDIndexType (name, idx)
     | TTDEnumIdx (name, idx, values) ->
         IRTDEnumIdx (name, idx, values)
     | TTDStruct (name, _, fields) ->
@@ -4818,7 +4825,29 @@ let private acJudgeOperands (rb: ArgConvBody) (n: IRExpr) =
         let m = System.Text.RegularExpressions.Regex.Match(msg, @"^(BL\d{4}): (.*)$", System.Text.RegularExpressions.RegexOptions.Singleline)
         let loc = match n with IRBinOp (_, _, _, _, l) -> l | _ -> SrcLoc.Nowhere
         if m.Success then acRefuse rb (m.Groups[1].Value) loc (m.Groups[2].Value)
-    | [] -> ()
+    | [] ->
+    // The mixing rule's twin of that judgment, in an INSTANCE of a generic function: two
+    // parameters or captures of two number types, one a float. The checker judges an instance at
+    // its call (GenericObligation), except where a nested function reads a kernel's parameter,
+    // whose type the call does not know: `lambda(u) -> { let m = lambda(z) -> z + u; m(1) }` over
+    // floats. Names only: a computed operand may still hold a literal at its class's wide width,
+    // which adaptFloatLiteralsModule narrows later.
+    match n with
+    | IRBinOp (IRElementwise, (IRAdd | IRSub | IRMul | IRDiv | IRMod | IREq | IRNeq | IRLt | IRLe | IRGt | IRGe as op), l, r, loc) when rb.Instance <> "" ->
+        let fixedReal (e: IRExpr) =
+            match e with
+            | IRVar (id, ty) when not (rb.LetValues.ContainsKey id || rb.Ac.ProgramLets.ContainsKey id) ->
+                (match rb.Ac.Cls ty with
+                 | VCNum et when acIsFloat et || acIsInt et -> Some et
+                 | _ -> None)
+            | _ -> None
+        (match fixedReal l, fixedReal r with
+         | Some a, Some b when a <> b && (acIsFloat a || acIsFloat b) ->
+             acRefuse rb "BL3020" loc
+                 ($"implicit numeric conversion: {acArticle (VCNum a)} meets {acArticle (VCNum b)} in `{Blade.IRPrint.ppBinOp op}`, and Blade converts nothing "
+                  + "implicitly (`1` is an integer, `1.0` a float) -- convert one of them with the type in call position")
+         | _ -> ())
+    | _ -> ()
 // EVERY CALL (the FIRST sweep): each argument against its parameter, then the
 // call's result against the callee's return.
 let private acJudgeCall (rb: ArgConvBody) (f: IRExpr) (args: IRExpr list) (retTy: IRType) (loc: SrcLoc) =
@@ -11624,14 +11653,15 @@ let phaseMark (sw: System.Diagnostics.Stopwatch) (name: string) : unit =
     sw.Restart()
 
 /// THE LOWERING FUNNEL (K17): the diagnostic a driver reports for an exception out of `lowerTypedProgram`
-/// (this file's compile driver, `blade check`, the REPL, the IDE's full tier). The one carrier keeps its own
+/// (this file's compile driver, `blade check`, the REPL, the IDE's full tier), or out of the `component_` a
+/// session drives (ReplSession, the compiled lane). The one carrier keeps its own
 /// diagnostic: a refusal keeps its code, an internal failure is BL9001, an environment failure BL2011, a
 /// stack-guard trip BL7006. An exception from OUTSIDE the compiler -- a file or directory that cannot be read,
 /// a native library that will not load, a provider's resolution error, a store's malformed JSON -- keeps the
 /// funnel's own code and its message (`code`: BL6001 at the CLI, BL6002 in the REPL and the IDE), as before.
 /// Any other exception is a defect of the compiler (a missing key, an incomplete match, a null): BL9001 naming
 /// the phase and the exception's type, never a user error.
-let funnelDiagnostic (code: string) (ex: exn) : Blade.Diagnostics.Diagnostic =
+let funnelDiagnosticIn (component_: string) (code: string) (ex: exn) : Blade.Diagnostics.Diagnostic =
     let asFunnel () = Blade.Diagnostics.mkError code Blade.Diagnostics.PhIRValidate Blade.Ast.noSpan ex.Message
     match ex with
     | Blade.Diagnostics.BladeDiagnosticException d -> d
@@ -11644,10 +11674,13 @@ let funnelDiagnostic (code: string) (ex: exn) : Blade.Diagnostics.Diagnostic =
     | :? System.TypeInitializationException as tix when (tix.InnerException :? System.DllNotFoundException) -> asFunnel ()
     | _ ->
         Blade.Diagnostics.Codes.internalFailure
-            { Component = "lowering"
+            { Component = component_
               Message = (if System.String.IsNullOrWhiteSpace ex.Message then (match ex.GetType().FullName with null -> ex.GetType().Name | n -> n) else ex.Message)
               Subject = Some ("exception", (match ex.GetType().FullName with null -> ex.GetType().Name | n -> n))
               Span = Blade.Ast.noSpan }
+
+/// The funnel of lowering itself.
+let funnelDiagnostic (code: string) (ex: exn) : Blade.Diagnostics.Diagnostic = funnelDiagnosticIn "lowering" code ex
 
 let private lowerCheckedProgram (program: Program)
     : Result<IRProgram * string list, Blade.Diagnostics.Diagnostic list> =

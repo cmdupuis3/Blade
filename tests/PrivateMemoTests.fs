@@ -423,7 +423,7 @@ let runPrivateMemoTests () : BlockResult =
             (WantApplied [ "one slot (fill mode lazy)"; streamedWhy ])
         providerCase "private_memo_plan: a map over a streamed NetCDF read is not filled eagerly"
             ("import netcdf as nc\nlet m = nc.load(\"tests/fixtures/missing.nc\")\nlet A = m.vars.ok |> nc.stream\n"
-             + "let g = method_for(A) <@> lambda(x: Array<Float64 like c>) -> x(0) * 2.0\nfunction rd(i: Int64) -> Float64 = g(i)\nlet a = rd(0)\n")
+             + "let g = method_for(A) <@> lambda(x: Array<Float64 like m.index.c>) -> x(0) * 2.0\nfunction rd(i: Int64) -> Float64 = g(i)\nlet a = rd(0)\n")
             (WantApplied [ "one slot (fill mode lazy)" ])
         providerCase "private_memo_plan: a map over a materialized NetCDF read is filled eagerly"
             (cellMap "import netcdf as nc\nlet m = nc.load(\"tests/fixtures/missing.nc\")\nlet A = m.vars.ok |> nc.read\n")

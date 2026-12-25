@@ -4555,6 +4555,11 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
     // loop nest writes every present cell, so no zero-init is needed; the
     // dense extents/alloc lines above are unused on this path. The shared
     // idx pointer is non-owning, matching the manual-free memory model.
+    // The extents table of an output with several trailing axes: the input's own,
+    // or the loop bounds where another operand's axes are among them.
+    let outputTrailInit (at: IRArrayType) (inName: string) =
+        if (compoundOutputStride codeGen.Bindings inName).IsSome then tabulatedTrailInit (compoundOutputTrailing codeGen.Bindings)
+        else tabulatedTrailOf inName at
     match codeGen.OutputType with
     | ArrayElem at when isCompoundArrayType at ->
         let inName = codeGen.InputArrayNames |> List.tryHead |> Option.defaultValue name
@@ -4577,8 +4582,9 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
             | Some stride -> stride
             | None -> if inputIsCompoundRange then "1" else $"{inName}.trailing_stride"
         let compDecl =
-            sprintf "%snested_array_utilities::Compound<%s, %d> %s = { new %s[%s->cardinality * %s], %s, %s };"
-                ind outputElemType leadRank name outputElemType idxExpr strideExpr idxExpr strideExpr
+            sprintf "%snested_array_utilities::Compound<%s, %d%s> %s = { new %s[%s->cardinality * %s], %s, %s%s };"
+                ind outputElemType leadRank (tabulatedTrailArg (at.IndexTypes.Length - 1)) name outputElemType idxExpr strideExpr idxExpr strideExpr
+                (outputTrailInit at inName)
         // Owns the data buffer ONLY -- the idx is the input compound's
         // (or the range driver's, freed by its own registration).
         // deallocate_compound here would free an index the input still
@@ -4613,8 +4619,9 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
             if sparseMapOwnsIndex info && not inputIsSparseRange then $"nested_array_utilities::share_sparse_index({idxExpr})"
             else idxExpr
         let compDecl =
-            sprintf "%snested_array_utilities::Sparse<%s, %d> %s = { new %s[%s->cardinality * %s], %s, %s };"
-                ind outputElemType leadRank name outputElemType idxExpr strideExpr ownedIdx strideExpr
+            sprintf "%snested_array_utilities::Sparse<%s, %d%s> %s = { new %s[%s->cardinality * %s], %s, %s%s };"
+                ind outputElemType leadRank (tabulatedTrailArg (at.IndexTypes.Length - 1)) name outputElemType idxExpr strideExpr ownedIdx strideExpr
+                (outputTrailInit at inName)
         let teardown =
             if sparseMapOwnsIndex info then "deallocate_sparse"
             else "deallocate_sparse_shared_index"

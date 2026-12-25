@@ -640,11 +640,11 @@ let private hiddenAliasOf (owner: QualifiedName) : string = String.concat "." ow
 
 /// The types of a module that mean the same read through an import of it (G565):
 /// those the checker holds as a finished definition (TypeEnv.TypeDefs, exported
-/// under the type's identity), and those whose bounds or constraints read only
-/// the module's statics (exportedTypeTexts). Fail closed on what a definition
-/// reads again where it is used: a dependent, product, ragged or chunked index
-/// (its body is lowered at each use), an extent that is not static, a generic
-/// type, a mutual group.
+/// under the type's identity), an index alias lowered from its body at each use
+/// (its names are looked up in its own module: TypeLower.aliasHome), and those
+/// whose bounds or constraints read only the module's statics
+/// (exportedTypeTexts). Fail closed on the rest: an extent that is not static,
+/// a generic type, a mutual group.
 let private crossingTypesOf (units: Set<string>) (importedNames: Set<string>) (decls: Located<Decl> list) : CrossingTypes =
     let statics =
         decls |> List.collect (fun d -> match d.Value with DeclStatic b -> patternNames b.Pattern | _ -> []) |> Set.ofList
@@ -663,8 +663,12 @@ let private crossingTypesOf (units: Set<string>) (importedNames: Set<string>) (d
             | TyInt32 | TyInt64 | TyFloat32 | TyFloat64 | TyComplex64 | TyComplex128 | TyBool | TyString -> true
             | TyNamed (n, args) when isBuiltinScalar n && n <> "Poly" -> args |> List.forall (function TyWildcard -> false | _ -> true)
             | TyNamed (n, []) -> acc.Types.Contains n
+            | TySymIdx (_, SymBaseExtent { Kind = ExprKind.ExprVar n }) | TyAntisymIdx (_, SymBaseExtent { Kind = ExprKind.ExprVar n })
+                when acc.Types.Contains n -> true
             | TyIdx e | TyHermitianIdx e | TyEnumIdx e
             | TySymIdx (_, SymBaseExtent e) | TyAntisymIdx (_, SymBaseExtent e) -> fixedValue e
+            | TySymIdx (_, (SymBaseIndex _ | SymBaseProduct _)) | TyAntisymIdx (_, (SymBaseIndex _ | SymBaseProduct _))
+            | TyDepIdx _ | TyProduct _ | TyChunked _ | TyRaggedIdx _ | TyCompoundIdx _ | TySparseIdx _ -> true
             | TyArray (el, ixs) -> finished el && ixs |> List.forall finished
             | TyTuple ts -> ts |> List.forall finished
             | TyBounded (inner, lo, hi) -> finished inner && [ lo; hi ] |> List.choose id |> List.forall fixedValue
@@ -712,13 +716,14 @@ let private qualifiedText (crossing: CrossingTypes) (through: string) (lambda: E
             None) e |> ignore
     binders lambda
     // an expression inside a type: its names are the module's statics
-    let staticRead (e: Expr) : Expr =
-        let free = collectFreeVars Set.empty e
+    let staticReadUnder (own: Set<string>) (e: Expr) : Expr =
+        let free = collectFreeVars own e
         if not (Set.isSubset free crossing.Statics) || free |> Set.exists bound.Contains then refuse e
         elif free.IsEmpty then e
         else
             named <- true
             Blade.Unfold.substFree (free |> Seq.map (fun n -> (n, inheritSpan e (ExprKind.ExprField (inheritSpan e (ExprKind.ExprVar through), n)))) |> Map.ofSeq) e
+    let staticRead = staticReadUnder Set.empty
     // `T` of `lambda(x: T, y: T)`: a name that is nothing else in the module. It is
     // renamed, for the importer may have a type or a unit of that name.
     let isTypeVar (n: string) =
@@ -758,7 +763,18 @@ let private qualifiedText (crossing: CrossingTypes) (through: string) (lambda: E
             TyNamed (n, [ TyNamed (qualified i, []) ])
         | TyArray (el, ixs) -> TyArray (ty el, List.map ty ixs)
         | TyTuple ts -> TyTuple (List.map ty ts)
+        | TyProduct ts -> TyProduct (List.map ty ts)
+        | TySymIdx (r, b) -> TySymIdx (r, symBase b)
+        | TyAntisymIdx (r, b) -> TyAntisymIdx (r, symBase b)
+        | TyDepIdx (outer, row, TyIdx e) -> TyDepIdx (ty outer, row, TyIdx (staticReadUnder (Set.singleton row) e))
         | _ -> refuse t
+    and symBase (b: SymIdxBase) : SymIdxBase =
+        match b with
+        | SymBaseExtent ({ Kind = ExprKind.ExprVar n } as e) when crossing.Types.Contains n ->
+            SymBaseExtent (inheritSpan e (ExprKind.ExprVar (qualified n)))
+        | SymBaseExtent e -> SymBaseExtent (staticRead e)
+        | SymBaseIndex t -> SymBaseIndex (ty t)
+        | SymBaseProduct ts -> SymBaseProduct (List.map ty ts)
     let slot (t: TypeExpr) =
         match t with
         | TyHalo (inner, offsets) when closed offsets -> TyHalo (ty inner, offsets)
@@ -1237,9 +1253,10 @@ let private instantiateModuleLambdaKernels (elsewhere: string -> (string * Locat
                          // of the source reads as a binder of `Red`)
                          let free = collectFreeVars Set.empty spelled
                          let own = arr |> Seq.collect (fun d -> introduces d.Value) |> Set.ofSeq |> Set.intersect free
-                         // names of the module that are not VALUES (a unit, a type
-                         // applied as a cast) are read by other rules there; a
-                         // constructor is read through the import as a value is
+                         // names of the module that are not VALUES (a unit) are
+                         // read by other rules there; a constructor, and a type
+                         // given as an argument (`segments(A)`), is read through
+                         // the import as a value is
                          let values =
                              arr |> Seq.collect (fun d ->
                                  match d.Value with
@@ -1247,6 +1264,7 @@ let private instantiateModuleLambdaKernels (elsewhere: string -> (string * Locat
                                  | _ -> [])
                              |> Set.ofSeq
                              |> Set.union crossing.Ctors
+                             |> Set.union crossing.Types
                          // (a text that itself reads another module through a
                          // synthetic import has no reading where there is none)
                          let throughHidden = free |> Set.exists (fun n -> n.EndsWith "'")
@@ -2345,6 +2363,14 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
     // types, units.
     let mutable declaredValues : Map<string, Span * bool> = Map.empty
     let mutable declaredTypes : Map<string, Span> = Map.empty
+    // Every type this module declares, by line; and the names of refused type
+    // declarations and bindings (a store that did not load has no axes): a
+    // declaration whose types name one of the latter is not judged.
+    let typeDeclLines =
+        modul.Decls
+        |> List.collect (fun d -> match d.Value with DeclType td -> typeDeclNames td |> List.map (fun n -> n, d.Span.StartLine) | _ -> [])
+        |> Map.ofList
+    let mutable failedTypes : Set<string> = Set.empty
     let mutable declaredUnits : Map<string, Span> = Map.empty
 
     // A WORK LIST rather than a plain `for`: a module-level `let rec` the ring
@@ -2476,12 +2502,22 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
             else ignore
         // A user error the type lowering found where it has no error channel
         // (TypeEnv.TypeErrorRaised) is this declaration's error like any other.
+        // A type name nothing answers is refused before anything is typed with it
+        // (TypeCheckValidate.unknownTypeNames).
+        let typeNames =
+            let declaredLater = typeDeclLines |> Map.filter (fun n line -> line > d.Span.StartLine && not (declaredTypes.ContainsKey n))
+            unknownTypeNames currentEnv declaredLater failedTypes d.Span d.Value
+        for (at, err) in typeNames.Unknown do
+            resetCurrentStmtSpan ()
+            errors <- locateError at currentEnv err :: errors
         let declResult, raisedCode =
+            if not typeNames.Unknown.IsEmpty || typeNames.NamesFailed then None, None
+            else
             match settleClash with
-            | Some te -> Error te, None
+            | Some te -> Some (Error te), None
             | None ->
-            try checkDecl envWithCtx d.Value, None
-            with TypeErrorRaised (te, code) -> Error te, code
+            try Some (checkDecl envWithCtx d.Value), None
+            with TypeErrorRaised (te, code) -> Some (Error te), code
         restoreWarnings ()
         // A held declaration error (SharedTables.HeldDeclErrors, BL3040) is
         // this declaration's, reported beside a declaration that registered.
@@ -2489,13 +2525,21 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
             errors <- locateError d.Span currentEnv held :: errors
         currentEnv.Shared.HeldDeclErrors.Clear()
         match declResult with
-        | Ok (td, env') ->
+        | Some (Ok (td, env')) ->
             decls <- td :: decls
             // Carry forward env' but restore original context (don't nest)
             currentEnv <- { env' with Context = currentEnv.Context }
-        | Error err ->
-            let ce = { locateError d.Span currentEnv err with Code = raisedCode }
-            errors <- ce :: errors
+        | refused ->
+            // (None: reported above, or at the type declaration it names)
+            (match refused with
+             | Some (Error err) ->
+                 let ce = { locateError d.Span currentEnv err with Code = raisedCode }
+                 errors <- ce :: errors
+             | _ -> ())
+            (match d.Value with
+             | DeclType td -> failedTypes <- Set.union failedTypes (Set.ofList (typeDeclNames td))
+             | DeclLet b | DeclStatic b -> failedTypes <- Set.union failedTypes (Set.ofList (patternNames b.Pattern))
+             | _ -> ())
             // Continue with pre-failure env, but bind the failed decl's
             // name(s) to a FRESH inference var so downstream references
             // resolve to *some* type instead of erroring `Unbound variable`.
@@ -3018,6 +3062,7 @@ let checkProgram (written: System.Collections.Generic.HashSet<string>) (program:
             SurfaceAliases = typeTexts.Aliases
             StructStatics = typeTexts.Structs
             HomeReads = typeTexts.Reads
+            Segmentations = finalEnv.Segmentations
             StaticFunctions = finalEnv.StaticFunctions |> Map.filter (fun k _ -> not (k.Contains(".")))
             StaticValues = finalEnv.StaticValues |> Map.filter (fun k _ -> not (k.Contains(".")))
             TypeStatics = finalEnv.TypeStatics |> Map.filter (fun k _ -> not (k.Contains(".")))
