@@ -123,6 +123,34 @@ built: the functional rows of §4.3 step 2, the `G_ψ` normalization, and classi
 `m.eigh` now also takes operands whose size is known only at run time (`math/319`, `320`), so a
 library function can call it. Pins: `lie/015`, `examples/12_counting_symmetries.blade`.
 
+**Build note 5 (2026-12-25): the negative control, cell N1.** `examples/13_invented_symmetry.blade`
+trains an invertible encoder (six coupling layers, 492 weights) on points of a law with one
+symmetry. Its only aim is that all of `so(3)` should look exact on its output, with the output
+held at unit covariance. On 2000 fresh points `lie.discover` counts 1 before and 3 after, as
+§3.5 predicts. It differs from the cell as planned: the observations are three-dimensional,
+there is no decoder term (the inverse is exact), and `so(3)` is fixed, not rediscovered in
+rounds. Counts after training, 12 seeds a row, in JAX (`checks/check_invented.py`):
+
+| law | steps | 3 | cannot tell | 1 | 0 |
+|---|---|---|---|---|---|
+| one symmetry | 700 | 9 | 2 | 1 | 0 |
+| one symmetry | 1500 | 11 | 1 | 0 | 0 |
+| no symmetry | 700 | 0 | 8 | 0 | 4 |
+| no symmetry | 1500 | 3 | 7 | 0 | 2 |
+
+In Blade at 700 steps one key of the three tried ended at 3 and two at −1; the example pins the
+one that ended at 3. The step and batch counts were chosen so that the control succeeds, so the
+rates say that invention is easy, not how often it happens in practice. The JAX and Blade
+gradients agree to 4e-14.
+
+Consequences for T1. A count on a learned representation is not evidence about the law. What
+did separate the real symmetry from the invented ones is a known fact: carried back to the
+data, each found generator must keep the quantities the law's symmetry keeps (here height and
+radius). The real one moved them at a mean square speed of 0.012 or less, every invented
+one at 0.08 or more, in units of their variance. That needs a quantity known beforehand; T1's dynamics
+rows must play the same part, on data not used for training, and an encoder trained without
+them must be scored beside it.
+
 ## 0. The pitch
 
 LieGAN (Yang et al., ICML 2023) learns Lie-algebra generators of a data symmetry by
@@ -712,7 +740,7 @@ store.
 | M2 | Gaussian `MMD²_U` in DATA space between `X` and `Ψ(e^{tA}Z)`; V- vs U-statistic at a true symmetry | U ≈ 0, V = `O(1/n) > 0` (the pairing trap as a pin) |
 | T1 | Mode B on `(X, dynamics)`: alternating rounds with the safeguard | final discovery on `φ(X)`: dimension 3, signature `(0,3,0)`, the dynamics rows' residual at the found algebra ≈ 0; the objective monotone across rounds |
 | T2 | the bridge: pin the proposed spec, re-encode by `U`, train `ml.derive_linear` + `ml.gated` on a rotation-invariant target `where ml.equiv(SO3)` | the certificate ACCEPTED at compile time; readout invariant under fresh baked rotations of `z` to 1e-13 |
-| N1 | THE NEGATIVE CONTROL: Mode C (no task) with a Gaussianizing-capable encoder on a latent whose true symmetry is `so(2)` | discovery returns `so(3)` at the end of training — the Knothe–Rosenblatt vacuity as a pinned outcome, not a surprise; the printout carries the "consistent with" sentence |
+| N1 (BUILT in three dimensions, Build note 5) | THE NEGATIVE CONTROL: Mode C (no task) with a Gaussianizing-capable encoder on a latent whose true symmetry is `so(2)` | discovery returns `so(3)` at the end of training — the Knothe–Rosenblatt vacuity as a pinned outcome, not a surprise; the printout carries the "consistent with" sentence |
 | N2 | an `so(2)`-invariant latent with `z₃` free, Mode A | dimension 1, abelian (`κ = 0`), commutant with a complex-type block (`dim End = 2`), charge snapped to 1 |
 
 T1's honest outcome space is the same as NB3's: a failure is a finding. The findings
