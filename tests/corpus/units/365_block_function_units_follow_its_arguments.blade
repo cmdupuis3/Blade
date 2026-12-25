@@ -1,0 +1,30 @@
+// TEST: the unit of a block function's result follows its arguments
+// ============================================================================
+// Found with G538: a generic function or named lambda declared in a block kept
+// no record of what its body does to units, so its result took the unit of its
+// constants (`k(q)` was in 1/meters), or of its first use (`r` was refused).
+// ============================================================================
+Unit meters
+Unit seconds
+let t: Float64<seconds> = 1.0
+let q: Float64<meters> = 1.0
+let far: Array<Float64<meters> like Idx<2>> = [4.0, 2.0]
+let rate: Array<Float64<seconds / meters> like Idx<2>> = [1.0, 2.0]
+let e1 = { let c: Float64<meters> = 2.0; let k = lambda(x) -> x / c; k(q) + 1.0 }
+let e2 = {
+    let k = lambda(x) -> x * x
+    let r: Float64<meters^2> = k(q)
+    let u: Float64<seconds^2> = k(t)
+    (r, u)
+}
+let e3 = { let k = lambda(v) -> reduce(v, (+)); (k(far) + q, k(rate) * q + t) }
+// a function that reads the kernel's own cell is judged at the kernel's use
+let e4 = method_for(rate) <@> lambda(w) -> {
+    let k = lambda(x) -> x * w + t
+    reduce(k <$> far |> compute, (+))
+} |> compute
+let e5: Array<Float64<seconds> like Idx<2>> = e4
+let e6 = method_for(rate) <@> lambda(w) -> { let s = w * q; let k = lambda(x) -> x + s; k(t) } |> compute
+// EXPECT: e1 = 1.5
+// EXPECT: e4 = [8.0, 14.0]
+// EXPECT: e6 = [2.0, 3.0]

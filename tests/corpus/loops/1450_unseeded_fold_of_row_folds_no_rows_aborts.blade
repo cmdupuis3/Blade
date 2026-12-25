@@ -1,0 +1,13 @@
+// TEST: an unseeded fold over row folds, over no rows (aborts)
+// ABORT: BL8003
+// The twin of 1449 with no row at run time: the fold has nothing to start from
+// and says so, before it reads any row value (gaps G536, G602).
+function rowfold(g: Array<Float64 like Idx<nr>, Idx<nc>>) -> Float64 = {
+    let sq = method_for(g) <@> lambda(v) -> 2.0 * v |> compute
+    let s = reduce(method_for(sq) <@> lambda(row) -> prodsum(row, row), (+))
+    s
+}
+function rows(ax: Float64^1) -> Float64^2 =
+    (method_for(ax, Float64([1.0, 2.0])) <@> lambda(a, b) -> b - a) |> compute
+let k: Int64 = Int64(floor(0.5))
+let a = rowfold(rows(Float64(0..k)))

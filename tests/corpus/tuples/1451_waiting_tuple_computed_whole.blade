@@ -1,0 +1,31 @@
+// TEST: A Waiting Tuple Computed Whole
+// Gap G962: `t |> compute` of a tuple of maps is every member's value, nested tuples
+// and aliases included, and the names it was built from stay waiting (they do not print).
+type I = Idx<3>
+type A = Array<Float64 like I>
+function f(v: Float64) -> Float64 = v * 2.0
+function h(v: Float64) -> Float64 = v + 1.0
+let a: A = [1.0, 2.0, 3.0]
+let b: A = [4.0, 5.0, 6.0]
+let t = (method_for(a) <@> f, method_for(b) <@> h)
+let whole = t |> compute
+let u = t
+let through = u |> compute
+let m = method_for(a) <@> h
+let n = (m, m)
+let named = n |> compute
+let nested = (t, m)
+let deep = nested |> compute
+function body(x: A) -> (A, A) = { let w = (method_for(x) <@> f, method_for(x) <@> h)
+    let c = w |> compute
+    c }
+let from_body = body(b)
+let from_block = { let w = (method_for(a) <@> f, method_for(b) <@> h)
+    let c = w |> compute
+    reduce(c[0], (+)) + reduce(c[1], (+)) }
+// EXPECT: whole = ([2.0, 4.0, 6.0], [5.0, 6.0, 7.0])
+// EXPECT: through = ([2.0, 4.0, 6.0], [5.0, 6.0, 7.0])
+// EXPECT: named = ([2.0, 3.0, 4.0], [2.0, 3.0, 4.0])
+// EXPECT: deep = (([2.0, 4.0, 6.0], [5.0, 6.0, 7.0]), [2.0, 3.0, 4.0])
+// EXPECT: from_body = ([8.0, 10.0, 12.0], [5.0, 6.0, 7.0])
+// EXPECT: from_block = 30.0

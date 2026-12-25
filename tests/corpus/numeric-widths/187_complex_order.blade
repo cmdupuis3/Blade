@@ -1,0 +1,6 @@
+// TEST: Complex order (rejects)
+// ERROR: BL3001
+// G845: complex numbers have no order; `<` between two was BL9002.
+let z: Complex128 = complex(1.0, 2.0)
+let w: Complex128 = complex(1.0, 1.0)
+let r = z < w

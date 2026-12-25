@@ -123,6 +123,60 @@ let private corpusTable : (string * string * Want) list =
           WantApplied [ "x positional read in `kf`" ]
       "010_kernel_lambda_capture.blade", "g2",
           WantApplied [ "(kernel of a traversal at main's top level)"; "shared with the module-level force at `g0`" ]
+      // G415: what a TOP-LEVEL map's totality reading proves beyond the shared whitelist, and the negative twins
+      "203_eager_map_over_total_maps.blade", "v",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "203_eager_map_over_total_maps.blade", "u",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "204_map_over_failing_map_stays_lazy.blade", "v",
+          WantApplied [ "one slot (fill mode lazy)" ]
+      "206_eager_map_with_row_kernels.blade", "t",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "206_eager_map_with_row_kernels.blade", "e",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "207_map_with_dividing_row_kernel_stays_lazy.blade", "t",
+          WantApplied [ "one slot (fill mode lazy)" ]
+      "208_eager_map_reading_an_unnamed_axis.blade", "v",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "209_map_past_an_unnamed_axis_stays_lazy.blade", "v",
+          WantApplied [ "one slot (fill mode lazy)" ]
+      "213_map_over_an_array_bound_again_shorter_aborts.blade", "v",
+          WantApplied [ "one slot (fill mode lazy)" ]
+      "212_failing_kernel_over_a_chosen_array_stays_lazy.blade", "v",
+          WantApplied [ "one slot (fill mode lazy)" ]
+      // G984: arrays walked together must be proved equal in length (OptimizeStorage.coIterationAgrees)
+      "215_zip_of_run_time_lengths_waits_for_its_branch.blade", "m",
+          WantApplied [ "one slot (fill mode lazy)" ]
+      "215_zip_of_run_time_lengths_waits_for_its_branch.blade", "w",
+          WantApplied [ "one slot (fill mode lazy)" ]
+      "217_zip_of_equal_lengths_is_filled_eagerly.blade", "lit",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "217_zip_of_equal_lengths_is_filled_eagerly.blade", "same",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "217_zip_of_equal_lengths_is_filled_eagerly.blade", "mapped",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "217_zip_of_equal_lengths_is_filled_eagerly.blade", "ranges",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "217_zip_of_equal_lengths_is_filled_eagerly.blade", "fair",
+          WantApplied [ "one slot (fill mode lazy)" ]
+      "218_zip_whose_length_source_changed_stays_lazy.blade", "m",
+          WantApplied [ "one slot (fill mode lazy)" ]
+      "218_zip_whose_length_source_changed_stays_lazy.blade", "v",
+          WantApplied [ "one slot (fill mode lazy)" ]
+      "214_lazy_map_that_can_fail_over_eager_map.blade", "v",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "214_lazy_map_that_can_fail_over_eager_map.blade", "w",
+          WantApplied [ "one slot (fill mode lazy)" ]
+      "211_eager_maps_over_values_built_by_their_statement.blade", "m1",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "211_eager_maps_over_values_built_by_their_statement.blade", "m2",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "211_eager_maps_over_values_built_by_their_statement.blade", "m3",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "211_eager_maps_over_values_built_by_their_statement.blade", "m4",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "211_eager_maps_over_values_built_by_their_statement.blade", "m5",
+          WantApplied [ "one slot (fill mode eager)" ]
       // L19 (c): one admitted witness per class the never-written closure declined; the twins 014-016 are
       // refused BL4005 by the borrow judgment and never reach a plan
       "011_borrow_class_writes_other_storage.blade", "seen",
@@ -413,6 +467,10 @@ let runPrivateMemoTests () : BlockResult =
         providerCase "private_memo_plan: a map over a streamed Zarr read is not filled eagerly"
             (cellMap "import zarr as z\nlet sd = z.load(\"tests/fixtures/zarr_stores/zarr_strm\")\nlet A = sd.vars.A |> z.stream\n")
             (WantApplied [ "one slot (fill mode lazy)"; streamedWhy ])
+        providerCase "private_memo_plan: a map over an `if` between streamed Zarr reads is not filled eagerly (G415)"
+            ("import zarr as z\nlet sd = z.load(\"tests/fixtures/zarr_stores/zarr_strm\")\nlet S = sd.vars.A |> z.stream\nlet n: Int64 = 3\n"
+             + cellMap "let A = if n > 2 then S else S\n")
+            (WantApplied [ "one slot (fill mode lazy)" ])
         providerCase "private_memo_plan: a map over a materialized Zarr read is filled eagerly"
             (cellMap "import zarr as z\nlet sd = z.load(\"tests/fixtures/zarr_stores/zarr_strm\")\nlet A = sd.vars.A |> z.read\n")
             (WantApplied [ "one slot (fill mode eager)" ])
@@ -423,7 +481,7 @@ let runPrivateMemoTests () : BlockResult =
             (WantApplied [ "one slot (fill mode lazy)"; streamedWhy ])
         providerCase "private_memo_plan: a map over a streamed NetCDF read is not filled eagerly"
             ("import netcdf as nc\nlet m = nc.load(\"tests/fixtures/missing.nc\")\nlet A = m.vars.ok |> nc.stream\n"
-             + "let g = method_for(A) <@> lambda(x: Array<Float64 like c>) -> x(0) * 2.0\nfunction rd(i: Int64) -> Float64 = g(i)\nlet a = rd(0)\n")
+             + "let g = method_for(A) <@> lambda(x: Array<Float64 like m.index.c>) -> x(0) * 2.0\nfunction rd(i: Int64) -> Float64 = g(i)\nlet a = rd(0)\n")
             (WantApplied [ "one slot (fill mode lazy)" ])
         providerCase "private_memo_plan: a map over a materialized NetCDF read is filled eagerly"
             (cellMap "import netcdf as nc\nlet m = nc.load(\"tests/fixtures/missing.nc\")\nlet A = m.vars.ok |> nc.read\n")

@@ -1,0 +1,37 @@
+// TEST: Memfree Cells Read Off A Call Are Freed
+// Gap G972: `raised(w)(1)`, a cell read straight off a call whose length is known when
+// compiling. The cell is copied out, then the array goes. A call that hands its
+// argument's array back is no array to free, and neither is a row of it.
+type Trips = Idx<40>
+type J = Idx<4>
+type M = Idx<2>
+type A = Array<Float64 like J>
+type AA = Array<Float64 like M, J>
+let w: A = [4.0, 1.0, 3.0, 2.0]
+struct Point { x: Float64, y: Float64 }
+struct Weighed { cells: A, weight: Float64 }
+function raised(u: A) = u + 1.0 |> compute
+function table(u: A) = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, u(0)]]
+function points(u: A) = method_for(u) <@> lambda(a) -> Point{x = a, y = a * 2.0} |> compute
+function kept(u: A, k: Float64) = { let t = (u * 2.0, u + 1.0, k); t }
+function weighed(u: A) = Weighed{cells = u * 2.0 |> compute, weight = reduce(u, (+))}
+function same(u: A) = u
+function touch(u: mut A) -> A = { u(0) = u(0) + 1.0
+    u }
+function sorted(u: A) = sort(u, lambda(a) -> a)
+function in_a_sum(k: Int64) -> Float64 = raised(w)(1) + table(w)(1, (k % 4 : J)) * raised(raised(w))((k % 4 : J))
+function in_a_block(k: Int64) -> Float64 = { let c = raised(w)((k % 4 : J)); let d = sorted(w)(0); let p = points(w)(1); c + d + p.y }
+function in_an_arm(k: Int64) -> Float64 = if k % 2 == 0 then raised(w)(0) else table(w)(0, 1)
+function in_a_subscript(k: Int64) -> Float64 = raised(w)((Int64(floor(raised(w)(1))) : J))
+function given_back(k: Int64) -> Float64 = { let mut u = w + 0.0 |> compute; let c = touch(u)(0); c + same(u)(0) + u(1) }
+function off_a_tuple(k: Int64) -> Float64 = kept(w, 7.0)[0](1) + kept(w, 7.0)[2] + weighed(w).weight + weighed(w).cells(2)
+function trip(k: Int64) -> Float64 = off_a_tuple(k) + in_a_sum(k) + in_a_block(k) + in_an_arm(k) + in_a_subscript(k) + given_back(k)
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) + raised(w)(2) |> compute
+let first = trip(0)
+let second = trip(1)
+let total = reduce(cells, (+))
+let still_there = same(w)(0) + same(w)(1)
+// EXPECT: first = 85.0
+// EXPECT: second = 67.0
+// EXPECT: total = 3230.0
+// EXPECT: still_there = 5.0

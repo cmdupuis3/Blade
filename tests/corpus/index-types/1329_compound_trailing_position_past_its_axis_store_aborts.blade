@@ -1,0 +1,11 @@
+// TEST: A Trailing Position Past Its Axis In A Compound Store (aborts)
+type R = Idx<3>
+type J = Idx<2>
+type K = Idx<4>
+let g: Array<Bool like R> = [true, false, true]
+let v = method_for(range<R, J, K>) <@> lambda(a, b, c) -> Int64(a) * 100 + Int64(b) * 10 + Int64(c) |> compute
+let mut B = compound(v, g)
+let ps: Array<Int64 like Idx<1>> = [2]
+let p = ps(0)
+B(0, (p : J), 1) = 3
+// ABORT: BL8006

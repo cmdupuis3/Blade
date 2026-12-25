@@ -39,6 +39,129 @@ let private runProc (exe: string) (timeoutMs: int) =
         (try proc.Kill(true) with _ -> ())
         Error "timed out"
 
+// ---- G54: every return shape against every use of a captured array ----------
+// `computeScopeEscapes` (CodeGenLoopNest.fs) spares the arrays a function's result
+// may still name and frees the others. The rule is argued there; this block runs it
+// over the product of the ways a function can use a local array `w` and the ways it
+// can return, each function called a few times under ASan: an early free is an ASan
+// report, a leak is a block count that grows with the calls. The leaks that remain
+// are pinned as counts, so a new one, or one that is gone, shows.
+module private ReturnShapes =
+    let prelude (trips: int) =
+        $"""type I = Idx<4>
+type One = Idx<1>
+type Two = Idx<2>
+type A = Array<Float64 like I>
+type F = Float64 -> Float64
+type T = Idx<{trips}>
+struct Box {{ v: A, s: Float64 }}
+struct Pt {{ x: Float64, y: Float64 }}
+struct Cl {{ g: F }}
+let a: A = [1.0, 2.0, 3.0, 4.0]
+let b: A = [0.5, 0.25, 4.0, 1.0]
+let mut out: Array<F like One> = [lambda(z: Float64) -> z]
+function id_(u: A) -> A = u
+function fresh(u: A) -> A = u + 1.0
+function app(f: F, z: Float64) -> Float64 = f(z) + 1.0
+function keep(f: F) -> F = f
+function maps(f: F, u: A) -> A = method_for(u) <@> f |> compute
+function stash(o: mut Array<F like One>, f: F) -> Float64 = {{
+    o(0) = f
+    0.0
+}}
+"""
+    /// (name, statements before the return, the number E that reads `w`)
+    let uses =
+        [
+          "read", "", "w(1)"
+          "fold", "", "reduce(w, (+))"
+          "capfold", "", "reduce(u, lambda(p, q) -> p + q * w(0), 0.0)"
+          "mapfold", "", "reduce(method_for(range<I>) <@> lambda(i) -> w(i) * 2.0, (+))"
+          "iife", "", "(lambda(z: Float64) -> z * w(1))(3.0)"
+          "local", "    let k = lambda(z: Float64) -> z * w(1)\n", "k(3.0)"
+          "localfn", "    function k(z: Float64) -> Float64 = z * w(1)\n", "k(3.0)"
+          "arg", "    let k = lambda(z: Float64) -> z * w(1)\n", "app(k, 2.0)"
+          "argil", "", "app(lambda(z: Float64) -> z * w(1), 2.0)"
+          "kept", "    let k = keep(lambda(z: Float64) -> z * w(1))\n", "k(2.0)"
+          "stash", "", "(stash(out, lambda(z: Float64) -> z * w(1)) + w(2))"
+          "nested", "    let k = lambda(z: Float64) -> z * w(1)\n    let j = lambda(z: Float64) -> k(z) + 1.0\n", "j(3.0)"
+          "nestfold", "    let k = lambda(z: Float64) -> z * w(1)\n", "reduce(method_for(u) <@> lambda(z) -> k(z) + 1.0, (+))"
+          "two", "    let k = lambda(z: Float64) -> z * w(1)\n", "(reduce(method_for(u) <@> k, (+)) + reduce(method_for(b) <@> k, (+)))"
+          "defer", "    let m = method_for(u) <@> lambda(z) -> z * w(1)\n", "reduce(m, (+))"
+          "view", "    let g = [w, u + 0.0] |> compute\n", "reduce(g(0), (+))"
+          "alias", "    let v = w\n", "v(2)"
+          "comp", "    let k = (lambda(z: Float64) -> z * w(1)) >> (lambda(z: Float64) -> z + 1.0)\n", "k(2.0)" ]
+    /// (name, return type, returned expression over E, the caller's number out of `r`)
+    let shapes =
+        [
+          "scalar", "Float64", "E + 1.0", "r"
+          "let", "Float64", "LETS", "r"
+          "if", "Float64", "if c > 0.0 then E else 0.5", "r"
+          "ifcond", "Float64", "if E > 0.0 then 1.0 else 0.5", "r"
+          "match", "Float64", "match c > 0.0 with | true -> E | false -> 0.5", "r"
+          "bool", "Bool", "E > 1.0", "(if r then Float64(1.0) else Float64(0.0))"
+          "fma", "Float64", "fma(E, 2.0, 1.0)", "r"
+          "cast", "Int64", "Int64(floor(E))", "Float64(r)"
+          "tuple", "(Float64, Float64)", "(E, 2.0)", "(r[0] + r[1])"
+          "tuple2", "(Float64, Float64)", "(E, E)", "(r[0] + r[1])"
+          "nesttuple", "((Float64, Float64), Float64)", "((E, 1.0), 2.0)", "(r[0][0] + r[1])"
+          "pt", "Pt", "Pt { x = E, y = 1.0 }", "(r.x + r.y)"
+          "tuparr", "(A, Float64)", "(w, E)", "(reduce(r[0], (+)) + r[1])"
+          "tuparrf", "(A, Float64)", "(fresh(u), E)", "(reduce(r[0], (+)) + r[1])"
+          "box", "Box", "Box { v = w, s = E }", "(reduce(r.v, (+)) + r.s)"
+          "boxu", "Box", "Box { v = u, s = E }", "(reduce(r.v, (+)) + r.s)"
+          "lit", "A", "[E, 1.0, 2.0, 3.0]", "reduce(r, (+))"
+          "map", "A", "method_for(u) <@> lambda(z) -> z + w(0) |> compute", "reduce(r, (+))"
+          "mapE", "A", "u * E", "reduce(r, (+))"
+          "w", "A", "w", "reduce(r, (+))"
+          "idw", "A", "id_(w)", "reduce(r, (+))"
+          "freshw", "A", "fresh(w)", "reduce(r, (+))"
+          "mapsarg", "A", "maps(lambda(z: Float64) -> z * w(1), u)", "reduce(r, (+))"
+          "choice", "A", "if c > 0.0 then w else u", "reduce(r, (+))"
+          "closure", "F", "lambda(z: Float64) -> z + w(1)", "r(2.0)"
+          "closureE", "F", "lambda(z: Float64) -> z + E", "r(2.0)"
+          "keepcl", "F", "keep(lambda(z: Float64) -> z + w(1))", "r(2.0)"
+          "compcl", "F", "(lambda(z: Float64) -> z + w(1)) >> (lambda(z: Float64) -> z * 2.0)", "r(2.0)"
+          "clstruct", "Cl", "Cl { g = lambda(z: Float64) -> z + w(1) }", "(r.g)(2.0)"
+          "cltuple", "(F, Float64)", "(lambda(z: Float64) -> z + w(1), E)", "((r[0])(2.0) + r[1])"
+          "clarr", "Array<F like Two>", "[lambda(z: Float64) -> z + w(1), lambda(z: Float64) -> z * w(2)]", "(r(0)(2.0) + r(1)(3.0))"
+          "sort", "A", "sort(w, lambda(z: Float64) -> 0.0 - z * w(0))", "reduce(r, (+))"
+          "stack", "Array<Float64 like Two, I>", "stack(w, u)", "reduce(r(0), (+))"
+          "stashret", "Float64", "stash(out, lambda(z: Float64) -> z * w(1)) + E", "r" ]
+    /// Forms the C++ lane refuses today, by BL7004: a `match` arm that folds a
+    /// map, and a kernel used by two folds inside another kernel's capture.
+    let refused = set [ ("mapfold", "match"); ("nestfold", "match"); ("two", "match"); ("two", "mapE"); ("two", "closureE") ]
+    /// One function per use for the shapes named, each called `trips` times.
+    let program (wanted: string list) (trips: int) : string =
+        let sb = Text.StringBuilder(prelude trips)
+        let add (line: string) = sb.Append(line).Append('\n') |> ignore
+        let mutable n = 0
+        for (shape, retTy, ret, sink) in shapes do
+            if wanted |> List.contains shape then
+                for (useName, before, number) in uses do
+                    if not (refused.Contains (useName, shape)) then
+                        let withE (t: string) = Text.RegularExpressions.Regex.Replace(t, @"\bE\b", number.Replace("$", "$$"))
+                        let (before, ret) = if ret = "LETS" then (before + "    let s = E * 2.0\n" |> withE, "s") else (before, withE ret)
+                        add $"// {useName} in {shape}"
+                        add $"function f{n}(u: A, c: Float64) -> {retTy} = {{\n    let w = u * 0.5 + c |> compute\n{before}    {ret}\n}}"
+                        add $"function visit{n}(k: Int64) -> Float64 = {{\n    let r = f{n}(a, Float64(k %% 3))\n    let z = a * 3.0 |> compute\n    {sink} + z(0)\n}}"
+                        add $"let t{n} = reduce(method_for(range<T>) <@> lambda(k) -> visit{n}(Int64(k)), (+))\nlet l{n} = out(0)(2.0)"
+                        n <- n + 1
+        sb.ToString()
+    /// Shapes compiled together, and the blocks one call of each function leaves.
+    /// What leaks, one array a call unless said: `kept`, `stash` and `comp` in every
+    /// shape (a closure a callee stored or handed back, or one behind a composition);
+    /// `stashret`, and all of the closures, where a closure over `w` outlives the
+    /// call; `idw`, `mapsarg`, `choice` and `sort`, whose caller cannot tell a new
+    /// array from a borrowed one (gaps G705, G710).
+    /// (Counted again on the tree that holds master's frees as well, 2026-12-25: 39, 23
+    /// and 45 where the branch alone left 47, 32 and 85; the closures did not change.)
+    let groups =
+        [ "numbers", [ "scalar"; "let"; "if"; "ifcond"; "match"; "bool"; "fma"; "cast"; "stashret" ], 39L
+          "numbers in a literal", [ "tuple"; "tuple2"; "nesttuple"; "pt"; "tuparr"; "tuparrf"; "box"; "boxu"; "lit" ], 23L
+          "arrays", [ "map"; "mapE"; "w"; "idw"; "freshw"; "mapsarg"; "choice"; "sort"; "stack" ], 45L
+          "closures", [ "closure"; "closureE"; "keepcl"; "compcl"; "clstruct"; "cltuple"; "clarr" ], 128L ]
+
 let runOwnedMoveTests () : BlockResult =
     let blockName = "Owned Move"
     printHeader "Owned move (gap G92): a reassigned array frees its previous pool"
@@ -211,7 +334,12 @@ let runOwnedMoveTests () : BlockResult =
           "563_call_arguments_in_every_place_are_freed.blade", "memfree/563 (G700)", "total = 8998.5", "total = 133.5"
           "565_captures_under_a_name_are_freed.blade", "memfree/565 (G705)", "total = 172553.0", "total = 689.0"
           "567_rebound_block_arrays_are_freed.blade", "memfree/567 (G710, G711)", "total = 115167.0", "total = 933.0"
-          "569_rows_a_kernel_block_made_are_freed.blade", "memfree/569 (G710)", "total = 13431.0", "total = 1317.0" ] do
+          "569_rows_a_kernel_block_made_are_freed.blade", "memfree/569 (G710)", "total = 13431.0", "total = 1317.0"
+          "671_returned_tuples_under_a_name_are_freed.blade", "memfree/671 (G963)", "total = 9500.0", "total = 878.0"
+          "673_arrays_beside_a_handed_back_parameter_are_freed.blade", "memfree/673 (G964)", "totals = [3780.0, 1610.0, 347.5, 170.0, 6880.0, 20160.0]", "totals = [378.0, 161.0, 34.75, 17.0, 688.0, 2016.0]"
+          "675_a_call_result_named_and_then_assigned_is_moved.blade", "memfree/675 (G971)", "total = 4720.0", "total = 184.0"
+          "676_cells_read_off_a_call_are_freed.blade", "memfree/676 (G972)", "total = 3230.0", "total = 323.0"
+          "677_waiting_members_a_function_computes_are_freed.blade", "memfree/677 (G961, G963)", "total = 5400.0", "total = 252.0" ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail gaps "corpus file not found"
          | Some src ->
@@ -230,6 +358,18 @@ let runOwnedMoveTests () : BlockResult =
                     | Some b, Some s when b = s -> pass name ($"outstanding blocks {b} at 40 and at 4 calls; ASan clean")
                     | Some b, Some s -> fail name ($"outstanding blocks {b} at 40 calls vs {s} at 4: a per-call block survives")
                     | _ -> fail name "no pool census line")
+    // G961 with G963: a map of the module a function returns in a tuple is kept by its
+    // memo slot and copied from it a call, never computed again (no value shows it).
+    (let name = "memfree/677 (G961): a returned map of the module is a copy of its memo slot"
+     match corpusSrc "memfree/677_waiting_members_a_function_computes_are_freed.blade" with
+     | None -> fail name "corpus file not found"
+     | Some src ->
+        match emit src with
+        | Error e -> fail name e
+        | Ok (cpp, _) ->
+            // maps, beside, computed, twice and of_module name g or q nine times in all
+            let copies = Text.RegularExpressions.Regex.Matches(cpp, "read through a copy of its slot").Count
+            if copies = 9 then pass name ($"{copies} copies") else fail name ($"{copies} copies of a slot, want 9"))
     // G706: a choice with a named arm is freed by nobody. Each call may lose the two
     // arrays its two choices made, and no table of lengths with them.
     (match corpusSrc "memfree/555_a_declined_choice_loses_no_table.blade" with
@@ -260,6 +400,7 @@ let runOwnedMoveTests () : BlockResult =
           "282_step_kernel_capture_controls.blade", "memfree/282 (G675): what a step's kernel read and something later names stays alive", [ "f2 = 5.9375"; "again = 14.453125"; "sum_kept = 9.84375" ]
           "284_step_block_call_argument_controls.blade", "memfree/284 (G676): a call argument handed on, kept or ordered is safe", [ "h = 75.9375"; "k = 8.0625"; "o = 11.958984375"; "sum_saved = 4.0625" ]
           "304_kernel_captures_something_later_names.blade", "memfree/304 (G680): a captured array a closure, a tuple or the result still names stays alive", [ "r2 = 3.0"; "q2 = 1.5"; "again = 26.5" ]
+          "489_rebound_and_returned_arrays_something_still_names.blade", "memfree/489 (G980, G981): a rebound, packed or returned array something still names stays alive", [ "h = 26.5"; "p = 30.0"; "v = 9.0" ]
           "548_returned_arrays_somebody_else_holds_stay.blade", "memfree/548 (G706, G710): an array a caller, the module or a closure holds is not freed", [ "second = 55.0"; "still_kept = 8.0"; "still_there = 44.0" ]
           "549_shared_members_and_tables_stay.blade", "memfree/549 (G706, G715): members that share an array and borrowed tables are not freed twice", [ "second = 74.0"; "still_there = 10.0" ]
           "550_chosen_mut_parameter_is_the_callers_array.blade", "memfree/550 (G970): a chosen `mut` parameter stays its caller's", [ "100.0, 100.0, 100.0, 100.0, 4.0, 4.0, 2.0"; "shown_keyed = 1006" ]
@@ -268,7 +409,9 @@ let runOwnedMoveTests () : BlockResult =
           "564_call_arguments_that_stay.blade", "memfree/564 (G700): an argument handed back, named or in written order is safe", [ "ordered_sum = 89860.0"; "handed_sum = 760.0"; "named_sum = 67360.0" ]
           "566_captures_under_a_name_that_stay.blade", "memfree/566 (G705): a captured array a function, an alias, a tuple or a deferred map still reads stays alive", [ "closed_sum = 2740.0"; "alias_sum = 3520.0"; "tupled_sum = 5200.0"; "later_sum = 5980.0" ]
           "568_rebound_block_arrays_that_stay.blade", "memfree/568 (G710, G711): a rebound array something else names stays alive", [ "outer_sum = 1325.0"; "field_sum = 546.0"; "inner_sum = 1121.0"; "some_sum = 1117.0"; "hidden_sum = 600.0"; "swapped_sum = 1197.0" ]
-          "570_rows_a_kernel_block_names_twice_stay.blade", "memfree/570 (G710): a row that is a second name, a view or one of two arrays is copied whole", [ "second_sum = 780.0"; "assigned_sum = 825.0"; "view_sum = 400.0"; "sides_sum = 39.0" ] ] do
+          "570_rows_a_kernel_block_names_twice_stay.blade", "memfree/570 (G710): a row that is a second name, a view or one of two arrays is copied whole", [ "second_sum = 780.0"; "assigned_sum = 825.0"; "view_sum = 400.0"; "sides_sum = 39.0" ]
+          "672_returned_tuples_somebody_else_holds_stay.blade", "memfree/672 (G963): a member that is a parameter, a second name, kept or assigned over is freed once or not at all", [ "second = 197.0"; "still_there = 10.0" ]
+          "674_handed_back_parameters_stay.blade", "memfree/674 (G964): an array a call hands back stays its owner's", [ "held = [106.0, 124.0, 5.0, 17.0, 5.0, 17.0]"; "still_there = 75.0" ] ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail what "corpus file not found"
          | Some src ->
@@ -280,6 +423,78 @@ let runOwnedMoveTests () : BlockResult =
                 | Error e -> fail name (snd e)
                 | Ok t when t.Contains "ERROR: AddressSanitizer" || values |> List.exists (fun v -> not (t.Contains v)) -> fail name t
                 | Ok _ -> pass name "values hold; ASan clean")
+    // ---- G54: the return shapes ---------------------------------------------
+    for (group, wanted, known) in ReturnShapes.groups do
+        let name = $"return shapes (G54), {group}: no array is freed early, and only the known ones leak"
+        match run (ReturnShapes.program wanted 8) true "", run (ReturnShapes.program wanted 4) true "" with
+        | Error e, _ | _, Error e when unavailable e -> skip name (snd e)
+        | Error e, _ | _, Error e -> fail name (snd e)
+        | Ok big, Ok little ->
+            if [ big; little ] |> List.exists (fun t -> t.Contains "ERROR: AddressSanitizer") then fail name big
+            else
+            match blocks big, blocks little with
+            | Some b, Some s when b - s = 4L * known -> pass name ($"{known} blocks a call of the whole set; ASan clean")
+            | Some b, Some s -> fail name ($"{float (b - s) / 4.0} blocks a call of the whole set, pinned {known}")
+            | _ -> fail name "no pool census line"
+    // ---- G54, G78: the census of whole programs, in both lanes ---------------
+    // The LLVM lane's shim counts its pools in a memcheck build (BLADE_POOL_CENSUS)
+    // and fills a freed one with a pattern, so an early free shows in the values.
+    let runLlvm (src: string) : Result<string, bool * string> =
+        use _m = pinEnv "BLADE_MEMCHECK" "1"
+        use _l = pinEnv "BLADE_LLVM" "1"
+        match lower src with
+        | Error e -> Error (false, "lower: " + e)
+        | Ok ir ->
+            stemN <- stemN + 1
+            match (try EmitLlvm.tryEmitProgramNamed $"om_{stemN}" ir with ex -> Error ("raised: " + ex.Message)) with
+            | Error why -> Error (false, "the LLVM lane refused it: " + why)
+            | Ok ll ->
+                EmitLlvm.deployShim work
+                let file = Path.Combine(work, $"om_run_{stemN}.ll")
+                File.WriteAllText(file, ll)
+                match Build.compileLlvmProgram file work with
+                | Error f -> Error (Build.BuildFailure.isSkip f || Build.BuildFailure.isSkipOrToolMissing f, "llvm compile: " + Build.BuildFailure.text f)
+                | Ok exe ->
+                    match runProc exe 120000 with
+                    | Ok (0, out, err) -> Ok ((out + "\n" + err).Replace("\r\n", "\n"))
+                    | Ok (code, out, err) -> Error (false, $"exit {code}: {out} {err}")
+                    | Error e -> Error (false, e)
+    for (file, gap, llvmToo, at40, at4) in
+        [ "483_repeated_gradient_calls_free_every_pool.blade", "memfree/483 (G78)", true, "total = 135874.375", "total = 176.6875"
+          "484_numbers_beside_a_returned_array_free_what_they_read.blade", "memfree/484 (G54)", false, "total = 43600.0", "total = 544.0"
+          "486_a_rebound_array_read_by_the_returned_map.blade", "memfree/486 (G78)", true, "total = 925.0", "total = 74.5"
+          "424_arrays_of_a_run_time_length_from_a_call_are_freed.blade", "memfree/424 (G1050)", false, "total = 6680.0", "total = 92.0"
+          "425_a_copy_of_an_outer_array_a_function_returns_is_freed.blade", "memfree/425 (G1050)", true, "total = 129540.0", "total = 4242.0"
+          "487_packed_and_returned_rebound_arrays_are_freed.blade", "memfree/487 (G981)", true, "total = 2812.5", "total = 92.25"
+          "488_arrays_in_returned_tuples_read_by_joined_folds.blade", "memfree/488 (G980)", true, "total = 14480.0", "total = 152.0"
+          "490_an_operand_of_decompact_is_evaluated_once.blade", "memfree/490 (G985)", true, "total = 15780.0", "total = 498.0" ] do
+        match corpusSrc ("memfree/" + file) with
+        | None -> fail gap "corpus file not found"
+        | Some src ->
+            let small = src.Replace("type Trips = Idx<40>", "type Trips = Idx<4>")
+            for (lane, go) in ("C++", fun s -> run s true "") :: (if llvmToo then [ ("LLVM", runLlvm) ] else []) do
+                let name = $"{gap}: as many blocks are left after 40 calls as after 4, {lane} lane"
+                match go src, go small with
+                | Error e, _ | _, Error e when unavailable e -> skip name (snd e)
+                | Error e, _ | _, Error e -> fail name (snd e)
+                | Ok big, Ok little ->
+                    if [ big; little ] |> List.exists (fun t -> t.Contains "ERROR: AddressSanitizer") then fail name big
+                    elif not (big.Contains at40 && little.Contains at4) then fail name (big + little)
+                    else
+                    match blocks big, blocks little with
+                    | Some b, Some s when b = s -> pass name $"{b} blocks at both"
+                    | Some b, Some s -> fail name $"{b} blocks at 40 calls, {s} at 4"
+                    | _ -> fail name "no pool census line"
+    (let name = "memfree/485 (G54): what a returned literal hands out stays alive"
+     match corpusSrc "memfree/485_a_returned_literal_keeps_what_it_hands_out.blade" with
+     | None -> fail name "corpus file not found"
+     | Some src ->
+        match run src true "" with
+        | Error e when unavailable e -> skip name (snd e)
+        | Error e -> fail name (snd e)
+        | Ok t when t.Contains "ERROR: AddressSanitizer"
+                    || [ "hv = 36.0"; "cv = 21.0"; "ov = 40.0"; "sv = 6.5"; "p = [2.0, 4.0, 6.0, 8.0]" ] |> List.exists (t.Contains >> not) -> fail name t
+        | Ok _ -> pass name "values hold; ASan clean")
     // ---- memfree/050: a function-body let mut, reassigned twice ---------------
     (match corpusSrc "memfree/050_owned_move_function_reassign.blade" with
      | None -> fail "memfree/050 (G92)" "corpus file not found"
@@ -447,6 +662,49 @@ let runOwnedMoveTests () : BlockResult =
             | Some b40, Some b4 when b40 = b4 -> pass name ($"outstanding blocks {b40} at 40 trips = {b4} at 4; ASan clean")
             | Some b40, Some b4 -> fail name ($"outstanding blocks {b40} at 40 trips vs {b4} at 4: a per-trip pool survives")
             | _ -> fail name ($"no census line: {t40}")
+    // ---- the plan and the C++ agree (gap G971) -------------------------------
+    // Every move the plan calls applied is in the emitted program: the target's pool
+    // freed and the value's taken, or the value's cells copied in and its pool freed
+    // (a literal of a kernel block, G245). Over every corpus program that assigns a
+    // whole name of its own; `memfree/675` is the shape the plan used to claim alone.
+    (let name = "G971: every owned move the plan reports is in the emitted C++"
+     let assignsAName (src: string) =
+         Text.RegularExpressions.Regex.Matches(src, @"let mut (\w+)")
+         |> Seq.map (fun m -> m.Groups[1].Value) |> Seq.distinct
+         |> Seq.exists (fun x -> Text.RegularExpressions.Regex.IsMatch(src, @"(?m)(^|[;{])\s*" + x + @" = "))
+     let corpusRoot =
+         [ Path.Combine(Directory.GetCurrentDirectory(), "tests", "corpus"); Path.Combine(AppContext.BaseDirectory, "tests", "corpus") ]
+         |> List.tryFind Directory.Exists
+     // (a target of literal lengths keeps its own table and takes the cells alone, G1050)
+     let taken = Text.RegularExpressions.Regex(@"(?:deallocate\w*<[^;\n]*>|deallocate_sparse)\((\w+)(?:\.data, \1\.extents)?\);(?: delete\[\] \w+;)? \1(?:\.data)? = (\w+)(?:\.data)?;")
+     let copiedIn = Text.RegularExpressions.Regex(@"std::copy_n\(pool_base\((\w+)\.data\), \d+, pool_base\((\w+)\.data\)\); (?:deallocate<[^;\n]*>\(|delete\[\] )\1\.data")
+     let planned = Text.RegularExpressions.Regex(@"C\+\+ lane: (\d+) whole-array")
+     match corpusRoot with
+     | None -> fail name "corpus folder not found"
+     | Some root ->
+        let mutable programs = 0
+        let mutable moves = 0
+        let missing = ResizeArray<string>()
+        for file in Directory.GetFiles(root, "*.blade", SearchOption.AllDirectories) |> Array.sort do
+            let src = File.ReadAllText file
+            if not (src.Contains "ERROR:") && assignsAName src then
+                match emit (src.Substring(src.IndexOf '\n' + 1)) with
+                | Error _ -> ()
+                | Ok (cpp, ds) ->
+                    let want =
+                        records ds |> List.filter (fun d -> d.Outcome = Effects.Applied)
+                        |> List.sumBy (fun d -> d.Evidence |> List.sumBy (fun e -> let m = planned.Match e in if m.Success then int (m.Groups[1].Value) else 0))
+                    if want > 0 then
+                        let made =
+                            (taken.Matches cpp |> Seq.map (fun m -> m.Groups[1].Value, m.Groups[2].Value) |> List.ofSeq)
+                            @ (copiedIn.Matches cpp |> Seq.map (fun m -> m.Groups[2].Value, m.Groups[1].Value) |> List.ofSeq)
+                            |> List.distinct |> List.length
+                        programs <- programs + 1
+                        moves <- moves + want
+                        if made < want then missing.Add ($"{Path.GetFileName file}: {want} planned, {made} emitted")
+        if missing.Count > 0 then fail name (String.concat " | " missing)
+        elif programs < 30 then fail name ($"only {programs} programs with an applied move: the check found nothing to compare")
+        else pass name ($"{moves} moves of {programs} programs"))
     (let name = "BLADE_OWNED_MOVE=0: every candidate declines, the emission keeps the pointer move"
      match corpusSrc "memfree/050_owned_move_function_reassign.blade" with
      | None -> fail name "corpus file not found"

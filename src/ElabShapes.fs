@@ -207,7 +207,7 @@ let collectAliases (decls: Located<Decl> list) : Map<string, TypeExpr> =
         | _ -> acc) Map.empty
 
 let private scalarNames =
-    set [ "Float64"; "Float32"; "Float"; "Double"; "Int64"; "Int32"; "Int"; "Bool"; "Complex128"; "Complex64"; "String"; "Char" ]
+    set [ "Float64"; "Float32"; "Float"; "Double"; "Int64"; "Int32"; "Nat"; "Nat32"; "Nat64"; "Int"; "Bool"; "Complex128"; "Complex64"; "String"; "Char" ]
 
 /// The shape a written type denotes, with the local binders `shadowed` in force where it is written.
 let rec typeShapeIn (aliases: Map<string, TypeExpr>) (statics: StaticEnv) (shadowed: Set<string>) (user: bool) (ty: TypeExpr) : Shaped =
@@ -410,7 +410,7 @@ let rec private isMapForm (e: Expr) =
 
 // Labels (what a message calls an operand -- never an internal `__` name)
 
-let private castNames = set [ "Float64"; "Float32"; "Int64"; "Int32"; "Complex128"; "Complex64" ]
+let private castNames = set [ "Float64"; "Float32"; "Int64"; "Int32"; "Nat"; "Nat32"; "Nat64"; "Complex128"; "Complex64" ]
 
 let private domainOfGenerated (name: string) =
     if name.StartsWith "__math_" then "math"

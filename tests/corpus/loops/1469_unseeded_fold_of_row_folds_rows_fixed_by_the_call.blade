@@ -1,0 +1,14 @@
+// TEST: an unseeded fold over row folds, the number of rows fixed by the call
+// `nr` is open in `rowfold`, so its fold carries the test for a row (BL8003);
+// the call fixes it at 3. The LLVM lane takes this natively, with each row's
+// value stored behind the row that made it (gaps G536, G600, G602). A count
+// known only when the program runs takes two passes there (anon-ranges/082).
+// 4 * (1 + 4 + 9 + 16 + 25 + 36) = 364, and sq(0, 0) = 2.
+function rowfold(g: Array<Float64 like Idx<nr>, Idx<nc>>) -> Float64 = {
+    let sq = method_for(g) <@> lambda(v) -> 2.0 * v |> compute
+    let s = reduce(method_for(sq) <@> lambda(row) -> prodsum(row, row), (+))
+    s + sq(0, 0)
+}
+let g: Array<Float64 like Idx<3>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+let a = rowfold(g)
+// EXPECT: a = 366.0

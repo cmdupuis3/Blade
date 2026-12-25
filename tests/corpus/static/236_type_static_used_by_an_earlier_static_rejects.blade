@@ -1,0 +1,7 @@
+// TEST: a static that uses one read off a type ahead of its declaration (rejects)
+// Gap G864: the order rule between two statics.
+// ERROR: BL4002
+// ERROR-CONTAINS: the static 'b' reads a type, so it has a value only from its declaration on
+let xs: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let static a = b + 1
+let static b = rank(xs)

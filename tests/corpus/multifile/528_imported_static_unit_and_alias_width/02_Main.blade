@@ -1,0 +1,20 @@
+// TEST: Imported Static Keeps Its Unit, Imported Alias Its Width
+// MODULE: Main
+// G770: an imported static was spliced as a bare number and adopted the unit
+// beside it. G841: an imported alias said nothing about a static's width.
+module Main
+import Lib
+let static a: Float64<meter> = Lib.d
+let static s = Lib.d + a
+let static m: Int64<meter> = Lib.n
+let len = extents(0..m)
+let static tenth: Lib.P = 0.1
+let run: Float64 = 0.1
+let same = tenth == run
+let static leg: Lib.Leg = a
+// EXPECT: a = 2000.0
+// EXPECT: s = 4.0
+// EXPECT: m = 1000
+// EXPECT: len = 1000
+// EXPECT: same = true
+// EXPECT: leg = 2.0

@@ -1,0 +1,5 @@
+// TEST: Nat Argument Of An Int64 Parameter (rejects)
+let n: Nat = 5
+function g(x: Int64) -> Int64 = x
+let s = g(n)
+// ERROR: BL3020

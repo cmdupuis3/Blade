@@ -1,0 +1,6 @@
+// TEST: An unknown field of a kernel parameter that is a struct (rejects)
+// ERROR: BL3018
+// ERROR-CONTAINS: struct P has no field 'y'
+struct P { x: Float64 }
+let ps = [P { x = 1.0 }, P { x = 2.0 }]
+let r = method_for(ps) <@> lambda(p) -> p.y |> compute

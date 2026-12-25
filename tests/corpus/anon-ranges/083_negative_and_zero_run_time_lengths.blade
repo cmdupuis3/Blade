@@ -1,0 +1,30 @@
+// TEST: a negative and a zero run-time length store no cell, on either axis
+// Gap G600: the LLVM lane stores such a pool itself; the values are the other lanes'.
+let xs: Array<Int64 like Idx<3>> = [2, -4, 0]
+let n = xs(1)
+let z = xs(2)
+let c = method_for(0..n) <@> lambda(i) -> Float64(i) |> compute
+let e = method_for(0..z) <@> lambda(i) -> Float64(i) |> compute
+let r = 0..z
+let w = 1..xs(0) + 2
+let g = method_for(0..n, 0..3) <@> lambda(i, j) -> Float64(i + j) |> compute
+let h = method_for(0..3, 0..z) <@> lambda(i, j) -> Float64(i + j) |> compute
+let s = reduce(c, (+), 1.5)
+let ec = extents(c)
+let hs = method_for(h) <@> lambda(row) -> reduce(row, (+), 0.25) |> compute
+let l = method_for(0..z) <@> lambda(i) -> 1 / i
+function f(k: Int64) -> Float64 = reduce(c, (+), 0.5) + Float64(k)
+let q = f(2)
+// EXPECT: xs = [2, -4, 0]
+// EXPECT: n = -4
+// EXPECT: z = 0
+// EXPECT: c = []
+// EXPECT: e = []
+// EXPECT: r = []
+// EXPECT: w = [1, 2, 3]
+// EXPECT: g = []
+// EXPECT: h = [[], [], []]
+// EXPECT: s = 1.5
+// EXPECT: ec = 0
+// EXPECT: hs = [0.25, 0.25, 0.25]
+// EXPECT: q = 2.5

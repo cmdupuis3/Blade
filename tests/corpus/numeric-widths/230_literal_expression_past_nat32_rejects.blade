@@ -1,0 +1,5 @@
+// TEST: Literal Expression Past Nat32 (rejects)
+// each leaf fits, and the value does not
+let a: Nat32 = 4294967295 + 1
+// ERROR: BL3020
+// ERROR-CONTAINS: does not fit Nat32

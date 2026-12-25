@@ -1,0 +1,6 @@
+// TEST: A field read of a kernel parameter that is a number (rejects)
+// ERROR: BL3018
+// ERROR-CONTAINS: a value of type Float64
+// The parameter is typed by the array after the body is read, so the read is judged there.
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let r = method_for(xs) <@> lambda(v) -> v.foo |> compute

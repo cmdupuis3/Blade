@@ -1,0 +1,25 @@
+// TEST: Unsigned Float Powers
+// Gap G825: an unsigned exponent is never negative, also from 2^63 up, where its bits
+// read as a signed integer are.
+let x: Float64 = 2.0
+let n: Nat32 = 3
+let top: Nat64 = 18446744073709551615
+let cube = x ^ n
+let huge = x ^ top
+let tiny = Float64(0.5) ^ top
+let single = 1.5 ^ n
+let z = complex(x, 1.0)
+let turned = z ^ n
+let static s: Nat64 = 18446744073709551615
+let static folded = 2.0 ^ s
+// EXPECT: x = 2.0
+// EXPECT: n = 3
+// EXPECT: top = 18446744073709551615
+// EXPECT: cube = 8.0
+// EXPECT: huge = inf
+// EXPECT: tiny = 0.0
+// EXPECT: single = 3.375
+// EXPECT: z = (2.0,1.0)
+// EXPECT: turned = (2.0,11.0)
+// EXPECT: s = 18446744073709551615
+// EXPECT: folded = inf

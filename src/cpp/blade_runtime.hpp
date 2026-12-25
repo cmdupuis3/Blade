@@ -313,33 +313,44 @@ namespace blade_arith {
   // StaticEval.floatPowInt at compile time -- so the lanes agree bit for bit
   // (no fast-math reassociation exists to reorder it). A literal exponent
   // constant-propagates to the multiply chain (`x ^ 2` is x * x).
-  inline double fpowi(double x, int64_t e) {
-    uint64_t n = e < 0 ? 0ULL - static_cast<uint64_t>(e) : static_cast<uint64_t>(e);
+  // fpown / cpown take the unsigned exponent (Nat32, Nat64), which is never
+  // negative and may be past Int64's range.
+  inline double fpown(double x, uint64_t n) {
     double y = (n & 1ULL) ? x : 1.0;
     while ((n >>= 1) != 0) {
       x = x * x;
       if (n & 1ULL) y = y * x;
     }
-    return e < 0 ? 1.0 / y : y;
+    return y;
+  }
+  inline double fpowi(double x, int64_t e) {
+    return e < 0 ? 1.0 / fpown(x, 0ULL - static_cast<uint64_t>(e)) : fpown(x, static_cast<uint64_t>(e));
   }
   // Float32 base: evaluated in double and rounded ONCE to float, the fpowf rule.
   inline float fpowif(double x, int64_t e) { return static_cast<float>(fpowi(x, e)); }
+  inline float fpownf(double x, uint64_t n) { return static_cast<float>(fpown(x, n)); }
   // Complex base: the same squaring over std::complex's multiply (libgcc's
   // __muldc3 semantics, which the interpreter's complexMul ports) and the
   // reciprocal through its divide (__divdc3, the interpreter's complexDiv).
-  inline std::complex<double> cpowi(std::complex<double> x, int64_t e) {
-    uint64_t n = e < 0 ? 0ULL - static_cast<uint64_t>(e) : static_cast<uint64_t>(e);
+  inline std::complex<double> cpown(std::complex<double> x, uint64_t n) {
     std::complex<double> y = (n & 1ULL) ? x : std::complex<double>(1.0, 0.0);
     while ((n >>= 1) != 0) {
       x = x * x;
       if (n & 1ULL) y = y * x;
     }
-    return e < 0 ? std::complex<double>(1.0, 0.0) / y : y;
+    return y;
+  }
+  inline std::complex<double> cpowi(std::complex<double> x, int64_t e) {
+    return e < 0 ? std::complex<double>(1.0, 0.0) / cpown(x, 0ULL - static_cast<uint64_t>(e)) : cpown(x, static_cast<uint64_t>(e));
   }
   // Complex64: evaluated as Complex128, each component rounded once (the
   // blade_libm complex<float> rule).
   inline std::complex<float> cpowi(std::complex<float> x, int64_t e) {
     std::complex<double> r = cpowi(std::complex<double>(x), e);
+    return std::complex<float>(static_cast<float>(r.real()), static_cast<float>(r.imag()));
+  }
+  inline std::complex<float> cpown(std::complex<float> x, uint64_t n) {
+    std::complex<double> r = cpown(std::complex<double>(x), n);
     return std::complex<float>(static_cast<float>(r.real()), static_cast<float>(r.imag()));
   }
   // NON-template entry points are what codegen emits: the shadow-frame scan
@@ -960,6 +971,28 @@ namespace blade_rt {
       panic("BL8014", "float-to-integer conversion of NaN or an out-of-range value", file, line);
     return static_cast<T>(x);
   }
+  // The unsigned integers, Nat32 and Nat64: no -1 arm, and a value held in
+  // [0, 2^w). An exponent is signed (and may be negative) or unsigned (and may not).
+  template <typename T> inline T idivn(T a, T b, const char* file, int line) {
+    if (b == 0) panic("BL8013", "integer division by zero", file, line);
+    return a / b;
+  }
+  template <typename T> inline T imodn(T a, T b, const char* file, int line) {
+    if (b == 0) panic("BL8013", "integer modulo by zero", file, line);
+    return a % b;
+  }
+  template <typename T> inline T f2in(double x, const char* file, int line) {
+    constexpr double lim = 2.0 * static_cast<double>(T(1) << (sizeof(T) * 8 - 1));
+    if (!(x > -1.0 && x < lim))
+      panic("BL8014", "float-to-integer conversion of NaN or an out-of-range value", file, line);
+    return static_cast<T>(x);
+  }
+  inline uint64_t idivn64(uint64_t a, uint64_t b, const char* file = nullptr, int line = 0) { return idivn<uint64_t>(a, b, file, line); }
+  inline uint32_t idivn32(uint32_t a, uint32_t b, const char* file = nullptr, int line = 0) { return idivn<uint32_t>(a, b, file, line); }
+  inline uint64_t imodn64(uint64_t a, uint64_t b, const char* file = nullptr, int line = 0) { return imodn<uint64_t>(a, b, file, line); }
+  inline uint32_t imodn32(uint32_t a, uint32_t b, const char* file = nullptr, int line = 0) { return imodn<uint32_t>(a, b, file, line); }
+  inline uint64_t f2in64(double x, const char* file = nullptr, int line = 0) { return f2in<uint64_t>(x, file, line); }
+  inline uint32_t f2in32(double x, const char* file = nullptr, int line = 0) { return f2in<uint32_t>(x, file, line); }
   inline int64_t idiv64(int64_t a, int64_t b, const char* file = nullptr, int line = 0) { return idiv<int64_t>(a, b, file, line); }
   inline int32_t idiv32(int32_t a, int32_t b, const char* file = nullptr, int line = 0) { return idiv<int32_t>(a, b, file, line); }
   inline int64_t imod64(int64_t a, int64_t b, const char* file = nullptr, int line = 0) { return imod<int64_t>(a, b, file, line); }

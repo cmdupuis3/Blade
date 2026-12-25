@@ -85,7 +85,7 @@ let internal suiteClearedKnobs =
       "BLADE_BLAS_LINK"; "BLADE_BLAS_INCLUDE"; "BLADE_BLAS_FLAVOR"; "BLADE_BLAS_PREFER"
       "BLADE_LAPACK_LINK"; "BLADE_LAPACK_INCLUDE"
       "BLADE_PRINT"; "BLADE_PRINT_BITS"; "BLADE_MEMBER_VERBOSE"; "BLADE_JOIN_REPORT"
-      "BLADE_FP_REASSOC"; "BLADE_FP_REPRO"; "BLADE_FP_CONTRACT"; "BLADE_MARCH"
+      "BLADE_FP_REASSOC"; "BLADE_FP_REPRO"; "BLADE_FP_CONTRACT"; "BLADE_MARCH"; "BLADE_GCC_PERM_GUARD"
       "BLADE_OMP_THREADS"
       "BLADE_REC_BAND_ROWS"; "BLADE_REC_BAND_FRONTS"
       "BLADE_TILE_CACHE"; "BLADE_TILE_CACHE_VERBOSE"
@@ -94,7 +94,7 @@ let internal suiteClearedKnobs =
       "BLADE_GEMM_TILE"; "BLADE_SYRK_TILE"; "BLADE_ANTISYM_TILE"; "BLADE_SIMPLEX_TILE"; "BLADE_ORBIT_FOLD"
       "BLADE_DOMAIN_DIAGONAL"; "BLADE_TILE_TUNE"; "BLADE_FOLD_LANES"; "BLADE_FOLD_ROW_SLOTS"
       "BLADE_ORBIT_SCATTER"; "BLADE_ORBIT_PULL"; "BLADE_JOIN_THREADS"
-      "BLADE_POOL_RETAIN"; "BLADE_OWNED_MOVE"; "BLADE_WORKSPACE_CENSUS"; "BLADE_PRIVATE_SPOOL"; "BLADE_INTERP_READING"
+      "BLADE_POOL_RETAIN"; "BLADE_WORKSPACE_CENSUS"; "BLADE_PRIVATE_SPOOL"; "BLADE_INTERP_READING"
       "BLADE_SESSION_INTERP_STEPS" ]
     @ Blade.Optimize.optimizerGates
 
@@ -633,7 +633,7 @@ let private cliSmokeFlagsHelpIce (ctx: CliSmokeContext) : unit =
     (let dir = Path.Combine(Path.GetTempPath(), "blade_ice_" + Guid.NewGuid().ToString("N"))
      Directory.CreateDirectory dir |> ignore
      try
-         let r = reportBackendRejection "error: redeclaration of 'double scale'" gxx cppPath dir false
+         let r = reportBackendRejection "error: redeclaration of 'double scale'" gxx cppPath dir false |> _.Text
          recordCase "ICE: rendered as BL9002, naming the first error, the source and the kept log"
              (r.Contains "BL9002" && r.Contains "redeclaration of 'double scale'" && r.Contains cppPath
               && r.Contains "not in your program" && File.Exists(Path.Combine(dir, "backend-errors.log"))) (if r.Contains "BL9002" then "" else r)
@@ -2555,6 +2555,8 @@ let private guardLocCases : GuardLocCase list =
       guardLocCase "let_lambda" "let k = lambda(i: Int64) -> match i with\n    | 5 -> Int64(1)\nlet base = Int64([10, 20, 30])\nlet a = k(base(0) - 6)\n" bl8002 (Some 1) [ "k" ]
       guardLocCase "block_tuple" (blockFn true) bl8002 None [ "cap" ]
       guardLocCase "block_plain" (blockFn false) bl8002 None [ "cap" ]
+      // an anonymous kernel inside the block-local function has no place either (gap G983)
+      guardLocCase "block_kernel" "type R = Idx<3>\nlet base = Int64([10, 20, 30])\nlet r = {\n    let k: Int64 = base(0) - 10\n    function cap(i: Int64) -> Int64 = {\n        let v = method_for(range<R>) <@> lambda(j) -> match Int64(j) + i + k with\n            | 5 -> Int64(1)\n        |> compute\n        reduce(v, (+))\n    }\n    cap(5)\n}\n" bl8002 None [ "cap" ]
       guardLocCase "a7c_default" a7cSource bl8002 (Some 5) [ "kernel" ]
       { guardLocCase "a7c_kept_inline" a7cSource bl8002 (Some 5) [ "kernel" ] with Extra = [ ("BLADE_EPILOGUE_LEGS", "1") ] }
       // W4B-D (the second Codex look of W4-3, NEW 4): a PROGRAM-WRITTEN
@@ -4035,8 +4037,10 @@ let private runStrictPinTests () : TH.BlockResult =
 /// The IR validator's USER-error backstops report their own code at the
 /// command line. The cast-obligation sweep (IRValidate check 1c) finds a
 /// generic function's float-to-integer cast at an instance only
-/// monomorphization produced -- `outer` forwards its own open variable, so no
-/// seam before it sees the Float64. The compile lane used to stamp every
+/// monomorphization produced -- `outer` maps the function over cells of its
+/// own open variable, so no seam before it sees the Float64 (a function
+/// forwarded as a value is instantiated at the use since G538, and the type
+/// checker refuses that one itself). The compile lane used to stamp every
 /// validation message BL6001 ("IR validation error") with "BL3019:" buried in
 /// the text; it now maps them through IRValidate.diagnosticOfValidationMessage.
 /// (The corpus harness matches a pinned code anywhere in the refusal text, so
@@ -4050,9 +4054,8 @@ let private runValidationCodeTests () : TH.BlockResult =
         results.Add((name, outcome))
     let src =
         "function toint(x: T^0) -> Int64 = Int64(x)\n\
-         function applyG(g: (T) -> Int64, x: T) -> Int64 = g(x)\n\
-         function outer(x: T^0) -> Int64 = applyG(toint, x)\n\
-         let r = outer(Float64(2.5))\n"
+         function outer(xs: T^1) = method_for(xs) <@> toint |> compute\n\
+         let r = outer(Float64([2.5, 1.5]))\n"
     let tmpDir = Path.Combine(Path.GetTempPath(), "blade_validation_codes_" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory(tmpDir) |> ignore
     let quietly (f: unit -> 'a) : 'a =
@@ -5049,8 +5052,8 @@ let private runSurfaceTests () : TH.BlockResult =
             yield sprintf "ternary intrinsics = %A" (mathIntrinsic "ternary")
           if mathIntrinsic "unary" |> List.isEmpty then yield "unary intrinsics empty"
           if mathIntrinsic "complex" |> List.isEmpty then yield "complex intrinsics empty"
-          if scalarTypes.Length <> 13 then yield $"{scalarTypes.Length} scalar types (expected 13)"
-          for t in [ "Int32"; "Int64"; "Float32"; "Float64"; "Complex64"; "Complex128" ] do
+          if scalarTypes.Length <> 15 then yield $"{scalarTypes.Length} scalar types (expected 15)"
+          for t in [ "Int32"; "Int64"; "Nat"; "Nat32"; "Nat64"; "Float32"; "Float64"; "Complex64"; "Complex128" ] do
               if not (List.contains t scalarTypes) then yield $"scalarTypes lacks {t}"
           for t in [ "Int"; "Float"; "Double" ] do
               if List.contains t scalarTypes then yield $"scalarTypes still lists removed spelling {t}"
@@ -6187,7 +6190,7 @@ let shown = d.emit(\"image/png\", \"AA==\")"
             // the write's line in the assembled session (snippets joined by a blank line)
             let writeLine = 1 + (cand |> Seq.take idx |> Seq.sumBy (fun s -> s.Split('\n').Length + 1))
             match probe.EvalCandidate(cand, None, None, ignore, [ placed ]) with
-            | Blade.ReplSession.CandidateRejected ([ d ], _)
+            | Blade.ReplSession.CandidateRejected (_, [ d ], _)
                 when ok && d.Code = "BL4005"
                      && d.Message.Contains $"a write to `x` in this input while `g`, bound uncomputed in an earlier input (line 1: `{bg}`)"
                      && d.Message.Contains "in that input; run it again, then this one"
@@ -6321,7 +6324,7 @@ let shown = d.emit(\"image/png\", \"AA==\")"
             fun srcPath _ ->
                 compiledCalls.Value <- compiledCalls.Value + 1
                 match answer with
-                | Error e -> Error e
+                | Error e -> Error (Blade.Diagnostics.DriverFailure.ofText e)
                 | Ok () ->
                     let names = Blade.ReplSession.topLevelBindingNames (File.ReadAllText srcPath)
                     Ok (0, (names |> List.map (fun n -> $"{n} = 777\n") |> String.concat ""), "")
@@ -6432,6 +6435,65 @@ let shown = d.emit(\"image/png\", \"AA==\")"
                  && quiet.Contains "\"displayOwn\":[false,false]" ->
             record name TH.Pass ""
         | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+
+        // 36. A REFUSAL OF THE COMPILED LANE (gap G994). The interpreter declines
+        // a group_by result passed as an argument, and the C++ generator
+        // refuses it by exception (sql-group-by/054): the cell gets the
+        // diagnostic `blade run` prints, at the declaration, and the session
+        // goes on. It used to answer an uncoded request error.
+        let grouped =
+            "function rowsums(g: T^2) = method_for(g) <@> lambda(r: T^1) -> reduce(r, (+)) |> compute\n"
+            + "let region = Int64([0, 1, 0, 1])\nlet a = Float64([1.0, 2.0, 3.0, 4.0])\n"
+            + "let gk = group_keys(region)\nlet ga = group_by(a, gk)"
+        let (code, responses, _) =
+            drive [ evalReq 1 "nb" grouped; evalReq 2 "nb" "// the call\nlet s = rowsums(ga)"; evalReq 3 "nb" "region(1)"; shutdownReq ]
+        let name = "a refusal of the C++ generator is a diagnostic of the cell: its code, its lane, its line"
+        match responses with
+        | [decl; call; after]
+            when code = 0
+                 && decl.Contains "\"kept\":true"
+                 && call.Contains "\"kept\":false" && call.Contains "\"lane\":\"gpp\""
+                 && call.Contains "\"code\":\"BL7004\"" && call.Contains "\"severity\":\"error\",\"line\":2,"
+                 && call.Contains "cannot be passed as a function argument"
+                 && after.Contains "\"value\":\"1\"" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+
+        // 37. ...and an INTERNAL failure of that lane is shown, never taken for
+        // "no compiled lane": alone it rejects the cell, and beside an answer
+        // of the interpreter it is a warning.
+        let contradiction : Blade.Diagnostics.Diagnostic =
+            Blade.Diagnostics.Codes.internalFailure { Component = "test"; Message = "a contradiction"; Subject = None; Span = Blade.Ast.noSpan }
+        let failing : Blade.ReplSession.CompiledLane =
+            fun _ _ -> Error (Blade.Diagnostics.DriverFailure.ofDiagnostics false None [ contradiction ])
+        underBudget (Some "3000") failing (fun () ->
+            let (code, responses, _) =
+                drive [ evalReq 1 "short" grouped; evalReq 2 "short" "let s = rowsums(ga)"
+                        evalReq 3 "nb" counter; evalReq 4 "nb" "count(2000, 0)"; shutdownReq ]
+            let name = "an internal failure of the compiled lane is reported: the cell's error, or a warning beside the interpreter's answer"
+            match responses with
+            | [_; short; _; heavy]
+                when code = 0
+                     && short.Contains "\"kept\":false" && short.Contains "\"code\":\"BL9001\"" && short.Contains "\"severity\":\"error\""
+                     && heavy.Contains "\"lane\":\"interp\"" && heavy.Contains "\"value\":\"2000\""
+                     && heavy.Contains "\"severity\":\"warning\"" && heavy.Contains "\"code\":\"BL9001\"" ->
+                record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses)))
+
+        // 38. An exception out of any phase of an eval is that eval's
+        // diagnostic, and the session outlives it.
+        let raising : Blade.ReplSession.CompiledLane = fun _ _ -> Blade.Failure.internalError "test" "a contradiction"
+        underBudget (Some "3000") raising (fun () ->
+            let (code, responses, _) =
+                drive [ evalReq 1 "nb" counter; evalReq 2 "nb" "count(2000, 0)"; evalReq 3 "nb" "count(3, 0)"; shutdownReq ]
+            let name = "an internal failure raised during an eval is BL9001 on the cell, and the next cell runs"
+            match responses with
+            | [_; heavy; after]
+                when code = 0
+                     && heavy.Contains "\"id\":2,\"kept\":false" && heavy.Contains "\"code\":\"BL9001\""
+                     && after.Contains "\"value\":\"3\"" ->
+                record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses)))
 
         try Directory.Delete(tmpDir, true) with _ -> ()
     finally
@@ -7605,7 +7667,7 @@ let internal testKeyTable : TestKeyRow list =
       { Keys = [ "pgoracle"; "pg-oracle" ]; Run = Blocks [ Blade.Tests.PgOracleReview.runPgOracleTests ] }
       // Standalone C++ runtime-layout tests for the contiguous-backing
       // allocate<>: contiguity/cardinality invariants value-checking Blade tests cannot catch.
-      { Keys = [ "alloc" ]; Run = Blocks [ Blade.Tests.AllocTests.runAllocLayoutTests ] }
+      { Keys = [ "alloc" ]; Run = Blocks [ Blade.Tests.AllocTests.runAllocLayoutTests; Blade.Tests.AllocTests.runInterpLengthTests ] }
       // Standalone C++ wreath-class storage tests: segment-peeled traversal
       // order, cardinality fold, rank/unrank bijection, canon signs, overflow walls.
       { Keys = [ "orbwreath"; "orb-wreath" ]; Run = Blocks [ Blade.Tests.OrbWreathTests.runOrbWreathTests ] }
@@ -7878,7 +7940,12 @@ let rec internal dispatchTest (rest: string list) : int =
             (Some (rest[i + 1]), (rest |> List.take i) @ (rest |> List.skip (i + 2)))
         | Some i -> (None, rest |> List.take i)
         | None -> (None, rest)
-    let code = withSuiteEnvironment false (fun () -> dispatchTestClean rest)
+    let code =
+        TH.InternalLines.watching (fun () ->
+            let code = withSuiteEnvironment false (fun () -> dispatchTestClean rest)
+            // (a full run's total has them already)
+            TH.internalLinesBlock () |> Option.iter (fun block -> TH.printGrandTotal [ block ])
+            if TH.InternalLines.reportedStrays () then 1 else code)
     TH.Timings.report timingsPath
     code
 

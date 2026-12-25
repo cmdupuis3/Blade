@@ -1,0 +1,49 @@
+// TEST: Nat Arrays Kernels And Folds
+// Gap G824: cells of `Nat` in maps, folds, sorts, masks, groups, packed storage,
+// tuples, structs and recursive arrays (which refused the element, BL3030).
+type T = Idx<4>
+let xs: Array<Nat like Idx<3>> = [1, 2, 3]
+let ys = xs - 2
+let total = reduce(ys, (+))
+let most = reduce(ys, lambda(x, y) -> if x > y then x else y)
+let halves = ys / 2
+let sevens = method_for(ys) <@> lambda(v) -> v % 7 |> compute
+let sorted = sort(ys |> compute, lambda(v) -> v)
+let over = mask(xs, lambda(v) -> v > 1)
+let kept = compound(xs, over)
+let dot = prodsum(xs, xs)
+let S = method_for(xs, xs) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let has = contains(xs, xs(1))
+let keys: Array<Nat like Idx<3>> = [7, 3, 7]
+let gk = group_keys(keys)
+let sums = method_for(group_by(xs, gk)) <@> lambda(r) -> reduce(r, (+)) |> compute
+struct P { n: Nat, k: Int64 }
+let p = P { n = xs(0) - 2, k = 2 }
+let pair = (xs(2), p.n)
+let rec r: Array<Nat like T> =
+    match r with
+    | zero -> zero
+    | zero :: s -> zero :: 1
+    | prefix :: n -> prefix :: prefix(n - 1) * 3 + 1
+let below = r - 5
+function inc(x) = x + 1
+let g = inc(xs(0) - 2)
+// EXPECT: xs = [1, 2, 3]
+// EXPECT: ys = [18446744073709551615, 0, 1]
+// EXPECT: total = 0
+// EXPECT: most = 18446744073709551615
+// EXPECT: halves = [9223372036854775807, 0, 0]
+// EXPECT: sevens = [1, 0, 1]
+// EXPECT: sorted = [0, 1, 18446744073709551615]
+// EXPECT: over = [false, true, true]
+// EXPECT: kept = [2, 3]
+// EXPECT: dot = 14
+// EXPECT: S = [[1, 2, 3], [4, 6], [9]]
+// EXPECT: has = true
+// EXPECT: keys = [7, 3, 7]
+// EXPECT: sums = [4, 2]
+// EXPECT: p = P { n = 18446744073709551615, k = 2 }
+// EXPECT: pair = (3, 18446744073709551615)
+// EXPECT: r = [1, 4, 13, 40]
+// EXPECT: below = [18446744073709551612, 18446744073709551615, 8, 35]
+// EXPECT: g = 0

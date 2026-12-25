@@ -14,6 +14,15 @@ open Blade.Types
 
 // Error Types (public -- consumed by Lowering.fs and Main.fs)
 
+/// Why a type name answers nothing (UnknownTypeName, BL2012).
+type UnknownTypeReason =
+    /// `isGeneric`: written with type arguments. `candidates`: near spellings.
+    | NoSuchType of isGeneric: bool * candidates: string list
+    /// A single capital outside every signature.
+    | VariableOutsideSignature
+    | TypeDeclaredLater of line: int
+    | TypeContainsItself
+
 type TypeError =
     | UnboundVariable of string
     /// BL2009. A second top-level `function` declaration reusing a name its
@@ -388,6 +397,9 @@ type TypeError =
     /// neither a declared unit nor a built-in scale constant. `candidates`
     /// holds near-miss spellings already in scope, for the message.
     | UnknownUnitName of name: string * declName: string * candidates: string list
+    /// BL2012: a type name (an alias's body, a field, a parameter, an
+    /// annotation) that no declaration above it, import or type variable answers.
+    | UnknownTypeName of name: string * why: UnknownTypeReason
     // Parameter defaults (BL3012)
     /// A required (default-less) parameter follows a defaulted one: defaults
     /// are TRAILING (classic rule), or omitted-argument calls would be
@@ -572,7 +584,7 @@ type TypeError =
     | DistOrderDisagree of op: string * leftOrder: int * rightOrder: int
     | DistNotIndependent of op: string * source1: string * source2: string * steering: string
     | DistOpUndefined of left: string * right: string
-    | EnumIdxMixedKinds of name: string
+    | EnumIdxMixedKinds of name: string * problem: string
     | EnumIdxUnknownLabel of enumName: string * label: string * available: string list
     | ImplMissingMethods of iface: string * typeName: string * methods: string
     // <|:> allocated-fallback operand violations (BL3007)
@@ -594,6 +606,10 @@ type TypeError =
     /// (empty when there is none) -- e.g. a provider `<mod>__vars` access
     /// whose name is really filed under the sibling `<mod>__dims`.
     | StructFieldUnknown of structName: string * field: string * available: string list * steering: string
+    /// BL3018 too: a field read `v.f` whose object is a value of a type without
+    /// fields (a number, an array, a tuple, a function, a sum type).
+    /// `receiver` says what it is, `advice` what to write instead ("" for none).
+    | FieldOfNonStruct of field: string * receiver: string * advice: string
     | StructSpreadBase of structName: string
     | StructSpreadNotStruct of structName: string * got: string
     | StructSpreadRedundant of structName: string
@@ -791,7 +807,7 @@ type TypeResult<'T> = Result<'T, TypeError>
 /// Two elements of one numeric class (int / float / complex), or equal.
 let sameNumericClass (a: ElemType) (b: ElemType) : bool =
     let cls = function
-        | ETInt32 | ETInt64 -> 0
+        | ETInt32 | ETInt64 | ETNat32 | ETNat64 -> 0
         | ETFloat32 | ETFloat64 -> 1
         | ETComplex64 | ETComplex128 -> 2
         | _ -> -1
@@ -855,6 +871,12 @@ type Subst() =
     /// subscript sweep judges whatever it finally became. Travels on
     /// var-to-var binds like the polymorphic mark.
     let mutable indexDefaults : Set<int> = Set.empty
+    /// Axis record id of a lambda parameter -> what its uses hand that UNNAMED axis:
+    /// the integer EnumIdx that names an operand's axis, or None for any other. A
+    /// lambda is one body with no instance per use, so an axis that only ever meets
+    /// one such type counts its labels (TypeCheckSupport.noteLabelAxes). Filled at
+    /// module end, after inference.
+    let labelAxes = System.Collections.Generic.Dictionary<int, Set<string option>>()
     /// Inference vars passed as an ARGUMENT to a parameter of a concrete
     /// scalar type (`f(k)` with `f(i: Int64)`, the residual `__pa` of a
     /// partial application reaching an array instance's `i: Int64`): if
@@ -989,6 +1011,18 @@ type Subst() =
          | IRTInfer id2 when Set.contains id scalarPins -> scalarPins <- Set.add id2 scalarPins
          | _ -> ())
         map <- Map.add id ty map
+
+    member _.NoteLabelAxis(axis: int, name: string option) =
+        let known = match labelAxes.TryGetValue axis with | true, s -> s | _ -> Set.empty
+        labelAxes[axis] <- Set.add name known
+
+    /// What the uses of a lambda parameter's unnamed axis hand it (NoteLabelAxis).
+    member _.LabelAxisUses(axis: int) : Set<string option> =
+        match labelAxes.TryGetValue axis with | true, s -> s | _ -> Set.empty
+
+    /// The integer EnumIdx whose labels an unnamed axis counts, if one does.
+    member s.LabelAxisName(axis: int) : string option =
+        match Set.toList (s.LabelAxisUses axis) with [ name ] -> name | _ -> None
 
     member _.MarkIndexDefault(id: int) =
         indexDefaults <- Set.add id indexDefaults
@@ -1772,6 +1806,9 @@ let private loosenHeldExtents (subst: Subst) (id: int) (held: IRArrayType) (met:
                 held.IndexTypes met.IndexTypes
         subst.Bind (id, mkArrayLike { held with IndexTypes = ixs })
 
+/// The refusal of a type that would contain itself.
+let infiniteType = "Infinite type detected"
+
 let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
     let orig1 = t1
     let orig2 = t2
@@ -1804,7 +1841,7 @@ let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
     | other, IRTUnitAnnotated (inner, u) when u.Open -> unify subst (IR.dropElemUnits other) inner
     | IRTInfer id, ty | ty, IRTInfer id ->
         let ty = IR.dropOpenUnits ty
-        if occursIn id ty then Error (TypeMismatchErr "Infinite type detected")
+        if occursIn id ty then Error (TypeMismatchErr infiniteType)
         else
             // A var-to-var bind must carry the HM-polymorphic flag to the
             // SURVIVING var. `polymorphicIds` is populated only at
@@ -1925,6 +1962,9 @@ let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
                         // literal is no float (formalism 2.4); a float one
                         // embeds in a complex.
                         | Some p when p = targetE && literalMayMean litE targetE -> subst.Bind(id, ty); Ok ()
+                        // an unsigned type too; the literal's own value is judged against
+                        // it per instance (IRMono), as against Int32
+                        | _ when isUnsigned targetE && (litE = ETInt32 || (litE = ETInt64 && targetE = ETNat64)) -> subst.Bind(id, ty); Ok ()
                         | _ -> Error (TypeMismatch (t1, t2))                    // narrow / incompatible
                     | _ ->
                         // arrays (-> fill coercion), tuples, funcs, idx/nat, strings...

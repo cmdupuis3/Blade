@@ -1,0 +1,31 @@
+// TEST: an array of run-time length a call returns is freed whole
+// Gap G1050: such an array has its lengths in a table of their own. The caller freed the cells and left the table;
+// a returned copy of an array from outside the function (`let a = d; a`) was not freed at all; and an array moved
+// into a name of a written length left its table behind. The owned-move test counts the blocks at 40 and at 4 trips.
+type Trips = Idx<40>
+type Four = Array<Float64 like Idx<4>>
+let ks = Float64(0..100) |> compute
+let n = reduce(Int64(mask(ks, lambda(x) -> x < 4.0)), (+))
+let d = Float64(0..n) |> compute
+function copy(k: Float64) -> T^1 = {
+    let a = d
+    a
+}
+function scaled(k: Float64) -> Float64^1 = d * k |> compute
+function again(k: Float64) -> Float64^1 = {
+    let s = scaled(k)
+    s(0) = k
+    s
+}
+function step(k: Float64) -> Float64 = {
+    let mut s: Four = [k, 1.0, 1.0, 1.0]
+    s = scaled(k)
+    s = copy(k)
+    s(1) = k
+    let t: Four = again(k)
+    reduce(s, (+)) + reduce(t, (+)) + reduce(copy(k), (+))
+}
+let total = reduce(method_for(range<Trips>) <@> lambda(i) -> step(Float64(i)), (+))
+let kept = reduce(d, (+))
+// EXPECT: total = 6680.0
+// EXPECT: kept = 6.0

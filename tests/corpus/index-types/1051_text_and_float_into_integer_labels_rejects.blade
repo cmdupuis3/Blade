@@ -1,0 +1,10 @@
+// TEST: A Text And A Float Into An Axis Of Integer Labels (rejects)
+// Gap G1001, the other direction: neither is an integer. The text was refused as a comparison
+// (BL3001), the float reached g++.
+// ERROR: BL4003
+type R = EnumIdx<[2, 0]>
+let v: Array<Int64 like R> = [10, 20]
+let s = "a"
+let f: Float64 = 1.0
+let a = v(s)
+let b = v(f)

@@ -1,0 +1,15 @@
+// TEST: a fold whose kernel reads one of the pair is not commutative (G1012)
+// The fold's kernel was not looked at, so `x + 2 y` was deduced commutative: the
+// warning asked for a `comm` that the checker then reported as proved, and the
+// mirrored cell read 5.0 where 4.0 is right.
+let xs: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let one = method_for(xs, xs) <@> lambda(x, y) -> reduce(xs, lambda(a, b) -> a + b * y) |> compute
+let each = method_for(xs, xs) <@> lambda(x, y) -> reduce(xs, lambda(a, b) -> a * x + b * y) |> compute
+let named = method_for(xs, xs) <@> lambda(x, y) -> { let k = lambda(a, b) -> a + b * y; reduce(xs, k) } |> compute
+let twice = method_for(xs, xs) <@> lambda(x, y) -> { let k = lambda(a, b) -> a + b * y; reduce(xs * x, k) + reduce(xs * y, k) } |> compute
+let both = method_for(xs, xs) <@> lambda(x, y) where comm(x, y) -> reduce(xs, lambda(a, b) -> a + b * (x + y)) |> compute
+// EXPECT: one = [[3.0, 5.0], [3.0, 5.0]]
+// EXPECT: each = [[3.0, 5.0], [4.0, 6.0]]
+// EXPECT: named = [[3.0, 5.0], [3.0, 5.0]]
+// EXPECT: twice = [[6.0, 15.0], [9.0, 20.0]]
+// EXPECT: both = [[5.0, 7.0], [9.0]]

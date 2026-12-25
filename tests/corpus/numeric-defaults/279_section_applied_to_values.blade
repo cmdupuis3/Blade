@@ -1,0 +1,11 @@
+// TEST: An operator section applied to values is the operator
+// (G1041) It computed in Float64: the Int64 sum printed 1.8014398509482e+16, the comparison 1.0.
+let t: Int64 = 9007199254740993
+let a = (+)(t, t)
+let b = (<)(1, 2)
+let c = (*)(t, 3)
+let d = (&&)(true, false)
+// EXPECT: a = 18014398509481986
+// EXPECT: b = true
+// EXPECT: c = 27021597764222979
+// EXPECT: d = false

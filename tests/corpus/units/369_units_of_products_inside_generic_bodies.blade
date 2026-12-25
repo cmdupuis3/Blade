@@ -1,0 +1,59 @@
+// TEST: a generic body that multiplies its arguments has the product's unit
+// ============================================================================
+// Gap G945: `prodsum` claimed no unit in a generic body, and gave a second
+// parameter (`U^1`) the unit written on the first (`T<day>^1`): `both(t, s)` was
+// day^2 where day is right, and a second array in meters was refused. A returned
+// or folded map kept the unit written on one operand. A map over such a function
+// shows the same unit as the direct call.
+// ============================================================================
+Unit day
+Unit meters
+let t: Array<Float64<day> like Idx<2>> = [1.0, 2.0]
+let m: Array<Float64<meters> like Idx<2>> = [3.0, 4.0]
+let s = Float64([10.0, 20.0])
+function dot(a, b) = prodsum(a, b)
+function both(a: T<day>^1, b: U^1) = prodsum(a, b)
+function folded(a: T<day>^1, b: U^1) = reduce(a * b, (+))
+function cells(a: T<day>^1, b: U^1) = a * b
+function zipped(a: T<day>^1, b: U^1) = method_for(zip(a, b)) <@> lambda(x, y) -> x * y |> compute
+function pairs(a: T<day>^1, b: U^1) = method_for(a, b) <@> lambda(x, y) -> x * y |> compute
+let a1: Float64<day * meters> = dot(t, m)
+let a2: Float64<day> = both(t, s)
+let a3: Float64<day * meters> = both(t, m)
+let a4: Float64<day^2> = both(t, t)
+let a5: Float64<day * meters> = folded(t, m)
+let a6: Float64<day^2> = folded(t, t)
+let b1: Array<Float64<day * meters> like Idx<2>> = cells(t, m)
+let b2: Array<Float64<day * meters> like Idx<2>> = zipped(t, m)
+let b3: Array<Float64<day * meters> like Idx<2>, Idx<2>> = pairs(t, m)
+let b4: Array<Float64<day> like Idx<2>> = cells(t, s)
+let c1: Float64<day * meters> = (lambda(a: T<day>^1, b: U^1) -> prodsum(a, b))(t, m)
+// the same through a map over groups of rows
+let ks = Int64([0, 1])
+let gk = group_keys(ks)
+let d1: Array<Float64<day> like Idx<2>> = method_for(zip(group_by(t, gk), group_by(s, gk))) <@> lambda(a: T<day>^1, b: U^1) -> both(a, b) |> compute
+// two unannotated parameters over cells with a unit and bare ones: the bare one
+// showed the other's unit (day^2), whichever comes first
+function times(x, y) = x * y
+let e1: Array<Float64<day> like Idx<2>> = method_for(zip(t, s)) <@> lambda(x, y) -> times(x, y) |> compute
+let e2: Array<Float64<day> like Idx<2>> = method_for(zip(s, t)) <@> lambda(x, y) -> times(x, y) |> compute
+let e3: Array<Float64<day> like Idx<2>, Idx<2>> = method_for(t, s) <@> lambda(x, y) -> times(x, y) |> compute
+let e4: Array<Float64<day> like Idx<2>> = method_for(zip(group_by(t, gk), group_by(s, gk))) <@> lambda(a, b) -> both(a, b) |> compute
+let e5: Float64<day * meters> = prodsum(t, m, s)
+// EXPECT: a1 = 11.0
+// EXPECT: a2 = 50.0
+// EXPECT: a3 = 11.0
+// EXPECT: a4 = 5.0
+// EXPECT: a5 = 11.0
+// EXPECT: a6 = 5.0
+// EXPECT: b1 = [3.0, 8.0]
+// EXPECT: b2 = [3.0, 8.0]
+// EXPECT: b3 = [[3.0, 4.0], [6.0, 8.0]]
+// EXPECT: b4 = [10.0, 40.0]
+// EXPECT: c1 = 11.0
+// EXPECT: d1 = [10.0, 40.0]
+// EXPECT: e1 = [10.0, 40.0]
+// EXPECT: e2 = [10.0, 40.0]
+// EXPECT: e3 = [[10.0, 20.0], [20.0, 40.0]]
+// EXPECT: e4 = [10.0, 40.0]
+// EXPECT: e5 = 190.0

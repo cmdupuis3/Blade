@@ -1,0 +1,5 @@
+// TEST: A field read of a complex number (rejects)
+// ERROR: BL3018
+// ERROR-CONTAINS: `real(z)`
+let z = complex(1.0, 2.0)
+let r = z.re

@@ -1,0 +1,44 @@
+// TEST: private-memo 220: an uncomputed map that is a whole arm inside a body or a loop step (gap G1058)
+type Four = Idx<4>
+type Step = Idx<3>
+let x: Array<Float64 like Four> = [1.0, 2.0, 3.0, 4.0]
+let zs: Array<Int64 like Four> = [1, 2, 0, 4]
+let n = Int64(floor(3.5))
+let g = method_for(x) <@> lambda(v) -> v * 2.0
+let fails = method_for(zs) <@> lambda(v) -> 60 / v
+function pick(k: Int64) -> Array<Float64 like Four> = if k > 2 then g else x
+function or_mine(k: Int64, a: Array<Float64 like Four>) -> Array<Float64 like Four> = if k > 2 then a else g
+function total(k: Int64) -> Float64 = {
+    let p = if k > 2 then g else x
+    reduce(p, (+))
+}
+function after_a_read(k: Int64) -> Float64 = {
+    let a = g(0)
+    a + reduce(if k > 2 then g else x, (+))
+}
+function by_case(k: Int64) -> Array<Float64 like Four> = match k with | 3 -> g | _ -> x
+function never(k: Int64) -> Array<Int64 like Four> = if k > 100 then fails else zs
+let picked = pick(n)
+let not_picked = pick(0)
+let theirs = or_mine(0, x)
+let t = total(n)
+let u = after_a_read(n)
+let c = by_case(n)
+let safe = never(n)
+let safe_here = if n > 100 then fails else zs
+let in_a_kernel = method_for(0..3) <@> lambda(i) -> reduce(if i > 0 then g else x, (+)) |> compute
+let rec path: Array<Float64 like Step, Four> =
+    match path with
+    | zero -> zero
+    | zero :: s -> zero :: x
+    | prefix :: i -> prefix :: (if n > 2 then g else x)
+// EXPECT: picked = [2.0, 4.0, 6.0, 8.0]
+// EXPECT: not_picked = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: theirs = [2.0, 4.0, 6.0, 8.0]
+// EXPECT: t = 20.0
+// EXPECT: u = 22.0
+// EXPECT: c = [2.0, 4.0, 6.0, 8.0]
+// EXPECT: safe = [1, 2, 0, 4]
+// EXPECT: safe_here = [1, 2, 0, 4]
+// EXPECT: in_a_kernel = [10.0, 20.0, 20.0]
+// EXPECT: path = [[1.0, 2.0, 3.0, 4.0], [2.0, 4.0, 6.0, 8.0], [2.0, 4.0, 6.0, 8.0]]

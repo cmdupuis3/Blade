@@ -403,6 +403,9 @@ let privateMirror =
 let shortFolds =
     gateOn "BLADE_SHORT_FOLDS" []
         "Short folds: a dot-class fold of a known length below two vectors is an inline chain, not a call of the lane routine."
+let ownedMove =
+    gateOn "BLADE_OWNED_MOVE" []
+        "The owned move: a whole-array reassignment of an owning binding frees its previous pool and takes the new one."
 let orbitActions =
     gateOn "BLADE_ORBIT_ACTIONS" [ v "strict" "strict builds only (a licensed build keeps the licensed walk)" ]
         "The rank-2 row orbit action: one pass over the canonical cells feeds every weighted row chain."
@@ -477,6 +480,12 @@ let fpContract =
         Cleared EnvOnly true
         "The g++ -ffp-contract= mode (default fast); off is the per-build reproducible mode; the LLVM lane follows the same default."
 
+let gccPermGuard =
+    knob "BLADE_GCC_PERM_GUARD" Policy [ Compiler ] "on with g++ 15 and later"
+        [ v "off / 0" "the forwprop pass stays on: no flag, and no pragma in the runtime header" ]
+        Cleared EnvOnly true
+        "Turns off the forwprop pass of g++ 15 and 16, which compiles two adjacent butterflies wrongly."
+
 // ---- paths, printing, records ----
 let stdlib =
     knob "BLADE_STDLIB" Infrastructure [ Compiler ] "unset: the checkout's stdlib/, then the deployed copy"
@@ -526,9 +535,6 @@ let poolRetain =
           v "<other>" "the default, with a warning" ]
         (ClearedAndPinned "default") Persisted true
         "The runtime allocator's pool-retention policy: the largest retained block, the retained-bytes budget, and the opt-in small-block cache."
-let ownedMove =
-    armOn "BLADE_OWNED_MOVE" []
-        "The owned move: a whole-array reassignment of an owning binding frees its previous pool and takes the new one."
 let workspaceCensus =
     knob "BLADE_WORKSPACE_CENSUS" Instrumentation [ Compiler ] "off: no census code"
         [ v "1 / on" "count per-worker scratch of threaded sites into the run record's `workspace` member" ]
@@ -727,7 +733,7 @@ let all : Knob list =
       groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; modeProductDest; haloCache
       foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; gemmTile; syrkTile; antisymTile; simplexTile; tileTune
       orbitFold; domainDiagonal; foldLanes; shortFolds; foldRowSlots; orbitScatter; orbitPull
-      orbitActions; joinThreads; march; fpContract; stdlib; printSelection; printForm; printBits
+      orbitActions; joinThreads; march; fpContract; gccPermGuard; stdlib; printSelection; printForm; printBits
       tileCache; tileCacheVerbose; runRecord; poolRetain; ownedMove; workspaceCensus
       privateSpool; llvm; llvmClang; exeCache; pch; toolchainFile; perfCounters
       phaseTiming; interpTimeoutMs; testJobs; interpJobs; optDiffJobs; interpReading; sessionInterpSteps; netcdfDir; blasFlavor; memberVerbose
@@ -914,6 +920,13 @@ let rawInScope (k: Knob) (scope: EnvironmentVariableTarget) : string | null =
 /// `-ffp-contract=<mode>`.
 let fpContractMode () : string =
     Parse.fpContractMode (raw fpContract)
+
+/// BLADE_GCC_PERM_GUARD's setting, trimmed and lower-cased; unset, empty or all
+/// blanks is "" (the default: by the version of g++, Build.permutationGuardFlags).
+let gccPermGuardMode () : string =
+    match raw gccPermGuard with
+    | null -> ""
+    | v -> v.Trim().ToLowerInvariant()
 
 /// Does this build CONTRACT (`a*b + c` may become one FMA)? At `fast` (the
 /// default), `on` and `1`: the LLVM lane's per-instruction `contract` flag

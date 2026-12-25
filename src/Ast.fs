@@ -53,6 +53,18 @@ module DegenerateFloatLiterals =
         | true, s -> Some s
         | _ -> None
 
+/// An integer literal past Int64's range that 64 unsigned bits hold (`18446744073709551615`),
+/// the top half of `Nat` (formalism 2.4): its LitInt carries the 64 BITS, a negative int64,
+/// and its span object is marked here, by reference as above, so every literal-fit judgment
+/// can tell it from a signed value.
+module WideIntLiterals =
+    let private table = System.Runtime.CompilerServices.ConditionalWeakTable<Span, objnull>()
+    let record (span: Span) = table.AddOrUpdate(span, (null: objnull))
+    let isWide (span: Span) : bool =
+        match table.TryGetValue span with
+        | true, _ -> true
+        | _ -> false
+
 /// G275: the numeric CASTS A USER WROTE (`Float64(x)`, `x |> Int32`), marked
 /// on the span object of the application node the PARSER builds, keyed by
 /// REFERENCE as DegenerateFloatLiterals is. An explicit cast is a fixed-width
@@ -62,7 +74,7 @@ module DegenerateFloatLiterals =
 /// masquerade as one the user wrote.
 module UserCasts =
     let private table = System.Runtime.CompilerServices.ConditionalWeakTable<Span, objnull>()
-    let private heads = set [ "Int32"; "Int64"; "Float32"; "Float64"; "Complex64"; "Complex128" ]
+    let private heads = set [ "Int32"; "Int64"; "Nat"; "Nat32"; "Nat64"; "Float32"; "Float64"; "Complex64"; "Complex128" ]
     /// Mark `span` (the application node's own span object) when `head` names
     /// a numeric cast and the application has exactly one argument.
     let recordIfCast (head: string) (argCount: int) (span: Span) =
@@ -946,6 +958,19 @@ let boundedConjuncts (subject: Expr) (ty: TypeExpr) : Expr list =
         (lo |> Option.map (fun l -> inheritSpan l (ExprBinOp (Elementwise, OpLe, l, subject))) |> Option.toList)
         @ (hi |> Option.map (fun h -> inheritSpan h (ExprBinOp (Elementwise, OpLe, subject, h))) |> Option.toList)
     | _ -> []
+
+/// A field typed by an ALIAS of a bounded primitive (`p: Prob` with `type Prob =
+/// Float64<min=0.0, max=1.0>`) carries the alias's bound, as if it were written
+/// on the field (G775). `resolve` follows alias chains. A bound the field writes
+/// itself stands.
+let inheritAliasBounds (resolve: TypeExpr -> TypeExpr) (fields: FieldDecl list) : FieldDecl list =
+    fields |> List.map (fun f ->
+        match f.Bound, f.Type with
+        | None, TyNamed (_, []) ->
+            (match resolve f.Type with
+             | TyBounded (_, lo, hi) when lo.IsSome || hi.IsSome -> { f with Bound = Some { Lo = lo; Hi = hi; HiInclusive = true } }
+             | _ -> f)
+        | _ -> f)
 
 /// The half-open box `[lo, hi)` of a field, from EITHER bound spelling:
 /// `in lo .. hi` is already half-open; `max=b` is inclusive, so the

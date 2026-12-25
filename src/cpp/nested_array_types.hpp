@@ -16,6 +16,7 @@
 // existing `allocate<>` machinery; the wrapper just bundles already-allocated pointers.
 
 #include <cstddef>
+#include <functional>      // std::less over pointers into different pools
 #include <type_traits>     // the integral-subscript overloads' enable_if gate
 #include "nested_array_utilities.hpp"
 #include "index_types.h"   // compound_index_t (+ tabulated bases) for Compound<T,RANK>
@@ -68,6 +69,21 @@ namespace nested_array_utilities {
         size_t* extents = new size_t[N];
         for (size_t d = 0; d < N; d++) extents[d] = a.extents[d];
         return { a.data, extents };
+    }
+
+    // Is `part` a row (or a block of leading-index rows) of `whole`, rather than an array with a pool of its own? A
+    // function may hand back a row of its argument or an array it made (CodeGenExprSupport, mayBeNewCall); its caller
+    // frees the second only. Empty arrays share no cell to tell them by: true, so nothing is freed. The end of the pool
+    // counts as inside for the same reason.
+    template<typename T, size_t N, size_t M>
+    inline bool stands_in(const Array<T, N>& part, const Array<T, M>& whole) {
+        size_t cells = 1, own = 1;
+        for (size_t d = 0; d < M; d++) cells *= whole.extents[d];
+        for (size_t d = 0; d < N; d++) own *= part.extents[d];
+        if (cells == 0 || own == 0) return true;
+        const T* first = pool_base(whole.data);
+        const T* at = pool_base(part.data);
+        return !std::less<const T*>()(at, first) && !std::less<const T*>()(first + cells, at);
     }
 
     // A single row of a Ragged array. Bundles a row pointer with its runtime length, so callers receiving a row can
@@ -169,11 +185,16 @@ namespace nested_array_utilities {
     // sequence + a per-mask compound_index_t); this bundles them so a compound
     // array is a first-class value. `idx` is global-namespace (index_types.h),
     // hence the `::` qualification from inside this namespace.
-    template<typename T, size_t RANK>
+    //
+    // TRAIL is the number of trailing dimensions where there are two or more
+    // (0 for none and for one, whose extent IS trailing_stride): a cell's
+    // position within its block needs each extent, not only their product.
+    template<typename T, size_t RANK, size_t TRAIL = 0>
     struct Compound {
         T* data;                              // flat backing, size = cardinality * trailing_stride
         ::compound_index_t<RANK>* idx;        // non-owning: linearize / unhash / cardinality (over the RANK leading masked dims)
         size_t trailing_stride = 1;           // product of the regular trailing extents; 1 when the mask covers all dims
+        std::array<size_t, TRAIL> trailing_extents{};   // the trailing extents, outermost first (TRAIL >= 2)
 
         // Leading-tuple access. For an all-dims compound (trailing_stride == 1) `lead` is the whole coordinate and
         // trail_offset is 0. For a partial compound `lead` selects a present leading cell and trail_offset is the
@@ -205,11 +226,12 @@ namespace nested_array_utilities {
     //
     // Non-owning: `data` and `idx` are caller-allocated; ownership stories are per-producer, mirrored from the
     // Compound taxonomy (see the teardown section below).
-    template<typename T, size_t RANK>
+    template<typename T, size_t RANK, size_t TRAIL = 0>
     struct Sparse {
         T* data;                              // flat backing, size = cardinality * trailing_stride
         ::sparse_index_t<RANK>* idx;          // non-owning: linearize / unhash / cardinality over the key set
         size_t trailing_stride = 1;           // product of the regular trailing extents; 1 when keys cover all dims
+        std::array<size_t, TRAIL> trailing_extents{};   // the trailing extents, outermost first (TRAIL >= 2)
 
         // Full-key access; a missing key panics BL8006 (index_types.h linearize) -- absent keys have no storage, mirroring the compound missing-cell contract.
         T& operator()(const std::array<size_t, RANK>& key, size_t trail_offset = 0) const {
@@ -223,6 +245,40 @@ namespace nested_array_utilities {
 
         size_t size() const { return idx->cardinality * trailing_stride; }
     };
+
+    // The trailing block of one present cell of a Compound or Sparse with TWO OR
+    // MORE trailing dimensions, as a loop level peels it: `.data[i]` and
+    // `.extents` read as they do on an Array<T, K>, but a block is one flat run
+    // with no row table, so `.data[i]` computes the row's place. It borrows the
+    // wrapper's cells and extents.
+    template<typename T, size_t K>
+    struct BlockRows {
+        T* cells;
+        const size_t* extents;
+        auto operator[](size_t i) const {
+            size_t step = 1;
+            for (size_t d = 1; d < K; d++) step *= extents[d];
+            if constexpr (K == 2) return cells + i * step;
+            else return BlockRows<T, K - 1>{ cells + i * step, extents + 1 };
+        }
+    };
+
+    template<typename T, size_t K>
+    struct Block {
+        BlockRows<T, K> data;
+        const size_t* extents;
+        auto operator[](size_t i) const { return data[i]; }
+    };
+
+    template<typename T, size_t RANK, size_t TRAIL>
+    Block<T, TRAIL> block_at(const Compound<T, RANK, TRAIL>& a, size_t r) {
+        return { { a.data + r * a.trailing_stride, a.trailing_extents.data() }, a.trailing_extents.data() };
+    }
+
+    template<typename T, size_t RANK, size_t TRAIL>
+    Block<T, TRAIL> block_at(const Sparse<T, RANK, TRAIL>& a, size_t r) {
+        return { { a.data + r * a.trailing_stride, a.trailing_extents.data() }, a.trailing_extents.data() };
+    }
 
     // Sparse partial indexing -- always a gather. A sparse key table is kept in GIVEN order (see sparse_index_t), so
     // there is no lex-sorted contiguity to exploit and no prefix/window family: every partial (wildcard) index is the
@@ -365,8 +421,8 @@ namespace nested_array_utilities {
     }
 
     // Compound owning BOTH buffer and index: `compound(dense, mask)` and the provider compound read. NEVER pass a partial/window view here -- its data is a slice of the parent buffer and `delete[]` on it is an interior free.
-    template<typename T, size_t RANK>
-    void deallocate_compound(Compound<T, RANK>& c) {
+    template<typename T, size_t RANK, size_t TRAIL>
+    void deallocate_compound(Compound<T, RANK, TRAIL>& c) {
         deallocate_compound_storage(c.data, c.idx);
         c.data = nullptr;
         c.idx = nullptr;
@@ -374,8 +430,8 @@ namespace nested_array_utilities {
 
     // Compound owning ONLY its buffer: the elementwise-map output, which shares the input compound's index (identical
     // mask by construction) and its trailing_stride. The index outlives this result, so it is left alone.
-    template<typename T, size_t RANK>
-    void deallocate_compound_shared_index(Compound<T, RANK>& c) {
+    template<typename T, size_t RANK, size_t TRAIL>
+    void deallocate_compound_shared_index(Compound<T, RANK, TRAIL>& c) {
         deallocate_compound_data_only(c.data);
         c.data = nullptr;
     }
@@ -392,8 +448,8 @@ namespace nested_array_utilities {
         return idx;
     }
 
-    template<typename T, size_t RANK>
-    void deallocate_sparse(Sparse<T, RANK>& s) {
+    template<typename T, size_t RANK, size_t TRAIL>
+    void deallocate_sparse(Sparse<T, RANK, TRAIL>& s) {
         deallocate_compound_data_only(s.data);
         if (s.idx && s.idx->holders.fetch_sub(1, std::memory_order_acq_rel) == 1) delete s.idx;
         s.data = nullptr;
@@ -401,16 +457,16 @@ namespace nested_array_utilities {
     }
 
     // Sparse owning ONLY its buffer: an output whose emitter took no share of the index it reads.
-    template<typename T, size_t RANK>
-    void deallocate_sparse_shared_index(Sparse<T, RANK>& s) {
+    template<typename T, size_t RANK, size_t TRAIL>
+    void deallocate_sparse_shared_index(Sparse<T, RANK, TRAIL>& s) {
         deallocate_compound_data_only(s.data);
         s.data = nullptr;
     }
 
     // Sparse owning ONLY its index: the range<SparseIdx<keys>> loop driver, whose index is freshly built from the
     // keys array but which never owns a data buffer of its own (the loop writes into a separately allocated output).
-    template<typename T, size_t RANK>
-    void deallocate_sparse_index_only_wrapper(Sparse<T, RANK>& s) {
+    template<typename T, size_t RANK, size_t TRAIL>
+    void deallocate_sparse_index_only_wrapper(Sparse<T, RANK, TRAIL>& s) {
         deallocate_compound_index_only(s.idx);
         s.idx = nullptr;
     }

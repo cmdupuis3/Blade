@@ -1,0 +1,15 @@
+// TEST: a fold over a map of a map over a run-time range, nothing forced
+// Gap G982: the C++ lane's test for an empty fold named the inner map's range, which that statement does not hold, and a
+// kernel's fold named a bound that stood only in the range's type (BL9002). The values are the other lanes'.
+let n = Int64(floor(4.5))
+let p = method_for(0..n) <@> lambda(k) -> k * 2
+let q = method_for(p) <@> lambda(k) -> k + 1
+let t = reduce(q, (+))
+let ys: Array<Int64 like Idx<4>> = [1, 2, 3, 4]
+let s = method_for(1..n) <@> lambda(k) -> k * 2
+let w = method_for(s, ys) <@> lambda(a, b) -> a * b
+let v = reduce(w, (+), axes = 2)
+let r = method_for(0..2) <@> lambda(j) -> reduce(method_for(p) <@> lambda(k) -> k + j, (+)) |> compute
+// EXPECT: t = 16
+// EXPECT: v = 120
+// EXPECT: r = [12, 16]

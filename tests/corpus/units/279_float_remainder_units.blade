@@ -1,0 +1,19 @@
+// TEST: Float % Keeps Its Left Operand's Unit
+// G843 with the unit rule of G840: the operands share a dimension and are
+// converted as for `-`.
+Unit meter
+Unit km = 1000 * meter
+Unit degree = pi / 180
+let d: Float64<km> = 7.5
+let h: Float64<meter> = 2000.0
+let r = d % h
+let m: Float64<meter> = d % h
+let xs: Array<Float64<km> like Idx<2>> = [7.5, -3.0]
+let cells = method_for(xs) <@> lambda(x) -> x % h |> compute
+let turn: Float64<degree> = 360.0
+let heading: Float64<degree> = 450.0
+let s = sin(heading % turn)
+// EXPECT: r = 1.5
+// EXPECT: m = 1500.0
+// EXPECT: cells = [1.5, -1.0]
+// EXPECT: s = 1.0

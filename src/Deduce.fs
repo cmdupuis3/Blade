@@ -1443,7 +1443,16 @@ let rec private parityOf (resolver: IRId -> SignParity list option)
                  | _ -> PBottom)
             | _ -> PBottom
     | TExprReduce (arr, kernel, init) ->
+        // The kernel is part of the fold: one that reads the swapped pair
+        // (`reduce(xs, lambda(a, b) -> a + b * y)`) folds another function
+        // after the swap, unless its own body is invariant.
+        let kernelInvariant =
+            not (usesVar pi kernel || usesVar pj kernel)
+            || (match kernel.Kind with
+                | TExprLambda li -> par li.Body = PInv
+                | _ -> false)
         (match par arr, init with
+         | _ when not kernelInvariant -> PBottom
          | PInv, None -> PInv
          | PInv, Some i -> (match par i with PInv -> PInv | _ -> PBottom)
          | PNeg, None when (match kernel.Kind with TExprSection OpAdd -> true | _ -> false) ->
@@ -4550,7 +4559,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
             | OpSub -> Some (WFloat (atWidth kind (p - q)))
             | OpMul -> Some (WFloat (atWidth kind (p * q)))
             | OpDiv -> Some (WFloat (atWidth kind (p / q)))
-            | OpMod -> Some (WFloat (atWidth kind (p - q * System.Math.Truncate (p / q))))
+            | OpMod -> Some (WFloat (atWidth kind (p % q)))   // C's fmod, exact
             | OpCaret ->
                 (match b with
                  | WInt n -> Some (WFloat (atWidth kind (floatPowInt p n)))

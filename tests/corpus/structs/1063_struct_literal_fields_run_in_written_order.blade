@@ -1,0 +1,36 @@
+// TEST: Struct Literal Fields Run In Written Order
+// Gap G767, the owner's ruling: the fields of a struct literal are evaluated left
+// to right as WRITTEN (formalism 2.4), in every lane. They ran in the order the
+// struct declares them: z was T { a = 12, b = 21 }.
+struct T { a: Int64, b: Int64 }
+struct U { v: Array<Int64 like Idx<2>>, k: Int64, w: Array<Int64 like Idx<2>> }
+let mut n: Int64 = 0
+function tick(k: Int64) -> Int64 = { n = n + 1; n * 10 + k }
+function arr(k: Int64) -> Array<Int64 like Idx<2>> = { n = n + 1; [n, k] }
+let z = T { b = tick(1), a = tick(2) }
+let z2 = T { a = tick(1), b = tick(2) }
+let y: Array<Int64 like Idx<2>> = [5, 6]
+let mut m: Int64 = 0
+let u = U { w = method_for(y) <@> lambda(e) -> { m = m + 1; e + m } |> compute, k = m, v = [m, tick(0)] }
+let u2 = U { k = tick(3), w = arr(1), v = arr(2) }
+let base = T { a = 1, b = 2 }
+let sp = T { b = tick(7), ..base }
+function mk(k: Int64) -> T = T { b = tick(k), a = n }
+let q = mk(4)
+let qs = method_for(y) <@> lambda(e) -> (T { b = tick(e), a = tick(0) }).b |> compute
+let e2 = [T { b = tick(1), a = tick(2) }, T { b = tick(1), a = tick(2) }]
+let mut xs: Array<Int64 like Idx<2>> = [1, 2]
+function swp() -> Int64 = { xs = [7, 8]; 9 }
+// EXPECT: n = 18
+// EXPECT: z = T { a = 22, b = 11 }
+// EXPECT: z2 = T { a = 31, b = 42 }
+// EXPECT: y = [5, 6]
+// EXPECT: m = 2
+// EXPECT: u = U { v = [2, 50], k = 2, w = [6, 8] }
+// EXPECT: u2 = U { v = [8, 2], k = 63, w = [7, 1] }
+// EXPECT: base = T { a = 1, b = 2 }
+// EXPECT: sp = T { a = 1, b = 97 }
+// EXPECT: q = T { a = 10, b = 104 }
+// EXPECT: qs = [115, 136]
+// EXPECT: e2 = [T { a = 162, b = 151 }, T { a = 182, b = 171 }]
+// EXPECT: xs = [1, 2]

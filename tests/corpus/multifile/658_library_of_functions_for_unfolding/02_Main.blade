@@ -1,0 +1,8 @@
+// TEST: a library of static functions for unfolding, of which a program uses one
+// MODULE: Main
+module Main
+import Lib
+from Lib import tower
+let xs = Float64([1.0, 2.0])
+let r = static method_for(Lib.rep(xs, 2)) <@> lambda(a, b) -> a - 2.0 * b |> compute
+// EXPECT: r = [[-1.0, -3.0], [0.0, -2.0]]

@@ -1,0 +1,8 @@
+// TEST: `unique` Bound At A Written Length It Does Not Have (aborts)
+// Gap G1059: two cells under a type that says four; `prodsum` read four.
+// ABORT: BL8011
+// ABORT: extent mismatch: 's' is declared with length 4 on axis 1, and this array has another length
+let xs = [3, 1, 3, 1, 3]
+let w: Array<Int32 like Idx<4>> = [1, 1, 1, 1]
+let s: Array<Int32 like Idx<4>> = unique(xs)
+let r = prodsum(s, w)

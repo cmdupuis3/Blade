@@ -197,6 +197,206 @@ let mayBeStreamed (modules: IRModule list) : IRId -> bool =
                 v
     go Set.empty
 
+/// The binding of an id and the module that holds it.
+let private ownersOf (modules: IRModule list) =
+    let owner = System.Collections.Generic.Dictionary<IRId, IRModule * IRBinding>()
+    for m in modules do
+        for b in m.Bindings do
+            if not (owner.ContainsKey b.Id) then owner[b.Id] <- (m, b)
+    owner
+
+/// DO THE CELLS OF A TOP-LEVEL BINDING EXIST ONCE ITS STATEMENT HAS RUN? A
+/// positive proof, wider than storedArrayProof (gap G415 (d)): besides what that
+/// admits, a binding whose value is an `if` or `match` of such arrays, a field of
+/// a struct literal, a component of a tuple literal, or a block ending in an array
+/// it built (a `let rec` array). storedArrayProof answers a stricter question for
+/// its callers, which read a pool by the binding's NAME; the private memo's fill
+/// reads the array as every use does. Every part followed must itself be proved.
+let evaluatedAtBinding (modules: IRModule list) (isDeferred: IRId -> bool) : IRId -> bool =
+    let owner = ownersOf modules
+    let proofs = System.Collections.Generic.Dictionary<string, IRBinding -> Result<string * IRBinding list, string>>()
+    let stored (m: IRModule) (b: IRBinding) =
+        match proofs.TryGetValue m.Name with
+        | true, pf -> Result.isOk (pf b)
+        | _ ->
+            let pf = storedArrayProof m
+            proofs[m.Name] <- pf
+            Result.isOk (pf b)
+    let rec binding (seen: Set<IRId>) (id: IRId) : bool =
+        match owner.TryGetValue id with
+        | true, (m, b) ->
+            stored m b
+            || (not (seen.Contains id) && not (isDeferred id)
+                && not (m.ProviderReads.ContainsKey id || m.CompoundInits.ContainsKey id
+                        || m.SparseInits.ContainsKey id || m.RandomInits.ContainsKey id)
+                && (match stripUnits b.Type with ArrayElem at -> not at.IsVirtual | _ -> false)
+                && value (seen.Add id) Map.empty b.Value)
+        | _ -> false
+    // WALKER: whitelist -- a top-level value whose cells exist once its statement has run; default false = "not proved", safe because the private memo then keeps the slot lazy or locked
+    and value (seen: Set<IRId>) (locals: Map<IRId, IRExpr>) (e: IRExpr) : bool =
+        let again = value seen locals
+        // the value a tuple or struct NAME was bound to
+        let boundTo (x: IRExpr) =
+            match x with
+            | IRVar (id, _) when locals.ContainsKey id -> Some locals[id]
+            | IRVar (id, _) when not (isDeferred id) ->
+                (match owner.TryGetValue id with
+                 | true, (_, b) -> Some b.Value
+                 | _ -> None)
+            | IRVar _ -> None
+            | _ -> Some x
+        match e with
+        | IRVar (id, _) ->
+            (match Map.tryFind id locals with
+             | Some v -> value seen (locals.Remove id) v
+             | None -> binding seen id)
+        | IRArrayLit _ | IRCompute _ | IRUninit _ -> true
+        | IRIf (_, a, b) -> again a && again b
+        | IRMatch (_, cases) -> not cases.IsEmpty && cases |> List.forall (fun c -> again c.Body)
+        | IRLet (id, v, body) -> value seen (locals.Add (id, v)) body
+        | IRFieldAccess (x, field) ->
+            (match boundTo x with
+             | Some (IRStructLit (_, fields)) -> fields |> List.exists (fun (n, _) -> n = field) && fields |> List.forall (fun (n, v) -> n <> field || again v)
+             | _ -> false)
+        // (no component a tuple: the flat and the structural index are then one)
+        | IRTupleProj (x, k, _) ->
+            (match boundTo x with
+             | Some (IRTuple parts) when k >= 0 && k < parts.Length
+                                         && parts |> List.forall (fun p -> match stripUnits (typeOf p) with IRTTuple _ -> false | _ -> true) -> again parts[k]
+             | _ -> false)
+        | _ -> false
+    binding Set.empty
+
+/// Is a name bound to a value again? One any module assigns whole, or a `let mut`,
+/// which a function may be handed as a `mut` array.
+let private reboundIn (modules: IRModule list) : IRId -> bool =
+    let whole = lazy (modules |> List.map (fun m -> let (_, _, whole, _) = Blade.IRLift.assignmentCensus m in whole))
+    fun id -> modules |> List.exists (fun m -> m.LetMutBinders.Contains id) || whole.Force() |> List.exists (fun w -> w id)
+
+/// DOES A TOP-LEVEL BINDING BUILD AS MANY CELLS AS ITS TYPE SAYS? An array literal
+/// and a map (stored, or waiting: its cells are allocated by its own type) whose
+/// literal extents are those of the ranges and arrays it walks; and an alias of
+/// one. An annotation over any other value (a set operation, a call's result) is
+/// not checked against the cells that come out (gap G1059), and neither is a value
+/// the name is bound to again: a name any module assigns whole, or that a function
+/// may be handed as a `mut` array, is not proved.
+let builtToType (modules: IRModule list) : IRId -> bool =
+    let owner = ownersOf modules
+    let rebound = reboundIn modules
+    let literalExtents (t: IRType) =
+        match stripUnits t with
+        | ArrayElem at when not at.IsVirtual -> at.IndexTypes |> List.map (fun ix -> Blade.IRTotality.evalInt ix.Extent) |> Some
+        | _ -> None
+    // the computation under `|> compute`; any other form is itself, and `go` admits only the forms it names
+    let rec underCompute (e: IRExpr) = match e with IRCompute x -> underCompute x | _ -> e
+    // WALKER: whitelist -- a top-level array whose static extents are its cells' by construction; default false = "not proved", safe because the array-level and unnamed-slot proofs of IRTotality.auditModuleMap then refuse
+    let rec go (seen: Set<IRId>) (id: IRId) : bool =
+        not (seen.Contains id)
+        && (match owner.TryGetValue id with
+            | true, (m, b) when not (m.ProviderReads.ContainsKey id || rebound id) ->
+                let declared = literalExtents b.Type
+                let agrees (t: IRType) = declared.IsSome && declared.Value |> List.forall Option.isSome && literalExtents t = declared
+                (match underCompute b.Value with
+                 | IRVar (src, ty) -> agrees ty && go (seen.Add id) src
+                 | IRArrayLit (cells, at) ->
+                     agrees (mkArrayArrow at.IndexTypes at.ElemType at.Identity) && at.IndexTypes.Length = 1
+                     && Blade.IRTotality.evalInt at.IndexTypes.Head.Extent = Some (int64 cells.Length)
+                 | IRApplyCombinator info ->
+                     agrees info.OutputType
+                     && info.Arrays |> List.forall (fun a ->
+                         match a with
+                         | IRRange (ixs, None) -> ixs |> List.forall (fun ix -> (Blade.IRTotality.evalInt ix.Extent).IsSome)
+                         | IRVar (x, _) -> go (seen.Add id) x
+                         | _ -> false)
+                 | _ -> false)
+            | _ -> false)
+    go Set.empty
+
+/// What fixes the length of an array, as far as it is proved: a binding's own
+/// statement, or the bounds of the range it walks.
+type private LengthSource =
+    | OfBinding of IRId
+    | OfRange of IRExpr list
+
+/// ARE THE ARRAYS A CO-ITERATION WALKS TOGETHER PROVED EQUAL IN LENGTH? (gap G984.)
+/// Their lengths are compared when the walk starts (BL8011, the co-iteration
+/// guard), so a map whose lengths are not proved equal can fail before its first
+/// cell, whatever its kernel does. Every reading of "this map cannot fail" asks
+/// here: the private memo's eager fill, Lowering's placement of a deferred read
+/// (BL6002) and the C++ generator's early force. Proved:
+///   * literal extents, equal on every axis walked together. A PARAMETER's
+///     literal is another argument's copied by the specializer, so `isParam`
+///     operands are not judged by it (the guard compares them as well);
+///   * one LENGTH SOURCE for all: the same array, scalar maps over one array
+///     (through aliases), ranges of the same bounds. No name on the way may be
+///     bound to a value again, or be annotated with another literal length.
+/// An application that walks no two arrays together compares nothing: true.
+let coIterationAgrees (modules: IRModule list) : (IRId -> bool) -> ApplyInfo -> bool =
+    let owner = ownersOf modules
+    let rebound = reboundIn modules
+    // the computation under `|> compute`; any other form is itself, and `sourceOf` follows only the forms it names
+    let rec underCompute (e: IRExpr) = match e with IRCompute x -> underCompute x | _ -> e
+    // WALKER: whitelist -- an extent whose value is the same at every evaluation (literals, names never bound again, their extents, arithmetic); default false = "may change", safe because two ranges then share no length source
+    let rec fixedExtent (e: IRExpr) : bool =
+        match e with
+        | IRLit _ -> true
+        | IRVar (id, _) | IRExtent (IRVar (id, _), _) -> not (rebound id)
+        | IRUnaryOp (_, x) -> fixedExtent x
+        | IRBinOp (_, _, l, r, _) -> fixedExtent l && fixedExtent r
+        | _ -> false
+    let rangeSource (ixs: IRIndexType list) =
+        if ixs |> List.forall (fun ix -> ix.Rank = 1 && ix.Symmetry = SymNone && ix.IxKind = IxKPlain && fixedExtent ix.Extent
+                                         && (match ix.Tag with Some t -> not (t.StartsWith haloWinTagPrefix) | None -> true))
+        then Some (OfRange (ixs |> List.map _.Extent)) else None
+    // The literal extents a type claims. A name whose own type claims other ones
+    // than what it was built from is not followed (an annotation, gap G720).
+    let claimed (t: IRType) = match stripUnits t with ArrayElem at -> at.IndexTypes |> List.map (fun ix -> Blade.IRTotality.evalInt ix.Extent) | _ -> []
+    let claimedBy (x: IRExpr) = match x with IRRange (ixs, _) -> ixs |> List.map (fun ix -> Blade.IRTotality.evalInt ix.Extent) | _ -> claimed (typeOf x)
+    // Follows names never bound again through aliases and scalar maps to what
+    // fixes their length; anything else is its own source, so two arrays share
+    // one only when they are one binding.
+    let rec sourceOf (seen: Set<IRId>) (id: IRId) : LengthSource =
+        match owner.TryGetValue id with
+        | true, (m, b) when not (seen.Contains id || rebound id || m.ProviderReads.ContainsKey id) ->
+            let through (x: IRExpr) =
+                // (the name `x` may hold another array by now: `b` is then its own source)
+                let changed = match x with IRVar (src, _) -> rebound src | _ -> false
+                if changed || claimedBy x <> claimed b.Type then OfBinding id
+                else operandSource (seen.Add id) x |> Option.defaultValue (OfBinding id)
+            (match underCompute b.Value with
+             | IRVar _ | IRRange _ as x -> through x
+             // (walked together, the first bounds the walk, and the walk compared the others with it)
+             | IRApplyCombinator info
+                 when info.KernelInputRanks |> List.forall (fun r -> r = 0) && info.KernelOutputRank = 0 && info.KernelTDims.IsEmpty
+                      && not info.HasReynolds && (info.Arrays.Length = 1 || info.IsCoIteration) -> through info.Arrays.Head
+             | _ -> OfBinding id)
+        | _ -> OfBinding id
+    // WALKER: spine -- an operand to what fixes its length, through names (sourceOf) and ranges; default None = "no length source", safe because the lengths are then not proved equal and the map may fail
+    and operandSource (seen: Set<IRId>) (a: IRExpr) : LengthSource option =
+        match a with
+        | IRVar (id, _) -> Some (sourceOf seen id)
+        | IRRange (ixs, _) -> rangeSource ixs
+        | _ -> None
+    fun isParam info ->
+        if info.Arrays.Length < 2 || not (info.IsCoIteration || not info.SharedIndexTypes.IsEmpty) then true
+        else
+            let literalOn (axis: int) (a: IRExpr, at: IRArrayType) =
+                match a with
+                | IRParam _ -> None
+                | IRVar (id, _) when isParam id -> None
+                | _ -> List.tryItem axis at.IndexTypes |> Option.bind (fun ix -> Blade.IRTotality.evalInt ix.Extent)
+            let literalsAgree =
+                info.ArrayTypes.Length = info.Arrays.Length && not info.SharedIndexTypes.IsEmpty
+                && (let operands = List.zip info.Arrays info.ArrayTypes
+                    [ 0 .. info.SharedIndexTypes.Length - 1 ] |> List.forall (fun axis ->
+                        match operands |> List.map (literalOn axis) |> List.distinct with
+                        | [ Some _ ] -> true
+                        | _ -> false))
+            literalsAgree
+            || (match info.Arrays |> List.map (operandSource Set.empty) |> List.distinct with
+                | [ Some _ ] -> true
+                | _ -> false)
+
 /// A PURE, TOTAL scalar body over the parameters `ps`: literals, the
 /// parameters, arithmetic that cannot trap (no integer `/` `%` `^`, no
 /// float->int cast), comparisons, logic, `if`. Anything else -- a call, a
@@ -269,7 +469,7 @@ let referenceCensus (callables: IRCallable list) (modul: IRModule) (x: IRId) (xN
 let allocFreeScalar (okVar: IRExpr -> bool) (e: IRExpr) : bool =
     let rec realOrBool (t: IRType) =
         match stripUnits t with
-        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool) -> true
+        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool) -> true
         // an index label is judged by its inner type (a tagged Int64 is an Int64)
         | IRTIdxTagged (inner, _) -> realOrBool inner
         | _ -> false

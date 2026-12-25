@@ -570,7 +570,7 @@ let runNetcdfTests () =
     // compact index (idx->cardinality), not a dense .extents entry, and carries
     // no triangular subtraction (a compound axis is its own group, no deps).
     let compBinding : LoopIndexBinding =
-        { Level = 0; IndexName = "__i0"; Extent = IRCompoundMask (IRLit IRLitUnit)
+        { Level = 0; IndexName = "__i0"; Extent = IRCompoundMask (IRLit IRLitUnit, [])
           ExtentArrayRef = "data"; ExtentDimRef = 0
           BoundDependencies = []; StrictOffset = 0; FusedRank = None; IsParallel = false
           State = SCNeither; Elements = [] }

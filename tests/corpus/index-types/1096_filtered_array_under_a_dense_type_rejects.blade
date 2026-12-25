@@ -1,0 +1,10 @@
+// TEST: A Filtered Array Under A Dense Type (rejects)
+// `c` holds the two cells its mask selects. Bound at `Idx<4>` it was read as four,
+// past the end of its buffer.
+// ERROR: BL3001
+// ERROR-CONTAINS: a filtered array holds only the cells its mask or its keys select
+type I = Idx<4>
+let fs: Array<Float64 like I> = [4.0, 1.0, 3.0, 2.0]
+let c = compound(fs, mask(fs, lambda(x) -> x > 2.5))
+let s: Array<Float64 like Idx<4>> = c
+let r = reduce(s, (+))

@@ -201,7 +201,8 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                             // is the #18 miscompile.
                             | IRTScalar _, IRTInfer _ -> Ok acc
                             | IRTInfer _, IRTScalar _ -> Ok next
-                            | _ -> unify env.Shared.Subst acc next |> Result.map (fun () -> acc)
+                            // (Without the units: `U^1` beside `T<day>^1` took on `day`.)
+                            | a, b -> unify env.Shared.Subst a b |> Result.map (fun () -> acc)
                         // UNITS MULTIPLY: prodsum is a sum of PRODUCTS, so the
                         // result's element unit is the product of the operands'
                         // (as for `a * b`), not the first operand's -- the
@@ -1155,7 +1156,7 @@ and inferGroupBy ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) values 
             match gridCase with
             | Some (outer, aliasKey) ->
                 let aliases = aliasKey.Split(',') |> List.ofArray
-                let segs = aliases |> List.choose (fun a -> Map.tryFind a env.Segmentations)
+                let segs = aliases |> List.choose (segmentationOf env >> Option.map snd)
                 if arrTy.IndexTypes.Length <> 2 then
                     Error (SegmentedDomainErr $"group_by over segments({aliasKey}): the values must be a rank-2 array over those two axes (got rank {arrTy.IndexTypes.Length})")
                 elif segs.Length <> 2 then
@@ -1362,7 +1363,7 @@ and requireGroupingName ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) 
 /// applied to explicit rows, one per store in declaration order, each a
 /// bare name over its own store's axis with that store's extent.
 and inferUngroupRows ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (rows: Expr list) (alias: string) : TypeResult<TypedExpr> =
-    match Map.tryFind alias env.Segmentations with
+    match segmentationOf env alias |> Option.map snd with
     | None -> Error (SegmentedDomainErr $"ungroup([..], {alias}): '{alias}' is not a `Chunked<..>` index alias in scope")
     | Some seg ->
         match segmentationFileOffsets seg with
@@ -1419,7 +1420,7 @@ and inferUngroup ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (groupe
                 if a.Contains "," then
                     // a grid grouping's result: two axes come back
                     let aliases = a.Split(',') |> List.ofArray
-                    let segs = aliases |> List.choose (fun x -> Map.tryFind x env.Segmentations)
+                    let segs = aliases |> List.choose (segmentationOf env >> Option.map snd)
                     if segs.Length <> 2 then Error (SegmentedDomainErr $"ungroup: the tile grouping's axes {a} are not both in scope")
                     else
                         let bounds = segs |> List.map segmentationOffsets
@@ -1444,7 +1445,7 @@ and inferUngroup ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (groupe
                     let what = if env.Shared.GroupRowMapOuters.ContainsKey outer.Id then "a per-group row map over a KEY grouping" else "a KEY grouping (group_keys)"
                     Error (SegmentedDomainErr $"ungroup(_, {a}): the grouped array is {what}, whose rows are in the grouping's permuted order; restoring the axis is a scatter by its permutation, not built (G90 v2). ungroup restores the axis of a structural grouping (`group_by(_, segments(A))`) and of row maps over one")
                 else
-                match Map.tryFind a env.Segmentations with
+                match segmentationOf env a |> Option.map snd with
                 | None -> Error (SegmentedDomainErr $"ungroup(_, {a}): '{a}' is not a `Chunked<..>` index alias in scope")
                 | Some seg ->
                     let g = int64 (List.length (segmentationOffsets seg) - 1)
@@ -1496,9 +1497,7 @@ and inferReplicate ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) count
             match (throughFixedLiteral tC).Kind with
             | TExprLit (LitInt v) -> Some v
             | _ ->
-                let senv = staticEnvOf env
-                let staticEnv = { senv with Structs = Map.empty }
-                match StaticEval.evalExpr staticEnv StaticEval.maxSteps count with
+                match StaticEval.evalExpr { staticEnvOf env with Structs = Map.empty } StaticEval.maxSteps count with
                 | Ok (StaticEval.SVInt v) -> Some v
                 | _ -> None
         // Normalize the resolved count to a literal in the typed tree, so the

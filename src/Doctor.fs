@@ -70,7 +70,7 @@ let private scratchDir () =
 
 /// First line of a tool's version banner, for row details. Distinct from
 /// Build.probeTool (bool) because doctor wants the text.
-let private toolFirstLine (exe: string) (args: string) : string option =
+let internal toolFirstLine (exe: string) (args: string) : string option =
     try
         let psi = ProcessStartInfo(exe, args)
         psi.RedirectStandardOutput <- true
@@ -158,7 +158,11 @@ let private checkGpp () : CheckResult * bool =
                 let m = System.Text.RegularExpressions.Regex.Match(out, @"threads=(\d+)")
                 if m.Success then m.Groups[1].Value else "?"
             { Key = "gpp"; Title = "g++ / OpenMP"; Status = StatusOk
-              Detail = $"{version} -- compiles and runs (OpenMP max threads {threads})"
+              Detail =
+                $"{version} -- compiles and runs (OpenMP max threads {threads})"
+                + (match (Build.permutationGuardFlags ()).Trim() with
+                   | "-fno-tree-forwprop" -> "; built with -fno-tree-forwprop: this g++ compiles some paired sums and differences wrongly (BLADE_GCC_PERM_GUARD)"
+                   | _ -> "")
               Origin = "" }, true
         | Ok (code, _) -> fail $"compiled but run failed (exit {code})"
         | Error e -> fail $"compiled but run failed: {Build.BuildFailure.text e}"
@@ -190,6 +194,11 @@ let private checkLlvm () : CheckResult =
         row StatusMissing $"optional -- no clang found on PATH{Build.clangFallbackNote}; needed only for BLADE_LLVM"
     | Some clang ->
         let version = toolFirstLine clang "--version" |> Option.defaultValue clang
+        // The lane's own adjustment for an old clang (gap G802), so that it is seen.
+        let slp =
+            match (Build.clangSlpFlag clang).Trim() with
+            | "" -> ""
+            | flag -> $"; older than clang {Build.clangSlpTrustedFrom}, so the lane passes {flag} (its SLP vectorizer miscompiles)"
         let dir = scratchDir ()
         let ll = Path.Combine(dir, "doctor_llvm.ll")
         let exe = Path.Combine(dir, "doctor_llvm" + Platforms.exeExtension)
@@ -210,7 +219,7 @@ let private checkLlvm () : CheckResult =
         | Ok () ->
             match Build.runExecutable exe with
             | Ok (0, out) when out.Contains "blade-doctor-llvm-ok" ->
-                row StatusOk $"{version} -- compiles and runs textual LLVM IR{gate}"
+                row StatusOk $"{version} -- compiles and runs textual LLVM IR{slp}{gate}"
             | Ok (code, _) -> row StatusWarn $"{clang} compiled a .ll but the binary failed (exit {code})"
             | Error e -> row StatusWarn $"{clang} compiled a .ll but the binary failed: {Build.BuildFailure.text e}"
 

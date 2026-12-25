@@ -56,6 +56,17 @@ let private into (s: Settle) (context: string) (want: UnitSig) (have: UnitSig op
          | Error e -> refuse s t.Span e; t)
     | _ -> t
 
+/// An operand that must be a PURE number, of the computed unit `have`: one that
+/// carries a magnitude (a percentage) is converted to magnitude 1 (G773). The unit
+/// left for the operation's own rule.
+let private pureNumber (s: Settle) (context: string) (have: UnitSig option) (t: TypedExpr) : TypedExpr * UnitSig option =
+    match have with
+    | Some u when isScaledNumber u && isNumber s t.Type ->
+        (match pureNumberOperand s.Env context have t with
+         | Ok converted -> { converted with Span = t.Span }, None
+         | Error e -> refuse s t.Span e; t, have)
+    | _ -> t, have
+
 /// The unit two values chosen between share: their scales must already agree,
 /// as the branches of an `if` must outside a lambda.
 let private joined (s: Settle) (span: Span) (context: string) (a: UnitSig option) (b: UnitSig option) : UnitSig option =
@@ -74,7 +85,16 @@ let private operatorName (op: BinOp) : string =
     match op with
     | OpAdd -> "addition"
     | OpSub -> "subtraction"
+    | OpMod -> "remainder"
     | _ -> "comparison"
+
+/// The unit of the cells of `arr`, whose walk gave `walked`: a computed array's
+/// type may carry the unit of one operand only, and a kernel parameter that shares
+/// its type variable with another may carry the other's (PinnedParamUnits, G945).
+let private cellUnits (s: Settle) (arr: TypedExpr) (walked: UnitSig option) : UnitSig option =
+    match arr.Kind with
+    | TExprVar (_, id, _) when s.Env.Shared.PinnedParamUnits.ContainsKey id -> walked
+    | _ -> walked |> Option.orElseWith (fun () -> elemUnits s arr.Type)
 
 /// A lambda body's expression with its conversions, and its unit. None is "no
 /// claim", as in kernelBodyUnits: nothing converts against it.
@@ -104,26 +124,39 @@ let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * U
         (match Map.tryFind id bound with
          | Some u -> u
          | None ->
-            match elemUnits s e.Type, s.Env.Shared.PinnedParamUnits.TryGetValue id with
-            | Some u, _ -> Some u
-            | None, (true, u) -> Some u
-            | None, _ -> None)
+            match s.Env.Shared.PinnedParamUnits.TryGetValue id with
+            | true, u -> u
+            | _ -> elemUnits s e.Type)
     | TExprBinOp (mode, op, l, r) ->
         let l', lu = whole l
         let r', ru = whole r
         (match op, lu, ru with
-         | (OpAdd | OpSub | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some a, Some b
+         | (OpAdd | OpSub | OpMod | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some a, Some b
                 when unitCompatible a b && not (unitSameScale a b) ->
              let r' = into s (operatorName op) a ru r'
              let node = { e with Kind = TExprBinOp (mode, op, l', r') }
              (match op with
-              | OpAdd | OpSub when isNumber s e.Type ->
+              | OpAdd | OpSub | OpMod when isNumber s e.Type ->
                   { node with Type = IRTUnitAnnotated (IR.stripUnits (s.Env.Shared.Subst.Resolve e.Type), unitJoin a b) }, Some (unitJoin a b)
-              | OpAdd | OpSub -> node, Some (unitJoin a b)
+              | OpAdd | OpSub | OpMod -> node, Some (unitJoin a b)
               | _ -> node, None)
-         | _ -> { e with Kind = TExprBinOp (mode, op, l', r') }, ruled (unitRulesForOpWith op lu ru (Some r)))
+         | _ ->
+             // `^` and a two-operand transcendental read PURE NUMBERS: an exponent, a
+             // base under a non-integer exponent, log_base's operands.
+             let (l', lu), (r', ru) =
+                 match op with
+                 | OpCaret ->
+                     (if (staticPowExponent r').IsSome then (l', lu) else pureNumber s "the base of ^" lu l'),
+                     pureNumber s "the exponent of ^" ru r'
+                 | OpMath2 name when name <> "atan2" -> pureNumber s $"{name}()" lu l', pureNumber s $"{name}()" ru r'
+                 | _ -> (l', lu), (r', ru)
+             { e with Kind = TExprBinOp (mode, op, l', r') }, ruled (unitRulesForOpWith op lu ru (Some r)))
     | TExprUnaryOp (op, inner) ->
         let inner', u = whole inner
+        let inner', u =
+            match op with
+            | OpMath name when name <> "sqrt" && name <> "abs" -> pureNumber s $"{name}()" u inner'
+            | _ -> inner', u
         { e with Kind = TExprUnaryOp (op, inner') }, ruled (unitRulesForUnaryOp op u)
     | TExprFma (a, b, c) ->
         let a', ua = whole a
@@ -183,12 +216,12 @@ let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * U
     | TExprIndex (arr, idxs, id) ->
         let arr', au = whole arr
         { e with Kind = TExprIndex (arr', idxs |> List.map (whole >> fst), id) },
-        au |> Option.orElseWith (fun () -> elemUnits s arr.Type)
+        cellUnits s arr au
     | TExprReduce (arr, kernel, init) ->
         let arr', au = whole arr
         let kernel' = fst (whole kernel)
         { e with Kind = TExprReduce (arr', kernel', init |> Option.map (whole >> fst)) },
-        au |> Option.orElseWith (fun () -> elemUnits s arr.Type)
+        cellUnits s arr au
     // A member of a tuple in reach (`let (p, q) = (x * x, t)`) is what was put there.
     | TExprTupleIndex (value, { Kind = TExprLit (LitInt k) }) when (List.tryItem (int k) (memberUnits s bound value)).IsSome ->
         typedExprMapChildren (whole >> fst) e, (memberUnits s bound value)[int k]

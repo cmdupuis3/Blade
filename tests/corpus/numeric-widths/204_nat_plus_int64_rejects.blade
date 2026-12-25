@@ -1,0 +1,6 @@
+// TEST: Nat Plus Int64 (rejects)
+// Gap G824: a signed operand was read as unsigned without a word: 18446744073709551614.
+let n: Nat = 5
+let k: Int64 = 0 - 7
+let s = n + k
+// ERROR: BL3020

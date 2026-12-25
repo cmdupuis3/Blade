@@ -1,0 +1,20 @@
+// TEST: A Compound Cell With Two Trailing Axes Is Written By Key
+// Beside 1258: the store finds the cell its read finds, and no neighbour.
+type R = Idx<2>
+type J = Idx<2>
+type K = Idx<3>
+let g: Array<Bool like R, R> = [[true, false], [true, true]]
+let v = method_for(range<R, R, J, K>) <@> lambda(a, b, c, d) -> Int64(a) * 1000 + Int64(b) * 100 + Int64(c) * 10 + Int64(d) |> compute
+let mut B = compound(v, g)
+B(1, 0, 1, 2) = 5
+B(1, 1, 0, 0) = B(1, 1, 0, 0) + 1
+function put(a: mut Array<Int64 like CompoundIdx<g>, J, K>, j: Nat<J>) = { a(0, 0, j, 1) = 9 }
+put(B, (1 : J))
+let at = B(1, 0, 1, 2)
+let up = B(1, 1, 0, 0)
+let by_call = B(0, 0, 1)
+let near = B(1, 0, 1)
+// EXPECT: at = 5
+// EXPECT: up = 1101
+// EXPECT: by_call = [10, 9, 12]
+// EXPECT: near = [1010, 1011, 5]

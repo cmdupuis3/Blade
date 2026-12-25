@@ -1,0 +1,27 @@
+// TEST: ifft2 of fft2 is the array itself, 2 x n with n not a power of two
+// Gap G780. spectra/046 covers 8x8 only; at 2x3, 2x5, 2x6 and 2x7 the row pass is a
+// Bluestein transform of ONE pair of rows, which g++ 15 and 16 compiled wrongly at -O3
+// (it answered [[1.0, 0.696.., 2.62..], ..] for the first array below).
+import spectra as sp
+let a: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 7.0]]
+let A = sp.fft2(a)
+let A2: Array<Complex128 like Idx<2>, Idx<3>> = A
+let ra = sp.ifft2(A2)
+let ea = reduce(abs(ra - a), lambda(x, y) -> if x > y then x else y, 0.0, axes = 2) < 1.0e-12
+let b: Array<Float64 like Idx<2>, Idx<5>> = [[1.0, 8.0, 4.0, 0.0, 7.0], [4.0, 5.0, 6.0, 7.0, 8.0]]
+let B = sp.fft2(b)
+let B2: Array<Complex128 like Idx<2>, Idx<5>> = B
+let eb = reduce(abs(sp.ifft2(B2) - b), lambda(x, y) -> if x > y then x else y, 0.0, axes = 2) < 1.0e-12
+let c: Array<Float64 like Idx<2>, Idx<6>> = [[1.0, 8.0, 4.0, 0.0, 7.0, 3.0], [4.0, 5.0, 6.0, 7.0, 8.0, 9.0]]
+let C = sp.fft2(c)
+let C2: Array<Complex128 like Idx<2>, Idx<6>> = C
+let ec = reduce(abs(sp.ifft2(C2) - c), lambda(x, y) -> if x > y then x else y, 0.0, axes = 2) < 1.0e-12
+let d: Array<Float64 like Idx<2>, Idx<7>> = [[1.0, 8.0, 4.0, 0.0, 7.0, 3.0, 10.0], [4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 1.0]]
+let D = sp.fft2(d)
+let D2: Array<Complex128 like Idx<2>, Idx<7>> = D
+let ed = reduce(abs(sp.ifft2(D2) - d), lambda(x, y) -> if x > y then x else y, 0.0, axes = 2) < 1.0e-12
+// EXPECT: ra = [[1.0, 2.0, 3.0], [4.0, 5.0, 7.0]]
+// EXPECT: ea = true
+// EXPECT: eb = true
+// EXPECT: ec = true
+// EXPECT: ed = true

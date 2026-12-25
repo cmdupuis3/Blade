@@ -1,0 +1,10 @@
+// TEST: a block function that adds its argument to another unit (rejects)
+// ERROR: BL3006
+// ============================================================================
+// The mirror of units/365: a length was added to a time, silently.
+// ============================================================================
+Unit meters
+Unit seconds
+let t: Float64<seconds> = 1.0
+let q: Float64<meters> = 1.0
+let e = { let k = lambda(x) -> x + t; k(q) }

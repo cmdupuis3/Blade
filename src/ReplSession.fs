@@ -513,7 +513,7 @@ module private Segments =
     /// and the newline after it is not a terminator.
     let canEnd (k: TokenKind) =
         match k with
-        | TokInt _ | TokFloat _ | TokString _ | TokChar _ | TokBool _ | TokIdent _ -> true
+        | TokInt _ | TokWideInt _ | TokFloat _ | TokString _ | TokChar _ | TokBool _ | TokIdent _ -> true
         | TokRParen | TokRBracket | TokRBrace | TokUnderscore -> true
         // `>` closes a type application (`Idx<4>`), and a nested one closes
         // with the `>>` the lexer produces for `Idx<Array<...>>`.
@@ -643,11 +643,14 @@ type CandidateRun =
 /// runtime panic is a real answer, and whether such a candidate is kept is the
 /// caller's call, not the engine's.
 type CandidateOutcome =
-    /// Front-end / validate rejection, structured plus the SourceMap that
-    /// renders it rustc-style.
-    | CandidateRejected of Blade.Diagnostics.Diagnostic list * Blade.Diagnostics.SourceMap
-    /// The g++ lane could not produce a result: the message is already
-    /// composed exactly as the REPL has always printed it.
+    /// A rejection of the program, structured plus the SourceMap that
+    /// renders it rustc-style. `lane` is the one that refused: the front end
+    /// counts as the interpreter's, a code generator's refusal is the compiled
+    /// lane's (gap G994).
+    | CandidateRejected of lane: Lane * Blade.Diagnostics.Diagnostic list * Blade.Diagnostics.SourceMap
+    /// The g++ lane could not produce a result, for a reason that is not about
+    /// the program: the message is already composed exactly as the REPL has
+    /// always printed it.
     | CandidateFailed of string
     | CandidateRan of CandidateRun
 
@@ -762,10 +765,11 @@ type EvalResult =
       DisplayOwn: bool list option }
 
 /// The compiled fallback lane: session source path -> working directory ->
-/// (exit code, stdout, stderr), or an already-composed failure message.
+/// (exit code, stdout, stderr), or why there is none. It never throws: an
+/// exception out of the back end is a diagnostic of its failure.
 /// Injected because `compileToExe` lives in Cli.fs on top of Build.fs, both of
 /// which compile long after this file.
-type CompiledLane = string -> string -> Result<int * string * string, string>
+type CompiledLane = string -> string -> Result<int * string * string, Blade.Diagnostics.DriverFailure>
 
 let mutable private compiledLane : CompiledLane option = None
 
@@ -1469,9 +1473,29 @@ type ReplSession(runCwd: string) =
     /// session has not committed taken as the current submission's. A
     /// rejection is reworded in session terms when it is about another cell
     /// (sessionBorrowForm), for every front end alike.
+    ///
+    /// An exception out of any phase is a rejection too, under the diagnostic
+    /// it carries (an internal failure is BL9001): a session outlives it, and
+    /// the front end has a code and a place to show (gap G994).
     member this.EvalCandidate(candidate: ResizeArray<string>, target: string option,
                               printOnly: Set<string> option,
                               notice: string -> unit, ?current: Placement list) : CandidateOutcome =
+        try this.EvalCandidateCore(candidate, target, printOnly, notice, current)
+        with ex ->
+            // the run stopped somewhere: its values describe no session
+            this.DropMemo ()
+            CandidateRejected (LaneInterp, [ Blade.Lowering.funnelDiagnosticIn "session" "BL2011" ex ],
+                               Blade.Diagnostics.SourceMap.ofSources [ (srcPath, String.concat "\n\n" candidate + "\n") ])
+
+    /// Forget the last run's values: the next candidate starts cold.
+    member private _.DropMemo() =
+        memoSnippets <- [||]
+        memoTransients <- Set.empty
+        memo <- Blade.Interp.Run.emptyMemo
+
+    member private this.EvalCandidateCore(candidate: ResizeArray<string>, target: string option,
+                                          printOnly: Set<string> option,
+                                          notice: string -> unit, current: Placement list option) : CandidateOutcome =
         let src = String.concat "\n\n" candidate + "\n"
         File.WriteAllText(srcPath, src)
         let current =
@@ -1547,7 +1571,7 @@ type ReplSession(runCwd: string) =
         match (if printOnly.IsSome then Blade.PrintSelection.withoutSelection lowerIt else lowerIt ()) with
         | Error (ds, sm) ->
             watch.Stop()
-            CandidateRejected (ds |> List.map (sessionBorrowForm candidate current srcPath (originOf candidate) this.Noun), sm)
+            CandidateRejected (LaneInterp, ds |> List.map (sessionBorrowForm candidate current srcPath (originOf candidate) this.Noun), sm)
         | Ok lowered ->
             let info = ReplTypes.sessionInfoOf lowered
             // Drained HERE, where `lower` would have printed: the channels are
@@ -1563,6 +1587,9 @@ type ReplSession(runCwd: string) =
             let committedOf () =
                 [| for i in 0 .. ranList.Length - 1 do
                      if not (Set.contains i transientsNow) then ranList[i] |]
+            // An internal failure of the compiled lane on an input the
+            // interpreter then finished: reported with the answer.
+            let mutable laneFailures : Blade.Diagnostics.Diagnostic list = []
             let finish (lane: Lane) (code: int) (stdout: string) (stderr: string) =
                 watch.Stop()
                 let lines =
@@ -1579,19 +1606,16 @@ type ReplSession(runCwd: string) =
                     { ExitCode = code; Committed = ResizeArray(committedOf ()); Lane = lane; ElapsedMs = int watch.ElapsedMilliseconds
                       Stdout = stdout; Stderr = stderr; Lines = lines; Echo = echo
                       Info = info
-                      Warnings = (if lane = LaneInterp then warnings else [])
+                      Warnings = (if lane = LaneInterp then warnings else []) @ laneFailures
                       // Read here, straight after the run that filled it: the
                       // next run of anything clears it.
                       FrameOwners =
                         (if lane = LaneInterp then Some (Blade.Display.Frame.bufferedOwners ()) else None) }
-            let dropMemo () =
-                memoSnippets <- [||]
-                memoTransients <- Set.empty
-                memo <- Blade.Interp.Run.emptyMemo
+            let dropMemo () = this.DropMemo ()
             /// The compiled lane, or why it produced nothing.
-            let runCompiled () : Result<int * string * string, string> =
+            let runCompiled () : Result<int * string * string, Blade.Diagnostics.DriverFailure> =
                 match compiledLane with
-                | None -> Error "compiled evaluation is unavailable in this process"
+                | None -> Error (Blade.Diagnostics.DriverFailure.ofText "compiled evaluation is unavailable in this process")
                 | Some run ->
                     // the compiled lane lowers and emits again: under the same
                     // suppression, so the ambient selection neither licenses a
@@ -1625,9 +1649,10 @@ type ReplSession(runCwd: string) =
                 dropMemo ()
                 notice "-- falling back to compiled evaluation for this input --"
                 match runCompiled () with
-                | Error msg ->
+                | Error failure ->
                     watch.Stop()
-                    CandidateFailed msg
+                    if failure.Diagnostics.IsEmpty then CandidateFailed failure.Text
+                    else CandidateRejected (LaneGpp, failure.Diagnostics, Blade.Diagnostics.SourceMap.ofSources [ (srcPath, src) ])
                 | Ok (code, stdout, stderr) -> finish LaneGpp code stdout stderr
             /// The interpreter to its own ceiling, from a cold start: what is
             /// left when an input ran out of budget and the compiled lane could
@@ -1680,8 +1705,12 @@ type ReplSession(runCwd: string) =
                          if not (List.contains name transientNames) then heavySnippets <- committedOf ()
                      | _ -> ())
                     finish LaneGpp code stdout stderr
-                | Error _ ->
+                | Error failure ->
                     heavySnippets <- [||]
+                    laneFailures <-
+                        failure.Diagnostics
+                        |> List.filter (fun d -> Blade.Diagnostics.Codes.kindOf d = Blade.Diagnostics.InternalFailure)
+                        |> List.map (fun d -> { d with Severity = Blade.Diagnostics.SevWarning })
                     match stopped with
                     // The budget WAS the ceiling: the interpreter has nothing
                     // more to give, and the run already in hand is the answer
@@ -1747,9 +1776,12 @@ type ReplSession(runCwd: string) =
             let remap = remapDiagnostic candidate placements srcPath (originOf candidate)
             ensureFailureDiagnostic remap <|
             match this.EvalCandidate(candidate, target, printOnly, ignore, placements) with
-            | CandidateRejected (ds, _) ->
-                { Kept = false; ExitCode = 1; Lane = LaneInterp; ElapsedMs = 0
-                  Stdout = ""; Stderr = ""; Bindings = []
+            | CandidateRejected (lane, ds, sm) ->
+                // An internal failure's notes (where the generated source was
+                // kept) have no field of their own: its text goes with it.
+                let internals = ds |> List.filter (fun d -> Blade.Diagnostics.Codes.kindOf d = Blade.Diagnostics.InternalFailure)
+                { Kept = false; ExitCode = 1; Lane = lane; ElapsedMs = 0
+                  Stdout = ""; Stderr = Blade.Diagnostics.Render.renderAll false (Some sm) internals; Bindings = []
                   Diagnostics = ds |> List.map remap
                   Display = []; DisplayOwn = None }
             | CandidateFailed msg ->

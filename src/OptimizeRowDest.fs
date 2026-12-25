@@ -71,7 +71,7 @@ let private denseExtents (t: IRType) : (int64 list * IRType) option =
                 | IRLit (IRLitInt n) when ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 -> Some n
                 | _ -> None)
         (match at.ElemType with
-         | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETComplex128 | ETComplex64 as et) when es |> List.forall Option.isSome ->
+         | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETComplex128 | ETComplex64 as et) when es |> List.forall Option.isSome ->
             Some (es |> List.map Option.get, IRTScalar et)
          | _ -> None)
     | _ -> None

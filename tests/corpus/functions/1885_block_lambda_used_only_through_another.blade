@@ -1,0 +1,26 @@
+// TEST: a block's lambda used only through another lambda is generic too (G934, G942)
+// `n` was kept one value because `m` names it: BL3001 at an array, BL3020 at a
+// second width.
+let direct = { let n = lambda(z) -> z + 1; let m = lambda(z) -> n(z); m([1, 2]) }
+let ranks = { let n = lambda(z) -> z + 1; let m = lambda(z) -> n(z); (m([1, 2]), m(3), m([[1, 2], [3, 4]])) }
+let chain = { let n = lambda(z) -> z + z; let m = lambda(z) -> n(z); let k = lambda(z) -> m(n(z)); (k([1, 2]), k(3.0), n(2)) }
+let functions = { function n(z) = z + z; function m(z) = n(z); (m([1.5, 2.0]), m(2)) }
+let kernel = { let n = lambda(z) -> z + z; let m = lambda(z) -> n(z); [1.0, 2.0] <@> m |> compute }
+let in_kernel = [1.0, 2.0] <@> lambda(u) -> { let n = lambda(z) -> z * u; let m = lambda(z) -> n(z) + u; m(3.0) } |> compute
+function outer(b) = {
+    let f = lambda(x) -> x * 2.0
+    let h = lambda(y) -> f(y)
+    reduce(method_for(b) <@> h, (+))
+}
+let d: Array<Float64 like Idx<2>> = [1.5, 2.0]
+let s: Array<Float32 like Idx<2>> = [1.5, 2.0]
+let wide = outer(d)
+let narrow = outer(s)
+// EXPECT: direct = [2, 3]
+// EXPECT: ranks = ([2, 3], 4, [[2, 3], [4, 5]])
+// EXPECT: chain = ([4, 8], 12.0, 4)
+// EXPECT: functions = ([3.0, 4.0], 4)
+// EXPECT: kernel = [2.0, 4.0]
+// EXPECT: in_kernel = [4.0, 8.0]
+// EXPECT: wide = 7.0
+// EXPECT: narrow = 7.0

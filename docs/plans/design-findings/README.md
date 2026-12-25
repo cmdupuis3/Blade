@@ -104,16 +104,14 @@ owned the notes (L, S, T), merged in that order.
 
 Each of these is a row of the gap ledger (`bench/notes/gap-register.md`, G533 and after).
 
-- **Note 3, exclusions.** A named lambda stays ONE value where the `function` spelling itself fails
-  today: the name passed as an argument, held in a tuple, or used in a fold, `reynolds`, `mask`,
-  `sort` or `object_for` slot; a body that applies a parameter, reads a field or tuple component of
-  one, or hands one to a binary math intrinsic; in a block, a lambda with a `where` clause or one
-  another let-bound lambda names. Closing them means instantiating generic declarations as values.
-- **Note 8, lambda values and static callees** still receive an `Int64` copy of an `EnumIdx` array.
+- **Note 3, exclusions.** CLOSED 2026-12-24 (G538, G540): a generic declaration is instantiated at
+  each use as a value. What stays one value is stated in formalism 4.3.
+- **Note 8, lambda values and static callees.** CLOSED 2026-12-24 (G533): both keep the `EnumIdx` type.
 - **Note 3, block against top level.** The owner's principle of 2026-12-20 is wider than field
   reads: six more differences between a block-bound lambda and the same lambda at top level are
-  listed in G547 and are not ruled. G546 (a block-bound lambda annotated with a type variable
-  reaches BL6001) is one of them and is older than this work.
+  listed in G547 and are not ruled. Since 2026-12-24 all six pairs give the same answer; one other
+  difference (a literal against the instance's width) is noted there. G546 (a block-bound lambda
+  annotated with a type variable reaches BL6001) is one of them and is older than this work.
 - **Note 7, direct calls.** CLOSED 2026-12-20: the regroup is retired (see above).
 - **Note 7, join chains.** CLOSED 2026-12-20: a join is the flat tuple of its legs (see above). Not
   probed: an INFIX join one of whose legs has a bare tuple as its own type (a tuple-seeded fold);

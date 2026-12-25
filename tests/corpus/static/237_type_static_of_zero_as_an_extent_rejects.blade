@@ -1,0 +1,7 @@
+// TEST: an axis whose static length, read off a type, is 0 (rejects)
+// Gap G864: the rank of a number is 0, and a dimension with no content is never written.
+// ERROR: BL3039
+// ERROR-CONTAINS: this extent is 0 (the static 'm' is read off a type)
+let x: Float64 = 1.5
+let static m = rank(x)
+type Axis = Idx<m>

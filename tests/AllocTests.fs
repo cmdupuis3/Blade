@@ -155,3 +155,32 @@ let runAllocLayoutTests () : Blade.Tests.TestHarness.BlockResult =
         let names = results |> List.collect _.FailedNames
         if failed = 0 then printFooter blockName ["all passed"] else printFooter blockName ["FAILED"]
         { Block = blockName; Passed = passed; Failed = failed; Skipped = 0; FailedNames = names }
+
+/// Arrays the interpreter cannot hold (gap G736): a .NET array has at most
+/// `Array.MaxLength` cells, and a longer one was made with `int cells`, so 2^32
+/// cells were an empty array. Each is refused by its code before anything is
+/// allocated; these programs must never reach a store.
+let runInterpLengthTests () : BlockResult =
+    let blockName = "Interpreter Array Lengths"
+    printHeader "Interpreter array lengths: past Int32 is refused, not wrapped (gap G736)"
+    let cases =
+        [ "a range of 2^32 + 2 cells", "let r = 0..4294967298\nlet n = extents(r)\n", "4294967298"
+          "a map over 2^32 + 2 cells", "type B = Idx<4294967298>\nlet r = method_for(range<B>) <@> lambda(i) -> i |> compute\n", "4294967298"
+          "two axes whose product is past Int32", "type B = Idx<65536>\ntype C = Idx<65537>\nlet r = method_for(range<B, C>) <@> lambda(i, j) -> 1.0 |> compute\n", "4295032832"
+          "2^32 buckets of a grouping", "type R = Idx<4294967296>\ntype St = Idx<3>\nlet region: Array<R like St> = [0, 1, 4294967295]\nlet gk = group_keys(region)\nlet b = group_bucket(gk)\n", "4294967296" ]
+    let mutable failed = []
+    for (what, source, cells) in cases do
+        let outcome =
+            match Blade.Lowering.lower source with
+            | Error e -> Error ("lower: " + e)
+            | Ok ir ->
+                let r = Blade.Interp.Run.runProgram ir "interp_lengths" Blade.Interp.Value.defaultLimits
+                if r.ExitCode = Blade.Interp.Run.ExitUnsupported && r.Stderr.Contains "error[BL7001]" && r.Stderr.Contains cells then Ok ()
+                else Error ($"exit {r.ExitCode}: {r.Stderr.Trim()}")
+        match outcome with
+        | Ok () -> resultLine Pass what "refused with BL7001, naming the cells"
+        | Error e ->
+            failed <- failed @ [ what ]
+            resultLine Fail what e
+    printFooter blockName [ $"{cases.Length - failed.Length} passed"; $"{failed.Length} failed" ]
+    { Block = blockName; Passed = cases.Length - failed.Length; Failed = failed.Length; Skipped = 0; FailedNames = failed }

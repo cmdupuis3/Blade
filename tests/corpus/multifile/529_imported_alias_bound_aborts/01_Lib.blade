@@ -1,0 +1,5 @@
+// TEST: Bound Through An Imported Alias Violated (aborts)
+// MODULE: Lib
+module Lib
+let static L: Float64 = 1.0
+type Prob = Float64<min=0.0, max=L>

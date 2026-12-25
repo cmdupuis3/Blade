@@ -1,0 +1,9 @@
+// TEST: private-memo 208: a named range subscripts an array with an unnamed axis
+// `x` has five cells and no axis name; every index of `I` is one of them, so the
+// read cannot fail and `v` is filled where it is bound (gap G415 (c)).
+type I = Idx<5>
+let x = Int64([1, 2, 4, 8, 16]) |> compute
+let v = method_for(range<I>) <@> lambda(i) -> x(i) * 10 + 1
+function f(q: Int64) -> Int64 = v((0 : I)) + v((4 : I)) + q
+let a = f(0)
+// EXPECT: a = 172

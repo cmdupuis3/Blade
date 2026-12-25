@@ -290,7 +290,7 @@ let internal parseVerbArgs (verb: string) (toks: string list) : Result<VerbArgs,
 /// `mark` is the phase-timing sink; the caller owns the stopwatch so the marks
 /// of both halves land on one timeline.
 let private frontEndToIR (filePath: string) (strictPins: bool) (mark: string -> unit)
-        : Result<Blade.IR.IRProgram * Blade.Diagnostics.SourceMap, string> =
+        : Result<Blade.IR.IRProgram * Blade.Diagnostics.SourceMap, Blade.Diagnostics.DriverFailure> =
     // Env-gated compiler perf counters (BLADE_PERF_COUNTERS=1); refreshed
     // here so the gate is live before the front end runs. See
     // docs/plan-compile-speed.md Stage 5.
@@ -307,12 +307,12 @@ let private frontEndToIR (filePath: string) (strictPins: bool) (mark: string -> 
     | Error ds, sm ->
         // A file with a hard error has still EARNED every warning the checker produced before it failed.
         printTypeCheckWarnings useColor (Some sm) false
-        Error (Blade.Diagnostics.Render.renderAll useColor (Some sm) ds)
+        Error (Blade.Diagnostics.DriverFailure.ofDiagnostics useColor (Some sm) ds)
     | Ok (ir, _), sm ->
         // Strict mode fails here, before codegen: the pin suggestions
         // REPLACE their warning twins (which are therefore not printed).
         match strictPinFailure strictPins useColor (Some sm) with
-        | Some rendered -> Error rendered
+        | Some rendered -> Error (Blade.Diagnostics.DriverFailure.ofText rendered)
         | None ->
         printTypeCheckWarnings useColor (Some sm) false
         let validated = IRValidate.validateIR ir
@@ -320,7 +320,7 @@ let private frontEndToIR (filePath: string) (strictPins: bool) (mark: string -> 
         match validated with
         | Error errs ->
             let ds = errs |> List.map IRValidate.diagnosticOfValidationMessage
-            Error (Blade.Diagnostics.Render.renderAll useColor (Some sm) ds)
+            Error (Blade.Diagnostics.DriverFailure.ofDiagnostics useColor (Some sm) ds)
         | Ok ir -> Ok (ir, sm)
 
 /// Print (and drain) the coded warnings the lane that produced the artifact
@@ -335,7 +335,7 @@ let private printEmitterWarnings (useColor: bool) (sm: Blade.Diagnostics.SourceM
 let private cppBackendOfIR (options: Blade.CodeGenState.ProgramEmissionOptions)
                            (ir: Blade.IR.IRProgram) (testName: string) (sm: Blade.Diagnostics.SourceMap)
                            (verbose: bool) (timing: bool) (swAll: System.Diagnostics.Stopwatch)
-                           (mark: string -> unit) : Result<string * string list, string> =
+                           (mark: string -> unit) : Result<string * string list, Blade.Diagnostics.DriverFailure> =
     let useColor = not Console.IsErrorRedirected
     // `options` carries the BLADE_PRIVATE_SPOOL grant ONLY from the verb
     // dispatch (Cli.fs: run / compile / emit / plan); the REPL, notebook, IDE
@@ -350,7 +350,7 @@ let private cppBackendOfIR (options: Blade.CodeGenState.ProgramEmissionOptions)
     // they keep their `#error` guard and their own wording.
     match CodeGen.takeUnhandledIRNodeDiagnostics () with
     | (_ :: _) as ds ->
-        Error (Blade.Diagnostics.Render.renderAll useColor (Some sm) ds)
+        Error (Blade.Diagnostics.DriverFailure.ofDiagnostics useColor (Some sm) ds)
     | [] ->
     // DELIBERATE refusals (BL7004): the same messages the emitted
     // `#error` directives carry, reported as coded diagnostics
@@ -360,7 +360,7 @@ let private cppBackendOfIR (options: Blade.CodeGenState.ProgramEmissionOptions)
     // program whose translation unit is clean.
     match CodeGen.takeCodegenRefusalDiagnostics cppCode with
     | (_ :: _) as ds ->
-        Error (Blade.Diagnostics.Render.renderAll useColor (Some sm) ds)
+        Error (Blade.Diagnostics.DriverFailure.ofDiagnostics useColor (Some sm) ds)
     | [] ->
     mark "post-codegen-scans"
     if timing then
@@ -410,8 +410,10 @@ let compileFile (filePath: string) (verbose: bool) (strictPins: bool) : Result<s
         let testName = Blade.Nullness.fileStem filePath
         let (timing, swAll, mark) = phaseTimers ()
         match frontEndToIR filePath strictPins mark with
-        | Error e -> Error e
-        | Ok (ir, sm) -> cppBackendOfIR Blade.CodeGenState.defaultProgramEmissionOptions ir testName sm verbose timing swAll mark
+        | Error e -> Error e.Text
+        | Ok (ir, sm) ->
+            cppBackendOfIR Blade.CodeGenState.defaultProgramEmissionOptions ir testName sm verbose timing swAll mark
+            |> Result.mapError _.Text
 
 /// What a back end produced for one program: a C++ translation unit (with its
 /// codegen warnings) or the LLVM lane's textual `.ll`.
@@ -428,9 +430,9 @@ type BackendArtifact =
 /// program to the C++ lane unchanged. The lane can therefore only be
 /// all-correct or absent, which is what lets it grow against a byte-pinned
 /// corpus without ever half-compiling anything.
-let private compileArtifactWithUnguarded (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, string> =
+let private compileArtifactWithUnguarded (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, Blade.Diagnostics.DriverFailure> =
     if not (File.Exists filePath) then
-        Error $"File not found: {filePath}"
+        Error (Blade.Diagnostics.DriverFailure.ofText $"File not found: {filePath}")
     else
         let testName = Blade.Nullness.fileStem filePath
         let (timing, swAll, mark) = phaseTimers ()
@@ -466,13 +468,13 @@ let private compileArtifactWithUnguarded (options: Blade.CodeGenState.ProgramEmi
 /// The artifact verbs' pipeline (emit, compile, run) as ONE COMPILE UNIT (TAILCALLS-OFF, StackGuard.compileUnit):
 /// a BL7006 raised out of it, or swallowed by a catch-all inside it (front end, validation, either back end), is
 /// the verb's coded failure instead of an artifact.
-let compileArtifactWith (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, string> =
+let compileArtifactWith (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, Blade.Diagnostics.DriverFailure> =
     Blade.StackGuard.compileUnit (fun () -> compileArtifactWithUnguarded options filePath verbose strictPins) (fun d ->
         let sm = try Some (Blade.Diagnostics.SourceMap.ofSources [ (filePath, File.ReadAllText filePath) ]) with _ -> None
-        Error (Blade.Diagnostics.Render.render (not Console.IsErrorRedirected) sm d))
+        Error (Blade.Diagnostics.DriverFailure.ofDiagnostics (not Console.IsErrorRedirected) sm [ d ]))
 
 /// The default-options spelling: no private-spool grant.
-let compileArtifact (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, string> =
+let compileArtifact (filePath: string) (verbose: bool) (strictPins: bool) : Result<BackendArtifact, Blade.Diagnostics.DriverFailure> =
     compileArtifactWith Blade.CodeGenState.defaultProgramEmissionOptions filePath verbose strictPins
 
 // ---------------------------------------------------------------------------
@@ -560,7 +562,7 @@ let internal backendRejection (failure: BuildFailure) (srcFile: string) : string
 
 /// Render a back-end rejection (see backendRejection) as a BL9002 diagnostic,
 /// keeping the raw log on disk (and on stderr under --verbose).
-let internal reportBackendRejection (firstError: string) (rawLog: string) (srcFile: string) (buildDir: string) (verbose: bool) : string =
+let internal reportBackendRejection (firstError: string) (rawLog: string) (srcFile: string) (buildDir: string) (verbose: bool) : Blade.Diagnostics.DriverFailure =
     let logPath = Path.Combine(buildDir, "backend-errors.log")
     (try File.WriteAllText(logPath, rawLog) with _ -> ())
     let d =
@@ -568,14 +570,13 @@ let internal reportBackendRejection (firstError: string) (rawLog: string) (srcFi
             $"the C++ back end rejected the code Blade generated for this program, which passed type checking: {firstError}"
         |> Blade.Diagnostics.withNote $"generated source kept at {srcFile}; the full compiler log is {logPath} (--verbose prints it)"
     let useColor = not Console.IsErrorRedirected
-    let rendered = Blade.Diagnostics.Render.render useColor None d
-    if verbose then rendered + "\n" + rawLog else rendered
+    let failure = Blade.Diagnostics.DriverFailure.ofDiagnostics useColor None [ d ]
+    if verbose then { failure with Text = failure.Text + "\n" + rawLog } else failure
 
-/// Why `compileInto` failed: the failure text as printed, and whether it is a
-/// back-end rejection (BL9002, `reportBackendRejection`) whose build directory
+/// Why `compileInto` failed, and whether it is a back-end rejection (BL9002, `reportBackendRejection`) whose build directory
 /// must outlive the command because the diagnostic names files in it. A typed
 /// flag (K17), where the text used to be searched for "BL9002".
-type private CompileFailure = { Text: string; KeepBuildDir: bool }
+type private CompileFailure = { Failure: Blade.Diagnostics.DriverFailure; KeepBuildDir: bool }
 
 /// Compile `filePath` inside `buildDir` (a private scratch directory): the
 /// generated source, the runtime headers, and the executable all land there.
@@ -588,7 +589,7 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
     // must not change what is emitted.
     let baseName = Blade.Nullness.fileStem filePath
     match compileArtifactWith options filePath verbose strictPins with
-    | Error e -> Error { Text = e; KeepBuildDir = false }
+    | Error e -> Error { Failure = e; KeepBuildDir = false }
     | Ok (LlvmArtifact ll) ->
         // The LLVM lane's whole back half: write the .ll where the .cpp would
         // have gone, deploy the C shim beside it (the link input), and let
@@ -599,7 +600,7 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
         if verbose then
             eprintfn "[Emit] %s" llFile
         match Build.compileLlvmProgram llFile buildDir with
-        | Error e -> Error { Text = $"Compilation failed:\n{BuildFailure.text e}"; KeepBuildDir = false }
+        | Error e -> Error { Failure = Blade.Diagnostics.DriverFailure.ofText $"Compilation failed:\n{BuildFailure.text e}"; KeepBuildDir = false }
         | Ok exePath -> Ok exePath
     | Ok (CppArtifact (cppCode, _warnings)) ->
         // Infer backend from generated source: device kernels -> .cu + nvcc.
@@ -637,8 +638,8 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
                 |> List.choose id
                 |> List.tryPick (fun f -> backendRejection e f |> Option.map (fun first -> (first, f)))
             match rejectedIn with
-            | Some (first, f) -> Error { Text = reportBackendRejection first (BuildFailure.text e) f buildDir verbose; KeepBuildDir = true }
-            | None -> Error { Text = $"Compilation failed:\n{BuildFailure.text e}"; KeepBuildDir = false }
+            | Some (first, f) -> Error { Failure = reportBackendRejection first (BuildFailure.text e) f buildDir verbose; KeepBuildDir = true }
+            | None -> Error { Failure = Blade.Diagnostics.DriverFailure.ofText $"Compilation failed:\n{BuildFailure.text e}"; KeepBuildDir = false }
         | Ok exePath -> Ok exePath
 
 
@@ -650,8 +651,8 @@ let private compileInto (options: Blade.CodeGenState.ProgramEmissionOptions) (fi
 /// directory is removed afterwards unless `verbose` (kept for inspection, and
 /// named) or the back end rejected the generated code (BL9002 names files in
 /// it).
-let compileToExeWith (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (outputPath: string option) (verbose: bool) (strictPins: bool) : Result<string, string> =
-    if not (File.Exists filePath) then Error $"File not found: {filePath}"
+let compileToExeWith (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (outputPath: string option) (verbose: bool) (strictPins: bool) : Result<string, Blade.Diagnostics.DriverFailure> =
+    if not (File.Exists filePath) then Error (Blade.Diagnostics.DriverFailure.ofText $"File not found: {filePath}")
     else
     let buildDir = freshBuildDir filePath
     let result =
@@ -677,18 +678,19 @@ let compileToExeWith (options: Blade.CodeGenState.ProgramEmissionOptions) (fileP
                 if verbose then
                     eprintfn "[Compile] %s" dest
                 Ok dest
-            with ex -> Error { Text = $"Failed to place the executable at {dest}: {ex.Message}"; KeepBuildDir = false }
+            with ex -> Error { Failure = Blade.Diagnostics.DriverFailure.ofText $"Failed to place the executable at {dest}: {ex.Message}"; KeepBuildDir = false }
     match result with
     | Error f when f.KeepBuildDir -> ()
     | _ ->
         if verbose then eprintfn "[Build] kept %s" buildDir
         else removeBuildDir buildDir
-    result |> Result.mapError _.Text
+    result |> Result.mapError _.Failure
 
 /// The default-options spelling (no private-spool grant): the REPL, the
 /// notebook / IDE render lanes and the test helpers come through here.
 let compileToExe (filePath: string) (outputPath: string option) (verbose: bool) (strictPins: bool) : Result<string, string> =
     compileToExeWith Blade.CodeGenState.defaultProgramEmissionOptions filePath outputPath verbose strictPins
+    |> Result.mapError _.Text
 
 /// One stderr line naming an OS-level crash of the compiled program
 /// (Build.describeCrashExit); the exit code itself is passed through unchanged.
@@ -730,7 +732,7 @@ let runFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: stri
             match compileInto options filePath buildDir verbose strictPins with
             | Error f ->
                 if f.KeepBuildDir then keep <- true
-                reportFailure f.Text
+                reportFailure f.Failure.Text
             | Ok exePath ->
                 let ran =
                     match mpiRanks with
@@ -805,24 +807,34 @@ module ReplTypes = Blade.ReplSession.ReplTypes
 
 /// The g++ fallback lane, handed to the engine because `compileToExe` sits on
 /// top of Build.fs and is unreachable from a file that compiles this early.
-/// The two failure messages are composed exactly as the REPL has always
-/// printed them, so the caller only has to add `[snippet not kept]`.
+/// A refusal keeps its diagnostics (gap G994); the other failures are composed
+/// exactly as the REPL has always printed them, so the caller only has to add
+/// `[snippet not kept]`.
+let private compileForSession (srcPath: string) : Result<string, Blade.Diagnostics.DriverFailure> =
+    // A code generator's refusal may arrive as an exception, which the verbs
+    // leave to `Cli.dispatch`. A session has no such boundary.
+    try compileToExeWith Blade.CodeGenState.defaultProgramEmissionOptions srcPath None false false
+    with ex ->
+        let d = Blade.Lowering.funnelDiagnosticIn "code generation" "BL2011" ex
+        let sm = try Some (Blade.Diagnostics.SourceMap.ofSources [ (srcPath, File.ReadAllText srcPath) ]) with _ -> None
+        Error (Blade.Diagnostics.DriverFailure.ofDiagnostics false sm [ d ])
+
 /// The RENDER lane's two halves (IdeServe's `render` command): build a source
 /// into an executable and hand back its PATH, and run an executable already
 /// built. Split apart because the whole point of that lane is to do the second
 /// WITHOUT the first -- a camera change re-runs a binary it compiled once.
 let internal renderCompileLane (srcPath: string) : Result<string, string> =
-    compileToExe srcPath None false false
+    compileForSession srcPath |> Result.mapError _.Text
 
 let internal renderRunLane (cwd: string) (exeFile: string) : Result<int * string * string, string> =
     runExeIn cwd exeFile
 
-let internal compiledReplLane (srcPath: string) (cwd: string) : Result<int * string * string, string> =
-    match compileToExe srcPath None false false with
+let internal compiledReplLane (srcPath: string) (cwd: string) : Result<int * string * string, Blade.Diagnostics.DriverFailure> =
+    match compileForSession srcPath with
     | Error e -> Error e
     | Ok exePath ->
         match runExeIn cwd exePath with
-        | Error e -> Error $"Runtime error: {e}"
+        | Error e -> Error (Blade.Diagnostics.DriverFailure.ofText $"Runtime error: {e}")
         | Ok triple -> Ok triple
 
 let replLoop () : int =
@@ -854,8 +866,8 @@ let replLoop () : int =
         let useColor = not Console.IsErrorRedirected
         engine.NextTransients <- (if transient.IsSome then Set.singleton current.Index else Set.empty)
         match engine.EvalCandidate(candidate, targetName, None, eprintfn "%s", [ current ]) with
-        | RS.CandidateRejected (ds, sm) ->
-            // Front-end / validate rejection: same diagnostics as compileToExe's Error arm.
+        | RS.CandidateRejected (_, ds, sm) ->
+            // The same diagnostics as compileToExe's Error arm.
             eprintfn "%s" (Blade.Diagnostics.Render.renderAll useColor (Some sm) ds)
             eprintfn "[snippet not kept]"
             None
@@ -1467,7 +1479,7 @@ let checkFile (filePath: string) (strictPins: bool) : int =
 /// the BLADE_LLVM lane took the program.
 let emitFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: string) (outputPath: string option) (verbose: bool) (strictPins: bool) : int =
     match compileArtifactWith options filePath verbose strictPins with
-    | Error e -> reportFailure e
+    | Error e -> reportFailure e.Text
     | Ok artifact ->
         let text = match artifact with CppArtifact (src, _) -> src | LlvmArtifact ll -> ll
         match outputPath with

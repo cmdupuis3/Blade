@@ -202,7 +202,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
 
     let isNumericScalar (t: IRType) : bool =
         match t with
-        | AnyPrimElem (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETBool | ETComplex64 | ETComplex128) -> true
+        | AnyPrimElem (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETBool | ETComplex64 | ETComplex128) -> true
         | _ -> false
     // The guard's other arm: never read (the nest is empty), but typed like S.
     let zeroOf (t: IRType) : IRExpr option =

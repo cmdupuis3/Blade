@@ -336,7 +336,8 @@ let private zeroOf (et: ElemType) : ZVal option =
     | ETFloat32 | ETFloat64 -> Some (ZF (0.0, et))
     | ETComplex64 | ETComplex128 -> Some (ZC (0.0, 0.0, et))
     | ETBool -> Some (ZB false)
-    | ETUnit | ETString -> None
+    // (Nat: this evaluation is signed, so it declines)
+    | ETUnit | ETString | ETNat32 | ETNat64 -> None
 
 let private posZero (x: float) = System.BitConverter.DoubleToInt64Bits x = 0L
 

@@ -64,7 +64,7 @@ exception PrintUnsupported of string
 /// Everything else (ETUnit) falls through to no output.
 let private isPrintableScalarEt (et: ElemType) : bool =
     match et with
-    | ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool
+    | ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool
     | ETComplex64 | ETComplex128 | ETString -> true
     | ETUnit -> false
 
@@ -100,6 +100,8 @@ let private formatScalar (name: string) (et: ElemType) (v: Value) : string =
         | VFloat32 f -> formatFloat15 (float f)
         | VInt n -> formatFloat15 (float n)
         | VInt32 n -> formatFloat15 (float n)
+        | VNat32 n -> formatFloat15 (float n)
+        | VNat64 n -> formatFloat15 (float n)
         | _ -> bad ()
     | ETFloat32 ->
         match v with
@@ -107,11 +109,21 @@ let private formatScalar (name: string) (et: ElemType) (v: Value) : string =
         | VFloat f -> formatFloat32 (float32 f)
         | VInt n -> formatFloat32 (float32 n)
         | VInt32 n -> formatFloat32 (float32 n)
+        | VNat32 n -> formatFloat32 (float32 n)
+        | VNat64 n -> formatFloat32 (float32 n)
         | _ -> bad ()
     | ETInt64 ->
         match v with
         | VInt n -> formatInt64 n
         | VInt32 n -> formatInt64 (int64 n)
+        | VNat32 n -> formatInt64 (int64 n)
+        | VNat64 n -> formatInt64 (int64 n)
+        | _ -> bad ()
+    | ETNat32 | ETNat64 ->
+        match v with
+        | VNat32 n -> formatNat (uint64 n)
+        | VNat64 n -> formatNat n
+        | VInt n -> formatNat (if et = ETNat32 then uint64 (uint32 n) else uint64 n)
         | _ -> bad ()
     | ETInt32 ->
         match v with
@@ -142,6 +154,8 @@ let private formatScalar (name: string) (et: ElemType) (v: Value) : string =
         | VFloat32 f -> fc (float f) 0.0
         | VInt n -> fc (float n) 0.0
         | VInt32 n -> fc (float n) 0.0
+        | VNat32 n -> fc (float n) 0.0
+        | VNat64 n -> fc (float n) 0.0
         | _ -> bad ()
     // ETUnit is never a printable scalar (skipped before reaching here).
     | ETUnit -> bad ()

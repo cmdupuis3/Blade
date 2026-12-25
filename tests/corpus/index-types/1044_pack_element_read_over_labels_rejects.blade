@@ -1,0 +1,10 @@
+// TEST: A Pack Or A Static Function That Subscripts Over Labels (rejects)
+// Gap G756: neither is checked at each call's arrays, so neither can look a label up. Both read
+// a position.
+// ERROR: BL4003
+type R = EnumIdx<[2, 0, 1]>
+let w: Array<Int64 like R> = [10, 20, 40]
+function firsts(P: Poly<T^1>) = P[0](0)
+static function head(x: T^1) -> T^0 = x(0)
+let a = firsts(w, w)
+let b = head(w)

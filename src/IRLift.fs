@@ -1475,6 +1475,12 @@ let rec private hoistFoldedOperands (builder: IRBuilder) (comp: IRExpr) : (IRId 
         (binds, (if binds.IsEmpty then comp else IRFunctorMap (f, c')))
     | IRFusion (a, b) -> both a b IRFusion
     | IRParallel (a, b, x) -> both a b (fun (a', b') -> IRParallel (a', b', x))
+    // (an operand of an operand was hoisted here already, as in
+    // `reduce(Int64(mask(xs + 1.0, p)), (+))`: the operand stage starts with it)
+    | IRLet _ ->
+        let (outer, tail) = peelLetChain comp
+        let (binds, tail') = hoistFoldedOperands builder tail
+        if binds.IsEmpty then ([], comp) else (outer @ binds, tail')
     | _ -> ([], comp)
 
 let private refuseFoldRebindingItsOperand (lc: LiftContext) (operands: IRExpr list) (kernelAndSeed: IRExpr list) : unit =
@@ -1489,6 +1495,44 @@ let private refuseFoldRebindingItsOperand (lc: LiftContext) (operands: IRExpr li
         if operands |> List.exists (reads x) && kernelAndSeed |> List.exists (assignsWhole x) then
             refuseRebinding lc x kernelAndSeed (fun name ->
                 $"by a callable a fold runs while it traverses `{name}` (its kernel, its seed, or a kernel of the computation it folds): the fold traverses the storage `{name}` held when the fold began, which no lane can keep while the rebinding runs inside the traversal")
+
+/// `s.v(i) op= w` STORES INTO THE CELL IT READ (formalism 2.4). A `w` that may
+/// rebind the field holding the array, or the struct whole, leaves that cell in the
+/// old array while the store names the new one (gap G799; it read the old array and
+/// stored into the new). An array NAMED by a variable is kept by the checker, in a
+/// let the store goes through (TypeCheckInfer's `mayBeRebound`); one held by a field
+/// is not, and no lane-safe `let` holds an array name (`holdsUnbindableArrayName`),
+/// so the shape is refused. The parser gives a compound assignment and its operator
+/// ONE span, which a written-out `s.v(i) = s.v(i) + w` never has: that one reads and
+/// stores where it says so.
+let private refuseCompoundRebindingItsArray (lc: LiftContext) (assign: IRExpr) : unit =
+    match assign with
+    | IRAssignAt (IRIndex (arr, _, _), IRBinOp (_, _, _, v, opLoc), loc)
+            when loc.Span.StartLine > 0 && loc.Span = opLoc.Span ->
+        // WALKER: spine -- an array target's name and field path; default None = "no named array", safe because a computed base is evaluated once and names nothing a rebinding could change
+        let rec fieldPath (e: IRExpr) =
+            match e with
+            | IRVar (id, _) -> Some (id, [])
+            | IRFieldAccess (o, f) -> fieldPath o |> Option.map (fun (id, path) -> (id, path @ [ f ]))
+            | IRIndex (a, _, _) -> fieldPath a
+            | _ -> None
+        (match fieldPath arr with
+         | None -> ()
+         | Some (root, path) ->
+             let rebinds (n: IRExpr) =
+                 match n with
+                 | IRAssign (IRVar (id, _), _) -> id = root
+                 | IRAssign (IRFieldAccess _ as t, _) ->
+                     (match fieldPath t with
+                      | Some (id, p) -> id = root && p.Length <= path.Length && List.take p.Length path = p
+                      | None -> false)
+                 | _ -> false
+             // a call the walk cannot read counts only when the module rebinds the
+             // name whole somewhere (a field store alone does not say which field)
+             if lc.Rebindable root && lc.Reaches rebinds (lc.WholeRebound root) v then
+                 refuseRebinding lc root [ v ] (fun name ->
+                     $"in the value of a compound assignment to a cell of `{name}`: the cell is read before that value runs and stored after it, so it would be read from one array and stored into another"))
+    | _ -> ()
 
 /// THE TRAVERSAL SNAPSHOT (the reviewer's third pass, T3). An operation that
 /// traverses an ARRAY NAME while running a callable of the program -- a sort
@@ -1607,7 +1651,10 @@ and private pinAll (lc: LiftContext) (es: IRExpr list) : (IRId * IRType * IRExpr
 /// left, so a bound residual counts as a later hoisted value for the ones
 /// before it. When nothing is bound the answer is the plain concatenation the
 /// lift always produced.
-let orderLiftedSiblings (lc: LiftContext) (children: ((IRId * IRType * IRExpr) list * IRExpr) list) : (IRId * IRType * IRExpr) list * IRExpr list =
+///
+/// `pinEvery`: the node is about to be rebuilt in another order, so every
+/// residual that is not `isOrderStable` is bound, the last one included.
+let private orderLiftedSiblingsWith (pinEvery: bool) (lc: LiftContext) (children: ((IRId * IRType * IRExpr) list * IRExpr) list) : (IRId * IRType * IRExpr) list * IRExpr list =
     // per operand: does an EARLIER residual hold an array name no `let` can
     // hold? Then a writing residual must not be moved ahead of it (a whole
     // rebinding would be read before the name), and stays in place.
@@ -1630,7 +1677,7 @@ let orderLiftedSiblings (lc: LiftContext) (children: ((IRId * IRType * IRExpr) l
                 writingAfter
                 || (pin && lc.MayWrite residual)
                 || binds |> List.exists (fun (_, _, v) -> lc.MayWrite v)
-            ((pin, writingAfter, isHeld) :: decisions, bindsAfter', writingAfter')) (List.zip children unbindableBefore) ([], false, false)
+            ((pin, writingAfter, isHeld) :: decisions, bindsAfter', writingAfter')) (List.zip children unbindableBefore) ([], pinEvery, pinEvery)
     // the two shapes no lane can order (LEAD.md L20) are refused, only where
     // an unbindable array name precedes something
     if unbindableBefore |> List.exists id then
@@ -1658,6 +1705,10 @@ let orderLiftedSiblings (lc: LiftContext) (children: ((IRId * IRType * IRExpr) l
             (accB @ binds @ b, accE @ [r])
         else (accB @ binds, accE @ [residual])) ([], [])
 
+/// Operands in source order, evaluated in it.
+let orderLiftedSiblings (lc: LiftContext) (children: ((IRId * IRType * IRExpr) list * IRExpr) list) : (IRId * IRType * IRExpr) list * IRExpr list =
+    orderLiftedSiblingsWith false lc children
+
 /// Two operands through `orderLiftedSiblings`.
 let private orderPair (lc: LiftContext) (x: (IRId * IRType * IRExpr) list * IRExpr) (y: (IRId * IRType * IRExpr) list * IRExpr) : (IRId * IRType * IRExpr) list * IRExpr * IRExpr =
     match orderLiftedSiblings lc [ x; y ] with
@@ -1665,8 +1716,8 @@ let private orderPair (lc: LiftContext) (x: (IRId * IRType * IRExpr) list * IREx
     | _ -> Blade.Failure.unreachable "inline-forms lift" "orderPair: two operands in, two out"
 
 /// EVALUATE ONCE (decision-6 round, lane i). The C++ lane's materializers of
-/// mask, sort, unique, intersect, union, join, stack and transpose spell an
-/// operand's text at every use (its extents, its data, once per cell), so an
+/// mask, sort, unique, intersect, union, join, stack, transpose and decompact (gap
+/// G985) spell an operand's text at every use (its extents, its data, once per cell), so an
 /// operand that CALLS ran once per spelling there and once in the interpreter
 /// and the LLVM lane: a writing call wrote several times (`join(bumpa(cnt),
 /// ..)` left cnt = [3] where the interpreter left [1]). Such an operand -- not
@@ -2050,7 +2101,10 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let (binds, aFinal) = bindEvaluatedOperand lc (liftChildIncludingArrayLit builder a')
         wrapLets binds (IRUnique aFinal)
     | IRGroupBy (v, k) -> IRGroupBy (liftExpr lc v, liftExpr lc k)
-    | IRGroupKeys ks -> IRGroupKeys (List.map (liftExpr lc) ks)
+    // A key array written in place is read by name in the emitted passes, so it is bound first (gap G1051).
+    | IRGroupKeys ks ->
+        let (binds, ks') = ks |> List.map (liftExpr lc >> liftChildIncludingArrayLit builder >> bindEvaluatedOperand lc) |> orderLiftedSiblings lc
+        wrapLets binds (IRGroupKeys ks')
     | IRSegments _ -> expr
     | IRUngroup (g, src) -> IRUngroup (liftExpr lc g, src)
     | IRUngroupRows (rows, offs, src) -> IRUngroupRows (List.map (liftExpr lc) rows, offs, src)
@@ -2153,7 +2207,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         wrapLets binds (IRTranspose (arrFinal, d1, d2))
     | IRDecompact (arr, d) ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = liftChild builder arr'
+        let (binds, arrFinal) = bindEvaluatedOperand lc (liftChild builder arr')
         wrapLets binds (IRDecompact (arrFinal, d))
     | IRHaloUnhash (w, o) ->
         // Scalar coordinate read; the window is a param var -- nothing to lift.
@@ -2220,11 +2274,11 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
     // position; only the wrapped form fell through.
     | IRArrayNegate arr ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = liftChildIncludingLoopApp builder arr'
+        let (binds, arrFinal) = bindEvaluatedOperand lc (liftChildIncludingLoopApp builder arr')
         wrapLets binds (IRArrayNegate arrFinal)
     | IRArrayConjugate arr ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = liftChildIncludingLoopApp builder arr'
+        let (binds, arrFinal) = bindEvaluatedOperand lc (liftChildIncludingLoopApp builder arr')
         wrapLets binds (IRArrayConjugate arrFinal)
     | IRReverse (arr, d) ->
         let arr' = liftExpr lc arr
@@ -2497,10 +2551,20 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         // Fields are evaluated in their written order: an earlier field that
         // may write is bound before a later one's hoisted lets (the sibling
         // order).
+        //
+        // The back ends take a literal in DECLARATION order, so one written in
+        // another order is put into it here, after every field whose place could
+        // be told is bound in its written place (G767).
         let flds' = flds |> List.map (fun (fn, fe) -> (fn, liftExpr lc fe))
-        let (binds, valuesLifted) =
-            flds' |> List.map (fun (_, fe) -> liftChildIncludingArrayLit builder fe |> bindStageOperand builder true) |> orderLiftedSiblings lc
-        wrapLets binds (IRStructLit (n, List.zip (List.map fst flds') valuesLifted))
+        let lifted = flds' |> List.map (fun (_, fe) -> liftChildIncludingArrayLit builder fe |> bindStageOperand builder true)
+        let names = List.map fst flds'
+        let declared = IR.tryLookupStructFieldsByName n |> Option.map (List.map fst) |> Option.defaultValue names
+        let reordered = declared <> names
+        let placeTold = lifted |> List.filter (fun (b, v) -> not b.IsEmpty || not (isOrderStable lc v)) |> List.length
+        let (binds, valuesLifted) = orderLiftedSiblingsWith (reordered && placeTold > 1) lc lifted
+        let values = List.zip names valuesLifted
+        let values = if reordered then declared |> List.map (fun d -> values |> List.find (fst >> (=) d)) else values
+        wrapLets binds (IRStructLit (n, values))
     // An array select with a bracket literal in an arm (gap G631).
     | SelectIntoBuffer lc filled -> liftExpr lc filled
     | IRIf (c, t, e) ->
@@ -2557,6 +2621,17 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let (la, fa) = peelLetChain (liftExpr lc a)
         let (lb, fb) = peelLetChain (liftExpr lc b)
         wrapLets (la @ lb) (IRFusion (fa, fb))
+    // Over arrays both sides run whole (formalism 10.4), so the lets an inline operand
+    // hoisted (`(method_for([x, y]) <@> f) <|> b`) go above the choice, as a join's do:
+    // no lane reads a side that is a let chain (gap G826). A right side whose own lets
+    // may write runs them after the left side, which is computed first.
+    | IRChoice (a, b) when (match stripUnits (typeOf expr) with ArrayElem _ -> true | _ -> false) ->
+        let (la, fa) = peelLetChain (liftExpr lc a)
+        let (lb, fb) = peelLetChain (liftExpr lc b)
+        if lb |> List.exists (fun (_, _, v) -> lc.MayWrite v) && not (fa.IsIRVar || fa.IsIRParam) then
+            let id, ty = builder.FreshId(), typeOf expr
+            wrapLets (la @ [ (id, ty, (match fa with IRCompute _ -> fa | _ -> IRCompute fa)) ] @ lb) (IRChoice (IRVar (id, ty), fb))
+        else wrapLets (la @ lb) (IRChoice (fa, fb))
     | IRChoice (a, b) -> IRChoice (liftExpr lc a, liftExpr lc b)
     | IRFallback (a, b) -> IRFallback (liftExpr lc a, liftExpr lc b)
     | IRArrayProduct (a, b) -> IRArrayProduct (liftExpr lc a, liftExpr lc b)
@@ -2582,12 +2657,12 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
     | IRPolyIndex (p, i) -> IRPolyIndex (liftExpr lc p, liftExpr lc i)
     | IRPolyTail (p, drop) -> IRPolyTail (liftExpr lc p, drop)
     | IRRaggedLookup l -> IRRaggedLookup (liftExpr lc l)
-    | IRCompoundMask mk -> IRCompoundMask (liftExpr lc mk)
-    | IRCompoundProject (parent, plen) -> IRCompoundProject (liftExpr lc parent, plen)
+    | IRCompoundMask (mk, axes) -> IRCompoundMask (liftExpr lc mk, axes)
+    | IRCompoundProject (parent, plen, axes) -> IRCompoundProject (liftExpr lc parent, plen, axes)
     | IRSparseKeys (SkRuntime keys) -> IRSparseKeys (SkRuntime (liftExpr lc keys))
     | IRSparseKeys (SkStatic _) | IRSparseKeys (SkDomain _) -> expr
     // Only the base extent can hold a liftable inline form; the level list is data.
-    | IROrbitClass (levels, n, baseTag) -> IROrbitClass (levels, liftExpr lc n, baseTag)
+    | IROrbitClass (levels, n, axis) -> IROrbitClass (levels, liftExpr lc n, axis)
     // A WHOLE-ARRAY assignment whose right-hand side is an allocating form
     // (an array literal, a statement-shaped node, an elementwise or combinator
     // computation) has no expression rendering: `a = [3.0, x]` reached the
@@ -2602,6 +2677,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
     // `let`.
     // (a whole ROW's store too: its cells are copied, so its value needs a name)
     | IRAssign (target, v) when (match target with LVVar _ -> true | _ -> (rowStoreOf target).IsSome) ->
+        refuseCompoundRebindingItsArray lc expr
         let v' = liftExpr lc v
         let (peeled, inner) = peelLetChain v'
         let arrayTyped = (match typeOf inner with ArrayElem _ -> true | _ -> false)
@@ -2639,6 +2715,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         elif arrayTyped then withAssignParts expr (target, v')
         else storeScalar lc expr target v'
     | IRAssign (target, v) when (match typeOf v with ArrayElem _ -> false | _ -> true) ->
+        refuseCompoundRebindingItsArray lc expr
         storeScalar lc expr target (liftExpr lc v)
     | IRAssignAt (t, v, loc) -> IRAssignAt (t, liftExpr lc v, loc)
     | IRBeginPoolScope _ -> expr
@@ -3281,6 +3358,59 @@ let arrayWrapperArmOf (dv: DeferredView) (e: IRExpr) : IRExpr option =
          | _, IRChoice (l, r) when not (leafIsComputation l || leafIsComputation r) -> Some w
          | _ -> None)
     | _ -> None
+
+/// WHERE A GUARD'S FALSE SIDE IS KNOWN WITHOUT RUNNING ITS BODY (formalism 10.4,
+/// gap G790): the array type and the length of each axis, for a dense or packed
+/// (symmetric, antisymmetric, Hermitian) array of numbers or Bools whose extents are
+/// all literals. Such a guard runs its body only where its condition holds. None: the
+/// body has to run to tell the shape of the zeros.
+let staticGuardShape (t: IRType) : (IRArrayType * int64 list) option =
+    match stripUnits t with
+    | ArrayElem at when not at.IsVirtual && not at.IndexTypes.IsEmpty ->
+        let axes =
+            at.IndexTypes |> List.map (fun ix ->
+                match ix.Extent with
+                | IRLit (IRLitInt n) when n > 0L && ix.IxKind = IxKPlain && ix.Dependencies.IsEmpty
+                                          && (match ix.Symmetry with
+                                              | SymNone -> ix.Rank = 1
+                                              | SymSymmetric | SymAntisymmetric | SymHermitian -> (productFrameFactorsOf ix).IsNone
+                                              | SymWreath -> false) ->
+                    Some (List.replicate ix.Rank n)
+                | _ -> None)
+        let number =
+            match stripUnits at.ElemType with
+            | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool | ETComplex128 | ETComplex64) -> true
+            | _ -> false
+        if number && axes |> List.forall Option.isSome then Some (at, axes |> List.collect Option.get) else None
+    | _ -> None
+
+/// The deferred names the evaluation of a guard's body forces under their own
+/// names: the operands of the maps it computes and what its other forms read, not
+/// a map it computes itself (a copy). No lane's print list follows the condition,
+/// so they are forced whether it holds or not, as the operands of a guard over one
+/// map are. `valueOf` answers a deferred name's computation.
+let guardNamedInputs (valueOf: IRId -> IRExpr option) (body: IRExpr) : IRId list =
+    let rec reads (e: IRExpr) : IRId list =
+        StackGuard.check "guard inputs" Blade.Ast.noSpan
+        match e with
+        | IRVar (id, _) -> if (valueOf id).IsSome then [ id ] else []
+        | e -> let (ExprShape (kids, _)) = e in kids |> List.collect reads
+    // WALKER: spine -- the maps the body computes, through choices, stages, guards, lets and deferred names; default `reads` = every deferred name in the node, safe because forcing one early only evaluates it where the body would
+    let rec go (seen: Set<IRId>) (e: IRExpr) : IRId list =
+        StackGuard.check "guard inputs" Blade.Ast.noSpan
+        match e with
+        | IRCompute x | IRFunctorMap (_, x) -> go seen x
+        | IRGuard (c, x) -> reads c @ go seen x
+        | IRChoice (a, b) | IRFallback (a, b) -> go seen a @ go seen b
+        | IRLet (_, v, x) -> go seen v @ go seen x
+        | IRVar (id, _) ->
+            (match valueOf id with
+             | Some v when not (seen.Contains id) -> go (seen.Add id) v
+             | _ -> [])
+        | IRApplyCombinator info -> info.Arrays |> List.collect reads
+        | IRComposeApply info -> info.InputArrays |> List.collect reads
+        | e -> reads e
+    go Set.empty body |> List.distinct
 
 /// THE member-ordered `if` judgment (gap G59): an arm, through nested `if`s,
 /// is a non-deferred tuple holding such a member, or is itself an explicit
