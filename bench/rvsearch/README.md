@@ -46,14 +46,16 @@ compared between the two programs only.
 ## Known limits
 
 - **Not benchmarked.** The timings the programs print are not a comparison. In single
-  untuned runs Blade was much slower, nearly all of it in step 1. The generated C++
-  allocates the 3 x 3 and 4 x 4 matrices of each epoch on the heap, where the Fortran uses
-  fixed local arrays; that is the first suspect, not yet measured.
+  untuned runs of 22 Dec 2026 Blade was much slower, nearly all of it in step 1. The first
+  suspect was that the 3 x 3 and 4 x 4 matrices of each epoch were allocated on the heap,
+  where the Fortran uses fixed local arrays. Since 25 Dec the compiler keeps most of them on
+  the stack; the 3 x 3 result of `precision` is still allocated at every epoch. The effect
+  on the time has not been measured.
 - The noise is fitted with no planet in the model, so it absorbs part of the signal (z0
   drops from 74.0 to 39.8). Refitting with the candidate included is the usual cure.
 - One planet, circular orbit, one instrument. The false-alarm bound treats the fitted noise
   as known.
 - Sizes are compile-time constants: change every `SIZE` line in both programs together.
 - `Point` in `rvsearch.blade` uses a plain index where the named one (`Par`) would read
-  better: a cast `Int64(i)` of an index over an `EnumIdx` passes `blade check` and is then
-  rejected by g++ (BL9002).
+  better. The search needs the position of each coordinate, to address its random numbers,
+  and a label of `Par` is text: `Int64(i)` of one is refused (BL3019).
