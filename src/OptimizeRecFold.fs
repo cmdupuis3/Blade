@@ -305,8 +305,7 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRExpr.IRVar.id", ChRef; "IRExpr.IRVar.ty", ChType; "IRExpr.IRParam.idx", ChParam; "IRExpr.IRParam.ty", ChType;
       "IRExpr.IRBinOp.Item3", ChChild; "IRExpr.IRBinOp.Item4", ChChild; "IRExpr.IRUnaryOp.Item2", ChChild;
       "IRExpr.IRArrayLit.Item1", ChChild; "IRExpr.IRArrayLit.Item2", ChType; "IRExpr.IRIndex.array", ChChild;
-      "IRExpr.IRIndex.index", ChChild; "IRExpr.IRIndex.identity", ChInert; "IRExpr.IRSlice.array", ChChild;
-      "IRExpr.IRSlice.dim", ChInert; "IRExpr.IRSlice.start", ChChild; "IRExpr.IRSlice.stop", ChChild;
+      "IRExpr.IRIndex.index", ChChild; "IRExpr.IRIndex.identity", ChInert;
       "IRExpr.IRCurry.array", ChChild; "IRExpr.IRCurry.index", ChChild; "IRExpr.IRCurry.resultRank", ChInert;
       "IRExpr.IRAppAt.func", ChChild; "IRExpr.IRAppAt.args", ChChild; "IRExpr.IRAppAt.retType", ChType;
       "IRExpr.IRTuple.Item", ChChild; "IRExpr.IRComplex.re", ChChild; "IRExpr.IRComplex.im", ChChild;
@@ -355,8 +354,7 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRExpr.IRArrayConjugate.array", ChChild; "IRExpr.IRReverse.array", ChChild; "IRExpr.IRReverse.dim", ChInert;
       "IRExpr.IRShift.array", ChChild; "IRExpr.IRShift.dim", ChInert; "IRExpr.IRShift.offset", ChChild;
       "IRExpr.IRShift.boundary", ChContainer; "IRExpr.IRDiag.array", ChChild; "IRExpr.IRJoin.arrays", ChChild;
-      "IRExpr.IRJoin.dim", ChInert; "IRExpr.IRSubset.array", ChChild; "IRExpr.IRSubset.dim", ChInert;
-      "IRExpr.IRSubset.start", ChChild; "IRExpr.IRSubset.length", ChChild; "IRExpr.IRRange.Item1", ChType;
+      "IRExpr.IRJoin.dim", ChInert; "IRExpr.IRRange.Item1", ChType;
       "IRExpr.IRRange.offset", ChChild; "IRExpr.IRVirtualReverse.Item", ChType; "IRExpr.IRHaloUnhash.window", ChChild;
       "IRExpr.IRArity.resolved", ChInert; "IRExpr.IRZero.ty", ChType; "IRExpr.IRUnseededSeed.baseSeed", ChChild;
       "IRExpr.IRUnseededSeed.ty", ChType; "IRExpr.IRNonEmptySeed.seed", ChChild;
@@ -431,6 +429,10 @@ let recFoldConstructorTable : (string * RecFoldChannel) list =
       "IRCallable.Parallelism", ChInert; "IRCallable.CudaBlockSize", ChInert; "IRCallable.Captures", ChContainer;
       // IRParam
       "IRParam.Type", ChCallable; "IRParam.Index", ChInert; "IRParam.VarId", ChBinder;
+      // (the lengths a written type states: numbers and tuple positions)
+      "IRParam.Stated", ChInert;
+      // StatedLength
+      "StatedLength.Path", ChInert; "StatedLength.Axis", ChInert;
       // CaptureInfo
       "CaptureInfo.Id", ChCallable; "CaptureInfo.Type", ChCallable;
       // IRBinding

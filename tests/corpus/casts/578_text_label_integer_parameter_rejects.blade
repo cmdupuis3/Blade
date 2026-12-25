@@ -1,0 +1,7 @@
+// TEST: A text label at an integer kernel parameter (rejects)
+// ERROR: BL3001
+// ERROR-CONTAINS: expected Int64, got (String)<P>
+// An integer parameter observes the written value (formalism 3.10), which is
+// text. Every lane handed the kernel the position and returned [0, 2].
+type P = EnumIdx<["a", "b"]>
+let y = method_for(range<P>) <@> lambda(n: Int64) -> n * 2 |> compute

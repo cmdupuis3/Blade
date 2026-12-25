@@ -59,7 +59,7 @@ open System.Threading.Tasks
 // ---------------------------------------------------------------------------
 
 /// The helper's file name. A native exe both places it can be found.
-let private helperLeaf = if OperatingSystem.IsWindows() then "gr-render.exe" else "gr-render"
+let internal helperLeaf = if OperatingSystem.IsWindows() then "gr-render.exe" else "gr-render"
 
 /// Platform-arch stamp for the PREBUILT artifact naming convention, e.g.
 /// `win32-x64`, `linux-x64`, `darwin-arm64`. Deliberately spelled the way

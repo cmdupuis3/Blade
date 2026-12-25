@@ -1,0 +1,17 @@
+// TEST: module bindings a function reads, spelled like C library functions
+// The function puts their declarations at file scope, where `double gamma;`
+// redeclared glibc's `gamma(double)` (a g++ rejection, BL9002, on Linux).
+let gamma: Float64 = 6.0
+let hypot: Float64 = 2.0
+let y1: Float64 = 5.0
+let index: Int64 = 4
+function f(x: Float64) -> Float64 = x * gamma + hypot + y1
+function g(k: Int64) -> Int64 = k + index
+let r = f(2.0)
+let s = g(1)
+// EXPECT: gamma = 6.0
+// EXPECT: hypot = 2.0
+// EXPECT: y1 = 5.0
+// EXPECT: index = 4
+// EXPECT: r = 19.0
+// EXPECT: s = 5

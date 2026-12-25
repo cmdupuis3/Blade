@@ -1,0 +1,28 @@
+// TEST: A cell of a match or a block of ragged rows, and a chosen row bound to a name
+// Gap G656: each arm reads its own cell against its own row's length; a choice
+// of rows bound to a name keeps the length (it was declared as a bare pointer).
+let u: Array<Float64 like Idx<3>, RaggedIdx<_>> = [[1.0], [2.0, 3.0], [4.0, 5.0, 6.0]]
+let v: Array<Float64 like Idx<3>, RaggedIdx<_>> = [[1.5, 2.5], [2.5], [4.5, 5.5]]
+let k = 1
+let j = 1
+let mut calls: Int64 = 0
+function next() -> Int64 = { calls = calls + Int64(1); calls }
+function pick(q: Int64) -> Float64 = (match q with | 0 -> u(0) | 1 -> u(1) | _ -> u(2))(q)
+let of_match = (match k with | 0 -> u(0) | _ -> v(0))(j)
+// EXPECT: of_match = 2.5
+let of_block = ({ let j = 2; u(j) })(j)
+// EXPECT: of_block = 5.0
+let in_function = pick(0) + pick(1) + pick(2)
+// EXPECT: in_function = 10.0
+let once = (match k with | 0 -> u(0) | _ -> u(2))(next())
+// EXPECT: once = 5.0
+let made = calls + Int64(0)
+// EXPECT: made = 1
+let by_if = if k > 0 then u(1) else u(0)
+// EXPECT: by_if = [2.0, 3.0]
+let by_match = match k with | 0 -> u(0) | _ -> v(0)
+// EXPECT: by_match = [1.5, 2.5]
+let of_named = by_if(j) + reduce(by_match, (+))
+// EXPECT: of_named = 7.0
+let lengths = extents(by_if) + extents(by_match)
+// EXPECT: lengths = 4

@@ -1,0 +1,15 @@
+// TEST: Stored alias stays distinct when an import writes it
+// MODULE: Main
+// Gap G610, the fail-closed half: `forward` hands its `mut` parameter to
+// `bump`, which writes it, so B is an ordinary copy with its own identity and
+// the comm product stays dense.
+module Main
+import Lib
+let mut A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let B = A
+let P = method_for(A, B) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let z = Lib.forward(A)
+// EXPECT: P = [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [3.0, 6.0, 9.0]]
+// EXPECT: z = 9.0
+// EXPECT: A = [9.0, 2.0, 3.0]
+// EXPECT: B = [1.0, 2.0, 3.0]

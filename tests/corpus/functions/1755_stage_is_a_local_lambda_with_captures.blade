@@ -1,0 +1,32 @@
+// TEST: A Pipeline Stage That Is A Local Lambda Capturing An Array
+// Gap G718: the stage is called with its captures once, first, last or both stages.
+type A = Array<Float64 like Idx<3>>
+let x: A = [1.0, 2.0, 3.0]
+function first(x: A) -> A = {
+    let w: A = [10.0, 20.0, 30.0]
+    let g = lambda(v: Float64) -> { let q = v * w(1)
+        q + 1.0 }
+    let h = lambda(v: Float64) -> v * 2.0
+    (object_for(g) >>@ object_for(h)) <@> x |> compute
+}
+function last(x: A) -> A = {
+    let w: A = [10.0, 20.0, 30.0]
+    let g = lambda(v: Float64) -> { let q = v * w(1)
+        q + 1.0 }
+    let h = lambda(v: Float64) -> v * 2.0
+    (object_for(h) >>@ object_for(g)) <@> x |> compute
+}
+function both(x: A, s: Float64) -> A = {
+    let w: A = [10.0, 20.0, 30.0]
+    let g = lambda(v: Float64) -> { let q = v * w(0)
+        q + s }
+    let h = lambda(v: Float64) -> { let q = v + w(2)
+        q * s }
+    (object_for(g) >>@ object_for(h)) <@> x |> compute
+}
+let r1 = first(x)
+let r2 = last(x)
+let r3 = both(x, 2.0)
+// EXPECT: r1 = [42.0, 82.0, 122.0]
+// EXPECT: r2 = [41.0, 81.0, 121.0]
+// EXPECT: r3 = [84.0, 104.0, 124.0]

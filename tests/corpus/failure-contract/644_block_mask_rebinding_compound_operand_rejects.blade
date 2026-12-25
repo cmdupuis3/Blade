@@ -1,0 +1,14 @@
+// TEST: A Compound Whose Mask Is A Block Rebinding Its Dense Array Is Refused (rejects)
+// ----------------------------------------------------------------------------
+// G410, the compound twin of 388: the mask operand is a block whose own
+// statement rebinds `arr`, and the dense operand before it reads `arr` in place
+// (formalism 2.4: refused; give the rebinding its own statement).
+// ----------------------------------------------------------------------------
+// REJECT-AT: lower
+// ERROR: BL6002
+// ERROR-CONTAINS: `arr` is rebound by a whole assignment
+type I = Idx<3>
+let mut arr: Array<Int64 like I> = [1, 2, 3]
+let oth: Array<Int64 like I> = [4, 0, 6]
+let c = compound(arr, { arr = [9, 9, 9]
+                        mask(oth, lambda(v) -> v > 3) })

@@ -1,0 +1,25 @@
+// TEST: Plain literals in an array-of-tuples argument take the parameter's widths
+// Gap G623: an annotated `let` of the same literal took them; the argument was
+// BL3001 unless every component was cast.
+function pick(r: Array<(Int64, Float64) like Idx<2>>) -> Int64 = r(1)[0]
+let rank1 = pick([(1, 2.0), (3, 4.0)])
+// EXPECT: rank1 = 3
+// The cells' own literals share a width first, so one past Int32 fits.
+let wide = pick([(1, 2.0), (5000000000, 4.0)])
+// EXPECT: wide = 5000000000
+function corner(r: Array<(Int64, Float64) like Idx<2>, Idx<2>>) -> Float64 = r(1, 0)[1]
+let exact = corner([[(1, 2.0), (3, 4.0)], [(5, 0.1), (7, 8.0)]]) == Float64(0.1)
+// EXPECT: exact = true
+function tail(r: Array<(Int64, Float64) like Idx<2>, RaggedIdx<_>>) -> Int64 = r(1, 1)[0]
+let ragged = tail([[(1, 2.0)], [(3, 4.0), (5, 6.0)]])
+// EXPECT: ragged = 5
+function inner(r: Array<((Int64, Float64), Bool) like Idx<2>>) -> Int64 = r(1)[0][0]
+let nested = inner([((1, 2.5), true), ((3, 4.5), false)])
+// EXPECT: nested = 3
+// A name beside the literals, and a call through a lambda.
+let n: Int64 = 9
+let beside = pick([(1, 2.0), (n, 4.0)])
+// EXPECT: beside = 9
+let h = lambda(r: Array<(Int64, Float64) like Idx<2>>) -> r(0)[0] + r(1)[0]
+let through = h([(1, 2.0), (3, 4.0)])
+// EXPECT: through = 4

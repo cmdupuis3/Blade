@@ -1,0 +1,9 @@
+// TEST: A Complex cast of a text label bound in the kernel (rejects)
+// ERROR: BL3019
+// ERROR-CONTAINS: Complex128() converts a number, and this operand is a label of 'P'
+// casts/571 through a `let` and into a complex number.
+type P = EnumIdx<["a", "b"]>
+let y = method_for(range<P>) <@> lambda(i) -> {
+    let j = i
+    Complex128(j)
+} |> compute

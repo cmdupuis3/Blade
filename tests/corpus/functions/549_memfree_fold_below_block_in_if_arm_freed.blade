@@ -7,14 +7,14 @@
 // result: the fifth look's pool-free predicate peels units recursively), and an
 // IMMEDIATELY INVOKED capturing lambda (`kinv`: `(lambda(i) -> y(i))(k)`, the sixth
 // look -- 63623b8b pinned its `y` per call; the callee itself is the slot), one that
-// WRITES a cell of the scope's own `y` (`kwr`, the seventh look: a closed
-// owned-cell write proof admits it; 3cad1d25 pinned `y`), and its CONTROL `kwrx`,
+// WRITES a cell of the scope's own `y` (`kwr`, the seventh look: a write that
+// retains no storage admits it; 3cad1d25 pinned `y`), and its CONTROL `kwrx`,
 // whose lambda also stores a closure over `y` into caller storage (not admitted:
 // `y` kept -- the base freed it under the stored closure). The eighth look's
-// controls, each keeping `y` (1 / 0): `kesc` -- an INDEX expression of the owned-cell
-// store is a call that exports a closure over `y` (the proof keeps every index and
-// value operand in its residual body), `kidxw` -- a writing index call, `krhsw` -- a
-// writing call in the stored value. Each kernel is a proved-synchronous slot, so
+// cases: `kesc` keeps `y` (1 / 0) -- an INDEX expression of the owned-cell store is a
+// call that exports a closure over `y`; `kidxw`, a writing index call, and `krhsw`, a
+// writing call in the stored value, write numbers only and free it (1 / 1, gap G680;
+// kept before). Each kernel is a proved-synchronous slot, so
 // `y` is freed at each function's exit on every path; both are called once
 // per step of a recursion (`blade test cell-epilogue` pins the exact frees and
 // that the ASan outstanding blocks do not grow with the step count). (A scalar

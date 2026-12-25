@@ -1,4 +1,4 @@
-/* blade_tiles.h -- the PURE arithmetic core of Blade's packed-triangle tiles.
+/* blade_tiles.h -- the PURE arithmetic core of Blade's packed tiles.
  *
  * C99 AND C++ (no templates, no allocation, no threads, no TLS), so ONE copy of
  * the arithmetic serves both lanes: the C++ lane's driver (blade_packed_gemm.hpp,
@@ -21,7 +21,7 @@
  * then `acc += X(i, s) * X(j, s)` for s ASCENDING, the product in source factor
  * order (row i -- the broadcast -- first). The sample loop runs OUTSIDE the
  * register tile and is never peeled, split or padded; a K block stores the exact
- * binary64 partial and the next block reloads it as its initial accumulator
+ * partial and the next block reloads it as its initial accumulator
  * (never `C += block`), which adds no rounding. Hence:
  *   - under -ffp-contract=off the tile is bitwise the serial per-cell dot by
  *     construction (no operation may fuse in either);
@@ -33,289 +33,102 @@
  * computed and never stored; below-diagonal lanes of a tile that straddles the
  * diagonal are likewise computed and never stored.
  *
- * TILE: MR = 6 broadcast rows (the smaller index i) x NR = 8 vector lanes (the
- * larger index j, contiguous in the output row): 12 ymm accumulators + 2 B
- * vectors + 1 broadcast = 15 of 16 ymm, 8 loads per 12 vector FMAs (0.67 per
- * FMA, vs 2 for the per-cell dot). The expert Fortran (bench/kernels/gram/
- * expert.f90) vectorizes over i because ITS triangle is column-packed; Blade's
- * is row-packed, so the same tile is transposed onto j.
+ * TILE: MR broadcast rows (the smaller index i) x NR = NV vectors of VL lanes
+ * (the larger index j, contiguous in the output row). ONE text, its shape a
+ * property of the target:
+ *   32-byte vectors: 6 x 8  (12 accumulators + 2 B + 1 broadcast = 15 of 16
+ *                    ymm; 8 loads per 12 vector FMAs, vs 2 per FMA for the
+ *                    per-cell dot);
+ *   AVX-512:         8 x 24 (24 accumulators + 3 B + 1 broadcast = 28 of 32
+ *                    zmm; 11 loads per 24).
+ * Those are the double shapes. Float32 has the same registers and twice the
+ * lanes: 6 x 16 and 8 x 48. The tile's text is in blade_tile_core.h, once.
+ * The shape is speed only: a cell is one chain in either, so the two store the
+ * same bits. -DBLADE_TILE_32BYTE keeps 6 x 8 on an AVX-512 target (tests, A/B).
+ * The expert Fortran (bench/kernels/gram/expert.f90) vectorizes over i because
+ * ITS triangle is column-packed; Blade's is row-packed, so the same tile is
+ * transposed onto j.
  */
 #ifndef BLADE_TILES_H
 #define BLADE_TILES_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
+#if defined(__AVX512F__) && !defined(BLADE_TILE_32BYTE)
+#define BLADE_TILE_VBYTES 64
+#define BLADE_TILE_NV 3
+#define BLADE_TILE_MR 8
+#else
+#define BLADE_TILE_VBYTES 32
+#define BLADE_TILE_NV 2
 #define BLADE_TILE_MR 6
-#define BLADE_TILE_NR 8
+#endif
+/* Lanes per vector and columns per tile, for double (blade_tile_core.h takes its own). */
+#define BLADE_TILE_VL (BLADE_TILE_VBYTES / 8)
+#define BLADE_TILE_NR (BLADE_TILE_VL * BLADE_TILE_NV)
 
 #if defined(__GNUC__) || defined(__clang__)
 #define BLADE_TILES_VECTOR 1
 
+#if BLADE_TILE_VBYTES == 64
+#include <immintrin.h>    /* masked loads and stores only: they move cells, never compute */
+#endif
+
+/* The paired 4 x 4 antisym tile's vector. */
 typedef double blade_tile_v4d __attribute__((vector_size(32)));
 
-#define BLADE_TILE_INLINE static inline __attribute__((always_inline))
+/* clang splits 64-byte vectors in two under its 256-bit preference unless the
+ * function says it needs them; the attribute survives inlining. */
+#if defined(__clang__) && BLADE_TILE_VBYTES == 64
+#define BLADE_TILE_WIDE __attribute__((min_vector_width(512)))
+#else
+#define BLADE_TILE_WIDE
+#endif
+#define BLADE_TILE_INLINE static inline __attribute__((always_inline)) BLADE_TILE_WIDE
 
-/* Transposing pack: dst[s * W + r] = src[r][s] for r < rows, s < kc; rows
- * rows..W-1 are zero (padding lanes: computed, never stored). `src[r]` already
- * points at the block's first sample (the driver adds pc). */
-static inline void blade_tile_pack_t(const double* const* src, size_t rows, size_t W,
-                                     size_t kc, double* dst) {
-    size_t r, s;
-    for (r = 0; r < rows; r++) {
-        const double* row = src[r];
-        for (s = 0; s < kc; s++) dst[s * W + r] = row[s];
-    }
-    for (r = rows; r < W; r++)
-        for (s = 0; s < kc; s++) dst[s * W + r] = 0.0;
-}
+#define BLADE_TILE_SCALE_NONE 0
+#define BLADE_TILE_SCALE_DIV 1
+#define BLADE_TILE_SCALE_MUL 2
 
-/* The s loop: c[r][h] += A(r, s) * B(s, 4h..4h+3) for s ascending. ap is the
- * s-major MR-wide A micro-panel, bp the s-major NR-wide B micro-panel. */
-BLADE_TILE_INLINE void blade_tri_kloop(size_t kc, const double* ap, const double* bp,
-                                       blade_tile_v4d c[BLADE_TILE_MR][2]) {
-    size_t s, r;
-    for (s = 0; s < kc; s++) {
-        blade_tile_v4d b0, b1;
-        memcpy(&b0, bp + s * BLADE_TILE_NR, 32);
-        memcpy(&b1, bp + s * BLADE_TILE_NR + 4, 32);
-        for (r = 0; r < BLADE_TILE_MR; r++) {
-            const double a = ap[s * BLADE_TILE_MR + r];
-            const blade_tile_v4d av = {a, a, a, a};
-            c[r][0] += av * b0;              /* X(i, s) * X(j, s): source factor order */
-            c[r][1] += av * b1;
-        }
-    }
-}
-
-/* ===========================================================================
- * LIVE-ACCUMULATOR EDGE KLOOPS (bench/notes round 2, item D3b). An EDGE tile
- * (ragged rows, ragged columns, or straddling the diagonal) has accumulators
- * c[r][h] -- row r, column half h (lanes 4h..4h+3) -- with NO real lane: the
- * staircase below the diagonal and the padding past nr. The full kloop above
- * computes them anyway and the store masks them out. A live variant runs only
- * the accumulators with a real lane:
- *     L_h = 0                                      if nr <= 4h
- *         = clamp(j0 + min(nr, 4h + 4) - i0 - S, 0, mr)   otherwise
- * is the number of LEADING rows whose half h has a real lane (lane (r, q) is
- * real iff r < mr, q < nr, j0 + q >= i0 + r + S, so the rows with a real lane
- * in a half are a prefix). The variant <L0, L1> broadcasts rows below
- * max(L0, L1) and runs c[r][0] for r < L0, c[r][1] for r < L1.
- *
- * BITWISE: every live accumulator gets the IDENTICAL operation sequence --
- * the same `c += a * b` vector expression (so -ffp-contract treats it alike),
- * the same operands, s ascending -- and a dead accumulator was never stored,
- * so the stored bits are those of the full kloop. W formation, K-block order,
- * the reload and the store are untouched.
- *
- * The pairs that occur: nr > 4 gives 0 <= L0 <= L1 <= 6 (half 1's last lane
- * lies right of half 0's), nr <= 4 gives L1 = 0 with any L0 -- the LEFT-ONLY
- * family (a ragged first column panel of 1..4 lanes on the diagonal, e.g.
- * p = 171, i = 0, j0 = 0, mr = 6, nr = 3: L0 = 3, L1 = 0). Instances are
- * generated by macro with LITERAL bounds (the header stays C for the LLVM
- * core; the r loop unrolls and the guards fold). Any pair outside the table
- * takes the full kloop: never fewer accumulators than are live.
- *
- * NEVER A SINGLE ACCUMULATOR: (1, 0) and (0, 1) run the (1, 1) variant (two
- * chains, one of them dead). Under -ffp-contract=fast g++'s Zen tuning
- * (avoid-fma-chains, `avoid_fma_max_bits` = 256) declines to contract a loop
- * whose body is ONE accumulate chain -- mul + add instead of the fma every
- * other tile step gets -- which would change that lane's bits under =fast
- * (measured: `blade test row-tile` contract=fast, simplex p = 1..3). Two
- * interleaved chains defeat the chain detection exactly as the 12 of the
- * full kloop do, so every live step contracts like the full kloop's.
- * ======================================================================== */
-#define BLADE_TRI_KLOOP_LIVE(A, B)                                                       \
-BLADE_TILE_INLINE void blade_tri_kloop_live_##A##_##B(size_t kc, const double* ap,      \
-                                                      const double* bp,                 \
-                                                      blade_tile_v4d c[BLADE_TILE_MR][2]) { \
-    size_t s, r;                                                                         \
-    for (s = 0; s < kc; s++) {                                                           \
-        blade_tile_v4d b0 = {0.0, 0.0, 0.0, 0.0}, b1 = {0.0, 0.0, 0.0, 0.0};             \
-        if ((A) > 0) memcpy(&b0, bp + s * BLADE_TILE_NR, 32);                            \
-        if ((B) > 0) memcpy(&b1, bp + s * BLADE_TILE_NR + 4, 32);                        \
-        for (r = 0; r < (size_t)((A) > (B) ? (A) : (B)); r++) {                          \
-            const double a = ap[s * BLADE_TILE_MR + r];                                  \
-            const blade_tile_v4d av = {a, a, a, a};                                      \
-            if (r < (size_t)(A)) c[r][0] += av * b0;   /* source factor order */         \
-            if (r < (size_t)(B)) c[r][1] += av * b1;                                     \
-        }                                                                                \
-    }                                                                                    \
-}
-
-/* nr > 4: 0 <= L0 <= L1 <= 6 ((0,0) runs nothing; (6,6) is the full kloop;
- * (0,1) runs (1,1): never a single chain, see above) */
-BLADE_TRI_KLOOP_LIVE(0, 2) BLADE_TRI_KLOOP_LIVE(0, 3)
-BLADE_TRI_KLOOP_LIVE(0, 4) BLADE_TRI_KLOOP_LIVE(0, 5) BLADE_TRI_KLOOP_LIVE(0, 6)
-BLADE_TRI_KLOOP_LIVE(1, 1) BLADE_TRI_KLOOP_LIVE(1, 2) BLADE_TRI_KLOOP_LIVE(1, 3)
-BLADE_TRI_KLOOP_LIVE(1, 4) BLADE_TRI_KLOOP_LIVE(1, 5) BLADE_TRI_KLOOP_LIVE(1, 6)
-BLADE_TRI_KLOOP_LIVE(2, 2) BLADE_TRI_KLOOP_LIVE(2, 3) BLADE_TRI_KLOOP_LIVE(2, 4)
-BLADE_TRI_KLOOP_LIVE(2, 5) BLADE_TRI_KLOOP_LIVE(2, 6)
-BLADE_TRI_KLOOP_LIVE(3, 3) BLADE_TRI_KLOOP_LIVE(3, 4) BLADE_TRI_KLOOP_LIVE(3, 5)
-BLADE_TRI_KLOOP_LIVE(3, 6)
-BLADE_TRI_KLOOP_LIVE(4, 4) BLADE_TRI_KLOOP_LIVE(4, 5) BLADE_TRI_KLOOP_LIVE(4, 6)
-BLADE_TRI_KLOOP_LIVE(5, 5) BLADE_TRI_KLOOP_LIVE(5, 6)
-/* nr <= 4: the left-only family, L1 = 0 ((1,0) runs (1,1), as above) */
-BLADE_TRI_KLOOP_LIVE(2, 0) BLADE_TRI_KLOOP_LIVE(3, 0)
-BLADE_TRI_KLOOP_LIVE(4, 0) BLADE_TRI_KLOOP_LIVE(5, 0) BLADE_TRI_KLOOP_LIVE(6, 0)
-
-/* L_h for half h of an edge tile (see above). Signed: j0 + w - i0 - S may be
- * negative (a half wholly below the diagonal); no unsigned underflow. */
+/* L_h for vector h (VL lanes) of an edge tile (blade_tile_core.h). Signed: j0 + w - i0 - S may be
+ * negative (a vector wholly below the diagonal); no unsigned underflow. */
 BLADE_TILE_INLINE size_t blade_tri_live_rows(size_t i0, size_t j0, size_t mr, size_t nr,
-                                             size_t S, size_t h) {
-    const size_t w = nr < 4 * h + 4 ? nr : 4 * h + 4;   /* lanes of this half's end */
+                                             size_t S, size_t h, size_t VL) {
+    const size_t w = nr < VL * (h + 1) ? nr : VL * (h + 1);   /* lanes of this vector's end */
     long long t;
-    if (nr <= 4 * h) return 0;
+    if (nr <= VL * h) return 0;
     t = (long long)j0 + (long long)w - (long long)i0 - (long long)S;
     if (t <= 0) return 0;
     return (size_t)t < mr ? (size_t)t : mr;
 }
 
-/* Dispatch: the live variant for (L0, L1); the full kloop for (6, 6) and for
- * any pair outside the table. */
-BLADE_TILE_INLINE void blade_tri_kloop_live(size_t kc, const double* ap, const double* bp,
-                                            blade_tile_v4d c[BLADE_TILE_MR][2],
-                                            size_t L0, size_t L1) {
-#define BLADE_TRI_LIVE_CASE(A, B) case (A) * 8 + (B): blade_tri_kloop_live_##A##_##B(kc, ap, bp, c); return;
-    switch (L0 * 8 + L1) {
-    case 0: return;                                   /* no real lane: nothing to run */
-    case 0 * 8 + 1: case 1 * 8 + 0:                   /* one live chain: run two (see above) */
-        blade_tri_kloop_live_1_1(kc, ap, bp, c); return;
-    BLADE_TRI_LIVE_CASE(0, 2) BLADE_TRI_LIVE_CASE(0, 3)
-    BLADE_TRI_LIVE_CASE(0, 4) BLADE_TRI_LIVE_CASE(0, 5) BLADE_TRI_LIVE_CASE(0, 6)
-    BLADE_TRI_LIVE_CASE(1, 1) BLADE_TRI_LIVE_CASE(1, 2) BLADE_TRI_LIVE_CASE(1, 3)
-    BLADE_TRI_LIVE_CASE(1, 4) BLADE_TRI_LIVE_CASE(1, 5) BLADE_TRI_LIVE_CASE(1, 6)
-    BLADE_TRI_LIVE_CASE(2, 2) BLADE_TRI_LIVE_CASE(2, 3) BLADE_TRI_LIVE_CASE(2, 4)
-    BLADE_TRI_LIVE_CASE(2, 5) BLADE_TRI_LIVE_CASE(2, 6)
-    BLADE_TRI_LIVE_CASE(3, 3) BLADE_TRI_LIVE_CASE(3, 4) BLADE_TRI_LIVE_CASE(3, 5)
-    BLADE_TRI_LIVE_CASE(3, 6)
-    BLADE_TRI_LIVE_CASE(4, 4) BLADE_TRI_LIVE_CASE(4, 5) BLADE_TRI_LIVE_CASE(4, 6)
-    BLADE_TRI_LIVE_CASE(5, 5) BLADE_TRI_LIVE_CASE(5, 6)
-    BLADE_TRI_LIVE_CASE(2, 0) BLADE_TRI_LIVE_CASE(3, 0)
-    BLADE_TRI_LIVE_CASE(4, 0) BLADE_TRI_LIVE_CASE(5, 0) BLADE_TRI_LIVE_CASE(6, 0)
-    default: blade_tri_kloop(kc, ap, bp, c); return;
-    }
-#undef BLADE_TRI_LIVE_CASE
+/* The lanes q0 <= q < nr of a row that fall in vector h (VL lanes), as a mask. */
+BLADE_TILE_INLINE unsigned blade_tile_lanes(size_t q0, size_t nr, size_t h, size_t VL) {
+    const size_t lo = q0 > VL * h ? q0 - VL * h : 0, hi = nr > VL * h ? nr - VL * h : 0;
+    const unsigned all = (1u << VL) - 1u;
+    return (hi >= VL ? all : (1u << hi) - 1u) & (lo >= VL ? 0u : all << lo);
 }
 
-/* ===========================================================================
- * The kernel's SCALAR TAIL, applied to a FINISHED cell: the source's own
- * `<sum> / d` or `<sum> * s`, once, never folded into an operand, never a
- * reciprocal. A vector divide/multiply by a broadcast is correctly rounded per
- * lane, i.e. the scalar operation lane by lane. Kind is explicit -- a real
- * division by zero must still divide.
- *
- * FUSED INTO THE STORE: a driver passes the tail to the tile of the LAST K
- * block only (every earlier block passes NONE and stores the exact unscaled
- * partial), so the finished sum is scaled in the register it was formed in
- * and written once -- the same single operation on the same value as a
- * separate pass over the pool, minus that pass (one load + one store per
- * cell; at the comoment3 bench shape ~7% of the kernel).
- * ======================================================================== */
-#define BLADE_TILE_SCALE_NONE 0
-#define BLADE_TILE_SCALE_DIV 1
-#define BLADE_TILE_SCALE_MUL 2
-
-BLADE_TILE_INLINE double blade_tile_scale1(double v, int sk, double sc) {
-    return sk == BLADE_TILE_SCALE_DIV ? v / sc : sk == BLADE_TILE_SCALE_MUL ? v * sc : v;
-}
-
-BLADE_TILE_INLINE blade_tile_v4d blade_tile_scale4(blade_tile_v4d v, int sk, double sc) {
-    const blade_tile_v4d s = {sc, sc, sc, sc};
-    return sk == BLADE_TILE_SCALE_DIV ? v / s : sk == BLADE_TILE_SCALE_MUL ? v * s : v;
-}
-
-/* INTERIOR tile: all MR x NR lanes real (mr = MR, nr = NR and the tile lies on
- * or above the diagonal band, j0 >= i0 + MR - 1 + S). crow[r] points at cell
- * (i0 + r, i0 + r + S); d = j0 - i0 - S, so cell (i0 + r, j0 + q) is
- * crow[r][d - r + q] with d - r >= 0 for every row. Direct vector reload and
- * store, no masks anywhere. sk/sc: the scalar tail, NONE except on the last
- * K block. */
-BLADE_TILE_INLINE void blade_tri_tile_full(size_t kc, const double* ap, const double* bp,
-                                           double* const* crow, size_t d, int first,
-                                           int sk, double sc) {
-    blade_tile_v4d c[BLADE_TILE_MR][2];
-    size_t r;
-    if (first) {
-        for (r = 0; r < BLADE_TILE_MR; r++) {
-            const blade_tile_v4d z = {0.0, 0.0, 0.0, 0.0};
-            c[r][0] = z; c[r][1] = z;
-        }
-    } else {
-        for (r = 0; r < BLADE_TILE_MR; r++) {
-            const double* src = crow[r] + (d - r);
-            memcpy(&c[r][0], src, 32);
-            memcpy(&c[r][1], src + 4, 32);
-        }
-    }
-    blade_tri_kloop(kc, ap, bp, c);
-    if (sk != BLADE_TILE_SCALE_NONE) {
-        for (r = 0; r < BLADE_TILE_MR; r++) {
-            c[r][0] = blade_tile_scale4(c[r][0], sk, sc);
-            c[r][1] = blade_tile_scale4(c[r][1], sk, sc);
-        }
-    }
-    for (r = 0; r < BLADE_TILE_MR; r++) {
-        double* dst = crow[r] + (d - r);
-        memcpy(dst, &c[r][0], 32);
-        memcpy(dst + 4, &c[r][1], 32);
-    }
-}
-
-/* EDGE tile: a ragged last row panel (mr < MR), a ragged last column panel
- * (nr < NR), or a tile straddling the diagonal. Lane (r, q) is cell
- * (i0 + r, j0 + q), REAL iff r < mr, q < nr and j0 + q >= i0 + r + S. A row whose
- * lanes are all real (nr = NR and j0 >= i0 + r + S) takes direct vector
- * reload/store; any other row is masked lane by lane. An offset is formed only
- * for a real lane, so no out-of-range pointer is ever computed; crow[r] is never
- * read for r >= mr. sk/sc: the scalar tail, NONE except on the last K block;
- * it is applied to real lanes only (a padding lane is never scaled, never
- * stored). edge: 0 = the full 6 x 8 kloop (every accumulator, the dead ones
- * masked at the store), 1 = the live-accumulator variant for this tile's
- * (L0, L1) (BLADE_TILE_TUNE tri_edge; the same stored bits). */
-BLADE_TILE_INLINE void blade_tri_tile_edge(size_t kc, const double* ap, const double* bp,
-                                           double* const* crow, size_t i0, size_t j0,
-                                           size_t mr, size_t nr, size_t S, int first,
-                                           int sk, double sc, int edge) {
-    blade_tile_v4d c[BLADE_TILE_MR][2];
-    size_t r, q;
-    for (r = 0; r < BLADE_TILE_MR; r++) {
-        double t[BLADE_TILE_NR] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-        if (!first && r < mr) {
-            const size_t i = i0 + r;
-            if (nr == BLADE_TILE_NR && j0 >= i + S) {
-                memcpy(t, crow[r] + (j0 - i - S), 64);
-            } else {
-                for (q = 0; q < nr; q++)
-                    if (j0 + q >= i + S) t[q] = crow[r][j0 + q - i - S];
-            }
-        }
-        memcpy(&c[r][0], t, 32);
-        memcpy(&c[r][1], t + 4, 32);
-    }
-    if (edge != 0)
-        blade_tri_kloop_live(kc, ap, bp, c,
-                             blade_tri_live_rows(i0, j0, mr, nr, S, 0),
-                             blade_tri_live_rows(i0, j0, mr, nr, S, 1));
-    else
-        blade_tri_kloop(kc, ap, bp, c);
-    for (r = 0; r < mr; r++) {
-        const size_t i = i0 + r;
-        double t[BLADE_TILE_NR];
-        if (nr == BLADE_TILE_NR && j0 >= i + S) {
-            const blade_tile_v4d v0 = blade_tile_scale4(c[r][0], sk, sc);
-            const blade_tile_v4d v1 = blade_tile_scale4(c[r][1], sk, sc);
-            memcpy(t, &v0, 32);
-            memcpy(t + 4, &v1, 32);
-            memcpy(crow[r] + (j0 - i - S), t, 64);
-        } else {
-            memcpy(t, &c[r][0], 32);
-            memcpy(t + 4, &c[r][1], 32);
-            for (q = 0; q < nr; q++)
-                if (j0 + q >= i + S) crow[r][j0 + q - i - S] = blade_tile_scale1(t[q], sk, sc);
-        }
-    }
-}
+#ifdef __cplusplus
+#undef BLADE_TILE_VL
+#define BLADE_TILE_VL (BLADE_TILE_VBYTES / 4)
+#define BLADE_TILE_REAL float
+#define BLADE_TILE_VEC blade_tile_vecf
+#include "blade_tile_core.h"
+#undef BLADE_TILE_REAL
+#undef BLADE_TILE_VEC
+#undef BLADE_TILE_SPLAT
+#undef BLADE_TILE_MASK_LOAD
+#undef BLADE_TILE_MASK_STORE
+#undef BLADE_TILE_VL
+#define BLADE_TILE_VL (BLADE_TILE_VBYTES / 8)
+#endif
+/* double last: the antisym and simplex parts below use its macros. */
+#define BLADE_TILE_REAL double
+#define BLADE_TILE_VEC blade_tile_vec
+#include "blade_tile_core.h"
 
 /* ===========================================================================
  * PANEL ALIGNMENT (shared by every driver). A triangle's column (or k) axis
@@ -377,32 +190,50 @@ BLADE_TILE_INLINE size_t blade_tile_panel_first(size_t base, size_t len, size_t 
  * Output: row i of the strict packed triangle is crow_i[j - i - 1].
  * ======================================================================== */
 
-/* The Q pass's s loop: c[r][h] += B(s, 4h..4h+3) * A(r, s) -- the VECTOR
+/* The Q pass's s loop: c[r][h] += B(s, vector h) * A(r, s) -- the VECTOR
  * operand first (Q's source product is X(j, s) * Y(i, s)). */
 BLADE_TILE_INLINE void blade_tri_kloop_vb(size_t kc, const double* ap, const double* bp,
-                                          blade_tile_v4d c[BLADE_TILE_MR][2]) {
-    size_t s, r;
+                                          blade_tile_vec c[BLADE_TILE_MR][BLADE_TILE_NV]) {
+    size_t s, r, h;
     for (s = 0; s < kc; s++) {
-        blade_tile_v4d b0, b1;
-        memcpy(&b0, bp + s * BLADE_TILE_NR, 32);
-        memcpy(&b1, bp + s * BLADE_TILE_NR + 4, 32);
+        blade_tile_vec b[BLADE_TILE_NV];
+        for (h = 0; h < BLADE_TILE_NV; h++) memcpy(&b[h], bp + s * BLADE_TILE_NR + h * BLADE_TILE_VL, BLADE_TILE_VBYTES);
         for (r = 0; r < BLADE_TILE_MR; r++) {
             const double a = ap[s * BLADE_TILE_MR + r];
-            const blade_tile_v4d av = {a, a, a, a};
-            c[r][0] += b0 * av;              /* X(j, s) * Y(i, s): source factor order */
-            c[r][1] += b1 * av;
+            const blade_tile_vec av = BLADE_TILE_SPLAT(a);
+            for (h = 0; h < BLADE_TILE_NV; h++) c[r][h] += b[h] * av;   /* X(j, s) * Y(i, s): source factor order */
         }
     }
+}
+
+BLADE_TILE_INLINE blade_tile_v4d blade_tile_scale4(blade_tile_v4d v, int sk, double sc) {
+    const blade_tile_v4d s = {sc, sc, sc, sc};
+    return sk == BLADE_TILE_SCALE_DIV ? v / s : sk == BLADE_TILE_SCALE_MUL ? v * s : v;
 }
 
 /* Store P - Q (then the scale) for the real lanes of one row of a tile: lane
  * q is cell (i, j0 + q), real iff q < nr and j0 + q >= i + 1. A row whose
  * lanes are all real takes the vector path; an offset is formed only for a
- * real lane. NR = 8 (pv/qv hold two vectors) or 4 (one). */
+ * real lane. NRW = the tile's NR, or 4 for the paired tile. */
 BLADE_TILE_INLINE void blade_anti_store_row(double* crow, size_t i, size_t j0, size_t nr,
                                             size_t NRW, const double* pr, const double* qr,
                                             int sk, double sc) {
     size_t q;
+#if BLADE_TILE_VBYTES == 64
+    if (NRW == BLADE_TILE_NR) {
+        const size_t q0 = i + 1 > j0 ? i + 1 - j0 : 0;
+        for (q = 0; q < BLADE_TILE_NV; q++) {
+            const unsigned m = blade_tile_lanes(q0, nr, q, 8);
+            blade_tile_vec pv, qv;
+            if (!m) continue;
+            memcpy(&pv, pr + 8 * q, 64);
+            memcpy(&qv, qr + 8 * q, 64);
+            BLADE_TILE_MASK_STORE((void*)((uintptr_t)crow + 8 * (j0 + 8 * q - i - 1)), m,
+                                  blade_tile_scalev(pv - qv, sk, sc));
+        }
+        return;
+    }
+#endif
     if (nr == NRW && j0 >= i + 1) {
         double* dst = crow + (j0 - i - 1);
         for (q = 0; q < NRW; q += 4) {
@@ -421,9 +252,9 @@ BLADE_TILE_INLINE void blade_anti_store_row(double* crow, size_t i, size_t j0, s
 /* The sample block of an antisym tile visit. The whole chain still runs inside
  * ONE visit, but in blocks of at most `kc` samples: block b runs the P chain
  * over its samples (continuing from P's exact binary64 partial, held in the
- * tile's own 48-double spill -- never the pool), then the Q chain likewise,
- * so the two 6 x kc row panels and the two kc x 8 column panels of one block
- * (kc = 128: 6 + 8 KB per pass) are L1-resident instead of the whole-n
+ * tile's own spill -- never the pool), then the Q chain likewise,
+ * so the two MR x kc row panels and the two kc x NR column panels of one block
+ * (6 x 8, kc = 128: 6 + 8 KB per pass) are L1-resident instead of the whole-n
  * panels (n = 401: 19 + 26 KB per pass, L2). A spill-and-reload of the exact
  * partial adds no rounding, so the bits are those of the unblocked visit.
  * kc = 0 means the whole chain in one block (the previous schedule). */
@@ -434,48 +265,51 @@ BLADE_TILE_INLINE size_t blade_anti_kc(size_t n, size_t kcMax) {
     return (n + nkb - 1) / nkb;
 }
 
-/* SEQUENTIAL 6 x 8 (the reviewed default): the gram tile's register budget
- * (12 accumulators + 2 B vectors + 1 broadcast) run TWICE per sample block --
- * P with the X(i) / Y(j) panels, spilled to 48 stack doubles, then Q with
+/* SEQUENTIAL MR x NR (the reviewed default): the gram tile's register budget
+ * run TWICE per sample block --
+ * P with the X(i) / Y(j) panels, spilled to MR x NR stack doubles, then Q with
  * Y(i) / X(j), spilled likewise -- and one subtraction per real lane after
- * the last block. axp/ayp: s-major 6-wide X(i) / Y(i) panels; bxp/byp:
- * s-major 8-wide X(j) / Y(j) panels; crow[r] for r < mr; kcMax the sample
+ * the last block. axp/ayp: s-major MR-wide X(i) / Y(i) panels; bxp/byp:
+ * s-major NR-wide X(j) / Y(j) panels; crow[r] for r < mr; kcMax the sample
  * block cap (0 = whole chain). */
-BLADE_TILE_INLINE void blade_anti_tile_6x8(size_t n, const double* axp, const double* ayp,
+BLADE_TILE_INLINE void blade_anti_tile_seq(size_t n, const double* axp, const double* ayp,
                                            const double* bxp, const double* byp,
                                            double* const* crow, size_t i0, size_t j0,
                                            size_t mr, size_t nr, int sk, double sc,
                                            size_t kcMax) {
-    blade_tile_v4d c[BLADE_TILE_MR][2];
+    blade_tile_vec c[BLADE_TILE_MR][BLADE_TILE_NV];
     double P[BLADE_TILE_MR][BLADE_TILE_NR];
     double Q[BLADE_TILE_MR][BLADE_TILE_NR];
     const size_t kcn = blade_anti_kc(n, kcMax);
-    size_t r, pc;
+    size_t r, h, pc;
+#if BLADE_TILE_VBYTES == 64
+    size_t L[BLADE_TILE_NV];                      /* an edge tile runs only its live lanes */
+    for (h = 0; h < BLADE_TILE_NV; h++) L[h] = blade_tri_live_rows(i0, j0, mr, nr, 1, h, BLADE_TILE_VL);
+#define BLADE_ANTI_KLOOP(FN, FN_LIVE, a, b) FN_LIVE(kc, a, b, c, L)
+#else
+#define BLADE_ANTI_KLOOP(FN, FN_LIVE, a, b) FN(kc, a, b, c)
+#endif
     for (r = 0; r < BLADE_TILE_MR; r++) {
         size_t q;
         for (q = 0; q < BLADE_TILE_NR; q++) { P[r][q] = 0.0; Q[r][q] = 0.0; }
     }
     for (pc = 0; pc < n; pc += kcn) {             /* ascending: the chain order */
         const size_t kc = (n - pc) < kcn ? (n - pc) : kcn;
-        for (r = 0; r < BLADE_TILE_MR; r++) {
-            memcpy(&c[r][0], P[r], 32);
-            memcpy(&c[r][1], P[r] + 4, 32);
-        }
-        blade_tri_kloop(kc, axp + pc * BLADE_TILE_MR, byp + pc * BLADE_TILE_NR, c);   /* P: X(i, s) * Y(j, s) */
-        for (r = 0; r < BLADE_TILE_MR; r++) {
-            memcpy(P[r], &c[r][0], 32);
-            memcpy(P[r] + 4, &c[r][1], 32);
-            memcpy(&c[r][0], Q[r], 32);
-            memcpy(&c[r][1], Q[r] + 4, 32);
-        }
-        blade_tri_kloop_vb(kc, ayp + pc * BLADE_TILE_MR, bxp + pc * BLADE_TILE_NR, c); /* Q: X(j, s) * Y(i, s) */
-        for (r = 0; r < BLADE_TILE_MR; r++) {
-            memcpy(Q[r], &c[r][0], 32);
-            memcpy(Q[r] + 4, &c[r][1], 32);
-        }
+        for (r = 0; r < BLADE_TILE_MR; r++)
+            for (h = 0; h < BLADE_TILE_NV; h++) memcpy(&c[r][h], P[r] + h * BLADE_TILE_VL, BLADE_TILE_VBYTES);
+        BLADE_ANTI_KLOOP(blade_tri_kloop, blade_tri_kloop_live, axp + pc * BLADE_TILE_MR, byp + pc * BLADE_TILE_NR);   /* P: X(i, s) * Y(j, s) */
+        for (r = 0; r < BLADE_TILE_MR; r++)
+            for (h = 0; h < BLADE_TILE_NV; h++) {
+                memcpy(P[r] + h * BLADE_TILE_VL, &c[r][h], BLADE_TILE_VBYTES);
+                memcpy(&c[r][h], Q[r] + h * BLADE_TILE_VL, BLADE_TILE_VBYTES);
+            }
+        BLADE_ANTI_KLOOP(blade_tri_kloop_vb, blade_tri_kloop_vb_live, ayp + pc * BLADE_TILE_MR, bxp + pc * BLADE_TILE_NR); /* Q: X(j, s) * Y(i, s) */
+        for (r = 0; r < BLADE_TILE_MR; r++)
+            for (h = 0; h < BLADE_TILE_NV; h++) memcpy(Q[r] + h * BLADE_TILE_VL, &c[r][h], BLADE_TILE_VBYTES);
     }
     for (r = 0; r < mr; r++)
         blade_anti_store_row(crow[r], i0 + r, j0, nr, BLADE_TILE_NR, P[r], Q[r], sk, sc);
+#undef BLADE_ANTI_KLOOP
 }
 
 /* PAIRED 4 x 4 (the measured alternative, BLADE_ANTISYM_TILE=4x4): P and Q

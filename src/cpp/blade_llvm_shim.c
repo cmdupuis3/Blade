@@ -34,6 +34,11 @@
  * program on compact-map fixtures: plan-simplex-blocked-compute.md section 0b).
  */
 
+/* -std=c11 hides sigaltstack / sigaction (the BL8017 report) without this. */
+#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE 1
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -120,6 +125,50 @@ __attribute__((constructor)) static void blade_so_install(void) {
     SetThreadStackGuarantee(&guarantee);
     blade_so_main_thread = GetCurrentThreadId();
     AddVectoredExceptionHandler(1, blade_so_handler);
+}
+#elif !defined(BLADE_NO_STACK_REPORT)
+#include <signal.h>
+#include <sys/resource.h>
+#include <unistd.h>
+static uintptr_t blade_so_top = 0, blade_so_low = 0; /* the main thread's stack region */
+static _Alignas(16) char blade_so_altstack[64 * 1024];
+static void blade_so_write(const char *s) {
+    size_t n = 0;
+    while (s[n]) ++n;
+    if (write(2, s, n) < 0) return;
+}
+static void blade_so_handler(int sig, siginfo_t *info, void *context) {
+    uintptr_t at = (uintptr_t)info->si_addr;
+    (void)sig;
+    (void)context;
+    if (at < blade_so_low || at >= blade_so_top) return;
+    blade_so_write("error[BL8017]: the program overflowed its stack: unbounded or very deep recursion\n");
+    int d = blade_frame_depth;
+    if (d > 0) {
+        const char *fn = blade_frame_stack[d - 1 < 64 ? d - 1 : 64];
+        int recursing = d > 64 && blade_frame_stack[63] == blade_frame_stack[64];
+        blade_so_write(recursing ? "  in `" : "  under `");
+        blade_so_write(fn ? fn : "?");
+        blade_so_write(recursing ? "`, still recursing when the stack ran out\n"
+                                 : "`, the innermost function that keeps a frame\n");
+    }
+}
+__attribute__((constructor)) static void blade_so_install(void) {
+    struct rlimit lim;
+    if (getrlimit(RLIMIT_STACK, &lim) != 0 || lim.rlim_cur == RLIM_INFINITY) return;
+    blade_so_top = (uintptr_t)&lim;
+    uintptr_t span = (uintptr_t)lim.rlim_cur + 1024 * 1024;
+    blade_so_low = blade_so_top > span ? blade_so_top - span : 0;
+    stack_t alt = {0};
+    alt.ss_sp = blade_so_altstack;
+    alt.ss_size = sizeof blade_so_altstack;
+    if (sigaltstack(&alt, NULL) != 0) return;
+    struct sigaction act = {0};
+    act.sa_sigaction = blade_so_handler;
+    act.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+    sigemptyset(&act.sa_mask);
+    sigaction(SIGSEGV, &act, NULL);
+    sigaction(SIGBUS, &act, NULL);
 }
 #endif
 
@@ -338,6 +387,22 @@ int blade_f2i32(double x, const char *file, long long line) {
 #define BLADE_CACHE_MIN      ((size_t)16 << 10)
 #define BLADE_CACHE_SLOTS    16
 
+/* SMALL BLOCKS (gap G677), the twin of the C++ lane's arm: only when
+ * BLADE_POOL_RETAIN is `small` or `<policy>+small` does Build.fs compile this
+ * shim with -DBLADE_POOL_SMALL=1. Freed payloads of 64 .. 512 bytes (eight
+ * rounded sizes) are kept, eight a size, last in first out: at most 18 KB, for
+ * the process. The size a block is filed under is its header's, written at its
+ * allocation, so a hit is exactly as large as the request. This lane's arrays
+ * have no row tables: one block an array. */
+#if defined(BLADE_POOL_SMALL) && BLADE_POOL_SMALL && BLADE_POOL_CACHE_ON
+#  define BLADE_SMALL_ON 1
+#else
+#  define BLADE_SMALL_ON 0
+#endif
+#define BLADE_SMALL_CLASSES 8
+#define BLADE_SMALL_DEPTH   8
+#define BLADE_SMALL_MAX     ((size_t)BLADE_SMALL_CLASSES * (size_t)BLADE_POOL_ALIGN)
+
 #if defined(BLADE_POOL_CACHE_STATS) && BLADE_POOL_CACHE_STATS
 /* Test builds only: fresh (eligible miss) / reused / retained / evicted. */
 static long long g_pool_stats[4];
@@ -355,7 +420,17 @@ void blade_pool_cache_policy(long long *out) {
     out[1] = (long long)BLADE_CACHE_BUDGET;
     out[2] = BLADE_CACHE_RETAIN_ARM;
 }
+/* out[0..2] = small blocks reused, retained, freed by the exit flush;
+ * out[3] = the small-block cache on (1) / off (0). */
+static long long g_small_stats[3];
+#  define BLADE_SMALL_COUNT(k) (g_small_stats[(k)]++)
+void blade_pool_small_stats(long long *out) {
+    int k;
+    for (k = 0; k < 3; k++) out[k] = g_small_stats[k];
+    out[3] = BLADE_SMALL_ON;
+}
 #else
+#  define BLADE_SMALL_COUNT(k) ((void)0)
 #  define BLADE_POOL_COUNT(k) ((void)0)
 #endif
 
@@ -400,6 +475,21 @@ static void blade_cache_flush(void) {
 }
 #endif
 
+#if BLADE_SMALL_ON
+static char *g_small_raw[BLADE_SMALL_CLASSES][BLADE_SMALL_DEPTH];   /* true bases, by payload size / 64 - 1 */
+static int   g_small_n[BLADE_SMALL_CLASSES];
+static int   g_small_hooked;
+
+static void blade_small_flush(void) {
+    int c;
+    for (c = 0; c < BLADE_SMALL_CLASSES; c++)
+        while (g_small_n[c] > 0) {
+            blade_raw_free(g_small_raw[c][--g_small_n[c]]);
+            BLADE_SMALL_COUNT(2);
+        }
+}
+#endif
+
 static void *blade_alloc_aligned(size_t bytes) {
     char *raw;
     /* A zero-cell pool still gets storage: the emitted code may hold the
@@ -412,6 +502,15 @@ static void *blade_alloc_aligned(size_t bytes) {
                      & ~(size_t)(BLADE_POOL_ALIGN - 1);
     if (rounded < want || rounded + BLADE_POOL_HDR < rounded)
         blade_panic("error[BL8006]: allocation size overflow");
+#if BLADE_SMALL_ON
+    if (rounded <= BLADE_SMALL_MAX) {
+        int c = (int)(rounded / (size_t)BLADE_POOL_ALIGN) - 1;
+        if (g_small_n[c] > 0) {
+            BLADE_SMALL_COUNT(0);
+            return g_small_raw[c][--g_small_n[c]] + BLADE_POOL_HDR;
+        }
+    }
+#endif
 #if BLADE_POOL_CACHE_ON
     if (rounded >= BLADE_CACHE_MIN && rounded <= BLADE_CACHE_MAXBLOCK) {
         int k;
@@ -436,6 +535,12 @@ static void *blade_alloc_aligned(size_t bytes) {
     if (!raw && g_cache_n > 0) {
         /* Out of memory with pools still retained: give them back, retry once. */
         blade_cache_flush();
+        raw = (char *)blade_raw_alloc(rounded + BLADE_POOL_HDR);
+    }
+#endif
+#if BLADE_SMALL_ON
+    if (!raw) {
+        blade_small_flush();
         raw = (char *)blade_raw_alloc(rounded + BLADE_POOL_HDR);
     }
 #endif
@@ -488,6 +593,20 @@ void blade_free(void *p) {
     char *raw;
     if (!p) return;
     raw = (char *)p - BLADE_POOL_HDR;
+#if BLADE_SMALL_ON
+    {
+        size_t b = *(size_t *)raw;
+        if (b <= BLADE_SMALL_MAX) {
+            int c = (int)(b / (size_t)BLADE_POOL_ALIGN) - 1;
+            if (g_small_n[c] < BLADE_SMALL_DEPTH) {
+                if (!g_small_hooked) { g_small_hooked = 1; atexit(blade_small_flush); }
+                g_small_raw[c][g_small_n[c]++] = raw;
+                BLADE_SMALL_COUNT(1);
+                return;
+            }
+        }
+    }
+#endif
 #if BLADE_POOL_CACHE_ON
     {
         size_t b = *(size_t *)raw;

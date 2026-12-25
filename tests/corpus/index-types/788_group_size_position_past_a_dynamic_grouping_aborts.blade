@@ -1,0 +1,10 @@
+// TEST: A computed position past the sizes of a dynamic grouping aborts (aborts)
+// `extents(gk)` is a per-group result too, and here the number of groups is only
+// known at run time (the keys 7 and 3 make two): the position is checked against
+// the result's own extent. It was read unchecked (index-types/787).
+// ABORT: error[BL8006]: index out of bounds: a position outside the array (its extent)
+let keys = Int64([7, 3, 7, 3])
+let gk = group_keys(keys)
+let sizes = extents(gk)
+let k: Int64 = 1 + 1
+let bad = sizes(k)

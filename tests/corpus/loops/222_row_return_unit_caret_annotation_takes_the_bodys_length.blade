@@ -1,0 +1,11 @@
+// TEST: A Row Return Through A Unit-Carrying Caret Return Annotation Is As Long As The Body's Row
+// loops/218's callee with its return DECLARED `-> V<u>^1`. That annotation is a
+// rank and a unit: its axis is an unknown of its own, tied to no parameter. It was
+// refused (BL7004) until the length was read from the callee's body (gap G561); a
+// row whose length only the run knows still is (functions/1463).
+Unit u
+function relabel(v: T^1, w: U<u>^1) -> V<u>^1 = w <@> lambda(x) -> x * reduce(v, (+))
+let A: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let ws: Array<Float64<u> like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+let r = method_for(A) <@> lambda(row: R^1) -> relabel(row, ws) |> compute
+// EXPECT: r = [[6.0, 12.0, 18.0, 24.0], [15.0, 30.0, 45.0, 60.0]]

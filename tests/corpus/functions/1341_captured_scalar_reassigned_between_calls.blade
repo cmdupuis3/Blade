@@ -1,0 +1,19 @@
+// TEST: a function reads the captured scalar's value at each call
+// B5: a function reading a module binding is a closure of main(), bound as a
+// plain C++ lambda when it is only called. The lambda refers to the binding (it
+// is no closure VALUE, which would copy it), so a reassignment between two
+// calls reaches the second, in a map's cells too.
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let mut k: Float64 = 2.0
+function scaled(x: Float64) -> Float64 = x * k
+let before = method_for(xs) <@> lambda(x) -> scaled(x) + 1.0 |> compute
+let one = scaled(3.0)
+k = 5.0
+let after = method_for(xs) <@> lambda(x) -> scaled(x) + 1.0 |> compute
+let two = scaled(3.0)
+// EXPECT: xs = [1.0, 2.0, 4.0]
+// EXPECT: k = 5.0
+// EXPECT: before = [3.0, 5.0, 9.0]
+// EXPECT: one = 6.0
+// EXPECT: after = [6.0, 11.0, 21.0]
+// EXPECT: two = 15.0

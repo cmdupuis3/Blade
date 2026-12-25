@@ -164,7 +164,7 @@ let runNetcdfTests () =
     // "redeclared as different kind of entity". The Blade-visible index type
     // is still named `time` (asserted above); only the emitted C++ spelling
     // moves, and only for names that actually collide.
-    let mockTypeDefLines = genTypeDefs modul
+    let mockTypeDefLines = genTypeDefs (Blade.CodeGenState.installCppNameTable modul)
     let mockUsings = mockTypeDefLines |> List.filter (fun l -> l.StartsWith "using")
     check "dim `time` emits a mangled C++ alias, never a bare `using time =`"
         (List.contains "using time_ = int64_t;" mockUsings
@@ -1042,6 +1042,13 @@ let _ = nc.write("out.nc", A)
     check "genReadCompoundVar(Float32 var) reads via nc_get_var_float" (f32Has "nc_get_var_float") ""
     check "genReadCompoundVar(Float32 var) bundles Compound<float" (f32Has "nested_array_utilities::Compound<float,") ""
 
+    // An Int64 pool is `int64_t`, the type every consumer names, cast at the call
+    // (`int64_t` is `long` on Linux, G621).
+    let i64Code =
+        NetcdfProvider.CppNetcdf.genReadCompoundVar "f.nc" "B" "B_mask" "B" { crVarArr with ElemType = IRTScalar ETInt64 } crMaskArr
+    let i64Has (sub: string) = i64Code |> List.exists (fun s -> s.Contains sub)
+    check "genReadCompoundVar(Int64 var): an int64_t pool, cast at nc_get_var_longlong"
+        (i64Has "Compound<int64_t, 2> B" && i64Has "int64_t* B_dense" && i64Has "(long long*)B_dense") ""
     // Mask-type coverage: an Int32 mask reads via nc_get_var_int into an int buffer.
     let crMaskI32 = { crMaskArr with ElemType = IRTScalar ETInt32 }
     let i32Code = NetcdfProvider.CppNetcdf.genReadCompoundVar "f.nc" "B" "B_mask" "B" crVarArr crMaskI32
@@ -1959,6 +1966,66 @@ let b = ps
                       (code <> 0 && out.Contains "error[BL8015]: provider read of 'nanv'" && out.Contains "1 cell(s)" && out.Contains "first at [0, 1]") out
               | Some (Error e) -> check "netcdf: stream refusal runs" false e)
          | Error e -> skipOrFail "netcdf stream refusal" e)
+        // An ELEMENTWISE consumer of a streamed rank-2 variable (gap G406): it was
+        // BL9002, a loop over slab bounds nothing declared. It reads one band of
+        // rows at a time. Compiled lane only (the interpreter runs no `.stream`).
+        // ok = [[1, 2, 3], [4, 5, 6]]; iraw = [[1, -2147483647, 3], [4, 5, 6]];
+        // nanv = [[1, NaN, 3], [4, 5, 6]] (gen_netcdf_fixtures.py).
+        let cellwise (name: string) (label: string) (body: string) (needles: string list) =
+            match run name body with
+            | Error e -> skipOrFail $"netcdf {name}" e
+            | Ok r ->
+                check $"{label}: the store is read by bands of rows (nc_get_vara), never whole"
+                    (r.Cpp.Contains "elementwise over segments" && r.Cpp.Contains "nc_get_vara_" && not (r.Cpp.Contains "A_flat = new")) ""
+                match r.Compiled with
+                | None -> SkipLines.skipf "  SKIP %s: toolchain unavailable" label
+                | Some (Ok (code, out)) ->
+                    check $"{label}: exits 0" (code = 0) out
+                    for n in needles do check $"{label}: prints `{n}`" (out.Contains n) out
+                | Some (Error e) -> check $"{label}: compiles and runs" false e
+        let okStream = "let A = m.vars.ok |> nc.stream\n"
+        let doubled = okStream + "let g = method_for(A) <@> lambda(x: Float64) -> x * 2.0\n"
+        cellwise "nc_cell_fold" "netcdf: a cellwise map of a stream, folded" (doubled + "let s = reduce(g, (+))")
+            [ "s = [12.0, 30.0]" ]
+        cellwise "nc_cell_compute" "netcdf: a cellwise map of a stream, computed" (doubled + "let c = g |> compute")
+            [ "c = [[2.0, 4.0, 6.0], [8.0, 10.0, 12.0]]" ]
+        cellwise "nc_cell_binop" "netcdf: a stream times a scalar" (okStream + "let d = A * 2.0 |> compute")
+            [ "d = [[2.0, 4.0, 6.0], [8.0, 10.0, 12.0]]" ]
+        cellwise "nc_cell_read" "netcdf: a cellwise map of a stream, read by position" (doubled + "let t = g(1, 2)")
+            [ "t = 12.0" ]
+        cellwise "nc_cell_function" "netcdf: a cellwise map of a stream, read in a function"
+            (doubled + "function rd(i: Int64) -> Float64 = g(i, 0)\nlet a = rd(1)")
+            [ "a = 8.0" ]
+        cellwise "nc_cell_again" "netcdf: a cellwise map of a stream, mapped again"
+            (doubled + "let h = method_for(g) <@> lambda(y: Float64) -> y + 1.0 |> compute")
+            [ "h = [[3.0, 5.0, 7.0], [9.0, 11.0, 13.0]]" ]
+        cellwise "nc_cell_zip_streams" "netcdf: two streams co-iterated (Float64 and Int64)"
+            (okStream + "let B = m.vars.iraw |> nc.stream\nlet z = method_for(zip(A, B)) <@> lambda(x: Float64, y: Int64) -> x + Float64(y) |> compute")
+            [ "z = [[2.0, -2147483645.0, 6.0], [8.0, 10.0, 12.0]]" ]
+        cellwise "nc_cell_zip_read" "netcdf: a stream co-iterated with a materialized read"
+            (okStream + "let R = m.vars.ok |> nc.read\nlet z = method_for(zip(A, R)) <@> lambda(x: Float64, y: Float64) -> x * y |> compute")
+            [ "z = [[1.0, 4.0, 9.0], [16.0, 25.0, 36.0]]" ]
+        // the outer product: 21 x (1 + 10)
+        cellwise "nc_cell_outer" "netcdf: an outer product led by a stream"
+            (okStream + "let v: Array<Float64 like Idx<2>> = [1.0, 10.0]\nlet o = method_for(A, v) <@> lambda(x: Float64, y: Float64) -> x * y |> compute\nlet t = reduce(o, (+), axes = 3)")
+            [ "t = 231.0" ]
+        (match run "nc_cell_missing" "let A = m.vars.nanv |> nc.stream\nlet g = method_for(A) <@> lambda(x: Float64) -> x * 2.0\nlet s = reduce(g, (+))" with
+         | Ok r ->
+             (match r.Compiled with
+              | None -> SkipLines.skipf "  SKIP netcdf cellwise refusal: toolchain unavailable"
+              | Some (Ok (code, out)) ->
+                  check "netcdf: a streamed band holding NaN refuses (BL8015, the variable's coordinates)"
+                      (code <> 0 && out.Contains "error[BL8015]: provider read of 'nanv'" && out.Contains "1 cell(s)" && out.Contains "first at [0, 1]") out
+              | Some (Error e) -> check "netcdf: cellwise refusal runs" false e)
+         | Error e -> skipOrFail "netcdf cellwise refusal" e)
+        // The rows of a stream walked by an INNER loop are not in the band: refused by name.
+        (try
+            match run "nc_cell_inner" (okStream + "let v: Array<Float64 like Idx<5>> = [1.0, 2.0, 3.0, 4.0, 5.0]\nlet o = method_for(v, A) <@> lambda(y: Float64, x: Float64) -> x * y |> compute") with
+            | Ok _ -> check "netcdf: an outer product with the stream inside is refused (BL7001)" false "generated without a refusal"
+            | Error e -> skipOrFail "netcdf stream inside an outer product" e
+         with Blade.Diagnostics.BladeDiagnosticException d ->
+            check "netcdf: an outer product with the stream inside is refused (BL7001)"
+                (d.Code = "BL7001" && d.Message.Contains "one band of rows at a time") $"{d.Code}: {d.Message}")
         // The static fold refuses BEFORE folding, in its own phase (the `let static` assertion,
         // BL4002),
         // with the runtime sentence.

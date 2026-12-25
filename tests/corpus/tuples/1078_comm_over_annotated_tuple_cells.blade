@@ -1,0 +1,12 @@
+// TEST: A Comm Claim Over Two Annotated Tuple Cells
+// Gap G622: each parameter is ONE operand, so `comm(p, q)` addresses two
+// operands as it does for the unannotated spelling (the BL3034 refusal of
+// diagnostics/060 is about a parameter expanded into rows).
+let ts = [(Int64(1), Float64(2.0)), (Int64(3), Float64(4.0))]
+let s = method_for(ts, ts) <@> lambda(p: (Int64, Float64), q: (Int64, Float64)) where comm(p, q) -> p[0] * q[0] |> compute
+let a = s(0, 1)
+let b = s(1, 0)
+let c = s(1, 1)
+// EXPECT: a = 3
+// EXPECT: b = 3
+// EXPECT: c = 9

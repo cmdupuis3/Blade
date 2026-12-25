@@ -1,0 +1,14 @@
+// TEST: Imported kernel lambdas name their module's types (from Lib import)
+// MODULE: Lib
+// Gap G565: a lambda whose text names an index type, a struct or a constructor
+// is spliced at an importer's kernel with those names read through the import.
+// Main imports none of the types.
+module Lib
+type I = Idx<3>
+type Shape = Circle : Float64 | Empty
+struct Pair { a: Float64, b: Float64 }
+let w: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let shapes = [Circle(1.5), Empty]
+let radius = lambda(s) -> match s with | Circle(r) -> r | Empty -> 0.0
+let paired = lambda(x) -> Pair { a = x, b = x * 2.0 }
+let total = lambda(x) -> x * reduce(method_for(range<I>) <@> lambda(i) -> w(i), (+))

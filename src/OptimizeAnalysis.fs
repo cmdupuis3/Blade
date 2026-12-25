@@ -325,12 +325,12 @@ let private outerDeferredValue (facts: WriteFacts) (id: IRId) : IRExpr option =
                     live)
         // a projection of a deferred pack runs the pack
         | IRTupleProj (b, _, _) -> chase seen b
-        // an array VIEW (partial index `m(i)`, slice,
+        // an array VIEW (partial index `m(i)`,
         // shift, reverse, curry) of a deferred value is
         // virtual too: reading it runs the producer
         // (EmitLlvm rowView keeps AVirt / AVirtFlat).
         // An explicit `|> compute` stays the boundary.
-        | IRIndex (b, _, _) | IRSlice (b, _, _, _) | IRShift (b, _, _, _)
+        | IRIndex (b, _, _) | IRShift (b, _, _, _)
         | IRReverse (b, _) | IRCurry (b, _, _) when not (try holdsNoStorage (typeOf x) with _ -> true) ->
             chase seen b
         | IRTuple es ->
@@ -498,7 +498,7 @@ let private writeAnalyzer (facts: WriteFacts) =
                     writeJoin fromInit (rebound seen id)
             | _ when scalarTyped -> writeNone
             | IRVar _ | IRParam _ -> { writeNone with External = true }
-            | IRIndex (b, _, _) | IRFieldAccess (b, _) | IRSlice (b, _, _, _) | IRShift (b, _, _, _)
+            | IRIndex (b, _, _) | IRFieldAccess (b, _) | IRShift (b, _, _, _)
             | IRReverse (b, _) | IRCurry (b, _, _) -> prov seen b
             | IRTupleProj (IRTuple es, i, false) when i >= 0 && i < es.Length -> prov seen (es[i])
             | IRTupleProj (b, _, _) -> prov seen b

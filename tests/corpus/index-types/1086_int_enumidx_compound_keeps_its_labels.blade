@@ -1,0 +1,48 @@
+// TEST: A Compound Array Over An Integer EnumIdx Keeps Its Labels
+// Gap G753 in the other places a compound meets a coordinate: a mask of two axes,
+// a trailing axis, a map or an operator over the compound, a declared parameter, a
+// struct field, a tuple member, an alias, and writes.
+type R = EnumIdx<[2, 0, 1]>
+type J = Idx<2>
+let v: Array<Int64 like R> = [10, 20, 40]
+let m = mask(v, lambda(x) -> x > 0)
+let B = compound(v, m)
+let g: Array<Int64 like R, J> = [[10, 11], [20, 21], [40, 41]]
+let gm = mask(g, lambda(x) -> x > 10)
+let G = compound(g, gm)
+let g21 = G(2, 1)
+// EXPECT: g21 = 11
+let g10 = G(1, 0)
+// EXPECT: g10 = 40
+let cells = method_for(range<CompoundIdx<gm>>) <@> lambda(r, j) -> g(r, (j : J)) - G(r, j) + Int64(r) * 10 + Int64(j) |> compute
+// EXPECT: cells = [21, 0, 1, 10, 11]
+let rows: Array<Bool like R> = [true, false, true]
+let T = compound(g, rows)
+let t11 = T(1, (1 : J))
+// EXPECT: t11 = 41
+let doubled = method_for(B) <@> lambda(x) -> x * 2 |> compute
+let d2 = doubled(2)
+// EXPECT: d2 = 20
+let summed = B + B
+let s1 = summed(1)
+// EXPECT: s1 = 80
+function pick(b: Array<Int64 like CompoundIdx<m>>, k: Int64) -> Int64 = b(2) * 100 + b(k)
+let p = pick(B, Int64(1))
+// EXPECT: p = 1040
+struct Box { b: Array<Int64 like CompoundIdx<m>>, n: Int64 }
+let box = Box { b = B, n = 1 }
+let bx = box.b(0)
+// EXPECT: bx = 20
+let pair = (B, 3)
+let pr = pair[0](2)
+// EXPECT: pr = 10
+let other = B
+let o = other(1)
+// EXPECT: o = 40
+let mut W = compound(v, m)
+W(2) = 99
+let k = 1
+W(k) = 77
+W(0) += 5
+let w = (W(2), W(0), W(1))
+// EXPECT: w = (99, 25, 77)

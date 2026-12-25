@@ -1,0 +1,17 @@
+// TEST: Computed static extents that are not zero keep their content
+// Gap G615, the near misses of static/121 to 124: a `%` that leaves a
+// remainder, an `if` whose zero arm is not taken, a static function that
+// answers its argument.
+let static one = 5 % 4
+let static two = if one == 1 then 2 else 0
+static function at_least_one(k: Int64) -> Int64 = if k > 0 then k else 1
+let static three = at_least_one(3)
+let a: Array<Float64 like Idx<one>> = [4.0]
+let b: Array<Float64 like Idx<two>> = [1.0, 2.0]
+let c: Array<Float64 like Idx<three>> = [1.0, 2.0, 3.0]
+let sa = reduce(a, (+))
+let sb = reduce(b, (+))
+let sc = reduce(c, (+))
+// EXPECT: sa = 4.0
+// EXPECT: sb = 3.0
+// EXPECT: sc = 6.0

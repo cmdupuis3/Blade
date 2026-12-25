@@ -1,0 +1,33 @@
+// TEST: Fold Over A Named Guard Of An Uncomputed Map
+// G423: a named guard (or choice) of an uncomputed map is the operand of a map
+// that is folded at top level. The fused fold reads its operands by name, and
+// a guard was not listed among the deferred operands it materializes first
+// (CodeGenBinding.collectReduceDeferredOperandIds), so the C++ named an array
+// nothing declared (BL9002). A guard that does not hold evaluates no cell of
+// its map: `bad` divides by zero in every cell and never runs.
+type J = Idx<2>
+type I = Idx<3>
+let on: Int64 = 1
+let z: Int64 = 0
+let a2: Array<Int64 like J, I> = [[1, 2, 4], [8, 16, 32]]
+let ok2 = method_for(a2) <@> lambda(v) -> v * 2
+let yes2 = guard(on > 0, ok2)
+let no2 = guard(on > 1, ok2)
+let g2 = method_for(yes2) <@> lambda(v) -> v * 10
+let s_yes = reduce(reduce(g2, (+)), (+))
+let s_no = reduce(reduce(no2, (+)), (+))
+let a1: Array<Int64 like I> = [1, 2, 3]
+let ok1 = method_for(a1) <@> lambda(v) -> v * 2
+let bad1 = method_for(a1) <@> lambda(v) -> v / z
+let yes1 = guard(on > 0, ok1)
+let no1 = guard(on > 1, bad1)
+let r_yes = reduce(method_for(yes1) <@> lambda(v) -> v + 1, (+))
+let r_no = reduce(method_for(no1) <@> lambda(v) -> v + 1, (+))
+let low = method_for(a1) <@> lambda(v) -> v - 2
+let pick = low <|> ok1
+let r_pick = reduce(method_for(pick) <@> lambda(v) -> v * 10, (+))
+// EXPECT: s_yes = 1260
+// EXPECT: s_no = 0
+// EXPECT: r_yes = 15
+// EXPECT: r_no = 3
+// EXPECT: r_pick = 40

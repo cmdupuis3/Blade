@@ -30,9 +30,11 @@
 /// reference outside a static former is an error. Modules with no static
 /// former are untouched. Single-lambda statics keep their existing
 /// function-declaration exemption. Staged statics resolve in DECLARATION
-/// ORDER (no forward references among staged statics); imported
-/// (cross-module) staged statics are out of scope -- ground qualified
-/// statics keep working via the existing checkModule seed.
+/// ORDER (no forward references among staged statics). What a module imports
+/// is read under the name it is imported by (`n`, `Lib.n`, `rep`, `Lib.rep`):
+/// a ground static is its value, and a static function unfolds over the
+/// statics of the module that declares it (G737). An imported STAGED static is
+/// out of scope.
 ///
 /// Poly interplay: none. Unfolding completes before typechecking, so
 /// computePolyArity and the partial-application eta-expansion see ordinary
@@ -179,7 +181,7 @@ let private containsStatic (e: Expr) : bool =
 
 /// Every name a pattern binds -- ALL pattern kinds (StaticEval's
 /// collectPatternBindings omits PatCons, which is a real binder here).
-let rec private patternBinders (pat: Pattern) : Set<string> =
+let rec internal patternBinders (pat: Pattern) : Set<string> =
     match pat.Kind with
     | PatternKind.PatWildcard | PatternKind.PatLit _ -> Set.empty
     | PatternKind.PatVar n -> Set.singleton n
@@ -456,7 +458,36 @@ type private UCtx = {
     Env: StaticEnv
     Counter: int ref
     Inlined: System.Collections.Generic.HashSet<string>
+    /// The program's modules, where an imported static function is found.
+    Modules: ModuleDecl list
+    /// The (module, name) of each imported static function inlined here.
+    InlinedImports: System.Collections.Generic.HashSet<QualifiedName * string>
 }
+
+/// The module that declares the static function `def`.
+let private homeModuleOf (ctx: UCtx) (def: StaticFuncDef) : ModuleDecl option =
+    ctx.Modules |> List.tryFind (fun m ->
+        m.Decls |> List.exists (fun d ->
+            match d.Value with
+            | DeclFunction fd -> obj.ReferenceEquals (fd.Body, def.Body)
+            | _ -> false))
+
+/// Every name a module binds at its top level, its selective imports included.
+let private topLevelNames (m: ModuleDecl) : Set<string> =
+    m.Decls |> List.map (fun d ->
+        match d.Value with
+        | DeclLet b | DeclStatic b -> patternBinders b.Pattern
+        | DeclFunction f -> Set.singleton f.Name
+        | DeclImport (qname, ImportQualified alias) -> Set.singleton (alias |> Option.defaultWith (fun () -> List.last qname))
+        | DeclImport (_, ImportSelective names) -> Set.ofList names
+        | _ -> Set.empty) |> Set.unionMany
+
+/// Rewrite every runtime expression a staged value holds.
+let rec private mapOpaque (f: Expr -> Expr) (v: UValue) : UValue =
+    match v with
+    | UGround _ -> v
+    | UOpaque e -> UOpaque (f e)
+    | UTuple vs -> UTuple (vs |> List.map (mapOpaque f))
 
 /// Evaluate an expression in the staged domain. `inInline` is true inside an
 /// inlined static-function body, where control flow MUST fold (a residual
@@ -471,6 +502,9 @@ let rec private ueval (ctx: UCtx) (staged: Map<string, UValue>)
     | Error _ ->
         let recur = ueval ctx staged inInline (fuel - 1)
         match expr.Kind with
+        | ExprKind.ExprApp (({ Kind = ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, f) } as head), args)
+                when Map.containsKey $"{alias}.{f}" ctx.Env.Functions ->
+            ueval ctx staged inInline fuel (inheritSpan expr (ExprApp (inheritSpan head (ExprVar $"{alias}.{f}"), args)))
         | ExprKind.ExprVar n when Map.containsKey n staged -> staged[n]
         | ExprKind.ExprTuple es -> UTuple (es |> List.map recur)
         | ExprKind.ExprTupleIndex (head, idxE) ->
@@ -490,6 +524,32 @@ let rec private ueval (ctx: UCtx) (staged: Map<string, UValue>)
             if args.Length <> fd.Params.Length then
                 raise (UnfoldError $"static unfolding: '{fname}' expects {fd.Params.Length} argument(s), got {args.Length}")
             let argVals = args |> List.map recur
+            match Map.tryFind fname ctx.Env.Homes, homeModuleOf ctx fd with
+            // IMPORTED: the body reads its own module's statics, never the ones
+            // of this module, so it unfolds in that module's environment. The
+            // caller's runtime expressions cross as names no source can spell,
+            // and are put back in what comes out.
+            | Some homeEnv, Some home ->
+                let passed = System.Collections.Generic.Dictionary<string, Expr>()
+                let hide (e: Expr) =
+                    let n = $"__unf'{ctx.Counter.Value}"
+                    ctx.Counter.Value <- ctx.Counter.Value + 1
+                    passed[n] <- e
+                    inheritSpan e (ExprVar n)
+                let hidden = argVals |> List.map (mapOpaque hide >> uvalueToExpr)
+                let homeCtx = { ctx with Env = homeEnv; Inlined = System.Collections.Generic.HashSet<string>() }
+                let call = inheritSpan expr (ExprApp (inheritSpan expr (ExprVar fd.Name), hidden))
+                let built = ueval homeCtx Map.empty true (fuel - 1) call
+                for n in homeCtx.Inlined do ctx.InlinedImports.Add ((home.Name, n)) |> ignore
+                let homeNames = topLevelNames home
+                let putBack (e: Expr) =
+                    match Set.intersect (collectAllVars e) homeNames |> Set.toList with
+                    | n :: _ ->
+                        let homeName = String.concat "." home.Name
+                        raise (UnfoldError $"static unfolding: '{fname}' is imported, and what it builds reads '{n}' of its own module '{homeName}' at run time; pass that value as an argument, or build it in '{homeName}'")
+                    | [] -> substFree (passed |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq) e
+                mapOpaque putBack built
+            | _ ->
             ctx.Inlined.Add fname |> ignore
             let inst = ctx.Counter.Value
             ctx.Counter.Value <- inst + 1
@@ -531,15 +591,40 @@ let private unfoldFormer (ctx: UCtx) (staged: Map<string, UValue>) (inner: Expr)
 
 // Module pass
 
-let private unfoldModule (m: ModuleDecl) : ModuleDecl =
+/// Does a declaration of `decls` other than `fname` itself name `fname`?
+let private referencedIn (decls: Located<Decl> list) (fname: string) : bool =
+    decls |> List.exists (fun d ->
+        match d.Value with
+        | DeclFunction fd when fd.Name = fname -> false  // self-recursion doesn't count
+        | DeclFunction fd -> Set.contains fname (collectAllVars fd.Body)
+        | DeclLet b | DeclStatic b -> Set.contains fname (collectAllVars b.Value)
+        | DeclType (TyDeclStruct (_, _, fields, constraints, _)) ->
+            // Where-conjuncts, field-bound exprs, and field defaults are
+            // real references: the checker synthesizes runtime guards
+            // that CALL these functions at every assignment site.
+            let fieldExprs =
+                fields |> List.collect (fun f ->
+                    (match f.Bound with
+                     | Some fb -> [fb.Lo; fb.Hi] |> List.choose id
+                     | None -> [])
+                    @ Option.toList f.Default)
+            constraints @ fieldExprs
+            |> List.exists (fun e -> Set.contains fname (collectAllVars e))
+        | DeclType (TyDeclMutualGroup (_, constraints)) ->
+            constraints |> List.exists (fun e -> Set.contains fname (collectAllVars e))
+        | _ -> false)
+
+let private unfoldModule (modules: ModuleDecl list) (inlinedImports: System.Collections.Generic.HashSet<QualifiedName * string>)
+                         (m: ModuleDecl) : ModuleDecl =
     // Phase 1: ground statics + static functions via the existing resolver.
     // Fold failures are NOT reported here -- checkModule owns the fold-or-fail
     // assertion; we only need the ground environment.
     let senv =
-        match resolveStatics m.Decls with
+        match resolveModuleStatics modules m.Decls with
         | Ok (env, _failures) -> env
         | Error cycleMsg -> raise (UnfoldError cycleMsg)
-    let ctx = { Env = senv; Counter = ref 0; Inlined = System.Collections.Generic.HashSet<string>() }
+    let ctx = { Env = senv; Counter = ref 0; Inlined = System.Collections.Generic.HashSet<string>()
+                Modules = modules; InlinedImports = inlinedImports }
 
     // Phase 2: classify staged statics in declaration order. A `let static
     // qs = (lambda..., ...)` (tuple with opaque leaves, or a bare
@@ -628,32 +713,15 @@ let private unfoldModule (m: ModuleDecl) : ModuleDecl =
             match d.Value with
             | DeclStatic { Pattern = { Kind = PatternKind.PatVar n } } -> not (Map.containsKey n staged)
             | _ -> true)
-    let referencedElsewhere (fname: string) =
-        declsAfterStaged |> List.exists (fun d ->
-            match d.Value with
-            | DeclFunction fd when fd.Name = fname -> false  // self-recursion doesn't count
-            | DeclFunction fd -> Set.contains fname (collectAllVars fd.Body)
-            | DeclLet b | DeclStatic b -> Set.contains fname (collectAllVars b.Value)
-            | DeclType (TyDeclStruct (_, _, fields, constraints, _)) ->
-                // Where-conjuncts, field-bound exprs, and field defaults are
-                // real references: the checker synthesizes runtime guards
-                // that CALL these functions at every assignment site.
-                let fieldExprs =
-                    fields |> List.collect (fun f ->
-                        (match f.Bound with
-                         | Some fb -> [fb.Lo; fb.Hi] |> List.choose id
-                         | None -> [])
-                        @ Option.toList f.Default)
-                constraints @ fieldExprs
-                |> List.exists (fun e -> Set.contains fname (collectAllVars e))
-            | DeclType (TyDeclMutualGroup (_, constraints)) ->
-                constraints |> List.exists (fun e -> Set.contains fname (collectAllVars e))
-            | _ -> false)
-    let decls' =
-        declsAfterStaged |> List.filter (fun d ->
-            match d.Value with
-            | DeclFunction fd when fd.IsStatic && ctx.Inlined.Contains fd.Name && not (referencedElsewhere fd.Name) -> false
-            | _ -> true)
+    // (repeated: one may be named only by another that goes)
+    let rec dropInlined (decls: Located<Decl> list) =
+        let kept =
+            decls |> List.filter (fun d ->
+                match d.Value with
+                | DeclFunction fd when fd.IsStatic && ctx.Inlined.Contains fd.Name && not (referencedIn decls fd.Name) -> false
+                | _ -> true)
+        if kept.Length = decls.Length then kept else dropInlined kept
+    let decls' = dropInlined declsAfterStaged
     Blade.Ast.setSynthSpan (noSpan)
     { m with Decls = decls' }
 
@@ -668,9 +736,48 @@ let private expandStr (program: Program) : Result<Program, string> =
                 | DeclLet b | DeclStatic b -> containsStatic b.Value
                 | DeclFunction fd -> containsStatic fd.Body
                 | _ -> false)
+        let inlinedImports = System.Collections.Generic.HashSet<QualifiedName * string>()
         let modules' =
-            program.Modules |> List.map (fun m -> if usesStaticFormers m then unfoldModule m else m)
-        Ok { program with Modules = modules' }
+            program.Modules |> List.map (fun m -> if usesStaticFormers m then unfoldModule program.Modules inlinedImports m else m)
+        // A static function that lived only to be unfolded in an importer goes
+        // the way of a local one: deleted when nothing names it any more, and
+        // with it the import of its name.
+        let unreferenced (modules: ModuleDecl list) (home: QualifiedName, f: string) =
+            modules |> List.forall (fun m ->
+                let importsIt (d: Located<Decl>) =
+                    match d.Value with
+                    | DeclImport (q, ImportSelective names) -> q = home && List.contains f names
+                    | _ -> false
+                let qualified (e: Expr) =
+                    let mutable found = false
+                    mapExprPre (fun x ->
+                        (match x.Kind with ExprKind.ExprField (_, field) when field = f -> found <- true | _ -> ())
+                        None) e |> ignore
+                    found
+                let names = m.Name = home || List.exists importsIt m.Decls
+                not (names && referencedIn m.Decls f)
+                && not (m.Decls |> List.exists (fun d ->
+                            match d.Value with
+                            | DeclLet b | DeclStatic b -> qualified b.Value
+                            | DeclFunction fd -> qualified fd.Body
+                            // a re-export is not followed
+                            | DeclImport (q, ImportSelective names) -> q <> home && List.contains f names
+                            | _ -> false)))
+        // (repeated: one may be named only by another that goes)
+        let rec dropImported (left: Set<QualifiedName * string>) (modules: ModuleDecl list) =
+            let gone = left |> Set.filter (unreferenced modules)
+            if Set.isEmpty gone then modules else
+            modules |> List.map (fun m ->
+                { m with
+                    Decls =
+                        m.Decls |> List.choose (fun d ->
+                            match d.Value with
+                            | DeclFunction fd when Set.contains (m.Name, fd.Name) gone -> None
+                            | DeclImport (q, ImportSelective names) when names |> List.exists (fun n -> Set.contains (q, n) gone) ->
+                                Some { d with Value = DeclImport (q, ImportSelective (names |> List.filter (fun n -> not (Set.contains (q, n) gone)))) }
+                            | _ -> Some d) })
+            |> dropImported (Set.difference left gone)
+        Ok { program with Modules = dropImported (Set.ofSeq inlinedImports) modules' }
     with UnfoldError msg -> Error msg
 
 /// Boundary: string-errored internals -> coded diagnostics. The span is the
@@ -681,6 +788,33 @@ let expand (program: Program) : Result<Program, Blade.Diagnostics.Diagnostic lis
     expandStr program
     |> Result.mapError (fun msg ->
         [ Blade.Diagnostics.mkError "BL4002" (Blade.Diagnostics.Codes.phaseOfCode "BL4002") (Blade.Ast.synthSpan ()) msg ])
+
+/// The statics an elaborator may read inside `body`: those of the module less
+/// every name the body, or `ps`, the parameters around it, binds. The static
+/// arguments of an operation are looked up by NAME, so a parameter `k` beside a
+/// `let static k` was read as the static.
+let hideLocalStatics (statics: StaticEnv) (ps: ParamDecl list) (body: Expr) : StaticEnv =
+    let mutable bound = ps |> List.map _.Name |> Set.ofList
+    let bind (names: Set<string>) = bound <- Set.union names bound
+    let rec stmt (s: Stmt) =
+        match s with
+        | StmtSpanned (i, _) -> stmt i
+        | StmtLet b -> bind (patternBinders b.Pattern)
+        | StmtForIn (v, _, b) -> bind (Set.singleton v); List.iter stmt b
+        | _ -> ()
+    mapExprPre (fun x ->
+        (match x.Kind with
+         | ExprKind.ExprLambda (ls, _, _) -> bind (ls |> List.map _.Name |> Set.ofList)
+         | ExprKind.ExprLet (b, _) -> bind (patternBinders b.Pattern)
+         | ExprKind.ExprMatch (_, cases) -> cases |> List.iter (fun c -> bind (patternBinders c.Pattern))
+         | ExprKind.ExprBlock (ss, _) -> ss |> List.iter stmt
+         | ExprKind.ExprRecArray d -> bind (Set.ofList (d.Name :: d.PrefixVar :: d.StepVar :: d.StepRest @ (d.SeedArm |> Option.map fst |> Option.toList)))
+         | _ -> ())
+        None) body |> ignore
+    // (an alias `Lib` hides `Lib.n` as well)
+    let visible (n: string) = not (bound.Contains (n.Split('.')[0]))
+    if bound.IsEmpty then statics
+    else { statics with Values = statics.Values |> Map.filter (fun n _ -> visible n) }
 
 /// Every expression a declaration evaluates: a binding's value, a function's
 /// (or method's) body and parameter defaults, a type's constraints.

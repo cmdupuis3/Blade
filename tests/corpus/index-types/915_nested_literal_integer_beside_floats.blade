@@ -1,0 +1,8 @@
+// TEST: Integer literals beside float literals in another row are floats
+// Gap G596: at rank 1 `[1, 2.5]` is a float array (formalism 2.4), and the rows
+// of a nested literal are judged the same way. The ragged one was a narrowing
+// that g++ refused (BL9002).
+let ragged = [[1], [2.5, 3.5]]
+// EXPECT: ragged = [[1.0], [2.5, 3.5]]
+let square = [[1, 2], [3.5, 4.5]]
+// EXPECT: square = [[1.0, 2.0], [3.5, 4.5]]

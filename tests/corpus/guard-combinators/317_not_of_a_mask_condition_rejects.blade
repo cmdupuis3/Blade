@@ -1,0 +1,8 @@
+// TEST: NOT of a mask as the condition of a guard (rejects)
+// Gap G768: `!m` is a mask, as `m` is (guard-combinators/138), and the condition
+// of a guard is one Bool. It was accepted and zeroed every cell.
+// ERROR: BL3001
+// ERROR-CONTAINS: the condition of a `guard` must be one Bool
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let m = mask(xs, lambda(x) -> x > 1.5)
+let r = guard(!m, xs) |> compute

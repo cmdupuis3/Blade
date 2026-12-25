@@ -355,7 +355,7 @@ let private emitInWorkers (licensed: bool) (slice: Slice) (categories: string li
                     | None -> "an emission worker exited before it was ready"
                 lock gate (fun () -> startFailure.Value <- Some why)
             (try w.StandardInput.Close() with :? IOException -> ())
-            if not (w.WaitForExit 10000) then (try w.Kill() with _ -> ())
+            if not (w.WaitForExit 10000) then (try w.Kill true with _ -> ())
     let threads =
         [ for _ in 1 .. jobs do
             let t = System.Threading.Thread(lane)
@@ -488,7 +488,7 @@ let runOptDiffTestsOver (slice: Slice) (licensed: bool) (categories: string list
             // PHASE 2, parallel: nothing here reads an optimizer gate.
             let results =
                 pending.ToArray()
-                |> Array.Parallel.map (fun p -> (p, compileAndRun outDir (p.Stem + "_on") p.On, compileAndRun outDir (p.Stem + "_off") p.Off))
+                |> mapInFlight (fun _ p -> (p, compileAndRun outDir (p.Stem + "_on") p.On, compileAndRun outDir (p.Stem + "_off") p.Off))
             for (p, on, off) in results do
                 // the culprits are computed only when a failure prints them
                 let who () = culpritsOf p |> String.concat "+"

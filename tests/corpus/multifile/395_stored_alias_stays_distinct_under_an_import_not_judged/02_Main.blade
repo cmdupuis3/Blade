@@ -1,0 +1,19 @@
+// TEST: Stored alias stays distinct under an import that may write
+// MODULE: Main
+// Gap G610, the other fail-closed members: an import that calls a function
+// passed to it, and one that writes its own module's array. The proof does not
+// ask whose storage a write reaches, so each pair stays two arrays, dense.
+module Main
+import Lib
+let A: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let B = A
+let P = method_for(A, B) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let v = Lib.through(lambda(x) -> x + 1.0, B(1))
+let C: Array<Float64 like Idx<2>> = [3.0, 4.0]
+let D = C
+let Q = method_for(C, D) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+let w = Lib.note(D(0))
+// EXPECT: P = [[1.0, 2.0], [2.0, 4.0]]
+// EXPECT: v = 3.0
+// EXPECT: Q = [[9.0, 12.0], [12.0, 16.0]]
+// EXPECT: w = 4.0

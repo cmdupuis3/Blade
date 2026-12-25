@@ -1,0 +1,10 @@
+// TEST: a one-value lambda's first call decides its T^1 parameter for every later one (rejects)
+let r = {
+    let total = lambda(x: T^1) -> reduce(x, (+))
+    let t = (total, 1)
+    let w: Array<Float64 like Idx<2>> = [0.1, 0.2]
+    let y: Array<Float32 like Idx<2>> = [0.1, 0.2]
+    let a = total(w)
+    total(y)
+}
+// ERROR: BL3001

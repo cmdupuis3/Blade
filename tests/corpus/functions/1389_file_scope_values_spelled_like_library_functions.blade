@@ -1,0 +1,23 @@
+// TEST: Values the emitter lifts to file scope, spelled like C library functions
+// ============================================================================
+// Gap G696: f is a file-scope C++ function (a kernel inside g reaches it), so
+// the bindings it reads are declared at file scope too, where `double time;`
+// redeclares <ctime>'s function (BL9002). M_PI is a glibc macro.
+// ============================================================================
+type I = Idx<3>
+static struct Pair {
+    j: Int32<min=0, max=2>,
+    k: Int32<min=0, max=2>
+} where j < k
+let a: Array<Float64 like I> = [1.0, 2.0, 3.0]
+let time: Float64 = 6.0
+let gamma: Float64 = 0.5
+let index: Array<Float64 like I> = [2.0, 2.0, 2.0]
+let M_PI: Float64 = 1.0
+function f(x: Float64) -> Float64 = x * time * gamma * index((1 : I)) * M_PI
+function g(q: Array<Float64 like I>) -> Float64 =
+    reduce(method_for(range<Pair>) <@> lambda(j, k) -> f(q((j : I)) * q((k : I))), (+))
+let t = method_for(range<I>) <@> lambda(i) -> g(a) * a(i) |> compute
+// EXPECT: time = 6.0
+// EXPECT: gamma = 0.5
+// EXPECT: t = [66.0, 132.0, 198.0]

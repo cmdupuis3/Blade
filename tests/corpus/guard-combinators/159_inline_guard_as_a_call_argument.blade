@@ -1,0 +1,43 @@
+// TEST: Inline Guard As A Call Argument
+// G331: an array guard written in the argument slot of a call is the array it
+// means (its body's cells, or zeros of the body's shape: formalism 10.4). A
+// generic callee learned no element type from it (BL6001), and the C++ lane
+// rendered `(p ? a : 0.0)`. At top level, in arithmetic, in a function body, in
+// a kernel, over a stored array and over a map; a choice in the same slot. The
+// map of `idle` divides by zero: a false guard runs none of it.
+type I = Idx<3>
+let cf: Array<Float64 like I> = [1.5, 0.0, -2.0]
+let cf2: Array<Float64 like I> = [9.0, 4.0, 3.0]
+let ci: Array<Int64 like I> = [4, 5, 6]
+let xs: Array<Float64 like Idx<2>> = [1.0, -1.0]
+let nil: Int64 = 0
+let yes: Bool = true
+let no: Bool = false
+function tot(v: T^1) -> T^0 = reduce(v, (+))
+function diff(a: T^1, b: T^1) -> T^0 = reduce(a, (+)) - reduce(b, (+))
+function atot(v: Array<Float64 like I>) -> Float64 = reduce(v, (+))
+function inbody(p: Bool, x: Array<Float64 like I>) -> Float64 = tot(guard(p, x)) - x(0)
+let on = tot(guard(yes, cf2))
+let off = tot(guard(no, cf2))
+let declared = atot(guard(yes, cf2))
+let computed = tot(guard(yes, cf2) |> compute)
+let mapped = tot(guard(yes, method_for(cf2) <@> lambda(v) -> v * 2.0))
+let summed = tot(guard(yes, cf2)) + 1.0
+let two = diff(guard(yes, cf2), guard(no, cf2))
+let chosen = tot(cf <|> cf2)
+let body_on = inbody(yes, cf2)
+let body_off = inbody(no, cf2)
+let per_cell = method_for(xs) <@> lambda(x) -> tot(guard(x > 0.0, cf2)) |> compute
+let idle = tot(guard(no, method_for(ci) <@> lambda(n: Int64) -> n / nil))
+// EXPECT: on = 16.0
+// EXPECT: off = 0.0
+// EXPECT: declared = 16.0
+// EXPECT: computed = 16.0
+// EXPECT: mapped = 32.0
+// EXPECT: summed = 17.0
+// EXPECT: two = 16.0
+// EXPECT: chosen = 3.5
+// EXPECT: body_on = 7.0
+// EXPECT: body_off = -9.0
+// EXPECT: per_cell = [16.0, 0.0]
+// EXPECT: idle = 0

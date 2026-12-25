@@ -1,0 +1,15 @@
+// TEST: A Stage In A Kernel Body Adds Two Units (rejects)
+// ERROR: BL3006
+// Gap G672: `w` is open while the stage is typed, so the clash is put off to the
+// kernel's application, where the stage of a kernel body was not read: a length
+// was added to a time.
+Unit meters
+Unit seconds
+let t: Float64<seconds> = 1.0
+let d: Array<Float64<meters> like Idx<2>> = [4.0, 2.0]
+let far = sort(d, lambda(x: Float64<meters>) -> x)
+let ws: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let bad = method_for(ws) <@> lambda(w) -> {
+    let e = (lambda(x) -> x * w + t) <$> far |> compute
+    reduce(e, (+))
+} |> compute

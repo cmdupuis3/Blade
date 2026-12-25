@@ -1,0 +1,19 @@
+// TEST: A Computed `mut` Parameter In A Returned Tuple Or Struct Is A Copy
+// Gap G758, the carrier members: the tuple's array and the struct's field are copies.
+type I = Idx<2>
+struct B { v: Array<Int64 like I>, n: Int64 }
+let mut a: Array<Int64 like I> = [1, 2]
+function f(x: mut Array<Int64 like I>) = { x(0) = 5; (x |> compute, 1) }
+let t = f(a)
+let mut w = t[0]
+w(1) = 60
+let mut c: Array<Int64 like I> = [1, 2]
+function snap(x: mut Array<Int64 like I>, k: Int64) -> B = {
+    x(0) = x(0) + 1
+    B { v = x |> compute, n = k }
+}
+let s1 = snap(c, 1)
+let s2 = snap(c, 2)
+let u = s1.v(0) * 10 + s2.v(0)
+// EXPECT: a = [5, 2]
+// EXPECT: u = 23

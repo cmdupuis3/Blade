@@ -1,0 +1,8 @@
+// TEST: a computed compound subscript that is no label (aborts)
+// Gap G753: 0 is a position of the axis, but none of its labels.
+type R = EnumIdx<[3, 1, 2]>
+let v: Array<Int64 like R> = [10, 20, 40]
+let B = compound(v, mask(v, lambda(x) -> x > 0))
+let k = 0
+let x = B(k)
+// ABORT: BL8006

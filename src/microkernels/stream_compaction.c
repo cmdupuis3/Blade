@@ -15,10 +15,14 @@
  *   B  simd      : 4-wide, pext -> 4-bit mask -> 16-entry permute table
  *   Z  simd+skip : B plus a "whole vector unselected" store-skip branch
  *
+ *   V  avx-512   : 8-wide, vptestmb -> k, vcompresspd to a REGISTER, plain store
+ *                  (the memory form of vcompress is microcoded on Zen 4)
+ *
  * ARMS (int32/float, 32-bit): R32 / A32 / C (8-wide, 256-entry table)
+ *                             V32 (16-wide, vpcompressd to a register)
  *
  * Build: gcc -O3 -march=native -ffp-contract=fast -o compaction.exe compaction.c
- * Run  : ./compaction.exe [verify|bench|both] [N]
+ * Run  : ./compaction.exe [verify|bench|both] [N] [reps]
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -156,6 +160,39 @@ static size_t cmp_simd_skip(const double* restrict a, const uint8_t* restrict m,
     return k;
 }
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+#define HAVE_VCOMP 1
+/* full-width stores never pass out[n]: k <= i, and i+8 <= n */
+__attribute__((noinline))
+static size_t cmp_vcomp(const double* restrict a, const uint8_t* restrict m,
+                        size_t n, double* restrict out){
+    size_t i=0,k=0;
+    for(; i+8<=n; i+=8){
+        __m128i b = _mm_loadl_epi64((const __m128i*)(m+i));
+        unsigned bm = (unsigned)_mm_test_epi8_mask(b,b) & 0xFFu;
+        _mm512_storeu_pd(out+k, _mm512_maskz_compress_pd((__mmask8)bm, _mm512_loadu_pd(a+i)));
+        k += (unsigned)__builtin_popcount(bm);
+    }
+    for(; i<n; i++){ out[k]=a[i]; k += (size_t)m[i]; }
+    return k;
+}
+__attribute__((noinline))
+static size_t cmp32_vcomp(const int32_t* restrict a, const uint8_t* restrict m,
+                          size_t n, int32_t* restrict out){
+    size_t i=0,k=0;
+    for(; i+16<=n; i+=16){
+        __m128i b = _mm_loadu_si128((const __m128i*)(m+i));
+        unsigned bm = (unsigned)_mm_test_epi8_mask(b,b);
+        _mm512_storeu_si512(out+k, _mm512_maskz_compress_epi32((__mmask16)bm, _mm512_loadu_si512(a+i)));
+        k += (unsigned)__builtin_popcount(bm);
+    }
+    for(; i<n; i++){ out[k]=a[i]; k += (size_t)m[i]; }
+    return k;
+}
+#else
+#define HAVE_VCOMP 0
+#endif
+
 /* ============================================================= INT32 ARMS */
 __attribute__((noinline))
 static size_t cmp32_ref(const int32_t* restrict a, const uint8_t* restrict m,
@@ -202,10 +239,11 @@ static uint64_t sink_u64 = 0;
 typedef size_t (*dfn)(const double*,const uint8_t*,size_t,double*);
 typedef size_t (*ifn)(const int32_t*,const uint8_t*,size_t,int32_t*);
 
-static const char* DNAME[5] = {"R","Rb","A","B","Z"};
-static dfn         DFN[5];
-static const char* INAME[3] = {"R32","A32","C"};
-static ifn         IFN[3];
+enum { ND = 5+HAVE_VCOMP, NI = 3+HAVE_VCOMP };
+static const char* DNAME[6] = {"R","Rb","A","B","Z","V"};
+static dfn         DFN[6];
+static const char* INAME[4] = {"R32","A32","C","V32"};
+static ifn         IFN[4];
 
 static int verify_one(double*a,int32_t*a32,uint8_t*m,size_t n,
                       double*ref,double*tst,int32_t*ref32,int32_t*tst32,
@@ -222,7 +260,7 @@ static int verify_one(double*a,int32_t*a32,uint8_t*m,size_t n,
         k++;
     }
 
-    for(int s=1;s<5;s++){
+    for(int s=1;s<ND;s++){
         memset(tst,0xCD,(n+8)*sizeof(double));
         size_t k = DFN[s](a,m,n,tst);
         if(k!=kR){ printf("  FAIL %s arm %s: count %zu != %zu\n",tag,DNAME[s],k,kR); bad=1; continue; }
@@ -234,7 +272,7 @@ static int verify_one(double*a,int32_t*a32,uint8_t*m,size_t n,
     memset(ref32,0xAB,(n+8)*sizeof(int32_t));
     size_t k32R = IFN[0](a32,m,n,ref32);
     if(k32R!=truth){ printf("  FAIL %s: ref32 count\n",tag); bad=1; }
-    for(int s=1;s<3;s++){
+    for(int s=1;s<NI;s++){
         memset(tst32,0xCD,(n+8)*sizeof(int32_t));
         size_t k = IFN[s](a32,m,n,tst32);
         if(k!=k32R){ printf("  FAIL %s arm %s: count %zu != %zu\n",tag,INAME[s],k,k32R); bad=1; continue; }
@@ -311,7 +349,7 @@ static uint64_t checksum_i(const int32_t*o,size_t k){
 #define REPS 9
 static double med_of(double*t,int n){ qsort(t,n,sizeof(double),dcmp); return t[n/2]; }
 
-static void run_bench(size_t N){
+static void run_bench(size_t N,int reps){
     const double PS[] = {0.01,0.10,0.25,0.50,0.75,0.90,0.99};
     const int NP = (int)(sizeof(PS)/sizeof(PS[0]));
     double *a  = xalloc((N+8)*sizeof(double));
@@ -321,36 +359,36 @@ static void run_bench(size_t N){
     for(size_t i=0;i<N+8;i++) a[i] = (double)(int64_t)rnd64()*1e-9;
 
     printf("\n=== 64-bit (double), N = %zu (%.1f MB data) ===\n", N, N*8.0/1048576.0);
-    printf("ns per INPUT element (median of %d reps), and logical GB/s\n\n", REPS);
-    printf("| pattern | p_req | p_act | R ns | Rb ns | A ns | B ns | Z ns | R GB/s | A GB/s | B GB/s | Z GB/s | R/A | R/B | A/B |\n");
-    printf("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    printf("ns per INPUT element (median of %d reps), and logical GB/s\n\n", reps);
+    printf("| pattern | p_req | p_act | R ns | Rb ns | A ns | B ns | Z ns | R GB/s | A GB/s | B GB/s | Z GB/s | R/A | R/B | A/B | V ns |\n");
+    printf("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for(int pat=0; pat<2; ++pat){
         for(int ip=0; ip<NP; ++ip){
             double p=PS[ip];
             if(pat==0) gen_mask_random(m,N,p); else gen_mask_clustered(m,N,p);
             size_t sel=0; for(size_t i=0;i<N;i++) sel+=m[i];
             double pact=(double)sel/(double)N;
-            double t[5][REPS]; size_t kk[5]; uint64_t cs[5];
-            for(int s=0;s<5;s++){ kk[s]=DFN[s](a,m,N,o); cs[s]=0; }  /* warm + fault-in */
-            for(int r=0;r<REPS;r++)
-                for(int s=0;s<5;s++){
+            double t[6][REPS]; size_t kk[6]; uint64_t cs[6];
+            for(int s=0;s<ND;s++){ kk[s]=DFN[s](a,m,N,o); cs[s]=0; }  /* warm + fault-in */
+            for(int r=0;r<reps;r++)
+                for(int s=0;s<ND;s++){
                     asm volatile("" ::: "memory");
                     double t0=now_s();
                     size_t k=DFN[s](a,m,N,o);
                     asm volatile("" ::: "memory");
                     double t1=now_s();
                     t[s][r]=t1-t0; kk[s]=k; sink_u64+=k;
-                    if(r==REPS-1) cs[s]=checksum_d(o,k);
+                    if(r==reps-1) cs[s]=checksum_d(o,k);
                 }
-            double ns[5],gb[5];
+            double ns[6]={0,0,0,0,0,NAN},gb[6];
             double bytes = (double)N*8.0 + (double)N*1.0 + (double)sel*8.0;
-            for(int s=0;s<5;s++){ double tm=med_of(t[s],REPS); ns[s]=tm*1e9/(double)N; gb[s]=bytes/tm/1e9; }
-            for(int s=1;s<5;s++) if(kk[s]!=kk[0]||cs[s]!=cs[0]) printf("  !! BENCH MISMATCH arm %s\n",DNAME[s]);
-            printf("| %s | %.2f | %.4f | %.3f | %.3f | %.3f | %.3f | %.3f | %.1f | %.1f | %.1f | %.1f | %.2fx | %.2fx | %.2fx |\n",
+            for(int s=0;s<ND;s++){ double tm=med_of(t[s],reps); ns[s]=tm*1e9/(double)N; gb[s]=bytes/tm/1e9; }
+            for(int s=1;s<ND;s++) if(kk[s]!=kk[0]||cs[s]!=cs[0]) printf("  !! BENCH MISMATCH arm %s\n",DNAME[s]);
+            printf("| %s | %.2f | %.4f | %.3f | %.3f | %.3f | %.3f | %.3f | %.1f | %.1f | %.1f | %.1f | %.2fx | %.2fx | %.2fx | %.3f |\n",
                    pat? "clustered":"random", p, pact,
                    ns[0],ns[1],ns[2],ns[3],ns[4],
                    gb[0],gb[2],gb[3],gb[4],
-                   ns[0]/ns[2], ns[0]/ns[3], ns[2]/ns[3]);
+                   ns[0]/ns[2], ns[0]/ns[3], ns[2]/ns[3], ns[5]);
             fflush(stdout);
         }
     }
@@ -360,33 +398,33 @@ static void run_bench(size_t N){
     rseed(999);
     for(size_t i=0;i<N+8;i++) a32[i]=(int32_t)rnd64();
     printf("\n=== 32-bit (int32/float), N = %zu (%.1f MB data) ===\n", N, N*4.0/1048576.0);
-    printf("| pattern | p_req | p_act | R32 ns | A32 ns | C ns | R32 GB/s | C GB/s | R/A | R/C | A/C |\n");
-    printf("|---|---|---|---|---|---|---|---|---|---|---|\n");
+    printf("| pattern | p_req | p_act | R32 ns | A32 ns | C ns | R32 GB/s | C GB/s | R/A | R/C | A/C | V32 ns |\n");
+    printf("|---|---|---|---|---|---|---|---|---|---|---|---|\n");
     for(int pat=0; pat<2; ++pat){
         for(int ip=0; ip<NP; ++ip){
             double p=PS[ip];
             if(pat==0) gen_mask_random(m,N,p); else gen_mask_clustered(m,N,p);
             size_t sel=0; for(size_t i=0;i<N;i++) sel+=m[i];
             double pact=(double)sel/(double)N;
-            double t[3][REPS]; size_t kk[3]; uint64_t cs[3];
-            for(int s=0;s<3;s++){ kk[s]=IFN[s](a32,m,N,o32); cs[s]=0; }
-            for(int r=0;r<REPS;r++)
-                for(int s=0;s<3;s++){
+            double t[4][REPS]; size_t kk[4]; uint64_t cs[4];
+            for(int s=0;s<NI;s++){ kk[s]=IFN[s](a32,m,N,o32); cs[s]=0; }
+            for(int r=0;r<reps;r++)
+                for(int s=0;s<NI;s++){
                     asm volatile("" ::: "memory");
                     double t0=now_s();
                     size_t k=IFN[s](a32,m,N,o32);
                     asm volatile("" ::: "memory");
                     double t1=now_s();
                     t[s][r]=t1-t0; kk[s]=k; sink_u64+=k;
-                    if(r==REPS-1) cs[s]=checksum_i(o32,k);
+                    if(r==reps-1) cs[s]=checksum_i(o32,k);
                 }
-            double ns[3],gb[3];
+            double ns[4]={0,0,0,NAN},gb[4];
             double bytes=(double)N*4.0+(double)N*1.0+(double)sel*4.0;
-            for(int s=0;s<3;s++){ double tm=med_of(t[s],REPS); ns[s]=tm*1e9/(double)N; gb[s]=bytes/tm/1e9; }
-            for(int s=1;s<3;s++) if(kk[s]!=kk[0]||cs[s]!=cs[0]) printf("  !! BENCH MISMATCH arm %s\n",INAME[s]);
-            printf("| %s | %.2f | %.4f | %.3f | %.3f | %.3f | %.1f | %.1f | %.2fx | %.2fx | %.2fx |\n",
+            for(int s=0;s<NI;s++){ double tm=med_of(t[s],reps); ns[s]=tm*1e9/(double)N; gb[s]=bytes/tm/1e9; }
+            for(int s=1;s<NI;s++) if(kk[s]!=kk[0]||cs[s]!=cs[0]) printf("  !! BENCH MISMATCH arm %s\n",INAME[s]);
+            printf("| %s | %.2f | %.4f | %.3f | %.3f | %.3f | %.1f | %.1f | %.2fx | %.2fx | %.2fx | %.3f |\n",
                    pat?"clustered":"random", p, pact, ns[0],ns[1],ns[2], gb[0],gb[2],
-                   ns[0]/ns[1], ns[0]/ns[2], ns[1]/ns[2]);
+                   ns[0]/ns[1], ns[0]/ns[2], ns[1]/ns[2], ns[3]);
             fflush(stdout);
         }
     }
@@ -397,11 +435,15 @@ static void run_bench(size_t N){
 int main(int argc,char**argv){
     DFN[0]=cmp_ref; DFN[1]=cmp_ref_branchy; DFN[2]=cmp_bfree; DFN[3]=cmp_simd; DFN[4]=cmp_simd_skip;
     IFN[0]=cmp32_ref; IFN[1]=cmp32_bfree; IFN[2]=cmp32_simd;
+#if HAVE_VCOMP
+    DFN[5]=cmp_vcomp; IFN[3]=cmp32_vcomp;
+#endif
     build_tables();
     const char* mode = argc>1? argv[1] : "both";
     size_t N = argc>2? (size_t)strtoull(argv[2],0,10) : 3999991u;
+    int reps = argc>3? atoi(argv[3]) : REPS; if(reps<1) reps=1; if(reps>REPS) reps=REPS;
     int bad=0;
     if(strcmp(mode,"bench")!=0) bad = run_verify();
-    if(strcmp(mode,"verify")!=0) run_bench(N);
+    if(strcmp(mode,"verify")!=0) run_bench(N,reps);
     return bad?1:0;
 }

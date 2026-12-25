@@ -1,0 +1,24 @@
+// TEST: A Stage That Changes The Unit Yields Cells Of The New Unit
+// Gap G651: a stage whose result carries a unit was typed as one number, so its
+// cells could not be read. The unit is the one the body computes from the cell's,
+// as for the map `method_for(far) <@> f`: `x * x` over meters is an area.
+Unit meters
+Unit seconds
+Unit mps = meters / seconds
+Unit area = meters^2
+let t: Float64<seconds> = 2.0
+let d: Array<Float64<meters> like Idx<2>> = [4.0, 2.0]
+let far = sort(d, lambda(x: Float64<meters>) -> x)
+let speeds = (lambda(x: Float64<meters>) -> x / t) <$> far |> compute
+let v0: Float64<mps> = speeds(0)
+let whole: Float64<mps> = reduce(speeds, (+))
+let squares = (lambda(x) -> x * x) <$> far |> compute
+let a1: Float64<area> = squares(1)
+let twice = (lambda(x) -> x + x) <$> ((lambda(x) -> x * x) <$> far) |> compute
+let a2: Float64<area> = twice(0)
+// EXPECT: speeds = [1.0, 2.0]
+// EXPECT: v0 = 1.0
+// EXPECT: whole = 3.0
+// EXPECT: squares = [4.0, 16.0]
+// EXPECT: a1 = 16.0
+// EXPECT: a2 = 8.0

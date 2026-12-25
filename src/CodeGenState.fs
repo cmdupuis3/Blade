@@ -238,6 +238,22 @@ type RecReplayPlan =
       /// (row p, snapshot binding id, its C++ name) -- `__snap_<p>_<x> = x(p)`.
       Snapshots: (int64 * int * string) list }
 
+/// A closure bound to a local under a DECLARED type, `std::function<R(P...)>`
+/// (a main-local function, CodeGen.genFuncDefAsLambda; a `let` of a lifted
+/// lambda, CodeGenBinding.genVarAliasBindingCore). The assembler
+/// (CodeGen.settleCallables) re-declares it `auto` when the finished unit only
+/// ever CALLS the name, so the call inlines.
+type BoundClosure =
+    { /// The local's C++ name.
+      Name: string
+      /// The declared type, exactly as the definition spells it.
+      Erased: string
+      /// It keeps the declared type however it is used: its own body names it
+      /// (an `auto` name cannot be read inside its initializer), or the
+      /// function is `where repro` (the indirect call keeps the body out of a
+      /// caller whose contraction licence would re-fuse it).
+      KeepErased: bool }
+
 /// A direct member of a returned tuple or struct literal.
 type FreshReturnMember =
     | TupleReturnMember of int
@@ -258,10 +274,11 @@ type FreshReturnMember =
 type FreshReturn =
     | NotFresh
     | FreshPool
-    // A literal carrier's ONE fresh array member. This is deliberately not
+    // EVERY array member of a returned tuple or struct literal, each a pool of
+    // its own that no other member names (gap G640). This is deliberately not
     // FreshPool: neither the carrier nor an arbitrary projection owns a pool.
     // Caller admission must prove the carrier and its borrowed reads die here.
-    | FreshMember of FreshReturnMember * IRType
+    | FreshMembers of (FreshReturnMember * IRType) list
 
 /// One tracked allocation, with everything needed to free it recorded at
 /// REGISTRATION time. TemplateArgs in particular is stored verbatim rather than
@@ -317,12 +334,20 @@ type AllocScope = {
     mutable Allocs: TrackedAlloc list
     mutable Escapes: Set<IRId>
     mutable SuppressNames: Set<string>
+    /// The heap tables of lengths emitted while this frame was innermost, by their
+    /// C++ names (emitExtentsTable). A return may hand one on with its array.
+    mutable HeapTables: Set<string>
     mutable CurrentOwner: IRId option
     /// Streamed fiber buffers (`_fb_p*`) DECLARED while this frame was live.
     /// Their C++ names die with the frame's closing brace, so the pop (and the
     /// exception-path truncate) retires them from streamBufDeclsCell -- a later
     /// nest in a different scope must re-declare, not reference a dead name.
     mutable StreamBufNames: Set<string>
+    /// The lets whose value outlives this frame (gap G595,
+    /// CodeGenLoopNest.literalsLeavingScope). Read for a ragged literal only,
+    /// whose cells are automatic arrays unless it is named here. Not `Escapes`:
+    /// that set also pins what a kernel of the frame merely reads.
+    mutable Leaves: Set<IRId>
 }
 
 type internal SibStash =
@@ -381,7 +406,17 @@ type internal EmissionNames =
       /// (bindings, callables, parameters, captures), against which a name the
       /// emitter mints for a body local (`localVarName`) or a renamed parameter is
       /// lengthened (gap G252); see `installCppNameTable`.
-      UserSpellingCensus: Set<string> ref }
+      UserSpellingCensus: Set<string> ref
+      /// The types that name TEXT, by `TypeOrigins.cppName` spelling: the string EnumIdx types of the program
+      /// (`installTextIndexAliases`). A value that holds such a type's ORDINAL
+      /// carries the same tag over an Int64, and must not be declared under the
+      /// alias (`irTypeToCpp`).
+      TextIndexAliases: Set<string> ref
+      /// Per-program tables of the types and of the sum-type constructors emitted
+      /// under another spelling (`TypeOrigins.cppName` form -> emitted form); see
+      /// `typeCppName`, `ctorCppName`.
+      TypeRenames: Map<string, string> ref
+      CtorRenames: Map<string, string> ref }
 
 /// Which declaration is being emitted: diagnostics and `blade plan` attribution.
 type internal EmissionDecl =
@@ -444,6 +479,9 @@ type internal EmissionFacts =
       GroupedCaptureFacts: Map<IRId, IRId> ref
       /// See the note at `reboundVarIdsCell` in CodeGenExprSupport.fs.
       ReboundVarIds: Set<IRId> ref
+      /// The rebound bindings that are LOCAL (a let inside a function body or inside
+      /// a module binding's value): see closureValueCaptureOf in CodeGenExprSupport.fs.
+      ReboundLocalIds: Set<IRId> ref
       /// The PARAMETER ids of the program's source functions (lifted kernel lambdas
       /// excluded: their parameters are cells of the operands they peel). Shape
       /// monomorphization copies one argument's literal extent onto another
@@ -452,6 +490,14 @@ type internal EmissionFacts =
       /// prodsum's guard reads this set -- the wave-end review of G249). Installed
       /// by CodeGen's program entries beside reboundVarIds.
       FunctionParamIds: Set<IRId> ref
+      /// The `mut` parameters (Lowering.lentParamIds): what a returned `if` may name
+      /// and hand back as itself, never as a copy (copiedChoice). Installed before
+      /// FreshReturnFacts, by both compiled lanes.
+      LentParamIds: Set<IRId> ref
+      /// The functions (and members of what they return) whose array comes with a
+      /// table of lengths fixed at compile time, though the declared type leaves one
+      /// open (CodeGenExprSupport.computeFixedTableReturns): nobody frees it.
+      FixedTableReturns: Set<IRId * FreshReturnMember option> ref
       /// See the note at `extentsOnlyGroupBysCell` in CodeGenExprSupport.fs.
       ExtentsOnlyGroupBys: Set<IRId> ref
       /// The admitted owned moves, `R -> T`: the assignment `T = R` (R a single-use
@@ -711,12 +757,9 @@ type internal EmissionTables =
       /// not CodeGen.rewriteOneCellReads rewrote the body. A recogniser that reads a
       /// kernel's cell reads asks it back (CodeGenBinding.tryGenOrbitActionCpp).
       ReadHelperMaps: Map<IRId, IRExpr> ref
-      /// The callables that read a deferred module map privately (a read helper or
-      /// a body naming the map), named ONLY as the head of a call (never passed,
-      /// stored or returned as a value) and never recursive: a main-local one is
-      /// bound as a plain C++ lambda (`auto`), not a type-erased `std::function`,
-      /// so its call inlines (CodeGen.genFuncDefAsLambdaCore).
-      PlainCallables: Set<IRId> ref
+      /// Every closure bound under a `std::function` type so far
+      /// (BoundClosure, above; CodeGen.settleCallables).
+      BoundClosures: System.Collections.Generic.List<BoundClosure>
       /// THE SLOT READERS (the private memo's run-time loop versioning): per read
       /// helper served by a built slot, (the helper's C++ name, its reader's -- a
       /// file-scope function that reads the cell from the slot with no flag test --
@@ -851,6 +894,11 @@ type internal EmissionScope =
       /// The frees of each admitted rebinding literal R, recorded when R's own let
       /// materializes (see KernelMoves).
       mutable KernelMoveFrees: Map<IRId, string list>
+      /// For a let on the chain of an expression block, the names whose own blocks end
+      /// where its block ends (gap G710): in `{ let mut a = ..; let s = sort(xs, k);
+      /// a = s; .. }` nothing reads `a` after the block of `s`, so `a = s` keeps `s` no
+      /// longer than its own let does. Set by the renderers of `a`'s block.
+      mutable BlockTails: Map<IRId, Set<IRId>>
       /// The dense pools the lets of an expression block own (gap G508), by emitted
       /// name: the template arguments of their `deallocate<>`. Such a pool has no
       /// allocation frame, so the owned move (`CodeGenLoopNest.renderOwnedMove`) reads
@@ -878,7 +926,10 @@ type internal CppEmission =
 let internal newCppEmission () : CppEmission =
     { Names =
           { UserNameRenames = ref Map.empty
-            UserSpellingCensus = ref Set.empty }
+            UserSpellingCensus = ref Set.empty
+            TextIndexAliases = ref Set.empty
+            TypeRenames = ref Map.empty
+            CtorRenames = ref Map.empty }
       Decl =
           { CurrentDecl = ref ""
             CurrentDeclId = ref -1
@@ -892,7 +943,10 @@ let internal newCppEmission () : CppEmission =
             ProgramMutableArrayLets = ref Set.empty
             GroupedCaptureFacts = ref Map.empty
             ReboundVarIds = ref Set.empty
+            ReboundLocalIds = ref Set.empty
             FunctionParamIds = ref Set.empty
+            LentParamIds = ref Set.empty
+            FixedTableReturns = ref Set.empty
             ExtentsOnlyGroupBys = ref Set.empty
             OwnedMoveAssigns = ref Map.empty
             OwnedMoveRenderer = (fun _ t r _ -> $"{t} = {r}")
@@ -932,7 +986,7 @@ let internal newCppEmission () : CppEmission =
             DeferredUnstored = ref Map.empty
             DeferredCaptureValues = ref Map.empty
             ReadHelperMaps = ref Map.empty
-            PlainCallables = ref Set.empty
+            BoundClosures = System.Collections.Generic.List<BoundClosure>()
             MemoSlotReaders = ref []
             MemoFilling = ref Set.empty
             TopLevelStored = ref (fun _ -> None)
@@ -959,6 +1013,7 @@ let internal newCppEmission () : CppEmission =
             InlinePools = Map.empty
             InlineSparsePools = Set.empty
             KernelMoveFrees = Map.empty
+            BlockTails = Map.empty
             StreamedMask = ref Set.empty
             DeferredMask = ref Set.empty } }
 
@@ -993,10 +1048,12 @@ type EmitModes =
       /// `where cuda` kernels are emitted for the device: see setCudaEmitMode.
       CudaEmit: bool
       /// `where mpi` kernels decompose across ranks: see setMpiEmitMode.
-      MpiEmit: bool }
+      MpiEmit: bool
+      /// Functions nothing in the program names are written too: see setKeepUncalled.
+      KeepUncalled: bool }
 
 let private defaultEmitModes : EmitModes =
-    { SplitTiming = false; SplitTimingOnlyBinding = None; CudaEmit = false; MpiEmit = false }
+    { SplitTiming = false; SplitTimingOnlyBinding = None; CudaEmit = false; MpiEmit = false; KeepUncalled = false }
 
 let private emitModesStorage = System.Threading.AsyncLocal<EmitModes | null>()
 
@@ -2018,6 +2075,17 @@ let cudaEmitModeEnabled () : bool =
 let setMpiEmitMode (on: bool) : unit =
     setEmitModes { emitModes () with MpiEmit = on }
 
+/// Write every function of the program, the uncalled ones included. A test that
+/// reads a function's TEXT asks for it: the assembler leaves out a definition
+/// nothing in the unit names (CodeGen.settleCallables) -- the generic copy every
+/// call left for its specialization, the lifted kernel every nest inlined.
+/// Default OFF. A setting (EmitModes.KeepUncalled).
+let setKeepUncalled (on: bool) : unit =
+    setEmitModes { emitModes () with KeepUncalled = on }
+
+let keepUncalledEnabled () : bool =
+    (emitModes ()).KeepUncalled
+
 /// Query whether MPI decomposition should actually be emitted (vs serial).
 let mpiEmitModeEnabled () : bool =
     (emitModes ()).MpiEmit
@@ -2107,13 +2175,22 @@ let takeUnhandledIRNodeDiagnostics () : Blade.Diagnostics.Diagnostic list =
     cell.Value <- []
     entries |> List.map (fun (what, declName) ->
         let where = if declName = "" then "" else $" (while emitting '{shownDeclName declName}')"
+        let way =
+            // an array literal the lift could not give a statement of its own: a
+            // name is always one (G631)
+            if what.StartsWith("IRArrayLit ", System.StringComparison.Ordinal) then
+                "an array literal needs a statement of its own here: bind it to a name \
+                 first (`let a: <its type> = [...]`), and write the name where the \
+                 literal stands -- in an `if` or `match` arm, bind each arm's literal \
+                 before the branch."
+            else
+                "materializing the sub-expression with `|> compute` and binding it to \
+                 a name often routes around the hole."
         Blade.Diagnostics.Codes.backendLimit (emittedDeclSpan declName)
             ($"code generation has no rule for {what}{where}")
         |> Blade.Diagnostics.withNote
-            "this is a gap in the C++ back end, not an error in your program -- \
-             the construct typechecked and lowered. Please report it; meanwhile, \
-             materializing the sub-expression with `|> compute` and binding it to \
-             a name often routes around the hole.")
+            ("this is a gap in the C++ back end, not an error in your program -- \
+              the construct typechecked and lowered. Please report it; meanwhile, " + way))
 
 // DELIBERATE CODEGEN REFUSALS, surfaced as coded diagnostics.
 //
@@ -2281,11 +2358,11 @@ let readHelperMaps () : Map<IRId, IRExpr> = (emission ()).Tables.ReadHelperMaps.
 /// Install the read-helper table (CodeGen.rewriteOneCellReads).
 let setReadHelperMaps (m: Map<IRId, IRExpr>) : unit = (emission ()).Tables.ReadHelperMaps.Value <- m
 
-/// The read helpers bound as a plain C++ lambda (CodeGen.rewriteOneCellReads).
-let plainCallables () : Set<IRId> = (emission ()).Tables.PlainCallables.Value
+/// The closures bound under a `std::function` type (BoundClosure).
+let boundClosures () : BoundClosure list = (emission ()).Tables.BoundClosures |> List.ofSeq
 
-/// Install them (CodeGen.rewriteOneCellReads).
-let setPlainCallables (s: Set<IRId>) : unit = (emission ()).Tables.PlainCallables.Value <- s
+/// Record one, where its definition is rendered.
+let noteBoundClosure (c: BoundClosure) : unit = (emission ()).Tables.BoundClosures.Add c
 
 /// Install the slot readers (CodeGen.installMemoSlotReaders).
 let setMemoSlotReaders (rs: (string * string * string) list) : unit = (emission ()).Tables.MemoSlotReaders.Value <- rs
@@ -2489,6 +2566,16 @@ let deferredCaptureSentinel (id: IRId) (resolved: string) : string option =
         if not (List.contains entry cell.Value) then cell.Value <- cell.Value @ [entry]
         Some token
     | _ -> None
+
+/// A refusal that counts only if its sentinel reaches the translation unit: it
+/// joins the queue settleStreamedValueLeaks settles, so a render that is made and
+/// then discarded costs nothing (exprError refuses, and warns, at the render).
+/// `token` is the identifier rendered in place, `BLADE_CODEGEN_ERROR_..`.
+let deferredExprError (token: string) (msg: string) : string =
+    let entry = (token, msg, (currentDeclCell ()).Value)
+    let cell = streamedLeaksCell ()
+    if not (List.contains entry cell.Value) then cell.Value <- cell.Value @ [entry]
+    token
 
 /// Settle the deferred leaks against the finished translation unit: each whose
 /// sentinel actually appears becomes a BL7004 refusal (spanned at the
@@ -2805,36 +2892,33 @@ let cppLibraryGlobals = Set.ofList [
     "timezone"; "times"; "tzname"; "unlink"; "wait"; "write"
 ]
 
-/// Emitted spelling for an INDEX TYPE's C++ alias. `using <name> = int64_t;`
-/// declares a name in the global namespace, so it must dodge both C++ keywords
-/// and the library globals above -- unlike an ordinary binding, which lands in
-/// a function body and may legally shadow `time`.
-///
-/// Every emission of an index type name goes through here: the `using` itself
-/// (CodeGen.genTypeDefs) and every reference to it (irTypeToCpp's IRefNamed
-/// arm). A name that collides gains a `_` suffix, the same convention
-/// `sanitizeCppName` uses; a name that does not is emitted verbatim, so the
-/// generated C++ for the overwhelming majority of index types is byte-identical
-/// to what it was before this guard existed.
-let indexTypeCppName (name: string) : string =
-    // A non-main module's index type is `Geo.Cell` (D11): `Geo__Cell`.
-    let name = Blade.Types.TypeOrigins.cppName name
-    if Set.contains name cppReservedWords || Set.contains name cppLibraryGlobals
-    then name + "_"
-    // an index type spelled like an emitter name (lane x4): the emitter's local
-    // of that spelling hides the global alias inside its scope. Under `u_` no
-    // emitter name begins. (No program census reaches here: a binding-word
-    // family member counts only with an internal `__` word.)
-    elif Blade.CodeGenEmitterNames.isEmitterName (fun w -> w.StartsWith "__") name then "u_" + name
-    else name
+/// The C++ name of a TYPE (a struct, a sum type, an alias, an index type's
+/// `using`) by its identity. A type is declared at namespace scope, so its name
+/// must miss the C++ keywords, the macros and everything the translation unit's
+/// headers declare (`struct time`, `using time = int64_t;`):
+/// `installCppNameTable` moves those and this reads its table. Every emission of
+/// a type name, the definition and each reference, goes through here.
+let typeCppName (identity: string) : string =
+    let s = Blade.Types.TypeOrigins.cppName identity
+    match Map.tryFind s (emission ()).Names.TypeRenames.Value with Some t -> t | None -> s
+
+/// The C++ name of a sum type's CONSTRUCTOR: an enumerator, or a constructor
+/// function / constant and its `<ctor>_T` payload struct, all at namespace scope.
+/// An `IRParam` spelled like no constructor (an intrinsic, a name the emitter
+/// minted) keeps its spelling.
+let ctorCppName (identity: string) : string =
+    let s = Blade.Types.TypeOrigins.cppName identity
+    match Map.tryFind s (emission ()).Names.CtorRenames.Value with Some t -> t | None -> s
 
 let addVarName id name ctx =
     { ctx with VarNames = Map.add id (sanitizeCppName name) ctx.VarNames }
 
 /// THE RESERVED SPELLINGS OF THE EMITTED TRANSLATION UNIT (gap G252), generated
 /// mechanically from the configured prelude by
-/// tools/cpp-reserved-names/generate.sh into src/CppReservedNames.txt (an
-/// embedded resource): the object-like and function-like macros (`g++ -dM -E`),
+/// tools/cpp-reserved-names/generate.sh into src/CppReservedNames.txt and
+/// src/CppReservedNames.linux.txt (embedded resources, one per system; a name
+/// either one reserves is reserved everywhere, so a program's C++ does not
+/// depend on where it is emitted): the object-like and function-like macros (`g++ -dM -E`),
 /// the functions of the global namespace and of every named namespace, the
 /// global types / variables / templates, and nested_array_utilities, which the
 /// runtime hoists with a using-directive (`g++ -fdump-lang-raw`). Read once per
@@ -2842,23 +2926,28 @@ let addVarName id name ctx =
 let private cppReservedNameSets : Lazy<Map<string, System.Collections.Generic.HashSet<string>>> =
     lazy (
         let asm = System.Reflection.Assembly.GetExecutingAssembly()
-        use s =
-            match asm.GetManifestResourceStream "CppReservedNames.txt" with
-            | null -> Blade.Failure.internalError "C++ names" "the CppReservedNames.txt resource is missing from Blade.dll"
-            | s -> s
-        use r = new System.IO.StreamReader(s)
         let sets = System.Collections.Generic.Dictionary<string, System.Collections.Generic.HashSet<string>>()
-        let mutable cur : System.Collections.Generic.HashSet<string> | null = null
-        let mutable atEnd = false
-        while not atEnd do
+        for resource in [ "CppReservedNames.txt"; "CppReservedNames.linux.txt" ] do
+          use s =
+            match asm.GetManifestResourceStream resource with
+            | null -> Blade.Failure.internalError "C++ names" $"the {resource} resource is missing from Blade.dll"
+            | s -> s
+          use r = new System.IO.StreamReader(s)
+          let mutable cur : System.Collections.Generic.HashSet<string> | null = null
+          let mutable atEnd = false
+          while not atEnd do
             match r.ReadLine() with
             | null -> atEnd <- true
             | line ->
             let t = line.Trim()
             if t.StartsWith "[" && t.Contains "]" then
-                let set = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+                let section = t.Substring(1, t.IndexOf ']' - 1)
+                let set =
+                    match sets.TryGetValue section with
+                    | true, s -> s
+                    | _ -> System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
                 cur <- set
-                sets[t.Substring(1, t.IndexOf ']' - 1)] <- set
+                sets[section] <- set
             elif t <> "" && not (t.StartsWith "#") then
                 match cur with
                 | null -> ()
@@ -2877,7 +2966,7 @@ let private reservedIn (section: string) (s: string) : bool =
 let private emitterScopeNames = Set.ofList [ "cout"; "endl"; "pow" ]
 let private emitterReservedPrefix (s: string) = Blade.CodeGenEmitterNames.emitterReservedPrefix s
 
-/// Would a VALUE (a binding, a parameter, a capture) spelled `s` meet a
+/// Would a LOCAL VALUE (a parameter, a capture) spelled `s` meet a
 /// declaration or a macro of the emitted TU? An object-like macro expands at
 /// every use; a function-like one only before `(`, i.e. for a function-typed
 /// value that is called.
@@ -2889,7 +2978,18 @@ let private valueSpellingReserved (functionValued: bool) (s: string) : bool =
     || reservedIn "namespaceNames" s
     || emitterScopeNames.Contains s || emitterReservedPrefix s
 
-/// Would a user FUNCTION spelled `s` meet one? Besides the value rule: the
+/// Would a module BINDING spelled `s` meet one? Besides the value rule, for a
+/// binding a callable may read (`namespaceScope`): the C library functions of
+/// the global namespace. A binding is a local of main(), where it may shadow
+/// them, until a file-scope function reads it; then its declaration stands at
+/// namespace scope and redeclares the function (`double time;`, and on glibc
+/// `double gamma;`: BL9002).
+let private bindingSpellingReserved (functionValued: bool) (namespaceScope: bool) (s: string) : bool =
+    valueSpellingReserved functionValued s
+    || (namespaceScope && (reservedIn "globalFunctions" s || Set.contains s cppLibraryGlobals))
+
+/// Would a name declared at NAMESPACE scope -- a user function, a type, a
+/// constructor -- spelled `s` meet one? Besides the value rule: the
 /// global functions ordinary lookup finds beside it (and `main`), and -- when
 /// an argument may have a class type (`adl`) -- every named namespace's
 /// functions, which argument-dependent lookup brings in: `apply(add, t)` over a
@@ -2898,6 +2998,17 @@ let private callableSpellingReserved (adl: bool) (s: string) : bool =
     valueSpellingReserved true s
     || reservedIn "globalFunctions" s || Set.contains s cppLibraryGlobals || s = "main"
     || (adl && reservedIn "namespaceFunctions" s)
+
+/// The C++ name of a struct FIELD. Member scope hides every namespace-scope
+/// name, so only a keyword or a macro moves (`new`, `EOF`), by one `_`. The rule
+/// sees one field at a time and a struct may declare `new_` beside `new`: a field
+/// that is a reserved word plus underscores moves too, which keeps the map
+/// injective.
+let fieldCppName (field: string) : string =
+    let taken (s: string) =
+        Set.contains s cppReservedWords || reservedIn "objectMacros" s || reservedIn "functionMacros" s
+    let rec lengthen (s: string) = if taken s then lengthen (s + "_") else s
+    if taken field || taken (field.TrimEnd '_') then lengthen (field + "_") else field
 
 /// `s`, lengthened with `_` past every spelling of the census.
 let private lengthenPast (census: Set<string>) (s: string) : string =
@@ -2980,8 +3091,12 @@ let rangeHolderName (i: int) (s: string) : string =
 ///   callable's with a different id (a generated arrow instance / HM clone /
 ///   lifted lambda beside a user function of that name, a qualified `Lib.f`
 ///   beside `Lib__f`): the user-written one (Name = SourceName) keeps it.
+///   TYPES and CONSTRUCTORS: named first, at namespace scope; a keyword, a
+///   reserved spelling or an emitter name moves (`typeCppName`, `ctorCppName`).
+///   Callables, bindings, parameters and captures then move off a type's name
+///   (`let lat` beside `type lat`).
 ///   BINDINGS: the generated-suffix rule (`generatedSuffixAtRisk`); a reserved
-///   VALUE spelling; then, per emitted spelling shared by several bindings
+///   spelling (`bindingSpellingReserved`); then, per emitted spelling shared by several bindings
 ///   (`Lib.a` and `Lib__a`; a keyword `auto` emitted `auto_` beside a user
 ///   `auto_`), the binding whose raw spelling IS the emitted one keeps it and
 ///   the others move.
@@ -3000,8 +3115,20 @@ let installCppNameTable (modul: IRModule) : IRModule =
         | _ -> false
     let bindingRaws =
         modul.Bindings |> List.map _.Name |> List.filter (fun n -> not (n.StartsWith "_(")) |> List.distinct
+    let typeNames, ctorNames =
+        let spelled = List.map Blade.Types.TypeOrigins.cppName >> List.distinct
+        modul.Types
+        |> List.map (function
+            | IRTDStruct (n, _) | IRTDAlias (n, _) | IRTDIndexType (n, _) | IRTDEnumIdx (n, _, _) -> n
+            | IRTDVariant (n, _) -> n)
+        |> spelled,
+        modul.Types
+        |> List.collect (function IRTDVariant (_, vs) -> List.map fst vs | _ -> [])
+        |> spelled
     let mutable census =
         seq {
+            yield! typeNames
+            yield! ctorNames
             for n in bindingRaws do yield n; yield baseCppName n
             for f in modul.Functions do
                 yield f.Name; yield baseCppName f.Name
@@ -3043,6 +3170,18 @@ let installCppNameTable (modul: IRModule) : IRModule =
         let r = settle s
         census <- census.Add r
         r
+    // TYPES and CONSTRUCTORS.
+    let movedAtNamespaceScope (names: string list) =
+        names
+        |> List.choose (fun n -> if reservedAny n then Some (n, fresh n) else None)
+        |> Map.ofList
+    let typeRenames = movedAtNamespaceScope typeNames
+    let ctorRenames = movedAtNamespaceScope ctorNames
+    (emission ()).Names.TypeRenames.Value <- typeRenames
+    (emission ()).Names.CtorRenames.Value <- ctorRenames
+    let typeSpellings =
+        let final (moved: Map<string, string>) = List.map (fun n -> moved |> Map.tryFind n |> Option.defaultValue n)
+        Set.ofList (final typeRenames typeNames @ final ctorRenames ctorNames)
     // CALLABLES.
     let bindingSpellings = bindingRaws |> List.map baseCppName |> Set.ofList
     let keptOfGroup =
@@ -3068,15 +3207,39 @@ let installCppNameTable (modul: IRModule) : IRModule =
             // F5: `function a_extents(k: Int64)` beside `let a = [1.0, 2.0]`, BL9002)
             let besideGenerated =
                 bindingSpellings |> Set.exists (fun b -> b <> s && s.StartsWith (b + "_") && generatedNameSuffix (s.Substring b.Length))
-            if callableSpellingReserved adl s || emitterName s || bindingSpellings.Contains s || keptOfGroup.Contains f.Id || besideGenerated then
+            if callableSpellingReserved adl s || emitterName s || typeSpellings.Contains s || bindingSpellings.Contains s || keptOfGroup.Contains f.Id || besideGenerated then
                 callableNames[f.Id] <- fresh s
     // BINDINGS.
+    // The bindings a callable names, in its body, the extents its types carry or
+    // its captures, and what those bindings' own values name (a deferred map is
+    // evaluated in the body that reads it): a superset of the bindings
+    // CodeGen.computeModuleCaptureHoistIds declares at namespace scope, which is
+    // decided only after this table is installed.
+    let readByCallable =
+        let namesOf (e: IRExpr) =
+            e :: Blade.Optimize.embeddedExtentExprs e |> List.map collectVarRefsIR |> Set.unionMany
+        let byId = modul.Bindings |> List.map (fun b -> b.Id, b) |> Map.ofList
+        let rec close (seen: Set<IRId>) (frontier: Set<IRId>) =
+            let next = Set.difference (frontier |> Set.filter byId.ContainsKey) seen
+            if next.IsEmpty then seen
+            else
+                close (Set.union seen next)
+                    (next |> Seq.collect (fun id -> Blade.Optimize.bindingPayload modul byId[id]) |> Seq.map namesOf |> Set.unionMany)
+        lazy (
+            modul.Functions
+            |> List.map (fun f -> Set.union (namesOf f.Body) (f.Captures |> List.map _.Id |> Set.ofList))
+            |> Set.unionMany
+            |> close Set.empty)
+    let mayStandAtNamespaceScope (b: IRBinding) =
+        let s = baseCppName b.Name
+        (reservedIn "globalFunctions" s || Set.contains s cppLibraryGlobals) && (readByCallable.Force ()).Contains b.Id
     let renames = System.Collections.Generic.Dictionary<string, string>(System.StringComparer.Ordinal)
     for raw in generatedSuffixAtRisk bindingRaws do renames[raw] <- fresh (baseCppName raw)
     for b in modul.Bindings do
+        let s = baseCppName b.Name
         if not (b.Name.StartsWith "_(") && not (renames.ContainsKey b.Name)
-           && (valueSpellingReserved (functionValued b.Type) (baseCppName b.Name) || emitterName (baseCppName b.Name)) then
-            renames[b.Name] <- fresh (baseCppName b.Name)
+           && (bindingSpellingReserved (functionValued b.Type) (mayStandAtNamespaceScope b) s || emitterName s || typeSpellings.Contains s) then
+            renames[b.Name] <- fresh s
     let emitted (raw: string) = match renames.TryGetValue raw with | true, t -> t | _ -> baseCppName raw
     for (spelling, raws) in bindingRaws |> List.groupBy emitted do
         if raws.Length > 1 then
@@ -3100,14 +3263,14 @@ let installCppNameTable (modul: IRModule) : IRModule =
                 | true, t -> Some t
                 | _ ->
                     let t =
-                        if valueSpellingReserved functionValuedName name || emitterName name then fresh name
+                        if valueSpellingReserved functionValuedName name || emitterName name || typeSpellings.Contains name then fresh name
                         else
                             // a keyword: its `_` spelling, unless the program spells that too
                             let b = baseCppName name
                             if rawSpellings.Contains b || reservedAny b then fresh b else b
                     valueMoves[name] <- t
                     Some t
-            if Set.contains name cppReservedWords || valueSpellingReserved functionValuedName name || emitterName name then
+            if Set.contains name cppReservedWords || valueSpellingReserved functionValuedName name || emitterName name || typeSpellings.Contains name then
                 (moved ()).Value
             else name
     let mutable anyChanged = false
@@ -3161,6 +3324,17 @@ let setCodegenStructFieldsCache (types: IRTypeDef list) = IR.setStructFieldsCach
 let inferExprType (expr: IRExpr) : IRType = IR.typeOf expr
 
 // C++ Type Mapping
+
+/// Install the program's text index aliases (Names.TextIndexAliases), from the
+/// type declarations of every module.
+let installTextIndexAliases (modules: IRModule list) : unit =
+    (emission ()).Names.TextIndexAliases.Value <-
+        modules
+        |> List.collect (_.Types)
+        |> List.choose (function
+            | IRTDEnumIdx (name, _, values) when EnumValue.underlyingElemType values = ETString -> Some (Blade.Types.TypeOrigins.cppName name)
+            | _ -> None)
+        |> Set.ofList
 
 /// Convert a primitive ElemType enum value to C++ type string.
 /// Use this only when you have a raw `ElemType` value (e.g., from
@@ -3292,7 +3466,7 @@ let rec elemTypeToCpp (ty: IRType) : string =
     | IRTIdxTagged _ -> irTypeToCpp ty
     | AnyPrimElem et -> primTypeToCpp et
     | NamedElem "String" -> "std::string"
-    | NamedElem name -> name
+    | NamedElem name -> typeCppName name
     | InferElem id ->
         let cell = exprWarningsCell ()
         cell.Value <- cell.Value @
@@ -3357,7 +3531,12 @@ and irTypeToCpp = function
         // erase to the raw inner type rather than leaking the tag as a C++
         // type name. User aliases (no "__") render their emitted typedef.
         | IRefNamed name when name.StartsWith("__") -> irTypeToCpp inner
-        | IRefNamed name -> indexTypeCppName name
+        | IRefNamed name ->
+            (match inner with
+             | IRTScalar (ETInt64 | ETInt32)
+                 when Set.contains (Blade.Types.TypeOrigins.cppName name) (emission ()).Names.TextIndexAliases.Value ->
+                 irTypeToCpp inner
+             | _ -> typeCppName name)
         | IRefAnon _ -> irTypeToCpp inner
         // The `Base<_>` wildcard names no index type, so there is no `using`
         // alias to render -- erase to the inner type, same as IRefAnon.
@@ -3372,7 +3551,7 @@ and irTypeToCpp = function
     | IRTNamed "String" -> "std::string"  // Blade String -> C++ std::string
     // Named types (structs, etc.) use their name directly -- a non-main
     // module's IDENTITY `A.P` through the one sanitizer (D11), `A__P`.
-    | IRTNamed name -> Blade.Types.TypeOrigins.cppName name
+    | IRTNamed name -> typeCppName name
     | IRTInfer n ->
         let cell = exprWarningsCell ()
         cell.Value <- cell.Value @ [$"unresolved type variable _{n} reached codegen"]

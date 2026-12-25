@@ -1,0 +1,18 @@
+// TEST: Constructors spelled like C library functions
+// ============================================================================
+// Gap G696: an enumerator and a constructor constant are file-scope names, so
+// `enum { read, time }` redeclared the library's functions (BL9002).
+// ============================================================================
+type Op = read | time
+type Req = exp10 : Float64 | sync
+function cost(r: Req) -> Float64 = match r with
+    | exp10(x) -> x * 10.0
+    | sync -> 5.0
+let op = time
+let code: Int64 = match op with
+    | read -> 1
+    | time -> 2
+let idle = sync
+let total = cost(exp10(1.5)) + cost(idle)
+// EXPECT: code = 2
+// EXPECT: total = 20.0

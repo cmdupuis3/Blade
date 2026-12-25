@@ -1,0 +1,63 @@
+// TEST: What a step's kernel read and something later still names stays alive
+// RV6 controls (gap G675): the step's kernel has finished with the loop, but
+// `w` or the trajectory is also named by something that outlives a statement.
+type T = Idx<6>
+type I = Idx<4>
+type A = Array<Float64 like I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+let mut kept: A = [0.0, 0.0, 0.0, 0.0]
+// a returned closure reads both after the frame is gone
+function closure(u: A) -> (Int64 -> Float64) = {
+    let w = u * 0.5 |> compute
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | prefix :: t -> prefix :: ((method_for(range<I>) <@> lambda(i) -> prefix(t - 1, i) * 0.5 + w(i)) |> compute)
+    lambda(k: Int64) -> x((5 : T), (k : I)) + w((k : I))
+}
+// a deferred map reads the trajectory at its use, not at its own statement
+function deferred(u: A) -> A = {
+    let w = u * 0.5 |> compute
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | prefix :: t -> prefix :: ((method_for(range<I>) <@> lambda(i) -> prefix(t - 1, i) * 0.5 + w(i)) |> compute)
+    let d = method_for(range<I>) <@> lambda(p) -> x((5 : T), (3 - p : I))
+    let e = d |> compute
+    e + w
+}
+// `w` itself is handed back beside a row of the trajectory
+function both(u: A) = {
+    let w = u * 0.5 |> compute
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | prefix :: t -> prefix :: ((method_for(range<I>) <@> lambda(i) -> prefix(t - 1, i) * 0.5 + w(i)) |> compute)
+    let y = x((5 : T)) * 2.0 |> compute
+    (w, y)
+}
+// the last row is kept in module storage, by its cells
+function stored(u: A) -> Float64 = {
+    let w = u * 0.5 |> compute
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | prefix :: t -> prefix :: ((method_for(range<I>) <@> lambda(i) -> prefix(t - 1, i) * 0.5 + w(i)) |> compute)
+    kept = x((5 : T))
+    reduce(w, (+))
+}
+let f = closure(a)
+let g = closure(a)
+let f2 = f(2) + g(0)
+let d = deferred(a)
+let (bw, by) = both(a)
+let s = stored(a)
+let again = f(2) + reduce(bw, (+)) + s
+let sum_kept = reduce(kept, (+))
+// EXPECT: f2 = 5.9375
+// EXPECT: d = [4.4375, 3.953125, 3.46875, 2.984375]
+// EXPECT: bw = [0.5, 1.0, 1.5, 2.0]
+// EXPECT: by = [1.96875, 3.9375, 5.90625, 7.875]
+// EXPECT: s = 5.0
+// EXPECT: again = 14.453125
+// EXPECT: sum_kept = 9.84375

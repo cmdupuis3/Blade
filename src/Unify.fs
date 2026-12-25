@@ -271,8 +271,10 @@ type TypeError =
     /// BL3010: a function parameter declared with a QUANTITY (nominal unit)
     /// received an argument that does not carry that quantity — bare and
     /// structurally-dimensioned arguments are both rejected; the caller must
-    /// ascribe (`x : speed`). `got` describes the argument's signature.
-    | QuantityArgMismatch of pos: int * quantity: string * got: string
+    /// ascribe (`x : speed`). `where` names the argument, and the member of a
+    /// tuple argument (`argument 1, component 2 (`p[1]`)`); `got` describes
+    /// the value's signature.
+    | QuantityArgMismatch of where: string * quantity: string * got: string
     /// BL3016: a parameter's index slot and the argument's BOTH carry a
     /// compile-time-literal extent, and they differ. Codegen bakes a literal
     /// parameter extent into loop bounds and result allocations (a symbolic
@@ -456,7 +458,7 @@ type TypeError =
     /// contracted extent from. `side` names the offender as a subject-verb
     /// clause ("the left operand carries", "both operands carry").
     | GramCompactOperand of side: string
-    | ArrayLitLength of got: int * expected: int * axisTag: string option
+    | ArrayLitLength of got: int * expected: int64 * axisTag: string option
     /// An array literal checked against a COMPACT index group (SymIdx /
     /// AntisymIdx / HermitianIdx, rank >= 2): ONE axis whose stored cells
     /// are a left-justified simplex (rows of length n, then n - i0 -
@@ -560,6 +562,10 @@ type TypeError =
     // BL3017's post-zonk sweep is what catches a gk escaping anywhere else.
     | GroupingNeedsName of intrinsic: string * got: string
     | GroupBucketNotGrouping of got: string
+    /// `group_by`'s second argument is not a grouping (gap G573): the key
+    /// ARRAY itself, a parameter, any other value. `keys` is its spelling when
+    /// it is a name. Raised by the post-zonk sweep `collectNonGroupings`.
+    | GroupByNotGrouping of keys: string option
     | CumulantOrderPositive of order: int
     | CumulantOrderExceeds of order: int * carried: int
     | CumulantNeedsDist of got: string
@@ -718,6 +724,11 @@ type TypeError =
     | ExtentErr of string
     /// BL2002: a store axis path (`store.index.dim`) that names nothing.
     | UnknownAxisPathErr of string
+    /// BL2002: `alias.name` where `alias` is an imported module without that member.
+    | UnknownMemberErr of string
+    /// BL2001: an unbound name whose place says what the user meant by it (a
+    /// module that is not imported, a named argument).
+    | UnboundNameErr of string
     /// BL4001: a declared constraint that is violated or cannot be enforced.
     | ConstraintErr of string
     /// BL4002: a `let static` that does not evaluate at compile time.
@@ -755,8 +766,8 @@ type TypeError =
     /// BL3036: a tuple or a pack read with `()` (its components are read with `[]`).
     | TupleParenErr of string
     /// BL3039: a dimension with no content written in the source (`0..0`, a
-    /// reversed static range, `Idx<0>`, an empty literal `[]`;
-    /// design-finding note 4).
+    /// reversed static range, an index extent that folds to 0, an empty
+    /// literal `[]`; design-finding note 4, G615).
     | EmptyDimensionErr of string
     /// BL3040: the constraints of a static struct admit no cell of its box
     /// (G537, the owner's ruling of 2026-12-20).
@@ -870,17 +881,22 @@ type Subst() =
     /// (`a: T, b: U`) give the shape of whichever is an array -- the other
     /// broadcasts -- so the entry has a second source here; and a comparison
     /// drops the operand's unit (a cast keeps it).
-    /// REAL COUNTERPARTS of a generic value (D4, 2026-12-15): `abs(x)` over `x: T` is "T with its element made real" --
-    /// the identity at a real instance, the component width at a complex one (Complex64 -> Float32, Complex128 ->
-    /// Float64), the shape and unit kept. A fresh variable `r` is recorded here as `r -> T` and bound when `T`
-    /// resolves (SettleRealPart), as an element cast is; a call's copy of the pair follows (CopyRealPart).
-    let mutable realParts : Map<int, int> = Map.empty
-    let mutable realPartMemo : Map<int, int> = Map.empty
-    /// The real-counterpart variables being settled right now (a reentrancy guard, not state).
-    let mutable realPartsSettling : Set<int> = Set.empty
-    /// A var-to-var bind of two real counterparts keeps one relation in `realParts`; the other source is kept here
-    /// (survivor, source) so the declaration still requires both sources' real parts to agree (D4, G465).
-    let mutable realPartExtras : (int * int) list = []
+    /// DERIVED VARIABLES: a type a rule states about a variable that is still open, recorded as `r -> (source, kind)`
+    /// and bound when the source resolves (SettleDerived), as an element cast is; a call's copy of the pair follows
+    /// (CopyDerived).
+    ///   RealCounterpart (D4, 2026-12-15): `abs(x)` over `x: T` is "T with its element made real" -- the identity at a
+    ///     real instance, the component width at a complex one (Complex64 -> Float32, Complex128 -> Float64), the
+    ///     shape and unit kept.
+    ///   ElementOf (G454): a generic callee whose parameter is already `Array<E, ..>`, called with a `T^k` the caller's
+    ///     body has not shaped: the callee's `E` at that call is "the element of T". The caller's parameter keeps its
+    ///     unshaped spelling (shaping it mid-body re-routes the expressions typed after it).
+    let mutable derived : Map<int, int * DerivedKind> = Map.empty
+    let mutable derivedMemo : Map<int * DerivedKind, int> = Map.empty
+    /// The derived variables being settled right now (a reentrancy guard, not state).
+    let mutable derivedSettling : Set<int> = Set.empty
+    /// A var-to-var bind of two derived variables keeps one relation in `derived`; the other is kept here (survivor,
+    /// source, kind) so the declaration still requires both sources to agree (D4, G465).
+    let mutable derivedExtras : (int * int * DerivedKind) list = []
     let mutable elemCastPartner : Map<int, int> = Map.empty
     let mutable elemCastDropUnits : Set<int> = Set.empty
     let mutable elemBoolMemo : Map<int * int * ElemType, int> = Map.empty
@@ -911,11 +927,11 @@ type Subst() =
     member _.NextId = nextId
 
     member this.Bind(id, ty) =
-        // A real-counterpart relation (Subst.RealPartVar) travels with a var-to-var bind on EVERY path that binds, not
+        // A derived variable's relation (`derived`) travels with a var-to-var bind on EVERY path that binds, not
         // only unify's (D4, G491: a fold's result bound through another path lost it, so a complex row's abs fold
         // came back complex).
         (match ty with
-         | IRTInfer id2 when id2 <> id -> this.MoveRealPart(id, id2)
+         | IRTInfer id2 when id2 <> id -> this.MoveDerived(id, id2)
          | _ -> ())
         // POLYMORPHIC MARK PROPAGATION (var-to-var only). The mark says "zonk
         // must keep this var open; IR-phase HM monomorphization substitutes
@@ -1050,6 +1066,12 @@ type Subst() =
     member _.MarkPolymorphic(id: int) =
         polymorphicIds <- Set.add id polymorphicIds
 
+    /// Take the mark off a variable a type-variable NAME minted: the lambda that
+    /// wrote it is one value, whose uses bind the variable (or zonk defaults
+    /// it), and no declaration monomorphization specializes (G546).
+    member _.ClearPolymorphic(id: int) =
+        polymorphicIds <- Set.remove id polymorphicIds
+
     /// The result variable of `target(e)` over an `e` whose type is the open
     /// variable `src` (see `elemCasts`): one per (src, target), polymorphic
     /// exactly when `src` is, so zonk keeps it open beside its source and a
@@ -1099,7 +1121,9 @@ type Subst() =
 
     /// Instantiation: `toId` (the copy of `fromId`) is the element cast of
     /// `remap source` -- the call's copy of the source variable.
-    member _.CopyElemCast(fromId: int, toId: int, remap: int -> int) =
+    member this.CopyElemCast(fromId: int, toId: int, remap: int -> int) =
+        // (a source as it stands now, for CopyDerived's reason: `gt(z)` bound its copy of gt's parameter to z)
+        let remap (src: int) = remap (match IR.stripUnits (this.Resolve (IRTInfer src)) with IRTInfer l -> l | _ -> src)
         match Map.tryFind fromId elemCasts with
         | Some (src, tgt) ->
             let src' = remap src
@@ -1172,58 +1196,97 @@ type Subst() =
                 | None -> None
         | None -> None
 
-    /// The real counterpart of the open variable `src` (see `realParts`): one per source, polymorphic when `src` is.
-    member this.RealPartVar(src: int) : IRType =
-        match Map.tryFind src realPartMemo with
+    member private this.DerivedVar(src: int, kind: DerivedKind) : IRType =
+        match Map.tryFind (src, kind) derivedMemo with
         | Some r when (this.TryFind r).IsNone -> IRTInfer r
         | _ ->
             match this.Fresh() with
             | IRTInfer r ->
-                realParts <- Map.add r src realParts
-                realPartMemo <- Map.add src r realPartMemo
+                derived <- Map.add r (src, kind) derived
+                derivedMemo <- Map.add (src, kind) r derivedMemo
                 if Set.contains src polymorphicIds then polymorphicIds <- Set.add r polymorphicIds
                 IRTInfer r
             | t -> t
 
-    /// A var-to-var bind of 'fromId' to 'toId': the survivor inherits 'fromId''s real-counterpart relation, unless it
-    /// has one, or IS the source (a real counterpart equal to its source is no relation: a real instance).
-    member _.MoveRealPart(fromId: int, toId: int) =
-        match Map.tryFind fromId realParts with
-        | Some src when src <> toId && not (Map.containsKey toId realParts) ->
-            realParts <- Map.add toId src realParts
-            realPartMemo <- Map.add src toId realPartMemo
-        | Some src when src <> toId && Map.tryFind toId realParts <> Some src ->
-            realPartExtras <- (toId, src) :: realPartExtras
+    /// The real counterpart of the open variable `src` (see `derived`): one per source, polymorphic when `src` is.
+    member this.RealPartVar(src: int) : IRType = this.DerivedVar(src, RealCounterpart)
+
+    /// The element of the array the open variable `src` is (see `derived`): one per source, polymorphic when `src` is.
+    /// An element cast's element is its target, and a real counterpart's is the real counterpart of its source's.
+    member this.ElementVar(src: int) : IRType =
+        match Map.tryFind src elemCasts, Map.tryFind src derived with
+        | Some (_, target), _ -> IRTScalar target
+        | None, Some (s, RealCounterpart) ->
+            (match this.Resolve (IRTInfer s) with
+             | IRTInfer leaf when leaf <> src ->
+                 (match this.ElementVar leaf with
+                  | IRTInfer e -> this.RealPartVar e
+                  | IRTScalar ETComplex64 -> IRTScalar ETFloat32
+                  | IRTScalar ETComplex128 -> IRTScalar ETFloat64
+                  | t -> t)
+             | _ -> this.DerivedVar(src, ElementOf))
+        | _ -> this.DerivedVar(src, ElementOf)
+
+    /// A var-to-var bind of 'fromId' to 'toId': the survivor inherits 'fromId''s relation, unless it has one, or IS
+    /// the source (a real counterpart equal to its source is no relation: a real instance).
+    member this.MoveDerived(fromId: int, toId: int) =
+        // The survivor's own source is `fromId` (`mean(row) + abs(mean(row))`, a value beside its real counterpart): its
+        // relation would lead to itself, so it takes `fromId`'s, the way on to the row.
+        let leadsBack =
+            match Map.tryFind toId derived with
+            | Some (s, _) -> (match IR.stripUnits (this.Resolve (IRTInfer s)) with IRTInfer leaf -> leaf = fromId | _ -> false)
+            | None -> false
+        match Map.tryFind fromId derived with
+        | Some (src, kind) when src <> toId && leadsBack ->
+            derived <- Map.add toId (src, kind) derived
+            derivedMemo <- Map.add (src, kind) toId derivedMemo
+        | Some (src, kind) when src <> toId && not (Map.containsKey toId derived) ->
+            derived <- Map.add toId (src, kind) derived
+            derivedMemo <- Map.add (src, kind) toId derivedMemo
+        | Some (src, kind) when src <> toId && Map.tryFind toId derived <> Some (src, kind) ->
+            derivedExtras <- (toId, src, kind) :: derivedExtras
         | _ -> ()
 
-    /// The source of a real-counterpart variable (none for any other variable).
-    member _.GetRealPartSources(id: int) : int list = match Map.tryFind id realParts with Some s -> [ s ] | None -> []
+    /// The relation of a derived variable (none for any other variable).
+    member _.GetDerived(id: int) : (int * DerivedKind) option = Map.tryFind id derived
+    member _.GetDerivedSources(id: int) : int list = match Map.tryFind id derived with Some (s, _) -> [ s ] | None -> []
 
-    /// Every (counterpart, source) relation whose counterpart was minted at or after `lo` (one declaration's), the
-    /// merged ones included (`realPartExtras`).
-    member _.RealPartPairs(lo: int) : (int * int) list =
-        [ for KeyValue (r, s) in realParts do if r >= lo then yield (r, s)
-          for (r, s) in realPartExtras do if r >= lo then yield (r, s) ]
+    /// Every (variable, source, kind) relation whose variable was minted at or after `lo` (one declaration's), the
+    /// merged ones included (`derivedExtras`).
+    member _.DerivedPairs(lo: int) : (int * int * DerivedKind) list =
+        [ for KeyValue (r, (s, k)) in derived do if r >= lo then yield (r, s, k)
+          for (r, s, k) in derivedExtras do if r >= lo then yield (r, s, k) ]
 
-    /// Instantiation: `toId` (the copy of `fromId`) is the real counterpart of `remap source`.
-    member this.CopyRealPart(fromId: int, toId: int, remap: int -> int) =
-        match Map.tryFind fromId realParts with
-        | Some src ->
+    /// Every derived variable still open, by the open variable it is derived from: what a call that binds the source
+    /// says of them (TypedProgram.DerivedTypeVars).
+    member this.OpenDerivedVars : Map<int, (int * DerivedKind) list> =
+        let leaf (id: int) = match this.Resolve (IRTInfer id) with IRTInfer v -> Some v | _ -> None
+        [ for KeyValue (r, (s, k)) in derived do
+            match leaf r, leaf s with
+            | Some r, Some s when r <> s -> yield (s, (r, k))
+            | _ -> () ]
+        |> List.distinct |> List.groupBy fst |> List.map (fun (s, rs) -> (s, List.map snd rs)) |> Map.ofList
+
+    /// Instantiation: `toId` (the copy of `fromId`) is derived from `remap source`.
+    member this.CopyDerived(fromId: int, toId: int, remap: int -> int) =
+        match Map.tryFind fromId derived with
+        | Some (src, kind) ->
             // The source as it stands now (a variable it was bound to since), so the copy follows the CALL's copy of it.
             let leaf = match IR.stripUnits (this.Resolve (IRTInfer src)) with IRTInfer l -> l | _ -> src
             let src' = remap leaf
-            realParts <- Map.add toId src' realParts
-            if not (Map.containsKey src' realPartMemo) then realPartMemo <- Map.add src' toId realPartMemo
+            derived <- Map.add toId (src', kind) derived
+            if not (Map.containsKey (src', kind) derivedMemo) then derivedMemo <- Map.add (src', kind) toId derivedMemo
         | None -> ()
 
-    /// An unbound real-counterpart variable whose source now has a shape is bound here to that shape with its element
-    /// made real (an array's still-open element becomes that element's own real counterpart).
-    member private this.SettleRealPart(id: int) : IRType option =
-        match Map.tryFind id realParts with
+    /// An unbound derived variable whose source now has a shape is bound here: a real counterpart to that shape with its
+    /// element made real (an array's still-open element becomes that element's own real counterpart), an element to
+    /// the array's element (bare: units are the unit rules', as in the call judgment).
+    member private this.SettleDerived(id: int) : IRType option =
+        match Map.tryFind id derived with
         // Being settled already (the source was unified with its own real counterpart): nothing to bind yet.
-        | Some _ when Set.contains id realPartsSettling -> None
-        | Some src ->
-          realPartsSettling <- Set.add id realPartsSettling
+        | Some _ when Set.contains id derivedSettling -> None
+        | Some (src, kind) ->
+          derivedSettling <- Set.add id derivedSettling
           try
             let rec realOf (t: IRType) : IRType option =
                 match t with
@@ -1235,15 +1298,33 @@ type Subst() =
                 | ArrayElem arr -> realOf (this.Resolve arr.ElemType) |> Option.map (fun e -> mkArrayLike { arr with ElemType = e })
                 | _ -> None
             match this.Resolve (IRTInfer src) with
+            // The source was bound to another variable (a call's copy linked to the caller's own): the relation is that
+            // variable's, one per source, with its polymorphic mark.
+            | IRTInfer leaf when leaf <> src ->
+                (match (match kind with RealCounterpart -> this.RealPartVar leaf | ElementOf -> this.ElementVar leaf) with
+                 | IRTInfer v when v = id || leaf = id -> None
+                 | t ->
+                     map <- Map.add id t map
+                     Some t)
             | IRTInfer _ | IRTUnitAnnotated (IRTInfer _, _) -> None
             | srcTy ->
-                match realOf srcTy with
+                let settled =
+                    match kind with
+                    | RealCounterpart -> realOf srcTy
+                    | ElementOf ->
+                        match IR.stripUnits srcTy with
+                        | ArrayElem arr ->
+                            (match IR.stripUnits (this.Resolve arr.ElemType) with
+                             | IRTInfer v when v = id -> None
+                             | e -> Some e)
+                        | _ -> None
+                match settled with
                 | Some r ->
                     map <- Map.add id r map
                     Some r
                 | None -> None
           finally
-            realPartsSettling <- Set.remove id realPartsSettling
+            derivedSettling <- Set.remove id derivedSettling
         | None -> None
 
     member _.CopyPolymorphic(fromId: int, toId: int) =
@@ -1346,18 +1427,18 @@ type Subst() =
     member _.Snapshot() : obj =
         Blade.Nullness.boxed (map, typeVarScope, arityConstraints, literalDefaults, wideDefaultVars, knownTypeVarNames, polymorphicIds,
              rankLowerBounds, indexDefaults, paramDefaults,
-             (elemCasts, elemCastMemo, elemCastPartner, elemCastDropUnits, elemBoolMemo, scalarPins), (elemHints, realParts, realPartMemo, realPartExtras))
+             (elemCasts, elemCastMemo, elemCastPartner, elemCastDropUnits, elemBoolMemo, scalarPins), (elemHints, derived, derivedMemo, derivedExtras))
 
     member _.Restore(s: obj) =
         let (m, tvs, ac, ld, wd, kn, poly, rlb, idd, pd, (ec, ecm, ecp, ecd, ebm, sp), (eh, rp, rpm, rpx)) =
             unbox<Map<int, IRType> * Map<string, IRType * int> * Map<int, int> * Map<int, ElemType> * Set<int> * Set<string>
                   * Set<int> * Map<int, int> * Set<int> * Map<int, ElemType>
                   * (Map<int, int * ElemType> * Map<int * ElemType, int> * Map<int, int> * Set<int>
-                     * Map<int * int * ElemType, int> * Set<int>) * (Map<int, ElemType> * Map<int, int> * Map<int, int> * (int * int) list)> s
+                     * Map<int * int * ElemType, int> * Set<int>) * (Map<int, ElemType> * Map<int, int * DerivedKind> * Map<int * DerivedKind, int> * (int * int * DerivedKind) list)> s
         elemHints <- eh
-        realParts <- rp
-        realPartMemo <- rpm
-        realPartExtras <- rpx
+        derived <- rp
+        derivedMemo <- rpm
+        derivedExtras <- rpx
         map <- m
         typeVarScope <- tvs
         arityConstraints <- ac
@@ -1389,9 +1470,9 @@ type Subst() =
             | Some next -> this.WalkInferChain(next, hops + 1)
             | None ->
                 PerfCounters.resolveChain hops
-                if elemCasts.IsEmpty && realParts.IsEmpty then t
+                if elemCasts.IsEmpty && derived.IsEmpty then t
                 else
-                    match this.SettleElemCast id |> Option.orElseWith (fun () -> this.SettleRealPart id) with
+                    match this.SettleElemCast id |> Option.orElseWith (fun () -> this.SettleDerived id) with
                     | Some r -> this.Resolve r
                     | None -> t
         | other ->
@@ -1408,9 +1489,9 @@ type Subst() =
             match this.TryFind id with
             | Some ty' -> this.Resolve ty'
             | None ->
-                if elemCasts.IsEmpty && realParts.IsEmpty then ty
+                if elemCasts.IsEmpty && derived.IsEmpty then ty
                 else
-                    match this.SettleElemCast id |> Option.orElseWith (fun () -> this.SettleRealPart id) with
+                    match this.SettleElemCast id |> Option.orElseWith (fun () -> this.SettleDerived id) with
                     | Some r -> this.Resolve r
                     | None -> ty
         | IRTTuple ts -> IRTTuple (ts |> List.map this.Resolve)
@@ -1477,12 +1558,11 @@ let stripTagAnnotation (ty: IRType) : IRType =
     | other -> other
 
 /// Unify two types under the current substitution; mutates `subst` to bind
-/// inference variables. Both sides pass through `normalize ToNested` first
+/// inference variables. Both sides pass through `normalizeToNested` first
 /// (sec. 5.3 mixed-slot identity): concrete-equal pairs short-circuit via
 /// `=`, flat-mixed-slot types unify against their split-nested equivalent,
 /// genuine mismatches (slot kind, index identity, rank) still reject. NOT
-/// bridged: sec. 5.2 uniform-kind array identity needs a `ToFlat`
-/// normalization mode, not yet built.
+/// bridged: sec. 5.2 uniform-kind array identity (irTypeEquiv says the same).
 
 /// A BLOCK-SPEC tag, generalized over the family's two members: the O(3)
 /// irreps tag `__irreps:<name>:<l,p,m|...>` and the point-group tag
@@ -1567,8 +1647,14 @@ let indexPairIncompatible (i1: IRIndexType) (i2: IRIndexType) : bool =
     // EXTENTS -- the BASE extent inside the marker is still not compared.
     let wreathLevels (ix: IRIndexType) =
         match ix.Extent with
-        | IROrbitClass (levels, _) -> Some levels
+        | IROrbitClass (levels, _, _) -> Some levels
         | _ -> None
+    // Two classes over differently named axes are different spaces, as `SymIdx`
+    // over them is.
+    let wreathBaseMismatch =
+        match orbitBaseTag i1, orbitBaseTag i2 with
+        | Some a, Some b -> a <> b
+        | _ -> false
     let wreathMismatch =
         match wreathLevels i1, wreathLevels i2 with
         | Some l1, Some l2 -> l1 <> l2
@@ -1579,6 +1665,7 @@ let indexPairIncompatible (i1: IRIndexType) (i2: IRIndexType) : bool =
         | _ -> false
     indexRankDiffers i1 i2 ||
     wreathMismatch ||
+    wreathBaseMismatch ||
     match i1.Tag, i2.Tag with
     | Some (BlockSpecTag (s1, n1)), Some (BlockSpecTag (s2, n2)) ->
         s1 <> s2 || (match n1, n2 with
@@ -1688,8 +1775,8 @@ let private loosenHeldExtents (subst: Subst) (id: int) (held: IRArrayType) (met:
 let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
     let orig1 = t1
     let orig2 = t2
-    let t1 = subst.Resolve t1 |> normalize ToNested
-    let t2 = subst.Resolve t2 |> normalize ToNested
+    let t1 = subst.Resolve t1 |> normalizeToNested
+    let t2 = subst.Resolve t2 |> normalizeToNested
     // sec. 5.3 fast path: post-normalization, structural equality holds
     // iff the surface forms are equivalent under the mixed-slot identity --
     // catches concrete-on-both-sides cases without entering recursion.
@@ -1710,7 +1797,13 @@ let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
         when (match subst.Resolve inner |> stripTagAnnotation with
               | IRTInfer id2 -> id2 = id
               | _ -> false) -> Ok ()
+    // A value whose UNIT is open (UnitSig.Open) shares its number type with what it
+    // meets, not its unit: `x * h` meeting a `Float64<area>`, or `x + h` beside `x`,
+    // says `x` is a Float64 and leaves its unit to the cells.
+    | IRTUnitAnnotated (inner, u), other when u.Open -> unify subst inner (IR.dropElemUnits other)
+    | other, IRTUnitAnnotated (inner, u) when u.Open -> unify subst (IR.dropElemUnits other) inner
     | IRTInfer id, ty | ty, IRTInfer id ->
+        let ty = IR.dropOpenUnits ty
         if occursIn id ty then Error (TypeMismatchErr "Infinite type detected")
         else
             // A var-to-var bind must carry the HM-polymorphic flag to the
@@ -1724,9 +1817,9 @@ let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
             (match ty with
              | IRTInfer id2 ->
                  subst.CopyPolymorphic(id, id2)
-                 // ...and a real-counterpart relation (abs(x) over x: T) to the survivor, or a call's
+                 // ...and a derived variable's relation (abs(x) over x: T) to the survivor, or a call's
                  // instantiation would no longer copy it.
-                 subst.MoveRealPart(id, id2)
+                 subst.MoveDerived(id, id2)
              | _ -> ())
             // Rank lower bound (stage-2 deduction): validate/propagate before
             // any bind. A too-low-rank array or a scalar violates the bound;

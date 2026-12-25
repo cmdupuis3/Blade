@@ -1,0 +1,37 @@
+// TEST: Annotated Let Over An If, A Match Or A Block Converts (G771)
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 7.0
+let far = h > 1.0
+// Each value the `let` may take is converted into the written unit by its own unit.
+let by_if: Float64<meter> = if far then d else d
+let two_scales: Float64<meter> = if far then d else h
+let literal_arm: Float64<meter> = if far then d else 1.0
+let by_match: Float64<meter> = match d with | z -> z
+let nested: Float64<meter> = if far then (if far then h else d) else match d with | z -> z
+let sum_arm: Float64<meter> = if far then d + h else d
+let by_block: Float64<meter> = { let q = d
+    if far then q else h }
+let n: Int64<km> = 3
+let whole: Int64<meter> = if far then n else n
+let mut m: Float64<meter> = if far then d else d
+function inside(x: Float64<km>) -> Float64<meter> = { let r: Float64<meter> = if x > h then x else x
+    r }
+let called = inside(d)
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let in_kernel = method_for(xs) <@> lambda(x) -> { let r: Float64<meter> = if far then x else h
+    r } |> compute
+// EXPECT: by_if = 2000.0
+// EXPECT: two_scales = 2000.0
+// EXPECT: literal_arm = 2000.0
+// EXPECT: by_match = 2000.0
+// EXPECT: nested = 500.0
+// EXPECT: sum_arm = 2500.0
+// EXPECT: by_block = 2000.0
+// EXPECT: whole = 3000
+// EXPECT: m = 2000.0
+// EXPECT: called = 2000.0
+// EXPECT: in_kernel = [1000.0, 2000.0]

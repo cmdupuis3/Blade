@@ -1,0 +1,13 @@
+// TEST: A ragged literal leaves in a struct field
+// Gap G595: the field holds the row table, so the cells outlive the function.
+struct Table { rows: Array<Float64 like Idx<2>, RaggedIdx<_>>, tag: Int64 }
+function make(k: Int64) -> Table = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    Table { rows = r, tag = k }
+}
+let made = make(4)
+let rows = made.rows
+let u = rows(1, 1)
+// EXPECT: u = 3.0
+let tag = made.tag
+// EXPECT: tag = 4

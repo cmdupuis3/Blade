@@ -1277,7 +1277,9 @@ fail-closed, mirroring `Optimize.aliasWriteClosure` and stricter than it at
 every point (members = seeds plus every top-level binder whose declaration names
 a member; refused when a member-naming declaration holds any assignment --
 lambda parameter defaults, align pads and halo offsets scanned too -- names
-an import or a qualified name, or names a writing definition, transitively; a
+an import that may write (its source is judged the same way, through further
+imports too, by stricter rules; G610) or a qualified name no import explains, or
+names a writing definition, transitively; a
 root that may share what it names -- a call, a `|> compute` of anything but a
 map -- adds its whole reach to the seeds and is judged by its own and its
 reach's declarations; any importer module refuses). The read-only alias plan

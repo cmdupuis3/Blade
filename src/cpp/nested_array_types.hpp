@@ -56,6 +56,20 @@ namespace nested_array_utilities {
         constexpr operator typename promote<T, N>::type() const { return data; }
     };
 
+    // Extents known when the program is compiled, at an address that outlives every view: what an Array<T, N> over
+    // cells that carry no extents of their own points at (the row of a Compound or a Sparse).
+    template<size_t... E>
+    struct static_extents { static constexpr size_t value[] = { E... }; };
+
+    // The same array over a heap copy of its shape table. A function whose caller frees that table (CodeGenExprSupport,
+    // returnedTypeOwnsTable) returns through this when the table it holds is static, or another array's.
+    template<typename T, size_t N>
+    inline Array<T, N> with_own_extents(const Array<T, N>& a) {
+        size_t* extents = new size_t[N];
+        for (size_t d = 0; d < N; d++) extents[d] = a.extents[d];
+        return { a.data, extents };
+    }
+
     // A single row of a Ragged array. Bundles a row pointer with its runtime length, so callers receiving a row can
     // query `.len` without holding a reference back to the parent Ragged. Minimal by design: just operator[] for
     // indexing into the row, plus an implicit decay to `T*` so existing code that consumes a row as a raw pointer

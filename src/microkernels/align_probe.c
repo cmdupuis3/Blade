@@ -30,7 +30,7 @@
 #include <math.h>
 #include <time.h>
 #include <immintrin.h>
-#include "clangtimer.h"
+#include "mk_port.h"
 
 #define OBSERVE(p) __asm__ __volatile__("" : : "r"(p) : "memory")
 #define BARRIER()  __asm__ __volatile__("" : : : "memory")
@@ -40,6 +40,7 @@ static double now_s(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts
                            return (double)ts.tv_sec+1e-9*(double)ts.tv_nsec; }
 static int dcmp(const void*x,const void*y){ double a=*(const double*)x,b=*(const double*)y;
                                             return (a<b)?-1:((a>b)?1:0); }
+/* OBSERVE sits INSIDE every inner loop: the sums are pure, and clang hoists the call. */
 static double median(double*v,int n){ qsort(v,n,sizeof(double),dcmp); return v[n/2]; }
 static inline double hsum256(__m256d v){
     __m128d lo=_mm256_castpd256_pd128(v), hi=_mm256_extractf128_pd(v,1);
@@ -114,6 +115,34 @@ static void syr_padded_u(size_t n,const size_t* BR PB,const double* BR x,double*
     }
 }
 
+/* --------------- [2z]/[3z] the same two questions at 512 bits ------------ */
+/* A 64-byte load at any other address than a multiple of 64 touches two lines,
+ * so nothing but padding to 8 doubles keeps a packed row off the split. */
+#if defined(__AVX512F__)
+__attribute__((noinline))
+static double sum_unaligned_z(const double* BR a,size_t nd){
+    __m512d acc[8]; for(int t=0;t<8;t++) acc[t]=_mm512_setzero_pd();
+    size_t i=0;
+    for(;i+64<=nd;i+=64) for(int t=0;t<8;t++) acc[t]=_mm512_add_pd(acc[t],_mm512_loadu_pd(a+i+8*t));
+    for(;i+8<=nd;i+=8) acc[0]=_mm512_add_pd(acc[0],_mm512_loadu_pd(a+i));
+    __m512d z=_mm512_setzero_pd(); for(int t=0;t<8;t++) z=_mm512_add_pd(z,acc[t]);
+    return _mm512_reduce_add_pd(z);
+}
+/* row i begins at PB[i]; both layouts run this one body */
+__attribute__((noinline))
+static void syr_z(size_t n,const size_t* BR PB,const double* BR x,double* BR C){
+    for(size_t i=0;i<n;i++){
+        double* BR p=C+PB[i];
+        __m512d v=_mm512_set1_pd(x[i]);
+        size_t len=n-i, j=0;
+        for(;j+8<=len;j+=8)
+            _mm512_storeu_pd(p+j,_mm512_fmadd_pd(v,_mm512_loadu_pd(x+i+j),_mm512_loadu_pd(p+j)));
+        if(j<len){ __mmask8 k=(__mmask8)((1u<<(len-j))-1);
+            _mm512_mask_storeu_pd(p+j,k,_mm512_fmadd_pd(v,_mm512_maskz_loadu_pd(k,x+i+j),_mm512_maskz_loadu_pd(k,p+j))); }
+    }
+}
+#endif
+
 /* --------------- [4] power-of-two: dense column vs packed --------------- */
 __attribute__((noinline))
 static double dense_colwalk(const double* BR M,size_t n){
@@ -158,12 +187,15 @@ static double packed_rowwalk(const double* BR P,size_t cells){
 static double tv[REPS];
 
 int main(int argc,char**argv){
+    /* align_probe [reps] [sections, of "1234"; the 512-bit parts belong to 2 and 3] */
     int reps=(argc>1)?atoi(argv[1]):REPS; if(reps>REPS) reps=REPS;
+    const char* sec=(argc>2)?argv[2]:"1234";
     double sink=0;
     printf("=== align_probe: 'packed rows cannot be collectively aligned' ===\n");
     printf("compiler %s   median of %d\n",__VERSION__,reps);
 
     /* ---- [1] instruction form only, identical aligned addresses ---- */
+    if(strchr(sec,'1')){
     printf("\n[1] vmovapd vs vmovupd on IDENTICAL 64B-ALIGNED addresses\n");
     printf("    %10s %10s %12s %12s %9s\n","elems","MB","aligned ms","unaligned ms","u/a");
     { const size_t szs[3]={3095,124001,18045028};      /* ~L1, ~L2/L3, DRAM */
@@ -173,42 +205,54 @@ int main(int argc,char**argv){
         for(size_t i=0;i<nd;i++) a[i]=rnd_d();
         int inner=(nd*8<1000000)?200:1;
         for(int r=0;r<reps;r++){ OBSERVE(a);BARRIER(); double s=now_s();
-            for(int u=0;u<inner;u++) sink+=sum_aligned(a,nd); tv[r]=(now_s()-s)/inner; }
+            for(int u=0;u<inner;u++){ OBSERVE(a); sink+=sum_aligned(a,nd); } tv[r]=(now_s()-s)/inner; }
         double ma=median(tv,reps);
         for(int r=0;r<reps;r++){ OBSERVE(a);BARRIER(); double s=now_s();
-            for(int u=0;u<inner;u++) sink+=sum_unaligned(a,nd); tv[r]=(now_s()-s)/inner; }
+            for(int u=0;u<inner;u++){ OBSERVE(a); sink+=sum_unaligned(a,nd); } tv[r]=(now_s()-s)/inner; }
         double mu=median(tv,reps);
         printf("    %10zu %10.2f %12.5f %12.5f %8.4fx\n",nd,nd*8.0/1048576.0,ma*1e3,mu*1e3,mu/ma);
         _mm_free(a);
-      } }
+      } } }
 
     /* ---- [2] vmovupd at every misalignment ---- */
+    if(strchr(sec,'2')){
     printf("\n[2] vmovupd at misalignment 0..7 doubles (the ONLY thing packed rows force)\n");
     printf("    %10s %8s","working set","");
     for(int off=0;off<8;off++) printf(" %7d",off);
     printf("   worst/best\n");
     { const size_t szs[3]={3095,124001,18045028};
-      const char* lv[3]={"L1","L2/L3","DRAM"};
+      const char* lv[3]={"24K","969K","138M"};
       for(int q=0;q<3;q++){
         size_t nd=(szs[q]&~(size_t)31);
         double* a=(double*)_mm_malloc((nd+8)*sizeof(double),64);
         for(size_t i=0;i<nd+8;i++) a[i]=rnd_d();
         int inner=(nd*8<1000000)?200:1;
+#if defined(__AVX512F__)
+        for(int z=0;z<2;z++){
+#else
+        for(int z=0;z<1;z++){
+#endif
         double m[8], best=1e30, worst=0;
         for(int off=0;off<8;off++){
             for(int r=0;r<reps;r++){ OBSERVE(a);BARRIER(); double s=now_s();
-                for(int u=0;u<inner;u++) sink+=sum_unaligned(a+off,nd); tv[r]=(now_s()-s)/inner; }
+#if defined(__AVX512F__)
+                if(z) for(int u=0;u<inner;u++){ OBSERVE(a); sink+=sum_unaligned_z(a+off,nd); } else
+#endif
+                for(int u=0;u<inner;u++){ OBSERVE(a); sink+=sum_unaligned(a+off,nd); }
+                tv[r]=(now_s()-s)/inner; }
             m[off]=median(tv,reps);
             if(m[off]<best) best=m[off];
             if(m[off]>worst) worst=m[off];
         }
-        printf("    %10s %8s",lv[q],"");
+        printf("    %10s %8s",lv[q],z?"zmm":"ymm");
         for(int off=0;off<8;off++) printf(" %7.3f",m[off]/best);
-        printf("   %8.4fx\n",worst/best);
+        printf("   %8.4fx  best %.4f ns/elem\n",worst/best,best*1e9/(double)nd);
+        }
         _mm_free(a);
-      } }
+      } } }
 
     /* ---- [3] the real kernel: natural vs padded-aligned packed ---- */
+    if(strchr(sec,'3')){
     printf("\n[3] PACKED SYR: natural (unaligned rows) vs PADDED (every row 32B-aligned)\n");
     printf("    %7s %12s %12s %11s %11s %11s %9s %9s %8s\n",
            "n","cells","pad cells","natural ms","padA ms","padU ms","nat/padA","padU/padA","pad cost");
@@ -245,11 +289,52 @@ int main(int argc,char**argv){
         printf("    %7zu %12zu %12zu %11.5f %11.5f %11.5f %8.4fx %8.4fx %7.3f%%\n",
                n,cells,pcells,mn*1e3,mpa*1e3,mpu*1e3,mn/mpa,mpu/mpa,
                100.0*((double)pcells-(double)cells)/(double)cells);
+        for(int u=0;u<2;u++){                /* one update of each layout: every row must match */
+            memset(C,0,cells*sizeof(double)); memset(Cp,0,pcells*sizeof(double));
+            syr_natural(n,x,C); if(u) syr_padded_u(n,PB,x,Cp); else syr_padded(n,PB,x,Cp);
+            for(size_t i=0;i<n;i++)
+                if(memcmp(C+rowbase(n,i),Cp+PB[i],(n-i)*sizeof(double))) { printf("    WRONG row\n"); break; }
+        }
         sink+=C[0]+Cp[0];
         free(PB);_mm_free(C);_mm_free(Cp);_mm_free(x);
       } }
+#if defined(__AVX512F__)
+    printf("\n[3z] PACKED SYR, 512-bit: natural vs PADDED to 8 doubles (every row 64B-aligned)\n");
+    printf("    %7s %12s %12s %11s %11s %9s %8s\n","n","cells","pad cells","natural ms","pad8 ms","nat/pad8","pad cost");
+    { const size_t ns[4]={311,701,2003,6007};
+      for(int q=0;q<4;q++){
+        size_t n=ns[q], cells=n*(n+1)/2, off=0;
+        size_t *NB=(size_t*)malloc(n*sizeof(size_t)), *PB=(size_t*)malloc(n*sizeof(size_t));
+        for(size_t i=0;i<n;i++){ NB[i]=rowbase(n,i); PB[i]=off; off += ((n-i)+7)&~(size_t)7; }
+        double* C =(double*)_mm_malloc(cells*sizeof(double),64);
+        double* Cp=(double*)_mm_malloc(off*sizeof(double),64);
+        double* x =(double*)_mm_malloc(n*sizeof(double),64);
+        if(!C||!Cp||!x){ printf("alloc fail n=%zu\n",n); continue; }
+        for(size_t i=0;i<n;i++) x[i]=rnd_d();
+        memset(C,0,cells*sizeof(double)); memset(Cp,0,off*sizeof(double));
+        int inner=(cells*8<1000000)?100:1;
+        double tn[REPS],tp[REPS];
+        for(int r=0;r<reps;r++)
+          for(int o=0;o<2;o++){
+            double s0;
+            if((r+o)%2==0){ OBSERVE(C);BARRIER(); s0=now_s();
+                for(int u=0;u<inner;u++) syr_z(n,NB,x,C); tn[r]=(now_s()-s0)/inner; OBSERVE(C); }
+            else { OBSERVE(Cp);BARRIER(); s0=now_s();
+                for(int u=0;u<inner;u++) syr_z(n,PB,x,Cp); tp[r]=(now_s()-s0)/inner; OBSERVE(Cp); }
+          }
+        for(size_t i=0;i<n;i++)
+            if(memcmp(C+NB[i],Cp+PB[i],(n-i)*sizeof(double))) { printf("    WRONG row\n"); break; }
+        double mn=median(tn,reps), mp=median(tp,reps);
+        printf("    %7zu %12zu %12zu %11.5f %11.5f %8.4fx %7.3f%%\n",
+               n,cells,off,mn*1e3,mp*1e3,mn/mp,100.0*((double)off-(double)cells)/(double)cells);
+        sink+=C[0]+Cp[0];
+        free(NB);free(PB);_mm_free(C);_mm_free(Cp);_mm_free(x);
+      } }
+#endif
+    }
 
     /* ---- [4] power-of-two artifact: dense column vs packed ---- */
+    if(strchr(sec,'4')){
     printf("\n[4] POWER-OF-TWO CACHE ARTIFACT: dense column walk vs packed walks\n");
     printf("    %7s %12s %12s %14s %14s\n","n","dense ns/cell","dense rel","packed-col ns/c","packed-row ns/c");
     { const size_t ns[9]={1021,1024,1031,2039,2048,2053,4093,4096,4099};
@@ -270,7 +355,7 @@ int main(int argc,char**argv){
         if(q%3==0) dbase=md;
         printf("    %7zu %12.4f %11.3fx %14.4f %14.4f\n",n,md,md/dbase,mc,mr);
         _mm_free(M);_mm_free(P);
-      } }
+      } } }
 
     printf("\n(sink %.6g)\n",sink);
     return 0;

@@ -1,0 +1,6 @@
+// TEST: A fold over a zip of a run-time range and an array of another length (aborts)
+// Gap G601, the failing half: two cells against three, BL8011 before any cell.
+// ABORT: BL8011
+let n = Int64(floor(2.5))
+let xs: Array<Int64 like Idx<3>> = [10, 20, 30]
+let a = reduce(method_for(zip(0..n, xs)) <@> lambda(i, x) -> Int64(i) * x, (+))

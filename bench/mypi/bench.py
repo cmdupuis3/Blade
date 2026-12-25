@@ -24,7 +24,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-BLADE = os.path.join(ROOT, "bin", "Release", "net10.0", "Blade.exe")
+BLADE = os.path.join(ROOT, "bin", "Release", "net10.0", "Blade.exe" if os.name == "nt" else "Blade")
 EXE = ".exe" if os.name == "nt" else ""
 
 

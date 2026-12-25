@@ -1,0 +1,13 @@
+// TEST: A named array as one row of a ragged literal is copied in
+// Gap G572: the C++ lane counted only the bracketed rows, so a named row was
+// dropped or refused. Its cells are the literal's own, so a later write to the
+// source does not reach them.
+let mut xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[0.5], xs]
+xs(1) = 9.0
+let a = r(0, 0)
+let b = r(1, 1)
+let c = r(1, 2)
+// EXPECT: a = 0.5
+// EXPECT: b = 2.0
+// EXPECT: c = 3.0

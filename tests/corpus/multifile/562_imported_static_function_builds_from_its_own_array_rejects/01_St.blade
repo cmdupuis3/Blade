@@ -1,0 +1,5 @@
+// TEST: An imported static function that builds from an array of its own module (rejects)
+// MODULE: St
+module St
+let w = Float64([5.0, 7.0])
+static function withw(x, k) = if k <= 1 then w else (x, withw(x, k - 1))

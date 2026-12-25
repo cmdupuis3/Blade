@@ -1,6 +1,8 @@
-// blade_packed_gemm.hpp -- the native (BLAS-off) matmul kernel, packed.
+// blade_packed_gemm.hpp -- the native (BLAS-off) matmul kernel, packed, for
+// Float64 (`d...`) and Float32 (`s...`): one template over the element.
 //
 // C = A * B for dense row-skeleton operands (A: m x k, B: k x n, C: m x n),
+// and C = A * B^T (gram over two arrays: B n x k, packed by rows instead).
 // GotoBLAS-style: B is packed into NR-wide column panels and A into MR-tall
 // row panels, K is blocked by KC, and an MR x NR register tile accumulates.
 //
@@ -14,18 +16,18 @@
 // differential gates' `=off`, fused under the user default `=fast`.
 // Measured bitwise against the loop under both, at every shape tested.
 //
-// Measured (Zen 3, single thread, cycles per MAC, loop vs packed):
+// Measured (Float64, Zen 3, single thread, cycles per MAC, loop vs packed):
 //   61x2003x61  0.62 -> 0.30    203x157x211  0.48 -> 0.17
 //   257x255x253 0.49 -> 0.17    1003x1001x997 0.62 -> 0.18   (~67% of FMA peak)
 // and 1.4-2.4x over the threaded loop at 8 threads. Below the crossover the
 // fixed costs (packing, edge tiles) lose to the loop, which then runs instead.
 // WHETHER a shape is worth the packed path is decided at COMPILE time, on the
-// literal extents, by ONE predicate: CodeGenExpr.packedGemmWorth (the emitter
-// calls dgemm_nn only above it and emits the loop otherwise). This header
+// literal extents, by ONE predicate: CodeGenExprSupport.packedGemmWorth (the
+// emitter calls ?gemm_nn only above it and emits the loop otherwise). This header
 // carries no copy of the rule to drift from it.
 //
 // Only GCC/Clang get the packed path (vector extensions); anything else --
-// cl.exe as nvcc's host compiler -- gets a dgemm_nn that IS the loop.
+// cl.exe as nvcc's host compiler -- gets a ?gemm_nn that IS the loop.
 #pragma once
 #include <cstddef>
 #include <cstring>
@@ -40,13 +42,31 @@ namespace blade_pgemm {
 
 #if defined(__GNUC__) || defined(__clang__)
 
-constexpr size_t MR = 6;      // tile rows: 6 x 2 accumulators = 12 of 16 YMM
-constexpr size_t NR = 8;      // tile cols: two 4-double vectors
-constexpr size_t KC = 256;    // K block: an A micro-panel (12 KB) + a B micro-panel (16 KB) in L1
-constexpr size_t MC = 96;     // row block: the packed A block (192 KB) in L2
-constexpr size_t NC = 2048;   // column block: the packed B panel (4 MB) in L3
+// The tile's shape is blade_tiles.h's, one for every packed kernel: 6 x 8, or
+// 8 x 24 on an AVX-512 target; twice the columns for float. MR is the same for
+// both types.
+constexpr size_t MR = BLADE_TILE_MR;
+constexpr size_t NR = BLADE_TILE_NR;    // double's, for the antisym and simplex drivers
+constexpr size_t MC = 96;               // row block: the packed A block (192 KB, float half) in L2; a multiple of either MR
 
-typedef double v4d __attribute__((vector_size(32)));
+template <class R> struct TileVec;
+template <> struct TileVec<double> { typedef blade_tile_vec type; };
+template <> struct TileVec<float> { typedef blade_tile_vecf type; };
+/// What depends on the element type R: lanes, tile columns, and the blocking.
+template <class R> struct Tile {
+    typedef typename TileVec<R>::type Vec;
+    static constexpr size_t VL = BLADE_TILE_VBYTES / sizeof(R);
+    static constexpr size_t NR = VL * BLADE_TILE_NV;
+    static constexpr size_t KC = 256;   // K block: an A micro-panel (12 / 16 KB, float half) in L1 beside the streaming B
+    static constexpr size_t NC = (size_t(16384) / sizeof(R)) / NR * NR;   // column block: the packed B panel (4 MB) in L3
+};
+// log2 of the least MACs per thread. Measured per system: a fork costs more in
+// MinGW's libgomp; on Linux 2^18 is up to twice as fast around 2^20 MACs.
+#ifdef _WIN32
+constexpr size_t GEMM_GRAIN = 20;
+#else
+constexpr size_t GEMM_GRAIN = 18;
+#endif
 
 /// Grow-only 64-byte-aligned scratch, one per thread (thread_local below):
 /// reallocating per call measured as THE mid-size cost (65^3: 0.60x with a
@@ -65,95 +85,135 @@ struct Scratch {
         }
         return p;
     }
+    /// The same bytes for `need` elements of R.
+    template <class R> R* of(size_t need) { return reinterpret_cast<R*>(get((need * sizeof(R) + 7) / 8)); }
 };
 
-inline void pack_a(double* const* A, size_t ic, size_t mc, size_t pc, size_t kc, double* ap) {
+template <class R>
+inline void pack_a(R* const* A, size_t ic, size_t mc, size_t pc, size_t kc, R* ap) {
     for (size_t ir = 0; ir < mc; ir += MR) {
         const size_t mr = std::min(MR, mc - ir);
         for (size_t p = 0; p < kc; p++) {
             size_t r = 0;
             for (; r < mr; r++) ap[r] = A[ic + ir + r][pc + p];
-            for (; r < MR; r++) ap[r] = 0.0;
+            for (; r < MR; r++) ap[r] = R();
             ap += MR;
         }
     }
 }
 
-inline void pack_b_panel(double* const* B, size_t pc, size_t kc, size_t j0, size_t nr, double* dst) {
+template <class R>
+inline void pack_b_panel(R* const* B, size_t pc, size_t kc, size_t j0, size_t nr, R* dst) {
+    constexpr size_t NR = Tile<R>::NR;
     for (size_t p = 0; p < kc; p++) {
-        const double* src = &B[pc + p][j0];
+        const R* src = &B[pc + p][j0];
         size_t q = 0;
         for (; q < nr; q++) dst[q] = src[q];
-        for (; q < NR; q++) dst[q] = 0.0;
+        for (; q < NR; q++) dst[q] = R();
         dst += NR;
     }
 }
 
-/// One MR x NR tile over one K block. `first` seeds from zero (the loop's
-/// `T()`); later blocks continue from the partial stored in C.
-inline __attribute__((always_inline))
-void tile(size_t kc, const double* ap, const double* bp, double* const* C,
-          size_t i0, size_t j0, size_t mr, size_t nr, bool first) {
-    v4d c[MR][2];
-    const bool full = (mr == MR && nr == NR);
-    if (first) {
-        for (size_t r = 0; r < MR; r++) { c[r][0] = (v4d){0, 0, 0, 0}; c[r][1] = (v4d){0, 0, 0, 0}; }
-    } else if (full) {
-        for (size_t r = 0; r < MR; r++) {
-            std::memcpy(&c[r][0], &C[i0 + r][j0], 32);
-            std::memcpy(&c[r][1], &C[i0 + r][j0 + 4], 32);
+/// The same panel for C = A * B^T: B's ROWS j0.. are the output columns, so the
+/// NR rows are read side by side and each p yields one packed lane group.
+template <class R>
+inline void pack_bt_panel(R* const* B, size_t pc, size_t kc, size_t j0, size_t nr, R* dst) {
+    constexpr size_t NR = Tile<R>::NR;
+    for (size_t q = 0; q < NR; q++) {
+        R* d = dst + q;
+        if (q < nr) {
+            const R* src = &B[j0 + q][pc];
+            for (size_t p = 0; p < kc; p++) d[p * NR] = src[p];
+        } else {
+            for (size_t p = 0; p < kc; p++) d[p * NR] = R();
         }
+    }
+}
+
+/// One MR x NR tile over one K block, running the H column vectors that hold a
+/// real lane (H < NV only in a ragged last column panel). `first` seeds from
+/// zero (the loop's `T()`); later blocks continue from the partial stored in C.
+template <size_t H, class R>
+BLADE_TILE_INLINE
+void tile_h(size_t kc, const R* ap, const R* bp, R* const* C,
+            size_t i0, size_t j0, size_t mr, size_t nr, bool first) {
+    typedef typename Tile<R>::Vec Vec;
+    constexpr size_t VL = Tile<R>::VL, NR = Tile<R>::NR;
+    Vec c[MR][H];
+    const bool full = (mr == MR && nr == H * VL);
+    if (first) {
+        for (size_t r = 0; r < MR; r++) for (size_t h = 0; h < H; h++) c[r][h] = blade_tile_splat(R());
+    } else if (full) {
+        for (size_t r = 0; r < MR; r++) for (size_t h = 0; h < H; h++) std::memcpy(&c[r][h], &C[i0 + r][j0 + h * VL], sizeof(Vec));
     } else {
-        double t[MR][NR] = {};
+        R t[MR][H * VL] = {};
         for (size_t r = 0; r < mr; r++) for (size_t q = 0; q < nr; q++) t[r][q] = C[i0 + r][j0 + q];
-        for (size_t r = 0; r < MR; r++) { std::memcpy(&c[r][0], &t[r][0], 32); std::memcpy(&c[r][1], &t[r][4], 32); }
+        std::memcpy(c, t, sizeof c);
     }
     for (size_t p = 0; p < kc; p++) {
-        v4d b0, b1;
-        std::memcpy(&b0, bp + p * NR, 32);
-        std::memcpy(&b1, bp + p * NR + 4, 32);
+        Vec b[H];
+        for (size_t h = 0; h < H; h++) std::memcpy(&b[h], bp + p * NR + h * VL, sizeof(Vec));
         for (size_t r = 0; r < MR; r++) {
-            const double a = ap[p * MR + r];
-            const v4d av = (v4d){a, a, a, a};
-            c[r][0] += av * b0;
-            c[r][1] += av * b1;
+            const R a = ap[p * MR + r];
+            const Vec av = blade_tile_splat(a);
+            for (size_t h = 0; h < H; h++) c[r][h] += av * b[h];
         }
     }
     if (full) {
-        for (size_t r = 0; r < MR; r++) {
-            std::memcpy(&C[i0 + r][j0], &c[r][0], 32);
-            std::memcpy(&C[i0 + r][j0 + 4], &c[r][1], 32);
-        }
+        for (size_t r = 0; r < MR; r++) for (size_t h = 0; h < H; h++) std::memcpy(&C[i0 + r][j0 + h * VL], &c[r][h], sizeof(Vec));
     } else {
-        double t[MR][NR];
-        for (size_t r = 0; r < MR; r++) { std::memcpy(&t[r][0], &c[r][0], 32); std::memcpy(&t[r][4], &c[r][1], 32); }
+        R t[MR][H * VL];
+        std::memcpy(t, c, sizeof c);
         for (size_t r = 0; r < mr; r++) for (size_t q = 0; q < nr; q++) C[i0 + r][j0 + q] = t[r][q];
     }
 }
 
-/// C = A * B. `threaded` is the emitter's thread-emission knob
+template <class R>
+BLADE_TILE_INLINE
+void tile(size_t kc, const R* ap, const R* bp, R* const* C,
+          size_t i0, size_t j0, size_t mr, size_t nr, bool first) {
+    constexpr size_t VL = Tile<R>::VL;
+#if BLADE_TILE_NV == 3
+    if (nr > 2 * VL) tile_h<3>(kc, ap, bp, C, i0, j0, mr, nr, first);
+    else
+#endif
+    if (nr > VL) tile_h<2>(kc, ap, bp, C, i0, j0, mr, nr, first);
+    else tile_h<1>(kc, ap, bp, C, i0, j0, mr, nr, first);
+}
+
+/// The driver both products share: C (m x n) = A (m x k) * op(B), where
+/// TRANS_B says how B is packed and nothing else (B is k x n, or n x k when
+/// transposed). `threaded` is the emitter's thread-emission knob
 /// (BLADE_OMP_THREADS): false keeps the whole call on the calling thread.
 /// Rows of C are split across threads; no cell's summation is, so the
 /// result is the same for every team size.
-inline void dgemm_nn(size_t m, size_t k, size_t n,
-                     double* const* A, double* const* B, double* const* C, bool threaded) {
+template <bool TRANS_B, class R>
+inline void gemm_driver(size_t m, size_t k, size_t n,
+                        R* const* A, R* const* B, R* const* C, bool threaded) {
+    constexpr size_t KC = Tile<R>::KC, NC = Tile<R>::NC, NR = Tile<R>::NR;
     if (m == 0 || n == 0) return;
     if (k == 0) {
-        for (size_t i = 0; i < m; i++) for (size_t j = 0; j < n; j++) C[i][j] = 0.0;
+        for (size_t i = 0; i < m; i++) for (size_t j = 0; j < n; j++) C[i][j] = R();
         return;
     }
     static thread_local Scratch bscratch;
     const size_t npad = (std::min(NC, n) + NR - 1) / NR * NR;
-    double* bp = bscratch.get(std::min(KC, k) * npad);
-    // Team: at least ~1M MACs per thread -- below that fork/join and SMT
-    // contention cost more than the split buys.
+    R* bp = bscratch.of<R>(std::min(KC, k) * npad);
+    // Team: at least 2^GEMM_GRAIN MACs per thread -- below that fork/join
+    // costs more than the split buys.
     size_t T = 1;
 #ifdef _OPENMP
     if (threaded && !omp_in_parallel())
-        T = std::max<size_t>(1, std::min<size_t>((size_t)omp_get_max_threads(), (m * n * k) >> 20));
+        T = std::max<size_t>(1, std::min<size_t>((size_t)omp_get_max_threads(), (m * n * k) >> GEMM_GRAIN));
 #else
     (void)threaded;
 #endif
+    // Few row panels for the team: every thread takes column panels instead,
+    // against one packed A that they share.
+    const size_t rp = (m + MR - 1) / MR, cp = (std::min(NC, n) + NR - 1) / NR;
+    const bool byCols = T > 1 && rp < 2 * T && cp > rp;
+    static thread_local Scratch sharedA;
+    R* const apAll = byCols ? sharedA.of<R>(rp * MR * std::min(KC, k)) : nullptr;
     // Row blocks: a multiple of T of them (balanced rounds), each <= MC rows.
     const size_t nblk = T * ((m + T * MC - 1) / (T * MC));
     const size_t mcEff = std::max(MR, ((m + nblk - 1) / nblk + MR - 1) / MR * MR);
@@ -169,10 +229,25 @@ inline void dgemm_nn(size_t m, size_t k, size_t n,
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-                for (size_t jr = 0; jr < nc; jr += NR)
-                    pack_b_panel(B, pc, kc, jc + jr, std::min(NR, nc - jr), bp + jr * kc);
+                for (size_t jr = 0; jr < nc; jr += NR) {
+                    if (TRANS_B) pack_bt_panel(B, pc, kc, jc + jr, std::min(NR, nc - jr), bp + jr * kc);
+                    else pack_b_panel(B, pc, kc, jc + jr, std::min(NR, nc - jr), bp + jr * kc);
+                }
+                if (byCols) {
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                    for (size_t ir = 0; ir < m; ir += MR) pack_a(A, ir, std::min(MR, m - ir), pc, kc, apAll + ir * kc);
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                    for (size_t jr = 0; jr < nc; jr += NR)
+                        for (size_t ir = 0; ir < m; ir += MR)
+                            tile(kc, apAll + ir * kc, bp + jr * kc, C, ir, jc + jr,
+                                 std::min(MR, m - ir), std::min(NR, nc - jr), first);
+                } else {
                 static thread_local Scratch ascratch;
-                double* ap = ascratch.get((mcEff + MR) * kc);
+                R* ap = ascratch.of<R>((mcEff + MR) * kc);
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
@@ -185,6 +260,7 @@ inline void dgemm_nn(size_t m, size_t k, size_t n,
                             tile(kc, ap + ir * kc, bp + jr * kc, C, ic + ir, jc + jr,
                                  std::min(MR, mc - ir), nr, first);
                     }
+                }
                 }
             }
         }
@@ -200,7 +276,7 @@ inline void dgemm_nn(size_t m, size_t k, size_t n,
 // blocking, the packing scratch and the thread team.
 //
 // BITWISE the serial per-cell prodsum (`double __ps = 0; for t ascending:
-// __ps += X[i][t] * X[j][t]`) under the same -ffp-contract: each cell is one
+// __ps += X[i][t] * X[j][t]`, float for float) under the same -ffp-contract: each cell is one
 // ascending chain, K blocks store and reload the exact partial, cells are split
 // across threads but sums never are (same bits for every team size). Proven
 // under =off, verified under =fast by cpp/syrk_tile_tests.cpp.
@@ -209,10 +285,10 @@ inline void dgemm_nn(size_t m, size_t k, size_t n,
 // bench box's Ryzen 7 5800HS -- 32 MB only on the desktop parts):
 //   KC  the sample block, BALANCED: nkb = ceil(k / TRI_KC_MAX) blocks of
 //       ceil(k / nkb) samples (k = 1001 -> 3 x 334, never 2 x 336 + 329), so the
-//       last block is never a runt. The A micro-panel (6 x KC: 16 KB at 334)
+//       last block is never a runt. The A micro-panel (MR x KC: 16 or 21 KB at 334)
 //       stays in L1 for a whole row panel, beside the B lines streaming through.
 //   NC  the column block packed as B: NC x KC (2048 x 334: 5.5 MB) in L3.
-// ORDER: a GROUP of G row panels (6 rows each; G = the emitter's rowGroup,
+// ORDER: a GROUP of G row panels (MR rows each; G = the emitter's rowGroup,
 // BLADE_TILE_TUNE syrk_g) is OUTER and the column panels from the group's
 // first diagonal rightward are INNER, each column panel visited by every row
 // panel of the group that reaches it -- the expert Fortran's order transposed
@@ -255,7 +331,7 @@ inline size_t tri_kc(size_t k, size_t kcMax) {
 /// post-pass applied, without the pass.
 ///
 /// rowGroup (G): row panels visited TOGETHER against each column panel --
-/// G A micro-panels are packed (G x 6 x KC: 64 KB at G = 4, L2), and the
+/// G A micro-panels are packed (G x MR x KC: 64 or 86 KB at G = 4, L2), and the
 /// column panels from the group's first diagonal rightward are each loaded
 /// ONCE from L3 and reused G times from L1 (21 KB at KC = 334), instead of
 /// once per row panel. G = 1 is the previous order (every B byte from L3 per
@@ -263,23 +339,23 @@ inline size_t tri_kc(size_t k, size_t kcMax) {
 /// one owner's chain in one order: no bit depends on G.
 ///
 /// edge: the edge tiles' kloop (blade_tiles.h blade_tri_tile_edge; BLADE_TILE_TUNE
-/// tri_edge): 0 = the full 6 x 8 kloop, 1 = only the accumulators with a real
+/// tri_edge): 0 = the full MR x NR kloop, 1 = only the accumulators with a real
 /// lane. Speed only: the same stored bits.
-inline void dsyrk_tri(size_t p, size_t k, double* const* X, double* const* C, size_t S,
-                      bool threaded, size_t kcMax = TRI_KC_MAX,
-                      int sk = BLADE_TILE_SCALE_NONE, double sc = 0.0, size_t rowGroup = 1,
-                      int edge = 0) {
+template <class R>
+inline void syrk_tri(size_t p, size_t k, R* const* X, R* const* C, size_t S, bool threaded,
+                     size_t kcMax, int sk, R sc, size_t rowGroup, int edge) {
+    constexpr size_t NR = Tile<R>::NR;
     if (p <= S) return;
     if (k == 0) {
         // The empty sum: every cell is the seed, +0.0 (then the tail).
         for (size_t i = 0; i + S < p; i++)
-            for (size_t jr = 0; jr < p - i - S; jr++) C[i][jr] = blade_tile_scale1(0.0, sk, sc);
+            for (size_t jr = 0; jr < p - i - S; jr++) C[i][jr] = blade_tile_scale1(R(), sk, sc);
         return;
     }
     const size_t kcn = tri_kc(k, kcMax == 0 ? TRI_KC_MAX : kcMax);
     const size_t G = std::max<size_t>(1, std::min<size_t>(rowGroup, TRI_G_MAX));
     static thread_local Scratch bscratch;
-    // Team: at least ~1M FMAs per thread (dgemm_nn's rule).
+    // Team: at least ~1M FMAs per thread.
     size_t T = 1;
 #ifdef _OPENMP
     if (threaded && !omp_in_parallel())
@@ -294,30 +370,30 @@ inline void dsyrk_tri(size_t p, size_t k, double* const* X, double* const* C, si
         const size_t jEnd = jc + nc;
         // rows that meet this column block: i + S <= jEnd - 1
         const size_t iTop = std::min(p, jEnd - S);
-        double* bp = bscratch.get(kcn * nq * NR);
+        R* bp = bscratch.of<R>(kcn * nq * NR);
         for (size_t pc = 0; pc < k; pc += kcn) {      // ascending: the chain order
             const size_t kc = std::min(kcn, k - pc);
             const int first = (pc == 0);
             const int skb = (pc + kc >= k) ? sk : BLADE_TILE_SCALE_NONE;   // the tail: last block only
             auto packB = [&](size_t q) {
-                const double* src[NR];
+                const R* src[NR];
                 const size_t lo = blade_tile_panel_lo(jc, nc, NR, q);
                 const size_t rows = blade_tile_panel_hi(jc, nc, NR, q) - lo;
                 for (size_t t = 0; t < rows; t++) src[t] = X[lo + t] + pc;
                 blade_tile_pack_t(src, rows, NR, kc, bp + q * NR * kc);
             };
-            // One GROUP of up to G row panels (6 rows each) across the column
+            // One GROUP of up to G row panels (MR rows each) across the column
             // block, from the group's first diagonal rightward: each column
             // panel against every row panel of the group that reaches it.
             // `ap` is the executing thread's own A scratch (G micro-panels).
-            auto rowGroupVisit = [&](size_t i0g, double* ap) {
+            auto rowGroupVisit = [&](size_t i0g, R* ap) {
                 const size_t ng = std::min(G, (iTop - i0g + MR - 1) / MR);
-                double* crow[TRI_G_MAX][MR];
+                R* crow[TRI_G_MAX][MR];
                 size_t mrs[TRI_G_MAX];
                 for (size_t g = 0; g < ng; g++) {
                     const size_t i0 = i0g + g * MR;
                     const size_t mr = std::min(MR, iTop - i0);
-                    const double* src[MR];
+                    const R* src[MR];
                     for (size_t r = 0; r < mr; r++) src[r] = X[i0 + r] + pc;
                     blade_tile_pack_t(src, mr, MR, kc, ap + g * MR * kc);
                     for (size_t r = 0; r < MR; r++) crow[g][r] = (r < mr) ? C[i0 + r] : nullptr;
@@ -329,7 +405,7 @@ inline void dsyrk_tri(size_t p, size_t k, double* const* X, double* const* C, si
                     const size_t j0 = blade_tile_panel_lo(jc, nc, NR, q);
                     const size_t jhi = blade_tile_panel_hi(jc, nc, NR, q);
                     const size_t nr = jhi - j0;
-                    const double* bq = bp + q * NR * kc;
+                    const R* bq = bp + q * NR * kc;
                     for (size_t g = 0; g < ng; g++) {
                         const size_t i0 = i0g + g * MR, mr = mrs[g];
                         if (jhi <= i0 + S) continue;          // wholly left of this row panel's diagonal
@@ -350,7 +426,7 @@ inline void dsyrk_tri(size_t p, size_t k, double* const* X, double* const* C, si
                 {
 #pragma omp for schedule(static)
                     for (size_t q = 0; q < nq; q++) packB(q);
-                    double* ap = ascratch.get(G * MR * kc);
+                    R* ap = ascratch.of<R>(G * MR * kc);
 #pragma omp for schedule(dynamic, 1)
                     for (size_t i0g = 0; i0g < iTop; i0g += G * MR) rowGroupVisit(i0g, ap);
                 }
@@ -361,7 +437,7 @@ inline void dsyrk_tri(size_t p, size_t k, double* const* X, double* const* C, si
             // region still costs ~17 us per K block -- measured to dominate
             // below ~50^2 x 50).
             for (size_t q = 0; q < nq; q++) packB(q);
-            double* ap = ascratch.get(G * MR * kc);
+            R* ap = ascratch.of<R>(G * MR * kc);
             for (size_t i0g = 0; i0g < iTop; i0g += G * MR) rowGroupVisit(i0g, ap);
         }
     }
@@ -373,7 +449,7 @@ inline void dsyrk_tri(size_t p, size_t k, double* const* X, double* const* C, si
 // X(r, s) = Z[r][cx][s], Y(r, s) = Z[r][cy][s] (the stacked-inputs array
 // Z(p, c, n) of `method_for(Z, Z) <@> lambda(a, b) where anticomm(a, b) ->
 // prodsum(a(cx), b(cy)) - prodsum(b(cx), a(cy))`), then the kernel's scale.
-// The arithmetic is blade_tiles.h's (blade_anti_tile_6x8 / _4x4); this is the
+// The arithmetic is blade_tiles.h's (blade_anti_tile_seq / _4x4); this is the
 // C++ driver: packing, blocking and the thread team.
 //
 // BITWISE the serial per-cell form under the same -ffp-contract: each P and Q
@@ -413,7 +489,7 @@ inline void dsyrk_tri(size_t p, size_t k, double* const* X, double* const* C, si
 // either); anti_g=1..8 forces it.
 //
 // pool: the strict packed pool base (row i starts at i (2p - i - 1) / 2).
-// variant: 0 = sequential 6 x 8 (default), 1 = paired 4 x 4.
+// variant: 0 = sequential MR x NR (default), 1 = paired 4 x 4.
 // ---------------------------------------------------------------------------
 
 inline size_t anti_nc(size_t n, size_t W) {
@@ -498,7 +574,7 @@ inline void dantisym_tri(size_t p, size_t n, double* const* const* Z, size_t cx,
                     if (paired)
                         blade_anti_tile_4x4(n, axp + g * RM * n, ayp + g * RM * n, bxq, byq, crow[g], i0, j0, mr, nr, sk, sc, kcMax);
                     else
-                        blade_anti_tile_6x8(n, axp + g * RM * n, ayp + g * RM * n, bxq, byq, crow[g], i0, j0, mr, nr, sk, sc, kcMax);
+                        blade_anti_tile_seq(n, axp + g * RM * n, ayp + g * RM * n, bxq, byq, crow[g], i0, j0, mr, nr, sk, sc, kcMax);
                 }
             }
         };
@@ -552,7 +628,7 @@ inline size_t sym3_row_base(size_t p, size_t i, size_t j) {
     return c3(p + 2) - c3(p + 2 - i) + c2(p + 1 - i) - c2(p + 1 - j);
 }
 
-/// edge: the edge tiles' kloop, as dsyrk_tri's (0 = full 6 x 8, 1 = live
+/// edge: the edge tiles' kloop, as dsyrk_tri's (0 = full MR x NR, 1 = live
 /// accumulators only; the same stored bits).
 inline void dsym3_tri(size_t p, size_t n, double* const* X, double* pool, int sk, double sc,
                       bool threaded, size_t kcMax = TRI_KC_MAX, int edge = 0) {
@@ -630,35 +706,38 @@ inline void dsym3_tri(size_t p, size_t n, double* const* X, double* pool, int sk
 
 #else   // not GCC/Clang (cl.exe: the memcheck MSVC fallback, nvcc's host half)
 
-// No vector extensions, but the emitter calls dgemm_nn on the SHAPE, not the
-// compiler, so this must still compute C: it is the emitted i-t-j loop,
-// verbatim in arithmetic (per cell: T() then ascending t), serial.
-inline void dgemm_nn(size_t m, size_t k, size_t n,
-                     double* const* A, double* const* B, double* const* C, bool) {
+// No vector extensions, but the emitter calls the kernels on the SHAPE, not the
+// compiler, so this must still compute C: the emitted loops, verbatim in
+// arithmetic (per cell: T() then ascending t), serial.
+template <bool TRANS_B, class R>
+inline void gemm_driver(size_t m, size_t k, size_t n,
+                        R* const* A, R* const* B, R* const* C, bool) {
     for (size_t i = 0; i < m; i++) {
-        double* c = C[i];
-        for (size_t j = 0; j < n; j++) c[j] = double();
+        R* c = C[i];
+        for (size_t j = 0; j < n; j++) c[j] = R();
         for (size_t t = 0; t < k; t++) {
-            const double a = A[i][t];
-            const double* b = B[t];
-            for (size_t j = 0; j < n; j++) c[j] += a * b[j];
+            const R a = A[i][t];
+            for (size_t j = 0; j < n; j++) c[j] += a * (TRANS_B ? B[j][t] : B[t][j]);
         }
     }
 }
 
-// The packed-triangle SYRK, likewise the loop it replaces: per cell a +0.0
-// seed then ascending s, the product in source factor order, serial.
-inline double tile_scale1(double v, int sk, double sc) {
+template <class R>
+inline R tile_scale1(R v, int sk, R sc) {
     return sk == 1 ? v / sc : sk == 2 ? v * sc : v;
 }
 
-inline void dsyrk_tri(size_t p, size_t k, double* const* X, double* const* C, size_t S,
-                      bool, size_t = 0, int sk = 0, double sc = 0.0, size_t = 0, int = 0) {
+// The packed-triangle SYRK, likewise the loop it replaces: per cell a +0.0
+// seed then ascending s, the product in source factor order, serial.
+constexpr size_t TRI_KC_MAX = 336;
+template <class R>
+inline void syrk_tri(size_t p, size_t k, R* const* X, R* const* C, size_t S, bool,
+                     size_t, int sk, R sc, size_t, int) {
     for (size_t i = 0; i + S < p; i++)
         for (size_t jr = 0; jr < p - i - S; jr++) {
-            const double* a = X[i];
-            const double* b = X[i + S + jr];
-            double acc = 0;
+            const R* a = X[i];
+            const R* b = X[i + S + jr];
+            R acc = R();
             for (size_t s = 0; s < k; s++) acc += a[s] * b[s];
             C[i][jr] = tile_scale1(acc, sk, sc);
         }
@@ -691,5 +770,28 @@ inline void dsym3_tri(size_t p, size_t n, double* const* X, double* pool, int sk
 }
 
 #endif
+
+// The entry points, d = double and s = float.
+#define BLADE_PGEMM_ENTRIES(P, R)                                                          \
+/* C = A * B (matmul): A m x k, B k x n. */                                                \
+inline void P##gemm_nn(size_t m, size_t k, size_t n, R* const* A, R* const* B,             \
+                       R* const* C, bool threaded) {                                       \
+    gemm_driver<false>(m, k, n, A, B, C, threaded);                                        \
+}                                                                                          \
+/* C = A * B^T (gram over two arrays): A m x k, B n x k. Per cell the jam's                \
+ * chain, +0.0 then acc += A[i][t] * B[j][t] for t ascending. */                           \
+inline void P##gemm_nt(size_t m, size_t k, size_t n, R* const* A, R* const* B,             \
+                       R* const* C, bool threaded) {                                       \
+    gemm_driver<true>(m, k, n, A, B, C, threaded);                                         \
+}                                                                                          \
+/* C = X * X^T over the packed triangle; the arguments are syrk_tri's. */                  \
+inline void P##syrk_tri(size_t p, size_t k, R* const* X, R* const* C, size_t S,            \
+                        bool threaded, size_t kcMax = TRI_KC_MAX, int sk = 0,              \
+                        R sc = 0, size_t rowGroup = 1, int edge = 0) {                     \
+    syrk_tri<R>(p, k, X, C, S, threaded, kcMax, sk, sc, rowGroup, edge);                   \
+}
+BLADE_PGEMM_ENTRIES(d, double)
+BLADE_PGEMM_ENTRIES(s, float)
+#undef BLADE_PGEMM_ENTRIES
 
 }  // namespace blade_pgemm

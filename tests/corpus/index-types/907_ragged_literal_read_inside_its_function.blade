@@ -1,0 +1,10 @@
+// TEST: A ragged literal that stays in its function is read by a kernel there
+// The control of 902 to 906 (gap G595): nothing hands the literal on, so its
+// cells stay automatic arrays of the function.
+function local() -> Float64 = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    let sums = method_for(r) <@> lambda(g: Array<Float64 like RaggedIdx<_>>) -> reduce(g, (+)) |> compute
+    reduce(sums, (+)) + r(1, 1)
+}
+let u = local()
+// EXPECT: u = 9.0

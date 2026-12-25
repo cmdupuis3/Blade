@@ -1,0 +1,8 @@
+// TEST: Stored alias stays distinct when an import writes it
+// MODULE: Lib
+module Lib
+function bump(a: mut Array<Float64 like Idx<3>>) -> Float64 = {
+    a(0) = 9.0
+    a(0)
+}
+function forward(a: mut Array<Float64 like Idx<3>>) -> Float64 = bump(a)

@@ -1,0 +1,17 @@
+// TEST: Imported kernel lambdas name their module's types (import Lib as L)
+// MODULE: Lib
+// Gap G565, under an alias: a constructor both matched and returned, an index
+// position annotation, a named scalar type, and an EnumIdx iterated by Main
+// (its values are `Lib.R`'s, however Main spells the type).
+module Lib
+type R = EnumIdx<[100, 200, 300]>
+type I = Idx<3>
+type Color = Red | Green
+type Amount = Int64
+let v: Array<Int64 like R> = [1, 2, 3]
+let w: Array<Int64 like I> = [4, 5, 6]
+let colors: Array<Color like Idx<3>> = [Red, Green, Green]
+let flip = lambda(c) -> match c with | Red -> Green | Green -> Red
+let code = lambda(c) -> match c with | Red -> 1 | Green -> 2
+let at_w = lambda(i: Nat<I>) -> w(i) * 10
+let square = lambda(x) -> { let s: Amount = x * x; s }

@@ -1,0 +1,6 @@
+// TEST: A called coordinate past its ragged row aborts (aborts)
+// Gap G642: the inner coordinate is a call, evaluated once and then checked.
+// ABORT: error[BL8006]: index out of bounds: a position outside its ragged row
+function next(k: Int64) -> Int64 = k + 1
+let u = Float64([[1.0], [2.0, 3.0]])
+let bad = u(0, next(0))

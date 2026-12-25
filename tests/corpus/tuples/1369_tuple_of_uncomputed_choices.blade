@@ -1,0 +1,25 @@
+// TEST: A Tuple Of Nothing But Uncomputed Choices Is Deferred
+// Gap G815, formalism 10.2: such a tuple evaluates nothing and does not print, and a
+// projection is the member. A choice of plain numbers is a value.
+type A = Array<Float64 like Idx<3>>
+let a: A = [1.0, 0.0, 3.0]
+let b: A = [10.0, 20.0, 30.0]
+let t = (a <|> b, b <|> a)
+let first = t[0] |> compute
+let total = reduce(t[1], (+))
+let sum = t[0] + t[1]
+let (v, w) = (a <|> b, a <|> b)
+let taken = v |> compute
+let u = t
+let through = u[0] |> compute
+let mixed = (a <|> b, 3)
+let x: Float64 = 0.0
+let y: Float64 = 2.0
+let numbers = (x <|> y, y <|> x)
+// EXPECT: first = [1.0, 20.0, 3.0]
+// EXPECT: total = 60.0
+// EXPECT: sum = [11.0, 40.0, 33.0]
+// EXPECT: taken = [1.0, 20.0, 3.0]
+// EXPECT: through = [1.0, 20.0, 3.0]
+// EXPECT: mixed = ([1.0, 20.0, 3.0], 3)
+// EXPECT: numbers = (2.0, 2.0)

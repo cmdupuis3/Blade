@@ -1,0 +1,21 @@
+// TEST: A ragged literal leaves in a tuple or as the arm an if takes
+// Gap G595: a name the returned tuple or if holds leaves with it.
+function paired(k: Int64) -> (Array<Float64 like Idx<2>, RaggedIdx<_>>, Int64) = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    (r, k)
+}
+function chosen(first: Bool) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = {
+    let a: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    let b: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[4.0], [5.0, 6.0]]
+    if first then a else b
+}
+let p = paired(7)
+let rows = p[0]
+let x = chosen(true)
+let y = chosen(false)
+let u = rows(1, 1)
+// EXPECT: u = 3.0
+let k = p[1]
+// EXPECT: k = 7
+let v = x(1, 0) + y(1, 1)
+// EXPECT: v = 8.0

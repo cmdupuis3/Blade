@@ -24,6 +24,33 @@ module Blade.Tests.TestHarness
 /// Width of the major divider rule. One constant so headers and footers agree.
 let ruleWidth = 70
 
+/// A job-count knob's value: n >= 1 as written, the processor count when it is
+/// unset or malformed.
+let jobsOf (knob: Blade.Knobs.Knob) : int =
+    match Blade.Knobs.raw knob with
+    | null -> max 1 System.Environment.ProcessorCount
+    | s ->
+        match System.Int32.TryParse s with
+        | true, n when n >= 1 -> n
+        | _ -> max 1 System.Environment.ProcessorCount
+
+/// `Array.mapi` with at most BLADE_TEST_JOBS items in flight, started in index
+/// order. For work that waits on g++ or on the program it built: under
+/// `Array.Parallel` the thread pool reads such a wait as a stalled thread and
+/// adds another, without limit, so a long block reached 128 compilers on 4
+/// cores and ran out of memory. Each item has a thread of its own (LongRunning),
+/// so no item inherits what another left in the execution context.
+let mapInFlight (work: int -> 'T -> 'U) (items: 'T[]) : 'U[] =
+    use slots = new System.Threading.SemaphoreSlim(jobsOf Blade.Knobs.testJobs)
+    let started =
+        items
+        |> Array.mapi (fun i item ->
+            slots.Wait ()
+            System.Threading.Tasks.Task.Factory.StartNew<'U>(
+                System.Func<'U>(fun () -> try work i item finally slots.Release () |> ignore),
+                System.Threading.Tasks.TaskCreationOptions.LongRunning))
+    System.Threading.Tasks.Task.WhenAll(started).GetAwaiter().GetResult()
+
 /// Version string is injected by Main at startup (the test modules don't own
 /// it). Defaults to empty; Main sets it once before any block runs.
 let mutable version : string = ""
@@ -293,6 +320,18 @@ let lineDetail (outcome: Outcome) (detail: string) : string =
         if flat.Length <= passDetailWidth then flat
         else $"{flat.Substring(0, passDetailWidth)} ... ({flat.Length - passDetailWidth} more characters)"
 
+/// A fresh directory for the binaries a block builds from a deployed test
+/// source, removed on disposal. Built beside the source, two runs of one
+/// compiler build overwrote each other's binary: "Permission denied", or a raw
+/// error that ended the whole run without a total.
+type BinaryDir() =
+    let dir = System.IO.Directory.CreateTempSubdirectory("blade-test-bin-").FullName
+    member _.File(name: string) : string = System.IO.Path.Combine(dir, name)
+    interface System.IDisposable with
+        member _.Dispose() =
+            try System.IO.Directory.Delete(dir, true)
+            with :? System.IO.IOException | :? System.UnauthorizedAccessException -> ()
+
 /// Render a single per-test line. `detail` "" means no trailing detail.
 /// Uses " -- " (ASCII) as the separator to avoid any console-encoding risk
 /// with an em-dash on Windows code pages.
@@ -395,6 +434,15 @@ let ompConstructView (cpp: string) : string =
             | "PARALLEL_FOR_SIMD" -> "#pragma omp parallel for simd"
             | "PARALLEL_FOR" -> "#pragma omp parallel for"
             | _ -> "#pragma omp simd")
+
+/// Emit with every function of the program WRITTEN, the uncalled ones included
+/// (CodeGenState.setKeepUncalled). For a block that reads the text of a
+/// function: the generic copy its calls left for a specialization, the lifted
+/// kernel its nest inlined. Without it the assembler leaves those out
+/// (CodeGen.settleCallables; its own checks are Test_Functions').
+let withUncalled (emit: unit -> 'a) : 'a =
+    Blade.CodeGen.setKeepUncalled true
+    try emit () finally Blade.CodeGen.setKeepUncalled false
 
 /// `cpp` carries `pin`, in its own spelling or in the construct view.
 let hasOmpPin (cpp: string) (pin: string) : bool =

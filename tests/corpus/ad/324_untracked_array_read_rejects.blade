@@ -1,0 +1,15 @@
+// TEST: A read of an array the reverse sweep does not follow is refused (rejects)
+// ERROR: BL5500
+// ERROR-CONTAINS: 'y' carries differentiable data and is read by element
+// `max` lifts over an array and has no derivative rule. The read of `y` used to
+// contribute nothing, so the gradient was zero and nothing was said (gap G834).
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+function f(x: S, a: Float64) -> Float64 = {
+    let y = max(x, a)
+    y(0) * y(1)
+}
+let x0: S = [1.0, 2.0, 3.0]
+let mut dx: S = [0.0, 0.0, 0.0]
+let g = ad.grad(f)(x0, Float64(0.5), dx)

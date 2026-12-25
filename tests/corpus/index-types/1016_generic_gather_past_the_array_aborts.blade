@@ -1,0 +1,8 @@
+// TEST: A Gather By A Generic Array Of Positions Is Checked (aborts)
+// Gap G750: the kernel's `k` is a cell of `ix: S^1`, open where `gather` is
+// declared. The position 3 of 3 read stray memory.
+// ABORT: BL8006
+let u: Array<Int64 like Idx<3>> = [1, 2, 3]
+let ks: Array<Int64 like Idx<3>> = [2, 0, 3]
+function gather(x: T^1, ix: S^1) -> T^1 = method_for(ix) <@> lambda(k) -> x(k) |> compute
+let g = gather(u, ks)

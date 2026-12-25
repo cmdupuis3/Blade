@@ -255,6 +255,42 @@ let internal importedStaticSeed (env: TypeEnv) (decls: Located<Decl> list) : Map
             | None -> acc
         | _ -> acc) Map.empty
 
+/// The static FUNCTIONS this module's imports bring in, under the names their
+/// calls parse to (`f`, or `alias.f`), as the seed StaticEval.resolveStaticsWith
+/// reads: each with the folded statics of the module that declares it, which are
+/// what its body reads (G617) -- never a same-named static of this module. The
+/// imports are read in order and the later one binds the name, as in
+/// checkImportDecl; a name this module declares itself is its own.
+let internal importedStaticFunctions (env: TypeEnv) (decls: Located<Decl> list) : StaticEval.StaticEnv =
+    let own =
+        decls |> List.map (fun d ->
+            match d.Value with
+            | DeclLet b | DeclStatic b -> StaticEval.collectPatternBindings b.Pattern
+            | DeclFunction f -> Set.singleton f.Name
+            | _ -> Set.empty)
+        |> Set.unionMany
+    let bring (name: string) (found: FunctionDecl option) (seed: StaticEval.StaticEnv) : StaticEval.StaticEnv =
+        let def =
+            found |> Option.bind (fun fd ->
+                match env.Shared.StaticHomes.TryGetValue fd with
+                | true, home -> Map.tryFind fd.Name home.Functions |> Option.map (fun def -> (def, home))
+                | _ -> None)
+        match def with
+        | Some (def, home) when not (own.Contains name) ->
+            { seed with Functions = Map.add name def seed.Functions; Homes = Map.add name home seed.Homes }
+        | _ -> { seed with Functions = Map.remove name seed.Functions; Homes = Map.remove name seed.Homes }
+    decls |> List.fold (fun seed d ->
+        match d.Value with
+        | DeclImport (qname, style) ->
+            match Map.tryFind (String.concat "." qname) env.ModuleExports, style with
+            | Some exports, ImportQualified aliasOpt ->
+                let alias = aliasOpt |> Option.defaultValue (List.last qname)
+                exports.StaticFunctions |> Map.fold (fun seed n fd -> bring $"{alias}.{n}" (Some fd) seed) seed
+            | Some exports, ImportSelective names ->
+                names |> List.fold (fun seed n -> bring n (Map.tryFind n exports.StaticFunctions) seed) seed
+            | None, _ -> seed
+        | _ -> seed) (StaticEval.emptyStaticEnv ())
+
 /// Post-unification sweep for direct-application RANK disagreements -- the
 /// late half of the check whose eager half lives in `dispatchAppOrIndex`'s
 /// FuncElem arm (both call `firstArgRankClash`, so the rule exists once).
@@ -563,6 +599,21 @@ let internal declGroupKeysRoots (decl: TypedDecl) : (string option * TypedExpr) 
     | TDeclImpl impl -> impl.Methods |> List.collect ofFunc
     | TDeclType _ | TDeclInterface _ | TDeclUnit _ | TDeclImport _ -> []
 
+/// Post-check sweep for a `group_by` whose second argument is NOT a grouping
+/// (gap G573): `group_by(xs, ks)` over the key ARRAY typed like the grouped
+/// form and died in g++ on `ks__offsets` (the interpreter: "grouping operand is
+/// not a group_keys value"). Judged on the zonked tree, where a parameter's
+/// type is as decided as it will ever be: a callable's own parameter is never a
+/// grouping (one cannot be passed, BL3017), so an open type is refused as well.
+let rec internal collectNonGroupings (subst: Subst) (expr: TypedExpr) : CompileError list =
+    let here =
+        match expr.Kind with
+        | TExprGroupBy (_, gk) when not (subst.Resolve gk.Type).IsIRTGroupKeys ->
+            let name = match gk.Kind with TExprVar (n, _, _) -> Some n | _ -> None
+            [ { Error = GroupByNotGrouping name; Span = gk.Span; Context = []; Code = None } ]
+        | _ -> []
+    here @ (typedExprChildren expr |> List.collect (collectNonGroupings subst))
+
 /// Does `ty` carry a GROUPED shape (deep review R7)? A group_by result -- and
 /// a per-group map of one -- is an array whose slots hold the group axis
 /// (IxKGroupOuter) and the ragged member axis (IxKGroupMember); one of its
@@ -849,6 +900,12 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
     let subst = env.Shared.Subst
     let mkErr (span: Span) (e: TypeError) : CompileError =
         { Error = e; Span = span; Context = []; Code = None }
+    let textCoordinate (a: TypedExpr) =
+        (match a.Kind with TExprTuple es -> es | _ -> [ a ])
+        |> List.tryFind (fun c ->
+            match IR.stripUnits (subst.Resolve c.Type) with
+            | IRTScalar ETString | IRTIdxTagged (IRTScalar ETString, _) -> true
+            | _ -> false)
     let judgeSubscripts (arr: TypedExpr) (arrTy: IRArrayType) (args: TypedExpr list) =
         let synthetic = isSynthesizedBuffer env arr
         subscriptSlotPairs arrTy args
@@ -857,6 +914,10 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
             | Some e -> Some (mkErr a.Span e)
             | None ->
                 match ix.Tag, IR.stripUnits (subst.Resolve a.Type) with
+                // text no axis of the compound looked up
+                | _ when ix.IxKind = IxKCompound && (textCoordinate a).IsSome ->
+                    let c = (textCoordinate a).Value
+                    Some (mkErr c.Span (SubscriptNotIntegral (ppIRType (subst.Resolve c.Type))))
                 | Some tag, IRTIdxTagged (_, IRefNamed argTag)
                     when not (tag.StartsWith "__") && argTag <> tag && not (slotIsEnumIdx env ix) ->
                     Some (mkErr a.Span (IndexTagMismatchNamed (tag, argTag)))
@@ -973,6 +1034,19 @@ let internal defaultedParamArgument (env: TypeEnv) (f: TypedExpr) (args: TypedEx
 let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : CompileError list =
     let here =
         let at (o: TypedExpr) = if o.Span.StartLine > 0 then o.Span else expr.Span
+        // A float literal that took an open value's type (joinLiteralToOpen).
+        let joined =
+            match expr.Kind with
+            | TExprIf (_, a, b) -> [ a; b ]
+            | TExprMatch (_, cases) -> cases |> List.map _.Body
+            | TExprArrayLit (cells, _) -> cells
+            // (the identity the compiler seeds an unseeded fold with is no literal of the program)
+            | TExprReduce (_, _, Some seed) when not (isUnseededSeed seed) -> [ seed ]
+            | _ -> []
+            |> List.tryPick (fun p ->
+                let p = match p.Kind with TExprBlock (_, Some final) -> final | _ -> p
+                joinedLiteralClash env p |> Option.map (fun e -> { Error = e; Span = at p; Context = []; Code = None }))
+        if joined.IsSome then Option.toList joined else
         match expr.Kind with
         // The numbers-only rule's post-zonk half (formalism 2.4): an operand
         // that was open when the operator was typed (a kernel parameter, a
@@ -992,6 +1066,11 @@ let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : Comp
                  let (leftOff, msg) = (judgeNonNumericOperand env op a b).Value
                  [ { Error = TypeMismatchErr msg; Span = at (if leftOff then a else b); Context = []; Code = None } ]
              | _ -> [])
+        // A numeric cast whose operand was open when it was typed (a kernel
+        // parameter) and is a text label: BL3019 at the operand. IRValidate's
+        // cast sweep, behind it, knows no location.
+        | TExprUnaryOp (OpCast name, x) when (textLabelCastRefusal env name x.Type).IsSome ->
+            [ { Error = (textLabelCastRefusal env name x.Type).Value; Span = at x; Context = []; Code = None } ]
         // A math intrinsic whose operand was open when it was typed (a kernel
         // parameter): BL3007, as `sin(true)` is.
         | TExprUnaryOp (OpMath name, x) when (nonNumericOperandOf env x.Type).IsSome ->
@@ -1025,6 +1104,18 @@ let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : Comp
                 Span = at a; Context = []; Code = None } ]
         | TExprUnaryOp (OpNot, x) when (judgeNonBoolNot env x).IsSome ->
             [ { Error = TypeMismatchErr (judgeNonBoolNot env x).Value; Span = at x; Context = []; Code = None } ]
+        // `!` was typed ONE Bool over an operand that was still open (a lambda's
+        // undeclared parameter), and the operand turned out an array: the
+        // elementwise form (inferUnaryOp) was not chosen, so it is refused here
+        // rather than answered with one value (gap G768).
+        | TExprUnaryOp (OpNot, x) when
+                (match IR.stripUnits (env.Shared.Subst.Resolve expr.Type), IR.stripUnits (env.Shared.Subst.Resolve x.Type) with
+                 | IRTScalar ETBool, ArrayElem _ -> true
+                 | _ -> false) ->
+            [ { Error = TypeMismatchErr ("`!` meets an array here, and its operand was read as one Bool because the parameter it comes "
+                                         + "from has no declared type -- declare the parameter an array (`m: Array<Bool like I>`), and `!` "
+                                         + "negates each cell.")
+                Span = at x; Context = []; Code = None } ]
         | TExprUnaryOp (OpNeg, x) | TExprArrayNegate x when (judgeNonNumericNegation env x).IsSome ->
             [ { Error = TypeMismatchErr (judgeNonNumericNegation env x).Value; Span = at x; Context = []; Code = None } ]
         | TExprBinOp ((Elementwise | Outer), op, l, r) ->

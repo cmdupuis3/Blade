@@ -1,0 +1,27 @@
+// TEST: a loop index converted to floating point
+// The C++ lane converts a loop index proved to fit an Int32 through int32_t
+// (AVX2 converts packed Int32, not packed Int64). The value is the same bit
+// for bit: Float64 holds every Int32, and Float32 rounds the same integer once,
+// to nearest even (16777217 -> 16777216, 16777219 -> 16777220). A position
+// computed from the index (`i + 1`) and a range that passes 2^31 keep the
+// Int64 conversion.
+type I = Idx<5>
+type J = Idx<2>
+let half = method_for(range<I>) <@> lambda(i) -> Float64(i) * 0.5 |> compute
+let next = method_for(range<I>) <@> lambda(i) -> Float64(i + 1) |> compute
+let back = method_for(reverse<I>) <@> lambda(i) -> Float64(i) |> compute
+let from_ten = method_for(10..14) <@> lambda(i) -> Float64(i) |> compute
+let table = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(i) * 10.0 + Float64(j) |> compute
+let rows = method_for(range<I>) <@> lambda(i) -> [Float64(i), Float64(i) * 2.0] |> compute
+let single = method_for(16777215..16777221) <@> lambda(i) -> Float64(Float32(i)) - 16777215.0 |> compute
+let last_int32 = method_for(2147483640..2147483648) <@> lambda(i) -> Float64(i) - 2147483640.0 |> compute
+let past_int32 = method_for(2147483644..2147483652) <@> lambda(i) -> Float64(i) - 2147483644.0 |> compute
+// EXPECT: half = [0.0, 0.5, 1.0, 1.5, 2.0]
+// EXPECT: next = [1.0, 2.0, 3.0, 4.0, 5.0]
+// EXPECT: back = [4.0, 3.0, 2.0, 1.0, 0.0]
+// EXPECT: from_ten = [10.0, 11.0, 12.0, 13.0]
+// EXPECT: table = [[0.0, 1.0], [10.0, 11.0], [20.0, 21.0], [30.0, 31.0], [40.0, 41.0]]
+// EXPECT: rows = [[0.0, 0.0], [1.0, 2.0], [2.0, 4.0], [3.0, 6.0], [4.0, 8.0]]
+// EXPECT: single = [0.0, 1.0, 1.0, 3.0, 5.0, 5.0]
+// EXPECT: last_int32 = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+// EXPECT: past_int32 = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]

@@ -1,0 +1,58 @@
+// TEST: Memfree Select Buffer In A Block Is Freed However It Is Used
+// Gap G661: the buffer of an `if` with array-literal arms bound in the block of
+// another `if`'s arm, when it is passed to a call that returns a number, captured
+// by a fold's kernel, read through a second name, or has struct cells; and the
+// buffer of a recursion bound there.
+type I = Idx<2>
+type S = Idx<4>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+struct P { x: Float64, y: Float64 }
+let xs: A = [7.0, 8.0]
+function sum_of(u: A) -> Float64 = reduce(u, (+))
+function passed(k: Int64) -> Float64 = {
+    let r = if k % 2 == 0 then {
+        let a: A = if k > 19 then [1.0, 2.0] else [3.0, 4.0]
+        sum_of(a)
+    } else 0.0
+    r
+}
+function captured(k: Int64) -> Float64 = {
+    let r = if k % 2 == 0 then {
+        let a: A = if k > 19 then [1.0, 2.0] else [3.0, 4.0]
+        let b = a
+        reduce(xs, lambda(p, x) -> p + x * a(1), 0.0) + b(0)
+    } else 0.0
+    r
+}
+function structs(k: Int64) -> Float64 = {
+    let r = if k % 2 == 0 then {
+        let a: Array<P like I> = if k > 19 then [P { x = 1.0, y = 2.0 }, P { x = 3.0, y = 4.0 }] else [P { x = 5.0, y = 6.0 }, P { x = 7.0, y = 8.0 }]
+        a(0).x + a(1).y
+    } else 0.0
+    r
+}
+function recursion(k: Int64) -> Float64 = {
+    let r = if k % 2 == 0 then {
+        let rec w: Array<Float64 like S> =
+            match w with
+            | zero -> zero
+            | zero :: s -> zero :: 1.0
+            | prefix :: n -> prefix :: prefix(n - 1) * 2.0
+        w((3 : S)) + w((1 : S))
+    } else 0.0
+    r
+}
+let t1 = reduce(method_for(range<Trips>) <@> lambda(k) -> passed(k), (+))
+// 10 * 3 + 10 * 7
+// EXPECT: t1 = 100.0
+let t2 = reduce(method_for(range<Trips>) <@> lambda(k) -> captured(k), (+))
+// 10 * (15 * 2 + 1) + 10 * (15 * 4 + 3)
+// EXPECT: t2 = 940.0
+let t3 = reduce(method_for(range<Trips>) <@> lambda(k) -> structs(k), (+))
+// 10 * 5 + 10 * 13
+// EXPECT: t3 = 180.0
+let t4 = reduce(method_for(range<Trips>) <@> lambda(k) -> recursion(k), (+))
+// 20 * (8 + 2)
+// EXPECT: t4 = 200.0
+// EXPECT: xs = [7.0, 8.0]

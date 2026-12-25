@@ -1,0 +1,8 @@
+// TEST: A Stage Body That Adds Two Units (rejects)
+// ERROR: BL3006
+// Gap G651: the body of a stage is judged at the cells' unit, as a map kernel's
+// is; a length plus its own square was accepted.
+Unit meters
+let d: Array<Float64<meters> like Idx<2>> = [4.0, 2.0]
+let far = sort(d, lambda(x: Float64<meters>) -> x)
+let bad = (lambda(x) -> x + x * x) <$> far |> compute

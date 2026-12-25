@@ -1,0 +1,21 @@
+// TEST: a block lambda kept one value takes its T^1 parameter's type from its call (G725)
+// `let t = (total, 1)` keeps `total` one value; its call then met a variable
+// marked generic, which nothing instantiates (BL6001).
+let r = {
+    let total = lambda(x: T^1) -> reduce(x, (+))
+    let t = (total, 1)
+    total([1.0, 2.0])
+}
+let s = {
+    let head = lambda(x: T^1, k: T) -> x(0) + k
+    let t = (head, 1)
+    let w: Array<Float64 like Idx<2>> = [0.1, 0.2]
+    head(w, w(1))
+}
+let u = {
+    let mut total = lambda(x: T^1) -> reduce(x, (+))
+    total([1, 2, 3])
+}
+// EXPECT: r = 3.0
+// EXPECT: s = 0.3
+// EXPECT: u = 6

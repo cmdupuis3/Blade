@@ -46,7 +46,10 @@ and parseUnitTerm (tokens: Token list) : ParseResult<UnitExpr> =
 
 and parseUnitAtom (tokens: Token list) : ParseResult<UnitExpr> =
     match peek tokens with
-    | Some (TokIdent name) -> success (UnitNamed name) (advance tokens)
+    // (`Lib.meter`: a unit of an imported module)
+    | Some (TokIdent name) ->
+        let (name, rest) = parseDottedTypeName name (advance tokens)
+        success (UnitNamed name) rest
     // The unity literal `1`: empty dims. Enables the dimensionless-quantity
     // form (`Unit levels: 1`) and reciprocal aliases (`Unit hz = 1 / seconds`).
     | Some (TokInt 1L) -> success UnitOne (advance tokens)
@@ -92,7 +95,16 @@ and parseUnitAtom (tokens: Token list) : ParseResult<UnitExpr> =
 /// type argument in the language starts with a numeric literal followed by
 /// `*` or `/`, so nothing else can mean this.
 let isUnitExprArg (tokens: Token list) : bool =
+    // (`Lib.meter` is one name, and always a unit's before `^`: no variable is dotted)
+    let dotted, tokens =
+        match tokens with
+        | { Kind = TokIdent name } :: rest ->
+            (match parseDottedTypeName name rest with
+             | long, after when long <> name -> true, List.head tokens :: after
+             | _ -> false, tokens)
+        | _ -> false, tokens
     match tokens |> List.truncate 4 |> List.map (_.Kind) with
+    | TokIdent _ :: TokOp "^" :: TokInt _ :: _ when dotted -> true
     | TokInt 1L :: _ -> true
     | TokInt _ :: TokOp "*" :: _ -> true
     | TokInt _ :: TokOp "/" :: _ -> true

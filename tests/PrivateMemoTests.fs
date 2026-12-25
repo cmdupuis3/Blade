@@ -306,6 +306,36 @@ let private slotsOf (lane: string) (src: string) : Result<bool, string> =
                 | Error why -> Error ("declined: " + why)
                 | Ok ll -> Ok (Text.RegularExpressions.Regex.IsMatch(ll, @"(?m)^@blade_memo_\d+ = "))
 
+/// (corpus file, the subjects of its `one-cell-read v1` records in order, what each must say). The rule is the C++
+/// emitter's (CodeGen.rewriteOneCellReads) and its values are the same with BLADE_ONE_CELL_READ=0, so only the
+/// record can tell that it stopped applying.
+let private oneCellTable : (string * (string * Want) list) list =
+    [ "080_one_cell_offset_range_lambda.blade",
+          [ "g", WantApplied [ "(a read in `h`) evaluates `g`'s kernel at the read cell" ]
+            "gn", WantApplied [ "(a read in `hn`) evaluates `gn`'s kernel at the read cell" ] ]
+      "081_one_cell_offset_range_kernel.blade",
+          [ ("g0", WantDeclined ("the read can run repeatedly in one statement", [])) ]
+      "082_one_cell_typed_ranges.blade",
+          [ "g", WantApplied [ "evaluates `g`'s kernel at the read cell" ]
+            "g3", WantApplied [ "evaluates `g3`'s kernel at the read cell" ] ]
+      "083_one_cell_declined_range_forms.blade",
+          [ "g", WantDeclined ("the map may fail (IRTotality)", [])
+            "g2", WantDeclined ("a range over several slots", []) ] ]
+
+/// The `one-cell-read v1` records the C++ emitter makes for `src`.
+let private oneCellDecisions (src: string) : Result<Blade.Effects.Decision list, string> =
+    match lower src with
+    | Error e -> Error ($"lower: {e}")
+    | Ok ir ->
+        Blade.Effects.Decisions.start ()
+        try
+            try
+                CodeGen.genSelfContainedProgramFromIR ir "one_cell" |> ignore
+                CodeGen.takeUnhandledIRNodeDiagnostics () |> ignore
+                Ok (Blade.Effects.Decisions.drain () |> List.filter (fun d -> d.Rule = "one-cell-read"))
+            with ex when not (Blade.Failure.mustSurface ex) -> Error ($"emission raised: {ex.Message}")
+        finally Blade.Effects.Decisions.drain () |> ignore
+
 let runPrivateMemoTests () : BlockResult =
     let blockName = "Private Memo Plan"
     printHeader "Private memo v1: the plan's record per witness (decision-6 round, L13)"
@@ -401,6 +431,19 @@ let runPrivateMemoTests () : BlockResult =
         providerCase "private_memo_plan: a map over a CSV read (materialized; CSV has no stream) is filled eagerly"
             (cellMap "import csv as c\nlet m = c.load(\"tests/fixtures/csv_files/lw_grid.csv\")\nlet A = m.vars.data |> c.read\n")
             (WantApplied [ "one slot (fill mode eager)" ])
+        for (file, wants) in oneCellTable do
+            let path = Path.Combine(dir, file)
+            let name = $"one_cell_read_plan: {file}"
+            if not (File.Exists path) then check name false $"missing {path} (run from the repo root)"
+            else
+            match oneCellDecisions (File.ReadAllText path) with
+            | Error e -> check name false e
+            | Ok ds ->
+                let ok =
+                    ds.Length = wants.Length
+                    && List.forall2 (fun (subject: string, want) (d: Blade.Effects.Decision) -> d.Subject.Split(' ')[0] = subject && matches want d) wants ds
+                let wanted = wants |> List.map (fun (subject, want) -> $"`{subject}` {wantText want}") |> String.concat "; "
+                check name ok (if ok then seen ds else $"wanted {wanted}; saw: {seen ds}")
         for (file, behaviour, wantCpp, wantLlvm) in slotTable do
             let path = Path.Combine(dir, file)
             let name = $"private_memo_slot: {file} ({behaviour})"

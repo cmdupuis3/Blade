@@ -1,0 +1,9 @@
+// TEST: An imported struct's constraint fails by its own module (aborts)
+// MODULE: Lib
+// The constraint read the importer's `lo`, or none (found with G730).
+module Lib
+let lo: Float64 = 0.5
+struct Range {
+    a: Float64,
+    b: Float64
+} where a <= b && b <= lo

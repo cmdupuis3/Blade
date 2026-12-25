@@ -473,6 +473,13 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
     check "pool parser: the default contributes no define; the arm the twin pair"
         (Toolchain.poolRetentionDefines (parse None) = []
          && Toolchain.poolRetentionDefines p1 = [ "BLADE_POOL_MAX_BLOCK", 67108864L; "BLADE_POOL_BUDGET", 100663296L ]) ""
+    check "pool parser: small is the default limits plus one define; +small adds it to an arm (gap G677)"
+        (let s = parse (Some "small")
+         let s1 = parse (Some "1+small")
+         s.Small && not s.IsDefault && s.MaxBlockMB = 32L && Toolchain.poolRetentionDefines s = [ ("BLADE_POOL_SMALL", 1L) ]
+         && s1.Small && s1.Arm = "retain"
+         && Toolchain.poolRetentionDefines s1 = [ "BLADE_POOL_MAX_BLOCK", 67108864L; "BLADE_POOL_BUDGET", 100663296L; "BLADE_POOL_SMALL", 1L ]
+         && not p1.Small && not pPair.Small) ""
     // Precedence and the UNSET path, against ISOLATED toolchain fixtures: an
     // unset variable falls back to the toolchain file, so every operational
     // default below says `off` explicitly, and unset is tested only here,
@@ -531,6 +538,11 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
              (String.concat " | " (Array.truncate 4 lines))
          check "pool emission: the arm differs from the default ONLY by those lines"
              (String.concat "\n" (Array.skip 3 lines) = dflt.Replace("\r\n", "\n")) ""
+         let smallLines = (emitUnder (Some "small")).Replace("\r\n", "\n").Split('\n')
+         check "pool emission: `small` writes its one define ahead of every include and changes nothing else"
+             (smallLines[0].StartsWith "// BLADE_POOL_RETAIN=small:" && smallLines[1] = "#define BLADE_POOL_SMALL 1"
+              && String.concat "\n" (Array.skip 2 smallLines) = dflt.Replace("\r\n", "\n"))
+             (String.concat " | " (Array.truncate 3 smallLines))
          // The record (g++), PARSED. `policy.pool` is an ADDITIVE, OPTIONAL
          // member of the v1 record (blade_run_record.hpp): every C++ record
          // written since W2-6 carries it, default builds included (so a

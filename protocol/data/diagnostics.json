@@ -70,7 +70,7 @@
     },
     "BL1004": {
       "title": "ill-formed type spelling",
-      "explanation": "The text sits where a type belongs and uses a type former, but spells no type. Two formers raise it. `Tuple<...>` is either one integer WIDTH of at least 2 (`Tuple<2>`, element types inferred) or a list of at least two component TYPES (`Tuple<Float64, Float64>`): a width of 0 or 1, a negative width, an empty `Tuple<>`, a single component type, or a width mixed with component types are all refused -- there is no 1-tuple, because `(e)` is grouping. The caret `H^r` builds a rank-r array of H elements: a concrete element type needs an integer literal rank (`Float64^1`; a variable rank belongs to a type variable, `T^r`), a builtin that is not an array element type cannot take a caret, and neither can an alias that is already an array type (that would be an array of arrays, which the caret does not build). The width-less numeric names are refused here too: only bit-sized names exist (`Int32`, `Int64`, `Float32`, `Float64`, `Complex64`, `Complex128`), so `Float`, `Int` and `Double` -- in type and in cast position -- are steered to the bit-sized spelling.",
+      "explanation": "The text sits where a type belongs and uses a type former, but spells no type. Two formers raise it. `Tuple<...>` is either one integer WIDTH of at least 2 (`Tuple<2>`, element types inferred) or a list of at least two component TYPES (`Tuple<Float64, Float64>`): a width of 0 or 1, a negative width, an empty `Tuple<>`, a single component type, or a width mixed with component types are all refused -- there is no 1-tuple, because `(e)` is grouping. The caret `H^r` builds a rank-r array of H elements: a concrete element type needs an integer literal rank (`Float64^1`; a variable rank belongs to a type variable, `T^r`), a builtin that is not an array element type cannot take a caret, and neither can an alias that is already an array type (that would be an array of arrays, which the caret does not build). The width-less numeric names are refused here too: only bit-sized names exist (`Int32`, `Int64`, `Float32`, `Float64`, `Complex64`, `Complex128`), so `Float`, `Int` and `Double` -- in type and in cast position -- are steered to the bit-sized spelling. A `type` or `struct` declaration with type parameters (`struct Pair<T>`, `type Option<T>`) is refused at the list: generic declared types are not built.",
       "fix": "For a tuple, write a literal width of 2 or more, or at least two component types, never a mixture. For a caret, give a concrete element a literal rank (`Float64^1`, `Int64^2`), use a type variable when the element or the rank is generic (`T^1`, `T^r`), and name an existing array type directly instead of raising it with `^`.",
       "examples": [
         "tests/corpus/tuples/005_tuple_width_one_rejects.blade",
@@ -98,7 +98,7 @@
     },
     "BL2001": {
       "title": "unbound variable",
-      "explanation": "A name was used where nothing of that name is in scope. Blade resolves strictly in declaration order: a body sees only the names bound before it, which is also why mutual recursion between two runtime functions reports here rather than as a special-cased error.",
+      "explanation": "A name was used where nothing of that name is in scope. Blade resolves strictly in declaration order: a body sees only the names bound before it, which is also why mutual recursion between two runtime functions reports here rather than as a special-cased error. The qualifier of a dotted name reports here too when no module or value of that name is in scope (`stats.mean(xs)` without `import stats`), and so does a named argument, `f(x = 1.0)`: a call takes its arguments by position, so `x = 1.0` reads as an assignment to a variable `x`.",
       "fix": "Declare the name first, or correct the spelling. For mutual recursion, restructure into one function, or make both `static function`s -- compile-time functions may refer to each other freely.",
       "examples": [
         "tests/corpus/diagnostics/001_unbound_variable.blade",
@@ -111,9 +111,12 @@
     },
     "BL2002": {
       "title": "unknown qualified name",
-      "explanation": "Reserved for a dotted path (`module.name`) whose qualifier resolves but whose member does not. No emission site maps to it today; qualified-name failures currently arrive as BL2001 or as a domain elaborator's own BL5xxx code.",
+      "explanation": "A dotted path whose qualifier resolves but whose member does not: `st.std(xs)` after `import stats as st`, where the module has no `std`, or a store axis path (`store.index.dim`) that names no axis of the store. The message lists what the module exports and names a close spelling. A qualifier that is itself in scope as nothing -- a module that was never imported, or was imported under another name -- is BL2001, and a domain module (`ml`, `ppl`, `math`) refuses an unknown member under its own BL5xxx code.",
       "fix": "Check the module actually exports the member, and that the module was imported under the alias you are qualifying with.",
-      "examples": [],
+      "examples": [
+        "tests/corpus/modules/003_member_missing_from_an_imported_module_rejects.blade",
+        "tests/corpus/modules/004_member_missing_read_as_a_value_rejects.blade"
+      ],
       "docs": []
     },
     "BL2003": {
@@ -157,7 +160,7 @@
       "fix": "Read the detail -- it names the condition precisely. A store that is \"not found\" or \"not a store\" is a path problem first: every verb resolves a relative store path against the SOURCE FILE's directory at compile time (a notebook cell's against the notebook's directory), never against the directory the command was run from, so check the path relative to the source before checking the data. A misspelled ref is answered by one of the names it lists; an ambiguous bare ref is answered by a marker (`repo.checkout(\"release\", ic.tag)` or `ic.branch`); a missing repo is a path relative to the source file's directory (for a notebook cell, the notebook's own directory); an Offline repo must be brought online in the tool that manages it; a spec version other than 2 needs a different reader, by design.",
       "examples": [],
       "docs": [
-        "docs/plans/plan-icechunk-provider.md"
+        "docs/features/icechunk.md"
       ]
     },
     "BL2010": {
@@ -179,14 +182,14 @@
     "BL2009": {
       "title": "duplicate declaration",
       "explanation": "A second top-level declaration reuses a name its namespace already holds; the refusal names both sites. Values and functions share one namespace (a second `let x`, a `let x` beside `function x`, a leaf of a destructuring `let` an earlier `let` bound), types another (`type`, `struct`, sum types, index types), units a third. Before this code a duplicate function silently SHADOWED the first (calls matching the first signature died blaming the call site), a top-level re-`let` passed the checker and died in g++ as a redeclaration while the interpreter shadowed it -- two lanes, two meanings -- and a duplicate `type`/`struct` let the last one win silently. Within one module a variant-constructor name belongs to one sum type. ACROSS modules nothing clashes: a declared type's identity is its module's (module A's `struct P` is `A.P`, B's is `B.P`, main's is `P`), so two modules may each declare one; an unqualified use that two imports both answer is refused at the use (BL2010). Same-scope only: inside a block, `let` and nested `function`s may still shadow outer names, and an imported name (`from X import f`) is not a declaration. Values and functions of different modules never clash: a non-main module's members are namespaced (`Util.scale`).",
-      "fix": "Rename one of the two declarations, or delete the one that was meant to be replaced. To update a top-level `let`, assign it (`x = ...`) rather than declaring it again. If two function bodies were meant to be rank-dispatched alternatives of one function, that is the planned function-clause feature (docs/plans/plan-match-statements.md, R1) -- today, write one function whose body dispatches, or give the variants distinct names.",
+      "fix": "Rename one of the two declarations, or delete the one that was meant to be replaced. To update a top-level `let`, assign it (`x = ...`) rather than declaring it again. If two function bodies were meant to be rank-dispatched alternatives of one function, that is the planned function-clause feature (docs/features/match.md, under Not built) -- today, write one function whose body dispatches, or give the variants distinct names.",
       "examples": [
         "tests/corpus/functions/126_duplicate_function_rejects.blade",
         "tests/corpus/functions/152_duplicate_toplevel_let_rejects.blade",
         "tests/corpus/structs/056_duplicate_struct_rejects.blade"
       ],
       "docs": [
-        "docs/plans/plan-match-statements.md"
+        "docs/features/match.md"
       ]
     },
     "BL3001": {
@@ -429,7 +432,7 @@
         "tests/corpus/arity/053_rank_match_guarded_arm_rejected.blade"
       ],
       "docs": [
-        "docs/plans/plan-match-statements.md"
+        "docs/features/match.md"
       ]
     },
     "BL3022": {
@@ -676,9 +679,10 @@
     },
     "BL4003": {
       "title": "index type violation",
-      "explanation": "The index TYPE is well formed but this USE cannot be served. Covers index-tag mismatches and the forbidden arithmetic on index tags (crossing nominal or anonymous index spaces), compound and sparse subscript forms (wildcard arity, over/under-supply, bare wildcards), ragged and orbit restrictions, irreps specs, and inverted or misplaced bounds. Deliberately NOT BL7001: both backends refuse, in the front end.",
-      "fix": "Fix the subscript form or the index type, not the backend. Arithmetic ON index tags is forbidden by design -- convert to a plain Nat first if you really mean value arithmetic.",
+      "explanation": "The index TYPE is well formed but this USE cannot be served. Covers index-tag mismatches and the forbidden arithmetic on index tags (crossing nominal or anonymous index spaces), compound and sparse subscript forms (wildcard arity, over/under-supply, bare wildcards), ragged and orbit restrictions, irreps specs, and inverted or misplaced bounds. A static extent past the width its arithmetic is computed at (`Idx<a * a>` with an Int32 `a` of 65536, `Idx<2^64>`), or a static range bound past it, is refused too: it would wrap around to another length. Deliberately NOT BL7001: both backends refuse, in the front end.",
+      "fix": "Fix the subscript form or the index type, not the backend. Arithmetic ON index tags is forbidden by design -- convert to a plain Nat first if you really mean value arithmetic. For an extent past Int32, compute it at Int64: `let static n: Int64 = 65536`.",
       "examples": [
+        "tests/corpus/static/159_extent_past_int32_over_int32_statics_rejects.blade",
         "tests/corpus/diagnostics/030_field_bounds_crossed.blade",
         "tests/corpus/diagnostics/046_bound_on_aggregate.blade",
         "tests/corpus/diagnostics/047_bound_on_aggregate_in_alias.blade"
@@ -900,8 +904,8 @@
         "tests/corpus/trees/004_treeidx_malformed_open_rejects.blade"
       ],
       "docs": [
-        "docs/features/graphs-trees.md",
-        "docs/plans/plan-graphs-trees.md"
+        "docs/features/trees.md",
+        "docs/features/graphs-trees.md"
       ]
     },
     "BL4022": {
@@ -1007,7 +1011,7 @@
         "tests/corpus/ad-jvp/014_digamma_rejected_jvp.blade"
       ],
       "docs": [
-        "docs/plans/plan-forward-mode-ad.md"
+        "docs/features/automatic-differentiation.md"
       ]
     },
     "BL5502": {
@@ -1018,7 +1022,7 @@
         "tests/corpus/ad-jvp-comb/080_pack_no_base_arm_rejected.blade"
       ],
       "docs": [
-        "docs/plans/plan-ad-combinators.md"
+        "docs/features/automatic-differentiation.md"
       ]
     },
     "BL5600": {
@@ -1292,13 +1296,13 @@
     },
     "BL4020": {
       "title": "constrained domain not enumerable",
-      "explanation": "`range<R>` (or `Array<T like R>`) names a `static struct` whose solution set is the iteration space (docs/plans/structural/06). When the struct's `where` conjuncts are linear inequalities on the fields (`i - j <= w`, `abs(i - j) <= w`, `l3 <= l1 + l2`, `m1 + m2 == m_out`) the solutions are enumerated in CLOSED FORM -- nested loops whose bounds are affine in the earlier fields -- and the box size does not matter. When a conjunct is not linear (a product of fields, `%`, `||`, `!=`, a function call) the only route is to enumerate the whole box once at compile time and bake the solutions as a key table, which is capped at 100,000 box cells (with a BL4010 advisory when it is taken). This error is the case where neither route exists: a non-linear conjunct over a box above the cap.",
+      "explanation": "`range<R>` (or `Array<T like R>`) names a `static struct` whose solution set is the iteration space (docs/features/domains.md). When the struct's `where` conjuncts are linear inequalities on the fields (`i - j <= w`, `abs(i - j) <= w`, `l3 <= l1 + l2`, `m1 + m2 == m_out`) the solutions are enumerated in CLOSED FORM -- nested loops whose bounds are affine in the earlier fields -- and the box size does not matter. When a conjunct is not linear (a product of fields, `%`, `||`, `!=`, a function call) the only route is to enumerate the whole box once at compile time and bake the solutions as a key table, which is capped at 100,000 box cells (with a BL4010 advisory when it is taken). This error is the case where neither route exists: a non-linear conjunct over a box above the cap.",
       "fix": "Write the constraint as linear inequalities on the fields so it enumerates in closed form, or narrow the field bounds until the box is under the table cap.",
       "examples": [
         "tests/corpus/index-types/265_domain_nonlinear_over_cap_rejects.blade"
       ],
       "docs": [
-        "docs/plans/structural/06-enumerable-domains.md"
+        "docs/features/domains.md"
       ]
     }
   }

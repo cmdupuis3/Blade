@@ -1,0 +1,26 @@
+// TEST: The literals of a nested array literal take the width of a name in any row
+// Gap G596: the literal took its first row's type and two bracketed rows were
+// never compared, so `last` stored its second row through an Int32
+// (705032704 for 5000000000).
+let x: Int64 = 5000000000
+let y: Int64 = 7
+let last = [[1, 2], [x, y]]
+// EXPECT: last = [[1, 2], [5000000000, 7]]
+let first = [[x, y], [1, 2]]
+// EXPECT: first = [[5000000000, 7], [1, 2]]
+let cube = [[[1, 2], [3, 4]], [[5, 6], [y, x]]]
+let cell = cube(1, 1, 1)
+// EXPECT: cell = 5000000000
+// A triangle is a compact literal: tri(1, 0) is tri(0, 1).
+let tri = [[1, x], [2]]
+let mirrored = tri(1, 0)
+// EXPECT: mirrored = 5000000000
+// Float cells: 0.1 is stored at Float64 beside a Float64 name.
+let h: Float64 = 0.5
+let fs = [[0.1, 0.2], [h, 0.3]]
+let exact = fs(0, 0) == Float64(0.1)
+// EXPECT: exact = true
+// Calls and arithmetic fix a width as names do.
+function f(v: Int64) -> Int64 = v * 10
+let computed = [[1, 2], [f(x), y + 1]]
+// EXPECT: computed = [[1, 2], [50000000000, 8]]

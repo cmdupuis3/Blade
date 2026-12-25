@@ -1,0 +1,9 @@
+// TEST: A static that integer overflow makes zero is a dimension with no content (rejects)
+// Gap G619: `n` is an Int32 product and is 0 everywhere it is read. The message
+// says where the 0 came from.
+let static a = 65536
+let static n = a * a
+type Nothing = Idx<n>
+let r = method_for(range<Nothing>) <@> lambda(i) -> Float64(i) |> compute
+// ERROR: BL3039 @ 5:20-5:21
+// ERROR-CONTAINS: integer overflow

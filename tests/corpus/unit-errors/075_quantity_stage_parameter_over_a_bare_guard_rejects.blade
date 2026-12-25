@@ -1,0 +1,11 @@
+// TEST: A Quantity Stage Parameter Over A Bare Guard (rejects)
+// ERROR: BL3010
+// ERROR-CONTAINS: argument 1: the parameter
+// Gap G636: the same stage with a plain parameter. Over a stored array the stage
+// is a map and was refused; over a guard its declared unit went unread.
+Unit meters
+Unit seconds
+Unit mps = meters / seconds
+Unit speed: mps
+let a: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let bad = ((lambda(x: Float64<speed>) -> x * 2.0) <$> guard(true, a)) |> compute

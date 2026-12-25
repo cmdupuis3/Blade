@@ -1,0 +1,48 @@
+// TEST: Memfree Calls Inside An Arm Beside A Literal Arm Are Freed
+// Gap G660: an arm that is a row of a call's array, a member of a call's tuple or
+// struct, or a call whose argument is itself a call. Each array a call made is
+// freed after the arm's copy; `rows` is a row of a module array, never freed.
+type I = Idx<2>
+type R = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+type G = Array<Float64 like R, I>
+struct S { v: A, k: Float64 }
+struct P { x: Float64, y: Float64 }
+let xs: A = [7.0, 8.0]
+let g: G = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+function half(u: A) -> A = u * 0.5
+function plus(u: A, c: Float64) -> A = u + c
+function sum_of(u: A) -> Float64 = reduce(u, (+))
+function grid(u: A) -> G = method_for(range<R>, range<I>) <@> lambda(r, i) -> u(i) + Float64(r) |> compute
+function rows(r: Int64) -> A = g((r : R))
+function pair(u: A) = {
+    let y = u * 2.0 |> compute
+    (y, 1.0)
+}
+function boxed(u: A) -> S = {
+    let y = u * 3.0 |> compute
+    S { v = y, k = 1.0 }
+}
+function points(u: A) -> Array<P like I> = method_for(u) <@> lambda(a) -> P { x = a, y = a * 2.0 } |> compute
+function trip(k: Int64) -> Float64 = {
+    let a: A = if k % 2 == 0 then [1.0, 2.0] else grid(xs)((1 : R))
+    let b: A = if k % 2 == 0 then [1.0, 2.0] else pair(xs)[0]
+    let c: A = if k % 2 == 0 then [1.0, 2.0] else boxed(xs).v
+    let d: A = if k % 2 == 0 then [1.0, 2.0] else half(half(xs))
+    let e: A = if k % 2 == 0 then [1.0, 2.0] else plus(xs, sum_of(half(xs)))
+    let f: Array<P like I> = if k % 2 == 0 then [P { x = 1.0, y = 2.0 }, P { x = 3.0, y = 4.0 }] else points(half(xs))
+    let h: A = if k % 2 == 0 then [1.0, 2.0] else rows(1)
+    a(0) + b(1) + c(0) + d(1) + e(0) + f(1).y + h(1)
+}
+let even = trip(0)
+// 1 + 2 + 1 + 2 + 1 + 4 + 2
+// EXPECT: even = 13.0
+let odd = trip(1)
+// 8 + 16 + 21 + 2 + 14.5 + 8 + 4
+// EXPECT: odd = 73.5
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> trip(k), (+))
+// 20 * 13 + 20 * 73.5
+// EXPECT: total = 1730.0
+// EXPECT: xs = [7.0, 8.0]
+// EXPECT: g = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]

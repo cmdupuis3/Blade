@@ -18,16 +18,19 @@ open Blade.Tests.TestHarness
 /// the binary must find the header to have read (BLADE_POOL_TEST_MAX /
 /// _BUDGET). `default` passes nothing; `32:64` is a block cap BELOW the 48 MB
 /// recur trajectory, so that release keeps today's path (freed at once).
+/// `small` (gap G677) keeps the default limits and compiles the small-block
+/// cache in; that binary runs the small-block checks only.
 let private poolPolicies () : (string * string * string) list =
     let build (label: string) (suffix: string) (setting: string option) =
         let p = Toolchain.parsePoolRetention setting "test"
         let defs = Toolchain.poolRetentionDefines p |> List.map (fun (n, b) -> $" -D{n}={b}") |> String.concat ""
-        let expect = if p.IsDefault then "" else $" -DBLADE_POOL_TEST_MAX={p.MaxBlockBytes} -DBLADE_POOL_TEST_BUDGET={p.BudgetBytes}"
+        let expect = if p.IsDefault || p.Arm = "small" then "" else $" -DBLADE_POOL_TEST_MAX={p.MaxBlockBytes} -DBLADE_POOL_TEST_BUDGET={p.BudgetBytes}"
         (label, suffix, defs + expect)
     [ build "default" "" None
       build "BLADE_POOL_RETAIN=0" "_off" (Some "0")
       build "BLADE_POOL_RETAIN=1" "_retain1" (Some "1")
-      build "BLADE_POOL_RETAIN=32:64" "_retain32_64" (Some "32:64") ]
+      build "BLADE_POOL_RETAIN=32:64" "_retain32_64" (Some "32:64")
+      build "BLADE_POOL_RETAIN=small" "_small" (Some "small") ]
 
 /// Run the standalone C++ allocation-layout test suite (cpp/alloc_layout_tests.cpp).
 ///
@@ -66,10 +69,11 @@ let runAllocLayoutTests () : Blade.Tests.TestHarness.BlockResult =
         { Block = blockName; Passed = 0; Failed = 1; Skipped = 0; FailedNames = ["alloc_layout_tests.cpp missing"] }
     else
         let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
+        use bin = new BinaryDir()
         let runPolicy (label: string, suffix: string, defines: string) : BlockResult =
             printfn "\n--- pool policy: %s ---" label
             let tag (n: string) = if suffix = "" then n else $"{n} [{label}]"
-            let exePath = Path.Combine(cppDir, $"alloc_layout_tests{suffix}{exeExt}")
+            let exePath = bin.File $"alloc_layout_tests{suffix}{exeExt}"
             // Compile in cppDir so #include "nested_array_utilities.hpp" resolves to
             // the shipped headers, exactly as g++ resolves them for generated tests.
             let args = $"-std=c++17 {(optFlags ())}{defines} -o \"{exePath}\" \"{testSrc}\""

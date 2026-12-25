@@ -1,0 +1,27 @@
+// TEST: A Captured Unit Adds To A Parameter With No Annotation (G839)
+// The parameter keeps the cells' unit, and the captured value converts to it.
+Unit meter
+Unit km = 1000 * meter
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let h: Float64<meter> = 500.0
+let far = true
+let branch = method_for(xs) <@> lambda(x) -> if far then x + h else x |> compute
+let otherwise = method_for(xs) <@> lambda(x) -> if far then x else x + h |> compute
+let both = method_for(xs) <@> lambda(x) -> if far then x + h else x + h |> compute
+let scaled = method_for(xs) <@> lambda(x) -> if far then x + h else 2.0 * x |> compute
+let arm = method_for(xs) <@> lambda(x) -> match far with | true -> x + h | false -> x |> compute
+let written = method_for(xs) <@> lambda(x) -> { let mut s = x
+    s = s + h
+    s } |> compute
+let bound = method_for(xs) <@> lambda(x) -> { let s = if far then x + h else x
+    s } |> compute
+let metres: Array<Float64<meter> like Idx<2>> = branch <@> lambda(y) -> { let m: Float64<meter> = y
+    m } |> compute
+// EXPECT: branch = [1.5, 2.5]
+// EXPECT: otherwise = [1.0, 2.0]
+// EXPECT: both = [1.5, 2.5]
+// EXPECT: scaled = [1.5, 2.5]
+// EXPECT: arm = [1.5, 2.5]
+// EXPECT: written = [1.5, 2.5]
+// EXPECT: bound = [1.5, 2.5]
+// EXPECT: metres = [1500.0, 2500.0]

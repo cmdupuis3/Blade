@@ -1,0 +1,60 @@
+// TEST: The arrays calls make as arguments in a block step are freed every step
+// RV7, gap G676: `step(pp, outer(pp, inner(pp)), s)` inside a block step
+// dropped the arrays of `outer` and `inner` every step; the same calls bound by
+// lets of their own were freed.
+type T = Idx<6>
+type I = Idx<4>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+function inner(u: A) -> A = method_for(range<I>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function outer(u: A, v: A) -> A = method_for(range<I>) <@> lambda(i) -> u(i) + v((3 - i : I)) |> compute
+function step(u: A, v: A, s: Float64) -> A = method_for(range<I>) <@> lambda(i) -> u((3 - i : I)) * 0.5 + v(i) * s |> compute
+function fill(c: Float64) -> A = method_for(range<I>) <@> lambda(i) -> c * 0.5 + Float64(i) |> compute
+function total_of(u: A) -> Float64 = {
+    let s = reduce(u, (+))
+    s * 0.5 + u(0)
+}
+// nested calls as the value of the block
+function nested(u: A) -> Float64 = {
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | zero :: t -> zero :: u
+        | prefix :: t -> prefix :: {
+            let pp = prefix(t - 1)
+            step(pp, outer(pp, inner(pp)), 0.25)
+        }
+    reduce(x((5 : T)), (+))
+}
+// nested calls in the lets of the block, an array's and a scalar's
+function in_lets(u: A) -> Float64 = {
+    let rec x: Array<Float64 like T, I> =
+        match x with
+        | zero -> zero
+        | zero :: t -> zero :: u
+        | prefix :: t -> prefix :: {
+            let pp = prefix(t - 1)
+            let g = outer(inner(pp), pp)
+            let s = total_of(inner(g))
+            method_for(range<I>) <@> lambda(i) -> g(i) * 0.25 + s |> compute
+        }
+    reduce(x((5 : T)), (+))
+}
+// a scalar recursion: the call's value goes straight to its cell
+function scalars() -> Array<Float64 like T> = {
+    let rec x: Array<Float64 like T> =
+        match x with
+        | zero -> zero
+        | prefix :: t -> prefix :: total_of(inner(fill(prefix(t - 1))))
+    x
+}
+let p = nested(a)
+let q = in_lets(a)
+let r = scalars()
+let visits = method_for(range<Trips>) <@> lambda(k) -> nested(a) + in_lets(a) + reduce(scalars(), (+)) + Float64(k) |> compute
+let total = reduce(visits, (+))
+// EXPECT: p = 5.12908935546875
+// EXPECT: q = 1314.3524780273438
+// EXPECT: r = [1.5, 2.625, 3.46875, 4.1015625, 4.576171875, 4.93212890625]
+// EXPECT: total = 54407.4072265625

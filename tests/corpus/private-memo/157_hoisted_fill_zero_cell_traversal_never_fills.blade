@@ -1,5 +1,5 @@
 // TEST: private-memo 157 (LLVM emission): a zero-cell traversal never fills a failing map
-// Migrated by design-finding note 4 (ruled 2026-12-19): the zero cells are a run-time fact (a written `0..0` / `Idx<0>` is BL3039); the LLVM lane bakes extents, so it now declines this program.
+// Migrated by design-finding note 4 (ruled 2026-12-19): the zero cells are a run-time fact (a written `0..0` / `Idx<0>` is BL3039); the LLVM lane takes a fold over a run-time range since gap G536.
 // Decision-6 round, lead ruling L30 item 5 (lane v, the LLVM lane's hoisted fill): the fold's kernel reads gi in every cell,
 // but the traversal has no cell: no cell runs, so no fill runs (031's rule; a static zero extent emits no cell
 // body, and 161 holds the hoisted fill's trip guard), gi's failing cell 2 never fails, the program completes. Lanes: C++, LLVM, interpreter agree.

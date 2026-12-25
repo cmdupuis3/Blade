@@ -478,7 +478,7 @@ let bufferGroupCardinality (g: BufferDimGroup) : IRExpr =
     // never a fallback (section 7.2's failure mode is silent int64
     // wraparound); `cellCountChecked` is the exactly-checked fold that
     // detects it.
-    | IROrbitClass (levels, baseExtent) ->
+    | IROrbitClass (levels, baseExtent, _) ->
         (match baseExtent with
          | IRLit (IRLitInt n) ->
              (match Blade.OrbRank.cellCountChecked (orbRankLevels levels) n with
@@ -1444,7 +1444,7 @@ let storedLeafTraversal (builder: IRBuilder) (leaf: IRExpr) : IRExpr option =
                              && (match stripUnits at.ElemType with IRTScalar _ -> true | _ -> false) ->
             let sd = at.IndexTypes |> List.sumBy (_.Rank)
             let pid = builder.FreshId ()
-            let p : IRParam = { Name = $"__sl_{pid}"; VarId = pid; Index = 0; Type = at.ElemType }
+            let p : IRParam = { Name = $"__sl_{pid}"; VarId = pid; Index = 0; Type = at.ElemType; Stated = [] }
             let k = mkCallable builder defaultLambdaOptions [ p ] (IRVar (pid, at.ElemType)) at.ElemType [] false [] [] false false 256 false
             let kref = registerSyntheticCallable { k with Name = $"__stored_leaf_{k.Id}" }
             let identity = AIDLiteral (builder.FreshId ())

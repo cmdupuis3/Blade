@@ -1,0 +1,72 @@
+// TEST: Arms That Store A Folded Array Value
+// An `if` or `match` arm that only stores has no value, and its text had no room
+// for an array choice, an array guard, a computed map or a fold of a map: BL7004,
+// where the same arm as a value was taken (G591). It runs as statements of its
+// own: only the arm taken, at top level, in a function and in a kernel.
+type I = Idx<4>
+let b: Array<Float64 like I> = [9.0, 0.0, 3.0, 0.0]
+let c: Array<Float64 like I> = [1.0, 2.0, 5.0, 4.0]
+function choice(q: Bool, x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = {
+    let mut acc: Float64 = 1.0
+    if q then { acc = acc + 2.0 } else { acc = acc + reduce(x <|> y, (+)) * 2.0 }
+    acc
+}
+function named(q: Bool, x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = {
+    let mut acc: Float64 = 1.0
+    if q then { let g = x <|> y; acc = reduce(g, (+)); acc += g(1) } else { acc = acc }
+    acc
+}
+function mapped(q: Bool, x: Array<Float64 like I>) -> Float64 = {
+    let mut acc: Float64 = 1.0
+    if q then { let g = method_for(x) <@> lambda(v) -> v * 2.0 |> compute; acc = acc + reduce(g, (+)) } else { acc = acc - reduce(method_for(x) <@> lambda(v) -> v * 3.0, (+)) }
+    acc
+}
+function nested(k: Int64, x: Array<Float64 like I>) -> Float64 = {
+    let mut acc: Float64 = 1.0
+    let mut hits: Int64 = 0
+    if k > 0 then {
+        hits = hits + 1
+        if k > 1 then { acc = acc + reduce(guard(k > 2, x), (+)); hits = hits + 10 } else { acc = 7.0 }
+        hits = hits + 100
+    } else { acc = acc }
+    acc * 1000.0 + Float64(hits)
+}
+function cased(k: Int64, x: Array<Float64 like I>, y: Array<Float64 like I>) -> Float64 = {
+    let mut acc: Float64 = 1.0
+    match k with
+    | 0 -> { acc = 5.0 }
+    | n -> { acc = acc + Float64(n) * reduce(x <|> y, (+)) }
+    acc
+}
+let r1 = choice(false, b, c)
+let r2 = choice(true, b, c)
+let r3 = named(true, b, c)
+let r4 = named(false, b, c)
+let r5 = mapped(true, b)
+let r6 = mapped(false, b)
+let r7 = nested(0, c)
+let r8 = nested(1, c)
+let r9 = nested(2, c)
+let r10 = nested(3, c)
+let r11 = cased(0, b, c)
+let r12 = cased(2, b, c)
+let mut top: Float64 = 1.0
+let sel = 3
+if sel > 2 then { top = top + reduce(b <|> c, (+)) } else { top = 0.0 }
+if sel > 5 then { top = 0.0 } else { let g = guard(true, c); top = top + g(3) + reduce(g, (+)) }
+let t = top
+let rows = method_for(c) <@> lambda(v) -> { let mut s: Float64 = v; if v > 3.0 then { s = s + reduce(b <|> c, (+)) } else { s = s }; s } |> compute
+// EXPECT: r1 = 37.0
+// EXPECT: r2 = 3.0
+// EXPECT: r3 = 20.0
+// EXPECT: r4 = 1.0
+// EXPECT: r5 = 25.0
+// EXPECT: r6 = -35.0
+// EXPECT: r7 = 1000.0
+// EXPECT: r8 = 7101.0
+// EXPECT: r9 = 1111.0
+// EXPECT: r10 = 13111.0
+// EXPECT: r11 = 5.0
+// EXPECT: r12 = 37.0
+// EXPECT: t = 35.0
+// EXPECT: rows = [1.0, 2.0, 23.0, 22.0]

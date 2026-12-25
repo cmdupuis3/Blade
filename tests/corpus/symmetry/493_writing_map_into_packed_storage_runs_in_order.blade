@@ -1,0 +1,17 @@
+// TEST: A Writing Map Into Packed Storage Runs In Order
+// Gap G792: over rows of at least 8 MiB the LLVM lane filled the triangle block
+// by block, whatever the kernel wrote; h folds the pairs in the order the cells
+// run, and was 954394 there.
+type P = Idx<130>
+type K = Idx<8100>
+let mut h: Int64 = 0
+let c = {
+    let X = method_for(range<P, K>) <@> lambda(i, j) -> Int64(i) + Int64(j) |> compute
+    let S = method_for(X, X) <@> lambda(a: Array<Int64 like K>, b: Array<Int64 like K>) where comm(a, b) -> {
+        h = (h * 31 + a(0) * 131 + b(0)) % 1000003
+        a(0) * b(0)
+    } |> compute
+    S(3, 4)
+}
+// EXPECT: c = 12
+// EXPECT: h = 144812

@@ -1,0 +1,513 @@
+// TEST: Example Storm Ring Data Assimilation
+// ============================================================================
+// A miniature numerical weather prediction centre.
+//
+// The "atmosphere" is Lorenz-96: 40 sites on a latitude circle, each advected
+// quadratically by its neighbours, damped, and forced by a constant F:
+//
+//     dx_i/dt = (x_{i+1} - x_{i-2}) x_{i-1} - x_i + F        (indices mod 40)
+//
+// At F = 8 it is chaotic with an error-doubling time near two days, which is
+// why it is the standard testbed for forecasting systems. This is a TWIN
+// EXPERIMENT: a nature run plays the real atmosphere, half of its sites are
+// observed every six hours with noise, and the forecasting system -- which
+// never sees the nature run, and starts with the WRONG forcing -- must
+// recover the whole state and the forcing from the observations alone.
+//
+//   1. The model, its tangent-linear (ad.jvp) and its adjoint (ad.grad).
+//   2. Predictability: the full Lyapunov spectrum, from 40 tangent vectors
+//      re-orthogonalised by a Gram-Schmidt recursion.
+//   3. A localised ensemble Kalman filter estimating state AND forcing.
+//   4. Probabilistic verification: error, spread, CRPS, rank histogram.
+//   5. Reanalysis: incremental 4D-Var (Gauss-Newton outside, conjugate
+//      gradients inside) with the filter's own covariance as background.
+//   6. Climate: energy balance, and the third-order comoment tensor.
+//
+// The answers are chaotic in their last digits, so the pins at the bottom are
+// VERDICTS on checks with an independent right answer, not raw values.
+// ============================================================================
+import ad as ad
+import math as m
+import rand as r
+from stats import mean, variance
+
+Unit days
+
+// ---- index types -----------------------------------------------------------
+type Site = Idx<40>          // the latitude circle
+type Slot = Idx<41>          // what a member carries: 40 sites, then its forcing
+type Obs = Idx<20>           // stations, on the even sites
+type Mem = Idx<30>           // ensemble members
+type Step = Idx<3001>        // six-hourly steps of a long run: 750 days
+type Cycle = Idx<401>        // analysis cycles: 100 days
+type Win = Idx<9>            // a 4D-Var window: 8 steps, two days
+type Case = Idx<8>           // independent reanalysis windows
+type Mode = Idx<40>          // Lyapunov vectors
+type Iter = Idx<81>          // conjugate-gradient BUDGET (a while guard stops it)
+type CgField = Idx<3>        // solution, residual, search direction
+type Bin = Idx<31>           // rank-histogram bins: members + 1
+
+type State = Array<Float64 like Site>
+type Run = Array<Float64 like Step, Site>
+type Window = Array<Float64 like Win, Site>
+type Frame = Array<Float64 like Mode, Site>
+type SiteCov = Array<Float64 like Site, Site>
+type ObsRow = Array<Float64 like Obs>
+type MemRow = Array<Float64 like Mem>
+// Members are the INNER axis: every ensemble statistic is then a row fold.
+type Ensemble = Array<Float64 like Slot, Mem>
+type History = Array<Float64 like Cycle, Slot, Mem>
+
+// ---- experiment settings ---------------------------------------------------
+let F_TRUE: Float64 = 8.0
+let SIGMA_OBS: Float64 = 1.0
+let R_OBS = SIGMA_OBS ^ 2
+let INFLATION: Float64 = 1.02
+let SEED: Int64 = 20261223
+let DT: Float64 = 0.05                         // one step, in model time
+let DAYS_PER_UNIT: Float64<days> = 5.0         // so one step is six hours
+let NEAR_ZERO: Float64 = 0.02                  // the neutral exponent's scatter
+
+function station(o: Int64) -> Int64 = 2 * o
+
+// ============================================================================
+// 1. The model and its derivatives.
+// ============================================================================
+function tendency(x: State, f: Float64) -> State = {
+    let dxdt = method_for(range<Site>) <@> lambda(i: Site) ->
+        (x((i + 1) % 40) - x((i + 38) % 40)) * x((i + 39) % 40) - x(i) + f |> compute
+    dxdt
+}
+
+/// One RK4 step: six hours.
+function step(x: State, f: Float64) -> State = {
+    let k1 = tendency(x, f)
+    let k2 = tendency(x + 0.5 * DT * k1, f)
+    let k3 = tendency(x + 0.5 * DT * k2, f)
+    let k4 = tendency(x + DT * k3, f)
+    x + (DT / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+}
+
+/// <w, step(x, f)>. Its gradient in x IS the adjoint model applied to w.
+function pairing(x: State, f: Float64, w: State) -> Float64 = {
+    let y = step(x, f)
+    reduce(w * y, (+))
+}
+
+/// Tangent-linear model: how the perturbation v of x evolves over one step.
+function tangent(x: State, f: Float64, v: State) -> State = {
+    let (y, dy) = ad.jvp(step)(x, f, v, 0.0)
+    dy
+}
+
+/// Adjoint model: the transpose of `tangent`, applied to w.
+function adjoint(x: State, f: Float64, w: State) -> State = {
+    let mut dx: State = zero |> compute
+    let mut dw: State = zero |> compute
+    let (paired, df) = ad.grad(pairing)(x, f, w, dx, dw)
+    dx
+}
+
+/// 750 days of the model from x0.
+function simulate(x0: State, f: Float64) -> Run = {
+    let rec x: Array<Float64 like Step, Site> =
+        match x with
+        | zero -> zero
+        | zero :: s -> zero :: x0
+        | prefix :: n -> prefix :: step(prefix(n - 1), f)
+    x
+}
+
+/// The rest state x = f, barely disturbed: chaos does the rest.
+function disturbed_rest(f: Float64, stream: Int64) -> State = f + 0.01 * r.normal_at(SEED, stream, 0, 40)
+
+/// Nature starts on the attractor, 750 days after the disturbance.
+let x_climate: State = simulate(disturbed_rest(F_TRUE, 0), F_TRUE)((3000 : Step)) |> compute
+
+// The transpose identity <w, M v> = <M^T w, v>, with random v and w.
+let adjoint_gap = {
+    let v: State = r.normal_at(SEED, 1, 0, 40)
+    let w: State = r.normal_at(SEED, 1, 40, 40)
+    let forward = prodsum(w, tangent(x_climate, F_TRUE, v))
+    let backward = prodsum(adjoint(x_climate, F_TRUE, w), v)
+    abs(forward - backward) / abs(forward)
+}
+
+// ============================================================================
+// 2. Predictability. Forty tangent vectors ride along the trajectory and are
+// re-orthogonalised every step; the mean log growth of the k-th is the k-th
+// Lyapunov exponent. Rows are left un-normalised, so each stored row's length
+// IS that step's growth.
+// ============================================================================
+function matvec(a: SiteCov, v: State) -> State = method_for(a) <@> lambda(row: State) -> prodsum(row, v) |> compute
+
+/// v less its projection on every row of u. The rows a recursion has not built
+/// yet read as zero, and a zero row takes nothing away.
+function reject_from(u: Frame, v: State) -> State = {
+    let coef = method_for(u) <@> lambda(row: State) -> {
+        let len2 = prodsum(row, row)
+        if len2 > 0.0 then prodsum(v, row) / len2 else Float64(0.0)
+    } |> compute
+    v - (method_for(transpose(u, [0, 1])) <@> lambda(col: Array<Float64 like Mode>) -> prodsum(col, coef))
+}
+
+function orthogonalise(v: Frame) -> Frame = {
+    let rec u: Array<Float64 like Mode, Site> =
+        match u with
+        | zero -> zero
+        | prefix :: j -> prefix :: reject_from(prefix, v(j))
+    u
+}
+
+function push_frame(x: State, frame: Frame) -> Frame = {
+    let grown = method_for(frame) <@> lambda(row: State) -> tangent(x, F_TRUE, row / sqrt(prodsum(row, row))) |> compute
+    orthogonalise(grown)
+}
+
+let lyapunov: Array<Float64 like Mode> = {
+    let nature = simulate(x_climate, F_TRUE)
+    let rec frames: Array<Float64 like Step, Mode, Site> =
+        match frames with
+        | zero -> zero
+        | zero :: s -> zero :: method_for(range<Mode, Site>) <@> lambda(k, i) -> Float64(Int64(k) == Int64(i))
+        | prefix :: n -> prefix :: push_frame(nature(n - 1), prefix(n - 1))
+    // the first 500 steps only turn the frame onto the right directions
+    let log_growth = method_for(range<Mode>, 501..3001) <@> lambda(k, n) -> {
+        let row = frames((n : Step), k)
+        0.5 * log(prodsum(row, row))
+    } |> compute
+    method_for(log_growth) <@> lambda(row) -> mean(row) / DT |> compute
+}
+
+// The continuous flow contracts volume at exactly -40 (minus one per site), so
+// the exponents must sum to that, up to the RK4 step's own error.
+let lyapunov_sum = reduce(lyapunov, (+))
+let growing_modes = reduce(Int64(lyapunov > NEAR_ZERO), (+))
+let error_doubling = log(Float64(2.0)) / lyapunov((0 : Mode)) * DAYS_PER_UNIT
+
+/// Kaplan-Yorke dimension: how many exponents fit before their running sum
+/// goes negative, plus the fraction of the next one.
+let attractor_dimension = {
+    let rec running: Array<Float64 like Mode> =
+        match running with
+        | zero -> zero
+        | prefix :: k -> prefix :: prefix(k - 1) + lyapunov(k)
+    let whole = reduce(Int64(running >= 0.0), (+))
+    Float64(whole) + running((whole - 1 : Mode)) / abs(lyapunov((whole : Mode)))
+}
+
+// ============================================================================
+// 3. The localised ensemble Kalman filter.
+// ============================================================================
+
+/// Gaspari-Cohn taper of the distance between two sites around the circle: a
+/// compactly supported near-Gaussian. Thirty members cannot resolve small
+/// far-field correlations, so those are tapered to zero.
+function taper(a: Int64, b: Int64) -> Float64 = {
+    let d = abs(a - b)
+    let z = Float64(if d > 20 then 40 - d else d) / 5.5
+    if z >= 2.0 then Float64(0.0)
+    else (if z >= 1.0
+          then ((((z / 12.0 - 0.5) * z + 0.625) * z + 5.0 / 3.0) * z - 5.0) * z + 4.0 - 2.0 / (3.0 * z)
+          else (((-0.25 * z + 0.5) * z + 0.625) * z - 5.0 / 3.0) * z * z + 1.0)
+}
+
+/// Sample covariance of two rows of member deviations. `comm` is the whole
+/// optimisation: applied to one array twice, only the triangle is computed.
+function sample_cov(a: MemRow, b: MemRow) where comm(a, b) -> Float64 = prodsum(a, b) / 29.0
+
+function centred(row: MemRow) -> MemRow = row - mean(row)
+
+/// The site rows of an ensemble, without its forcing row.
+function sites_of(e: Ensemble) -> Array<Float64 like Site, Mem> = method_for(range<Site>) <@> lambda(i) -> e((Int64(i) : Slot)) |> compute
+
+/// The station rows of any slot-by-member array.
+function stations_of(e: Ensemble) -> Array<Float64 like Obs, Mem> = method_for(range<Obs>) <@> lambda(o) -> e((station(Int64(o)) : Slot)) |> compute
+
+/// One member's forecast, under the forcing it believes in.
+function advance(member: Array<Float64 like Slot>) -> Array<Float64 like Slot> = {
+    let x: State = method_for(range<Site>) <@> lambda(i) -> member((Int64(i) : Slot)) |> compute
+    let f = member((40 : Slot))
+    let y = step(x, f)
+    method_for(range<Slot>) <@> lambda(s) -> if s < 40 then y((Int64(s) : Site)) else f |> compute
+}
+
+function forecast(e: Ensemble) -> Ensemble = transpose(method_for(transpose(e, [0, 1])) <@> advance |> compute, [0, 1])
+
+/// The analysis: every member is drawn toward its own perturbed copy of the
+/// observations by the gain  P H^T (H P H^T + R)^-1.  The innovation
+/// covariance is factored ONCE and applied to all thirty right-hand sides.
+function analyse(fc: Ensemble, yobs: ObsRow, n: Int64) -> Ensemble = {
+    let dev: Ensemble = method_for(fc) <@> lambda(row: MemRow) -> INFLATION * centred(row) |> compute
+    let prior: Ensemble = method_for(fc) <@> lambda(row: MemRow) -> mean(row) + INFLATION * centred(row) |> compute
+    let dev_obs = stations_of(dev)
+    let prior_obs = stations_of(prior)
+
+    let hph = method_for(dev_obs, dev_obs) <@> sample_cov |> compute
+    let innov_cov: Array<Float64 like Obs, Obs> = method_for(range<Obs, Obs>) <@> lambda(a, b) ->
+        taper(station(Int64(a)), station(Int64(b))) * hph(a, b) + R_OBS * Float64(Int64(a) == Int64(b)) |> compute
+    // the forcing has no location, so its covariances are damped, not tapered
+    let cross = method_for(range<Slot, Obs>) <@> lambda(s, o) -> {
+        let near = if s < 40 then taper(Int64(s), station(Int64(o))) else Float64(0.25)
+        near * sample_cov(dev(s), dev_obs(o))
+    } |> compute
+
+    let noise: Array<Float64 like Obs, Mem> = r.normal_at(SEED, 3, n * 600, [20, 30])
+    let innovation: Array<Float64 like Obs, Mem> = method_for(range<Obs>) <@> lambda(o) ->
+        yobs(o) + SIGMA_OBS * centred(noise(o)) - prior_obs(o) |> compute
+    let factors = m.lu(innov_cov)
+    let weights = method_for(transpose(innovation, [0, 1])) <@> lambda(d: ObsRow) -> {
+        let w = m.lu_solve(factors, d)
+        w
+    } |> compute
+    prior + (method_for(cross, weights) <@> lambda(gain: ObsRow, w: ObsRow) -> prodsum(gain, w))
+}
+
+// ============================================================================
+// 4. Verification.
+// ============================================================================
+
+/// Continuous ranked probability score of 30 draws against the outcome: mean
+/// distance to the truth less half the mean distance between draws. The pair
+/// distances are symmetric; `axes = 2` sums every logical pair from the
+/// stored triangle.
+function crps(draws: MemRow, outcome: Float64) -> Float64 = {
+    let pairs = method_for(draws, draws) <@> lambda(a, b) where comm(a, b) -> abs(a - b)
+    mean(abs(draws - outcome)) - reduce(pairs, (+), axes = 2) / 1800.0
+}
+
+/// [square error of the mean, unbiased variance, CRPS], averaged over the circle.
+function score(e: Ensemble, truth: State) -> Array<Float64 like Idx<3>> = {
+    let x = sites_of(e)
+    let centre = method_for(x) <@> mean |> compute
+    let spread = method_for(x) <@> variance |> compute
+    let skill = method_for(range<Site>) <@> lambda(i) -> crps(x(i), truth(i)) |> compute
+    [mean((centre - truth) ^ 2), mean(spread) * 30.0 / 29.0, mean(skill)]
+}
+
+/// Mean score over the last 75 days. A forecast made at cycle n verifies
+/// `lead` cycles later.
+function verify(run: History, nature: Run, lead: Int64) -> Array<Float64 like Idx<3>> = {
+    let scores = method_for(100..400) <@> lambda(n) -> score(run((n : Cycle)), nature((n + lead : Step))) |> compute
+    method_for(transpose(scores, [0, 1])) <@> mean |> compute
+}
+
+// ============================================================================
+// 5. Incremental 4D-Var over one two-day window.
+// ============================================================================
+
+/// What each reading weighs: one over its error variance at a station after
+/// the start of the window, nothing elsewhere.
+let obs_weight = method_for(range<Win>, range<Site>) <@> lambda(t, i) -> Float64(t > 0 && i % 2 == 0) / R_OBS
+
+/// Model trajectory over a window.
+function integrate(x0: State, f: Float64) -> Window = {
+    let rec x: Array<Float64 like Win, Site> =
+        match x with
+        | zero -> zero
+        | zero :: s -> zero :: x0
+        | prefix :: n -> prefix :: step(prefix(n - 1), f)
+    x
+}
+
+/// The perturbation d carried along a trajectory by the tangent model.
+function carry(path: Window, f: Float64, d: State) -> Window = {
+    let rec dx: Array<Float64 like Win, Site> =
+        match dx with
+        | zero -> zero
+        | zero :: s -> zero :: d
+        | prefix :: n -> prefix :: tangent(path(n - 1), f, prefix(n - 1))
+    dx
+}
+
+/// The adjoint sweep, BACKWARD in time: row n holds the sensitivity at time
+/// 8 - n, and `force(t)` enters as the sweep passes time t.
+function sweep_back(path: Window, f: Float64, force: Window) -> State = {
+    let rec lam: Array<Float64 like Win, Site> =
+        match lam with
+        | zero -> zero
+        | zero :: s -> zero :: force((8 : Win))
+        | prefix :: n -> prefix :: adjoint(path(8 - n), f, prefix(n - 1)) + force(8 - n)
+    lam((8 : Win)) |> compute
+}
+
+/// The strong-constraint cost: distance from the background plus misfit.
+/// `pull` is B^-1 (x - xb).
+function cost(x: State, xb: State, pull: State, f: Float64, y: Window) -> Float64 = {
+    let miss = y - integrate(x, f)
+    0.5 * (prodsum(x - xb, pull) + reduce(obs_weight * miss * miss, (+), axes = 2))
+}
+
+/// Solve (B^-1 + sum M^T H^T R^-1 H M) d = g by conjugate gradients
+/// preconditioned with B. The guard freezes the recursion at convergence; an
+/// exhausted budget aborts (BL8010) rather than returning a bad increment.
+function solve_increment(path: Window, f: Float64, b: SiteCov, blu: SiteCov, piv: Array<Int64 like Site>, g: State) -> State = {
+    let target = 1.0e-16 * prodsum(g, g)
+    let start: State = zero |> compute
+    let rec cg: Array<Float64 like Iter, CgField, Site> =
+        match cg with
+        | zero -> zero
+        | zero :: s -> zero :: stack(start, g, matvec(b, g))
+        | prefix :: n while prodsum(prefix(n - 1, 1), prefix(n - 1, 1)) > target -> prefix :: {
+            let d = prefix(n - 1, 0)
+            let res = prefix(n - 1, 1)
+            let dir = prefix(n - 1, 2)
+            let hess = m.lu_solve(blu, piv, dir) + sweep_back(path, f, obs_weight * carry(path, f, dir)) |> compute
+            let rz = prodsum(res, matvec(b, res))
+            let alpha = rz / prodsum(dir, hess)
+            let res2 = res - alpha * hess |> compute
+            let z2 = matvec(b, res2)
+            stack(d + alpha * dir, res2, z2 + (prodsum(res2, z2) / rz) * dir)
+        }
+    cg((80 : Iter), (0 : CgField)) |> compute
+}
+
+function rmse(a: State, b: State) -> Float64 = sqrt(mean((a - b) ^ 2))
+
+/// One reanalysis: relinearise four times about the improving estimate.
+/// Returns [error before, error after, cost before, cost after].
+function reanalyse(xb: State, f: Float64, b: SiteCov, y: Window, truth0: State) -> Array<Float64 like Idx<4>> = {
+    let (blu, piv) = m.lu(b)
+    let rec x: Array<Float64 like Idx<5>, Site> =
+        match x with
+        | zero -> zero
+        | zero :: s -> zero :: xb
+        | prefix :: n -> prefix :: {
+            let here = prefix(n - 1)
+            let path = integrate(here, f)
+            let g = m.lu_solve(blu, piv, xb - here |> compute) + sweep_back(path, f, obs_weight * (y - path)) |> compute
+            here + solve_increment(path, f, b, blu, piv, g)
+        }
+    let best: State = x(4) |> compute
+    let pull = m.lu_solve(blu, piv, best - xb |> compute)
+    let no_pull: State = zero |> compute
+    [rmse(xb, truth0), rmse(best, truth0), cost(xb, xb, no_pull, f, y), cost(best, xb, pull, f, y)]
+}
+
+// ============================================================================
+// The experiment. The long trajectories stay inside this block; what comes
+// out is what a forecasting centre would publish.
+// ============================================================================
+let (free_score, forecast_score, analysis_score, forcing_track, histogram, reanalysis) = {
+    let nature = simulate(x_climate, F_TRUE)
+    let reports: Array<Float64 like Cycle, Site> = method_for(range<Cycle>) <@> lambda(n) ->
+        nature((Int64(n) : Step)) + SIGMA_OBS * r.normal_at(SEED, 2, 40 * Int64(n), 40) |> compute
+
+    // First guess: the climate of the WRONG model, thirty unrelated states,
+    // each with its own mistaken forcing.
+    let dream = simulate(disturbed_rest(6.5, 4), 6.5)
+    let guess_f = 6.5 + 0.8 * r.normal_at(SEED, 5, 0, 30)
+    let guess: Ensemble = method_for(range<Slot, Mem>) <@> lambda(s, k) ->
+        if s < 40 then dream((400 + 20 * Int64(k) : Step), (Int64(s) : Site)) else guess_f(k) |> compute
+
+    // The same ensemble without and with the observations.
+    let rec free: Array<Float64 like Cycle, Slot, Mem> =
+        match free with
+        | zero -> zero
+        | zero :: s -> zero :: guess
+        | prefix :: n -> prefix :: forecast(prefix(n - 1))
+    let rec analyses: Array<Float64 like Cycle, Slot, Mem> =
+        match analyses with
+        | zero -> zero
+        | zero :: s -> zero :: guess
+        | prefix :: n -> prefix :: {
+            let yobs: ObsRow = method_for(range<Obs>) <@> lambda(o) -> reports(n, (station(Int64(o)) : Site)) |> compute
+            analyse(forecast(prefix(n - 1)), yobs, n)
+        }
+    let forecasts: History = method_for(analyses) <@> forecast |> compute
+
+    // How many draws fall below the outcome: uniform on 0..30 for an ensemble
+    // the truth could be a member of.
+    let ranks = method_for(100..400, range<Site>) <@> lambda(n, i) ->
+        reduce(Int64(forecasts((n : Cycle), (Int64(i) : Slot)) < nature((n + 1 : Step), i)), (+)) |> compute
+
+    let windows = method_for(range<Case>) <@> lambda(c) -> {
+        let n0 = 100 + 36 * Int64(c)
+        let start = analyses((n0 : Cycle))
+        let x = sites_of(start)
+        let dev = method_for(x) <@> centred |> compute
+        // the ensemble's covariance, tapered, on a small floor
+        let b: SiteCov = method_for(range<Site, Site>) <@> lambda(i, j) ->
+            taper(Int64(i), Int64(j)) * sample_cov(dev(i), dev(j)) + 0.01 * Float64(Int64(i) == Int64(j)) |> compute
+        let y: Window = method_for(range<Win>) <@> lambda(t) -> reports((n0 + Int64(t) : Cycle)) |> compute
+        reanalyse(method_for(x) <@> mean |> compute, mean(start((40 : Slot))), b, y, nature((n0 : Step)))
+    } |> compute
+
+    (verify(free, nature, 0), verify(forecasts, nature, 1), verify(analyses, nature, 0),
+     method_for(range<Idx<9>>) <@> lambda(q) -> mean(analyses((50 * Int64(q) : Cycle), (40 : Slot))) |> compute,
+     method_for(range<Bin>) <@> lambda(b) -> reduce(Int64(ranks == Int64(b)), (+), axes = 2) |> compute,
+     windows)
+}
+
+// ============================================================================
+// 6. Climate, from 750 days of the nature run.
+// ============================================================================
+
+/// Third-order comoment of three sites' anomaly series, symmetric in all
+/// three: 11480 stored cells stand for 64000.
+function comoment3(a: T^1, b: T^1, c: T^1) where comm(a, b, c) = mean(a * b * c)
+
+let (balance_forcing, comoment_gap, site_skewness, triad_coskewness) = {
+    let steps = simulate(x_climate, F_TRUE)
+    // Advection moves energy around but creates none, so over any interval
+    //   F * (integral of sum x) = (integral of sum x^2) + change of sum x^2 / 2.
+    // That recovers F from the climate alone (trapezoid rule in time).
+    let total = reduce(steps, (+))
+    let energy = method_for(steps) <@> lambda(row: State) -> 0.5 * prodsum(row, row) |> compute
+    let trapezoid = lambda(q: Array<Float64 like Step>) -> DT * (reduce(q, (+)) - 0.5 * (q(0) + q(3000)))
+    let f_est = (2.0 * trapezoid(energy) + energy(3000) - energy(0)) / trapezoid(total)
+
+    let anomaly = method_for(transpose(steps, [0, 1])) <@> lambda(row) -> row - mean(row) |> compute
+    let third = method_for(anomaly, anomaly, anomaly) <@> comoment3 |> compute
+    // Summed over all 64000 logical cells, the tensor must equal the third
+    // moment of the anomalies' sum: a check on every stored cell's weight.
+    let summed = reduce(transpose(anomaly, [0, 1]), (+))
+    let direct: Float64 = mean(summed ^ 3)
+    let gap = abs(reduce(third, (+), axes = 3) - direct) / abs(direct)
+
+    // the same tensor for anomalies in units of their own standard deviation
+    let scaled = method_for(anomaly) <@> lambda(row) -> row / sqrt(variance(row)) |> compute
+    let standard = method_for(scaled, scaled, scaled) <@> comoment3 |> compute
+    let own = method_for(range<Site>) <@> lambda(i) -> standard(i, i, i) |> compute
+    let triad = method_for(halo<Site, [-1, 0, 1]>) <@> lambda(w) -> standard(w(-1), w(0), w(1)) |> compute
+    (f_est, gap, mean(own), mean(triad))
+}
+
+// ============================================================================
+// The gradient of the 4D-Var cost against central differences of the cost: the
+// one check on the adjoint that shares no differentiated code with it.
+// ============================================================================
+let gradient_gap = {
+    let eps: Float64 = 0.00001
+    let dir: State = r.normal_at(SEED, 6, 0, 40)
+    let path = integrate(x_climate, F_TRUE)
+    let y = path + 1.0 |> compute
+    let no_pull: State = zero |> compute
+    let slope = -prodsum(sweep_back(path, F_TRUE, obs_weight * (y - path)), dir)
+    let cost_at = lambda(h: Float64) -> cost(x_climate + h * dir |> compute, x_climate, no_pull, F_TRUE, y)
+    abs((cost_at(eps) - cost_at(-eps)) / (2.0 * eps) - slope) / abs(slope)
+}
+
+// ============================================================================
+// Verdicts.
+// ============================================================================
+let error_change = method_for(reanalysis) <@> lambda(w: Array<Float64 like Idx<4>>) -> w(1) - w(0) |> compute
+let mean_cost_after = mean(method_for(reanalysis) <@> lambda(w: Array<Float64 like Idx<4>>) -> w(3) |> compute)
+let forcing_learned = mean(method_for(3..9) <@> lambda(q) -> forcing_track((q : Idx<9>)) |> compute)
+
+let adjoint_ok = adjoint_gap < 1.0e-12 && gradient_gap < 1.0e-6
+let volume_ok = abs(lyapunov_sum + 40.0) < 0.05
+let filter_beats_gauges = forecast_score(0) < R_OBS && forecast_score(0) < 0.1 * free_score(0)
+let forcing_ok = abs(forcing_learned - F_TRUE) < 0.2
+let reanalysis_ok = reduce(Int64(error_change < 0.0), (+)) == 8
+// At the minimum the cost of a consistent system averages half the number of
+// observations: 160 per window, so 80.
+let consistent_ok = abs(mean_cost_after - 80.0) < 12.0
+let climate_ok = abs(balance_forcing - F_TRUE) < 0.01 && comoment_gap < 1.0e-10
+// EXPECT: adjoint_ok = true
+// EXPECT: volume_ok = true
+// EXPECT: filter_beats_gauges = true
+// EXPECT: forcing_ok = true
+// EXPECT: reanalysis_ok = true
+// EXPECT: consistent_ok = true
+// EXPECT: climate_ok = true

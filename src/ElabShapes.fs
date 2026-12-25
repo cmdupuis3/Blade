@@ -800,7 +800,7 @@ let rec moduleEnvWith (modules: ModuleDecl list) (depth: int) (decls: Located<De
         match staticsOpt with
         | Some s -> s
         | None ->
-            match resolveStatics decls with
+            match resolveModuleStatics modules decls with
             | Ok (s, _) -> s
             | Error _ -> (match resolveStatics [] with Ok (s, _) -> s | Error e -> Blade.Failure.internalError "elaborator shapes" $"the statics of an empty program do not resolve: {e}")
     // Top-level value binders, by name: the binding and the pattern position it sits at.
@@ -1181,7 +1181,7 @@ let private expandDomainModule (path: string) (prefix: string) (elab: ElabOpFn) 
         let isOwnImport (d: Located<Decl>) = match d.Value with DeclImport ([ p ], _) -> p = path | _ -> false
         let declsNoImport = decls |> List.filter (not << isOwnImport)
         // Fold failures are the type checker's to report; elaboration only needs the successfully folded environment.
-        match resolveStatics declsNoImport with
+        match resolveModuleStatics modules declsNoImport with
         | Error e -> Error $"{path} elaboration: static resolution failed: {e}"
         | Ok (statics, _) ->
             let st = newGenState prefix
@@ -1204,6 +1204,10 @@ let private expandDomainModule (path: string) (prefix: string) (elab: ElabOpFn) 
                         envOff.Value <- Map.add off e envOff.Value
                         e
                 (e, Set.difference aliases off)
+            // (a parameter or a local of a static's name is not that static)
+            let hiding (e: Env) (ps: ParamDecl list) (body: Expr) = 
+                let statics = Blade.Unfold.hideLocalStatics e.Statics ps body
+                if statics.Values.Count = e.Statics.Values.Count then e else { e with Statics = statics; Memo = newShapeMemo () }
             let mapped =
                 declsNoImport |> List.fold (fun acc d ->
                     acc |> Result.bind (fun out ->
@@ -1215,16 +1219,19 @@ let private expandDomainModule (path: string) (prefix: string) (elab: ElabOpFn) 
                             | DeclFunction fd ->
                                 // Parameters are the body's first scope: an annotated array parameter is a shape witness.
                                 let (envD, aliasesD) = current ()
+                                let envD = hiding envD fd.Params fd.Body
                                 let pscope = fd.Params |> List.fold (fun sc p -> bindParam envD sc p.Name p.Type) Map.empty
                                 rewriteOps st envD aliasesD elab pscope fd.Body
                                 |> Result.map (fun b -> DeclFunction { fd with Body = b })
                             | DeclLet binding ->
                                 let (envD, aliasesD) = current ()
+                                let envD = hiding envD [] binding.Value
                                 let r = rewriteOps st envD aliasesD elab Map.empty binding.Value
                                 rebind binding
                                 r |> Result.map (fun v' -> DeclLet { binding with Value = v' })
                             | DeclStatic binding ->
                                 let (envD, aliasesD) = current ()
+                                let envD = hiding envD [] binding.Value
                                 let r = rewriteOps st envD aliasesD elab Map.empty binding.Value
                                 rebind binding
                                 r |> Result.map (fun v' -> DeclStatic { binding with Value = v' })

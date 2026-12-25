@@ -1,0 +1,6 @@
+// TEST: An extent past Int64 is refused, not wrapped to zero (rejects)
+// Gap G619: a literal extent is Int64, the widest there is.
+type Big = Idx<2^64>
+let r = method_for(range<Big>) <@> lambda(i) -> Float64(i) |> compute
+// ERROR: BL4003 @ 2:16-2:20
+// ERROR-CONTAINS: does not fit Int64

@@ -20,8 +20,10 @@
 //     byte.
 //
 // The comparison is only a real regeneration guard because `IcechunkWrite`'s
-// ids are CONTENT-derived and everything below is analytic (no RNG, no clock):
-// the same spec writes the same bytes in any directory, process or machine.
+// ids are CONTENT-derived and everything below is exact arithmetic (no RNG, no
+// clock, no libm call: `diurnal` is a table because `sin` rounds differently on
+// Windows and Linux): the same spec writes the same bytes in any directory,
+// process or machine.
 //
 // THE HISTORY, authored for the notebook's story:
 //
@@ -43,7 +45,6 @@
 // mean(main - v1.0) = -0.5 exactly -- the notebook pins it.
 module Blade.Examples.StationSpec
 
-open System
 open Blade.IcechunkWrite
 
 let nT, nLat, nLon = 24, 10, 12
@@ -55,10 +56,19 @@ let latCoarse = [| for la in 0 .. nLat - 1 -> 30.0 + 0.5 * float la |]
 let latFine   = [| for la in 0 .. nLatFine - 1 -> 30.0 + 0.25 * float la |]
 let lonVals   = [| for lo in 0 .. nLon - 1 -> 100.0 + 0.5 * float lo |]
 
+/// sin(2 pi t / 24) for t = 0 .. 23, the bits the committed store was written with.
+let diurnal =
+    [| 0.0; 0.25881904510252074; 0.49999999999999994; 0.7071067811865475
+       0.8660254037844386; 0.9659258262890683; 1.0; 0.9659258262890683
+       0.8660254037844387; 0.7071067811865476; 0.49999999999999994; 0.258819045102521
+       1.2246467991473532e-16; -0.2588190451025208; -0.4999999999999997; -0.7071067811865471
+       -0.8660254037844385; -0.9659258262890683; -1.0; -0.9659258262890684
+       -0.8660254037844386; -0.7071067811865477; -0.5000000000000004; -0.25881904510252157 |]
+
 /// The "true" field: a lat gradient, a weak lon tilt, a diurnal cycle.
 let baseTemp (latDeg: float) (lonIdx: int) (t: int) =
     20.0 + 0.8 * (latDeg - 30.0) - 0.1 * float lonIdx
-         + 2.0 * sin (2.0 * Math.PI * float t / float nT)
+         + 2.0 * diurnal[t]
 
 /// Row-major (time, lat, lon) cells over a given latitude axis.
 let field (lats: float[]) (bias: bool) : float[] =

@@ -9,6 +9,11 @@ open Blade.CodeGenState
 open Blade.ZarrProvider
 open Blade.Tests.TestHarness
 
+/// The systems the spool has a file layer for (src/cpp/blade_private_spool.hpp).
+let private spoolRuns = OperatingSystem.IsWindows() || OperatingSystem.IsLinux()
+/// The ownership manifest is a Windows file: a nameless Linux file needs none.
+let private manifestBytes = if OperatingSystem.IsWindows() then 128 else 0
+
 let runPrivateSpoolTests (workDirectory: string) : int =
     printHeader "Private statistical-barrier spool (D08)"
     let mutable passed = 0
@@ -82,12 +87,37 @@ let runPrivateSpoolTests (workDirectory: string) : int =
                 File.WriteAllText(Path.Combine(directory,label + ".exit.txt"),string code)
             | Error e -> File.WriteAllText(Path.Combine(directory,label + ".run-error.log"),Blade.Build.BuildFailure.text e)
             verdict
+    /// The runtime header's own protocol test, on the file layer of this system.
+    let protocol () =
+        let label = "D08 runtime protocol (private_spool_tests.cpp)"
+        if not spoolRuns || not Blade.Build.capabilities.Value.HasGpp then
+            skipped <- skipped + 1
+            printfn "  SKIP: %s -- requires a system with a spool file layer and g++" label
+        else
+            let headers = Path.Combine(AppContext.BaseDirectory, "cpp")
+            let exe = Path.Combine(directory, (if OperatingSystem.IsWindows() then "protocol.exe" else "protocol.out"))
+            let root = Path.Combine(directory, "protocol")
+            Directory.CreateDirectory root |> ignore
+            let started (file: string) (args: string list) =
+                let psi = Diagnostics.ProcessStartInfo(file, args, UseShellExecute = false, CreateNoWindow = true,
+                                                       RedirectStandardOutput = true, RedirectStandardError = true)
+                use p = Blade.Nullness.startProcess psi
+                let out, err = Blade.Runtime.readToEndOffPool p.StandardOutput, Blade.Runtime.readToEndOffPool p.StandardError
+                if p.WaitForExit 180000 then p.ExitCode, out.Result + err.Result
+                else
+                    (try p.Kill true with _ -> ())
+                    -1, "timed out\n" + out.Result + err.Result
+            let built, log = started "g++" [ "-std=c++17"; "-O1"; "-I" + headers; Path.Combine(headers, "private_spool_tests.cpp"); "-o"; exe ]
+            if built <> 0 then check label false log
+            else
+                let code, output = started exe [ root ]
+                check label (code = 0 && output.Contains " 0 failed") output
     let inject (setup: string) (cpp: string) =
         "#define BLADE_PRIVATE_SPOOL_TESTING\n" + cpp.Replace(marker, setup + "\n" + marker)
     let nativeCheck (label: string) (cpp: string) (judge: int -> string -> bool) =
-        if not (OperatingSystem.IsWindows()) || not Blade.Build.capabilities.Value.HasGpp then
+        if not spoolRuns || not Blade.Build.capabilities.Value.HasGpp then
             skipped <- skipped + 1
-            printfn "  SKIP: %s -- requires native Windows and g++" label
+            printfn "  SKIP: %s -- requires a system with a spool file layer and g++" label
         else
             match run label cpp with
             | Error e ->
@@ -103,7 +133,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
     let counters (n: int) (cpp: string) =
         let payload = n * 8
         let blocks = n / 2 + (if n % 2 = 0 then 0 else 1)
-        let disk = 72 + payload + 64 * blocks + 64 + 128
+        let disk = 72 + payload + 64 * blocks + 64 + manifestBytes
         let assertion =
             sprintf "const auto __test_stats = ps::counters(); if (__test_stats.payload_written != %dULL || __test_stats.payload_read != %dULL || __test_stats.logical_disk_high_water != %dULL || ps::reserved_disk() != 0) { std::cerr << \"D08_COUNTER_FAILURE\"; std::exit(93); }\n" payload payload disk
         let report =
@@ -123,10 +153,11 @@ let runPrivateSpoolTests (workDirectory: string) : int =
             Environment.SetEnvironmentVariable("BLADE_BLAS", "off")
             setSplitTimingMode false
             setSplitTimingOnlyBinding None
-            if not (OperatingSystem.IsWindows()) then
+            if not spoolRuns then
                 skipped <- skipped + 1
-                printfn "  SKIP: options policy requires this gate's Windows local ASCII root"
+                printfn "  SKIP: the private spool has no file layer on this system"
             else
+                protocol ()
                 let good = fixture "n5" [|1.0;2.0;3.0;4.0;5.0|] (FillFloat 0.0) []
                 let ir = lower (source good)
                 let ordinary = Blade.CodeGen.genSelfContainedProgramFromIR ir "D08_resident" |> fst
@@ -400,7 +431,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
                                             && output.Contains "cleanup_attempted=1")
                 for label, limited in
                     [ ("aggregate_workspace", {policy with TrackedWorkspaceBytes=64UL});
-                      ("serialized_disk", {policy with LogicalDiskBytes=495UL}) ] do
+                      ("serialized_disk", {policy with LogicalDiskBytes=uint64 (367 + manifestBytes)}) ] do
                     nativeCheck ("D08_quota_" + label) (emit limited ir)
                         (fun code output -> code<>0 && output.Contains "BL8016" && resultLine output=None
                                             && output.Contains "cleanup_attempted=0")
@@ -478,11 +509,11 @@ let runPrivateSpoolTests (workDirectory: string) : int =
                     Environment.SetEnvironmentVariable("BLADE_RUN_RECORD", recordPath)
                     nativeCheck "E2_knob_spool" spooled (fun code output -> code = 0 && resultLine output = Some "result = 382.0")
                     Environment.SetEnvironmentVariable("BLADE_RUN_RECORD", savedRecord)
-                    if OperatingSystem.IsWindows() && Blade.Build.capabilities.Value.HasGpp then
+                    if spoolRuns && Blade.Build.capabilities.Value.HasGpp then
                         let json = if File.Exists recordPath then File.ReadAllText recordPath else ""
                         let expected =
                             "\"private_spool\":[{\"site\":\"result\",\"route\":\"spool\",\"cells\":5,\"block_cells\":2,\"blocks\":3,"
-                            + "\"payload_written\":40,\"payload_read\":40,\"logical_disk_high_water\":496,\"reserved_disk\":496,"
+                            + "\"payload_written\":40,\"payload_read\":40,\"logical_disk_high_water\":DISK,\"reserved_disk\":DISK,".Replace("DISK", string (368 + manifestBytes))
                             + "\"grant\":{\"root\":\"" + ownedRoot.Replace("\\", "\\\\") + "\",\"mem\":1048576,\"disk\":1048576}}]"
                         check "E2 run record: the private_spool member carries the disk high water and the grant"
                             (json.Contains expected && json.Contains "\"status\":{\"ok\":true}") json
@@ -491,7 +522,7 @@ let runPrivateSpoolTests (workDirectory: string) : int =
                     Environment.SetEnvironmentVariable("BLADE_RUN_RECORD", residentRecord)
                     nativeCheck "E2_retain_resident" retained (fun code output -> code = 0 && resultLine output = Some "result = 382.0")
                     Environment.SetEnvironmentVariable("BLADE_RUN_RECORD", savedRecord)
-                    if OperatingSystem.IsWindows() && Blade.Build.capabilities.Value.HasGpp then
+                    if spoolRuns && Blade.Build.capabilities.Value.HasGpp then
                         let json = if File.Exists residentRecord then File.ReadAllText residentRecord else ""
                         check "E2 run record: a resident run carries no private_spool member"
                             (json.Length > 0 && not (json.Contains "\"private_spool\":")) json  // the member key; the program NAME is D08_private_spool
@@ -533,6 +564,12 @@ let runPrivateSpoolTests (workDirectory: string) : int =
 /// owned scratch retired.
 let runExternalSortTests (workDirectory: string) : int =
     printHeader "External stable sort (ST14)"
+    // As D08's gate: the spool runs on Windows and Linux.
+    if not spoolRuns then
+        printfn "  SKIP: the private spool has no file layer on this system"
+        printFooter "External stable sort" ["0 passed"; "0 failed"; "1 skipped"]
+        0
+    else
     let mutable passed = 0
     let mutable failed = 0
     let mutable skipped = 0
@@ -574,7 +611,7 @@ let runExternalSortTests (workDirectory: string) : int =
         decided (fun () -> Blade.CodeGen.genSelfContainedProgramFromIRWithOptions {PrivateSpool=Some p} ir "ST14_external_sort" |> fst)
     let marker = "// external-sort v1 (ST14): `perm`"
     let rootEmpty () = Directory.GetFileSystemEntries(ownedRoot).Length = 0
-    let native = OperatingSystem.IsWindows() && Blade.Build.capabilities.Value.HasGpp
+    let native = spoolRuns && Blade.Build.capabilities.Value.HasGpp
     let run (label: string) (cpp: string) =
         let file = Path.Combine(directory, label + ".cpp")
         Blade.CodeGen.deployRuntimeHeaders directory
@@ -585,7 +622,7 @@ let runExternalSortTests (workDirectory: string) : int =
     let nativeCheck (label: string) (cpp: string) (judge: int -> string -> bool) =
         if not native then
             skipped <- skipped + 1
-            printfn "  SKIP: %s -- requires native Windows and g++" label
+            printfn "  SKIP: %s -- requires a system with a spool file layer and g++" label
             None
         else
             match run label cpp with
@@ -745,7 +782,7 @@ let runJoinAggregateNativeTests (workDirectory: string) : int =
     let saved = keys |> List.map (fun k -> k, Environment.GetEnvironmentVariable k)
     let directory = Path.GetFullPath workDirectory
     Directory.CreateDirectory directory |> ignore
-    let native = OperatingSystem.IsWindows() && Blade.Build.capabilities.Value.HasGpp
+    let native = Blade.Build.capabilities.Value.HasGpp
     let sources n (keyKernel: string) (elem: string) (amounts: string * string) (seed: string) =
         String.concat "\n"
             [ sprintf "type LeftRow = Idx<%d>" (fst n)
@@ -800,7 +837,7 @@ let runJoinAggregateNativeTests (workDirectory: string) : int =
                      && (not (label.StartsWith "st15") || (not (on.Contains "big_compact") && off.Contains "big_compact"))) ""
                 if not native then
                     skipped <- skipped + 1
-                    printfn "  SKIP: JA %s native run -- requires native Windows and g++" label
+                    printfn "  SKIP: JA %s native run -- requires g++" label
                 else
                     match run ("JA_" + label + "_on") on, run ("JA_" + label + "_off") off with
                     | Ok (c1, o1), Ok (c2, o2) ->

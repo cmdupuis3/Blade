@@ -324,17 +324,13 @@ let private resolveBinaryFold (st: InterpState) (env: Env) (kernel: IRExpr) : (V
         (fun a b -> Core.applyValue st fv [a; b])
     | _ -> raise (InterpUnsupported "reduce/fold kernel does not resolve to a binary callable")
 
-// Array literal -> dense BladeArray (via ArrayOps.arrayLitFromValues). The
-// top-level element exprs evaluate to Values: scalar leaves for a rank-1
-// literal; VArray rows for a rank>=2 literal (a nested IRArrayLit element
-// goes back through Core.evalExpr -> this hook -> a VArray), packed flat
-// (rank-1) / SNested (rank>=2). Ragged/DepIdx literals gated.
+// Array literal -> dense BladeArray (Core.evalArrayLitNamed, which compares a
+// computed row's lengths with the declared ones). Ragged/DepIdx literals gated.
 
 let private evalArrayLit (st: InterpState) (env: Env) (elems: IRExpr list) (arrType: IRArrayType) : Value =
     if arrType.IndexTypes |> List.exists raggedFamilyOrCompound then
         raise (InterpUnsupported "ragged/depidx array literal (M2.7)")
-    let vals = elems |> List.map (Core.evalExpr st env)
-    VArray (A.arrayLitFromValues arrType vals)
+    Core.evalArrayLitNamed st env "an array literal" elems arrType
 
 // Forward declarations resolved via the recursive block below.
 
@@ -590,6 +586,23 @@ and private applyWrappersToValue (st: InterpState) (env: Env) (staticElem: IRTyp
 /// allocated at the FIRST cell (stageResultElem may need that cell's value);
 /// an empty input allocates from the static or declared type alone.
 and private stageWalk (a: BladeArray) (staticElem: IRType option) (wrappers: IRExpr list) (cellFn: Value -> Value) : BladeArray =
+    match a.Data with
+    | SRagged (rows, lens, offsets) ->
+        // each row has its own length (the inner extent is a placeholder), so the
+        // stage runs row by row; the result keeps the lengths and the grouping
+        let outRows = Array.init rows.Length (fun g ->
+                match A.peelDim a (int64 g) with
+                | VArray row -> stageWalk row staticElem wrappers cellFn
+                | _ -> raise (InterpUnsupported "a stage over a ragged array whose row is no array"))
+        let elemTy =
+            match outRows |> Array.tryFind (fun r -> r.Extents |> Array.forall (fun n -> n > 0L)) with
+            | Some r -> r.ElemType
+            | None -> stageResultElem staticElem wrappers a.ElemType None
+        { ElemType = elemTy
+          IndexTypes = a.IndexTypes
+          Extents = Array.copy a.Extents
+          Data = SRagged (outRows |> Array.map _.Data, Array.copy lens, offsets) }
+    | _ ->
     let rank = a.Extents.Length
     let out : BladeArray option ref = ref None
     let rec walk (level: int) (acc: int64 list) =
@@ -613,19 +626,17 @@ and private stageWalk (a: BladeArray) (staticElem: IRType option) (wrappers: IRE
 
 /// The element type a stage stack stores (applyWrappersToValue,
 /// forceComposeMeth), first source that answers: the STATIC type of the
-/// forced expression (a scalar element type, units included; IR.typeOf types
+/// forced expression (a cell type, units included; IR.typeOf types
 /// a staged node `f <$> c` by f's return type, an alias by its binding's
-/// array type); the declared scalar return type of the LAST kernel applied
+/// array type); the declared cell return type of the LAST kernel applied
 /// (the stack is innermost-first; a composition `IRCompose (k, f)` ends with
 /// f); the kind of the first computed cell when it differs from the input's
 /// (a generic kernel); else the input's element type.
 and private stageResultElem (staticElem: IRType option) (wrappers: IRExpr list) (inputElem: IRType) (firstCell: Value option) : IRType =
-    let isScalarType (t: IRType) =
-        match stripUnits t with
-        | IRTScalar _ | IRTIdxTagged (IRTScalar _, _) -> true
-        | _ -> false
+    // (a tuple or a struct is a cell too, G651: stored under the input's type,
+    // the pair a stage makes of a number was written into a store of numbers)
     match staticElem with
-    | Some s when isScalarType s -> s
+    | Some s when isClosedCellType s -> s
     | _ ->
     // WALKER: spine -- follows IRCompose to the last stage's declared scalar return; default typeOf/resolveKernel or None = "unknown", safe because stageResultElem then falls back to the first cell's kind, then the input's element type
     let rec declaredRet (w: IRExpr) : IRType option =
@@ -633,10 +644,10 @@ and private stageResultElem (staticElem: IRType option) (wrappers: IRExpr list) 
         | IRCompose (_, f) -> declaredRet f
         | _ ->
             match (try Some (typeOf w) with _ -> None) with
-            | Some (FuncElem (_, ret)) when isScalarType ret -> Some ret
+            | Some (FuncElem (_, ret)) when isClosedCellType ret -> Some ret
             | _ ->
                 match resolveKernel w with
-                | Some rk when isScalarType rk.Callable.RetType -> Some rk.Callable.RetType
+                | Some rk when isClosedCellType rk.Callable.RetType -> Some rk.Callable.RetType
                 | _ -> None
     match wrappers |> List.tryLast |> Option.bind declaredRet with
     | Some ret -> ret
@@ -656,14 +667,14 @@ and private stageResultElem (staticElem: IRType option) (wrappers: IRExpr list) 
     | _ -> inputElem
 
 /// The element type of an expression's static IR type, for stageResultElem:
-/// an array type's element, a scalar type itself; None when typeOf cannot
+/// an array type's element, a cell type itself; None when typeOf cannot
 /// answer.
 and private staticElemOf (expr: IRExpr) : IRType option =
     match (try Some (typeOf expr) with _ -> None) with
     | Some t ->
         (match stripUnits t with
          | ArrayElem at -> Some at.ElemType
-         | IRTScalar _ | IRTIdxTagged (IRTScalar _, _) -> Some t
+         | _ when isClosedCellType t -> Some t
          | _ -> None)
     | None -> None
 
@@ -841,6 +852,17 @@ and private forceGuard (st: InterpState) (env: Env) (cond: IRExpr) (body: IRExpr
     let (resolved, innerWrappers, renv) = resolveComp st env body []
     // innermost first: the body's own stages, then the ones around the guard
     let allWrappers = innerWrappers @ wrappers
+    // THE CONDITION IS ONE VALUE, read before the body it selects (G762, the C++
+    // lane's genComputeGuardBinding): folded into the kernel it would be read
+    // once per cell, so where it or the body may write it is evaluated here. A
+    // guard directly under this one is `guard(p && q, c)` (formalism 10.4).
+    let nested = resolved.IsIRGuard
+    if (nested || not cond.IsIRLit) && Core.guardMayWrite renv cond resolved then
+        let p = isNonZero (Core.evalExpr st env cond)
+        match resolved with
+        | IRGuard (q, c) -> forceGuard st renv (if p then q else IRLit (IRLitBool false)) c allWrappers
+        | _ -> forceGuard st env (IRLit (IRLitBool p)) body wrappers
+    else
     match resolved with
     | IRApplyCombinator info0 ->
         // a non-Reynolds kernel takes the stage stack first (the guard's zero
@@ -1069,7 +1091,15 @@ and private materializeComposeApply (st: InterpState) (env: Env) (cinfo: Compose
             // they are on the compiled side.
             let r1 = composeStageInputRank (kernelOf o1)
             let r2 = composeStageInputRank (kernelOf o2)
-            if r1 > 0 || r2 > 0 then
+            // (two scalar stages over a RAGGED array too, gap G628: the walk below
+            // reads one inner extent, and each row has its own)
+            let raggedInput =
+                match a.Data with
+                | SRagged _ -> true
+                | _ -> false
+            if raggedInput && not wrappers.IsEmpty then
+                raise (InterpUnsupported "functor-map wrapper over a ragged pipeline")
+            if r1 > 0 || r2 > 0 || raggedInput then
                 let fail (what: string) : 'a = raise (InterpUnsupported $"staged `>>@` over {what}")
                 let srcAt =
                     match typeOf arrExpr with
@@ -1891,8 +1921,17 @@ and private tryRowPeelMap (info: ApplyInfo) : bool =
 /// placeholder inner extent), so `g(0)`, `reduce(g, +)` and `extents(g)` in
 /// the body all see an ordinary rank-1 row.
 and private materializeRowPeelMap (st: InterpState) (env: Env) (info: ApplyInfo) (wrappers: IRExpr list) : Value =
-    if not (List.isEmpty wrappers) then
-        raise (InterpUnsupported "functor-map wrapper over a row-peel map")
+    // a `<$>` stage is composed into the kernel, as the compiled lane does
+    // before its peel. A kernel that returns a whole ROW is left out: the stage
+    // is a function of one cell.
+    let returnsRow =
+        match info.OutputType with
+        | ArrayElem at ->
+            at.IndexTypes.Length >= 2 && at.IndexTypes |> List.skip 1 |> List.forall (fun ix -> ix.IxKind = IxKPlain)
+        | _ -> false
+    if returnsRow && not wrappers.IsEmpty then
+        raise (InterpUnsupported "functor-map wrapper over a row-peel map of whole rows")
+    let info = applyFunctorWrappers st info wrappers
     let grouped =
         match resolveArraySource st env (info.Arrays[0]) with
         | SReal a -> a
@@ -2243,7 +2282,7 @@ and private materializeCompoundOuterMap (st: InterpState) (env: Env) (info0: App
     let stride = dense |> List.fold (fun n a -> a.Extents |> Array.fold (*) n) cv.TrailingStride
     let count = cv.Cardinality * stride
     st.Cells <- st.Cells + count
-    let results = Array.zeroCreate<Value> (int count)
+    let results = Array.zeroCreate<Value> (A.cellCount count)
     let mutable next = 0
     // Compact-leading ordinal, its trailing coordinates, then the Cartesian
     // coordinates of each dense operand: the C++ nest's storage order.
@@ -2264,7 +2303,7 @@ and private materializeCompoundOuterMap (st: InterpState) (env: Env) (info0: App
     VCompound { cv with ElemType = outAt.ElemType
                         IndexTypes = outAt.IndexTypes
                         TrailingStride = stride
-                        Data = A.storeOfValues outAt.ElemType results }
+                        Data = A.storeOfValues outAt.ElemType results |> A.tabulatedStore outAt.IndexTypes stride }
 
 /// Materialize the compound-value map (see tryCompoundValueMap): the kernel
 /// binds each present cell's VALUE, in compact (rank) order, and the result is
@@ -3424,9 +3463,9 @@ let private materializeVirtual (st: InterpState) (env: Env) (idxTys: IRIndexType
             | _ -> ((match ix.Extent with IRLit (IRLitInt n) -> n | e -> toI64 (Core.evalExpr st env e)), None)
         let data =
             match kind, rangeOff with
-            | VirtualReverse, _ -> SInt (Array.init (int n) (fun i -> n - 1L - int64 i))
-            | VirtualRange _, Some o -> SInt (Array.init (int n) (fun i -> int64 i + o))
-            | VirtualRange _, None -> SInt (Array.init (int n) (fun i -> int64 i))
+            | VirtualReverse, _ -> SInt (Array.init (A.cellCount n) (fun i -> n - 1L - int64 i))
+            | VirtualRange _, Some o -> SInt (Array.init (A.cellCount n) (fun i -> int64 i + o))
+            | VirtualRange _, None -> SInt (Array.init (A.cellCount n) (fun i -> int64 i))
             | RealArray, _ -> raise (InterpUnsupported "materializeVirtual: RealArray")
         VArray (A.mkDenseArray (IRTScalar ETInt64) idxTys [| n |] data)
     | _ -> raise (InterpUnsupported "standalone multi-index virtual array")
@@ -3773,7 +3812,8 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         | Some cv ->
             let bits = A.maskPresence (A.compoundToDense cv) (resolveUnaryKernel st env predExpr)
             let ixs = match typeOf expr with ArrayElem t -> t.IndexTypes | _ -> cv.IndexTypes
-            VCompound { cv with ElemType = IRTScalar ETBool; IndexTypes = ixs; Data = bits.Data }
+            VCompound { cv with ElemType = IRTScalar ETBool; IndexTypes = ixs
+                                Data = A.tabulatedStore ixs cv.TrailingStride bits.Data }
         | _ ->
         let a =
             match forcedHere with

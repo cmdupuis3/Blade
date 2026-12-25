@@ -1,0 +1,13 @@
+// TEST: The tuples of one array literal share their components' widths
+// Gap G630: the elements of a literal are each other's context (formalism 2.4),
+// and a tuple adapts component by component; these were BL3001.
+let x: Int64 = 5000000000
+let y: Float64 = 0.5
+let ts = [(1, 0.1), (x, y)]
+let exact = ts(0)[1] == Float64(0.1)
+// EXPECT: exact = true
+let far = ts(1)[0]
+// EXPECT: far = 5000000000
+let rows = [[(1, 2.0)], [(x, 3.0), (4, 5.0)]]
+let deep = rows(1, 0)[0]
+// EXPECT: deep = 5000000000

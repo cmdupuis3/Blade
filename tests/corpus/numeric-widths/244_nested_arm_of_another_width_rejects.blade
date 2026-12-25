@@ -1,0 +1,8 @@
+// TEST: An inner conditional holding an array of another width is refused (rejects)
+// Gap G647: the literal beside `ys` could widen, `ys` cannot; the inner `if` takes
+// the outer width in every arm or in none.
+let n: Int64 = 1
+let xs: Array<Float64 like Idx<2>> = [7.0, 8.0]
+let ys: Array<Float32 like Idx<2>> = [5.0, 6.0]
+let a = if n > 2 then xs else (if n > 1 then [1.0, 2.0] else ys)
+// ERROR: BL3001

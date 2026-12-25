@@ -1,0 +1,5 @@
+// TEST: a float literal in an arm beside a generic value refuses an integer call (G941) (rejects)
+function pick(x: T, k: Int64) = if k > 0 then x else 0.5
+let n: Int64 = 3
+let r = pick(n, 0)
+// ERROR: BL3019

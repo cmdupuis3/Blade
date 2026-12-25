@@ -1,0 +1,18 @@
+// TEST: A Width-Only Stage In A Chain And A Composition
+// Gap G637: the instance is taken where the stage stands under another stage, in
+// a composition (each generic part of it), and in the `object_for(<$>)` spelling.
+let ts = [(Int64(1), Float64(2.0)), (Int64(3), Float64(4.0))]
+let cells = sort(ts, lambda(p: (Int64, Float64)) -> p[0])
+function twice(p: Tuple<2>) = p[0] + p[0]
+function square(x: T^0) = x * x
+function less(x: Int64) -> Int64 = x - 1
+let chain = square <$> (twice <$> cells) |> compute
+let composed = (twice >> square) <$> cells |> compute
+let mixed = (twice >> less) <$> cells |> compute
+let folded = object_for(<$>) <@> (square, twice, cells) |> compute
+let other = square <$> (sort([Float64(1.5), Float64(0.5)], lambda(x: Float64) -> x)) |> compute
+// EXPECT: chain = [4, 36]
+// EXPECT: composed = [4, 36]
+// EXPECT: mixed = [1, 5]
+// EXPECT: folded = [4, 36]
+// EXPECT: other = [0.25, 2.25]

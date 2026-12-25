@@ -90,7 +90,7 @@ let rec private stmtVarsOf (s: Stmt) : Set<string> =
 /// REVERSE MODE ONLY: forward mode resolves let-bound loop objects at their
 /// APPLICATION sites (`noteLoopBinding`), so the bindings are live there.
 let private dropDeadLoopBindings (stmts: Stmt list) (fin: Expr option) : Stmt list =
-    if errMode.Value <> "grad" then stmts else
+    if not (reverseMode ()) then stmts else
     let seed = match fin with Some e -> allVarsDeep e | None -> Set.empty
     List.foldBack (fun s (acc, used) ->
         match loopPlumbingName s with
@@ -152,7 +152,10 @@ let internal haloGatherPlan (ctx: Ctx) (resolve: string -> Expr option) (value: 
                                      [ { Kind = ExprKind.ExprApp ({ Kind = ExprKind.ExprVar w' }, [ off ]) } ])
                          when w' = w && f <> w && not (Map.containsKey f ctx.Decls) ->
                      (literalOffsetOf off).IsSome
-                 | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, args) when f <> w && not (Map.containsKey f ctx.Decls) ->
+                 // an intrinsic or a cast. A read at a fixed subscript, `x(0)`,
+                 // has a cotangent target the gather does not own.
+                 | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, args)
+                         when f <> w && (liftsOverArrays ctx f || (isTernaryMathIntrinsic f && not (Map.containsKey f ctx.Decls))) ->
                      args |> List.forall ok
                  | ExprKind.ExprApp _ -> false
                  | ExprKind.ExprBinOp (_, op, l, r) -> not (isCombinatorOp op) && ok l && ok r
@@ -194,7 +197,7 @@ let internal expandEagerMap (fname: string) (ctx: Ctx)
                            (loopEnv: Map<string, Expr>)
                            (name: string) (annot: TypeExpr option) (value: Expr)
     : Result<(Stmt list * int list) option, string> =
-    if errMode.Value <> "grad" then Ok None else
+    if not (reverseMode ()) then Ok None else
     // `|> compute` is a materialization barrier with no value content; a
     // deferred binding read by index materializes anyway. Both strip.
     let rec strip (e: Expr) =
@@ -293,13 +296,11 @@ let internal expandEagerMap (fname: string) (ctx: Ctx)
             | _ -> None
         let classify (op: Expr) : Result<MapSlot, string> =
             match op.Kind with
-            | ExprKind.ExprRange [t] ->
-                (match literalIdxExtent ctx t with
-                 | Some n -> Ok { Axes = [n]; Readers = [ fun ixs -> List.head ixs ]; Window = None }
+            | ExprKind.ExprRange ts ->
+                (match ts |> traverseO (literalIdxExtent ctx) with
+                 | Some ns -> Ok { Axes = ns; Readers = ns |> List.mapi (fun k _ -> fun ixs -> List.item k ixs); Window = None }
                  | None ->
                      err fname "reverse mode lowers `range<I>` loops over a literal `Idx<n>` only (v1): a `SymIdx`/`AntisymIdx`/compound range builds a PACKED or masked array (its canonical cells only), whose cells a dense construction loop over the iteration space does not address")
-            | ExprKind.ExprRange _ ->
-                err fname "reverse mode lowers single-index `range<I>` loops only (v1); a multi-index `range<I, J>` is not supported -- spell it as `method_for(range<I>, range<J>)`"
             | ExprKind.ExprVar n ->
                 (match arrayDims n with
                  | Some ds -> Ok { Axes = ds; Readers = [ fun ixs -> syn (ExprApp (v n, ixs)) ]; Window = None }
@@ -448,12 +449,76 @@ let private mapIterDims (ctx: Ctx) (denv: Map<string, int list>) (e: Expr) : int
     | MapApply mv when not mv.Ops.IsEmpty && cellwise mv.Kern ->
         let opDims (op: Expr) =
             match op.Kind with
-            | ExprKind.ExprRange [t] -> literalIdxExtent ctx t |> Option.map (fun n -> [n])
+            | ExprKind.ExprRange ts -> ts |> traverseO (literalIdxExtent ctx)
             | ExprKind.ExprVar n -> Map.tryFind n denv
             | ExprKind.ExprZip ({ Kind = ExprKind.ExprVar n } :: _) -> Map.tryFind n denv
             | _ -> None
         mv.Ops |> List.fold (fun acc op ->
             acc |> Option.bind (fun ds -> opDims op |> Option.map (fun d -> ds @ d))) (Some [])
+    | _ -> None
+
+/// The FULL static dims of every array the body can read by name: the module's
+/// bindings (constant data), overlaid with the parameters, which shadow them.
+let internal visibleDims (ctx: Ctx) (fd: FunctionDecl) : Map<string, int list> =
+    let ofTy (t: TypeExpr option) =
+        t |> Option.bind (fun t ->
+            match arrayLiteralExtents (resolveArrayTy ctx t) with
+            | Some (_, ds) -> Some ds
+            | None -> None)
+    let floatDims (t: TypeExpr option) =
+        t |> Option.bind (fun t ->
+            match arrayLiteralExtents (resolveArrayTy ctx t) with
+            | Some (true, ds) -> Some ds
+            | _ -> None)
+    let moduleDims =
+        ctx.ModuleLets |> Map.toSeq
+        |> Seq.choose (fun (n, ml) ->
+            match floatDims ml.Ty with
+            | Some ds -> Some (n, ds)
+            | None -> staticDimsOf ctx Map.empty ml.Value |> Option.map (fun ds -> (n, ds)))
+        |> Map.ofSeq
+    fd.Params |> List.fold (fun acc p ->
+        match ofTy p.Type with
+        | Some ds -> Map.add p.Name ds acc
+        | None -> Map.remove p.Name acc) moduleDims
+
+/// The static dims of what a call of a module function returns: the declared
+/// ones, else (a generic `-> T^1`, no annotation) those its body computes from
+/// the dims of the arguments. None when neither says; a function met again
+/// inside its own body answers None.
+let rec private callDims (ctx: Ctx) (within: Set<string>) (denv: Map<string, int list>) (e: Expr) : int list option =
+    match e.Kind with
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, args) when Map.containsKey f ctx.Decls && not (Set.contains f within) ->
+        let fd = ctx.Decls[f]
+        let literalDims (t: TypeExpr option) =
+            t |> Option.bind (fun t -> arrayLiteralExtents (resolveArrayTy ctx t)) |> Option.map snd
+        match literalDims fd.ReturnType with
+        | Some ds -> Some ds
+        | None when args.Length <> fd.Params.Length -> None
+        | None ->
+            let dimsOf env x =
+                staticDimsOf ctx env x
+                |> Option.orElseWith (fun () -> mapIterDims ctx env x)
+                |> Option.orElseWith (fun () -> callDims ctx (Set.add f within) env x)
+            let env0 =
+                List.zip fd.Params args |> List.fold (fun env (p, a) ->
+                    match literalDims p.Type |> Option.orElseWith (fun () -> dimsOf denv a) with
+                    | Some ds -> Map.add p.Name ds env
+                    | None -> Map.remove p.Name env) (visibleDims ctx fd)
+            let rec body env (x: Expr) =
+                match x.Kind with
+                | ExprKind.ExprBlock (stmts, Some fin) ->
+                    let env' =
+                        stmts |> List.fold (fun env s ->
+                            match (match s with StmtSpanned (i, _) -> i | s -> s) with
+                            | StmtLet { Pattern = { Kind = PatternKind.PatVar n }; Type = t; Value = value } ->
+                                (match literalDims t |> Option.orElseWith (fun () -> body env value) with
+                                 | Some ds -> Map.add n ds env
+                                 | None -> Map.remove n env)
+                            | _ -> env) env
+                    body env' fin
+                | _ -> dimsOf env x
+            body env0 fd.Body
     | _ -> None
 
 /// Lower a PARTIAL additive fold bound by a `let` --
@@ -531,6 +596,192 @@ let internal expandPartialFold (fname: string) (ctx: Ctx) (dimsOf: string -> int
                 Some (bufLet :: loops, resDims)))
         | _ -> Ok None
     | _ -> Ok None
+
+/// The names the body can read that are bound to an array: the module's (by
+/// annotation or by value) and the parameters declared as one.
+let internal visibleArrays (ctx: Ctx) (fd: FunctionDecl) : Set<string> =
+    let rec settle (known: Set<string>) =
+        let next =
+            ctx.ModuleLets |> Map.fold (fun acc n ml ->
+                match ml.Ty with
+                | Some t -> if isArrayTy ctx t then Set.add n acc else acc
+                | None -> if producesArray ctx Map.empty known ml.Value then Set.add n acc else acc) known
+        if Set.count next = Set.count known then known else settle next
+    fd.Params |> List.fold (fun acc p ->
+        if p.Type |> Option.exists (isArrayTy ctx) then Set.add p.Name acc else Set.remove p.Name acc)
+        (settle Set.empty)
+
+/// Name the array operands the later rules read BY NAME. The rules for a map,
+/// a fold, `gram` or a solve take a named array, and an array written as
+/// lifted arithmetic is read cell by cell (GradExpand.liftedCell), which a
+/// combinator inside it does not offer. So:
+///
+///     reduce(x * x, (+))              ->  let t = x * x;  reduce(t, (+))
+///     2.0 * (method_for(..) <@> k)    ->  let t = method_for(..) <@> k |> compute;  2.0 * t
+///     x [*] y                         ->  method_for(x, y) <@> lambda(a, b) -> a * b |> compute
+///
+/// Every binding goes directly in front of the statement that reads it, and
+/// the walk enters no lambda, branch, guard or short-circuiting operand, so
+/// nothing is computed that was not computed before.
+let private nameArrayOperands (ctx: Ctx) (dims0: Map<string, int list>) (arrays0: Set<string>)
+                              (stmts: Stmt list) (fin: Expr option) : Stmt list * Expr option =
+    let mutable arrays = arrays0
+    let mutable dims = dims0
+    let isArr e = producesArray ctx dims arrays e
+    let note (n: string) (annot: TypeExpr option) (e: Expr) =
+        if (match annot with Some t -> isArrayTy ctx t | None -> isArr e) then arrays <- Set.add n arrays
+        let known =
+            match annot |> Option.bind (fun t -> arrayLiteralExtents (resolveArrayTy ctx t)) with
+            | Some (_, ds) -> Some ds
+            | None ->
+                staticDimsOf ctx dims e
+                |> Option.orElseWith (fun () -> mapIterDims ctx dims e)
+                |> Option.orElseWith (fun () -> callDims ctx Set.empty dims e)
+        match known with
+        | Some ds -> dims <- Map.add n ds dims
+        | None -> ()
+    let bind (e: Expr) : Stmt list * Expr =
+        let n = fresh ctx "__aw"
+        note n None e
+        ([ StmtLet { Mutability = BindLet; Pattern = synPat (PatVar n); Type = None; Value = e } ], inheritSpan e (ExprVar n))
+    let rec strip (e: Expr) =
+        match e.Kind with
+        | ExprKind.ExprCompute i | ExprKind.ExprPure i | ExprKind.ExprTyped (i, _) -> strip i
+        | _ -> e
+    let isMap (e: Expr) = match (strip e).Kind with ExprKind.ExprBinOp (_, OpApply, _, _) -> true | _ -> false
+    let isCall (e: Expr) =
+        match (strip e).Kind with
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, _) -> Map.containsKey f ctx.Decls && isArr e
+        | _ -> false
+    // `Float64([0.1, 0.2])` reads its literals at the cast's width, so the two
+    // are named as one.
+    let isCastLiteral (e: Expr) =
+        match (strip e).Kind with
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, [ x ]) when (Blade.Types.castTargetOf f).IsSome && not (Map.containsKey f ctx.Decls) ->
+            (match (strip x).Kind with ExprKind.ExprArrayLit _ -> true | _ -> false)
+        | _ -> false
+    let forced (e: Expr) =
+        match e.Kind with
+        | ExprKind.ExprCompute _ -> e
+        | _ when isMap e -> inheritSpan e (ExprCompute e)
+        | _ -> e
+    let rec value (e: Expr) : Stmt list * Expr =
+        let re k = inheritSpan e k
+        let one f mk x = let (p, x') = f x in (p, re (mk x'))
+        let two f mk x y = let (p, x') = f x in let (q, y') = f y in (p @ q, re (mk x' y'))
+        let many f mk xs = let rs = List.map f xs in (List.collect fst rs, re (mk (List.map snd rs)))
+        match e.Kind with
+        // a fold with `axes`, or of a rank >= 2 array, is lowered as the whole
+        // initializer of a `let`
+        | ExprKind.ExprReduce (_, _, _, axes) ->
+            let (p, r) = fold e
+            let wide =
+                match r.Kind with
+                | ExprKind.ExprReduce (src, _, _, _) -> (match staticDimsOf ctx dims src with Some ds -> ds.Length > 1 | None -> false)
+                | _ -> false
+            if wide || axes.IsSome then (let (b, n) = bind r in (p @ b, n)) else (p, r)
+        | ExprKind.ExprBinOp (_, (OpAnd | OpOr), _, _) -> ([], e)
+        | _ when isCastLiteral e -> ([], e)
+        | ExprKind.ExprBinOp (Outer, (LiftedOp as op), l, r) when isArr l && isArr r ->
+            let (p, l') = name l
+            let (q, r') = name r
+            let ps = [ for _ in 1 .. 2 -> fresh ctx "__ob" ]
+            let kern =
+                syn (ExprLambda (ps |> List.map (fun n -> { Name = n; Type = None; Default = None; NameSpan = noSpan }), None,
+                                 re (ExprBinOp (Elementwise, op, v ps[0], v ps[1]))))
+            (p @ q, re (ExprCompute (re (ExprBinOp (Elementwise, OpApply, syn (ExprMethodFor [ l'; r' ]), kern)))))
+        | ExprKind.ExprBinOp (m, (LiftedOp as op), l, r) -> two cellOperand (fun a b -> ExprBinOp (m, op, a, b)) l r
+        | ExprKind.ExprUnaryOp (op, x) -> one cellOperand (fun a -> ExprUnaryOp (op, a)) x
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f } as head, args) when f = "__math_lu" || isLuSolveName f ->
+            many operand (fun args' -> ExprApp (head, args')) args
+        // a literal handed to a function takes its element type from the
+        // parameter; the inliner writes that type, a name here would lose it
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f } as head, args) when Map.containsKey f ctx.Decls ->
+            let arg (x: Expr) = match (strip x).Kind with ExprKind.ExprArrayLit _ -> value x | _ -> cellOperand x
+            many arg (fun args' -> ExprApp (head, args')) args
+        | ExprKind.ExprApp (head, args) -> many cellOperand (fun args' -> ExprApp (head, args')) args
+        | ExprKind.ExprMethodFor ops -> many operand ExprMethodFor ops
+        | ExprKind.ExprZip es -> many operand ExprZip es
+        | ExprKind.ExprBinOp (m, OpApply, lo, rhs) ->
+            let (p, lo') = value lo
+            let (q, rhs') =
+                match rhs.Kind with
+                | ExprKind.ExprTuple es -> many operand ExprTuple es
+                | _ -> operand rhs
+            (p @ q, re (ExprBinOp (m, OpApply, lo', rhs')))
+        // `compute` of a call has nothing left to force, and hides the call
+        // from the inliner
+        | ExprKind.ExprCompute x when isCall x -> value x
+        | ExprKind.ExprCompute x -> one value ExprCompute x
+        | ExprKind.ExprPure x -> one value ExprPure x
+        | ExprKind.ExprTyped (x, t) -> one value (fun a -> ExprTyped (a, t)) x
+        | ExprKind.ExprTranspose (x, a, b) -> one value (fun y -> ExprTranspose (y, a, b)) x
+        | ExprKind.ExprStack es -> many cellOperand ExprStack es
+        | ExprKind.ExprSequence es -> many cellOperand ExprSequence es
+        | ExprKind.ExprJoin (es, d) -> many cellOperand (fun es' -> ExprJoin (es', d)) es
+        | ExprKind.ExprArrayLit es -> many value ExprArrayLit es
+        | ExprKind.ExprTuple es -> many value ExprTuple es
+        | ExprKind.ExprGram (a, b) -> two operand (fun x y -> ExprGram (x, y)) a b
+        | ExprKind.ExprGramApply (a, b, x) ->
+            many operand (function [ a'; b'; x' ] -> ExprGramApply (a', b', x') | _ -> e.Kind) [ a; b; x ]
+        | ExprKind.ExprSort (a, k) -> one operand (fun a' -> ExprSort (a', k)) a
+        | _ -> ([], e)
+    and fold (e: Expr) : Stmt list * Expr =
+        match e.Kind with
+        | ExprKind.ExprReduce (src, k, init, axes) ->
+            let (p, src') = foldSource src
+            let (q, init') = match init with Some i -> (let (q, i') = value i in (q, Some i')) | None -> ([], None)
+            (p @ q, inheritSpan e (ExprReduce (src', k, init', axes)))
+        | _ -> value e
+    /// An operand of lifted arithmetic: what `liftedCell` reads by cell stays,
+    /// any other array is named.
+    and cellOperand (e: Expr) : Stmt list * Expr =
+        let (p, e') = value e
+        let stays =
+            match (strip e').Kind with
+            | ExprKind.ExprVar _ | ExprKind.ExprExtents _ | ExprKind.ExprGroupBucket _ -> true
+            | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, _) when Set.contains n arrays -> true
+            | _ when isCastLiteral e' -> false
+            | _ -> not (isArr e') || isLiftedArray ctx dims arrays e'
+        if stays then (p, e') else (let (b, n) = bind (forced e') in (p @ b, n))
+    /// An operand a rule reads by name: arithmetic, a call and an outer
+    /// operator are named; any other form keeps the rule's own answer.
+    and operand (e: Expr) : Stmt list * Expr =
+        let outer = match (strip e).Kind with ExprKind.ExprBinOp (Outer, LiftedOp, _, _) -> true | _ -> false
+        let (p, e') = value e
+        if outer || isCall e' || isLiftedArray ctx dims arrays e' then
+            (let (b, n) = bind (forced e') in (p @ b, n))
+        else (p, e')
+    and foldSource (e: Expr) : Stmt list * Expr =
+        let (p, e') = operand e
+        if isMap e' then (let (b, n) = bind (forced e') in (p @ b, n)) else (p, e')
+    and name (e: Expr) : Stmt list * Expr =
+        let (p, e') = value e
+        match e'.Kind with
+        | ExprKind.ExprVar _ -> (p, e')
+        | _ -> (let (b, n) = bind (forced e') in (p @ b, n))
+    let rec stmt (s: Stmt) : Stmt list =
+        match s with
+        | StmtSpanned (inner, sp) ->
+            (match List.rev (stmt inner) with
+             | last :: pre -> List.rev (StmtSpanned (last, sp) :: pre)
+             | [] -> [])
+        | StmtLet ({ Pattern = { Kind = PatternKind.PatVar n } } as b) ->
+            let (p, x) = fold b.Value
+            note n b.Type x
+            p @ [ StmtLet { b with Value = x } ]
+        | StmtLet b -> (let (p, x) = value b.Value in p @ [ StmtLet { b with Value = x } ])
+        | StmtExpr ({ Kind = ExprKind.ExprAssign (l, r) } as e) ->
+            (let (p, r') = value r in p @ [ StmtExpr (inheritSpan e (ExprAssign (l, r'))) ])
+        | StmtAssign (l, op, r) -> (let (p, r') = value r in p @ [ StmtAssign (l, op, r') ])
+        | StmtForIn (i, rng, body) -> [ StmtForIn (i, rng, List.collect stmt body) ]
+        | StmtExpr _ -> [ s ]
+    let stmts' = List.collect stmt stmts
+    match fin with
+    // vjp seeds a buffer, and only a named array has one: arithmetic or a map
+    // returned as it stands is named here
+    | Some fe -> (let (p, fe') = (if errMode.Value = "vjp" then foldSource fe else value fe) in (stmts' @ p, Some fe'))
+    | None -> (stmts', None)
 
 /// The pre-pass proper: rewrite one function body's statements, expanding
 /// recursive-array lets and hoisting reduces, threading an extent env so
@@ -657,31 +908,8 @@ let internal preNormalizeBody (fname: string) (ctx: Ctx) (fd0: FunctionDecl) : R
         collect Set.empty stmts0
     // FULL static dims per named array, for the eager-map lowering: it sizes
     // a construction buffer and bounds its loops, where the extent env above
-    // needs only the leading axis. Seeded from the module bindings (constant
-    // data a kernel may read or iterate) and overlaid with the parameters,
-    // which shadow them.
-    let paramDims =
-        fd.Params |> List.choose (fun p ->
-            match p.Type with
-            | Some t -> (match arrayLiteralExtents (resolveArrayTy ctx t) with
-                         | Some (true, ds) -> Some (p.Name, ds)
-                         | _ -> None)
-            | None -> None)
-        |> Map.ofList
-    let initDims =
-        let moduleDims =
-            ctx.ModuleLets |> Map.toSeq
-            |> Seq.choose (fun (n, ml) ->
-                let byAnn =
-                    ml.Ty |> Option.bind (fun t ->
-                        match arrayLiteralExtents (resolveArrayTy ctx t) with
-                        | Some (true, ds) -> Some ds
-                        | _ -> None)
-                match byAnn with
-                | Some ds -> Some (n, ds)
-                | None -> staticDimsOf ctx Map.empty ml.Value |> Option.map (fun ds -> (n, ds)))
-            |> Map.ofSeq
-        paramDims |> Map.fold (fun acc n ds -> Map.add n ds acc) moduleDims
+    // needs only the leading axis.
+    let initDims = visibleDims ctx fd
     // (extent env, dims env, let-bound loop objects / kernel lambdas)
     let rec goStmts (st0: Map<string, int> * Map<string, int list> * Map<string, Expr>) (ss: Stmt list)
         : Result<(Map<string, int> * Map<string, int list> * Map<string, Expr>) * Stmt list, string> =
@@ -728,7 +956,7 @@ let internal preNormalizeBody (fname: string) (ctx: Ctx) (fd0: FunctionDecl) : R
                 // been rewritten away, so a shape the lowering declined still
                 // meets the combinator refusal it met before.
                 | StmtLet ({ Pattern = { Kind = PatternKind.PatVar nm } } as b)
-                        when errMode.Value = "grad" && (loopPlumbingName s).IsSome ->
+                        when reverseMode () && (loopPlumbingName s).IsSome ->
                     Ok ((env, Map.remove nm denv, Map.add nm b.Value loopEnv), outp @ [s])
                 | StmtLet ({ Pattern = { Kind = PatternKind.PatVar nm } } as b) ->
                     noNestedSort $"the initializer of '{nm}'" b.Value |> Result.bind (fun () ->
@@ -742,27 +970,31 @@ let internal preNormalizeBody (fname: string) (ctx: Ctx) (fd0: FunctionDecl) : R
                                 match b.Type with
                                 | Some t -> arrayLiteralExtents (resolveArrayTy ctx t)
                                 | None -> None
-                            let env' =
-                                let byAnnLead = match byAnn with Some (true, [n]) -> Some n | _ -> None
-                                let byLit = staticExtentOf ctx env value'
-                                match (match byAnnLead with Some _ -> byAnnLead | None -> byLit) with
-                                | Some cnt -> Map.add nm cnt env
-                                | None -> env
                             let denv0, loopEnv' = rebound nm
                             // Forward mode keeps an eager map as a loop object,
-                            // so its dims come from the iteration space (the
-                            // partial-fold lowering reads them); reverse mode
-                            // lowered every map it can before reaching here.
-                            let denv' =
-                                match (match byAnn with
-                                       | Some (true, ds) -> Some ds
-                                       | _ ->
-                                           match staticDimsOf ctx denv0 value' with
-                                           | Some ds -> Some ds
-                                           | None when errMode.Value = "jvp" -> mapIterDims ctx denv0 value'
-                                           | None -> None) with
-                                | Some ds -> Map.add nm ds denv0
-                                | None -> denv0
+                            // so its dims come from the iteration space; reverse
+                            // mode lowered every map it can before reaching here.
+                            let dims =
+                                match byAnn with
+                                | Some (true, ds) -> Some ds
+                                | _ ->
+                                    match staticDimsOf ctx denv0 value' with
+                                    | Some ds -> Some ds
+                                    | None ->
+                                    match callDims ctx Set.empty denv0 value' with
+                                    | Some ds -> Some ds
+                                    | None -> if reverseMode () then None else mapIterDims ctx denv0 value'
+                            let denv' = match dims with Some ds -> Map.add nm ds denv0 | None -> denv0
+                            // The fold's bound is the leading extent, whichever
+                            // table knows it (G833: an unannotated map's is its
+                            // iteration space, which only the dims table read).
+                            let env' =
+                                match dims with
+                                | Some (n :: _) -> Map.add nm n env
+                                | _ ->
+                                    match staticExtentOf ctx env value' with
+                                    | Some cnt -> Map.add nm cnt env
+                                    | None -> env
                             ((env', denv', loopEnv'), outp @ pre @ [StmtLet { b with Value = value' }]))
                     expandEagerMap fname ctx env denv loopEnv nm b.Type b.Value
                     |> Result.bind (fun mapped ->
@@ -806,16 +1038,53 @@ let internal preNormalizeBody (fname: string) (ctx: Ctx) (fd0: FunctionDecl) : R
                         ((env, denv, loopEnv), outp @ [StmtForIn (var, range, body')]))
                 | StmtSpanned _ -> Ok ((env, denv, loopEnv), outp @ [s])))
             (Ok (st0, []))
+    // Sorts were located in the body as written; naming the operands of the
+    // arithmetic around them moves none of them.
+    let stmts1, finalOpt1 = nameArrayOperands ctx initDims (visibleArrays ctx fd) stmts0 finalOpt
     unitLetCheck
-    |> Result.bind (fun () -> goStmts (paramExtents, initDims, Map.empty) stmts0)
+    |> Result.bind (fun () -> goStmts (paramExtents, initDims, Map.empty) stmts1)
     |> Result.bind (fun ((env, denvEnd, _), stmts') ->
-        match finalOpt with
+        match finalOpt1 with
         | Some fe ->
             noNestedSort "the returned expression" fe |> Result.bind (fun () ->
             hoistReduces fname ctx env denvEnd fe |> Result.map (fun (pre, fe') ->
                 inheritSpan fd.Body (ExprBlock (dropDeadLoopBindings (stmts' @ pre) (Some fe'), Some fe'))))
         | None ->
             Ok (inheritSpan fd.Body (ExprBlock (dropDeadLoopBindings stmts' None, None))))
+
+/// A STORE'S SUBSCRIPTS RUN ONCE (gap G799 (b)). The sweeps name a store's target several
+/// times, and the parsed form of `a(nx()) += v` names it twice, so a subscript that calls a
+/// function which writes module state moved that state again and read one cell and wrote
+/// another. Such a subscript is bound to a let ahead of the store, in written order; in a
+/// plain `a(nx()) = v` whose value calls too, the value is bound first. Any other subscript
+/// (a loop variable, an index array's cell, a pure call) stays as it was written.
+let rec internal subscriptsOnce (ctx: Ctx) (stmts: NStmt list) : NStmt list =
+    let rec reachesState (seen: Set<string>) (name: string) : bool =
+        ctx.ModuleMuts.Contains name
+        || (not (seen.Contains name)
+            && (match Map.tryFind name ctx.Decls with
+                | Some fd -> allVarsDeep fd.Body |> Set.exists (reachesState (seen.Add name))
+                | None -> false))
+    let callsWriter (e: Expr) =
+        allVarsDeep e |> Set.exists (fun n -> ctx.Decls.ContainsKey n && reachesState Set.empty n)
+    let bind (prefix: string) (e: Expr) =
+        let name = fresh ctx prefix
+        (NLet (name, false, e), inheritSpan e (ExprVar name))
+    stmts |> List.collect (fun s ->
+        match s with
+        | NAssign ({ Kind = ExprKind.ExprApp (target, subs) } as lhs, rhs) when subs |> List.exists callsWriter ->
+            let parts = subs |> List.map (fun x -> if callsWriter x then (let (l, x') = bind "__sub" x in ([ l ], x')) else ([], x))
+            let lets = parts |> List.collect fst
+            let lhs' = { lhs with Kind = ExprKind.ExprApp (target, parts |> List.map snd) }
+            (match rhs.Kind with
+             | ExprKind.ExprBinOp (mode, op, read, v) when read = lhs ->
+                 lets @ [ NAssign (lhs', { rhs with Kind = ExprKind.ExprBinOp (mode, op, lhs', v) }) ]
+             | _ when callsWriter rhs ->
+                 let (valueLet, value) = bind "__val" rhs
+                 valueLet :: lets @ [ NAssign (lhs', value) ]
+             | _ -> lets @ [ NAssign (lhs', rhs) ])
+        | NFor (var, lo, hi, body) -> [ NFor (var, lo, hi, subscriptsOnce ctx body) ]
+        | s -> [ s ])
 
 /// How deep call substitution may nest before the transform gives up. One
 /// constant for BOTH inliners -- `normalizeBody`'s statement-level one and
@@ -1081,6 +1350,7 @@ and internal normalizeBodyUncached (fname: string) (ctx: Ctx) (depth: int) (fd: 
     let written = ResizeArray<string * TypeExpr option>()
     let declared = System.Collections.Generic.Dictionary<string, TypeExpr>()
     convertBody fname (fun n ty -> written.Add (n, ty)) body' |> Result.bind (fun (stmts, finalE) ->
+    let stmts = subscriptsOnce ctx stmts
     // hoist calls inside the final expression too
     hoistCalls fname ctx finalE |> Result.bind (fun (finalHoist, finalE') ->
     let rec normStmts (ss: NStmt list) : Result<NStmt list, string> =
@@ -1300,9 +1570,32 @@ let internal binaryDerivRule (name: string) (a: Expr) (b: Expr) : Expr * Expr =
 
 // Taint analysis
 
+/// The static dims of every named array of a normalized body: what `seed`
+/// knows of the parameters and the module, then the locals in order, those of
+/// a loop body included. A let whose initializer does not say has the extents
+/// its annotation gives.
+let rec internal dimsOfStmts (fname: string) (ctx: Ctx) (seed: Map<string, int list>) (stmts: NStmt list) : Map<string, int list> =
+    stmts |> List.fold (fun m st ->
+        match st with
+        | NLet (n, _, value) ->
+            let ds =
+                match staticDimsOf ctx m value with
+                | Some ds -> Some ds
+                | None ->
+                    let byMap = if reverseMode () then None else mapIterDims ctx m value
+                    byMap |> Option.orElseWith (fun () ->
+                        letArrayAnnotation ctx fname n
+                        |> Option.bind (fun t -> arrayLiteralExtents (resolveArrayTy ctx t))
+                        |> Option.map snd)
+            (match ds with Some ds -> Map.add n ds m | None -> m)
+        | NFor (_, _, _, body) -> dimsOfStmts fname ctx m body
+        | NAssign _ -> m) seed
+
 /// Variables carrying differentiable (Float) dataflow, and which of those
-/// are arrays. Two passes for loop-carried taint.
+/// are arrays (`arrayParams` seeds them with the parameters' and the module's
+/// arrays). Two passes for loop-carried taint.
 let internal analyze (fname: string) (ctx: Ctx)
+                    (dims: Map<string, int list>)
                     (diffParams: Set<string>) (arrayParams: Set<string>)
                     (stmts: NStmt list) (finalE: Expr)
     : Result<Set<string> * Set<string>, string> =
@@ -1338,7 +1631,9 @@ let internal analyze (fname: string) (ctx: Ctx)
                  // C1: a local bound to a linear combinator is an array
                  // if the form produces one -- without this its element
                  // reads would silently yield no tangent.
-                 | _ when producesArray arrays value -> arrays <- Set.add name arrays
+                 | _ when producesArray ctx dims arrays value -> arrays <- Set.add name arrays
+                 // `let y: A = s` fills an array with a number
+                 | _ when (letArrayAnnotation ctx fname name).IsSome -> arrays <- Set.add name arrays
                  | _ -> ())
                 // FLOAT array literals are differentiable carriers even
                 // before any diff flow reaches them (their cotangents

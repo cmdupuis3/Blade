@@ -44,7 +44,10 @@
 //   spelling at top level: corpus functions/168, Float32 n = 3).
 //   For n < W there is no vector at all and the result IS the serial chain
 //   from +0 of rounded products -- for n >= 1 the plain left fold
-//   ((p0 + p1) + p2) ..., bit for bit.
+//   ((p0 + p1) + p2) ..., bit for bit. The same holds for W <= n < 2W: the one
+//   vector goes to accumulator 0, whose lanes then fold ascending (`chain`,
+//   below, says why no bit differs), so a fold of a KNOWN length n < 2W is
+//   emitted as `chain<T, n>`, that serial chain inline (BLADE_SHORT_FOLDS).
 //
 // The scalar model of that tree is `blade_fold::model::` (B scalar chains, the
 // same combine order, the same step rule); the vector forms are
@@ -73,12 +76,34 @@
 
 // BLADE_FOLD_ROUND(v): force `v` (a scalar or a 32-byte vector) to be a
 // finished, rounded value, so no FMA can absorb the multiply that produced it.
-// Only needed where the target HAS fused multiply-add (`__FMA__`, which also
-// implies the AVX registers the "x" constraint names for a 32-byte vector);
-// without FMA nothing can fuse and the barrier is a no-op. GCC and clang only
-// (MSVC does not contract by default).
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__FMA__) && (defined(__x86_64__) || defined(__i386__))
+// GCC and clang only (MSVC does not contract by default), by target:
+//   x86      only with `__FMA__` (which also implies the AVX registers the "x"
+//            constraint names for a 32-byte vector); without it nothing can
+//            fuse and the barrier is a no-op.
+//   AArch64  always: fused multiply-add is in the base instruction set, and no
+//            macro says so. Its registers hold 16 bytes, so `v` is a scalar or
+//            one half of a vector (detail::halves).
+//   others   through memory ("m"): slower, but right on a target nobody has
+//            listed here, where a no-op would silently let products fuse.
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#if defined(__FMA__)
 #define BLADE_FOLD_ROUND(v) __asm__("" : "+x"(v))
+#else
+#define BLADE_FOLD_ROUND(v) ((void)0)
+#endif
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+namespace blade_fold {
+struct rounded {
+    template <typename V>
+    __attribute__((always_inline)) static inline void in_place(V& v) {
+        static_assert(sizeof(V) <= 16, "BLADE_FOLD_ROUND: one register");
+        __asm__("" : "+w"(v));
+    }
+};
+} // namespace blade_fold
+#define BLADE_FOLD_ROUND(v) (::blade_fold::rounded::in_place(v))
+#elif defined(__GNUC__) || defined(__clang__)
+#define BLADE_FOLD_ROUND(v) __asm__("" : "+m"(v))
 #else
 #define BLADE_FOLD_ROUND(v) ((void)0)
 #endif
@@ -259,6 +284,40 @@ template <typename T, int K> struct lane_block { static constexpr size_t value =
 
 namespace detail {
 
+#if defined(__aarch64__)
+// The 32-byte vector as two 16-byte registers, spelled out: g++ keeps a
+// 32-byte vector_size value in memory on a 16-byte target, so every step of
+// every accumulator would go through the stack. Same lanes, same arithmetic.
+template <typename T>
+struct halves {
+    typedef T half __attribute__((vector_size(16)));
+    half lo, hi;
+    __attribute__((always_inline)) friend inline halves operator+(halves x, halves y) { return { x.lo + y.lo, x.hi + y.hi }; }
+    __attribute__((always_inline)) friend inline halves operator*(halves x, halves y) { return { x.lo * y.lo, x.hi * y.hi }; }
+};
+template <typename T> struct vec { typedef halves<T> type; };
+
+template <typename T>
+__attribute__((always_inline)) inline halves<T> load(const T* p) {
+    halves<T> v;
+    std::memcpy(&v.lo, p, 16);
+    std::memcpy(&v.hi, p + 16 / sizeof(T), 16);
+    return v;
+}
+
+template <typename T>
+__attribute__((always_inline)) inline halves<T> zero() {
+    return { typename halves<T>::half{}, typename halves<T>::half{} };
+}
+
+template <typename T>
+__attribute__((always_inline)) inline halves<T> madd(halves<T> x, halves<T> y, halves<T> acc) {
+    halves<T> p = x * y;
+    BLADE_FOLD_ROUND(p.lo);
+    BLADE_FOLD_ROUND(p.hi);
+    return acc + p;
+}
+#else
 template <typename T> struct vec;
 template <> struct vec<double> { typedef double type __attribute__((vector_size(32))); };
 template <> struct vec<float>  { typedef float  type __attribute__((vector_size(32))); };
@@ -286,6 +345,7 @@ __attribute__((always_inline)) inline V madd(V x, V y, V acc) {
     BLADE_FOLD_ROUND(p);
     return acc + p;
 }
+#endif
 
 /// The lane-tree skeleton. `vstep(acc, i)` is one vector step (acc + e(i ..
 /// i + W - 1) as the build contracts it), `sstep(acc, i)` the scalar step for
@@ -513,6 +573,82 @@ template <typename T, int K> inline void feed_sum(lane_state<T, K>& s, const T* 
 template <typename T, int K> inline T finish_sum(const lane_state<T, K>& s, const T* t, size_t rem) { return model::finish_sum<T, K>(s, t, rem); }
 
 #endif
+
+// ---------------------------------------------------------------------------
+// THE SHORT FORM (ledger G678): the fold of a length N known at compile time,
+// 1 <= N < 2W (8 cells of double, 16 of float), as the ascending chain from +0,
+// inlined at the call site: no call, no vector accumulator to clear or merge.
+//
+// SAME BITS as `sum` / `dot` / `sq` / `dot3` <T, K>(.., N), for K = 4 and 8:
+//   * N < W: the routine runs its scalar tail alone, r = +0 then r = r + e(i),
+//     which is this loop.
+//   * W <= N < 2W: no whole block of B = K * W remains, and exactly ONE vector:
+//     v0[w] = +0 + e(w); accumulators 1..K-1 are +0. Adding those +0 changes
+//     no bit, because +0 + e(w) is never -0. The lane fold is then
+//     r = v0[0]; r = r + (+0 + e(w)), and the tail r = r + e(i). This chain adds
+//     e(w) where the tree adds +0 + e(w): they differ only when e(w) is -0, and
+//     r (never -0, having started at +0) plus either zero is r.
+//   * From 2W cells a lane holds two terms (e(0) + e(W)): another association.
+//   * Every product is rounded before its add by the same BLADE_FOLD_ROUND.
+//
+// THE PLAIN SUM IS ROUNDED TOO, which the routine does not need: its cells come
+// from memory. Inlined, g++ can forward a cell the caller has just stored as
+// `u * v` into this add and fuse the two under -ffp-contract=fast.
+//
+// `exact` says that argument holds on the target: arithmetic in the type itself
+// (no excess precision) whose only fused multiply-add is the one
+// BLADE_FOLD_ROUND stops -- x86-64 (SSE) and AArch64. Elsewhere the form calls
+// the routine.
+//
+// Members of a struct, not functions of the namespace: src/CppReservedNames.txt
+// lists the functions of every namespace, and this adds none.
+// ---------------------------------------------------------------------------
+template <typename T, int N>
+struct chain {
+    static_assert(N >= 1 && N < (int)(2 * (32 / sizeof(T))), "blade_fold::chain: 1 <= N < 2W");
+#if ((defined(__x86_64__) || defined(_M_X64)) && !defined(__FMA4__)) || defined(__aarch64__)
+    static constexpr bool exact = true;
+#else
+    static constexpr bool exact = false;
+#endif
+
+    /// sum_t a[t]
+    __attribute__((always_inline)) static inline T sum(const T* a) {
+        if constexpr (!exact) return ::blade_fold::sum<T, 8>(a, (size_t)N);
+        else {
+            T r = T(0);
+            for (int i = 0; i < N; i++) { T x = a[i]; BLADE_FOLD_ROUND(x); r = r + x; }
+            return r;
+        }
+    }
+    /// sum_t a[t] * b[t]
+    __attribute__((always_inline)) static inline T dot(const T* a, const T* b) {
+        if constexpr (!exact) return ::blade_fold::dot<T, 8>(a, b, (size_t)N);
+        else {
+            T r = T(0);
+            for (int i = 0; i < N; i++) r = BLADE_FOLD_MADD(a[i], b[i], r);
+            return r;
+        }
+    }
+    /// sum_t a[t] * a[t]
+    __attribute__((always_inline)) static inline T sq(const T* a) {
+        if constexpr (!exact) return ::blade_fold::sq<T, 8>(a, (size_t)N);
+        else {
+            T r = T(0);
+            for (int i = 0; i < N; i++) { const T x = a[i]; r = BLADE_FOLD_MADD(x, x, r); }
+            return r;
+        }
+    }
+    /// sum_t (a[t] * b[t]) * c[t]
+    __attribute__((always_inline)) static inline T dot3(const T* a, const T* b, const T* c) {
+        if constexpr (!exact) return ::blade_fold::dot3<T, 8>(a, b, c, (size_t)N);
+        else {
+            T r = T(0);
+            for (int i = 0; i < N; i++) r = BLADE_FOLD_MADD(a[i] * b[i], c[i], r);
+            return r;
+        }
+    }
+};
 
 } // namespace blade_fold
 

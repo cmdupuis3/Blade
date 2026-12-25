@@ -1,0 +1,23 @@
+// TEST: a generic call whose argument is arithmetic beside a float literal takes the instance's width
+// The literal was still a double when the instance was chosen, so `sq(x - 5.0)` over a
+// Float32 `x` called the Float64 instance of `sq` (BL9002).
+function sq(x: T) = x * x
+function shifted(x: T) = sq(x - 5.0)
+function scaled(x: T) = sq(5.0 * x)
+function rooted(x: T) = sq(sqrt(x * 2.0) + 1.0)
+function armed(x: T) = sq(if x > 2.0 then x else 0.5)
+function rows(a: T^1) = method_for(a) <@> lambda(v) -> sq(v * 2.0) |> compute
+let f: Float32 = 2.0
+let a: Float32 = shifted(f)
+let b: Float32 = scaled(f)
+let c: Float32 = rooted(f)
+let d: Float32 = armed(f)
+let xs: Array<Float32 like Idx<2>> = [1.0, 2.0]
+let e: Array<Float32 like Idx<2>> = rows(xs)
+let g = shifted(2.0)
+// EXPECT: a = 9.0
+// EXPECT: b = 100.0
+// EXPECT: c = 9.0
+// EXPECT: d = 0.25
+// EXPECT: e = [4.0, 16.0]
+// EXPECT: g = 9.0

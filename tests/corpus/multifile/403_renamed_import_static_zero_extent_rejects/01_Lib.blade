@@ -1,0 +1,5 @@
+// TEST: A zero static read through a renamed import is a dimension with no content (rejects)
+// MODULE: Lib
+module Lib
+static function past_three(k: Int64) -> Int64 = k - 3
+let static n0 = past_three(3)

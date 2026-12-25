@@ -367,7 +367,7 @@ let private sfAdmit (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -
                     let elemTy = at.ElemType
                     let leafF () =
                         let pid = builder.FreshId()
-                        let parms : IRParam list = [ { Name = "__sfx"; Type = elemTy; Index = 0; VarId = pid } ]
+                        let parms : IRParam list = [ { Name = "__sfx"; Type = elemTy; Index = 0; VarId = pid; Stated = [] } ]
                         let lam =
                             { mkLambdaCallable builder parms (IRVar (pid, elemTy)) elemTy [] false [] [] false false 256 false
                                 with SourceName = anonymousCallableName (Some subject) "lambda" }
@@ -405,12 +405,12 @@ let private sfAdmit (ctx: SfContext) (tentative: SfUnit[]) (freeVarsOf: IRExpr -
             let a = builder.FreshId()
             let b = builder.FreshId()
             let parms : IRParam list =
-                [ { Name = "__sfa"; Type = f64; Index = 0; VarId = a }; { Name = "__sfb"; Type = f64; Index = 1; VarId = b } ]
+                [ { Name = "__sfa"; Type = f64; Index = 0; VarId = a; Stated = [] }; { Name = "__sfb"; Type = f64; Index = 1; VarId = b; Stated = [] } ]
             { mkLambdaCallable builder parms (IRBinOp (IRElementwise, IRAdd, IRVar (a, f64), IRVar (b, f64), SrcLoc.Nowhere)) f64 [] false [] [] false false 256 false
                 with SourceName = anonymousCallableName (Some subject) "(+)" }
         let leafF () =
             let pids = args |> List.map (fun _ -> builder.FreshId())
-            let parms : IRParam list = pids |> List.mapi (fun i p -> { Name = $"__sfp{i}"; Type = f64; Index = i; VarId = p })
+            let parms : IRParam list = pids |> List.mapi (fun i p -> { Name = $"__sfp{i}"; Type = f64; Index = i; VarId = p; Stated = [] })
             let prod =
                 pids |> List.map (fun p -> IRVar (p, f64))
                 |> List.reduce (fun l r -> IRBinOp (IRElementwise, IRMul, l, r, SrcLoc.Nowhere))

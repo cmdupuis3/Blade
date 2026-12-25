@@ -246,7 +246,7 @@ and private expr (p: Printer) (e: IRExpr) : unit =
     // Refused: array-producing, deferred, effectful, provider, pool, grouping,
     // linear-algebra and statement forms -- none is admitted into a pure scalar
     // tile kernel today; if one ever reaches here the task is not cached.
-    | IRArrayLit _ | IRIndex _ | IRSlice _ | IRCurry _ | IRTupleCons _ | IRTupleDecons _
+    | IRArrayLit _ | IRIndex _ | IRCurry _ | IRTupleCons _ | IRTupleDecons _
     | IRBeginPoolScope _ | IRReleasePools _ | IRMethodFor _ | IRObjectFor _ | IRApplyCombinator _
     | IRComposeApply _ | IRBind _ | IRParallel _ | IRFusion _ | IRChoice _ | IRFallback _ | IRArrayProduct _
     | IRComposeObj _ | IRComposeMeth _ | IRCompose _ | IRFunctorMap _ | IRPure _ | IRCompute _ | IRReynolds _
@@ -256,7 +256,7 @@ and private expr (p: Printer) (e: IRExpr) : unit =
     | IRGroupSizes _ | IRSort _ | IRReduce _ | IRReduceCompute _ | IRProdSum _ | IRZip _ | IRAlign _ | IRStack _
     | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _ | IRMatmul _ | IREigh _ | IRSolve _ | IRLu _
     | IRLuSolve _ | IRArrayNegate _ | IRArrayConjugate _ | IRReverse _ | IRShift _ | IRDiag _ | IRJoin _
-    | IRSubset _ | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRUnseededSeed _ | IRNonEmptySeed _
+    | IRRange _ | IRVirtualReverse _ | IRHaloUnhash _ | IRArity _ | IRNth | IRUnseededSeed _ | IRNonEmptySeed _
     | IRUninit _ | IRRank _ | IRPolyIndex _ | IRPolyTail _ | IRExtent _ | IRRaggedLookup _ | IRCompoundMask _
     | IRCompoundProject _ | IRSparseKeys _ | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _
     | IRBreakIf _ | IRReplayRow _ ->

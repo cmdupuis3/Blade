@@ -1,0 +1,9 @@
+// TEST: A wildcard integer named an index type is checked (aborts)
+// A named function's parameter is proven because its callers check it, but a
+// `Nat<_>` parameter's callers do not: `let r: Nat<Lat> = n` passed for proven,
+// and `t(r)` read cell 7 of three and printed what lay there.
+// ABORT: error[BL8006]: index out of bounds: a position outside Lat (0 .. 2)
+type Lat = Idx<3>
+let t: Array<Float64 like Lat> = [1.5, 2.5, 3.5]
+function look(n: Nat<_>) -> Float64 = { let r: Nat<Lat> = n; t(r) }
+let bad = look(7)

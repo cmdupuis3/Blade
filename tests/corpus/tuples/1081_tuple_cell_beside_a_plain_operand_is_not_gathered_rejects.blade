@@ -1,0 +1,9 @@
+// TEST: Plain Operands Are Still Never Gathered (rejects)
+// ERROR: BL3002
+// ERROR-CONTAINS: supplies 2 operands to a kernel with 1 parameter
+// Gap G622 beside design-finding note 7: the parameter takes the first
+// operand's cell and nothing takes the second (tuples/311 is the case with no
+// tuple cells at all).
+let ts = [(Int64(1), Float64(2.0)), (Int64(3), Float64(4.0))]
+let ws = Float64([10.0, 20.0])
+let bad = (method_for(ts, ws) <@> lambda(p: Tuple<2>) -> p[1]) |> compute

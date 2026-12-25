@@ -1,0 +1,7 @@
+// TEST: sort without a key says that it takes one (rejects)
+// ERROR: BL1001 @ 6:15-6:16
+// ERROR-CONTAINS: `sort` takes its key as a second argument: `sort(v, lambda(x) -> x)`
+// ============================================================================
+// Deep review 2, card L7. The report was `Expected ',' but got ')'`.
+let v: Array<Float64 like Idx<3>> = [3.0, 1.0, 2.0]
+let s = sort(v)

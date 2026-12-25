@@ -1,0 +1,10 @@
+// TEST: A ragged literal in an if arm has no rendering (rejects)
+// REJECT-AT: codegen
+// ERROR: BL7001
+// ERROR-CONTAINS: code generation has no rule for IRArrayLit
+// WARN-CODEGEN: unsupported IR node: IRArrayLit
+// Gap G645: a dense literal is stored into a buffer (G631); a ragged one is not,
+// and the note says to bind each literal to a name before the branch.
+let n: Int64 = 1
+let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = if n > 0 then [[1.0], [2.0, 3.0]] else [[4.0, 5.0], [6.0]]
+let v = r(0, 0)

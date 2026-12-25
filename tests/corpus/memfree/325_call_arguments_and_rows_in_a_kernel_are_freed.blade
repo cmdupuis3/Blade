@@ -1,0 +1,42 @@
+// TEST: Memfree Call Arguments And Rows In A Kernel Are Freed
+// Gap G627: an array a call makes for another call's argument inside a kernel
+// rendered as one expression, ragged and dense, as an operand, in one arm of an
+// `if`, inside a second call and as one row; and a row of a call's array that is
+// given a name, in a kernel and in a function's body.
+type K = Idx<2>
+type I = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like I>
+type G = Array<Float64 like K, I>
+function make() -> Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+function doubled(a: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Array<Float64 like Idx<2>, RaggedIdx<_>> = method_for(a) <@> lambda(e) -> e * 2.0 |> compute
+function total(r: Array<Float64 like Idx<2>, RaggedIdx<_>>) -> Float64 = r(0, 0) + r(1, 0) + r(1, 1)
+function ramp(c: Float64) -> A = method_for(range<I>) <@> lambda(i) -> c + Float64(i) |> compute
+function grid(c: Float64) -> G = method_for(range<K, I>) <@> lambda(k, i) -> c + Float64(k) * 10.0 + Float64(i) |> compute
+function sum3(u: A) -> Float64 = reduce(u, (+))
+let operands = reduce(method_for(range<Trips>) <@> lambda(k) -> total(make()) + Float64(k), (+))
+// 40 * 6 + 780
+// EXPECT: operands = 1020.0
+let arms = reduce(method_for(range<Trips>) <@> lambda(k) -> if Int64(k) % 2 == 0 then total(make()) else sum3(ramp(Float64(k))), (+))
+// 20 * 6, and 3 * k + 3 for the odd k
+// EXPECT: arms = 1380.0
+let nested = reduce(method_for(range<Trips>) <@> lambda(k) -> total(doubled(make())) * 0.5, (+))
+// EXPECT: nested = 240.0
+let rows = reduce(method_for(range<Trips>) <@> lambda(k) -> sum3(grid(Float64(k))(1)) + 1.0, (+))
+// 3 * k + 34
+// EXPECT: rows = 3700.0
+let named = reduce(method_for(range<Trips>) <@> lambda(k) -> {
+    let w = make()(1)
+    let v = grid(Float64(k))(0)
+    w(0) + w(1) + v(2)
+}, (+))
+// k + 7
+// EXPECT: named = 1060.0
+function body(k: Int64) -> Float64 = {
+    let w = make()(1)
+    let v = grid(Float64(k))(1)
+    reduce(w, (+)) + reduce(v, (+))
+}
+let bodies = reduce(method_for(range<Trips>) <@> lambda(k) -> body(k), (+))
+// 3 * k + 38
+// EXPECT: bodies = 3860.0

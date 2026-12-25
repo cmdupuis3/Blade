@@ -1,0 +1,18 @@
+// TEST: A Compound Whose Mask Predicate Rebinds And Writes Its Array Is Refused (rejects)
+// ----------------------------------------------------------------------------
+// G410, the compound twin of 518: a predicate that both rebinds the traversed
+// name and writes its elements has no lane-safe snapshot (formalism 2.4).
+// ----------------------------------------------------------------------------
+// REJECT-AT: lower
+// ERROR: BL6002
+// ERROR-CONTAINS: and its elements are written by a callable
+type I = Idx<3>
+let mut arr: Array<Int64 like I> = [1, 2, 3]
+function sw(q: Int64) -> Int64 = {
+    arr = [9, 9, 9]
+    q
+}
+let c = compound(arr, mask(arr, lambda(v) -> {
+    arr(0) = 5
+    v + sw(0) > 1
+}))

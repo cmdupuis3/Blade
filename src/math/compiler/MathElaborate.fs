@@ -93,7 +93,7 @@ let private refuseLiteralOperands (env: Env) (scope: Scope) (what: string) (oper
 let private staticArg (statics: StaticEnv) (what: string) (e: Expr) : Result<StaticValue, string> =
     match e.Kind with
     | ExprKind.ExprLit (LitInt n) -> Ok (SVInt n)
-    | ExprKind.ExprVar name ->
+    | StaticName name ->
         match Map.tryFind name statics.Values with
         | Some sv -> Ok sv
         | None -> Error $"{what}: '{name}' is not a `let static` binding (math op configs must be static)"

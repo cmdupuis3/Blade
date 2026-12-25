@@ -1,0 +1,12 @@
+// TEST: A read of an array the forward sweep does not follow is refused (rejects)
+// ERROR: BL5501
+// ERROR-CONTAINS: 'y' carries differentiable data and is read by element
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+function f(x: S, a: Float64) -> Float64 = {
+    let y = if a > 0.0 then 2.0 * x else x
+    y(0) * y(1)
+}
+let x0: S = [1.0, 2.0, 3.0]
+let (v, t) = ad.jvp(f)(x0, Float64(0.5), x0, Float64(0.0))

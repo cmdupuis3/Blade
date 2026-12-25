@@ -222,13 +222,15 @@ let internal isArrayish (known: Set<string>) (resolved: Expr) (original: Expr) :
     || go resolved || go original
 
 /// Which bound values are worth remembering for pipeline resolution: loop
-/// objects, map applications, unfused pipeline nodes, and kernel lambdas.
+/// objects, map applications, unfused pipeline nodes, kernel lambdas and
+/// compositions of them.
 [<TailCall>]
 let rec internal bindsPipelineValue (v: Expr) : bool =
     match v.Kind with
     | ExprKind.ExprObjectFor _ | ExprKind.ExprMethodFor _ | ExprKind.ExprLambda _
     | ExprKind.ExprReynolds _ -> true
-    | ExprKind.ExprBinOp (_, (OpApply | OpComposeObj | OpComposeMeth | OpFunctor), _, _) -> true
+    // (`f >> g` too: a `<$>` stage may name it, composedStages below)
+    | ExprKind.ExprBinOp (_, (OpApply | OpComposeObj | OpComposeMeth | OpFunctor | OpCompose), _, _) -> true
     | ExprKind.ExprTyped (i, _) -> bindsPipelineValue i
     | _ -> false
 
@@ -427,6 +429,25 @@ let internal fusePipelinesEnvIn (ctx: Ctx) (env0: Map<string, Expr>) (arrays0: S
         | _, Some v ->
             Error ($"fusing a pipeline would change what '{v}' means: stage kernel {(kernName k2o)} reads '{v}' from the scope it was written in, and this site binds a different '{v}' (a parameter or local); the stages are left as separate applications")
         | None, None -> fuseKernels ctx at k1 k2
+    /// A `<$>` stage that is a composition, as the stages it applies, first one
+    /// first (gap G339): `f >> g` is f then g, written in place or bound to a
+    /// name, nested to any depth; [k] for any other stage. A named composition
+    /// is replaced only where every name it reads means here what it meant
+    /// where it was written (captureClash's rule); otherwise it stays named.
+    let composedStages (env: Map<string, Expr>) (sc: FuseScope) (k: Expr) : Expr list =
+        let rec flat (d: int) (x: Expr) : Expr list =
+            match x.Kind with
+            | ExprKind.ExprTyped (i, _) -> flat d i
+            | ExprKind.ExprBinOp (_, OpCompose, f, g) -> flat d f @ flat d g
+            | ExprKind.ExprVar n when d <= 8 && not (Map.containsKey n ctx.Decls) ->
+                (match Map.tryFind n env with
+                 | Some ({ Kind = ExprKind.ExprBinOp (_, OpCompose, _, _) } as comp) ->
+                     let origin = Map.tryFind n sc.DefLocals |> Option.defaultValue Map.empty
+                     if allVarsDeep comp |> Set.exists (fun v -> Map.tryFind v sc.Locals <> Map.tryFind v origin) then [ x ]
+                     else flat (d + 1) comp
+                 | _ -> [ x ])
+            | _ -> [ x ]
+        flat 0 k
     let rec go (env: Map<string, Expr>) (arrays: Set<string>) (sc: FuseScope) (e: Expr) : Expr =
         let re k = inheritSpan e k
         let g x = go env arrays sc x
@@ -477,6 +498,12 @@ let internal fusePipelinesEnvIn (ctx: Ctx) (env0: Map<string, Expr>) (arrays0: S
                  (match fuseChecked sc e o1 m1.Kern (resolveKern env m1.Kern) o2 kf' (resolveKern env kf') with
                   | Ok fk -> m1.Rebuild fk
                   | Error msg -> decline msg; re (ExprBinOp (m0, OpFunctor, kf', c')))
+             // a COMPOSED stage over an array is its stages in order, `(f >> g)
+             // <$> A` = `g <$> (f <$> A)`: the map below takes one callable as
+             // its kernel, which a composition value is not (BL3007, G339)
+             | _ when isArrayish arrays rc c' && (composedStages env sc kf').Length > 1 ->
+                 composedStages env sc kf'
+                 |> List.fold (fun acc stage -> go env arrays sc (re (ExprBinOp (m0, OpFunctor, stage, acc)))) c'
              | _ when isArrayish arrays rc c' ->
                  // over an already-materialized array `<$>` IS the trivial map.
                  // The kernel is resolved through the env for the same reason

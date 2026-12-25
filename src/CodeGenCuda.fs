@@ -139,6 +139,8 @@ let cudaDeviceBodyRefusal (declared: Set<IRId>) (names: Map<IRId, string>) (body
     let spell id = Map.tryFind id names |> Option.defaultValue ((localVarName id))
     if not (kernelBodyIsExpressionShaped body) then
         Some "a kernel-local array materialization"
+    elif bindsRaggedLiteral body then
+        Some "a kernel-local ragged literal"
     elif deviceVariableIntPow body then
         Some "an integer `^` with a non-literal exponent (its negative-exponent panic, BL8013, has no device form)"
     elif deviceConstraintCheck body then
@@ -3830,6 +3832,28 @@ let private planApplySegmentRun (ctx: CodeGenContext) (info: ApplyInfo) (codeGen
                 | Some f -> max 1L (f s0.FilePath s0.VarName)
                 | None -> 4096L
             let runs = [ for b in 0L .. block .. n - 1L -> b ] @ [ n ]
+            // The run loop rewrites the OUTERMOST level's bounds and holds one band of rows, so every streamed
+            // operand's rows must be what that level walks: in an outer product (or a joint level of a comm
+            // pair) another level walks a streamed operand's rows, and they are not in the band. One run over
+            // the whole of every source is the exception: then all rows are live. A rank-1 source is judged by
+            // its own certificate (planApplyRank1Window).
+            if sources |> List.forall (fun (_, s) -> s.VarType.IndexTypes.Length = 2) then
+                let streamedNames = sources |> List.map fst |> Set.ofList
+                let rowsOf (b: LoopIndexBinding) =
+                    b.Elements
+                    |> List.filter (fun e -> e.RankComponent = 0 && streamedNames.Contains e.ArrayName)
+                    |> List.map _.ArrayName |> Set.ofList
+                let bandsFit =
+                    match codeGen.Bindings with
+                    | [] -> true
+                    | head :: _ when head.FusedRank.IsSome -> false
+                    | head :: rest ->
+                        (rowsOf head = streamedNames && rest |> List.forall (fun b -> (rowsOf b).IsEmpty))
+                        || (runs.Length <= 2 && head.Extent = IRLit (IRLitInt n)
+                            && sources |> List.forall (fun (_, s) -> s.VarType.IndexTypes.Head.Extent = IRLit (IRLitInt n)))
+                if not bandsFit then
+                    raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendLimit (decisionSpan ())
+                        $"an elementwise loop over the streamed variable '{s0.VarName}' reads it one band of rows at a time, but here the rows of a streamed operand are not walked by the outermost loop alone (an outer product, or a symmetric pair); bind it with .read, or put the streamed variable first and .read the others"))
             Some (SegmentTable.ExplicitRuns runs, 0L, n, 0L, 0L, 0L, sources, "elementwise")
 
 // Certify BOTH direct halo loads and scalar operand peels before any
@@ -3989,6 +4013,19 @@ let private applyTrailingExtentDims (ctx: CodeGenContext) (tempCtx: CodeGenConte
                                     + "or declare it over a concrete index type (Array<Float64<u> like I>)"
                                 let errLine = codegenError ctx "" msg |> String.concat "\n"
                                 ($"0\n{errLine}\n", false)
+                            // A COMPILER-MINTED length no operand carries, alone
+                            // or inside an extent expression, is no C++ name
+                            // either (G561: `__elementwise_inferred_n_6`, BL9002).
+                            | e when existsIRExpr (function
+                                                   | IRParam (pn, _, _) -> pn.StartsWith "__" && pn.Contains "_inferred_n"
+                                                   | _ -> false) e ->
+                                let msg =
+                                    "the row kernel returns an array whose length cannot be known before the loop runs: "
+                                    + "it cannot be traced to one of the rows the kernel is handed. "
+                                    + "Return a row the kernel's own body makes from one of its parameters, "
+                                    + "or declare the returned row over a concrete index type (Array<Float64 like I>)"
+                                let errLine = codegenError ctx "" msg |> String.concat "\n"
+                                ($"0\n{errLine}\n", false)
                             | _ -> (exprToCppCtx tempCtx ix.Extent, false))
                 extentDims @ trailing
             | None -> extentDims
@@ -4050,8 +4087,10 @@ let private genApplySegmentLoop (name: string) (ind: string) (loopCode: string l
             sources |> List.tryFind (fun (_, s) -> ((Blade.ProviderRegistry.tryFind s.Provider).Value).GenStreamRows.IsNone)
         match missing with
         | Some (_, s) ->
-            recordCodegenRefusal $"provider '{s.Provider}' does not support per-segment streamed reads ('{s.VarName}' -- bind with .read)"
-            loopCode
+            // Raised, not recorded: a recorded refusal reaches the user only behind a marker in the text, and the
+            // loop text alone names slab bounds that nothing here declares (G406 was that: BL9002)
+            raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendLimit (decisionSpan ())
+                $"provider '{s.Provider}' does not support an elementwise loop over a streamed variable ('{s.VarName}' -- bind with .read, or use a kernel over the trailing axis)"))
         | None ->
             let runExtent =
                 match runShape with
@@ -4256,7 +4295,9 @@ let private genApplySegmentLoop (name: string) (ind: string) (loopCode: string l
                 let winElem = match sources with (_, s) :: _ -> elemTypeToCpp s.VarType.ElemType | [] -> "double"
                 [ (if kind = "stencil"
                    then $"{ind}// stencil over segments: {what} streamed one run at a time, each run read with its ghost cells [{rLo}, {rHi}] (HaloAccess.haloDemand); no whole-array buffer"
-                   else $"{ind}// elementwise over segments: {what} streamed one run at a time (the store's chunk edge), each run its own window; no whole-array buffer") ]
+                   else
+                       let edge = match sources with (_, s) :: _ when s.Provider <> "zarr" -> "a band of rows" | _ -> "the store's chunk edge"
+                       $"{ind}// elementwise over segments: {what} streamed one run at a time ({edge}), each run its own window; no whole-array buffer") ]
                 @ (if siblings.IsEmpty then []
                    else [ $"""{ind}// sibling maps (E1 / G106): ONE run loop for {String.concat ", " ((siblings |> List.map (fun s -> s.GName)) @ [ name ])} -- one window, one chunk cache, one read and BL8015 scan per run""" ])
                 @ runDecl

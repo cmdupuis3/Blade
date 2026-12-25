@@ -15,7 +15,7 @@ open Blade.Tests.TestHarness
 // ============================================================================
 //
 // These tests construct IRType values directly and assert on the output of
-// `normalize ToNested` and `irTypeEquiv`. They live at the IR level rather
+// `normalizeToNested` and `irTypeEquiv`. They live at the IR level rather
 // than going through Blade source because the normalizer is a pure IR-to-IR
 // transformation; testing through source would couple normalizer behavior to
 // producer/lowering quirks.
@@ -52,7 +52,7 @@ let private test_noop_on_uniform () =
             [SIdx (idxN 3); SIdx (idxN 4)],
             f64,
             Some (mkId 1))
-    let result = normalize ToNested storedArr
+    let result = normalizeToNested storedArr
     let pass = result = storedArr
     ("noop on uniform stored array",
      pass,
@@ -62,7 +62,7 @@ let private test_noop_on_uniform () =
 let private test_noop_on_pure_function () =
     // Pure function (all SVal) — uniform, should not change.
     let func = IRTArrow ([SVal f64; SVal f64], f64, None)
-    let result = normalize ToNested func
+    let result = normalizeToNested func
     let pass = result = func
     ("noop on pure function",
      pass,
@@ -80,7 +80,7 @@ let private test_split_array_of_functions () =
             [SIdx (idxN 3)],
             IRTArrow ([SVal f64], f64, None),
             Some id1)
-    let result = normalize ToNested flat
+    let result = normalizeToNested flat
     let pass = result = expected
     ("split [SIdx; SVal] into nested with identity on outer",
      pass,
@@ -98,7 +98,7 @@ let private test_split_function_returning_array () =
             [SVal f64],
             IRTArrow ([SIdx (idxN 5)], f64, None),
             None)
-    let result = normalize ToNested flat
+    let result = normalizeToNested flat
     let pass = result = expected
     ("split [SVal; SIdx] into nested",
      pass,
@@ -122,7 +122,7 @@ let private test_split_three_kind_groups () =
                 IRTArrow ([SIdx (idxN 4)], f64, None),
                 None),
             Some id1)
-    let result = normalize ToNested flat
+    let result = normalizeToNested flat
     let pass = result = expected
     ("split three slot-kind groups",
      pass,
@@ -136,7 +136,7 @@ let private test_recurse_into_tuple () =
         IRTArrow ([SIdx (idxN 3)], IRTArrow ([SVal f64], f64, None), None)
     let tup = IRTTuple [f64; mixedInner; i64]
     let expected = IRTTuple [f64; expectedInner; i64]
-    let result = normalize ToNested tup
+    let result = normalizeToNested tup
     let pass = result = expected
     ("recurse into IRTTuple",
      pass,
@@ -152,7 +152,7 @@ let private test_recurse_into_sval_slot () =
         IRTArrow ([SIdx (idxN 3)], IRTArrow ([SVal f64], f64, None), None)
     let outer = IRTArrow ([SVal mixedArg], f64, None)
     let expected = IRTArrow ([SVal expectedArg], f64, None)
-    let result = normalize ToNested outer
+    let result = normalizeToNested outer
     let pass = result = expected
     ("recurse into SVal-carried IRType",
      pass,
@@ -166,8 +166,8 @@ let private test_idempotence () =
             [SIdx (idxN 2); SIdx (idxN 3); SVal i64; SIdx (idxN 4)],
             f64,
             Some (mkId 1))
-    let once = normalize ToNested flat
-    let twice = normalize ToNested once
+    let once = normalizeToNested flat
+    let twice = normalizeToNested once
     let pass = once = twice
     ("idempotence: normalize(normalize(t)) = normalize(t)",
      pass,
@@ -212,13 +212,13 @@ let private test_equiv_mixed_split () =
      equiv,
      if equiv then "normalized to same canonical form"
      else sprintf "normalize(flat)=%A normalize(nested)=%A"
-                  (normalize ToNested flat) (normalize ToNested nested))
+                  (normalizeToNested flat) (normalizeToNested nested))
 
 let private test_empty_slots_preserved () =
     // [] -> R (nullary function) is uniform-kind (vacuously). Must not be
     // mangled by normalize.
     let nullaryFn = IRTArrow ([], f64, None)
-    let result = normalize ToNested nullaryFn
+    let result = normalizeToNested nullaryFn
     let pass = result = nullaryFn
     ("empty-slot arrow preserved (nullary function)",
      pass,

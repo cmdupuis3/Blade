@@ -25,7 +25,7 @@ whole motivation.
 | AST/TAST | `src/Ast.fs:461`, `src/TypedAst.fs:210` | `ExprJoin`/`TExprJoin` |
 | TypeCheck | `src/TypeCheckInfer.fs:3577-3686` | `stackJoinOperandTypes`; `isDenseStackableSlot` fence `:3555`; result axis minted `:3679` as `{Id=fresh; Extent=sum; Tag=None}` — Tag=None severs named-axis identity |
 | Walkers | `Zonk.fs:241`, `TypeCheckSupport.fs:2418`, `DeduceRep.fs:662` | one-liners |
-| Lowering/IR | `Lowering.fs:669` → `IRJoin` (`IR.fs:189`); **`IRSubset` EXISTS DORMANT** at `IR.fs:190` (`array*dim*start*length`), children `:1874`, IRLift rebuild `IRLift.fs:621`, deliberately-untyped list `:2900`, excluded from `exprTypeIfKnown` per `:2984` |
+| Lowering/IR | `Lowering.fs:669` → `IRJoin` (`IR.fs:189`); no subset node: the dormant `IRSubset` (`array*dim*start*length`), which nothing ever built, was removed on 2026-12-22 (review R5) |
 | CodeGen | dispatch `CodeGenBinding.fs:61` → `genStackJoinBinding :2213`; `materializeJoinForm` `CodeGenExpr.fs:1745-1801` — COPY, offset-write nest; expression position refused `:379` |
 | Interp | `Core.fs:886` → `Loops.fs:2085` → `ArrayOps.fs:928` (byte-twin) |
 | AD fwd | `GradCommon.fs:652-660` `(|LinearForm|_|)` |
@@ -56,8 +56,9 @@ for census-#51 consistency, revisit on demand) + dim range + `0 ≤ lo < hi ≤
 extent` when static.
 
 Touch points: ~20 existing files, each a small mirrored arm beside its join
-twin (list with line anchors in the planning transcript); revive `IRSubset`
-(remove from the `:2900` untyped list, amend `:2984`); NO new files, NO
+twin (list with line anchors in the planning transcript); add an `IRSubset`
+node (`array*dim*start*length`) beside `IRJoin`, typed by `typeOf` from the
+start, and let the exhaustive matches name every walker that must take it; NO new files, NO
 fsproj churn; interp twin lands in the SAME change (differential-twin
 obligation). `exprTypeIfKnown`: stay OFF the whitelist (join parity).
 

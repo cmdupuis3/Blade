@@ -1,0 +1,6 @@
+// TEST: `!` of a Bool array as an `if` condition (rejects)
+// Gap G768: `!b` is an array, as `b` is, and an `if` takes ONE Bool. It was
+// accepted and took the else branch, while `if b then ..` was refused.
+// ERROR: BL3001
+let b = [true, false, true]
+let r = if !b then 1 else 0

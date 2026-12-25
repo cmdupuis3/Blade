@@ -1,0 +1,48 @@
+// TEST: A Compound Whose Mask Predicate Rebinds Its Arrays Reads The Arrays It Was Given
+// ----------------------------------------------------------------------------
+// G410; formalism 2.4: an array name is read where it is written, and a mask
+// traverses the array the name held when it began. `compound(arr, mask(arr,
+// p))` with p rebinding `arr` keeps cells of the old `arr`: the predicate sees
+// 1, 2, 3 and the gather reads the same three cells. c: a call that rebinds
+// (BL9002 before). cb: the predicate's own assignment. cc: a mask over ANOTHER
+// array whose predicate rebinds the dense operand. t: rank 2, the new array a
+// named one (5 + 6 = 11).
+// ----------------------------------------------------------------------------
+type I = Idx<3>
+type J = Idx<2>
+let mut arr: Array<Int64 like I> = [1, 2, 3]
+function sw(q: Int64) -> Int64 = {
+    arr = [9, 9, 9]
+    q
+}
+let c = compound(arr, mask(arr, lambda(v) -> v + sw(0) > 1))
+let r = reduce(c, (+))
+let mut brr: Array<Int64 like I> = [1, 2, 3]
+let cb = compound(brr, mask(brr, lambda(v) -> {
+    brr = [7, 7, 7]
+    v > 1
+}))
+let mut crr: Array<Int64 like I> = [1, 2, 3]
+let oth: Array<Int64 like I> = [4, 0, 6]
+function sc(q: Int64) -> Int64 = {
+    crr = [8, 8, 8]
+    q
+}
+let cc = compound(crr, mask(oth, lambda(v) -> v + sc(0) > 3))
+let mut m2: Array<Int64 like J, I> = [[1, 2, 3], [4, 5, 6]]
+let z2: Array<Int64 like J, I> = [[9, 9, 9], [9, 9, 9]]
+function swm(q: Int64) -> Int64 = {
+    m2 = z2
+    q
+}
+let c2 = compound(m2, mask(m2, lambda(v) -> v + swm(0) > 4))
+let t = reduce(c2, (+))
+// EXPECT: arr = [9, 9, 9]
+// EXPECT: c = [2, 3]
+// EXPECT: r = 5
+// EXPECT: brr = [7, 7, 7]
+// EXPECT: cb = [2, 3]
+// EXPECT: crr = [8, 8, 8]
+// EXPECT: cc = [1, 3]
+// EXPECT: m2 = [[9, 9, 9], [9, 9, 9]]
+// EXPECT: t = 11

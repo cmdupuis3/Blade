@@ -1,0 +1,24 @@
+// TEST: Subscripts Of A Generic Type In Range, And By Label
+// Gap G750: the accepted twin of index-types/1015 to 1018. Over an integer
+// EnumIdx the subscript is a written value (formalism 3.10), as `w(2)` is: a
+// generic one read the cell at the POSITION 2, 40.
+type R = EnumIdx<[2, 0, 1]>
+let t: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+let u: Array<Int64 like Idx<3>> = [1, 2, 3]
+let ks: Array<Int64 like Idx<3>> = [2, 0, 1]
+let w: Array<Int64 like R> = [10, 20, 40]
+function pick(x: T^2, i: S, j: S) -> T^0 = x(i, j)
+let a = pick(t, 1, 2)
+// EXPECT: a = 6
+function gather(x: T^1, ix: S^1) -> T^1 = method_for(ix) <@> lambda(k) -> x(k) |> compute
+let g = gather(u, ks)
+// EXPECT: g = [3, 1, 2]
+let r = { let at = lambda(k) -> t(1, k); let z = at(2); z }
+// EXPECT: r = 6
+function one(x: T^1, i: S) -> T^0 = x(i)
+let through = one(w, 2)
+// EXPECT: through = 10
+let all = method_for(range<R>) <@> lambda(r) -> one(w, r) |> compute
+// EXPECT: all = [10, 20, 40]
+let by_label = gather(w, ks)
+// EXPECT: by_label = [10, 20, 40]

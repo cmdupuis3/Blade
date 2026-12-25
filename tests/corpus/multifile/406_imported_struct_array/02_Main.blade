@@ -1,0 +1,13 @@
+// TEST: Arrays of a struct declared in another module
+// MODULE: Main
+// ============================================================================
+// An array's element type was emitted as the struct's identity (`Lib.P`)
+// instead of its C++ name `Lib__P` (BL9002).
+// ============================================================================
+module Main
+import Lib
+let xs = [Lib.mk(3.0), Lib.mk(4.0)]
+let w = method_for(Lib.ps) <@> lambda(p) -> p.x * 2.0 |> compute
+let v = method_for(xs) <@> lambda(p) -> p.x |> compute
+// EXPECT: w = [2.0, 4.0]
+// EXPECT: v = [3.0, 4.0]

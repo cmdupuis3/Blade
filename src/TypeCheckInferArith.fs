@@ -88,9 +88,28 @@ let rec inferUnaryOp ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
         // swapping the operands transposes instead.
         | OpNeg, ArrayElem _ ->
             Ok (mkTyped (TExprArrayNegate tOp) tOp.Type)
+        // `!` over an ARRAY of Bools is NOT of each cell (formalism 2.4, 6.1),
+        // as `&&` / `||` / `==` are elementwise: re-synthesized as the map
+        // `(method_for(m) <@> lambda(b) -> !b) |> compute`, the way `cos(A)`
+        // is (gap G768: typed one Bool, it reached g++ as `!` of the array's
+        // pointer, so NOT of a mask selected nothing).
+        | OpNot, _ when (match IR.stripUnits (env.Shared.Subst.Resolve tOp.Type) with ArrayElem _ -> true | _ -> false) ->
+            let sp = operand.Span
+            let param : LambdaParam = { Name = "__notv"; Type = None; Default = None; NameSpan = noSpan }
+            let body = mkExpr sp (ExprUnaryOp (OpNot, mkExpr sp (ExprVar "__notv")))
+            inferExpr env (mkExpr sp (ExprCompute (mkExpr sp (ExprBinOp (Elementwise, OpApply,
+                mkExpr sp (ExprMethodFor [ operand ]),
+                mkExpr sp (ExprLambda ([ param ], None, body)))))))
         | _ ->
             let resTy = match op with
-                        | OpNot -> IRTScalar ETBool
+                        // An operand still OPEN in a generic body (`x: T`, a
+                        // caret `m: T^1`): "the operand's shape with element
+                        // Bool", the rule of `x && true`; each array instance
+                        // is lifted after monomorphization (IRMono.abLiftUnary).
+                        | OpNot ->
+                            let boolT = IRTScalar ETBool
+                            let tTrue = mkTypedSpan (TExprLit (LitBool true)) boolT operand.Span
+                            arithResultType env boolT OpAnd Elementwise (env.Shared.Subst.Resolve tOp.Type) boolT tOp tTrue true
                         | OpNeg -> tOp.Type
                         | OpConj -> tOp.Type
                         // OpReal/OpImag project a complex to its component
@@ -270,7 +289,7 @@ and inferArithJudged (ie: InferEntries) (env: TypeEnv) (op: BinOp) (mode: BinOpM
         // `T<u>^0` lowers to a unit-annotated VAR but the caret already
         // said rank 0, so it pins just as a scalar does. A BARE var
         // pins nothing.
-        | IRTInfer _ -> (match t with IRTUnitAnnotated (IRTInfer _, _) -> true | _ -> false)
+        | IRTInfer _ -> (IR.getUnits t).IsSome
         | _ -> false
     match op with
     | (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret
@@ -409,6 +428,11 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
     // element type is stamped over the inferred pipeline type.
     let elemUnits t =
         match t with ArrayElem at -> IR.getUnits at.ElemType | _ -> None
+    // (an operand whose unit is still open decides nothing here: opUnitsAt)
+    let arrayOpUnits context lu ru =
+        match opUnitsAt env op tL tR with
+        | Some u -> Ok (Some u)
+        | None -> unitRulesForArrayOp context op lu ru (Some tR)
     // OUTER op on two arrays of which at least one is multi-axis:
     // `A [+] B` is `method_for(A, B) <@> lambda(a, b) -> a + b` --
     // the all-pairs product of the operands' CELLS (formalism 7.2:
@@ -424,7 +448,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
         | ArrayElem aL, ArrayElem aR -> aL.IndexTypes.Length > 1 || aR.IndexTypes.Length > 1
         | _ -> false
     if mode = Outer && bothArrays && isZipOp && multiAxis then
-        match unitRulesForArrayOp "an outer-product array operator" op (elemUnits lRes) (elemUnits rRes) (Some tR) with
+        match arrayOpUnits "an outer-product array operator" (elemUnits lRes) (elemUnits rRes) with
         | Error e -> Error e
         | Ok resUnits ->
             let sp = mergeSpan left.Span right.Span
@@ -509,7 +533,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
             | _ -> None
         match signRule, signBase with
         | Some (ixL, _, result), Some (baseExpr, baseIdxTy) ->
-            unitRulesForArrayOp "an elementwise array operator" op (elemUnits lRes) (elemUnits rRes) (Some tR)
+            arrayOpUnits "an elementwise array operator" (elemUnits lRes) (elemUnits rRes)
             |> Result.bind (fun resUnits ->
                 let sp = mergeSpan left.Span right.Span
                 let synAt k = mkExpr sp k
@@ -547,7 +571,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
                 inferExpr env synth |> Result.map (stampElemUnits env resUnits))
         | _ ->
         if zipable then
-            match unitRulesForArrayOp "an elementwise array operator" op (elemUnits lRes) (elemUnits rRes) (Some tR) with
+            match arrayOpUnits "an elementwise array operator" (elemUnits lRes) (elemUnits rRes) with
             | Error e -> Error e
             | Ok resUnits ->
                 let sp = mergeSpan left.Span right.Span
@@ -600,7 +624,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
     // resolve to an array, which is a zip, not a broadcast.
     let rankZeroQuantity t =
         match t with
-        | IRTUnitAnnotated (IRTInfer _, _) -> true
+        | IRTUnitAnnotated (IRTInfer _, u) -> not u.Open
         | _ -> false
     let arrayScalar =
         match lRes, rRes with
@@ -617,7 +641,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
         let arrU = elemUnits (if arrayOnLeft then lRes else rRes)
         let scalU = IR.getUnits (if arrayOnLeft then rRes else lRes)
         let luB, ruB = if arrayOnLeft then (arrU, scalU) else (scalU, arrU)
-        match unitRulesForArrayOp "an elementwise array/scalar operator" op luB ruB (Some tR) with
+        match arrayOpUnits "an elementwise array/scalar operator" luB ruB with
         | Error e -> Error e
         | Ok resUnits ->
         let sp = mergeSpan left.Span right.Span
@@ -663,7 +687,17 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
                          | _ -> false)
                  | _ -> false)
             | _ -> false
-        if elemIsLetLambdaParam then env.Shared.PendingLetLambda.Value <- true
+        // So does a GENERIC element beside a numeric literal (`row * 0.5` over `row: T^1`): the literal takes the
+        // width of each instance's cells (formalism 2.4), as in `x * 0.5` over `x: T`. Typed at the literal's own
+        // default, a Float32 instance computed and returned Float64 cells.
+        let elemIsGenericBesideLiteral =
+            match op, (if arrayOnLeft then lRes, tR else rRes, tL) with
+            | (OpAdd | OpSub | OpMul | OpDiv | OpMod), (ArrayElem arr, scalar) when isNumericLiteralOperand scalar ->
+                (match env.Shared.Subst.Resolve arr.ElemType |> IR.stripUnits with
+                 | IRTInfer eid -> env.Shared.Subst.IsPolymorphicId eid
+                 | _ -> false)
+            | _ -> false
+        if elemIsLetLambdaParam || elemIsGenericBesideLiteral then env.Shared.PendingLetLambda.Value <- true
         let synthResult = inferExpr env synth
         env.Shared.PendingLetLambda.Value <- false
         synthResult |> Result.map (fun tSynth ->

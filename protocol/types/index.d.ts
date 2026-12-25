@@ -248,7 +248,13 @@ export interface BladeClient {
   available(): Availability;
   /** Lazily spawns and pings on first use. Rejects with a plain Error for
    *  transport failure (unavailable, backing off, timed out) or a
-   *  ProtocolError for an `{"error": ...}` response. */
+   *  ProtocolError for an `{"error": ...}` response.
+   *
+   *  Every request method shares one rule: the client writes ONE request at a
+   *  time and queues the rest, so `timeoutMs` runs from the moment the request
+   *  is written, not from the call. A request that outlives it is rejected
+   *  alone; the process is stopped to cancel it and the queued requests go to
+   *  the next one. */
   check(fileName: string, source: string, tier: Tier, timeoutMs?: number): Promise<CheckResponse>;
   checkCells(
     fileName: string,

@@ -1,0 +1,5 @@
+// TEST: An array literal of the wrong length in an if arm is refused (rejects)
+// Gap G631: as in a `match` arm (272) and outside any branch.
+let n: Int64 = 0
+let x: Array<Float64 like Idx<3>> = if n == 0 then [1.0, 2.0, 3.0] else [1.0, 2.0]
+// ERROR: BL3007

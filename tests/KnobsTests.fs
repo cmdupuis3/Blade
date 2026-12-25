@@ -61,9 +61,29 @@ let private fmtOrigin (o: (string * Toolchain.Origin) option) =
     | Some (v, Toolchain.FromEnv) -> "Env " + fmtStr v
     | Some (v, Toolchain.FromFile) -> "File " + fmtStr v
 let private normalize (s: string) =
-    let lad = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
-    s.Replace(AppContext.BaseDirectory.Replace("\\", "\\\\"), "<base>\\\\")
-     .Replace(lad.Replace("\\", "\\\\"), "<localappdata>")
+    let stores = Platforms.cacheRoot () |> Option.defaultValue "<no cache root>"
+    s.Replace(AppContext.BaseDirectory.Replace("\\", "\\\\"), (if OperatingSystem.IsWindows() then "<base>\\\\" else "<base>/"))
+     .Replace(stores.Replace("\\", "\\\\"), (if OperatingSystem.IsWindows() then "<localappdata>\\\\Blade" else "<localappdata>/Blade"))
+
+/// The tables were recorded on Windows. Elsewhere a row's paths, in its setting
+/// and in the recorded text, are read as this system's: `C:\bt\cache` is
+/// `/bt/cache`. (Not a `\` before a quote: that one escapes the quote.)
+let private hostPaths (s: string) : string =
+    if OperatingSystem.IsWindows() then s
+    else
+        let noDrive = Text.RegularExpressions.Regex.Replace(s, @"[cC]:(?=\\)", "")
+        Text.RegularExpressions.Regex.Replace(noDrive, @"\\+(?!"")", "/")
+
+/// hostPaths for the readers of a path LIST, whose separator is `;` on Windows
+/// and `:` elsewhere: the two swap, in the setting and in the recorded text.
+let private hostPathList (s: string) : string =
+    if OperatingSystem.IsWindows() then s
+    else hostPaths s |> String.map (fun c -> if c = ';' then ':' elif c = ':' then ';' else c)
+
+let private hostTextOf (reader: string) : string -> string =
+    match reader with
+    | "LinAlgPatterns.blasCompileLink" | "LinAlgPatterns.lapackCompileLink" -> hostPathList
+    | _ -> hostPaths
 
 // ---------------------------------------------------------------------------
 // One row's environment.
@@ -342,6 +362,14 @@ let private tables : (string * (string * string option) list * (string * string)
       ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "1:2:3") ], None, "default|default|32|64|env BLADE_POOL_RETAIN|Some \"1:2:3\"")
       ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "-1:4") ], None, "default|default|32|64|env BLADE_POOL_RETAIN|Some \"-1:4\"")
       ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "off") ], None, "off|0|4|8|env BLADE_POOL_RETAIN|None")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "small") ], None, "small|small|32|64|env BLADE_POOL_RETAIN|None")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some " Default + SMALL ") ], None, "default|default|32|64|env BLADE_POOL_RETAIN|Some \"Default + SMALL\"")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "default+small") ], None, "small|small|32|64|env BLADE_POOL_RETAIN|None")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "ON+small") ], None, "retain|1+small|64|96|env BLADE_POOL_RETAIN|None")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "4:8+small") ], None, "pair|4:8+small|4|8|env BLADE_POOL_RETAIN|None")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "+small") ], None, "default|default|32|64|env BLADE_POOL_RETAIN|Some \"+small\"")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "small+small") ], None, "default|default|32|64|env BLADE_POOL_RETAIN|Some \"small+small\"")
+      ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "8:4+small") ], None, "default|default|32|64|env BLADE_POOL_RETAIN|Some \"8:4+small\"")
       ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", None) ], Some [ ("BLADE_POOL_RETAIN", "1") ], "retain|1|64|96|blade.toolchain.json|None")
       ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "") ], Some [ ("BLADE_POOL_RETAIN", "off") ], "off|0|4|8|blade.toolchain.json|None")
       ("Toolchain.poolRetention", [ ("BLADE_POOL_RETAIN", Some "2:4") ], Some [ ("BLADE_POOL_RETAIN", "1") ], "pair|2:4|2|4|env BLADE_POOL_RETAIN|None")
@@ -794,6 +822,8 @@ let private k16bTables : (string * K16bReader * string * (string * string option
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("CodeGenExprSupport.foldRowSlotsPolicy", K16bFn ("Blade.CodeGenExprSupport", "foldRowSlotsPolicy", [  ]), "BLADE_FOLD_ROW_SLOTS", [  ],
        [ "RowSlotsAdmit"; "RowSlotsOff"; "RowSlotsPrefer" ], "000010111010000000000000000000000000000000000200000000000000")
+      ("CodeGenExprSupport.gemmTileEnabled", K16bFn ("Blade.CodeGenExprSupport", "gemmTileEnabled", [  ]), "BLADE_GEMM_TILE", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("CodeGenExprSupport.syrkTileEnabled", K16bFn ("Blade.CodeGenExprSupport", "syrkTileEnabled", [  ]), "BLADE_SYRK_TILE", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("CodeGenExprSupport.antisymTileSchedule", K16bFn ("Blade.CodeGenExprSupport", "antisymTileSchedule", [  ]), "BLADE_ANTISYM_TILE", [  ],
@@ -1057,7 +1087,13 @@ let private runK16bTables (check: string -> bool -> string -> unit) =
             let mutable changed = 0
             let bad =
                 [ for (i, s) in List.indexed k16bSpellings do
-                    Environment.SetEnvironmentVariable(knob, Option.toObj s)
+                    let hostText = hostTextOf id
+                    // `/abs` has no drive, so Windows does not read it as `C:\abs`;
+                    // elsewhere the two are one path.
+                    let i =
+                        if s = Some "/abs" && hostText "C:\\abs" = "/abs"
+                        then List.findIndex ((=) (Some "C:\\abs")) k16bSpellings else i
+                    Environment.SetEnvironmentVariable(knob, Option.toObj (Option.map hostText s))
                     let got = k16bRun r
                     Environment.SetEnvironmentVariable(knob, null)
                     let old = if i < pattern.Length then (let j = k16bDigits.IndexOf pattern[i] in if j >= 0 && j < values.Length then values[j] else "?") else "?"
@@ -1068,6 +1104,7 @@ let private runK16bTables (check: string -> bool -> string -> unit) =
                             changed <- changed + 1
                             if n = old then "T12 ROW EQUALS THE OLD RESULT " + old else n
                         | None -> old
+                    let expected = hostText expected
                     if got <> expected then yield $"{knob}={fmtOpt s}: expected {expected} (old {old}), new {got}" ]
             for (k, _) in fixedEnv do Environment.SetEnvironmentVariable(k, null)
             check $"table {id}" bad.IsEmpty
@@ -1253,11 +1290,13 @@ let private runChecks (blockName: string) (stateful: bool) (suiteCleared: string
                 let bad =
                     rows
                     |> List.choose (fun (_, env, file, expected) ->
-                        let got = withRow env file (f env)
+                        let hostPaths = hostTextOf readerName
+                        let hostEnv = env |> List.map (fun (k, v) -> (k, Option.map hostPaths v))
+                        let got = withRow hostEnv file (f hostEnv)
                         let expected =
                             match tablesT12 |> List.tryFind (fun (r, e, _) -> r = readerName && e = env && file.IsNone) with
-                            | Some (_, _, changed) -> changed
-                            | None -> expected
+                            | Some (_, _, changed) -> hostPaths changed
+                            | None -> hostPaths expected
                         if got = expected then None
                         else
                             let envText = env |> List.map (fun (k, v) -> $"{k}={fmtOpt v}") |> String.concat " "

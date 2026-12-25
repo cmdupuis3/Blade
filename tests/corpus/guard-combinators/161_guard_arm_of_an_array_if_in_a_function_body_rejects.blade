@@ -1,0 +1,10 @@
+// TEST: Guard Arm Of An Array If In A Function Body (rejects)
+// G331: in a function body an `if` value that selects between computed arrays is
+// BL6002 (formalism 10.2), and an array guard in an arm is such an array, as
+// `m |> compute` is. It passed the rule and failed in g++ (BL9002).
+let cf: Array<Float64 like Idx<3>> = [1.5, 0.0, -2.0]
+let cf2: Array<Float64 like Idx<3>> = [9.0, 4.0, 3.0]
+function f(p: Bool) -> Array<Float64 like Idx<3>> = if p then guard(true, cf) |> compute else cf2
+let r = f(true)
+// ERROR: BL6002
+// ERROR-CONTAINS: selects between computed arrays

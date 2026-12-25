@@ -1,0 +1,50 @@
+// TEST: Every spelling of a kernel takes a label range
+// ============================================================================
+// The kernel of a label range written as a stored object_for, a named function
+// (its parameter annotated or not), a named lambda, a composition, over a stored
+// loop, and inside a function body. A kernel whose parameter is a label takes the
+// range and a column of labels alike.
+// ============================================================================
+type P = EnumIdx<["a", "b"]>
+type I = Idx<3>
+let x: Array<Float64 like P> = [1.5, 2.5]
+let c: Array<P like I> = ["b", "a", "b"]
+function twice(i: Nat<P>) -> Float64 = x(i) * 2.0
+function bare(i) = x(i) * 2.0
+function same(i: Nat<P>) = i
+function scale2(w: Array<Float64 like P>) -> Array<Float64 like P> = {
+    method_for(range<P>) <@> lambda(i) -> w(i) * 2.0 |> compute
+}
+let k = object_for(lambda(i: Nat<P>) -> x(i) * 2.0)
+let f = lambda(i: Nat<P>) -> x(i) * 2.0
+let lead = lambda(i: Nat<P>, j: Nat<I>) -> x(i)
+
+let k_range = k <@> range<P> |> compute
+// EXPECT: k_range = [3.0, 5.0]
+let k_column = k <@> c |> compute
+// EXPECT: k_column = [5.0, 3.0, 5.0]
+let twice_range = method_for(range<P>) <@> twice |> compute
+// EXPECT: twice_range = [3.0, 5.0]
+let twice_column = method_for(c) <@> twice |> compute
+// EXPECT: twice_column = [5.0, 3.0, 5.0]
+let bare_range = method_for(range<P>) <@> bare |> compute
+// EXPECT: bare_range = [3.0, 5.0]
+let bare_call = bare("b")
+// EXPECT: bare_call = 5.0
+let same_range = method_for(range<P>) <@> same |> compute
+// EXPECT: same_range = ["a", "b"]
+let f_range = method_for(range<P>) <@> f |> compute
+// EXPECT: f_range = [3.0, 5.0]
+let f_called = method_for(range<P>) <@> lambda(i) -> f(i) |> compute
+// EXPECT: f_called = [3.0, 5.0]
+let lead_range = method_for(range<P, I>) <@> lead |> compute
+// EXPECT: lead_range = [[1.5, 1.5, 1.5], [2.5, 2.5, 2.5]]
+let staged = (object_for(lambda(i) -> x(i)) >>@ object_for(lambda(v) -> v * 2.0)) <@> range<P> |> compute
+// EXPECT: staged = [3.0, 5.0]
+let loop = method_for(range<P>)
+let loop_cells = loop <@> lambda(i) -> x(i) |> compute
+// EXPECT: loop_cells = [1.5, 2.5]
+let loop_labels = loop <@> lambda(i) -> i |> compute
+// EXPECT: loop_labels = ["a", "b"]
+let doubled = scale2(x)
+// EXPECT: doubled = [3.0, 5.0]

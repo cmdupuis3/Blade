@@ -5,7 +5,8 @@
 # story is written against (MSYS2 ucrt64 g++, MSYS2 clang64 clang, MS-MPI, the
 # OpenBLAS prebuilt). They use the stock `windows-latest` image plus what
 # .github/actions/setup-blade-toolchain installs -- no container is involved.
-# The cheap default gate runs on Linux; the `build` job says why.
+# The cheap default gate runs on Linux (the `build` job says why), and so does a
+# second copy of the smoke sample, `smoke-linux`.
 #
 # WHAT RUNS BY DEFAULT IS DELIBERATELY SMALL. Every push and pull request gets
 # the `build` job -- `dotnet build`, then the byte-pinned LLVM emission
@@ -271,6 +272,59 @@ jobs:
         if: always()
         with:
           name: logs-smoke
+          path: ci-logs
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # ------------------------------------------------------------------------
+  # The same sample on Linux, with the distribution's g++ and libraries. What it
+  # sees and the Windows lanes cannot: int64_t is `long` there, not `long long`;
+  # glibc's names and math; libraries and MPI found the Linux way. No executable
+  # cache: a cold run is about 2 minutes on 4 cores.
+  # ------------------------------------------------------------------------
+  smoke-linux:
+    name: corpus smoke sample (C++ lane, Linux)
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'labeled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Native toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ clang libopenblas-dev liblapacke-dev libnetcdf-dev netcdf-bin libopenmpi-dev openmpi-bin
+
+      - name: Build
+        run: dotnet build Blade.fsproj -c Release
+
+      # BLADE_BLAS=1 for the probes only: `blade test` pins the BLAS route itself.
+      - name: Assert the toolchain is complete
+        shell: pwsh
+        env:
+          BLADE_BLAS: '1'
+        run: >
+          ./.github/scripts/Assert-Toolchain.ps1
+          -Blade ./bin/Release/net10.0/Blade
+          -Require gpp,llvm,blas,lapack,netcdf,mpi
+
+      - name: Corpus smoke sample
+        timeout-minutes: 20
+        shell: pwsh
+        run: >
+          ./.github/scripts/Invoke-BladeTest.ps1
+          -Blade ./bin/Release/net10.0/Blade
+          -Name 'blade test smoke (Linux)'
+          -BladeArgs 'test','smoke'
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: logs-smoke-linux
           path: ci-logs
           retention-days: 7
           if-no-files-found: ignore

@@ -1,0 +1,7 @@
+// TEST: A Packed Read By A Literal That Is No Label (rejects)
+// Gap G752: the second coordinate was never compared with the labels.
+// ERROR: BL4003
+type R = EnumIdx<[3, 1, 2]>
+let v: Array<Int64 like R> = [30, 10, 25]
+let S = method_for(v, v) <@> lambda(x, y) where comm(x, y) -> x + y |> compute
+let f = S(3, 0)

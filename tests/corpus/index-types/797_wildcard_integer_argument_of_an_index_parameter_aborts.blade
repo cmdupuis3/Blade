@@ -1,0 +1,9 @@
+// TEST: A wildcard integer passed to an index parameter is checked (aborts)
+// `Nat<_>` into `Nat<Lat>` is an integer into an index type: the call's checked
+// door, as for an `Int64` argument (it was refused).
+// ABORT: error[BL8006]: index cast out of range: the value is outside Lat (0 .. 2)
+type Lat = Idx<3>
+let t: Array<Float64 like Lat> = [1.5, 2.5, 3.5]
+function takes(r: Nat<Lat>) -> Float64 = t(r)
+function pass(n: Nat<_>) -> Float64 = takes(n)
+let bad = pass(7)

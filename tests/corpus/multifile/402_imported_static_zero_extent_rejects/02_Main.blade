@@ -1,0 +1,8 @@
+// TEST: A zero static imported by name is a dimension with no content (rejects)
+// MODULE: Main
+// Gap G615: an imported static was not followed.
+module Main
+from Lib import n0
+type Nothing = Idx<n0>
+let r = method_for(range<Nothing>) <@> lambda(i) -> Float64(i) |> compute
+// ERROR: BL3039 @ 6:20-6:22

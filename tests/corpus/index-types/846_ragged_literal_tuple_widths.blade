@@ -1,0 +1,14 @@
+// TEST: The literals inside a ragged literal's tuples take the declared widths
+// Gap G572: with no annotation a tuple's literals are Int32 and Float32; an
+// annotation of the array fixes them at Int64 and Float64.
+let dflt = [[(1, 0.5)], [(2, 1.5), (3, 2.5)]]
+let i32: Int32 = dflt(1, 0)[0]
+let f32: Float32 = dflt(1, 1)[1]
+// EXPECT: i32 = 2
+// EXPECT: f32 = 2.5
+let an: Array<(Int64, Float64) like Idx<2>, RaggedIdx<_>> = [[(5000000000, 0.5)], [(2, 0.1), (3, 0.3)]]
+// EXPECT: an = [[(5000000000, 0.5)], [(2, 0.1), (3, 0.3)]]
+let i64: Int64 = an(0, 0)[0]
+let f64: Float64 = an(1, 0)[1]
+// EXPECT: i64 = 5000000000
+// EXPECT: f64 = 0.1

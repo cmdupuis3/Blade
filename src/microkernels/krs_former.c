@@ -21,12 +21,9 @@
 #include <math.h>
 #include <time.h>
 #include <immintrin.h>
+#include "mk_port.h"
 
-static double wall(void){
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + 1e-9*(double)ts.tv_nsec;
-}
+static double wall(void){ return mk_now(); }
 
 /* ---------------------------------------------------------------- utility */
 
@@ -327,6 +324,33 @@ static double peak_probe(void){
     return gf;
 }
 
+/* The same probe with 512-bit registers.  0 on a CPU (or build) without AVX-512.
+ * peak_probe() above stays 256-bit, so "% of peak" keeps its old meaning. */
+static double peak_probe512(void){
+#ifdef __AVX512F__
+    __m512d a[12];
+    for (int r=0;r<12;r++) a[r]=_mm512_set1_pd(1.0+0.1*r);
+    __m512d a0=a[0],a1=a[1],a2=a[2],a3=a[3],a4=a[4],a5=a[5];
+    __m512d a6=a[6],a7=a[7],a8=a[8],a9=a[9],aA=a[10],aB=a[11];
+    __m512d x=_mm512_set1_pd(1.0000000001), y=_mm512_set1_pd(0.9999999999);
+    const long iters = 20000000L;
+    double t0 = wall();
+    for (long i=0;i<iters;i++){
+        a0=_mm512_fmadd_pd(x,y,a0); a1=_mm512_fmadd_pd(x,y,a1); a2=_mm512_fmadd_pd(x,y,a2);
+        a3=_mm512_fmadd_pd(x,y,a3); a4=_mm512_fmadd_pd(x,y,a4); a5=_mm512_fmadd_pd(x,y,a5);
+        a6=_mm512_fmadd_pd(x,y,a6); a7=_mm512_fmadd_pd(x,y,a7); a8=_mm512_fmadd_pd(x,y,a8);
+        a9=_mm512_fmadd_pd(x,y,a9); aA=_mm512_fmadd_pd(x,y,aA); aB=_mm512_fmadd_pd(x,y,aB);
+    }
+    double t1 = wall();
+    __m512d s = a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+aA+aB;
+    double sink[8]; _mm512_storeu_pd(sink,s);
+    if (sink[0] == 12345.6789) printf(" ");
+    return (double)iters*12.0*8.0*2.0/(t1-t0)/1e9;
+#else
+    return 0.0;
+#endif
+}
+
 /* ------------------------------------------------------------------- main */
 static unsigned long long rngs = 0x853c49e6748fea9bULL;
 static double urand(void){
@@ -372,7 +396,9 @@ int main(int argc, char** argv){
     if (!strcmp(mode,"peak")){
         double g1 = peak_probe();
         printf("peak_probe: %.2f GFLOP/s (12 chains, 256-bit FMA, no memory)\n", g1);
-        printf("implied clock at 16 flops/cycle: %.3f GHz\n", g1/16.0);
+        double hz = mk_clock_hz()/1e9, g2 = peak_probe512();
+        printf("clock %.3f GHz, so 256-bit FMA gives %.1f flops/cycle\n", hz, g1/hz);
+        if (g2 > 0) printf("peak_probe512: %.2f GFLOP/s, %.1f flops/cycle\n", g2, g2/hz);
         return 0;
     }
 
@@ -432,7 +458,11 @@ int main(int argc, char** argv){
          * so % of peak is only meaningful against a concurrently measured peak */
         double pk = peak_probe();
         { double p2 = peak_probe(); if (p2 > pk) pk = p2; }
-        printf("  concurrent AVX2 peak probe: %.2f GFLOP/s (%.2f GHz implied)\n", pk, pk/16.0);
+        double pk5 = peak_probe512();
+        { double p2 = peak_probe512(); if (p2 > pk5) pk5 = p2; }
+        double hz = mk_clock_hz()/1e9;
+        printf("  concurrent peak probes: 256-bit %.2f GFLOP/s (%.1f flops/cycle), 512-bit %.2f GFLOP/s (%.1f flops/cycle), clock %.3f GHz\n",
+               pk, pk/hz, pk5, pk5/hz, hz);
         printf("bench n=%d d=%d reps=%d KC=%d cells=%zu (%.2f MB) prefixes=%.0f\n",
                n,d,reps,KC,total,total*8.0/1048576.0,prefixes);
         printf("  alg flops = 3*cells*d = %.3f GFLOP ; ArmB issued = %.3f GFLOP (lane waste %.1f%%)\n",
@@ -460,8 +490,9 @@ int main(int argc, char** argv){
             double chk = 0.0;
             for (size_t z=0; z<total; z += (total/9973)+1) chk += C[z];
             double nspc = best*1e9/(double)total;
-            printf("  %s  t=%.4f s  %8.2f ns/cell   alg %6.2f GF/s   issued %6.2f GF/s  (%4.1f%% of peak)  chk=%.6g\n",
-                   name, best, nspc, alg/best/1e9, iss/best/1e9, 100.0*(iss/best)/(pk*1e9), chk);
+            printf("  %s  t=%.4f s  %8.2f ns/cell   alg %6.2f GF/s   issued %6.2f GF/s  (%4.1f%% of 256-bit peak, %4.1f%% of 512-bit)  chk=%.10g\n",
+                   name, best, nspc, alg/best/1e9, iss/best/1e9, 100.0*(iss/best)/(pk*1e9),
+                   pk5>0 ? 100.0*(iss/best)/(pk5*1e9) : 0.0, chk);
             fflush(stdout);
         }
         return 0;

@@ -14,10 +14,10 @@ let compilerVersion = Blade.RunRecord.bladeVersion
 /// and a sample of the corpus-category keys (one per tests/corpus/<dir>;
 /// multiword ones also accept the unhyphenated spelling). Listed for `--help`.
 let internal usageTestBlockKeys =
-    [ "access"; "alloc"; "attrs"; "cell-epilogue"; "cli"; "closure-capture"; "corpus-wiring"; "csv"; "cuda"; "diagnostics"; "display-frames"
+    [ "access"; "alloc"; "attrs"; "build-lines"; "cell-epilogue"; "cli"; "closure-capture"; "corpus-wiring"; "csv"; "cuda"; "diagnostics"; "display-frames"
       "docs"; "doctor"; "emitter-names"; "examples"
       "flatpath"; "gr-render"; "hybrid"; "icechunk"; "ide-cells"; "ide-eval"; "ide-references"
-      "ide-serve"; "instance-guards"; "knobs"; "lapack"; "lietables"; "linalg"; "llvm"; "llvm-bench"; "module-resolve"; "mpi"
+      "ide-serve"; "instance-guards"; "knobs"; "lapack"; "lietables"; "linalg"; "linalg-empty"; "llvm"; "llvm-bench"; "module-resolve"; "mpi"
       "multifile"; "netcdf"; "normalize"; "omp-coverage"; "omp-pragma"; "omp-reduce"; "optimize"; "orbit-scatter"; "owned-move"; "pch"; "print-form"
       "oracles"; "orbrank"; "orbwreath"; "permoracle"; "permspec"; "pgoracle"; "pgspec"; "polyoracle"; "rec-step"
       "provider-desugar"; "rand-mirror"; "rep-check"; "rep-differential"; "rep-reject"; "row-tile"; "run-record"
@@ -53,10 +53,10 @@ let printUsage () =
     printfn "                                    source file's directory as its working directory"
     printfn "      --verbose                     ... keep the build directory and report its path"
     printfn "      --mpi <N>                     ... with `where mpi` kernels decomposed across"
-    printfn "                                    N ranks (compiled -lmsmpi, run under mpiexec)"
+    printfn "                                    N ranks (run under mpiexec)"
     printfn "      --memcheck                    ... as a Debug+AddressSanitizer build that prints"
     printfn "                                    a BLADE-MEMCHECK allocator-stats line on stderr"
-    printfn "                                    at exit (Windows: needs a vcvars64 environment;"
+    printfn "                                    at exit (Windows: needs MSYS2 clang64 or vcvars64;"
     printfn "                                    equivalently set BLADE_MEMCHECK=1)"
     printfn "      --cuda                        ... emitting `where cuda` kernels as device code"
     printfn "      --run-record <out.json>       ... writing the JSON run record (input manifest,"
@@ -137,12 +137,16 @@ let printUsage () =
     printfn "                 The shortest loop a `where omp` licence opens a thread team for, in cells"
     printfn "                 of simple arithmetic (default %d; a division counts as 1 cell more, an exp" Blade.Knobs.ompMinLengthDefault
     printfn "                 or sin as 32 more). 0 threads every licensed loop (BLADE_OMP_MIN_LENGTH)."
+    printfn "  --blas-prefer auto|native|library"
+    printfn "                 Who computes gram(A, A) and `comm` row products when a BLAS library is on:"
+    printfn "                 Blade's own tile (native, and auto unless the library is MKL) or the library."
+    printfn "                 Results agree to rounding, not to the bit (BLADE_BLAS_PREFER)."
     printfn "  --strict-pins  Fail the build on unpinned confirm-and-pin deductions"
     printfn "                 (BL4010, normally warnings). For CI: forces the pin"
     printfn "                 decision into source. check / compile / emit / run."
     printfn "  --no-cache     Always run g++, ignoring the content-addressed"
-    printfn "                 executable cache (%%LOCALAPPDATA%%\\Blade\\exe-cache;"
-    printfn "                 BLADE_EXE_CACHE=0 / a path override it). compile / run / test."
+    printfn "                 executable cache (under %%LOCALAPPDATA%%\\Blade on Windows, ~/.cache/blade"
+    printfn "                 elsewhere; BLADE_EXE_CACHE=0 / a path override it). compile / run / test."
     printfn "  --verbose      Show codegen warnings, keep build intermediates, and on an internal"
     printfn "                 error print the raw back-end log / .NET stack trace"
     printfn "  --help         Show this help"
@@ -760,7 +764,8 @@ let runFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: stri
 //
 // A bare EXPRESSION snippet (`a`, `a + 1`) gets wrapped in a transient
 // binding (`let it = <expr>`), run, echoed, and discarded, so the session
-// stays untouched and repeating it echoes again. A bare identifier naming a
+// stays untouched and repeating it echoes again -- unless it wrote to a session
+// variable: then it is kept, as a reassignment is (formalism 10.2). A bare identifier naming a
 // session FUNCTION echoes its signature from the typechecker alone.
 //
 // Output lines are type-annotated by an in-process parse+typecheck(+lower,
@@ -785,7 +790,7 @@ let private runExeIn (cwd: string) (exeFile: string) : Result<int * string * str
         if proc.WaitForExit(60000) then
             Ok (proc.ExitCode, stdoutTask.Result, stderrTask.Result)
         else
-            (try proc.Kill() with _ -> ())
+            (try proc.Kill true with _ -> ())
             Error "Execution timed out after 60s"
     with ex ->
         Error $"Execution exception: {ex.Message}"
@@ -822,7 +827,8 @@ let internal compiledReplLane (srcPath: string) (cwd: string) : Result<int * str
 
 let replLoop () : int =
     printfn "Blade REPL (v%s) -- each submission echoes its last binding's (typed) value." compilerVersion
-    printfn "A bare expression (e.g. `a`, `a + 1`) evaluates and echoes without joining the session."
+    printfn "A bare expression (e.g. `a`, `a + 1`) evaluates and echoes without joining the session,"
+    printfn "unless it writes to a session variable: that write stays."
     printfn "Commands: :reset (clear session)  :show (print session)  :quit"
     printfn "Multi-line: unbalanced brackets continue on the next line, or use :paste ... :end"
     let engine = RS.ReplSession(Directory.GetCurrentDirectory())
@@ -837,7 +843,8 @@ let replLoop () : int =
     /// the interpreter falls short) is the engine's; this is the PRINTING half
     /// of the old compileRunEcho, and every stream it writes to -- rendered
     /// diagnostics, the fallback notice, the annotated echo, `[snippet not
-    /// kept]` -- is in the same order it always was.
+    /// kept]` -- is in the same order it always was. A clean run is committed
+    /// here, as the engine says it leaves the session.
     ///
     /// `transient` is the synthetic name a bare expression was wrapped in
     /// (stripped in display), else None. Returns Some (lines, printedCount,
@@ -845,6 +852,7 @@ let replLoop () : int =
     let compileRunEcho (candidate: ResizeArray<string>) (current: RS.Placement) (targetName: string option) (transient: string option)
         : (string[] * int * Map<string, ReplTypes.Info>) option =
         let useColor = not Console.IsErrorRedirected
+        engine.NextTransients <- (if transient.IsSome then Set.singleton current.Index else Set.empty)
         match engine.EvalCandidate(candidate, targetName, None, eprintfn "%s", [ current ]) with
         | RS.CandidateRejected (ds, sm) ->
             // Front-end / validate rejection: same diagnostics as compileToExe's Error arm.
@@ -881,7 +889,9 @@ let replLoop () : int =
             | Some l -> printfn "%s" (ReplTypes.annotate r.Info transient l); printed <- 1
             | None -> ()
             if r.Stderr.Trim() <> "" then eprintfn "%s" (r.Stderr.Trim())
-            if r.ExitCode = 0 then Some (r.Lines, printed, r.Info)
+            if r.ExitCode = 0 then
+                engine.Commit r.Committed
+                Some (r.Lines, printed, r.Info)
             else
                 eprintfn "[exit %d -- snippet not kept]" r.ExitCode
                 None
@@ -893,7 +903,9 @@ let replLoop () : int =
         let trimmed = snippet.Trim()
         if trimmed = "" then () else
         engine.BeginSubmission None
-        if RS.declRe.IsMatch (RS.classifyTarget trimmed) then
+        let isDecl = RS.declRe.IsMatch (RS.classifyTarget trimmed)
+        let assigned = if isDecl then None else RS.assignedRoot trimmed
+        if isDecl then
             // Declaration: rebinding replaces the earlier definition IN PLACE
             // so later snippets referencing the name see the update.
             let (candidate, idx) = engine.DeclarationCandidate trimmed
@@ -919,26 +931,23 @@ let replLoop () : int =
                     | _ -> ()
                 | _ -> ()
                 if printed = 0 then printfn "(ok)"   // defs print nothing new
-                engine.Commit candidate
                 lastLines <- lines
-        elif RS.assignRe.IsMatch (RS.classifyTarget trimmed) then
+        elif assigned.IsSome then
             // Reassignment (`b = b + 1`, `b += 1`, etc.): the engine wraps it
             // in a hidden binding whose value IS the ExprAssign, and KEEPS the
             // wrapper so the mutation persists.
             let (candidate, idx, hidden, row) = engine.AssignmentCandidate trimmed
             let current : RS.Placement = { Index = idx; Prefix = $"let {hidden} = ".Length; PrefixRow = row; SubLine = 1 }
-            let root = (RS.assignRe.Match (RS.classifyTarget trimmed)).Groups[1].Value
-            match compileRunEcho candidate current (Some root) None with
+            match compileRunEcho candidate current assigned None with
             | None -> ()                                    // static/unknown/etc -> not kept
             | Some (lines, printed, _) ->
                 if printed = 0 then printfn "(ok)"          // e.g. array reassign isn't auto-printed
-                engine.Commit candidate
                 lastLines <- lines
         else
             // Bare expression: `blade run` semantics only print top-level
             // BINDINGS, so wrap the expression in a transient one, run, and
-            // echo its value WITHOUT keeping it, so re-entering the same
-            // expression echoes again rather than diffing to silence.
+            // echo its value. The engine keeps it only when it wrote to the
+            // session.
             let curInfo = lazy (ReplTypes.sessionInfo (String.concat "\n\n" session + "\n"))
             let asFuncName =
                 RS.bareIdentifier trimmed
@@ -1122,6 +1131,10 @@ let internal llvmLaneDecision (d: Blade.Effects.Decision) : Blade.Effects.Decisi
                              $"C++ lane {cppForm}" ] @ List.tail (if d.Evidence.IsEmpty then [ "" ] else d.Evidence) }
     | "microkernel" | "tile-cache" when d.Outcome = Blade.Effects.Applied ->
         declined $"C++-lane {d.Rule}: the LLVM lane emits its own loop nest" []
+    // The short form replaces a call of the C++ lane's fold routine. This lane
+    // has no such routine (EmitLlvm.emitProdSum, emitReduce).
+    | "short-fold" ->
+        declined "C++-lane short-fold: the LLVM lane calls no fold routine, every fold is a loop in place, with a constant trip count when the length is known" []
     // The compound REPRESENTATION (rule `compound`, bench gap G9) holds for
     // both lanes as recorded: the LLVM lane emits exactly the compounds the
     // C++ lane compacts (a rank-1 mask over one dense axis, no trailing dims
@@ -1330,11 +1343,12 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                         match retention.Malformed with
                         | Some v -> Blade.Effects.Decisions.jsonString v
                         | None -> "null"
+                    let smallJs = if retention.Small then $"\"small_block\":{Blade.Toolchain.poolSmallBlockBytes}," else ""
                     let poolRuntime =
                         match poolLane with
                         | Blade.Toolchain.PoolLaneLlvm -> "llvm-shim"
                         | Blade.Toolchain.PoolLaneCpp -> "cpp-blade_pool"
-                    $",\"build\":{{\"pool_retain\":{{\"arm\":\"{retention.Arm}\",\"setting\":{Blade.Effects.Decisions.jsonString retention.Setting},\"source\":{Blade.Effects.Decisions.jsonString retention.Source},\"max_block\":{retention.MaxBlockBytes},\"budget\":{retention.BudgetBytes},\"budget_scope\":\"{Blade.Toolchain.poolBudgetScope poolLane}\",\"runtime\":\"{poolRuntime}\",\"malformed\":{malformed}}},\"print_form\":{Blade.Effects.Decisions.jsonString (Blade.PrintForm.describe ())}}}"
+                    $",\"build\":{{\"pool_retain\":{{\"arm\":\"{retention.Arm}\",\"setting\":{Blade.Effects.Decisions.jsonString retention.Setting},\"source\":{Blade.Effects.Decisions.jsonString retention.Source},\"max_block\":{retention.MaxBlockBytes},\"budget\":{retention.BudgetBytes},\"budget_scope\":\"{Blade.Toolchain.poolBudgetScope poolLane}\",\"runtime\":\"{poolRuntime}\",{smallJs}\"malformed\":{malformed}}},\"print_form\":{Blade.Effects.Decisions.jsonString (Blade.PrintForm.describe ())}}}"
                 // `{"file":..,"decisions":[..]}` -> add the manifest as a sibling.
                 let claimsJs =
                     let cjs = Blade.Effects.Decisions.renderJson filePath claims

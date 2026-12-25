@@ -1,0 +1,8 @@
+// TEST: An array literal in an if arm takes the declared unit
+// Gap G631.
+Unit meters
+let n: Int64 = 1
+let d: Array<Float64<meters> like Idx<2>> = if n > 0 then [1.5, 2.0] else [3.0, 4.0]
+let e: Array<Float64<meters> like Idx<2>> = [0.5, 1.0]
+let total: Float64<meters> = d(0) + e(0)
+// EXPECT: total = 2.0

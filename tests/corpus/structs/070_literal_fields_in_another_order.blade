@@ -1,0 +1,27 @@
+// TEST: a struct literal written in another order fills the declared fields
+// B6: the C++ literal is positional (C++17 has no designated initializers), so
+// its values follow the DECLARATION whatever order the source wrote: two fields
+// of one type swapped would be a silent wrong value. A literal, a `..base`
+// spread, a static, a nested literal and an array field.
+struct P {
+    a: Float64,
+    b: Float64,
+    n: Int64
+}
+struct Q {
+    v: Array<Float64 like Idx<2>>,
+    p: P,
+    c: Float64
+}
+let p = P { n = 7, b = 2.0, a = 1.0 }
+let q = P { b = 5.0, ..p }
+let static s = P { b = 4.0, n = 9, a = 3.0 }
+let whole = Q { c = 0.5, p = P { b = 20.0, a = 10.0, n = 1 }, v = [6.0, 8.0] }
+let r1 = p.a - p.b
+let r2 = q.a - q.b
+let r3 = s.a - s.b
+let r4 = whole.p.a - whole.p.b + whole.v(1) + whole.c
+// EXPECT: r1 = -1.0
+// EXPECT: r2 = -4.0
+// EXPECT: r3 = -1.0
+// EXPECT: r4 = -1.5

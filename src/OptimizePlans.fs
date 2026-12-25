@@ -975,6 +975,9 @@ type OptimizerPlans =
       /// reference census Lowering installs before the per-module optimizer
       /// runs; None until then (a foreign callee then declines, fail closed).
       CallElideRefs: Set<IRId> option
+      /// OptimizeTranspose.fs, CallableLetProgram: every module's `let` that is
+      /// a second name of a callable and is never assigned, by binding id.
+      CallableLets: Map<IRId, IRId>
       /// OptimizeTranspose.fs, AliasElideTable: the elided `let X = Y` copies.
       AliasElide: Set<IRId>
       InPlace: InPlaceFamily
@@ -1022,6 +1025,7 @@ let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
       Orbit = { PullAudits = Map.empty; ActionAudits = Map.empty }
       GroupAgg = { ByGk = Map.empty; ByGroupBy = Map.empty; ByPeel = Map.empty }
       CallElideRefs = None
+      CallableLets = Map.empty
       AliasElide = Set.empty
       InPlace =
           { LuCompanion = { Factors = Set.empty; Solves = Map.empty; Lasts = Set.empty }

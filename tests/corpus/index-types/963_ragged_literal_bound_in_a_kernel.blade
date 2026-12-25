@@ -1,0 +1,45 @@
+// TEST: A ragged literal bound inside a kernel's block
+// Gap G597: the C++ lane had no storage for one there and refused the program
+// (BL7001). A map's kernel is called, so its body stores the literal as any
+// function does; a fold's kernel and a predicate store it where they stand.
+type Three = Idx<3>
+type Two = Idx<2>
+let xs: Array<Float64 like Three> = [1.0, 2.0, 3.0]
+let constant = method_for(range<Two>) <@> lambda(i) -> {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    r(1, 0)
+} |> compute
+// EXPECT: constant = [2.0, 2.0]
+let by_position = method_for(range<Two>) <@> lambda(i) -> {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    r(i, 0)
+} |> compute
+// EXPECT: by_position = [1.0, 2.0]
+let computed = method_for(xs) <@> lambda(x) -> {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[x], [x * 2.0, x * 3.0]]
+    r(0, 0) + r(1, 1)
+} |> compute
+// EXPECT: computed = [4.0, 8.0, 12.0]
+let tuples = method_for(xs) <@> lambda(x) -> {
+    let r = [[(x, 1)], [(x * 2.0, 2), (x * 3.0, 3)]]
+    r(1, 1)[0]
+} |> compute
+// EXPECT: tuples = [3.0, 6.0, 9.0]
+let triangle = method_for(xs) <@> lambda(x) -> {
+    let t: Array<Float64 like DepIdx<Idx<2>, lambda(i) -> Idx<2 - i>>> = [[1.0, 2.0], [3.0]]
+    x * t(1, 0)
+} |> compute
+// EXPECT: triangle = [3.0, 6.0, 9.0]
+let folded = reduce(xs, lambda(a, b) -> {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    a + b * r(1, 0)
+})
+// (1 + 2 * 2) + 3 * 2
+// EXPECT: folded = 11.0
+let kept = mask(xs, lambda(v) -> {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    v > r(1, 0)
+})
+let large = compound(xs, kept)
+let above = reduce(large, (+))
+// EXPECT: above = 3.0

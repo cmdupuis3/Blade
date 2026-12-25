@@ -1,0 +1,23 @@
+// TEST: Composed Stage Over A Computed Array
+// G339, the front-end half: `both <$> A` over a stored or computed array is the
+// map of `both` over A, and a map's kernel is one callable, which the
+// composition `f >> g` is not (BL3007 "got Compose"). The stage is applied as
+// its parts in order, first f, then g: named, inline, and in a function body.
+type I = Idx<3>
+let a: Array<Float64 like I> = [1.5, 0.0, -2.0]
+let b: Array<Float64 like I> = [9.0, 4.0, 3.0]
+function dbl(z: Float64) -> Float64 = z * 2.0
+function inc(z: Float64) -> Float64 = z + 1.0
+let both = dbl >> inc
+let three = both >> dbl
+let r_computed = both <$> (a |> compute) |> compute
+let r_stored = both <$> b |> compute
+let r_inline = (inc >> dbl) <$> a |> compute
+let r_three = three <$> a |> compute
+function inside(x: Array<Float64 like I>) -> Array<Float64 like I> = both <$> x |> compute
+let r_inside = inside(a)
+// EXPECT: r_computed = [4.0, 1.0, -3.0]
+// EXPECT: r_stored = [19.0, 9.0, 7.0]
+// EXPECT: r_inline = [5.0, 2.0, -2.0]
+// EXPECT: r_three = [8.0, 2.0, -6.0]
+// EXPECT: r_inside = [4.0, 1.0, -3.0]

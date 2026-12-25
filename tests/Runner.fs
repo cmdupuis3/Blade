@@ -168,12 +168,9 @@ let testLower source =
 /// flags, alloc scopes, hoisted-name maps; plus TypeCheck/DeduceRep/TypeEnv/IR
 /// warning and deduction sinks). Per-execution-context is the right scope for
 /// one pipeline run per flow. The UNPROVEN part is the interaction with
-/// `Array.Parallel.mapi`, which reuses thread-pool threads across iterations:
-/// nobody here has demonstrated that an `AsyncLocal` written during iteration N
-/// is invisible to iteration N+1 on the same worker. (`runOnLargeStack` narrows
-/// the exposure — each pipeline runs on a fresh `Thread`, which captures a COPY
-/// of the pool thread's ExecutionContext, so writes made inside the pipeline do
-/// not flow back out to the pool thread. Narrows; does not close.)
+/// other pipelines running at the same moment. (One test no longer inherits
+/// what an earlier one left in an `AsyncLocal`: `mapInFlight` gives each test a
+/// thread of its own, and `runOnLargeStack` gives its pipeline another.)
 ///
 /// So removing the lock is an experiment, not a cleanup, and it is gated:
 /// `BLADE_TEST_FSHARP_PARALLEL=1` runs the pipeline unlocked. The DEFAULT stays
@@ -465,7 +462,7 @@ let runFullTest (testName: string) (source: string) (outputDir: string) (compile
     // run (below) stay outside the lock either way, so they parallelize freely
     // across tests.
     //
-    // Array.Parallel.mapi runs each test on a ~1 MB thread-pool thread, which
+    // mapInFlight runs each test on a thread with the default stack, which
     // the deep AST/IR recursion (e.g. ppl jet elaboration) can overflow — so
     // the pipeline runs on a large-stack thread. In the default (locked) mode
     // at most one such thread does the deep work at a time. See Runtime.fs.
@@ -1313,6 +1310,9 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
                 match Blade.Parser.parseMultiSource sources with
                 | Error e -> Some ([], e.Message)
                 | Ok program ->
+                    match Blade.ModuleResolve.unansweredImports program with
+                    | _ :: _ as ds -> Some (ds |> List.map (_.Code), ds |> List.map (_.Message) |> String.concat "\n")
+                    | [] ->
                     match Blade.TypeCheck.typeCheck program with
                     | Error errors ->
                         let ds = errors |> List.map Blade.TypeEnv.diagnosticOfCompileError
@@ -1445,7 +1445,9 @@ let runMultiFileTestsFull (name: string) (tests: (string * (string * string) lis
     { Block = name; Passed = passed; Failed = failed; Skipped = skipped; FailedNames = failedNames }
 
 /// Run test category with full C++ compilation and execution
-let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDir: string) =
+/// `afterTest` sees each source and its result on the worker that produced it, outside the
+/// pipeline lock (InterpDiff.PinWalks).
+let runTestCategoryWith (afterTest: string -> FullTestResult -> unit) (name: string) (tests: (string * string) list) (outputDir: string) =
     printHeader ($"Blade-DSL: {name} Tests (Full C++ Pipeline)")
     
     // Check g++ availability
@@ -1480,10 +1482,11 @@ let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDi
         let printLock = obj()
         
         testArray
-        |> Array.Parallel.mapi (fun idx (testName, source) ->
+        |> Blade.Tests.TestHarness.mapInFlight (fun idx (testName, source) ->
             let testWatch = System.Diagnostics.Stopwatch.StartNew ()
             let result = runFullTest testName source outputDir gppAvailable
             Blade.Tests.TestHarness.Timings.recordTest testName testWatch.Elapsed.TotalSeconds
+            afterTest source result
             let status =
                 match result.CompileResult with
                 | Ok _ -> "ok"
@@ -1637,6 +1640,9 @@ let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDi
     // the "Verdict:" line above and as every per-test [PASS]/[FAIL]/[SKIP].
     { Block = name; Passed = passed; Failed = failed;
       Skipped = skipped; FailedNames = failedResults |> List.map (_.TestName) }
+
+/// `runTestCategoryWith` and nothing after a test.
+let runTestCategoryFull (name: string) (tests: (string * string) list) (outputDir: string) = runTestCategoryWith (fun _ _ -> ()) name tests outputDir
 
 /// Run tests with C++ generation only (no compilation)
 let runTestCategoryGenOnly (name: string) (tests: (string * string) list) (outputDir: string) =

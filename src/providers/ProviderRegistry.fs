@@ -33,6 +33,16 @@ type PackedReadOpts = {
     Window: (int64 * int64) option
 }
 
+/// The C++ element type of a provider's pool. An Int64 is `int64_t`, the type
+/// every consumer names; `long long` is another type where `int64_t` is `long`
+/// (Linux, G621), so a library entry point that takes one casts at its call.
+let poolElemCpp (t: IRType) : string =
+    match t with
+    | IRTScalar ETFloat32 -> "float"
+    | IRTScalar ETInt32 -> "int"
+    | IRTScalar ETInt64 -> "int64_t"
+    | _ -> "double"
+
 /// THE PROVIDER BOUNDARY RULE: a missing value never crosses a provider
 /// boundary disguised as a number. One rule per stored variable, computed by
 /// the variable's provider from compile-time metadata (`ProviderSpec.
@@ -271,7 +281,10 @@ type ProviderSpec = {
     /// cppVarName, arrType (the prologue: metadata probe, chunk scratch
     /// buffer, fill value). Rows args: path, varName, cppVarName, destination
     /// pointer expression, lo and hi C++ expressions (the run [lo, hi) in
-    /// the variable's own ordinals), arrType. None: rank-1 streams refuse.
+    /// the variable's own ordinals), arrType. No Open: rank-1 streams refuse.
+    /// Rows also serve the bands of an elementwise consumer of a rank-2
+    /// variable, under GenStreamOpen's prologue; a provider with GenStreamOpen
+    /// and no Rows streams fibers only (the elementwise consumer is BL7001).
     GenStreamRowsOpen: (string -> string -> string -> IRArrayType -> string list) option
     GenStreamRows: (string -> string -> string -> string -> string -> string -> IRArrayType -> string list) option
     /// The natural block of a streamed variable along its LEADING axis --

@@ -1,0 +1,7 @@
+// TEST: An array literal that does not fit the other arm's width is refused (rejects)
+// Gap G631: the array in the other arm fixes Int32.
+let n: Int64 = 1
+let ks: Array<Int32 like Idx<2>> = [7, 8]
+let a = if n > 0 then ks else [1, 5000000000]
+// ERROR: BL3020
+// ERROR-CONTAINS: 5000000000

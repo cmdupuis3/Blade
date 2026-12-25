@@ -513,11 +513,12 @@ let runZarrTests () =
         elif Blade.Tests.Runner.isSkipNote e then SkipLines.skipf "  SKIP %s: %s" what e
         else check ($"{what}: baseline builds and runs") false e
 
-    // Fixture stores live under tests/fixtures/zarr_stores/ (not the repo root).
+    // The stores this block writes live under generated_cpp_tests/zarr_stores/,
+    // outside the tracked tree (gap G813: a run rewrote tracked files).
     // The SAME relative string resolves at the compiler cwd (compile-time
     // metadata loads) and, mirrored under generated_cpp_tests, at the exe
     // cwd (runtime reads/writes) — ZarrWrite/create_directories make parents.
-    let fixStore (name: string) = "tests/fixtures/zarr_stores/" + name
+    let fixStore (name: string) = "generated_cpp_tests/zarr_stores/" + name
 
     // ---------------------------------------------------------------
     // 1. Dtype mapping (pure)
@@ -986,7 +987,7 @@ let runZarrTests () =
      let foldSource = """
 import zarr as z
 
-let sample = z.load("tests/fixtures/zarr_stores/zarr_fold_store")
+let sample = z.load("generated_cpp_tests/zarr_stores/zarr_fold_store")
 let static xd = sample.dims.x |> z.read
 let static n = length(xd)
 let static ps = prodsum(xd, xd)
@@ -1022,7 +1023,7 @@ let b = ps
      let bigSource = """
 import zarr as z
 
-let sample = z.load("tests/fixtures/zarr_stores/zarr_fold_big")
+let sample = z.load("generated_cpp_tests/zarr_stores/zarr_fold_big")
 let static v = sample.vars.big |> z.read
 """
      (try
@@ -1051,7 +1052,7 @@ let static v = sample.vars.big |> z.read
 import spectra as sp
 import zarr as z
 
-let sample = z.load("tests/fixtures/zarr_stores/zarr_fold_store")
+let sample = z.load("generated_cpp_tests/zarr_stores/zarr_fold_store")
 type X = %s
 type Sig = Array<Float64 like X>
 let A: Sig = sample.vars.A |> z.read
@@ -3217,7 +3218,7 @@ let dev = reduce(back - T, (+), axes = 2)
     // whole translation unit with "redeclared as different kind of entity".
     // `j0` covers the same hazard from <cmath>'s Bessel functions.
     //
-    // The mangling is an EMISSION concern (CodeGenState.indexTypeCppName), so
+    // The mangling is an EMISSION concern (CodeGenState.typeCppName), so
     // the fixture asserts both halves: the Blade-visible names are untouched
     // (`sample.dims.time` still resolves in source), and the emitted C++ never
     // carries the bare alias.
@@ -3573,7 +3574,7 @@ let w = z.write("%s", A)
          | on, off -> check $"{label}: both arms build and run" false (sprintf "on %A / off %A" on off)
      try
         // (1) the D03 control: N = 10, C = 4, radius 1 -- 7 fetches per window, 3 cached.
-        let seg = Path.GetFullPath("tests/fixtures/zarr_stores/zarr_segments").Replace("\\", "/")
+        let seg = Path.GetFullPath("generated_cpp_tests/zarr_stores/zarr_segments").Replace("\\", "/")
         pair "halo-cache N=10 C=4" seg [ "d = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]" ]
             [ "\"form\":\"halo-chunk-cache\",\"fetches\":3,\"fetched_bytes\":96,\"decoded_bytes\":96,\"hits\":4,\"slots\":3,\"slot_bytes\":96" ]
             [ "\"form\":\"per-window\",\"fetches\":7,\"fetched_bytes\":224,\"decoded_bytes\":224,\"hits\":0" ]
@@ -4061,7 +4062,7 @@ let w = z.write("%s", A)
      let lcSource = """
 import zarr as z
 
-let sample = z.load("tests/fixtures/zarr_stores/zarr_lc")
+let sample = z.load("generated_cpp_tests/zarr_stores/zarr_lc")
 let data = z.load_compound(sample.vars.A, sample.vars.M) |> z.read
 """
      match lower lcSource with
@@ -5246,12 +5247,12 @@ let w = z.write("%s", W)
             | Error e -> check ($"window {label}: lowers") false e
         with ex -> check ($"window {label} e2e") false ex.Message)
     check "window: out-of-range bounds rejected at typecheck"
-        ((typeErrOf "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_win_blocks\")\nlet W = z.read_window(s.vars.C, 2, 7)\n").Contains "bounds")
-        (typeErrOf "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_win_blocks\")\nlet W = z.read_window(s.vars.C, 2, 7)\n")
+        ((typeErrOf "import zarr as z\nlet s = z.load(\"generated_cpp_tests/zarr_stores/zarr_win_blocks\")\nlet W = z.read_window(s.vars.C, 2, 7)\n").Contains "bounds")
+        (typeErrOf "import zarr as z\nlet s = z.load(\"generated_cpp_tests/zarr_stores/zarr_win_blocks\")\nlet W = z.read_window(s.vars.C, 2, 7)\n")
     // The IDE payload agrees: a window read is a provider-read binding, so
     // the fast tier's `providerRead` names the store member (the 3-arg
     // read_window arm of Ide.readOperandProvenance).
-    (let ideSrc = "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_win_blocks\")\nlet W = z.read_window(s.vars.C, 2, 6)\n"
+    (let ideSrc = "import zarr as z\nlet s = z.load(\"generated_cpp_tests/zarr_stores/zarr_win_blocks\")\nlet W = z.read_window(s.vars.C, 2, 6)\n"
      let (ideJson, ideCode) = Blade.Ide.ideCheckSource "zarr_win_ide.blade" ideSrc
      check "window: ide payload providerRead = {store s, member vars.C}"
          (ideCode = 0 && ideJson.Contains "\"providerRead\":{\"store\":\"s\",\"member\":\"vars.C\"}")
@@ -5262,7 +5263,7 @@ let w = z.write("%s", W)
     // NetCDF and CSV: one field-access resolution site, not three.
     let wrongSection = """
 import zarr as z
-let store = z.load("tests/fixtures/zarr_stores/zarr_e2e_v2")
+let store = z.load("generated_cpp_tests/zarr_stores/zarr_e2e_v2")
 let bad = store.vars.x
 """
     check "wrong section: a coordinate under .vars is refused, naming .dims"
@@ -5271,7 +5272,7 @@ let bad = store.vars.x
         (typeErrOf wrongSection)
     let wrongSectionRev = """
 import zarr as z
-let store = z.load("tests/fixtures/zarr_stores/zarr_e2e_v2")
+let store = z.load("generated_cpp_tests/zarr_stores/zarr_e2e_v2")
 let bad = store.dims.A
 """
     check "wrong section: a data array under .dims is refused, naming .vars"
@@ -5279,8 +5280,8 @@ let bad = store.dims.A
          && (typeErrOf wrongSectionRev).Contains "store.vars.A")
         (typeErrOf wrongSectionRev)
     check "window: dense variables rejected with steering"
-        ((typeErrOf "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_e2e_v2\")\nlet W = z.read_window(s.vars.A, 0, 2)\n").Contains "PACKED")
-        (typeErrOf "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_e2e_v2\")\nlet W = z.read_window(s.vars.A, 0, 2)\n")
+        ((typeErrOf "import zarr as z\nlet s = z.load(\"generated_cpp_tests/zarr_stores/zarr_e2e_v2\")\nlet W = z.read_window(s.vars.A, 0, 2)\n").Contains "PACKED")
+        (typeErrOf "import zarr as z\nlet s = z.load(\"generated_cpp_tests/zarr_stores/zarr_e2e_v2\")\nlet W = z.read_window(s.vars.A, 0, 2)\n")
     // K15 finding: a v2 _ARRAY_DIMENSIONS entry that is the JSON null names no dimension (the array's
     // names are synthesized, as for a v3 null name); it used to end in a null dereference (BL2008).
     let nullDimSrc = "import zarr as z\nlet s = z.load(\"tests/fixtures/zarr_stores/zarr_null_dim_v2\")\nlet a = s.vars.A\n"
@@ -5326,7 +5327,7 @@ let w = z.write("%s", C)
      if not zCaps.HasGpp then
          SkipLines.skipf "  SKIP zarr mpi differential: g++ not found"
      elif not Blade.Build.hasMpiLink.Value then
-         SkipLines.skipf "  SKIP zarr mpi differential: g++ cannot link MS-MPI (-lmsmpi)"
+         SkipLines.skipf "  SKIP zarr mpi differential: g++ cannot compile and link an MPI program"
      elif Blade.Build.mpiexecPath.Value.IsNone then
          SkipLines.skipf "  SKIP zarr mpi differential: mpiexec not found"
      else
@@ -5515,7 +5516,7 @@ let w = z.write("%s", C)
 import zarr as z
 
 type TimeIdx = Idx<3>
-let sd = z.load("tests/fixtures/zarr_stores/zarr_strm")
+let sd = z.load("generated_cpp_tests/zarr_stores/zarr_strm")
 let A = sd.vars.A |> z.%s
 let m2 = method_for(A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Float64 like TimeIdx>) where comm(x, y) -> prodsum(x, y) / 3.0 |> compute
 """
@@ -5525,7 +5526,7 @@ let m2 = method_for(A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Fl
 import zarr as z
 
 type TimeIdx = Idx<3>
-let sd = z.load("tests/fixtures/zarr_stores/zarr_strm")
+let sd = z.load("generated_cpp_tests/zarr_stores/zarr_strm")
 let A = sd.vars.A |> z.%s
 let m3 = method_for(A, A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Float64 like TimeIdx>, z2: Array<Float64 like TimeIdx>) where comm(x, y, z2) -> prodsum(x, y, z2) / 3.0 |> compute
 """
@@ -5536,7 +5537,7 @@ let m3 = method_for(A, A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array
 import zarr as z
 
 type TimeIdx = Idx<3>
-let sd = z.load("tests/fixtures/zarr_stores/zarr_strm")
+let sd = z.load("generated_cpp_tests/zarr_stores/zarr_strm")
 let A = sd.vars.A |> z.%s
 let mu = method_for(A) <@> lambda(x: Array<Float64 like TimeIdx>) -> prodsum(x, x) / 3.0 |> compute
 """
@@ -5547,7 +5548,7 @@ let mu = method_for(A) <@> lambda(x: Array<Float64 like TimeIdx>) -> prodsum(x, 
 import zarr as z
 
 type TimeIdx = Idx<3>
-let sd = z.load("tests/fixtures/zarr_stores/zarr_strm2")
+let sd = z.load("generated_cpp_tests/zarr_stores/zarr_strm2")
 let B = sd.vars.B |> z.%s
 let m2 = method_for(B, B) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Float64 like TimeIdx>) where comm(x, y) -> prodsum(x, y) / 3.0 |> compute
 """
@@ -5561,7 +5562,7 @@ let m2 = method_for(B, B) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Fl
 import zarr as z
 
 type TimeIdx = Idx<3>
-let sd = z.load("tests/fixtures/zarr_stores/zarr_strm")
+let sd = z.load("generated_cpp_tests/zarr_stores/zarr_strm")
 let A = sd.vars.A |> z.%s
 let (mu, m2) = (method_for(A) <@> lambda(x: Array<Float64 like TimeIdx>) -> prodsum(x, x) / 3.0) <&!> (method_for(A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Float64 like TimeIdx>) where comm(x, y) -> prodsum(x, y) / 3.0) |> compute
 """
@@ -5584,7 +5585,7 @@ let (mu, m2) = (method_for(A) <@> lambda(x: Array<Float64 like TimeIdx>) -> prod
 import zarr as z
 
 type TimeIdx = Idx<3>
-let sd = z.load("tests/fixtures/zarr_stores/zarr_strm")
+let sd = z.load("generated_cpp_tests/zarr_stores/zarr_strm")
 let A = sd.vars.A |> z.%s
 let (m2a, m2b) = (method_for(A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Float64 like TimeIdx>) where comm(x, y) -> prodsum(x, y) / 3.0) <&> (method_for(A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y: Array<Float64 like TimeIdx>) where comm(x, y) -> prodsum(x, y) * 2.0) |> compute
 """
@@ -5605,7 +5606,7 @@ let (m2a, m2b) = (method_for(A, A) <@> lambda(x: Array<Float64 like TimeIdx>, y:
      (let src = """
 import zarr as z
 
-let sd = z.load("tests/fixtures/zarr_stores/zarr_strm")
+let sd = z.load("generated_cpp_tests/zarr_stores/zarr_strm")
 let A = sd.vars.A |> z.stream
 let out = method_for(A) <@> lambda(x) -> x + x |> compute
 """
@@ -5769,3 +5770,82 @@ let m2 = method_for(A, A) <@> lambda(x: Array<Float32 like xdim>, y: Array<Float
     // ---------------------------------------------------------------
     printStandaloneFooter "Zarr Provider" passed failed (SkipLines.take ())
     if failed > 0 then 1 else 0
+
+/// The integration run's Zarr programs: five small ones, compiled and run, over
+/// a store of 11 cells in chunks of 4, so the last chunk is partial. They cover
+/// the block loop of a streamed fold, a stored read, grouped folds over the chunks, both store versions and
+/// the private spool; `blade test zarr` is the whole provider.
+let runZarrStreamSample () : BlockResult =
+    let block = "Zarr Stream Sample"
+    printHeader block
+    let mutable passed = 0
+    let mutable failedNames : string list = []
+    let mutable skipped = 0
+    // absolute, inside the harness's own scratch directory: the compiler and the program open the same store
+    let work = Path.GetFullPath "./generated_cpp_tests/zarr_sample"
+    let spool = Path.Combine(work, "spool")
+    Directory.CreateDirectory spool |> ignore
+    let store (version: int) = Path.Combine(work, $"v{version}").Replace('\\', '/')
+    let vars : ZarrWrite.WriteVar list =
+        [ { Name = "x"; DimNames = Some [ "n" ]; Shape = [ 11L ]; Chunks = [ 4L ]; FillValue = FillFloat -1.0
+            Data = ZarrWrite.WF64 [| for i in 1..11 -> float i |]; OmitChunks = []; Blade = None } ]
+    for (version, writer) in [ (2, ZarrWrite.writeStoreV2); (3, ZarrWrite.writeStoreV3) ] do
+        (try Directory.Delete(store version, true) with :? DirectoryNotFoundException -> ())
+        writer (store version) vars
+    let joined = "let sh = method_for(x) <@> lambda(v) -> v * 2.0\nlet a, b = object_for(<&!>) <@> (reduce(sh, (+), 0.0), reduce(method_for(sh) <@> lambda(v) -> v * v, (+), 0.0))\n"
+    let spooled = "let p = method_for(x) <@> lambda(v) -> v * 2.0 |> compute\nlet t = reduce(p, (+), 0.0)\nlet m = t / Float64(extents(p))\nlet r = reduce(method_for(p) <@> lambda(v) -> (v - m) * (v - m), (+), 0.0)\n"
+    let grant : PrivateSpoolPolicy = { Root = spool; TrackedWorkspaceBytes = 1048576UL; LogicalDiskBytes = 1048576UL; BlockCells = 0UL; ResidentBytes = 0UL }
+    // two folds of one group with a scalar over an earlier value between them share one run loop
+    let groups = "type CX = Chunked<s.index.n, 4>\nlet scale: Float64 = 2.0\nlet y: Array<Float64 like CX> = s.vars.x |> z.stream\nlet seg = segments(CX)\nlet g = group_by(y, seg)\nlet p = method_for(g) <@> lambda(r) -> reduce(r, (+)) |> compute\nlet twice = scale * 2.0\nlet q = method_for(g) <@> lambda(r) -> reduce(r, lambda(a, b) -> if a > b then a else b) |> compute\n"
+    // (name, store version, verb, reproducible build, spool grant, program tail, text the C++ must hold, printed lines)
+    let cases =
+        [ "joined_folds_stream_v2_repro", 2, "stream", true, None, joined, "// rank1-zarr-joined-scalars", [ "a = 132.0"; "b = 2024.0" ]
+          "joined_folds_stream_v3_repro", 3, "stream", true, None, joined, "// rank1-zarr-joined-scalars", [ "a = 132.0"; "b = 2024.0" ]
+          "stored_read_v3", 3, "read", false, None, "let out = method_for(x) <@> lambda(v) -> v + v |> compute\nlet t = reduce(out, (+))\n", "std::ifstream", [ "t = 132.0" ]
+          "two_pass_statistic_spooled_v2", 2, "stream", true, Some grant, spooled, "// private-statistic-spool-v1:", [ "r = 440.0" ]
+          "grouped_folds_share_a_run_loop_v2", 2, "stream", false, None, groups, "folded in the first peel's run loop", [ "p = [10.0, 26.0, 30.0]"; "q = [4.0, 8.0, 11.0]" ] ]
+    for (name, version, verb, repro, policy, tail, marker, wanted) in cases do
+        let saved = [ "BLADE_FP_REPRO"; "BLADE_FP_CONTRACT"; "BLADE_PRINT" ] |> List.map (fun k -> k, Environment.GetEnvironmentVariable k)
+        try
+            if repro then
+                Environment.SetEnvironmentVariable("BLADE_FP_REPRO", "1")
+                Environment.SetEnvironmentVariable("BLADE_FP_CONTRACT", "off")
+            // only the pinned names print: the spool form requires it of its terminal, the grouped form of its folds
+            Environment.SetEnvironmentVariable("BLADE_PRINT", wanted |> List.map (fun l -> l.Substring(0, l.IndexOf ' ')) |> String.concat ",")
+            let read = if tail = groups then "" else $"let x = s.vars.x |> z.{verb}\n"
+            let source = $"import zarr as z\nlet s = z.load(\"{store version}\")\n{read}{tail}"
+            let outcome =
+                match Blade.Lowering.lower source with
+                | Error e -> Error $"does not lower: {e}"
+                | Ok ir ->
+                    let cpp = genSelfContainedProgramFromIRWithOptions { PrivateSpool = policy } ir ("zarr_sample_" + name) |> fst
+                    if not (cpp.Contains marker) then Error $"the C++ does not hold `{marker}`"
+                    else
+                    let file = Path.Combine(work, $"zarr_sample_{name}.cpp")
+                    deployRuntimeHeaders work
+                    File.WriteAllText(file, cpp)
+                    match compileCpp file work with
+                    | Error e when BuildFailure.isSkip e -> Ok (Some (BuildFailure.text e))
+                    | Error e -> Error (BuildFailure.text e)
+                    | Ok exe ->
+                        match runExecutable exe with
+                        | Error e -> Error (BuildFailure.text e)
+                        | Ok (code, out) ->
+                            let lines = out.Split('\n') |> Array.map _.Trim()
+                            let missing = wanted |> List.filter (fun l -> not (Array.contains l lines))
+                            if code = 0 && missing.IsEmpty then Ok None
+                            else Error $"exit {code}, expected {wanted}, printed: {out.Trim()}"
+            match outcome with
+            | Ok None ->
+                passed <- passed + 1
+                resultLine Pass name (String.concat ", " wanted)
+            | Ok (Some why) ->
+                skipped <- skipped + 1
+                resultLine Skip name why
+            | Error why ->
+                failedNames <- failedNames @ [ name ]
+                resultLine Fail name why
+        finally
+            for (k, v) in saved do Environment.SetEnvironmentVariable(k, v)
+    printFooter block [ $"{passed} passed"; $"{failedNames.Length} failed"; $"{skipped} skipped" ]
+    { Block = block; Passed = passed; Failed = failedNames.Length; Skipped = skipped; FailedNames = failedNames }

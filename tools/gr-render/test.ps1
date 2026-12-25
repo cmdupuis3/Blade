@@ -77,6 +77,13 @@ function Resolve-GrDir {
 
 $gr = Resolve-GrDir -Explicit $GrDir
 $env:GRDIR = $gr
+# The PATH the BUILD runs under: the caller's, before GR's bin goes in front.
+# GR ships its own libstdc++ and libgcc DLLs in that folder, older than the
+# ones g++'s own programs (cc1plus, ld) are linked against, and with them
+# first on PATH the compiler dies at load: "g++.exe failed with exit code 1"
+# and nothing else. It went unseen while the helper was already built, since
+# build.ps1 then has nothing to compile.
+$buildPath = $env:PATH
 $env:PATH = (Join-Path $gr 'bin') + [System.IO.Path]::PathSeparator + $env:PATH
 # PATH is how Windows finds libGR.dll; the POSIX loaders don't look there at
 # all, so the same job needs LD_LIBRARY_PATH (linux) / DYLD_LIBRARY_PATH
@@ -99,8 +106,14 @@ if (Test-Path Env:\GR_DISPLAY) { Remove-Item Env:\GR_DISPLAY }
 # linux/macOS/newer Windows) -- a hardcoded `powershell` does not exist on
 # linux/macOS, where only `pwsh` is installed.
 $shellExe = (Get-Process -Id $PID).Path
-$buildOut = & $shellExe -NoProfile -File (Join-Path $here 'build.ps1') -GrDir $gr 2>&1
-$buildOk = $LASTEXITCODE -eq 0
+$runPath = $env:PATH
+$env:PATH = $buildPath
+try {
+    $buildOut = & $shellExe -NoProfile -File (Join-Path $here 'build.ps1') -GrDir $gr 2>&1
+    $buildOk = $LASTEXITCODE -eq 0
+} finally {
+    $env:PATH = $runPath
+}
 $exe = Join-Path $here "gr-render$exeExt"
 Check 'build' ($buildOk -and (Test-Path $exe)) ($buildOut -join ' | ')
 if (-not (Test-Path $exe)) {
@@ -175,7 +188,8 @@ function Get-Sha256 {
 # ---- 1. one-shot render of every fixture ----------------------------------
 
 $plotFixtures = @('contourf', 'contour_lines', 'heatmap', 'line', 'scatter',
-    'labeled_cividis', 'line_gaps', 'contourf_200', 'contourf_fixed_range')
+    'labeled_cividis', 'line_gaps', 'contourf_200', 'contourf_fixed_range',
+    'heatmap_inline_scale', 'lines_named')
 
 foreach ($name in $plotFixtures) {
     $spec = Join-Path $fixtures "$name.json"
@@ -227,6 +241,77 @@ $rf = Invoke-OneShot -Fixture (Join-Path $fixtures 'contourf_fixed_range.json') 
 $ra = Invoke-OneShot -Fixture $autoSpec -Out $autoPng -Width 640 -Height 480
 Check 'fixed range: both variants render' ($rf.ExitCode -eq 0 -and $ra.ExitCode -eq 0) "$($rf.StdErr) $($ra.StdErr)"
 Check 'fixed range: differs from automatic range' ((Get-Sha256 $fixedPng) -ne (Get-Sha256 $autoPng))
+
+# ---- 2c. an inline colorscale engages ---------------------------------------
+# plotly's `[[pos, "colour"], ...]` form, which stdlib/plot.blade uses for a
+# scale with no plotly name. It was read as "no colorscale" and painted
+# Viridis. The same figure with the array stripped IS the Viridis render, so
+# the two cannot be byte-identical; and an array this reader cannot use (a
+# colour it does not know) must fall back to exactly that Viridis render
+# rather than fail: a colormap is presentation, not data.
+$inlineFixture = Join-Path $fixtures 'heatmap_inline_scale.json'
+$inlineText = Get-Content -Raw $inlineFixture
+$inlineArray = '"colorscale":[[0,"#000000"],[0.001,"#16324f"],[0.02,"#24567f"],[0.05,"#3f74a3"],[0.1,"#6b9bc0"],[0.2,"#9dbdd4"],[0.45,"#c8d6dc"],[1,"#e8dcc4"]]'
+Check 'inline colorscale: the fixture carries the array' ($inlineText.Contains($inlineArray))
+$plainSpec = Join-Path $work 'inline_plain.json'
+$inlineText.Replace($inlineArray, '"colorscale":"Viridis"') | Set-Content $plainSpec -NoNewline
+$badSpec = Join-Path $work 'inline_bad.json'
+$inlineText.Replace('"#16324f"', '"not-a-colour"') | Set-Content $badSpec -NoNewline
+$rgbSpec = Join-Path $work 'inline_rgb.json'
+$inlineText.Replace('"#16324f"', '"rgb(22, 50, 79)"').Replace('"#e8dcc4"', '"rgba(232,220,196,0.5)"') | Set-Content $rgbSpec -NoNewline
+$inlinePng = Join-Path $work 'inline.png'
+$plainPng = Join-Path $work 'inline_plain.png'
+$badPng = Join-Path $work 'inline_bad.png'
+$rgbPng = Join-Path $work 'inline_rgb.png'
+$ri = Invoke-OneShot -Fixture $inlineFixture -Out $inlinePng -Width 640 -Height 480
+$rp = Invoke-OneShot -Fixture $plainSpec -Out $plainPng -Width 640 -Height 480
+$rb = Invoke-OneShot -Fixture $badSpec -Out $badPng -Width 640 -Height 480
+$rr = Invoke-OneShot -Fixture $rgbSpec -Out $rgbPng -Width 640 -Height 480
+Check 'inline colorscale: every variant renders' `
+    ($ri.ExitCode -eq 0 -and $rp.ExitCode -eq 0 -and $rb.ExitCode -eq 0 -and $rr.ExitCode -eq 0) `
+    "$($ri.StdErr) $($rp.StdErr) $($rb.StdErr) $($rr.StdErr)"
+Check 'inline colorscale: differs from the named default' ((Get-Sha256 $inlinePng) -ne (Get-Sha256 $plainPng))
+Check 'inline colorscale: an unreadable array falls back to the named default' ((Get-Sha256 $badPng) -eq (Get-Sha256 $plainPng))
+Check 'inline colorscale: rgb() and rgba() spell the same colours as hex' ((Get-Sha256 $rgbPng) -eq (Get-Sha256 $inlinePng))
+
+# ---- 2d. named series get a legend ------------------------------------------
+# `plot.lines` / `plot.groups` name each trace, and the names were dropped. The
+# same figure with layout.showlegend false is the render without a legend, so
+# the two cannot be byte-identical; a single named series draws none unless
+# the layout asks for one, as in plotly.
+$namedFixture = Join-Path $fixtures 'lines_named.json'
+$namedText = Get-Content -Raw $namedFixture
+$hiddenSpec = Join-Path $work 'named_hidden.json'
+$namedText.Replace('"layout":{', '"layout":{"showlegend":false,') | Set-Content $hiddenSpec -NoNewline
+$bareSpec = Join-Path $work 'named_bare.json'
+$namedText.Replace('"name":"sin",', '').Replace('"name":"cos",', '').Replace('"name":"damped",', '') | Set-Content $bareSpec -NoNewline
+$namedPng = Join-Path $work 'named.png'
+$hiddenPng = Join-Path $work 'named_hidden.png'
+$barePng = Join-Path $work 'named_bare.png'
+$rn = Invoke-OneShot -Fixture $namedFixture -Out $namedPng -Width 640 -Height 480
+$rh = Invoke-OneShot -Fixture $hiddenSpec -Out $hiddenPng -Width 640 -Height 480
+$rz = Invoke-OneShot -Fixture $bareSpec -Out $barePng -Width 640 -Height 480
+Check 'legend: every variant renders' ($rn.ExitCode -eq 0 -and $rh.ExitCode -eq 0 -and $rz.ExitCode -eq 0) `
+    "$($rn.StdErr) $($rh.StdErr) $($rz.StdErr)"
+Check 'legend: named series differ from the same figure with showlegend false' ((Get-Sha256 $namedPng) -ne (Get-Sha256 $hiddenPng))
+Check 'legend: showlegend false draws what unnamed series draw' ((Get-Sha256 $hiddenPng) -eq (Get-Sha256 $barePng))
+$oneSpec = Join-Path $work 'named_one.json'
+$oneOnSpec = Join-Path $work 'named_one_on.json'
+$lineText = Get-Content -Raw (Join-Path $fixtures 'line.json')
+$lineText.Replace('"mode":"lines",', '"mode":"lines","name":"only",') | Set-Content $oneSpec -NoNewline
+(Get-Content -Raw $oneSpec).Replace('"layout":{', '"layout":{"showlegend":true,') | Set-Content $oneOnSpec -NoNewline
+$linePng = Join-Path $work 'named_line.png'
+$onePng = Join-Path $work 'named_one.png'
+$oneOnPng = Join-Path $work 'named_one_on.png'
+$null = Invoke-OneShot -Fixture (Join-Path $fixtures 'line.json') -Out $linePng -Width 640 -Height 480
+$r1 = Invoke-OneShot -Fixture $oneSpec -Out $onePng -Width 640 -Height 480
+$r2 = Invoke-OneShot -Fixture $oneOnSpec -Out $oneOnPng -Width 640 -Height 480
+Check 'legend: the single-series fixture takes the edits' `
+    ((Get-Content -Raw $oneSpec).Contains('"name":"only"') -and (Get-Content -Raw $oneOnSpec).Contains('"showlegend":true'))
+Check 'legend: one named series draws none by default' `
+    ($r1.ExitCode -eq 0 -and (Get-Sha256 $onePng) -eq (Get-Sha256 $linePng)) $r1.StdErr
+Check 'legend: and one when the layout asks' `
+    ($r2.ExitCode -eq 0 -and (Get-Sha256 $oneOnPng) -ne (Get-Sha256 $linePng)) $r2.StdErr
 
 # ---- 3. determinism --------------------------------------------------------
 

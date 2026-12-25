@@ -22,6 +22,216 @@ open Blade.CodeGenExpr
 let exprToCppCtx (ctx: CodeGenContext) (expr: IRExpr) : string =
     exprToCpp ctx.VarNames expr
 
+/// Is this call, an ARGUMENT of another, an array its caller owns once a let
+/// names it? The guards of a let's registration (site 3): a FreshPool callee and
+/// an owning sparse array, a dense one with no symmetry (allocated with
+/// `nullptr`), or a ragged one of one pool (ownsReturnedRagged).
+/// `fresh` judges a callee: the installed facts, or those under construction.
+let private isFreshCallArgumentWith (fresh: IRCallable -> bool) (arg: IRExpr) : bool =
+    match arg with
+    | IRApp (f, _, _) when resolveCallable f |> Option.exists fresh ->
+        let ty = inferExprType arg
+        (match ty with
+         | ArrayElem at when isTwoLevelRagged at -> returnsRaggedPoolWith fresh f
+         | ArrayElem at -> isFreeableSparseArrayType at || isPlainDensePool ty
+         | _ -> false)
+    | _ -> false
+
+let private isFreshCallArgument (arg: IRExpr) : bool = isFreshCallArgumentWith returnsFreshPool arg
+
+/// The call whose array a named or returned row is read off (`let w = f()(1)`, gap
+/// G627; `function g() = f()(1)`, gap G716), when its caller owns that array: such
+/// a row is a view into storage no let names, so the call moves to a let of its own
+/// (hoistFreshPoolCallArgs) wherever a statement binds or returns one.
+let private rowOfFreshCall (fresh: IRCallable -> bool) (e: IRExpr) : IRExpr option =
+    match e with
+    | IRIndex ((IRApp (f, _, _) as call), idxs, _)
+            when isFreshCallArgumentWith fresh call
+                 && (rowDestPlanOf f).IsNone
+                 && not (idxs |> List.exists _.IsIRTuple)
+                 && (match stripUnits (inferExprType e) with ArrayElem _ -> true | _ -> false) -> Some call
+    | _ -> None
+
+/// Does `e` hold such an argument anywhere?
+let private holdsFreshCallArguments (e: IRExpr) : bool =
+    e |> existsIRExpr (fun n ->
+        match n with
+        | IRApp (_, args, _) -> args |> List.exists isFreshCallArgument
+        | _ -> false)
+
+/// The operands of `e` that every evaluation of `e` evaluates, once each and in
+/// this order, with `e` rebuilt over new ones (gap G655). A conditional gives its
+/// condition only, and `&&` / `||` their left operand: the rest may not run. A
+/// fold gives its operand and seed when nothing in it writes. None for a form not
+/// listed (a product sum, whose guard trusts a literal extent unless an operand
+/// names a parameter; a compact or keyed read, which may stop early).
+let private eagerOperands (writes: IRExpr -> bool) (e: IRExpr) : (IRExpr list * (IRExpr list -> IRExpr)) option =
+    let first (x: IRExpr) (rebuild: IRExpr -> IRExpr) =
+        Some ([ x ], fun kids -> rebuild (List.exactlyOne kids))
+    let every () = let (ExprShape shape) = e in Some shape
+    match e with
+    | IRBinOp (mode, (IRAnd | IROr as op), l, r, loc) -> first l (fun l' -> IRBinOp (mode, op, l', r, loc))
+    | IRIf (c, t, f) -> first c (fun c' -> IRIf (c', t, f))
+    // a call under an explicit `|> compute` runs where the statement does
+    | IRCompute (IRApp (f, _, _) as call) when not f.IsIRObjectFor -> first call IRCompute
+    | IRMatch (scrutinee, cases) -> first scrutinee (fun s' -> IRMatch (s', cases))
+    | IRApp _ | IRBinOp _ | IRUnaryOp _ | IRTuple _ | IRTupleProj _ | IRFieldAccess _
+    | IRComplex _ | IRFma _ | IRStructLit _ | IRArrayLit _ -> every ()
+    | IRIndex (a, _, _) ->
+        (match inferExprType a with
+         | ArrayElem at as ty when isFreeableDenseArrayType at && not (hasRealSymmetry (buildSymmVec ty)) -> every ()
+         | _ -> None)
+    | IRReduce (a, k, None) when not (writes e) -> first a (fun a' -> IRReduce (a', k, None))
+    | IRReduce (a, k, Some seed) when not (writes e) ->
+        Some ([ a; seed ],
+              function
+              | [ a'; seed' ] -> IRReduce (a', k, Some seed')
+              | _ -> Blade.Failure.unreachable "fresh call arguments" "a fold's operand and seed in, as many out")
+    | _ -> None
+
+/// Does `e` assign a whole array to a name (`g = t`)? An owned move or a copy in
+/// place is planned for the expression block it stands in, so a block that has one
+/// keeps its form.
+let private assignsWholeArrays (e: IRExpr) : bool =
+    e |> existsIRExpr (fun n ->
+        match n with
+        | IRAssign (IRVar _, v) -> not (Blade.Optimize.holdsNoStorage (inferExprType v))
+        | _ -> false)
+
+/// Does evaluating the arm `e` make an array that a call it runs takes as an
+/// argument (`total(make())`, bare or below other operands, or in a let of the
+/// arm's block)? What a nested conditional may leave out does not count: its own
+/// arms are asked. No is the safe answer: the arm is then rendered in place as it
+/// was (a leak).
+let rec private makesCallArguments (e: IRExpr) : bool =
+    StackGuard.check "fresh call arguments of an arm" Blade.Ast.noSpan
+    match e with
+    | IRLet (_, v, b) -> makesCallArguments v || makesCallArguments b
+    | IRAssign (_, v) -> makesCallArguments v
+    | _ ->
+        match e, eagerOperands exprMayWrite e with
+        | IRApp (_, args, _), _ when args |> List.exists isFreshCallArgument -> true
+        | _, Some (operands, _) -> operands |> List.exists makesCallArguments
+        | _, None -> false
+
+/// THE ARMS OF AN EXPRESSION THAT NEED STATEMENTS (gap G591): the arms of its
+/// `if`s, `match`es, scalar guards and scalar choices that compute an array
+/// guard, or a `<$>` stage over an array, on the way to a SCALAR
+/// (`1.0 + (if p then tot(guard(q, a)) else 0.0)`; IRLift.armNeedsStatements).
+/// The array may be evaluated only where its arm is taken, so it cannot move
+/// ahead of the statement, and a C++ conditional has no room for it: each such
+/// arm is rendered as statements inside a lambda called in its place. (`p && r`
+/// is an `if` here: the lift makes it one when `r` needs a let.) Each arm
+/// comes with the names in scope there. An arm that holds storage is left out
+/// (nothing would own the array after the branch): the array guard in it is
+/// refused where it is rendered.
+///
+/// AN ARM WHOSE CALLS TAKE NEW ARRAYS IS ONE TOO (gap G681): `if p then
+/// total(make()) else 0.0`. As statements the arm names `make`'s array and frees
+/// it at its own end, in the branch that made it; in place it leaked. So is the
+/// right operand of `&&` / `||`, and an arm that is itself a call returning a
+/// dense array: the arguments are freed, the result leaves the arm as it did.
+/// Only inside a function or loop body, whose frames free anything at all.
+///
+/// AN ARM THAT ONLY STORES (`if p then { acc = reduce(a <|> b, (+)) }`) is one when
+/// it holds any node no C++ expression renders: the flat text of
+/// `renderUnitStmts` has no more room for it than an expression has. Not when it
+/// stores a whole array (its value would need an owner past the arm) or holds a
+/// `break` or a pool event of the loop around it, which a lambda would cut off.
+let private storingArmNeedsStatements (a: IRExpr) : bool =
+    (Blade.IRLift.armNeedsStatements a || existsIRExpr isNonExpressionNode a)
+    && not (assignsWholeArrays a)
+    && not (a |> existsIRExpr (fun n -> n.IsIRBreakIf || n.IsIRBeginPoolScope || n.IsIRReleasePools || n.IsIRReplayRow))
+
+let internal statementArmsOf (names: Map<IRId, string>) (e: IRExpr) : (IRExpr * Map<IRId, string>) list =
+    let ownsArguments =
+        not (emission ()).Tables.AllocScopeStack.Value.IsEmpty && holdsFreshCallArguments e
+    if not ownsArguments && not (Blade.IRLift.armNeedsStatements e) && not (isUnitValue e && existsIRExpr isNonExpressionNode e) then [] else
+    let found = System.Collections.Generic.List<IRExpr * Map<IRId, string>>()
+    // Collects the conditional arms on the way down; every other node hands its
+    // children on (childrenOf), so nothing is skipped.
+    let rec go (names: Map<IRId, string>) (e: IRExpr) : unit =
+        let arm (names: Map<IRId, string>) (a: IRExpr) =
+            let ty = inferExprType a
+            let noStorage = Blade.Optimize.holdsNoStorage ty
+            let arrayCall () =
+                match a, stripUnits ty with
+                | IRApp (f, _, _), ArrayElem at -> not f.IsIRObjectFor && isFreeableDenseArrayType at
+                | _ -> false
+            if isUnitValue a then
+                (if storingArmNeedsStatements a then found.Add (a, names) else go names a)
+            elif ((noStorage && Blade.IRLift.armNeedsStatements a)
+                   || (ownsArguments && (noStorage || arrayCall ()) && makesCallArguments a && not (assignsWholeArrays a))) then found.Add (a, names)
+            else go names a
+        match e with
+        | IRIf (c, t, f) ->
+            go names c
+            arm names t
+            arm names f
+        | IRMatch (s, cases) ->
+            go names s
+            for c in cases do
+                // the binders' names as renderMatchExpr declares them
+                let names' = patternBoundIds c.Pattern |> Set.fold (fun m id -> Map.add id $"__match_{id}" m) names
+                c.Guard |> Option.iter (arm names')
+                arm names' c.Body
+        | IRGuard (c, b) ->
+            go names c
+            arm names b
+        | IRChoice (l, r) ->
+            arm names l
+            arm names r
+        | IRBinOp (_, (IRAnd | IROr), l, r, _) ->
+            go names l
+            arm names r
+        | IRLet (id, v, b) ->
+            go names v
+            go (Map.add id (localVarName id) names) b
+        | e -> childrenOf e |> List.iter (go names)
+    go names e
+    List.ofSeq found
+
+/// `e` without the arms rendered as statements of their own: what the
+/// statement around them reads. An arm forces its own reads, where it runs. (An
+/// arm that is one for its calls' arguments alone, gap G681, keeps its reads with
+/// the statement, as when it was rendered in place.)
+let internal outsideStatementArms (names: Map<IRId, string>) (e: IRExpr) : IRExpr =
+    match statementArmsOf names e |> List.filter (fst >> Blade.IRLift.armNeedsStatements) with
+    | [] -> e
+    | arms ->
+        e |> rewriteTopDown (fun n ->
+            if arms |> List.exists (fun (a, _) -> obj.ReferenceEquals (a, n)) then ValueSome (IRLit IRLitUnit) else ValueNone)
+
+/// The return type of a statement arm's lambda. An array's is the wrapper its call
+/// returns, whichever that is.
+let internal statementArmType (ty: IRType) : string =
+    match stripUnits ty with
+    | ArrayElem _ -> "auto"
+    | _ -> irTypeToCpp ty
+
+/// `e` as C++ text, each of its statement arms as `renderArm` renders it.
+let internal exprToCppWithArms (renderArm: Map<IRId, string> -> IRExpr -> string) (names: Map<IRId, string>) (e: IRExpr) : string =
+    match statementArmsOf names e with
+    | [] -> exprToCpp names e
+    | arms -> exprToCppCore (arms |> List.map (fun (a, scope) -> (a, renderArm scope a))) names e
+
+/// The same for a statement (an `if` or `match` of writes).
+let internal renderUnitStmtsWithArms (renderArm: Map<IRId, string> -> IRExpr -> string) (names: Map<IRId, string>) (e: IRExpr) : string =
+    renderUnitStmts (statementArmsOf names e |> List.map (fun (a, scope) -> (a, renderArm scope a))) names e
+
+/// Statements that end in a `return`, as a lambda called in place. The lines are
+/// joined onto one when none of them holds `//` or a directive; otherwise each
+/// keeps its own line (a lambda may span lines), so neither an emitter comment
+/// (`// flat elementwise: ...`, `...;  // private-memo v1: ...`) nor a string
+/// literal holding `//` swallows the rest of the expression (g++ "expected ':'
+/// before ';'", BL9002). Nothing is cut out of a line.
+let internal calledLambda (retTy: string) (lines: string list) : string =
+    if lines |> List.exists (fun l -> l.Contains "//" || l.TrimStart().StartsWith "#") then
+        let body = lines |> List.map (fun l -> l.TrimEnd()) |> String.concat "\n"
+        $"[&]() -> {retTy} {{\n{body}\n}}()"
+    else
+        $"""[&]() -> {retTy} {{ {String.concat " " (lines |> List.map (fun l -> l.Trim()))} }}()"""
+
 /// Render an IRExpr with a contains-substitution map active. Intended for a
 /// mask renderer that walks its predicate, hoists builds for each hoistable
 /// contains, builds the substitution map, and then calls this function to
@@ -1005,12 +1215,10 @@ let genLoopBoundExpr (compoundArrays: Set<string>) (binding: LoopIndexBinding) :
         |> String.concat " * "
     | _ -> $"{binding.ExtentArrayRef}.extents[{binding.ExtentDimRef}]"
 
-let genForLoopHeader (compoundArrays: Set<string>) (binding: LoopIndexBinding) : string =
-    match domainPlanOfLevel binding with
-    | Some plan -> genDomainLoopHeader binding plan
-    | None ->
-    let extentStr = genLoopBoundExpr compoundArrays binding
-
+/// The header of a plain level (no closed-form domain) whose un-subtracted
+/// bound is spelled `extentStr`: genLoopBoundExpr's text, or the constant the
+/// nest read it into (hoistNestBounds).
+let internal genForLoopHeaderTo (extentStr: string) (binding: LoopIndexBinding) : string =
     // Compute bound subtraction from dependencies
     let subtraction =
         if binding.BoundDependencies.IsEmpty && binding.StrictOffset = 0 then ""
@@ -1020,6 +1228,103 @@ let genForLoopHeader (compoundArrays: Set<string>) (binding: LoopIndexBinding) :
             depParts @ offsetParts |> String.concat " - " |> sprintf " - %s"
 
     $"for (size_t {binding.IndexName} = 0; {binding.IndexName} < {extentStr}{subtraction}; {binding.IndexName}++) {{"
+
+let genForLoopHeader (compoundArrays: Set<string>) (binding: LoopIndexBinding) : string =
+    match domainPlanOfLevel binding with
+    | Some plan -> genDomainLoopHeader binding plan
+    | None -> genForLoopHeaderTo (genLoopBoundExpr compoundArrays binding) binding
+
+/// THE RUN-TIME BOUNDS OF A NEST, READ ONCE ABOVE IT. `__i0 < xs.extents[0]`
+/// is a load, and a body that stores Int64 cells may (as far as g++ can prove)
+/// store the extent itself, so the bound was re-read every step and the loop
+/// never vectorized. Returns the declarations to emit above the outermost
+/// header -- never between two levels, where a `collapse` construct admits no
+/// statement -- and each hoisted level's constant.
+///
+/// Only the array's OWN extent (genLoopBoundExpr) is hoisted: what a triangular
+/// level subtracts from it (the outer counters, the strict step) stays in its
+/// header. The extent does not change during the nest:
+///   * its text reads members of an array bound before the nest
+///     (`InputArrayNames`), never a name a level declares;
+///   * an extents table is written when its array is made, so only rebinding the
+///     array itself (`xs = e`) could move the bound, and a kernel that may
+///     write anything outside itself keeps the read in its header. So does a
+///     fold whose fold kernel may write: `FoldOmpDecline` names that reason,
+///     and any other reason it holds only costs the hoist. A JOINED nest runs
+///     every leaf's kernel inside `nest`'s one header, so each of `bodies` is
+///     asked; a nest of its own is its one body.
+/// A member read cannot fail and has no effect, so reading an inner level's
+/// extent when the outer level has no trips is not observable. A literal bound
+/// is no load; a level whose range the caller owns (an MPI / segment slab, a
+/// thread's chunk) and a closed-form domain level read no bound here.
+let internal hoistNestBounds (nest: LoopNestCodeGen) (bodies: LoopNestCodeGen list) (compoundArrays: Set<string>) (outerRangeIsCallers: bool)
+                            : string list * Map<int, string> =
+    let runTime =
+        nest.Bindings |> List.indexed |> List.choose (fun (k, b) ->
+            if (k = 0 && outerRangeIsCallers) || (domainPlanOfLevel b).IsSome
+               || not (List.contains b.ExtentArrayRef nest.InputArrayNames) then None
+            else
+                let bound = genLoopBoundExpr compoundArrays b
+                match System.Int64.TryParse bound with
+                | true, _ -> None
+                | _ -> Some (k, bound))
+    let invariant () =
+        bodies |> List.forall (fun cg ->
+            not (exprMayWrite cg.KernelExpr)
+            && (cg.FoldWrapper.IsNone || cg.FoldOmpDecline.IsNone))
+    if runTime.IsEmpty || not (invariant ()) then ([], Map.empty)
+    else
+        // numbered like scalarPreReads' locals: two nests can share one C++ scope
+        let cell = (emission ()).Handoffs.PreReadNests
+        cell.Value <- cell.Value + 1
+        let nestNo = cell.Value
+        // levels over one extent (a triangle, `method_for(a, a)`) share its constant
+        let read = runTime |> List.distinctBy snd |> List.map (fun (k, bound) -> (bound, $"__lb{nestNo}_{k}"))
+        let nameOf = Map.ofList read
+        (read |> List.map (fun (bound, name) -> $"const size_t {name} = {bound};"),
+         runTime |> List.map (fun (k, bound) -> (k, Map.find bound nameOf)) |> Map.ofList)
+
+/// `Float64(i)` / `Float32(i)` of a loop counter, through Int32. AVX2 converts
+/// packed Int32 to floating point and has no packed Int64 conversion, so the
+/// plain spelling can keep the loop scalar. Returns the casts of the nest's
+/// kernel to respell (SubstMap, by reference).
+///
+/// Only the kernel parameter bound to the counter itself qualifies, never a
+/// position computed from it, and only where its whole range is proved inside
+/// Int32: a level of literal extent n binds counter + outer counters + strict
+/// step, a coordinate in [0, n) (genForLoopHeader subtracts exactly those from
+/// the bound), plus a literal range start; reverse<I> binds n - 1 - counter.
+/// A parameter some other level binds too is left alone.
+///
+/// The value is the same bit for bit: the narrowing is exact, and each
+/// conversion rounds the same integer once, to nearest even. To Float64 both
+/// are exact; to Float32 an integer past 2^24 rounds, alike from either width.
+let counterCastSubst (codeGen: LoopNestCodeGen) (names: Map<IRId, string>) : SubstMap =
+    let fits (n: int64) (start: int64) =
+        n > 0L && n <= int64 System.Int32.MaxValue
+        && start >= int64 System.Int32.MinValue && start <= int64 System.Int32.MaxValue - (n - 1L)
+    let bounded, other =
+        codeGen.Bindings
+        |> List.collect (fun b -> b.Elements |> List.map (fun e ->
+            let ok =
+                match b.Extent, e.Virtual with
+                | _ when b.FusedRank.IsSome -> false
+                | IRLit (IRLitInt n), (VirtualRange None | VirtualReverse) -> fits n 0L
+                | IRLit (IRLitInt n), VirtualRange (Some (IRLit (IRLitInt start))) -> fits n start
+                | _ -> false
+            (e.ParamVarId, ok)))
+        |> List.partition snd
+    let ids = Set.difference (bounded |> List.map fst |> Set.ofList) (other |> List.map fst |> Set.ofList)
+    if ids.IsEmpty then emptySubst
+    else
+        let casts = ResizeArray<IRExpr * string>()
+        iterIRExpr (fun e ->
+            match e with
+            | IRUnaryOp (IRCast ((ETFloat64 | ETFloat32) as et, _), (IRVar (id, ty) as i))
+                when ids.Contains id && scalarElemOf ty = Some ETInt64 ->
+                    casts.Add((e, $"static_cast<{primTypeToCpp et}>(static_cast<int32_t>({exprToCpp names i}))"))
+            | _ -> ()) codeGen.KernelExpr
+        List.ofSeq casts
 
 // ---------------------------------------------------------------------------
 // FLAT-POOL WRITES FOR CANONICAL COMPACT FILL NESTS
@@ -1409,7 +1714,8 @@ let rec arrayLitScalarLeaves (e: IRExpr) : IRExpr list option =
 
 /// Static cell count of an array type's axes `[first .. last]` (inclusive),
 /// when every one of them has a literal extent. `None` otherwise -- a runtime
-/// extent cannot be matched against a literal's fixed leaf count.
+/// extent cannot be matched against a literal's fixed leaf count, and neither can
+/// a count past Int32 (G619).
 let staticCellsOfAxes (at: IRArrayType) (first: int) (last: int) : int option =
     let axes = at.IndexTypes |> List.indexed |> List.filter (fun (i, _) -> i >= first && i <= last)
     if axes.Length <> last - first + 1 then None
@@ -1417,10 +1723,14 @@ let staticCellsOfAxes (at: IRArrayType) (first: int) (last: int) : int option =
         let ns =
             axes |> List.map (fun (_, ix) ->
                 match ix.Extent with
-                | IRLit (IRLitInt n) when n > 0L -> Some (int n)
+                | IRLit (IRLitInt n) when n > 0L -> Some n
                 | _ -> None)
         if ns |> List.exists Option.isNone then None
-        else Some (ns |> List.map Option.get |> List.fold (*) 1)
+        else
+            let limit = int64 System.Int32.MaxValue
+            // (the running product stops at the limit, so it cannot wrap)
+            let cells = ns |> List.map Option.get |> List.fold (fun acc n -> if acc > limit || n > limit then limit + 1L else acc * n) 1L
+            if cells > limit then None else Some (int cells)
 
 /// Reynolds kernel codegen result: C++ expression + dedup statistics.
 type ReynoldsResult = {
@@ -2231,7 +2541,7 @@ let private nestSuppressedMarker (codeGen: LoopNestCodeGen) (pragmaLevel: int op
     else []
 
 /// The loop header of one nest level (genLoopNestStreamedCore).
-let private nestLevelHeader (codeGen: LoopNestCodeGen) (foldChunk: FoldChunkPlan option) (compoundArrays: Set<string>) (lastBindingIdx: int)
+let private nestLevelHeader (codeGen: LoopNestCodeGen) (foldChunk: FoldChunkPlan option) (bound: string) (lastBindingIdx: int)
         (cellBlock: int64 option) (isOuter: bool) (bidx: int) (binding: LoopIndexBinding) : string =
     // A closed-form domain level is its own affine nest; it is never
     // chunked (chunkable excludes it) and never MPI-sliced.
@@ -2253,7 +2563,7 @@ let private nestLevelHeader (codeGen: LoopNestCodeGen) (foldChunk: FoldChunkPlan
     // [__cbk, __cbe) that the strip-mine loop opened just above it.
     elif bidx = lastBindingIdx && cellBlock.IsSome then
         $"for (size_t {binding.IndexName} = __cbk; {binding.IndexName} < __cbe; {binding.IndexName}++) {{"
-    else genForLoopHeader compoundArrays binding
+    else genForLoopHeaderTo bound binding
 
 /// The element bindings of one nest level (genLoopNestStreamedCore): the peel lines appended, the operand
 /// positions' current names, the kernel parameters' final names and the streamed sites advanced.
@@ -2349,6 +2659,26 @@ let private mixedRowOwnership (body: IRExpr) : IRExpr option =
     let tagged, fresh, borrowed = pair body
     if fresh && borrowed then Some tagged else None
 
+/// Is the row an array-valued kernel yields a form of the kernel's own block
+/// (`lambda(row) -> sort(row, key)`, which the lift binds: `let r = sort(..) in r`;
+/// gap G267)? The form allocates the row, the block hands it out under its one name,
+/// and the row write below copies it and is its last reader. Only the storage its
+/// free releases: dense, plain, the row's rank and cell type. A run-time shape's
+/// table is not freed (nothing here says whether the row owns it).
+let private kernelRowIsOwnForm (codeGen: LoopNestCodeGen) (elemStr: string) (rowRank: int) : bool =
+    match codeGen.KernelExpr with
+    | IRLet (r, form, IRVar (r', _)) when r = r' && not codeGen.HasReynolds && not codeGen.IsAntisymmetric ->
+        let ty = inferExprType form
+        isStatementShaped form && isFreshPoolFormWith (fun _ -> false) form
+        && (match ty with
+            | ArrayElem at ->
+                isFreeableDenseArrayType at && not at.IsVirtual
+                && classifyOutputStorage ty = AllocDense
+                && not (hasRealSymmetry (buildSymmVec ty))
+                && arrayRank at = rowRank && elemTypeToCpp at.ElemType = elemStr
+            | _ -> false)
+    | _ -> false
+
 // ARRAY-VALUED KERNEL RETURN (stage S3, manifestation M-C1). When the
 // kernel returns an array, the output type carries the kernel's
 // T-dimensions after the iterated ones, so `arrayRank > nest depth` and the
@@ -2369,7 +2699,8 @@ let private mixedRowOwnership (body: IRExpr) : IRExpr option =
 // with an array-valued kernel falls through to the old cell assignment,
 // which the C++ compiler then rejects -- loud, and out of scope here.
 //
-// FREEING is conditional on `rowValueIsFresh`, or on the selected leaf's
+// FREEING is conditional on `rowValueIsFresh`, on the row being a form of the
+// kernel's own block (kernelRowIsOwnForm), or on the selected leaf's
 // proof from mixedRowOwnership when an if mixes owned and borrowed rows.
 // A kernel that CONSTRUCTS its row (the S2 call form over a materializing
 // body) hands back storage this
@@ -2378,7 +2709,7 @@ let private mixedRowOwnership (body: IRExpr) : IRExpr option =
 // the operand -- freeing that would destroy the input. `NotFresh` (which is
 // also what an unresolvable callee reads as) leaks rather than guesses,
 // matching the surrounding block's rule 3.
-let private nestRowWriteLines (codeGen: LoopNestCodeGen) (nameMap: Map<int, string>)
+let private nestRowWriteLines (codeGen: LoopNestCodeGen) (nameMap: Map<int, string>) (casts: SubstMap) (windowed: bool)
         (renderKernel: IRExpr -> ReynoldsResult) (reynoldsResult: Lazy<ReynoldsResult>) : string list option =
     match codeGen.OutputType with
     | ArrayElem at when codeGen.FoldWrapper.IsNone
@@ -2401,6 +2732,26 @@ let private nestRowWriteLines (codeGen: LoopNestCodeGen) (nameMap: Map<int, stri
             |> List.fold (fun acc (i, nm) ->
                     if i = 0 then nm
                     else $"({acc}) * {extentsName}[{i}] + {nm}") ""
+        let destination =
+            [ $"const size_t __rowc = (size_t)({innerCells});"
+              $"{elemStr}* __rowd = nested_array_utilities::pool_base({codeGen.OutputName}.data) + (({flatOuter}) * __rowc);" ]
+        // A block that makes arrays and yields one by name, or a literal of numbers read
+        // off them (`{ let r = ..; let s = sort(r, k); s }`, gap G710): its statements,
+        // then `write` over the names of its lets, each of which frees what it allocated
+        // by the rule of every block, tables included. `reads` is what that statement
+        // reads: the lets judge it as they would the block's value, though it hands
+        // nothing out.
+        let blockLets =
+            if windowed || codeGen.HasReynolds || codeGen.IsAntisymmetric then []
+            else
+                match Blade.IRLift.peelLetChain codeGen.KernelExpr |> fst with
+                | lets when lets |> List.exists (fun (_, ty, _) -> match stripUnits ty with ArrayElem _ -> true | _ -> false) -> lets
+                | _ -> []
+        let blockRow (reads: IRExpr) (write: Map<int, string> -> string list) : string list =
+            let names = blockLets |> List.fold (fun m (id, _, _) -> Map.add id (localVarName id) m) nameMap
+            let last = IRLet (-1, reads, IRLit IRLitUnit)
+            let text = renderUnitStmts ((last, String.concat " " (write names)) :: casts) nameMap (Blade.IRLift.wrapLets blockLets last)
+            [ $"{{ {text} }}" ]
         // Literal row: store the cells directly, no temporary. Reynolds is
         // excluded -- symmetrizing a body means SUMMING its permuted
         // copies, and a per-cell sum of array literals is not what the
@@ -2425,9 +2776,30 @@ let private nestRowWriteLines (codeGen: LoopNestCodeGen) (nameMap: Map<int, stri
                 | Some leaves, Some cells when leaves.Length = cells -> Some leaves
                 | _ -> None
             | _ -> None
-        match literalLeaves with
-        | Some leaves ->
-            let subst = emptySubst
+        // A row named rather than made where the block ends: a name, a row of a
+        // dense array under a name, or an `if` of those. Nothing is freed but by
+        // the lets, so whose the row is does not matter.
+        // WALKER: whitelist -- the tail of a kernel block; default false = "may be a new array", safe because the row is then written as before
+        let rec named (e: IRExpr) =
+            match e with
+            | IRVar _ -> true
+            | IRIndex (IRVar (_, ty), ks, _) ->
+                (match stripUnits ty with ArrayElem a -> isFreeableDenseArrayType a | _ -> false)
+                && ks |> List.forall (fun k -> not k.IsIRTuple)
+            | IRIf (_, a, b) -> named a && named b
+            | _ -> false
+        match literalLeaves, snd (Blade.IRLift.peelLetChain codeGen.KernelExpr) with
+        | Some leaves, _ when not blockLets.IsEmpty ->
+            Some (blockRow (IRTuple leaves) (fun names ->
+                destination @ (leaves |> List.mapi (fun k leaf -> $"__rowd[{k}] = {exprToCppCore casts names leaf};"))))
+        | None, value when not blockLets.IsEmpty && named value ->
+            Some (blockRow (IRExtent (value, 0)) (fun names ->
+                [ $"auto __rowv = {exprToCppCore casts names value};"
+                  $"const {elemStr}* __rows = nested_array_utilities::pool_base(__rowv.data);" ]
+                @ destination
+                @ [ "for (size_t __rk = 0; __rk < __rowc; __rk++) __rowd[__rk] = __rows[__rk];" ]))
+        | Some leaves, _ ->
+            let subst = casts
             // Render the let prefix (empty for a bare literal body): each
             // non-unit value becomes a scoped local named __v<id> --
             // renderLetExpr's convention, so the leaves' IRVar references
@@ -2454,7 +2826,7 @@ let private nestRowWriteLines (codeGen: LoopNestCodeGen) (nameMap: Map<int, stri
                   ] @ (leaves |> List.mapi (fun k leaf ->
                             $"    __rowd[{k}] = {(exprToCppCore subst leafMap leaf)};"))
                     @ [ "}" ])
-        | None ->
+        | None, _ ->
         // The ordinary renderer handles the tagged spine too, retaining let
         // scopes, ordered effects, capture names and window substitutions.
         // Never attach an ownership bit to a Reynolds sum of several rows.
@@ -2471,7 +2843,11 @@ let private nestRowWriteLines (codeGen: LoopNestCodeGen) (nameMap: Map<int, stri
                  [ $"    if (std::get<1>({pairName})) {{ {freeStmt} }}" ])
             | None ->
                 ([ $"    auto __rowv = {reynoldsResult.Value.CppExpr};" ],
-                 if rowValueIsFresh codeGen.KernelExpr then [ "    " + freeStmt ] else [])
+                 if rowValueIsFresh codeGen.KernelExpr || kernelRowIsOwnForm codeGen elemStr (rank - outer) then
+                     // (a run-time length's table comes with the row: returnsOwnTable)
+                     let tableFree = if not codeGen.HasReynolds && rowValueOwnsTable codeGen.KernelExpr then " delete[] __rowv.extents;" else ""
+                     [ "    " + freeStmt + tableFree ]
+                 else [])
         Some ([ "{" ] @ rowLines @ [
                 $"    const {elemStr}* __rows = nested_array_utilities::pool_base(__rowv.data);"
                 $"    const size_t __rowc = (size_t)({innerCells});"
@@ -2511,6 +2887,12 @@ let private genNestKernelWrite (windowReads: Rank1WindowReads option) (codeGen: 
         | IRTScalar _ -> "+="
         | _ -> "="
 
+    // The loop counters' casts to floating point (counterCastSubst). A Reynolds
+    // sum renders each parameter under other parameters' names, and a certified
+    // window renders through its own substitution: neither takes them.
+    let casts =
+        if codeGen.HasReynolds || windowReads.IsSome then emptySubst else counterCastSubst codeGen nameMap
+
     // LAZY, because rendering is not free of side effects: `exprToCpp`'s
     // refusal path appends to the expression-sentinel cell (which becomes an
     // `#error` in the translation unit) whether or not the caller keeps the
@@ -2525,6 +2907,7 @@ let private genNestKernelWrite (windowReads: Rank1WindowReads option) (codeGen: 
                     let center = exprToCpp nameMap w
                     node, $"{win}[static_cast<size_t>((static_cast<int64_t>({center}) + ({offset}LL)) - static_cast<int64_t>(__w_lo))]")
             { CppExpr = exprToCppWithSubst subst nameMap kernelExpr; TotalPerms = 1; UniqueTerms = 1 }
+        | None when not casts.IsEmpty -> { CppExpr = exprToCppWithSubst casts nameMap kernelExpr; TotalPerms = 1; UniqueTerms = 1 }
         | None -> genKernelExprWithReynolds kernelExpr codeGen.KernelParams codeGen.HasReynolds codeGen.IsAntisymmetric nameMap paramFinalNames
     let reynoldsResult = lazy (renderKernel codeGen.KernelExpr)
     if codeGen.HasReynolds && reynoldsResult.Value.UniqueTerms < reynoldsResult.Value.TotalPerms then
@@ -2535,7 +2918,7 @@ let private genNestKernelWrite (windowReads: Rank1WindowReads option) (codeGen: 
         match outRowDecl with
         | Some _ -> (outRowName, $"[{(List.last codeGen.Bindings).IndexName}]")
         | None -> (codeGen.OutputName, outputIdx)
-    let rowWriteLines : string list option = nestRowWriteLines codeGen nameMap renderKernel reynoldsResult
+    let rowWriteLines : string list option = nestRowWriteLines codeGen nameMap casts windowReads.IsSome renderKernel reynoldsResult
     // Lazy for `reynoldsResult`'s reason: `rowWriteLines`, when it fires, is
     // the whole write, and rendering this line anyway would re-enter the
     // kernel expression -- and its sentinel side effect -- for nothing.
@@ -2874,6 +3257,9 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     let (lines2, compactFlat, hotRow, cellStep, cellBlock, compactRow) =
         planNestRowEpilogues codeGen streamed outRowDecl outRowName ompLastLevel pragmaLevel ind depth lines
     lines <- lines2
+    // The run-time bounds, once, above the outermost header and its pragma.
+    let (boundDecls, boundNames) = hoistNestBounds codeGen [ codeGen ] compoundArrays (codeGen.MpiSlab || foldChunk.IsSome)
+    for d in boundDecls do lines <- lines @ [ind depth + d]
     for binding in codeGen.Bindings do
         let levelIdx = bidx
         // Generate the loop header (pragma only on the outermost loop).
@@ -2897,7 +3283,8 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
         // [__blade_mpi_lo_<out>, __blade_mpi_hi_<out>) -- bounds declared by
         // the slab prologue genApplyCombinator emitted before the nest.
         // Inner levels are untouched.
-        let header = nestLevelHeader codeGen foldChunk compoundArrays lastBindingIdx cellBlock isOuter bidx binding
+        let bound = Map.tryFind levelIdx boundNames |> Option.defaultWith (fun () -> genLoopBoundExpr compoundArrays binding)
+        let header = nestLevelHeader codeGen foldChunk bound lastBindingIdx cellBlock isOuter bidx binding
         // Output row hoist: just outside the innermost header, re-taken per
         // outer iteration. The
         // flat-pool plan replaces the skeleton walk with `pool + <closed-form
@@ -2917,7 +3304,6 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
                 lines <- lines @ [ ind depth + $"{ep.ChainElem} {ep.ChainName} = 0;" ]
                 match cellBlock with
                 | Some r ->
-                    let bound = genLoopBoundExpr compoundArrays binding
                     lines <- lines @ [ ind depth + $"for (size_t __cbk = 0; __cbk < (size_t)({bound}); __cbk += {r}) {{"
                                        ind (depth + 1) + $"const size_t __cbe = __cbk + {r} < (size_t)({bound}) ? __cbk + {r} : (size_t)({bound});" ]
                     depth <- depth + 1
@@ -3425,6 +3811,38 @@ let tryGenFlatEpilogueNest (ep: FlatEpilogue) (outName: string) (outPool: string
         (foldLanesUsedCell ()).Value <- true
         if allParallel then
             recordOmpConstruct outName simdPragma "cell epilogue: the flat producer's blocks (omp simd), each fed into the fold's lane state"
+        // G678: a sweep too short for one whole lane block (n < 2W, and a block
+        // is K * W cells with K >= 4) is one produce loop, then the inline
+        // chain over the stored cells: `finish(lane_init(), p, n)` is the
+        // one-shot fold's bits, which at this length are the chain's. Every
+        // licensed leg must be short in its own element type too.
+        let short =
+            let legCells =
+                ep.Legs |> List.choose (fun fl -> fl.LaneK |> Option.map (fun _ -> shortFoldAdmission fl.ElemCpp (string cells)))
+            shortFoldAdmission ep.ElemCpp (string cells) :: legCells
+            |> List.tryFind Result.isError
+            |> Option.defaultValue (Ok cells)
+        recordShortFold outName short "the cell epilogue: the fold fed behind this producer's stores"
+        match short with
+        | Ok n ->
+            let legChains =
+                ep.Legs |> List.collect (fun fl ->
+                    match fl.LaneK with
+                    | Some _ -> [ i1 + $"{fl.PartName} = {shortFoldCall fl.ElemCpp n VecSum [ legPool fl ]};" ]
+                    | None ->
+                        let step = fl.ChainStep (legPool fl + "[__ek]")
+                        [ i1 + $"for (size_t __ek = 0; __ek < __fp_cells; __ek++) {step}" ])
+            Some (
+                [ ind indent + $"{ep.ElemCpp} {ep.PartName};   // cell epilogue: the fold's partial, an inline chain over the cells stored below" ]
+                @ legPreludes
+                @ head
+                @ pragmaMarker
+                @ legNote i1
+                @ produceLoop i1 "0" "__fp_cells"
+                @ [ i1 + $"{ep.PartName} = {shortFoldCall ep.ElemCpp n (if ep.Square then VecSq else VecSum) [ outPool ]};" ]
+                @ legChains
+                @ [ ind indent + "}" ])
+        | Error _ ->
         Some (
             [ ind indent + $"{ep.ElemCpp} {ep.PartName};   // cell epilogue: the fold's lane-tree partial, fed behind the stores below" ]
             @ legPreludes
@@ -3624,6 +4042,14 @@ let internal flatElementwisePlanOf
             // ... and no pool pointer may be the sweep's cell count `__fp_cells`
             // (a binding spelled `cells`: lane x3, prefixFamilyHole).
             let poolOf (n: string) = $"""__fp_{(prefixFamilyHole ((=) "cells") (sanitizeCppName n))}"""
+            // G41 (finding 15): the dependence fact below is about the OUTPUT
+            // pool; a kernel that also stores to captured storage has a real
+            // loop-carried dependence, so a writer gets no `ivdep` (an
+            // omp-licensed kernel cannot write: BL4005).
+            let producerWrites = exprMayWrite codeGen.KernelExpr
+            // (a writer may store to an operand's pool under the array's own
+            // name, so its operand pointers promise no `restrict`: G759)
+            let restrict = if producerWrites then "" else "BLADE_RESTRICT "
             let operandDecls =
                 codeGen.InputArrayNames
                 |> List.mapi (fun i n -> (i, n))
@@ -3633,18 +4059,32 @@ let internal flatElementwisePlanOf
                         operandTypes |> List.tryItem i
                         |> Option.map (fun (t: IRArrayType) -> elemTypeToCpp t.ElemType)
                         |> Option.defaultValue outElem
-                    $"const {elemCpp}* BLADE_RESTRICT {(poolOf n)} = nested_array_utilities::pool_base({n}.data);")
+                    $"const {elemCpp}* {restrict}{(poolOf n)} = nested_array_utilities::pool_base({n}.data);")
             // Kernel-body name map: each operand's leaf param renders as a pool
             // subscript instead of the per-iteration peel local. Subscript binds
             // tighter than every operator, so no parenthesization is needed.
             // Captures fill in only ids the enclosing scope does not know --
             // the same precedence rule genLoopNestStreamed uses.
+            //
+            // A PARAMETER IS THE CELL'S VALUE, BOUND BEFORE THE BODY RUNS (G759).
+            // The substitution reads the pool where the body names the parameter,
+            // which is the same value only while the body writes nothing: in
+            // `{ y(0) = 100; e }` over y it read the new cell. A kernel that may
+            // write binds one local per operand first, as the nested form's peels
+            // do; every other kernel keeps the subscript.
+            let cellReads =
+                bindings
+                |> List.collect (_.Elements)
+                |> List.map (fun e -> (e.ArrayName, e.ParamVarId))
+                |> List.distinctBy fst
+                |> List.map (fun (n, id) -> (n, $"{(poolOf n)}[__fk]", $"__fe{id}"))
+            let leafOf (n: string) =
+                let (_, read, local) = cellReads |> List.find (fun (m, _, _) -> m = n)
+                if producerWrites then local else read
             let paramFinalNames =
                 bindings
                 |> List.collect (_.Elements)
-                |> List.fold (fun acc (e: ElementBinding) ->
-                        Map.add e.ParamVarId ($"{(poolOf e.ArrayName)}[__fk]") acc)
-                   Map.empty
+                |> List.fold (fun acc (e: ElementBinding) -> Map.add e.ParamVarId (leafOf e.ArrayName) acc) Map.empty
             let nameMap = paramFinalNames |> Map.fold (fun acc k v -> Map.add k v acc) outerNames
             let nameMap =
                 withCaptureNames EnclosingNamesWin codeGen.Captures nameMap
@@ -3653,6 +4093,11 @@ let internal flatElementwisePlanOf
             let body =
                 genKernelExprWithReynolds codeGen.KernelExpr codeGen.KernelParams
                                           false false nameMap paramFinalNames
+            let bodyCpp =
+                if not producerWrites then body.CppExpr
+                else
+                    let binds = cellReads |> List.map (fun (_, read, local) -> $"const auto {local} = {read}; ") |> String.concat ""
+                    $"([&]() {{ {binds}return {body.CppExpr}; }}())"
             // Pragma. Exactly one of the two, never both, and always the LAST
             // line before the `for` (an OpenMP construct rejects any
             // intervening code between itself and its loop).
@@ -3675,11 +4120,6 @@ let internal flatElementwisePlanOf
             // vectorization the knob was never about. See
             // `ompThreadEmissionEnabled`.
             let threadsOn = ompThreadEmissionEnabled ()
-            // G41 (finding 15): the dependence fact above is about the OUTPUT
-            // pool; a kernel that also stores to captured storage has a real
-            // loop-carried dependence, so a writer gets no `ivdep` (an
-            // omp-licensed kernel cannot write: BL4005).
-            let producerWrites = exprMayWrite codeGen.KernelExpr
             // The write veto DOMINATES the omp routes too (Codex finding 18):
             // lowering refuses a parallel kernel whose visible writes reach
             // captured storage (BL4005 through provenance), so this only
@@ -3723,7 +4163,7 @@ let internal flatElementwisePlanOf
                    OutPool = outPool; OutElem = outElem
                    OutDecl = $"{outElem}* BLADE_RESTRICT {outPool} = nested_array_utilities::pool_base({codeGen.OutputName}.data);"
                    OperandDecls = operandDecls; OperandPools = codeGen.InputArrayNames |> List.map poolOf
-                   Body = body.CppExpr; AllParallel = allParallel; ThreadsOn = threadsOn
+                   Body = bodyCpp; AllParallel = allParallel; ThreadsOn = threadsOn
                    ProducerWrites = producerWrites; Pragma = pragma; PragmaMarker = pragmaMarker; Head = head }
         | Some _ -> None
     | _ -> None
@@ -4410,11 +4850,11 @@ let internal tryGenGemvDispatch
 
 
 /// L3 dispatch at the apply-combinator site: the comm-licensed
-/// packed-covariance nest becomes ONE `blade_pgemm::dsyrk_tri` call (the
-/// packed-triangle 6 x 8 register tile, per cell bitwise the serial prodsum
+/// packed-covariance nest becomes ONE `blade_pgemm::?syrk_tri` call (the
+/// packed-triangle register tile, per cell bitwise the serial prodsum
 /// under -ffp-contract=off) when the literal extents clear `packedTriWorth`
 /// and BLADE_SYRK_TILE is not off -- with the BLAS gate on or off
-/// (`syrkTilePreferredOverBlas`) -- else, with the gate on, ONE
+/// (`syrkTileEligibleShape`) -- else, with the gate on, ONE
 /// `blade_gram_same_*` (`?syrk`) call; otherwise None and the ordinary nest.
 ///
 /// The twin of `tryGenGemvDispatch` one level up, and it turns the SAME
@@ -4447,14 +4887,19 @@ let internal tryGenSyrkDispatch
         // the side -- the tile under `native` (the default), the library under
         // `library`. The literal extents are read the same way the arms below
         // read them (the outer level's bound; A's trailing extent from its
-        // TYPE -- a literal needs no operand name). BlasL3 admits real f64
-        // only, so no precision test is needed here.
+        // TYPE -- a literal needs no operand name). BlasL3 admits real
+        // elements only, and the tile has both widths.
+        let elemStr =
+            match operandTypes with
+            | aTy :: _ -> irTypeToCpp aTy.ElemType
+            | [] -> "double"
+        let rival = commNestRival elemStr
         let (eligibleShape, shapeTxt) =
             match libraryEntry, codeGen.Bindings, operandTypes with
             | Some _, b0 :: _, aTy :: _ ->
                 let p = genLoopBoundExpr (compoundArrayNamesOf codeGen.Bindings) b0
                 let k = literalOrRuntimeExtentOfArray aTy "" 1
-                (syrkTileEligibleShape p k, $"P={p} K={k}")
+                (syrkTileEligibleShape elemStr rival p k, $"P={p} K={k}")
             | _ -> (false, "")
         let pref = Blade.LinAlgPatterns.blasPreference ()
         let tilePreempts = eligibleShape && pref.Prefer = Blade.LinAlgPatterns.PreferNative
@@ -4572,7 +5017,7 @@ let internal tryGenSyrkDispatch
                 | None ->
                 // BLAS GATE OFF, OR ON WITH THE TILE PREFERRED (`tilePreempts`
                 // above): the packed-triangle SYRK tile
-                // (blade_packed_gemm.hpp dsyrk_tri over blade_tiles.h's 6 x 8
+                // (blade_packed_gemm.hpp ?syrk_tri over blade_tiles.h's
                 // core), or -- below the crossover, on non-literal extents, or
                 // under BLADE_SYRK_TILE=0 -- the ordinary nest (None).
                 //
@@ -4603,11 +5048,12 @@ let internal tryGenSyrkDispatch
                     declineTile "BLADE_SYRK_TILE=0/off: the plain per-cell nest (A/B knob)" ""
                 else
                 match lit mExtent, lit nExtent with
-                | Some p, Some k when packedTriWorth p k ->
+                | Some p, Some k when packedTriWorth elemStr (rival k) p k ->
                     (packedGemmUsedCell ()).Value <- true
                     let kc = syrkTileKc k
                     let g = syrkRowGroup ()
                     let edge = triTileEdge ()
+                    let entry = $"{(packedTileLetter elemStr)}syrk_tri"
                     // Threads only where the source licenses them (`omp` on
                     // the kernel) AND the build emits thread-level OpenMP;
                     // cells are split across the team, sums never are. The
@@ -4620,7 +5066,7 @@ let internal tryGenSyrkDispatch
                         if not codeGen.OmpRequested then ""
                         elif ompThreadEmissionEnabled () then
                             recordOmpConstruct cName "omp parallel num_threads(T) inside the tile driver"
-                                "dsyrk_tri row groups: work units under schedule(dynamic), cells split across the team, sums never"
+                                (entry + " row groups: work units under schedule(dynamic), cells split across the team, sums never")
                             ""
                         else $"/* {(ompSuppressedPhrase (ompThreadsSuppressedReason ()))} */ "
                     let (sk, scTxt, scaleNote) =
@@ -4629,15 +5075,15 @@ let internal tryGenSyrkDispatch
                         | Some (1, t) -> (1, t, ", then / d per cell (fused into the last block's store)")
                         | Some (_, t) -> (2, t, ", then * s per cell (fused into the last block's store)")
                     recordCodegenDecision "microkernel" cName Blade.Effects.Applied
-                        [ "packed syrk tile (blade_pgemm::dsyrk_tri, 6x8 register tile over the packed triangle)"
+                        [ $"packed syrk tile (blade_pgemm::{entry}, {(registerTileText elemStr)}, over the packed triangle)"
                           $"P={p} K={k} KC={kc} G={g}" ]
-                    recordFoldForm cName $"syrk tile 6x8, KC={kc}, row groups of {g}{triEdgeNote edge}{scaleNote}"
+                    recordFoldForm cName $"syrk tile, KC={kc}, row groups of {g}{triEdgeNote edge}{scaleNote}"
                         "same-array comm row contraction (one ascending chain per cell; no reorder licence used)"
                     Some [ String.replicate indent "    "
                            + census
-                           + $"/* comm nest: packed-triangle syrk tile (blade_packed_gemm.hpp dsyrk_tri, 6x8, KC={kc}), row groups of {g}, per cell the serial prodsum */ blade_pgemm::dsyrk_tri((size_t)({mExtent}), (size_t)({nExtent}), {aName}.data, {cName}.data, 0, {threadedArg}, (size_t){syrkTileKcMax}, {sk}, (double)({scTxt}), (size_t){g}, {edge});" ]
+                           + $"/* comm nest: packed-triangle syrk tile (blade_packed_gemm.hpp {entry}, KC={kc}), row groups of {g}, per cell the serial prodsum */ blade_pgemm::{entry}((size_t)({mExtent}), (size_t)({nExtent}), {aName}.data, {cName}.data, 0, {threadedArg}, (size_t){syrkTileKcMax}, {sk}, ({elemStr})({scTxt}), (size_t){g}, {edge});" ]
                 | Some p, Some k ->
-                    declineTile "below the syrk-tile crossover (p >= 16, k >= 4): the per-cell nest wins" $"P={p} K={k}"
+                    declineTile "below the syrk-tile crossover (packedTriWorth): the per-cell nest wins" $"P={p} K={k}"
                 | _ ->
                     declineTile "non-literal extents: the per-cell nest" "non-literal extents"
             | _ -> None
@@ -4743,7 +5189,7 @@ let internal tryGenRowContractionTile
                 let (variant, form) =
                     match sched with
                     | AntiPaired4x4 -> (1, "paired 4x4 (P and Q in one pass)")
-                    | _ -> (0, "sequential 6x8 (P pass, spill, Q pass)")
+                    | _ -> (0, "sequential (P pass, spill, Q pass)")
                 let kcMax = antisymKcMax ()
                 let chainNote =
                     if kcMax = 0L || kcMax >= n then "whole chain per tile"
@@ -4776,13 +5222,13 @@ let internal tryGenRowContractionTile
                 let kc = syrkTileKc n
                 let edge = triTileEdge ()
                 recordCodegenDecision "microkernel" cName Blade.Effects.Applied
-                    [ "simplex tile (blade_pgemm::dsym3_tri, W = X(i) * X(j) panel x 6x8 register tile over k, packed SymIdx<3> pool)"
+                    [ "simplex tile (blade_pgemm::dsym3_tri, W = X(i) * X(j) panel x 6x8 register tile (8x24 with AVX-512) over k, packed SymIdx<3> pool)"
                       $"P={p} N={n} KC={kc}" ]
-                recordFoldForm cName $"simplex tile 6x8 with W panel, KC={kc}{triEdgeNote edge}{scaleNote sk}"
+                recordFoldForm cName $"simplex tile with W panel, KC={kc}{triEdgeNote edge}{scaleNote sk}"
                     "same-array 3-way comm row contraction (one ascending (a*b)*c chain per cell; no reorder licence used)"
                 Some [ String.replicate indent "    "
                        + ompCensus "dsym3_tri i sub-simplices"
-                       + $"/* comm nest: rank-3 simplex tile (blade_packed_gemm.hpp dsym3_tri, W panel + 6x8, KC={kc}), per cell the serial prodsum */ blade_pgemm::dsym3_tri((size_t)({mExtent}), (size_t)({nExtent}), {aName}.data, nested_array_utilities::pool_base({cName}.data), {sk}, (double)({scTxt}), {threadedArg}, (size_t){syrkTileKcMax}, {edge});" ]
+                       + $"/* comm nest: rank-3 simplex tile (blade_packed_gemm.hpp dsym3_tri, W panel, KC={kc}), per cell the serial prodsum */ blade_pgemm::dsym3_tri((size_t)({mExtent}), (size_t)({nExtent}), {aName}.data, nested_array_utilities::pool_base({cName}.data), {sk}, (double)({scTxt}), {threadedArg}, (size_t){syrkTileKcMax}, {edge});" ]
             | Some p, Some n ->
                 declineTile "below the simplex-tile crossover (p >= 24, n >= 4): the per-cell nest wins" $"P={p} N={n}"
             | _ -> declineTile "non-literal extents: the per-cell nest" "non-literal extents"
@@ -4934,6 +5380,7 @@ let runtimeHeaderNames : string list =
       // beside it, and hashed into the exe cache key with every other name in
       // this list.
       "blade_tiles.h"
+      "blade_tile_core.h"
       // Licensed front-ring pipeline, C++ only; included only for a band plan.
       "blade_band_pipeline.hpp"
       // The explicit K-lane vector fold forms (blade_fold::dot / sq / dot3 /
@@ -5057,6 +5504,7 @@ let genIncludesExternal () : string list =
     // text. The default writes nothing: its emission is unchanged.
     let retention = Blade.Toolchain.poolRetention ()
     Blade.Toolchain.warnPoolRetention retention
+    let smallNote = if retention.Small then ", small blocks kept" else ""
     // BLADE_WORKSPACE_CENSUS (PM06): blade_pool's per-worker census counters
     (if workspaceCensusEnabled () then
          [ "// BLADE_WORKSPACE_CENSUS=1: the per-worker workspace census (nested_array_utilities.hpp blade_ws; run record `workspace`)"
@@ -5066,7 +5514,7 @@ let genIncludesExternal () : string list =
     (match Blade.Toolchain.poolRetentionDefines retention with
      | [] -> []
      | defines ->
-         [ $"// BLADE_POOL_RETAIN={retention.Setting}: the opt-in pool-retention arm ({retention.MaxBlockMB} MB blocks / {retention.BudgetMB} MB per thread; nested_array_utilities.hpp blade_pool)" ]
+         [ $"// BLADE_POOL_RETAIN={retention.Setting}: the opt-in pool-retention arm ({retention.MaxBlockMB} MB blocks / {retention.BudgetMB} MB per thread{smallNote}; nested_array_utilities.hpp blade_pool)" ]
          @ (defines |> List.map (fun (name, bytes) -> $"#define {name} {bytes}")))
     @
     ["#include <cstdint>"
@@ -5212,22 +5660,6 @@ let computeRaggedRowLengths (elements: IRExpr list) : int list =
 // consumers call `registerMaterializedAllocs`; IIFE consumers drop the list
 // and leak (no scope exit to hang a free on).
 
-/// Flatten a body's nested IRLet chains into (id, value) pairs plus the residual
-/// return expression. Deliberately a verbatim mirror of genFuncBody's local
-/// `deepUnroll`, including the nested-value hoist: the escape analysis must see
-/// EXACTLY the statement list codegen will emit, or an allocation could land in a
-/// frame whose escape set was computed from a different shape.
-// WALKER: spine -- verbatim mirror of genFuncBodyWith's deepUnroll over the IRLet chain; default ([], expr) = "end of the chain", safe because the escape analysis must see exactly the statement list codegen emits, and it does
-let rec deepUnrollBody (expr: IRExpr) : (IRId * IRExpr) list * IRExpr =
-    match expr with
-    | IRLet (id, value, body) ->
-        let (innerLets, innerFinal) = deepUnrollBody value
-        let (restLets, restFinal) = deepUnrollBody body
-        match innerLets with
-        | [] -> ((id, value) :: restLets, restFinal)
-        | _ -> (innerLets @ [(id, innerFinal)] @ restLets, restFinal)
-    | _ -> ([], expr)
-
 /// Every sub-expression of `e`, `e` itself included. Recursion is the canonical
 /// ExprShape fold, so no new IRExpr variant can hide a nested IRAssign or
 /// callable reference from the seed rules below the way a hand-maintained walker
@@ -5277,59 +5709,110 @@ let allSubExprsWithExtents (e: IRExpr) : IRExpr list =
 ///   * every subscript is scalar and they form a strict LEADING prefix
 ///     (`idxs` exactly consumes the rank the slice drops), which is what makes
 ///     the selection a sub-block rather than a strided gather.
-let returnedInteriorView (scopeLets: (IRId * IRExpr) list) (retExpr: IRExpr) : IRId option =
-    let denseUnsymmetric (t: IRType) =
-        match t with
-        | ArrayElem at ->
-            isFreeableDenseArrayType at && not at.IsVirtual
-            && classifyOutputStorage t = AllocDense
-            && not (hasRealSymmetry (buildSymmVec t))
-        | _ -> false
-    match retExpr with
-    | IRIndex ((IRVar (srcId, _)) as baseExpr, idxs, _)
-            when scopeLets |> List.exists (fun (id, _) -> id = srcId) ->
+let private isCopiedSlice (slice: IRExpr) : bool =
+    match slice with
+    | IRIndex (baseExpr, idxs, _) ->
         let baseTy = inferExprType baseExpr
-        let sliceTy = inferExprType retExpr
+        let sliceTy = inferExprType slice
         match baseTy, sliceTy with
-        | ArrayElem bat, ArrayElem sat
-                when denseUnsymmetric baseTy && denseUnsymmetric sliceTy
-                     && not (List.isEmpty idxs)
-                     && arrayRank sat > 0
-                     && List.length idxs = arrayRank bat - arrayRank sat
-                     && idxs |> List.forall (fun i ->
-                            (inferExprType i).IsIRTScalar) ->
-            Some srcId
-        | _ -> None
+        | ArrayElem bat, ArrayElem sat ->
+            isPlainDensePool baseTy && isPlainDensePool sliceTy
+            && not (List.isEmpty idxs)
+            && arrayRank sat > 0
+            && List.length idxs = arrayRank bat - arrayRank sat
+            && idxs |> List.forall (fun i -> (inferExprType i).IsIRTScalar)
+        | _ -> false
+    | _ -> false
+
+let returnedInteriorView (scopeLets: (IRId * IRExpr) list) (retExpr: IRExpr) : IRId option =
+    match retExpr with
+    | IRIndex (IRVar (srcId, _), _, _)
+            when scopeLets |> List.exists (fun (id, _) -> id = srcId) && isCopiedSlice retExpr -> Some srcId
     | _ -> None
 
-/// An `if` whose every arm is a call returning storage of its own (`if c then f(a) else g(b)`, gap G527): one arm runs, so
-/// the value is that callee's fresh pool, whichever it is. `fresh` judges a callee: the facts under construction, or the
-/// installed ones.
-let freshCallChoice (fresh: IRExpr -> bool) (e: IRExpr) : bool =
-    // WALKER: whitelist -- the arms of a returned `if`; default false = "an arm that may name existing storage", safe because the caller then frees nothing
-    let rec arm (a: IRExpr) =
-        match a with
-        | IRApp (f, _, _) -> fresh f
-        | IRIf (_, x, y) -> arm x && arm y
-        | _ -> false
-    match e with
-    | IRIf _ -> arm e
+/// A returned row of an array a call makes (gap G716): its call is bound to a let of
+/// the body before the return is emitted, and the row is then the interior view
+/// above, copied out before that let is freed.
+let private returnedRowOfCall (fresh: IRCallable -> bool) (retExpr: IRExpr) : bool =
+    (rowOfFreshCall fresh retExpr).IsSome && isCopiedSlice retExpr
+
+/// The members of a returned tuple or struct literal, by path; [] for any other
+/// expression.
+let returnedMembers (retExpr: IRExpr) : (FreshReturnMember * IRExpr) list =
+    match retExpr with
+    | IRTuple es -> es |> List.mapi (fun i e -> TupleReturnMember i, e)
+    | IRStructLit (_, fs) -> fs |> List.map (fun (f, e) -> StructReturnMember f, e)
+    | _ -> []
+
+/// The members of a returned tuple or struct literal that are a CHOICE the body
+/// copies (`(if first then a else b, 1)`, gaps G640, G715; copiedChoice). The
+/// whole literal is then evaluated, copies first, before the body's frees
+/// (genFuncBodyScoped), so nothing in it may write: the copy moves ahead of the
+/// members written before it. Every other array member is a name, handed on as it
+/// is. A named `|> compute` in it is declined: that return is bound to a let first.
+let copiedChoiceMembersWith (fresh: IRCallable -> bool) (scopeLets: (IRId * IRExpr) list) (retExpr: IRExpr) : FreshReturnMember list =
+    let members = returnedMembers retExpr
+    let choices = members |> List.filter (fun (_, e) -> copiedChoiceWith fresh scopeLets e) |> List.map fst
+    if choices.IsEmpty
+       || exprMayWrite retExpr
+       || existsIRExpr _.IsIRCompute retExpr
+       || members |> List.exists (fun (path, e) ->
+            not (List.contains path choices) && not e.IsIRVar && not (Blade.Optimize.holdsNoStorage (inferExprType e))) then []
+    else choices
+
+let copiedChoiceMembers (scopeLets: (IRId * IRExpr) list) (retExpr: IRExpr) : FreshReturnMember list =
+    copiedChoiceMembersWith returnsFreshPool scopeLets retExpr
+
+/// A returned tuple or struct literal: evaluated into a local before the frees, so
+/// only the storage its array members hand on leaves the body (genFuncBodyScoped's
+/// return and computeScopeEscapes both ask).
+let isReturnedLiteral (retExpr: IRExpr) : bool = retExpr.IsIRTuple || retExpr.IsIRStructLit
+
+/// The members beside the copied ones that leave with the value as they are.
+let handedOnMembers (copied: FreshReturnMember list) (retExpr: IRExpr) : IRExpr list =
+    returnedMembers retExpr
+    |> List.filter (fun (path, e) -> not (List.contains path copied) && not (Blade.Optimize.holdsNoStorage (inferExprType e)))
+    |> List.map snd
+
+/// The returned literal with one member replaced.
+let replaceReturnedMember (retExpr: IRExpr) (path: FreshReturnMember) (replacement: IRExpr) : IRExpr =
+    let member' (p: FreshReturnMember) (e: IRExpr) = if p = path then replacement else e
+    match retExpr with
+    | IRTuple es -> IRTuple (es |> List.mapi (fun i e -> member' (TupleReturnMember i) e))
+    | IRStructLit (n, fs) -> IRStructLit (n, fs |> List.map (fun (f, e) -> (f, member' (StructReturnMember f) e)))
+    | e -> e
+
+/// The eager array operations: each reads its operands and builds one result in a
+/// pool of its own (isFreshPoolFormWith says so of all of them).
+let private isEagerArrayForm (v: IRExpr) : bool =
+    match v with
+    | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _
+    | IRTranspose _ | IRDecompact _ | IRStack _ | IRJoin _ | IRGram _ | IRGramApply _ | IRMatmul _ | IRSolve _ | IRLuSolve _
+    | IRArrayNegate _ | IRArrayConjugate _ -> true
     | _ -> false
 
-/// freshCallChoice over the installed facts.
-let returnsFreshChoice (e: IRExpr) : bool =
-    freshCallChoice (fun f -> freshReturnOf f = FreshPool) e
+/// Is this array member of a returned literal written in place, by a form a let of
+/// the body can name (`(f(x), [1.0, 2.0])`, gap G715)?
+let private isLiftedMember (value: IRExpr) : bool =
+    match value with
+    | IRApp _ | IRArrayLit _ | IRCompute (IRApplyCombinator _) -> true
+    | v -> isEagerArrayForm v
 
-/// A sparse conditional over stored wrappers is copied before scope teardown.
-/// The copy owns its cells and one key-table share, including a borrowed arm.
-let copiedSparseChoice (e: IRExpr) : bool =
-    match e, inferExprType e with
-    | IRIf (_, IRVar _, IRVar _), ArrayElem at ->
-        isFreeableSparseArrayType at && not (exprMayWrite e) && not (exprMayRetain e)
-    | _ -> false
+/// The return of a function whose array members the caller owns (FreshMembers), as
+/// the body emits it: each member written in place has a let of its own, whose
+/// storage leaves under that name as every other member's does. Nothing in the
+/// literal writes (computeFreshReturnFacts), so moving a member ahead of the ones
+/// before it reads the same values.
+let liftReturnedMembers (freshId: unit -> IRId) (retExpr: IRExpr) : (IRId * IRExpr) list * IRExpr =
+    let holdsArray (e: IRExpr) = not (Blade.Optimize.holdsNoStorage (inferExprType e))
+    let lifted =
+        returnedMembers retExpr |> List.choose (fun (path, e) ->
+            if holdsArray e && isLiftedMember e then Some (path, freshId (), e) else None)
+    (lifted |> List.map (fun (_, id, e) -> (id, e)),
+     lifted |> List.fold (fun lit (path, id, e) -> replaceReturnedMember lit path (IRVar (id, inferExprType e))) retExpr)
 
-/// Classify array returns, and literal carriers with one proved fresh member.
-/// Missing facts mean NotFresh. The monotone fixpoint also follows array calls;
+/// Classify array returns, and literal carriers whose every array member is
+/// proved fresh. Missing facts mean NotFresh. The monotone fixpoint also follows array calls;
 /// a member fact is distinct from FreshPool and never licenses a whole-value free.
 let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
     let isLifted (e: IRExpr) =
@@ -5342,16 +5825,43 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
         | IRCompute (IRApplyCombinator _ as map) ->
             isFreshPoolFormWith (fun _ -> false) map
         | IRArrayLit _ | IRUninit _ -> true
-        | _ -> false
+        // both stages of a pipeline over a ragged array are maps of their own
+        // (gap G628). A dense one keeps its operand's extents table, which the
+        // return replaces by one of its own (returnedTypeOwnsTable).
+        | IRCompute (IRComposeApply info as pipeline) ->
+            isRaggedPipeline info
+            || (isPlainDensePool (inferExprType pipeline) && isFreshPoolFormWith (fun _ -> false) pipeline)
+        // sort, mask, transpose, ... (gap G710 d): one plain dense pool under the
+        // form's own name, whether a let binds it or the return does. A packed, a
+        // keyed or a compound result is not claimed: its layout, or an index it
+        // shares, would have to be known by the caller too.
+        | e -> isEagerArrayForm e && isPlainDensePool (inferExprType e)
     let unrolled =
         modul.Functions
         |> List.map (fun f -> (f, deepUnrollBody f.Body))
     let classify (facts: Map<IRId, FreshReturn>) (lets: (IRId * IRExpr) list) (retExpr: IRExpr) : FreshReturn =
+        let freshCallable (c: IRCallable) = Map.tryFind c.Id facts = Some FreshPool
         let freshCallee (f: IRExpr) =
             match resolveCallable f with
-            | Some c -> Map.tryFind c.Id facts = Some FreshPool
+            | Some c -> freshCallable c
             | None -> false
-        if isLifted retExpr || copiedSparseChoice retExpr || freshCallChoice freshCallee retExpr then FreshPool
+        // a returned `<$>` stage is bound to a let of its own first (G628)
+        let isLifted (e: IRExpr) = isLifted e || stageOwnsItsPool lets e
+        // an array handed on by name: whose layout the caller frees by its type
+        let handedOn (v: IRExpr) =
+            match inferExprType v with
+            | ArrayElem at -> isFreeableSparseArrayType at || isFreeableDenseArrayType at
+            | _ -> false
+        // The value of a let that owns storage nothing else can name.
+        let ownsItsPool (v: IRExpr) =
+            isLifted v
+            // built into a pool of its own, as the direct return of one below is
+            // (gap G515)
+            || v.IsIRStack || v.IsIRJoin
+            || (handedOn v && (freshCallChoice freshCallee v || (match v with IRApp (f, _, _) -> freshCallee f | _ -> false)))
+            // ... and a ragged one (G595)
+            || isFreshCallArgumentWith freshCallable v
+        if isLifted retExpr || copiedChoiceWith freshCallable lets retExpr || freshCallChoice freshCallee retExpr then FreshPool
         else
             match retExpr with
             | IRVar (rid, _) ->
@@ -5366,16 +5876,7 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
                     match lets |> List.tryPick (fun (id, v) -> if id = rid then Some v else None) with
                     | Some (IRVar (src, _)) when src <> rid && lets |> List.exists (fun (id, _) -> id = src) -> src
                     | _ -> rid
-                let boundToLifted =
-                    lets |> List.exists (fun (id, v) ->
-                        id = root
-                        && (isLifted v
-                            || (match v, inferExprType v with
-                                | IRApp (f, _, _), ArrayElem at when isFreeableSparseArrayType at ->
-                                    match resolveCallable f with
-                                    | Some c -> Map.tryFind c.Id facts = Some FreshPool
-                                    | None -> false
-                                | _ -> false)))
+                let boundToLifted = lets |> List.exists (fun (id, v) -> id = root && ownsItsPool v)
                 // A use that is the base of a FULL, scalar-typed element access
                 // -- a cell store `r(i, j) = v` or a cell read `r(i, j)` -- makes
                 // no second name for the pool, so it does not demote. Every
@@ -5399,6 +5900,11 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
                                 (match inferExprType e with
                                  | IRTScalar _ | IRTUnitAnnotated (IRTScalar _, _) -> 1
                                  | _ -> 0)
+                            // a length, which the check of a cell read of a
+                            // run-time axis asks for (gap G515)
+                            | IRExtent (IRVar (i, _), _) when i = rid -> 1
+                            // ... and the length of a ragged row (gap G625)
+                            | IRExtent (IRIndex (IRVar (i, ArrayElem at), _, _), _) when i = rid && isTwoLevelRagged at -> 1
                             | _ -> 0)
                     // gap G221 (Codex diff review d71e628b round 5): a callable
                     // named here that CAPTURES r (transitively) may export it
@@ -5420,10 +5926,22 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
                     // A ROW view formed inside a statement that yields nothing and
                     // keeps nothing (a recursion's time loop handing `w(n - 1)` to
                     // its step) dies with the statement.
+                    // A value that holds no storage, or is a new pool of cells that
+                    // hold none, cannot name r's pool however it reads r (`let s =
+                    // reduce(r, (+))`, `let d = doubled(r)`, gap G715): when it also
+                    // writes nothing (a call could rebind r) and keeps nothing.
+                    let readsOnly () =
+                        let ty = inferExprType v
+                        (Blade.Optimize.holdsNoStorage ty && not (Blade.IRLift.isArrayStage v)
+                         || (ownsItsPool v
+                             && (match stripUnits ty with
+                                 | ArrayElem at -> Blade.Optimize.holdsNoStorage at.ElemType
+                                 | _ -> false)))
+                        && not (exprMayWrite v) && not (exprMayRetain v)
                     let onlyIndexed () =
                         (subs |> List.sumBy (fun e -> match e with IndexOfNamed (i, _, _, _) when i = rid -> 1 | _ -> 0)) = refs
                     let passing () = isUnitExpr v && onlyIndexed () && not (exprMayRetain v)
-                    rebinds || (captured && exprMayRetain v) || (refs > cellAccesses && not (passing ()))
+                    rebinds || (captured && exprMayRetain v) || (refs > cellAccesses && not (passing ()) && not (readsOnly ()))
                 let otherUses =
                     lets |> List.filter (fun (id, v) ->
                         (id <> rid && aliasingUse rid v)
@@ -5434,7 +5952,7 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
             // own pool (see returnedInteriorView), so the caller DOES own the
             // storage it receives. Classifying it NotFresh here would leave the
             // caller-side free off and simply move the leak one frame out.
-            | IRIndex _ when (returnedInteriorView lets retExpr).IsSome -> FreshPool
+            | IRIndex _ when (returnedInteriorView lets retExpr).IsSome || returnedRowOfCall freshCallable retExpr -> FreshPool
             // A returned `stack(...)` / `join(...)` leaves in the fresh `__retN`
             // pool the statement-shaped return arm materializes (a dense alloc
             // plus per-source copies, spared from this frame's frees), so the
@@ -5447,42 +5965,46 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
                 match resolveCallable f with
                 | Some c -> Map.tryFind c.Id facts |> Option.defaultValue NotFresh
                 | None -> NotFresh
-            // Params, captures, IRIndex/IRSlice/IRCurry views, IRIf/IRMatch,
+            // Params, captures, IRIndex/IRCurry views, IRIf/IRMatch,
             // IRTuple, materializer forms, unresolved callees: all NotFresh.
             | _ -> NotFresh
     let classifyMember facts (c: IRCallable) lets retExpr =
-        let members =
-            match retExpr with
-            | IRTuple es -> es |> List.mapi (fun i e -> TupleReturnMember i, e)
-            | IRStructLit (_, fs) -> fs |> List.map (fun (f, e) -> StructReturnMember f, e)
-            | _ -> []
-        let storage = members |> List.filter (fun (_, e) -> not (Blade.Optimize.holdsNoStorage (inferExprType e)))
-        // One storage-bearing leaf only: parameters, nested carriers and two
-        // members (including two wrappers of the SAME storage) are not proved.
-        match storage with
-        | [ (memberPath, (IRVar (rid, _) as value)) ] ->
-            let ty = inferExprType value
-            let dense =
-                match ty with
-                | ArrayElem at ->
-                    isFreeableDenseArrayType at && not at.IsVirtual
-                    && classifyOutputStorage ty = AllocDense
-                    && not (hasRealSymmetry (buildSymmVec ty))
-                    && Blade.Optimize.holdsNoStorage at.ElemType
-                | _ -> false
+        let freshCallable (f: IRCallable) = Map.tryFind f.Id facts = Some FreshPool
+        let storage = returnedMembers retExpr |> List.filter (fun (_, e) -> not (Blade.Optimize.holdsNoStorage (inferExprType e)))
+        let copied = copiedChoiceMembersWith freshCallable lets retExpr
+        // Every storage-bearing leaf or none (gap G640): parameters and nested
+        // carriers are not proved, and two members are two pools only when each is
+        // a copy, or a name of its own whose pool `classify` finds no second name
+        // for (`(y, y)` is one name, `let s = r; (r, s)` a second one of r).
+        let proved (memberPath: FreshReturnMember, value: IRExpr) =
+          let ty = inferExprType value
+          // the caller frees by the type alone, and the cells hold nothing to free
+          let layout =
+            match ty with
+            | ArrayElem at ->
+                Blade.Optimize.holdsNoStorage at.ElemType
+                && (isFreeableSparseArrayType at || isTwoLevelRagged at || isPlainDensePool ty)
+            | _ -> false
+          let ragged = match ty with ArrayElem at -> isTwoLevelRagged at | _ -> false
+          match value with
+          | _ when List.contains memberPath copied -> Some (memberPath, ty)
+          | IRVar (rid, _) when layout && not (copiedChoiceWith freshCallable lets value) ->
             let reused =
                 Blade.OptimizePlans.PoolReuseTable.donors ()
                 |> Map.exists (fun reuser donor -> reuser = rid || donor = rid)
-            let keyed =
-                match ty with
-                | ArrayElem at -> isFreeableSparseArrayType at
-                | _ -> false
-            if (keyed || (dense && ownedMoveStaticShape value)) && not reused
-               && classify facts lets value = FreshPool
-               && not (exprMayWrite retExpr) && not (exprMayRetain c.Body) then
-                FreshMember (memberPath, ty)
-            else NotFresh
-        | _ -> NotFresh
+            if not reused
+               && (not ragged || bindsRaggedPoolWith freshCallable lets value)
+               && classify facts lets value = FreshPool then Some (memberPath, ty)
+            else None
+          // written in place (gap G715): bound to a let of its own before the
+          // return (liftReturnedMembers)
+          | _ when layout && isLiftedMember value && not ragged && classify facts lets value = FreshPool -> Some (memberPath, ty)
+          | _ -> None
+        let names = storage |> List.choose (fun (path, e) -> match e with IRVar (id, _) when not (List.contains path copied) -> Some id | _ -> None)
+        let owned = storage |> List.choose proved
+        if not storage.IsEmpty && owned.Length = storage.Length && (List.distinct names).Length = names.Length
+           && not (exprMayWrite retExpr) && not (exprMayRetain c.Body) then FreshMembers owned
+        else NotFresh
     let rec fix (facts: Map<IRId, FreshReturn>) =
         let facts' =
             unrolled |> List.fold (fun acc (c, (lets, retExpr)) ->
@@ -5494,31 +6016,67 @@ let computeFreshReturnFacts (modul: IRModule) : Map<IRId, FreshReturn> =
                         | _ -> classifyMember acc c lets retExpr
                     match fact with
                     | NotFresh -> acc
-                    | FreshPool | FreshMember _ -> Map.add c.Id fact acc) facts
+                    | FreshPool | FreshMembers _ -> Map.add c.Id fact acc) facts
         if facts' = facts then facts else fix facts'
     fix Map.empty
 
-/// Caller ownership of a literal carrier's single pool. Register the member
-/// THROUGH the carrier, once; projected lets borrow it and register nothing.
-/// This first rule only admits scalar returns, full scalar reads and scalar
-/// fields. Any whole carrier use, escaping member, capture or rebind declines.
+/// Is everything this return expression reads read before the scope's frees run
+/// (genFuncBodyScoped)? A scalar is evaluated into a local first, a name was
+/// evaluated by its let, and an array that is a fresh pool of storage-free cells is
+/// built, or the call making it run, ahead of the frees. So is a tuple or struct of
+/// values without storage (gap G715); one that holds an array is not.
+let private returnReadsBeforeFrees (retExpr: IRExpr) : bool =
+    let ty = inferExprType retExpr
+    isUnitExpr retExpr
+    || Blade.Optimize.holdsNoStorage ty
+    || retExpr.IsIRVar
+    || (match ty with
+        | ArrayElem at when Blade.Optimize.holdsNoStorage at.ElemType ->
+            (match retExpr with
+             | IRApp (IRVar _ as f, _, _) -> freshReturnOf f = FreshPool
+             | IRCompute (IRApplyCombinator _ as map) -> isFreshPoolFormWith (fun _ -> false) map
+             | IRArrayLit _ -> true
+             | _ -> false)
+        | _ -> false)
+
+/// Caller ownership of a literal carrier's fresh pools (FreshMembers). Each member
+/// is registered THROUGH the carrier, once; projected lets borrow it and register
+/// nothing. Admitted: scalar reads of cells and fields, folds, and (gap G640) a
+/// member or the carrier passed whole to a call that writes nothing, keeps nothing
+/// and hands none of it back. A member that is stored, returned, captured or
+/// rebound declines the carrier. `retExpr` is unit for the body of a loop.
 let ownedReturnMembers (scopeLets: (IRId * IRExpr) list) (retExpr: IRExpr)
-        : Map<IRId, FreshReturnMember * IRType> =
-    if not (inferExprType retExpr).IsIRTScalar then Map.empty
+        : Map<IRId, (FreshReturnMember * IRType) list> =
+    let carriers =
+        scopeLets |> List.choose (fun (id, v) ->
+            match v with
+            | IRApp (f, _, _) -> (match freshReturnOf f with FreshMembers members -> Some (id, members) | _ -> None)
+            | _ -> None)
+    if carriers.IsEmpty || not (returnReadsBeforeFrees retExpr) then Map.empty
     else
     let roots = (scopeLets |> List.map snd) @ [ retExpr ]
     let scopeIds = scopeLets |> List.map fst |> Set.ofList
     let retains = retentionChecker ()
     if roots |> List.exists (retains scopeIds Set.empty) then Map.empty
     else
-    let admit (cid: IRId) (path: FreshReturnMember) =
-        let selection (e: IRExpr) =
-            match path, e with
-            | TupleReturnMember i, IRTupleProj (IRVar (id, _), j, _) -> id = cid && i = j
-            | StructReturnMember f, IRFieldAccess (IRVar (id, _), g) -> id = cid && f = g
-            | _ -> false
-        let borrowed = scopeLets |> List.choose (fun (id, v) -> if selection v then Some id else None) |> Set.ofList
-        let protectedIds = Set.add cid borrowed
+    let admit (cid: IRId) (members: (FreshReturnMember * IRType) list) =
+        // the type of the member this expression selects off the carrier
+        let selection (e: IRExpr) : IRType option =
+            let path =
+                match e with
+                | IRTupleProj (IRVar (id, _), i, _) when id = cid -> Some (TupleReturnMember i)
+                | IRFieldAccess (IRVar (id, _), f) when id = cid -> Some (StructReturnMember f)
+                | _ -> None
+            path |> Option.bind (fun p -> members |> List.tryFind (fun (q, _) -> q = p) |> Option.map snd)
+        // a member named by a let: of the scope, or inside one of its expressions
+        // (the check of `t.rows(1, j)` binds the field first)
+        let inner =
+            roots |> List.collect allSubExprsWithExtents |> List.choose (fun e ->
+                match e with
+                | IRLet (id, v, _) -> Some (id, v)
+                | _ -> None)
+        let borrowed = (scopeLets @ inner) |> List.choose (fun (id, v) -> selection v |> Option.map (fun ty -> (id, ty))) |> Map.ofList
+        let protectedIds = borrowed |> Map.fold (fun ids id _ -> Set.add id ids) (Set.singleton cid)
         let rec captures (seen: Set<IRId>) (id: IRId) =
             StackGuard.check "returned member captures" Blade.Ast.noSpan
             if protectedIds.Contains id then true
@@ -5527,37 +6085,70 @@ let ownedReturnMembers (scopeLets: (IRId * IRExpr) list) (retExpr: IRExpr)
                 match resolveCallable (IRVar (id, IRTUnit)) with
                 | Some c -> c.Captures |> List.exists (fun cap -> captures (seen.Add id) cap.Id)
                 | None -> false
-        let borrowedArray (e: IRExpr) =
-            selection e || (match e with IRVar (id, _) -> borrowed.Contains id | _ -> false)
-        // Only full scalar reads and scalar carrier fields are admitted; the
-        // generic descent rejects every other protected-name occurrence.
+        let memberType (e: IRExpr) =
+            match selection e, e with
+            | Some ty, _ -> Some ty
+            | None, IRVar (id, _) -> Map.tryFind id borrowed
+            | _ -> None
+        let borrowedArray (e: IRExpr) = (memberType e).IsSome
+        let raggedMember (e: IRExpr) =
+            match memberType e with
+            | Some (ArrayElem at) -> isTwoLevelRagged at
+            | _ -> false
+        let whole (e: IRExpr) = borrowedArray e || (match e with IRVar (id, _) -> id = cid | _ -> false)
+        // a call the carrier or a member is lent to (kernelOwnedLetIn's rule, and
+        // no write: a `mut` parameter could rebind the wrapper the free reads)
+        let borrowsOnly (call: IRExpr) =
+            match call with
+            | IRApp (IRVar _ as f, _, _) ->
+                (Blade.Optimize.holdsNoStorage (inferExprType call)
+                 || (freshReturnOf f = FreshPool
+                     && (match stripUnits (inferExprType call) with
+                         | ArrayElem at -> Blade.Optimize.holdsNoStorage at.ElemType
+                         | _ -> false)))
+                && (rowDestPlanOf f).IsNone
+                && not (exprMayWrite call) && not (exprMayRetain call)
+            | _ -> false
+        // Only the uses listed are admitted; the generic descent rejects every
+        // other protected-name occurrence.
         // Callable captures and embedded type extents are separate channels below.
         let rec safe (e: IRExpr) =
             StackGuard.check "returned member uses" Blade.Ast.noSpan
             match e with
             | IRIndex (a, idxs, _) when borrowedArray a && (inferExprType e).IsIRTScalar ->
                 idxs |> List.forall safe
+            // a ragged member: a cell read through its row, and the row's
+            // length, which the check of a cell read asks for (gap G625)
+            | IRIndex (IRIndex (a, rows, _), cells, _)
+                    when raggedMember a && (inferExprType e).IsIRTScalar ->
+                (rows @ cells) |> List.forall safe
+            | IRExtent (IRIndex (a, rows, _), _) when raggedMember a ->
+                rows |> List.forall safe
+            // the array's length, which the check of a cell read of a run-time
+            // axis asks for (gap G515)
+            | IRExtent (a, _) when borrowedArray a -> true
+            // a fold to a value without storage, of a member or of a ragged row
+            | IRReduce (a, k, seed) when borrowedArray a && Blade.Optimize.holdsNoStorage (inferExprType e) ->
+                safe k && Option.forall safe seed
+            | IRReduce (IRIndex (a, rows, _), k, seed)
+                    when raggedMember a && Blade.Optimize.holdsNoStorage (inferExprType e) ->
+                List.forall safe rows && safe k && Option.forall safe seed
+            | IRApp (f, args, _) when args |> List.exists whole && borrowsOnly e ->
+                safe f && args |> List.forall (fun a -> whole a || safe a)
             | IRFieldAccess (IRVar (id, _), _) | IRTupleProj (IRVar (id, _), _, _)
                     when id = cid && Blade.Optimize.holdsNoStorage (inferExprType e) -> true
             | IRAssign (target, _) when not (Set.isEmpty (Set.intersect protectedIds (collectVarRefsIR target))) -> false
+            | IRLet (id, _, rest) when borrowed.ContainsKey id -> safe rest
             | IRVar (id, _) -> not (captures Set.empty id)
             | ExprShape (kids, _) -> kids |> List.forall safe
         let safeRoot (e: IRExpr) =
             safe e && (Blade.Optimize.embeddedExtentExprs e |> List.forall safe)
         (scopeLets |> List.forall (fun (id, v) ->
-            if borrowed.Contains id then
+            if borrowed.ContainsKey id then
                 Blade.Optimize.embeddedExtentExprs v |> List.forall safe
             else safeRoot v))
         && safeRoot retExpr
-    scopeLets
-    |> List.choose (fun (id, v) ->
-        match v with
-        | IRApp (f, _, _) ->
-            match freshReturnOf f with
-            | FreshMember (path, ty) when admit id path -> Some (id, (path, ty))
-            | _ -> None
-        | _ -> None)
-    |> Map.ofList
+    carriers |> List.filter (fun (id, members) -> admit id members) |> Map.ofList
 
 /// Does this let's value OWN a freshly allocated pool that nothing else in the
 /// scope can reach? Only such a value STOPS escape propagation: when the binding
@@ -5723,7 +6314,7 @@ let internal staticDenseExtents (at: IRArrayType) : int list option =
                 if ix.Rank = 1 && ix.Symmetry = SymNone && ix.IxKind = IxKPlain
                    && List.isEmpty ix.Dependencies then
                     match ix.Extent with
-                    | IRLit (IRLitInt n) when n > 0L -> Some (int n)
+                    | IRLit (IRLitInt n) when n > 0L && n <= int64 System.Int32.MaxValue -> Some (int n)
                     | _ -> None
                 else None)
         if List.isEmpty slots || slots |> List.exists Option.isNone then None
@@ -5737,10 +6328,7 @@ let internal isMaterializedFreshArray (v: IRExpr) : bool =
     match v with
     | IRCompute inner -> isFreshPoolForm inner
     | IRArrayLit _ -> true
-    | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _
-    | IRTranspose _ | IRDecompact _ | IRStack _ | IRJoin _ | IRGram _ | IRGramApply _ | IRMatmul _ | IRSolve _ | IRLuSolve _
-    | IRArrayNegate _ | IRArrayConjugate _ -> true
-    | _ -> false
+    | _ -> isEagerArrayForm v
 
 /// Every `let` value reachable from an expression, at any nesting depth.
 let rec internal letValuesIn (e: IRExpr) : (IRId * IRExpr) list =
@@ -5808,6 +6396,13 @@ let computeCopyInPlaceMuts (modul: IRModule) : Map<IRId, int> =
     let valueOf (id: IRId) =
         allValues.Force () |> List.tryPick (fun (i, v) -> if i = id then Some v else None)
     let subs = lazy (exprs |> List.collect allSubExprsWithExtents)
+    // A `compound`'s operands sit in a side table `exprs` does not hold. Its
+    // gather reads a named operand cell by cell; the one alias there is a
+    // SNAPSHOT (`let s = arr`, IRLift.snapshotTraversedNames), which a copy
+    // into arr's own pool while the predicate runs would show through (G410).
+    let compoundSnapshots =
+        lazy (modul.CompoundInits |> Map.toList |> List.collect (fun (_, (dense, mask)) -> letValuesIn dense @ letValuesIn mask)
+              |> List.choose (fun (_, v) -> match v with IRVar (src, _) -> Some src | _ -> None) |> Set.ofList)
     // (a) array-typed, dense, statically shaped, and owning a pool of its own.
     let candidates =
         modul.Bindings
@@ -5853,6 +6448,7 @@ let computeCopyInPlaceMuts (modul: IRModule) : Map<IRId, int> =
     |> List.choose (fun (mid, (at, dims)) ->
         // (b) sole ownership: no alias-shaped occurrence anywhere in the module.
         if exprs |> List.collect (fun e -> e :: Blade.Optimize.embeddedExtentExprs e) |> List.exists (occursOutsideBlessedPositions mid) then None
+        elif (compoundSnapshots.Force ()).Contains mid then None
         elif not (assignsOk mid at dims) then None
         else Some (mid, dims |> List.fold (*) 1))
     |> Map.ofList
@@ -5917,6 +6513,7 @@ let computeOwnedMoveAssigns (modul: IRModule) : Map<IRId, IRId> * Set<IRId> =
     let refCount = System.Collections.Generic.Dictionary<int * IRId, int>()
     let letBodies = System.Collections.Generic.Dictionary<int * IRId, IRExpr>()
     let rec walk (home: int) (loops: IRId list) (e: IRExpr) =
+        StackGuard.check "owned moves" Blade.Ast.noSpan
         match e with
         | IRVar (id, _) ->
             refCount[(home, id)] <- (match refCount.TryGetValue((home, id)) with | true, n -> n + 1 | _ -> 1)
@@ -6341,6 +6938,39 @@ type ScopeKind =
     | FuncScope of retExpr: IRExpr option
     | LoopScope
 
+/// May a statement of this scope leave a reference to storage it reads in
+/// storage that outlives the scope (retentionSeeds below has the rule)?
+/// `subs` are the scope's sub-expressions, its return's included.
+let private scopeRetention (scopeLets: (IRId * IRExpr) list) (subs: IRExpr list) : IRExpr -> bool =
+    let scopeIds = scopeLets |> List.map fst |> Set.ofList
+    let rebound =
+        subs |> List.choose (fun e -> match e with IRAssign (LVVar t, _) -> Some t | _ -> None) |> Set.ofList
+    let privates =
+        scopeLets
+        |> List.filter (fun (id, v) -> isFreshPoolForm v && not (rebound.Contains id))
+        |> List.map fst |> Set.ofList
+    let retains = retentionChecker ()
+    fun root -> retains scopeIds privates root
+
+/// Can the CELLS of this value name other storage (gap G221 m7, see retSeeds in
+/// computeScopeEscapes)?
+let private contentsCarry (v: IRExpr) =
+    match stripUnits (inferExprType v) with
+    | ArrayElem at -> not (namesNoStorage false at.ElemType)
+    | t -> not (namesNoStorage false t)
+
+/// Is the returned value a tuple or a struct that holds no array and no function
+/// (`(h(2.0), 1.0)`)? The body then evaluates it into a local ahead of its frees, as
+/// it does a scalar (genFuncBodyScoped's return, whose test of a tuple this repeats:
+/// a tuple that holds a struct is built after them; gap G705). Not a `<$>` stage,
+/// whose node types as the stage's result.
+let returnsPlainData (retExpr: IRExpr) : bool =
+    not (Blade.IRLift.isArrayStage retExpr)
+    && (match stripUnits (inferExprType retExpr) with
+        | IRTTuple _ as ty -> Blade.Optimize.holdsNoStorage ty
+        | IRTNamed _ as ty -> namesNoStorage false ty
+        | _ -> false)
+
 /// Binding ids in this scope whose allocations must NOT be freed at scope exit.
 /// Seeds are intentionally over-approximate (a missed seed frees too early; an
 /// extra seed only leaks), then propagated backwards through every non-barrier
@@ -6416,33 +7046,42 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     // call of a local function -- pins its captures, EXCEPT an occurrence
     // proved to run and die inside its statement:
     //   * it is a KERNEL SLOT of a statement root:
-    //       - of a scope LET: only the base whitelist -- the let's WHOLE value
-    //         is a SCALAR fold (`IRReduce` / `IRReduceCompute`, `IRCompute`-
-    //         wrapped or not): its fold kernel (each join leg) and the kernel
-    //         of the map it consumes directly (the seed is not walked); or it
-    //         is a COMPUTED map (`IRCompute (IRApplyCombinator)`, gap G515)
-    //         into a fresh DENSE pool whose cells hold no storage: the
-    //         statement runs the kernel to the end, and neither the cells it
-    //         wrote nor an index table (a ragged or masked result's, which may
-    //         be an input's) names a capture;
+    //       - of a scope LET (`letSlots`, gaps G515 and G680): the kernels of a
+    //         fold, of a computed map, composition or `<$>` stage, of a sort or a
+    //         mask, and the callee of a direct call, wherever the let's value
+    //         EVALUATES them; an array result must be a fresh DENSE pool whose
+    //         cells hold no storage: the statement runs the kernel to the end,
+    //         and neither the cells it wrote nor an index table (a ragged or
+    //         masked result's, which may be an input's) names a capture;
+    //       - of a statement a scope let RUNS as part of itself (gap G675,
+    //         `stmtSlots`): a statement of a counted loop's body (a `let rec`'s
+    //         step, seed or copy nest), of a block nested as a value or of a
+    //         conditional's arm, judged by the same whitelist, or a scalar value
+    //         a store writes to its cell (by `slotsOf`). The loop is itself a
+    //         statement of the scope: every trip has ended before the scope's
+    //         frees;
     //       - of the RETURN: found by the GENERIC walk `slotsOf` below
-    //         (every child of a scalar node; a fold's kernel legs and
-    //         directly consumed map kernel; a joined fold's fusion leaves),
+    //         (every child of a scalar node; a fold's kernel legs and the
+    //         kernels of the computation it consumes),
     //         or the kernel of the return's whole materialized map
     //         `IRCompute (IRApplyCombinator)` (run into `__retN` BEFORE the
     //         scope frees, CodeGen's statement-shaped return arm);
-    //   * that occurrence is the callable's ONLY reference among all the
-    //     scope's sub-expressions, the return's included (an object_for
-    //     application names its kernel twice, `Kernel` and the loop's
-    //     provenance `IRObjectFor.Kernel`: one reference);
+    //   * EVERY reference to the callable among the scope's sub-expressions, the
+    //     return's included, is such a slot (an object_for application names its
+    //     kernel twice, `Kernel` and the loop's provenance
+    //     `IRObjectFor.Kernel`: one reference), and no callable that is not
+    //     itself admitted captures it. The `let k = lambda ..` that binds it
+    //     is no reference: it builds a closure and runs nothing;
     //   * it writes nothing outside itself (`callableMayWrite`: transitive
-    //     through every callable it names, an unresolved callee a write -- so
-    //     a closure stored from its body counts);
+    //     through every callable it names, an unresolved callee a write), or
+    //     what it writes keeps no reference to storage it was handed or
+    //     captures (`callableMayRetain`, gap G221: a closure stored from its
+    //     body is retained, a number stored in a cell is not);
     //   * its return type cannot hold a function.
     // Only such a callable's captures are not seeded; the captured array then
     // takes the ordinary scope-exit free beside its siblings. A let-bound map
     // with no `|> compute` is deferred: its kernel runs at a later statement,
-    // so it is not admitted and its captures stay seeded.
+    // so it is admitted only when that statement is known (`sharedMapSlots`).
     // POOL-FREE VALUE TYPES (the fifth Codex look of W4B-C: decided by what a
     // scope free covers, not by a list of "scalar" spellings). A node is
     // walked by the return classification iff its inferred type can hold
@@ -6471,45 +7110,60 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
         | IRTTuple _ | IRTLoop _ | IRTComputation _ | IRTUnit | IRTPoly _ | IRTNat _
         | IRTDist _ | IRTNamed _ | IRTInfer _ | IRTGroupKeys _ | IRTArrow _ -> false
     let legs (k: IRExpr) = match k with IRTuple ks -> ks | k -> [ k ]
-    let mapKernel (a: IRExpr) =
-        match a with
-        | IRApplyCombinator info | IRCompute (IRApplyCombinator info) -> [ info.Kernel ]
+    // LOOP OBJECTS AND COMPOSITIONS UNDER A NAME (`let f = object_for(k)`, `let p =
+    // o1 >>@ o2`, `let both = f >> g`; gap G705): the let builds a value and runs
+    // nothing. What it names runs where the name is applied, so its kernels are
+    // slots exactly when every use of the name is one (`withObjects` below).
+    let objectLets =
+        (scopeLets @ (subs |> List.choose (fun e -> match e with IRLet (id, v, _) -> Some (id, v) | _ -> None)))
+        |> List.filter (fun (_, v) -> match v with IRObjectFor _ | IRComposeObj _ | IRCompose _ -> true | _ -> false)
+        |> Map.ofList
+    // The kernels that run when a computation is FORCED, by `|> compute` or by the
+    // fold that consumes it: a map's, a composition's stages, a `<$>` stage's own
+    // and those of what it stands on, both sides of a choice, the leaves of a
+    // joined traversal. A loop object or a composition applied under a name is
+    // given as that name (`objectLets` below follows it).
+    // WALKER: whitelist -- the kernels a forced computation runs; default [] = "no slot", safe because an unnamed occurrence stays in the scope's escape seeds (no free: a leak, never a dangle)
+    let rec forcedKernels (e: IRExpr) : IRExpr list =
+        match e with
+        | IRCompute x -> forcedKernels x
+        | IRApplyCombinator info -> info.Kernel :: (if info.Loop.IsIRVar then [ info.Loop ] else [])
+        | IRComposeApply info -> forcedKernels info.Composition
+        | IRVar (id, _) when objectLets.ContainsKey id -> [ e ]
+        | IRComposeObj (l, r) | IRFusion (l, r) | IRParallel (l, r, _) | IRChoice (l, r) | IRFallback (l, r) ->
+            forcedKernels l @ forcedKernels r
+        | IRObjectFor o | IRApp (IRObjectFor o, _, _) -> [ o.Kernel ]
+        | IRFunctorMap (f, x) -> f :: forcedKernels x
+        | IRGuard (_, x) -> forcedKernels x
         | _ -> []
-    // The scope-let whitelist: a whole-value scalar fold, or a computed map
-    // whose cells can name no storage (G515: the captures of `let m =
-    // method_for(range<I>) <@> lambda(i) -> c(i - 1) |> compute` were pinned
-    // for good, one pool a call, unless the pool-reuse plan gave c's pool to a
-    // later array).
-    let letSlots (value: IRExpr) : IRExpr list =
-        match inferExprType value with
-        | IRTScalar _ ->
-            (match (match value with IRCompute e -> e | e -> e) with
-             | IRReduce (arr, k, _) -> legs k @ mapKernel arr
-             | IRReduceCompute (comp, k, _) -> legs k @ mapKernel comp
-             | _ -> [])
-        | ty ->
-            match value, stripUnits ty with
-            | IRCompute (IRApplyCombinator info), ArrayElem at
-                when isFreshPoolForm value
-                     && not (carriesFn ty)
-                     && isFreeableDenseArrayType at
-                     && Blade.Optimize.holdsNoStorage at.ElemType -> [ info.Kernel ]
-            | _ -> []
-    // A function-free TUPLE OF SCALARS (nested tuples of scalars included):
-    // the accumulators of a joined fold.
+    // The callables and names a loop object or a composition is made of.
+    // WALKER: whitelist -- objects, compositions and names; default [] = "no slot", safe because an unnamed occurrence stays seeded (no free)
+    let rec objectParts (e: IRExpr) : IRExpr list =
+        match e with
+        | IRObjectFor o -> [ o.Kernel ]
+        | IRComposeObj (l, r) | IRCompose (l, r) -> objectParts l @ objectParts r
+        | IRVar _ -> [ e ]
+        | _ -> []
+    // A function-free TUPLE OF SCALARS (nested tuples of scalars included): the
+    // accumulators of a joined fold, or a value a scope evaluates whole before its
+    // frees (gap G705).
     let rec scalarTuple (t: IRType) =
         match t with
         | IRTTuple ts -> not ts.IsEmpty && ts |> List.forall (fun t -> isScalarTy t || scalarTuple t)
         | _ -> false
-    // The map kernels of a FUSED fold's directly consumed `<&!>` tree: each
-    // leaf map of the IRFusion tree (the joined traversal runs them all inside
-    // the one fold).
-    // WALKER: spine -- the map kernels of a joined fold's IRFusion tree, admitted as pool-free slots; default [] = "no slot", safe because an unnamed occurrence stays in the scope's escape seeds (no free: a leak, never a dangle)
-    let rec fusionLeafKernels (e: IRExpr) : IRExpr list =
-        match e with
-        | IRFusion (l, r) -> fusionLeafKernels l @ fusionLeafKernels r
-        | IRApplyCombinator info | IRCompute (IRApplyCombinator info) -> [ info.Kernel ]
-        | _ -> []
+    // A result whose storage can name no capture: dense arrays of cells that hold
+    // no storage, alone or in a tuple.
+    let rec plainResult (t: IRType) =
+        match stripUnits t with
+        | ArrayElem at -> isFreeableDenseArrayType at && Blade.Optimize.holdsNoStorage at.ElemType
+        | IRTTuple ts -> not ts.IsEmpty && ts |> List.forall (fun t -> isScalarTy t || plainResult t)
+        | _ -> false
+    // A partial fold's STATE is what its kernels hand back, copied nowhere: a
+    // kernel that yields a row could hand back a view of a capture.
+    let yieldsCell (k: IRExpr) =
+        match resolveKernel k with
+        | Some rk -> Blade.Optimize.holdsNoStorage rk.Callable.RetType
+        | None -> false
     // THE RETURN WALK, GENERIC (the fourth Codex look of W4B-C: no container
     // list -- `if` / `match` / `let`, `fma`, complex constructors, casts,
     // comparisons, a call's scalar arguments, and any node added later). A
@@ -6522,141 +7176,198 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     // argument, a closure -- stays seeded), an array-typed node (an array call
     // argument, a deferred map), a unit-typed assignment -- and lambda / kernel
     // bodies are never children (lifted, IRVar leaves). A FOLD contributes its
-    // kernel legs and the kernel of the map it consumes directly as slots; a
+    // kernel legs and the kernels of the computation it consumes as slots; a
     // JOINED fold (a function-free tuple of scalars, IRReduceCompute over an
     // `<&!>` IRFusion tree) is its own boundary: its legs and every fusion
-    // leaf's map kernel. Nothing is hoisted or evaluated differently: this only
-    // classifies, and every occurrence it does not name stays in `subs`.
-    // The callee ids the return walk admitted as IMMEDIATELY INVOKED lambdas
-    // (the only candidates of the owned-cell write proof below).
-    let iifeCallees = System.Collections.Generic.HashSet<IRId>()
-    // WALKER: whitelist -- the pool-free slots of a scalar return (generic ExprShape descent over scalar nodes; folds, joined folds, IIFE lambdas); default [] for a non-scalar node = "no slot", safe because unnamed occurrences stay seeded (no free)
+    // leaf's map kernel. A block's lets (inside an arm) are statements of their
+    // own. Nothing is hoisted or evaluated differently: this only classifies,
+    // and every occurrence it does not name stays in `subs`.
     let rec slotsOf (e: IRExpr) : IRExpr list =
+        StackGuard.check "kernel slots of an expression" Blade.Ast.noSpan
         let ty = inferExprType e
-        if isScalarTy ty then
+        // (a struct of scalars too; a tuple that holds one is no return's slot, returnsPlainData)
+        if isScalarTy ty || scalarTuple ty || (ty.IsIRTNamed && namesNoStorage false ty) then
             match e with
             | IRCompute (IRReduce _ as inner) | IRCompute (IRReduceCompute _ as inner) -> slotsOf inner
-            | IRReduce (arr, k, seed) -> legs k @ mapKernel arr @ (seed |> Option.toList |> List.collect slotsOf)
-            | IRReduceCompute (comp, k, seed) -> legs k @ mapKernel comp @ slotsOf seed
-            // An IMMEDIATELY INVOKED anonymous lambda, `(lambda(i) -> y(i))(k)`
-            // (the sixth Codex look of W4B-C): the CALLEE occurrence itself is
-            // a slot -- the lifted lambda runs synchronously inside this
-            // pool-free call, which the scalar return evaluates before the
-            // frees -- under the same four gates (one effective reference, no
-            // transitive write, no function-holding return). Only a directly
-            // resolved ANONYMOUS lambda (`lambda` / `lambda in <scope>`): a
-            // let-bound local function called directly keeps its captures
-            // seeded (the pre-existing conservative case), and every callable
-            // ARGUMENT stays a non-pool-free child, never walked.
-            | IRApp (IRVar _ as f, args, _) ->
-                let calleeSlot =
-                    match resolveCallable f with
-                    | Some c when c.SourceName = "lambda" || c.SourceName.StartsWith "lambda in " ->
-                        (match f with IRVar (fid, _) -> iifeCallees.Add fid |> ignore | _ -> ())
-                        [ f ]
-                    | _ -> []
-                calleeSlot @ (args |> List.collect slotsOf)
+            | IRReduce (arr, k, seed) -> legs k @ forcedKernels arr @ callSlots arr @ (seed |> Option.toList |> List.collect slotsOf)
+            | IRReduceCompute (comp, k, seed) -> legs k @ forcedKernels comp @ slotsOf seed
+            // A DIRECT CALL of a callable of this scope, an immediately invoked
+            // lambda (the sixth Codex look of W4B-C) or a local function (gap
+            // G680): the callee's body runs synchronously inside this pool-free
+            // call, so the occurrence itself is a slot. A callable ARGUMENT is
+            // a non-pool-free child, never walked.
+            | IRApp (f, args, _) -> f :: (args |> List.collect slotsOf)
+            | IRLet (_, stmt, rest) -> stmtSlots stmt @ slotsOf rest
             | _ ->
                 let (ExprShape (kids, _)) = e
                 kids |> List.collect slotsOf
-        elif scalarTuple ty then
-            match e with
-            | IRReduceCompute (comp, k, seed) | IRCompute (IRReduceCompute (comp, k, seed)) ->
-                legs k @ fusionLeafKernels comp @ slotsOf seed
-            | _ -> []
-        else []
+        else callSlots e
+    // A DIRECT CALL WHOSE ARRAY IS NEW (`let r = h(2.0)`, `reduce(h(2.0), (+))` with
+    // `h` a local function that returns a map; gap G705): its body has run when the
+    // call is done, and neither the array's cells nor its table are a capture's.
+    // WALKER: whitelist -- one array call and its arguments; default [] = "no slot", safe because an unnamed occurrence stays seeded (no free)
+    and callSlots (e: IRExpr) : IRExpr list =
+        match e with
+        | IRApp (f, args, _) | IRCompute (IRApp (f, args, _))
+                when not f.IsIRObjectFor && freshReturnOf f = FreshPool && plainResult (inferExprType e) ->
+            f :: (args |> List.collect slotsOf)
+        | _ -> []
+    // The scope-let whitelist: what evaluating the let's value runs to its end
+    // where the let stands. A deferring form (a bare guard, choice or stage,
+    // whose node may type as a scalar, G339) runs where it is read: no slot.
+    // WALKER: whitelist -- the slots of a let's value: members and elements, scalar expressions, folds, sorts, masks and forced computations with a plain result; default [] = "no slot", safe because an unnamed occurrence stays seeded (no free)
+    and letSlots (value: IRExpr) : IRExpr list =
+        let ty = inferExprType value
+        match value with
+        | IRLet _ -> stmtSlots value
+        // evaluated where the tuple, the literal or the struct is built (a
+        // tuple of deferred members only has no slot among them)
+        | IRTuple es | IRArrayLit (es, _) -> es |> List.collect letSlots
+        | IRStructLit (_, fields) -> fields |> List.collect (snd >> letSlots)
+        // (an object_for application with no `|> compute` is a deferring form,
+        // IRLift.isDeferredValueForm: no slot, by the arm below. Lead's review:
+        // lowering forces only `<@>` and composition lets at their binding.)
+        | _ when Blade.IRLift.isArrayStage value ->
+            if value.IsIRCompute && Blade.Optimize.holdsNoStorage ty then forcedKernels value else []
+        | _ when Blade.IRLift.isDeferredValueForm value -> []
+        | _ when isScalarTy ty || scalarTuple ty || (ty.IsIRTNamed && namesNoStorage false ty) -> slotsOf value
+        | IRReduce (arr, k, _) | IRCompute (IRReduce (arr, k, _))
+        | IRReduceCompute (arr, k, _) | IRCompute (IRReduceCompute (arr, k, _)) when plainResult ty ->
+            legs k @ forcedKernels arr |> List.filter yieldsCell
+        | IRSort (_, k) | IRCompute (IRSort (_, k)) | IRMask (_, k) | IRCompute (IRMask (_, k)) when plainResult ty -> [ k ]
+        | IRApp _ | IRCompute (IRApp _) when not (callSlots value).IsEmpty -> callSlots value
+        | IRCompute _ when plainResult ty -> forcedKernels value
+        | _ -> []
+    // THE STATEMENTS A SCOPE LET RUNS (gap G675). A `let rec` in a function is
+    // ONE let of its scope, the time loop, so a step whose value is a map
+    // (`prefix :: method_for(range<I>) <@> lambda(i) -> prefix(n - 1, i) + w(i)
+    // |> compute`) had its kernel seen by the capture seeds and by no slot:
+    // `w` and the trajectory were pinned, one pool each a call. A loop body, a
+    // nested block and a conditional's arm are statements like the scope's own
+    // (genForRangeBinding, genLetChainBinding, renderUnitStmts: run to their end
+    // where they stand, or not at all), so each is classified by the rule a
+    // scope let has. What is only built (a deferred map, a closure, a callable
+    // argument) is no statement here and stays seeded.
+    and stmtSlots (value: IRExpr) : IRExpr list =
+        StackGuard.check "kernel slots of a loop body" Blade.Ast.noSpan
+        match value with
+        | IRForRange (_, _, _, body) -> stmtSlots body
+        | IRLet (_, stmt, rest) -> stmtSlots stmt @ stmtSlots rest
+        | IRAssign (_, stored) -> slotsOf stored
+        | IRConstraintCheck (cond, _, _, _) | IRBreakIf cond -> slotsOf cond
+        | IRIf _ | IRMatch _ when isUnitValue value ->
+            let (ExprShape (parts, _)) = value
+            parts |> List.collect stmtSlots
+        | IRApp (f, args, _) when isUnitValue value -> f :: (args |> List.collect slotsOf)
+        | _ -> letSlots value
     let returnSlots (root: IRExpr) : IRExpr list =
         match root with
         | IRCompute (IRApplyCombinator info) when not (carriesFn (inferExprType root)) -> [ info.Kernel ]
         // A JOINED fold as the whole return (the third Codex look of W4B-C):
         // evaluated into `__retN` by CodeGen's IRReduceCompute return arm
-        // BEFORE the scope frees. Any OTHER tuple-valued return takes the
-        // generic tuple arm (frees before `return`, suppressed only for the
-        // allocation names its text mentions), so it gets no slot: slotsOf
-        // admits a tuple only as a joined fold.
+        // BEFORE the scope frees, as is a tuple or a struct of scalars (the
+        // value-first arm, gap G705). A tuple or struct that holds an array takes
+        // the generic arm (frees before `return`, suppressed only for the
+        // allocation names its text mentions), so it gets no slot.
+        // A returned literal of numbers is filled ahead of the frees too.
+        | IRArrayLit (cells, _) when cells |> List.forall (inferExprType >> isScalarTy) -> cells |> List.collect slotsOf
         | _ -> slotsOf root
-    // THE OWNED-CELL WRITE PROOF (the seventh Codex look of W4B-C; its index
-    // effects closed by the eighth), for an immediately invoked lambda of the
-    // return ONLY: `(lambda(i) -> { y(i) = y(i) + 1.0; y(i) })(k)` writes, so
-    // the four gates' no-write condition fails, yet nothing escapes -- the call
-    // is synchronous, its result is pool-free, and the write lands in a CELL of
-    // the scope's own array. A closed proof, every condition positive:
-    //   * every assignment in the callee's body is a SCALAR store into one
-    //     element, `a(i..) = v` (`LVIndex` on a variable, every index and the
-    //     value pool-free), never a whole-array or variable assignment;
-    //   * its target is a CAPTURE of the callee that is a let of THIS scope
-    //     whose value is an EAGER fresh pool -- a `|> compute`d form or an
-    //     array literal that `isFreshPoolForm` accepts (`isFreshPoolForm`
-    //     alone also accepts a bare deferred combinator, so a deferred map is
-    //     excluded explicitly) -- never a parameter, a `mut` parameter or an
-    //     alias;
-    //   * with ONLY the stores themselves removed -- each replaced by its
-    //     OPERANDS, every index expression and the stored value, which still
-    //     run -- the body writes NOTHING by the one write analysis
-    //     (`exprMayWrite`: transitive through every callable it names, an
-    //     unresolved callee a write). So a named call in an index or in the
-    //     value that exports a closure or writes anything keeps the captures
-    //     seeded, as does any closure / pointer store, provider write,
-    //     mut-parameter call or unknown write elsewhere in the body.
-    // Anything else keeps the callee's captures seeded (memfree/034's
-    // exporting fold kernel is not even a candidate: it is no lambda callee).
-    let ownedCellWritesOnly (c: IRCallable) : bool =
-        let eagerFreshPool (v: IRExpr) =
-            match v with
-            | IRCompute _ | IRArrayLit _ -> isFreshPoolForm v
-            | _ -> false
-        let owned =
-            c.Captures |> List.map (_.Id)
-            |> List.filter (fun cid -> scopeLets |> List.exists (fun (id, v) -> id = cid && eagerFreshPool v))
-            |> Set.ofList
-        let assigns = allSubExprs c.Body |> List.choose (fun e -> match e with IRAssign (t, v) -> Some (t, v) | _ -> None)
-        let ownedCellStore (t: IRExpr) (v: IRExpr) =
-            match t with
-            | LVIndex (IRVar (tid, _), idxs) ->
-                owned.Contains tid
-                && isScalarTy (inferExprType v)
-                && idxs |> List.forall (fun i -> isScalarTy (inferExprType i))
-            | _ -> false
-        not assigns.IsEmpty
-        && assigns |> List.forall (fun (t, v) -> ownedCellStore t v)
-        && not (exprMayWrite (c.Body |> mapIRExpr (fun e ->
-                match e with
-                | IRAssign ((LVIndex (_, idxs)) as t, v) when ownedCellStore t v -> IRTuple (idxs @ [ v ])
-                | e -> e)))
-    let objectForDuplicates (id: IRId) =
-        subs |> List.sumBy (fun e ->
-            match e with
-            | IRApplyCombinator info ->
-                (match info.Kernel, info.Loop with
-                 | IRVar (k1, _), IRObjectFor { Kernel = IRVar (k2, _) } when k1 = id && k2 = id -> 1
-                 | _ -> 0)
-            | _ -> 0)
-    let refCount (id: IRId) =
-        (subs |> List.sumBy (fun e -> match e with IRVar (i, _) when i = id -> 1 | _ -> 0))
-        - objectForDuplicates id
+    // A MAP LEFT DEFERRED whose place of evaluation is known (gap G680), the two
+    // exemptions of Lowering.forceBareCombinatorLets: one that only reduction
+    // joins read runs inside those joins, and a closed-form domain map its fold
+    // has spliced never runs. Each join must be a statement of this scope or its
+    // whole return (evaluated before the frees), and no closure may capture the
+    // map, which could run it later.
+    let sharedMapSlots =
+        if not (scopeLets |> List.exists (snd >> _.IsIRApplyCombinator)) then []
+        else
+            let roots = (scopeLets |> List.map snd) @ retRoots
+            let isJoin (e: IRExpr) = match e with IRReduceCompute _ | IRCompute (IRReduceCompute _) -> true | _ -> false
+            let elsewhere = roots |> List.filter (isJoin >> not) |> List.map collectVarRefsIR |> Set.unionMany
+            let captured =
+                subs |> List.choose resolveCallable |> List.collect (_.Captures) |> List.map (_.Id) |> Set.ofList
+            let unread =
+                Blade.Lowering.unreadDomainMapIdsOfLets scopeLets (retRoots |> List.tryHead |> Option.defaultValue (IRLit IRLitUnit))
+            let known = Set.union (Set.difference (Blade.Lowering.joinDeferrableIdsMany roots) elsewhere) unread
+            scopeLets |> List.collect (fun (id, v) ->
+                if v.IsIRApplyCombinator && known.Contains id && not (captured.Contains id) then forcedKernels v else [])
+    // The callables of this scope that hold storage: a lifted callable names what
+    // it reads of the scope in its captures.
+    let capturing (e: IRExpr) =
+        resolveKernel e |> Option.map (_.Callable) |> Option.filter (fun c -> not c.Captures.IsEmpty)
+    // References are counted by CALLABLE, not by name: `let k = lambda ..` gives
+    // the lifted callable a second one. An object_for application's two are one,
+    // and the let that binds a name to a callable runs nothing (a name nothing
+    // uses again holds its captures for nobody).
     let provedSync : Set<IRId> =
-        ((scopeLets |> List.collect (fun (_, v) -> letSlots v))
-         @ (retRoots |> List.collect returnSlots))
-        |> List.choose (fun k ->
-            match k with
-            | IRVar (kid, _) ->
-                (match resolveCallable k with
-                 | Some c when refCount kid = 1
-                               && (not (callableMayWrite c)
-                                   || (iifeCallees.Contains kid && ownedCellWritesOnly c))
-                               && not (carriesFn c.RetType) -> Some kid
-                 | _ -> None)
-            | _ -> None)
-        |> Set.ofList
+        let tally (cs: IRCallable list) = cs |> List.countBy (_.Id) |> Map.ofList
+        let referenced = subs |> List.filter (_.IsIRVar) |> List.choose capturing
+        if referenced.IsEmpty then Set.empty else
+        let applied = (scopeLets |> List.collect (snd >> stmtSlots)) @ sharedMapSlots @ (retRoots |> List.collect returnSlots)
+        // The kernels of a loop object join the slots when its name does, every use
+        // of it: a composition may name objects bound before it, so until nothing
+        // is added. A name a callable captures is used elsewhere.
+        let rec withObjects (slots: IRExpr list) (waiting: Map<IRId, IRExpr>) =
+            let uses (id: IRId) (es: IRExpr list) =
+                es |> List.filter (fun e -> match e with IRVar (v, _) -> v = id | _ -> false) |> List.length
+            let captured (id: IRId) =
+                subs |> List.exists (fun e ->
+                    match resolveCallable e with
+                    | Some c -> c.Captures |> List.exists (fun cap -> cap.Id = id)
+                    | None -> false)
+            let run = waiting |> Map.filter (fun id _ -> uses id slots = uses id subs && not (captured id))
+            if run.IsEmpty then slots
+            else
+                let parts = run |> Map.toList |> List.collect (snd >> objectParts)
+                withObjects (slots @ parts) (run |> Map.fold (fun m id _ -> Map.remove id m) waiting)
+        let slots = withObjects applied objectLets |> List.choose capturing |> tally
+        let references = tally referenced
+        let notCounted =
+            // only when the NAME it binds resolves to the same callable, so that
+            // every later use of the name is counted (lead's review: a name this
+            // table cannot follow must stay a reference that is no slot)
+            let binder (id: IRId) (bound: IRExpr) =
+                if not bound.IsIRVar then None else
+                match capturing bound, capturing (IRVar (id, inferExprType bound)) with
+                | Some c, Some viaName when c.Id = viaName.Id -> Some c
+                | _ -> None
+            (scopeLets |> List.choose (fun (id, bound) -> binder id bound))
+            @ (subs |> List.choose (fun e ->
+                match e with
+                | IRLet (id, bound, _) -> binder id bound
+                | IRApplyCombinator { Kernel = k; Loop = IRObjectFor o } ->
+                    (match capturing k, capturing o.Kernel with
+                     | Some c, Some twin when c.Id = twin.Id -> Some c
+                     | _ -> None)
+                | _ -> None))
+            |> tally
+        let named = referenced |> List.distinctBy (_.Id)
+        let count (m: Map<IRId, int>) (c: IRCallable) = m |> Map.tryFind c.Id |> Option.defaultValue 0
+        let candidates =
+            named |> List.filter (fun c ->
+                count slots c = count references c - count notCounted c
+                && (not (callableMayWrite c) || not (callableMayRetain c))
+                && not (carriesFn c.RetType))
+        // One a callable outside the set captures is outside it too. (A callable
+        // that calls c by its lifted name forwards c's captures, so they are its
+        // own and seeded with it.)
+        let names (holder: IRCallable) (c: IRCallable) =
+            holder.Captures |> List.exists (fun cap ->
+                match resolveCallable (IRVar (cap.Id, cap.Type)) with
+                | Some x -> x.Id = c.Id
+                | None -> false)
+        let rec closed (admitted: IRCallable list) =
+            let ids = admitted |> List.map (_.Id) |> Set.ofList
+            let holders = named |> List.filter (fun h -> not (ids.Contains h.Id))
+            let kept = admitted |> List.filter (fun c -> not (holders |> List.exists (fun h -> names h c)))
+            if kept.Length = admitted.Length then ids else closed kept
+        closed candidates
     let ownedTargets = (ownedMoveAssignsCell ()).Value |> Map.toList |> List.map snd |> Set.ofList
     let captureSeeds =
         subs |> List.collect (fun e ->
-            match e with
-            | IRVar (id, _) when provedSync.Contains id -> []
-            | _ ->
             match resolveCallable e with
-            | Some c -> c.Captures |> List.map (_.Id)
-            | None -> [])
+            | Some c when not (provedSync.Contains c.Id) -> c.Captures |> List.map (_.Id)
+            | _ -> [])
         // An admitted captured target has a whole-module synchronous-use
         // certificate; its last pool dies at the owner's exit, not per kernel.
         |> List.filter (fun id -> not (ownedTargets.Contains id))
@@ -6676,14 +7387,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     // Coarse on purpose: a retaining statement is rare, and the pinned pool
     // is then owned by the retainer (a leak, never a use after free).
     let retentionSeeds =
-        let scopeIds = scopeLets |> List.map fst |> Set.ofList
-        let rebound =
-            subs |> List.choose (fun e -> match e with IRAssign (LVVar t, _) -> Some t | _ -> None) |> Set.ofList
-        let privates =
-            scopeLets
-            |> List.filter (fun (id, v) -> isFreshPoolForm v && not (rebound.Contains id))
-            |> List.map fst |> Set.ofList
-        let retains = retentionChecker ()
+        let retains = scopeRetention scopeLets subs
         // the statement's OWN let id too: allocations made while a statement
         // renders (its nested lets' included) are stamped with that owner
         // (setAllocOwner), so pinning only the nested names spared nothing
@@ -6691,10 +7395,18 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
         // rec step block)
         ((scopeLets |> List.map (fun (id, v) -> (Some id, v))) @ (retRoots |> List.map (fun r -> (None, r))))
         |> List.collect (fun (owner, root) ->
-            if retains scopeIds privates root then
+            if retains root then
                 Option.toList owner
                 @ (allSubExprsWithExtents root |> List.choose (fun e -> match e with IRVar (id, _) -> Some id | _ -> None))
             else [])
+    // A `<$>` STAGE OVER AN ARRAY (gap G339) is an array, though its node types
+    // as the stage's scalar result, so it is neither a scalar let nor a scalar
+    // return below. Over a let of this scope that is stored, or over a map, it is
+    // a map with a pool and an extents table of its own (stageOwnsItsPool), which
+    // stops propagation; over a choice, a guard or a deferred name the result may
+    // borrow an operand's extents, so what it reads is pinned.
+    let isStage (v: IRExpr) = Blade.IRLift.isArrayStage v
+    let stageOwnsPool (v: IRExpr) = stageOwnsItsPool scopeLets v
     // Function-scope return seed. A scalar/unit return provably cannot carry
     // array storage, so it contributes nothing -- without that narrowing
     // `return reduce(B, +)` would pin every `|> compute` temporary in the helper
@@ -6707,21 +7419,24 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     // over y). It stops no propagation, and returning it pins what it names.
     // (A fold may return a STRUCT or tuple holding an array, `reduce(boxes,
     // lambda(a, b) -> a)`: its storage is an operand's, not fresh -- Codex
-    // diff review d71e628b round 2.)
-    let contentsCarry (v: IRExpr) =
-        match stripUnits (inferExprType v) with
-        | ArrayElem at -> not (Blade.Optimize.holdsNoStorage at.ElemType)
-        | t -> not (Blade.Optimize.holdsNoStorage t)
+    // diff review d71e628b round 2: `contentsCarry` above.)
     let retSeeds =
         match kind with
         | LoopScope | FuncScope None -> []
+        // a tuple or struct literal (gaps G640, G715) is evaluated before the
+        // frees: only the members handed on as they are leave with it
+        | FuncScope (Some retExpr) when isReturnedLiteral retExpr ->
+            handedOnMembers (copiedChoiceMembers scopeLets retExpr) retExpr |> List.collect (collectVarRefsIR >> Set.toList)
         | FuncScope (Some retExpr) when contentsCarry retExpr ->
             collectVarRefsIR retExpr |> Set.toList
         | FuncScope (Some retExpr) ->
             match retExpr with
             | IRCompute (IRApplyCombinator _ as map) when isFreshPoolForm map -> []
             | IRArrayLit _ -> []
-            | e when copiedSparseChoice e || returnsFreshChoice e -> []
+            // a struct of scalars too is evaluated before the frees (gap G705)
+            | e when returnsPlainData e -> []
+            | e when copiedChoice scopeLets e || returnsFreshChoice e -> []
+            | e when isStage e -> if stageOwnsPool e then [] else collectVarRefsIR e |> Set.toList
             // `return f(x, y, z)` where f is a FreshPool callee: the returned
             // wrapper is a fresh pool with its own extents, so it can alias
             // none of the argument bindings -- and the fallthrough return arm
@@ -6766,9 +7481,8 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
             // leaked its 128 KB operand the same way).
             | e when isStatementShapedValue e && isFreshPoolForm e -> []
             | _ ->
-                match inferExprType retExpr with
-                | IRTScalar _ | IRTUnit -> []
-                | _ -> collectVarRefsIR retExpr |> Set.toList
+                if Blade.Optimize.holdsNoStorage (inferExprType retExpr) then []
+                else collectVarRefsIR retExpr |> Set.toList
     // A SCALAR-typed let holds no storage, so nothing it read can be aliased
     // through it: propagation stops there exactly as at a fresh pool. Without
     // this barrier a kernel capturing `m` in `let m = reduce(y, (+)) / n`
@@ -6777,6 +7491,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     // (measured: the demean / normalize shape leaked its input-sized pool
     // per invocation).
     let scalarValued (value: IRExpr) =
+        if isStage value then false else
         match inferExprType value with
         | IRTScalar _ | IRTUnit -> true
         | _ -> false
@@ -6795,7 +7510,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
     let rec propagate (acc: Set<IRId>) =
         let acc' =
             scopeLets |> List.fold (fun s (id, value) ->
-                let ownsPool = isFreshPoolForm value || copiedMoveSource id value
+                let ownsPool = isFreshPoolForm value || copiedMoveSource id value || stageOwnsPool value
                 if Set.contains id s && not (ownsPool && not (contentsCarry value)) && not (scalarValued value)
                 then Set.union s (collectVarRefsIR value)
                 else s) acc
@@ -6807,45 +7522,250 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
         if acc'' = acc then acc else propagate acc''
     propagate (Set.ofList (assignSeeds @ captureSeeds @ providerSeeds @ retSeeds @ retentionSeeds))
 
+/// The lets of this scope (nested ones included) whose VALUE outlives it: the
+/// scope returns it, stores it outside, or hands it to something that does (gap
+/// G595). Asked for ragged literals, whose cells are automatic arrays: one that
+/// leaves takes its storage from the heap instead.
+///
+/// `computeScopeEscapes` is not the question. It decides what may be FREED, so it
+/// pins the captures of every callable the scope mentions, a kernel that runs and
+/// dies here included; a literal a kernel reads would move to the heap and leak.
+/// Here a capture counts only when the callable itself leaves. Every seed is one
+/// of that function's too, so a literal moved to the heap is spared by its frees.
+///
+/// Empty at once for a scope with no ragged literal.
+let literalsLeavingScope (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRId * IRExpr) list) : Set<IRId> =
+    let retRoots =
+        match kind with
+        | FuncScope (Some retExpr) -> [ retExpr ]
+        | _ -> []
+    let roots = (scopeLets |> List.map snd) @ retRoots
+    let lets = scopeLets @ (roots |> List.collect letValuesIn)
+    let isRaggedLiteral (v: IRExpr) =
+        match v with
+        | IRArrayLit (_, at) -> isRaggedArrayType at || isDepIdxArrayType at
+        | _ -> false
+    if not (lets |> List.exists (fun (_, v) -> isRaggedLiteral v)) then Set.empty
+    else
+    let rec withCaptures (acc: Set<IRId>) (id: IRId) : Set<IRId> =
+        if acc.Contains id then acc
+        else
+            let acc = acc.Add id
+            match resolveCallable (IRVar (id, IRTUnit)) with
+            | Some c -> c.Captures |> List.fold (fun s cap -> withCaptures s cap.Id) acc
+            | None -> acc
+    let named (ids: Set<IRId>) = ids |> Set.fold withCaptures Set.empty
+    // The names whose storage a value may still refer to.
+    // Follows the forms that hand a named value through (tuple, struct, if, let tail) and stops at a value that holds no storage or is a pool of its own; default = every name below, with the captures of a callable among them (too many only moves a literal to the heap)
+    let rec carried (e: IRExpr) : Set<IRId> =
+        StackGuard.check "values leaving a scope" Blade.Ast.noSpan
+        let stage = Blade.IRLift.isArrayStage e
+        if not stage && Blade.Optimize.holdsNoStorage (inferExprType e) then Set.empty
+        elif not stage && isFreshPoolForm e && not (contentsCarry e) then Set.empty
+        else
+            match e with
+            | IRTuple es -> es |> List.map carried |> Set.unionMany
+            | IRStructLit (_, fields) -> fields |> List.map (snd >> carried) |> Set.unionMany
+            | IRIf (_, a, b) -> Set.union (carried a) (carried b)
+            | IRLet (_, _, body) -> carried body
+            | _ -> named (collectVarRefsIR e)
+    // An assignable `let b = r` copies r's cells, except where the function-body
+    // emitter keeps it as an alias.
+    let copied (id: IRId) (value: IRExpr) =
+        match value with
+        | IRVar (srcId, _) when Set.contains id ctx.MutableArrayLets ->
+            (match kind with
+             | FuncScope _ -> not (canAliasStagingLet scopeLets (Some id) srcId retRoots)
+             | LoopScope -> true)
+        | _ -> false
+    let subs = roots |> List.collect allSubExprsWithExtents
+    let retains = scopeRetention scopeLets subs
+    let edges =
+        (scopeLets |> List.map (fun (id, v) -> (id, if copied id v then Set.empty else carried v)))
+        @ (roots |> List.collect letValuesIn |> List.map (fun (id, v) -> (id, carried v)))
+        @ (subs |> List.choose (fun e ->
+            match e with
+            | IRAssign (LVVar tid, value) -> Some (tid, carried value)
+            | IRAssign (IndexOfNamed (tid, _, _, _), value) -> Some (tid, carried value)
+            | _ -> None))
+    let seeds =
+        roots |> List.map (fun root ->
+            if not (retains root) then Set.empty
+            else
+                match root with
+                // `w = v` with w outside: what v refers to, not what it read
+                | IRAssign (_, value) when not (retains value) -> carried value
+                | _ -> allSubExprsWithExtents root |> List.map collectVarRefsIR |> Set.unionMany |> named)
+    let returned =
+        retRoots |> List.map (fun r ->
+            if (returnedInteriorView scopeLets r).IsSome || copiedChoice scopeLets r then Set.empty
+            else
+                match copiedChoiceMembers scopeLets r with
+                | [] -> carried r
+                | copied -> handedOnMembers copied r |> List.map carried |> Set.unionMany)
+    let rec grow (acc: Set<IRId>) =
+        let acc' = edges |> List.fold (fun s (id, refs) -> if Set.contains id s then Set.union s refs else s) acc
+        if acc'.Count = acc.Count then acc else grow acc'
+    grow (Set.unionMany (seeds @ returned))
+
 /// Hoist FreshPool-returning calls out of ARGUMENT position into fresh lets.
 /// `g(f(x))` evaluates f's fresh array as a C++ temporary no let ever names,
 /// so the scope tracker cannot register it and its pool leaks every call
 /// (measured on 09_qg_atmosphere: `__spectra_1(uhat(ll, ph))` and
 /// `__spectra_2(flux(u, 0.0, q))` each dropped a 64x64 field per timestep).
 /// Hoisted into `let t = f(x)`, the binding takes the ordinary site-3/3b
-/// registration and scope-exit free. Guards are exactly site 3's: FreshPool
-/// callee, owning sparse or dense + nullptr without symmetry -- anything else stays inline (and
-/// keeps leaking rather than risking a wrong free). Only IRApp trees are
-/// walked: a lambda in argument position must keep its body expression-shaped.
-/// C++ argument evaluation order is unspecified, so serializing sibling
-/// arguments through lets changes nothing observable.
-let hoistFreshPoolCallArgs (builder: IRBuilder) (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
-    let hoistable (arg: IRExpr) =
-        match arg with
-        | IRApp (f, _, _) when freshReturnOf f = FreshPool ->
-            (match inferExprType arg with
-             | ArrayElem at ->
-                 isFreeableSparseArrayType at
-                 || (isFreeableDenseArrayType at
-                     && classifyOutputStorage (inferExprType arg) = AllocDense
-                     && not (hasRealSymmetry (buildSymmVec (inferExprType arg))))
-             | _ -> false)
+/// registration and scope-exit free. isFreshCallArgument has the guards;
+/// anything else stays inline (and keeps leaking rather than risking a wrong
+/// free). The call may stand below other operands of the statement
+/// (`x + total(make())`, gap G655): `eagerOperands` says which are walked. A
+/// lambda in argument position must keep its body expression-shaped.
+///
+/// SOURCE ORDER (gap G682). A let runs ahead of the whole statement, so moving an
+/// argument into one moves it ahead of every argument before it. In
+/// `mix(bump(c), inner(c))`, with `bump` writing c, `inner` then read c too early.
+/// The operands of a node are placed right to left (`inSourceOrder`): one that
+/// stays behind while a later one moves is bound at its own position when either
+/// of them may write, and where it cannot be bound nothing under that node moves
+/// (the call stays as it was written, its arguments ordered by writeOrderedBinds,
+/// and it leaks). Every caller has the rule: it is here, not in the caller.
+///
+/// TWO MORE STATEMENTS HOLD SUCH CALLS (gap G676). A BLOCK as the value of a
+/// loop-body let (`prefix :: { let pp = prefix(n - 1); step(pp, outer(pp,
+/// inner(pp)), s) }`; a function body's blocks are flattened before this runs)
+/// is a chain genLetChainBinding emits as statements, so each call moves to a
+/// let of its own right before the let of the block that needs it, never out of
+/// the block, whose names it may read. A SCALAR STORE (`x(n) = total(f(..))`, a
+/// scalar recursion's step) hoists as a call let does. When its value is a block
+/// that makes such arrays (`x(n) = { let g = ..; total(f(g)) }`, gap G681), which
+/// is one C++ expression inside the store, the block's lets become statements in
+/// front of it, freed with the loop body's or the function's.
+///
+/// A NAMED ROW OF A CALL'S ARRAY (`let w = f()(1)`, gap G627) is a view into an
+/// array no let names: the call moves to a let of its own, right before the row's
+/// subscripts run, as the program would order `let t = f(); let w = t(1)`. The row
+/// names `t`, so a row that leaves the scope keeps it (computeScopeEscapes).
+let hoistFreshPoolCallArgs (ctx: CodeGenContext) (builder: IRBuilder) (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
+    // a row read off a fresh call's array, anywhere in the statement (gap G627)
+    let namesRowOfCall =
+        e |> existsIRExpr (fun n ->
+            match n with
+            | IRIndex ((IRApp _ as call), _, _) -> isFreshCallArgument call
+            | _ -> false)
+    if not (holdsFreshCallArguments e) && not namesRowOfCall then ([], e) else
+    let writes = exprMayWriteIn ctx.DeferredComputations
+    let isDeferred (id: IRId) = Map.containsKey id ctx.DeferredComputations
+    let isScalar (v: IRExpr) =
+        match scalarElemOf (inferExprType v) with
+        | None | Some ETUnit -> false
+        | Some _ -> true
+    // Reads the same whatever runs before it. An array's name does too: it hands
+    // the array over, and the call reads the cells. A deferred map's does not.
+    // WALKER: whitelist -- literals, names nothing rebinds, scalar arithmetic over them; default false = "may read what a later operand writes", safe because it is then bound where it stands, or nothing moves
+    let rec stays (r: IRExpr) : bool =
+        StackGuard.check "operand order" Blade.Ast.noSpan
+        match r with
+        | IRLit _ | IRParam _ | IRObjectFor _ | IRMethodFor _ -> true
+        | IRVar (id, _) -> not ((reboundVarIdsCell ()).Value.Contains id) && not (isDeferred id)
+        | IRBinOp (_, _, a, b, _) -> isScalar a && isScalar b && stays a && stays b
+        | IRUnaryOp (_, a) -> isScalar a && stays a
         | _ -> false
-    // WALKER: whitelist -- hoists FreshPool dense or owning sparse calls out of call ARGUMENT position only (a lambda or if-arm must not be hoisted); default ([], e) = "not hoisted", safe because the call stays inline and its pool leaks rather than risk a wrong free; a generic descent would hoist out of lazy if arms
+    let bindable (r: IRExpr) =
+        match r with
+        | IRVar (id, _) -> not (isDeferred id)
+        | IRApp (f, _, _) -> not f.IsIRObjectFor && not (isUnitValue r)
+        | _ -> isScalar r
+    // Each operand is (the lets moved out of it, what is left in place).
+    let inSourceOrder (operands: ((IRId * IRExpr) list * IRExpr) list) : ((IRId * IRExpr) list * IRExpr list) option =
+        List.foldBack (fun (ls: (IRId * IRExpr) list, r: IRExpr) placed ->
+            match placed with
+            | None -> None
+            | Some (later: (IRId * IRExpr) list, rest) ->
+                if later.IsEmpty || stays r || not (writes r || later |> List.exists (snd >> writes)) then
+                    Some (ls @ later, r :: rest)
+                elif bindable r then
+                    let tmp = builder.FreshId()
+                    Some (ls @ [ (tmp, r) ] @ later, IRVar (tmp, inferExprType r) :: rest)
+                else None) operands (Some ([], []))
+    // Hoists a fresh call out of call ARGUMENT position, through the operands
+    // eagerOperands lists. Any other form is left as it is: the call stays inline
+    // and its pool leaks rather than risk a wrong free (a lambda or a
+    // conditional's arm is never entered).
     let rec go (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
-        match e with
-        | IRApp (f, args, ty) ->
-            let processed = args |> List.map go
-            let innerLets = processed |> List.collect fst
-            let (extraLets, finalArgs) =
-                processed |> List.fold (fun (ls, acc) (_, a) ->
-                    if hoistable a then
+        StackGuard.check "fresh call arguments" Blade.Ast.noSpan
+        match eagerOperands writes e with
+        | None -> ([], e)
+        | Some (operands, rebuild) ->
+            let isCall = match e with IRApp _ -> true | _ -> false
+            let parts =
+                operands |> List.mapi (fun i a ->
+                    let (ls, r) = go a
+                    // operand 0 of a call is its callee
+                    if isCall && i > 0 && isFreshCallArgument a then
                         let tmp = builder.FreshId()
-                        (ls @ [(tmp, a)], acc @ [IRVar (tmp, inferExprType a)])
-                    else (ls, acc @ [a])) ([], [])
-            (innerLets @ extraLets, IRApp (f, finalArgs, ty))
+                        (ls @ [ (tmp, r) ], IRVar (tmp, inferExprType r))
+                    else (ls, r))
+            if parts |> List.forall (fst >> List.isEmpty) then ([], e)
+            else
+                match inSourceOrder parts with
+                | Some (ls, operands') -> (ls, rebuild operands')
+                | None -> ([], e)
+    // the target is found after the value ran, as in the store as written
+    let inertTarget (target: IRExpr) =
+        match target with
+        | IRVar _ -> true
+        | IRIndex (a, idxs, _) -> stays a && idxs |> List.forall stays
+        | _ -> false
+    let wrap (hoisted: (IRId * IRExpr) list) (rest: IRExpr) =
+        List.foldBack (fun (id, v) acc -> IRLet (id, v, acc)) hoisted rest
+    // WALKER: rule -- one scalar store; default ([], e) = "another statement, or a store that must stay whole", safe because it is emitted as written (a leak)
+    let rec store (e: IRExpr) =
+        match e with
+        | IRAssignAt (target, value, loc)
+                when isScalar value && not (writes target) && (inertTarget target || not (writes value)) ->
+            let (hoisted, value') =
+                match value with
+                | IRLet _ when not (holdsFreshCallArguments value) || assignsWholeArrays value -> ([], value)
+                | _ -> storedBlock value
+            (hoisted, IRAssignAt (target, value', loc))
         | _ -> ([], e)
-    go e
+    // The lets of a stored block, in order, and the value it ends in.
+    // WALKER: spine -- the let chain of a stored block; default = the value it ends in, handed to `go`
+    and storedBlock (e: IRExpr) : (IRId * IRExpr) list * IRExpr =
+        StackGuard.check "fresh call arguments of a stored block" Blade.Ast.noSpan
+        match e with
+        | IRLet (id, v, rest) ->
+            let (hoisted, v') = statement v
+            let (later, final) = storedBlock rest
+            (hoisted @ [ (id, v') ] @ later, final)
+        | final -> go final
+    // One statement: a let's value, a store, or a value on its own.
+    // (tells a block and a store from a value; a value goes to `go`)
+    and statement (v: IRExpr) : (IRId * IRExpr) list * IRExpr =
+        match v with
+        | IRLet _ -> ([], block v)
+        | IRAssign _ -> store v
+        | _ -> (match row v with Some named -> named | None -> go v)
+    // the row a statement names, off the array its call makes (gap G627)
+    and row (e: IRExpr) : ((IRId * IRExpr) list * IRExpr) option =
+        match rowOfFreshCall returnsFreshPool e, e with
+        | Some call, IRIndex (_, idxs, ident) ->
+            // the call's own arguments move first, in source order (`go`)
+            let (hoisted, call') = go call
+            let tmp = builder.FreshId()
+            Some (hoisted @ [ (tmp, call') ], IRIndex (IRVar (tmp, inferExprType call), idxs, ident))
+        | _ -> None
+    // The let chain of a block, nested blocks included. `statement` leaves a form
+    // it does not know as it is (its calls stay inline: a leak, never a wrong free).
+    and block (e: IRExpr) : IRExpr =
+        StackGuard.check "fresh call arguments of a block" Blade.Ast.noSpan
+        match e with
+        | IRLet (id, v, rest) ->
+            let (hoisted, v') = statement v
+            wrap hoisted (IRLet (id, v', block rest))
+        | tail ->
+            let (hoisted, tail') = statement tail
+            wrap hoisted tail'
+    statement e
 
 let internal trackedAllocName (t: TrackedAlloc) : string =
     match t with
@@ -6902,8 +7822,20 @@ let truncateAllocScopeStack (depth: int) : unit =
 let pushAllocScope (kind: AllocScopeKind) (escapes: Set<IRId>) : unit =
     let cell = allocScopeStackCell ()
     let frame = { Kind = kind; Allocs = []; Escapes = escapes
-                  SuppressNames = Set.empty; CurrentOwner = None; StreamBufNames = Set.empty }
+                  SuppressNames = Set.empty; HeapTables = Set.empty; CurrentOwner = None; StreamBufNames = Set.empty
+                  Leaves = Set.empty }
     cell.Value <- frame :: cell.Value
+
+/// Name lets whose value outlives the innermost frame (literalsLeavingScope).
+/// No frame (main's top level): nothing leaves, module storage lives to the end.
+let noteLeavingLets (ids: Set<IRId>) : unit =
+    match currentAllocScope () with
+    | None -> ()
+    | Some frame -> frame.Leaves <- Set.union frame.Leaves ids
+
+/// Does this let's value outlive a frame it is emitted in?
+let letLeavesItsFrame (id: IRId) : bool =
+    (allocScopeStackCell ()).Value |> List.exists (fun f -> f.Leaves.Contains id)
 
 let popAllocScope () : AllocScope option =
     let cell = allocScopeStackCell ()
@@ -7002,6 +7934,33 @@ let registerShapedAlloc (wrapperName: string) (routine: string) (args: string) :
     match currentAllocScope () with
     | None -> ()
     | Some _ -> registerAlloc (ShapedAlloc (wrapperName, routine, args, None))
+
+/// Register a call result `ownsReturnedRagged` accepts: its row table and the
+/// pool row 0 starts, and never its length tables.
+let registerReturnedRagged (name: string) : unit =
+    registerShapedAlloc name "deallocate_ragged_storage" (raggedStorageArgs name)
+
+/// Register the pools of a carrier `ownedReturnMembers` admits, each read off the
+/// carrier (`carrier`, spelled by `names`; `varName` is its C++ name; `call` made
+/// it), and the shape tables that are theirs (returnsMemberTable). Nothing re-points a member
+/// of an admitted carrier, so both are found through it at the free.
+let registerReturnedMembers (names: Map<IRId, string>) (varName: string) (call: IRExpr) (carrier: IRExpr) (members: (FreshReturnMember * IRType) list) : unit =
+    for (path, ty) in members do
+        let memberExpr =
+            match path with
+            | TupleReturnMember i -> IRTupleProj (carrier, i, false)
+            | StructReturnMember f -> IRFieldAccess (carrier, f)
+        let memberName = exprToCpp names memberExpr
+        match ty with
+        | ArrayElem at when isFreeableSparseArrayType at ->
+            registerShapedAlloc varName "deallocate_sparse" memberName
+        | ArrayElem at when isTwoLevelRagged at ->
+            registerShapedAlloc varName "deallocate_ragged_storage" (raggedStorageArgs memberName)
+        | ArrayElem at ->
+            registerPoolAlloc AllocDense (elemTypeToCpp at.ElemType) (arrayRank at)
+                "nullptr" (varName + "_extents") memberName
+                (if returnsMemberTable call path ty then Some $"{memberName}.extents" else None)
+        | _ -> ()
 
 /// Register an allocation whose template arguments were emitted DIRECTLY through
 /// `EmitCpp.arrayAlloc` (the CUDA / MPI host peels: their SYMM and STRICT masks
@@ -7277,6 +8236,12 @@ let renderOwnedMove (captured: bool) (tName: string) (rName: string) (staticShap
         match a with
         | PoolAlloc (_, "deallocate", args, ex, _) when args.EndsWith ", nullptr" -> Some (args, ex)
         | _ -> None
+    // R's pool is T's from this statement on, so R's own frame must not free it. computeScopeEscapes spares
+    // R by its id, and an allocation carries the id of the frame's OUTER let: a donor bound inside a block
+    // value (`p :: { keep = p(n - 1); .. }`) was freed at the end of the step (gap G757).
+    (match find rName with
+     | Some (Some frame, _) -> frame.SuppressNames <- Set.add rName frame.SuppressNames
+     | _ -> ())
     let plain () =
         (match find tName with
          | Some (Some frame, _) -> frame.SuppressNames <- Set.add tName frame.SuppressNames
@@ -7362,21 +8327,106 @@ let releaseInlinePools (ind: string) (names: Map<IRId, string>) (pools: IRExpr l
             $"{ind}// lifetime region `{call}` (an inlined call or an early release) closes here; its pool `{n}` is released at that return boundary" :: lines
         | _ -> Blade.Failure.internalError "C++ generator (pool release)" "IRReleasePools: an owned pool must be a binding reference")
 
+/// The length of each row of a two-level (ragged / DepIdx) literal: a bracketed
+/// row's own cell count, a computed row's (`[[1], xs]`) static extent. None for a
+/// row whose length only the run knows, or that is not a plain rank-1 array.
+let private raggedLiteralRowLengths (rows: IRExpr list) : int option list =
+    rows |> List.map (fun row ->
+        match row with
+        | IRArrayLit (cells, _) -> Some cells.Length
+        | _ ->
+            match stripUnits (inferExprType row) with
+            | ArrayElem { IndexTypes = [ ix ] } when ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone ->
+                tryEvalIntIR ix.Extent |> Option.map int
+            | _ -> None)
+
+/// A RAGGED OR DEPIDX LITERAL OF COMPUTED CELLS (gap G572): tuples, structs,
+/// sum-type values, Strings, complex values, names, calls, arithmetic, and rows
+/// that are themselves computed. One statement a cell, in source order, exactly
+/// as the rectangular path below stores such a cell: the store converts a
+/// `make_tuple` of literals to the declared element, which a braced initializer
+/// would refuse as narrowing. The cells live in one heap pool under a row table
+/// -- the layout a ragged map's result has -- owned by the enclosing scope, so a
+/// literal that is returned outlives the frame. The tables stay static.
+///
+/// Error: the literal has a shape the wrapper cannot hold (a third bracket
+/// level, a row of unknown length).
+let private genRaggedCells (ctx: CodeGenContext) (varName: string) (sourceName: string) (rows: IRExpr list) (arrType: IRArrayType) : Result<string list, string> =
+    let ind = indentStr ctx
+    let elemType = elemTypeToCpp arrType.ElemType
+    let lengths = raggedLiteralRowLengths rows
+    let nested =
+        arrType.IndexTypes.Length <> 2
+        || rows |> List.exists (fun row ->
+            match row with
+            | IRArrayLit (cells, _) ->
+                cells |> List.exists (fun c -> match stripUnits (inferExprType c) with ArrayElem _ -> true | _ -> false)
+            | _ -> false)
+    if nested then Error "it nests deeper than its two levels of rows and cells"
+    elif lengths |> List.exists Option.isNone then
+        Error "one of its rows is a computed array whose length is not static -- write the row's cells in brackets, or give the row a static Idx<n> extent"
+    else
+        let lens = lengths |> List.map Option.get
+        let offsets = lens |> List.scan (+) 0
+        let n = lens.Length
+        let table (xs: int list) = xs |> List.map string |> String.concat ", "
+        let pool = $"{varName}__pool"
+        let decls =
+            [ $"{ind}static constexpr const size_t {varName}_extents[1] = {{{n}}};"
+              $"{ind}static constexpr const size_t {varName}_lens[{n}] = {{{table lens}}};"
+              $"{ind}static constexpr const size_t {varName}_offsets[{n + 1}] = {{{table offsets}}};"
+              $"{ind}{elemType}* {pool} = new {elemType}[{max 1 (List.last offsets)}];"
+              $"{ind}{elemType}** {varName}__rows = new {elemType}*[{max 1 n}];"
+              $$"""{{ind}}for (size_t __ri = 0; __ri < {{n}}; __ri++) {"""
+              $"{ind}    {varName}__rows[__ri] = {pool} + {varName}_offsets[__ri];"
+              $"{ind}}}"
+              $"{ind}Ragged<{elemType}> {varName} = {{ {varName}__rows, {varName}_extents, {varName}_lens, {varName}_offsets }};" ]
+        let stores =
+            List.zip3 rows lens (List.take n offsets)
+            |> List.mapi (fun i (row, len, offset) ->
+                match row with
+                | IRArrayLit (cells, _) ->
+                    cells |> List.mapi (fun j cell -> $"{ind}{pool}[{offset + j}] = {exprToCpp ctx.VarNames cell};")
+                | _ ->
+                    // A computed row is COPIED, guarded like the rectangular
+                    // path's: its cells are the literal's own.
+                    let src = $"__cpsrc_{i}"
+                    [ $"{ind}{{"
+                      $"{ind}    const auto& {src} = ({exprToCpp ctx.VarNames row});"
+                      $"{ind}    if ({src}.extents[0] != {len}) {{ std::cerr << \"Blade runtime: array literal row [{i}] of '{sourceName}' has extent \" << {src}.extents[0] << \" in dim 0, but the declared type expects {len}\" << std::endl; blade_rt::panic(\"BL8006\", \"array literal extent mismatch\", {declPanicArgs ()}); }}"
+                      $"{ind}    for (size_t __cp0 = 0; __cp0 < {len}; __cp0++) {pool}[{offset} + __cp0] = {src}[__cp0];"
+                      $"{ind}}}" ])
+            |> List.concat
+        registerShapedAlloc varName "deallocate_ragged_storage" $"{varName}.data, {pool}"
+        Ok (decls @ stores)
+
+/// The cells and the empty row table of a two-level literal of plain numbers:
+/// automatic arrays, or heap storage the scope tracker owns when the literal
+/// `leaves` its frame (gap G595). Everything after these two lines, the row
+/// pointers and the wrapper, reads the same either way.
+let private raggedLiteralStorage (ind: string) (varName: string) (elemType: string) (total: int) (nRows: int) (flatValues: string) (leaves: bool) : string list =
+    if leaves then
+        registerShapedAlloc varName "deallocate_ragged_storage" $"{varName}.data, {varName}__flat"
+        [ $"{ind}{elemType}* {varName}__flat = new {elemType}[{max 1 total}]{{{flatValues}}};"
+          $"{ind}{elemType}** {varName}__rows = new {elemType}*[{max 1 nRows}];" ]
+    else
+        [ $"{ind}{elemType} {varName}__flat[{total}] = {{{flatValues}}};"
+          $"{ind}{elemType}* {varName}__rows[{nRows}];" ]
+
 /// Generate code to allocate and initialize an array from literal values
+/// `leaves`: the value outlives its frame (letLeavesItsFrame).
 /// `sourceName` is the binding's BLADE name, for the runtime guard's message
 /// (the C++ spelling `varName` can be a rename, `a_extents_` / `M__x`).
-let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string) (elements: IRExpr list) (arrType: IRArrayType) : string list =
+let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string) (leaves: bool) (elements: IRExpr list) (arrType: IRArrayType) : string list =
     let ind = indentStr ctx
     let elemType = elemTypeToCpp arrType.ElemType
     let rank = arrayRank arrType
     
     // Ragged literal path (RaggedIdx-tagged inner index): emits offsets table,
     // flat backing buffer, and row-pointer table from the literal's structure.
-    // Storage is all STACK-allocated in the enclosing function's scope, which
-    // works only while the literal doesn't outlive its declaration scope
-    // (construct-print-exit in main()); returning it or storing it longer-lived
-    // needs upgrading to `new T[total]` / `new T*[n]` heap allocation -- local
-    // to this case, doesn't affect the type system.
+    // A literal of plain numbers is STACK-allocated in the enclosing scope,
+    // unless its value `leaves` that scope (raggedLiteralStorage, gap G595).
+    // Any other literal is genRaggedCells', on the heap.
     //
     // DepIdx-annotated literal path (DepIdx-inner-tagged index): the lens table
     // comes from evaluating the inner record's Extent formula (e.g. `Idx<3-i>`)
@@ -7406,21 +8456,24 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
                 if lenResults |> List.exists Option.isNone then
                     [refusalErrorLine ind ($"Blade codegen: DepIdx inner extent formula not statically evaluable for binding '{varName}' (runtime-extent formulas are not yet supported)")]
                 else
-                    let lens = lenResults |> List.map Option.get
+                    let formulaLens = lenResults |> List.map Option.get
                     // Verify literal row counts match the formula-computed lens.
-                    let actualRowLengths = computeRaggedRowLengths elements
+                    // (a computed row of unknown length counts as -1: a mismatch)
+                    let actualRowLengths = raggedLiteralRowLengths elements |> List.map (Option.defaultValue -1)
                     let mismatch =
-                        actualRowLengths.Length <> lens.Length ||
-                        List.zip actualRowLengths lens |> List.exists (fun (a, b) -> a <> b)
+                        List.map int64 actualRowLengths <> formulaLens
                     if mismatch then
-                        let expected = lens |> List.map string |> String.concat ", "
+                        let expected = formulaLens |> List.map string |> String.concat ", "
                         let actual = actualRowLengths |> List.map string |> String.concat ", "
                         [refusalErrorLine ind ($"Blade codegen: DepIdx literal row lengths [{actual}] do not match formula-computed lens [{expected}] for binding '{varName}'")]
                     else
+                        let lens = actualRowLengths
                         let total = lens |> List.sum
                         let allValues = extractLiteralValues (IRArrayLit (elements, arrType))
                         if allValues.Length <> total then
-                            [refusalErrorLine ind ($"Blade codegen: DepIdx literal value count ({allValues.Length}) does not match sum of formula-computed lens ({total}) for binding '{varName}'")]
+                            match genRaggedCells ctx varName sourceName elements arrType with
+                            | Ok lines -> lines
+                            | Error why -> [refusalErrorLine ind ($"Blade codegen: the DepIdx literal of '{sourceName}' cannot be stored: {why}")]
                         else
                             // Layout is identical to ragged from here on.
                             let nRows = lens.Length
@@ -7436,10 +8489,8 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
                             let extentsDecl = $"{ind}static constexpr const size_t {varName}_extents[1] = {{{nRows}}};"
                             let lensDecl = $"{ind}static constexpr const size_t {varName}_lens[{nRows}] = {{{lensList}}};"
                             let offsetsDecl = $"{ind}static constexpr const size_t {varName}_offsets[{nRows + 1}] = {{{offsetsList}}};"
-                            let flatDecl = $"{ind}{elemType} {varName}__flat[{total}] = {{{flatValues}}};"
-                            // Row pointer array (stack-allocated). The Ragged
-                            // wrapper holds a pointer to this array.
-                            let rowPtrsDecl = $"{ind}{elemType}* {varName}__rows[{nRows}];"
+                            // The Ragged wrapper holds a pointer to the row table.
+                            let storage = raggedLiteralStorage ind varName elemType total nRows flatValues leaves
                             let rowPtrsInit =
                                 [ $$"""{{ind}}for (size_t __ri = 0; __ri < {{nRows}}; __ri++) {"""
                                   // Reads from the static-constexpr global declared above; the wrapper isn't yet constructed.
@@ -7447,7 +8498,7 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
                                   $"{ind}}}" ]
                             // Wrap into Ragged<T>: data + extents + lens + offsets.
                             let wrapperDecl = $"{ind}Ragged<{elemType}> {varName} = {{ {varName}__rows, {varName}_extents, {varName}_lens, {varName}_offsets }};"
-                            [extentsDecl; lensDecl; offsetsDecl; flatDecl; rowPtrsDecl] @ rowPtrsInit @ [wrapperDecl]
+                            [extentsDecl; lensDecl; offsetsDecl] @ storage @ rowPtrsInit @ [wrapperDecl]
         | _ ->
             [refusalErrorLine ind ($"Blade codegen: DepIdx array type missing outer or inner record for binding '{varName}' (typechecker bug)")]
     elif isRaggedArrayType arrType then
@@ -7456,9 +8507,11 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
         let total = rowLengths |> List.sum
         // Flat list of all element values, in row-major order
         let allValues = extractLiteralValues (IRArrayLit (elements, arrType))
-        if allValues.Length <> total then
-            // Sanity check: number of leaf values must match sum of row lengths.
-            [refusalErrorLine ind ($"Blade codegen: ragged literal value count ({allValues.Length}) does not match sum of row lengths ({total}) for binding '{varName}'")]
+        if allValues.Length <> total || n <> elements.Length then
+            // A cell that is not a plain number, or a row that is not bracketed.
+            match genRaggedCells ctx varName sourceName elements arrType with
+            | Ok lines -> lines
+            | Error why -> [refusalErrorLine ind ($"Blade codegen: the ragged literal of '{sourceName}' cannot be stored: {why}")]
         else
             let lensList = rowLengths |> List.map string |> String.concat ", "
             let offsets =
@@ -7470,11 +8523,10 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
             let extentsDecl = $"{ind}static constexpr const size_t {varName}_extents[1] = {{{n}}};"
             let lensDecl = $"{ind}static constexpr const size_t {varName}_lens[{n}] = {{{lensList}}};"
             let offsetsDecl = $"{ind}static constexpr const size_t {varName}_offsets[{n + 1}] = {{{offsetsList}}};"
-            let flatDecl = $"{ind}{elemType} {varName}__flat[{total}] = {{{flatValues}}};"
-            // Row pointer array (stack-allocated, separate name from the
-            // wrapper so they don't collide). The Ragged<T> wrapper bundles
-            // it with the lens/offsets/extents.
-            let rowPtrsDecl = $"{ind}{elemType}* {varName}__rows[{n}];"
+            // The row table has a separate name from the wrapper so they don't
+            // collide. The Ragged<T> wrapper bundles it with the
+            // lens/offsets/extents.
+            let storage = raggedLiteralStorage ind varName elemType total n flatValues leaves
             let rowPtrsInit =
                 [ $$"""{{ind}}for (size_t __ri = 0; __ri < {{n}}; __ri++) {"""
                   // Reads from the static-constexpr `<name>_offsets` global
@@ -7483,7 +8535,7 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
                   $"{ind}    {varName}__rows[__ri] = &{varName}__flat[{varName}_offsets[__ri]];"
                   $"{ind}}}" ]
             let wrapperDecl = $"{ind}Ragged<{elemType}> {varName} = {{ {varName}__rows, {varName}_extents, {varName}_lens, {varName}_offsets }};"
-            [extentsDecl; lensDecl; offsetsDecl; flatDecl; rowPtrsDecl] @ rowPtrsInit @ [wrapperDecl]
+            [extentsDecl; lensDecl; offsetsDecl] @ storage @ rowPtrsInit @ [wrapperDecl]
     elif arrType.IndexTypes |> List.exists (fun ix ->
              ix.Rank >= 2 &&
              (match ix.Symmetry with
@@ -7574,7 +8626,7 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
                     |> List.skip structuralDims.Length
                     |> List.map (fun ix ->
                         match ix.Extent with
-                        | IRLit (IRLitInt n) -> Some (int n)
+                        | IRLit (IRLitInt n) when n <= int64 System.Int32.MaxValue -> Some (int n)
                         | _ -> None)
                 if tail |> List.forall Option.isSome
                 then structuralDims @ (tail |> List.map Option.get)
@@ -7737,7 +8789,12 @@ let genArrayLiteral (ctx: CodeGenContext) (varName: string) (sourceName: string)
             [extentsDecl; allocDecl] @ initCode
 
 /// Generate code for a scalar binding
-let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: IRType) : string list =
+let rec genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: IRType) : string list =
+    genScalarBindingWith (exprToCppCtx ctx) ctx name value ty
+
+/// genScalarBinding with the value's text from `exprToCppCtx` as given (a value
+/// with statement arms, gap G591).
+and internal genScalarBindingWith (exprToCppOf: IRExpr -> string) (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: IRType) : string list =
     let ind = indentStr ctx
     // Defense for upstream type-inference cache misses: when the binding's
     // declared type is IRTInfer or IRTUnit but the value isn't actually
@@ -7789,7 +8846,7 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
             [ ind + renderUnitStmts emptySubst ctx.VarNames value ]
         else
             // Genuinely unit-valued: emit as expression statement
-            let valueStr = exprToCppCtx ctx value
+            let valueStr = exprToCppOf value
             [$"{ind}{valueStr};"]
     | _ ->
         // Array-typed bindings render as Array<T,N>/Ragged<T> wrappers when the
@@ -7868,6 +8925,24 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
             | _ -> None
         if densePartialSubview.IsSome then densePartialSubview.Value
         else
+        // The trailing row of a compound or sparse array, a view as well
+        // (CodeGenExpr.tabulatedRowView): a raw pointer had no `.extents` (G890).
+        let tabulatedRow =
+            match value, resolvedTy with
+            | IRIndex (arr, key :: _, _), ArrayElem residTy ->
+                (match inferExprType arr with
+                 | ArrayElem ({ IndexTypes = [ head; _ ] } as arrTy)
+                        when isCompoundArrayType arrTy || isSparseArrayType arrTy ->
+                     let partial =
+                         match key with
+                         | IRTuple coords -> (classifyCompoundIndexTuple head.Rank coords).IsCompoundPartial
+                         | _ -> false
+                     if partial then None
+                     else Some [ $"{ind}{cppArrayTypeStr residTy} {name} = {exprToCppOf value};" ]
+                 | _ -> None)
+            | _ -> None
+        if tabulatedRow.IsSome then tabulatedRow.Value
+        else
         // WALKER: evaluator -- decides whether a let's C++ declaration is the Array wrapper (names, calls, set ops, fields, projections, agreeing selects); default false = the raw promote<>::type declaration of every other producer, and site-3 pool registration requires true, so an unlisted value is never registered for a free
         let rec producesWrapperOf value =
             match value with
@@ -7884,17 +8959,26 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
             // path instead would drop the extents every `.data`/`.extents`
             // consumer downstream needs. Branch DISAGREEMENT keeps the raw
             // path, so no arm gets a wrapper it cannot produce.
-            | IRIf (_, t, e) -> producesWrapperOf t && producesWrapperOf e
+            | IRIf (_, t, e) -> armIsWrapper t && armIsWrapper e
             // A match value renders as nested ternaries over its case bodies: the same rule (G420).
-            | IRMatch (_, cases) -> not cases.IsEmpty && cases |> List.forall (fun c -> producesWrapperOf c.Body)
+            | IRMatch (_, cases) -> not cases.IsEmpty && cases |> List.forall (fun c -> armIsWrapper c.Body)
+            // A row bound where it is read (`{ let r = u(k); r }`, a prefix read in an
+            // arm, TypeCheckInferRecArray.localPartialRead) is what the name holds (G830).
+            | IRLet (id, v, IRVar (tail, _)) when tail = id -> armIsWrapper v
+            | IRLet (_, _, body) -> armIsWrapper body
+            // One row of a ragged array is a RaggedRow<T> with its length, so a
+            // choice of rows is one too (raggedRowSubview above takes a single
+            // read; as a bare pointer the choice had no `.len`, G656).
+            | IRIndex (_, [ idx ], _) when not idx.IsIRTuple
+                                          && (match inferExprType value with ArrayElem row -> declaresAsRaggedRow row | _ -> false) -> true
             | IRIndex (a, (IRTuple coords) :: _, _) ->
                 // A PARTIAL sparse read (formalism 3.5) produces a wrapper:
                 // Sparse<T, RR> for a residual-rank >= 2 read
                 // (make_partial_sparse_gather) or Array<T, 1|2> for a dense
                 // rank-1 residual (make_sparse_gather_dense[_trail]). A FULL
-                // tabulated read stays on the raw path (scalar, or a
-                // trailing-row T* sub-view via .row()), as does ordinary
-                // positional peeling on non-tabulated arrays. (Compound heads
+                // tabulated read is a scalar here (its row is tabulatedRow's);
+                // ordinary positional peeling on non-tabulated arrays stays on
+                // the raw path. (Compound heads
                 // never classify as partial since the flat-subscript
                 // conversion -- the compound arm here is vestigial but
                 // harmless, and keeps the predicate kind-agnostic.)
@@ -7910,12 +8994,22 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
                       | CompoundFull -> false)
                  | _ -> false)
             | _ -> false
+        // A row of a dense array renders as its wrapper in an expression
+        // (densePartialSubviewExpr), so a choice of rows is one too (G720).
+        and armIsWrapper value =
+            match value with
+            | IRIndex (arr, indices, _) when not indices.IsEmpty && indices |> List.forall (fun i -> not i.IsIRTuple) ->
+                producesWrapperOf value
+                || (match inferExprType arr with ArrayElem at -> subviewAxesOk at indices.Length | _ -> false)
+            | _ -> producesWrapperOf value
         let producesWrapper = producesWrapperOf value
         let cppType =
             match resolvedTy with
             | ArrayElem arr when producesWrapper -> cppArrayTypeStr arr
             | _ -> irTypeToCpp resolvedTy
-        let valueStr = exprToCppCtx ctx value
+        let freshChoice = producesWrapper && value.IsIRIf && returnsFreshChoice value && isPlainDensePool resolvedTy
+        let (valueStr, choiceOwnsTable) =
+            if freshChoice then freshChoiceText exprToCppOf value else (exprToCppOf value, false)
         // Deterministic deallocation, site 3: `let r = f(a)` where the CALLEE
         // allocated the pool. Restricted to FreshPool callees -- a NotFresh return
         // may hand back its own parameter, so `r.data == a.data` and registering
@@ -7933,13 +9027,25 @@ let genScalarBinding (ctx: CodeGenContext) (name: string) (value: IRExpr) (ty: I
                     when producesWrapper && freshReturnOf fn = FreshPool && isFreeableSparseArrayType at ->
                 registerShapedAlloc name "deallocate_sparse" name
                 []
+            | (IRApp _ | IRIf _), ArrayElem _ when producesWrapper && (ownsReturnedRagged value || choosesReturnedRagged value) ->
+                registerReturnedRagged name
+                []
             | IRApp (fn, _, _), ArrayElem at when
                    producesWrapper
                    && freshReturnOf fn = FreshPool
                    && isFreeableDenseArrayType at
                    && classifyOutputStorage resolvedTy = AllocDense
                    && not (hasRealSymmetry (buildSymmVec resolvedTy)) ->
-                let (lines, ownedExtents) = bindReturnedJoinExtents ind fn name
+                let (lines, ownedExtents) = bindReturnedTable ind (returnsOwnTable fn) name
+                registerPoolAlloc AllocDense (elemTypeToCpp at.ElemType) (arrayRank at)
+                    "nullptr" (name + "_extents") name ownedExtents
+                lines
+            // ... and an `if` between such calls (gap G701)
+            | IRIf _, ArrayElem at when producesWrapper && isFreeableSparseArrayType at && returnsFreshChoice value ->
+                registerShapedAlloc name "deallocate_sparse" name
+                []
+            | IRIf _, ArrayElem at when freshChoice ->
+                let (lines, ownedExtents) = bindReturnedTable ind choiceOwnsTable name
                 registerPoolAlloc AllocDense (elemTypeToCpp at.ElemType) (arrayRank at)
                     "nullptr" (name + "_extents") name ownedExtents
                 lines

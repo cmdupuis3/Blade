@@ -49,9 +49,6 @@ let runPchTests () : BlockResult =
     if not caps.HasGpp then
         printfn "Skipped: g++ not found (cannot compile the programs)."
         { Block = blockName; Passed = 0; Failed = 0; Skipped = 1; FailedNames = [] }
-    elif Platforms.os <> Platforms.Windows then
-        printfn "Skipped: the precompiled prelude is built on Windows only."
-        { Block = blockName; Passed = 0; Failed = 0; Skipped = 1; FailedNames = [] }
     else
     let work = Path.Combine(Path.GetTempPath(), "blade-pch-" + Guid.NewGuid().ToString("N"))
     let store = Path.Combine(work, "store")

@@ -373,7 +373,7 @@ let elideSingleConsumerComputesModule (builder: IRBuilder) (programFuncs: IRCall
                 if children |> List.exists (isX x) && not n.IsIRExtent && not n.IsIRMethodFor then
                     found.Add (
                         match n with
-                        | IRIndex _ | IRSlice _ | IRShift _ | IRReverse _ | IRCurry _ -> "is read by a keyed subscript or a view"
+                        | IRIndex _ | IRShift _ | IRReverse _ | IRCurry _ -> "is read by a keyed subscript or a view"
                         | IRApp _ -> "is passed to a call"
                         | IRTuple _ -> "is a tuple member"
                         | IRReduce _ -> "is folded by a reduce that is not the whole value of its statement"

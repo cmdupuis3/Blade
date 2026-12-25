@@ -1,0 +1,17 @@
+// TEST: A nested literal's cells share one width in a function, a block and a kernel
+// Gap G596, the other positions of the same literal.
+function corners(x: Int64) -> Int64 = {
+    let m = [[1, 2], [x, 4]]
+    m(1, 0) + m(0, 1)
+}
+let in_function = corners(5000000000)
+// EXPECT: in_function = 5000000002
+let big: Int64 = 5000000000
+let in_block = { let q = [[1, 2], [big, 3]]; q(1, 0) }
+// EXPECT: in_block = 5000000000
+let xs: Array<Int64 like Idx<2>> = [5000000000, 6]
+let in_kernel = method_for(xs) <@> lambda(v: Int64) -> {
+    let m = [[1, 2], [v, 4]]
+    m(1, 0) + m(0, 0)
+} |> compute
+// EXPECT: in_kernel = [5000000001, 7]

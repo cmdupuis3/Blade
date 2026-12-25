@@ -1,0 +1,8 @@
+// TEST: A numeric cast of a text label (rejects)
+// ERROR: BL3019 @ 7:61
+// ERROR-CONTAINS: Int64() converts a number, and this operand is a label of 'P'
+// `range<P>` yields P's labels, and a cast observes the written value
+// (formalism 3.10), which is text. The interpreter and the LLVM lane returned
+// the hidden positions, [0.0, 1.0]; the C++ lane ended in BL9002.
+type P = EnumIdx<["a", "b"]>
+let y = method_for(range<P>) <@> lambda(i) -> Float64(Int64(i)) |> compute

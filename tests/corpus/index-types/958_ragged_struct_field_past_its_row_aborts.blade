@@ -1,0 +1,10 @@
+// TEST: A cell past its row of a ragged struct field aborts (aborts)
+// Gap G642: a field of a name is read again for its row's length, as a name is.
+// ABORT: error[BL8006]: index out of bounds: a position outside its ragged row
+struct Table { rows: Array<Float64 like Idx<2>, RaggedIdx<_>>, tag: Int64 }
+function past(k: Int64) -> Float64 = {
+    let r: Array<Float64 like Idx<2>, RaggedIdx<_>> = [[1.0], [2.0, 3.0]]
+    let t = Table { rows = r, tag = k }
+    t.rows(1, k)
+}
+let bad = past(5)

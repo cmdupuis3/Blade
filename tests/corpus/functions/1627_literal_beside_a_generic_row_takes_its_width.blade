@@ -1,0 +1,31 @@
+// TEST: A literal beside a generic row takes the row's width
+// `row * 0.5` over `row: T^1` was typed and computed with the literal's own Float64 cells at every instance, so a
+// Float32 row's result was Float64, its sum beside the row's own was refused (BL3019) and so was a complex row. A
+// literal takes its operator partner's width (formalism 2.4), as in `x * 0.5` over `x: T`.
+let x32: Array<Float32 like Idx<3>> = [1.0, 2.0, 6.0]
+let y64: Array<Float64 like Idx<2>> = [7.0, 9.0]
+let z: Array<Complex128 like Idx<2>> = [complex(1.0, 2.0), complex(3.0, 4.0)]
+Unit m
+let d: Array<Float64<m> like Idx<2>> = [4.0, 5.0]
+function halve(row: T^1) = row * 0.5
+let a: Array<Float32 like Idx<3>> = halve(x32)
+let b: Array<Float64 like Idx<2>> = halve(y64)
+let c = halve(z)
+let e: Array<Float64<m> like Idx<2>> = halve(d)
+function more(row: T^1) = reduce(1.5 + row, (+)) + reduce(row, (+))
+let f: Float32 = more(x32)
+let g: Float64 = more(y64)
+function grid(g: T^2) = g / 2.0 + g
+let h: Array<Float32 like Idx<2>, Idx<2>> = grid(Float32([[1.0, 2.0], [3.0, 4.0]]))
+function doubled(row: T^1) = row * 2
+let i: Array<Int32 like Idx<2>> = doubled(Int32([1, 2]))
+let j: Array<Int64 like Idx<2>> = doubled(Int64([1, 2]))
+// EXPECT: a = [0.5, 1.0, 3.0]
+// EXPECT: b = [3.5, 4.5]
+// EXPECT: c = [(0.5,1.0), (1.5,2.0)]
+// EXPECT: e = [2.0, 2.5]
+// EXPECT: f = 22.5
+// EXPECT: g = 35.0
+// EXPECT: h = [[1.5, 3.0], [4.5, 6.0]]
+// EXPECT: i = [2, 4]
+// EXPECT: j = [2, 4]

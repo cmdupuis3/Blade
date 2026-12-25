@@ -196,6 +196,10 @@ let ompThreadEmissionEnabled () : bool =
 ///   `1` / `on`            -> the measured probe's retention: 64 MB / 96 MB;
 ///   `<maxMB>:<budgetMB>`  -> an explicit pair for A/B sweeps, whole MB with
 ///                            0 < max <= budget <= 1048576;
+///   `small`               -> the default limits AND the small-block cache (gap
+///                            G677): freed blocks of at most 512 B are kept too,
+///                            eight a size; `<any of the above>+small` adds it
+///                            to that policy. One more define, BLADE_POOL_SMALL;
 ///   anything else         -> the DEFAULT, with a warning line on stderr and
 ///                            the plan line naming the malformed value.
 ///
@@ -215,11 +219,14 @@ let ompThreadEmissionEnabled () : bool =
 /// allocates) -- or stay where it was. Per call, never cached.
 type PoolRetention =
     { /// "default" (unset, `default`, or malformed) | "off" (`0`/`off`, the pre-wave-6 limits) | "retain" (`1`/`on`) | "pair"
+      /// | "small" (the default limits with the small-block cache)
       Arm: string
-      /// As the plan and the emitted comment spell it: "default" | "0" | "1" | "<max>:<budget>"
+      /// As the plan and the emitted comment spell it: "default" | "0" | "1" | "<max>:<budget>", with "+small"; "small"
       Setting: string
       MaxBlockMB: int64
       BudgetMB: int64
+      /// The small-block cache is on (`small`, `<policy>+small`).
+      Small: bool
       /// "env BLADE_POOL_RETAIN" | "blade.toolchain.json" | "default"
       Source: string
       /// The unrecognized value that was read as the default, if any.
@@ -237,19 +244,29 @@ let poolRetainOffMB = (4L, 8L)
 let poolRetainArmMB = (64L, 96L)
 /// The largest budget a pair may name (1 TiB): keeps every shift in range.
 let poolRetainLimitMB = 1048576L
+/// The largest block the small-block cache keeps (bytes): the runtimes' own
+/// constant (blade_pool::kSmallBytes, BLADE_SMALL_MAX), restated.
+let poolSmallBlockBytes = 512
 
 /// Parse one BLADE_POOL_RETAIN value (None = unset). Pure; `source` is
 /// carried into the record.
-let parsePoolRetention (value: string option) (source: string) : PoolRetention =
+let rec parsePoolRetention (value: string option) (source: string) : PoolRetention =
     let (dMax, dBud) = poolRetainDefaultMB
     let mk arm setting mx bud malformed =
-        { Arm = arm; Setting = setting; MaxBlockMB = mx; BudgetMB = bud; Source = source; Malformed = malformed }
+        { Arm = arm; Setting = setting; MaxBlockMB = mx; BudgetMB = bud; Small = false; Source = source; Malformed = malformed }
     let dflt setting malformed = mk "default" setting dMax dBud malformed
     match value |> Option.map (_.Trim()) with
     | None | Some "" -> dflt "default" None
     | Some v ->
         match v.ToLowerInvariant() with
         | "default" -> dflt "default" None
+        | "small" -> { mk "small" "small" dMax dBud None with Small = true }
+        | low when low.EndsWith("+small", StringComparison.Ordinal) ->
+            // the policy in front, which must be a limit setting of its own
+            let p = parsePoolRetention (Some (v.Substring(0, v.Length - "+small".Length))) source
+            if p.Malformed.IsSome || p.Small || v.StartsWith("+", StringComparison.Ordinal) then dflt "default" (Some v)
+            elif p.IsDefault then { p with Arm = "small"; Setting = "small"; Small = true }
+            else { p with Setting = p.Setting + "+small"; Small = true }
         | "0" | "off" | "false" -> (let (m, b) = poolRetainOffMB in mk "off" "0" m b None)
         | "1" | "on" | "true" -> (let (m, b) = poolRetainArmMB in mk "retain" "1" m b None)
         | _ ->
@@ -272,8 +289,9 @@ let poolRetention () : PoolRetention =
 /// The preprocessor defines a NON-default policy compiles both runtimes with
 /// (name, bytes); empty for the default, so the default build is untouched.
 let poolRetentionDefines (p: PoolRetention) : (string * int64) list =
-    if p.IsDefault then []
-    else [ "BLADE_POOL_MAX_BLOCK", p.MaxBlockBytes; "BLADE_POOL_BUDGET", p.BudgetBytes ]
+    (if p.IsDefault || p.Arm = "small" then []
+     else [ "BLADE_POOL_MAX_BLOCK", p.MaxBlockBytes; "BLADE_POOL_BUDGET", p.BudgetBytes ])
+    @ (if p.Small then [ ("BLADE_POOL_SMALL", 1L) ] else [])
 
 /// `blade plan`'s build line for the policy.
 /// Which runtime holds the retained pools -- the lane that BUILDS the program
@@ -296,36 +314,46 @@ let poolBudgetScope (lane: PoolLane) : string =
 /// non-default policy names its setting and source; a malformed value keeps
 /// its diagnostic.
 let describePoolRetention (lane: PoolLane) (p: PoolRetention) : string =
+    let small =
+        if not p.Small then ""
+        else
+            match lane with
+            | PoolLaneCpp ->
+                $"; small-block cache on (opt-in): freed pools and row tables of 2 to 64 elements, at most {poolSmallBlockBytes} B, are kept for the next request of the same type and length, 8 a length, per thread"
+            | PoolLaneLlvm ->
+                $"; small-block cache on (opt-in): freed pools of at most {poolSmallBlockBytes} B are kept for the next request of the same rounded size, 8 a size, for the process"
     let scope = match lane with PoolLaneCpp -> "per thread" | PoolLaneLlvm -> "per process"
     if p.IsDefault then
         let (m, b) = poolRetainDefaultMB
         let laneNote = match lane with PoolLaneCpp -> "" | PoolLaneLlvm -> ", the LLVM lane's shim allocator"
         let why =
             match p.Malformed with
-            | Some v -> $" -- BLADE_POOL_RETAIN='{v}' ({p.Source}) is not default, 1/on, 0/off or <maxMB>:<budgetMB> with 0 < max <= budget, read as the default"
+            | Some v -> $" -- BLADE_POOL_RETAIN='{v}' ({p.Source}) is not default, 1/on, 0/off, small or <maxMB>:<budgetMB> with 0 < max <= budget (each with or without +small), read as the default"
             | None -> ""
         $"pool retention: default ({m} MB / {b} MB {scope}{laneNote}){why}"
     else
         let head = $"pool retention: BLADE_POOL_RETAIN={p.Setting} ({p.Source}) -> {p.MaxBlockMB} MB / {p.BudgetMB} MB {scope} "
-        match lane with
-        | PoolLaneCpp when p.Arm = "off" ->
+        (match lane with
+         | _ when p.Arm = "small" -> head + "(the default limits)"
+         | PoolLaneCpp when p.Arm = "off" ->
             head
             + "(the pre-wave-6 limits, C++ lane blade_pool, restated as defines; the default since round 4 wave 6 is "
             + $"{fst poolRetainDefaultMB} MB / {snd poolRetainDefaultMB} MB per thread; the run record's policy.pool says which arm ran)"
-        | PoolLaneLlvm when p.Arm = "off" ->
+         | PoolLaneLlvm when p.Arm = "off" ->
             head
             + "(the pre-wave-6 limits, LLVM lane shim allocator, ONE budget for the process, restated as defines; "
             + "this lane writes NO run record)"
-        | PoolLaneCpp ->
+         | PoolLaneCpp ->
             head
             + $"(opt-in arm, C++ lane blade_pool; a released pool of 16 KB .. {p.MaxBlockMB} MB stays committed until reuse, eviction, flush or thread exit, "
             + $"so T threads may retain T x {p.BudgetMB} MB and the peak working set can rise without any reuse; it moves the release out of the timed region, "
             + "it is not less work; the run record's policy.pool says which arm ran)"
-        | PoolLaneLlvm ->
+         | PoolLaneLlvm ->
             head
             + $"(opt-in arm, LLVM lane shim allocator: ONE {p.BudgetMB} MB budget for the process, no threads; a released pool of 16 KB .. {p.MaxBlockMB} MB stays committed until reuse, eviction or the atexit flush, "
             + "so the peak working set can rise without any reuse; it moves the release out of the timed region, it is not less work; "
-            + "this lane writes NO run record: this line and the shim object's identity, captured beside a measurement, are build evidence, not an observed runtime record)"
+            + "this lane writes NO run record: this line and the shim object's identity, captured beside a measurement, are build evidence, not an observed runtime record)")
+        + small
 
 /// Coverage mode is shared by admission and rendering. A retained inline
 /// must not be admitted when the instrumentation renderer owns its nest.
@@ -346,5 +374,5 @@ let warnPoolRetention (p: PoolRetention) : unit =
     match p.Malformed with
     | Some v when poolRetentionWarned.TryAdd(v, true) ->
         let (m, b) = poolRetainDefaultMB
-        eprintfn "warning: BLADE_POOL_RETAIN='%s' (%s) is not default, 1/on, 0/off or <maxMB>:<budgetMB> with 0 < max <= budget <= %d; the default pool retention (%d MB / %d MB per thread) is used" v p.Source poolRetainLimitMB m b
+        eprintfn "warning: BLADE_POOL_RETAIN='%s' (%s) is not default, 1/on, 0/off, small or <maxMB>:<budgetMB> with 0 < max <= budget <= %d (each with or without +small); the default pool retention (%d MB / %d MB per thread) is used" v p.Source poolRetainLimitMB m b
     | _ -> ()

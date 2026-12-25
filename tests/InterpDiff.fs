@@ -253,14 +253,7 @@ let private bitsSuffix = System.Text.RegularExpressions.Regex(" #[0-9a-f]{8}(?:[
 /// judged. BLADE_INTERP_JOBS: unset (or malformed) = the processor count; `1` =
 /// one test at a time, the order this gate had before 2026-11-15 (the A/B arm).
 /// A harness knob: no emission reads it. Read once per gate run.
-let private interpJobs () : int =
-    let dflt = max 1 Environment.ProcessorCount
-    match Blade.Knobs.raw Blade.Knobs.interpJobs with
-    | null | "" -> dflt
-    | s ->
-        match Int32.TryParse s with
-        | true, v when v >= 1 -> v
-        | _ -> dflt
+let private interpJobs () : int = jobsOf Blade.Knobs.interpJobs
 
 /// Run `work` over `items` with a bounded number in flight, and hand each result
 /// back by index. The caller asks for the indices in ASCENDING order: asking for
@@ -770,3 +763,63 @@ let runInterpDiffTests (categories: string list) : BlockResult =
 let runInterpDiffSample () : BlockResult =
     let multi = Set.ofList (multiFileCategories ())
     runInterpDiffTestsOver SmokeFiles (currentSlice () |> List.filter (multi.Contains >> not))
+
+/// The step budget of one `PinWalks` walk. A program that needs more is left to
+/// `blade test interp`, and counted.
+let private pinWalkSteps = 2_000_000L
+
+/// The corpus run's programs, interpreted in the same pass and held to their own
+/// `// EXPECT:` / `// ABORT:` pins (`blade test integration`). `Walk` is the
+/// corpus run's per-test hook (Runner.runTestCategoryWith): it takes the program
+/// that run lowered, so the whole corpus reaches the interpreter for the price
+/// of the walks alone, which run on the corpus run's own workers. It cannot see
+/// what the byte comparison of `blade test interp` can: a difference the pins do
+/// not spell (an unpinned binding, a digit past the pins' 1e-9). A program the
+/// corpus run fails is that run's failure and is not judged again here.
+type PinWalks () =
+    let expectedUnsupported = Map.ofList interpExpectedUnsupported
+    let excluded = lazy (interpExcluded |> List.collect (fst >> category) |> List.map fst |> Set.ofList)
+    // (the test, the seconds of its walk, its verdict: the failure, or was it judged)
+    let walks = System.Collections.Concurrent.ConcurrentBag<struct (string * float * Result<string, string>)>()
+    let judge (source: string) (result: FullTestResult) (program: IRProgram) : Result<string, string> =
+        let limits = { Blade.Interp.Value.defaultLimits with MaxSteps = pinWalkSteps }
+        let r = withLoweredPlans result.LoweredPlans (fun () -> Run.runProgram program result.TestName limits)
+        match planTransportProblem r with
+        | Some problem -> Error problem
+        | None when r.StepBudgetExceeded -> Ok "over budget"
+        | None when r.ExitCode = Run.ExitUnsupported ->
+            let feature = unsupportedFeature r
+            (match expectedUnsupported.TryFind result.TestName with
+             | Some prefix when feature.StartsWith prefix -> Ok "unsupported"
+             | _ -> Error ($"interp-unsupported: {feature}"))
+        | None when isAbortProbe result ->
+            if r.ExitCode <> 0 && abortPinsHold r.Stderr result.AbortExpectation then Ok "held"
+            else Error (sprintf "interp did not abort with pinned message (exit %d): %s" r.ExitCode (firstLine r.Stderr))
+        | None when r.ExitCode <> 0 -> Error ($"interp exited {r.ExitCode}: {firstLine r.Stderr}")
+        | None ->
+            checkExpectedValues (parseExpectedValues source) r.Stdout
+            |> Result.map (fun () -> "held")
+            |> Result.mapError (String.concat "; ")
+    member _.Walk (source: string) (result: FullTestResult) : unit =
+        match result.IRResult with
+        | Ok program when not (isRejectProbe result || excluded.Value.Contains result.TestName) && classify result <> Fail ->
+            let watch = System.Diagnostics.Stopwatch.StartNew ()
+            let verdict =
+                try Blade.Runtime.runOnLargeStack (fun () -> judge source result program)
+                with ex -> Error ($"the walk raised: {ex.Message}")
+            walks.Add (struct (result.TestName, watch.Elapsed.TotalSeconds, verdict))
+        | _ -> ()
+    /// The block of every walk made so far.
+    member _.Report () : BlockResult =
+        printHeader "Interpreter Pins (the corpus run's programs, interpreted against their pins)"
+        let blockName = "Interp Pins"
+        let all = walks.ToArray () |> Array.sortBy (fun (struct (name, _, _)) -> name)
+        let count (v: string) = all |> Array.sumBy (fun (struct (_, _, r)) -> if r = Ok v then 1 else 0)
+        let failures = all |> Array.choose (fun (struct (name, _, r)) -> match r with Error e -> Some (name, e) | Ok _ -> None)
+        for (name, e) in failures do resultLine Fail name e
+        let seconds = all |> Array.sumBy (fun (struct (_, t, _)) -> t)
+        printfn "  %d walk(s), %.1f s summed; %d over the %d-step budget (left to `blade test interp`)" all.Length seconds (count "over budget") pinWalkSteps
+        let skipped = count "over budget" + count "unsupported"
+        let held = count "held"
+        printFooter blockName [ $"{held} passed"; $"{failures.Length} failed"; $"{skipped} skipped" ]
+        { Block = blockName; Passed = held; Failed = failures.Length; Skipped = skipped; FailedNames = failures |> Array.map fst |> List.ofArray }

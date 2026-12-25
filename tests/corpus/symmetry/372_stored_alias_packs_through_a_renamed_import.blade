@@ -1,0 +1,11 @@
+// TEST: Stored Alias Packs Through A Renamed Import
+// Gap G610, the qualified spelling: `st.mean` of `import stats as st`, in a
+// lambda kernel, over a chain of two aliases.
+import stats as st
+let R: Array<Float64 like Idx<3>, Idx<4>> = [[1.0, 2.0, 4.0, 8.0], [2.0, 1.0, 0.0, 5.0], [3.0, 3.0, 1.0, 2.0]]
+let R2 = R
+let R3 = R2
+let C = method_for(R3, R) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> st.mean((a - st.mean(a)) * (b - st.mean(b))) |> compute
+let v = st.variance(R2(2))
+// EXPECT: C = [[7.1875, 3.5, -1.1875], [3.5, 0.25], [0.6875]]
+// EXPECT: v = 0.6875

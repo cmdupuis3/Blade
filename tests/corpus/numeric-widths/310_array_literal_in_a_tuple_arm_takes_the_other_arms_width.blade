@@ -1,0 +1,13 @@
+// TEST: an array literal inside a tuple literal takes the other arm's width (G814)
+let xs64: Array<Float64 like Idx<2>> = [0.1, 0.2]
+let c = xs64(0) > 0.05
+let a = if c then (xs64, 0.1) else ([0.3, 0.4], 0.3)
+let b = if c then ([0.3, 0.4], 0.3) else (xs64, 0.1)
+let d = match 1 with
+        | 0 -> (xs64, 1)
+        | _ -> ([0.7, 0.8], 2)
+let e = if c then ((1, [0.7, 0.8]), 0.5) else ((2, xs64), 0.25)
+// EXPECT: a = ([0.1, 0.2], 0.1)
+// EXPECT: b = ([0.3, 0.4], 0.3)
+// EXPECT: d = ([0.7, 0.8], 2)
+// EXPECT: e = ((1, [0.7, 0.8]), 0.5)

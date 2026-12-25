@@ -1,0 +1,12 @@
+// TEST: Stored alias beside an imported lambda that writes
+// MODULE: Main
+// Gap G612, the fail-closed half: the imported lambda assigns, so the proof
+// does not ask whose storage it reaches, and the pair stays two arrays.
+module Main
+import Lib
+let A: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let B = A
+let w = Lib.note(B(0))
+let P = method_for(A, B) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+// EXPECT: w = 2.0
+// EXPECT: P = [[1.0, 2.0], [2.0, 4.0]]

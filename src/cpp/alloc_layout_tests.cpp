@@ -558,7 +558,130 @@ static void run_pool_cache_tests() {
 }
 #endif
 
+#if defined(BLADE_POOL_SMALL) && BLADE_POOL_SMALL && !(defined(BLADE_POOL_CACHE_OFF) && BLADE_POOL_CACHE_OFF)
+// ---------------------------------------------------------------------------
+// The small-block cache (BLADE_POOL_RETAIN=small, gap G677). A build under it
+// runs these checks ONLY: the balance tests of main() read "every block came
+// back" as "every block was deleted", and here a freed small block is kept.
+// Each part that counts blocks runs on a thread of its own, whose caches start
+// empty and are freed when it ends.
+// ---------------------------------------------------------------------------
+static long long small_reused()   { return blade_pool::g_stats.small_reused.load(); }
+static long long small_retained() { return blade_pool::g_stats.small_retained.load(); }
+
+static void run_small_pool_tests() {
+    using P1 = promote<double, 1>::type;
+    using P2 = promote<double, 2>::type;
+    using I1 = promote<int64_t, 1>::type;
+    using C1 = promote<std::complex<double>, 1>::type;
+    static const size_t e33[2] = { 3, 3 }, e44[2] = { 4, 4 };
+    static const size_t e0[1] = { 0 }, e1[1] = { 1 }, e2[1] = { 2 }, e9[1] = { 9 }, e64[1] = { 64 }, e65[1] = { 65 };
+    check("small_policy_is_compiled_in", blade_pool::kSmallBytes == 512
+          && blade_pool::small_cells<double>() == 64 && blade_pool::small_cells<std::complex<double>>() == 32);
+    const size_t live0 = live_arrays();
+    // A 4 x 4 array released and asked for again: both blocks come back.
+    std::thread([&] {
+        double** a = allocate<P2>(e44);
+        double* cells = pool_base(a);
+        const size_t held = live_arrays();
+        const long long r0 = small_reused();
+        deallocate<P2>(a, e44);
+        const bool kept = live_arrays() == held;
+        double** b = allocate<P2>(e44);
+        check("small_4x4_reuses_cells_and_rows", kept && b == a && pool_base(b) == cells
+              && small_reused() == r0 + 2 && live_arrays() == held);
+        bool rows = true;
+        for (size_t i = 0; i < 4; i++) rows = rows && b[i] == cells + 4 * i;
+        check("small_4x4_row_table_rebuilt", rows);
+        deallocate<P2>(b, e44);
+    }).join();
+    check("small_thread_exit_frees_its_blocks", live_arrays() == live0);
+    // Twenty live at once, all different; at most eight of a length are kept.
+    std::thread([&] {
+        double** m[20];
+        bool distinct = true, values = true;
+        for (int pass = 0; pass < 2; pass++) {
+            for (int k = 0; k < 20; k++) {
+                m[k] = allocate<P2>(e33);
+                for (size_t i = 0; i < 3; i++) for (size_t j = 0; j < 3; j++) m[k][i][j] = 100.0 * k + double(3 * i + j);
+            }
+            for (int k = 0; k < 20; k++) {
+                for (int l = 0; l < k; l++) distinct = distinct && m[k] != m[l] && pool_base(m[k]) != pool_base(m[l]);
+                for (size_t i = 0; i < 3; i++) for (size_t j = 0; j < 3; j++) values = values && m[k][i][j] == 100.0 * k + double(3 * i + j);
+            }
+            for (int k = 0; k < 20; k++) deallocate<P2>(m[k], e33);
+        }
+        check("small_live_blocks_are_never_shared", distinct && values);
+        check("small_keeps_eight_a_length", live_arrays() == live0 + 2 * blade_pool::kSmallDepth);
+    }).join();
+    check("small_thread_exit_frees_a_full_length", live_arrays() == live0);
+    // Another length or another type of the same byte size is a miss.
+    std::thread([&] {
+        double* a = allocate<P1>(e9);
+        deallocate<P1>(a, e9);
+        const long long r0 = small_reused();
+        int64_t* i = allocate<I1>(e9);
+        double* d = allocate<P1>(e2);
+        check("small_miss_on_other_type_or_length", small_reused() == r0 && (void*)i != (void*)a && d != a);
+        deallocate<I1>(i, e9);
+        deallocate<P1>(d, e2);
+    }).join();
+    // A reused complex block is zeroed, as a new one is.
+    std::thread([&] {
+        std::complex<double>* a = allocate<C1>(e9);
+        for (size_t k = 0; k < 9; k++) a[k] = std::complex<double>(double(k) + 1.0, -1.0);
+        deallocate<C1>(a, e9);
+        std::complex<double>* b = allocate<C1>(e9);
+        bool zero = true;
+        for (size_t k = 0; k < 9; k++) zero = zero && b[k] == std::complex<double>(0.0, 0.0);
+        check("small_complex_reused_zeroed", b == a && zero);
+        deallocate<C1>(b, e9);
+    }).join();
+    // The band: lengths 2 to 64. An empty array is released as length 1.
+    std::thread([&] {
+        const long long t0 = small_retained();
+        double* z = allocate<P1>(e0);
+        double* o = allocate<P1>(e1);
+        double* over = allocate<P1>(e65);
+        deallocate<P1>(z, e0);
+        deallocate<P1>(o, e1);
+        deallocate<P1>(over, e65);
+        const bool none = small_retained() == t0 && live_arrays() == live0;
+        double* top = allocate<P1>(e64);
+        deallocate<P1>(top, e64);
+        check("small_band_is_2_to_64", none && small_retained() == t0 + 1 && live_arrays() == live0 + 1);
+    }).join();
+    check("small_all_threads_balance", live_arrays() == live0);
+    // LAST, values only: four threads at once (the block counters above are
+    // plain integers and mean nothing after it).
+    {
+        bool ok[4] = { true, true, true, true };
+        std::vector<std::thread> team;
+        for (int w = 0; w < 4; w++)
+            team.emplace_back([w, &ok] {
+                for (int step = 0; step < 2000; step++) {
+                    double** a = allocate<P2>(e33);
+                    double** b = allocate<P2>(e44);
+                    for (size_t i = 0; i < 3; i++) for (size_t j = 0; j < 3; j++) a[i][j] = double(w * 10000 + step);
+                    for (size_t i = 0; i < 4; i++) for (size_t j = 0; j < 4; j++) b[i][j] = -double(w * 10000 + step);
+                    for (size_t i = 0; i < 3; i++) for (size_t j = 0; j < 3; j++) ok[w] = ok[w] && a[i][j] == double(w * 10000 + step);
+                    deallocate<P2>(a, e33);
+                    deallocate<P2>(b, e44);
+                }
+            });
+        for (auto& t : team) t.join();
+        check("small_threads_keep_their_own_blocks", ok[0] && ok[1] && ok[2] && ok[3]);
+    }
+}
+#define BLADE_SMALL_POOL_TESTS_ONLY 1
+#endif
+
 int main() {
+#if defined(BLADE_SMALL_POOL_TESTS_ONLY)
+    run_small_pool_tests();
+    printf("ALLOC TESTS: %d/%d passed\n", g_pass, g_total);
+    return (g_pass == g_total) ? 0 : 1;
+#endif
     // ----- Rectangular 3x3x3 -----
     {
         static const size_t ext[3] = {3, 3, 3};

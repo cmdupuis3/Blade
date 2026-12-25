@@ -102,9 +102,17 @@ ruled 2026-12-19). A dimension with no content WRITTEN IN THE SOURCE is
 refused where it is written, BL3039: a range whose static bounds satisfy
 lo >= hi (`0..0`, `3..1`; a bound is static when it is a literal or folds over
 `let static` names), an index type whose extent is statically zero (`Idx<0>`,
-`SymIdx<r, 0>`, `AntisymIdx<r, 0>`, `HermitianIdx<0>`, the extent a literal or
-arithmetic over literals and `let static` integer names; `range<I>` over such
-an `I` is refused at `I`), and an empty array literal `[]` written as a value.
+`SymIdx<r, 0>`, `AntisymIdx<r, 0>`, `HermitianIdx<0>`, or a product with such a
+factor, `<Idx<3>, Idx<0>>`; `range<I>` over such an `I` is refused at `I`), and
+an empty array literal `[]` written as a value. An
+extent is statically zero when it folds to 0 at compile time. It is written
+over literals and names with `+ - * / ^`, and a `let static` it names counts
+whatever its initializer is: `4 % 4`, a static function call, an `if` whose
+condition is static (the arm taken decides), another module's static (`from Lib
+import n`, or `Lib.n` in the initializer), read in the module that defines it.
+A `let static` that integer overflow makes 0 is 0 here as everywhere.
+A length that does not fold is not judged: a run-time or generic one, whatever
+it turns out to be, or one read from a provider's store.
 The boundary is the SOURCE: an empty ROW of a literal is content of the
 enclosing array (the last row of a strict triangle, `[[1, 2], [3], []]`, a
 ragged literal's empty row), an extent the compiler deduces is not judged (a
@@ -116,6 +124,21 @@ keeps nothing, an argument of length zero -- is legal. `Idx<0>` names no
 dimension a program holds; it is the question a base case answers, and where
 the empty case is needed it is `zero`: a fold's starting value (§6.4) or a
 recursive array's `| zero -> zero` arm (§7.5).
+
+**A static extent fits its width** (gap G619). An extent is an Int64. One written
+over literals alone is computed there; one over `let static` names must fit the
+width the same expression has as a value (§2.4), so over Int32 statics it is at
+most 2147483647, and a power has the width of its base. One past its width is
+refused at the extent, BL4003, and never wrapped around to another length:
+
+```blade rejects
+let static a = 65536
+type Big = Idx<a * a>          // 4294967296: declare `let static a: Int64 = 65536`
+// ERROR: BL4003
+```
+
+The bounds of a static range `lo..hi` follow the same rule. An extent that folds below
+zero is BL4003 too.
 
 ### 2.4 Value types, casts, and promotion
 
@@ -181,7 +204,8 @@ numeric cast: `Int64(b)` / `Float64(b)` is 1 / 0 (1.0 / 0.0, and `(1.0, 0.0)`
 for a complex target), element by element over a mask (`Float64(m)`), so
 `reduce(Int64(m), (+))` counts a mask's true cells. The logical
 operators mirror the rule: `!`, `&&` and `||` take Bools only (`!1` and
-`1 && 2` are BL3001, as `if 1 then ..` already was). A generic body is judged
+`1 && 2` are BL3001, as `if 1 then ..` already was), and over arrays of Bools
+they apply cell by cell (`!m` is the mask of the cells `m` leaves out). A generic body is judged
 per instance: `function inc(x) = x + 1` refuses `inc(true)` at the call (a
 nested generic function or a block lambda used at several types too), and an
 instance with no element class (a struct, a tuple, a function) is judged on
@@ -289,7 +313,10 @@ statement precedes any in a later one; (e) a serial write is an ordered side
 effect against every read and write of its storage, so no value and no write
 depends on the lane: call arguments and tuple members that write run left to
 right, and an element assignment `a(i, ..) = v` evaluates the value, then the
-target's subscripts in written order, then stores. What is NOT kept: when S
+target's subscripts in written order, then stores; a compound one,
+`a(i, ..) += v`, evaluates the subscripts first, ONCE, then reads the cell, then
+evaluates `v`, then stores into the cell it read (of the array `a` named before
+any of it ran, if `v` or a subscript assigns the name). What is NOT kept: when S
 fails, WHICH of its failures is reported -- code, message, location, frames --
 may be the first failure of ANY admissible evaluation of S. That covers the two
 operands of an operator, the arguments of a call at any depth, the members of a
@@ -343,17 +370,17 @@ let r = rd(arr, { arr = [7]
 
 **Allocation failure is an environment outcome (rule R0, user decision 2026-11-08; gap G194).** The failure contract (above) is judged over environments in which every form of a program obtains every allocation it requests. An allocation the machine cannot satisfy (`std::bad_alloc`, reported as **BL8005** with no source position) is an outcome of the environment, like a full disk or a killed process, not of the program and its inputs: whether it happens depends on the memory available, the allocator's retained capacity and what else runs, none of which the program states. So an optimizer form may add, remove, resize or reorder allocations relative to the as-written evaluation -- a streamed read may move after an output allocation, a chunk cache may be allocated before the first read, a stored temporary may disappear -- and a BL8005 may then occur, not occur, or occur before a different failure than in the as-written form. Every PROGRAM-determined failure is kept by every form as the contract above keeps it -- in its statement, never lost, never invented: the panics of the table above (BL8013, BL8014), checked reads (BL8006), the provider boundary and provider read failures (BL8015, a short or missing chunk), the private spool's own refusals (BL8016), and every other code a program and its inputs decide. The default routes that already change the allocation trace -- compute elision, the streamed provider sink, the stream mask replay, the halo chunk cache, runtime pool retention -- are consistent with this rule, and it is the rule they rely on.
 
-**Stack depth is an environment outcome too (the decisions round of 2026-11-30, K23).** A program's own recursion that runs out of stack -- a function that calls itself without end, or deeper than the stack holds -- is **BL8017**: the interpreter raises it as a panic before its own stack runs out (located at the recursive function's declaration, with the call stack), and a compiled program dies with the operating system's stack-overflow status, which it reports itself first on Windows (one `error[BL8017]` line naming the innermost function its shadow stack recorded, from a handler installed at start that adds nothing per call) and which `blade run` reports under the same code in every case, adding the place of that function's declaration when the program named one. Like an allocation failure, WHERE it happens depends on the stack the lane runs on, not on the program, so its site is not part of the failure contract; a back end may also turn a recursion into a loop and not fail at all. The compiler has the matching limit for the program's SHAPE: it walks a program by recursion on a 256 MB stack, and a program nested too deeply for that (an expression thousands of levels deep, a long chain of nested blocks, calls or lambdas) is refused with **BL7006** at the innermost span the refusing phase knows, never by a dead process. That limit is the implementation's, not the language's: binding an inner part to a name removes it.
+**Stack depth is an environment outcome too (the decisions round of 2026-11-30, K23).** A program's own recursion that runs out of stack -- a function that calls itself without end, or deeper than the stack holds -- is **BL8017**: the interpreter raises it as a panic before its own stack runs out (located at the recursive function's declaration, with the call stack), and a compiled program dies with the operating system's stack-overflow status, which it reports itself first (one `error[BL8017]` line naming the innermost function its shadow stack recorded, from a handler installed at start that adds nothing per call) and which `blade run` reports under the same code in every case, adding the place of that function's declaration when the program named one. Like an allocation failure, WHERE it happens depends on the stack the lane runs on, not on the program, so its site is not part of the failure contract; a back end may also turn a recursion into a loop and not fail at all. The compiler has the matching limit for the program's SHAPE: it walks a program by recursion on a 256 MB stack, and a program nested too deeply for that (an expression thousands of levels deep, a long chain of nested blocks, calls or lambdas) is refused with **BL7006** at the innermost span the refusing phase knows, never by a dead process. That limit is the implementation's, not the language's: binding an inner part to a name removes it.
 
 "The platform libm" is a per-platform claim: the interpreter P/Invokes the
 same library the compiled program links (ucrtbase on Windows), so the
 differential gates are byte-exact on one machine; two operating systems may
-legitimately differ in a transcendental's last ulp. The complex functions
-are reproduced in the interpreter by porting the platform library's own
-code (libmingwex's `c*` objects, with libgcc's `__muldc3`/`__divdc3`) over
-the same P/Invoked real functions. On a platform without that port the
-interpreter keeps best-effort textbook forms for complex `exp`/`log`/`sqrt`/`^`
-(not bit-verified) and declines the rest rather than guess. Outside the
+legitimately differ in a transcendental's last ulp. The same holds for the
+complex functions (`cexp`, `csin`, `cpow` and the rest) on Linux and macOS,
+where the interpreter calls the system's own. On Windows the compiled program
+takes them from libmingwex, which cannot be called from outside, so the
+interpreter ports that library's code (with libgcc's `__muldc3`/`__divdc3`)
+over the same P/Invoked real functions. Outside the
 contract, documented rather than hidden: CUDA device bodies (device libm,
 `thrust::` complex, plain integer `/` and `%`, an unchecked float → int
 cast, and a real `^` through the device `pow` -- none of them can raise a
@@ -478,6 +505,14 @@ Float32, `i32 + 1` is Int32), a declared type (a `let`, a struct field, a
 return, a parameter), a cast target, a generic type variable that a
 NON-literal argument fixed (below), the other branch of an `if` / the other
 arms of a `match`, the other elements of an array literal, an index position.
+The elements of a NESTED array literal are its cells at every depth, in any
+order: `[[1, 2], [x, y]]` over Int64 names stores four Int64 cells, and rows of
+two fixed widths are refused as `[x32, x64]` is. The tuples of one literal
+share their widths component by component, and so do an array literal or a tuple
+literal in one arm of an `if` or a `match` and the value in another. An array
+literal passed as an argument takes its parameter's, in the components of its
+tuples too, and one written as an element of a pack (§8.2) the width the pack's
+other arguments fixed.
 It adapts only when its VALUE fits the width it is given: an integer literal
 past Int32's range where an Int32 is fixed (`g(5000000000)` over `i: Int32`,
 `let x: Int32 = 5000000000`), or a float literal that does not round to a
@@ -549,7 +584,17 @@ operand -- write `2.0`, or convert with the type in call position,
 Float64, Int32 and Int64, Complex64 and Complex128) are refused too unless
 one side is a LITERAL (or made only of literals), which adapts to its partner's width (`a32 * 1.0` is
 Float32, `i32 + 1` is Int32: the literal says the class, its partner the
-width). A real beside a complex is the exact embedding when the real is the
+width). A partner whose type is still open there -- a lambda's own parameter, a
+kernel's, a cell of a generic array -- gives a float literal the width it gets
+later: `method_for(x) <@> lambda(v) -> v * 1.5` over a generic `x: T^1` is a
+Float32 map at a Float32 call and a Float64 map at a Float64 one. The same
+holds where a float literal must be of ONE type with an open value: an arm of an
+`if` or a `match`, a cell of an array literal, the seed of a fold. `function
+relu(x: T) = if x > 0.0 then x else 0.0` is Float32 at a Float32 call and
+Float64 at a Float64 one, and `reduce(a, (+), 0.0)` over `a: T^1` folds in the
+element of each call. A call that makes `T` an integer, a Bool, a String or a
+complex number is refused (BL3019), and so is one that makes it an array or a
+struct (BL3001): the literal is one real number. A real beside a complex is the exact embedding when the real is the
 complex's component width (`w * z` over Float64 and Complex128, Float32 with
 Complex64) or a float literal (`2.0 * z`); any other width is refused, and an
 integer beside a complex is refused like an integer beside a float. The
@@ -679,11 +724,32 @@ types and distributes elementwise over arrays.
 `Unit velocity = meters / seconds`, `Float64<velocity>`. Unit arithmetic checks
 addition (same unit) and composes under `*`/`/` -- elementwise, outer
 (`a [*] b` is meters·seconds), in `prodsum`, and across the elements of an
-array literal (one element type, one unit). Through a GENERIC function the
+array literal (one element type, one unit). Two scales of one unit
+(`Unit km = 1000 * meter`) meet in a scalar `+`, `-` or comparison: the right
+operand is converted into the left one's scale, inside a lambda too, whether or
+not its parameters are annotated. `fma(a, b, c)` has the units of `a * b + c`,
+and the two parts of `complex(re, im)` share one unit. An annotated `let`
+converts its value into the written unit; of an `if`, a `match` or a block, it
+converts each value the expression may take. `intersect` and `union` take two
+arrays of one element type and one unit, scale included. Through a GENERIC
+function the
 body's demands are recorded once per declaration and judged at every call:
 `function add(x: T^0, y: T^0) = x + y` requires its two arguments to share a
 unit (as do comparisons, branch results, and a transcendental's argument
 being dimensionless), so `add(meters, seconds)` is BL3006 at the call.
+The unit of the RESULT follows the arguments in the same way: with a captured
+`h` in meters, `lambda(x) -> x * h` gives meters·seconds for a call at a value in
+seconds, and so does a declaration, a lambda bound in a block and one applied
+where it stands. A bare argument is a plain number there (`2.0` gives meters),
+and a declared return unit is judged at every call. A parameter that meets a
+captured unit in `+`, `-` or a branch has the unit of the argument, and the
+captured value converts to it: over cells in km, `if far then x + h else x` with
+`h` 500 meters adds 0.5. (A `function`, or a
+lambda that is called, converts nothing: with this body it refuses an argument in
+km, BL3006.) A kernel is judged at the units of its cells in every
+form it holds -- a nested map and its fold, `prodsum`, a tuple member, a struct
+field, a `match` arm, an assignment, a call, the kernel of a fold, a sort key or
+a mask predicate, a leg of `<&!>` -- and a clash there is BL3006.
 **Bounded primitives** (`Float64<min=0, max=1>`) carry runtime-checked bounds
 and compose with units; the bound is checked wherever the annotation stands
 -- a `let`, an expression ascription `e : T`, a function parameter (on entry),
@@ -743,7 +809,8 @@ gives the new name cells of its own, except where the table says it shares.
 | `let t = (a, 1.0)`, `S { v = a }` written in place | **shares**: the tuple or struct holds the array named |
 
 `|> compute` on a value that shares (`bump(a) |> compute`, `G(0) |> compute`,
-`t.v |> compute`) is a copy. A call's result read in place is the caller's own as
+`t.v |> compute`) is a copy, also as the value of a function: `bump` ending in
+`x |> compute` returns a copy of the array lent to it. A call's result read in place is the caller's own as
 well: in `h() + h()`, or in `h(f(a))` where `h` writes `a`, the operand keeps the
 cells it had when it was evaluated. (An UNCOMPUTED map of that result borrows
 it like any array: `reduce(method_for(f(a)) <@> k, g)` with a `g` that writes `a`
@@ -753,6 +820,14 @@ not made, so a getter called in a loop costs nothing for a write made before the
 loop. A REPL or notebook session, where a later cell may write, makes the copy of
 a top-level value. NOT COVERED: an array held by a sum value's payload, or by the
 structs of an array, is shared with the array the callee put there.
+
+**A struct is a value too.** Every way it gets a second name copies it: `let c = b`,
+an assignment, a cell read or stored, a member of a tuple or struct, an
+argument, a result, an `if`. So `c.k = 7` leaves `b.k` as it was. A parameter is
+read-only, but `let mut w = z` is a copy of it, and `w.x = v` writes the copy. The
+copy is of the fields: an array field still names the array stored in it (the
+table above), so `w.a(0) = v` writes the array `z.a` names, and is refused
+(BL4005) where `z` is a parameter.
 
 ```blade
 type I = Idx<3>
@@ -837,7 +912,9 @@ immutable row-length tables shared; design-finding note 2). The copy is made
 only where a write that runs while the value is read could tell: the
 read-only alias plan removes it where neither name is ever written. Two
 things share by design: a `mut` parameter handed back (`let w = bump(arr)`
-is `arr`) and a partial index bound directly (`let t = G(0)` is a view).
+is `arr`) and a partial index bound directly (`let t = G(0)` is a view). A
+function may do both: of `if k > 0 then x else (x(k) |> compute)` the first arm
+is the caller's array and the second a copy.
 
 ### 2.8 Tuples and argument packs
 
@@ -871,8 +948,13 @@ be mixed), and it denotes exactly the type the parenthesized
 `(T1, ..., Tk)` denotes — one node, not two that agree. Prefer it whenever a
 component is anything but a plain scalar, because written components are the
 only ones that are actually *checked* (a wrong unit or rank inside a
-component is reported at the call as `argument i, component j`) and the only
-ones that survive to codegen.
+component, at any depth, is reported at the call as `argument i, component j`,
+with the component's spelling, `p[j]`) and the only ones that survive to
+codegen. A written component's unit is held to the rule of a plain parameter in
+the same place: a unit accepts a bare value and is accepted by one, two units
+that disagree are `BL3006`, and a quantity takes only that quantity (`BL3010`).
+The parameters of a kernel are held to it too: a map's, a `<$>` stage's, a fold's,
+a sort key's and a mask predicate's, written in place or given by name.
 A bare comma **constructs** a tuple at any binding site — `let t = b, c` has
 type `Tuple<2>` — matching the parenthesized literal `(b, c)` byte-for-byte
 from the checker down, and it **destructures** on the pattern side the same
@@ -956,13 +1038,27 @@ the same zip receives the pair spliced; both read the same cells. Any other
 schema over a zip would regroup inside the pair and is an arity error
 (`BL3002`).
 
+An array whose cells ARE tuples is one plain operand too, and it hands the
+kernel one tuple per cell. A tuple type written on the parameter facing it
+names that cell's type and changes nothing else: with `ts` an
+`Array<(Int64, Float64) like I>`, the parameter of
+`method_for(ts) <@> lambda(p: (Int64, Float64)) -> ...` (or `p: Tuple<2>`, or
+an alias of the tuple) is the one `lambda(p)` has, so it is ONE parameter for
+arity, for `comm` / `anticomm` positions and for symmetry deduction. The
+annotation is checked against the cell member by member and nothing converts:
+`(Int32, Float64)` over these cells is `BL3001`, a tuple of another width
+is `BL3002`, and a member's unit has the verdict of a plain kernel parameter's.
+Plain operands are still never gathered: `method_for(A, B)` over
+arrays of numbers does not fill a `Tuple<2>` parameter.
+
 Two shapes are refused rather than guessed at:
 
 - A `where` clause (`comm`, `omp`, ...) together with a `Tuple<N>` kernel
   parameter is refused (`BL3034`): `comm`/`anticomm` address parameters by
   position and the parallel strategies by name, and realizing a `Tuple<N>`
   parameter as its `k` row parameters renumbers both. Write the parameters
-  flat to use a `where` clause.
+  flat to use a `where` clause. (A tuple parameter that names a tuple CELL has
+  no row parameters and is not refused.)
 - `zip(...)` cannot appear beside another array in one operand pack —
   `(A, zip(B, C))` is refused (`BL3033`), both loop orientations. Co-iterating
   a zip nested inside an outer loop is a real feature, just not implemented
@@ -1153,7 +1249,8 @@ let view = compound(dense, mask)           // runtime builder route (§15, sql.m
 **Indexing is flat and full-arity, like SymIdx.** A rank-k compound axis
 consumes k positional subscripts — `B(lat, lon)`, with trailing regular dims
 appended (`B(lat, lon, t)`; omitting the trailing index yields the contiguous
-trailing-row sub-view). Reading an absent (mask-false) tuple is a runtime
+trailing row, a view as every partial index is, §2.7). An array with SEVERAL
+trailing dims is mapped and printed whole; an access by key is refused (BL7001). Reading an absent (mask-false) tuple is a runtime
 error; the storage-keyed fallback is `<|:>`. The historical tuple spelling
 `B((lat, lon))` and every wildcard/partial form (short prefixes, interior
 holes, residual reads) are **type errors steering to SparseIdx** — partial
@@ -1171,7 +1268,7 @@ extents — lookup hashes the tuple directly. Keys keep their **given order**
 buffer is laid out in that order. Duplicate keys are a construction error.
 
 **A `static struct` name as an index type** (enumerable constrained domains,
-docs/plans/structural/06) — `range<R>` and `Array<T like R>` accept the name of
+[features/domains.md](features/domains.md)) — `range<R>` and `Array<T like R>` accept the name of
 a `static struct R { f₁: Int32<min=a, max=b>, ... } where p₁, p₂, ...` whose
 fields are `Int32` or `Nat` with static bounds: the iteration space is the
 struct's SOLUTION SET, in lex order of the fields (first field outermost), and
@@ -1516,7 +1613,9 @@ verdict and the value are the same whether the operand's type is written
 `range<I>`) (G289). An integer annotation drops the index type as an
 annotation drops a unit -- `let p: Int64 = i + 1`, `-> Int64 = i` -- and
 the value is then a plain integer (an integer enters `I` only through the
-cast below). Comparisons (`i < j`, `i == j`) are Bools. Beside a
+cast below; a value of an integer `EnumIdx` gives its written value, and an
+array of them under an integer element type is refused: write `Int64(xs)`).
+Comparisons (`i < j`, `i == j`) are Bools. Beside a
 float, a Bool or another non-integer the index value is refused exactly as
 an integer is (BL3020 for a float; `Float64(i)` is the conversion). A
 position keeps its type for the nominal rule: into a slot of that same type
@@ -1582,7 +1681,32 @@ arithmetic section and `prodsum` over an array of R values
 names a written value, as a literal of type `R` does); a lambda value or a
 named function used as the kernel of a map over R values (it meets written
 values); a numeric parameter slot, at the top of an argument or as a component
-of a tuple argument. A GENERIC callee whose body observes its parameter's
+of a tuple argument. A parameter annotated as an integer that names no index
+type (`n: Int64`, `n: Nat<_>`) is such a slot in a kernel too, whatever hands
+it the value -- a range, an array of R values, a `zip`, a `>>@` stage, a mask
+predicate, a sort key: `method_for(range<R>) <@> lambda(n: Int64) -> n * 2`
+doubles the written values. A parameter declared an ARRAY of such integers
+(`Array<Int64 like ..>`, `Array<Nat<_> like ..>`) is handed the array's written
+values, `Int64(xs)`; the call is refused, BL4003, for a `mut` parameter, a
+callee with a `comm` / `anticomm` clause, or an array that is not dense. A
+`Nat<_>` value is therefore a plain integer: where it subscripts an axis over R
+or is named R (a `let` or an assignment of that type, a `Nat<R>` parameter) it
+is a written value, looked up (BL8006 if it is none of R's), and where it is
+named any other index type it is checked like an `Int64`: a `Nat<_>` parameter
+is never proven. Beside a value of R in one place (two branches of an `if`, two
+cells of a literal) it is refused, BL4003, and so are the two pairings that
+have no single value to observe: a fold kernel whose elements are declared
+such integers, over values of R (BL3001 for one declared `Int64`), and a
+function that takes or answers such an integer where one over R is expected,
+or the reverse.
+The written value of a String label is TEXT, so a use
+that wants a number refuses the label, as it refuses any String: a numeric
+cast (`Int64(p)`, `Float64(range<P>)`) is BL3019; an integer parameter or
+annotation, a comparison with a number, a negation and `prodsum` are BL3001;
+a subscript into an unnamed axis, or an axis of another type, is BL4003. The
+position behind the label is never the answer: compare the label with text,
+subscript an array over its type by it, or iterate a plain `Idx<n>` where a
+position is wanted. A GENERIC callee whose body observes its parameter's
 values -- arithmetic, a comparison, a cast, an intrinsic, a fold, prodsum, a
 sort key -- is handed a SCALAR of R as its written value, `Int64(r)`; handed an
 ARRAY of R values, the call is the call of the callee's ARRAY INSTANCE (§4.3):
@@ -1621,7 +1745,13 @@ same R (hidden ordinals and written values are in bijection, so equal
 ordinals are equal written values). A literal of type `R` must be one of its
 written values (BL4003). A plain integer or a string subscripting an `EnumIdx`
 slot is a written value looked up among R's at run time, one that is none of
-them stopping with BL8006. The checks
+them stopping with BL8006. A compound or sparse array over such an axis is read
+and written by written values too, on every coordinate that is over an
+`EnumIdx`: `B(100)` for a mask over R, `B("b")` for one over an `EnumIdx` of
+text, `S((100, 200))` for keys declared
+`(Nat<R>, Nat<R>)`, what a partial read leaves free included; `range<CompoundIdx<m>>`
+and `range<SparseIdx<keys>>` hand the kernel values of R. (Text labels are not
+sparse KEYS: a key list of them is refused, BL3007.) The checks
 are what the BL4003 untagged-integer advice points at: iterating with `range<I>` (or `halo<I, ...>` for neighbors)
 removes them. The guarantee follows a named array into a generic parameter:
 an array parameter whose UNNAMED axis (`m: T^1`, `Float64^1`, an anonymous
@@ -1651,9 +1781,28 @@ anonymous-tagged value is never proof, a symbolic extent never matches, and
 everything else is checked -- with the three leftovers gap row G208 records (a write
 through a variable-less array expression of runtime extent, a runtime-extent plain slot
 beside a compact or sparse slot, and the anonymous ascription `(5 : Idx<3>)` itself,
-whose READS are checked but not the ascription). A plain slot beside a structured one (a compact
+whose READS are checked but not the ascription). A subscript whose type a call decides
+(`x(i)` with `i: S`, a cell of an `ix: S^1`, a bare `Nat`) is checked where it is written, as the
+integer every subscript is; over an `EnumIdx` axis it is a written value. Where the call decides
+more than an integer -- an index of a named axis, a label, a Bool, a float -- the subscript is judged
+at that call, as it would be written there: an index of the array's axis is proven and not checked again, one of
+another axis is BL4003, a label is read, and anything else is refused. Each coordinate of a COMPACT group is proven or
+checked against the group's extent, static or the one the array carries. A plain slot beside a structured one (a compact
 group read by its flat coordinates, a compound or sparse tuple key) is judged
-the same way against its static extent. Compact, compound, sparse and ragged
+the same way against its static extent. The axis of a PER-GROUP RESULT --
+`let s = method_for(gv) <@> lambda(r) -> reduce(r, (+)) |> compute` over a
+`group_by`, a partial fold of the grouped value, `extents(gk)` -- is an anonymous
+slot too, counted by position: 0 .. the number of groups - 1. A value of an
+`EnumIdx` type, integer or text, does not index it (BL4003): the value is a key,
+as it is in `gv(p)`, and the axis has no keys. State the key type,
+`let s: Array<Float64 like R> = ...`, and `s(p)` reads p's group; a position is a
+plain integer. A coordinate inside a RAGGED or dependent row is checked against
+that row's own length (BL8006), however the row is reached: a name, a call's
+result, an `if` or a `match` of rows, a window's cell. An element assignment there is refused
+(BL4003) when its check would have to evaluate the target twice -- the array is a
+call's result, or a called coordinate stands beside one that a call decides or may
+change: bind the coordinate first -- and so is a read of a row an expression
+computes in place, `(u(1) * 2.0)(j)`: compute with the cell, `u(1, j) * 2.0`. Compact, compound, sparse and ragged
 slots keep their own disciplines (a compact group's LITERAL coordinates are range-checked at
 compile time, each against the group's extent); compiler-synthesized buffers and indices (`let rec`
 prefixes, which read zero past the prefix by design, reduce desugars, AD
@@ -1755,10 +1904,14 @@ from the anonymity): `let NAME = lambda(params) -> body`, at top level or in a
 block, is typed, generalized and instantiated exactly as `function NAME(params)
 = body` in the same place -- same annotations, defaults and `where` clause --
 so each use takes its own instance: a direct call, an alias's call (`let s =
-h; s(1.5); s(2)`), a map's kernel (`... <@> h`). What keeps a binding ONE value
+h; s(1.5); s(2)`), a map's kernel (`... <@> h`). A generic `function` named as
+an argument is a use too: the call that takes it decides its instance together
+with its own, in any argument order (`ap(tot, y)` over `ap(f: (T^1) -> T^0, x:
+T^1)` is `tot` at `y`'s type). What keeps a binding ONE value
 is the value restriction, the same for every value of function type: `let
 mut`, a type ascription on the binding, an assignment to the name, a lambda
-whose parameters are all annotated (one type either way), and a lambda that is
+whose parameters are all annotated with concrete types (one type either way; a
+parameter written `v: T` or `r: T^1` is as open as an unannotated one), and a lambda that is
 not the whole value of its `let` (a block that returns it, a tuple member, an
 argument, a returned closure). Two more keep it one value for now, because a
 generic declaration is not yet instantiated there (the `function` spelling is
@@ -1774,8 +1927,9 @@ is the declaration, so it is refused exactly as `function getx(p) = p.x` is
 (BL3024: name the struct or tuple type it reads), in a block as at top level;
 an inline kernel and a directly applied lambda are typed by their operand
 instead. In a block, also a
-lambda with a `where` clause (its `comm` / `omp` metadata rides the value into
-a loop) or one another let-bound lambda of the block names in its body. Such a value is one body, so its first use
+lambda with a `cuda` clause, or one another let-bound lambda of the block names
+in its body (a `comm`, `anticomm` or `omp` clause is carried to each kernel
+instance, as a declaration's is). Such a value is one body, so its first use
 decides for every later one -- a direct call by the name it is bound to, or a
 kernel slot whose cells it meets; a call THROUGH a value use (a block that
 returns the lambda, a tuple member, an argument) is monomorphic at the
@@ -1793,6 +1947,11 @@ use of it in every rule of this paragraph -- a kernel use there is its own
 instance, a use as a value there keeps the lambda one value, and one value takes
 its type from the first use over the modules in import order. A type nothing in
 the whole program decides takes its default.
+What a type of a module reads it reads there: the bound of an imported alias
+(`type Pos = Float64<min=lo>`) and the constraint of an imported struct use the
+declaring module's names, and an imported `static struct` is an index type in
+the importer. A type or a unit of a module imported whole may be written with
+the module's name: `Lib.Pos`, `Float64<Lib.meter / Lib.second>`.
 
 ```blade
 function first(c) = c(0) + 1.0
@@ -1941,7 +2100,16 @@ scalar-array arithmetic does, without the call expanding it. Arrays
 passed at one variable may differ in LENGTH: `T^k` fixes the element type, the rank and the symmetry, so each
 parameter has the length of its own argument, static or known only at run
 time, and no call requires two arguments to agree. A result returned at the
-variable has the length of the array the body returns. The fix the rank
+variable has the length of the array the body returns. A LITERAL length a
+parameter's written type states (`v: Array<Float64 like Idx<3>>`) is a claim: an
+argument of another literal length is BL3016 at compile time, and one whose
+length only the run knows is compared at the call, or at a kernel's row, and
+stops the program with BL8011 when it differs. The claim holds wherever such a
+type meets a value: a component of a tuple parameter, a parameter of a function
+value, a `let` and an assignment to it, a struct field, an ascription, a
+declared result, and a later arm of an `if` or a `match` against the first
+arm's length. A map that waits is compared when it is computed; the comparison
+never forces it. The fix the rank
 refusal suggests is the caller's or the declaration's: pass a value of the
 declared rank, or declare the parameter `T`.
 
@@ -2549,7 +2717,12 @@ at compile time; `let static` values close over literals, other statics, and
 static applications. Static functions reach type positions through a
 `let static` (`let static m = triangle(n)` then `Idx<m>`; an index type's
 argument is a static expression over names and literals, plus `arity(p)`, not
-a general call, so `Idx<triangle(n)>` itself does not parse). No totality proofs (vs Idris/Agda); explicit marking
+a general call, so `Idx<triangle(n)>` itself does not parse). An imported
+static function folds in its importer (`from Lib import f`, or `Lib.f(3)`), its
+body over the statics of the module that declares it. An imported static also
+unfolds in a `static method_for(...)` and sizes an `ml`, `ppl`, `math` or `rand`
+operation. A static the module declares itself is the one its name means in
+the whole module, whatever is imported under that name. No totality proofs (vs Idris/Agda); explicit marking
 (vs C++ constexpr's syntactic restrictions). `static type` functions
 (`Vec<N>`, **(planned)**; not parsed today) are compile-time-only: not storable, not passable, not returnable
 at runtime — keeping type-level computation decidable.
@@ -2679,7 +2852,8 @@ let first_row_positive = Q(0, 0) > 0.0 && Q(0, 1) > 0.0 && Q(0, 2) > 0.0
   apply over `A` whose row kernel is the fused fold over `B` -- and the
   |A| × |B| product is never materialized; the values are those of the
   materialized route (the same left fold per row).
-- `extents(A)` — rank-1: scalar; dense rank-k: tuple, outermost first;
+- `extents(A)` — rank-1: scalar; dense rank-k: tuple, outermost first; `A` is
+  evaluated once like any operand (a call runs), an uncomputed map not at all (10.2);
   compound: cardinality. Rejected where a per-dimension scalar doesn't exist
   (ragged/grouped) — use `extents(row)`.
 
@@ -2754,7 +2928,7 @@ reverse<I>     // reversed
 
 (`blocked<I, K>` was a spec-level placeholder for block iteration; it never had a
 parser arm and is gone. Block structure is a property of the AXIS: `Chunked<I, K>`
-and `segments(A)`, plans/structural/07.)
+and `segments(A)`, [features/chunked-data.md](features/chunked-data.md).)
 
 `range<CompoundIdx<...>>` emits mask-true tuples. Virtual and real arrays
 compose in one loop:
@@ -2960,6 +3134,13 @@ Rules, all checked syntactically:
   `j = 0` is BL8006 in every lane. A read that already answers zero
   evaluates no check. Corpus `recursive-arrays/212` to `215`.
 
+  A prefix read runs where it is written, as any other read: a kernel of the
+  step may read a whole earlier row at its own index (`lambda(k) ->
+  reduce(prefix(k), (+))`), the index is evaluated once, and a branch not
+  taken evaluates neither. The step and the prefix are ordinary names, so a
+  binder inside the step may reuse them. Corpus `recursive-arrays/1059` to
+  `1061`.
+
   This is a guarantee about the language, not about the current storage: it
   compiles to a bounds test on the recursion ordinal, and it holds
   independently of the storage policy below. The rolling window in
@@ -3133,7 +3314,8 @@ separate operands, or use a kernel whose parameter there is annotated
 `Tuple<k>` instead of folded into the `Poly` pack.
 
 A DIRECT call of a function with a pack parameter reads the pack off the
-argument list: a lone pack takes every argument (`f(a, b, c)`); one pack beside
+argument list: a lone pack takes every argument as one element (`f(a, b, c)`),
+so over a pack of arrays `f((a, b))` is refused (`BL3002`); one pack beside
 fixed parameters takes either the argument in its place -- a parenthesized group
 `pk((a, b), k)` or a lone element `pk(a, k)` (a one-element pack) -- or, when
 there are more arguments than parameters, the surplus written flat in its place
@@ -3185,13 +3367,28 @@ two kinds of alias class (`docs/plans/plan-identity-transpose-compute.md` §2.1)
   the alias's source, or any binding or function whose declaration names a
   member (a view, alias, tuple, map or call result derived from one may share
   its storage) -- holds an assignment of any kind (a write to local storage
-  counts), names another module's code or a qualified name, or names a
-  definition that may write (one that does any of that, transitively; every
-  expression counts, a lambda parameter's default included, `symmetry/160`);
-  when the root may share what it names -- a call, or a `|> compute` of anything
-  but a map -- its whole reach (the arguments, the callee and everything they
-  name) must be never written too (`symmetry/155`: `id1(X)` hands back `X`'s
-  cells, with or without `|> compute`); and when another
+  counts) or a call through a parameter (an application of a parameter
+  annotated as an array is a read, `symmetry/505`), or names a definition that may write
+  (one that does any of that, transitively; every expression counts, a lambda
+  parameter's default included, `symmetry/160`). A name of another module
+  counts as its declaration there does, and what that names in turn, through
+  further imports too: `stats.mean` writes nothing, so a kernel that calls it
+  keeps the alias (`symmetry/371`, `372`, `multifile/392`, `393`), and an import
+  that writes a `mut` parameter, its own module's state, or calls a function
+  passed to it makes `B` a copy (`multifile/394`, `395`). Across an import the
+  proof is stricter: every call and kernel must name its callee (a declared
+  function, a lambda written there or bound to a name nothing reassigns, an
+  operator; `multifile/539`, `540`), any other value of another module
+  must be plain data (numbers, or an array of them), a parameter pack counts as
+  a write, and so does code that is no Blade source of the program (a provider,
+  a built-in module). A root that may share what it names -- a call, or a
+  `|> compute` of anything but a map -- adds its whole reach (the arguments, the
+  callee and everything they name), which must be never written too
+  (`symmetry/155`: `id1(X)` hands back `X`'s cells, with or without
+  `|> compute`). The reach is followed into other modules through their
+  functions, and everything there that names one of those functions must write
+  nothing either (`multifile/537`, `538`); a reach that reads an array of
+  another module is refused, since what writes that array is judged there. The proof also fails when another
   module of the program imports this one. `blade plan` records every judged
   alias, `[alias-identity v1] B: applied [...]` or `declined -- <first failed
   condition>`. Identity is a language fact: `BLADE_TRANSPOSE_ELIDE`, which
@@ -3739,6 +3936,16 @@ pure   : α → Computation α
 (|> compute) : Computation α → α                                  // trigger evaluation
 ```
 
+A generic function (a `T^0` or unannotated parameter, a `Tuple<N>`) named as
+the `f` of `f <$> c` is an instance at c's cell type, as it is as the kernel of
+`method_for(c) <@> f`: two stages may use one declaration at two types. Each
+generic part of a composition `f >> g` is an instance too.
+
+The cells of `f <$> c` are what f returns, as for that map: a number with the
+unit f's body computes from the cell's, a tuple, a struct. An f that returns an
+array for a cell makes the row map `method_for(c) <@> f`: the array's axes come
+after c's.
+
 A `<$>` stage over an UNCOMPUTED guard or choice is accepted only where the laws
 of 10.4 and the stage over the computed value give the same cells: §10.4, "A
 stage over an uncomputed guard or choice" (BL4022).
@@ -3841,8 +4048,8 @@ is known only at run time -- a map over a compound, a co-iteration, a chain of
 such maps -- reads it from its first operand, gap G234; any other
 run-time-shaped map, a range with a run-time bound among them, is still forced
 there). A fold, a map or a join over it FUSES instead and forces nothing (a
-full fold `reduce(g, k, s, axes = n)` of a named deferred scalar-cell map
-included, `loops/880`), and a member of a tuple value evaluates a COPY (below).
+full fold `reduce(g, k, s, axes = n)` of a deferred scalar-cell map included,
+named, `loops/880`, or written in place, `loops/1510`), and a member of a tuple value evaluates a COPY (below).
 Its evaluation count is unobservable, so a program observes exactly two
 things: the STATEMENT its failure belongs to -- the one that executes its first
 forcing use -- and WHETHER it prints.
@@ -4027,9 +4234,12 @@ y(2) = 9.0      // accepted: nothing reads g2 after c
 // EXPECT: y = [2.0, 0.0, 9.0]
 ```
 
-**In a session** (the REPL and notebooks; the owner, 2026-11-30). A session is judged as ONE program, the
-file its kept cells assemble into in session order (a rebind in place, a reassignment kept, a bare expression
-run and not kept), so the borrow reads exactly as above and accepts exactly the same programs: an uncomputed
+**In a session** (the REPL and notebooks; the owner, 2026-11-30 and 2026-12-24). A session is judged as ONE
+program, the file its kept cells assemble into in session order: a rebind in place, a reassignment kept, and a
+bare expression kept iff its evaluation WRITES to a variable of the session (it is a statement then, however
+it is spelled: `poke()`, `bump(a)` with a `mut` parameter, a block), while one that only computes is run and
+not kept. A kept write is there for every later cell, over any storage, and outlives a new definition of an
+earlier cell as a reassignment does; running the cell again writes again. So the borrow reads exactly as above and accepts exactly the same programs: an uncomputed
 value is a deferred computation, not stored numbers, and a cell's display does not compute it. A value is
 used at the session's end iff a KEPT cell has a module-level forcing use of it (a cell that only shows it or
 folds it keeps none); a session never ends, so such a value stays in use until that cell is rebound or the
@@ -4044,7 +4254,8 @@ used. `ide serve` carries the other cells' places as data (an eval diagnostic's 
 
 **Deferred members of a tuple value (gaps G58, G59, G61, G62).** A tuple ALL
 of whose members are deferred computations is itself a deferred tuple: binding
-it evaluates nothing, and a projection reads one member. Any other tuple is a
+it evaluates nothing, and a projection reads one member (a `<|>` is such a
+computation, `tuples/1369`). Any other tuple is a
 VALUE, and EVERY member is evaluated AT ITS CONSTRUCTION, so a failing member
 fails the constructing statement even when nothing projects it: a deferred
 array member `(g, 1.0)` exactly as `g |> compute` evaluates it (a copy -- `g`
@@ -4052,7 +4263,7 @@ itself is not forced, and prints only if a forcing use forces it), and a named
 deferred tuple member `(p, 1.0)` member by member. Members that WRITE run left
 to right, each at its own position; which of two failing members is reported
 is not specified (§2.4). An `if` value whose arm is such a tuple (or an
-explicit `|> compute`) evaluates its condition, then ONLY the taken arm's
+explicit `|> compute`, or an array `guard` or `<|>`) evaluates its condition, then ONLY the taken arm's
 members; the untaken arm evaluates nothing. Two shapes of it are REFUSED
 (BL6002, at lowering, every lane): one inside a function body, a lambda or a
 loop body (the compiled lanes have no owner for the taken arm's storage after
@@ -4228,10 +4439,15 @@ the base case; together they characterize when the two entry points coincide.
     `zero` at a sum type -- or at a composite with such a part, or with an
     array part whose shape is not static -- is refused (BL7004 in code
     generation, the same refusal in the interpreter).
-- `guard(p, c)` — `c` if p, else zeros of c's shape; `guard(p, guard(q, c)) ≡
+- `guard(p, c)` — `c` if p, else zeros of c's shape. `p` is one `Bool`, as the
+  condition of an `if` is: a number, a String, a tuple, a function or an array (a
+  mask included) is BL3001. `p` is read once, before `c`, whatever `c`'s
+  kernel writes. `guard(p, guard(q, c)) ≡
   guard(p && q, c)`; exhaustive guards compose to plain choice.
 - `c₁ <|> c₂` — first non-zero; associative, idempotent, `M <@> zero` is the
   identity.
+  Between arrays both sides are computed whole, `c₁` first, and the
+  cells are chosen after; between scalars `c₂` runs only when `c₁` is zero.
 
 **Laws (the checked set — proofs.md §Monad):**
 
@@ -4729,8 +4945,10 @@ library concern.
 - Tuples: `(a, b)` literals; destructuring exact / wildcard / `head :: tail`;
   `()` unit; `(e)` is grouping, not a 1-tuple.
 - Sum types: `type Reading = Value : Float64 | Missing`; construction
-  `Value(x)`; matched by payload pattern. The payload is a concrete type: a
-  type parameter (`type Option<T>`) parses and is not usable yet.
+  `Value(x)`; matched by payload pattern (a tuple payload by a tuple pattern,
+  `Pt((u, v))`). The payload is a concrete type: a declaration takes no type
+  parameters, and `type Option<T>` or `struct Pair<T>` is refused at the list
+  (BL1004).
 - Structs: named fields, construction `Point { x = 1.0, y = 2.0 }`, field
   access, destructuring, functional update `{ x = 3.0, ..p }`; dependent
   records (field bounds referencing earlier fields), constrained records
@@ -4785,7 +5003,8 @@ is a DIRECT call by that name: it decides an open lambda's types as `name(a, b)`
 ### 15.9 Assorted
 
 Boolean ops `&& || !` (short-circuit; no keywords, no bitwise); fused
-assignment `+= -= *= /=` including array elements; single-wildcard partial
+assignment `+= -= *= /=` including array elements (the target is evaluated once,
+section 2.4); single-wildcard partial
 application; sectioned operators `(+)`, `(*)`, ... in kernel position, and as values
 bound to a name, where each is the lambda it abbreviates (section 5.2).
 

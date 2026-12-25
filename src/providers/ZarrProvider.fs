@@ -1235,7 +1235,7 @@ let zarrStoreToModuleWith
                             // forms below are backstops (depth <= 1 was refused at parse).
                             match orbitNormalForm g.Levels with
                             | OrbNfWreath ls ->
-                                mkWreathIndexRecord (builder.FreshId()) ls (IRLit (IRLitInt g.Extent))
+                                mkWreathIndexRecord (builder.FreshId()) ls (IRLit (IRLitInt g.Extent)) None
                             | _ ->
                                 internalError $"Zarr array '{a.Name}': orbit head {(ppOrbitLevels g.Levels)} normalizes to depth <= 1, which parseBladeLayout rejects -- a depth-1 class is stored as kind 'sym'/'antisym'"
                         else
@@ -1359,14 +1359,6 @@ let missingRuleOf (storePath: string) (varName: string) : Blade.ProviderRegistry
     with _ -> Blade.ProviderRegistry.noMissingRule
 
 module CppZarr =
-
-    let private elemCppOf (t: IRType) : string =
-        match t with
-        | IRTScalar ETFloat32 -> "float"
-        | IRTScalar ETFloat64 -> "double"
-        | IRTScalar ETInt32 -> "int"
-        | IRTScalar ETInt64 -> "long long"
-        | _ -> "double"
 
     /// On-disk C++ type per normalized dtype code.
     let private diskCppOf (code: string) : string =
@@ -1674,7 +1666,7 @@ module CppZarr =
         if meta.Blade.IsSome then
             internalError $"Zarr codegen: variable '{varName}' is blade-packed; the dense reader cannot materialize it (this indicates a typing inconsistency)"
         let v = cppVarName
-        let elemCpp = elemCppOf arrType.ElemType
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp arrType.ElemType
         let shape = meta.Shape |> List.map int
         let rank = shape.Length
         let assemble = genAssembleFlat storePath store meta v elemCpp
@@ -1727,7 +1719,7 @@ module CppZarr =
                                      && meta.Chunks.Head > 0L && meta.Dtype.ByteSize > 0
                                      && meta.Chunks.Head <= int64 Int32.MaxValue / int64 meta.Dtype.ByteSize ->
                 let v = cppVarName
-                let elemCpp = elemCppOf spec.VarType.ElemType
+                let elemCpp = Blade.ProviderRegistry.poolElemCpp spec.VarType.ElemType
                 let pending = $"{v}__resident_pending"
                 let setup =
                     [ $"// zarr-rank1-direct-destination: required resident output; no full flat staging or final copy"
@@ -1760,7 +1752,7 @@ module CppZarr =
         | Some meta, [ ix ] when meta.Blade.IsNone && meta.Shape.Length = 1 && ix.Rank = 1 && ix.Symmetry = SymNone && ix.IxKind = IxKPlain
                                && spec.VarType.ElemType = IRTScalar meta.Dtype.Elem
                                && cells |> List.forall (fun (k, _) -> k >= 0L && k < meta.Shape.Head) ->
-            let elemCpp = elemCppOf spec.VarType.ElemType
+            let elemCpp = Blade.ProviderRegistry.poolElemCpp spec.VarType.ElemType
             Some ([ $"// keyed-cell projection (PM44): `{spec.VarName}` is swept whole (every chunk, every check, the BL8015 tally) but only {cells.Length} demanded cell(s) are kept -- no destination array" ]
                   @ genAssembleFlatCore (RetainCells cells) (Some spec.FilePath) (zarrChunkFetch spec.FilePath store meta) meta cppVarName elemCpp None 1)
         | _ -> None
@@ -1937,7 +1929,7 @@ module CppZarr =
             match elemCpp with
             | "double" -> "MPI_DOUBLE"
             | "float" -> "MPI_FLOAT"
-            | "long long" -> "MPI_LONG_LONG"
+            | "int64_t" -> "MPI_LONG_LONG"
             | "int" -> "MPI_INT"
             | other -> unsupported $"Zarr codegen: variable '{meta.Name}': no MPI datatype for element type '{other}'"
         let gather =
@@ -2015,7 +2007,7 @@ module CppZarr =
                 unsupported $"Zarr codegen: variable '{varName}': the MPI-distributed read is not defined for an OrbIdx (iterated-wreath) pool (spec_version 2 is the flat single-pool layout only)"
             if layout.Blocks.IsSome then
                 internalError $"Zarr codegen: variable '{varName}': 'packed-blocks' is not defined for an orbit head"
-            genAssembleFlat storePath store meta cppVarName (elemCppOf arrType.ElemType)
+            genAssembleFlat storePath store meta cppVarName (Blade.ProviderRegistry.poolElemCpp arrType.ElemType)
         | Some layout ->
             let g = layout.Group
             let expectedLead =
@@ -2039,7 +2031,7 @@ module CppZarr =
                  if not (leadOk && restOk) then
                      internalError $"Zarr codegen: variable '{varName}': declared packed type does not match the store's blade layout (group {symmetryName g.Sym} rank {g.Rank} expected lead extent {expectedLead}, dense {extentList layout.DenseDims})"
              | [] -> internalError $"Zarr codegen: variable '{varName}': packed read with no index types")
-            let elemCpp = elemCppOf arrType.ElemType
+            let elemCpp = Blade.ProviderRegistry.poolElemCpp arrType.ElemType
             match opts.Window with
             | None ->
                 (match layout.Blocks with
@@ -2117,7 +2109,7 @@ module CppZarr =
         if meta.Shape.Length < 2 then
             unsupported $"Zarr stream of '{varName}': needs at least one site dim plus the trailing fiber axis (rank >= 2)"
         let v = cppVarName
-        let elemCpp = elemCppOf arrType.ElemType
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp arrType.ElemType
         let diskCpp = diskCppOf meta.Dtype.Code
         let fiberLen = List.last meta.Shape
         let ctT = List.last meta.Chunks
@@ -2150,7 +2142,7 @@ module CppZarr =
         if meta.Shape.Length < 1 then
             unsupported $"Zarr per-segment stream of '{varName}': a rank-0 variable has no runs"
         let v = cppVarName
-        let elemCpp = elemCppOf arrType.ElemType
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp arrType.ElemType
         let diskCpp = diskCppOf meta.Dtype.Code
         let chunkCount = meta.Chunks |> List.fold (*) 1L
         let arrayDir =
@@ -2192,7 +2184,7 @@ module CppZarr =
         if ranges.Length <> rank then
             internalError $"Zarr window of '{varName}': {ranges.Length} bounds for rank {rank}"
         let v = cppVarName
-        let elemCpp = elemCppOf arrType.ElemType
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp arrType.ElemType
         let shape = meta.Shape |> List.map int
         let chunks = meta.Chunks |> List.map int
         let chunkCount = chunks |> List.fold (*) 1
@@ -2414,7 +2406,7 @@ module CppZarr =
             | Some m -> m
             | None -> internalError $"Zarr codegen: variable '{varName}' not found in store '{storePath}'"
         let v = cppVarName
-        let elemCpp = elemCppOf arrType.ElemType
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp arrType.ElemType
         let bs = meta.Dtype.ByteSize
         let shape = meta.Shape
         let chunks = meta.Chunks
@@ -2537,7 +2529,7 @@ module CppZarr =
                     arrType.IndexTypes |> List.collect (fun idx -> List.replicate idx.Rank idx.Extent)
                 (componentExtents |> List.map (litExtent "dim"), "")
         let rank = shape.Length
-        let elemCpp = elemCppOf arrType.ElemType
+        let elemCpp = Blade.ProviderRegistry.poolElemCpp arrType.ElemType
         let dtype = v2DtypeOf arrType.ElemType
         let total = shape |> List.fold (fun a b -> a * b) 1L
         let root = normPath storePath

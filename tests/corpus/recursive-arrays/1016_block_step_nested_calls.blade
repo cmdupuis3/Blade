@@ -1,0 +1,52 @@
+// TEST: A block step may nest the calls that make its arrays
+// RV7, gap G676: the arrays `outer(pp, inner(pp))` makes are bound by lets of
+// the block in the generated C++ and freed every step; the values are those of
+// the calls bound by hand. At top level, whole trajectory kept, rows of rank 1
+// and rank 2.
+type T = Idx<4>
+type I = Idx<4>
+type K = Idx<2>
+type A = Array<Float64 like I>
+type G = Array<Float64 like K, I>
+let a: A = [1.0, 2.0, 3.0, 4.0]
+let g: G = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]
+function inner(u: A) -> A = method_for(range<I>) <@> lambda(i) -> u(i) * 0.5 |> compute
+function outer(u: A, v: A) -> A = method_for(range<I>) <@> lambda(i) -> u(i) + v((3 - i : I)) |> compute
+function step(u: A, v: A, s: Float64) -> A = method_for(range<I>) <@> lambda(i) -> u((3 - i : I)) * 0.5 + v(i) * s |> compute
+function half(u: G) -> G = method_for(range<K, I>) <@> lambda(k, i) -> u(k, i) * 0.5 |> compute
+function blend(u: G, v: G) -> G = method_for(range<K, I>) <@> lambda(k, i) -> u(k, i) + v((1 - k : K), (3 - i : I)) |> compute
+function turn(u: G, v: G) -> G = method_for(range<K, I>) <@> lambda(k, i) -> u((1 - k : K), i) * 0.5 + v(k, i) * 0.25 |> compute
+let rec x: Array<Float64 like T, I> =
+    match x with
+    | zero -> zero
+    | zero :: t -> zero :: a
+    | prefix :: t -> prefix :: {
+        let pp = prefix(t - 1)
+        step(pp, outer(pp, inner(pp)), 0.25)
+    }
+let rec y: Array<Float64 like T, I> =
+    match y with
+    | zero -> zero
+    | zero :: t -> zero :: a
+    | prefix :: t -> prefix :: {
+        let pp = prefix(t - 1)
+        let q = inner(pp)
+        let r = outer(pp, q)
+        step(pp, r, 0.25)
+    }
+let rec z: Array<Float64 like T, K, I> =
+    match z with
+    | zero -> zero
+    | zero :: t -> zero :: g
+    | prefix :: t -> prefix :: {
+        let pp = prefix(t - 1)
+        turn(pp, blend(pp, half(pp)))
+    }
+let x3 = x((3 : T))
+let y3 = y((3 : T))
+let sum_x = reduce(x, (+), axes = 2)
+let z3 = z((3 : T))
+// EXPECT: x3 = [1.75390625, 1.701171875, 1.6484375, 1.595703125]
+// EXPECT: y3 = [1.75390625, 1.701171875, 1.6484375, 1.595703125]
+// EXPECT: sum_x = 33.10546875
+// EXPECT: z3 = [[2.75390625, 2.998046875, 3.2421875, 3.486328125], [2.54296875, 2.787109375, 3.03125, 3.275390625]]

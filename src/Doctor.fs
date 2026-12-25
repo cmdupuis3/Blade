@@ -102,7 +102,7 @@ let private gppCompile (compileFlags: string) (linkFlags: string) (src: string) 
         let stdout = proc.StandardOutput.ReadToEnd()
         let stderr = proc.StandardError.ReadToEnd()
         if not (proc.WaitForExit(120000)) then
-            (try proc.Kill() with _ -> ())
+            (try proc.Kill true with _ -> ())
             Error "compile timed out after 120s"
         elif proc.ExitCode = 0 then Ok ()
         else
@@ -187,7 +187,7 @@ let private checkLlvm () : CheckResult =
         { Key = "llvm"; Title = "clang / LLVM"; Status = status; Detail = detail; Origin = origin }
     match Build.resolveClang () with
     | None ->
-        row StatusMissing "optional -- no clang found on PATH or at C:\\msys64\\clang64\\bin; needed only for BLADE_LLVM"
+        row StatusMissing $"optional -- no clang found on PATH{Build.clangFallbackNote}; needed only for BLADE_LLVM"
     | Some clang ->
         let version = toolFirstLine clang "--version" |> Option.defaultValue clang
         let dir = scratchDir ()
@@ -368,9 +368,9 @@ let private checkMpi (gppOk: bool) : CheckResult =
         let execPath = Build.mpiexecPath.Value
         let origin = originOf Knobs.msmpiBin.Name
         match linkOk, execPath with
-        | true, Some p -> row StatusOk $"links ({Platforms.mpiLinkFlag}); mpiexec: {p}" origin
-        | true, None -> row StatusWarn $"links ({Platforms.mpiLinkFlag}) but mpiexec not found -- {Platforms.mpiRuntimeHint}" origin
-        | false, Some p -> row StatusWarn $"mpiexec found ({p}) but g++ cannot link {Platforms.mpiLinkFlag} -- install the dev package" origin
+        | true, Some p -> row StatusOk $"links; mpiexec: {p}" origin
+        | true, None -> row StatusWarn $"links but mpiexec not found -- {Platforms.mpiRuntimeHint}" origin
+        | false, Some p -> row StatusWarn $"mpiexec found ({p}) but g++ cannot compile and link an MPI program -- install the dev package ({Platforms.mpiDevHint})" origin
         | false, None -> row StatusMissing $"optional -- {Platforms.mpiRuntimeHint}" origin
 
 let private checkCuda () : CheckResult =

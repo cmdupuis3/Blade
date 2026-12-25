@@ -1,0 +1,38 @@
+// TEST: Run-time lengths that agree with the lengths parameters state
+// Gap G560: every call below compares them, and each value is the plain one.
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 150.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+let s2 = Float64([1.0, 2.0])
+let m = method_for(s2, d) <@> lambda(a, b) -> a * b |> compute
+type V3 = Array<Float64 like Idx<3>>
+function f3(v: V3) -> Float64 = reduce(v, (+))
+function twice(v: V3) -> V3 = v * 2.0
+function second(c: Float64, v: V3 = d) -> Float64 = v(1) * c
+function whole(v: Array<Float64 like Idx<2>, Idx<3>>) -> Float64 = reduce(v, (+), axes = 2)
+function store(v: mut V3) -> Int64 = { v(2) = 9.0; 0 }
+function g(w: T^1) -> Float64 = f3(w)
+let total = lambda(v: V3) -> reduce(v, (+))
+let direct = f3(d)
+// EXPECT: direct = 6.0
+let doubled = twice(d)
+// EXPECT: doubled = [2.0, 4.0, 6.0]
+let filled = second(10.0)
+// EXPECT: filled = 20.0
+let table = whole(m)
+// EXPECT: table = 18.0
+let rows = method_for(m) <@> f3 |> compute
+// EXPECT: rows = [6.0, 12.0]
+let mut e = d + 0.0 |> compute
+let z = store(e)
+let stored = reduce(e, (+))
+// EXPECT: stored = 12.0
+let generic = g(d)
+// EXPECT: generic = 6.0
+let by_lambda = total(d)
+// EXPECT: by_lambda = 6.0
+let computed = f3(d + 1.0)
+// EXPECT: computed = 9.0
+// a static argument keeps the function that compares nothing
+let plain = f3(Float64([1.0, 2.0, 4.0]))
+// EXPECT: plain = 7.0

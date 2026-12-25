@@ -1,0 +1,23 @@
+// TEST: A generic that calls a generic is a row kernel at every width
+// `method_for(M) <@> sd` at Float64 and at Float32 in one program was BL6001: both maps were typed with the callee's own
+// result variable (ledger G454).
+function ve(row: T^1) = reduce(row, (+))
+function sd(row: T^1) = sqrt(ve(row))
+let M: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 3.0], [7.0, 9.0]]
+let a = method_for(M) <@> sd |> compute
+let b = method_for(Float32(M)) <@> sd |> compute
+let c = method_for(M) <@> lambda(r) -> sd(r) + r(0) |> compute
+function rows(m: T^2) = method_for(m) <@> sd |> compute
+let d = rows(M)
+let e = rows(Float32(M))
+// The call in a kernel over the caller's own row.
+function shares(row: T^1) = method_for(row) <@> lambda(x) -> x / ve(row) |> compute
+let f = shares(M(1))
+let g = shares(Float32(M)(0))
+// EXPECT: a = [2.0, 4.0]
+// EXPECT: b = [2.0, 4.0]
+// EXPECT: c = [3.0, 11.0]
+// EXPECT: d = [2.0, 4.0]
+// EXPECT: e = [2.0, 4.0]
+// EXPECT: f = [0.4375, 0.5625]
+// EXPECT: g = [0.25, 0.75]

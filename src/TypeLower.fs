@@ -60,8 +60,11 @@ let rec evalConstExpr (env: TypeEnv) (expr: Expr) : int64 option =
 /// immutable, and any change to `env.StaticFunctions` yields a different object,
 /// which misses the cache. The per-call `CalledFunctions` ref is deliberately
 /// NOT cached -- it accumulates per evaluation and must stay fresh.
+/// With it, the `Homes` of the imported ones (SharedTables.StaticHomes): a
+/// module's own functions have none while it is checked, and an importer's map
+/// is a new object, made after its imports were checked.
 let mutable internal staticFuncProjCache
-    : (obj * Map<string, StaticEval.StaticFuncDef>) option = None
+    : (obj * Map<string, StaticEval.StaticFuncDef> * Map<string, StaticEval.StaticEnv>) option = None
 
 /// Evaluate an expression to a compile-time int under the FULL static
 /// contract (the replicate-count rule): a literal, a Nat-typed var, a
@@ -69,33 +72,47 @@ let mutable internal staticFuncProjCache
 /// evalConstExpr first, then StaticEval against the StaticValues/
 /// StaticFunctions maps populated by checkModule's pre-pass. Shared by the
 /// Dist annotation order (lowerTypeExpr's TyDist arm) and the cumulant
-/// projection order (inferCumulantProj).
+/// projection order (inferCumulantProj). A value past Int32 is no answer, never
+/// a wrapped one; an EXTENT is folded by StaticEval.foldExtent instead (G619).
 let staticEnvOf (env: TypeEnv) : StaticEval.StaticEnv =
     let src = env.StaticFunctions
-    let projected =
+    let projected, homes =
         match staticFuncProjCache with
-        | Some (key, cached) when System.Object.ReferenceEquals (key, box src) -> cached
+        | Some (key, cached, homes) when System.Object.ReferenceEquals (key, box src) -> cached, homes
         | _ ->
+            let homes =
+                src |> Map.toList
+                |> List.choose (fun (name, fd) ->
+                    match env.Shared.StaticHomes.TryGetValue fd with
+                    | true, home -> Some (name, home)
+                    | _ -> None)
+                |> Map.ofList
+            // (an imported one is its module's own definition: the names that
+            // module imports are already folded into its body)
             let p =
                 src
-                |> Map.map (fun _ (fd: FunctionDecl) ->
-                    StaticEval.staticFuncDefOf fd)
-            staticFuncProjCache <- Some (Blade.Nullness.boxed src, p)
-            p
+                |> Map.map (fun name (fd: FunctionDecl) ->
+                    Map.tryFind name homes
+                    |> Option.bind (fun home -> Map.tryFind fd.Name home.Functions)
+                    |> Option.defaultWith (fun () -> StaticEval.staticFuncDefOf fd))
+            staticFuncProjCache <- Some (Blade.Nullness.boxed src, p, homes)
+            p, homes
     { Values = env.StaticValues
       Globals = env.StaticValues
       Functions = projected
+      Homes = homes
       CalledFunctions = ref Set.empty
       ProviderRoots = Map.empty
       Segments = Map.empty; Widths = Map.empty
       Structs = env.StructStatics }
 
 let evalStaticIntExpr (env: TypeEnv) (expr: Expr) : int option =
+    let fitting (n: int64) = if LiteralDefaults.intFits ETInt32 n then Some (int n) else None
     match evalConstExpr env expr with
-    | Some n -> Some (int n)
+    | Some n -> fitting n
     | None ->
         match StaticEval.evalExpr (staticEnvOf env) StaticEval.maxSteps expr with
-        | Ok (StaticEval.SVInt v) -> Some (int v)
+        | Ok (StaticEval.SVInt v) -> fitting v
         | _ -> None
 
 /// The full Int64 value of an integer expression over literals, `let static`
@@ -180,21 +197,24 @@ let rec provenanceOfSurface (env: TypeEnv) (e: Expr) : Set<string> =
 
 /// Lower an extent expression to IRExpr, preserving as much info as possible.
 let lowerExtentExpr (env: TypeEnv) (expr: Expr) : IRExpr =
-    match evalConstExpr env expr with
-    | Some n -> IRLit (IRLitInt n)
-    | None ->
-        // Full static contract (`let static`, static functions) BEFORE the
-        // symbolic fallbacks: `Idx<n_seg + 1>` with `let static n_seg = 10`
-        // must lower to the literal 11, not to a symbolic IRParam -- a
-        // symbolic extent survives to codegen sites (virtual-range extents
-        // fills, `extents(range<T>)`) that have no runtime object to read
-        // it from, and emits undeclared `__range<i>` references.
-        match evalStaticIntExpr env expr with
-        | Some n -> IRLit (IRLitInt (int64 n))
+    // Full static contract (`let static`, static functions) BEFORE the
+    // symbolic fallbacks: `Idx<n_seg + 1>` with `let static n_seg = 10`
+    // must lower to the literal 11, not to a symbolic IRParam -- a
+    // symbolic extent survives to codegen sites (virtual-range extents
+    // fills, `extents(range<T>)`) that have no runtime object to read
+    // it from, and emits undeclared `__range<i>` references.
+    match StaticEval.foldExtent (staticEnvOf env) expr with
+    | StaticEval.ExtentIs n -> IRLit (IRLitInt n)
+    // The walk over the program as written (TypeCheck.emptyDimensionErrors)
+    // refuses this first, at the extent; what it cannot read is refused here.
+    | StaticEval.ExtentPastWidth w ->
+        raise (TypeErrorRaised (IndexTypeErr (StaticEval.pastWidthMessage "the extent of this index type" w), None))
+    | StaticEval.ExtentUnread ->
+        match evalConstExpr env expr with
+        | Some n -> IRLit (IRLitInt n)
         | None ->
             match expr.Kind with
             | ExprKind.ExprVar name -> IRParam (name, 0, IRTNat None)
-            | ExprKind.ExprLit (LitInt n) -> IRLit (IRLitInt n)
             | _ -> IRParam ("?", 0, IRTNat None)
 
 /// Lower an extent expression with one bound parameter substituted for an IR
@@ -904,7 +924,7 @@ and symPowerAliasBase (env: TypeEnv) (extent: Expr) : IRIndexType option =
     match extent.Kind with
     | ExprKind.ExprVar name
             when (evalConstExpr env extent).IsNone
-                 && (evalStaticIntExpr env extent).IsNone ->
+                 && (evalStaticInt64Expr env extent).IsNone ->
         match lookupTypeDef name env with
         | Some (TDIIndexType _) | Some (TDIEnumIdx _) ->
             let rec' = lowerIndexType env 0 (TyNamed (name, []))
@@ -1066,14 +1086,16 @@ and orbitIndexRecord env (id: IRId) (levels: (int * bool) list)
         // before it lands in the record's int field -- see mkWreathIndexRecord,
         // which both this producer and DEDUCTION share so the two cannot build
         // differently-shaped records for the same class.
-        let baseExtent =
+        let baseExtent, baseTag =
             match baseIdx with
-            | SymBaseExtent extent -> lowerExtentExpr env extent
-            | SymBaseIndex baseTy -> (lowerIndexType env 0 baseTy).Extent
+            | SymBaseExtent extent -> lowerExtentExpr env extent, None
+            | SymBaseIndex baseTy ->
+                let b = lowerIndexType env 0 baseTy
+                b.Extent, b.Tag
             // Deferred like the block-spec base: only the product EXTENT
             // survives under a wreath class (the record's Tag is "__orbidx").
-            | SymBaseProduct factorTys -> (productFrameIndexRecord env id 1 SymNone factorTys).Extent
-        mkWreathIndexRecord id normalized baseExtent
+            | SymBaseProduct factorTys -> (productFrameIndexRecord env id 1 SymNone factorTys).Extent, None
+        mkWreathIndexRecord id normalized baseExtent baseTag
 
 /// Resolve a SparseIdx keys expression to its (source, rank). Shared by the
 /// SparseIdx<keys> TYPE form (lowerIndexType, which raises TypeErrorRaised) and
@@ -1088,6 +1110,11 @@ and orbitIndexRecord env (id: IRId) (levels: (int * bool) list)
 ///   RUNTIME: a named variable of rank-1 tuple-element array type
 ///            (SkRuntime), mirroring the compound mask's deferred build.
 and resolveSparseKeysSource (env: TypeEnv) (keysExpr: Expr) : Result<SparseKeysSource * int, string> =
+    // a key held as a label's text is no position the key table can hold
+    let textKeyHint (ts: IRType list) =
+        let isText t = match IR.stripUnits t with IRTScalar ETString | IRTIdxTagged (IRTScalar ETString, _) -> true | _ -> false
+        if ts |> List.exists isText then ". Text labels are not sparse keys: give the axis an integer `EnumIdx`, or keep the cells with a mask over it, `compound(dense, mask)`"
+        else ""
     match evalStaticValueExpr env keysExpr with
     | Ok sv ->
         let decodeEntry (e: StaticEval.StaticValue) : Result<int64 list, string> =
@@ -1131,11 +1158,11 @@ and resolveSparseKeysSource (env: TypeEnv) (keysExpr: Expr) : Result<SparseKeysS
                                 | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), _) -> true
                                 | _ -> false
                             if ts |> List.forall natLike then Ok (SkRuntime (IRVar (vi.VarId, vi.Type)), ts.Length)
-                            else Error (sprintf "SparseIdx<%s>: key tuple components must be Nat-valued; '%s' has element type %s" name name (ppIRType arr.ElemType))
+                            else Error (sprintf "SparseIdx<%s>: key tuple components must be Nat-valued; '%s' has element type %s%s" name name (ppIRType arr.ElemType) (textKeyHint ts))
                         | IRTNat _ | IRTScalar ETInt64 | IRTScalar ETInt32 ->
                             Ok (SkRuntime (IRVar (vi.VarId, vi.Type)), 1)
                         | other ->
-                            Error (sprintf "SparseIdx<%s>: keys must be a rank-1 array of Nat tuples (Array<(Nat, ...) like ...>); '%s' has element type %s" name name (ppIRType other)))
+                            Error (sprintf "SparseIdx<%s>: keys must be a rank-1 array of Nat tuples (Array<(Nat, ...) like ...>); '%s' has element type %s%s" name name (ppIRType other) (textKeyHint [ other ])))
                    | ArrayElem _ ->
                        Error $"SparseIdx<{name}>: keys array must be rank 1 (one key tuple per entry)"
                    | other ->
@@ -1469,6 +1496,22 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
                         match funcDecl.Body.Kind with
                         | ExprKind.ExprBlock ([], Some e) -> e
                         | _ -> funcDecl.Body
+                    // An imported function's body names the statics of ITS
+                    // module (G617): an integer one is its value here, so the
+                    // importer's scope never answers for the name.
+                    let bodyExpr =
+                        match env.Shared.StaticHomes.TryGetValue funcDecl with
+                        | true, home ->
+                            let statics =
+                                home.Globals |> Map.toList
+                                |> List.choose (fun (n, v) ->
+                                    match v with
+                                    | StaticEval.SVInt k when n <> funcParamName ->
+                                        Some (n, mkExpr bodyExpr.Span (ExprKind.ExprLit (LitInt k)))
+                                    | _ -> None)
+                                |> Map.ofList
+                            Blade.Unfold.substFree statics bodyExpr
+                        | _ -> bodyExpr
                     substituteAndLowerExtent env funcParamName outerVarRef bodyExpr
                 | _ ->
                     IRParam ("__depidx_inner", 0, IRTNat None)
@@ -1546,6 +1589,87 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
             [lowerIndexType env position ty]
     | _ -> [lowerIndexType env position ty]
 
+/// The labels of the STRING-valued EnumIdx a tag names (through `type A = P`
+/// aliases), in declaration (= ordinal) order.
+let textEnumLabelsOfTag (env: TypeEnv) (tag: string) : string list option =
+    let rec go (fuel: int) (t: string) =
+        if fuel <= 0 then None else
+        match Map.tryFind t env.TypeDefs with
+        | Some (TDIEnumIdx (_, _, values, _)) when not values.IsEmpty && EnumValue.allString values ->
+            Some (values |> List.choose (function EVString s -> Some s | _ -> None))
+        | Some (TDIAlias (IRTIdxTagged (_, IRefNamed t2))) when t2 <> t -> go (fuel - 1) t2
+        | _ -> None
+    go 16 tag
+
+/// The keys of the INTEGER-valued EnumIdx a tag names (through `type A = R`
+/// aliases), in declaration (= position) order. A value of such a type is a
+/// KEY represented as its POSITION (the D2 ruling).
+let intEnumKeysOfTag (env: TypeEnv) (tag: string) : int64 list option =
+    let rec go (fuel: int) (t: string) =
+        if fuel <= 0 then None else
+        match Map.tryFind t env.TypeDefs with
+        | Some (TDIEnumIdx (_, _, values, _))
+            when not values.IsEmpty && values |> List.forall (function EVInt _ -> true | _ -> false) ->
+            Some (values |> List.choose (function EVInt k -> Some k | _ -> None))
+        | Some (TDIAlias (IRTIdxTagged (_, IRefNamed t2))) when t2 <> t -> go (fuel - 1) t2
+        | _ -> None
+    go 16 tag
+
+/// The tag of each coordinate of an index list.
+let coordinateTags (slots: IRIndexType list) : string option list =
+    slots |> List.collect (fun s -> List.replicate (max 1 s.Rank) s.Tag)
+
+/// The index type each coordinate of a KEYED record (compound, sparse) names,
+/// one entry per coordinate: the mask's axes, the components of the key type.
+/// Read off the record where it carries its mask or its keys (a written
+/// `CompoundIdx<m>`, `SparseIdx<keys>`), else recorded where the record was built
+/// (SharedTables.KeyedAxisTags). [] = nothing known.
+let keyedAxisTags (env: TypeEnv) (ix: IRIndexType) : string option list =
+    let ofKey (t: IRType) =
+        match IR.stripUnits (env.Shared.Subst.Resolve t) with
+        | IRTIdxTagged (_, IRefNamed tag) -> Some tag
+        | _ -> None
+    match env.Shared.KeyedAxisTags.TryGetValue ix.Extent with
+    | _ when ix.Tag |> Option.exists (fun t -> t.StartsWith haloWinTagPrefix) -> [] // a window's slot, no coordinate
+    | true, tags when tags.Length = ix.Rank -> tags
+    | _ ->
+        match ix.Extent with
+        | IRCompoundMask (IRVar (_, ty)) ->
+            (match env.Shared.Subst.Resolve ty with
+             | ArrayElem mask -> coordinateTags mask.IndexTypes
+             | _ -> [])
+        | IRSparseKeys (SkRuntime (IRVar (_, ty))) ->
+            (match env.Shared.Subst.Resolve ty with
+             | ArrayElem keys ->
+                 (match IR.stripUnits (env.Shared.Subst.Resolve keys.ElemType) with
+                  | IRTTuple ts -> ts |> List.map ofKey
+                  | t -> [ ofKey t ])
+             | _ -> [])
+        | _ -> []
+
+/// The compound a `compound(dense, mask)` / `load_compound` builds remembers the
+/// axes of its mask (keyedAxisTags).
+let noteMaskedAxes (env: TypeEnv) (compoundTy: IRType) (maskArr: IRArrayType) =
+    match compoundTy with
+    | ArrayElem { IndexTypes = h :: _ } -> env.Shared.KeyedAxisTags[h.Extent] <- coordinateTags maskArr.IndexTypes
+    | _ -> ()
+
+/// keyedAxisTags, the coordinates over an EnumIdx only, whose written values
+/// (text, or integers) are not their positions: those a subscript must look up
+/// and a range must hand over as values of the type.
+let keyedEnumAxes (env: TypeEnv) (ix: IRIndexType) : string option list =
+    keyedAxisTags env ix
+    |> List.map (Option.filter (fun tag ->
+        match intEnumKeysOfTag env tag with
+        | Some keys -> not (Blade.Zonk.keysArePositions keys)
+        | None -> (textEnumLabelsOfTag env tag).IsSome))
+
+/// A value of the EnumIdx `axis` as an iteration hands it over: text for a
+/// String one, else its position carrying the type's name.
+let private enumCoordinateType (env: TypeEnv) (axis: string) : IRType =
+    let inner = if (textEnumLabelsOfTag env axis).IsSome then ETString else ETInt64
+    IRTIdxTagged (IRTScalar inner, IRefNamed axis)
+
 /// Decide the element type for a virtual array iterating over a given
 /// index: the element values produced ARE positions in the indexed space,
 /// so they carry that space's tag when it has a user-named identity
@@ -1553,8 +1677,13 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
 /// the iteration-tagging hook (section 4.18 indirect): `range<LatIdx> <@>
 /// lambda(i) -> A(i)` typechecks under step 5's tag rule because i inherits
 /// `Nat<LatIdx>` here, with no manual annotation needed.
-let elemTypeForIterationIndex (idx: IRIndexType) : IRType =
+/// A value of a STRING EnumIdx is one of its labels (formalism 3.10), so its
+/// type is the text its cells hold; `Zonk` hands the kernel the ordinal the loop
+/// counts and reads the label where the value is observed (LABEL ORDINALS there).
+let elemTypeForIterationIndex (env: TypeEnv) (idx: IRIndexType) : IRType =
     match idx.Tag with
+    | Some name when (textEnumLabelsOfTag env name).IsSome ->
+        IRTIdxTagged (IRTScalar ETString, IRefNamed name)
     | Some name when name.StartsWith("__halowin|") ->
         // Halo window param: the kernel receives this as `w`, and w(o) neighbor
         // reads dispatch on the "__halowin|" tag (offsets + inner name encoded
@@ -1563,18 +1692,28 @@ let elemTypeForIterationIndex (idx: IRIndexType) : IRType =
     | Some name when not (name.StartsWith("__")) ->
         IRTIdxTagged (IRTScalar ETInt64, IRefNamed name)
     | _ ->
-        IRTScalar ETInt64
+        // the one coordinate of a rank-1 compound or sparse range over an
+        // EnumIdx is a value of it (gaps G753, G891)
+        match (if idx.IxKind = IxKCompound || idx.IxKind = IxKSparse then keyedEnumAxes env idx else []) with
+        | [ Some axis ] -> enumCoordinateType env axis
+        | _ -> IRTScalar ETInt64
 
 /// A restricted product carries one provenance per field, even when two
 /// factors have the same extent. Other multi-component slots share one base.
-let iterationComponentTypes (idx: IRIndexType) =
+let iterationComponentTypes (env: TypeEnv) (idx: IRIndexType) =
     match idx.Extent with
     | IRSparseKeys (SkDomain p) ->
         p.Levels |> List.map (fun l ->
             match l.Axis with
-            | Some axis -> IRTIdxTagged (IRTScalar ETInt64, IRefNamed axis)
+            | Some axis -> enumCoordinateType env axis
             | None -> IRTScalar ETInt64)
-    | _ -> List.replicate idx.Rank (elemTypeForIterationIndex idx)
+    | _ ->
+        let axes = if idx.IxKind = IxKCompound || idx.IxKind = IxKSparse then keyedEnumAxes env idx else []
+        if idx.Rank >= 2 && axes.Length = idx.Rank && axes |> List.exists Option.isSome then
+            axes |> List.map (function
+                | Some axis -> enumCoordinateType env axis
+                | None -> IRTScalar ETInt64)
+        else List.replicate idx.Rank (elemTypeForIterationIndex env idx)
 
 // Co-iteration shape agreement (multi-axis co-iteration)
 

@@ -4363,7 +4363,7 @@ let private expandModuleCore (modules: ModuleDecl list) (decls: Located<Decl> li
             match d.Value with
             | DeclImport (["ad"], ImportQualified aliasOpt) -> Some (defaultArg aliasOpt "ad")
             | _ -> None)
-    match resolveStatics decls with
+    match resolveModuleStatics modules decls with
     | Error e -> Error $"PPL elaboration: static resolution failed: {e}"
     // Fold failures are the type-checker's to report (assertion semantics).
     | Ok (statics, _) ->

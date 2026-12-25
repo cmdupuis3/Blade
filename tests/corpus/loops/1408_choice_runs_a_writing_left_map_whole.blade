@@ -1,0 +1,9 @@
+// TEST: A Choice Runs Its Writing Left Map Whole
+// Gap G765 (formalism 10.4): both maps of `a <|> b` are computed whole, a
+// first, before a cell is chosen, so b reads the count a leaves behind. The LLVM
+// lane went cell by cell and answered [10, 2, 30, 4].
+let y: Array<Int64 like Idx<4>> = [0, 2, 0, 4]
+let mut n: Int64 = 0
+let c = ((method_for(y) <@> lambda(v) -> { n = n + 1; v }) <|> (method_for(y) <@> lambda(v) -> n * 10)) |> compute
+// EXPECT: c = [40, 2, 40, 4]
+// EXPECT: n = 4

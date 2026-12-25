@@ -40,7 +40,7 @@ let emitterReservedPrefix (s: string) = s.StartsWith "__blade_" || s.StartsWith 
 /// OPEN fixed spellings (outside the reserved prefixes).
 let fixedNames : string list = [
     "__BLADE_FRAME_END__"; "__BLADE_FRAME__"; "__a"; "__acc"; "__args"; "__b"; "__b1"; "__bm"; "__bo"
-    "__byOuter"; "__c"; "__c_hi"; "__c_lo"; "__call"; "__cbe"; "__cbk"; "__cep"; "__cep_b"; "__cep_e"
+    "__byOuter"; "__c"; "__c_hi"; "__c_lo"; "__call"; "__carrier"; "__cbe"; "__cbk"; "__cep"; "__cep_b"; "__cep_e"
     "__cep_ls"; "__choice_l"; "__ci"; "__compound_dst"; "__compound_rhs"; "__crk"; "__crl0"; "__crl1"; "__crl2"; "__crl3"; "__crl4"; "__crl5"
     "__crl6"; "__crl7"; "__crn"; "__crp"; "__crx"; "__cs"; "__cv"; "__cx"; "__d"; "__dT"; "__dacc"; "__dci"
     "__dcj"; "__dcz0"; "__dcz1"; "__declspec"; "__device__"; "__dlo"; "__dn"; "__dpart"; "__ek"; "__expr"
@@ -78,12 +78,12 @@ let familyPatterns : string list = [
     "__crl#"; "__cuda_@"; "__c#"
     "__dc@_F"; "__dc@_S#"; "__dc@_a"; "__dc@_b"; "__dc@_g#_#"; "__dc@_g#_#_log"; "__dc@_i0"; "__dc@_i1"; "__dc@_j0"; "__dc@_j1"; "__dc@_je"
     "__dc@_n"; "__dc@_p"; "__dc@_p#"; "__dc@_t"; "__dc@_z"; "__dc@_*#"; "__d#"
-    "__epl_acc_*_#"; "__epl_ls_*_#"; "__epl_part_*_#"; "__fb_t*"; "__fb#"; "__fp_@"; "__f#_#"
+    "__epl_acc_*_#"; "__epl_ls_*_#"; "__epl_part_*_#"; "__fb_t*"; "__fb#"; "__fe#"; "__fp_@"; "__f#_#"
     "__gacc#"; "__gk#"; "__gk#__ngroups"; "__gk#__offsets"; "__growj#"; "__g#"; "__hr_@"; "__hrc_@"; "__i#"
     "__jT_*"; "__ja#"; "__jhad_*"; "__jn_*"; "__jn@_#"; "__jpart#_*"; "__jp#_*"; "__jr#_#"; "__jshr#"
-    "__jsrc#_*"; "__jx#"; "__kv#"; "__launch_@"; "__launch_@_begin"; "__launch_@_end"; "__match_#"
+    "__jsrc#_*"; "__jx#"; "__kv#"; "__launch_@"; "__launch_@_begin"; "__launch_@_end"; "__lb#_#"; "__match_#"
     "__oa#"; "__oc#"; "__odc@_c"; "__odc@_#"; "__oend_*_#"; "__ohi_*_#"; "__omp_maxth_*"; "__omp_seen_*"
-    "__omp_team_*"; "__ooff_*_#"; "__opool_*"; "__orb_@_#"; "__ord#"; "__orow_@"; "__ot#"
+    "__omp_team_*"; "__ooff_*_#"; "__opool_*"; "__orb_@_#"; "__ord#"; "__orow_@"; "__ot#"; "__own#"
     "__pa#"; "__pg#"; "__pr#"; "__p#"; "__p#_a#"
     "__rT_*"; "__racc_*"; "__range#"; "__range#_r#"; "__range#_@"; "__retv#"; "__ret#"; "__rev#"; "__rhad_*"
     "__rhas_*"; "__rlane#"; "__rn_*"; "__rng#"; "__rp_i#"; "__rp_row*"; "__rpart_*"; "__rsT_#"; "__rslot_*"
@@ -97,7 +97,8 @@ let familyPatterns : string list = [
 /// that ends a string literal continued by `+` must have a row here.
 let builtInSteps : (string * string) list = [
     "__gath", "__gath*_#"           // CodeGenExpr: "__gath" + fnv text + "_" + string i
-    "__rcall", "__rcall*"           // CodeGenExpr: "__rcall" + fnv text
+    "__rcall", "__rcall*"           // CodeGenExpr: "__rcall" + fnv text (and + "_" + string i, an argument's)
+    "__rarg", "__rarg*_#"           // CodeGenExpr: "__rarg" + fnv text + "_" + string i
     "__omp_maxth", "__omp_maxth*"   // CodeGenLoopNest: "__omp_maxth" + covSfx
     "__omp_seen", "__omp_seen*"
     "__omp_team", "__omp_team*" ]
@@ -105,7 +106,8 @@ let builtInSteps : (string * string) list = [
 /// CLOSED names: declared only inside a helper whose body holds no emitted user
 /// code and no user declaration, over its own parameters (pattern, the scope
 /// argument). Not reserved.
-let closedNames : (string * string) list = [ ]
+let closedNames : (string * string) list = [
+    ("__tab", "CodeGenExpr.renderLiteralTableRead: a static of the label table's lambda, whose body is the literals and one read") ]
 
 /// Names the emitter MINTS AVOIDING the program's spellings (pattern, how).
 /// Not reserved: the minted side steps aside, so the user spelling keeps its
