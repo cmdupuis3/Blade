@@ -78,7 +78,7 @@ def point(X, Y, h, deg, c):
         if abs(c).max() > 6: return None
         if q < 1e-9: break
     return (c, D, n) if q < 1e-6 else None
-def screen(x, g, boots=6):
+def screen(x, g, boots=6, guard=False):
     m = x[:, 0].mean(0); l, V = np.linalg.eigh(np.cov(x[:, 0].T)); R = V/np.sqrt(l); s = (x[:, 1]@R).std()
     X = np.c_[(x[:, 0]-m)@R, x[:, 1]@R/s]; Y = np.c_[(x[:, 2]-m)@R, x[:, 3]@R/s]; best = None
     for i in np.argsort(((Y-X)**2).sum(1))[:4]:
@@ -92,12 +92,13 @@ def screen(x, g, boots=6):
             q = point(X[k], Y[k], h, d, best[0])
             if q: Js.append(q[1])
     if len(Js) < .8*len(FITS)*(boots+1): return None
-    D = np.mean(Js, 0); iso = np.linalg.svd(np.eye(6)-D, compute_uv=False)[-1]/max(np.linalg.norm(a-D, 2) for a in Js)
+    D = np.mean(Js, 0); more = cs.bias(X, Y, best[0], D, feats, .8, 4) if guard else 0.
+    iso = np.linalg.svd(np.eye(6)-D, compute_uv=False)[-1]/max(max(np.linalg.norm(a-D, 2) for a in Js), more)
     if iso < 3: return None, iso
     e = []
     for i in (0, 3):
         for j in (0, 3):
-            B = D[i:i+3, j:j+3]; r = max(np.linalg.norm(a[i:i+3, j:j+3]-B, 2) for a in Js)
+            B = D[i:i+3, j:j+3]; r = max(max(np.linalg.norm(a[i:i+3, j:j+3]-B, 2) for a in Js), more)
             e.append((np.linalg.svd(B-np.trace(B)/3*np.eye(3), compute_uv=False)[0]/r, cs.merge(B)/r))
     return min(0 if b > 3 else 1 if a > 3 else 3 for a, b in e), iso, np.round(e, 1).tolist()
 def random_law(kind, g):

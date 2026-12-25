@@ -262,6 +262,35 @@ So the cap refutes the invented circle on `springs`. On `lumps` nothing here doe
 one and only the points lack it. What a port needs: vector steps in `lie.discover_steps`, a block
 form of `lie.allowed`, and training on samples of several steps.
 
+**Build note 9 (2026-12-25): the caps under measurement noise (`checks/check_noise.py`).** Each
+measured number of both steps gets independent noise, given as a share of that coordinate's own
+spread. The mistake to look for is a cap below what the law allows. Noise in the measured state
+pulls every fitted slope towards 0, by the same amount in all fits, so their disagreement can miss it.
+
+Screen of the state alone (`lie.allowed`), random laws:
+
+| noise | samples | wrong caps, of the laws that allow a symmetry |
+|---|---|---|
+| 0.3% to 10%, all coordinates | 2000 | 1 of 1200 (one `so(3)` law, 3%) |
+| 1% to 6%, all coordinates or one | 2000 or 16000 | 0 of 1440 |
+| 10%, 20%, 30%, all coordinates | 16000 | 1, 2, 2 of 180 each |
+| 10%, 20%, 30%, one coordinate | 16000 | 1, 11, 24 of 180 each |
+
+Every wrong cap was 1 for a law that allows 3. So the danger is one bad sensor together with much
+data: the scatter shrinks and the bias stays. Otherwise noise costs power, not correctness: laws that
+allow none are capped at 0 in 69 of 100 without noise, 61 at 1%, 28 at 3%, none at 10%.
+
+The remedy: the bias is at most (size of the Jacobian) × (noise variance) / (local spread of the
+points), and the residual variance of the fit stands in for the noise variance, which is right when
+both steps are measured equally well. The uncertainty is the larger of this and the disagreement. On
+the same laws the 11 and 24 wrong caps become 0 and 1, and at 0 to 3% noise with 2000 samples no
+count in the table of caps changes. It is in `check_screen.py` (`guard`), NOT in `lie.allowed`.
+
+Position and velocity: 4000 samples, 0.3% to 10% on all coordinates, 0 wrong of 360; 12000 samples,
+3% and 10%, all or one coordinate, 0 wrong of 144; 8000 samples, one coordinate at 20% and 30%, 1 wrong
+of 60. The remedy is too blunt there: it gives no answer at all in the last case, and without noise
+caps at 0 fall from 13 to 10 of 16. A better bound would treat each block and direction by itself.
+
 ## 0. The pitch
 
 LieGAN (Yang et al., ICML 2023) learns Lie-algebra generators of a data symmetry by

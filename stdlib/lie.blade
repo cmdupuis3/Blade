@@ -566,6 +566,9 @@ function fit_row(x: T^2, y: T^2, c0: Array<Float64 like Idx<9>>, h: Float64, tab
 /// eigenvalue (0 for complex ones), and to the nearest one with eigenvalue 1. Each
 /// must exceed 3 to count. The uncertainty is the largest disagreement between
 /// four local fits on the sample and on six resamples of it.
+/// That misses a bias all fits share: with one coordinate measured much worse than the
+/// others (noise of 20% of its spread) and many samples, the cap can come out too low
+/// (plan, Build note 9).
 function allowed(now: T^2, next: T^2, key: Int64) = {
     let n = extents(now)[0]
     let d = extents(now)[1]
