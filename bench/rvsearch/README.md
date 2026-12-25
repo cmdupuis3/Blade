@@ -82,26 +82,28 @@ compared between the two programs only.
 
 ## Where Blade loses the time
 
-The noise fit alone (earlier search rule), 1 thread, medians of 5 to 7 runs, 25 Dec 2026. Each row
-removes one more thing from the generated C++; the answer agrees to 13 digits throughout.
+In the noise fit: the scan takes Fortran 3 ms. The fit alone (earlier search rule), 1 thread,
+medians of 9 interleaved runs, 25 Dec 2026, after three compiler fixes made that day (gaps G1152
+to G1154; before them 2.2 s). Each row removes one more thing from the generated C++ by hand; the
+answer agrees to 13 digits throughout. What a row saves depends on the order.
 
 | | Time |
 |---|---:|
-| As generated before the fixes | 2.2 s |
-| `side`, a local function used inside a recursion, called directly instead of through `std::function` | 1.85 s |
-| and the matrices `transition` and `precision` return, written as literals, kept off the heap | 1.55 s |
-| and no call record for error messages | 1.35 s |
-| and freed blocks reused instead of returned to the system heap | 1.0 s |
-| and S^-1 and K computed once per epoch, not twice, by a rewritten source | 0.87 s |
-| gfortran, same algorithm | 0.31 s |
+| Blade as generated | 1.48 s |
+| one block for the row pointers of a rank-3 array, not one per epoch (gap G1155) | 1.12 s |
+| and freed blocks of every size reused | 1.12 s |
+| and no call record for error messages (gap G1157) | 0.91 s |
+| and every call inlined | 0.83 s |
+| and rows found by arithmetic, and products free to fuse (gap G1156) | 0.60 s |
+| gfortran, doing the same arithmetic as the Blade source | 0.46 s |
+| gfortran, the committed program | 0.30 s |
 
-The compiler now does the first two itself (gaps G1152 and G1153), and a third
-cause, outside the generated code, is gone too: a pragma in Blade's header made g++ compile
-the program less well when it read the header precompiled (gap G1154). The fit takes 1.43 s.
+The last two rows differ by the source, not the compiler. The Blade program computes S^-1 and K
+twice an epoch, P H' five times, and S^-1 e for each of 25 pairs of columns; the Fortran one
+computes each once, in one pass. By hand count that is some 1,170 multiplications an epoch against
+640. The 0.14 s between 0.60 and 0.46 s has no cause found.
 
-About 40% of the time before the fixes was the system heap. The last 0.55 s has no single cause
-found: it is spread over the small matrix sums, with no line above 10%. These were not the
-cause: the disabled GCC pass (`BLADE_GCC_PERM_GUARD`) and the rounding of each product in
-a short sum. `BLADE_POOL_RETAIN=small`, which needs no change, gave 1.87 s before the fixes and 1.48 s
-after them. The program keeps
-its readable form: the rewrite packs three matrices into one 37-cell row.
+Computing S^-1 and K once in Blade means packing three matrices into one 37-cell row, so the
+program keeps its readable form. That rewrite saves 0.1 s as generated and nothing after the
+other changes. `BLADE_POOL_RETAIN=small` does not help: an earlier version of this page said it
+did, but it only bypassed the precompiled header of gap G1154.
