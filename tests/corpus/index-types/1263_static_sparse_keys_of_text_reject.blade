@@ -1,0 +1,7 @@
+// TEST: A Static List Of Text Is No Key List (rejects)
+// Beside gap G891: a `let static` list names no `EnumIdx`, so its text has no positions.
+let static keys = [("a", "b"), ("c", "a")]
+let vals: Array<Int64 like Idx<2>> = [7, 9]
+let S = sparse(vals, keys)
+// ERROR: BL3007
+// ERROR-CONTAINS: A static list names no `EnumIdx`

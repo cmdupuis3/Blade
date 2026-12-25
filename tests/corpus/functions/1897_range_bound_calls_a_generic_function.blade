@@ -1,0 +1,23 @@
+// TEST: the bound of a range calls a generic function
+// A call written in a range's bound is a call like any other: the function it
+// names gets an instance for it. The bound kept the generic original, which the
+// program no longer has, and the generated C++ named `__v0` (BL9002).
+function same(n: T) = n + n - n
+function count(xs: Poly<T^0>) -> Int64 = arity(xs)
+function f(x: Array<Float64 like Idx<2>, Idx<3>>) = {
+    let k = 2
+    method_for(0..same(k)) <@> lambda(a) -> 2.0 * x(a) |> compute
+}
+function g(x: T^1) = method_for(0..count(x(0), x(1))) <@> lambda(a) -> 2.0 * x(a) |> compute
+function h(x: T^1, n: Int64) = {
+    let k = lambda(j: Int64) -> same(j) + 1
+    method_for(0..k(n)) <@> lambda(a) -> x(a) |> compute
+}
+let r1 = f([[2.0, 1.0, 1.0], [1.0, 3.0, 0.0]])
+let r2 = g([1.0, 2.0, 3.0])
+let r3 = h([1.0, 2.0, 3.0], 1)
+let r4 = method_for(0..same(3)) <@> lambda(a) -> a * a |> compute
+// EXPECT: r1 = [[4.0, 2.0, 2.0], [2.0, 6.0, 0.0]]
+// EXPECT: r2 = [2.0, 4.0]
+// EXPECT: r3 = [1.0, 2.0]
+// EXPECT: r4 = [0, 1, 4]

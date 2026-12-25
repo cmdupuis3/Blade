@@ -1,0 +1,12 @@
+// TEST: Math cholesky: the lower factor, exact and against LAPACK's
+// The 3 x 3 case has an exact factor. The
+// 4 x 4 one is compared with `numpy.linalg.cholesky`. Only the lower triangle is
+// read, so the one above it may hold anything.
+import math as m
+let A: Array<Float64 like Idx<3>, Idx<3>> = [[4.0, 2.0, 1.0], [2.0, 5.0, 3.0], [1.0, 3.0, 5.8125]]
+let L = m.cholesky(A)
+let S: Array<Float64 like Idx<4>, Idx<4>> = [[16.0, 99.0, 99.0, 99.0], [3.0, 44.0, 99.0, 99.0], [5.0, -2.0, 11.0, 99.0], [25.0, -7.0, 12.0, 48.0]]
+let numpy: Array<Float64 like Idx<4>, Idx<4>> = [[4.0, 0.0, 0.0, 0.0], [0.75, 6.590713163232034, 0.0, 0.0], [1.25, -0.4457029045638929, 3.039547486199765, 0.0], [6.25, -1.7733285777329357, 1.117640805936403, 2.1315920773688175]]
+let ok = reduce(abs(m.cholesky(S) - numpy), lambda(p, q) -> if p > q then p else q, 0.0, axes = 2) < 1e-13
+// EXPECT: L = [[2.0, 0.0, 0.0], [1.0, 2.0, 0.0], [0.5, 1.25, 2.0]]
+// EXPECT: ok = true

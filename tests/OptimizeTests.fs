@@ -674,9 +674,12 @@ let private scalarCaptureNoLongerPinsSource () =
 /// its own teardown in nested_array_types.hpp), and none of them used to be
 /// freed: `deallocate_gather_dense_trail` was never emitted at all. A
 /// let-bound gather in a function body is now freed at the body's exit by the
-/// teardown that matches its producer, exactly once; a gather returned
-/// through an alias, or whose row VIEW is returned, is spared (the caller
-/// reads it); a module-level gather is never scope-freed.
+/// teardown that matches its producer, exactly once. A gather the function
+/// RETURNS is spared: the caller reads it. One whose second name is returned
+/// (`let h = g; h`: a let that may be assigned is a copy, formalism 2.7), or a
+/// row of it (gap G716: a returned row is copied out), leaves no reference
+/// behind: the body returns the copy, so the gather is freed after the copy is
+/// made. A module-level gather is never scope-freed.
 let private sparseGatherSrc =
     "let static K = [(2, 1), (0, 3), (1, 0), (0, 5)]\n"
     + "type E = Idx<4>\n"
@@ -692,11 +695,13 @@ let private sparseGatherSrc =
     + "function nested_sum(k: Int64) -> Float64 = {\n    let g = F3((k, _, _))\n    let h = g((1, _))\n    reduce(h, (+))\n}\n"
     + "function ret_alias(k: Int64) = {\n    let g = F((k, _))\n    let h = g\n    h\n}\n"
     + "function ret_view(k: Int64) = {\n    let g = S((k, _))\n    let r = g(1)\n    r\n}\n"
+    + "function ret_gather(k: Int64) = {\n    let g = F((k, _))\n    g\n}\n"
     + "let a = trail_rows(0)\n"
     + "let b = dense_sum(0)\n"
     + "let c = nested_sum(0)\n"
     + "let d = ret_alias(0)\n"
     + "let e = ret_view(0)\n"
+    + "let e2 = ret_gather(0)\n"
     + "let top = F((0, _))\n"
 
 let private sparseGatherTeardowns () =
@@ -723,10 +728,19 @@ let private sparseGatherTeardowns () =
         let trailFreed = freed |> List.exists (fun (_, p) -> p = "make_sparse_gather_dense_trail")
         let spareKinds = spared |> List.map snd |> List.sort
         let topFreed = (rx @"deallocate_\w+\(top\)").Length > 0
-        if producers.Length = 6 && freed.Length = 4 && List.isEmpty mismatched && trailFreed
-           && spareKinds = [ "make_sparse_gather_dense"; "make_sparse_gather_dense_trail" ]
+        // The two functions that return a copy: the last use of the gather's cells is the
+        // copy, then its free, then the return of the copy's name.
+        let returnsCopyThenFrees (f: string) =
+            (rx ($@"(?s){f} = .*?make_\w*sparse_gather\w*<.*?std::copy_n\(pool_base\((__v\d+)\.data\), \w+, pool_base\((__v\d+)\.data\)\);\s*nested_array_utilities::deallocate_\w+\(__v\d+\);\s*return (__v\d+);")
+             |> List.exists (fun m -> m.Groups[2].Value = m.Groups[3].Value && m.Groups[1].Value <> m.Groups[3].Value))
+        // no freed gather is itself returned
+        let returnedFreed = freed |> List.filter (fun (v, _) -> not (rx ($@"return {v};")).IsEmpty)
+        if producers.Length = 7 && freed.Length = 6 && List.isEmpty mismatched && trailFreed
+           && spareKinds = [ "make_sparse_gather_dense" ]
+           && not (rx ($@"return {fst spared.Head};")).IsEmpty && returnedFreed.IsEmpty
+           && returnsCopyThenFrees "ret_alias" && returnsCopyThenFrees "ret_view"
            && not topFreed then
-            resultLine Pass name "4 function-body gathers freed once by their producer's teardown (incl. _dense_trail); the alias- and view-returned gathers and the module gather spared"
+            resultLine Pass name "6 function-body gathers freed once by their producer's teardown (incl. _dense_trail), two of them after the returned copy is made; the returned gather and the module gather spared"
             true
         else
             resultLine Fail name
@@ -869,6 +883,10 @@ let private withGate (var: string) (value: string | null) (f: unit -> 'a) : 'a =
     let prior = System.Environment.GetEnvironmentVariable var
     System.Environment.SetEnvironmentVariable(var, value)
     try f () finally System.Environment.SetEnvironmentVariable(var, prior)
+
+/// The cases that count the pools another pass leaves: small arrays stay on the
+/// heap (BLADE_STACK_CELLS=0), or there would be no pool to count.
+let private onHeap (cases: unit -> bool list) : bool list = withGate "BLADE_STACK_CELLS" "0" cases
 
 // ---------------------------------------------------------------------------
 // Recursive-array windowing (rule `rec-window`, TypeCheckInfer
@@ -1398,6 +1416,14 @@ let private rfObserve (owner: System.Type) (v: objnull) : (bool * bool * bool) o
         let b1 = { (unbox<IRBinding> (rfDefault typeof<IRBinding>)) with Id = 1 }
         ofModule { m0 with Bindings = [ b1 ]; RandomInits = Map.ofList [ (1, r) ] }
     | _ -> None
+
+/// The tile cache keys a task by every field of the records it prints (Blade.TileKey): a field nobody placed
+/// switches the whole cache off, with right values and no other sign (gap G1018).
+let private tileKeyFieldCases () : bool list =
+    let name = "tile_key_fields_placed: the tile cache's key places every field of the records it prints"
+    match Blade.TileKey.unplacedFields () with
+    | [] -> resultLine Pass name ""; [ true ]
+    | fields -> resultLine Fail name $"""not in TileKey.placedFields: {String.concat ", " fields}"""; [ false ]
 
 let private recFoldConstructorTableCases () : bool list =
     let members = rfMembers ()
@@ -3281,7 +3307,7 @@ let private sparseWildcardCertificates () =
                       ("wrong_kernel_type", hostValue (IR.IRReduce (operand, IR.IRVar (fold.Id, IR.mkArrayLike { sparse with IndexTypes = [hiddenIx] }), seed)));
                       ("duplicate_keys", parentType (keyType [[4L;1L];[4L;1L];[2L;1L];[1L;0L];[0L;1L]]));
                       ("negative_keys", parentType (keyType [[-1L;1L];[0L;3L];[2L;1L];[1L;0L];[0L;1L]]));
-                      ("runtime_keys", parentType (IR.mkArrayLike { sparse with IndexTypes = [{ sparse.IndexTypes.Head with Extent = IR.IRSparseKeys (IR.SkRuntime (IR.IRVar (values.Id, values.Type))) }] }));
+                      ("runtime_keys", parentType (IR.mkArrayLike { sparse with IndexTypes = [{ sparse.IndexTypes.Head with Extent = IR.IRSparseKeys (IR.SkRuntime (IR.IRVar (values.Id, values.Type), [])) }] }));
                       ("trailing_payload", parentType (IR.mkArrayLike { sparse with IndexTypes = sparse.IndexTypes @ [{ hiddenIx with Extent = IR.IRLit (IR.IRLitInt 1L) }] }));
                       ("structured_payload", parentType (IR.mkArrayLike { sparse with ElemType = Blade.Types.IRTTuple [sparse.ElemType] }));
                       ("unknown_values_initializer", updateBinding values.Id (fun b -> { b with Value = unknown }) m) ]
@@ -6889,8 +6915,8 @@ let private planRowFoldSrc =
     + "let s = reduce(M, (+))\n"
 
 /// gram of one array, BLAS off: the triangular native arm and its jam.
-/// The same-array comm row contraction at 20 x 8: above the syrk-tile
-/// crossover (p >= 16, k >= 4), so the BLAS-off arm is the packed tile.
+/// The same-array comm row contraction: above the syrk-tile
+/// crossover (packedTriWorth), so the BLAS-off arm is the packed tile.
 let private planSyrkSrc (p: int) (n: int) =
     $"type V = Idx<{p}>\ntype S = Idx<{n}>\n"
     + "let A: Array<Float64 like V, S> = method_for(range<V>, range<S>) <@> lambda(i, s) -> Float64(i * 8 + s) |> compute\n"
@@ -13750,9 +13776,9 @@ let private hashJoinCodegenCases () =
 let private rowDestCases () : bool list =
     let file = "962_step_writes_its_row.blade"
     let src = System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", "recursive-arrays", file))
-    let want =
+    let want : (string * string option) list =
         [ "ring", None; "history", None; "grids", None; "chained", None
-          "first", Some "named elsewhere too"; "second", Some "named elsewhere too"; "kept", Some "named elsewhere too" ]
+          "first", None; "second", None; "__replay_kept", None ]
     let judge (name: string) (off: bool) =
         match withGate "BLADE_ROW_DEST" (if off then "0" else "") (fun () -> codegenDecisionsOf src) with
         | Error e -> resultLine Fail name e; false
@@ -13773,12 +13799,51 @@ let private rowDestCases () : bool list =
         let name = "row_dest_emission: the step takes the row, and no copy loop is left in `ring`"
         match cppOfSource name src, withGate "BLADE_ROW_DEST" "0" (fun () -> cppOfSource name src) with
         | Ok on, Ok off ->
-            if on.Contains "__row_dest.data ? __row_dest.data : allocate<" && not (off.Contains "__row_dest") then resultLine Pass name "row argument with the gate on, none with it off"; true
+            if on.Contains "__row_dest.data ? __row_dest.data : allocate<" && on.Contains "__into_twice(" && not (off.Contains "__row_dest") && not (off.Contains "row-dest: the caller's row") then resultLine Pass name "row argument with the gate on, none with it off; a step of two recursions is called through its second body"; true
             else resultLine Fail name "the emission is not as expected"; false
         | Error e, _ | _, Error e -> resultLine Fail name e; false
     [ judge "row_dest: decisions of recursive-arrays/962" false
       judge "row_dest_off: BLADE_ROW_DEST=0 declines every admitted step" true
       emission ]
+
+/// Small storage (stack-cells v1, BLADE_STACK_CELLS, G685 / G686): what the plan
+/// says of memfree/686, and what is left on the heap of memfree/687.
+let private stackCellsCases () : bool list =
+    let read (file: string) = System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", "memfree", file))
+    let shapes = read "686_small_arrays_live_in_the_frame.blade"
+    let kalman = read "687_kalman_steps_over_small_matrices.blade"
+    let count (pattern: string) (text: string) = System.Text.RegularExpressions.Regex.Matches(text, pattern).Count
+    let judge (name: string) (off: bool) (want: (string * string option) list) =
+        match withGate "BLADE_STACK_CELLS" (if off then "0" else "") (fun () -> codegenDecisionsOf shapes) with
+        | Error e -> resultLine Fail name e; false
+        | Ok ds ->
+            let mine = ds |> List.filter (fun d -> d.Rule = "stack-cells")
+            let ok =
+                want |> List.forall (fun (subject, declined) ->
+                    mine |> List.exists (fun d ->
+                        d.Subject = subject
+                        && (match d.Outcome, declined with
+                            | Blade.Effects.Applied, None -> true
+                            | Blade.Effects.Declined why, Some w -> why.Contains w
+                            | _ -> false)))
+            if ok then resultLine Pass name $"{mine.Length} stack-cells decision(s)"; true
+            else resultLine Fail name (mine |> List.map Blade.Effects.Decisions.render |> String.concat " | "); false
+    let cpp =
+        let name = "stack_cells_cpp: memfree/687 keeps its small arrays in frames, and a second body writes a result there"
+        match cppOfSource name kalman, withGate "BLADE_STACK_CELLS" "0" (fun () -> cppOfSource name kalman) with
+        | Ok on, Ok off ->
+            let pools (text: string) = count @"(?<!de)allocate<" text
+            let frames = count "blade_fixed_cells<" on
+            let said = $"{pools off} allocation sites, {pools on} with the pass, {frames} arrays in frames"
+            let ok = frames >= 8 && on.Contains "__into_gain(" && not (off.Contains "blade_fixed_cells<") && pools on < pools off
+            resultLine (if ok then Pass else Fail) name said; ok
+        | Error e, _ | _, Error e -> resultLine Fail name e; false
+    [ judge "stack_cells: decisions of memfree/686" false
+        [ "two_live", None; "named", None; "cube", None; "narrow", None; "lengths", None
+          "wide", Some "65 cells are more than the 64"; "deep", Some "a recursion reaches this function" ]
+      judge "stack_cells_off: BLADE_STACK_CELLS=0 declines every one" true
+        [ "two_live", Some "disabled by BLADE_STACK_CELLS"; "cube", Some "disabled by BLADE_STACK_CELLS" ]
+      cpp ]
 
 /// The mode-product destination form (mode-product-dest v1, BLADE_MODE_PRODUCT_DEST, PM31).
 let private modeProductDestCases () : bool list =
@@ -14436,7 +14501,7 @@ let runOptimizeTests () =
           decisionCase "decision_row_fold_declined_while" rowFoldWhileSrc "row-fold-fusion"
               (declinedMentioning "freeze") "declined: a while-guarded recursion rewrites rows after the loop"
           rowFoldRk4Emission ()
-          yield! retentionFreeCases ()
+          yield! onHeap retentionFreeCases
           // Recursive-array windowing (rec-window): each corpus witness's
           // decision, and the ring's emission both ways.
           yield! recWindowCorpusCases ()
@@ -14452,9 +14517,11 @@ let runOptimizeTests () =
           yield! recFoldCorpusCases ()
           yield! recFrontCorpusCases ()
           yield! rowDestCases ()
+          yield! stackCellsCases ()
           yield! recFoldEmission ()
           // PM35's constructor table: closed by reflection, each row's walker.
           yield! recFoldConstructorTableCases ()
+          yield! tileKeyFieldCases ()
           // PM14: the leading-axis fold's state updated in place.
           yield! foldStateCorpusCases ()
           yield! foldStateEmission ()
@@ -14724,7 +14791,7 @@ let runOptimizeTests () =
               decisionCase "decision_cse_disabled" cseSrc "cse" (declinedMentioning "disabled by BLADE_CSE")
                   "cse declined, disabled by BLADE_CSE")
           poolReuseGateOffEmitsNoAlias ()
-          yield! sameCellReturnCpp ()
+          yield! onHeap sameCellReturnCpp
           yield! pm60RuntimeShapeReuse ()
           withGate "BLADE_POOL_REUSE" "0" (fun () ->
               decisionCase "decision_pool_reuse_disabled" poolReuseChainSrc "pool-reuse"
@@ -14762,9 +14829,9 @@ let runOptimizeTests () =
           // The static cost model v1 (src/CostModel.fs, P5 step 1).
           yield! costModelCases ()
           yield! recordSuffixCases ()
-          yield! recomputeCases ()
+          yield! onHeap recomputeCases
           // Compute elision (BLADE_COMPUTE_ELIDE): single-consumer body computes.
-          yield! computeElisionCases ()
+          yield! onHeap computeElisionCases
           // G108: chain-to-fold intermediates; G96: cost model v2.
           yield! chainCases ()
           yield! recomputeV2Cases ()
@@ -14774,25 +14841,25 @@ let runOptimizeTests () =
               "applied: prep(a) bound once before the threaded nest in a function body"
           notAppliedCase "hoist_array_call_top_level_stays" hoistArrayCallTopSrc "invariant-hoist" "a top-level host keeps the call (the pool would live to program end)"
           notAppliedCase "hoist_array_call_reading_the_cell_stays" hoistArrayCallCellSrc "invariant-hoist" "prep(row) reads the element: it stays in the kernel"
-          yield! gatherTerminalCases ()
+          yield! onHeap gatherTerminalCases
           yield! decompactRowFoldCases ()
-          yield! wave6ClassClosureCases ()
+          yield! onHeap wave6ClassClosureCases
           yield! wave7SiblingFoldCases ()
           yield! wave9SiblingFoldTopCases ()
           yield! wave8DeferredCaptureForceCases ()
-          yield! ceRemainderCases ()
+          yield! onHeap ceRemainderCases
           yield! g98DeferredValueCases ()
           // Fold-of-map elision (BLADE_FOLD_MAP_ELIDE): the PM12 centering temporary.
-          yield! foldMapElisionCases ()
+          yield! onHeap foldMapElisionCases
           // Sibling maps (BLADE_SIBLING_MAPS): sibling stored maps share one sweep.
           yield! siblingMapCases ()
           yield! joinProducerCases ()
           // Call elision (BLADE_CALL_ELIDE): a supported call read in place.
-          yield! callElisionCases ()
+          yield! onHeap callElisionCases
           // A nested fold of an array-returning call evaluates it once.
           yield! nestedFoldCallCases ()
           // The P4 remainder: let-bound, foreign-module and kernel callers.
-          yield! p4Cases ()
+          yield! onHeap p4Cases
           // The sort form (round 4 wave 4 D1, BLADE_SORT_FORM).
           yield! sortFormCases ()
           // Join to aggregate (round 4 wave 4 D2, BLADE_JOIN_AGG).

@@ -785,37 +785,35 @@ let genObjectForApplication (ctx: CodeGenContext) (name: string) (objInfo: Objec
                 (name + "_extents") name ownedExtents
             extentsDecl @ [allocDecl; ""] @ wrapperLines @ boundDecls @ loopCode
 
-        | [0; 0], [_; _] ->
-            // Elementwise: result[i] = kernel(A[i], B[i])
-            let cell = $"{wname}({cellAt 0 row}, {cellAt 1 row})"
-            let a0 = extentAt 0 0
-            let (boundDecls, bounds) = readOnce [ fst a0 ]
-            let (extentsDecl, ownedExtents) = retExtents 1 [a0]
-            let allocDecl = $$"""{{ind}}Array<{{elemTypeStr}}, 1> {{name}} = { allocate<promote<{{elemTypeStr}}, 1>::type>({{name}}_extents), {{name}}_extents };"""
-            let loopCode = [
-                $$"""{{ind}}for (size_t __i0 = 0; __i0 < {{bounds[0]}}; __i0++) {"""
-                $"{ind}    {name}[__i0] = {cell};"
-                $"{ind}}}"
-            ]
-            registerPoolAlloc AllocDense elemTypeStr 1 "nullptr"
-                (name + "_extents") name ownedExtents
-            extentsDecl @ [allocDecl; ""] @ wrapperLines @ boundDecls @ loopCode
-
-        | [0], [_] ->
-            // Single-array elementwise map (array<->scalar broadcast):
-            // result[i] = kernel(A[i]). The scalar is baked into the 1-param
-            // kernel, so only the array is iterated.
-            let cell = $"{wname}({cellAt 0 row})"
-            let a0 = extentAt 0 0
-            let (boundDecls, bounds) = readOnce [ fst a0 ]
-            let (extentsDecl, ownedExtents) = retExtents 1 [a0]
-            let allocDecl = $$"""{{ind}}Array<{{elemTypeStr}}, 1> {{name}} = { allocate<promote<{{elemTypeStr}}, 1>::type>({{name}}_extents), {{name}}_extents };"""
-            let loopCode = [
-                $$"""{{ind}}for (size_t __i0 = 0; __i0 < {{bounds[0]}}; __i0++) {"""
-                $"{ind}    {name}[__i0] = {cell};"
-                $"{ind}}}"
-            ]
-            registerPoolAlloc AllocDense elemTypeStr 1 "nullptr"
+        | ([0; 0] | [0]), _ ->
+            // Elementwise: result[i, j, ..] = kernel(A[i, j, ..], B[i, j, ..]), or the
+            // array<->scalar broadcast result[i, j, ..] = kernel(A[i, j, ..]), whose
+            // scalar is held by the 1-param kernel.
+            let rank =
+                match List.head operandTypes |> stripUnits with
+                | ArrayElem at -> at.IndexTypes |> List.sumBy _.Rank
+                | _ -> 1
+            let plain =
+                operandTypes |> List.forall (fun t ->
+                    match stripUnits t with
+                    | ArrayElem at -> at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
+                    | _ -> true)
+            if rank > 1 && not plain then
+                codegenError ctx ind $"an array operator over compact or keyed storage written in place ('{name}'): bind the array to a name first"
+            else
+            let ivs = List.init rank (fun d -> $"__i{d}")
+            let at (pos: int) = cellAt pos ivs.Head + (ivs.Tail |> List.map (fun iv -> $"[{iv}]") |> String.concat "")
+            let argList = arrays |> List.mapi (fun pos _ -> at pos) |> String.concat ", "
+            let dims = List.init rank (extentAt 0)
+            let (boundDecls, bounds) = readOnce (dims |> List.map fst)
+            let (extentsDecl, ownedExtents) = retExtents rank dims
+            let allocDecl = $$"""{{ind}}Array<{{elemTypeStr}}, {{rank}}> {{name}} = { allocate<promote<{{elemTypeStr}}, {{rank}}>::type>({{name}}_extents), {{name}}_extents };"""
+            let pad d = ind + String.replicate d "    "
+            let loopCode =
+                (List.zip ivs bounds |> List.mapi (fun d (iv, b) -> $$"""{{pad d}}for (size_t {{iv}} = 0; {{iv}} < {{b}}; {{iv}}++) {"""))
+                @ [ $"""{pad rank}{name}{ivs |> List.map (fun iv -> $"[{iv}]") |> String.concat ""} = {wname}({argList});""" ]
+                @ (List.init rank (fun d -> pad (rank - 1 - d) + "}"))
+            registerPoolAlloc AllocDense elemTypeStr rank "nullptr"
                 (name + "_extents") name ownedExtents
             extentsDecl @ [allocDecl; ""] @ wrapperLines @ boundDecls @ loopCode
 

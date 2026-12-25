@@ -118,7 +118,7 @@ let staticEnvOf (env: TypeEnv) : StaticEval.StaticEnv =
       Functions = projected
       Homes = homes
       CalledFunctions = ref Set.empty
-      ProviderRoots = Map.empty
+      ProviderRoots = Map.empty; DomainAliases = Map.empty
       Segments = Map.empty; Widths = Map.empty
       Structs = env.StructStatics
       Quantities = env.StaticQuantities; Locals = Set.empty; Units = env.Units
@@ -147,12 +147,12 @@ let evalStaticInt64Expr (env: TypeEnv) (expr: Expr) : int64 option =
 /// Evaluate an expression to its raw StaticValue under the same full static
 /// contract as evalStaticIntExpr. For type arguments whose payload is
 /// structured rather than an int (the IrrepsIdx spec: an array of triples,
-/// which StaticEval folds to nested SVTuples).
+/// which StaticEval folds to nested SVArrays).
 let evalStaticValueExpr (env: TypeEnv) (expr: Expr) : Result<StaticEval.StaticValue, string> =
     StaticEval.evalExpr (staticEnvOf env) StaticEval.maxSteps expr
 
 /// Decode a folded static value into a PREORDER DEGREE SEQUENCE. A static array
-/// literal folds to `SVTuple [SVInt ...]` (the same shape MLStatics.specOfStatic
+/// literal folds to `SVArray [SVInt ...]` (the same shape MLStatics.specOfStatic
 /// decodes one level deeper), so this is that decode with scalar entries.
 /// STRUCTURE only -- whether the sequence describes a real tree is
 /// `Blade.TreeRank.validateDegrees`' job, and the two failures get different
@@ -164,12 +164,12 @@ let degreesOfStatic (what: string) (v: StaticEval.StaticValue) : Result<int list
         | StaticEval.SVInt d -> Error $"{what}: child count {d} is out of range (0 .. 1000000)"
         | _ -> Error $"{what}: every entry must be an integer child count"
     match v with
-    | StaticEval.SVTuple [] ->
+    | StaticEval.SVCells [] ->
         // No `{what}:` prefix here -- `what` IS the noun the sentence needs
         // ("the shape is empty"), and the labelled form read "the shape: the
         // shape is empty".
         Error $"{what} is empty -- a tree has at least one node (the single leaf is [0])"
-    | StaticEval.SVTuple entries ->
+    | StaticEval.SVCells entries ->
         entries |> List.fold (fun acc e ->
             acc |> Result.bind (fun ds -> entryOf e |> Result.map (fun d -> ds @ [d]))) (Ok [])
     | _ ->
@@ -334,7 +334,7 @@ let resolveRaggedLensSource (env: TypeEnv) (lengths: IRExpr) : RaggedLensSource 
         then Some (xs |> List.map Option.get) else None
     let ofStaticValue (sv: StaticEval.StaticValue) =
         match sv with
-        | StaticEval.SVTuple comps ->
+        | StaticEval.SVCells comps ->
             comps |> List.map (function StaticEval.SVInt v -> Some v | _ -> None) |> allInts
         | _ -> None
     // The checked value of a plain `let`. A negative entry resolves rather
@@ -517,6 +517,18 @@ let productFactors env factors : (TypeEnv * TypeExpr) list =
         | _ -> [(env, ty)]
     List.collect (expand env Set.empty) factors
 
+/// The labels of the STRING-valued EnumIdx a tag names (through `type A = P`
+/// aliases), in declaration (= ordinal) order.
+let textEnumLabelsOfTag (env: TypeEnv) (tag: string) : string list option =
+    let rec go (fuel: int) (t: string) =
+        if fuel <= 0 then None else
+        match Map.tryFind t env.TypeDefs with
+        | Some (TDIEnumIdx (_, _, values, _)) when not values.IsEmpty && EnumValue.allString values ->
+            Some (values |> List.choose (function EVString s -> Some s | _ -> None))
+        | Some (TDIAlias (IRTIdxTagged (_, IRefNamed t2))) when t2 <> t -> go (fuel - 1) t2
+        | _ -> None
+    go 16 tag
+
 let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
     match ty with
     | TyInt32 -> IRTScalar ETInt32
@@ -578,10 +590,13 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
     // the argument is Float64<second>". The annotation was not an error and not
     // meaningful either, which is the worst of the three options.
     | TyNamed (name, args) when isUnitCarryingTypeVarHead env name args ->
-        lowerTypeExpr env
-            (TyAbstractArray (TyNamed (name, args),
-                              { Kind = ExprKind.ExprLit (LitInt 0L); Span = noSpan },
-                              None))
+        (match unitOfTypeVarArgs env args with
+         | Some u -> IRTUnitAnnotated (env.Shared.Subst.LookupOrCreateTypeVar name, u)
+         | None ->
+             lowerTypeExpr env
+                 (TyAbstractArray (TyNamed (name, args),
+                                   { Kind = ExprKind.ExprLit (LitInt 0L); Span = noSpan },
+                                   None)))
 
     | TyNamed (name, args) ->
         // Helper: try to resolve a type arg as a unit annotation, then -- for
@@ -706,9 +721,9 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
                 raise (TypeErrorRaised (AmbiguousImport ("type", name, env.AmbiguousTypes[name]), None))
             | None ->
                 // If this name is in the type variable scope (introduced by T^k
-                // elsewhere in this declaration), bare T means T^0 (scalar).
+                // elsewhere in this declaration), it is that letter, of any rank.
                 if args.IsEmpty && env.Shared.Subst.IsTypeVar(name) then
-                    env.Shared.Subst.LookupOrCreateTypeVar(name, 0, env.Shared.Builder)
+                    env.Shared.Subst.LookupOrCreateTypeVar(name)
                 else
                     IRTNamed name  // Forward reference or external type
 
@@ -909,8 +924,9 @@ let rec lowerTypeExpr (env: TypeEnv) (ty: TypeExpr) : IRType =
     | TyVar (name, arityOpt) ->
         // Type variable with optional arity annotation.
         // T or T^0 = scalar type variable. T^k (k>0) = rank-k array type variable.
-        let arity = arityOpt |> Option.defaultValue 0
-        env.Shared.Subst.LookupOrCreateTypeVar(name, arity, env.Shared.Builder)
+        match arityOpt with
+        | Some arity -> env.Shared.Subst.LookupOrCreateTypeVar(name, arity, env.Shared.Builder)
+        | None -> env.Shared.Subst.LookupOrCreateTypeVar(name)
 
     // Index types as standalone type expressions denote VALUE TYPES, NOT
     // array types: an anonymous Idx<n> in value position is an int in [0,n)
@@ -1263,27 +1279,44 @@ and orbitIndexRecord env (id: IRId) (levels: (int * bool) list)
 ///   RUNTIME: a named variable of rank-1 tuple-element array type
 ///            (SkRuntime), mirroring the compound mask's deferred build.
 and resolveSparseKeysSource (env: TypeEnv) (keysExpr: Expr) : Result<SparseKeysSource * int, string> =
-    // a key held as a label's text is no position the key table can hold
+    // The key table holds positions, so a coordinate written as text is translated
+    // when the table is built, by the labels of the `EnumIdx` its type names.
+    let labelsOf (t: IRType) =
+        match t with
+        | IRTIdxTagged (IRTScalar ETString, IRefNamed tag) -> textEnumLabelsOfTag env tag |> Option.map (fun labels -> (tag, labels))
+        | _ -> None
+    let isCoordinate (t: IRType) =
+        match t with
+        | IRTNat _ | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> true
+        | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), _) -> true
+        | _ -> (labelsOf t).IsSome
+    let runtimeKeys (vi: VarInfo) (coordinates: IRType list) =
+        let labels = coordinates |> List.map labelsOf
+        Ok (SkRuntime (IRVar (vi.VarId, vi.Type), (if labels |> List.exists Option.isSome then labels else [])), coordinates.Length)
+    let unnamedTextHint = "Text is a key where its type names the `EnumIdx` it is a label of: `let keys: Array<(Nat<P>, Nat<P>) like Idx<n>> = ...`"
     let textKeyHint (ts: IRType list) =
         let isText t = match IR.stripUnits t with IRTScalar ETString | IRTIdxTagged (IRTScalar ETString, _) -> true | _ -> false
-        if ts |> List.exists isText then ". Text labels are not sparse keys: give the axis an integer `EnumIdx`, or keep the cells with a mask over it, `compound(dense, mask)`"
-        else ""
+        if ts |> List.exists isText then ". " + unnamedTextHint else ""
+    let staticTextHint (v: StaticEval.StaticValue) =
+        match v with
+        | StaticEval.SVString _ -> ". A static list names no `EnumIdx`. " + unnamedTextHint
+        | _ -> ""
     match evalStaticValueExpr env keysExpr with
     | Ok sv ->
         let decodeEntry (e: StaticEval.StaticValue) : Result<int64 list, string> =
             match e with
-            | StaticEval.SVTuple comps ->
+            | StaticEval.SVCells comps ->
                 comps |> List.fold (fun acc c ->
                     acc |> Result.bind (fun vs ->
                         match c with
                         | StaticEval.SVInt v when v >= 0L -> Ok (vs @ [v])
                         | StaticEval.SVInt v -> Error $"SparseIdx: key coordinates must be non-negative; got {v}"
-                        | other -> Error ($"SparseIdx: key tuple components must be Nat literals; got {StaticEval.ppStaticValue other}"))) (Ok [])
+                        | other -> Error ($"SparseIdx: key tuple components must be Nat literals; got {StaticEval.ppStaticValue other}{staticTextHint other}"))) (Ok [])
             | StaticEval.SVInt v when v >= 0L -> Ok [v]   // rank-1: bare Nat keys
             | StaticEval.SVInt v -> Error $"SparseIdx: key coordinates must be non-negative; got {v}"
-            | other -> Error ($"SparseIdx: keys must be a static list of Nat tuples; got element {StaticEval.ppStaticValue other}")
+            | other -> Error ($"SparseIdx: keys must be a static list of Nat tuples; got element {StaticEval.ppStaticValue other}{staticTextHint other}")
         (match sv with
-         | StaticEval.SVTuple elems when not elems.IsEmpty ->
+         | StaticEval.SVCells elems when not elems.IsEmpty ->
              elems |> List.fold (fun acc e ->
                  acc |> Result.bind (fun es -> decodeEntry e |> Result.map (fun d -> es @ [d]))) (Ok [])
          | other -> Error ($"SparseIdx: keys must be a non-empty static list of Nat tuples; got {StaticEval.ppStaticValue other}"))
@@ -1305,23 +1338,17 @@ and resolveSparseKeysSource (env: TypeEnv) (keysExpr: Expr) : Result<SparseKeysS
                    | ArrayElem arr when (arr.IndexTypes |> List.sumBy (_.Rank)) = 1 ->
                        (match arr.ElemType with
                         | IRTTuple ts when ts.Length >= 2 ->
-                            let natLike t =
-                                match t with
-                                | IRTNat _ | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> true
-                                | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), _) -> true
-                                | _ -> false
-                            if ts |> List.forall natLike then Ok (SkRuntime (IRVar (vi.VarId, vi.Type)), ts.Length)
+                            if ts |> List.forall isCoordinate then runtimeKeys vi ts
                             else Error (sprintf "SparseIdx<%s>: key tuple components must be Nat-valued; '%s' has element type %s%s" name name (ppIRType arr.ElemType) (textKeyHint ts))
-                        | IRTNat _ | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) ->
-                            Ok (SkRuntime (IRVar (vi.VarId, vi.Type)), 1)
+                        | t when isCoordinate t -> runtimeKeys vi [ t ]
                         | other ->
                             Error (sprintf "SparseIdx<%s>: keys must be a rank-1 array of Nat tuples (Array<(Nat, ...) like ...>); '%s' has element type %s%s" name name (ppIRType other) (textKeyHint [ other ])))
                    | ArrayElem _ ->
                        Error $"SparseIdx<{name}>: keys array must be rank 1 (one key tuple per entry)"
                    | other ->
                        Error (sprintf "SparseIdx<%s>: keys must be an array (Array<(Nat, ...) like ...>); '%s' has type %s" name name (ppIRType other)))
-              | None -> Ok (SkRuntime (lowerExtentExpr env keysExpr), 1))
-         | _ -> Ok (SkRuntime (lowerExtentExpr env keysExpr), 1))
+              | None -> Ok (SkRuntime (lowerExtentExpr env keysExpr, []), 1))
+         | _ -> Ok (SkRuntime (lowerExtentExpr env keysExpr, []), 1))
 
 and lowerIndexType env (_position: int) (ty: TypeExpr) : IRIndexType =
     let id = env.Shared.Builder.FreshId()
@@ -1741,18 +1768,6 @@ and lowerIndexTypeList (env: TypeEnv) (position: int) (ty: TypeExpr) : IRIndexTy
             [lowerIndexType env position ty]
     | _ -> [lowerIndexType env position ty]
 
-/// The labels of the STRING-valued EnumIdx a tag names (through `type A = P`
-/// aliases), in declaration (= ordinal) order.
-let textEnumLabelsOfTag (env: TypeEnv) (tag: string) : string list option =
-    let rec go (fuel: int) (t: string) =
-        if fuel <= 0 then None else
-        match Map.tryFind t env.TypeDefs with
-        | Some (TDIEnumIdx (_, _, values, _)) when not values.IsEmpty && EnumValue.allString values ->
-            Some (values |> List.choose (function EVString s -> Some s | _ -> None))
-        | Some (TDIAlias (IRTIdxTagged (_, IRefNamed t2))) when t2 <> t -> go (fuel - 1) t2
-        | _ -> None
-    go 16 tag
-
 /// What is wrong with the value list of an `EnumIdx<[...]>`, if anything: its values
 /// are integer literals, all of them, or text literals, all of them (gap G1001, the
 /// owner's ruling). Any other entry was dropped from the list without a word, so
@@ -1833,13 +1848,17 @@ let elemTypeForIterationIndex (env: TypeEnv) (idx: IRIndexType) : IRType =
 let isPlainDenseIx (ix: IRIndexType) : bool =
     ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1
 
+/// The name an axis carries, for co-iteration: a range `lo..hi`, stored or walked, carries the compiler's tag `__anon`,
+/// which says "no name", so it is an unnamed axis like that of an `Array<.. like Idx<3>>`.
+let private coIterName (ix: IRIndexType) : string option = ix.Tag |> Option.filter (fun t -> t <> "__anon")
+
 /// Structural agreement of two index records for co-iteration purposes.
 /// Compares shape-bearing fields only -- the nominal Id is EXCLUDED because
 /// every occurrence of an index type gets a fresh Id; two Array<F64 like
 /// Lat, Lon> annotations must agree.
 let indexRecordsAgree (a: IRIndexType) (b: IRIndexType) : bool =
     a.Rank = b.Rank && a.Symmetry = b.Symmetry && a.IxKind = b.IxKind
-    && a.Kind = b.Kind && a.Tag = b.Tag && extentsAgree a.Extent b.Extent
+    && a.Kind = b.Kind && coIterName a = coIterName b && extentsAgree a.Extent b.Extent
 
 /// Whole-shape agreement: same record count, records pairwise agree.
 let indexShapesAgree (xs: IRIndexType list) (ys: IRIndexType list) : bool =
@@ -1925,12 +1944,14 @@ let indexPackingCoIterable (a: IRIndexType) (b: IRIndexType) : bool =
 /// `type L = ck.index.lat; let w: Array<Float64 like L> = lats; w * lats`
 /// co-iterates (same axis, same tag), while the same shape across two
 /// diverged checkouts does not.
+///
+/// A range is unnamed too (coIterName): `zip(xs, 0..extents(xs))` numbers the cells of a named axis.
 let indexNamesCoIterable (a: IRIndexType) (b: IRIndexType) : bool =
-    match a.Tag, b.Tag with
+    match coIterName a, coIterName b with
     | Some x, Some y when isProviderAxisTag x && isProviderAxisTag y -> x = y
     | _ ->
         a.IxKind <> IxKPlain || b.IxKind <> IxKPlain
-        || (match a.Tag, b.Tag with
+        || (match coIterName a, coIterName b with
             | Some x, Some y -> x = y
             | _ -> true)
 
@@ -2210,7 +2231,7 @@ let haloSlotsOf (env: TypeEnv) (innerTy: TypeExpr) (offsetsExpr: Expr) : TypeRes
         let asInt = function StaticEval.SVInt n -> Some (int n) | _ -> None
         match sv with
         | StaticEval.SVInt n -> slotOfInts [int n] |> Result.map List.singleton
-        | StaticEval.SVTuple vs when not vs.IsEmpty ->
+        | StaticEval.SVCells vs when not vs.IsEmpty ->
             let flat = vs |> List.map asInt
             if List.forall Option.isSome flat then
                 // Flat form: one axis.
@@ -2220,7 +2241,7 @@ let haloSlotsOf (env: TypeEnv) (innerTy: TypeExpr) (offsetsExpr: Expr) : TypeRes
                 // each becomes one slot over the same inner index.
                 let perAxis =
                     vs |> List.map (function
-                        | StaticEval.SVTuple xs ->
+                        | StaticEval.SVCells xs ->
                             let os = xs |> List.map asInt
                             if List.forall Option.isSome os && not os.IsEmpty
                             then Some (os |> List.map Option.get) else None

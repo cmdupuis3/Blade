@@ -1,0 +1,16 @@
+// TEST: A Dead Pool Moved Into A Reassigned Array Is Not Reused Again
+// Gap G1071. `z` is dead after its line; the new `a` took its pool, and so did the
+// new `b`, since the value `a + b` is dead by its own name once `a` holds it. `f`
+// answered 60.0.
+type S = Array<Float64 like Idx<2>>
+function f(x: S) -> Float64 = {
+    let mut a: S = 2.0 * x
+    let mut b: S = 3.0 * x
+    let z = a * a
+    a = a + b
+    b = b * 10.0
+    a(0) + b(0)
+}
+let x0: S = [1.0, 2.0]
+let r = f(x0)
+// EXPECT: r = 35.0

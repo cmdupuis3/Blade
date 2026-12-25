@@ -1,0 +1,21 @@
+// TEST: Functions: arrays.any and arrays.all
+// Of an empty row, any is false and all is true.
+import arrays
+let xs: Array<Float64 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+let a = arrays.any(xs > 3.5)
+let b = arrays.any(xs > 4.5)
+let c = arrays.all(xs > 0.5)
+let d = arrays.all(xs > 1.5)
+let n = 0
+let none = method_for(0..n) <@> lambda(i) -> i > 0 |> compute
+let e = arrays.any(none)
+let f = arrays.all(none)
+let m: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 5.0], [2.0, 3.0]]
+let g = method_for(m) <@> lambda(row: Float64^1) -> arrays.any(row > 4.0) |> compute
+// EXPECT: a = true
+// EXPECT: b = false
+// EXPECT: c = true
+// EXPECT: d = false
+// EXPECT: e = false
+// EXPECT: f = true
+// EXPECT: g = [true, false]

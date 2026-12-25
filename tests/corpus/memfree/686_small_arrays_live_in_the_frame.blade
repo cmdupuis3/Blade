@@ -1,0 +1,88 @@
+// TEST: Small arrays of fixed shape live in the frame of the code that makes them
+// G685, card RV8, plan rule stack-cells. An array of at most 64 cells that one
+// scope makes and frees is no heap block, and a call writes its result into the
+// caller's frame. Every array below must keep cells of its own: two live at once,
+// one a trip, one a call, whatever its rank, cell type or unit.
+Unit meters
+type R = Idx<3>
+type C = Idx<4>
+type D = Idx<2>
+type Trip = Idx<6>
+type Big = Idx<65>
+type M = Array<Float64 like R, C>
+type V = Array<Float64 like R>
+
+let base: M = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]]
+
+function shifted(m: M, k: Float64) -> M = (range<R, C> <@> lambda(i, j) -> m(i, j) + k) |> compute
+function sums(m: M) -> V = (range<R> <@> lambda(i) -> reduce(m(i), (+))) |> compute
+// a local, a result of a call, and a result handed on by a second call
+function two_live(k: Float64) -> Float64 = {
+    let a = shifted(base, k)
+    let b = shifted(a, 10.0)
+    let s = sums(b)
+    100.0 * a(2, 3) + b(0, 0) + s(1)
+}
+// the returned array is the caller's: in the frame of `two_live`'s caller, or stored
+function named(k: Float64) -> V = {
+    let m = shifted(base, k)
+    let v = sums(m)
+    v
+}
+function handed(k: Float64) -> V = named(k + 1.0)
+// rank three, and cells of other types
+function cube(k: Int64) -> Int64 = {
+    let q = (range<D, R, C> <@> lambda(a, i, j) -> k * (100 * Int64(a) + 10 * Int64(i) + Int64(j))) |> compute
+    q(1, 2, 3) + reduce(q, (+), axes = 3)
+}
+function narrow(x: Float32) -> Float32 = {
+    let v = (range<C> <@> lambda(i) -> x * Float32(Int64(i))) |> compute
+    v(3) - v(1)
+}
+function lengths(x: Float64<meters>) -> Float64<meters> = {
+    let v = (range<R> <@> lambda(i) -> x * Float64(Int64(i) + 1)) |> compute
+    v(0) + v(2)
+}
+// 64 cells is the most; 65 stay on the heap
+function wide(k: Float64) -> Float64 = {
+    let v = (range<Big> <@> lambda(i) -> k + Float64(Int64(i))) |> compute
+    v(64) + v(0)
+}
+// a function that calls itself keeps its arrays on the heap
+function deep(n: Int64, k: Float64) -> Float64 = {
+    let v = (range<C> <@> lambda(i) -> k + Float64(Int64(i))) |> compute
+    if n == 0 then v(3) else deep(n - 1, v(1)) + v(0)
+}
+// a name given another array, and one a branch chooses
+function moved(n: Int64) -> Float64 = {
+    let mut a = (range<R> <@> lambda(i) -> Float64(Int64(i))) |> compute
+    let b = (range<R> <@> lambda(i) -> a(i) + 1.0) |> compute
+    a = b
+    let c = if n > 1 then sums(base) else a
+    a(2) * 100.0 + c(0)
+}
+let x1 = two_live(1.0)
+let x2 = named(1.0)
+let x3 = handed(1.0)
+let x4 = cube(2)
+let x5 = narrow(1.5)
+let x7 = lengths(2.0)
+let x8 = wide(0.5)
+let x9 = deep(3, 1.0)
+let y1 = moved(0)
+let y2 = moved(2)
+// a frame a trip, on every thread
+let per_trip = method_for(range<Trip>) <@> lambda(n) where omp(n: 1) -> two_live(Float64(n)) |> compute
+let rows = method_for(range<Trip>) <@> lambda(n) -> named(Float64(n)) |> compute
+// EXPECT: x1 = 1382.0
+// EXPECT: x2 = [14.0, 30.0, 46.0]
+// EXPECT: x3 = [18.0, 34.0, 50.0]
+// EXPECT: x4 = 3198
+// EXPECT: x5 = 3.0
+// EXPECT: x7 = 8.0
+// EXPECT: x8 = 65.0
+// EXPECT: x9 = 13.0
+// EXPECT: y1 = 301.0
+// EXPECT: y2 = 310.0
+// EXPECT: per_trip = [1277.0, 1382.0, 1487.0, 1592.0, 1697.0, 1802.0]
+// EXPECT: rows = [[10.0, 26.0, 42.0], [14.0, 30.0, 46.0], [18.0, 34.0, 50.0], [22.0, 38.0, 54.0], [26.0, 42.0, 58.0], [30.0, 46.0, 62.0]]

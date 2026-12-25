@@ -1,0 +1,6 @@
+// TEST: Math inv: a singular matrix has no inverse (aborts)
+// ABORT: error[BL8007]
+// Row 1 is twice row 0: the factorization finds an exactly-zero pivot.
+import math as m
+let A: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [2.0, 4.0]]
+let V = m.inv(A)

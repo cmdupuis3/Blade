@@ -1,0 +1,12 @@
+// TEST: Differentiating A Subset With A Run-Time Bound Is Refused (rejects)
+// The reverse sweep sizes the cotangent of `w` from the bounds. The subset is refused undifferentiated too
+// (stack-join/030); the derivative is judged first.
+// ERROR: BL5500
+// ERROR-CONTAINS: whose shape is not statically known here
+import ad
+function loss(p: Array<Float64 like Idx<4>>, k: Int64) -> Float64 = {
+    let w = subset(p, 0, 0..k)
+    w(0) * w(1)
+}
+let mut g = Float64([0.0, 0.0, 0.0, 0.0])
+let l = ad.grad(loss)(Float64([1.0, 2.0, 3.0, 4.0]), 2, g)

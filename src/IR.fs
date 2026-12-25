@@ -263,6 +263,8 @@ type IRExpr =
     | IRShift of array: IRExpr * dim: int * offset: IRExpr * boundary: BoundaryMode
     | IRDiag of array: IRExpr
     | IRJoin of arrays: IRExpr list * dim: int
+    /// subset(A, d, lo..hi): an eager COPY of `length` positions of axis `dim`, from `start` on
+    | IRSubset of array: IRExpr * dim: int * start: int64 * length: int64
     | IRRange of IRIndexTypeG<IRExpr> list * offset: IRExpr option
     | IRVirtualReverse of IRIndexTypeG<IRExpr>
     // halo<CompoundIdx<m>> window read w(o): the COORDINATE of the present
@@ -659,10 +661,12 @@ and AlignSpec = {
 /// The key source of an IRSparseKeys extent (see that case's doc). SkStatic
 /// carries the compile-time-folded entry list (outer = keys in given order,
 /// inner = one tuple's coordinates); SkRuntime references the runtime keys
-/// array expression.
+/// array expression. Its `labels` say how a coordinate held as TEXT becomes a
+/// position: per coordinate, the `EnumIdx` it is a value of and that type's labels
+/// in position order, None for a coordinate that is an integer; [] when all are.
 and SparseKeysSource =
     | SkStatic of entries: int64 list list
-    | SkRuntime of keys: IRExpr
+    | SkRuntime of keys: IRExpr * labels: (string * string list) option list
     /// Enumerable constrained domain (docs/plans/structural/06): the keys are
     /// the solutions of a static struct's linear constraints, enumerated in
     /// closed form at RUN time (the C++ key builder) and at compile time
@@ -1241,6 +1245,21 @@ let (|ArrayElem|_|) (ty: IRType) =
             ValueNone
     | _ -> ValueNone
 
+/// A stored array whose cells turned out to be arrays is one array of both axes (`A(i, j)` is `A(i)(j)`):
+/// `function f(x) = [x, x]` called with a row returns a matrix. Written nested, its cells were read as pointers.
+let flattenArrayCells (at: IRArrayType) : IRArrayType =
+    match at.ElemType with
+    | ArrayElem cell when not at.IsVirtual -> { at with IndexTypes = at.IndexTypes @ cell.IndexTypes; ElemType = cell.ElemType }
+    | _ -> at
+
+/// flattenArrayCells of an arrow whose result a substitution just settled.
+let flattenArrayArrow (ty: IRType) : IRType =
+    match ty with
+    | ArrayElem ({ ElemType = ArrayElem _; IsVirtual = false } as at) ->
+        let at = flattenArrayCells at
+        IRTArrow (at.IndexTypes |> List.map SIdx, at.ElemType, at.Identity)
+    | _ -> ty
+
 /// Largest number of cells `zeroValueOf` spells out for an array-typed
 /// component (a struct field, a tuple component, an array element of a zero):
 /// the zero is an explicit array literal, one IR node per cell, so a large
@@ -1451,7 +1470,7 @@ let coordinateTags (ix: IRIndexType) : string option list =
     match ix.Extent with
     | _ when ix.Tag |> Option.exists (fun t -> t.StartsWith haloWinTagPrefix) -> List.replicate k ix.Tag
     | IRSparseKeys (SkDomain p) -> p.Levels |> List.map (_.Axis)
-    | IRSparseKeys (SkRuntime (IRVar (_, ArrayElem keys))) ->
+    | IRSparseKeys (SkRuntime (IRVar (_, ArrayElem keys), _)) ->
         let axis t = match t with IRTIdxTagged (_, IRefNamed n) -> Some n | _ -> None
         named (match keys.ElemType with IRTTuple ts -> ts |> List.map axis | t -> [ axis t ])
     | IRSparseKeys _ -> List.replicate k None
@@ -1483,6 +1502,14 @@ let isKeyCoordinate (ix: IRIndexType) : bool =
 /// record's extent stays: the lookup, not a bound, says which keys exist.
 let coordinateRecords (ix: IRIndexType) : IRIndexType list =
     coordinateTags ix |> List.map (fun tag -> { ix with Rank = 1; IxKind = IxKPlain; Symmetry = SymNone; Tag = tag })
+
+/// The block of a compound's or sparse array's cell is one run over PLAIN trailing
+/// axes. A packed symmetric group stores fewer cells than its extents say, so the
+/// copy into the compact buffer took other cells (B(2, 1, 0) read 8.0, right 10.0).
+let packedTrailingRefusal (builder: string) (trailing: IRIndexType list) : string option =
+    trailing |> List.tryFindIndex (fun ix -> ix.Symmetry <> SymNone && ix.Rank >= 2)
+    |> Option.map (fun k ->
+        $"{builder}: trailing axis {k + 1} of the array is a packed symmetric group, and a kept cell's block holds plain axes only. Store the array with that group's axes dense first: `decompact(A, d)`")
 
 /// The view transform behind `load_compound(var, mask)`: replace a
 /// variable's dimensions with a single CompoundIdx whose presence mask is
@@ -1551,7 +1578,9 @@ let compoundViewType (freshId: IRId) (varArr: IRArrayType) (maskArr: IRArrayType
             // Trailing regular dims: the variable's dimensions after the masked
             // prefix. Empty in the all-dims case (scalar Compound<T, RANK>).
             let trailing = varArr.IndexTypes |> List.skip maskRank
-            Ok (mkArrayArrow (compoundIdx :: trailing) varArr.ElemType varArr.Identity)
+            match packedTrailingRefusal "compound(dense, mask)" trailing with
+            | Some refusal -> Error refusal
+            | None -> Ok (mkArrayArrow (compoundIdx :: trailing) varArr.ElemType varArr.Identity)
 
 // Type-pattern matching (concrete + abstract) -- shared by the type-structure
 // test harness and the language server's "type of expression" queries.
@@ -1842,6 +1871,15 @@ let dropElemUnits (ty: IRType) : IRType =
         IRTArrow (slots, stripUnits result, identity)
     | bare -> bare
 
+/// A type that is still a variable, bare or under an OPEN unit (UnitSig.Open): `r` and `r * w` for a parameter `r`
+/// that no use has given a shape. What `r * w` is asked to be, `r` is.
+[<return: Struct>]
+let (|OpenVar|_|) (ty: IRType) : int voption =
+    match ty with
+    | IRTInfer v -> ValueSome v
+    | IRTUnitAnnotated (IRTInfer v, u) when u.Open -> ValueSome v
+    | _ -> ValueNone
+
 /// A type with every OPEN unit in it (UnitSig.Open) taken off.
 let rec dropOpenUnits (ty: IRType) : IRType =
     match ty with
@@ -2113,6 +2151,8 @@ type DerivedKind =
     | RealCounterpart
     /// the element of the array the source is
     | ElementOf
+    /// The element of an array, or a scalar as it is: the cell a letter names (`T^0`) beside its rank-free `T`.
+    | CellOf
 
 type IRModule = {
     Name: string
@@ -2180,6 +2220,11 @@ type IRModule = {
     /// selection naming one is refused as a FUNCTION, not as a name the
     /// program never bound. Empty until that pass runs.
     FunctionAliasNames: Set<string>
+    /// The bindings of `let static` tuples and arrays (a spec table, a tree's shape),
+    /// which are compile-time data: they print only where `--print` names them. One that
+    /// reads a type (`let static e = extents(xs)`), and so has its value from the check
+    /// on, prints like any `let`.
+    StaticTables: Set<IRId>
 }
 
 /// IR Program
@@ -2737,6 +2782,7 @@ let (|ExprShape|) (expr: IRExpr) : IRExpr list * (IRExpr list -> IRExpr) =
     | IRCompute e -> [e], (function [e'] -> IRCompute e' | _ -> badChildren "IRCompute")
     | IRReynolds (e, anti) -> [e], (function [e'] -> IRReynolds (e', anti) | _ -> badChildren "IRReynolds")
     | IRTranspose (e, d1, d2) -> [e], (function [e'] -> IRTranspose (e', d1, d2) | _ -> badChildren "IRTranspose")
+    | IRSubset (e, d, lo, n) -> [e], (function [e'] -> IRSubset (e', d, lo, n) | _ -> badChildren "IRSubset")
     | IRDecompact (e, d) -> [e], (function [e'] -> IRDecompact (e', d) | _ -> badChildren "IRDecompact")
     | IREigh e -> [e], (function [e'] -> IREigh e' | _ -> badChildren "IREigh")
     | IRSolve (a, b) -> [a; b], (function [a'; b'] -> IRSolve (a', b') | _ -> badChildren "IRSolve")
@@ -2752,7 +2798,7 @@ let (|ExprShape|) (expr: IRExpr) : IRExpr list * (IRExpr list -> IRExpr) =
     | IRRaggedLookup e -> [e], (function [e'] -> IRRaggedLookup e' | _ -> badChildren "IRRaggedLookup")
     | IRCompoundMask (e, axes) -> [e], (function [e'] -> IRCompoundMask (e', axes) | _ -> badChildren "IRCompoundMask")
     | IRCompoundProject (e, plen, axes) -> [e], (function [e'] -> IRCompoundProject (e', plen, axes) | _ -> badChildren "IRCompoundProject")
-    | IRSparseKeys (SkRuntime e) -> [e], (function [e'] -> IRSparseKeys (SkRuntime e') | _ -> badChildren "IRSparseKeys")
+    | IRSparseKeys (SkRuntime (e, labels)) -> [e], (function [e'] -> IRSparseKeys (SkRuntime (e', labels)) | _ -> badChildren "IRSparseKeys")
     | IRSparseKeys (SkStatic _) -> [], (function [] -> expr | _ -> badChildren "IRSparseKeys")   // baked entries: no child exprs
     | IRSparseKeys (SkDomain _) -> [], (function [] -> expr | _ -> badChildren "IRSparseKeys")   // a plan: data, no child exprs
     // The level list is compile-time data, never an expression; the BASE extent
@@ -3180,7 +3226,7 @@ let irNodeMayAbort (e: IRExpr) : bool =
     | IRSolve _ | IREigh _ | IRLu _ | IRLuSolve _ -> true
     // -- array-level forms: runtime extent agreement / unaudited ------------
     | IRCompute _ | IRApplyCombinator _ | IRComposeApply _ -> true
-    | IRZip _ | IRAlign _ | IRStack _ | IRJoin _ | IRShift _ | IRReverse _ | IRDiag _
+    | IRZip _ | IRAlign _ | IRStack _ | IRJoin _ | IRSubset _ | IRShift _ | IRReverse _ | IRDiag _
     | IRTranspose _ | IRDecompact _ | IRGram _ | IRGramApply _ | IRMatmul _ -> true
     | IRMask _ | IRIntersect _ | IRUnion _ | IRUnique _ | IRSort _ -> true
     | IRGroupBy _ | IRGroupKeys _ | IRGroupBucket _ | IRGroupSizes _
@@ -3237,13 +3283,10 @@ let sparseMapOwnsIndex (info: ApplyInfo) : bool =
 /// what a callee hands back) says no.
 ///
 /// Deliberately NOT fresh, against a naive reading of "fresh-pool producer":
-///   * IRChoice / IRFallback / IRGuard / IRComposeMeth -- their results BORROW an
-///     operand's `.extents` pointer, so an escaping result must pin its operands.
-///   * IRSequence / IRReplicate -- the emitter DOES now give the result its own
-///     dense pool (a per-child copy nest, like stack), so these could become
-///     fresh; they are held out because the emitter still does not register
-///     that pool for freeing, and a barrier here would stop propagation to
-///     children the frees do reach. Flip both together, never just this one.
+///   * IRChoice / IRFallback / IRGuard / IRSequence -- uncomputed forms. The C++ lane
+///     computes one into a pool of its own under a table of its own and says so itself
+///     (CodeGenExprSupport.forcedChoiceOwnsItsPool); the planner has no use for them.
+///   * IRComposeMeth / IRReplicate -- not worth proving.
 ///   * IRParallel / IRFusion / IRFunctorMap / IRZip -- deferred forms whose
 ///     forcing shape depends on whether the leaf is a computation or a concrete
 ///     array; not worth proving.
@@ -3277,7 +3320,7 @@ let rec isFreshPoolFormWith (appFresh: IRExpr -> bool) (e: IRExpr) : bool =
     // freed). Leaks, never frees early.
     | IRMask (IRVar (_, ArrayElem a), _) when a.IndexTypes |> List.exists (fun ix -> ix.IxKind = IxKCompound) -> false
     | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _ -> true
-    | IRTranspose _ | IRDecompact _ | IRStack _ | IRJoin _ | IRGram _ | IRGramApply _ | IRMatmul _ -> true
+    | IRTranspose _ | IRDecompact _ | IRStack _ | IRJoin _ | IRSubset _ | IRGram _ | IRGramApply _ | IRMatmul _ -> true
     // eigh / lu: BOTH pools each produces are fresh (`allocate<>` under derived
     // names) with their own extents tables; lu_solve / solve: x is a fresh pool
     // (b's values are COPIED in, not aliased). None borrows an operand.
@@ -3393,7 +3436,8 @@ let rec substTypeInIRType (bindings: Map<int, IRType>) (ty: IRType) : IRType =
             | SIdx idx -> SIdx idx
             | SIdxVirt idx -> SIdxVirt idx   // IRIndexType has no IRType members; opaque
             | SVal ty -> SVal (substTypeInIRType bindings ty)
-        IRTArrow (slots |> List.map substSlot, substTypeInIRType bindings result, identity)
+        let settled = IRTArrow (slots |> List.map substSlot, substTypeInIRType bindings result, identity)
+        if result.IsIRTArrow then settled else flattenArrayArrow settled
     | _ -> ty
 
 /// Substitute IRVar references throughout an expression tree: each
@@ -3408,45 +3452,47 @@ let substituteIRVars (mapping: Map<IRId, IRExpr>) (expr: IRExpr) : IRExpr =
         | IRVar (id, _) when Map.containsKey id mapping -> Map.find id mapping
         | _ -> e) expr
 
-/// Substitute types in an IRExpr at all type-bearing positions. Uses
-/// mapIRExpr for structural traversal; the per-node callback only updates
-/// fields that carry types directly (IRVar.ty, IRApp.retType, etc.).
-let substTypeInIRExpr (bindings: Map<int, IRType>) (expr: IRExpr) : IRExpr =
+/// Substitute types at one node's own type-bearing positions (IRVar.ty,
+/// IRApp.retType, etc.). The types in the extents a node carries are reached
+/// by the walk that applies this one (IRMono.substTypes).
+let substTypesAtNode (bindings: Map<int, IRType>) (e: IRExpr) : IRExpr =
     let st = substTypeInIRType bindings
-    let substInNode e =
-        match e with
-        | IRVar (id, ty) -> IRVar (id, st ty)
-        | IRParam (n, i, ty) -> IRParam (n, i, st ty)
-        | IRZero ty -> IRZero (st ty)
-        | IRUnseededSeed (b, ty, r) -> IRUnseededSeed (b, st ty, r)
-        | IRUninit ty -> IRUninit (st ty)
-        | IRAppAt (fn, args, retType, loc) -> IRAppAt (fn, args, st retType, loc)
-        | IRArrayLit (elems, aty) ->
-            IRArrayLit (elems, { aty with ElemType = st aty.ElemType })
-        | IRMethodFor info ->
-            IRMethodFor { info with
-                            ArrayTypes = info.ArrayTypes
-                                         |> List.map (fun aty -> { aty with ElemType = st aty.ElemType }) }
-        | IRApplyCombinator info ->
-            // ArrayTypes (ElemType may be a type variable referencing the
-            // surrounding function's T) and OutputType (the deduced
-            // result-array type, often sharing that T) must be substituted
-            // in lockstep with the rest of the tree; skipping them leaves
-            // stale IRTInfer in spec bodies, which the IR validator flags.
-            IRApplyCombinator { info with
-                                  ArrayTypes = info.ArrayTypes
-                                               |> List.map (fun aty ->
-                                                    { aty with ElemType = st aty.ElemType })
-                                  OutputType = st info.OutputType }
-        | IRComposeApply info ->
-            // ComposeApplyInfo carries only OutputType as a type-bearing
-            // field. The composition's leaves (IRObjectFor entries with
-            // their own kernels) carry their own type metadata that the
-            // generic walk reaches via the Composition / InputArrays
-            // descent.
-            IRComposeApply { info with OutputType = st info.OutputType }
-        | _ -> e
-    mapIRExpr substInNode expr
+    match e with
+    | IRVar (id, ty) -> IRVar (id, st ty)
+    | IRParam (n, i, ty) -> IRParam (n, i, st ty)
+    | IRZero ty -> IRZero (st ty)
+    | IRUnseededSeed (b, ty, r) -> IRUnseededSeed (b, st ty, r)
+    | IRUninit ty -> IRUninit (st ty)
+    | IRAppAt (fn, args, retType, loc) -> IRAppAt (fn, args, st retType, loc)
+    | IRArrayLit (elems, aty) ->
+        IRArrayLit (elems, flattenArrayCells { aty with ElemType = st aty.ElemType })
+    | IRMethodFor info ->
+        IRMethodFor { info with
+                        ArrayTypes = info.ArrayTypes
+                                     |> List.map (fun aty -> { aty with ElemType = st aty.ElemType }) }
+    | IRApplyCombinator info ->
+        // ArrayTypes (ElemType may be a type variable referencing the
+        // surrounding function's T) and OutputType (the deduced
+        // result-array type, often sharing that T) must be substituted
+        // in lockstep with the rest of the tree; skipping them leaves
+        // stale IRTInfer in spec bodies, which the IR validator flags.
+        IRApplyCombinator { info with
+                              ArrayTypes = info.ArrayTypes
+                                           |> List.map (fun aty ->
+                                                { aty with ElemType = st aty.ElemType })
+                              OutputType = st info.OutputType }
+    | IRComposeApply info ->
+        // ComposeApplyInfo carries only OutputType as a type-bearing
+        // field. The composition's leaves (IRObjectFor entries with
+        // their own kernels) carry their own type metadata that the
+        // generic walk reaches via the Composition / InputArrays
+        // descent.
+        IRComposeApply { info with OutputType = st info.OutputType }
+    | _ -> e
+
+/// `substTypesAtNode` over an expression tree (extents are left alone).
+let substTypeInIRExpr (bindings: Map<int, IRType>) (expr: IRExpr) : IRExpr =
+    mapIRExpr (substTypesAtNode bindings) expr
 
 /// Types carried directly on a node -- no reconstruction, no environment.
 /// The shared first tier of the canonical typing (audit section 2.2): the first
@@ -3782,6 +3828,18 @@ let classifyCompoundIndexTuple (k: int) (coords: IRExpr list) : CompoundIndexFor
 let private unreachableTyping (family: string) (expr: IRExpr) : 'a =
     Blade.Failure.internalError "IR typing" $"typeOf: family pattern {family} no longer covers {(expr.GetType().Name)} -- coverage arm and family out of sync"
 
+/// The type of `subset(A, d, lo..hi)`: A's, with axis `dim` an unnamed one of the literal `length`, and an
+/// array of its own (TypeCheck's inferSubset adds a fresh id).
+let subsetArrayType (at: IRArrayTypeG<IRExpr>) (dim: int) (length: int64) : IRArrayTypeG<IRExpr> =
+    { at with
+        IndexTypes = at.IndexTypes |> List.mapi (fun d ix -> if d = dim then { ix with Extent = IRLit (IRLitInt length); Tag = None } else ix)
+        IsVirtual = false
+        Identity = None }
+
+/// The run-time refusal of a subset past the end of its axis, one text for every lane.
+let subsetPastEnd (dim: int) (start: int64) (length: int64) : string =
+    $"subset out of bounds: axis {dim} has no position {start + length - 1L} for the range {start}..{start + length}"
+
 /// The canonical expression type reconstruction. See the section comment
 /// above for how this relates to exprTypeIfKnown and CodeGen.inferExprType.
 let rec typeOf (expr: IRExpr) : IRType =
@@ -4002,11 +4060,10 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
                   // Array elements: prepend sequence dimension
                   let seqIdx = { Id = 0; Rank = 1; Extent = IRLit (IRLitInt (int64 exprs.Length)); Symmetry = SymNone; Tag = Some "__seq"; IxKind = IxKSeq; Kind = SDimension; Dependencies = [] }
                   mkArrayLike { arr with IndexTypes = seqIdx :: arr.IndexTypes }
-              | IRTScalar et ->
-                  // Scalar elements: simple array
+              | _ ->
+                  // Cells of any other type (a scalar, one with a unit, a label's ordinal)
                   let seqIdx = { Id = 0; Rank = 1; Extent = IRLit (IRLitInt (int64 exprs.Length)); Symmetry = SymNone; Tag = Some "__seq"; IxKind = IxKSeq; Kind = SDimension; Dependencies = [] }
-                  mkArrayArrow [seqIdx] (IRTScalar et) None
-              | _ -> elemType))
+                  mkArrayArrow [seqIdx] elemType None))
     | IRAssignAt _ -> IRTUnit
     | IRForRange _ -> IRTUnit
     | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _ -> IRTUnit
@@ -4123,6 +4180,11 @@ and private typeOfReconstruct (expr: IRExpr) : IRType =
                     else ix)
             mkArrayLike { a with IndexTypes = swapped }
          | t -> t)
+    | IRSubset (arr, dim, _, length) ->
+        // (the rule of TypeCheck's inferSubset: axis `dim` becomes an unnamed one of the literal length)
+        (match typeOf arr with
+         | ArrayElem a when dim >= 0 && dim < a.IndexTypes.Length -> mkArrayLike (subsetArrayType a dim length)
+         | _ -> IRTUnit)
     | IRDecompact (arr, d) ->
         // Split the compact slot containing dim d: left-remainder / extracted
         // Idx / right-remainder. Shape only (codegen reads arity/symmetry off
@@ -4682,6 +4744,14 @@ let rec exprTypeIfKnown (expr: IRExpr) : IRType option =
                  at.IndexTypes |> List.mapi (fun i ix ->
                      if i = d1 then at.IndexTypes[d2] elif i = d2 then at.IndexTypes[d1] else ix)
              Some (mkArrayLike { at with IndexTypes = swapped; Identity = None })
+         | _ -> None)
+    // a SUBSET written inline, `f(subset(v, 0, 1..3))`: the transpose's rule, for the same reason
+    | IRSubset (a, dim, _, length) ->
+        (match exprTypeIfKnown a with
+         | Some (ArrayElem at)
+             when not at.IsVirtual && dim >= 0 && dim < at.IndexTypes.Length
+                  && at.IndexTypes |> List.forall (fun ix -> ix.Rank <= 1 && ix.Symmetry = SymNone && ix.IxKind = IxKPlain) ->
+             Some (mkArrayLike (subsetArrayType at dim length))
          | _ -> None)
     // SET OPERATIONS written inline -- `center(intersect(x, [2.0, 6.0]))` --
     // carry no type, so the call site taught its generic callee nothing and

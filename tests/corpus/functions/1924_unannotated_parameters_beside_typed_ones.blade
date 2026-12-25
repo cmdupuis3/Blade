@@ -1,0 +1,22 @@
+// TEST: an unannotated parameter co-iterated with a typed one, a zip bound to a name, a lambda that indexes
+// Gaps G948 (a), (b) and G1002: BL9002. They run since a generic declaration is
+// instantiated at each use (G538); pinned here.
+function p(a: Array<Float64 like Idx<2>>, b) = a * b
+function q(a: T^1, b: U^1) = {
+    let z = zip(a, b)
+    method_for(z) <@> lambda(x, y) -> x * y |> compute
+}
+function f(x: T^1) = {
+    let g = lambda(y) -> y(0) + y(1)
+    g(x)
+}
+let u: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let v: Array<Float64 like Idx<2>> = [3.0, 4.0]
+let r1 = p(u, v)
+let r2 = q(u, v)
+let r3 = f(u)
+let r4 = f([3, 4])
+// EXPECT: r1 = [3.0, 8.0]
+// EXPECT: r2 = [3.0, 8.0]
+// EXPECT: r3 = 3.0
+// EXPECT: r4 = 7

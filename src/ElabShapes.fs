@@ -357,7 +357,7 @@ let computedAxes (aliases: Map<string, TypeExpr>) (statics: StaticEnv) (shadowed
                     Some (n - (hi - lo))
             match staticIn statics shadowed offsetsExpr with
             | Some (SVInt v) -> shrunk [int v] |> Option.map List.singleton
-            | Some (SVTuple vs) when not vs.IsEmpty ->
+            | Some (SVCells vs) when not vs.IsEmpty ->
                 let flat = vs |> List.map asInt
                 if List.forall Option.isSome flat then
                     // Flat form: one axis.
@@ -366,7 +366,7 @@ let computedAxes (aliases: Map<string, TypeExpr>) (statics: StaticEnv) (shadowed
                     // Nested per-axis form: every entry a non-empty int array.
                     let perAxis =
                         vs |> List.map (function
-                            | SVTuple xs ->
+                            | SVCells xs ->
                                 let os = xs |> List.map asInt
                                 if List.forall Option.isSome os && not os.IsEmpty
                                 then shrunk (os |> List.map Option.get) else None
@@ -800,8 +800,8 @@ let rec moduleEnvWith (modules: ModuleDecl list) (depth: int) (decls: Located<De
         match staticsOpt with
         | Some s -> s
         | None ->
-            match resolveModuleStatics modules decls with
-            | Ok (s, _) -> s
+            match elaborationStatics modules decls with
+            | Ok s -> s
             | Error _ -> (match resolveStatics [] with Ok (s, _) -> s | Error e -> Blade.Failure.internalError "elaborator shapes" $"the statics of an empty program do not resolve: {e}")
     // Top-level value binders, by name: the binding and the pattern position it sits at.
     let valueDecls =
@@ -903,6 +903,87 @@ let rec moduleEnvWith (modules: ModuleDecl list) (depth: int) (decls: Located<De
           Modules = moduleAliases }
     self.Value <- Some env
     env
+
+/// The type-level reads of a static (`rank(xs)`, `extents(xs)[0]`, formalism 5.4), answered from the shapes this module
+/// knows. The checker folds the same static again from the types and judges the program; what has no shape here stays
+/// unfolded, as it was.
+and private shapeReader (env: Env) : StaticTypeReader =
+    let unknown = Error "Static evaluation: the elaborators know no static shape of it"
+    // Each axis: how many coordinates it takes, and its length.
+    let axisOf (ty: TypeExpr) (extent: int option) : (int * int option) option =
+        match resolveTop env.Aliases ty with
+        | TyIdx _ | TyNamed _ -> Some (1, extent)
+        | TySymIdx (r, SymBaseExtent _) | TyAntisymIdx (r, SymBaseExtent _) -> Some (r, None)
+        | TyHermitianIdx _ -> Some (2, None)
+        | _ -> None
+    let axes (fold: StaticEnv) (e: Expr) : (int * int option) list option =
+        match e.Kind with
+        | ExprKind.ExprVar n when fold.RuntimeLocals.ContainsKey n ->
+            match fold.RuntimeLocals[n].Type with
+            | Blade.IR.ArrayElem at ->
+                Some (at.IndexTypes |> List.map (fun ix ->
+                    ix.Rank, (match ix.Extent with Blade.IR.IRLit (Blade.IR.IRLitInt n) -> Some (int n) | _ -> None)))
+            | _ -> Some []
+        | _ when fold.InCallee || not (Set.isEmpty (Set.intersect fold.Locals (collectFreeNames e))) -> None
+        | _ ->
+            match shapeOf env Map.empty e with
+            | Ok VScalar -> Some []
+            | Ok (VArray s) ->
+                let scalarCells =
+                    match s.Elem with
+                    | ElemDeclared t | ElemDefault (t, _) -> isScalarElem env.Aliases t
+                    | ElemUnknown _ | ElemComputed _ -> false
+                let known = List.map2 axisOf s.Idxs s.Extents
+                if scalarCells && known |> List.forall Option.isSome then Some (known |> List.map Option.get) else None
+            | _ -> None
+    { Rank = fun fold e ->
+        match axes fold e with
+        | Some ixs -> Ok (ixs |> List.sumBy (fst >> int64))
+        | None -> unknown
+      Extents = fun fold axis e ->
+        let lengths (ixs: (int * int option) list) =
+            if ixs |> List.forall (snd >> Option.isSome) then Ok (ixs |> List.map (fun (_, n) -> int64 n.Value)) else unknown
+        match axes fold e, axis with
+        | Some ixs, None when not ixs.IsEmpty -> lengths ixs
+        | Some ixs, Some k when k >= 0 && k < ixs.Length && ixs.Length > 1 -> lengths [ ixs[k] ]
+        | _ -> unknown
+      Argument = fun fold e ->
+        match axes fold e with
+        | None -> unknown
+        | Some ixs ->
+            let index (rank: int, extent: int option) : Blade.IR.IRIndexType =
+                { Id = 0; Rank = rank; Extent = (match extent with Some n -> Blade.IR.IRLit (Blade.IR.IRLitInt (int64 n)) | None -> Blade.IR.IRParam ("?", 0, Blade.Types.IRTNat None))
+                  Symmetry = Blade.Types.SymNone; Tag = None; IxKind = Blade.Types.IxKPlain; Kind = Blade.Types.SDimension; Dependencies = [] }
+            // (its element is not read: `rank` and `extents` are the only questions)
+            let elem = Blade.Types.IRTScalar Blade.Types.ETFloat64
+            let ty = if ixs.IsEmpty then elem else Blade.IR.mkArrayLike { ElemType = elem; IndexTypes = List.map index ixs; IsVirtual = false; Identity = None }
+            Ok { Type = ty; Arity = None }
+      Call = fun _ _ -> Ok () }
+
+/// The statics of `decls` that did not fold, folded again with the shapes known here to answer the reads of a type
+/// (`rank(xs)`, or a static function applied to `xs`), in declaration order.
+and private settleByShapes (modules: ModuleDecl list) (decls: Located<Decl> list) (statics: StaticEnv, failures: StaticFailure list)
+    : StaticEnv * StaticFailure list =
+    if failures |> List.forall _.Misfit.IsSome then (statics, failures)
+    else
+        decls |> List.fold (fun (known: StaticEnv, left: StaticFailure list) d ->
+            match d.Value with
+            | DeclStatic b when left |> List.exists (fun f -> f.Span = d.Span && f.Misfit.IsNone) ->
+                let env = moduleEnvWith modules 0 decls (Some known) (fun _ -> None)
+                (match settleStatic { known with TypeReads = Some (shapeReader env) } b d.Span with
+                 | Ok more -> { more with TypeReads = None }, left |> List.filter (fun f -> f.Span <> d.Span)
+                 | Error _ -> (known, left))
+            | _ -> (known, left)) (statics, failures)
+
+/// The statics of one module of a program that is being elaborated: `StaticEval.resolveModuleStaticsWith`, and with them the
+/// ones that read the type of a value whose shape is known before the check (gap G864). A static that does not fold is
+/// the type checker's to report.
+and elaborationStatics (modules: ModuleDecl list) (decls: Located<Decl> list) : Result<StaticEnv, string> =
+    resolveStaticsByShapes modules decls |> Result.map fst
+
+/// `elaborationStatics` with the statics that did not fold (Unfold.StaticsOf).
+and resolveStaticsByShapes (modules: ModuleDecl list) (decls: Located<Decl> list) : Result<StaticEnv * StaticFailure list, string> =
+    resolveModuleStaticsWith (settleByShapes modules) modules decls
 
 /// The shape environment of a module: `modules` is the program's module list (for imported bindings), `decls` the
 /// module's declarations as the running pass sees them, `gen` the pass's own generated routines.
@@ -1106,6 +1187,7 @@ let rec rewriteOps (st: GenState) (env: Env) (aliases: Set<string>) (elab: ElabO
     | ExprKind.ExprGroupBucket g -> r g |> Result.map (fun g' -> inheritSpan e (ExprGroupBucket g'))
     | ExprKind.ExprAlign (es, spec) -> rList es |> Result.map (fun es' -> inheritSpan e (ExprAlign (es', spec)))
     | ExprKind.ExprJoin (es, d) -> rList es |> Result.map (fun es' -> inheritSpan e (ExprJoin (es', d)))
+    | ExprKind.ExprSubset (a, d, rng) -> r a |> Result.bind (fun a' -> r rng |> Result.map (fun g -> inheritSpan e (ExprSubset (a', d, g))))
     | ExprKind.ExprTupleIndex (t, i) ->
         r t |> Result.bind (fun t' -> r i |> Result.map (fun i' -> inheritSpan e (ExprTupleIndex (t', i'))))
     | ExprKind.ExprGuard (c, b) ->
@@ -1181,9 +1263,9 @@ let private expandDomainModule (path: string) (prefix: string) (elab: ElabOpFn) 
         let isOwnImport (d: Located<Decl>) = match d.Value with DeclImport ([ p ], _) -> p = path | _ -> false
         let declsNoImport = decls |> List.filter (not << isOwnImport)
         // Fold failures are the type checker's to report; elaboration only needs the successfully folded environment.
-        match resolveModuleStatics modules declsNoImport with
+        match elaborationStatics modules declsNoImport with
         | Error e -> Error $"{path} elaboration: static resolution failed: {e}"
-        | Ok (statics, _) ->
+        | Ok statics ->
             let st = newGenState prefix
             let env = moduleEnv modules decls statics (genLookup st)
             // A module-level value binding named like the alias shadows it from its declaration on (moduleEnv's rule):

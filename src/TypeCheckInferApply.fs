@@ -2626,7 +2626,8 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
             else Map.add vid (fun ax -> spineFiberIn follow names inCallee value ax (depth + 1)) names
         match e.Kind with
         | TExprVar (pn, vid, _) ->
-            (if inCallee then None else paramFiberAxis pn axis)
+            // (a name bound on the way here may be spelled as a parameter of the kernel is)
+            (if inCallee || Map.containsKey vid names then None else paramFiberAxis pn axis)
             |> Option.orElseWith (fun () -> capturedAxis e axis)
             |> Option.orElseWith (fun () -> Map.tryFind vid names |> Option.bind (fun at -> at axis))
             |> Option.orElseWith (fun () -> if follow then openCapturedAxis pn vid axis else None)
@@ -2698,6 +2699,27 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                               | _ -> None)
                   | _ -> byBody ())
              | _ -> None)
+        // an axis of the row a nested nest's kernel hands back (`(method_for(e) <@> lambda(b) -> pick(b, a)) |> compute`,
+        // G1052): its body says, its parameters standing for the rows of the nest's operands
+        | TExprApply info when follow && not info.IsComposeApply && not info.KernelTDims.IsEmpty
+                               && (match IR.stripUnits (env.Shared.Subst.Resolve e.Type) with
+                                   | ArrayElem a -> axis >= a.IndexTypes.Length - info.KernelTDims.Length
+                                   | _ -> false) ->
+            let outer = match IR.stripUnits (env.Shared.Subst.Resolve e.Type) with ArrayElem a -> a.IndexTypes.Length - info.KernelTDims.Length | _ -> 0
+            capturedAxis e axis
+            |> Option.orElseWith (fun () ->
+                match info.Kernel.Kind with
+                | TExprLambda li when li.Params.Length = info.Arrays.Length && info.KernelInputRanks.Length = li.Params.Length ->
+                    let rows =
+                        List.zip3 li.Params info.Arrays info.KernelInputRanks
+                        |> List.fold (fun ns (p, x, k) ->
+                            let row (ax: int) =
+                                match IR.stripUnits (env.Shared.Subst.Resolve x.Type) with
+                                | ArrayElem at when ax < k -> spineFiberIn follow names inCallee x (at.IndexTypes.Length - k + ax) (depth + 1)
+                                | _ -> None
+                            Map.add p.VarId row ns) names
+                    spineFiberIn follow rows inCallee li.Body (axis - outer) (depth + 1)
+                | _ -> None)
         // a nest whose own output is as long as a row it is handed or captures
         | TExprApply info when follow ->
             capturedAxis e axis
@@ -3240,10 +3262,18 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                 | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64),
                   (IRTNat _ | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), _)) -> true
                 | _ -> false
+            // Two parameters the body gave one type variable (`td(x, y)`, one type for
+            // both) take cells of two units: the later one its row without the unit,
+            // which notePinnedParamUnits records and the unit walk judges (G949).
+            let vars = resolvedParamTypes |> List.map (freeInferVars env.Shared.Subst)
+            let ofLater (i: int) (paramTy: IRType) (row: IRType) =
+                let shares = List.truncate i vars |> List.exists (fun earlier -> not (Set.intersect earlier vars[i]).IsEmpty)
+                if shares && (carriedUnits env paramTy).IsSome then IR.dropElemUnits (env.Shared.Subst.Resolve row) else row
             (List.zip resolvedParamTypes rows)
             |> List.indexed
             |> List.fold (fun acc (i, (paramTy, row)) ->
                 acc |> Result.bind (fun () ->
+                    let row = ofLater i paramTy row
                     match meetTupleCell env paramTy row with
                     | Error _ when indexMeetsIntParam paramTy row -> Ok ()
                     | r -> nameMemberClash env (rowLabel i) paramTy row r))
@@ -3819,17 +3849,27 @@ and returnsEnclosingParam (env: TypeEnv) (lambdaInfo: TypedLambdaInfo) (vid: int
     let keepsHinted (e: TypedExpr) =
         Map.isEmpty env.Units
         && env.Shared.Subst.GetElemHint vid |> Option.exists (fun h -> partnerKeepsElem env.Shared.Subst h e)
-    let rec readsOwn (e: TypedExpr) : bool =
+    // (a block is its last expression: what a `let` of it reads counts where the name is read, G1075)
+    let rec readsOwn (own: Set<IRId>) (e: TypedExpr) : bool =
         match e.Kind with
         | _ when keepsHinted e -> false
         | TExprVar (_, v, _) -> own.Contains v
-        | TExprIf (_, a, b) -> readsOwn a || readsOwn b
-        | _ -> typedExprChildren e |> List.exists readsOwn
+        | TExprIf (_, a, b) -> readsOwn own a || readsOwn own b
+        | TExprLet (_, id, value, body) -> readsOwn (if readsOwn own value then Set.add id own else own) body
+        | TExprBlock (stmts, Some last) when stmts |> List.forall _.IsTStmtLet ->
+            let own =
+                stmts |> List.fold (fun own stmt ->
+                    match stmt with
+                    | TStmtLet b when readsOwn own b.Value ->
+                        b.SubBindings |> List.fold (fun s (_, id, _) -> Set.add id s) (Set.add b.VarId own)
+                    | _ -> own) own
+            readsOwn own last
+        | _ -> typedExprChildren e |> List.exists (readsOwn own)
     env.LambdaParamVars |> List.exists (List.exists (fun p ->
         match IR.stripUnits (env.Shared.Subst.Resolve (IRTInfer p)) with
         | IRTInfer v -> v = vid
         | _ -> false))
-    && not (readsOwn lambdaInfo.Body)
+    && not (readsOwn own lambdaInfo.Body)
 
 and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: ApplyGroups) (kernelShape: ApplyKernelShape) (paramIds: Set<IRId>) : TypeResult<TypedExpr> = typed {
     let { ApplyOperands.Arrays = arrays; ApplyOperands.Identities = identities
@@ -3932,6 +3972,8 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
     // Set when such an intrinsic was re-stamped Float64, so adoptBodyElem
     // may adopt the floating return.
     let intMathWidened = ref false
+    // Set when the whole body is a real intrinsic of a Float32, stamped Float32.
+    let float32Whole = ref false
     let restampedBody =
         let elemOfType (ty: IRType) : ElemType option =
             match IR.stripUnits (env.Shared.Subst.Resolve ty) with
@@ -4029,14 +4071,15 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
                 | _, Some ((ETComplex64 | ETComplex128) as ce) ->
                     maybeUpgrade node (Some ce)
                 // Deferred REAL operand (see the intrinsic's IRTInfer
-                // arm): the real intrinsics are Float64-valued.
+                // arm): a real intrinsic of an integer or a Float64 is a Float64.
                 | _, Some ((ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64) as oe) ->
                     (match oe with
                      | ETInt32 | ETInt64 | ETNat32 | ETNat64 -> intMathWidened.Value <- true
                      | _ -> ())
+                    // (a Float32 cell's is rounded to Float32, formalism 2.4: `exp(x) + x` is one width)
                     (match elemOfType node.Type with
                      | Some ETFloat64 -> node
-                     | _ -> withElem node ETFloat64)
+                     | _ -> withElem node (if oe = ETFloat32 then ETFloat32 else ETFloat64))
                 | _ -> node
             | TExprUnaryOp (((OpReal | OpImag) as uop), e) ->
                 // Deferred-width correction: real/imag of a Complex64
@@ -4109,7 +4152,14 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
                      | Some f -> maybeUpgrade node (elemOfType f.Type)
                      | None -> node)
             | _ -> t
-        walk lambdaInfo.Body
+        match walk lambdaInfo.Body with
+        // `floor` given by name (`floor <@> xs`, `floor(xs)`) was typed with no word of its cells: over Float32 ones
+        // its value is a Float32 (formalism 2.4). The whole body only: a literal beside it has taken its own width.
+        | { Kind = TExprUnaryOp (OpMath _, x) } as body
+                when elemOfType x.Type = Some ETFloat32 && elemOfType body.Type = Some ETFloat64 ->
+            float32Whole.Value <- true
+            withElem body ETFloat32
+        | body -> body
     // The re-stamped body overrides the resolved return type in BOTH
     // directions.
     //   real -> complex: the collapse hit the return type too (the body was
@@ -4156,7 +4206,14 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         // this kernel, as do `method_for(A) <@> exp`, `exp <@> A` and
         // `lambda(v) -> exp(v)`: one answer for all of them.
         | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64), (IRTScalar (ETFloat32 | ETFloat64) as rt) when intMathWidened.Value -> rt
+        | IRTScalar ETFloat64, (IRTScalar ETFloat32 as rt) when float32Whole.Value -> rt
         | _ -> r
+    let! tupleMembers =
+        if (memberTypes env lambdaInfo.ReturnType).IsNone then Ok None
+        else
+            match tupleUnits env Map.empty lambdaInfo.Body with
+            | Error _ when env.InLambdaBody && pass2CanRemodel && operandsProvisional.Value -> Ok None
+            | members -> members
     let outputElemType =
         let resolved = adoptBodyElem (env.Shared.Subst.Resolve(lambdaInfo.ReturnType))
         match resolved with
@@ -4165,18 +4222,21 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         | ArrayElem arr ->
             (match env.Shared.Subst.Resolve arr.ElemType, bodyUnits with
              | (IRTUnitAnnotated (_, u) as cell), Some _ when u.Open -> restampScalar cell
+             | (IRTTuple _ as cell), _ -> tupleMembers |> Option.map (fun tree -> stampMembers env tree cell) |> Option.defaultValue cell
              | _ -> arr.ElemType)
         | IRTUnitAnnotated (IRTScalar _, _) as t -> restampScalar t
+        // a cell of `a: T<meters>^1`: the signature's variable, kept as below (gap G948)
+        | IRTUnitAnnotated (inner, _) as t
+                when (match IR.stripUnits (env.Shared.Subst.Resolve inner) with
+                      | IRTInfer vid -> env.Shared.Subst.IsPolymorphicId vid || returnsEnclosingParam env lambdaInfo vid
+                      | _ -> false) ->
+            (match bodyUnits with
+             | Some u -> IRTUnitAnnotated (IR.stripUnits (env.Shared.Subst.Resolve inner), u)
+             | None -> t)
         | IRTNamed _ as t -> t                                 // struct/sum rows: Array<Struct> output
         // tuple rows: Array<(..,..)> output, each member a number with the unit the walk computes for it
-        | IRTTuple ts as t ->
-            (match kernelTupleUnits env Map.empty lambdaInfo.Body with
-             | Some us when us.Length = ts.Length ->
-                 IRTTuple (List.map2 (fun m (u: UnitSig option) ->
-                     match u, IR.stripUnits (env.Shared.Subst.Resolve m) with
-                     | Some sg, (IRTScalar _ as bare) -> IRTUnitAnnotated (bare, sg)
-                     | _ -> m) ts us)
-             | _ -> t)
+        | IRTTuple _ as t ->
+            tupleMembers |> Option.map (fun tree -> stampMembers env tree t) |> Option.defaultValue t
         // AN HM-POLYMORPHIC RETURN SURVIVES THE FALLBACK. A kernel that
         // reads a captured generic array (`lambda(k) -> a(k)` with
         // `a: Array<T like Idx<n>>`) types its body as the SIGNATURE var
@@ -4196,7 +4256,10 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         // v's, whose type the outer application decides later. The fallback
         // typed it as the loop index of `range<I>`, and v beside it was refused
         // as an index value beside a Float64 (BL3020).
-        | IRTInfer vid when returnsEnclosingParam env lambdaInfo vid -> resolved
+        // Its number type is that parameter's; its unit need not be (`cos(w * t)` over the cells `t`, for a `w` made of
+        // the parameter): in a program with units it is open, and the walk of the outer body decides it.
+        | OpenVar vid when returnsEnclosingParam env lambdaInfo vid ->
+            if Map.isEmpty env.Units then resolved else IR.unitAnnotate (IRTInfer vid) unitOpen
         // The kernel's value is a halo window read (`lambda(w) -> w(1)`) that
         // was typed while its window was open and is not settled yet
         // (dischargeArrowApp): over an EnumIdx its cells are the neighbour's
@@ -4216,9 +4279,12 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
             // Fall back to common element type of input arrays when the
             // return type is unresolved (IRTInfer) or has no
             // element-position meaning.
-            arrayTypes |> List.tryPick (fun at -> Some at.ElemType)
-            |> Option.defaultValue (IRTScalar ETFloat64)
-            |> restampScalar
+            let cell = arrayTypes |> List.tryPick (fun at -> Some at.ElemType) |> Option.defaultValue (IRTScalar ETFloat64)
+            // A cell still a variable (a row of an outer kernel that is not typed yet, a generic row `x: T<time>^1`)
+            // gives its number type; the unit of what the kernel made of it is open, as above.
+            match IR.stripUnits (env.Shared.Subst.Resolve cell) with
+            | IRTInfer v when not (Map.isEmpty env.Units) -> IR.unitAnnotate (IRTInfer v) unitOpen
+            | _ -> restampScalar cell
     // A kernel CONSUMES an inner dimension when it has an array-typed
     // parameter of rank > 0 (e.g. reduce over a ragged row). A purely
     // elementwise kernel (all scalar params) consumes nothing, so the

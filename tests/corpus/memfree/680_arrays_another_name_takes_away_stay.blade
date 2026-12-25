@@ -1,0 +1,69 @@
+// TEST: Memfree Arrays Another Name Takes Away Stay
+// Gap G964, the control of 679: what a body returns, stores or hands to a closure under another name is not freed
+// with the arrays its assignments gave up.
+type J = Idx<3>
+type M = Idx<2>
+type One = Idx<1>
+type A = Array<Float64 like J>
+type AA = Array<Float64 like M, J>
+type F = Float64 -> Float64
+struct Box { v: A, s: Float64 }
+function halved(x: A) = x * 0.5 |> compute
+function pick(k: Int64, x: mut A) -> A = if k > 1 then x else halved(x)
+let mut kept: Array<Box like One> = [Box { v = [0.0, 0.0, 0.0], s = 0.0 }]
+function store(x: A) -> Float64 = {
+    kept(0) = Box { v = x, s = 1.0 }
+    0.0
+}
+function other_name(k: Int64) -> A = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let r = pick(k, x)
+    x = halved(x)
+    r(0) = r(0) + x(0)
+    r
+}
+function row(k: Int64) -> A = {
+    let mut m: AA = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    let r = m(1)
+    m = m * 2.0
+    r(0) = r(0) + m(0, 0)
+    r
+}
+function stored(k: Int64) -> Float64 = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let a = store(x)
+    x = halved(x)
+    x = halved(x)
+    a + x(2)
+}
+function closure(k: Int64) -> F = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let y = pick(k, x)
+    x = halved(x)
+    let s = x(1)
+    lambda(z: Float64) -> z + y(1) + s
+}
+function both(k: Int64) -> (A, A) = {
+    let mut x: A = [1.0, 2.0, 3.0]
+    let r = pick(k, x)
+    x = halved(x)
+    (r, x)
+}
+let a0 = other_name(0)
+let a3 = other_name(3)
+let w = row(1)
+let s = stored(1)
+let held = kept(0).v
+let f = closure(1)
+let fv = f(1.0)
+let (p, q) = both(3)
+let again = [a0(0), a3(0), w(0), held(1), f(1.0), p(1), q(1)]
+// EXPECT: a0 = [1.0, 1.0, 1.5]
+// EXPECT: a3 = [1.5, 2.0, 3.0]
+// EXPECT: w = [6.0, 5.0, 6.0]
+// EXPECT: s = 0.75
+// EXPECT: held = [1.0, 2.0, 3.0]
+// EXPECT: fv = 3.0
+// EXPECT: p = [1.0, 2.0, 3.0]
+// EXPECT: q = [0.5, 1.0, 1.5]
+// EXPECT: again = [1.0, 1.5, 6.0, 2.0, 3.0, 2.0, 1.0]

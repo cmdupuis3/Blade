@@ -1,0 +1,7 @@
+// TEST: Run-time lengths that multiply past a 64-bit count (aborts)
+// Gap G736: the product wrapped to 0 and the map wrote past a pool of one cell. No machine holds the array.
+// ABORT: BL8005
+// ABORT: allocation size overflow
+let n: Int64 = 4611686018427387904
+let x = method_for(0..4, 0..n) <@> lambda(i, j) -> 1.0 |> compute
+let y = x(1, 1)

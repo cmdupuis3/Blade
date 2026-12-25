@@ -26,34 +26,10 @@ let streamedOperandWhy = "an operand of the producer is a streamed provider read
 /// (the inline-forms lift compiles before this file and reads the same channel).
 let irTypeExtentExprs (t: IRType) : IRExpr list = IRLift.typeExtentExprs t
 
-/// Every type and index expression embedded in the nodes of `e` -- a
-/// variable's or call's type, an array literal's, an apply's output, operand
-/// and shared index types, a range's index records, an `ungroup`'s source
-/// index records -- as extent expressions; and, recursively, those embedded
-/// in the extracted extents themselves, to COMPLETION (types are finite
-/// trees; each extent object is expanded once, by reference, which also keeps
-/// it linear on a type shared by many nodes). Each extent object is returned
-/// once. The per-node half is ONE definition, `IRLift.nodeExtentExprs` (its
-/// exhaustive constructor table; OptimizeTests
-/// `rec_fold_ring_constructor_table_walkers` pins every type-carrying field
-/// against this function).
-let embeddedExtentExprs (e: IRExpr) : IRExpr list =
-    let acc = ResizeArray<IRExpr>()
-    let seen = System.Collections.Generic.HashSet<IRExpr>(HashIdentity.Reference)
-    let rec visit (depth: int) (root: IRExpr) =
-        let found = ResizeArray<IRExpr>()
-        iterIRExpr (fun n -> found.AddRange(IRLift.nodeExtentExprs n)) root
-        for x in found do
-            // COMPLETE (gap G89, lane-D review): every extent is expanded
-            // once, by reference -- extents are subterms of finite type
-            // trees, so this terminates without a depth bound (the old bound
-            // of 8 let a write nested deeper slip past every client: the
-            // never-written closure, the foreign-reference census).
-            if seen.Add x then
-                acc.Add x
-                visit (depth + 1) x
-    visit 0 e
-    List.ofSeq acc
+/// Every extent expression the types and index records in `e` carry, to
+/// completion: `IRLift.embeddedExtentExprs` (IRMono, which compiles before
+/// this file, reads the same channel).
+let embeddedExtentExprs (e: IRExpr) : IRExpr list = IRLift.embeddedExtentExprs e
 
 /// A kernel reference resolved through the module's own function table
 /// (the AsyncLocal CallablesTable is not installed at this point in the
@@ -928,7 +904,11 @@ let callableMayWriteWith (facts: WriteFacts) (c: IRCallable) : bool =
 ///   * a named outer deferred computation read here whose kernels may retain.
 /// Recursion: the least fixpoint from "retains nothing" (summaries computed
 /// during an unfinished iteration are dropped, as in the write analysis).
-let private retentionAnalyzer (facts: WriteFacts) =
+/// `frame`: the lets of one function's body, when the question is whether storage
+/// outlives a CALL of that function (callKeepsNothingWith): a closure of the body that
+/// assigns one of them, or a store into a field of one that is a tuple or a struct
+/// (which hold their members by value), keeps nothing beyond the call.
+let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
     let summaries = System.Collections.Generic.Dictionary<IRId, bool>()
     let carries (e: IRExpr) = not (try holdsNoStorage (typeOf e) with _ -> false)
     let rec retainsOf (c: IRCallable) : bool =
@@ -979,6 +959,12 @@ let private retentionAnalyzer (facts: WriteFacts) =
                 | IRAssign (IRVar (id, _), _) -> rebound.Add id |> ignore
                 | _ -> ()) r
         let privateRoot (id: IRId) = fresh.Contains id && not (rebound.Contains id)
+        // WALKER: spine -- a member of a tuple or struct down to the name that holds it; default false = "somebody else's storage", safe because the store then counts as kept
+        let rec memberOfFrame (e: IRExpr) =
+            match e with
+            | IRVar (id, _) -> frame.Contains id
+            | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> memberOfFrame b
+            | _ -> false
         let mutable found = false
         let rec visit (e: IRExpr) =
             if not found then
@@ -986,9 +972,10 @@ let private retentionAnalyzer (facts: WriteFacts) =
                 | IRReplayRow (_, row) -> visit row
                 | IRAssign (target, value) ->
                     (match target with
-                     | IRVar (id, _) when locals.Contains id -> ()
+                     | IRVar (id, _) when locals.Contains id || frame.Contains id -> ()
                      | IRVar (id, _) when (match value with IRVar (r, _) -> facts.MovesInto r = Some id | _ -> false) -> ()
                      | IRParam (nm, _, _) when outerNames.Contains nm -> ()
+                     | IRFieldAccess _ | IRTupleProj _ when memberOfFrame target -> ()
                      | IndexOfNamed (id, _, _, _) when privateRoot id -> ()
                      // a whole row's cells are COPIED: the target keeps no reference to the value
                      | _ when (match rowStoreOf target with Some (_, at, _) -> holdsNoStorage at.ElemType | None -> false) -> ()
@@ -1049,7 +1036,7 @@ let private retentionAnalyzer (facts: WriteFacts) =
 
 /// May a call of `c` retain a reference to storage it was handed (G221)?
 let callableMayRetainWith (facts: WriteFacts) (c: IRCallable) : bool =
-    let (retainsOf, _) = retentionAnalyzer facts
+    let (retainsOf, _) = retentionAnalyzer facts Set.empty
     retainsOf c
 
 /// A checker over statements, sharing one summary table: may evaluating
@@ -1058,8 +1045,22 @@ let callableMayRetainWith (facts: WriteFacts) (c: IRCallable) : bool =
 /// `privates` are the scope lets whose cells a direct store may fill without
 /// retaining the stored value (eager fresh pools never whole-rebound).
 let retentionCheckerWith (facts: WriteFacts) : Set<IRId> -> Set<IRId> -> IRExpr -> bool =
-    let (_, walk) = retentionAnalyzer facts
+    let (_, walk) = retentionAnalyzer facts Set.empty
     fun (locals: Set<IRId>) (privates: Set<IRId>) (root: IRExpr) -> walk locals Set.empty privates root
+
+/// Is every reference to storage a call of `c` makes or is handed gone when the call
+/// ends, but for the value it returns? `frame`: the lets of its body (see
+/// retentionAnalyzer); empty for a function that may run inside itself and be handed a
+/// closure of its other call, where such a let is one of several calls'.
+let callKeepsNothingWith (facts: WriteFacts) (frame: Set<IRId>) (c: IRCallable) : bool =
+    let (retainsOf, _) = retentionAnalyzer facts frame
+    not (retainsOf c)
+
+/// The same of a block of statements, whose own lets are `lets`; a closure of it that
+/// assigns one of them answers no.
+let blockKeepsNothingWith (facts: WriteFacts) (lets: Set<IRId>) (block: IRExpr) : bool =
+    let (_, walk) = retentionAnalyzer facts Set.empty
+    not (walk lets Set.empty Set.empty block)
 
 /// The operands a module SIDE TABLE executes at binding `id`'s own site: a
 /// `compound(dense, mask)`'s two operands, a `sparse(values, keys)`'s values,

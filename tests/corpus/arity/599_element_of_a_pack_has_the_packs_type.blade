@@ -1,0 +1,13 @@
+// TEST: an element of a pack has the pack's element type, with no return written
+// Gap G1103: `xs[0]` was a variable of its own, so every call answered a Float64:
+// 3.0 for `sum2(1, 2)`, and `one(7, 2) / 2` was 3.5, in every lane.
+function one(xs: Poly<T>) = xs[0]
+function sum2(xs: Poly<T>) = xs[0] + xs[1]
+let a = one(7, 2) / 2
+let b = (sum2(1.0, 2.0), sum2(1, 2, 3))
+let c = one(true, false)
+let d = one([1, 2], [3, 4])
+// EXPECT: a = 3
+// EXPECT: b = (3.0, 3)
+// EXPECT: c = true
+// EXPECT: d = [1, 2]

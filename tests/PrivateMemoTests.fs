@@ -177,6 +177,25 @@ let private corpusTable : (string * string * Want) list =
           WantApplied [ "one slot (fill mode eager)" ]
       "211_eager_maps_over_values_built_by_their_statement.blade", "m5",
           WantApplied [ "one slot (fill mode eager)" ]
+      // G413: folds of rows, and lengths only the run knows (OptimizeStorage.runTimeLengths)
+      "225_eager_maps_folding_rows.blade", "t",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "225_eager_maps_folding_rows.blade", "s",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "226_eager_maps_over_an_array_of_run_time_length.blade", "t",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "226_eager_maps_over_an_array_of_run_time_length.blade", "w",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "226_eager_maps_over_an_array_of_run_time_length.blade", "v",
+          WantApplied [ "one slot (fill mode eager)" ]
+      "227_maps_over_run_time_lengths_that_may_differ_stay_lazy.blade", "t",
+          WantApplied [ "one slot (fill mode lazy)" ]
+      "227_maps_over_run_time_lengths_that_may_differ_stay_lazy.blade", "m",
+          WantApplied [ "one slot (fill mode lazy)" ]
+      "227_maps_over_run_time_lengths_that_may_differ_stay_lazy.blade", "e",
+          WantApplied [ "one slot (fill mode lazy)" ]
+      "224_packed_map_that_fails_aborts_at_its_fold.blade", "t",
+          WantApplied [ "one slot (fill mode lazy)" ]
       // L19 (c): one admitted witness per class the never-written closure declined; the twins 014-016 are
       // refused BL4005 by the borrow judgment and never reach a plan
       "011_borrow_class_writes_other_storage.blade", "seen",

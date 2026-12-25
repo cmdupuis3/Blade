@@ -26,6 +26,7 @@ The seven structural plans, 01 to 07, have [their own page](structural/README.md
 | `plan-unroll-and-jam.md` | [linear-algebra.md](../features/linear-algebra.md) | the same treatment for `prodsum` and `reduce` inside any map |
 | `plan-fortran-killer-2.md` | [intermediate-arrays.md](../features/intermediate-arrays.md), [linear-algebra.md](../features/linear-algebra.md), [random-numbers.md](../features/random-numbers.md), [input-records.md](../features/input-records.md) | in [plan-fortran-killer.md](plan-fortran-killer.md), which is shortened to its open part |
 | `plan-test-tiers.md` | [testing.md](../testing.md) | merged test programs |
+| `plan-subset-split.md` | [subset-split.md](../features/subset-split.md) | the subscript spelling `v(1..3)`, bounds computed at run time, `split` over an axis of unknown length |
 
 ## The sections cited
 

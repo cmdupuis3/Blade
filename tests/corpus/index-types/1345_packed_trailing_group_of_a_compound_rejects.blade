@@ -1,0 +1,11 @@
+// TEST: A Packed Group Behind The Axes Of A Compound's Mask (rejects)
+// Found with G990: the copy of a kept cell's block took two cells where the packed
+// row has three, so `B(2, 1, 0)` read 8.0 where the cell holds 10.0.
+type I = Idx<3>
+type J = Idx<2>
+let g: Array<Bool like I> = [true, false, true]
+let q: Array<Float64 like I, SymIdx<2, J>> = method_for(range<I, SymIdx<2, J>>) <@> lambda(a, b, c) -> Float64(Int64(a) * 4 + Int64(b) + Int64(c)) |> compute
+let B = compound(q, g)
+let z = B(2, 1, 0)
+// ERROR: BL3007
+// ERROR-CONTAINS: packed symmetric group

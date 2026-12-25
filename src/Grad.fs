@@ -294,7 +294,7 @@ let private unitGuessOfBody (ctx: Ctx) (fd: FunctionDecl) (stmts: NStmt list) : 
              | _ -> Unknown)
         | ExprKind.ExprTranspose (a, _, _) | ExprKind.ExprDecompact (a, _) | ExprKind.ExprSort (a, _)
         | ExprKind.ExprGuard (_, a) | ExprKind.ExprPure a | ExprKind.ExprCompute a
-        | ExprKind.ExprReplicate (_, a) | ExprKind.ExprUnique a -> g a
+        | ExprKind.ExprReplicate (_, a) | ExprKind.ExprUnique a | ExprKind.ExprSubset (a, _, _) -> g a
         | ExprKind.ExprStack es | ExprKind.ExprSequence es | ExprKind.ExprJoin (es, _) ->
             es |> List.fold (fun acc x -> add acc (g x)) (Known None)
         | ExprKind.ExprGram (a, b) -> mul (g a) (g b)
@@ -423,19 +423,31 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
     let scalarDiff =
         prep.Classes |> List.choose (fun (p, c) ->
             match c with DiffScalar -> Some p.Name | _ -> None)
-    checkLoopDiscipline fname ctx stmts |> Result.bind (fun () ->
     // full static dims per named array (what the body can read, then its
     // locals in order) -- the C6 reverse rules size cotangent buffers and
     // reindexing loops off this env
-    let dimsEnv = dimsOfStmts fname ctx prep.ReadableDims stmts
-    let analyzed = analyze fname ctx dimsEnv prep.DiffParams (Set.union prep.ArrayParams prep.ReadableArrays) stmts finalE
+    let factsOf (stmts: NStmt list) =
+        let dims = dimsOfStmts fname ctx prep.ReadableDims stmts
+        let analyzed = analyze fname ctx dims prep.DiffParams (Set.union prep.ArrayParams prep.ReadableArrays) stmts finalE
+        let diff, arrays = match analyzed with Ok facts -> facts | Error _ -> Set.empty, Set.union prep.ArrayParams prep.ReadableArrays
+        let numbers =
+            fd.Params |> List.choose (fun p -> if (declaredScalar ctx p.Type).IsSome then Some p.Name else None) |> Set.ofList
+        let names = { Dims = dims; Arrays = arrays; Scalars = scalarNames ctx dims arrays numbers stmts; Diff = diff }
+        (dims, analyzed, names)
+    // the values the body overwrites and the sweep needs, bound to lets (gap G869)
+    let stmts =
+        match factsOf stmts with
+        | (_, Ok _, names) -> saveOverwritten ctx names (fun _ -> true) stmts
+        | _ -> stmts
+    checkLoopDiscipline fname ctx stmts |> Result.bind (fun () ->
+    let dimsEnv, analyzed, names = factsOf stmts
     let readOnce =
         match analyzed with
         | Ok (diff, _) -> fun (n: string) -> isSubscriptLet n && not (Set.contains n diff)
         | Error _ -> fun _ -> false
-    checkWriteAfterRead fname ctx readOnce stmts |> Result.bind (fun () ->
+    checkWriteAfterRead fname ctx names readOnce (fun _ -> true) stmts |> Result.bind (fun () ->
     analyzed |> Result.bind (fun (diff, arrays) ->
-    checkNoScalarOverwrite fname diff stmts |> Result.bind (fun () ->
+    checkNoOpaqueOverwrite fname names stmts |> Result.bind (fun () ->
     let rc = { Fname = fname; Ctx = ctx; Diff = diff; Arrays = arrays; Known = prep.Known
                ArrayIdxTys = prep.ArrayIdxTys; LoopBindings = Map.empty; Dims = dimsEnv
                SortPlans = prep.SortPlans; LuOf = luFactorsOf prep.Stmts; Inlining = []
@@ -504,7 +516,7 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
                 (match value with
                  | { Kind = ExprKind.ExprArrayLit _ } | ConstFill _ -> None
                  | { Kind = ExprKind.ExprVar _ | ExprKind.ExprTranspose _ | ExprKind.ExprStack _
-                          | ExprKind.ExprJoin _ | ExprKind.ExprGram _ | ExprKind.ExprGramApply _ | ExprKind.ExprGuard _
+                          | ExprKind.ExprJoin _ | ExprKind.ExprSubset _ | ExprKind.ExprGram _ | ExprKind.ExprGramApply _ | ExprKind.ExprGuard _
                           | ExprKind.ExprPure _ | ExprKind.ExprCompute _
                           | ExprKind.ExprSort _ | ExprKind.ExprSequence _
                           | ExprKind.ExprReplicate _ } when Map.containsKey n dimsEnv -> None
@@ -539,7 +551,7 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
                  match value with
                  | { Kind = ExprKind.ExprVar _ } -> Some (n, dimsMsg "an array alias")
                  | { Kind = ExprKind.ExprTranspose _ | ExprKind.ExprStack _
-                          | ExprKind.ExprJoin _ | ExprKind.ExprGram _ | ExprKind.ExprGramApply _ | ExprKind.ExprGuard _
+                          | ExprKind.ExprJoin _ | ExprKind.ExprSubset _ | ExprKind.ExprGram _ | ExprKind.ExprGramApply _ | ExprKind.ExprGuard _
                           | ExprKind.ExprPure _ | ExprKind.ExprCompute _
                           | ExprKind.ExprSort _ | ExprKind.ExprSequence _
                           | ExprKind.ExprReplicate _ } -> Some (n, dimsMsg "a reindexing combinator")
@@ -1174,7 +1186,7 @@ let programIdentifiers (program: Program) : System.Collections.Generic.HashSet<s
         | ExprKind.ExprGroupKeys es -> each es
         | ExprKind.ExprAlign (es, _) | ExprKind.ExprJoin (es, _) -> each es
         | ExprKind.ExprObjectFor k -> binders k
-        | ExprKind.ExprDotDot (l, h) -> each [ l; h ]
+        | ExprKind.ExprDotDot (l, h) | ExprKind.ExprSubset (l, _, h) -> each [ l; h ]
         | ExprKind.ExprHalo (_, o) -> binders o
         | ExprKind.ExprPure i | ExprKind.ExprCompute i | ExprKind.ExprRead i
         | ExprKind.ExprRank i | ExprKind.ExprUnique i | ExprKind.ExprGroupBucket i

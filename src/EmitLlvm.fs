@@ -423,7 +423,20 @@ type private ModuleFacts =
       /// or `f() = g()` over a view-returning `g` would still classify
       /// fresh). Absent means NotFresh: unproven is leaked, never freed --
       /// the same one-sided rule the C++ facts state.
-      FreshReturns: HashSet<IRId> }
+      FreshReturns: HashSet<IRId>
+      /// Those of them whose return may be one of several arrays, or a row of one
+      /// (`if up then r(1) else twice(b)`, gaps G715, G716): the return itself makes
+      /// the fact true. It hands on the array when the frame owns it and a copy of it
+      /// otherwise (emitFunctionBody).
+      SettledReturns: HashSet<IRId>
+      /// Array-returning functions that hand a `mut` parameter back (whole, or a row)
+      /// or a pool they made (the shared fact LentOrNew, gap G964), where this lane's
+      /// arms are such pools too: the caller compares the pointers.
+      LentReturns: HashSet<IRId>
+      /// Functions whose return is a choice of whole pools, or a call of one of
+      /// LentReturns: every pool of the body is freed there except the one returned,
+      /// told apart by comparing pointers.
+      ComparedReturns: HashSet<IRId> }
 
 let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) (moves: Map<IRId, IRId>) : ModuleFacts =
     // The callables table maps SEVERAL ids to one record: `let f = lambda(..)`
@@ -534,16 +547,54 @@ let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) 
     // are exactly the shapes whose emission provably allocates INSIDE the
     // body: a lifted materializer tail, or a sole-use binding of one; a
     // returned call chains through the fact.
-    let freshReturns =
+    let lentReturns = HashSet<IRId>()
+    let comparedReturns = HashSet<IRId>()
+    let (freshReturns, settledReturns) =
         let isLifted (e: IRExpr) =
             match e with
-            | IRCompute (IRApplyCombinator _) | IRArrayLit _ -> true
+            // (the buffer a select with a literal arm fills cell by cell, too)
+            | IRCompute (IRApplyCombinator _) | IRArrayLit _ | IRUninit _ -> true
+            // (each fills a pool of its own, emitArr's arms)
+            | IRGram _ | IRTranspose _ | IRMask _ -> true
             | _ -> false
         let unrolled =
             m.Functions
             |> List.filter (fun f -> match f.RetType with ArrayElem _ -> true | _ -> false)
-            |> List.map (fun f -> (f.Id, Blade.CodeGenExprSupport.deepUnrollBody f.Body))
+            |> List.map (fun f -> (f, Blade.CodeGenExprSupport.deepUnrollBody f.Body))
         let acc = HashSet<IRId>()
+        let lent = (Blade.CodeGenState.emission ()).Facts.LentParamIds.Value
+        let ownedCall (e: IRExpr) =
+            match e with
+            | IRApp (f, _, _) -> resolveCallable f |> Option.exists (fun cl -> acc.Contains cl.Id)
+            | _ -> false
+        // May the return be an array this body or a callee made, or a row of one, and
+        // never storage of a `mut` parameter (which is handed back as itself) or of an
+        // origin this does not follow? The body then settles which it is.
+        let mayBeOwn (lets: (IRId * IRExpr) list) (retExpr: IRExpr) =
+            // Some true: made here; Some false: the caller's or the module's; None: not followed
+            // WALKER: whitelist -- names, rows, calls and the arms of an `if`; default None = "not followed", safe because the return is then not claimed
+            let rec made (lets: (IRId * IRExpr) list) (seen: Set<IRId>) (e: IRExpr) : bool option =
+                StackGuard.check "returned array" Blade.Ast.noSpan
+                match e with
+                | _ when isLifted e || ownedCall e -> Some true
+                | IRCompute (IRGuard _ | IRChoice _ | IRFallback _) -> Some true
+                | IRApp _ -> Some false
+                | IRVar (id, _) when not (seen.Contains id) ->
+                    (match lets |> List.filter (fun (i, _) -> i = id) with
+                     | [ (_, IRVar _) ] when m.MutableArrayLets.Contains id -> Some true
+                     | [ (_, v) ] -> made lets (seen.Add id) v
+                     | [] -> Some false
+                     | _ -> None)
+                | IRIndex (base', _, _) when (match Blade.IR.stripUnits (typeOf e) with ArrayElem _ -> true | _ -> false) -> made lets seen base'
+                | IRLet (id, v, rest) -> made ((id, v) :: lets) seen rest
+                | IRIf (_, a, b) -> Option.map2 (||) (made lets seen a) (made lets seen b)
+                | _ -> None
+            made lets Set.empty retExpr = Some true
+            && not (collectVarRefsIR retExpr |> Set.exists (Blade.CodeGenExprSupport.mayBeLentWith lent ownedCall lets))
+            && retExpr :: List.map snd lets |> List.forall (Blade.CodeGenExprSupport.exprMayRetain >> not)
+        let settled = HashSet<IRId>()
+        let lent = lentReturns
+        let compared = comparedReturns
         let owns (e: IRExpr) =
             isLifted e
             || (match e with
@@ -559,23 +610,58 @@ let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) 
             let donors = lets |> List.choose (fun (_, v) -> match v with IRAssign (LVVar t, IRVar (r, _)) when t = rid && Map.tryFind r moves = Some rid -> Some r | _ -> None)
             stores > 0 && donors.Length = stores
             && rid :: donors |> List.forall (fun id -> match value id with Some v -> owns v | None -> false)
+        // A returned choice (gap G964): the shared facts prove that nothing else names what
+        // its arms return, and each arm must be, in this lane, a parameter or a row of one,
+        // or a pool that this body or a callee made.
+        let shared (fid: IRId) = Blade.CodeGenExprSupport.freshReturnOf (IRVar (fid, IRTUnit))
+        let choosesPools (lets: (IRId * IRExpr) list) (retExpr: IRExpr) =
+            Blade.CodeGenLoopNest.returnedArms retExpr |> List.forall (fun arm ->
+                match arm with
+                | IRVar (id, _) | IRIndex (IRVar (id, _), _, _) ->
+                    (match lets |> List.filter (fun (l, _) -> l = id) with
+                     | [ (_, v) ] -> arm.IsIRVar && owns v
+                     | [] -> true
+                     | _ -> false)
+                | IRCompute (IRVar (id, _)) -> not (lets |> List.exists (fun (l, _) -> l = id))
+                | IRApp (f, _, _) -> (match resolveCallable f with Some cl -> acc.Contains cl.Id || lent.Contains cl.Id | None -> false)
+                | _ -> false)
+        // ... or no array outlives a call but the one returned, and every value that one is
+        // given is a pool of the call (gaps G705, G710, G981): this frame frees every other
+        // pool it made, whichever names held them, and spares the returned one.
+        let madeByCall = Blade.CodeGenLoopNest.madeByCall m
+        let closedFrames = (Blade.CodeGenState.emission ()).Facts.ClosedFrames.Value
         let rec fix () =
             let mutable changed = false
-            for (fid, (lets, retExpr)) in unrolled do
+            for (f, (lets, retExpr)) in unrolled do
+                let fid = f.Id
+                // (an assignable name for an array from outside this body, which binding
+                // it copies, gap G1050)
+                let copiedTo (target: IRId) (v: IRExpr) =
+                    match v with
+                    | IRVar (src, ArrayElem at) ->
+                        m.MutableArrayLets.Contains target && not at.IsVirtual
+                        && not (lets |> List.exists (fun (i, _) -> i = src))
+                    | _ -> false
+                if not (lent.Contains fid || acc.Contains fid) then
+                    (match shared fid with
+                     | Blade.CodeGenState.LentOrNew _ when choosesPools lets retExpr ->
+                         lent.Add fid |> ignore
+                         compared.Add fid |> ignore
+                         changed <- true
+                     | Blade.CodeGenState.FreshPool
+                         when not (Blade.CodeGenLoopNest.returnedOwnArms lets retExpr (Blade.CodeGenExprSupport.freshReturnFactsCell ()).Value).IsEmpty
+                              && choosesPools lets retExpr ->
+                         acc.Add fid |> ignore
+                         compared.Add fid |> ignore
+                         changed <- true
+                     | _ -> ())
                 if not (acc.Contains fid) then
                     let fresh =
                         if isLifted retExpr then true
                         else
                             match retExpr with
                             | IRVar (rid, _) ->
-                                // (or an assignable name for an array from outside
-                                // this body, which binding it copies, gap G1050)
-                                let copied (v: IRExpr) =
-                                    match v with
-                                    | IRVar (src, ArrayElem at) ->
-                                        m.MutableArrayLets.Contains rid && not at.IsVirtual
-                                        && not (lets |> List.exists (fun (i, _) -> i = src))
-                                    | _ -> false
+                                let copied = copiedTo rid
                                 let boundToLifted =
                                     lets |> List.exists (fun (id, v) -> id = rid && (isLifted v || copied v))
                                 // (a cell read or written names no second holder)
@@ -595,18 +681,29 @@ let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) 
                                 | Some cl -> acc.Contains cl.Id
                                 | None -> false
                             | _ -> false
-                    if fresh then
+                    if fresh || (closedFrames.Contains fid && madeByCall owns copiedTo f retExpr) then
                         acc.Add fid |> ignore
                         changed <- true
             if changed then fix ()
+            else
+                // (one at a time: a claim can make a caller's return fresh as it stands)
+                match unrolled |> List.tryFind (fun (f, (lets, retExpr)) -> not (acc.Contains f.Id) && mayBeOwn lets retExpr) with
+                | Some (f, _) ->
+                    acc.Add f.Id |> ignore
+                    settled.Add f.Id |> ignore
+                    fix ()
+                | None -> ()
         fix ()
-        acc
+        (acc, settled)
     { SelfRecursive = selfRec
       AnyRecursion = selfRec.Count > 0
       ArraysReadOnly = not writes
       AnyAssignment = anyAssign
       ReadOnce = readOnce
-      FreshReturns = freshReturns }
+      FreshReturns = freshReturns
+      SettledReturns = settledReturns
+      LentReturns = lentReturns
+      ComparedReturns = comparedReturns }
 
 /// MODULE READS -- which top-level bindings each callable can read, through
 /// everything it calls or inlines. An out-of-line function gets fresh slot
@@ -814,6 +911,11 @@ type private Grp =
     /// a literal index, a register otherwise -- either way `emitCountedLoopTo`
     /// takes it as-is.
     | GDynDense of len: string
+    /// A PAIR SIMPLEX (rank 2) of run-time extent (gap G536): the packed triangle a
+    /// symmetric or, `strict`, an antisymmetric map over an axis of run-time length
+    /// stores. Read, printed and freed as the static one; every consumer that needs
+    /// the extent as a literal refuses at `grpExtent` / `grpCells`.
+    | GDynPair of len: string * strict: bool
     /// A RANK-1 COMPOUND (`compound(dense, mask)` over ONE dense axis, no
     /// trailing dims -- bench gap G9): the compaction representation. Storage
     /// is `len` cells in kept order, exactly a GDynDense for every flat
@@ -849,17 +951,17 @@ type private PubVal =
     | PubScalar of sym: string * ty: Sc
     | PubArray of sym: string * elem: Sc * groups: Grp list
 
-let private grpRank = function GDense _ | GDynDense _ | GCompact _ -> 1 | GSym (r, _) -> r | GAnti (r, _) -> r | GRagged _ -> 2 | GDomain p -> p.Levels.Length
+let private grpRank = function GDense _ | GDynDense _ | GCompact _ -> 1 | GSym (r, _) -> r | GAnti (r, _) -> r | GRagged _ | GDynPair _ -> 2 | GDomain p -> p.Levels.Length
 let private grpExtent =
     function
     | GDense n -> n | GSym (_, n) -> n | GAnti (_, n) -> n
     | GRagged _ -> refuse "a ragged index group where a single static extent is required"
     | GDomain _ -> refuse "an enumerated-domain group where a single static extent is required"
-    | GDynDense _ -> refuse "a runtime-extent axis where a static extent is required"
+    | GDynDense _ | GDynPair _ -> refuse "a runtime-extent axis where a static extent is required"
     | GCompact _ -> refuse "a compound (runtime-cardinality) axis where a static extent is required"
 /// Antisymmetric groups are STRICT (i < j) and store no diagonal.
-let private grpStrict (g: Grp) = g.IsGAnti
-let private grpCompact = function GSym _ | GAnti _ -> true | _ -> false
+let private grpStrict = function GAnti _ | GDynPair (_, true) -> true | _ -> false
+let private grpCompact = function GSym _ | GAnti _ | GDynPair _ -> true | _ -> false
 let private isRaggedGrp (g: Grp) = g.IsGRagged
 let private hasRagged (gs: Grp list) = gs |> List.exists isRaggedGrp
 
@@ -899,7 +1001,7 @@ let private grpCells (g: Grp) : int64 =
          | _ -> refuse "a ragged shape with a runtime row count where a static cell count is required")
     | GRagged (_, RtDynamic _) -> refuse "a dynamic ragged shape where a static cell count is required"
     | GDomain p -> p.Card
-    | GDynDense _ -> refuse "a runtime-extent axis where a static cell count is required"
+    | GDynDense _ | GDynPair _ -> refuse "a runtime-extent axis where a static cell count is required"
     | GCompact _ -> refuse "a compound (runtime-cardinality) axis where a static cell count is required"
 
 /// The cells of one group as an OPERAND (a run-time extent is a register).
@@ -914,7 +1016,7 @@ let private hasDynAxis (gs: Grp list) : bool = gs |> List.exists _.IsGDynDense
 /// Is every axis a plain one, of a literal or a run-time extent?
 let private isPlainAxes (gs: Grp list) : bool = gs |> List.forall (fun g -> g.IsGDense || g.IsGDynDense)
 
-let private shapeCells (gs: Grp list) : int64 = gs |> List.fold (fun acc g -> acc * grpCells g) 1L
+let private shapeCells (gs: Grp list) : int64 = gs |> List.map grpCells |> Blade.OrbRank.cellsOrMax
 
 let private isDenseShape (gs: Grp list) : bool = gs |> List.forall (grpCompact >> not)
 
@@ -933,6 +1035,10 @@ let private soleSimplexR (gs: Grp list) : (int * int64 * bool) option =
 // ---------------------------------------------------------------------------
 // Emitter state
 // ---------------------------------------------------------------------------
+
+/// What the calls of a pool scope may have handed back among its pools (gap G964):
+/// nothing, whole arrays, or rows of them.
+type private LentPools = NoneLent | LentWhole | LentRows
 
 /// A STATIC-EXTENT array value: a single flat pool (no Iliffe skeleton),
 /// with every extent a compile-time constant baked into the GEPs and bounds.
@@ -1063,7 +1169,10 @@ and private PoolScope =
       /// Its materialization inside the application is the application's
       /// (`keepPool` treats this scope as the binding's owner), so it is
       /// freed at the application cleanup instead of escaping every scope.
-      OwnedIds: HashSet<IRId> }
+      OwnedIds: HashSet<IRId>
+      /// Whether a pool tracked here may be another one of the body, handed back by
+      /// a call (gap G964): a return then asks the pointers what to free.
+      mutable LentPools: LentPools }
 
 /// One emitted group_keys binding: the llvm-lane port of the C++ lane's
 /// name-suffixed CSR ABI (`<name>__ngroups/__offsets/__perm/__nsrc`,
@@ -1816,7 +1925,8 @@ let private pushPoolScopeKind (c: Ctx) (isKernel: bool) : unit =
                              InlineId = None
                              KnownIds = HashSet(c.Fn.ArrSlots.Keys)
                              IsKernel = isKernel
-                             OwnedIds = HashSet() }
+                             OwnedIds = HashSet()
+                             LentPools = NoneLent }
 
 let private pushPoolScope (c: Ctx) : unit = pushPoolScopeKind c false
 
@@ -2270,6 +2380,23 @@ let private popPoolScope (c: Ctx) (keepReg: string option) (emitFrees: bool) : u
             ln c ($"{p} = load ptr, ptr {slot}")
             ln c ($"call void @blade_free(ptr {p})")
 
+/// Close the innermost scope of a function that returns the pool `p`, where another
+/// register of the scope may hold p too (a choice of pools, a call that may hand an
+/// argument back; gap G964): each pool is freed unless it IS p, asked at run time.
+let private popPoolScopeExcept (c: Ctx) (p: string) : unit =
+    let scope = c.Scope.PoolScopes[c.Scope.PoolScopes.Count - 1]
+    c.Scope.PoolScopes.RemoveAt(c.Scope.PoolScopes.Count - 1)
+    if scope.Pools.Count > 0 then
+        c.Out.AnyFrees <- true
+        needShim c "blade_free"
+        c.Fn.Body.InsertRange(scope.At, scope.Pools |> Seq.map (fun (_, slot) -> $"  store ptr null, ptr {slot}") |> Seq.toList)
+        for (_, slot) in List.ofSeq scope.Pools do
+            let q, same, freed = freshReg c, freshReg c, freshReg c
+            ln c ($"{q} = load ptr, ptr {slot}")
+            ln c ($"{same} = icmp eq ptr {q}, {p}")
+            ln c ($"{freed} = select i1 {same}, ptr null, ptr {q}")
+            ln c ($"call void @blade_free(ptr {freed})")
+
 /// A double as its EXACT bit pattern. `.ll` accepts `double 0x<16 hex>`, and
 /// that spelling is the only one immune to the decimal round-trip question
 /// the C++ lane had to solve separately (floatToCppLiteral's "R" format).
@@ -2561,6 +2688,32 @@ let private arrayShapeOf (t: IRType) : (Sc * Grp list) option =
         | _ -> None
     | _ -> None
 
+/// An array of plain axes of which at least one has a length known only when the
+/// program runs, as a named function's parameter or result has it (gap G536): the
+/// element and, per axis, the literal extent or None. Such an array crosses the call
+/// as its pool pointer and one i64 for each None: a parameter's follow the pointer, a
+/// result's are stored through one pointer each, passed after the arguments.
+let private runTimeArrayShape (t: IRType) : (Sc * int64 option list) option =
+    match Blade.IR.stripUnits t with
+    | ArrayElem arr when not arr.IndexTypes.IsEmpty
+                         && arr.IndexTypes |> List.forall (fun ix ->
+                                ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 && ix.Dependencies.IsEmpty) ->
+        let extents = arr.IndexTypes |> List.map (fun ix -> Blade.IRPrint.tryEvalIntIR ix.Extent)
+        (match scalarTyOf arr.ElemType with
+         | Some e when e <> ScVoid && extents |> List.exists Option.isNone -> Some (e, extents)
+         | _ -> None)
+    | _ -> None
+
+/// Do the axes an array has agree with those its declared type gives? An axis of
+/// run-time length takes any plain axis.
+let private fitsShape (extents: int64 option list) (groups: Grp list) : bool =
+    extents.Length = groups.Length
+    && List.forall2 (fun ext g ->
+            match ext, g with
+            | Some n, GDense m -> m = n
+            | None, (GDense _ | GDynDense _) -> true
+            | _ -> false) extents groups
+
 /// The refusal every array-shaped site shares, so one unsupported index type
 /// reads the same wherever it is met.
 let private requireArray (what: string) (t: IRType) : Sc * Grp list =
@@ -2739,6 +2892,7 @@ let private isRunTimeRange (ix: IRIndexType) : bool =
 let private axisExtentOps (gs: Grp list) : string list =
     gs |> List.collect (function
         | GDynDense len | GCompact (len, _) -> [ len ]
+        | GDynPair (len, _) -> [ len; len ]
         | g -> grpAxes g |> List.map string)
 
 let private i64Bin (c: Ctx) (opcode: string) (lhs: string) (rhs: string) : string =
@@ -2765,6 +2919,13 @@ let private emitRowBase2 (c: Ctx) (n: int64) (strict: bool) (i: string) : string
     let k = 2L * n + 1L - (if strict then 2L else 0L)
     let t = i64Bin c "sub" (string k) i
     let m = i64Bin c "mul" i t
+    i64Bin c "sdiv" m "2"
+
+/// `emitRowBase2` at an extent known when the program runs.
+let private emitRowBase2Op (c: Ctx) (len: string) (strict: bool) (i: string) : string =
+    let twice = i64Bin c "mul" len "2"
+    let k = if strict then i64Bin c "sub" twice "1" else i64Bin c "add" twice "1"
+    let m = i64Bin c "mul" i (i64Bin c "sub" k i)
     i64Bin c "sdiv" m "2"
 
 /// An operand that is a decimal literal, or None. Constant folding at
@@ -3065,6 +3226,8 @@ let private grpOffset (c: Ctx) (g: Grp) (idxs: Val list) : string =
     | GRagged (_, table), [ i; j ] -> i64Add c (raggedOffAt c table i.Reg) j.Reg
     | GRagged _, _ -> refuse "a ragged group addressed by other than (row, element) coordinates"
     | GDomain plan, xs -> domainRankReg c plan xs
+    | GDynPair (len, strict), [ i; p ] -> i64Add c (emitRowBase2Op c len strict i.Reg) p.Reg
+    | GDynPair _, _ -> refuse "a pair simplex addressed by other than two coordinates"
     | _ ->
         let r = grpRank g
         let n = grpExtent g
@@ -3275,6 +3438,14 @@ let private shapeCellsOp (c: Ctx) (gs: Grp list) : string =
     | [ GRagged (rows, table) ] -> raggedOffAt c table rows
     | [ GDynDense len ] -> len
     | [ GCompact (len, _) ] -> len
+    // n(n+1)/2 or n(n-1)/2 cells; an extent past 2^32 answers a count the
+    // allocator refuses, before the product could wrap
+    | [ GDynPair (len, strict) ] ->
+        let cells = i64Bin c "sdiv" (i64Bin c "mul" len (i64Bin c (if strict then "sub" else "add") len "1")) "2"
+        let over, total = freshReg c, freshReg c
+        ln c (renderCmp { Dest = over; Kind = "icmp"; Pred = "sgt"; Ty = ScI64; Lhs = len; Rhs = "4294967295" })
+        ln c ($"{total} = select i1 {over}, i64 {System.Int64.MaxValue}, i64 {cells}")
+        total
     // A plain shape with run-time axes (gap G600): the product of the extents,
     // none of them negative. A product past Int64 answers the largest count,
     // which the allocator refuses: a wrapped one would be a small pool.
@@ -3819,6 +3990,19 @@ let private readAtOwnLevel (c: Ctx) (writes: Lazy<bool>) (idxs: Val list) (last:
             emitAtLoopHead c (frames[at]) read
         | _ -> refuse "a kernel that may write, under a consumer that does not walk its cells level by level (an outer parameter is bound once per cell of its own level)"
 
+/// The canonical cells of a pair simplex of run-time extent, in pool order: the
+/// body gets the row, the column's storage coordinate and the pool offset.
+let private emitDynPairNest (c: Ctx) (groups: Grp list) (body: Val -> Val -> Val -> unit) : unit =
+    match groups with
+    | [ GDynPair (len, strict) ] ->
+        emitCountedLoopTo c len (fun i ->
+            let row = emitRowBase2Op c len strict i
+            let room = i64Bin c "sub" len i
+            let cells = if strict then i64Bin c "sub" room "1" else room
+            emitCountedLoopTo c cells (fun p ->
+                body { Reg = i; Ty = ScI64 } { Reg = p; Ty = ScI64 } { Reg = i64Add c row p; Ty = ScI64 }))
+    | _ -> refuse "a pair-simplex walk over another shape"
+
 /// Enumerate a whole shape's STORAGE coordinates, innermost group last,
 /// handing the body the coordinates and the pool offset. Dense groups are
 /// plain counted loops; a compact group is its serial triangle. Bricking is
@@ -4213,6 +4397,8 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
               | [ GDynDense len ], 0 | [ GCompact (len, _) ], 0 -> { Reg = len; Ty = ScI64 }
               | groups, d when hasDynAxis groups && isPlainAxes groups && d >= 0 && d < groups.Length ->
                   { Reg = grpCellsOp groups[d]; Ty = ScI64 }
+              // one index record, two physical axes of one length
+              | [ GDynPair (len, _) ], (0 | 1) -> { Reg = len; Ty = ScI64 }
               | groups, d ->
                   let extents = axisExtents groups
                   let d = recordAxis groups d
@@ -5250,7 +5436,10 @@ and private emitMatch (c: Ctx) (whole: IRExpr) (scrutinee: IRExpr) (cases: IRMat
     | Some s -> loadSlot c s resTy
     | None -> { Reg = ""; Ty = ScVoid }
 
-and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val =
+and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val = fst (emitShapedCall c func args)
+
+/// A call's value, and the axes of an array result.
+and private emitShapedCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val * Grp list =
     let callable =
         match func with
         | IRVar (id, _) ->
@@ -5261,6 +5450,7 @@ and private emitCall (c: Ctx) (func: IRExpr) (args: IRExpr list) : Val =
     match tupleKeySubstituted c callable args with
     | Some (cl, flat) -> emitCallOf c cl flat true
     | None -> emitCallOf c callable args false
+
 
 /// A TUPLE PARAMETER called with a SPELLED tuple (`h((a, b), q)`): the lane has
 /// no tuple scalar, so the call is made to the callee with that parameter
@@ -5319,7 +5509,7 @@ and private tupleKeySubstituted (c: Ctx) (callable: IRCallable) (args: IRExpr li
             | None -> [ (p, a) ])
     let ps = flat |> List.mapi (fun k (p, _) -> { p with Index = k })
     Some ({ callable with Params = ps; Body = body }, List.map snd flat)
-and private emitCallOf (c: Ctx) (callable: IRCallable) (args: IRExpr list) (keySubstituted: bool) : Val =
+and private emitCallOf (c: Ctx) (callable: IRCallable) (args: IRExpr list) (keySubstituted: bool) : Val * Grp list =
     if callable.IsArityPoly then refuse ($"a call to the arity-polymorphic function '{callable.SourceName}'")
     if callable.IsCudaKernel || callable.IsMpiParallel then
         refuse ($"a call to '{callable.SourceName}', which carries a cuda/mpi strategy")
@@ -5439,12 +5629,12 @@ and private emitCallOf (c: Ctx) (callable: IRCallable) (args: IRExpr list) (keyS
                             | _ -> av
                     match arrayShapeOf p.Type with
                     | Some _ -> KArray (orderedArr ())
-                    | None when (raggedArrShape p.Type).IsSome -> KArray (orderedArr ())
+                    | None when (raggedArrShape p.Type).IsSome || (runTimeArrayShape p.Type).IsSome -> KArray (orderedArr ())
                     | None -> KScalar (emitExpr c a))
             afterArguments ()
             // the arguments are the caller's; the BODY is located at the
             // function's own declaration (gap G76, withCalleeDecl)
-            match arrayShapeOf callable.RetType with
+            match (arrayShapeOf callable.RetType |> Option.map ignore), (runTimeArrayShape callable.RetType |> Option.map ignore) with
             // an ARRAY-returning capturing callee (`lambda(q) -> g2`): its
             // result is a VALUE, as a named function's is (decision 6, L22:
             // the call returns a computed private copy, W3 contract row
@@ -5453,14 +5643,14 @@ and private emitCallOf (c: Ctx) (callable: IRCallable) (args: IRExpr list) (keyS
             // private copy, or the memo slot's copy where the plan says the
             // value escapes) and the call hands out that pool. It used to be
             // emitted as a scalar and refused ("unbound variable").
-            | Some _ ->
+            | Some (), _ | _, Some () ->
                 List.iter2 (bindKernelParam c) callable.Params kargs
                 let a = withCalleeDecl c callable (fun () -> framePushFor c callable; let a = materializeExpr c callable.Body in framePop c; a)
                 (match a.Src with
-                 | APool p -> { Reg = p; Ty = ScStr }
+                 | APool p -> { Reg = p; Ty = ScStr }, a.Groups
                  | _ -> refuse ($"an array-returning call of '{callable.SourceName}' whose result is not stored"))
-            | None ->
-            withCalleeDecl c callable (fun () -> applyKernel c callable kargs)
+            | None, None ->
+            withCalleeDecl c callable (fun () -> applyKernel c callable kargs), []
         finally c.Scope.Inlining.Remove callable.Id |> ignore
     else
     if List.length callable.Params <> List.length args then
@@ -5494,9 +5684,11 @@ and private emitCallOf (c: Ctx) (callable: IRCallable) (args: IRExpr list) (keyS
     // `mut` work: the callee's element writes land in the caller's storage
     // because there is only one pool. Materializing here is therefore not an
     // optimization -- a producer has no address for the callee to write to.
+    let argPools = Dictionary<int, string * Sc * Grp list>()
     let argVals =
         List.zip callable.Params args
-        |> List.collect (fun (p, a) ->
+        |> List.indexed
+        |> List.collect (fun (position, (p, a)) ->
             // the ordered path (G57): argument k is its own positional
             // statement in main; materializeExpr then forces a bare deferred
             // argument at its own position, under its own name
@@ -5507,7 +5699,9 @@ and private emitCallOf (c: Ctx) (callable: IRCallable) (args: IRExpr list) (keyS
                 if av.Elem <> elem || av.Groups <> groups then
                     refuse ($"argument shape disagrees with parameter '{p.Name}' of '{callable.SourceName}'")
                 (match av.Src with
-                 | APool ptr -> [ (ScStr, ptr) ]
+                 | APool ptr ->
+                     argPools[position] <- (ptr, av.Elem, av.Groups)
+                     [ (ScStr, ptr) ]
                  | _ -> refuse "an unmaterialized array argument")
             | None ->
                 match raggedArrShape p.Type with
@@ -5523,14 +5717,35 @@ and private emitCallOf (c: Ctx) (callable: IRCallable) (args: IRExpr list) (keyS
                      | _ ->
                          refuse ($"argument shape disagrees with ragged parameter '{p.Name}' of '{callable.SourceName}'"))
                 | None ->
+                match runTimeArrayShape p.Type with
+                | Some (elem, extents) ->
+                    let av = materializeExpr c a
+                    if av.Elem <> elem || not (fitsShape extents av.Groups) then
+                        refuse ($"argument shape disagrees with parameter '{p.Name}' of '{callable.SourceName}'")
+                    (match av.Src with
+                     | APool ptr ->
+                         (ScStr, ptr) :: (List.zip extents av.Groups |> List.choose (fun (ext, g) -> if ext.IsNone then Some (ScI64, grpCellsOp g) else None))
+                     | _ -> refuse "an unmaterialized array argument")
+                | None ->
                     let sc = requireScalar ($"parameter '{p.Name}' of '{callable.SourceName}'") p.Type
                     let v = coerce c sc (emitExpr c a)
                     [ (sc, v.Reg) ])
     afterArguments ()
-    match arrayShapeOf callable.RetType with
-    | Some _ ->
+    let resultExtents =
+        match arrayShapeOf callable.RetType, runTimeArrayShape callable.RetType with
+        | Some (_, groups), _ -> Some (groups |> List.map Choice1Of2)
+        | None, Some (_, extents) ->
+            Some (extents |> List.map (function Some n -> Choice1Of2 (GDense n) | None -> Choice2Of2 (allocaOf c "i64")))
+        | None, None -> None
+    match resultExtents with
+    | Some axes ->
         let dest = freshReg c
-        ln c (renderCall { Dest = Some dest; RetTy = ScStr; Callee = sym; Args = argVals })
+        let slots = axes |> List.choose (function Choice2Of2 slot -> Some (ScStr, slot) | Choice1Of2 _ -> None)
+        ln c (renderCall { Dest = Some dest; RetTy = ScStr; Callee = sym; Args = argVals @ slots })
+        let groups =
+            axes |> List.map (function
+                | Choice1Of2 g -> g
+                | Choice2Of2 slot -> GDynDense (loadSlot c slot ScI64).Reg)
         // A FreshPool callee's return is a pool THIS frame owns: track it
         // like a local allocation, so the enclosing scope's exit frees it.
         // This was the arena model's last unbounded edge -- an array-returning
@@ -5541,16 +5756,50 @@ and private emitCallOf (c: Ctx) (callable: IRCallable) (args: IRExpr list) (keyS
             let slot = allocaOf c "ptr"
             ln c ($"store ptr {dest}, ptr {slot}")
             c.Scope.PoolScopes[c.Scope.PoolScopes.Count - 1].Pools.Add(dest, slot)
-        { Reg = dest; Ty = ScStr }
+        // ... or an argument's own pool, which the pointers tell (gap G964): the slot
+        // holds the result only when it stands in none of them.
+        elif c.Scope.PoolScopes.Count > 0 && c.Mod.Facts.LentReturns.Contains callable.Id then
+            match Blade.CodeGenExprSupport.freshReturnOf (IRVar (callable.Id, IRTUnit)), arrayShapeOf callable.RetType with
+            | Blade.CodeGenState.LentOrNew (positions, true), Some (_, retGroups)
+                    when positions |> List.forall (fun i -> argPools.ContainsKey i) ->
+                let mutable isNew = "true"
+                let mutable rows = false
+                for i in positions do
+                    let (pool, elem, groups) = argPools[i]
+                    let apart =
+                        if groups = retGroups then
+                            let ne = freshReg c
+                            ln c ($"{ne} = icmp ne ptr {dest}, {pool}")
+                            ne
+                        else
+                            rows <- true
+                            let below, beyond, outside = freshReg c, freshReg c, freshReg c
+                            let last = gepCell c elem pool (shapeCellsOp c groups)
+                            ln c ($"{below} = icmp ult ptr {dest}, {pool}")
+                            ln c ($"{beyond} = icmp uge ptr {dest}, {last}")
+                            ln c ($"{outside} = or i1 {below}, {beyond}")
+                            outside
+                    let both = freshReg c
+                    ln c ($"{both} = and i1 {isNew}, {apart}")
+                    isNew <- both
+                let own = freshReg c
+                ln c ($"{own} = select i1 {isNew}, ptr {dest}, ptr null")
+                let slot = allocaOf c "ptr"
+                ln c ($"store ptr {own}, ptr {slot}")
+                let scope = c.Scope.PoolScopes[c.Scope.PoolScopes.Count - 1]
+                scope.Pools.Add(dest, slot)
+                scope.LentPools <- (if rows || scope.LentPools = LentRows then LentRows else LentWhole)
+            | _ -> ()
+        { Reg = dest; Ty = ScStr }, groups
     | None ->
     let retTy = requireScalar ($"the return type of '{callable.SourceName}'") callable.RetType
     if retTy = ScVoid then
         ln c (renderCall { Dest = None; RetTy = ScVoid; Callee = sym; Args = argVals })
-        { Reg = ""; Ty = ScVoid }
+        { Reg = ""; Ty = ScVoid }, []
     else
         let dest = freshReg c
         ln c (renderCall { Dest = Some dest; RetTy = retTy; Callee = sym; Args = argVals })
-        { Reg = dest; Ty = retTy }
+        { Reg = dest; Ty = retTy }, []
 
 /// Claim a symbol for a callable and queue its body. The symbol is recorded
 /// BEFORE the body is emitted, which is exactly what makes self-recursion work
@@ -6721,19 +6970,21 @@ and private publishBinding (c: Ctx) (id: IRId) : unit =
         | _ ->
             match c.Fn.ArrSlots.TryGetValue id with
             | true, ({ Src = APool p } as a)
-                when a.Groups |> List.forall (function GDense _ | GSym _ | GAnti _ | GDynDense _ -> true | _ -> false) ->
+                when a.Groups |> List.forall (function GDense _ | GSym _ | GAnti _ | GDynDense _ | GDynPair _ -> true | _ -> false) ->
                 let declare (decl: string) = if not (c.Out.Globals.Contains decl) then c.Out.Globals.Add decl
                 declare ($"{sym} = internal global ptr null")
                 ln c ($"store ptr {p}, ptr {sym}")
                 // a run-time extent (gap G600) crosses in a global of its own
                 let groups =
                     a.Groups |> List.mapi (fun k g ->
-                        match g with
-                        | GDynDense len ->
+                        let publishLen (len: string) =
                             let ext = $"{sym}_n{k}"
                             declare ($"{ext} = internal global i64 0")
                             ln c ($"store i64 {len}, ptr {ext}")
-                            GDynDense ext
+                            ext
+                        match g with
+                        | GDynDense len -> GDynDense (publishLen len)
+                        | GDynPair (len, strict) -> GDynPair (publishLen len, strict)
                         | g -> g)
                 c.Mod.Published[id] <- PubArray (sym, a.Elem, groups)
             | _ ->
@@ -7958,6 +8209,25 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
             storeCell c a.Elem (gepCell c a.Elem ptr (storageOffset c groups dstIdxs)) v)
         { a with Groups = groups; Src = APool ptr; RowOpBytes = 0L }
 
+    // subset(A, d, lo..hi): a hard copy into a fresh pool, as the C++ lane makes it. An axis whose length is known
+    // to be too short (an instance of a generic function) is the C++ lane's: its guard panics.
+    | IRSubset (arrExpr, dim, start, length) ->
+        let a = consumeArrOperandAnyOrderTotal c arrExpr
+        if not (a.Groups |> List.forall (function GDense _ -> true | _ -> false)) then
+            refuse "subset of a compact, ragged, or runtime-extent array"
+        let groups = a.Groups |> List.mapi (fun d g -> if d = dim then GDense length else g)
+        (match List.tryItem dim a.Groups with
+         | Some (GDense n) when start + length <= n -> ()
+         | _ -> refuse "subset past the end of its axis")
+        if snd (requireArray "a subset result" (typeOf e)) <> groups then
+            refuse "a subset whose checked type disagrees with its operand shape"
+        let ptr = allocPool c a.Elem (string (shapeCells groups))
+        let extents = a.Extents |> List.mapi (fun d n -> if d = dim then length else n)
+        emitNest c extents (fun idxs ->
+            let src = idxs |> List.mapi (fun d i -> if d = dim && start > 0L then { Reg = i64Add c i.Reg (string start); Ty = ScI64 } else i)
+            storeCell c a.Elem (gepCell c a.Elem ptr (storageOffset c groups idxs)) (readCell c a src))
+        { a with Groups = groups; Src = APool ptr; RowOpBytes = 0L }
+
     | IRZip _ -> refuse "zip(...) outside a method_for (a bare zip has no materialized shape)"
 
     // mask(A, pred): the Bool PRESENCE array over A's own index space --
@@ -8148,6 +8418,13 @@ and private materialize (c: Ctx) (a: ArrVal) : ArrVal =
             let v = coerce c a.Elem (readCell c a [ { Reg = k; Ty = ScI64 } ])
             storeCell c a.Elem (gepCell c a.Elem ptr k) v)
         { a with Src = APool ptr }
+    // The packed triangle of a run-time extent (gap G536), row by row.
+    | AVirt _ when (match a.Groups with [ GDynPair _ ] -> true | _ -> false) ->
+        let ptr = allocPool c a.Elem (shapeCellsOp c a.Groups)
+        emitDynPairNest c a.Groups (fun i p off ->
+            let v = coerce c a.Elem (readCell c a [ i; p ])
+            storeCell c a.Elem (gepCell c a.Elem ptr off.Reg) v)
+        { a with Src = APool ptr }
     // Several plain axes, one of them of a run-time extent (gap G600): the
     // row-major nest over the extent operands.
     | AVirt _ when hasDynAxis a.Groups && isPlainAxes a.Groups ->
@@ -8232,8 +8509,8 @@ and private trySyrkTileCore (c: Ctx) (a: ArrVal) : ArrVal option =
             None
         if not (Blade.CodeGenExprSupport.syrkTileEnabled ()) then
             decline "BLADE_SYRK_TILE=0/off: the brick nest with a per-cell dot (A/B knob)"
-        elif not (Blade.CodeGenExprSupport.packedTriWorth "double" Blade.CodeGenExprSupport.RivalLlvmNest p k) then
-            decline "below the syrk-tile crossover (p >= 16, k >= 4): the per-cell nest wins"
+        elif not (Blade.CodeGenExprSupport.packedTriWorth "double" (Blade.CodeGenExprSupport.commNestRival "double" k) p k) then
+            decline "below the syrk-tile crossover (packedTriWorth): the per-cell nest wins"
         elif c.Mod.Callables |> Map.exists (fun _ cl -> cl.IsRepro) then
             decline "a `where repro` function in the module (the tile object follows the build's contraction mode, not a function's)"
         else
@@ -8647,7 +8924,7 @@ and private producerCannotFail (c: Ctx) (id: IRId) : bool =
     // index the shape fixes -- no arithmetic, no subscript to prove, nothing
     // that can fail (functions/071 used to evaluate the whole 9-cell decompact
     // at every one-cell read)
-    | Some (IRDecompact (a, _)) | Some (IRTranspose (a, _, _)) -> inputStored a
+    | Some (IRDecompact (a, _)) | Some (IRTranspose (a, _, _)) | Some (IRSubset (a, _, _, _)) -> inputStored a
     | _ -> false
 
 /// A SOLE-READ deferred MODULE binding at a forcing use (gap G60 (b)). Its
@@ -10207,11 +10484,29 @@ and private applyRuntimeRanges (c: Ctx) (info: ApplyInfo) (cl: IRCallable) (cg: 
            | [ b ] -> (b.Elements |> List.map _.ArrayPosition |> List.sort) <> [ 0 .. info.Arrays.Length - 1 ]
            | _ -> true) then
         refuse "a co-iteration of a run-time range over more than one axis"
+    let outputIndexes =
+        match Blade.IR.stripUnits info.OutputType with
+        | ArrayElem arr -> arr.IndexTypes
+        | _ -> []
+    // A PAIR MAP over one axis twice (`method_for(xs, xs)` under `comm` or
+    // `anticomm`): the second level starts at the first one's cell, and the cells
+    // are stored as the packed triangle the output's type asks for.
+    let pair =
+        match cg.Bindings, outputIndexes with
+        | [ outer; inner ], [ ix ]
+            when not coIterates && ix.Rank = 2 && ix.IxKind = IxKPlain
+                 && (ix.Symmetry = SymSymmetric || ix.Symmetry = SymAntisymmetric)
+                 && outer.BoundDependencies.IsEmpty && outer.StrictOffset = 0
+                 && inner.BoundDependencies = [ 0 ] && inner.StrictOffset = (if ix.Symmetry = SymAntisymmetric then 1 else 0)
+                 && outer.Elements.Length = 1 && inner.Elements.Length = 1 ->
+            (match info.Arrays with
+             | [ IRVar (a, _); IRVar (b, _) ] when a = b -> Some (ix.Symmetry = SymAntisymmetric)
+             | _ -> None)
+        | _ -> None
     if cg.HasReynolds
-       || cg.Bindings |> List.exists (fun b -> not b.BoundDependencies.IsEmpty || b.StrictOffset <> 0 || (not coIterates && b.Elements.Length <> 1))
-       || (match Blade.IR.stripUnits info.OutputType with
-           | ArrayElem arr -> arr.IndexTypes |> List.exists (fun ix -> ix.Symmetry <> SymNone)
-           | _ -> false) then
+       || (pair.IsNone
+           && (cg.Bindings |> List.exists (fun b -> not b.BoundDependencies.IsEmpty || b.StrictOffset <> 0 || (not coIterates && b.Elements.Length <> 1))
+               || outputIndexes |> List.exists (fun ix -> ix.Symmetry <> SymNone))) then
         refuse "a map over a run-time extent in a triangular or Reynolds nest"
     if info.KernelOutputRank <> 0 || (coIterates && info.KernelInputRanks |> List.exists ((<>) 0)) then
         refuse "a map over a run-time extent whose kernel returns an array, or takes rows of a co-iteration"
@@ -10279,18 +10574,30 @@ and private applyRuntimeRanges (c: Ctx) (info: ApplyInfo) (cl: IRCallable) (cg: 
             | ArrayElem arr -> requireScalar "a combinator's element" arr.ElemType
             | t -> requireScalar "a combinator's result" t
     let mapWrites = lazy (Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues (IRApplyCombinator info))
-    { Elem = elem; Groups = levelGroups
+    let groups =
+        match pair, levelGroups with
+        | Some strict, [ GDynDense len; GDynDense _ ] -> [ GDynPair (len, strict) ]
+        | Some _, _ -> refuse "a triangular map over a stored axis of literal length beside run-time rows"
+        | None, _ -> levelGroups
+    { Elem = elem; Groups = groups
       RowOpBytes = (if mapWrites.Value then orderedCells else 0L)
       Src = AVirt (fun c2 idxs ->
+        // a pair map's column counts from the row's own cell
+        let absolute =
+            match pair, idxs with
+            | Some strict, [ i; p ] ->
+                let j = addI64 c2 i p
+                [ i; (if strict then addI64 c2 j { Reg = "1"; Ty = ScI64 } else j) ]
+            | _ -> idxs
         operands |> List.iteri (fun pos o ->
             let mine = levelsOf pos
             match o with
             | Choice1Of2 (_, start) ->
                 for (li, el) in mine do
-                    bindKernelParam c2 (paramOf el) (KScalar (addI64 c2 (idxs[li]) { Reg = start; Ty = ScI64 }))
+                    bindKernelParam c2 (paramOf el) (KScalar (addI64 c2 (absolute[li]) { Reg = start; Ty = ScI64 }))
             | Choice2Of2 v ->
                 let last = mine |> List.map fst |> List.max
-                let coords = mine |> List.map (fun (li, _) -> idxs[li])
+                let coords = mine |> List.map (fun (li, _) -> absolute[li])
                 let arg =
                     if coords.Length < v.Groups.Length then KArray (rowView c2 v coords)
                     else KScalar (readAtOwnLevel c2 mapWrites idxs last (fun () -> readCell c2 v coords))
@@ -11525,6 +11832,37 @@ and private emitCompactFold (c: Ctx) (a: ArrVal) (cl: IRCallable) (accTy: Sc) (i
                 (fun coords _ -> feed part havePart (readCell c a coords))
             loadSlot c acc accTy
 
+/// The map a cell-read helper reads: `__bfr(i, j) = d(i, j)`, its body one subscript by its own parameters in order (the
+/// shape CodeGen's read-helper census takes).
+and private readHelperBinder (c: Ctx) (id: IRId) : IRExpr option =
+    match Map.tryFind id c.Mod.Callables with
+    | Some { Captures = []; Params = ps; Body = IRIndex ((IRVar _ as binder), idxs, _) }
+        when idxs.Length = ps.Length && List.forall2 (fun ix (p: IRParam) -> match ix with IRVar (v, _) -> v = p.VarId | _ -> false) idxs ps -> Some binder
+    | _ -> None
+
+/// The private-memo slot of the waiting map a logical walk reads, filled ahead of the walk: the pool the orbit-class
+/// fold passes over (the C++ lane's twin is CodeGenBinding.memoWalkSource). None: the source is stored, its plan serves
+/// none of the walk's kernels, or a cell may not read it.
+// WALKER: whitelist -- takes the walk's source only as the NAME of a waiting map (an orbit plan's source is a name; its children are not reads of the slot); default None = "no slot serves this walk", safe because tryOrbitFold then reads a stored source or keeps the logical walk
+and private memoWalkPool (c: Ctx) (compExpr: IRExpr) (walk: Blade.OrbitFold.OrbitPlan) : ArrVal option =
+    let simplex = (walk.Rank, walk.Extent, walk.Strict)
+    match walk.SourceExpr with
+    | IRVar (id, _) as source ->
+        (match c.Fn.ArrSlots.TryGetValue id with
+         | true, ({ Src = (AVirt _ | AVirtFlat _) } as waiting) when soleSimplexR waiting.Groups = Some simplex ->
+             (match Blade.OptimizePrivateMemo.planFor id with
+              | Some p when Blade.OrbitFold.slotServesWalk (p.FillMode = Blade.OptimizePlans.MemoFillEager) (readHelperBinder c)
+                                (fun callable -> p.Uses |> List.exists (fun u -> u.Callable = callable))
+                                (Blade.OrbitFold.walkKernels (fun e -> e) resolveCallable compExpr) walk.Body ->
+                  // the walk's cells read the map as an inlined kernel body does: privately, so nothing of it is printed
+                  let depth = if c.Fn.InFunction then 0 else 1
+                  c.Scope.InlinedCallee <- c.Scope.InlinedCallee + depth
+                  try memoPlanOf c id |> Option.map (fun p -> memoSlotOf c p id source)
+                  finally c.Scope.InlinedCallee <- c.Scope.InlinedCallee - depth
+              | _ -> None)
+         | _ -> None)
+    | _ -> None
+
 /// The ORBIT-CLASS FOLD (Blade.OrbitFold, whose header carries the proof that
 /// it is the logical sum regrouped; the C++ lane's twin is
 /// CodeGenBinding.genOrbitFoldCpp, same nest, same accumulators, same
@@ -11534,7 +11872,14 @@ and private emitCompactFold (c: Ctx) (a: ArrVal) (cl: IRCallable) (accTy: Sc) (i
 // Takes the orbit-class fold only on OrbitFold.recognise's plan; defaults None = "logical walk" (decline), and the print mark () for a non-name source matches consumeArrOperand, which also marks only a head module name
 and private tryOrbitFold (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (initExpr: IRExpr) : Val option =
     let name id = match Map.tryFind id c.Mod.ModuleNames with Some n -> n | None -> $"__v{id}"
-    match Blade.OrbitFold.recognise id resolveCallable name compExpr kernelExpr initExpr with
+    // A walk whose reads are read-helper calls is recognised through them, and taken only over a private-memo slot.
+    let throughHelper = ref false
+    let recognised =
+        match Blade.OrbitFold.recognise id resolveCallable name compExpr kernelExpr initExpr with
+        | Blade.OrbitFold.NotOrbit ->
+            Blade.OrbitFold.recognise id (Blade.OrbitFold.readBackHelpers (readHelperBinder c) throughHelper resolveCallable) name compExpr kernelExpr initExpr
+        | r -> r
+    match recognised with
     | Blade.OrbitFold.Orbit p ->
         match scalarTyOf (IRTScalar p.AccTy), scalarTyOf (IRTScalar p.ElemTy) with
         // G41 (Codex re-re-review, finding 13): the orbit-class fold
@@ -11547,6 +11892,10 @@ and private tryOrbitFold (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (initE
                                   && (c.Scope.FoldOperandWrites
                                       || Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues p.SourceExpr) -> None
         | Some accTy, Some _ when accTy = ScF64 || accTy = ScI64 ->
+            match memoWalkPool c compExpr p with
+            | Some slot -> Some (emitOrbitFold c p slot accTy)
+            | None when throughHelper.Value -> None
+            | None ->
             let a = emitArr c p.SourceExpr
             (match soleSimplexR a.Groups with
              | Some (r, n, strict) when r = p.Rank && n = p.Extent && strict = p.Strict && hasFlatRead a ->
@@ -13103,7 +13452,7 @@ and private emitTupleParts (c: Ctx) (e: IRExpr) : ValKind list =
                 |> List.map (fun (p, a) ->
                     match arrayShapeOf p.Type with
                     | Some _ -> KArray (emitArr c a)
-                    | None when (raggedArrShape p.Type).IsSome -> KArray (emitArr c a)
+                    | None when (raggedArrShape p.Type).IsSome || (runTimeArrayShape p.Type).IsSome -> KArray (emitArr c a)
                     | None -> KScalar (emitExpr c a))
             List.iter2 (bindKernelParam c) cl.Params kargs
             // The inlined BODY is the function the C++ lane calls, so a guard
@@ -13129,13 +13478,17 @@ and private emitTupleParts (c: Ctx) (e: IRExpr) : ValKind list =
 
 /// A call whose RESULT is an array. The ABI is the same one every array uses:
 /// the callee returns the pool pointer, and the caller reads the shape off the
-/// declared return type -- no descriptor struct, per plan section 5.
+/// declared return type -- no descriptor struct, per plan section 5. An axis whose
+/// length the type does not give comes back beside it (`runTimeArrayShape`).
 // WALKER: evaluator -- emits an array-returning call; default refuses "a non-call in array-call position"
 and private emitArrCall (c: Ctx) (e: IRExpr) : ArrVal =
     match e with
     | IRApp (func, args, retType) ->
-        let (elem, groups) = requireArray "an array-returning call" retType
-        let v = emitCall c func args
+        let elem =
+            match runTimeArrayShape retType with
+            | Some (elem, _) -> elem
+            | None -> fst (requireArray "an array-returning call" retType)
+        let v, groups = emitShapedCall c func args
         { Elem = elem; Groups = groups; Src = APool v.Reg; RowOpBytes = 0L }
     | _ -> refuse "a non-call in array-call position"
 
@@ -13147,6 +13500,9 @@ and private emitArrCall (c: Ctx) (e: IRExpr) : ArrVal =
 type private ParamKind =
     | PScalar of Sc
     | PArray of Sc * Grp list
+    /// An array with an axis of run-time length (`runTimeArrayShape`): the pool
+    /// pointer, then one i64 for each such axis.
+    | PRunTimeArray of Sc * int64 option list
     /// The ragged pair: pool pointer plus its offsets-table pointer, two
     /// arguments -- the "carry the per-row shape across the boundary as a
     /// separate pointer" ABI, spelled with offsets rather than lens because
@@ -13317,11 +13673,13 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
                  let r = freshReg c
                  c.Fn.Allocas.Add($"  {r} = load ptr, ptr {sym}")
                  let groups =
+                     let load (ext: string) =
+                         let n = freshReg c
+                         c.Fn.Allocas.Add($"  {n} = load i64, ptr {ext}")
+                         n
                      groups |> List.map (function
-                         | GDynDense ext ->
-                             let n = freshReg c
-                             c.Fn.Allocas.Add($"  {n} = load i64, ptr {ext}")
-                             GDynDense n
+                         | GDynDense ext -> GDynDense (load ext)
+                         | GDynPair (ext, strict) -> GDynPair (load ext, strict)
                          | g -> g)
                  c.Fn.ArrSlots[rid] <- { Elem = elem; Groups = groups; Src = APool r; RowOpBytes = 0L }
              | _ -> ()
@@ -13340,6 +13698,9 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
             | None ->
                 match raggedArrShape p.Type with
                 | Some (elem, rows) -> (i, p, PRagged (elem, rows))
+                | None ->
+                match runTimeArrayShape p.Type with
+                | Some (elem, extents) -> (i, p, PRunTimeArray (elem, extents))
                 | None ->
                     let sc = requireScalar ($"parameter '{p.Name}' of '{cl.Name}'") p.Type
                     if sc = ScVoid then refuse ($"a unit parameter on '{cl.Name}'")
@@ -13361,7 +13722,19 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
             match k with
             | PScalar sc -> sprintf "%s%s %%a%d" (llTy sc) (paramAttr ()) i
             | PArray _ -> sprintf "ptr%s %%a%d" arrayParamAttrs i
+            | PRunTimeArray (_, extents) ->
+                sprintf "ptr%s %%a%d" arrayParamAttrs i
+                :: [ for k in 0 .. extents.Length - 1 do
+                       if extents[k].IsNone then sprintf "i64%s %%a%dn%d" (paramAttr ()) i k ]
+                |> String.concat ", "
             | PRagged _ -> sprintf "ptr%s %%a%d, ptr%s %%a%dr" arrayParamAttrs i arrayParamAttrs i)
+    // the run-time lengths of an array result, written before `ret`
+    let resultLengths =
+        match arrayShapeOf cl.RetType, runTimeArrayShape cl.RetType with
+        | None, Some (_, extents) -> [ for k in 0 .. extents.Length - 1 do if extents[k].IsNone then k, $"%%rn{k}" ]
+        | _ -> []
+    let signature =
+        signature @ (resultLengths |> List.map (fun (_, r) -> $"ptr{paramAttr ()} {r}"))
         |> String.concat ", "
     // NOT `noalias` on an array RETURN either: a body whose result is one of
     // its own parameters returns that pointer unchanged (`materialize` of an
@@ -13380,6 +13753,11 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
             c.Fn.Slots[p.VarId] <- (slot, sc)
             c.Fn.NameSlots[p.Name] <- (slot, sc)
         | PArray (elem, groups) ->
+            let a = { Elem = elem; Groups = groups; Src = APool (sprintf "%%a%d" i); RowOpBytes = 0L }
+            c.Fn.ArrSlots[p.VarId] <- a
+            c.Fn.NameArrSlots[p.Name] <- a
+        | PRunTimeArray (elem, extents) ->
+            let groups = extents |> List.mapi (fun k ext -> match ext with Some n -> GDense n | None -> GDynDense (sprintf "%%a%dn%d" i k))
             let a = { Elem = elem; Groups = groups; Src = APool (sprintf "%%a%d" i); RowOpBytes = 0L }
             c.Fn.ArrSlots[p.VarId] <- a
             c.Fn.NameArrSlots[p.Name] <- a
@@ -13440,8 +13818,16 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
     c.Stmt.StmtSlots <- Dictionary(c.Fn.ArrSlots)
     c.Stmt.HoistedIds.Clear()
     setSpine c (Some cl.Body) true
-    match arrayShapeOf cl.RetType with
-    | Some (elem, groups) ->
+    let returned =
+        match arrayShapeOf cl.RetType with
+        | Some (elem, groups) -> Some (elem, Choice1Of2 groups)
+        | None -> runTimeArrayShape cl.RetType |> Option.map (fun (elem, extents) -> (elem, Choice2Of2 extents))
+    match returned with
+    | Some (elem, declared) ->
+        let fits (result: Grp list) =
+            match declared with
+            | Choice1Of2 groups -> result = groups
+            | Choice2Of2 extents -> fitsShape extents result
         // An array-returning function hands back the pool pointer. The result
         // must be MATERIALIZED before it leaves: a producer's closure captures
         // this frame's slots, which do not survive the return.
@@ -13481,7 +13867,7 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
                     | Ok (ptr, slot) ->
                         let producer = applyToArr c proof.Tail
                         match producer.Src with
-                        | AVirt _ when producer.Elem = ScF64 && producer.Groups = groups ->
+                        | AVirt _ when producer.Elem = ScF64 && fits producer.Groups ->
                             ln c ($"; A04: same-cell return: function v{proof.Function} donor v{proof.Donor} backing {ptr} slot {slot}")
                             let result = fillDensePool c ptr producer
                             record Blade.Effects.Applied [$"donor v{proof.Donor}, owned backing {ptr}, tracking slot {slot}; old cell loaded before same-index store"]
@@ -13508,16 +13894,52 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
                             // already stored; prepare the original producer ONCE.
                             let producer = applyToArr c info
                             match producer.Src with
-                            | AVirt _ when producer.Elem = ScF64 && producer.Groups = groups ->
+                            | AVirt _ when producer.Elem = ScF64 && fits producer.Groups ->
                                 ln c ($"; A03: return pool reuse: function v{cl.Id} donor v{donor} backing {ptr} slot {slot}")
                                 let result = fillDensePool c ptr producer
                                 record Blade.Effects.Applied [ $"owned backing {ptr}, tracking slot {slot}; completed independent input; original dense fill" ]
                                 result
                             | _ -> refuse "return pool reuse: prepared producer contradicts its dense scalar preflight"
                 emitReturn Map.empty cl.Body
-        if result.Elem <> elem || result.Groups <> groups then
+        if result.Elem <> elem || not (fits result.Groups) then
             refuse ($"the body of '{cl.Name}' produces a shape its return type does not declare")
         (match result.Src with
+         | APool p when c.Mod.Facts.SettledReturns.Contains cl.Id ->
+             // The caller frees what this returns. An array the frame holds leaves with
+             // the value and its record is cleared; anything else (a row, the caller's
+             // own array) is copied. Then every other pool of the frame is freed.
+             let chosen = allocaOf c "ptr"
+             ln c ($"store ptr {p}, ptr {chosen}")
+             let own =
+                 (None, List.ofSeq c.Scope.PoolScopes[c.Scope.PoolScopes.Count - 1].Pools)
+                 ||> List.fold (fun (any: string option) (_, slot) ->
+                     let (held, same, kept) = (freshReg c, freshReg c, freshReg c)
+                     ln c ($"{held} = load ptr, ptr {slot}")
+                     ln c ($"{same} = icmp eq ptr {held}, {p}")
+                     ln c ($"{kept} = select i1 {same}, ptr null, ptr {held}")
+                     ln c ($"store ptr {kept}, ptr {slot}")
+                     match any with
+                     | None -> Some same
+                     | Some before ->
+                         let either = freshReg c
+                         ln c ($"{either} = or i1 {before}, {same}")
+                         Some either)
+             let (lCopy, lDone) = (freshLbl c "ret.copy", freshLbl c "ret.own")
+             ln c (renderBr { Cond = defaultArg own "false"; IfTrue = lDone; IfFalse = lCopy })
+             lbl c lCopy
+             (match (copyArr c result).Src with
+              | APool copied ->
+                  ln c ($"store ptr {copied}, ptr {chosen}")
+                  let pools = c.Scope.PoolScopes[c.Scope.PoolScopes.Count - 1].Pools
+                  pools.RemoveAll(fun (q, _) -> q = copied) |> ignore
+              | _ -> refuse "an uncopied array return")
+             ln c (sprintf "br label %%%s" lDone)
+             lbl c lDone
+             popPoolScope c None true
+             framePop c
+             let returned = freshReg c
+             ln c ($"{returned} = load ptr, ptr {chosen}")
+             ln c ($"ret ptr {returned}")
          | APool p ->
              // Free the frame's temps, sparing the result. What the result IS
              // decides how much can be freed: a pool this frame allocated
@@ -13532,9 +13954,16 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
                  |> Seq.exists (fun (q, _) -> q = p)
              let isParam =
                  p.StartsWith "%a" && p.Length > 2 && p[2..] |> Seq.forall System.Char.IsDigit
-             if tracked then popPoolScope c (Some p) true
+             let lentHere = c.Scope.PoolScopes[c.Scope.PoolScopes.Count - 1].LentPools
+             if c.Mod.Facts.ComparedReturns.Contains cl.Id then popPoolScopeExcept c p
+             // (a row handed back stands inside a pool: no comparison finds it)
+             elif tracked && lentHere = LentRows then popPoolScope c None false
+             elif tracked && lentHere = LentWhole then popPoolScopeExcept c p
+             elif tracked then popPoolScope c (Some p) true
              elif isParam then popPoolScope c None true
              else popPoolScope c None false
+             for (k, r) in resultLengths do
+                 ln c ($"store i64 {grpCellsOp result.Groups[k]}, ptr {r}")
              framePop c
              ln c ($"ret ptr {p}")
          | _ -> refuse "an unmaterialized array return")
@@ -13581,7 +14010,8 @@ let private mergeModules (modules: IRModule list) : IRModule =
           MutableArrayLets = ms |> List.fold (fun acc m -> Set.union acc m.MutableArrayLets) Set.empty
           LetMutBinders = ms |> List.fold (fun acc m -> Set.union acc m.LetMutBinders) Set.empty
           DerivedFuncOrigins = ms |> List.fold (fun acc m -> Map.fold (fun a k v -> Map.add k v a) acc m.DerivedFuncOrigins) Map.empty
-          FunctionAliasNames = ms |> List.fold (fun acc m -> Set.union acc m.FunctionAliasNames) Set.empty }
+          FunctionAliasNames = ms |> List.fold (fun acc m -> Set.union acc m.FunctionAliasNames) Set.empty
+          StaticTables = ms |> List.map _.StaticTables |> Set.unionMany }
 
 /// Module-level metadata the lane has no lowering for. Checked FIRST, before a
 /// single instruction is built, so the refusal names the feature rather than
@@ -13691,16 +14121,23 @@ let private emitSeparator (c: Ctx) (flag: string) : unit =
 let private emitArrayPrintGeneric (c: Ctx) (pre: string) (post: string) (a: ArrVal) : unit =
     let rank = a.Rank
     let dynamic = hasDynAxis a.Groups && isPlainAxes a.Groups
+    let dynPair = match a.Groups with [ GDynPair (len, strict) ] -> Some (len, strict) | _ -> None
     /// The literal bound of axis `d` given the loop registers already open.
     /// Only an axis INSIDE a compact group has a dependent bound.
     let axisPlan =
-        [ if not dynamic then
+        [ if not dynamic && dynPair.IsNone then
             for g in a.Groups do
               for k in 0 .. grpRank g - 1 do
                 yield (grpExtent g, (if grpCompact g then k else 0), grpStrict g) ]
     let boundOf (d: int) (prior: string list) : string =
         // a run-time axis (gap G600): the bound is the operand
         if dynamic then grpCellsOp a.Groups[d] else
+        match dynPair with
+        | Some (len, _) when d = 0 -> len
+        | Some (len, strict) ->
+            let room = i64Bin c "sub" len (List.head prior)
+            if strict then i64Bin c "sub" room "1" else room
+        | None ->
         let (ext, groupPos, strict) = axisPlan[d]
         if groupPos = 0 then string ext
         else
@@ -13855,7 +14292,7 @@ let rec private printableValue (v: IRExpr) : bool =
 /// The auto-print pass, mirroring `CodeGen.genPrintStatements`: top-level
 /// bindings echo in DECLARATION order, after the timing line, one
 /// `<name> = <value>` per printable binding.
-let private emitPrints (c: Ctx) (bindings: IRBinding list) : unit =
+let private emitPrints (c: Ctx) (staticTables: Set<IRId>) (bindings: IRBinding list) : unit =
     let deferred = deferredBindingIds bindings
     // ALIAS CLASSES (gap G60, formalism 10.2; IRLift.deferredAliasClasses, the
     // C++ lane's and the interpreter's classification): a deferred map and its
@@ -13886,7 +14323,7 @@ let private emitPrints (c: Ctx) (bindings: IRBinding list) : unit =
     let wanted (b: IRBinding) =
         match selection with
         | Some names -> Set.contains b.Name names
-        | None -> not (Blade.CodeGen.isInternalBindingName b.Name)
+        | None -> not (Blade.CodeGen.isInternalBindingName b.Name || staticTables.Contains b.Id)
     let printsHere (b: IRBinding) =
         (not (deferred.Contains b.Id) || c.Mod.Forced.Contains b.Id)
         && printableValue b.Value && printableType b.Type
@@ -14484,7 +14921,7 @@ let private emitMain (c: Ctx) (m: IRModule) (programName: string) : string list 
     let nameG = stringGlobal c programName
     ln c (renderCall { Dest = None; RetTy = ScVoid; Callee = "@blade_print_completed"
                        Args = [ ScStr, nameG; ScF64, elapsed ] })
-    emitPrints c m.Bindings
+    emitPrints c m.StaticTables m.Bindings
     ln c "ret i32 0"
     // `main` is the one EXTERNAL definition (everything else is `internal`),
     // and nothing calls it, so `norecurse` holds unconditionally; termination
@@ -14681,6 +15118,8 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
             // above made fresh cells; neither map is inherited from an earlier run.
             (Blade.CodeGenExprSupport.reboundVarIdsCell ()).Value <- Blade.CodeGenExprSupport.computeReboundVarIds m
             (Blade.CodeGenState.emission ()).Facts.LentParamIds.Value <- Blade.Lowering.lentParamIds m
+            // (no closure of this lane takes a `frame_pools`: a frame frees what it made by itself)
+            (Blade.CodeGenState.emission ()).Facts.ClosedFrames.Value <- fst (Blade.CodeGenLoopNest.computeClosedFrames m)
             (Blade.CodeGenExprSupport.freshReturnFactsCell ()).Value <- Blade.CodeGenLoopNest.computeFreshReturnFacts m
             // A target a kernel captures is admitted too (G508's certificate: a serial scalar kernel folded on the spot):
             // this lane emits such a kernel in its reader's own frame, where the target's slot is the one slot there is;
@@ -14736,6 +15175,18 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
                           Evidence = [ $"[private-memo-emit v1] {p.MapName}: not served in the LLVM lane (no private use evaluates the whole map: each reads its cells in place)" ] }
             let mainLines, funcs =
                 match resolveFrames c (mainLines :: List.ofSeq c.Out.Funcs) with
+                | m :: fs -> m, fs
+                | [] -> mainLines, []
+            // Small arrays of fixed shape move into the frame that frees them, and
+            // a second body of a function writes its result there (BLADE_STACK_CELLS).
+            let mainLines, funcs =
+                let names = Dictionary<string, string>()
+                for KeyValue(id, sym) in c.Mod.Emitted do
+                    match callables.TryGetValue id with
+                    | true, cl -> names[sym.TrimStart '@'] <- cl.SourceName
+                    | _ -> ()
+                let subject (sym: string) = match names.TryGetValue sym with | true, n -> n | _ -> sym
+                match Blade.CodeGenSmallStorage.settleLlvm subject (mainLines :: funcs) with
                 | m :: fs -> m, fs
                 | [] -> mainLines, []
             let sb = StringBuilder()

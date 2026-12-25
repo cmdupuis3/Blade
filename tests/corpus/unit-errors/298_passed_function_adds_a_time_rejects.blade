@@ -1,0 +1,12 @@
+// TEST: A Function Passed Under A Written Arrow Is Judged At Its Units (rejects)
+// ERROR: BL3006
+// Gap G849: kilometers plus seconds was accepted and gave 3.5.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let t: Float64<second> = 1.5
+function ap(f: Float64<km> -> Float64<km>, v: Float64<km>) -> Float64<km> = f(v)
+function k(x) = x + t
+let r = ap(k, q)

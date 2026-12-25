@@ -795,6 +795,8 @@ let runCellEpilogueTests () : BlockResult =
             elif not censusOk then fail name ($"census on {cOn} off {cOff}")
             elif values vOn <> values vOff || values vOn <> values tOn then fail name "printed values differ between gate on / off or between the cache-on and cache-off builds"
             else pass name ($"ASan clean; census on {cOn} off {cOff} (allocs, frees, outstanding bytes); values equal with the pool cache on and off")
+    // (These count a function's pools and their frees, so small arrays stay pools here.)
+    use _heap = pinEnv "BLADE_STACK_CELLS" "0"
     // G54 (W4-2 + its fix round). memfree/027: a function-local `y` read ONLY
     // through a capture in a PROVED-SYNCHRONOUS fold kernel (the map kernel of
     // a scalar fold let: one reference, writes nothing, returns no function)
@@ -1000,7 +1002,11 @@ let runCellEpilogueTests () : BlockResult =
     // (the same program, `Steps = Idx<4>`), both branches taken along the way;
     // the outstanding BYTES differ by exactly the longer trajectory (36 x 8 =
     // 288), where a per-call `y` would add 36 blocks / 1440 bytes.
-    for (rel, wantTotal) in [ ("functions/548_memfree_fold_below_scalar_if_return_freed.blade", "total = 5300.0"); ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "total = 4300.0") ] do
+    for (rel, wantTotal) in [ ("functions/548_memfree_fold_below_scalar_if_return_freed.blade", "total = 5300.0"); ("functions/549_memfree_fold_below_block_in_if_arm_freed.blade", "total = 4300.0")
+                              // what a function returns: rows, arms, tuples, computed choices (G712, G715, G716, G963)
+                              ("memfree/689_returned_rows_and_arms_are_freed.blade", "total = 19467.0")
+                              ("memfree/691_nested_and_chosen_tuples_are_freed.blade", "total = 13595.5")
+                              ("memfree/693_computed_guards_and_choices_are_freed.blade", "total = 5290.0") ] do
      let name = $"""{rel.Substring(0, rel.IndexOf('_'))} (G54 slots): outstanding blocks do not grow with the call count (40 vs 4 steps, ASan)"""
      let path =
          [ Path.Combine(Directory.GetCurrentDirectory(), "tests", "corpus", rel)
@@ -1009,7 +1015,7 @@ let runCellEpilogueTests () : BlockResult =
      | None -> fail name "corpus file not found"
      | Some p ->
      let src40 = (let s = File.ReadAllText p in s.Substring(s.IndexOf '\n' + 1))
-     let src4 = src40.Replace("type Steps = Idx<40>", "type Steps = Idx<4>")
+     let src4 = src40.Replace("type Steps = Idx<40>", "type Steps = Idx<4>").Replace("type Trips = Idx<40>", "type Trips = Idx<4>")
      let outstanding (tag: string) (src: string) =
          use _m = pinEnv "BLADE_MEMCHECK" "1"
          match emitCpp { saxpySq with Name = tag; Source = src } tag with

@@ -375,11 +375,13 @@ type ArrowVariant = {
 /// argument, a tuple member, a block's value, a kernel slot. `Node` is the
 /// reference, typed at its own copy of the signature; `Decl` the same name at
 /// the declaration's type, whose variables `CopyOf` maps to the copy's.
-/// `Settled`: its parameters are known and its instance is chosen.
+/// `Settled`: its parameters are known and its instance is chosen. `Within`: the
+/// signatures of the declarations it stands in, whose type variables it may take.
 type GenericValueUse = {
     Node: TypedExpr
     Decl: TypedExpr
     CopyOf: Map<int, int>
+    Within: IRType list list
     mutable Settled: bool
 }
 
@@ -403,6 +405,12 @@ type ArrowObligation = {
     Result: IRType
 }
 
+/// The units of a value: a number's (None is no claim), or those of the members of a
+/// tuple. An array has its cells'.
+type UnitTree =
+    | UnitLeaf of UnitSig option
+    | UnitNode of UnitTree list
+
 /// What a generic body does with the units of its arguments. The signatures are
 /// written over synthetic bases (TypeCheckSupport.unitProbeBase): base `i` is the
 /// unit of argument `i`, and base `Params + k` the square root of `Roots[k]`.
@@ -410,6 +418,8 @@ type UnitScheme = {
     Params: int
     /// The result's unit; None is no claim.
     Result: UnitSig option
+    /// The units of the members of a tuple result.
+    Members: UnitTree option
     /// Pairs that must be one unit in one scale: `x + y`, `x > y`, branches that
     /// must agree, `exp(x / y)` (dimensionless).
     Demands: (UnitSig * UnitSig) list
@@ -446,6 +456,9 @@ type TypeEnv = {
     UnitWalks: UnitWalk list
     /// And the assigned names it is reading the functions of, between two bodies.
     FollowedNames: IRId list
+    /// The units of the members of each tuple a `let` the walk has passed names
+    /// (None: its type says them), found once, when it is passed.
+    TupleUnits: Map<IRId, UnitTree option>
     TypeDefs: Map<string, TypeDefInfo>
     /// Variant tag -> (parentTypeName, payloadType option)
     VariantTags: Map<string, string * IRType option>
@@ -742,10 +755,10 @@ and SharedTables() =
     /// it (TypeCheckInfer.boundChecksForAssign). Bounds erase in lowering a type,
     /// so the binder's own type cannot say. Shared by reference.
     member val BoundedBinders : System.Collections.Generic.Dictionary<IRId, Blade.Ast.TypeExpr> = System.Collections.Generic.Dictionary<IRId, Blade.Ast.TypeExpr>() with get
-    /// The parameters and the typed body of each declaration that may take a
-    /// function or returns one, with the environment it was checked in: the unit of
-    /// its result depends on WHICH function a call passes, so it is computed at
-    /// the call (TypeCheckInferUnits.calledUnits). By binder id.
+    /// The parameters and the typed body of each declaration of a program that
+    /// names a unit, with the environment it was checked in, for the calls whose
+    /// unit the UnitScheme does not hold: one that passes a function, or a bare
+    /// number beside a quantity (TypeCheckInferUnits.calledUnits). By binder id.
     member val FuncUnitBodies : System.Collections.Generic.Dictionary<IRId, TypeEnv * TypedParam list * TypedExpr> = System.Collections.Generic.Dictionary<IRId, TypeEnv * TypedParam list * TypedExpr>() with get
     /// The dimensionless-only intrinsics of the generic body being checked whose
     /// argument mixes a parameter with a written unit (`log(x / scale)`, G540):
@@ -1080,6 +1093,14 @@ and SharedTables() =
     /// inferred and consumed by the lambda judgment that types it.
     member val LetLambdaParamVars : System.Collections.Generic.HashSet<int> = System.Collections.Generic.HashSet<int>() with get
     member val PendingLetLambda : bool ref = ref false with get
+    /// The open parameters of a lambda that is ONE VALUE and stands in a declaration
+    /// (`function f(x) = { let mut g = lambda(y) -> y + y; g(x) }`), each with the
+    /// signatures around it: a call may decide one as such a declaration's own type
+    /// variable, which every instance of the declaration then knows (judgeOpenParams).
+    member val OneValueParamScopes : System.Collections.Generic.Dictionary<int, IRType list list> = System.Collections.Generic.Dictionary<int, IRType list list>() with get
+    /// The letters of such a lambda (one value, in a declaration or not) that it writes bare beside another spelling
+    /// (`lambda(a: T^1, k: T)`): the bare variable and the letter's cell, which are of one element type.
+    member val OneValueLetters : ResizeArray<struct (int * int)> = ResizeArray<struct (int * int)>() with get
     /// Two open parameters of one lambda that met in elementwise arithmetic: they
     /// have one RANK (never one element type or unit). Settled when a lambda's
     /// body is typed (TypeCheckSupport.settleLambdaRankLinks): once a fold makes
@@ -1261,12 +1282,6 @@ and SharedTables() =
     member val NestedVariantMakers : System.Collections.Generic.Dictionary<IRId, unit -> TypedBinding option> = System.Collections.Generic.Dictionary<IRId, unit -> TypedBinding option>() with get
     member val NestedArrayVariants : System.Collections.Generic.Dictionary<IRId, TypedBinding> = System.Collections.Generic.Dictionary<IRId, TypedBinding>() with get
     member val DeclarationBodies : System.Collections.Generic.HashSet<Expr> = System.Collections.Generic.HashSet<Expr>(HashIdentity.Reference) with get
-    /// The BODIES (by reference) of block lambdas bound to a name that keep the
-    /// ONE-VALUE reading (TypeCheckInfer.generalizableBlockLambdas): the type
-    /// variables in their annotations (`v: T`, `x: T^1`) are read as an unannotated
-    /// parameter's is (G546, G725). inferLambdaFullHinted takes the entry when it
-    /// types the lambda.
-    member val OneValueLambdaBodies : System.Collections.Generic.HashSet<Expr> = System.Collections.Generic.HashSet<Expr>(HashIdentity.Reference) with get
     /// A `let rec`'s STEP ORDINAL (`n` in `| prefix :: n -> ..`) runs over the
     /// recursion's leading axis, so it is that axis's index value `Nat<I>` when
     /// the axis is a NAMED index type -- exactly the iteration index a
@@ -1295,6 +1310,7 @@ let emptyEnv () = {
     ParamFunctions = Map.empty
     UnitWalks = []
     FollowedNames = []
+    TupleUnits = Map.empty
     TypeDefs = Map.empty
     Segmentations = Map.empty
     VariantTags = Map.empty
@@ -1787,6 +1803,14 @@ class IS implemented, and the dense result folds like any other array." op level
     | JoinDimRange (dim, totalDims) -> $"join: dimension {dim} is out of range for a rank-{totalDims} array (valid dims 0..{totalDims - 1})"
     | JoinShapeMismatch (pos, detail) -> $"join: argument {pos} does not match argument 1 ({detail}). join(A, B, d) requires equal rank, equal element type, and equal extents on EVERY axis except the joined dimension d."
     | StackJoinCompactSlot (op, slot) -> $"{op}: index slot {slot} is a compact, ragged, or compound group. {op} materializes a dense rectangular result, so its operands must be dense (plain Idx) on every axis -- decompact the axis first."
+    | SubsetForm message -> message
+    | SubsetBoundsNotStatic false -> "subset: the bounds of `subset(A, d, lo..hi)` must be known at compile time (literals, `let static` names, arithmetic over them): they are the length of the result's axis. For a range known only when the program runs, map over it: `method_for(lo..hi) <@> lambda(i) -> A(i)`."
+    | SubsetBoundsNotStatic true -> "split: the length of the axis is not known at compile time here, so the length of the second part, which runs to the end of the axis, is not either. Give the axis a fixed length in the array's type, or take each part you need with fixed bounds, `subset(A, d, lo..hi)`."
+    | SubsetDimRange (dim, totalDims) -> $"subset: dimension {dim} is out of range for a rank-{totalDims} array (valid dims 0..{totalDims - 1}; `split` is two subsets)"
+    | SubsetOutOfRange (lo, hi, dim, extent) ->
+        let has = match extent with Some n -> $"dimension {dim} has the positions 0..{n}" | None -> "positions are counted from 0"
+        $"subset: the range {lo}..{hi} is out of bounds: {has}, and a subset must satisfy 0 <= lo < hi <= the axis's length (`split(A, d, i)` is the subsets 0..i and i to the end)."
+    | SubsetVirtual got -> $"subset: the array is a range ({got}), which has no stored cells to take. Write the smaller range itself: `subset(0..10, 0, 2..4)` is `2..4`."
     | RowMapCompactCell cell -> $"a map whose kernel returns a compact array (each cell {cell}) is not supported: a grouped compact output -- one packed pool per outer cell -- is not built in any lane. Return a DENSE cell instead -- end the callee with `decompact(h, 0)` (`let h = method_for(r, r) <@> ...; decompact(h, 0)`) -- or write the flat map over every axis (`method_for(range<G, P, P>) <@> lambda(g, a, b) -> prodsum(x(g, a), x(g, b))`), or fold or read each compact result inside the kernel instead of storing it per cell."
     // An empty context is `unify`'s own (Unify.unifyUnitContext): it cannot
     // know the seam, so it names none rather than guess one.
@@ -1932,7 +1956,7 @@ complex half)." where_
     | EnumIdxMixedKinds (name, problem) -> $"EnumIdx '{name}': {problem}"
     | EnumKeyObserved msg -> msg
     | SubscriptIsRange slot ->
-        $"a range is not a subscript: `A(lo..hi)` reads like a slice of {slot}, and slicing is planned but not built yet. Read the cells you need through the range instead -- `method_for(lo..hi) <@> lambda(i) -> A(i)` -- or subscript one position at a time."
+        $"a range is not a subscript: `A(lo..hi)` reads like a slice of {slot}, and slicing is not written as a subscript. For a stretch with fixed bounds write `subset(A, 0, lo..hi)`; for one known only when the program runs, map over the range, `method_for(lo..hi) <@> lambda(i) -> A(i)`."
     | EnumIdxUnknownKey (enumName, key, available) ->
         $"""{key} is not a key of EnumIdx '{enumName}' (keys: {(available |> String.concat ", ")}). A value of an EnumIdx type -- a subscript into it, a cell of an array of it -- is one of its KEYS, so a literal must be one of the type's keys."""
     | EnumIdxUnknownLabel (enumName, label, available) ->
@@ -2051,7 +2075,7 @@ the array's flat storage holds them in." shape detail
     | PatternErr msg | UnitMagnitudeErr msg | ExtentErr msg | UnknownAxisPathErr msg
     | UnknownMemberErr msg | UnboundNameErr msg
     | ConstraintErr msg | StaticEvalErr msg | IndexTypeErr msg | DistAlgebraErr msg
-    | InternalErr msg | GenericVarErr msg | ReductionFormErr msg | CompactStorageErr msg
+    | InternalErr msg | GenericVarErr msg | LetterElementErr msg | ReductionFormErr msg | CompactStorageErr msg
     | IndexSpaceErr msg | StaticValueErr msg | SegmentedDomainErr msg | RecArrayFormErr msg
     | HaloFormErr msg | WildcardErr msg | NotYetSupportedErr msg | WhereClauseErr msg
     | ArrayBracketErr msg | TupleParenErr msg
@@ -2276,6 +2300,7 @@ let diagnosticOfCompileError (e: CompileError) : Blade.Diagnostics.Diagnostic =
             | TransposeAxisRange _ | TransposeAxesEqual _ | TransposeWithinGroup _
             | StackNeedsArrays _ | StackShapeMismatch _ | JoinNeedsArrays _
             | JoinDimRange _ | JoinShapeMismatch _ | StackJoinCompactSlot _
+            | SubsetForm _ | SubsetBoundsNotStatic _ | SubsetDimRange _ | SubsetOutOfRange _ | SubsetVirtual _
             | RowMapCompactCell _ -> "BL4004"
             | ImmutableStaticAssign _ | MutParamNotArray _ | MutAssignRefused _
             | MutArgNotPassable _ | MutArgAliased _ | MutArgAliasesCalleeGlobal _ | MutCaptureEscapes _ -> "BL4005"
@@ -2304,7 +2329,7 @@ let diagnosticOfCompileError (e: CompileError) : Blade.Diagnostics.Diagnostic =
             | IndexTypeErr _ -> "BL4003"
             | DistAlgebraErr _ -> "BL5100"
             | InternalErr _ -> "BL9001"
-            | GenericVarErr _ -> "BL3024"
+            | GenericVarErr _ | LetterElementErr _ -> "BL3024"
             | ReductionFormErr _ -> "BL3025"
             | CompactStorageErr _ -> "BL3026"
             | IndexSpaceErr _ -> "BL3027"

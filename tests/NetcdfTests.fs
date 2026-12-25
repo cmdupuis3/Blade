@@ -47,6 +47,9 @@ let runNetcdfTests () =
             printfn "  FAIL: %s â€” %s" name detail
             failed <- failed + 1
 
+    // The second lane: every program this test runs is run by the interpreter too, over the same stores.
+    let secondLane = Blade.Tests.ProviderOracle.Oracle check
+
     // ------------------------------------------------------------------
     // SKIP-vs-FAIL policy for the live-load blocks below.
     //
@@ -659,7 +662,7 @@ let runNetcdfTests () =
         match lower "let r = method_for(range<Idx<5>>) <@> lambda(i) -> i + 1 |> compute\n" with
         | Ok ir ->
             check "range<I> map: lowers" true ""
-            let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir "range_map_baseline"
+            let (cpp, _) = secondLane.Emit ir "range_map_baseline"
             let outDir = "./generated_cpp_tests"
             if not (Directory.Exists outDir) then Directory.CreateDirectory outDir |> ignore
             CodeGen.deployRuntimeHeaders outDir
@@ -668,7 +671,7 @@ let runNetcdfTests () =
             (match compileCpp cppFile outDir with
              | Ok exe ->
                  check "range<I> map: compiles" true ""
-                 (match runExecutable exe with
+                 (match secondLane.Run exe with
                   | Ok (0, _) -> check "range<I> map: runs (exit 0)" true ""
                   | Ok (c, o) -> check "range<I> map: runs (exit 0)" false ($"exit {c}: {o}")
                   | Error e -> check "range<I> map: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
@@ -686,7 +689,7 @@ let runNetcdfTests () =
         match lower "let r = method_for(range<Idx<3>, Idx<4>>) <@> lambda(i, j) -> i + j |> compute\n" with
         | Ok ir ->
             check "range<I1,I2> map: lowers (per-slot params bind)" true ""
-            let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir "range2_map"
+            let (cpp, _) = secondLane.Emit ir "range2_map"
             let outDir = "./generated_cpp_tests"
             if not (Directory.Exists outDir) then Directory.CreateDirectory outDir |> ignore
             CodeGen.deployRuntimeHeaders outDir
@@ -695,7 +698,7 @@ let runNetcdfTests () =
             (match compileCpp cppFile outDir with
              | Ok exe ->
                  check "range<I1,I2> map: compiles" true ""
-                 (match runExecutable exe with
+                 (match secondLane.Run exe with
                   | Ok (0, _) -> check "range<I1,I2> map: runs (exit 0)" true ""
                   | Ok (c, o) -> check "range<I1,I2> map: runs (exit 0)" false ($"exit {c}: {o}")
                   | Error e -> check "range<I1,I2> map: runs (exit 0)" false (Blade.Build.BuildFailure.text e))
@@ -720,7 +723,7 @@ let runNetcdfTests () =
     (try
         match lower "let s = method_for(range<SymIdx<2, 5>>) <@> lambda(i, j) -> i + j |> compute\n" with
         | Ok ir ->
-            let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir "range_sym_probe"
+            let (cpp, _) = secondLane.Emit ir "range_sym_probe"
             let outDir = "./generated_cpp_tests"
             if not (Directory.Exists outDir) then Directory.CreateDirectory outDir |> ignore
             CodeGen.deployRuntimeHeaders outDir
@@ -728,7 +731,7 @@ let runNetcdfTests () =
             File.WriteAllText(f, cpp)
             (match compileCpp f outDir with
              | Ok exe ->
-                 (match runExecutable exe with
+                 (match secondLane.Run exe with
                   | Ok (0, _) -> check "range<SymIdx<2,N>> map: runs (multi-rank params bind)" true ""
                   | Ok (c, o) ->
                       check "range<SymIdx<2,N>> map: runs (multi-rank params bind)" false
@@ -1231,7 +1234,7 @@ let data = NetCDF.load_compound(sample.vars.B, sample.vars.B_mask) |> NetCDF.rea
                  check "load_compound|>read: recovered mask name B_mask"
                      (spec.MaskName = Some "B_mask") (sprintf "got %A" spec.MaskName)
              | None -> ())
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "load_compound_e2e"
+            let (cppCode, _) = secondLane.Emit ir "load_compound_e2e"
             check "load_compound|>read: codegen emits compound_index_t"
                 (cppCode.Contains "compound_index_t<") ""
             check "load_compound|>read: codegen emits int->bool mask conversion"
@@ -1254,7 +1257,7 @@ let data = NetCDF.load_compound(sample.vars.B, sample.vars.B_mask) |> NetCDF.rea
                  check "load_compound e2e: compiles and links libnetcdf" true ""
                  Directory.CreateDirectory(Path.Combine(lcOutDir, "tests", "fixtures")) |> ignore
                  File.Copy("tests/fixtures/sample.nc", Path.Combine(lcOutDir, "tests", "fixtures", "sample.nc"), true)
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, _) -> check "load_compound e2e: runs to completion (exit 0)" true ""
                   | Ok (code, out) -> check "load_compound e2e: runs to completion (exit 0)" false ($"exit {code}: {out}")
                   | Error e -> check "load_compound e2e: runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
@@ -1296,7 +1299,7 @@ let out = method_for(data) <@> lambda(x) -> x + x |> compute
     try
         match lower lcMapSource with
         | Ok ir ->
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "compound_map_e2e"
+            let (cppCode, _) = secondLane.Emit ir "compound_map_e2e"
             check "compound map: output alloc sizes by cardinality + shares the input idx"
                 (cppCode.Contains "data.idx->cardinality * data.trailing_stride") ""
             check "compound map: writes the compact output subscript (r*stride + t)"
@@ -1311,7 +1314,7 @@ let out = method_for(data) <@> lambda(x) -> x + x |> compute
                  check "compound map e2e: compiles and links libnetcdf" true ""
                  Directory.CreateDirectory(Path.Combine(lcOutDir, "tests", "fixtures")) |> ignore
                  File.Copy("tests/fixtures/sample.nc", Path.Combine(lcOutDir, "tests", "fixtures", "sample.nc"), true)
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, _) -> check "compound map e2e: runs to completion (exit 0)" true ""
                   | Ok (code, runOut) -> check "compound map e2e: runs to completion (exit 0)" false ($"exit {code}: {runOut}")
                   | Error e -> check "compound map e2e: runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
@@ -1354,7 +1357,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                 (let modul = ir.Modules[0]
                  modul.ProviderReads |> Map.exists (fun _ spec -> spec.VarName = "A" && spec.MaskName = None))
                 "expected a maskless ProviderRead for A"
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "dense_read_e2e"
+            let (cppCode, _) = secondLane.Emit ir "dense_read_e2e"
             check "dense read: codegen emits genReadVar (nc_open + nc_get_var_float)"
                 (cppCode.Contains "nc_open" && cppCode.Contains "nc_get_var_float") ""
             check "dense read: codegen materializes a nested Array (allocate + promote)"
@@ -1369,7 +1372,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                  check "dense read e2e: compiles and links libnetcdf" true ""
                  Directory.CreateDirectory(Path.Combine(drOutDir, "tests", "fixtures")) |> ignore
                  File.Copy("tests/fixtures/sample.nc", Path.Combine(drOutDir, "tests", "fixtures", "sample.nc"), true)
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, runOut) ->
                       check "dense read e2e: runs to completion (exit 0)" true ""
                       // Value assertion: the exit code alone cannot catch a bad read
@@ -1423,7 +1426,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                       (try
                           let exeCopy = Path.Combine(missingDir, Blade.Nullness.fileName exePath)
                           File.Copy(exePath, exeCopy, true)
-                          (match runExecutable exeCopy with
+                          (match secondLane.Run exeCopy with
                            | Ok (code, missOut) ->
                                check "dense read e2e: missing sample.nc at runtime fails loudly (nonzero exit + NetCDF error)"
                                    (code <> 0 && missOut.Contains "NetCDF error")
@@ -1491,7 +1494,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
     try
         match lower shapeGuardSource with
         | Ok ir ->
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "shape_guard_e2e"
+            let (cppCode, _) = secondLane.Emit ir "shape_guard_e2e"
             let iRank = cppCode.IndexOf "nc_inq_varndims"
             let iRead = cppCode.IndexOf "nc_get_var_float"
             check "shape guard: codegen queries rank + dimension lengths BEFORE nc_get_var (BL8012)"
@@ -1507,7 +1510,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                  check "shape guard e2e: compiles and links libnetcdf" true ""
                  Directory.CreateDirectory(Path.Combine(sgOutDir, "tests", "fixtures")) |> ignore
                  File.Copy("tests/fixtures/sample.nc", Path.Combine(sgOutDir, "tests", "fixtures", "sample.nc"), true)
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, _) -> check "shape guard e2e: the unchanged fixture still reads (exit 0, no false positive)" true ""
                   | Ok (code, runOut) ->
                       check "shape guard e2e: the unchanged fixture still reads (exit 0, no false positive)" false
@@ -1525,7 +1528,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                          | Some (Ok ()) ->
                              let exeCopy = Path.Combine(badDir, Blade.Nullness.fileName exePath)
                              File.Copy(exePath, exeCopy, true)
-                             (match runExecutable exeCopy with
+                             (match secondLane.Run exeCopy with
                               | Ok (code, badOut) ->
                                   let name = $"shape guard e2e ({label}): aborts with BL8012 before reading, prints no data"
                                   check name
@@ -1621,7 +1624,7 @@ let _ = nc.write("dp_out.nc", A)
     try
         match lower dpSource with
         | Ok ir ->
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "dest_passing_write"
+            let (cppCode, _) = secondLane.Emit ir "dest_passing_write"
             check "destination passing: the dense write aliases pool_base and allocates no flat copy"
                 (cppCode.Contains "_flat = pool_base(" && not (cppCode.Contains "_flat = new "))
                 (if cppCode.Contains "_flat = new " then "a `_flat = new` allocation survives" else "no pool_base alias emitted")
@@ -1635,7 +1638,7 @@ let _ = nc.write("dp_out.nc", A)
                  check "destination passing e2e: compiles and links libnetcdf" true ""
                  let outNc = Path.Combine((Blade.Nullness.directoryOf exePath |> Option.defaultValue ""), "dp_out.nc")
                  (try File.Delete outNc with _ -> ())
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, _) ->
                       check "destination passing e2e: the write runs to completion (exit 0)" true ""
                       (match NetcdfProvider.readVarData outNc "A" with
@@ -1678,7 +1681,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                 (let modul = ir.Modules[0]
                  not (Map.isEmpty modul.RandomInits))
                 "expected a RandomInits entry for A"
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "fill_random_e2e"
+            let (cppCode, _) = secondLane.Emit ir "fill_random_e2e"
             check "fill_random: codegen emits allocate + fill_random"
                 (cppCode.Contains "fill_random(" && cppCode.Contains "allocate<typename promote<") ""
             let frOutDir = "./generated_cpp_tests"
@@ -1689,7 +1692,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
             (match compileCpp frCppFile frOutDir with
              | Ok exePath ->
                  check "fill_random e2e: compiles" true ""
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, _) -> check "fill_random e2e: runs to completion (exit 0)" true ""
                   | Ok (code, runOut) -> check "fill_random e2e: runs to completion (exit 0)" false ($"exit {code}: {runOut}")
                   | Error e -> check "fill_random e2e: runs to completion (exit 0)" false (Blade.Build.BuildFailure.text e))
@@ -1737,7 +1740,7 @@ let top = ranked(0)
         match lower relSource with
         | Ok ir ->
             check "relational pipeline: lowers" true ""
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "provider_relational_e2e"
+            let (cppCode, _) = secondLane.Emit ir "provider_relational_e2e"
             // The same marker, asserted in the OPPOSITE direction from the
             // pin it replaces. With the accessor corrected the extent folds to
             // a literal (`size_t xd_extent_0 = 20;`), so a placeholder here is
@@ -1758,7 +1761,7 @@ let top = ranked(0)
                  check "relational pipeline e2e: compiles and links libnetcdf" true ""
                  Directory.CreateDirectory(Path.Combine(relOutDir, "tests", "fixtures")) |> ignore
                  File.Copy("tests/fixtures/sample.nc", Path.Combine(relOutDir, "tests", "fixtures", "sample.nc"), true)
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, runOut) ->
                       check "relational pipeline e2e: runs to completion (exit 0)" true ""
                       let hasLine (expect: string) =
@@ -1831,9 +1834,9 @@ let s = reduce(xd, (+))
     printfn "\n--- provider statics: shapeValue + live fold ---"
     (let v = Blade.ProviderStatics.shapeValue [2; 3] (fun i -> Blade.StaticEval.SVInt (int64 i))
      let expected =
-         Blade.StaticEval.SVTuple [
-             Blade.StaticEval.SVTuple [Blade.StaticEval.SVInt 0L; Blade.StaticEval.SVInt 1L; Blade.StaticEval.SVInt 2L]
-             Blade.StaticEval.SVTuple [Blade.StaticEval.SVInt 3L; Blade.StaticEval.SVInt 4L; Blade.StaticEval.SVInt 5L] ]
+         Blade.StaticEval.SVArray [
+             Blade.StaticEval.SVArray [Blade.StaticEval.SVInt 0L; Blade.StaticEval.SVInt 1L; Blade.StaticEval.SVInt 2L]
+             Blade.StaticEval.SVArray [Blade.StaticEval.SVInt 3L; Blade.StaticEval.SVInt 4L; Blade.StaticEval.SVInt 5L] ]
      check "shapeValue: 2x3 row-major nesting" (v = expected) (sprintf "got %A" v)
      let scalar = Blade.ProviderStatics.shapeValue [] (fun _ -> Blade.StaticEval.SVFloat 7.5)
      check "shapeValue: rank-0 folds to the bare scalar" (scalar = Blade.StaticEval.SVFloat 7.5) (sprintf "got %A" scalar))
@@ -1957,7 +1960,7 @@ let b = ps
          | Error e -> skipOrFail "netcdf load_compound mask refusal" e)
         // A STREAMED read checks each fiber as it is read (no pre-scan at
         // open): the refusal comes from inside the nest and names the site.
-        (match run "nc_boundary_stream" "let A = m.vars.nanv |> nc.stream\nlet s = method_for(A) <@> lambda(x: Array<Float64 like c>) -> reduce(x, (+)) |> compute" with
+        (match run "nc_boundary_stream" "type Cols = m.index.c\nlet A = m.vars.nanv |> nc.stream\nlet s = method_for(A) <@> lambda(x: Array<Float64 like Cols>) -> reduce(x, (+)) |> compute" with
          | Ok r ->
              (match r.Compiled with
               | None -> SkipLines.skipf "  SKIP netcdf stream refusal: toolchain unavailable"
@@ -2093,6 +2096,7 @@ let arrays = NetCDF.load("definitely_absent_9f3a.nc")
     // ---------------------------------------------------------------
     // Summary
     // ---------------------------------------------------------------
+    secondLane.Finish "netcdf" 3 0
     printStandaloneFooter "NetCDF Provider" passed failed (SkipLines.take ())
     if failed > 0 then 1 else 0
 

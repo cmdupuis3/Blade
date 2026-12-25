@@ -1,0 +1,31 @@
+// TEST: A Parameter Handed Back In The Tuple One Arm Makes Is Shared
+// Beside gap G829: `if k == 0 then (x, k) else ([7, 8], k)` gave the caller a copy of the
+// parameter, though a `mut` parameter handed back is the caller's array (formalism 2.7).
+// Where another arm's member is a copy, it stays one.
+type I = Idx<2>
+type V = Array<Int64 like I>
+struct B { v: V, n: Int64 }
+function snap(x: mut V) -> V = { x(0) = x(0) + 1; x |> compute }
+function choose(k: Int64, x: mut V) -> (V, Int64) = if k == 0 then (x, k) else ([7, 8], k)
+function choose_s(k: Int64, x: mut V) -> (V, Int64) = if k == 0 then (x, k) else (snap(x), k)
+function choose_m(k: Int64, x: mut V) -> B = match k with
+    | 0 -> B { v = x, n = k }
+    | 1 -> { let j = k + 1
+        B { v = snap(x), n = j } }
+    | _ -> B { v = x |> compute, n = k }
+function deep(k: Int64, x: mut V) -> (Int64, (V, V)) = if k == 0 then (k, (x, [1, 1])) else (k, ([2, 2], x))
+let mut v: V = [1, 2]
+let a0 = choose(0, v)
+let a1 = choose(1, v)
+let b0 = choose_s(0, v)
+let b1 = choose_s(1, v)
+let c0 = choose_m(0, v)
+let c1 = choose_m(1, v)
+let c2 = choose_m(2, v)
+let d0 = deep(0, v)
+let d1 = deep(1, v)
+v(0) = 60
+let r = (a0[0](0), a1[0](0), b0[0](0), b1[0](0), c0.v(0), c1.v(0), c2.v(0))
+// EXPECT: r = (60, 7, 60, 2, 60, 3, 3)
+let s = (d0[1][0](0), d0[1][1](0), d1[1][0](0), d1[1][1](0))
+// EXPECT: s = (60, 1, 2, 60)

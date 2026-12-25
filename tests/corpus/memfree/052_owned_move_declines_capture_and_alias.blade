@@ -2,10 +2,10 @@
 // The owned move (gap G92) frees the target's previous pool only when no
 // other name can hold it. A target a KERNEL captures (`lambda(i) -> a(i)`:
 // a closure value may copy its wrapper) and a target with a row VIEW
-// (`let r = a(0)`) keep the pointer move -- the previous pool is not freed,
-// and nothing is freed early: the values are the program's. A second name
+// (`let r = a(0)`) keep the previous pool until the body ends (gap G964):
+// nothing is freed early, and the values are the program's. A second name
 // (`let b = a`) is a copy with storage of its own, so there the move frees.
-// `blade test owned-move` pins the two declines' reasons and the one move.
+// `blade test owned-move` pins the two reasons and the one move.
 type I = Idx<7>
 type R = Idx<2>
 

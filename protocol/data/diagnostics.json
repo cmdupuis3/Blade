@@ -696,7 +696,7 @@
     },
     "BL4003": {
       "title": "index type violation",
-      "explanation": "The index TYPE is well formed but this USE cannot be served. Covers index-tag mismatches and the forbidden arithmetic on index tags (crossing nominal or anonymous index spaces), compound and sparse subscript forms (wildcard arity, over/under-supply, bare wildcards), ragged and orbit restrictions, irreps specs, and inverted or misplaced bounds. A static extent past the width its arithmetic is computed at (`Idx<a * a>` with an Int32 `a` of 65536, `Idx<2^64>`), or a static range bound past it, is refused too: it would wrap around to another length. Deliberately NOT BL7001: both backends refuse, in the front end.",
+      "explanation": "The index TYPE is well formed but this USE cannot be served. Covers index-tag mismatches and the forbidden arithmetic on index tags (crossing nominal or anonymous index spaces), compound and sparse subscript forms (wildcard arity, over/under-supply, bare wildcards), ragged and orbit restrictions, irreps specs, and inverted or misplaced bounds. A static extent past the width its arithmetic is computed at (`Idx<a * a>` with an Int32 `a` of 65536, `Idx<2^64>`), or a static range bound past it, is refused too: it would wrap around to another length. So is a stored array whose literal lengths multiply past a 64-bit cell count. Deliberately NOT BL7001: both backends refuse, in the front end.",
       "fix": "Fix the subscript form or the index type, not the backend. Arithmetic ON index tags is forbidden by design -- convert to a plain Nat first if you really mean value arithmetic. For an extent past Int32, compute it at Int64: `let static n: Int64 = 65536`.",
       "examples": [
         "tests/corpus/static/159_extent_past_int32_over_int32_statics_rejects.blade",
@@ -711,12 +711,13 @@
     },
     "BL4004": {
       "title": "symmetry violation",
-      "explanation": "A shape or axis operation is inconsistent with the array's index structure: an index-rank mismatch, a transpose whose axes are out of range, equal, or inside one symmetric group, a decompact of a plain axis or a partial dim range, or a stack/join whose operands disagree in shape or touch a compact slot.",
+      "explanation": "A shape or axis operation is inconsistent with the array's index structure: an index-rank mismatch, a transpose whose axes are out of range, equal, or inside one symmetric group, a decompact of a plain axis or a partial dim range, a stack/join whose operands disagree in shape or touch a compact slot, or a `subset`/`split` that is misspelled, runs past its axis, or has bounds the compiler cannot fold.",
       "fix": "Check the axis numbers against the array's rank, and remember that axes inside a symmetric group are not independently permutable -- the storage is triangular, so the operation has no meaning there.",
       "examples": [
         "tests/corpus/diagnostics/009_transpose_axes.blade",
         "tests/corpus/diagnostics/034_index_rank_mismatch.blade",
-        "tests/corpus/index-types/030_transpose_same_axis_rejects.blade"
+        "tests/corpus/index-types/030_transpose_same_axis_rejects.blade",
+        "tests/corpus/stack-join/031_subset_past_the_end_rejects.blade"
       ],
       "docs": [
         "docs/formalism.md"
@@ -1008,10 +1009,10 @@
     },
     "BL5500": {
       "title": "grad elaboration error",
-      "explanation": "The automatic-differentiation elaborator refused a construct: a gradient of an unknown or non-differentiable function, an overwrite that would destroy a value the reverse pass needs, or an intrinsic with no derivative rule (`digamma` among them).",
-      "fix": "Differentiate a function the elaborator knows, avoid overwriting values that live across the tape, and replace non-differentiable intrinsics in the differentiated path.",
+      "explanation": "The automatic-differentiation elaborator refused a construct: a gradient of an unknown or non-differentiable function, an overwrite of an array one of whose rows, or cells read in a loop, the reverse pass still needs, or an intrinsic with no derivative rule (`digamma` among them).",
+      "fix": "Differentiate a function the elaborator knows, bind a fresh `let` instead of overwriting an array that a row or a loop read, and replace non-differentiable intrinsics in the differentiated path.",
       "examples": [
-        "tests/corpus/ad/007_overwrite_rejected.blade",
+        "tests/corpus/ad/374_reverse_row_view_of_an_overwritten_array_rejects.blade",
         "tests/corpus/ad/152_grad_of_unknown_rejected.blade",
         "tests/corpus/ad/014_digamma_not_differentiable_rejects.blade"
       ],
@@ -1162,7 +1163,7 @@
     },
     "BL8005": {
       "title": "unhandled runtime exception",
-      "explanation": "The generated `main` caught an exception that escaped every Blade-level handler -- most often an allocation failure, and in the interpreter a step-budget exhaustion or a duplicate SparseIdx key tuple.",
+      "explanation": "The generated `main` caught an exception that escaped every Blade-level handler -- most often an allocation failure (lengths known at run time only whose product no 64-bit count holds end here too), and in the interpreter a step-budget exhaustion or a duplicate SparseIdx key tuple.",
       "fix": "Check the sizes being allocated (a wrong extent computes a huge buffer long before it is filled) and, for sparse arrays, that the key tuples really are distinct.",
       "examples": [],
       "docs": []
@@ -1176,14 +1177,14 @@
     },
     "BL8007": {
       "title": "singular matrix",
-      "explanation": "`solve(A, b)` hit an exactly-zero pivot. Raised identically by the emitted LU loop nest, by the LAPACK ?gesv arm's non-zero `info`, and by the interpreter's twin, so the verdict does not depend on which lane ran.",
+      "explanation": "`solve(A, b)`, `lu(A)` or `inv(A)` hit an exactly-zero pivot. Raised identically by the emitted LU loop nest, by the LAPACK ?gesv arm's non-zero `info`, and by the interpreter's twin, so the verdict does not depend on which lane ran.",
       "fix": "The system has no unique solution: check A for a dependent row or column. A near-singular matrix that happens to pivot cleanly will not raise here, so conditioning is worth checking too.",
       "examples": [],
       "docs": []
     },
     "BL8008": {
       "title": "math intrinsic domain error",
-      "explanation": "A scalar math intrinsic was called outside its domain -- `lgamma` or `digamma` at x <= 0. These refuse rather than returning a silent NaN, identically in `blade_rt::lgamma` / `blade_rt::digamma` and in the interpreter's twins.",
+      "explanation": "A scalar math intrinsic was called outside its domain -- `lgamma` or `digamma` at x <= 0 -- or an `import math` routine cannot give an answer for its matrix: `m.cholesky` met one that is not positive definite, or `m.svd`, `m.eigh` or `m.eig` did not converge (a NaN or an infinite cell). These refuse rather than returning a silent NaN, identically in every lane.",
       "fix": "Clamp or guard the argument before the call. A negative input here usually means an upstream subtraction produced a value the model does not admit.",
       "examples": [],
       "docs": []

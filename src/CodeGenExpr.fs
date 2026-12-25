@@ -27,18 +27,25 @@ open Blade.CodeGenExprSupport
 ///                              (fresh buffer AND fresh sparse_index_t)
 ///   rank 1, no trailing dim    make_sparse_gather_dense        deallocate_gather_dense
 ///   rank 1, one trailing dim   make_sparse_gather_dense_trail  deallocate_gather_dense_trail
+///   rank 1, two or more        make_sparse_gather_dense_blocks deallocate_gather_dense_blocks
 /// The emitter (compoundRead below) and the scope-exit registration
 /// (genScalarBinding's let site) both read the pair from here, so a producer
 /// and its free cannot drift apart.
-let sparseGatherRoutines (residualRank: int) (hasTrail: bool) : string * string =
+let sparseGatherRoutines (residualRank: int) (trailingDims: int) : string * string =
     if residualRank >= 2 then ("make_partial_sparse_gather", "deallocate_sparse")
-    elif hasTrail then ("make_sparse_gather_dense_trail", "deallocate_gather_dense_trail")
+    elif trailingDims >= 2 then ("make_sparse_gather_dense_blocks", "deallocate_gather_dense_blocks")
+    elif trailingDims = 1 then ("make_sparse_gather_dense_trail", "deallocate_gather_dense_trail")
     else ("make_sparse_gather_dense", "deallocate_gather_dense")
+
+/// Is every trailing axis of a compound or sparse array a plain dimension of a
+/// cell's block? (A packed symmetric group is stored by another rule.)
+let private plainTrailingAxes (trailing: IRIndexType list) : bool =
+    trailing |> List.forall (fun ix -> ix.Rank = 1 && ix.Symmetry = SymNone)
 
 /// The teardown routine for `value` when it renders as one of the gathers
 /// above, else None. Mirrors compoundRead's partial arm decision for decision
 /// -- the rank-1 scalar-sugar normalization, the head rank, and the two shapes
-/// it REFUSES (a supplied trailing index, more than one trailing dim), which
+/// it REFUSES (a supplied trailing index, a packed trailing group), which
 /// emit no producer and so must register no free.
 let partialSparseGatherTeardown (value: IRExpr) : string option =
     match value with
@@ -59,8 +66,8 @@ let partialSparseGatherTeardown (value: IRExpr) : string option =
                 let trailingDims = match arrTy.IndexTypes with _ :: rest -> rest | [] -> []
                 match classifyCompoundIndexTuple k coords with
                 | CompoundPartial (_, freePos)
-                        when List.isEmpty trailingIdxs && trailingDims.Length <= 1 ->
-                    Some (snd (sparseGatherRoutines freePos.Length (not (List.isEmpty trailingDims))))
+                        when List.isEmpty trailingIdxs && (trailingDims.Length <= 1 || plainTrailingAxes trailingDims) ->
+                    Some (snd (sparseGatherRoutines freePos.Length trailingDims.Length))
                 | _ -> None
             | _ -> None
         | _ -> None
@@ -109,6 +116,24 @@ let (|InlineRowView|_|) (value: IRExpr) : unit option =
         (match stripUnits (inferExprType value) with
          | ArrayElem _ -> Some ()
          | _ -> None)
+    | _ -> None
+
+/// An array read off what a call returns: a row of it (`f(k)(1)`), or a member of its
+/// tuple or struct (`g(k)[0]`, `mk(k).cells(1)`). The call, and the read over a name
+/// bound to its result. None for a whole array, which InlineArrayCall is.
+let (|ReadOffCall|_|) (value: IRExpr) : (IRExpr * (IRExpr -> IRExpr)) option =
+    // WALKER: spine -- the subscripts and members selected on the way down to the call; default None = "read off no call", safe because the operand's text then stays as it is
+    let rec off (e: IRExpr) : (IRExpr * (IRExpr -> IRExpr)) option =
+        match e with
+        | IRApp (IRObjectFor _, _, _) -> None
+        | IRApp _ -> Some (e, id)
+        | IRIndex (b, idxs, ident) when (partialSparseGatherTeardown e).IsNone ->
+            off b |> Option.map (fun (call, over) -> (call, fun op -> IRIndex (over op, idxs, ident)))
+        | IRTupleProj (b, i, flat) -> off b |> Option.map (fun (call, over) -> (call, fun op -> IRTupleProj (over op, i, flat)))
+        | IRFieldAccess (b, field) -> off b |> Option.map (fun (call, over) -> (call, fun op -> IRFieldAccess (over op, field)))
+        | _ -> None
+    match value, stripUnits (inferExprType value) with
+    | (IRIndex _ | IRTupleProj _ | IRFieldAccess _), ArrayElem _ -> off value
     | _ -> None
 
 /// Is `e` a canonicalizing compact read worth binding once when it is BOTH
@@ -161,23 +186,6 @@ let private literalCells (value: IRExpr) : (int * int64) option =
         if exts |> List.forall Option.isSome then Some (exts.Length, exts |> List.fold (fun acc e -> acc * e.Value) 1L)
         else None
     | _ -> None
-
-/// A value of this type names no array and no function: scalars, and tuples,
-/// structs and sum types of those (gap G711). `arraysToo`: a type whose arrays are
-/// allowed, their cells judged the same way (see blockReleases). A type that holds
-/// itself answers no.
-let namesNoStorage (arraysToo: bool) (ty: IRType) : bool =
-    let rec go (seen: Set<string>) (t: IRType) =
-        Blade.Optimize.holdsNoStorage t
-        || (match stripUnits t with
-            | ArrayElem at -> arraysToo && go seen at.ElemType
-            | IRTTuple ts -> ts |> List.forall (go seen)
-            | IRTNamed n when not (seen.Contains n) ->
-                (match IR.tryLookupStructFieldsByName n |> Option.orElseWith (fun () -> IR.tryLookupPayloadsByName n) with
-                 | Some parts -> parts |> List.forall (fun (_, part) -> go (seen.Add n) part)
-                 | None -> false)
-            | _ -> false)
-    go Set.empty ty
 
 /// G245 (a): the admission of a kernel-block let `id = value` in `body` (see
 /// Scope.KernelMoves): Some (the admitted rebinding literals) when every use of
@@ -335,6 +343,56 @@ let private allMaterializedFrees (allocs: MaterializedAlloc list) : string list 
     if lines.IsEmpty || lines |> List.exists Option.isNone then None
     else Some (lines |> List.collect Option.get)
 
+/// THE HAND-OVER of the array named `name`, just made, to the function's `frame_pools`
+/// (nested_array_types.hpp; Scope.FramePools): some later name of it cannot be placed,
+/// so it is freed when the call ends. `frees` are the statements that free it under that
+/// name; `table`: the heap table of lengths they leave alone. "" where no function body
+/// is open, or the shape is one its return value cannot be compared with.
+let internal holdToEnd (name: string) (key: HeldKey) (table: string option) (frees: string list) : string =
+    match (emission ()).Scope.FramePools with
+    | Some pools when not frees.IsEmpty && not (cudaDeviceDialectCell ()).Value ->
+        let body = frees |> List.map _.Trim() |> String.concat " "
+        // (a table freed by the array's own name goes with the holder's tables)
+        let ownTable = $"delete[] {name}.extents;"
+        let (table, poolBody) =
+            if table.IsNone && body.Contains ownTable then (Some $"{name}.extents", body.Replace(ownTable, "").Trim())
+            else (table, body)
+        // the frees read the array the holder gives them, under its own name; a member of a
+        // carrier has none, and is read off the captured carrier
+        let bare = name |> Seq.forall (fun c -> System.Char.IsLetterOrDigit c || c = '_')
+        let param = if bare then $"const auto& {name}" else "const auto&"
+        let text =
+          match key with
+          | HeldPool cells -> $"""__fr_pools->hold({name}, {cells}, {defaultArg table "nullptr"}, [=]({param}) {{ {poolBody} }});"""
+          // (a keyed array's free writes to the wrapper it is given)
+          | HeldTable -> $"__fr_pools->hold_block({name}, [=]() mutable {{ {body} }});"
+          | HeldShape when pools.AnyShape -> $"__fr_pools->hold_block({name}.data, [=]() mutable {{ {body} }});"
+          | HeldShape -> ""
+        if text <> "" then pools.Held <- Set.add name pools.Held
+        text
+    | _ -> ""
+
+/// How a whole array of this type is told from what the function returns; None: no array,
+/// or one no free of a block covers.
+let private heldKeyOf (ty: IRType) (name: string) : HeldKey option =
+    match stripUnits ty with
+    | ArrayElem at as ty when isPlainDensePool ty ->
+        Some (HeldPool $"count_leaves<typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr>({name}.extents)")
+    | ArrayElem at when isFreeableSparseArrayType at || isTwoLevelRagged at || isCompoundArrayType at -> Some HeldShape
+    | ArrayElem at when isFreeableDenseArrayType at && not at.IsVirtual -> Some (HeldPool "0")
+    | _ -> None
+
+/// Is the let's storage the owned moves' to free, or another array's (scratch reuse)?
+/// A move whose target something else may name (OwnedMoveHeld) frees nothing by itself
+/// where no live frame keeps what the target gives up (ownedMoveRuns).
+let internal storageIsPlanned (id: IRId) : bool =
+    let emission = emission ()
+    let runs (t: IRId) =
+        not (emission.Facts.OwnedMoveHeld.Value.Contains t)
+        || emission.Tables.AllocScopeStack.Value |> List.exists (fun f -> f.Keeps.Contains t)
+    emission.Facts.OwnedMoveAssigns.Value |> Map.exists (fun r t -> (r = id || t = id) && runs t)
+    || Blade.OptimizePlans.PoolReuseTable.donors () |> Map.exists (fun reuser donor -> reuser = id || donor = id)
+
 /// The names whose blocks end where the block of the let `id` ends (Scope.BlockTails).
 let private blockTails (id: IRId) : Set<IRId> =
     (emission ()).Scope.BlockTails |> Map.tryFind id |> Option.defaultValue Set.empty
@@ -343,7 +401,7 @@ let private blockTails (id: IRId) : Set<IRId> =
 /// copy in place? Any other is `target = value;`, a pointer move.
 let private assignIsPlanned (target: IRExpr) (value: IRExpr) : bool =
     (match value with IRVar (r, _) -> (kernelMoves ()).ContainsKey r | _ -> false)
-    || (ownedMoveAssign target value).IsSome
+    || ownedMoveRuns target value
     || (copyInPlaceAssign target value).IsSome
 
 /// Is the block's value an array the block made anew, under a name other than `id`
@@ -481,6 +539,14 @@ let private blockFreesFirst (id: IRId) (value: IRExpr) (body: IRExpr) : bool =
 let private blockFreesLet (id: IRId) (value: IRExpr) (body: IRExpr) : bool =
     not (isRepointed id body) && blockFreesFirst id value body
 
+/// May the let of a block hand its array to the end of the function? Not one whose storage
+/// a plan frees, and not in a block whose own value is an array: that one may be handed to
+/// the statement around the block, which owns it.
+let private blockMayHold (id: IRId) (value: IRExpr) (body: IRExpr) : bool =
+    (emission ()).Scope.FramePools.IsSome
+    && not ((kernelMoves ()).ContainsKey id) && not (storageIsPlanned id) && not (blockFreesFirst id value body)
+    && (isUnitValue body || (try namesNoStorage false (inferExprType body) with ex when not (Blade.Failure.mustSurface ex) -> false))
+
 /// The frees of the storage the let `id` allocated, at the end of its block, and a
 /// statement for right after the allocation ("" for most): a name the block assigns
 /// a whole array to refers to another one by then, so its first wrapper is kept.
@@ -493,7 +559,14 @@ let private blockFrees (id: IRId) (value: IRExpr) (body: IRExpr) (frees: string 
         match frees first with
         | Some lines -> ($"auto {first} = {v};", lines)
         | None -> ("", [])
-    else ("", [])
+    // a name the block leaves behind may still hold it: the function frees it at its end
+    elif not (blockMayHold id value body) then ("", [])
+    else
+        match (emission ()).Scope.FramePools, heldKeyOf (inferExprType value) v with
+        | Some _, Some key ->
+            let lines = frees v |> Option.defaultValue [] |> List.filter (fun l -> l.Trim() <> "")
+            (holdToEnd v key None lines, [])
+        | _ -> ("", [])
 
 /// blockFrees for a materialized form's allocations.
 let private blockFormFrees (id: IRId) (value: IRExpr) (body: IRExpr) (allocs: MaterializedAlloc list) : string * string list =
@@ -519,6 +592,13 @@ let private wholeArrayFree (ty: IRType) (table: bool) (name: string) : string =
         + (if table then $" delete[] {name}.extents;" else "")
     | _ -> ""
 
+/// The free of a packed pool a call of `f` returned (whole, or as the member `path`), by
+/// the arguments its own allocation used; "" when those are not known.
+let private packedArrayFree (f: IRExpr) (path: FreshReturnMember option) (name: string) : string =
+    match returnedPackedFree f path with
+    | Some (routine, args) -> $" {routine}<{args}>({name}.data, {name}.extents);"
+    | None -> ""
+
 /// The frees of a call's array bound to the C++ name `name`, when the CALLER owns
 /// it; "" when it may be somebody else's. A NotFresh callee may hand back its own
 /// parameter. Whether a use of `name` keeps the array is the caller's question.
@@ -528,6 +608,7 @@ let private ownedCallFreeWith (table: bool) (call: IRExpr) (name: string) : stri
     let ty = inferExprType call
     match call, stripUnits ty with
     | IRApp _, ArrayElem at when isTwoLevelRagged at -> if ownsReturnedRagged call then wholeArrayFree ty false name else ""
+    | IRApp (f, _, _), ArrayElem _ when freshReturnOf f = FreshPool && packedOwnedType ty -> packedArrayFree f None name
     | IRApp (f, _, _), ArrayElem _ when freshReturnOf f = FreshPool -> wholeArrayFree ty (table && returnsOwnTable f) name
     // (LentOrNew: mayBeNewFrees)
     | IRApp _, ArrayElem _ -> ""
@@ -539,13 +620,11 @@ let private ownedCallFreeWith (table: bool) (call: IRExpr) (name: string) : stri
          | FreshMembers members when members |> List.forall (fun (_, ty) -> match ty with ArrayElem _ -> true | _ -> false) ->
              members
              |> List.map (fun (path, ty) ->
-                 let member' =
-                     match path with
-                     | TupleReturnMember i -> $"std::get<{i}>({name})"
-                     | StructReturnMember field -> $"{name}.{fieldCppName field}"
+                 let member' = returnedMemberText name path
                  match ty with
                  | ArrayElem at when isFreeableSparseArrayType at -> $" nested_array_utilities::deallocate_sparse({member'});"
                  | ArrayElem at when isTwoLevelRagged at -> $" nested_array_utilities::deallocate_ragged_storage({raggedStorageArgs member'});"
+                 | ArrayElem _ when packedOwnedType ty -> packedArrayFree f (Some path) member'
                  | ArrayElem at -> $" deallocate<typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr>({member'}.data, {member'}.extents);"
                                         + (if table && returnsMemberTable call path ty then $" delete[] {member'}.extents;" else "")
                  | _ -> "")
@@ -665,11 +744,15 @@ let private madeArrayLet (render: IRExpr -> string) (id: IRId) (value: IRExpr) (
             when ownsCallArray call && not (idxs |> List.exists _.IsIRTuple) && not (ownedMoveTarget id value) ->
         let made = name + "_made"
         let row = render (IRIndex (IRParam (made, 0, inferExprType call), idxs, ident))
-        Some ($"auto {made} = {render call}; auto {name} = {row};", (if blockFreesLet id value body then ownedCallFree call made else ""))
-    | IRIf _, ArrayElem _ when choosesReturnedRagged value ->
+        let hold =
+            match heldKeyOf (inferExprType call) made with
+            | Some key when blockMayHold id value body -> holdToEnd made key None ([ ownedCallFree call made ] |> List.filter ((<>) ""))
+            | _ -> ""
+        Some ($"auto {made} = {render call}; auto {name} = {row};{hold}", (if blockFreesLet id value body then ownedCallFree call made else ""))
+    | (IRIf _ | IRMatch _), ArrayElem _ when choosesReturnedRagged value ->
         let frees = if blockFreesLet id value body then $" nested_array_utilities::deallocate_ragged_storage({raggedStorageArgs name});" else ""
         Some ($"auto {name} = {render value};", frees)
-    | IRIf _, ArrayElem at when returnsFreshChoice value && (isPlainDensePool ty || isFreeableSparseArrayType at) ->
+    | (IRIf _ | IRMatch _), ArrayElem at when returnsFreshChoice value && (isPlainDensePool ty || isFreeableSparseArrayType at) ->
         let (text, ownsTable) = freshChoiceText render value
         let frees =
             if not (blockFreesLet id value body) then ""
@@ -691,7 +774,9 @@ let private valueLetFrees (render: IRExpr -> string) (id: IRId) (value: IRExpr) 
         // (the flag is asked of the let's own name; the frees may go through another)
         let v = localVarName id
         let (keep, lines) = blockFrees id value body (fun name -> Some [ mayBeNewFree (isNewFlag v) value name ])
-        if lines.IsEmpty then ("", "") else (fst (callArrayFrees render value v) + keep, String.concat "" lines)
+        // (held to the end of the function only on the runs it is new)
+        let keep = if lines.IsEmpty && keep <> "" then $" if ({isNewFlag v}) {{ {keep} }}" else keep
+        if lines.IsEmpty && keep = "" then ("", "") else (fst (callArrayFrees render value v) + keep, String.concat "" lines)
     | None ->
     let freesOf (name: string) =
         match value with
@@ -708,7 +793,20 @@ let private valueLetFrees (render: IRExpr -> string) (id: IRId) (value: IRExpr) 
     elif plainBody && not (isRepointed id body) && statementOwnedLet id value body then ("", frees)
     else
         let (keep, lines) = blockFrees id value body (fun name -> Some [ freesOf name ])
-        (keep, String.concat "" lines)
+        // the arrays of a returned tuple or struct, each by itself
+        let members =
+            match value with
+            | IRApp (f, _, _) when keep = "" && lines.IsEmpty && blockMayHold id value body ->
+                (match freshReturnOf f with
+                 | FreshMembers members ->
+                     members |> List.map (fun (path, ty) ->
+                         let m = returnedMemberText (localVarName id) path
+                         match heldKeyOf ty m, wholeArrayFree ty (returnsMemberTable value path ty) m with
+                         | None, _ | _, "" -> ""
+                         | Some key, free -> holdToEnd m key None [ free ])
+                 | _ -> [])
+            | _ -> []
+        (String.concat " " (keep :: members), String.concat "" lines)
 
 /// `let a = { let t = sort(xs, k); t } in ..`, and a recursion bound in a block
 /// (`let w = { let buf = ..; ..; buf }`): the storage's own let sits INSIDE a's
@@ -778,6 +876,7 @@ let private withBlockTails (id: IRId) (value: IRExpr) (body: IRExpr) (render: un
 /// Scope.InlinePools (gap G508). Only the pool's type is read here: that the let
 /// owns it, and that nothing else does, is the owned-move plan's proof.
 let private withInlinePool (id: IRId) (value: IRExpr) (render: unit -> string) : string =
+    let ownTable = match value with IRApp (f, _, _) -> returnsOwnTable f && isPlainDensePool (inferExprType value) | _ -> false
     let owned =
         match value with
         | _ when isUnitValue value -> None
@@ -785,7 +884,7 @@ let private withInlinePool (id: IRId) (value: IRExpr) (render: unit -> string) :
         | IRApp (f, _, _) when freshReturnOf f <> FreshPool -> None
         | IRVar _ | IRApp _ | IRCompute _ | IRArrayLit _ ->
             (match stripUnits (inferExprType value) with
-             | ArrayElem at when isFreeableDenseArrayType at && ownedMoveStaticShape value && Blade.Optimize.holdsNoStorage at.ElemType ->
+             | ArrayElem at when isFreeableDenseArrayType at && (ownedMoveStaticShape value || ownTable) && Blade.Optimize.holdsNoStorage at.ElemType ->
                  Some $"typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr"
              | _ -> None)
         | _ -> None
@@ -807,10 +906,13 @@ let private withInlinePool (id: IRId) (value: IRExpr) (render: unit -> string) :
     | None -> render ()
     | Some args ->
         let scope = (emission ()).Scope
-        let saved = scope.InlinePools
-        scope.InlinePools <- Map.add (localVarName id) args saved
+        let saved = (scope.InlinePools, scope.InlineTables)
+        scope.InlinePools <- Map.add (localVarName id) args scope.InlinePools
+        if ownTable then scope.InlineTables <- Set.add (localVarName id) scope.InlineTables
         try render ()
-        finally scope.InlinePools <- saved
+        finally
+            scope.InlinePools <- fst saved
+            scope.InlineTables <- snd saved
 
 /// A tuple member's text, of the C++ type the tuple's own type gives it. An
 /// Int64 value is `long long` once a literal is in it (`x + 1LL`), and int64_t is
@@ -1056,7 +1158,8 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
          | Some spelled -> spelled
          | None -> renderUnaryOpTyped op (inferExprType e) (exprToCppCore subst names e))
     | IRIf (cond, thenBr, elseBr) ->
-        $"({(exprToCppCore subst names cond)} ? {(exprToCppArm subst names thenBr)} : {(exprToCppArm subst names elseBr)})"
+        let arms = [ thenBr; elseBr ]
+        $"({(exprToCppCore subst names cond)} ? {(functionArm arms (exprToCppArm subst names thenBr))} : {(functionArm arms (exprToCppArm subst names elseBr))})"
     | IRTuple exprs ->
         renderOrderedCall exprs (exprs |> List.map (exprToCppCore subst names))
             (fun parts -> $"""std::make_tuple({(List.map2 tupleMemberText exprs parts |> String.concat ", ")})""")
@@ -1231,6 +1334,8 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
         exprError "stack(...) must be bound to a let before it is used in an expression"
     | IRJoin _ ->
         exprError "join(...) must be bound to a let before it is used in an expression"
+    | IRSubset _ ->
+        exprError "subset(...) must be bound to a let before it is used in an expression"
     | IRCurry (arr, idx, _) ->
         $"{(exprToCppCore subst names arr)}[{(exprToCppCore subst names idx)}]"
     | IRTupleCons (head, tail) ->
@@ -1605,9 +1710,20 @@ and private renderProdSumExpr (subst: SubstMap) (names: Map<IRId, string>) (args
     // `prodsum(arr, swpa(0))` with swpa rebinding arr read the new array. It is
     // bound BY VALUE (`auto`: the wrapper, the old storage), never `auto&&`.
     let snapshot = args |> List.mapi (fun i _ -> nameReadBeforeLaterWrite args i)
+    let offCall =
+        let keeps = exprMayRetain (IRProdSum args) || args |> List.exists exprMayWrite
+        args |> List.map (fun e -> if keeps then None else (|ReadOffCall|_|) e) |> Array.ofList
     let operandBinds =
         List.zip3 args rawStrs snapshot |> List.mapi (fun i (e, s, snap) ->
             if snap then Some ($"__pg{i}", s, "", "auto")
+            // a row of an array a call makes: the array gets a name, and goes after the
+            // product (gap G1067)
+            elif offCall[i].IsSome then
+                let (call, readOf) = offCall[i].Value
+                let made = $"__pg{i}_made"
+                let (keep, frees) = callArrayFrees (exprToCppCore subst names) call made
+                Some ($"__pg{i}", exprToCppCore subst names (readOf (IRParam (made, 0, inferExprType call))), frees.TrimStart(),
+                      $"auto {made} = {exprToCppCore subst names call};{keep} auto&&")
             elif isPlainOperand s then None
             else Some ($"__pg{i}", s, freeOf $"__pg{i}" e, "auto&&")) |> List.choose id
     let opStrs =
@@ -1867,6 +1983,24 @@ and private exprToCppArm (subst: SubstMap) (names: Map<IRId, string>) (arm: IREx
     | Some statements -> statements
     | None -> exprToCppCore subst names arm
 
+/// `text`, one of the arms of a conditional, in the one C++ type the arms share.
+/// Two closures have two types, and neither converts to the other or to a plain
+/// function, so `?:` between them does not compile (BL9002, gap G1104): a choice
+/// between functions is a choice between `std::function`s. Declared functions
+/// alone need nothing: both are pointers of one type.
+and private functionArm (arms: IRExpr list) (text: string) : string =
+    // (the name of a declared function without captures; any other arm is wrapped, which is always right)
+    let declared (arm: IRExpr) =
+        match arm with
+        | IRVar (id, _) ->
+            (match resolveCallable arm with
+             | Some callable -> callable.Id = id && callable.Captures.IsEmpty
+             | None -> false)
+        | _ -> false
+    match arms |> List.map inferExprType |> List.tryFind (function FuncElem _ -> true | _ -> false) with
+    | Some ty when not (List.forall declared arms) -> $"{irTypeToCpp ty}({text})"
+    | _ -> text
+
 /// exprToCppCore's guard.
 and private renderGuardExpr (subst: SubstMap) (names: Map<IRId, string>) (cond: IRExpr) (body: IRExpr) : string =
     // guard(p, c) -> p ? c : 0 (type-appropriate zero)
@@ -2001,7 +2135,18 @@ and private renderAssignExpr(subst: SubstMap) (names: Map<IRId, string>) (target
     | Some (tid, rid) ->
         (emission ()).Facts.OwnedMoveRenderer (tid, rid) targetStr (Map.tryFind rid names |> Option.defaultValue ((localVarName rid))) (ownedMoveStaticShape target)
     | None ->
-        $"{targetStr} = {(exprToCppCore subst names value)}"
+        let store = $"{targetStr} = {(exprToCppCore subst names value)}"
+        // a call's array no let names (an assignment inside a range bound): the name just
+        // given is the one the function can take it by (Scope.FramePools, gap G710)
+        match target, value with
+        | LVVar _, IRApp (f, _, _) when (emission ()).Scope.FramePools.IsSome && (rowDestPlanOf f).IsNone ->
+            (match ownedCallFree value targetStr, heldKeyOf (inferExprType value) targetStr with
+             | "", _ | _, None -> store
+             | free, Some key ->
+                 match holdToEnd targetStr key None [ free ] with
+                 | "" -> store
+                 | hold -> $"{store}; {hold.TrimEnd ';'}")
+        | _ -> store
 
 /// Generate inline combinator application as an IIFE expression, for `L <@> f`
 /// in expression context (not a let RHS or function-body return -- those route
@@ -2028,48 +2173,47 @@ and private tabulatedRowView (elemStr: string) (trailingExtent: IRExpr) (rowStr:
 /// Where a cell's trailing subscripts stand in its block, `(i1 * e2 + i2) * e3`
 /// for two of three axes: `supplied` of them, the free ones innermost and at 0.
 /// An extent only the run knows is read from the wrapper, by name (`arrStr`).
-/// None = an axis that is no plain dimension of the block.
-and private tabulatedBlockOffset (trailing: IRIndexType list) (arrStr: string) (supplied: string list) : string option =
-    if trailing |> List.exists (fun ix -> ix.Rank <> 1 || ix.Symmetry <> SymNone) then None
-    else
-        let extent (d: int) (ix: IRIndexType) =
-            match tryEvalIntIR ix.Extent with
-            | Some n -> $"{n}UL"
-            | None -> $"{arrStr}.trailing_extents[{d}]"
-        let subscripts = List.map Some supplied @ List.replicate (trailing.Length - supplied.Length) None
-        List.zip (List.indexed trailing) subscripts
-        |> List.fold (fun acc ((d, ix), i) ->
-            match d, i with
-            | 0, Some i -> $"(size_t)({i})"
-            | _, Some i -> $"({acc} * {extent d ix} + (size_t)({i}))"
-            | _, None -> $"({acc} * {extent d ix})") ""
-        |> Some
+and private tabulatedBlockOffset (trailing: IRIndexType list) (arrStr: string) (supplied: string list) : string =
+    let extent (d: int) (ix: IRIndexType) =
+        match tryEvalIntIR ix.Extent with
+        | Some n -> $"{n}UL"
+        | None -> $"{arrStr}.trailing_extents[{d}]"
+    let subscripts = List.map Some supplied @ List.replicate (trailing.Length - supplied.Length) None
+    List.zip (List.indexed trailing) subscripts
+    |> List.fold (fun acc ((d, ix), i) ->
+        match d, i with
+        | 0, Some i -> $"(size_t)({i})"
+        | _, Some i -> $"({acc} * {extent d ix} + (size_t)({i}))"
+        | _, None -> $"({acc} * {extent d ix})") ""
 
 /// One read or write place in the block of a present cell of a compound or
 /// sparse array with SEVERAL trailing axes: the cell at every trailing
-/// subscript, or the row view that leaves the last axis free. `coordsStr` is
-/// the key as a `std::array`.
+/// subscript, or the view over the axes left free: the row that leaves the last
+/// one, or a block of two axes and more, whose row pointers the wrapper keeps
+/// (block_view). `coordsStr` is the key as a `std::array`.
 and private tabulatedBlockAccess (arrTy: IRArrayType) (arrStr: string) (wrapper: string) (coordsStr: string) (supplied: string list) : string =
     let trailing = arrTy.IndexTypes.Tail
     let last = List.last trailing
+    if not (plainTrailingAxes trailing) then
+        Blade.Failure.unsupported "reading a compound or sparse array by key where a trailing axis is a symmetric group is not supported"
     let named = wrapper |> Seq.forall (fun c -> System.Char.IsLetterOrDigit c || c = '_' || c = '.')
-    if not named && trailing |> List.exists (fun ix -> (tryEvalIntIR ix.Extent).IsNone) then
-        Blade.Failure.unsupported "the cell of a compound or sparse array that has no name, with a trailing length only the run knows, is not supported: bind the array with `let` first"
-    let offset =
-        if supplied.IsEmpty then None else tabulatedBlockOffset trailing wrapper supplied
-    match offset with
-    | Some offset when supplied.Length = trailing.Length -> $"{arrStr}({coordsStr}, {offset})"
-    | Some offset when supplied.Length = trailing.Length - 1 ->
+    // (the offset spells the wrapper again for a length only the run knows: one that has no name is read through its block)
+    let spellsLengths = named || trailing |> List.forall (fun ix -> (tryEvalIntIR ix.Extent).IsSome)
+    let view (subscripts: string list) =
+        let subs = subscripts |> List.map (fun i -> $", (size_t)({i})") |> String.concat ""
+        $"nested_array_utilities::block_view({arrStr}, {coordsStr}{subs})"
+    match tabulatedBlockOffset trailing wrapper supplied with
+    | _ when not spellsLengths && supplied.Length = trailing.Length ->
+        $"{view (List.take (supplied.Length - 1) supplied)}[(size_t)({List.last supplied})]"
+    | _ when not spellsLengths -> view supplied
+    | offset when supplied.Length = trailing.Length -> $"{arrStr}({coordsStr}, {offset})"
+    | offset when supplied.Length = trailing.Length - 1 ->
         let extents =
             match tryEvalIntIR last.Extent with
             | Some n -> $"nested_array_utilities::static_extents<{n}>::value"
             | None -> $"&{wrapper}.trailing_extents[{trailing.Length - 1}]"
         $"Array<{elemTypeToCpp arrTy.ElemType}, 1>{{ {arrStr}.row({coordsStr}) + {offset}, {extents} }}"
-    | None when not supplied.IsEmpty ->
-        Blade.Failure.unsupported "reading a compound or sparse array by key where a trailing axis is a symmetric group is not supported"
-    | _ ->
-        let free = trailing.Length - supplied.Length
-        Blade.Failure.unsupported $"the block of a compound or sparse array over {free} free trailing axes is not supported as a value: give every trailing subscript but the last"
+    | _ -> view supplied
 
 /// Full tabulated access: snapshot the base, then the key, then trailing
 /// indices. A tuple VALUE is not necessarily an IRTuple (checked casts make
@@ -2265,7 +2409,14 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
     // own `__ord<i>` subscript temporaries never shadow it.
     let flatIdx = indices |> List.collect (function IRTuple cs -> cs | i -> [ i ])
     let arrTemp = $"__ord{flatIdx.Length}"
-    let bindArr = not (isUnreboundName arr) && (writeOrderedBinds (arr :: flatIdx)).Contains 0
+    // An array a call returns is bound first too where the read is a row of it: the
+    // row's text names the array twice, and the call ran twice (gap G1067).
+    let rowOfCall =
+        (match arr with IRApp (IRObjectFor _, _, _) -> false | IRApp _ | ReadOffCall _ -> true | _ -> false)
+        && (match inferExprType arr with
+            | ArrayElem at -> indices.Length < arrayRank at && indices |> List.forall (_.IsIRTuple >> not) && subviewAxesOk at indices.Length
+            | _ -> false)
+    let bindArr = rowOfCall || (not (isUnreboundName arr) && (writeOrderedBinds (arr :: flatIdx)).Contains 0)
     let arrRendered = exprToCppCore subst names arr
     let arrStr = if bindArr then arrTemp else arrRendered
     // Lazy sign-on-read: a compact-group (Symmetric/Antisymmetric/Hermitian,
@@ -2514,10 +2665,9 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
                         raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendLimit Blade.Ast.noSpan "internal: a partial compound index tuple reached codegen -- partial/wildcard reads on CompoundIdx were removed (use SparseIdx); the typecheck flat-subscript packing should have made this unreachable"))
                     elif not (List.isEmpty trailingIdxs) then
                         raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendLimit Blade.Ast.noSpan ("Partial sparse indexing combined with a SUPPLIED trailing index is not yet supported; leave the trailing dim free (omit it or write `_`), or index the residual separately (let r = S((...)); r(...)).")))
-                    elif trailingDims.Length > 1 then
-                        raise (Blade.Diagnostics.BladeDiagnosticException (Blade.Diagnostics.Codes.backendLimit Blade.Ast.noSpan ($"Partial sparse indexing with {trailingDims.Length} trailing dimensions is not supported (multi-trailing is unsupported throughout: the wrapper stores only the trailing-stride product, not per-dim extents).")))
+                    elif trailingDims.Length > 1 && not (plainTrailingAxes trailingDims) then
+                        Blade.Failure.unsupported "a partial read of a sparse array where a trailing axis is a symmetric group is not supported"
                     else
-                        let hasTrail = not (List.isEmpty trailingDims)
                         let elemStr = elemTypeToCpp arrTy.ElemType
                         // (size_t) casts: coordinate exprs are int64-typed at
                         // the Blade level; a bare int64 VARIABLE inside a
@@ -2530,7 +2680,7 @@ and renderIndexExpr (subst: SubstMap) (names: Map<IRId, string>) arr indices : s
                         // Producer paired with its teardown in ONE table
                         // (sparseGatherRoutines); a let binding registers the
                         // matching scope-exit free (partialSparseGatherTeardown).
-                        let (fn, _) = sparseGatherRoutines residualRank hasTrail
+                        let (fn, _) = sparseGatherRoutines residualRank trailingDims.Length
                         Some ($"nested_array_utilities::{fn}<{elemStr}, {k}, {j}>({arrStr}, {pinnedArr}, {posArr})")
                 | CompoundFull ->
                     // j = k: full index. (size_t) casts are needed because an
@@ -2821,7 +2971,7 @@ and renderMatchExpr (subst: SubstMap) (names: Map<IRId, string>) scrutinee cases
         let names' = allBinds |> List.fold (fun acc (id, name, _) -> Map.add id name acc) names
         let bodyStr =
             if statement then $"([&]() {{ {renderUnitStmts subst names' case.Body} }}())"
-            else exprToCppArm subst names' case.Body
+            else functionArm (cases |> List.map _.Body) (exprToCppArm subst names' case.Body)
         // The guard runs AFTER the binders (it may read them) and falls
         // through to the next arm when false -- on the last arm that is the
         // abort. A guard on a variant arm used to be dropped on the floor
@@ -2923,12 +3073,14 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
         // a fold of a whole ragged array frees it only where its value holds no storage
         let keeps = exprMayRetain fold || (ownsReturnedRagged arrExpr && not (Blade.Optimize.holdsNoStorage (inferExprType fold)))
         bindInlineArrayCall subst names keeps arrExpr (fun op -> renderReduceExpr subst names op kernelExpr initExpr)
-    // A ROW OF A RAGGED CALL (`reduce(f()(1), (+))`, gap G627): the call is
-    // bound once and freed after the fold; the row is then the view below.
-    | IRIndex ((InlineArrayCall _ as call), idxs, ident)
-            when ownsReturnedRagged call
-                 && Blade.Optimize.holdsNoStorage (inferExprType (IRReduce (arrExpr, kernelExpr, initExpr))) ->
-        bindInlineArrayCall subst names (exprMayRetain (IRReduce (arrExpr, kernelExpr, initExpr))) call (fun op -> renderReduceExpr subst names (IRIndex (op, idxs, ident)) kernelExpr initExpr)
+    // A ROW OR A MEMBER OF WHAT A CALL RETURNS (`reduce(f()(1), (+))`, gaps G627 and
+    // G1067): the call is bound once, whoever owns its array, and what the caller
+    // owns is freed after a fold whose value holds no storage; the row is then the
+    // view below.
+    | ReadOffCall (call, readOf) ->
+        let fold = IRReduce (arrExpr, kernelExpr, initExpr)
+        let keeps = exprMayRetain fold || not (Blade.Optimize.holdsNoStorage (inferExprType fold))
+        bindInlineArrayCall subst names keeps call (fun op -> renderReduceExpr subst names (readOf op) kernelExpr initExpr)
     // An inline ROW VIEW (`reduce(d(j), (+), s)`, gap G207 (ii)): bound once
     // before the seed (bindInlineArrayCall frees only a call's pool; the
     // retention flag is passed for the same reason as the call arm, G221).
@@ -3371,7 +3523,27 @@ and kernelLetCopy (subst: SubstMap) (names: Map<IRId, string>) (id: IRId) (value
                 | _ -> None
     | _ -> None
 
+/// A block that runs in no function which holds arrays to its end (a kernel written into
+/// one of main's loops), and that itself leaves nothing behind but plain data, holds them
+/// to its own end (gap G710).
 and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : string =
+    let scope = (emission ()).Scope
+    let block = IRLet (id, value, body)
+    let plain (e: IRExpr) = isUnitValue e || (try namesNoStorage false (inferExprType e) with ex when not (Blade.Failure.mustSurface ex) -> false)
+    // (asked at the first let that names an array: the ones before it need none)
+    if scope.FramePools.IsSome || inCudaDeviceDialect () || plain value || not (plain body) || not (blockKeepsNothing block) then
+        renderLetBlock subst names id value body
+    else
+        let pools : FramePools option = Some { AnyShape = true; BodyOpen = true; Held = Set.empty; Reports = [] }
+        scope.FramePools <- pools
+        let text = try renderLetBlock subst names id value body finally scope.FramePools <- None
+        settleFramePools pools
+        if not (containsIdentToken text "__fr_pools") then text
+        else
+            let value = if isUnitValue body then text else $"return {text}"
+            $$"""([&]() { nested_array_utilities::frame_pools __fr_held; auto* const __fr_pools = &__fr_held; {{value}}; }())"""
+
+and private renderLetBlock (subst: SubstMap) (names: Map<IRId, string>) id value body : string =
     withInlinePool id value (fun () -> withBlockTails id value body (fun () ->
         // For inline let expressions, we need statement context
         let names' = Map.add id ((localVarName id)) names
@@ -3440,7 +3612,7 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
                     // any other form, and any other use the block outlives (gap G267)
                     | _ when not (isUnitValue body) ->
                         (match blockFormFrees id value body allocs with
-                         | (_, []) -> None
+                         | ("", []) -> None
                          | (keep, fl) -> Some (keep, fl, []))
                     | _ -> None
                 match owned with
@@ -3515,7 +3687,7 @@ and renderLetExpr (subst: SubstMap) (names: Map<IRId, string>) id value body : s
                     // ... or any other use of it the block outlives (gap G267)
                     let v = localVarName id
                     match valueLetFrees (exprToCppCore subst names) id value body with
-                    | (_, "") -> $$"""([&]() { auto {{v}} = {{valStr}}; return {{bodyStr}}; }())"""
+                    | ("", "") -> $$"""([&]() { auto {{v}} = {{valStr}}; return {{bodyStr}}; }())"""
                     | (keep, frees) -> $$"""([&]() { auto {{v}} = {{valStr}};{{keep}} auto __r{{id}} = {{bodyStr}};{{frees}} return __r{{id}}; }())"""))
 
 
@@ -3661,6 +3833,11 @@ and renderExtentExpr (subst: SubstMap) (names: Map<IRId, string>) arr dim : stri
         // the array a call makes, asked for its length alone (gap G716)
         | _ when ownsCallArray arr || (mayBeNewCall arr).IsSome ->
             bindInlineArrayCall subst names (exprMayRetain arr) arr (fun op -> renderExtentExpr subst names op dim)
+        // ... or a row's of it
+        | _ when (match arr with ReadOffCall _ -> true | _ -> false) ->
+            (match arr with
+             | ReadOffCall (call, readOf) -> bindInlineArrayCall subst names (exprMayRetain call) call (fun op -> renderExtentExpr subst names (readOf op) dim)
+             | _ -> Blade.Failure.unreachable "extent of a call's row" "the guard matched it")
         | _ ->
             let arrName = exprToCppCore subst names arr
             // A rank-1 ragged/dep-idx operand is a RaggedRow<T> (per
@@ -3710,7 +3887,8 @@ and renderExtentExpr (subst: SubstMap) (names: Map<IRId, string>) arr dim : stri
             (match tryEvalIntIR (idxTys[dim].Extent) with
              | Some n -> int64LiteralToCpp n
              | None when namesOnlyInScope (idxTys[dim].Extent) ->
-                 $"(int64_t)({exprToCppCore subst names (idxTys[dim].Extent)})"
+                 // (`lo..hi` with hi < lo is the empty range, as where its cells are read)
+                 $"std::max<int64_t>(0, (int64_t)({exprToCppCore subst names (idxTys[dim].Extent)}))"
              | None -> exprError "extents(range<...>): the range's extent is not statically evaluable, and a virtual range has no runtime object to read it from -- take extents of a materialized array instead")
         | _ ->
             // Should be unreachable -- typecheck rejects non-arrays. Refuse
@@ -3807,6 +3985,8 @@ and materializeInlineForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
         materializeSortForm subst names varName elemTypeStr.Value arrExpr keyExpr
     | IRTranspose (arrExpr, d1, d2) ->
         materializeTransposeForm subst names varName elemTypeStr.Value arrExpr d1 d2
+    | IRSubset (arrExpr, dim, start, length) ->
+        materializeSubsetForm subst names varName elemTypeStr.Value arrExpr dim start length
     | IRStack arrs ->
         materializeStackForm subst names varName elemTypeStr.Value arrs
     | IRJoin (arrs, dim) ->
@@ -4002,6 +4182,22 @@ and materializeRangeForm (subst: SubstMap) (names: Map<IRId, string>) (varName: 
     | _ -> None
 
 
+/// How the cell function of a `sort` or a `mask` is called, once a cell: the lines that set the call up, its
+/// name, and the callable where one is known. A known callable of one parameter is called through its wrapper
+/// closure. A FUNCTION VALUE no resolution reaches (a function-typed parameter, `let kf = factory(-1.0)`) is
+/// called as the value it is, bound once, as renderReduceExpr does for a fold kernel (G260, G356, G1051).
+/// None: neither; the caller refuses.
+and cellFunctionCall (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (fn: IRExpr) : (string list * string * IRCallable option) option =
+    match resolveCallable fn with
+    | Some callable when callable.Params.Length = 1 ->
+        let (code, wname) = genCallableWrapper names varName callable
+        Some (code, wname, Some callable)
+    | Some _ -> None
+    | None when isCellFunctionValue fn ->
+        let kname = $"{varName}__sk"
+        Some ([ $"auto&& {kname} = {exprToCppCore subst names fn};" ], kname, None)
+    | None -> None
+
 and materializeMaskForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (arrExpr: IRExpr) (predExpr: IRExpr) : (string list * MaterializedAlloc list) option =
     materializeMaskFormCounted subst names varName elemTypeStr arrExpr predExpr None None
     |> Option.map (fun (stmts, allocs, _, _) -> (stmts, allocs))
@@ -4103,9 +4299,8 @@ and materializeMaskFormCounted (subst: SubstMap) (names: Map<IRId, string>) (var
             && a.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1)
         | _ -> false
     if maskRank > 1 && plainDenseSource then
-        match resolveCallable predExpr, inferExprType arrExpr with
-        | Some callable, ArrayElem a when callable.Params.Length = 1 ->
-            let (wrapperCode, wname) = genCallableWrapper names varName callable
+        match cellFunctionCall subst names varName predExpr, inferExprType arrExpr with
+        | Some (wrapperCode, wname, _), ArrayElem a ->
             let dims = [ for d in 0 .. maskRank - 1 -> extentDimOfArray a arrName d ]
             let (extDecl, owned) = emitExtentsTable "" ($"{varName}_extents") maskRank dims
             let total = dims |> List.map (fun (e, _) -> $"(size_t)({e})") |> String.concat " * "
@@ -4124,15 +4319,14 @@ and materializeMaskFormCounted (subst: SubstMap) (names: Map<IRId, string>) (var
     elif maskRank <> 1 && not compoundSrc then
         uncounted (Some ([refusalErrorLine "" ($"Blade codegen: mask over a rank-{maskRank} array is supported over plain dense arrays only (packed, ragged, compound and sparse sources have no row-major pool)")], []))
     else
-    match resolveCallable predExpr with
-    | Some callable when callable.Params.Length = 1 ->
+    match cellFunctionCall subst names varName predExpr with
+    | Some (wrapperCode, wname, _) ->
         // Emit the per-element predicate call. genCallableWrapper calls the
         // predicate by NAME, so a contains inside it is rendered in the
         // lifted function's own body: when this mask is a planned
         // membership-hoist host (Optimize.MemberHoistTable), that body's
         // IRContains arm reads the file-scope structure the host's build
         // filled (testing its `kind` first), else the as-written scan.
-        let (wrapperCode, wname) = genCallableWrapper names varName callable
         let predParamName = $"__{varName}_x"
         // Source element type (elemTypeStr is the RESULT type, i.e. bool).
         let srcElemStr =
@@ -4324,13 +4518,8 @@ and materializeMaskFormCounted (subst: SubstMap) (names: Map<IRId, string>) (var
             countVar.IsSome,
             gathered
         )
-    | _ ->
-        // Degenerate (unresolved predicate): all-true mask; #error would be
-        // kinder but this mirrors the prior fallback's shape.
-        uncounted (Some (extentsDecl @ [
-            declareMask ()
-            $"for (size_t __mi = 0; __mi < {srcBound}; __mi++) {varCell}[__mi] = true;"
-        ], [MatRawData (varName, ownedExtents)]))
+    | None ->
+        uncounted (Some ([refusalErrorLine "" (cellFunctionRefusal "mask")], []))
 
 
 
@@ -4458,23 +4647,16 @@ and materializeSortForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
     //
     // The key callable emits as a local wrapper closure (`__wrap_<id>_<var>`)
     // forwarding to the lifted function with captures by reference.
-    // A key that is a FUNCTION VALUE no resolution reaches (a closure held by
-    // a binding, `let kf = factory(-1.0)`; a function-typed parameter) is
-    // called as the value it is, bound once, as renderReduceExpr does for a
-    // fold kernel (G260); no key cache (no plan names it). It rendered a
-    // constant key, so every element tied and the sort returned its input
-    // order (round K, lane k10b). Anything else is refused.
+    // A key that is a function value is called as it is (cellFunctionCall), with
+    // no key cache: no plan names it. Anything else is refused.
     let (wrapperCode, keyCall, keyParamCpp) =
-        match resolveCallable keyExpr with
-        | Some callable when callable.Params.Length = 1 ->
-            let (code, wname) = genCallableWrapper names varName callable
+        match cellFunctionCall subst names varName keyExpr with
+        | Some (code, wname, Some callable) ->
             let p = callable.Params.Head
             let pcpp = match p.Type with ArrayElem arr -> cppArrayTypeStr arr | _ -> irTypeToCpp p.Type
             (code, wname, Some (callable.Id, pcpp))
-        | _ when (match stripUnits (inferExprType keyExpr) with FuncElem _ -> true | _ -> false) ->
-            let kname = $"{varName}__sk"
-            ([ $"auto&& {kname} = {exprToCppCore subst names keyExpr};" ], kname, None)
-        | _ -> ([], exprError "sort: the key is neither a single-parameter callable nor a function value", None)
+        | Some (code, kname, None) -> (code, kname, None)
+        | None -> ([], exprError (cellFunctionRefusal "sort"), None)
     let plan = keyParamCpp |> Option.bind (fun (id, _) -> Blade.OptimizeSort.SortFormTable.tryKey id)
     let keyCache = plan |> Option.exists _.KeyCache
     // The cached key buffer, in the key's OWN type (never widened), filled in
@@ -4640,6 +4822,43 @@ and materializeTransposeForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
         let body = [ $"{bodyInd}{varName}{dstIdx} = {arrName}{srcIdx};" ]
         let closeLoops = [ for d in rank - 1 .. -1 .. 0 -> $"""{(String.replicate d "    ")}}}""" ]
         Some (extentDecl @ [allocDecl] @ openLoops @ body @ closeLoops,
+              [MatPool (varName, elemTypeStr, rank, "nullptr", None, ownedExtents)])
+     | _ -> None)
+
+
+and materializeSubsetForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (arrExpr: IRExpr) (dim: int) (start: int64) (length: int64) : (string list * MaterializedAlloc list) option =
+    // subset(A, d, lo..hi) (formalism 2.6): the positions lo..hi of axis d, COPIED into a dense pool of their own.
+    // The inverse of join's nest: the offset is on the read. The axis's new length is a literal; an axis of A
+    // whose length only the run knows is checked against hi first.
+    let arrName = exprToCppCore subst names arrExpr
+    (match inferExprType arrExpr with
+     | ArrayElem at ->
+        let rank = at.IndexTypes.Length
+        let extentsName = $"{varName}_extents"
+        let guard =
+            match literalExtentOfArray at dim with
+            | Some n when start + length <= int64 n -> []
+            | _ ->
+                [ $"if ((int64_t)({arrName}.extents[{dim}]) < INT64_C({start + length})) blade_rt::panic(\"BL8006\", \"{subsetPastEnd dim start length}\", {declPanicArgs ()});" ]
+        let (extentDecl, ownedExtents) =
+            emitExtentsTable "" extentsName rank
+                [ for d in 0 .. rank - 1 -> if d = dim then ($"{length}", true) else extentDimOfArray at arrName d ]
+        let allocDecl =
+            arrayAlloc { Ind = ""; Elem = elemTypeStr; Rank = rank; Name = varName
+                         Symm = "nullptr"; Strict = None; Extents = extentsName }
+        // (join's loop names: one result is never both)
+        let loopVar d = $"__jn{varName}_{d}"
+        let (boundDecls, bounds) =
+            readBoundsOnce false [ for d in 0 .. rank - 1 -> if d = dim then $"{length}" else literalOrRuntimeExtentOfArray at arrName d ]
+        let opens =
+            [ for d in 0 .. rank - 1 ->
+                let ind = String.replicate d "    "
+                $"{ind}for (size_t {loopVar d} = 0; {loopVar d} < {bounds[d]}; {loopVar d}++) {{" ]
+        let dstIdx = [ for d in 0 .. rank - 1 -> $"[{loopVar d}]" ] |> String.concat ""
+        let srcIdx = [ for d in 0 .. rank - 1 -> if d = dim && start > 0L then $"[{loopVar d} + {start}]" else $"[{loopVar d}]" ] |> String.concat ""
+        let body = [ $"""{String.replicate rank "    "}{varName}{dstIdx} = {arrName}{srcIdx};""" ]
+        let closes = [ for d in rank - 1 .. -1 .. 0 -> $"""{String.replicate d "    "}}}""" ]
+        Some (guard @ extentDecl @ [allocDecl] @ boundDecls @ opens @ body @ closes,
               [MatPool (varName, elemTypeStr, rank, "nullptr", None, ownedExtents)])
      | _ -> None)
 
@@ -6315,10 +6534,11 @@ and materializeEighForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
             // the runtime `.extents[0]` read argued for above, so both land on
             // the heap arm -- which is also what lets a destructured `Q` or
             // `LAM` be returned out of the body that computed the pair.
-            let (qExtentsDecl, qOwnedExtents) =
-                emitExtentsTable "" qExtents 2 [(nExtent, false); (nExtent, false)]
-            let (lamExtentsDecl, lamOwnedExtents) =
-                emitExtentsTable "" lamExtents 1 [(nExtent, false)]
+            // (a length the type fixes makes a static table: the caller of a function that
+            // returns the pair frees the cells only, returnedTypeOwnsTable)
+            let nDim = extentDimOfArray sa srcName 0
+            let (qExtentsDecl, qOwnedExtents) = emitExtentsTable "" qExtents 2 [ nDim; nDim ]
+            let (lamExtentsDecl, lamOwnedExtents) = emitExtentsTable "" lamExtents 1 [ nDim ]
             let decls =
                 qExtentsDecl
                 @ [ arrayAlloc { Ind = ""; Elem = qElemStr; Rank = 2; Name = qName
@@ -6423,8 +6643,10 @@ and materializeLuFormWith (subst: SubstMap) (names: Map<IRId, string>) (varName:
         match shimEntry with
         | Some _ -> (lapackUsedCell ()).Value <- true
         | None -> ()
-        let (luExtentsDecl, luOwned) = emitExtentsTable "" luExtents 2 [(nExtent, false); (nExtent, false)]
-        let (pivExtentsDecl, pivOwned) = emitExtentsTable "" pivExtents 1 [(nExtent, false)]
+        // (a static table where the type fixes the length, as eigh's)
+        let nDim = extentDimOfArray aa aName 0
+        let (luExtentsDecl, luOwned) = emitExtentsTable "" luExtents 2 [ nDim; nDim ]
+        let (pivExtentsDecl, pivOwned) = emitExtentsTable "" pivExtents 1 [ nDim ]
         let decls =
             luExtentsDecl
             @ [ arrayAlloc { Ind = ""; Elem = elemStr; Rank = 2; Name = luName; Symm = "nullptr"; Strict = None; Extents = luExtents } ]

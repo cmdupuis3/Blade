@@ -33,7 +33,8 @@ It is also a second compiler to check the first against.
 
 Numbers, booleans and strings; dense arrays of fixed size; symmetric and antisymmetric packed arrays of
 any rank; ragged rows and `group_by`; arrays made by a map over a length known only when the program runs
-(`method_for(0..n) <@> f |> compute`); `let rec`, with `while`; folds; `match`; functions and recursion.
+(`method_for(0..n) <@> f |> compute`), also passed to and returned from named functions, and the pair map
+over one (`comm` or `anticomm`); `let rec`, with `while`; folds; `match`; functions and recursion.
 In the last count (2026-10-17) it compiled 513 of 788 comparable test programs, 65%.
 
 It declines, among others:
@@ -42,9 +43,9 @@ It declines, among others:
 - files (NetCDF, Zarr, CSV, Icechunk), plots, CUDA and MPI;
 - a fold over one axis of a matrix (`reduce(A, (+))` at rank 2 or more);
 - `group_by` on text keys or on several keys;
-- an array whose size is known only when the program runs, when a named function takes or returns it, when
-  a kernel makes it, when the map over it is triangular, or when a map that is not stored walks two such
-  arrays together (`zip`).
+- an array whose size is known only when the program runs, when each cell of a map would be such an array,
+  when three or more of its axes commute, when a function takes or returns the packed triangle over it, or
+  when a map that is not stored walks two such arrays together (`zip`).
 
 `where omp` is accepted but starts no threads: a fold is vectorized instead, and the build says so.
 
@@ -56,7 +57,9 @@ It declines, among others:
   table of row starts, so a read is one lookup. When the row lengths are known the table is a constant.
 - `src/cpp/blade_llvm_shim.c` allocates, prints and reports errors, with the same output as a C++ build,
   byte for byte.
-- Memory allocated in a function or a loop step is freed when it ends, unless it is returned.
+- Memory allocated in a function or a loop step is freed when it ends, unless it is returned. A function
+  that returns a row of an array it made returns a copy. The caller frees what a function
+  returns, however often the returned name was assigned, when the call made every value it held.
 - Arithmetic follows the same contract as the other back ends ([formalism.md](../formalism.md) §2.4),
   and folds the same rules ([fast-folds.md](fast-folds.md)).
 

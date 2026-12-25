@@ -41,6 +41,7 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
             failed <- failed + 1
             printfn "  FAIL: %s -- %s" label detail
             failwith ("D09-I1 stopped: " + label)
+    let secondLane = Blade.Tests.ProviderOracle.Oracle check
     let directory = Path.GetFullPath workDirectory
     if Directory.Exists directory || File.Exists directory then
         invalidArg "workDirectory" "D09-I1 requires a new private directory; preserve earlier evidence"
@@ -95,6 +96,8 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
         match validateIR ir with
         | Error errors -> failwith (label + " validation: " + String.concat "\n" errors)
         | Ok validated ->
+            // (its executable is named by the label alone)
+            secondLane.Note validated label
             let cpp, warnings = CodeGen.genSelfContainedProgramFromIR validated ("D09_I1_" + label)
             File.WriteAllText(Path.Combine(directory,label + ".cpp"),cpp)
             let refusals = Blade.CodeGenState.takeCodegenRefusalDiagnostics cpp
@@ -135,7 +138,7 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
                 else check (label + ": compile") false (Blade.Build.BuildFailure.text e)
             | Ok exe ->
                 File.WriteAllText(Path.Combine(directory,label + ".executable.txt"),exe)
-                match runExecutable exe with
+                match secondLane.Run exe with
                 | Error e -> check (label + ": run") false (Blade.Build.BuildFailure.text e)
                 | Ok (code, output) ->
                     File.WriteAllText(Path.Combine(directory,label + ".output.txt"),output)
@@ -300,7 +303,7 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
             directRows "terminal" termCpp
             check "terminal: streamed owned producer and separate scalar fold retained"
                 (termCpp.Contains "elementwise over segments"
-                 && termCpp.Contains "double term =" && termCpp.Contains "< 5LL;" && termCpp.Contains "< 3LL;") ""
+                 && termCpp.Contains "double term =" && termCpp.Contains "term__strm.data[__i0]" && not (termCpp.Contains "BLADE_CODEGEN")) ""
             native "terminal" termCpp (fun code output ->
                 let printed = output.Split('\n') |> Array.tryFind (fun l -> l.Trim().StartsWith "term = ")
                 let correct =
@@ -467,6 +470,7 @@ let runRank2StreamedValueBoundaryTests (workDirectory: string) : int =
             // Fresh lower + emitter after both indirect refusals and provider
             // failures must still admit the original ordinary map.
             accepted "final_state" "out" (lowerCase "final_state" "out" positive) |> ignore
+            secondLane.Finish "rank-two streams" 20 0
         with ex ->
             if failed=0 then
                 failed <- failed+1
@@ -491,6 +495,9 @@ let runZarrTests () =
         else
             printfn "  FAIL: %s — %s" name detail
             failed <- failed + 1
+
+    // The second lane: every program this test runs is run by the interpreter too, over the same stores.
+    let secondLane = Blade.Tests.ProviderOracle.Oracle check
 
     let isError (r: Result<'a, string>) (needle: string) =
         match r with
@@ -1063,8 +1070,8 @@ let S = sp.fft(A)
          match lower (axisSource "sample.index.x"), lower (axisSource "Idx<6>") with
          | Ok irProv, Ok irLit ->
              check "provider axis: sp.fft over sample.index.x elaborates" true ""
-             let (cppProv, _) = CodeGen.genSelfContainedProgramFromIR irProv "zarr_axis_probe"
-             let (cppLit, _) = CodeGen.genSelfContainedProgramFromIR irLit "zarr_axis_probe"
+             let (cppProv, _) = secondLane.Emit irProv "zarr_axis_probe"
+             let (cppLit, _) = secondLane.Emit irLit "zarr_axis_probe"
              check "provider axis: generates exactly what Idx<6> generates"
                  (cppProv = cppLit) "generated program differs from the literal-extent twin"
          | Error e, _ ->
@@ -1109,7 +1116,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                 check ($"e2e v{version}: ProviderReads spec (provider=zarr, maskless)")
                     (ir.Modules[0].ProviderReads |> Map.exists (fun _ s -> s.Provider = "zarr" && s.VarName = "A" && s.MaskName = None))
                     ""
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir ($"zarr_read_e2e_v{version}")
+                let (cppCode, _) = secondLane.Emit ir ($"zarr_read_e2e_v{version}")
                 check ($"e2e v{version}: emits fstream reads, no netcdf dependency")
                     (cppCode.Contains "std::ifstream" && not (cppCode.Contains "netcdf.h")) ""
                 CodeGen.deployRuntimeHeaders e2eDir
@@ -1118,7 +1125,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
                      check ($"e2e v{version}: compiles (pure std C++ — no link flags)") true ""
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           check ($"e2e v{version}: runs (exit 0)") true ""
                           // Ground truth via the F# read path (fill -1 in the
@@ -1146,7 +1153,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                               (try
                                   let exeCopy = Path.Combine(missingDir, Blade.Nullness.fileName exePath)
                                   File.Copy(exePath, exeCopy, true)
-                                  (match runExecutable exeCopy with
+                                  (match secondLane.Run exeCopy with
                                    | Ok (code, missOut) ->
                                        check "e2e: missing store at runtime fails loudly (nonzero + Zarr error)"
                                            (code <> 0 && missOut.Contains "Zarr error")
@@ -1197,7 +1204,7 @@ let back = ungroup(g)
         try
             match lower segSource with
             | Ok ir ->
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_segments_inherited"
+                let (cppCode, _) = secondLane.Emit ir "zarr_segments_inherited"
                 check "inherited segmentation: emits the structural grouping (no __perm)"
                     (cppCode.Contains "structural" && not (cppCode.Contains "seg__perm")) ""
                 CodeGen.deployRuntimeHeaders e2eDir
@@ -1205,7 +1212,7 @@ let back = ungroup(g)
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           let has (line: string) = runOut.Contains line
                           check "inherited segmentation: sizes = [4, 4, 2]" (has "sizes = [4, 4, 2]") runOut
@@ -1286,13 +1293,13 @@ let back = ungroup(gs)
         try
             match lower src with
             | Ok ir ->
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_segments_files"
+                let (cppCode, _) = secondLane.Emit ir "zarr_segments_files"
                 CodeGen.deployRuntimeHeaders e2eDir
                 let cppFile = Path.Combine(e2eDir, "zarr_segments_files.cpp")
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           let has (line: string) = runOut.Contains line
                           check "file level: the tiled variable" (has "a = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]") runOut
@@ -1364,7 +1371,7 @@ let counts = method_for(g) <@> lambda(r) -> extents(r) |> compute
         try
             match lower src with
             | Ok ir ->
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_segments_streamed"
+                let (cppCode, _) = secondLane.Emit ir "zarr_segments_streamed"
                 check "per-segment stream: rows are read per run (marker present)"
                     (cppCode.Contains "per-segment STREAMED rows") ""
                 check "per-segment stream: no whole-array buffer for A"
@@ -1374,7 +1381,7 @@ let counts = method_for(g) <@> lambda(r) -> extents(r) |> compute
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           let has (line: string) = runOut.Contains line
                           check "per-segment stream: per-run sums" (has "sums = [10.0, 26.0, 19.0]") runOut
@@ -1441,7 +1448,8 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                     match lower (keyed "stream") with
                     | Error e -> check $"streamed key grouping ({label}): lowers" false e
                     | Ok ir ->
-                        let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir ("zarr_streamed_keys_" + (if sga then "sga" elif tune = "" then "dflt" else "w3"))
+                        let (cppCode, _) = secondLane.Emit ir ("zarr_streamed_keys_" + (if sga then "sga" elif tune = "" then "dflt" else "w3"))
+                        secondLane.Note ir "zarr_streamed_keys"
                         check $"streamed key grouping ({label}): windowed scatter, no whole-array buffer"
                             (cppCode.Contains "KEY grouping over the STREAMED" && not (cppCode.Contains "Array<double, 1> A = ")) ""
                         if sga then
@@ -1453,7 +1461,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                         File.WriteAllText(cppFile, cppCode)
                         match compileCpp cppFile e2eDir with
                         | Ok exePath ->
-                            (match runExecutable exePath with
+                            (match secondLane.Run exePath with
                              | Ok (0, runOut) ->
                                  for line in expected do
                                      check $"streamed key grouping ({label}): {line}" (runOut.Contains line) runOut
@@ -1488,7 +1496,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                 | Error e -> Error ("lower: " + e)
                 | Ok ir ->
                     let stem = if sga then "zarr_sga_memcheck_on" else "zarr_sga_memcheck_off"
-                    let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir stem
+                    let (cppCode, _) = secondLane.Emit ir stem
                     // the ownership itself (Codex diff review, wave 6): at main's top
                     // level a registration frees nothing and lands in main's ledger
                     // -- each adopted state must be there as raw array data owning
@@ -1509,7 +1517,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                     | Error e when Blade.Build.BuildFailure.isSkip e -> Error (Blade.Build.BuildFailure.text e)
                     | Error e -> Error ("compile: " + Blade.Build.BuildFailure.text e)
                     | Ok exe ->
-                        match runExecutable exe with
+                        match secondLane.Run exe with
                         | Ok (0, out) ->
                             let m = Text.RegularExpressions.Regex.Match(out, @"outstanding_bytes=(-?\d+) outstanding_blocks=(\d+)")
                             if out.Contains "ERROR: AddressSanitizer" then Error ("ASan reported: " + out)
@@ -1543,7 +1551,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
              match lowered with
              | Error e -> check "stream-group-aggregate: a deferred fold binding declines (lowers)" false e
              | Ok ir ->
-                 let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_sga_deferred_fold"
+                 let (cppCode, _) = secondLane.Emit ir "zarr_sga_deferred_fold"
                  let refusals = CodeGen.takeCodegenRefusalDiagnostics cppCode |> List.map string
                  check "stream-group-aggregate: a DEFERRED fold binding declines by name, the pool stays, no refusal"
                      (recs |> List.exists (fun r -> r.Contains "declined" && r.Contains "DEFERRED per-group map")
@@ -1567,7 +1575,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
              match lowered with
              | Error e -> check "stream-group-aggregate: a module spelling `__sga` declines (lowers)" false e
              | Ok ir ->
-                 let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_sga_name_hygiene"
+                 let (cppCode, _) = secondLane.Emit ir "zarr_sga_name_hygiene"
                  let refusals = CodeGen.takeCodegenRefusalDiagnostics cppCode |> List.map string
                  check "stream-group-aggregate: a binding spelled `__sga14_state` keeps the pool form (no redeclaration)"
                      (recs |> List.exists (fun r -> r.Contains "declined" && r.Contains "spelled with `__sga`")
@@ -1596,7 +1604,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
              match lowered with
              | Error e -> check name false (sprintf "lowers: %A" e)
              | Ok ir ->
-                 let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_sga_importer_name_hygiene"
+                 let (cppCode, _) = secondLane.Emit ir "zarr_sga_importer_name_hygiene"
                  let refusals = CodeGen.takeCodegenRefusalDiagnostics cppCode |> List.map string
                  if not (recs |> List.exists (fun r -> r.Contains "declined" && r.Contains "spelled with `__sga`"))
                     || cppCode.Contains "stream-group-aggregate v1: `g` is not stored" || not refusals.IsEmpty then
@@ -1609,7 +1617,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                  | Error e when Blade.Build.BuildFailure.isSkip e -> SkipLines.skipf "  SKIP %s: %s" name (Blade.Build.BuildFailure.text e)
                  | Error e -> check name false ("compile: " + Blade.Build.BuildFailure.text e)
                  | Ok exe ->
-                     match runExecutable exe with
+                     match secondLane.Run exe with
                      // sums(0) = 20.0 over the keyed fixture (the imported cases
                      // below print it), so q = 20.0 + 42.0
                      | Ok (0, out) -> check name (out.Contains "q = 62.0") out
@@ -1639,7 +1647,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
              match lowered with
              | Error e -> check name false (sprintf "lowers: %A" e)
              | Ok ir ->
-                 let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_sga_qualified_print"
+                 let (cppCode, _) = secondLane.Emit ir "zarr_sga_qualified_print"
                  let declined = recs |> List.exists (fun r -> r.Contains "declined" && r.Contains "print selection names g")
                  if not declined || cppCode.Contains "stream-group-aggregate v1: `g` is not stored" then
                      check name false (String.concat "\n" recs)
@@ -1651,7 +1659,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                  | Error e when Blade.Build.BuildFailure.isSkip e -> SkipLines.skipf "  SKIP %s: %s" name (Blade.Build.BuildFailure.text e)
                  | Error e -> check name false ("compile: " + Blade.Build.BuildFailure.text e)
                  | Ok exe ->
-                     match runExecutable exe with
+                     match secondLane.Run exe with
                      | Ok (0, out) -> check name (out.Contains "Lib.g = " && out.Contains "total = 1") out
                      | Ok (code, out) -> check name false ($"exit {code}: {out}")
                      | Error e -> check name false (Blade.Build.BuildFailure.text e)
@@ -1674,7 +1682,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                  Blade.Effects.Decisions.start ()
                  let lowered = lower src
                  (match lowered with
-                  | Ok ir -> ignore (CodeGen.genSelfContainedProgramFromIR ir "zarr_sga_float_keys")
+                  | Ok ir -> ignore (secondLane.Emit ir "zarr_sga_float_keys")
                   | Error _ -> ())
                  (Result.isOk lowered, Blade.Effects.Decisions.drain () |> List.filter (fun d -> d.Rule = "stream-group-aggregate") |> List.map Blade.Effects.Decisions.render)
              let (ok1, unseeded) = recsOf (floatKeys false)
@@ -1719,7 +1727,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                  | Error e -> check $"stream-group-aggregate ({label}): lowers" false (sprintf "%A" e)
                  | Ok (ir, _) ->
                      let stem = if wantApplied then "zarr_sga_imported" else "zarr_sga_imported_printed"
-                     let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir stem
+                     let (cppCode, _) = secondLane.Emit ir stem
                      let stateForm = cppCode.Contains "stream-group-aggregate v1: `"
                      let verb = if wantApplied then "applies" else "declines (g is printed)"
                      check $"stream-group-aggregate ({label}): the state form {verb}"
@@ -1729,7 +1737,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                      File.WriteAllText(cppFile, cppCode)
                      match compileCpp cppFile e2eDir with
                      | Ok exe ->
-                         (match runExecutable exe with
+                         (match secondLane.Run exe with
                           | Ok (0, out) ->
                               check $"stream-group-aggregate ({label}): compiles, runs, q = 20.0" (out.Contains "q = 20.0") out
                           | Ok (code, out) -> check $"stream-group-aggregate ({label}): runs" false ($"exit {code}: {out}")
@@ -1741,13 +1749,13 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
         (match lower (keyed "read") with
          | Ok ir ->
              (try
-                 let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_resident_keys"
+                 let (cppCode, _) = secondLane.Emit ir "zarr_resident_keys"
                  CodeGen.deployRuntimeHeaders e2eDir
                  let cppFile = Path.Combine(e2eDir, "zarr_resident_keys.cpp")
                  File.WriteAllText(cppFile, cppCode)
                  match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           for line in expected do check $"resident key grouping twin: {line}" (runOut.Contains line) runOut
                       | Ok (code, out) -> check "resident key grouping twin: runs" false ($"exit {code}: {out}")
@@ -1772,7 +1780,8 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                     match lower src with
                     | Error e -> check $"{label}: lowers" false e; None
                     | Ok ir ->
-                        let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir ("zarr_gk_" + label.Replace(" ", "_"))
+                        let (cppCode, _) = secondLane.Emit ir ("zarr_gk_" + label.Replace(" ", "_"))
+                        secondLane.Note ir "zarr_gk_review"
                         // the route under test: the state form when the gate is on, the scatter otherwise
                         let stateForm = extra |> List.exists (fun (k, v) -> k = "BLADE_STREAM_GROUP_AGG" && v = "1")
                         if cppCode.Contains "KEY grouping over the STREAMED" || cppCode.Contains "stream-group-aggregate v1: `g` is not stored" then
@@ -1784,7 +1793,7 @@ let esums = method_for(eg) <@> lambda(r) -> reduce(r, (+)) |> compute
                         File.WriteAllText(cppFile, cppCode)
                         match compileCpp cppFile e2eDir with
                         | Ok exePath ->
-                            (match runExecutable exePath with
+                            (match secondLane.Run exePath with
                              | Ok (code, out) -> Some (sprintf "exit %d\n%s" code out)
                              | Error e -> check $"{label}: runs" false (Blade.Build.BuildFailure.text e); None)
                         | Error e ->
@@ -1922,7 +1931,7 @@ let total = run_sums(0)
         try
             match lower inFn with
             | Ok ir ->
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_segments_streamed_fn"
+                let (cppCode, _) = secondLane.Emit ir "zarr_segments_streamed_fn"
                 let marker = cppCode.IndexOf "per-segment STREAMED rows"
                 check "per-segment stream in a function body: rows are read per run (marker present)" (marker >= 0) ""
                 // The table's name is a generated `__vN`, so read it off the
@@ -1941,7 +1950,7 @@ let total = run_sums(0)
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           check "per-segment stream in a function body: total of the per-run sums"
                               (runOut.Contains "total = 55.0") runOut
@@ -1977,7 +1986,7 @@ let totals = method_for(range<K>) <@> lambda(k) -> {
         (match lower inKernel with
          | Ok ir ->
              (try
-                 let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_segments_streamed_kernel"
+                 let (cppCode, _) = secondLane.Emit ir "zarr_segments_streamed_kernel"
                  let refusals = CodeGen.takeCodegenRefusalDiagnostics cppCode |> List.map string
                  let steer = "captures the grouping 'seg'"
                  check "per-segment stream in a kernel body: refused before g++ (BL7004), with a steer"
@@ -2008,14 +2017,14 @@ let totals = method_for(range<K>) <@> lambda(k) -> {
         try
             match lower steered with
             | Ok ir ->
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_segments_streamed_steered"
+                let (cppCode, _) = secondLane.Emit ir "zarr_segments_streamed_steered"
                 check "per-segment stream, grouped outside a kernel: rows are read per run (marker present)"
                     (cppCode.Contains "per-segment STREAMED rows") ""
                 let cppFile = Path.Combine(e2eDir, "zarr_segments_streamed_steered.cpp")
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           check "per-segment stream, grouped outside a kernel: per-iteration totals"
                               (runOut.Contains "totals = [55.0, 56.0, 57.0]") runOut
@@ -2048,7 +2057,7 @@ let totals = method_for(range<K>) <@> lambda(k) -> {
             match lower src with
             | Ok ir ->
                 (try
-                    let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_streamed_leak"
+                    let (cppCode, _) = secondLane.Emit ir "zarr_streamed_leak"
                     let refusals = CodeGen.takeCodegenRefusalDiagnostics cppCode |> List.map string
                     check label
                         (cppCode.Contains "#error"
@@ -2071,12 +2080,12 @@ let totals = method_for(range<K>) <@> lambda(k) -> t + Float64(k) |> compute
         try
             match lower foldedOutside with
             | Ok ir ->
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_streamed_fold_outside"
+                let (cppCode, _) = secondLane.Emit ir "zarr_streamed_fold_outside"
                 let cppFile = Path.Combine(e2eDir, "zarr_streamed_fold_outside.cpp")
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           check "streamed fold at top level, used in a kernel: totals"
                               (runOut.Contains "totals = [55.0, 56.0, 57.0]") runOut
@@ -2123,7 +2132,7 @@ let sizes = extents(seg)
                 check "streamed fold: `blade plan` records segment-streaming for the folds"
                     (decisions |> List.filter (fun d -> d.Rule = "segment-streaming" && d.Outcome = Blade.Effects.Applied) |> List.length >= 3)
                     (sprintf "%A" (decisions |> List.map (fun d -> d.Rule + ":" + d.Subject)))
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_segments_fold"
+                let (cppCode, _) = secondLane.Emit ir "zarr_segments_fold"
                 check "streamed fold: block-wise emission, no whole-array buffer"
                     (cppCode.Contains "STREAMED fold" && not (cppCode.Contains "A_flat = new") && not (cppCode.Contains "Array<double, 1> A = ")) ""
                 CodeGen.deployRuntimeHeaders e2eDir
@@ -2131,7 +2140,7 @@ let sizes = extents(seg)
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           let has (line: string) = runOut.Contains line
                           check "streamed fold: builtin (+) = 55" (has "total = 55.0") runOut
@@ -2175,7 +2184,7 @@ let sizes = extents(seg)
             | Error e -> check ($"{label}: lowers") false e; None
             | Ok ir ->
                 try
-                    let cpp, _ = CodeGen.genSelfContainedProgramFromIR ir label
+                    let cpp, _ = secondLane.Emit ir label
                     Some (ir, cpp)
                 with ex -> check ($"{label}: emits") false ex.Message; None
         let run (label: string) (cpp: string) =
@@ -2184,7 +2193,7 @@ let sizes = extents(seg)
             File.WriteAllText(file, cpp)
             match compileCpp file e2eDir with
             | Error e -> Error e
-            | Ok exe -> runExecutable exe
+            | Ok exe -> secondLane.Run exe
         let fixture label version n bad =
             let store = Path.GetFullPath(Path.Combine(scratch, "stream_terminal_" + label)).Replace('\\', '/')
             let data = Array.init n (fun i -> if bad && (i = 0 || i = n - 1) then nan else float (i + 1))
@@ -2223,7 +2232,7 @@ let sizes = extents(seg)
                         let savedTiming = Blade.CodeGenState.splitTimingModeEnabled ()
                         try
                             CodeGen.setSplitTimingMode false
-                            let normalCpp, _ = CodeGen.genSelfContainedProgramFromIR ir (label + "_normal_census")
+                            let normalCpp, _ = secondLane.Emit ir (label + "_normal_census")
                             check "rank1 scalar stream: normal whole-program assembly admits the route"
                                 (normalCpp.Contains marker) ""
                             match ir.Modules |> List.tryFind (fun m -> m.ProviderReads |> Map.exists (fun _ r -> r.Streamed)) with
@@ -2244,7 +2253,7 @@ let sizes = extents(seg)
                                     let funcs, setup, compute = CodeGen.genModuleSplit m b
                                     funcs @ setup @ compute)
                             CodeGen.setSplitTimingMode true
-                            let splitCpp, _ = CodeGen.genSelfContainedProgramFromIR ir (label + "_split_census")
+                            let splitCpp, _ = secondLane.Emit ir (label + "_split_census")
                             check "rank1 scalar stream: split-timing whole-program assembly admits the route"
                                 (splitCpp.Contains marker && splitCpp.Contains "input allocation took") ""
                         finally
@@ -2340,7 +2349,7 @@ let sizes = extents(seg)
             CodeGen.deployRuntimeHeaders e2eDir
             let file = Path.Combine(e2eDir, label + ".cpp")
             File.WriteAllText(file, cpp)
-            match compileCpp file e2eDir with Error e -> Error e | Ok exe -> runExecutable exe
+            match compileCpp file e2eDir with Error e -> Error e | Ok exe -> secondLane.Run exe
         let printed (output: string) =
             output.Replace("\r\n", "\n").Split('\n')
             |> Array.filter (fun line -> line.StartsWith "A = ") |> String.concat "\n"
@@ -2348,7 +2357,9 @@ let sizes = extents(seg)
             match lower (source store) with
             | Error e -> check ($"{label}: lowers") false e; None
             | Ok ir ->
-                let cpp, _ = CodeGen.genSelfContainedProgramFromIR ir label
+                let cpp, _ = secondLane.Emit ir label
+                // the same program, its read assembled by hand below
+                for form in [ "_direct"; "_reference" ] do secondLane.Note ir (label + form)
                 let specId, spec = ir.Modules |> List.collect (fun m -> Map.toList m.ProviderReads) |> List.exactlyOne
                 let binding = ir.Modules |> List.collect (_.Bindings) |> List.find (fun b -> b.Id = specId)
                 let ctx = { Blade.CodeGenState.emptyContext () with ProviderReads = Map.ofList [ (specId, spec) ] }
@@ -2473,7 +2484,7 @@ let sizes = extents(seg)
                 match lower (source rank2) with
                 | Error e -> check "resident destination: rank2 fallback lowers" false e
                 | Ok ir ->
-                    let cpp, _ = CodeGen.genSelfContainedProgramFromIR ir "zarr_resident_rank2_control"
+                    let cpp, _ = secondLane.Emit ir "zarr_resident_rank2_control"
                     check "resident destination: rank2 keeps original owned-flat assembly and copy"
                         (not (cpp.Contains marker) && cpp.Contains "A_flat = new" && cpp.Contains "delete[] A_flat;") ""
             with ex -> check "rank1 Zarr resident destination" false ex.Message
@@ -2522,7 +2533,7 @@ let (p, q) = {
                         | _ -> false)
                      && not (sib |> List.exists (fun d -> d.Outcome = Blade.Effects.Applied)))
                     (sprintf "%A" (sib |> List.map Blade.Effects.Decisions.render))
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_streamed_siblings"
+                let (cppCode, _) = secondLane.Emit ir "zarr_streamed_siblings"
                 check "streamed siblings: each fold keeps its streamed route, no join"
                     (cppCode.Contains "STREAMED fold" && not (cppCode.Contains "reduction join")) ""
                 CodeGen.deployRuntimeHeaders e2eDir
@@ -2530,7 +2541,7 @@ let (p, q) = {
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           check "streamed siblings: p = 55, q = 56" (runOut.Contains "p = 55.0" && runOut.Contains "q = 56.0") runOut
                       | Ok (code, out) -> check "streamed siblings: runs" false ($"exit {code}: {out}")
@@ -2572,7 +2583,7 @@ let d2 = method_for(halo<CX, [-2, 0, 2]>) <@> lambda(w) -> A(w(2)) * A(w(-2)) - 
                 check "stencil over segments: `blade plan` records the decision"
                     (decisions |> List.exists (fun d -> d.Rule = "segment-streaming" && d.Outcome = Blade.Effects.Applied && d.Evidence |> List.exists (fun e -> e.Contains "stencil")))
                     (sprintf "%A" (decisions |> List.map (fun d -> d.Rule + ":" + d.Subject)))
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_segments_stencil"
+                let (cppCode, _) = secondLane.Emit ir "zarr_segments_stencil"
                 check "stencil over segments: per-run emission, no whole-array buffer"
                     (cppCode.Contains "stencil over segments" && not (cppCode.Contains "A_flat = new")) ""
                 check "stencil over segments: actual local loads replace every rank1 alias"
@@ -2585,7 +2596,7 @@ let d2 = method_for(halo<CX, [-2, 0, 2]>) <@> lambda(w) -> A(w(2)) * A(w(-2)) - 
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           let has (line: string) = runOut.Contains line
                           check "stencil over segments: central difference" (has "d = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]") runOut
@@ -2634,7 +2645,7 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                 check "elementwise stream: `blade plan` records three elementwise decisions"
                     ((decisions |> List.filter (fun d -> d.Rule = "segment-streaming" && d.Evidence |> List.exists (fun e -> e.Contains "elementwise")) |> List.length) = 3)
                     (sprintf "%A" (decisions |> List.map (fun d -> d.Subject + ":" + (String.concat "|" d.Evidence).Substring(0, 30))))
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_segments_elementwise"
+                let (cppCode, _) = secondLane.Emit ir "zarr_segments_elementwise"
                 check "elementwise stream: per-block emission, no whole-array buffer"
                     (cppCode.Contains "elementwise over segments" && not (cppCode.Contains "A_flat = new")) ""
                 check "elementwise stream: scalar peels use local windows, resident zip stays resident"
@@ -2648,7 +2659,7 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           let has (line: string) = runOut.Contains line
                           check "elementwise stream: map" (has "doubled = [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0]") runOut
@@ -2691,12 +2702,12 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
             CodeGen.deployRuntimeHeaders e2eDir
             let file = Path.Combine(e2eDir, label + ".cpp")
             File.WriteAllText(file, cpp)
-            match compileCpp file e2eDir with Error e -> Error e | Ok exe -> runExecutable exe
+            match compileCpp file e2eDir with Error e -> Error e | Ok exe -> secondLane.Run exe
         let emit (label: string) (src: string) =
             match lower src with
             | Error e -> check ($"{label}: lowers") false e; None
             | Ok ir ->
-                let cpp, _ = CodeGen.genSelfContainedProgramFromIR ir label
+                let cpp, _ = secondLane.Emit ir label
                 Some (ir, cpp)
         let noUnsafeAlias (cpp: string) =
             not (cpp.Contains " - __w_lo,") && not (cpp.Contains "Array<double, 1> A =")
@@ -2826,7 +2837,7 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                         | e -> e
                     let refuse label program =
                         try
-                            let cpp, _ = CodeGen.genSelfContainedProgramFromIR program ("zarr_window_refuse_" + label)
+                            let cpp, _ = secondLane.Emit program ("zarr_window_refuse_" + label)
                             check ($"rank1 local windows: {label} refuses without runnable alias fallback") false cpp
                         with
                         | Blade.Diagnostics.BladeDiagnosticException d ->
@@ -2912,7 +2923,7 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                         restoreAnalysisContext priorAnalysis
                     // A normal emission after refusals cannot inherit state or
                     // lose its own certificate. No ambient authorization exists.
-                    let cpp, _ = CodeGen.genSelfContainedProgramFromIR ir "zarr_window_after_refusal"
+                    let cpp, _ = secondLane.Emit ir "zarr_window_after_refusal"
                     check "rank1 local windows: repeated emission retains safe local addressing"
                         (cpp.Contains "d__win0[static_cast<size_t>" && noUnsafeAlias cpp
                          && not (cpp.Contains "#error") && not (cpp.Contains "BLADE_CODEGEN_ERROR")) ""
@@ -2960,12 +2971,12 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
             CodeGen.deployRuntimeHeaders e2eDir
             let file = Path.Combine(e2eDir, label + ".cpp")
             File.WriteAllText(file, cpp)
-            match compileCpp file e2eDir with Error e -> Error e | Ok exe -> runExecutable exe
+            match compileCpp file e2eDir with Error e -> Error e | Ok exe -> secondLane.Run exe
         let emit (label: string) (src: string) : (IRProgram * string) option =
             match lower src with
             | Error e -> check ($"{label}: lowers") false e; None
             | Ok ir ->
-                let cpp, _ = CodeGen.genSelfContainedProgramFromIR ir label
+                let cpp, _ = secondLane.Emit ir label
                 Some (ir, cpp)
         try
             try
@@ -3053,7 +3064,7 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                 | None -> ()
                 | Some (ir, _) ->
                     SegmentTable.record "CX" [0L;3L;7L;11L]
-                    let cpp, _ = CodeGen.genSelfContainedProgramFromIR ir "zarr_cursor_explicit"
+                    let cpp, _ = secondLane.Emit ir "zarr_cursor_explicit"
                     check "uniform cursor: irregular explicit plan keeps D04 table and safe local addressing"
                         (not (cpp.Contains marker) && cpp.Contains "d__runs[4] = { 0UL, 3UL, 7UL, 11UL }"
                          && cpp.Contains "d__win0[static_cast<size_t>" && not (cpp.Contains " - __w_lo,")) ""
@@ -3061,7 +3072,7 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                     for n,k in invalidDescriptors do
                         SegmentTable.recordUniform "CX" n k
                         try
-                            CodeGen.genSelfContainedProgramFromIR ir "zarr_cursor_bad_descriptor" |> ignore
+                            secondLane.Emit ir "zarr_cursor_bad_descriptor" |> ignore
                             check "uniform cursor: malformed descriptor refuses before emission" false "unexpected success"
                         with
                         | Blade.Diagnostics.BladeDiagnosticException d ->
@@ -3081,7 +3092,7 @@ let scaled = method_for(zip(A, m)) <@> lambda(x, w) -> x * w |> compute
                 | Error e -> check "uniform cursor: overflow fixture lowers without eager offsets" false e
                 | Ok ir ->
                     try
-                        CodeGen.genSelfContainedProgramFromIR ir "zarr_cursor_capacity_overflow" |> ignore
+                        secondLane.Emit ir "zarr_cursor_capacity_overflow" |> ignore
                         check "uniform cursor: required output capacity refuses before allocation" false "unexpected success"
                     with
                     | Blade.Diagnostics.BladeDiagnosticException d ->
@@ -3181,7 +3192,7 @@ let dev = reduce(back - T, (+), axes = 2)
                 check "rank-2 stream: plan records the tile group_by and the elementwise consumers"
                     ((decisions |> List.filter (fun d -> d.Rule = "segment-streaming" && d.Outcome = Blade.Effects.Applied) |> List.length) >= 3)
                     (sprintf "%A" (decisions |> List.map _.Subject))
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_segments_rank2"
+                let (cppCode, _) = secondLane.Emit ir "zarr_segments_rank2"
                 check "rank-2 stream: tile windows and row bands, no whole-array buffer"
                     (cppCode.Contains "per-tile STREAMED windows" && cppCode.Contains "elementwise over segments" && not (cppCode.Contains "T_flat = new")) ""
                 CodeGen.deployRuntimeHeaders e2eDir
@@ -3189,7 +3200,7 @@ let dev = reduce(back - T, (+), axes = 2)
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           let has (line: string) = runOut.Contains line
                           check "rank-2 stream: tile sizes" (has "tsizes = [12, 12, 12, 12]") runOut
@@ -3265,7 +3276,7 @@ let tsum = reduce(ts, (+))
      try
         match lower rsvSource with
         | Ok ir ->
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_reserved_dims"
+            let (cppCode, _) = secondLane.Emit ir "zarr_reserved_dims"
             check "reserved dims: no bare `using time =` / `using j0 =` emitted"
                 (not (cppCode.Contains "using time = ") && not (cppCode.Contains "using j0 = "))
                 "bare alias still emitted -- g++ would refuse the TU"
@@ -3280,7 +3291,7 @@ let tsum = reduce(ts, (+))
                  // The gate this section exists for: before the mangling, g++
                  // died here on the `time` alias alone.
                  check "reserved dims: compiles (the alias no longer redeclares a C-library global)" true ""
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, runOut) ->
                       check "reserved dims: total = sum(T) = 21"
                           (match printedScalar "total" runOut with
@@ -3333,7 +3344,7 @@ let w = z.write("%s", A)
             check "write e2e: ProviderWrites spec recorded (provider=zarr)"
                 (ir.Modules[0].ProviderWrites |> Map.exists (fun _ s -> s.Provider = "zarr" && s.VarName = "A" && s.FilePath = outStore))
                 ($"{(Map.count (ir.Modules[0].ProviderWrites))} write specs")
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_write_e2e"
+            let (cppCode, _) = secondLane.Emit ir "zarr_write_e2e"
             check "write e2e: emits flatten + filesystem writer"
                 (cppCode.Contains "create_directories" && cppCode.Contains ".zarray") ""
             CodeGen.deployRuntimeHeaders e2eDir
@@ -3342,7 +3353,7 @@ let w = z.write("%s", A)
             (match compileCpp cppFile e2eDir with
              | Ok exePath ->
                  check "write e2e: compiles" true ""
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, _) ->
                       check "write e2e: runs (exit 0)" true ""
                       (match readVarData outDirFull "A" with
@@ -3388,7 +3399,7 @@ let w = z.write("%s", A)
          match lower src with
          | Error e -> Error ("lowers: " + e)
          | Ok ir ->
-             let (cpp: string, _) = CodeGen.genSelfContainedProgramFromIR ir label
+             let (cpp: string, _) = secondLane.Emit ir label
              CodeGen.deployRuntimeHeaders sdir
              let file = Path.Combine(sdir, label + ".cpp")
              File.WriteAllText(file, cpp)
@@ -3396,7 +3407,7 @@ let w = z.write("%s", A)
              | Error e when Blade.Build.BuildFailure.isSkip e -> Ok (cpp, None)
              | Error e -> Error ("compile: " + Blade.Build.BuildFailure.text e)
              | Ok exe ->
-                 match runExecutable exe with
+                 match secondLane.Run exe with
                  | Ok r -> Ok (cpp, Some r)
                  | Error e -> Error ("run: " + Blade.Build.BuildFailure.text e)
      let fresh (store: string) = (try Directory.Delete(store, true) with _ -> ())
@@ -3538,7 +3549,7 @@ let w = z.write("%s", A)
              match lower src with
              | Error e -> Error ("lowers: " + e)
              | Ok ir ->
-                 let (cpp: string, _) = CodeGen.genSelfContainedProgramFromIR ir label
+                 let (cpp: string, _) = secondLane.Emit ir label
                  CodeGen.deployRuntimeHeaders hdir
                  let file = Path.Combine(hdir, label + ".cpp")
                  File.WriteAllText(file, cpp)
@@ -3548,7 +3559,7 @@ let w = z.write("%s", A)
                  | Ok exe ->
                      let rr = Path.Combine(hdir, label + ".record.json")
                      (try File.Delete rr with _ -> ())
-                     match withEnv [ ("BLADE_RUN_RECORD", rr) ] (fun () -> runExecutable exe) with
+                     match withEnv [ ("BLADE_RUN_RECORD", rr) ] (fun () -> secondLane.Run exe) with
                      | Ok (code, out) -> Ok (cpp, Some (code, out, (if File.Exists rr then File.ReadAllText rr else "")))
                      | Error e -> Error ("run: " + Blade.Build.BuildFailure.text e))
      let strip (out: string) =
@@ -3950,7 +3961,7 @@ let w = z.write("%s", A)
             withEnv pins (fun () ->
                 Blade.Effects.Decisions.start ()
                 (match lower src with
-                 | Ok ir -> (try CodeGen.genSelfContainedProgramFromIR ir "g4rec" |> ignore with _ -> ())
+                 | Ok ir -> (try secondLane.Emit ir "g4rec" |> ignore with _ -> ())
                  | Error e -> failwithf "lowers: %s" e)
                 Blade.Effects.Decisions.drain () |> List.filter (fun d -> d.Rule = "stream-group-fold") |> List.map Blade.Effects.Decisions.render)
         let hasRec (rs: string list) (needle: string) = rs |> List.exists (fun r -> r.Contains needle)
@@ -4022,7 +4033,7 @@ let w = z.write("%s", A)
             withEnv pins (fun () ->
                 Blade.Effects.Decisions.start ()
                 (match lower src with
-                 | Ok ir -> (try CodeGen.genSelfContainedProgramFromIR ir "pm44rec" |> ignore with _ -> ())
+                 | Ok ir -> (try secondLane.Emit ir "pm44rec" |> ignore with _ -> ())
                  | Error e -> failwithf "lowers: %s" e)
                 Blade.Effects.Decisions.drain () |> List.filter (fun d -> d.Rule = "keyed-cell-projection") |> List.map Blade.Effects.Decisions.render)
          let has (rs: string list) (n: string) = rs |> List.exists (fun r -> r.Contains n)
@@ -4043,7 +4054,7 @@ let w = z.write("%s", A)
          let text =
              withEnv [ ("BLADE_PRINT", "t") ] (fun () ->
                  match lower src with
-                 | Ok ir -> (try fst (CodeGen.genSelfContainedProgramFromIR ir "g1stage") with ex -> ex.Message)
+                 | Ok ir -> (try fst (secondLane.Emit ir "g1stage") with ex -> ex.Message)
                  | Error e -> e)
          check "G1: a fallible, write-free map under a fallible, write-free fold is staged (decision 6)" (not (text.Contains "is not streamed") && not (text.Contains "#error")) text)
      with ex -> check "halo-cache block: no unexpected exception" false ex.Message)
@@ -4068,7 +4079,7 @@ let data = z.load_compound(sample.vars.A, sample.vars.M) |> z.read
      match lower lcSource with
      | Ok ir ->
          (try
-             CodeGen.genSelfContainedProgramFromIR ir "zarr_lc" |> ignore
+             secondLane.Emit ir "zarr_lc" |> ignore
              check "load_compound via zarr: rejected loudly at codegen" false "codegen succeeded?"
           with ex ->
              check "load_compound via zarr: rejected loudly at codegen"
@@ -4208,7 +4219,7 @@ let w = z.write("%s", C)
                     (ir.Modules[0].ProviderReads |> Map.exists (fun _ s ->
                         s.Provider = "zarr" && s.VarType.IndexTypes |> List.exists (fun ix -> ix.Symmetry = sym && ix.Rank = 2)))
                     ""
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir ($"zarr_tri_{kind}_e2e")
+                let (cppCode, _) = secondLane.Emit ir ($"zarr_tri_{kind}_e2e")
                 // BOTH classes materialize by a linear pool_base copy under a
                 // hoisted SYMM: allocate<>'s DFS pool order IS ascending-lex
                 // for strict (antisym) storage exactly as for inclusive (sym)
@@ -4228,7 +4239,7 @@ let w = z.write("%s", C)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
                      check ($"packed {kind}: compiles") true ""
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           check ($"packed {kind}: runs (exit 0)") true ""
                           // The doubled kernel output must be the doubled pool
@@ -4364,7 +4375,7 @@ let w = z.write("%s", C)
         try
             match lower src with
             | Ok ir ->
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir ($"zarr_kw_{label}_e2e")
+                let (cppCode, _) = secondLane.Emit ir ($"zarr_kw_{label}_e2e")
                 check ($"kernel-write {label}: pool flatten is a linear pool_base copy")
                     (cppCode.Contains "pool_base" && not (cppCode.Contains "antisymmetric::unlinearize")) ""
                 // provider-sink v1 (BLADE_SINK_ALIAS, default on): the writer
@@ -4377,7 +4388,7 @@ let w = z.write("%s", C)
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, runOut) ->
                           // The chunk on disk must equal the oracle pool cell
                           // for cell — no rotation, no trailing fill.
@@ -4441,13 +4452,13 @@ let w = z.write("%s", D)
      try
         match lower mixSource with
         | Ok ir ->
-            let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_tri_mixed_e2e"
+            let (cppCode, _) = secondLane.Emit ir "zarr_tri_mixed_e2e"
             CodeGen.deployRuntimeHeaders e2eDir
             let cppFile = Path.Combine(e2eDir, "zarr_tri_mixed_e2e.cpp")
             File.WriteAllText(cppFile, cppCode)
             (match compileCpp cppFile e2eDir with
              | Ok exePath ->
-                 (match runExecutable exePath with
+                 (match secondLane.Run exePath with
                   | Ok (0, _) ->
                       check "packed mixed: runs (exit 0)" true ""
                       (match readVarData (Path.Combine(e2eDir, outStore)) "D" with
@@ -4613,14 +4624,14 @@ let w = z.write("%s", D)
         match lower src with
         | Error e -> Error ($"lower: {e}")
         | Ok ir ->
-            let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir label
+            let (cpp, _) = secondLane.Emit ir label
             CodeGen.deployRuntimeHeaders e2eDir
             let cppFile = Path.Combine(e2eDir, label + ".cpp")
             File.WriteAllText(cppFile, cpp)
             match compileCpp cppFile e2eDir with
             | Error e -> Error (Blade.Build.BuildFailure.text e)
             | Ok exePath ->
-                match runExecutable exePath with
+                match secondLane.Run exePath with
                 | Ok (0, out) -> Ok out
                 | Ok (code, out) -> Error ($"exit {code}: {out}")
                 | Error e -> Error (Blade.Build.BuildFailure.text e)
@@ -4704,7 +4715,7 @@ let w = z.write("%s", W)
                 // reaches its output row through `pool_base(S.data)` instead of
                 // the Iliffe skeleton. That is an unrelated array and says nothing
                 // about how W is written -- but it turned this into a false red.
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir ($"{label}_write")
+                let (cppCode, _) = secondLane.Emit ir ($"{label}_write")
                 // provider-sink v1 (BLADE_SINK_ALIAS, default on): the writer
                 // reads W's flat pool in place through a const pointer -- no
                 // flatten buffer, no copy, no delete; the pin stays first.
@@ -4717,7 +4728,7 @@ let w = z.write("%s", W)
                 let offCode =
                     let prev = Environment.GetEnvironmentVariable "BLADE_SINK_ALIAS"
                     Environment.SetEnvironmentVariable("BLADE_SINK_ALIAS", "0")
-                    try fst (CodeGen.genSelfContainedProgramFromIR ir ($"{label}_write_off"))
+                    try fst (secondLane.Emit ir ($"{label}_write_off"))
                     finally Environment.SetEnvironmentVariable("BLADE_SINK_ALIAS", prev)
                 check ($"{label}: BLADE_SINK_ALIAS=0 restores the flat pool copy")
                     (offCode.Contains "orb_cell_count" && offCode.Contains "_flat[__ow_i]" && offCode.Contains "delete[] W_wr") ""
@@ -4729,7 +4740,7 @@ let w = z.write("%s", W)
                      if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP %s e2e (compile skipped): %s" label (Blade.Build.BuildFailure.text e)
                      else check ($"{label}: write compiles") false (Blade.Build.BuildFailure.text e)
                  | Ok exePath ->
-                 match runExecutable exePath with
+                 match secondLane.Run exePath with
                  | Ok (code, out) when code <> 0 ->
                      check ($"{label}: write runs (exit 0)") false ($"exit {code}: {out}")
                  | Error e -> check ($"{label}: write runs (exit 0)") false (Blade.Build.BuildFailure.text e)
@@ -4853,7 +4864,7 @@ let w = z.write("%s", C)
             match lower src with
             | Error e -> check ($"orbit depth-1 {kindStr}: lowers") false e
             | Ok ir ->
-                let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir ($"zarr_orb_d1_{kindStr}")
+                let (cpp, _) = secondLane.Emit ir ($"zarr_orb_d1_{kindStr}")
                 // Pinned on the EMITTED attribute, no run required: the writer
                 // bakes the JSON as a literal.
                 check ($"orbit depth-1 {kindStr}: emitted attribute says kind '{kindStr}', spec_version 1, NOT orbit")
@@ -4868,7 +4879,7 @@ let w = z.write("%s", C)
                      if Blade.Build.BuildFailure.isSkip e then SkipLines.skipf "  SKIP orbit depth-1 %s e2e: %s" kindStr (Blade.Build.BuildFailure.text e)
                      else check ($"orbit depth-1 {kindStr}: compiles") false (Blade.Build.BuildFailure.text e)
                  | Ok exePath ->
-                     match runExecutable exePath with
+                     match secondLane.Run exePath with
                      | Ok (0, _) ->
                          check ($"orbit depth-1 {kindStr}: written store is a depth-1 packed head (reload pins it)")
                              (match load (Path.Combine(e2eDir, outStore)) |> fun s -> tryFindArray s "C" with
@@ -4953,7 +4964,7 @@ let w = %s.write("generated_cpp_tests/orb_refuse_out", W)
                 match lower src with
                 | Error e -> e
                 | Ok ir ->
-                    let (_, _) = CodeGen.genSelfContainedProgramFromIR ir ($"orb_refuse_{alias}")
+                    let (_, _) = secondLane.Emit ir ($"orb_refuse_{alias}")
                     "emitted (no refusal)"
             with ex -> ex.Message
         check ($"orbit refusal: provider '{alias}' still refuses a wreath write")
@@ -5146,7 +5157,7 @@ let w = z.write("%s", C)
         try
             match lower src with
             | Ok ir ->
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir ($"zarr_sb_{name}_e2e")
+                let (cppCode, _) = secondLane.Emit ir ($"zarr_sb_{name}_e2e")
                 check ($"sb e2e {name}: emits per-block reassembly")
                     (cppCode.Contains "simplex-blocks" && cppCode.Contains "symmetric::unlinearize") ""
                 CodeGen.deployRuntimeHeaders e2eDir
@@ -5154,7 +5165,7 @@ let w = z.write("%s", C)
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, _) ->
                           check ($"sb e2e {name}: runs (exit 0)") true ""
                           (match readVarData (Path.Combine(e2eDir, outStore)) "C" with
@@ -5215,7 +5226,7 @@ let w = z.write("%s", W)
                             | lead :: _ -> (match lead.Extent with IRLit (IRLitInt 4L) -> lead.Symmetry = SymSymmetric | _ -> false)
                             | [] -> false)))
                     ""
-                let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir ($"zarr_win_{label}_e2e")
+                let (cppCode, _) = secondLane.Emit ir ($"zarr_win_{label}_e2e")
                 check ($"window {label}: emits the extraction pass")
                     (cppCode.Contains "window [2, 6) extraction") ""
                 CodeGen.deployRuntimeHeaders e2eDir
@@ -5223,7 +5234,7 @@ let w = z.write("%s", W)
                 File.WriteAllText(cppFile, cppCode)
                 (match compileCpp cppFile e2eDir with
                  | Ok exePath ->
-                     (match runExecutable exePath with
+                     (match secondLane.Run exePath with
                       | Ok (0, _) ->
                           check ($"window {label}: runs (exit 0)") true ""
                           (match readVarData (Path.Combine(e2eDir, outStore)) "W" with
@@ -5344,7 +5355,7 @@ let w = z.write("%s", C)
                 match lower src with
                 | Error e -> Error ($"lower: {e}")
                 | Ok ir ->
-                    let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_mpi_ref"
+                    let (cpp, _) = secondLane.Emit ir "zarr_mpi_ref"
                     CodeGen.deployRuntimeHeaders e2eDir
                     let f = Path.Combine(e2eDir, "zarr_mpi_ref.cpp")
                     File.WriteAllText(f, cpp)
@@ -5353,7 +5364,7 @@ let w = z.write("%s", C)
                      | Error e -> Error ($"compile: {e}")
                      | Ok exe ->
                          (try Directory.Delete(outFull, true) with _ -> ())
-                         (match runExecutable exe with
+                         (match secondLane.Run exe with
                           | Ok (0, out) -> Ok out
                           | Ok (code, out) -> Error ($"exit {code}: {(out.Substring(0, min 300 out.Length))}")
                           | Error e -> Error (Blade.Build.BuildFailure.text e)))
@@ -5369,7 +5380,7 @@ let w = z.write("%s", C)
                 match lower src with
                 | Error e -> check "zarr mpi: lowers under the emit gate" false e
                 | Ok ir ->
-                    let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir "zarr_mpi_e2e"
+                    let (cpp, _) = secondLane.Emit ir "zarr_mpi_e2e"
                     check "zarr mpi: emits the distributed read (rank-scoped + Allgatherv)"
                         (cpp.Contains "distributed simplex-blocks read" && cpp.Contains "MPI_Allgatherv") ""
                     check "zarr mpi: provider write is rank-0 guarded"
@@ -5484,7 +5495,7 @@ let w = z.write("%s", C)
          match lower src with
          | Error e -> Error ($"lower: {e}")
          | Ok ir ->
-             let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir testName
+             let (cpp, _) = secondLane.Emit ir testName
              CodeGen.deployRuntimeHeaders e2eDir
              let f = Path.Combine(e2eDir, testName + ".cpp")
              File.WriteAllText(f, cpp)
@@ -5494,7 +5505,7 @@ let w = z.write("%s", C)
              | Error e when Blade.Build.BuildFailure.isSkip e -> Error (Blade.Build.BuildFailure.text e)
              | Error e -> Error ($"compile: {e}")
              | Ok exe ->
-                 match runExecutable exe with
+                 match secondLane.Run exe with
                  | Ok (0, out) -> Ok (out, cpp)
                  | Ok (code, out) -> Error ($"exit {code}: {(out.Substring(0, min 300 out.Length))}")
                  | Error e -> Error (Blade.Build.BuildFailure.text e)
@@ -5613,7 +5624,7 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
       match lower src with
       | Ok ir ->
           (try
-              let (cpp, _) = CodeGen.genSelfContainedProgramFromIR ir "strm_elem_bands"
+              let (cpp, _) = secondLane.Emit ir "strm_elem_bands"
               check "stream: elementwise consumption runs by row bands (was a loud reject)"
                   (cpp.Contains "elementwise over segments" && not (cpp.Contains "not stream-eligible")) ""
            with ex ->
@@ -5625,6 +5636,11 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
              Directory.CreateDirectory(Path.Combine(e2eDir, "tests", "fixtures")) |> ignore
              File.Copy("tests/fixtures/sample.nc", Path.Combine(e2eDir, "tests", "fixtures", "sample.nc"), true)
              let ncDiff (label: string) (mkSrc: string -> string) =
+                 // the reproducible build: the interpreter's Float32 sums are in cell order, the fast folds' are not
+                 let pins = [ ("BLADE_FP_REPRO", "1"); ("BLADE_FP_CONTRACT", "off") ]
+                 let prior = pins |> List.map (fun (k, _) -> k, Environment.GetEnvironmentVariable k)
+                 for (k, v) in pins do Environment.SetEnvironmentVariable(k, v)
+                 try
                  match compileRun ($"strm_{label}_read") (mkSrc "read") with
                  // A missing libnetcdf shows up as a link failure (g++), or as
                  // BL2007's "cannot load its native library" when the checker's
@@ -5644,12 +5660,15 @@ let out = method_for(A) <@> lambda(x) -> x + x |> compute
                           check ($"stream {label}: stdout identical to .read") ok why
                           check ($"stream {label}: nc_get_vara fiber reads inlined")
                               (cpp.Contains "nc_get_vara") "")
+                 finally
+                     for (k, v) in prior do Environment.SetEnvironmentVariable(k, v)
              ncDiff "nc_cov" (fun verb -> sprintf """
 import netcdf as nc
 
 let sample = nc.load("tests/fixtures/sample.nc")
+type ZDim = sample.index.zdim
 let A = sample.vars.A |> nc.%s
-let m2 = method_for(A, A) <@> lambda(x: Array<Float32 like xdim>, y: Array<Float32 like xdim>) where comm(x, y) -> prodsum(x, y) |> compute
+let m2 = method_for(A, A) <@> lambda(x: Array<Float32 like ZDim>, y: Array<Float32 like ZDim>) where comm(x, y) -> prodsum(x, y) |> compute
 """
                                               verb)
           // The missing-fixture case is already handled by the File.Exists gate
@@ -5710,7 +5729,7 @@ let m2 = method_for(A, A) <@> lambda(x: Array<Float32 like xdim>, y: Array<Float
              check "zarr: each masked-read binding reads the store once (2 bindings, 2 raw reads)"
                  ((r.Cpp.Split([| "_flat = new" |], StringSplitOptions.None)).Length = 3) ""
          | Error e -> check "zarr masked read: lowers" false e)
-        (match run "zarr_boundary_stream" "let A = zb.vars.S |> z.stream\nlet s = method_for(A) <@> lambda(x: Array<Float64 like sc>) -> reduce(x, (+)) |> compute" with
+        (match run "zarr_boundary_stream" "type Sc = zb.index.sc\nlet A = zb.vars.S |> z.stream\nlet s = method_for(A) <@> lambda(x: Array<Float64 like Sc>) -> reduce(x, (+)) |> compute" with
          | Ok r ->
              (match r.Compiled with
               | None -> SkipLines.skipf "  SKIP zarr stream refusal: toolchain unavailable"
@@ -5768,19 +5787,29 @@ let m2 = method_for(A, A) <@> lambda(x: Array<Float32 like xdim>, y: Array<Float
     // ---------------------------------------------------------------
     // Summary
     // ---------------------------------------------------------------
+    secondLane.Finish "zarr" 180 25
     printStandaloneFooter "Zarr Provider" passed failed (SkipLines.take ())
     if failed > 0 then 1 else 0
 
-/// The integration run's Zarr programs: five small ones, compiled and run, over
-/// a store of 11 cells in chunks of 4, so the last chunk is partial. They cover
-/// the block loop of a streamed fold, a stored read, grouped folds over the chunks, both store versions and
-/// the private spool; `blade test zarr` is the whole provider.
+/// The integration run's Zarr programs: a few small ones, compiled and run, over
+/// a store of 11 cells in chunks of 4 and one of 5 x 3 in chunks of 2 x 2, so the last chunk is partial. They cover
+/// the block loop of a streamed fold, a fold over every axis of a streamed rank-two map, a stored read, a write,
+/// grouped folds over the chunks, both store versions and the private spool, and the interpreter runs each of them
+/// too (ProviderOracle); `blade test zarr` is the whole provider.
 let runZarrStreamSample () : BlockResult =
     let block = "Zarr Stream Sample"
     printHeader block
     let mutable passed = 0
     let mutable failedNames : string list = []
     let mutable skipped = 0
+    let secondLane =
+        Blade.Tests.ProviderOracle.Oracle(fun name ok detail ->
+            if ok then
+                passed <- passed + 1
+                resultLine Pass name ""
+            else
+                failedNames <- failedNames @ [ name ]
+                resultLine Fail name detail)
     // absolute, inside the harness's own scratch directory: the compiler and the program open the same store
     let work = Path.GetFullPath "./generated_cpp_tests/zarr_sample"
     let spool = Path.Combine(work, "spool")
@@ -5788,7 +5817,9 @@ let runZarrStreamSample () : BlockResult =
     let store (version: int) = Path.Combine(work, $"v{version}").Replace('\\', '/')
     let vars : ZarrWrite.WriteVar list =
         [ { Name = "x"; DimNames = Some [ "n" ]; Shape = [ 11L ]; Chunks = [ 4L ]; FillValue = FillFloat -1.0
-            Data = ZarrWrite.WF64 [| for i in 1..11 -> float i |]; OmitChunks = []; Blade = None } ]
+            Data = ZarrWrite.WF64 [| for i in 1..11 -> float i |]; OmitChunks = []; Blade = None }
+          { Name = "m"; DimNames = Some [ "row"; "col" ]; Shape = [ 5L; 3L ]; Chunks = [ 2L; 2L ]; FillValue = FillFloat -1.0
+            Data = ZarrWrite.WF64 [| for i in 0..4 do for j in 0..2 -> float (10 * i + j) |]; OmitChunks = []; Blade = None } ]
     for (version, writer) in [ (2, ZarrWrite.writeStoreV2); (3, ZarrWrite.writeStoreV3) ] do
         (try Directory.Delete(store version, true) with :? DirectoryNotFoundException -> ())
         writer (store version) vars
@@ -5797,11 +5828,15 @@ let runZarrStreamSample () : BlockResult =
     let grant : PrivateSpoolPolicy = { Root = spool; TrackedWorkspaceBytes = 1048576UL; LogicalDiskBytes = 1048576UL; BlockCells = 0UL; ResidentBytes = 0UL }
     // two folds of one group with a scalar over an earlier value between them share one run loop
     let groups = "type CX = Chunked<s.index.n, 4>\nlet scale: Float64 = 2.0\nlet y: Array<Float64 like CX> = s.vars.x |> z.stream\nlet seg = segments(CX)\nlet g = group_by(y, seg)\nlet p = method_for(g) <@> lambda(r) -> reduce(r, (+)) |> compute\nlet twice = scale * 2.0\nlet q = method_for(g) <@> lambda(r) -> reduce(r, lambda(a, b) -> if a > b then a else b) |> compute\n"
+    let written = "let y = method_for(x) <@> lambda(v) -> v * v |> compute\nlet w = z.write(\"" + Path.Combine(work, "out").Replace('\\', '/') + "\", y)\nlet t = reduce(x, (+))\n"
     // (name, store version, verb, reproducible build, spool grant, program tail, text the C++ must hold, printed lines)
     let cases =
         [ "joined_folds_stream_v2_repro", 2, "stream", true, None, joined, "// rank1-zarr-joined-scalars", [ "a = 132.0"; "b = 2024.0" ]
           "joined_folds_stream_v3_repro", 3, "stream", true, None, joined, "// rank1-zarr-joined-scalars", [ "a = 132.0"; "b = 2024.0" ]
           "stored_read_v3", 3, "read", false, None, "let out = method_for(x) <@> lambda(v) -> v + v |> compute\nlet t = reduce(out, (+))\n", "std::ifstream", [ "t = 132.0" ]
+          // G1017: every axis of a rank-two streamed map, written in place and by name
+          "every_axis_of_a_streamed_map_v2", 2, "stream", false, None, "let m = s.vars.m |> z.stream\nlet t = reduce(method_for(m) <@> lambda(v) -> v * 2.0, (+), axes = 2)\nlet d = method_for(m) <@> lambda(v) -> v + 1.0\nlet u = reduce(d, (+), axes = 2)\n", "elementwise over segments", [ "t = 630.0"; "u = 330.0" ]
+          "written_store_v2", 2, "stream", false, None, written, "// Write y to", [ "t = 66.0" ]
           "two_pass_statistic_spooled_v2", 2, "stream", true, Some grant, spooled, "// private-statistic-spool-v1:", [ "r = 440.0" ]
           "grouped_folds_share_a_run_loop_v2", 2, "stream", false, None, groups, "folded in the first peel's run loop", [ "p = [10.0, 26.0, 30.0]"; "q = [4.0, 8.0, 11.0]" ] ]
     for (name, version, verb, repro, policy, tail, marker, wanted) in cases do
@@ -5818,6 +5853,7 @@ let runZarrStreamSample () : BlockResult =
                 match Blade.Lowering.lower source with
                 | Error e -> Error $"does not lower: {e}"
                 | Ok ir ->
+                    secondLane.Note ir ("zarr_sample_" + name)
                     let cpp = genSelfContainedProgramFromIRWithOptions { PrivateSpool = policy } ir ("zarr_sample_" + name) |> fst
                     if not (cpp.Contains marker) then Error $"the C++ does not hold `{marker}`"
                     else
@@ -5828,7 +5864,7 @@ let runZarrStreamSample () : BlockResult =
                     | Error e when BuildFailure.isSkip e -> Ok (Some (BuildFailure.text e))
                     | Error e -> Error (BuildFailure.text e)
                     | Ok exe ->
-                        match runExecutable exe with
+                        match secondLane.Run exe with
                         | Error e -> Error (BuildFailure.text e)
                         | Ok (code, out) ->
                             let lines = out.Split('\n') |> Array.map _.Trim()
@@ -5847,5 +5883,6 @@ let runZarrStreamSample () : BlockResult =
                 resultLine Fail name why
         finally
             for (k, v) in saved do Environment.SetEnvironmentVariable(k, v)
+    secondLane.Finish "the sample" cases.Length 1
     printFooter block [ $"{passed} passed"; $"{failedNames.Length} failed"; $"{skipped} skipped" ]
     { Block = block; Passed = passed; Failed = failedNames.Length; Skipped = skipped; FailedNames = failedNames }

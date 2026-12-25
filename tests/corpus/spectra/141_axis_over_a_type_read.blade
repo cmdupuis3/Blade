@@ -1,0 +1,18 @@
+// TEST: A spectra operation over an axis sized by the rank or the length of another array
+// Gap G864: the domain modules are expanded before the types are known, so such an axis was not
+// static to them (BL5400). `cells` is applied to a value only the run has.
+import spectra as sp
+let xs: Array<Float64 like Idx<4>, Idx<3>> = [[1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [1.0, 2.0, 3.0]]
+let static n = extents(xs)[0]
+type Four = Idx<n>
+let z: Array<Float64 like Four> = [1.0, 2.0, 3.0, 4.0]
+let zh = sp.fft(z)
+let z0 = real(zh(0))
+static function cells(x: T^2) -> Int64 = rank(x) * 2
+let static q = cells(xs)
+type Also = Idx<q>
+let y: Array<Float64 like Also> = [0.0, 0.0, 0.0, 4.0]
+let back = sp.ifft(sp.fft(y))
+let y3 = floor(back(3) + 0.5)
+// EXPECT: z0 = 10.0
+// EXPECT: y3 = 4.0

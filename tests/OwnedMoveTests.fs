@@ -149,17 +149,15 @@ function stash(o: mut Array<F like One>, f: F) -> Float64 = {{
                         n <- n + 1
         sb.ToString()
     /// Shapes compiled together, and the blocks one call of each function leaves.
-    /// What leaks, one array a call unless said: `kept`, `stash` and `comp` in every
-    /// shape (a closure a callee stored or handed back, or one behind a composition);
-    /// `stashret`, and all of the closures, where a closure over `w` outlives the
-    /// call; `idw`, `mapsarg`, `choice` and `sort`, whose caller cannot tell a new
-    /// array from a borrowed one (gaps G705, G710).
-    /// (Counted again on the tree that holds master's frees as well, 2026-12-25: 39, 23
-    /// and 45 where the branch alone left 47, 32 and 85; the closures did not change.)
+    /// What leaks, one or two arrays a call: `stash` in most shapes, whose closure over
+    /// `w` a callee stored; `stashret`, and all of the closures, where a closure over `w`
+    /// outlives the call (gap G641).
+    /// (Counted on the tree with frame_pools, gap G705, 2026-12-25: 31, 14 and 2 where it
+    /// was 39, 23 and 45; the closures did not change.)
     let groups =
-        [ "numbers", [ "scalar"; "let"; "if"; "ifcond"; "match"; "bool"; "fma"; "cast"; "stashret" ], 39L
-          "numbers in a literal", [ "tuple"; "tuple2"; "nesttuple"; "pt"; "tuparr"; "tuparrf"; "box"; "boxu"; "lit" ], 23L
-          "arrays", [ "map"; "mapE"; "w"; "idw"; "freshw"; "mapsarg"; "choice"; "sort"; "stack" ], 45L
+        [ "numbers", [ "scalar"; "let"; "if"; "ifcond"; "match"; "bool"; "fma"; "cast"; "stashret" ], 31L
+          "numbers in a literal", [ "tuple"; "tuple2"; "nesttuple"; "pt"; "tuparr"; "tuparrf"; "box"; "boxu"; "lit" ], 14L
+          "arrays", [ "map"; "mapE"; "w"; "idw"; "freshw"; "mapsarg"; "choice"; "sort"; "stack" ], 2L
           "closures", [ "closure"; "closureE"; "keepcl"; "compcl"; "clstruct"; "cltuple"; "clarr" ], 128L ]
 
 let runOwnedMoveTests () : BlockResult =
@@ -235,12 +233,21 @@ let runOwnedMoveTests () : BlockResult =
         let m = Text.RegularExpressions.Regex.Match(t, @"outstanding_bytes=(\d+) outstanding_blocks=(\d+)")
         if m.Success then Some (int64 (m.Groups[2].Value)) else None
     let unavailable ((skip, _): bool * string) = skip
+    // an owned move whose previous pool waits until the body ends (gap G964)
+    let keptToTheEnd (d: Effects.Decision) = d.Evidence |> List.exists (fun e -> e.Contains "the previous pool is kept until the function ends")
     let records (ds: Effects.Decision list) = ds |> List.filter (fun d -> d.Rule = "owned-move")
     let outcomeText (d: Effects.Decision) =
         match d.Outcome with
         | Effects.Applied -> "applied"
         | Effects.Declined why -> "declined -- " + why
     // ---- the census: outstanding blocks vs the trip count -------------------
+    // With the move off, a function frees the pools at its end where it can (frame_pools,
+    // G705), so a control that does not leak is one whose plan has the move only when on.
+    let moves (src: string) (knob: string) =
+        use _o = pinEnv "BLADE_OWNED_MOVE" knob
+        match emit src with
+        | Ok (_, ds) -> records ds |> List.exists (fun d -> d.Outcome = Effects.Applied)
+        | Error _ -> false
     let census (name: string) (src: string) (big: string) (small: string) (want: string list) =
         let srcSmall = src.Replace(big, small)
         match run src false "" with
@@ -257,7 +264,7 @@ let runOwnedMoveTests () : BlockResult =
             match blocks tBig, blocks tSmall, blocks offBig, blocks offSmall with
             | Some b, Some s, Some ob, Some os ->
                 if b <> s then fail name ($"outstanding blocks {b} at {big} vs {s} at {small}: a per-trip pool survives")
-                elif ob <= os then fail name ($"BLADE_OWNED_MOVE=0 control did not leak ({ob} vs {os} blocks): the witness does not exercise the move")
+                elif ob <= os && not (moves src "" && not (moves src "0")) then fail name ($"BLADE_OWNED_MOVE=0 control did not leak ({ob} vs {os} blocks): the witness does not exercise the move")
                 elif want |> List.exists (fun w -> not (tBig.Contains w)) then fail name ($"ASan build values: {tBig}")
                 else pass name ($"outstanding blocks {b} at {big} = {s} at {small}; the pointer move (BLADE_OWNED_MOVE=0) leaves {ob} vs {os}; ASan clean")
             | _ -> fail name ($"no census line: {tBig}")
@@ -290,9 +297,25 @@ let runOwnedMoveTests () : BlockResult =
      | None -> fail "fresh return member declines (D2)" "corpus file not found"
      | Some src ->
          let name = "fresh return member declines (D2)"
+         // The functions that free a member, once a free. Two carriers of the file are
+         // proved since G963 and no longer unproved ones: a closure that only runs inside
+         // the call reads `s` (local_capture), and a struct built over `s` dies with the
+         // call (copy_carrier). Nothing they hand on is storage: each evaluates its number
+         // first. Every other carrier here is shared, stored, returned, captured by a
+         // closure that leaves, or assigned anew, and gets no free.
+         let freeing (cpp: string) =
+             ((None, []), cpp.Split '\n') ||> Array.fold (fun (inside: string option, found) l ->
+                 let head = Text.RegularExpressions.Regex.Match(l, @"^static [^;]*?(\w+)\([^;]*\{\s*$")
+                 if head.Success then (Some (head.Groups[1].Value), found)
+                 // (a call that knows nothing outlives it holds a carrier's arrays to its end,
+                 // G705: no free where the carrier's last name is not proved)
+                 elif memberFree.IsMatch l && not (l.Contains "__fr_pools->hold(") then (inside, Option.defaultValue "main" inside :: found)
+                 else (inside, found))
+             |> snd |> List.sort
          match emit src with
          | Error e -> fail name e
-         | Ok (cpp, _) when memberFree.IsMatch cpp -> fail name "an unproved or escaping carrier got a member free"
+         | Ok (cpp, _) when freeing cpp <> [ "copy_carrier"; "local_capture" ] ->
+             fail name $"member frees in {freeing cpp}, want one each in copy_carrier and local_capture: an unproved or escaping carrier got one, or a proved one lost it"
          | Ok _ ->
              match run src true "" with
              | Error e when unavailable e -> skip name (snd e)
@@ -303,7 +326,7 @@ let runOwnedMoveTests () : BlockResult =
                               "copied_value = 8.0"; "rebound_value = 10.0"; "retaining_value = 11.0"; "retained_read = 2.0" ]
                  if output.Contains "ERROR: AddressSanitizer" || want |> List.exists (fun w -> not (output.Contains w)) then
                      fail name output
-                 else pass name "no member frees; surviving reads preserved; ASan clean")
+                 else pass name "no member free but at the end of a call; surviving reads preserved; ASan clean")
     // ---- G515: the captures of a let-bound computed map's kernel, and a
     // returned join's extents table. The pool-reuse plan can hand a leaked pool
     // to a later array, so the count is taken with it on and off.
@@ -339,7 +362,13 @@ let runOwnedMoveTests () : BlockResult =
           "673_arrays_beside_a_handed_back_parameter_are_freed.blade", "memfree/673 (G964)", "totals = [3780.0, 1610.0, 347.5, 170.0, 6880.0, 20160.0]", "totals = [378.0, 161.0, 34.75, 17.0, 688.0, 2016.0]"
           "675_a_call_result_named_and_then_assigned_is_moved.blade", "memfree/675 (G971)", "total = 4720.0", "total = 184.0"
           "676_cells_read_off_a_call_are_freed.blade", "memfree/676 (G972)", "total = 3230.0", "total = 323.0"
-          "677_waiting_members_a_function_computes_are_freed.blade", "memfree/677 (G961, G963)", "total = 5400.0", "total = 252.0" ] do
+          "677_waiting_members_a_function_computes_are_freed.blade", "memfree/677 (G961, G963)", "total = 5400.0", "total = 252.0"
+          "679_arrays_kept_for_another_name_are_freed.blade", "memfree/679 (G964)", "total = 2950.0", "total = 295.0"
+          "683_tables_of_run_time_lengths_go_with_their_arrays.blade", "memfree/683 (G1050)", "total = 14695.0", "total = 1469.5"
+          "684_members_of_local_tuples_are_freed.blade", "memfree/684 (G245)", "total = 2830.0", "total = 283.0"
+          "695_arrays_a_closure_stores_or_hands_back_are_freed.blade", "memfree/695 (G705)", "total = 42220.0", "total = 564.0"
+          "696_rebound_arrays_with_other_names_are_freed.blade", "memfree/696 (G710)", "total = 6645125.0", "total = 2567441.0"
+          "697_returned_rebound_arrays_are_freed.blade", "memfree/697 (G981)", "total = 129181.0", "total = 706.0" ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail gaps "corpus file not found"
          | Some src ->
@@ -411,6 +440,7 @@ let runOwnedMoveTests () : BlockResult =
           "568_rebound_block_arrays_that_stay.blade", "memfree/568 (G710, G711): a rebound array something else names stays alive", [ "outer_sum = 1325.0"; "field_sum = 546.0"; "inner_sum = 1121.0"; "some_sum = 1117.0"; "hidden_sum = 600.0"; "swapped_sum = 1197.0" ]
           "570_rows_a_kernel_block_names_twice_stay.blade", "memfree/570 (G710): a row that is a second name, a view or one of two arrays is copied whole", [ "second_sum = 780.0"; "assigned_sum = 825.0"; "view_sum = 400.0"; "sides_sum = 39.0" ]
           "672_returned_tuples_somebody_else_holds_stay.blade", "memfree/672 (G963): a member that is a parameter, a second name, kept or assigned over is freed once or not at all", [ "second = 197.0"; "still_there = 10.0" ]
+          "680_arrays_another_name_takes_away_stay.blade", "memfree/680 (G964): an array a body returns, stores or closes over under another name is not freed", [ "again = [1.0, 1.5, 6.0, 2.0, 3.0, 2.0, 1.0]" ]
           "674_handed_back_parameters_stay.blade", "memfree/674 (G964): an array a call hands back stays its owner's", [ "held = [106.0, 124.0, 5.0, 17.0, 5.0, 17.0]"; "still_there = 75.0" ] ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail what "corpus file not found"
@@ -467,7 +497,10 @@ let runOwnedMoveTests () : BlockResult =
           "425_a_copy_of_an_outer_array_a_function_returns_is_freed.blade", "memfree/425 (G1050)", true, "total = 129540.0", "total = 4242.0"
           "487_packed_and_returned_rebound_arrays_are_freed.blade", "memfree/487 (G981)", true, "total = 2812.5", "total = 92.25"
           "488_arrays_in_returned_tuples_read_by_joined_folds.blade", "memfree/488 (G980)", true, "total = 14480.0", "total = 152.0"
-          "490_an_operand_of_decompact_is_evaluated_once.blade", "memfree/490 (G985)", true, "total = 15780.0", "total = 498.0" ] do
+          "490_an_operand_of_decompact_is_evaluated_once.blade", "memfree/490 (G985)", true, "total = 15780.0", "total = 498.0"
+          "681_local_arrays_a_call_hands_back_are_freed.blade", "memfree/681 (G964)", false, "total = 1470.0", "total = 147.0"
+          "682_packed_members_of_returned_tuples_are_freed.blade", "memfree/682 (G980)", false, "total = 18340.0", "total = 1834.0"
+          "699_handed_back_arrays_in_both_compiled_lanes.blade", "memfree/699 (G964)", true, "total = 725.0", "total = 72.5" ] do
         match corpusSrc ("memfree/" + file) with
         | None -> fail gap "corpus file not found"
         | Some src ->
@@ -528,12 +561,12 @@ let runOwnedMoveTests () : BlockResult =
     (match corpusSrc "memfree/113_owned_move_surviving_wrappers.blade" with
      | None -> fail "memfree/113 (G508)" "corpus file not found"
      | Some src ->
-         let name = "memfree/113 (G508): surviving wrappers decline; old values remain readable"
+         let name = "memfree/113 (G508, G964): what surviving wrappers name is kept until the body ends; old values remain readable"
          match emit src with
          | Error e -> fail name e
          | Ok (_, ds) ->
              let decisions = records ds
-             if decisions.Length < 3 || decisions |> List.exists (fun d -> d.Outcome = Effects.Applied) then
+             if decisions.Length < 3 || decisions |> List.exists (fun d -> d.Outcome <> Effects.Applied || not (keptToTheEnd d)) then
                  fail name (String.concat " | " (decisions |> List.map outcomeText))
              else
              match run src false "", run src true "" with
@@ -575,7 +608,7 @@ let runOwnedMoveTests () : BlockResult =
             else pass name ($"{moves.Count} owned moves; {applied.Length} applied records"))
         census "memfree/051 (G92): outstanding blocks do not grow with the rows (ASan)" src "type Rows = Idx<40>" "type Rows = Idx<4>" [ "s = [40.0, 60.0, 80.0]"; "f = [40.0, 60.0, 80.0]" ])
     // ---- memfree/052: the declines ------------------------------------------
-    (let name = "memfree/052 (G92): a captured target and one with a row view keep the pointer move, a copied one frees; values unchanged"
+    (let name = "memfree/052 (G92, G964): a captured target and one with a row view keep the previous pool until the body ends, a copied one frees; values unchanged"
      match corpusSrc "memfree/052_owned_move_declines_capture_and_alias.blade" with
      | None -> fail name "corpus file not found"
      | Some src ->
@@ -583,10 +616,11 @@ let runOwnedMoveTests () : BlockResult =
      | Error e -> fail name e
      | Ok (_, ds) ->
         let rs = records ds |> List.map outcomeText
-        let declinedCapture = rs |> List.exists (fun r -> r.StartsWith "declined -- a captured target needs a literal or a proved stored copy")
-        let declinedAlias = rs |> List.exists (fun r -> r.StartsWith "declined -- it is read where its pool could be aliased")
-        if (rs |> List.filter (fun r -> r = "applied")).Length <> 1 then fail name (sprintf "want one applied move (the copied name): %A" rs)
-        elif not (declinedCapture && declinedAlias) then fail name (sprintf "decline reasons: %A" rs)
+        let waits (why: string) = records ds |> List.exists (fun d -> keptToTheEnd d && d.Evidence |> List.exists (fun e -> e.StartsWith ("not freed at once: " + why)))
+        if rs.Length <> 3 || rs |> List.exists (fun r -> r <> "applied") then fail name (sprintf "want three applied moves: %A" rs)
+        elif not (waits "a captured target needs a literal or a proved stored copy" && waits "it is read where its pool could be aliased")
+             || (records ds |> List.filter keptToTheEnd).Length <> 2 then
+            fail name (String.concat " | " (records ds |> List.collect (fun d -> d.Evidence)))
         else
         match run src false "" with
         | Error e -> fail name (snd e)
@@ -678,7 +712,12 @@ let runOwnedMoveTests () : BlockResult =
      // (a target of literal lengths keeps its own table and takes the cells alone, G1050)
      let taken = Text.RegularExpressions.Regex(@"(?:deallocate\w*<[^;\n]*>|deallocate_sparse)\((\w+)(?:\.data, \1\.extents)?\);(?: delete\[\] \w+;)? \1(?:\.data)? = (\w+)(?:\.data)?;")
      let copiedIn = Text.RegularExpressions.Regex(@"std::copy_n\(pool_base\((\w+)\.data\), \d+, pool_base\((\w+)\.data\)\); (?:deallocate<[^;\n]*>\(|delete\[\] )\1\.data")
+     // (lengths only the run knows: the target takes the cells, and the table that differs, G1050)
+     let takenOver = Text.RegularExpressions.Regex(@"deallocate\w*<[^;\n]*>\((\w+)\.data, \1\.extents\); \w+__gone\.take\(\1, (\w+), (?:true|false)\)")
+     // an array another name may stand for is not moved out: it is kept to the end of the body (G964)
+     let kept = Text.RegularExpressions.Regex(@"\w+__gone\.keep\((\w+)\.data, [^\n]*?\}\);(?: \w+__gone\.table\([^;]*\);)? (\w+)(?:\.data)? = (\w+)(?:\.data)?;")
      let planned = Text.RegularExpressions.Regex(@"C\+\+ lane: (\d+) whole-array")
+     let plannedKept = Text.RegularExpressions.Regex(@"C\+\+ lane: no move at (\d+) reassignment")
      match corpusRoot with
      | None -> fail name "corpus folder not found"
      | Some root ->
@@ -691,12 +730,17 @@ let runOwnedMoveTests () : BlockResult =
                 match emit (src.Substring(src.IndexOf '\n' + 1)) with
                 | Error _ -> ()
                 | Ok (cpp, ds) ->
-                    let want =
+                    let count (plan: Text.RegularExpressions.Regex) =
                         records ds |> List.filter (fun d -> d.Outcome = Effects.Applied)
-                        |> List.sumBy (fun d -> d.Evidence |> List.sumBy (fun e -> let m = planned.Match e in if m.Success then int (m.Groups[1].Value) else 0))
+                        |> List.sumBy (fun d -> d.Evidence |> List.sumBy (fun e -> let m = plan.Match e in if m.Success then int (m.Groups[1].Value) else 0))
+                    let want = count planned
+                    let wantKept = count plannedKept
+                    let madeKept = kept.Matches cpp |> Seq.map (fun m -> m.Groups[2].Value, m.Groups[3].Value) |> Seq.distinct |> Seq.length
+                    if madeKept < wantKept then missing.Add ($"{Path.GetFileName file}: {wantKept} kept arrays planned, {madeKept} emitted")
                     if want > 0 then
                         let made =
                             (taken.Matches cpp |> Seq.map (fun m -> m.Groups[1].Value, m.Groups[2].Value) |> List.ofSeq)
+                            @ (takenOver.Matches cpp |> Seq.map (fun m -> m.Groups[1].Value, m.Groups[2].Value) |> List.ofSeq)
                             @ (copiedIn.Matches cpp |> Seq.map (fun m -> m.Groups[2].Value, m.Groups[1].Value) |> List.ofSeq)
                             |> List.distinct |> List.length
                         programs <- programs + 1

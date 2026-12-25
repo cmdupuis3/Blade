@@ -156,6 +156,15 @@ namespace blade_ws {
 #endif
 namespace blade_pool {
 
+    // A request no address space holds: its cell count or its byte count does not fit. Found before the allocator is
+    // asked, and said in the LLVM lane's words (blade_llvm_shim.c, blade_pool_bytes): BL8005.
+    struct size_overflow : std::bad_alloc {
+        const char* what() const noexcept override { return "allocation size overflow"; }
+    };
+    template<class T> inline void require_bytes_fit(size_t cells) {
+        if (cells > ((size_t)-1 / 2) / sizeof(T)) throw size_overflow();
+    }
+
     // Element types the cache may hold (see the CONTRACT above): arithmetic
     // types, and std::complex of a floating type.
     template<class T> struct cacheable : std::is_arithmetic<T> {};
@@ -313,6 +322,7 @@ namespace blade_pool {
     // plain new[] / delete[] pair, through the small-block cache when it is on.
     // `n` is the row's span, recomputed by destroy_skeleton from the same extents.
     template<class P> inline P* alloc_rows(size_t n) {
+        require_bytes_fit<P>(n);
 #if BLADE_POOL_SMALL_ON
         if (P* kept = small_take<P>(n)) return kept;
 #endif
@@ -328,6 +338,7 @@ namespace blade_pool {
 
 #if defined(BLADE_POOL_CACHE_OFF) && BLADE_POOL_CACHE_OFF
     template<class T> inline T* alloc(size_t cells) {
+        require_bytes_fit<T>(cells);
         BLADE_WS_ALLOC(cells * sizeof(T));
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
         capacity_detail::Operation operation(capacity_detail::OperationKind::allocate, kCapacityPolicySupported);
@@ -399,6 +410,7 @@ namespace blade_pool {
     struct Reaper { ~Reaper() { flush(); tl_cache.dead = true; } };
 
     template<class T> inline T* alloc(size_t cells) {
+        require_bytes_fit<T>(cells);
         BLADE_WS_ALLOC(cells * sizeof(T));
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
         capacity_detail::Operation operation(capacity_detail::OperationKind::allocate, kCapacityPolicySupported);
@@ -627,6 +639,43 @@ namespace nested_array_utilities {
     // branch for branch. Wiring generated code to call deallocate at scope exit is the open CodeGen scope-tracker step,
     // so generated programs still do not free.
 
+    // A cell count that overflows size_t would allocate a small pool and let every write run off its end (gap G736:
+    // `Idx<4>` beside `Idx<2^62>` is 2^64 cells, a count of 0). Such an array fits no machine: it ends as any
+    // allocation that cannot be satisfied does (BL8005).
+    constexpr size_t mul_cells(size_t a, size_t b) {
+#if defined(__GNUC__) || defined(__clang__)
+        size_t r = 0;
+        if (__builtin_mul_overflow(a, b, &r)) throw blade_pool::size_overflow();
+        return r;
+#else
+        if (a != 0 && b > (size_t)-1 / a) throw blade_pool::size_overflow();
+        return a * b;
+#endif
+    }
+
+    // The same for storage with grouped axes, whose rows have different lengths and are summed: the cells of a group of
+    // r axes over n are C(n+r-1, r), or C(n, r) without the diagonal, here in floating point. Called by the
+    // allocators only, ahead of the count.
+    template<typename TYPE, const size_t SYMM[], const size_t STRICT[], bool DIAGONALS>
+    inline void require_grouped_cells_fit(const size_t extents[]) {
+        constexpr size_t RANK = get_rank<TYPE>();
+        double cells = 1.0;
+        for (size_t d = 0; d < RANK; ) {
+            size_t r = 1;
+            while (d + r < RANK && SYMM[d + r] == SYMM[d]) r++;
+            bool strict = !DIAGONALS;
+            if constexpr (STRICT != nullptr) strict = STRICT[d] != 0;
+            const double n = (double)extents[d];
+            for (size_t j = 0; j < r; j++) {
+                const double f = strict ? n - (double)j : n + (double)j;
+                if (f <= 0.0) return;   // an empty group: no cells
+                cells = cells * f / (double)(j + 1);
+            }
+            d += r;
+        }
+        if (cells >= 9.2e18) throw blade_pool::size_overflow();
+    }
+
     // Phase A -- count_leaves: total SCALAR element count under this subtree. Same recursion shape as the skeleton
     // walk, so the count provably matches the allocation traversal (no formula-vs-traversal drift).
     //
@@ -657,6 +706,9 @@ namespace nested_array_utilities {
 
         if constexpr (!std::is_pointer<DTYPE>::value) {
             return n;  // leaf data row contributes n scalars
+        } else if constexpr (!hasSymm) {
+            // plain axes: every row holds the same count
+            return n == 0 ? 0 : mul_cells(n, count_leaves<DTYPE, SYMM, DIAGONALS, DEPTH + 1>(extents, 0));
         } else {
             size_t total = 0;
             for (size_t i = 0; i < n; i++) {
@@ -728,6 +780,9 @@ namespace nested_array_utilities {
     template<typename TYPE, const size_t SYMM[] = nullptr, bool DIAGONALS = true, const size_t DEPTH = 0>
     TYPE allocate(const size_t extents[], const size_t /*lastIndex*/ = 0) {
         using SCALAR = typename strip_ptr<TYPE>::type;
+        constexpr bool hasSymm = (SYMM != nullptr);
+        if constexpr (hasSymm)
+            require_grouped_cells_fit<TYPE, SYMM, nullptr, DIAGONALS>(extents);
         size_t total = count_leaves<TYPE, SYMM, DIAGONALS, 0>(extents, 0);
         // Degenerate total==0 (e.g. strict storage with rank > n): allocate a 1-element pool so a later deref is never on a zero-length buffer.
         // Through the retained-block cache (blade_pool, above); deallocate<> recomputes this same count.
@@ -824,6 +879,8 @@ namespace nested_array_utilities {
     template<typename TYPE, const size_t SYMM[], const size_t STRICT[]>
     TYPE allocate_strict(const size_t extents[]) {
         using SCALAR = typename strip_ptr<TYPE>::type;
+        constexpr bool hasSymm = (SYMM != nullptr);
+        if constexpr (hasSymm) require_grouped_cells_fit<TYPE, SYMM, STRICT, true>(extents);
         size_t total = count_leaves_strict<TYPE, SYMM, STRICT, 0>(extents, 0);
         SCALAR* pool = blade_pool::alloc<SCALAR>(total > 0 ? total : 1);
         size_t offset = 0;
@@ -967,6 +1024,36 @@ namespace nested_array_utilities {
             if (pool) blade_pool::release(pool, total);
         }
     }
+
+    // SMALL STORAGE (BLADE_STACK_CELLS; the compiler's CodeGenSmallStorage.fs): the cells and row tables of one dense
+    // array of fixed shape, as automatic storage. rows() links the tables and returns what allocate<> returns for that
+    // shape: the row table at rank >= 2, the cells at rank 1. The cells are ONE contiguous block in the pool's order, so
+    // pool_base and every flat reader work unchanged. Uninitialized, as a pool is; never passed to deallocate<>.
+    // BLOCKS is how many arrays of shape N x M.. stand side by side at this level (1 for the declared array).
+    template<typename T, size_t BLOCKS, size_t N, size_t... M>
+    struct blade_fixed_level {
+        using below_t = blade_fixed_level<T, BLOCKS * N, M...>;
+        using ptr = typename below_t::ptr*;
+        below_t below;
+        typename below_t::ptr table[BLOCKS * N];
+        ptr block(size_t k) { return table + k * N; }
+        void link() {
+            below.link();
+            for (size_t i = 0; i < BLOCKS * N; i++) table[i] = below.block(i);
+        }
+    };
+    template<typename T, size_t BLOCKS, size_t N>
+    struct blade_fixed_level<T, BLOCKS, N> {
+        using ptr = T*;
+        T cells[BLOCKS * N];
+        ptr block(size_t k) { return cells + k * N; }
+        void link() {}
+    };
+    template<typename T, size_t... N>
+    struct blade_fixed_cells {
+        blade_fixed_level<T, 1, N...> level;
+        typename blade_fixed_level<T, 1, N...>::ptr rows() { level.link(); return level.block(0); }
+    };
 
     // deallocate_ragged* / deallocate_compound* -- teardown for the NON-dense layouts (CSR-ish ragged, masked-product
     // compound). Pointer-level primitives, deliberately NOT one "free this wrapper" entry point: a Ragged<T> or

@@ -2203,7 +2203,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
               ("mixed_partial_comm", mixedSrc)
               ("comm_licensed_fold", foldSrc)
               ("function_body_scalar_fold_let", fnBodyFoldSrc) ]
-        let outputDir = "./generated_omp_coverage"
+        let outputDir = "./generated_cpp_tests/omp_coverage"
         Directory.CreateDirectory(outputDir) |> ignore
         // Write runtime headers into the output dir so the generated programs'
         // #include "nested_array_utilities.hpp" / "nested_array_types.hpp"
@@ -3498,7 +3498,7 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
         printfn "Skipped: g++ not found (cannot compile the -fopenmp reduction programs)."
         { Block = "OpenMP Reduce"; Passed = 0; Failed = 0; Skipped = 1; FailedNames = [] }
     else
-        let outputDir = "./generated_omp_reduce"
+        let outputDir = "./generated_cpp_tests/omp_reduce"
         Directory.CreateDirectory(outputDir) |> ignore
         CodeGen.deployRuntimeHeaders outputDir
         let forcedThreads = "4"

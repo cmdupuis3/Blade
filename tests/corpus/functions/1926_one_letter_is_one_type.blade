@@ -1,0 +1,45 @@
+// TEST: a letter names one element type: `T` at any rank, `T^0` one cell, `T^k` rank k
+// Gap G1092, the owner's ruling of 2026-12-25. `let s: T` in a body stayed open, and
+// the binding that called it was silently neither computed nor printed.
+function g(x: T^1, y: T) = y
+function at(k: T^0, y: T) = y
+function lift(x: T^1, y: T) = x(0) + y
+function add(k: T^0, y: T) = k + y
+function front(k: T, x: T^1) = reduce(x, (+)) * k
+function total(x: T) -> T^0 = reduce(x, (+))
+function zeroed(x: T^1) = {
+    let s: T = x(1)
+    let r = method_for(x) <@> lambda(a) -> s + a |> compute
+    r
+}
+function shifted(x: T^1) = {
+    let s: T = 0.1
+    method_for(x) <@> lambda(a) -> s + a |> compute
+}
+function corner(a: T^1, b: T^2) -> T^0 = a(0) + b(0, 1)
+let xs: Array<Float64 like Idx<2>> = [2.0, 3.0]
+let m: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let z: Float64 = 5.0
+// a literal takes the width of the letter's cells
+let a = g(xs, 0.1)
+let b = g(xs, m)
+let c = g(xs, xs)
+let d = at(z, xs)
+let e = (lift(xs, z), lift(xs, xs), lift(xs, m))
+let f = (add(0.1, xs), add(z, 0.1))
+let h = (front(0.1, xs), front(xs, xs))
+let i = total(xs)
+let j = (zeroed([2.0, 3.0]), zeroed([2, 3]))
+let k = shifted(xs)
+let l = corner(xs, m)
+// EXPECT: a = 0.1
+// EXPECT: b = [[1.0, 2.0], [3.0, 4.0]]
+// EXPECT: c = [2.0, 3.0]
+// EXPECT: d = [2.0, 3.0]
+// EXPECT: e = (7.0, [4.0, 5.0], [[3.0, 4.0], [5.0, 6.0]])
+// EXPECT: f = ([2.1, 3.1], 5.1)
+// EXPECT: h = (0.5, [10.0, 15.0])
+// EXPECT: i = 5.0
+// EXPECT: j = ([5.0, 6.0], [5, 6])
+// EXPECT: k = [2.1, 3.1]
+// EXPECT: l = 4.0

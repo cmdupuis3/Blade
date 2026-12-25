@@ -1,0 +1,19 @@
+// TEST: A Block On The Line After A Name Is A Statement Of Its Own
+// Gap G1083. The name and the brace on the next line were read as a struct literal,
+// `x { let ..`, and refused (BL1999). A statement ends at its line (formalism 15.1).
+struct Pt { x: Float64, n: Int64 }
+function f(x: Float64) -> Float64 = {
+    let y = x
+    { let z = y * 2.0; z + 1.0 }
+}
+let a = f(3.0)
+let p = Pt {
+    x = 1.0,
+    n = 2
+}
+let b = {
+    let q = p
+    { let r = Pt { n = 5, ..q }; r.x + Float64(r.n) }
+}
+// EXPECT: a = 7.0
+// EXPECT: b = 6.0

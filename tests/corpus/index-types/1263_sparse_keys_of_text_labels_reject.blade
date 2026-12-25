@@ -1,7 +1,0 @@
-// TEST: Text Labels Are Not Sparse Keys (rejects)
-type P = EnumIdx<["a", "b", "c"]>
-let vals: Array<Int64 like Idx<2>> = [7, 9]
-let keys: Array<(Nat<P>, Nat<P>) like Idx<2>> = [("a", "b"), ("c", "a")]
-let S = sparse(vals, keys)
-// ERROR: BL3007
-// ERROR-CONTAINS: Text labels are not sparse keys

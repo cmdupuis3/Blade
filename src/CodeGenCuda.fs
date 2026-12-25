@@ -2536,8 +2536,14 @@ let coIterationGuardLines (ctx: CodeGenContext) (ind: string) (info: ApplyInfo)
                 let trusted =
                     not param0 && not (isParamOperand e.ArrayPosition)
                     && lit0.IsSome && litOf e = lit0
+                // (`row + row`: one array's axis is as long as itself)
+                let itself =
+                    e.DimIndex = e0.DimIndex
+                    && (match List.tryItem e0.ArrayPosition info.Arrays, List.tryItem e.ArrayPosition info.Arrays with
+                        | Some (IRVar (a, _)), Some (IRVar (b, _)) -> a = b
+                        | _ -> false)
                 match e.Virtual with
-                | RealArray when hasExtents e.ArrayPosition && not trusted ->
+                | RealArray when hasExtents e.ArrayPosition && not trusted && not itself ->
                     [ $$"""{{ind}}if ((int64_t)({{e.ArrayName}}.extents[{{e.DimIndex}}]) != {{boundText}}) {"""
                       $"{ind}    std::cerr << \"Blade runtime: co-iteration over '{e0.ArrayName}' and '{e.ArrayName}' needs equal extents on axis {e.DimIndex}, but '{e0.ArrayName}' has \" << {e0.ArrayName}.extents[{e0.DimIndex}] << \" and '{e.ArrayName}' has \" << {e.ArrayName}.extents[{e.DimIndex}] << \" -- the walk is bounded by the first operand, so the shorter one would be read past its end\" << std::endl;"
                       $"{ind}    blade_rt::panic(\"BL8011\", \"co-iteration extent mismatch\", {(declPanicArgs ())});"
@@ -3538,7 +3544,7 @@ let private materializeApplyOperands (ctx: CodeGenContext) (name: string) (ind: 
                                    $"closed-form affine nest ({plan.Levels.Length} level(s): {domainPlanSummary plan}), {plan.Card} cell(s)"
                                    "consumer: map (the fill streams the nest; the materialized array keeps a sparse key view of the same lex order for keyed reads)"
                            | _ -> ())
-                      | IRSparseKeys (SkRuntime (IRVar (kid, _)) as src) ->
+                      | IRSparseKeys (SkRuntime (IRVar (kid, _), _) as src) ->
                           (match Map.tryFind kid tempCtx.VarNames with
                            | Some keysName ->
                                let idxLines = genSparseIndexFromKeys src (Some keysName) ix.Rank ($"{rname}_cidx")

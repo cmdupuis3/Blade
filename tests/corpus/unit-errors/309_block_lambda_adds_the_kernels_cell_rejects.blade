@@ -1,0 +1,11 @@
+// TEST: A Lambda Named In A Kernel Adds The Kernel's Cell To Its Argument (rejects)
+// ERROR: BL3006
+// Gap G1112: 500 meters plus 1 km gave 501.0; a lambda that is called converts nothing.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let s = method_for(d) <@> lambda(w) -> { let k = lambda(y) -> y + w
+  k(h) } |> compute

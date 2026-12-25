@@ -1,0 +1,48 @@
+// TEST: A recursion over small matrices makes no heap block a step
+// G685 and G686, card RV8, plan rules stack-cells and row-dest: a Kalman recursion
+// over 4 states and 3 channels. Each step makes a gain, two products and a
+// covariance, and `advance` is the step of two recursions and called once more.
+// With BLADE_STACK_CELLS=0 every one of them is two or more heap blocks.
+type S = Idx<4>
+type C = Idx<3>
+type Step = Idx<50>
+type V = Array<Float64 like S>
+type W = Array<Float64 like C>
+type P = Array<Float64 like S, S>
+type H = Array<Float64 like C, S>
+type K = Array<Float64 like S, C>
+type G = Array<Float64 like C, C>
+type T3 = Array<Float64 like C, S, S>
+let h: H = [[1.0, 0.0, 0.5, 0.0], [0.0, 1.0, 0.0, 0.5], [0.25, 0.25, 0.25, 0.25]]
+function start() -> P = (range<S, S> <@> lambda(i, j) -> if Int64(i) == Int64(j) then Float64(1.0) else Float64(0.125)) |> compute
+function cross(p: P) -> K = (range<S, C> <@> lambda(i, c) -> prodsum(p(i), h(c))) |> compute
+function gain(p: P) -> K = {
+    let ph = cross(p)
+    let sm = (range<C, C> <@> lambda(a, b) -> reduce(range<S> <@> lambda(s) -> h(a, s) * ph(s, b), (+)) + (if Int64(a) == Int64(b) then Float64(0.5) else Float64(0.0))) |> compute
+    let d = (range<C> <@> lambda(a) -> 1.0 / sm(a, a)) |> compute
+    (range<S, C> <@> lambda(i, c) -> ph(i, c) * d(c)) |> compute
+}
+function advance(p: P) -> P = {
+    let k = gain(p)
+    let ph = cross(p)
+    let stack3 = (range<C, S, S> <@> lambda(c, i, j) -> k(i, c) * ph(j, c)) |> compute
+    (range<S, S> <@> lambda(i, j) -> p(i, j) * 0.9 - 0.2 * (stack3((0 : C), i, j) + stack3((1 : C), i, j)) + (if Int64(i) == Int64(j) then Float64(0.05) else Float64(0.0))) |> compute
+}
+function trace(p: P) -> Float64 = p((0 : S), (0 : S)) + p((1 : S), (1 : S)) + p((2 : S), (2 : S)) + p((3 : S), (3 : S))
+function run() -> Float64 = {
+    let rec p: Array<Float64 like Step, S, S> =
+        match p with
+        | zero -> zero
+        | zero :: t -> zero :: start()
+        | prefix :: t -> prefix :: advance(prefix(t - 1))
+    let rec q: Array<Float64 like Step, S, S> =
+        match q with
+        | zero -> zero
+        | zero :: t -> zero :: start()
+        | prefix :: t -> prefix :: advance(prefix(t - 1) + 0.01)
+    trace(p((49 : Step))) + trace(q((49 : Step)))
+}
+let r = run()
+let one = trace(advance(start()))
+// EXPECT: r = 3.24492783041379
+// EXPECT: one = 3.46083333333333

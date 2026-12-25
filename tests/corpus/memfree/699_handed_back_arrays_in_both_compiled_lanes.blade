@@ -1,0 +1,40 @@
+// TEST: Memfree Handed Back Arrays In Both Compiled Lanes
+// Gap G964: 673 and 681 in the forms the LLVM lane compiles itself: a call that hands a parameter (whole, or a row
+// of it) back or makes an array, its argument a parameter's or the function's own, dense and keyed. The owned-move
+// test counts the blocks left at 40 and at 4 trips in both lanes.
+type Trips = Idx<40>
+type J = Idx<3>
+type M = Idx<2>
+type J4 = Idx<4>
+type A = Array<Float64 like J>
+type AA = Array<Float64 like M, J>
+static struct Cells { p: Nat<J>, k: Nat<J4> } where k >= p
+type Keyed = Array<Int64 like Cells>
+function make(s: Int64) -> Keyed = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * Int64(k) + s |> compute
+function keyed(k: Int64, a: mut Keyed) -> Keyed = if k > 1 then a else make(5)
+function halved(x: A) -> A = x * 0.5 |> compute
+function pick(k: Int64, x: mut A) -> A = if k > 1 then x else halved(x)
+function row(k: Int64, m: mut AA) -> A = if k > 1 then m(1) else halved(m(0))
+function own(k: Int64) -> A = { let mut x = halved([1.0, 2.0, Float64(k)])
+    pick(k, x) }
+function own_or_other(k: Int64) -> A = { let mut x = halved([1.0, 2.0, Float64(k)])
+    let b = halved(x)
+    if k > 2 then b else pick(k, x) }
+function own_keys(k: Int64) -> Keyed = { let mut x: Keyed = make(1)
+    keyed(k, x) }
+function step(k: Int64) -> Float64 = {
+    let mut x = halved([1.0, 2.0, Float64(k)])
+    let mut m: AA = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    let mut y: Keyed = make(1)
+    let a = pick(k, x)
+    let b = row(k, m)
+    let c = keyed(k, y)
+    let d = own(k)
+    let e = own_or_other(k)
+    let f = own_keys(k)
+    a(1) + b(1) + Float64(c((1, 1))) + d(0) + e(2) + Float64(f((1, 2))) + x(0) + m(1, 0)
+}
+let each = [step(0), step(1), step(2), step(3)]
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> step(k % 4), (+))
+// EXPECT: each = [19.25, 19.5, 17.0, 16.75]
+// EXPECT: total = 725.0

@@ -403,6 +403,9 @@ let privateMirror =
 let shortFolds =
     gateOn "BLADE_SHORT_FOLDS" []
         "Short folds: a dot-class fold of a known length below two vectors is an inline chain, not a call of the lane routine."
+let stackCells =
+    gateOn "BLADE_STACK_CELLS" []
+        "Small storage: an array of fixed shape, at most 64 cells, that one scope makes and frees lives in the frame, and a call's result is written there."
 let ownedMove =
     gateOn "BLADE_OWNED_MOVE" []
         "The owned move: a whole-array reassignment of an owning binding frees its previous pool and takes the new one."
@@ -482,9 +485,9 @@ let fpContract =
 
 let gccPermGuard =
     knob "BLADE_GCC_PERM_GUARD" Policy [ Compiler ] "on with g++ 15 and later"
-        [ v "off / 0" "the forwprop pass stays on: no flag, and no pragma in the runtime header" ]
+        [ v "off / 0" "neither guard: no flag, and no pragma in the runtime header" ]
         Cleared EnvOnly true
-        "Turns off the forwprop pass of g++ 15 and 16, which compiles two adjacent butterflies wrongly."
+        "Guards against two faults of g++ that give wrong values: no forwprop pass (15 and later), -ffp-contract=on for fast (15.0 to 15.2)."
 
 // ---- paths, printing, records ----
 let stdlib =
@@ -732,7 +735,7 @@ let all : Knob list =
       keyedProjection; transposeElide; callElide; recompute; recFront; recWindow; groupView
       groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; modeProductDest; haloCache
       foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; gemmTile; syrkTile; antisymTile; simplexTile; tileTune
-      orbitFold; domainDiagonal; foldLanes; shortFolds; foldRowSlots; orbitScatter; orbitPull
+      orbitFold; domainDiagonal; foldLanes; shortFolds; stackCells; foldRowSlots; orbitScatter; orbitPull
       orbitActions; joinThreads; march; fpContract; gccPermGuard; stdlib; printSelection; printForm; printBits
       tileCache; tileCacheVerbose; runRecord; poolRetain; ownedMove; workspaceCensus
       privateSpool; llvm; llvmClang; exeCache; pch; toolchainFile; perfCounters

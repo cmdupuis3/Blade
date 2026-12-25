@@ -1,0 +1,8 @@
+// TEST: Stage Arm Of An Array If In A Function Body
+// Gap G590: a computed `<$>` stage as such an arm, as 161. BL7004, then BL6002; it runs since G1058.
+let cf: Array<Float64 like Idx<3>> = [1.5, 0.0, -2.0]
+let cf2: Array<Float64 like Idx<3>> = [9.0, 4.0, 3.0]
+function dbl(z: Float64) -> Float64 = z * 2.0
+function f(p: Bool) -> Array<Float64 like Idx<3>> = if p then dbl <$> (cf <|> cf2) |> compute else cf2
+let r = f(true)
+// EXPECT: r = [3.0, 8.0, -4.0]

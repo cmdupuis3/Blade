@@ -1,0 +1,11 @@
+// TEST: A Bare Argument Adopts The Unit It Meets (rejects)
+// ERROR: BL3006
+// Gap G949: the sum was a bare number, which the annotation took.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let t: Float64<second> = 1.5
+function add(x, y) = x + y
+let s: Float64<second> = add(2.0, q)

@@ -1,0 +1,5 @@
+// TEST: A static array is subscripted with parentheses (rejects)
+// ERROR: BL3035
+// Gap G865: while it was a tuple, `arr[0]` read a cell and `arr(0)` was refused.
+let static arr = [1, 2, 3]
+let a = arr[0]

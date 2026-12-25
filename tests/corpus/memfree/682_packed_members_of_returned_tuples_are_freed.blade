@@ -1,0 +1,33 @@
+// TEST: Memfree Packed Members Of Returned Tuples Are Freed
+// Gap G980: a tuple or a struct with a symmetric array the function made. The caller frees the packed pool by the
+// layout its own allocation had. Also a packed array as the argument of a call.
+type Trips = Idx<40>
+type J = Idx<3>
+type A = Array<Float64 like J>
+type S = Array<Float64 like SymIdx<2, J>>
+struct Box { v: S, s: Float64 }
+let u: A = [1.0, 2.0, 3.0]
+function prod2(a: T^0, b: T^0) where comm(a, b) = a * b
+function sym(k: Float64) = { let w = u + k |> compute; method_for(w, w) <@> prod2 |> compute }
+function by_call(k: Float64) = (sym(k), k)
+function by_name(k: Float64) = { let p = sym(k); (p, k) }
+function by_map(k: Float64) = { let w = u + k |> compute; (method_for(w, w) <@> prod2 |> compute, k) }
+function in_struct(k: Float64) -> Box = Box { v = sym(k), s = k }
+function handed_on(k: Float64) = by_call(k)
+function taken(k: Float64) = { let (p, s) = by_call(k); (s, p) }
+function two(k: Float64) = (sym(k), sym(k + 1.0))
+function tot(p: S) -> Float64 = reduce(p, (+), axes = 2)
+function step(k: Float64) -> Float64 = {
+    let (a, b) = by_call(k)
+    let (c, d) = by_name(k)
+    let (e, f) = by_map(k)
+    let g = in_struct(k)
+    let (h, i) = handed_on(k)
+    let (j, l) = taken(k)
+    let (m, n) = two(k)
+    a(0, 1) + b + reduce(c, (+), axes = 2) + d + e(2, 1) + f + g.v(0, 0) + g.s + h(1, 1) + i + j + l(0, 2) + m(0, 0) + n(1, 0) + tot(sym(k)) + tot(a)
+}
+let each = [step(0.0), step(1.0)]
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> step(Float64(k % 4)), (+))
+// EXPECT: each = [131.0, 304.0]
+// EXPECT: total = 18340.0

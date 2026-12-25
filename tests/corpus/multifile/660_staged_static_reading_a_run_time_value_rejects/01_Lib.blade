@@ -1,0 +1,5 @@
+// TEST: An imported static tuple of functions that reads a run-time value of its module (rejects)
+// MODULE: Lib
+module Lib
+let k = 3.0
+let static kernels = (lambda(x) -> x + 1.0, lambda(x) -> x * k)

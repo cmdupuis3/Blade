@@ -12,6 +12,10 @@ type StaticValue =
     | SVString of string
     | SVUnit
     | SVTuple of StaticValue list
+    /// The value of an array: its cells, a row being an array again. `length`, a spec table and
+    /// the other readers that only want the members take either (`SVCells`); `rank`, `a(i)` and
+    /// the type of the static do not.
+    | SVArray of StaticValue list
     /// A folded struct literal: the type name plus (field, value) pairs in
     /// DECLARATION order (when the struct registry is in scope). Keeping
     /// the name and field names lets splice-back emit a designated struct
@@ -37,6 +41,13 @@ type StaticValue =
     /// widths it never leaves the evaluator in a VALUE (`normalizeStatic` drops
     /// it); the unit survives in `StaticEnv.Quantities`.
     | SVQuantity of StaticValue * Blade.Types.UnitSig
+
+/// The members of a folded tuple or array.
+[<return: Struct>]
+let (|SVCells|_|) (v: StaticValue) : StaticValue list voption =
+    match v with
+    | SVTuple vs | SVArray vs -> ValueSome vs
+    | _ -> ValueNone
 
 /// A static function definition (unevaluated -- applied during evaluation)
 type StaticFuncDef = {
@@ -145,6 +156,9 @@ type StaticEnv = {
     /// argument the program was applied to, so a `let static` read may
     /// fold its payload at compile time.
     ProviderRoots: Map<string, string * string>
+    /// `import ml as m`: the alias of each module imported whole -> its name. A size
+    /// the `ml` layer registers (`m.total_dim(S)`) folds under it at every stage.
+    DomainAliases: Map<string, string>
     /// Constrained-struct registry for fold-time conjunct checks. Empty in
     /// contexts that never fold user struct literals (angle-bracket args).
     Structs: Map<string, StructStaticInfo>
@@ -161,8 +175,8 @@ type StaticEnv = {
     /// outside `resolveStatics` (a consumer that rebuilds an env from folded
     /// values sees the wide spelling of the same value).
     Widths: Map<string, Blade.Types.ElemType>
-    /// The module's statics whose value carries a unit, by name, with it: read
-    /// back as `Widths` reads a width.
+    /// The module's statics whose value carries a unit, or members or fields of a
+    /// narrow width, by name, as they were folded: read back as `Widths` reads a width.
     Quantities: Map<string, StaticValue>
     /// Names bound inside the fold (a parameter, a local, a pattern's variable):
     /// their value in `Values` is the whole value, and nothing recorded for a
@@ -211,7 +225,7 @@ and StaticTypeReader = {
 /// An environment that knows no name (a literal-only expression needs none).
 let emptyStaticEnv () : StaticEnv =
     { Values = Map.empty; Globals = Map.empty; Functions = Map.empty; Homes = Map.empty
-      CalledFunctions = ref Set.empty; ProviderRoots = Map.empty
+      CalledFunctions = ref Set.empty; ProviderRoots = Map.empty; DomainAliases = Map.empty
       Structs = Map.empty; Segments = Map.empty; Widths = Map.empty
       Quantities = Map.empty; Locals = Set.empty; Units = Map.empty; Aliases = Map.empty; UnitTarget = None
       RuntimeLocals = Map.empty; LocalTypes = Map.empty; InCallee = false; TypeReads = None; Unsettled = Set.empty }
@@ -226,6 +240,7 @@ let rec normalizeStatic (v: StaticValue) : StaticValue =
     | SVNat64 n when n <= uint64 System.Int64.MaxValue -> SVInt (int64 n)
     | SVQuantity (x, _) -> normalizeStatic x
     | SVTuple vs -> SVTuple (vs |> List.map normalizeStatic)
+    | SVArray vs -> SVArray (vs |> List.map normalizeStatic)
     | SVStruct (n, fs) -> SVStruct (n, fs |> List.map (fun (k, x) -> (k, normalizeStatic x)))
     | other -> other
 
@@ -256,9 +271,23 @@ let private unsignedValue (et: Blade.Types.ElemType) (n: bigint) : StaticValue =
 let rec carriesUnit (v: StaticValue) : bool =
     match v with
     | SVQuantity _ -> true
-    | SVTuple vs -> vs |> List.exists carriesUnit
+    | SVCells vs -> vs |> List.exists carriesUnit
     | SVStruct (_, fs) -> fs |> List.exists (snd >> carriesUnit)
     | _ -> false
+
+let rec holdsArray (v: StaticValue) : bool =
+    match v with
+    | SVArray _ -> true
+    | SVTuple vs -> vs |> List.exists holdsArray
+    | SVStruct (_, fs) -> fs |> List.exists (snd >> holdsArray)
+    | _ -> false
+
+/// Does the plain spelling of `v` (`normalizeStatic`) drop something a later read needs: a unit,
+/// or the width of a member or a field? (A scalar's own width goes to `StaticEnv.Widths`.)
+let private losesParts (v: StaticValue) : bool =
+    match v with
+    | SVCells _ | SVStruct _ -> normalizeStatic v <> v
+    | _ -> carriesUnit v
 
 /// A folded number and its unit.
 let private quantityParts (v: StaticValue) : StaticValue * Blade.Types.UnitSig option =
@@ -963,18 +992,20 @@ let private leavesWidth (op: BinOp) (lv: StaticValue) (rv: StaticValue) : bool =
 
 /// A static's value read by name, at the width `Widths` and with the unit
 /// `Quantities` record for it.
-let atRecordedWidth (env: StaticEnv) (name: string) (v: StaticValue) : StaticValue =
-    if env.Locals.Contains name then v else
-    match Map.tryFind name env.Quantities with
-    // (A reader that rebinds a name itself is answered by its own value.)
-    | Some q when normalizeStatic q = normalizeStatic v -> q
-    | _ ->
-    match Map.tryFind name env.Widths, v with
+let atWidth (width: Blade.Types.ElemType option) (v: StaticValue) : StaticValue =
+    match width, v with
     | Some Blade.Types.ETFloat32, SVFloat f -> SVFloat32 (float32 f)
     | Some Blade.Types.ETInt32, SVInt n -> SVInt32 (int32 n)
     | Some Blade.Types.ETNat32, SVInt n -> SVNat32 (uint32 n)
     | Some Blade.Types.ETNat64, SVInt n -> SVNat64 (uint64 n)
     | _ -> v
+
+let atRecordedWidth (env: StaticEnv) (name: string) (v: StaticValue) : StaticValue =
+    if env.Locals.Contains name then v else
+    match Map.tryFind name env.Quantities with
+    // (A reader that rebinds a name itself is answered by its own value.)
+    | Some q when normalizeStatic q = normalizeStatic v -> q
+    | _ -> atWidth (Map.tryFind name env.Widths) v
 
 /// Bind a name inside the fold.
 let private bindLocal (name: string) (v: StaticValue) (env: StaticEnv) : StaticEnv =
@@ -990,7 +1021,7 @@ let private bindRuntimeLocal (name: string) (facts: RuntimeFacts) (env: StaticEn
 /// does not say it.
 let private withTypeOf (scope: StaticEnv) (name: string) (v: StaticValue) (e: Expr) (env: StaticEnv) : StaticEnv =
     match v, scope.TypeReads with
-    | SVTuple _, Some reads ->
+    | SVCells _, Some reads ->
         (match reads.Argument scope e with
          | Ok facts -> { env with LocalTypes = Map.add name facts.Type env.LocalTypes }
          | Error _ -> env)
@@ -1074,9 +1105,14 @@ let private convertMagnitude (src: Blade.Types.UnitSig) (dst: Blade.Types.UnitSi
 /// A value under a written type: converted to its magnitude, given its unit when
 /// it has none, and stripped by a type that names no unit.
 let private meetAnnotation (env: StaticEnv) (annot: TypeExpr option) (v: StaticValue) : StaticValue =
-    let rec meet (t: TypeExpr) (v: StaticValue) =
+    let rec meetIn (seen: Set<string>) (t: TypeExpr) (v: StaticValue) =
+        let meet = meetIn seen
         match t, v with
         | TyTuple ts, SVTuple vs when ts.Length = vs.Length -> SVTuple (List.map2 meet ts vs)
+        | TyArray (element, _), SVArray vs ->
+            let rec cells v = match v with SVArray vs -> SVArray (List.map cells vs) | v -> meet element v
+            SVArray (List.map cells vs)
+        | TyNamed (n, []), SVArray _ when env.Aliases.ContainsKey n && not (Set.contains n seen) -> meetIn (Set.add n seen) env.Aliases[n] v
         | _ ->
             let x, u = quantityParts v
             match writtenUnit env 32 t, u with
@@ -1088,7 +1124,7 @@ let private meetAnnotation (env: StaticEnv) (annot: TypeExpr option) (v: StaticV
                  | Some x' -> withUnit (Some dst) x'
                  | None -> v)
     match annot with
-    | Some t -> meet t v
+    | Some t -> meetIn Set.empty t v
     | None -> v
 
 /// A pure number from one that may carry a magnitude (a percentage, km / meter).
@@ -1113,6 +1149,21 @@ let private refuseMisfit (fw: Blade.Types.ElemType) (iw: Blade.Types.ElemType) (
     match literalMisfitLeaf fw iw e with
     | Some (sp, et, text) -> raise (LiteralMisfit (sp, et, text))
     | None -> ()
+
+/// The registered name of a domain's static function (`ml`'s sizes, MLStatics.statName).
+let private domainStatic (env: StaticEnv) (alias: string) (op: string) : string option =
+    Map.tryFind alias env.DomainAliases
+    |> Option.map (fun domain -> $"__{domain}_stat_{op}")
+    |> Option.filter externalBuiltins.ContainsKey
+
+/// The widths a literal-only expression folds at under a declared `w`: `w` in its own class, the
+/// default in the other.
+let private litWidthsUnder (w: Blade.Types.ElemType) (e: Expr) : Blade.Types.ElemType * Blade.Types.ElemType =
+    let fw0, iw0 = litDefaultWidths e
+    match w with
+    | Blade.Types.ETFloat32 | Blade.Types.ETFloat64 -> w, iw0
+    | Blade.Types.ETInt32 | Blade.Types.ETInt64 | Blade.Types.ETNat32 | Blade.Types.ETNat64 -> fw0, w
+    | _ -> fw0, iw0
 
 /// The evaluator proper. `depth` is the nesting level of THIS node; every
 /// child is visited at `depth + 1`, and every visit costs one step out of
@@ -1169,6 +1220,7 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
                 evalCore env fuel (depth + 1) tuple |> Result.bind (function
                     | SVTuple vs when k >= 0 && k < vs.Length -> Ok vs[k]
                     | SVTuple vs -> Error $"Static evaluation: member {k} of a tuple of {vs.Length}"
+                    | SVArray _ -> Error "Static evaluation: an array is subscripted with parentheses: write `a(i)`. Square brackets `t[k]` read a component of a tuple"
                     | _ -> Error "Static evaluation: `[]` reads a member of a tuple")
             | _ -> Error "Static evaluation: a tuple's member is named by an integer")
 
@@ -1282,9 +1334,7 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
         let target = castTarget cast
         let operand =
             if isLitOnly arg then
-                let (fw0, iw0) = litDefaultWidths arg
-                let fw = match target with Blade.Types.ETFloat32 | Blade.Types.ETFloat64 -> target | _ -> fw0
-                let iw = match target with Blade.Types.ETInt32 | Blade.Types.ETInt64 | Blade.Types.ETNat32 | Blade.Types.ETNat64 -> target | _ -> iw0
+                let fw, iw = litWidthsUnder target arg
                 evalLitTree env fuel (depth + 1) fw iw arg
             else evalCore env fuel (depth + 1) arg
         operand |> Result.bind (fun v ->
@@ -1296,6 +1346,9 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
                      when (staticMisfitMessage target v "").IsSome -> fuel.Wrapped <- true
              | _ -> ())
             convertStatic target v |> Result.map (withUnit u))
+    // `a(i, j)`: an array is a function of its indices.
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar name } as head, args) when namesArray env name ->
+        evalCore env fuel (depth + 1) head |> Result.bind (evalSubscript env fuel depth args)
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar fname }, args) ->
         match Map.tryFind fname env.Functions with
         | Some funcDef ->
@@ -1311,9 +1364,7 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
             let evalArg (i: int) (a: Expr) =
                 match declaredOrNatWithUnit declEnv (List.tryItem i funcDef.ParamWidths |> Option.flatten) (List.tryItem i funcDef.ParamTypes |> Option.flatten) with
                 | Some w when isLitOnly a ->
-                    let (fw0, iw0) = litDefaultWidths a
-                    let fw = match w with Blade.Types.ETFloat32 | Blade.Types.ETFloat64 -> w | _ -> fw0
-                    let iw = match w with Blade.Types.ETInt32 | Blade.Types.ETInt64 | Blade.Types.ETNat32 | Blade.Types.ETNat64 -> w | _ -> iw0
+                    let fw, iw = litWidthsUnder w a
                     refuseMisfit fw iw a
                     evalLitTree env fuel (depth + 1) fw iw a
                 | Some w ->
@@ -1321,7 +1372,7 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
                     |> Result.map (fun v ->
                         let x, u = quantityParts v
                         withUnit u (adaptToDeclared w x a.Span $"argument {i + 1} of '{fname}'"))
-                | None -> evalCore env fuel (depth + 1) a
+                | None -> evalUnderAggregate env fuel (depth + 1) (List.tryItem i funcDef.ParamTypes |> Option.flatten) a
             let evalArg i a =
                 evalArg i a |> Result.map (meetAnnotation declEnv (List.tryItem i funcDef.ParamTypes |> Option.flatten))
             let bounded (who: string) (t: TypeExpr option) (v: StaticValue) =
@@ -1424,16 +1475,14 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
                             | ExprKind.ExprBlock _ -> evalCore bodyEnv fuel (depth + 1) (statementsOnly funcDef.Body) |> Result.map ignore
                             | _ -> Ok ()
                         pre |> Result.bind (fun () ->
-                            let (fw0, iw0) = litDefaultWidths re
-                            let fw = match w with Blade.Types.ETFloat32 | Blade.Types.ETFloat64 -> w | _ -> fw0
-                            let iw = match w with Blade.Types.ETInt32 | Blade.Types.ETInt64 | Blade.Types.ETNat32 | Blade.Types.ETNat64 -> w | _ -> iw0
+                            let fw, iw = litWidthsUnder w re
                             refuseMisfit fw iw re
                             evalLitTree bodyEnv fuel (depth + 1) fw iw re
                             |> Result.map (meetAnnotation declEnv funcDef.RetType)
                             |> Result.bind (bounded "the return value" funcDef.RetType))
                         |> answered
                     | _ ->
-                    evalCore bodyEnv fuel (depth + 1) funcDef.Body
+                    evalUnderAggregate bodyEnv fuel (depth + 1) funcDef.RetType funcDef.Body
                     |> Result.map (fun v ->
                         (match retWidth with
                          | Some w ->
@@ -1453,6 +1502,11 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
             when Map.containsKey $"{alias}.{f}" env.Functions ->
         evalCore env fuel depth { expr with Kind = ExprKind.ExprApp ({ head with Kind = ExprKind.ExprVar $"{alias}.{f}" }, args) }
 
+    // `m.total_dim(S)` over `import ml as m`.
+    | ExprKind.ExprApp ({ Kind = ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, op) }, args)
+            when not (env.Locals.Contains alias) && (domainStatic env alias op).IsSome ->
+        evalBuiltin env fuel depth (domainStatic env alias op).Value args
+
     // Provider payload fold: `alias.read(root.vars.A)` where root is a
     // provider-backed binding (env.ProviderRoots). The registered reader
     // pulls the data through the provider at compile time -- the same
@@ -1462,6 +1516,9 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
     // with foldProviderRead's steering error.
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprField ({ Kind = ExprKind.ExprVar _alias }, "read") }, [inner]) ->
         foldProviderRead env inner
+
+    | ExprKind.ExprApp (({ Kind = (ExprKind.ExprApp _ | ExprKind.ExprField _ | ExprKind.ExprArrayLit _ | ExprKind.ExprTupleIndex _) } as head), args) ->
+        evalCore env fuel (depth + 1) head |> Result.bind (evalSubscript env fuel depth args)
 
     | ExprKind.ExprApp _ ->
         // Non-variable function position -- try evaluating
@@ -1478,7 +1535,7 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
         evalArgs env fuel depth es |> Result.map SVTuple
 
     | ExprKind.ExprArrayLit es ->
-        evalArgs env fuel depth es |> Result.map SVTuple  // static arrays as tuples
+        evalArrayLit env fuel depth None es
 
     | ExprKind.ExprLet (binding, body) ->
         evalBinding env fuel depth binding |> Result.bind (fun env' ->
@@ -1532,13 +1589,28 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
             | Some msg -> raise (StaticValueMisfit (sp, msg))
             | None -> ()
         let providedR =
-            fields |> List.map (fun (fn, e) -> evalCore env fuel (depth + 1) e |> Result.map (fun v ->
-                checkField fn v e.Span
-                // The field's declared type says its unit.
+            fields |> List.map (fun (fn, e) ->
                 let declared =
                     Map.tryFind name env.Structs
                     |> Option.bind (fun info -> info.FieldDecls |> List.tryFind (fun d -> d.Name = fn))
-                (fn, meetAnnotation env (declared |> Option.map _.Type) v)))
+                    |> Option.map _.Type
+                // A literal takes the width its field declares (`x: Float64` holds the double
+                // nearest 0.1); one that does not fit is `checkField`'s to refuse. An unsigned
+                // field is read by the struct's clause, which has its own rule (gap G827).
+                let fits w =
+                    let fw, iw = litWidthsUnder w e
+                    isLitOnly e && (literalMisfitLeaf fw iw e).IsNone
+                let folded =
+                    match declared, declaredWidth env.Aliases declared with
+                    | Some t, Some (Blade.Types.ETFloat32 | Blade.Types.ETFloat64 | Blade.Types.ETInt32 | Blade.Types.ETInt64 as w)
+                            when fits w ->
+                        evalMember env fuel (depth + 1) t e
+                    | Some _, None -> evalUnderAggregate env fuel (depth + 1) declared e
+                    | _ -> evalCore env fuel (depth + 1) e
+                folded |> Result.map (fun v ->
+                    checkField fn v e.Span
+                    // The field's declared type says its unit.
+                    (fn, meetAnnotation env declared v)))
             |> List.fold (fun acc r ->
                 acc |> Result.bind (fun xs -> r |> Result.map (fun x -> xs @ [x]))) (Ok [])
         let fieldValsR =
@@ -1556,7 +1628,7 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
                                 let inherited =
                                     bfields |> List.filter (fun (fn, _) -> not (List.contains fn providedNames))
                                 Ok (provided @ inherited)
-                            | SVTuple bvals when bvals.Length = info.Fields.Length ->
+                            | SVCells bvals when bvals.Length = info.Fields.Length ->
                                 let providedNames = provided |> List.map fst
                                 let inherited =
                                     List.zip info.Fields bvals
@@ -1606,6 +1678,64 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
 
     | _ ->
         Error "Static evaluation: unsupported expression form"
+
+/// The cells of an array literal. They share one width per class, as the literal of a run-time
+/// array does: a literal-only cell takes the width of the computed ones beside it, or the widest
+/// default among them (`[1, 3000000000]` is Int64 throughout).
+/// Under a written array type its element says the width and the unit.
+and private evalArrayLit (env: StaticEnv) (fuel: Fuel) (depth: int) (element: TypeExpr option) (cells: Expr list) : Result<StaticValue, string> =
+    let declared = declaredOrNatWithUnit env (declaredWidth env.Aliases element) element
+    let rec leavesOf (e: Expr) =
+        match e.Kind with
+        | ExprKind.ExprArrayLit es -> es |> List.collect leavesOf
+        | _ -> [ e ]
+    let literal, computed = cells |> List.collect leavesOf |> List.partition isLitOnly
+    let widest (wide: Blade.Types.ElemType) (narrow: Blade.Types.ElemType) ws = if List.contains wide ws then wide else narrow
+    computed |> List.map (evalUnder env fuel (depth + 1) element) |> seqResults |> Result.bind (fun known ->
+        let fixedWidth pick = known |> List.tryPick (quantityParts >> fst >> pick)
+        let defaults = literal |> List.map litDefaultWidths
+        let fw =
+            (match declared with Some (Blade.Types.ETFloat32 | Blade.Types.ETFloat64) -> declared | _ -> None)
+            |> Option.orElseWith (fun () -> fixedWidth (function SVFloat _ -> Some Blade.Types.ETFloat64 | SVFloat32 _ -> Some Blade.Types.ETFloat32 | _ -> None))
+            |> Option.defaultWith (fun () -> defaults |> List.map fst |> widest Blade.Types.ETFloat64 Blade.Types.ETFloat32)
+        let iw =
+            (match declared with Some (Blade.Types.ETInt32 | Blade.Types.ETInt64 | Blade.Types.ETNat32 | Blade.Types.ETNat64) -> declared | _ -> None)
+            |> Option.orElseWith (fun () -> fixedWidth (fun v -> match v with SVInt _ -> Some Blade.Types.ETInt64 | SVInt32 _ -> Some Blade.Types.ETInt32 | v -> unsignedOf v))
+            |> Option.defaultWith (fun () -> defaults |> List.map snd |> widest Blade.Types.ETInt64 Blade.Types.ETInt32)
+        // (the computed cells are known: each is taken back in its place)
+        let mutable left = known
+        let rec build (e: Expr) =
+            match e.Kind with
+            | ExprKind.ExprArrayLit es -> es |> List.map build |> seqResults |> Result.map SVArray
+            | _ when isLitOnly e ->
+                refuseMisfit fw iw e
+                evalLitTree env fuel (depth + 1) fw iw e |> Result.map (meetAnnotation env element)
+            | _ ->
+                let v = left.Head
+                left <- left.Tail
+                Ok (meetAnnotation env element v)
+        cells |> List.map build |> seqResults |> Result.map SVArray)
+
+/// Is `name` an array the fold has? A local hides a function of its name.
+and private namesArray (env: StaticEnv) (name: string) : bool =
+    match Map.tryFind name env.Values with
+    | Some (SVArray _) -> env.Locals.Contains name || not (env.Functions.ContainsKey name)
+    | _ -> false
+
+/// `a(i, j)` over a folded array: a cell, or a row where fewer indices are given.
+and private evalSubscript (env: StaticEnv) (fuel: Fuel) (depth: int) (indices: Expr list) (value: StaticValue) : Result<StaticValue, string> =
+    evalArgs env fuel depth indices |> Result.bind (fun at ->
+        let rec go (v: StaticValue) (at: StaticValue list) =
+            match v, at with
+            | _, [] -> Ok v
+            | SVArray cells, i :: rest ->
+                (match integerOf (fst (quantityParts i)) with
+                 | Some k when k.Sign >= 0 && k < bigint cells.Length -> go cells[int k] rest
+                 | Some k -> Error $"Static evaluation: index {k} is outside an axis of length {cells.Length}"
+                 | None -> Error "Static evaluation: an array is indexed by an integer")
+            | SVTuple _, _ -> Error "Static evaluation: a tuple's component is read with square brackets: write `t[k]`"
+            | _ -> Error "Static evaluation: this value takes no index"
+        go value at)
 
 /// A read of a type, if the checker is there to answer it.
 and private readType (env: StaticEnv) (read: StaticTypeReader -> Result<StaticValue, string>) : Result<StaticValue, string> =
@@ -1657,6 +1787,15 @@ and private boundViolated env fuel depth (annot: TypeExpr option) (v: StaticValu
 /// TypeCheckInfer.checkScaledValue, so an additive one converts its operands
 /// straight to the annotation's magnitude.
 and private evalUnder env fuel depth (annot: TypeExpr option) (e: Expr) : Result<StaticValue, string> =
+    let rec written n (t: TypeExpr) =
+        match t with
+        | TyNamed (a, []) when n > 0 && env.Aliases.ContainsKey a -> written (n - 1) env.Aliases[a]
+        | _ -> t
+    match annot |> Option.map (written 32), e.Kind with
+    | Some (TyArray (element, _)), ExprKind.ExprArrayLit cells -> evalArrayLit env fuel depth (Some element) cells
+    | Some (TyTuple ts), ExprKind.ExprTuple es when ts.Length = es.Length ->
+        List.map2 (evalMember env fuel (depth + 1)) ts es |> seqResults |> Result.map SVTuple
+    | _ ->
     match annot |> Option.map (writtenUnit env 32) with
     | Some (WuUnit dst) ->
         // TAILCALLS-OFF: grows with the depth of nested branches; guarded by StackGuard.
@@ -1670,6 +1809,21 @@ and private evalUnder env fuel depth (annot: TypeExpr option) (e: Expr) : Result
                  | _ -> Error "Static evaluation: if condition must be Bool")
          | _ -> evalCore { env with UnitTarget = Some dst } fuel depth e |> Result.map (meetAnnotation env annot))
     | _ -> evalCore env fuel depth e |> Result.map (meetAnnotation env annot)
+
+/// An array or tuple literal under the type a signature writes for it; any other expression as it is.
+and private evalUnderAggregate env fuel depth (t: TypeExpr option) (e: Expr) : Result<StaticValue, string> =
+    match t, e.Kind with
+    | Some _, (ExprKind.ExprArrayLit _ | ExprKind.ExprTuple _) -> evalUnder env fuel depth t e
+    | _ -> evalCore env fuel depth e
+
+/// A component under the type written for it: a literal-only one takes its width.
+and private evalMember env fuel depth (t: TypeExpr) (e: Expr) : Result<StaticValue, string> =
+    match declaredOrNatWithUnit env (declaredWidth env.Aliases (Some t)) (Some t) with
+    | Some w when isLitOnly e ->
+        let fw, iw = litWidthsUnder w e
+        refuseMisfit fw iw e
+        evalLitTree env fuel depth fw iw e |> Result.map (meetAnnotation env (Some t))
+    | _ -> evalUnder env fuel depth (Some t) e
 
 /// A binary operation on numbers that may carry units (the checker's
 /// TypeCheckInferUnits.unitRulesForOp, with the conversions its seams insert);
@@ -1774,7 +1928,7 @@ and bindPattern (env: StaticEnv) (pat: Pattern) (value: StaticValue) : StaticEnv
     | PatternKind.PatVar name -> bindLocal name value env
     | PatternKind.PatTuple pats ->
         match value with
-        | SVTuple vs when vs.Length = pats.Length ->
+        | SVCells vs when vs.Length = pats.Length ->
             (pats, vs) ||> List.zip |> List.fold (fun e (p, v) -> bindPattern e p v) env
         // Positional destructure of a folded struct -- the pre-SVStruct
         // behavior (structs folded as bare tuples), kept for compatibility.
@@ -1833,7 +1987,7 @@ and tryMatchPattern (value: StaticValue) (pat: Pattern) : (string * StaticValue)
     | PatternKind.PatTuple pats ->
         let elems =
             match value with
-            | SVTuple vs -> Some vs
+            | SVCells vs -> Some vs
             // Positional match against a folded struct (pre-SVStruct compat).
             | SVStruct (_, fs) -> Some (fs |> List.map snd)
             | _ -> None
@@ -1990,11 +2144,11 @@ and private applyBareBuiltin (name: string) (argVals0: StaticValue list) : Resul
         | "max", [SVInt a; SVInt b] -> Ok (SVInt (max a b))
         | "min", [SVFloat a; SVFloat b] -> Ok (SVFloat (min a b))
         | "max", [SVFloat a; SVFloat b] -> Ok (SVFloat (max a b))
-        | "length", [SVTuple xs] -> Ok (SVInt (int64 xs.Length))
-        | "prodsum", (SVTuple _ :: _) when argVals |> List.forall _.IsSVTuple ->
+        | "length", [SVCells xs] -> Ok (SVInt (int64 xs.Length))
+        | "prodsum", (SVCells _ :: _) when argVals |> List.forall (function SVCells _ -> true | _ -> false) ->
             // Static mirror of the runtime prodsum intrinsic: sum_t prod_l
-            // x_l(t), over equal-length static arrays (fold as SVTuple).
-            let tuples = argVals |> List.map (function SVTuple xs -> xs | _ -> [])
+            // x_l(t), over equal-length static arrays.
+            let tuples = argVals |> List.map (function SVCells xs -> xs | _ -> [])
             let n = tuples.Head.Length
             if tuples |> List.exists (fun t -> t.Length <> n) then
                 Error "prodsum: static operands must share one length"
@@ -2401,7 +2555,7 @@ do registerSyntacticStaticBuiltin "segments" (fun env _ args ->
         (match Map.tryFind alias env.Segments with
          | Some offsets ->
              let sizes = offsets |> List.pairwise |> List.map (fun (lo, hi) -> SVInt (hi - lo))
-             Ok (SVTuple sizes)
+             Ok (SVArray sizes)
          | None -> Error $"Static evaluation: segments({alias}): '{alias}' is not a `Chunked<Idx<n>, k>` alias with literal extent and edge")
     | _ -> Error "Static evaluation: segments takes one argument, the name of a `Chunked<..>` alias")
 
@@ -2475,18 +2629,12 @@ let private foldDeclared (env: StaticEnv) (pd: PendingStatic) : Result<StaticEnv
         // hold the normalized spelling; a Float32 / Int32
         // static's width goes to `Widths` (read back at width).
         let bound = bindPattern env pd.Pattern (normalizeStatic value)
+        let whole = (bindPattern { env with Values = Map.empty } pd.Pattern value).Values
+        let without table = pd.Names |> List.fold (fun m n -> Map.remove n m) table
         let widths =
-            match pd.Pattern.Kind, narrowWidthOf value with
-            | PatternKind.PatVar n, Some w -> Map.add n w env.Widths
-            | PatternKind.PatVar n, None -> Map.remove n env.Widths
-            | _ -> env.Widths
+            whole |> Map.fold (fun m n v -> match narrowWidthOf v with Some w -> Map.add n w m | None -> m) (without env.Widths)
         let quantities =
-            Set.fold (fun m n -> Map.remove n m) env.Quantities (Set.ofList pd.Names)
-            |> fun kept ->
-                if not (carriesUnit value) then kept
-                else
-                    let whole = bindPattern { env with Values = Map.empty } pd.Pattern value
-                    whole.Values |> Map.fold (fun m n v -> if carriesUnit v then Map.add n v m else m) kept
+            whole |> Map.fold (fun m n v -> if losesParts v then Map.add n v m else m) (without env.Quantities)
         Ok ({ bound with Globals = bound.Values; Widths = widths; Quantities = quantities; Locals = Set.empty }, fuel.Wrapped)
     | Error reason ->
         Error { Names = pd.Names; Reason = reason; Span = pd.Span; Misfit = misfit }
@@ -2585,6 +2733,12 @@ let private resolveStaticsCore (exact: bool) (imported: StaticEnv)
                 Map.add root (providerAliases[alias], path) acc
             | _ -> acc) Map.empty
 
+    let domainAliases =
+        decls |> List.choose (fun d ->
+            match d.Value with
+            | DeclImport ([ name ], ImportQualified alias) -> Some (defaultArg alias name, name)
+            | _ -> None) |> Map.ofList
+
     // Phase 2: Dependency graph over bound names -- a destructured decl's
     // names share the decl's dependencies -- and topological sort.
     // A static CALLEE'S body is part of the initializer's dependency set: `let
@@ -2666,7 +2820,7 @@ let private resolveStaticsCore (exact: bool) (imported: StaticEnv)
         // (a static function of this module is the one its name means here)
         let functions = staticFuncs |> Map.fold (fun fs n def -> Map.add n def fs) imported.Functions
         let homes = imported.Homes |> Map.filter (fun n _ -> not (Map.containsKey n staticFuncs))
-        let mutable env = { Values = imported.Values; Globals = imported.Values; Functions = functions; Homes = homes; CalledFunctions = calledRef; ProviderRoots = providerRoots; Structs = structInfos; Segments = segmentTables decls; Widths = imported.Widths
+        let mutable env = { Values = imported.Values; Globals = imported.Values; Functions = functions; Homes = homes; CalledFunctions = calledRef; ProviderRoots = providerRoots; DomainAliases = domainAliases; Structs = structInfos; Segments = segmentTables decls; Widths = imported.Widths
                             Quantities = imported.Quantities; Locals = Set.empty; Units = declaredUnits; Aliases = axes; UnitTarget = None
                             RuntimeLocals = Map.empty; LocalTypes = Map.empty; InCallee = false; TypeReads = None; Unsettled = Set.empty }
         let mutable failures : StaticFailure list = []
@@ -2832,7 +2986,11 @@ let importedStatics (known: string -> FoldedStatics option) (decls: Located<Decl
 /// statics its own declarations fold to, seeded with what it imports from the
 /// program's `modules` (G737). Each imported module is folded at the first
 /// import that needs it, as it stands at this stage of the elaboration.
-let resolveModuleStatics (modules: ModuleDecl list) (decls: Located<Decl> list) : Result<StaticEnv * StaticFailure list, string> =
+/// `settle` gives a value to those of a module's statics that read a type, where this
+/// stage can answer such a read (ElabShapes.elaborationStatics).
+let resolveModuleStaticsWith (settle: Located<Decl> list -> StaticEnv * StaticFailure list -> StaticEnv * StaticFailure list)
+                             (modules: ModuleDecl list) (decls: Located<Decl> list) : Result<StaticEnv * StaticFailure list, string> =
+    let resolve imported decls = resolveStaticsWith imported decls |> Result.map (settle decls)
     let folded = System.Collections.Generic.Dictionary<string, FoldedStatics>()
     let known (name: string) =
         match folded.TryGetValue name with
@@ -2842,10 +3000,29 @@ let resolveModuleStatics (modules: ModuleDecl list) (decls: Located<Decl> list) 
     for m in modules do
         let before = Map.ofSeq (folded |> Seq.map (fun kv -> (kv.Key, kv.Value)))
         folded[String.concat "." m.Name] <-
-            lazy (match resolveStaticsWith (importedStatics (fun n -> Map.tryFind n before) m.Decls |> fst) m.Decls with
+            lazy (match resolve (importedStatics (fun n -> Map.tryFind n before) m.Decls |> fst) m.Decls with
                   | Ok (env, _) -> Some (env, Set.empty)
                   | Error _ -> None)
-    resolveStaticsWith (importedStatics known decls |> fst) decls
+    resolve (importedStatics known decls |> fst) decls
+
+/// A folded value as source, each number cast to the width it has (a bare literal would take
+/// its default again).
+let rec staticValueToExpr (sp: Span) (v: StaticValue) : Expr =
+    let cast (name: string) (lit: Literal) = mkExpr sp (ExprApp (mkExpr sp (ExprVar name), [ mkExpr sp (ExprLit lit) ]))
+    match v with
+    | SVInt i -> cast "Int64" (LitInt i)
+    | SVInt32 i -> cast "Int32" (LitInt (int64 i))
+    | SVNat32 i -> cast "Nat32" (LitInt (int64 i))
+    | SVNat64 i -> cast "Nat64" (LitInt (int64 i))
+    | SVFloat f -> cast "Float64" (LitFloat f)
+    | SVFloat32 f -> cast "Float32" (LitFloat (float f))
+    | SVQuantity (x, _) -> staticValueToExpr sp x
+    | SVBool b -> mkExpr sp (ExprLit (LitBool b))
+    | SVString s -> mkExpr sp (ExprLit (LitString s))
+    | SVUnit -> mkExpr sp (ExprLit LitUnit)
+    | SVTuple vs -> mkExpr sp (ExprTuple (vs |> List.map (staticValueToExpr sp)))
+    | SVArray vs -> mkExpr sp (ExprArrayLit (vs |> List.map (staticValueToExpr sp)))
+    | SVStruct (n, fs) -> mkExpr sp (ExprStruct (n, fs |> List.map (fun (fn, v) -> (fn, staticValueToExpr sp v)), None))
 
 /// Convert a StaticValue to a printable string (for debugging)
 let rec ppStaticValue (v: StaticValue) : string =
@@ -2861,5 +3038,6 @@ let rec ppStaticValue (v: StaticValue) : string =
     | SVString s -> $"\"{s}\""
     | SVUnit -> "()"
     | SVTuple vs -> $"""({(vs |> List.map ppStaticValue |> String.concat ", ")})"""
+    | SVArray vs -> $"""[{(vs |> List.map ppStaticValue |> String.concat ", ")}]"""
     | SVStruct (n, fs) ->
         $"""{n} {{ {(fs |> List.map (fun (fn, v) -> $"{fn} = {ppStaticValue v}") |> String.concat ", ")} }}"""

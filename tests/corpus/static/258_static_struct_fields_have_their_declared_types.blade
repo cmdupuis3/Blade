@@ -1,0 +1,21 @@
+// TEST: The fields of a static struct have the width and the array type they declare
+// Gap G1117: a literal folded at its default width, so `x: Float64 = 0.1` held the Float32 nearest
+// to 0.1, and a field that is an array reached C++ as a tuple (BL9002).
+type I = Idx<2>
+struct Q { x: Float64, a: Array<Float64 like I>, n: Int64 }
+let static p = Q { x = 0.1, a = [0.1, 0.2], n = 3 }
+let x_ok = p.x == Float64(0.1)
+let a_ok = p.a(1) == Float64(0.2)
+let static w = p.x * 3.0
+let w_ok = w == p.x * 3.0
+let total = reduce(p.a, (+))
+let static third = p.a(1) * Float64(p.n)
+let third_ok = third == p.a(1) * Float64(p.n)
+function f(q: Q) -> Float64 = q.x + q.a(0)
+let through = f(p)
+// EXPECT: x_ok = true
+// EXPECT: a_ok = true
+// EXPECT: w_ok = true
+// EXPECT: total = 0.3
+// EXPECT: third_ok = true
+// EXPECT: through = 0.2

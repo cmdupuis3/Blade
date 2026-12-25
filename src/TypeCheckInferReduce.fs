@@ -679,6 +679,8 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
              | _ -> Ok ())
             // (F2: projections of the now-known parameters, as the array form)
             |> Result.map (fun () -> settleOpenProjections env tKernel)
+            // (the kernel keeps the cells' unit, as the array form)
+            |> Result.bind (fun () -> reduceKernelUnitCheck env tKernel elem0)
             |> Result.bind (fun () ->
             // (a literal seed over an open element takes its variable, as the array form)
             let tInitOpt = tInitOpt |> Option.map (fun t -> joinLiteralToOpen env elem0 t |> Option.defaultValue t)
@@ -1015,6 +1017,12 @@ and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferRed
         let span = array.Span
         let mk k = mkExpr span k
         let viaDecompact () =
+            // At a length only the run knows, which cells a fold over packed storage takes is not decided (review item
+            // L11): the dense fold of such a length exists, and is the program's to ask for, by `decompact`.
+            if (tryEvalIntIR ix.Extent).IsNone then
+                if kernel.Span.StartLine > 0 then setCurrentExprSpan kernel.Span
+                Error (ReductionFormErr $"reduce: the full fold (`axes = {n}`) over packed symmetric storage needs a length known at compile time. For the fold of the logical (mirrored) cells, write `reduce(decompact(A, 0), op, axes = {n})`")
+            else
             let dense = List.fold (fun (e: Expr) d -> mk (ExprDecompact (e, d))) array [ 0 .. n - 2 ]
             inferReduceCore ie env dense kernel init axes
         // The name the loops range over, and the scope it is bound in.
@@ -1306,7 +1314,7 @@ and reducePartialFold ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (a
             Ok annot
         else
             let bail () =
-                Error (ReductionFormErr $"reduce: `axes = {n}` over a rank-{r} operand needs the folded slice to be dense (plain, untagged, non-compact) with static extents and a unitless scalar element -- write the row-wise form explicitly instead: `method_for(A) <@> lambda(row: <the slice type>) -> reduce(row, op, axes = {n}) |> compute`")
+                Error (ReductionFormErr $"reduce: `axes = {n}` over a rank-{r} operand needs the folded slice to be dense (plain, non-compact) with a scalar element -- write the row-wise form explicitly instead: `method_for(A) <@> lambda(row: <the slice type>) -> reduce(row, op, axes = {n}) |> compute`")
             match tArrCache.Force() |> Result.map (fun t -> env.Shared.Subst.Resolve t.Type) with
             | Ok (ArrayElem at) when at.IndexTypes.Length = r ->
                 let innerDims = at.IndexTypes |> List.skip (r - n)
@@ -1334,7 +1342,15 @@ and reducePartialFold ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (a
                 match elemTE with
                 | Some et when slotTEs |> List.forall Option.isSome ->
                     Ok (Some (TyArray (et, slotTEs |> List.map Option.get)))
+                // lengths the run knows, a named axis, a unit: the row states its rank, and the apply the rest
+                | _ when innerDims |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1) ->
+                    (match elemTE, IR.stripUnits elemTy with
+                     | Some et, _ -> Ok (Some (TyAbstractArray (et, synAt (ExprLit (LitInt (int64 n))), None)))
+                     | None, (IRTScalar _ | IRTInfer _) -> Ok (Some (TyVar ($"T__pf{uid}", Some n)))
+                     | _ -> bail ())
                 | _ -> bail ()
+            // a `T^r` parameter the body has not shaped: its rows have the other n axes
+            | Ok (OpenVar v) when env.Shared.Subst.GetArityConstraint v = Some r -> Ok (Some (TyVar ($"T__pf{uid}", Some n)))
             | _ -> bail ()
     match rowAnnotR with
     | Error e -> Some (Error e)
@@ -1603,7 +1619,7 @@ and reduceRankKDesugar ({ InferEntries.InferExpr = inferExpr } as ie) (env: Type
         let ompOverMaterialized () =
             not (operandIsDeferred ()) && kernelAsksOmpSurface ()
             && (match axes with Some _ -> true | None -> false)
-        if ompOverMaterialized () then
+        let overIdentity (source: Expr) =
             let span = array.Span
             let synAt k = mkExpr span k
             let cell = $"__rkc{env.Shared.Builder.FreshId()}"
@@ -1611,8 +1627,41 @@ and reduceRankKDesugar ({ InferEntries.InferExpr = inferExpr } as ie) (env: Type
                 synAt (ExprLambda ([{ Name = cell; Type = None; Default = None; NameSpan = span }], None,
                                    synAt (ExprVar cell)))
             let deferred =
-                synAt (ExprBinOp (Elementwise, OpApply, synAt (ExprMethodFor [array]), identity))
+                synAt (ExprBinOp (Elementwise, OpApply, synAt (ExprMethodFor [source]), identity))
             Some (inferReduceCore ie env deferred kernel init axes)
+        // The nest below needs what it writes into its loops: literal lengths, and an element whose identity is a
+        // literal. A plain array of run-time lengths, one whose cells carry a unit, and a parameter whose shape or
+        // element is the caller's (`x: T^2`, `Array<Float64 like Idx<a>, Idx<b>>`) fold through the same terminal: its
+        // walk reads the lengths when it runs and stops an unseeded fold of no cells (BL8003). A waiting map of scalar
+        // cells is what the terminal folds already and is left to it; one of row kernels is stored first, as the nest
+        // stores it. So the operand made here is never rewritten again.
+        let waitingScalarCells () =
+            match (resolveTypedExpr env tArr0).Kind with
+            | TExprApply info -> info.KernelOutputRank = 0 && info.KernelInputRanks |> List.forall (fun k -> k = 0)
+            | TExprFusion _ -> true
+            | _ -> false
+        let foldsOverIdentity () =
+            let plain (at: IRArrayType) =
+                at.IndexTypes.Length >= 2
+                && at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1)
+            match env.Shared.Subst.Resolve tArr0.Type with
+            | ArrayElem at when plain at ->
+                (at.IndexTypes |> List.exists (fun ix -> not ix.Extent.IsIRLit)
+                 || not (env.Shared.Subst.Resolve at.ElemType).IsIRTScalar)
+                && (match IR.stripUnits (env.Shared.Subst.Resolve at.ElemType) with
+                    | IRTScalar _ | IRTInfer _ -> true
+                    | _ -> false)
+            | OpenVar v ->
+                (match env.Shared.Subst.GetArityConstraint v, axes |> Option.map _.Kind with
+                 | Some k, _ -> k >= 2
+                 // a kernel's own parameter, which this fold says is an array of that many axes
+                 | None, Some (ExprKind.ExprLit (LitInt k)) when k >= 2L && not (env.Shared.Subst.IsPolymorphicId v) ->
+                     requireArrayArgMinRank env tArr0 "reduce" (int k) |> Result.isOk
+                 | _ -> false)
+            | _ -> false
+        if ompOverMaterialized () then overIdentity array
+        elif axes.IsSome && not (waitingScalarCells ()) && not (deferredWithOmpKernel ()) && foldsOverIdentity () then
+            overIdentity (if operandIsDeferred () then mkExpr array.Span (ExprCompute array) else array)
         else
         match env.Shared.Subst.Resolve tArr0.Type with
         | ArrayElem at when at.IndexTypes.Length >= 2

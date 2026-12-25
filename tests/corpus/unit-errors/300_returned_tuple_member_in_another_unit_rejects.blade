@@ -1,0 +1,12 @@
+// TEST: A Member Of A Returned Tuple In Another Unit (rejects)
+// ERROR: BL3006
+// Gap G1065: the member was a bare number, which the annotation took.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let t: Float64<second> = 1.5
+function two(x) = (x, x * x)
+let p = two(q)
+let s: Float64<second> = p[1]
