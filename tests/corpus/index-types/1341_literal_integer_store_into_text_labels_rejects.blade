@@ -1,0 +1,9 @@
+// TEST: A Store By A Literal Integer Over Text Labels (rejects)
+// Gap G1007 for a write, beside a coordinate that is a label.
+type P = EnumIdx<["a", "b", "c"]>
+let g: Array<Int64 like P, P> = [[5, 20, 30], [1, 2, 3], [40, 50, 1]]
+let mut G = compound(g, mask(g, lambda(x) -> x > 10))
+G("a", "b") = 21
+G(2, "a") = 7
+// ERROR: BL4003
+// ERROR-CONTAINS: one of its values, text

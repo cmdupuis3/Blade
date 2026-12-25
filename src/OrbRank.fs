@@ -129,6 +129,11 @@ let mulChecked (a: int64) (b: int64) : Result<int64, string> =
     elif a > Int64.MaxValue / b then Error $"int64 overflow: {a} * {b}"
     else Ok(a * b)
 
+/// The cells of an array of these literal lengths, `Int64.MaxValue` for a count past Int64: a size an allocator
+/// refuses and a loop never reaches, where a wrapped product is a small pool that every write runs off (gap G736).
+let cellsOrMax (extents: int64 list) : int64 =
+    extents |> List.fold (fun acc n -> match mulChecked acc n with Ok v -> v | Error _ -> Int64.MaxValue) 1L
+
 [<TailCall>]
 let rec gcd64 (a: int64) (b: int64) = if b = 0L then a else gcd64 b (a % b)
 

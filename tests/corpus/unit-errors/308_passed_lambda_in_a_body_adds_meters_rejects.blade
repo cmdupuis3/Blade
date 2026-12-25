@@ -1,0 +1,13 @@
+// TEST: A Lambda Passed Inside A Function's Body (rejects)
+// ERROR: BL3006
+// Gap G849, in a block of a function: the raw sum was 502.0.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let t: Float64<second> = 1.5
+function ap(f: Float64<km> -> Float64<km>, v: Float64<km>) -> Float64<km> = f(v)
+function o(z: Float64<km>) = { let k = lambda(x) -> x + h
+  ap(k, z) }
+let r = o(q)

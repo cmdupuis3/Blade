@@ -5893,8 +5893,10 @@ let (a, b) = pair(7.0)
         match responses with
         | [_; _; ml] when code = 0 && ml.Contains "\"kept\":true" && ml.Contains "\"exitCode\":0"
                           // base_a adopted (initializer skipped); the ml cell's
-                          // own two bindings are the only ones evaluated.
-                          && adopted = 1 && evaluated = 2 ->
+                          // `lout` is the only one evaluated: its spec `s2` is
+                          // read by the compiler alone, and is not lowered
+                          // (Lowering.withoutUnreadTables).
+                          && adopted = 1 && evaluated = 1 ->
             record name TH.Pass ""
         | _ -> record name TH.Fail (sprintf "exit %d, adopted %d, evaluated %d, responses: %A"
                                         code adopted evaluated responses)
@@ -7802,9 +7804,9 @@ let internal runTierWiringTests () : TH.BlockResult =
         TH.resultLine (if problems.IsEmpty then TH.Pass else TH.Fail) name (String.concat "; " problems)
         results.Add((name, problems.IsEmpty))
     let rows = Blade.Tests.TestMap.rows
-    // borrow-oracle / borrow-gen take arguments and are arms of the resolver,
+    // borrow-oracle / borrow-gen / program-gen take arguments and are arms of the resolver,
     // not rows of the key table.
-    let keys = (testKeyTable |> List.map (fun row -> List.head row.Keys)) @ [ "borrow-oracle"; "borrow-gen" ]
+    let keys = (testKeyTable |> List.map (fun row -> List.head row.Keys)) @ [ "borrow-oracle"; "borrow-gen"; "program-gen" ]
     let named = rows |> List.map _.Key
     check "every test key has a row" [ for k in keys do if not (List.contains k named) then yield $"'{k}' has no row in tests/TestMap.fs" ]
     check "every row names a test key" [ for k in named do if not (List.contains k keys) then yield $"'{k}' is no `blade test` key" ]
@@ -7812,6 +7814,14 @@ let internal runTierWiringTests () : TH.BlockResult =
     check "no corpus directory is spelled like a verb"
         [ for d in Blade.Tests.Corpus.singleFileCategories () @ Blade.Tests.Corpus.multiFileCategories () do
             if d = "integration" || d = "affected" then yield $"tests/corpus/{d} is hidden by `blade test {d}`" ]
+    // what a run may leave in the checkout (tests/CheckoutGuard.fs)
+    check "a file a test leaves in the checkout counts, one a person writes does not"
+        [ for (status, path, wanted) in
+            [ ("!!", "tests/corpus/loops/blade_runtime.hpp", true); ("??", "tests/fixtures/csv_files/new.csv", true)
+              (" M", "tests/fixtures/llvm/pool.ll", true); ("??", "out.nc", true); ("!!", "generated_omp_reduce/", true)
+              ("??", "tests/corpus/loops/900_new.blade", false); (" M", "docs/testing.md", false); ("!!", "bin/", false)
+              ("!!", "generated_cpp_tests/", false); ("!!", "proofs/BladeOptimal.vo", false) ] do
+            if Blade.Tests.CheckoutGuard.counts status path <> wanted then yield $"{status} {path}: expected {wanted}" ]
     match Blade.Tests.TestMap.repoRoot () with
     | None -> printfn "  (source prefixes not checked: not inside a checkout)"
     | Some root ->
@@ -7875,6 +7885,7 @@ let internal resolveTestInvocation (rest: string list) : TestInvocation =
     | [ key ] when (testKeyRow key).IsSome -> Key (testKeyRow key).Value
     | "knobs" :: kargs -> Knobs kargs
     | [ ("ir-traversal" | "irtraversal"); "--write" ] -> Key { Keys = [ "ir-traversal" ]; Run = Blocks [ Blade.Tests.IRWalkerCensus.runIrWalkerCensusWrite ] }
+    | "program-gen" :: gargs -> Key { Keys = [ "program-gen" ]; Run = Exits (fun () -> Blade.Tests.ProgramGen.dispatchProgramGen gargs) }
     | (("borrow-oracle" | "borrow-gen") as bkey) :: bargs -> Key { Keys = [ bkey ]; Run = Exits (fun () -> if bkey = "borrow-gen" then Blade.Tests.BorrowGen.dispatchBorrowGen bargs else Blade.Tests.BorrowOracle.dispatchBorrowOracle bargs) }
     // Only the pages whose repo-relative path contains `page`.
     | [ "docs"; page ] -> DocsPage page
@@ -7942,7 +7953,7 @@ let rec internal dispatchTest (rest: string list) : int =
         | None -> (None, rest)
     let code =
         TH.InternalLines.watching (fun () ->
-            let code = withSuiteEnvironment false (fun () -> dispatchTestClean rest)
+            let code = withSuiteEnvironment false (fun () -> Blade.Tests.CheckoutGuard.watching (fun () -> dispatchTestClean rest))
             // (a full run's total has them already)
             TH.internalLinesBlock () |> Option.iter (fun block -> TH.printGrandTotal [ block ])
             if TH.InternalLines.reportedStrays () then 1 else code)

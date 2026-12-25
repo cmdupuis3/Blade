@@ -34,8 +34,11 @@ open Blade.OptimizeHotRow
 // view of the row or write one. A step that fails has written part of row n,
 // which nothing reads: the program ends there.
 //
-// The callee is named ONCE in the program, by this call: its signature changes
-// with the plan. The C++ lane only (the interpreter and the LLVM lane run the
+// A callee named ONCE in the program, by this call, takes the row as one more
+// parameter of its own. One named elsewhere too keeps its signature and its body,
+// and this call goes to a SECOND BODY of it, `__into_<f>`, which the assembly
+// makes from the emitted one (CodeGenSmallStorage, gap G686): the other callers,
+// and a use of `f` as a value, see no change. The C++ lane only (the interpreter and the LLVM lane run the
 // copy). The time loop's emitter (CodeGenBinding.genForRangeBinding) takes the
 // plan; any other rendering of the call passes no row, and the callee then
 // allocates as before.
@@ -47,9 +50,10 @@ let rowDestEnabled () = gateOn Blade.Knobs.rowDest
 
 module RowDestTable =
     let private get () = (plans ()).RowDest
-    let record (p: RowDestPlan) = updatePlans (fun s -> { s with RowDest = Map.add p.Callee p s.RowDest })
-    let tryCallee (f: IRId) : RowDestPlan option = Map.tryFind f (get ())
-    let trySlice (s: IRId) : RowDestPlan option = get () |> Map.tryPick (fun _ p -> if p.SliceLet = s then Some p else None)
+    let record (p: RowDestPlan) = updatePlans (fun s -> { s with RowDest = Map.add p.SliceLet p s.RowDest })
+    /// The plan that gives `f` the row parameter (none for a second body's).
+    let tryCallee (f: IRId) : RowDestPlan option = get () |> Map.tryPick (fun _ p -> if p.Callee = f && not p.Second then Some p else None)
+    let trySlice (s: IRId) : RowDestPlan option = Map.tryFind s (get ())
     let tryCopy (w: IRId) : RowDestPlan option = get () |> Map.tryPick (fun _ p -> if p.CopyLet = w then Some p else None)
 
 let private recordRowDest (subject: string) outcome evidence =
@@ -173,7 +177,8 @@ let planRowDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul:
                     do! require (match tail with
                                  | Some { ApplyInfo.Kernel = IRVar (k, _) } -> (match callables.TryGetValue k with | true, c -> not c.IsCudaKernel && not c.IsMpiParallel | _ -> false)
                                  | _ -> false) "the step's final map runs on a device or across ranks"
-                    do! require (fid <> caller && not (foreignRefs.Contains fid) && timesNamed fid = 1) "the step function is named elsewhere too (its signature would change there)"
+                    do! require (fid <> caller) "the step function is the one being emitted"
+                    let second = foreignRefs.Contains fid || timesNamed fid <> 1
                     do! require ((RecStepTable.tryStep nId).IsNone) "the time loop carries a threaded step"
                     do! require (not (PoolReuseTable.donors () |> Map.exists (fun a b -> a = sId || b = sId))) "the step's result takes part in scratch reuse"
                     // Row n is no argument.
@@ -198,16 +203,16 @@ let planRowDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul:
                         scalar t || (match t with ArrayElem at -> (match at.ElemType with IRTScalar _ -> apart [] 0 a | _ -> false) | _ -> false)
                     do! require (args |> List.forall argOk) "an argument of the step is not proved to be a row other than the one being written"
                     do! require (not (writes call)) "the step may write storage"
-                    return ring }
+                    return second }
             let name = f.SourceName
             let cellsTxt = cells |> List.map string |> String.concat " x "
             match verdict with
             | Error why -> recordRowDest subject (Blade.Effects.Declined why) [ $"`{name}`'s result ({cellsTxt} cells) is copied into the row every step" ]
             | Ok _ when not (rowDestEnabled ()) ->
                 recordRowDest subject (Blade.Effects.Declined "disabled by BLADE_ROW_DEST") [ $"`{name}`'s result ({cellsTxt} cells) is copied into the row every step" ]
-            | Ok _ ->
+            | Ok second ->
                 RowDestTable.record
-                    { Callee = fid; SliceLet = sId; CopyLet = wId; Row = IRIndex (IRVar (buf, bufT), [ lead ], None)
+                    { Callee = fid; Second = second; SliceLet = sId; CopyLet = wId; Row = IRIndex (IRVar (buf, bufT), [ lead ], None)
                       Subject = subject; CalleeName = name; Cells = cells; Taken = ref false }
         | _ -> ()
     // Let chains are walked with the values in scope; a triple
@@ -247,5 +252,10 @@ let planRowDest (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul:
 let recordRowDestTaken (p: RowDestPlan) : unit =
     let cellsTxt = p.Cells |> List.map string |> String.concat " x "
     recordRowDest p.Subject Blade.Effects.Applied
-        [ $"`{p.CalleeName}`'s final map writes the row itself ({cellsTxt} cells): no pool, no copy and no free a step"
+        [ (if p.Second then $"`{p.CalleeName}`'s final map writes the row itself ({cellsTxt} cells), in a second body made for this call (the function is named elsewhere too, and stays as it is there): no pool, no copy and no free a step"
+           else $"`{p.CalleeName}`'s final map writes the row itself ({cellsTxt} cells): no pool, no copy and no free a step")
           "every argument that may name the trajectory is an earlier row, so no cell is read after it is overwritten: the values are the copied form's" ]
+
+/// The emitter found no call to turn: the pool and the copy stay.
+let recordRowDestMissed (p: RowDestPlan) : unit =
+    recordRowDest p.Subject (Blade.Effects.Declined "the step's call is not a statement of its own") []

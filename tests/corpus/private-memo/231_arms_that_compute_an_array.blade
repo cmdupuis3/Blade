@@ -1,0 +1,35 @@
+// TEST: private-memo 231: arms and cases that compute an array where they stand (gaps G1058, G666)
+// Only the taken one is evaluated: `bad` divides by zero.
+type Four = Idx<4>
+let x: Array<Float64 like Four> = [1.0, 2.0, 3.0, 4.0]
+let zs: Array<Int64 like Four> = [1, 2, 0, 4]
+let n = Int64(floor(3.5))
+function half(v: Array<Float64 like Four>) -> Array<Float64 like Four> = v / 2.0
+let guarded = if n > 2 then guard(n > 1, method_for(x) <@> lambda(v) -> v * 2.0) else x
+let guarded_zeros = if n > 2 then guard(n > 9, method_for(x) <@> lambda(v) -> v * 2.0) else x
+let forced = match n with | 3 -> (method_for(x) <@> lambda(v) -> v * 3.0) |> compute | _ -> x
+let waiting = match n with | 3 -> method_for(x) <@> lambda(v) -> v * 3.0 | _ -> x
+let arith = match n with | 2 -> x | _ -> x * 2.0
+let bound = match n with | 0 -> x | k -> x * Float64(k)
+let guard_case = match n with | 3 -> guard(n > 1, x) |> compute | _ -> x
+let handed = match n with | 3 -> half(guard(n > 1, x)) | _ -> x
+let of_a_block = {
+    let h = method_for(x) <@> lambda(v) -> v * 5.0
+    let s = Float64(n)
+    match n with | 3 -> h | _ -> x * s
+}
+let untaken = match n with | 3 -> zs | _ -> (method_for(zs) <@> lambda(v) -> 60 / v) |> compute
+let folded = reduce(match n with | 3 -> x * 2.0 | _ -> x, (+))
+let nested = match n with | 3 -> (if n > 5 then x else x + 1.0) | _ -> x
+// EXPECT: guarded = [2.0, 4.0, 6.0, 8.0]
+// EXPECT: guarded_zeros = [0.0, 0.0, 0.0, 0.0]
+// EXPECT: forced = [3.0, 6.0, 9.0, 12.0]
+// EXPECT: waiting = [3.0, 6.0, 9.0, 12.0]
+// EXPECT: arith = [2.0, 4.0, 6.0, 8.0]
+// EXPECT: bound = [3.0, 6.0, 9.0, 12.0]
+// EXPECT: guard_case = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: handed = [0.5, 1.0, 1.5, 2.0]
+// EXPECT: of_a_block = [5.0, 10.0, 15.0, 20.0]
+// EXPECT: untaken = [1, 2, 0, 4]
+// EXPECT: folded = 20.0
+// EXPECT: nested = [2.0, 3.0, 4.0, 5.0]

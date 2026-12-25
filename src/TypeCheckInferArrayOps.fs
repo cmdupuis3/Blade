@@ -113,7 +113,7 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                 // the raw IRTArrow rather than prodsum's own rank guidance.
                 let materialize =
                     match env.Shared.Subst.Resolve t.Type with
-                    | IRTInfer vid when env.Shared.Subst.GetArityConstraint vid = Some 1
+                    | OpenVar vid when env.Shared.Subst.GetArityConstraint vid = Some 1
                                         || (env.Shared.Subst.GetArityConstraint vid).IsNone ->
                         requireArrayArg env t "prodsum" |> Result.map ignore
                     | _ -> Ok ()
@@ -209,9 +209,14 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                         // promotion join above keeps `acc` whole, unit included,
                         // which typed prodsum(meters, seconds) as meters.
                         let joinElemUnits (acc: IRType) (next: IRType) : Result<IRType, TypeError> =
+                            // (cells whose unit a later application decides give a sum whose unit it decides too:
+                            // a bare variable would claim the unit of the parameter it came from)
+                            let isOpen (t: IRType) = carriedUnits env t |> Option.exists _.Open
+                            let anyOpen = isOpen acc || isOpen next
                             joinElem acc next |> Result.bind (fun joined ->
-                                unitRulesForOpWith OpMul (IR.getUnits (env.Shared.Subst.Resolve acc))
-                                                         (IR.getUnits (env.Shared.Subst.Resolve next)) None
+                                (if anyOpen then Ok (Some unitOpen)
+                                 else unitRulesForOpWith OpMul (IR.getUnits (env.Shared.Subst.Resolve acc))
+                                                               (IR.getUnits (env.Shared.Subst.Resolve next)) None)
                                 |> Result.map (fun u ->
                                     let bare = IR.stripUnits (env.Shared.Subst.Resolve joined)
                                     match u with
@@ -954,6 +959,8 @@ and stackJoinOperandTypes
         match rest with
         | [] -> Ok (List.rev acc)
         | te :: tl ->
+            // (a `T^k` parameter is an array of rank k)
+            materializeArityVar env te opName
             match env.Shared.Subst.Resolve te.Type with
             | ArrayElem at ->
                 match at.IndexTypes |> List.tryFindIndex (isDenseStackableSlot >> not) with
@@ -1056,6 +1063,52 @@ and inferJoin ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arrays: E
                     first.IndexTypes |> List.mapi (fun d ix -> if d = dim then joinedIdx else ix)
                 let resultType = mkArrayArrow resultIndexTypes first.ElemType None
                 mkTyped (TExprJoin (tExprs, dim)) resultType)))
+
+/// subset(A, d, lo..hi): a copy of the positions lo..hi of axis d. The range is judged as any `lo..hi` is (an
+/// integer range that folds, BL3039 when it holds nothing), and its bounds must fold: they are the length of the
+/// result's axis, which is a new unnamed one, as a join's is. An axis whose length only the run knows is checked
+/// then (BL8006, in every lane).
+and inferSubset ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (array: Expr) (dim: int) (range: Expr) : TypeResult<TypedExpr> =
+    typed {
+        let! tArr = inferExpr env array
+        let! arrTy = requireArrayArgMinRank env tArr "subset" (dim + 1)
+        match arrTy.IndexTypes |> List.tryFindIndex (isDenseStackableSlot >> not) with
+        | Some bad -> return! Error (StackJoinCompactSlot ("subset", bad))
+        | None ->
+        if dim >= arrTy.IndexTypes.Length then
+            return! Error (SubsetDimRange (dim, arrTy.IndexTypes.Length))
+        elif arrTy.IsVirtual then
+            return! Error (SubsetVirtual (ppIRType tArr.Type))
+        else
+        let slot = arrTy.IndexTypes[dim]
+        let extent = tryEvalIntIR slot.Extent
+        let toEnd, lo, hi =
+            match range.Kind with
+            | ExprKind.ExprDotDot (lo, { Kind = ExprKind.ExprWildcard }) -> true, lo, lo
+            | ExprKind.ExprDotDot (lo, hi) -> false, lo, hi
+            | _ -> false, range, range
+        let folded (r: Expr) =
+            inferExpr env r |> Result.map (fun t ->
+                match t.Kind with
+                | TExprDotDot ({ Kind = TExprLit (LitInt a) }, { Kind = TExprLit (LitInt b) }) -> Some (a, b)
+                | _ -> None)
+        // (a split's second part: its start is the end of the first part, `0..i`, already judged there)
+        let! bounds =
+            if toEnd then folded (inheritSpan range (ExprKind.ExprDotDot (inheritSpan lo (ExprKind.ExprLit (LitInt 0L)), lo)))
+            else folded (inheritSpan range (ExprKind.ExprDotDot (lo, hi)))
+        let! (lo, hi) =
+            match bounds, toEnd, extent with
+            | None, _, _ -> Error (SubsetBoundsNotStatic false)
+            | Some (_, i), true, Some n -> Ok (i, n)
+            | Some _, true, None -> Error (SubsetBoundsNotStatic true)
+            | Some b, false, _ -> Ok b
+        if lo < 0L || hi <= lo || (match extent with Some n -> hi > n | None -> false) then
+            return! Error (SubsetOutOfRange (lo, hi, dim, extent))
+        else
+        let shaped = subsetArrayType arrTy dim (hi - lo)
+        let slots = shaped.IndexTypes |> List.mapi (fun d ix -> if d = dim then { ix with Id = env.Shared.Builder.FreshId() } else ix)
+        return mkTyped (TExprSubset (tArr, dim, lo, hi - lo)) (mkArrayArrow slots arrTy.ElemType None)
+    }
 
 and inferTranspose ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) array d1 d2 : TypeResult<TypedExpr> =
     inferExpr env array |> Result.bind (fun tArr ->
@@ -1516,6 +1569,7 @@ and inferReplicate ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) count
             // replicate(1, c) == c
             Ok tB
         | Some n when n >= 2L ->
+            materializeArityVar env tB "replicate"
             let resolved = env.Shared.Subst.Resolve(tB.Type)
             // Create anonymous Idx<N> for the replicate dimension
             let seqIdx = {
@@ -1531,12 +1585,13 @@ and inferReplicate ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) count
                 match resolved with
                 | ArrayElem arrTy ->
                     mkArrayLike { arrTy with IndexTypes = seqIdx :: arrTy.IndexTypes }
-                | IRTScalar et ->
-                    mkArrayArrow [seqIdx] (IRTScalar et) None
+                | IRTScalar _ | IRTUnitAnnotated _ | IRTIdxTagged _ | IRTNat _ | IRTTuple _ | IRTNamed _ ->
+                    mkArrayArrow [seqIdx] resolved None
                 // `replicate(n, pure(c))` over a scalar c: c's element (G461: it fell to the Float64 fallback below, a
                 // Float32 or integer constant included).
                 | IRTComputation (IRTScalar et) ->
                     mkArrayArrow [seqIdx] (IRTScalar et) None
+                | IRTInfer _ -> mkArrayArrow [seqIdx] resolved None
                 | _ ->
                     // Same fallback as the sequence case above.
                     mkArrayArrow [seqIdx] (IRTScalar ETFloat64) None

@@ -120,7 +120,7 @@ break weaker than about 1% is counted as a symmetry, and discrete symmetries sta
 (§3.4). Rows of the evidence table below the answer are not evidence against it: they split
 equal directions. Cost grows as `N²`: 2.5 s at `d = 3`, 12 s at `d = 6`, one thread. Not
 built: the functional rows of §4.3 step 2, the `G_ψ` normalization, and classification.
-`m.eigh` now also takes operands whose size is known only at run time (`math/319`, `320`), so a
+`m.eigh` now also takes operands whose size is known only at run time (`math/329`, `330`), so a
 library function can call it. Pins: `lie/015`, `examples/12_counting_symmetries.blade`.
 
 **Build note 5 (2026-12-25): the negative control, cell N1.** `examples/13_invented_symmetry.blade`

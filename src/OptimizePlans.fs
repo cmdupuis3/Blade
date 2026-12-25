@@ -593,6 +593,9 @@ type AssemblyDestPlan =
 type RowDestPlan =
     { /// The step function: it takes the row as one more argument.
       Callee: IRId
+      /// The step function is named elsewhere too: it keeps its signature, and this
+      /// call goes to its second body `__into_<f>` (CodeGenSmallStorage).
+      Second: bool
       /// `let s = step(..)` and the copy loop's let right behind it.
       SliceLet: IRId
       CopyLet: IRId
@@ -984,7 +987,7 @@ type OptimizerPlans =
       Streaming: StreamingFamily
       /// OptimizeAssemblyDest.fs, AssemblyDestTable.
       AssemblyDest: AssemblyDestTableState
-      /// OptimizeRowDest.fs, RowDestTable: by the step function.
+      /// OptimizeRowDest.fs, RowDestTable: by the let of the step's result.
       RowDest: Map<IRId, RowDestPlan>
       /// OptimizeSiblingMaps.fs, SiblingMapTable.
       SiblingMaps: SiblingMapTableState

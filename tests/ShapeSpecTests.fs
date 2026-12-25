@@ -147,6 +147,22 @@ let private emissionCases : (string * (string * string) list * string list * str
           + "let r = method_for(m) <@> lambda(a) -> tot(a) + 1.0 |> compute\n") ],
        [ "tot_HM_"; "_shape___reduce_inferred_n" ],
        [ "row.extents[0]" ])
+      // ...and array arithmetic is a loop of its own: `row + row` gets the copy, and one array's axis is not
+      // compared with itself when it runs.
+      ("elementwise_generic_specializes",
+       [ ("Main",
+          "function dbl(row: T^1) = row + row\n"
+          + "let x: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]\n"
+          + "let r = dbl(x)\n") ],
+       [ "// flat elementwise: 3 cells" ],
+       [ "row.extents[0]" ])
+      ("elementwise_generic_called_from_a_row_lambda_specializes",
+       [ ("Main",
+          "function dbl(row: T^1) = row + row\n"
+          + "let m: Array<Float64 like Idx<3>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]\n"
+          + "let r = method_for(m) <@> lambda(a) -> dbl(a) + 1.0 |> compute\n") ],
+       [ "// flat elementwise: 2 cells" ],
+       [ "row.extents[0]" ])
 
       // ---- Recursion ----
       // Self-recursive and SHAPE-PRESERVING: `a` is forwarded to the recursive

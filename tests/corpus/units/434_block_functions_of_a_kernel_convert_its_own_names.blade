@@ -1,0 +1,32 @@
+// TEST: a function named in a kernel's block converts what it computes from the kernel's names
+// ============================================================================
+// Gap G1112: the body of a named lambda or function whose own parameter was open
+// was passed over whole, so `w + h` in it added raw numbers of km and meters.
+// ============================================================================
+Unit meter
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let two: Float64 = 2.0
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let r1 = method_for(d) <@> lambda(w) -> { let k = lambda(y) -> y * (w + h)
+  k(two) } |> compute
+let r2 = method_for(d) <@> lambda(w) -> { let k = lambda(y) -> y * (w + h)
+  k(two) + k(two) } |> compute
+let r3 = method_for(d) <@> lambda(w) -> { function k(y) = y * (w + h)
+  k(two) } |> compute
+let r4 = method_for(d) <@> lambda(w) -> { let k = lambda(y) -> if w > h then y else 0.0 - y
+  k(two) } |> compute
+// a returned lambda takes its captured name's unit
+function mk(b) = lambda(x) -> x + b
+let r5 = mk(h)(h)
+function sec(f, x) = f(x, h)
+let r6 = sec((+), h)
+function fold(f, a) = reduce(a, f)
+let r7 = fold((+), d) + h
+// EXPECT: r1 = [3.0, 5.0]
+// EXPECT: r2 = [6.0, 10.0]
+// EXPECT: r3 = [3.0, 5.0]
+// EXPECT: r4 = [2.0, 2.0]
+// EXPECT: r5 = 1000.0
+// EXPECT: r6 = 1000.0
+// EXPECT: r7 = 3.5

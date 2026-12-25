@@ -483,11 +483,7 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
         // Ragged-family classification (mirrors genPrintStatements): the
         // three stdout-producing shapes defer (M2.7); a bare ragged sub-view
         // is comment-only (no stdout).
-        // (a second name, `let s = r`, owns a copy of r's rows and prints
-        // like the literal: genPrintStatements' case (d))
-        let isRaggedLiteralBinding =
-            (Blade.CodeGen.isRaggedArrayType arrType || Blade.CodeGen.isDepIdxArrayType arrType)
-            && (b.Value.IsIRArrayLit || b.Value.IsIRVar)
+        let isRaggedLiteralBinding = Blade.CodeGen.isPrintedRaggedRows arrType b.Value
         let isRaggedPeelOutput =
             Blade.CodeGen.isRaggedArrayType arrType
             && (match unwrapMaterialization b.Value with IRApplyCombinator _ -> true | _ -> false)
@@ -576,7 +572,7 @@ let printBindingsOnly (progName: string) (lookup: IRId -> Value option) (forcedI
             | Some names -> Set.contains b.Name names
             // Elaborator-internal `__` names are not echoed (genPrintStatements'
             // twin, CodeGen.isInternalBindingName).
-            | None -> not (Blade.CodeGen.isInternalBindingName b.Name)
+            | None -> not (Blade.CodeGen.isInternalBindingName b.Name || irModule.StaticTables.Contains b.Id)
         if isPrintable && wanted then
             // Type dispatch mirrors genPrintStatements after IR.stripUnits.
             match stripUnits b.Type with

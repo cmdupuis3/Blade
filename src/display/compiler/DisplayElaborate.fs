@@ -212,6 +212,7 @@ let rec private rewriteExpr (aliases: Set<string>) (e: Expr) : Result<Expr, stri
     | ExprKind.ExprGroupBucket g -> r g |> Result.map (fun g' -> inheritSpan e (ExprGroupBucket g'))
     | ExprKind.ExprAlign (es, spec) -> rList es |> Result.map (fun es' -> inheritSpan e (ExprAlign (es', spec)))
     | ExprKind.ExprJoin (es, d) -> rList es |> Result.map (fun es' -> inheritSpan e (ExprJoin (es', d)))
+    | ExprKind.ExprSubset (a, d, rng) -> r a |> Result.bind (fun a' -> r rng |> Result.map (fun g -> inheritSpan e (ExprSubset (a', d, g))))
     | ExprKind.ExprTupleIndex (t, i) ->
         r t |> Result.bind (fun t' -> r i |> Result.map (fun i' -> inheritSpan e (ExprTupleIndex (t', i'))))
     | ExprKind.ExprGuard (c, b) ->

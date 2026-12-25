@@ -58,10 +58,11 @@ let mayName (sel: Set<string>) (name: string) : bool =
 /// An internal binding (a leading `__` on the last dotted segment, so a
 /// qualified `Lib.__sfj18` counts) prints only when a selection names it --
 /// except a bare top-level expression's `__expr<N>`, which prints by default.
+/// So is `let _ = e`, whose binding is the carrier of no name, `_()` (printing it was BL9002).
 /// The one predicate every printer and every plan reads.
 let isInternal (name: string) : bool =
     let seg = match name.LastIndexOf '.' with -1 -> name | i -> name.Substring(i + 1)
-    seg.StartsWith "__" && not (System.Text.RegularExpressions.Regex.IsMatch(seg, @"^__expr\d+$"))
+    seg = "_()" || seg.StartsWith "__" && not (System.Text.RegularExpressions.Regex.IsMatch(seg, @"^__expr\d+$"))
 
 /// Is the binding `name` PRINTED under the current selection, as far as a
 /// pre-qualification plan can tell? True without a selection (every binding

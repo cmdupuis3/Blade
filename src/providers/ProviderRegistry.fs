@@ -257,6 +257,13 @@ type ProviderSpec = {
     /// DimLengths = `[cardinality]` (the pool as one axis) with the payload
     /// in ascending-lex canonical order. Args: store path, variable name.
     ReadWreathPool: (string -> string -> Result<ProviderVarData, string>) option
+    /// The F#-side canonical-pool reader of a depth-1 PACKED (SymIdx/AntisymIdx)
+    /// variable: the pool a GenReadPacked read assembles, whatever the store's
+    /// layout. DimLengths = `[cardinality; trailing dense lengths]`, the cells
+    /// ascending-lex and row-major. Some exactly when GenReadPacked is; the
+    /// interpreter materializes from it, and the provider tests read back what
+    /// a program wrote. Args: store path, variable name.
+    ReadPackedPool: (string -> string -> Result<ProviderVarData, string>) option
     /// Runtime C++ compound (masked) reader; None rejects load_compound
     /// loudly. Args: path, varName, maskName, cppVarName, varArrType, maskArrType.
     GenReadCompoundVar: (string -> string -> string -> string -> IRArrayType -> IRArrayType -> string list) option
@@ -367,6 +374,7 @@ let private resolving (spec: ProviderSpec) : ProviderSpec =
         ReadVarData = fun path varName -> spec.ReadVarData (r path) varName
         MissingRuleOf = fun path varName -> spec.MissingRuleOf (r path) varName
         ReadWreathPool = spec.ReadWreathPool |> Option.map (fun f -> fun path varName -> f (r path) varName)
+        ReadPackedPool = spec.ReadPackedPool |> Option.map (fun f -> fun path varName -> f (r path) varName)
         StreamRowsBlock = spec.StreamRowsBlock |> Option.map (fun f -> fun path varName -> f (r path) varName)
         VarDimNames = fun path varName -> spec.VarDimNames (r path) varName
         Fingerprint = fun path -> spec.Fingerprint (r path)

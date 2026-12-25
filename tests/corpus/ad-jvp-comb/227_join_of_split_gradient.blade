@@ -1,0 +1,14 @@
+// TEST: The Gradient Through A Join Of A Split Is The Identity's
+import ad
+type P = Idx<4>
+function through(p: Array<Float64 like P>) -> Float64 = {
+    let (l, r) = split(p, 0, 1)
+    let q = join(l, r, 0)
+    reduce(q * q, (+))
+}
+let p: Array<Float64 like P> = [1.0, 2.0, 3.0, 4.0]
+let mut g: Array<Float64 like P> = [0.0, 0.0, 0.0, 0.0]
+let l = ad.grad(through)(p, g)
+let gap = reduce(abs(g - 2.0 * p), (+))
+// EXPECT: l = 30.0
+// EXPECT: gap = 0.0

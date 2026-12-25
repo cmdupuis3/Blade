@@ -19,9 +19,33 @@ let c = a + b * a - b |> compute      // one loop, no arrays for the steps
 | Hands a dense array to a file writer without a copy | | |
 | Skips an array that is only read once | `compute-elision` | `BLADE_COMPUTE_ELIDE` |
 | Folds a map without storing it | `fold-form` | |
+| Keeps a small array of fixed shape in the frame, not on the heap | `stack-cells` | `BLADE_STACK_CELLS` |
+| Lets a recursion's step write its row itself | `row-dest` | `BLADE_ROW_DEST` |
 
 Set a switch to `0` to compare. None of these changes which values a program computes, apart from
 rounding: joined steps let `a * b + c` be rounded once ([fast-folds.md](fast-folds.md)).
+
+## Small arrays
+
+A 3 x 3 matrix on the heap is two blocks of memory: its cells and its row table. An array of at most 64
+cells whose lengths are known at compile time is kept in the function's frame instead, when the function
+that makes it also drops it. A call writes its result straight into the caller's frame.
+
+```blade
+type R = Idx<3>
+type M = Array<Float64 like R, R>
+function product(a: M, b: M) -> M = (range<R, R> <@> lambda(i, j) -> prodsum(a(i), b(j))) |> compute
+function trace(a: M) -> Float64 = {
+    let square = product(a, a)          // no heap block: `product` writes into this frame
+    square(0, 0) + square(1, 1) + square(2, 2)
+}
+let m: M = [[1.0, 2.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 3.0]]
+let t = trace(m)
+// EXPECT: t = 15.0
+```
+
+Larger arrays stay on the heap, and so do the arrays of a function that calls itself and of the functions
+it calls: their frames stay small, so the recursion can go as deep as before.
 
 ## When it does not
 
@@ -34,6 +58,27 @@ This was learned from a real bug. A recursion whose test had a side effect was o
 different answer. Since then a test may only call functions that are shown to have none.
 
 A user never has to declare a function pure. If the compiler cannot tell, it keeps the program as written.
+
+## When memory is freed
+
+A function frees every array it made, except the ones it returns. Those belong to its caller, which frees
+them in turn: one array, each array of a tuple or a struct (a tuple inside a tuple too), or the one that a
+returned `if` or `match` picks.
+
+```blade
+type J = Idx<4>
+type A = Array<Float64 like J>
+function second_row(k: Int64) -> A = {
+    let table = method_for(range<J>, range<J>) <@> lambda(i, j) -> Float64(i * 4 + j + k) |> compute
+    let row = table(1)
+    row                               // a copy of the row leaves, the table is freed
+}
+let r = second_row(1)
+// EXPECT: r = [5.0, 6.0, 7.0, 8.0]
+```
+
+A `mut` parameter that a function hands back, or a row of one, stays the caller's own array: nothing is
+copied and nothing is freed twice.
 
 ## Not built
 

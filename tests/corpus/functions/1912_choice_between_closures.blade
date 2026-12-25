@@ -1,0 +1,46 @@
+// TEST: A Choice Between Two Closures, Or A Closure And A Function
+// Gap G1104. An `if` or a `match` between two lambdas of which one captures did not compile
+// (BL9002): two closures are two C++ types. Each arm is now a function value of one type.
+type I = Idx<3>
+let xs: Array<Float64 like I> = [4.0, 1.0, -2.0]
+let s: Float64 = 4.0
+let k: Int64 = 2
+function twice(z: Float64) -> Float64 = z * 2.0
+function thrice(z: Float64) -> Float64 = z * 3.0
+let f = if s > 1.0 then lambda(z: Float64) -> z + s else lambda(z: Float64) -> z
+let top = f(1.0)
+let g = if s > 9.0 then twice else lambda(z: Float64) -> z - s
+let mixed = g(1.0)
+let h = if s > 1.0 then twice else thrice
+let declared = h(5.0)
+let m = match k with
+    | 1 -> twice
+    | n if n > 5 -> lambda(z: Float64) -> z * Float64(n)
+    | _ -> lambda(z: Float64) -> z + xs(0)
+let matched = m(1.0)
+function pick(a: Float64, up: Bool) -> Float64 = {
+    let add = lambda(z: Float64) -> z + a
+    let chosen = if up then add else (if a > 2.0 then twice else lambda(z: Float64) -> -z)
+    chosen(10.0)
+}
+let up = pick(1.0, true)
+let down = pick(1.0, false)
+let far = pick(3.0, false)
+function apply(q: Float64 -> Float64, z: Float64) -> Float64 = q(q(z))
+let passed = apply(if s > 1.0 then lambda(z: Float64) -> z + s else twice, 1.0)
+let mapped = method_for(xs) <@> lambda(v) -> f(v) |> compute
+let b = {
+    let t = 10.0 * s
+    let w = if t > 1.0 then lambda(z: Float64) -> z + t else lambda(z: Float64) -> xs(1)
+    w(2.0)
+}
+// EXPECT: top = 5.0
+// EXPECT: mixed = -3.0
+// EXPECT: declared = 10.0
+// EXPECT: matched = 5.0
+// EXPECT: up = 11.0
+// EXPECT: down = -10.0
+// EXPECT: far = 20.0
+// EXPECT: passed = 9.0
+// EXPECT: mapped = [8.0, 5.0, 2.0]
+// EXPECT: b = 42.0

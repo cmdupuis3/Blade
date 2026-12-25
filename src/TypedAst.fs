@@ -226,6 +226,8 @@ and TypedExprKind =
     | TExprZip of TypedExpr list
     | TExprStack of TypedExpr list
     | TExprJoin of arrays: TypedExpr list * dim: int
+    /// subset(A, d, lo..hi) with its bounds folded: `length` positions of axis `dim` from `start` on
+    | TExprSubset of array: TypedExpr * dim: int * start: int64 * length: int64
     
     // Special forms
     | TExprPure of TypedExpr

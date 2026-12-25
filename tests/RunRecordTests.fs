@@ -645,7 +645,8 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
     // `workspace` row for its site: one 16-byte allocation per cell, a
     // per-worker high-water mark of ONE copy (16 bytes: each cell's copy is
     // freed before the next), at most 3 workers on a team of 3. The default
-    // build writes no `workspace` member (section 4's member lists).
+    // build writes no `workspace` member (section 4's member lists). The census
+    // counts heap pools, so the 2-cell copy stays one (BLADE_STACK_CELLS=0).
     printfn "\n--- workspace census (BLADE_WORKSPACE_CENSUS) ---"
     (let name = "record (parsed): rr_ws -- one workspace row: 301 allocs of 16 bytes, 16 bytes per worker, team of 3"
      let src =
@@ -653,7 +654,7 @@ let q = method_for(z) <@> lambda(x) where omp(x: 1) -> 10 / x |> compute
          + "let G = method_for(range<K>) <@> lambda(k) -> Float64(k) |> compute\n"
          + "let rp = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> {\n    let mut c = G\n    c((0 : K)) = Float64(i)\n    c((0 : K)) + G((0 : K))\n} |> compute\n"
          + "let s = reduce(rp, (+))\n"
-     match withPins [ ("BLADE_WORKSPACE_CENSUS", "1"); ("BLADE_OMP_THREADS", null) ] (fun () -> buildExe "rr_ws" src) with
+     match withPins [ ("BLADE_WORKSPACE_CENSUS", "1"); ("BLADE_STACK_CELLS", "0"); ("BLADE_OMP_THREADS", null) ] (fun () -> buildExe "rr_ws" src) with
      | Error e when Blade.Tests.Runner.isSkipNote e -> skip name e
      | Error e -> check name false ("build: " + e)
      | Ok exe ->

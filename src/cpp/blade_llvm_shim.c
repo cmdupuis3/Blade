@@ -574,7 +574,7 @@ static void *blade_alloc_aligned(size_t bytes) {
     size_t rounded = (want + (size_t)(BLADE_POOL_ALIGN - 1))
                      & ~(size_t)(BLADE_POOL_ALIGN - 1);
     if (rounded < want || rounded + BLADE_POOL_HDR < rounded)
-        blade_panic("error[BL8006]: allocation size overflow");
+        blade_panic("error[BL8005]: allocation size overflow");
 #if BLADE_SMALL_ON
     if (rounded <= BLADE_SMALL_MAX) {
         int c = (int)(rounded / (size_t)BLADE_POOL_ALIGN) - 1;
@@ -617,7 +617,7 @@ static void *blade_alloc_aligned(size_t bytes) {
         raw = (char *)blade_raw_alloc(rounded + BLADE_POOL_HDR);
     }
 #endif
-    if (!raw) blade_panic("error[BL8006]: out of memory");
+    if (!raw) blade_panic("error[BL8005]: out of memory");
     *(size_t *)raw = rounded;
     BLADE_CENSUS_ALLOC(rounded);
     /* NO memset. Zeros the language promises (a recursive array's unbuilt
@@ -636,11 +636,12 @@ static void *blade_alloc_aligned(size_t bytes) {
  * subsequent write run off the end. */
 static size_t blade_pool_bytes(long long n, long long elemBytes) {
     size_t cells, each;
-    if (n < 0 || elemBytes <= 0) blade_panic("error[BL8006]: negative allocation length");
+    if (n < 0 || elemBytes <= 0) blade_panic("error[BL8005]: negative allocation length");
     cells = (size_t)n;
     each = (size_t)elemBytes;
-    if (cells != 0 && cells > (size_t)-1 / each)
-        blade_panic("error[BL8006]: allocation size overflow");
+    /* (the C++ lane's limit too, blade_pool::require_bytes_fit) */
+    if (cells != 0 && cells > ((size_t)-1 / 2) / each)
+        blade_panic("error[BL8005]: allocation size overflow");
     return cells * each;
 }
 

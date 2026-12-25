@@ -73,7 +73,10 @@ let interpExpectedUnsupported : (string * string) list =
       "A map whose kernel takes its first operand WHOLE inside a function body", "reduce over a non-array value"
       "A top-level map whose kernel takes one operand WHOLE, in either position", "reduce over a non-array value"
       // a map over a STORED keyed array; a map over its domain and keyed reads are interpreted
-      "A map over a keyed array shares its key table and may outlive it", "apply over ragged/grouped/compound input" ]
+      "A map over a keyed array shares its key table and may outlive it", "apply over ragged/grouped/compound input"
+      // G736: an array past the interpreter's cell limit is no failure of the program: it has no room for it and says so
+      // (ArrayOps.cellCount), and a session runs the program compiled. The compiled lanes stop at the allocation, BL8005.
+      "Run-time lengths that multiply past a 64-bit count (aborts)", "error[BL7001]: the interpreter holds at most" ]
       // (The G199 entry loops/690, "A Reynolds-wrapped fold map kernel reads a deferred map, then a write under the borrow", left this
       // list in the borrow round, 2026-11-23: loops/690 is a (rejects) probe now -- it wrote x while d
       // was still used -- so the interpreter differential never evaluates it.)
@@ -247,6 +250,10 @@ let private pinFpContractOff () =
 /// the ` #<hex>` suffixes first (the pins spell the decimal text).
 let printBitsCategories : string list = [ "numeric-widths" ]
 
+/// The bits of a NaN are not compared: which NaN an operation gives is the processor's and the C library's choice
+/// (`a % 0.0`, a folded `0.0 / 0.0`: gaps G847, G1045), and no program can see it but through this channel.
+let private nanBits = System.Text.RegularExpressions.Regex("\\bnan #[0-9a-f]{8}(?:[0-9a-f]{8})?\\b")
+
 let private bitsSuffix = System.Text.RegularExpressions.Regex(" #[0-9a-f]{8}(?:[0-9a-f]{8})?\\b")
 
 /// How many tests' compiled side may be in flight ahead of the test being
@@ -391,8 +398,11 @@ let runInterpDiffTestsOver (slice: Slice) (categories: string list) : BlockResul
             elif (rawPointerLine interp.Stdout).IsSome then
                 fail name ($"interp output prints a raw pointer: {(rawPointerLine interp.Stdout).Value}")
             else
-                let mine = normalize interp.Stdout
-                let theirs = normalize compiledOut
+                let compared (out: string) =
+                    let out = normalize out
+                    if Blade.Interp.CppFormat.printBitsRequested () then nanBits.Replace(out, "nan") else out
+                let mine = compared interp.Stdout
+                let theirs = compared compiledOut
                 if mine <> theirs then
                     fail name "stdout diverges from compiled binary"
                     // From the first line that differs.

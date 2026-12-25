@@ -21,6 +21,10 @@ blade setup            # save the settings now in the environment
 not enough: on Windows a second MinGW earlier on the path lets `g++` start and then fail without a
 message.
 
+Some versions of g++ compile right programs wrongly, and Blade passes them a flag against it: g++ 15 and later
+(`-fno-tree-forwprop`), and 15.0 to 15.2, the default of Ubuntu 26.04 (`-ffp-contract=on`). `blade doctor` names
+the flags in its g++ row, and `BLADE_GCC_PERM_GUARD=off` drops them.
+
 ## Settings
 
 Each setting is an environment variable, or a key of the same name in `blade.toolchain.json` beside the

@@ -1,0 +1,23 @@
+// TEST: Math qr: tall, wide and rank-deficient matrices
+// A = Q R with orthonormal columns in Q and a diagonal of R that is not negative,
+// which makes the factors of a full-rank matrix unique: the tall one is compared
+// with `numpy.linalg.qr`, its signs fixed the same way. The wide one is exact. The
+// last has two equal columns: R(1, 1) is 0 and A = Q R still holds.
+import math as m
+let A: Array<Float64 like Idx<5>, Idx<4>> = [[2.0, -1.0, 0.0, 3.0], [1.0, 4.0, -2.0, 0.0], [0.0, 5.0, 1.0, -1.0], [3.0, 0.0, 2.0, 6.0], [1.0, 1.0, 1.0, 1.0]]
+let (Q, R) = m.qr(A)
+let numpy_q: Array<Float64 like Idx<5>, Idx<4>> = [[0.5163977794943222, -0.21500329089188294, -0.2686984990450116, -0.47357198383493637], [0.25819888974716115, 0.5835803609922536, -0.7244376370556472, 0.12768259664330905], [0.0, 0.767868896042439, 0.47505011843481526, -0.055737604107450475], [0.7745966692414835, -0.09214426752509272, 0.33601105938072284, 0.5083585736324946], [0.25819888974716115, 0.12285902336679025, 0.25380145700350176, -0.7056143498709202]]
+let numpy_r: Array<Float64 like Idx<4>, Idx<4>> = [[3.8729833462074166, 0.7745966692414835, 1.2909944487358058, 6.4549722436790296], [0.0, 6.511528238439882, -0.46072133762546347, -1.8428853505018543], [0.0, 0.0, 2.8497489683110575, 0.9887221977179887], [0.0, 0.0, 0.0, 0.9795587445266882]]
+let larger = lambda(p: Float64, q: Float64) -> if p > q then p else q
+let q_ok = reduce(abs(Q - numpy_q), larger, 0.0, axes = 2) < 1e-14
+let r_ok = reduce(abs(R - numpy_r), larger, 0.0, axes = 2) < 1e-14
+let W: Array<Float64 like Idx<2>, Idx<3>> = [[0.0, 2.0, 1.0], [3.0, 4.0, 5.0]]
+let (Qw, Rw) = m.qr(W)
+let D: Array<Float64 like Idx<3>, Idx<2>> = [[1.0, 1.0], [2.0, 2.0], [2.0, 2.0]]
+let (Qd, Rd) = m.qr(D)
+let d_ok = reduce(abs(m.matmul(Qd, Rd) - D), larger, 0.0, axes = 2) < 1e-14 && abs(Rd(1, 1)) < 1e-14
+// EXPECT: q_ok = true
+// EXPECT: r_ok = true
+// EXPECT: Qw = [[0.0, 1.0], [1.0, 0.0]]
+// EXPECT: Rw = [[3.0, 4.0, 5.0], [0.0, 2.0, 1.0]]
+// EXPECT: d_ok = true

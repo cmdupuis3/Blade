@@ -1,0 +1,22 @@
+// TEST: An imported static array is an array
+// MODULE: Main
+// Gap G865, across modules: named, qualified, at compile time and at run time.
+module Main
+from Lib import arr, spec
+import Lib as L
+let static q = arr(2)
+let static lq = L.arr(1) + length(arr)
+let r = rank(arr)
+let e = extents(L.arr)
+let total = reduce(arr, (+))
+let second = spec(1)
+let half: Float32 = L.t[0](0)
+type I = Idx<q>
+let z: Array<Float64 like I> = [1.0, 2.0, 3.0]
+// EXPECT: q = 3
+// EXPECT: lq = 5
+// EXPECT: r = 1
+// EXPECT: e = 3
+// EXPECT: total = 6
+// EXPECT: second = (1, 1, 2)
+// EXPECT: half = 0.5

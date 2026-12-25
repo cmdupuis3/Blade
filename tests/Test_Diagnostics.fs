@@ -366,6 +366,18 @@ let runDiagnosticsCoreTests () : BlockResult =
     check "BLADE_GCC_PERM_GUARD=off drops the flag and the runtime header's pragma"
         (Blade.Build.permutationGuardFlagsFor "off" (Some 16) = " -DBLADE_KEEP_FORWPROP")
         (Blade.Build.permutationGuardFlagsFor "off" (Some 16))
+    // the second fault, g++ 15.0 to 15.2 (Build.contractGuardFlagsFor, gap G1066)
+    let contractOf (mode: string) (line: string) = Blade.Build.contractGuardFlagsFor "" mode (Blade.Build.gppVersionOf line)
+    check "g++ 15.2 contracts inside one expression only, 15.3, 16 and 14 as before"
+        (contractOf "fast" "g++ (Ubuntu 15.2.0-5ubuntu1) 15.2.0" = " -ffp-contract=on"
+         && contractOf "fast" "g++ (GCC) 15.3.1 20261001 (Red Hat 15.3.1-1)" = ""
+         && contractOf "fast" "g++.exe (Rev2, Built by MSYS2 project) 16.2.0" = ""
+         && contractOf "fast" "g++ (Ubuntu 14.2.0-4ubuntu2~24.04) 14.2.0" = "")
+        (contractOf "fast" "g++ (Ubuntu 15.2.0-5ubuntu1) 15.2.0")
+    check "g++ 15.2 keeps an asked-for contraction mode, and BLADE_GCC_PERM_GUARD=off keeps fast"
+        (contractOf "off" "g++ (GCC) 15.2.0" = " -DBLADE_KEEP_FP_CONTRACT"
+         && Blade.Build.contractGuardFlagsFor "off" "fast" (Some (15, 2)) = " -DBLADE_KEEP_FP_CONTRACT")
+        (contractOf "off" "g++ (GCC) 15.2.0")
 
     // -- `blade run` names an OS-level crash (Build.describeCrashExit) -------
     // A panic exits 1 with its own error line and is NOT a crash; an ordinary

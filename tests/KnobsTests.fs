@@ -65,6 +65,13 @@ let private normalize (s: string) =
     s.Replace(AppContext.BaseDirectory.Replace("\\", "\\\\"), (if OperatingSystem.IsWindows() then "<base>\\\\" else "<base>/"))
      .Replace(stores.Replace("\\", "\\\\"), (if OperatingSystem.IsWindows() then "<localappdata>\\\\Blade" else "<localappdata>/Blade"))
 
+/// The recorded texts of `Build.optFlags`, here and in the K16b tables, come from a g++ that needs no permutation
+/// guard; the reader's text on a g++ 15 or later carries its flag (gap G1044).
+let private withoutPermutationGuard (flags: string) : string =
+    match Build.permutationGuardFlags () with
+    | "" -> flags
+    | guard -> flags.Replace(guard, "")
+
 /// The tables were recorded on Windows. Elsewhere a row's paths, in its setting
 /// and in the recorded text, are read as this system's: `C:\bt\cache` is
 /// `/bt/cache`. (Not a `\` before a quote: that one escapes the quote.)
@@ -129,10 +136,7 @@ let private readers : (string * ((string * string option) list -> unit -> string
       "Toolchain.activePath", (fun _ () -> normalize (fmtStr (Toolchain.activePath ())))
       "Toolchain.poolRetention", (fun _ () -> fmtPool (Toolchain.poolRetention ()))
       "Toolchain.getWithOrigin", (fun _ () -> fmtOrigin (Toolchain.getWithOrigin Knobs.blasPrefer.Name))
-      // (the tables were recorded with a g++ that needs no permutation guard)
-      "Build.optFlags", (fun _ () ->
-        let flags = Build.optFlags ()
-        fmtStr (match Build.permutationGuardFlags () with "" -> flags | guard -> flags.Replace(guard, "")))
+      "Build.optFlags", (fun _ () -> withoutPermutationGuard (fmtStr (Build.optFlags ())))
       "Build.llvmOptFlags", (fun _ () -> fmtStr (Build.llvmOptFlags ()))
       "Build.llvmEnabled", (fun _ () -> fmtBool (Build.llvmEnabled ()))
       "Build.resolveClang", (fun _ () -> fmtOpt (Build.resolveClang ()))
@@ -1062,7 +1066,9 @@ let private k16bRun (r: K16bReader) : string =
             | ty ->
             match ty.GetMethod(m, k16bFlags) with
             | null -> $"NO METHOD {t}.{m}"
-            | mi -> k16bShow mi.ReturnType (mi.Invoke((null: objnull), args |> List.map box |> Array.ofList))
+            | mi ->
+                let shown = k16bShow mi.ReturnType (mi.Invoke((null: objnull), args |> List.map box |> Array.ofList))
+                if (t, m) = ("Blade.Build", "optFlags") then withoutPermutationGuard shown else shown
         | K16bInline n -> k16bInlineNew n
     with
     | :? TargetInvocationException as e -> "THROWS " + (match e.InnerException with null -> e.GetType().Name | i -> i.GetType().Name)

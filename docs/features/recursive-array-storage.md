@@ -94,6 +94,7 @@ The full conditions are in [knob-notes.md](../reference/knob-notes.md), under ea
 
 ## Not built
 
+- A length known only at run time, for the axis that recurs or for a slice's axis. Both are refused (BL3030).
 - `converged_at(x)`, the step at which the guard became false, and a warning on folds that count the
   repeated rows.
 - The ring for a guarded array.

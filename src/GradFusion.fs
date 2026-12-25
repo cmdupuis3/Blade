@@ -212,7 +212,7 @@ let internal isArrayish (known: Set<string>) (resolved: Expr) (original: Expr) :
     let rec go (x: Expr) =
         match x.Kind with
         | ExprKind.ExprArrayLit _ | ExprKind.ExprStack _ | ExprKind.ExprSequence _
-        | ExprKind.ExprJoin _ | ExprKind.ExprZip _ | ExprKind.ExprReplicate _
+        | ExprKind.ExprJoin _ | ExprKind.ExprSubset _ | ExprKind.ExprZip _ | ExprKind.ExprReplicate _
         | ExprKind.ExprRange _ | ExprKind.ExprCompute _ | ExprKind.ExprRead _ -> true
         | ExprKind.ExprTyped (i, _) -> go i
         | _ -> false
@@ -269,7 +269,7 @@ let rec internal containsPipelineOp (e: Expr) : bool =
     | ExprKind.ExprAlign (es, _) | ExprKind.ExprJoin (es, _) -> any es
     | ExprKind.ExprBlock (ss, fe) -> (ss |> List.exists stmtContainsPipelineOp) || opt fe
     | ExprKind.ExprObjectFor k -> containsPipelineOp k
-    | ExprKind.ExprDotDot (l, h) -> containsPipelineOp l || containsPipelineOp h
+    | ExprKind.ExprDotDot (l, h) | ExprKind.ExprSubset (l, _, h) -> containsPipelineOp l || containsPipelineOp h
     | ExprKind.ExprHalo (_, o) -> containsPipelineOp o
     | ExprKind.ExprPure i | ExprKind.ExprCompute i | ExprKind.ExprRead i
     | ExprKind.ExprRank i | ExprKind.ExprUnique i | ExprKind.ExprGroupBucket i
@@ -539,6 +539,7 @@ let internal fusePipelinesEnvIn (ctx: Ctx) (env0: Map<string, Expr>) (arrays0: S
         | ExprKind.ExprSequence es -> re (ExprSequence (gl es))
         | ExprKind.ExprZip es -> re (ExprZip (gl es))
         | ExprKind.ExprJoin (es, d) -> re (ExprJoin (gl es, d))
+        | ExprKind.ExprSubset (a, d, rng) -> re (ExprSubset (g a, d, rng))
         | ExprKind.ExprMethodFor ops -> re (ExprMethodFor (gl ops))
         | ExprKind.ExprObjectFor k -> re (ExprObjectFor (g k))
         | ExprKind.ExprReplicate (c, b) -> re (ExprReplicate (g c, g b))

@@ -1,0 +1,29 @@
+// TEST: Reverse Mode Through Overwrites In A Function Called Inside A Loop
+// Gap G869. The called body's own names are overwritten in every pass of the fold:
+// (67.5, 202.5) before, for the sum of (v (1 + x))^2.
+import ad
+function step(p: Float64, x: Float64) -> Float64 = {
+    let mut s = p
+    s += s * x
+    s * s
+}
+function cells(p: Float64, x: Float64) -> Float64 = {
+    let mut a: Array<Float64 like Idx<2>> = [p, x]
+    a(0) *= a(1)
+    a(1) = a(0) * a(0)
+    a(0) = a(1) * a(0)
+    a(0) + a(1)
+}
+function f(x: Float64) -> Float64 = {
+    let xs: Array<Float64 like Idx<4>> = [1.0, 2.0, 3.0, 4.0]
+    reduce(method_for(xs) <@> lambda(v) -> step(v, x), (+))
+}
+function g(x: Float64) -> Float64 = {
+    let xs: Array<Float64 like Idx<2>> = [1.0, 2.0]
+    reduce(method_for(xs) <@> lambda(v) -> cells(v, x), (+))
+}
+let r = ad.grad(f)(Float64(0.5))
+let t = ad.grad(g)(Float64(2.0))
+// t: the sum of (v x)^3 + (v x)^2 = 9 x^3 + 5 x^2
+// EXPECT: r = (67.5, 90.0)
+// EXPECT: t = (92.0, 128.0)

@@ -32,6 +32,13 @@ let private withGate (value: string option) (f: unit -> 'a) : 'a =
     System.Environment.SetEnvironmentVariable(gateVar, (Option.toObj value))
     try f () finally System.Environment.SetEnvironmentVariable(gateVar, prev)
 
+/// The cases that read the pools of an emission: small arrays stay on the heap
+/// (BLADE_STACK_CELLS=0), or a small extent would leave none to read.
+let private onHeap (f: unit -> 'a) : 'a =
+    let prev = System.Environment.GetEnvironmentVariable "BLADE_STACK_CELLS"
+    System.Environment.SetEnvironmentVariable("BLADE_STACK_CELLS", "0")
+    try f () finally System.Environment.SetEnvironmentVariable("BLADE_STACK_CELLS", prev)
+
 let private cppOf (name: string) (gate: string option) (src: string) : Result<string, string> =
     withGate gate (fun () ->
         try
@@ -425,13 +432,13 @@ let private zeroFillCase (c: ZeroFillCase) : bool option list =
             match zeroFillIrFacts ir dims with
             | Error e -> Error $"n = {n}: IR: {e}"
             | Ok () ->
-            match (try Ok (fst (CodeGen.genSelfContainedProgramFromIR ir $"{name}_{n}")) with ex -> Error ex.Message) with
+            match (try Ok (onHeap (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir $"{name}_{n}"))) with ex -> Error ex.Message) with
             | Error e -> Error $"n = {n}: codegen: {e}"
             | Ok cpp ->
             match zeroFillCppFacts cpp dims with
             | Error e -> Error $"n = {n}: C++: {e}"
             | Ok () ->
-            match (try EmitLlvm.tryEmitProgramNamed $"{name}_{n}" ir with ex -> Error ("raised: " + ex.Message)) with
+            match (try onHeap (fun () -> EmitLlvm.tryEmitProgramNamed $"{name}_{n}" ir) with ex -> Error ("raised: " + ex.Message)) with
             | Error why -> Error $"n = {n}: the LLVM lane refused the program (it must take it): {why}"
             | Ok ll ->
             match zeroFillLlvmFacts ll dims with
@@ -565,7 +572,7 @@ let private g78Case (name: string) (src: Result<string, string>) (fns: string li
     match (try lower src with ex -> Error ex.Message) with
     | Error e -> resultLine Fail name $"lower: {e}"; false
     | Ok ir ->
-    match (try EmitLlvm.tryEmitProgramNamed name ir with ex -> Error ("raised: " + ex.Message)) with
+    match (try onHeap (fun () -> EmitLlvm.tryEmitProgramNamed name ir) with ex -> Error ("raised: " + ex.Message)) with
     | Error why -> resultLine Fail name $"the LLVM lane refused the program (it must take it): {why}"; false
     | Ok ll ->
         let results =

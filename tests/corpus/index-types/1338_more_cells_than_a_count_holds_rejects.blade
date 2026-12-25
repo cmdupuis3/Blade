@@ -1,0 +1,6 @@
+// TEST: An array whose literal lengths multiply past a 64-bit count (rejects)
+// Gap G736: 4 rows of 2^62 cells are 2^64, a count that wrapped to 0: a small pool, and writes past its end.
+type A = Idx<4>
+type B = Idx<4611686018427387904>
+let x: Array<Float64 like A, B> = zero
+// ERROR: BL4003

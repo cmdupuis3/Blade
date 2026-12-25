@@ -1,0 +1,18 @@
+// TEST: A Stored Array With Its Own Compute As An Arm
+// Gap G1072. `(xs |> compute)` of an array that is stored already is the array, but the
+// choice was declared as a bare pointer, and the C++ did not compile (BL9002).
+type I = Idx<3>
+type J = Idx<2>
+let xs: Array<Float64 like I> = [1.0, 2.0, 0.0]
+let mut ys: Array<Float64 like I> = [4.0, -1.0, 3.0]
+let m: Array<Int64 like J, I> = [[1, 2, 3], [4, 5, 6]]
+let one = if xs(0) > 1.0 then (xs |> compute) else ys
+let other = if xs(0) < 2.0 then (xs |> compute) else (ys |> compute)
+let both = match m(0, 1) with | 2 -> (ys |> compute) | _ -> xs
+let grid = if xs(1) > 1.0 then (m |> compute) else m
+let total = reduce(if xs(0) > 1.0 then (xs |> compute) else ys, (+))
+// EXPECT: one = [4.0, -1.0, 3.0]
+// EXPECT: other = [1.0, 2.0, 0.0]
+// EXPECT: both = [4.0, -1.0, 3.0]
+// EXPECT: grid = [[1, 2, 3], [4, 5, 6]]
+// EXPECT: total = 6.0

@@ -160,9 +160,11 @@ let private checkGpp () : CheckResult * bool =
             { Key = "gpp"; Title = "g++ / OpenMP"; Status = StatusOk
               Detail =
                 $"{version} -- compiles and runs (OpenMP max threads {threads})"
-                + (match (Build.permutationGuardFlags ()).Trim() with
-                   | "-fno-tree-forwprop" -> "; built with -fno-tree-forwprop: this g++ compiles some paired sums and differences wrongly (BLADE_GCC_PERM_GUARD)"
-                   | _ -> "")
+                + (match (Build.permutationGuardFlags ()).Split(' ') |> Array.filter (fun f -> f.StartsWith "-f") with
+                   | [||] -> ""
+                   | flags ->
+                       let flags = String.concat " " flags
+                       $"; built with {flags}: this g++ compiles some paired sums and differences wrongly (BLADE_GCC_PERM_GUARD)")
               Origin = "" }, true
         | Ok (code, _) -> fail $"compiled but run failed (exit {code})"
         | Error e -> fail $"compiled but run failed: {Build.BuildFailure.text e}"

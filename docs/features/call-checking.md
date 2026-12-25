@@ -11,7 +11,7 @@ An argument must already be what the parameter declares.
 
 | Checked | If it fails |
 |---|---|
-| Rank: a `T^1` takes one axis, a `T^0` takes a scalar | BL3001. A call neither broadcasts nor reduces a parameter whose rank is declared |
+| Rank: a `T^1` takes one axis, a `T^0` takes a scalar, a bare `T` any rank; one letter is one element type (BL3024) | BL3001. A call neither broadcasts nor reduces a parameter whose rank is declared |
 | Element type | BL3001, or BL3020 where a cast would fix it. Nothing converts, not even Float32 to Float64: write `Float64(x)`. A literal takes the parameter's width |
 | Units | BL3006, BL3010 |
 | Index type: a `Nat<Lon>` is not a `Nat<Lat>`, even at the same length | BL3001 |

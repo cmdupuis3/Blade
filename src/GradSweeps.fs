@@ -539,6 +539,27 @@ let internal adjointOfInit (rc: RevCtx) (denv: Map<string, int list>) (xname: st
                      (Ok (0, []))
                  |> Result.map snd
              | [] -> err rc.Fname "internal: join initializer with no dims")
+        // subset(A, d, lo..hi) reads A at i + lo, so its adjoint adds each cotangent cell there and touches no
+        // other cell of A's: `dA(.., i + lo, ..) += cot(.., i, ..)`. Nested subsets add their offsets; the
+        // normalization has named any other operand.
+        | ExprKind.ExprSubset (inner, d, range) ->
+            let rec source (offsets: int list) (d: int) (range: Expr) (inner: Expr) =
+                match subsetBounds range with
+                | None -> err rc.Fname "differentiating a subset needs its bounds as numbers the module fixes: literals or module-level `let static` names (v1)"
+                | Some (lo, _) ->
+                    let offsets = offsets |> List.mapi (fun i o -> if i = d then o + lo else o)
+                    let rec strip (e: Expr) =
+                        match e.Kind with
+                        | ExprKind.ExprTyped (i, _) | ExprKind.ExprCompute i | ExprKind.ExprPure i -> strip i
+                        | _ -> e
+                    match (strip inner).Kind with
+                    | ExprKind.ExprVar a -> Ok (a, offsets)
+                    | ExprKind.ExprSubset (inner2, d2, range2) -> source offsets d2 range2 inner2
+                    | _ -> err rc.Fname "differentiating a subset needs a named array (v1); bind the array to its own let first"
+            source (dims |> List.map (fun _ -> 0)) d range inner
+            |> Result.map (fun (a, offsets) ->
+                let at (idx: Expr list) = List.map2 (fun i o -> if o = 0 then i else add i (iLit (int64 o))) idx offsets
+                accumInto a at dims cotAt)
         // LU derivative action, reverse (plan-fortran-killer-2 section 6.3):
         // for x = A^{-1} b with cotangent xbar,
         //   bbar += A^{-T} xbar            -- the TRANSPOSED solve, same factors
@@ -693,7 +714,7 @@ let internal adjointOfInit (rc: RevCtx) (denv: Map<string, int list>) (xname: st
         (match Map.tryFind xname denv with
          | Some dims -> Some (flow true (fun idx -> syn (ExprApp (v (dName xname), idx))) dims value)
          | None -> None)
-    | ExprKind.ExprTranspose _ | ExprKind.ExprStack _ | ExprKind.ExprJoin _
+    | ExprKind.ExprTranspose _ | ExprKind.ExprStack _ | ExprKind.ExprJoin _ | ExprKind.ExprSubset _
     | ExprKind.ExprGram _ | ExprKind.ExprGramApply _ | ExprKind.ExprSort _
     | ExprKind.ExprSequence _ | ExprKind.ExprReplicate _ ->
         (match Map.tryFind xname denv with
@@ -976,24 +997,34 @@ let rec internal adjointOfStmt (rc: RevCtx) (s: NStmt) : Result<NStmt list, stri
                  match adjointOfInit rc rc.Dims x value with
                  | Some r -> r
                  | None -> adjointOf rc value (v (dName x)))
-    // `y = y + e` on a whole array: the element rule, once per cell.
+    // `y = y + e` and `y = e` on a whole array: the element rule, once per cell.
+    // In the second, `e` does not read `y` (saveOverwritten kept its old cells), so
+    // each cell's cotangent is taken and zeroed as the pass comes to it.
     | NAssign ({ Kind = ExprKind.ExprVar y } as lhs, rhs) when Set.contains y rc.Arrays && Set.contains y rc.Diff ->
-        (match additiveSelf lhs rhs, Map.tryFind y rc.Dims with
-         | Some (sign, e), Some dims ->
+        (match Map.tryFind y rc.Dims with
+         | None -> err rc.Fname (unknownShapeMsg y)
+         | Some dims ->
              let idxNames = dims |> List.map (fun _ -> fresh rc.Ctx "__li")
              let idx = idxNames |> List.map v
-             (match liftedCell rc.Ctx rc.Dims rc.Arrays idx e with
-              | None -> err rc.Fname $"the array added to '{y}' has no reverse rule here (v1); bind it to a `let` first"
-              | Some cell ->
-                  let c = fresh rc.Ctx "__c"
-                  let g = inheritSpan lhs (ExprApp (v (dName y), idx))
-                  adjointOf rc cell (v c) |> Result.map (fun flows ->
-                      if flows.IsEmpty then []
-                      else
-                          List.foldBack2 (fun nm n inner -> [ NFor (nm, iLit 0L, iLit (int64 n), inner) ])
-                              idxNames dims (NLet (c, false, (if sign < 0.0 then neg g else g)) :: flows)))
-         | Some _, None -> err rc.Fname (unknownShapeMsg y)
-         | None, _ -> err rc.Fname $"assigning the whole array '{y}' is not differentiable in reverse mode; bind a fresh `let` instead")
+             let added = additiveSelf lhs rhs
+             let value = match added with Some (_, e) -> e | None -> rhs
+             match liftedCell rc.Ctx rc.Dims rc.Arrays idx value with
+             | None ->
+                 let what = if added.IsSome then "added to" else "assigned to"
+                 err rc.Fname $"the array {what} '{y}' has no reverse rule here (v1); bind it to a `let` first"
+             | Some cell ->
+                 let c = fresh rc.Ctx "__c"
+                 let g = inheritSpan lhs (ExprApp (v (dName y), idx))
+                 adjointOf rc cell (v c) |> Result.map (fun flows ->
+                     let steps =
+                         match added with
+                         | Some (sign, _) when not flows.IsEmpty -> NLet (c, false, (if sign < 0.0 then neg g else g)) :: flows
+                         | Some _ -> []
+                         | None -> NLet (c, false, g) :: NAssign (g, fLit 0.0) :: flows
+                     if steps.IsEmpty then []
+                     else
+                         List.foldBack2 (fun nm n inner -> [ NFor (nm, iLit 0L, iLit (int64 n), inner) ])
+                             idxNames dims steps))
     | NAssign (lhs, rhs) ->
         (match additiveSelf lhs rhs with
          | Some (sign, e) ->

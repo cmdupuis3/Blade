@@ -130,8 +130,8 @@ one above; a line that starts with `(` or `[` does not. `-x^2` is `-(x^2)`.
 - `let g = method_for(a) <@> f` computes nothing. `|> compute` does, and stores the result.
 - Until its last use, a waiting map borrows its inputs: writing to them is BL4005. So is writing to the
   map. Bind `|> compute` first.
-- Force a map before a condition that uses it, and before `if` chooses between arrays inside a function
-  (BL6002).
+- Force a map before a condition that uses it. An `if` or `match` inside a function may choose between
+  arrays, waiting or computed; where the compiler cannot place such a choice it refuses it (BL6002).
 - `let b = a` is a copy, and so is what a function returns. Only `let row = G(0)` and a `mut` parameter
   handed back share storage.
 
@@ -171,6 +171,7 @@ function f() -> Int64 = {
 | the sum of an array | `reduce(A, (+))` for one axis, `reduce(A, (+), axes = k)` for k. **Without `axes`, only the innermost axis is summed** |
 | several statistics in one pass | `reduce((L <@> k1) <&!> (L <@> k2), (+))`, then take the tuple apart |
 | only some cells | `mask(xs, pred)` and `compound(data, mask)`; join masks with `&&`, `\|\|` |
+| a stretch of an axis, an array cut in two | `subset(A, d, lo..hi)`, `let (l, r) = split(A, d, i)`, the inverse of `join(A, B, d)` ([subset and split](docs/features/subset-split.md)) |
 | a band, a triangle, a selection rule | a `static struct` with a `where` clause, and `range<Band>` ([domains](docs/features/domains.md)) |
 | neighbours, differences, windows | `method_for(halo<I, [-1, 0, 1]>) <@> lambda(w) -> A(w(1)) - A(w(-1))` |
 | the numbers 0 to n-1 | `0..n` (the end is excluded), or `range<I>` to keep the axis's name |

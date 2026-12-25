@@ -1,0 +1,15 @@
+// TEST: A Kernel Calls A Name That Held Two Functions (rejects)
+// ERROR: BL3006
+// Gap G1064: the sum was accepted, and converted nothing when the name's functions differed in unit.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let h: Float64<meter> = 500.0
+let q: Float64<km> = 2.0
+let t: Float64<second> = 1.5
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+function dbl(v) = v * 2.0
+function sq(v) = v * v
+let mut g = dbl
+let s = method_for(d) <@> lambda(x) -> g(x) + h |> compute
+g = sq

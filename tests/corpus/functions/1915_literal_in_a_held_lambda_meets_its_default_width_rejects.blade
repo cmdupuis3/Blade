@@ -1,0 +1,7 @@
+// TEST: an integer literal in a lambda held in a tuple meets the parameter's default width (rejects)
+// Gap G925. A call through a held value decides nothing (formalism 4.3), so `x` is
+// its default, a Float64, and `x / 2` would convert the integer. The value was 1.5.
+// ERROR: BL3020
+// ERROR-CONTAINS: write `2.0`
+let t = (lambda(x) -> x / 2, 1)
+let r = t[0](3.0)

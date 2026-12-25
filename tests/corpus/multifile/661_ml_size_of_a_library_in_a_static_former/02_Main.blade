@@ -1,0 +1,10 @@
+// TEST: A library's ml size counts the operands of a static former
+// MODULE: Main
+// Gap G737: the unfolding runs before the ml layer, so the size had no value yet.
+module Main
+from Lib import n, rep
+let A = Float64([1.0, 2.0])
+let r = static method_for(rep(A, n - 2)) <@> lambda(x, y) -> x * 2.0 + y |> compute
+let c = n
+// EXPECT: r = [[3.0, 4.0], [5.0, 6.0]]
+// EXPECT: c = 4

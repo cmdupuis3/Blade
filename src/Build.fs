@@ -224,14 +224,19 @@ let private gppVersionLine : Lazy<string> =
             | None -> ""
         with _ -> "")
 
-/// The major version in a `g++ --version` line: the first dotted number outside the parentheses (the vendor's
-/// note, `(Ubuntu 14.2.0-4ubuntu2) 14.2.0`). None for a clang that answers to the name, or an unknown spelling.
-let internal gppMajorOf (versionLine: string) : int option =
+/// The version (major, minor) in a `g++ --version` line: the first dotted number outside the parentheses (the
+/// vendor's note, `(Ubuntu 14.2.0-4ubuntu2) 14.2.0`). None for a clang that answers to the name, or an unknown
+/// spelling.
+let internal gppVersionOf (versionLine: string) : (int * int) option =
     if versionLine.Contains "clang" then None
     else
         let bare = System.Text.RegularExpressions.Regex.Replace(versionLine, @"\([^)]*\)", " ")
-        let m = System.Text.RegularExpressions.Regex.Match(bare, @"(?<![\w.])(\d+)\.\d+")
-        if m.Success then Some (int m.Groups[1].Value) else None
+        let m = System.Text.RegularExpressions.Regex.Match(bare, @"(?<![\w.])(\d+)\.(\d+)")
+        if m.Success then Some (int m.Groups[1].Value, int m.Groups[2].Value) else None
+
+/// The major version alone.
+let internal gppMajorOf (versionLine: string) : int option =
+    gppVersionOf versionLine |> Option.map fst
 
 /// THE g++ 15 / 16 PERMUTATION FAULT (gap G780; the account is in src/cpp/blade_portability.hpp, which turns the
 /// faulty pass off in the source, for programs compiled by hand). The same option on Blade's own command line covers
@@ -243,15 +248,33 @@ let internal permutationGuardFlagsFor (setting: string) (major: int option) : st
     | _, Some n when n >= 15 -> " -fno-tree-forwprop"
     | _ -> ""
 
-/// `permutationGuardFlagsFor` of the g++ on PATH.
+/// THE g++ 15.0 to 15.2 ALTERNATING-FMA FAULT (gap G1066, GCC PR 124802; the default g++ of Ubuntu 26.04 is 15.2).
+/// Under `-ffp-contract=fast` and an FMA -march, the vectorizer's pattern for `a * b -+ c` (vfmaddsub) takes a
+/// permutation of a product for the product, so the program computes `(a*b) * (a*b) -+ c`, without a message. The
+/// pattern asks for `fast`, so `on` (contraction inside one expression only) never reaches it. The flag comes after
+/// `fpContractFlag`'s, and the last one counts. The header has the same guard for programs compiled by hand;
+/// -DBLADE_KEEP_FP_CONTRACT tells it that this command line has decided. BLADE_GCC_PERM_GUARD=off drops this one too.
+let internal contractGuardFlagsFor (setting: string) (mode: string) (version: (int * int) option) : string =
+    match version with
+    | Some (15, minor) when minor < 3 ->
+        match setting, mode with
+        | ("off" | "0"), _ -> " -DBLADE_KEEP_FP_CONTRACT"
+        | _, "fast" -> " -ffp-contract=on"
+        | _ -> " -DBLADE_KEEP_FP_CONTRACT"
+    | _ -> ""
+
+/// The guards against the permutation faults of the g++ on PATH.
 let internal permutationGuardFlags () : string =
-    permutationGuardFlagsFor (Knobs.gccPermGuardMode ()) (gppMajorOf gppVersionLine.Value)
+    let setting = Knobs.gccPermGuardMode ()
+    let version = gppVersionOf gppVersionLine.Value
+    permutationGuardFlagsFor setting (version |> Option.map fst)
+    + contractGuardFlagsFor setting (Knobs.fpContractMode ()) version
 
 /// Host-compiler optimization flags shared by every g++ invocation.
 /// Currently `-O3 -march=native -ffp-contract=fast -fno-math-errno
 /// -fno-trapping-math -fwrapv` by default (see the env vars above; the errno,
-/// trapping and wrapv flags are unconditional), and the permutation guard on a
-/// g++ that needs it. Re-evaluated per call so harness env pins take effect.
+/// trapping and wrapv flags are unconditional), and the permutation guards on a
+/// g++ that needs them. Re-evaluated per call so harness env pins take effect.
 let optFlags () =
     "-O3" + marchFlag () + fpContractFlag () + " -fno-math-errno -fno-trapping-math -fwrapv" + permutationGuardFlags ()
 

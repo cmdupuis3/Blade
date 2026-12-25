@@ -53,7 +53,7 @@ exception ArrayOpUnsupported of string
 // etc.), as C++ does at the assignment. Same rules as Core.fs's private
 // toI64/toF64 and Numerics' asF64/asI64.
 
-let private toF64v (v: Value) : float =
+let toF64v (v: Value) : float =
     match v with
     | VFloat f -> f
     | VFloat32 f -> float f
@@ -67,7 +67,7 @@ let private toF64v (v: Value) : float =
     | VComplex64 (r, _) -> float r
     | _ -> nan
 
-let private toI64v (v: Value) : int64 =
+let toI64v (v: Value) : int64 =
     match v with
     | VInt n -> n
     | VInt32 n -> int64 n
@@ -1215,6 +1215,29 @@ let transposeArray (arr: BladeArray) (d1: int) (d2: int) : BladeArray =
     loop 0 []
     out
 
+/// subset(A, d, lo..hi): `length` positions of axis `dim` from `start` on, copied into a new dense array
+/// (CodeGen's materializeSubsetForm).
+let subsetArray (arr: BladeArray) (dim: int) (start: int64) (length: int64) : BladeArray =
+    let r = arr.Extents.Length
+    if dim < 0 || dim >= r then
+        raise (ArrayOpUnsupported "subset: dimension index out of range")
+    if start + length > arr.Extents[dim] then
+        raise (InterpPanic ("BL8006", Blade.IR.subsetPastEnd dim start length, None, 0))
+    let outExtents = Array.copy arr.Extents
+    outExtents[dim] <- length
+    let out = allocDense arr.ElemType arr.IndexTypes outExtents
+    let rec loop (d: int) (acc: int64 list) =
+        if d = r then
+            let dst = List.rev acc
+            writeCell out dst (readCell arr (dst |> List.mapi (fun k i -> if k = dim then i + start else i)))
+        else
+            let mutable i = 0L
+            while i < outExtents[d] do
+                loop (d + 1) (i :: acc)
+                i <- i + 1L
+    loop 0 []
+    out
+
 /// stack(A1..An): fresh LEADING axis of extent n over n same-shaped arrays,
 /// so `stack(A,B,C)(k)` selects array k (formalism 2.6). Rank r -> r+1.
 /// Mirrors CodeGen.materializeStackForm: a fresh dense pool plus a per-source
@@ -1311,7 +1334,7 @@ let negateConjugateArray (conj: bool) (src: BladeArray) : BladeArray =
 /// reconstructing the logical tuple via canon_left_justify's inverse
 /// (p_k = p_{k-1} + s_k + strict; plain dims: storage == logical). Used by
 /// decompact to walk its output and read the source at each logical coordinate.
-let private forEachStorageCell (idxTys: IRIndexType list) (extents: int64[])
+let forEachStorageCell (idxTys: IRIndexType list) (extents: int64[])
                                (visit: int64 list -> int64 list -> unit) : unit =
     // Per-flattened-dim descriptor: (dimIdx, priorGroupDims, strictConst).
     let dims = ResizeArray<int * int list * int>()
@@ -2096,7 +2119,7 @@ let tabulatedBlocks (v: Value) : (int * int64[] * (int -> BladeArray)) option =
 /// Partial (residual) sparse indexing: always a gather -- one pass over Keys in
 /// key order keeping the entries whose pinned axes match. Residual keys are the
 /// matches' free-axis coordinates (automatically distinct, parent key order).
-///   residual rank 1  -> dense Array<T,1> (trail 1) or Array<T,2> (trail>1)
+///   residual rank 1  -> dense, {matches, trailing extents...}
 ///   residual rank>=2 -> residual Sparse (its own key table, key order)
 let sparsePartial (sv: SparseValue) (pinned: (int * int64) list) (freePos: int list) : Value =
     let rr = List.length freePos
@@ -2108,7 +2131,7 @@ let sparsePartial (sv: SparseValue) (pinned: (int * int64) list) (freePos: int l
              if pinned |> List.forall (fun (pos, v) -> key[pos] = v) then
                  yield (r, freeArr |> Array.map (fun p -> key[p])) |]
     if rr = 1 then
-        if itrail = 1 then
+        if sv.TrailingExtents.Length = 0 then
             let vs = matches |> Array.map (fun (r, _) -> compactCell sv.Data r)
             VArray
                 { ElemType = sv.ElemType
@@ -2116,17 +2139,16 @@ let sparsePartial (sv: SparseValue) (pinned: (int * int64) list) (freePos: int l
                   Extents = [| int64 vs.Length |]
                   Data = storeOfValues sv.ElemType vs }
         else
-            // rank-2 dense {matches, trailing extent}: each match's whole
-            // trailing block (make_sparse_gather_dense_trail).
+            // each match's whole trailing block (make_sparse_gather_dense_trail, _blocks)
             let rows =
                 matches
                 |> Array.map (fun (r, _) ->
                     let vs = Array.init itrail (fun t -> compactCell sv.Data (r * itrail + t))
-                    storeOfValues sv.ElemType vs)
+                    reshapeFlat sv.TrailingExtents 0 (storeOfValues sv.ElemType vs))
             VArray
                 { ElemType = sv.ElemType
                   IndexTypes = []
-                  Extents = [| int64 rows.Length; sv.TrailingStride |]
+                  Extents = Array.append [| int64 rows.Length |] sv.TrailingExtents
                   Data = SNested rows }
     else
         // Residual SPARSE: sub-key table in parent key order, gathered blocks.

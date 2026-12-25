@@ -1,0 +1,15 @@
+// TEST: AD Non-Additive Overwrite Of A Number
+import ad as ad
+// ============================================================================
+// Refused (BL5500) until gap G869: the reverse sweep evaluates forward expressions
+// again at FINAL values, so the value `t` had before the statement was lost. It is
+// bound ahead of the statement now.
+// ============================================================================
+function good(x: Float64) -> Float64 = {
+    let mut t = x * 2.0
+    t = t * t
+    t + x
+}
+let (bv, dbv) = ad.grad(good)(3.0)
+// EXPECT: bv = 39.0
+// EXPECT: dbv = 25.0

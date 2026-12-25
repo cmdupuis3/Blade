@@ -151,7 +151,7 @@ let rec internal mentionsAnyOf (names: Set<string>) (e: Expr) : bool =
     | ExprKind.ExprLit _ -> false
     | ExprKind.ExprTyped (inner, _) | ExprKind.ExprUnaryOp (_, inner)
     | ExprKind.ExprPure inner | ExprKind.ExprCompute inner -> mentionsAnyOf names inner
-    | ExprKind.ExprBinOp (_, _, l, r) | ExprKind.ExprDotDot (l, r) ->
+    | ExprKind.ExprBinOp (_, _, l, r) | ExprKind.ExprDotDot (l, r) | ExprKind.ExprSubset (l, _, r) ->
         mentionsAnyOf names l || mentionsAnyOf names r
     | ExprKind.ExprApp (f, args) -> mentionsAnyOf names f || any args
     | ExprKind.ExprArrayLit es | ExprKind.ExprTuple es | ExprKind.ExprStack es -> any es
@@ -170,7 +170,7 @@ let rec internal containsSort (e: Expr) : bool =
     | ExprKind.ExprTyped (inner, _) | ExprKind.ExprUnaryOp (_, inner)
     | ExprKind.ExprPure inner | ExprKind.ExprCompute inner
     | ExprKind.ExprGuard (_, inner) | ExprKind.ExprReplicate (_, inner)
-    | ExprKind.ExprTranspose (inner, _, _) -> containsSort inner
+    | ExprKind.ExprTranspose (inner, _, _) | ExprKind.ExprSubset (inner, _, _) -> containsSort inner
     | ExprKind.ExprBinOp (_, _, l, r) | ExprKind.ExprDotDot (l, r)
     | ExprKind.ExprAssign (l, r) -> containsSort l || containsSort r
     | ExprKind.ExprApp (f, args) -> containsSort f || any args
@@ -697,7 +697,7 @@ let rec internal occursFree (name: string) (e: Expr) : bool =
     | ExprKind.ExprPartialApp (_, i, _) | ExprKind.ExprReynolds (i, _)
     | ExprKind.ExprField (i, _) -> o i
     | ExprKind.ExprBinOp (_, _, l, r) | ExprKind.ExprTupleIndex (l, r)
-    | ExprKind.ExprDotDot (l, r) | ExprKind.ExprGuard (l, r)
+    | ExprKind.ExprDotDot (l, r) | ExprKind.ExprSubset (l, _, r) | ExprKind.ExprGuard (l, r)
     | ExprKind.ExprReplicate (l, r) | ExprKind.ExprMask (l, r)
     | ExprKind.ExprCompound (l, r) | ExprKind.ExprSparse (l, r)
     | ExprKind.ExprIntersect (l, r) | ExprKind.ExprUnion (l, r)
@@ -815,6 +815,8 @@ let rec internal renameExpr (ren: Map<string, string>) (e: Expr) : Result<Expr, 
     | ExprKind.ExprAlign (es, spec) -> rlist es |> Result.map (fun es' -> re (ExprAlign (es', spec)))
     | ExprKind.ExprStack es -> rlist es |> Result.map (fun es' -> re (ExprStack es'))
     | ExprKind.ExprJoin (es, d) -> rlist es |> Result.map (fun es' -> re (ExprJoin (es', d)))
+    | ExprKind.ExprSubset (a, d, rng) ->
+        r a |> Result.bind (fun a' -> r rng |> Result.map (fun g -> re (ExprSubset (a', d, g))))
     | ExprKind.ExprPure inner -> r inner |> Result.map (fun i -> re (ExprPure i))
     | ExprKind.ExprCompute inner -> r inner |> Result.map (fun i -> re (ExprCompute i))
     | ExprKind.ExprRead inner -> r inner |> Result.map (fun i -> re (ExprRead i))
@@ -1448,6 +1450,8 @@ let rec internal staticExtentOf (ctx: Ctx) (env: Map<string, int>) (e: Expr) : i
         parts |> List.fold (fun acc p ->
             acc |> Option.bind (fun tot -> staticExtentOf ctx env p |> Option.map (fun n -> tot + n)))
             (Some 0)
+    | ExprKind.ExprSubset (a, 0, range) -> staticExtentOf ctx env a |> Option.bind (subsetLength range)
+    | ExprKind.ExprSubset (a, _, _) -> staticExtentOf ctx env a
     // A halo traversal's extent is the SHRUNK interior, N - Shrink, read
     // off the same access record the checker and the runtime guards use
     // (docs/plans/structural/02, 2.1). This arm used to compute
@@ -1577,6 +1581,11 @@ let rec internal staticDimsOf (ctx: Ctx) (denv: Map<string, int list>) (e: Expr)
          | (Some (h :: rest)) :: tail when tail |> List.forall (function Some (_ :: r) -> r = rest | _ -> false) ->
              let total = h + (tail |> List.sumBy (function Some (h2 :: _) -> h2 | _ -> 0))
              Some (total :: rest)
+         | _ -> None)
+    | ExprKind.ExprSubset (a, d, range) ->
+        (match staticDimsOf ctx denv a with
+         | Some ds when d < ds.Length ->
+             subsetLength range (ds[d]) |> Option.map (fun n -> ds |> List.mapi (fun i k -> if i = d then n else k))
          | _ -> None)
     | ExprKind.ExprGram (a, b) ->
         (match staticDimsOf ctx denv a, staticDimsOf ctx denv b with

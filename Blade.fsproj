@@ -398,6 +398,10 @@
          `static method_for/object_for/for` before every elaboration stage.
          Needs Ast + StaticEval only; runs first in typeCheck's pipeline. -->
     <Compile Include="src/Unfold.fs" />
+    <!-- `subset` / `split` as words of the language where the program binds
+         no such name; the first pass over a parsed program (needs Unfold's
+         scoped walk), before TypeCheck.fs's other elaborations. -->
+    <Compile Include="src/SubsetForms.fs" />
     <!-- Open where-clause constraint registry: extension modules register
          handlers for constraint keywords (PPL: indep); the checker
          dispatches WhereClause.Custom conjuncts through it. -->
@@ -624,8 +628,15 @@
          C++ emitter (CodeGenBinding) and the LLVM lane (EmitLlvm); needs the
          fold-licence predicates of CodeGenExprSupport. -->
     <Compile Include="src/OrbitFold.fs" />
+    <!-- Small arrays in the frame (BLADE_STACK_CELLS) and second bodies that
+         write a result in place: a pass over the finished text of both compiled
+         lanes. Needs Knobs, OptimizeGates, IR and Effects only. -->
+    <Compile Include="src/CodeGenSmallStorage.fs" />
     <Compile Include="src/CodeGenExpr.fs" />
     <Compile Include="src/CodeGenLoopNest.fs" />
+    <!-- What a function returns, rewritten into the forms whose storage the caller is
+         proved to own; its one caller is CodeGen. -->
+    <Compile Include="src/CodeGenReturns.fs" />
     <Compile Include="src/CodeGenCuda.fs" />
     <Compile Include="src/CodeGenFusion.fs" />
     <!-- Revision reuse (docs/plans/structural/04): the tile PLANNER: which
@@ -697,6 +708,7 @@
     <Compile Include="tests/InterpDiff.fs" />
     <Compile Include="tests/BorrowOracle.fs" />
     <Compile Include="tests/BorrowGen.fs" />
+    <Compile Include="tests/ProgramGen.fs" />
     <Compile Include="tests/Test_Basic.fs" />
     <Compile Include="tests/Test_Loops.fs" />
     <Compile Include="tests/Test_Symmetry.fs" />
@@ -851,6 +863,8 @@
          refusal/value judges and the isMissing/missingCpp parity probe, shared by
          the netcdf/zarr/csv/icechunk blocks below. -->
     <Compile Include="tests/ProviderBoundaryTests.fs" />
+    <!-- The interpreter as the second lane of the provider tests below. -->
+    <Compile Include="tests/ProviderOracle.fs" />
     <Compile Include="tests/NetcdfTests.fs" />
     <Compile Include="tests/PrivateSpoolTests.fs" />
     <Compile Include="tests/ZarrTests.fs" />
@@ -883,6 +897,7 @@
     <Compile Include="tests/PrivateMemoTests.fs" />
     <Compile Include="tests/ExamplesTests.fs" />
     <Compile Include="tests/TestMap.fs" />
+    <Compile Include="tests/CheckoutGuard.fs" />
     <Compile Include="tests/RunAll.fs" />
     <!-- The CLI, three layers in dependency order: CliCommands.fs (compile/run/
          check/emit + the REPL loop), CliSelfTests.fs (the `blade test` blocks

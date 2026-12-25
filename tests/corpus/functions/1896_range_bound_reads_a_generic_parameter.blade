@@ -1,0 +1,55 @@
+// TEST: the bound of a range in a generic function's body reads a parameter
+// `0..extents(x)[0]` is written with `x`. An instance of the function has
+// parameters of its own, and the length has to be written with the instance's:
+// it kept the declaration's, and the generated C++ named `__v1`, which nothing
+// declared (BL9002).
+type I = Idx<4>
+function rows(x: T^2) = {
+    let w = method_for(0..extents(x)[0]) <@> lambda(a) -> 2.0 * x(a) |> compute
+    w
+}
+function first_n(x: T^1, n: Int64) = {
+    let mut b = method_for(0..n) <@> lambda(i) -> x(i) |> compute
+    b(0) = x(1)
+    b
+}
+function plain(x: T^2) = 0..extents(x)[1]
+function deferred(x: T^2) = reduce(method_for(0..extents(x)[0]) <@> lambda(a) -> x(a, 0), (+))
+function table(x: T^1, y: T^1) = method_for(0..extents(x), 0..extents(y)) <@> lambda(i, j) -> x(i) * y(j) |> compute
+// a bound inside a kernel, over its own index
+function heads(x: T^2) = method_for(0..extents(x)[0]) <@> lambda(i) -> reduce(method_for(0..i + 1) <@> lambda(j) -> x(i, j), (+)) |> compute
+// a bound of a nested lambda and of a nested function
+function sums(x: T^2) = {
+    let t = lambda(j: Int64) -> reduce(method_for(0..j) <@> lambda(a) -> x(a, 0), (+))
+    t(1) + t(2)
+}
+function tails(x: T^1) = {
+    function inner(k: Int64) = method_for(0..extents(x) - k) <@> lambda(i) -> x(i + k) |> compute
+    reduce(inner(1), (+)) + reduce(inner(2), (+))
+}
+// a bound in a function that calls itself
+function down(x: T^1, n: Int64) =
+    if n <= 0 then 0.0 else reduce(method_for(0..n) <@> lambda(i) -> Float64(x(i)), (+)) + down(x, n - 1)
+let m: Array<Float64 like Idx<2>, Idx<3>> = [[2.0, 1.0, 1.0], [1.0, 3.0, 0.0]]
+let single: Array<Float32 like I> = [1.0, 2.0, 4.0, 8.0]
+let whole: Array<Int32 like Idx<3>> = [1, 2, 3]
+let r1 = rows(m)
+let r2 = first_n(single, 2)
+let r3 = plain(m)
+let r4 = deferred(m)
+let r5 = table(whole, whole)
+let r6 = heads(m)
+let r7 = sums(m)
+let r8 = tails(single)
+let r9 = tails(whole)
+let r10 = down(whole, 3)
+// EXPECT: r1 = [[4.0, 2.0, 2.0], [2.0, 6.0, 0.0]]
+// EXPECT: r2 = [2.0, 2.0]
+// EXPECT: r3 = [0, 1, 2]
+// EXPECT: r4 = 3.0
+// EXPECT: r5 = [[1, 2, 3], [2, 4, 6], [3, 6, 9]]
+// EXPECT: r6 = [2.0, 4.0]
+// EXPECT: r7 = 5.0
+// EXPECT: r8 = 26.0
+// EXPECT: r9 = 8
+// EXPECT: r10 = 10.0

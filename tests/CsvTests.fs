@@ -39,6 +39,9 @@ let runCsvTests () =
             printfn "  FAIL: %s — %s" name detail
             failed <- failed + 1
 
+    // The second lane: every program this test runs is run by the interpreter too, over the same stores.
+    let secondLane = Blade.Tests.ProviderOracle.Oracle check
+
     let isError (r: Result<'a, string>) (needle: string) =
         match r with
         | Error e -> e.Contains needle
@@ -402,7 +405,7 @@ let _ = c.write("%s", V)
          check "e2e: ProviderReads specs (provider=csv, var=data)"
              (ir.Modules[0].ProviderReads |> Map.forall (fun _ s -> s.Provider = "csv" && s.VarName = "data"))
              ""
-         let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "csv_read_e2e"
+         let (cppCode, _) = secondLane.Emit ir "csv_read_e2e"
          check "e2e: emits fstream reads, no netcdf dependency"
              (cppCode.Contains "std::ifstream" && not (cppCode.Contains "netcdf.h")) ""
          CodeGen.deployRuntimeHeaders e2eDir
@@ -411,7 +414,7 @@ let _ = c.write("%s", V)
          (match compileCpp cppFile e2eDir with
           | Ok exePath ->
               check "e2e: compiles (pure std C++ — no link flags)" true ""
-              (match runExecutable exePath with
+              (match secondLane.Run exePath with
                | Ok (0, runOut) ->
                    check "e2e: runs (exit 0)" true ""
                    check "e2e: label subscript t1 = 16.5" (runOut.Contains "t1 = 16.5") runOut
@@ -435,7 +438,7 @@ let _ = c.write("%s", V)
                    let orig = File.ReadAllText runtimeFix
                    (try
                        File.WriteAllText(runtimeFix, orig + "3.0,15.5,100.9\n")
-                       (match runExecutable exePath with
+                       (match secondLane.Run exePath with
                         | Ok (code, driftOut) ->
                             check "e2e: runtime row-count drift aborts loudly"
                                 (code <> 0 && driftOut.Contains "CSV error" && driftOut.Contains "more data rows")
@@ -449,7 +452,7 @@ let _ = c.write("%s", V)
                    (try
                        let exeCopy = Path.Combine(missingDir, Blade.Nullness.fileName exePath)
                        File.Copy(exePath, exeCopy, true)
-                       (match runExecutable exeCopy with
+                       (match secondLane.Run exeCopy with
                         | Ok (code, missOut) ->
                             check "e2e: missing file at runtime fails loudly (nonzero + CSV error)"
                                 (code <> 0 && missOut.Contains "CSV error")
@@ -487,12 +490,12 @@ let _ = c.write("%s", K)
      | Ok ir ->
          check "write e2e: ProviderWrites specs recorded"
              (ir.Modules[0].ProviderWrites |> Map.count = 2) ""
-         let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "csv_write_e2e"
+         let (cppCode, _) = secondLane.Emit ir "csv_write_e2e"
          let cppFile = Path.Combine(e2eDir, "csv_write_e2e.cpp")
          File.WriteAllText(cppFile, cppCode)
          (match compileCpp cppFile e2eDir with
           | Ok exePath ->
-              (match runExecutable exePath with
+              (match secondLane.Run exePath with
                | Ok (0, _) ->
                    check "write e2e: runs (exit 0)" true ""
                    // The exe cwd is generated_cpp_tests — outputs land there.
@@ -552,12 +555,12 @@ again
                            (fixFile "wr_void_out.csv")
      match lower voidSource with
      | Ok ir ->
-         let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "csv_write_void"
+         let (cppCode, _) = secondLane.Emit ir "csv_write_void"
          let cppFile = Path.Combine(e2eDir, "csv_write_void.cpp")
          File.WriteAllText(cppFile, cppCode)
          (match compileCpp cppFile e2eDir with
           | Ok exePath ->
-              (match runExecutable exePath with
+              (match secondLane.Run exePath with
                | Ok (0, _) ->
                    check "write e2e: references to a write's unit result compile, and the write still runs"
                        (File.Exists (Path.Combine(e2eDir, fixFile "wr_void_out.csv"))) "output file missing"
@@ -583,7 +586,7 @@ let out = method_for(V) <@> lambda(x) -> x + 0.0 |> compute
      match lower streamSource with
      | Ok ir ->
          (try
-             CodeGen.genSelfContainedProgramFromIR ir "csv_stream_reject" |> ignore
+             secondLane.Emit ir "csv_stream_reject" |> ignore
              check "reject: .stream on csv fails loudly" false "codegen accepted it"
           with ex ->
              check "reject: .stream on csv fails loudly"
@@ -625,13 +628,13 @@ let _ = c.write("%s", final)
                         (fixFile "wr_kw_in.csv") (fixFile "wr_kw_out.csv")
      match lower kwSource with
      | Ok ir ->
-         let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "csv_write_kw"
+         let (cppCode, _) = secondLane.Emit ir "csv_write_kw"
          let cppFile = Path.Combine(e2eDir, "csv_write_kw.cpp")
          File.WriteAllText(cppFile, cppCode)
          (match compileCpp cppFile e2eDir with
           | Ok exePath ->
               check "kw-name: reserved-word bindings compile (g++)" true ""
-              (match runExecutable exePath with
+              (match secondLane.Run exePath with
                | Ok (0, runOut) ->
                    // Labels keep the SOURCE spelling; only the C++ identifier
                    // is mangled. A corpus EXPECT pin reads these lines.
@@ -827,13 +830,13 @@ let static B = b.vars.data |> c.read
              (r.ExitCode = Blade.Interp.Run.ExitOk) (sprintf "%A: %s" r.ExitCode r.Stderr)
          check "agree: interpreter values (wsum = 10.0, big = 1e+20, ksum = 10)"
              (r.Stdout.Contains "wsum = 10.0" && r.Stdout.Contains "big = 1e+20" && r.Stdout.Contains "ksum = 10") r.Stdout
-         let (cppCode, _) = CodeGen.genSelfContainedProgramFromIR ir "csv_agree_e2e"
+         let (cppCode, _) = secondLane.Emit ir "csv_agree_e2e"
          CodeGen.deployRuntimeHeaders e2eDir
          let cppFile = Path.Combine(e2eDir, "csv_agree_e2e.cpp")
          File.WriteAllText(cppFile, cppCode)
          (match compileCpp cppFile e2eDir with
           | Ok exePath ->
-              (match runExecutable exePath with
+              (match secondLane.Run exePath with
                | Ok (0, runOut) ->
                    check "agree: compiled values match the interpreter (wsum = 10.0, big = 1e+20, ksum = 10)"
                        (runOut.Contains "wsum = 10.0" && runOut.Contains "big = 1e+20" && runOut.Contains "ksum = 10") runOut
@@ -844,7 +847,7 @@ let static B = b.vars.data |> c.read
                    let orig = File.ReadAllText runtimeFix
                    (try
                        File.WriteAllText(runtimeFix, "1,2\n3,99999999999999999999\n")
-                       (match runExecutable exePath with
+                       (match secondLane.Run exePath with
                         | Ok (code, driftOut) ->
                             check "agree: an out-of-range integer at run time aborts loudly (no saturation)"
                                 (code <> 0 && driftOut.Contains "CSV error" && driftOut.Contains "outside the Int64 range"
@@ -966,5 +969,6 @@ let _ = c.write("%s", bad)
 
     (try Directory.Delete(tmp, true) with _ -> ())
 
+    secondLane.Finish "csv" 7 4
     printStandaloneFooter "CSV Provider" passed failed (SkipLines.take ())
     if failed = 0 then 0 else 1

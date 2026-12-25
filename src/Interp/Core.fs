@@ -517,6 +517,7 @@ let private litMatches (lit: IRLit) (v: Value) : bool =
 /// bound in `env` (letChainDefers); it is empty for a plain binding.
 let private isDeferredOperandIn (inner: Set<IRId>) (env: Env) (e: IRExpr) : bool =
     match e with
+    | IRChoice _ when Blade.IRLift.isScalarChoice e -> false
     | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _
     | IRFunctorMap _ | IRChoice _ | IRFallback _ | IRComposeObj _ | IRComposeMeth _
     | IRBind _ | IRZip _ | IRSequence _ -> true
@@ -899,11 +900,6 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         envBind env id v |> ignore
         evalExpr st env body
 
-    | IRSequence exprs ->
-        let mutable result = VUnit
-        for e in exprs do result <- evalExpr st env e
-        result
-
     | IRIf (cond, thenBr, elseBr) ->
         if toBoolV (evalExpr st env cond) then evalExpr st env thenBr
         else evalExpr st env elseBr
@@ -1063,11 +1059,11 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     //      pair IS the deferral, mirroring the DeferredComputations entry
     //      genBinding creates; a downstream IRCompute / combinator forces it via
     //      Hooks.Force. evalBinding intercepts these at binding level too --
-    //      this arm covers sub-expression / aliased occurrences. (IRSequence
-    //      defers only at binding level, via shouldDeferBinding.)
+    //      this arm covers sub-expression / aliased occurrences: `replicate(2, x)`
+    //      at a function's tail is an array too, not its last member (G867).
     | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _
     | IRFunctorMap _ | IRZip _ | IRComposeObj _ | IRComposeMeth _
-    | IRBind _ ->
+    | IRBind _ | IRSequence _ ->
         VDeferred (expr, env)
 
     // ---- pure(v): the identity monadic unit -- renders as just its inner value
@@ -1368,6 +1364,11 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         | Some n -> VInt n
         | None ->
         let v0 = evalExpr st env arrExpr
+        match v0 with
+        // a waiting range answers from its bounds: its cells are never built (gap G1011)
+        | VDeferred (IRRange (ixs, offset), renv) when dim >= 0 && dim < ixs.Length && ixs |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Rank = 1) ->
+            VInt (List.item dim (fst (evalRangeBounds st renv ixs offset)))
+        | _ ->
         match deferredStaticExtent v0 arrExpr dim with
         | Some n -> VInt n
         | None ->
@@ -1407,7 +1408,7 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
     //      axis over same-shaped operands; join concatenates along a dimension.
     //      Both materialize a fresh dense pool by copying their operands,
     //      mirroring CodeGen's materialize{Stack,Join}Form.
-    | IRStack _ | IRJoin _ ->
+    | IRStack _ | IRJoin _ | IRSubset _ ->
         evalArrayNode st env expr
 
     // ---- Symmetry producers: decompact fission, gram A.B^H, whole-array
@@ -1810,6 +1811,30 @@ and tryMatch (env: Env) (scrut: Value) (pat: IRPattern) : bool =
             | Some ip, Some pv -> tryMatch env pv ip
             | Some ip, None -> tryMatch env VUnit ip
         | _ -> false
+
+/// G209 (round 4 wave 10 lane d; the lead ruling): A RANGE IS A VALUE whose
+/// bounds are evaluated ONCE where the range expression is evaluated -- at the
+/// operand stage of the map or fold that reads it, before any cell (and, for a
+/// fold, before its seed). `lo..hi` lowers to `IRRange([hi - lo], Some lo)`:
+/// lo is evaluated ONCE, then hi (source order), the extent their wrapping
+/// difference, a negative one an EMPTY range; any other shape evaluates the
+/// start first, then each extent. The twin of CodeGenExprSupport.rangeBoundLines.
+and evalRangeBounds (st: InterpState) (env: Env) (ixs: IRIndexType list) (offset: IRExpr option) : int64 list * int64 option =
+    let ev (e: IRExpr) = toI64 (evalExpr st env e)
+    let clamp (n: int64) = if n < 0L then 0L else n
+    match ixs, offset with
+    | [ ix ], Some lo when (match ix.Extent with
+                            | IRLit _ -> false
+                            | IRBinOp (_, IRSub, _, lo2, _) -> lo2 = lo
+                            | _ -> false) ->
+        let hi = match ix.Extent with IRBinOp (_, IRSub, h, _, _) -> h | e -> e
+        let lov = ev lo
+        let hiv = ev hi
+        ([ clamp (hiv - lov) ], Some lov)
+    | _ ->
+        let offv = offset |> Option.map (fun o -> match o with IRLit (IRLitInt n) -> n | _ -> ev o)
+        let exts = ixs |> List.map (fun ix -> match ix.Extent with IRLit (IRLitInt n) -> n | e -> clamp (ev e))
+        (exts, offv)
 
 /// Evaluate a full tabulated key as ONE value. Literal tuples, tuple-valued
 /// blocks, calls and variables all have the same contract. Partial sentinels

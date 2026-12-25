@@ -1,0 +1,31 @@
+// TEST: The cells, the rows and the type of a static array are statically evaluable
+// Gap G865. `a(i)` folds as it runs: at the width of the array, which its cells share.
+let static arr = [1, 2, 3]
+let static m = [[1, 2, 3], [4, 5, 6]]
+let static q = rank(arr)
+let static len = extents(arr)
+let static cell = arr(2)
+let static row = m(1)
+let static in_row = row(0) + m(0, 1)
+static function pick(a: T^1, i: Int64) = a(i) * 10
+static function ranked(a: T^1) = rank(a) + extents(a)
+let static picked = pick(arr, 1)
+let static ranks = ranked(arr)
+type Axis = Idx<cell>
+let z: Array<Float64 like Axis> = [1.0, 2.0, 3.0]
+let ones = replicate(len, 1.0) |> compute
+let static fine: Array<Float64 like Idx<2>> = [0.1, 0.2]
+let static f0 = fine(0) * 3.0
+let same = f0 == fine(0) * 3.0
+let static wide = [1, 3000000000]
+let static w = wide(0) + 2147483647
+// EXPECT: q = 1
+// EXPECT: len = 3
+// EXPECT: cell = 3
+// EXPECT: in_row = 6
+// EXPECT: picked = 20
+// EXPECT: ranks = 4
+// EXPECT: z = [1.0, 2.0, 3.0]
+// EXPECT: ones = [1.0, 1.0, 1.0]
+// EXPECT: same = true
+// EXPECT: w = 2147483648

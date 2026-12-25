@@ -1,0 +1,19 @@
+// TEST: JVP Through Subset
+// The tangent of a subset is the subset of the tangent: bounds spelled over module statics, any axis.
+// f = 2*3 + (2 + 3) = 11; seed [0, 1, 0, 0]: 3 + 1 = 4. h sums column 1 of g; its tangent sums dg's.
+import ad
+let static OFF = 1
+function f(p: Array<Float64 like Idx<4>>) -> Float64 = {
+    let w = subset(p, 0, OFF..OFF + 2)
+    w(0) * w(1) + reduce(w, (+))
+}
+function h(g: Array<Float64 like Idx<2>, Idx<3>>) -> Float64 = {
+    let c = subset(g, 1, 1..2)
+    c(0, 0) * c(1, 0)
+}
+let (v, t) = ad.jvp(f)([1.0, 2.0, 3.0, 4.0], [0.0, 1.0, 0.0, 0.0])
+let (y, u) = ad.jvp(h)([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], [[9.0, 1.0, 9.0], [9.0, 0.0, 9.0]])
+// EXPECT: v = 11.0
+// EXPECT: t = 4.0
+// EXPECT: y = 10.0
+// EXPECT: u = 5.0

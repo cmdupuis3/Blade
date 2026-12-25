@@ -1,0 +1,29 @@
+// TEST: Replicate And Sequence As A Function's Result
+// Gap G867: the interpreter took the last member for the whole, and a member of a type only the caller knows made
+// a Float64 array of rank 1 (BL9002).
+let xs: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [4.0, 5.0]]
+let v: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+function ones(x: T^2) = replicate(2, 1.0)
+function rows(x: T^1) = replicate(2, x)
+function pair(x: T^1) = sequence(x, x + 1.0)
+function stacked(x: T^1) = stack(x, x * 2.0)
+function cells(x: T) = replicate(2, x)
+function lit(x) = [x, x]
+let r = ones(xs) |> compute
+let s = ones(xs) + 1.0
+let a = rows(v)
+let b = pair(v) |> compute
+let c = stacked(v)
+let d = cells(Int64(3))
+let e = cells(v)
+let f = lit(v)
+let g = lit(Int64(4))
+// EXPECT: r = [1.0, 1.0]
+// EXPECT: s = [2.0, 2.0]
+// EXPECT: a = [[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]]
+// EXPECT: b = [[1.0, 2.0, 3.0], [2.0, 3.0, 4.0]]
+// EXPECT: c = [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0]]
+// EXPECT: d = [3, 3]
+// EXPECT: e = [[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]]
+// EXPECT: f = [[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]]
+// EXPECT: g = [4, 4]

@@ -335,6 +335,7 @@ and internal unrollPackExpr (ctx: Ctx) (fname: string) (budget: int ref)
     | ExprKind.ExprSequence es -> gList es |> Result.map (fun es' -> re (ExprSequence es'))
     | ExprKind.ExprMethodFor es -> gList es |> Result.map (fun es' -> re (ExprMethodFor es'))
     | ExprKind.ExprJoin (es, d) -> gList es |> Result.map (fun es' -> re (ExprJoin (es', d)))
+    | ExprKind.ExprSubset (a, d, rng) -> g2 (fun x y -> ExprSubset (x, d, y)) a rng
     | ExprKind.ExprAlign (es, sp) -> gList es |> Result.map (fun es' -> re (ExprAlign (es', sp)))
     | ExprKind.ExprObjectFor k -> g1 (fun a -> ExprObjectFor a) k
     // A nested lambda (the kernel of a pack FORMER, `method_for(range<Idx<

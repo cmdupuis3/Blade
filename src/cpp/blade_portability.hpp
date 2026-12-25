@@ -52,6 +52,20 @@
 #endif
 
 // ---------------------------------------------------------------------------
+// THE g++ 15.0 to 15.2 ALTERNATING-FMA FAULT (gap G1066, GCC PR 124802, fixed in
+// 15.3). With an FMA -march and -ffp-contract=fast (g++'s default), the vector
+// form of `a * b - c, a * b + c` took a permuted product for a multiplication and
+// computed `(a*b) * (a*b) -+ c`: `sp.fft` at n = 4096 was off by 2000, without a
+// message. The pattern is tried under `fast` only, so contraction is `on` here
+// (inside one expression, not across statements). Blade's own command line passes
+// the same option (Build.contractGuardFlagsFor), or defines BLADE_KEEP_FP_CONTRACT
+// when it asked for another mode; define it by hand when you compile with
+// -ffp-contract=off.
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ == 15 && __GNUC_MINOR__ < 3 && !defined(BLADE_KEEP_FP_CONTRACT)
+  #pragma GCC optimize ("-ffp-contract=on")
+#endif
+
+// ---------------------------------------------------------------------------
 // BLADE_RESTRICT -- restrict qualifier on a pointer declaration.
 //
 //  * nvcc's DEVICE pass accepts `__restrict__` regardless of host compiler, and

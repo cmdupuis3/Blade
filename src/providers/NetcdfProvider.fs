@@ -585,6 +585,7 @@ let ncFileToModule
         LetMutBinders = Set.empty
         DerivedFuncOrigins = Map.empty
         FunctionAliasNames = Set.empty
+        StaticTables = Set.empty
     }
 
 /// Convenience: load a file and produce a module in one step.

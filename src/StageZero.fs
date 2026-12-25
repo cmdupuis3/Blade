@@ -213,7 +213,7 @@ let rec private reach (t: Tables) (seen: Set<IRId>) (e: TypedExpr) : Reach =
     | TExprMethodFor _ | TExprObjectFor _ | TExprCompose _ | TExprReynolds _ | TExprZero
     | TExprLit _ | TExprWildcard | TExprQualified _ | TExprBinOp _ | TExprUnaryOp _ | TExprPolyTail _
     | TExprField _ | TExprTuple _ | TExprComplexLit _ | TExprFma _ | TExprArrayLit _ | TExprRange _
-    | TExprDotDot _ | TExprReverse _ | TExprZip _ | TExprStack _ | TExprJoin _ | TExprRead _
+    | TExprDotDot _ | TExprReverse _ | TExprZip _ | TExprStack _ | TExprJoin _ | TExprSubset _ | TExprRead _
     | TExprFillRandom _ | TExprRandGen _ | TExprArity _ | TExprRank _ | TExprMask _ | TExprCompound _
     | TExprSparse _ | TExprIntersect _ | TExprUnion _ | TExprUnique _ | TExprContains _
     | TExprDisplayEmit _ | TExprDisplayJson _ | TExprDisplayNum _ | TExprDisplayStr _ | TExprGroupBy _

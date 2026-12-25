@@ -1,0 +1,19 @@
+// TEST: A full fold (`axes = rank`) over an array of run-time lengths
+// It was refused for want of static extents. The fold goes left to right in storage order, as over literal lengths.
+let n: Int64 = 3
+let m = method_for(0..2, 0..n) <@> lambda(i, j) -> Float64(i * 10 + j) + 1.0 |> compute
+let c = method_for(0..2, 0..n, 0..n) <@> lambda(i, j, k) -> Int64(i * 100 + j * 10 + k) |> compute
+let total = reduce(m, (+), axes = 2)
+let product = reduce(m, (*), axes = 2)
+let left = reduce(m, lambda(a, b) -> a - b, 100.0, axes = 2)
+let last = reduce(m, lambda(a, b) -> b, 0.0, axes = 2)
+let cube = reduce(c, (+), axes = 3)
+let faces = reduce(c, (+), axes = 2)
+let stepped = reduce(method_for(m) <@> lambda(row: T^1) -> row + 1.0, (+), axes = 2)
+// EXPECT: total = 42.0
+// EXPECT: product = 10296.0
+// EXPECT: left = 58.0
+// EXPECT: last = 13.0
+// EXPECT: cube = 1098
+// EXPECT: faces = [99, 999]
+// EXPECT: stepped = 48.0

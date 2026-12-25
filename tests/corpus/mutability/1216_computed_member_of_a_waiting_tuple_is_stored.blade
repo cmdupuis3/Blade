@@ -1,0 +1,52 @@
+// TEST: a computed member of a waiting tuple is an array of its own
+// `t[0] |> compute` builds new cells, so the function may hand them to one that
+// keeps them. The check of writes took them for the waiting map `t[0]` and asked
+// for the `|> compute` that was there (BL4005).
+type I = Idx<3>
+type A = Array<Float64 like I>
+let mut saved: A = [0.0, 0.0, 0.0]
+function keep(x: A) -> Float64 = {
+    saved = x
+    x(0)
+}
+function first(b: A) -> Float64 = {
+    let f = lambda(x) -> x + 1.0
+    let t = (method_for(b) <@> f, method_for(b) <@> f)
+    let s = t[0] |> compute
+    keep(s)
+}
+// through a name for the member, which stays a map for its other uses
+function second(b: A) -> Float64 = {
+    let f = lambda(x) -> x + 1.0
+    let g = lambda(x) -> x * 10.0
+    let t = (method_for(b) <@> f, method_for(b) <@> g)
+    let u = t[1]
+    let s = u |> compute
+    keep(s) + reduce(t[1], (+))
+}
+function split(b: A) -> Float64 = {
+    let f = lambda(x) -> x + 1.0
+    let (p, q) = (method_for(b) <@> f, method_for(b) <@> f)
+    let s = q |> compute
+    keep(s)
+}
+let r1 = first([1.0, 2.0, 3.0])
+let s1 = saved
+let r2 = second([1.0, 2.0, 3.0])
+let s2 = saved
+let r3 = split([4.0, 2.0, 3.0])
+let s3 = saved
+// at the top level too, written by its own name
+let b: A = [1.0, 2.0, 3.0]
+let pair = (method_for(b) <@> lambda(x) -> x + 1.0, method_for(b) <@> lambda(x) -> x + 2.0)
+let mut own = pair[1] |> compute
+own(0) = 9.0
+let again = pair[1] |> compute
+// EXPECT: r1 = 2.0
+// EXPECT: s1 = [2.0, 3.0, 4.0]
+// EXPECT: r2 = 70.0
+// EXPECT: s2 = [10.0, 20.0, 30.0]
+// EXPECT: r3 = 5.0
+// EXPECT: s3 = [5.0, 3.0, 4.0]
+// EXPECT: own = [9.0, 4.0, 5.0]
+// EXPECT: again = [3.0, 4.0, 5.0]

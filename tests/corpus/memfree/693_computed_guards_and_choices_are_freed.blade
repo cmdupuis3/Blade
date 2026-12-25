@@ -1,0 +1,44 @@
+// TEST: Memfree Computed Guards And Choices Are Freed
+// Gap G963: a guard, a `<|>`, a `<|:>` or a sequence is computed into an array under a
+// table of lengths of its own, so a function that returns one, by itself, by name or in a
+// tuple, hands on that array alone; the arrays it was built from die with the body.
+type Trips = Idx<40>
+type J = Idx<4>
+type A = Array<Float64 like J>
+let w: A = [4.0, 0.0, 3.0, 2.0]
+function f(a: Float64) -> Float64 = a * 2.0
+function g(a: Float64) -> Float64 = a + 1.0
+function counted(n: Int64) = Float64(0..n) |> compute
+let waiting = guard(true, method_for(w) <@> f)
+function guarded(x: A, k: Int64) -> A = guard(k > 9, method_for(x) <@> f) |> compute
+function either(x: A, k: Int64) -> A = guard(k > 9, method_for(x) <@> f) <|> (method_for(x) <@> g) |> compute
+function under_a_name(x: A, k: Int64) -> A = { let m = (guard(k > 9, method_for(x) <@> f) <|> (method_for(x) <@> g)) |> compute; m }
+function over_stored(x: A, k: Int64) -> A = { let c = x * 2.0 |> compute; let m = guard(k > 9, c) |> compute; m }
+function some_lengths(n: Int64, k: Int64) = { let c = counted(n); let m = (guard(k > 9, method_for(c) <@> f) <|> (method_for(c) <@> g)) |> compute; m }
+function stacked(x: A) = { let m = sequence(method_for(x) <@> f, method_for(x) <@> g) |> compute; m }
+function waiting_guard(x: A, k: Int64) -> (A, Float64) = { let m = guard(k > 9, method_for(x) <@> f)
+    (m, Float64(k)) }
+function waiting_choice(x: A, k: Int64) -> (A, Float64) = { let m = guard(k > 9, method_for(x) <@> f) <|> (method_for(x) <@> g)
+    (m, Float64(k)) }
+function of_the_module(k: Int64) -> (A, Float64) = (waiting, Float64(k))
+function staged(x: A, k: Int64) -> (A, Float64) = (g <$> (method_for(x) <@> f), Float64(k))
+function trip(k: Int64) -> Float64 = {
+    let a = guarded(w, k)
+    let b = either(w, k)
+    let c = under_a_name(w, k)
+    let d = over_stored(w, k)
+    let e = some_lengths(4, k)
+    let h = stacked(w)
+    let (i, j) = waiting_guard(w, k)
+    let (l, m) = waiting_choice(w, k)
+    let (n, o) = of_the_module(k)
+    let (p, q) = staged(w, k)
+    a(0) + b(1) + c(0) + d(2) + e(3) + h(0, 0) + h(1, 1) + i(3) + j + l(1) + m + n(0) + o + p(0) + q
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let first = trip(0)
+let last = trip(39)
+let total = reduce(cells, (+))
+// EXPECT: first = 37.0
+// EXPECT: last = 216.0
+// EXPECT: total = 5290.0
