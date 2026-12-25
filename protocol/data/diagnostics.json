@@ -512,11 +512,12 @@
     },
     "BL3028": {
       "title": "value must be known at compile time",
-      "explanation": "The type of this construct depends on a value -- an extent, a count, an order, a weights length -- that is only known at run time here. A range is a virtual iteration space with no runtime object, and storage sized by the type must be sized at compile time.",
-      "fix": "Write the value as a literal, a `let static`, or a static-function call, or take it from a named index type whose extent is static.",
+      "explanation": "The type of this construct depends on a value -- an extent, a count, an order, a weights length -- that is only known at run time here. A range is a virtual iteration space with no runtime object, and storage sized by the type must be sized at compile time. `rank(e)` is such a question too: it reads the type of `e` and never runs it, so a call in `e` that the compiler cannot evaluate is refused rather than dropped.",
+      "fix": "Write the value as a literal, a `let static`, or a static-function call, take it from a named index type whose extent is static, or read it off a type (`rank(xs)`, a static `extents(xs)`), from a `let static` declared above the use. For `rank(f(x))`, bind the call first: `let t = f(x)`, then `rank(t)`.",
       "examples": [
         "tests/corpus/index-types/240_range_unresolved_extent_rejects.blade",
-        "tests/corpus/rand/016_categorical_nonstatic_weights_rejects.blade"
+        "tests/corpus/rand/016_categorical_nonstatic_weights_rejects.blade",
+        "tests/corpus/arity/592_rank_of_a_call_rejects.blade"
       ],
       "docs": [
         "docs/formalism.md"
@@ -669,13 +670,16 @@
     },
     "BL4002": {
       "title": "static evaluation failure",
-      "explanation": "Something required to fold at COMPILE time did not: a `let static` whose right-hand side reaches a runtime value, a staged static that escapes its stage, or an order/size argument that must be known statically and is not.",
-      "fix": "Make every input to the fold static, or drop the `static` and accept a runtime value. `blade check` prints the sub-expression that could not be folded.",
+      "explanation": "Something required to fold at COMPILE time did not: a `let static` whose right-hand side needs a value only the run has (its `rank`, its `arity` and the lengths its type states are read at compile time), a staged static that escapes its stage, or an order/size argument that must be known statically and is not.",
+      "fix": "Make every input to the fold static, declare a static that reads a type (`let static m = rank(xs)`) above its uses, or drop the `static` and accept a runtime value. `blade check` prints the sub-expression that could not be folded.",
       "examples": [
         "tests/corpus/static/017_static_methodfor_runtime_count_rejects.blade",
-        "tests/corpus/static/018_staged_static_escapes_rejects.blade"
+        "tests/corpus/static/018_staged_static_escapes_rejects.blade",
+        "tests/corpus/static/231_static_function_reading_a_run_time_value_rejects.blade"
       ],
-      "docs": []
+      "docs": [
+        "docs/formalism.md"
+      ]
     },
     "BL4003": {
       "title": "index type violation",

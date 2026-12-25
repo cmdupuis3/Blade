@@ -1,0 +1,4 @@
+// TEST: Float Past Nat32 (aborts)
+let x: Float64 = 4294967296.0
+let n = Nat32(floor(x))
+// ABORT: BL8014

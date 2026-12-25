@@ -1,0 +1,7 @@
+// TEST: `rank` of a row whose position a call gives is refused (rejects)
+// Gap G796: the call stands in the operand's subscript. It is pure, and refused alike.
+// ERROR: BL3028
+// ERROR-CONTAINS: the call of `pos` would not happen
+let G: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+function pos(q: Int64) -> Int64 = q - 1
+let r = rank(G(pos(1)))

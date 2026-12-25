@@ -1,0 +1,19 @@
+// TEST: Array Assigned In A Step Keeps Its Cells
+// Gap G757: `keep = p(n - 1)` in a `let rec` step gives `keep` a copy of its own.
+// The step's scope freed that copy at the end of the iteration, so `keep` read
+// freed memory: it printed the cells of `other`. (tests/OptDiff.fs compares the
+// owned move with the pointer move since then.)
+type I = Idx<4>
+type T = Idx<2>
+let sd: Array<Int64 like I> = [1, 2, 3, 4]
+let mut keep: Array<Int64 like I> = [0, 0, 0, 0]
+let rec h: Array<Int64 like T, I> =
+    match h with
+    | zero -> zero
+    | zero :: s -> zero :: sd
+    | p :: n -> p :: { keep = p(n - 1); method_for(p(n - 1)) <@> lambda(v) -> v + 1 |> compute }
+let other = method_for(sd) <@> lambda(v) -> v * 7 |> compute
+// EXPECT: sd = [1, 2, 3, 4]
+// EXPECT: keep = [1, 2, 3, 4]
+// EXPECT: h = [[1, 2, 3, 4], [2, 3, 4, 5]]
+// EXPECT: other = [7, 14, 21, 28]

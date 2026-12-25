@@ -1,0 +1,29 @@
+// TEST: Bounds Met Everywhere They Are Written
+// G775: the guards of struct-aborts/061 to 075, over values that meet them.
+type Prob = Float64<min=0.0, max=1.0>
+struct S { p: Prob }
+let xs: Array<Float64 like Idx<2>> = [0.5, 1.0]
+let v: Float64 = 0.75
+let r1 = method_for(xs) <@> lambda(x: Prob) -> x * 2.0 |> compute
+let r2 = mask(xs, lambda(x: Prob) -> x > 0.7)
+let r3 = sort(xs, lambda(x: Prob) -> -x)
+let r4 = reduce(xs, lambda(a: Prob, b: Prob) -> a * b)
+let r5 = { function q(a: Prob) -> Prob = a / 2.0; q(v) }
+let r6 = S { p = v }
+let static r7: Prob = 0.5
+let r8: (Prob, Prob) = (0.5, v)
+let mut r9: Prob = 0.5
+r9 = v
+r9 += 0.25
+let mut r10: Array<Prob like Idx<2>> = [0.5, 0.5]
+r10(1) = v
+let (a, b): (Prob, Prob) = (v, 0.5)
+// EXPECT: r1 = [1.0, 2.0]
+// EXPECT: r2 = [false, true]
+// EXPECT: r3 = [1.0, 0.5]
+// EXPECT: r4 = 0.5
+// EXPECT: r5 = 0.375
+// EXPECT: r7 = 0.5
+// EXPECT: r9 = 1.0
+// EXPECT: r10 = [0.5, 0.75]
+// EXPECT: a = 0.75

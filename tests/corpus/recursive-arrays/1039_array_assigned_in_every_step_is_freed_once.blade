@@ -1,0 +1,17 @@
+// TEST: Array Assigned In Every Step Is Freed Once
+// Gap G757, more than one step: the copy a step made was freed by the step and
+// again by the next assignment (a double free, the program died).
+type I = Idx<4>
+type T = Idx<9>
+let sd: Array<Int64 like I> = [1, 2, 3, 4]
+let mut keep: Array<Int64 like I> = [0, 0, 0, 0]
+let rec h: Array<Int64 like T, I> =
+    match h with
+    | zero -> zero
+    | zero :: s -> zero :: sd
+    | p :: n -> p :: { keep = p(n - 1); method_for(p(n - 1)) <@> lambda(v) -> v + 1 |> compute }
+let other = method_for(sd) <@> lambda(v) -> v * 7 |> compute
+// EXPECT: sd = [1, 2, 3, 4]
+// EXPECT: keep = [8, 9, 10, 11]
+// EXPECT: h = [[1, 2, 3, 4], [2, 3, 4, 5], [3, 4, 5, 6], [4, 5, 6, 7], [5, 6, 7, 8], [6, 7, 8, 9], [7, 8, 9, 10], [8, 9, 10, 11], [9, 10, 11, 12]]
+// EXPECT: other = [7, 14, 21, 28]

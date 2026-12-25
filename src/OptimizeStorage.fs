@@ -269,7 +269,7 @@ let referenceCensus (callables: IRCallable list) (modul: IRModule) (x: IRId) (xN
 let allocFreeScalar (okVar: IRExpr -> bool) (e: IRExpr) : bool =
     let rec realOrBool (t: IRType) =
         match stripUnits t with
-        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool) -> true
+        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool) -> true
         // an index label is judged by its inner type (a tagged Int64 is an Int64)
         | IRTIdxTagged (inner, _) -> realOrBool inner
         | _ -> false

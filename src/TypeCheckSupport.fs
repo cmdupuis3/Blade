@@ -777,10 +777,12 @@ let freshLiteralType (subst: Subst) lit =
 let inferLiteralTypeAt lit (span: Span) =
     match lit with
     | LitFloat f -> IRTScalar (LiteralDefaults.floatDefaultAt f span)
+    | LitInt _ when WideIntLiterals.isWide span -> IRTScalar ETNat64
     | _ -> inferLiteralType lit
 let freshLiteralTypeAt (subst: Subst) lit (span: Span) =
     match lit with
     | LitFloat f -> subst.FreshLiteral (LiteralDefaults.floatDefaultAt f span)
+    | LitInt _ when WideIntLiterals.isWide span -> IRTScalar ETNat64
     | _ -> freshLiteralType subst lit
 
 // ROUND 6: LITERAL-ONLY EXPRESSIONS (formalism 2.4). A literal -- or an
@@ -798,7 +800,7 @@ let freshLiteralTypeAt (subst: Subst) lit (span: Span) =
 /// The numeric class of an element: 0 integer, 1 real float, 2 complex.
 let litClassOf (et: ElemType) : int =
     match et with
-    | ETInt32 | ETInt64 -> 0
+    | ETInt32 | ETInt64 | ETNat32 | ETNat64 -> 0
     | ETFloat32 | ETFloat64 -> 1
     | ETComplex64 | ETComplex128 -> 2
     | _ -> -1
@@ -807,8 +809,11 @@ let litClassOf (et: ElemType) : int =
 let widerOfClass (a: ElemType) (b: ElemType) : ElemType option =
     if a = b then Some a
     elif litClassOf a <> litClassOf b || litClassOf a < 0 then None
+    // no integer holds both the unsigned and the signed values
+    elif isUnsigned a <> isUnsigned b then None
     else
         match litClassOf a with
+        | 0 when isUnsigned a -> Some ETNat64
         | 0 -> Some ETInt64
         | 1 -> Some ETFloat64
         | _ -> Some ETComplex128
@@ -835,7 +840,7 @@ let wideOfClass (cls: int) : ElemType option =
 /// whose width remains open until a shared generic argument fixes it.
 let private loElem (subst: Subst) (e: TypedExpr) : ElemType option =
     match IR.stripUnits (subst.Resolve e.Type) with
-    | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 as et) -> Some et
+    | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 as et) -> Some et
     | IRTInfer v -> subst.GetLiteralDefault v |> Option.filter (fun et -> litClassOf et >= 0)
     | _ -> None
 
@@ -872,6 +877,48 @@ let rec throughFixedLiteral (e: TypedExpr) : TypedExpr =
     | TExprBlock ([], Some inner) -> throughFixedLiteral inner
     | _ -> e
 
+/// The EXACT value of a literal-only tree (lead ruling, round 6): integers as
+/// arbitrary-precision integers, floats in double (the value the lexer read).
+/// None for a shape it does not model or an integer division by zero.
+let rec literalOnlyValue (e: TypedExpr) : Choice<bigint, float> option =
+    let asF (v: Choice<bigint, float>) = match v with Choice1Of2 i -> float i | Choice2Of2 f -> f
+    match e.Kind with
+    | TExprLit (LitInt n) -> Some (Choice1Of2 (if IR.stripUnits e.Type = IRTScalar ETNat64 then bigint (uint64 n) else bigint n))
+    | TExprLit (LitFloat f) -> Some (Choice2Of2 f)
+    | TExprUnaryOp (OpNeg, x) ->
+        literalOnlyValue x |> Option.map (function Choice1Of2 i -> Choice1Of2 (-i) | Choice2Of2 f -> Choice2Of2 (-f))
+    | TExprUnaryOp (OpMath name, x) ->
+        literalOnlyValue x |> Option.bind (fun v -> LiteralDefaults.realIntrinsic name (asF v) |> Option.map Choice2Of2)
+    | TExprBinOp (Elementwise, op, l, r) ->
+        (match literalOnlyValue l, literalOnlyValue r with
+         | Some (Choice1Of2 a), Some (Choice1Of2 b) ->
+             (match op with
+              | OpAdd -> Some (Choice1Of2 (a + b))
+              | OpSub -> Some (Choice1Of2 (a - b))
+              | OpMul -> Some (Choice1Of2 (a * b))
+              | OpDiv when not b.IsZero -> Some (Choice1Of2 (bigint.Divide (a, b)))
+              | OpMod when not b.IsZero -> Some (Choice1Of2 (bigint.Remainder (a, b)))
+              | OpCaret when b.Sign >= 0 && b <= bigint 4096 -> Some (Choice1Of2 (bigint.Pow (a, int b)))
+              | _ -> None)
+         | Some a, Some b ->
+             let x, y = asF a, asF b
+             (match op with
+              | OpAdd -> Some (x + y) | OpSub -> Some (x - y) | OpMul -> Some (x * y)
+              | OpDiv -> Some (x / y) | OpMod -> Some (x % y) | OpCaret -> Some (x ** y)
+              | OpMath2 "atan2" -> Some (atan2 x y) | OpMath2 "log_base" -> Some (log x / log y)
+              | _ -> None)
+             |> Option.map Choice2Of2
+         | _ -> None)
+    | _ -> None
+
+/// Does a literal-only tree's exact value fall outside the unsigned `target`? Each
+/// leaf of `0 - 5` fits, and no unsigned type has -5.
+let private leavesUnsigned (target: ElemType) (e: TypedExpr) : bool =
+    isUnsigned target
+    && (match literalOnlyValue e with
+        | Some (Choice1Of2 v) -> v.Sign < 0 || v > bigint (LiteralDefaults.unsignedMax target)
+        | _ -> false)
+
 /// Retype a literal-only tree to `target` (same class; a complex target
 /// retypes `complex(LO, LO)` with its components at the component width).
 /// None when the tree is not literal-only, the class differs, or a literal
@@ -887,6 +934,10 @@ let retypeLiteralOnly (subst: Subst) (target: ElemType) (e: TypedExpr) : TypedEx
         let at k = Some { e with Kind = k; Type = targetType target e }
         if (loElem subst e).IsNone then None else
         match e.Kind with
+        // (a LitInt below zero is the 64 bits of a hexadecimal spelling or of one past
+        // Int64's range, WideIntLiterals: a Nat; a negative number is a negation)
+        | TExprLit (LitInt _) when target = ETNat64 -> Some { e with Type = targetType target e }
+        | TExprLit (LitInt _) when WideIntLiterals.isWide e.Span -> None
         | TExprLit (LitInt n) when cls = 0 && LiteralDefaults.intFits target n ->
             Some { e with Type = targetType target e }
         | TExprLit (LitFloat f) when cls = 1 && LiteralDefaults.floatLiteralFits target f e.Span ->
@@ -894,6 +945,8 @@ let retypeLiteralOnly (subst: Subst) (target: ElemType) (e: TypedExpr) : TypedEx
         | TExprUnaryOp (OpNeg, ({ Kind = TExprLit (LitInt 2147483648L) } as x)) when target = ETInt32 ->
             // -2147483648 is Int32's minimum (R2).
             at (TExprUnaryOp (OpNeg, { x with Type = targetType ETInt32 x }))
+        // (`-5` is judged whole: no unsigned value)
+        | TExprUnaryOp (OpNeg, { Kind = TExprLit (LitInt n) }) when isUnsigned target && n <> 0L -> None
         | TExprUnaryOp (OpNeg, x) when cls >= 0 ->
             go target x |> Option.bind (fun x' -> at (TExprUnaryOp (OpNeg, x')))
         | TExprUnaryOp (OpMath n, x) when cls = 1 ->
@@ -918,52 +971,8 @@ let retypeLiteralOnly (subst: Subst) (target: ElemType) (e: TypedExpr) : TypedEx
              | Some re', Some im' -> at (TExprComplexLit (re', im'))
              | _ -> None)
         | _ -> None
-    if litClassOf target < 0 || not (isLiteralOnly subst e) then None
+    if litClassOf target < 0 || not (isLiteralOnly subst e) || leavesUnsigned target e then None
     else go target e
-
-/// The EXACT value of a literal-only tree (lead ruling, round 6): integers as
-/// arbitrary-precision integers, floats in double (the value the lexer read).
-/// None for a shape it does not model or an integer division by zero.
-let rec literalOnlyValue (e: TypedExpr) : Choice<bigint, float> option =
-    let asF (v: Choice<bigint, float>) = match v with Choice1Of2 i -> float i | Choice2Of2 f -> f
-    match e.Kind with
-    | TExprLit (LitInt n) -> Some (Choice1Of2 (bigint n))
-    | TExprLit (LitFloat f) -> Some (Choice2Of2 f)
-    | TExprUnaryOp (OpNeg, x) ->
-        literalOnlyValue x |> Option.map (function Choice1Of2 i -> Choice1Of2 (-i) | Choice2Of2 f -> Choice2Of2 (-f))
-    | TExprUnaryOp (OpMath name, x) ->
-        literalOnlyValue x |> Option.bind (fun v ->
-            let f = asF v
-            let r =
-                match name with
-                | "exp" -> Some (exp f) | "log" -> Some (log f) | "sqrt" -> Some (sqrt f)
-                | "sin" -> Some (sin f) | "cos" -> Some (cos f) | "tan" -> Some (tan f)
-                | "sinh" -> Some (sinh f) | "cosh" -> Some (cosh f) | "tanh" -> Some (tanh f)
-                | "asin" -> Some (asin f) | "acos" -> Some (acos f) | "atan" -> Some (atan f)
-                | "floor" -> Some (floor f) | "ceil" -> Some (ceil f) | "log10" -> Some (log10 f)
-                | _ -> None
-            r |> Option.map Choice2Of2)
-    | TExprBinOp (Elementwise, op, l, r) ->
-        (match literalOnlyValue l, literalOnlyValue r with
-         | Some (Choice1Of2 a), Some (Choice1Of2 b) ->
-             (match op with
-              | OpAdd -> Some (Choice1Of2 (a + b))
-              | OpSub -> Some (Choice1Of2 (a - b))
-              | OpMul -> Some (Choice1Of2 (a * b))
-              | OpDiv when not b.IsZero -> Some (Choice1Of2 (bigint.Divide (a, b)))
-              | OpMod when not b.IsZero -> Some (Choice1Of2 (bigint.Remainder (a, b)))
-              | OpCaret when b.Sign >= 0 && b <= bigint 4096 -> Some (Choice1Of2 (bigint.Pow (a, int b)))
-              | _ -> None)
-         | Some a, Some b ->
-             let x, y = asF a, asF b
-             (match op with
-              | OpAdd -> Some (x + y) | OpSub -> Some (x - y) | OpMul -> Some (x * y)
-              | OpDiv -> Some (x / y) | OpMod -> Some (x % y) | OpCaret -> Some (x ** y)
-              | OpMath2 "atan2" -> Some (atan2 x y) | OpMath2 "log_base" -> Some (log x / log y)
-              | _ -> None)
-             |> Option.map Choice2Of2
-         | _ -> None)
-    | _ -> None
 
 /// Lead ruling (round 6): a literal-only expression whose EXACT value does not
 /// fit its (default) width is widened -- `2 ^ 40` and `1000000 * 3000` are
@@ -973,7 +982,7 @@ let rec literalOnlyValue (e: TypedExpr) : Choice<bigint, float> option =
 let widenLiteralOnlyByValue (subst: Subst) (te: TypedExpr) : TypedExpr =
     // The expression's exact value determines whether its width must grow.
     match literalOnlyElem subst te with
-    | Some (ETInt32 | ETInt64 as cur) ->
+    | Some (ETInt32 | ETInt64 | ETNat32 | ETNat64 as cur) ->
         (match literalOnlyValue te with
          | Some (Choice1Of2 v) when v < bigint System.Int32.MinValue || v > bigint System.Int32.MaxValue ->
              (match retypeLiteralOnly subst ETInt64 te with
@@ -1030,6 +1039,8 @@ let typeExprOfElem (et: ElemType) : TypeExpr option =
     | ETFloat32 -> Some TyFloat32
     | ETInt64 -> Some TyInt64
     | ETInt32 -> Some TyInt32
+    | ETNat32 -> Some (TyNamed ("Nat32", []))
+    | ETNat64 -> Some (TyNamed ("Nat64", []))
     | ETComplex64 -> Some TyComplex64
     | ETComplex128 -> Some TyComplex128
     | _ -> None
@@ -1369,6 +1380,8 @@ let rec checkPattern (env: TypeEnv) (expected: IRType) (pat: Pattern)
         // has always been, and no NON-literal ever flows across these edges.
         let adoptsExpected =
             match lit with
+            // (one past Int64's range is a Nat64 and nothing else)
+            | LitInt _ when WideIntLiterals.isWide pat.Span -> IR.stripUnits (env.Shared.Subst.Resolve expected) = IRTScalar ETNat64
             | LitInt n ->
                 match env.Shared.Subst.Resolve expected with
                 | IRTNat _
@@ -1411,11 +1424,11 @@ let rec checkPattern (env: TypeEnv) (expected: IRType) (pat: Pattern)
                 // Defer the literal's width until the operand binds it:
                 // `method_for(int64s) <@> lambda(k) -> match k with | 0 ...`
                 // must not pin k to Int32 before seeing the array.
-                let ty = freshLiteralType env.Shared.Subst lit
+                let ty = freshLiteralTypeAt env.Shared.Subst lit pat.Span
                 match IR.getUnits expected with
                 | Some u -> IRTUnitAnnotated (ty, u)
                 | None -> ty
-            | _ -> inferLiteralType lit
+            | _ -> inferLiteralTypeAt lit pat.Span
         unify env.Shared.Subst litTy expected |> Result.map (fun () ->
             { Kind = TPatLit lit; Type = expected; Bindings = [] })
 
@@ -1985,6 +1998,30 @@ let internal compactCoordExtent (ix: IRIndexType) : int64 option =
         Blade.IRPrint.tryEvalIntIR ix.Extent
     | _ -> None
 
+/// A SUBSCRIPT OF AN `EnumIdx` AXIS IS OF ITS VALUES' TYPE (formalism 3.10, gap
+/// G1001): text into an axis of text labels, an integer into one of integers. None
+/// for a value of the axis's own type (a folded label, a range's coordinate) and for
+/// one still open, which the call judges (GOSubscript). An integer into a text axis
+/// used to read by position, with a warning.
+let internal enumSubscriptError (env: TypeEnv) (tag: string) (t: IRType) : TypeError option =
+    let refuse (labels: string) =
+        Some (EnumKeyObserved
+                ($"a subscript of an axis over the EnumIdx type '{tag}' is one of its values, {labels}, but this one is {ppIRType (env.Shared.Subst.Resolve t)}. "
+                 + $"The position behind a value is never a subscript: write the value, or iterate the type with `range<{tag}>`."))
+    let resolved = IR.stripUnits (env.Shared.Subst.Resolve t)
+    match resolved with
+    | IRTInfer _ | IRTUnit -> None
+    | IRTIdxTagged (_, IRefNamed own) when own = tag -> None
+    | ArrayElem at when at.IsVirtual -> Some (SubscriptIsRange tag)
+    | ArrayElem _ -> None
+    | _ ->
+        let cell = match resolved with IRTIdxTagged (inner, _) -> IR.stripUnits (env.Shared.Subst.Resolve inner) | t -> t
+        if (textEnumLabelsOfTag env tag).IsSome then
+            (match cell with IRTScalar ETString -> None | _ -> refuse "text")
+        elif (intEnumKeysOfTag env tag).IsSome then
+            (match cell with IRTScalar (ETInt32 | ETInt64) -> None | _ -> refuse "integers")
+        else None
+
 /// The subscript judgment's CLASS and LITERAL rules for one subscript into
 /// one slot (formalism 3.10):
 ///   * CLASS: a subscript is an integer or an index value. Float, Bool,
@@ -2014,16 +2051,12 @@ let internal subscriptClassOrRangeError (env: TypeEnv) (synthetic: bool) (ix: IR
              | IRTIdxTagged (_, IRefNamed t) -> t.StartsWith haloWinTagPrefix
              | _ -> false)
         | _ -> false
-    // Text into a compound array with an axis of labels: looked up there, where
-    // the coordinate it stands at is known (Zonk.keyedCoordinates), and judged
-    // after that (TypeCheckValidate.collectSubscriptErrors).
-    let maskedLabel =
-        ix.IxKind = IxKCompound
-        && (match IR.stripUnits (env.Shared.Subst.Resolve tArg.Type) with
-            | IRTScalar ETString | IRTIdxTagged (IRTScalar ETString, _) ->
-                keyedEnumAxes env ix |> List.exists (Option.exists (fun t -> (textEnumLabelsOfTag env t).IsSome))
-            | _ -> false)
-    if keyed || windowRead || maskedLabel || tArg.Kind.IsTExprWildcard then None
+    if windowRead || tArg.Kind.IsTExprWildcard then None
+    elif keyed then
+        match ix.Tag with
+        | Some tag when ix.IxKind = IxKPlain && not synthetic && not (isSynthesizedIndex env tArg) ->
+            enumSubscriptError env tag tArg.Type
+        | _ -> None
     else
         let classErr =
             match IR.stripUnits (env.Shared.Subst.Resolve tArg.Type) with
@@ -2167,7 +2200,7 @@ let internal coerceIndexArgs (env: TypeEnv) (paramTys: IRType list) (tArgs: Type
                 | _ -> None
             // (A `Nat<_>` value is such an integer: it names no type to be of.)
             match enumParam, IR.stripUnits (env.Shared.Subst.Resolve a.Type) with
-            | Some (tag, keys), (IRTScalar (ETInt64 | ETInt32) | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), IRefAny))
+            | Some (tag, keys), (IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64), IRefAny))
                     when not (isSynthesizedIndex env a) ->
                 (match subscriptLiteralValue a with
                  | Some k when List.contains k keys ->
@@ -2175,6 +2208,12 @@ let internal coerceIndexArgs (env: TypeEnv) (paramTys: IRType list) (tArgs: Type
                  | Some k -> Error (EnumIdxUnknownKey (tag, k, keys |> List.map string))
                  | None -> Ok (enumKeyToPosition env tag keys a))
             | Some _, _ -> Ok a
+            // `Nat<_>`, an integer read as an index value is, handed an unsigned integer
+            | None, IRTScalar (ETNat32 | ETNat64)
+                    when (match IR.stripUnits (env.Shared.Subst.Resolve (paramTys[i])) with
+                          | IRTIdxTagged (IRTScalar ETInt64, IRefAny) -> true
+                          | _ -> false) ->
+                Ok (mkTypedSpan (TExprUnaryOp (OpCast "Int64", a)) (IRTScalar ETInt64) a.Span)
             | None, _ ->
             match namedIndexParam env (paramTys[i]) with
             | None -> Ok a
@@ -2185,44 +2224,81 @@ let internal coerceIndexArgs (env: TypeEnv) (paramTys: IRType list) (tArgs: Type
                 | Some _, _ -> Ok a
                 | None, Some e ->
                     (match IR.stripUnits (env.Shared.Subst.Resolve a.Type) with
-                     | IRTScalar (ETInt32 | ETInt64)
+                     | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64)
                      | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), IRefAny) when not (isSynthesizedIndex env a) ->
                          Ok (checkedIndexConversion env a (env.Shared.Subst.Resolve (paramTys[i])) tag e a.Span)
                      | _ -> Ok a)
                 | None, None -> Ok a)
     |> sequenceResults
 
+/// The coordinates of a key into a compound or sparse slot, each with the record
+/// of the axis it belongs to (IR.coordinateRecords): the members of a written
+/// tuple, the projections of a tuple value, or a one-coordinate key itself. A hole
+/// and a bare literal are not paired: a hole names no key, and a literal's
+/// membership is the lookup's to check (a label's was folded, foldEnumIdxLabels). A
+/// literal cast to an index type, `(2 : Position)`, says whose it is, and is.
+let internal keyedCoordinatePairs (h: IRIndexType) (key: TypedExpr) : (TypedExpr * IRIndexType) list =
+    let records = coordinateRecords h
+    let coords =
+        match key.Kind, IR.stripUnits key.Type with
+        | TExprTuple xs, _ -> xs
+        | _ when records.Length = 1 -> [ key ]
+        | _, IRTTuple ts ->
+            ts |> List.mapi (fun i t ->
+                mkTypedSpan (TExprTupleIndex (key, mkTypedSpan (TExprLit (LitInt (int64 i))) (IRTScalar ETInt64) key.Span)) t key.Span)
+        | _ -> []
+    if coords.Length > records.Length then [] else
+    List.zip coords (List.truncate coords.Length records)
+    |> List.filter (fun (x, _) ->
+        let isTagged = match IR.stripUnits x.Type with IRTIdxTagged (_, IRefNamed _) -> true | _ -> false
+        not x.Kind.IsTExprWildcard && ((subscriptLiteralValue x).IsNone || isTagged))
+
+/// A KEY OF UNTAGGED INTEGERS WHOSE COORDINATES COULD BE SWAPPED UNSEEN (gap G1003, the
+/// owner's word): two or more computed coordinates that name no axis, for at least two
+/// different named axes. The table checks that the key is one of its own, and the
+/// swapped key may be. One warning for the key, in every spelling. Nothing is said of a
+/// single such coordinate, of several for one axis, which tags would not tell apart
+/// either, of a literal, or of an integer that is a label (an integer EnumIdx).
+let internal swappableKeyWarning (env: TypeEnv) (h: IRIndexType) (key: TypedExpr) : (Span * string) option =
+    let untagged =
+        keyedCoordinatePairs h key |> List.choose (fun (x, ix) ->
+            match ix.Tag, env.Shared.Subst.Resolve x.Type with
+            | Some axis, (IRTScalar (ETInt32 | ETInt64) | IRTIdxTagged (_, IRefAny))
+                when not (axis.StartsWith "__") && not (slotIsEnumIdx env ix) && not (isSynthesizedIndex env x) -> Some axis
+            | _ -> None)
+    if (List.distinct untagged).Length < 2 then None else
+    let axes = String.concat ", " untagged
+    let spelled =
+        untagged |> List.mapi (fun i axis -> $"({char (int 'a' + i % 26)} : {axis})") |> String.concat ", "
+    Some (key.Span,
+          $"the coordinates of this key are untagged integers for ({axes}), in that order: a key with two of them swapped cannot be told apart from the right one, and may read another cell. "
+          + $"Tag them, `({spelled})`, and a swapped key is refused.")
+
+/// The compound or sparse slot a read starts with, and its key as one tuple: a
+/// compound's flat coordinates `B(i, j)` are packed.
+let internal keyOf (arrTy: IRArrayType) (args: TypedExpr list) : (IRIndexType * TypedExpr) option =
+    match arrTy.IndexTypes, args with
+    | h :: _, a0 :: _ when h.IxKind = IxKSparse || (h.IxKind = IxKCompound && a0.Kind.IsTExprTuple) -> Some (h, a0)
+    | h :: _, a0 :: _ when h.IxKind = IxKCompound ->
+        Some (h, { a0 with Kind = TExprTuple (List.truncate (max 1 h.Rank) args) })
+    | _ -> None
+
 /// Pair each subscript with the index slot it addresses, for the subscript
 /// judgment. One slot per argument, except: a COMPOUND head consumes k flat
-/// coordinates (replicated k times) -- unless the arguments were already
-/// PACKED into the head's tuple (the typed node dispatch builds), in which
-/// case the tuple pairs with the head; a SPARSE head takes one tuple; and a
-/// rank-k COMPACT group (SymIdx / AntisymIdx / HermitianIdx) read with its
-/// k flat coordinates pairs each coordinate with the group.
+/// coordinates, or the tuple they were already PACKED into (the typed node
+/// dispatch builds), and a SPARSE head one tuple -- each coordinate meets its own
+/// axis (keyedCoordinatePairs); and a rank-k COMPACT group (SymIdx / AntisymIdx /
+/// HermitianIdx) read with its k flat coordinates pairs each coordinate with the
+/// group.
 let internal subscriptSlotPairs (arrTy: IRArrayType) (args: TypedExpr list) : (TypedExpr * IRIndexType) list =
     let zipTrunc (xs: TypedExpr list) (ys: IRIndexType list) =
         let n = min xs.Length ys.Length
         List.zip (List.truncate n xs) (List.truncate n ys)
-    match arrTy.IndexTypes |> List.map IR.coordinateSlot, args with
-    | ({ Extent = IRSparseKeys (SkDomain p) } as h) :: rest, a0 :: more ->
-        // Keep the integral and nominal judgments of each field. Literal
-        // membership is checked by the lookup (or the earlier-key guard),
-        // including for domains with negative lower bounds.
-        let xs =
-            match a0.Kind with
-            | TExprTuple xs -> xs
-            | _ when p.Levels.Length = 1 -> [a0]
-            | _ -> []
-        let pairs =
-            if xs.Length > p.Levels.Length then [] else
-            (xs, List.take xs.Length p.Levels) ||> List.zip
-            |> List.choose (fun (x, l) ->
-                if x.Kind.IsTExprWildcard || (subscriptLiteralValue x).IsSome then None
-                else Some (x, { h with Rank = 1; IxKind = IxKPlain; Tag = l.Axis }))
-        pairs @ zipTrunc more rest
-    | h :: rest, a0 :: more when (h.IxKind = IxKCompound || h.IxKind = IxKSparse) && a0.Kind.IsTExprTuple ->
-        (a0, h) :: zipTrunc more rest
-    | ixs, _ ->
+    match keyOf arrTy args, arrTy.IndexTypes |> List.map IR.coordinateSlot with
+    | Some (h, key), _ :: rest ->
+        let taken = if h.IxKind = IxKCompound && not args.Head.Kind.IsTExprTuple then min args.Length (max 1 h.Rank) else 1
+        keyedCoordinatePairs h key @ zipTrunc (List.skip taken args) rest
+    | _, ixs ->
         let isCompact (ix: IRIndexType) =
             ix.Rank >= 2
             && (match ix.Symmetry with
@@ -2242,8 +2318,7 @@ let internal subscriptSlotPairs (arrTy: IRArrayType) (args: TypedExpr list) : (T
                 match (if perDim then productFrameFactorsOf ix else None) with
                 | Some factors -> List.replicate ix.Rank factors |> List.concat
                 | None ->
-                    if ix.IxKind = IxKCompound then List.replicate (max 1 ix.Rank) ix
-                    elif flatCompact && isCompact ix then List.replicate ix.Rank ix
+                    if flatCompact && isCompact ix then List.replicate ix.Rank ix
                     else [ ix ])
         zipTrunc args slots
 
@@ -2334,20 +2409,27 @@ let internal checkArrayIndexTags (env: TypeEnv) (tArr: TypedExpr) (arrTy: IRArra
                 // the same text rather than erroring, keeping the wildcard
                 // usable as the documented escape hatch for raveled indices.
                 | IRTIdxTagged (_, IRefAny)
-                | IRTScalar (ETInt32 | ETInt64) ->
+                | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) ->
                     // BL4003 (index type violation) -- the warning twin of this
                     // very site: the ERROR branch two cases up raises
                     // IndexTagMismatchNamed, which is already BL4003.
                     // An integer into an integer-valued EnumIdx slot is a KEY,
                     // looked up and checked at run time -- nothing to advise.
-                    if not synthetic && not (isSynthesizedIndex env tArg) && not (slotIsIntEnumIdx env idxType) then
+                    // Nor into a compound or sparse key: the lookup checks it.
+                    if not synthetic && not (isSynthesizedIndex env tArg) && not (slotIsIntEnumIdx env idxType)
+                       && not (isKeyCoordinate idxType) then
                         emitWarning env "BL4003" tArg.Span ($"Array indexed with untagged integer where slot expects tag '{tagName}'. Consider an explicit cast like `(expr : {tagName})` or iterate via `range<{tagName}>` to flow the tag automatically.")
                     None
                 | _ -> None
             | _ -> None)
     match tagMismatch with
     | Some err -> Error err
-    | None -> Ok ()
+    | None ->
+        (match keyOf arrTy tArgs with
+         | Some (h, key) when not synthetic ->
+             swappableKeyWarning env h key |> Option.iter (fun (span, text) -> emitWarning env "BL4003" span text)
+         | _ -> ())
+        Ok ()
 
 /// EnumIdx label subscript: a STRING LITERAL index into an axis whose index
 /// type is a registered EnumIdx folds to its ordinal HERE, so lowering,
@@ -2361,14 +2443,20 @@ let internal checkArrayIndexTags (env: TypeEnv) (tArr: TypedExpr) (arrTy: IRArra
 /// it addresses (Zonk.subscriptSlots): a compact group takes k of them, so every
 /// coordinate of `S(2, 2)` is a label and a later slot meets its own (gap G752).
 /// The coordinates of a compound or sparse head are over the axes of its mask or
-/// the components of its key type (keyedEnumAxes): those over an EnumIdx take
-/// labels too, inside a sparse key's tuple as well (gaps G753, G754, G891).
+/// the components of its key type (IR.coordinateRecords): those over an EnumIdx
+/// take labels too, inside a key's tuple as well (gaps G753, G754).
 let internal foldEnumIdxLabels (env: TypeEnv) (arrTy: IRArrayType) (tArgs: TypedExpr list) : TypeResult<TypedExpr list> =
-    let foldOne (a: TypedExpr, slot: IRIndexType option) =
+    let rec fold (a: TypedExpr, slot: IRIndexType option) =
         match slot with
         | None -> Ok a
         | Some ix ->
             match a.Kind, ix.Tag with
+            // A key's members, each a label of its own axis (gaps G753, G754).
+            | TExprTuple es, _ when isKeyedRecord ix ->
+                let records = coordinateRecords ix
+                es |> List.mapi (fun i e -> fold (e, List.tryItem i records))
+                |> sequenceResults
+                |> Result.map (fun es -> { a with Kind = TExprTuple es; Type = IRTTuple (es |> List.map (_.Type)) })
             | TExprLit (LitString s), Some tagName ->
                 (match Map.tryFind tagName env.TypeDefs with
                  | Some (TDIEnumIdx (_, _, values, _)) ->
@@ -2402,31 +2490,9 @@ let internal foldEnumIdxLabels (env: TypeEnv) (arrTy: IRArrayType) (tArgs: Typed
                          Error (EnumIdxUnknownKey (tagName, k, keys |> List.map string))
                  | _ -> Ok a)
             | _ -> Ok a
-    let keyed =
-        match arrTy.IndexTypes with
-        | h :: _ when h.IxKind = IxKCompound || h.IxKind = IxKSparse ->
-            let axes = keyedEnumAxes env h
-            if axes.Length = h.Rank && axes |> List.exists Option.isSome then Some (h, axes) else None
-        | _ -> None
-    let slots = Blade.Zonk.subscriptSlots arrTy tArgs
-    match keyed with
-    | None -> List.zip tArgs slots |> List.map foldOne |> sequenceResults
-    | Some (h, axes) ->
-        let onAxis k (a: TypedExpr) =
-            match List.tryItem k axes |> Option.flatten with
-            | Some tag -> foldOne (a, Some { h with Rank = 1; IxKind = IxKPlain; Tag = Some tag })
-            | None -> Ok a
-        match tArgs with
-        | ({ Kind = TExprTuple es } as key) :: rest ->
-            es |> List.mapi onAxis |> sequenceResults
-            |> Result.bind (fun es ->
-                List.zip rest (List.tail slots) |> List.map foldOne |> sequenceResults
-                |> Result.map (fun rest -> { key with Kind = TExprTuple es; Type = IRTTuple (es |> List.map _.Type) } :: rest))
-        | _ ->
-            let taken = if h.IxKind = IxKCompound then h.Rank else 1
-            List.zip tArgs slots
-            |> List.mapi (fun k (a, slot) -> if k < taken then onAxis k a else foldOne (a, slot))
-            |> sequenceResults
+    List.zip tArgs (Blade.Zonk.subscriptSlots arrTy tArgs)
+    |> List.map fold
+    |> sequenceResults
 
 /// Index-arity validation for a CompoundIdx slot (formalism 4.5): when the
 /// NEXT slot is a compound of Rank k, the coordinate filling it must be a
@@ -2524,10 +2590,14 @@ let internal validateTabulatedIndex (env: TypeEnv) (arrTy: IRArrayType) (tArgs: 
 ///   k - j = 1   -> [dense Idx]   (contiguous window of present cells)
 ///   k - j >= 2  -> [CompoundIdx] (residual masked product over k-j axes)
 ///
-/// Both residual cases carry Extent = IRCompoundProject(parentIR, j);
+/// `free` are the positions left free. Both residual cases carry
+/// Extent = IRCompoundProject(parentIR, j, the free axes);
 /// placementOf reads the residual RANK to pick dense vs tabulated.
-let internal tabulatedResidualType (headSlot: IRIndexType) (parentIR: IRExpr) (j: int) (fresh: unit -> IRId) : IRIndexType list =
+let internal tabulatedResidualType (headSlot: IRIndexType) (parentIR: IRExpr) (free: int list) (fresh: unit -> IRId) : IRIndexType list =
     let k = headSlot.Rank
+    let j = k - free.Length
+    let axes = coordinateTags headSlot
+    let freeAxes = free |> List.map (fun p -> List.tryItem p axes |> Option.flatten)
     let residualRank = k - j
     if residualRank <= 0 then
         []  // j = k: fully consumed
@@ -2536,7 +2606,7 @@ let internal tabulatedResidualType (headSlot: IRIndexType) (parentIR: IRExpr) (j
         // window (prefix) or gather (scattered); for sparse, always a
         // gathered dense copy in key order.
         [ { Id = fresh (); Rank = 1
-            Extent = IRCompoundProject (parentIR, j)
+            Extent = IRCompoundProject (parentIR, j, freeAxes)
             Symmetry = SymNone; Tag = None; IxKind = IxKPlain
             Kind = SDimension; Dependencies = [] } ]
     else
@@ -2548,7 +2618,7 @@ let internal tabulatedResidualType (headSlot: IRIndexType) (parentIR: IRExpr) (j
             | IxKSparse -> Some "__sparseidx", IxKSparse
             | _ -> Some "__compoundidx", IxKCompound
         [ { Id = fresh (); Rank = residualRank
-            Extent = IRCompoundProject (parentIR, j)
+            Extent = IRCompoundProject (parentIR, j, freeAxes)
             Symmetry = SymNone; Tag = tag; IxKind = kind
             Kind = SDimension; Dependencies = [] } ]
 
@@ -3485,17 +3555,20 @@ let internal declaredScalarReturnClash (env: TypeEnv) (decl: (TypeExpr option li
 /// the refusal is anchored at), `Some false` for the right.
 let internal numericMixOffender (le: ElemType) (lLit: bool) (re: ElemType) (rLit: bool) : bool option =
     let cls = function
-        | ETInt32 | ETInt64 -> Some 0
+        | ETInt32 | ETInt64 | ETNat32 | ETNat64 -> Some 0
         | ETFloat32 | ETFloat64 -> Some 1
         | ETComplex64 | ETComplex128 -> Some 2
         | _ -> None
-    let narrow = function ETInt32 | ETFloat32 | ETComplex64 -> true | _ -> false
+    let narrow = function ETInt32 | ETNat32 | ETFloat32 | ETComplex64 -> true | _ -> false
     if le = re then None
     else
         match cls le, cls re with
         | Some lc, Some rc ->
             if lc = rc then
                 if lLit || rLit then None
+                // Unsigned beside signed: the signed one is named, so the advice
+                // is `Nat64(k)`, or the other operand to its type
+                elif isUnsigned le <> isUnsigned re then Some (isUnsigned re)
                 else Some (narrow le)
             elif lc = 0 then Some true
             elif rc = 0 then Some false
@@ -3550,9 +3623,10 @@ let internal numericMixMessage (opName: string) (offender: TypedExpr) (oe: ElemT
                                (pe: ElemType) (fixedBy: (string * string) option) : string =
     let oS = ppIRType (IRTScalar oe)
     let pS = ppIRType (IRTScalar pe)
-    let isInt = function ETInt32 | ETInt64 -> true | _ -> false
+    let isInt = function ETInt32 | ETInt64 | ETNat32 | ETNat64 -> true | _ -> false
     let rec litText (k: TypedExprKind) =
         match k with
+        | TExprLit (LitInt n) when oe = ETNat64 -> Some (string (uint64 n))
         | TExprLit (LitInt n) -> Some (string n)
         | TExprLit (LitFloat f) -> Some (f.ToString("R", System.Globalization.CultureInfo.InvariantCulture))
         | TExprUnaryOp (OpNeg, inner) -> litText inner.Kind |> Option.map (fun s -> "-" + s)
@@ -3733,7 +3807,25 @@ let internal judgeNonNumericOperand (env: TypeEnv) (op: BinOp) (l: TypedExpr) (r
         Some (leftOff,
               $"arithmetic is defined on numbers only: `{opName}` meets {describe n}, which is not a number, and "
               + $"Blade converts nothing implicitly -- {advice n e}.")
-    if isArith then
+    // A COMPLEX number has no remainder and no order (G843, G845): g++ has neither
+    // operator.
+    let complexSide () =
+        let isComplex (e: TypedExpr) =
+            match operandMixElem env e.Type with
+            | Some ((ETComplex64 | ETComplex128), _) -> true
+            | _ -> false
+        if isComplex l then Some true elif isComplex r then Some false else None
+    let complexRefusal =
+        match op with
+        | OpMod ->
+            complexSide () |> Option.map (fun leftOff ->
+                (leftOff, "`%` is the remainder of two integers or two floats: a complex number has none -- take it of a component, `real(z) % m`"))
+        | OpLt | OpLe | OpGt | OpGe ->
+            complexSide () |> Option.map (fun leftOff ->
+                (leftOff, $"complex numbers have no order, so `{opName}` does not compare them -- compare a real number of them, `abs(z)` or `real(z)`"))
+        | _ -> None
+    if complexRefusal.IsSome && cl.IsNone && cr.IsNone then complexRefusal
+    elif isArith then
         // A String beside an operand still OPEN (a generic parameter, a kernel
         // parameter) may be concatenation: judged where the operand is decided
         // (the post-zonk sweep; the IRValidate backstop for a generic instance).
@@ -3957,42 +4049,51 @@ let internal adaptLiteralOperands (env: TypeEnv) (op: BinOp) (tL: TypedExpr) (tR
 /// width, refuse a value that does not fit, and settle an open partner later.
 /// (Accepted without being retyped, `len - x` over an Int64 x kept the static's
 /// Int32 and wrapped.) Beside a literal or a partner of its own width it stays the
-/// name. Of two statics the narrower one adapts. A name that a parameter or a local
+/// name. Of two statics the narrower one adapts, and a signed one to an unsigned. A name that a parameter or a local
 /// shadows is not in env.StaticValues. The IDE's references are told of the name.
 let internal staticOperandsAsLiterals (env: TypeEnv) (op: BinOp) (tL: TypedExpr) (tR: TypedExpr) : TypedExpr * TypedExpr =
     let subst = env.Shared.Subst
     // Some (Some w) = that integer width, Some None = open, None = no integer.
     let rec width (t: IRType) =
         match IR.stripUnits (subst.Resolve t) with
-        | IRTScalar ((ETInt32 | ETInt64) as et) -> Some (Some et)
+        | IRTScalar ((ETInt32 | ETInt64 | ETNat32 | ETNat64) as et) -> Some (Some et)
         | IRTNat _ -> Some (Some ETInt64)
         | IRTIdxTagged (inner, _) ->
             (match IR.stripUnits (subst.Resolve inner) with
-             | IRTScalar ((ETInt32 | ETInt64) as et) -> Some (Some et)
+             | IRTScalar ((ETInt32 | ETInt64 | ETNat32 | ETNat64) as et) -> Some (Some et)
              | _ -> Some (Some ETInt64))
         | ArrayElem arr -> width arr.ElemType
         | IRTInfer v when (subst.GetLiteralDefault v).IsNone ->
             (match subst.GetElemCast v, subst.GetElemHint v with
-             | Some (_, ((ETInt32 | ETInt64) as et)), _ | None, Some ((ETInt32 | ETInt64) as et) -> Some (Some et)
+             | Some (_, ((ETInt32 | ETInt64 | ETNat32 | ETNat64) as et)), _ | None, Some ((ETInt32 | ETInt64 | ETNat32 | ETNat64) as et) -> Some (Some et)
              | None, None -> Some None
              | _ -> None)
         | _ -> None
     let constant (e: TypedExpr) =
         match e.Kind, IR.stripUnits (subst.Resolve e.Type) with
-        | TExprVar (n, id, _), IRTScalar ((ETInt32 | ETInt64) as et) ->
+        | TExprVar (n, id, _), IRTScalar ((ETInt32 | ETInt64 | ETNat32 | ETNat64) as et) ->
             (match Map.tryFind n env.StaticValues |> Option.map StaticEval.normalizeStatic with
-             | Some (StaticEval.SVInt v) -> Some (et, id, v)
+             | Some (StaticEval.SVInt v) -> Some (et, id, v, false)
+             // (from 2^63 up: the 64 bits of a literal past Int64's range)
+             | Some (StaticEval.SVNat64 v) -> Some (et, id, int64 v, true)
              | _ -> None)
         | _ -> None
     let against (e: TypedExpr) (partner: TypedExpr) =
         match constant e with
-        | Some (own, id, v) when (literalOnlyElem subst partner).IsNone
-                                 && (match width partner.Type with
-                                     | Some (Some w) -> w <> own && (own = ETInt32 || (constant partner).IsNone)
-                                     // (a value only Int64 holds fixes an open partner at Int64)
-                                     | Some None -> LiteralDefaults.intFits ETInt32 v
-                                     | None -> false) ->
+        | Some (own, id, v, wide) when (literalOnlyElem subst partner).IsNone
+                                       && (match width partner.Type with
+                                           | Some (Some w) ->
+                                               w <> own && (own = ETInt32 || (constant partner).IsNone
+                                                            || (isUnsigned w && (own = ETNat32 || own = ETInt64)))
+                                           // (a value only Int64 holds fixes an open partner at Int64)
+                                           | Some None -> not wide && LiteralDefaults.intFits ETInt32 v
+                                           | None -> false) ->
             IdeDeductions.addStaticUse id e.Span
+            if wide then
+                let span = { e.Span with StartLine = e.Span.StartLine }
+                WideIntLiterals.record span
+                { e with Kind = TExprLit (LitInt v); Span = span }
+            else
             let lit n = { e with Kind = TExprLit (LitInt n) }
             if v < 0L && v > System.Int64.MinValue then { e with Kind = TExprUnaryOp (OpNeg, lit -v) } else lit v
         | _ -> e
@@ -4122,6 +4223,8 @@ let literalOnlyMisfit (subst: Subst) (target: ElemType) (e: TypedExpr) : string 
     let cls = litClassOf target
     let rec go (e: TypedExpr) =
         match e.Kind with
+        | TExprLit (LitInt _) when target = ETNat64 -> None
+        | TExprLit (LitInt n) when WideIntLiterals.isWide e.Span -> Some (LiteralDefaults.intTextAt n e.Span)
         | TExprLit (LitInt n) when cls = 0 ->
             if LiteralDefaults.intFits target n then None else Some (LiteralDefaults.intText n)
         | TExprLit (LitFloat f) when cls >= 1 ->
@@ -4136,10 +4239,18 @@ let literalOnlyMisfit (subst: Subst) (target: ElemType) (e: TypedExpr) : string 
         | TExprComplexLit (re, im) -> go re |> Option.orElseWith (fun () -> go im)
         | _ -> None
     match target with
-    | ETInt32 | ETFloat32 | ETComplex64 ->
+    | ETInt32 | ETNat32 | ETNat64 | ETFloat32 | ETComplex64 ->
         (match literalOnlyElem subst e with
-         | Some le when litClassOf le = cls || (cls = 2 && litClassOf le = 1) -> go e
+         | Some le when litClassOf le = cls || (cls = 2 && litClassOf le = 1) ->
+             // an unsigned type also judges the expression's VALUE: `0 - 5` has two
+             // fitting literals, and no unsigned type has -5
+             go e |> Option.orElseWith (fun () ->
+                 match literalOnlyValue e with
+                 | Some (Choice1Of2 v) when leavesUnsigned target e -> Some (string v)
+                 | _ -> None)
          | _ -> None)
+    // (Int64 holds every literal but one past its range)
+    | ETInt64 when literalOnlyElem subst e = Some ETNat64 -> go e
     | _ -> None
 
 /// R29, THE ONE PEER JUDGMENT (formalism 2.4): the branches of an `if`, the
@@ -4562,7 +4673,7 @@ let internal judgeNumericMix (env: TypeEnv) (op: BinOp) (l: TypedExpr) (r: Typed
     match op with
     | OpCaret ->
         (match operandMixElem env l.Type, operandMixElem env r.Type with
-         | Some ((ETInt32 | ETInt64) as be, bArr), Some ((ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as ee, _) ->
+         | Some ((ETInt32 | ETInt64 | ETNat32 | ETNat64) as be, bArr), Some ((ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as ee, _) ->
              let bS = ppIRType (IRTScalar be)
              let eS = ppIRType (IRTScalar ee)
              let advice =
@@ -4591,7 +4702,7 @@ let internal judgeNumericMix (env: TypeEnv) (op: BinOp) (l: TypedExpr) (r: Typed
                         | TExprVar (n, _, _) ->
                             Map.containsKey n env.StaticValues
                             && (match operandMixElem env e.Type with
-                                | Some ((ETInt32 | ETInt64), _) -> true
+                                | Some ((ETInt32 | ETInt64 | ETNat32 | ETNat64), _) -> true
                                 | _ -> false)
                         | _ -> false)
                 // The message names an index value as one (its type resolved).
@@ -4614,7 +4725,7 @@ let internal judgeNumericMix (env: TypeEnv) (op: BinOp) (l: TypedExpr) (r: Typed
 /// behind the generic-cast judgments (a cast whose operand is a declaration's
 /// signature variable is judged per instance, not at the declaration).
 let internal castLegality (name: string) (target: ElemType) (src: ElemType) (rounded: bool) : string option =
-    let isInt = function ETInt32 | ETInt64 -> true | _ -> false
+    let isInt = function ETInt32 | ETInt64 | ETNat32 | ETNat64 -> true | _ -> false
     let isFloat = function ETFloat32 | ETFloat64 -> true | _ -> false
     let isComplex = function ETComplex64 | ETComplex128 -> true | _ -> false
     match src with
@@ -4658,6 +4769,7 @@ let internal genericObligationVar (ob: GenericObligation) : int =
     | GONumericOperand (v, _, _) -> v
     | GOBoolOperand (v, _) -> v
     | GOKeyObserve (v, _) -> v
+    | GOSubscript (v, _) -> v
     | GOFloatInstanceCast (v, _) -> v
 
 /// `^`'s exponent rule (formalism 2.4): the power is typed as the BASE, which
@@ -4666,7 +4778,7 @@ let internal genericObligationVar (ob: GenericObligation) : int =
 /// None = exact; Some msg = the reason the base-typed result would not hold it.
 let internal powExponentClash (baseElem: ElemType) (expElem: ElemType) : string option =
     match expElem with
-    | ETInt32 | ETInt64 -> None
+    | ETInt32 | ETInt64 | ETNat32 | ETNat64 -> None
     | _ ->
         match IR.promoteElemType baseElem expElem with
         | Some r when r = baseElem -> None
@@ -4687,7 +4799,7 @@ let internal judgeGenericObligationsCore (env: TypeEnv) (fname: string) (obligat
         match env.Shared.Subst.Resolve (IRTInfer vid) |> IR.stripUnits with
         | IRTInfer r -> Some r
         | _ -> None
-    let isInt = function ETInt32 | ETInt64 -> true | _ -> false
+    let isInt = function ETInt32 | ETInt64 | ETNat32 | ETNat64 -> true | _ -> false
     // A derived variable no signature names is judged at its source's instance: a real counterpart (`abs(x)` over
     // `x: T`) made real (D4), an element (Subst.ElementVar) as it is, `instanceOf` answering an array's element.
     let rec instanceVia (r: int) =
@@ -4771,11 +4883,11 @@ let internal judgeGenericObligationsCore (env: TypeEnv) (fname: string) (obligat
                         | None -> $"{opName} is not defined between {srcS} and {partS}"
                     let advice =
                         match src, partner with
-                        | (ETInt32 | ETInt64), _ ->
+                        | (ETInt32 | ETInt64 | ETNat32 | ETNat64), _ ->
                             "Convert the argument first -- Float64(x), or Float64(xs) for an array."
-                        | _, (ETInt32 | ETInt64) when literal ->
+                        | _, (ETInt32 | ETInt64 | ETNat32 | ETNat64) when literal ->
                             "Write the literal in the body with a decimal point (`2.0`), or pass an integer argument."
-                        | _, (ETInt32 | ETInt64) ->
+                        | _, (ETInt32 | ETInt64 | ETNat32 | ETNat64) ->
                             $"Convert the integer operand in the body with the type in call position -- "
                             + $"{srcS}(extents(row)), say -- or pass an integer argument."
                         | _ ->
@@ -4832,6 +4944,10 @@ let internal judgeGenericObligationsCore (env: TypeEnv) (fname: string) (obligat
                                           + $"call makes that type {ppIRType (IRTScalar src)}: {opName.TrimEnd('(', ')')} expects a "
                                           + "numeric operand, and Blade converts nothing implicitly. Pass a number."))
                  | _ -> None)
+            | GONumericOperand (_, "%", _) when src = ETComplex64 || src = ETComplex128 ->
+                Some (TypeMismatchErr ($"'{fname}' applies `%%` to a value of its generic parameter type, and this call makes "
+                                       + $"that type {ppIRType (IRTScalar src)}: `%%` is the remainder of two integers or two "
+                                       + "floats, and a complex number has none"))
             | GONumericOperand (_, opName, stringOk) ->
                 (match src with
                  | ETBool | ETUnit ->
@@ -4855,6 +4971,14 @@ let internal judgeGenericObligationsCore (env: TypeEnv) (fname: string) (obligat
                                        + "and Blade converts nothing implicitly. Compare the argument explicitly at the call (`n != 0`)."))
             | GOBoolOperand _ -> None
             | GOKeyObserve _ -> None
+            // A call that hands a label of the axis itself is an instance's
+            // (subscriptInstanceOf): text that reaches here indexes no axis.
+            | GOSubscript (_, Some axis) when (textEnumLabelsOfTag env axis).IsSome || (intEnumKeysOfTag env axis).IsSome ->
+                enumSubscriptError env axis (IRTScalar src)
+            | GOSubscript _ ->
+                (match src with
+                 | ETInt32 | ETInt64 | ETNat32 | ETNat64 -> None
+                 | _ -> Some (SubscriptNotIntegral $"{ppIRType (IRTScalar src)} (what this call gives a parameter '{fname}' subscripts with)"))
             | GOFloatInstanceCast (_, head) ->
                 (match src with
                  | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 -> None
@@ -5130,6 +5254,8 @@ let internal propagateGenericObligations (env: TypeEnv) (tFunc: TypedExpr)
                      callerVar v |> Option.iter (fun c -> acc.Add(GOBoolOperand (c, o)))
                  | GOKeyObserve (v, o) ->
                      callerVar v |> Option.iter (fun c -> acc.Add(GOKeyObserve (c, o)))
+                 | GOSubscript (v, axis) ->
+                     callerVar v |> Option.iter (fun c -> acc.Add(GOSubscript (c, axis)))
                  | GOPowBase (v, b) ->
                      callerVar v |> Option.iter (fun c -> acc.Add(GOPowBase (c, b)))
                  | GOFloatInstanceCast (v, h) ->
@@ -5287,7 +5413,7 @@ let internal agreeElements (env: TypeEnv) (tElems: TypedExpr list) : TypeResult<
                 | _ -> { e with Type = IRTScalar joined }
             tElems |> List.map (fun e ->
                 if isNumLit e && (match env.Shared.Subst.Resolve e.Type with IRTScalar et -> et <> joined | _ -> false)
-                   && (match joined with ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 | ETInt32 | ETInt64 -> true | _ -> false)
+                   && (match joined with ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 | ETInt32 | ETInt64 | ETNat32 | ETNat64 -> true | _ -> false)
                 then retype e
                 else e)
         else tElems
@@ -5462,6 +5588,10 @@ let rec internal argPairClash (subst: Subst) (copies: Set<int>) (widen: bool) (l
         | Some k, ArrayElem aa when aa.IndexTypes.Length <> k && concreteRankOf subst a = Some k -> mismatch ()
         | _ -> viaUnify p (stripUnitsDeep subst a)
     | IRTInfer _, _ -> None
+    // (`Nat<_>` takes a bare or unit-carrying unsigned integer as it takes an Int64:
+    // coerceIndexArgs converts it)
+    | IRTIdxTagged (pi, IRefAny), _
+        when (match IR.stripUnits (subst.Resolve a) with IRTScalar (ETNat32 | ETNat64) -> true | _ -> false) && IR.stripUnits (subst.Resolve pi) = IRTScalar ETInt64 -> None
     | IRTIdxTagged (pi, IRefAny), _ -> recur widen litKind pi (stripTagAnnotation a)
     | IRTIdxTagged (pi, r1), IRTIdxTagged (ai, r2) ->
         let same =
@@ -5475,7 +5605,7 @@ let rec internal argPairClash (subst: Subst) (copies: Set<int>) (widen: bool) (l
     | IRTIdxTagged (pi, _), _ -> recur widen litKind pi a
     | _, IRTIdxTagged (ai, _) -> recur widen litKind p ai
     | IRTScalar pe, IRTScalar ae ->
-        let isInt e = (e = ETInt32 || e = ETInt64)
+        let isInt e = (e = ETInt32 || e = ETInt64 || isUnsigned e)
         let isNumeric e = (e <> ETBool && e <> ETString && e <> ETUnit)
         if pe = ae then None
         // THE MIXING RULE at a call (formalism 2.4): an integer -- a literal
@@ -5497,7 +5627,7 @@ let rec internal argPairClash (subst: Subst) (copies: Set<int>) (widen: bool) (l
             match litKind, pe with
             // A LITERAL adapts to its parameter within its class (R19 judges
             // its value against the width: literalArgMisfit / IRMono).
-            | ALLeaf ETInt64, (ETInt32 | ETInt64) when widen -> None
+            | ALLeaf ETInt64, (ETInt32 | ETInt64 | ETNat32 | ETNat64) when widen -> None
             | ALLeaf ETFloat64, (ETFloat32 | ETFloat64) when widen -> None
             // A literal adapts only within its own CLASS (formalism 2.4): a
             // float literal is no complex argument (the operator embedding
@@ -5515,7 +5645,9 @@ let rec internal argPairClash (subst: Subst) (copies: Set<int>) (widen: bool) (l
             // parameter without conversion -- Float32 into Float64, Int32
             // into Int64, Complex64 into Complex128 and real into complex
             // all need an explicit cast at the call.
-            | _ when widen && isNumeric ae && isNumeric pe && promoteElemType ae pe = Some pe ->
+            // (an unsigned and a signed integer: neither holds the other)
+            | _ when widen && isNumeric ae && isNumeric pe
+                     && (promoteElemType ae pe = Some pe || (isInt ae && isInt pe && (isUnsigned ae || isUnsigned pe))) ->
                 let aS = ppIRType (IRTScalar ae)
                 let pS = ppIRType (IRTScalar pe)
                 let article (s: string) = if s.StartsWith "I" then "an" else "a"
@@ -6109,7 +6241,7 @@ let internal isCurrentDeclParam (env: TypeEnv) (vid: int) : bool =
 let internal arrowArgIndexLike (env: TypeEnv) (a: TypedExpr) : bool =
     let isIntElem (et: ElemType) =
         match et with
-        | ETInt32 | ETInt64 -> true
+        | ETInt32 | ETInt64 | ETNat32 | ETNat64 -> true
         | _ -> false
     match a.Kind with
     | TExprWildcard -> true
@@ -6129,15 +6261,15 @@ let internal arrowArgIndexLike (env: TypeEnv) (a: TypedExpr) : bool =
 let internal arrowIntValued (subst: Subst) (t: IRType) : bool =
     let isInt (t: IRType) =
         match IR.stripUnits t with
-        | IRTScalar (ETInt32 | ETInt64) -> true
+        | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
         | _ -> false
     match IR.stripUnits (subst.Resolve t) with
-    | IRTScalar (ETInt32 | ETInt64) -> true
+    | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
     | IRTIdxTagged (inner, _) -> isInt inner
     | IRTNat _ -> true
     | IRTInfer aid ->
         (match subst.GetLiteralDefault aid with
-         | Some (ETInt32 | ETInt64) -> true
+         | Some (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
          | _ -> false)
     | _ -> false
 
@@ -6796,13 +6928,29 @@ let internal arrowObligationClash (env: TypeEnv) (tFunc: TypedExpr) (paramTys: I
                         argInsts |> List.indexed |> List.tryPick (fun (j, t) ->
                             match IR.stripUnits (subst.Resolve t) with
                             | IRTInfer _ -> None
+                            // a label, into the axis of its own labels
+                            | (IRTScalar ETString | IRTIdxTagged (IRTScalar ETString, _)) as label when plainAxes ->
+                                (match (List.item j a.IndexTypes).Tag, label with
+                                 | Some tag, IRTIdxTagged (_, IRefNamed nm) when nm <> tag -> Some t
+                                 | Some tag, _ when (textEnumLabelsOfTag env tag).IsSome -> None
+                                 | _ -> Some t)
                             | IRTIdxTagged (_, IRefNamed nm) when plainAxes && not (nm.StartsWith "__") ->
                                 (match (List.item j a.IndexTypes).Tag with
                                  | Some tag when not (tag.StartsWith "__") && tag <> nm -> Some t
                                  | _ -> None)
                             | _ when not (arrowIntValued subst t) -> Some t
                             | _ -> None)
+                    // (an integer into an axis of text labels, G1001: at the
+                    // argument the body subscripts with)
+                    let notItsValue =
+                        if not plainAxes || a.IndexTypes.Length < argInsts.Length then None else
+                        List.zip argInsts (List.truncate argInsts.Length a.IndexTypes) |> List.indexed |> List.tryPick (fun (j, (t, ix)) ->
+                            ix.Tag |> Option.bind (fun tag -> if (textEnumLabelsOfTag env tag).IsSome then enumSubscriptError env tag t else None)
+                            |> Option.map (fun e ->
+                                let r = rootOf (List.item j ob.Args)
+                                (paramTys |> List.tryFindIndex (fun p -> r.IsSome && rootOf p = r) |> Option.defaultValue pos, e)))
                     match badArg with
+                    | _ when notItsValue.IsSome -> notItsValue
                     | Some bad ->
                         Some (pos, ArgTypeMismatch (pos + 1, calleeDesc,
                                                     $"an array the body can subscript with what it passes at this call ({ppIRType (subst.Resolve bad)}) -- "
@@ -6914,6 +7062,22 @@ let internal arrowObligationClash (env: TypeEnv) (tFunc: TypedExpr) (paramTys: I
                                                                 ppIRType (subst.Resolve headInst)))
                                 | _ -> None
             | t -> refuse t)
+        |> Option.orElseWith (fun () ->
+            // What an application answers, used as a subscript (`x(c(0))`): the
+            // instance is known only now that the argument has decided it.
+            match env.Shared.FuncGenericObligations.TryGetValue fid, tFunc.Kind with
+            | (true, generic), TExprVar (fname, _, _) ->
+                generic |> List.tryPick (function
+                    | GOSubscript (v, _) as sub ->
+                        (match rootOf (IRTInfer v) with
+                         | Some r when mapping.ContainsKey r && not (copyMap.ContainsKey r) ->
+                             judgeGenericObligations env fname [ sub ] (fun r -> Map.tryFind r mapping |> Option.bind (concreteElemOf subst))
+                             |> Option.map (fun e ->
+                                 let head = obs |> List.tryFind (fun ob -> resRoot ob = Some r) |> Option.bind (chainRoot 0 >> headRootOf)
+                                 (paramTys |> List.tryFindIndex (fun p -> head.IsSome && rootOf p = head) |> Option.defaultValue 0, e))
+                         | _ -> None)
+                    | _ -> None)
+            | _ -> None)
     | _ -> None
 
 // The two judgments of a STORED root (TypeCheckSupport.recordStoredAliasMember,
@@ -7539,6 +7703,14 @@ let internal noteSharingRelevance (env: TypeEnv) (srcEnv: TypeEnv) (funcVarId: I
         let hasParallel (pred: ParallelStrategy -> bool) =
             funcDecl.WhereClause |> Option.exists (fun w -> w.Parallel |> List.exists pred)
         let relName (i: int) = (List.item i funcDecl.Params).Name
+        // An instance at an axis of labels is taken before the sharing one
+        // (applyFunction), so it does not stand in its way.
+        let onlyLabelInstances =
+            env.Shared.FuncAxisLabelParams.ContainsKey funcVarId
+            && not (env.Shared.FuncArrowObligations.ContainsKey funcVarId
+                    || env.Shared.FuncAxisSubscriptParams.ContainsKey funcVarId
+                    || env.Shared.FuncRankGenericParams.ContainsKey funcVarId
+                    || funcDecl.Params |> List.exists (fun p -> match p.Type with Some (Blade.Ast.TyTupleWidth _) -> true | _ -> false))
         let ineligible =
             if funcDecl.Name.Contains "__" || funcDecl.NameSpan.StartLine <= 0 then
                 Some "a compiler-synthesized declaration (an AD transform or elaborator output) keeps independent argument slots (plan 2.4)"
@@ -7546,7 +7718,7 @@ let internal noteSharingRelevance (env: TypeEnv) (srcEnv: TypeEnv) (funcVarId: I
             elif hasParallel (fun s -> match s with Mpi -> true | _ -> false) then Some "an `mpi` callable is decomposed per rank"
             elif hasParallel (fun s -> match s with Cuda _ -> true | _ -> false) then Some "a `cuda` callable is a device kernel"
             elif parms |> List.exists (fun p -> (env.Shared.Subst.Resolve p.Type).IsIRTPoly) then Some "a parameter pack spans several arguments"
-            elif env.Shared.ArrowDeclSources.ContainsKey funcVarId then Some "the declaration has array instances (an arrow parameter, a computed read of an unnamed axis, or a symbolic rank)"
+            elif env.Shared.ArrowDeclSources.ContainsKey funcVarId && not onlyLabelInstances then Some "the declaration has array instances (an arrow parameter, a computed read of an unnamed axis, or a symbolic rank)"
             elif recursive then Some "a recursive declaration"
             elif declaredNonScalar then Some "the declared return type fixes the layout and the elaboration at this boundary (plan 2.3)"
             else
@@ -7703,8 +7875,17 @@ let internal namedPlainAxis (ix: IRIndexType) =
     | Some t -> not (t.StartsWith "__") && ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank <= 1
     | None -> false
 
-let internal unnamedPlainAxis (ix: IRIndexType) =
-    ix.Tag.IsNone && ix.IxKind = IxKPlain && ix.Symmetry = SymNone
+/// The axes of a kernel's row parameter beside those of the operand's rows it is
+/// handed (the operand's innermost ones); empty when it is handed no rows.
+let internal rowAxes (subst: Subst) (param: IRType) (operand: IRType) : IRIndexType list * IRIndexType list =
+    let rec arrayOf (t: IRType) =
+        match IR.stripUnits (subst.Resolve t) with
+        | IRTComputation inner -> arrayOf inner
+        | ArrayElem at -> at.IndexTypes
+        | _ -> []
+    let mine, its = arrayOf param, arrayOf operand
+    if mine.IsEmpty || mine.Length > its.Length then [], []
+    else mine, List.skip (its.Length - mine.Length) its
 
 /// The ARRAY PARAMETERS of a declaration whose UNNAMED axes its body reads at
 /// a COMPUTED position (SharedTables.FuncAxisSubscriptParams), recorded once the
@@ -7726,9 +7907,6 @@ let internal unnamedPlainAxis (ix: IRIndexType) =
 ///     then makes that call with a named array, which makes the callee's
 ///     instance in turn.
 /// Positions the body applies as ARROWS are FuncArrowObligations' business.
-/// With each such array goes the set of parameters of an OPEN type (`i: S`) that
-/// are themselves its subscripts, here or in the callee it is handed to; an array
-/// whose axes are all named is recorded for those alone.
 let internal noteAxisSubscriptParams (env: TypeEnv) (funcVarId: IRId) (parms: TypedParam list) (body: TypedExpr) : unit =
     let byVar = parms |> List.map (fun p -> (p.VarId, p.Index)) |> Map.ofList
     let rec rootParam (e: TypedExpr) =
@@ -7736,15 +7914,42 @@ let internal noteAxisSubscriptParams (env: TypeEnv) (funcVarId: IRId) (parms: Ty
         | TExprVar (_, vid, _) -> Map.tryFind vid byVar
         | TExprIndex (a, _, _) -> rootParam a
         | _ -> None
-    let found = System.Collections.Generic.Dictionary<int, Set<int>>()
-    let note (i: int) (positions: Set<int>) =
-        found[i] <- (match found.TryGetValue i with | true, s -> Set.union s positions | _ -> positions)
-    let openParam (a: TypedExpr) =
-        match a.Kind with
-        | TExprVar (_, vid, _) when (match IR.stripUnits (env.Shared.Subst.Resolve a.Type) with
-                                     | IRTInfer v -> env.Shared.Subst.IsPolymorphicId v
-                                     | _ -> false) -> Map.tryFind vid byVar
-        | _ -> None
+    let found = System.Collections.Generic.HashSet<int>()
+    // The parameters read by a subscript of any kind (FuncAxisLabelParams), told by
+    // the axis read: a row, a view and a map's result keep the parameter's own.
+    let labelled = System.Collections.Generic.HashSet<int>()
+    let unnamedPlain (ix: IRIndexType) = ix.Tag.IsNone && ix.IxKind = IxKPlain && ix.Symmetry = SymNone
+    let rec axesOf (t: IRType) =
+        match IR.stripUnits (env.Shared.Subst.Resolve t) with
+        | ArrayElem at -> at.IndexTypes |> List.filter unnamedPlain
+        // (a pack's elements share its element type: labelReadClash)
+        | IRTPoly (element, _) -> axesOf element
+        | _ -> []
+    let paramAxes = parms |> List.collect (fun p -> axesOf p.Type |> List.map (fun ix -> (ix, p.Index)))
+    // A kernel's row parameter has axes of its own (`method_for(x) <@> lambda(r: T^1)
+    // -> r(k)`): each stands for the operand's it is handed.
+    let handed = System.Collections.Generic.Dictionary<IRId, IRIndexType>()
+    let rec noteFeeds (e: TypedExpr) =
+        (match e.Kind with
+         | TExprApply info ->
+             Blade.Zonk.operandFeeds info |> Option.iter (List.iter (fun (a, ps, tags) ->
+                 match ps, tags with
+                 | [ p ], None -> List.iter2 (fun (mine: IRIndexType) its -> if mine.Id <> its.Id then handed[mine.Id] <- its) <|| rowAxes env.Shared.Subst p.Type a.Type
+                 | _ -> ()))
+         | _ -> ())
+        typedExprChildren e |> List.iter noteFeeds
+    noteFeeds body
+    let noteAxis (ix: IRIndexType) =
+        // (one axis: the same record, or the same unknown extent)
+        let sameAxis (ix: IRIndexType) (axis: IRIndexType) =
+            ix.Id = axis.Id || (ix.Extent = axis.Extent && not ix.Extent.IsIRLit)
+        let rec note (fuel: int) (ix: IRIndexType) =
+            for (axis, i) in paramAxes do
+                if unnamedPlain ix && sameAxis ix axis then labelled.Add i |> ignore
+            match handed.TryGetValue ix.Id with
+            | true, its when fuel > 0 -> note (fuel - 1) its
+            | _ -> ()
+        note 16 ix
     let isLiteral (a: TypedExpr) =
         match a.Kind with
         | TExprLit (Blade.Ast.LitInt _) -> true
@@ -7752,17 +7957,22 @@ let internal noteAxisSubscriptParams (env: TypeEnv) (funcVarId: IRId) (parms: Ty
         | _ -> false
     let rec walk (e: TypedExpr) =
         (match e.Kind with
+         | TExprIndex (arr, idxs, _) | TExprApp (arr, idxs) ->
+             (match env.Shared.Subst.Resolve arr.Type with
+              | ArrayElem at when not (idxs |> List.exists _.Kind.IsTExprTuple) ->
+                  subscriptSlotPairs at idxs |> List.iter (fun (a, ix) -> if not a.Kind.IsTExprWildcard then noteAxis ix)
+              | _ -> ())
+         | _ -> ())
+        (match e.Kind with
          | TExprIndex (arr, idxs, _) ->
              (match rootParam arr, env.Shared.Subst.Resolve arr.Type with
               | Some i, ArrayElem at when not (idxs |> List.exists _.Kind.IsTExprTuple) ->
                   let computedIntoUnnamed =
                       subscriptSlotPairs at idxs
-                      |> List.filter (fun (a, ix) ->
-                          ix.IxKind = IxKPlain && ix.Symmetry = SymNone
-                          && (ix.Tag.IsNone || (namedPlainAxis ix && (openParam a).IsSome))
+                      |> List.exists (fun (a, ix) ->
+                          ix.Tag.IsNone && ix.IxKind = IxKPlain && ix.Symmetry = SymNone
                           && not (isLiteral a) && not a.Kind.IsTExprWildcard)
-                  if not computedIntoUnnamed.IsEmpty then
-                      note i (computedIntoUnnamed |> List.choose (fst >> openParam) |> Set.ofList)
+                  if computedIntoUnnamed then found.Add i |> ignore
               | _ -> ())
          | TExprApp (f, args) ->
              (match calleeDeclId env f with
@@ -7770,10 +7980,17 @@ let internal noteAxisSubscriptParams (env: TypeEnv) (funcVarId: IRId) (parms: Ty
                   (match env.Shared.FuncAxisSubscriptParams.TryGetValue fid with
                    | true, ps ->
                        args |> List.iteri (fun j a ->
-                           match Map.tryFind j ps, rootParam a with
-                           | Some positions, Some i ->
-                               note i (positions |> Seq.choose (fun q -> List.tryItem q args |> Option.bind openParam) |> Set.ofSeq)
-                           | _ -> ())
+                           if ps.Contains j then
+                               match rootParam a with
+                               | Some i -> found.Add i |> ignore
+                               | None -> ())
+                   | _ -> ())
+                  (match env.Shared.FuncAxisLabelParams.TryGetValue fid with
+                   | true, ps ->
+                       args |> List.iteri (fun j a ->
+                           if ps.Contains j then
+                               rootParam a |> Option.iter (labelled.Add >> ignore)
+                               axesOf a.Type |> List.iter noteAxis)
                    | _ -> ())
               | None -> ())
          | _ -> ())
@@ -7783,18 +8000,23 @@ let internal noteAxisSubscriptParams (env: TypeEnv) (funcVarId: IRId) (parms: Ty
     // named one at a call -- or a `T^k` caret the body never shaped itself
     // (it only forwards it), still its arity-k variable.
     let recorded =
-        found |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
-        |> Map.filter (fun i positions ->
+        found |> Seq.filter (fun i ->
             match parms |> List.tryFind (fun p -> p.Index = i) with
             | Some p ->
                 (match IR.stripUnits (env.Shared.Subst.Resolve p.Type) with
-                 | ArrayElem at -> not positions.IsEmpty || at.IndexTypes |> List.exists unnamedPlainAxis
+                 | ArrayElem at ->
+                     at.IndexTypes |> List.exists (fun ix ->
+                         ix.Tag.IsNone && ix.IxKind = IxKPlain && ix.Symmetry = SymNone)
                  | IRTInfer vid -> env.Shared.Subst.GetArityConstraint vid |> Option.exists (fun k -> k >= 1)
                  | _ -> false)
             | None -> false)
+        |> Set.ofSeq
     env.Shared.FuncAxisSubscriptParams.Remove funcVarId |> ignore
     if not recorded.IsEmpty then
         env.Shared.FuncAxisSubscriptParams[funcVarId] <- recorded
+    env.Shared.FuncAxisLabelParams.Remove funcVarId |> ignore
+    if labelled.Count > 0 then
+        env.Shared.FuncAxisLabelParams[funcVarId] <- Set.ofSeq labelled
 
 /// The ARRAY INSTANCE a call needs: the callee's arrow parameters
 /// (SharedTables.FuncArrowObligations) this call hands an ARRAY, each with its
@@ -7809,7 +8031,7 @@ let internal arrowArrayArgs (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr 
     | Some fid when not (env.Shared.ArrowDeclSources.ContainsKey fid) -> None
     | Some fid ->
     let obs = match env.Shared.FuncArrowObligations.TryGetValue fid with | true, obs -> obs | _ -> []
-    let axisParams = match env.Shared.FuncAxisSubscriptParams.TryGetValue fid with | true, s -> s | _ -> Map.empty
+    let axisParams = match env.Shared.FuncAxisSubscriptParams.TryGetValue fid with | true, s -> s | _ -> Set.empty
     // A WIDTH-ONLY `Tuple<N>` parameter (SharedTables.TupleWidthSlotVars):
     // every tuple handed to it makes the call that of the instance at the
     // tuple's own type, so its components are known where the body reads them.
@@ -7821,7 +8043,8 @@ let internal arrowArrayArgs (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr 
                 | Some (Blade.Ast.TyTupleWidth n) -> Some (i, n)
                 | _ -> None)
         | _ -> []
-    if obs.IsEmpty && axisParams.IsEmpty && tupleParams.IsEmpty then None
+    let labelParams = match env.Shared.FuncAxisLabelParams.TryGetValue fid with | true, s -> s | _ -> Set.empty
+    if obs.IsEmpty && axisParams.IsEmpty && labelParams.IsEmpty && tupleParams.IsEmpty then None
     else
         let subst = env.Shared.Subst
         let rootOf (t: IRType) =
@@ -7849,55 +8072,19 @@ let internal arrowArrayArgs (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr 
         // computed position (FuncAxisSubscriptParams), handed an array with a
         // NAMED axis: only such an argument needs the instance -- an
         // anonymous one keeps the generic declaration, whose read is checked
-        // against the array's own extent. THE POSITIONS go with their array: a
-        // value of an index type is a proven position, or another axis's, and a
-        // String a label, only where the body knows it as one; an integer stays
-        // open. An argument no subscript can be (`pick(u, 1.5)`) makes the
-        // instance too, whatever the array: the read is then judged as if its
-        // type had been written (gaps G785, G788).
-        let positionType (p: int) =
-            List.tryItem p tArgs
-            |> Option.map (fun a -> subst.Resolve a.Type)
-            |> Option.filter (fun t ->
-                match IR.stripUnits t with
-                | IRTIdxTagged (_, IRefNamed tag) -> not (tag.StartsWith "__")
-                | IRTScalar (ETInt32 | ETInt64) -> false
-                | IRTScalar _ -> true
-                | _ -> false)
-        let undecided (p: int) =
-            match List.tryItem p tArgs |> Option.map (fun a -> IR.stripUnits (subst.Resolve a.Type)) with
-            | Some (IRTInfer v) -> not (subst.IsPolymorphicId v) && (subst.GetLiteralDefault v).IsNone
-            | _ -> false
+        // against the array's own extent. (An argument the body subscripts BY is
+        // subscriptInstanceOf's.)
+        // One whose unnamed axis is read by any subscript (FuncAxisLabelParams)
+        // needs it for an axis of labels: every subscript there is one.
         let axisArrays =
-            axisParams |> Map.toList
-            |> List.filter (fun (i, _) -> i < tArgs.Length && not (List.contains i positions))
-            |> List.collect (fun (i, subscripts) ->
+            Set.union axisParams labelParams |> Set.toList
+            |> List.filter (fun i -> i < tArgs.Length && not (List.contains i positions))
+            |> List.choose (fun i ->
                 let t = subst.Resolve (List.item i tArgs).Type
-                // (an index of another axis for a parameter written without a type
-                // stays open: the instance reads it as an index of this axis, and
-                // the call is refused at the argument)
-                let foreignToUntyped p posTy =
-                    match IR.stripUnits posTy, IR.stripUnits t with
-                    | IRTIdxTagged (_, IRefNamed tag), ArrayElem a when a.IndexTypes |> List.exists namedPlainAxis ->
-                        not (a.IndexTypes |> List.exists (fun ix -> ix.Tag = Some tag))
-                        && (match env.Shared.ArrowDeclSources.TryGetValue fid with
-                            | true, (srcDecl, _, _, _) -> List.tryItem p srcDecl.Params |> Option.exists _.Type.IsNone
-                            | _ -> false)
-                    | _ -> false
-                let at p = positionType p |> Option.filter (foreignToUntyped p >> not) |> Option.map (fun t -> p, t)
-                let fixedPositions = subscripts |> Set.toList |> List.choose at
-                let noPosition =
-                    fixedPositions |> List.exists (fun (_, t) -> match IR.stripUnits t with IRTScalar _ -> true | _ -> false)
-                let unnamedInBody =
-                    match List.tryItem i paramTys |> Option.map (fun p -> IR.stripUnits (subst.Resolve p)) with
-                    | Some (ArrayElem p) -> p.IndexTypes |> List.exists unnamedPlainAxis
-                    | _ -> true
+                let needs (ix: IRIndexType) = namedPlainAxis ix && (axisParams.Contains i || slotIsEnumIdx env ix)
                 match IR.stripUnits t with
-                | ArrayElem a when noPosition
-                                   || ((unnamedInBody || not fixedPositions.IsEmpty)
-                                       && a.IndexTypes |> List.exists namedPlainAxis) -> (i, t) :: fixedPositions
-                | _ -> [])
-            |> List.distinctBy fst
+                | ArrayElem at when at.IndexTypes |> List.exists needs -> Some (i, t)
+                | _ -> None)
         let tupleArgs =
             tupleParams
             |> List.filter (fun (i, _) -> i < tArgs.Length && not (List.contains i positions))
@@ -7920,10 +8107,9 @@ let internal arrowArrayArgs (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr 
         let arrays = arrowArrays @ axisArrays @ tupleArgs
         let unsettled =
             settled
-            && (arrays |> List.exists (fun (i, t) ->
-                    (Map.tryFind i axisParams |> Option.exists (Set.exists undecided))
-                    || (freeInferVars subst t
-                        |> Set.exists (fun v -> not (subst.IsPolymorphicId v) && (subst.GetLiteralDefault v).IsNone))))
+            && arrays |> List.exists (fun (_, t) ->
+                freeInferVars subst t
+                |> Set.exists (fun v -> not (subst.IsPolymorphicId v) && (subst.GetLiteralDefault v).IsNone))
         // The callee may already BE the instance this call needs: an instance
         // registers as a declaration source too, and its body still reads an
         // axis the argument leaves unnamed -- `z(0, j)` into the anonymous
@@ -7942,13 +8128,102 @@ let internal arrowArrayArgs (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr 
         if arrays.IsEmpty || unsettled || alreadyThisInstance then None
         else Some (fid, Map.ofList arrays)
 
+/// THE INSTANCE OF A CALL WHOSE ARGUMENT SUBSCRIPTS (GOSubscript; gaps G785,
+/// G788). `function at(x: T^1, i: S) = x(i)` is judged once, where `i` is open and
+/// the read is checked as an integer's. Two kinds of argument settle more than
+/// that, so the call is that of the declaration checked again with the parameter
+/// typed as the argument: a LABEL of a String EnumIdx axis the read reaches, which
+/// is looked up; and a value of an index type, which proves the read of its own axis
+/// and is refused at another one, as the written read is (`true` in the answer:
+/// an instance that fails for another reason is not needed, and the generic body
+/// keeps its check). The axes a read reaches are those the body names and those of
+/// the arrays the call passes where the body reads an unnamed axis.
+let internal subscriptInstanceOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list) (settled: bool)
+                                 : (IRId * Map<int, IRType> * bool) option =
+    let subst = env.Shared.Subst
+    let rootOf (t: IRType) =
+        match IR.stripUnits (subst.Resolve t) with
+        | IRTInfer r -> Some r
+        | _ -> None
+    match calleeDeclId env tFunc with
+    | Some fid when env.Shared.ArrowDeclSources.ContainsKey fid ->
+        let subscripts =
+            match env.Shared.FuncGenericObligations.TryGetValue fid with
+            | true, obs -> obs |> List.choose (function GOSubscript (v, axis) -> rootOf (IRTInfer v) |> Option.map (fun r -> (r, axis)) | _ -> None)
+            | _ -> []
+        if subscripts.IsEmpty then None else
+        let paramTys = match IR.stripUnits (subst.Resolve tFunc.Type) with FuncElem (ps, _) -> ps | _ -> []
+        if paramTys.Length <> tArgs.Length then None else
+        let passedAxes =
+            match env.Shared.FuncAxisSubscriptParams.TryGetValue fid, env.Shared.ArrowDeclSources.TryGetValue fid with
+            | (hasAxes, axisParams), (_, (_, _, fixedTys, _)) ->
+                tArgs |> List.indexed |> List.collect (fun (i, a) ->
+                    if not ((hasAxes && axisParams.Contains i) || fixedTys.ContainsKey i) then [] else
+                    match IR.stripUnits (subst.Resolve a.Type) with
+                    | ArrayElem at -> at.IndexTypes |> List.collect coordinateTags |> List.choose id
+                    | _ -> [])
+        let reached (v: int) =
+            passedAxes @ (subscripts |> List.choose (fun (r, axis) -> if r = v then axis else None))
+            |> List.filter (fun axis -> not (axis.StartsWith "__"))
+        let isText (axis: string) = (textEnumLabelsOfTag env axis).IsSome
+        let settles (p: IRType) (a: IRType) : bool option =
+            let label (v: int) (cell: IRType) =
+                match IR.stripUnits (subst.Resolve cell) with
+                | IRTScalar ETString | IRTIdxTagged (IRTScalar ETString, _) -> List.exists isText (reached v)
+                | _ -> false
+            let subscriptVar t = rootOf t |> Option.filter (fun r -> subscripts |> List.exists (fun (v, _) -> v = r))
+            match IR.stripUnits (subst.Resolve p), IR.stripUnits (subst.Resolve a) with
+            | ArrayElem pa, ArrayElem aa ->
+                subscriptVar pa.ElemType |> Option.bind (fun v ->
+                    if label v aa.ElemType then Some false else
+                    // (cells prove nothing, so those of the axis itself need no instance)
+                    match IR.stripUnits (subst.Resolve aa.ElemType) with
+                    | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), IRefNamed tag)
+                        when (intEnumKeysOfTag env tag).IsNone && not (tag.StartsWith "__") ->
+                        let axes = reached v
+                        if axes.IsEmpty || List.contains tag axes then None else Some true
+                    | _ -> None)
+            | _, a ->
+                subscriptVar p |> Option.bind (fun v ->
+                    match a with
+                    | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), IRefNamed tag) when not (tag.StartsWith "__") ->
+                        if (reached v).IsEmpty then None else Some true
+                    | _ -> if label v a then Some false else None)
+        // An array of labels fixes the parameter's CELLS; its axes stay the
+        // declaration's, for a result shaped by another parameter.
+        let fixedType (p: IRType) (a: IRType) =
+            match IR.stripUnits (subst.Resolve p), IR.stripUnits (subst.Resolve a) with
+            | ArrayElem pa, ArrayElem aa -> mkArrayLike { pa with ElemType = subst.Resolve aa.ElemType }
+            | _ -> subst.Resolve a
+        let fixedHere =
+            List.zip paramTys tArgs |> List.indexed |> List.choose (fun (i, (p, a)) ->
+                settles p a.Type |> Option.map (fun proof -> (i, fixedType p a.Type, proof)))
+        if fixedHere.IsEmpty then None
+        else
+            let arrays = match arrowArrayArgs env tFunc tArgs settled with Some (_, m) -> m | None -> Map.empty
+            let all = fixedHere |> List.fold (fun m (i, t, _) -> Map.add i t m) arrays
+            Some (fid, all, fixedHere |> List.forall (fun (_, _, proof) -> proof))
+    | _ -> None
+
+/// The call of a declaration's instance at an argument that subscripts
+/// (subscriptInstanceOf), or None: `call` types it through the instance's head.
+let internal subscriptInstanceCall (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list) (settled: bool)
+                                   (call: TypedExpr -> TypeResult<TypedExpr>) : TypeResult<TypedExpr> option =
+    match subscriptInstanceOf env tFunc tArgs settled with
+    | None -> None
+    | Some (fid, fixedTys, proofOnly) ->
+        match arrowVariantHook.Value env fid fixedTys |> Result.bind (fun head -> call { head with Span = tFunc.Span }) with
+        | Error (IndexTagMismatchNamed _ | IndexTagMismatchAnon _ | SubscriptNotIntegral _ | EnumKeyObserved _) as refused -> Some refused
+        | Error _ when proofOnly -> None
+        | r -> Some r
+
 /// The type of a halo WINDOW READ `w(o)` over a DENSE inner index: a position
 /// of that index (Lowering emits it as `w + o`, and BndShrink keeps it in
 /// bounds), so `Nat<I>` for a named inner `I` -- usable wherever a position of
 /// `I` is, a subscript `a(w(o))` or an argument `f(w(o))` -- and a plain
-/// Int64 for an anonymous one. None for a masked (CompoundIdx) inner, whose
-/// read yields the present cell's COORDINATE through IRHaloUnhash; that read
-/// keeps the type it was given while open.
+/// Int64 for an anonymous one. Over a masked (CompoundIdx) inner the read is the
+/// present cell's COORDINATE (IRHaloUnhash), a position of the mask's axis; None
+/// where that axis has no name, and the read keeps the type it was given while open.
 /// A `Chunked` alias names the halo but IS its source axis (TypeLower
 /// haloSlotsOf), so the position is the source's: its user tag, or untagged.
 let internal haloWindowReadType (env: TypeEnv) (tag: string) : IRType option =
@@ -7961,6 +8236,7 @@ let internal haloWindowReadType (env: TypeEnv) (tag: string) : IRType option =
         match Map.tryFind inner env.Segmentations with
         | Some seg -> Some (positionOf (defaultArg seg.Source.Tag ""))
         | None -> Some (positionOf inner)
+    | HaloWinTag (true, inner, _) when inner <> "" -> Some (positionOf inner)
     | _ -> None
 
 /// The rank a type states: an array's or a scalar's own, or the `k` of an open `T^k`.
@@ -8105,6 +8381,44 @@ let internal polyGenericObligationClash (env: TypeEnv) (tFunc: TypedExpr)
                 let mapping = learn p a.Type baseMap
                 let instanceOf v = Map.tryFind v mapping |> Option.bind (concreteElemOf env.Shared.Subst)
                 judgeGenericObligations env fname obs instanceOf |> Option.map (fun err -> i, err))
+
+/// AN AXIS OF LABELS READ WHERE NO INSTANCE CAN READ IT. An array over an integer
+/// EnumIdx is read by labels (formalism 3.10), which a declaration does in the
+/// instance typed at the array (arrowArrayArgs). A parameter PACK whose elements
+/// the body subscripts (`P[0](k)`) and a `static function` have none: such a call
+/// is refused, where it read a position.
+let internal labelReadClash (env: TypeEnv) (tFunc: TypedExpr) (paramTys: IRType list)
+                            (argParamTys: IRType list) (tArgs: TypedExpr list) : (int * TypeError) option =
+    let isPack (t: IRType) = (env.Shared.Subst.Resolve t).IsIRTPoly
+    match calleeDeclId env tFunc with
+    | None -> None
+    | Some fid ->
+    match env.Shared.FuncAxisLabelParams.TryGetValue fid with
+    | false, _ -> None
+    | true, labelled ->
+    let packs = labelled |> Set.exists (fun i -> List.tryItem i paramTys |> Option.exists isPack)
+    let hasInstances = env.Shared.ArrowDeclSources.ContainsKey fid
+    if hasInstances && not packs then None else
+    let rec labelAxis (t: IRType) =
+        match IR.stripUnits (env.Shared.Subst.Resolve t) with
+        | ArrayElem at -> at.IndexTypes |> List.tryFind (slotIsEnumIdx env) |> Option.bind _.Tag
+        | IRTTuple ts -> List.tryPick labelAxis ts
+        | _ -> None
+    let slots = match argParamTys with [ p ] when isPack p -> List.replicate tArgs.Length p | ps -> ps
+    let fname = match tFunc.Kind with TExprVar (n, _, _) -> $"'{n}'" | _ -> "the callee"
+    List.zip (List.truncate tArgs.Length slots) (List.truncate slots.Length tArgs)
+    |> List.indexed
+    |> List.tryPick (fun (i, (p, a)) ->
+        let what =
+            if isPack p then (if packs then Some ("the elements of its parameter pack", "a pack's body") else None)
+            elif not hasInstances && labelled.Contains i then Some ("this parameter", "a static function")
+            else None
+        match what, labelAxis a.Type with
+        | Some (what, who), Some tag ->
+            Some (i, EnumKeyObserved
+                        ($"{fname} reads {what} by subscript, and this argument is an array over the EnumIdx type '{tag}': a subscript there is one of its written values, "
+                         + $"which {who} cannot look up. Read the array in an ordinary `function` with a parameter of its own for it (`x: T^1`), which is checked at each call."))
+        | _ -> None)
 
 /// The product frame a COMPACT record carries (`IR.productFrameFactorsOf`:
 /// `SymIdx<k, <I1, ..., Id>>`, the compound-symmetric output of a comm group
@@ -8362,7 +8676,7 @@ let internal literalArgMisfit (env: TypeEnv) (headTy: IRType) (tArgs: TypedExpr 
     | FuncElem (paramTys, _) ->
         let target (p: IRType) =
             match IR.stripUnits (subst.Resolve p) with
-            | IRTScalar (ETInt32 | ETFloat32 | ETComplex64 as et) -> Some et
+            | IRTScalar (ETInt32 | ETNat32 | ETNat64 | ETFloat32 | ETComplex64 as et) -> Some et
             | IRTIdxTagged (inner, _) ->
                 (match IR.stripUnits (subst.Resolve inner) with IRTScalar (ETInt32 as et) -> Some et | _ -> None)
             | _ -> None
@@ -8471,7 +8785,8 @@ let internal enumKeyStorageRefusal (what: string) (kind: string) : TypeError =
 /// OBSERVES that parameter's values -- any generic obligation filed under the
 /// variable the array instantiates (arithmetic, a comparison beside a number,
 /// a cast, a math intrinsic, a section fold, prodsum: GONumericOperand and
-/// its kin; an ordering or a sort key: GOKeyObserve). A callee that only
+/// its kin; an ordering or a sort key: GOKeyObserve; a subscript:
+/// GOSubscript). A callee that only
 /// passes the values on (no obligation) gets the array as it is, R included.
 /// Such a call is the call of the callee's array instance at the argument
 /// (enumKeyArrayInstanceOf); a callee with no recorded source keeps
@@ -9002,19 +9317,16 @@ let private tryCoordinateSubscript (env: TypeEnv) (tFunc: TypedExpr) (tArgs: Typ
                             else split (e :: acc) false rest
                     split [] false (List.tail tArgs)
                 let tArgs = firstArg :: keptRemaining
-                // j = pinned coordinate count: tuple arity minus free axes for
-                // the wildcard form; tuple arity for a short (prefix) tuple; 1
-                // for a scalar (rank-1 compound). validateTabulatedIndex already
+                // The coordinates left free: the holes of the wildcard form, all
+                // after a short (prefix) tuple, all after the first for a scalar
+                // (rank-1 compound). validateTabulatedIndex already
                 // rejected the malformed shapes, so this is well-formed here.
-                let j =
-                    if not (List.isEmpty wildPositions) then
-                        (match firstArg.Kind with
-                         | TExprTuple es -> es.Length
-                         | _ -> k) - wildPositions.Length
+                let free =
+                    if not (List.isEmpty wildPositions) then wildPositions
                     else
                         match env.Shared.Subst.Resolve firstArg.Type with
-                        | IRTTuple tys -> tys.Length
-                        | _ -> 1
+                        | IRTTuple tys -> [ tys.Length .. k - 1 ]
+                        | _ -> [ 1 .. k - 1 ]
                 // Parent IR reference for the residual extent carrier: a
                 // plain variable, or IRLitUnit placeholder for a non-var
                 // parent (field access, chained residual) -- harmless since
@@ -9026,13 +9338,7 @@ let private tryCoordinateSubscript (env: TypeEnv) (tFunc: TypedExpr) (tArgs: Typ
                     | TExprVar (_, vid, _) -> IRVar (vid, headTy)
                     | _ -> IRLit IRLitUnit
                 let residualFragment =
-                    tabulatedResidualType headSlot parentIR j (fun () -> env.Shared.Builder.FreshId())
-                // A residual that is keyed still knows what its coordinates name.
-                (match residualFragment, keyedAxisTags env headSlot with
-                 | [ r ], tags when r.IxKind = headSlot.IxKind && tags.Length = k ->
-                     let free = if List.isEmpty wildPositions then [ j .. k - 1 ] else wildPositions
-                     env.Shared.KeyedAxisTags[r.Extent] <- free |> List.map (fun p -> tags[p])
-                 | _ -> ())
+                    tabulatedResidualType headSlot parentIR free (fun () -> env.Shared.Builder.FreshId())
                 // Remaining args after the compound tuple consume trailing slots.
                 let remainingArgs = List.tail tArgs
                 let trailingRemaining =
@@ -9724,6 +10030,8 @@ let private judgedClashError (env: TypeEnv) (calleeDesc: string) (paramTys: IRTy
      // ...and an arrow parameter's refusal (arrowObligationClash),
      // which already names the argument and what it had to be.
      | ExtentArgMismatch _ | InvalidCast _ | ImplicitNumericMix _ | ArgTypeMismatch _ | ArgRankMismatch _ -> Error e
+     // ...and a subscript's class at this instance (GOSubscript).
+     | SubscriptNotIntegral _ | EnumKeyObserved _ -> Error e
      // ...and the numbers-only rule's per-instance refusal
      // (GONumericOperand), which names the operator and the type.
      | TypeMismatchErr _ | BuiltinArgErr _ -> Error e
@@ -10001,7 +10309,7 @@ let private judgeOpenParams (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr 
                  // (A NUMERIC argument binds only a let-bound lambda's own
                  // parameter, as before: the literal-width rule decides the
                  // rest -- and the parameter remembers it met a number.)
-                 | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as s ->
+                 | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as s ->
                      // (G275: also a generic declaration's VALUE-USE
                      // copy, whose variables belong to this one use)
                      let useCopy =
@@ -10706,12 +11014,26 @@ and private applyFunction (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr li
     // innermost axis of whatever rank arrives. It was refused (BL3001,
     // "expects a rank-1 array"): the generic declaration routed its
     // unshaped operand at rank 1.
+    match subscriptInstanceCall env tFunc tArgs true (fun head -> dispatchAppOrIndex env head tArgs) with
+    | Some r -> r
+    | None ->
     match tupleInstanceOf env tFunc tArgs with
     | Some (fid, arrays) ->
         arrowVariantHook.Value env fid arrays
         |> Result.bind (fun head -> dispatchAppOrIndex env { head with Span = tFunc.Span } tArgs)
     | None ->
     match rankInstanceOf env tFunc tArgs with
+    | Some (fid, arrays) ->
+        arrowVariantHook.Value env fid arrays
+        |> Result.bind (fun head -> dispatchAppOrIndex env { head with Span = tFunc.Span } tArgs)
+    | None ->
+    // AN AXIS OF LABELS the callee reads (SharedTables.FuncAxisLabelParams): the
+    // instance at that array first, so that the elaboration below is its own.
+    let labelInstance =
+        match calleeDeclId env tFunc with
+        | Some fid when env.Shared.SharingDeclSources.ContainsKey fid -> arrowArrayArgs env tFunc tArgs true
+        | _ -> None
+    match labelInstance with
     | Some (fid, arrays) ->
         arrowVariantHook.Value env fid arrays
         |> Result.bind (fun head -> dispatchAppOrIndex env { head with Span = tFunc.Span } tArgs)
@@ -11048,14 +11370,14 @@ and private judgeCallInstance (env: TypeEnv) (tFunc: TypedExpr) (paramTys: IRTyp
             let rec litShapeOf (a: TypedExpr) : ArgLit =
                 match a.Kind, IR.stripUnits (env.Shared.Subst.Resolve a.Type) with
                 | TExprTuple es, _ -> ALTuple (es |> List.map litShapeOf)
-                | TExprVar (n, _, _), IRTScalar (ETInt32 | ETInt64)
+                | TExprVar (n, _, _), IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64)
                         when Map.containsKey n env.StaticValues -> ALLeaf ETInt64
                 | _, ty ->
                     match numericLiteralKind a with
                     | Some et -> ALLeaf et
                     | None when isNumericLiteralOperand a ->
                         (match ty with
-                         | IRTScalar (ETInt32 | ETInt64) -> ALLeaf ETInt64
+                         | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> ALLeaf ETInt64
                          | IRTScalar (ETFloat32 | ETFloat64) -> ALLeaf ETFloat64
                          | _ -> ALNone)
                     | None -> ALNone
@@ -11158,7 +11480,8 @@ and private completeCall (env: TypeEnv) (tFunc: TypedExpr) (paramTys: IRType lis
     | Ok argParamTys ->
     match (if isVariadic then polyArgRankClash env argParamTys tArgs
                               |> Option.orElseWith (fun () -> polyGenericObligationClash env tFunc argParamTys tArgs)
-           else None) with
+           else None)
+          |> Option.orElseWith (fun () -> labelReadClash env tFunc paramTys argParamTys tArgs) with
     | Some (i, err) ->
         atArg i
         Error err
@@ -11618,6 +11941,80 @@ let internal settleDeclArrowApps (env: TypeEnv) (funcVarId: IRId) (paramTypes: I
     |> Result.bind (fun () -> settleDeclArrowAppsCore env funcVarId paramTypes)
     |> Result.bind links
 
+/// The refusal of a lambda whose unnamed axis meets the labels of an integer
+/// EnumIdx at one use and another axis at another, where a subscript reads it.
+let private twoReadings (uses: Set<string option>) : TypeError option =
+    if uses.Count < 2 then None else
+    uses |> Set.toList |> List.tryPick id |> Option.map (fun label ->
+        EnumKeyObserved
+            ($"this reads an unnamed axis of a lambda's parameter by subscript, and the lambda is applied to an array over the EnumIdx type '{label}' and to one over another axis: "
+             + "the subscript would name a label of one and a position of the other, in one body. Write the lambda as a `function`, which is checked at each call, or give the parameter its array type."))
+
+/// THE LABELS A LAMBDA'S PARAMETER READS BY (formalism 3.10). A declaration read at
+/// an array over an integer EnumIdx is an instance typed at it (arrowArrayArgs); a
+/// lambda -- a kernel, the eta wrapper of a named one, a value that is called --
+/// is one body, whose parameter `z: T^1` keeps an unnamed axis. Each use of it over
+/// `roots` (`bindings`: the module's own) says what that axis counts (Subst.NoteLabelAxis); zonk then names it, so
+/// a subscript there is a label. One lambda whose subscripted axis meets labels at
+/// one use and another axis at another would need two bodies: refused. Answers the
+/// refusals, and per parameter what its axes meet: a parameter that only hands its
+/// array on (an eta wrapper's) carries the callee's own axis records, which name
+/// nothing here (`declared`), and its calls are typed by what it meets.
+let internal noteLabelAxes (env: TypeEnv) (declared: System.Collections.Generic.HashSet<IRId>) (bindings: TypedBinding list)
+                           (roots: TypedExpr list)
+                           : (Span * TypeError) list * System.Collections.Generic.Dictionary<IRId, Set<string option> list> =
+    let subst = env.Shared.Subst
+    let met = System.Collections.Generic.Dictionary<IRId, Set<string option> list>()
+    let rec arrayOf (t: IRType) =
+        match IR.stripUnits (subst.Resolve t) with
+        | IRTComputation inner -> arrayOf inner
+        | ArrayElem at -> Some at
+        | _ -> None
+    let feed (p: TypedParam) (operand: IRType) =
+        let mine, rows = rowAxes subst p.Type operand
+        if not mine.IsEmpty then
+            let labels = rows |> List.map (fun its -> if slotIsEnumIdx env its then its.Tag else None)
+            met[p.VarId] <-
+                match met.TryGetValue p.VarId with
+                | true, before -> List.map2 Set.add labels before
+                | _ -> labels |> List.map Set.singleton
+            List.zip3 mine rows labels |> List.iter (fun (mine, its, label) ->
+                if mine.Tag.IsNone && mine.IxKind = IxKPlain && mine.Id <> its.Id && not (declared.Contains mine.Id) then
+                    subst.NoteLabelAxis (mine.Id, label))
+    let lambdas = System.Collections.Generic.Dictionary<IRId, TypedLambdaInfo>()
+    let read = System.Collections.Generic.Dictionary<IRId, Span>()
+    let bind (b: TypedBinding) = match b.Value.Kind with TExprLambda li -> lambdas[b.VarId] <- li | _ -> ()
+    let rec walk (e: TypedExpr) =
+        (match e.Kind with
+         | TExprApply info ->
+             Blade.Zonk.operandFeeds info |> Option.iter (List.iter (fun (a, ps, tags) ->
+                 match ps, tags with
+                 | [ p ], None -> feed p a.Type
+                 | _ -> ()))
+         | TExprApp ({ Kind = TExprVar (_, vid, _) }, args) when lambdas.ContainsKey vid && lambdas[vid].Params.Length = args.Length ->
+             List.iter2 (fun p (a: TypedExpr) -> feed p a.Type) lambdas[vid].Params args
+         | TExprApp ({ Kind = TExprLambda li }, args) when li.Params.Length = args.Length ->
+             List.iter2 (fun p (a: TypedExpr) -> feed p a.Type) li.Params args
+         | TExprBlock (stmts, _) -> for s in stmts do (match s with TStmtLet b -> bind b | _ -> ())
+         | _ -> ())
+        (match e.Kind with
+         | TExprIndex (arr, idxs, _) | TExprApp (arr, idxs) ->
+             (match arrayOf arr.Type with
+              | Some at when not (idxs |> List.exists _.Kind.IsTExprTuple) ->
+                  for (a, ix) in subscriptSlotPairs at idxs do
+                      if ix.Tag.IsNone && not a.Kind.IsTExprWildcard then read.TryAdd (ix.Id, a.Span) |> ignore
+              | _ -> ())
+         | _ -> ())
+        typedExprChildren e |> List.iter walk
+    bindings |> List.iter bind
+    roots |> List.iter walk
+    let refusals =
+        [ for KeyValue (axis, span) in read do
+            match twoReadings (subst.LabelAxisUses axis) with
+            | Some e -> yield (span, e)
+            | None -> () ]
+    (refusals, met)
+
 /// THE MODULE-END PASS of array instances (the section note above
 /// arrowVariantHook). A call that handed an arrow parameter a value still OPEN
 /// when it was judged -- a lambda's parameter, a kernel's eta parameter -- that
@@ -11626,20 +12023,51 @@ let internal settleDeclArrowApps (env: TypeEnv) (funcVarId: IRId) (paramTypes: I
 /// environment, REPLACES the call before zonk (SharedTables.ArrowRetargets). Walks
 /// `roots` (and nothing a replacement already covers); returns the refusals,
 /// each located at its call.
-let internal retargetArrowCalls (env: TypeEnv) (roots: TypedExpr list) : (Span * TypeError) list =
-    let errors = ResizeArray<Span * TypeError>()
+let internal retargetArrowCalls (env: TypeEnv) (declared: System.Collections.Generic.HashSet<IRId>) (bindings: TypedBinding list) (roots: TypedExpr list) : (Span * TypeError) list =
+    let refusals, met = noteLabelAxes env declared bindings roots
+    let errors = ResizeArray<Span * TypeError>(refusals)
+    // An argument over an unnamed axis that counts labels is handed over by name.
+    let named (f: TypedExpr) (i: int) (a: TypedExpr) =
+        let subst = env.Shared.Subst
+        match IR.stripUnits (subst.Resolve a.Type), a.Kind with
+        | ArrayElem at, TExprVar (_, vid, _) when met.ContainsKey vid && met[vid].Length = at.IndexTypes.Length ->
+            let readsLabels =
+                calleeDeclId env f |> Option.exists (fun fid ->
+                    match env.Shared.FuncAxisLabelParams.TryGetValue fid with
+                    | true, ps -> ps.Contains i
+                    | _ -> false)
+            (if readsLabels then
+                met[vid] |> List.tryPick twoReadings |> Option.iter (fun e -> errors.Add((a.Span, e))))
+            let axes =
+                List.map2 (fun (ix: IRIndexType) uses ->
+                    match ix.Tag, Set.toList uses with
+                    | None, [ Some name ] -> { ix with Tag = Some name }
+                    | _ -> ix) at.IndexTypes met[vid]
+            if axes = at.IndexTypes then a else { a with Type = mkArrayLike { at with IndexTypes = axes } }
+        | ArrayElem at, _ when at.IndexTypes |> List.exists (fun ix -> (subst.LabelAxisName ix.Id).IsSome) ->
+            { a with Type = Blade.Zonk.nameLabelAxes subst at }
+        | _ -> a
     let rec walk (e: TypedExpr) =
         (match e.Kind with
          | TExprApp (f, args) when not (env.Shared.ArrowRetargets.ContainsKey e) ->
-             (match arrowArrayArgs env f args false with
-              | Some (fid, arrays) ->
-                  // Located as the judgment at the call would be: its last
-                  // argument is the last expression it typed.
-                  resetCurrentStmtSpan ()
-                  setCurrentExprSpan (match List.tryLast args with Some a -> a.Span | None -> e.Span)
+             let args = List.mapi (named f) args
+             // Located as the judgment at the call would be: its last
+             // argument is the last expression it typed.
+             let locate () =
+                 resetCurrentStmtSpan ()
+                 setCurrentExprSpan (match List.tryLast args with Some a -> a.Span | None -> e.Span)
+             let instanceCall =
+                 locate ()
+                 subscriptInstanceCall env f args false (fun head -> dispatchAppOrIndex env head args)
+                 |> Option.orElseWith (fun () ->
+                     arrowArrayArgs env f args false |> Option.map (fun (fid, arrays) ->
+                         locate ()
+                         arrowVariantHook.Value env fid arrays
+                         |> Result.bind (fun head -> dispatchAppOrIndex env { head with Span = f.Span } args)))
+             (match instanceCall with
+              | Some typed ->
                   let r =
-                      arrowVariantHook.Value env fid arrays
-                      |> Result.bind (fun head -> dispatchAppOrIndex env { head with Span = f.Span } args)
+                      typed
                       |> Result.bind (fun t -> unify env.Shared.Subst t.Type e.Type |> Result.map (fun () -> t))
                   match r with
                   | Ok t -> env.Shared.ArrowRetargets[e] <- t
@@ -12037,6 +12465,39 @@ let rec typedExprHasUnresolvedType (env: TypeEnv) (expr: TypedExpr) : bool =
     tyUnresolved expr.Type
     || (typedExprChildren expr |> List.exists (typedExprHasUnresolvedType env))
 
+/// Whether `test` holds somewhere in `expr`, or in the definition of a let-bound
+/// name it reads (transitively).
+let internal typedExprReaches (env: TypeEnv) (test: TypedExpr -> bool) (expr: TypedExpr) : bool =
+    // A let-bound var's defining expression is chased at most once per walk
+    // (re-chased only with MORE fuel than it was explored with, so the fuel
+    // cut answers exactly as before). Without the memo every PATH to a
+    // binding re-walked its whole definition, and a chain of lifted bindings
+    // (`X2 = X1 * 2.0 * M1 / (M1 + M2)`, `X3 = X2 * ...`) reaches the root
+    // along exponentially many paths: an apply's operands are children twice
+    // (the apply's arrays and its loop former's). Let definitions form a DAG
+    // -- a body sees only names bound before it -- so no path revisits its own
+    // var and the per-path `seen` set the walk used to carry is subsumed.
+    let explored = System.Collections.Generic.Dictionary<IRId, int>()
+    let rec go (fuel: int) (e: TypedExpr) : bool =
+        if fuel <= 0 then false
+        else
+            test e
+            || (match e.Kind with
+                | TExprVar (name, varId, _) ->
+                    (match explored.TryGetValue varId with
+                     | true, f when f >= fuel - 1 -> false
+                     | _ ->
+                         explored[varId] <- fuel - 1
+                         match lookupVar name env with
+                         | Some info when info.VarId = varId ->
+                             (match info.TypedValue with
+                              | Some v -> go (fuel - 1) v
+                              | None -> false)
+                         | _ -> false)
+                | _ -> false)
+            || (typedExprChildren e |> List.exists (go (fuel - 1)))
+    go 64 expr
+
 /// THE deferral trigger, shared by every "is this unit signature still
 /// PROVISIONAL?" site. `typedExprHasUnresolvedType` answers a strictly weaker
 /// question -- "does some NODE here still have an inference-variable type" --
@@ -12059,40 +12520,12 @@ let rec typedExprHasUnresolvedType (env: TypeEnv) (expr: TypedExpr) : bool =
 /// provisional and must keep rejecting where it is written, because a lambda
 /// that is never `<@>`-applied never runs a second pass to catch it.
 let typedExprHasProvisionalUnits (env: TypeEnv) (expr: TypedExpr) : bool =
-    // A let-bound var's defining expression is chased at most once per walk
-    // (re-chased only with MORE fuel than it was explored with, so the fuel
-    // cut answers exactly as before). Without the memo every PATH to a
-    // binding re-walked its whole definition, and a chain of lifted bindings
-    // (`X2 = X1 * 2.0 * M1 / (M1 + M2)`, `X3 = X2 * ...`) reaches the root
-    // along exponentially many paths: an apply's operands are children twice
-    // (the apply's arrays and its loop former's). Let definitions form a DAG
-    // -- a body sees only names bound before it -- so no path revisits its own
-    // var and the per-path `seen` set the walk used to carry is subsumed.
-    let explored = System.Collections.Generic.Dictionary<IRId, int>()
-    let rec go (fuel: int) (e: TypedExpr) : bool =
-        if fuel <= 0 then false
-        else
-            let rec tyUnresolved (t: IRType) =
-                match env.Shared.Subst.Resolve t with
-                | IRTInfer _ -> true
-                | Tagged inner -> tyUnresolved inner
-                | _ -> false
-            tyUnresolved e.Type
-            || (match e.Kind with
-                | TExprVar (name, varId, _) ->
-                    (match explored.TryGetValue varId with
-                     | true, f when f >= fuel - 1 -> false
-                     | _ ->
-                         explored[varId] <- fuel - 1
-                         match lookupVar name env with
-                         | Some info when info.VarId = varId ->
-                             (match info.TypedValue with
-                              | Some v -> go (fuel - 1) v
-                              | None -> false)
-                         | _ -> false)
-                | _ -> false)
-            || (typedExprChildren e |> List.exists (go (fuel - 1)))
-    go 64 expr
+    let rec tyUnresolved (t: IRType) =
+        match env.Shared.Subst.Resolve t with
+        | IRTInfer _ -> true
+        | Tagged inner -> tyUnresolved inner
+        | _ -> false
+    typedExprReaches env (fun e -> tyUnresolved e.Type) expr
 
 /// A KERNEL SLOT THAT MEETS ITS CELLS BY `unify` (gap G650) -- a fold's kernel,
 /// a sort key, a mask predicate -- gives a declared parameter a map kernel's
@@ -12278,7 +12711,7 @@ let effectsOfBodyGiven (env: TypeEnv) (assumed: Set<IRId>) (selfId: IRId option)
             | TExprBinOp (_, OpCaret, _, r) when not r.Kind.IsTExprLit -> Blade.Effects.mayFail
             | TExprUnaryOp (OpCast name, x) when
                     (match Blade.Types.castTargetOf name with
-                     | Some (ETInt32 | ETInt64) ->
+                     | Some (ETInt32 | ETInt64 | ETNat32 | ETNat64) ->
                          let rec floating (t: IRType) =
                              match IR.stripUnits (env.Shared.Subst.Resolve t) with
                              | IRTScalar (ETFloat32 | ETFloat64) -> true
@@ -12355,7 +12788,7 @@ let recordWitnessBody (env: TypeEnv) (name: string) (fid: IRId) (paramIds: IRId 
 let witnessShapeOf (env: TypeEnv) (t: IRType) (rankHint: int option) : Blade.Deduce.SampleShape =
     let elemInt (et: IRType) =
         match IR.stripUnits (env.Shared.Subst.Resolve et) with
-        | IRTScalar (ETInt32 | ETInt64) | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), _) -> Ok (Some true)
+        | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64), _) -> Ok (Some true)
         | IRTScalar (ETFloat32 | ETFloat64) | IRTIdxTagged (IRTScalar (ETFloat32 | ETFloat64), _) -> Ok (Some false)
         | IRTInfer _ -> Ok None
         | _ -> Error "a parameter whose cells are not Int or Float scalars"
@@ -12564,7 +12997,7 @@ let declSymmetryContradiction (env: TypeEnv) (owner: string) (ownerSpan: Span) (
         |> Option.orElseWith (fun () ->
             let isIntTy (t: IRType) =
                 match IR.stripUnits (env.Shared.Subst.Resolve t) with
-                | IRTScalar (ETInt32 | ETInt64) -> true
+                | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
                 | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), _) -> true
                 | _ -> false
             let n = typedParams.Length
@@ -13251,7 +13684,7 @@ let internal argQuantityTag (env: TypeEnv) (a: Expr) : string option =
 let internal unitSlotBases =
     Set.ofList
         [ "Int32"; "Int64"; "Float64"; "Float32"
-          "Complex64"; "Complex128"; "Bool"; "Nat"; "String" ]
+          "Complex64"; "Complex128"; "Bool"; "Nat"; "Nat32"; "Nat64"; "String" ]
 
 /// The refusal text for `Row^k` where `Row` is already an array type.
 let internal caretOnArrayAliasMessage (name: string) (k: int) : string =

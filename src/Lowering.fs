@@ -35,6 +35,11 @@ type ModuleExport = {
     Functions: Map<string, IRId>
     Types: Map<string, IRType>
     StructDefs: Map<string, (string * IRType) list>
+    /// The module's units and those it imports, by bare name, and its plain type
+    /// aliases: what an importer's `let static x: Alias` is folded with
+    /// (StaticEval.resolveStaticsWithUnits).
+    UnitDefs: Map<string, UnitSig>
+    Aliases: Map<string, TypeExpr>
     StaticValues: Map<string, StaticEval.StaticValue>
     StaticFunctions: Map<string, StaticEval.StaticFuncDef>
 }
@@ -56,6 +61,9 @@ let rec staticValueToIR (v: StaticEval.StaticValue) : IRExpr =
     // a Float32 is its float32 literal, an Int32 the cast-form Int32 literal.
     | StaticEval.SVFloat32 f -> IRLit (IRLitFloat32 f)
     | StaticEval.SVInt32 n -> IRUnaryOp (IRCast (ETInt32, SrcLoc.Nowhere), IRLit (IRLitInt (int64 n)))
+    | StaticEval.SVNat32 n -> IRUnaryOp (IRCast (ETNat32, SrcLoc.Nowhere), IRLit (IRLitInt (int64 n)))
+    | StaticEval.SVNat64 n -> IRUnaryOp (IRCast (ETNat64, SrcLoc.Nowhere), IRLit (IRLitInt (int64 n)))
+    | StaticEval.SVQuantity (x, _) -> staticValueToIR x
     | StaticEval.SVBool b -> IRLit (IRLitBool b)
     // A folded STRING is an ordinary IR literal (IR.inferExprType types it
     // ETString and CodeGen.litToCpp emits std::string). Lowering it to
@@ -67,7 +75,7 @@ let rec staticValueToIR (v: StaticEval.StaticValue) : IRExpr =
     | StaticEval.SVTuple vs -> IRTuple (vs |> List.map staticValueToIR)
     | StaticEval.SVStruct (n, fs) -> IRStructLit (n, fs |> List.map (fun (fn, v) -> (fn, staticValueToIR v)))
 
-// The one definition of resolveUnitExpr is TypeEnv.resolveUnitExpr; the
+// The one definition of resolveUnitExpr is resolveUnitExpr; the
 // single use below calls it qualified.
 
 // TypedAST-based Lowering: translates TypedAST to IR. Since type checking
@@ -1209,6 +1217,7 @@ and private lowerTypedLiteral (texpr: TypedExpr) lit : IRExpr =
     // element width, rather than falling back to a wide literal.
     let literalTy = match texpr.Type with ArrayElem a -> a.ElemType | ty -> ty
     match lit, literalTy with
+    | LitInt n, AnyPrimElem (ETNat32 | ETNat64 as et) -> IRUnaryOp (IRCast (et, SrcLoc.Nowhere), IRLit (IRLitInt n))
     | LitInt n, AnyPrimElem ETInt32 -> IRUnaryOp (IRCast (ETInt32, SrcLoc.Nowhere), IRLit (IRLitInt n))
     // R19 (lane a2): a float literal whose SPELLING its double cannot hold
     // (`1e400`, a nonzero `1e-400`; Ast.DegenerateFloatLiterals) is typed
@@ -1628,7 +1637,7 @@ and lowerLiteralValued lit (ty: IRType) : IRLit =
         | _ -> IRLitInt n
     | LitFloat f ->
         match ty with
-        | AnyPrimElem (ETInt32 | ETInt64) -> IRLitInt (int64 f)  // defensive; narrowing normally rejected
+        | AnyPrimElem (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> IRLitInt (int64 f)  // defensive; narrowing normally rejected
         // A literal in a Float32 position carries its WIDTH into the IR
         // (see IRLitFloat32's doc): the value is rounded here, once, so
         // every consumer -- codegen, the interpreter, typeOf -- agrees on
@@ -2260,6 +2269,9 @@ let lowerTypedDecl (env: TypedLowerEnv) (decl: TypedDecl) : (Choice<IRFuncDef, I
                         Some (IRLit (IRLitFloat32 (float32 f)), binding.Type)
                     | IRTScalar ETInt32, StaticEval.SVInt n ->
                         Some (IRUnaryOp (IRCast (ETInt32, SrcLoc.Nowhere), IRLit (IRLitInt (int64 (int32 n)))), binding.Type)
+                    | IRTScalar (ETNat32 | ETNat64 as et), StaticEval.SVInt n ->
+                        Some (IRUnaryOp (IRCast (et, SrcLoc.Nowhere), IRLit (IRLitInt n)), binding.Type)
+                    | IRTScalar ETNat64, StaticEval.SVNat64 _ -> Some (staticValueToIR sv, binding.Type)
                     | _ -> None
                 let irValue, ty =
                     match narrow with
@@ -2305,7 +2317,12 @@ let lowerTypedDecl (env: TypedLowerEnv) (decl: TypedDecl) : (Choice<IRFuncDef, I
                           IsConst = true; IsMutable = false }
                 (acc @ [bd], bindTypedVar name subId e)
             ) ([], env')
-        ([Choice2Of3 primary] @ (subIRBindings |> List.map Choice2Of3), envFinal)
+        // (its bound guards, G775: after the bindings they read, as a `let`'s)
+        let checkBindings =
+            binding.PostChecks |> List.mapi (fun i (checkId, tCheck) ->
+                { Id = checkId; Name = $"__mg_check{i}"; Type = IRTUnit
+                  Value = lowerTypedExpr envFinal tCheck; IsConst = true; IsMutable = false })
+        ([Choice2Of3 primary] @ (subIRBindings |> List.map Choice2Of3) @ (checkBindings |> List.map Choice2Of3), envFinal)
     
     | TDeclType (TTDMutualGroup members) ->
         // One transparent alias typedef per member; the joint constraint is
@@ -2642,14 +2659,20 @@ let lowerTypedModule (env: TypedLowerEnv) (modul: TypedModule) (rawDecls: Locate
             for (_, subId, _) in b.SubBindings do env.LetMutBinders.Add subId
         | _ -> ()
     // Phase 0: Resolve static values/functions from raw declarations
+    let mutable declaredUnits : Map<string, UnitSig> = Map.empty
     let mutable currentEnv =
         match rawDecls with
         | Some decls ->
-            match StaticEval.resolveStatics decls with
+            // (the units of the modules this one imports, as the checker had them)
+            let importedUnits =
+                StaticEval.importedEntries true (fun m -> Map.tryFind m env.ModuleExports |> Option.map _.UnitDefs) decls
+            let importedAliases = StaticEval.importedEntries true (fun m -> Map.tryFind m env.ModuleExports |> Option.map _.Aliases) decls
+            match StaticEval.resolveStaticsWithUnits importedUnits importedAliases Map.empty decls with
             // Failures were already reported as compile errors by the
             // type-checker's pre-pass; unfolded statics lower as runtime
             // bindings here regardless.
             | Ok (staticEnv, _) ->
+                declaredUnits <- staticEnv.Units |> Map.filter (fun n _ -> not (n.Contains "."))
                 let tracker = ref Map.empty
                 for fname in staticEnv.CalledFunctions.Value do
                     tracker.Value <- Map.add fname StaticUsage.CompileTime tracker.Value
@@ -2984,6 +3007,8 @@ let lowerTypedModule (env: TypedLowerEnv) (modul: TypedModule) (rawDecls: Locate
         Functions = exportFuncs
         Types = Map.empty
         StructDefs = currentEnv.StructDefs
+        UnitDefs = declaredUnits
+        Aliases = rawDecls |> Option.map StaticEval.typeAliasesOf |> Option.defaultValue Map.empty
         StaticValues = currentEnv.StaticValues |> Map.filter (fun name _ -> not (name.Contains(".")))
         StaticFunctions = currentEnv.StaticFunctions |> Map.filter (fun name _ -> not (name.Contains(".")))
     }
@@ -4391,13 +4416,14 @@ let rec private acIsPlainLiteral (e: IRExpr) =
     | IRBinOp (_, (IRAdd | IRSub | IRMul | IRDiv | IRMod | IRCaret), l, r, _) -> acIsPlainLiteral l && acIsPlainLiteral r
     | _ -> false
 let private acIsFloat = function ETFloat32 | ETFloat64 -> true | _ -> false
-let private acIsInt = function ETInt32 | ETInt64 -> true | _ -> false
+let private acIsInt = function ETInt32 | ETInt64 | ETNat32 | ETNat64 -> true | _ -> false
 let private acIsComplex = function ETComplex64 | ETComplex128 -> true | _ -> false
 let private acLossyOnly (src: ElemType) (dst: ElemType) =
     (acIsFloat src && acIsInt dst)
     || (src = ETFloat64 && dst = ETFloat32)
     || (acIsComplex src && not (acIsComplex dst))
     || (src = ETComplex128 && dst = ETComplex64)
+    || (src <> dst && acIsInt src && acIsInt dst && (isUnsigned src || isUnsigned dst))
 // G275: a numeric WIDENING (Float32 into Float64, Int32 into Int64, an
 // integer into a float, Complex64 into Complex128, a real into a complex)
 // converts as surely as a lossy one (formalism 2.4: a fixed non-literal
@@ -4633,7 +4659,7 @@ let private acArgMessage (i: int) (pname: string) (what: string) (lossyNum: bool
             | VCNum x, VCNum y when acWidening x y -> $"widening it to {acElemName y}"
             | VCNum ETInt64, VCNum ETInt32 ->
                 "wrapping it into the narrower integer when it does not fit (an Int64 value -- a tuple component included -- meets an Int32 only where it is statically proven to fit: an integer literal, a `let rec` step ordinal, through `let` aliases and `+` / `-` of an integer literal)"
-            | VCNum (ETInt32 | ETInt64), VCNum (ETInt32 | ETInt64) -> "wrapping it into the narrower integer"
+            | VCNum (ETInt32 | ETInt64 | ETNat32 | ETNat64), VCNum (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> "wrapping it into the narrower integer"
             | _ -> "losing precision"
         // G275 (the lead's ruling): a lambda VALUE (aliased, wrapped in
         // a block, passed) is monomorphic at its binding -- its open
@@ -5149,8 +5175,8 @@ let private refuseArgumentConversions (builder: IRBuilder) (modules: IRModule li
         |> List.filter (fun b ->
             b.IsConst && not b.IsMutable
             && (match stripUnits b.Type with
-                | IRTScalar (ETInt32 | ETInt64) -> true
-                | IRTIdxTagged (inner, _) -> (match stripUnits inner with IRTScalar (ETInt32 | ETInt64) -> true | _ -> false)
+                | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
+                | IRTIdxTagged (inner, _) -> (match stripUnits inner with IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true | _ -> false)
                 | _ -> false))
         |> List.map _.Id
         |> Set.ofList
@@ -6380,7 +6406,7 @@ let rec private swStorageAt (w: StorageWalk) (seen: System.Collections.Generic.H
         // have no proved fresh-copy emission in every lane (residual
         // view nodes, pack projections): their operands, conservatively
         | IRReverse (a, _) | IRShift (a, _, _, _) | IRDiag a
-        | IRPolyIndex (a, _) | IRPolyTail (a, _) | IRCompoundProject (a, _) ->
+        | IRPolyIndex (a, _) | IRPolyTail (a, _) | IRCompoundProject (a, _, _) ->
             swStorageAt w seen (fuel - 1) owner [] a
         // `|> compute` of a DEFERRED computation (a map, a deferred binder)
         // or of any computing form (a guard, a transpose, a sequence, ...)
@@ -7129,7 +7155,7 @@ let rec private borrowValueSuccs (w: StorageWalk) (refs: IRExpr -> IRId list) (s
     | IRIndex (a, _, _) -> if isArr e then inner a else []
     | IRCurry (a, _, _) | IRShift (a, _, _, _) | IRReverse (a, _)
     | IRDiag a | IRPolyIndex (a, _) | IRPolyTail (a, _) | IRTupleDecons a | IRPure a | IRTupleProj (a, _, _)
-    | IRFieldAccess (a, _) | IRCompoundProject (a, _) ->
+    | IRFieldAccess (a, _) | IRCompoundProject (a, _, _) ->
         inner a
     | IRMethodFor _ | IRObjectFor _ | IRComposeObj _ | IRComposeMeth _ | IRCompose _ | IRReynolds _
     | IRApplyCombinator _ | IRComposeApply _ | IRParallel _ | IRFusion _ | IRFunctorMap _ | IRChoice _
@@ -9312,8 +9338,38 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
     // early cannot fail and reads the same cells. An arm of another form (`snap(x)`, `x(k) |> compute`, a
     // block) runs where it stands and fills an array of the callable's own: `fillAskedArms`. So does every arm
     // beside an array LITERAL (gap G871): the lift stores such a select into one buffer, the lent array's cells too.
+    // A MEMBER of a returned tuple or struct literal that is such a select, `((if k > 0 then x else snap(x)), k)`,
+    // is judged on its own, and its copy is made inside the arm that asks for it, as the block
+    // `{ let s = snap(x); let c = s; c }` makes one.
+    let copyAskedMembers (c: IRCallable) (members: IRExpr) : IRExpr =
+        // WALKER: spine -- nested selects and blocks down to the values a member may be; default = the value as written, safe because only one `handBack` calls asked for is copied
+        let rec arm (e: IRExpr) : IRExpr =
+            StackGuard.check "returned storage" Blade.Ast.noSpan
+            match e with
+            | IRIf (cond, a, b) -> let a' = arm a in IRIf (cond, a', arm b)
+            | IRMatch (scrut, cases) -> IRMatch (scrut, cases |> List.map (fun k -> { k with Body = arm k.Body }))
+            | IRLet (id, v, rest) -> IRLet (id, v, arm rest)
+            | _ ->
+                let given = if isArr e then handBack c e else neverHandedBack
+                if given.Asked && not given.Plain then copyOf e id else e
+        // WALKER: spine -- the members of the literal, through nested ones; default = the member as written, safe because only a select that both shares and copies is rewritten
+        let rec returned (e: IRExpr) : IRExpr =
+            StackGuard.check "returned storage" Blade.Ast.noSpan
+            match e with
+            | IRTuple es -> IRTuple (es |> List.map returned)
+            | IRStructLit (n, fs) -> IRStructLit (n, fs |> List.map (fun (f, v) -> (f, returned v)))
+            | _ ->
+                match snd (IRLift.peelLetChain e) with
+                | IRIf _ | IRMatch _ as select when isArr select && (let back = handBack c e in back.Plain && back.Asked) -> arm e
+                | _ -> e
+        returned members
     let copyAskedArms (c: IRCallable) (body: IRExpr) : IRExpr =
         let (lets, tail) = IRLift.peelLetChain body
+        match tail with
+        | IRTuple _ | IRStructLit _ when not (wjMutPositions wj c).IsEmpty ->
+            let tail' = copyAskedMembers c tail
+            if tail' = tail then body else IRLift.wrapLets lets tail'
+        | _ ->
         let select = match tail with IRIf _ | IRMatch _ -> isArr tail | _ -> false
         if not select || (wjMutPositions wj c).IsEmpty then body
         else
@@ -9390,7 +9446,7 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
                     ids)
             let rec isInteger (t: IRType) =
                 match t with
-                | IRTScalar (ETInt64 | ETInt32) | IRTNat _ -> true
+                | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) | IRTNat _ -> true
                 | Tagged inner -> isInteger inner
                 | _ -> false
             let share (inArm: Set<IRId>) (value: IRExpr) =
@@ -10152,7 +10208,7 @@ let splitDeferredBodyReadsModule (builder: IRBuilder) (allModules: IRModule list
         && ixs |> List.forall (fun ix ->
             match ix.Extent with
             | IRSparseKeys (SkRuntime (IRVar (kid, _))) -> not (allDeferredIds.Contains kid) && unstreamed kid
-            | IRCompoundMask (IRVar (mid, _)) -> not (allDeferredIds.Contains mid) && unstreamed mid
+            | IRCompoundMask (IRVar (mid, _), _) -> not (allDeferredIds.Contains mid) && unstreamed mid
             | e -> boundOk e)
     // WALKER: whitelist -- a deferred binder's computation proved unable to fail (aliases to a total one, or a map whose kernel IRTotality.auditApply admits over operands that are total deferred binders, parameters, plain ranges or arrays not possibly streamed (OptimizeStorage.mayBeStreamed, storedArrayProof first), every array the kernel captures total or not possibly streamed); default false = "may fail", safe because placeStmt then places or refuses the use instead of leaving it to the statement pre-pass
     let rec binderTotal (seen: Set<IRId>) (id: IRId) : bool =

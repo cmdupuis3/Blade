@@ -38,6 +38,10 @@ open Blade.IR
 type Value =
     | VInt of int64
     | VInt32 of int32
+    /// `Nat64`, the unsigned 64-bit integer.
+    /// `Nat32`, the unsigned 32-bit integer.
+    | VNat32 of uint32
+    | VNat64 of uint64
     | VFloat of float
     | VFloat32 of float32
     | VComplex of re: float * im: float
@@ -109,6 +113,8 @@ and Store =
     | SInt of int64[]
     | SFloat32 of float32[]
     | SInt32 of int32[]
+    | SNat32 of uint32[]
+    | SNat64 of uint64[]
     | SComplex of struct(float * float)[]
     | SComplex64 of struct(float32 * float32)[]
     | SBool of bool[]
@@ -282,6 +288,8 @@ let rec copyStore (s: Store) : Store =
     | SInt a -> SInt (Array.copy a)
     | SFloat32 a -> SFloat32 (Array.copy a)
     | SInt32 a -> SInt32 (Array.copy a)
+    | SNat32 a -> SNat32 (Array.copy a)
+    | SNat64 a -> SNat64 (Array.copy a)
     | SComplex a -> SComplex (Array.copy a)
     | SComplex64 a -> SComplex64 (Array.copy a)
     | SBool a -> SBool (Array.copy a)
@@ -294,6 +302,23 @@ let rec copyStore (s: Store) : Store =
     // group_keys, as the compiled lanes resolve it (sql-group-by/052).
     | SRagged (rows, lens, offsets) ->
         SRagged (rows |> Array.map copyStore, Array.copy lens, offsets)
+
+/// A store of the same shape whose numbers and Bools are zero (a false guard over
+/// kept or ragged cells). Other cells are kept: such a guard has no zero of them.
+let rec zeroedStore (s: Store) : Store =
+    match s with
+    | SFloat a -> SFloat (Array.zeroCreate a.Length)
+    | SInt a -> SInt (Array.zeroCreate a.Length)
+    | SFloat32 a -> SFloat32 (Array.zeroCreate a.Length)
+    | SInt32 a -> SInt32 (Array.zeroCreate a.Length)
+    | SNat32 a -> SNat32 (Array.zeroCreate a.Length)
+    | SNat64 a -> SNat64 (Array.zeroCreate a.Length)
+    | SComplex a -> SComplex (Array.zeroCreate a.Length)
+    | SComplex64 a -> SComplex64 (Array.zeroCreate a.Length)
+    | SBool a -> SBool (Array.zeroCreate a.Length)
+    | SObj _ -> copyStore s
+    | SNested a -> SNested (a |> Array.map zeroedStore)
+    | SRagged (rows, lens, offsets) -> SRagged (rows |> Array.map zeroedStore, Array.copy lens, offsets)
 
 /// Deep-copy a BladeArray (fresh extents + fresh backing pool). The
 /// differential twin of CodeGen's materializeArrayCopyForm (fresh allocate<>

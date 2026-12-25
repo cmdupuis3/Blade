@@ -2286,7 +2286,7 @@ let private selectedTerminalDeclaredIndexPayload () =
             let y = m.Bindings |> List.find (fun b -> b.Name = "y")
             let keep = m.Bindings |> List.find (fun b -> b.Name = "keep")
             let at = match y.Type with Blade.IR.ArrayElem a -> a | _ -> failwith "y is no array"
-            let ix = { at.IndexTypes.Head with Id = 990003; Extent = Blade.IR.IRCompoundMask (Blade.IR.IRVar (keep.Id, keep.Type)) }
+            let ix = { at.IndexTypes.Head with Id = 990003; Extent = Blade.IR.IRCompoundMask (Blade.IR.IRVar (keep.Id, keep.Type), []) }
             let td = Blade.IR.IRTDIndexType ("DemandedSelection", ix)
             let local = { m with Types = m.Types @ [ td ] }
             // ONLY the declared type survives in Other. No executable value,
@@ -2813,6 +2813,8 @@ let private transposeRowsEmptyLiteralShape () =
         | Blade.Interp.Value.SFloat32 a -> a.Length
         | Blade.Interp.Value.SInt a -> a.Length
         | Blade.Interp.Value.SInt32 a -> a.Length
+        | Blade.Interp.Value.SNat32 a -> a.Length
+        | Blade.Interp.Value.SNat64 a -> a.Length
         | Blade.Interp.Value.SComplex a -> a.Length
         | Blade.Interp.Value.SComplex64 a -> a.Length
         | Blade.Interp.Value.SBool a -> a.Length
@@ -3206,7 +3208,7 @@ let private sparseWildcardCertificates () =
                         Rank = 1
                         IxKind = Blade.Types.IxKPlain
                         Tag = None
-                        Extent = IR.IRCompoundProject (IR.IRVar (parent.Id, parent.Type), 1) }
+                        Extent = IR.IRCompoundProject (IR.IRVar (parent.Id, parent.Type), 1, []) }
                 let extra = { host with Id = 993001; Name = "other" }
                 let alias = { host with Id = 993002; Name = "alias"; Type = parent.Type; Value = IR.IRVar (parent.Id, parent.Type) }
                 let write = IR.IRAssign (IR.IRIndex (IR.IRVar (parent.Id, parent.Type), [IR.IRTuple [IR.IRLit (IR.IRLitInt 4L); IR.IRLit (IR.IRLitInt 1L)]], None), IR.IRLit (IR.IRLitFloat 99.0))

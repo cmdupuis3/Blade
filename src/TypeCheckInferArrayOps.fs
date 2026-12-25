@@ -1496,9 +1496,7 @@ and inferReplicate ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) count
             match (throughFixedLiteral tC).Kind with
             | TExprLit (LitInt v) -> Some v
             | _ ->
-                let senv = staticEnvOf env
-                let staticEnv = { senv with Structs = Map.empty }
-                match StaticEval.evalExpr staticEnv StaticEval.maxSteps count with
+                match StaticEval.evalExpr { staticEnvOf env with Structs = Map.empty } StaticEval.maxSteps count with
                 | Ok (StaticEval.SVInt v) -> Some v
                 | _ -> None
         // Normalize the resolved count to a literal in the typed tree, so the

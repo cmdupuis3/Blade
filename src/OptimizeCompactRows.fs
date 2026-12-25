@@ -59,13 +59,13 @@ module CompactRowTable =
     let bodyMayFail (body: IRExpr) : bool =
         let intTy (t: IRType) =
             match stripUnits t with
-            | IRTScalar (ETInt64 | ETInt32) -> true
+            | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> true
             | _ -> false
         let mutable fails = false
         iterIRExpr (fun n ->
             match n with
             | IRBinOp (_, (IRDiv | IRMod | IRCaret), l, r, _) when intTy (typeOf l) || intTy (typeOf r) -> fails <- true
-            | IRUnaryOp (IRCast (et, _), _) when (match et with ETInt64 | ETInt32 -> true | _ -> false) -> fails <- true
+            | IRUnaryOp (IRCast (et, _), _) when (match et with ETInt64 | ETInt32 | ETNat32 | ETNat64 -> true | _ -> false) -> fails <- true
             | IRUnaryOp (IRMath m, _) when m.Contains "gamma" -> fails <- true
             | IRIndex _ | IRApp _ | IRMatch _ | IRRandAt _ -> fails <- true
             | _ -> ()) body

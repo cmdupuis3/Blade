@@ -37,23 +37,10 @@ open Blade.TypeCheckInferUnits
 // validation; this pre-pass covers the inline cases that the aliased check
 // can't see, e.g. `let x: Array<EnumIdx<[1, "two"]> like ...> = ...`.
 
-let internal isMixedEnumIdxValues (valuesExpr: Expr) : bool =
-    match valuesExpr.Kind with
-    | ExprKind.ExprArrayLit elems ->
-        let isInt (e: Expr) =
-            match e.Kind with
-            | ExprKind.ExprLit (LitInt _) | AstNegIntLit _ -> true
-            | _ -> false
-        let isString (e: Expr) = match e.Kind with ExprKind.ExprLit (LitString _) -> true | _ -> false
-        let hasInt = elems |> List.exists isInt
-        let hasString = elems |> List.exists isString
-        hasInt && hasString
-    | _ -> false
-
 let rec internal walkTypeExprForMixedEnumIdx (ty: TypeExpr) : Expr list =
     let here =
         match ty with
-        | TyEnumIdx v when isMixedEnumIdxValues v -> [v]
+        | TyEnumIdx v when (enumValuesProblem v).IsSome -> [v]
         | _ -> []
     let children =
         match ty with
@@ -130,8 +117,11 @@ let rec internal staticValueToImportExpr sp (v: StaticEval.StaticValue) : Expr =
     match v with
     | StaticEval.SVInt i -> mkExpr sp (ExprApp (mkExpr sp (ExprVar "Int64"), [mkExpr sp (ExprLit (LitInt i))]))
     | StaticEval.SVInt32 i -> mkExpr sp (ExprApp (mkExpr sp (ExprVar "Int32"), [mkExpr sp (ExprLit (LitInt (int64 i)))]))
+    | StaticEval.SVNat32 i -> mkExpr sp (ExprApp (mkExpr sp (ExprVar "Nat32"), [mkExpr sp (ExprLit (LitInt (int64 i)))]))
+    | StaticEval.SVNat64 i -> mkExpr sp (ExprApp (mkExpr sp (ExprVar "Nat64"), [mkExpr sp (ExprLit (LitInt (int64 i)))]))
     | StaticEval.SVFloat f -> mkExpr sp (ExprApp (mkExpr sp (ExprVar "Float64"), [mkExpr sp (ExprLit (LitFloat f))]))
     | StaticEval.SVFloat32 f -> mkExpr sp (ExprApp (mkExpr sp (ExprVar "Float32"), [mkExpr sp (ExprLit (LitFloat (float f)))]))
+    | StaticEval.SVQuantity (x, _) -> staticValueToImportExpr sp x
     | StaticEval.SVBool b -> mkExpr sp (ExprLit (LitBool b))
     | StaticEval.SVString s -> mkExpr sp (ExprLit (LitString s))
     | StaticEval.SVUnit -> mkExpr sp (ExprLit LitUnit)
@@ -224,9 +214,17 @@ let internal importedStaticSeed (env: TypeEnv) (decls: Located<Decl> list) : Map
     // Exported static values are normalized for structural consumers. Their
     // checked variable types retain the numeric widths; restore those widths
     // solely for reifying the expressions fed to the next module's evaluator.
+    // (and its unit, which is on the type alone)
     let rec atType ty value =
+        let bare = atBareType ty value
+        match IR.getUnits (env.Shared.Subst.Resolve ty) with
+        | Some u -> StaticEval.SVQuantity (bare, u)
+        | None -> bare
+    and atBareType ty value =
         match IR.stripUnits (env.Shared.Subst.Resolve ty), value with
         | IRTScalar ETInt32, StaticEval.SVInt n -> StaticEval.SVInt32 (int32 n)
+        | IRTScalar ETNat32, StaticEval.SVInt n -> StaticEval.SVNat32 (uint32 n)
+        | IRTScalar ETNat64, StaticEval.SVInt n -> StaticEval.SVNat64 (uint64 n)
         | IRTScalar ETFloat32, StaticEval.SVFloat f -> StaticEval.SVFloat32 (float32 f)
         | IRTTuple ts, StaticEval.SVTuple vs when ts.Length = vs.Length ->
             StaticEval.SVTuple (List.map2 atType ts vs)
@@ -900,12 +898,6 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
     let subst = env.Shared.Subst
     let mkErr (span: Span) (e: TypeError) : CompileError =
         { Error = e; Span = span; Context = []; Code = None }
-    let textCoordinate (a: TypedExpr) =
-        (match a.Kind with TExprTuple es -> es | _ -> [ a ])
-        |> List.tryFind (fun c ->
-            match IR.stripUnits (subst.Resolve c.Type) with
-            | IRTScalar ETString | IRTIdxTagged (IRTScalar ETString, _) -> true
-            | _ -> false)
     let judgeSubscripts (arr: TypedExpr) (arrTy: IRArrayType) (args: TypedExpr list) =
         let synthetic = isSynthesizedBuffer env arr
         subscriptSlotPairs arrTy args
@@ -914,10 +906,6 @@ let rec internal collectSubscriptErrors (env: TypeEnv) (expr: TypedExpr) : Compi
             | Some e -> Some (mkErr a.Span e)
             | None ->
                 match ix.Tag, IR.stripUnits (subst.Resolve a.Type) with
-                // text no axis of the compound looked up
-                | _ when ix.IxKind = IxKCompound && (textCoordinate a).IsSome ->
-                    let c = (textCoordinate a).Value
-                    Some (mkErr c.Span (SubscriptNotIntegral (ppIRType (subst.Resolve c.Type))))
                 | Some tag, IRTIdxTagged (_, IRefNamed argTag)
                     when not (tag.StartsWith "__") && argTag <> tag && not (slotIsEnumIdx env ix) ->
                     Some (mkErr a.Span (IndexTagMismatchNamed (tag, argTag)))

@@ -1,0 +1,18 @@
+// TEST: Packed Map That Writes Runs In Order
+// Gap G792: over rows of 8 MiB and more, and more than 128 of them, the LLVM lane
+// ran a map into packed storage brick by brick, also where its kernel writes: the
+// first row of the pair then went back once (jumps was 1). The cells of a map that
+// writes run in ascending order in every lane.
+type P = Idx<136>
+type K = Idx<7800>
+let mut jumps: Int64 = 0
+let mut seen: Float64 = 0.0 - 1.0
+function run(z: Float64) -> Float64 = {
+    let X: Array<Float64 like P, K> = method_for(range<P>, range<K>) <@> lambda(i, j) -> Float64(Int64(i)) + Float64(Int64(j)) + z |> compute
+    let S = method_for(X, X) <@> lambda(a: T^1, b: T^1) where comm(a, b) -> { let u = a(0); jumps = jumps + (if u < seen then Int64(1) else Int64(0)); seen = u; a(0) + b(0) } |> compute
+    S(0, 0) + S(3, 100) + S(135, 135)
+}
+let r = run(0.0)
+// EXPECT: jumps = 0
+// EXPECT: seen = 135.0
+// EXPECT: r = 373.0

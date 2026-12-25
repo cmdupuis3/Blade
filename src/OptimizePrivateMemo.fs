@@ -173,7 +173,7 @@ let private elemBytes (t: IRType) : int64 option =
     | ArrayElem at ->
         match Blade.IRTotality.scalarElem at.ElemType with
         | Some (ETFloat64 | ETInt64 | ETComplex64) -> Some 8L
-        | Some (ETFloat32 | ETInt32) -> Some 4L
+        | Some (ETFloat32 | ETInt32 | ETNat32) -> Some 4L
         | Some ETComplex128 -> Some 16L
         | Some ETBool -> Some 1L
         | _ -> None
@@ -999,7 +999,7 @@ let private planModuleFull (programFuncs: IRCallable list) (foreignRefs: Set<IRI
                         && ixs |> List.forall (fun ix ->
                             match ix.Extent with
                             | IRSparseKeys (SkRuntime (IRVar (kid, _))) -> not (f.DeferredIds.Contains kid) && provedStored kid
-                            | IRCompoundMask (IRVar (mid, _)) -> not (f.DeferredIds.Contains mid) && provedStored mid
+                            | IRCompoundMask (IRVar (mid, _), _) -> not (f.DeferredIds.Contains mid) && provedStored mid
                             | e -> boundOk e)
                     let inputOk (a: IRExpr) =
                         match a with

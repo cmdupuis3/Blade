@@ -477,6 +477,8 @@ let rec canonTypeKey (ty: IRType) : string =
     | IRTScalar ETFloat32 -> "float"
     | IRTScalar ETInt64 -> "int64"
     | IRTScalar ETInt32 -> "int32"
+    | IRTScalar ETNat32 -> "nat32"
+    | IRTScalar ETNat64 -> "nat"
     | IRTScalar ETBool -> "bool"
     | IRTScalar ETString -> "string"
     | IRTScalar ETComplex64 -> "c64"
@@ -2037,7 +2039,7 @@ let resolveTypedZerosModule (structFields: string -> (string * IRType) list opti
 let elideRealConjugatesModule (modul: IRModule) : IRModule =
     let isReal (t: IRType) =
         match IR.stripUnits t with
-        | IRTScalar (ETFloat32 | ETFloat64 | ETInt32 | ETInt64) -> true
+        | IRTScalar (ETFloat32 | ETFloat64 | ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
         | _ -> false
     let resolve (e: IRExpr) : IRExpr =
         match e with
@@ -2110,7 +2112,7 @@ let resolveTypeVarCastsModule (modul: IRModule) : IRModule =
 let adaptFoldOneSeedsModule (modul: IRModule) : IRModule =
     let oneFor (ret: IRType) : IRExpr option =
         match IR.stripUnits ret with
-        | IRTScalar (ETInt64 | ETInt32) -> Some (IRLit (IRLitInt 1L))
+        | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> Some (IRLit (IRLitInt 1L))
         | IRTScalar ETFloat32 -> Some (IRLit (IRLitFloat32 1.0f))
         | _ -> None
     let kernelRet (k: IRExpr) =
@@ -2546,22 +2548,25 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
     // so Int32 overflow happens before a later division, not at the result.
     // Existing casts are barriers: this only retypes width-flexible literals.
     // WALKER: whitelist -- casts each fitting int leaf of a literal-only tree to Int32; default None = "not narrowable", safe because adapt then leaves the tree wide; Some only when every leaf fits
-    let rec narrowInt (e: IRExpr) : IRExpr option =
-        let at32 x = IRUnaryOp (IRCast (ETInt32, SrcLoc.Nowhere), x)
+    let rec narrowInt (et: ElemType) (e: IRExpr) : IRExpr option =
+        let at32 x = IRUnaryOp (IRCast (et, SrcLoc.Nowhere), x)
         match e with
-        | IRLit (IRLitInt n) when n >= int64 System.Int32.MinValue && n <= int64 System.Int32.MaxValue -> Some (at32 e)
-        | NegIntLit 2147483648L -> Some (at32 (IRLit (IRLitInt -2147483648L)))
-        | IRUnaryOp (IRNeg, x) -> narrowInt x |> Option.map (fun x' -> IRUnaryOp (IRNeg, x'))
+        | IRLit (IRLitInt n) when et = ETNat64 || LiteralDefaults.intFits et n -> Some (at32 e)
+        | NegIntLit n when (et = ETNat32 || et = ETNat64) && n > 0L -> None
+        | NegIntLit 2147483648L when et = ETInt32 -> Some (at32 (IRLit (IRLitInt -2147483648L)))
+        | IRUnaryOp (IRNeg, x) -> narrowInt et x |> Option.map (fun x' -> IRUnaryOp (IRNeg, x'))
         | IRBinOp (IRElementwise, (IRAdd | IRSub | IRMul | IRDiv | IRMod | IRCaret as op), l, r, loc) ->
-            match narrowInt l, narrowInt r with
+            match narrowInt et l, narrowInt et r with
             | Some l', Some r' -> Some (IRBinOp (IRElementwise, op, l', r', loc))
             | _ -> None
         | _ -> None
-    let isInt32 ty =
+    // the integer types a flexible Int64 literal is narrowed to: Int32, Nat32 and Nat64
+    let narrowIntOf ty =
+        let ofElem t = match IR.stripUnits t with IRTScalar (ETInt32 | ETNat32 | ETNat64 as et) -> Some et | _ -> None
         match ty with
-        | Some (ArrayElem a) -> IR.stripUnits a.ElemType = IRTScalar ETInt32
-        | Some t -> IR.stripUnits t = IRTScalar ETInt32
-        | None -> false
+        | Some (ArrayElem a) -> ofElem a.ElemType
+        | Some t -> ofElem t
+        | None -> None
     // R19, THE INSTANCE HALF OF THE LITERAL-FIT RULE: narrowInt / narrowLit
     // narrow a literal-only tree only when every leaf fits the narrow width;
     // a tree of the right class with a leaf that does not fit was silently
@@ -2570,13 +2575,13 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
     // (BL3020, LiteralDefaults.misfitMessage): the first leaf that does not
     // fit, a negated literal judged whole (`-2147483648` fits Int32).
     // WALKER: whitelist -- finds the first int leaf that does not fit Int32; default None, safe because misfitAt runs it only on trees intLiteralTree admitted, whose every node is a listed arm
-    let rec intMisfit (e: IRExpr) : string option =
+    let rec intMisfit (et: ElemType) (e: IRExpr) : string option =
         match e with
-        | IRLit (IRLitInt n) when not (LiteralDefaults.intFits ETInt32 n) -> Some (LiteralDefaults.intText n)
+        | IRLit (IRLitInt n) when et <> ETNat64 && not (LiteralDefaults.intFits et n) -> Some (LiteralDefaults.intText n)
         | NegIntLit n ->
-            if LiteralDefaults.intFits ETInt32 (-n) then None else Some ("-" + LiteralDefaults.intText n)
-        | IRUnaryOp (IRNeg, x) -> intMisfit x
-        | IRBinOp (IRElementwise, _, l, r, _) -> intMisfit l |> Option.orElseWith (fun () -> intMisfit r)
+            if LiteralDefaults.intFits et (-n) then None else Some ("-" + LiteralDefaults.intText n)
+        | IRUnaryOp (IRNeg, x) -> intMisfit et x
+        | IRBinOp (IRElementwise, _, l, r, _) -> intMisfit et l |> Option.orElseWith (fun () -> intMisfit et r)
         | _ -> None
     // WALKER: whitelist -- admits float-literal-only trees (lit, neg/math, + - * / math2, ^ int); default false = "not a literal tree", safe because adapt / misfitAt then neither refuse nor narrow (narrowLit admits the same set)
     let rec floatTree (e: IRExpr) =
@@ -2618,9 +2623,10 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
     // the tree is literal-only of the position's class with a leaf that does
     // not fit (refused), None otherwise (narrowed, or not a literal tree).
     let misfitAt (target: IRType option) (intAllowed: bool) (tree: IRExpr) : string option =
-        if isInt32 target then
-            if intAllowed && intLiteralTree tree then intMisfit tree else None
-        elif isNarrow target then
+        match narrowIntOf target with
+        | Some et -> if intAllowed && intLiteralTree tree then intMisfit et tree else None
+        | None ->
+        if isNarrow target then
             if floatTree tree then floatMisfit tree else None
         else None
     // R19 (lane a2): a float literal whose SPELLING its double cannot hold
@@ -2722,9 +2728,12 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
              | Some r', _ when isNarrow (exprTypeIfKnown l) -> Some (IRBinOp (mode, op, l, r', loc))
              | _, Some l' when isNarrow (exprTypeIfKnown r) -> Some (IRBinOp (mode, op, l', r, loc))
              | _ ->
-                 match narrowInt r, narrowInt l with
-                 | Some r', _ when op <> IRCaret && isInt32 (exprTypeIfKnown l) -> Some (IRBinOp (mode, op, l, r', loc))
-                 | _, Some l' when isInt32 (exprTypeIfKnown r) && op <> IRCaret -> Some (IRBinOp (mode, op, l', r, loc))
+                 let narrowed (partner: IRExpr) (e: IRExpr) =
+                     if op = IRCaret then None
+                     else narrowIntOf (exprTypeIfKnown partner) |> Option.bind (fun et -> narrowInt et e)
+                 match narrowed l r, narrowed r l with
+                 | Some r', _ -> Some (IRBinOp (mode, op, l, r', loc))
+                 | _, Some l' -> Some (IRBinOp (mode, op, l', r, loc))
                  | _ ->
                      let tl, tr = exprTypeIfKnown l, exprTypeIfKnown r
                      degenerateAt tl r |> Option.iter (refuseMisfit loc tl)
@@ -2744,8 +2753,10 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
                     | None -> ()) slots args
                 let replacements =
                     List.map2 (fun slot arg ->
-                        if isInt32 (Some slot) then narrowInt arg
-                        elif isNarrow (Some slot) then narrowLit arg
+                        match narrowIntOf (Some slot) with
+                        | Some et -> narrowInt et arg
+                        | None ->
+                        if isNarrow (Some slot) then narrowLit arg
                         else None) slots args
                 if replacements |> List.exists Option.isSome then
                     Some (withAppParts e (f, List.map2 Option.defaultValue args replacements, retTy))
@@ -3337,7 +3348,7 @@ let private abCoIterationMap (ab: ArrayBinOps) op (l: IRExpr) (r: IRExpr) (loc: 
 let private abOuterMixClash (ab: ArrayBinOps) (loc: SrcLoc) (le: ElemType) (re: ElemType) =
     let cls (e: ElemType) =
         match e with
-        | ETInt32 | ETInt64 -> Some 0
+        | ETInt32 | ETInt64 | ETNat32 | ETNat64 -> Some 0
         | ETFloat32 | ETFloat64 -> Some 1
         | ETComplex64 | ETComplex128 -> Some 2
         | _ -> None

@@ -182,7 +182,7 @@ let private isBuiltinScalarName (n: string) =
         [ "Int"; "Int32"; "Int64"
           "Float"; "Float32"; "Float64"; "Double"
           "Complex64"; "Complex128"
-          "Bool"; "Nat"; "Char" ]
+          "Bool"; "Nat"; "Nat32"; "Nat64"; "Char" ]
 
 let private groupStr (g: Group) = match g with O3 -> "O3" | SO3 -> "SO3" | Point n -> n
 

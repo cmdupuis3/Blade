@@ -258,7 +258,7 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
                  | None -> Some $"the fold `{b.Name}`'s kernel does not resolve to a callable"
                  | Some c ->
                      let exactInt =
-                         (match stripUnits b.Type with IRTScalar (ETInt64 | ETInt32) -> true | _ -> false)
+                         (match stripUnits b.Type with IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> true | _ -> false)
                          && (builtinOp c).IsSome
                      if exactInt || Blade.Toolchain.fpReproEnabled () || not (licensed c) then None
                      else Some $"the fold `{b.Name}` is LICENSED in this build (its stored-J form is the K-lane tree, which a per-pair chain does not reproduce); BLADE_FP_REPRO=1 or an unlicensed kernel keeps the serial chain")

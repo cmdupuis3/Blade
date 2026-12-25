@@ -213,7 +213,7 @@ let rec private scalarElem (t: IRType) : ElemType option =
 
 let private realNumeric (et: ElemType) =
     match et with
-    | ETFloat64 | ETFloat32 | ETInt64 | ETInt32 -> true
+    | ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 -> true
     | _ -> false
 
 /// The compact group of a source array's type: (rank, extent, strict, elem,

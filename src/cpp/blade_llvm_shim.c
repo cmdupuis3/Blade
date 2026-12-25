@@ -237,14 +237,17 @@ double blade_fpow(double x, double e) { return e == 2.0 ? x * x : pow(x, e); }
  * llvm.powi: its multiplication order is unspecified, its exponent is i32,
  * and on x86_64-w64-mingw32 clang lowers a run-time-exponent powi to a call
  * of libm pow (measured: it differs from this loop in most cases). */
-double blade_fpowi(double x, long long e) {
-    unsigned long long n = e < 0 ? 0ULL - (unsigned long long)e : (unsigned long long)e;
+double blade_fpown(double x, unsigned long long n) { /* an unsigned exponent (blade_arith::fpown) */
     double y = (n & 1ULL) ? x : 1.0;
     while ((n >>= 1) != 0) {
         x = x * x;
         if (n & 1ULL) y = y * x;
     }
-    return e < 0 ? 1.0 / y : y;
+    return y;
+}
+
+double blade_fpowi(double x, long long e) {
+    return e < 0 ? 1.0 / blade_fpown(x, 0ULL - (unsigned long long)e) : blade_fpown(x, (unsigned long long)e);
 }
 
 /* Float -> Int64: truncation of a value the target holds; NaN / +-inf / out
@@ -288,6 +291,52 @@ int blade_f2i32(double x, const char *file, long long line) {
     if (!(x >= -2147483648.0 && x < 2147483648.0))
         blade_panic_at("error[BL8014]: float-to-integer conversion of NaN or an out-of-range value", file, line);
     return (int)x;
+}
+
+/* The unsigned integers, Nat64 and Nat32 (blade_rt::idivn / imodn / f2in,
+ * blade_arith::ipow_nn over uint64_t): no -1 arm, a value held in [0, 2^w), and
+ * an exponent that cannot be negative. The registers are the signed ones', so
+ * the parameters are unsigned here and `i64` / `i32` in the emitted IR. */
+unsigned long long blade_idivn64(unsigned long long a, unsigned long long b, const char *file, long long line) {
+    if (b == 0) blade_panic_at("error[BL8013]: integer division by zero", file, line);
+    return a / b;
+}
+
+unsigned long long blade_imodn64(unsigned long long a, unsigned long long b, const char *file, long long line) {
+    if (b == 0) blade_panic_at("error[BL8013]: integer modulo by zero", file, line);
+    return a % b;
+}
+
+unsigned blade_idivn32(unsigned a, unsigned b, const char *file, long long line) {
+    if (b == 0) blade_panic_at("error[BL8013]: integer division by zero", file, line);
+    return a / b;
+}
+
+unsigned blade_imodn32(unsigned a, unsigned b, const char *file, long long line) {
+    if (b == 0) blade_panic_at("error[BL8013]: integer modulo by zero", file, line);
+    return a % b;
+}
+
+unsigned long long blade_ipown(unsigned long long x, unsigned long long n) {
+    unsigned long long r = 1;
+    while (n != 0) {
+        if (n & 1ULL) r *= x;
+        x *= x;
+        n >>= 1;
+    }
+    return r;
+}
+
+unsigned long long blade_f2n64(double x, const char *file, long long line) {
+    if (!(x > -1.0 && x < 18446744073709551616.0))
+        blade_panic_at("error[BL8014]: float-to-integer conversion of NaN or an out-of-range value", file, line);
+    return (unsigned long long)x;
+}
+
+unsigned blade_f2n32(double x, const char *file, long long line) {
+    if (!(x > -1.0 && x < 4294967296.0))
+        blade_panic_at("error[BL8014]: float-to-integer conversion of NaN or an out-of-range value", file, line);
+    return (unsigned)x;
 }
 
 /* ---- allocation ------------------------------------------------------- */
@@ -756,6 +805,10 @@ void blade_print_i64(const char *name, long long v) {
     printf("%s = %lld\n", name, v);
 }
 
+void blade_print_u64(const char *name, unsigned long long v) {
+    printf("%s = %llu\n", name, v);
+}
+
 void blade_print_f64(const char *name, double v) {
     char buf[64];
     blade_fmt_f64(buf, sizeof buf, v);
@@ -781,6 +834,8 @@ void blade_print_str(const char *name, const char *v) {
 void blade_out_str(const char *s) { fputs(s ? s : "", stdout); }
 
 void blade_out_i64(long long v) { printf("%lld", v); }
+
+void blade_out_u64(unsigned long long v) { printf("%llu", v); }
 
 void blade_out_f64(double v) {
     char buf[64];

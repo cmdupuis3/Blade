@@ -103,7 +103,7 @@ let internal deviceParamRef (expr: IRExpr) : string option =
 /// exponent renders as the exact wrapping `blade_dev_ipow` instead
 /// (renderContractBinOp's device arm).
 let internal deviceVariableIntPow (expr: IRExpr) : bool =
-    let isInt (t: IRType) = match scalarElemOf t with Some (ETInt32 | ETInt64) -> true | _ -> false
+    let isInt (t: IRType) = match scalarElemOf t with Some (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true | _ -> false
     let mutable hit = false
     let rec go (e: IRExpr) =
         if hit then () else
@@ -3476,7 +3476,7 @@ let private materializeApplyOperands (ctx: CodeGenContext) (name: string) (ind: 
                 (match idxTys with
                  | [ix] ->
                      (match ix.Extent with
-                      | IRCompoundMask (IRVar (mid, mty)) ->
+                      | IRCompoundMask (IRVar (mid, mty), _) ->
                           (match Map.tryFind mid tempCtx.VarNames with
                            | Some maskName ->
                                // A mask over a COMPOUND (G128) is a `Compound<bool, R>`
@@ -3822,7 +3822,7 @@ let private planApplySegmentRun (ctx: CodeGenContext) (info: ApplyInfo) (codeGen
                     | ArrayElem at ->
                         match stripUnits at.ElemType with
                         | IRTScalar (ETFloat64 | ETInt64) -> 8I
-                        | IRTScalar (ETFloat32 | ETInt32) -> 4I
+                        | IRTScalar (ETFloat32 | ETInt32 | ETNat32) -> 4I
                         | _ -> windowRefusal "unsupported output element type"
                     | _ -> windowRefusal "requires rank-one array output"
                 if bigint n * bytes > maxBytes then windowRefusal "output allocation capacity overflows"
@@ -3877,7 +3877,7 @@ let private planApplyRank1Window (ctx: CodeGenContext) (name: string) (info: App
         let elemBytes ty =
             match stripUnits ty with
             | IRTScalar (ETFloat64 | ETInt64) -> 8I
-            | IRTScalar (ETFloat32 | ETInt32) -> 4I
+            | IRTScalar (ETFloat32 | ETInt32 | ETNat32) -> 4I
             | _ -> windowRefusal "unsupported source/output element type"
         if rLo > 0L || rHi < 0L || bigint start <> -(bigint rLo)
            || cMin <> start || bigint cMax <> bigint n - bigint rHi

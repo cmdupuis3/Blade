@@ -54,7 +54,7 @@ let rec scalarElem (t: IRType) : ElemType option =
     | _ -> None
 
 let isFloat (et: ElemType) = (et = ETFloat64 || et = ETFloat32)
-let isInt (et: ElemType) = (et = ETInt64 || et = ETInt32)
+let isInt (et: ElemType) = (et = ETInt64 || et = ETInt32 || et = ETNat32 || et = ETNat64)
 let isReal (et: ElemType) = isFloat et || isInt et
 
 /// The unary math intrinsics audited TOTAL on real operands (libm in every
@@ -135,7 +135,8 @@ let rec walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr 
               | IRAdd | IRSub | IRMul when (isFloat ea && isFloat eb) || (isInt ea && isInt eb) -> ok ()
               | IRDiv when isFloat ea && isFloat eb -> ok ()
               | IRDiv -> refuse "integer /"
-              | IRMod -> refuse "%"
+              | IRMod when isFloat ea && isFloat eb -> ok ()   // fmod: NaN for a zero divisor
+              | IRMod -> refuse "%"   // two integers: a zero divisor is BL8013
               | IRCaret when isReal ea && isReal eb ->
                   (match b with
                    | IRLit (IRLitFloat _ | IRLitFloat32 _) -> ok ()
@@ -156,12 +157,12 @@ let rec walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr 
         let refuseOp () = Error $"the body applies `{(unaryFunctionName op)}` outside the row-slot whitelist"
         (match op with
          | IRMath ("lgamma" | "digamma" as f) -> Error $"body may panic ({f})"
-         | IRCast ((ETInt64 | ETInt32), _) when (match operand with Some et -> not (isInt et) | None -> true) ->
+         | IRCast ((ETInt64 | ETInt32 | ETNat32 | ETNat64), _) when (match operand with Some et -> not (isInt et) | None -> true) ->
              Error "body may panic (float -> int cast)"
          | IRNeg when real -> go a
          | IRNot when operand = Some ETBool -> go a
          | IRMath f when real && totalMath.Contains f -> go a
-         | IRCast ((ETFloat64 | ETFloat32 | ETInt64 | ETInt32), _) when real -> go a
+         | IRCast ((ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64), _) when real -> go a
          | _ -> refuseOp ())
     | IRIf (c, a, b) -> all [ c; a; b ]
     | IRFma (a, b, c) -> all [ a; b; c ]

@@ -79,23 +79,29 @@ type private Sc =
     /// contract the C++ lane (`float` / `int32_t`) and the interpreter keep.
     | ScF32
     | ScI32
+    /// The unsigned integers Nat64 and Nat32: the same `i64` / `i32` registers as
+    /// the signed ones (LLVM's integers have no sign), told apart by the operations
+    /// on them -- udiv / urem, the unsigned predicates, zero extension, uitofp.
+    | ScN64
+    | ScN32
     | ScBool
     | ScStr
     | ScVoid
 
 let private llTy = function
-    | ScI64 -> "i64"
+    | ScI64 | ScN64 -> "i64"
     | ScF64 -> "double"
     | ScF32 -> "float"
-    | ScI32 -> "i32"
+    | ScI32 | ScN32 -> "i32"
     | ScBool -> "i1"
     | ScStr -> "ptr"
     | ScVoid -> "void"
 
 /// A floating scalar (`fadd`/`fcmp` family) vs an integer one.
 let private isFloatSc = function ScF64 | ScF32 -> true | _ -> false
-/// An integer scalar of either width (Bool excluded).
-let private isIntSc = function ScI64 | ScI32 -> true | _ -> false
+/// An integer scalar of either width, signed or unsigned (Bool excluded).
+let private isIntSc = function ScI64 | ScI32 | ScN64 | ScN32 -> true | _ -> false
+let private isUnsignedSc = function ScN64 | ScN32 -> true | _ -> false
 
 /// Project a Blade type onto the scalar universe. `IRTIdxTagged` (nominal
 /// index tags) and `IRTUnitAnnotated` (physical units) are TRANSPARENT here
@@ -106,6 +112,8 @@ let rec private scalarTyOf (t: IRType) : Sc option =
     | IRTScalar ETInt64 -> Some ScI64
     | IRTScalar ETFloat64 -> Some ScF64
     | IRTScalar ETInt32 -> Some ScI32
+    | IRTScalar ETNat64 -> Some ScN64
+    | IRTScalar ETNat32 -> Some ScN32
     | IRTScalar ETFloat32 -> Some ScF32
     | IRTScalar ETBool -> Some ScBool
     | IRTScalar ETString -> Some ScStr
@@ -118,7 +126,7 @@ let private requireScalar (what: string) (t: IRType) : Sc =
     match scalarTyOf t with
     | Some sc -> sc
     | None ->
-        refuse ($"{what} has type {(Blade.IRPrint.ppIRType t)} -- the llvm lane handles Int64/Int32/Float64/Float32/Bool/String scalars only")
+        refuse ($"{what} has type {(Blade.IRPrint.ppIRType t)} -- the llvm lane handles Int64/Int32/Nat64/Nat32/Float64/Float32/Bool/String scalars only")
 
 // ---------------------------------------------------------------------------
 // The fact layer (plan section 5)
@@ -1670,8 +1678,17 @@ let private shimTable : Map<string, ShimFn> =
           "blade_imod32", { Ret = "i32"; RetAttrs = ""; Args = [ "i32"; "i32"; "ptr"; "i64" ]; Group = grpShimArith }
           "blade_ipow32", { Ret = "i32"; RetAttrs = ""; Args = [ "i32"; "i32"; "ptr"; "i64" ]; Group = grpShimArith }
           "blade_f2i32", { Ret = "i32"; RetAttrs = ""; Args = [ "double"; "ptr"; "i64" ]; Group = grpShimArith }
+          // ... and the unsigned ones (blade_rt::idivn / imodn / f2in, blade_arith::ipow_nn).
+          "blade_idivn64", { Ret = "i64"; RetAttrs = ""; Args = [ "i64"; "i64"; "ptr"; "i64" ]; Group = grpShimArith }
+          "blade_imodn64", { Ret = "i64"; RetAttrs = ""; Args = [ "i64"; "i64"; "ptr"; "i64" ]; Group = grpShimArith }
+          "blade_idivn32", { Ret = "i32"; RetAttrs = ""; Args = [ "i32"; "i32"; "ptr"; "i64" ]; Group = grpShimArith }
+          "blade_imodn32", { Ret = "i32"; RetAttrs = ""; Args = [ "i32"; "i32"; "ptr"; "i64" ]; Group = grpShimArith }
+          "blade_ipown", io "i64" [ "i64"; "i64" ]
+          "blade_f2n64", { Ret = "i64"; RetAttrs = ""; Args = [ "double"; "ptr"; "i64" ]; Group = grpShimArith }
+          "blade_f2n32", { Ret = "i32"; RetAttrs = ""; Args = [ "double"; "ptr"; "i64" ]; Group = grpShimArith }
           "blade_fpow", io "double" [ "double"; "double" ]
           "blade_fpowi", io "double" [ "double"; "i64" ]
+          "blade_fpown", io "double" [ "double"; "i64" ]
           // The rank-1 compound's keyed read (G9): the kept ordinal of `key`
           // in the ascending position table, -1 when it was not kept.
           "blade_compact1_rank", { Ret = "i64"; RetAttrs = ""; Args = [ "ptr"; "i64"; "i64" ]; Group = grpShimArgRead }
@@ -1697,11 +1714,13 @@ let private shimTable : Map<string, ShimFn> =
           "blade_gkmap_fini_llvm", { Ret = "void"; RetAttrs = ""; Args = [ "ptr" ]; Group = grpShimFree }
           "blade_out_str", io "void" [ "ptr" ]
           "blade_out_i64", io "void" [ "i64" ]
+          "blade_out_u64", io "void" [ "i64" ]
           "blade_out_f64", io "void" [ "double" ]
           "blade_out_f32", io "void" [ "float" ]
           "blade_print_f32", io "void" [ "ptr"; "float" ]
           "blade_out_bool", io "void" [ "i32" ]
           "blade_print_i64", io "void" [ "ptr"; "i64" ]
+          "blade_print_u64", io "void" [ "ptr"; "i64" ]
           "blade_print_f64", io "void" [ "ptr"; "double" ]
           "blade_print_bool", io "void" [ "ptr"; "i32" ]
           "blade_print_str", io "void" [ "ptr"; "ptr" ]
@@ -2313,20 +2332,25 @@ let private coerce (c: Ctx) (target: Sc) (v: Val) : Val =
             { Reg = dest; Ty = target }
         match v.Ty, target with
         | (ScI64 | ScI32), (ScF64 | ScF32) -> conv "sitofp"
-        | ScBool, (ScI64 | ScI32) -> conv "zext"
+        | (ScN64 | ScN32), (ScF64 | ScF32) -> conv "uitofp"
+        // One width, the other sign: the same bits, and no instruction.
+        | ScI64, ScN64 | ScN64, ScI64 | ScI32, ScN32 | ScN32, ScI32 -> { v with Ty = target }
+        | ScBool, (ScI64 | ScI32 | ScN64 | ScN32) -> conv "zext"
         | ScBool, (ScF64 | ScF32) -> conv "uitofp"
         // C++ narrows double -> integral by truncation toward zero, which is
         // exactly fptosi.
         | (ScF64 | ScF32), (ScI64 | ScI32) -> conv "fptosi"
+        | (ScF64 | ScF32), (ScN64 | ScN32) -> conv "fptoui"
         // Width changes within a class: float <-> double is fpext (exact) /
         // fptrunc (one rounding, the implicit double -> float of C++); an
         // integer widens by sign extension and narrows by truncation -- the
         // two's-complement wrap of an Int64 -> Int32 conversion.
         | ScF32, ScF64 -> conv "fpext"
         | ScF64, ScF32 -> conv "fptrunc"
-        | ScI32, ScI64 -> conv "sext"
-        | ScI64, ScI32 -> conv "trunc"
-        | (ScI64 | ScI32), ScBool ->
+        | ScI32, (ScI64 | ScN64) -> conv "sext"
+        | ScN32, (ScI64 | ScN64) -> conv "zext"
+        | (ScI64 | ScN64), (ScI32 | ScN32) -> conv "trunc"
+        | (ScI64 | ScI32 | ScN64 | ScN32), ScBool ->
             ln c (renderCmp { Dest = dest; Kind = "icmp"; Pred = "ne"; Ty = v.Ty; Lhs = v.Reg; Rhs = "0" })
             { Reg = dest; Ty = ScBool }
         | (ScF64 | ScF32), ScBool ->
@@ -2339,14 +2363,19 @@ let private coerce (c: Ctx) (target: Sc) (v: Val) : Val =
 
 /// The binary-operand common type. Mirrors `IR.promoteElemType` restricted to
 /// the widths v1 carries.
-/// Float32 with an Int64 is Float64 (the IR rule); Bool is the narrowest.
+/// Float32 with a 64-bit integer is Float64 (the IR rule); Bool is the narrowest.
+/// An unsigned integer beside a signed one is the compiler's own code (a
+/// subscript's bounds test), read as an Int64.
 let private promote (a: Sc) (b: Sc) : Sc =
     match a, b with
     | ScStr, _ | _, ScStr -> refuse "an operator applied to String operands"
     | ScVoid, _ | _, ScVoid -> refuse "an operator applied to a unit operand"
     | ScF64, _ | _, ScF64 -> ScF64
-    | ScF32, ScI64 | ScI64, ScF32 -> ScF64
+    | ScF32, (ScI64 | ScN64) | (ScI64 | ScN64), ScF32 -> ScF64
     | ScF32, _ | _, ScF32 -> ScF32
+    | (ScN64 | ScN32), (ScI64 | ScI32) | (ScI64 | ScI32), (ScN64 | ScN32) -> ScI64
+    | ScN64, _ | _, ScN64 -> ScN64
+    | ScN32, _ | _, ScN32 -> ScN32
     | ScI64, _ | _, ScI64 -> ScI64
     | ScI32, _ | _, ScI32 -> ScI32
     | ScBool, ScBool -> ScBool
@@ -2422,17 +2451,17 @@ let private callShim (c: Ctx) (name: string) (ret: Sc) (args: (Sc * string) list
 /// no settled memory layout to share with the C shim, and a Blade `Bool`
 /// array must be readable by the printer as a C `int`.
 let private poolTy = function
-    | ScI64 -> "i64"
+    | ScI64 | ScN64 -> "i64"
     | ScF64 -> "double"
     | ScF32 -> "float"
-    | ScI32 -> "i32"
+    | ScI32 | ScN32 -> "i32"
     | ScBool -> "i8"
     | ScStr -> "ptr"
     | ScVoid -> refuse "an array of unit elements"
 
 let private poolElemBytes = function
     | ScBool -> 1L
-    | ScF32 | ScI32 -> 4L
+    | ScF32 | ScI32 | ScN32 -> 4L
     | _ -> 8L
 
 /// Does a rank-r simplex of extent n keep the emitted offset arithmetic inside
@@ -3342,7 +3371,7 @@ let private canonRead (c: Ctx) (a: ArrVal) (idxs: Val list) : Val =
         let ety = a.Elem
         let zero =
             match ety with
-            | ScF64 | ScF32 | ScI64 | ScI32 -> zeroOf ety
+            | ScF64 | ScF32 | ScI64 | ScI32 | ScN64 | ScN32 -> zeroOf ety
             | _ -> refuse "an antisymmetric array of non-numeric elements"
         // BRANCHLESS guarded read. On a diagonal the strict groups' rows may
         // be EMPTY (i = n-1), so the unredirected offset lands one past the
@@ -4209,7 +4238,7 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
              | APool _ -> ()
              | _ -> refuse "contains over a computed (unstored) set")
             (match a.Elem with
-             | ScI64 | ScF64 | ScI32 | ScF32 | ScBool -> ()
+             | ScI64 | ScF64 | ScI32 | ScF32 | ScN64 | ScN32 | ScBool -> ()
              | _ -> refuse "contains over a set of String cells")
             let x = coerce c a.Elem (emitExpr c valueExpr)
             // BLOCKED early exit: 64 cells at a time, each block a branch-free
@@ -4718,9 +4747,8 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
         // of blade_rt::ipow32 / ipow_nn32), wrapping modulo 2^32.
         let intBase = isIntSc a0.Ty || a0.Ty = ScBool
         if intBase && (isIntSc b0.Ty || b0.Ty = ScBool) then
-            let w = if a0.Ty = ScI32 then ScI32 else ScI64
+            let w = if a0.Ty = ScBool then ScI64 else a0.Ty
             let a = coerce c w a0
-            let b = coerce c w b0
             match literalIntOf r with
             | Some n when n >= 0L && n <= 8L ->
                 // A small literal exponent unrolls to a multiply chain: the
@@ -4733,7 +4761,14 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                         ln c (renderBin { Dest = dest; Opcode = "mul"; Flags = ""; Ty = w; Lhs = acc.Reg; Rhs = a.Reg })
                         acc <- { Reg = dest; Ty = w }
                     acc
+            // Unsigned: taken modulo 2^64, whose residue holds the one modulo 2^32.
+            // An unsigned exponent is never negative; a signed one may be.
+            | _ when isUnsignedSc b0.Ty ->
+                coerce c w (callShim c "blade_ipown" ScN64 [ ScN64, (coerce c ScN64 a).Reg; ScN64, (coerce c ScN64 b0).Reg ])
+            | _ when isUnsignedSc w ->
+                coerce c w (callShim c "blade_ipow" ScI64 ([ ScI64, (coerce c ScI64 a).Reg; ScI64, (coerce c ScI64 b0).Reg ] @ faultLocArgs c loc))
             | _ ->
+                let b = coerce c w b0
                 let fn = if w = ScI32 then "blade_ipow32" else "blade_ipow"
                 callShim c fn w ([ w, a.Reg; w, b.Reg ] @ faultLocArgs c loc)
         elif a0.Ty = ScF32 && isIntSc b0.Ty then
@@ -4746,7 +4781,7 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 ln c (renderBin { Dest = dest; Opcode = "fmul"; Flags = fmfFor c ScF32; Ty = ScF32; Lhs = a0.Reg; Rhs = a0.Reg })
                 { Reg = dest; Ty = ScF32 }
             | _ ->
-                let wide = callShim c "blade_fpowi" ScF64 [ ScF64, (coerce c ScF64 a0).Reg; ScI64, (coerce c ScI64 b0).Reg ]
+                let wide = callShim c (if isUnsignedSc b0.Ty then "blade_fpown" else "blade_fpowi") ScF64 [ ScF64, (coerce c ScF64 a0).Reg; ScI64, (coerce c ScI64 b0).Reg ]
                 coerce c ScF32 wide
         elif a0.Ty = ScF32 && b0.Ty = ScF32 then
             // Float32 ^ Float32: blade_arith::fpowf -- the double pow rounded
@@ -4760,6 +4795,7 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 let wide = callShim c "blade_fpow" ScF64 [ ScF64, (coerce c ScF64 a0).Reg; ScF64, (coerce c ScF64 b0).Reg ]
                 coerce c ScF32 wide
         elif a0.Ty = ScF64 && isIntSc b0.Ty then
+            let fn = if isUnsignedSc b0.Ty then "blade_fpown" else "blade_fpowi"
             let b0 = coerce c ScI64 b0
             // Float ^ Int: the exponent is NOT converted (formalism 2.4) --
             // repeated squaring, blade_fpowi, the twin of blade_arith::fpowi.
@@ -4771,7 +4807,7 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 let dest = freshReg c
                 ln c (renderBin { Dest = dest; Opcode = "fmul"; Flags = fmfFor c ScF64; Ty = ScF64; Lhs = a0.Reg; Rhs = a0.Reg })
                 { Reg = dest; Ty = ScF64 }
-            | _ -> callShim c "blade_fpowi" ScF64 [ ScF64, a0.Reg; ScI64, b0.Reg ]
+            | _ -> callShim c fn ScF64 [ ScF64, a0.Reg; ScI64, b0.Reg ]
         else
             let a = coerce c ScF64 a0
             let b = coerce c ScF64 b0
@@ -4814,14 +4850,19 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
         // literal rule, formalism 2.4 "`i32 + 1` is Int32") -- so the add, the
         // compare and the division all happen in i32.
         let litFits (e: IRExpr) = match e with IRLit (IRLitInt n) -> Blade.IR.fitsInt32 n | _ -> false
+        let litFitsUnsigned (w: Sc) (e: IRExpr) =
+            match e with IRLit (IRLitInt n) -> w = ScN64 || Blade.IR.fitsNat32 n | _ -> false
         let common =
             if a0.Ty = ScI32 && litFits r then ScI32
             elif b0.Ty = ScI32 && litFits l then ScI32
+            elif isUnsignedSc a0.Ty && litFitsUnsigned a0.Ty r then a0.Ty
+            elif isUnsignedSc b0.Ty && litFitsUnsigned b0.Ty l then b0.Ty
             else promote a0.Ty b0.Ty
         let a = coerce c common a0
         let b = coerce c common b0
         let dest = freshReg c
         let fl = isFloatSc common
+        let un = isUnsignedSc common
         match op with
         | IREq | IRNeq | IRLt | IRLe | IRGt | IRGe ->
             let kind = if fl then "fcmp" else "icmp"
@@ -4833,8 +4874,8 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 | true, IRLt -> "olt" | true, IRLe -> "ole"
                 | true, IRGt -> "ogt" | true, IRGe -> "oge"
                 | _, IREq -> "eq" | _, IRNeq -> "ne"
-                | _, IRLt -> "slt" | _, IRLe -> "sle"
-                | _, IRGt -> "sgt" | _, IRGe -> "sge"
+                | _, IRLt -> (if un then "ult" else "slt") | _, IRLe -> (if un then "ule" else "sle")
+                | _, IRGt -> (if un then "ugt" else "sgt") | _, IRGe -> (if un then "uge" else "sge")
                 | _ -> refuse "an unrecognized comparison"
             ln c (renderCmp { Dest = dest; Kind = kind; Pred = pred; Ty = common; Lhs = a.Reg; Rhs = b.Reg })
             { Reg = dest; Ty = ScBool }
@@ -4843,11 +4884,13 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 match fl, isIntSc common, op with
                 | true, _, IRAdd -> "fadd" | true, _, IRSub -> "fsub"
                 | true, _, IRMul -> "fmul" | true, _, IRDiv -> "fdiv"
-                | true, _, IRMod -> refuse "`%` applied to floating-point operands"
+                // C's fmod (formalism 2.4): `frem` becomes a call of fmod /
+                // fmodf, so it is exact and Float32 stays float.
+                | true, _, IRMod -> "frem"
                 | _, true, IRAdd -> "add" | _, true, IRSub -> "sub"
                 | _, true, IRMul -> "mul"
                 // C++ integer division and `%` truncate toward zero: sdiv/srem.
-                | _, true, IRDiv -> "sdiv" | _, true, IRMod -> "srem"
+                | _, true, IRDiv -> (if un then "udiv" else "sdiv") | _, true, IRMod -> (if un then "urem" else "srem")
                 | _ -> refuse ($"arithmetic on {(llTy common)} operands")
             match common, op, literalIntOf r with
             // A zero or -1 divisor (or one not known) goes through the shim:
@@ -4858,8 +4901,15 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 callShim c (if op = IRDiv then "blade_idiv" else "blade_imod") ScI64 ([ ScI64, a.Reg; ScI64, b.Reg ] @ faultLocArgs c loc)
             | ScI32, (IRDiv | IRMod), lit when (match lit with Some n -> n = 0L || n = -1L | None -> true) ->
                 callShim c (if op = IRDiv then "blade_idiv32" else "blade_imod32") ScI32 ([ ScI32, a.Reg; ScI32, b.Reg ] @ faultLocArgs c loc)
+            // (an unsigned one has no -1: only zero panics)
+            | (ScN64 | ScN32), (IRDiv | IRMod), lit when (match lit with Some n -> n <= 0L | None -> true) ->
+                let fn = (if op = IRDiv then "blade_idivn" else "blade_imodn") + (if common = ScN32 then "32" else "64")
+                callShim c fn common ([ common, a.Reg; common, b.Reg ] @ faultLocArgs c loc)
             | _ ->
-                ln c (renderBin { Dest = dest; Opcode = opcode; Flags = fmfFor c common; Ty = common; Lhs = a.Reg; Rhs = b.Reg })
+                // (No licence reaches a remainder: it is exact, and nothing about it
+                // may be reassociated.)
+                let flags = if fl && op = IRMod then "" else fmfFor c common
+                ln c (renderBin { Dest = dest; Opcode = opcode; Flags = flags; Ty = common; Lhs = a.Reg; Rhs = b.Reg })
                 { Reg = dest; Ty = common }
 
 and private emitShortCircuit (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) : Val =
@@ -4888,7 +4938,7 @@ and private emitUnary (c: Ctx) (op: IRUnaryOp) (x: IRExpr) : Val =
          | ScF64 | ScF32 ->
              ln c ($"{dest} = fneg{(fmfFor c v.Ty)} {llTy v.Ty} {v.Reg}")
              { Reg = dest; Ty = v.Ty }
-         | ScI64 | ScI32 ->
+         | ScI64 | ScI32 | ScN64 | ScN32 ->
              ln c (renderBin { Dest = dest; Opcode = "sub"; Flags = ""; Ty = v.Ty; Lhs = "0"; Rhs = v.Reg })
              { Reg = dest; Ty = v.Ty }
          | other -> refuse ($"negation of a {(llTy other)} value"))
@@ -4908,6 +4958,7 @@ and private emitUnary (c: Ctx) (op: IRUnaryOp) (x: IRExpr) : Val =
          | Some fn ->
              let v = emitExpr c x
              match name, v.Ty with
+             | "abs", (ScN64 | ScN32) -> v
              // abs of an INTEGER is the integer magnitude at the operand's
              // width (std::abs over int64_t / int32_t; TypeCheck and
              // IR.typeOf keep the type, G473), never fabs through a double,
@@ -4953,6 +5004,14 @@ and private emitUnary (c: Ctx) (op: IRUnaryOp) (x: IRExpr) : Val =
         let v = emitExpr c x
         if isFloatSc v.Ty then callShim c "blade_f2i32" ScI32 ([ (ScF64, (coerce c ScF64 v).Reg) ] @ faultLocArgs c loc)
         else coerce c ScI32 v
+    // The unsigned integers: a float panics BL8014 outside [0, 2^w) (blade_f2n64 /
+    // blade_f2n32, the twins of blade_rt::f2in); an integer wraps.
+    | IRCast ((ETNat32 | ETNat64) as et, loc) ->
+        let v = emitExpr c x
+        let w = if et = ETNat32 then ScN32 else ScN64
+        if isFloatSc v.Ty then
+            callShim c (if et = ETNat32 then "blade_f2n32" else "blade_f2n64") w ([ (ScF64, (coerce c ScF64 v).Reg) ] @ faultLocArgs c loc)
+        else coerce c w v
     | IRCast (et, _) -> refuse ($"a numeric cast to {(Blade.Types.castNameOf et)}")
 
 /// `Float64(x)` of an Int64: the exact split conversion, the twin of the C++
@@ -6853,7 +6912,7 @@ and private tryBindCountedMask (c: Ctx) (id: IRId) (name: string) (plan: Blade.O
                      let usable =
                          srcs |> List.forall (fun (_, e, av) ->
                              match e, av with
-                             | Some (ScI64 | ScF64 | ScI32 | ScF32 | ScBool as el), Some v -> v.Elem = el
+                             | Some (ScI64 | ScF64 | ScI32 | ScF32 | ScN64 | ScN32 | ScBool as el), Some v -> v.Elem = el
                              | _ -> false)
                      if usable then Some (s, srcs |> List.map (fun (cid, e, av) -> (cid, e.Value, av.Value))) else None
                  | _ -> None
@@ -6928,7 +6987,7 @@ and private tryBindCountedMask (c: Ctx) (id: IRId) (name: string) (plan: Blade.O
                             Blade.Optimize.SharedSelectionLlvm.Ready = false }
              let gatherElem =
                  match a.Elem with
-                 | ScI64 | ScF64 | ScI32 | ScF32 | ScBool when plan.GatherAtMask && plan.Shared.IsNone -> Some a.Elem
+                 | ScI64 | ScF64 | ScI32 | ScF32 | ScN64 | ScN32 | ScBool when plan.GatherAtMask && plan.Shared.IsNone -> Some a.Elem
                  | _ -> None
              match gatherElem with
              | _ when sharedSrcs.IsSome -> emitShared sharedSrcs.Value
@@ -7309,6 +7368,25 @@ and private classifyValue (c: Ctx) (e: IRExpr) : ValKind =
 // Array-valued expressions
 // ---------------------------------------------------------------------------
 
+/// Can no cell of this side of a `<|>` fail? A failing cell is a program's end, so a
+/// side that may fail is run whole too: cell by cell, the right side's failure at an
+/// early cell came before the left one's at a later (formalism 10.4).
+// WALKER: whitelist -- admits stored names, ranges, total deferred names and audited maps; default false = "may fail", safe because the choice then computes its sides whole, or refuses
+and private choiceSideCannotFail (c: Ctx) (side: IRExpr) : bool =
+    let isDeferred (id: IRId) =
+        match c.Fn.ArrSlots.TryGetValue id with
+        | true, { Src = (AVirt _ | AVirtFlat _) } -> true
+        | _ -> false
+    match side with
+    | IRVar (id, _) -> not (isDeferred id) || producerCannotFail c id
+    | IRRange _ -> true
+    | IRCompute e -> choiceSideCannotFail c e
+    | IRChoice (l, r) -> choiceSideCannotFail c l && choiceSideCannotFail c r
+    | IRApplyCombinator info ->
+        info.Arrays |> List.forall (choiceSideCannotFail c)
+        && (Blade.IRTotality.auditApply resolveCallable (fun _ -> None) isDeferred info |> Result.isOk)
+    | _ -> false
+
 /// May evaluating an operand of `l <|> r` write storage outside itself? A
 /// name already stored has nothing left to evaluate.
 and private choiceWrites (c: Ctx) (l: IRExpr) (r: IRExpr) : bool =
@@ -7318,6 +7396,10 @@ and private choiceWrites (c: Ctx) (l: IRExpr) (r: IRExpr) : bool =
                               | true, { Src = (APool _ | ASlot _) } -> true
                               | _ -> false) -> false
         | _ -> Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues x)
+
+/// Must the sides of `l <|> r` be computed whole, the left one first?
+and private choiceSidesWhole (c: Ctx) (l: IRExpr) (r: IRExpr) : bool =
+    choiceWrites c l r || not (choiceSideCannotFail c l && choiceSideCannotFail c r)
 
 // WALKER: evaluator -- emits the array value of each listed IR node; final default refuses "the IR node <case> in array position -- no arm in the llvm lane"; inner defaults are per-arm refusals
 and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
@@ -7484,7 +7566,7 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
                 materialize c (emitArr c inner))
         copyArr c a
     // (each operand of such a choice is a copy of its own, below)
-    | IRCompute (IRChoice (l, r) as inner) when choiceWrites c l r -> materialize c (emitArr c inner)
+    | IRCompute (IRChoice (l, r) as inner) when choiceSidesWhole c l r -> materialize c (emitArr c inner)
     | IRCompute inner ->
         forceCopyInputs c inner
         materialize c (emitArr c inner)
@@ -7569,13 +7651,14 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
     // right. Value-keyed, not allocation-keyed -- that distinction is what
     // separates `<|>` from `<|:>` (which stays refused).
     | IRChoice (l, r) ->
-        // An operand that writes runs WHOLE, and so does the other one: the
-        // left into storage, then the right, then the cells are chosen, as in
-        // the C++ lane and the interpreter (gap G765; formalism 10.4).
-        let writes = choiceWrites c l r
-        if writes && c.Scope.BuildingDeferred then
-            refuse "an uncomputed choice whose operand writes storage outside itself"
-        let whole (x: IRExpr) = if writes then IRCompute x else x
+        // An operand that writes, or may fail, runs WHOLE, and so does the other
+        // one: the left into storage, then the right, then the cells are chosen,
+        // as in the C++ lane and the interpreter (gap G765; formalism 10.4).
+        let apart = choiceSidesWhole c l r
+        if apart && c.Scope.BuildingDeferred then
+            refuse (if choiceWrites c l r then "an uncomputed choice whose operand writes storage outside itself"
+                    else "an uncomputed choice whose operand may fail")
+        let whole (x: IRExpr) = if apart then IRCompute x else x
         let a = emitArr c (whole l)
         let b = emitArr c (whole r)
         if a.Groups <> b.Groups then refuse "a choice between arrays of different static shapes"
@@ -10582,7 +10665,7 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                         ln c2 (renderBin { Dest = d; Opcode = "fmul"; Flags = fmfFor c2 elem; Ty = elem
                                            Lhs = k; Rhs = v.Reg })
                         { Reg = d; Ty = elem }
-                    | ScI64 | ScI32 ->
+                    | ScI64 | ScI32 | ScN64 | ScN32 ->
                         let d = freshReg c2
                         ln c2 (renderBin { Dest = d; Opcode = "mul"; Flags = ""; Ty = elem; Lhs = string coeff; Rhs = v.Reg })
                         { Reg = d; Ty = elem }
@@ -13306,6 +13389,9 @@ let private outVal (c: Ctx) (v: Val) : unit =
         let w = freshReg c
         ln c ($"{w} = sext i32 {v.Reg} to i64")
         ln c (renderCall { Dest = None; RetTy = ScVoid; Callee = "@blade_out_i64"; Args = [ (ScI64, w) ] })
+    | ScN64 | ScN32 ->
+        needShim c "blade_out_u64"
+        ln c (renderCall { Dest = None; RetTy = ScVoid; Callee = "@blade_out_u64"; Args = [ (ScI64, (coerce c ScN64 v).Reg) ] })
     | ScStr ->
         needShim c "blade_out_str"
         ln c (renderCall { Dest = None; RetTy = ScVoid; Callee = "@blade_out_str"; Args = [ (ScStr, v.Reg) ] })
@@ -13524,7 +13610,7 @@ let private emitPrints (c: Ctx) (bindings: IRBinding list) : unit =
     // of its match and print nothing -- `let x = pure(42)` echoes no line.
     let printableType (t: IRType) =
         match Blade.IR.stripUnits t with
-        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool | ETComplex64 | ETComplex128 | ETString) -> true
+        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool | ETComplex64 | ETComplex128 | ETString) -> true
         | IRTIdxTagged _ | IRTNat _ -> true
         | ArrayElem _ -> true
         // A tuple prints when it has a print form (genPrintStatements'
@@ -13615,6 +13701,7 @@ let private emitPrints (c: Ctx) (bindings: IRBinding list) : unit =
                     let w = freshReg c
                     ln c ($"{w} = sext i32 {v.Reg} to i64")
                     callPrint "blade_print_i64" ScI64 w
+                | ScN64 | ScN32 -> callPrint "blade_print_u64" ScI64 (coerce c ScN64 v).Reg
                 | ScStr -> callPrint "blade_print_str" ScStr v.Reg
                 | ScBool ->
                     // The shim's parameter is a C `int`: C has no i1 ABI, so the
@@ -13822,7 +13909,7 @@ let private emitSharedCompanion (c: Ctx) (b: IRBinding) (elem: Sc) (n: string) (
             (cid, el, pool))
     let usable =
         srcs |> List.forall (fun (_, el, pool) ->
-            pool.IsSome && (match el with Some (ScI64 | ScF64 | ScI32 | ScF32 | ScBool) -> true | _ -> false))
+            pool.IsSome && (match el with Some (ScI64 | ScF64 | ScI32 | ScF32 | ScN64 | ScN32 | ScBool) -> true | _ -> false))
     if not usable then false
     else
     let srcs = srcs |> List.map (fun (cid, el, pool) -> (cid, el.Value, pool.Value))
@@ -13925,7 +14012,7 @@ let private emitCompoundInit (c: Ctx) (b: IRBinding) (denseExpr: IRExpr) (maskEx
      | _ -> refuse "a compound-index initializer of an unexpected shape")
     let elem =
         match scalarTyOf arrTy.ElemType with
-        | Some (ScI64 | ScF64 | ScI32 | ScF32 | ScBool as e) -> e
+        | Some (ScI64 | ScF64 | ScI32 | ScF32 | ScN64 | ScN32 | ScBool as e) -> e
         | _ -> refuse "a compound-index initializer over a non-Int64/Float64/Bool element"
     // The dense source, then the mask, both STORED (a deferred source is forced
     // under its own name, as the C++ lane's forceDeferredArrayInput does), in

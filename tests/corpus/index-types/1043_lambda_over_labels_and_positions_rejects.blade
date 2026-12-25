@@ -1,0 +1,10 @@
+// TEST: One Lambda Read Over Labels And Over Positions (rejects)
+// Gap G756: a lambda is one body, so its subscript cannot name a label at one call and a
+// position at the other. A `function` is checked at each call (1041).
+// ERROR: BL4003
+type R = EnumIdx<[2, 0, 1]>
+let w: Array<Int64 like R> = [10, 20, 40]
+let u: Array<Int64 like Idx<3>> = [10, 20, 40]
+let first = lambda(x: T^1) -> x(0)
+let p = first(w)
+let q = first(u)

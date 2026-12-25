@@ -363,6 +363,10 @@ let formatComplex (re: float) (im: float) : string =
 let formatBool (b: bool) : string =
     if b then "true" else "false"
 
+/// `cout << (uint64_t)n` -- plain decimal, unsigned.
+let formatNat (n: uint64) : string =
+    n.ToString(inv)
+
 /// `cout << (int64_t)n` -- plain decimal, INT64_MIN == "-9223372036854775808".
 let formatInt64 (n: int64) : string =
     n.ToString(inv)

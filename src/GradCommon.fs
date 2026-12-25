@@ -135,6 +135,10 @@ let internal mul a b = syn (ExprBinOp (Elementwise, OpMul, a, b))
 let internal div a b = syn (ExprBinOp (Elementwise, OpDiv, a, b))
 let internal pow a b = syn (ExprBinOp (Elementwise, OpCaret, a, b))
 let internal neg a = syn (ExprUnaryOp (OpNeg, a))
+/// The whole number `l % r` took away, trunc(l / r), as (l - l % r) / r: beside a
+/// jump the rounded quotient l / r can lie on the other side of it, and this one
+/// belongs to the remainder that was computed. Its unit is l's over r's.
+let internal wholeQuotient l r = div (sub l (syn (ExprBinOp (Elementwise, OpMod, l, r)))) r
 /// `Float64(e)` (at the working width, `Float32(e)` under a Float32 function) -- the explicit conversion the mixing rule (formalism 2.4)
 /// requires where a rule's coefficient may be an integer: the power rule's
 /// `e * b^(e - 1)` over an Int exponent `k` is `Float64(k) * b^(Float64(k) - 1.0)`.
@@ -904,7 +908,7 @@ let rec internal convertStmts (fname: string) (note: string -> TypeExpr option -
                 let value =
                     match binding.Type with
                     | Some ((TyFloat32 | TyFloat64 | TyInt32 | TyInt64 | TyComplex64 | TyComplex128) as ty)
-                    | Some (TyNamed (("Float32" | "Float64" | "Int32" | "Int64" | "Complex64" | "Complex128"), []) as ty) ->
+                    | Some (TyNamed (("Float32" | "Float64" | "Int32" | "Int64" | "Nat" | "Nat32" | "Nat64" | "Complex64" | "Complex128"), []) as ty) ->
                         inheritSpan binding.Value (ExprTyped (binding.Value, ty))
                     | _ -> binding.Value
                 // an ARRAY annotation (written or through a type alias) is
@@ -913,7 +917,7 @@ let rec internal convertStmts (fname: string) (note: string -> TypeExpr option -
                 // (the let then declares it, whatever name it is given)
                 note name (match binding.Type with
                            | Some (TyArray _ as ty) -> Some ty
-                           | Some (TyFloat32 | TyFloat64 | TyInt32 | TyInt64 | TyNamed (("Float32" | "Float64" | "Int32" | "Int64"), _) as ty)
+                           | Some (TyFloat32 | TyFloat64 | TyInt32 | TyInt64 | TyNamed (("Float32" | "Float64" | "Int32" | "Int64" | "Nat" | "Nat32" | "Nat64"), _) as ty)
                                when literalDecides binding.Value -> Some ty
                            | Some (TyNamed (_, []) as ty) when (match value.Kind with ExprKind.ExprTyped _ -> false | _ -> true) -> Some ty
                            | _ -> None)

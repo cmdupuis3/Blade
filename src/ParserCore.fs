@@ -199,6 +199,7 @@ let private keywordText =
 let describeToken (kind: TokenKind) : string =
     match kind with
     | TokInt v -> $"integer literal {v}"
+    | TokWideInt v -> $"integer literal {v}"
     | TokFloat (v, _) -> sprintf "float literal %g" v
     | TokString s -> $"string literal \"{s}\""
     | TokChar c -> $"character literal '{c}'"
@@ -320,6 +321,7 @@ let internal mkLitExpr (tokens: Token list) (lit: Literal) : Expr =
     let sp = headSpan tokens
     (match tokens with
      | { Kind = TokFloat (_, spelling) } :: _ -> DegenerateFloatLiterals.record sp spelling
+     | { Kind = TokWideInt _ } :: _ -> WideIntLiterals.record sp
      | _ -> ())
     mkExpr sp (ExprLit lit)
 
@@ -578,6 +580,7 @@ let parseBody tokens = parseBodyRef.Value tokens
 let (|LiteralTok|_|) tok =
     match tok with
     | TokInt v -> ValueSome (LitInt v)
+    | TokWideInt v -> ValueSome (LitInt (int64 v))
     | TokFloat (v, _) -> ValueSome (LitFloat v)
     | TokBool v -> ValueSome (LitBool v)
     | TokString v -> ValueSome (LitString v)

@@ -357,6 +357,8 @@ let private toBoolV (v: Value) : bool =
     | VBool b -> b
     | VInt n -> n <> 0L
     | VInt32 n -> n <> 0
+    | VNat32 n -> n <> 0u
+    | VNat64 n -> n <> 0UL
     | _ -> false
 
 /// C++ `x != 0` over any scalar -- the choice `<|>` pick test (exprToCpp
@@ -368,6 +370,8 @@ let private valueNonZero (v: Value) : bool =
     | VBool b -> b
     | VInt n -> n <> 0L
     | VInt32 n -> n <> 0
+    | VNat32 n -> n <> 0u
+    | VNat64 n -> n <> 0UL
     | VFloat f -> f <> 0.0
     | VFloat32 f -> f <> 0.0f
     | VComplex (r, i) -> r <> 0.0 || i <> 0.0
@@ -380,6 +384,8 @@ let private toI64 (v: Value) : int64 =
     match v with
     | VInt n -> n
     | VInt32 n -> int64 n
+    | VNat32 n -> int64 n
+    | VNat64 n -> int64 n
     | VFloat f -> int64 f
     | VFloat32 f -> int64 (float f)
     | VBool b -> if b then 1L else 0L
@@ -394,6 +400,8 @@ let private toF64 (v: Value) : float =
     | VFloat32 f -> float f
     | VInt n -> float n
     | VInt32 n -> float n
+    | VNat32 n -> float n
+    | VNat64 n -> float n
     | VChar c -> float (int c)
     | VBool b -> if b then 1.0 else 0.0
     | VComplex (r, _) -> r
@@ -481,6 +489,8 @@ let private litMatches (lit: IRLit) (v: Value) : bool =
     match lit, v with
     | IRLitInt n, VInt m -> n = m
     | IRLitInt n, VInt32 m -> n = int64 m
+    | IRLitInt n, VNat32 m -> n = int64 m
+    | IRLitInt n, VNat64 m -> uint64 n = m
     | IRLitInt n, VChar c -> n = int64 (int c)
     | IRLitFloat f, VFloat g -> f = g
     | IRLitFloat f, VFloat32 g -> f = float g
@@ -672,6 +682,10 @@ let coerceScalarTo (ty: IRType) (v: Value) : Value =
         | _ -> None
     match elemOf ty, v with
     | Some ETInt32, VInt n -> VInt32 (int32 n)
+    | Some ETNat32, VInt n -> VNat32 (uint32 n)
+    | Some ETNat32, VInt32 n -> VNat32 (uint32 n)
+    | Some ETNat64, VInt n -> VNat64 (uint64 n)
+    | Some ETNat64, VInt32 n -> VNat64 (uint64 (int64 n))
     | Some ETInt64, VInt32 n -> VInt (int64 n)
     | Some ETFloat32, VFloat f -> VFloat32 (float32 f)
     | Some ETFloat64, VFloat32 f -> VFloat (float f)
@@ -819,6 +833,8 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
             match l, lv, r, rv with
             | IRLit (IRLitInt n), VInt _, _, VInt32 _ when Blade.IR.fitsInt32 n -> VInt32 (int32 n), rv
             | _, VInt32 _, IRLit (IRLitInt n), VInt _ when Blade.IR.fitsInt32 n -> lv, VInt32 (int32 n)
+            | IRLit (IRLitInt n), VInt _, _, VNat32 _ when Blade.IR.fitsNat32 n -> VNat32 (uint32 n), rv
+            | _, VNat32 _, IRLit (IRLitInt n), VInt _ when Blade.IR.fitsNat32 n -> lv, VNat32 (uint32 n)
             | _ -> lv, rv
         let res = N.evalBinOpAt loc op lv rv
         (match op with
@@ -1104,12 +1120,20 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
             // first and the condition after it, as Loops.forceGuard's concrete
             // arm and the C++ lane's genGuardedComputation do; where one of them
             // may write, the condition is read first (G762), in both lanes too.
-            let first = if guardMayWrite env cond body then Some (toBoolV (evalExpr st env cond)) else None
+            // A body of STATIC shape runs only where the condition holds (G790).
+            let shape = Blade.IRLift.staticGuardShape (typeOf body)
+            let first = if shape.IsSome || guardMayWrite env cond body then Some (toBoolV (evalExpr st env cond)) else None
+            match first, shape with
+            | Some false, Some (at, axes) -> VArray (ArrayOps.allocDense at.ElemType at.IndexTypes (Array.ofList axes))
+            | _ ->
             let bodyVal = evalExpr st env body
             if (match first with Some p -> p | None -> toBoolV (evalExpr st env cond)) then bodyVal
             else
                 match bodyVal with
+                | VArray ({ Data = SRagged _ } as a) -> VArray { a with Data = zeroedStore a.Data }
                 | VArray a -> VArray (ArrayOps.allocDense a.ElemType a.IndexTypes a.Extents)
+                | VCompound cv -> VCompound { cv with Data = zeroedStore cv.Data }
+                | VSparse sv -> VSparse { sv with Data = zeroedStore sv.Data }
                 | _ -> raise (InterpUnsupported "guard: an array-typed body evaluated to no array")
         elif toBoolV (evalExpr st env cond) then evalExpr st env body
         else
@@ -1118,6 +1142,8 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
             match typeOf body with
             | IRTScalar ETBool -> VBool false
             | IRTScalar ETInt64 | IRTScalar ETInt32 -> VInt 0L
+            | IRTScalar ETNat32 -> VNat32 0u
+            | IRTScalar ETNat64 -> VNat64 0UL
             | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), _) -> VInt 0L
             | _ -> VFloat 0.0
 
@@ -1173,12 +1199,16 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                  | SFloat32 a -> jsonF32 (a[i])
                  | SInt a -> string (a[i])
                  | SInt32 a -> string (a[i])
+                 | SNat32 a -> string (a[i])
+                 | SNat64 a -> string (a[i])
                  | SObj vs ->
                      (match vs[i] with
                       | VFloat f -> jsonF f
                       | VFloat32 f -> jsonF32 f
                       | VInt n -> string n
                       | VInt32 n -> string n
+                      | VNat32 n -> string n
+                      | VNat64 n -> string n
                       | _ -> raise (InterpUnsupported "display.json_array: non-numeric element"))
                  | _ -> raise (InterpUnsupported "display.json_array: unsupported element store")
              let sb = System.Text.StringBuilder()
@@ -1225,6 +1255,8 @@ let rec evalExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
          | VFloat32 f -> VString (Blade.Display.Frame.jsonNumber (Blade.Interp.CppFormat.formatFloat32Shortest f) (float f))
          | VInt n -> VString (string n)
          | VInt32 n -> VString (string n)
+         | VNat32 n -> VString (string n)
+         | VNat64 n -> VString (string n)
          | _ -> raise (InterpUnsupported "display.json_num: operand did not evaluate to a numeric scalar"))
 
     // ---- display.json_string: a String as a quoted, escaped JSON string.
@@ -1788,11 +1820,13 @@ and evalFullTabulatedKey (st: InterpState) (env: Env) (rank: int) (key: IRExpr) 
     let values =
         match evalExpr st env key with
         | VTuple vs when vs.Length = rank -> vs
-        | (VInt _ | VInt32 _) as v when rank = 1 -> [| v |]
+        | (VInt _ | VInt32 _ | VNat32 _ | VNat64 _) as v when rank = 1 -> [| v |]
         | _ -> raise (InterpUnsupported "a tabulated access requires a full key")
     values |> Array.map (function
         | VInt n -> n
         | VInt32 n -> int64 n
+        | VNat32 n -> int64 n
+        | VNat64 n -> int64 n
         | _ -> raise (InterpUnsupported "a tabulated key requires integer coordinates"))
 
 /// Read an already evaluated tabulated base. Core and the loop backend share
@@ -1919,6 +1953,8 @@ and evalAssign (st: InterpState) (env: Env) (target: IRExpr) (v: Value) : unit =
              let r = ArrayOps.sparseLinearize sv key
              ArrayOps.writeTabulated sv.ElemType sv.Data sv.TrailingStride r offset v
          | _ -> raise (InterpUnsupported "IRAssign to non-array index target"))
+    // a tuple's member, `w[0] = 5` (gap G863)
+    | LVOther (IRTupleProj _) -> updatePlace st env target (fun _ -> v)
     | LVOther _ -> raise (InterpUnsupported "IRAssign to non-lvalue target")
 
 /// Build the CSR VGroupKeys for `group_keys(keys...)`. `ty` picks the bucketing

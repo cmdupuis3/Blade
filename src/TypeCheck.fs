@@ -190,6 +190,12 @@ and rangeFedLambdaParamsWithBounds (modul: TypedModule)
                  if permuted then
                      for p in ps do ixs |> List.iteri (fun k _ -> feed p r k)
                  else ps |> List.iteri (fun k p -> feed p r k)
+             // A compound's coordinates lie in the mask's axes, all of them.
+             | [ { Kind = TExprRange [ ix ] } as r ] when ix.IxKind = IxKCompound && ix.Rank > 1 && ix.Rank = ps.Length && not permuted ->
+                 for p in ps do feed p r 0
+             // A runtime key list's are its cells, data (noteDataKernelParams).
+             | [ { Kind = TExprRange [ ix ] } ] when isRuntimeKeyRecord ix ->
+                 for p in ps do noteFeed p.VarId None
              | _ when operands.Length = ps.Length ->
                  if permuted then
                      for p in ps do
@@ -878,7 +884,10 @@ let private exportedTypeTexts (env: TypeEnv) (owner: QualifiedName) : ExportedTy
     let rec bounds (t: TypeExpr) : TypeExpr option =
         match resolveSurfaceAlias env 8 t with
         | TyArray (elem, ixs) -> bounds elem |> Option.map (fun elem -> TyArray (elem, ixs))
-        | TyBounded (inner, lo, hi) -> Some (TyBounded (inner, Option.map (home Set.empty) lo, Option.map (home Set.empty) hi))
+        | TyBounded (inner, lo, hi) ->
+            // (an endpoint the compiler knows is its value: a static fold of the importer reads it too)
+            let endpoint = Blade.TypeCheckInfer.foldedEndpoint env >> home Set.empty
+            Some (TyBounded (inner, Option.map endpoint lo, Option.map endpoint hi))
         | _ -> None
     let aliases =
         own |> List.choose (fun (source, ident) ->
@@ -900,6 +909,8 @@ let private exportedTypeTexts (env: TypeEnv) (owner: QualifiedName) : ExportedTy
                 | _ when fields.Contains n -> None
                 | StaticEval.SVInt k -> Some (n, literal k)
                 | StaticEval.SVInt32 k -> Some (n, literal (int64 k))
+                | StaticEval.SVNat32 k -> Some (n, literal (int64 k))
+                | StaticEval.SVNat64 k when k <= uint64 System.Int64.MaxValue -> Some (n, literal (int64 k))
                 | StaticEval.SVFloat f -> Some (n, mkExpr noSpan (ExprKind.ExprLit (LitFloat f)))
                 | StaticEval.SVBool b -> Some (n, mkExpr noSpan (ExprKind.ExprLit (LitBool b)))
                 | _ -> None)
@@ -2196,27 +2207,52 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
     // fold assertion can see through a `let static x = M.k + 1` reference.
     let crossModuleStaticSeed = importedStaticSeed env modul.Decls
     let env = { env with StaticValues = Map.fold (fun acc k v -> Map.add k (StaticEval.normalizeStatic v) acc) env.StaticValues crossModuleStaticSeed }
-    let declsForStaticResolution = seedImportedStaticsIntoDecls crossModuleStaticSeed modul.Decls
-    let mutable moduleStatics : StaticEval.StaticEnv option = None
+    // One that carries a unit is not spliced (a literal has none): the fold reads
+    // it by name, with it (G770).
+    let quantitySeed, literalSeed = crossModuleStaticSeed |> Map.partition (fun _ v -> StaticEval.carriesUnit v)
+    let declsForStaticResolution = seedImportedStaticsIntoDecls literalSeed modul.Decls
+    let importedUnits =
+        StaticEval.importedEntries true (fun m -> Map.tryFind m env.ModuleExports |> Option.map _.Units) modul.Decls
+        |> Map.fold (fun m n u -> Map.add n u m) env.Units
+    let importedAliases = StaticEval.importedEntries true (fun m -> Map.tryFind m env.ModuleExports |> Option.map _.Aliases) modul.Decls
+    // A static that did not fold may read a TYPE (`rank(xs)`, a static function that
+    // asks no more of a run-time argument), which is known when its declaration is
+    // checked: it waits for that (`TypeStatics`), and is reported there if it still
+    // does not fold. (formalism 5.4; gap G864)
+    let unsettled = System.Collections.Generic.Dictionary<Span, StaticEval.StaticFailure>()
+    let notFolded (env: TypeEnv) (f: StaticEval.StaticFailure) =
+        let msg =
+            $"""`let static {(f.Names |> String.concat ", ")}` does not evaluate at compile time: {f.Reason.TrimEnd '.'}. `let static` asserts a compile-time value -- use plain `let` for values computed at runtime."""
+        locateError f.Span env (StaticEvalErr msg)
+    let importedTypeStatics =
+        StaticEval.importedEntries false (fun m -> Map.tryFind m env.ModuleExports |> Option.map _.TypeStatics) modul.Decls
+    let env = { env with TypeStatics = importedTypeStatics |> Map.fold (fun m n s -> Map.add n s m) env.TypeStatics }
+    let mutable statics = StaticEval.emptyStaticEnv ()
+    // What the imports bring to the fold: units, aliases, the statics whose value
+    // carries a unit, and the static functions, each with the statics of its own
+    // module (G617).
+    let importedStatics : StaticEval.StaticEnv =
+        { importedStaticFunctions env modul.Decls with Units = importedUnits; Aliases = importedAliases; Quantities = quantitySeed }
     let env, staticAssertErrors =
-        match StaticEval.resolveStaticsWith (importedStaticFunctions env modul.Decls) declsForStaticResolution with
+        match StaticEval.resolveStaticsWith importedStatics declsForStaticResolution with
         | Ok (se, failures) ->
-            moduleStatics <- Some se
             staticWidths.Clear()
             for kv in se.Widths do staticWidths[kv.Key] <- kv.Value
-            let env' = { env with StaticValues = Map.fold (fun acc k v -> Map.add k v acc) env.StaticValues se.Values }
+            let env' = { env with StaticValues = Map.fold (fun acc k v -> Map.add k v acc) env.StaticValues se.Values
+                                  StaticQuantities = se.Quantities }
+            statics <- se
             let errs =
-                failures |> List.map (fun (f: StaticEval.StaticFailure) ->
+                failures |> List.choose (fun (f: StaticEval.StaticFailure) ->
                   match f.Misfit with
                   | Some (sp, msg) ->
                     // R19 / R28: a literal or a static value folding would
                     // narrow is reported where it stands (BL3020).
-                    locateError sp env' (ImplicitNumericMix msg)
+                    Some (locateError sp env' (ImplicitNumericMix msg))
                   | None ->
-                    let msg =
-                        $"""`let static {(f.Names |> String.concat ", ")}` does not evaluate at compile time: {f.Reason}. `let static` asserts a compile-time value -- use plain `let` for values computed at runtime."""
-                    locateError f.Span env' (StaticEvalErr msg))
-            env', errs
+                    unsettled[f.Span] <- f
+                    None)
+            let waiting = unsettled.Values |> Seq.collect _.Names |> Seq.fold (fun m n -> Map.add n false m) env'.TypeStatics
+            { env' with TypeStatics = waiting }, errs
         | Error msg ->
             let span =
                 modul.Decls
@@ -2247,9 +2283,60 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
                 let varId = e.Shared.Builder.FreshId()
                 let e' = bindVarSimple name varId (e.Shared.Subst.Fresh()) e
                 { e' with ForwardStatics = Map.add name varId e'.ForwardStatics }
-            | _ -> e) { env with ForwardStatics = Map.empty }
-    
-    let mutable currentEnv = preEnv
+            // (a signature that names a static still to be settled: its placeholder is as open as an unwritten one)
+            | _ -> e) { env with TypeStatics = Map.empty; ForwardStatics = Map.empty }
+    env.Shared.StaticTypeReads <- Some Blade.TypeCheckInfer.staticTypeReader
+
+    let mutable currentEnv = { preEnv with TypeStatics = env.TypeStatics }
+    let mutable staticErrors = staticAssertErrors
+    // The statics as the fold reads them: an imported one is its value.
+    let foldedDecls =
+        declsForStaticResolution |> List.choose (fun d -> match d.Value with DeclStatic b -> Some (d.Span, b) | _ -> None) |> dict
+    // Settle a waiting static at its declaration. The value stands only if the
+    // declaration checks as the same plain `let` would.
+    let settle (at: Span) (envAt: TypeEnv) : TypeError option =
+        match unsettled.TryGetValue at with
+        | false, _ -> None
+        | true, waiting ->
+            unsettled.Remove at |> ignore
+            let binding = foldedDecls[at]
+            let ahead = unsettled.Values |> Seq.collect _.Names |> Set.ofSeq
+            let known = { statics with TypeReads = Some (Blade.TypeCheckInfer.staticTypeReader envAt); Unsettled = ahead }
+            let settledAs (value: bool option) =
+                currentEnv <- { currentEnv with
+                                  TypeStatics = waiting.Names |> List.fold (fun m n -> match value with Some v -> Map.add n v m | None -> Map.remove n m) currentEnv.TypeStatics }
+            match StaticEval.settleStatic known binding at with
+            | Error f ->
+                settledAs None
+                // (the type reads stamp expression spans; the refusal is the declaration's)
+                resetCurrentStmtSpan ()
+                staticErrors <-
+                    staticErrors @ [ (match f.Misfit with
+                                      | Some (sp, msg) -> locateError sp envAt (ImplicitNumericMix msg)
+                                      | None -> notFolded envAt f) ]
+                None
+            | Ok folded ->
+                statics <- { folded with TypeReads = None; Unsettled = Set.empty }
+                for n in waiting.Names do
+                    match Map.tryFind n folded.Widths with
+                    | Some w -> staticWidths[n] <- w
+                    | None -> staticWidths.Remove n |> ignore
+                let ofThese (table: Map<string, StaticEval.StaticValue>) (into: Map<string, StaticEval.StaticValue>) =
+                    waiting.Names |> List.fold (fun m n -> match Map.tryFind n table with Some v -> Map.add n v m | None -> m) into
+                let clash =
+                    let undo = Blade.TypeCheckInfer.trialRestorePoint envAt
+                    let judged = try Blade.TypeCheckInfer.inferLetBindingValue envAt binding with TypeErrorRaised (te, _) -> Error te
+                    undo ()
+                    match judged with
+                    // a static-only builtin has no run-time binding
+                    | Error (UnboundVariable n) when (StaticEval.knownBuiltinNames ()).Contains n -> None
+                    | Error te -> Some te
+                    | Ok _ -> None
+                currentEnv <- { currentEnv with
+                                  StaticValues = ofThese folded.Values currentEnv.StaticValues
+                                  StaticQuantities = ofThese folded.Quantities currentEnv.StaticQuantities }
+                settledAs (Some true)
+                clash
     let mutable decls = []
     let mutable errors = []
     // Module-scope names already declared, first span each (BL2009), one
@@ -2335,13 +2422,13 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
                 declaredUnits <- table
                 err
             | _ -> None
+        // What is reported from here to checkDecl's own reset (a duplicate, a
+        // mixed inline EnumIdx, a static settled at its declaration) is this
+        // declaration's: without this reset, locateError's precision order
+        // picks the PREVIOUS declaration's expression span.
+        resetCurrentStmtSpan ()
         match duplicateOf with
         | Some dupErr ->
-            // The duplicate decl skips checkDecl, whose per-decl reset would
-            // otherwise clear the PREVIOUS decl's expression span -- without
-            // this, locateError's precision order picks that stale span and
-            // the refusal points into the FIRST declaration's body.
-            resetCurrentStmtSpan ()
             let ce = locateError d.Span currentEnv dupErr
             errors <- ce :: errors
         | None ->
@@ -2352,8 +2439,9 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
         // "two"]> like ...> = ...`. Each finding becomes an error attached to
         // the decl's span.
         let mixedFindings = collectMixedEnumIdxInDecl d.Value
-        for _ in mixedFindings do
-            let err = IndexTypeErr "Inline EnumIdx<[...]> has mixed value kinds (integer and string literals in the same list). The runtime backing must be one or the other (int64_t or std::string)."
+        for values in mixedFindings do
+            let problem = enumValuesProblem values |> Option.defaultValue "mixed values"
+            let err = IndexTypeErr $"inline EnumIdx<[...]>: {problem}. {enumValuesRule}"
             let ce = locateError d.Span currentEnv err
             errors <- ce :: errors
 
@@ -2371,6 +2459,7 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
             | DeclImpl impl -> $"in impl for '{Blade.StructIdxFence.typeExprLabel impl.ForType}'"
             | DeclImport (qn, _) -> $"""in import '{(String.concat "." qn)}'"""
             | DeclUnit u -> $"in unit '{u.Name}'"
+        let settleClash = settle d.Span (pushContext declName currentEnv)
         let envWithCtx = pushContext declName currentEnv
         // A module ring's replay sweep re-checks its recursion's step: the
         // warnings it raises are x's own, already reported (rollback).
@@ -2388,6 +2477,9 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
         // A user error the type lowering found where it has no error channel
         // (TypeEnv.TypeErrorRaised) is this declaration's error like any other.
         let declResult, raisedCode =
+            match settleClash with
+            | Some te -> Error te, None
+            | None ->
             try checkDecl envWithCtx d.Value, None
             with TypeErrorRaised (te, code) -> Error te, code
         restoreWarnings ()
@@ -2423,17 +2515,22 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
                 let varId = currentEnv.Shared.Builder.FreshId()
                 currentEnv <- bindVarSimple n varId (currentEnv.Shared.Subst.Fresh()) currentEnv
 
-    // What an importer's calls of this module's static functions read (G617).
-    moduleStatics |> Option.iter (fun statics ->
-        for d in modul.Decls do
-            match d.Value with
-            | DeclFunction fd when fd.IsStatic -> env.Shared.StaticHomes[fd] <- statics
-            | _ -> ())
+    // What an importer's calls of this module's static functions read (G617): the
+    // statics as they stand at the module's end, those settled at their declarations
+    // included, and the types of THIS module's names.
+    let home : StaticEval.StaticEnv = { statics with TypeReads = Some (Blade.TypeCheckInfer.staticTypeReader currentEnv) }
+    for d in modul.Decls do
+        match d.Value with
+        | DeclFunction fd when fd.IsStatic -> env.Shared.StaticHomes[fd] <- home
+        | _ -> ()
     // (Instances made while this module was checked are this module's to emit.)
     let variants = List.ofSeq currentEnv.Shared.ArrowVariantDecls
     currentEnv.Shared.ArrowVariantDecls.Clear()
+    // (one whose declaration was not checked, a duplicate's)
+    resetCurrentStmtSpan ()
+    for f in unsettled.Values do staticErrors <- staticErrors @ [ notFolded currentEnv f ]
     { Module = modul; Env = currentEnv; Decls = List.rev decls; Variants = variants
-      StaticErrors = staticAssertErrors; Errors = List.rev errors
+      StaticErrors = staticErrors; Errors = List.rev errors
       NeverWritten = env.Shared.StoredAliasNeverWritten.Value }
 
 /// The types the whole program decided, once every module is checked: what is
@@ -2481,6 +2578,17 @@ let private settleOpenTypes (modules: CheckedModule list) : CheckedModule list =
     // re-targeted at its declaration's array instance (retargetArrowCalls),
     // over each module's declarations and every instance made meanwhile --
     // whose own bodies may hold such calls.
+    // (The axis records of declared parameters: a use of a declaration names none.)
+    let declaredAxes = System.Collections.Generic.HashSet<IRId>()
+    for m in modules do
+        for d in m.Decls do
+            match d with
+            | TDeclFunction f ->
+                for p in f.Params do
+                    match IR.stripUnits (m.Env.Shared.Subst.Resolve p.Type) with
+                    | ArrayElem at -> for ix in at.IndexTypes do declaredAxes.Add ix.Id |> ignore
+                    | _ -> ()
+            | _ -> ()
     let modules =
         modules |> List.map (fun m ->
             if not m.Errors.IsEmpty then m
@@ -2495,8 +2603,9 @@ let private settleOpenTypes (modules: CheckedModule list) : CheckedModule list =
                         | TDeclFunction f when walked.Add f.FuncId -> Some f.Body
                         | _ -> None)
                     |> List.ofSeq
+                let topBindings = m.Decls |> List.choose (function TDeclLet b -> Some b | _ -> None)
                 let rec settle (roots: TypedExpr list) (fuel: int) =
-                    found.AddRange (retargetArrowCalls m.Env roots)
+                    found.AddRange (retargetArrowCalls m.Env declaredAxes topBindings roots)
                     let fresh = bodiesOf m.Env.Shared.ArrowVariantDecls
                     if not fresh.IsEmpty && fuel > 0 then settle fresh (fuel - 1)
                 // Every instance made so far is walked from the module's
@@ -2615,7 +2724,6 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
                        | _ -> None
                    EnumLabels = textEnumLabelsOfTag currentEnv
                    EnumKeys = fun tag -> intEnumKeysOfTag currentEnv tag
-                   KeyedAxes = fun ix -> Blade.TypeLower.keyedEnumAxes currentEnv ix
                    IndexExtent = fun tag ->
                        match Map.tryFind tag currentEnv.TypeDefs with
                        | Some (TDIIndexType (_, idx, _)) when idx.IxKind = IxKPlain && idx.Symmetry = SymNone ->
@@ -2632,13 +2740,13 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
                                 (match lookupVar name currentEnv with
                                  | Some vi ->
                                      (match currentEnv.Shared.Subst.Resolve vi.Type |> IR.stripUnits with
-                                      | IRTScalar (ETInt64 | ETInt32) as t -> Some (name, vi.VarId, t)
+                                      | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) as t -> Some (name, vi.VarId, t)
                                       | _ -> None)
                                  | None -> None)
                             | _ -> None)
                        | _ -> None }
         // (read under the context above: a compound range's coordinates are
-        // named by its KeyedAxes)
+        // named by the axes in its record, IR.coordinateTags)
         subscriptGuardCtx.Value |> Option.iter (fun ctx ->
             ctx.LabelOrdinals.UnionWith (labelOrdinalParams isLabelType assignedVars typedModule))
         try zonkModule currentEnv.Shared.Subst typedModule
@@ -2899,6 +3007,12 @@ let checkProgram (written: System.Collections.Generic.HashSet<string>) (program:
                 finalEnv.VariantTags |> Map.filter (fun k _ ->
                     Blade.Types.TypeOrigins.isQualified k || (not (k.Contains(".")) && not (isCtorScopeKey k)))
             TypeNames = finalEnv.LocalTypeNames
+            Aliases =
+                finalEnv.LocalTypeNames |> Map.toList
+                |> List.choose (fun (source, ident) ->
+                    Map.tryFind ident finalEnv.SurfaceAliases
+                    |> Option.map (fun body -> (source, Blade.TypeCheckInfer.portableAlias finalEnv body)))
+                |> Map.ofList
             CtorNames = finalEnv.LocalCtorNames
             Units = finalEnv.Units |> Map.filter (fun k _ -> not (k.Contains "."))
             SurfaceAliases = typeTexts.Aliases
@@ -2906,6 +3020,7 @@ let checkProgram (written: System.Collections.Generic.HashSet<string>) (program:
             HomeReads = typeTexts.Reads
             StaticFunctions = finalEnv.StaticFunctions |> Map.filter (fun k _ -> not (k.Contains(".")))
             StaticValues = finalEnv.StaticValues |> Map.filter (fun k _ -> not (k.Contains(".")))
+            TypeStatics = finalEnv.TypeStatics |> Map.filter (fun k _ -> not (k.Contains(".")))
         }
         moduleExports <- Map.add moduleName export moduleExports
     let finished = settleOpenTypes (List.rev modules) |> List.map finishModule

@@ -1,0 +1,24 @@
+// TEST: A Compound Over Text Labels, And A Halo Over A Compound's Labels
+// Gap G753, the String half: `B("b")` was refused and the range walk handed out positions.
+// A halo window over a compound reads the neighbour's label.
+type P = EnumIdx<["a", "b", "c"]>
+type R = EnumIdx<[3, 1, 2]>
+let v: Array<Int64 like P> = [10, 20, 40]
+let m = mask(v, lambda(x) -> x > 10)
+let B = compound(v, m)
+let b = B("b")
+let s = "c"
+let c = B(s)
+let cells = method_for(range<CompoundIdx<m>>) <@> lambda(p) -> v(p) |> compute
+let names = method_for(range<CompoundIdx<m>>) <@> lambda(p) -> p |> compute
+let all_cells = mask(v, lambda(x) -> x > 0)
+let next = method_for(halo<CompoundIdx<all_cells>, [-1, 1]>) <@> lambda(w) -> v(w(-1)) * 1000 + v(w(1)) |> compute
+let q: Array<Int64 like R> = [10, 20, 40]
+let mq = mask(q, lambda(x) -> x > 0)
+let labels = method_for(halo<CompoundIdx<mq>, [-1, 1]>) <@> lambda(w) -> Int64(w(-1)) * 1000 + q(w(1)) + Int64(w(0)) |> compute
+// EXPECT: b = 20
+// EXPECT: c = 40
+// EXPECT: cells = [20, 40]
+// EXPECT: names = ["b", "c"]
+// EXPECT: next = [10040]
+// EXPECT: labels = [3041]

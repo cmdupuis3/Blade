@@ -230,6 +230,17 @@ and castOfLiteralOnly (env: TypeEnv) (span: Span) (target: ElemType) (tArg: Type
         nest tArg
 
 and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr) (tR: TypedExpr) (lRes: IRType) (rRes: IRType) (isZipOp: bool) : TypeResult<TypedExpr> =
+    // An exponent is a PURE NUMBER, and so is a base under an exponent that is no
+    // literal integer (pureNumberOperand; G773).
+    let resolved (t: TypedExpr) = env.Shared.Subst.Resolve t.Type
+    match op, IR.getUnits lRes, IR.getUnits rRes with
+    | OpCaret, lu, ru when (lu.IsSome || ru.IsSome) ->
+        pureNumberOperand env "the exponent of ^" ru tR |> Result.bind (fun tR ->
+        (if (staticPowExponent tR).IsSome then Ok tL else pureNumberOperand env "the base of ^" lu tL) |> Result.bind (fun tL ->
+        inferArithScalarAt env mode op tL tR (resolved tL) (resolved tR) isZipOp))
+    | _ -> inferArithScalarAt env mode op tL tR lRes rRes isZipOp
+
+and private inferArithScalarAt (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr) (tR: TypedExpr) (lRes: IRType) (rRes: IRType) (isZipOp: bool) : TypeResult<TypedExpr> =
     // (Literal width adaptation -- `a32 * 1.0` stays Float32, `i32 + 1`
     // is Int32 -- happened above, adaptLiteralOperands, in both
     // directions; this site also serves the array/scalar broadcast arm
@@ -259,7 +270,7 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
         if (literalOnlyElem env.Shared.Subst te).IsSome || (IR.getUnits (env.Shared.Subst.Resolve te.Type)).IsSome then None
         else
             match env.Shared.Subst.Resolve te.Type with
-            | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as t -> Some t
+            | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) as t -> Some t
             | _ -> None
     if mode = Elementwise && (match op with OpAdd | OpSub | OpMul | OpDiv | OpMod -> true | _ -> false) then
         // Two open PARAMETERS of one lambda have ONE RANK, as the two
@@ -314,10 +325,10 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
         // as the base, so the exponent must not promote it.
         let concreteElem (t: IRType) =
             match IR.stripUnits (env.Shared.Subst.Resolve t) with
-            | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 as et) -> Some et
+            | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 as et) -> Some et
             | ArrayElem arr ->
                 (match IR.stripUnits (env.Shared.Subst.Resolve arr.ElemType) with
-                 | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 as et) -> Some et
+                 | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 as et) -> Some et
                  | _ -> None)
             | _ -> None
         match env.CurrentGenericObligations with
@@ -558,7 +569,7 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
         let natural =
             match op with
             | _ when openUnits.IsSome -> None
-            | OpAdd | OpSub -> IR.getUnits (env.Shared.Subst.Resolve resTy)
+            | OpAdd | OpSub | OpMod -> IR.getUnits (env.Shared.Subst.Resolve resTy)
             | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe ->
                 IR.getUnits (env.Shared.Subst.Resolve tL.Type)
             | _ -> None
@@ -577,7 +588,7 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
         | Some dst ->
             let ctx =
                 match op with
-                | OpAdd -> "addition" | OpSub -> "subtraction"
+                | OpAdd -> "addition" | OpSub -> "subtraction" | OpMod -> "remainder"
                 | _ -> "comparison"
             // The result now carries the magnitude actually computed
             // in, which is `dst` whenever an annotation redirected
@@ -585,7 +596,7 @@ and inferArithScalar (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL: TypedExpr
             // hours value as days. Comparisons keep resTy (Bool).
             let resTy' =
                 match op, env.Shared.Subst.Resolve resTy with
-                | (OpAdd | OpSub), IRTUnitAnnotated (inner, _) -> IRTUnitAnnotated (inner, dst)
+                | (OpAdd | OpSub | OpMod), IRTUnitAnnotated (inner, _) -> IRTUnitAnnotated (inner, dst)
                 | _ -> resTy
             convertScaleTo env ctx dst tL |> Result.bind (fun tL' ->
             convertScaleTo env ctx dst tR |> Result.map (fun tR' ->
@@ -820,7 +831,7 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
                 | IRTScalar (ETFloat64 | ETFloat32 as et) -> Some et
                 // (not `^`: its integer exponent is legal with
                 // any base -- powpoly's GOPowExponent judges it)
-                | IRTScalar (ETInt64 | ETInt32 as et) when op <> OpCaret -> Some et
+                | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64 as et) when op <> OpCaret -> Some et
                 | _ -> None
             let isFloatLit (te: TypedExpr) = isNumericLiteralOperand te
             // A literal also follows an open scalar element or arrow-result
@@ -976,14 +987,16 @@ and arithResultType (env: TypeEnv) (resTy0: IRType) (op: BinOp) (mode: BinOpMode
 /// everything else (&&, ||, ...) drops units.
 and unitRulesForOp (op: BinOp) (lUnits: UnitSig option) (rUnits: UnitSig option) : TypeResult<UnitSig option> =
     match op with
-    | OpAdd | OpSub ->
+    // (a remainder is what is left of its LEFT operand, in the same unit: 7 m % 3 m
+    // is 1 m, and 7 m % 3 s is nothing; G840)
+    | OpAdd | OpSub | OpMod ->
         match lUnits, rUnits with
         | Some lu, Some ru ->
             // unitCompatible also demands NOMINAL agreement (same quantity,
             // or one side structural); unitJoin keeps whichever nominal is
             // present, so `speed + m/s-value` stays `speed`.
             if unitCompatible lu ru then Ok (Some (unitJoin lu ru))
-            else Error (UnitMismatch ((if op = OpAdd then "addition" else "subtraction"), ppUnitSig lu, ppUnitSig ru))
+            else Error (UnitMismatch ((match op with OpAdd -> "addition" | OpSub -> "subtraction" | _ -> "remainder"), ppUnitSig lu, ppUnitSig ru))
         | Some u, None | None, Some u -> Ok (Some u)
         | None, None -> Ok None
     | OpMul ->
@@ -994,7 +1007,7 @@ and unitRulesForOp (op: BinOp) (lUnits: UnitSig option) (rUnits: UnitSig option)
         | Some lu, Some ru -> Ok (Some (unitMul lu ru))
         | Some u, None | None, Some u -> Ok (Some { u with Nominal = None })
         | None, None -> Ok None
-    | OpDiv | OpMod ->
+    | OpDiv ->
         match lUnits, rUnits with
         | Some lu, Some ru -> Ok (Some (unitDiv lu ru))
         | Some u, None -> Ok (Some { u with Nominal = None })
@@ -1089,6 +1102,11 @@ and unitRulesForCaret (lUnits: UnitSig option) (rUnits: UnitSig option) (powExp:
         Error (UnitMismatch ("exponent of ^ (an exponent must be dimensionless)", "dimensionless", ppUnitSig ru))
     | None ->
         match dimensioned lUnits, powExp with
+        // A pure number with a magnitude (a percentage) has a magnitude after a
+        // whole power too; under any other exponent its caller converted it
+        // (pureNumberOperand).
+        | None, Some n when (match lUnits with Some s -> not (unitSameScale s unitDimensionless) | None -> false) ->
+            Ok (lUnits |> Option.map (fun lu -> unitPow lu n))
         | None, _ -> Ok None
         | Some lu, Some n -> Ok (Some (unitPow lu n))
         | Some lu, None ->
@@ -1120,8 +1138,14 @@ and unitRulesForOpWith (op: BinOp) (lUnits: UnitSig option) (rUnits: UnitSig opt
 and unitRulesForArrayOp (context: string) (op: BinOp) (lu: UnitSig option) (ru: UnitSig option) (rExpr: TypedExpr option) : TypeResult<UnitSig option> =
     let scaleGuard =
         match op, lu, ru with
-        | (OpAdd | OpSub | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some a, Some b
+        | (OpAdd | OpSub | OpMod | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some a, Some b
                 when unitCompatible a b -> requireSameScale context a b
+        // An operand that must be a PURE number cannot be converted here either.
+        | OpCaret, _, Some b when isScaledNumber b -> requireSameScale context unitDimensionless b
+        | OpCaret, Some a, _ when isScaledNumber a && (rExpr |> Option.bind staticPowExponent).IsNone ->
+            requireSameScale context unitDimensionless a
+        | OpMath2 name, Some s, _ | OpMath2 name, _, Some s when name <> "atan2" && isScaledNumber s ->
+            requireSameScale context unitDimensionless s
         | _ -> Ok ()
     scaleGuard |> Result.bind (fun () -> unitRulesForOpWith op lu ru rExpr)
 
@@ -1166,11 +1190,12 @@ and convertScaleTo (env: TypeEnv) (context: string) (dst: UnitSig) (t: TypedExpr
                 context (ppUnitSig src) (ppUnitSig dst) (ppUnitScale (unitConversionFactor src dst))))
     | Some src when unitCompatible src dst && not (unitSameScale src dst) ->
         let factor = unitConversionFactor src dst
-        let scaled et lit =
-            Ok (mkTyped (TExprBinOp (Elementwise, OpMul, t, mkTyped (TExprLit lit) (IRTScalar et)))
+        let scaledAs litEt et lit =
+            Ok (mkTyped (TExprBinOp (Elementwise, OpMul, t, mkTyped (TExprLit lit) (IRTScalar litEt)))
                         (IRTUnitAnnotated (IRTScalar et, dst)))
+        let scaled et lit = scaledAs et et lit
         match IR.stripUnits resolved with
-        | IRTScalar ((ETInt32 | ETInt64) as et) ->
+        | IRTScalar ((ETInt32 | ETInt64 | ETNat32 | ETNat64) as et) ->
             let exact =
                 factor.Den.IsOne && Map.isEmpty factor.Consts
                 && abs factor.Num <= bigint System.Int64.MaxValue
@@ -1180,10 +1205,36 @@ and convertScaleTo (env: TypeEnv) (context: string) (dst: UnitSig) (t: TypedExpr
                         "converting %s to %s in %s would scale an integer by %s, which is not a whole number; use a float element type, or annotate the result as %s"
                         (ppUnitSig src) (ppUnitSig dst) context (ppUnitScale factor) (ppUnitSig src)))
         | IRTScalar ((ETFloat32 | ETFloat64) as et) -> scaled et (LitFloat (scaleToFloat factor))
+        // A complex value is scaled by a real factor of its component width.
+        | IRTScalar (ETComplex64 as et) -> scaledAs ETFloat32 et (LitFloat (scaleToFloat factor))
+        | IRTScalar (ETComplex128 as et) -> scaledAs ETFloat64 et (LitFloat (scaleToFloat factor))
         | other ->
             Error (UnitMagnitudeErr (sprintf
                     "%s relates %s and %s, which differ by the factor %s, but a %s value cannot carry a unit conversion"
                     context (ppUnitSig src) (ppUnitSig dst) (ppUnitScale factor) (IRPrint.ppIRType other)))
+    | _ -> Ok t
+
+/// A dimensionless signature with a magnitude: km / meter, percent, degree.
+and isScaledNumber (s: UnitSig) : bool =
+    (unitNormalize s).Dims.IsEmpty && not (unitSameScale s unitDimensionless)
+
+/// The operand of a function that is defined on PURE NUMBERS (`exp`, `sin`,
+/// `floor`, an exponent, ...): a dimensionless value that carries a magnitude --
+/// km / meter, a percentage, an angle in degrees -- is converted to magnitude 1
+/// (formalism 2.4; G773). A dimensioned one is left for the caller's rule to
+/// refuse. `u` is the value's signature, which its type may not carry yet.
+and pureNumberOperand (env: TypeEnv) (context: string) (u: UnitSig option) (t: TypedExpr) : TypeResult<TypedExpr> =
+    match u with
+    | Some s when isScaledNumber s ->
+        let bare = IR.stripUnits (env.Shared.Subst.Resolve t.Type)
+        let at (et: IRType) = IRTUnitAnnotated (et, { s with Nominal = None })
+        // An integer has no fractional factor to scale by, and these functions
+        // read it as a Float64 anyway.
+        let t =
+            match bare with
+            | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> mkTyped (TExprUnaryOp (OpCast "Float64", { t with Type = at bare })) (at (IRTScalar ETFloat64))
+            | _ -> { t with Type = at bare }
+        convertScaleTo env context unitDimensionless t
     | _ -> Ok t
 
 /// Reject a magnitude difference at a seam that does NOT yet insert a
@@ -1476,7 +1527,7 @@ and kernelBodyUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (e: TypedE
             when recordUnitDemand a b -> Ok None
         // Two scales of one unit: the settled body converts the right operand
         // (TypeCheckUnitSettle), which a differentiated body cannot.
-        | Ok _, (OpAdd | OpSub | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some a, Some b
+        | Ok _, (OpAdd | OpSub | OpMod | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some a, Some b
             when unitCompatible a b && not (unitSameScale a b) && Blade.Constraints.inAdBody () ->
             requireSameScale "an operator inside a differentiated body" a b |> Result.map (fun () -> None)
         | res, _, _, _ -> res))
@@ -1631,7 +1682,14 @@ and argumentUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (args: Typed
 and callUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (f: TypedExpr) (args: TypedExpr list) (argUnits: UnitSig option list) : TypeResult<UnitSig option> =
     argumentsMeet env f argUnits |> Result.bind (fun () ->
     match (stageFunction env f).Kind with
-    | TExprLambda info when info.Params.Length = args.Length -> kernelUnitsAt env bound f argUnits
+    | TExprLambda info when info.Params.Length = args.Length ->
+        // (a NAMED one that is called converts nothing: its demands are judged as at
+        // any call of it, before its body is walked)
+        let judged =
+            match f.Kind with
+            | TExprVar (name, _, _) -> unitSchemeOf env f |> Option.map (fun scheme -> unitSchemeAt name scheme argUnits) |> Option.defaultValue (Ok None)
+            | _ -> Ok None
+        judged |> Result.bind (fun _ -> kernelUnitsAt env bound f argUnits)
     | _ ->
     let name = match f.Kind with TExprVar (n, _, _) -> n | _ -> "the function"
     match unitSchemeOf env f |> Option.map (fun scheme -> unitSchemeAt name scheme argUnits) with
@@ -1681,6 +1739,31 @@ and kernelUnitsAt (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (f: TypedExp
         kernelBodyUnits env (List.fold2 (fun m (p: TypedParam) u -> Map.add p.VarId u m) bound info.Params given) info.Body
     | TExprLambda _ | TExprSection _ -> Ok None
     | _ -> if f.Kind.IsTExprVar then callUnits env bound f [] given else Ok None
+
+/// The units of the members of a TUPLE a kernel returns, each walked as if it were
+/// the body's value: None for a body that ends in no written tuple. A clash inside
+/// a member is the settle pass's to refuse; the member claims nothing here.
+and kernelTupleUnits (env: TypeEnv) (bound: Map<IRId, UnitSig option>) (body: TypedExpr) : UnitSig option list option =
+    let rec width (e: TypedExpr) =
+        match e.Kind with
+        | TExprTuple parts -> Some parts.Length
+        | TExprBlock (_, Some last) | TExprLet (_, _, _, last) | TExprIf (_, last, _) -> width last
+        | _ -> None
+    let rec member' (i: int) (e: TypedExpr) : TypedExpr option =
+        match e.Kind with
+        | TExprTuple parts -> List.tryItem i parts
+        | TExprBlock (stmts, Some last) -> member' i last |> Option.map (fun m -> { m with Kind = TExprBlock (stmts, Some m) })
+        | TExprLet (n, id, v, last) -> member' i last |> Option.map (fun m -> { m with Kind = TExprLet (n, id, v, m) })
+        | TExprIf (c, a, b) ->
+            (match member' i a, member' i b with
+             | Some a, Some b -> Some { a with Kind = TExprIf (c, a, b) }
+             | _ -> None)
+        | _ -> None
+    width body |> Option.map (fun n ->
+        List.init n (fun i ->
+            match member' i body |> Option.map (kernelBodyUnits env bound) with
+            | Some (Ok u) -> u
+            | _ -> None))
 
 /// Derive, ONCE per generic function or lambda, what its body does with the units of
 /// its arguments (UnitScheme): the record every call instantiates (unitSchemeAt).
@@ -2049,7 +2132,7 @@ Bool) and combine the results, or compare tuples of scalars.")
         let isIndexType (t: IRType) = t.IsIRTIdxTagged
         let isIntegerScalar (t: IRType) =
             match t with
-            | IRTScalar (ETInt32 | ETInt64) -> true
+            | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
             | _ -> false
         let indexTypeName t =
             match t with

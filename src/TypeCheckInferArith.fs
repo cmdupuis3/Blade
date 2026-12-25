@@ -197,7 +197,7 @@ and inferArithBinOp ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEnv
             | TExprZero, IRTInfer zid ->
                 let numericOrBool (t: IRType) =
                     match t with
-                    | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 | ETBool) -> true
+                    | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 | ETBool) -> true
                     | _ -> false
                 let rank0Generic (t: IRType) =
                     match t with
@@ -661,6 +661,7 @@ and inferArithShapes ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (lR
                 | IRTScalar ETFloat32 -> Some TyFloat32
                 | IRTScalar ETInt64 -> Some TyInt64
                 | IRTScalar ETInt32 -> Some TyInt32
+                | IRTScalar (ETNat32 | ETNat64 as et) -> typeExprOfElem et
                 | IRTScalar ETBool -> Some TyBool
                 | IRTScalar ETComplex64 -> Some TyComplex64
                 | IRTScalar ETComplex128 -> Some TyComplex128
@@ -846,7 +847,8 @@ and inferBinaryIntrinsic ({ InferEntries.InferExpr = inferExpr } as ie) (env: Ty
             match t with
             | ArrayElem at -> IR.getUnits at.ElemType
             | other -> IR.getUnits other
-        unitRulesForArrayOp $"{name} arguments" (OpMath2 name) (opUnits rA) (opUnits rB) None
+        (if isArr rA || isArr rB then unitRulesForArrayOp $"{name} arguments" (OpMath2 name) (opUnits rA) (opUnits rB) None
+         else unitRulesForOp (OpMath2 name) (opUnits rA) (opUnits rB))
         |> Result.bind (fun _ ->
             if isArr rA || isArr rB then
                 // The kernel parameters take a FLOAT32 array's element width
@@ -917,6 +919,13 @@ and inferBinaryIntrinsic ({ InferEntries.InferExpr = inferExpr } as ie) (env: Ty
                         | _ -> Ok ()
                     // Round 6: a literal-only operand takes the other's width.
                     let tA, tB = adaptLiteralOperands env (OpMath2 name) tA tB
+                    // log_base reads pure numbers; atan2 the ratio of two values
+                    // of one magnitude.
+                    let pureNumber (t: TypedExpr) =
+                        if name = "atan2" then Ok t
+                        else pureNumberOperand env $"{name}()" (opUnits (env.Shared.Subst.Resolve t.Type)) t
+                    pureNumber tA |> Result.bind (fun tA ->
+                    pureNumber tB |> Result.bind (fun tB ->
                     pin tA |> Result.bind (fun () ->
                     pin tB |> Result.map (fun () ->
                         // A float literal beside an open value parameter follows
@@ -939,5 +948,5 @@ and inferBinaryIntrinsic ({ InferEntries.InferExpr = inferExpr } as ie) (env: Ty
                                 | IRTScalar ETFloat32, IRTScalar ETFloat32 -> IRTScalar ETFloat32
                                 | _ -> IRTScalar ETFloat64
                         mkTyped (TExprBinOp (Elementwise, OpMath2 name, tA, tB)) resTy
-                        |> widenLiteralOnlyByValue env.Shared.Subst))
+                        |> widenLiteralOnlyByValue env.Shared.Subst))))
         )))

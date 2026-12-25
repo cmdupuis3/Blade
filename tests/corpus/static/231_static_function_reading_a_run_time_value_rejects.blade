@@ -1,0 +1,8 @@
+// TEST: a static function that reads the VALUE of a run-time argument (rejects)
+// Gap G864: the body needs more of its argument than the type says.
+// ERROR: BL4002
+// ERROR-CONTAINS: the value of 'n' is known only at run time
+static function next(n: Int64) -> Int64 = n + 1
+let ks: Array<Int64 like Idx<1>> = [5]
+let k = ks(0)
+let static q = next(k)

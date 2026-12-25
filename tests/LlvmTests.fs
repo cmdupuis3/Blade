@@ -575,7 +575,7 @@ type MemberHoistRoute =
 /// EQUAL (`memberHoistRouteCoverage`), so a new unlisted file fails too.
 let memberHoistRoutes : MemberHoistRoute list =
     let row cat test hosts compound refusal = { Category = cat; Test = test; Hosts = hosts; CompoundBuilds = compound; LlvmRefusal = refusal }
-    let compoundParam = Some "parameter 'a' of 'own_hit' has type Array<Int64 like Idx<?>> -- the llvm lane handles Int64/Int32/Float64/Float32/Bool/String scalars only"
+    let compoundParam = Some "parameter 'a' of 'own_hit' has type Array<Int64 like Idx<?>> -- the llvm lane handles Int64/Int32/Nat64/Nat32/Float64/Float32/Bool/String scalars only"
     // G185 (b), round 4 wave 6: a LITERAL set of at most 16 keys keeps the
     // as-written scan (no build): the rows whose sets are that small list no host
     [ row "sql-unique-contains" "Contains Present" [] 0 None
@@ -618,7 +618,9 @@ let memberHoistRoutes : MemberHoistRoute list =
       // the reviewer's third pass on lane i2 (T3): the searched array is a
       // snapshot of a name the value rebinds; a function rebinding a module
       // array is outside the LLVM lane
-      row "failure-contract" "A Membership Test Whose Value Rebinds The Array Searches The Array It Was Given" [] 0 (Some "a function rebinding a whole module-level array") ]
+      row "failure-contract" "A Membership Test Whose Value Rebinds The Array Searches The Array It Was Given" [] 0 (Some "a function rebinding a whole module-level array")
+      // G824: one bare top-level probe, no host; the lane has the unsigned types (G825) and no sort
+      row "numeric-widths" "Nat Arrays Kernels And Folds" [] 0 (Some "the IR node IRSort in array position -- no arm in the llvm lane") ]
 
 /// The table covers EXACTLY the corpus's contains programs: every non-reject
 /// file of every single-file corpus directory whose source calls `contains(`

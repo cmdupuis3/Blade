@@ -205,11 +205,55 @@ let private marchFlag () =
 let private fpContractFlag () =
     $" -ffp-contract={Knobs.fpContractMode ()}"
 
+/// The first line of `g++ --version`, "" when g++ does not answer. Memoized for the process, as `gppIdentity`
+/// (which reads it) is.
+let private gppVersionLine : Lazy<string> =
+    lazy (
+        try
+            let psi = ProcessStartInfo("g++", "--version")
+            psi.RedirectStandardOutput <- true
+            psi.RedirectStandardError <- true
+            psi.UseShellExecute <- false
+            psi.CreateNoWindow <- true
+            use proc = Blade.Nullness.startProcess psi
+            let out = Blade.Runtime.readToEndOffPool proc.StandardOutput
+            Blade.Runtime.readToEndOffPool proc.StandardError |> ignore
+            proc.WaitForExit(10000) |> ignore
+            match out.Result.Split('\n') |> Array.tryHead with
+            | Some l -> l.Trim()
+            | None -> ""
+        with _ -> "")
+
+/// The major version in a `g++ --version` line: the first dotted number outside the parentheses (the vendor's
+/// note, `(Ubuntu 14.2.0-4ubuntu2) 14.2.0`). None for a clang that answers to the name, or an unknown spelling.
+let internal gppMajorOf (versionLine: string) : int option =
+    if versionLine.Contains "clang" then None
+    else
+        let bare = System.Text.RegularExpressions.Regex.Replace(versionLine, @"\([^)]*\)", " ")
+        let m = System.Text.RegularExpressions.Regex.Match(bare, @"(?<![\w.])(\d+)\.\d+")
+        if m.Success then Some (int m.Groups[1].Value) else None
+
+/// THE g++ 15 / 16 PERMUTATION FAULT (gap G780; the account is in src/cpp/blade_portability.hpp, which turns the
+/// faulty pass off in the source, for programs compiled by hand). The same option on Blade's own command line covers
+/// the code of the standard headers that come before that pragma. For g++ 15 and later, no upper bound: no fixed
+/// release is known. BLADE_GCC_PERM_GUARD=off drops both guards.
+let internal permutationGuardFlagsFor (setting: string) (major: int option) : string =
+    match setting, major with
+    | ("off" | "0"), _ -> " -DBLADE_KEEP_FORWPROP"
+    | _, Some n when n >= 15 -> " -fno-tree-forwprop"
+    | _ -> ""
+
+/// `permutationGuardFlagsFor` of the g++ on PATH.
+let internal permutationGuardFlags () : string =
+    permutationGuardFlagsFor (Knobs.gccPermGuardMode ()) (gppMajorOf gppVersionLine.Value)
+
 /// Host-compiler optimization flags shared by every g++ invocation.
 /// Currently `-O3 -march=native -ffp-contract=fast -fno-math-errno
 /// -fno-trapping-math -fwrapv` by default (see the env vars above; the errno,
-/// trapping and wrapv flags are unconditional). Re-evaluated per call so harness env pins take effect.
-let optFlags () = "-O3" + marchFlag () + fpContractFlag () + " -fno-math-errno -fno-trapping-math -fwrapv"
+/// trapping and wrapv flags are unconditional), and the permutation guard on a
+/// g++ that needs it. Re-evaluated per call so harness env pins take effect.
+let optFlags () =
+    "-O3" + marchFlag () + fpContractFlag () + " -fno-math-errno -fno-trapping-math -fwrapv" + permutationGuardFlags ()
 
 // ---------------------------------------------------------------------------
 // The BLADE_LLVM lane's gates (docs/plans/plan-llvm-backend.md section 5).
@@ -806,23 +850,7 @@ let private gppIdentity : Lazy<string> =
                             let c = Path.Combine(d.Trim(), exeName)
                             if File.Exists c then Some c else None
                     with _ -> None)
-        let version =
-            try
-                let psi = ProcessStartInfo("g++", "--version")
-                psi.RedirectStandardOutput <- true
-                psi.RedirectStandardError <- true
-                psi.UseShellExecute <- false
-                psi.CreateNoWindow <- true
-                use proc = Blade.Nullness.startProcess psi
-                let out = Blade.Runtime.readToEndOffPool proc.StandardOutput
-                Blade.Runtime.readToEndOffPool proc.StandardError |> ignore
-                proc.WaitForExit(10000) |> ignore
-                let text = out.Result
-                match text.Split('\n') |> Array.tryHead with
-                | Some l -> l.Trim()
-                | None -> ""
-            with _ -> ""
-        $"""{(defaultArg resolved "g++")}|{version}""")
+        $"""{(defaultArg resolved "g++")}|{gppVersionLine.Value}""")
 
 /// What `-march=native` ACTUALLY SELECTED on this machine, hashed.
 ///
@@ -1857,6 +1885,89 @@ let internal llvmShimDefines () : string =
 /// Windows it is part of ucrt.
 let internal clangLibmArg = if Platforms.os = Platforms.Windows then "" else " -lm"
 
+/// What `-march=native` ACTUALLY SELECTED for one clang on this machine,
+/// hashed -- the LLVM lane's twin of `nativeTargetIdentity`, and missing from
+/// its key until the same failure found it. `llvmOptFlags` passes `-march=native`
+/// as TEXT, identical on every runner, while the vector ISA behind it is not:
+/// a binary built on an AVX-512 Xeon runner, cached, and restored onto one
+/// without AVX-512 dies at STATUS_ILLEGAL_INSTRUCTION (-1073741795) -- and
+/// only the programs whose hot loops vectorized with EVEX-only instructions
+/// do, so a few tests per night went red on a lane that "compiles and links"
+/// every time, because a cache hit is a file copy, not a compile.
+///
+/// Asks CLANG, not g++ (this lane runs with no g++ in the loop, and the two
+/// may not resolve `native` alike): `-###` prints the cc1 line without
+/// compiling, and only its `-target-cpu` / `-target-feature` tokens are kept,
+/// so the working directory and the input name the line also carries cannot
+/// perturb the key. One subprocess per clang path per run; empty on failure,
+/// the same choice `nativeTargetIdentity` makes.
+let private clangFacts =
+    System.Collections.Concurrent.ConcurrentDictionary<string, struct (string * int option)>()
+
+/// The major version in what clang prints about itself ("Ubuntu clang version
+/// 18.1.3 (1ubuntu1)" is 18), or None when it names none.
+let internal clangMajorIn (text: string) : int option =
+    let m = System.Text.RegularExpressions.Regex.Match(text, @"\bclang version (\d+)")
+    if m.Success then Some (int m.Groups[1].Value) else None
+
+/// The `-###` line's two answers: the native target's identity (above) and the
+/// compiler's major version, which clang prints ahead of it.
+let private clangFactsOf (clang: string) : struct (string * int option) =
+    clangFacts.GetOrAdd(clang, fun clang ->
+        try
+            let devNull = if Platforms.os = Platforms.Windows then "NUL" else "/dev/null"
+            let psi = ProcessStartInfo(clang, $"-### -march=native -x c -c - -o {devNull}")
+            psi.RedirectStandardInput <- true
+            psi.RedirectStandardOutput <- true
+            psi.RedirectStandardError <- true
+            psi.UseShellExecute <- false
+            psi.CreateNoWindow <- true
+            use proc = Blade.Nullness.startProcess psi
+            proc.StandardInput.Close()
+            Blade.Runtime.readToEndOffPool proc.StandardOutput |> ignore
+            let err = Blade.Runtime.readToEndOffPool proc.StandardError
+            proc.WaitForExit(10000) |> ignore
+            let tokens =
+                err.Result.Split([| ' '; '\t'; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                |> Array.map _.Trim('"')
+            let selected =
+                tokens
+                |> Array.pairwise
+                |> Array.choose (fun (flag, value) ->
+                    if flag = "-target-cpu" || flag = "-target-feature" then Some $"{flag} {value}" else None)
+            let identity =
+                if selected.Length = 0 then ""
+                else
+                    use sha = System.Security.Cryptography.SHA256.Create()
+                    sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(String.concat "\n" selected))
+                    |> Array.map _.ToString("x2")
+                    |> String.concat ""
+            struct (identity, clangMajorIn err.Result)
+        with _ -> struct ("", None))
+
+let private clangNativeTargetIdentity (clang: string) : string =
+    let struct (identity, _) = clangFactsOf clang
+    identity
+
+/// The first clang major version whose SLP vectorizer this lane trusts.
+let internal clangSlpTrustedFrom = 19
+
+/// The flag that keeps an OLDER clang's SLP vectorizer off the lane's code (gap
+/// G802, owner's ruling 2026-12-24): clang 18 compiles a licensed three-cell fold
+/// wrongly for AVX-512 (the third product of each sum is dropped, silently), and
+/// is right with the flag; 19.1.1 and 20.1.2 are right without it. Any target,
+/// and also a clang that does not say its version: the fault gives a wrong value
+/// and no sign of it. The loop vectorizer stays on.
+let internal clangSlpFlagFor (major: int option) : string =
+    match major with
+    | Some m when m >= clangSlpTrustedFrom -> ""
+    | _ -> " -fno-slp-vectorize"
+
+let internal clangSlpFlag (clang: string) : string =
+    let struct (_, major) = clangFactsOf clang
+    clangSlpFlagFor major
+
+
 /// Build the BLADE_LLVM lane's runtime shim into `outputDir`, returning the
 /// object to link and its IDENTITY (a hash of everything the `clang -c` reads
 /// or is told: the shim source text, the full flag/define string, and the
@@ -1878,7 +1989,7 @@ let internal buildLlvmShim (clang: string) (outputDir: string) : Result<string *
     if not (File.Exists src) then
         Error (BuildFailure.toolMissing "llvm shim" $"llvm shim source missing at {src} (EmitLlvm.deployShim should have written it)")
     else
-        let flags = "-c -O2" + llvmShimDefines ()
+        let flags = "-c -O2" + clangSlpFlag clang + llvmShimDefines ()
         let srcText = File.ReadAllText src
         // The headers the shim #includes from its own directory (deployed
         // beside it by EmitLlvm.deployShim): their text is part of what the
@@ -1920,56 +2031,6 @@ let internal buildLlvmShim (clang: string) (outputDir: string) : Result<string *
                     (try File.Delete tmp with _ -> ())
                     if File.Exists obj then Ok (obj, identity)
                     else Error (BuildFailure.fileStepFailed obj ex.Message $"llvm shim object could not be placed at {obj}: {ex.Message}")
-
-/// What `-march=native` ACTUALLY SELECTED for one clang on this machine,
-/// hashed -- the LLVM lane's twin of `nativeTargetIdentity`, and missing from
-/// its key until the same failure found it. `llvmOptFlags` passes `-march=native`
-/// as TEXT, identical on every runner, while the vector ISA behind it is not:
-/// a binary built on an AVX-512 Xeon runner, cached, and restored onto one
-/// without AVX-512 dies at STATUS_ILLEGAL_INSTRUCTION (-1073741795) -- and
-/// only the programs whose hot loops vectorized with EVEX-only instructions
-/// do, so a few tests per night went red on a lane that "compiles and links"
-/// every time, because a cache hit is a file copy, not a compile.
-///
-/// Asks CLANG, not g++ (this lane runs with no g++ in the loop, and the two
-/// may not resolve `native` alike): `-###` prints the cc1 line without
-/// compiling, and only its `-target-cpu` / `-target-feature` tokens are kept,
-/// so the working directory and the input name the line also carries cannot
-/// perturb the key. One subprocess per clang path per run; empty on failure,
-/// the same choice `nativeTargetIdentity` makes.
-let private clangNativeTargetIdentities =
-    System.Collections.Concurrent.ConcurrentDictionary<string, string>()
-
-let private clangNativeTargetIdentity (clang: string) : string =
-    clangNativeTargetIdentities.GetOrAdd(clang, fun clang ->
-        try
-            let devNull = if Platforms.os = Platforms.Windows then "NUL" else "/dev/null"
-            let psi = ProcessStartInfo(clang, $"-### -march=native -x c -c - -o {devNull}")
-            psi.RedirectStandardInput <- true
-            psi.RedirectStandardOutput <- true
-            psi.RedirectStandardError <- true
-            psi.UseShellExecute <- false
-            psi.CreateNoWindow <- true
-            use proc = Blade.Nullness.startProcess psi
-            proc.StandardInput.Close()
-            Blade.Runtime.readToEndOffPool proc.StandardOutput |> ignore
-            let err = Blade.Runtime.readToEndOffPool proc.StandardError
-            proc.WaitForExit(10000) |> ignore
-            let tokens =
-                err.Result.Split([| ' '; '\t'; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
-                |> Array.map _.Trim('"')
-            let selected =
-                tokens
-                |> Array.pairwise
-                |> Array.choose (fun (flag, value) ->
-                    if flag = "-target-cpu" || flag = "-target-feature" then Some $"{flag} {value}" else None)
-            if selected.Length = 0 then ""
-            else
-                use sha = System.Security.Cryptography.SHA256.Create()
-                sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(String.concat "\n" selected))
-                |> Array.map _.ToString("x2")
-                |> String.concat ""
-        with _ -> "")
 
 /// The LLVM lane's twin of `exeCacheKey` (Stage 4.1). Differences, each
 /// deliberate: the compiler identity is the clang STAMP, not `gppIdentity`;
@@ -2048,7 +2109,7 @@ let buildLlvmTilesObject (clang: string) (outputDir: string) : Result<string * s
     if not (File.Exists src) || not (hdrs |> List.forall File.Exists) then
         Error (BuildFailure.toolMissing "llvm tile core" $"llvm tile core source missing at {src} (EmitLlvm.deployShim should have written it)")
     else
-        let flags = llvmTilesFlags ()
+        let flags = llvmTilesFlags () + clangSlpFlag clang
         let key = llvmTilesKey clang flags (File.ReadAllText src) (hdrs |> List.map File.ReadAllText |> String.concat "\n")
         let obj =
             Path.Combine(dir, Blade.Nullness.fileStem EmitLlvm.tilesSourceFileName
@@ -2102,7 +2163,7 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
         | Error e -> Error e
         | Ok (shimObj, shimIdentity) ->
             let args =
-                $"{(llvmOptFlags ())}{llvmOrderedReductionsFlag} -Wno-override-module -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}{clangLibmArg}"
+                $"{(llvmOptFlags ())}{(clangSlpFlag clang)}{llvmOrderedReductionsFlag} -Wno-override-module -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}{clangLibmArg}"
             // A key that cannot be built (unreadable .ll) just skips the
             // cache, never the compile.
             let cacheSlot =

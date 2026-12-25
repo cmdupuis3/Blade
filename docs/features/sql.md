@@ -20,6 +20,20 @@ let out = sort(hot, lambda(t) -> -t)
 // EXPECT: out = [30.5, 28.0, 26.0]
 ```
 
+A selection keeps the names of its axes. Over an axis of an `EnumIdx` it is still read by label, and a
+range over the kept cells hands out labels:
+
+```blade
+type R = EnumIdx<[2, 0, 1]>
+let v: Array<Int64 like R> = [10, 20, 40]
+let big = mask(v, lambda(x) -> x > 10)
+let kept = compound(v, big)
+let one = kept(1)
+let labels = method_for(range<CompoundIdx<big>>) <@> lambda(r) -> r |> compute
+// EXPECT: one = 40
+// EXPECT: labels = [0, 1]
+```
+
 | SQL | Blade |
 |-----|-------|
 | `WHERE p` | `compound(A, mask(A, p))` |
@@ -281,9 +295,10 @@ Full **SQL set semantics** — value-based and deduplicating:
 - `intersect`: distinct values present in both, in first-occurrence order
   **from A**; multiplicity in B is irrelevant (membership only).
 - `union`: distinct values from either; A's first occurrences before B's.
-- Both arrays hold one element type and one unit, scale included. `Int32` with
-  `Int64` is BL3001, km with metres BL3006: convert one array first. A literal
-  array takes the other's width.
+- Both arrays hold one element type and one unit, scale included, as for
+  `contains` and `join`. `Int32` with `Int64`, or numbers with Bools, is BL3001,
+  km with metres or seconds BL3006: convert one array first (`Int64(xs)`). A
+  literal array takes the other's width.
 
 Result extent is dynamic (runtime cardinality). Implementation: two-pass
 `unordered_set`. VALUE EQUALITY is the class of §9's key order, in every lane:
@@ -1037,8 +1052,8 @@ extents : Array<T like I>          -> Int64          // rank-1
 extents : Array<T like I₁,...,Iₖ>  -> (Int64, ...)   // dense rank-k, outermost first
 ```
 
-Static-first: emits a compile-time literal when statically evaluable, else a
-runtime read. On a rank-1 compound it returns the **cardinality** — the
+Static-first: emits a compile-time literal when the type states the length, else a
+runtime read. `let static n = extents(xs)` is accepted when it does (formalism 5.4). On a rank-1 compound it returns the **cardinality** — the
 `COUNT(*) ... WHERE` idiom. Rejected (with guidance to use `extents(row)`) on
 ragged/grouped/multi-rank-compound arrays, where a scalar answer per dimension
 does not exist.

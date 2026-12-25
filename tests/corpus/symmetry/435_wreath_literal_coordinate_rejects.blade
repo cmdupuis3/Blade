@@ -1,0 +1,8 @@
+// TEST: A Wreath Read Past Its Axis By A Literal (rejects)
+// Gap G787: this crashed. A literal is judged against the class's extent at compile time, as a
+// SymIdx coordinate is.
+// ERROR: BL4003
+let v = [1, 2, 3]
+let S = method_for(v, v) <@> lambda(x, y) where comm(x, y) -> x * y |> compute
+let W = method_for(S, S) <@> lambda(p, q) where comm(p, q) -> p + q |> compute
+let a = W(0, 0, 0, 3)

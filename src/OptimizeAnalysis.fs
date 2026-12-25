@@ -261,7 +261,7 @@ let private writeJoin (a: WriteProvenance) (b: WriteProvenance) =
 let allocationFreeValueType (t: IRType) : bool =
     let rec go (t: IRType) =
         match stripUnits t with
-        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool | ETComplex64 | ETComplex128) -> true
+        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool | ETComplex64 | ETComplex128) -> true
         // an index tag is judged by its INNER type (a string-valued EnumIdx label
         // is a std::string in C++); bare Nat is excluded (no LLVM scalar arm)
         | IRTIdxTagged (inner, _) -> go inner

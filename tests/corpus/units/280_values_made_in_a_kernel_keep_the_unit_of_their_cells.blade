@@ -1,0 +1,23 @@
+// TEST: Values Made In A Kernel Keep The Unit Of Their Cells
+// G769: a fold or a read of a map or an array literal written in the body took the unit its
+// type carried from before the kernel met its cells, the unit of `h`: 4 km was labelled 4 m.
+Unit meter
+Unit km = 1000 * meter
+let d: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let h: Float64<meter> = 500.0
+let M: Array<Float64<km> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let folded = method_for(M) <@> lambda(row) -> reduce(row <@> lambda(x) -> x + h, (+)) |> compute
+let stored = method_for(M) <@> lambda(row) -> { let e = row <@> lambda(x) -> x + h |> compute; reduce(e, (+)) } |> compute
+let read = method_for(M) <@> lambda(row) -> { let e = row <@> lambda(x) -> x * h |> compute; e(0) } |> compute
+let literal = method_for(d) <@> lambda(x) -> { let ys = [x, x + h]; ys(1) } |> compute
+let squares = method_for(M) <@> lambda(row) -> { let c = row * row; reduce(c, (+)) } |> compute
+let r1: Float64<meter> = folded(0)
+let r2: Float64<meter> = stored(0)
+let r3: Float64<meter^2> = read(0)
+let r4: Float64<meter> = literal(0)
+let r5: Float64<meter^2> = squares(0)
+// EXPECT: r1 = 4000.0
+// EXPECT: r2 = 4000.0
+// EXPECT: r3 = 500000.0
+// EXPECT: r4 = 1500.0
+// EXPECT: r5 = 5000000.0

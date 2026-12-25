@@ -782,6 +782,47 @@ let private tupleMemberText (e: IRExpr) (s: string) : string =
     | _ when scalarElemOf (inferExprType e) = Some ETInt64 -> $"int64_t({s})"
     | _ -> s
 
+/// A pool of the storage class of `ty` (dense, packed, strict, per group): its
+/// class, its symmetry mask, the text that allocates it over `extentsName`, and
+/// the text of its cell count.
+let poolLike (varName: string) (elemTypeStr: string) (rank: int) (extentsName: string) (ty: IRType) : AllocSpec * string * string * string =
+    let spec = classifyOutputStorage ty
+    let symmArg =
+        match spec with
+        | AllocPerGroupStrict _ ->
+            // Compact-grouped SYMM (antisym grouped like symmetric) so it
+            // aligns with the STRICT mask emitAllocRhs hoists.
+            let (sVec, _) = buildSymmVecWithStrict ty
+            if hasRealSymmetry sVec then hoistSymmDecl ($"{varName}_symm") sVec
+            else "nullptr"
+        | _ ->
+            let symmVec = buildSymmVec ty
+            if hasRealSymmetry symmVec then hoistSymmDecl ($"{varName}_symm") symmVec
+            else "nullptr"
+    let allocRhs =
+        match emitAllocRhs spec elemTypeStr rank symmArg extentsName with
+        | Ok rhs -> rhs
+        | Error msg -> recordCodegenRefusal msg; $"{{ nullptr, {extentsName} }};\n#error \"{msg}\""
+    // Element count: count_antisym for antisym storage, count_leaves
+    // (with the SYMM mask) otherwise. Matches the allocator's traversal.
+    let countExpr =
+        match spec with
+        | AllocAntisymmetric ->
+            // Strict storage: all-ones mask + DIAGONALS=false, same as the
+            // unified allocate path.
+            let allOnes = List.replicate rank 1
+            let cMask = hoistSymmDecl ($"{extentsName}_anti") allOnes
+            $"count_leaves<typename promote<{elemTypeStr}, {rank}>::type, {cMask}, false>({extentsName})"
+        | AllocPerGroupStrict strictVec ->
+            // Mixed strictness: count via the per-group-strict recurrence
+            // using the same SYMM + STRICT masks the allocator used.
+            let cStrict = hoistSymmDecl ($"{extentsName}_cstrict") strictVec
+            $"count_leaves_strict<typename promote<{elemTypeStr}, {rank}>::type, {symmArg}, {cStrict}>({extentsName})"
+        | _ ->
+            // Symmetric/Hermitian/dense: DIAGONALS defaults true, DEPTH defaults 0.
+            $"count_leaves<typename promote<{elemTypeStr}, {rank}>::type, {symmArg}>({extentsName})"
+    (spec, symmArg, allocRhs, countExpr)
+
 /// LEFT-TO-RIGHT COMPONENTS (gap G300, formalism 10.2: a tuple evaluates its
 /// members at construction, left to right). `std::make_tuple(a, b)`,
 /// `std::complex<T>(re, im)` and `std::fma(a, b, c)` are function calls, whose
@@ -799,8 +840,8 @@ let rec private orderFreeComponent (e: IRExpr) : bool =
     | IRApp _ | IRAppAt _ | IRAssignAt _ | IRLet _ | IRSequence _ -> false
     // an integer cast of an integer / Bool operand cannot fail (BL8014 is a
     // float operand's): irNodeMayAbort judges the node without its type
-    | IRUnaryOp (IRCast ((ETInt64 | ETInt32), _), x)
-        when (match scalarElemOf (inferExprType x) with Some (ETInt64 | ETInt32 | ETBool) -> true | _ -> false) ->
+    | IRUnaryOp (IRCast ((ETInt64 | ETInt32 | ETNat32 | ETNat64), _), x)
+        when (match scalarElemOf (inferExprType x) with Some (ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool) -> true | _ -> false) ->
         orderFreeComponent x
     // anything else is order-free when neither it nor a child may abort
     // (IR.irNodeMayAbort: a checked subscript, an integer division, a float
@@ -929,7 +970,7 @@ let rec exprToCppCore (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr
     | IRIndex (IRArrayLit (elems, at), [ p ], _)
         when at.IndexTypes.Length = 1 && not elems.IsEmpty
              && (match stripUnits at.ElemType with
-                 | IRTScalar (ETInt64 | ETInt32 | ETFloat64 | ETFloat32) ->
+                 | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETFloat64 | ETFloat32) ->
                      elems |> List.forall (function IRLit (IRLitInt _) | IRLit (IRLitFloat _) -> true | _ -> false)
                  | IRTScalar ETString | IRTIdxTagged (IRTScalar ETString, _) ->
                      elems |> List.forall (function IRLit (IRLitString _) -> true | _ -> false)
@@ -1329,13 +1370,13 @@ and private renderBinOpExpr (subst: SubstMap) (names: Map<IRId, string>) (op: IR
         let applied = render "__bo" "__bo"
         $"([&]() {{ const auto __bo = {once}; return {applied}; }}())"
     else
-    // A bare integer literal beside an Int32 renders as an `int`
+    // A bare integer literal beside an Int32 (a Nat32) renders as an `int` (an `unsigned`)
     // (int32AdaptedLiterals: the 32-bit width on every data model).
     let (la, ra) = int32AdaptedLiterals inferExprType l r
-    let lStr = match l with IRLit (IRLitInt n) when la -> int32LiteralToCpp n | _ -> exprToCppCore subst names l
+    let lStr = match l with IRLit (IRLitInt n) when la -> adaptedLiteralToCpp inferExprType r n | _ -> exprToCppCore subst names l
     let rStr =
         match op, r with
-        | _, IRLit (IRLitInt n) when ra -> int32LiteralToCpp n
+        | _, IRLit (IRLitInt n) when ra -> adaptedLiteralToCpp inferExprType l n
         // it may not run: an arm of a conditional (statementArmsOf)
         | (IRAnd | IROr), _ -> exprToCppArm subst names r
         | _ -> exprToCppCore subst names r
@@ -1792,6 +1833,8 @@ and private renderGuardExpr (subst: SubstMap) (names: Map<IRId, string>) (cond: 
         | IRTScalar ETBool -> "false"
         | t when scalarElemOf t = Some ETInt32 -> "0"
         | t when scalarElemOf t = Some ETInt64 -> "0LL"
+        | t when scalarElemOf t = Some ETNat32 -> "0U"
+        | t when scalarElemOf t = Some ETNat64 -> "0ULL"
         // A Float32 zero is a float: `c ? x : 0.0` is a DOUBLE, and the
         // arithmetic around it would run in double.
         | t when scalarElemOf t = Some ETFloat32 -> "0.0f"
@@ -1879,6 +1922,8 @@ and private renderAssignExpr(subst: SubstMap) (names: Map<IRId, string>) (target
         | LVVar id -> Map.tryFind id names |> Option.defaultValue ((localVarName id))
         | LVIndex (arr, idxs) -> renderDenseStoreTarget subst names arr idxs
         | LVField (obj, f) -> $"{(exprToCppCore subst names obj)}.{(fieldCppName f)}"
+        // a tuple's member (`w[0] = 5`, gap G863): `std::get` is an lvalue
+        | LVOther (IRTupleProj (_, _, false)) -> exprToCppCore subst names target
         | LVOther _ -> exprError "invalid assignment target"
     // Copy-in-place: a sole-owner mut keeps ONE pool for the whole program. The
     // wrapper is NOT repointed at the RHS; the RHS's elements are copied
@@ -5089,42 +5134,8 @@ and materializeNegateConjugateForm (subst: SubstMap) (names: Map<IRId, string>) 
                 [ for d in 0 .. rank - 1 -> extentDimOfArray arrTy arrName d ]
         // Allocate the destination with the SOURCE's storage class so the
         // result type is identical (antisym stays antisym, etc.).
-        let spec = classifyOutputStorage srcType
-        let symmArg =
-            match spec with
-            | AllocPerGroupStrict _ ->
-                // Compact-grouped SYMM (antisym grouped like symmetric) so it
-                // aligns with the STRICT mask emitAllocRhs hoists.
-                let (sVec, _) = buildSymmVecWithStrict srcType
-                if hasRealSymmetry sVec then hoistSymmDecl ($"{varName}_symm") sVec
-                else "nullptr"
-            | _ ->
-                let symmVec = buildSymmVec srcType
-                if hasRealSymmetry symmVec then hoistSymmDecl ($"{varName}_symm") symmVec
-                else "nullptr"
-        let allocRhs =
-            match emitAllocRhs spec elemTypeStr rank symmArg extentsName with
-            | Ok rhs -> rhs
-            | Error msg -> recordCodegenRefusal msg; $"{{ nullptr, {extentsName} }};\n#error \"{msg}\""
+        let (spec, symmArg, allocRhs, countExpr) = poolLike varName elemTypeStr rank extentsName srcType
         let allocDecl = $"Array<{elemTypeStr}, {rank}> {varName} = {allocRhs};"
-        // Element count: count_antisym for antisym storage, count_leaves
-        // (with the SYMM mask) otherwise. Matches the allocator's traversal.
-        let countExpr =
-            match spec with
-            | AllocAntisymmetric ->
-                // Strict storage: all-ones mask + DIAGONALS=false, same as the
-                // unified allocate path.
-                let allOnes = List.replicate rank 1
-                let cMask = hoistSymmDecl ($"{extentsName}_anti") allOnes
-                $"count_leaves<typename promote<{elemTypeStr}, {rank}>::type, {cMask}, false>({extentsName})"
-            | AllocPerGroupStrict strictVec ->
-                // Mixed strictness: count via the per-group-strict recurrence
-                // using the same SYMM + STRICT masks the allocator used.
-                let cStrict = hoistSymmDecl ($"{extentsName}_cstrict") strictVec
-                $"count_leaves_strict<typename promote<{elemTypeStr}, {rank}>::type, {symmArg}, {cStrict}>({extentsName})"
-            | _ ->
-                // Symmetric/Hermitian/dense: DIAGONALS defaults true, DEPTH defaults 0.
-                $"count_leaves<typename promote<{elemTypeStr}, {rank}>::type, {symmArg}>({extentsName})"
         let countName = $"{varName}_n"
         let routine = if isConj then "conjugate_pool" else "negate_pool"
         let call =

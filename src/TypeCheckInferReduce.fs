@@ -634,16 +634,16 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
                 let rs = elems |> List.map env.Shared.Subst.Resolve
                 let kernels = rs |> List.map (fun e -> mkTyped (TExprSection op) (mkFuncArrow [e; e] e))
                 List.zip kernels rs
-                |> List.fold (fun acc (k, e) -> acc |> Result.bind (fun () -> reduceKernelUnitCheck env k e)) (Ok ())
+                |> List.fold (fun acc (k, e) -> acc |> Result.bind (fun () -> reduceKernelUnitCheck env k e |> Result.map ignore)) (Ok ())
                 |> Result.map (fun () ->
                     let seeds =
                         rs |> List.map (fun e ->
                             let et = match e with AnyPrimElem x -> x | _ -> ETFloat64
                             let lit =
                                 match op, et with
-                                | OpMul, (ETInt32 | ETInt64) -> LitInt 1L
+                                | OpMul, (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> LitInt 1L
                                 | OpMul, _ -> LitFloat 1.0
-                                | _, (ETInt32 | ETInt64) -> LitInt 0L
+                                | _, (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> LitInt 0L
                                 | _ -> LitFloat 0.0
                             // an unseeded `(+)` / `(*)` leg's seed carries the
                             // UNSEEDED mark (gap G74; TypedAst.markUnseeded):
@@ -704,7 +704,7 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
                         // folded into a Float64 accumulator.
                         let lit =
                             if isOpenElemType env elem0 then TExprZero
-                            else match et with ETInt32 | ETInt64 -> TExprLit (LitInt 0L) | _ -> TExprLit (LitFloat 0.0)
+                            else match et with ETInt32 | ETInt64 | ETNat32 | ETNat64 -> TExprLit (LitInt 0L) | _ -> TExprLit (LitFloat 0.0)
                         // The fold is UNSEEDED: its value is the left fold of
                         // its cells. The base seed above is what every
                         // licensed route keeps; the mark lets Lowering give a
@@ -715,7 +715,7 @@ and tryInferReduceComputeLeaves (env: TypeEnv) (keepSpineName: unit -> bool) (co
                         // UNSEEDED too (design-finding note 4: over no cells
                         // the fold fails); the one is the exact identity, so
                         // every route keeps it (Lowering.resolveUnseededSeedsModule)
-                        let lit = match et with ETInt32 | ETInt64 -> TExprLit (LitInt 1L) | _ -> TExprLit (LitFloat 1.0)
+                        let lit = match et with ETInt32 | ETInt64 | ETNat32 | ETNat64 -> TExprLit (LitInt 1L) | _ -> TExprLit (LitFloat 1.0)
                         Ok (markUnseeded (mkTyped lit elem0))
                      | TExprSection _ ->
                         Error (ReductionFormErr "reduce() over a deferred computation requires an explicit init for this kernel (3-arg form `reduce(c, op, init)`) -- only (+) and (*) carry implicit identities")
@@ -1107,7 +1107,7 @@ and reducePartialFold ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (a
         match operandElem () with
         | Some et ->
             (match inferExpr env kernel with
-             | Ok tk -> reduceKernelUnitCheck env tk et
+             | Ok tk -> reduceKernelUnitCheck env tk et |> Result.map ignore
              | Error _ -> Ok ())
         | None -> Ok ()
     // COMPACT FOLDED AXES. The rank-1 form refuses to fold a
@@ -1293,6 +1293,7 @@ and reducePartialFold ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (a
                     | IRTScalar ETFloat32, _ -> Some TyFloat32
                     | IRTScalar ETInt64, _ -> Some TyInt64
                     | IRTScalar ETInt32, _ -> Some TyInt32
+                    | IRTScalar (ETNat32 | ETNat64 as et), _ -> typeExprOfElem et
                     | IRTScalar ETComplex128, _ -> Some TyComplex128
                     | IRTScalar ETComplex64, _ -> Some TyComplex64
                     | IRTScalar ETBool, _ -> Some TyBool
@@ -1617,7 +1618,7 @@ and reduceRankKDesugar ({ InferEntries.InferExpr = inferExpr } as ie) (env: Type
                 let zeroOf () =
                     match elemTy with
                     | IRTScalar (ETFloat64 | ETFloat32) -> Some (synAt (ExprLit (LitFloat -0.0)))
-                    | IRTScalar (ETInt64 | ETInt32) -> Some (synAt (ExprLit (LitInt 0L)))
+                    | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> Some (synAt (ExprLit (LitInt 0L)))
                     | IRTScalar (ETComplex128 | ETComplex64) ->
                         Some (synAt (ExprApp (synAt (ExprVar "complex"),
                                               [synAt (ExprLit (LitFloat -0.0)); synAt (ExprLit (LitFloat -0.0))])))
@@ -1625,7 +1626,7 @@ and reduceRankKDesugar ({ InferEntries.InferExpr = inferExpr } as ie) (env: Type
                 let oneOf () =
                     match elemTy with
                     | IRTScalar (ETFloat64 | ETFloat32) -> Some (synAt (ExprLit (LitFloat 1.0)))
-                    | IRTScalar (ETInt64 | ETInt32) -> Some (synAt (ExprLit (LitInt 1L)))
+                    | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> Some (synAt (ExprLit (LitInt 1L)))
                     | _ -> None
                 let seedOpt =
                     match init, kernel.Kind with
@@ -1654,6 +1655,7 @@ and reduceRankKDesugar ({ InferEntries.InferExpr = inferExpr } as ie) (env: Type
                             | IRTScalar ETFloat32 -> Some TyFloat32
                             | IRTScalar ETInt64 -> Some TyInt64
                             | IRTScalar ETInt32 -> Some TyInt32
+                            | IRTScalar (ETNat32 | ETNat64 as et) -> typeExprOfElem et
                             | IRTScalar ETComplex64 -> Some TyComplex64
                             | IRTScalar ETComplex128 -> Some TyComplex128
                             | _ -> None

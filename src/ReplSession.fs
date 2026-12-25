@@ -513,7 +513,7 @@ module private Segments =
     /// and the newline after it is not a terminator.
     let canEnd (k: TokenKind) =
         match k with
-        | TokInt _ | TokFloat _ | TokString _ | TokChar _ | TokBool _ | TokIdent _ -> true
+        | TokInt _ | TokWideInt _ | TokFloat _ | TokString _ | TokChar _ | TokBool _ | TokIdent _ -> true
         | TokRParen | TokRBracket | TokRBrace | TokUnderscore -> true
         // `>` closes a type application (`Idx<4>`), and a nested one closes
         // with the `>>` the lexer produces for `Idx<Array<...>>`.

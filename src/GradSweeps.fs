@@ -71,7 +71,7 @@ type internal RevCtx = {
 let internal (|IntLiteralExponent|_|) (e: Expr) : int64 voption =
     match e.Kind with
     | ExprKind.ExprLit (LitInt n)
-    | ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit (LitInt n) }, (TyInt32 | TyInt64 | TyNamed (("Int32" | "Int64"), []))) -> ValueSome n
+    | ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit (LitInt n) }, (TyInt32 | TyInt64 | TyNamed (("Int32" | "Int64" | "Nat" | "Nat32" | "Nat64"), []))) -> ValueSome n
     | _ -> ValueNone
 
 /// A call to a same-module user function from inside a KERNEL BODY, resolved
@@ -315,7 +315,14 @@ let rec internal adjointOf (rc: RevCtx) (e: Expr) (cot: Expr) : Result<NStmt lis
             pre @ sb @ se))
     | ExprKind.ExprBinOp (_, (OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpAnd | OpOr), _, _) ->
         Ok []   // boolean-valued: no adjoint
-    | ExprKind.ExprBinOp (_, OpMod, _, _) -> Ok []  // int-valued
+    | ExprKind.ExprBinOp (_, OpMod, l, r) ->
+        // l % r = l - q * r with the whole number q = trunc(l / r), which is
+        // constant between the jumps: d/dl = 1, d/dr = -q (G843). At a jump
+        // this is the slope of one side, as floor's 0 is. An integer remainder
+        // has integer operands, which take no cotangent.
+        let pre, c = bindCot rc cot
+        adjointOf rc l c |> Result.bind (fun sl ->
+        adjointOf rc r (neg (mul c (wholeQuotient l r))) |> Result.map (fun sr -> pre @ sl @ sr))
     | ExprKind.ExprExtents _ -> Ok []  // int-valued size: no adjoint (the
                                        // tangent sweep's twin arm answers 0)
     | ExprKind.ExprArrayLit _ ->
@@ -1251,7 +1258,11 @@ let rec internal tangentOfExpr (rc: RevCtx) (e: Expr) : Result<Expr, string> =
                  (mulZ (powExpPartial bb ee) te)))
     | { Kind = ExprKind.ExprBinOp (_, (OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpAnd | OpOr), _, _) } ->
         Ok (fLit 0.0)   // boolean-valued: no tangent
-    | { Kind = ExprKind.ExprBinOp (_, OpMod, _, _) } -> Ok (fLit 0.0)  // int-valued
+    | { Kind = ExprKind.ExprBinOp (_, OpMod, l, r) } ->
+        // (see the adjoint; two integers have zero tangents, and so has theirs)
+        tangentOfExpr rc l |> Result.bind (fun tl ->
+        tangentOfExpr rc r |> Result.map (fun tr ->
+            if isZeroLit tr then tl else subZ tl (mulZ (wholeQuotient l r) tr)))
     | { Kind = ExprKind.ExprExtents _ } -> Ok (fLit 0.0)  // int-valued size
     // C8: an additive fold INSIDE a kernel body. The statement-level route
     // (`hoistReduces`) rewrites a reduce into an accumulator loop, but a
@@ -2112,7 +2123,7 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
         && not (Map.containsKey x rc.Ctx.ModuleLets || Set.contains x rc.Ctx.ModuleVals)
         && not (Set.contains x allParams || Map.containsKey x fwdValues || Set.contains x loopVars || Set.contains x localLets)
         && (isMathIntrinsic x || isBinaryMathIntrinsic x || isTernaryMathIntrinsic x
-            || List.contains x [ "Float64"; "Float32"; "Int64"; "Int32" ])
+            || List.contains x [ "Float64"; "Float32"; "Int64"; "Int32"; "Nat"; "Nat32"; "Nat64" ])
     // With gradient buffers a MODULE binding the step reads must be PROVED a
     // scalar constant: its value is built only from numeric literals,
     // arithmetic, storage-free calls and other such bindings. Any module
@@ -2183,7 +2194,7 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
     let rec scalarElemTy (t: TypeExpr) =
         match t with
         | TyFloat64 | TyFloat32 | TyInt64 | TyInt32 | TyBool -> true
-        | TyNamed (("Float64" | "Float32" | "Int64" | "Int32"), _) -> true
+        | TyNamed (("Float64" | "Float32" | "Int64" | "Int32" | "Nat" | "Nat32" | "Nat64"), _) -> true
         | TyBounded (b, _, _) -> scalarElemTy b
         | TyNamed (n, []) when Map.containsKey n rc.Ctx.TypeAliases -> scalarElemTy (resolveTy rc.Ctx t)
         | _ -> false
@@ -2330,7 +2341,7 @@ let private checkpointOne (rc: RevCtx) (hasGradBuffers: bool) (arrayParams: Set<
         Blade.Knobs.fpContracting ()
     let stepCasts =
         (rhs :: (lets |> List.choose (function NLet (_, _, x) -> Some x | _ -> None)))
-        |> List.exists (fun x -> let vs = allVarsDeep x in vs.Contains "Int64" || vs.Contains "Int32")
+        |> List.exists (fun x -> let vs = allVarsDeep x in [ "Int64"; "Int32"; "Nat"; "Nat32"; "Nat64" ] |> List.exists vs.Contains)
     match writtenRead, aliasable with
     | Some x, _ -> fail $"the step reads '{x}', which this function assigns: a replay could read another value"
     | None, Some why -> fail why

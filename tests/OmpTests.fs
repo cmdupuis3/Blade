@@ -1289,6 +1289,12 @@ let private rowSlotCases : (string * (string * string) list * string * (Blade.Ef
        rowSlotSym2 521 rowSlotOmpOuter "g(i, j) / (1.0 + abs(g(i, j)))",
        applied, "fold-form applied with a float `/` body",
        [ "__rslot_s[__i0] = " ], [ reproCensus ])
+      // ...and so is float `%`, which is fmod: NaN for a zero divisor, no panic
+      // (G843; integer `%` is the refusal above).
+      ("row_slots_float_remainder_admitted", reproPrefer,
+       rowSlotSym2 521 rowSlotOmpOuter "g(i, j) % (1.0 + abs(g(i, j)))",
+       applied, "fold-form applied with a float `%` body",
+       [ "__rslot_s[__i0] = " ], [ reproCensus ])
       // THE OUTER FOLD KERNEL is audited too (Codex diff review, blocker 1):
       // a `comm`-declared serial kernel may write a captured array the rows
       // read (the front end bans writes only in parallel bodies); moving every

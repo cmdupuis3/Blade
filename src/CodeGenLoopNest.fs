@@ -1579,7 +1579,7 @@ let canonicalKey (nameMap: Map<int, string>) (expr: IRExpr) : IRExpr =
     let reassoc = fpReassocExplicitOptIn ()
     let rec exactScalar (t: IRType) =
         match t with
-        | IRTScalar (ETInt32 | ETInt64 | ETBool) -> true
+        | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETBool) -> true
         | Tagged inner -> exactScalar inner
         | _ -> false
     let chainExact (e: IRExpr) =
@@ -1774,7 +1774,7 @@ let internal scalarPreReads (nest: unit -> int) (codeGen: LoopNestCodeGen) (name
         codeGen.Captures |> List.choose (fun c ->
             let scalar =
                 match stripUnits c.Type with
-                | IRTScalar ((ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool) as et) -> Some (irTypeToCpp (IRTScalar et))
+                | IRTScalar ((ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool) as et) -> Some (irTypeToCpp (IRTScalar et))
                 | _ -> None
             match scalar with
             | Some cpp when conditional.Contains c.Id && not (isDeferredCaptureMarker c.Id) ->
@@ -1907,7 +1907,7 @@ let internal certifyRank1WindowReads (cg: LoopNestCodeGen) (kind: string)
                                     (sideTypes: IRType list) : Result<Rank1WindowReads, string> =
     let scalar ty =
         let rec go = function
-            | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool) -> true
+            | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool) -> true
             | Tagged t -> go t
             | _ -> false
         go ty
@@ -4548,7 +4548,7 @@ let tryGenRowFoldJamNest
     let ind n = String.replicate n "    "
     let isRealScalar (t: IRType) =
         match stripUnits t with
-        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32) -> true
+        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64) -> true
         | _ -> false
     let isPlainDense (ix: IRIndexType) =
         ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 && ix.Dependencies.IsEmpty
@@ -7103,7 +7103,7 @@ let computeScopeEscapes (ctx: CodeGenContext) (kind: ScopeKind) (scopeLets: (IRI
         match t with
         | IRTScalar et ->
             (match et with
-             | ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 | ETBool | ETString -> true
+             | ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128 | ETBool | ETString -> true
              | ETUnit -> false)
         | IRTUnitAnnotated (inner, _) -> isScalarTy inner
         | IRTIdxTagged (inner, _) -> isScalarTy inner

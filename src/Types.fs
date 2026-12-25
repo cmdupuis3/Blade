@@ -1341,6 +1341,67 @@ let ppUnitSigType (u: UnitSig) : string =
         if Map.isEmpty ((unitNormalize u).Dims) && scaleIsOne u.Scale then "Unitless"
         else ppUnitSig u
 
+/// Why a UnitExpr failed to resolve. Both cases are hard declaration-site
+/// errors at a `Unit` RHS -- an unknown name is BL3015, a terminal-quantity
+/// misuse BL3011. The split survives because the ANNOTATION consumers
+/// (compound unit annotations) still degrade rather than reject, and they
+/// distinguish the two: see unitAnnoError.
+type UnitResolveErr =
+    | UResolveUnknown of name: string
+    /// A quantity (nominal) name referenced inside unit algebra. Quantities
+    /// are terminal: the nominal layer is exactly one level deep.
+    | UResolveTerminal of quantity: string
+
+/// Render a UnitResolveErr for the channels that still degrade rather than
+/// reject (the defensive lowering fallback; annotation resolution).
+let ppUnitResolveErr (e: UnitResolveErr) : string =
+    match e with
+    | UResolveUnknown name -> $"Unknown unit '{name}'"
+    | UResolveTerminal q -> $"Quantity '{q}' cannot appear in a unit expression (quantities are terminal)"
+
+/// Resolve a UnitExpr AST node to a canonical UnitSig. Quantity names
+/// (Nominal = Some) are REJECTED in every position — a quantity is an
+/// identity, not a factor, so it can neither be composed (`speed * m`) nor
+/// re-derived from (`Unit q: speed`).
+let rec resolveUnitExpr (units: Map<string, UnitSig>) (expr: Blade.Ast.UnitExpr) : Result<UnitSig, UnitResolveErr> =
+    match expr with
+    | Blade.Ast.UnitNamed name ->
+        match Map.tryFind name units with
+        | Some sig' when sig'.Nominal.IsSome -> Error (UResolveTerminal name)
+        | Some sig' -> Ok sig'
+        // Irrational scale constants (`pi`) resolve only AFTER the unit
+        // table, so a user's own `Unit pi` still shadows the built-in and no
+        // existing program changes meaning. Dimensionless: a constant
+        // contributes a magnitude, never a dim.
+        | None when unitScaleConstants.ContainsKey name ->
+            Ok (unitOfDimsScaled Map.empty (scaleOfConst name))
+        | None -> Error (UResolveUnknown name)
+    | Blade.Ast.UnitOne -> Ok unitDimensionless
+    | Blade.Ast.UnitScaleLit (num, den) -> Ok (unitOfDimsScaled Map.empty (scaleOfRational num den))
+    | Blade.Ast.UnitMul (a, b) ->
+        resolveUnitExpr units a |> Result.bind (fun sa ->
+        resolveUnitExpr units b |> Result.map (fun sb ->
+            unitMul sa sb))
+    | Blade.Ast.UnitDiv (a, b) ->
+        resolveUnitExpr units a |> Result.bind (fun sa ->
+        resolveUnitExpr units b |> Result.map (fun sb ->
+            unitDiv sa sb))
+    | Blade.Ast.UnitPow (a, n) ->
+        resolveUnitExpr units a |> Result.map (fun sa ->
+            unitPow sa n)
+
+/// The signature a `Unit` declaration gives its name, over the units already in
+/// scope: a base unit is {name: 1}; a quantity is its right-hand side's
+/// signature under the declared name.
+let unitSigOfDecl (units: Map<string, UnitSig>) (decl: Blade.Ast.UnitDecl) : Result<UnitSig, UnitResolveErr> =
+    match decl.Definition with
+    | None | Some Blade.Ast.UnitBase -> Ok (unitOfDims (Map.ofList [ (decl.Name, 1) ]))
+    | Some (Blade.Ast.UnitDerived expr) -> resolveUnitExpr units expr
+    | Some (Blade.Ast.UnitQuantity expr) ->
+        // The right-hand side is resolved through the same terminal-checking
+        // path, so a quantity on the RHS of another quantity rejects here too.
+        resolveUnitExpr units expr |> Result.map (fun resolved -> { resolved with Nominal = Some decl.Name })
+
 /// Value carried by an EnumIdx alias declaration: all-int or all-string
 /// (mixed rejected at typecheck). All-int lowers to int64_t, all-string to
 /// std::string; both share the same SQL-like ops, differing only in the
@@ -1353,6 +1414,11 @@ type EnumValue =
 type ElemType =
     | ETInt32
     | ETInt64
+    /// The unsigned integers `Nat32` and `Nat64` (formalism 2.4); `Nat` is the
+    /// short spelling of `Nat64`. An index value, `Nat<I>`, is NEITHER: it is an
+    /// Int64 carrying its index type (3.10).
+    | ETNat32
+    | ETNat64
     | ETFloat32
     | ETFloat64
     | ETComplex64
@@ -1363,17 +1429,21 @@ type ElemType =
     // Named index references (value and element position) are represented
     // at the IRType level as `IRTIdxTagged (inner, IRefNamed name)` below.
 
+/// `Nat32` or `Nat64`.
+let isUnsigned (et: ElemType) : bool = (et = ETNat32 || et = ETNat64)
+
 /// Explicit numeric cast heads: the surface scalar type names accepted in
 /// CALL position (`Float32(x)`, `Int64(floor(x))`), mapped to the target
 /// element type. Only BIT-SIZED names (round 6): the width-less `Int`,
 /// `Float` and `Double` are refused by the parser with a steer (BL1004), in
 /// type and cast position alike.
-/// Narrower than TypeLower.builtinScalarNames on purpose: Nat/Bool/String/
+/// Narrower than TypeLower.builtinScalarNames on purpose: Bool/String/
 /// Char/Void/Poly/Array are not value conversions. Keep the three tables'
 /// name sets consistent when adding a scalar.
 let numericCastTargets : Map<string, ElemType> =
     Map.ofList [
-        "Int32", ETInt32; "Int64", ETInt64
+        "Int32", ETInt32; "Int64", ETInt64; "Nat32", ETNat32; "Nat64", ETNat64
+        "Nat", ETNat64
         "Float64", ETFloat64
         "Float32", ETFloat32
         "Complex64", ETComplex64; "Complex128", ETComplex128 ]
@@ -1388,6 +1458,8 @@ let castNameOf (et: ElemType) : string =
     match et with
     | ETInt32 -> "Int32"
     | ETInt64 -> "Int64"
+    | ETNat32 -> "Nat32"
+    | ETNat64 -> "Nat64"
     | ETFloat32 -> "Float32"
     | ETFloat64 -> "Float64"
     | ETComplex64 -> "Complex64"
@@ -1763,6 +1835,18 @@ let domainDiagonal (plan: DomainPlan) : DomainDiagonal option =
 /// range (then a Float64). The one table every site reads (the checker's
 /// synthesis and literal-variable seeds, StaticEval).
 module LiteralDefaults =
+    /// The value of a real math intrinsic of a literal, for the width tests on a
+    /// literal-only expression (the checker's and the static fold's); None for
+    /// one neither evaluates.
+    let realIntrinsic (name: string) (x: float) : float option =
+        match name with
+        | "exp" -> Some (exp x) | "log" -> Some (log x) | "sqrt" -> Some (sqrt x)
+        | "sin" -> Some (sin x) | "cos" -> Some (cos x) | "tan" -> Some (tan x)
+        | "sinh" -> Some (sinh x) | "cosh" -> Some (cosh x) | "tanh" -> Some (tanh x)
+        | "asin" -> Some (asin x) | "acos" -> Some (acos x) | "atan" -> Some (atan x)
+        | "floor" -> Some (floor x) | "ceil" -> Some (ceil x) | "log10" -> Some (log10 x)
+        | _ -> None
+
     /// The integer literal's default under the round-6 rule.
     let intDefault (n: int64) : ElemType =
         if n >= int64 System.Int32.MinValue && n <= int64 System.Int32.MaxValue then ETInt32 else ETInt64
@@ -1778,12 +1862,18 @@ module LiteralDefaults =
             let r = float32 f
             if r = 0.0f || abs r < 1.17549435e-38f then ETFloat64 else ETFloat32
 
+    /// The largest value of an unsigned type.
+    let unsignedMax (et: ElemType) : uint64 =
+        if et = ETNat32 then uint64 System.UInt32.MaxValue else System.UInt64.MaxValue
+
     /// A literal VALUE a width can hold: an integer within the width's range,
     /// a float within Float32's finite range (Float64 holds every literal).
     let intFits (et: ElemType) (n: int64) : bool =
         match et with
         | ETInt32 -> n >= int64 System.Int32.MinValue && n <= int64 System.Int32.MaxValue
         | ETInt64 -> true
+        | ETNat32 -> n >= 0L && n <= int64 System.UInt32.MaxValue
+        | ETNat64 -> n >= 0L   // the VALUE; a literal's own bits are the checker's to read
         | _ -> false
     let floatFits (et: ElemType) (f: float) : bool =
         match et with
@@ -1816,6 +1906,15 @@ module LiteralDefaults =
             $"the integer literal `{text}` does not fit Int32, the width its context gives it (Int32 holds -2147483648 .. 2147483647): "
             + "a literal takes its context's width only when its value fits, and Blade never wraps it into a narrower integer (formalism 2.4) -- "
             + $"give the context a wider type (an Int64 annotation or parameter), or convert explicitly (`Int32({text})`) if the wrap is intended"
+        | ETInt64 ->
+            $"the integer literal `{text}` does not fit Int64, the width its context gives it (Int64 holds -9223372036854775808 .. 9223372036854775807): "
+            + "a literal takes its context's width only when its value fits, and Blade never wraps it (formalism 2.4) -- "
+            + $"give the context the type Nat64, or convert explicitly (`Int64({text})`) if the wrap is intended"
+        | ETNat32 | ETNat64 ->
+            let name = castNameOf et
+            $"the integer literal `{text}` does not fit {name}, the type its context gives it ({name} is unsigned: it holds 0 .. {unsignedMax et}): "
+            + "a literal takes its context's type only when its value fits, and Blade never wraps it (formalism 2.4) -- "
+            + $"give the context a signed type (an Int64 annotation or parameter), or convert explicitly (`{name}({text})`) if the wrap is intended"
         | ETFloat32 | ETComplex64 ->
             let w = if et = ETFloat32 then "Float32" else "Complex64 (Float32 components)"
             $"the float literal `{text}` does not round to a finite, normal Float32, and its context gives it {w} (a literal fits when it rounds to a finite, normal Float32: a magnitude from about 1.1754944e-38 to about 3.4028235e38): "
@@ -1825,6 +1924,9 @@ module LiteralDefaults =
 
     /// The spelling of an integer / float literal in a misfit message.
     let intText (n: int64) : string = string n
+    /// The text of the literal at `span`: unsigned for one past Int64's range.
+    let intTextAt (n: int64) (span: Blade.Ast.Span) : string =
+        if Blade.Ast.WideIntLiterals.isWide span then string (uint64 n) else string n
     let floatText (f: float) : string =
         let s = f.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
         let s = s.Replace("E+", "e").Replace("E-", "e-").Replace("E", "e")

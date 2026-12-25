@@ -1,0 +1,9 @@
+// TEST: A Store Into A Parameter's Array Through A Copy Of The Struct (rejects)
+// The other side of structs/1025: the copy `w` holds the caller's array, so its cells
+// are the caller's.
+// ERROR: BL4005
+type I = Idx<2>
+struct V { v: Array<Float64 like I>, n: Int64 }
+function upd(z: V) -> V = { let mut w = z; w.v(0) = 9.0; w }
+let b = V { v = [1.0, 2.0], n = 1 }
+let c = upd(b)

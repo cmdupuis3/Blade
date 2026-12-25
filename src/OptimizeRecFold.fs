@@ -1295,7 +1295,7 @@ let windowRecFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: I
         modul.Bindings
         |> List.choose (fun b ->
             match b.Value with
-            | (IRLit (IRLitInt v) | IRUnaryOp (IRCast ((ETInt64 | ETInt32), _), IRLit (IRLitInt v))) when b.IsConst && not b.IsMutable && not (assigned.Contains b.Id) -> Some (b.Id, v)
+            | (IRLit (IRLitInt v) | IRUnaryOp (IRCast ((ETInt64 | ETInt32 | ETNat32 | ETNat64), _), IRLit (IRLitInt v))) when b.IsConst && not b.IsMutable && not (assigned.Contains b.Id) -> Some (b.Id, v)
             | _ -> None)
         |> Map.ofList
     /// The value of an integer expression over literals and `intConsts`, None
@@ -1306,7 +1306,7 @@ let windowRecFoldsModule (modul: IRModule) (builder: IRBuilder) (programFuncs: I
         match e with
         | IRLit (IRLitInt v) -> fits v
         | IRVar (id, _) -> Map.tryFind id env |> Option.orElse (Map.tryFind id intConsts) |> Option.bind fits
-        | IRUnaryOp (IRCast ((ETInt64 | ETInt32), _), x) when (match typeOf x with IRTScalar (ETInt64 | ETInt32) -> true | _ -> false) -> constInt env x
+        | IRUnaryOp (IRCast ((ETInt64 | ETInt32 | ETNat32 | ETNat64), _), x) when (match typeOf x with IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> true | _ -> false) -> constInt env x
         | IRBinOp (IRElementwise, op, a, b, _) ->
             (match op, constInt env a, constInt env b with
              | IRAdd, Some x, Some y -> fits (x + y)

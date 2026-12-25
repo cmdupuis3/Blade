@@ -1,0 +1,8 @@
+// TEST: Struct Field Typed By A Bounded Alias (aborts)
+// ABORT: Constraint violation in S (conjunct 2)
+// G775: `p: Prob` has the bound that `p: Float64<min=0.0, max=1.0>` has.
+type Prob = Float64<min=0.0, max=1.0>
+let v: Float64 = 1.5
+let xs: Array<Float64 like Idx<2>> = [0.5, 1.5]
+struct S { p: Prob }
+let r = S { p = v }

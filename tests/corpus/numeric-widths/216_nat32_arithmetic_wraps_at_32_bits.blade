@@ -1,0 +1,41 @@
+// TEST: Nat32 Arithmetic Wraps At 32 Bits
+// Gap G825: `Nat32` is an element type of its own, modulo 2^32, compared and
+// divided on the unsigned values.
+let n: Nat32 = 5
+let below = n - 7
+let above = below > n
+let third = below / 3
+let rest = below % 10
+let product = n * 4000000000
+let opposite = -n
+let cube = n ^ 3
+let power = below ^ n
+let size = abs(below)
+let top: Nat32 = 4294967295
+let over = top + 1
+let square = top * top
+let is_top = top == 4294967295
+let from_left = 7 - n
+let step: Int32 = 2
+let raised = below ^ step
+let signed_base = Int32(3) ^ n
+let real_base = 2.0 ^ n
+// EXPECT: n = 5
+// EXPECT: below = 4294967294
+// EXPECT: above = true
+// EXPECT: third = 1431655764
+// EXPECT: rest = 4
+// EXPECT: product = 2820130816
+// EXPECT: opposite = 4294967291
+// EXPECT: cube = 125
+// EXPECT: power = 4294967264
+// EXPECT: size = 4294967294
+// EXPECT: top = 4294967295
+// EXPECT: over = 0
+// EXPECT: square = 1
+// EXPECT: is_top = true
+// EXPECT: from_left = 2
+// EXPECT: step = 2
+// EXPECT: raised = 4
+// EXPECT: signed_base = 243
+// EXPECT: real_base = 32.0

@@ -16,6 +16,8 @@ the program is compiled through C++ as usual:
 ```
 
 It needs clang: the one on `PATH`, on Windows also `C:\msys64\clang64\bin\clang.exe`, or `BLADE_LLVM_CLANG`.
+A clang older than 19 is run with `-fno-slp-vectorize`: clang 18's SLP vectorizer gives wrong values for some
+short folds on AVX-512 (gap G802). `blade doctor` says when the flag is on.
 
 ## What it is for
 

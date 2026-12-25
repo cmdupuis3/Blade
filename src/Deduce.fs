@@ -4550,7 +4550,7 @@ let private checkSwapLawCore (inlineFn: IRId -> (IRId list * TypedExpr) option)
             | OpSub -> Some (WFloat (atWidth kind (p - q)))
             | OpMul -> Some (WFloat (atWidth kind (p * q)))
             | OpDiv -> Some (WFloat (atWidth kind (p / q)))
-            | OpMod -> Some (WFloat (atWidth kind (p - q * System.Math.Truncate (p / q))))
+            | OpMod -> Some (WFloat (atWidth kind (p % q)))   // C's fmod, exact
             | OpCaret ->
                 (match b with
                  | WInt n -> Some (WFloat (atWidth kind (floatPowInt p n)))

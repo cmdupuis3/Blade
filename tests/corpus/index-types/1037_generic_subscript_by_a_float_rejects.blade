@@ -1,0 +1,7 @@
+// TEST: A Generic Subscript That A Kernel's Cells Make A Float (rejects)
+// Gap G785: through a second generic function, at a call whose argument was open. It reached g++.
+// ERROR: BL4003
+let u = [10, 20, 40]
+function pick(x: T^1, i: S) -> T^0 = x(i)
+function through(x: T^1, i: S) -> T^0 = pick(x, i)
+let a = method_for([0.5, 1.5]) <@> lambda(f) -> through(u, f) |> compute

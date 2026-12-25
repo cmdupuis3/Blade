@@ -2102,6 +2102,8 @@ let mpiDatatypeOf (et: ElemType) : string option =
     | ETFloat32 -> Some "MPI_FLOAT"
     | ETInt64 -> Some "MPI_LONG_LONG"
     | ETInt32 -> Some "MPI_INT"
+    | ETNat32 -> Some "MPI_UNSIGNED"
+    | ETNat64 -> Some "MPI_UNSIGNED_LONG_LONG"
     | ETComplex128 -> Some "MPI_C_DOUBLE_COMPLEX"
     | ETComplex64 -> Some "MPI_C_FLOAT_COMPLEX"
     | _ -> None
@@ -3106,7 +3108,7 @@ let installCppNameTable (modul: IRModule) : IRModule =
     let rec plainScalar (t: IRType) =
         match t with
         | Tagged inner -> plainScalar inner
-        | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETBool | ETUnit) | IRTNat _ | IRTUnit -> true
+        | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETBool | ETUnit) | IRTNat _ | IRTUnit -> true
         | _ -> false
     let rec functionValued (t: IRType) =
         match t with
@@ -3343,6 +3345,8 @@ let installTextIndexAliases (modules: IRModule list) : unit =
 let primTypeToCpp = function
     | ETInt32 -> "int32_t"
     | ETInt64 -> "int64_t"
+    | ETNat32 -> "uint32_t"
+    | ETNat64 -> "uint64_t"
     | ETFloat32 -> "float"
     | ETFloat64 -> "double"
     | ETComplex64 -> "std::complex<float>"
@@ -3533,7 +3537,7 @@ and irTypeToCpp = function
         | IRefNamed name when name.StartsWith("__") -> irTypeToCpp inner
         | IRefNamed name ->
             (match inner with
-             | IRTScalar (ETInt64 | ETInt32)
+             | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64)
                  when Set.contains (Blade.Types.TypeOrigins.cppName name) (emission ()).Names.TextIndexAliases.Value ->
                  irTypeToCpp inner
              | _ -> typeCppName name)

@@ -29,6 +29,29 @@
 #pragma once
 
 // ---------------------------------------------------------------------------
+// THE g++ 15 / 16 PERMUTATION FAULT (gap G780). The `forwprop` pass of g++ 15.3,
+// 16.1 and 16.2 merges the permutations of two butterflies (`x + y, x - y`, twice)
+// and can put the merged one ahead of the load it reads: the program computes with
+// an undefined register, without a message (`sp.ifft2` at 2 x 3 was the witness).
+// The merge is new in GCC 15; 14.2 is right. Its test, can_blend_vec_perm_simplify_seqs_p,
+// compares the second input's definition with the first of the two permutations it
+// will reuse (v_1_stmt) and not with the other (v_2_stmt).
+//
+// So the pass is off for every function from here on. A pragma, so that a program
+// written by `blade emit` and compiled by hand has it; Build.optFlags passes the
+// same option, which also covers the standard headers above this line. Turning off
+// the SLP vectorizer instead is not enough (measured: 6 of 30 builds stay wrong with
+// 16.2), and a pragma cannot name one instance of the pass.
+//
+// NO UPPER BOUND: no fixed release is known (2026-12-24). GCC's trunk tests both
+// permutations (vec_perm_simplify_seq_v_in_before_p, commit 69a4682, 2026-12-08);
+// give the condition an end here and in Build.permutationGuardFlagsFor when a
+// release carries that. `-DBLADE_KEEP_FORWPROP` leaves the pass on.
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 15 && !defined(BLADE_KEEP_FORWPROP)
+  #pragma GCC optimize ("no-tree-forwprop")
+#endif
+
+// ---------------------------------------------------------------------------
 // BLADE_RESTRICT -- restrict qualifier on a pointer declaration.
 //
 //  * nvcc's DEVICE pass accepts `__restrict__` regardless of host compiler, and

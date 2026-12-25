@@ -237,7 +237,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
             StmtLet { Mutability = BindLet; Pattern = mkPat span (PatVar n); Type = ty; Value = v }
         let rawZero =
             match env.Shared.Subst.Resolve at.ElemType with
-            | IRTScalar (ETInt32 | ETInt64) -> Some (lit 0L)
+            | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> Some (lit 0L)
             | IRTScalar (ETFloat32 | ETFloat64) -> Some (syn (ExprLit (LitFloat 0.0)))
             | IRTScalar (ETComplex64 | ETComplex128) ->
                 let z = syn (ExprLit (LitFloat 0.0))
@@ -421,7 +421,7 @@ let lower window (ie: InferEntries) (env: TypeEnv) annot (annotTy: IRType) (at: 
             | _ -> None
         let bandPad =
             match env.Shared.Subst.Resolve at.ElemType with
-            | IRTScalar (ETInt32 | ETFloat32) -> 16L
+            | IRTScalar (ETInt32 | ETNat32 | ETFloat32) -> 16L
             | _ -> 8L
         let bandSpec =
             match windowCandidate, outcome with

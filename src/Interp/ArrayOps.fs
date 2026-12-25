@@ -59,6 +59,8 @@ let private toF64v (v: Value) : float =
     | VFloat32 f -> float f
     | VInt n -> float n
     | VInt32 n -> float n
+    | VNat32 n -> float n
+    | VNat64 n -> float n
     | VBool b -> if b then 1.0 else 0.0
     | VChar c -> float (int c)
     | VComplex (r, _) -> r
@@ -69,6 +71,8 @@ let private toI64v (v: Value) : int64 =
     match v with
     | VInt n -> n
     | VInt32 n -> int64 n
+    | VNat32 n -> int64 n
+    | VNat64 n -> int64 n
     | VFloat f -> int64 f
     | VFloat32 f -> int64 (float f)
     | VBool b -> if b then 1L else 0L
@@ -84,6 +88,8 @@ let private toF32v (v: Value) : float32 =
     | VFloat f -> float32 f
     | VInt n -> float32 n
     | VInt32 n -> float32 n
+    | VNat32 n -> float32 n
+    | VNat64 n -> float32 n
     | VBool b -> if b then 1.0f else 0.0f
     | VChar c -> float32 (int c)
     | VComplex (r, _) -> float32 r
@@ -94,12 +100,29 @@ let private toF32v (v: Value) : float32 =
 let private toI32v (v: Value) : int32 =
     match v with
     | VInt32 n -> n
+    | VNat32 n -> int32 n
+    | VNat64 n -> int32 n
     | VInt n -> int32 n
     | VFloat f -> int32 f
     | VFloat32 f -> int32 f
     | VBool b -> if b then 1 else 0
     | VChar c -> int32 c
     | _ -> 0
+
+/// An unsigned cell's value: a signed integer wraps to unsigned.
+let private toNatv (v: Value) : uint64 =
+    match v with
+    | VNat32 n -> uint64 n
+    | VNat64 n -> n
+    | VInt n -> uint64 n
+    | VInt32 n -> uint64 (int64 n)
+    | VFloat f -> uint64 f
+    | VFloat32 f -> uint64 (float f)
+    | VBool b -> if b then 1UL else 0UL
+    | VChar c -> uint64 (int c)
+    | _ -> 0UL
+
+let private toNat32v (v: Value) : uint32 = uint32 (toNatv v)
 
 let private toComplexv (v: Value) : float * float =
     match v with
@@ -119,6 +142,8 @@ let private toBoolv (v: Value) : bool =
     | VBool b -> b
     | VInt n -> n <> 0L
     | VInt32 n -> n <> 0
+    | VNat32 n -> n <> 0u
+    | VNat64 n -> n <> 0UL
     | _ -> false
 
 // Element-type projection
@@ -149,6 +174,8 @@ let private storeLen (s: Store) : int =
     | SInt a -> a.Length
     | SFloat32 a -> a.Length
     | SInt32 a -> a.Length
+    | SNat32 a -> a.Length
+    | SNat64 a -> a.Length
     | SComplex a -> a.Length
     | SComplex64 a -> a.Length
     | SBool a -> a.Length
@@ -164,6 +191,8 @@ let private sliceStore (s: Store) (start: int) (len: int) : Store =
     | SInt a -> SInt (Array.sub a start len)
     | SFloat32 a -> SFloat32 (Array.sub a start len)
     | SInt32 a -> SInt32 (Array.sub a start len)
+    | SNat32 a -> SNat32 (Array.sub a start len)
+    | SNat64 a -> SNat64 (Array.sub a start len)
     | SComplex a -> SComplex (Array.sub a start len)
     | SComplex64 a -> SComplex64 (Array.sub a start len)
     | SBool a -> SBool (Array.sub a start len)
@@ -176,6 +205,8 @@ let rec private deepCopyStore (s: Store) : Store =
     | SInt a -> SInt (Array.copy a)
     | SFloat32 a -> SFloat32 (Array.copy a)
     | SInt32 a -> SInt32 (Array.copy a)
+    | SNat32 a -> SNat32 (Array.copy a)
+    | SNat64 a -> SNat64 (Array.copy a)
     | SComplex a -> SComplex (Array.copy a)
     | SComplex64 a -> SComplex64 (Array.copy a)
     | SBool a -> SBool (Array.copy a)
@@ -192,6 +223,8 @@ let storeOfElemType (elemTy: IRType) (n: int) : Store =
     | Some ETFloat32 -> SFloat32 (Array.zeroCreate n)
     | Some ETInt64 -> SInt (Array.zeroCreate n)
     | Some ETInt32 -> SInt32 (Array.zeroCreate n)
+    | Some ETNat32 -> SNat32 (Array.zeroCreate n)
+    | Some ETNat64 -> SNat64 (Array.zeroCreate n)
     | Some ETComplex128 -> SComplex (Array.zeroCreate n)
     | Some ETComplex64 -> SComplex64 (Array.zeroCreate n)
     | Some ETBool -> SBool (Array.zeroCreate n)
@@ -207,6 +240,8 @@ let storeOfValues (elemTy: IRType) (vs: Value[]) : Store =
     | Some ETFloat32 -> SFloat32 (vs |> Array.map toF32v)
     | Some ETInt64 -> SInt (vs |> Array.map toI64v)
     | Some ETInt32 -> SInt32 (vs |> Array.map toI32v)
+    | Some ETNat32 -> SNat32 (vs |> Array.map toNat32v)
+    | Some ETNat64 -> SNat64 (vs |> Array.map toNatv)
     | Some ETComplex128 ->
         SComplex (vs |> Array.map (fun v -> let (r, i) = toComplexv v in struct (r, i)))
     | Some ETComplex64 -> SComplex64 (vs |> Array.map toComplex64v)
@@ -278,6 +313,8 @@ let readCell (arr: BladeArray) (coords: int64 list) : Value =
         | [ i ], SInt a -> VInt (a[int i])
         | [ i ], SFloat32 a -> VFloat32 (a[int i])
         | [ i ], SInt32 a -> VInt32 (a[int i])
+        | [ i ], SNat32 a -> VNat32 (a[int i])
+        | [ i ], SNat64 a -> VNat64 (a[int i])
         | [ i ], SComplex a -> let struct (r, im) = a[int i] in VComplex (r, im)
         | [ i ], SComplex64 a -> let struct (r, im) = a[int i] in VComplex64 (r, im)
         | [ i ], SBool a -> VBool (a[int i])
@@ -296,6 +333,8 @@ let writeCell (arr: BladeArray) (coords: int64 list) (v: Value) : unit =
         | [ i ], SInt a -> a[int i] <- toI64v v
         | [ i ], SFloat32 a -> a[int i] <- toF32v v
         | [ i ], SInt32 a -> a[int i] <- toI32v v
+        | [ i ], SNat32 a -> a[int i] <- toNat32v v
+        | [ i ], SNat64 a -> a[int i] <- toNatv v
         | [ i ], SComplex a -> let (r, im) = toComplexv v in a[int i] <- struct (r, im)
         | [ i ], SComplex64 a -> a[int i] <- toComplex64v v
         | [ i ], SBool a -> a[int i] <- toBoolv v
@@ -464,6 +503,8 @@ let rec zeroOfElemTy (elemTy: IRType) : Value =
     | Some ETFloat32 -> VFloat32 0.0f
     | Some ETInt64 -> VInt 0L
     | Some ETInt32 -> VInt32 0
+    | Some ETNat32 -> VNat32 0u
+    | Some ETNat64 -> VNat64 0UL
     | Some ETComplex128 -> VComplex (0.0, 0.0)
     | Some ETComplex64 -> VComplex64 (0.0f, 0.0f)
     | Some ETBool -> VBool false
@@ -949,11 +990,10 @@ let fallbackDense (a: BladeArray) : BladeArray = copyBladeArray a
 
 // 5 Reductions.
 
-/// Row-major flat leaves of an array (rank-1: its elements).
-let private flatLeaves (arr: BladeArray) : Value[] =
-    let out = ResizeArray<Value>()
+/// Visits the leaves of an array in row-major order, each read when it is reached.
+let private iterLeaves (arr: BladeArray) (visit: Value -> unit) : unit =
     let rec loop (dim: int) (acc: int64 list) =
-        if dim = arr.Extents.Length then out.Add(readCell arr (List.rev acc))
+        if dim = arr.Extents.Length then visit (readCell arr (List.rev acc))
         else
             let e = arr.Extents[dim]
             let mutable i = 0L
@@ -961,6 +1001,11 @@ let private flatLeaves (arr: BladeArray) : Value[] =
                 loop (dim + 1) (i :: acc)
                 i <- i + 1L
     loop 0 []
+
+/// Row-major flat leaves of an array (rank-1: its elements).
+let private flatLeaves (arr: BladeArray) : Value[] =
+    let out = ResizeArray<Value>()
+    iterLeaves arr out.Add
     out.ToArray()
 
 /// The fold of `count` cells, in order.
@@ -985,16 +1030,18 @@ let private foldLive (count: int) (cell: int -> Value) (fold: Value -> Value -> 
 /// parity, m2-design 5). Without init: seed = arr[0], fold i=1..n-1; empty
 /// panics BL8003 "reduce: empty array, no reduction possible" (matches
 /// blade_rt). With init: seed = init, fold all i from 0; empty result is init.
+/// Each cell is READ WHEN THE FOLD REACHES IT, so a kernel that writes the array
+/// it folds is seen by the later steps, as in the compiled lanes (gap G764: a
+/// snapshot of the cells was folded).
 let reduceArray (arr: BladeArray) (fold: Value -> Value -> Value) (init: Value option) : Value =
-    match arr.Extents with
-    | [| n |] -> foldLive (int n) (fun k -> readCell arr [ int64 k ]) fold init
-    | _ ->
-        let leaves = flatLeaves arr
-        foldLive leaves.Length (fun k -> leaves[k]) fold init
+    // (the k-th cell in row-major order, of any rank)
+    let coords (k: int) = Array.foldBack (fun e (k, acc) -> (k / e, k % e :: acc)) arr.Extents (int64 k, []) |> snd
+    foldLive (int (Array.fold (*) 1L arr.Extents)) (fun k -> readCell arr (coords k)) fold init
 
 /// prodsum(x1..xk) = sum_t prod_l xl[t] over rank-1 equal-extent arrays; seed
 /// 0; empty extent = 0 (IRProdSum, m2-design 0.8). Uses Numerics for
-/// bit-exact promotion; the seed's type follows the first arg's element type.
+/// bit-exact promotion; the seed IS the first arg's element type, so an Int32
+/// sum wraps at 32 bits and a Float32 one rounds per addition (G776).
 let prodSum (args: BladeArray list) : Value =
     match args with
     | [] -> VInt 0L
@@ -1009,6 +1056,8 @@ let prodSum (args: BladeArray list) : Value =
             | Some ETFloat64 -> VFloat 0.0
             | Some ETComplex128 -> VComplex (0.0, 0.0)
             | Some ETComplex64 -> VComplex64 (0.0f, 0.0f)
+            | Some ETNat32 -> VNat32 0u
+            | Some ETNat64 -> VNat64 0UL
             | _ -> VInt 0L
         let mutable sum = zero
         for t in 0 .. n - 1 do
@@ -1033,6 +1082,8 @@ let private cmpValues (a: Value) (b: Value) : int =
     match a, b with
     | VInt x, VInt y -> compare x y
     | VInt32 x, VInt32 y -> compare x y
+    | VNat32 x, VNat32 y -> compare x y
+    | VNat64 x, VNat64 y -> compare x y
     | VBool x, VBool y -> compare x y
     | VString x, VString y -> N.codePointCompare x y
     | _ -> compare (toF64v a) (toF64v b)
@@ -1100,7 +1151,17 @@ let uniqueArray (arr: BladeArray) : BladeArray =
 
 /// sort(arr, key): STABLE ascending sort by key(v) (List.sortWith is stable).
 let sortArray (arr: BladeArray) (key: Value -> Value) : BladeArray =
-    let sorted = elems1 arr |> List.sortWith (fun a b -> cmpValues (key a) (key b))
+    // The keys first, in order: a key that fails is the program's failure, and one
+    // raised inside the comparer comes back as List.sortWith's own error (G844).
+    // Fewer than two elements compare nothing, and their key is never called, as in
+    // the compiled lanes (sql-sort/009).
+    let sorted =
+        match elems1 arr with
+        | [] | [ _ ] as few -> few
+        | vs ->
+            vs |> List.map (fun v -> struct (key v, v))
+            |> List.sortWith (fun (struct (a, _)) (struct (b, _)) -> cmpValues a b)
+            |> List.map (fun (struct (_, v)) -> v)
     mkRank1 arr.ElemType arr.IndexTypes sorted
 
 /// intersect(a, b): a's elements that also appear in b, first-occurrence, deduped.
@@ -1212,6 +1273,8 @@ let rec private mapStoreLeaves (f: Value -> Value) (s: Store) : Store =
     | SInt a -> SInt (a |> Array.map (fun x -> toI64v (f (VInt x))))
     | SFloat32 a -> SFloat32 (a |> Array.map (fun x -> toF32v (f (VFloat32 x))))
     | SInt32 a -> SInt32 (a |> Array.map (fun x -> toI32v (f (VInt32 x))))
+    | SNat32 a -> SNat32 (a |> Array.map (fun x -> toNat32v (f (VNat32 x))))
+    | SNat64 a -> SNat64 (a |> Array.map (fun x -> toNatv (f (VNat64 x))))
     | SComplex a ->
         SComplex (a |> Array.map (fun (struct (r, i)) ->
             let (nr, ni) = toComplexv (f (VComplex (r, i))) in struct (nr, ni)))
@@ -1590,6 +1653,8 @@ let luSolveArray (lu: BladeArray) (piv: BladeArray) (rhs: BladeArray) (transpose
             match indexArray piv [VInt (int64 k)] with
             | VInt p -> int p
             | VInt32 p -> int p
+            | VNat32 p -> int p
+            | VNat64 p -> int p
             | VFloat p -> int p
             | _ -> k
         let x = Array.init n (fun i -> toF64v (indexArray rhs [VInt (int64 i)]))
@@ -1792,6 +1857,8 @@ let rec private compactCell (data: Store) (i: int) : Value =
     | SInt a -> VInt (a[i])
     | SFloat32 a -> VFloat32 (a[i])
     | SInt32 a -> VInt32 (a[i])
+    | SNat32 a -> VNat32 (a[i])
+    | SNat64 a -> VNat64 (a[i])
     | SComplex a -> let struct (r, im) = a[i] in VComplex (r, im)
     | SComplex64 a -> let struct (r, im) = a[i] in VComplex64 (r, im)
     | SBool a -> VBool (a[i])
@@ -1911,7 +1978,8 @@ let compoundToDense (cv: CompoundValue) : BladeArray =
       Data = storeOfValues cv.ElemType vs }
 
 /// reduce over a compound's present cells (init required for the always-emitted
-/// empty guard; without init, empty panics -- matching genReduceBinding).
+/// empty guard; without init, empty panics -- matching genReduceBinding). Over the
+/// stored cells themselves, not a copy: the kernel may write them (gap G764).
 let compoundReduce (cv: CompoundValue) (fold: Value -> Value -> Value) (init: Value option) : Value =
     foldLive (compoundCompactCount cv) (compoundCompactCell cv) fold init
 
@@ -2074,7 +2142,8 @@ let sparseToDense (sv: SparseValue) : BladeArray =
       Extents = [| int64 n |]
       Data = storeOfValues sv.ElemType vs }
 
-/// reduce over a sparse's cells (key order; init drives the empty guard).
+/// reduce over a sparse's cells (key order; init drives the empty guard), the
+/// stored cells themselves as compoundReduce's are.
 let sparseReduce (sv: SparseValue) (fold: Value -> Value -> Value) (init: Value option) : Value =
     foldLive (sparseCompactCount sv) (sparseCompactCell sv) fold init
 
@@ -2101,6 +2170,8 @@ let private valueDedupKey (v: Value) : string =
     match v with
     | VInt n -> "i" + string n
     | VInt32 n -> "i" + string (int64 n)
+    | VNat32 n -> "i" + string n
+    | VNat64 n -> "i" + string n
     | VString s -> "s" + s
     | VBool b -> "b" + (if b then "1" else "0")
     | VFloat f -> "f" + f.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
@@ -2260,7 +2331,7 @@ let buildGroupBy (idxTys: IRIndexType list) (gk: GroupKeysValue) (vals: BladeArr
 
 let private isPrintableScalarEt (et: ElemType) : bool =
     match et with
-    | ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool | ETComplex64 | ETComplex128 | ETString -> true
+    | ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool | ETComplex64 | ETComplex128 | ETString -> true
     | ETUnit -> false
 
 /// Render one array cell exactly as `cout << name[...]` for its element type,
@@ -2273,6 +2344,8 @@ let private formatCell (et: ElemType) (v: Value) : string =
         | VFloat32 f -> formatFloat15 (float f)
         | VInt n -> formatFloat15 (float n)
         | VInt32 n -> formatFloat15 (float n)
+        | VNat32 n -> formatFloat15 (float n)
+        | VNat64 n -> formatFloat15 (float n)
         | VComplex (r, _) -> formatFloat15 r
         | VComplex64 (r, _) -> formatFloat15 (float r)
         | _ -> formatFloat15 nan
@@ -2282,17 +2355,30 @@ let private formatCell (et: ElemType) (v: Value) : string =
         | VFloat f -> formatFloat32 (float32 f)
         | VInt n -> formatFloat32 (float32 n)
         | VInt32 n -> formatFloat32 (float32 n)
+        | VNat32 n -> formatFloat32 (float32 n)
+        | VNat64 n -> formatFloat32 (float32 n)
         | _ -> formatFloat32 (float32 nan)
     | ETInt64 ->
         match v with
         | VInt n -> formatInt64 n
         | VInt32 n -> formatInt64 (int64 n)
+        | VNat32 n -> formatInt64 (int64 n)
+        | VNat64 n -> formatInt64 (int64 n)
         | VBool b -> formatInt64 (if b then 1L else 0L)
         | VFloat f -> formatInt64 (int64 f)
         | _ -> formatInt64 0L
+    | ETNat32 | ETNat64 ->
+        match v with
+        | VNat32 n -> formatNat (uint64 n)
+        | VNat64 n -> formatNat n
+        | VInt n -> formatNat (if et = ETNat32 then uint64 (uint32 n) else uint64 n)
+        | VInt32 n -> formatNat (if et = ETNat32 then uint64 (uint32 n) else uint64 (int64 n))
+        | _ -> formatNat 0UL
     | ETInt32 ->
         match v with
         | VInt32 n -> formatInt32 n
+        | VNat32 n -> formatInt32 (int32 n)
+        | VNat64 n -> formatInt32 (int32 n)
         | VInt n -> formatInt32 (int32 n)
         | VChar c -> formatInt32 (int32 c)
         | _ -> formatInt32 0
@@ -2310,6 +2396,8 @@ let private formatCell (et: ElemType) (v: Value) : string =
         | VFloat32 f -> fc (float f) 0.0
         | VInt n -> fc (float n) 0.0
         | VInt32 n -> fc (float n) 0.0
+        | VNat32 n -> fc (float n) 0.0
+        | VNat64 n -> fc (float n) 0.0
         | _ -> fc 0.0 0.0
     | ETString ->
         match v with
@@ -2449,6 +2537,8 @@ let rec private raggedFlatValues (s: Store) : Value list =
     | SInt a -> a |> Array.toList |> List.map VInt
     | SFloat32 a -> a |> Array.toList |> List.map VFloat32
     | SInt32 a -> a |> Array.toList |> List.map VInt32
+    | SNat32 a -> a |> Array.toList |> List.map VNat32
+    | SNat64 a -> a |> Array.toList |> List.map VNat64
     | SComplex a -> a |> Array.toList |> List.map (fun (struct (r, im)) -> VComplex (r, im))
     | SComplex64 a -> a |> Array.toList |> List.map (fun (struct (r, im)) -> VComplex64 (r, im))
     | SBool a -> a |> Array.toList |> List.map VBool

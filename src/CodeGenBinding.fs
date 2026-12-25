@@ -576,7 +576,7 @@ let planRecPrintReplays (modul: IRModule) : unit =
                 | ArrayElem at ->
                     let elemOk =
                         match IR.stripUnits at.ElemType with
-                        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32) -> true
+                        | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64) -> true
                         | _ -> false
                     let lits =
                         at.IndexTypes |> List.map (fun ix ->
@@ -2776,7 +2776,7 @@ and private genComputeApplyBinding (ctx: CodeGenContext) (binding: IRBinding) (b
                 ixs |> List.choose (fun ix ->
                     match ix.Extent with
                     | IRSparseKeys (SkRuntime (IRVar (kid, _))) -> Some kid
-                    | IRCompoundMask (IRVar (mid, _)) -> Some mid
+                    | IRCompoundMask (IRVar (mid, _), _) -> Some mid
                     | _ -> None)
             | _ -> [])
         // ... and a deferred map a range BOUND reads (`method_for(0..e(1))`)
@@ -3191,7 +3191,26 @@ and private genGuardedComputation (ctx: CodeGenContext) (binding: IRBinding) (bu
     // anything else stays a coded refusal. A guard over ONE map application
     // keeps the kernel wrap below, which composes the stage into the guarded
     // kernel.
-    if not functorWrappers.IsEmpty && not resolvedApply then
+    //
+    // A body of STATIC shape runs only where the condition holds (G790), its stage
+    // with it: the zeros need no run of it.
+    let inert = (match body with IRVar (id, _) -> not (Map.containsKey id ctx.DeferredComputations) | IRParam _ -> true | _ -> false)
+    let packed = (match classifyOutputStorage binding.Type with AllocSymmetric | AllocAntisymmetric | AllocPerGroupStrict _ -> true | _ -> false)
+    let alwaysTaken = (match cond with IRLit (IRLitBool true) -> true | _ -> false)
+    if not resolvedApply && not alwaysTaken && not (inert && functorWrappers.IsEmpty && not packed) && (IRLift.staticGuardShape binding.Type).IsSome then
+        let staged (e: IRExpr) = functorWrappers |> List.fold (fun acc w -> IRFunctorMap (w, acc)) e
+        // (a stage reads its array by name: a call, a view or a literal under one is bound first)
+        let (lets, tail) = IRLift.peelLetChain body
+        let guarded =
+            match tail with
+            | IRVar _ -> body |> staged
+            | _ when functorWrappers.IsEmpty || isComputation -> body |> staged
+            | IRApplyCombinator _ | IRComposeApply _ | IRChoice _ | IRFallback _ | IRFunctorMap _ | IRGuard _ | IRSequence _ -> IRLift.wrapLets lets (staged tail)
+            | _ ->
+                let id, ty = builder.FreshId(), inferExprType tail
+                IRLift.wrapLets (lets @ [ (id, ty, tail) ]) (staged (IRVar (id, ty)))
+        genTakenGuard ctx binding builder ind name cond guarded
+    elif not functorWrappers.IsEmpty && not resolvedApply then
         let staged = functorWrappers |> List.fold (fun acc w -> IRFunctorMap (w, acc)) body
         let stageTotal (w: IRExpr) =
             match resolveCallable w with
@@ -3232,6 +3251,7 @@ and private genGuardedComputation (ctx: CodeGenContext) (binding: IRBinding) (bu
                 match retTy with
                 | IRTScalar ETBool -> IRLit (IRLitBool false)
                 | IRTScalar ETInt64 | IRTScalar ETInt32 -> IRLit (IRLitInt 0L)
+                | IRTScalar (ETNat32 | ETNat64 as et) -> IRUnaryOp (IRCast (et, SrcLoc.Nowhere), IRLit (IRLitInt 0L))
                 | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), _) -> IRLit (IRLitInt 0L)
                 | t when scalarElemOf t = Some ETFloat32 -> IRLit (IRLitFloat32 0.0f)
                 | _ -> IRLit (IRLitFloat 0.0)
@@ -3346,6 +3366,8 @@ and private genGuardedComputation (ctx: CodeGenContext) (binding: IRBinding) (bu
                 | IRTScalar ETBool -> "false"
                 | t when scalarElemOf t = Some ETInt32 -> "0"
                 | t when scalarElemOf t = Some ETInt64 -> "0LL"
+                | t when scalarElemOf t = Some ETNat32 -> "0U"
+                | t when scalarElemOf t = Some ETNat64 -> "0ULL"
                 | t when scalarElemOf t = Some ETFloat32 -> "0.0f"
                 | _ -> "0.0"
             let extentsAlias = $"{ind}const size_t* {name}_extents = {bodyName}.extents;"
@@ -3353,6 +3375,23 @@ and private genGuardedComputation (ctx: CodeGenContext) (binding: IRBinding) (bu
             // Deterministic deallocation, site 5c: `guard` over a CONCRETE
             // array. Extents borrowed from `<name>__gbody`, which registered
             // above via genBinding, so reverse order frees this result first.
+            if packed then
+                // a packed pool holds only its canonical cells: the pool is copied, or
+                // zeroed, whole (a loop over every (i, j) ran past its end, gap G1005)
+                let (spec, symmArg, allocRhs, countExpr) = poolLike name elemType rank (name + "_extents") binding.Type
+                registerMaterializedAllocs [ MatPoolSpec (name, spec, elemType, rank, symmArg, name + "_extents", None) ]
+                let ctx' = addVarName binding.Id name ctxC
+                (codeB @ codeC @ [ ""; extentsAlias; $"{ind}Array<{elemType}, {rank}> {name} = {allocRhs};"
+                                   $"{ind}if ({condName}) std::copy_n(nested_array_utilities::pool_base({bodyName}.data), {countExpr}, nested_array_utilities::pool_base({name}.data));"
+                                   $"{ind}else std::fill_n(nested_array_utilities::pool_base({name}.data), {countExpr}, {elemType}(0));" ], ctx')
+            elif isCompoundArrayType arr || isSparseArrayType arr then
+                // the kept cells copied over the shared key table (formalism 2.7), then zeroed
+                let (copyCode, ctxR) = genBinding ctxC { binding with Value = IRVar (bodyId, binding.Type); IsMutable = true } builder
+                (codeB @ codeC @ copyCode @ [ $"{ind}if (!{condName}) std::fill_n({name}.data, {name}.size(), {elemType}(0));" ], ctxR)
+            elif isRaggedArrayType arr || isDepIdxArrayType arr then
+                (codegenError ctx ind "a guard over a ragged array has no zeros of its row lengths in the C++ lane - select with an `if`, or guard the map that makes its cells",
+                 addVarName binding.Id name ctxC)
+            else
             if isFreeableDenseArrayType arr then
                 registerPoolAlloc AllocDense elemType rank "nullptr" (name + "_extents") name None
             let mutable loopLines = []
@@ -3376,6 +3415,52 @@ and private genGuardedComputation (ctx: CodeGenContext) (binding: IRBinding) (bu
             let code = genScalarBinding ctx name guardExpr binding.Type
             let ctx' = addVarName binding.Id name ctx
             (code, ctx')
+
+/// A guard whose body runs only where its condition holds (formalism 10.4, G790): the
+/// result's array, then the condition, then the body in a branch of its own, its cells
+/// copied out before the branch's arrays are freed, or zeros. The deferred names the
+/// body forces are forced ahead of the branch (IRLift.guardNamedInputs says why).
+and private genTakenGuard (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (ind: string) (name: string) (cond: IRExpr) (body: IRExpr) : string list * CodeGenContext =
+    let (elemType, axes) =
+        match IRLift.staticGuardShape binding.Type with
+        | Some (at, axes) -> (elemTypeToCpp at.ElemType, axes)
+        | None -> Blade.Failure.unreachable "C++ generator (guard)" "genTakenGuard: a guard of a shape only its body tells"
+    let extentsName = $"{name}_extents"
+    let (extentsDecl, ownedExtents) = emitExtentsTable ind extentsName axes.Length (axes |> List.map (fun n -> (string n, true)))
+    let (spec, symmArg, allocRhs, countExpr) = poolLike name elemType axes.Length extentsName binding.Type
+    let cells = if spec = AllocDense then string (List.fold (*) 1L axes) else countExpr
+    // `let t = f(x) in <map>`, an operand the lift bound: the map is what is computed
+    let (lets, tail) = IRLift.peelLetChain body
+    let value = IRLift.wrapLets lets (match tail with IRCompute _ -> tail | _ -> IRCompute tail)
+    let bodyName = $"{name}__gbody"
+    let branch (ctx: CodeGenContext) =
+        let tmp : IRBinding =
+            { Id = builder.FreshId(); Name = bodyName; Type = binding.Type; Value = value; IsConst = true; IsMutable = false }
+        let allocDepth = allocScopeDepth ()
+        pushAllocScope SLoop Set.empty
+        try
+            let (code, inner) = genBinding { ctx with Indent = ctx.Indent + 1 } tmp builder
+            let copied = $"{ind}    std::copy_n(nested_array_utilities::pool_base({bodyName}.data), {cells}, nested_array_utilities::pool_base({name}.data));"
+            let left = ctx.DeferredComputations |> Map.toList |> List.map fst |> List.filter (fun id -> not (inner.DeferredComputations.ContainsKey id))
+            (code @ [ copied ] @ popAllocScopeFrees (ind + "    "), left)
+        finally truncateAllocScopeStack allocDepth
+    // (a name the body still forced inside the branch is forced ahead of it, and the branch rendered again)
+    let rec settled (ctx: CodeGenContext) (forced: IRId list) (accCode: string list) =
+        let (code, ctx) = forceDeferredBindingIds ctx builder ($"{name}__def") forced
+        match branch ctx with
+        | (lines, []) -> (accCode @ code, lines, ctx)
+        | (_, left) -> settled ctx left (accCode @ code)
+    let allocated = extentsDecl @ [ $"{ind}Array<{elemType}, {axes.Length}> {name} = {allocRhs};" ]
+    registerMaterializedAllocs [ MatPoolSpec (name, spec, elemType, axes.Length, symmArg, extentsName, ownedExtents) ]
+    let once : IRBinding =
+        { Id = builder.FreshId(); Name = $"{name}__gcond"; Type = IRTScalar ETBool; Value = cond; IsConst = true; IsMutable = false }
+    let (condCode, ctx) = genBinding ctx once builder
+    let (forceCode, taken, ctx) = settled ctx (IRLift.guardNamedInputs (fun id -> Map.tryFind id ctx.DeferredComputations) body) []
+    (allocated @ condCode @ forceCode
+     @ [ $"{ind}if ({name}__gcond) {{   // {name}: the guarded computation runs only where its condition holds" ]
+     @ taken
+     @ [ $"{ind}}} else std::fill_n(nested_array_utilities::pool_base({name}.data), {cells}, {elemType}(0));" ],
+     addVarName binding.Id name ctx)
 
 /// genComputeBinding's homogeneous n-ary sequence.
 and private genComputeSequenceBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (ind: string) (name: string) (functorWrappers: IRExpr list) (elems: IRExpr list) : string list * CodeGenContext =
@@ -5317,7 +5402,7 @@ and treeLeafInputForces (ctx: CodeGenContext) (builder: IRBuilder) (name: string
                         ixs |> List.choose (fun ix ->
                             match ix.Extent with
                             | IRSparseKeys (SkRuntime (IRVar (kid, _))) -> Some kid
-                            | IRCompoundMask (IRVar (mid, _)) -> Some mid
+                            | IRCompoundMask (IRVar (mid, _), _) -> Some mid
                             | _ -> None)
                     | _ -> [])
                 |> List.filter (fun id -> Map.containsKey id ctx.DeferredComputations)
@@ -5376,7 +5461,7 @@ and deferredBinderIsTotal (ctx: CodeGenContext) (id: IRId) : bool =
                 && ixs |> List.forall (fun ix ->
                     match ix.Extent with
                     | IRSparseKeys (SkRuntime (IRVar (kid, _))) -> not (isDef kid) && storedOk kid
-                    | IRCompoundMask (IRVar (mid, _)) -> not (isDef mid) && storedOk mid
+                    | IRCompoundMask (IRVar (mid, _), _) -> not (isDef mid) && storedOk mid
                     | e -> boundOk e)
             let inputOk (a: IRExpr) =
                 match a with
@@ -7512,7 +7597,7 @@ and genReduceBindingInner (ctx: CodeGenContext) (binding: IRBinding) (builder: I
         match parallelFold with
         | Some c ->
             (match elemType with
-             | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32) ->
+             | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64) ->
                 foldKernelBuiltinOp c |> Option.bind (fun op ->
                     ompReductionOperator op |> Option.map (fun r -> (op, r)))
              | _ -> None)
@@ -8568,7 +8653,7 @@ and private admitStreamFoldFuse (ctx: CodeGenContext) (kernelExpr: IRExpr) (seed
              // parameter) with a real output, in a non-MPI, non-CUDA build
              let realOut =
                  match stripUnits leafTy with
-                 | ArrayElem at -> (match stripUnits at.ElemType with IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32) -> true | _ -> false)
+                 | ArrayElem at -> (match stripUnits at.ElemType with IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64) -> true | _ -> false)
                  | _ -> false
              if fk.IsOmpParallel || not fk.Parallelism.IsEmpty || mk.IsOmpParallel || not mk.Parallelism.IsEmpty || mk.IsCudaKernel || fk.IsCudaKernel then
                  Error "a parallel kernel (the stored fold takes Path A / B, whose association v1 does not reproduce)"

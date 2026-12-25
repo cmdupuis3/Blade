@@ -621,7 +621,7 @@ let kernelClaimCheck (env: TypeEnv) (owner: string) (ps: TypedParam list) (body:
     let rec intElemT (t: IRType) =
         match IR.stripUnits (env.Shared.Subst.Resolve t) with
         | IRTIdxTagged (inner, _) -> intElemT inner
-        | IRTScalar (ETInt32 | ETInt64) -> true
+        | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
         | ArrayElem arr -> intElemT arr.ElemType
         | _ -> false
     // A synthesized eta wrapper's clause (`lambda(__k) -> f(__k)`, a named
@@ -1169,7 +1169,7 @@ and operandElemHint (env: TypeEnv) (e: Expr) : ElemType option =
              | _ -> None)
         | _ -> None
     match guess 32 e with
-    | Some (Some (ETFloat32 | ETInt32 | ETComplex64 as et)) -> Some et
+    | Some (Some (ETFloat32 | ETInt32 | ETNat32 | ETNat64 | ETComplex64 as et)) -> Some et
     | _ -> None
 
 /// Pick the zero literal for an element type. ETIndexRef _ requires looking up
@@ -1191,7 +1191,7 @@ and isOpenElemType (env: TypeEnv) (t: IRType) : bool =
 
 and zeroLitForElem (_env: TypeEnv) (et: ElemType) : TypedExprKind =
     match et with
-    | ETInt32 | ETInt64 -> TExprLit (LitInt 0L)
+    | ETInt32 | ETInt64 | ETNat32 | ETNat64 -> TExprLit (LitInt 0L)
     | ETBool -> TExprLit (LitBool false)
     | ETString -> TExprLit (LitString "")
     | _ -> TExprLit (LitFloat 0.0)
@@ -3054,7 +3054,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
             // the tag is dropped: a float or a bool row is still refused.
             let indexMeetsIntParam (paramTy: IRType) (row: IRType) =
                 match env.Shared.Subst.Resolve paramTy, env.Shared.Subst.Resolve row with
-                | IRTScalar (ETInt64 | ETInt32),
+                | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64),
                   (IRTNat _ | IRTIdxTagged (IRTScalar (ETInt32 | ETInt64), _)) -> true
                 | _ -> false
             (List.zip resolvedParamTypes rows)
@@ -3227,10 +3227,10 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                  // The cast domain (formalism 2.4): numbers and Bool only.
                  | Some ((ETString | ETUnit) as s), Some _ ->
                      Some (InvalidCast $"{cname}() expects a numeric operand; got {ppIRType (IRTScalar s)}.")
-                 | Some (ETComplex64 | ETComplex128), Some (ETInt32 | ETInt64 | ETFloat32 | ETFloat64) ->
+                 | Some (ETComplex64 | ETComplex128), Some (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64) ->
                      Some (InvalidCast ($"{cname}() cannot cast a complex value: project a real component first -- "
                                         + "real(z), imag(z), abs(z), or arg(z)."))
-                 | Some (ETFloat32 | ETFloat64), Some (ETInt32 | ETInt64) when
+                 | Some (ETFloat32 | ETFloat64), Some (ETInt32 | ETInt64 | ETNat32 | ETNat64) when
                          (match operand.Kind with
                           | TExprUnaryOp (OpMath ("floor" | "ceil"), _) -> false
                           | _ -> true) ->
@@ -3749,7 +3749,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
             | _ -> None
         let isComplexElem = function ETComplex64 | ETComplex128 -> true | _ -> false
         let isRealScalar = function
-            | Some (ETFloat32 | ETFloat64 | ETInt32 | ETInt64) -> true
+            | Some (ETFloat32 | ETFloat64 | ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
             | _ -> false
         // Upgrade a node's scalar type, preserving a unit-annotation wrapper.
         let withElem (node: TypedExpr) (et: ElemType) : TypedExpr =
@@ -3775,7 +3775,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
             // operands are floating is exactly that alias: adopt the
             // floating element (an integer-valued node over floating
             // operands has no other source).
-            | Some ((ETFloat32 | ETFloat64) as fe), Some (ETInt32 | ETInt64) -> withElem node fe
+            | Some ((ETFloat32 | ETFloat64) as fe), Some (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> withElem node fe
             | _ -> node
         // Let-bound values whose stamp the walk changed: a reference to
         // the binding reads the new element (`{ let e = exp(v); e }`).
@@ -3799,7 +3799,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
                     // real; intrinsics/024).
                     | Some ((ETFloat32 | ETFloat64) as pe)
                             when (match le, re, elemOfType node.Type with
-                                  | (ETFloat32 | ETFloat64), (ETFloat32 | ETFloat64), Some (ETInt32 | ETInt64) -> true
+                                  | (ETFloat32 | ETFloat64), (ETFloat32 | ETFloat64), Some (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
                                   | _ -> false) -> withElem node pe
                     // BOTH operands real after the re-stamp, node stamped
                     // complex: the stamp is a deferred ALIAS, not a
@@ -3840,9 +3840,9 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
                     maybeUpgrade node (Some ce)
                 // Deferred REAL operand (see the intrinsic's IRTInfer
                 // arm): the real intrinsics are Float64-valued.
-                | _, Some ((ETInt32 | ETInt64 | ETFloat32 | ETFloat64) as oe) ->
+                | _, Some ((ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64) as oe) ->
                     (match oe with
-                     | ETInt32 | ETInt64 -> intMathWidened.Value <- true
+                     | ETInt32 | ETInt64 | ETNat32 | ETNat64 -> intMathWidened.Value <- true
                      | _ -> ())
                     (match elemOfType node.Type with
                      | Some ETFloat64 -> node
@@ -3872,7 +3872,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
                 // R18: the integer alias only when BOTH arms are floating
                 // (an integer arm beside a floating one is a mix, not an
                 // alias, and keeps its stamp).
-                | Some ((ETInt32 | ETInt64)), _ | _, Some ((ETInt32 | ETInt64)) ->
+                | Some ((ETInt32 | ETInt64 | ETNat32 | ETNat64)), _ | _, Some ((ETInt32 | ETInt64 | ETNat32 | ETNat64)) ->
                     (match elemOfType a2.Type, elemOfType b2.Type with
                      | Some le, Some re when isComplexElem le || isComplexElem re ->
                          maybeUpgrade node (IR.promoteElemType le re)
@@ -3884,7 +3884,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
                 // R18: a value the walk re-stamped (an intrinsic over an
                 // integer operand) is read at its new element below.
                 (match elemOfType value.Type, elemOfType v2.Type with
-                 | Some (ETInt32 | ETInt64), Some ((ETFloat32 | ETFloat64) as fe) -> restampedLets[vid] <- fe
+                 | Some (ETInt32 | ETInt64 | ETNat32 | ETNat64), Some ((ETFloat32 | ETFloat64) as fe) -> restampedLets[vid] <- fe
                  | _ -> ())
                 let b2 = walk body
                 let node = { t with Kind = TExprLet (name, vid, v2, b2) }
@@ -3904,7 +3904,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
                         | TStmtLet tb when tb.SubBindings.IsEmpty ->
                             let v2 = walk tb.Value
                             (match elemOfType tb.Value.Type, elemOfType v2.Type with
-                             | Some (ETInt32 | ETInt64), Some ((ETFloat32 | ETFloat64) as fe) ->
+                             | Some (ETInt32 | ETInt64 | ETNat32 | ETNat64), Some ((ETFloat32 | ETFloat64) as fe) ->
                                  restampedLets[tb.VarId] <- fe
                                  TStmtLet { tb with Value = v2; Type = (withElem { v2 with Type = tb.Type } fe).Type }
                              | _ -> st)
@@ -3939,7 +3939,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
     let adoptBodyElem (r: IRType) =
         let isRealStamp (t: TypedExpr) =
             match IR.stripUnits (env.Shared.Subst.Resolve t.Type) with
-            | IRTScalar (ETFloat32 | ETFloat64 | ETInt32 | ETInt64) -> true
+            | IRTScalar (ETFloat32 | ETFloat64 | ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
             | _ -> false
         // One of the four complex -> real intrinsics over a complex
         // operand, or real arithmetic over one (the walk's alias arms:
@@ -3957,7 +3957,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
             | _ -> false
         let bodyIsComplexToReal = complexToReal restampedBody
         match IR.stripUnits r, IR.stripUnits restampedBody.Type with
-        | IRTScalar (ETFloat32 | ETFloat64 | ETInt32 | ETInt64), (IRTScalar (ETComplex64 | ETComplex128) as ct) -> ct
+        | IRTScalar (ETFloat32 | ETFloat64 | ETInt32 | ETInt64 | ETNat32 | ETNat64), (IRTScalar (ETComplex64 | ETComplex128) as ct) -> ct
         | IRTScalar (ETComplex64 | ETComplex128), (IRTScalar (ETFloat32 | ETFloat64) as rt) when bodyIsComplexToReal -> rt
         // R18: integer -> real. A real intrinsic over an INTEGER operand
         // is Float64 (formalism 2.4; the scalar rule's answer), and the
@@ -3965,7 +3965,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         // (maybeUpgrade above). `exp(A)` over an Int64 array lifts to
         // this kernel, as do `method_for(A) <@> exp`, `exp <@> A` and
         // `lambda(v) -> exp(v)`: one answer for all of them.
-        | IRTScalar (ETInt32 | ETInt64), (IRTScalar (ETFloat32 | ETFloat64) as rt) when intMathWidened.Value -> rt
+        | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64), (IRTScalar (ETFloat32 | ETFloat64) as rt) when intMathWidened.Value -> rt
         | _ -> r
     let outputElemType =
         let resolved = adoptBodyElem (env.Shared.Subst.Resolve(lambdaInfo.ReturnType))
@@ -3974,7 +3974,15 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         | ArrayElem arr -> arr.ElemType                         // already IRType
         | IRTUnitAnnotated (IRTScalar _, _) as t -> restampScalar t
         | IRTNamed _ as t -> t                                 // struct/sum rows: Array<Struct> output
-        | IRTTuple _ as t -> t                                 // tuple rows: Array<(..,..)> output
+        // tuple rows: Array<(..,..)> output, each member a number with the unit the walk computes for it
+        | IRTTuple ts as t ->
+            (match kernelTupleUnits env Map.empty lambdaInfo.Body with
+             | Some us when us.Length = ts.Length ->
+                 IRTTuple (List.map2 (fun m (u: UnitSig option) ->
+                     match u, IR.stripUnits (env.Shared.Subst.Resolve m) with
+                     | Some sg, (IRTScalar _ as bare) -> IRTUnitAnnotated (bare, sg)
+                     | _ -> m) ts us)
+             | _ -> t)
         // AN HM-POLYMORPHIC RETURN SURVIVES THE FALLBACK. A kernel that
         // reads a captured generic array (`lambda(k) -> a(k)` with
         // `a: Array<T like Idx<n>>`) types its body as the SIGNATURE var
@@ -4371,7 +4379,7 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
                 | TExprUnaryOp (_, x) -> holdsScalarExpr x
                 | TExprApp ({ Kind = TExprVar (n, _, _) }, [ x ])
                     when (match n with
-                          | "Float64" | "Float32" | "Int64" | "Int32" -> true
+                          | "Float64" | "Float32" | "Int64" | "Int32" | "Nat" | "Nat32" | "Nat64" -> true
                           | _ -> false) -> holdsScalarExpr x
                 | TExprVar (_, vid, _) when vid = pid -> false
                 | _ -> concreteScalar e.Type

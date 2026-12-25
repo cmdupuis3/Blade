@@ -126,14 +126,15 @@ let isUnitExprArg (tokens: Token list) : bool =
 /// `Poly` and `Void` are lexer keywords and never reach the name arm.
 let isCaretElementBaseName (name: string) : bool =
     match name with
-    | "Int32" | "Int64"
+    | "Int32" | "Int64" | "Nat32" | "Nat64"
     | "Float32" | "Float64"
     | "Complex64" | "Complex128"
     | "Bool" | "String" | "Char" -> true
     | _ -> false
 
-/// Built-in type names that are not element types: a caret on them is refused
-/// rather than read as a type variable shadowing the built-in.
+/// Built-in type names a caret is refused on rather than read as a type variable
+/// shadowing the built-in: `Dist`, which is no element type, and `Nat`, whose
+/// element spelling is `Nat64`.
 let isNonElementBuiltinName (name: string) : bool =
     match name with
     | "Nat" | "Dist" -> true
@@ -415,6 +416,9 @@ and parseTypeAtom (tokens: Token list) : ParseResult<TypeExpr> =
                 errorC "BL1004" $"`{name}^...` needs an integer literal rank (`{name}^1` is a rank-1 array of {name} elements): a variable rank belongs to a type variable -- write `T^r` for any element, or a literal rank for {name}" line col
         | Some (TokOp "^") when isNonElementBuiltinName name ->
             let (line, col) = currentPos tokens
+            if name = "Nat" then
+                errorC "BL1004" "`Nat^...` is not read: `Nat` is the short spelling of Nat64, and under an index type (`Nat<I>`) a position -- write the element type out, `Nat64^1`" line col
+            else
             errorC "BL1004" $"`{name}` is a built-in type but not an array element type, so `{name}^...` has no meaning: a caret takes a type variable (`T^1`) or a scalar element type (`Float64^1`, `Int64^2`, `Bool^1`)" line col
         | Some (TokOp "^") ->
             // Caret marks a type variable: T^0 = scalar, T^2 = rank-2 array,

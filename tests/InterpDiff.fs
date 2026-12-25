@@ -395,10 +395,12 @@ let runInterpDiffTestsOver (slice: Slice) (categories: string list) : BlockResul
                 let theirs = normalize compiledOut
                 if mine <> theirs then
                     fail name "stdout diverges from compiled binary"
-                    printfn "    interp:   %s"
-                        (mine.Split('\n') |> Array.truncate 3 |> String.concat " | ")
-                    printfn "    compiled: %s"
-                        (theirs.Split('\n') |> Array.truncate 3 |> String.concat " | ")
+                    // From the first line that differs.
+                    let ours, others = mine.Split('\n'), theirs.Split('\n')
+                    let same = Seq.zip ours others |> Seq.takeWhile (fun (a, b) -> a = b) |> Seq.length
+                    let excerpt (lines: string[]) = lines |> Array.skip (min same lines.Length) |> Array.truncate 3 |> String.concat " | "
+                    printfn "    interp:   (line %d) %s" (same + 1) (excerpt ours)
+                    printfn "    compiled: (line %d) %s" (same + 1) (excerpt others)
                 else
                     // Second gate: EXPECT values vs interp output (the bits
                     // channel's suffixes stripped: the pins spell the text).

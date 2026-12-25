@@ -404,8 +404,11 @@ let rec private staticValueToExpr (sv: StaticValue) : Expr =
     // default it again (Float64(2.0) became Float32 after static unfolding).
     | SVInt n -> syn (ExprApp (syn (ExprVar "Int64"), [syn (ExprLit (LitInt n))]))
     | SVInt32 n -> syn (ExprApp (syn (ExprVar "Int32"), [syn (ExprLit (LitInt (int64 n)))]))
+    | SVNat32 n -> syn (ExprApp (syn (ExprVar "Nat32"), [syn (ExprLit (LitInt (int64 n)))]))
+    | SVNat64 n -> syn (ExprApp (syn (ExprVar "Nat64"), [syn (ExprLit (LitInt (int64 n)))]))
     | SVFloat f -> fixedFloatCast "Float64" (syn (ExprLit (LitFloat f)))
     | SVFloat32 f -> fixedFloatCast "Float32" (syn (ExprLit (LitFloat (float f))))
+    | SVQuantity (x, _) -> staticValueToExpr x
     | SVBool b -> syn (ExprLit (LitBool b))
     | SVString s -> syn (ExprLit (LitString s))
     | SVUnit -> syn (ExprLit LitUnit)

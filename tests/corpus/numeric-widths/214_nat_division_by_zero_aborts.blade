@@ -1,0 +1,6 @@
+// TEST: Nat Division By Zero (aborts)
+// The C++ lane divided without the check and died of a signal.
+let a: Nat = 5
+let z: Nat = 0
+let q = a / z
+// ABORT: BL8013

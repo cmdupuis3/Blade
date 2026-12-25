@@ -11,6 +11,8 @@ open System.Text
 type TokenKind =
     // Literals
     | TokInt of int64
+    /// An integer literal above Int64's range that a `Nat` holds.
+    | TokWideInt of uint64
     /// A float literal: its double, and whether its SPELLING denotes a value
     /// the double cannot hold (R19: `1e400` parsed to an infinity, a nonzero
     /// `1e-400` to 0.0) -- the fit judgment must see what the spelling means.
@@ -472,7 +474,10 @@ let scanNumber (state: LexerState) =
         else
             match Int64.TryParse(text) with
             | true, v -> TokInt v
-            | false, _ -> TokError $"Invalid integer: {text}"
+            | false, _ ->
+                match UInt64.TryParse(text) with
+                | true, v -> TokWideInt v
+                | false, _ -> TokError $"Invalid integer: {text}"
 
     // A number glued to a name or a stray `_` (`2x`, `1_`, `0x1G`, `3i`) is one
     // malformed literal, not two tokens: split, `let b = 2x` used to lex as

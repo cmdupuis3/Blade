@@ -190,6 +190,11 @@ type TypeModuleExport = {
     /// The module's OWN type declarations: source name -> identity. An
     /// importer binds `alias.name` and, by the scope rule, the bare name.
     TypeNames: Map<string, string>
+    /// The bodies of the module's own plain type aliases, as written: a bound
+    /// (`type Prob = Float64<min=0.0, max=1.0>`) is nowhere else (TypeEnv.
+    /// SurfaceAliases). An alias naming another one names it resolved, and an
+    /// endpoint that names a static of the module holds its value.
+    Aliases: Map<string, Blade.Ast.TypeExpr>
     /// The module's own variant constructors: source name -> identity.
     CtorNames: Map<string, string>
     Units: Map<string, UnitSig>
@@ -211,6 +216,8 @@ type TypeModuleExport = {
     /// rewriteImportedStaticRefs seed these under "alias.name" (qualified) or
     /// "name" (selective) ahead of StaticEval.resolveStatics.
     StaticValues: Map<string, StaticEval.StaticValue>
+    /// Those of them that were read off a type (TypeEnv.TypeStatics).
+    TypeStatics: Map<string, bool>
     // (No callee-fact snapshots: every table the call judgment reads --
     // defaults, where-conjuncts, `mut` positions, co-iteration, units -- is
     // keyed by the declaration's BINDER ID, program-unique, and an imported
@@ -278,6 +285,12 @@ type GenericObligation =
     /// its KEYS (an instance at the EnumIdx would order the positions that
     /// represent them).
     | GOKeyObserve of var: int * op: string
+    /// A value of the variable's type SUBSCRIPTS an array (`x(i)` with `i: S`):
+    /// each call must make it an integer, an index value or a label of the axis
+    /// (formalism 3.10 rule 1). `axis`: the slot's index type where the body names
+    /// one. It observes the value as GOKeyObserve does: a subscript names a cell by
+    /// its written value.
+    | GOSubscript of var: int * axis: string option
     /// `a + b` (any arithmetic op) between values of TWO generic parameter
     /// variables that cannot be made one variable at the declaration -- a
     /// caret `T^k` (the whole array is the variable, `a: T^1, b: U^1`) or a
@@ -494,6 +507,10 @@ type TypeEnv = {
     /// lowerIndexTypeList inline eta-reduced DepIdx bodies (`DepIdx<O, f>`
     /// desugars to `lambda(i) -> Idx<f(i)>`; substitution needs f's body).
     StaticFunctions: Map<string, FunctionDecl>
+    /// The `let static` names whose value carries a unit, with it
+    /// (StaticEval.SVQuantity): `StaticValues` holds the bare numbers, and a
+    /// static expression read later needs the magnitude to convert (G770).
+    StaticQuantities: Map<string, StaticEval.StaticValue>
     /// The binder id checkModule's pre-pass gave each `static function` and
     /// `let static` of the module being checked. The declaration adopts it, and
     /// an import never rebinds such a name: a static is in scope in its whole
@@ -504,6 +521,11 @@ type TypeEnv = {
     /// `replicate` count) resolve ahead of lowering's own resolveStatics.
     /// Best-effort: non-evaluable entries are simply absent.
     StaticValues: Map<string, StaticEval.StaticValue>
+    /// The statics whose value is read off a type (`let static m = rank(xs)`,
+    /// formalism 5.4), which the pre-pass cannot fold: checkModule settles each at
+    /// its declaration. True once settled (its value is in `StaticValues`), false
+    /// ahead of that, where an extent that names it is refused.
+    TypeStatics: Map<string, bool>
     /// Type aliases' SURFACE bodies, by IDENTITY (and, for an imported alias, by
     /// its qualified spelling `Lib.Pos`). `TypeDefs` stores an alias as a
     /// LOWERED `TDIAlias`, which loses `min=`/`max=`; the element-bound guard
@@ -667,6 +689,12 @@ and SharedTables() =
     /// parameter for a LAMBDA, whichever name it has or none (unitSchemeOf).
     /// Absent = no claim. Shared by reference.
     member val FuncUnitSchemes : System.Collections.Generic.Dictionary<IRId, UnitScheme> = System.Collections.Generic.Dictionary<IRId, UnitScheme>() with get
+    /// The written type of a binder (a `let`, a parameter) that states a bound
+    /// (`Prob = Float64<min=0.0, max=1.0>`, an array of them, a tuple of them), by
+    /// binder id: a later assignment to it, or to a cell of it, is checked against
+    /// it (TypeCheckInfer.boundChecksForAssign). Bounds erase in lowering a type,
+    /// so the binder's own type cannot say. Shared by reference.
+    member val BoundedBinders : System.Collections.Generic.Dictionary<IRId, Blade.Ast.TypeExpr> = System.Collections.Generic.Dictionary<IRId, Blade.Ast.TypeExpr>() with get
     /// Named functions' `where comm(...)` groups (by param index): funcName ->
     /// int list list. Populated by checkFunctionDecl; must survive
     /// eta-expansion (etaExpandFunctionKernel) onto the loop-kernel wrapper, or
@@ -798,11 +826,15 @@ and SharedTables() =
     /// there is the call of an ARRAY INSTANCE (ArrowVariant) instead,
     /// checked with the parameter typed as that array, so the read is a
     /// subscript into the named axis: proven, or guarded (BL8006). Keyed by
-    /// id like FuncSigVarRange. Each comes with the parameters of an OPEN type
-    /// the body subscripts it by (`i` of `x(i)`, `i: S`): the read is a read by
-    /// whatever type the call gives them, so the instance fixes them too.
-    /// Shared by reference.
-    member val FuncAxisSubscriptParams : System.Collections.Generic.Dictionary<IRId, Map<int, Set<int>>> = System.Collections.Generic.Dictionary<IRId, Map<int, Set<int>>>() with get
+    /// id like FuncSigVarRange. Shared by reference.
+    member val FuncAxisSubscriptParams : System.Collections.Generic.Dictionary<IRId, Set<int>> = System.Collections.Generic.Dictionary<IRId, Set<int>>() with get
+    /// Function BINDER ID -> the positions of its array parameters on whose
+    /// UNNAMED axes the body reads a cell by any subscript, a literal or a
+    /// computed one, directly or through what the body makes of the parameter (a
+    /// row, a view, a map over it). Where a call gives such an axis the labels of an
+    /// integer EnumIdx the subscript is a label (formalism 3.10), so the call is
+    /// that of the array instance, whose body reads it as one.
+    member val FuncAxisLabelParams : System.Collections.Generic.Dictionary<IRId, Set<int>> = System.Collections.Generic.Dictionary<IRId, Set<int>>() with get
     /// Function BINDER ID -> the parameters declared at a SYMBOLIC rank
     /// (`x: T^k`) whose rank the body's routing decided (a `reduce` over an
     /// unshaped operand synthesizes rank 1). A call handing such a parameter
@@ -1019,13 +1051,6 @@ and SharedTables() =
     /// by maps that keep the index, so its Id names the compound everywhere.
     /// Shared by reference.
     member val CompoundMaskTokens : System.Collections.Generic.Dictionary<IRId, IRId> = System.Collections.Generic.Dictionary<IRId, IRId>() with get
-    /// The index type each coordinate of a KEYED index record names, where the
-    /// record does not carry its mask or keys: the masked axes of a
-    /// `compound(dense, mask)`, the free axes of a partial read. By the record's
-    /// EXTENT node, one per construction, which a map over the array hands to its
-    /// result while the Id is renewed. Read through TypeLower.keyedAxisTags (gaps
-    /// G753, G754).
-    member val KeyedAxisTags : System.Collections.Generic.Dictionary<IRExpr, string option list> = System.Collections.Generic.Dictionary<IRExpr, string option list>(HashIdentity.Reference) with get
     /// The binder ids of the MODULE-LEVEL variable lets (checkDecl), the only
     /// binders the stored-alias never-written proof judges: a mask alias is
     /// resolved to its root for CompoundMaskTokens only between two of these
@@ -1116,6 +1141,21 @@ and SharedTables() =
     /// anonymous generic `x: T` (formalism 4.3), not an inference variable the
     /// first call pins. A plain block `let f = lambda` is not registered (D5).
     member val NestedFunctionBodies : System.Collections.Generic.HashSet<Expr> = System.Collections.Generic.HashSet<Expr>(HashIdentity.Reference) with get
+    /// The checker's answers to the type-level reads of a static expression, over an
+    /// environment (TypeCheckInfer.staticTypeReader; set by checkModule before any
+    /// declaration is checked, read by TypeLower.staticEnvOf).
+    member val StaticTypeReads : (TypeEnv -> StaticEval.StaticTypeReader) option = None with get, set
+    /// The ARRAY VARIANT of a block's generic function (gap G800). Its body is
+    /// typed as a lambda's, whose `!z`, `z > 1.0` and `z + 1.0` over an open
+    /// parameter are ONE value; a call that hands it an array is a call of the
+    /// variant, whose body is typed as a top-level declaration's (each instance's
+    /// shape). `NestedVariantMakers`: by the function's binder, what types the
+    /// variant (None: it does not check). `NestedArrayVariants`: the ones made,
+    /// bound by inferBlockCore right after the function. `DeclarationBodies`: the
+    /// body (by reference) about to be typed so.
+    member val NestedVariantMakers : System.Collections.Generic.Dictionary<IRId, unit -> TypedBinding option> = System.Collections.Generic.Dictionary<IRId, unit -> TypedBinding option>() with get
+    member val NestedArrayVariants : System.Collections.Generic.Dictionary<IRId, TypedBinding> = System.Collections.Generic.Dictionary<IRId, TypedBinding>() with get
+    member val DeclarationBodies : System.Collections.Generic.HashSet<Expr> = System.Collections.Generic.HashSet<Expr>(HashIdentity.Reference) with get
     /// The BODIES (by reference) of block lambdas bound to a name that keep the
     /// ONE-VALUE reading (TypeCheckInfer.generalizableBlockLambdas): the type
     /// variables in their annotations (`v: T`, `x: T^1`) are read as an unannotated
@@ -1172,6 +1212,8 @@ let emptyEnv () = {
     StaticFunctions = Map.empty
     ForwardStatics = Map.empty
     StaticValues = Map.empty
+    TypeStatics = Map.empty
+    StaticQuantities = Map.empty
     SurfaceAliases = Map.empty
     StaticStructs = Set.empty
     StructStatics = Map.empty
@@ -1766,7 +1808,7 @@ complex half)." where_
     | CumulantOrderPositive order -> $"cumulant: order must be >= 1, got {order}"
     | CumulantNeedsDist got -> $"cumulant expects cumulant(d, k) where d is a Dist value (a dist(...) binding or Dist-typed parameter); got {got}"
     | DistOpUndefined (left, right) -> $"this operator is not defined on Dist values (left: {left}, right: {right}): dists support scalar * (multilinearity), + and - of independent dists, and component projection via cumulant(d, k)"
-    | EnumIdxMixedKinds name -> $"EnumIdx '{name}' has mixed value kinds: integer and string literals in the same EnumIdx<[...]> aren't allowed. The runtime backing must be one or the other (int64_t or std::string)."
+    | EnumIdxMixedKinds (name, problem) -> $"EnumIdx '{name}': {problem}"
     | EnumKeyObserved msg -> msg
     | SubscriptIsRange slot ->
         $"a range is not a subscript: `A(lo..hi)` reads like a slice of {slot}, and slicing is planned but not built yet. Read the cells you need through the range instead -- `method_for(lo..hi) <@> lambda(i) -> A(i)` -- or subscript one position at a time."
@@ -2172,7 +2214,7 @@ let compileErrorOfDiagnostic (extraContext: string list) (d: Blade.Diagnostics.D
 /// `len` would count with the module's `len` (G425).
 let hideStatic (name: string) (env: TypeEnv) =
     if env.StaticValues.ContainsKey name || env.StaticFunctions.ContainsKey name then
-        { env with StaticValues = Map.remove name env.StaticValues
+        { env with StaticQuantities = Map.remove name env.StaticQuantities; StaticValues = Map.remove name env.StaticValues
                    StaticFunctions = Map.remove name env.StaticFunctions }
     else env
 
@@ -2447,48 +2489,6 @@ let ctorIdentityOfKey (env: TypeEnv) (parent: string) (key: string) : string =
             | i -> key.Substring(i + 1)
     ctorIdentityIn env parent source |> Option.defaultValue key
 
-/// Why a UnitExpr failed to resolve. Both cases are hard declaration-site
-/// errors at a `Unit` RHS -- an unknown name is BL3015, a terminal-quantity
-/// misuse BL3011. The split survives because the ANNOTATION consumers
-/// (compound unit annotations) still degrade rather than reject, and they
-/// distinguish the two: see unitAnnoTerminalError in TypeCheck.fs.
-type UnitResolveErr =
-    | UResolveUnknown of name: string
-    /// A quantity (nominal) name referenced inside unit algebra. Quantities
-    /// are terminal: the nominal layer is exactly one level deep.
-    | UResolveTerminal of quantity: string
-
-/// Resolve a UnitExpr AST node to a canonical UnitSig. Quantity names
-/// (Nominal = Some) are REJECTED in every position — a quantity is an
-/// identity, not a factor, so it can neither be composed (`speed * m`) nor
-/// re-derived from (`Unit q: speed`).
-let rec resolveUnitExpr (units: Map<string, UnitSig>) (expr: UnitExpr) : Result<UnitSig, UnitResolveErr> =
-    match expr with
-    | UnitNamed name ->
-        match Map.tryFind name units with
-        | Some sig' when sig'.Nominal.IsSome -> Error (UResolveTerminal name)
-        | Some sig' -> Ok sig'
-        // Irrational scale constants (`pi`) resolve only AFTER the unit
-        // table, so a user's own `Unit pi` still shadows the built-in and no
-        // existing program changes meaning. Dimensionless: a constant
-        // contributes a magnitude, never a dim.
-        | None when unitScaleConstants.ContainsKey name ->
-            Ok (unitOfDimsScaled Map.empty (scaleOfConst name))
-        | None -> Error (UResolveUnknown name)
-    | UnitOne -> Ok unitDimensionless
-    | UnitScaleLit (num, den) -> Ok (unitOfDimsScaled Map.empty (scaleOfRational num den))
-    | UnitMul (a, b) ->
-        resolveUnitExpr units a |> Result.bind (fun sa ->
-        resolveUnitExpr units b |> Result.map (fun sb ->
-            unitMul sa sb))
-    | UnitDiv (a, b) ->
-        resolveUnitExpr units a |> Result.bind (fun sa ->
-        resolveUnitExpr units b |> Result.map (fun sb ->
-            unitDiv sa sb))
-    | UnitPow (a, n) ->
-        resolveUnitExpr units a |> Result.map (fun sa ->
-            unitPow sa n)
-
 /// Names already in scope that a misspelling plausibly meant. Quantities are
 /// excluded: suggesting one would only trade BL3015 for BL3011. Shared with
 /// the ANNOTATION check in TypeCheck.fs, which raises the same BL3015.
@@ -2526,25 +2526,11 @@ let unitSpellingCandidates (units: Map<string, UnitSig>) (name: string) : string
 /// misspelling into a silently wrong dimension. A terminal-quantity misuse
 /// stays BL3011.
 let registerUnit (env: TypeEnv) (decl: UnitDecl) : Result<TypeEnv, TypeError> =
-    // Base-unit signature: canonical form is {name: 1}
-    let baseSig () = unitOfDims (Map.ofList [(decl.Name, 1)])
     let resolveErr (err: UnitResolveErr) =
         match err with
         | UResolveTerminal q -> QuantityTerminal (q, decl.Name)
         | UResolveUnknown n -> UnknownUnitName (n, decl.Name, unitSpellingCandidates env.Units n)
-    let sigResult =
-        match decl.Definition with
-        | None | Some UnitBase -> Ok (baseSig ())
-        | Some (UnitDerived expr) ->
-            resolveUnitExpr env.Units expr
-            |> Result.mapError resolveErr
-        | Some (UnitQuantity expr) ->
-            // Quantity: nominal identity entailing the RHS dims. The RHS is
-            // resolved through the same terminal-checking path, so a quantity
-            // on the RHS of another quantity rejects here too.
-            resolveUnitExpr env.Units expr
-            |> Result.map (fun resolved -> { resolved with Nominal = Some decl.Name })
-            |> Result.mapError resolveErr
+    let sigResult = unitSigOfDecl env.Units decl |> Result.mapError resolveErr
     sigResult |> Result.map (fun sig' ->
         { env with Units = Map.add decl.Name sig' env.Units })
 

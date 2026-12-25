@@ -103,6 +103,24 @@ let runBuildLineTests () : BlockResult =
      match Build.resolveClang () with
      | None -> check "no clang on this machine: nothing to resolve" true ""
      | Some clang -> check "the resolved clang is a full path to a file" (Path.IsPathRooted clang && File.Exists clang) clang)
+    // G802: a clang older than 19 is not trusted with its SLP vectorizer, nor is
+    // one that does not say its version.
+    for (text, major, flagged) in
+            [ "Ubuntu clang version 18.1.3 (1ubuntu1)\nTarget: x86_64-pc-linux-gnu", Some 18, true
+              "clang version 19.1.1", Some 19, false
+              "clang version 20.1.2 (https://github.com/llvm/llvm-project)", Some 20, false
+              "clang version 9.0.0", Some 9, true
+              "clang: error: no input files", None, true ] do
+        let read = Build.clangMajorIn text
+        let said = text.Split('\n')[0]
+        check $"the clang version in '{said}'" (read = major) (Blade.StableKey.text read)
+        check $"SLP off for '{said}': {flagged}" ((Build.clangSlpFlagFor read = " -fno-slp-vectorize") = flagged) (Build.clangSlpFlagFor read)
+    // The clang here: the flag says what its own version says.
+    (match Build.resolveClang () with
+     | None -> ()
+     | Some clang ->
+         let said = (match Blade.Doctor.toolFirstLine clang "--version" with Some t -> Build.clangMajorIn t | None -> None)
+         check "the lane's flag follows this clang's version" (Build.clangSlpFlag clang = Build.clangSlpFlagFor said) (Build.clangSlpFlag clang))
     (use _clang = pinEnv Knobs.llvmClang.Name " clang-of-mine "
      let resolved = Build.resolveClang ()
      check "BLADE_LLVM_CLANG is used verbatim (trimmed)" (resolved = Some "clang-of-mine") (Option.defaultValue "none" resolved))

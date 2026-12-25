@@ -1,0 +1,15 @@
+// TEST: The Tangent Of Float %
+// The forward twin of ad/364 (G843).
+import ad as ad
+function f(x: Float64, y: Float64) -> Float64 = x * y + x % y
+let (v, tx) = ad.jvp(f)(7.5, 2.0, 1.0, 0.0)
+let (v2, ty) = ad.jvp(f)(7.5, 2.0, 0.0, 1.0)
+let (v3, both) = ad.jvp(f)(-7.5, 2.0, 1.0, 1.0)
+// an integer remainder still has none
+function h(x: Float64) -> Float64 = x * Float64(7 % 4)
+let (hv, ht) = ad.jvp(h)(2.0, 1.0)
+// EXPECT: tx = 3.0
+// EXPECT: ty = 4.5
+// EXPECT: both = -1.5
+// EXPECT: hv = 6.0
+// EXPECT: ht = 3.0

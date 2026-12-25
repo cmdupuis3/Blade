@@ -1311,7 +1311,7 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
                 for ix in ixs do
                     match ix.Extent with
                     | IRSparseKeys (SkRuntime (IRVar (kid, _))) when Map.containsKey kid currentDeferred && not (acc.Contains kid) -> acc.Add kid
-                    | IRCompoundMask (IRVar (mid, _)) when Map.containsKey mid currentDeferred && not (acc.Contains mid) -> acc.Add mid
+                    | IRCompoundMask (IRVar (mid, _), _) when Map.containsKey mid currentDeferred && not (acc.Contains mid) -> acc.Add mid
                     | IRSparseKeys _ | IRCompoundMask _ -> ()
                     // a run-time BOUND (`method_for(0..e(1))`) reads the map by position
                     | bound -> collectDeferredPositionalReads probe bound |> List.iter (fun id -> if not (acc.Contains id) then acc.Add id)
@@ -3704,7 +3704,7 @@ let private rewriteOneCellReads (modul: IRModule) : IRModule =
                 match stripUnits at.ElemType with
                 | IRTScalar ETFloat64 -> Some (IRLit (IRLitFloat 0.0))
                 | IRTScalar ETFloat32 -> Some (IRLit (IRLitFloat32 0.0f))
-                | IRTScalar (ETInt64 | ETInt32) -> Some (IRLit (IRLitInt 0L))
+                | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> Some (IRLit (IRLitInt 0L))
                 | _ -> None
             if groups |> List.exists (fun (_, s, _) -> s = SymAntisymmetric) && zero.IsNone then Error "an antisymmetric map of a non-real element" else
             // the kernel at the cell whose flat subscripts are `slots`
@@ -5421,7 +5421,7 @@ let genPrintStatements (modul: IRModule) : string list =
               "    cout << \"]\" << endl;" ]
         elif isPrintable && wanted then
             match IR.stripUnits b.Type with
-            | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool | ETComplex64 | ETComplex128 | ETString) ->
+            | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool | ETComplex64 | ETComplex128 | ETString) ->
                 genPrintScalar b.Name
             | IRTIdxTagged _ ->
                 // Tagged int prints same as int

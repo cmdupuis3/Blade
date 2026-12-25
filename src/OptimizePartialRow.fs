@@ -530,7 +530,7 @@ let certifySparseWildcardFold (wholeProgram: IRModule option) (binding: IRBindin
                     match typeOf operand with
                     | ArrayElem at when at.ElemType = scalar64 && not at.IsVirtual && at.IndexTypes.Length = 1 ->
                         let r = at.IndexTypes.Head
-                        plain r && r.Extent = IRCompoundProject (IRVar (sid, sty), 1)
+                        plain r && (match r.Extent with IRCompoundProject (parent, 1, _) -> parent = IRVar (sid, sty) | _ -> false)
                     | _ -> false
                 let ids = Set.ofList [vid; sid; binding.Id]
                 let planned id =
@@ -551,7 +551,7 @@ let certifySparseWildcardFold (wholeProgram: IRModule option) (binding: IRBindin
                     iterIRExpr (function
                         | IndexOfNamed (id, _, (IRTuple cs) :: _, _) when id = sid ->
                             match classifyCompoundIndexTuple 2 cs with CompoundPartial _ -> found <- true | _ -> ()
-                        | IRCompoundProject (IRVar (id, _), _) when id = sid -> found <- true
+                        | IRCompoundProject (IRVar (id, _), _, _) when id = sid -> found <- true
                         | IRLet (_, IRVar (id, _), _) when id = sid -> found <- true
                         | IRVar (id, ty) when id = sid && ty <> sty -> found <- true
                         | _ -> ()) e

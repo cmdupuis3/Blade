@@ -56,6 +56,17 @@ let private into (s: Settle) (context: string) (want: UnitSig) (have: UnitSig op
          | Error e -> refuse s t.Span e; t)
     | _ -> t
 
+/// An operand that must be a PURE number, of the computed unit `have`: one that
+/// carries a magnitude (a percentage) is converted to magnitude 1 (G773). The unit
+/// left for the operation's own rule.
+let private pureNumber (s: Settle) (context: string) (have: UnitSig option) (t: TypedExpr) : TypedExpr * UnitSig option =
+    match have with
+    | Some u when isScaledNumber u && isNumber s t.Type ->
+        (match pureNumberOperand s.Env context have t with
+         | Ok converted -> { converted with Span = t.Span }, None
+         | Error e -> refuse s t.Span e; t, have)
+    | _ -> t, have
+
 /// The unit two values chosen between share: their scales must already agree,
 /// as the branches of an `if` must outside a lambda.
 let private joined (s: Settle) (span: Span) (context: string) (a: UnitSig option) (b: UnitSig option) : UnitSig option =
@@ -74,6 +85,7 @@ let private operatorName (op: BinOp) : string =
     match op with
     | OpAdd -> "addition"
     | OpSub -> "subtraction"
+    | OpMod -> "remainder"
     | _ -> "comparison"
 
 /// A lambda body's expression with its conversions, and its unit. None is "no
@@ -112,18 +124,32 @@ let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * U
         let l', lu = whole l
         let r', ru = whole r
         (match op, lu, ru with
-         | (OpAdd | OpSub | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some a, Some b
+         | (OpAdd | OpSub | OpMod | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe), Some a, Some b
                 when unitCompatible a b && not (unitSameScale a b) ->
              let r' = into s (operatorName op) a ru r'
              let node = { e with Kind = TExprBinOp (mode, op, l', r') }
              (match op with
-              | OpAdd | OpSub when isNumber s e.Type ->
+              | OpAdd | OpSub | OpMod when isNumber s e.Type ->
                   { node with Type = IRTUnitAnnotated (IR.stripUnits (s.Env.Shared.Subst.Resolve e.Type), unitJoin a b) }, Some (unitJoin a b)
-              | OpAdd | OpSub -> node, Some (unitJoin a b)
+              | OpAdd | OpSub | OpMod -> node, Some (unitJoin a b)
               | _ -> node, None)
-         | _ -> { e with Kind = TExprBinOp (mode, op, l', r') }, ruled (unitRulesForOpWith op lu ru (Some r)))
+         | _ ->
+             // `^` and a two-operand transcendental read PURE NUMBERS: an exponent, a
+             // base under a non-integer exponent, log_base's operands.
+             let (l', lu), (r', ru) =
+                 match op with
+                 | OpCaret ->
+                     (if (staticPowExponent r').IsSome then (l', lu) else pureNumber s "the base of ^" lu l'),
+                     pureNumber s "the exponent of ^" ru r'
+                 | OpMath2 name when name <> "atan2" -> pureNumber s $"{name}()" lu l', pureNumber s $"{name}()" ru r'
+                 | _ -> (l', lu), (r', ru)
+             { e with Kind = TExprBinOp (mode, op, l', r') }, ruled (unitRulesForOpWith op lu ru (Some r)))
     | TExprUnaryOp (op, inner) ->
         let inner', u = whole inner
+        let inner', u =
+            match op with
+            | OpMath name when name <> "sqrt" && name <> "abs" -> pureNumber s $"{name}()" u inner'
+            | _ -> inner', u
         { e with Kind = TExprUnaryOp (op, inner') }, ruled (unitRulesForUnaryOp op u)
     | TExprFma (a, b, c) ->
         let a', ua = whole a

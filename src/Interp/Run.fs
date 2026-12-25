@@ -157,7 +157,7 @@ let private memoTypeAgrees (cachedTy: IRType) (nowTy: IRType) : bool =
 /// to one goes into that buffer, so leaving them out lost the write (G850).
 let rec private memoizableValue (v: Value) : bool =
     match v with
-    | VInt _ | VInt32 _ | VFloat _ | VFloat32 _ | VComplex _ | VComplex64 _
+    | VInt _ | VInt32 _ | VNat32 _ | VNat64 _ | VFloat _ | VFloat32 _ | VComplex _ | VComplex64 _
     | VBool _ | VString _ | VChar _ | VUnit -> true
     | VArray _ | VCompound _ | VSparse _ | VGroupKeys _ -> true
     | VTuple vs -> Array.forall memoizableValue vs
@@ -352,6 +352,8 @@ let private keyToInt64 (v: Value) : int64 =
     match v with
     | VInt n -> n
     | VInt32 n -> int64 n
+    | VNat32 n -> int64 n
+    | VNat64 n -> int64 n
     | VFloat f -> int64 f
     | VFloat32 f -> int64 (float f)
     | VBool b -> if b then 1L else 0L
@@ -367,6 +369,8 @@ let private parToFloat (v: Value) : float =
     | VFloat32 f -> float f
     | VInt n -> float n
     | VInt32 n -> float n
+    | VNat32 n -> float n
+    | VNat64 n -> float n
     | VBool b -> if b then 1.0 else 0.0
     | VChar c -> float (int c)
     | _ -> 0.0

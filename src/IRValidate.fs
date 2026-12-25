@@ -216,7 +216,17 @@ let numbersOnlyClashes (e: IRExpr) : string list =
     // `exprTypeIfKnown`'s scalar-only answers leave open), never throwing.
     let tyOf (e: IRExpr) : IRType option =
         try Some (typeOf e) with _ -> exprTypeIfKnown e
+    let complexT (e: IRExpr) =
+        let rec cx (t: IRType) =
+            match t with
+            | Tagged inner -> cx inner
+            | IRTScalar (ETComplex64 | ETComplex128) -> true
+            | ArrayElem arr -> cx arr.ElemType
+            | _ -> false
+        tyOf e |> Option.exists cx
     (match e with
+     | IRBinOp (_, (IRLt | IRLe | IRGt | IRGe), l, r, _) when complexT l || complexT r ->
+         addError ctx "BL3001: complex numbers have no order, and an ordering comparison meets one here (a generic function instantiated at a complex number) -- compare a real number of them, `abs(z)` or `real(z)`"
      | IRBinOp (_, (IRAdd | IRSub | IRMul | IRDiv | IRMod | IRCaret as op), l, r, _) ->
          let lt = tyOf l |> Option.bind nonNumeric
          let rt = tyOf r |> Option.bind nonNumeric
@@ -227,7 +237,7 @@ let numbersOnlyClashes (e: IRExpr) : string list =
          let rec numericT (t: IRType) =
              match t with
              | Tagged inner -> numericT inner
-             | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true
+             | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true
              | ArrayElem arr -> numericT arr.ElemType
              | _ -> false
          let knownNotString (e: IRExpr) =
@@ -235,6 +245,8 @@ let numbersOnlyClashes (e: IRExpr) : string list =
              | Some t -> numericT t || (match nonNumeric t with Some k -> k <> "String" | None -> false)
              | None -> false
          (match lt, rt with
+          | None, None when op = IRMod && (complexT l || complexT r) ->
+              addError ctx "BL3001: `%` is the remainder of two integers or two floats, and it meets a complex number here (a generic function instantiated at one)"
           | Some "String", _ when op = IRAdd && not (knownNotString r) -> ()
           | _, Some "String" when op = IRAdd && not (knownNotString l) -> ()
           | Some k, _ | _, Some k ->
@@ -250,7 +262,7 @@ let numbersOnlyClashes (e: IRExpr) : string list =
          let rec numericT (t: IRType) =
              match t with
              | Tagged inner -> numericT inner
-             | IRTScalar (ETInt32 | ETInt64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true
+             | IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64 | ETComplex64 | ETComplex128) -> true
              | IRTNat _ -> true
              | ArrayElem arr -> numericT arr.ElemType
              | _ -> false
@@ -449,7 +461,7 @@ let validateModule (externalIds: Set<IRId>) (modul: IRModule) : IRValidationErro
                  match operand with
                  | IRUnaryOp (IRMath ("floor" | "ceil"), _) -> true
                  | _ -> false
-             let isInt = function ETInt32 | ETInt64 -> true | _ -> false
+             let isInt = function ETInt32 | ETInt64 | ETNat32 | ETNat64 -> true | _ -> false
              let isFloat = function ETFloat32 | ETFloat64 -> true | _ -> false
              let isComplex = function ETComplex64 | ETComplex128 -> true | _ -> false
              (match src with

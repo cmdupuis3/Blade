@@ -60,7 +60,7 @@ let withCallablesContext (modul: IRModule) (f: unit -> 'a) : 'a =
 
 let private toI64 (v: Value) : int64 =
     match v with
-    | VInt n -> n | VInt32 n -> int64 n
+    | VInt n -> n | VInt32 n -> int64 n | VNat64 n -> int64 n
     | VFloat f -> int64 f | VFloat32 f -> int64 (float f)
     | VBool b -> (if b then 1L else 0L)
     | VChar c -> int64 (int c)
@@ -72,6 +72,8 @@ let private isNonZero (v: Value) : bool =
     | VBool b -> b
     | VInt n -> n <> 0L
     | VInt32 n -> n <> 0
+    | VNat32 n -> n <> 0u
+    | VNat64 n -> n <> 0UL
     | VFloat f -> f <> 0.0
     | VFloat32 f -> f <> 0.0f
     | VComplex (r, i) -> r <> 0.0 || i <> 0.0
@@ -86,6 +88,8 @@ let private zeroOfElem (et: ElemType) : Value =
     match et with
     | ETInt64 -> VInt 0L
     | ETInt32 -> VInt32 0
+    | ETNat32 -> VNat32 0u
+    | ETNat64 -> VNat64 0UL
     | ETBool -> VBool false
     | ETComplex128 -> VComplex (0.0, 0.0)
     | ETComplex64 -> VComplex64 (0.0f, 0.0f)
@@ -657,6 +661,8 @@ and private stageResultElem (staticElem: IRType option) (wrappers: IRExpr list) 
         | VBool _ -> Some ETBool
         | VInt _ -> Some ETInt64
         | VInt32 _ -> Some ETInt32
+        | VNat32 _ -> Some ETNat32
+        | VNat64 _ -> Some ETNat64
         | VFloat _ -> Some ETFloat64
         | VFloat32 _ -> Some ETFloat32
         | VComplex _ -> Some ETComplex128
@@ -731,6 +737,8 @@ and private forceExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                  match Core.evalExpr st renv e with
                  | VInt n -> n
                  | VInt32 n -> int64 n
+                 | VNat32 n -> int64 n
+                 | VNat64 n -> int64 n
                  | _ -> raise (InterpUnsupported $"range {what} did not evaluate to an integer")
              // G209: the bounds ONCE, lo before hi (evalRangeBounds)
              let (n, off) =
@@ -742,7 +750,12 @@ and private forceExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
              let vals = [ for i in 0L .. n - 1L -> VInt (off + i) ]
              applyWrappersToValue st renv (staticElem ()) wrappers (VArray (A.arrayLitFromValues arrType vals))
          | _ -> raise (InterpUnsupported "force of a compound/sparse/halo or multi-slot range"))
-    | other -> applyWrappersToValue st renv (staticElem ()) wrappers (Core.evalExpr st renv other)
+    | other ->
+        match Core.evalExpr st renv other with
+        // (a let chain that ends in a map: the map is forced where its lets are bound)
+        | VDeferred (e, denv) when not (obj.ReferenceEquals (e, other)) ->
+            forceExpr st denv (wrappers |> List.fold (fun acc w -> IRFunctorMap (w, acc)) e)
+        | v -> applyWrappersToValue st renv (staticElem ()) wrappers v
 
 // ----------------------------------------------------------------------------
 // Parallel / fusion: collect leaves (flatten <&>/<&!>, resolve deferred vars),
@@ -877,6 +890,8 @@ and private forceGuard (st: InterpState) (env: Env) (cond: IRExpr) (body: IRExpr
             match retTy with
             | IRTScalar ETBool -> IRLit (IRLitBool false)
             | IRTScalar ETInt64 | IRTScalar ETInt32 -> IRLit (IRLitInt 0L)
+            | IRTScalar ETNat32 -> IRUnaryOp (IRCast (ETNat32, SrcLoc.Nowhere), IRLit (IRLitInt 0L))
+            | IRTScalar ETNat64 -> IRUnaryOp (IRCast (ETNat64, SrcLoc.Nowhere), IRLit (IRLitInt 0L))
             | IRTIdxTagged (IRTScalar (ETInt64 | ETInt32), _) -> IRLit (IRLitInt 0L)
             | IRTScalar ETFloat32 -> IRLit (IRLitFloat32 0.0f)
             | _ -> IRLit (IRLitFloat 0.0)
@@ -896,15 +911,42 @@ and private forceGuard (st: InterpState) (env: Env) (cond: IRExpr) (body: IRExpr
         // same shape and of the stage's type. Mirrors CodeGen's non-apply guard
         // materialization.
         let staged = allWrappers |> List.fold (fun acc w -> IRFunctorMap (w, acc)) resolved
+        // A body of STATIC shape runs only where the condition holds (G790, the C++
+        // lane's genTakenGuard); the deferred names it forces are forced either way.
+        let resultType =
+            match Blade.IR.stripUnits (typeOf resolved), List.tryLast allWrappers with
+            | t, None -> Some t
+            | ArrayElem at, Some last ->
+                resolveCallable last |> Option.map (fun c -> mkArrayLike { at with ElemType = c.RetType })
+            | _ -> None
+        match resultType |> Option.bind Blade.IRLift.staticGuardShape with
+        | Some (at, axes) ->
+            let taken = isNonZero (Core.evalExpr st env cond)
+            let valueOf (id: IRId) =
+                match envTryFind renv id with
+                | Some { V = VDeferred (e, _) } -> Some e
+                | _ -> None
+            for id in Blade.IRLift.guardNamedInputs valueOf staged do
+                match envTryFind renv id with
+                | Some { V = VDeferred _ as d } -> force st renv d |> ignore
+                | _ -> ()
+            if taken then forceExpr st renv staged
+            else VArray (A.allocDense at.ElemType at.IndexTypes (Array.ofList axes))
+        | _ ->
         let bodyVal = forceExpr st renv staged
         if isNonZero (Core.evalExpr st env cond) then bodyVal
         else
             match bodyVal with
+            | VArray ({ Data = SRagged _ } as a) -> VArray { a with Data = zeroedStore a.Data }
             | VArray a -> VArray (A.allocDense a.ElemType a.IndexTypes a.Extents)
+            | VCompound cv -> VCompound { cv with Data = zeroedStore cv.Data }
+            | VSparse sv -> VSparse { sv with Data = zeroedStore sv.Data }
             | VFloat _ -> VFloat 0.0
             | VFloat32 _ -> VFloat32 0.0f
             | VInt _ -> VInt 0L
             | VInt32 _ -> VInt32 0
+            | VNat32 _ -> VNat32 0u
+            | VNat64 _ -> VNat64 0UL
             | VComplex _ -> VComplex (0.0, 0.0)
             | VComplex64 _ -> VComplex64 (0.0f, 0.0f)
             | VBool _ -> VBool false
@@ -1665,7 +1707,7 @@ and private tryCompoundRangeMap (info: ApplyInfo) : (IRExpr * int) option =
          // clean skip rather than being mis-driven as a plain coordinate map).
          | [ ix ] when ix.IxKind = IxKCompound
                        && (match ix.Tag with Some t when t.StartsWith "__halowin|" -> false | _ -> true) ->
-             (match ix.Extent with IRCompoundMask m -> Some (m, ix.Rank) | _ -> None)
+             (match ix.Extent with IRCompoundMask (m, _) -> Some (m, ix.Rank) | _ -> None)
          | _ -> None)
     | _ -> None
 
@@ -1820,7 +1862,7 @@ and private tryCompoundHaloMap (info: ApplyInfo) : (IRExpr * int * string) optio
         (match idxTys with
          | [ ix ] when ix.IxKind = IxKCompound ->
              (match ix.Tag, ix.Extent with
-              | Some tag, IRCompoundMask m when tag.StartsWith "__halowin|" -> Some (m, ix.Rank, tag)
+              | Some tag, IRCompoundMask (m, _) when tag.StartsWith "__halowin|" -> Some (m, ix.Rank, tag)
               | _ -> None)
          | _ -> None)
     | _ -> None
@@ -3927,5 +3969,7 @@ and private valuesEqual (a: Value) (b: Value) : bool =
     | VComplex (r1, i1), VComplex (r2, i2) -> r1 = r2 && i1 = i2
     | VFloat32 x, VFloat32 y -> x = y
     | VInt32 x, VInt32 y -> x = y
+    | VNat32 x, VNat32 y -> x = y
+    | VNat64 x, VNat64 y -> x = y
     | VComplex64 (r1, i1), VComplex64 (r2, i2) -> r1 = r2 && i1 = i2
     | _ -> false

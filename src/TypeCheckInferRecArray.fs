@@ -124,7 +124,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
     let zeroElem () =
         match env.Shared.Subst.Resolve at.ElemType with
         | IRTScalar ETFloat64 | IRTScalar ETFloat32 -> Ok (ascribeElem (synAt (ExprLit (LitFloat 0.0))))
-        | IRTScalar ETInt64 | IRTScalar ETInt32 -> Ok (ascribeElem (synAt (ExprLit (LitInt 0L))))
+        | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> Ok (ascribeElem (synAt (ExprLit (LitInt 0L))))
         | IRTScalar ETComplex128 | IRTScalar ETComplex64 ->
             Ok (ascribeElem (synAt (ExprApp (synAt (ExprVar "complex"),
                                              [synAt (ExprLit (LitFloat 0.0)); synAt (ExprLit (LitFloat 0.0))]))))
@@ -397,7 +397,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
             && (match lookupVar v env with Some info -> info.Assign <> MutPassable | None -> false)
         | ExprKind.ExprBinOp (Elementwise, (OpAdd | OpSub | OpMul), l, r) -> hoistable l && hoistable r
         | ExprKind.ExprUnaryOp ((OpNeg | OpCast _), x) -> hoistable x
-        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar ("Int64" | "Int32" as cast) }, [ x ]) ->
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar ("Int64" | "Int32" | "Nat" | "Nat32" | "Nat64" as cast) }, [ x ]) ->
             not (Set.contains cast boundInside) && (lookupVar cast env).IsNone && hoistable x
         | ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit _ }, _) -> true
         | _ -> false
