@@ -357,8 +357,8 @@ let runDiagnosticsCoreTests () : BlockResult =
     // The version is read past the vendor's note in parentheses.
     let guardOf (line: string) = Blade.Build.permutationGuardFlagsFor "" (Blade.Build.gppMajorOf line)
     check "g++ 15 and later compile without forwprop, 14 and a clang as before"
-        (guardOf "g++.exe (Rev2, Built by MSYS2 project) 16.2.0" = " -fno-tree-forwprop"
-         && guardOf "g++ (GCC) 15.3.1 20261001 (Red Hat 15.3.1-1)" = " -fno-tree-forwprop"
+        (guardOf "g++.exe (Rev2, Built by MSYS2 project) 16.2.0" = " -fno-tree-forwprop -DBLADE_KEEP_FORWPROP"
+         && guardOf "g++ (GCC) 15.3.1 20261001 (Red Hat 15.3.1-1)" = " -fno-tree-forwprop -DBLADE_KEEP_FORWPROP"
          && guardOf "g++ (Ubuntu 14.2.0-4ubuntu2~24.04) 14.2.0" = ""
          && guardOf "Apple clang version 17.0.0 (clang-1700.0.13.3)" = ""
          && guardOf "" = "")
@@ -369,7 +369,7 @@ let runDiagnosticsCoreTests () : BlockResult =
     // the second fault, g++ 15.0 to 15.2 (Build.contractGuardFlagsFor, gap G1066)
     let contractOf (mode: string) (line: string) = Blade.Build.contractGuardFlagsFor "" mode (Blade.Build.gppVersionOf line)
     check "g++ 15.2 contracts inside one expression only, 15.3, 16 and 14 as before"
-        (contractOf "fast" "g++ (Ubuntu 15.2.0-5ubuntu1) 15.2.0" = " -ffp-contract=on"
+        (contractOf "fast" "g++ (Ubuntu 15.2.0-5ubuntu1) 15.2.0" = " -ffp-contract=on -DBLADE_KEEP_FP_CONTRACT"
          && contractOf "fast" "g++ (GCC) 15.3.1 20261001 (Red Hat 15.3.1-1)" = ""
          && contractOf "fast" "g++.exe (Rev2, Built by MSYS2 project) 16.2.0" = ""
          && contractOf "fast" "g++ (Ubuntu 14.2.0-4ubuntu2~24.04) 14.2.0" = "")

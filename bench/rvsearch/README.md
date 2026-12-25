@@ -57,8 +57,8 @@ compared between the two programs only.
 
   These runs used the earlier search rule; the present one takes the same time within 2%
   (Blade, 1 thread). Compile with a print list, as `check.py` does: printing every array
-  adds about 1.4 s. Two compiler fixes made since bring Blade on 1 thread to 2.10 s, from
-  2.89 s in the same session. The last section says where the time goes.
+  adds about 1.4 s. Three compiler fixes made since bring Blade on 1 thread to 1.54 s, from
+  2.81 s in the same session. The last section says where the time goes.
 - **The noise fit can stop at the wrong solution**, in both programs. Each candidate is
   pulled toward a random one of the best 6. On 200 synthetic stars with two seeds each, 9 of
   400 fits ended more than 3 below the best known log likelihood; pulling toward the single
@@ -95,9 +95,9 @@ removes one more thing from the generated C++; the answer agrees to 13 digits th
 | and S^-1 and K computed once per epoch, not twice, by a rewritten source | 0.87 s |
 | gfortran, same algorithm | 0.31 s |
 
-The compiler now does the first two itself (gaps G1152 and G1153), and the fit takes 1.5 s
-when built with `BLADE_PCH=0`. Blade's default build still takes 2.1 s: g++ compiles the
-program less well when it reads Blade's headers precompiled (gap G1154, open).
+The compiler now does the first two itself (gaps G1152 and G1153), and a third
+cause, outside the generated code, is gone too: a pragma in Blade's header made g++ compile
+the program less well when it read the header precompiled (gap G1154). The fit takes 1.43 s.
 
 About 40% of the time before the fixes was the system heap. The last 0.55 s has no single cause
 found: it is spread over the small matrix sums, with no line above 10%. These were not the
