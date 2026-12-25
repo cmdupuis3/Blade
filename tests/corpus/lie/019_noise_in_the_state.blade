@@ -1,0 +1,23 @@
+// TEST: lie: the bound on the bias that noise in the measured state gives every fit
+// Scaling by 0.6 allows the rotation of the plane. With noise of 0.2 on the first
+// coordinate, now and next, its fitted slope is too small by about 0.6 * 0.04 / (local
+// spread, here near 0.25), and the two slopes look different. Without noise the bound
+// is nothing. The wrong caps this prevents need thousands of samples: plan, Build note 9.
+import lie
+import rand as r
+type N = Idx<200>
+type D = Idx<2>
+let x: Array<Float64 like N, D> = r.normal_at(19, 1, 0, [200, 2])
+let e: Array<Float64 like N, D> = r.normal_at(19, 2, 0, [200, 2])
+let next: Array<Float64 like N, D> = 0.6 * x
+let now_noisy: Array<Float64 like N, D> = method_for(range<N>, range<D>) <@> lambda(a, i) -> if Int64(i) == 0 then x(a, i) + 0.2 * e(a, 0) else x(a, i) |> compute
+let next_noisy: Array<Float64 like N, D> = method_for(range<N>, range<D>) <@> lambda(a, i) -> if Int64(i) == 0 then next(a, i) + 0.2 * e(a, 1) else next(a, i) |> compute
+let rest: Array<Float64 like D> = [0.0, 0.0]
+let J: Array<Float64 like D, D> = [[0.6, 0.0], [0.0, 0.6]]
+let table = lie.monomials(2)
+let clean = lie.slope_bias(x, next, rest, J, 0.6, table, 10)
+let noisy = lie.slope_bias(now_noisy, next_noisy, rest, J, 0.6, table, 10)
+let nothing = clean < 1e-9
+let about = noisy > 0.06 && noisy < 0.25
+// EXPECT: nothing = true
+// EXPECT: about = true

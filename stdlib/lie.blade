@@ -476,10 +476,10 @@ function monomials(d: Int64) = {
     method_for(0..count, 0..4) <@> lambda(f, k) -> reduce(method_for(0..codes) <@> lambda(q) -> if sorted(q) == 1 && place(q) == f then digit(q, k) else 0, (+)) |> compute
 }
 
-/// A polynomial fit of the map x(a) → y(a) around c, samples weighted by a Gaussian
-/// of width h, on the first `terms` monomials: (value at c minus c, Jacobian at c,
-/// total weight).
-function local_fit(x: T^2, y: T^2, c: T^1, h: Float64, table: S^2, most: Int64) = {
+/// The weighted monomials F(f, a), the weighted targets G(i, a) and the least-squares
+/// coefficients (i, f) of a polynomial fit of the map x(a) → y(a) around c. Samples are
+/// weighted by a Gaussian of width h; the first `most` monomials are used.
+function regression(x: T^2, y: T^2, c: T^1, h: Float64, table: S^2, most: Int64) = {
     let terms = most + 0
     let n = extents(x)[0]
     let d = extents(x)[1]
@@ -492,9 +492,36 @@ function local_fit(x: T^2, y: T^2, c: T^1, h: Float64, table: S^2, most: Int64) 
     let A = method_for(0..terms, 0..terms) <@> lambda(f, g) -> if f == g then FF(f, g) + ridge else FF(f, g) |> compute
     let GF = gram(G, F)
     let coef = spd_solve(A, GF)
+    (F, G, coef)
+}
+
+/// The fit's value at c minus c, its Jacobian at c, and the total weight.
+function local_fit(x: T^2, y: T^2, c: T^1, h: Float64, table: S^2, most: Int64) = {
+    let d = extents(x)[1]
+    let (F, G, coef) = regression(x, y, c, h, table, most)
     let value = method_for(0..d) <@> lambda(i) -> coef(i, 0) |> compute
     let J = method_for(0..d, 0..d) <@> lambda(i, j) -> coef(i, j + 1) / h |> compute
-    (value, J, prodsum(w, w))
+    (value, J, prodsum(F(0), F(0)))
+}
+
+/// A bound on what noise in the measured x does to the slopes of the fit: it pulls them
+/// towards 0, by |J| · (variance of the noise) / (spread of the samples near c). The
+/// residual variance of the fit stands for that of the noise, which is right when x and
+/// y are measured equally well, and too large when the map itself is random.
+function slope_bias(x: T^2, y: T^2, c: T^1, J: U^2, h: Float64, table: S^2, most: Int64) -> Float64 = {
+    let n = extents(x)[0]
+    let d = extents(x)[1]
+    let (F, G, coef) = regression(x, y, c, h, table, most)
+    let Ft = transpose(F, [0, 1])
+    let fitted = gram(coef, Ft)
+    let left = method_for(0..d, 0..n) <@> lambda(i, a) -> G(i, a) - fitted(i, a) |> compute
+    let total = prodsum(F(0), F(0))
+    let fourth = reduce(method_for(0..n) <@> lambda(a) -> F(0, a)^4.0, (+))
+    let free = total - fourth / total * Float64(most)
+    let noise = singular(left, 0)^2.0 / (if free > 1.0 then free else 1.0)
+    let centre = method_for(0..d) <@> lambda(i) -> reduce(method_for(0..n) <@> lambda(a) -> F(0, a) * F(0, a) * x(a, i), (+)) / total |> compute
+    let near = method_for(0..d, 0..n) <@> lambda(i, a) -> F(0, a) * (x(a, i) - centre(i)) |> compute
+    singular(J, 0) * noise * total / singular(near, d - 1)^2.0
 }
 
 function newton_step(x: T^2, y: T^2, c: Array<Float64 like Idx<9>>, h: Float64, table: S^2, terms: Int64) -> Array<Float64 like Idx<9>> = {
@@ -565,10 +592,9 @@ function fit_row(x: T^2, y: T^2, c0: Array<Float64 like Idx<9>>, h: Float64, tab
 /// to the nearest multiple of the identity, to the nearest matrix with a double
 /// eigenvalue (0 for complex ones), and to the nearest one with eigenvalue 1. Each
 /// must exceed 3 to count. The uncertainty is the largest disagreement between
-/// four local fits on the sample and on six resamples of it.
-/// That misses a bias all fits share: with one coordinate measured much worse than the
-/// others (noise of 20% of its spread) and many samples, the cap can come out too low
-/// (plan, Build note 9).
+/// four local fits on the sample and on six resamples of it,
+/// or, if that is larger, a bound on the bias that noise in `now` gives all fits alike
+/// (`slope_bias`; plan, Build note 9). It expects both steps to be measured equally well.
 function allowed(now: T^2, next: T^2, key: Int64) = {
     let n = extents(now)[0]
     let d = extents(now)[1]
@@ -611,7 +637,10 @@ function allowed(now: T^2, next: T^2, key: Int64) = {
         let D = method_for(0..d, 0..d) <@> lambda(i, j) -> if good(q) == 1 then fits(q, i * 8 + j) - J(i, j) else 0.0 |> compute
         singular(D, 0)
     } |> compute
-    let doubt = reduce(off, lambda(a, b) -> if a > b then a else b) + 1e-12
+    let spread = reduce(off, lambda(a, b) -> if a > b then a else b) + 1e-12
+    let rest = method_for(0..d) <@> lambda(i) -> base(i) |> compute
+    let shared = slope_bias(x, y, rest, J, 0.6, table, quartic)
+    let doubt = if shared > spread then shared else spread
     let mean = reduce(method_for(0..d) <@> lambda(i) -> J(i, i), (+)) / Float64(d)
     let round = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then J(i, j) - mean else J(i, j) |> compute
     let moving = method_for(0..d, 0..d) <@> lambda(i, j) -> if i == j then J(i, j) - 1.0 else J(i, j) |> compute

@@ -284,7 +284,10 @@ The remedy: the bias is at most (size of the Jacobian) × (noise variance) / (lo
 points), and the residual variance of the fit stands in for the noise variance, which is right when
 both steps are measured equally well. The uncertainty is the larger of this and the disagreement. On
 the same laws the 11 and 24 wrong caps become 0 and 1, and at 0 to 3% noise with 2000 samples no
-count in the table of caps changes. It is in `check_screen.py` (`guard`), NOT in `lie.allowed`.
+count in the table of caps changes. It is in `check_screen.py`
+(`guard`) and in `lie.allowed` (`lie.slope_bias`, equal to numpy on the data of `lie/019`). Two of the 24
+laws were run through Blade: cap 1 before, 3 after. For a map that is itself random the bound is too
+large, which costs power only.
 
 Position and velocity: 4000 samples, 0.3% to 10% on all coordinates, 0 wrong of 360; 12000 samples,
 3% and 10%, all or one coordinate, 0 wrong of 144; 8000 samples, one coordinate at 20% and 30%, 1 wrong
