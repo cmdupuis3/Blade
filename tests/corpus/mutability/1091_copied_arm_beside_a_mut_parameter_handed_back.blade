@@ -1,0 +1,70 @@
+// TEST: Copied Arm Beside A Mut Parameter Handed Back
+// Gap G795: a function that hands its `mut` parameter back in one arm and a copy
+// in another gives the copy storage of its own whatever the arm's form is: a call
+// that asks for the copy, a row at a run-time position, a block, a `match` case
+// under a guard that calls. Those arms shared the caller's array: p1, w1, r1, r2,
+// b1, b3 and g1 showed every later write to `a`.
+let mut c: Int64 = 0
+function snap(x: mut Array<Int64 like Idx<2>>) -> Array<Int64 like Idx<2>> = { x(0) = x(0) + 1; x |> compute }
+function same(x: mut Array<Int64 like Idx<2>>) -> Array<Int64 like Idx<2>> = { x(0) = x(0) + 10; x }
+function odd() -> Bool = { c = c + 1; c % 2 == 1 }
+function pick(x: mut Array<Int64 like Idx<2>>, k: Int64) -> Array<Int64 like Idx<2>> = { x(1) = x(1) + 1; if k > 0 then x else snap(x) }
+function wrap(x: mut Array<Int64 like Idx<2>>, k: Int64) -> Array<Int64 like Idx<2>> = pick(x, k)
+function row(m: mut Array<Int64 like Idx<3>, Idx<2>>, x: mut Array<Int64 like Idx<2>>, k: Int64) -> Array<Int64 like Idx<2>> = { m(k)(0) = m(k)(0) + 1; if k == 0 then x else (m(k) |> compute) }
+function blk(x: mut Array<Int64 like Idx<2>>, k: Int64) -> Array<Int64 like Idx<2>> = {
+    if k == 0 then { x(0) = x(0) + 100; x }
+    else if k == 1 then { let j = k - 1; x(j) = x(j) + 1; x |> compute }
+    else if k == 2 then same(x)
+    else snap(x)
+}
+function mg(x: mut Array<Int64 like Idx<2>>, k: Int64) -> Array<Int64 like Idx<2>> =
+    match k with
+    | 0 -> x
+    | n if odd() -> snap(x)
+    | _ -> { x(1) = 0; x }
+let mut a: Array<Int64 like Idx<2>> = [1, 2]
+let p1 = pick(a, 0)
+let p2 = pick(a, 1)
+let w1 = wrap(a, 0)
+let w2 = wrap(a, 1)
+let mut m: Array<Int64 like Idx<3>, Idx<2>> = [[1, 2], [3, 4], [5, 6]]
+let r1 = row(m, a, 1)
+let r2 = row(m, a, 1)
+let r3 = row(m, a, 0)
+let b1 = blk(a, 1)
+let b0 = blk(a, 0)
+let b3 = blk(a, 3)
+let b2 = blk(a, 2)
+let g1 = mg(a, 1)
+let g0 = mg(a, 0)
+let g2 = mg(a, 1)
+let g3 = mg(a, 1)
+function sum(k: Int64) -> Int64 = {
+    let mut z: Array<Int64 like Idx<2>> = [k, k]
+    let u = blk(z, 1)
+    let v = blk(z, 0)
+    let w = blk(z, 3)
+    reduce(u, (+)) + 10 * reduce(v, (+)) + 100 * reduce(w, (+))
+}
+let t = sum(1)
+let t2 = method_for(0..3) <@> lambda(k) -> sum(Int64(k)) |> compute
+// EXPECT: c = 3
+// EXPECT: a = [117, 0]
+// EXPECT: p1 = [2, 3]
+// EXPECT: p2 = [117, 0]
+// EXPECT: w1 = [3, 5]
+// EXPECT: w2 = [117, 0]
+// EXPECT: m = [[2, 2], [5, 4], [5, 6]]
+// EXPECT: r1 = [4, 4]
+// EXPECT: r2 = [5, 4]
+// EXPECT: r3 = [117, 0]
+// EXPECT: b1 = [4, 6]
+// EXPECT: b0 = [117, 0]
+// EXPECT: b3 = [105, 6]
+// EXPECT: b2 = [117, 0]
+// EXPECT: g1 = [116, 6]
+// EXPECT: g0 = [117, 0]
+// EXPECT: g2 = [117, 0]
+// EXPECT: g3 = [117, 0]
+// EXPECT: t = 11443
+// EXPECT: t2 = [11221, 11443, 11665]

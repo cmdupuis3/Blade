@@ -1,0 +1,6 @@
+// TEST: A Static Read Off A Type Is Exported With Its Value
+// MODULE: Lib
+module Lib
+let table: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let static axes = rank(table)
+let static cols = extents(table)[1]

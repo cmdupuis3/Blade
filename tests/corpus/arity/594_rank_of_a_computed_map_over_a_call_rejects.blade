@@ -1,0 +1,6 @@
+// TEST: `rank` of a map that `|> compute` forces over a call's result is refused (rejects)
+// Gap G796: forcing the map would run the call. (Uncomputed, it runs nothing: arity/590.)
+// ERROR: BL3028
+// ERROR-CONTAINS: the call of `f` would not happen
+function f(q: Float64) -> Array<Float64 like Idx<3>> = [q, 2.0, 3.0]
+let r = rank(method_for(f(1.0)) <@> lambda(a) -> a + 1.0 |> compute)

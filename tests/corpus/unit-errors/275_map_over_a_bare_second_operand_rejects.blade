@@ -1,0 +1,11 @@
+// TEST: A Map Whose Kernel Multiplies A Quantity By A Bare Number Has A Unit (rejects)
+// ERROR: BL3006
+// Gap G945: the cells claimed no unit (or meters^2), and a bare cell takes any
+// annotation.
+Unit meters
+Unit seconds
+function both(a: T<meters>^1, b: U^1) = prodsum(a, b)
+let A: Array<Float64<meters> like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let b = Float64([10.0, 20.0])
+let r = method_for(A) <@> lambda(a: T<meters>^1) -> both(a, b) |> compute
+let first: Float64<seconds> = r(0)

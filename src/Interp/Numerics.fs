@@ -400,6 +400,8 @@ let scalarElem (v: Value) : ElemType option =
     match v with
     | VInt _ -> Some ETInt64
     | VInt32 _ -> Some ETInt32
+    | VNat32 _ -> Some ETNat32
+    | VNat64 _ -> Some ETNat64
     | VFloat _ -> Some ETFloat64
     | VFloat32 _ -> Some ETFloat32
     | VComplex _ -> Some ETComplex128
@@ -418,6 +420,8 @@ let private asF64 (v: Value) : float =
     | VFloat32 f -> float f
     | VInt n -> float n
     | VInt32 n -> float n
+    | VNat32 n -> float n
+    | VNat64 n -> float n
     | VComplex (r, _) -> r
     | VComplex64 (r, _) -> float r
     | VBool b -> if b then 1.0 else 0.0
@@ -430,6 +434,8 @@ let private asF32 (v: Value) : float32 =
     | VFloat f -> float32 f
     | VInt n -> float32 n
     | VInt32 n -> float32 n
+    | VNat32 n -> float32 n
+    | VNat64 n -> float32 n
     | VChar c -> float32 (int c)
     | _ -> nan |> float32
 
@@ -438,16 +444,31 @@ let private asI64 (v: Value) : int64 =
     match v with
     | VInt n -> n
     | VInt32 n -> int64 n
+    | VNat32 n -> int64 n
+    | VNat64 n -> int64 n
     | VFloat f -> int64 f
     | VFloat32 f -> int64 (float f)
     | VBool b -> if b then 1L else 0L
     | VChar c -> int64 (int c)
     | _ -> 0L
 
+let private asNat (v: Value) : uint64 =
+    match v with
+    | VNat32 n -> uint64 n
+    | VNat64 n -> n
+    | VFloat f -> uint64 f
+    | VFloat32 f -> uint64 (float f)
+    | _ -> uint64 (asI64 v)
+
+let private asNat32 (v: Value) : uint32 =
+    match v with VNat32 n -> n | _ -> uint32 (asNat v)
+
 let private asI32 (v: Value) : int32 =
     match v with
     | VInt32 n -> n
     | VInt n -> int32 n
+    | VNat32 n -> int32 n
+    | VNat64 n -> int32 n
     | VFloat f -> int32 f
     | VFloat32 f -> int32 (float f)
     | VBool b -> if b then 1 else 0
@@ -494,11 +515,11 @@ let private asComplex64 (v: Value) : float32 * float32 =
 
 // C++ usual-arithmetic-conversion type: the type C++ evaluates a real binop
 // in (distinct from the Blade node type, IR.promoteElemType). Ranks: Float64
-// > Float32 > Int64 > Int32, higher-ranked operand wins -- where `int64 +
+// > Float32 > Nat64 > Int64 > Nat32 > Int32 (unsigned wins over signed of its width), higher-ranked operand wins -- where `int64 +
 // float32` becomes `float`, then converts to the Float64 result.
 let private numRank (et: ElemType) =
     match et with
-    | ETFloat64 -> 5 | ETFloat32 -> 4 | ETInt64 -> 3 | ETInt32 -> 2 | _ -> 1
+    | ETFloat64 -> 7 | ETFloat32 -> 6 | ETNat64 -> 5 | ETInt64 -> 4 | ETNat32 -> 3 | ETInt32 -> 2 | _ -> 1
 
 let cppArithElem (le: ElemType) (re: ElemType) : ElemType =
     if numRank le >= numRank re then le else re
@@ -557,6 +578,7 @@ let realPow (b: float) (e: float) : float =
 /// Real `^` an INTEGER exponent: repeated squaring (blade_arith::fpowi), the
 /// one algorithm every lane runs -- StaticEval.floatPowInt is the definition.
 let realPowInt (b: float) (e: int64) : float = Blade.StaticEval.floatPowInt b e
+let private realPowNat (b: float) (e: uint64) : float = Blade.StaticEval.floatPowNat b e
 
 /// Float -> integer conversion: truncation toward zero of a value the target
 /// can hold; NaN / +-inf / out of [-2^(w-1), 2^(w-1)) panics BL8014
@@ -576,6 +598,23 @@ let intPow32 (b: int32) (e: int32) : int32 = intPow32At SrcLoc.Nowhere b e
 let floatToInt64 (x: float) : int64 = floatToInt64At SrcLoc.Nowhere x
 let floatToInt32 (x: float) : int32 = floatToInt32At SrcLoc.Nowhere x
 
+/// The unsigned twins: a value is held in [0, 2^32) or [0, 2^64), so `-0.5` truncates to 0.
+let private floatToNat32At (loc: SrcLoc) (x: float) : uint32 =
+    if not (x > -1.0 && x < 4294967296.0) then f2iFaultAt loc
+    else uint32 x
+let private floatToNatAt (loc: SrcLoc) (x: float) : uint64 =
+    if not (x > -1.0 && x < 18446744073709551616.0) then f2iFaultAt loc
+    else uint64 x
+
+/// `b ^ e` for an unsigned exponent, exact modulo 2^64 (blade_arith::ipow_nn).
+let private natPow (b: uint64) (e: uint64) : uint64 =
+    let mutable r, x, n = 1UL, b, e
+    while n <> 0UL do
+        if n &&& 1UL <> 0UL then r <- r * x
+        x <- x * x
+        n <- n >>> 1
+    r
+
 /// Convert a computed value to a target scalar ElemType (the Blade node type).
 /// Post-arithmetic this is either identity or a Float32->Float64 widening (exact)
 /// or, for `^`, a double->int truncation.
@@ -583,6 +622,8 @@ let private convertTo (target: ElemType) (v: Value) : Value =
     match target with
     | ETInt32 -> VInt32 (asI32 v)
     | ETInt64 -> VInt (asI64 v)
+    | ETNat32 -> VNat32 (asNat32 v)
+    | ETNat64 -> VNat64 (asNat v)
     | ETFloat32 -> VFloat32 (asF32 v)
     | ETFloat64 -> VFloat (asF64 v)
     | ETComplex128 -> let (r, i) = asComplex v in VComplex (r, i)
@@ -612,6 +653,26 @@ let private computeReal (loc: SrcLoc) (op: IRBinOp) (comp: ElemType) (l: Value) 
             elif b = -1 then VInt32 0
             else VInt32 (a % b)
         | _ -> VInt32 0
+    | ETNat32 ->
+        let a = asNat32 l
+        let b = asNat32 r
+        match op with
+        | IRAdd -> VNat32 (a + b)
+        | IRSub -> VNat32 (a - b)
+        | IRMul -> VNat32 (a * b)
+        | IRDiv -> if b = 0u then intFaultAt loc "integer division by zero" else VNat32 (a / b)
+        | IRMod -> if b = 0u then intFaultAt loc "integer modulo by zero" else VNat32 (a % b)
+        | _ -> VNat32 0u
+    | ETNat64 ->
+        let a = asNat l
+        let b = asNat r
+        match op with
+        | IRAdd -> VNat64 (a + b)
+        | IRSub -> VNat64 (a - b)
+        | IRMul -> VNat64 (a * b)
+        | IRDiv -> if b = 0UL then intFaultAt loc "integer division by zero" else VNat64 (a / b)
+        | IRMod -> if b = 0UL then intFaultAt loc "integer modulo by zero" else VNat64 (a % b)
+        | _ -> VNat64 0UL
     | ETInt64 ->
         let a = asI64 l
         let b = asI64 r
@@ -636,7 +697,7 @@ let private computeReal (loc: SrcLoc) (op: IRBinOp) (comp: ElemType) (l: Value) 
         | IRSub -> VFloat32 (a - b)
         | IRMul -> VFloat32 (a * b)
         | IRDiv -> VFloat32 (a / b)
-        | IRMod -> VFloat32 (a % b)   // unreachable for well-typed IR (C++ has no float %)
+        | IRMod -> VFloat32 (a % b)   // .NET's float `%` is C's fmod: truncated, exact, NaN for a zero divisor
         | _ -> VFloat32 0.0f
     | _ (* ETFloat64 *) ->
         let a = asF64 l
@@ -646,7 +707,7 @@ let private computeReal (loc: SrcLoc) (op: IRBinOp) (comp: ElemType) (l: Value) 
         | IRSub -> VFloat (a - b)
         | IRMul -> VFloat (a * b)
         | IRDiv -> VFloat (a / b)
-        | IRMod -> VFloat (a % b)     // unreachable for well-typed IR
+        | IRMod -> VFloat (a % b)     // fmod, as above
         | _ -> VFloat 0.0
 
 /// A complex intrinsic this module cannot reproduce bit-exactly yet.
@@ -1117,9 +1178,10 @@ let rec private complexCaret (l: Value) (r: Value) : Value =
     // multiply (blade_arith::cpowi -- libstdc++'s pow(complex, int) over a
     // 64-bit exponent), every platform: complexMul is libgcc's __muldc3 and
     // the reciprocal is __divdc3 of (1, 0) by the power.
-    | VComplex (zr, zi), (VInt _ | VInt32 _) ->
-        let e = asI64 r
-        let mutable n = if e < 0L then 0UL - uint64 e else uint64 e
+    | VComplex (zr, zi), (VInt _ | VInt32 _ | VNat32 _ | VNat64 _) ->
+        // (an unsigned exponent is never negative)
+        let e = match r with VNat32 _ | VNat64 _ -> 0L | _ -> asI64 r
+        let mutable n = if e = 0L then asNat r elif e < 0L then 0UL - uint64 e else uint64 e
         let mutable xr = zr
         let mutable xi = zi
         let mutable yr = if n &&& 1UL <> 0UL then zr else 1.0
@@ -1243,10 +1305,17 @@ let private evalArith (loc: SrcLoc) (op: IRBinOp) (l: Value) (r: Value) : Value 
                 // A REAL base ^ an INTEGER exponent keeps the base's type and
                 // is repeated squaring (blade_arith::fpowi / fpowif): Float32
                 // evaluates in double and rounds once.
-                let isIntE = match re with ETInt32 | ETInt64 -> true | _ -> false
+                let isIntE = match re with ETInt32 | ETInt64 | ETNat32 | ETNat64 -> true | _ -> false
                 (match le with
+                 | ETFloat64 when isUnsigned re -> VFloat (realPowNat (asF64 l) (asNat r))
+                 | ETFloat32 when isUnsigned re -> VFloat32 (float32 (realPowNat (asF64 l) (asNat r)))
                  | ETFloat64 when isIntE -> VFloat (realPowInt (asF64 l) (asI64 r))
                  | ETFloat32 when isIntE -> convertTo resElem (VFloat32 (float32 (realPowInt (asF64 l) (asI64 r))))
+                 // an unsigned exponent is never negative; an unsigned base keeps its type
+                 // (the residue modulo 2^64 holds the one modulo 2^32)
+                 | (ETNat32 | ETNat64 | ETInt32 | ETInt64) when isUnsigned re ->
+                     convertTo le (VNat64 (natPow (asNat l) (asNat r)))
+                 | (ETNat32 | ETNat64) when isIntE -> convertTo le (VInt (intPow64At loc (asI64 l) (asI64 r)))
                  | _ ->
                  match cppArithElem le re with
                  | ETInt64 -> VInt (intPow64At loc (asI64 l) (asI64 r))
@@ -1278,6 +1347,9 @@ let private cmpF32 op (a: float32) (b: float32) =
     match op with
     | IREq -> a = b | IRNeq -> a <> b | IRLt -> a < b | IRLe -> a <= b | IRGt -> a > b | IRGe -> a >= b | _ -> false
 let private cmpI64 op (a: int64) (b: int64) =
+    match op with
+    | IREq -> a = b | IRNeq -> a <> b | IRLt -> a < b | IRLe -> a <= b | IRGt -> a > b | IRGe -> a >= b | _ -> false
+let private cmpNat op (a: uint64) (b: uint64) =
     match op with
     | IREq -> a = b | IRNeq -> a <> b | IRLt -> a < b | IRLe -> a <= b | IRGt -> a > b | IRGe -> a >= b | _ -> false
 let private cmpI32 op (a: int32) (b: int32) =
@@ -1348,12 +1420,13 @@ let rec private evalCompare (op: IRBinOp) (l: Value) (r: Value) : Value =
             match cppArithElem le re with
             | ETInt32 -> VBool (cmpI32 op (asI32 l) (asI32 r))
             | ETInt64 -> VBool (cmpI64 op (asI64 l) (asI64 r))
+            | ETNat32 | ETNat64 -> VBool (cmpNat op (asNat l) (asNat r))
             | ETFloat32 -> VBool (cmpF32 op (asF32 l) (asF32 r))
             | _ -> VBool (cmpF64 op (asF64 l) (asF64 r))
         | _ -> raise (InterpPanic("BL9001", "unsupported operand types for comparison", None, 0))
 
 let private toBool (v: Value) : bool =
-    match v with VBool b -> b | VInt n -> n <> 0L | VInt32 n -> n <> 0 | _ -> false
+    match v with VBool b -> b | VInt n -> n <> 0L | VInt32 n -> n <> 0 | VNat64 n -> n <> 0UL | _ -> false
 
 /// Value-level `&&` / `||`. The evaluator is responsible for short-circuiting
 /// side-effecting operands upstream; this is the pure boolean combiner.
@@ -1464,6 +1537,8 @@ let private evalCast (loc: SrcLoc) (target: ElemType) (v: Value) : Value =
         match v with
         | VInt n -> float n
         | VInt32 n -> float n
+        | VNat32 n -> float n
+        | VNat64 n -> float n
         | VFloat f -> f
         | VFloat32 f -> float f
         | _ -> bad ()
@@ -1475,6 +1550,8 @@ let private evalCast (loc: SrcLoc) (target: ElemType) (v: Value) : Value =
         (match v with
          | VInt n -> VFloat32 (float32 n)
          | VInt32 n -> VFloat32 (float32 n)
+         | VNat32 n -> VFloat32 (float32 n)
+         | VNat64 n -> VFloat32 (float32 n)
          | VFloat f -> VFloat32 (float32 f)
          | VFloat32 f -> VFloat32 f
          | _ -> bad ())
@@ -1482,6 +1559,8 @@ let private evalCast (loc: SrcLoc) (target: ElemType) (v: Value) : Value =
         (match v with
          | VInt n -> VInt n
          | VInt32 n -> VInt (int64 n)
+         | VNat32 n -> VInt (int64 n)
+         | VNat64 n -> VInt (int64 n)
          | VFloat f -> VInt (floatToInt64At loc f)
          | VFloat32 f -> VInt (floatToInt64At loc (float f))
          | _ -> bad ())
@@ -1489,8 +1568,29 @@ let private evalCast (loc: SrcLoc) (target: ElemType) (v: Value) : Value =
         (match v with
          | VInt n -> VInt32 (int32 n)
          | VInt32 n -> VInt32 n
+         | VNat32 n -> VInt32 (int32 n)
+         | VNat64 n -> VInt32 (int32 n)
          | VFloat f -> VInt32 (floatToInt32At loc f)
          | VFloat32 f -> VInt32 (floatToInt32At loc (float f))
+         | _ -> bad ())
+    | ETNat32 ->
+        (match v with
+         | VNat32 _ -> v
+         | VNat64 n -> VNat32 (uint32 n)
+         | VInt n -> VNat32 (uint32 n)
+         | VInt32 n -> VNat32 (uint32 n)
+         | VFloat f -> VNat32 (floatToNat32At loc f)
+         | VFloat32 f -> VNat32 (floatToNat32At loc (float f))
+         | _ -> bad ())
+    | ETNat64 ->
+        // a signed integer wraps, as Int64 -> Int32 does
+        (match v with
+         | VNat64 _ -> v
+         | VNat32 n -> VNat64 (uint64 n)
+         | VInt n -> VNat64 (uint64 n)
+         | VInt32 n -> VNat64 (uint64 (int64 n))
+         | VFloat f -> VNat64 (floatToNatAt loc f)
+         | VFloat32 f -> VNat64 (floatToNatAt loc (float f))
          | _ -> bad ())
     | ETComplex128 ->
         (match v with
@@ -1504,6 +1604,8 @@ let private evalCast (loc: SrcLoc) (target: ElemType) (v: Value) : Value =
          // An Int64 converts straight to float (static_cast<float>), never
          // through a double.
          | VInt n -> VComplex64 (float32 n, 0.0f)
+         | VNat32 n -> VComplex64 (float32 n, 0.0f)
+         | VNat64 n -> VComplex64 (float32 n, 0.0f)
          | VFloat32 f -> VComplex64 (f, 0.0f)
          | _ -> VComplex64 (float32 (asRealF64 ()), 0.0f))
     | ETBool | ETUnit | ETString -> bad ()
@@ -1515,6 +1617,8 @@ let evalUnaryOp (op: IRUnaryOp) (v: Value) : Value =
         match v with
         | VInt n -> VInt (0L - n)
         | VInt32 n -> VInt32 (0 - n)
+        | VNat32 n -> VNat32 (0u - n)
+        | VNat64 n -> VNat64 (0UL - n)
         | VFloat f -> VFloat (-f)
         | VFloat32 f -> VFloat32 (-f)
         | VComplex (r, i) -> VComplex (-r, -i)

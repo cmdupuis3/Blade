@@ -303,7 +303,7 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
     // the other the wrapper, the codes would differ and both would be emitted
     // (a g++ redeclaration). So a (level, ArrayName, RankComponent) key is
     // blocked unless EVERY leaf touching it agrees on the raw peel.
-    let leafRestrictSites = leafCgs |> List.map (fun cg -> restrictPeelSites cg.Bindings) |> List.toArray
+    let leafRestrictSites = leafCgs |> List.map (fun cg -> rawRowPeelSites cg.Bindings) |> List.toArray
     let blockedRawKeys =
         seq {
             for lk in 0 .. leafCgs.Length - 1 do
@@ -753,6 +753,10 @@ let genObjectForApplication (ctx: CodeGenContext) (name: string) (objInfo: Objec
                 | IRRange ([ ix ], _) -> ix.IxKind <> IxKPlain || ix.Symmetry <> SymNone || ix.Rank <> 1
                 | IRRange _ -> true
                 | _ -> false)
+        // the loop's bounds, read once above it
+        let readOnce (bounds: string list) =
+            let (decls, names) = readBoundsOnce (callableMayWrite callable) bounds
+            (decls |> List.map (fun d -> ind + d), names)
         match objInfo.InputRanks, arrayNames with
         | _ when enumerated ->
             codegenError ctx ind $"an array operator over a range that enumerates cells ('{name}'): iterate it with method_for(range<...>)"
@@ -761,7 +765,8 @@ let genObjectForApplication (ctx: CodeGenContext) (name: string) (objInfo: Objec
             let cell = $"{wname}({cellAt 0 row}, {cellAt 1 column})"
             let a0 = extentAt 0 0
             let b0 = extentAt 1 0
-            let (aExt, bExt) = (fst a0, fst b0)
+            let (boundDecls, bounds) = readOnce [ fst a0; fst b0 ]
+            let (aExt, bExt) = (bounds[0], bounds[1])
             let (extentsDecl, ownedExtents) = retExtents 2 [a0; b0]
             let allocDecl = $$"""{{ind}}Array<{{elemTypeStr}}, 2> {{name}} = { allocate<promote<{{elemTypeStr}}, 2>::type>({{name}}_extents), {{name}}_extents };"""
             let loopCode = [
@@ -778,22 +783,23 @@ let genObjectForApplication (ctx: CodeGenContext) (name: string) (objInfo: Objec
             // Dense/nullptr mirrors the allocate<> above.
             registerPoolAlloc AllocDense elemTypeStr 2 "nullptr"
                 (name + "_extents") name ownedExtents
-            extentsDecl @ [allocDecl; ""] @ wrapperLines @ loopCode
+            extentsDecl @ [allocDecl; ""] @ wrapperLines @ boundDecls @ loopCode
 
         | [0; 0], [_; _] ->
             // Elementwise: result[i] = kernel(A[i], B[i])
             let cell = $"{wname}({cellAt 0 row}, {cellAt 1 row})"
             let a0 = extentAt 0 0
+            let (boundDecls, bounds) = readOnce [ fst a0 ]
             let (extentsDecl, ownedExtents) = retExtents 1 [a0]
             let allocDecl = $$"""{{ind}}Array<{{elemTypeStr}}, 1> {{name}} = { allocate<promote<{{elemTypeStr}}, 1>::type>({{name}}_extents), {{name}}_extents };"""
             let loopCode = [
-                $$"""{{ind}}for (size_t __i0 = 0; __i0 < {{(fst a0)}}; __i0++) {"""
+                $$"""{{ind}}for (size_t __i0 = 0; __i0 < {{bounds[0]}}; __i0++) {"""
                 $"{ind}    {name}[__i0] = {cell};"
                 $"{ind}}}"
             ]
             registerPoolAlloc AllocDense elemTypeStr 1 "nullptr"
                 (name + "_extents") name ownedExtents
-            extentsDecl @ [allocDecl; ""] @ wrapperLines @ loopCode
+            extentsDecl @ [allocDecl; ""] @ wrapperLines @ boundDecls @ loopCode
 
         | [0], [_] ->
             // Single-array elementwise map (array<->scalar broadcast):
@@ -801,16 +807,17 @@ let genObjectForApplication (ctx: CodeGenContext) (name: string) (objInfo: Objec
             // kernel, so only the array is iterated.
             let cell = $"{wname}({cellAt 0 row})"
             let a0 = extentAt 0 0
+            let (boundDecls, bounds) = readOnce [ fst a0 ]
             let (extentsDecl, ownedExtents) = retExtents 1 [a0]
             let allocDecl = $$"""{{ind}}Array<{{elemTypeStr}}, 1> {{name}} = { allocate<promote<{{elemTypeStr}}, 1>::type>({{name}}_extents), {{name}}_extents };"""
             let loopCode = [
-                $$"""{{ind}}for (size_t __i0 = 0; __i0 < {{(fst a0)}}; __i0++) {"""
+                $$"""{{ind}}for (size_t __i0 = 0; __i0 < {{bounds[0]}}; __i0++) {"""
                 $"{ind}    {name}[__i0] = {cell};"
                 $"{ind}}}"
             ]
             registerPoolAlloc AllocDense elemTypeStr 1 "nullptr"
                 (name + "_extents") name ownedExtents
-            extentsDecl @ [allocDecl; ""] @ wrapperLines @ loopCode
+            extentsDecl @ [allocDecl; ""] @ wrapperLines @ boundDecls @ loopCode
 
         | _ ->
             // Unsupported configuration
@@ -1135,15 +1142,19 @@ the pipeline is applied where the C++ lane has no capture prelude for its stages
             let s2Elem = stageElemOf kernel2 s1Elem
             /// `for` over every axis of `src`, applying `kn` cell by cell into
             /// `dst`. Axis 0 takes the shared literal-or-runtime bound; the
-            /// inner axes read the source's own runtime extents.
-            let stageSweep (src: string) (dst: string) (kn: string, caps: string list) : string list =
+            /// inner axes read the source's own runtime extents. Each is read
+            /// once above the sweep unless the stage may write.
+            let stageSweep (kernel: IRExpr) (src: string) (dst: string) (kn: string, caps: string list) : string list =
                 let pad (d: int) = String.replicate d "    "
                 let subs = [ for d in 0 .. arrRank - 1 -> $"[__i{d}]" ] |> String.concat ""
+                let (boundDecls, bounds) =
+                    readBoundsOnce (kernelMayWrite kernel)
+                        [ for d in 0 .. arrRank - 1 -> if d = 0 then stageBoundOf src else $"{src}.extents[{d}]" ]
                 let opens =
-                    [ for d in 0 .. arrRank - 1 ->
+                    (boundDecls |> List.map (fun l -> ind + l))
+                    @ [ for d in 0 .. arrRank - 1 ->
                         let p = pad d
-                        let bound = if d = 0 then stageBoundOf src else $"{src}.extents[{d}]"
-                        $"{ind}{p}for (size_t __i{d} = 0; __i{d} < {bound}; __i{d}++) {{" ]
+                        $"{ind}{p}for (size_t __i{d} = 0; __i{d} < {bounds[d]}; __i{d}++) {{" ]
                 let bodyPad = pad arrRank
                 let closes =
                     [ for d in arrRank - 1 .. -1 .. 0 ->
@@ -1156,7 +1167,7 @@ the pipeline is applied where the C++ lane has no capture prelude for its stages
                 [ $"{ind}const size_t* {s1Name}_extents = {arrName}.extents;"
                   arrayAlloc { Ind = ind; Elem = s1Elem; Rank = arrRank; Name = s1Name
                                Symm = "nullptr"; Strict = None; Extents = s1Name + "_extents" } ]
-                @ stageSweep arrName s1Name (directName ctx.VarNames k1 kernel1)
+                @ stageSweep kernel1 arrName s1Name (directName ctx.VarNames k1 kernel1)
             // Deterministic deallocation, site 5e: the `>>@` two-stage pipeline.
             // `s1` borrows the input's extents and stays this scope's. The result
             // has a table of its own: a returned one is a fresh pool
@@ -1189,7 +1200,7 @@ the pipeline is applied where the C++ lane has no capture prelude for its stages
                 extentsDecl @
                 [ arrayAlloc { Ind = ind; Elem = s2Elem; Rank = arrRank; Name = name
                                Symm = "nullptr"; Strict = None; Extents = name + "_extents" } ]
-                @ stageSweep s1Name name (directName s2Ctx.VarNames k2 kernel2)
+                @ stageSweep kernel2 s1Name name (directName s2Ctx.VarNames k2 kernel2)
             if singleArray then
                 registerPoolAlloc AllocDense s2Elem arrRank "nullptr" (name + "_extents") name ownedExtents
             (elemTypeErrCode @ s1Code @ [""] @ s2Code, s2Ctx)

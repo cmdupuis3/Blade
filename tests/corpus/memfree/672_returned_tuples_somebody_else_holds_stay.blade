@@ -1,0 +1,53 @@
+// TEST: Memfree Returned Tuples Somebody Else Holds Stay
+// Neighbours of G963 that must not be freed by the caller, or once only: a member
+// that is a parameter, two names of one array, a name assigned another array after
+// the tuple was built, a member kept in a module variable or in a closure.
+type J = Idx<4>
+type A = Array<Float64 like J>
+let w: A = [4.0, 1.0, 3.0, 2.0]
+struct Pair { left: A, right: A }
+let mut saved: A = [0.0, 0.0, 0.0, 0.0]
+function raised(u: A) = u + 1.0 |> compute
+function same(u: A) = u
+function kept(x: A) -> (A, A) = { let t = (raised(x), x * 2.0); t }
+function with_given(x: A) = { let t = (x, x * 2.0); t }
+function given_struct(x: A) = { let p = Pair{left = same(x), right = raised(x)}; p }
+function twice(x: A) = { let r = raised(x); let t = (r, r); t }
+function member_twice(x: A) = { let t = (raised(x), raised(x)); (t[0], t[0]) }
+function two_names(x: A) = { let t = (raised(x), raised(x)); let s = t[0]; let q = same(s); (q, t[1]) }
+function assigned_after(x: A) = { let mut r = raised(x); let t = (r, x * 2.0); r = x * 9.0 |> compute; let f = r(0); t }
+function assigned_tuple(x: A, again: Bool) = { let mut t = (raised(x), x * 2.0); if again then { t = (raised(raised(x)), raised(x)) } else { }; t }
+function stored_into(x: A) = { let t = (raised(x), x * 2.0); t[0](1) = 50.0; t }
+function saves(x: A) = { let t = (raised(x), x * 2.0); saved = t[1]; t }
+function join_twice(x: A) = { let j = (method_for(x) <@> lambda(a) -> a + 1.0) <&!> (method_for(x) <@> lambda(a) -> a * 2.0) |> compute; let a = j[0]; (a, j[0]) }
+function join_given(x: A) = { let j = (method_for(x) <@> lambda(a) -> a + 1.0) <&!> (method_for(x) <@> lambda(a) -> a * 2.0) |> compute; (j[1], x) }
+function part_of_call(x: A) = { let (a, b) = kept(x); let c = same(a); (c, b) }
+function rows(x: A) = { let t = (raised(x), raised(x)); let r = [t[0], t[1]]; (r(1), t[0]) }
+function shared_arg(x: A) = { let r = raised(x); let (a, b) = kept(r); (a, r) }
+function sum_all() -> Float64 = {
+    let (a, b) = with_given(w)
+    let p = given_struct(w)
+    let (c, d) = twice(w)
+    let (e, f) = member_twice(w)
+    let (g, h) = two_names(w)
+    let (i, j) = assigned_after(w)
+    let (k, l) = assigned_tuple(w, true)
+    let (k2, l2) = assigned_tuple(w, false)
+    let (m, n) = stored_into(w)
+    let (o, q) = saves(w)
+    let (r, s) = join_twice(w)
+    let (t, u) = join_given(w)
+    let (v, x) = part_of_call(w)
+    let (y, z) = rows(w)
+    let (y2, z2) = shared_arg(w)
+    let one = a(0) + b(0) + p.left(0) + p.right(0) + c(0) + d(1) + e(0) + f(1) + g(0) + h(1) + i(0) + j(0) + k(0) + l(0) + k2(0) + l2(0)
+    one + m(1) + n(1) + o(0) + q(0) + r(0) + s(1) + t(0) + u(0) + v(0) + x(0) + y(0) + z(0) + y2(0) + z2(0)
+}
+let first = sum_all()
+let kept_after = saved(0)
+let second = sum_all()
+let still_there = reduce(w, (+))
+// EXPECT: first = 197.0
+// EXPECT: kept_after = 8.0
+// EXPECT: second = 197.0
+// EXPECT: still_there = 10.0

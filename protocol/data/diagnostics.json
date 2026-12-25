@@ -192,6 +192,18 @@
         "docs/features/match.md"
       ]
     },
+    "BL2012": {
+      "title": "unknown type name",
+      "explanation": "A type name that nothing answers, in any place a type is written: the body of an alias (`type S = Nope`), a struct field, a sum type's payload, a parameter, a return type, a `let` annotation, a type ascription, an element or index type (`Array<Float64 like Rows>`), a `range<...>`. A type name is a built-in type, a type, index type, unit or interface that this module declares above its use, or an imported one. A single capital is a type variable in a function's or a lambda's signature and in the body under it; elsewhere only with a caret or a unit (`T^1`, `T<day>`). The message lists near spellings, and says so when the type is declared later in the file or would contain itself. Declarations that use a type whose own declaration was refused are not judged.",
+      "fix": "Correct the spelling, declare the type above its first use, or import the module that declares it (`from Lib import T`, or `Lib.T` after `import Lib`). For a function over any type, name the variable with a single capital (`x: T`).",
+      "examples": [
+        "tests/corpus/diagnostics/271_alias_of_an_unknown_type_rejects.blade",
+        "tests/corpus/diagnostics/272_alias_of_an_unknown_generic_type_rejects.blade"
+      ],
+      "docs": [
+        "docs/formalism.md"
+      ]
+    },
     "BL3001": {
       "title": "type mismatch",
       "explanation": "Unification failed: a value's type cannot be reconciled with the type its position requires. Covers plain mismatches as well as an argument whose RANK or element type disagrees with the parameter, with the expected and actual types printed.",
@@ -393,11 +405,12 @@
     },
     "BL3018": {
       "title": "unknown struct field",
-      "explanation": "A field ACCESS -- `v.f`, or `v.f(i)` in the applied spelling -- names something the struct does not declare. Both spellings used to answer a miss with a fresh type variable, so the access typechecked and produced a value of unknown type; on a provider binding that meant an array whose index-type extent was a symbolic expression, and the mistake surfaced (if at all) much later as a codegen refusal describing a symptom. The common provider case is spelling the wrong section: a NetCDF or Zarr load files COORDINATE variables under `<binding>.dims` and data variables under `<binding>.vars`, so `sample.vars.xdim` for a coordinate names nothing. A CSV load emits no dims section at all.",
+      "explanation": "A field ACCESS -- `v.f`, or `v.f(i)` in the applied spelling -- names something the struct does not declare, or its object is a value of a type without fields (a number, a Bool, a String, an array, a tuple, a function, a sum type). Both spellings used to answer a miss with a fresh type variable, so the access typechecked and produced a value of unknown type; on a provider binding that meant an array whose index-type extent was a symbolic expression, and the mistake surfaced (if at all) much later as a codegen refusal describing a symptom. The common provider case is spelling the wrong section: a NetCDF or Zarr load files COORDINATE variables under `<binding>.dims` and data variables under `<binding>.vars`, so `sample.vars.xdim` for a coordinate names nothing. A CSV load emits no dims section at all.",
       "fix": "Check the name against the fields the message lists. For a provider binding the message also names the sibling section when the field lives there, so `sample.vars.xdim` becomes `sample.dims.xdim`; `blade check` on the load alone prints the struct the provider built.",
       "examples": [
         "tests/corpus/structs/051_unknown_field_access.blade",
-        "tests/corpus/structs/052_unknown_field_call.blade"
+        "tests/corpus/structs/052_unknown_field_call.blade",
+        "tests/corpus/structs/1163_field_of_a_number_rejects.blade"
       ],
       "docs": []
     },
@@ -512,11 +525,12 @@
     },
     "BL3028": {
       "title": "value must be known at compile time",
-      "explanation": "The type of this construct depends on a value -- an extent, a count, an order, a weights length -- that is only known at run time here. A range is a virtual iteration space with no runtime object, and storage sized by the type must be sized at compile time.",
-      "fix": "Write the value as a literal, a `let static`, or a static-function call, or take it from a named index type whose extent is static.",
+      "explanation": "The type of this construct depends on a value -- an extent, a count, an order, a weights length -- that is only known at run time here. A range is a virtual iteration space with no runtime object, and storage sized by the type must be sized at compile time. `rank(e)` is such a question too: it reads the type of `e` and never runs it, so a call in `e` that the compiler cannot evaluate is refused rather than dropped.",
+      "fix": "Write the value as a literal, a `let static`, or a static-function call, take it from a named index type whose extent is static, or read it off a type (`rank(xs)`, a static `extents(xs)`), from a `let static` declared above the use. For `rank(f(x))`, bind the call first: `let t = f(x)`, then `rank(t)`.",
       "examples": [
         "tests/corpus/index-types/240_range_unresolved_extent_rejects.blade",
-        "tests/corpus/rand/016_categorical_nonstatic_weights_rejects.blade"
+        "tests/corpus/rand/016_categorical_nonstatic_weights_rejects.blade",
+        "tests/corpus/arity/592_rank_of_a_call_rejects.blade"
       ],
       "docs": [
         "docs/formalism.md"
@@ -669,13 +683,16 @@
     },
     "BL4002": {
       "title": "static evaluation failure",
-      "explanation": "Something required to fold at COMPILE time did not: a `let static` whose right-hand side reaches a runtime value, a staged static that escapes its stage, or an order/size argument that must be known statically and is not.",
-      "fix": "Make every input to the fold static, or drop the `static` and accept a runtime value. `blade check` prints the sub-expression that could not be folded.",
+      "explanation": "Something required to fold at COMPILE time did not: a `let static` whose right-hand side needs a value only the run has (its `rank`, its `arity` and the lengths its type states are read at compile time), a staged static that escapes its stage, or an order/size argument that must be known statically and is not.",
+      "fix": "Make every input to the fold static, declare a static that reads a type (`let static m = rank(xs)`) above its uses, or drop the `static` and accept a runtime value. `blade check` prints the sub-expression that could not be folded.",
       "examples": [
         "tests/corpus/static/017_static_methodfor_runtime_count_rejects.blade",
-        "tests/corpus/static/018_staged_static_escapes_rejects.blade"
+        "tests/corpus/static/018_staged_static_escapes_rejects.blade",
+        "tests/corpus/static/231_static_function_reading_a_run_time_value_rejects.blade"
       ],
-      "docs": []
+      "docs": [
+        "docs/formalism.md"
+      ]
     },
     "BL4003": {
       "title": "index type violation",

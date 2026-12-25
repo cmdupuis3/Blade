@@ -1,0 +1,17 @@
+// TEST: a positional grouping with a million buckets
+// Gap G736: the C++ lane kept the per-bucket tables on the stack, so this many buckets overflowed it (reported as
+// BL8017). Tables of more than 4096 buckets are heap storage. The totals only: the grouped array prints a row a bucket.
+type R = Idx<1000000>
+type St = Idx<6>
+let region: Array<R like St> = [0, 1, 999999, 0, 1, 2]
+let temps: Array<Float64 like St> = [20.0, 25.0, 30.0, 22.0, 27.0, 32.0]
+let gk = group_keys(region)
+let nb = reduce(group_bucket(gk), (+))
+let total = {
+    let grouped = group_by(temps, gk)
+    reduce(method_for(grouped) <@> lambda(g) -> reduce(g, (+), 0.0) |> compute, (+))
+}
+// EXPECT: region = [0, 1, 999999, 0, 1, 2]
+// EXPECT: temps = [20.0, 25.0, 30.0, 22.0, 27.0, 32.0]
+// EXPECT: nb = 1000003
+// EXPECT: total = 156.0

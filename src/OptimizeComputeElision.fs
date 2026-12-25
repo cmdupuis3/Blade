@@ -109,7 +109,7 @@ let gatherTerminalCertificate (resolve: IRExpr -> IRCallable option) (isDeferred
         match (try IRTotality.scalarElem (typeOf site) with _ -> None) with
         | Some ETFloat32 -> Some (IRLit (IRLitFloat32 0.0f))
         | Some ETFloat64 -> Some (IRLit (IRLitFloat 0.0))
-        | Some (ETInt64 | ETInt32) -> Some (IRLit (IRLitInt 0L))
+        | Some (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> Some (IRLit (IRLitInt 0L))
         | Some ETBool -> Some (IRLit (IRLitBool false))
         | _ -> None
     let checkedDense (aty: IRType) (nIdx: int) =

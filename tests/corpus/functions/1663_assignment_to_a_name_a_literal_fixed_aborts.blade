@@ -1,0 +1,9 @@
+// TEST: An Assignment Of Another Length To A Name Its Literal Fixed (aborts)
+// Gap G720: a literal initializer fixes the length of a `let mut` as a written
+// type does (the static twin `s = Float64([1.0, 2.0])` is BL3016). Unchecked, the
+// copy of four cells read past the two of `unique`; the sum below looked right.
+// ABORT: BL8011
+// ABORT: extent mismatch: the declared type has length 4 on axis 1, and this array has another length
+let mut s = Float64([1.0, 1.0, 2.0, 2.0])
+s = unique(Float64([1.0, 1.0, 2.0]))
+let t = reduce(s, (+))

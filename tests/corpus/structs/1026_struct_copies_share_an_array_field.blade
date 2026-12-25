@@ -1,0 +1,19 @@
+// TEST: Two Copies Of A Struct Share The Array A Field Holds
+// Formalism 2.7: a field holds the array stored in it, and the copy is of the fields.
+// A cell's store reaches both; giving the field another array changes one.
+type I = Idx<2>
+struct V { v: Array<Float64 like I>, n: Int64 }
+let mut b = V { v = [1.0, 2.0], n = 1 }
+let mut c = b
+c.v(0) = 9.0
+let shared = b.v(0)
+let other: Array<Float64 like I> = [7.0, 7.0]
+c.v = other
+c.n = 4
+let bv = b.v
+let bn = b.n
+let cv = c.v
+// EXPECT: shared = 9.0
+// EXPECT: bv = [9.0, 2.0]
+// EXPECT: bn = 1
+// EXPECT: cv = [7.0, 7.0]

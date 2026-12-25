@@ -1,0 +1,23 @@
+// TEST: A Waiting Packed Map Folded Over All Its Axes In A Block
+// Gap G940: BL9002, 'D' was not declared: the fold's nested reads ran the whole
+// map again in each cell, in a function that could not name its operand.
+let D: Array<Float64 like Idx<3>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+let h3 = {
+    let t = method_for(D, D, D) <@> lambda(a, b, c) where comm(a, b, c) -> reduce(a * b * c, (+))
+    reduce(t, (+), axes = 3)
+}
+let h2 = {
+    let t = method_for(D, D) <@> lambda(a, b) where comm(a, b) -> reduce(a * b, (+))
+    reduce(t, (+), 0.5, axes = 2)
+}
+let u = method_for(D, D) <@> lambda(a, b) where comm(a, b) -> reduce(a * b, (+))
+let top = reduce(u, (+), axes = 2)
+let inner = {
+    let e = D * 2.0 |> compute
+    let t = method_for(e, e) <@> lambda(a, b) where comm(a, b) -> reduce(a * b, (+))
+    reduce(t, (+), axes = 2)
+}
+// EXPECT: h3 = 2457.0
+// EXPECT: h2 = 225.5
+// EXPECT: top = 225.0
+// EXPECT: inner = 900.0

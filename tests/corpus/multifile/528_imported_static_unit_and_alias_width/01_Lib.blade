@@ -1,0 +1,9 @@
+// TEST: Imported Static Keeps Its Unit, Imported Alias Its Width
+// MODULE: Lib
+module Lib
+Unit meter
+Unit km = 1000 * meter
+type P = Float64
+type Leg = Float64<km>
+let static d: Float64<km> = 2.0
+let static n: Int64<km> = 1

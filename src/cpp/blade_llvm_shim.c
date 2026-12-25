@@ -237,14 +237,17 @@ double blade_fpow(double x, double e) { return e == 2.0 ? x * x : pow(x, e); }
  * llvm.powi: its multiplication order is unspecified, its exponent is i32,
  * and on x86_64-w64-mingw32 clang lowers a run-time-exponent powi to a call
  * of libm pow (measured: it differs from this loop in most cases). */
-double blade_fpowi(double x, long long e) {
-    unsigned long long n = e < 0 ? 0ULL - (unsigned long long)e : (unsigned long long)e;
+double blade_fpown(double x, unsigned long long n) { /* an unsigned exponent (blade_arith::fpown) */
     double y = (n & 1ULL) ? x : 1.0;
     while ((n >>= 1) != 0) {
         x = x * x;
         if (n & 1ULL) y = y * x;
     }
-    return e < 0 ? 1.0 / y : y;
+    return y;
+}
+
+double blade_fpowi(double x, long long e) {
+    return e < 0 ? 1.0 / blade_fpown(x, 0ULL - (unsigned long long)e) : blade_fpown(x, (unsigned long long)e);
 }
 
 /* Float -> Int64: truncation of a value the target holds; NaN / +-inf / out
@@ -288,6 +291,52 @@ int blade_f2i32(double x, const char *file, long long line) {
     if (!(x >= -2147483648.0 && x < 2147483648.0))
         blade_panic_at("error[BL8014]: float-to-integer conversion of NaN or an out-of-range value", file, line);
     return (int)x;
+}
+
+/* The unsigned integers, Nat64 and Nat32 (blade_rt::idivn / imodn / f2in,
+ * blade_arith::ipow_nn over uint64_t): no -1 arm, a value held in [0, 2^w), and
+ * an exponent that cannot be negative. The registers are the signed ones', so
+ * the parameters are unsigned here and `i64` / `i32` in the emitted IR. */
+unsigned long long blade_idivn64(unsigned long long a, unsigned long long b, const char *file, long long line) {
+    if (b == 0) blade_panic_at("error[BL8013]: integer division by zero", file, line);
+    return a / b;
+}
+
+unsigned long long blade_imodn64(unsigned long long a, unsigned long long b, const char *file, long long line) {
+    if (b == 0) blade_panic_at("error[BL8013]: integer modulo by zero", file, line);
+    return a % b;
+}
+
+unsigned blade_idivn32(unsigned a, unsigned b, const char *file, long long line) {
+    if (b == 0) blade_panic_at("error[BL8013]: integer division by zero", file, line);
+    return a / b;
+}
+
+unsigned blade_imodn32(unsigned a, unsigned b, const char *file, long long line) {
+    if (b == 0) blade_panic_at("error[BL8013]: integer modulo by zero", file, line);
+    return a % b;
+}
+
+unsigned long long blade_ipown(unsigned long long x, unsigned long long n) {
+    unsigned long long r = 1;
+    while (n != 0) {
+        if (n & 1ULL) r *= x;
+        x *= x;
+        n >>= 1;
+    }
+    return r;
+}
+
+unsigned long long blade_f2n64(double x, const char *file, long long line) {
+    if (!(x > -1.0 && x < 18446744073709551616.0))
+        blade_panic_at("error[BL8014]: float-to-integer conversion of NaN or an out-of-range value", file, line);
+    return (unsigned long long)x;
+}
+
+unsigned blade_f2n32(double x, const char *file, long long line) {
+    if (!(x > -1.0 && x < 4294967296.0))
+        blade_panic_at("error[BL8014]: float-to-integer conversion of NaN or an out-of-range value", file, line);
+    return (unsigned)x;
 }
 
 /* ---- allocation ------------------------------------------------------- */
@@ -434,6 +483,30 @@ void blade_pool_small_stats(long long *out) {
 #  define BLADE_POOL_COUNT(k) ((void)0)
 #endif
 
+/* THE POOL CENSUS (gap G78), on in a memcheck build only (Build.fs,
+ * llvmShimDefines): what this allocator handed out and what came back, printed
+ * on stderr at exit as the C++ lane's line (blade_memcheck.hpp), so that one
+ * reader compares two trip counts in either lane. `asan=0`: no sanitizer watches
+ * this lane. A freed pool is filled with 0xA5 first, so that a read after the
+ * free shows in the values instead of finding the old ones. */
+#if defined(BLADE_POOL_CENSUS) && BLADE_POOL_CENSUS
+static long long g_census_allocs, g_census_frees, g_census_bytes;
+static void blade_census_report(void) {
+    fprintf(stderr,
+            "BLADE-MEMCHECK: baseline_bytes=0 final_bytes=%lld outstanding_bytes=%lld "
+            "outstanding_blocks=%lld allocs=%lld frees=%lld asan=0\n",
+            g_census_bytes, g_census_bytes, g_census_allocs - g_census_frees, g_census_allocs, g_census_frees);
+}
+__attribute__((constructor)) static void blade_census_install(void) { atexit(blade_census_report); }
+#  define BLADE_CENSUS_ALLOC(bytes) (g_census_allocs++, g_census_bytes += (long long)(bytes))
+#  define BLADE_CENSUS_FREE(raw) \
+    (g_census_frees++, g_census_bytes -= (long long)(*(size_t *)(raw)), \
+     memset((char *)(raw) + BLADE_POOL_HDR, 0xA5, *(size_t *)(raw)))
+#else
+#  define BLADE_CENSUS_ALLOC(bytes) ((void)0)
+#  define BLADE_CENSUS_FREE(raw) ((void)0)
+#endif
+
 static void *blade_raw_alloc(size_t bytes) {
     void *p = NULL;
 #if defined(_WIN32)
@@ -546,6 +619,7 @@ static void *blade_alloc_aligned(size_t bytes) {
 #endif
     if (!raw) blade_panic("error[BL8006]: out of memory");
     *(size_t *)raw = rounded;
+    BLADE_CENSUS_ALLOC(rounded);
     /* NO memset. Zeros the language promises (a recursive array's unbuilt
      * prefix, guard's else arm) are explicit stores in the emitted IR -- the
      * same contract the C++ lane's uninitialized `new T[]` pools live by. A
@@ -623,6 +697,7 @@ void blade_free(void *p) {
         }
     }
 #endif
+    BLADE_CENSUS_FREE(raw);
     blade_raw_free(raw);
 }
 
@@ -756,6 +831,10 @@ void blade_print_i64(const char *name, long long v) {
     printf("%s = %lld\n", name, v);
 }
 
+void blade_print_u64(const char *name, unsigned long long v) {
+    printf("%s = %llu\n", name, v);
+}
+
 void blade_print_f64(const char *name, double v) {
     char buf[64];
     blade_fmt_f64(buf, sizeof buf, v);
@@ -781,6 +860,8 @@ void blade_print_str(const char *name, const char *v) {
 void blade_out_str(const char *s) { fputs(s ? s : "", stdout); }
 
 void blade_out_i64(long long v) { printf("%lld", v); }
+
+void blade_out_u64(unsigned long long v) { printf("%llu", v); }
 
 void blade_out_f64(double v) {
     char buf[64];

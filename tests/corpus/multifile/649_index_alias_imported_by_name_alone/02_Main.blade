@@ -1,0 +1,15 @@
+// TEST: An index alias imported by its name alone
+// MODULE: Main
+// Beside 648: `I` and `n` are not in scope here at all (BL7004, BL4003).
+module Main
+from Lib import Dp, Pr
+from Lib import Ch
+let a: Array<Float64 like Dp> = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0], [8.0, 9.0], [10.0]]
+let ra = reduce(a(1), (+))
+let b = method_for(range<Pr>) <@> lambda(i, j) -> Int64(i) * 10 + Int64(j) |> compute
+let xs: Array<Float64 like Ch> = [1.0, 2.0, 3.0, 4.0]
+let s = segments(Ch)
+let t = method_for(group_by(xs, s)) <@> lambda(g) -> reduce(g, (+)) |> compute
+// EXPECT: ra = 18.0
+// EXPECT: b = [[0, 1], [10, 11], [20, 21], [30, 31]]
+// EXPECT: t = [6.0, 4.0]

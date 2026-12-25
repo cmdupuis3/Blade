@@ -1,0 +1,6 @@
+// TEST: Generic remainder at complex (rejects)
+// ERROR: BL3001
+// G843: a generic function called at a complex number.
+function wrap(x: T, m: T) -> T = x % m
+let z: Complex128 = complex(1.0, 2.0)
+let r = wrap(z, z)

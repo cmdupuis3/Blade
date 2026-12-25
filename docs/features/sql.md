@@ -20,6 +20,20 @@ let out = sort(hot, lambda(t) -> -t)
 // EXPECT: out = [30.5, 28.0, 26.0]
 ```
 
+A selection keeps the names of its axes. Over an axis of an `EnumIdx` it is still read by label, and a
+range over the kept cells hands out labels:
+
+```blade
+type R = EnumIdx<[2, 0, 1]>
+let v: Array<Int64 like R> = [10, 20, 40]
+let big = mask(v, lambda(x) -> x > 10)
+let kept = compound(v, big)
+let one = kept(1)
+let labels = method_for(range<CompoundIdx<big>>) <@> lambda(r) -> r |> compute
+// EXPECT: one = 40
+// EXPECT: labels = [0, 1]
+```
+
 | SQL | Blade |
 |-----|-------|
 | `WHERE p` | `compound(A, mask(A, p))` |
@@ -93,8 +107,9 @@ present cells return their dense value; cardinality is the pass count.
 
 Canonical application form: FLAT positional subscripts like SymIdx — `B(lat, lon)`,
 with trailing regular dims appended (`B(lat, lon, t)`; omitting the trailing
-index yields the contiguous trailing row, a view). Of an array with several
-trailing dims a cell cannot be read by key (BL7001). The historical tuple
+index yields the contiguous trailing row, a view). With several trailing dims,
+give each a subscript, or all but the last; leaving two free is refused
+(BL7001). The historical tuple
 spelling `B((lat, lon))` and every wildcard form are rejected with a steering
 diagnostic pointing at SparseIdx.
 
@@ -281,9 +296,10 @@ Full **SQL set semantics** — value-based and deduplicating:
 - `intersect`: distinct values present in both, in first-occurrence order
   **from A**; multiplicity in B is irrelevant (membership only).
 - `union`: distinct values from either; A's first occurrences before B's.
-- Both arrays hold one element type and one unit, scale included. `Int32` with
-  `Int64` is BL3001, km with metres BL3006: convert one array first. A literal
-  array takes the other's width.
+- Both arrays hold one element type and one unit, scale included, as for
+  `contains` and `join`. `Int32` with `Int64`, or numbers with Bools, is BL3001,
+  km with metres or seconds BL3006: convert one array first (`Int64(xs)`). A
+  literal array takes the other's width.
 
 Result extent is dynamic (runtime cardinality). Implementation: two-pass
 `unordered_set`. VALUE EQUALITY is the class of §9's key order, in every lane:
@@ -435,6 +451,8 @@ array's annotation:
 
 Multi-key form requires rank-1 key arrays over the same outer extent; the
 compound key is always dynamic (tuple-keyed hash).
+
+A key array may be written in place: `let g = group_keys(Int64([0, 1, 0, 1]))`.
 
 ### A `group_keys` result is name-keyed, not a value
 
@@ -869,7 +887,8 @@ sort : Array<T like I> × (T -> K) -> Array<T>   // fresh anonymous rank-1 index
 ```
 
 Takes a **key extractor**, not a comparator; ascending by key
-(`lambda(t) -> -t` for descending). Stable. The key order is a **total
+(`lambda(t) -> -t` for descending); a function of two parameters is refused
+(BL3002), as it is for a `mask`. Stable. The key order is a **total
 preorder**, the same in every lane: every NaN key orders before every other
 key and all NaNs tie (they keep their input order), `-0.0` and `+0.0` tie,
 other keys compare by `<`; String keys compare by Unicode CODE POINT (the
@@ -1037,8 +1056,8 @@ extents : Array<T like I>          -> Int64          // rank-1
 extents : Array<T like I₁,...,Iₖ>  -> (Int64, ...)   // dense rank-k, outermost first
 ```
 
-Static-first: emits a compile-time literal when statically evaluable, else a
-runtime read. On a rank-1 compound it returns the **cardinality** — the
+Static-first: emits a compile-time literal when the type states the length, else a
+runtime read. `let static n = extents(xs)` is accepted when it does (formalism 5.4). On a rank-1 compound it returns the **cardinality** — the
 `COUNT(*) ... WHERE` idiom. Rejected (with guidance to use `extents(row)`) on
 ragged/grouped/multi-rank-compound arrays, where a scalar answer per dimension
 does not exist.

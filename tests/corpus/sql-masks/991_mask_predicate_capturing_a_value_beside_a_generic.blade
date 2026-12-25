@@ -1,0 +1,12 @@
+// TEST: A Mask Predicate That Captures A Value, Beside A Generic Function
+// Gap G1062: the pass that drops unreached callables after monomorphization did not
+// read a compound's mask (a module side table), so a predicate lambda that captures was
+// dropped and the C++ lane kept every cell (7.0 here). It needs a generic function in
+// the program, used or not.
+let xs = Float64([3.0, 4.0])
+function dbl(v) = v * 2.0
+let mut c: Float64 = 3.6
+c = 3.5
+let some = compound(xs, mask(xs, lambda(z) -> z < c))
+let b = reduce(some, (+))
+// EXPECT: b = 3.0

@@ -1,0 +1,9 @@
+// TEST: A Lambda Assigned To A Name Of A Settled Width Keeps Its Unit (rejects)
+// ERROR: BL3006
+// Gap G1057: the second `v` is a Float64 because the first is, which writes no unit
+// contract; `g(q)` claimed meters for its value in meters^2.
+Unit meters
+let mut g = lambda(v) -> v * Float64(1.0)
+g = lambda(v) -> v * v
+let q: Float64<meters> = 3.0
+let r: Float64<meters> = g(q)

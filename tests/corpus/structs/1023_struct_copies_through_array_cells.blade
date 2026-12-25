@@ -1,0 +1,24 @@
+// TEST: A Struct Read From Or Stored Into An Array's Cell Is A Copy
+// Gap G766, the array members: the cell, the name read from it, and a copied array.
+struct P { k: Int64, j: Int64 }
+type I = Idx<2>
+let mut b = P { k = 1, j = 2 }
+let mut ps: Array<P like I> = [b, P { k = 3, j = 4 }]
+b.k = 60
+let mut r = ps(1)
+r.k = 70
+let read = (ps(0).k, ps(1).k, r.k)
+ps(0) = r
+r.k = 80
+ps(1).j = 90
+let stored = (ps(0).k, ps(1).j, r.j)
+let mut qs = ps
+qs(0).k = 100
+let arrays = (ps(0).k, qs(0).k)
+let bumped = method_for(ps) <@> lambda(p) -> { let mut w = p; w.k = w.k + 10; w.k + p.k } |> compute
+let after = ps(0).k
+// EXPECT: read = (1, 3, 70)
+// EXPECT: stored = (70, 90, 4)
+// EXPECT: arrays = (70, 100)
+// EXPECT: bumped = [150, 16]
+// EXPECT: after = 70

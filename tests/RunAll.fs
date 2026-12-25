@@ -336,6 +336,7 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
     // Verifies layout invariants the value-checking source tests cannot catch.
     // Skips cleanly if g++ absent.
     let alloc = runAllocLayoutTests ()
+    let interpLengths = runInterpLengthTests ()
     // C++ wreath-class storage invariants (segment-peeled traversal order,
     // rank/unrank bijection): same category as alloc, skips cleanly sans g++.
     let orbWreath = Blade.Tests.OrbWreathTests.runOrbWreathTests ()
@@ -626,7 +627,7 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
     let blocks =
         [ yield r1; yield r2; yield attrs; yield subst
           yield normalize; yield unify; yield validateArrow; yield displayFrames; yield grRender
-          yield shape; yield oracles; yield orbRank; yield treeRank; yield wigner; yield symPower; yield polyOracle; yield lieTables; yield permSpec; yield permOracle; yield structIdxSpec; yield structIdxOracle; yield pointSpec; yield pgOracle; yield cartBridge; yield spans; yield diagCore; yield diagCorpus; yield certSuggest; yield repDiff; yield repCheck; yield repReject; yield alloc; yield orbWreath
+          yield shape; yield oracles; yield orbRank; yield treeRank; yield wigner; yield symPower; yield polyOracle; yield lieTables; yield permSpec; yield permOracle; yield structIdxSpec; yield structIdxOracle; yield pointSpec; yield pgOracle; yield cartBridge; yield spans; yield diagCore; yield diagCorpus; yield certSuggest; yield repDiff; yield repCheck; yield repReject; yield alloc; yield interpLengths; yield orbWreath
           yield ompPragma; yield linalgEmit; yield linalgProbe; yield linalgEmpty; yield buildLines; yield syrkTile; yield foldLanes; yield rowTile; yield blasTier; yield doctorBlock; yield setupBlock; yield factoryFlat; yield closureCapture; yield gatherElision; yield instanceGuards; yield lapackEmit; yield shapeSpec; yield flatPath; yield optimizeLayer; yield! Option.toList cellEpilogue; yield! Option.toList ownedMove; yield pchBlock; yield! Option.toList recStep; yield! Option.toList orbitScatter; yield randMirror; yield accessLayer; yield privateMemoPlan; yield moduleResolve; yield providerDesugar; yield runRecord; yield printForm
           match omp with Some b -> yield b | None -> ()
           match ompReduce with Some b -> yield b | None -> ()

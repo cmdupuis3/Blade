@@ -1,0 +1,7 @@
+// TEST: private-memo 222: a map written in a `match` case, gap G1058 (rejects)
+type Four = Idx<4>
+let x: Array<Float64 like Four> = [1.0, 2.0, 3.0, 4.0]
+let n = Int64(floor(3.5))
+let r = match n with | 3 -> method_for(x) <@> lambda(v) -> v * 3.0 | _ -> x
+// ERROR: BL6002
+// ERROR-CONTAINS: a `match` case that is an uncomputed array

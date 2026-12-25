@@ -1,0 +1,45 @@
+// TEST: Guards Over Packed And Complex Arrays
+// Gap G1005: a guard over a stored packed array read every (i, j) of the square and
+// ran past the end of the triangle's cells (undefined; ASan reported it). Gap G790:
+// a packed body of static shape runs only where the condition holds (n1 is n0).
+type P = Idx<3>
+type K = Idx<2>
+let X: Array<Float64 like P, K> = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+let mut n: Int64 = 0
+function cov(Y: Array<Float64 like P, K>) -> Array<Float64 like SymIdx<2, 3>> = { n = n + 1; method_for(Y, Y) <@> lambda(a, b) where comm(a, b) -> prodsum(a, b) |> compute }
+let S = cov(X)
+let k = n
+let g1 = guard(k > 0, S) |> compute
+let g2 = guard(k > 5, S) |> compute
+let n0 = n
+let g3 = guard(k > 5, cov(X)) |> compute
+let n1 = n
+let g4 = guard(k > 0, cov(X)) |> compute
+let n2 = n
+let w: Array<Float64 like P> = [1.0, 2.0, 4.0]
+let A: Array<Float64 like AntisymIdx<2, 3>> = method_for(w, w) <@> lambda(x, y) where anticomm(x, y) -> x - y |> compute
+let h1 = guard(k > 0, A) |> compute
+let h2 = guard(k > 5, A) |> compute
+let c: Array<Complex128 like K> = [complex(1.0, 2.0), complex(3.0, 0.0)]
+let c1 = guard(k > 0, c) |> compute
+let c2 = guard(k > 5, c + c) |> compute
+let q = reduce(decompact(g4, 0) - decompact(S, 0), (+), axes = 2)
+// EXPECT: X = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+// EXPECT: n = 2
+// EXPECT: S = [[5.0, 11.0, 17.0], [25.0, 39.0], [61.0]]
+// EXPECT: k = 1
+// EXPECT: g1 = [[5.0, 11.0, 17.0], [25.0, 39.0], [61.0]]
+// EXPECT: g2 = [[0.0, 0.0, 0.0], [0.0, 0.0], [0.0]]
+// EXPECT: n0 = 1
+// EXPECT: g3 = [[0.0, 0.0, 0.0], [0.0, 0.0], [0.0]]
+// EXPECT: n1 = 1
+// EXPECT: g4 = [[5.0, 11.0, 17.0], [25.0, 39.0], [61.0]]
+// EXPECT: n2 = 2
+// EXPECT: w = [1.0, 2.0, 4.0]
+// EXPECT: A = [[-1.0, -3.0], [-2.0], []]
+// EXPECT: h1 = [[-1.0, -3.0], [-2.0], []]
+// EXPECT: h2 = [[0.0, 0.0], [0.0], []]
+// EXPECT: c = [(1.0,2.0), (3.0,0.0)]
+// EXPECT: c1 = [(1.0,2.0), (3.0,0.0)]
+// EXPECT: c2 = [(0.0,0.0), (0.0,0.0)]
+// EXPECT: q = 0.0

@@ -1086,6 +1086,15 @@ let private rowSlotSym2 (p: int) (outer: string) (body: string) =
 
 let private rowSlotOmpOuter = "lambda(u, v) where omp -> u + v"
 
+/// The same walk over no row: the axis is a store's dimension of length 0 (gap
+/// G535; zero may not be written in source, BL3039). The inner fold carries its
+/// seed, so no emptiness test stands in the row body.
+let private rowSlotSym2ZeroRows (outer: string) (body: string) =
+    (rowSlotSym2 1 outer body)
+        .Replace("type Var = Idx<1>\n",
+                 "import zarr as z\nlet store = z.load(\"tests/fixtures/zarr_stores/zarr_empty\")\ntype Var = store.index.none\n")
+        .Replace("(+)), ", "(+), 0.0), ")
+
 /// The outer-kernel-write counterexample (Codex diff review, blocker 1): the
 /// MAP carries the thread request, the fold kernel is a serial `comm` kernel
 /// that bumps G(0) once per application, and row i reads G(0) = i in the
@@ -1288,6 +1297,12 @@ let private rowSlotCases : (string * (string * string) list * string * (Blade.Ef
       ("row_slots_float_division_admitted", reproPrefer,
        rowSlotSym2 521 rowSlotOmpOuter "g(i, j) / (1.0 + abs(g(i, j)))",
        applied, "fold-form applied with a float `/` body",
+       [ "__rslot_s[__i0] = " ], [ reproCensus ])
+      // ...and so is float `%`, which is fmod: NaN for a zero divisor, no panic
+      // (G843; integer `%` is the refusal above).
+      ("row_slots_float_remainder_admitted", reproPrefer,
+       rowSlotSym2 521 rowSlotOmpOuter "g(i, j) % (1.0 + abs(g(i, j)))",
+       applied, "fold-form applied with a float `%` body",
        [ "__rslot_s[__i0] = " ], [ reproCensus ])
       // THE OUTER FOLD KERNEL is audited too (Codex diff review, blocker 1):
       // a `comm`-declared serial kernel may write a captured array the rows
@@ -2331,9 +2346,8 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
         // one and make the identity checks vacuous): at T = 4 and 7 the team
         // must have > 1 member and > 1 thread must have done rows. A small rn
         // (3 rows, gate lowered) pins the clamp T = min(T, rn). Every run's
-        // checksum line must equal the T = 1 run's. (The rn = 0 case, the
-        // empty guard, is gone: it wrote a static row count of zero, BL3039,
-        // design-finding note 4. The guard is still reachable -- gap G535.)
+        // checksum line must equal the T = 1 run's. The rn = 0 case pins the
+        // empty guard: no team opens and the seed is the value.
         // -------------------------------------------------------------------
         // (name, source, BLADE_TILE_TUNE, BLADE_FOLD_ROW_SLOTS, max team size
         // the clamp allows, expected `s` line or ""). The two rowSlotSym2 walks
@@ -2344,6 +2358,7 @@ let runOmpCoverageTests () : Blade.Tests.TestHarness.BlockResult =
         let rowSlotCoverage : (string * string * (string | null) * (string | null) * int * string) list =
             [ ("row_slots_team_rank2", rowSlotSym2 521 rowSlotOmpOuter "g(i, j) * g(i, j)", null, "prefer", 64, "")
               ("row_slots_team_small_rn_clamped", rowSlotSym2 3 rowSlotOmpOuter "g(i, j) * g(i, j)", "rowslots_min=1", "prefer", 3, "")
+              ("row_slots_zero_rows_keeps_seed", rowSlotSym2ZeroRows rowSlotOmpOuter "g(i, j) * g(i, j)", "rowslots_min=0", "prefer", 0, "s = 0.25")
               // G51: the stencil checksum shape -- row-view folds -- observed too
               // (quarter-integer data: the value is exact, 66298.5 = 0.5 + sum u)
               ("row_slots_team_row_view", rowViewSrc 521 "reduce(u(i), (+))" rowSlotOmpOuter, null, null, 64, "s = 66298.5") ]

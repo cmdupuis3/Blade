@@ -369,8 +369,10 @@ let internal literalAdaptedScalar (e: IRExpr) : IRType option =
 /// And an ARRAY guard, choice or fallback written in the argument slot, bare or
 /// computed (`tot(guard(p, a))`, gap G331): it is an array of its body's type
 /// (`typeOf`'s rule, TypeVia: a choice's left operand, a fallback's right one),
-/// and unanswered it taught `tot` nothing (BL6001). A scalar one keeps None.
-// WALKER: spine -- follows an array guard / choice / fallback / stage, under compute, to the operand that carries its type; default = the known or raw-binop type, else None = "type unknown", from which a call site learns nothing (BL6001 at validation)
+/// and unanswered it taught `tot` nothing (BL6001). So is an array-valued `if`,
+/// `match` or block (gap G1061): its first arm's type, a block's result's. A
+/// scalar one keeps None.
+// WALKER: spine -- follows an array guard / choice / fallback / stage / `if` / `match` / block, under compute, to the operand that carries its type; default = the known or raw-binop type, else None = "type unknown", from which a call site learns nothing (BL6001 at validation)
 let rec hmArgType (e: IRExpr) : IRType option =
     let arrayOnly (t: IRType option) =
         match t |> Option.map stripUnits with
@@ -383,7 +385,9 @@ let rec hmArgType (e: IRExpr) : IRType option =
         match e with
         | IRBinOp (IRElementwise, _, _, _, _) | IRUnaryOp ((IRNot | IRMath _), _) -> rawBinOpOperandType e
         | IRGuard (_, x) | IRChoice (x, _) | IRFallback (_, x) -> arrayOnly (hmArgType x)
-        | IRCompute x -> arrayOnly (hmArgType x)
+        | IRCompute x | IRLet (_, _, x) -> arrayOnly (hmArgType x)
+        | IRIf (_, t, f) -> arrayOnly (hmArgType t) |> Option.orElseWith (fun () -> arrayOnly (hmArgType f))
+        | IRMatch (_, cases) -> cases |> List.tryPick (fun c -> arrayOnly (hmArgType c.Body))
         // a `<$>` stage over an array (gap G590) is an array of what the stage
         // returns; a stage whose own result is still a type variable teaches
         // nothing
@@ -477,6 +481,8 @@ let rec canonTypeKey (ty: IRType) : string =
     | IRTScalar ETFloat32 -> "float"
     | IRTScalar ETInt64 -> "int64"
     | IRTScalar ETInt32 -> "int32"
+    | IRTScalar ETNat32 -> "nat32"
+    | IRTScalar ETNat64 -> "nat"
     | IRTScalar ETBool -> "bool"
     | IRTScalar ETString -> "string"
     | IRTScalar ETComplex64 -> "c64"
@@ -539,6 +545,17 @@ let rec private foldOperandElem (a: IRExpr) : IRType option =
         | IRUnaryOp ((IRNeg | IRConj | IRMath _), x) -> foldOperandElem x
         | IRVar (_, ArrayElem t) -> Some t.ElemType
         | _ -> None
+/// A declared generic function named at a CLOSED type of its own (hmValueRefRewrite).
+/// Not a pack function: the name of an arity instance keeps the type of the pack
+/// it came from (`Poly<T^1>`), which is no type of the instance's parameters.
+let private closedUseOf (hmFuncMap: Map<IRId, IRFuncDef>) (e: IRExpr) : (IRFuncDef * IRType) option =
+    match e with
+    | IRVar (id, (FuncElem (ps, _) as own)) when not (ps |> List.exists _.IsIRTPoly) ->
+        Map.tryFind id hmFuncMap
+        |> Option.filter (fun f -> not (f.Name.StartsWith "__") && (collectInferIds own).IsEmpty)
+        |> Option.map (fun f -> (f, own))
+    | _ -> None
+
 /// FUNCTION VALUES of HM-polymorphic functions (docs/plans/plan-call-judgment.md
 /// section 9, F3/F7). Specialization is call-site driven, and a generic
 /// function named WITHOUT being applied -- passed to a higher-order parameter
@@ -553,6 +570,9 @@ let rec private foldOperandElem (a: IRExpr) : IRType option =
 ///     first, so `twice(idg, 2.0)` over `twice(g: (T) -> T, x: T)` works);
 ///   * the right operand of `l >> r`: r's parameter is l's return;
 ///   * the left operand: l's return is r's parameter.
+/// A DECLARED function's name anywhere else -- a tuple member, a block's value, a
+/// sort key, a stored binding -- carries the type of its own use (TypeCheckSupport.
+/// instantiateGenericValueUse): closed, that type IS the instance.
 /// `onRef hmId bindings` is asked for each such reference; it returns the
 /// replacement (the spec's IRVar) or None. Collection passes a recorder
 /// returning None; the rewrite passes the spec lookup.
@@ -566,6 +586,9 @@ let hmValueRefRewrite (hmFuncMap: Map<IRId, IRFuncDef>)
         | _ -> false
     let learn (hm: IRFuncDef) (expected: IRType) =
         unifyParamWithArg (arrowOf hm) expected Map.empty
+    match closedUseOf hmFuncMap e with
+    | Some (hm, own) -> onRef hm.Id (learn hm own) |> Option.defaultValue e
+    | None ->
     match e with
     | IRApp (head, args, retTy) when args |> List.exists isHmRef ->
         let paramTys : IRType list option =
@@ -1086,6 +1109,21 @@ let specializeHMFunction (derived: Map<int, (int * DerivedKind) list>) (func: IR
     // via `varIdRemap`/`bindings`, body's IRVar refs via the combined map.
     // The original lambda stays in module.Functions unchanged.
     let origParamIds = func.Params |> List.map _.VarId |> Set.ofList
+    // A NESTED FUNCTION BELONGS TO THIS INSTANCE when it captures one of this
+    // function's parameters, a value typed at one of its variables, or another
+    // nested function that does (`m(z) = n(z)` over `n(z) = z + q`): applied or
+    // not, it is cloned, once per instance. A clone whose OWN variables are still
+    // open is a generic function like any other: its calls specialize it
+    // (monomorphizeHMFunctions adds it to the generic functions).
+    let ownVars =
+        func.Params |> List.fold (fun s p -> Set.union s (collectInferIds p.Type)) (keyBindings |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
+    let rec ofThisInstance (seen: Set<IRId>) (c: IRCallable) : bool =
+        let mentions (t: IRType) = not (Set.isEmpty (Set.intersect ownVars (collectInferIds t)))
+        c.Id <> func.Id
+        && (c.Captures |> List.exists (fun cap ->
+                origParamIds.Contains cap.Id || mentions cap.Type
+                || (not (seen.Contains cap.Id)
+                    && Map.tryFind cap.Id callables |> Option.exists (ofThisInstance (seen.Add cap.Id)))))
     let lambdaClones = System.Collections.Generic.Dictionary<IRId, IRCallable>()
     // Ids applied directly in a body (heads of IRApp). These go through the
     // module-level call-site rewrite + memoized spec path, so we must NOT
@@ -1124,12 +1162,13 @@ let specializeHMFunction (derived: Map<int, (int * DerivedKind) list>) (func: IR
             // hmValueRefRewrite specializes at its use type the same way.
             | IRReduce (_, IRVar (id, _), _)
             | IRReduceCompute (_, IRVar (id, _), _) -> acc.Add id |> ignore
-            | _ -> ()) body
+            // ...and a declared function's name at a closed type of its own.
+            | _ -> closedUseOf callables e |> Option.iter (fun (f, _) -> acc.Add f.Id |> ignore)) body
         acc
     let needsClone (appliedIds: System.Collections.Generic.HashSet<IRId>)
                    (valueRefIds: System.Collections.Generic.HashSet<IRId>)
                    (enclosingRemap: Map<IRId, IRId>) (c: IRCallable) : bool =
-        // (a) closures capturing one of this function's params, or (b)
+        // (a) closures of this instance (ofThisInstance), or (b)
         // HM-polymorphic callables referenced as first-class values (e.g. an
         // operator-section lambda passed as a `reduce` kernel): the
         // module-level pass drops every un-applied HM function, so without a
@@ -1143,7 +1182,7 @@ let specializeHMFunction (derived: Map<int, (int * DerivedKind) list>) (func: IR
                       (collectInferIds c.RetType)
         let viaValueRef =
             valueRefIds.Contains c.Id && (sigVars |> Set.forall (fun v -> not (bindings.ContainsKey v)))
-        (c.Captures |> List.exists (fun cap -> Set.contains cap.Id origParamIds))
+        ofThisInstance (Set.singleton c.Id) c
         // (c) closures capturing a PARAMETER of an enclosing lambda that was
         // itself cloned, i.e. rebound under a fresh id (`enclosingRemap`, see
         // the worklist below). Without a clone the inner closure, which is
@@ -1349,11 +1388,14 @@ let monomorphizeHMFunctions (derived: Map<int, (int * DerivedKind) list>) (modul
     // kernel `lambda(x) -> hmHelper(x)` whose params are concrete but whose
     // return echoes the helper's abstract return) stay in newFunctions, where
     // their body is call-site-rewritten and their return type substituted.
-    let hmFuncs = modul.Functions |> List.filter hasTypeVarsInParams
-    if hmFuncs.IsEmpty then modul
+    let declaredHmFuncs = modul.Functions |> List.filter hasTypeVarsInParams
+    if declaredHmFuncs.IsEmpty then modul
     else
-    let hmFuncMap = hmFuncs |> List.map (fun f -> (f.Id, f)) |> Map.ofList
-    let hmFuncIdSet = hmFuncs |> List.map _.Id |> Set.ofList
+    // The generic functions of the program: the declared ones, and the clones of
+    // nested functions an instance of their enclosing function made that are
+    // generic in variables of their own (specializeHMFunction, ofThisInstance).
+    let genericFuncs = System.Collections.Generic.List<IRFuncDef>(declaredHmFuncs)
+    let mutable genericMap = declaredHmFuncs |> List.map (fun f -> (f.Id, f)) |> Map.ofList
 
     // 2. Iterate to fixpoint: each round inspects the original module's
     //    expressions AND earlier-round spec bodies (an HM call's arg types
@@ -1384,6 +1426,7 @@ let monomorphizeHMFunctions (derived: Map<int, (int * DerivedKind) list>) (modul
     while changed && iterationGuard < MAX_ITERATIONS do
         changed <- false
         iterationGuard <- iterationGuard + 1
+        let hmFuncMap = genericMap
 
         // Sources of call sites: original module + already-generated specs.
         // Spec bodies need scanning because an outer spec's body, after type
@@ -1462,7 +1505,7 @@ let monomorphizeHMFunctions (derived: Map<int, (int * DerivedKind) list>) (modul
             if allConcrete && paramVarsCovered && not (Map.containsKey key specMap) then
                 let bindingMap = sortedBindings |> Map.ofList
                 let availableCallables =
-                    modul.Functions @ (lambdaClones |> List.ofSeq)
+                    modul.Functions @ (genericFuncs |> List.ofSeq) @ (lambdaClones |> List.ofSeq)
                     |> List.map (fun f -> (f.Id, f))
                     |> Map.ofList
                 // A RESULT variable no parameter mentions (the real counterpart of the element, abs(x) over x: T,
@@ -1491,14 +1534,22 @@ let monomorphizeHMFunctions (derived: Map<int, (int * DerivedKind) list>) (modul
                         learned
                 let (spec, clones) = specializeHMFunction derived origFunc bindingMap builder availableCallables
                 specMap <- Map.add key spec specMap
-                lambdaClones.AddRange(clones)
+                let genericClones, plainClones = clones |> List.partition hasTypeVarsInParams
+                lambdaClones.AddRange(plainClones)
+                genericFuncs.AddRange(genericClones)
+                for c in genericClones do genericMap <- Map.add c.Id c genericMap
                 // Both the spec and every lambda it cloned belong at the
                 // ORIGIN's program point: the spec replaces calls the origin
                 // served, and the clones are referenced only from the spec.
-                derivedOrigins <- Map.add spec.Id origFunc.Id derivedOrigins
+                // (The origin of a generic clone's instance is the clone's own.)
+                let origin = Map.tryFind origFunc.Id derivedOrigins |> Option.defaultValue origFunc.Id
+                derivedOrigins <- Map.add spec.Id origin derivedOrigins
                 for c in clones do
-                    derivedOrigins <- Map.add c.Id origFunc.Id derivedOrigins
+                    derivedOrigins <- Map.add c.Id origin derivedOrigins
                 changed <- true
+    let hmFuncs = List.ofSeq genericFuncs
+    let hmFuncMap = genericMap
+    let hmFuncIdSet = hmFuncs |> List.map _.Id |> Set.ofList
 
     // The declaration a call being rewritten sits in, for the span of an
     // arity-decided result's refusal (arityResultClash).
@@ -1813,28 +1864,64 @@ let monomorphizeHMFunctions (derived: Map<int, (int * DerivedKind) list>) (modul
     // choose(z) = if big then ..`, a kernel or lambda calling `choose`) captured
     // the abstract original, which is gone: its body now calls instances. What it
     // must hand them is what THEY capture (`big`), so each such capture is
-    // replaced by the captures of the instances the body names, transitively.
+    // replaced by the captures of the instances the body names, transitively. The same
+    // for a clone that captured a nested function cloned with it: its body names the
+    // clone.
     let repairCaptures : IRFuncDef -> IRFuncDef =
         let rescued = rescuedHmFuncs |> List.map _.Id |> Set.ofList
         let replaced = Set.difference hmFuncIdSet rescued
-        let specById = specFuncs |> List.map (fun s -> (s.Id, s)) |> Map.ofList
+        let instanceById = specFuncs @ cloneFuncs |> List.map (fun s -> (s.Id, s)) |> Map.ofList
+        let functionIds = modul.Functions |> List.map _.Id |> Set.ofList
+        let stale (f: IRFuncDef) =
+            let named = lazy (collectVarRefsIR f.Body)
+            fun (c: CaptureInfo) ->
+                replaced.Contains c.Id
+                || (instanceById.ContainsKey f.Id && functionIds.Contains c.Id && not (named.Value.Contains c.Id))
         let rec capturesOf (seen: Set<IRId>) (body: IRExpr) : CaptureInfo list =
             StackGuard.check "generic captures" Blade.Ast.noSpan
             collectVarRefsIR body |> Set.toList |> List.collect (fun id ->
-                match Map.tryFind id specById with
+                match Map.tryFind id instanceById with
                 | Some s when not (seen.Contains id) ->
-                    (s.Captures |> List.filter (fun c -> not (replaced.Contains c.Id))) @ capturesOf (seen.Add id) s.Body
+                    (s.Captures |> List.filter (stale s >> not)) @ capturesOf (seen.Add id) s.Body
                 | _ -> [])
         fun f ->
-            if not (f.Captures |> List.exists (fun c -> replaced.Contains c.Id)) then f
+            let stale = stale f
+            if not (f.Captures |> List.exists stale) then f
             else
                 let own = f.Params |> List.map _.VarId |> Set.ofList
-                let kept = f.Captures |> List.filter (fun c -> not (replaced.Contains c.Id))
+                let kept = f.Captures |> List.filter (stale >> not)
                 let gained = capturesOf (Set.singleton f.Id) f.Body |> List.filter (fun c -> not (own.Contains c.Id))
                 { f with Captures = kept @ gained |> List.distinctBy _.Id }
 
+    // What only the generic ORIGINAL of an enclosing function reaches goes with it. The
+    // original's body calls its nested functions too, at the types it wrote (`m(1)`), so
+    // instances of them are made that no instance of the enclosing function names, and
+    // they read the original's own parameter. A callable that captures is reachable only
+    // from inside the scope it captures from.
+    let functions =
+        let all = newFunctions @ rescuedHmFuncs @ specFuncs @ cloneFuncs |> List.map repairCaptures
+        let byId = all |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+        let reached = System.Collections.Generic.HashSet<IRId>()
+        let pending = System.Collections.Generic.Queue<IRId>()
+        let reach (ids: Set<IRId>) = for id in ids do if byId.ContainsKey id && reached.Add id then pending.Enqueue id
+        // (A type may name a callable, and a compound's mask, a sparse value and a
+        // fill's operands stand in the module's side tables: a predicate lambda that
+        // captures was dropped here, and the generator then wrote a mask of all true.)
+        let named (e: IRExpr) : Set<IRId> =
+            let ids = System.Collections.Generic.HashSet<IRId>()
+            e |> Blade.IRLift.iterWithTypeChannel (fun n -> match n with IRVar (id, _) -> ids.Add id |> ignore | _ -> ())
+            Set.ofSeq ids
+        for b in newBindings do
+            for e in b.Value :: Blade.IRLift.typeExtentExprs b.Type @ Blade.IRLift.moduleSideOperands modul b.Id do reach (named e)
+        for f in all do if f.Captures.IsEmpty then reach (Set.singleton f.Id)
+        while pending.Count > 0 do
+            let f = byId[pending.Dequeue()]
+            for e in f.Body :: Blade.IRLift.callableTypeExtentExprs f do reach (named e)
+            for c in f.Captures do reach (Set.singleton c.Id)
+        all |> List.filter (fun f -> reached.Contains f.Id)
+
     { modul with
-        Functions = newFunctions @ rescuedHmFuncs @ specFuncs @ cloneFuncs |> List.map repairCaptures
+        Functions = functions
         Bindings = newBindings
         DerivedFuncOrigins =
             derivedOrigins
@@ -1881,6 +1968,10 @@ let monomorphizeHMFunctionsModules (derived: Map<int, (int * DerivedKind) list>)
         { modules.Head with
             Functions = modules |> List.collect _.Functions
             Bindings = modules |> List.collect _.Bindings
+            // (the side tables of every module: the reachability walk reads them)
+            CompoundInits = modules |> List.fold (fun acc m -> m.CompoundInits |> Map.fold (fun a k v -> Map.add k v a) acc) Map.empty
+            SparseInits = modules |> List.fold (fun acc m -> m.SparseInits |> Map.fold (fun a k v -> Map.add k v a) acc) Map.empty
+            RandomInits = modules |> List.fold (fun acc m -> m.RandomInits |> Map.fold (fun a k v -> Map.add k v a) acc) Map.empty
             DerivedFuncOrigins =
                 modules |> List.fold (fun acc m ->
                     m.DerivedFuncOrigins |> Map.fold (fun a k v -> Map.add k v a) acc) Map.empty }
@@ -2037,7 +2128,7 @@ let resolveTypedZerosModule (structFields: string -> (string * IRType) list opti
 let elideRealConjugatesModule (modul: IRModule) : IRModule =
     let isReal (t: IRType) =
         match IR.stripUnits t with
-        | IRTScalar (ETFloat32 | ETFloat64 | ETInt32 | ETInt64) -> true
+        | IRTScalar (ETFloat32 | ETFloat64 | ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true
         | _ -> false
     let resolve (e: IRExpr) : IRExpr =
         match e with
@@ -2110,7 +2201,7 @@ let resolveTypeVarCastsModule (modul: IRModule) : IRModule =
 let adaptFoldOneSeedsModule (modul: IRModule) : IRModule =
     let oneFor (ret: IRType) : IRExpr option =
         match IR.stripUnits ret with
-        | IRTScalar (ETInt64 | ETInt32) -> Some (IRLit (IRLitInt 1L))
+        | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> Some (IRLit (IRLitInt 1L))
         | IRTScalar ETFloat32 -> Some (IRLit (IRLitFloat32 1.0f))
         | _ -> None
     let kernelRet (k: IRExpr) =
@@ -2546,22 +2637,25 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
     // so Int32 overflow happens before a later division, not at the result.
     // Existing casts are barriers: this only retypes width-flexible literals.
     // WALKER: whitelist -- casts each fitting int leaf of a literal-only tree to Int32; default None = "not narrowable", safe because adapt then leaves the tree wide; Some only when every leaf fits
-    let rec narrowInt (e: IRExpr) : IRExpr option =
-        let at32 x = IRUnaryOp (IRCast (ETInt32, SrcLoc.Nowhere), x)
+    let rec narrowInt (et: ElemType) (e: IRExpr) : IRExpr option =
+        let at32 x = IRUnaryOp (IRCast (et, SrcLoc.Nowhere), x)
         match e with
-        | IRLit (IRLitInt n) when n >= int64 System.Int32.MinValue && n <= int64 System.Int32.MaxValue -> Some (at32 e)
-        | NegIntLit 2147483648L -> Some (at32 (IRLit (IRLitInt -2147483648L)))
-        | IRUnaryOp (IRNeg, x) -> narrowInt x |> Option.map (fun x' -> IRUnaryOp (IRNeg, x'))
+        | IRLit (IRLitInt n) when et = ETNat64 || LiteralDefaults.intFits et n -> Some (at32 e)
+        | NegIntLit n when (et = ETNat32 || et = ETNat64) && n > 0L -> None
+        | NegIntLit 2147483648L when et = ETInt32 -> Some (at32 (IRLit (IRLitInt -2147483648L)))
+        | IRUnaryOp (IRNeg, x) -> narrowInt et x |> Option.map (fun x' -> IRUnaryOp (IRNeg, x'))
         | IRBinOp (IRElementwise, (IRAdd | IRSub | IRMul | IRDiv | IRMod | IRCaret as op), l, r, loc) ->
-            match narrowInt l, narrowInt r with
+            match narrowInt et l, narrowInt et r with
             | Some l', Some r' -> Some (IRBinOp (IRElementwise, op, l', r', loc))
             | _ -> None
         | _ -> None
-    let isInt32 ty =
+    // the integer types a flexible Int64 literal is narrowed to: Int32, Nat32 and Nat64
+    let narrowIntOf ty =
+        let ofElem t = match IR.stripUnits t with IRTScalar (ETInt32 | ETNat32 | ETNat64 as et) -> Some et | _ -> None
         match ty with
-        | Some (ArrayElem a) -> IR.stripUnits a.ElemType = IRTScalar ETInt32
-        | Some t -> IR.stripUnits t = IRTScalar ETInt32
-        | None -> false
+        | Some (ArrayElem a) -> ofElem a.ElemType
+        | Some t -> ofElem t
+        | None -> None
     // R19, THE INSTANCE HALF OF THE LITERAL-FIT RULE: narrowInt / narrowLit
     // narrow a literal-only tree only when every leaf fits the narrow width;
     // a tree of the right class with a leaf that does not fit was silently
@@ -2570,13 +2664,13 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
     // (BL3020, LiteralDefaults.misfitMessage): the first leaf that does not
     // fit, a negated literal judged whole (`-2147483648` fits Int32).
     // WALKER: whitelist -- finds the first int leaf that does not fit Int32; default None, safe because misfitAt runs it only on trees intLiteralTree admitted, whose every node is a listed arm
-    let rec intMisfit (e: IRExpr) : string option =
+    let rec intMisfit (et: ElemType) (e: IRExpr) : string option =
         match e with
-        | IRLit (IRLitInt n) when not (LiteralDefaults.intFits ETInt32 n) -> Some (LiteralDefaults.intText n)
+        | IRLit (IRLitInt n) when et <> ETNat64 && not (LiteralDefaults.intFits et n) -> Some (LiteralDefaults.intText n)
         | NegIntLit n ->
-            if LiteralDefaults.intFits ETInt32 (-n) then None else Some ("-" + LiteralDefaults.intText n)
-        | IRUnaryOp (IRNeg, x) -> intMisfit x
-        | IRBinOp (IRElementwise, _, l, r, _) -> intMisfit l |> Option.orElseWith (fun () -> intMisfit r)
+            if LiteralDefaults.intFits et (-n) then None else Some ("-" + LiteralDefaults.intText n)
+        | IRUnaryOp (IRNeg, x) -> intMisfit et x
+        | IRBinOp (IRElementwise, _, l, r, _) -> intMisfit et l |> Option.orElseWith (fun () -> intMisfit et r)
         | _ -> None
     // WALKER: whitelist -- admits float-literal-only trees (lit, neg/math, + - * / math2, ^ int); default false = "not a literal tree", safe because adapt / misfitAt then neither refuse nor narrow (narrowLit admits the same set)
     let rec floatTree (e: IRExpr) =
@@ -2618,9 +2712,10 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
     // the tree is literal-only of the position's class with a leaf that does
     // not fit (refused), None otherwise (narrowed, or not a literal tree).
     let misfitAt (target: IRType option) (intAllowed: bool) (tree: IRExpr) : string option =
-        if isInt32 target then
-            if intAllowed && intLiteralTree tree then intMisfit tree else None
-        elif isNarrow target then
+        match narrowIntOf target with
+        | Some et -> if intAllowed && intLiteralTree tree then intMisfit et tree else None
+        | None ->
+        if isNarrow target then
             if floatTree tree then floatMisfit tree else None
         else None
     // R19 (lane a2): a float literal whose SPELLING its double cannot hold
@@ -2722,9 +2817,12 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
              | Some r', _ when isNarrow (exprTypeIfKnown l) -> Some (IRBinOp (mode, op, l, r', loc))
              | _, Some l' when isNarrow (exprTypeIfKnown r) -> Some (IRBinOp (mode, op, l', r, loc))
              | _ ->
-                 match narrowInt r, narrowInt l with
-                 | Some r', _ when op <> IRCaret && isInt32 (exprTypeIfKnown l) -> Some (IRBinOp (mode, op, l, r', loc))
-                 | _, Some l' when isInt32 (exprTypeIfKnown r) && op <> IRCaret -> Some (IRBinOp (mode, op, l', r, loc))
+                 let narrowed (partner: IRExpr) (e: IRExpr) =
+                     if op = IRCaret then None
+                     else narrowIntOf (exprTypeIfKnown partner) |> Option.bind (fun et -> narrowInt et e)
+                 match narrowed l r, narrowed r l with
+                 | Some r', _ -> Some (IRBinOp (mode, op, l, r', loc))
+                 | _, Some l' -> Some (IRBinOp (mode, op, l', r, loc))
                  | _ ->
                      let tl, tr = exprTypeIfKnown l, exprTypeIfKnown r
                      degenerateAt tl r |> Option.iter (refuseMisfit loc tl)
@@ -2744,8 +2842,10 @@ let adaptFloatLiteralsModule (modul: IRModule) : IRModule =
                     | None -> ()) slots args
                 let replacements =
                     List.map2 (fun slot arg ->
-                        if isInt32 (Some slot) then narrowInt arg
-                        elif isNarrow (Some slot) then narrowLit arg
+                        match narrowIntOf (Some slot) with
+                        | Some et -> narrowInt et arg
+                        | None ->
+                        if isNarrow (Some slot) then narrowLit arg
                         else None) slots args
                 if replacements |> List.exists Option.isSome then
                     Some (withAppParts e (f, List.map2 Option.defaultValue args replacements, retTy))
@@ -3337,7 +3437,7 @@ let private abCoIterationMap (ab: ArrayBinOps) op (l: IRExpr) (r: IRExpr) (loc: 
 let private abOuterMixClash (ab: ArrayBinOps) (loc: SrcLoc) (le: ElemType) (re: ElemType) =
     let cls (e: ElemType) =
         match e with
-        | ETInt32 | ETInt64 -> Some 0
+        | ETInt32 | ETInt64 | ETNat32 | ETNat64 -> Some 0
         | ETFloat32 | ETFloat64 -> Some 1
         | ETComplex64 | ETComplex128 -> Some 2
         | _ -> None
@@ -3513,7 +3613,8 @@ let rec private abRewrite (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
 let private abFuseRoundedCasts (ab: ArrayBinOps) (e: IRExpr) : IRExpr =
     match e with
     | IRUnaryOp ((IRCast _ as c), (IRUnaryOp ((IRMath ("floor" | "ceil") as r), x))) ->
-        (match abOperandType x with
+        // (arithmetic over arrays, `Int64(floor(x * 1.5))`, is still raw here)
+        (match abOperandType x |> Option.orElseWith (fun () -> rawBinOpOperandType x) with
          | Some ((ArrayElem la) as xt) ->
              abLiftUnaryKernel ab c (fun v -> IRUnaryOp (c, IRUnaryOp (r, v))) x xt la
          | _ -> e)

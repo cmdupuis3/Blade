@@ -1,0 +1,36 @@
+// TEST: A Unit Annotation Converts Every Branch
+// G771: the value of an annotated `let` is converted in each branch of an `if`, each arm of a `match` and
+// at the end of a block; the node around them used to hide the unit from the conversion.
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let mm: Float64<meter> = 2.0
+let far = true
+let a: Float64<meter> = if far then d else d
+let c: Float64<meter> = match d with | z -> z
+let two: Float64<meter> = if far then d else mm
+let other: Float64<meter> = if !far then d else mm
+let nested: Float64<meter> = if far then (if far then d else mm) else mm
+let block: Float64<meter> = { let q = d; if far then q else q }
+let bare: Float64<meter> = if far then d else 1.0
+let sums: Float64<meter> = if far then d + mm else mm
+let i: Int64<km> = 3
+let j: Int64<meter> = if far then i else i
+function fn(u: Float64<km>) -> Float64<meter> = { let v: Float64<meter> = if u > 1.0 then u else u; v }
+let g = fn(d)
+let mut k: Float64<meter> = if far then d else d
+let xs: Array<Float64<km> like Idx<2>> = [1.0, 2.0]
+let kernel = method_for(xs) <@> lambda(x) -> { let v: Float64<meter> = if x > d then d else x; v } |> compute
+// EXPECT: a = 2000.0
+// EXPECT: c = 2000.0
+// EXPECT: two = 2000.0
+// EXPECT: other = 2.0
+// EXPECT: nested = 2000.0
+// EXPECT: block = 2000.0
+// EXPECT: bare = 2000.0
+// EXPECT: sums = 2002.0
+// EXPECT: j = 3000
+// EXPECT: g = 2000.0
+// EXPECT: k = 2000.0
+// EXPECT: kernel = [1000.0, 2000.0]

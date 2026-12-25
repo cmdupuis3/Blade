@@ -1,0 +1,11 @@
+// TEST: A Recursive Function Of A Block Keeps Its Unit (rejects)
+// ERROR: BL3006
+// Gap G1057: `grown(q)` was a bare number, which the annotation took.
+Unit meters
+Unit seconds
+function grown(y) = {
+    function it(n: Int64, x) = if n <= 0 then x else it(n - 1, x * 2.0)
+    it(2, y)
+}
+let q: Float64<meters> = 3.0
+let r: Float64<seconds> = grown(q)

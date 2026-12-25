@@ -1,0 +1,16 @@
+// TEST: loops 1455: a chosen array written as the argument of a generic function (gap G1061)
+// The `if` told the call no type, so the function was never made for it (BL6001).
+type Four = Idx<4>
+let x: Array<Float64 like Four> = [1.0, 2.0, 3.0, 4.0]
+let y: Array<Float64 like Four> = [5.0, 6.0, 7.0, 8.0]
+let n = Int64(floor(3.5))
+let g = method_for(x) <@> lambda(v) -> v * 2.0
+function tot(a: T^1) -> T^0 = reduce(a, (+))
+let stored = tot(if n > 2 then y else x)
+let uncomputed = tot(if n > 2 then g else x)
+let by_case = tot(match n with | 3 -> y | _ -> x)
+let whole = tot(if n > 2 then Int64([1, 2, 3]) else Int64([4, 5, 6]))
+// EXPECT: stored = 26.0
+// EXPECT: uncomputed = 20.0
+// EXPECT: by_case = 26.0
+// EXPECT: whole = 6

@@ -1021,12 +1021,23 @@ let internal preNormalizeBody (fname: string) (ctx: Ctx) (fd0: FunctionDecl) : R
         | None ->
             Ok (inheritSpan fd.Body (ExprBlock (dropDeadLoopBindings stmts' None, None))))
 
-/// A STORE'S SUBSCRIPTS RUN ONCE (gap G799 (b)). The sweeps name a store's target several
-/// times, and the parsed form of `a(nx()) += v` names it twice, so a subscript that calls a
-/// function which writes module state moved that state again and read one cell and wrote
-/// another. Such a subscript is bound to a let ahead of the store, in written order; in a
-/// plain `a(nx()) = v` whose value calls too, the value is bound first. Any other subscript
-/// (a loop variable, an index array's cell, a pure call) stays as it was written.
+/// The name of a store's subscript bound ahead of the store (`subscriptsOnce`), as
+/// it is or with the prefix an inlined body gives its names (`inlineCall`).
+let private subscriptLet = "__sub"
+let internal isSubscriptLet (name: string) : bool =
+    name.StartsWith subscriptLet || (name.StartsWith "__in" && name.Contains ("_" + subscriptLet))
+
+/// A STORE'S SUBSCRIPTS ARE EVALUATED ONCE, IN WRITTEN ORDER (formalism 2.4; gaps
+/// G799 (b), G868). The sweeps name a store's target several times, and the parsed
+/// form of `a(nx()) += v` names it twice, so a subscript that calls a function which
+/// writes module state moved that state again and read one cell and wrote another.
+/// Such a subscript is bound to a let ahead of the store, and with it each one
+/// evaluated earlier that reads what a later part writes: a later subscript
+/// (`a(k(0), nx())`), or the value of an `op=` (`a(k(0)) += step(x)`). The
+/// coordinates of a tuple key are subscripts of their own. In a plain `a(nx()) = v`
+/// the value comes first, and is bound when it calls such a function too or reads
+/// what the subscripts write. Any other subscript (a loop variable, an index
+/// array's cell, a pure call) stays as it was written.
 let rec internal subscriptsOnce (ctx: Ctx) (stmts: NStmt list) : NStmt list =
     let rec reachesState (seen: Set<string>) (name: string) : bool =
         ctx.ModuleMuts.Contains name
@@ -1036,22 +1047,46 @@ let rec internal subscriptsOnce (ctx: Ctx) (stmts: NStmt list) : NStmt list =
                 | None -> false))
     let callsWriter (e: Expr) =
         allVarsDeep e |> Set.exists (fun n -> ctx.Decls.ContainsKey n && reachesState Set.empty n)
+    let writesOf (es: Expr list) = writtenByHoisted ctx (es |> List.map (fun e -> NLet ("", false, e)))
     let bind (prefix: string) (e: Expr) =
         let name = fresh ctx prefix
         (NLet (name, false, e), inheritSpan e (ExprVar name))
+    let rec coordinates (sub: Expr) =
+        match sub.Kind with
+        | ExprKind.ExprTuple es -> es |> List.collect coordinates
+        | _ -> [ sub ]
+    // the lets of the target's subscripts, `after` being what runs after them, and
+    // the target that names them
+    let bindSubscripts (after: Expr list) (lhs: Expr) (target: Expr) (subs: Expr list) : NStmt list * Expr =
+        let rec bound (coords: Expr list) =
+            match coords with
+            | [] -> []
+            | x :: later when callsWriter x || readsWritten (writesOf (later @ after)) x ->
+                let (l, x') = bind subscriptLet x
+                ([ l ], x') :: bound later
+            | x :: later -> ([], x) :: bound later
+        let parts = bound (subs |> List.collect coordinates)
+        let names = System.Collections.Generic.Queue<Expr>(parts |> List.map snd)
+        let rec place (sub: Expr) =
+            match sub.Kind with
+            | ExprKind.ExprTuple es -> inheritSpan sub (ExprTuple (es |> List.map place))
+            | _ -> names.Dequeue ()
+        (List.collect fst parts, { lhs with Kind = ExprKind.ExprApp (target, subs |> List.map place) })
     stmts |> List.collect (fun s ->
         match s with
-        | NAssign ({ Kind = ExprKind.ExprApp (target, subs) } as lhs, rhs) when subs |> List.exists callsWriter ->
-            let parts = subs |> List.map (fun x -> if callsWriter x then (let (l, x') = bind "__sub" x in ([ l ], x')) else ([], x))
-            let lets = parts |> List.collect fst
-            let lhs' = { lhs with Kind = ExprKind.ExprApp (target, parts |> List.map snd) }
+        | NAssign ({ Kind = ExprKind.ExprApp (target, subs) } as lhs, rhs) when callsWriter rhs || subs |> List.exists callsWriter ->
             (match rhs.Kind with
              | ExprKind.ExprBinOp (mode, op, read, v) when read = lhs ->
-                 lets @ [ NAssign (lhs', { rhs with Kind = ExprKind.ExprBinOp (mode, op, lhs', v) }) ]
-             | _ when callsWriter rhs ->
-                 let (valueLet, value) = bind "__val" rhs
-                 valueLet :: lets @ [ NAssign (lhs', value) ]
-             | _ -> lets @ [ NAssign (lhs', rhs) ])
+                 (match bindSubscripts [ v ] lhs target subs with
+                  | ([], _) -> [ s ]
+                  | (lets, lhs') -> lets @ [ NAssign (lhs', { rhs with Kind = ExprKind.ExprBinOp (mode, op, lhs', v) }) ])
+             | _ ->
+                 match bindSubscripts [] lhs target subs with
+                 | ([], _) -> [ s ]
+                 | (lets, lhs') when callsWriter rhs || readsWritten (writesOf subs) rhs ->
+                     let (valueLet, value) = bind "__val" rhs
+                     valueLet :: lets @ [ NAssign (lhs', value) ]
+                 | (lets, lhs') -> lets @ [ NAssign (lhs', rhs) ])
         | NFor (var, lo, hi, body) -> [ NFor (var, lo, hi, subscriptsOnce ctx body) ]
         | s -> [ s ])
 
@@ -1190,7 +1225,7 @@ let internal ssaRebindLets (ctx: Ctx) (fd: FunctionDecl) : Result<FunctionDecl, 
 let rec internal declaredScalar (ctx: Ctx) (declared: TypeExpr option) : TypeExpr option =
     match declared |> Option.map (resolveTy ctx) with
     | Some (TyFloat32 | TyFloat64 | TyInt32 | TyInt64 | TyComplex64 | TyComplex128 as t)
-    | Some (TyNamed (("Float32" | "Float64" | "Int32" | "Int64" | "Complex64" | "Complex128"), ([] | [ _ ])) as t) -> Some t
+    | Some (TyNamed (("Float32" | "Float64" | "Int32" | "Int64" | "Nat" | "Nat32" | "Nat64" | "Complex64" | "Complex128"), ([] | [ _ ])) as t) -> Some t
     | Some (TyBounded (b, _, _)) -> declaredScalar ctx (Some b)
     | _ -> None
 
@@ -1271,6 +1306,18 @@ let internal declaredArrayType (ctx: Ctx) (fname: string) (callee: FunctionDecl)
     declared |> Option.filter (fun t ->
         (match resolveTy ctx t with TyArray _ -> true | _ -> false) && closedInCaller ctx fname callee t)
 
+/// What the calls inside one operand of a subscript let had to have read first
+/// (`pinBefore`), named as subscript lets too: `a(k(0), k(0) * nx())`, G868.
+let private pinsOfSubscript (hoisted: NStmt list) (value: Expr) : Result<NStmt list * Expr, string> =
+    let names =
+        hoisted |> List.choose (function
+            | NLet (n, _, _) when n.StartsWith "__hv" -> Some (n, subscriptLet + n)
+            | _ -> None) |> Map.ofList
+    if names.IsEmpty then Ok (hoisted, value)
+    else
+        renameNStmts names hoisted |> Result.bind (fun hoisted' ->
+        renameExpr names value |> Result.map (fun value' -> (hoisted', value')))
+
 /// Normalize + inline a function body to the flat NStmt fragment:
 /// all user calls inlined, all statements validated.
 ///
@@ -1338,7 +1385,9 @@ and internal normalizeBodyUncached (fname: string) (ctx: Ctx) (depth: int) (fd: 
                 inlineCall fname ctx depth callee args' name isMut declared
                 |> Result.map (fun inlined -> argHoists' @ inlined)))
             | NLet (name, isMut, value) ->
-                hoistCalls fname ctx value |> Result.bind (fun (hoisted, value') ->
+                hoistCalls fname ctx value
+                |> Result.bind (fun (hoisted, value') -> if isSubscriptLet name then pinsOfSubscript hoisted value' else Ok (hoisted, value'))
+                |> Result.bind (fun (hoisted, value') ->
                 // `hoisted` contains only direct-call lets, which the
                 // arm above inlines without further hoisting.
                 normStmts hoisted |> Result.map (fun hoisted' ->
@@ -1674,8 +1723,10 @@ let internal additiveSelf (lhs: Expr) (rhs: Expr) : (float * Expr) option =
 /// sound when no differentiable expression reads a mutable variable that is
 /// written again LATER in forward order. Whole loops count as one position
 /// (intra-loop ordering is checkLoopDiscipline's job). The additive-self
-/// lhs occurrence is exempt (its derivative is 1 regardless of value).
-let internal checkWriteAfterRead (fname: string) (ctx: Ctx) (stmts: NStmt list) : Result<unit, string> =
+/// lhs occurrence is exempt (its derivative is 1 regardless of value), and so is a
+/// let whose value the sweep only names, `readOnce`: a store's subscript bound
+/// ahead of it, outside a loop and with no derivative of its own (gap G868).
+let internal checkWriteAfterRead (fname: string) (ctx: Ctx) (readOnce: string -> bool) (stmts: NStmt list) : Result<unit, string> =
     // last write position per var, loops opaque
     let lastWrite = System.Collections.Generic.Dictionary<string, int>()
     stmts |> List.iteri (fun i s ->
@@ -1699,6 +1750,7 @@ let internal checkWriteAfterRead (fname: string) (ctx: Ctx) (stmts: NStmt list) 
             | None -> Ok ())
     stmts |> List.mapi (fun i s -> (i, s)) |> iterR (fun (i, s) ->
         match s with
+        | NLet (name, _, _) when readOnce name -> Ok ()
         | NLet (_, _, value) -> checkExprAt i value
         | NAssign (lhs, rhs) ->
             (match additiveSelf lhs rhs with

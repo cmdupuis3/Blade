@@ -1,0 +1,13 @@
+// TEST: A Recursion Step's Copy Of A Struct Keeps The Old Fields
+// Gap G766: `let o = st` in the step is the state before the two writes. The
+// interpreter answered [1, 2, 4, 8].
+struct P { k: Int64, j: Int64 }
+type S = Idx<4>
+let mut st = P { k = 1, j = 1 }
+let rec x: Array<Int64 like S> =
+    match x with
+    | zero -> zero
+    | prefix :: n -> prefix :: { let o = st; st.k = o.j; st.j = o.k + o.j; o.k }
+let last = (st.k, st.j)
+// EXPECT: x = [1, 1, 2, 3]
+// EXPECT: last = (5, 8)

@@ -1,0 +1,10 @@
+// TEST: A static function whose recursion does not grow still runs
+// The recursion is inside a tuple's component read, a sum and an argument: finite types all.
+static function tri(k: Int64) -> Int64 = if k <= 0 then 0 else k + tri(k - 1)
+static function pick(k: Int64) -> Int64 = if k <= 0 then 1 else (pick(k - 1), 5)[0]
+static function pair(k: Int64) = (tri(k), pick(k))
+let n: Int64 = 4
+let a = tri(n)
+let b = pair(n)
+// EXPECT: a = 10
+// EXPECT: b = (10, 1)

@@ -1,0 +1,30 @@
+// TEST: Run-Time Lengths That Agree With What A Literal Fixed
+// The twin of 1663 and 1664: the assigned length is the literal's, at the top
+// level and in a function. A first length only the run knows (`p`) is not part of
+// what an assignment must match: `p` may take another one (gap G924).
+let n = 4
+let mut s = Float64([1.0, 2.0, 3.0, 4.0])
+s = Float64(0..n) |> compute
+let r = s(3)
+let mut u = Float64([1.0, 1.0, 2.0, 2.0])
+u = unique(Float64([1.0, 1.0, 2.0, 3.0, 3.0, 4.0]))
+let t = reduce(u, (+))
+function f(k: Int64) -> Float64 = {
+    let mut v = Float64([1.0, 2.0, 3.0])
+    v = Float64(0..k) |> compute
+    reduce(v, (+))
+}
+let w = f(3)
+let mut p = Float64(0..(n - 2)) |> compute
+p = Float64([1.0, 2.0, 3.0, 4.0])
+let c = reduce(p, (+)) + p(3)
+p = unique(Float64([7.0, 8.0, 8.0]))
+let q = p * 2.0
+// EXPECT: s = [0.0, 1.0, 2.0, 3.0]
+// EXPECT: r = 3.0
+// EXPECT: u = [1.0, 2.0, 3.0, 4.0]
+// EXPECT: t = 10.0
+// EXPECT: w = 3.0
+// EXPECT: c = 14.0
+// EXPECT: p = [7.0, 8.0]
+// EXPECT: q = [14.0, 16.0]

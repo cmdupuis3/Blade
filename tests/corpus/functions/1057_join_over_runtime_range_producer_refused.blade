@@ -2,7 +2,7 @@
 // Gap G209 remainder (round 4 wave 10 lane d; Codex design and diff reviews): the snapshot of a
 // range shared by a joint traversal has no defined owner yet, so a join, fused tree or shared
 // producer over a range with a run-time bound is a coded backend refusal in the C++ lane (it was an
-// undeclared `__range0`, BL9002); the LLVM lane refuses run-time extents.
+// undeclared `__range0`, BL9002); the LLVM lane declines it by name (G600).
 // REJECT-AT: codegen
 // ERROR-CONTAINS: is a reduction join, a fused tree or a shared producer over a range with a run-time bound
 // WARN-CODEGEN: is a reduction join, a fused tree or a shared producer over a range with a run-time bound

@@ -10,10 +10,9 @@
 // subscript into a named axis gets).
 type L = Idx<3>
 let A: Array<Float64 like L> = [1.0, 2.0, 3.0]
-let u = lambda(c, n: Int64) -> c(n) * 2.0
-// `u_alias` is a VALUE use, so `u` stays one lambda body (the first-use rule)
-// rather than being generalized into a declaration (functions/246-250): this
-// test covers the lambda's own subscript replacement.
-let u_alias = u
+// `let mut` keeps `u` one lambda body (formalism 4.3) rather than a declaration
+// (functions/246-250): this test covers the lambda's own subscript replacement.
+// (A second value use, `let u_alias = u`, did that until gap G538.)
+let mut u = lambda(c, n: Int64) -> c(n) * 2.0
 let w = u(A, 4)
 // ABORT: BL8006

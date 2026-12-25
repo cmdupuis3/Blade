@@ -1,0 +1,51 @@
+// TEST: an untyped kernel parameter over complex cells beside a typed real is complex (G993)
+// The parameter took the real's type: `real(v * k)` was refused (BL3007), and so
+// was passing the product on (BL3020). A parameter whose operand's element is
+// known keeps that element beside a partner formalism 2.4 lets it meet.
+function part(z: Complex128) -> Float64 = real(z)
+let k: Float64 = 2.0
+let h: Float32 = 2.0
+let z: Array<Complex128 like Idx<2>> = [complex(1.0, 2.0), complex(3.0, 4.0)]
+let w: Array<Complex64 like Idx<2>> = [complex(1.0, 2.0), complex(3.0, 4.0)]
+let zz: Array<Complex128 like Idx<1>, Idx<2>> = [[complex(1.0, 2.0), complex(3.0, 4.0)]]
+let ww: Array<Complex64 like Idx<1>, Idx<2>> = [[complex(1.0, 2.0), complex(3.0, 4.0)]]
+let xx: Array<Float64 like Idx<1>, Idx<2>> = [[1.0, 2.0]]
+let yy: Array<Float32 like Idx<1>, Idx<2>> = [[1.0, 2.0]]
+let passed = z <@> lambda(v) -> part(v * k) |> compute
+let wide = z <@> lambda(v) -> real(k * v) |> compute
+let narrow = w <@> lambda(v) -> real(v * h) |> compute
+let computed = (z + z) <@> lambda(v) -> imag(v * k) |> compute
+let computed32 = (w + w) <@> lambda(v) -> imag(v / h) |> compute
+let literal32 = (w + w) <@> lambda(v) -> real(v * 2.0) |> compute
+let grid = zz <@> lambda(v) -> real(v * k) |> compute
+let grid32 = ww <@> lambda(v) -> real(v * 2.0) |> compute
+let bound = z <@> lambda(v) -> { let q = v * k; real(q) + imag(q) } |> compute
+let former = object_for(lambda(v) -> real(v * k)) <@> z |> compute
+let stored = { let l = method_for(z); l <@> lambda(v) -> real(v * k) |> compute }
+let stages = (object_for(lambda(v) -> v * k) >>@ object_for(lambda(v) -> real(v * k))) <@> z |> compute
+let fold = reduce(z, lambda(a, b) -> a + b * k)
+let fold32 = reduce(w, lambda(a, b) -> a + b * h)
+let rows = zz <@> lambda(r) -> reduce(r * k, (+)) |> compute
+let rows32 = ww <@> lambda(r) -> reduce(r * h, (+)) |> compute
+let real_rows = xx <@> lambda(r) -> reduce(r * k, (+)) |> compute
+let real_rows32 = yy <@> lambda(r) -> reduce(r * 2.0, (+)) |> compute
+let inner = [1.0, 2.0] <@> lambda(a) -> reduce(method_for(0..2) <@> lambda(t) -> a + Float32(t), (+)) |> compute
+// EXPECT: passed = [2.0, 6.0]
+// EXPECT: wide = [2.0, 6.0]
+// EXPECT: narrow = [2.0, 6.0]
+// EXPECT: computed = [8.0, 16.0]
+// EXPECT: computed32 = [2.0, 4.0]
+// EXPECT: literal32 = [4.0, 12.0]
+// EXPECT: grid = [[2.0, 6.0]]
+// EXPECT: grid32 = [[2.0, 6.0]]
+// EXPECT: bound = [6.0, 14.0]
+// EXPECT: former = [2.0, 6.0]
+// EXPECT: stored = [2.0, 6.0]
+// EXPECT: stages = [4.0, 12.0]
+// EXPECT: fold = (7.0, 10.0)
+// EXPECT: fold32 = (7.0, 10.0)
+// EXPECT: rows = [(8.0, 12.0)]
+// EXPECT: rows32 = [(8.0, 12.0)]
+// EXPECT: real_rows = [6.0]
+// EXPECT: real_rows32 = [6.0]
+// EXPECT: inner = [3.0, 5.0]

@@ -1,0 +1,21 @@
+// TEST: a literal argument of a generic call takes the width its result is ascribed
+// ============================================================================
+// Found with G538: `let b: Float64 = f(2.0)` was refused for a `function`
+// (BL3001) and, for a named lambda in a block, stored the Float32 result.
+// ============================================================================
+function f(v) = v / 3.0
+let g = lambda(v) -> v / 3.0
+let a: Float64 = f(2.0)
+let b: Float64 = g(2.0)
+let c: Float32 = f(2.0)
+let d = { let h = lambda(v) -> v / 3.0
+          let q: Float64 = h(2.0)
+          q }
+let n: Int64 = { function twice(k) = k + k
+                 let big: Int64 = twice(2000000000)
+                 big }
+// EXPECT: a = 0.666666666666667
+// EXPECT: b = 0.666666666666667
+// EXPECT: c = 0.666667
+// EXPECT: d = 0.666666666666667
+// EXPECT: n = 4000000000

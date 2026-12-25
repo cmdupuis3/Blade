@@ -1,0 +1,13 @@
+// TEST: private-memo 206: kernels over rows whose lengths are known
+// `prodsum` over two rows of one array, and elementwise arithmetic on a row, a
+// scalar and a stored array of the row's length: no two lengths can disagree, so
+// both maps are filled where they are bound (gap G415 (b)).
+type I = Idx<3>
+type K = Idx<4>
+let x: Array<Float64 like I, K> = method_for(range<I>, range<K>) <@> lambda(i, k) -> Float64(Int64(i) + Int64(k)) |> compute
+let s: Array<Float64 like K> = [1.0, 2.0, 3.0, 4.0]
+let t = method_for(x, x) <@> lambda(p: Array<Float64 like K>, q: Array<Float64 like K>) where comm(p, q) -> prodsum(p, q)
+let e = method_for(x) <@> lambda(p: Array<Float64 like K>) -> p * 2.0 + s
+function f(q: Int64) -> Float64 = t((0 : I), (1 : I)) + t((2 : I), (2 : I)) + e((1 : I), (3 : K)) + Float64(q)
+let a = f(0)
+// EXPECT: a = 86.0

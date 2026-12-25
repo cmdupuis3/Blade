@@ -1,0 +1,6 @@
+// TEST: Nat64 Argument Of A Nat32 Parameter (rejects)
+function f(n: Nat32) -> Nat32 = n
+let a: Nat64 = 5
+let b = f(a)
+// ERROR: BL3020
+// ERROR-CONTAINS: Nat32(x)

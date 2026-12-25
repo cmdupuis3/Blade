@@ -1058,9 +1058,60 @@ let rec internal boundNames (stmts: NStmt list) : string list =
 
 // ANF + inlining
 
+/// The names outside themselves that the calls hoisted into `stmts` may assign,
+/// through every function they reach: (those assigned whole, all of them). Only
+/// a STATEMENT of an inlinable body assigns (`convertStmts` refuses any other).
+let internal writtenByHoisted (ctx: Ctx) (stmts: NStmt list) : Set<string> * Set<string> =
+    let rec reach (seen: Set<string>) (names: string list) =
+        match names with
+        | [] -> seen
+        | n :: rest when seen.Contains n || not (ctx.Decls.ContainsKey n) -> reach seen rest
+        | n :: rest -> reach (seen.Add n) (Set.toList (allVarsDeep ctx.Decls[n].Body) @ rest)
+    let rec root (isWhole: bool) (target: Expr) =
+        match target.Kind with
+        | ExprKind.ExprVar n -> [ (n, isWhole) ]
+        | ExprKind.ExprApp (x, _) | ExprKind.ExprField (x, _) | ExprKind.ExprTupleIndex (x, _) | ExprKind.ExprTyped (x, _) -> root false x
+        | _ -> []
+    let rec targets (ss: Stmt list) =
+        ss |> List.collect (fun s ->
+            match unwrapStmt s with
+            | StmtExpr { Kind = ExprKind.ExprAssign (l, _) } | StmtAssign (l, _, _) -> root true l
+            | StmtForIn (_, _, body) -> targets body
+            | _ -> [])
+    let writes =
+        stmts
+        |> List.collect (function NLet (_, _, v) -> Set.toList (allVarsDeep v) | _ -> [])
+        |> reach Set.empty |> Set.toList
+        |> List.collect (fun n ->
+            let fd = ctx.Decls[n]
+            let body = match fd.Body.Kind with ExprKind.ExprBlock (ss, _) -> ss | _ -> []
+            let own = Set.union (surfaceBoundNames body) (fd.Params |> List.map _.Name |> Set.ofList)
+            targets body |> List.filter (fun (t, _) -> not (own.Contains t)))
+    (writes |> List.filter snd |> List.map fst |> Set.ofList, writes |> List.map fst |> Set.ofList)
+
+/// Does the value of `e` read what `writes` (`writtenByHoisted`) change? A whole
+/// array named as an operand is its storage.
+let internal readsWritten (writes: Set<string> * Set<string>) (e: Expr) : bool =
+    let (whole, any) = writes
+    match e.Kind with
+    | ExprKind.ExprLit _ -> false
+    | ExprKind.ExprVar n -> whole.Contains n
+    | _ -> not any.IsEmpty && not (Set.intersect any (allVarsDeep e)).IsEmpty
+
+/// An operand evaluated BEFORE calls that write what it reads, bound to a let
+/// ahead of them: `st(0) * x + bump(x)` with `bump` writing `st` read the new
+/// cell, in the replayed primal and in the derivative (gap G861). A whole array
+/// named as an operand is its storage and is left as it is.
+let internal pinBefore (ctx: Ctx) (writes: Set<string> * Set<string>) (e: Expr) : NStmt list * Expr =
+    if not (readsWritten writes e) then ([], e)
+    else
+        let name = fresh ctx "__hv"
+        ([ NLet (name, false, e) ], inheritSpan e (ExprVar name))
+
 /// Hoist user-function calls out of nested expression positions into
 /// preceding lets, so calls only appear as direct `let x = f(args)` values.
-/// Intrinsics and array reads stay in place.
+/// Intrinsics and array reads stay in place, but where a later call writes what
+/// they read (`pinBefore`).
 let rec internal hoistCalls (fname: string) (ctx: Ctx) (e: Expr) : Result<NStmt list * Expr, string> =
     let recurse = hoistCalls fname ctx
     let re k = inheritSpan e k
@@ -1068,7 +1119,10 @@ let rec internal hoistCalls (fname: string) (ctx: Ctx) (e: Expr) : Result<NStmt 
     // then the rewritten operands.
     let hoistAll (xs: Expr list) : Result<NStmt list * Expr list, string> =
         traverseR recurse xs
-        |> Result.map (fun pairs -> (pairs |> List.collect fst, pairs |> List.map snd))
+        |> Result.map (fun pairs ->
+            List.foldBack (fun (own: NStmt list, x) (later: NStmt list, xs) ->
+                let (pin, x') = if later.IsEmpty then ([], x) else pinBefore ctx (writtenByHoisted ctx later) x
+                (own @ pin @ later, x' :: xs)) pairs ([], []))
     match e.Kind with
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar name }, args) when Map.containsKey name ctx.Decls ->
         // hoist arguments first (post-order), then this call
@@ -1080,8 +1134,7 @@ let rec internal hoistCalls (fname: string) (ctx: Ctx) (e: Expr) : Result<NStmt 
     | ExprKind.ExprApp (f, args) ->
         hoistAll args |> Result.map (fun (stmts, args') -> (stmts, re (ExprApp (f, args'))))
     | ExprKind.ExprBinOp (m, op, l, r) ->
-        recurse l |> Result.bind (fun (sl, l') ->
-        recurse r |> Result.map (fun (sr, r') -> (sl @ sr, re (ExprBinOp (m, op, l', r')))))
+        hoistAll [ l; r ] |> Result.map (fun (stmts, both) -> (stmts, re (ExprBinOp (m, op, both[0], both[1]))))
     | ExprKind.ExprUnaryOp (op, inner) ->
         recurse inner |> Result.map (fun (s, i') -> (s, re (ExprUnaryOp (op, i'))))
     | ExprKind.ExprTyped (inner, t) ->

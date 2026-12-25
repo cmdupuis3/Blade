@@ -496,7 +496,7 @@ let internal groupRegimeOf (ctx: Ctx) (fd: FunctionDecl) (letTys: Map<string, Ty
         match annot |> Option.map (resolveArrayTy ctx) with
         | Some (TyArray (elem, _)) ->
             (match resolveTy ctx elem with
-             | TyInt64 | TyNamed (("Int" | "Int32" | "Int64"), []) -> GRDynamic
+             | TyInt64 | TyNamed (("Int" | "Int32" | "Int64" | "Nat" | "Nat32" | "Nat64"), []) -> GRDynamic
              | TyIdx { Kind = ExprKind.ExprLit (LitInt n) } -> GRStatic (int n)
              | TyEnumIdx { Kind = ExprKind.ExprArrayLit es } -> GRStatic es.Length
              | _ -> GRUnknown)
@@ -507,7 +507,7 @@ let internal groupRegimeOf (ctx: Ctx) (fd: FunctionDecl) (letTys: Map<string, Ty
             // round-6 migration gives an unannotated table) is still that literal table.
             let rec litInts (x: Expr) =
                 match x.Kind with
-                | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar ("Int64" | "Int32") }, [ inner ]) -> litInts inner
+                | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar ("Int64" | "Int32" | "Nat" | "Nat32" | "Nat64") }, [ inner ]) -> litInts inner
                 | ExprKind.ExprArrayLit es ->
                     not es.IsEmpty
                     && es |> List.forall (fun el ->

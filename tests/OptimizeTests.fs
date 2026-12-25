@@ -1596,6 +1596,28 @@ let private hotRowEmitted () =
             resultLine Fail name ($"store={store.Success}@{store.Index} outer={outerOpen} inner={innerOpen} combine={combine}")
             false
 
+/// An unseeded fold over row folds, its number of rows known only at run time
+/// (gaps G536, G602; values: loops/1449, 1450): the BL8003 test stands before the
+/// outer combine over the carried row values, and no second pass is made.
+let private hotRowGuardedSeed () =
+    let name = "hot_row_unseeded_run_time_rows_tested_at_the_fold"
+    let src =
+        "function rowfold(g: Array<Float64 like Idx<nr>, Idx<nc>>) -> Float64 = {\n"
+        + "    let sq = method_for(g) <@> lambda(v) -> 2.0 * v |> compute\n"
+        + "    let s = reduce(method_for(sq) <@> lambda(row) -> prodsum(row, row), (+))\n    s + sq(0, 0)\n}\n"
+        + "function rows(ax: Float64^1) -> Float64^2 = (method_for(ax, Float64([1.0, 2.0])) <@> lambda(a, b) -> b - a) |> compute\n"
+        + "let a = rowfold(rows(Float64(0..7)))\n"
+    match cppOfSource name src with
+    | Error e -> resultLine Fail name e; false
+    | Ok cpp ->
+        let at (p: string) = (System.Text.RegularExpressions.Regex.Match(cpp, p)).Index
+        let store = at @"__hr_\w+\[__i0\] = "
+        let test = at @"BL8003"
+        let combine = at @"= __wrap_\w+\(\w+, __hr_\w+\["
+        let ok = store > 0 && test > store && combine > test
+        resultLine (if ok then Pass else Fail) name $"row values stored at {store}, tested at {test}, combined at {combine}"
+        ok
+
 /// BLADE_HOT_ROW=0: the two-pass form, and the decision says why.
 let private hotRowGateOff () =
     let name = "hot_row_gate_off_keeps_two_passes"
@@ -2286,7 +2308,7 @@ let private selectedTerminalDeclaredIndexPayload () =
             let y = m.Bindings |> List.find (fun b -> b.Name = "y")
             let keep = m.Bindings |> List.find (fun b -> b.Name = "keep")
             let at = match y.Type with Blade.IR.ArrayElem a -> a | _ -> failwith "y is no array"
-            let ix = { at.IndexTypes.Head with Id = 990003; Extent = Blade.IR.IRCompoundMask (Blade.IR.IRVar (keep.Id, keep.Type)) }
+            let ix = { at.IndexTypes.Head with Id = 990003; Extent = Blade.IR.IRCompoundMask (Blade.IR.IRVar (keep.Id, keep.Type), []) }
             let td = Blade.IR.IRTDIndexType ("DemandedSelection", ix)
             let local = { m with Types = m.Types @ [ td ] }
             // ONLY the declared type survives in Other. No executable value,
@@ -2619,11 +2641,22 @@ let private partialRowsLlvmMalformedPeel () =
                     resultLine Pass name why; yield true
                 | other -> resultLine Fail name ($"changed={changed}, emission={other}"); yield false ]))
 
-// (The zero-row and zero-column cases are gone: they WROTE a static extent of
-// zero, which is BL3039, design-finding note 4. The admitted empty path is still
-// reachable by a provider's empty dimension, so it needs a witness again -- gap
-// G535.)
+/// A plan's source with `R` rows and `C` columns named by a provider: the store
+/// holds metadata only, a dimension `none` of length 0 (`by_column` is none x
+/// three, `by_row` two x none). Zero may not be written in source (BL3039); a
+/// store's own length is the route that stays legal, and the plans admit it
+/// (gap G535). `M` is a map over the empty shape, stored by the program: the
+/// transpose plan declines a provider-read source.
+let private emptyAxisPrelude (rows: string) (cols: string) =
+    "import zarr as z\nlet store = z.load(\"tests/fixtures/zarr_stores/zarr_empty\")\n"
+    + $"type R = store.index.{rows}\ntype C = store.index.{cols}\n"
+
+let private emptyAxisMatrix (rows: string) (cols: string) =
+    emptyAxisPrelude rows cols
+    + "let M: Array<Float64 like R, C> = method_for(range<R>, range<C>) <@> lambda(i, j) -> Float64(i) |> compute\n"
+
 let private partialRowsInterpreterCases () =
+    let empty rows cols = emptyAxisMatrix rows cols + "let rows = reduce(method_for(M) <@> lambda(v: Float64) -> v * v + 1.0, (+), 7.0)\n"
     let cases =
         [ "sum", partialRowsSrc, "[24.0, 87.0]", true
           "ordered", partialRowsSrc.Replace("(+), 7.0", "lambda(a, b) -> a * 2.0 + b, 7.0"), "[84.0, 213.0]", true
@@ -2632,6 +2665,9 @@ let private partialRowsInterpreterCases () =
               + partialRowsSrc.Replace("v * v + 1.0, (+)", "square_plus(v), (+)"), "[24.0, 87.0]", true
           "cancellation", partialRowsSrc.Replace("[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]", "[[1e16, 1.0, -1e16], [1e16, -1e16, 1.0]]").Replace("v * v + 1.0", "v * 1.0").Replace("7.0)", "0.0)"), "[0.0, 1.0]", true
           "negative_zero_seed", partialRowsSrc.Replace("(+), 7.0", "lambda(a, b) -> a, -0.0"), "[-0.0, -0.0]", true
+          "zero_rows", empty "none" "three", "[]", true
+          "zero_columns", empty "two" "none", "[7.0, 7.0]", true
+          "zero_columns_negative_zero", (empty "two" "none").Replace("(+), 7.0", "lambda(a, b) -> a, -0.0"), "[-0.0, -0.0]", true
           "paired_failure", partialRowsFailureSrc, "late_producer_failure", false
           "producer_before_row_seed", partialRowsSeedFailureSrc, "late_producer_failure", false ]
     [ for suffix, src, expected, admitted in cases do
@@ -2813,6 +2849,8 @@ let private transposeRowsEmptyLiteralShape () =
         | Blade.Interp.Value.SFloat32 a -> a.Length
         | Blade.Interp.Value.SInt a -> a.Length
         | Blade.Interp.Value.SInt32 a -> a.Length
+        | Blade.Interp.Value.SNat32 a -> a.Length
+        | Blade.Interp.Value.SNat64 a -> a.Length
         | Blade.Interp.Value.SComplex a -> a.Length
         | Blade.Interp.Value.SComplex64 a -> a.Length
         | Blade.Interp.Value.SBool a -> a.Length
@@ -2997,11 +3035,11 @@ let private transposeRowsSeedFailureSrc =
     "function transpose_seed_failure() -> Float64 = {\n    let z: Int64 = 0\n    Float64(1 / z)\n}\n"
     + transposeRowsSrc.Replace("7.0)", "transpose_seed_failure())")
 
-// (The R0 / C0 / negative-zero empty-axis cases are gone for the reason the
-// partial-row ones are: they wrote a static zero extent, BL3039. The empty path
-// is still reachable by a provider's empty dimension, and has no witness -- gap
-// G535.)
+// The empty axes come from a store (emptyAxisPrelude, gap G535).
 let private transposeRowsInterpreterCases () =
+    let empty rows cols =
+        emptyAxisMatrix rows cols
+        + "let rows: Array<Float64 like C> = reduce(transpose(M, [0, 1]), lambda(a: Float64, b: Float64) -> a * 10.0 + b, 7.0)\n"
     let cases =
         [ ("ordered", transposeRowsSrc, "[714.0, 725.0, 736.0]", true);
           ("cancellation", transposeRowsSrc.Replace("Idx<2>", "Idx<9>").Replace("Idx<3>", "Idx<2>").Replace("Idx<9>", "Idx<3>")
@@ -3009,6 +3047,9 @@ let private transposeRowsInterpreterCases () =
           ("stored_alias", transposeRowsSrc.Replace("let M:", "let storage:").Replace("let rows:", "let M = storage\nlet rows:"), "[714.0, 725.0, 736.0]", true);
           ("total_block", "function step(a: Float64, b: Float64) -> Float64 = {\n    let t = a * 10.0\n    t + b\n}\n"
               + transposeRowsSrc.Replace("lambda(a: Float64, b: Float64) -> a * 10.0 + b", "step"), "[714.0, 725.0, 736.0]", true);
+          ("R0", empty "none" "three", "[7.0, 7.0, 7.0]", true);
+          ("C0", empty "two" "none", "[]", true);
+          ("negative_zero", (empty "none" "three").Replace("a * 10.0 + b, 7.0", "a, -0.0"), "[-0.0, -0.0, -0.0]", true);
           ("deferred_failure_first", transposeRowsFailureSrc, "late_transpose_source", false);
           ("seed_failure", transposeRowsSeedFailureSrc, "transpose_seed_failure", false) ]
     [ for suffix, src, expected, admitted in cases do
@@ -3206,7 +3247,7 @@ let private sparseWildcardCertificates () =
                         Rank = 1
                         IxKind = Blade.Types.IxKPlain
                         Tag = None
-                        Extent = IR.IRCompoundProject (IR.IRVar (parent.Id, parent.Type), 1) }
+                        Extent = IR.IRCompoundProject (IR.IRVar (parent.Id, parent.Type), 1, []) }
                 let extra = { host with Id = 993001; Name = "other" }
                 let alias = { host with Id = 993002; Name = "alias"; Type = parent.Type; Value = IR.IRVar (parent.Id, parent.Type) }
                 let write = IR.IRAssign (IR.IRIndex (IR.IRVar (parent.Id, parent.Type), [IR.IRTuple [IR.IRLit (IR.IRLitInt 4L); IR.IRLit (IR.IRLitInt 1L)]], None), IR.IRLit (IR.IRLitFloat 99.0))
@@ -3395,9 +3436,9 @@ let private sparseWildcardInterpreterWrites () =
             let present =
                 checkAll "sparse_wildcard_I1_same_backing_alias_and_order" "" "RHS, target, packed coordinates each run once; only an existing cell changes"
                     [ ("same Store/key/rank objects and exact index metadata", sameStructure ());
-                      ("formal-style shared backing observes store", asFloat (Blade.Interp.ArrayOps.sparseFullScalar sv [|4L;1L|] 0L) = 99.0);
+                      ("formal-style shared backing observes store", asFloat (Blade.Interp.ArrayOps.sparseRead sv [|4L;1L|] []) = 99.0);
                       ("RHS then target then each coordinate exactly once", counterValue () = 1234L);
-                      ("other existing cells unchanged", asFloat (Blade.Interp.ArrayOps.sparseFullScalar sv [|0L;3L|] 0L) = 9.0);
+                      ("other existing cells unchanged", asFloat (Blade.Interp.ArrayOps.sparseRead sv [|0L;3L|] []) = 9.0);
                       ("residual snapshot has independent backing", not (obj.ReferenceEquals(residual.Data, sv.Data))
                           && ([0L;1L;2L] |> List.map (fun i -> asFloat (Blade.Interp.ArrayOps.readCell residual [i]))) = [4.0;2.0;3.0]) ]
             let missing =
@@ -3446,8 +3487,8 @@ let private sparseWildcardInterpreterWrites () =
             Blade.Interp.Core.evalExpr st env (IR.IRAssign (rank1Target, IR.IRLit (IR.IRLitFloat 21.0))) |> ignore
             let rank1Result =
                 checkAll "sparse_wildcard_I1_rank1_scalar_key_sugar" "" "rank1 normalizes to one packed key, not a dense ordinal"
-                    [ ("key2 changes second compact cell", asFloat (Blade.Interp.ArrayOps.sparseFullScalar rank1 [|2L|] 0L) = 21.0);
-                      ("key5 stays first", asFloat (Blade.Interp.ArrayOps.sparseFullScalar rank1 [|5L|] 0L) = 50.0) ]
+                    [ ("key2 changes second compact cell", asFloat (Blade.Interp.ArrayOps.sparseRead rank1 [|2L|] []) = 21.0);
+                      ("key5 stays first", asFloat (Blade.Interp.ArrayOps.sparseRead rank1 [|5L|] []) = 50.0) ]
             let trailIx =
                 { at.IndexTypes.Head with
                     Rank = 1
@@ -8469,7 +8510,8 @@ let private nestBoundAndCounterCases () : bool list =
     let viaInt32 = @"static_cast<double>\(static_cast<int32_t>\(i\)\)"
     // (name, source, patterns `main` must match, patterns it must not)
     [ ("nest_bound_one_level", arrays + "let r = method_for(u) <@> lambda(x) -> x * 2 |> compute\n",
-       [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*" + header 0 @"\1" ], [ header 0 @"u\.extents\[0\]" ])
+       [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*\{\s*int64_t\* BLADE_RESTRICT __orow_r = r\.data;\s*BLADE_IVDEP\s*" + header 0 @"\1" ],
+       [ header 0 @"u\.extents\[0\]" ])
       ("nest_bounds_above_a_collapse",
        arrays + "let r = method_for(u, v) <@> lambda(a, b) where omp(a: 1, b: 1) -> a * 10 + b |> compute\n",
        [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*const size_t (__lb\d+_1) = v\.extents\[0\];\s*BLADE_OMP_PARALLEL_FOR_COLLAPSE\(2\)\s*"
@@ -8488,6 +8530,35 @@ let private nestBoundAndCounterCases () : bool list =
       ("softly_joined_maps_read_their_bound_once",
        arrays + "let (p, q) = (method_for(u) <@> lambda(x) -> x * 2) <&> (method_for(u) <@> lambda(x) -> x + 1) |> compute\n",
        [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*" + header 0 @"\1" ], [ header 0 @"u\.extents\[0\]" ])
+      // G816: the loops neither nest emitter writes (values: loops/1451, 1452)
+      ("outer_sum_reads_its_bounds_once", arrays + "let r = u [+] v |> compute\n",
+       [ @"const size_t (__lb\d+_0) = u\.extents\[0\];\s*const size_t (__lb\d+_1) = v\.extents\[0\];\s*" + header 0 @"\1" + @"\s*" + header 1 @"\2" ],
+       [ @"__i\d < [uv]\.extents" ])
+      ("guarded_and_chosen_arrays_read_their_bound_once",
+       arrays + "let g = guard(u(0) > 0, u) |> compute\nlet c = (u <|> g) |> compute\n",
+       [ @"const size_t (__lb\d+_0) = g\.extents\[0\];\s*" + header 0 @"\1"; @"const size_t (__lb\d+_0) = c\.extents\[0\];\s*" + header 0 @"\1" ],
+       [ @"__i0 < \w+\.extents" ])
+      ("copy_nests_read_their_bounds_once",
+       arrays + "let o = u [+] v |> compute\nlet t = transpose(o, [1, 0])\nlet s = stack(u, u)\nlet j = join(u, v, 0)\n",
+       [ @"__lb\d+_1 = o\.extents\[1\];\s*for \(size_t __tt_0" ], [ @"for \(size_t __(tt|sks|jnj)\w* = 0; \w+ < \w+\.extents" ])
+      ("object_loop_of_a_writing_function_keeps_the_read",
+       arrays + "let mut n: Array<Int64 like Idx<1>> = [0]\nfunction tick(x: Int64) -> Int64 = {\n    n(0) = n(0) + 1\n    x * 2\n}\nlet r = object_for(tick) <@> u |> compute\n",
+       [ header 0 @"u\.extents\[0\]" ], [ @"__lb\d" ])
+      ("group_scatter_reads_each_end_once",
+       "let ks: Array<Int64 like Idx<5>> = [3, 1, 3, 2, 1]\nlet gk = group_keys(ks)\nlet r = group_bucket(gk)\n",
+       [ @"for \(size_t __p = gk__offsets\[__g\], __pe = gk__offsets\[__g \+ 1\]; __p < __pe; __p\+\+\)" ], [ @"__p < gk__offsets" ])
+      // G432: the one level of a rank-1 nest writes through a hoisted pointer (values: loops/1453)
+      ("index_map_hoists_its_output", "type I = Idx<1003>\nlet x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute\nlet r = method_for(range<I>) <@> lambda(i) -> x(i) * 2.0 |> compute\n",
+       [ @"\{\s*double\* BLADE_RESTRICT __orow_r = r\.data;\s*BLADE_IVDEP\s*" + header 0 "1003" + @"[^}]*__orow_r\[__i0\] = " ], [])
+      ("index_map_that_writes_keeps_its_loop",
+       "type I = Idx<1003>\nlet mut x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute\nlet r = method_for(range<I>) <@> lambda(i) -> { x(i) = 1.0\n    x(i) * 2.0 } |> compute\n",
+       [ @"[^_]r\[__i0\] = " ], [ "__orow_r" ])
+      ("index_map_that_folds_keeps_its_loop",
+       "type I = Idx<1003>\nlet x: Array<Float64 like I, I> = method_for(range<I>, range<I>) <@> lambda(i, j) -> Float64(Int64(i) + Int64(j)) |> compute\nlet r = method_for(range<I>) <@> lambda(i) -> reduce(x(i), (+)) |> compute\n",
+       [ @"[^_]r\[__i0\] = " ], [ "__orow_r" ])
+      ("index_map_under_a_team_keeps_its_pragma",
+       "type I = Idx<1003>\nlet x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute\nlet r = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> x(i) * 2.0 |> compute\n",
+       [ @"BLADE_OMP_PARALLEL_FOR\s*" + header 0 "1003" + @"[^}]*[^_]r\[__i0\] = " ], [ "__orow_r" ])
       ("nest_bound_literal_is_no_constant", body "i * 2", [ header 0 "1003" ], [ @"__lb\d" ])
       ("counter_cast_float64_through_int32", body "Float64(i) * 0.5", [ viaInt32 ], [])
       ("counter_cast_float32_through_int32", body "Float32(i)", [ @"static_cast<float>\(static_cast<int32_t>\(i\)\)" ], [])
@@ -9104,13 +9175,16 @@ let private selectedTupleFailures =
     + "    let z = Int64(floor(b - b))\n    a + Float64(1 / z)\n}\n"
     + selectedTupleSrc.Replace("lambda(v) -> v > 0.0", "late_selected_predicate").Replace("reduce(y, (+), 7.0)", "reduce(y, early_selected_fold, 7.0)")
 
-// (The empty-INPUT case is gone: it wrote a literal extent of zero, BL3039. The
-// joined route still meets a provider's empty dimension, with no witness -- gap G535.
-// The empty SELECTION case, a mask that keeps nothing, stays.)
+// "empty" is an empty SELECTION, a mask that keeps nothing; "empty_input" has no
+// cell to select from (a store's dimension of length 0, gap G535).
 let private selectedTupleInterpreterCases () =
     let cases =
         [ ("ordered", selectedTupleSrc, "(13.0, -1868.0)", true);
           ("empty", selectedTupleSrc.Replace("v > 0.0", "v > 100.0"), "(7.0, -2.0)", true);
+          ("empty_input",
+              emptyAxisPrelude "none" "three"
+              + "let x: Array<Float64 like R> = method_for(range<R>) <@> lambda(i) -> Float64(i) |> compute\n"
+              + selectedTupleSrc.Substring(selectedTupleSrc.IndexOf "let keep ="), "(7.0, -2.0)", true);
           ("stored_alias", selectedTupleSrc.Replace("let x =", "let storage =").Replace("let keep =", "let x = storage\nlet keep ="), "(13.0, -1868.0)", true);
           ("cancellation", selectedTupleSrc.Replace("[-2.0, 0.0, 1.0, 3.0, -1.0, 2.0]", "[1e16, -1e16, 1.0]").Replace("v > 0.0", "v != 0.0").Replace("(+), 7.0", "(+), 1.0").Replace("a * 10.0 + b", "a - b"), "(1.0, -3.0)", true);
           ("zero_seed_bits", selectedTupleSrc.Replace("v > 0.0", "v > 100.0").Replace("(+), 7.0", "(+), 0.0").Replace(", -2.0)", ", -0.0)"), "(0.0, -0.0)", true);
@@ -14421,6 +14495,7 @@ let runOptimizeTests () =
           // Hot-row fold scheduling (bench review M13).
           hotRowEmitted ()
           hotRowGateOff ()
+          hotRowGuardedSeed ()
           decisionCase "decision_hot_row_applied" hotRowSrc "hot-row-fold" applied
               "hot-row-fold applied"
           withGate "BLADE_HOT_ROW" "0" (fun () ->

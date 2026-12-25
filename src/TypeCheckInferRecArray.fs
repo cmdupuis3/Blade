@@ -124,7 +124,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
     let zeroElem () =
         match env.Shared.Subst.Resolve at.ElemType with
         | IRTScalar ETFloat64 | IRTScalar ETFloat32 -> Ok (ascribeElem (synAt (ExprLit (LitFloat 0.0))))
-        | IRTScalar ETInt64 | IRTScalar ETInt32 -> Ok (ascribeElem (synAt (ExprLit (LitInt 0L))))
+        | IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> Ok (ascribeElem (synAt (ExprLit (LitInt 0L))))
         | IRTScalar ETComplex128 | IRTScalar ETComplex64 ->
             Ok (ascribeElem (synAt (ExprApp (synAt (ExprVar "complex"),
                                              [synAt (ExprLit (LitFloat 0.0)); synAt (ExprLit (LitFloat 0.0))]))))
@@ -253,6 +253,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
     // once (`let __slice = e`), then a nested elementwise copy over the
     // trailing axes -- the same shape the imperative double-buffer
     // corpus used, so the whole machinery downstream is proven.
+    let rowAnnot = match annot with TyArray (elemT, _ :: rest) when not rest.IsEmpty -> Some (TyArray (elemT, rest)) | _ -> None
     let sliceCopyStmts (stepIdxE: Expr) (srcName: string) (srcExpr: Expr) : Stmt list =
         match trailing with
         | [] -> [ StmtExpr (synAt (ExprAssign (synAt (ExprApp (bufVar, [stepIdxE])), srcExpr))) ]
@@ -268,7 +269,8 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
                 List.foldBack2 (fun ivar ext inner ->
                     [ StmtForIn (ivar, synAt (ExprKind.ExprDotDot (iLit 0L, iLit ext)), inner) ])
                     ivars trailing [assign]
-            StmtLet { Mutability = BindLet; Pattern = mkPat span (PatVar srcName); Type = None; Value = srcExpr } :: nest
+            // declared at the row type the annotation states: the nest reads that many cells of it
+            StmtLet { Mutability = BindLet; Pattern = mkPat span (PatVar srcName); Type = rowAnnot; Value = srcExpr } :: nest
     // Seed (extent-1) arm: slice write at step 0 with the step ordinal
     // substituted to the literal 0.
     let seedStmts, loopStart =
@@ -397,7 +399,7 @@ and recArrayLowerArray (ie: InferEntries) (env: TypeEnv) (at: IRArrayType) (def:
             && (match lookupVar v env with Some info -> info.Assign <> MutPassable | None -> false)
         | ExprKind.ExprBinOp (Elementwise, (OpAdd | OpSub | OpMul), l, r) -> hoistable l && hoistable r
         | ExprKind.ExprUnaryOp ((OpNeg | OpCast _), x) -> hoistable x
-        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar ("Int64" | "Int32" as cast) }, [ x ]) ->
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar ("Int64" | "Int32" | "Nat" | "Nat32" | "Nat64" as cast) }, [ x ]) ->
             not (Set.contains cast boundInside) && (lookupVar cast env).IsNone && hoistable x
         | ExprKind.ExprTyped ({ Kind = ExprKind.ExprLit _ }, _) -> true
         | _ -> false

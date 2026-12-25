@@ -48,12 +48,12 @@ let fixedNames : string list = [
     "__fr_pool"; "__g"; "__g249"; "__gacc"; "__gath"; "__gi"; "__gj"; "__gjr"; "__gk"; "__global__"
     "__gres"; "__growi"; "__growj"; "__gspan"; "__gv_base"; "__gx"; "__halowin"; "__has_include"; "__hi"
     "__hi0"; "__hi1"; "__host__"; "__hr"; "__i"; "__i0"; "__i1"; "__ib"; "__ie"; "__j"; "__ja0"; "__jb"
-    "__je"; "__jk"; "__jm"; "__jn"; "__k"; "__ka"; "__kb"; "__ki"; "__lambda"; "__launch_"; "__len"
+    "__is_new"; "__je"; "__jk"; "__jm"; "__jn"; "__k"; "__ka"; "__kb"; "__ki"; "__lambda"; "__launch_"; "__len"
     "__lo"; "__lo0"; "__lo1"; "__ma"; "__mbrow"; "__mcrow"; "__mi"; "__mj"; "__mp"; "__ms"; "__mt"; "__n"
     "__nt"; "__o"; "__oT"; "__oTact"; "__ob"; "__oc1"; "__of0"; "__off"; "__ohi"; "__ok"; "__olen"
     "__olo"; "__omp_distinct"; "__omp_maxth"; "__omp_seen"; "__omp_team"; "__omp_teamsz"; "__ont"; "__oo"
     "__opart"; "__opool"; "__orbc"; "__orbk"; "__orbrd"; "__ori"; "__orow"; "__ot"; "__ototal"; "__out"
-    "__ow_i"; "__owned_extents"; "__ox"; "__oxn"; "__p"; "__pc_i"; "__pc_pool"; "__perm"; "__pi"; "__pl"; "__pn"; "__pool"
+    "__ow_i"; "__owned_extents"; "__ox"; "__oxn"; "__p"; "__pc_i"; "__pc_pool"; "__pe"; "__perm"; "__pi"; "__pl"; "__pn"; "__pool"
     "__ps"; "__ps_c"; "__ps_cell"; "__ps_extra"; "__ps_fail"; "__ps_grant"; "__ps_hi"; "__ps_i"; "__ps_lo"
     "__ps_next"; "__ps_plan"; "__ps_primary"; "__ps_remaining"; "__ps_state"; "__ps_status"; "__ps_step"
     "__ps_term"; "__pt"; "__pv"; "__q"; "__r"; "__rT"; "__rTact"; "__racc"; "__rbody"; "__rcnt"; "__rcres"
@@ -89,7 +89,7 @@ let familyPatterns : string list = [
     "__rhas_*"; "__rlane#"; "__rn_*"; "__rng#"; "__rp_i#"; "__rp_row*"; "__rpart_*"; "__rsT_#"; "__rslot_*"
     "__rsn_#"; "__rsnt_#"; "__rspart_#"; "__rsrc#"; "__rsrc#_*"; "__rsslot_#"; "__rsum#"; "__r#"
     "__sf_*"; "__sga#_first"; "__sga#_k"; "__sga#_state"; "__sibpf#"; "__sibpf#_#"; "__sk#_*"; "__sk@_#"
-    "__spool_*"; "__sq@_#"; "__srun_*"; "__tup_#"; "__tv#"; "__tw#"; "__t#"; "__t@_#"; "__v#__def"
+    "__spool_*"; "__sq@_#"; "__srun_*"; "__tab_trail#"; "__tup_#"; "__tv#"; "__tw#"; "__t#"; "__t@_#"; "__v#__def"
     "__wrap_#"; "__wrap_#_*"; "__wsrc#"; "__z#"; "__@_bound"; "__@_k"; "__@_x" ]
 
 /// OPEN NAMES BUILT IN MORE THAN ONE STEP, which the source extraction cannot

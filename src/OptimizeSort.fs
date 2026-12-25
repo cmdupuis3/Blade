@@ -71,7 +71,7 @@ let private deferredForm (e: IRExpr) : bool =
 
 let private keyScalar (t: IRType) : bool =
     match stripUnits t with
-    | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETBool) -> true
+    | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 | ETBool) -> true
     | IRTIdxTagged _ -> true
     | _ -> false
 
@@ -319,7 +319,7 @@ let planSortTerminal (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (s
                                      iterIRExpr (fun e -> if (try isFloat (typeOf e) with _ -> false) then hit <- true) kc.Body
                                      hit
                                  let exactInt =
-                                     (match stripUnits fb.Type with IRTScalar (ETInt64 | ETInt32) -> true | _ -> false)
+                                     (match stripUnits fb.Type with IRTScalar (ETInt64 | ETInt32 | ETNat32 | ETNat64) -> true | _ -> false)
                                      && (builtinOp kc).IsSome
                                  if not (Blade.Optimize.totalScalarOver kc.Params kc.Body && Blade.Optimize.allocFreeScalar isP kc.Body) then
                                      Error $"the fold kernel of `{fb.Name}` is not a closed allocation-free total scalar of its two parameters (it moves from `{fb.Name}` to `{sb.Name}`)"

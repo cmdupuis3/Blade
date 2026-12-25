@@ -2059,10 +2059,7 @@ let private expandModule (modules: ModuleDecl list) (decls: Located<Decl> list) 
                     { d with Value = DeclFunction { fd with WhereClause = w' } }
                 | _ -> d)
         let st = { Counter = 0; Made = Map.empty; Decls = []; SigmoidName = None }
-        let emptyStatics : StaticEnv =
-            { Values = Map.empty; Globals = Map.empty; Functions = Map.empty; Homes = Map.empty
-              CalledFunctions = ref Set.empty; ProviderRoots = Map.empty
-              Structs = Map.empty; Segments = Map.empty; Widths = Map.empty }
+        let emptyStatics : StaticEnv = emptyStaticEnv ()
         // Run rewriteExpr over every expression-bearing decl.
         let mapDecls (statics: StaticEnv) (opsEnabled: bool) (envOpt: Blade.ElabShapes.Env option) (ds: Located<Decl> list) =
             ds |> List.fold (fun acc d ->

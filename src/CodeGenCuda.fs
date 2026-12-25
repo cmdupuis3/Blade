@@ -103,7 +103,7 @@ let internal deviceParamRef (expr: IRExpr) : string option =
 /// exponent renders as the exact wrapping `blade_dev_ipow` instead
 /// (renderContractBinOp's device arm).
 let internal deviceVariableIntPow (expr: IRExpr) : bool =
-    let isInt (t: IRType) = match scalarElemOf t with Some (ETInt32 | ETInt64) -> true | _ -> false
+    let isInt (t: IRType) = match scalarElemOf t with Some (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> true | _ -> false
     let mutable hit = false
     let rec go (e: IRExpr) =
         if hit then () else
@@ -2886,6 +2886,8 @@ let private genRaggedElementwisePeel (ctx: CodeGenContext) (info: ApplyInfo) (na
     let nameMap =
         withCaptureNames EnclosingNamesWin callable.Captures nameMap0
     let bodyStr = exprToCpp nameMap callable.Body
+    // a row's length, read once above its cells
+    let (rowLenDecls, rowLens) = readBoundsOnce (callableMayWrite callable) [ $"{arrName}.lens[__g]" ]
     let code =
         [ $"{ind}// ragged elementwise map over '{arrName}' (shape-preserving; shares extents/lens/offsets)"
           $"{ind}{outElemStr}* {name}__pool = new {outElemStr}[{arrName}.offsets[{arrName}.extents[0]]];"
@@ -2917,7 +2919,8 @@ let private genRaggedElementwisePeel (ctx: CodeGenContext) (info: ApplyInfo) (na
         @ peelLengthPragma ctx info peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
         @ [ $$"""{{ind}}for (size_t __g = 0; __g < {{arrName}}.extents[0]; __g++) {"""
             $"{ind}    {name}__rows[__g] = {name}__pool + {arrName}.offsets[__g];"
-            $$"""{{ind}}    for (size_t __k = 0; __k < {{arrName}}.lens[__g]; __k++) {"""
+            yield! rowLenDecls |> List.map (fun l -> $"{ind}    {l}")
+            $$"""{{ind}}    for (size_t __k = 0; __k < {{rowLens[0]}}; __k++) {"""
             $"{ind}        const {inElemStr} {eName} = {arrName}[__g][__k];"
             $"{ind}        {name}__rows[__g][__k] = {bodyStr};"
             $$"""{{ind}}    }"""
@@ -3476,7 +3479,7 @@ let private materializeApplyOperands (ctx: CodeGenContext) (name: string) (ind: 
                 (match idxTys with
                  | [ix] ->
                      (match ix.Extent with
-                      | IRCompoundMask (IRVar (mid, mty)) ->
+                      | IRCompoundMask (IRVar (mid, mty), _) ->
                           (match Map.tryFind mid tempCtx.VarNames with
                            | Some maskName ->
                                // A mask over a COMPOUND (G128) is a `Compound<bool, R>`
@@ -3822,7 +3825,7 @@ let private planApplySegmentRun (ctx: CodeGenContext) (info: ApplyInfo) (codeGen
                     | ArrayElem at ->
                         match stripUnits at.ElemType with
                         | IRTScalar (ETFloat64 | ETInt64) -> 8I
-                        | IRTScalar (ETFloat32 | ETInt32) -> 4I
+                        | IRTScalar (ETFloat32 | ETInt32 | ETNat32) -> 4I
                         | _ -> windowRefusal "unsupported output element type"
                     | _ -> windowRefusal "requires rank-one array output"
                 if bigint n * bytes > maxBytes then windowRefusal "output allocation capacity overflows"
@@ -3877,7 +3880,7 @@ let private planApplyRank1Window (ctx: CodeGenContext) (name: string) (info: App
         let elemBytes ty =
             match stripUnits ty with
             | IRTScalar (ETFloat64 | ETInt64) -> 8I
-            | IRTScalar (ETFloat32 | ETInt32) -> 4I
+            | IRTScalar (ETFloat32 | ETInt32 | ETNat32) -> 4I
             | _ -> windowRefusal "unsupported source/output element type"
         if rLo > 0L || rHi < 0L || bigint start <> -(bigint rLo)
            || cMin <> start || bigint cMax <> bigint n - bigint rHi
@@ -4555,6 +4558,11 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
     // loop nest writes every present cell, so no zero-init is needed; the
     // dense extents/alloc lines above are unused on this path. The shared
     // idx pointer is non-owning, matching the manual-free memory model.
+    // The extents table of an output with several trailing axes: the input's own,
+    // or the loop bounds where another operand's axes are among them.
+    let outputTrailInit (at: IRArrayType) (inName: string) =
+        if (compoundOutputStride codeGen.Bindings inName).IsSome then tabulatedTrailInit (compoundOutputTrailing codeGen.Bindings)
+        else tabulatedTrailOf inName at
     match codeGen.OutputType with
     | ArrayElem at when isCompoundArrayType at ->
         let inName = codeGen.InputArrayNames |> List.tryHead |> Option.defaultValue name
@@ -4577,8 +4585,9 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
             | Some stride -> stride
             | None -> if inputIsCompoundRange then "1" else $"{inName}.trailing_stride"
         let compDecl =
-            sprintf "%snested_array_utilities::Compound<%s, %d> %s = { new %s[%s->cardinality * %s], %s, %s };"
-                ind outputElemType leadRank name outputElemType idxExpr strideExpr idxExpr strideExpr
+            sprintf "%snested_array_utilities::Compound<%s, %d%s> %s = { new %s[%s->cardinality * %s], %s, %s%s };"
+                ind outputElemType leadRank (tabulatedTrailArg (at.IndexTypes.Length - 1)) name outputElemType idxExpr strideExpr idxExpr strideExpr
+                (outputTrailInit at inName)
         // Owns the data buffer ONLY -- the idx is the input compound's
         // (or the range driver's, freed by its own registration).
         // deallocate_compound here would free an index the input still
@@ -4613,8 +4622,9 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
             if sparseMapOwnsIndex info && not inputIsSparseRange then $"nested_array_utilities::share_sparse_index({idxExpr})"
             else idxExpr
         let compDecl =
-            sprintf "%snested_array_utilities::Sparse<%s, %d> %s = { new %s[%s->cardinality * %s], %s, %s };"
-                ind outputElemType leadRank name outputElemType idxExpr strideExpr ownedIdx strideExpr
+            sprintf "%snested_array_utilities::Sparse<%s, %d%s> %s = { new %s[%s->cardinality * %s], %s, %s%s };"
+                ind outputElemType leadRank (tabulatedTrailArg (at.IndexTypes.Length - 1)) name outputElemType idxExpr strideExpr ownedIdx strideExpr
+                (outputTrailInit at inName)
         let teardown =
             if sparseMapOwnsIndex info then "deallocate_sparse"
             else "deallocate_sparse_shared_index"
@@ -4967,6 +4977,10 @@ and private genApplyCombinatorPriced (ctx: CodeGenContext) (name: string) (info:
                     at.IndexTypes
                     |> List.tryFindIndex (fun ix -> ix.Extent = extent)
                     |> Option.map (fun d -> $"{an}.extents[{d}]")))
+            // ... or the axis of an array the kernel captures (gap G670)
+            |> Option.orElseWith (fun () ->
+                resolveKernel info.Kernel |> Option.bind (fun rk ->
+                    capturedAxisCarrying rk.Callable extent |> Option.map (exprToCppCtx tempCtx)))
         | _ -> None
 
     preCode <- applyHaloExtentGuard ctx tempCtx ind info preCode

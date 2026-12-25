@@ -1,0 +1,28 @@
+// TEST: a static function and a lambda held as a value hand on an EnumIdx array's keys
+// ============================================================================
+// Gap G533. The body adds the keys up, so it needs their written values; what
+// it returns keeps its type. `pick(xs)` for the static function returned the
+// keys as plain integers, and the groups came out in the order they appear:
+// [[300, 300], [100], [200]]. The lambda held in a tuple was refused.
+// ============================================================================
+type R = EnumIdx<[100, 200, 300]>
+let xs: Array<R like Idx<4>> = [300, 100, 300, 200]
+static function pick(v) = { let s = reduce(v, (+)); if s > 0 then v else v }
+let held = lambda(v) -> { let s = reduce(v, (+)); if s > 0 then v else v }
+let t = (held, 1)
+let ys = pick(xs)
+let zs = t[0](xs)
+let ws = { let inner = lambda(v) -> { let s = reduce(v, (+)); if s > 0 then v else v }
+           inner(xs) }
+let g0 = group_keys(xs)
+let c0 = group_by(xs, g0)
+let g1 = group_keys(ys)
+let c1 = group_by(ys, g1)
+let g2 = group_keys(zs)
+let c2 = group_by(zs, g2)
+let g3 = group_keys(ws)
+let c3 = group_by(ws, g3)
+// EXPECT: c0 = [[100], [200], [300, 300]]
+// EXPECT: c1 = [[100], [200], [300, 300]]
+// EXPECT: c2 = [[100], [200], [300, 300]]
+// EXPECT: c3 = [[100], [200], [300, 300]]

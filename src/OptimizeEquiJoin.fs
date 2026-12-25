@@ -450,9 +450,9 @@ let planEquiJoin (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul
                 note "a fold over a mask over J (its bit buffer)"
                 scan host where k
                 init |> Option.iter (scan host where)
-            | IRCompoundMask m when isMaskOfJ m ->
+            | IRCompoundMask (m, _) when isMaskOfJ m ->
                 note "the compound index type of `compound(J, keep)` (its own index, built from the bits at its site)"
-            | IRCompoundMask (IRMask (IRVar (s, _), p)) when selectionOn && s = jId ->
+            | IRCompoundMask (IRMask (IRVar (s, _), p), _) when selectionOn && s = jId ->
                 // the inline selection's own compound index type
                 note "the compound index type of `compound(J, mask(J, p))` (its own index, built from the bits at its site)"
                 scan host where p

@@ -1,0 +1,25 @@
+// TEST: Nat64 Is Nat
+// Gap G825: `Nat64` and the short `Nat` are one type: no conversion stands between
+// them, and both wrap modulo 2^64.
+let a: Nat = 5
+let b: Nat64 = a
+let c: Nat = b - 7
+let both = a + b
+function twice(n: Nat64) -> Nat = n * 2
+let d = twice(a)
+function last(xs: Array<Nat like Idx<2>>) -> Nat64 = xs(1)
+let row: Array<Nat64 like Idx<2>> = [1, 18446744073709551615]
+let e = last(row)
+let over = e + 1
+let cast_a = Nat64(3) + Nat(4)
+let flat: Nat64^1 = [1, 2]
+// EXPECT: a = 5
+// EXPECT: b = 5
+// EXPECT: c = 18446744073709551614
+// EXPECT: both = 10
+// EXPECT: d = 10
+// EXPECT: row = [1, 18446744073709551615]
+// EXPECT: e = 18446744073709551615
+// EXPECT: over = 0
+// EXPECT: cast_a = 7
+// EXPECT: flat = [1, 2]

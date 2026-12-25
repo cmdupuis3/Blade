@@ -1,0 +1,34 @@
+// TEST: A Returned Tuple Computes Its Waiting Members
+// Formalism 10.2, found with gap G961: a caller receives values, so each member of a
+// returned tuple that is a waiting map is computed into storage of its own, a map of the
+// module or a member of the body's tuple, with or without `|> compute`, named once or twice.
+type A = Array<Float64 like Idx<3>>
+function f(v: Float64) -> Float64 = v * 2.0
+let a: A = [1.0, 2.0, 3.0]
+let g = method_for(a) <@> f
+let q = method_for(a) <@> lambda(x) -> x + 1.0
+let both = (g, q)
+function maps() -> (A, A) = (g, q)
+function beside() -> (A, Float64) = (g, 1.0)
+function computed() -> (A, A) = (g |> compute, q |> compute)
+function twice() -> (A, A) = (g, g)
+function of_module() -> (A, A) = both
+function swapped(b: A) -> (A, A) = { let t = (method_for(b) <@> f, method_for(b) <@> f)
+    (t[1] |> compute, t[0]) }
+function nested(b: A) -> ((A, A), A) = { let t = (method_for(b) <@> f, method_for(b) <@> f)
+    let p = t[0]
+    (t, p) }
+let r1 = maps()
+let r2 = beside()
+let r3 = computed()
+let r4 = twice()
+let r5 = of_module()
+let r6 = swapped(a)
+let r7 = nested(a)
+// EXPECT: r1 = ([2.0, 4.0, 6.0], [2.0, 3.0, 4.0])
+// EXPECT: r2 = ([2.0, 4.0, 6.0], 1.0)
+// EXPECT: r3 = ([2.0, 4.0, 6.0], [2.0, 3.0, 4.0])
+// EXPECT: r4 = ([2.0, 4.0, 6.0], [2.0, 4.0, 6.0])
+// EXPECT: r5 = ([2.0, 4.0, 6.0], [2.0, 3.0, 4.0])
+// EXPECT: r6 = ([2.0, 4.0, 6.0], [2.0, 4.0, 6.0])
+// EXPECT: r7 = (([2.0, 4.0, 6.0], [2.0, 4.0, 6.0]), [2.0, 4.0, 6.0])

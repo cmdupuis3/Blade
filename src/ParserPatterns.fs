@@ -61,6 +61,11 @@ and parseAtomicPattern (tokens: Token list) : ParseResult<Pattern> =
     | Some (TokInt v) ->
         success (mkPat (headSpan tokens) (PatLit (LitInt v))) (advance tokens)
 
+    | Some (TokWideInt v) ->
+        let pat = mkPat (headSpan tokens) (PatLit (LitInt (int64 v)))
+        WideIntLiterals.record pat.Span
+        success pat (advance tokens)
+
     | Some (TokBool v) ->
         success (mkPat (headSpan tokens) (PatLit (LitBool v))) (advance tokens)
 

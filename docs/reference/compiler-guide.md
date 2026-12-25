@@ -88,6 +88,8 @@ Every pass follows one pattern:
 
 Use the shared proofs: `scheduleMayWriteIn` and `aliasWriteClosure` for "nothing writes",
 `storedArrayProof` for "stored", `IRTotality` for "cannot fail". Do not write a local approximation. A
+declared literal extent does not prove how many cells an array has: `OptimizeStorage.builtToType` does. A
+co-iteration can fail on its lengths (BL8011) whatever its kernel does: ask `OptimizeStorage.coIterationAgrees`. A
 plan that needs separate storage must not assume that a call result, or a computed `if` or block value,
 is new: `OptimizePrivateMemo.isProvedFreshOperandIn` is the proof of that, and
 `OptimizePlans.BorrowJudgmentFacts` publishes what the borrow check found.
@@ -122,6 +124,9 @@ There are three kinds (`Diagnostics.Codes.kindOf`, `src/Failure.fs`):
   `StackGuard.abstainOnInternal` and says why that is right.
 - An exception out of lowering is reported by `Lowering.funnelDiagnostic`. A failed build or run is a
   `Build.BuildFailure`: decide by its case, never by its text.
+- A driver hands a refusal on as a `Diagnostics.DriverFailure`: the diagnostics with their text. A session
+  (`blade repl`, `ide serve`) turns every exception of an evaluation into the diagnostic it carries, with the
+  lane and the place; an internal failure is shown as BL9001, never taken for "no compiled lane".
 - Codes are pinned by tests. Changing a code or message means changing the pins in the same change. A new
   code needs an entry in `protocol/data/diagnostics.json`.
 

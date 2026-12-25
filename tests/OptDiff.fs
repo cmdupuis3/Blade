@@ -273,9 +273,14 @@ let private startWorker (licensed: bool) (slice: Slice) (categories: string list
         psi.ArgumentList.Add a
     psi.RedirectStandardInput <- true
     psi.RedirectStandardOutput <- true
+    // through this process's stderr, which is watched for `internal:` lines
+    psi.RedirectStandardError <- true
     psi.UseShellExecute <- false
     psi.CreateNoWindow <- true
-    Blade.Nullness.startProcess psi
+    let w = Blade.Nullness.startProcess psi
+    w.ErrorDataReceived.Add(fun e -> match e.Data with null -> () | line -> eprintfn "%s" line)
+    w.BeginErrorReadLine()
+    w
 
 /// Phase 1 over `jobs` workers: per program, its variants, or why there are none.
 let private emitInWorkers (licensed: bool) (slice: Slice) (categories: string list) (includeMultiFile: bool)
@@ -356,6 +361,7 @@ let private emitInWorkers (licensed: bool) (slice: Slice) (categories: string li
                 lock gate (fun () -> startFailure.Value <- Some why)
             (try w.StandardInput.Close() with :? IOException -> ())
             if not (w.WaitForExit 10000) then (try w.Kill true with _ -> ())
+            else w.WaitForExit()   // and its stderr read to the end
     let threads =
         [ for _ in 1 .. jobs do
             let t = System.Threading.Thread(lane)

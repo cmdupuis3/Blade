@@ -1,11 +1,11 @@
 // TEST: A Functor-Map Wrapper Over Generic Bool Cells Is Refused (rejects)
-// ERROR: BL3001 @ 9:1
-// ERROR-CONTAINS: (a `<$>` wrapper, given each cell)
+// ERROR: BL3001 @ 10:30
+// ERROR-CONTAINS: `*` meets a Bool value (a generic function instantiated at a non-numeric type)
 // ============================================================================
-// R11: `twice(1.0)` decided the wrapper's parameter (a float); `<$>` hands
-// it each cell of a map over outer's generic array, instantiated at Bool --
-// accepted on base, the cells converted. The wrapper slot carries no source
-// location of its own: refused at the enclosing declaration.
+// R11: `<$>` hands `twice` each cell of a map over outer's generic array,
+// instantiated at Bool -- once accepted, the cells converted. Since G538 the
+// wrapper is its own instance (`twice(1.0)` decides nothing for it), so the
+// instance's arithmetic is refused, as a nested `function`'s is.
 // ============================================================================
 function outer(b) = {
     let twice = lambda(x) -> x * 2.0

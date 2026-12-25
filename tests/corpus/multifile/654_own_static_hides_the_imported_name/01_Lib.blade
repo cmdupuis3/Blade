@@ -1,0 +1,8 @@
+// TEST: a module's own function or let static hides an imported name everywhere in it
+// MODULE: Lib
+// Gap G737 (c) (formalism 15.4). The module's own `let static ks` read as Lib's 3,
+// with no word; a `replicate` count ran Lib's `f`; an own `function g` was BL9002.
+module Lib
+let static ks = 3
+static function f(n: Int64) -> Int64 = n + 1
+function g(x) = x + 1.0

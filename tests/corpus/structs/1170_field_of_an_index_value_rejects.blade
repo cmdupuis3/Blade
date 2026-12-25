@@ -1,0 +1,6 @@
+// TEST: A field read of an index value (rejects)
+// ERROR: BL3018
+// ERROR-CONTAINS: `.foo` reads a field
+// It was refused for the type the read fell back to (BL3020), not for the read.
+type I = Idx<3>
+let r = method_for(range<I>) <@> lambda(i) -> i.foo |> compute

@@ -1,0 +1,42 @@
+// TEST: arrays something still names are not freed after a rebinding or a return
+// Controls of gaps G980 and G981: a returned name that was rebound to the caller's array, a packed array read after the
+// name it came from was rebound, a member stored where it outlives the call, and a packed parameter handed back.
+type I = Idx<4>
+type V = Array<Float64 like I>
+type S = Array<Float64 like SymIdx<2, 4>>
+struct Box { v: V, s: Float64 }
+let a: V = [1.0, 2.0, 3.0, 4.0]
+function sym(k: Float64) -> S = method_for(a, a) <@> lambda(x, y) where comm(x, y) -> x * y + k |> compute
+function same(m: S) -> S = m
+function fresh(u: V) -> V = u * 0.5 + 1.0
+function handed(u: V, k: Float64) -> V = {
+    let mut w: V = [k, k, k, k]
+    w = u
+    w
+}
+function borrowed(k: Float64) -> Float64 = {
+    let u = fresh(a)
+    let z = handed(u, k)
+    let more = fresh(z)
+    reduce(z, (+)) + reduce(u, (+)) + reduce(more, (+))
+}
+function packed(k: Float64) -> Float64 = {
+    let m = sym(k)
+    let p = same(m)
+    let mut w = sym(k + 1.0)
+    let old = w(1, 2)
+    w = sym(k + 2.0)
+    p(1, 1) + m(2, 3) + old + w(0, 0)
+}
+function boxed(k: Float64) = Box { v = fresh(a), s = k }
+function kept(k: Float64) -> V = {
+    let b = boxed(k)
+    let first = reduce(b.v, (+))
+    if first > 0.0 then b.v else a
+}
+let h = borrowed(3.0)
+let p = packed(1.0)
+let v = reduce(kept(2.0), (+))
+// EXPECT: h = 26.5
+// EXPECT: p = 30.0
+// EXPECT: v = 9.0

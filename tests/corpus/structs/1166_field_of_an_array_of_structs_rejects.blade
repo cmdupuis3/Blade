@@ -1,0 +1,7 @@
+// TEST: A field read of an array of structs (rejects)
+// ERROR: BL3018
+// ERROR-CONTAINS: method_for(a) <@> lambda(p) -> p.x
+// The message names the two spellings that read the cells.
+struct P { x: Float64 }
+let ps = [P { x = 1.0 }, P { x = 2.0 }]
+let r = ps.x

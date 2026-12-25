@@ -1,0 +1,5 @@
+// TEST: A field read of a generic parameter called with a number (rejects)
+// ERROR: BL3024
+// The declaration is at fault, whatever the call hands it: it must name its struct.
+function h(v) = v.foo
+let r = h(3)

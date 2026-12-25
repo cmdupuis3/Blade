@@ -587,7 +587,7 @@ let bandwidthWeight (n: Poly) (elem: IRType) : int64 * string =
     let bytes =
         match stripUnits elem with
         | IRTScalar (ETFloat64 | ETInt64) -> Some 8L
-        | IRTScalar (ETFloat32 | ETInt32) -> Some 4L
+        | IRTScalar (ETFloat32 | ETInt32 | ETNat32) -> Some 4L
         | _ -> None
     match Poly.tryConst n, bytes with
     | Some cells, Some b when Checked.(*) cells b > cacheBudgetBytes ->

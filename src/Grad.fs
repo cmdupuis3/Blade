@@ -45,7 +45,8 @@
 ///   - `for k in lo..hi { ... }` to any nesting depth (int bounds,
 ///     non-differentiable); the ADJOINT loop runs in the SAME direction,
 ///     exact for the accumulation subset
-///   - scalar arithmetic + - * / (and `^` by an int literal), unary minus
+///   - scalar arithmetic + - * / % (and `^` by an int literal), unary minus;
+///     a float `a % b` is a - q * b with q constant between its jumps
 ///   - math intrinsics (exp/log/sqrt/trig/hyperbolic; floor/ceil have zero
 ///     derivative). lgamma differentiates to digamma, which makes the
 ///     gamma/beta/poisson log-likelihoods AD-able. NOT digamma itself: its
@@ -423,12 +424,17 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
         prep.Classes |> List.choose (fun (p, c) ->
             match c with DiffScalar -> Some p.Name | _ -> None)
     checkLoopDiscipline fname ctx stmts |> Result.bind (fun () ->
-    checkWriteAfterRead fname ctx stmts |> Result.bind (fun () ->
     // full static dims per named array (what the body can read, then its
     // locals in order) -- the C6 reverse rules size cotangent buffers and
     // reindexing loops off this env
     let dimsEnv = dimsOfStmts fname ctx prep.ReadableDims stmts
-    analyze fname ctx dimsEnv prep.DiffParams (Set.union prep.ArrayParams prep.ReadableArrays) stmts finalE |> Result.bind (fun (diff, arrays) ->
+    let analyzed = analyze fname ctx dimsEnv prep.DiffParams (Set.union prep.ArrayParams prep.ReadableArrays) stmts finalE
+    let readOnce =
+        match analyzed with
+        | Ok (diff, _) -> fun (n: string) -> isSubscriptLet n && not (Set.contains n diff)
+        | Error _ -> fun _ -> false
+    checkWriteAfterRead fname ctx readOnce stmts |> Result.bind (fun () ->
+    analyzed |> Result.bind (fun (diff, arrays) ->
     checkNoScalarOverwrite fname diff stmts |> Result.bind (fun () ->
     let rc = { Fname = fname; Ctx = ctx; Diff = diff; Arrays = arrays; Known = prep.Known
                ArrayIdxTys = prep.ArrayIdxTys; LoopBindings = Map.empty; Dims = dimsEnv
@@ -596,7 +602,7 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
     let rec scalarParamTy (t: TypeExpr) =
         match resolveTy ctx t with
         | TyFloat64 | TyFloat32 | TyInt64 | TyInt32 | TyBool -> true
-        | TyNamed (("Float64" | "Float32" | "Int64" | "Int32"), _) -> true
+        | TyNamed (("Float64" | "Float32" | "Int64" | "Int32" | "Nat" | "Nat32" | "Nat64"), _) -> true
         | TyBounded (b, _, _) -> scalarParamTy b
         | _ -> false
     let scalarParams =

@@ -1,0 +1,65 @@
+// TEST: Memfree Returned Tuples Under A Name Are Freed
+// Gap G963: a function that names the tuple or struct it returns, builds it by a
+// computed join, or hands on the one a call made, returns arrays its caller owns,
+// as `(a, b)` written in place does.
+type Trips = Idx<40>
+type J = Idx<4>
+type A = Array<Float64 like J>
+let w: A = [4.0, 1.0, 3.0, 2.0]
+struct Pair { left: A, right: A }
+struct Tagged { cells: A, weight: Float64 }
+function doubled(a: Float64) -> Float64 = a * 2.0
+function raised(a: Float64) -> Float64 = a + 1.0
+function counted(n: Int64) = Float64(0..n) |> compute
+function kept(x: A) -> (A, A) = { let t = (x * 2.0, x + 1.0)
+    t }
+function second_name(x: A) = { let t = (x * 3.0, x + 3.0); let u = t; u }
+function read_first(x: A, k: Int64) = {
+    let t = (x * 2.0, x + 1.0, Float64(k))
+    let s = t[0](1) + t[2]
+    (t[1], s)
+}
+function read_between(x: A) = { let t = (x * 2.0, x + 5.0); let s = t[0](3); let q = x * s |> compute; let f = reduce(q, (+)); t }
+function apart(x: A) = { let (a, b) = (x + 6.0, x + 7.0); let c = a(0) + b(0); (b, a, c) }
+function paired(x: A) = { let p = Pair{left = x * 2.0 |> compute, right = x + 1.0 |> compute}; p }
+function field_read(x: A) = { let p = Pair{left = x * 2.0 |> compute, right = x + 1.0 |> compute}; Tagged{cells = p.right, weight = p.left(0)} }
+function joined(x: A) = (method_for(x) <@> doubled) <&!> (method_for(x) <@> raised) |> compute
+function joined_three(x: A) = (method_for(x) <@> doubled) <&!> (method_for(x) <@> raised) <&!> (method_for(x) <@> doubled) |> compute
+function named_join(x: A) = { let j = (method_for(x) <@> doubled) <&!> (method_for(x) <@> raised) |> compute; j }
+function from_names(x: A) = { let m1 = method_for(x) <@> doubled; let m2 = method_for(x) <@> raised; (m1 <&!> m2) |> compute }
+function soft_join(x: A) = (method_for(x) <@> doubled) <&> (method_for(x) <@> raised) |> compute
+function join_read(x: A) = { let (a, b) = (method_for(x) <@> doubled) <&!> (method_for(x) <@> raised) |> compute; let s = a(0) + b(0); (b, s) }
+function handed_on(x: A) = kept(x + 1.0)
+function swapped(x: A) = { let (a, b) = kept(x + 0.0); (b, a) }
+function some_lengths(n: Int64) = { let c = counted(n); (method_for(c) <@> doubled) <&!> (method_for(c) <@> raised) |> compute }
+function named_lengths(n: Int64) = { let t = (counted(n), counted(n + 1)); t }
+function lengths_on(n: Int64) = { let (a, b) = some_lengths(n); (b, a) }
+function trip(k: Int64) -> Float64 = {
+    let (a, b) = kept(w)
+    let (c, d) = second_name(w)
+    let (e, f) = read_first(w, k)
+    let (g, h) = read_between(w)
+    let (i, j, l) = apart(w)
+    let p = paired(w)
+    let q = field_read(w)
+    let (m, n) = joined(w)
+    let (o1, o2, o3) = joined_three(w)
+    let (r, s) = named_join(w)
+    let (t, u) = from_names(w)
+    let (t1, u1) = soft_join(w)
+    let (v, x) = join_read(w)
+    let (y, z) = handed_on(w)
+    let (a2, b2) = swapped(w)
+    let (c2, d2) = some_lengths(3)
+    let (e2, f2) = named_lengths(3)
+    let (g2, h2) = lengths_on(3)
+    let one = a(0) + b(1) + c(0) + d(1) + e(0) + f + g(0) + h(1) + i(0) + j(1) + l
+    let two = p.left(0) + p.right(1) + q.cells(0) + q.weight + m(0) + n(1) + o1(0) + o2(1) + o3(2)
+    let three = r(0) + s(1) + t(0) + u(1) + t1(0) + u1(1) + v(0) + x + y(0) + z(1) + a2(0) + b2(1)
+    one + two + three + c2(2) + d2(2) + e2(2) + f2(3) + g2(0) + h2(1)
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let first = trip(0)
+let total = reduce(cells, (+))
+// EXPECT: first = 218.0
+// EXPECT: total = 9500.0

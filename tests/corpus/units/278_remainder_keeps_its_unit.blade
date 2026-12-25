@@ -1,0 +1,21 @@
+// TEST: A Remainder Is In Its Left Operand's Unit
+// G840: `%` had the unit rule of `/`, so 7500 m % 2 km was 1 labelled meter / km.
+Unit meter
+Unit km = 1000 * meter
+let d: Int64<meter> = 7500
+let h: Int64<km> = 2
+let r = d % h
+let i: Int64<km> = 7
+let four: Int64<km> = 4
+let j: Int64<meter> = i % four
+let xs: Array<Int64<meter> like Idx<2>> = [7500, 3000]
+let cells = method_for(xs) <@> lambda(x) -> x % h |> compute
+let static sd: Int64<meter> = 7500
+let static sh: Int64<km> = 2
+let static s = sd % sh
+let back: Int64<meter> = r + d
+// EXPECT: r = 1500
+// EXPECT: j = 3000
+// EXPECT: cells = [1500, 1000]
+// EXPECT: s = 1500
+// EXPECT: back = 9000

@@ -1,0 +1,17 @@
+// TEST: a generic function hands its parameter on to a Tuple<N> parameter
+// ============================================================================
+// Gap G545 (a): the argument was not settled when the call of `f` was judged,
+// so its component read had no type: BL9002 through `g` and `h`, BL3024
+// through a lambda in a block.
+// ============================================================================
+function f(p: Tuple<2>) = p[1]
+function g(a) = f(a)
+let h = lambda(p) -> f(p)
+let x = g((1, 2.5))
+let y = h((2.5, 1))
+let z = { let q = lambda(p) -> f(p); q((1, 7)) }
+let w = method_for(zip([1, 2], [2.5, 3.5])) <@> lambda(a, b) -> g((a, b)) |> compute
+// EXPECT: x = 2.5
+// EXPECT: y = 1
+// EXPECT: z = 7
+// EXPECT: w = [2.5, 3.5]

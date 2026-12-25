@@ -1,0 +1,14 @@
+// TEST: A Generic Inside A Function Whose Parameter States A Length (aborts)
+// Gap G560: the instance of the nested generic `h` is compared too.
+// ABORT: BL8011
+// ABORT: extent mismatch: parameter 'v' of h is declared with length 3 on axis 1, and the array it is given has another length
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 250.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+let g3: V3 = [7.0, 8.0, 9.0]
+function f(k: Float64) -> Float64 = {
+    function h(w: T^1, v: V3) -> T^0 = w(0) * k + v(2)
+    h(g3, d)
+}
+let r = f(1.0)

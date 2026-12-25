@@ -49,6 +49,12 @@ let runInstanceGuardEmissionTests () : BlockResult =
           header + "function g(m: T^1, k: Nat<L>) = m(k)\nlet r = method_for(range<L>) <@> lambda(i) -> g(A, i)\nlet t = reduce(r, (+))\n"
           "a Nat<_> parameter read is not proven: guarded", true,
           header + "function g(m: T^1, k: Nat<_>) = m(k)\nlet r = method_for(range<L>) <@> lambda(i) -> g(A, i)\nlet t = reduce(r, (+))\n"
+          "a generic subscript (i: S) fed by the axis's own index is proven: no guard (G788)", false,
+          "type L = Idx<4>\nlet a: Array<Float64 like L> = [1.0, 2.0, 3.0, 4.0]\nfunction at(m: T^1, i: S) -> T^0 = m(i)\nlet r = method_for(range<L>) <@> lambda(i) -> at(a, i) |> compute"
+          "a generic subscript into a captured array over the same axis: no guard (G788)", false,
+          "type L = Idx<4>\nlet a: Array<Float64 like L> = [1.0, 2.0, 3.0, 4.0]\nfunction here(i: S) = a(i)\nlet r = method_for(range<L>) <@> lambda(i) -> here(i) |> compute"
+          "a generic subscript handed an Int64 is guarded", true,
+          "type L = Idx<4>\nlet a: Array<Float64 like L> = [1.0, 2.0, 3.0, 4.0]\nfunction at(m: T^1, i: S) -> T^0 = m(i)\nlet k: Int64 = 2\nlet r = at(a, k)"
           "a forwarded T^1 read at a named axis is guarded", true,
           header + "function g(m: T^1, k: Int64) = m(k)\nfunction h(m: T^1, k: Int64) = g(m, k)\nlet s = h(A, 1)\n" ]
     for (name, wantGuard, src) in cases do
@@ -127,6 +133,25 @@ let runInstanceGuardEmissionTests () : BlockResult =
     match Blade.Tests.Functions.cppOf "anon_sparse_guard" sparseSrc with
     | Ok cpp -> check sparseName (cpp.Contains anonGuard) "no guard in the C++ emission"
     | Error e -> check sparseName false e
+    // A key of untagged integers for two axes draws ONE warning, not one a
+    // coordinate (G1003; a corpus WARN pin does not count).
+    let domain =
+        "type Pass = Idx<3>\ntype Position = Idx<7>\n"
+        + "static struct Cells { p: Nat<Pass>, k: Nat<Position> } where k >= 2 * p\n"
+        + "let t = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * 10 + Int64(k) |> compute\n"
+        + "let a: Int64 = 1\nlet b: Int64 = 2\nlet g = (a, b)\n"
+    let keyCases =
+        [ "an untagged written key warns once (G1003)", 1, "let z = t((a, b))\n"
+          "an untagged tuple value as a key warns once (G1003)", 1, "let z = t(g)\n"
+          "a tagged key does not warn (G1003)", 0, "let z = t(((a : Pass), (b : Position)))\n"
+          "a key with one untagged coordinate does not warn (G1003)", 0, "let z = t(((a : Pass), b))\n" ]
+    for (name, wanted, read) in keyCases do
+        match Blade.Parser.parseProgram (domain + read) |> Result.mapError string
+              |> Result.bind (Blade.TypeCheck.typeCheck >> Result.mapError string) with
+        | Ok (_, _, warnings) ->
+            let n = warnings |> List.filter (fun (w: string) -> w.Contains "this key") |> List.length
+            check name (n = wanted) $"{n} key warnings, wanted {wanted}"
+        | Error e -> check name false e
     { Block = "Array-Instance Subscript Guards"
       Passed = passed
       Failed = failed

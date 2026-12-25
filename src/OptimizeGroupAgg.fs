@@ -265,7 +265,7 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
     let scalarOf (t: IRType) : ElemType option = IRTotality.scalarElem (stripUnits t)
     let elemName (e: ElemType) =
         match e with
-        | ETInt64 -> "Int64" | ETInt32 -> "Int32" | ETFloat64 -> "Float64" | ETFloat32 -> "Float32"
+        | ETInt64 -> "Int64" | ETInt32 -> "Int32" | ETNat32 -> "Nat32" | ETNat64 -> "Nat64" | ETFloat64 -> "Float64" | ETFloat32 -> "Float32"
         | ETComplex64 -> "Complex64" | ETComplex128 -> "Complex128" | ETBool -> "Bool"
         | ETString -> "String" | ETUnit -> "Unit"
     let builtinOp (c: IRCallable) : IRBinOp option =

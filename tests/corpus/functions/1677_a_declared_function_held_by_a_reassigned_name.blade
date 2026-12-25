@@ -1,0 +1,49 @@
+// TEST: a name bound to a declared function and assigned another one
+// ============================================================================
+// Gap G944: `g` was emitted as the function itself, so the assignment did not
+// compile (BL9002). Found with it: a kernel slot took the function the name held
+// FIRST, for lambdas too (`reduce(xs, op)` subtracted below).
+// ============================================================================
+function dbl(v) = v * 2.0
+function sq(v) = v * v
+function cube(v: Float64) = v * v * v
+let xs = Float64([3.0, 4.0])
+let mut g = dbl
+let a1 = g(Float64(3.0))
+g = sq
+let a2 = g(Float64(3.0))
+let mut h: (Float64) -> Float64 = dbl
+h = cube
+let a3 = h(2.0)
+function inside(x: Float64) = { let mut k = dbl; k = cube; k(x) }
+let a4 = inside(2.0)
+let first = dbl
+first = cube
+let a5 = first(2.0)
+// in a kernel slot the name is what it holds
+let b1 = method_for(xs) <@> g |> compute
+let mut op = lambda(a: Float64, b: Float64) -> a - b
+op = lambda(a: Float64, b: Float64) -> a * b
+let b2 = reduce(xs, op)
+let mut key = lambda(a: Float64) -> a
+key = lambda(a: Float64) -> 0.0 - a
+let b3 = sort(xs, key)
+let b4 = (object_for(key) >>@ object_for(lambda(x) -> x * 2.0)) <@> xs |> compute
+let b5 = key <$> (method_for(xs) <@> lambda(x) -> x + 1.0) |> compute
+let mut keep = lambda(a: Float64) -> a > 3.5
+keep = lambda(a: Float64) -> a < 3.5
+let some = compound(xs, mask(xs, keep))
+let b6 = reduce(some, (+))
+let b7 = method_for(xs, xs) <@> reynolds(op) |> compute
+// EXPECT: a1 = 6.0
+// EXPECT: a2 = 9.0
+// EXPECT: a3 = 8.0
+// EXPECT: a4 = 8.0
+// EXPECT: a5 = 8.0
+// EXPECT: b1 = [9.0, 16.0]
+// EXPECT: b2 = 12.0
+// EXPECT: b3 = [4.0, 3.0]
+// EXPECT: b4 = [-6.0, -8.0]
+// EXPECT: b5 = [-4.0, -5.0]
+// EXPECT: b6 = 3.0
+// EXPECT: b7 = [[18.0, 24.0], [24.0, 32.0]]

@@ -1,0 +1,7 @@
+// TEST: a static call whose run-time argument the parameter does not take (rejects)
+// Gap G864: the call is judged as the call it is, though its body reads only the rank.
+// ERROR: BL3001
+// ERROR-CONTAINS: argument 1 of 'g': type mismatch
+static function g(x: T^2) -> Int64 = rank(x)
+let ys: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let static q = g(ys)

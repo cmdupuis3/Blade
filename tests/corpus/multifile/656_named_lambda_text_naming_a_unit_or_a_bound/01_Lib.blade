@@ -1,0 +1,24 @@
+// TEST: an importer's kernels take their own instance of a lambda that names a unit, a type or a let rec
+// MODULE: Lib
+// Gap G730. The text of such a lambda is not carried into an importer (a unit, a
+// type variable, a bounded type, a constrained struct, a `let rec` has no name
+// there), and the importer kept to the lambda's one type: `method_for(ns) <@>
+// Lib.st` was BL3001. The importer instantiates the declaration instead (G538).
+module Lib
+Unit m
+type Pos = Float64<min=0.0>
+type I = Idx<3>
+struct S { a: Float64 } where a > 0.0
+let op = lambda(x, y) -> { let s: Pos = x + y; s }
+let um = lambda(x) -> { let q = 2.0 : m; x * q }
+let sq = lambda(v: T^1) -> reduce(v, (+))
+let st = lambda(x) -> { let s = S { a = 1.0 }; if s.a > 0.0 then x + x else x }
+let ax = lambda(x) -> { let a: Array<Float64 like I> = [1.0, 2.0, 3.0]; if reduce(a, (+)) > 0.0 then x + x else x }
+let rc = lambda(x) -> {
+    let rec y: Array<Float64 like Idx<3>> =
+        match y with
+        | zero -> zero
+        | zero :: s -> zero :: 1.0
+        | prefix :: k -> prefix :: prefix(k - 1) * 2.0
+    if y(2) > 3.0 then x + x else x
+}

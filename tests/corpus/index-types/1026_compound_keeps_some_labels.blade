@@ -1,0 +1,27 @@
+// TEST: A Compound That Keeps Some Labels, One Axis And Two
+// Gap G753: with labels 3, 1, 2 the kept label 3 was out of the key set. A rank-2 mask gives
+// each coordinate its own axis: labels in the first, positions in the second.
+type R = EnumIdx<[3, 1, 2]>
+type I = Idx<2>
+let v: Array<Int64 like R> = [10, 20, 40]
+let m = mask(v, lambda(x) -> x != 20)
+let B = compound(v, m)
+let three = B(3)
+let two = B(2)
+let w: Array<Int64 like R, I> = [[10, 0], [20, 21], [40, 41]]
+let mw = mask(w, lambda(x) -> x > 0)
+let C = compound(w, mw)
+let c30 = C(3, 0)
+let k: Int64 = 2
+let c21 = C(k, 1)
+let cells = method_for(range<CompoundIdx<mw>>) <@> lambda(r, i) -> w(r, i) |> compute
+let labels = method_for(range<CompoundIdx<mw>>) <@> lambda(r, i) -> Int64(r) * 10 + Int64(i) |> compute
+function next(r: Nat<R>, i: Nat<I>) = w(r, i) + 1
+let named = method_for(range<CompoundIdx<mw>>) <@> next |> compute
+// EXPECT: three = 10
+// EXPECT: two = 40
+// EXPECT: c30 = 10
+// EXPECT: c21 = 41
+// EXPECT: cells = [10, 20, 21, 40, 41]
+// EXPECT: labels = [30, 10, 11, 20, 21]
+// EXPECT: named = [11, 21, 22, 41, 42]

@@ -33,7 +33,7 @@ let named = method_for(range<P>) <@> lambda(i) -> { let j = i; let k = j; x(k) *
 // EXPECT: named = [3.0, 5.0]
 let moved = method_for(range<P>) <@> lambda(i) -> { let mut j = i; x(j) } |> compute
 // EXPECT: moved = [1.5, 2.5]
-let captured = method_for(range<P>) <@> lambda(i) -> { let h = lambda(c) -> c * x(i); h(2.0) } |> compute
+let captured = method_for(range<P>) <@> lambda(i) -> { let h = lambda(c) -> c * x(i); h(Float64(2.0)) } |> compute
 // EXPECT: captured = [3.0, 5.0]
 // the larger of the two cells: 1.5 only where both labels are "a"
 let chosen = method_for(range<P>, range<P>) <@> lambda(i, j) -> x(if x(i) > x(j) then i else j) |> compute

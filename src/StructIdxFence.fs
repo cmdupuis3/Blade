@@ -89,9 +89,9 @@ let rec typeExprLabel (ty: TypeExpr) : string =
 let rec private isIntFieldType (ty: TypeExpr) : bool =
     match ty with
     | TyInt32 | TyInt64 -> true
-    // `Nat` is an integer field whose box must not go negative (the fence
+    // `Nat` (Nat32, Nat64) is an integer field whose box must not go negative (the fence
     // checks the folded lower bound); the enumeration reading is the same.
-    | TyNamed (("Int" | "Int32" | "Int64" | "Nat"), _) -> true
+    | TyNamed (("Int" | "Int32" | "Int64" | "Nat" | "Nat32" | "Nat64"), _) -> true
     | TyBounded (b, _, _) -> isIntFieldType b
     | TyConstrained (inner, _) -> isIntFieldType inner
     | _ -> false
@@ -125,13 +125,13 @@ let private fieldBox (env: StaticEnv) (sname: string) (f: FieldDecl) : Result<Fi
         // `Ast.fieldBoxBounds` hands back a HALF-OPEN pair whichever
         // spelling was written (`max=b` becomes `b + 1`); subtracting one
         // from the folded exclusive endpoint is the inclusive normalization.
-        let isNat = (match f.Type with TyNamed ("Nat", _) -> true | _ -> false)
+        let isNat = (match f.Type with TyNamed (("Nat" | "Nat32" | "Nat64"), _) -> true | _ -> false)
         match fieldBoxBounds f with
         | Some loE, Some hiExclE ->
             foldBound env sname f.Name "min" loE |> Result.bind (fun lo ->
             foldBound env sname f.Name "max" hiExclE |> Result.bind (fun hiExcl ->
                 if isNat && lo < 0L then
-                    Error $"struct {sname}, field '{f.Name}': a Nat field's box cannot start below 0 (min folded to {lo})"
+                    Error $"struct {sname}, field '{f.Name}': the box of an unsigned field cannot start below 0 (min folded to {lo})"
                 else Ok { Field = f.Name; Lo = lo; Hi = hiExcl - 1L }))
         | _ ->
             Error ($"struct {sname}, field '{f.Name}': unbounded field -- an index-eligible struct needs a static min and max")

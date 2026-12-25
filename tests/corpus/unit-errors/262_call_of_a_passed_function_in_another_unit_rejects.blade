@@ -1,0 +1,10 @@
+// TEST: A Function Passed To Another Keeps Its Units (rejects)
+// ERROR: BL3006
+// Gap G1054: `ap(dbl, q)` was a bare number, which the annotation took.
+Unit meters
+Unit seconds
+function dbl(v) = v * 2.0
+function ap(f: (T) -> T, x: T) = f(x)
+let q: Float64<meters> = 3.0
+let r = ap(dbl, q)
+let s: Float64<seconds> = r

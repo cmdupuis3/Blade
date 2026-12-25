@@ -344,10 +344,16 @@ let renderUnaryOpTyped (op: IRUnaryOp) (operandTy: IRType) (inner: string) : str
         // else a BL8014 panic (blade_rt::f2i; docs/formalism.md section 2.4).
         // A bare static_cast is UB on NaN / out-of-range (x86 answers the
         // INT_MIN sentinel) where the interpreter used to saturate.
-        | IRCast ((ETInt64 | ETInt32) as et, loc), Some (ETFloat64 | ETFloat32) ->
+        | IRCast ((ETInt64 | ETInt32 | ETNat32 | ETNat64) as et, loc), Some (ETFloat64 | ETFloat32) ->
             // The cast's source position rides into the panic's `--> file:line`.
             let at = panicSpanArgs loc.Span
-            (if et = ETInt64 then $"blade_rt::f2i64({inner}, {at})" else $"blade_rt::f2i32({inner}, {at})")
+            (match et with
+             | ETInt64 -> $"blade_rt::f2i64({inner}, {at})"
+             | ETNat32 -> $"blade_rt::f2in32({inner}, {at})"
+             | ETNat64 -> $"blade_rt::f2in64({inner}, {at})"
+             | _ -> $"blade_rt::f2i32({inner}, {at})")
+        // the magnitude of an unsigned value is the value (std::abs has no overload)
+        | IRMath "abs", Some (ETNat32 | ETNat64) -> $"({inner})"
         // Int64 -> Float64 in a closed-form domain's cell code: the exact
         // split (blade_arith::i64_to_f64), which vectorizes on AVX2 (bench gap
         // G30). Elsewhere the plain static_cast below -- the same double (see
@@ -392,12 +398,12 @@ let coerceComplexOperand (resultElem: ElemType) (operandElem: ElemType) (rendere
         match operandElem with
         | ETComplex128 | ETFloat64 -> rendered
         | ETComplex64 -> $"{(complexCppTypeName ETComplex128)}({rendered})"
-        | ETFloat32 | ETInt64 | ETInt32 -> $"(double)({rendered})"
+        | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64 -> $"(double)({rendered})"
         | _ -> rendered
     | ETComplex64 ->
         match operandElem with
         | ETComplex64 | ETFloat32 -> rendered
-        | ETInt64 | ETInt32 -> $"(float)({rendered})"
+        | ETInt64 | ETInt32 | ETNat32 | ETNat64 -> $"(float)({rendered})"
         | _ -> rendered
     | _ -> rendered
 
@@ -432,6 +438,7 @@ let emitBinOpWithComplexCoercion
 let private intLiteralOf (e: IRExpr) : int64 option =
     match e with
     | IRLit (IRLitInt n) -> Some n
+    | IRUnaryOp (IRCast ((ETNat32 | ETNat64), _), IRLit (IRLitInt n)) when n >= 0L -> Some n
     | NegIntLit n -> Some (0L - n)
     | _ -> None
 
@@ -461,10 +468,10 @@ let private intLiteralOf (e: IRExpr) : int64 option =
 /// None = the caller's ordinary rendering. The CUDA device dialect keeps the
 /// old `pow(l, r)` / infix spelling: device bodies cannot reach blade_rt or
 /// blade_libm (host-only).
-/// Which operand of a binop is a bare integer literal that ADAPTS to an Int32
-/// partner (IR.typeOf's literal rule, formalism 2.4: "`i32 + 1` is Int32"):
-/// (left adapts, right adapts). Such a literal renders as a plain `int`
-/// (int32LiteralToCpp) and the operation takes the 32-bit helpers, so the
+/// Which operand of a binop is a bare integer literal that ADAPTS to an Int32 or
+/// Nat32 partner (IR.typeOf's literal rule, formalism 2.4: "`i32 + 1` is Int32"):
+/// (left adapts, right adapts). Such a literal renders as a plain `int` or
+/// `unsigned` (adaptedLiteralToCpp) and the operation takes the 32-bit helpers, so the
 /// C++ lane wraps and compares at 32 bits on every data model (an `L`
 /// literal is 64-bit on LP64 and would widen `x + 1L > x`).
 let int32AdaptedLiterals (inferTy: IRExpr -> IRType) (l: IRExpr) (r: IRExpr) : bool * bool =
@@ -472,12 +479,18 @@ let int32AdaptedLiterals (inferTy: IRExpr -> IRType) (l: IRExpr) (r: IRExpr) : b
     match l, r with
     | IRLit (IRLitInt n), _ when fitsInt32 n && isI32 r -> (true, false)
     | _, IRLit (IRLitInt n) when fitsInt32 n && isI32 l -> (false, true)
+    | IRLit (IRLitInt n), _ when fitsNat32 n && scalarElemOf (inferTy r) = Some ETNat32 -> (true, false)
+    | _, IRLit (IRLitInt n) when fitsNat32 n && scalarElemOf (inferTy l) = Some ETNat32 -> (false, true)
     | _ -> (false, false)
 
 /// An Int32-adapted integer literal as a C++ `int` token (INT32_MIN has no
 /// literal spelling of its own).
 let int32LiteralToCpp (n: int64) : string =
     if n = int64 System.Int32.MinValue then "(-2147483647 - 1)" else string n
+
+/// An adapted literal (int32AdaptedLiterals) beside `partner`.
+let adaptedLiteralToCpp (inferTy: IRExpr -> IRType) (partner: IRExpr) (n: int64) : string =
+    if scalarElemOf (inferTy partner) = Some ETNat32 then $"{n}U" else int32LiteralToCpp n
 
 /// An Int64 literal as a C++ token: `LL` (long long, 64 bits on EVERY data
 /// model). `L` is a `long`, 32 bits on Windows (LLP64), so two `L` literals
@@ -490,7 +503,7 @@ let int64LiteralToCpp (n: int64) : string =
 let renderContractBinOp
         (op: IRBinOp) (l: IRExpr) (r: IRExpr) (lStr: string) (rStr: string)
         (inferTy: IRExpr -> IRType) (loc: SrcLoc) : string option =
-    let isInt et = match et with ETInt32 | ETInt64 -> true | _ -> false
+    let isInt et = match et with ETInt32 | ETInt64 | ETNat32 | ETNat64 -> true | _ -> false
     // An Int32-adapted literal counts as Int32 for the helper's width.
     let (lAdapt, rAdapt) = int32AdaptedLiterals inferTy l r
     let wOf (le: ElemType) (re: ElemType) =
@@ -511,8 +524,27 @@ let renderContractBinOp
             let w = wOf le re
             Some $"blade_dev_ipow{w}({lStr}, {rStr})"
         | _ -> None
+    // (the device library's own fmod, one overload per width)
+    | IRMod when inCudaDeviceDialect () ->
+        match scalarElemOf (inferTy l), scalarElemOf (inferTy r) with
+        | Some (ETFloat32 | ETFloat64), Some (ETFloat32 | ETFloat64) -> Some $"fmod({lStr}, {rStr})"
+        | _ -> None
     | IRDiv | IRMod | IRCaret when not (inCudaDeviceDialect ()) ->
         match scalarElemOf (inferTy l), scalarElemOf (inferTy r) with
+        | Some le, Some re when isInt le && isInt re && (isUnsigned le || isUnsigned re) ->
+            // Unsigned (formalism 2.4): unsigned division; a power keeps its base's type,
+            // and only a signed exponent can be negative. (A power is taken modulo 2^64,
+            // whose residue holds the one modulo 2^32.)
+            let baseCpp = primTypeToCpp (if op = IRCaret || isUnsigned le then le else re)
+            let w = if baseCpp = "uint32_t" then "32" else "64"
+            match op, intLiteralOf r with
+            | (IRDiv | IRMod), Some n when n > 0L -> None
+            | IRDiv, _ -> Some $"blade_rt::idivn{w}({lStr}, {rStr}, {at})"
+            | IRMod, _ -> Some $"blade_rt::imodn{w}({lStr}, {rStr}, {at})"
+            | _, Some n when n >= 0L -> Some $"blade_arith::ipow_nn<{baseCpp}>({lStr}, {rStr})"
+            | _ when isUnsigned re ->
+                Some $"static_cast<{baseCpp}>(blade_arith::ipow_nn<uint64_t>(static_cast<uint64_t>({lStr}), {rStr}))"
+            | _ -> Some $"static_cast<{baseCpp}>(blade_rt::ipow64(static_cast<int64_t>({lStr}), {rStr}, {at}))"
         | Some le, Some re when isInt le && isInt re ->
             let w = wOf le re
             match op, intLiteralOf r with
@@ -521,11 +553,14 @@ let renderContractBinOp
             | IRMod, _ -> Some $"blade_rt::imod{w}({lStr}, {rStr}, {at})"
             | _, Some n when n >= 0L -> Some $"blade_arith::ipow_nn{w}({lStr}, {rStr})"
             | _ -> Some $"blade_rt::ipow{w}({lStr}, {rStr}, {at})"
+        // Float `%` is C's fmod (formalism 2.4; G843): C++ has no operator for
+        // it. Two floats take the float overload.
+        | Some (ETFloat32 | ETFloat64), Some (ETFloat32 | ETFloat64) when op = IRMod -> Some $"std::fmod({lStr}, {rStr})"
         | Some le, Some re when op = IRCaret ->
             // The C++ EVALUATION width, not the node type: Float32 with an
             // integer computes in float (a literal exponent adapts, `s ^ 2`
             // over a Float32 `s` is a Float32), exactly as `s * 2` does.
-            let isReal et = match et with ETFloat32 | ETFloat64 | ETInt32 | ETInt64 -> true | _ -> false
+            let isReal et = match et with ETFloat32 | ETFloat64 | ETInt32 | ETInt64 | ETNat32 | ETNat64 -> true | _ -> false
             // AN INTEGER EXPONENT keeps the base's type and is computed by
             // repeated squaring (formalism 2.4: the exponent of `^` is
             // polymorphic) -- blade_arith::fpowi / fpowif / cpowi, never libm
@@ -534,9 +569,10 @@ let renderContractBinOp
             // a call through a value to the shadow-frame scan).
             if isInt re && (isComplexElem le || le = ETFloat64 || le = ETFloat32) then
                 let e = rStr
-                if isComplexElem le then Some $"blade_arith::cpowi({lStr}, {e})"
-                elif le = ETFloat64 then Some $"blade_arith::fpowi({lStr}, {e})"
-                else Some $"blade_arith::fpowif({lStr}, {e})"
+                let s = if isUnsigned re then "n" else "i"   // an unsigned exponent is never negative
+                if isComplexElem le then Some $"blade_arith::cpow{s}({lStr}, {e})"
+                elif le = ETFloat64 then Some $"blade_arith::fpow{s}({lStr}, {e})"
+                else Some $"blade_arith::fpow{s}f({lStr}, {e})"
             // Complex `^` with a FLOATING (or complex) exponent:
             // blade_libm::pow, the libstdc++ algorithm over the
             // no-fold barrier functions (blade_runtime.hpp). A real operand
@@ -1606,6 +1642,7 @@ let rowDestPlanOf (callee: IRExpr) : Blade.OptimizePlans.RowDestPlan option =
     match callee with
     | IRVar (fid, _) -> Blade.OptimizeRowDest.RowDestTable.tryCallee fid
     | _ -> None
+
 let rowDestParams (f: IRId) : (string * string) list =
     match Blade.OptimizeRowDest.RowDestTable.tryCallee f with
     | Some p -> [ ($"Array<{rowDestElem p}, {p.Cells.Length}>", "__row_dest") ]
@@ -1754,7 +1791,26 @@ let bindsRaggedLiteral (body: IRExpr) : bool =
 let kernelBodyNeedsCall (body: IRExpr) : bool =
     not (kernelBodyIsExpressionShaped body) || bindsFreshCallArray body || bindsRaggedLiteral body || holdsSelectBuffer body
 
+/// A coordinate parameter spelled as what its nest writes, or as an operand
+/// (`let r = method_for(range<I>) <@> lambda(r) -> A(r)`, a fold's accumulator),
+/// is a declaration inside that name's scope and would hide it from the store and
+/// the peels: it takes a name of its own (gap G1000).
+let private unshadowedCoordinates (codeGen: LoopNestCodeGen) : LoopNestCodeGen =
+    let arrays = Set.ofList (codeGen.OutputName :: codeGen.InputArrayNames)
+    let hides (e: ElementBinding) = not e.Virtual.IsRealArray && arrays.Contains e.ParamName
+    if codeGen.Bindings |> List.exists (fun b -> b.Elements |> List.exists hides) then
+        { codeGen with
+            Bindings =
+                codeGen.Bindings |> List.map (fun b ->
+                    { b with
+                        Elements =
+                            b.Elements |> List.map (fun e ->
+                                if hides e then { e with ParamName = avoidUserSpelled $"{e.ParamName}__p{e.ParamVarId}" } else e) }) }
+    else codeGen
+
+/// The nest as the C++ emitters take it: a body no expression can hold is called.
 let routeKernelBodyThroughCall (info: ApplyInfo) (cg: LoopNestCodeGen) : LoopNestCodeGen =
+    let cg = unshadowedCoordinates cg
     let namesDeferredModuleValue =
         match resolveKernel info.Kernel with
         | Some rk -> rk.Callable.Captures |> List.exists (fun c -> isDeferredCaptureMarker c.Id)
@@ -1777,10 +1833,10 @@ let routeKernelBodyThroughCall (info: ApplyInfo) (cg: LoopNestCodeGen) : LoopNes
 /// variables, IRParam, non-arithmetic ops); used to produce the `_lens` table
 /// for DepIdx literals, where None currently errors out (no runtime eval yet).
 // WALKER: evaluator -- statically evaluates a DepIdx inner-extent formula (int literal, the outer var, + - * / %, negation); default None = "not static", safe because the _lens table builder then refuses the literal
-let rec evalDepIdxExtent (outerId: IRId) (i: int) (expr: IRExpr) : int64 option =
+let rec evalDepIdxExtent (outerId: IRId) (i: int64) (expr: IRExpr) : int64 option =
     match expr with
     | IRLit (IRLitInt n) -> Some n
-    | IRVar (vid, _) when vid = outerId -> Some (int64 i)
+    | IRVar (vid, _) when vid = outerId -> Some i
     | IRBinOp (_, op, l, r, _) ->
         match evalDepIdxExtent outerId i l, evalDepIdxExtent outerId i r with
         | Some a, Some b ->
@@ -2091,6 +2147,61 @@ let bindReturnedTable (ind: string) (owns: bool) (name: string) : string list * 
         let ex = avoidUserSpelled (name + "__owned_extents")
         ([ $"{ind}const size_t* {ex} = {name}.extents;" ], Some ex)
 
+/// A CALL THAT MAKES AN ARRAY OR HANDS AN ARGUMENT'S BACK (LentOrNew, gap G964):
+/// `let r = pick(k, x)` with `function pick(k, x: mut A) = if k > 0 then x else
+/// snap(x)`. Some the arguments whose storage may come back: the array is the
+/// caller's to free exactly when it stands in none of them (`newArrayTest`, asked
+/// right after the call). None when the call never makes one, or when the test
+/// could not be asked: an argument that is no name, or a name something the call
+/// runs points at another array.
+let mayBeNewCall (call: IRExpr) : IRExpr list option =
+    // does anything the call runs assign a whole array to `id`?
+    let repoints (id: IRId) =
+        let seen = System.Collections.Generic.HashSet<IRId>()
+        let rec within (e: IRExpr) =
+            StackGuard.check "call that may hand an array back" Blade.Ast.noSpan
+            e |> existsIRExpr (fun n ->
+                match n with
+                | IRAssign (LVVar t, _) -> t = id
+                | _ ->
+                    match resolveCallable n with
+                    | Some c when seen.Add c.Id -> within c.Body
+                    | _ -> false)
+        within call
+    match call, inferExprType call with
+    | IRApp (f, args, _), (ArrayElem at as ty)
+            when Blade.Optimize.holdsNoStorage at.ElemType && (isFreeableSparseArrayType at || isTwoLevelRagged at || isPlainDensePool ty) ->
+        (match freshReturnOf f, resolveCallable f with
+         | LentOrNew (positions, true), Some c when (rowDestPlanOf f).IsNone && args.Length = c.Params.Length ->
+             let lent = positions |> List.map (fun i -> List.item i args)
+             let named (e: IRExpr) =
+                 match e with
+                 | IRVar (id, _) -> not ((reboundVarIdsCell ()).Value.Contains id) || not (repoints id)
+                 | _ -> false
+             if lent |> List.forall named then Some lent else None
+         | _ -> None)
+    | _ -> None
+
+/// Does the array such a call made bring a heap table of lengths? (One it hands
+/// back brings its owner's.)
+let newArrayOwnsTable (call: IRExpr) : bool =
+    match call with
+    | IRApp (f, _, _) -> resolveCallable f |> Option.exists (fun c -> returnedTypeOwnsTable c.RetType)
+    | _ -> false
+
+/// The C++ test that the array `name`, just returned, stands in no pool of the
+/// arguments `lent`: a whole array handed back is the argument's own storage, a row
+/// of it points into the argument's pool.
+let newArrayTest (render: IRExpr -> string) (call: IRExpr) (lent: IRExpr list) (name: string) : string =
+    let rankOf (e: IRExpr) = match inferExprType e with ArrayElem at -> arrayRank at | _ -> 0
+    lent |> List.map (fun arg ->
+        if rankOf arg = rankOf call then $"{name}.data != {render arg}.data"
+        else $"!nested_array_utilities::stands_in({name}, {render arg})")
+    |> String.concat " && "
+
+/// The name of the flag that holds that test.
+let isNewFlag (name: string) : string = avoidUserSpelled (name + "__is_new")
+
 /// An `if` whose every arm is a call returning storage of its own (`if c then f(a) else g(b)`, gap G527): one arm runs, so
 /// the value is that callee's fresh pool, whichever it is. `fresh` judges a callee: the facts under construction, or the
 /// installed ones.
@@ -2347,6 +2458,47 @@ let exprMayWriteIn (deferred: Map<IRId, IRExpr>) (body: IRExpr) : bool =
     Blade.Optimize.exprMayWriteWith (codegenWriteFacts deferred) body
 
 let exprMayWrite (body: IRExpr) : bool = exprMayWriteIn Map.empty body
+
+/// The declarations that read a loop nest's run-time bounds once, above it, and
+/// each level's constant. Levels over one text (a triangle, two axes of one
+/// array) share it. The caller owns the proof that the body cannot move a bound
+/// (CodeGenLoopNest.hoistNestBounds, readBoundsOnce below).
+let internal declareLoopBounds (levels: (int * string) list) : string list * Map<int, string> =
+    if levels.IsEmpty then ([], Map.empty)
+    else
+        // numbered like scalarPreReads' locals: two nests can share one C++ scope
+        let cell = (emission ()).Handoffs.PreReadNests
+        cell.Value <- cell.Value + 1
+        let nestNo = cell.Value
+        let read = levels |> List.distinctBy snd |> List.map (fun (k, bound) -> (bound, $"__lb{nestNo}_{k}"))
+        let nameOf = Map.ofList read
+        (read |> List.map (fun (bound, name) -> $"const size_t {name} = {bound};"),
+         levels |> List.map (fun (k, bound) -> (k, Map.find bound nameOf)) |> Map.ofList)
+
+/// THE BOUNDS OF A LOOP WRITTEN BY HAND (no LoopNestCodeGen: `A [+] B`, a copy,
+/// a guard's or a choice's cells), read once above it (gap G816): the
+/// declarations to emit before the outermost header, and each level's bound
+/// text. `bounds` are literalOrRuntimeExtentOfArray's texts, outermost first; a
+/// literal is no load and stays.
+///
+/// The proof is hoistNestBounds': the text names the extents table of an array
+/// bound before the loop, a table is written only where its array is made, and
+/// the loop's own stores go to the cells of a fresh pool. `mayWrite` says that
+/// something the loop calls may write (it could rebind the array): then every
+/// header keeps its read.
+let internal readBoundsOnce (mayWrite: bool) (bounds: string list) : string list * string list =
+    let isLiteral (b: string) = fst (System.Int64.TryParse b)
+    if mayWrite then ([], bounds)
+    else
+        let (decls, nameOf) = declareLoopBounds (bounds |> List.indexed |> List.filter (fun (_, b) -> not (isLiteral b)))
+        (decls, bounds |> List.mapi (fun k b -> Map.tryFind k nameOf |> Option.defaultValue b))
+
+/// May calling the kernel `e` write (callableMayWrite)? One that does not
+/// resolve may.
+let internal kernelMayWrite (e: IRExpr) : bool =
+    match resolveCallable e with
+    | Some c -> callableMayWrite c
+    | None -> true
 
 /// A NAME IS READ WHERE IT IS WRITTEN (LEAD.md L10 and its correction, L20;
 /// decision-6 reviewer N1). The ORDERED emissions -- a root call whose

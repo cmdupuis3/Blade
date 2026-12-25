@@ -353,6 +353,20 @@ let runDiagnosticsCoreTests () : BlockResult =
          && (Blade.Build.optFlags ()).Contains "-fwrapv")
         $"{Blade.Build.cudaSharedHostFlags false} | {Blade.Build.cudaProgramHostFlags false}"
 
+    // -- the g++ permutation guard (Build.permutationGuardFlags, gap G780) ---
+    // The version is read past the vendor's note in parentheses.
+    let guardOf (line: string) = Blade.Build.permutationGuardFlagsFor "" (Blade.Build.gppMajorOf line)
+    check "g++ 15 and later compile without forwprop, 14 and a clang as before"
+        (guardOf "g++.exe (Rev2, Built by MSYS2 project) 16.2.0" = " -fno-tree-forwprop"
+         && guardOf "g++ (GCC) 15.3.1 20261001 (Red Hat 15.3.1-1)" = " -fno-tree-forwprop"
+         && guardOf "g++ (Ubuntu 14.2.0-4ubuntu2~24.04) 14.2.0" = ""
+         && guardOf "Apple clang version 17.0.0 (clang-1700.0.13.3)" = ""
+         && guardOf "" = "")
+        (guardOf "g++.exe (Rev2, Built by MSYS2 project) 16.2.0")
+    check "BLADE_GCC_PERM_GUARD=off drops the flag and the runtime header's pragma"
+        (Blade.Build.permutationGuardFlagsFor "off" (Some 16) = " -DBLADE_KEEP_FORWPROP")
+        (Blade.Build.permutationGuardFlagsFor "off" (Some 16))
+
     // -- `blade run` names an OS-level crash (Build.describeCrashExit) -------
     // A panic exits 1 with its own error line and is NOT a crash; an ordinary
     // exit is silent; the NTSTATUS / signal codes are named.
@@ -374,6 +388,20 @@ let runDiagnosticsCoreTests () : BlockResult =
     else
         check "describeCrashExit: SIGSEGV (128 + 11) is named"
             (crashLine 139 |> Option.exists (fun s -> s.Contains "SIGSEGV")) ""
+
+    // -- an `internal:` line on stderr fails the test that printed it -----------
+    // (TestHarness.InternalLines: from any thread the compile starts, whatever
+    // else is printed around it; another line is no failure)
+    let (watched, internalLines) =
+        InternalLines.watching (fun () ->
+            InternalLines.during (fun () ->
+                let t = System.Threading.Thread(fun () -> eprintfn "internal: unit '%s' resolved in one phase only" "m")
+                t.Start()
+                t.Join()
+                7))
+    check "harness: an `internal:` line printed during a test's compile is caught and belongs to that test"
+        (watched = 7 && internalLines = [ "internal: unit 'm' resolved in one phase only" ])
+        (String.concat " | " internalLines)
 
     // -- the failure channel (K17, src/Failure.fs) ------------------------------
     // Three kinds, one reader (Codes.kindOf), one carrier (BladeDiagnosticException,

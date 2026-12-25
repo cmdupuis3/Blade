@@ -1,0 +1,6 @@
+// TEST: A library of functions that only unfold
+// MODULE: Lib
+module Lib
+static function rep(x, k) = if k <= 1 then x else (x, rep(x, k - 1))
+static function quad(x) = rep(x, 4)
+static function triangle(n: Int64) -> Int64 = n * (n + 1) / 2

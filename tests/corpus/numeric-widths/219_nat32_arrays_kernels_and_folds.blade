@@ -1,0 +1,48 @@
+// TEST: Nat32 Arrays Kernels And Folds
+// Gap G825: Nat32 cells in kernels, folds, masks, a recurrence and a generic
+// function; every operation wraps at 32 bits and compares unsigned.
+type I = Idx<4>
+type S = Idx<4>
+let xs: Array<Nat32 like I> = [4000000000, 7, 9, 3000000000]
+let doubled = xs + xs
+let total = reduce(xs, (+))
+let squares = method_for(xs) <@> lambda(x) -> x * x + 1 |> compute
+let largest = reduce(xs, lambda(a, b) -> if a > b then a else b)
+let smallest = reduce(xs, lambda(a, b) -> if a < b then a else b)
+let big = xs > 3000000000
+let count = reduce(Nat32(big), (+))
+let rests = method_for(xs, xs) <@> lambda(a, b) -> a % (b + 1) |> compute
+let steps = method_for(range<I>) <@> lambda(i) -> Nat32(i) * 2000000000 |> compute
+let rec w: Array<Nat32 like S> =
+    match w with
+    | zero -> zero
+    | zero :: s -> zero :: 3
+    | prefix :: n -> prefix :: prefix(n - 1) * 100000 + 1
+function affine(x: T) -> T = x * 2 + 1
+let wrapped = affine(xs(0))
+let wide = affine(Nat64(xs(0)))
+let grid: Array<Nat32 like Idx<2>, Idx<2>> = [[4294967295, 2], [3, 4]]
+let all_cells = reduce(grid, (+), axes = 2)
+let scaled = 2 * grid
+function kind(x: T) = match x with
+    | 0 -> 1
+    | 7 -> 2
+    | _ -> 3
+let kind7 = kind(xs(1))
+// EXPECT: xs = [4000000000, 7, 9, 3000000000]
+// EXPECT: doubled = [3705032704, 14, 18, 1705032704]
+// EXPECT: total = 2705032720
+// EXPECT: squares = [1983905793, 50, 82, 3800301569]
+// EXPECT: largest = 4000000000
+// EXPECT: smallest = 7
+// EXPECT: big = [true, false, false, false]
+// EXPECT: count = 1
+// EXPECT: rests = [[4000000000, 0, 0, 999999999], [7, 7, 7, 7], [9, 1, 9, 9], [3000000000, 0, 0, 3000000000]]
+// EXPECT: steps = [0, 2000000000, 4000000000, 1705032704]
+// EXPECT: w = [3, 300001, 4230296225, 1113647777]
+// EXPECT: wrapped = 3705032705
+// EXPECT: wide = 8000000001
+// EXPECT: grid = [[4294967295, 2], [3, 4]]
+// EXPECT: all_cells = 8
+// EXPECT: scaled = [[4294967294, 4], [6, 8]]
+// EXPECT: kind7 = 2

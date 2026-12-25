@@ -1,0 +1,39 @@
+// TEST: reynolds(k) bound to a name, called, passed and used as a kernel
+// ============================================================================
+// Gap G1056: outside a kernel slot `reynolds(k)` is the function that adds k over
+// the permutations of its arguments. It reached the C++ generator, which had no
+// rule for it (BL7001).
+// ============================================================================
+function sub(a, b) = a - b
+let s = reynolds(sub)
+let anti = reynolds(sub, Antisymmetric)
+let v1 = s(1.0, 2.0)
+let v2 = anti(1.0, 2.0)
+let v3 = reynolds(lambda(a, b, c) -> a - 2.0 * b + c * c)(1.0, 2.0, 3.0)
+let v4 = reynolds(atan2, Antisymmetric)(1.0, 1.0)
+let v5 = (reynolds(sub, Antisymmetric), 1)[0](3.0, 1.0)
+function ap(g: (Float64, Float64) -> Float64, x: Float64) = g(x, 1.0)
+let v6 = ap(reynolds(lambda(a, b) -> a * b), 5.0)
+function inside(x, y) = { let g = reynolds(sub, Antisymmetric); g(x, y) }
+let v7 = inside(4.0, 1.0)
+let v8 = reduce([1.0, 2.0, 3.0], reynolds(lambda(a, b) -> a + b))
+// the same name as a kernel, with the storage k's clause licenses
+let xs: Array<Float64 like Idx<2>> = [4.0, 2.0]
+let dense = reynolds(lambda(a, b) -> a - 2.0 * b)
+let packed = reynolds(lambda(a, b) where comm(a, b) -> a - 2.0 * b)
+let m1 = method_for(xs, xs) <@> dense |> compute
+let m2: Array<Float64 like SymIdx<2, 2>> = method_for(xs, xs) <@> packed |> compute
+let p = packed(4.0, 2.0)
+let unused = reynolds(sub)
+// WARN: BL4010
+// EXPECT: v1 = 0.0
+// EXPECT: v2 = -2.0
+// EXPECT: v3 = 16.0
+// EXPECT: v4 = 0.0
+// EXPECT: v5 = 4.0
+// EXPECT: v6 = 10.0
+// EXPECT: v7 = 6.0
+// EXPECT: v8 = 18.0
+// EXPECT: m1 = [[-8.0, -6.0], [-6.0, -4.0]]
+// EXPECT: m2 = [[-8.0, -6.0], [-4.0]]
+// EXPECT: p = -6.0

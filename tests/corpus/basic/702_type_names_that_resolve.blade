@@ -1,0 +1,28 @@
+// TEST: Type names that resolve
+// Type variables in a signature and the body under it, a declared index type, a unit alias, an
+// interface as a type, a local function's own variable, and a variable with a unit or a caret in a
+// binding's annotation.
+Unit second
+type Row = Idx<3>
+type Time = Float64<second>
+interface Shape {
+    function area(self: Float64) -> Float64
+}
+function first(a: Array<T like I>, z: T) -> T = {
+    let y: T = z
+    function keep(u: U) -> U = u
+    keep(y)
+}
+let t: Time = 2.0
+let c: Array<Float64 like Row> = [1.0, 2.0, 3.0]
+let r = first(Float64([1.0, 2.0]), 4.0)
+let u: T<second> = 1.5
+let v: T^1 = [1.0, 2.0]
+function second_of(a: T1, b: T2) -> T2 = b
+let w = second_of(1, 2.5)
+// EXPECT: t = 2.0
+// EXPECT: w = 2.5
+// EXPECT: c = [1.0, 2.0, 3.0]
+// EXPECT: r = 4.0
+// EXPECT: u = 1.5
+// EXPECT: v = [1.0, 2.0]

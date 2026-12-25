@@ -129,7 +129,10 @@ let private readers : (string * ((string * string option) list -> unit -> string
       "Toolchain.activePath", (fun _ () -> normalize (fmtStr (Toolchain.activePath ())))
       "Toolchain.poolRetention", (fun _ () -> fmtPool (Toolchain.poolRetention ()))
       "Toolchain.getWithOrigin", (fun _ () -> fmtOrigin (Toolchain.getWithOrigin Knobs.blasPrefer.Name))
-      "Build.optFlags", (fun _ () -> fmtStr (Build.optFlags ()))
+      // (the tables were recorded with a g++ that needs no permutation guard)
+      "Build.optFlags", (fun _ () ->
+        let flags = Build.optFlags ()
+        fmtStr (match Build.permutationGuardFlags () with "" -> flags | guard -> flags.Replace(guard, "")))
       "Build.llvmOptFlags", (fun _ () -> fmtStr (Build.llvmOptFlags ()))
       "Build.llvmEnabled", (fun _ () -> fmtBool (Build.llvmEnabled ()))
       "Build.resolveClang", (fun _ () -> fmtOpt (Build.resolveClang ()))
