@@ -69,10 +69,11 @@ let runAllocLayoutTests () : Blade.Tests.TestHarness.BlockResult =
         { Block = blockName; Passed = 0; Failed = 1; Skipped = 0; FailedNames = ["alloc_layout_tests.cpp missing"] }
     else
         let exeExt = if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then ".exe" else ".out"
+        use bin = new BinaryDir()
         let runPolicy (label: string, suffix: string, defines: string) : BlockResult =
             printfn "\n--- pool policy: %s ---" label
             let tag (n: string) = if suffix = "" then n else $"{n} [{label}]"
-            let exePath = Path.Combine(cppDir, $"alloc_layout_tests{suffix}{exeExt}")
+            let exePath = bin.File $"alloc_layout_tests{suffix}{exeExt}"
             // Compile in cppDir so #include "nested_array_utilities.hpp" resolves to
             // the shipped headers, exactly as g++ resolves them for generated tests.
             let args = $"-std=c++17 {(optFlags ())}{defines} -o \"{exePath}\" \"{testSrc}\""

@@ -1,0 +1,11 @@
+// TEST: Choice Arm Of An Array If In A Function Body (rejects)
+// Gap G592: in a function body an `if` value that selects between computed
+// arrays is BL6002 (formalism 10.2), and an array choice in an arm is such an
+// array, as an array guard is (161). It passed the rule, and the C++ lane
+// answered the choice's left array whole.
+let cf: Array<Float64 like Idx<3>> = [1.5, 0.0, -2.0]
+let cf2: Array<Float64 like Idx<3>> = [9.0, 4.0, 3.0]
+function f(p: Bool) -> Array<Float64 like Idx<3>> = if p then (cf <|> cf2) |> compute else cf2
+let r = f(true)
+// ERROR: BL6002
+// ERROR-CONTAINS: selects between computed arrays

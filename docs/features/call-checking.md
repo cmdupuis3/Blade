@@ -61,6 +61,22 @@ let y = g(n, n)
 // EXPECT: y = 2
 ```
 
+A generic function named as an argument gets its own copy too. The call decides it from the other
+arguments, in any order. The function's rank must fit the arrow it is given to.
+
+```blade
+function total(row: T^1) = reduce(row, (+))
+function apply_to(f: (T^1) -> T^0, x: T^1) = f(x)
+let w: Array<Float64 like Idx<2>> = [1.5, 2.0]
+let s = apply_to(total, w)
+let k = apply_to(total, [1, 2, 3])
+// EXPECT: s = 3.5
+// EXPECT: k = 6
+```
+
+A pack of arrays, `args: Poly<T^1>`, takes each argument as one element. A tuple, a scalar or an array of
+another rank there is refused (BL3002, BL3001).
+
 A variable is generic only if the declaration spells it. An unannotated parameter has one type, fixed
 where the function is defined.
 
@@ -75,5 +91,15 @@ let b: Array<Float64 like Idx<5>> = a
 // ERROR: BL3016
 ```
 
-Lengths are not part of a type's identity, so this is a comparison of two known numbers. A length known
-only when the program runs is not compared here.
+Lengths are not part of a type's identity, so this is a comparison of two numbers. When only the run knows
+one of them, the comparison is made as the value arrives, and a difference stops the program with BL8011:
+
+```blade
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+let d = Float64(0..n) |> compute
+let b: Array<Float64 like Idx<3>> = d        // stops here: 4 cells, not 3
+```
+
+The same comparison is made for a struct field, a declared result, a component of a tuple parameter, a
+call through a function value, and a later arm of an `if` or `match` whose first arm has a fixed length.

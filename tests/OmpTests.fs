@@ -1012,7 +1012,8 @@ let private ompMinLengthCases : (string * string * string * string list * string
        + "let g = method_for(a, b) <@> lambda(u, v) where omp(v: 1) -> u * v |> compute\n",
        [ "a team would open on every pass of the loops outside this level" ], [ team ])
       // a length only the run knows is tested there; both forms are emitted
-      ("min_length_run_time_map", "5000", "function half(a: T^1) -> T^1 = method_for(a) <@> lambda(v) where omp(v: 1) -> v * 0.5 |> compute\n" + vec 7 + "let y = half(x)\n",
+      // (a declared element: a generic `half` is emitted only at its instances, whose length is known)
+      ("min_length_run_time_map", "5000", "function half(a: Float64^1) -> Float64^1 = method_for(a) <@> lambda(v) where omp(v: 1) -> v * 0.5 |> compute\n" + vec 7 + "let y = half(x)\n",
        [ "if ((size_t)(a.extents[0]) >= 4445UL) {"; team; "[omp] requested but emitted serial: chosen at run time" ], [])
       ("min_length_run_time_fold", "5000",
        vec 4001 + "let m = compound(x, mask(x, lambda(v) -> v > 3.0))\nlet s = reduce(m, lambda(u, v) where omp, comm(u, v) -> u + v, 0.0)\n",

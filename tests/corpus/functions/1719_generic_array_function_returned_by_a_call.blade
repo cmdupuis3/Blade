@@ -1,0 +1,11 @@
+// TEST: a generic array function that a call hands back is decided by its use (G804)
+let y: Array<Float32 like Idx<3>> = [1.0, 2.0, 3.0]
+let n: Array<Int64 like Idx<2>> = [1, 2]
+function tot(row: T^1) = reduce(row, (+))
+function keep(f) = f
+let a = keep(tot)(y)
+let b = keep(tot)(n)
+let c = (lambda(f, x) -> f(x))(tot, y)
+// EXPECT: a = 6.0
+// EXPECT: b = 3
+// EXPECT: c = 6.0

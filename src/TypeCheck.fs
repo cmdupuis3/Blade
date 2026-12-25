@@ -582,12 +582,30 @@ let private generalizeArrowLetLambdas (elsewhere: string -> (string * Located<De
 /// names the defining module's bindings through the import (`Lib.k`; a
 /// selective import, which brings none of them into scope, is given a
 /// synthetic qualified one, `hiddenAliasOf`), so it reads what the lambda
-/// reads. Only a lambda whose TEXT means the same in another module crosses
-/// (`exportable`): one that spells a type, an index type or a constructor is
-/// left to the unspliced reading there.
+/// reads. The types, index types, structs and constructors its text names are
+/// qualified the same way (`Lib.I`, G565: `qualifiedText`), and so are its units
+/// and the statics its types read (G730); a type variable is renamed. A text with
+/// a type that means something only at home (crossingTypesOf) is left to the
+/// unspliced reading there.
+type private CrossingTypes =
+    { /// The module's types a text may name through an import, and the
+      /// constructors of its sum types.
+      Types: Set<string>
+      Ctors: Set<string>
+      /// The units a type of this module may name: its own and those its imports bring.
+      Units: Set<string>
+      /// Its `let static` names, which a bound or an extent in a type may read.
+      Statics: Set<string>
+      /// Every other name a type of this module may mean something by: a type it
+      /// declares that does not cross, or one it imports.
+      Others: Set<string> }
+
 type private ExportedLambda =
     { /// The lambda as its own module spells it.
       Source: Expr
+      /// The types its text may name, and whether it names any.
+      Crossing: CrossingTypes
+      NamesTypes: bool
       /// Its binding's pattern object (splicedLambdaBindings).
       Binding: Pattern
       /// The module that defines it, and the names of that module it reads.
@@ -614,46 +632,307 @@ type private LiveLambda =
 /// character), and it does not start with `__`, which marks a compiler-made value.
 let private hiddenAliasOf (owner: QualifiedName) : string = String.concat "." owner + "'"
 
-/// Does the lambda's text mean the same thing in a module that imports its own?
-/// Fail closed: every form that carries a type expression or names a type or a
-/// constructor stays home (their scoping is the module's, not the import's).
-let private exportable (lambda: Expr) : bool =
-    let scalar (t: TypeExpr option) =
-        match t with
-        | None -> true
-        | Some (TyNamed (n, [])) -> isBuiltinScalar n
-        | Some (TyInt32 | TyInt64 | TyFloat32 | TyFloat64 | TyBool) -> true
-        | Some _ -> false
-    let rec plain (p: Pattern) =
-        match p.Kind with
-        | PatternKind.PatWildcard | PatternKind.PatVar _ | PatternKind.PatLit _ -> true
-        | PatternKind.PatTuple ps -> ps |> List.forall plain
-        | PatternKind.PatCons (h, t) -> plain h && plain t
-        | PatternKind.PatStruct _ | PatternKind.PatVariant _ | PatternKind.PatGuarded _ | PatternKind.PatTyped _ -> false
-    let binding (b: Binding) = scalar b.Type && plain b.Pattern
-    let rec stmt (s: Stmt) =
-        match unwrapStmt s with
-        | StmtLet b -> binding b
-        | StmtForIn (_, _, body) -> body |> List.forall stmt
-        | _ -> true
+/// The types of a module that mean the same read through an import of it (G565):
+/// those the checker holds as a finished definition (TypeEnv.TypeDefs, exported
+/// under the type's identity), and those whose bounds or constraints read only
+/// the module's statics (exportedTypeTexts). Fail closed on what a definition
+/// reads again where it is used: a dependent, product, ragged or chunked index
+/// (its body is lowered at each use), an extent that is not static, a generic
+/// type, a mutual group.
+let private crossingTypesOf (units: Set<string>) (importedNames: Set<string>) (decls: Located<Decl> list) : CrossingTypes =
+    let statics =
+        decls |> List.collect (fun d -> match d.Value with DeclStatic b -> patternNames b.Pattern | _ -> []) |> Set.ofList
+    let fixedValue (e: Expr) = Set.isSubset (collectFreeVars Set.empty e) statics
+    let foldable = StaticEval.knownBuiltinNames ()
+    // a bound or a constraint reads the type's fields and the module's statics
+    // (exportedTypeTexts folds them or reads them through the module)
+    let constraintText (fields: FieldDecl list) (e: Expr) =
+        Set.isSubset (StaticEval.collectFreeNames e) (Set.unionMany [ statics; foldable; fields |> List.map _.Name |> Set.ofList ])
+    let boundText fields (b: FieldBound) = [ b.Lo; b.Hi ] |> List.choose id |> List.forall (constraintText fields)
+    let declared = decls |> List.collect (fun d -> match d.Value with DeclType _ -> introducedNames d.Value | _ -> []) |> Set.ofList
+    let crossing =
+      decls |> List.fold (fun (acc: CrossingTypes) d ->
+        let rec finished (t: TypeExpr) =
+            match t with
+            | TyInt32 | TyInt64 | TyFloat32 | TyFloat64 | TyComplex64 | TyComplex128 | TyBool | TyString -> true
+            | TyNamed (n, args) when isBuiltinScalar n && n <> "Poly" -> args |> List.forall (function TyWildcard -> false | _ -> true)
+            | TyNamed (n, []) -> acc.Types.Contains n
+            | TyIdx e | TyHermitianIdx e | TyEnumIdx e
+            | TySymIdx (_, SymBaseExtent e) | TyAntisymIdx (_, SymBaseExtent e) -> fixedValue e
+            | TyArray (el, ixs) -> finished el && ixs |> List.forall finished
+            | TyTuple ts -> ts |> List.forall finished
+            | TyBounded (inner, lo, hi) -> finished inner && [ lo; hi ] |> List.choose id |> List.forall fixedValue
+            | _ -> false
+        match d.Value with
+        | DeclType (TyDeclAlias (n, [], body)) when finished body -> { acc with Types = acc.Types.Add n }
+        | DeclType (TyDeclStruct (n, [], fields, constraints, _))
+                when fields |> List.forall (fun f -> f.Bound |> Option.forall (boundText fields))
+                     && constraints |> List.forall (constraintText fields) ->
+            { acc with Types = acc.Types.Add n }
+        | DeclType (TyDeclSum (n, [], variants)) ->
+            { acc with Types = acc.Types.Add n; Ctors = variants |> List.fold (fun s v -> Set.add v.Name s) acc.Ctors }
+        | _ -> acc) { Types = Set.empty; Ctors = Set.empty; Units = units; Statics = statics; Others = Set.empty }
+    { crossing with Others = Set.union declared importedNames - crossing.Types }
+
+/// The lambda's text as a module that imports its own spells it: every type,
+/// struct and constructor of `crossing` in a type or pattern position is read
+/// as `<through>.<name>` (D11), and the answer says whether there was one. (A
+/// constructor in EXPRESSION position is a free name, qualified with the
+/// values.) None = the text does not mean the same there. Fail closed: a form
+/// that carries a type expression or a pattern not listed here stays home.
+let private qualifiedText (crossing: CrossingTypes) (through: string) (lambda: Expr) : (Expr * bool) option =
     let mutable ok = true
-    Blade.Unfold.mapExprPre (fun x ->
-        (match x.Kind with
-         | ExprKind.ExprRange _ | ExprKind.ExprReverse _ | ExprKind.ExprHalo _ | ExprKind.ExprStruct _
-         | ExprKind.ExprRecArray _ | ExprKind.ExprQualified _ | ExprKind.ExprStatic _ -> ok <- false
-         | ExprKind.ExprTyped (_, t) when not (scalar (Some t)) -> ok <- false
-         | ExprKind.ExprLambda (ps, wc, _) ->
-             if ps |> List.exists (fun p -> not (scalar p.Type) || p.Default.IsSome) then ok <- false
-             (match wc with
-              | Some w when not (w.TDims.IsEmpty && w.Custom.IsEmpty) -> ok <- false
-              | _ -> ())
-         | ExprKind.ExprAlign (_, Some { Boundary = Ast.BoundaryMode.BndPad _ }) -> ok <- false
-         | ExprKind.ExprLet (b, _) when not (binding b) -> ok <- false
-         | ExprKind.ExprBlock (ss, _) when not (ss |> List.forall stmt) -> ok <- false
-         | ExprKind.ExprMatch (_, cases) when cases |> List.exists (fun c -> not (plain c.Pattern)) -> ok <- false
-         | _ -> ())
-        None) lambda |> ignore
-    ok
+    let mutable named = false
+    let refuse (x: 'a) : 'a = ok <- false; x
+    let qualified (n: string) = named <- true; $"{through}.{n}"
+    let closed (e: Expr) = Set.isEmpty (collectFreeVars Set.empty e)
+    // names the text binds: a type inside it may mean one of them
+    let bound = System.Collections.Generic.HashSet<string>()
+    let rec binders (e: Expr) =
+        Blade.Unfold.mapExprPre (fun x ->
+            (match x.Kind with
+             | ExprKind.ExprLambda (ps, _, _) -> for p in ps do bound.Add p.Name |> ignore
+             | ExprKind.ExprLet (b, _) -> bound.UnionWith (patternNames b.Pattern)
+             | ExprKind.ExprBlock (stmts, _) ->
+                 for s in stmts do
+                     match unwrapStmt s with
+                     | StmtLet b -> bound.UnionWith (patternNames b.Pattern)
+                     | StmtForIn (v, _, _) -> bound.Add v |> ignore
+                     | _ -> ()
+             | ExprKind.ExprMatch (_, cases) -> for c in cases do bound.UnionWith (patternNames c.Pattern)
+             | ExprKind.ExprRecArray def ->
+                 bound.UnionWith (def.Name :: def.PrefixVar :: def.StepVar :: def.StepRest @ (def.SeedArm |> Option.map fst |> Option.toList))
+             | _ -> ())
+            None) e |> ignore
+    binders lambda
+    // an expression inside a type: its names are the module's statics
+    let staticRead (e: Expr) : Expr =
+        let free = collectFreeVars Set.empty e
+        if not (Set.isSubset free crossing.Statics) || free |> Set.exists bound.Contains then refuse e
+        elif free.IsEmpty then e
+        else
+            named <- true
+            Blade.Unfold.substFree (free |> Seq.map (fun n -> (n, inheritSpan e (ExprKind.ExprField (inheritSpan e (ExprKind.ExprVar through), n)))) |> Map.ofSeq) e
+    // `T` of `lambda(x: T, y: T)`: a name that is nothing else in the module. It is
+    // renamed, for the importer may have a type or a unit of that name.
+    let isTypeVar (n: string) =
+        n.Substring 1 |> Seq.forall System.Char.IsDigit
+        && not (crossing.Types.Contains n || crossing.Units.Contains n || crossing.Others.Contains n)
+    let typeVar (n: string) = named <- true; $"{n}'"
+    let rec unit (u: UnitExpr) : UnitExpr =
+        match u with
+        | UnitNamed n when crossing.Units.Contains n -> UnitNamed (qualified n)
+        | UnitNamed _ -> refuse u
+        | UnitMul (a, b) -> UnitMul (unit a, unit b)
+        | UnitDiv (a, b) -> UnitDiv (unit a, unit b)
+        | UnitPow (a, n) -> UnitPow (unit a, n)
+        | UnitOne | UnitScaleLit _ -> u
+    let unitArg (t: TypeExpr) : TypeExpr option =
+        match t with
+        | TyNamed (n, []) when crossing.Units.Contains n -> Some (TyNamed (qualified n, []))
+        | TyVar (n, k) when crossing.Units.Contains n -> Some (TyVar (qualified n, k))
+        | TyUnitExpr u -> Some (TyUnitExpr (unit u))
+        | _ -> None
+    let rec ty (t: TypeExpr) : TypeExpr =
+        match t with
+        | TyNamed (n, [ arg ]) when (isBuiltinScalar n || isTypeVar n) && (unitArg arg).IsSome ->
+            TyNamed ((if isBuiltinScalar n then n else typeVar n), [ (unitArg arg).Value ])
+        // (a bare unit is read before a type of that name: lowerTypeExpr)
+        | TyNamed (n, []) when crossing.Units.Contains n -> TyNamed (qualified n, [])
+        | TyNamed (n, []) when isTypeVar n -> TyNamed (typeVar n, [])
+        | TyVar (n, k) when isTypeVar n -> TyVar (typeVar n, k)
+        | TyAbstractArray (inner, rank, sym) when closed rank -> TyAbstractArray (ty inner, rank, sym)
+        | TyBounded (inner, lo, hi) -> TyBounded (ty inner, Option.map staticRead lo, Option.map staticRead hi)
+        | TyIdx e -> TyIdx (staticRead e)
+        | TyInt32 | TyInt64 | TyFloat32 | TyFloat64 | TyBool | TyRaggedIdxOpaque -> t
+        | TyNamed (n, []) when isBuiltinScalar n -> t
+        | TyNamed (n, []) when crossing.Types.Contains n -> TyNamed (qualified n, [])
+        // the position type of an index (`Nat<I>`)
+        | TyNamed (("Nat" | "Int32" | "Int64") as n, [ TyNamed (i, []) ]) when crossing.Types.Contains i ->
+            TyNamed (n, [ TyNamed (qualified i, []) ])
+        | TyArray (el, ixs) -> TyArray (ty el, List.map ty ixs)
+        | TyTuple ts -> TyTuple (List.map ty ts)
+        | _ -> refuse t
+    let slot (t: TypeExpr) =
+        match t with
+        | TyHalo (inner, offsets) when closed offsets -> TyHalo (ty inner, offsets)
+        | _ -> ty t
+    let rec letPattern (p: Pattern) =
+        match p.Kind with
+        | PatternKind.PatWildcard | PatternKind.PatLit _ -> true
+        | PatternKind.PatVar n -> not (crossing.Ctors.Contains n)
+        | PatternKind.PatTuple ps -> ps |> List.forall letPattern
+        | PatternKind.PatCons (h, t) -> letPattern h && letPattern t
+        | PatternKind.PatStruct _ | PatternKind.PatVariant _ | PatternKind.PatGuarded _ | PatternKind.PatTyped _ -> false
+    let rec armPattern (p: Pattern) : Pattern =
+        match p.Kind with
+        // (a bare name of a constructor is that constructor: checkPattern)
+        | PatternKind.PatVar n when crossing.Ctors.Contains n -> inheritPatSpan p (PatVariant (qualified n, None))
+        | PatternKind.PatWildcard | PatternKind.PatVar _ | PatternKind.PatLit _ -> p
+        | PatternKind.PatTuple ps -> inheritPatSpan p (PatTuple (List.map armPattern ps))
+        | PatternKind.PatCons (h, t) -> inheritPatSpan p (PatCons (armPattern h, armPattern t))
+        | PatternKind.PatVariant (n, arg) when crossing.Ctors.Contains n ->
+            inheritPatSpan p (PatVariant (qualified n, Option.map armPattern arg))
+        | PatternKind.PatStruct (n, fields) when crossing.Types.Contains n ->
+            inheritPatSpan p (PatStruct (qualified n, fields |> List.map (fun (f, x) -> (f, armPattern x))))
+        | PatternKind.PatStruct _ | PatternKind.PatVariant _ | PatternKind.PatGuarded _ | PatternKind.PatTyped _ -> refuse p
+    let rec text (e: Expr) : Expr = Blade.Unfold.mapExprPre visit e
+    and binding (b: Binding) : Binding =
+        if not (letPattern b.Pattern) then ok <- false
+        { b with Type = Option.map ty b.Type; Value = text b.Value }
+    and stmt (s: Stmt) : Stmt =
+        match s with
+        | StmtSpanned (inner, sp) -> StmtSpanned (stmt inner, sp)
+        | StmtLet b -> StmtLet (binding b)
+        | StmtForIn (v, range, body) -> StmtForIn (v, text range, List.map stmt body)
+        | StmtAssign _ | StmtExpr _ -> Blade.Unfold.mapStmtPre visit s
+    and visit (x: Expr) : Expr option =
+        let re k = Some (inheritSpan x k)
+        match x.Kind with
+        | ExprKind.ExprRange slots -> re (ExprRange (List.map slot slots))
+        | ExprKind.ExprReverse t -> re (ExprReverse (ty t))
+        | ExprKind.ExprHalo (inner, offsets) when closed offsets -> re (ExprHalo (ty inner, offsets))
+        | ExprKind.ExprStruct (n, fields, spread) when crossing.Types.Contains n ->
+            re (ExprStruct (qualified n, fields |> List.map (fun (f, v) -> (f, text v)), Option.map text spread))
+        | ExprKind.ExprHalo _ | ExprKind.ExprStruct _ | ExprKind.ExprQualified _ | ExprKind.ExprStatic _
+        | ExprKind.ExprAlign (_, Some { Boundary = Ast.BoundaryMode.BndPad _ }) -> refuse None
+        | ExprKind.ExprTyped (e, t) -> re (ExprTyped (text e, ty t))
+        | ExprKind.ExprLambda (ps, wc, body) ->
+            if ps |> List.exists _.Default.IsSome then ok <- false
+            (match wc with
+             | Some w when not (w.TDims.IsEmpty && w.Custom.IsEmpty) -> ok <- false
+             | _ -> ())
+            re (ExprLambda (ps |> List.map (fun p -> { p with Type = Option.map ty p.Type }), wc, text body))
+        | ExprKind.ExprLet (b, body) -> re (ExprLet (binding b, text body))
+        | ExprKind.ExprBlock (stmts, fin) -> re (ExprBlock (List.map stmt stmts, Option.map text fin))
+        | ExprKind.ExprMatch (scrutinee, cases) ->
+            re (ExprMatch (text scrutinee, cases |> List.map (fun c ->
+                { c with Pattern = armPattern c.Pattern; Guard = Option.map text c.Guard; Body = text c.Body })))
+        | _ -> None
+    let spelled = text lambda
+    if ok then Some (spelled, named) else None
+
+/// The names a module's types may use: its units, its own and those its imports
+/// bring (an importer gets them all), and the types it declares or imports.
+type private ModuleTypeNames = { Units: Set<string>; Types: Set<string> }
+
+let private importedTypeNames (known: Map<string, ModuleTypeNames>) (modul: ModuleDecl) : ModuleTypeNames =
+    modul.Decls |> List.fold (fun acc d ->
+        match d.Value with
+        | DeclUnit u -> { acc with Units = acc.Units.Add u.Name }
+        | DeclType _ -> { acc with Types = Set.union acc.Types (Set.ofList (introducedNames d.Value)) }
+        | DeclImport (qn, style) ->
+            let brought = Map.tryFind (String.concat "." qn) known |> Option.defaultValue { Units = Set.empty; Types = Set.empty }
+            (match style with
+             | ImportQualified _ -> { Units = Set.union acc.Units brought.Units; Types = Set.union acc.Types brought.Types }
+             | ImportSelective names ->
+                 let names = Set.ofList names
+                 { Units = Set.union acc.Units (Set.intersect names brought.Units)
+                   Types = Set.union acc.Types (names - brought.Units) })
+        | _ -> acc) { Units = Set.empty; Types = Set.empty }
+
+/// What a checked module exports of the texts its types carry (TypeModuleExport).
+type private ExportedTypeTexts =
+    { Defs: Map<string, TypeDefInfo>
+      Aliases: Map<string, TypeExpr>
+      Structs: Map<string, StaticEval.StructStaticInfo>
+      Reads: Map<string, VarInfo> }
+
+/// A constraint, or a `min=` / `max=` bound, is an expression its type carries to
+/// every use, so an importer types it in ITS scope: `where b <= lo` read the
+/// importer's own `lo`, or none. Here each variable of the module it names is read
+/// through the module (`Lib'.lo`, as a spliced lambda's are), and the static ones
+/// of a `static struct` are folded (it is enumerated, not run).
+let private exportedTypeTexts (env: TypeEnv) (owner: QualifiedName) : ExportedTypeTexts =
+    let through = hiddenAliasOf owner
+    let mutable reads : Map<string, VarInfo> = Map.empty
+    let read (at: Expr) (name: string) =
+        let key = $"{through}.{name}"
+        reads <- Map.add key env.Variables[name] reads
+        inheritSpan at (ExprKind.ExprField (inheritSpan at (ExprKind.ExprVar through), name))
+    // a qualified name of this module's own imports (`Math.pi`), and one that is
+    // already read through its module
+    let qualified (e: Expr) =
+        e |> Blade.Unfold.mapExprPre (fun x ->
+            match x.Kind with
+            | ExprKind.ExprField ({ Kind = ExprKind.ExprVar q }, n) when env.Variables.ContainsKey $"{q}.{n}" ->
+                if q.EndsWith "'" then
+                    reads <- Map.add $"{q}.{n}" env.Variables[$"{q}.{n}"] reads
+                    Some x
+                else Some (read x $"{q}.{n}")
+            | _ -> None)
+    let home (locals: Set<string>) (e: Expr) : Expr =
+        let e = qualified e
+        let names = collectFreeVars Set.empty e |> Set.filter (fun n -> not (locals.Contains n) && env.Variables.ContainsKey n)
+        Blade.Unfold.substFree (names |> Seq.map (fun n -> (n, read e n)) |> Map.ofSeq) e
+    let own = env.LocalTypeNames |> Map.toList
+    let ownIdents = own |> List.map snd |> Set.ofList
+    let defs =
+        env.TypeDefs |> Map.map (fun _ info ->
+            match info with
+            | TDIStruct (ident, ps, fields, constraints) when not constraints.IsEmpty ->
+                let read = if ownIdents.Contains ident then home (fields |> List.map fst |> Set.ofList) else qualified
+                TDIStruct (ident, ps, fields, constraints |> List.map read)
+            | _ -> info)
+    // the bounds of an alias; the types around them are read from TypeDefs
+    let rec bounds (t: TypeExpr) : TypeExpr option =
+        match resolveSurfaceAlias env 8 t with
+        | TyArray (elem, ixs) -> bounds elem |> Option.map (fun elem -> TyArray (elem, ixs))
+        | TyBounded (inner, lo, hi) -> Some (TyBounded (inner, Option.map (home Set.empty) lo, Option.map (home Set.empty) hi))
+        | _ -> None
+    let aliases =
+        own |> List.choose (fun (source, ident) ->
+            if env.SurfaceAliases.ContainsKey ident then bounds (TyNamed (source, [])) |> Option.map (fun b -> (ident, b))
+            else None)
+        |> Map.ofList
+    let foldable = StaticEval.knownBuiltinNames ()
+    // None = it reads something with no literal (a static function): the struct
+    // is then no index type in an importer, which refuses `range<..>` of it
+    let foldedDomain (info: StaticEval.StructStaticInfo) : StaticEval.StructStaticInfo option =
+        let fields = Set.ofList info.Fields
+        let literal (v: int64) =
+            let magnitude (n: int64) = mkExpr noSpan (ExprKind.ExprLit (LitInt n))
+            if v < 0L then mkExpr noSpan (ExprKind.ExprUnaryOp (OpNeg, magnitude (-v))) else magnitude v
+        let literals =
+            env.StaticValues |> Map.toSeq
+            |> Seq.choose (fun (n, v) ->
+                match v with
+                | _ when fields.Contains n -> None
+                | StaticEval.SVInt k -> Some (n, literal k)
+                | StaticEval.SVInt32 k -> Some (n, literal (int64 k))
+                | StaticEval.SVFloat f -> Some (n, mkExpr noSpan (ExprKind.ExprLit (LitFloat f)))
+                | StaticEval.SVBool b -> Some (n, mkExpr noSpan (ExprKind.ExprLit (LitBool b)))
+                | _ -> None)
+            |> Map.ofSeq
+        let mutable closed = true
+        let fold (e: Expr) =
+            let e = Blade.Unfold.substFree literals e
+            if not (Set.isSubset (StaticEval.collectFreeNames e) (Set.union fields foldable)) then closed <- false
+            e
+        let axis (t: TypeExpr) =
+            match t with
+            | TyNamed ("Nat", [ TyNamed (a, []) ]) ->
+                (match env.LocalTypeNames.TryFind a |> Option.orElse (env.ImportedTypeNames.TryFind a) with
+                 | Some ident -> TyNamed ("Nat", [ TyNamed (ident, []) ])
+                 | None -> t)
+            | _ -> t
+        let folded =
+            { info with
+                Conjuncts = List.map fold info.Conjuncts
+                Declared = List.map fold info.Declared
+                FieldDecls =
+                    info.FieldDecls |> List.map (fun f ->
+                        { f with
+                            Type = axis f.Type
+                            Bound = f.Bound |> Option.map (fun b -> { b with Lo = Option.map fold b.Lo; Hi = Option.map fold b.Hi }) }) }
+        if closed then Some folded else None
+    let structs =
+        own |> List.choose (fun (source, ident) ->
+            match Map.tryFind source env.StructStatics, Map.tryFind ident env.TypeDefs with
+            | Some info, Some (TDIStruct (_, _, _, _)) when info.IsStatic -> foldedDomain info |> Option.map (fun i -> (ident, i))
+            | _ -> None)
+        |> Map.ofList
+    { Defs = defs; Aliases = aliases; Structs = structs; Reads = reads }
 
 /// One module of the pass. `exported`: what the modules before it export, by
 /// module and name. Returns the module's declarations and its own exports.
@@ -662,6 +941,7 @@ let private exportable (lambda: Expr) : bool =
 let private instantiateModuleLambdaKernels (elsewhere: string -> (string * Located<Decl> list) list)
                                            (exported: Map<string, Map<string, ExportedLambda>>)
                                            (defaulted: Map<string, Set<string>>)
+                                           (typeNames: Map<string, ModuleTypeNames>)
                                            (modul: ModuleDecl)
                                            : Located<Decl> list * Map<string, ExportedLambda> * Set<string> =
     let imports, decls = modul.Imports, modul.Decls
@@ -774,6 +1054,8 @@ let private instantiateModuleLambdaKernels (elsewhere: string -> (string * Locat
                     | _ -> None) lambda
             not (known && (Set.intersect imported (collectFreeVars Set.empty rest) |> Set.forall plain)))
     let arr = List.toArray decls
+    let brought = importedTypeNames typeNames modul
+    let crossing = crossingTypesOf brought.Units (brought.Types - brought.Units) decls
     // A splice must not detach an application from the one lambda value
     // retained by an alias, argument, tuple member or capture (formalism 4.3).
     // Erase only the kernel occurrences this pass can actually replace, then
@@ -866,23 +1148,26 @@ let private instantiateModuleLambdaKernels (elsewhere: string -> (string * Locat
                          match qualifiedAs with
                          | Some a when qn = x.Owner -> a
                          | _ -> hiddenAliasOf x.Owner
+                     let readsHome = x.NamesTypes || not x.OwnNames.IsEmpty
                      let text =
-                         if x.OwnNames.IsEmpty then x.Source
+                         if not readsHome then x.Source
                          else
                              let read (n: string) =
                                  inheritSpan x.Source (ExprKind.ExprField (inheritSpan x.Source (ExprKind.ExprVar through), n))
-                             Blade.Unfold.substFree (x.OwnNames |> Seq.map (fun n -> (n, read n)) |> Map.ofSeq) x.Source
+                             // (it crossed when it was exported, so it has a qualified spelling)
+                             let source = qualifiedText x.Crossing through x.Source |> Option.map fst |> Option.defaultValue x.Source
+                             Blade.Unfold.substFree (x.OwnNames |> Seq.map (fun n -> (n, read n)) |> Map.ofSeq) source
                      live.Add
                          { Key = (match qualifiedAs with Some a -> $"{a}.{name}" | None -> name)
                            Names =
                                Set.unionMany
                                    [ (if qualifiedAs.IsNone then Set.singleton name else Set.empty)
-                                     (if x.OwnNames.IsEmpty then Set.empty else Set.singleton through)
+                                     (if readsHome then Set.singleton through else Set.empty)
                                      x.OuterNames ]
                            Text = text
                            Pat = x.Binding
                            Through =
-                               (if not x.OwnNames.IsEmpty && through = hiddenAliasOf x.Owner then Some x.Owner else None)
+                               (if readsHome && through = hiddenAliasOf x.Owner then Some x.Owner else None)
                            Imported = true
                            Export = Some x }
          | _ -> ())
@@ -935,19 +1220,30 @@ let private instantiateModuleLambdaKernels (elsewhere: string -> (string * Locat
              | PatternKind.PatVar name, ExprKind.ExprLambda (parms, _, _) when not parms.IsEmpty ->
                  let free = collectFreeVars Set.empty b.Value
                  let export =
-                     let own = arr |> Seq.collect (fun d -> introduces d.Value) |> Set.ofSeq |> Set.intersect free
-                     // names of the module that are not VALUES (a type, a
-                     // constructor, a unit) are read by other rules there
-                     let values =
-                         arr |> Seq.collect (fun d ->
-                             match d.Value with
-                             | DeclLet _ | DeclStatic _ | DeclFunction _ -> introduces d.Value
-                             | _ -> [])
-                         |> Set.ofSeq
-                     if Set.isSubset own values && Set.isEmpty (Set.intersect free imported) && exportable b.Value then
-                         Some { Source = b.Value; Binding = b.Pattern; Owner = modul.Name
-                                OwnNames = own; OuterNames = free - own }
-                     else None
+                     let hiddenAlias = hiddenAliasOf modul.Name
+                     qualifiedText crossing hiddenAlias b.Value |> Option.bind (fun (spelled, namesTypes) ->
+                         // (the free names of the QUALIFIED text: a match arm `Red`
+                         // of the source reads as a binder of `Red`)
+                         let free = collectFreeVars Set.empty spelled
+                         let own = arr |> Seq.collect (fun d -> introduces d.Value) |> Set.ofSeq |> Set.intersect free
+                         // names of the module that are not VALUES (a unit, a type
+                         // applied as a cast) are read by other rules there; a
+                         // constructor is read through the import as a value is
+                         let values =
+                             arr |> Seq.collect (fun d ->
+                                 match d.Value with
+                                 | DeclLet _ | DeclStatic _ | DeclFunction _ -> introduces d.Value
+                                 | _ -> [])
+                             |> Set.ofSeq
+                             |> Set.union crossing.Ctors
+                         // (a text that itself reads another module through a
+                         // synthetic import has no reading where there is none)
+                         let throughHidden = free |> Set.exists (fun n -> n.EndsWith "'")
+                         if Set.isSubset own values && Set.isEmpty (Set.intersect free imported) && not throughHidden then
+                             Some { Source = b.Value; Binding = b.Pattern; Owner = modul.Name
+                                    Crossing = crossing; NamesTypes = namesTypes
+                                    OwnNames = own; OuterNames = free - own }
+                         else None)
                  if not (importsAll || free.Contains name || assigned.Contains name
                          || (free |> Set.exists assigned.Contains)
                          || (free |> Set.exists withDefaults.Contains)
@@ -991,10 +1287,12 @@ let private instantiateModuleLambdaKernels (elsewhere: string -> (string * Locat
 let private instantiateLetLambdaKernels (program: Program) : Program =
     let elsewhere = usesElsewhere program
     let modules, _ =
-        program.Modules |> List.mapFold (fun (exported, defaulted) m ->
+        program.Modules |> List.mapFold (fun (exported, defaulted, typeNames) m ->
             let key = String.concat "." m.Name
-            let decls, exports, withDefaults = instantiateModuleLambdaKernels (elsewhere m) exported defaulted m
-            { m with Decls = decls }, (Map.add key exports exported, Map.add key withDefaults defaulted)) (Map.empty, Map.empty)
+            let decls, exports, withDefaults = instantiateModuleLambdaKernels (elsewhere m) exported defaulted typeNames m
+            { m with Decls = decls },
+            (Map.add key exports exported, Map.add key withDefaults defaulted, Map.add key (importedTypeNames typeNames m) typeNames))
+            (Map.empty, Map.empty, Map.empty)
     { program with Modules = modules }
 
 // ---- THE NEVER-WRITTEN PROOF: what one declaration's text says --------------
@@ -1034,16 +1332,90 @@ let rec private visitEveryExpr (visit: Expr -> unit) (e: Expr) : unit =
          | _ -> ())
         None) e |> ignore
 
+/// The parameters of one declaration (its own and those of every lambda in it)
+/// that are ARRAYS BY THEIR ANNOTATION, so that `a(i)` reads a cell: an
+/// unannotated parameter's `a(i)` may call a function (gap G612). Fail closed:
+/// a name must be an array wherever a parameter binds it, and no `let`, `match`
+/// or `for` may bind it too. An element type that does not spell a number
+/// (`T^1`, a type alias) may be a function, so the name is dropped when the
+/// text could apply a CELL of it: `a(i)(x)`, a cell in a kernel position, or a
+/// `let` of a cell that is applied later.
+let private arrayParameterNames (d: Decl) (scopes: (Set<string> * Expr) list) : Set<string> =
+    // Some true: numbers; Some false: an array of anything; None: no array
+    let elementOf (t: TypeExpr option) : bool option =
+        let number (e: TypeExpr) =
+            match e with
+            | TyInt32 | TyInt64 | TyFloat32 | TyFloat64 | TyComplex64 | TyComplex128 | TyBool -> true
+            | TyNamed (n, _) -> isBuiltinScalar n
+            | _ -> false
+        match t with
+        | Some (TyArray (e, _ :: _)) -> Some (number e)
+        | Some (TyVar (_, Some k)) when k >= 1 -> Some false
+        | Some (TyAbstractArray (e, { Kind = ExprKind.ExprLit (LitInt k) }, _)) when k >= 1L -> Some (number e)
+        | _ -> None
+    let declared = ResizeArray<string * bool option>()
+    let rebound = System.Collections.Generic.HashSet<string>()
+    let applied = System.Collections.Generic.HashSet<string>()
+    let cellUse = System.Collections.Generic.HashSet<string>()
+    let cellLets = ResizeArray<string * string list>()
+    let rec cellOf (e: Expr) =
+        match e.Kind with
+        | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, _) -> Some n
+        | ExprKind.ExprApp (h, _) | ExprKind.ExprTyped (h, _) -> cellOf h
+        | _ -> None
+    let useCell (e: Expr) = cellOf e |> Option.iter (cellUse.Add >> ignore)
+    let bindLet (b: Binding) =
+        let names = patternNames b.Pattern
+        for n in names do rebound.Add n |> ignore
+        cellOf b.Value |> Option.iter (fun a -> cellLets.Add ((a, names)))
+    let rec stmts (ss: Stmt list) =
+        for s in ss do
+            match unwrapStmt s with
+            | StmtLet b -> bindLet b
+            | StmtForIn (v, _, body) -> rebound.Add v |> ignore; stmts body
+            | _ -> ()
+    let functionParams (f: FunctionDecl) = for p in f.Params do declared.Add ((p.Name, elementOf p.Type))
+    (match d with
+     | DeclFunction f -> functionParams f
+     | DeclImpl impl -> impl.Methods |> List.iter functionParams
+     | _ -> ())
+    for (_, e) in scopes do
+        visitEveryExpr (fun x ->
+            match x.Kind with
+            | ExprKind.ExprLambda (ps, _, _) -> for p in ps do declared.Add ((p.Name, elementOf p.Type))
+            | ExprKind.ExprLet (b, _) -> bindLet b
+            | ExprKind.ExprMatch (_, cases) -> for c in cases do for n in patternNames c.Pattern do rebound.Add n |> ignore
+            | ExprKind.ExprBlock (ss, _) -> stmts ss
+            | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar n }, _) -> applied.Add n |> ignore
+            | ExprKind.ExprApp (h, _) -> useCell h
+            | ExprKind.ExprBinOp (_, (OpApply | OpBind | OpFunctor | OpComposeObj | OpComposeMeth | OpCompose), l, r) -> useCell l; useCell r
+            | ExprKind.ExprObjectFor k | ExprKind.ExprReynolds (k, _) | ExprKind.ExprReduce (_, k, _, _)
+            | ExprKind.ExprSort (_, k) | ExprKind.ExprMask (_, k) -> useCell k
+            | ExprKind.ExprFor (src, _, k) ->
+                (match src with ForKernel k -> useCell k | ForArrays _ -> ())
+                Option.iter useCell k
+            | _ -> ()) e
+    for (a, names) in cellLets do
+        if names |> List.exists applied.Contains then cellUse.Add a |> ignore
+    declared
+    |> Seq.groupBy fst
+    |> Seq.choose (fun (n, uses) ->
+        let elements = uses |> Seq.map snd |> List.ofSeq
+        let numbers = elements |> List.forall ((=) (Some true))
+        if elements |> List.forall Option.isSome && not (rebound.Contains n) && (numbers || not (cellUse.Contains n)) then Some n
+        else None)
+    |> Set.ofSeq
+
 /// (holds an assignment to anything, a recursive array or a call through one
-/// of its parameters; names a qualified name).
-let private assignsAnything (scopes: (Set<string> * Expr) list) : bool * bool =
+/// of its parameters; names a qualified name). `arrays`: the parameters whose
+/// application is a read (arrayParameterNames).
+let private assignsAnything (arrays: Set<string>) (scopes: (Set<string> * Expr) list) : bool * bool =
     let mutable assigns = false
     let mutable qualified = false
     // The IR alias proof treats an unresolved call as possibly writing.
     // A call through a parameter is unresolved here too (G510). Track
-    // lambda parameters as well as the declaration's parameters; this
-    // also declines array-parameter applications until their types
-    // distinguish a read from a higher-order call.
+    // lambda parameters as well as the declaration's parameters; an
+    // application of one whose annotation is an array is a read (G612).
     let parameterNames =
         let mutable all = scopes |> List.map fst |> Set.unionMany
         for (_, e) in scopes do
@@ -1053,7 +1425,7 @@ let private assignsAnything (scopes: (Set<string> * Expr) list) : bool * bool =
                     all <- Set.union all (ps |> List.map _.Name |> Set.ofList)
                     None
                 | _ -> None) e |> ignore
-        all
+        Set.difference all arrays
     let rec stmts (ss: Stmt list) =
         for s in ss do
             match unwrapStmt s with
@@ -1085,8 +1457,9 @@ let private assignsAnything (scopes: (Set<string> * Expr) list) : bool * bool =
 // only. So, over everything a declaration that crosses an import reaches, a
 // call or a kernel position whose callee the text does not name as a declared
 // function, a lambda written there or an operator is a possible write
-// (`unresolvedCallee`), and so is an imported `let` that is not plain data (a
-// function value, a loop object, an uncomputed map).
+// (`unresolvedCallee`), and so is an imported `let` that is neither plain data
+// nor a lambda written there (`isNamedLambda`): a call's result, a loop object,
+// an uncomputed map.
 
 /// What a module's imports bind: the aliases and the selected names of the
 /// PROGRAM's modules, and the names of every other import (a provider, a
@@ -1144,12 +1517,13 @@ let private flattenQualifiedReads (scope: ImportScope) (e: Expr) : Expr =
 /// The first callee of a declaration that its text does not resolve, described;
 /// and every name it applies. A head is resolved when it is a name no binder of
 /// the declaration binds (its declaration is judged where the name leads), a
-/// lambda written there, or a local array read by position; a kernel position
-/// when it holds one of the first two or an operator.
-let private unresolvedCallee (scopes: (Set<string> * Expr) list) : string option * Set<string> =
+/// lambda written there, or a local array (`arrays`: a parameter annotated as
+/// one) read by position; a kernel position when it holds one of the first two
+/// or an operator.
+let private unresolvedCallee (arrays: Set<string>) (scopes: (Set<string> * Expr) list) : string option * Set<string> =
     let locals = System.Collections.Generic.HashSet<string>()
     let maybeCallable = System.Collections.Generic.HashSet<string>()
-    let bindOpen (n: string) = locals.Add n |> ignore; maybeCallable.Add n |> ignore
+    let bindOpen (n: string) = locals.Add n |> ignore; (if not (arrays.Contains n) then maybeCallable.Add n |> ignore)
     let rec isArrayValue (e: Expr) =
         match e.Kind with
         | ExprKind.ExprTyped (_, TyArray _) -> true
@@ -1268,7 +1642,19 @@ type private NeverWrittenModule =
       Decls: Decl array
       /// Types, constructors, units and interfaces: names that run nothing.
       NotValues: Set<string>
+      /// The names some assignment of the module writes.
+      Assigned: Lazy<Set<string>>
       Texts: Lazy<NeverWrittenText> array }
+
+/// Is the declaration a lambda under a name nothing reassigns (`let f =
+/// lambda(x: Float64) -> ..`)? A call `Lib.f(x)` then runs that text, which is
+/// judged like a function's, and the alias plan resolves the name to the same
+/// callable (OptimizeTranspose.CallableLetProgram, gap G612).
+let private isNamedLambda (m: NeverWrittenModule) (i: int) : bool =
+    match m.Decls[i] with
+    | DeclLet { Mutability = BindLet; Type = None; Pattern = { Kind = PatternKind.PatVar n }; Value = { Kind = ExprKind.ExprLambda _ } } ->
+        not (m.Assigned.Value.Contains n)
+    | _ -> false
 
 let private neverWrittenModuleOf (programModules: Set<string>) (key: string) (decls: Located<Decl> list) (imports: ImportDecl list) : NeverWrittenModule =
     let scope = importScopeOf programModules decls imports
@@ -1280,8 +1666,9 @@ let private neverWrittenModuleOf (programModules: Set<string>) (key: string) (de
             let freeOf ss = ss |> List.map (fun (bound, e) -> collectFreeVars bound e) |> Set.unionMany
             let free0 = freeOf asWritten
             let free = freeOf scopes
-            let assigns, qualified = assignsAnything scopes
-            let callee, applied = unresolvedCallee scopes
+            let arrays = arrayParameterNames d scopes
+            let assigns, qualified = assignsAnything arrays scopes
+            let callee, applied = unresolvedCallee arrays scopes
             let shadowed =
                 free |> Set.filter (fun n ->
                     match n.LastIndexOf '.' with
@@ -1313,6 +1700,24 @@ let private neverWrittenModuleOf (programModules: Set<string>) (key: string) (de
               match d with
               | DeclType _ | DeclUnit _ | DeclInterface _ -> introducedNames d
               | _ -> []) |> Set.ofList
+      Assigned =
+          lazy (
+              let mutable names = Set.empty
+              let target (l: Expr) = names <- Set.union names (collectFreeVars Set.empty l)
+              let rec stmts (ss: Stmt list) =
+                  for s in ss do
+                      match unwrapStmt s with
+                      | StmtAssign (l, _, _) -> target l
+                      | StmtForIn (_, _, body) -> stmts body
+                      | _ -> ()
+              for d in arr do
+                  for (_, e) in neverWrittenScopes d do
+                      visitEveryExpr (fun x ->
+                          match x.Kind with
+                          | ExprKind.ExprAssign (l, _) -> target l
+                          | ExprKind.ExprBlock (ss, _) -> stmts ss
+                          | _ -> ()) e
+              names)
       Texts = arr |> Array.map textOf }
 
 /// What a free name of a module's declaration leads to.
@@ -1355,7 +1760,7 @@ let private namedCode (modules: Map<string, NeverWrittenModule>) (at: NeverWritt
 /// alias plan cannot resolve? (A `let` of `start`'s own module is not asked:
 /// its value may not be checked yet, and the plan reads that module whole.)
 let private mayWriteAcrossImports (modules: Map<string, NeverWrittenModule>) (isPlainData: string -> string -> bool)
-                                  (start: NeverWrittenModule) (first: int) : string option =
+                                  (start: NeverWrittenModule) (at: NeverWrittenModule) (first: int) : string option =
     let seen = System.Collections.Generic.HashSet<struct (string * int)>()
     let shown (m: NeverWrittenModule) (i: int) =
         match neverWrittenBinders (m.Decls[i]) with
@@ -1382,10 +1787,77 @@ let private mayWriteAcrossImports (modules: Map<string, NeverWrittenModule>) (is
                         match owner.Decls[j] with
                         | DeclLet _ | DeclStatic _
                             when owner.Key <> start.Key
+                                 && not (isNamedLambda owner j)
                                  && not (neverWrittenBinders (owner.Decls[j]) |> List.forall (isPlainData owner.Key)) ->
-                            Some $"{shown m i} names {shown owner j}, which is not plain data (a function value, a loop object or an uncomputed map of another module)"
+                            Some $"{shown m i} names {shown owner j}, which is not plain data (a computed function value, a loop object or an uncomputed map of another module)"
                         | _ -> go owner j)
-    go start first
+    go at first
+
+/// A CALL ROOT'S REACH ACROSS IMPORTS (gap G611): `let E = Lib.mk()` may share
+/// its cells with whatever the declarations it leads to name, so the reach is
+/// followed into the other modules, as the storage plan's is
+/// (OptimizeTranspose.aliasPlanChain, reachOf). The other modules'
+/// declarations it enters, or why it cannot be followed. A FUNCTION is entered
+/// (a function has no cells). A `let` of numbers shares nothing and stops
+/// there. A `let` ARRAY of another module refuses the reach: E may hold its
+/// very cells, and what writes them is judged by no proof of this module.
+let private reachAcrossImports (modules: Map<string, NeverWrittenModule>) (isNumber: string -> string -> bool)
+                               (me: NeverWrittenModule) (from: int list) : Result<Set<struct (string * int)>, string> =
+    let seen = System.Collections.Generic.HashSet<struct (string * int)>()
+    let mutable entered = Set.empty
+    // TAILCALLS-OFF: grows with the depth of the program's reference chain, one frame per declaration.
+    let rec go (m: NeverWrittenModule) (i: int) : string option =
+        if not (seen.Add (struct (m.Key, i))) then None
+        else
+            StackGuard.check "type checking" noSpan
+            let text = m.Texts[i].Value
+            text.Free |> Seq.tryPick (fun n ->
+                match namedCode modules m n with
+                | None | Some RunsNothing -> None
+                | Some (NotJudged _) when text.Shadowed.Contains n -> None
+                | Some (NotJudged w) -> Some w
+                | Some (JudgedDecl (owner, j)) when owner.Key = me.Key -> go owner j
+                | Some (JudgedDecl (owner, j)) ->
+                    match owner.Decls[j] with
+                    | DeclLet _ | DeclStatic _ when not (isNamedLambda owner j) ->
+                        let names = neverWrittenBinders (owner.Decls[j])
+                        if not names.IsEmpty && names |> List.forall (isNumber owner.Key) then None
+                        else Some (System.String.Join (", ", names |> List.map (fun b -> $"`{owner.Key}.{b}`")) + " is a value of another module that may have cells to share")
+                    | _ ->
+                        entered <- Set.add (struct (owner.Key, j)) entered
+                        go owner j)
+    match from |> List.tryPick (go me) with
+    | Some why -> Error why
+    | None -> Ok entered
+
+/// Every declaration of the program's OTHER modules that names one of
+/// `entered`, transitively, with those: a value made by one of them may share
+/// cells with what the same function made elsewhere, so each must write
+/// nothing, as the storage plan's closure asks of every callable that names a
+/// member of the reach.
+let private namersAcrossImports (modules: Map<string, NeverWrittenModule>) (me: NeverWrittenModule)
+                                (entered: Set<struct (string * int)>) : Set<struct (string * int)> =
+    if entered.IsEmpty then entered
+    else
+        let named =
+            [ for KeyValue (key, m) in modules do
+                if key <> me.Key then
+                    for i in 0 .. m.Decls.Length - 1 do
+                        let targets =
+                            m.Texts[i].Value.Free |> Set.toList |> List.choose (fun n ->
+                                match namedCode modules m n with
+                                | Some (JudgedDecl (owner, j)) -> Some (struct (owner.Key, j))
+                                | _ -> None)
+                        if not targets.IsEmpty then (struct (key, i), targets) ]
+        let mutable members = entered
+        let mutable changed = true
+        while changed do
+            changed <- false
+            for (d, targets) in named do
+                if not (members.Contains d) && targets |> List.exists members.Contains then
+                    members <- members.Add d
+                    changed <- true
+        members
 
 /// THE NEVER-WRITTEN PROOF OF STORED ALIASES, the checker's half
 /// (docs/plans/plan-identity-transpose-compute.md 2.1 second step, 2.6;
@@ -1415,7 +1887,7 @@ let private mayWriteAcrossImports (modules: Map<string, NeverWrittenModule>) (is
 /// source, the alias; for a CALL root also every top-level name the root's
 /// declaration reaches through references, transitively -- a call's result
 /// may share storage with its arguments or with what the callee reads; a reach
-/// that enters another module is refused, G611), the
+/// that enters another module is followed there, reachAcrossImports), the
 /// MEMBERS are S plus every top-level binder whose declaration names a member
 /// (a view, alias, tuple, map or call result derived from one may share its
 /// storage), to a fixpoint. Ok iff no other module of the program imports
@@ -1425,6 +1897,7 @@ let private mayWriteAcrossImports (modules: Map<string, NeverWrittenModule>) (is
 /// Builtins are assumed to write
 /// nothing (no builtin takes a `mut` argument).
 let private storedAliasWriteProof (modul: ModuleDecl) (programModules: ModuleDecl list) (isPlainData: string -> string -> bool)
+                                  (isNumber: string -> string -> bool)
                                   (importedElsewhere: string option)
                                   : string -> bool -> string list -> Result<string, string> =
     let decls = modul.Decls
@@ -1433,7 +1906,7 @@ let private storedAliasWriteProof (modul: ModuleDecl) (programModules: ModuleDec
         decls |> List.map (fun d ->
             let scopes = neverWrittenScopes d.Value
             let free = scopes |> List.map (fun (bound, e) -> collectFreeVars bound e) |> Set.unionMany
-            let assigns, qualified = assignsAnything scopes
+            let assigns, qualified = assignsAnything (arrayParameterNames d.Value scopes) scopes
             (neverWrittenBinders d.Value, free, assigns, qualified))
         |> List.toArray
     let topNames = facts |> Array.collect (fun (bs, _, _, _) -> List.toArray bs) |> Set.ofArray
@@ -1444,19 +1917,23 @@ let private storedAliasWriteProof (modul: ModuleDecl) (programModules: ModuleDec
     // names one that does -- and, for each, why what it leads to may write
     // (None: judged, and it writes nothing). Built on the first question: most
     // programs ask none.
-    let crossing : Lazy<Map<int, string option>> =
+    let texts : Lazy<NeverWrittenModule * Map<string, NeverWrittenModule>> =
         lazy (
             let moduleKey (m: ModuleDecl) = String.concat "." m.Name
             let keys = programModules |> List.map moduleKey |> Set.ofList
             let me = neverWrittenModuleOf keys (moduleKey modul) decls modul.Imports
+            let modules =
+                programModules
+                |> List.filter (fun m -> moduleKey m <> me.Key)
+                |> List.map (fun m -> (moduleKey m, neverWrittenModuleOf keys (moduleKey m) m.Decls m.Imports))
+                |> Map.ofList
+                |> Map.add me.Key me
+            (me, modules))
+    let crossing : Lazy<Map<int, string option>> =
+        lazy (
+            let me, modules = texts.Value
             if me.Imports.Qualified.IsEmpty && me.Imports.Selected.IsEmpty && me.Imports.Unjudged.IsEmpty then Map.empty
             else
-                let modules =
-                    programModules
-                    |> List.filter (fun m -> moduleKey m <> me.Key)
-                    |> List.map (fun m -> (moduleKey m, neverWrittenModuleOf keys (moduleKey m) m.Decls m.Imports))
-                    |> Map.ofList
-                    |> Map.add me.Key me
                 let namesImport (i: int) =
                     let text = me.Texts[i].Value
                     text.Free |> Set.exists (fun n ->
@@ -1474,7 +1951,7 @@ let private storedAliasWriteProof (modul: ModuleDecl) (programModules: ModuleDec
                         if not (cross.Contains i) && not (Set.isEmpty (Set.intersect (refsTop[i]) names)) then
                             cross <- cross.Add i
                             changed <- true
-                cross |> Seq.map (fun i -> (i, mayWriteAcrossImports modules isPlainData me i)) |> Map.ofSeq)
+                cross |> Seq.map (fun i -> (i, mayWriteAcrossImports modules isPlainData me me i)) |> Map.ofSeq)
     let crossingWhy (i: int) : string option = crossing.Value |> Map.tryFind i |> Option.flatten
     let writingNamesLazy = lazy (
         let mutable w = Set.empty
@@ -1523,34 +2000,60 @@ let private storedAliasWriteProof (modul: ModuleDecl) (programModules: ModuleDec
                 visit root
                 seen.Remove root
         let seeds = Set.union (Set.ofList seedNames) backward
+        // A root that needs its reach is judged by its OWN declaration too, and
+        // by every declaration in the reach: what the root's value may share
+        // is decided by that code.
+        let reachDecls =
+            if not rootIsCall then []
+            else (Set.add root backward) |> Set.toList |> List.choose (fun n -> Map.tryFind n declOf)
+        // The reach's part in other modules, with what names it there.
+        let foreignReach =
+            if reachDecls |> List.exists crossing.Value.ContainsKey then
+                let me, modules = texts.Value
+                reachAcrossImports modules isNumber me reachDecls |> Result.map (namersAcrossImports modules me)
+            else Ok Set.empty
+        match foreignReach with
+        | Error why ->
+            Error $"the call that makes `{root}` leads to another module's code whose cells its value may share: {why}"
+        | Ok foreign ->
+        // ... and this module's declarations that name it: `let Z = Lib.mk()`
+        // beside `let E = Lib.mk()` is a member, as in the IR closure.
+        let namesForeign =
+            if foreign.IsEmpty then Set.empty
+            else
+                let me, modules = texts.Value
+                [ 0 .. facts.Length - 1 ]
+                |> List.filter (fun i ->
+                    me.Texts[i].Value.Free |> Set.exists (fun n ->
+                        match namedCode modules me n with
+                        | Some (JudgedDecl (owner, j)) -> foreign.Contains (struct (owner.Key, j))
+                        | _ -> false))
+                |> Set.ofList
         let mutable members = seeds
         let mutable changed = true
         while changed do
             changed <- false
             for i in 0 .. facts.Length - 1 do
                 let (bs, _, _, _) = facts[i]
-                if not (Set.isEmpty (Set.intersect (refsTop[i]) members))
+                if (namesForeign.Contains i || not (Set.isEmpty (Set.intersect (refsTop[i]) members)))
                    && bs |> List.exists (fun b -> not (members.Contains b)) then
                     members <- Set.union members (Set.ofList bs)
                     changed <- true
-        // A root that needs its reach is judged by its OWN declaration too, and
-        // by every declaration in the reach: what the root's value may share
-        // is decided by that code (a call into another module, `Lib.get()`,
-        // names an import and fails here).
-        let reachDecls =
-            if not rootIsCall then []
-            else (Set.add root backward) |> Set.toList |> List.choose (fun n -> Map.tryFind n declOf)
-        // The reach of a call root stays inside this module (G611): the
-        // storage plan's own reach is not proved to follow another module's.
-        match reachDecls |> List.tryFind crossing.Value.ContainsKey with
-        | Some i ->
-            Error $"{nameOfDecl i} (in the reach of `{root}`, whose cells may be shared with what it names) names another module's code, and a call root's reach is not followed across an import"
+        let foreignWriter =
+            if foreign.IsEmpty then None
+            else
+                let me, modules = texts.Value
+                foreign |> Seq.tryPick (fun (struct (key, j)) ->
+                    Map.tryFind key modules |> Option.bind (fun m -> mayWriteAcrossImports modules isPlainData me m j))
+        match foreignWriter with
+        | Some why ->
+            Error $"the call that makes `{root}` leads to another module's code, and code that names it there may write ({why})"
         | None ->
         let offender =
             (reachDecls |> List.tryFind writingDecl)
             |> Option.orElse (
                 [ 0 .. facts.Length - 1 ] |> List.tryFind (fun i ->
-                    not (Set.isEmpty (Set.intersect (refsTop[i]) members)) && writingDecl i))
+                    (namesForeign.Contains i || not (Set.isEmpty (Set.intersect (refsTop[i]) members))) && writingDecl i))
         match offender with
         | Some i ->
             let (_, _, assigns, foreign) = facts[i]
@@ -1567,7 +2070,9 @@ let private storedAliasWriteProof (modul: ModuleDecl) (programModules: ModuleDec
         | None ->
             let derived = Set.difference members seeds
             let seedTxt = named (Set.ofList seedNames)
-            let backTxt = if backward.IsEmpty then "" else $"; the call's reach ({named backward}) is never written either"
+            let backTxt =
+                (if backward.IsEmpty then "" else $"; the call's reach ({named backward}) is never written either")
+                + (if foreign.IsEmpty then "" else "; the other modules' code it leads to writes nothing")
             Ok ($"never written (module-wide, syntactic): no assignment, mutating call or writing definition names {seedTxt}"
                 + (if derived.IsEmpty then "" else $" or a value that may share their storage ({named derived})")
                 + backTxt
@@ -1627,7 +2132,17 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
          match Map.tryFind owner env.ModuleExports |> Option.bind (fun x -> Map.tryFind name x.Variables) with
          | Some vi -> plain vi.Type
          | None -> false
-     env.Shared.StoredAliasNeverWritten.Value <- storedAliasWriteProof modul env.ProgramModules isPlainData importedElsewhere)
+     // ... and as one NUMBER (it has no cells a call's result could share).
+     let isNumber (owner: string) (name: string) =
+         let rec number (t: IRType) =
+             match IR.stripUnits (env.Shared.Subst.Resolve t) with
+             | IRTScalar _ -> true
+             | IRTIdxTagged (t, _) -> number t
+             | _ -> false
+         match Map.tryFind owner env.ModuleExports |> Option.bind (fun x -> Map.tryFind name x.Variables) with
+         | Some vi -> number vi.Type
+         | None -> false
+     env.Shared.StoredAliasNeverWritten.Value <- storedAliasWriteProof modul env.ProgramModules isPlainData isNumber importedElsewhere)
     // MODULE-scope ring (rec-window, P3 print replay): a module-level `let
     // rec` read by another module is observed beyond this module's tail scan.
     let ringImportedElsewhere =
@@ -1682,9 +2197,11 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
     let crossModuleStaticSeed = importedStaticSeed env modul.Decls
     let env = { env with StaticValues = Map.fold (fun acc k v -> Map.add k (StaticEval.normalizeStatic v) acc) env.StaticValues crossModuleStaticSeed }
     let declsForStaticResolution = seedImportedStaticsIntoDecls crossModuleStaticSeed modul.Decls
+    let mutable moduleStatics : StaticEval.StaticEnv option = None
     let env, staticAssertErrors =
-        match StaticEval.resolveStatics declsForStaticResolution with
+        match StaticEval.resolveStaticsWith (importedStaticFunctions env modul.Decls) declsForStaticResolution with
         | Ok (se, failures) ->
+            moduleStatics <- Some se
             staticWidths.Clear()
             for kv in se.Widths do staticWidths[kv.Key] <- kv.Value
             let env' = { env with StaticValues = Map.fold (fun acc k v -> Map.add k v acc) env.StaticValues se.Values }
@@ -1723,12 +2240,14 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
                 let e' = bindVarSimple funcDecl.Name funcVarId funcType e
                 // Stash the AST so lowerIndexTypeList can inline the body when
                 // this function appears in an eta-reduced DepIdx position.
-                { e' with StaticFunctions = Map.add funcDecl.Name funcDecl e'.StaticFunctions }
+                { e' with StaticFunctions = Map.add funcDecl.Name funcDecl e'.StaticFunctions
+                          ForwardStatics = Map.add funcDecl.Name funcVarId e'.ForwardStatics }
             | DeclStatic binding ->
                 let name = match binding.Pattern.Kind with PatternKind.PatVar n -> n | _ -> "_"
                 let varId = e.Shared.Builder.FreshId()
-                bindVarSimple name varId (e.Shared.Subst.Fresh()) e
-            | _ -> e) env
+                let e' = bindVarSimple name varId (e.Shared.Subst.Fresh()) e
+                { e' with ForwardStatics = Map.add name varId e'.ForwardStatics }
+            | _ -> e) { env with ForwardStatics = Map.empty }
     
     let mutable currentEnv = preEnv
     let mutable decls = []
@@ -1904,6 +2423,12 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
                 let varId = currentEnv.Shared.Builder.FreshId()
                 currentEnv <- bindVarSimple n varId (currentEnv.Shared.Subst.Fresh()) currentEnv
 
+    // What an importer's calls of this module's static functions read (G617).
+    moduleStatics |> Option.iter (fun statics ->
+        for d in modul.Decls do
+            match d.Value with
+            | DeclFunction fd when fd.IsStatic -> env.Shared.StaticHomes[fd] <- statics
+            | _ -> ())
     // (Instances made while this module was checked are this module's to emit.)
     let variants = List.ofSeq currentEnv.Shared.ArrowVariantDecls
     currentEnv.Shared.ArrowVariantDecls.Clear()
@@ -2072,7 +2597,9 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
                    // An assigned variable holds whatever was last written:
                    // never a proven index (G474).
                    Positions = assignedVars
-                   LabelOrdinals = labelOrdinalParams isLabelType assignedVars typedModule
+                   // (a copy: Positions grows during zonk)
+                   Assigned = System.Collections.Generic.HashSet<IRId>(assignedVars)
+                   LabelOrdinals = System.Collections.Generic.HashSet<IRId>()
                    IsCompilerName = currentEnv.Shared.Builder.IsCompilerName
                    Proven = System.Collections.Generic.HashSet<IRId>()
                    DataVars = System.Collections.Generic.HashSet<IRId>()
@@ -2088,6 +2615,7 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
                        | _ -> None
                    EnumLabels = textEnumLabelsOfTag currentEnv
                    EnumKeys = fun tag -> intEnumKeysOfTag currentEnv tag
+                   KeyedAxes = fun ix -> Blade.TypeLower.keyedEnumAxes currentEnv ix
                    IndexExtent = fun tag ->
                        match Map.tryFind tag currentEnv.TypeDefs with
                        | Some (TDIIndexType (_, idx, _)) when idx.IxKind = IxKPlain && idx.Symmetry = SymNone ->
@@ -2109,6 +2637,10 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
                                  | None -> None)
                             | _ -> None)
                        | _ -> None }
+        // (read under the context above: a compound range's coordinates are
+        // named by its KeyedAxes)
+        subscriptGuardCtx.Value |> Option.iter (fun ctx ->
+            ctx.LabelOrdinals.UnionWith (labelOrdinalParams isLabelType assignedVars typedModule))
         try zonkModule currentEnv.Shared.Subst typedModule
         finally subscriptGuardCtx.Value <- saved
     // Late direct-application rank check, on the zonked tree -- see
@@ -2183,11 +2715,19 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
     let groupKeysErrors =
         zonked.Decls |> List.collect declGroupKeysRoots
                      |> List.collect (fun (pos, e) -> collectGroupKeysEscapes currentEnv.Shared.Subst pos e)
+    // `group_by` over something that is no grouping (G573). Quiet beside other
+    // errors: an unresolved operand proves nothing, and a grouping passed as an
+    // argument is reported at the argument (BL3017 above).
+    let nonGroupingErrors =
+        if List.isEmpty errors && List.isEmpty staticAssertErrors && List.isEmpty groupKeysErrors then
+            zonked.Decls |> List.collect declExprs
+                         |> List.collect (collectNonGroupings currentEnv.Shared.Subst)
+        else []
     // Grouped values returned out of a callable (R7): structural on the
     // zonked types, so it runs beside the group_keys sweep. Suppressed when
     // the module already has errors (an unresolved body type proves nothing).
     let groupedReturnErrors =
-        if List.isEmpty errors && List.isEmpty groupKeysErrors then
+        if List.isEmpty errors && List.isEmpty groupKeysErrors && List.isEmpty nonGroupingErrors then
             zonked.Decls |> List.collect (collectGroupedReturnEscapes currentEnv.Shared.Subst)
         else []
     // Escaping closures that share a reassigned local (collectMutCaptureEscapes):
@@ -2233,7 +2773,13 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
                               |> List.collect (collectGenericProjectionErrors currentEnv)
                               |> List.truncate 1
         else []
-    (zonked, staticAssertErrors @ errors @ rankErrors @ treeArgErrors @ subscriptErrors @ mixErrors @ enumKeyErrors @ zeroErrors @ writeErrors @ groupKeysErrors @ groupedReturnErrors @ mutCaptureErrors @ numericMetErrors @ genericProjectionErrors)
+    // The unit conversions inside lambda bodies (TypeCheckUnitSettle), last: the
+    // walk reads the types every sweep above has judged.
+    let settled, unitErrors =
+        if [ errors; staticAssertErrors; rankErrors; subscriptErrors; mixErrors ] |> List.forall List.isEmpty then
+            Blade.TypeCheckUnitSettle.settleModuleUnits currentEnv typedModule zonked
+        else zonked, []
+    (settled, staticAssertErrors @ errors @ rankErrors @ treeArgErrors @ subscriptErrors @ mixErrors @ enumKeyErrors @ zeroErrors @ writeErrors @ groupKeysErrors @ nonGroupingErrors @ groupedReturnErrors @ mutCaptureErrors @ numericMetErrors @ genericProjectionErrors @ unitErrors)
 
 /// BL2009 for a C++ GLOBAL TYPE name two origins define (deep review R1, a
 /// D11 leftover). A provider load's generated types (`<b>__vars`, `<b>__dims`,
@@ -2343,17 +2889,21 @@ let checkProgram (written: System.Collections.Generic.HashSet<string>) (program:
             finalEnv.LocalTypeNames.ContainsKey k || finalEnv.ImportedTypeNames.ContainsKey k
         let isCtorScopeKey (k: string) =
             finalEnv.LocalCtorNames.ContainsKey k || finalEnv.ImportedCtorNames.ContainsKey k
+        let typeTexts = exportedTypeTexts finalEnv modul.Name
         let export : TypeModuleExport = {
             Variables = finalEnv.Variables |> Map.filter (fun k _ -> not (k.Contains(".")))
             TypeDefs =
-                finalEnv.TypeDefs |> Map.filter (fun k _ ->
+                typeTexts.Defs |> Map.filter (fun k _ ->
                     Blade.Types.TypeOrigins.isQualified k || (not (k.Contains(".")) && not (isScopeKey k)))
             VariantTags =
                 finalEnv.VariantTags |> Map.filter (fun k _ ->
                     Blade.Types.TypeOrigins.isQualified k || (not (k.Contains(".")) && not (isCtorScopeKey k)))
             TypeNames = finalEnv.LocalTypeNames
             CtorNames = finalEnv.LocalCtorNames
-            Units = finalEnv.Units
+            Units = finalEnv.Units |> Map.filter (fun k _ -> not (k.Contains "."))
+            SurfaceAliases = typeTexts.Aliases
+            StructStatics = typeTexts.Structs
+            HomeReads = typeTexts.Reads
             StaticFunctions = finalEnv.StaticFunctions |> Map.filter (fun k _ -> not (k.Contains(".")))
             StaticValues = finalEnv.StaticValues |> Map.filter (fun k _ -> not (k.Contains(".")))
         }
@@ -2375,7 +2925,7 @@ let checkProgram (written: System.Collections.Generic.HashSet<string>) (program:
     let warnings = env.Shared.Warnings |> Seq.toList
     // G190 (c): the declared `mut` positions, for lowering's storage check
     Blade.Types.MutParamTable.publish env.Shared.MutParamPositions
-    ({ Modules = List.map fst finished }, env.Shared.Builder, allErrors, warnings)
+    ({ Modules = List.map fst finished; DerivedTypeVars = env.Shared.Subst.OpenDerivedVars }, env.Shared.Builder, allErrors, warnings)
 
 // 13. Public Entry Point
 
@@ -2496,6 +3046,7 @@ let private degenerateFloatLiteralErrors (program: Program) : CompileError list 
              | SymBaseExtent e -> walk e
              | SymBaseIndex t -> walkTy t
              | SymBaseProduct ts -> ts |> List.iter walkTy)
+        | TyProduct factors -> factors |> List.iter walkTy
         | TyBoundedIdx (lo, hi) -> walk lo; walk hi
         | TyChunked (inner, spec) -> walkTy inner; walk spec
         | TyEquivIdx (d, g, r) -> walk d; walkTy g; walkTy r
@@ -2588,7 +3139,8 @@ let private degenerateFloatLiteralErrors (program: Program) : CompileError list 
 /// (an extent the compiler mints, a deduced empty compact pool, a range or a
 /// filter empty at run time are legal). What it refuses:
 ///   * an index type whose extent is statically zero: `Idx<0>`, `SymIdx<r, 0>`,
-///     `AntisymIdx<r, 0>`, `HermitianIdx<0>` -- an extent the static evaluator
+///     `AntisymIdx<r, 0>`, `HermitianIdx<0>`, a factor of a product
+///     (`<Idx<3>, Idx<0>>`, G618) -- an extent the static evaluator
 ///     folds to 0, so any `let static` it names counts however that static was
 ///     written: `%`, `^`, a static function, a decided `if`, another module's
 ///     static (G615). Any position a type is written: an alias, an annotation,
@@ -2598,80 +3150,69 @@ let private degenerateFloatLiteralErrors (program: Program) : CompileError list 
 ///     and a ragged literal's empty row are content of a non-empty array).
 /// The static range `lo..hi` with lo >= hi is refused where it is typed
 /// (TypeCheckInfer.inferDotDotRange), the static evaluator being there.
+/// The same walk refuses an extent PAST ITS WIDTH (BL4003, G619): one whose
+/// value, or whose arithmetic on the way, leaves the width it is computed at
+/// (StaticEval.foldExtent), so that the dimension would have a wrapped length;
+/// and one that folds below zero (BL4003, G735), in any of these positions.
 /// What the evaluator does not fold is UNREAD, never refused and never another
 /// error here: a run-time or generic length, a failing static (BL4002 reports
-/// it), a value only a wrap reached, one read from a provider's store, an
-/// `ml.*` size (its call has no meaning before the ML elaboration).
+/// it), one read from a provider's store, an `ml.*` size (its call has no
+/// meaning before the ML elaboration). An imported static function is folded
+/// as its own module folds it (G617).
 let private emptyDimensionErrors (program: Program) : CompileError list =
-    // (where, what, was the extent read through a name)
-    let found = ResizeArray<struct (Span * string * bool)>()
+    // (where, what, was the extent read through a name, the statics it names
+    // whose own arithmetic wrapped)
+    let found = ResizeArray<struct (Span * string * bool * string list)>()
+    let pastWidth = ResizeArray<struct (Span * ElemType)>()
+    let negative = ResizeArray<struct (Span * int64 * bool)>()
     // Each module's statics, folded at the first extent that names one, in the
     // module that defines them: an imported name is the value its own module
-    // gave it, and only a module before this one is known, as in checkModule.
-    let staticsOf = System.Collections.Generic.Dictionary<string, Lazy<StaticEval.StaticEnv option>>()
-    let foldStatics (m: ModuleDecl) : Lazy<StaticEval.StaticEnv option> =
-        let imports =
-            m.Decls |> List.choose (fun d ->
-                match d.Value with
-                | DeclImport (qname, style) ->
-                    (match staticsOf.TryGetValue (String.concat "." qname) with
-                     | true, from -> Some (qname, style, from)
-                     | _ -> None)
-                | _ -> None)
+    // gave it, an imported static function is evaluated over that module's
+    // statics, and only a module before this one is known, as in checkModule.
+    let staticsOf = System.Collections.Generic.Dictionary<string, StaticEval.FoldedStatics>()
+    let foldStatics (m: ModuleDecl) : StaticEval.FoldedStatics =
+        // (the modules folded so far: a later one is not this module's to read)
+        let before = staticsOf |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq
         lazy (
-            // A name two imports bring, or an import and this module, is not
-            // this module's to read: no import of it is followed.
-            let own =
-                m.Decls |> List.collect (fun d ->
-                    match d.Value with
-                    | DeclLet b | DeclStatic b -> Blade.Unfold.patternBinders b.Pattern |> Set.toList
-                    | DeclFunction f -> [ f.Name ]
-                    | _ -> []) |> Set.ofList
-            let aliasOf (qname: QualifiedName) (alias: Ident option) = alias |> Option.defaultWith (fun () -> List.last qname)
-            let brought =
-                m.Decls |> List.collect (fun d ->
-                    match d.Value with
-                    | DeclImport (qname, ImportQualified alias) -> [ aliasOf qname alias ]
-                    | DeclImport (_, ImportSelective names) -> names
-                    | _ -> []) |> List.countBy id |> Map.ofList
-            let single (n: string) = not (own.Contains n) && Map.tryFind n brought = Some 1
-            let entries =
-                imports |> List.collect (fun (qname, style, from) ->
-                    match from.Value with
-                    | None -> []
-                    | Some lib ->
-                        let entry (key: string) (n: string) =
-                            Map.tryFind n lib.Values |> Option.map (fun v -> (key, v, Map.tryFind n lib.Widths))
-                        match style with
-                        | ImportSelective names -> names |> List.filter single |> List.choose (fun n -> entry n n)
-                        | ImportQualified alias when single (aliasOf qname alias) ->
-                            let prefix = aliasOf qname alias
-                            Map.keys lib.Values |> Seq.filter (fun k -> not (k.Contains "."))
-                            |> Seq.choose (fun k -> entry $"{prefix}.{k}" k) |> Seq.toList
-                        | ImportQualified _ -> [])
-            let values = entries |> List.map (fun (k, v, _) -> (k, v)) |> Map.ofList
-            let widths = entries |> List.choose (fun (k, _, w) -> w |> Option.map (fun w -> (k, w))) |> Map.ofList
-            StaticEval.resolveExactStatics values widths m.Decls)
+            let imported, importedWrapped = StaticEval.importedStatics (fun n -> Map.tryFind n before) m.Decls
+            StaticEval.resolveExactStatics imported m.Decls
+            |> Option.map (fun (env, wrapped) -> env, Set.union wrapped importedWrapped))
     let current = ref (lazy None)
     // `bound`: the parameters and locals in scope, which hide a static of the
-    // same name (TypeEnv.hideStatic).
-    let zeroExtent (bound: Set<string>) (what: string) (e: Expr) =
+    // same name (TypeEnv.hideStatic). An extent over one of them (a dependent
+    // row length, `n * n - i`) is judged in its parts that name none, and for
+    // their width only: `whole` is None there.
+    let rec judgeExtent (bound: Set<string>) (whole: string option) (e: Expr) =
         let names = StaticEval.collectFreeNames e
         if Set.isEmpty (Set.intersect names bound) then
-            let env = if Set.isEmpty names then None else current.Value.Value
-            match StaticEval.exactStaticInt (env |> Option.defaultWith StaticEval.emptyStaticEnv) e with
-            | Some 0L -> found.Add (struct (e.Span, what, not (Set.isEmpty names)))
+            let env, wrapped =
+                match (if Set.isEmpty names then None else current.Value.Value) with
+                | Some statics -> statics
+                | None -> StaticEval.emptyStaticEnv (), Set.empty
+            match StaticEval.foldExtent env e, whole with
+            | StaticEval.ExtentIs 0L, Some what ->
+                found.Add (struct (e.Span, what, not (Set.isEmpty names), Set.toList (Set.intersect names wrapped)))
+            | StaticEval.ExtentIs n, Some _ when n < 0L -> negative.Add (struct (e.Span, n, not (Set.isEmpty names)))
+            | StaticEval.ExtentPastWidth w, _ -> pastWidth.Add (struct (e.Span, w))
             | _ -> ()
+        else
+            match e.Kind with
+            | ExprKind.ExprBinOp (_, _, l, r) -> judgeExtent bound None l; judgeExtent bound None r
+            | ExprKind.ExprUnaryOp (_, x) -> judgeExtent bound None x
+            | _ -> ()
+    let extent (bound: Set<string>) (what: string) (e: Expr) = judgeExtent bound (Some what) e
     let rec walkTy (bound: Set<string>) (ty: TypeExpr) : unit =
         let go = walkTy bound
         match ty with
-        | TyIdx e -> zeroExtent bound "Idx<0>" e
-        | TyHermitianIdx e -> zeroExtent bound "HermitianIdx<0>" e
+        | TyIdx e -> extent bound "Idx<0>" e
+        | TyHermitianIdx e -> extent bound "HermitianIdx<0>" e
         | TySymIdx (_, b) | TyAntisymIdx (_, b) | TyOrbIdx (_, b) ->
             (match b with
-             | SymBaseExtent e -> zeroExtent bound "a compact index type over a base of extent 0" e
+             | SymBaseExtent e -> extent bound "a compact index type over a base of extent 0" e
              | SymBaseIndex t -> go t
              | SymBaseProduct ts -> ts |> List.iter go)
+        // a product slot has no content when one factor has none (G618)
+        | TyProduct factors -> factors |> List.iter go
         | TyNamed (_, args) -> args |> List.iter go
         | TyBounded (b, _, _) -> go b
         | TyArray (el, ixs) -> go el; ixs |> List.iter go
@@ -2690,7 +3231,7 @@ let private emptyDimensionErrors (program: Program) : CompileError list =
     let rec walk (bound: Set<string>) (e: Expr) : unit =
         Blade.Unfold.mapExprPre (fun x ->
             match x.Kind with
-            | ExprKind.ExprArrayLit [] -> found.Add (struct (x.Span, "an empty array literal `[]`", false)); None
+            | ExprKind.ExprArrayLit [] -> found.Add (struct (x.Span, "an empty array literal `[]`", false, [])); None
             // a row of a literal is content of the enclosing array: its
             // elements' own expressions are still walked
             | ExprKind.ExprArrayLit elems ->
@@ -2777,22 +3318,45 @@ let private emptyDimensionErrors (program: Program) : CompileError list =
     let anEmptyStruct =
         lazy (staticsOf.Values |> Seq.exists (fun s ->
                 match s.Value with
-                | Some env ->
+                | Some (env, _) ->
                     env.Structs |> Map.exists (fun n info ->
                         info.IsStatic && (match Blade.StructIdxSpec.structCard env n with Ok 0 -> true | _ -> false))
                 | None -> false))
-    found
-    |> Seq.filter (fun (struct (_, _, named)) -> not (named && anEmptyStruct.Value))
-    |> Seq.map (fun (struct (sp, what, _)) -> (sp, what))
-    |> Seq.distinctBy fst
-    |> Seq.map (fun (sp, what) ->
+    let empty =
+      found
+      |> Seq.filter (fun (struct (_, _, named, _)) -> not (named && anEmptyStruct.Value))
+      |> Seq.distinctBy (fun (struct (sp, _, _, _)) -> sp)
+      |> Seq.map (fun (struct (sp, what, _, wrapped)) ->
+        let wrapNote =
+            match wrapped with
+            | [] -> ""
+            | names ->
+                let list = names |> List.map (fun n -> $"`{n}`") |> String.concat ", "
+                $". Here the 0 is what integer overflow left: the arithmetic of {list} passes its width and wraps around (compute it at Int64: `let static n: Int64 = 65536`)"
         let msg =
             $"{what} is a dimension with no content: Blade never writes one (design-finding note 4). "
             + "Give the dimension its content, or let the data be empty at run time (a range with a run-time bound, "
             + "a mask that keeps nothing); where the empty case itself is meant, it is `zero` -- a fold's starting value "
-            + "(`reduce(xs, op, seed)`) or a recursive array's base arm"
+            + "(`reduce(xs, op, seed)`) or a recursive array's base arm" + wrapNote
         ({ Error = EmptyDimensionErr msg; Span = sp; Context = []; Code = None } : CompileError))
-    |> List.ofSeq
+      |> List.ofSeq
+    let past =
+        pastWidth
+        |> Seq.distinctBy (fun (struct (sp, _)) -> sp)
+        |> Seq.map (fun (struct (sp, w)) ->
+            let msg = StaticEval.pastWidthMessage "the extent of this index type" w
+            ({ Error = IndexTypeErr msg; Span = sp; Context = []; Code = None } : CompileError))
+        |> List.ofSeq
+    let below =
+        negative
+        |> Seq.distinctBy (fun (struct (sp, _, _)) -> sp)
+        |> Seq.map (fun (struct (sp, n, computed)) ->
+            let msg =
+                if computed then $"an index type's extent is a count of positions and must be non-negative, but this one folds to {n}."
+                else $"the extent of this index type must be a non-negative integer, but it is {n}."
+            ({ Error = IndexTypeErr msg; Span = sp; Context = []; Code = None } : CompileError))
+        |> List.ofSeq
+    empty @ past @ below
 
 /// G288 (a), floor round (the lead's ruling, reading 1, accepted by the
 /// user): an operator SECTION bound to a name (`let op = (+)`) IS the lambda

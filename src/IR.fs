@@ -373,7 +373,9 @@ type IRExpr =
     // drives PlaceCombinatorial, NOT PlaceTabulated. DEPTH <= 1 NEVER
     // PRODUCES THIS: `OrbIdx<[(r,+)],n>` lowers to the exact SymIdx record,
     // `OrbIdx<[],n>` to the exact Idx record.
-    | IROrbitClass of levels: (int * bool) list * extent: IRExpr
+    // `baseTag` is the name of the base axis when the program gave it one
+    // (`EnumIdx`, `type L = Idx<n>`): the record's own Tag is the kind marker.
+    | IROrbitClass of levels: (int * bool) list * extent: IRExpr * baseTag: string option
     // Opaque-extent marker: an Extent determined by surrounding context
     // rather than declared up front (e.g. kernel-parameter type
     // `RaggedIdx<_>`, where the peeled param is bound to a sub-array whose
@@ -611,6 +613,10 @@ and IRParam = {
     Type: IRTypeG<IRExpr>
     Index: int
     VarId: IRId   // The variable ID used in the lambda body
+    /// The literal lengths the checker holds this parameter to (StatedLength):
+    /// what Lowering.compareDeclaredLengths compares an argument with. Empty on
+    /// every parameter a pass invents.
+    Stated: StatedLength list
 }
 
 and IRMatchCase = {
@@ -761,7 +767,7 @@ let (|NegIntLit|_|) (e: IRExpr) : int64 voption =
 /// exactly "this is a depth >= 2 OrbIdx".
 let orbitLevelsOf (ix: IRIndexType) : (int * bool) list =
     match ix.Extent with
-    | IROrbitClass (levels, _) -> levels
+    | IROrbitClass (levels, _, _) -> levels
     | _ -> []
 
 /// The BASE extent (the section 4 fold's M0) of a wreath class; the record's own
@@ -769,8 +775,23 @@ let orbitLevelsOf (ix: IRIndexType) : (int * bool) list =
 /// the class can go through here uniformly.
 let orbitBaseExtent (ix: IRIndexType) : IRExpr =
     match ix.Extent with
-    | IROrbitClass (_, n) -> n
+    | IROrbitClass (_, n, _) -> n
     | other -> other
+
+/// The name of the axis a wreath class is built over, None for one without.
+let orbitBaseTag (ix: IRIndexType) : string option =
+    match ix.Extent with
+    | IROrbitClass (_, _, tag) -> tag
+    | _ -> None
+
+/// What ONE COORDINATE of a flat read addresses. A wreath class takes `Rank` of
+/// them, each a position (or a label) of its base axis -- which is what a compact
+/// group over that axis asks of its coordinates, so it is judged as one. Every
+/// other record is its own slot.
+let coordinateSlot (ix: IRIndexType) : IRIndexType =
+    if ix.Symmetry = SymWreath then
+        { ix with Symmetry = SymSymmetric; IxKind = IxKPlain; Extent = orbitBaseExtent ix; Tag = orbitBaseTag ix }
+    else ix
 
 /// Render a level list in the surface spelling: `[(2,-), (2,+)]`.
 let ppOrbitLevels (levels: (int * bool) list) : string =
@@ -839,14 +860,15 @@ let orbitNormalForm (levels: (int * bool) list) : OrbitNormalForm =
 /// The axis fold SATURATES at a 65536 cap rather than running to completion
 /// (Rank is a loop count/subscript arity all over the compiler; a
 /// wrapped-negative Rank would be a nonsense type, not an error).
-let mkWreathIndexRecord (id: IRId) (levels: (int * bool) list) (baseExtent: IRExpr) : IRIndexType =
+/// `baseTag`: the base axis's name; only a name the program wrote is kept.
+let mkWreathIndexRecord (id: IRId) (levels: (int * bool) list) (baseExtent: IRExpr) (baseTag: string option) : IRIndexType =
     let axes64 = levels |> List.fold (fun a (r, _) -> if a > 65536L then a else a * int64 r) 1L
     if axes64 > 65536L then
         Blade.Failure.unsupported (sprintf "OrbIdx%s: the class acts on more than 65536 raw axes (the product of its level ranks), which is \
 past what this compiler will build an index record for. An iterated-wreath class's cell count leaves int64 well before \
 its rank does (docs/plan-orbit-index-types.md section 7.2), so a class this wide is not storable at any extent."
                                 (ppOrbitLevels levels))
-    { Id = id; Rank = int axes64; Extent = IROrbitClass (levels, baseExtent)
+    { Id = id; Rank = int axes64; Extent = IROrbitClass (levels, baseExtent, baseTag |> Option.filter (fun t -> not (t.StartsWith "__")))
       Symmetry = SymWreath; Tag = Some "__orbidx"; IxKind = IxKOrbit
       Kind = SDimension; Dependencies = [] }
 
@@ -1717,10 +1739,11 @@ let isGuardedFoldSeed (seed: IRExpr) : bool =
     | IRTuple ss -> ss |> List.exists (function IRNonEmptySeed _ -> true | _ -> false)
     | _ -> false
 
-/// Extract unit signature from a type, if present
+/// Extract unit signature from a type, if present. An OPEN unit is no signature:
+/// it answers None, and TypeCheckInferUnits.unitsStillOpen tells it from a bare value.
 let getUnits (ty: IRType) : UnitSig option =
     match ty with
-    | IRTUnitAnnotated (_, units) -> Some units
+    | IRTUnitAnnotated (_, units) when not units.Open -> Some units
     | _ -> None
 
 /// Put a unit on a type, where a unit can live. A unit measures a VALUE, so
@@ -1732,18 +1755,37 @@ let getUnits (ty: IRType) : UnitSig option =
 /// parameter as the raw `promote<double, 1>::type` pointer (BL9002).
 /// Substitution, resolution and zonk rebuild through here, so the array
 /// reading is the only one that survives. An element that already carries a
-/// unit keeps it (the call judgment compared the two).
+/// unit keeps it (the call judgment compared the two). An OPEN unit
+/// (UnitSig.Open) replaces whatever unit the type has.
 let rec unitAnnotate (inner: IRType) (units: UnitSig) : IRType =
     match inner with
+    | IRTUnitAnnotated (bare, _) when units.Open -> unitAnnotate bare units
     | IRTArrow (slots, result, identity)
         when not slots.IsEmpty
              && slots |> List.forall (function SIdx _ | SIdxVirt _ -> true | SVal _ -> false) ->
         let elem =
             match result with
-            | IRTUnitAnnotated _ -> result
+            | IRTUnitAnnotated _ when not units.Open -> result
             | _ -> unitAnnotate result units
         IRTArrow (slots, elem, identity)
     | _ -> IRTUnitAnnotated (inner, units)
+
+/// A type without its unit, an array's being its element's.
+let dropElemUnits (ty: IRType) : IRType =
+    match stripUnits ty with
+    | IRTArrow (slots, result, identity)
+        when not slots.IsEmpty
+             && slots |> List.forall (function SIdx _ | SIdxVirt _ -> true | SVal _ -> false) ->
+        IRTArrow (slots, stripUnits result, identity)
+    | bare -> bare
+
+/// A type with every OPEN unit in it (UnitSig.Open) taken off.
+let rec dropOpenUnits (ty: IRType) : IRType =
+    match ty with
+    | IRTUnitAnnotated (inner, u) when u.Open -> dropOpenUnits inner
+    | IRTTuple parts -> IRTTuple (List.map dropOpenUnits parts)
+    | IRTArrow (slots, result, identity) -> IRTArrow (slots, dropOpenUnits result, identity)
+    | _ -> ty
 
 /// Flatten nested tuple types: ((a, b), c) -> (a, b, c)
 /// Makes left-folded tuples syntactically equivalent to flat tuples.
@@ -2001,6 +2043,13 @@ type RandomFillSpec =
     // for kinds ending in `_at`: two Int64 expressions evaluated once at the
     // binding, emitted right after the key.
     | RandGen of kind: string * key: IRExpr * pars: IRExpr list * weights: (IRExpr * int) option * address: (IRExpr * IRExpr) option
+
+/// What a derived variable is of its source (Subst.DerivedVar).
+type DerivedKind =
+    /// the source's type with its element made real
+    | RealCounterpart
+    /// the element of the array the source is
+    | ElementOf
 
 type IRModule = {
     Name: string
@@ -2627,8 +2676,8 @@ let (|ExprShape|) (expr: IRExpr) : IRExpr list * (IRExpr list -> IRExpr) =
     // is an ordinary extent expression and is exposed as the one child, so
     // substitution / varref collection / folding reach it exactly as they reach
     // a plain Idx extent.
-    | IROrbitClass (levels, n) ->
-        [n], (function [n'] -> IROrbitClass (levels, n') | _ -> badChildren "IROrbitClass")
+    | IROrbitClass (levels, n, baseTag) ->
+        [n], (function [n'] -> IROrbitClass (levels, n', baseTag) | _ -> badChildren "IROrbitClass")
     | IRUnique e -> [e], (function [e'] -> IRUnique e' | _ -> badChildren "IRUnique")
 
     // -- Two children ---------------------------------------------------------
@@ -2885,7 +2934,7 @@ let composeFunctorWrappers (freshId: unit -> IRId) (kernel: IRExpr) (outputType:
         mapKernelInner (fun (c: IRCallable) ->
             if desc.HasReynolds && c.Params.Length >= 2 then
                 let sumId = freshId ()
-                let sumParam : IRParam = { Name = "__reynolds_sum"; Type = c.RetType; Index = 0; VarId = sumId }
+                let sumParam : IRParam = { Name = "__reynolds_sum"; Type = c.RetType; Index = 0; VarId = sumId; Stated = [] }
                 let post =
                     { c with Id = freshId ()
                              Params = [ sumParam ]
@@ -3392,6 +3441,10 @@ let mutable private typeOfMemo =
 let private invalidateTypeOfMemo () =
     typeOfMemo <- System.Runtime.CompilerServices.ConditionalWeakTable<IRExpr, IRType>()
 
+/// The key a sum type's payloads stand under in the struct-fields cache: no
+/// struct's name, so a field lookup never meets them.
+let private payloadsKey (sumType: string) = sumType + "|payloads"
+
 let setStructFieldsCache (types: IRTypeDef list) =
     // Create a fresh Dictionary for this async context -- do not reuse and
     // .Clear() a shared instance, since other tasks may hold the same
@@ -3400,6 +3453,8 @@ let setStructFieldsCache (types: IRTypeDef list) =
     for td in types do
         match td with
         | IRTDStruct (name, fields) -> cache[name] <- fields
+        | IRTDVariant (name, variants) ->
+            cache[payloadsKey name] <- variants |> List.choose (fun (ctor, payload) -> payload |> Option.map (fun ty -> (ctor, ty)))
         | _ -> ()
     structFieldsCacheStorage.Value <- cache
     // A new struct-fields generation invalidates every reconstruction that
@@ -3506,6 +3561,12 @@ let tryLookupStructFieldsByName (structName: string) : (string * IRType) list op
     let cache = getStructFieldsCache ()
     match cache.TryGetValue(structName) with
     | true, fields -> Some fields
+    | false, _ -> None
+
+/// The payload types of a sum type's constructors that carry one, by constructor.
+let tryLookupPayloadsByName (sumType: string) : (string * IRType) list option =
+    match getStructFieldsCache().TryGetValue(payloadsKey sumType) with
+    | true, payloads -> Some payloads
     | false, _ -> None
 
 /// The same lookup keyed by a scrutinee's type rather than a bare name.
@@ -4404,6 +4465,18 @@ let rec exprTypeIfKnown (expr: IRExpr) : IRType option =
     | IRReduce (arr, _, _) ->
         (match exprTypeIfKnown arr with
          | Some (ArrayElem a) when a.IndexTypes.Length = 1 -> Some (typeOf expr)
+         | _ -> None)
+    // A field of a value whose struct is known, from the struct's declaration.
+    | IRFieldAccess (obj, field) -> exprTypeIfKnown obj |> Option.bind (fun t -> tryLookupFieldType t field)
+    // The fused fold `prodsum(x, y)` answers likewise, when every operand is a
+    // known row of one element type.
+    | IRProdSum (first :: rest) ->
+        let elemOf e =
+            match exprTypeIfKnown e with
+            | Some (ArrayElem a) when a.IndexTypes.Length = 1 -> Some (stripUnits a.ElemType)
+            | _ -> None
+        (match elemOf first with
+         | Some et when rest |> List.forall (fun e -> elemOf e = Some et) -> Some (typeOf expr)
          | _ -> None)
     // ---- Scalar-valued constructions over KNOWN operands ----------------
     // An argument WRITTEN INLINE -- `idg(complex(1.0, 2.0))`, `idg(Float32(x))`,

@@ -168,7 +168,8 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
     /// (TestMap names it and says when to run it).
     let slow (run: unit -> Blade.Tests.TestHarness.BlockResult) =
         if opts.Integration then None else Some (run ())
-    let r1 = runTestCategoryFull "All" allTests outputDir
+    let pinWalks = Blade.Tests.InterpDiff.PinWalks ()
+    let r1 = runTestCategoryWith (if opts.Integration then pinWalks.Walk else fun _ _ -> ()) "All" allTests outputDir
     let r2 = runMultiFileTestsFull "Multi-File Modules" multiFileTests outputDir
     // Phase B: F# unit tests for the exprAttrs computation. Runs after
     // the source-program tests; reports separately so it doesn't muddy
@@ -486,6 +487,10 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
     // same programs. The record and emission pins need no toolchain; the
     // differential skips without g++. (Also `blade test access`.)
     let accessLayer = Blade.Tests.AccessTests.runAccessTests ()
+    // The private memo's and the one-cell read's plan records per corpus witness:
+    // the values are the same with either pass off, so nothing else in the suite
+    // sees one stop applying. In-process. (Also `blade test private-memo-plan`.)
+    let privateMemoPlan = Blade.Tests.PrivateMemoTests.runPrivateMemoTests ()
     // File-based module resolution (src/ModuleResolve.fs) + stdlib/units/SI.blade:
     // the search path, the transitive walk, cycle/duplicate/missing refusals,
     // and the two claims the corpus cannot make — that a file with NO imports
@@ -606,11 +611,13 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
         if not opts.Integration then []
         else
             [ Blade.Tests.InterpDiff.runInterpDiffSample
+              pinWalks.Report
               Blade.Tests.OptDiff.runOptDiffSample
               Blade.Tests.LlvmTests.runLlvmCompareRuleTests
               Blade.Tests.LlvmTests.runLlvmGoldenTests
               Blade.Tests.LlvmTests.runLlvmFactTests
-              Blade.Tests.LlvmTests.runLlvmDifferentialSample ]
+              Blade.Tests.LlvmTests.runLlvmDifferentialSample
+              Blade.Tests.ZarrTests.runZarrStreamSample ]
             |> List.map (fun run -> run ())
     // Caller-supplied blocks (see doc comment): currently the CLI smoke test.
     let extras = extraBlocks |> List.map (fun run -> run ())
@@ -620,7 +627,7 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
         [ yield r1; yield r2; yield attrs; yield subst
           yield normalize; yield unify; yield validateArrow; yield displayFrames; yield grRender
           yield shape; yield oracles; yield orbRank; yield treeRank; yield wigner; yield symPower; yield polyOracle; yield lieTables; yield permSpec; yield permOracle; yield structIdxSpec; yield structIdxOracle; yield pointSpec; yield pgOracle; yield cartBridge; yield spans; yield diagCore; yield diagCorpus; yield certSuggest; yield repDiff; yield repCheck; yield repReject; yield alloc; yield orbWreath
-          yield ompPragma; yield linalgEmit; yield linalgProbe; yield linalgEmpty; yield buildLines; yield syrkTile; yield foldLanes; yield rowTile; yield blasTier; yield doctorBlock; yield setupBlock; yield factoryFlat; yield closureCapture; yield gatherElision; yield instanceGuards; yield lapackEmit; yield shapeSpec; yield flatPath; yield optimizeLayer; yield! Option.toList cellEpilogue; yield! Option.toList ownedMove; yield pchBlock; yield! Option.toList recStep; yield! Option.toList orbitScatter; yield randMirror; yield accessLayer; yield moduleResolve; yield providerDesugar; yield runRecord; yield printForm
+          yield ompPragma; yield linalgEmit; yield linalgProbe; yield linalgEmpty; yield buildLines; yield syrkTile; yield foldLanes; yield rowTile; yield blasTier; yield doctorBlock; yield setupBlock; yield factoryFlat; yield closureCapture; yield gatherElision; yield instanceGuards; yield lapackEmit; yield shapeSpec; yield flatPath; yield optimizeLayer; yield! Option.toList cellEpilogue; yield! Option.toList ownedMove; yield pchBlock; yield! Option.toList recStep; yield! Option.toList orbitScatter; yield randMirror; yield accessLayer; yield privateMemoPlan; yield moduleResolve; yield providerDesugar; yield runRecord; yield printForm
           match omp with Some b -> yield b | None -> ()
           match ompReduce with Some b -> yield b | None -> ()
           yield bufType

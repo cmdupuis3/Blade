@@ -1,0 +1,10 @@
+// TEST: fma Adds Kilometres And Seconds (G774)
+Unit meter
+Unit second
+Unit km = 1000 * meter
+let d: Float64<km> = 2.0
+let h: Float64<meter> = 500.0
+let t: Float64<second> = 7.0
+let far = h > 1.0
+let b = fma(d, 1.0, t)
+// ERROR: BL3006

@@ -1,0 +1,23 @@
+// TEST: a float literal seed of a fold over a generic row takes each call's width
+// The seed's own Float64 fixed `T`: a Float32 row was refused, and a function that
+// folds twice was no longer generic (G941). One cell a fold, so no order of a
+// Float32 sum changes a digit.
+function plain(a: T^1) = reduce(a, (+), 0.1)
+function squares(a: T^1) = reduce(a, lambda(p, q) -> p + q * q, 0.1)
+function mapped(a: T^1) = reduce(method_for(a) <@> lambda(v) -> v * 2.0, (+), 0.1)
+function twice(a: T^1) = reduce(a, (+), 0.1) + reduce(a, lambda(p, q) -> p + q * q, 0.1)
+function rows(m: T^2) = method_for(m) <@> lambda(row) -> reduce(row, lambda(p, q) -> p + q * 2.0, 0.1) |> compute
+let f: Array<Float32 like Idx<1>> = [1.5]
+let d: Array<Float64 like Idx<1>> = [1.5]
+let mf: Array<Float32 like Idx<2>, Idx<1>> = [[1.0], [3.0]]
+let md: Array<Float64 like Idx<2>, Idx<1>> = [[1.0], [3.0]]
+let a = Float64([plain(f), squares(f), mapped(f), twice(f)])
+let b = [plain(d), squares(d), mapped(d), twice(d)]
+let r = Float64(rows(mf))
+let s = rows(md)
+let w: Float32 = plain(f)
+// EXPECT: a = [1.60000002384186, 2.34999990463257, 3.09999990463257, 3.94999980926514]
+// EXPECT: b = [1.6, 2.35, 3.1, 3.95]
+// EXPECT: r = [2.09999990463257, 6.09999990463257]
+// EXPECT: s = [2.1, 6.1]
+// EXPECT: w = 1.6

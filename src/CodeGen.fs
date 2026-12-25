@@ -232,39 +232,130 @@ let private withModuleStageCompositions (modul: IRModule) (ctx: CodeGenContext) 
         | IRCompose _ -> { c with StageCompositions = Map.add b.Id b.Value c.StageCompositions }
         | _ -> c)
 
-/// The statements that bind `rv` to the copy of a returned ragged choice
-/// (copiedRaggedChoice): the arm taken by the stored-copy form every other copy of
-/// a ragged array uses; or, where an arm is a call that makes its array (gap
-/// G640), one select whose named arms are each copied inside their own arm.
-let private raggedChoiceCopy (render: IRExpr -> string) (names: Map<IRId, string>) (rv: string) (choice: IRExpr) : string list =
-    let copyOf (name: string) (source: IRExpr) : string list =
+/// What a function's own return owes its caller about shape tables
+/// (returnedTypeOwnsTable), and whether the return arm that ran has settled it.
+/// Only a function's body has one: the arms and blocks genFuncBody also renders
+/// return to that body, not to a caller that frees.
+type internal ReturnedTables =
+    { /// The array returned whole brings a heap table of its own.
+      Whole: bool
+      /// The members of a returned tuple or struct that bring one each.
+      Members: FreshReturnMember list
+      /// Every array member is the caller's (FreshMembers), so one written in
+      /// place gets a let of its own (liftReturnedMembers).
+      OwnsMembers: bool
+      mutable Settled: bool }
+
+let private returnedTablesOf (id: IRId) : ReturnedTables option =
+    let callee = IRVar (id, IRTUnit)
+    match freshReturnOf callee with
+    | FreshMembers members ->
+        Some { Whole = false; OwnsMembers = true; Settled = false
+               Members = members |> List.filter (fun (path, ty) -> memberOwnsTable id path ty) |> List.map fst }
+    | _ when returnsOwnTable callee -> Some { Whole = true; OwnsMembers = false; Members = []; Settled = false }
+    | _ -> None
+
+/// Does the storage this frame registered under `name` bring a heap table of its
+/// own, and does the frame leave both alone? (A static table, or an operand's, is
+/// registered as none.)
+let private leavesWithOwnTable (frame: AllocScope) (name: string) : bool =
+    let spared (owner: IRId option) =
+        frame.SuppressNames.Contains name || (owner |> Option.exists frame.Escapes.Contains)
+    let registered =
+        frame.Allocs |> List.choose (fun a ->
+            match a with
+            | PoolAlloc (n, _, _, Some _, owner) | RawArrayData (n, Some _, owner) when n = name -> Some owner
+            | _ -> None)
+    if registered.IsEmpty then frame.HeapTables.Contains (name + "_extents")
+    else registered |> List.exists spared
+
+/// Keep the promise of returnedTypeOwnsTable at the one exit of a function's body:
+/// an array whose table the return arm did not settle, and the frame does not know
+/// to be its own, gets a copy of it. A table nobody can free (static storage, or an
+/// operand's) stays where it is.
+let private settleReturnedTable (tables: ReturnedTables) (frame: AllocScope) (lets: (IRId * IRExpr) list) (retExpr: IRExpr) (lines: string list) : string list =
+    let exit = List.last lines
+    let ind = exit.Substring(0, exit.Length - exit.TrimStart().Length)
+    let text = exit.Trim()
+    if tables.Settled || not (tables.Whole || not tables.Members.IsEmpty) then lines
+    // the caller frees that table: an exit without one would hand it a static one
+    elif not (text.StartsWith "return ") then
+        Blade.Failure.unreachable "function body return" "the body of a function whose caller owns the shape table ends in its return"
+    else
+        let value = text.Substring("return ".Length).TrimEnd(';')
+        // a recursion is bound twice (`let w = { let buf = uninit; ..; buf }`): the
+        // storage is registered under its first name
+        let aliased =
+            match retExpr with
+            | IRVar (id, _) when not (frame.Allocs |> List.exists (fun a -> trackedAllocName a = value)) ->
+                lets |> List.tryPick (fun (l, v) -> match v with IRVar (src, _) when l = id -> Some (localVarName src) | _ -> None)
+            | _ -> None
+        let owns =
+            leavesWithOwnTable frame value
+            || (aliased |> Option.exists (leavesWithOwnTable frame))
+            || (match retExpr with IRApp (f, _, _) -> returnsOwnTable f | _ -> false)
+        if tables.Whole then
+            if owns then lines
+            else (lines |> List.take (lines.Length - 1)) @ [ $"{ind}return nested_array_utilities::with_own_extents({value});" ]
+        else
+            let carrier = "__carrier"
+            let copies =
+                tables.Members |> List.map (fun path ->
+                    let m =
+                        match path with
+                        | TupleReturnMember i -> $"std::get<{i}>({carrier})"
+                        | StructReturnMember f -> $"{carrier}.{fieldCppName f}"
+                    $"{ind}{m} = nested_array_utilities::with_own_extents({m});")
+            (lines |> List.take (lines.Length - 1)) @ [ $"{ind}auto {carrier} = {value};" ] @ copies @ [ $"{ind}return {carrier};" ]
+
+/// The statements that bind `rv` to the copy of a returned choice (copiedChoice):
+/// the arm taken by the stored-copy form every other copy of such an array uses; or,
+/// where an arm is a call that makes its array (gap G640), one select whose named
+/// arms are each copied inside their own arm. `ownTable`: the caller frees the
+/// result's shape table, so an arm without one of its own gets one.
+let private returnedChoiceCopy (render: IRExpr -> string) (names: Map<IRId, string>) (ownTable: bool) (rv: string) (choice: IRExpr) : string list =
+    // the statements, and whether `name` brings a heap table of its own
+    let copyOf (name: string) (source: IRExpr) : string list * bool =
         match inferExprType source with
-        | ArrayElem at ->
+        | ArrayElem at as ty ->
+            // the dense copy reads its source more than once
+            let (bind, source) =
+                match source with
+                | IRVar _ | IRParam _ -> ([], source)
+                | _ when not (isPlainDensePool ty) -> ([], source)
+                | _ -> ([ $"auto {name}_source = {render source};" ], IRParam (name + "_source", 0, ty))
             (match materializeArrayCopyForm emptySubst names name (elemTypeToCpp at.ElemType) source with
-             | Some (copy, _leavesWithValue) -> copy
-             | None -> Blade.Failure.unreachable "function body return" "a two-level ragged array has a stored-copy form")
-        | _ -> Blade.Failure.unreachable "function body return" "a ragged choice is an array"
+             | Some (copy, allocs) ->
+                 (bind @ copy, allocs |> List.exists (function MatPoolSpec (_, _, _, _, _, _, Some _) -> true | _ -> false))
+             | None -> Blade.Failure.unreachable "function body return" "a returned choice of arrays has a stored-copy form")
+        | _ -> Blade.Failure.unreachable "function body return" "a returned choice is an array"
     let copies = ref 0
-    // WALKER: evaluator -- the arms raggedChoiceArms admitted (calls, nested ifs, names); default = a name, copied
+    let settled (owns: bool) (text: string) =
+        if ownTable && not owns then $"nested_array_utilities::with_own_extents({text})" else text
+    // WALKER: evaluator -- the arms copiedChoiceArms admitted (calls, nested ifs, names); default = a name, copied
     let rec select (e: IRExpr) : string =
-        StackGuard.check "returned ragged choice" Blade.Ast.noSpan
+        StackGuard.check "returned choice" Blade.Ast.noSpan
         match e with
         | IRIf (c, a, b) -> $"(({render c}) ? {select a} : {select b})"
-        | IRApp _ -> render e
+        | IRApp (f, _, _) -> settled (returnsOwnTable f) (render e)
         | _ ->
             let name = $"{rv}_c{copies.Value}"
             copies.Value <- copies.Value + 1
-            $$"""([&]() { {{joinedStmts (copyOf name e)}} return {{name}}; }())"""
+            let (copy, owns) = copyOf name e
+            $$"""([&]() { {{joinedStmts copy}} return {{settled owns name}}; }())"""
     // WALKER: whitelist -- the nested ifs of the choice; default = the arm itself, a call or not
     let rec hasCall (e: IRExpr) =
         match e with
         | IRIf (_, a, b) -> hasCall a || hasCall b
         | _ -> e.IsIRAppAt
-    if hasCall choice then [ $"auto {rv} = {select choice};" ] else copyOf rv choice
+    if hasCall choice then [ $"auto {rv} = {select choice};" ]
+    else
+        let (copy, owns) = copyOf rv choice
+        if ownTable && not owns then copy @ [ $"{rv} = nested_array_utilities::with_own_extents({rv});" ] else copy
 
 let rec private genFuncBodyScoped
         (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId, string>) (indent: string)
-        (sameCell: SameCellCandidate option)
+        (sameCell: SameCellCandidate option) (tables: ReturnedTables option)
         (lets: (IRId * IRExpr) list) (retExpr: IRExpr) : string list =
     let mutable currentNames = names
     let memberOwners = ownedReturnMembers lets retExpr
@@ -316,10 +407,10 @@ let rec private genFuncBodyScoped
     // binds) is emitted as a body of its own, with its own allocation scope,
     // inside a lambda called in its place, as the arms of a returned scalar `if`
     // are. An expression without one renders as it always did.
-    let exprToCpp (names: Map<IRId, string>) (e: IRExpr) : string =
-        exprToCppWithArms (fun scope arm ->
-            let armCtx = { armBase with VarNames = scope; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren }
-            calledLambda (statementArmType (inferExprType arm)) (genFuncBody armCtx builder scope "" arm)) names e
+    let renderArm (scope: Map<IRId, string>) (arm: IRExpr) : string =
+        let armCtx = { armBase with VarNames = scope; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren }
+        calledLambda (statementArmType (inferExprType arm)) (genFuncBody armCtx builder scope "" arm)
+    let exprToCpp (names: Map<IRId, string>) (e: IRExpr) : string = exprToCppWithArms renderArm names e
     // Indentation for genApplyCombinator emissions: the function body lives one
     // level deeper than the function declaration's ctx.Indent.
     let bodyIndent = ctx.Indent + 1
@@ -372,6 +463,9 @@ let rec private genFuncBodyScoped
             let rec collapse e =
                 match e with
                 | IRCompute (IRCompute _ as inner) -> collapse inner
+                // a call's own array is made when the call is done: the call's let
+                // (site 3b below) owns it, forced by name or not (gap G700)
+                | IRCompute (IRApp (f, _, _) as call) when freshReturnOf f = FreshPool -> call
                 | e -> e
             collapse value
         match value with
@@ -561,14 +655,17 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
             let (code, _) = genBinding bodyCtx tempBinding builder
             currentNames <- Map.add id varName currentNames
             code
-        | IRCompute (IRComposeApply _) ->
+        | IRCompute (IRComposeApply _ | IRFusion _ | IRParallel _) ->
+            // (a computed JOIN, `(m1 <&!> m2) |> compute`, gap G821: one nest, its arrays registered with this
+            // body's frame, the names of its members threaded through TupleChildren)
             // The IRComposeApply half of the arm above. `(o1 >>@ o2) <@> A` as a
             // body-level let now arrives forced (Lowering.forceBareCombinatorLets
             // wraps both combinator shapes), and genBinding's genComputeBinding
             // peels the IRCompute and routes to genComposeApply -- the same
             // statement form module level uses. exprToCpp has no expression
             // rendering for it.
-            let bodyCtx = { ctx with VarNames = currentNames; Indent = bodyIndent; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren }
+            let bodyCtx = { ctx with VarNames = currentNames; Indent = bodyIndent; GroupedArrays = currentGrouped
+                                     DeferredComputations = stmtDeferred; TupleChildren = currentTupleChildren }
             let tempBinding = {
                 Id = id; Name = varName; Type = inferExprType value
                 Value = value; IsConst = false; IsMutable = true
@@ -982,11 +1079,11 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
             code
         // The proved fresh members of a non-escaping carrier: the carrier owns
         // their pools, all projected wrappers borrow them until this frame exits.
-        | IRApp (fn, _, _) when Map.containsKey id memberOwners ->
+        | IRApp _ when Map.containsKey id memberOwners ->
             let valStr = exprToCpp currentNames value
             currentNames <- Map.add id varName currentNames
-            let extentBinds = registerReturnedMembersAt indent fn currentNames varName (IRVar (id, inferExprType value)) memberOwners[id]
-            [$"{indent}auto {varName} = {valStr};"] @ extentBinds
+            registerReturnedMembers currentNames varName value (IRVar (id, inferExprType value)) memberOwners[id]
+            [$"{indent}auto {varName} = {valStr};"]
         // Deterministic deallocation, site 3b: the FUNCTION-BODY twin of
         // site 3 (`let r = f(a)` where the CALLEE allocated the pool).
         // Sparse owns both data and index; dense keeps the nullptr guard.
@@ -1008,7 +1105,7 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
             [$"{indent}auto {varName} = {valStr};"]
         // ... and a returned ragged literal or elementwise map: the caller owns
         // its pool and row table (gaps G595, G628).
-        | IRApp _ when ownsReturnedRagged value ->
+        | IRApp _ | IRIf _ when ownsReturnedRagged value || choosesReturnedRagged value ->
             let valStr = exprToCpp currentNames value
             registerReturnedRagged varName
             currentNames <- Map.add id varName currentNames
@@ -1022,7 +1119,25 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
                  && not (hasRealSymmetry (buildSymmVec (inferExprType value)))
              | _ -> false) ->
             let valStr = exprToCpp currentNames value
-            let (extentBind, ownedExtents) = bindReturnedJoinExtents indent fn varName
+            let (extentBind, ownedExtents) = bindReturnedTable indent (returnsOwnTable fn) varName
+            (match inferExprType value with
+             | ArrayElem at ->
+                 registerPoolAlloc AllocDense (elemTypeToCpp at.ElemType) (arrayRank at)
+                     "nullptr" (varName + "_extents") varName ownedExtents
+             | _ -> ())
+            currentNames <- Map.add id varName currentNames
+            [$"{indent}auto {varName} = {valStr};"] @ extentBind
+        // ... and an `if` between such calls (gap G701): one arm runs, so the
+        // array is that call's, whichever it is.
+        | IRIf _ when returnsFreshChoice value
+                      && (match inferExprType value with ArrayElem at -> isFreeableSparseArrayType at | _ -> false) ->
+            let valStr = exprToCpp currentNames value
+            currentNames <- Map.add id varName currentNames
+            registerShapedAlloc varName "deallocate_sparse" varName
+            [$"{indent}auto {varName} = {valStr};"]
+        | IRIf _ when returnsFreshChoice value && isPlainDensePool (inferExprType value) ->
+            let (valStr, ownsTable) = freshChoiceText (exprToCpp currentNames) value
+            let (extentBind, ownedExtents) = bindReturnedTable indent ownsTable varName
             (match inferExprType value with
              | ArrayElem at ->
                  registerPoolAlloc AllocDense (elemTypeToCpp at.ElemType) (arrayRank at)
@@ -1051,7 +1166,7 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
         // `reduce(x, lambda(a, b) -> a + b + Float64(n))` with `n = extents(x)`.
         | IRIf _ | IRMatch _ | IRApp _ when isUnitValue value ->
             currentNames <- Map.add id varName currentNames
-            [ indent + renderUnitStmts emptySubst currentNames value ]
+            [ indent + renderUnitStmtsWithArms renderArm currentNames value ]
         | _ when (match inferExprType value with AnyPrimElem ETInt64 -> true | _ -> false) ->
             let valStr = exprToCpp currentNames value
             currentNames <- Map.add id varName currentNames
@@ -1272,6 +1387,8 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
         esc
     let closureFormationForces (id: IRId) (value: IRExpr) : IRId list =
         match value with
+        // the name a waiting module map is held under while its lengths are compared (G720)
+        | IRVar (v, ArrayElem _) when Map.containsKey v currentDeferred && not (Set.contains id ctx.MutableArrayLets) -> [ v ]
         | IRVar _ when not (Map.isEmpty currentDeferred) ->
             (match resolveCallable value |> Option.map unstoredTotalCaptures with
              | Some (_ :: _ as ids) when not (callableLetEscapes id) -> ids
@@ -1288,7 +1405,7 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
     let rec emitBodyLet (id: IRId, value: IRExpr) : string list =
         if not (List.isEmpty (namedComputeSlotsOfStmt value)) then emitBodyComputeLet (id, value) else
         let formed = closureFormationForces id value
-        if not formed.IsEmpty then formedClosures.Add id |> ignore
+        if not formed.IsEmpty && (match value with IRVar (_, ArrayElem _) -> false | _ -> true) then formedClosures.Add id |> ignore
         let ids = (moduleDeferredReadsOf (outsideStatementArms currentNames value) @ formed) |> List.distinct
         if List.isEmpty ids then emitBodyLetCore ctx currentDeferred (id, value) else
         setAllocOwner (preludeOwner id value)
@@ -1571,6 +1688,22 @@ or return a scalar and materialize at the call site"
             suppressAllocsSince sparseReturnMark
             suppressAllocName retVarName
             stmts @ compCode @ popAllocScopeFrees indent @ [$"{indent}return {retVarName};"]
+        | IRCompute (IRFusion _ | IRParallel _) ->
+            // A computed JOIN returned (gap G821): every member's array is the caller's.
+            let retVarName = $"__ret{builder.FreshId()}"
+            let bodyCtx = { ctx with VarNames = currentNames; Indent = ctx.Indent + 1; GroupedArrays = currentGrouped; TupleChildren = currentTupleChildren }
+            let tempBinding = {
+                Id = builder.FreshId(); Name = retVarName; Type = inferExprType retExpr
+                Value = retExpr; IsConst = false; IsMutable = true
+            }
+            let (compCode, ctxAfter) = genBinding bodyCtx tempBinding builder
+            let rec spare (name: string) =
+                match Map.tryFind name ctxAfter.TupleChildren with
+                | Some members when not (List.contains name members) -> members |> List.iter spare
+                | _ -> suppressAllocName name
+            spare retVarName
+            let retName = nestedTupleReturn (inferExprType retExpr) retVarName ctxAfter.TupleChildren
+            stmts @ compCode @ popAllocScopeFrees indent @ [$"{indent}return {retName};"]
         | IRReduceCompute _ ->
             // Same reason as the IRCompute(IRApplyCombinator) arm above, for the
             // fused-reduce terminal: `reduce(A <@> k, (+))` in RETURN position of
@@ -1787,6 +1920,13 @@ or return a scalar and materialize at the call site"
             | ArrayElem _ when (match retExpr with
                                 | IRApp (f, _, _) -> freshReturnOf f = FreshPool
                                 | e -> returnsFreshChoice e) ->
+                let retStr =
+                    match tables with
+                    | Some t when t.Whole && retExpr.IsIRIf ->
+                        let (text, ownsTable) = freshChoiceText (exprToCpp currentNames) retExpr
+                        t.Settled <- ownsTable
+                        text
+                    | _ -> retStr
                 let frees = popAllocScopeFrees indent
                 if List.isEmpty frees then
                     stmts @ [$"{indent}return {retStr};"]
@@ -1796,6 +1936,47 @@ or return a scalar and materialize at the call site"
                     @ [$"{indent}auto {rv} = {retStr};"]
                     @ frees
                     @ [$"{indent}return {rv};"]
+            // A choice between arrays (gaps G527, G625, G706): the arm taken is
+            // copied, by the stored-copy form every other copy of such an array
+            // uses, and the copy leaves with the value.
+            | ArrayElem _ when copiedChoice lets retExpr ->
+                let rv = $"__ret{builder.FreshId()}"
+                let ownTable = match tables with Some t when t.Whole -> t.Settled <- true; true | _ -> false
+                let copy = returnedChoiceCopy (exprToCpp currentNames) currentNames ownTable rv retExpr
+                stmts @ (copy |> List.map (fun s -> indent + s)) @ popAllocScopeFrees indent @ [ $"{indent}return {rv};" ]
+            // A tuple or struct LITERAL is evaluated into a local before the frees
+            // (gaps G640, G715), so what its members merely READ is freed: a member
+            // that is a choice (above) is copied first, and only the storage the
+            // other array members name leaves with the value.
+            | _ when isReturnedLiteral retExpr ->
+                let rv = $"__ret{builder.FreshId()}"
+                let copied = copiedChoiceMembers lets retExpr |> List.mapi (fun i path -> (path, $"{rv}_m{i}"))
+                for m in handedOnMembers (copied |> List.map fst) retExpr do
+                    let memberText = exprToCpp currentNames m
+                    for n in registeredAllocNames () do
+                        if containsIdentToken memberText n then suppressAllocName n
+                let ownsTableAt (path: FreshReturnMember) =
+                    match tables with
+                    | Some t -> t.Settled <- true; List.contains path t.Members
+                    | None -> false
+                let choices = ResizeArray<string>()
+                let literal =
+                    returnedMembers retExpr |> List.fold (fun lit (path, e) ->
+                        let ownTable = ownsTableAt path
+                        match copied |> List.tryFind (fun (p, _) -> p = path), currentAllocScope () with
+                        | Some (_, name), _ ->
+                            choices.AddRange (returnedChoiceCopy (exprToCpp currentNames) currentNames ownTable name e)
+                            replaceReturnedMember lit path (IRParam (name, 0, inferExprType e))
+                        | None, Some frame when ownTable && not (leavesWithOwnTable frame (exprToCpp currentNames e)) ->
+                            replaceReturnedMember lit path
+                                (IRParam ($"nested_array_utilities::with_own_extents({exprToCpp currentNames e})", 0, inferExprType e))
+                        | _ -> lit) retExpr
+                let text = nestedTupleReturn (inferExprType retExpr) (exprToCpp currentNames literal) currentTupleChildren
+                let frees = popAllocScopeFrees indent
+                stmts
+                @ (choices |> Seq.map (fun s -> indent + s) |> List.ofSeq)
+                @ (if frees.IsEmpty then [ $"{indent}return {text};" ]
+                   else [ $"{indent}auto {rv} = {text};" ] @ frees @ [ $"{indent}return {rv};" ])
             // An INTERIOR VIEW of a scope-local array, materialized. `return
             // traj(9999)` hands back a wrapper into the trajectory's pool, and
             // nothing can free that pool afterwards -- not this scope (the view
@@ -1806,50 +1987,6 @@ or return a scalar and materialize at the call site"
             // self-contained. computeScopeEscapes drops the matching return
             // seed and computeFreshReturnFacts promotes the callee to
             // FreshPool, both off this same predicate.
-            | ArrayElem at when copiedSparseChoice retExpr ->
-                let rv = $"__ret{builder.FreshId()}"
-                let source = rv + "_source"
-                let elem = elemTypeToCpp at.ElemType
-                stmts
-                @ [ $"{indent}auto {source} = {retStr};"
-                    $"{indent}{cppArrayTypeStr at} {rv} = {{ new {elem}[{source}.size()], nested_array_utilities::share_sparse_index({source}.idx), {source}.trailing_stride }};"
-                    $"{indent}std::copy_n({source}.data, {source}.size(), {rv}.data);" ]
-                @ popAllocScopeFrees indent
-                @ [ $"{indent}return {rv};" ]
-            // The ragged choice (gap G625): the arm taken is copied, by the
-            // stored-copy form every other copy of a ragged array uses, and the
-            // copy leaves with the value.
-            | ArrayElem _ when copiedRaggedChoice lets retExpr ->
-                let rv = $"__ret{builder.FreshId()}"
-                let copy = raggedChoiceCopy (exprToCpp currentNames) currentNames rv retExpr
-                stmts @ (copy |> List.map (fun s -> indent + s)) @ popAllocScopeFrees indent @ [ $"{indent}return {rv};" ]
-            // A tuple or struct literal with such a choice as a member (gap G640):
-            // the copies, then the literal into a local, then the frees. The other
-            // array members are names that leave with it.
-            | _ when not (copiedRaggedMembers lets retExpr).IsEmpty ->
-                let rv = $"__ret{builder.FreshId()}"
-                let copied = copiedRaggedMembers lets retExpr |> List.mapi (fun i path -> (path, $"{rv}_m{i}"))
-                let choices = ResizeArray<string>()
-                let literal =
-                    replaceReturnedMembers retExpr (fun path ->
-                        copied |> List.tryFind (fun (p, _) -> p = path) |> Option.map (fun (_, name) ->
-                            let choice =
-                                match path, retExpr with
-                                | TupleReturnMember i, IRTuple es -> es[i]
-                                | StructReturnMember f, IRStructLit (_, fs) -> fs |> List.find (fun (g, _) -> g = f) |> snd
-                                | _ -> Blade.Failure.unreachable "function body return" "a copied member of a returned literal"
-                            choices.AddRange (raggedChoiceCopy (exprToCpp currentNames) currentNames name choice)
-                            IRParam (name, 0, inferExprType choice)))
-                let text = nestedTupleReturn (inferExprType retExpr) (exprToCpp currentNames literal) currentTupleChildren
-                for m in handedOnMembers (copied |> List.map fst) retExpr do
-                    let memberText = exprToCpp currentNames m
-                    for n in registeredAllocNames () do
-                        if containsIdentToken memberText n then suppressAllocName n
-                stmts
-                @ (choices |> Seq.map (fun s -> indent + s) |> List.ofSeq)
-                @ [ $"{indent}auto {rv} = {text};" ]
-                @ popAllocScopeFrees indent
-                @ [ $"{indent}return {rv};" ]
             | ArrayElem sat when (returnedInteriorView lets retExpr).IsSome ->
                 let retVarName = $"__ret{builder.FreshId()}"
                 let viewName = retVarName + "_vw"
@@ -1867,7 +2004,8 @@ or return a scalar and materialize at the call site"
                         match literalExtentOfArray sat d with
                         | Some n -> (string n, true)
                         | None -> ($"{viewName}.extents[{d}]", false) ]
-                let (extentsDecl, _leavesWithValue) = emitExtentsTable indent extentsName rank dims
+                let (extentsDecl, leavesWithValue) = emitExtentsTable indent extentsName rank dims
+                tables |> Option.iter (fun t -> t.Settled <- leavesWithValue.IsSome)
                 let allocRhs =
                     match emitAllocRhs AllocDense elemStr rank "nullptr" extentsName with
                     | Ok rhs -> rhs
@@ -1886,7 +2024,9 @@ or return a scalar and materialize at the call site"
                 @ [$"{indent}return {retVarName};"]
             // ... and a struct with an array field, which may be storage of this
             // frame the returned call was handed (`mk(e, k)`)
-            | ty when (match ty with ArrayElem _ | IRTTuple _ -> true | _ -> structHoldsArray ty) ->
+            // (a tuple of values without storage is a value like a scalar, below)
+            | ty when not (Blade.Optimize.holdsNoStorage ty)
+                      && (match ty with ArrayElem _ | IRTTuple _ -> true | _ -> structHoldsArray ty) ->
                 for n in registeredAllocNames () do
                     if containsIdentToken retStr n then suppressAllocName n
                 stmts @ popAllocScopeFrees indent @ [$"{indent}return {retStr};"]
@@ -1906,12 +2046,13 @@ or return a scalar and materialize at the call site"
 /// registers into that frame and is freed immediately before the single exit,
 /// unless the escape analysis (or a return-name suppression) spares it.
 and genFuncBody (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId, string>) (indent: string) (body: IRExpr) : string list =
-    genFuncBodyWith ctx builder names indent None body
+    genFuncBodyWith ctx builder names indent None None body
 
 /// genFuncBody with the ordinary function return's same-cell candidate (A06):
-/// only genFuncDefCore passes one; every other body renderer passes None.
+/// only genFuncDefCore passes one; every other body renderer passes None. `tables`
+/// is passed for a whole function's body, by both of its renderers.
 and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId, string>) (indent: string)
-                             (sameCell: SameCellCandidate option) (body: IRExpr) : string list =
+                             (sameCell: SameCellCandidate option) (tables: ReturnedTables option) (body: IRExpr) : string list =
     // Deep unroll: flatten all nested IRLet chains into a flat list
     // WALKER: spine -- flattens the body's IRLet chain (and lets nested in a let VALUE) into a flat list; default ([], expr) = "end of the chain", safe because genFuncBodyWith renders that expr as the return value through the general path
     let rec deepUnroll (expr: IRExpr) : (IRId * IRExpr) list * IRExpr =
@@ -2042,6 +2183,14 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
         match lets |> List.choose (fun (id, v) -> match v with IRCompose _ -> Some (id, v) | _ -> None) with
         | [] -> ctx
         | comps -> { ctx with StageCompositions = comps |> List.fold (fun m (id, v) -> Map.add id v m) ctx.StageCompositions }
+    // The array members of a returned literal the caller owns, each under a name
+    // of its own (gap G715).
+    let (lets, retExpr) =
+        match tables with
+        | Some t when t.OwnsMembers ->
+            let (members, literal) = liftReturnedMembers builder.FreshId retExpr
+            (lets @ members, literal)
+        | _ -> (lets, retExpr)
     // Second hoist: FreshPool calls buried in ARGUMENT position (g(f(x))),
     // whose temporaries the scope tracker could otherwise never register.
     // Runs before computeScopeEscapes so the minted lets are in its domain.
@@ -2080,7 +2229,7 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
         // (one with copied members is evaluated whole before the frees: G640)
         | IRStructLit _ | IRArrayLit _ | IRTuple _
             when not (Map.isEmpty ctx.DeferredComputations)
-                 && (copiedRaggedMembers lets retExpr).IsEmpty
+                 && (copiedChoiceMembers lets retExpr).IsEmpty
                  && existsIRExpr (function IRStructLit _ -> true | _ -> false) retExpr
                  && existsIRExpr (function IRVar (id, _) -> Map.containsKey id ctx.DeferredComputations | _ -> false) retExpr ->
             let tmp = builder.FreshId()
@@ -2107,7 +2256,12 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
     let forceNames = bodyForceNamesCell ()
     let forceNamesBefore = forceNames.Value
     forceNames.Value <- System.Collections.Generic.HashSet<string>() :: forceNamesBefore
-    try genFuncBodyScoped ctx builder names indent sameCell lets retExpr
+    let frame = currentAllocScope ()
+    try
+        let lines = genFuncBodyScoped ctx builder names indent sameCell tables lets retExpr
+        match tables, frame with
+        | Some t, Some f when not (isUnitExpr retExpr) -> settleReturnedTable t f lets retExpr lines
+        | _ -> lines
     finally
         forceNames.Value <- forceNamesBefore
         truncateAllocScopeStack allocDepth
@@ -2615,11 +2769,11 @@ and private genFuncDefCore (ctx: CodeGenContext) (builder: IRBuilder) (funcDef: 
             if funcDef.IsRepro then
                 (Blade.LinAlgPatterns.reproScopeDepth ()).Value <-
                     (Blade.LinAlgPatterns.reproScopeDepth ()).Value + 1
-                try genFuncBodyWith bodyCtx builder bodyNames bodyInd sameCell funcDef.Body
+                try genFuncBodyWith bodyCtx builder bodyNames bodyInd sameCell (returnedTablesOf funcDef.Id) funcDef.Body
                 finally
                     (Blade.LinAlgPatterns.reproScopeDepth ()).Value <-
                         (Blade.LinAlgPatterns.reproScopeDepth ()).Value - 1
-            else genFuncBodyWith bodyCtx builder bodyNames bodyInd sameCell funcDef.Body
+            else genFuncBodyWith bodyCtx builder bodyNames bodyInd sameCell (returnedTablesOf funcDef.Id) funcDef.Body
         finally Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor None
     // a certified body whose return arm was never reached (an emitted spine
     // the frame did not render as certified) records its decline here
@@ -2738,11 +2892,11 @@ and private genFuncDefAsLambdaCore (ctx: CodeGenContext) (builder: IRBuilder) (f
             if funcDef.IsRepro then
                 (Blade.LinAlgPatterns.reproScopeDepth ()).Value <-
                     (Blade.LinAlgPatterns.reproScopeDepth ()).Value + 1
-                try genFuncBody bodyCtx builder bodyNames bodyInd funcDef.Body
+                try genFuncBodyWith bodyCtx builder bodyNames bodyInd None (returnedTablesOf funcDef.Id) funcDef.Body
                 finally
                     (Blade.LinAlgPatterns.reproScopeDepth ()).Value <-
                         (Blade.LinAlgPatterns.reproScopeDepth ()).Value - 1
-            else genFuncBody bodyCtx builder bodyNames bodyInd funcDef.Body
+            else genFuncBodyWith bodyCtx builder bodyNames bodyInd None (returnedTablesOf funcDef.Id) funcDef.Body
         finally Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor None
     let reproNote =
         if funcDef.IsRepro
@@ -4037,7 +4191,9 @@ let private installModuleFacts (modul: IRModule) : unit =
     facts.ReboundVarIds.Value <- computeReboundVarIds modul
     facts.ReboundLocalIds.Value <- computeReboundLocalIds modul facts.ReboundVarIds.Value
     // Fresh member proofs use the shared write/retention checker and its tables.
+    facts.LentParamIds.Value <- Blade.Lowering.lentParamIds modul
     facts.FreshReturnFacts.Value <- computeFreshReturnFacts modul
+    facts.FixedTableReturns.Value <- computeFixedTableReturns modul
     facts.CopyInPlaceMuts.Value <- computeCopyInPlaceMuts modul
     facts.GroupedCaptureFacts.Value <- computeGroupedCaptureFacts modul
     facts.FunctionParamIds.Value <- computeFunctionParamIds modul
@@ -5105,6 +5261,20 @@ let private aggregateCellPrint (modul: IRModule) (b: IRBinding) (lines: string l
          | CellScalar | CellFormless -> lines)
     | _ -> lines
 
+/// A binding that prints as a ragged ROW: a rank-1 ragged-family sub-view
+/// (`let row = r(i)`, `let g0 = grouped(i)`) is a RaggedRow<T> with an inline
+/// `.len`, and so is a choice of such rows (genScalarBindingWith declares it as
+/// one). Shared with the interpreter's printer.
+let isPrintedRaggedRow (arrType: IRArrayType) (value: IRExpr) : bool =
+    // WALKER: spine -- the arms of a choice of rows; default false = "no row binding", safe because it only withholds the print
+    let rec isRow (v: IRExpr) =
+        match v with
+        | IRIndex _ | IRVar _ -> true
+        | IRIf (_, t, e) -> declaresAsRaggedRow arrType && isRow t && isRow e
+        | IRMatch (_, cases) -> declaresAsRaggedRow arrType && not cases.IsEmpty && cases |> List.forall (fun c -> isRow c.Body)
+        | _ -> false
+    isRaggedRowType arrType && isRow value
+
 let genPrintStatements (modul: IRModule) : string list =
     let deferredIds = computeDeferredIds modul.Bindings
     // `--print <names>` (BLADE_PRINT, CodeGenState.printSelection): print only
@@ -5344,27 +5514,6 @@ let genPrintStatements (modul: IRModule) : string list =
                      | IRArrayLit _ | IRVar _ -> true
                      | IRApp _ -> isDepIdxArrayType arrType && rank = 2
                      | _ -> false)
-                // A FULL compound read that leaves trailing dims (B((i,j)) or
-                // B((i,j), _) on Array<T like CompoundIdx<m>, Idx<...>>) binds
-                // the raw trailing-row T* (.row()), which carries no .extents
-                // member -- the flat print loop would not compile. Skip with a
-                // diagnostic; scalar derivations (r(t)) still print. (PARTIAL
-                // reads are unaffected: they produce real wrappers.)
-                let isCompoundRowSubview =
-                    match b.Value with
-                    | IRIndex (a, (IRTuple coords) :: _, _) ->
-                        (match inferExprType a with
-                         | ArrayElem at when isCompoundArrayType at || isSparseArrayType at ->
-                             let k =
-                                 at.IndexTypes
-                                 |> List.tryFind (fun ix -> ix.IxKind = IxKCompound || ix.IxKind = IxKSparse)
-                                 |> Option.map (_.Rank)
-                                 |> Option.defaultValue coords.Length
-                             (match classifyCompoundIndexTuple k coords with
-                              | CompoundFull -> true  // dense-typed result of a full read = trailing row
-                              | CompoundPartial _ -> false)
-                         | _ -> false)
-                    | _ -> false
                 // Look through IRCompute wrappers (from |> compute) to find
                 // the underlying combinator. Also check |> bind continuations
                 // and other materialization wrappers as needed.
@@ -5378,12 +5527,7 @@ let genPrintStatements (modul: IRModule) : string list =
                     (match unwrapMaterialization b.Value with
                      | IRApplyCombinator _ -> true
                      | _ -> false)
-                // A rank-1 ragged-family SUB-VIEW binding (`let row = r(i)`,
-                // `let g0 = grouped(i)`) is a RaggedRow<T> with an inline
-                // `.len`, so it is printable directly.
-                let isRaggedRowBinding =
-                    isRaggedRowType arrType &&
-                    (b.Value.IsIRIndex || b.Value.IsIRVar)
+                let isRaggedRowBinding = isPrintedRaggedRow arrType b.Value
                 // A GROUPED array (group_by, or a copy of one): rows are
                 // slices of one CSR pool whose lengths live in the grouping's
                 // offsets -- the value's own inner extent is the ragged
@@ -5409,8 +5553,6 @@ let genPrintStatements (modul: IRModule) : string list =
                         "    }"
                         "    cout << \"]\" << endl;"
                     ]
-                elif isCompoundRowSubview then
-                    [$"    // (trailing-row view '{b.Name}' not auto-printed; the raw T* row carries no extents -- derive scalars via {b.Name}(t))"]
                 elif isRaggedRowBinding then
                     let bv = sanitizeCppName b.Name
                     let firstVar = $"{bv}__first"

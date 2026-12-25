@@ -1,0 +1,10 @@
+// TEST: A generic function whose array is not of its declared result length aborts (aborts)
+// Gap G720: the caller read 3 cells of a 4-cell array, and would read past a 2-cell one.
+// ABORT: BL8011
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+
+function f(v: T^1) -> V3 = v * 2.0
+let r = reduce(f(d), (+))

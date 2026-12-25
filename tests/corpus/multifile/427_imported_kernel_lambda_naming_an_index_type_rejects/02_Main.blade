@@ -1,0 +1,7 @@
+// TEST: An imported kernel lambda that names an index type is refused as in one module (rejects)
+// MODULE: Main
+module Main
+import Lib
+let t = reduce(Lib.ys, Lib.op)
+let z = Lib.op(1, 2)
+// ERROR: BL3019

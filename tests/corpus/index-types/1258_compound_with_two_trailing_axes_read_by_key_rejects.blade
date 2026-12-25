@@ -1,0 +1,12 @@
+// TEST: A Compound Array With Two Trailing Axes Is Not Read By Key (rejects)
+// Gap G990: `B(2, 1, 1)` took its first trailing index for the cell's offset and
+// answered another cell (9, where the cell holds 11).
+type R = Idx<3>
+type J = Idx<2>
+let g: Array<Bool like R> = [true, false, true]
+let v = method_for(range<R, J, J>) <@> lambda(a, b, c) -> Int64(a) * 4 + Int64(b) * 2 + Int64(c) |> compute
+let B = compound(v, g)
+let y = B(2, 1, 1)
+// ERROR: BL7001
+// ERROR-CONTAINS: several trailing axes
+// REJECT-AT: codegen

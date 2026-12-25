@@ -81,7 +81,7 @@ let rec internal wrapBoundedSignatureChecks (bodyEnv: TypeEnv) (funcDecl: Functi
                 else
                     let tb : TypedBinding = {
                         Name = retName; VarId = retId; Type = tBody.Type
-                        Identity = None; IsMutable = false; IsLetMut = false; Value = tBody
+                        Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = tBody
                         SubBindings = []; Destructure = DSPositional; PostChecks = []; ErasedType = None }
                     mkTypedSpan (TExprBlock (TStmtLet tb :: (rChecks |> List.map TStmtExpr),
                                              Some (mkTypedSpan (TExprVar (retName, retId, None)) tBody.Type span)))
@@ -181,6 +181,7 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
     // that we surface destructured sub-vars to Lowering and wrap in a
     // TypedBinding rather than recursing into a body expression.
     inferLetBindingValue env binding |> Result.bind (fun tValue ->
+        let tValue, lengthChecksOf = if binding.Pattern.Kind.IsPatVar then takeLengthChecks env tValue else tValue, (fun _ _ -> [])
         // A destructuring binding's own name is synthesized from its leaves,
         // `_(a,b)`: the interpreter's session memo is keyed by binding NAME,
         // and the old placeholder `_` made every top-level destructure in a
@@ -448,7 +449,7 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
             | _ -> Ok []
         structChecksR |> Result.map (fun structChecks ->
         let postChecks =
-            mutualChecks @ (structChecks |> List.map (fun c -> (env.Shared.Builder.FreshId(), c)))
+            mutualChecks @ lengthChecksOf name varId @ (structChecks |> List.map (fun c -> (env.Shared.Builder.FreshId(), c)))
         // A DEFERRED former (arity-polymorphic object_for over a bare
         // poly kernel, Arity = None: pack width unknown until <@>) has no
         // standalone runtime value and cannot compose (>>@ needs a
@@ -467,7 +468,7 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
         let tb : TypedBinding = {
             Name = name; VarId = varId
             Type = (if isDeferredFormer then IRTUnit else env.Shared.Subst.Resolve(tValue.Type))
-            Identity = identity; IsMutable = (assign <> ReadOnly); IsLetMut = (assign = MutPassable)
+            Identity = identity; IsMutable = (assign <> ReadOnly); IsLetMut = (assign = MutPassable); Ascribed = binding.Type.IsSome
             Value = (if isDeferredFormer then mkTyped (TExprLit LitUnit) IRTUnit else tValue)
             SubBindings = subBindings |> List.map (fun (n, id, ty) -> (n, id, env.Shared.Subst.Resolve ty))
             Destructure = destructure
@@ -556,9 +557,12 @@ and checkStaticDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * T
     // second one's `lookupVar "_"` would find the FIRST one's varId,
     // the two would share one IRId, and `unify` below would weld
     // their unrelated types together. Fresh id whenever destructured.
+        // Only the pre-pass's own entry: a name an IMPORT bound is another
+        // binding, whose id must not be shared (G737).
         let preRegistered =
             match binding.Pattern.Kind with
-            | PatternKind.PatVar _ -> lookupVar name env
+            | PatternKind.PatVar _ ->
+                lookupVar name env |> Option.filter (fun vi -> Map.tryFind name env.ForwardStatics = Some vi.VarId)
             | _ -> None
         let varId =
             match preRegistered with
@@ -648,7 +652,7 @@ and checkStaticDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * T
         if patternError.IsSome then Error patternError.Value else
         let tb : TypedBinding = {
             Name = name; VarId = varId; Type = env.Shared.Subst.Resolve(tValue.Type)
-            Identity = None; IsMutable = false; IsLetMut = false; Value = tValue
+            Identity = None; IsMutable = false; IsLetMut = false; Ascribed = false; Value = tValue
             SubBindings = subBindings |> List.map (fun (n, id, ty) -> (n, id, env.Shared.Subst.Resolve ty))
             Destructure = destructure
             PostChecks = []; ErasedType = None
@@ -755,14 +759,14 @@ and checkImplDecl (env: TypeEnv) (implDecl: ImplDecl) : TypeResult<TypedDecl * T
                             if p.Name = "self" && p.Type.IsNone then selfType
                             else paramTypes[i]
                         bodyEnv <- bindVarSimple p.Name varId ty bodyEnv
-                        { Name = p.Name; Type = ty; Index = i; VarId = varId; Default = None; NameSpan = p.NameSpan } : TypedParam)
+                        { Name = p.Name; Type = ty; Index = i; VarId = varId; Default = None; Stated = []; NameSpan = p.NameSpan } : TypedParam)
                     // The body must MEET the declared return: this unify's
                     // result used to be discarded, so `-> Float = "nope"`
                     // type-checked and died in g++.
                     let bodyAgainstRet =
                         inferExpr bodyEnv method.Body |> Result.bind (fun tBody ->
                             match unify env'.Shared.Subst tBody.Type retType with
-                            | Ok () -> Ok tBody
+                            | Ok () -> meetStatedLengths env' "the declared result has" retType tBody
                             | Error _ ->
                                 Error (TypeMismatch (env'.Shared.Subst.Resolve retType, env'.Shared.Subst.Resolve tBody.Type)))
                     match bodyAgainstRet with
@@ -802,7 +806,7 @@ and checkImplDecl (env: TypeEnv) (implDecl: ImplDecl) : TypeResult<TypedDecl * T
                         let tf : TypedFunctionDecl = {
                             Name = mangledName; SourceName = mangledName; FuncId = funcVarId
                             TypeParams = method.TypeParams
-                            Params = typedParams; ReturnType = tBody.Type
+                            Params = typedParams |> List.map (withStatedLengths env'.Shared.Subst); ReturnType = tBody.Type
                             WhereClause = method.WhereClause; Body = tBody
                             CommGroups = commGroups; IsStatic = false
                             NameSpan = method.NameSpan
@@ -829,6 +833,26 @@ and checkImplDecl (env: TypeEnv) (implDecl: ImplDecl) : TypeResult<TypedDecl * T
         }
         Ok (TDeclImpl timpl, env)
 
+/// What an import brings of the texts its types carry (TypeModuleExport.SurfaceAliases,
+/// .StructStatics, .HomeReads): the variables they read, the bounded aliases, and the
+/// static structs under every name this module now has for them.
+and private importTypeTexts (exports: TypeModuleExport) (alias: string option) (env: TypeEnv) : TypeEnv =
+    let env = exports.HomeReads |> Map.fold (fun e name vi -> bindVar name vi e) env
+    let sourceOf = exports.TypeNames |> Map.toSeq |> Seq.map (fun (source, ident) -> (ident, source)) |> Map.ofSeq
+    let qualified ident =
+        match alias, Map.tryFind ident sourceOf with
+        | Some a, Some source -> [ $"{a}.{source}" ]
+        | _ -> []
+    let bare ident =
+        env.ImportedTypeNames |> Map.toList |> List.choose (fun (source, i) -> if i = ident then Some source else None)
+    { env with
+        SurfaceAliases =
+            exports.SurfaceAliases |> Map.fold (fun m ident body ->
+                ident :: qualified ident |> List.fold (fun m key -> Map.add key body m) m) env.SurfaceAliases
+        StructStatics =
+            exports.StructStatics |> Map.fold (fun m ident info ->
+                ident :: qualified ident @ bare ident |> List.fold (fun m key -> Map.add key info m) m) env.StructStatics }
+
 and checkImportDecl (env: TypeEnv) (qname: QualifiedName) (style: ImportStyle) : TypeResult<TypedDecl * TypeEnv> =
     let fullName = String.concat "." qname
     // `from M import x` naming nothing M exports used to bind nothing and
@@ -846,13 +870,7 @@ and checkImportDecl (env: TypeEnv) (qname: QualifiedName) (style: ImportStyle) :
                      || Map.containsKey name exports.StaticValues
                      || Map.containsKey name exports.Units
                      || Map.containsKey name exports.VariantTags))
-            |> Option.map (fun name ->
-                let exported =
-                    Seq.append (Map.keys exports.Variables) (Map.keys exports.TypeNames)
-                    |> Seq.filter (fun k -> not (k.StartsWith "__") && not (k.Contains "."))
-                    |> Seq.distinct |> Seq.sort |> Seq.truncate 12
-                    |> String.concat ", "
-                (name, exported))
+            |> Option.map (fun name -> (name, exportedNamesListing exports))
         | _ -> None
     match missingSelective with
     | Some (name, exported) -> Error (ImportNameMissing (fullName, name, exported))
@@ -863,6 +881,11 @@ and checkImportDecl (env: TypeEnv) (qname: QualifiedName) (style: ImportStyle) :
             match style with
             | ImportQualified aliasOpt ->
                 let alias = aliasOpt |> Option.defaultValue (List.last qname)
+                // A SYNTHETIC import (TypeCheck.hiddenAliasOf: an alias no source
+                // text can spell) serves the qualified names of a spliced lambda
+                // only. The program did not write it, so it brings no BARE type,
+                // constructor or unit name into scope (G565).
+                let written = not (alias.EndsWith "'")
                 // Register all exported variables as alias.name
                 let mutable e = env
                 for kv in exports.Variables do
@@ -880,14 +903,16 @@ and checkImportDecl (env: TypeEnv) (qname: QualifiedName) (style: ImportStyle) :
                     match Map.tryFind kv.Value e.TypeDefs with
                     | Some info -> e <- registerTypeDef $"{alias}.{kv.Key}" info e
                     | None -> ()
-                    e <- bindImportedTypeName kv.Key kv.Value false e
+                    if written then e <- bindImportedTypeName kv.Key kv.Value false e
                 for kv in exports.CtorNames do
                     match Map.tryFind kv.Value e.VariantTags with
                     | Some tag -> e <- { e with VariantTags = Map.add $"{alias}.{kv.Key}" tag e.VariantTags }
                     | None -> ()
-                    e <- bindImportedCtorName kv.Key kv.Value false e
+                    if written then e <- bindImportedCtorName kv.Key kv.Value false e
                 for kv in exports.Units do
-                    e <- { e with Units = Map.add kv.Key kv.Value e.Units }
+                    e <- { e with Units = Map.add $"{alias}.{kv.Key}" kv.Value e.Units }
+                    if written then e <- { e with Units = Map.add kv.Key kv.Value e.Units }
+                e <- importTypeTexts exports (Some alias) e
                 // Static functions: register under alias.name. Bare-name
                 // references to these would need parser support for
                 // dotted names in eta-reduced DepIdx position; for now,
@@ -910,9 +935,10 @@ and checkImportDecl (env: TypeEnv) (qname: QualifiedName) (style: ImportStyle) :
                     if Blade.Types.TypeOrigins.isQualified kv.Key then
                         e <- { e with VariantTags = Map.add kv.Key kv.Value e.VariantTags }
                 for name in names do
+                    let isOwnStatic = Map.containsKey name env.ForwardStatics
                     match Map.tryFind name exports.Variables with
-                    | Some vi -> e <- bindVar name vi e
-                    | None -> ()
+                    | Some vi when not isOwnStatic -> e <- bindVar name vi e
+                    | _ -> ()
                     match Map.tryFind name exports.TypeNames, Map.tryFind name exports.TypeDefs with
                     | Some ident, _ -> e <- bindImportedTypeName name ident true e
                     | None, Some tdi -> e <- registerTypeDef name tdi e
@@ -923,20 +949,17 @@ and checkImportDecl (env: TypeEnv) (qname: QualifiedName) (style: ImportStyle) :
                     | Some ident -> e <- bindImportedCtorName name ident true e
                     | None -> ()
                     match Map.tryFind name exports.StaticFunctions with
-                    | Some fd ->
+                    | Some fd when not isOwnStatic ->
                         e <- { e with StaticFunctions = Map.add name fd e.StaticFunctions }
-                    | None -> ()
+                    | _ -> ()
                     // Units, the same way the QUALIFIED arm above imports
-                    // them (unit names have no qualified spelling -- an
-                    // annotation is `Float<newton>`, never `Float<SI.newton>`
-                    // -- so the only difference between the two arms is
-                    // ALL of them vs the ones named). Without this,
+                    // them, the ones named only. Without this,
                     // `from units.SI import newton` silently binds nothing
                     // and `Float<newton>` degrades to no annotation at all.
                     match Map.tryFind name exports.Units with
                     | Some us -> e <- { e with Units = Map.add name us e.Units }
                     | None -> ()
-                e
+                importTypeTexts exports None e
         | None ->
             // Provider or unknown module -- bind alias as opaque so references type-check
             // (actual types resolved during lowering when provider runs)
@@ -946,6 +969,12 @@ and checkImportDecl (env: TypeEnv) (qname: QualifiedName) (style: ImportStyle) :
                 let varId = env.Shared.Builder.FreshId()
                 bindVarSimple alias varId (IRTNamed (fullName)) env
             | ImportSelective _ -> env
+    // The module's own static of a name is the one lowering must read too.
+    let style =
+        match style, Map.tryFind fullName env.ModuleExports with
+        | ImportSelective names, Some exports ->
+            ImportSelective (names |> List.filter (fun n -> not (Map.containsKey n env.ForwardStatics && Map.containsKey n exports.Variables)))
+        | _ -> style
     Ok (TDeclImport (qname, style), env')
 
 and checkFunctionDecl (env: TypeEnv) (funcDecl: FunctionDecl) : TypeResult<TypedDecl * TypeEnv> =
@@ -1133,11 +1162,13 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
     else
     let funcType = mkFuncArrow paramTypes retType
     // Reuse pre-pass varId if this function was already pre-registered (static functions)
-    // This ensures other functions' bodies reference the same varId
+    // This ensures other functions' bodies reference the same varId. A name an
+    // import bound is another function: adopting its id emitted the two under one
+    // name (G737).
     let funcVarId =
-        match lookupVar funcDecl.Name env with
-        | Some existing -> existing.VarId
-        | None -> env.Shared.Builder.FreshId()
+        match Map.tryFind funcDecl.Name env.ForwardStatics with
+        | Some id when funcDecl.IsStatic -> id
+        | _ -> env.Shared.Builder.FreshId()
     // Register function BEFORE body (enables recursion)
     let envWithFunc = bindVarSimple funcDecl.Name funcVarId funcType env
     // Open-ended while the body is checked (a recursive call instantiates
@@ -1151,8 +1182,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
     // first) starts from no recorded facts.
     env.Shared.MutParamPositions.Remove funcVarId |> ignore
     env.Shared.FuncCoIterObligations.Remove funcVarId |> ignore
-    env.Shared.FuncUnitTransform.Remove funcVarId |> ignore
-    env.Shared.FuncUnitEqualities.Remove funcVarId |> ignore
+    env.Shared.FuncUnitSchemes.Remove funcVarId |> ignore
     // A signature that writes `T^0` declares those positions scalar (note 5),
     // judged at every call (declaredScalarArgClash) and at the return below.
     let declaredScalars =
@@ -1267,7 +1297,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
          | IRTDist _ ->
              env.Shared.Provenance[varId] <- Set.singleton (Blade.Constraints.paramProvenanceToken (declIdentity env funcDecl.Name) p.Name)
          | _ -> ())
-        { Name = p.Name; Type = paramTypes[i]; Index = i; VarId = varId; Default = None; NameSpan = p.NameSpan } : TypedParam)
+        { Name = p.Name; Type = paramTypes[i]; Index = i; VarId = varId; Default = None; Stated = []; NameSpan = p.NameSpan } : TypedParam)
     // A SHARING INSTANCE (checkSharingVariant): each relevant parameter is
     // its partition class's array for every identity question of the body
     // (TypeCheckSupport.loopOperandIdentity), spelled as written for records.
@@ -1848,7 +1878,9 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         // no decl site) build the same array and cannot drift.
         Blade.Zonk.closeDeducedRanks env.Shared.Subst env.Shared.Builder funcDecl.Name paramTypes
         let resolvedParams = typedParams |> List.map (fun p ->
-            { p with Type = env.Shared.Subst.Resolve(p.Type) } : TypedParam)
+            let p = { p with Type = env.Shared.Subst.Resolve(p.Type) } : TypedParam
+            // (the type of a FIXED parameter is its instance's: nobody stated its lengths)
+            if fixedParams.ContainsKey p.Index then p else withStatedLengths env.Shared.Subst p)
         let resolvedRet = env.Shared.Subst.Resolve(retType)
         // REPRESENTATION-STATUS deduction -- the fourth lattice, beside the
         // parity deduction above.
@@ -1906,7 +1938,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                        repResolve funcDecl.Name funcVarId repParams resolvedRet tBody with
              | Some prop -> Blade.DeduceRep.TypedCertProposals.add prop tBody.Span
              | None -> ())
-        funcUnitTransform env funcVarId funcDecl.ReturnType.IsNone resolvedParams resolvedRet tBody
+        recordUnitScheme env funcVarId funcDecl.ReturnType.IsNone typedParams resolvedRet tBody
         // The effect summary (Blade.Effects): computed here, with every
         // earlier declaration's summary in FuncEffects and this
         // function's own recursive calls read as pure, then published
@@ -2010,19 +2042,28 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                 match IR.stripUnits t with
                 | ArrayElem a -> elemOf (env.Shared.Subst.Resolve a.ElemType)
                 | t -> t
-            let pairs = env.Shared.Subst.RealPartPairs sigVarLo
-            for (r, s) in pairs do
+            let pairs = env.Shared.Subst.DerivedPairs sigVarLo
+            // (an element, Subst.ElementVar: a call of a generic whose parameter is an array already, G454)
+            let opOf (kind: DerivedKind) =
+                match kind with
+                | RealCounterpart -> "abs()"
+                | ElementOf -> "an operator"
+            for (r, s, kind) in pairs do
                 match openPoly s with
                 | None -> ()
                 | Some sv ->
                     match elemOf (env.Shared.Subst.Resolve (IRTInfer r)) with
-                    | IRTScalar et -> genericObligations.Add(GOPromotion (sv, "abs()", et, false))
+                    | IRTScalar et ->
+                        genericObligations.Add(
+                            match kind with
+                            | RealCounterpart -> GOPromotion (sv, opOf kind, et, false)
+                            | ElementOf -> GOElemIs (sv, et))
                     | IRTInfer rv ->
-                        for (r2, s2) in pairs do
-                            if s2 <> s then
+                        for (r2, s2, kind2) in pairs do
+                            if s2 <> s && kind2 = kind then
                                 match elemOf (env.Shared.Subst.Resolve (IRTInfer r2)), openPoly s2 with
                                 | IRTInfer rv2, Some sv2 when rv2 = rv && sv2 <> sv && sv < sv2 ->
-                                    genericObligations.Add(GOElemAgree (sv, sv2, "abs()"))
+                                    genericObligations.Add(GOElemAgree (sv, sv2, opOf kind))
                                 | _ -> ()
                     | _ -> ()
         let retVars =
@@ -2038,7 +2079,9 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                 // T-typed local an integer instance would truncate. Kept
                 // while the variable is still open.
                 | GOPromotion (v, _, _, _)
+                | GOElemIs (v, _)
                 | GOLiteralFit (v, _, _)
+                | GOLiteralJoin (v, _)
                 | GOBroadcastElem (v, _, _, _)
                 | GONumericOperand (v, _, _)
                 | GOBoolOperand (v, _)
@@ -2301,7 +2344,9 @@ and registerAliasDecl (env: TypeEnv) (srcName: Ident) (body: TypeExpr) : TypeRes
     // Keep the SURFACE body: TDIAlias below stores a lowered IRType, and
     // lowering erases min=/max=, so this is the only record of a bound
     // written inside an alias (see TypeEnv.SurfaceAliases).
-    let env = { env with SurfaceAliases = Map.add srcName body env.SurfaceAliases }
+    // (an imported static struct of this name is shadowed)
+    let env = { env with SurfaceAliases = Map.add name body env.SurfaceAliases
+                         StructStatics = Map.remove srcName env.StructStatics }
     // Chase one level of alias indirection: if the body is `TyNamed n`
     // where n is itself a registered TDIIndexType or TDIEnumIdx alias,
     // use n's stored body for our own registration. Each registration

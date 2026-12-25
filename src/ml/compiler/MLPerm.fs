@@ -143,7 +143,7 @@ let private powClass (n: int64) (m: int64) : int option =
 let private staticArgValue (statics: StaticEnv) (e: Expr) : Result<StaticValue, string> =
     match e.Kind with
     | ExprKind.ExprLit (LitInt n) -> Ok (SVInt n)
-    | ExprKind.ExprVar name ->
+    | StaticName name ->
         match Map.tryFind name statics.Values with
         | Some sv -> Ok sv
         | None -> Error $"'{name}' is not a `let static` binding"

@@ -1,0 +1,27 @@
+// TEST: Folds, Keys And Predicates Over Their Own Quantity
+// Gap G650, what stays accepted: the cells carry the quantity the parameter
+// names; a bare cell meets a unit that is no quantity; and a key held as one
+// value whose parameter declares nothing sorts cells of two units.
+Unit meters
+Unit seconds
+Unit mps = meters / seconds
+Unit speed: mps
+let vs: Array<Float64<speed> like Idx<3>> = [3.0, 1.0, 2.0]
+let ns: Array<Float64 like Idx<2>> = [2.0, 1.0]
+let ds: Array<Float64<meters> like Idx<2>> = [1.0, 2.0]
+let ts: Array<Float64<seconds> like Idx<2>> = [5.0, 7.0]
+function own(v: Float64<speed>) -> Float64<speed> = v
+function by_length(x: Float64<meters>) -> Float64<meters> = x
+let down = lambda(x) -> -x
+let sorted = sort(vs, own)
+let top = reduce(vs, lambda(a: Float64<speed>, b: Float64<speed>) -> if a > b then a else b)
+let fast = reduce(Int64(mask(vs, lambda(v: Float64<speed>) -> v > 1.5)), (+))
+let plain = sort(ns, by_length)
+let lengths = sort(ds, down)
+let times = sort(ts, down)
+// EXPECT: sorted = [1.0, 2.0, 3.0]
+// EXPECT: top = 3.0
+// EXPECT: fast = 2
+// EXPECT: plain = [1.0, 2.0]
+// EXPECT: lengths = [2.0, 1.0]
+// EXPECT: times = [7.0, 5.0]

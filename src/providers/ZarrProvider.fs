@@ -1235,7 +1235,7 @@ let zarrStoreToModuleWith
                             // forms below are backstops (depth <= 1 was refused at parse).
                             match orbitNormalForm g.Levels with
                             | OrbNfWreath ls ->
-                                mkWreathIndexRecord (builder.FreshId()) ls (IRLit (IRLitInt g.Extent))
+                                mkWreathIndexRecord (builder.FreshId()) ls (IRLit (IRLitInt g.Extent)) None
                             | _ ->
                                 internalError $"Zarr array '{a.Name}': orbit head {(ppOrbitLevels g.Levels)} normalizes to depth <= 1, which parseBladeLayout rejects -- a depth-1 class is stored as kind 'sym'/'antisym'"
                         else

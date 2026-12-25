@@ -1,0 +1,37 @@
+// TEST: A Kernel Returning One Coordinate Keeps Its Axis
+// Gap G992: a map whose kernel's value was an index or a label of a named type
+// got the type of the walked cells instead. Over `range<M, N>` the values of M
+// printed as N's ([[10, 10], [20, 20]]), a column of labels read through a range
+// printed positions ([1, 0]), and with text the C++ did not compile.
+type I = Idx<2>
+type J = Idx<3>
+type M = EnumIdx<[7, 8]>
+type N = EnumIdx<[10, 20]>
+type P = EnumIdx<["a", "b"]>
+let first = method_for(range<M, N>) <@> lambda(p, q) -> p |> compute
+// EXPECT: first = [[7, 7], [8, 8]]
+let second = method_for(range<M, N>) <@> lambda(p, q) -> q |> compute
+// EXPECT: second = [[10, 20], [10, 20]]
+let text = method_for(range<P, N>) <@> lambda(p, q) -> p |> compute
+let text_row = text("b")
+// EXPECT: text_row = ["b", "b"]
+let beside_text = method_for(range<N, P>) <@> lambda(p, q) -> p |> compute
+// EXPECT: beside_text = [[10, 10], [20, 20]]
+let beside_plain = method_for(range<P, J>) <@> lambda(p, j) -> p |> compute
+let beside_row = beside_plain("b")
+// EXPECT: beside_row = ["b", "b", "b"]
+
+let col: Array<N like I> = [20, 10]
+let through = method_for(range<I>) <@> lambda(i) -> col(i) |> compute
+// EXPECT: through = [20, 10]
+let w: Array<Int64 like I> = [5, 6]
+let rows = method_for(range<I, J>) <@> lambda(i, j) -> i |> compute
+let at1 = w(rows(1, 0))
+// EXPECT: at1 = 6
+
+let v: Array<Int64 like M, N> = [[5, 20], [30, 1]]
+let m = mask(v, lambda(x) -> x > 4)
+let kept = method_for(range<CompoundIdx<m>>) <@> lambda(p, q) -> p |> compute
+// EXPECT: kept = [7, 7, 8]
+let labels = method_for(range<CompoundIdx<m>>) <@> lambda(p, q) -> q |> compute
+// EXPECT: labels = [10, 20, 10]

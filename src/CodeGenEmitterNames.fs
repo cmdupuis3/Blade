@@ -40,7 +40,7 @@ let emitterReservedPrefix (s: string) = s.StartsWith "__blade_" || s.StartsWith 
 /// OPEN fixed spellings (outside the reserved prefixes).
 let fixedNames : string list = [
     "__BLADE_FRAME_END__"; "__BLADE_FRAME__"; "__a"; "__acc"; "__args"; "__b"; "__b1"; "__bm"; "__bo"
-    "__byOuter"; "__c"; "__c_hi"; "__c_lo"; "__call"; "__cbe"; "__cbk"; "__cep"; "__cep_b"; "__cep_e"
+    "__byOuter"; "__c"; "__c_hi"; "__c_lo"; "__call"; "__carrier"; "__cbe"; "__cbk"; "__cep"; "__cep_b"; "__cep_e"
     "__cep_ls"; "__choice_l"; "__ci"; "__compound_dst"; "__compound_rhs"; "__crk"; "__crl0"; "__crl1"; "__crl2"; "__crl3"; "__crl4"; "__crl5"
     "__crl6"; "__crl7"; "__crn"; "__crp"; "__crx"; "__cs"; "__cv"; "__cx"; "__d"; "__dT"; "__dacc"; "__dci"
     "__dcj"; "__dcz0"; "__dcz1"; "__declspec"; "__device__"; "__dlo"; "__dn"; "__dpart"; "__ek"; "__expr"
@@ -83,7 +83,7 @@ let familyPatterns : string list = [
     "__jT_*"; "__ja#"; "__jhad_*"; "__jn_*"; "__jn@_#"; "__jpart#_*"; "__jp#_*"; "__jr#_#"; "__jshr#"
     "__jsrc#_*"; "__jx#"; "__kv#"; "__launch_@"; "__launch_@_begin"; "__launch_@_end"; "__lb#_#"; "__match_#"
     "__oa#"; "__oc#"; "__odc@_c"; "__odc@_#"; "__oend_*_#"; "__ohi_*_#"; "__omp_maxth_*"; "__omp_seen_*"
-    "__omp_team_*"; "__ooff_*_#"; "__opool_*"; "__orb_@_#"; "__ord#"; "__orow_@"; "__ot#"
+    "__omp_team_*"; "__ooff_*_#"; "__opool_*"; "__orb_@_#"; "__ord#"; "__orow_@"; "__ot#"; "__own#"
     "__pa#"; "__pg#"; "__pr#"; "__p#"; "__p#_a#"
     "__rT_*"; "__racc_*"; "__range#"; "__range#_r#"; "__range#_@"; "__retv#"; "__ret#"; "__rev#"; "__rhad_*"
     "__rhas_*"; "__rlane#"; "__rn_*"; "__rng#"; "__rp_i#"; "__rp_row*"; "__rpart_*"; "__rsT_#"; "__rslot_*"
@@ -98,6 +98,7 @@ let familyPatterns : string list = [
 let builtInSteps : (string * string) list = [
     "__gath", "__gath*_#"           // CodeGenExpr: "__gath" + fnv text + "_" + string i
     "__rcall", "__rcall*"           // CodeGenExpr: "__rcall" + fnv text (and + "_" + string i, an argument's)
+    "__rarg", "__rarg*_#"           // CodeGenExpr: "__rarg" + fnv text + "_" + string i
     "__omp_maxth", "__omp_maxth*"   // CodeGenLoopNest: "__omp_maxth" + covSfx
     "__omp_seen", "__omp_seen*"
     "__omp_team", "__omp_team*" ]

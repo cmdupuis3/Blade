@@ -1,0 +1,11 @@
+// TEST: A Join Of A Fixed And A Run-Time Extent Used Inside An Expression Is Refused By Name (rejects)
+// The join's length is a run-time sum when one operand's is (`unique`), and asking for its type before it is bound
+// must reach the coded refusal, not an internal error. Bound to a let the same join works (stack-join/014).
+// REJECT-AT: codegen
+// ERROR-CONTAINS: join(...) must be bound to a let before it is used in an expression
+// WARN-CODEGEN: join(...) must be bound to a let before it is used in an expression
+function f(xs: Array<Int64 like Idx<4>>) -> Int64 = {
+    let u = unique(xs)
+    reduce(join(xs, u, 0), (+))
+}
+let r = f([10, 2, 2, 4])

@@ -1,0 +1,6 @@
+// TEST: An imported static function folds over the statics of its own module
+// MODULE: Lib
+module Lib
+let static base: Int64 = 2
+static function twice(k: Int64) -> Int64 = k * 2
+static function rows(k: Int64) -> Int64 = twice(k) + base

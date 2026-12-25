@@ -904,6 +904,26 @@ let private reduceNonEmptyGuard (ctx: CodeGenContext) (builder: IRBuilder) (ind:
     | Error why ->
         codegenError ctx ind $"the unseeded fold over a computation that may have no cell cannot read its extents here ({why}); give the fold a starting value, `reduce(c, op, seed)` (design-finding note 4)"
 
+/// The group count of a grouping by position, `Idx<N>` keys: one entry per
+/// position in each of its tables, so a count that no table can hold is refused
+/// here. It used to wrap to 32 bits, and a legal key was then out of bounds
+/// (gap G736).
+let private groupCount (n: int64) : int64 =
+    if n > int64 System.Int32.MaxValue then
+        Blade.Failure.unsupported $"group_keys over an index type of {n} positions is not supported: the grouping keeps one entry per position, and at most {System.Int32.MaxValue}"
+    n
+
+/// A per-group table of a grouping whose count is static: on the stack while it
+/// is small, else from the heap as the discovered groupings' tables are -- three
+/// tables of a million groups overflowed the stack (gap G991).
+let private groupTable (ind: string) (name: string) (table: string) (cells: int64) (zeroed: bool) : string =
+    if cells <= 4097L then
+        let init = if zeroed then " = {0}" else ""
+        $"{ind}size_t {name}__{table}[{cells}]{init};"
+    else
+        let init = if zeroed then "()" else ""
+        $"{ind}size_t* {name}__{table} = new size_t[{cells}]{init};"
+
 let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) : string list * CodeGenContext =
     // TAILCALLS-OFF: grows with the nesting of blocks and lets inside a binding's value; guarded by
     // StackGuard, at the binding's declaration when it has one.
@@ -912,6 +932,7 @@ let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilde
         match stripUnits binding.Type, stagedArrayType ctx binding.Value with
         | ArrayElem _, _ | _, None -> binding
         | _, Some t -> { binding with Type = t }
+    let (ctx, binding) = nameProjectedMembers ctx binding builder
     let (startCode, ctx, binding) = forceStatementStart ctx binding builder
     let (code, ctx') =
         withLoopLength (fun id -> Map.tryFind id ctx.DeferredComputations) binding.Value (fun () -> genBindingDispatch ctx binding builder)
@@ -929,6 +950,43 @@ let rec genBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilde
          cell.Value <- Set.add binding.Id cell.Value
      | _ -> ())
     (code, ctx')
+
+/// A member of a deferred tuple IS that computation (formalism 10.2), and the tuple has no
+/// C++ object: a projection inside a value (`t[0] |> compute`, `reduce(t[1], (+))`) reads
+/// the member by its name. A member written in place gets one here, at its first such use.
+/// `let v = t[0]` itself is genTupleProjBinding's.
+and nameProjectedMembers (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) : CodeGenContext * IRBinding =
+    if binding.Value.IsIRTupleProj || not (ctx.DeferredComputations |> Map.exists (fun _ d -> d.IsIRTuple)) then (ctx, binding)
+    else
+    let isTuple (e: IRExpr) = match stripUnits (typeOf e) with IRTTuple _ -> true | _ -> false
+    let memberOf (ctx: CodeGenContext) (e: IRExpr) =
+        match e with
+        | IRTupleProj (IRVar (id, _), i, isFlat) ->
+            (match Map.tryFind id ctx.DeferredComputations with
+             | Some (IRTuple es) when i < es.Length && not (isFlat && List.exists isTuple es) -> Some (id, es, i)
+             | _ -> None)
+        | _ -> None
+    let mutable named = ctx
+    iterIRExpr (fun e ->
+        match memberOf named e with
+        | Some (id, es, i) when not es[i].IsIRVar ->
+            let (fresh, ty) = (builder.FreshId(), typeOf es[i])
+            let tuple = Map.tryFind id named.VarNames |> Option.defaultValue (localVarName id)
+            let withName = addVarName fresh $"{tuple}__{i}_{fresh}" named
+            named <-
+                { withName with
+                    DeferredComputations =
+                        withName.DeferredComputations
+                        |> Map.add fresh es[i]
+                        |> Map.add id (IRTuple (es |> List.mapi (fun j e -> if j = i then IRVar (fresh, ty) else e))) }
+        | _ -> ()) binding.Value
+    let ctx = named
+    let value =
+        binding.Value |> mapIRExpr (fun e ->
+            match memberOf ctx e with
+            | Some (_, es, i) -> es[i]
+            | None -> e)
+    (ctx, { binding with Value = value })
 
 /// THE STATEMENT PRE-PASS OF THE WHOLE-VALUE FORMS. Every emitter of
 /// genBindingDispatch that renders a part of its value through exprToCpp names
@@ -1761,6 +1819,10 @@ and genScalarExprBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
         let code = genScalarBinding ctx name (IRIndex (arrExpr', indices, identity)) binding.Type
         let ctx' = addVarName binding.Id name ctx
         (forceCode @ code, ctx')
+    | IRIf _ | IRMatch _ when isUnitValue binding.Value && not (statementArmsOf ctx.VarNames binding.Value).IsEmpty ->
+        // writes in arms that need statements (statementArmsOf)
+        let code = [ indentStr ctx + renderUnitStmtsWithArms (genStatementArm ctx builder) ctx.VarNames binding.Value ]
+        (code, addVarName binding.Id name ctx)
     | _ ->
         // Scalar expressions including tuples, field access, match, bind, pure
         let code = genScalarBindingWith (exprToCppWithArms (genStatementArm ctx builder) ctx.VarNames) ctx name binding.Value binding.Type
@@ -1805,7 +1867,9 @@ and genStatementArm (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId,
         let frees = popAllocScopeFrees (indentStr armCtx)
         if Map.containsKey resultId ctxA.DeferredComputations then
             exprError "unevaluated computation used as value - use |> compute"
-        else calledLambda (statementArmType resultTy) (code @ frees @ [ $"{indentStr armCtx}return {localVarName resultId};" ])
+        else
+            let result = if isUnitValue final then [] else [ $"{indentStr armCtx}return {localVarName resultId};" ]
+            calledLambda (statementArmType resultTy) (code @ frees @ result)
     finally truncateAllocScopeStack allocDepth
 
 /// This emitter's view of deferred binders for the SHARED member-order
@@ -1822,7 +1886,7 @@ and deferredViewOf (ctx: CodeGenContext) : IRLift.DeferredView =
 and isWhollyDeferredTuple (ctx: CodeGenContext) (elems: IRExpr list) : bool =
     IRLift.isWhollyDeferredTupleOf (deferredViewOf ctx) elems
 
-// WALKER: spine -- peels IRCompute wrappers; default = the node itself, safe because arrayGuardMember / genMemberOrderedTupleBinding then classify it or bind it through the general genBinding path
+// WALKER: spine -- peels IRCompute wrappers; default = the node itself, safe because computedWrapperMember / genMemberOrderedTupleBinding then classify it or bind it through the general genBinding path
 and stripComputeWrappers (e: IRExpr) : IRExpr =
     match e with
     | IRCompute inner -> stripComputeWrappers inner
@@ -1895,20 +1959,17 @@ and memberNeedsOrder (ctx: CodeGenContext) (e: IRExpr) : bool =
     IRLift.memberNeedsOrderOf (deferredViewOf ctx) e
 
 /// The ARRAY-valued guard written in place as a tuple member, under any
-/// `|> compute` (lane x3: `(guard(false, cf), cf2)`). A tuple evaluates its
-/// members at its construction (formalism 10.2), and the guard is the body's
-/// cells or zeros of its shape (10.4): no expression renders that (the scalar
-/// conditional `(p ? cf : 0.0)` was a g++ error), so the member is computed
-/// into a temporary at its own position (genMemberOrderedTupleBinding).
-and arrayGuardMember (e: IRExpr) : bool =
-    match stripComputeWrappers e with
-    | IRGuard _ as g -> (match stripUnits (inferExprType g) with ArrayElem _ -> true | _ -> false)
-    | _ -> false
+/// `|> compute` (lane x3: `(guard(false, cf), cf2)`), and the array choice or
+/// fallback (`(a <|> b, 1.0)`, gap G592). A tuple evaluates its members at its
+/// construction (formalism 10.2), and no expression renders such an array
+/// (IRLift.isArrayWrapper), so the member is computed into a temporary at its own
+/// position (genMemberOrderedTupleBinding). In a tuple of nothing but
+/// computations the lift gave it a name (IRLift.isDeferredTupleMember).
+and computedWrapperMember (e: IRExpr) : bool =
+    IRLift.isArrayWrapper (stripComputeWrappers e)
 
 and tupleHoldsArrayGuard (value: IRExpr) : bool =
-    match value with
-    | IRTuple es -> es |> List.exists tupleHoldsArrayGuard
-    | e -> arrayGuardMember e
+    IRLift.tupleLeavesOf value |> List.exists computedWrapperMember
 
 /// A module- or block-level tuple value that holds an explicit compute of an
 /// unforced array (round-3 W1-3; the shape `(h |> compute, y |> compute)`
@@ -1994,7 +2055,7 @@ and genMemberOrderedTupleBinding (ctx: CodeGenContext) (binding: IRBinding) (bui
             match explicitComputeTupleMember accCtx leaf with
             | Some c -> bindTemp (IRCompute c) (computedMemberType accCtx c)
             | None when bareDeferredTupleMember accCtx leaf -> bindTemp (IRCompute leaf) (computedMemberType accCtx leaf)
-            | None when arrayGuardMember leaf ->
+            | None when computedWrapperMember leaf ->
                 let g = stripComputeWrappers leaf
                 bindTemp (IRCompute g) (inferExprType g)
             | None ->
@@ -2056,8 +2117,8 @@ and genMemberOrderedIfBinding (ctx: CodeGenContext) (binding: IRBinding) (builde
         // (BL6002, every lane); this is the emitter's own backstop.
         let inFrame = (currentAllocScope ()).IsSome
         let arm (k: int) (e: IRExpr) =
-            // an array guard is computed in its branch (gap G331)
-            let e = match IRLift.arrayGuardArmOf (deferredViewOf ctxC) e with Some g -> IRCompute g | None -> e
+            // an array guard or choice is computed in its branch (gaps G331, G592)
+            let e = match IRLift.arrayWrapperArmOf (deferredViewOf ctxC) e with Some w -> IRCompute w | None -> e
             let tmp : IRBinding =
                 { Id = builder.FreshId(); Name = $"{name}__arm{k}"; Type = binding.Type; Value = e
                   IsConst = true; IsMutable = false }
@@ -2231,7 +2292,7 @@ and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IR
         | IRTGroupKeys (outerIdx, _, enumValuesOpt) ->
             let ngroupsOpt =
                 match outerIdx.Extent with
-                | IRLit (IRLitInt n) -> Some (int n)
+                | IRLit (IRLitInt n) -> Some (groupCount n)
                 | _ -> None
             match ngroupsOpt, enumValuesOpt with
             | None, _ ->
@@ -2288,19 +2349,19 @@ and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IR
                     keysElemErrCode
                     [ $"{ind}// group_keys: {ngroups} groups, positional buckets (Idx<N> keys)"
                       $"{ind}size_t {name}__ngroups = {ngroups};"
-                      $$"""{{ind}}size_t {{name}}__counts[{{ngroups}}] = {0};""" ]
+                      groupTable ind name "counts" ngroups true ]
                     openPass
                     // A key past the last bucket is not a position of the
                     // key type: abort (BL8006, the interpreter's twin in
                     // ArrayOps.buildGroupKeys) instead of writing past the
-                    // stack counts array. Negative keys already dropped.
-                    [ $$"""{{ind}}    if ((size_t)__k >= {{ngroups}}) blade_rt::panic("BL8006", "index out of bounds: a group_keys key outside 0 .. {{ngroups - 1}}", {{declPanicArgs ()}});"""
+                    // counts table. Negative keys already dropped.
+                    [ $$"""{{ind}}    if ((size_t)__k >= {{ngroups}}) blade_rt::panic("BL8006", "index out of bounds: a group_keys key outside 0 .. {{ngroups - 1L}}", {{declPanicArgs ()}});"""
                       $"{ind}    {name}__counts[__k]++;"
                       $"{ind}}}"
-                      $"{ind}size_t {name}__offsets[{ngroups + 1}];"
+                      groupTable ind name "offsets" (ngroups + 1L) false
                       $"{ind}{name}__offsets[0] = 0;"
                       $"{ind}for (size_t __gi = 0; __gi < {ngroups}; __gi++) {name}__offsets[__gi + 1] = {name}__offsets[__gi] + {name}__counts[__gi];"
-                      $$"""{{ind}}size_t {{name}}__fill[{{ngroups}}] = {0};"""
+                      groupTable ind name "fill" ngroups true
                       $"{ind}size_t* {name}__perm = new size_t[{keysBound}];" ]
                     openPass
                     [ $"{ind}    size_t __g = (size_t)__k;"
@@ -2348,14 +2409,14 @@ and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IR
                     $"{ind}size_t {name}__ngroups = {ngroups};"
                     $"{ind}{bucketMapDecl}"
                     $"{ind}{bucketLambdaDecl}"
-                    $$"""{{ind}}size_t {{name}}__counts[{{ngroups}}] = {0};"""
+                    groupTable ind name "counts" ngroups true
                     $$"""{{ind}}for (size_t __ki = 0; __ki < {{keysBound}}; __ki++) {"""
                     $"""{ind}    {name}__counts[{name}__bucket({(keysAt "__ki")})]++;"""
                     $"{ind}}}"
-                    $"{ind}size_t {name}__offsets[{ngroups + 1}];"
+                    groupTable ind name "offsets" (ngroups + 1L) false
                     $"{ind}{name}__offsets[0] = 0;"
                     $"{ind}for (size_t __gi = 0; __gi < {ngroups}; __gi++) {name}__offsets[__gi + 1] = {name}__offsets[__gi] + {name}__counts[__gi];"
-                    $$"""{{ind}}size_t {{name}}__fill[{{ngroups}}] = {0};"""
+                    groupTable ind name "fill" ngroups true
                     $"{ind}size_t* {name}__perm = new size_t[{keysBound}];"
                     $$"""{{ind}}for (size_t __ki = 0; __ki < {{keysBound}}; __ki++) {"""
                     $"""{ind}    size_t __g = {name}__bucket({(keysAt "__ki")});"""
@@ -2631,11 +2692,23 @@ and genComputeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
         // value-space twin of the interpreter's applyWrappersToValue.
         let firstWrapper = List.head functorWrappers
         let restWrappers = List.tail functorWrappers
-        let baseInfo = buildSimpleApplyInfo [resolved] firstWrapper binding.Type
+        // the map reads its operand by name: a call written in place under a guard or a choice
+        // (`dbl <$> guard(p, half(xs))`, gap G698) is bound here, where the guard or choice computes this side
+        let (operandCode, ctx, operand) =
+            match resolved with
+            | IRVar _ | IRParam _ -> ([], ctx, resolved)
+            | _ ->
+                let ty = inferExprType resolved
+                let tmp : IRBinding =
+                    { Id = builder.FreshId(); Name = $"{name}__operand"; Type = ty; Value = resolved
+                      IsConst = true; IsMutable = false }
+                let (code, ctx') = genBinding ctx tmp builder
+                (code, ctx', IRVar (tmp.Id, ty))
+        let baseInfo = buildSimpleApplyInfo [operand] firstWrapper binding.Type
         let finalInfo = applyFunctorWrappers baseInfo restWrappers
         let code = genApplyCombinator ctx name finalInfo builder
         let ctx' = addVarName binding.Id name ctx
-        (code, ctx')
+        (operandCode @ code, ctx')
 
     | _ ->
         // Other compute expressions - treat as scalar. A CALL `|> compute`d
@@ -5400,7 +5473,8 @@ and forceDeferredBindingIds (ctx: CodeGenContext) (builder: IRBuilder) (tmpBase:
         // IRVar arm carries the IRVar's type onto the synthesized binding).
         let ty =
             match Map.tryFind id accCtx.DeferredComputations with
-            | Some defExpr -> inferExprType defExpr
+            // (a `<$>` stage's is the array of its cells)
+            | Some defExpr -> computedMemberType accCtx defExpr
             | None -> IRTUnit
         let (code, ctx', _) = forceDeferredArrayInput accCtx builder ($"{tmpBase}_{id}") (IRVar (id, ty))
         (accCode @ code, ctx')
@@ -5799,7 +5873,7 @@ and genGroupAggKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (key: IREx
         | _ when not dynamic ->
             let ngroups =
                 match plan.Regime with
-                | Blade.Optimize.GroupAggRegime.GaPositional n -> n
+                | Blade.Optimize.GroupAggRegime.GaPositional n -> groupCount n
                 | Blade.Optimize.GroupAggRegime.GaEnum vs -> int64 vs.Length
                 | Blade.Optimize.GroupAggRegime.GaDynamic -> 0L
             let accDecls =
@@ -5830,10 +5904,10 @@ and genGroupAggKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (key: IREx
             let (rowGroup, enumDecls) = groupOf
             header
             @ [ $"{ind}size_t {name}__ngroups = {ngroups};"
-                $$"""{{ind}}size_t {{name}}__counts[{{ngroups}}] = {0};""" ]
+                groupTable ind name "counts" ngroups true ]
             @ enumDecls @ accDecls @ wrapperLines @ okDecl
             @ openRow @ rowGroup @ stepLines @ closeRow
-            @ [ $"{ind}size_t {name}__offsets[{ngroups + 1L}];"
+            @ [ groupTable ind name "offsets" (ngroups + 1L) false
                 $"{ind}{name}__offsets[0] = 0;"
                 $"{ind}for (size_t __gi = 0; __gi < {ngroups}; __gi++) {name}__offsets[__gi + 1] = {name}__offsets[__gi] + {name}__counts[__gi];" ]
             @ tail
@@ -7605,7 +7679,7 @@ and private genReduceOverInlineCall (ctx: CodeGenContext) (binding: IRBinding) (
                  && classifyOutputStorage ty = AllocDense
                  && not (hasRealSymmetry (buildSymmVec ty)) ->
             [ $"{ind}deallocate<typename promote<{elemTypeToCpp at.ElemType}, {arrayRank at}>::type, nullptr>({cname}.data, {cname}.extents);" ]
-            @ (if freshReturnOwnsJoinExtents f then [ $"{ind}delete[] {cname}.extents;" ] else [])
+            @ (if returnsOwnTable f then [ $"{ind}delete[] {cname}.extents;" ] else [])
         | _ -> []
     ([ callLine ] @ lines @ free, ctx')
 
@@ -11109,6 +11183,11 @@ and genReduceJoinCore (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
              | t -> t)
         | None -> IRTScalar ETFloat64
     let leafNames = infos |> List.mapi (fun i _ -> $"{name}_{i}")
+    // A leg whose fold kernel may write keeps the join's run-time bounds in the
+    // loop header (hoistNestBounds), as a fold of its own does.
+    let foldWrites (i: int) =
+        if callableMayWrite callables[i] then Some "the fold kernel writes a captured binding (its applications are ordered side effects)"
+        else None
     let leafCgs =
         List.mapi (fun i (info: ApplyInfo) ->
             match leafVarIds[i] |> Option.bind (fun sid -> sharedIds |> List.tryFind (fun (s, _) -> s = sid)) with
@@ -11120,7 +11199,8 @@ and genReduceJoinCore (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
                 let cg0 = routeKernelBodyThroughCall di (buildLoopNestCodeGen di (arrayNamesOf di) (leafNames[i]) builder)
                 { cg0 with KernelExpr = IRVar (sid, sharedElemTy sid)
                            OutputType = callables[i].RetType
-                           FoldWrapper = Some (wnames[i]) }
+                           FoldWrapper = Some (wnames[i])
+                           FoldOmpDecline = foldWrites i }
             | None ->
             let (info', moved) = repoint info
             let cg0 = routeKernelBodyThroughCall info' (buildLoopNestCodeGen info' (arrayNamesOf info') (leafNames[i]) builder)
@@ -11138,7 +11218,8 @@ and genReduceJoinCore (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
                         substVar pid (IRVar (sid, sharedElemTy sid)) acc) body) cg0.KernelExpr
             { cg0 with KernelExpr = kernelExpr
                        OutputType = callables[i].RetType
-                       FoldWrapper = Some (wnames[i]) })
+                       FoldWrapper = Some (wnames[i])
+                       FoldOmpDecline = foldWrites i })
             infos
     match checkJoinCompatible (shareCgs @ leafCgs) with
     | Error reason ->
@@ -11936,7 +12017,7 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                     let (code, ctx') =
                         withI64SplitScope (i64SplitInScope () || frontInteriorLoop vid) (fun () ->
                             genBinding { accCtx with Indent = ctx.Indent + 1 } tempBinding builder)
-                    memberOwners |> Map.tryFind id |> Option.iter (registerReturnedMembers ctx'.VarNames tempName (IRVar (id, tempBinding.Type)))
+                    memberOwners |> Map.tryFind id |> Option.iter (registerReturnedMembers ctx'.VarNames tempName value (IRVar (id, tempBinding.Type)))
                     // ROW DESTINATION: the result is the trajectory's own row,
                     // nothing to free
                     rowDest |> Option.iter (fun p ->

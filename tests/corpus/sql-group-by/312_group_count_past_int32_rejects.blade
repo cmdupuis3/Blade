@@ -1,0 +1,10 @@
+// TEST: A Grouping By Position Over More Groups Than Int32 Counts Is Refused (rejects)
+// Gap G736: the count wrapped to 2, and a legal key was then out of bounds.
+type G = Idx<4294967298>
+let keys: Array<Nat<G> like Idx<2>> = [(0 : G), (4294967297 : G)]
+let v: Array<Int64 like Idx<2>> = [1, 2]
+let gk = group_keys(keys)
+let sums = method_for(group_by(v, gk)) <@> lambda(r) -> reduce(r, (+), 0) |> compute
+// ERROR: BL7001
+// ERROR-CONTAINS: group_keys over an index type of 4294967298 positions
+// REJECT-AT: codegen

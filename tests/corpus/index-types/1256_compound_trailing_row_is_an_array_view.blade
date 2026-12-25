@@ -1,0 +1,49 @@
+// TEST: The Trailing Row Of A Compound Or Sparse Array Is An Array View
+// Gap G890: a row bound to a name was a raw pointer in C++, so its fold, its
+// print and every reader of its length were BL9002. A row is a partial index,
+// so it shares the array's cells (formalism 2.7): the interpreter copied them.
+type R = Idx<3>
+type J = Idx<2>
+let g: Array<Bool like R> = [true, false, true]
+let v: Array<Int64 like R, J> = [[1, 2], [3, 4], [5, 6]]
+let mut B = compound(v, g)
+let row = B(2)               // printed when the program ends, after the write below
+// EXPECT: row = [5, 60]
+let total = reduce(row, (+))
+// EXPECT: total = 11
+let inline_total = reduce(B(0), (+))
+// EXPECT: inline_total = 3
+let n = extents(row)
+// EXPECT: n = 2
+let doubled = method_for(row) <@> lambda(x) -> x * 2 |> compute
+// EXPECT: doubled = [10, 12]
+let paired = row + B(0)
+// EXPECT: paired = [6, 8]
+function sum_of(x: T^1) -> T^0 = reduce(x, (+))
+let called = (sum_of(row), sum_of(B(0)))
+// EXPECT: called = (11, 3)
+let own = row |> compute
+B(2, 1) = 60
+let through = row(1)
+// EXPECT: through = 60
+let kept = own(1)
+// EXPECT: kept = 6
+
+type P = Idx<2>
+let mask2: Array<Bool like P, P> = [[true, false], [true, true]]
+let w: Array<Float64 like P, P, J> = [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]]
+let C = compound(w, mask2)
+let row2 = C(1, 0)
+// EXPECT: row2 = [5.0, 6.0]
+let max2 = reduce(row2, lambda(a, b) -> if a > b then a else b)
+// EXPECT: max2 = 6.0
+
+let keys: Array<(Int64, Int64) like Idx<3>> = [(0, 0), (0, 1), (2, 1)]
+let mut S = sparse(v, keys)
+let srow = S((0, 1))
+// EXPECT: srow = [30, 4]
+let stotal = reduce(srow, (+))
+// EXPECT: stotal = 7
+S((0, 1), 0) = 30
+let sthrough = srow(0)
+// EXPECT: sthrough = 30

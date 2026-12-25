@@ -32,6 +32,9 @@ type TypedParam = {
     /// the SURFACE default at the call site instead. None on required params
     /// and every synthesized param.
     Default: TypedExpr option
+    /// The literal lengths this parameter's type states at its declaration
+    /// (TypeCheckSupport.statedLengthsOf), kept through every instance.
+    Stated: StatedLength list
     /// Source span of the parameter's NAME TOKEN, carried through from
     /// Ast.ParamDecl/LambdaParam so `references[]` can point go-to-definition
     /// at it. `noSpan` on synthesized params (the kernels elaborators invent).
@@ -109,6 +112,10 @@ and TypedApplyInfo = {
     /// than a callable; Lowering routes to IRComposeApply instead of
     /// IRApplyCombinator. Defaults to false for ordinary applies.
     IsComposeApply: bool
+    /// The application was written as a stage, `f <$> c` with an f that returns
+    /// an array for a cell (gap G671; TypeCheckInfer.inferStageOver): StageZero
+    /// judges it as it judges a stage.
+    IsRowStage: bool
 }
 
 and TypedStmt =
@@ -442,6 +449,9 @@ and TypedBinding = {
     /// are assignable in their scope). Read by lowering for the rule on who
     /// may write a captured binding (formalism 2.7; deep review D9).
     IsLetMut: bool
+    /// The binding carries a written type (`let r: Float64<meter> = ..`): its
+    /// unit is the annotation's, whatever the value's nodes say (the unit walks).
+    Ascribed: bool
     Value: TypedExpr
     /// Destructured sub-bindings: (name, varId, type) for PatTuple/PatCons/PatStruct
     SubBindings: (string * IRId * IRType) list
@@ -452,6 +462,8 @@ and TypedBinding = {
     /// Constraint guards run right after this binding (mutual-group joint
     /// checks). IRIds are allocated directly after the SubBinding ids, since
     /// module emission is IRId-ordered and later fresh ids would run too late.
+    /// A check whose id is BELOW the binding's runs before it: it reads what the
+    /// binding copies (TypeCheckSupport.takeLengthChecks).
     PostChecks: (IRId * TypedExpr) list
     /// The binding's REAL type when the checker emitted it INERT (`Type` =
     /// `IRTUnit`, `Value` a unit literal) -- today only a DEFERRED former,
@@ -554,6 +566,9 @@ type TypedModule = {
 
 type TypedProgram = {
     Modules: TypedModule list
+    /// What the checker recorded of the generic declarations' variables (Subst.DerivedVar): open source variable ->
+    /// the open variables that are its real counterpart or its element. Monomorphization binds them with the source.
+    DerivedTypeVars: Map<int, (int * DerivedKind) list>
 }
 
 /// An ARRAY INSTANCE of an arrow-parameter declaration (TypeEnv.ArrowVariant,

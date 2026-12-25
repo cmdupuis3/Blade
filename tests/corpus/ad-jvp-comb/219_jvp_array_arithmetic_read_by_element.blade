@@ -1,0 +1,42 @@
+// TEST: Forward mode reads the cells of an array written as arithmetic
+// Gap G832: BL5501 "carries differentiable data but is not tracked as an array".
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+let x0: S = [1.0, 2.0, 3.0]
+
+function f(x: S) -> S = {
+    let b = x + 0.5 * x |> compute
+    let c = method_for(range<I>) <@> lambda(i: I) -> b(i) * b(i) |> compute
+    c
+}
+// c = 2.25 x^2, along x itself: 4.5 x^2
+let (v1, t1) = ad.jvp(f)(x0, x0)
+// EXPECT: v1 = [2.25, 9.0, 20.25]
+// EXPECT: t1 = [4.5, 18.0, 40.5]
+
+// a map over a named local, over a zip, over a row, and over the arithmetic itself
+function g(x: S, a: Float64) -> Float64 = {
+    let b = a * x + a
+    let c = method_for(b) <@> lambda(p) -> p * p |> compute
+    let d = method_for(zip(b, x)) <@> lambda(p, q) -> p * q |> compute
+    let e = b(0) * (method_for(x - a) <@> lambda(p) -> p * p |> compute)
+    reduce(c, (+)) + reduce(d, (+)) + e(2)
+}
+// at a = 2: b = [4, 6, 8], b' = a x' + a' (x + 1)
+let (v2, t2) = ad.jvp(g)(x0, Float64(2.0), x0, Float64(1.0))
+// v = 116 + 40 + 4; b' = [4, 7, 10]: 2 b.b' = 276, b'.x + b.x' = 48 + 40,
+// b0' (x2 - a)^2 + b0 2 (x2 - a)(x2' - a') = 4 + 16
+// EXPECT: v2 = 160.0
+// EXPECT: t2 = 384.0
+
+// a number in every cell: its tangent is broadcast
+function h(x: S, a: Float64) -> Float64 = {
+    let y: S = a * a
+    let z = y(1) * x
+    z(0) + y(2)
+}
+let (v3, t3) = ad.jvp(h)(x0, Float64(3.0), x0, Float64(1.0))
+// a^2 (x0 + 1): 2 a (x0 + 1) + a^2 x0'
+// EXPECT: v3 = 18.0
+// EXPECT: t3 = 21.0

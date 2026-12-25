@@ -506,12 +506,14 @@ type WreathTie = {
     OutputLevels: (int * bool) list
     /// section 4's fold origin M0 -- the extent every tied argument shares.
     BaseExtent: IRExpr
+    /// The name of the axis they are all built over, if it has one.
+    BaseTag: string option
     /// The appended level's character: '+' under comm, '-' under anticomm.
     OuterIsPlus: bool
 }
 
 /// The level list an ARGUMENT contributes to a tie built over it, with its base
-/// extent. `None` for every class that cannot be a wreath sub-block:
+/// extent and that axis's name. `None` for every class that cannot be a wreath sub-block:
 ///   * dense (`SymNone`) -- already ties via `rawAxisGroups` into a plain
 ///     `SymIdx<k,n>` (one level, not two); routing it here would double-count.
 ///   * Hermitian -- conjugation is outside `Hom(G,+-1)` (section 6), no sign
@@ -524,15 +526,15 @@ type WreathTie = {
 /// T-dimension fiber beside the compact block would be SILENTLY DROPPED.
 /// Dependencies must be empty for the same reason -- section 4's fold needs a
 /// plain extent, not a dependent one.
-let internal wreathArgContribution (at: IRArrayType) : ((int * bool) list * IRExpr) option =
+let internal wreathArgContribution (at: IRArrayType) : ((int * bool) list * IRExpr * string option) option =
     match at.IndexTypes with
     | [ ix ] when ix.Kind = SDimension && List.isEmpty ix.Dependencies ->
         (match ix.Symmetry with
-         | SymSymmetric when ix.Rank >= 2 && ix.IxKind = IxKPlain -> Some ([ (ix.Rank, true) ], ix.Extent)
-         | SymAntisymmetric when ix.Rank >= 2 && ix.IxKind = IxKPlain -> Some ([ (ix.Rank, false) ], ix.Extent)
+         | SymSymmetric when ix.Rank >= 2 && ix.IxKind = IxKPlain -> Some ([ (ix.Rank, true) ], ix.Extent, ix.Tag)
+         | SymAntisymmetric when ix.Rank >= 2 && ix.IxKind = IxKPlain -> Some ([ (ix.Rank, false) ], ix.Extent, ix.Tag)
          | SymWreath ->
              let ls = orbitLevelsOf ix
-             if List.isEmpty ls then None else Some (ls, orbitBaseExtent ix)
+             if List.isEmpty ls then None else Some (ls, orbitBaseExtent ix, orbitBaseTag ix)
          | _ -> None)
     | _ -> None
 
@@ -607,11 +609,11 @@ let deduceWreathTie
     | [] -> WreathNoTie
     | contributions when contributions |> List.exists Option.isNone -> WreathNoTie
     | contributions ->
-        let (levels0, ext0) = Option.get (List.head contributions)
+        let (levels0, ext0, tag0) = Option.get (List.head contributions)
         let uniform =
             contributions |> List.forall (fun c ->
                 match c with
-                | Some (ls, e) -> ls = levels0 && e = ext0
+                | Some (ls, e, _) -> ls = levels0 && e = ext0
                 | None -> false)
         let sameObject =
             identities |> List.forall (fun idn -> sameIdentity idn (List.head identities))
@@ -649,6 +651,7 @@ let deduceWreathTie
                                  InnerLevels = levels0
                                  OutputLevels = outLevels
                                  BaseExtent = ext0
+                                 BaseTag = tag0
                                  OuterIsPlus = isPlus }
             | OrbNfTrivial | OrbNfDepth1 _ -> WreathNoTie
 
@@ -693,7 +696,7 @@ let deduceOutputType
     match deduceWreathTie arrayTypes identities commGroups antisymGroups
                           kernelTDims kernelConsumesInner isReynolds kernelSignParities with
     | WreathTied tie ->
-        mkArrayArrow [ mkWreathIndexRecord (builder.FreshId()) tie.OutputLevels tie.BaseExtent ]
+        mkArrayArrow [ mkWreathIndexRecord (builder.FreshId()) tie.OutputLevels tie.BaseExtent tie.BaseTag ]
                      elemType None
     | WreathKernelNotOdd (argPos, _, _) ->
         // Unreachable: the typecheck apply seam runs the SAME call with the

@@ -324,17 +324,13 @@ let private resolveBinaryFold (st: InterpState) (env: Env) (kernel: IRExpr) : (V
         (fun a b -> Core.applyValue st fv [a; b])
     | _ -> raise (InterpUnsupported "reduce/fold kernel does not resolve to a binary callable")
 
-// Array literal -> dense BladeArray (via ArrayOps.arrayLitFromValues). The
-// top-level element exprs evaluate to Values: scalar leaves for a rank-1
-// literal; VArray rows for a rank>=2 literal (a nested IRArrayLit element
-// goes back through Core.evalExpr -> this hook -> a VArray), packed flat
-// (rank-1) / SNested (rank>=2). Ragged/DepIdx literals gated.
+// Array literal -> dense BladeArray (Core.evalArrayLitNamed, which compares a
+// computed row's lengths with the declared ones). Ragged/DepIdx literals gated.
 
 let private evalArrayLit (st: InterpState) (env: Env) (elems: IRExpr list) (arrType: IRArrayType) : Value =
     if arrType.IndexTypes |> List.exists raggedFamilyOrCompound then
         raise (InterpUnsupported "ragged/depidx array literal (M2.7)")
-    let vals = elems |> List.map (Core.evalExpr st env)
-    VArray (A.arrayLitFromValues arrType vals)
+    Core.evalArrayLitNamed st env "an array literal" elems arrType
 
 // Forward declarations resolved via the recursive block below.
 
@@ -2286,7 +2282,7 @@ and private materializeCompoundOuterMap (st: InterpState) (env: Env) (info0: App
     let stride = dense |> List.fold (fun n a -> a.Extents |> Array.fold (*) n) cv.TrailingStride
     let count = cv.Cardinality * stride
     st.Cells <- st.Cells + count
-    let results = Array.zeroCreate<Value> (int count)
+    let results = Array.zeroCreate<Value> (A.cellCount count)
     let mutable next = 0
     // Compact-leading ordinal, its trailing coordinates, then the Cartesian
     // coordinates of each dense operand: the C++ nest's storage order.
@@ -2307,7 +2303,7 @@ and private materializeCompoundOuterMap (st: InterpState) (env: Env) (info0: App
     VCompound { cv with ElemType = outAt.ElemType
                         IndexTypes = outAt.IndexTypes
                         TrailingStride = stride
-                        Data = A.storeOfValues outAt.ElemType results }
+                        Data = A.storeOfValues outAt.ElemType results |> A.tabulatedStore outAt.IndexTypes stride }
 
 /// Materialize the compound-value map (see tryCompoundValueMap): the kernel
 /// binds each present cell's VALUE, in compact (rank) order, and the result is
@@ -3467,9 +3463,9 @@ let private materializeVirtual (st: InterpState) (env: Env) (idxTys: IRIndexType
             | _ -> ((match ix.Extent with IRLit (IRLitInt n) -> n | e -> toI64 (Core.evalExpr st env e)), None)
         let data =
             match kind, rangeOff with
-            | VirtualReverse, _ -> SInt (Array.init (int n) (fun i -> n - 1L - int64 i))
-            | VirtualRange _, Some o -> SInt (Array.init (int n) (fun i -> int64 i + o))
-            | VirtualRange _, None -> SInt (Array.init (int n) (fun i -> int64 i))
+            | VirtualReverse, _ -> SInt (Array.init (A.cellCount n) (fun i -> n - 1L - int64 i))
+            | VirtualRange _, Some o -> SInt (Array.init (A.cellCount n) (fun i -> int64 i + o))
+            | VirtualRange _, None -> SInt (Array.init (A.cellCount n) (fun i -> int64 i))
             | RealArray, _ -> raise (InterpUnsupported "materializeVirtual: RealArray")
         VArray (A.mkDenseArray (IRTScalar ETInt64) idxTys [| n |] data)
     | _ -> raise (InterpUnsupported "standalone multi-index virtual array")
@@ -3816,7 +3812,8 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         | Some cv ->
             let bits = A.maskPresence (A.compoundToDense cv) (resolveUnaryKernel st env predExpr)
             let ixs = match typeOf expr with ArrayElem t -> t.IndexTypes | _ -> cv.IndexTypes
-            VCompound { cv with ElemType = IRTScalar ETBool; IndexTypes = ixs; Data = bits.Data }
+            VCompound { cv with ElemType = IRTScalar ETBool; IndexTypes = ixs
+                                Data = A.tabulatedStore ixs cv.TrailingStride bits.Data }
         | _ ->
         let a =
             match forcedHere with

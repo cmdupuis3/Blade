@@ -1,0 +1,6 @@
+// TEST: A generic subscript given a float is refused at the call (rejects)
+// Gap G785: the instance is judged as if the parameter had been written with that type.
+// ERROR: BL4003
+let u: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+function pick(x: T^1, i: S) -> T^0 = x(i)
+let r = pick(u, 1.5)

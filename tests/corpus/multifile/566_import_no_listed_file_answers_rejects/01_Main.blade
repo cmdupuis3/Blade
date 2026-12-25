@@ -1,0 +1,10 @@
+// TEST: An import that no listed file answers (rejects)
+// MODULE: Main
+// Gap G811: this lane hands the compiler the listed files and nothing else, so the
+// stdlib is not there. The calls were typed as open values and failed elsewhere.
+module Main
+import stats
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let m = stats.mean(xs)
+// ERROR: BL2004
+// ERROR-CONTAINS: module 'stats' not found

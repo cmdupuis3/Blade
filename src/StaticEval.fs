@@ -100,6 +100,11 @@ type StaticEnv = {
     /// fold; every other constructor seeds it with its `Values`.
     Globals: Map<string, StaticValue>
     Functions: Map<string, StaticFuncDef>
+    /// The static environment of the module that DECLARES each function an
+    /// import brought in, under the name it is called by (`f` or `Lib.f`): its
+    /// body is evaluated there, over that module's statics, functions and
+    /// structs (G617). A function of this module has no entry.
+    Homes: Map<string, StaticEnv>
     /// Accumulates names of functions called during evaluation
     CalledFunctions: ref<Set<string>>
     /// Provider-backed roots in scope: binding name (`sample` from
@@ -128,7 +133,7 @@ type StaticEnv = {
 
 /// An environment that knows no name (a literal-only expression needs none).
 let emptyStaticEnv () : StaticEnv =
-    { Values = Map.empty; Globals = Map.empty; Functions = Map.empty
+    { Values = Map.empty; Globals = Map.empty; Functions = Map.empty; Homes = Map.empty
       CalledFunctions = ref Set.empty; ProviderRoots = Map.empty
       Structs = Map.empty; Segments = Map.empty; Widths = Map.empty }
 
@@ -533,9 +538,9 @@ type Budget = {
 type private Fuel = {
     mutable Left: int
     MaxDepth: int
-    /// Did an Int32 operation, an integer power or a narrowing to Int32 leave
-    /// its width (`wrapsNarrow`)? The value is the wrapped one either way; only
-    /// a reader that must not act on a wrapped value asks (`exactStaticInt`,
+    /// Did an integer operation or a narrowing to Int32 leave its width
+    /// (`leavesWidth`)? The value is the wrapped one either way; only a reader
+    /// that must not act on a wrapped value asks (`foldExtent`,
     /// `resolveExactStatics`).
     mutable Wrapped: bool
 }
@@ -710,10 +715,10 @@ let private literalMisfitLeaf (fw: Blade.Types.ElemType) (iw: Blade.Types.ElemTy
         | _ -> None
     go e
 
-/// Does this integer operation leave the width it is computed at, where the
-/// checker's own extent arithmetic (Int64, TypeLower.evalConstExpr) would not?
-/// Int32 `+ - *`, and `^` at either width.
-let private wrapsNarrow (op: BinOp) (lv: StaticValue) (rv: StaticValue) : bool =
+/// Does this integer operation (`+ - * ^`) leave the width it is computed at,
+/// so that its value is the wrapped one? An Int32 beside an Int64 is computed at
+/// Int64, as evalBinOp computes it.
+let private leavesWidth (op: BinOp) (lv: StaticValue) (rv: StaticValue) : bool =
     let leaves32 (r: int64) = int64 (int32 r) <> r
     let powLeaves (lo: int64) (hi: int64) (a: int64) (e: int64) =
         if e <= 1L || (a >= -1L && a <= 1L) then false
@@ -728,6 +733,19 @@ let private wrapsNarrow (op: BinOp) (lv: StaticValue) (rv: StaticValue) : bool =
     | OpMul, SVInt32 a, SVInt32 b, _ -> leaves32 (int64 a * int64 b)
     | OpCaret, SVInt32 a, _, Some e -> powLeaves (int64 System.Int32.MinValue) (int64 System.Int32.MaxValue) (int64 a) e
     | OpCaret, SVInt a, _, Some e -> powLeaves System.Int64.MinValue System.Int64.MaxValue a e
+    | (OpAdd | OpSub | OpMul), (SVInt _ | SVInt32 _), (SVInt _ | SVInt32 _), Some b ->
+        let a = match lv with SVInt32 n -> int64 n | SVInt n -> n | _ -> 0L
+        (match op with
+         | OpAdd ->
+             let r = a + b
+             ((a ^^^ r) &&& (b ^^^ r)) < 0L
+         | OpSub ->
+             let r = a - b
+             ((a ^^^ b) &&& (a ^^^ r)) < 0L
+         | _ ->
+             let mutable low = 0L
+             let high = System.Math.BigMul (a, b, &low)
+             high <> (low >>> 63))
     | _ -> false
 
 /// A static's value read by name, at the width `Widths` records for it.
@@ -815,7 +833,7 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
             refuseMisfit fw iw litSide
             evalLitTree env fuel (depth + 1) fw iw litSide |> Result.bind (fun lv' ->
                 let lv, rv = if isLitOnly l then lv', ov else ov, lv'
-                if wrapsNarrow op lv rv then fuel.Wrapped <- true
+                if leavesWidth op lv rv then fuel.Wrapped <- true
                 evalBinOp op lv rv))
     | ExprKind.ExprBinOp (_, op, l, r) ->
         // Both operands are visited at depth + 1 and BOTH draw from the same
@@ -848,7 +866,7 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
                             $"implicit numeric conversion at compile time: {m} in a static expression, and Blade converts nothing implicitly "
                             + "(formalism 2.4: a float static is a constant of its own width) -- convert one operand explicitly (`Float64(..)`)"))
                 | None -> ())
-            if wrapsNarrow op lv rv then fuel.Wrapped <- true
+            if leavesWidth op lv rv then fuel.Wrapped <- true
             evalBinOp op lv rv))
 
     | ExprKind.ExprUnaryOp (op, e) ->
@@ -906,15 +924,26 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
                 if argVals.Length <> funcDef.Params.Length then
                     Error ($"Static function '{fname}' expects {funcDef.Params.Length} args, got {argVals.Length}")
                 else
+                    // A wrap inside the callee is part of the value it answers,
+                    // as one inside a `let static` is: `Fuel.Wrapped` speaks of
+                    // the expression folded, not of the callee's body.
+                    let wrappedBefore = fuel.Wrapped
+                    let answered (r: Result<StaticValue, string>) =
+                        fuel.Wrapped <- wrappedBefore
+                        r
                     // DEFINITION-SITE ENVIRONMENT: the body sees the module's
                     // statics (`Globals`) and its own parameters -- never the
                     // caller's parameters or block-locals, which `env.Values`
-                    // also holds at this point. See `StaticEnv.Globals`.
+                    // also holds at this point. See `StaticEnv.Globals`. For
+                    // an imported function that module is the one that
+                    // declares it (`Homes`). A parameter carries its own
+                    // width, not the one recorded for a static of its name.
+                    let home = Map.tryFind fname env.Homes |> Option.defaultValue env
                     let bodyEnv =
                         (funcDef.Params, argVals) ||> List.zip
                         |> List.fold (fun e (p, v) ->
-                            { e with Values = Map.add p v e.Values })
-                            { env with Values = env.Globals }
+                            { e with Values = Map.add p v e.Values; Widths = Map.remove p e.Widths })
+                            { home with Values = home.Globals }
                     // A CALLEE'S BODY IS A CHILD FOR DEPTH PURPOSES even
                     // though it is not one syntactically: it is entered from
                     // this frame and returns to it, so the stack grows exactly
@@ -947,15 +976,23 @@ let rec private evalCore (env: StaticEnv) (fuel: Fuel) (depth: int) (expr: Expr)
                             let iw = match w with Blade.Types.ETInt32 | Blade.Types.ETInt64 -> w | _ -> iw0
                             refuseMisfit fw iw re
                             evalLitTree bodyEnv fuel (depth + 1) fw iw re)
+                        |> answered
                     | _ ->
                     evalCore bodyEnv fuel (depth + 1) funcDef.Body
                     |> Result.map (fun v ->
                         match funcDef.RetWidth with
                         | Some w -> adaptToDeclared w v funcDef.Body.Span $"the result of '{fname}'"
-                        | None -> v))
+                        | None -> v)
+                    |> answered)
         | None ->
             // Try as a built-in static function
             evalBuiltin env fuel depth fname args
+
+    // `Lib.f(..)` over `import Lib`: the call of the function imported under
+    // that name.
+    | ExprKind.ExprApp (({ Kind = ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, f) } as head), args)
+            when Map.containsKey $"{alias}.{f}" env.Functions ->
+        evalCore env fuel depth { expr with Kind = ExprKind.ExprApp ({ head with Kind = ExprKind.ExprVar $"{alias}.{f}" }, args) }
 
     // Provider payload fold: `alias.read(root.vars.A)` where root is a
     // provider-backed binding (env.ProviderRoots). The registered reader
@@ -1127,7 +1164,7 @@ and private evalLitTree env fuel depth (fw: Blade.Types.ElemType) (iw: Blade.Typ
     | ExprKind.ExprUnaryOp (op, x) -> recur x |> Result.bind (evalNeg op)
     | ExprKind.ExprBinOp (_, op, l, r) ->
         recur l |> Result.bind (fun lv -> recur r |> Result.bind (fun rv ->
-            if wrapsNarrow op lv rv then fuel.Wrapped <- true
+            if leavesWidth op lv rv then fuel.Wrapped <- true
             evalBinOp op lv rv))
     | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar fname }, args) ->
         args |> List.map recur |> seqResults |> Result.bind (applyBuiltin fname)
@@ -1547,22 +1584,52 @@ let private evalNarrowRaw (env: StaticEnv) (fuel: Fuel) (expr: Expr) : Result<St
 let evalExpr (env: StaticEnv) (fuel: int) (expr: Expr) : Result<StaticValue, string> =
     evalExprWith env { defaultBudget with Steps = fuel } expr
 
-/// The integer an index extent folds to, as TypeLower.lowerExtentExpr folds it:
-/// a literal-only extent in Int64 arithmetic, any other with each static read
-/// at its wide value. None when it does not fold, is no integer, or was reached
-/// only by a wrap (`Fuel.Wrapped`).
-let exactStaticInt (env: StaticEnv) (expr: Expr) : int64 option =
-    let fuel = { Left = maxSteps; MaxDepth = maxDepth; Wrapped = false }
-    let folded =
-        try
-            if isLitOnly expr then evalLitTree env fuel 0 Blade.Types.ETFloat64 Blade.Types.ETInt64 expr
-            else evalCore { env with Widths = Map.empty } fuel 0 expr
-        with
-        | LiteralMisfit (_, et, text) -> Error (Blade.Types.LiteralDefaults.misfitMessage et text)
-        | StaticValueMisfit (_, msg) -> Error msg
-    match folded |> Result.map normalizeStatic with
-    | Ok (SVInt n) when not fuel.Wrapped -> Some n
-    | _ -> None
+/// What an index extent, or a bound of a static range, folds to.
+type ExtentFold =
+    | ExtentIs of int64
+    /// Its value lies past the width the expression has, or its arithmetic left
+    /// a width on the way: the length would be a wrapped one (G619).
+    | ExtentPastWidth of Blade.Types.ElemType
+    /// It does not fold at compile time, or is no integer.
+    | ExtentUnread
+
+/// The ONE fold of an extent (TypeLower.lowerExtentExpr, the BL3039 walk, the
+/// bounds of `lo..hi`). A literal-only extent is Int64, as an index position is.
+/// Any other is computed with each static read at its wide value and must fit
+/// the width the same expression has as a value: over Int32 statics `n * n / 2`
+/// is read in Int64, and is an extent while the RESULT fits Int32; over an
+/// Int64 static it is one while it fits Int64. A caller whose `env` records no
+/// widths (`Widths` empty) holds every such extent to Int64.
+let foldExtent (env: StaticEnv) (expr: Expr) : ExtentFold =
+    let run (env: StaticEnv) =
+        let fuel = { Left = maxSteps; MaxDepth = maxDepth; Wrapped = false }
+        let folded =
+            try
+                if isLitOnly expr then evalLitTree env fuel 0 Blade.Types.ETFloat64 Blade.Types.ETInt64 expr
+                else evalCore env fuel 0 expr
+            with
+            | LiteralMisfit (_, et, text) -> Error (Blade.Types.LiteralDefaults.misfitMessage et text)
+            | StaticValueMisfit (_, msg) -> Error msg
+        folded, fuel.Wrapped
+    match run { env with Widths = Map.empty } with
+    | Ok ((SVInt _ | SVInt32 _) as v), wrapped ->
+        let n = match v with SVInt32 k -> int64 k | SVInt k -> k | _ -> 0L
+        let width =
+            match run env with
+            | Ok (SVInt32 _), _ -> Blade.Types.ETInt32
+            | _ -> Blade.Types.ETInt64
+        if wrapped || not (Blade.Types.LiteralDefaults.intFits width n) then ExtentPastWidth width else ExtentIs n
+    | _ -> ExtentUnread
+
+/// The refusal of `what` (an extent, a range bound) past the width `w`.
+let pastWidthMessage (what: string) (w: Blade.Types.ElemType) : string =
+    match w with
+    | Blade.Types.ETInt32 ->
+        $"{what} does not fit Int32, the width its arithmetic is computed at (at most 2147483647): it would wrap around to another value. "
+        + "An extent may be as long as Int64 holds, so compute it there: declare the `let static` it is computed from Int64 "
+        + "(`let static n: Int64 = 65536`), and give a power an Int64 base in a `let static` of its own (`let static m = Int64(2)^k`)."
+    | _ ->
+        $"{what} does not fit Int64 (at most 9223372036854775807), and no extent is longer: its arithmetic would wrap around to another value."
 
 // Static Resolution -- Main Entry Point
 
@@ -1666,12 +1733,13 @@ let inheritDomainBounds (extentOf: string -> Expr option) (fields: FieldDecl lis
             | None -> f
         | _ -> f)
 
-/// resolveStatics' body. `imported` is what the module's imports bring in
-/// (values under the names they are read by, `k` or `Lib.k`, and their widths);
-/// `exact` leaves a static unfolded when its value was reached only by a wrap
-/// or would be read from a provider's store.
-let private resolveStaticsCore (exact: bool) (imported: Map<string, StaticValue>) (importedWidths: Map<string, Blade.Types.ElemType>)
-                               (decls: Located<Decl> list) : Result<StaticEnv * StaticFailure list, string> =
+/// resolveStatics' body. `imported` holds what the module's imports bring in,
+/// under the names it is read by (`k` or `Lib.k`): `Values` with their `Widths`,
+/// `Functions` with their `Homes`; its other fields are not read. `exact`
+/// leaves a static unfolded when its value would be read from a provider's
+/// store. The set returned names the statics whose own arithmetic wrapped.
+let private resolveStaticsCore (exact: bool) (imported: StaticEnv)
+                               (decls: Located<Decl> list) : Result<StaticEnv * StaticFailure list * Set<string>, string> =
     // Phase 1: Collect static function definitions and static value decls
     let mutable staticFuncs : Map<string, StaticFuncDef> = Map.empty
     let mutable pendingRev : PendingStatic list = []
@@ -1821,8 +1889,12 @@ let private resolveStaticsCore (exact: bool) (imported: Map<string, StaticValue>
             |> List.collect (fun pd -> pd.Names |> List.map (fun n -> (n, pd)))
             |> Map.ofList
         let calledRef = ref Set.empty
-        let mutable env = { Values = imported; Globals = imported; Functions = staticFuncs; CalledFunctions = calledRef; ProviderRoots = providerRoots; Structs = structInfos; Segments = segmentTables decls; Widths = importedWidths }
+        // (a static function of this module is the one its name means here)
+        let functions = staticFuncs |> Map.fold (fun fs n def -> Map.add n def fs) imported.Functions
+        let homes = imported.Homes |> Map.filter (fun n _ -> not (Map.containsKey n staticFuncs))
+        let mutable env = { Values = imported.Values; Globals = imported.Values; Functions = functions; Homes = homes; CalledFunctions = calledRef; ProviderRoots = providerRoots; Structs = structInfos; Segments = segmentTables decls; Widths = imported.Widths }
         let mutable failures : StaticFailure list = []
+        let mutable wrapped : Set<string> = Set.empty
         let mutable evaluated = Set.empty
 
         for name in evalOrder do
@@ -1876,8 +1948,8 @@ let private resolveStaticsCore (exact: bool) (imported: Map<string, StaticValue>
                         misfit <- Some (sp, msg)
                         Error msg
                     match folded with
-                    | Ok _ when exact && fuel.Wrapped -> ()
                     | Ok value ->
+                        if fuel.Wrapped then wrapped <- Set.union wrapped (Set.ofList pd.Names)
                         // Top level: every folded static is a module global,
                         // so `Globals` tracks `Values` exactly here. Values
                         // hold the normalized spelling; a Float32 / Int32
@@ -1893,22 +1965,116 @@ let private resolveStaticsCore (exact: bool) (imported: Map<string, StaticValue>
                         failures <- failures @ [{ Names = pd.Names; Reason = reason; Span = pd.Span; Misfit = misfit }]
             | _ -> ()
 
-        Ok (env, failures)
+        Ok (env, failures, wrapped)
 
 let resolveStatics (decls: Located<Decl> list) : Result<StaticEnv * StaticFailure list, string> =
-    resolveStaticsCore false Map.empty Map.empty decls
+    resolveStaticsCore false (emptyStaticEnv ()) decls |> Result.map (fun (env, failures, _) -> (env, failures))
+
+/// resolveStatics for a module whose imports are known: `imported` as
+/// resolveStaticsCore reads it (TypeCheckValidate.importedStaticFunctions).
+let resolveStaticsWith (imported: StaticEnv) (decls: Located<Decl> list) : Result<StaticEnv * StaticFailure list, string> =
+    resolveStaticsCore false imported decls |> Result.map (fun (env, failures, _) -> (env, failures))
 
 /// The statics of a module for a reader that REFUSES on what they say
 /// (TypeCheck.emptyDimensionErrors): the values `resolveStatics` folds, seeded
-/// with the module's imported statics, less each one it must not act on -- a
-/// value only a wrap reached, or one read from a provider's store. What depends
-/// on a static left out is left out too. None on a circular dependency. It
-/// opens no file, so it may run before every elaboration.
-let resolveExactStatics (imported: Map<string, StaticValue>) (importedWidths: Map<string, Blade.Types.ElemType>)
-                        (decls: Located<Decl> list) : StaticEnv option =
-    match resolveStaticsCore true imported importedWidths decls with
-    | Ok (env, _) -> Some env
+/// with the module's imports, less each one read from a provider's store and
+/// what depends on it; with the names of the statics whose own
+/// arithmetic wrapped (their value is the wrapped one, here as everywhere).
+/// None on a circular dependency. It opens no file, so it may run before every
+/// elaboration.
+let resolveExactStatics (imported: StaticEnv) (decls: Located<Decl> list) : (StaticEnv * Set<string>) option =
+    match resolveStaticsCore true imported decls with
+    | Ok (env, _, wrapped) -> Some (env, wrapped)
     | Error _ -> None
+
+/// The static a config argument of an elaborated operation names, `n` or an
+/// imported `Lib.n`: the name it is looked up under in `StaticEnv.Values`.
+[<return: Struct>]
+let (|StaticName|_|) (e: ExprKind) : string voption =
+    match e with
+    | ExprKind.ExprVar n -> ValueSome n
+    | ExprKind.ExprField ({ Kind = ExprKind.ExprVar alias }, n) -> ValueSome $"{alias}.{n}"
+    | _ -> ValueNone
+
+/// A module's folded statics, with the names of those whose own arithmetic
+/// wrapped; None when they do not resolve.
+type FoldedStatics = Lazy<(StaticEnv * Set<string>) option>
+
+/// What the declarations `decls` of one module import, as the seed
+/// `resolveStaticsWith` reads (`k`, or `Lib.k`), with the imported names whose
+/// value wrapped. `known` answers the folded statics of a module by its dotted
+/// name. An imported name is the value its own module gave it, and an imported
+/// static function reads that module's statics (`Homes`). A name two imports
+/// bring, or an import and this module, is not followed.
+let importedStatics (known: string -> FoldedStatics option) (decls: Located<Decl> list) : StaticEnv * Set<string> =
+    let imports =
+        decls |> List.choose (fun d ->
+            match d.Value with
+            | DeclImport (qname, style) -> known (String.concat "." qname) |> Option.map (fun from -> (qname, style, from))
+            | _ -> None)
+    let nothing = emptyStaticEnv ()
+    if imports.IsEmpty then nothing, Set.empty else
+    let rec binders (p: Pattern) =
+        match p.Kind with
+        | PatternKind.PatCons (h, t) -> Set.union (binders h) (binders t)
+        | PatternKind.PatTuple ps -> ps |> List.map binders |> Set.unionMany
+        | _ -> collectPatternBindings p
+    let own =
+        decls |> List.map (fun d ->
+            match d.Value with
+            | DeclLet b | DeclStatic b -> binders b.Pattern
+            | DeclFunction f -> Set.singleton f.Name
+            | _ -> Set.empty) |> Set.unionMany
+    let aliasOf (qname: QualifiedName) (alias: Ident option) = alias |> Option.defaultWith (fun () -> List.last qname)
+    let brought =
+        decls |> List.collect (fun d ->
+            match d.Value with
+            | DeclImport (qname, ImportQualified alias) -> [ aliasOf qname alias ]
+            | DeclImport (_, ImportSelective names) -> names
+            | _ -> []) |> List.countBy id |> Map.ofList
+    let single (n: string) = not (own.Contains n) && Map.tryFind n brought = Some 1
+    let entries =
+        imports |> List.collect (fun (qname, style, from) ->
+            match from.Value with
+            | None -> []
+            | Some (lib, libWrapped) ->
+                match style with
+                | ImportSelective names -> names |> List.filter single |> List.map (fun n -> (n, n, lib, libWrapped))
+                | ImportQualified alias when single (aliasOf qname alias) ->
+                    let prefix = aliasOf qname alias
+                    Seq.append (Map.keys lib.Values) (Map.keys lib.Functions) |> Seq.filter (fun k -> not (k.Contains "."))
+                    |> Seq.map (fun k -> ($"{prefix}.{k}", k, lib, libWrapped)) |> Seq.toList
+                | ImportQualified _ -> [])
+    let table (read: string -> StaticEnv -> 'v option) =
+        entries |> List.choose (fun (key, n, lib, _) -> read n lib |> Option.map (fun v -> (key, v))) |> Map.ofList
+    { nothing with
+        Values = table (fun n lib -> Map.tryFind n lib.Values)
+        Widths = table (fun n lib -> Map.tryFind n lib.Widths)
+        Functions = table (fun n lib -> Map.tryFind n lib.Functions)
+        // (a function `lib` itself imported keeps its own home)
+        Homes = table (fun n lib ->
+                    if Map.containsKey n lib.Functions then Some (Map.tryFind n lib.Homes |> Option.defaultValue lib)
+                    else None) },
+    entries |> List.choose (fun (key, n, _, wrapped) -> if wrapped.Contains n then Some key else None) |> Set.ofList
+
+/// resolveStatics for one module of a program that is being elaborated: the
+/// statics its own declarations fold to, seeded with what it imports from the
+/// program's `modules` (G737). Each imported module is folded at the first
+/// import that needs it, as it stands at this stage of the elaboration.
+let resolveModuleStatics (modules: ModuleDecl list) (decls: Located<Decl> list) : Result<StaticEnv * StaticFailure list, string> =
+    let folded = System.Collections.Generic.Dictionary<string, FoldedStatics>()
+    let known (name: string) =
+        match folded.TryGetValue name with
+        | true, f -> Some f
+        | _ -> None
+    // In program order, so a module sees those before it and no cycle can arise.
+    for m in modules do
+        let before = Map.ofSeq (folded |> Seq.map (fun kv -> (kv.Key, kv.Value)))
+        folded[String.concat "." m.Name] <-
+            lazy (match resolveStaticsWith (importedStatics (fun n -> Map.tryFind n before) m.Decls |> fst) m.Decls with
+                  | Ok (env, _) -> Some (env, Set.empty)
+                  | Error _ -> None)
+    resolveStaticsWith (importedStatics known decls |> fst) decls
 
 /// Convert a StaticValue to a printable string (for debugging)
 let rec ppStaticValue (v: StaticValue) : string =

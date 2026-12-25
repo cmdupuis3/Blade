@@ -93,7 +93,8 @@ present cells return their dense value; cardinality is the pass count.
 
 Canonical application form: FLAT positional subscripts like SymIdx — `B(lat, lon)`,
 with trailing regular dims appended (`B(lat, lon, t)`; omitting the trailing
-index yields the contiguous trailing-row sub-view). The historical tuple
+index yields the contiguous trailing row, a view). Of an array with several
+trailing dims a cell cannot be read by key (BL7001). The historical tuple
 spelling `B((lat, lon))` and every wildcard form are rejected with a steering
 diagnostic pointing at SparseIdx.
 
@@ -280,6 +281,9 @@ Full **SQL set semantics** — value-based and deduplicating:
 - `intersect`: distinct values present in both, in first-occurrence order
   **from A**; multiplicity in B is irrelevant (membership only).
 - `union`: distinct values from either; A's first occurrences before B's.
+- Both arrays hold one element type and one unit, scale included. `Int32` with
+  `Int64` is BL3001, km with metres BL3006: convert one array first. A literal
+  array takes the other's width.
 
 Result extent is dynamic (runtime cardinality). Implementation: two-pass
 `unordered_set`. VALUE EQUALITY is the class of §9's key order, in every lane:
@@ -454,6 +458,9 @@ let s   = per_group(v, gk)          // BL3017: function argument
 let gv  = group_by(v, group_keys(region))   // BL3017: inline, no name to bind
 function mk(k) = group_keys(k)      // BL3017: returned
 ```
+
+The key array is not a grouping either: `group_by(v, region)` is `BL3007`, which
+names the binding to write (`let gk = group_keys(region)`).
 
 To move the **partition itself** around as ordinary data — past a function
 boundary, or into an AD transform — use `group_bucket(gk)` (§7a): the row →

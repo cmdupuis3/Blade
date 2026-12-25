@@ -1,5 +1,5 @@
 // row_contraction_tile_tests.cpp -- RAW-BIT tests of the antisym-pair tile
-// (blade_tiles.h blade_anti_tile_6x8 / _4x4, driver blade_pgemm::dantisym_tri)
+// (blade_tiles.h blade_anti_tile_seq / _4x4, driver blade_pgemm::dantisym_tri)
 // and the rank-3 simplex tile (W panel + the gram core, driver
 // blade_pgemm::dsym3_tri) against the serial per-cell forms they replace,
 // compiled in the SAME translation unit and the SAME -ffp-contract mode (the

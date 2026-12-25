@@ -1,0 +1,11 @@
+// TEST: Imported kernel lambdas name their module's types (from Lib import)
+// MODULE: Main
+module Main
+from Lib import w, shapes, radius, paired, total
+let rs = method_for(shapes) <@> radius |> compute
+let ps = method_for(w) <@> paired |> compute
+let bs = method_for(ps) <@> lambda(p) -> p.b |> compute
+let ts = method_for(w) <@> total |> compute
+// EXPECT: rs = [1.5, 0.0]
+// EXPECT: bs = [2.0, 4.0, 6.0]
+// EXPECT: ts = [6.0, 12.0, 18.0]

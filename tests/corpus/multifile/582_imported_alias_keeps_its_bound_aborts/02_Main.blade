@@ -1,0 +1,6 @@
+// TEST: An imported alias keeps its bound (aborts)
+// MODULE: Main
+// ABORT: error[BL8001]
+module Main
+from Lib import Pos
+let s: Pos = 0.0 - 1.0

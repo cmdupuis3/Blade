@@ -1,0 +1,25 @@
+// TEST: A Stored Alias Of A Call Whose Kernel Captures A Parameter
+// Gap G611. `R2` is a never-written alias of `R`, the result of a call, so the
+// two are one array and the comm product is packed (symmetry/154). The kernel
+// inside `scale` captures its parameter `s`; the read-only alias plan read that
+// capture as another module's binding, declined the alias the checker had
+// granted, and the program ended in BL9001 "stored-alias identity
+// disagreement". `weigh` is the same with the capture made by a match binder.
+type Option = Some : Float64 | None
+let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+function scale(X: Array<Float64 like Idx<3>>, s: Float64) = method_for(X) <@> lambda(x) -> x * s |> compute
+let R = scale(A, 2.0)
+let R2 = R
+let P = method_for(R, R2) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+function weigh(X: Array<Float64 like Idx<3>>, o: Option) = {
+    let w = match o with
+        | Some(v) -> v
+        | None -> 0.0
+    method_for(X) <@> lambda(x) -> x + w |> compute
+}
+let S = weigh(A, Some(1.0))
+let S2 = S
+let Q = method_for(S2, S) <@> lambda(a, b) where comm(a, b) -> a * b |> compute
+// EXPECT: R2 = [2.0, 4.0, 6.0]
+// EXPECT: P = [[4.0, 8.0, 12.0], [16.0, 24.0], [36.0]]
+// EXPECT: Q = [[4.0, 6.0, 8.0], [9.0, 12.0], [16.0]]

@@ -1,0 +1,20 @@
+// TEST: Stdlib Statistics Called By A Generic Keep Every Width
+// Gap G454: `stats.stddev` calls `stats.variance`, and a generic of the program
+// calls both; each call is typed at the width of the row it gets.
+import stats
+function score(row: T^1) = (row(0) - stats.mean(row)) / stats.stddev(row)
+function spread(row: T^1) = stats.stddev(row) + stats.variance(row)
+let y64: Array<Float64 like Idx<2>> = [7.0, 11.0]
+let y32 = Float32(y64)
+let a: Float64 = score(y64)
+let b: Float32 = score(y32)
+let c: Float64 = spread(y64)
+let d: Float32 = spread(y32)
+let e: Float32 = stats.stddev(y32)
+let f: Float64 = stats.stddev(y64)
+// EXPECT: a = -1.0
+// EXPECT: b = -1.0
+// EXPECT: c = 6.0
+// EXPECT: d = 6.0
+// EXPECT: e = 2.0
+// EXPECT: f = 2.0

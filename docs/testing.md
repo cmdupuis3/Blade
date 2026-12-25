@@ -15,7 +15,8 @@ How to test the compiler, and what each test can see. The pin grammar of a corpu
 | Before landing a large change | `blade test`, and the lanes above | 1 hour and more |
 
 Times are from 2026-12-22. `blade test integration` runs the whole corpus, leaves out five slow blocks,
-and takes a sample of the differentials. CI runs `blade test smoke` on every push and the long lanes at
+and takes a sample of the differentials and of the Zarr programs. The interpreter also runs every corpus
+test that pins a value and must print the same. CI runs `blade test smoke` on every push and the long lanes at
 night.
 
 Two habits prevent most false conclusions:
@@ -43,6 +44,29 @@ run one after another.
 `blade test --interp` is something else: the whole ordinary suite, with the comparison added at the end.
 Printed numbers have 15 digits, so a change in the last bits needs a test that prints the bits
 (`BLADE_PRINT_BITS`).
+
+## What `test integration` misses
+
+It is a first filter, not a replacement for the long lanes. Measured in December 2026 by putting errors
+into the compiler, one at a time, and running it:
+
+| Errors | Caught at first | Remark |
+|---|---|---|
+| Each of the 57 optimizer switches forced off | 52 of 57, with the tests added since | the other five are for reading Zarr files in blocks; `zarr` catches them |
+| 20 random errors, 8 old bugs put back, 4 errors in the C++ headers | 17 of 32 | the longer keys catch 6 of the 15 missed; 9 were caught by nothing that was run |
+| 12 new random errors, after tests for the first 15 were added | 7 of 12 | `zarr` catches 1 of the 5 missed; 4 were caught by nothing that was run |
+
+Every missed error now has a fast test that fails with it. The goal was 90% of what the full suite
+catches. The new errors are the fair measure, and they give 7 of 8: just short, on a small sample. So:
+
+- A green run does not fully cover a change to a file format, the interpreter or the LLVM back end. Run the
+  keys it prints, or `blade test affected`. For the one new error that a longer key catches, that list
+  names the key.
+- Most of what it misses, the full suite misses too: a decision nobody wrote a test for. A new rule in
+  the compiler needs a test that fails without it.
+
+The stored executables were checked by running the suite with and without them, three times: every result was
+the same.
 
 ## Writing a test
 
@@ -82,8 +106,8 @@ suite.
 - Joining the value tests of a folder into larger programs, for a first answer in a minute. Decided and
   tried by hand. A test may take another route through the optimizer there, so it adds to the single
   tests and does not replace them.
-- Measuring how many errors `test integration` misses: by switching off each optimizer pass, and by
-  planting about 20 faults in the compiler.
+- The other 7 of the 10 planned comparisons with and without stored executables. A nightly run could
+  collect them.
 - Pins for about 25 error codes that no corpus test shows.
 - Splitting up the slow `cli` block.
 - Running the front end on several programs at once. The record of too-deep recursions is shared by the

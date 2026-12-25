@@ -45,14 +45,11 @@
 #include <stdint.h>
 #include <math.h>
 #include <immintrin.h>
-#include <windows.h>
+#include "mk_port.h"
 
 typedef int idx_t;
 
-static double now_s(void){
-    LARGE_INTEGER f,c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
-    return (double)c.QuadPart/(double)f.QuadPart;
-}
+static double now_s(void){ return mk_now(); }
 #define BARRIER() __asm__ __volatile__("" ::: "memory")
 
 static uint64_t rng_s = 0x243F6A8885A308D3ull;
@@ -368,6 +365,14 @@ int main(int argc, char **argv){
                 a=now_s(); BARRIER(); pfx_simd4(v,off,G,N,S,o); BARRIER(); b=now_s(); t6[r]=b-a; sink+=o[G/2];
                 a=now_s(); BARRIER(); seg_simd4(v,off,G,N,o);   BARRIER(); b=now_s(); t5[r]=b-a; sink+=o[G/2];
             }
+            /* the repair must be the serial fold bit for bit; the simd scan reassociates */
+            { double *r=_mm_malloc((size_t)G*8,64); double w=0, w2=0;
+              ref_sc(v,off,G,r); seg_seq(v,off,G,o);
+              if(!bitsame(o,r,G)) printf("  WRONG seg_seq\n");
+              seg_simd4(v,off,G,N,o); for(int g=0;g<G;++g) w=fmax(w,fabs(o[g]-r[g]));
+              pfx_simd4(v,off,G,N,S,o); for(int g=0;g<G;++g) w2=fmax(w2,fabs(o[g]-r[g]));
+              if(!(w<1e-9) || !(w2<1e-9)) printf("  WRONG simd scan %g %g\n",w,w2);
+              _mm_free(r); }
             double m1=median(t1,reps)/N*1e9, m2=median(t2,reps)/N*1e9,
                    m3=median(t3,reps)/N*1e9, m4=median(t4,reps)/N*1e9,
                    m5=median(t5,reps)/N*1e9, m6=median(t6,reps)/N*1e9;

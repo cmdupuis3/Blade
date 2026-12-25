@@ -16,6 +16,7 @@
 // -DELEM_CPLX (default) : std::complex<double>
 // -DELEM_CPLXF          : std::complex<float>
 
+#include "mk_port.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -173,24 +174,7 @@ static void k_packT##N() {                                                   \
 MKPACK(4, PD4, PA4, PS4)
 MKPACK(8, PD8, PA8, PS8)
 
-static double calib_clock() {
-    const long iters = 100000000L;
-    double x = 1.0, c = 1.0000001;
-    auto t0 = clk::now();
-    for (long i = 0; i < iters; i += 8) {
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-        asm volatile("vaddsd %1, %0, %0" : "+x"(x) : "x"(c));
-    }
-    auto t1 = clk::now();
-    if (x == 12345.0) printf("");
-    return 3.0 * iters / secs(t0, t1);
-}
+static double calib_clock() { return mk_clock_hz(); }
 
 struct K { const char* name; void (*fn)(); };
 static K kernels[] = {
@@ -219,8 +203,8 @@ int main(int argc, char** argv) {
         auto t0 = clk::now(); kernels[i].fn(); asm volatile("" ::: "memory"); auto t1 = clk::now();
         t[i].push_back(secs(t0, t1));
     }
-    printf("# elem=%s m=%d n=%d p=%d  clock=%.3f GHz  cmacs=%.5g\n",
-           ELEMNAME, MM, NN, PP, hz / 1e9, (double)MM * NN * PP);
+    printf("# elem=%s m=%d n=%d p=%d  clock=%.3f GHz  cmacs=%.5g  cc=%s\n",
+           ELEMNAME, MM, NN, PP, hz / 1e9, (double)MM * NN * PP, __VERSION__);
     printf("%-9s %11s %9s %9s %9s\n", "kernel", "median_s", "cyc/cMAC", "vs_base", "bitwise");
     double base = 0;
     for (int i = 0; i < NK; i++) {

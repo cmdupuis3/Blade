@@ -282,6 +282,27 @@ static void solve_orders(const char* p) {
     const bool ok = info != 0 && g_calls == 1;
 #endif
     check("solve" + s + " order 1 reaches the library", ok);
+    // Order 2, NOT symmetric, so a transposed copy shows: A = [[0, 2], [4, 1]], x = [1, 2], A x = [4, 6], A^T x = [8, 4].
+    Dense<T> A2(2, 2, T(0)), F(2, 2, T(5)), K(2, 2, T(5));
+    A2.rows()[0][1] = T(2); A2.rows()[1][0] = T(4); A2.rows()[1][1] = T(1);
+    Vec<int64_t> pf(2, 5), pk(2, 5);
+    const int kept = blade_lapack::blade_lu_keep_t<T>(2, A2.rows(), K.rows(), pk.data(), cm);
+#ifdef BLADE_TEST_REAL_BLAS
+    const int made = blade_lapack::blade_lu_t<T>(2, A2.rows(), F.rows(), pf.data());
+    auto solves = [&](int trans, bool companion) {
+        Vec<T> r(2, trans ? T(4) : T(6)), y(2, T(5));
+        r.data()[0] = trans ? T(8) : T(4);
+        const int rc = companion ? blade_lapack::blade_lu_solve_cm_t<T>(2, cm, K.rows(), pk.data(), r.data(), y.data(), trans)
+                                 : blade_lapack::blade_lu_solve_t<T>(2, F.rows(), pf.data(), r.data(), y.data(), trans);
+        return rc == 0 && y.data()[0] == T(1) && y.data()[1] == T(2);
+    };
+    check("lu_solve" + s + " order 2 solves A x = b and A^T x = b", made == 0 && solves(0, false) && solves(1, false));
+    check("lu_solve_cm" + s + " order 2 solves A x = b and A^T x = b", kept == 0 && solves(0, true) && solves(1, true));
+#else
+    // The stub factors nothing, so the companion must still hold A, column-major.
+    check("lu_keep" + s + " order 2 hands the library A in column-major order",
+          kept != 0 && cm.a == std::vector<T>({ T(0), T(4), T(2), T(1) }) && K.pool == A2.pool);
+#endif
 }
 #endif
 

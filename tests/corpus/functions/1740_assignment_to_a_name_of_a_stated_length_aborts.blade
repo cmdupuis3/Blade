@@ -1,0 +1,11 @@
+// TEST: An assignment of a run-time array to a name of a stated length aborts (aborts)
+// Gap G720: the assigned name keeps the type of its let, 3 cells.
+// ABORT: BL8011
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+
+let mut a: V3 = [1.0, 2.0, 3.0]
+a = d
+let r = reduce(a, (+))

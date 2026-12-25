@@ -18,6 +18,10 @@ type ParseError = {
     EndLine: int
     EndCol: int
     Code: string
+    /// Raised after the construct was recognized beyond doubt, so an enclosing
+    /// list parser reports it instead of ending its list there
+    /// (`isHardParseError`).
+    Committed: bool
 }
 
 type ParseResult<'T> = Result<'T * Token list, ParseError>
@@ -157,15 +161,21 @@ let success value remaining : ParseResult<'T> = Ok (value, remaining)
 
 /// Generic parse error (BL1999), end defaults to a point at line:col.
 let error msg line col : ParseResult<'T> =
-    Error { Message = msg; Line = line; Col = col; EndLine = line; EndCol = col; Code = "BL1999" }
+    Error { Message = msg; Line = line; Col = col; EndLine = line; EndCol = col; Code = "BL1999"; Committed = false }
 
 /// Coded parse error with a caller-supplied BLxxxx code; point end at line:col.
 let errorC code msg line col : ParseResult<'T> =
-    Error { Message = msg; Line = line; Col = col; EndLine = line; EndCol = col; Code = code }
+    Error { Message = msg; Line = line; Col = col; EndLine = line; EndCol = col; Code = code; Committed = false }
 
 /// Coded parse error with an explicit end span.
 let errorFull code msg line col endLine endCol : ParseResult<'T> =
-    Error { Message = msg; Line = line; Col = col; EndLine = endLine; EndCol = endCol; Code = code }
+    Error { Message = msg; Line = line; Col = col; EndLine = endLine; EndCol = endCol; Code = code; Committed = false }
+
+/// A coded parse error over `span` that no enclosing list parser swallows
+/// (`isHardParseError`): the construct was recognized before it went wrong.
+let internal errorCommitted code msg (span: Span) : ParseResult<'T> =
+    Error { Message = msg; Line = span.StartLine; Col = span.StartCol; EndLine = span.EndLine; EndCol = span.EndCol
+            Code = code; Committed = true }
 
 /// ParseError -> unified Diagnostic. The file is supplied by the parse
 /// entry point (the error record does not carry it).
@@ -178,7 +188,7 @@ let diagnosticOfParseError (file: string option) (e: ParseError) : Blade.Diagnos
 /// Unexpected-EOF error (BL1002) reported at the end of the last token.
 let errorEof msg : ParseResult<'T> =
     let (l, c) = PS.Cur.LastEnd
-    Error { Message = msg; Line = l; Col = c; EndLine = l; EndCol = c; Code = "BL1002" }
+    Error { Message = msg; Line = l; Col = c; EndLine = l; EndCol = c; Code = "BL1002"; Committed = false }
 
 /// Human-readable rendering of a token kind for error messages, e.g.
 ///   keyword 'let'   '('   identifier 'foo'   integer literal 42   end of file
@@ -513,6 +523,15 @@ let expect kind (tokens: Token list) : ParseResult<Token> =
     | t :: rest when t.Kind = kind -> Ok (t, rest)
     | _ -> expectedError kind tokens
 
+/// The comma before the next argument of a keyword builtin (`sort`, `mask`, ...).
+/// A `)` there is a missing argument, not a missing comma: `usage` says which
+/// argument the builtin takes and how it is written. Same code and span as the
+/// plain `expect`, which every other token still reports through.
+let internal expectNextArg (usage: string) (tokens: Token list) : ParseResult<Token> =
+    match tokens with
+    | t :: _ when t.Kind = TokRParen -> errorCommitted "BL1001" usage (spanOfToken t)
+    | _ -> expect TokComma tokens
+
 let expectIdent (tokens: Token list) : ParseResult<string> =
     match tokens with
     | t :: rest ->
@@ -550,7 +569,7 @@ let inline (>>=) (result: ParseResult<'a>) ([<InlineIfLambda>] f: 'a -> Token li
     | Error e -> Error e
 
 // Forward reference for body parser (inline or block)
-let parseBodyRef : (Token list -> ParseResult<Expr>) ref = ref (fun _ -> Error { Message = "Not initialized"; Line = 0; Col = 0; EndLine = 0; EndCol = 0; Code = "BL1999" })
+let parseBodyRef : (Token list -> ParseResult<Expr>) ref = ref (fun _ -> Error { Message = "Not initialized"; Line = 0; Col = 0; EndLine = 0; EndCol = 0; Code = "BL1999"; Committed = false })
 let parseBody tokens = parseBodyRef.Value tokens
 
 // Active Patterns for Token Classification (sorted by precedence). The
@@ -700,8 +719,9 @@ let many parser (tokens: Token list) =
 /// recursive-array arm, `while` on an ordinary one), fired only after the
 /// distinctive token sequence has already been consumed. There is no
 /// production that could still succeed from there, so a swallowed BL1003 is
-/// always a curated message traded for a generic one.
-let isHardParseError (e: ParseError) : bool = e.Code = "BL1004" || e.Code = "BL1003"
+/// always a curated message traded for a generic one. Any other code qualifies
+/// site by site, by being raised through `errorCommitted`.
+let isHardParseError (e: ParseError) : bool = e.Committed || e.Code = "BL1004" || e.Code = "BL1003"
 
 let sepBy parser sep (tokens: Token list) =
     match parser tokens with

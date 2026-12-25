@@ -1,0 +1,35 @@
+// TEST: an array computed from one generic row times another row, over a scalar
+// `b` has no shape while the body is typed, so `b * s` was lowered as a map over
+// `s` with `b` held fixed; an instance makes it the two arrays it is (BL9002, BL7004).
+// An explicit `|> compute` around it changes nothing.
+let w: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let y: Array<Float32 like Idx<3>> = [1.0, 2.0, 3.0]
+function norm(a: T^1, b: U^1) = {
+    let s = (a <@> lambda(x) -> x * 2.0) |> compute
+    (b * s / sqrt(prodsum(s, s))) |> compute
+}
+function share(a: T^1, b: U^1) = {
+    let s = a + a
+    b * s / reduce(s, (+))
+}
+function gap(a: T^1, b: U^1) = {
+    let s = a + a
+    let q = b - s
+    let t = s - b
+    (q / reduce(s, (+)), t / reduce(s, (+)))
+}
+function times(a: T^1, b: U^1) = {
+    let s = a + a
+    (b * s) |> compute
+}
+let n64 = norm(w, w)
+let n32 = norm(y, y)
+let s64 = share(w, w)
+let t64 = times(w, w)
+let (g1, g2) = gap(w, w)
+// EXPECT: n64 = [0.267261241912424, 1.0690449676497, 2.40535117721182]
+// EXPECT: n32 = [0.267261, 1.06904, 2.40535]
+// EXPECT: s64 = [0.166666666666667, 0.666666666666667, 1.5]
+// EXPECT: t64 = [2.0, 8.0, 18.0]
+// EXPECT: g1 = [-0.0833333333333333, -0.166666666666667, -0.25]
+// EXPECT: g2 = [0.0833333333333333, 0.166666666666667, 0.25]

@@ -1,0 +1,37 @@
+// TEST: Memfree Returned Sorts And Masks Are Freed
+// A function that returns a sort, a mask, a transpose or another eager array
+// form, directly or by name, hands its caller an array of its own; so does one
+// that reads the array it returns, or returns a row of a call's array.
+type Trips = Idx<40>
+type J = Idx<5>
+let w: Array<Float64 like J> = [4.0, 1.0, 3.0, 0.0, 2.0]
+let g: Array<Float64 like J, J> = method_for(range<J>, range<J>) <@> lambda(i, j) -> Float64(i) + 10.0 * Float64(j) |> compute
+function falling(u: Array<Float64 like J>, k: Int64) = sort(u, lambda(x) -> 0.0 - x * Float64(k + 1))
+function named_sort(u: Array<Float64 like J>) = { let s = sort(u, lambda(x) -> x); s }
+function large(u: Array<Float64 like J>) = mask(u, lambda(x) -> x > 1.5)
+function distinct(u: Array<Float64 like J>) = unique(u)
+function flipped(u: Array<Float64 like J>) = -u
+function turned(m: Array<Float64 like J, J>) = transpose(m, [0, 1])
+function read_then_returned(u: Array<Float64 like J>, k: Int64) = {
+    let t = method_for(u) <@> lambda(x) -> x + Float64(k) |> compute
+    let s = reduce(t, (+))
+    let d = s - t(0)
+    if d > 1000000.0 then { let e = d } else { let e = s }
+    t
+}
+function table(k: Int64) = method_for(range<J>, range<J>) <@> lambda(i, j) -> Float64(i * 5 + j + k) |> compute
+function row_of_table(k: Int64) = table(k)(1)
+function trip(k: Int64) -> Float64 = {
+    let a = falling(w, k)
+    let b = named_sort(w)
+    let c = large(w)
+    let d = distinct(w)
+    let e = flipped(w)
+    let f = turned(g)
+    let h = read_then_returned(w, k)
+    let r = row_of_table(k)
+    a(0) + 10.0 * b(4) + reduce(Float64(c), (+)) + reduce(d, (+)) + e(0) + f(1, 0) + h(0) + r(2)
+}
+let cells = method_for(range<Trips>) <@> lambda(k) -> trip(k) |> compute
+let total = reduce(cells, (+))
+// EXPECT: total = 4520.0

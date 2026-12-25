@@ -1,0 +1,5 @@
+// TEST: a literal a Float32 instance cannot hold is refused in a kernel over a generic row (G807) (rejects)
+let y: Array<Float32 like Idx<3>> = [1.0, 2.0, 3.0]
+function kern(row: T^1) = method_for(row) <@> lambda(x) -> x * 1e100 |> compute
+let a = kern(y)
+// ERROR: BL3020

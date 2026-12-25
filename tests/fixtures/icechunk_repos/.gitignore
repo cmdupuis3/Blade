@@ -3,7 +3,7 @@
 # ONE exception below.
 #
 # The zarr_stores/ precedent is why this exists from day one: that directory's
-# README says nothing is committed, yet 161 generated files are tracked,
+# README said nothing was committed, yet 161 generated files were tracked,
 # because there was no .gitignore to enforce the claim.
 #
 # THE EXCEPTION: golden_py/ is committed on purpose. It is the only repo here

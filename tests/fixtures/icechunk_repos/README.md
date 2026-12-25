@@ -13,9 +13,8 @@ what it needs.
 
 **Nothing is tracked but this README, the `.gitignore` beside it, and the
 `golden_py/` exception described below**, and the `.gitignore` is what enforces
-that. The sibling `zarr_stores/` directory carries the same promise in prose but
-has 161 generated files tracked anyway, because it never got a `.gitignore`;
-this one had both from day one so the mistake does not repeat. If `git status`
+that. (The sibling `zarr_stores/` directory once carried the same promise in
+prose, and 161 generated files were tracked.) If `git status`
 ever shows a *generated* repo directory here as untracked-but-not-ignored, the
 `.gitignore` is what to fix — not the test.
 
@@ -24,8 +23,7 @@ first), so a fixture never inherits chunk or manifest files from an earlier
 spec — which matters here more than it does for Zarr, because Icechunk object
 files are content-addressed and several tests count or diff them.
 
-Two copies of each fixture exist during a test run, the same split as
-`zarr_stores/`:
+Two copies of each fixture exist during a test run:
 
 - `tests/fixtures/icechunk_repos/<repo>` (this directory) — resolved at the
   **compiler's** cwd, for compile-time ref resolution, metadata loads and

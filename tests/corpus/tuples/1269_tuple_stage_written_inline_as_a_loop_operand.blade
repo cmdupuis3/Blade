@@ -1,0 +1,11 @@
+// TEST: A Tuple Stage Written Inline As A Loop Operand
+// Gap G672: the operand is bound to a name first, and the reference to it had
+// the type of one cell, a tuple, where the operand is an array of tuples.
+type I = Idx<2>
+let raw: Array<Float64 like I> = [2.5, 1.5]
+let s = sort(raw, lambda(x: Float64) -> x)
+function pair(x: Float64) = (x, x + 1.0)
+let products = method_for(pair <$> s |> compute) <@> lambda(p: (Float64, Float64)) -> p[0] * p[1] |> compute
+let beside = method_for(zip(pair <$> s |> compute, s)) <@> lambda(p: (Float64, Float64), x: Float64) -> p[1] - x |> compute
+// EXPECT: products = [3.75, 8.75]
+// EXPECT: beside = [1.0, 1.0]

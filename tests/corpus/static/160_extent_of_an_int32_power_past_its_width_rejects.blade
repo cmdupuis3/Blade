@@ -1,0 +1,7 @@
+// TEST: An extent that a power carries past Int32 is refused (rejects)
+// Gap G619: a power has the width of its base, and a literal 2 is an Int32.
+let static k = 40
+type Big = Idx<2^k>
+let r = method_for(range<Big>) <@> lambda(i) -> Float64(i) |> compute
+// ERROR: BL4003 @ 3:16-3:19
+// ERROR-CONTAINS: does not fit Int32

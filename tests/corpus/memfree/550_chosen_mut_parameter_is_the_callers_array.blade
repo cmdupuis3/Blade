@@ -1,0 +1,43 @@
+// TEST: Memfree Chosen Mut Parameter Is The Callers Array
+// An `if` that hands back a `mut` parameter hands back the caller's own array, a
+// copy never (formalism 2.7): a write to it shows in the result. Its other arm
+// cannot be freed by the caller then. A choice bound to a name is the body's own,
+// and is copied; so is a parameter that is not `mut`.
+type J = Idx<4>
+type R = Idx<4>
+type C = Idx<5>
+static struct Cells { p: Nat<R>, k: Nat<C> } where k >= p
+type Keyed = Array<Int64 like Cells>
+let w: Array<Float64 like J> = [4.0, 1.0, 3.0, 2.0]
+function halved(u: Array<Float64 like J>) = u * 0.5 |> compute
+function given(u: mut Array<Float64 like J>) = u
+function beside_a_local(up: Bool, a: mut Array<Float64 like J>) = { let b = halved(a); if up then a else b }
+function beside_a_call(up: Bool, a: mut Array<Float64 like J>) = if up then a else halved(a)
+function below_an_if(k: Int64, a: mut Array<Float64 like J>) = { let b = halved(a); if k > 1 then (if k > 2 then a else b) else b }
+function through_a_name(up: Bool, a: mut Array<Float64 like J>) = { let b = halved(a); let c = given(a); if up then c else b }
+function bound(up: Bool, a: mut Array<Float64 like J>) = { let b = halved(a); let r = if up then a else b; r }
+function read_only(up: Bool, a: Array<Float64 like J>) = { let b = halved(a); if up then a else b }
+function make(s: Int64) -> Keyed = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * Int64(k) + s |> compute
+function keyed(up: Bool, a: mut Keyed) = { let b = make(5); if up then a else b }
+function dense_cells() = {
+    let mut x: Array<Float64 like J> = w + 0.0 |> compute
+    let a = beside_a_local(true, x)
+    let b = beside_a_call(true, x)
+    let c = below_an_if(3, x)
+    let d = through_a_name(true, x)
+    let e = bound(true, x)
+    let f = read_only(true, x)
+    let g = beside_a_local(false, x)
+    x(0) = 100.0
+    [a(0), b(0), c(0), d(0), e(0), f(0), g(0)]
+}
+function keyed_cell() -> Int64 = {
+    let mut x: Keyed = make(1)
+    let a = keyed(true, x)
+    x((1, 1)) = 1000
+    a((1, 1)) + keyed(false, x)((1, 1))
+}
+let shown = dense_cells()
+let shown_keyed = keyed_cell()
+// EXPECT: shown = [100.0, 100.0, 100.0, 100.0, 4.0, 4.0, 2.0]
+// EXPECT: shown_keyed = 1006

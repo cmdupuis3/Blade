@@ -1,0 +1,14 @@
+// TEST: Overwriting a whole array has no reverse rule (rejects)
+// ERROR: BL5500
+// ERROR-CONTAINS: non-additive reassignment of 'y' is not differentiable
+import ad as ad
+type I = Idx<3>
+type S = Array<Float64 like I>
+function f(x: S) -> Float64 = {
+    let mut y: S = 2.0 * x
+    y = 3.0 * y
+    y(0) * y(1)
+}
+let x0: S = [1.0, 2.0, 3.0]
+let mut dx: S = [0.0, 0.0, 0.0]
+let g = ad.grad(f)(x0, dx)

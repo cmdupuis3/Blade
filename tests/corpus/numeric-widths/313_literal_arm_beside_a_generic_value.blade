@@ -1,0 +1,28 @@
+// TEST: a float literal in an arm or a cell beside a generic value takes each call's width
+// The literal's own Float64 fixed `T`, so the Float32 calls were refused (G941).
+// `Float64(..)` shows the width: 0.1 rounded to Float32 is 0.10000000149011612.
+function relu(x: T) = if x > 0.0 then x else 0.1
+function pick(x: T, k: Int64) = match k with
+    | 0 -> 0.1
+    | 1 -> x
+    | _ -> 0.3
+function nest(x: T, k: Int64) = if k > 0 then (if x > 0.0 then x else 0.1) else 0.3
+function cells(x: T) = [x, 0.1, x + 0.2]
+function clamp(a: T^1) = method_for(a) <@> lambda(v) -> (if v > 0.0 then v else 0.1) |> compute
+function outer(x: T) = relu(x - 5.0)
+let f: Array<Float32 like Idx<3>> = [1.5, -2.0, 3.0]
+let d: Array<Float64 like Idx<3>> = [1.5, -2.0, 3.0]
+let a = Float64([relu(f(1)), pick(f(1), 0), pick(f(1), 1), nest(f(1), 1), outer(f(1))])
+let b = [relu(d(1)), pick(d(1), 0), pick(d(1), 1), nest(d(1), 1), outer(d(1))]
+let c = Float64(cells(f(1)))
+let e = cells(d(1))
+let g = Float64(clamp(f))
+let h = clamp(d)
+let w: Float32 = relu(f(0)) + pick(f(0), 1)
+// EXPECT: a = [0.100000001490116, 0.100000001490116, -2.0, 0.100000001490116, 0.100000001490116]
+// EXPECT: b = [0.1, 0.1, -2.0, 0.1, 0.1]
+// EXPECT: c = [-2.0, 0.100000001490116, -1.79999995231628]
+// EXPECT: e = [-2.0, 0.1, -1.8]
+// EXPECT: g = [1.5, 0.100000001490116, 3.0]
+// EXPECT: h = [1.5, 0.1, 3.0]
+// EXPECT: w = 3.0

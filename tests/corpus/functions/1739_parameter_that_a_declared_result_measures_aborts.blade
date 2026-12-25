@@ -1,0 +1,10 @@
+// TEST: An unannotated parameter returned at a stated length aborts for another (aborts)
+// Gap G720: the declared result decides the length of v.
+// ABORT: BL8011
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+
+function f3(v) -> V3 = v
+let r = reduce(f3(d), (+))

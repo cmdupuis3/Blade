@@ -1,0 +1,84 @@
+// TEST: A Kernel Parameter Named As The Step, The Prefix Or An Outer Name
+// Gap G830, the silent side: the desugar knew the step and an index by spelling.
+// A kernel parameter `n` was taken for the step (every read zero), and a row read
+// at `k` was moved to where `k` is a parameter of the function.
+type J = Idx<4>
+type I = Idx<2>
+function outer_name(k: Int64) -> Array<Float64 like J, I> = {
+    let rec u: Array<Float64 like J, I> =
+        match u with
+        | zero -> zero
+        | prefix :: j -> prefix :: {
+            let c = method_for(range<J>) <@> lambda(k) -> reduce(prefix(k), (+)) |> compute
+            method_for(range<I>) <@> lambda(i) -> 1.0 + c(0) + 10.0 * c(1) + 100.0 * c(2) |> compute
+        }
+    u
+}
+let u = outer_name(0)
+// EXPECT: u = [[1.0, 1.0], [3.0, 3.0], [63.0, 63.0], [12663.0, 12663.0]]
+let rec cells: Array<Float64 like J, I> =
+    match cells with
+    | zero -> zero
+    | prefix :: n -> prefix :: {
+        let c = method_for(range<J>) <@> lambda(n) -> prefix(n, 0) + prefix(n, 1) |> compute
+        method_for(range<I>) <@> lambda(i) -> 1.0 + c(0) + 10.0 * c(1) + 100.0 * c(2) |> compute
+    }
+// EXPECT: cells = [[1.0, 1.0], [3.0, 3.0], [63.0, 63.0], [12663.0, 12663.0]]
+let rec v: Array<Float64 like J> =
+    match v with
+    | zero -> zero
+    | zero :: n -> zero :: 1.0
+    | prefix :: n -> prefix :: {
+        let c = method_for(range<J>) <@> lambda(n) -> prefix(n) |> compute
+        1.0 + reduce(c, (+))
+    }
+// EXPECT: v = [1.0, 2.0, 4.0, 8.0]
+// `n - 1` of the kernel is no lag of the step: the ring of two rows is declined
+function not_a_lag(z: Float64) -> Float64 = {
+    let rec r: Array<Float64 like Idx<6>> =
+        match r with
+        | zero -> zero
+        | zero :: n -> zero :: z
+        | prefix :: n -> prefix :: {
+            let c = method_for(range<Idx<3>>) <@> lambda(n) -> prefix(n - 1) |> compute
+            1.0 + reduce(c, (+))
+        }
+    r(5)
+}
+let r = not_a_lag(1.0)
+// EXPECT: r = 4.0
+// a lambda parameter named as the prefix
+let g: Array<Float64 like J> = [10.0, 20.0, 30.0, 40.0]
+let rec p: Array<Float64 like J> =
+    match p with
+    | zero -> zero
+    | zero :: n -> zero :: 1.0
+    | prefix :: n -> prefix :: {
+        let at = lambda(prefix: Array<Float64 like J>, n: J) -> prefix(n)
+        at(g, (2 : J)) + prefix(n - 1)
+    }
+// EXPECT: p = [1.0, 31.0, 61.0, 91.0]
+// a recursion inside a step, under the same names, and its twin
+let rec same: Array<Float64 like J, I> =
+    match same with
+    | zero -> zero
+    | prefix :: n -> prefix :: {
+        let up = prefix(n - 1)
+        let rec row: Array<Float64 like I> =
+            match row with
+            | zero -> zero
+            | prefix :: n -> prefix :: 1.0 + prefix(n - 1) + 2.0 * up(n)
+        row
+    }
+let rec apart: Array<Float64 like J, I> =
+    match apart with
+    | zero -> zero
+    | hist :: m -> hist :: {
+        let rec row: Array<Float64 like I> =
+            match row with
+            | zero -> zero
+            | prefix :: n -> prefix :: 1.0 + prefix(n - 1) + 2.0 * hist(m - 1, n)
+        row
+    }
+// EXPECT: same = [[1.0, 2.0], [3.0, 8.0], [7.0, 24.0], [15.0, 64.0]]
+// EXPECT: apart = [[1.0, 2.0], [3.0, 8.0], [7.0, 24.0], [15.0, 64.0]]

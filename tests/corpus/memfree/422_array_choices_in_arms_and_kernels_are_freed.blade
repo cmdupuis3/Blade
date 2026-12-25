@@ -1,0 +1,15 @@
+// TEST: Memfree Array Choices In Arms And Kernels Are Freed
+// Gap G592: an array choice folded in an arm is freed by the arm, and one a
+// kernel binds by the kernel, which is called from its nest.
+type Trips = Idx<40>
+type J = Idx<3>
+let w: Array<Float64 like J> = [1.0, 0.0, 3.0]
+let v: Array<Float64 like J> = [5.0, 2.0, 7.0]
+function trip(k: Int64) -> Float64 = if k > 19 then reduce(w <|> v, (+)) else 0.0
+let cells = method_for(range<Trips>) <@> lambda(k) -> {
+    let c = (w <|> v) |> compute
+    c(1) + trip(k)
+} |> compute
+let total = reduce(cells, (+))
+// 40 cells of 2 and 20 folds of 1 + 2 + 3
+// EXPECT: total = 200.0

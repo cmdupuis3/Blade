@@ -1,0 +1,19 @@
+// TEST: Memfree Array Assigned In A Recursion Step
+// Gap G757: a local array takes the storage of a row's copy in every step. Each
+// earlier array is freed at the assignment, the last one at the end of the call,
+// and no storage twice.
+type I = Idx<64>
+type T = Idx<50>
+type Trips = Idx<40>
+function walk(c: Int64) -> Int64 = {
+    let mut keep: Array<Int64 like I> = method_for(range<I>) <@> lambda(i) -> Int64(i) |> compute
+    let rec p: Array<Int64 like T, I> =
+        match p with
+        | zero -> zero
+        | zero :: s -> zero :: method_for(range<I>) <@> lambda(i) -> Int64(i) + c |> compute
+        | p :: n -> p :: { keep = p(n - 1); method_for(p(n - 1)) <@> lambda(v) -> v + 1 |> compute }
+    reduce(keep, (+)) + p(49, 0)
+}
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> walk(Int64(k)), (+))
+// one call: 2016 + 64 * (c + 48) + (c + 49); 40 calls, c from 0 to 39
+// EXPECT: total = 256180

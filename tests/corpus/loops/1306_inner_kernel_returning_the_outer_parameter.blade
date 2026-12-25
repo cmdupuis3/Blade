@@ -1,0 +1,25 @@
+// TEST: An inner kernel returns the outer kernel's unannotated parameter
+// Gap G566: the inner kernel's value is the OUTER parameter, whose type is open
+// while the inner map is read. It was typed as the inner operand's element (the
+// index of `range<I>`), and `v * ..` was refused as an index value beside a
+// Float64 (BL3020). The lambda with `v: Float64`, and the named function, were
+// accepted.
+type I = Idx<3>
+let fs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let ns: Array<Int64 like Idx<3>> = [1, 2, 3]
+let ks: Array<Int64 like Idx<2>> = [7, 8]
+// v * (v + v + v)
+let bare = method_for(fs) <@> lambda(v) -> v * reduce(method_for(range<I>) <@> lambda(i) -> v, (+)) |> compute
+// v + v * v * v, over an integer: the seed of the product is an integer too
+let whole = method_for(ns) <@> lambda(v) -> v + reduce(method_for(range<I>) <@> lambda(i) -> v, (*)) |> compute
+// an array of another element type as the inner operand
+let other = method_for(fs) <@> lambda(v) -> reduce(method_for(ks) <@> lambda(k) -> v + v, (+)) |> compute
+// a condition on the index chooses the value: -v + v + v
+let chosen = method_for(fs) <@> lambda(v) -> reduce(method_for(range<I>) <@> lambda(i) -> if i > 0 then v else -v, (+)) |> compute
+// the anonymous range
+let scaled = method_for(fs) <@> lambda(v) -> v + reduce(method_for(0..3) <@> lambda(i) -> v, (+)) |> compute
+// EXPECT: bare = [3.0, 12.0, 27.0]
+// EXPECT: whole = [2, 10, 30]
+// EXPECT: other = [4.0, 8.0, 12.0]
+// EXPECT: chosen = [1.0, 2.0, 3.0]
+// EXPECT: scaled = [4.0, 8.0, 12.0]

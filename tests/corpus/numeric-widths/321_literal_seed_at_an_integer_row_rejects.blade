@@ -1,0 +1,5 @@
+// TEST: a float literal seed of a generic fold refuses an integer row (G941) (rejects)
+function total(a: T^1) = reduce(a, (+), 0.5)
+let n: Array<Int64 like Idx<3>> = [1, 2, 3]
+let r = total(n)
+// ERROR: BL3019

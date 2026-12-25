@@ -424,23 +424,12 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
             match c with DiffScalar -> Some p.Name | _ -> None)
     checkLoopDiscipline fname ctx stmts |> Result.bind (fun () ->
     checkWriteAfterRead fname ctx stmts |> Result.bind (fun () ->
-    analyze fname ctx prep.DiffParams prep.ArrayParams stmts finalE |> Result.bind (fun (diff, arrays) ->
+    // full static dims per named array (what the body can read, then its
+    // locals in order) -- the C6 reverse rules size cotangent buffers and
+    // reindexing loops off this env
+    let dimsEnv = dimsOfStmts fname ctx prep.ReadableDims stmts
+    analyze fname ctx dimsEnv prep.DiffParams (Set.union prep.ArrayParams prep.ReadableArrays) stmts finalE |> Result.bind (fun (diff, arrays) ->
     checkNoScalarOverwrite fname diff stmts |> Result.bind (fun () ->
-    // full static dims per named array (params, then locals in order) --
-    // the C6 reverse rules size cotangent buffers and reindexing loops off
-    // this env
-    let dimsEnv =
-        let paramDims =
-            fd.Params |> List.choose (fun p ->
-                match p.Type |> Option.map (resolveArrayTy ctx) with
-                | Some t -> arrayLiteralExtents t |> Option.map (fun (_, ds) -> (p.Name, ds))
-                | None -> None)
-            |> Map.ofList
-        stmts |> List.fold (fun m st ->
-            match st with
-            | NLet (n, _, value) ->
-                (match staticDimsOf ctx m value with Some ds -> Map.add n ds m | None -> m)
-            | _ -> m) paramDims
     let rc = { Fname = fname; Ctx = ctx; Diff = diff; Arrays = arrays; Known = prep.Known
                ArrayIdxTys = prep.ArrayIdxTys; LoopBindings = Map.empty; Dims = dimsEnv
                SortPlans = prep.SortPlans; LuOf = luFactorsOf prep.Stmts; Inlining = []
@@ -513,6 +502,11 @@ let private synthesizeRev (ctx: Ctx) (fd: FunctionDecl) (vjp: bool) : Result<Fun
                           | ExprKind.ExprPure _ | ExprKind.ExprCompute _
                           | ExprKind.ExprSort _ | ExprKind.ExprSequence _
                           | ExprKind.ExprReplicate _ } when Map.containsKey n dimsEnv -> None
+                 // Lifted arithmetic: its flow is adjointOfInit's per-cell arm.
+                 | _ when (match Map.tryFind n dimsEnv with
+                           | Some ds -> (liftedCell ctx dimsEnv arrays (ds |> List.map (fun _ -> iLit 0L)) value).IsSome
+                           | None -> false) -> None
+                 | _ when isLiftedArray ctx dimsEnv arrays value -> Some (n, dimsMsg "arithmetic over arrays")
                  // A sole-halo stencil map the gather route kept (its dims
                  // come from the surface literals; its flow is the gather
                  // arm of GradSweeps.adjointOfInit).
@@ -757,7 +751,8 @@ let private synthesizeJvp (ctx: Ctx) (trusted: bool) (fd: FunctionDecl) : Result
     // pre-assignment values -- so overwrites, loop-carried recurrences,
     // and accumulator reads all differentiate exactly and none of the
     // checks run here.
-    analyze fname ctx prep.DiffParams prep.ArrayParams stmts prep.SweepFinal |> Result.bind (fun (diff, arrays) ->
+    let dimsEnv = dimsOfStmts fname ctx prep.ReadableDims stmts
+    analyze fname ctx dimsEnv prep.DiffParams (Set.union prep.ArrayParams prep.ReadableArrays) stmts prep.SweepFinal |> Result.bind (fun (diff, arrays) ->
     // No array-local literal restriction here (C1): grad needs one because
     // it must synthesize a ZERO COTANGENT BUFFER of the right shape and can
     // only read a shape off a literal -- and an alias makes cotangent
@@ -772,8 +767,8 @@ let private synthesizeJvp (ctx: Ctx) (trusted: bool) (fd: FunctionDecl) : Result
     // FIRST loop -- the second computation's tangent then iterated the first
     // one's operands.
     let rc = { Fname = fname; Ctx = ctx; Diff = diff; Arrays = arrays; Known = prep.Known
-               ArrayIdxTys = prep.ArrayIdxTys; LoopBindings = Map.empty
-               Dims = Map.empty; SortPlans = prep.SortPlans; LuOf = luFactorsOf prep.Stmts; Inlining = []
+               ArrayIdxTys = indexTysOfStmts fname ctx dimsEnv (Map.fold (fun m n ts -> Map.add n ts m) prep.ModuleIdxTys prep.ArrayIdxTys) stmts; LoopBindings = Map.empty
+               Dims = dimsEnv; SortPlans = prep.SortPlans; LuOf = luFactorsOf prep.Stmts; Inlining = []
                FreshLocals = Set.empty; RealScalars = Set.empty }
 
     // tangent-interleaved body + (primal, tangent) return

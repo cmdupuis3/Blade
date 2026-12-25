@@ -70,7 +70,7 @@
     },
     "BL1004": {
       "title": "ill-formed type spelling",
-      "explanation": "The text sits where a type belongs and uses a type former, but spells no type. Two formers raise it. `Tuple<...>` is either one integer WIDTH of at least 2 (`Tuple<2>`, element types inferred) or a list of at least two component TYPES (`Tuple<Float64, Float64>`): a width of 0 or 1, a negative width, an empty `Tuple<>`, a single component type, or a width mixed with component types are all refused -- there is no 1-tuple, because `(e)` is grouping. The caret `H^r` builds a rank-r array of H elements: a concrete element type needs an integer literal rank (`Float64^1`; a variable rank belongs to a type variable, `T^r`), a builtin that is not an array element type cannot take a caret, and neither can an alias that is already an array type (that would be an array of arrays, which the caret does not build). The width-less numeric names are refused here too: only bit-sized names exist (`Int32`, `Int64`, `Float32`, `Float64`, `Complex64`, `Complex128`), so `Float`, `Int` and `Double` -- in type and in cast position -- are steered to the bit-sized spelling.",
+      "explanation": "The text sits where a type belongs and uses a type former, but spells no type. Two formers raise it. `Tuple<...>` is either one integer WIDTH of at least 2 (`Tuple<2>`, element types inferred) or a list of at least two component TYPES (`Tuple<Float64, Float64>`): a width of 0 or 1, a negative width, an empty `Tuple<>`, a single component type, or a width mixed with component types are all refused -- there is no 1-tuple, because `(e)` is grouping. The caret `H^r` builds a rank-r array of H elements: a concrete element type needs an integer literal rank (`Float64^1`; a variable rank belongs to a type variable, `T^r`), a builtin that is not an array element type cannot take a caret, and neither can an alias that is already an array type (that would be an array of arrays, which the caret does not build). The width-less numeric names are refused here too: only bit-sized names exist (`Int32`, `Int64`, `Float32`, `Float64`, `Complex64`, `Complex128`), so `Float`, `Int` and `Double` -- in type and in cast position -- are steered to the bit-sized spelling. A `type` or `struct` declaration with type parameters (`struct Pair<T>`, `type Option<T>`) is refused at the list: generic declared types are not built.",
       "fix": "For a tuple, write a literal width of 2 or more, or at least two component types, never a mixture. For a caret, give a concrete element a literal rank (`Float64^1`, `Int64^2`), use a type variable when the element or the rank is generic (`T^1`, `T^r`), and name an existing array type directly instead of raising it with `^`.",
       "examples": [
         "tests/corpus/tuples/005_tuple_width_one_rejects.blade",
@@ -98,7 +98,7 @@
     },
     "BL2001": {
       "title": "unbound variable",
-      "explanation": "A name was used where nothing of that name is in scope. Blade resolves strictly in declaration order: a body sees only the names bound before it, which is also why mutual recursion between two runtime functions reports here rather than as a special-cased error.",
+      "explanation": "A name was used where nothing of that name is in scope. Blade resolves strictly in declaration order: a body sees only the names bound before it, which is also why mutual recursion between two runtime functions reports here rather than as a special-cased error. The qualifier of a dotted name reports here too when no module or value of that name is in scope (`stats.mean(xs)` without `import stats`), and so does a named argument, `f(x = 1.0)`: a call takes its arguments by position, so `x = 1.0` reads as an assignment to a variable `x`.",
       "fix": "Declare the name first, or correct the spelling. For mutual recursion, restructure into one function, or make both `static function`s -- compile-time functions may refer to each other freely.",
       "examples": [
         "tests/corpus/diagnostics/001_unbound_variable.blade",
@@ -111,9 +111,12 @@
     },
     "BL2002": {
       "title": "unknown qualified name",
-      "explanation": "Reserved for a dotted path (`module.name`) whose qualifier resolves but whose member does not. No emission site maps to it today; qualified-name failures currently arrive as BL2001 or as a domain elaborator's own BL5xxx code.",
+      "explanation": "A dotted path whose qualifier resolves but whose member does not: `st.std(xs)` after `import stats as st`, where the module has no `std`, or a store axis path (`store.index.dim`) that names no axis of the store. The message lists what the module exports and names a close spelling. A qualifier that is itself in scope as nothing -- a module that was never imported, or was imported under another name -- is BL2001, and a domain module (`ml`, `ppl`, `math`) refuses an unknown member under its own BL5xxx code.",
       "fix": "Check the module actually exports the member, and that the module was imported under the alias you are qualifying with.",
-      "examples": [],
+      "examples": [
+        "tests/corpus/modules/003_member_missing_from_an_imported_module_rejects.blade",
+        "tests/corpus/modules/004_member_missing_read_as_a_value_rejects.blade"
+      ],
       "docs": []
     },
     "BL2003": {
@@ -676,9 +679,10 @@
     },
     "BL4003": {
       "title": "index type violation",
-      "explanation": "The index TYPE is well formed but this USE cannot be served. Covers index-tag mismatches and the forbidden arithmetic on index tags (crossing nominal or anonymous index spaces), compound and sparse subscript forms (wildcard arity, over/under-supply, bare wildcards), ragged and orbit restrictions, irreps specs, and inverted or misplaced bounds. Deliberately NOT BL7001: both backends refuse, in the front end.",
-      "fix": "Fix the subscript form or the index type, not the backend. Arithmetic ON index tags is forbidden by design -- convert to a plain Nat first if you really mean value arithmetic.",
+      "explanation": "The index TYPE is well formed but this USE cannot be served. Covers index-tag mismatches and the forbidden arithmetic on index tags (crossing nominal or anonymous index spaces), compound and sparse subscript forms (wildcard arity, over/under-supply, bare wildcards), ragged and orbit restrictions, irreps specs, and inverted or misplaced bounds. A static extent past the width its arithmetic is computed at (`Idx<a * a>` with an Int32 `a` of 65536, `Idx<2^64>`), or a static range bound past it, is refused too: it would wrap around to another length. Deliberately NOT BL7001: both backends refuse, in the front end.",
+      "fix": "Fix the subscript form or the index type, not the backend. Arithmetic ON index tags is forbidden by design -- convert to a plain Nat first if you really mean value arithmetic. For an extent past Int32, compute it at Int64: `let static n: Int64 = 65536`.",
       "examples": [
+        "tests/corpus/static/159_extent_past_int32_over_int32_statics_rejects.blade",
         "tests/corpus/diagnostics/030_field_bounds_crossed.blade",
         "tests/corpus/diagnostics/046_bound_on_aggregate.blade",
         "tests/corpus/diagnostics/047_bound_on_aggregate_in_alias.blade"

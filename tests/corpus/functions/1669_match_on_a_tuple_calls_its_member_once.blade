@@ -1,0 +1,22 @@
+// TEST: A match on a tuple holding a call evaluates the call once
+// The scrutinee is evaluated once, before any arm is tried. A tuple counts as
+// plain only when EVERY member is: one plain member beside the call used to be
+// enough under seeded fault F09 (plan-test-tiers.md section 8), and the call
+// ran again at each test and binder.
+let mut n: Int64 = 0
+function tick() -> Int64 = { n = n + 1; n }
+let k: Int64 = 5
+let r = match (tick(), k) with
+    | (0, _) -> 100
+    | (a, b) if a == 7 -> b
+    | (a, b) -> a * 10 + b
+let m = n
+// EXPECT: r = 15
+// EXPECT: m = 1
+let q = match (k, tick()) with
+    | (_, 0) -> 100
+    | (a, b) if b == 7 -> a
+    | (a, b) -> a * 10 + b
+let after = n
+// EXPECT: q = 52
+// EXPECT: after = 2

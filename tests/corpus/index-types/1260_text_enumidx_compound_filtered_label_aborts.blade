@@ -1,0 +1,7 @@
+// TEST: A Label The Mask Left Out Of A Compound Array Aborts (aborts)
+type P = EnumIdx<["a", "b", "c"]>
+let v: Array<Int64 like P> = [5, 20, 30]
+let B = compound(v, mask(v, lambda(x) -> x > 10))
+let x = B("a")
+// ABORT: BL8006
+// ABORT: outside the sparse key set

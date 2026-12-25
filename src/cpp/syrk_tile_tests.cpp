@@ -1,5 +1,6 @@
 // syrk_tile_tests.cpp -- RAW-BIT tests of the packed-triangle SYRK tile
-// (blade_tiles.h core + blade_pgemm::dsyrk_tri driver) against the serial
+// (blade_tiles.h core + blade_pgemm::?syrk_tri driver) and of the rectangular
+// drivers (?gemm_nn, ?gemm_nt), Float64 and Float32, against the serial
 // per-cell prodsum it replaces, compiled in the SAME translation unit and the
 // SAME -ffp-contract mode (the runner, tests/SyrkTileTests.fs, builds this file
 // twice: -ffp-contract=off -- bitwise by construction -- and =fast, the user
@@ -52,7 +53,44 @@ struct Rng {
 
 enum Data { Random, Cancel, Zeros, Subnormal, NonFinite, Positive };
 
-double gen(Rng& r, Data d) {
+const char* dataName(Data d) {
+    switch (d) {
+    case Random: return "random"; case Cancel: return "cancel"; case Zeros: return "zeros";
+    case Subnormal: return "subnormal"; case NonFinite: return "nonfinite"; case Positive: return "positive";
+    }
+    return "?";
+}
+
+inline void syrk(size_t p, size_t k, double* const* X, double* const* C, size_t S, bool th, size_t kc, int sk, double sc, size_t G, int edge) {
+    blade_pgemm::dsyrk_tri(p, k, X, C, S, th, kc, sk, sc, G, edge);
+}
+inline void syrk(size_t p, size_t k, float* const* X, float* const* C, size_t S, bool th, size_t kc, int sk, float sc, size_t G, int edge) {
+    blade_pgemm::ssyrk_tri(p, k, X, C, S, th, kc, sk, sc, G, edge);
+}
+inline void gemm(bool transB, size_t m, size_t k, size_t n, double* const* A, double* const* B, double* const* C, bool th) {
+    if (transB) blade_pgemm::dgemm_nt(m, k, n, A, B, C, th); else blade_pgemm::dgemm_nn(m, k, n, A, B, C, th);
+}
+inline void gemm(bool transB, size_t m, size_t k, size_t n, float* const* A, float* const* B, float* const* C, bool th) {
+    if (transB) blade_pgemm::sgemm_nt(m, k, n, A, B, C, th); else blade_pgemm::sgemm_nn(m, k, n, A, B, C, th);
+}
+
+long long g_plain_cells = 0, g_plain_diff = 0;
+double g_plain_maxrel = 0.0;
+long long g_jam_cells = 0, g_jam_diff = 0;
+
+template <typename T>
+struct Suite {
+
+static constexpr bool F32 = sizeof(T) == 4;
+static constexpr size_t VL = blade_pgemm::Tile<T>::VL;
+static constexpr size_t NR = blade_pgemm::Tile<T>::NR;
+
+static T gen(Rng& r, Data d) {
+    const double tiny = F32 ? 1e-30 : 1e-300, sub = F32 ? 1e-20 : 1e-160;
+    return (T)gen64(r, d, tiny, sub);
+}
+
+static double gen64(Rng& r, Data d, double tiny, double sub) {
     switch (d) {
     case Random: return r.unit() * 2.0 - 1.0;
     case Positive: return r.unit();
@@ -64,9 +102,9 @@ double gen(Rng& r, Data d) {
     }
     case Zeros: {
         const unsigned long long u = r.next() % 4;
-        return u == 0 ? 0.0 : u == 1 ? -0.0 : (r.unit() - 0.5) * 1e-300;
+        return u == 0 ? 0.0 : u == 1 ? -0.0 : (r.unit() - 0.5) * tiny;
     }
-    case Subnormal: return (r.unit() - 0.5) * 1e-160;   // products land subnormal
+    case Subnormal: return (r.unit() - 0.5) * sub;   // products land subnormal
     case NonFinite: {
         const unsigned long long u = r.next() % 50;
         if (u == 0) return std::numeric_limits<double>::infinity();
@@ -75,14 +113,6 @@ double gen(Rng& r, Data d) {
     }
     }
     return 0.0;
-}
-
-const char* dataName(Data d) {
-    switch (d) {
-    case Random: return "random"; case Cancel: return "cancel"; case Zeros: return "zeros";
-    case Subnormal: return "subnormal"; case NonFinite: return "nonfinite"; case Positive: return "positive";
-    }
-    return "?";
 }
 
 // The serial references.
@@ -102,29 +132,35 @@ const char* dataName(Data d) {
 // MEASURE how far the old per-cell loop sits from the tile (reported, not
 // gated).
 __attribute__((noinline))
-double plain_dot(const double* a, const double* b, size_t k) {
-    double __ps = 0;
+static T plain_dot(const T* a, const T* b, size_t k) {
+    T __ps = 0;
     for (size_t __pt = 0; __pt < k; __pt++) { __ps += a[__pt] * b[__pt]; }
     return __ps;
 }
 
 #ifdef BLADE_TEST_FMA_REF
 __attribute__((noinline))
-double serial_dot(const double* a, const double* b, size_t k) {
-    double __ps = 0;
+static T serial_dot(const T* a, const T* b, size_t k) {
+    T __ps = 0;
     for (size_t __pt = 0; __pt < k; __pt++) __ps = std::fma(a[__pt], b[__pt], __ps);
     return __ps;
 }
 #else
-double serial_dot(const double* a, const double* b, size_t k) { return plain_dot(a, b, k); }
+static T serial_dot(const T* a, const T* b, size_t k) { return plain_dot(a, b, k); }
 #endif
 
-long long g_plain_cells = 0, g_plain_diff = 0;
-double g_plain_maxrel = 0.0;
+// A signalling-NaN pattern of the element's width.
+static void put_guard(T& v) {
+    if (F32) { const unsigned g = 0x7FA1BEEFU; std::memcpy(&v, &g, sizeof(T)); }
+    else { const unsigned long long g = 0x7FF4DEADBEEF1234ULL; std::memcpy(&v, &g, sizeof(T)); }
+}
+static bool is_guard(const T& v) {
+    T g;
+    put_guard(g);
+    return std::memcmp(&v, &g, sizeof(T)) == 0;
+}
 
-const unsigned long long GUARD = 0x7FF4DEADBEEF1234ULL;   // a signalling-NaN pattern
-
-__attribute__((noinline)) double scaled(double v, int sk, double sc) {
+__attribute__((noinline)) static T scaled(T v, int sk, T sc) {
     return sk == 1 ? v / sc : sk == 2 ? v * sc : v;
 }
 
@@ -132,12 +168,12 @@ __attribute__((noinline)) double scaled(double v, int sk, double sc) {
 // order, never a bit); sk / sc = the kernel's scalar tail fused into the
 // last K block's store (the reference applies the same one operation to the
 // finished serial chain).
-bool run_case(size_t p, size_t k, size_t S, Data d, bool threaded, size_t kcMax,
-              unsigned long long seed, size_t G = 1, int sk = 0, double sc = 0.0) {
+static bool run_case(size_t p, size_t k, size_t S, Data d, bool threaded, size_t kcMax,
+              unsigned long long seed, size_t G = 1, int sk = 0, T sc = 0.0) {
     Rng r(seed * 1000003ULL + p * 131 + k * 7 + S);
     // X: p rows, each k samples, separately allocated (a row skeleton, as Blade's).
-    std::vector<std::vector<double>> rows(p, std::vector<double>(k + 1));
-    std::vector<double*> X(p + 1, nullptr);
+    std::vector<std::vector<T>> rows(p, std::vector<T>(k + 1));
+    std::vector<T*> X(p + 1, nullptr);
     for (size_t i = 0; i < p; i++) {
         for (size_t t = 0; t < k; t++) rows[i][t] = gen(r, d);
         X[i] = rows[i].data();
@@ -145,49 +181,49 @@ bool run_case(size_t p, size_t k, size_t S, Data d, bool threaded, size_t kcMax,
     // C: the packed triangle, left-justified rows, guard cells on both sides.
     const size_t cells = (p > S) ? (S ? p * (p - 1) / 2 : p * (p + 1) / 2) : 0;
     const size_t pad = 16;
-    std::vector<double> pool(cells + 2 * pad);
-    for (auto& v : pool) std::memcpy(&v, &GUARD, 8);
-    std::vector<double*> C(p + 1, nullptr);
+    std::vector<T> pool(cells + 2 * pad);
+    for (auto& v : pool) put_guard(v);
+    std::vector<T*> C(p + 1, nullptr);
     size_t off = 0;
     for (size_t i = 0; i + S < p; i++) { C[i] = pool.data() + pad + off; off += p - i - S; }
-    blade_pgemm::dsyrk_tri(p, k, X.data(), C.data(), S, threaded, kcMax, sk, sc, G, 0);
+    syrk(p, k, X.data(), C.data(), S, threaded, kcMax, sk, sc, G, 0);
     bool ok = true;
     // The LIVE-ACCUMULATOR edge kloops (edge = 1): the same stored bytes as
     // the full kloop's, guards included.
     {
-        std::vector<double> pool1(cells + 2 * pad);
-        for (auto& v : pool1) std::memcpy(&v, &GUARD, 8);
-        std::vector<double*> C1(p + 1, nullptr);
+        std::vector<T> pool1(cells + 2 * pad);
+        for (auto& v : pool1) put_guard(v);
+        std::vector<T*> C1(p + 1, nullptr);
         size_t off1 = 0;
         for (size_t i = 0; i + S < p; i++) { C1[i] = pool1.data() + pad + off1; off1 += p - i - S; }
-        blade_pgemm::dsyrk_tri(p, k, X.data(), C1.data(), S, threaded, kcMax, sk, sc, G, 1);
-        if (std::memcmp(pool.data(), pool1.data(), pool.size() * sizeof(double)) != 0) {
+        syrk(p, k, X.data(), C1.data(), S, threaded, kcMax, sk, sc, G, 1);
+        if (std::memcmp(pool.data(), pool1.data(), pool.size() * sizeof(T)) != 0) {
             std::printf("  edge=1: the pool differs from edge=0's\n");
             ok = false;
         }
     }
     for (size_t i = 0; i + S < p && ok; i++)
         for (size_t j = i + S; j < p; j++) {
-            const double want = scaled(serial_dot(X[i], X[j], k), sk, sc);
-            const double got = C[i][j - i - S];
-            const double plain = scaled(plain_dot(X[i], X[j], k), sk, sc);
+            const T want = scaled(serial_dot(X[i], X[j], k), sk, sc);
+            const T got = C[i][j - i - S];
+            const T plain = scaled(plain_dot(X[i], X[j], k), sk, sc);
             if (std::isfinite(plain) && std::isfinite(got)) {
                 g_plain_cells++;
-                if (std::memcmp(&plain, &got, 8) != 0) {
+                if (std::memcmp(&plain, &got, sizeof(T)) != 0) {
                     g_plain_diff++;
                     const double den = std::fabs(plain) > 0 ? std::fabs(plain) : 1.0;
                     const double rel = std::fabs(plain - got) / den;
                     if (d != Cancel && rel > g_plain_maxrel) g_plain_maxrel = rel;
                 }
             }
-            if (std::memcmp(&want, &got, 8) != 0) {
+            if (std::memcmp(&want, &got, sizeof(T)) != 0) {
                 std::printf("  cell (%zu, %zu): want %a got %a\n", i, j, want, got);
                 ok = false;
                 break;
             }
         }
     for (size_t g = 0; g < pad; g++) {
-        if (std::memcmp(&pool[g], &GUARD, 8) != 0 || std::memcmp(&pool[pad + cells + g], &GUARD, 8) != 0) {
+        if (!is_guard(pool[g]) || !is_guard(pool[pad + cells + g])) {
             std::printf("  guard cell %zu overwritten\n", g);
             ok = false;
             break;
@@ -205,19 +241,19 @@ bool run_case(size_t p, size_t k, size_t S, Data d, bool threaded, size_t kcMax,
 // nested_array_utilities.hpp) so the tile is checked against the exact code it
 // replaced: gated under =off, measured under =fast (where g++ may fuse the
 // jam's and the tile's steps differently, exactly as for the plain loop).
-inline double conj_scalar(double x) { return x; }
+static inline T conj_scalar(T x) { return x; }
 
 __attribute__((noinline))
-void gram_jam_ref(size_t m, size_t n, double* const* A, double* const* G) {
+static void gram_jam_ref(size_t m, size_t n, T* const* A, T* const* G) {
     const size_t triR = 6;
     for (size_t gi = 0; gi < m; gi++) {
-        const double* growi = &A[gi][0];
+        const T* growi = &A[gi][0];
         const size_t gspan = m - gi;
         size_t gjr = 0;
         for (; gjr + triR <= gspan; gjr += triR) {
-            const double* gj[6];
+            const T* gj[6];
             for (size_t r = 0; r < 6; r++) gj[r] = &A[gi + gjr + r][0];
-            double a0 = double(), a1 = double(), a2 = double(), a3 = double(), a4 = double(), a5 = double();
+            T a0 = T(), a1 = T(), a2 = T(), a3 = T(), a4 = T(), a5 = T();
             for (size_t gk = 0; gk < n; gk++) {
                 a0 += growi[gk] * conj_scalar(gj[0][gk]);
                 a1 += growi[gk] * conj_scalar(gj[1][gk]);
@@ -230,56 +266,54 @@ void gram_jam_ref(size_t m, size_t n, double* const* A, double* const* G) {
             G[gi][gjr + 3] = a3; G[gi][gjr + 4] = a4; G[gi][gjr + 5] = a5;
         }
         for (; gjr < gspan; gjr++) {
-            const double* growj = &A[gi + gjr][0];
-            double gacc = double();
+            const T* growj = &A[gi + gjr][0];
+            T gacc = T();
             for (size_t gk = 0; gk < n; gk++) gacc += growi[gk] * conj_scalar(growj[gk]);
             G[gi][gjr] = gacc;
         }
     }
 }
 
-long long g_jam_cells = 0, g_jam_diff = 0;
-
 // One gram(A, A) node shape: the call exactly as the node emits it
 // (`dsyrk_tri(m, n, A.data, G.data, 0, threaded, 336)`), every packed cell
 // against the serial chain (gated) and against the jam it replaced (gated
 // under =off).
-bool run_gram_case(size_t m, size_t n, Data d, bool threaded, unsigned long long seed, size_t G = 1) {
+static bool run_gram_case(size_t m, size_t n, Data d, bool threaded, unsigned long long seed, size_t G = 1) {
     Rng r(seed * 7919ULL + m * 31 + n);
-    std::vector<double> pool(m * n + 1);                  // a dense, contiguous pool, as allocate<> builds
-    std::vector<double*> A(m + 1, nullptr);
+    std::vector<T> pool(m * n + 1);                  // a dense, contiguous pool, as allocate<> builds
+    std::vector<T*> A(m + 1, nullptr);
     for (size_t i = 0; i < m; i++) {
         A[i] = pool.data() + i * n;
         for (size_t t = 0; t < n; t++) A[i][t] = gen(r, d);
     }
     const size_t cells = m * (m + 1) / 2;
-    std::vector<double> gt(cells + 1), gj(cells + 1);
-    std::vector<double*> Gt(m + 1, nullptr), Gj(m + 1, nullptr);
+    std::vector<T> gt(cells + 1), gj(cells + 1);
+    std::vector<T*> Gt(m + 1, nullptr), Gj(m + 1, nullptr);
     size_t off = 0;
     for (size_t i = 0; i < m; i++) { Gt[i] = gt.data() + off; Gj[i] = gj.data() + off; off += m - i; }
-    blade_pgemm::dsyrk_tri(m, n, A.data(), Gt.data(), 0, threaded, 336, 0, 0.0, G, 1);   // the node's default edge
+    syrk(m, n, A.data(), Gt.data(), 0, threaded, 336, 0, 0.0, G, 1);   // the node's default edge
     gram_jam_ref(m, n, A.data(), Gj.data());
     bool ok = true;
     {
-        std::vector<double> g0(cells + 1);
-        std::vector<double*> G0(m + 1, nullptr);
+        std::vector<T> g0(cells + 1);
+        std::vector<T*> G0(m + 1, nullptr);
         size_t o0 = 0;
         for (size_t i = 0; i < m; i++) { G0[i] = g0.data() + o0; o0 += m - i; }
-        blade_pgemm::dsyrk_tri(m, n, A.data(), G0.data(), 0, threaded, 336, 0, 0.0, G, 0);
-        if (std::memcmp(g0.data(), gt.data(), cells * sizeof(double)) != 0) {
+        syrk(m, n, A.data(), G0.data(), 0, threaded, 336, 0, 0.0, G, 0);
+        if (std::memcmp(g0.data(), gt.data(), cells * sizeof(T)) != 0) {
             std::printf("  gram node: edge=1 differs from edge=0\n");
             ok = false;
         }
     }
     for (size_t i = 0; i < m && ok; i++)
         for (size_t jr = 0; jr < m - i; jr++) {
-            const double got = Gt[i][jr];
-            const double want = serial_dot(A[i], A[i + jr], n);
-            const double jam = Gj[i][jr];
+            const T got = Gt[i][jr];
+            const T want = serial_dot(A[i], A[i + jr], n);
+            const T jam = Gj[i][jr];
             g_jam_cells++;
-            const bool jamSame = std::memcmp(&jam, &got, 8) == 0;
+            const bool jamSame = std::memcmp(&jam, &got, sizeof(T)) == 0;
             if (!jamSame) g_jam_diff++;
-            if (std::memcmp(&want, &got, 8) != 0) {
+            if (std::memcmp(&want, &got, sizeof(T)) != 0) {
                 std::printf("  gram cell (%zu, %zu): chain %a tile %a\n", i, i + jr, want, got);
                 ok = false;
                 break;
@@ -296,16 +330,16 @@ bool run_gram_case(size_t m, size_t n, Data d, bool threaded, unsigned long long
 }
 
 // ---- the EDGE TILE directly (blade_tiles.h blade_tri_tile_edge) -------------
-// Every (mr = 1..6, nr = 1..8, S) explicitly -- nr = 1..4 is the LEFT-ONLY
-// family the live kloop must not drop (review D3b objection 6) -- at every
-// diagonal offset d = j0 - i0 in [-9, 9] (wholly below, straddling, wholly
-// above), first block and reloaded partial, with and without the tail:
+// Every (mr = 1..MR, nr = 1..NR, S) of this build's tile shape explicitly --
+// nr <= VL is the LEFT-ONLY family the live kloop must not drop (review D3b
+// objection 6) -- at every diagonal offset d = j0 - i0 in [-NR - 1, NR + 1]
+// (wholly below, straddling, wholly above), first block and reloaded partial, with and without the tail:
 //   - blade_tri_live_rows must equal the brute-force count of leading rows
-//     with a real lane in each half (and those rows must be a prefix);
+//     with a real lane in each vector (and those rows must be a prefix);
 //   - edge = 1 must store exactly edge = 0's bytes, and touch nothing else;
 //   - every real lane must be the serial chain from its seed (+0.0, or the
 //     reloaded partial) in this build's contraction mode, then the tail.
-double chain_step(double acc, double a, double b) {
+static T chain_step(T acc, T a, T b) {
 #ifdef BLADE_TEST_FMA_REF
     return std::fma(a, b, acc);
 #else
@@ -313,49 +347,50 @@ double chain_step(double acc, double a, double b) {
 #endif
 }
 
-bool run_edge_core(size_t mr, size_t nr, size_t S, unsigned long long seed) {
-    const size_t W = 40, i0 = 16;
+static bool run_edge_core(size_t mr, size_t nr, size_t S, unsigned long long seed) {
+    const size_t W = 128, i0 = 64;
     Rng r(seed * 7919ULL + mr * 131 + nr * 17 + S);
     bool ok = true;
-    for (long d = -9; d <= 9 && ok; d++)
+    const long D = (long)NR + 1;
+    for (long d = -D; d <= D && ok; d++)
         for (int first : {1, 0})
             for (int sk : {0, 1})
                 for (size_t kc : {1u, 7u}) {
                     const size_t j0 = (size_t)((long)i0 + d);
-                    // brute-force live rows per half vs the header's count
-                    for (size_t h = 0; h < 2; h++) {
+                    // brute-force live rows per vector vs the header's count
+                    for (size_t h = 0; h < BLADE_TILE_NV; h++) {
                         size_t L = 0;
                         bool prefix = true;
                         for (size_t rr = 0; rr < mr; rr++) {
                             bool live = false;
-                            for (size_t q = 4 * h; q < 4 * h + 4 && q < nr; q++)
+                            for (size_t q = VL * h; q < VL * (h + 1) && q < nr; q++)
                                 if (j0 + q >= i0 + rr + S) live = true;
                             if (live) { if (L != rr) prefix = false; L = rr + 1; }
                         }
-                        const size_t got = blade_tri_live_rows(i0, j0, mr, nr, S, h);
+                        const size_t got = blade_tri_live_rows(i0, j0, mr, nr, S, h, VL);
                         if (!prefix || got != L) {
                             std::printf("  live rows mr=%zu nr=%zu S=%zu d=%ld h=%zu: header %zu, brute force %zu%s\n",
                                         mr, nr, S, d, h, got, L, prefix ? "" : " (not a prefix)");
                             ok = false;
                         }
                     }
-                    std::vector<double> ap(kc * BLADE_TILE_MR + 1), bp(kc * BLADE_TILE_NR + 1);
+                    std::vector<T> ap(kc * BLADE_TILE_MR + 1), bp(kc * NR + 1);
                     for (size_t s = 0; s < kc; s++) {
                         for (size_t q = 0; q < BLADE_TILE_MR; q++) ap[s * BLADE_TILE_MR + q] = q < mr ? gen(r, Cancel) : 0.0;
-                        for (size_t q = 0; q < BLADE_TILE_NR; q++) bp[s * BLADE_TILE_NR + q] = q < nr ? gen(r, Cancel) : 0.0;
+                        for (size_t q = 0; q < NR; q++) bp[s * NR + q] = q < nr ? gen(r, Cancel) : 0.0;
                     }
-                    std::vector<double> init(BLADE_TILE_MR * W);
+                    std::vector<T> init(BLADE_TILE_MR * W);
                     for (auto& v : init) v = gen(r, Random);
-                    std::vector<double> rows0 = init, rows1 = init;
-                    double* c0[BLADE_TILE_MR];
-                    double* c1[BLADE_TILE_MR];
+                    std::vector<T> rows0 = init, rows1 = init;
+                    T* c0[BLADE_TILE_MR];
+                    T* c1[BLADE_TILE_MR];
                     for (size_t rr = 0; rr < BLADE_TILE_MR; rr++) {
                         c0[rr] = rr < mr ? rows0.data() + rr * W : nullptr;
                         c1[rr] = rr < mr ? rows1.data() + rr * W : nullptr;
                     }
                     blade_tri_tile_edge(kc, ap.data(), bp.data(), c0, i0, j0, mr, nr, S, first, sk, 3.0, 0);
                     blade_tri_tile_edge(kc, ap.data(), bp.data(), c1, i0, j0, mr, nr, S, first, sk, 3.0, 1);
-                    if (std::memcmp(rows0.data(), rows1.data(), rows0.size() * sizeof(double)) != 0) {
+                    if (std::memcmp(rows0.data(), rows1.data(), rows0.size() * sizeof(T)) != 0) {
                         std::printf("  edge core mr=%zu nr=%zu S=%zu d=%ld first=%d sk=%d kc=%zu: edge=1 differs from edge=0\n",
                                     mr, nr, S, d, first, sk, kc);
                         ok = false;
@@ -364,11 +399,11 @@ bool run_edge_core(size_t mr, size_t nr, size_t S, unsigned long long seed) {
                         for (size_t q = 0; q < nr; q++) {
                             if (j0 + q < i0 + rr + S) continue;     // not a real lane
                             const size_t at = rr * W + (j0 + q - (i0 + rr) - S);
-                            double acc = first ? 0.0 : init[at];
+                            T acc = first ? 0.0 : init[at];
                             for (size_t s = 0; s < kc; s++)
-                                acc = chain_step(acc, ap[s * BLADE_TILE_MR + rr], bp[s * BLADE_TILE_NR + q]);
-                            const double want = scaled(acc, sk, 3.0);
-                            if (std::memcmp(&want, &rows1[at], 8) != 0) {
+                                acc = chain_step(acc, ap[s * BLADE_TILE_MR + rr], bp[s * NR + q]);
+                            const T want = scaled(acc, sk, 3.0);
+                            if (std::memcmp(&want, &rows1[at], sizeof(T)) != 0) {
                                 std::printf("  edge core mr=%zu nr=%zu S=%zu d=%ld first=%d sk=%d kc=%zu lane (%zu, %zu): want %a got %a\n",
                                             mr, nr, S, d, first, sk, kc, rr, q, want, rows1[at]);
                                 ok = false;
@@ -379,34 +414,65 @@ bool run_edge_core(size_t mr, size_t nr, size_t S, unsigned long long seed) {
     return ok;
 }
 
-std::string caseName(size_t p, size_t k, size_t S, Data d, bool th, size_t kcMax, size_t G, int sk, double sc) {
+// ---- the RECTANGULAR products (?gemm_nn: matmul; ?gemm_nt: gram(A, B)) ------
+// One driver, two ways to pack B. Every cell against the serial chain in this
+// build's contraction mode, guard cells around the output untouched.
+static bool run_gemm_case(size_t m, size_t k, size_t n, bool transB, Data d, bool threaded, unsigned long long seed) {
+    Rng r(seed * 6151ULL + m * 257 + k * 31 + n);
+    const size_t br = transB ? n : k, bc = transB ? k : n, pad = 32;
+    std::vector<T> ap(m * k + 1), bp(br * bc + 1), cp(m * n + 2 * pad);
+    for (size_t i = 0; i < m * k; i++) ap[i] = gen(r, d);
+    for (size_t i = 0; i < br * bc; i++) bp[i] = gen(r, d);
+    for (auto& v : cp) put_guard(v);
+    std::vector<T*> A(m + 1, nullptr), B(br + 1, nullptr), C(m + 1, nullptr);
+    for (size_t i = 0; i < m; i++) { A[i] = ap.data() + i * k; C[i] = cp.data() + pad + i * n; }
+    for (size_t i = 0; i < br; i++) B[i] = bp.data() + i * bc;
+    gemm(transB, m, k, n, A.data(), B.data(), C.data(), threaded);
+    std::vector<T> col(k + 1);
+    for (size_t j = 0; j < n; j++) {
+        for (size_t t = 0; t < k; t++) col[t] = transB ? B[j][t] : B[t][j];
+        for (size_t i = 0; i < m; i++) {
+            const T want = serial_dot(A[i], col.data(), k), got = C[i][j];
+            if (std::memcmp(&want, &got, sizeof(T)) != 0) {
+                std::printf("  %s cell (%zu, %zu): want %a got %a\n", transB ? "gram" : "matmul", i, j, want, got);
+                return false;
+            }
+        }
+    }
+    for (size_t g = 0; g < pad; g++)
+        if (!is_guard(cp[g]) || !is_guard(cp[pad + m * n + g])) {
+            std::printf("  guard cell %zu overwritten\n", g);
+            return false;
+        }
+    return true;
+}
+
+static std::string caseName(size_t p, size_t k, size_t S, Data d, bool th, size_t kcMax, size_t G, int sk, T sc) {
     char buf[200];
-    std::snprintf(buf, sizeof buf, "p=%zu k=%zu S=%zu %s %s kc<=%zu G=%zu scale=%d/%g", p, k, S, dataName(d),
-                  th ? "threaded" : "serial", kcMax, G, sk, sc);
+    std::snprintf(buf, sizeof buf, "%s p=%zu k=%zu S=%zu %s %s kc<=%zu G=%zu scale=%d/%g", F32 ? "f32" : "f64", p, k, S, dataName(d),
+                  th ? "threaded" : "serial", kcMax, G, sk, (double)sc);
     return buf;
 }
 
-void sweep(size_t p, size_t k, size_t S, Data d, bool th, size_t kcMax, unsigned long long seed) {
+static void sweep(size_t p, size_t k, size_t S, Data d, bool th, size_t kcMax, unsigned long long seed) {
     check(run_case(p, k, S, d, th, kcMax, seed), caseName(p, k, S, d, th, kcMax, 1, 0, 0.0));
 }
 
-void sweepG(size_t p, size_t k, size_t S, Data d, bool th, size_t kcMax, unsigned long long seed, size_t G,
-            int sk, double sc) {
+static void sweepG(size_t p, size_t k, size_t S, Data d, bool th, size_t kcMax, unsigned long long seed, size_t G,
+            int sk, T sc) {
     check(run_case(p, k, S, d, th, kcMax, seed, G, sk, sc), caseName(p, k, S, d, th, kcMax, G, sk, sc));
 }
 
-}  // namespace
-
-int main() {
+static void run() {
     const size_t KC = blade_pgemm::TRI_KC_MAX;
-    // E. The edge tile directly, every (mr, nr, S) -- nr = 1..4 pinned
+    // E. The edge tile directly, every (mr, nr, S) -- nr <= VL pinned
     //    explicitly (the left-only family) -- edge kloop 1 vs 0 vs the chain.
     for (size_t S = 0; S <= 1; S++)
-        for (size_t mr = 1; mr <= 6; mr++)
-            for (size_t nr = 1; nr <= 8; nr++) {
+        for (size_t mr = 1; mr <= BLADE_TILE_MR; mr++)
+            for (size_t nr = 1; nr <= NR; nr++) {
                 char buf[96];
-                std::snprintf(buf, sizeof buf, "edge core mr=%zu nr=%zu S=%zu (live kloop vs full vs chain)", mr, nr, S);
-                check(run_edge_core(mr, nr, S, 50 + mr * 8 + nr), buf);
+                std::snprintf(buf, sizeof buf, "%s edge core mr=%zu nr=%zu S=%zu (live kloop vs full vs chain)", F32 ? "f32" : "f64", mr, nr, S);
+                check(run_edge_core(mr, nr, S, 50 + mr * 32 + nr), buf);
             }
     // E2. The driver over every p mod 8 / p mod 6 at small p with K blocks
     //     (every run_case also compares edge 1 against edge 0).
@@ -496,12 +562,41 @@ int main() {
                 for (bool th : {false, true})
                     for (size_t G : {1u, 4u}) {
                         char buf[128];
-                        std::snprintf(buf, sizeof buf, "gram node m=%zu n=%zu %s %s G=%zu", g.m, g.n, dataName(d),
+                        std::snprintf(buf, sizeof buf, "%s gram node m=%zu n=%zu %s %s G=%zu", F32 ? "f32" : "f64", g.m, g.n, dataName(d),
                                       th ? "threaded" : "serial", G);
                         check(run_gram_case(g.m, g.n, d, th, seed++, G), buf);
                     }
             }
     }
+    // 8. The rectangular products: every m mod MR and n mod NR, K blocks past
+    //    the cap, a second column block, the empty sum, every data class.
+    {
+        const size_t KG = blade_pgemm::Tile<T>::KC, NG = blade_pgemm::Tile<T>::NC;
+        unsigned long long seed = 500;
+        auto go = [&](size_t m, size_t k, size_t n, Data d, bool th) {
+            for (bool transB : {false, true}) {
+                char buf[128];
+                std::snprintf(buf, sizeof buf, "%s %s m=%zu k=%zu n=%zu %s %s", F32 ? "f32" : "f64", transB ? "gram(A, B)" : "matmul",
+                              m, k, n, dataName(d), th ? "threaded" : "serial");
+                check(run_gemm_case(m, k, n, transB, d, th, seed++), buf);
+            }
+        };
+        for (size_t m = 1; m <= 17; m++) for (size_t n = 1; n <= 2 * NR + 1; n++) go(m, 5, n, Cancel, false);
+        for (size_t k : {(size_t)0, (size_t)1, KG - 1, KG, KG + 1, 2 * KG + 3}) go(13, k, NR + 3, Cancel, false);
+        for (Data d : {Random, Zeros, Subnormal, NonFinite, Positive}) { go(19, 23, 29, d, false); go(7, KG + 9, 30, d, false); }
+        go(97, 31, 61, Random, false);
+        go(9, 3, NG + 5, Random, false);
+        for (size_t m : {7u, 101u, 211u}) go(m, 300, 97, Cancel, true);
+    }
+}
+
+};  // struct Suite
+
+}  // namespace
+
+int main() {
+    Suite<double>::run();
+    Suite<float>::run();
     std::printf("gram node: tile vs the triangular gram jam it replaced: %lld of %lld cells differ in bits%s\n",
                 g_jam_diff, g_jam_cells,
 #ifdef BLADE_TEST_FMA_REF

@@ -1,0 +1,8 @@
+// TEST: A Row Stage Over An Uncomputed Guard (rejects)
+// ERROR: BL4022
+// Gap G671 makes a stage that returns an array for a cell the row map; over an
+// uncomputed guard the law is unchanged (the rows would be zeros where the guard
+// is false), so it is refused as a tuple-valued one is (235).
+let a: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let g = guard(true, a)
+let bad = (lambda(x: Float64) -> [x, x + 1.0]) <$> g |> compute

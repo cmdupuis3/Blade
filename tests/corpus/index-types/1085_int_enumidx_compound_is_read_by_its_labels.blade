@@ -1,0 +1,26 @@
+// TEST: A Compound Array Over An Integer EnumIdx Is Read By Its Labels
+// Gap G753: the coordinate was used as a position, so `B(2)` answered 40, and a
+// range over the compound handed its kernel positions, which `v(r)` then looked
+// up as labels. v(2) is 10, v(0) 20, v(1) 40.
+type R = EnumIdx<[2, 0, 1]>
+let v: Array<Int64 like R> = [10, 20, 40]
+let m = mask(v, lambda(x) -> x > 10)
+let B = compound(v, mask(v, lambda(x) -> x > 0))
+let b2 = B(2)
+// EXPECT: b2 = 10
+let q = 1
+let b1 = B(q)
+// EXPECT: b1 = 40
+let r0: Nat<R> = 0
+let b0 = B(r0)
+// EXPECT: b0 = 20
+let by_label = method_for(range<R>) <@> lambda(r) -> B(r) |> compute
+// EXPECT: by_label = [10, 20, 40]
+let kept = method_for(range<CompoundIdx<m>>) <@> lambda(r) -> v(r) |> compute
+// EXPECT: kept = [20, 40]
+let labels = method_for(range<CompoundIdx<m>>) <@> lambda(r) -> r |> compute
+// EXPECT: labels = [0, 1]
+let computed = method_for(range<CompoundIdx<m>>) <@> lambda(r) -> r * 100 + v(r) |> compute
+// EXPECT: computed = [20, 140]
+let declared = method_for(range<CompoundIdx<m>>) <@> lambda(n: Int64) -> n + 7 |> compute
+// EXPECT: declared = [7, 8]

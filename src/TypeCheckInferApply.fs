@@ -944,18 +944,11 @@ and packSpine (env: TypeEnv) (operands: TypedExpr list) : TypedExpr list =
 /// The cell is what the map `method_for(c) <@> f` types it (G651): a tuple, a
 /// struct and an index value are cells as a number is, and a number carries the
 /// unit f's body computes from the cell's (stageCellUnits). A stage that hands
-/// back an ARRAY per cell would need the row map's extra axes, which no lane
-/// builds for a stage: refused, naming the map that has them.
+/// back an ARRAY per cell has the row map's extra axes: it is typed as that map
+/// (TypeCheckInfer.inferStageOver, gap G671), and what reaches here is one whose
+/// function is no kernel a map takes, refused.
 and functorMapOutputType (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : TypeResult<IRType> =
-    (match env.Shared.Subst.Resolve tF.Type, env.Shared.Subst.Resolve tC.Type with
-     | FuncElem ([ p ], _), ArrayElem arr ->
-         (match env.Shared.Subst.Resolve p with
-          | IRTInfer _ -> unify env.Shared.Subst p arr.ElemType |> ignore
-          | _ -> ())
-     | _ -> ())
-    // (F2: the wrapper's field reads / tuple projections of its now-known
-    // parameter take their types before its return is read)
-    settleOpenProjections env tF
+    meetStageCell env tF tC
     match env.Shared.Subst.Resolve tF.Type, env.Shared.Subst.Resolve tC.Type with
     | FuncElem (_, retTy), ArrayElem arr ->
         match env.Shared.Subst.Resolve retTy with
@@ -976,38 +969,43 @@ and functorMapOutputType (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : TypeRe
                     | _ -> r
                 mkArrayLike { arr with ElemType = cell })
         | ArrayElem _ ->
-            Error (BuiltinArgErr "`f <$> c` maps each cell of c to one cell, and this f returns an array for a cell. Write the map, `method_for(c) <@> f`, whose result has the array's axes after c's")
+            Error (BuiltinArgErr "`f <$> c` with an f that returns an array for a cell is the map `method_for(c) <@> f`, whose result has the array's axes after c's. A map's kernel is a lambda or a named function, and this f is neither: write a function that applies it, and use that one")
         | r -> Ok r
     | FuncElem (_, retTy), _ -> Ok retTy
     | _ -> Ok tC.Type  // fallback: preserve computation type
 
+/// A stage's parameter still open takes c's cell.
+and meetStageCell (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : unit =
+    (match env.Shared.Subst.Resolve tF.Type, env.Shared.Subst.Resolve tC.Type with
+     | FuncElem ([ p ], _), ArrayElem arr ->
+         (match env.Shared.Subst.Resolve p with
+          | IRTInfer _ -> unify env.Shared.Subst p arr.ElemType |> ignore
+          | _ -> ())
+         notePinnedParamUnits env (resolveTypedExprDeep env tF) [ arr.ElemType ]
+     | _ -> ())
+    // (F2: the wrapper's field reads / tuple projections of its now-known
+    // parameter take their types before its return is read)
+    settleOpenProjections env tF
+
+/// Does the stage f hand back an ARRAY for a cell of the array c?
+and stageReturnsRow (env: TypeEnv) (tF: TypedExpr) (tC: TypedExpr) : bool =
+    match env.Shared.Subst.Resolve tF.Type, env.Shared.Subst.Resolve tC.Type with
+    | FuncElem ([ _ ], _), ArrayElem _ ->
+        meetStageCell env tF tC
+        (match env.Shared.Subst.Resolve tF.Type with
+         | FuncElem (_, retTy) -> (match env.Shared.Subst.Resolve retTy with ArrayElem _ -> true | _ -> false)
+         | _ -> false)
+    | _ -> false
+
 /// The unit of the cells a `<$>` stage yields, computed from its BODY as a map
-/// kernel's is (kernelBodyUnits; G651): the body was typed while its parameter
-/// was open, so the units its type carries may be the cell's own where the body
-/// squares it. Some u: what the walk computed (u = None, no claim, is a bare
-/// number, as for the kernel); None: the stage is a declared function of concrete
-/// types, whose signature carries its unit. The parts of a composition `f >> g`
-/// are walked in order, g's parameter at the unit f's cells have. An operation
-/// the units forbid is the map's error.
+/// kernel's is (G651): the body was typed while its parameter was open, so the
+/// units its type carries may be the cell's own where the body squares it. The
+/// answer is stageBodyUnits'; a stage inside a kernel body whose parameters are
+/// still open is walked again by that kernel's second pass (nestedStageElemUnits).
 and stageCellUnits (env: TypeEnv) (tF: TypedExpr) : TypeResult<UnitSig option option> =
     let subst = env.Shared.Subst
-    let rec walk (paramUnits: UnitSig option) (stage: TypedExpr) : TypeResult<UnitSig option option> =
-        let resolved = resolveTypedExprDeep env stage
-        match resolved.Kind with
-        | TExprLambda { Params = [ p ]; Body = body } ->
-            let bound = if paramUnits.IsSome then Map.ofList [ (p.VarId, paramUnits) ] else Map.empty
-            kernelBodyUnits env bound body |> Result.map Some
-        | TExprCompose (OpCompose, f, g) ->
-            walk paramUnits f |> Result.bind (fun first ->
-                let handed =
-                    match first, subst.Resolve f.Type with
-                    | Some u, _ -> u
-                    | None, FuncElem (_, r) -> IR.getUnits (subst.Resolve r)
-                    | None, _ -> None
-                walk handed g)
-        | _ -> Ok None
     match subst.Resolve tF.Type with
-    | FuncElem ([ p ], _) -> walk (IR.getUnits (subst.Resolve p)) tF
+    | FuncElem ([ p ], _) -> stageBodyUnits env Map.empty (IR.getUnits (subst.Resolve p) |> Option.map Some) tF
     | _ -> Ok None
 
 /// A parameter whose type is a WRITTEN TUPLE meets the cell its operand hands
@@ -1222,7 +1220,7 @@ and inferApplyMethodForZero (env: TypeEnv) (mfInfo: TypedMethodForInfo) (tLeft: 
     let nArrays = mfInfo.Arrays.Length
     let params_ = List.init nArrays (fun i ->
         let pid = env.Shared.Builder.FreshId()
-        { Name = $"__z{i}"; Type = paramTy; Index = i; VarId = pid; Default = None; NameSpan = noSpan })
+        { Name = $"__z{i}"; Type = paramTy; Index = i; VarId = pid; Default = None; Stated = []; NameSpan = noSpan })
     let lambdaInfo : TypedLambdaInfo = {
         Params = params_
         Body = mkTyped zeroLit paramTy
@@ -1563,12 +1561,16 @@ and buildApplyInfo (env: TypeEnv)
                             | IRTTuple ts when ts.Length = w -> ts
                             | _ -> List.init w (fun _ -> env.Shared.Subst.Fresh())
                         let subs =
-                            elemTys |> List.map (fun ty ->
+                            elemTys |> List.mapi (fun i ty ->
                                 let sp : TypedParam =
                                     { Name = $"__tp{uid}_{p.Name}_{nextIdx}"
                                       Type = ty; Index = nextIdx
                                       VarId = env.Shared.Builder.FreshId()
-                                      Default = None; NameSpan = p.NameSpan }
+                                      Default = None; NameSpan = p.NameSpan
+                                      Stated = p.Stated |> List.choose (fun s ->
+                                                   match s.Path with
+                                                   | j :: rest when j = i -> Some { s with Path = rest }
+                                                   | _ -> None) }
                                 nextIdx <- nextIdx + 1
                                 sp)
                         wraps <- wraps @ [(p, subs)]
@@ -3101,6 +3103,7 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
                               widthDesc steer))
 
     do! kernelParamUnifyResult
+    let _ = schemaRows |> Option.iter (notePinnedParamUnits env (mkTyped (TExprLambda lambdaInfo) IRTUnit))
     // THE CLAIM CHECK, rows as rows (kernelClaimCheck): the kernel's input
     // ranks are known and its parameters unified with the rows, so a row
     // parameter is sampled as a small array of its rank (Deduce.checkSwapLaw)
@@ -3618,6 +3621,26 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
     return applied
 }
 
+/// Is `vid` -- the open type of this kernel's value -- the type of an
+/// unannotated parameter of a lambda AROUND the kernel, and does the value read
+/// none of the kernel's own parameters? (A value over both, `lambda(j) -> i + j`,
+/// takes the left operand's variable while both are open: it says nothing of
+/// where the value comes from, and keeps the operand's element. A condition
+/// chooses a value and is no part of it.)
+and returnsEnclosingParam (env: TypeEnv) (lambdaInfo: TypedLambdaInfo) (vid: int) : bool =
+    let own = lambdaInfo.Params |> List.map (_.VarId) |> Set.ofList
+    // (any reference outside an `if` condition answers "reads it", which is the operand's element, as before)
+    let rec readsOwn (e: TypedExpr) : bool =
+        match e.Kind with
+        | TExprVar (_, v, _) -> own.Contains v
+        | TExprIf (_, a, b) -> readsOwn a || readsOwn b
+        | _ -> typedExprChildren e |> List.exists readsOwn
+    env.LambdaParamVars |> List.exists (List.exists (fun p ->
+        match IR.stripUnits (env.Shared.Subst.Resolve (IRTInfer p)) with
+        | IRTInfer v -> v = vid
+        | _ -> false))
+    && not (readsOwn lambdaInfo.Body)
+
 and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: ApplyGroups) (kernelShape: ApplyKernelShape) (paramIds: Set<IRId>) : TypeResult<TypedExpr> = typed {
     let { ApplyOperands.Arrays = arrays; ApplyOperands.Identities = identities
           ApplyOperands.ArrayTypes = arrayTypes; ApplyOperands.SharedIndexTypes = sharedIndexTypes
@@ -3966,6 +3989,12 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         // Only MARKED vars are kept: an ordinary unconstrained var is
         // monomorphic by construction and still takes the fallback.
         | IRTInfer vid when env.Shared.Subst.IsPolymorphicId vid -> resolved
+        // The same for an ENCLOSING LAMBDA'S parameter (gap G566): the value of
+        // `method_for(range<I>) <@> lambda(i) -> v` inside `lambda(v) -> ..` is
+        // v's, whose type the outer application decides later. The fallback
+        // typed it as the loop index of `range<I>`, and v beside it was refused
+        // as an index value beside a Float64 (BL3020).
+        | IRTInfer vid when returnsEnclosingParam env lambdaInfo vid -> resolved
         // The kernel's value is a halo window read (`lambda(w) -> w(1)`) that
         // was typed while its window was open and is not settled yet
         // (dischargeArrowApp): over an EnumIdx its cells are the neighbour's
@@ -3977,6 +4006,10 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         // operand's EnumIdx, whose values are held as positions.
         | IRTIdxTagged (inner, IRefAny) when arrayTypes |> List.exists (feedsEnumKeys env) ->
             env.Shared.Subst.Resolve inner
+        // An index or a label of a named type is its own type's, whatever axis
+        // is walked: over `range<M, N>` the fallback below typed M's value as
+        // N's (gap G992).
+        | IRTIdxTagged (_, IRefNamed tag) when not (tag.StartsWith haloWinTagPrefix) -> resolved
         | _ ->
             // Fall back to common element type of input arrays when the
             // return type is unresolved (IRTInfer) or has no
@@ -4412,6 +4445,7 @@ and buildApplyResult (env: TypeEnv) (applyOps: ApplyOperands) (kernelShape: Appl
         HasReynolds = isReynolds; OutputType = outputType
         IsCoIteration = isCoIter  // derived: non-empty co-iterated records
         IsComposeApply = false
+        IsRowStage = false
     }
     return mkTyped (TExprApply info) outputType
 }

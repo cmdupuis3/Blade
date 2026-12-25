@@ -105,6 +105,32 @@ module private Ucrt =
     // Only for the mingw-w64 catanh port below (its log1p call binds here).
     [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern double log1p(double x)
 
+/// A C `double _Complex`: two doubles in sequence, which the x86-64 (System V)
+/// and ARM64 calling conventions pass and return exactly as they do the C type.
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type private C99Complex =
+    val Re: float
+    val Im: float
+    new (re, im) = { Re = re; Im = im }
+
+/// The platform library's complex functions: glibc's and libSystem's, the ones
+/// blade_libm's complex overloads bind by name. Never called on Windows, where
+/// the compiled program does not take them from ucrtbase (see mingwCatanh).
+module private CLibm =
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex cexp(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex clog(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex csqrt(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex csin(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex ccos(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex ctan(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex csinh(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex ccosh(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex ctanh(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex casin(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex cacos(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex catan(C99Complex z)
+    [<DllImport(LibmLibrary, CallingConvention=CallingConvention.Cdecl)>] extern C99Complex cpow(C99Complex z, C99Complex w)
+
 /// Per-intrinsic backend. `Managed` = .NET Math.* (exact/correctly-rounded and
 /// identical to ucrt for these; cheaper, no marshalling). `Ucrt` = the
 /// platform libm P/Invoke (provably what g++ calls -- ucrtbase.dll on Windows,
@@ -658,10 +684,9 @@ exception NumericsUnsupported of string
 // ucrtbase functions through `Ucrt` -- bit-identical by construction, and
 // pinned by a hex battery against g++ plus intrinsics/015, 022 and 023.
 //
-// Every other OS keeps the earlier behavior: best-effort textbook forms for
-// exp/log/sqrt and `^` (NOT bit-verified), and a loud decline for the rest --
-// glibc/libSystem complex functions are different algorithms, and
-// bit-identity is a per-platform claim.
+// On Linux and macOS the compiled side takes the thirteen functions from the
+// system's own shared math library, so this side calls the same functions of
+// the same library (CLibm, above): nothing is ported and nothing can differ.
 
 /// mingw-w64 `catanh` (libmingwex, ucrt64), transcribed from its object code.
 /// Special-value arms first (fpclassify order: NaN/Inf/zero), then the three
@@ -1006,59 +1031,70 @@ let private polarU (r: float) (t: float) : float * float = (r * Ucrt.cos t, r * 
 
 let private onWindows () = Blade.Platforms.os = Blade.Platforms.Windows
 
-let complexMath (name: string) (re: float) (im: float) : float * float =
+let private viaCLibm (f: C99Complex -> C99Complex) (re: float) (im: float) : float * float =
+    let r = f (C99Complex (re, im))
+    (r.Re, r.Im)
+
+/// clog, csqrt, ... of the library the compiled program uses: the ports on
+/// Windows, the system's functions elsewhere.
+let private platClog (re: float) (im: float) : float * float =
+    if onWindows () then mingwClog re im else viaCLibm CLibm.clog re im
+
+let private platCpow (xr: float) (xi: float) (yr: float) (yi: float) : float * float =
+    if onWindows () then mingwCpow xr xi yr yi
+    else
+        let r = CLibm.cpow (C99Complex (xr, xi), C99Complex (yr, yi))
+        (r.Re, r.Im)
+
+let private mingwComplexMath (name: string) (re: float) (im: float) : (float * float) option =
     match name with
-    // Windows: the C99 library functions the compiled side calls through
-    // blade_libm's complex overloads (blade_runtime.hpp), ported above.
-    | "exp" when onWindows () -> mingwCexp re im
-    | "log" when onWindows () -> mingwClog re im
-    | "sqrt" when onWindows () -> mingwCsqrt re im
-    | "sinh" when onWindows () -> mingwCsinh re im
-    | "cosh" when onWindows () -> mingwCcosh re im
-    | "tanh" when onWindows () -> mingwCtanh re im
+    | "exp" -> Some (mingwCexp re im)
+    | "log" -> Some (mingwClog re im)
+    | "sqrt" -> Some (mingwCsqrt re im)
+    | "sinh" -> Some (mingwCsinh re im)
+    | "cosh" -> Some (mingwCcosh re im)
+    | "tanh" -> Some (mingwCtanh re im)
     // sin/cos/tan: the -i f(iz) rotations of the hyperbolic ones (csin.o,
     // ccos.o, ctan.o): csin = (im, -re) of csinh(-y + ix); ccos = ccosh(-y +
     // ix) unrotated; ctan = (im, -re) of ctanh(-y + ix).
-    | "sin" when onWindows () -> let (hr, hi) = mingwCsinh (-im) re in (hi, -hr)
-    | "cos" when onWindows () -> mingwCcosh (-im) re
-    | "tan" when onWindows () -> let (hr, hi) = mingwCtanh (-im) re in (hi, -hr)
-    | "exp" ->
-        let e = math1 "exp" re
-        (e * math1 "cos" im, e * math1 "sin" im)
-    | "log" ->
-        (math1 "log" (complexAbs re im), complexArg re im)
-    | "sqrt" ->
-        // libstdc++ std::sqrt(complex<double>) is Kahan's branch algorithm (NOT
-        // the polar m*(cos(t/2),sin(t/2)) formula, which loses the exact-zero
-        // real part: sqrt(-1+0i) came out (6.12e-17, 1) instead of (0, 1)).
-        // Ported arm-for-arm from libstdc++ <complex>, bit-verified against
-        // g++ -O2 over 11 operands (incl. neg1, 3+4i, -3-4i, 2i, subnormal
-        // 1e-300): every hex pair identical.
-        let x = re
-        let y = im
-        if x = 0.0 then
-            let t = math1 "sqrt" (abs y / 2.0)
-            (t, (if y < 0.0 then -t else t))
-        else
-            let t = math1 "sqrt" (2.0 * (complexAbs x y + abs x))
-            let u = t / 2.0
-            if x > 0.0 then (u, y / t)
-            else (abs y / t, (if y < 0.0 then -u else u))
-    | "atan" when Blade.Platforms.os = Blade.Platforms.Windows ->
-        // mingw-w64 catan: catanh(-y + i x), then (im, -re). See above.
-        let (hr, hi) = mingwCatanh (-im) re
-        (hi, -hr)
-    | "asin" when Blade.Platforms.os = Blade.Platforms.Windows ->
-        mingwCasin re im
-    | "acos" when Blade.Platforms.os = Blade.Platforms.Windows ->
-        // mingw-w64 cacos: (pi/2 - casin(z).re, -casin(z).im).
+    | "sin" -> let (hr, hi) = mingwCsinh (-im) re in Some (hi, -hr)
+    | "cos" -> Some (mingwCcosh (-im) re)
+    | "tan" -> let (hr, hi) = mingwCtanh (-im) re in Some (hi, -hr)
+    // mingw-w64 catan: catanh(-y + i x), then (im, -re). See above.
+    | "atan" -> let (hr, hi) = mingwCatanh (-im) re in Some (hi, -hr)
+    | "asin" -> Some (mingwCasin re im)
+    // mingw-w64 cacos: (pi/2 - casin(z).re, -casin(z).im).
+    | "acos" ->
         let (sr, si) = mingwCasin re im
-        (BitConverter.Int64BitsToDouble 0x3ff921fb54442d18L - sr, -si)
-    | _ ->
+        Some (BitConverter.Int64BitsToDouble 0x3ff921fb54442d18L - sr, -si)
+    | _ -> None
+
+let private systemComplexMath (name: string) (re: float) (im: float) : (float * float) option =
+    match name with
+    | "exp" -> Some (viaCLibm CLibm.cexp re im)
+    | "log" -> Some (viaCLibm CLibm.clog re im)
+    | "sqrt" -> Some (viaCLibm CLibm.csqrt re im)
+    | "sin" -> Some (viaCLibm CLibm.csin re im)
+    | "cos" -> Some (viaCLibm CLibm.ccos re im)
+    | "tan" -> Some (viaCLibm CLibm.ctan re im)
+    | "sinh" -> Some (viaCLibm CLibm.csinh re im)
+    | "cosh" -> Some (viaCLibm CLibm.ccosh re im)
+    | "tanh" -> Some (viaCLibm CLibm.ctanh re im)
+    | "asin" -> Some (viaCLibm CLibm.casin re im)
+    | "acos" -> Some (viaCLibm CLibm.cacos re im)
+    | "atan" -> Some (viaCLibm CLibm.catan re im)
+    | _ -> None
+
+/// The C99 library functions the compiled side calls through blade_libm's
+/// complex overloads (blade_runtime.hpp).
+let complexMath (name: string) (re: float) (im: float) : float * float =
+    match (if onWindows () then mingwComplexMath name re im else systemComplexMath name re im) with
+    | Some r -> r
+    | None ->
         raise (NumericsUnsupported
                 $"complex intrinsic '{name}' is not yet bit-verified in the interpreter")
 
-/// z ^ w for complex. On Windows, the twin of blade_libm::pow's three
+/// z ^ w for complex: the twin of blade_libm::pow's three
 /// overloads (blade_runtime.hpp), chosen by which operand is complex exactly
 /// as the emitted call's overload resolution chooses (a real operand, integer
 /// or not, is cast to double first in both lanes):
@@ -1067,7 +1103,6 @@ let complexMath (name: string) (re: float) (im: float) : float * float =
 ///                       : polar(exp(y * log(z).re), y * log(z).im)
 ///   real ^ complex    = x > 0 ? polar(pow(x, w.re), w.im * log(x))
 ///                       : cpow((x, 0), w)
-/// Elsewhere the old best-effort exp(w * log z) (NOT bit-verified).
 let rec private complexCaret (l: Value) (r: Value) : Value =
     let isC (v: Value) = match v with VComplex _ | VComplex64 _ -> true | _ -> false
     let wide (v: Value) = match v with VComplex64 (a, b) -> VComplex (float a, float b) | VFloat32 f -> VFloat (float f) | _ -> v
@@ -1101,31 +1136,23 @@ let rec private complexCaret (l: Value) (r: Value) : Value =
             n <- n >>> 1
         if e < 0L then VComplex (complexDiv 1.0 0.0 yr yi) else VComplex (yr, yi)
     | _ ->
-    if onWindows () then
-        match isC l, isC r with
-        | true, true ->
-            let (zr, zi) = asComplex l
-            let (wr, wi) = asComplex r
-            VComplex (mingwCpow zr zi wr wi)
-        | true, false ->
-            let (zr, zi) = asComplex l
-            let y = asF64 r
-            if zi = 0.0 && zr > 0.0 then VComplex (Ucrt.pow (zr, y), 0.0)
-            else
-                let (tr, ti) = mingwClog zr zi
-                VComplex (polarU (Ucrt.exp (y * tr)) (y * ti))
-        | _ ->
-            let x = asF64 l
-            let (wr, wi) = asComplex r
-            if x > 0.0 then VComplex (polarU (Ucrt.pow (x, wr)) (wi * Ucrt.log x))
-            else VComplex (mingwCpow x 0.0 wr wi)
-    else
-    let (zr, zi) = asComplex l
-    let (wr, wi) = asComplex r
-    let (lr, li) = complexMath "log" zr zi
-    let (pr, pi) = complexMul wr wi lr li   // w * log z
-    let (er, ei) = complexMath "exp" pr pi
-    VComplex (er, ei)
+    match isC l, isC r with
+    | true, true ->
+        let (zr, zi) = asComplex l
+        let (wr, wi) = asComplex r
+        VComplex (platCpow zr zi wr wi)
+    | true, false ->
+        let (zr, zi) = asComplex l
+        let y = asF64 r
+        if zi = 0.0 && zr > 0.0 then VComplex (Ucrt.pow (zr, y), 0.0)
+        else
+            let (tr, ti) = platClog zr zi
+            VComplex (polarU (Ucrt.exp (y * tr)) (y * ti))
+    | _ ->
+        let x = asF64 l
+        let (wr, wi) = asComplex r
+        if x > 0.0 then VComplex (polarU (Ucrt.pow (x, wr)) (wi * Ucrt.log x))
+        else VComplex (platCpow x 0.0 wr wi)
 
 // Scalar binop / unaryop dispatch (mirrors CodeGen's IRBinOp / IRUnaryOp).
 

@@ -200,7 +200,18 @@ let runOwnedMoveTests () : BlockResult =
           "302_kernels_of_any_statement_free_their_captures.blade", "memfree/302 (G680)", "total = 5530.0", "total = 481.0"
           "303_kernels_of_array_statements_free_their_captures.blade", "memfree/303 (G680)", "total = 3880.0", "total = 316.0"
           "305_returned_joins_under_a_name_and_in_a_tuple.blade", "memfree/305 (G515)", "total = 456.0", "total = 31.5"
-          "306_returned_joins_through_an_if_and_controls.blade", "memfree/306 (G515)", "total = 460.0", "total = 40.0" ] do
+          "306_returned_joins_through_an_if_and_controls.blade", "memfree/306 (G515)", "total = 460.0", "total = 40.0"
+          "543_returned_sorts_and_masks_are_freed.blade", "memfree/543 (G710, G716)", "total = 4520.0", "total = 308.0"
+          "544_returned_shape_tables_are_freed.blade", "memfree/544 (G706)", "total = 2100.0", "total = 210.0"
+          "545_chosen_arrays_are_freed.blade", "memfree/545 (G701, G706)", "total = 3752.5", "total = 123.0"
+          "546_arrays_in_returned_tuples_are_freed.blade", "memfree/546 (G715)", "total = 23700.0", "total = 462.0"
+          "547_rows_and_lengths_of_call_arrays_are_freed.blade", "memfree/547 (G712, G716)", "total = 2510.0", "total = 52.0"
+          "552_chosen_ragged_and_keyed_arrays_are_freed.blade", "memfree/552 (G701)", "total = 2860.0", "total = 70.0"
+          "554_tables_fixed_at_compile_time_are_nobodys.blade", "memfree/554 (G706)", "total = 1308.0", "total = 120.0"
+          "563_call_arguments_in_every_place_are_freed.blade", "memfree/563 (G700)", "total = 8998.5", "total = 133.5"
+          "565_captures_under_a_name_are_freed.blade", "memfree/565 (G705)", "total = 172553.0", "total = 689.0"
+          "567_rebound_block_arrays_are_freed.blade", "memfree/567 (G710, G711)", "total = 115167.0", "total = 933.0"
+          "569_rows_a_kernel_block_made_are_freed.blade", "memfree/569 (G710)", "total = 13431.0", "total = 1317.0" ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail gaps "corpus file not found"
          | Some src ->
@@ -219,6 +230,27 @@ let runOwnedMoveTests () : BlockResult =
                     | Some b, Some s when b = s -> pass name ($"outstanding blocks {b} at 40 and at 4 calls; ASan clean")
                     | Some b, Some s -> fail name ($"outstanding blocks {b} at 40 calls vs {s} at 4: a per-call block survives")
                     | _ -> fail name "no pool census line")
+    // G706: a choice with a named arm is freed by nobody. Each call may lose the two
+    // arrays its two choices made, and no table of lengths with them.
+    (match corpusSrc "memfree/555_a_declined_choice_loses_no_table.blade" with
+     | None -> fail "memfree/555 (G706)" "corpus file not found"
+     | Some src ->
+        let name = "memfree/555 (G706): a declined choice loses its array and no table"
+        match emit src with
+        | Error e -> fail name e
+        | Ok (cpp, _) when cpp.Contains "with_own_extents(" -> fail name "a table that is static, or the array's own, was copied"
+        | Ok _ ->
+            match run src true "", run (src.Replace("type Trips = Idx<40>", "type Trips = Idx<4>")) true "" with
+            | Error e, _ | _, Error e when unavailable e -> skip name (snd e)
+            | Error e, _ | _, Error e -> fail name (snd e)
+            | Ok big, Ok little ->
+                if [ big; little ] |> List.exists (fun t -> t.Contains "ERROR: AddressSanitizer") then fail name big
+                elif not (big.Contains "total = 980.0" && little.Contains "total = 26.0") then fail name (big + little)
+                else
+                match blocks big, blocks little with
+                | Some b, Some s when b - s <= 36L * 2L -> pass name ($"{b - s} blocks for 36 more calls, two arrays each; ASan clean")
+                | Some b, Some s -> fail name ($"outstanding blocks {b} at 40 calls vs {s} at 4: more than the two arrays of each call")
+                | _ -> fail name "no pool census line")
     for (file, what, values) in
         [ "119_computed_map_capture_controls.blade", "memfree/119 (G515): captures something else still names stay alive", [ "f2 = 6.5"; "again = 19.0" ]
           "121_kernel_rows_that_are_views_stay.blade", "memfree/121 (G518): rows that may be views are not freed", [ "again = 143.0" ]
@@ -227,7 +259,16 @@ let runOwnedMoveTests () : BlockResult =
           "128_keyed_arrays_moved_or_chosen.blade", "memfree/128 (G527): moved, chosen and tupled keyed arrays are not freed early", [ "m = 369"; "even = 393"; "odd = 405" ]
           "282_step_kernel_capture_controls.blade", "memfree/282 (G675): what a step's kernel read and something later names stays alive", [ "f2 = 5.9375"; "again = 14.453125"; "sum_kept = 9.84375" ]
           "284_step_block_call_argument_controls.blade", "memfree/284 (G676): a call argument handed on, kept or ordered is safe", [ "h = 75.9375"; "k = 8.0625"; "o = 11.958984375"; "sum_saved = 4.0625" ]
-          "304_kernel_captures_something_later_names.blade", "memfree/304 (G680): a captured array a closure, a tuple or the result still names stays alive", [ "r2 = 3.0"; "q2 = 1.5"; "again = 26.5" ] ] do
+          "304_kernel_captures_something_later_names.blade", "memfree/304 (G680): a captured array a closure, a tuple or the result still names stays alive", [ "r2 = 3.0"; "q2 = 1.5"; "again = 26.5" ]
+          "548_returned_arrays_somebody_else_holds_stay.blade", "memfree/548 (G706, G710): an array a caller, the module or a closure holds is not freed", [ "second = 55.0"; "still_kept = 8.0"; "still_there = 44.0" ]
+          "549_shared_members_and_tables_stay.blade", "memfree/549 (G706, G715): members that share an array and borrowed tables are not freed twice", [ "second = 74.0"; "still_there = 10.0" ]
+          "550_chosen_mut_parameter_is_the_callers_array.blade", "memfree/550 (G970): a chosen `mut` parameter stays its caller's", [ "100.0, 100.0, 100.0, 100.0, 4.0, 4.0, 2.0"; "shown_keyed = 1006" ]
+          "551_chosen_mut_ragged_parameter_is_the_callers_array.blade", "memfree/551 (G970): the ragged twin", [ "shown = 1009.0" ]
+          "553_chosen_arrays_somebody_else_holds_stay.blade", "memfree/553 (G701): a chosen array that a name or an argument still holds stays", [ "second = 47.0"; "still_cells = 7" ]
+          "564_call_arguments_that_stay.blade", "memfree/564 (G700): an argument handed back, named or in written order is safe", [ "ordered_sum = 89860.0"; "handed_sum = 760.0"; "named_sum = 67360.0" ]
+          "566_captures_under_a_name_that_stay.blade", "memfree/566 (G705): a captured array a function, an alias, a tuple or a deferred map still reads stays alive", [ "closed_sum = 2740.0"; "alias_sum = 3520.0"; "tupled_sum = 5200.0"; "later_sum = 5980.0" ]
+          "568_rebound_block_arrays_that_stay.blade", "memfree/568 (G710, G711): a rebound array something else names stays alive", [ "outer_sum = 1325.0"; "field_sum = 546.0"; "inner_sum = 1121.0"; "some_sum = 1117.0"; "hidden_sum = 600.0"; "swapped_sum = 1197.0" ]
+          "570_rows_a_kernel_block_names_twice_stay.blade", "memfree/570 (G710): a row that is a second name, a view or one of two arrays is copied whole", [ "second_sum = 780.0"; "assigned_sum = 825.0"; "view_sum = 400.0"; "sides_sum = 39.0" ] ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail what "corpus file not found"
          | Some src ->
