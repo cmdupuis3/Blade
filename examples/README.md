@@ -35,6 +35,7 @@ Euler simulation), and several examples also pin internal cross-checks.
 | `12_counting_symmetries.blade` | How many rotations does a data set have? | `lie.discover` on four seeded samples: a round cloud (3), a spindle (1), a box (0), and too few points to tell (-1) |
 | `13_invented_symmetry.blade` | Can an encoder invent a symmetry the data do not have? | an invertible encoder trained with `ad.grad` and Adam, `lie.discover` before (1) and after (3), and a check against known facts that tells the real symmetry from the invented ones; about 80 s |
 | `14_symmetries_of_dynamics.blade` | Which symmetries can a law of motion have, and which does it have? | `lie.allowed` caps the count from the fixed point, through any smooth distortion; `lie.discover_steps` counts on pairs of a state and the next |
+| `15_position_and_velocity.blade` | Which symmetries of space can a motion with position and velocity have? | `lie.allowed_motion` reads the Jacobian block by block; `lie.discover_motion` counts, with no centre for velocities; `ad.jvp` carries velocities through a lens |
 
 Beyond the numbered tour: `lsdft.blade` and `lswosa.blade` are full Lomb-Scargle
 paper pipelines (the largest single programs in the repo), `lseof.bladenb` is their

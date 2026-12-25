@@ -320,6 +320,30 @@ Two other ways were tried and are worse: solving `R = N + J N Jᵀ`, which assum
 steps and left 7 and 14 wrong in the first row, and adding the estimated noise again and refitting (SIMEX), which
 makes the same assumption and left 5 and 12.
 
+**Build note 11 (2026-12-25): position and velocity in Blade.** `lie.allowed_motion(q, v, q2, v2,
+key)` is the cap of Build note 8 with the limit of note 10, for up to four dimensions of space.
+`lie.discover_motion` is the matching count: positions turn about a fitted centre, velocities about
+zero. `allowed` and `allowed_motion` share their fits, and the three counters share one body.
+
+On 100 new random laws and lenses (25 a kind, 4000 samples, exact data), Blade and
+`check_motion.py` on the same samples:
+
+| the law allows | cap 0, Blade / numpy | cap 1 | cap 3 |
+|---|---|---|---|
+| 0 | 19 / 18 | 6 / 7 | 0 / 0 |
+| 1, two equal stiffnesses | 0 / 0 | 25 / 25 | 0 / 0 |
+| 1, a turning force | 0 / 0 | 25 / 25 | 0 / 0 |
+| 3 | 0 / 0 | 0 / 0 | 25 / 25 |
+
+No cap was below the truth. The two disagree on 3 laws, all with evidence near 3 and none wrong; they
+draw different resamples. The largest evidence against a possible symmetry was 2.7. The counts have the
+same ladders as numpy to the digits compared. Noise was compared on two laws at 3% and 15% only.
+
+`lie.spd_solve` now eliminates by blocks. It took the eigenvalues of the whole matrix, which for the
+210 monomials of six variables was ten times slower and once failed to converge.
+
+Pins: example 15 for the whole cap, `lie/020` and `lie/021` for the parts and the count. Not built: training against position and velocity in Blade.
+
 ## 0. The pitch
 
 LieGAN (Yang et al., ICML 2023) learns Lie-algebra generators of a data symmetry by
