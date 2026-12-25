@@ -1,0 +1,8 @@
+// TEST: static method_for parts and operation sizes read through a module's name
+// MODULE: Lib
+// Gap G737 (a), (b), the `Lib.name` spelling of multifile/560.
+module Lib
+let static ks = 3
+let static n = 4
+let static s2 = [(0, 0, 2)]
+static function rep(x, k) = if k == 1 then x else (x, rep(x, k - 1))

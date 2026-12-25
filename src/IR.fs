@@ -2388,6 +2388,14 @@ let anonymousCallableName (scope: string option) (what: string) : string =
     | Some s when not (isSynthesizedName s) -> $"{what} in {s}"
     | _ -> what
 
+/// Is this callable one the program did not NAME (the names above, exactly: a prefix
+/// test would take the legal user name `lambda_guard`), or a kernel-invariant hoist's
+/// helper? A runtime guard in it is located at its enclosing declaration; one in a named
+/// callable at that name's own, and nowhere when it has none, a block-local function (G76).
+let isAnonymousCallable (f: IRCallable) : bool =
+    let n = f.SourceName
+    f.HoistFrame.IsSome || System.String.IsNullOrEmpty n || n = "lambda" || n.StartsWith "(" || n.Contains " in "
+
 /// An operator's function as the program spells it: the section `(/)`, or a
 /// binary intrinsic's own name (`atan2`).
 let operatorFunctionName (op: IRBinOp) : string =
@@ -2570,6 +2578,18 @@ let resolveKernel (expr: IRExpr) : ResolvedKernel option =
     let (inner, desc) = peelReynolds expr
     resolveCallable inner
     |> Option.map (fun c -> { Callable = c; Reynolds = desc })
+
+/// The captured array of a kernel whose axis has `extent` for its length, as the
+/// read of that length (`v.extents[d]`): the source of a returned row's length no
+/// operand carries (TypeCheckInferApply.nameOpenAxis; gap G670).
+let capturedAxisCarrying (kernel: IRCallable) (extent: IRExpr) : IRExpr option =
+    kernel.Captures |> List.tryPick (fun c ->
+        match stripUnits c.Type with
+        | ArrayElem at when at.IndexTypes |> List.forall (fun ix -> ix.Rank = 1 && ix.IxKind = IxKPlain) ->
+            at.IndexTypes
+            |> List.tryFindIndex (fun ix -> ix.Extent = extent)
+            |> Option.map (fun d -> IRExtent (IRVar (c.Id, c.Type), d))
+        | _ -> None)
 
 /// Apply a transformation to the inner callable of a (possibly
 /// Reynolds-wrapped) kernel expression. Preserves the Reynolds wrapper

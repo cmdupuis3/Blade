@@ -416,7 +416,7 @@ let private materializeRandGen (state: Core.InterpState) (root: Env) (binding: I
                     (match idx.Extent with
                      | IRLit (IRLitInt n) -> n
                      | _ -> raise (Core.InterpUnsupported "rand binding with a non-literal extent")))
-        let card = extents |> List.fold (*) 1L
+        let card = int64 (ArrayOps.denseLength (Array.ofList extents))
         let key = keyToInt64 (Core.evalExpr state root keyExpr)
         // Params are evaluated ONCE, before the fill, left-to-right -- matching
         // the single C++ call whose arguments are evaluated before the loop.

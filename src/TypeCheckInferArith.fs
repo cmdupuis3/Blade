@@ -847,8 +847,32 @@ and inferBinaryIntrinsic ({ InferEntries.InferExpr = inferExpr } as ie) (env: Ty
             match t with
             | ArrayElem at -> IR.getUnits at.ElemType
             | other -> IR.getUnits other
-        (if isArr rA || isArr rB then unitRulesForArrayOp $"{name} arguments" (OpMath2 name) (opUnits rA) (opUnits rB) None
-         else unitRulesForOp (OpMath2 name) (opUnits rA) (opUnits rB))
+        // In a generic body, an operand that is a value of the caller's element:
+        // each call judges its element (GOFractionalMath) and, where a written
+        // unit meets it, its unit (SharedTables.DeferredUnitErrors), as for the
+        // unary intrinsics.
+        let genericVar (t: IRType) =
+            match IR.stripUnits t with
+            | IRTInfer v when typesDeclarationBody env && env.CurrentGenericObligations.IsSome
+                              && env.Shared.Subst.IsPolymorphicId v -> Some v
+            | _ -> None
+        let unitVerdict =
+            let judged =
+                if isArr rA || isArr rB then unitRulesForArrayOp $"{name} arguments" (OpMath2 name) (opUnits rA) (opUnits rB) None
+                else unitRulesForOp (OpMath2 name) (opUnits rA) (opUnits rB)
+            match judged with
+            | Error e when name <> "atan2" ->
+                let mixed =
+                    [ rA; rB ] |> List.filter (fun t ->
+                        match opUnits t with
+                        | Some u -> not (Map.isEmpty (unitNormalize u).Dims)
+                        | None -> false)
+                if mixed |> List.forall (fun t -> (genericVar t).IsSome) then
+                    for t in mixed do env.Shared.DeferredUnitErrors.Add((opUnits t |> Option.get, e))
+                    Ok None
+                else Error e
+            | r -> r
+        unitVerdict
         |> Result.bind (fun _ ->
             if isArr rA || isArr rB then
                 // The kernel parameters take a FLOAT32 array's element width
@@ -926,6 +950,34 @@ and inferBinaryIntrinsic ({ InferEntries.InferExpr = inferExpr } as ie) (env: Ty
                         else pureNumberOperand env $"{name}()" (opUnits (env.Shared.Subst.Resolve t.Type)) t
                     pureNumber tA |> Result.bind (fun tA ->
                     pureNumber tB |> Result.bind (fun tB ->
+                    // A generic body's operands (genericVar): one with a float
+                    // literal beside it, or two of them, stay the caller's
+                    // element -- judged at each call, and the result has it.
+                    let demand v = env.CurrentGenericObligations |> Option.iter _.Add(GOFractionalMath (v, name))
+                    let genericResult =
+                        let floatLit (t: TypedExpr) =
+                            match literalOnlyElem env.Shared.Subst t with
+                            | Some (ETFloat32 | ETFloat64) -> true
+                            | _ -> false
+                        match genericVar rA, genericVar rB with
+                        | Some v, Some w ->
+                            demand v
+                            if w <> v then
+                                demand w
+                                env.CurrentGenericObligations |> Option.iter _.Add(GOElemAgree (v, w, name))
+                            Some (IRTInfer v)
+                        | Some v, None when floatLit tB ->
+                            demand v
+                            env.CurrentGenericObligations |> Option.iter _.Add(GOLiteralFit (v, name, tB))
+                            Some (IRTInfer v)
+                        | None, Some v when floatLit tA ->
+                            demand v
+                            env.CurrentGenericObligations |> Option.iter _.Add(GOLiteralFit (v, name, tA))
+                            Some (IRTInfer v)
+                        | _ -> None
+                    match genericResult with
+                    | Some resTy -> Ok (mkTyped (TExprBinOp (Elementwise, OpMath2 name, tA, tB)) resTy)
+                    | None ->
                     pin tA |> Result.bind (fun () ->
                     pin tB |> Result.map (fun () ->
                         // A float literal beside an open value parameter follows

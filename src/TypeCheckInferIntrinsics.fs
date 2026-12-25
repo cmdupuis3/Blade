@@ -248,8 +248,15 @@ and inferMathIntrinsicCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEn
                                        && (match IR.stripUnits t with
                                            | IRTInfer vid -> env.Shared.Subst.IsPolymorphicId vid
                                            | _ -> false) ->
-            unitRulesForUnaryOp (OpMath name) (IR.getUnits t)
-            |> Result.map (fun resUnits ->
+            let judged =
+                match unitRulesForUnaryOp (OpMath name) (IR.getUnits t), IR.getUnits t with
+                // Its unit is partly the caller's: judged at each call
+                // (SharedTables.DeferredUnitErrors). `sqrt` has no such equation.
+                | Error e, Some u when name <> "sqrt" ->
+                    env.Shared.DeferredUnitErrors.Add((u, e))
+                    Ok None
+                | r, _ -> r
+            judged |> Result.map (fun resUnits ->
                 let elem = IR.stripUnits t
                 (match elem with
                  | IRTInfer vid -> env.CurrentGenericObligations.Value.Add(GOFractionalMath (vid, name))

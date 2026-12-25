@@ -791,6 +791,18 @@ form it holds -- a nested map and its fold, `prodsum`, a tuple member, a struct
 field, a `match` arm, an assignment, a call, the kernel of a fold, a sort key or
 a mask predicate, a leg of `<&!>` -- and a clash there is BL3006.
 
+A call through a function VALUE has the unit the same call by name has: through
+a member of a tuple, an element of an array literal, a choice, a composition, or
+a parameter the function was passed for (`ap(sq, q)` over meters is meters²).
+Where the call may reach several functions, their results must have one unit
+(BL3006), and a function given where an arrow writes its units must have those.
+A function that calls itself must return the same unit however often it does,
+also where one of its branches is a bare number: `if n <= 0 then 1.0 else x *
+pow(x, n - 1)` takes no `x` with a unit. A name the program assigns again may
+hold any function it was given: a call through it needs them to agree. In a
+function's body, which may run after a later assignment, such a name takes a
+quantity only where its parameter's type writes the unit.
+
 A unit's scale is its **magnitude**. `%` is an additive operation like `-`: its
 operands share a unit, the right one is converted to the left one's magnitude,
 and the remainder is in the left one's unit. Where an enclosing annotation names a
@@ -2037,42 +2049,54 @@ from the anonymity): `let NAME = lambda(params) -> body`, at top level or in a
 block, is typed, generalized and instantiated exactly as `function NAME(params)
 = body` in the same place -- same annotations, defaults and `where` clause --
 so each use takes its own instance: a direct call, an alias's call (`let s =
-h; s(1.5); s(2)`), a map's kernel (`... <@> h`). A generic `function` named as
-an argument is a use too: the call that takes it decides its instance together
-with its own, in any argument order (`ap(tot, y)` over `ap(f: (T^1) -> T^0, x:
-T^1)` is `tot` at `y`'s type). What keeps a binding ONE value
-is the value restriction, the same for every value of function type: `let
-mut`, a type ascription on the binding, an assignment to the name, a lambda
-whose parameters are all annotated with concrete types (one type either way; a
-parameter written `v: T` or `r: T^1` is as open as an unannotated one), and a lambda that is
-not the whole value of its `let` (a block that returns it, a tuple member, an
-argument, a returned closure). Two more keep it one value for now, because a
-generic declaration is not yet instantiated there (the `function` spelling is
-an internal failure on master): the name held as a value elsewhere -- passed as
-an argument, put in a tuple or array, returned as a block's value, or named in
-a kernel slot other than a map's (a fold, `reynolds`, `mask`, `sort`,
-`object_for`; a top-level kernel use is spliced, so it is its own instance
-anyway) -- and a lambda whose body applies an unannotated parameter (an arrow),
-reads a field or tuple component of one, or hands one to a binary math
-intrinsic, used anywhere but in a direct call. A lambda bound to a name that
-reads a field or tuple component of an unannotated parameter and is called
-is the declaration, so it is refused exactly as `function getx(p) = p.x` is
-(BL3024: name the struct or tuple type it reads), in a block as at top level;
-an inline kernel and a directly applied lambda are typed by their operand
-instead. In a block, also a
-lambda with a `cuda` clause (a `comm`, `anticomm` or `omp` clause is carried to
-each kernel instance, as a declaration's is). Such a value is one body, so its
-first use decides for every later one -- a direct call by the name it is bound to,
-or a kernel slot whose cells it meets; a call THROUGH a value use (a block that
-returns the lambda, a tuple member, an argument) is monomorphic at the
-lambda's binding and decides nothing: its argument meets the width the
-parameter already has, or its default, and converts nothing (BL3020; `let h =
-{ lambda(v) -> v + 1.0 }; h(a32)` is refused); an array makes its application
-a subscript, checked the same way. Either way the body reads
-ONE value from the application: a higher-rank array (a partial read) or a
-function returning an array is refused at the argument, as is a scalar, or a
-function whose parameter is not an integer where the body passes one. An
-application nothing ever reaches is read as a function.
+h; s(1.5); s(2)`), a map's kernel (`... <@> h`), and every use as a VALUE, each
+at the type it is used at -- an argument, a declared slot, a tuple or array
+member, a block's value, and the kernel slot of a fold, `reynolds`, `mask`,
+`sort` or `object_for`. A `function` is used in the same places in the same way.
+A generic one named as an argument is decided by the call that takes it, together
+with that call's own instance, in any argument order (`ap(tot, y)` over
+`ap(f: (T^1) -> T^0, x: T^1)` is `tot` at `y`'s type).
+What the body asks of its parameters' types (numbers only, one width, a cast
+that rounds) is judged at each such use, as at a call.
+
+**A value of function type is one value.** An instance held somewhere has one
+type: a tuple member, a block's value, a function that a function returns. Its
+first use decides what its own use left open, and a later use at another type
+is refused (BL3020): with `let t = (h, 1)`, `t[0](2.5)` and then `t[0](2)`. A
+tuple type with a generic function in it cannot be written, so nothing else can
+be said there; name the declaration at each use instead. The same rule, the
+value restriction, keeps these BINDINGS one value: `let mut`, a type ascription
+on the binding, an assignment to the name, a lambda whose parameters are all
+annotated with concrete types (one type either way; a parameter written `v: T`
+or `r: T^1` is as open as an unannotated one), and a lambda that is not the whole value of
+its `let` (a block that returns it, a tuple member, an argument, a returned
+closure). So its first use decides for every later one -- a direct call by the
+name it is bound to, or a kernel slot whose cells it meets; a call THROUGH a
+value use is monomorphic at the lambda's binding and decides nothing: its
+argument meets the width the parameter already has, or its default, and converts
+nothing (BL3020; `let h = { lambda(v) -> v + 1.0 }; h(a32)` is refused); an array
+makes its application a subscript, checked the same way. For now three more
+lambdas stay one value: one with a `cuda` clause, one with a `where` clause
+whose only use is `reynolds(..)`, and one that reads a field or tuple component
+of an unannotated parameter and is used anywhere but in a direct call. Called,
+such a lambda is the declaration, so it is refused exactly as `function getx(p)
+= p.x` is (BL3024: name the struct or tuple type it reads), in a block as at top
+level; an inline kernel and a directly applied lambda are typed by their operand
+instead. A `where` clause (`comm`, `anticomm`, `omp`) is carried to each kernel
+instance, as a declaration's is.
+
+A name the program assigns again (`let mut g = dbl; g = sq`, from lambdas or
+declared functions) is a variable that holds a function. A call and a kernel
+slot (`reduce(xs, g)`, `method_for(xs) <@> g`) use the function it holds when
+they run, not the one it was bound to.
+
+Either way the body reads ONE value from the application: a higher-rank array
+(a partial read) or a function returning an array is refused at the argument, as
+is a scalar, or a function whose parameter is not an integer where the body
+passes one. An application nothing ever reaches is read as a function.
+A function declared in a block takes its array instances there too. One that
+calls itself has none: handing it an array it applies is refused (BL3001;
+declare it at the top level).
 A lambda or `function` of a block may name another one of the block: a use of
 the outer one at a new type is a use of the inner one at the type it hands on
 (`{ let n = lambda(z) -> z + 1; let m = lambda(z) -> n(z); (m([1, 2]), m(3)) }`
@@ -2082,10 +2106,9 @@ lambda(c) -> c * k; h(2.0) }` over a Float64 `k` is refused, `2.0` being a
 Float32; write `h(Float64(2.0))`, or `c: Float64`.
 A program means the same however it is split into modules: a use of the name in
 ANOTHER module (`Lib.op`, `from Lib import op`, a re-export) counts as a later
-use of it in every rule of this paragraph -- a kernel use there is its own
-instance, a use as a value there keeps the lambda one value, and one value takes
-its type from the first use over the modules in import order. A type nothing in
-the whole program decides takes its default.
+use of it in every rule of this paragraph -- a use of a declaration there is its
+own instance, and one value takes its type from the first use over the modules
+in import order. A type nothing in the whole program decides takes its default.
 What a type of a module reads it reads there: the bound of an imported alias
 (`type Pos = Float64<min=lo>`), the constraint of an imported struct and the
 body of an imported index alias (`type Tri = DepIdx<I, lambda(i) -> Idx<n - i>>`,
@@ -2094,6 +2117,17 @@ whatever the importer calls by them, and so does an alias of such an alias. An
 imported `static struct` is an index type in the importer, and an imported
 `Chunked` axis keeps its grid (`segments(Lib.A)`). A type or a unit of a module imported whole may be written with
 the module's name: `Lib.Pos`, `Float64<Lib.meter / Lib.second>`.
+
+```blade
+function half(v) = v / 2.0
+let t = (half, half)
+let ra = t[0](Float64(5.0))
+let rb = t[1](3.0)
+let ks = sort([3.0, 1.0, 2.0], half)
+// EXPECT: ra = 2.5
+// EXPECT: rb = 1.5
+// EXPECT: ks = [1.0, 2.0, 3.0]
+```
 
 ```blade
 function first(c) = c(0) + 1.0
@@ -2150,11 +2184,13 @@ function type is checked against that type: its unannotated parameters take
 the declared parameter types before its body is typed (for a generic
 declaration, this call's instance of them, which the call's other arguments
 teach first). An annotated parameter keeps its annotation, and a conflict, or a
-parameter count other than the slot's, is refused at the lambda. A `let`-bound
-lambda was typed at its binding: a parameter its body left open is bound by the
-first declared slot or arrow parameter it reaches -- if the body only applied
-it. One the body used as a value (`lambda(v) -> v * 2.0`) was typed as a single
-value, and an array or function slot refuses it: annotate the parameter.
+parameter count other than the slot's, is refused at the lambda. A lambda
+bound to a name is a declaration, and the slot takes its instance at the
+declared type: `ap(g, xs)` with `g(v) = v * 2.0` and an array slot is the
+instance over arrays, refused only if what it returns is not what the slot
+returns. One that stays one value (above) was typed at its binding: a parameter
+its body left open is bound by the first declared slot or arrow parameter it
+reaches, if the body only applied it.
 
 A function type's parenthesized list is its PARAMETER list: `(A, B) -> C` takes
 two arguments -- the type a two-parameter function or lambda has as a value --
@@ -2248,10 +2284,15 @@ argument of another literal length is BL3016 at compile time, and one whose
 length only the run knows is compared at the call, or at a kernel's row, and
 stops the program with BL8011 when it differs. The claim holds wherever such a
 type meets a value: a component of a tuple parameter, a parameter of a function
-value, a `let` and an assignment to it, a struct field, an ascription, a
-declared result, and a later arm of an `if` or a `match` against the first
+value, a `let` and an assignment to it, a struct field, a constructor's payload,
+an ascription, a declared result, and a later arm of an `if` or a `match` against the first
 arm's length. A map that waits is compared when it is computed; the comparison
-never forces it. The fix the rank
+never forces it. An assignment is compared with the length the binding of
+its target fixed, by a written type or by a first value of
+literal length (`functions/1663`), as BL3016 compares two literal lengths. A length
+known only at run time is not part of what an assignment must match: a
+`let mut` that starts with one may take another (owner's ruling, 2026-12-24,
+`functions/1665`). The fix the rank
 refusal suggests is the caller's or the declaration's: pass a value of the
 declared rank, or declare the parameter `T`.
 
@@ -2801,7 +2842,10 @@ single-wildcard `f(_, y, z)` (multiple wildcards rejected — use a lambda). A f
 `K(x₁..xₙ) = Σ_σ g(x_σ(1)..x_σ(n))` (with `Antisymmetric`, the sign-weighted
 sum), permuting the kernel's value arguments. (Restricting to a subset of
 positions, `positions=[...]`, is **(planned)**; the wrapped kernel must be a
-lambda over scalar values.) K is commutative by construction — reynolds manufactures H = Sₙ. What
+lambda over scalar values.) `reynolds(g)` is also a function like any other:
+`let s = reynolds(g)` binds the lambda that computes K, with g's `comm` or
+`anticomm` clause, and it can be called, passed, stored in a tuple and folded
+with. There g needs a fixed number of parameters, at most 6 (BL3003). K is commutative by construction — reynolds manufactures H = Sₙ. What
 that buys still follows the H ∩ Stab law (§11.2):
 
 - **Identical arrays**: full transfer — symmetric (or strict antisymmetric)
@@ -2892,15 +2936,16 @@ at compile time; `let static` values close over statically evaluable expressions
 argument is a static expression over names and literals, plus `arity(p)`, not
 a general call, so `Idx<triangle(n)>` itself does not parse). An imported
 static function folds in its importer (`from Lib import f`, or `Lib.f(3)`), its
-body over the statics of the module that declares it. An imported static also
-unfolds in a `static method_for(...)` and sizes an `ml`, `ppl`, `math` or `rand`
-operation. A static the module declares itself is the one its name means in
+body over the statics of the module that declares it. An imported static is
+read in every place a static is: an extent, a `replicate` count, the parts of a
+`static method_for(...)`, a size or option of an `ml`, `ppl`, `math`, `rand` or
+`sgs` operation. A static the module declares itself is the one its name means in
 the whole module, whatever is imported under that name. A static function whose
 value grows at each step (`static function rep(x, k) = if k <= 1 then x else (x,
 rep(x, k - 1))`) only UNFOLDS: its result would have an infinite type, so it has
 no run-time form. Declaring one is legal, used or not, in the program or in a
 module it imports; it is used in a `let static` whose value is known at compile
-time and inside a static former, and named anywhere else it is refused, BL4002.
+time and inside a static former (`static method_for`, `static object_for`), and named anywhere else it is refused, BL4002.
 No totality proofs (vs Idris/Agda); explicit marking
 (vs C++ constexpr's syntactic restrictions). `static type` functions
 (`Vec<N>`, **(planned)**; not parsed today) are compile-time-only: not storable, not passable, not returnable
@@ -3994,7 +4039,11 @@ Given `object_for(kernel) <@> (A₁, ..., Aₙ)` with `kernel(a: Poly<T^k>) -> T
      refused), and is read per dimension or by flat compound position (§3.2).
 4. **Concatenate** group contributions in order (concatenation, not
    broadcasting).
-5. **T-dims of output**: from the kernel's `T^m` (and `tdim` spec).
+5. **T-dims of output**: from the kernel's `T^m` (and `tdim` spec). Their
+   lengths are those of the row the kernel's body returns: a row it is handed,
+   an array it captures, or a map over one of them, static or known only at run
+   time. A row that can have one of two lengths, or whose length the body does
+   not show, is refused (BL7004).
    A kernel whose RETURN carries a compact group (`SymIdx` / `AntisymIdx` / `HermitianIdx`
    T-dimensions) is refused in an application WITH AN OUTER ITERATION DIMENSION, BL4004
    (S >= 1, or a co-iteration -- a `method_for` row map, an `object_for` whose kernel takes
@@ -4277,9 +4326,12 @@ deferred: it is evaluated at its binding. THE PRIVATE MEMO: an implementation
 may keep ONE evaluation of a map for all its private uses where the borrow
 rule (below) already guarantees that nothing the map reads changes between its
 binding and its last use. A map whose whole evaluation cannot fail (and reads
-only stored arrays) is kept EAGERLY: evaluated once at its own binding, every
+only stored arrays and other such maps) is kept EAGERLY: evaluated once at its own binding, every
 use then a read of stored cells; a map that may fail is evaluated at its first
-executed use, so it fails only where a use executes. The memo is never
+executed use, so it fails only where a use executes. A map that walks arrays
+together compares their lengths first (BL8011), so it can fail unless they are
+proved equal: by literal extents, or because one array, or one range, gives all
+of them their length. The memo is never
 observable -- no value, print set or failing statement changes with it -- and
 its one cost is that an eager map is evaluated once even when no use of it
 executes (an uncalled function, an untaken arm); `blade plan` records where it
@@ -4460,7 +4512,13 @@ deferred tuple member `(p, 1.0)` member by member. Members that WRITE run left
 to right, each at its own position; which of two failing members is reported
 is not specified (§2.4). An `if` value whose arm is such a tuple (or an
 explicit `|> compute`, or an array `guard` or `<|>`) evaluates its condition, then ONLY the taken arm's
-members; the untaken arm evaluates nothing. Two shapes of it are REFUSED
+members; the untaken arm evaluates nothing. A deferred ARRAY that is a whole
+arm, `if n > 2 then g else x` (gap G1058), is read so too: taken, it is
+`g |> compute`, a copy, and `g` itself is not forced. A deferred module array is
+read so in a function body, a kernel and a loop step as well, and as a `match`
+case (`private-memo/219`-`221`). A map WRITTEN in a `match` case, or bound by a
+let of a top-level block, is refused there (BL6002, `private-memo/222`): compute
+it before the `match`. Two shapes of an `if` with computed members are REFUSED
 (BL6002, at lowering, every lane): one inside a function body, a lambda or a
 loop body (the compiled lanes have no owner for the taken arm's storage after
 the branch), and one whose arm READS a deferred computation other than as such
@@ -5169,6 +5227,10 @@ library concern.
   import x, y` resolve other files (stdlib and search roots) into ONE
   program. A non-main module's members are namespaced in the emitted C++
   (`M__x`), and every top-level name is declared once per module (BL2009).
+  An imported name is not a declaration: a module that declares it too has its
+  own. Its own `function` or `let static` is the name everywhere in the module
+  (`from Lib import f` beside `static function f` binds nothing), and its own
+  `let` is the name from its line on.
 
 ### 15.5 Loops and combinators
 

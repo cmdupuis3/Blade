@@ -1806,6 +1806,9 @@ let private loosenHeldExtents (subst: Subst) (id: int) (held: IRArrayType) (met:
                 held.IndexTypes met.IndexTypes
         subst.Bind (id, mkArrayLike { held with IndexTypes = ixs })
 
+/// The refusal of a type that would contain itself.
+let infiniteType = "Infinite type detected"
+
 let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
     let orig1 = t1
     let orig2 = t2
@@ -1838,7 +1841,7 @@ let rec unify (subst: Subst) (t1: IRType) (t2: IRType) : TypeResult<unit> =
     | other, IRTUnitAnnotated (inner, u) when u.Open -> unify subst (IR.dropElemUnits other) inner
     | IRTInfer id, ty | ty, IRTInfer id ->
         let ty = IR.dropOpenUnits ty
-        if occursIn id ty then Error (TypeMismatchErr "Infinite type detected")
+        if occursIn id ty then Error (TypeMismatchErr infiniteType)
         else
             // A var-to-var bind must carry the HM-polymorphic flag to the
             // SURVIVING var. `polymorphicIds` is populated only at

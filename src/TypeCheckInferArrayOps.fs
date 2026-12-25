@@ -201,7 +201,8 @@ let rec inferProdSum ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
                             // is the #18 miscompile.
                             | IRTScalar _, IRTInfer _ -> Ok acc
                             | IRTInfer _, IRTScalar _ -> Ok next
-                            | _ -> unify env.Shared.Subst acc next |> Result.map (fun () -> acc)
+                            // (Without the units: `U^1` beside `T<day>^1` took on `day`.)
+                            | a, b -> unify env.Shared.Subst a b |> Result.map (fun () -> acc)
                         // UNITS MULTIPLY: prodsum is a sum of PRODUCTS, so the
                         // result's element unit is the product of the operands'
                         // (as for `a * b`), not the first operand's -- the

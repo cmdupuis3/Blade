@@ -1,0 +1,33 @@
+// TEST: stored maps with several run-time axes: rows, a second shape per call, reads by functions
+// Gap G600: the LLVM lane stores such a pool itself; the values are the other lanes'.
+type R = Idx<3>
+let xs: Array<Float64 like R> = [2.0, 4.0, 8.0]
+function f(n: Int64) -> Float64 = {
+    let w = method_for(0..n) <@> lambda(i) -> Float64(i) + 1.0 |> compute
+    let v = method_for(0..n, xs) <@> lambda(i, x) -> Float64(i) * x |> compute
+    reduce(w, (+)) + reduce(method_for(v) <@> lambda(row) -> reduce(row, (+)), (+)) + v(1, 2)
+}
+let a = f(4) + f(2)
+let u = reduce(method_for(1..5) <@> lambda(k) -> f(k + 1), (+))
+let k = Int64(floor(reduce(xs, (+)) / 5.0))
+let g = method_for(0..k, 0..3) <@> lambda(i, j) -> Float64(i) * 10.0 + Float64(j) |> compute
+let g1 = method_for(range<R>, 0..k) <@> lambda(i, j) -> Float64(j) |> compute
+let g2 = method_for(0..k, 0..k, 0..2) <@> lambda(i, j, l) -> i * 100 + j * 10 + l |> compute
+let rg = method_for(g) <@> lambda(row) -> reduce(row, (+)) |> compute
+let gg = g * 2.0 |> compute
+let e2 = g2(1, 0, 1)
+let ex = extents(g)
+function h(i: Int64) -> Float64 = g(i, 2)
+let hh = h(1)
+// EXPECT: xs = [2.0, 4.0, 8.0]
+// EXPECT: a = 127.0
+// EXPECT: u = 346.0
+// EXPECT: k = 2
+// EXPECT: g = [[0.0, 1.0, 2.0], [10.0, 11.0, 12.0]]
+// EXPECT: g1 = [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]
+// EXPECT: g2 = [0, 1, 10, 11, 100, 101, 110, 111]
+// EXPECT: rg = [3.0, 33.0]
+// EXPECT: gg = [[0.0, 2.0, 4.0], [20.0, 22.0, 24.0]]
+// EXPECT: e2 = 101
+// EXPECT: ex = (2, 3)
+// EXPECT: hh = 12.0

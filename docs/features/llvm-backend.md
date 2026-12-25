@@ -32,7 +32,8 @@ It is also a second compiler to check the first against.
 ## What it covers
 
 Numbers, booleans and strings; dense arrays of fixed size; symmetric and antisymmetric packed arrays of
-any rank; ragged rows and `group_by`; `let rec`, with `while`; folds; `match`; functions and recursion.
+any rank; ragged rows and `group_by`; arrays made by a map over a length known only when the program runs
+(`method_for(0..n) <@> f |> compute`); `let rec`, with `while`; folds; `match`; functions and recursion.
 In the last count (2026-10-17) it compiled 513 of 788 comparable test programs, 65%.
 
 It declines, among others:
@@ -41,7 +42,9 @@ It declines, among others:
 - files (NetCDF, Zarr, CSV, Icechunk), plots, CUDA and MPI;
 - a fold over one axis of a matrix (`reduce(A, (+))` at rank 2 or more);
 - `group_by` on text keys or on several keys;
-- most arrays whose size is known only when the program runs.
+- an array whose size is known only when the program runs, when a named function takes or returns it, when
+  a kernel makes it, when the map over it is triangular, or when a map that is not stored walks two such
+  arrays together (`zip`).
 
 `where omp` is accepted but starts no threads: a fold is vectorized instead, and the build says so.
 
@@ -65,7 +68,8 @@ It declines, among others:
 | compile and run times against C++ | `blade test llvm-bench` |
 
 `BLADE_LLVM_FACTS=off` leaves out what the compiler tells LLVM about aliasing and termination, which
-helps to find a wrong one.
+helps to find a wrong one. With `blade run --memcheck` the program prints how many blocks it allocated and
+freed, and a freed block is filled with a pattern, so a read after the free shows in the values.
 
 **Two measured dead ends.** Splitting a symmetric map into square tiles cost about 7% and won nothing, so
 it is off (`BLADE_LLVM_BRICKS` turns it on). Unrolling the loop over ragged rows helps only below about 8

@@ -2886,6 +2886,8 @@ let private genRaggedElementwisePeel (ctx: CodeGenContext) (info: ApplyInfo) (na
     let nameMap =
         withCaptureNames EnclosingNamesWin callable.Captures nameMap0
     let bodyStr = exprToCpp nameMap callable.Body
+    // a row's length, read once above its cells
+    let (rowLenDecls, rowLens) = readBoundsOnce (callableMayWrite callable) [ $"{arrName}.lens[__g]" ]
     let code =
         [ $"{ind}// ragged elementwise map over '{arrName}' (shape-preserving; shares extents/lens/offsets)"
           $"{ind}{outElemStr}* {name}__pool = new {outElemStr}[{arrName}.offsets[{arrName}.extents[0]]];"
@@ -2917,7 +2919,8 @@ let private genRaggedElementwisePeel (ctx: CodeGenContext) (info: ApplyInfo) (na
         @ peelLengthPragma ctx info peelOmpRequested peelRowLicensed (peelStreamBlocker ()) ind
         @ [ $$"""{{ind}}for (size_t __g = 0; __g < {{arrName}}.extents[0]; __g++) {"""
             $"{ind}    {name}__rows[__g] = {name}__pool + {arrName}.offsets[__g];"
-            $$"""{{ind}}    for (size_t __k = 0; __k < {{arrName}}.lens[__g]; __k++) {"""
+            yield! rowLenDecls |> List.map (fun l -> $"{ind}    {l}")
+            $$"""{{ind}}    for (size_t __k = 0; __k < {{rowLens[0]}}; __k++) {"""
             $"{ind}        const {inElemStr} {eName} = {arrName}[__g][__k];"
             $"{ind}        {name}__rows[__g][__k] = {bodyStr};"
             $$"""{{ind}}    }"""
@@ -4974,6 +4977,10 @@ and private genApplyCombinatorPriced (ctx: CodeGenContext) (name: string) (info:
                     at.IndexTypes
                     |> List.tryFindIndex (fun ix -> ix.Extent = extent)
                     |> Option.map (fun d -> $"{an}.extents[{d}]")))
+            // ... or the axis of an array the kernel captures (gap G670)
+            |> Option.orElseWith (fun () ->
+                resolveKernel info.Kernel |> Option.bind (fun rk ->
+                    capturedAxisCarrying rk.Callable extent |> Option.map (exprToCppCtx tempCtx)))
         | _ -> None
 
     preCode <- applyHaloExtentGuard ctx tempCtx ind info preCode

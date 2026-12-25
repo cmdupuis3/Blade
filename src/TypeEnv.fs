@@ -370,6 +370,19 @@ type ArrowVariant = {
     Origin: IRId
 }
 
+/// ONE VALUE USE of a generic declaration (formalism 4.3; TypeCheckSupport.
+/// instantiateGenericValueUse): its name standing where a value stands -- an
+/// argument, a tuple member, a block's value, a kernel slot. `Node` is the
+/// reference, typed at its own copy of the signature; `Decl` the same name at
+/// the declaration's type, whose variables `CopyOf` maps to the copy's.
+/// `Settled`: its parameters are known and its instance is chosen.
+type GenericValueUse = {
+    Node: TypedExpr
+    Decl: TypedExpr
+    CopyOf: Map<int, int>
+    mutable Settled: bool
+}
+
 /// A declaration's ARROW PARAMETER: an unannotated parameter its body applies
 /// to index-like arguments (`function first(c) = c(0) + 1.0`) and nothing in
 /// the body shaped. The parameter stays a generic variable; each CALL decides
@@ -425,6 +438,14 @@ type CoIterObligation = {
 /// Everything a copy must not fork lives in `Shared` (SharedTables, one per program, built by `emptyEnv`).
 type TypeEnv = {
     Variables: Map<string, VarInfo>
+    /// Set only by the unit walk of a body (TypeCheckInferUnits.enterCallee): the
+    /// functions its parameters stand for in the call being judged, by the
+    /// parameter's binder id.
+    ParamFunctions: Map<IRId, FunctionValue list>
+    /// Set by that walk too: the functions it is inside of, innermost first.
+    UnitWalks: UnitWalk list
+    /// And the assigned names it is reading the functions of, between two bodies.
+    FollowedNames: IRId list
     TypeDefs: Map<string, TypeDefInfo>
     /// Variant tag -> (parentTypeName, payloadType option)
     VariantTags: Map<string, string * IRType option>
@@ -599,6 +620,19 @@ type TypeEnv = {
     /// The program's shared tables: ONE object per program (SharedTables), never replaced by a copy.
     Shared: SharedTables
 }
+/// A function value as the unit walk sees it (TypeCheckInferUnits.functionValues):
+/// a lambda, a composition or a declaration's name, with the scope and the units
+/// of the names around the place it is written in.
+and FunctionValue = { Scope: TypeEnv; Known: Map<IRId, UnitSig option>; Function: TypedExpr }
+/// One function the unit walk is inside of: the units and the functions it was
+/// entered at, and the unit assumed for a recursive call at the same ones.
+and UnitWalk = {
+    Callee: TypedExpr
+    EnteredAt: UnitSig option list
+    EnteredWith: FunctionValue list option list
+    Assumed: UnitSig option
+    mutable Consulted: bool
+}
 /// THE PROGRAM'S SHARED TABLES (`TypeEnv.Shared`): one object per program, built by `emptyEnv`, so
 /// a write through `env.Shared.X` is seen by every copy of the environment. Every member is created
 /// here, once; no copy can replace one. The members come in six groups:
@@ -708,6 +742,18 @@ and SharedTables() =
     /// it (TypeCheckInfer.boundChecksForAssign). Bounds erase in lowering a type,
     /// so the binder's own type cannot say. Shared by reference.
     member val BoundedBinders : System.Collections.Generic.Dictionary<IRId, Blade.Ast.TypeExpr> = System.Collections.Generic.Dictionary<IRId, Blade.Ast.TypeExpr>() with get
+    /// The parameters and the typed body of each declaration that may take a
+    /// function or returns one, with the environment it was checked in: the unit of
+    /// its result depends on WHICH function a call passes, so it is computed at
+    /// the call (TypeCheckInferUnits.calledUnits). By binder id.
+    member val FuncUnitBodies : System.Collections.Generic.Dictionary<IRId, TypeEnv * TypedParam list * TypedExpr> = System.Collections.Generic.Dictionary<IRId, TypeEnv * TypedParam list * TypedExpr>() with get
+    /// The dimensionless-only intrinsics of the generic body being checked whose
+    /// argument mixes a parameter with a written unit (`log(x / scale)`, G540):
+    /// the unit seen so far and the refusal it would be. The parameter's unit
+    /// belongs to each call, so the body's scheme states a demand instead
+    /// (UnitScheme.Demands); one the scheme did not state is refused at the
+    /// declaration (TypeCheckInferDecl). Trimmed with each declaration.
+    member val DeferredUnitErrors : ResizeArray<UnitSig * TypeError> = ResizeArray<UnitSig * TypeError>() with get
     /// Named functions' `where comm(...)` groups (by param index): funcName ->
     /// int list list. Populated by checkFunctionDecl; must survive
     /// eta-expansion (etaExpandFunctionKernel) onto the loop-kernel wrapper, or
@@ -783,21 +829,29 @@ and SharedTables() =
     /// through when a kernel calls one (D12, Deduce.checkSwapLaw).
     /// Shared by reference.
     member val FuncWitnessBodies : System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr> = System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr>() with get
+    /// The same, whatever the body's effects are: read for the ROW a function
+    /// returns (TypeCheckSupport.rowInlineFn). Shared by reference.
+    member val FuncRowBodies : System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr> = System.Collections.Generic.Dictionary<IRId, IRId list * TypedExpr>() with get
     /// Every name the program assigns anywhere (Unfold.assignedNamesOf, filled
     /// by checkProgram): a binding of such a name holds no body in
     /// FuncWitnessBodies / FuncPackBodies -- a prover would read the body it
     /// had first, not the one a call reaches (G448). Shared by reference.
     member val AssignedNames : System.Collections.Generic.HashSet<string> = System.Collections.Generic.HashSet<string>() with get
+    /// The functions (or tuples and arrays of functions) each such name was assigned
+    /// so far, after the one it was bound to: the units of a call through it
+    /// (TypeCheckInferUnits.functionValues). By binder id. Shared by reference.
+    member val AssignedFunctions : System.Collections.Generic.Dictionary<IRId, ResizeArray<FunctionValue>> = System.Collections.Generic.Dictionary<IRId, ResizeArray<FunctionValue>>() with get
     /// The reynolds ADVICE held back for an ANTISYMMETRIC clause-free
     /// `reynolds(g, Antisymmetric)` over a repeated array (design-finding
     /// note 9): wrapped kernel body span -> (message, warning span) list.
-    /// Emitted by checkProgram after every module is checked, unless a `<$>`
-    /// / `@>>` stage consumes a map of that kernel (ReynoldsStagedKernels):
-    /// with the clause every map of the kernel is packed and such a stage must
-    /// be sign-odd (BL4015), so the pin could make the program invalid.
+    /// Emitted by checkProgram after every module is checked, unless a stage,
+    /// another map or a choice reads a map of that kernel
+    /// (ReynoldsStagedKernels): with the clause every map of the kernel is
+    /// packed and such a reader must be sign-odd (BL4015) or packed alike, so
+    /// the pin could make the program invalid.
     /// Shared by reference.
     member val ReynoldsAntiAdvice : System.Collections.Generic.Dictionary<Span, (string * Span) list> = System.Collections.Generic.Dictionary<Span, (string * Span) list>() with get
-    /// Body spans of the reynolds-wrapped kernels a `<$>` / `@>>` stage consumes a map of.
+    /// Body spans of the reynolds-wrapped kernels with such a reader (TypeCheckInferApply.noteStagedReynolds).
     member val ReynoldsStagedKernels : System.Collections.Generic.HashSet<Span> = System.Collections.Generic.HashSet<Span>() with get
     /// A declaration's error that must not cost the program the declaration
     /// itself: the declaration registers (so its uses resolve and do not
@@ -806,6 +860,11 @@ and SharedTables() =
     /// drains it after every checkDecl). G537: an empty static struct, BL3040.
     /// Shared by reference.
     member val HeldDeclErrors : ResizeArray<TypeError> = ResizeArray<TypeError>() with get
+    /// The static functions with no one run-time type (gap G1055), whose result's
+    /// type grows with each call of themselves, by the binder id a use of one
+    /// carries: its name and its declaration's place. A run-time use of one is
+    /// refused (TypeCheck.settleUnfoldingOnly).
+    member val UnfoldingOnly : System.Collections.Generic.Dictionary<IRId, string * Span> = System.Collections.Generic.Dictionary<IRId, string * Span>() with get
     /// `static function` DECLARATION -> the folded statics of the module that
     /// declares it (its `Functions` holds this one), filled when that module is
     /// checked. An importer's `StaticFunctions` holds the same declaration
@@ -859,6 +918,15 @@ and SharedTables() =
     /// integer EnumIdx the subscript is a label (formalism 3.10), so the call is
     /// that of the array instance, whose body reads it as one.
     member val FuncAxisLabelParams : System.Collections.Generic.Dictionary<IRId, Set<int>> = System.Collections.Generic.Dictionary<IRId, Set<int>>() with get
+    /// The parameters of a declaration whose value its
+    /// body hands, whole or inside a tuple, to a width-only `Tuple<N>` parameter
+    /// -- `function g(a) = f(a)`, `g(a, b) = f((a, b))` over `f(r: Tuple<2>)`,
+    /// or to such a parameter of another -- G545. The tuple's components decide
+    /// the inner call's instance, so a call of this one with a settled argument
+    /// there is the call of its instance at that argument in turn. The body's
+    /// own `Tuple<N>` parameters are read off the declaration.
+    /// Keyed by id like FuncSigVarRange. Shared by reference.
+    member val FuncTupleInstanceParams : System.Collections.Generic.Dictionary<IRId, Set<int>> = System.Collections.Generic.Dictionary<IRId, Set<int>>() with get
     /// Function BINDER ID -> the parameters declared at a SYMBOLIC rank
     /// (`x: T^k`) whose rank the body's routing decided (a `reduce` over an
     /// unshaped operand synthesizes rank 1). A call handing such a parameter
@@ -934,6 +1002,13 @@ and SharedTables() =
     /// already fixed (an array instance's own instances keep its arrays), and
     /// the ORIGIN binder (the original declaration). Shared by reference.
     member val ArrowDeclSources : System.Collections.Generic.Dictionary<IRId, FunctionDecl * TypeEnv * Map<int, IRType> * IRId> = System.Collections.Generic.Dictionary<IRId, FunctionDecl * TypeEnv * Map<int, IRType> * IRId>() with get
+    /// The binders in ArrowDeclSources that are NESTED functions (a block's
+    /// `function`, a named block lambda): the source is the lambda, and an
+    /// instance is the lambda checked again at the use (TypeCheckInferDecl.
+    /// checkNestedVariant). One that calls itself has no source: it is in
+    /// RecursiveNestedFunctions. Shared by reference.
+    member val NestedInstanceSources : System.Collections.Generic.HashSet<IRId> = System.Collections.Generic.HashSet<IRId>() with get
+    member val RecursiveNestedFunctions : System.Collections.Generic.HashSet<IRId> = System.Collections.Generic.HashSet<IRId>() with get
     /// The array instances made so far (ArrowVariant), keyed by origin and the
     /// parameter types fixed. Registered before the instance's body is checked,
     /// so its recursive calls reach it. Shared by reference.
@@ -980,11 +1055,12 @@ and SharedTables() =
     /// that hands that parameter an enclosing generic declaration's own variable
     /// moves the demand onto it (GONumericOperand), judged at each of its calls.
     member val OpenNumericDemands : System.Collections.Generic.Dictionary<int, string * bool> = System.Collections.Generic.Dictionary<int, string * bool>() with get
-    /// Unannotated kernel parameters the body pinned to a bare number while they
-    /// were open (`lambda(x) -> fma(x, 1.0, h)`), with the unit of the cells the
-    /// map hands them (G769): the unit walks read a reference to one here, where
-    /// its type has none.
-    member val PinnedParamUnits : System.Collections.Generic.Dictionary<IRId, UnitSig> = System.Collections.Generic.Dictionary<IRId, UnitSig>() with get
+    /// Unannotated kernel parameters whose type says another unit than the cells the
+    /// map hands them, with the cells' unit, which the unit walks read in its place:
+    /// one the body pinned to a bare number while it was open (`lambda(x) -> fma(x,
+    /// 1.0, h)`, G769), and one that shares its variable with a parameter over cells
+    /// with a unit (`lambda(x, y) -> f(x, y)` over meters and bare numbers, G945).
+    member val PinnedParamUnits : System.Collections.Generic.Dictionary<IRId, UnitSig option> = System.Collections.Generic.Dictionary<IRId, UnitSig option>() with get
     /// Open parameters of a one-value callee (an alias, a section, a lambda
     /// applied where written) a NUMERIC argument met without binding them
     /// (R10): a later Bool / String / struct argument is refused there instead
@@ -1015,6 +1091,11 @@ and SharedTables() =
     /// (`(lambda(f, x) -> f(x))(idg, Int64(7))` is idg at Int64), instead of
     /// a Float64 default the argument would be converted into.
     member val GenericUseCopyVars : System.Collections.Generic.HashSet<int> = System.Collections.Generic.HashSet<int>() with get
+    /// The value uses of generic declarations, in the order they were typed
+    /// (GenericValueUse): settled as the types they meet become known
+    /// (TypeCheckSupport.settleGenericValueUses), judged at the end of the
+    /// declaration they stand in and of the program. Shared by reference.
+    member val GenericValueUses : ResizeArray<GenericValueUse> = ResizeArray<GenericValueUse>() with get
     /// ARROW APPLICATIONS (ArrowApplication) whose head is still open, in the
     /// order they were typed. Discharged when the head meets what is passed
     /// to it (a call's argument), at the end of the declaration whose body
@@ -1211,6 +1292,9 @@ and SharedTables() =
 
 let emptyEnv () = {
     Variables = Map.empty
+    ParamFunctions = Map.empty
+    UnitWalks = []
+    FollowedNames = []
     TypeDefs = Map.empty
     Segmentations = Map.empty
     VariantTags = Map.empty

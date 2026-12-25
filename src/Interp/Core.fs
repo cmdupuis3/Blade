@@ -1701,12 +1701,7 @@ and evalCall (st: InterpState) (callable: IRCallable) (captures: Map<IRId, Value
     // marks "deliberately unlocated", which Run.fs's binding fallback does not
     // overwrite); an ANONYMOUS lambda or section (`lambda in s`, `(+) in s`)
     // leaves it to its enclosing declaration. The frame stays pushed.
-    let anonymous =
-        let n = callable.SourceName
-        // the exact anonymous names Lowering writes (`unboundLambdaWhat`: `lambda`, an operator's
-        // `(+)`, `.. in <scope>`), never a prefix test -- `lambda_guard` is a legal user name
-        // (the second Codex look of W4-3, NEW 4)
-        inlineHoist || System.String.IsNullOrEmpty n || n = "lambda" || n.StartsWith "(" || n.Contains " in "
+    let anonymous = isAnonymousCallable callable
     let result =
         try
             let r = evalExpr st frame callable.Body
@@ -2059,7 +2054,9 @@ let rec evalBinding (st: InterpState) (env: Env) (b: IRBinding) : Value =
     // A let chain whose final value defers (CodeGen.genLetChainBinding emits
     // the inner lets, then defers the final value under the binding's name):
     // bind the inner lets, then classify the final value as the binding.
-    | v when letChainDefers env b.Type v ->
+    // A grouping whose key array was written in place is such a chain too: its
+    // regime is on the binding (IRLift binds the key array first).
+    | v when letChainDefers env b.Type v || (snd (peelLetChain v)).IsIRGroupKeys ->
         let (lets, finalExpr) = peelLetChain v
         evalExpr st env (wrapLets lets (IRLit IRLitUnit)) |> ignore
         evalBinding st env { b with Value = finalExpr }

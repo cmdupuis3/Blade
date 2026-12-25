@@ -452,6 +452,8 @@ array's annotation:
 Multi-key form requires rank-1 key arrays over the same outer extent; the
 compound key is always dynamic (tuple-keyed hash).
 
+A key array may be written in place: `let g = group_keys(Int64([0, 1, 0, 1]))`.
+
 ### A `group_keys` result is name-keyed, not a value
 
 `group_keys` and `group_by` are joined by a **binding name**. Codegen stores the
@@ -885,7 +887,8 @@ sort : Array<T like I> × (T -> K) -> Array<T>   // fresh anonymous rank-1 index
 ```
 
 Takes a **key extractor**, not a comparator; ascending by key
-(`lambda(t) -> -t` for descending). Stable. The key order is a **total
+(`lambda(t) -> -t` for descending); a function of two parameters is refused
+(BL3002), as it is for a `mask`. Stable. The key order is a **total
 preorder**, the same in every lane: every NaN key orders before every other
 key and all NaNs tie (they keep their input order), `-0.0` and `+0.0` tie,
 other keys compare by `<`; String keys compare by Unicode CODE POINT (the

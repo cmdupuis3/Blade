@@ -1,0 +1,10 @@
+// TEST: private-memo 204: a map that reads cells of a map that can fail
+// The negative twin of 203: `w` divides by a zero, so `v` can fail too. Neither
+// is filled where it is bound: the use is never reached, and nothing fails.
+type I = Idx<5>
+let x: Array<Int64 like I> = [1, 2, 4, 8, 0]
+let w = method_for(x) <@> lambda(e) -> 60 / e
+let v = method_for(range<I>) <@> lambda(i) -> w(i) * 10 + 1
+function f(q: Int64) -> Int64 = if q > 0 then v((2 : I)) else -1
+let a = f(0)
+// EXPECT: a = -1

@@ -1380,7 +1380,7 @@ let rec private viewBase (e: TypedExpr) (consumed: int) : (TypedExpr * int * int
     | _ -> None
 
 /// `extents(b)` at record `slot` of an array of `rank` records.
-let private recordExtent (b: TypedExpr) (rank: int) (slot: int) (span: Blade.Ast.Span) : TypedExpr =
+let internal recordExtent (b: TypedExpr) (rank: int) (slot: int) (span: Blade.Ast.Span) : TypedExpr =
     let intTy = IRTScalar ETInt64
     let mk kind ty = mkTypedSpan kind ty span
     if rank = 1 then mk (TExprExtents b) intTy

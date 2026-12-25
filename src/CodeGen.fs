@@ -1295,6 +1295,12 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
              | _ -> ())
             currentNames <- Map.add id varName currentNames
             [$"{indent}auto {varName} = {valStr};"] @ extentBind
+        // ... and a packed pool, under the free its callee recorded (gap G981).
+        | IRApp (fn, _, _) when packedOwnedType (inferExprType value) && freshReturnOf fn = FreshPool ->
+            let valStr = exprToCpp currentNames value
+            registerReturnedPacked fn varName
+            currentNames <- Map.add id varName currentNames
+            [$"{indent}auto {varName} = {valStr};"]
         // Deterministic deallocation, partial SPARSE reads: the FUNCTION-BODY
         // twin of genScalarBinding's gather registration. `let g = S((k, _))`
         // renders as a make_*sparse_gather* call that deep-copies into storage
@@ -2370,6 +2376,8 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
             hv @ [(id, v')])
     let (retHoist, retExpr) = hoistFreshPoolCallArgs ctx builder retExpr
     let lets = lets @ retHoist
+    let (retNumbers, retExpr) = nameReturnedNumbers ctx builder lets retExpr
+    let lets = lets @ retNumbers
     // G190 (e): a body RETURNING a bare range (`function make(n: Int64) =
     // 0..n`) had no rendering (BL7001, "no rule for IRRange in expression
     // position"); a let of one is statement-shaped and handled (the IRRange
@@ -2953,6 +2961,7 @@ and private genFuncDefCore (ctx: CodeGenContext) (builder: IRBuilder) (funcDef: 
                         (Blade.LinAlgPatterns.reproScopeDepth ()).Value - 1
             else genFuncBodyWith bodyCtx builder bodyNames bodyInd sameCell (returnedTablesOf funcDef.Id) funcDef.Body
         finally Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor None
+    noteReturnedPacked funcDef bodyStmts
     // a certified body whose return arm was never reached (an emitted spine
     // the frame did not render as certified) records its decline here
     (match sameCell with
@@ -3076,6 +3085,7 @@ and private genFuncDefAsLambdaCore (ctx: CodeGenContext) (builder: IRBuilder) (f
                         (Blade.LinAlgPatterns.reproScopeDepth ()).Value - 1
             else genFuncBodyWith bodyCtx builder bodyNames bodyInd None (returnedTablesOf funcDef.Id) funcDef.Body
         finally Blade.OptimizePlans.PoolReuseTable.setCurrentReturnDonor None
+    noteReturnedPacked funcDef bodyStmts
     let reproNote =
         if funcDef.IsRepro
         then [$"{bodyInd}// [repro] main-local emission: routing vetoed, but the contraction attribute cannot attach to a lambda -- bind this function's inputs at module level to restore the full guarantee"]
@@ -4060,7 +4070,10 @@ let private computeModuleCaptureHoistIds
             | IRParallel _ | IRFusion _ | IRBind _ | IRZip _ | IRVar _ | IRTuple _ -> true
             | _ -> false
         let inputsOf (value: IRExpr) =
-            let refs = collectVarRefsIR value
+            // a run-time range's bounds stand in its index types (G982, as G246 above)
+            let refs =
+                Set.union (collectVarRefsIR value)
+                          (Blade.Optimize.embeddedExtentExprs value |> List.map collectVarRefsIR |> Set.unionMany)
             let kernelCaps =
                 refs |> Set.toList |> List.collect (fun r ->
                     match Map.tryFind r byId with
@@ -4367,6 +4380,7 @@ let private withReturnedCarriers (builder: IRBuilder) (modul: IRModule) : IRModu
 /// missing install in the split-timing entry would silently demote every callee
 /// to NotFresh (leaks only, but a divergence between the two modes).
 let private installModuleFacts (modul: IRModule) : unit =
+    placeLambdas modul
     let facts = (emission ()).Facts
     // The bodies that take the Int64 -> Float64 split (needs the callables table).
     setI64SplitReach (i64SplitReachOf modul)
@@ -4396,10 +4410,9 @@ let private installModuleFacts (modul: IRModule) : unit =
     let installMoves (moves: OwnedMoves) =
         facts.OwnedMoveAssigns.Value <- moves.Moves
         facts.OwnedMoveLent.Value <- moves.Lent
-    let foreseen = computeOwnedMoveAssigns true false modul
-    if not foreseen.Moves.IsEmpty then
-        installMoves foreseen
-        settleReturns ()
+    foreseeOwnedMoves true modul (fun moves ->
+        installMoves moves
+        settleReturns ())
     facts.GroupedCaptureFacts.Value <- computeGroupedCaptureFacts modul
     facts.FunctionParamIds.Value <- computeFunctionParamIds modul
     // Also after the callables table: kernel bodies are resolved through it.

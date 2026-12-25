@@ -1,0 +1,8 @@
+// TEST: A Recursion That Applies A Function Changing The Unit Each Time (rejects)
+// ERROR: BL3006
+// Gap G1054: with `sq` the result is meters, meters^2 or meters^4, as `n` says.
+Unit meters
+function sq(v) = v * v
+function iter(f, n: Int64, x) = if n <= 0 then x else f(iter(f, n - 1, x))
+let q: Float64<meters> = 3.0
+let r = iter(sq, 2, q)

@@ -963,7 +963,7 @@ let private leavesWidth (op: BinOp) (lv: StaticValue) (rv: StaticValue) : bool =
 
 /// A static's value read by name, at the width `Widths` and with the unit
 /// `Quantities` record for it.
-let private atRecordedWidth (env: StaticEnv) (name: string) (v: StaticValue) : StaticValue =
+let atRecordedWidth (env: StaticEnv) (name: string) (v: StaticValue) : StaticValue =
     if env.Locals.Contains name then v else
     match Map.tryFind name env.Quantities with
     // (A reader that rebinds a name itself is answered by its own value.)

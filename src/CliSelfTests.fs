@@ -2555,6 +2555,8 @@ let private guardLocCases : GuardLocCase list =
       guardLocCase "let_lambda" "let k = lambda(i: Int64) -> match i with\n    | 5 -> Int64(1)\nlet base = Int64([10, 20, 30])\nlet a = k(base(0) - 6)\n" bl8002 (Some 1) [ "k" ]
       guardLocCase "block_tuple" (blockFn true) bl8002 None [ "cap" ]
       guardLocCase "block_plain" (blockFn false) bl8002 None [ "cap" ]
+      // an anonymous kernel inside the block-local function has no place either (gap G983)
+      guardLocCase "block_kernel" "type R = Idx<3>\nlet base = Int64([10, 20, 30])\nlet r = {\n    let k: Int64 = base(0) - 10\n    function cap(i: Int64) -> Int64 = {\n        let v = method_for(range<R>) <@> lambda(j) -> match Int64(j) + i + k with\n            | 5 -> Int64(1)\n        |> compute\n        reduce(v, (+))\n    }\n    cap(5)\n}\n" bl8002 None [ "cap" ]
       guardLocCase "a7c_default" a7cSource bl8002 (Some 5) [ "kernel" ]
       { guardLocCase "a7c_kept_inline" a7cSource bl8002 (Some 5) [ "kernel" ] with Extra = [ ("BLADE_EPILOGUE_LEGS", "1") ] }
       // W4B-D (the second Codex look of W4-3, NEW 4): a PROGRAM-WRITTEN
@@ -4035,8 +4037,10 @@ let private runStrictPinTests () : TH.BlockResult =
 /// The IR validator's USER-error backstops report their own code at the
 /// command line. The cast-obligation sweep (IRValidate check 1c) finds a
 /// generic function's float-to-integer cast at an instance only
-/// monomorphization produced -- `outer` forwards its own open variable, so no
-/// seam before it sees the Float64. The compile lane used to stamp every
+/// monomorphization produced -- `outer` maps the function over cells of its
+/// own open variable, so no seam before it sees the Float64 (a function
+/// forwarded as a value is instantiated at the use since G538, and the type
+/// checker refuses that one itself). The compile lane used to stamp every
 /// validation message BL6001 ("IR validation error") with "BL3019:" buried in
 /// the text; it now maps them through IRValidate.diagnosticOfValidationMessage.
 /// (The corpus harness matches a pinned code anywhere in the refusal text, so
@@ -4050,9 +4054,8 @@ let private runValidationCodeTests () : TH.BlockResult =
         results.Add((name, outcome))
     let src =
         "function toint(x: T^0) -> Int64 = Int64(x)\n\
-         function applyG(g: (T) -> Int64, x: T) -> Int64 = g(x)\n\
-         function outer(x: T^0) -> Int64 = applyG(toint, x)\n\
-         let r = outer(Float64(2.5))\n"
+         function outer(xs: T^1) = method_for(xs) <@> toint |> compute\n\
+         let r = outer(Float64([2.5, 1.5]))\n"
     let tmpDir = Path.Combine(Path.GetTempPath(), "blade_validation_codes_" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory(tmpDir) |> ignore
     let quietly (f: unit -> 'a) : 'a =
@@ -7664,7 +7667,7 @@ let internal testKeyTable : TestKeyRow list =
       { Keys = [ "pgoracle"; "pg-oracle" ]; Run = Blocks [ Blade.Tests.PgOracleReview.runPgOracleTests ] }
       // Standalone C++ runtime-layout tests for the contiguous-backing
       // allocate<>: contiguity/cardinality invariants value-checking Blade tests cannot catch.
-      { Keys = [ "alloc" ]; Run = Blocks [ Blade.Tests.AllocTests.runAllocLayoutTests ] }
+      { Keys = [ "alloc" ]; Run = Blocks [ Blade.Tests.AllocTests.runAllocLayoutTests; Blade.Tests.AllocTests.runInterpLengthTests ] }
       // Standalone C++ wreath-class storage tests: segment-peeled traversal
       // order, cardinality fold, rank/unrank bijection, canon signs, overflow walls.
       { Keys = [ "orbwreath"; "orb-wreath" ]; Run = Blocks [ Blade.Tests.OrbWreathTests.runOrbWreathTests ] }

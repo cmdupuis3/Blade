@@ -101,5 +101,36 @@ let d = Float64(0..n) |> compute
 let b: Array<Float64 like Idx<3>> = d        // stops here: 4 cells, not 3
 ```
 
-The same comparison is made for a struct field, a declared result, a component of a tuple parameter, a
-call through a function value, and a later arm of an `if` or `match` whose first arm has a fixed length.
+The same comparison is made for a parameter (also of a method, of a kernel, and in a function type such as
+`Array<Float64 like Idx<3>> -> Float64`), a struct field, a constructor's payload, a declared result, a
+component of a tuple parameter, a call through a function value, and a later arm of an `if` or `match` whose
+first arm has a fixed length. A row of an array literal gives BL8006.
+
+```blade sketch
+let xs = [3, 1, 3, 1, 3]
+let s: Array<Int32 like Idx<4>> = unique(xs)   // two values
+// stops the program: BL8011
+```
+
+An assignment to a `let mut` must match what compile time knows of it: the element type, the rank, and the
+length when the binding fixed one. A written type fixes a length, and so does a first value whose length is
+known at compile time, such as a literal. (When both lengths are known, the refusal is BL3016.)
+
+```blade sketch
+let mut s = Float64([1.0, 1.0, 2.0, 2.0])   // four cells from here on
+s = unique(Float64([1.0, 1.0, 2.0]))        // two values
+// stops the program: BL8011
+```
+
+A length known only at run time is not part of what an assignment must match. A `let mut` that starts with
+such an array may take one of another length:
+
+```blade sketch
+let n = 2
+let mut p = Float64(0..n) |> compute
+p = Float64([1.0, 2.0, 3.0, 4.0])           // four cells now
+```
+
+A filtered array (`compound`, a sparse one) is not a dense array: under a dense type it is refused (BL3001),
+and so is one handed to a parameter that declares a dense array of a fixed length.
+Where nothing fixes a length, nothing is compared: a `let` without a type has the length of its value.

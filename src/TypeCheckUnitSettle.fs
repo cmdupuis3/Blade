@@ -88,6 +88,14 @@ let private operatorName (op: BinOp) : string =
     | OpMod -> "remainder"
     | _ -> "comparison"
 
+/// The unit of the cells of `arr`, whose walk gave `walked`: a computed array's
+/// type may carry the unit of one operand only, and a kernel parameter that shares
+/// its type variable with another may carry the other's (PinnedParamUnits, G945).
+let private cellUnits (s: Settle) (arr: TypedExpr) (walked: UnitSig option) : UnitSig option =
+    match arr.Kind with
+    | TExprVar (_, id, _) when s.Env.Shared.PinnedParamUnits.ContainsKey id -> walked
+    | _ -> walked |> Option.orElseWith (fun () -> elemUnits s arr.Type)
+
 /// A lambda body's expression with its conversions, and its unit. None is "no
 /// claim", as in kernelBodyUnits: nothing converts against it.
 let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * UnitSig option =
@@ -116,10 +124,9 @@ let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * U
         (match Map.tryFind id bound with
          | Some u -> u
          | None ->
-            match elemUnits s e.Type, s.Env.Shared.PinnedParamUnits.TryGetValue id with
-            | Some u, _ -> Some u
-            | None, (true, u) -> Some u
-            | None, _ -> None)
+            match s.Env.Shared.PinnedParamUnits.TryGetValue id with
+            | true, u -> u
+            | _ -> elemUnits s e.Type)
     | TExprBinOp (mode, op, l, r) ->
         let l', lu = whole l
         let r', ru = whole r
@@ -209,12 +216,12 @@ let rec private settle (s: Settle) (bound: Bound) (e: TypedExpr) : TypedExpr * U
     | TExprIndex (arr, idxs, id) ->
         let arr', au = whole arr
         { e with Kind = TExprIndex (arr', idxs |> List.map (whole >> fst), id) },
-        au |> Option.orElseWith (fun () -> elemUnits s arr.Type)
+        cellUnits s arr au
     | TExprReduce (arr, kernel, init) ->
         let arr', au = whole arr
         let kernel' = fst (whole kernel)
         { e with Kind = TExprReduce (arr', kernel', init |> Option.map (whole >> fst)) },
-        au |> Option.orElseWith (fun () -> elemUnits s arr.Type)
+        cellUnits s arr au
     // A member of a tuple in reach (`let (p, q) = (x * x, t)`) is what was put there.
     | TExprTupleIndex (value, { Kind = TExprLit (LitInt k) }) when (List.tryItem (int k) (memberUnits s bound value)).IsSome ->
         typedExprMapChildren (whole >> fst) e, (memberUnits s bound value)[int k]

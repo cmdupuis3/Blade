@@ -2561,8 +2561,8 @@ let one = contains(evens, Int64(44))
             | Error e -> fail pin ("refused for another reason: " + e)
             | Ok _ -> fail pin "emitted: the rebinding inside the loop would be read after it"
     // G536: an unseeded fold over a run-time length is emitted with its BL8003
-    // test; one over literal extents, and a seeded one, carry no test; a map
-    // over a run-time range outside a fold is still refused by name.
+    // test; one over literal extents, and a seeded one, carry no test (a
+    // map over a run-time range outside a fold: G600 below).
     let g536Prefix = "let n = Int64(floor(3.5))\n"
     let bl8003 = "error[BL8003]: reduce: empty array"
     for (pin, src, tested) in
@@ -2588,10 +2588,54 @@ let one = contains(evens, Int64(44))
      | Error e when e.Contains "calls that write nothing" -> pass "g601_writing_bound_refused" "refused by name; the C++ lane takes it"
      | Error e -> fail "g601_writing_bound_refused" ("refused for another reason: " + e)
      | Ok _ -> fail "g601_writing_bound_refused" "emitted: this lane's order rules do not read a range's bound")
-    (match emitUnder [] "facts" (g536Prefix + "let m = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0 |> compute\nlet a = m(0)\n") with
-     | Error e when e.Contains "a loop level with a runtime extent" -> pass "g536_map_outside_a_fold_refused" "refused by name; the C++ lane takes it"
-     | Error e -> fail "g536_map_outside_a_fold_refused" ("refused for another reason: " + e)
-     | Ok _ -> fail "g536_map_outside_a_fold_refused" "emitted: no consumer but the fold takes a run-time axis")
+    // G600: a map over a run-time length is stored by this lane too (the pin
+    // g536_map_outside_a_fold_refused said it was refused). The length is the
+    // pool's size and the bound of its loops; a deferred map's length is fixed
+    // where the map is declared; what this lane has no shape for is refused by name.
+    let g600 (pin: string) (body: string) (judge: Result<string, string> -> Result<string, string>) =
+        match judge (emitUnder [] "facts" (g536Prefix + body)) with
+        | Ok detail -> pass pin detail
+        | Error why -> fail pin why
+    let emitted (wanted: string -> bool) (what: string) =
+        function
+        | Error e -> Error ("declined: " + e)
+        | Ok (ll: string) -> if wanted ll then Ok what else Error ("emitted without: " + what)
+    let sizedByRegister = System.Text.RegularExpressions.Regex(@"call ptr @blade_alloc_cells\(i64 %")
+    g600 "g600_computed_map_of_run_time_length" "let m = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0 |> compute\nlet a = m(0)\n"
+        (emitted sizedByRegister.IsMatch "a pool sized by a register")
+    g600 "g600_deferred_map_folded" "let m = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0\nlet a = reduce(m, (+))\n"
+        (emitted (fun ll -> ll.Contains bl8003) "the BL8003 test of an unseeded fold")
+    g600 "g600_deferred_map_read_by_a_function"
+        "let m = method_for(0..n) <@> lambda(i) -> Float64(i) * 2.0\nfunction f(k: Int64) -> Float64 = m(k) + m(0)\nlet a = f(1) + f(0)\n"
+        (emitted (fun _ -> true) "native")
+    g600 "g600_two_axes_size_checked" "let m = method_for(0..n, 0..n) <@> lambda(i, j) -> Float64(i * j) |> compute\nlet a = m(0, 0)\n"
+        (emitted (fun ll -> ll.Contains "llvm.smul.with.overflow.i64") "the checked product of the lengths")
+    // the C++ lane refuses this join (functions/1057, gap G209), so this one must
+    g600 "g600_join_over_a_run_time_range_refused"
+        "function h(k: Int64) -> Int64 = {\n    let p = method_for(0..k) <@> lambda(i) -> i * 2\n    let (s, t) = object_for(<&!>) <@> (reduce(p, (+)), reduce(p, (+), 1))\n    s + t\n}\nlet a = h(n)\n"
+        (function
+         | Error e when e.Contains "gap G209" -> Ok "refused by name, as in the C++ lane"
+         | Error e -> Error ("refused for another reason: " + e)
+         | Ok _ -> Error "emitted: a reading the C++ lane refuses to give")
+    g600 "g600_prodsum_compares_its_run_time_lengths"
+        "let u = Float64(0..n) |> compute\nlet w = Float64(0..n + 2) |> compute\nlet a = prodsum(u, w)\n"
+        (emitted (fun ll -> ll.Contains "BL8011") "the BL8011 test of the operands' lengths")
+    // the lengths are compared where the map is used, not where it is declared
+    g600 "g600_deferred_zip_of_run_time_lengths_refused"
+        "let u = Float64(0..n) |> compute\nlet w = Float64(0..n + 2) |> compute\nlet m = method_for(zip(u, w)) <@> lambda(p, q) -> p - q\nlet a = 1\n"
+        (function
+         | Error e when e.Contains "compared where it is used" -> Ok "refused by name; the C++ lane takes it"
+         | Error e -> Error ("refused for another reason: " + e)
+         | Ok _ -> Error "emitted: the test would stand at the declaration")
+    g600 "g600_extent_read_forces_a_deferred_map"
+        "let m = method_for(0..n) <@> lambda(i: Int64) -> Int64(8) / i\nlet a = extents(m)\n"
+        (emitted sizedByRegister.IsMatch "the map is stored where its length is read")
+    g600 "g600_function_returning_a_run_time_length_refused"
+        "function f(k: Int64) = {\n    method_for(0..k) <@> lambda(i) -> Float64(i) |> compute\n}\nlet a = f(n)\n"
+        (function
+         | Error e when e.Contains "the llvm lane handles arrays over static Idx<n> axes" -> Ok "refused by name; the C++ lane takes it"
+         | Error e -> Error ("refused for another reason: " + e)
+         | Ok _ -> Error "emitted: a call has no way to hand back a run-time length")
     // G205 (round 4 wave 7): a let-bound lambda spliced at each KERNEL use
     // stays INLINE -- the kernels never call the binding (its std::function
     // value, kept for other uses, is never invoked in the C++ lane), no

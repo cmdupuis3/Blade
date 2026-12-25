@@ -255,18 +255,23 @@ let storeOfValues (elemTy: IRType) (vs: Value[]) : Store =
     | _ -> SObj (Array.copy vs)
 
 /// A cell count as the length of one .NET array, which is what a store here is.
-/// A longer one is an array this evaluator has no room for: the compiled lanes
-/// allocate it, and `int n` would quietly make a shorter array (gap G736).
+/// It holds at most `Array.MaxLength` (2^31 - 57) cells. A longer one is a legal
+/// program this evaluator has no room for: the compiled lanes count in 64 bits
+/// and allocate it, and `int n` would quietly make a shorter array (gap G736).
 let cellCount (n: int64) : int =
     if n > int64 System.Array.MaxLength then
-        raise (ArrayOpUnsupported $"an array of {n} cells (the interpreter stores at most {System.Array.MaxLength})")
+        raise (ArrayOpUnsupported $"error[BL7001]: the interpreter holds at most {System.Array.MaxLength} cells in one array; this one has {n}")
     int n
 
 /// The cells of a dense array of these extents, as `cellCount`.
 let cellCountOf (extents: int64 seq) : int =
     let n = extents |> Seq.fold (fun acc e -> acc * bigint e) 1I
-    if n > bigint System.Int64.MaxValue then raise (ArrayOpUnsupported $"an array of {n} cells")
+    if n > bigint System.Int64.MaxValue then
+        raise (ArrayOpUnsupported $"error[BL7001]: the interpreter holds at most {System.Array.MaxLength} cells in one array; this one has {n}")
     cellCount (int64 n)
+
+/// `cellCountOf` by the name Run.fs calls it.
+let denseLength (extents: int64[]) : int = cellCountOf extents
 
 /// Reshape a FLAT row-major store (length = product of extents) into the nested
 /// row structure for `extents.[dim..]`. Rank-1 (innermost) returns the flat leaf.
@@ -274,10 +279,8 @@ let rec private reshapeFlat (extents: int64[]) (dim: int) (flat: Store) : Store 
     if dim >= extents.Length - 1 then
         flat
     else
-        let outer = int (extents[dim])
-        let innerLen =
-            [ for d in dim + 1 .. extents.Length - 1 -> int (extents[d]) ]
-            |> List.fold (*) 1
+        let outer = cellCount (extents[dim])
+        let innerLen = cellCountOf (extents[dim + 1 ..])
         SNested (Array.init outer (fun r -> reshapeFlat extents (dim + 1) (sliceStore flat (r * innerLen) innerLen)))
 
 /// The buffer of a compound or sparse array: flat when the masked axes are all
@@ -555,7 +558,7 @@ let allocWreath (elemTy: IRType) (idxTys: IRIndexType list)
     { ElemType = elemTy
       IndexTypes = idxTys
       Extents = Array.create axes n
-      Data = storeOfElemType elemTy (int cells) }
+      Data = storeOfElemType elemTy (cellCount cells) }
 
 /// Number of stored cells of a wreath pool (its flat store length).
 let wreathCellCount (arr: BladeArray) : int = storeLen arr.Data
@@ -1921,8 +1924,9 @@ let buildCompound (arrType: IRArrayType) (dense: BladeArray) (mask: BladeArray) 
     let (table, rankOf, card) = buildCompoundIndex leadExtents maskBits
     let trailing = dense.Extents |> Array.skip (min leadRank dense.Extents.Length)
     let denseVals = flatLeaves dense
-    let itrail = int (Array.fold (*) 1L trailing)
-    let compact = Array.create (int card * itrail) VUnit
+    let trail = Array.fold (*) 1L trailing
+    let itrail = int trail
+    let compact = Array.create (cellCountOf [| card; trail |]) VUnit
     for r in 0 .. int card - 1 do
         let off = int (compoundMaskOffset leadExtents (table[r]))
         for t in 0 .. itrail - 1 do
@@ -2128,7 +2132,7 @@ let sparsePartial (sv: SparseValue) (pinned: (int * int64) list) (freePos: int l
         // Residual SPARSE: sub-key table in parent key order, gathered blocks.
         let subKeys = matches |> Array.map snd
         let (subRankOf, subCard) = buildSparseIndex subKeys
-        let compact = Array.create (int subCard * itrail) VUnit
+        let compact = Array.create (cellCountOf [| subCard; int64 itrail |]) VUnit
         matches |> Array.iteri (fun i (r, _) ->
             for t in 0 .. itrail - 1 do
                 compact[i * itrail + t] <- compactCell sv.Data (r * itrail + t))

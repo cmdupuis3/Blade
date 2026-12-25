@@ -369,8 +369,10 @@ let internal literalAdaptedScalar (e: IRExpr) : IRType option =
 /// And an ARRAY guard, choice or fallback written in the argument slot, bare or
 /// computed (`tot(guard(p, a))`, gap G331): it is an array of its body's type
 /// (`typeOf`'s rule, TypeVia: a choice's left operand, a fallback's right one),
-/// and unanswered it taught `tot` nothing (BL6001). A scalar one keeps None.
-// WALKER: spine -- follows an array guard / choice / fallback / stage, under compute, to the operand that carries its type; default = the known or raw-binop type, else None = "type unknown", from which a call site learns nothing (BL6001 at validation)
+/// and unanswered it taught `tot` nothing (BL6001). So is an array-valued `if`,
+/// `match` or block (gap G1061): its first arm's type, a block's result's. A
+/// scalar one keeps None.
+// WALKER: spine -- follows an array guard / choice / fallback / stage / `if` / `match` / block, under compute, to the operand that carries its type; default = the known or raw-binop type, else None = "type unknown", from which a call site learns nothing (BL6001 at validation)
 let rec hmArgType (e: IRExpr) : IRType option =
     let arrayOnly (t: IRType option) =
         match t |> Option.map stripUnits with
@@ -383,7 +385,9 @@ let rec hmArgType (e: IRExpr) : IRType option =
         match e with
         | IRBinOp (IRElementwise, _, _, _, _) | IRUnaryOp ((IRNot | IRMath _), _) -> rawBinOpOperandType e
         | IRGuard (_, x) | IRChoice (x, _) | IRFallback (_, x) -> arrayOnly (hmArgType x)
-        | IRCompute x -> arrayOnly (hmArgType x)
+        | IRCompute x | IRLet (_, _, x) -> arrayOnly (hmArgType x)
+        | IRIf (_, t, f) -> arrayOnly (hmArgType t) |> Option.orElseWith (fun () -> arrayOnly (hmArgType f))
+        | IRMatch (_, cases) -> cases |> List.tryPick (fun c -> arrayOnly (hmArgType c.Body))
         // a `<$>` stage over an array (gap G590) is an array of what the stage
         // returns; a stage whose own result is still a type variable teaches
         // nothing
@@ -541,6 +545,17 @@ let rec private foldOperandElem (a: IRExpr) : IRType option =
         | IRUnaryOp ((IRNeg | IRConj | IRMath _), x) -> foldOperandElem x
         | IRVar (_, ArrayElem t) -> Some t.ElemType
         | _ -> None
+/// A declared generic function named at a CLOSED type of its own (hmValueRefRewrite).
+/// Not a pack function: the name of an arity instance keeps the type of the pack
+/// it came from (`Poly<T^1>`), which is no type of the instance's parameters.
+let private closedUseOf (hmFuncMap: Map<IRId, IRFuncDef>) (e: IRExpr) : (IRFuncDef * IRType) option =
+    match e with
+    | IRVar (id, (FuncElem (ps, _) as own)) when not (ps |> List.exists _.IsIRTPoly) ->
+        Map.tryFind id hmFuncMap
+        |> Option.filter (fun f -> not (f.Name.StartsWith "__") && (collectInferIds own).IsEmpty)
+        |> Option.map (fun f -> (f, own))
+    | _ -> None
+
 /// FUNCTION VALUES of HM-polymorphic functions (docs/plans/plan-call-judgment.md
 /// section 9, F3/F7). Specialization is call-site driven, and a generic
 /// function named WITHOUT being applied -- passed to a higher-order parameter
@@ -555,6 +570,9 @@ let rec private foldOperandElem (a: IRExpr) : IRType option =
 ///     first, so `twice(idg, 2.0)` over `twice(g: (T) -> T, x: T)` works);
 ///   * the right operand of `l >> r`: r's parameter is l's return;
 ///   * the left operand: l's return is r's parameter.
+/// A DECLARED function's name anywhere else -- a tuple member, a block's value, a
+/// sort key, a stored binding -- carries the type of its own use (TypeCheckSupport.
+/// instantiateGenericValueUse): closed, that type IS the instance.
 /// `onRef hmId bindings` is asked for each such reference; it returns the
 /// replacement (the spec's IRVar) or None. Collection passes a recorder
 /// returning None; the rewrite passes the spec lookup.
@@ -568,6 +586,9 @@ let hmValueRefRewrite (hmFuncMap: Map<IRId, IRFuncDef>)
         | _ -> false
     let learn (hm: IRFuncDef) (expected: IRType) =
         unifyParamWithArg (arrowOf hm) expected Map.empty
+    match closedUseOf hmFuncMap e with
+    | Some (hm, own) -> onRef hm.Id (learn hm own) |> Option.defaultValue e
+    | None ->
     match e with
     | IRApp (head, args, retTy) when args |> List.exists isHmRef ->
         let paramTys : IRType list option =
@@ -1141,7 +1162,8 @@ let specializeHMFunction (derived: Map<int, (int * DerivedKind) list>) (func: IR
             // hmValueRefRewrite specializes at its use type the same way.
             | IRReduce (_, IRVar (id, _), _)
             | IRReduceCompute (_, IRVar (id, _), _) -> acc.Add id |> ignore
-            | _ -> ()) body
+            // ...and a declared function's name at a closed type of its own.
+            | _ -> closedUseOf callables e |> Option.iter (fun (f, _) -> acc.Add f.Id |> ignore)) body
         acc
     let needsClone (appliedIds: System.Collections.Generic.HashSet<IRId>)
                    (valueRefIds: System.Collections.Generic.HashSet<IRId>)
@@ -1882,11 +1904,19 @@ let monomorphizeHMFunctions (derived: Map<int, (int * DerivedKind) list>) (modul
         let reached = System.Collections.Generic.HashSet<IRId>()
         let pending = System.Collections.Generic.Queue<IRId>()
         let reach (ids: Set<IRId>) = for id in ids do if byId.ContainsKey id && reached.Add id then pending.Enqueue id
-        for b in newBindings do reach (collectVarRefsIR b.Value)
+        // (A type may name a callable, and a compound's mask, a sparse value and a
+        // fill's operands stand in the module's side tables: a predicate lambda that
+        // captures was dropped here, and the generator then wrote a mask of all true.)
+        let named (e: IRExpr) : Set<IRId> =
+            let ids = System.Collections.Generic.HashSet<IRId>()
+            e |> Blade.IRLift.iterWithTypeChannel (fun n -> match n with IRVar (id, _) -> ids.Add id |> ignore | _ -> ())
+            Set.ofSeq ids
+        for b in newBindings do
+            for e in b.Value :: Blade.IRLift.typeExtentExprs b.Type @ Blade.IRLift.moduleSideOperands modul b.Id do reach (named e)
         for f in all do if f.Captures.IsEmpty then reach (Set.singleton f.Id)
         while pending.Count > 0 do
             let f = byId[pending.Dequeue()]
-            reach (collectVarRefsIR f.Body)
+            for e in f.Body :: Blade.IRLift.callableTypeExtentExprs f do reach (named e)
             for c in f.Captures do reach (Set.singleton c.Id)
         all |> List.filter (fun f -> reached.Contains f.Id)
 
@@ -1938,6 +1968,10 @@ let monomorphizeHMFunctionsModules (derived: Map<int, (int * DerivedKind) list>)
         { modules.Head with
             Functions = modules |> List.collect _.Functions
             Bindings = modules |> List.collect _.Bindings
+            // (the side tables of every module: the reachability walk reads them)
+            CompoundInits = modules |> List.fold (fun acc m -> m.CompoundInits |> Map.fold (fun a k v -> Map.add k v a) acc) Map.empty
+            SparseInits = modules |> List.fold (fun acc m -> m.SparseInits |> Map.fold (fun a k v -> Map.add k v a) acc) Map.empty
+            RandomInits = modules |> List.fold (fun acc m -> m.RandomInits |> Map.fold (fun a k v -> Map.add k v a) acc) Map.empty
             DerivedFuncOrigins =
                 modules |> List.fold (fun acc m ->
                     m.DerivedFuncOrigins |> Map.fold (fun a k v -> Map.add k v a) acc) Map.empty }

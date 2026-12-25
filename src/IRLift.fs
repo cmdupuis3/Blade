@@ -1475,6 +1475,12 @@ let rec private hoistFoldedOperands (builder: IRBuilder) (comp: IRExpr) : (IRId 
         (binds, (if binds.IsEmpty then comp else IRFunctorMap (f, c')))
     | IRFusion (a, b) -> both a b IRFusion
     | IRParallel (a, b, x) -> both a b (fun (a', b') -> IRParallel (a', b', x))
+    // (an operand of an operand was hoisted here already, as in
+    // `reduce(Int64(mask(xs + 1.0, p)), (+))`: the operand stage starts with it)
+    | IRLet _ ->
+        let (outer, tail) = peelLetChain comp
+        let (binds, tail') = hoistFoldedOperands builder tail
+        if binds.IsEmpty then ([], comp) else (outer @ binds, tail')
     | _ -> ([], comp)
 
 let private refuseFoldRebindingItsOperand (lc: LiftContext) (operands: IRExpr list) (kernelAndSeed: IRExpr list) : unit =
@@ -1710,8 +1716,8 @@ let private orderPair (lc: LiftContext) (x: (IRId * IRType * IRExpr) list * IREx
     | _ -> Blade.Failure.unreachable "inline-forms lift" "orderPair: two operands in, two out"
 
 /// EVALUATE ONCE (decision-6 round, lane i). The C++ lane's materializers of
-/// mask, sort, unique, intersect, union, join, stack and transpose spell an
-/// operand's text at every use (its extents, its data, once per cell), so an
+/// mask, sort, unique, intersect, union, join, stack, transpose and decompact (gap
+/// G985) spell an operand's text at every use (its extents, its data, once per cell), so an
 /// operand that CALLS ran once per spelling there and once in the interpreter
 /// and the LLVM lane: a writing call wrote several times (`join(bumpa(cnt),
 /// ..)` left cnt = [3] where the interpreter left [1]). Such an operand -- not
@@ -2095,7 +2101,10 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         let (binds, aFinal) = bindEvaluatedOperand lc (liftChildIncludingArrayLit builder a')
         wrapLets binds (IRUnique aFinal)
     | IRGroupBy (v, k) -> IRGroupBy (liftExpr lc v, liftExpr lc k)
-    | IRGroupKeys ks -> IRGroupKeys (List.map (liftExpr lc) ks)
+    // A key array written in place is read by name in the emitted passes, so it is bound first (gap G1051).
+    | IRGroupKeys ks ->
+        let (binds, ks') = ks |> List.map (liftExpr lc >> liftChildIncludingArrayLit builder >> bindEvaluatedOperand lc) |> orderLiftedSiblings lc
+        wrapLets binds (IRGroupKeys ks')
     | IRSegments _ -> expr
     | IRUngroup (g, src) -> IRUngroup (liftExpr lc g, src)
     | IRUngroupRows (rows, offs, src) -> IRUngroupRows (List.map (liftExpr lc) rows, offs, src)
@@ -2198,7 +2207,7 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         wrapLets binds (IRTranspose (arrFinal, d1, d2))
     | IRDecompact (arr, d) ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = liftChild builder arr'
+        let (binds, arrFinal) = bindEvaluatedOperand lc (liftChild builder arr')
         wrapLets binds (IRDecompact (arrFinal, d))
     | IRHaloUnhash (w, o) ->
         // Scalar coordinate read; the window is a param var -- nothing to lift.
@@ -2265,11 +2274,11 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
     // position; only the wrapped form fell through.
     | IRArrayNegate arr ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = liftChildIncludingLoopApp builder arr'
+        let (binds, arrFinal) = bindEvaluatedOperand lc (liftChildIncludingLoopApp builder arr')
         wrapLets binds (IRArrayNegate arrFinal)
     | IRArrayConjugate arr ->
         let arr' = liftExpr lc arr
-        let (binds, arrFinal) = liftChildIncludingLoopApp builder arr'
+        let (binds, arrFinal) = bindEvaluatedOperand lc (liftChildIncludingLoopApp builder arr')
         wrapLets binds (IRArrayConjugate arrFinal)
     | IRReverse (arr, d) ->
         let arr' = liftExpr lc arr

@@ -1,0 +1,13 @@
+// TEST: One Lambda Read Over Labels And Over Positions
+// Gap G756, then G538: a named lambda is instantiated at each use, so its subscript
+// names a label at one call and a position at the other, as a `function`'s does (1041).
+// Label 0 of `[2, 0, 1]` is at position 1. Until the squash of 2026-12-25 a lambda was
+// one body and this program was refused (BL4003).
+type R = EnumIdx<[2, 0, 1]>
+let w: Array<Int64 like R> = [10, 20, 40]
+let u: Array<Int64 like Idx<3>> = [10, 20, 40]
+let first = lambda(x: T^1) -> x(0)
+let p = first(w)
+let q = first(u)
+// EXPECT: p = 20
+// EXPECT: q = 10

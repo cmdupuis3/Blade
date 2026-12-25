@@ -332,12 +332,8 @@ and assignedUserVariables (builder: IRBuilder) (modul: TypedModule) : System.Col
 ///   * every parameter annotated (one type in either reading);
 ///   * a self-reference (a `let` does not see its own name, so it is another
 ///     program than the recursive `function`);
-///   * for now, a use a generic declaration is not instantiated at (the name
-///     passed as an argument, held in a tuple, named in an unspliced non-map
-///     kernel slot: TypeCheckSupport.namedLambdaHeldAsValue), and a body that
-///     applies an unannotated parameter (an arrow) used anywhere but in a
-///     direct call -- the `function` spelling of either is an internal failure
-///     on master (note 3's gap rows).
+///   * for now, a body that applies an unannotated parameter (an arrow) used
+///     anywhere but in a direct call (note 3's gap rows).
 /// A captured binding needs no condition: a lambda shares a reassigned capture
 /// with its scope (formalism 5.2), exactly as a declaration reads it.
 /// The let-bound lambdas `instantiateLetLambdaKernels` spliced at a kernel use
@@ -427,9 +423,20 @@ let private usesElsewhere (program: Program) : ModuleDecl -> string -> (string *
     fun modul name -> reach program.Modules.Length modul.Name name
 
 /// (`elsewhere`: the uses other modules make of a name of this one, usesElsewhere.)
+/// `declaredTypes`: the type names the program declares, so that an annotation
+/// naming none of them (`v: T`, `v: T^1`) is a type variable, open as an
+/// unannotated parameter is.
 let private generalizeArrowLetLambdas (elsewhere: string -> (string * Located<Decl> list) list)
+                                      (declaredTypes: Set<string>)
                                       (decls: Located<Decl> list) : Located<Decl> list =
     let mapPre = Blade.Unfold.mapExprPre
+    let rec openAnnotation (t: TypeExpr) : bool =
+        let isVar n = not (isConcreteTypeBaseName n) && not (declaredTypes.Contains n)
+        match t with
+        | TyVar (n, _) | TyAbstractArray (TyVar (n, _), _, _) | TyNamed (n, []) -> isVar n
+        | TyTuple ts -> ts |> List.exists openAnnotation
+        | TyFunc (args, ret) -> List.exists openAnnotation (ret :: args)
+        | _ -> false
     // Every expression a declaration holds, with the names its own binders
     // bind around it (a function's parameters shadow a module name).
     let declScopes (d: Decl) : (Set<string> * Expr) list =
@@ -487,7 +494,8 @@ let private generalizeArrowLetLambdas (elsewhere: string -> (string * Located<De
             match b.Pattern.Kind, b.Value.Kind with
             | PatternKind.PatVar name, ExprKind.ExprLambda (parms, whereClause, body)
                     when not parms.IsEmpty
-                         && parms |> List.exists (_.Type.IsNone) ->
+                         && parms |> List.exists (_.Type >> Option.forall openAnnotation)
+                         && not (parms |> List.exists (fun p -> match p.Type with Some (TyPoly _) -> true | _ -> false)) ->
                 let captured = collectFreeVars (parms |> List.map (_.Name) |> Set.ofList) body
                 // Every later use: this module's, then -- under the name it
                 // goes by there -- each importer's (G302).
@@ -505,36 +513,21 @@ let private generalizeArrowLetLambdas (elsewhere: string -> (string * Located<De
                 // stays the lambda it was (its own body is never checked alone:
                 // numeric-defaults/104).
                 let spliced = (let mutable o = null in splicedLambdaBindings.TryGetValue(b.Pattern, &o))
-                // A lambda whose body uses an unannotated parameter where a
-                // declaration is typed differently (it applies it -- an arrow --,
-                // reads a field or component of it, or hands it to a binary math
-                // intrinsic: TypeCheckSupport.namedLambdaDeclarationGap) and that is
+                // A lambda whose body reads a field or component of an unannotated
+                // parameter (TypeCheckSupport.namedLambdaDeclarationGap) and that is
                 // used as a VALUE (an argument, an alias, a kernel left unspliced)
-                // stays the one value it was (the `function` spelling is refused or
-                // fails on master; gap rows in note 3).
+                // stays the one value it was.
                 // (A `where` clause too: kernel metadata riding the lambda VALUE
                 // into a loop; only a spliced kernel use carries it.)
-                let arrowValue =
+                let oneValue =
                     (namedLambdaDeclarationGap parms body || whereClause.IsSome)
                     && laterHas usedAsValue
-                // ...and so does one a later declaration holds as a VALUE where a
-                // generic declaration is not instantiated (an argument, a tuple, a
-                // block's value, an unspliced kernel slot other than a map's, a
-                // mask's or a sort's: TypeCheckSupport.namedLambdaHeldAsValue).
-                let heldAsValue =
-                    later |> List.exists (fun (name, ds) ->
-                        ds |> List.exists (fun d ->
-                            match d.Value with
-                            // a top-level alias `let s = NAME` names the declaration
-                            | DeclLet ab when (match ab.Value.Kind with ExprKind.ExprVar n -> n = name | _ -> false) -> false
-                            | dv -> declScopes dv |> List.exists (fun (bound, e) -> namedLambdaHeldAsValue name bound e)))
                 let ok =
                     not (captured.Contains name)
                     && not (assigned.Contains name)
                     && not assignedByImporter
                     && (usedLater || not spliced)
-                    && not arrowValue
-                    && not heldAsValue
+                    && not oneValue
                 if not ok then ld
                 else
                     let fd : FunctionDecl =
@@ -553,6 +546,133 @@ let private generalizeArrowLetLambdas (elsewhere: string -> (string * Located<De
             | _ -> ld
         | _ -> ld)
     |> List.ofArray
+
+/// A module's `let g = reynolds(k)` binds a lambda (gap G1056): written out here for
+/// a k whose parameters the source shows (a lambda, a function of this module), so
+/// that it is spliced and instantiated per use as a written lambda is. Any other k
+/// is read by the checker (inferLetBindingValue).
+let private reynoldsLetsAsLambdas (program: Program) : Program =
+    let shapeIn (decls: Located<Decl> list) (kernel: Expr) =
+        match kernel.Kind with
+        | ExprKind.ExprVar name ->
+            decls |> List.tryPick (fun d ->
+                match d.Value with
+                | DeclFunction f when f.Name = name
+                                      && not (f.Params |> List.exists (fun p -> match p.Type with Some (TyPoly _) | Some (TyNamed ("Poly", _)) -> true | _ -> false)) ->
+                    let at (group: string list) = group |> List.choose (fun n -> f.Params |> List.tryFindIndex (fun p -> p.Name = n))
+                    let groups read = f.WhereClause |> Option.map (read >> List.map at) |> Option.defaultValue []
+                    Some { Arity = f.Params.Length; Comm = groups _.Commutativity; Anticomm = groups _.Antisymmetry }
+                | _ -> None)
+        | _ -> None
+    { program with
+        Modules =
+            program.Modules |> List.map (fun m ->
+                { m with
+                    Decls =
+                        m.Decls |> List.map (fun d ->
+                            match d.Value with
+                            | DeclLet ({ Value = { Kind = ExprKind.ExprReynolds (kernel, _) } } as b) ->
+                                (match reynoldsLambda (shapeIn m.Decls kernel) b.Value with
+                                 | Ok value -> { d with Value = DeclLet { b with Value = value } }
+                                 | Error _ -> d)
+                            | _ -> d) }) }
+
+/// Every expression a declaration holds, each with the names its parameters bind around it.
+let private neverWrittenScopes (d: Decl) : (Set<string> * Expr) list =
+    let fnScopes (f: FunctionDecl) =
+        let ps = f.Params |> List.map (_.Name) |> Set.ofList
+        (ps, f.Body) :: (f.Params |> List.choose (_.Default) |> List.map (fun e -> (ps, e)))
+    match d with
+    | DeclLet b | DeclStatic b -> [ (Set.empty, b.Value) ]
+    | DeclFunction f -> fnScopes f
+    | DeclImpl impl -> impl.Methods |> List.collect fnScopes
+    | DeclType (TyDeclStruct (_, _, _, cs, _)) | DeclType (TyDeclMutualGroup (_, cs)) ->
+        cs |> List.map (fun e -> (Set.empty, e))
+    | DeclType _ | DeclInterface _ | DeclUnit _ | DeclImport _ -> []
+
+/// A kernel slot that names a function the program assigns again (`g = other`) is
+/// written as a lambda that calls it, `lambda(x) -> g(x)`: the slot reads a named
+/// lambda's body off its binding, which is the one the name held first (G944).
+/// The number of parameters is that of the functions the name is bound to in this
+/// module; where the text does not show it, the checker does the same with the
+/// name's type (etaExpandFunctionKernelSeeded).
+let private reassignedKernelsAsCalls (program: Program) : Program =
+    let mapPre = Blade.Unfold.mapExprPre
+    let inModule (m: ModuleDecl) : ModuleDecl =
+        let assigned = Blade.Unfold.assignedNamesOf m.Decls
+        if assigned.Count = 0 then m
+        else
+            let fixedArity (types: TypeExpr option list) =
+                if types.IsEmpty || types |> List.exists (function Some (TyPoly _) | Some (TyNamed ("Poly", _)) -> true | _ -> false) then None
+                else Some types.Length
+            let declared =
+                m.Decls |> List.choose (fun d ->
+                    match d.Value with
+                    | DeclFunction f -> fixedArity (f.Params |> List.map _.Type) |> Option.map (fun k -> (f.Name, k))
+                    | _ -> None)
+                |> Map.ofList
+            let arities = System.Collections.Generic.Dictionary<string, Set<int>>()
+            let bind (pattern: Pattern) (value: Expr) =
+                let arity =
+                    match value.Kind with
+                    | ExprKind.ExprLambda (ps, _, _) -> fixedArity (ps |> List.map _.Type)
+                    | ExprKind.ExprVar f -> Map.tryFind f declared
+                    | _ -> None
+                match pattern.Kind, arity with
+                | PatternKind.PatVar name, Some k when assigned.Contains name ->
+                    arities[name] <- Set.add k (match arities.TryGetValue name with | true, ks -> ks | _ -> Set.empty)
+                | _ -> ()
+            let rec note (s: Stmt) =
+                match unwrapStmt s with
+                | StmtLet b -> bind b.Pattern b.Value
+                | StmtForIn (_, _, body) -> body |> List.iter note
+                | _ -> ()
+            for d in m.Decls do
+                (match d.Value with DeclLet b -> bind b.Pattern b.Value | _ -> ())
+                for (_, e) in neverWrittenScopes d.Value do
+                    mapPre (fun x ->
+                        (match x.Kind with
+                         | ExprKind.ExprBlock (ss, _) -> ss |> List.iter note
+                         | ExprKind.ExprLet (b, _) -> bind b.Pattern b.Value
+                         | _ -> ())
+                        None) e |> ignore
+            let call (k: Expr) : Expr option =
+                match k.Kind with
+                | ExprKind.ExprVar name ->
+                    (match arities.TryGetValue name with
+                     | true, one when one.Count = 1 ->
+                         let at kind = inheritSpan k kind
+                         let names = [ for i in 1 .. one.MinimumElement -> $"__r{i}" ]
+                         Some (at (ExprKind.ExprLambda (
+                                       names |> List.map (fun n -> { Name = n; Type = None; Default = None; NameSpan = noSpan } : LambdaParam),
+                                       None, at (ExprKind.ExprApp (k, names |> List.map (fun n -> at (ExprKind.ExprVar n)))))))
+                     | _ -> None)
+                | _ -> None
+            let rec rw (x: Expr) : Expr = mapPre f x
+            and f (x: Expr) : Expr option =
+                let re k = Some (inheritSpan x k)
+                match x.Kind with
+                | ExprKind.ExprBinOp (mode, OpApply, l, r) when (call r).IsSome -> re (ExprBinOp (mode, OpApply, rw l, (call r).Value))
+                | ExprKind.ExprBinOp (mode, OpFunctor, l, r) when (call l).IsSome -> re (ExprBinOp (mode, OpFunctor, (call l).Value, rw r))
+                | ExprKind.ExprObjectFor k when (call k).IsSome -> re (ExprObjectFor (call k).Value)
+                | ExprKind.ExprReduce (a, k, init, ax) when (call k).IsSome -> re (ExprReduce (rw a, (call k).Value, Option.map rw init, ax))
+                | ExprKind.ExprReynolds (k, anti) when (call k).IsSome -> re (ExprReynolds ((call k).Value, anti))
+                | ExprKind.ExprSort (a, k) when (call k).IsSome -> re (ExprSort (rw a, (call k).Value))
+                | ExprKind.ExprMask (a, p) when (call p).IsSome -> re (ExprMask (rw a, (call p).Value))
+                | _ -> None
+            if arities.Count = 0 then m
+            else
+                let rwFn (fd: FunctionDecl) = { fd with Body = rw fd.Body; Params = fd.Params |> List.map (fun p -> { p with Default = Option.map rw p.Default }) }
+                { m with
+                    Decls =
+                        m.Decls |> List.map (fun d ->
+                            match d.Value with
+                            | DeclLet b -> { d with Value = DeclLet { b with Value = rw b.Value } }
+                            | DeclStatic b -> { d with Value = DeclStatic { b with Value = rw b.Value } }
+                            | DeclFunction fd -> { d with Value = DeclFunction (rwFn fd) }
+                            | DeclImpl impl -> { d with Value = DeclImpl { impl with Methods = impl.Methods |> List.map rwFn } }
+                            | _ -> d) }
+    { program with Modules = program.Modules |> List.map inModule }
 
 /// A LET-BOUND LAMBDA VALUE IN KERNEL POSITION IS INSTANTIATED PER USE (gap
 /// G205; G172 (b), G114). The checker resolves a kernel `inc` through its
@@ -1314,6 +1434,7 @@ let private instantiateModuleLambdaKernels (elsewhere: string -> (string * Locat
 /// The pass over a program, its modules in dependency order (an importer after
 /// what it imports: ModuleResolve).
 let private instantiateLetLambdaKernels (program: Program) : Program =
+    let program = program |> reynoldsLetsAsLambdas |> reassignedKernelsAsCalls
     let elsewhere = usesElsewhere program
     let modules, _ =
         program.Modules |> List.mapFold (fun (exported, defaulted, typeNames) m ->
@@ -1325,19 +1446,6 @@ let private instantiateLetLambdaKernels (program: Program) : Program =
     { program with Modules = modules }
 
 // ---- THE NEVER-WRITTEN PROOF: what one declaration's text says --------------
-
-/// Every expression a declaration holds, each with the names its parameters bind around it.
-let private neverWrittenScopes (d: Decl) : (Set<string> * Expr) list =
-    let fnScopes (f: FunctionDecl) =
-        let ps = f.Params |> List.map (_.Name) |> Set.ofList
-        (ps, f.Body) :: (f.Params |> List.choose (_.Default) |> List.map (fun e -> (ps, e)))
-    match d with
-    | DeclLet b | DeclStatic b -> [ (Set.empty, b.Value) ]
-    | DeclFunction f -> fnScopes f
-    | DeclImpl impl -> impl.Methods |> List.collect fnScopes
-    | DeclType (TyDeclStruct (_, _, _, cs, _)) | DeclType (TyDeclMutualGroup (_, cs)) ->
-        cs |> List.map (fun e -> (Set.empty, e))
-    | DeclType _ | DeclInterface _ | DeclUnit _ | DeclImport _ -> []
 
 /// The value names a declaration binds.
 let private neverWrittenBinders (d: Decl) : string list =
@@ -2127,6 +2235,56 @@ type private CheckedModule =
       /// the module's being checked).
       NeverWritten: string -> bool -> string list -> Result<string, string> }
 
+/// A static function, and a `let static`, may be named before the line that
+/// declares it. A static function with a parameter left open is a generic
+/// declaration, and a use can only take its own instance of a declaration that
+/// has been checked; a `let` that reads a static needs its value to be there.
+/// So those that `pending[pos]` names are moved in front of it, with the ones
+/// they need. Not moved, and so read at one placeholder type as before: one in
+/// a circle with `pending[pos]`, or that needs anything else declared between.
+let private staticsReadFirst (pending: ResizeArray<Located<Decl>>) (pos: int) : unit =
+    let readsOf (d: Located<Decl>) =
+        match d.Value with
+        | DeclLet b | DeclStatic b -> collectFreeVars Set.empty b.Value
+        | DeclFunction f -> collectFreeVars (f.Params |> List.map _.Name |> Set.ofList) f.Body
+        | _ -> Set.empty
+    let staticNames (d: Located<Decl>) =
+        match d.Value with
+        | DeclFunction f when f.IsStatic -> [ f.Name ]
+        | DeclStatic b -> patternNames b.Pattern
+        | _ -> []
+    let mustPrecede (d: Located<Decl>) =
+        match d.Value, pending[pos].Value with
+        | DeclFunction f, _ -> f.Params |> List.exists _.Type.IsNone
+        | DeclStatic _, DeclLet _ -> true
+        | _ -> false
+    let later = pending |> Seq.skip (pos + 1) |> Seq.collect (fun d -> staticNames d |> List.map (fun n -> (n, d))) |> Map.ofSeq
+    if later |> Map.exists (fun _ d -> mustPrecede d) then
+        let rec needed (seen: Set<string>) (n: string) =
+            match Map.tryFind n later with
+            | Some d when not (seen.Contains n) -> readsOf d |> Set.fold needed (seen + Set.ofList (staticNames d))
+            | _ -> seen
+        let moveInFront (name: string) : bool =
+            let group = needed Set.empty name
+            let inGroup (d: Located<Decl>) = staticNames d |> List.exists group.Contains
+            let last = pending.FindLastIndex(fun d -> inGroup d)
+            let passed = pending |> Seq.skip pos |> Seq.truncate (last - pos + 1) |> Seq.filter (inGroup >> not) |> List.ofSeq
+            let mentioned = group |> Seq.map (fun n -> readsOf later[n]) |> Set.unionMany
+            let independent (d: Located<Decl>) =
+                match d.Value with
+                | DeclLet b | DeclStatic b -> patternNames b.Pattern |> List.forall (mentioned.Contains >> not)
+                | DeclFunction f -> not (mentioned.Contains f.Name)
+                | DeclType _ | DeclUnit _ | DeclImport _ | DeclInterface _ | DeclImpl _ -> false
+            passed |> List.forall independent
+            && (let moved = pending |> Seq.skip pos |> Seq.filter inGroup |> List.ofSeq
+                for i in pending.Count - 1 .. -1 .. pos do (if inGroup pending[i] then pending.RemoveAt i)
+                pending.InsertRange (pos, moved)
+                true)
+        // (one at a time: `pending[pos]` is reached again behind those moved)
+        readsOf pending[pos]
+        |> Seq.filter (fun n -> match Map.tryFind n later with Some d -> mustPrecede d | None -> false)
+        |> Seq.exists moveInFront |> ignore
+
 /// The declarations of a module, checked in order. (Its named lambdas were
 /// read as declarations or spliced by checkProgram, over the whole program.)
 let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
@@ -2381,6 +2539,7 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
     let replayDecls = System.Collections.Generic.HashSet<string>()
     let mutable declPos = 0
     while declPos < pendingDecls.Count do
+        staticsReadFirst pendingDecls declPos
         let d = pendingDecls[declPos]
         declPos <- declPos + 1
         (match d.Value with
@@ -2529,6 +2688,18 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
             decls <- td :: decls
             // Carry forward env' but restore original context (don't nest)
             currentEnv <- { env' with Context = currentEnv.Context }
+        // A static function made to be unfolded (`if k == 1 then x else (x, rep(x,
+        // k - 1))`) has no one run-time type. Nothing is wrong until the program
+        // uses it at run time (G1055; settleUnfoldingOnly).
+        | Some (Error (TypeMismatchErr why))
+                when why = Blade.Unify.infiniteType
+                     && (match d.Value with
+                         | DeclFunction fd -> fd.IsStatic && Set.contains fd.Name (collectFreeVars Set.empty fd.Body)
+                         | _ -> false) ->
+            let name = match d.Value with DeclFunction fd -> fd.Name | _ -> ""
+            let varId = currentEnv.Shared.Builder.FreshId()
+            currentEnv.Shared.UnfoldingOnly[varId] <- (name, d.Span)
+            currentEnv <- bindVarSimple name varId (currentEnv.Shared.Subst.Fresh()) currentEnv
         | refused ->
             // (None: reported above, or at the type declaration it names)
             (match refused with
@@ -2577,6 +2748,66 @@ let private checkModule (env: TypeEnv) (modul: ModuleDecl) : CheckedModule =
       StaticErrors = staticErrors; Errors = List.rev errors
       NeverWritten = env.Shared.StoredAliasNeverWritten.Value }
 
+/// The static functions with no one run-time type (SharedTables.UnfoldingOnly, gap
+/// G1055), once every module is checked: one the program uses at run time is an
+/// error of the module that declares it. A static function that only such a one
+/// needs (`function twice(x) = rep(x, 2)`), and that nothing else uses, is for
+/// unfolding too, and is not emitted.
+let private settleUnfoldingOnly (modules: CheckedModule list) : CheckedModule list =
+    match List.tryLast modules with
+    | None -> []
+    | Some last when last.Env.Shared.UnfoldingOnly.Count = 0 -> modules
+    | Some last ->
+    let held = last.Env.Shared.UnfoldingOnly
+    let usedBy (d: TypedDecl) : Set<IRId> =
+        let ids = System.Collections.Generic.HashSet<IRId>()
+        let rec walk (e: TypedExpr) =
+            // TAILCALLS-OFF: recurses over one expression; guarded by StackGuard.
+            StackGuard.check "type checking" e.Span
+            match e.Kind with
+            | TExprVar (_, id, _) -> ids.Add id |> ignore
+            | _ -> typedExprChildren e |> List.iter walk
+        (match d with
+         | TDeclLet b | TDeclStatic b ->
+             walk b.Value
+             for (_, guard) in b.PostChecks do walk guard
+         | TDeclFunction f -> walk f.Body
+         | TDeclImpl i -> for m in i.Methods do walk m.Body
+         | TDeclType _ | TDeclInterface _ | TDeclUnit _ | TDeclImport _ -> ())
+        Set.ofSeq ids
+    let uses = modules |> List.collect (fun m -> m.Decls @ List.map snd m.Variants) |> List.map (fun d -> (d, usedBy d))
+    let statics = uses |> List.choose (fun (d, ids) -> match d with TDeclFunction f when f.IsStatic -> Some (f.FuncId, ids) | _ -> None) |> Map.ofList
+    let rec grow (step: Set<IRId> -> Set<IRId>) (ids: Set<IRId>) =
+        let more = step ids
+        if more = ids then ids else grow step more
+    // The static functions that need a held one, directly or through another.
+    let needing =
+        Set.ofSeq held.Keys |> grow (fun ids ->
+            statics |> Map.fold (fun acc id its -> if Set.isEmpty (Set.intersect its ids) then acc else Set.add id acc) ids)
+    let isNeeding (d: TypedDecl) = match d with TDeclFunction f -> f.IsStatic && needing.Contains f.FuncId | _ -> false
+    // What the rest of the program uses, through those functions.
+    let live =
+        uses |> List.filter (fun (d, _) -> not (isNeeding d)) |> List.map snd |> Set.unionMany
+        |> grow (fun ids ->
+            statics |> Map.fold (fun acc id its -> if needing.Contains id && acc.Contains id then Set.union acc its else acc) ids)
+    // (After another error, a use may stand in a declaration that did not check.)
+    let otherErrors = modules |> List.exists (fun m -> not m.Errors.IsEmpty)
+    modules |> List.map (fun m ->
+        let refused =
+            [ for KeyValue (id, (name, at)) in held do
+                let declaredHere =
+                    m.Module.Decls |> List.exists (fun d ->
+                        d.Span = at && (match d.Value with DeclFunction fd -> fd.Name = name | _ -> false))
+                if declaredHere
+                   && (live.Contains id || (otherErrors && modules |> List.exists (fun o -> Blade.Unfold.referencedIn o.Module.Decls name))) then
+                    let refusal =
+                        TypeMismatchErr $"static function '{name}' has no one run-time type: the type of its result grows with each call of itself. It can be used where the compiler unfolds it (inside `static method_for(..)` or `static object_for(..)`, or in a `let static`), and the program also uses it at run time"
+                    resetCurrentStmtSpan ()
+                    yield locateError at m.Env refusal ]
+        { m with
+            Errors = m.Errors @ refused
+            Decls = m.Decls |> List.filter (fun d -> not (isNeeding d && not (match d with TDeclFunction f -> live.Contains f.FuncId | _ -> false))) })
+
 /// The types the whole program decided, once every module is checked: what is
 /// still pending is settled, and calls whose arguments are known only now are
 /// judged again.
@@ -2616,7 +2847,10 @@ let private settleOpenTypes (modules: CheckedModule list) : CheckedModule list =
     let linkErrors0 = settleOpenArgLinks last.Env false
     let arrowErrors = settleArrowApps last.Env true
     let linkErrors = linkErrors0 @ settleOpenArgLinks last.Env true
-    let modules = modules |> addErrors linkErrors |> addErrors arrowErrors
+    // The generic declarations held as VALUES (TypeEnv.GenericValueUse): the
+    // instance each use has become, and what its body asks of the use's types.
+    let useErrors = settleGenericValueUses last.Env 0 true @ judgeGenericValueUses last.Env 0
+    let modules = modules |> addErrors linkErrors |> addErrors arrowErrors |> addErrors useErrors
     // ARRAY INSTANCES of arrow parameters (TypeEnv.ArrowVariant). A call whose
     // arrow argument was still open when it was judged and is an array now is
     // re-targeted at its declaration's array instance (retargetArrowCalls),
@@ -3009,8 +3243,16 @@ let checkProgram (written: System.Collections.Generic.HashSet<string>) (program:
     let program = instantiateLetLambdaKernels program
     let program =
         let elsewhere = usesElsewhere program
+        let declaredTypes =
+            program.Modules |> List.collect _.Decls |> List.collect (fun d ->
+                match d.Value with
+                | DeclType (TyDeclAlias (n, _, _)) | DeclType (TyDeclSum (n, _, _))
+                | DeclType (TyDeclStruct (n, _, _, _, _)) -> [ n ]
+                | DeclType (TyDeclMutualGroup (members, _)) -> members |> List.map fst
+                | _ -> [])
+            |> Set.ofList
         { program with
-            Modules = program.Modules |> List.map (fun m -> { m with Decls = generalizeArrowLetLambdas (elsewhere m) m.Decls }) }
+            Modules = program.Modules |> List.map (fun m -> { m with Decls = generalizeArrowLetLambdas (elsewhere m) declaredTypes m.Decls }) }
     let env = emptyEnv ()
     env.Shared.Builder.WrittenReservedNames.UnionWith written
     // A binding assigned anywhere has no body for a prover (G448).
@@ -3068,11 +3310,11 @@ let checkProgram (written: System.Collections.Generic.HashSet<string>) (program:
             TypeStatics = finalEnv.TypeStatics |> Map.filter (fun k _ -> not (k.Contains(".")))
         }
         moduleExports <- Map.add moduleName export moduleExports
-    let finished = settleOpenTypes (List.rev modules) |> List.map finishModule
+    let finished = settleOpenTypes (settleUnfoldingOnly (List.rev modules)) |> List.map finishModule
     let mutable allErrors = (finished |> List.collect snd) @ crossModuleDeclErrors env program
     if List.isEmpty allErrors then allErrors <- providerTypeClashErrors env program
     // The held-back antisymmetric reynolds advice (design-finding note 9): a
-    // map no `<$>` / `@>>` stage consumes draws it now (TypeCheckInferApply,
+    // map no stage, map or choice reads draws it now (TypeCheckInferApply,
     // buildApplySymmetry; SharedTables.ReynoldsAntiAdvice).
     for KeyValue (kernelSpan, held) in env.Shared.ReynoldsAntiAdvice |> Seq.sortBy (fun kv -> kv.Key) do
         if not (env.Shared.ReynoldsStagedKernels.Contains kernelSpan) then
@@ -3702,6 +3944,37 @@ let rec typeCheck (program: Program) : Result<TypedProgram * IRBuilder * string 
             // Cause first, then what it broke.
             | stores -> Error (stores @ errors)
 
+/// `program` with each selective import relieved of the names the importing
+/// module declares itself as a function or a `let static`: such a declaration is
+/// the module's own everywhere in it (it is known before the first line), so the
+/// import binds nothing there -- `from Lib import f` beside `static function f`
+/// (G737). A plain `let` hides an imported name from its own line on, which the
+/// checker does. A name the library exports as a TYPE too is left to the
+/// checker (bindImportedTypeName).
+and private withoutHiddenImports (program: Program) : Program =
+    let typesOf =
+        program.Modules |> List.map (fun m ->
+            (m.Name, m.Decls |> List.collect (fun d -> match d.Value with DeclType td -> typeDeclNames td | DeclUnit u -> [ u.Name ] | _ -> []) |> Set.ofList))
+        |> Map.ofList
+    let trim (m: ModuleDecl) =
+        let own =
+            m.Decls |> List.map (fun d ->
+                match d.Value with
+                | DeclFunction f -> Set.singleton f.Name
+                | DeclStatic b -> StaticEval.collectPatternBindings b.Pattern
+                | _ -> Set.empty)
+            |> Set.unionMany
+        let hides qname n = own.Contains n && (match Map.tryFind qname typesOf with Some ts -> not (ts.Contains n) | None -> false)
+        if m.Decls |> List.exists (fun d -> match d.Value with DeclImport (q, ImportSelective ns) -> ns |> List.exists (hides q) | _ -> false) then
+            { m with
+                Decls =
+                    m.Decls |> List.map (fun d ->
+                        match d.Value with
+                        | DeclImport (q, ImportSelective ns) -> { d with Value = DeclImport (q, ImportSelective (ns |> List.filter (hides q >> not))) }
+                        | _ -> d) }
+        else m
+    { program with Modules = program.Modules |> List.map trim }
+
 and private typeCheckStages (program: Program) : Result<TypedProgram * IRBuilder * string list, CompileError list> =
     // AST -> AST expansions, in order: ML-op elaboration first (so grad()
     // sees the generated functions as plain Blade source and can inline
@@ -3774,6 +4047,7 @@ and private typeCheckStages (program: Program) : Result<TypedProgram * IRBuilder
             Some (Blade.DeduceRep.EngineRefutes
                     $"the Lie-discharge post-accept guard tripped while validating this body: {msg}"))
     IdeDeductions.reset ()
+    let program = withoutHiddenImports program
     // F5: a float literal that rounds to an infinity or a false zero fits no
     // width -- judged on the program as written, before anything rewrites it.
     match degenerateFloatLiteralErrors program @ emptyDimensionErrors program with

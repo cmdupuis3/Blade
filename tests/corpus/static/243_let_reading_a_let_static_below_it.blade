@@ -1,0 +1,14 @@
+// TEST: a let that reads a `let static` declared below it
+// ============================================================================
+// Found with G737: `let c = ks` above `let static ks = 7` was BL6001 (a
+// dangling reference), while the same read inside a function ran.
+// ============================================================================
+let c = ks
+function f(x) = x + ks + top
+let static top = ks * 2
+let static ks = 7
+let r = f(1)
+// EXPECT: c = 7
+// EXPECT: ks = 7
+// EXPECT: top = 14
+// EXPECT: r = 22

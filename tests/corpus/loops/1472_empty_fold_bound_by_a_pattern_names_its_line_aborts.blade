@@ -1,0 +1,8 @@
+// TEST: an empty fold bound by a pattern names the line it stands on (aborts)
+// Gap G983: `let (s, t) = ..` binds a hidden tuple, which had no line in any lane.
+let n = Int64(floor(0.5))
+let xs = Float64(0..n) |> compute
+
+let (s, t) = reduce((method_for(xs) <@> lambda(p) -> p) <&!> (method_for(xs) <@> lambda(p) -> p * 2.0), (+))
+// ABORT: BL8003
+// ABORT: .blade:5

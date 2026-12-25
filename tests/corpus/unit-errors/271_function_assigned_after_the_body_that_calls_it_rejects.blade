@@ -1,0 +1,9 @@
+// TEST: A Quantity Through A Function Assigned After The Body That Calls It (rejects)
+// ERROR: BL3006
+// Gap G1057: when `through` is checked, `g` may still be given any function.
+Unit meters
+let mut g = lambda(v) -> v * 2.0
+function through(x: Float64<meters>) = g(x)
+g = lambda(v) -> v * v
+let q: Float64<meters> = 3.0
+let r = through(q)

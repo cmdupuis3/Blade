@@ -1,0 +1,23 @@
+// TEST: a block lambda annotated with a type variable and passed on takes an instance at each use
+// ============================================================================
+// Gaps G546 and G538 (formalism 4.3): a parameter written `v: T` is open as an
+// unannotated one is. The declared slot of `ap` takes the Float64 instance, and
+// the direct call after it its own. (Until G538 the lambda was one value, which
+// the slot decided, so `h(2.0)` was a Float64 without being written as one.)
+// ============================================================================
+function ap(f: (Float64) -> Float64, x: Float64) -> Float64 = f(x)
+let r1 = {
+    let h = lambda(v: T) -> v + v
+    let a = ap(h, 1.5)
+    a + h(Float64(2.0))
+}
+// EXPECT: r1 = 7.0
+
+// One map's kernel and no other use: the kernel's cells decide.
+let xs = Float64([1.0, 2.0])
+let r2 = {
+    let k = lambda(v: T) -> v + v
+    let ws = method_for(xs) <@> k |> compute
+    reduce(ws, (+))
+}
+// EXPECT: r2 = 6.0

@@ -1,0 +1,25 @@
+// TEST: Rows As Long As An Array The Kernel Captures
+// Gap G670: the row handed back has the length of `d`, which is no operand of the
+// loop. `shared` and `global` had the length of the row of `m23`: a cell was lost.
+// EXPECT: captured = [[1.0, 2.0, 3.0, 4.0], [4.0, 8.0, 12.0, 16.0]]
+// EXPECT: shared = [[6.0, 12.0, 18.0, 24.0], [15.0, 30.0, 45.0, 60.0]]
+// EXPECT: global = [[1.0, 2.0, 3.0, 4.0], [4.0, 8.0, 12.0, 16.0]]
+// EXPECT: called = [[1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0]]
+// EXPECT: scalar = [[0.0, 0.0, 0.0, 0.0], [1.0, 2.0, 3.0, 4.0]]
+// EXPECT: generic = [[2.0, 4.0, 6.0, 8.0], [2.0, 4.0, 6.0, 8.0]]
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 50.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+let m23 = Float64([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+let me = method_for(Float64([1.0, 2.0]), d) <@> lambda(a, b) -> a * b |> compute
+function pick(v: T^1, w: T^1) -> T^1 = w
+let captured = method_for(m23) <@> lambda(a: T^1) -> d * a(0) |> compute
+function by_sum(x: T^1, v: T^1) -> T^1 = v * reduce(x, (+))
+let shared = method_for(m23) <@> lambda(a) -> by_sum(a, d) |> compute
+function k(a: T^1) -> T^1 = d * a(0)
+let global = method_for(m23) <@> k |> compute
+function kp(a: T^1) -> T^1 = pick(a, d)
+let called = method_for(m23) <@> kp |> compute
+let scalar = method_for(range<Idx<2>>) <@> lambda(i) -> d * Float64(i) |> compute
+function inside(m: T^2, w: T^1) = method_for(m) <@> lambda(a: T^1) -> pick(a, w * 2.0) |> compute
+let generic = inside(m23, d)

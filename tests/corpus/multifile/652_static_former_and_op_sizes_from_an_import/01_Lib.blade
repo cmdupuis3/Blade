@@ -1,0 +1,14 @@
+// TEST: static method_for parts and operation sizes imported by name
+// MODULE: Lib
+// Gap G737 (a), (b): the passes before the checker (static unfolding, the ml, ppl,
+// math and rand operations) read the statics of the module they are in and what
+// its imports bring. `static method_for(rep(A, ks))` ended in "Infinite type
+// detected", and `ml.linear(s2, ..)` in "'s2' is not a `let static` binding".
+module Lib
+let static ks = 3
+let static one = 1
+let static n = 4
+let static s2 = [(0, 0, 2)]
+static function less(k) = k - one
+static function rep(x, k) = if k == one then x else (x, rep(x, less(k)))
+static function double(m: Int64) -> Int64 = m * 2

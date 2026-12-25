@@ -88,6 +88,8 @@ Every pass follows one pattern:
 
 Use the shared proofs: `scheduleMayWriteIn` and `aliasWriteClosure` for "nothing writes",
 `storedArrayProof` for "stored", `IRTotality` for "cannot fail". Do not write a local approximation. A
+declared literal extent does not prove how many cells an array has: `OptimizeStorage.builtToType` does. A
+co-iteration can fail on its lengths (BL8011) whatever its kernel does: ask `OptimizeStorage.coIterationAgrees`. A
 plan that needs separate storage must not assume that a call result, or a computed `if` or block value,
 is new: `OptimizePrivateMemo.isProvedFreshOperandIn` is the proof of that, and
 `OptimizePlans.BorrowJudgmentFacts` publishes what the borrow check found.

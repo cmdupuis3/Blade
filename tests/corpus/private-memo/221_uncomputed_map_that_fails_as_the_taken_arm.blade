@@ -1,0 +1,7 @@
+// TEST: private-memo 221: the failing arm of 220 taken (aborts)
+type Four = Idx<4>
+let zs: Array<Int64 like Four> = [1, 2, 0, 4]
+let n = Int64(floor(3.5))
+let fails = method_for(zs) <@> lambda(v) -> 60 / v
+let r = if n > 2 then fails else zs
+// ABORT: BL8013

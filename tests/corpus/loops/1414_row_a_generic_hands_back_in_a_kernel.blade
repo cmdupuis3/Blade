@@ -1,0 +1,25 @@
+// TEST: A Row A Generic Function Hands Back In A Kernel
+// Gap G1052: a parameter written `T^1` left the call's result typed by the callee's own variable, so
+// the map took the row for a single cell (BL6001, or C++ that did not compile).
+// EXPECT: same = [[1.0, 2.0, 3.0], [2.0, 3.0, 4.0]]
+// EXPECT: second = [2.0, 4.0, 6.0, 4.0, 6.0, 8.0, 2.0, 4.0, 6.0, 4.0, 6.0, 8.0]
+// EXPECT: outside = [2.0, 4.0, 6.0, 2.0, 4.0, 6.0, 4.0, 6.0, 8.0, 4.0, 6.0, 8.0, 2.0, 4.0, 6.0, 2.0, 4.0, 6.0, 4.0, 6.0, 8.0, 4.0, 6.0, 8.0]
+// EXPECT: inside = [2.0, 4.0, 6.0, 2.0, 4.0, 6.0, 4.0, 6.0, 8.0, 4.0, 6.0, 8.0, 2.0, 4.0, 6.0, 2.0, 4.0, 6.0, 4.0, 6.0, 8.0, 4.0, 6.0, 8.0]
+// EXPECT: whole = [[1, 2], [3, 4]]
+type I = Idx<2>
+let n = 3
+let m = method_for(Float64([1.0, 2.0]), Float64(0..n)) <@> lambda(a, b) -> a + b |> compute
+function self(v: T^1) -> T^1 = v
+function dbl(row: T^1) -> T^1 = row * 2.0
+function pick(v: T^1, w: T^1) -> T^1 = w
+let same = method_for(m) <@> lambda(a: T^1) -> self(a) |> compute
+let g = method_for(m, m) <@> lambda(a: T^1, b: T^1) -> dbl(pick(a, b))
+let second = g |> compute
+let h = method_for(m, m) <@> lambda(a: T^1, b: T^1) -> (method_for(range<I>) <@> lambda(i) -> dbl(pick(a, b))) |> compute
+let outside = h |> compute
+let inside = method_for(m, m) <@> lambda(a: T^1, b: T^1) -> (method_for(range<I>) <@> lambda(i) -> dbl(pick(a, b)) |> compute) |> compute
+function rows(q: Int64^2) -> Int64^2 = {
+    function own(v: T^1) -> T^1 = v
+    method_for(q) <@> lambda(a: T^1) -> own(a) |> compute
+}
+let whole = rows(Int64([[1, 2], [3, 4]]))

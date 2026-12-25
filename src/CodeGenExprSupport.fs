@@ -1833,10 +1833,10 @@ let routeKernelBodyThroughCall (info: ApplyInfo) (cg: LoopNestCodeGen) : LoopNes
 /// variables, IRParam, non-arithmetic ops); used to produce the `_lens` table
 /// for DepIdx literals, where None currently errors out (no runtime eval yet).
 // WALKER: evaluator -- statically evaluates a DepIdx inner-extent formula (int literal, the outer var, + - * / %, negation); default None = "not static", safe because the _lens table builder then refuses the literal
-let rec evalDepIdxExtent (outerId: IRId) (i: int) (expr: IRExpr) : int64 option =
+let rec evalDepIdxExtent (outerId: IRId) (i: int64) (expr: IRExpr) : int64 option =
     match expr with
     | IRLit (IRLitInt n) -> Some n
-    | IRVar (vid, _) when vid = outerId -> Some (int64 i)
+    | IRVar (vid, _) when vid = outerId -> Some i
     | IRBinOp (_, op, l, r, _) ->
         match evalDepIdxExtent outerId i l, evalDepIdxExtent outerId i r with
         | Some a, Some b ->
@@ -2458,6 +2458,47 @@ let exprMayWriteIn (deferred: Map<IRId, IRExpr>) (body: IRExpr) : bool =
     Blade.Optimize.exprMayWriteWith (codegenWriteFacts deferred) body
 
 let exprMayWrite (body: IRExpr) : bool = exprMayWriteIn Map.empty body
+
+/// The declarations that read a loop nest's run-time bounds once, above it, and
+/// each level's constant. Levels over one text (a triangle, two axes of one
+/// array) share it. The caller owns the proof that the body cannot move a bound
+/// (CodeGenLoopNest.hoistNestBounds, readBoundsOnce below).
+let internal declareLoopBounds (levels: (int * string) list) : string list * Map<int, string> =
+    if levels.IsEmpty then ([], Map.empty)
+    else
+        // numbered like scalarPreReads' locals: two nests can share one C++ scope
+        let cell = (emission ()).Handoffs.PreReadNests
+        cell.Value <- cell.Value + 1
+        let nestNo = cell.Value
+        let read = levels |> List.distinctBy snd |> List.map (fun (k, bound) -> (bound, $"__lb{nestNo}_{k}"))
+        let nameOf = Map.ofList read
+        (read |> List.map (fun (bound, name) -> $"const size_t {name} = {bound};"),
+         levels |> List.map (fun (k, bound) -> (k, Map.find bound nameOf)) |> Map.ofList)
+
+/// THE BOUNDS OF A LOOP WRITTEN BY HAND (no LoopNestCodeGen: `A [+] B`, a copy,
+/// a guard's or a choice's cells), read once above it (gap G816): the
+/// declarations to emit before the outermost header, and each level's bound
+/// text. `bounds` are literalOrRuntimeExtentOfArray's texts, outermost first; a
+/// literal is no load and stays.
+///
+/// The proof is hoistNestBounds': the text names the extents table of an array
+/// bound before the loop, a table is written only where its array is made, and
+/// the loop's own stores go to the cells of a fresh pool. `mayWrite` says that
+/// something the loop calls may write (it could rebind the array): then every
+/// header keeps its read.
+let internal readBoundsOnce (mayWrite: bool) (bounds: string list) : string list * string list =
+    let isLiteral (b: string) = fst (System.Int64.TryParse b)
+    if mayWrite then ([], bounds)
+    else
+        let (decls, nameOf) = declareLoopBounds (bounds |> List.indexed |> List.filter (fun (_, b) -> not (isLiteral b)))
+        (decls, bounds |> List.mapi (fun k b -> Map.tryFind k nameOf |> Option.defaultValue b))
+
+/// May calling the kernel `e` write (callableMayWrite)? One that does not
+/// resolve may.
+let internal kernelMayWrite (e: IRExpr) : bool =
+    match resolveCallable e with
+    | Some c -> callableMayWrite c
+    | None -> true
 
 /// A NAME IS READ WHERE IT IS WRITTEN (LEAD.md L10 and its correction, L20;
 /// decision-6 reviewer N1). The ORDERED emissions -- a root call whose

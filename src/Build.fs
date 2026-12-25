@@ -1864,6 +1864,7 @@ let private clangStamp (clang: string) : string = clangStampIn (toolSearchDirs (
 /// cached free is no free at all to a leak counter, and it hides a
 /// use-after-free. The ENVIRONMENT setting is not a C define by itself; this is
 /// where it becomes one. Read per call, like every environment gate here.
+/// BLADE_POOL_CENSUS turns the shim's count of blocks on beside it (gap G78).
 ///
 /// BLADE_POOL_RETAIN (round-3 A4, gap G52): a NON-default pool-retention
 /// policy becomes `-DBLADE_POOL_MAX_BLOCK=<bytes> -DBLADE_POOL_BUDGET=<bytes>`
@@ -1879,7 +1880,7 @@ let internal llvmShimDefines () : string =
         Blade.Toolchain.poolRetentionDefines retention
         |> List.map (fun (name, bytes) -> $" -D{name}={bytes}")
         |> String.concat ""
-    (if CodeGen.memcheckEnabled () then " -DBLADE_POOL_CACHE_OFF=1" else "") + pool
+    (if CodeGen.memcheckEnabled () then " -DBLADE_POOL_CACHE_OFF=1 -DBLADE_POOL_CENSUS=1" else "") + pool
 
 /// What a clang link of the shim adds: clang links no libm by itself, and on
 /// Windows it is part of ucrt.

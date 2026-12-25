@@ -556,11 +556,20 @@ let rec private ueval (ctx: UCtx) (staged: Map<string, UValue>)
                 let built = ueval homeCtx Map.empty true (fuel - 1) call
                 for n in homeCtx.Inlined do ctx.InlinedImports.Add ((home.Name, n)) |> ignore
                 let homeNames = topLevelNames home
+                // Runtime code it builds may read a ground static of that module:
+                // the value goes with it. (One with a unit has no spelling here.)
+                let literals =
+                    homeNames |> Seq.choose (fun n ->
+                        match Map.tryFind n homeEnv.Values with
+                        | Some v when not (Map.containsKey n homeEnv.Quantities) ->
+                            Some (n, staticValueToExpr (atRecordedWidth homeEnv n v))
+                        | _ -> None) |> Map.ofSeq
                 let putBack (e: Expr) =
+                    let e = substFree literals e
                     match Set.intersect (collectAllVars e) homeNames |> Set.toList with
                     | n :: _ ->
                         let homeName = String.concat "." home.Name
-                        raise (UnfoldError $"static unfolding: '{fname}' is imported, and what it builds reads '{n}' of its own module '{homeName}' at run time; pass that value as an argument, or build it in '{homeName}'")
+                        raise (UnfoldError $"static unfolding: '{fname}' is imported, and what it builds reads '{n}' of its own module '{homeName}' at run time, and a run-time value of its own module has no name here; pass that value as an argument, or build it in '{homeName}'")
                     | [] -> substFree (passed |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq) e
                 mapOpaque putBack built
             | _ ->
@@ -606,7 +615,7 @@ let private unfoldFormer (ctx: UCtx) (staged: Map<string, UValue>) (inner: Expr)
 // Module pass
 
 /// Does a declaration of `decls` other than `fname` itself name `fname`?
-let private referencedIn (decls: Located<Decl> list) (fname: string) : bool =
+let internal referencedIn (decls: Located<Decl> list) (fname: string) : bool =
     decls |> List.exists (fun d ->
         match d.Value with
         | DeclFunction fd when fd.Name = fname -> false  // self-recursion doesn't count

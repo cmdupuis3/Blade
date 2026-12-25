@@ -1,0 +1,11 @@
+// TEST: A Function That Calls Itself With Another Length (aborts)
+// Gap G560: the argument of the inner call is compared where the call is.
+// ABORT: BL8011
+// ABORT: extent mismatch: parameter 'v' of f is declared with length 3 on axis 1, and the array it is given has another length
+let xs: Array<Float64 like Idx<4>> = [100.0, 200.0, 300.0, 400.0]
+let n = reduce(Int64(mask(xs, lambda(x) -> x > 250.0)), (+))
+let d = Float64(1..(n + 1)) |> compute
+type V3 = Array<Float64 like Idx<3>>
+let g3: V3 = [7.0, 8.0, 9.0]
+function f(v: V3, k: Int64) -> Float64 = if k == 0 then reduce(v, (+)) else f(d, k - 1)
+let r = f(g3, 2)

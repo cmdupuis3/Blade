@@ -425,7 +425,7 @@ type private ModuleFacts =
       /// the same one-sided rule the C++ facts state.
       FreshReturns: HashSet<IRId> }
 
-let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) : ModuleFacts =
+let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) (moves: Map<IRId, IRId>) : ModuleFacts =
     // The callables table maps SEVERAL ids to one record: `let f = lambda(..)`
     // adds an alias key beside the callable's own id. Iterate DISTINCT
     // records, or every body behind an alias is scanned twice -- harmless for
@@ -544,6 +544,21 @@ let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) 
             |> List.filter (fun f -> match f.RetType with ArrayElem _ -> true | _ -> false)
             |> List.map (fun f -> (f.Id, Blade.CodeGenExprSupport.deepUnrollBody f.Body))
         let acc = HashSet<IRId>()
+        let owns (e: IRExpr) =
+            isLifted e
+            || (match e with
+                | IRApp (f, _, _) -> (match resolveCallable f with Some cl -> acc.Contains cl.Id | None -> false)
+                | _ -> false)
+        // A returned name rebound only by certified owned moves (gap G981): it holds a
+        // pool this body made whichever store ran last, when what it is bound to and
+        // every value moved into it is one, each a let of the body's own chain (a store
+        // this chain does not show, in a loop or a branch, proves nothing).
+        let movedPool (lets: (IRId * IRExpr) list) (rid: IRId) =
+            let value id = lets |> List.tryPick (fun (i, v) -> if i = id then Some v else None)
+            let stores = lets |> List.sumBy (fun (_, v) -> Blade.CodeGenLoopNest.allSubExprsWithExtents v |> List.sumBy (function IRAssign (LVVar t, _) when t = rid -> 1 | _ -> 0))
+            let donors = lets |> List.choose (fun (_, v) -> match v with IRAssign (LVVar t, IRVar (r, _)) when t = rid && Map.tryFind r moves = Some rid -> Some r | _ -> None)
+            stores > 0 && donors.Length = stores
+            && rid :: donors |> List.forall (fun id -> match value id with Some v -> owns v | None -> false)
         let rec fix () =
             let mutable changed = false
             for (fid, (lets, retExpr)) in unrolled do
@@ -553,12 +568,28 @@ let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) 
                         else
                             match retExpr with
                             | IRVar (rid, _) ->
+                                // (or an assignable name for an array from outside
+                                // this body, which binding it copies, gap G1050)
+                                let copied (v: IRExpr) =
+                                    match v with
+                                    | IRVar (src, ArrayElem at) ->
+                                        m.MutableArrayLets.Contains rid && not at.IsVirtual
+                                        && not (lets |> List.exists (fun (i, _) -> i = src))
+                                    | _ -> false
                                 let boundToLifted =
-                                    lets |> List.exists (fun (id, v) -> id = rid && isLifted v)
+                                    lets |> List.exists (fun (id, v) -> id = rid && (isLifted v || copied v))
+                                // (a cell read or written names no second holder)
                                 let otherUses =
+                                    let cells (v: IRExpr) =
+                                        Blade.CodeGenLoopNest.allSubExprsWithExtents v |> List.sumBy (fun e ->
+                                            match e with
+                                            | IRIndex (IRVar (i, _), _, _) when i = rid && (Blade.IR.stripUnits (typeOf e)).IsIRTScalar -> 1
+                                            | _ -> 0)
+                                    let named (v: IRExpr) =
+                                        Blade.CodeGenLoopNest.allSubExprsWithExtents v |> List.sumBy (function IRVar (i, _) when i = rid -> 1 | _ -> 0)
                                     lets |> List.exists (fun (id, v) ->
-                                        id <> rid && Set.contains rid (collectVarRefsIR v))
-                                boundToLifted && not otherUses
+                                        id <> rid && Set.contains rid (collectVarRefsIR v) && named v <> cells v)
+                                (boundToLifted && not otherUses) || movedPool lets rid
                             | IRApp (f, _, _) ->
                                 match resolveCallable f with
                                 | Some cl -> acc.Contains cl.Id
@@ -871,6 +902,18 @@ let private grpCells (g: Grp) : int64 =
     | GDynDense _ -> refuse "a runtime-extent axis where a static cell count is required"
     | GCompact _ -> refuse "a compound (runtime-cardinality) axis where a static cell count is required"
 
+/// The cells of one group as an OPERAND (a run-time extent is a register).
+let private grpCellsOp (g: Grp) : string =
+    match g with
+    | GDynDense len | GCompact (len, _) -> len
+    | _ -> string (grpCells g)
+
+/// Has the shape an axis whose extent is known at run time only (gap G600)?
+let private hasDynAxis (gs: Grp list) : bool = gs |> List.exists _.IsGDynDense
+
+/// Is every axis a plain one, of a literal or a run-time extent?
+let private isPlainAxes (gs: Grp list) : bool = gs |> List.forall (fun g -> g.IsGDense || g.IsGDynDense)
+
 let private shapeCells (gs: Grp list) : int64 = gs |> List.fold (fun acc g -> acc * grpCells g) 1L
 
 let private isDenseShape (gs: Grp list) : bool = gs |> List.forall (grpCompact >> not)
@@ -1136,6 +1179,12 @@ and private CtxModule =
       /// filled value's element and groups, its storage the global
       /// `@blade_memo_<MapId>` (a read loads it; no flag, no fill path).
       EagerSlots: Dictionary<IRId, ArrVal>
+      /// The run-time ranges inside deferred module bindings, by node: extents
+      /// and start as main evaluated them at the declaration, or, once
+      /// published (the flag), the globals that hold them (rangeOpsOf, G600).
+      FixedBounds: Dictionary<IRExpr, string list * string * bool>
+      /// The same bounds as main's own registers.
+      FixedInMain: Dictionary<IRExpr, string list * string>
       /// Block-local deferred maps of main whose producer the shared reading
       /// cannot prove total and that a callable body or kernel captures: a
       /// partial read evaluates the WHOLE map, once per binding, into the
@@ -1395,12 +1444,9 @@ and private CtxScope =
       /// binding (gap G41): its accumulator keeps the serial association --
       /// no fold FMF -- exactly as the C++ lane's `licensedFold` declines.
       mutable FoldOperandWrites: bool
-      /// The one leg of the fold being emitted, while its producer is built
-      /// (gap G536): the only map applyToArr may build over a RUN-TIME range
-      /// (applyRuntimeRanges), since the fold's nest is the one consumer that
-      /// takes its extents as operands and tests them (BL8003). Compared by
-      /// reference, so a map nested in the leg's operands or kernel is not it.
-      mutable RuntimeFoldLeg: ApplyInfo option
+      /// Main is building a deferred module binding: the bounds of a run-time
+      /// range inside its value are fixed here (rangeOpsOf, gap G600).
+      mutable FixingBounds: bool
       /// THE JOIN'S SHARED LEAVES (PM13): live only inside one iteration of a
       /// fused reduction join's nest (`emitReduceComputeCore`). Each entry is
       /// a shared deferred producer's AVirt closure (by reference), the
@@ -1498,6 +1544,8 @@ let private newCtx (callables: Map<IRId, IRCallable>) (facts: ModuleFacts) (move
             DeferredClasses = Map.empty
             MemoSlots = HashSet()
             EagerSlots = Dictionary()
+            FixedBounds = Dictionary(HashIdentity.Reference)
+            FixedInMain = Dictionary(HashIdentity.Reference)
             LocalSlots = HashSet()
             MemoCensus = ResizeArray()
             MemoCensusDone = HashSet()
@@ -1533,7 +1581,7 @@ let private newCtx (callables: Map<IRId, IRCallable>) (facts: ModuleFacts) (move
             HoistKernel = None
             FoldFmf = false
             FoldOperandWrites = false
-            RuntimeFoldLeg = None
+            FixingBounds = false
             CellShares = []
             Inlining = HashSet()
             InlinedCallee = 0
@@ -3054,7 +3102,7 @@ let private storageOffset (c: Ctx) (groups: Grp list) (idxs: Val list) : string 
             let mutable acc = grpOffset c g0 x0
             for (g, xs) in rest do
                 let off = grpOffset c g xs
-                let m = i64Bin c "mul" acc (string (grpCells g))
+                let m = i64Bin c "mul" acc (grpCellsOp g)
                 acc <- i64Bin c "add" m off
             acc
 
@@ -3227,6 +3275,31 @@ let private shapeCellsOp (c: Ctx) (gs: Grp list) : string =
     | [ GRagged (rows, table) ] -> raggedOffAt c table rows
     | [ GDynDense len ] -> len
     | [ GCompact (len, _) ] -> len
+    // A plain shape with run-time axes (gap G600): the product of the extents,
+    // none of them negative. A product past Int64 answers the largest count,
+    // which the allocator refuses: a wrapped one would be a small pool.
+    | _ when hasDynAxis gs && isPlainAxes gs ->
+        need c "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)"
+        // an empty axis makes the shape empty, whatever the others multiply to
+        let exts = gs |> List.map grpCellsOp
+        let mutable acc = List.head exts
+        let mutable over = "false"
+        for e in List.tail exts do
+            let pair, cells, o = freshReg c, freshReg c, freshReg c
+            ln c ($"{pair} = call {{ i64, i1 }} @llvm.smul.with.overflow.i64(i64 {acc}, i64 {e})")
+            ln c ($"{cells} = extractvalue {{ i64, i1 }} {pair}, 0")
+            ln c ($"{o} = extractvalue {{ i64, i1 }} {pair}, 1")
+            over <- (if over = "false" then o else (let d = freshReg c in ln c ($"{d} = or i1 {over}, {o}"); d))
+            acc <- cells
+        let mutable empty = "false"
+        for e in exts do
+            let z = freshReg c
+            ln c ($"{z} = icmp eq i64 {e}, 0")
+            empty <- (if empty = "false" then z else (let d = freshReg c in ln c ($"{d} = or i1 {empty}, {z}"); d))
+        let clamped, total = freshReg c, freshReg c
+        ln c ($"{clamped} = select i1 {over}, i64 {System.Int64.MaxValue}, i64 {acc}")
+        ln c ($"{total} = select i1 {empty}, i64 0, i64 {clamped}")
+        total
     | _ -> string (shapeCells gs)
 
 /// The single extent of a rank-1 shape, as an OPERAND: a literal for a dense
@@ -3460,12 +3533,18 @@ let rec private rowView (c: Ctx) (a: ArrVal) (idxs: Val list) : ArrVal =
         // Offset in CELLS of the sub-pool: the leading indices addressed
         // against the full shape, times the size of what remains.
         let leadOff = storageOffset c lead idxs
-        let block = shapeCells rest
+        // the block's operand: a product of literals, times each run-time extent
+        let block =
+            let fixedCells = shapeCells (rest |> List.filter (_.IsGDynDense >> not))
+            rest |> List.fold (fun acc g ->
+                        match g with
+                        | GDynDense len -> if acc = "1" then len else i64Bin c "mul" acc len
+                        | _ -> acc) (string fixedCells)
         let off =
-            if block = 1L then leadOff
+            if block = "1" then leadOff
             else
                 let m = freshReg c
-                ln c (renderBin { Dest = m; Opcode = "mul"; Flags = ""; Ty = ScI64; Lhs = leadOff; Rhs = string block })
+                ln c (renderBin { Dest = m; Opcode = "mul"; Flags = ""; Ty = ScI64; Lhs = leadOff; Rhs = block })
                 m
         { a with Groups = rest; Src = APool (viewOf c a.Elem p off) }
     | AVirt f -> { a with Groups = rest; Src = AVirt (fun c2 tail -> f c2 (idxs @ tail)) }
@@ -4119,11 +4198,21 @@ and private emitRaw (c: Ctx) (e: IRExpr) : Val =
                  refuse ($"extents(_, {dim}) outside the array's rank")
              { Reg = string (extents[dim]); Ty = ScI64 }
          | None ->
-             let a = emitArr c arrExpr
+             // a RUN-TIME extent read of a deferred map forces it at its
+             // position (gap G239), as in the C++ lane and the interpreter
+             let a =
+                 match arrExpr with
+                 | IRVar (id, _) when (c.Mod.BindingValues.ContainsKey id || c.Mod.DeferredLetValues.ContainsKey id)
+                                      && (match c.Fn.ArrSlots.TryGetValue id with
+                                          | true, { Src = (AVirt _ | AVirtFlat _) } -> true
+                                          | _ -> false) -> materializeExpr c arrExpr
+                 | _ -> emitArr c arrExpr
              (match a.Groups, dim with
               // A rank-1 compound's extent is its cardinality (the C++
               // lane's `.idx->cardinality`, the interpreter's Cardinality).
               | [ GDynDense len ], 0 | [ GCompact (len, _) ], 0 -> { Reg = len; Ty = ScI64 }
+              | groups, d when hasDynAxis groups && isPlainAxes groups && d >= 0 && d < groups.Length ->
+                  { Reg = grpCellsOp groups[d]; Ty = ScI64 }
               | groups, d ->
                   let extents = axisExtents groups
                   let d = recordAxis groups d
@@ -4559,6 +4648,8 @@ and private emitProdSum (c: Ctx) (args: IRExpr list) : Val =
         |> List.map (consumeArrOperandAllTotal c)
     let head = List.head ops
     if head.Rank <> 1 then refuse "prodsum over a rank-2+ operand"
+    // the first operand bounds the walk (BL8011; the C++ lane's prodsum guard)
+    emitCoIterationGuard c (soleExtentOp head) (List.tail ops |> List.map soleExtentOp)
     let ty = if head.Elem = ScBool then ScI64 else head.Elem
     let acc = allocaOf c (llTy ty)
     // The OUTER accumulation is `+`, which is licensed by construction: the
@@ -6245,7 +6336,7 @@ and private bindLetInValue (c: Ctx) (id: IRId) (value: IRExpr) (scope: IRExpr) :
     // of run-time length is refused as before.
     | IRRange ([ ix ], offset) when isRunTimeRange ix && c.Mod.Facts.ReadOnce.Contains id
                                     && scope |> existsIRExpr (function IRReduce (IRVar (r, _), _, _) -> r = id | _ -> false) ->
-        c.Fn.ArrSlots[id] <- runTimeRangeArr c ix offset
+        c.Fn.ArrSlots[id] <- runTimeRangeArr c value ix offset
     // A SECOND NAME OF AN ARRAY, NOT A COPY: a let that is not assignable and is
     // stored through all the same is the compiler's own, the array a compound
     // assignment's target names (`a(i()) += v`, TypeCheckInfer.inferAssignOnce).
@@ -6294,6 +6385,10 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
         (match declTy with
          | IRTGroupKeys _ -> emitGroupKeysBinding c id keys declTy
          | _ -> refuse "a group_keys binding whose regime type is unavailable")
+    // The key array was written in place: IRLift binds it first.
+    | IRLet (kid, keyArray, rest) when (snd (Blade.IRLift.peelLetChain rest)).IsIRGroupKeys ->
+        bindLetInValue c kid keyArray rest
+        bindNamed c id name declTy rest
     // Compaction fusion (Blade.Optimize.planCompactionFusion): a planned mask
     // counts its kept cells in its own pass (B4b; emitCompoundInit then skips
     // the count pass), and the lifted `y * y` of a planned fold stays a
@@ -6413,7 +6508,13 @@ and private bindNamed (c: Ctx) (id: IRId) (name: string) (declTy: IRType) (value
     // prerequisites where it is consumed (consumePrereqs)
     if deferredForm then c.Scope.BuildingDeferred <- true
     let linesBefore = c.Fn.Body.Count
-    let classified = try classifyValue c value finally c.Scope.BuildingDeferred <- savedBuilding
+    let savedFixing = c.Scope.FixingBounds
+    c.Scope.FixingBounds <- deferredForm && not c.Fn.InFunction && c.Mod.BindingValues.ContainsKey id
+    let classified =
+        try classifyValue c value
+        finally
+            c.Scope.BuildingDeferred <- savedBuilding
+            c.Scope.FixingBounds <- savedFixing
     match classified with
     | VArray a ->
         let stored =
@@ -6550,7 +6651,7 @@ and private tryBindSiblingMember (c: Ctx) (id: IRId) (name: string) (ainfo: Appl
         let shapeOk =
             match a.Src with
             | AVirt _ | AVirtFlat _ ->
-                isDenseShape a.Groups
+                not (hasDynAxis a.Groups) && isDenseShape a.Groups
                 && (match g.Kind with
                     | Blade.Optimize.SiblingMapKind.SibFlat cells -> shapeCells a.Groups = cells
                     | Blade.Optimize.SiblingMapKind.SibHalo _ -> a.Extents = [ ext ]
@@ -6620,12 +6721,24 @@ and private publishBinding (c: Ctx) (id: IRId) : unit =
         | _ ->
             match c.Fn.ArrSlots.TryGetValue id with
             | true, ({ Src = APool p } as a)
-                when a.Groups |> List.forall (function GDense _ | GSym _ | GAnti _ -> true | _ -> false) ->
-                if not (c.Mod.Published.ContainsKey id) then
-                    c.Out.Globals.Add($"{sym} = internal global ptr null")
+                when a.Groups |> List.forall (function GDense _ | GSym _ | GAnti _ | GDynDense _ -> true | _ -> false) ->
+                let declare (decl: string) = if not (c.Out.Globals.Contains decl) then c.Out.Globals.Add decl
+                declare ($"{sym} = internal global ptr null")
                 ln c ($"store ptr {p}, ptr {sym}")
-                c.Mod.Published[id] <- PubArray (sym, a.Elem, a.Groups)
-            | _ -> c.Mod.Published.Remove id |> ignore
+                // a run-time extent (gap G600) crosses in a global of its own
+                let groups =
+                    a.Groups |> List.mapi (fun k g ->
+                        match g with
+                        | GDynDense len ->
+                            let ext = $"{sym}_n{k}"
+                            declare ($"{ext} = internal global i64 0")
+                            ln c ($"store i64 {len}, ptr {ext}")
+                            GDynDense ext
+                        | g -> g)
+                c.Mod.Published[id] <- PubArray (sym, a.Elem, groups)
+            | _ ->
+                c.Mod.Published.Remove id |> ignore
+                publishRangeBounds c id
 
 and private bindLet (c: Ctx) (id: IRId) (value: IRExpr) : unit =
     bindNamed c id "" (typeOf value) value
@@ -7076,7 +7189,7 @@ and private tryBindHotRowProducer (c: Ctx) (id: IRId) (name: string) (plan: Blad
                   Outcome = outcome; Evidence = evidence }
     let a = applyToArr c pinfo
     match a.Src with
-    | (AVirt _ | AVirtFlat _) when isDenseShape a.Groups && List.length a.Extents >= 2 ->
+    | (AVirt _ | AVirtFlat _) when not (hasDynAxis a.Groups) && isDenseShape a.Groups && List.length a.Extents >= 2 ->
         let total = shapeCells a.Groups
         let ptr = allocPool c a.Elem (string total)
         let pooled = { a with Src = APool ptr }
@@ -7187,7 +7300,7 @@ and private tryBindFlatEpilogueProducer (c: Ctx) (id: IRId) (name: string) (plan
     | IRLit _, Some cl when cl.Params.Length = 2 && (Blade.CodeGenExprSupport.foldKernelBuiltinOp cl).IsSome ->
         let a = applyToArr c pinfo
         match a.Src with
-        | (AVirt _ | AVirtFlat _) when isDenseShape a.Groups && List.length a.Extents = 1 ->
+        | (AVirt _ | AVirtFlat _) when not (hasDynAxis a.Groups) && isDenseShape a.Groups && List.length a.Extents = 1 ->
             let total = shapeCells a.Groups
             let ptr = allocPool c a.Elem (string total)
             let pooled = { a with Src = APool ptr }
@@ -7286,6 +7399,7 @@ and private tryBindFlatEpilogueProducer (c: Ctx) (id: IRId) (name: string) (plan
 /// seeded chain emitReduceCompute's one-level nest runs over the deferred
 /// row map (seed, then `kernel(acc, cell)` per row ascending, the licensed
 /// fold flags on the kernel application only), now over stored values.
+// WALKER: whitelist -- the guard mark of the fold's seed; default s = "an unguarded seed", emitted as before
 and private emitHotRowConsumer (c: Ctx) (id: IRId) (name: string) (declTy: IRType)
                                (plan: Blade.Optimize.HotRowPlan) (kernelExpr: IRExpr) (seedExpr: IRExpr) : unit =
     let a = c.Fn.ArrSlots[plan.RowSumId]
@@ -7299,6 +7413,13 @@ and private emitHotRowConsumer (c: Ctx) (id: IRId) (name: string) (declTy: IRTyp
         | _ -> a.Elem
     let rows = match a.Groups with [ GDense n ] -> n | _ -> refuse "a hot-row row-sum pool that is not rank-1 dense"
     let slot = allocaOf c (llTy ty)
+    // a guarded fold (gap G536) over no rows is BL8003, tested where the fold stands
+    let seedExpr =
+        match seedExpr with
+        | IRNonEmptySeed s ->
+            if int64 rows = 0L then emitEmptyFoldPanic c [ "0" ]
+            s
+        | s -> s
     let seed = coerce c ty (emitExpr c seedExpr)
     ln c ($"store {(llTy ty)} {seed.Reg}, ptr {slot}")
     let licensed = foldFmfDecorable c cl
@@ -7439,6 +7560,7 @@ and private emitArr (c: Ctx) (e: IRExpr) : ArrVal =
     // `range<I>` / `reverse<I>` as a value in their own right. Inside a
     // combinator they never become one -- the nest peels them as induction
     // values (VirtualKind), which is the whole point of a virtual array.
+    | IRRange ([ ix ], offset) when isRunTimeRange ix -> runTimeRangeArr c e ix offset
     | IRRange (ixs, offset) ->
         let extents = ixs |> List.map (fun ix -> staticExtentOf ix "range")
         let off =
@@ -8025,6 +8147,19 @@ and private materialize (c: Ctx) (a: ArrVal) : ArrVal =
         emitCountedLoopTo c len (fun k ->
             let v = coerce c a.Elem (readCell c a [ { Reg = k; Ty = ScI64 } ])
             storeCell c a.Elem (gepCell c a.Elem ptr k) v)
+        { a with Src = APool ptr }
+    // Several plain axes, one of them of a run-time extent (gap G600): the
+    // row-major nest over the extent operands.
+    | AVirt _ when hasDynAxis a.Groups && isPlainAxes a.Groups ->
+        let ptr = allocPool c a.Elem (shapeCellsOp c a.Groups)
+        let rec go (acc: Val list) (rest: Grp list) =
+            match rest with
+            | [] ->
+                let idxs = List.rev acc
+                let v = coerce c a.Elem (readCell c a idxs)
+                storeCell c a.Elem (gepCell c a.Elem ptr (storageOffset c a.Groups idxs)) v
+            | g :: tl -> emitCountedLoopTo c (grpCellsOp g) (fun i -> go ({ Reg = i; Ty = ScI64 } :: acc) tl)
+        go [] a.Groups
         { a with Src = APool ptr }
     | AVirt _ when isDenseShape a.Groups ->
         let total = shapeCells a.Groups
@@ -9983,61 +10118,118 @@ and private rangeValueOps (c: Ctx) (ixs: IRIndexType list) (offset: IRExpr optio
         let start = match offset with Some o -> rangeBoundOp c o | None -> "0"
         (ixs |> List.map (fun ix -> clamped (rangeBoundOp c ix.Extent)), start)
 
+/// THE BOUNDS OF A DEFERRED MODULE BINDING ARE FIXED AT ITS DECLARATION (gap
+/// G600; the C++ lane binds the range, `genRangeBinding`, and the interpreter
+/// evaluates it, there). `node` is the range inside the binding's value. While
+/// main builds such a binding (Ctx.Scope.FixingBounds) the operands are kept,
+/// and every later build from the same value -- a producer rebuilt over a
+/// forced operand, a function body's private descriptor -- takes them back:
+/// main its registers, which the binding's statement on main's own spine
+/// defined, a function the globals publishRangeBounds stored them in. A
+/// function that meets a fixed range main did not publish refuses.
+and private rangeOpsOf (c: Ctx) (node: IRExpr) (ixs: IRIndexType list) (offset: IRExpr option) : string list * string =
+    let load (op: string) =
+        if op.StartsWith "@" then
+            let r = freshReg c
+            ln c ($"{r} = load i64, ptr {op}")
+            r
+        else op
+    match c.Mod.FixedBounds.TryGetValue node with
+    | true, (exts, start, published) when c.Fn.InFunction ->
+        if not published then refuse "a function reading a deferred module map whose run-time bounds were not published"
+        (exts |> List.map load, load start)
+    | true, (exts, start, false) -> (exts, start)
+    | true, (exts, start, true) ->
+        // published: main's own operands are kept beside the globals
+        (match c.Mod.FixedInMain.TryGetValue node with
+         | true, ops -> ops
+         | _ -> (exts |> List.map load, load start))
+    | _ ->
+        let ops = rangeValueOps c ixs offset
+        if c.Scope.FixingBounds then
+            c.Mod.FixedBounds[node] <- (fst ops, snd ops, false)
+            c.Mod.FixedInMain[node] <- ops
+        ops
+
+/// Publish the run-time bounds a deferred module binding fixed (rangeOpsOf)
+/// for the functions that evaluate it privately: one global per register.
+and private publishRangeBounds (c: Ctx) (id: IRId) : unit =
+    let mutable k = 0
+    let publish (op: string) =
+        if op.StartsWith "%" then
+            let g = $"@bl_mod_{id}_b{k}"
+            k <- k + 1
+            c.Out.Globals.Add($"{g} = internal global i64 0")
+            ln c ($"store i64 {op}, ptr {g}")
+            g
+        else op
+    match Map.tryFind id c.Mod.BindingValues with
+    | Some value ->
+        iterIRExpr
+            (fun n ->
+                match c.Mod.FixedBounds.TryGetValue n with
+                | true, (exts, start, false) ->
+                    c.Mod.FixedBounds[n] <- (exts |> List.map publish, publish start, true)
+                | _ -> ())
+            value
+    | None -> ()
+
 /// A run-time range as the operand of a FOLD (gap G601): its cells are counted,
-/// never stored; its length is an operand the fold tests and walks.
-and private runTimeRangeArr (c: Ctx) (ix: IRIndexType) (offset: IRExpr option) : ArrVal =
-    let extents, start = rangeValueOps c [ ix ] offset
+/// never stored; its length is an operand the fold tests and walks. Any other
+/// consumer reads it as the producer it is (gap G600).
+and private runTimeRangeArr (c: Ctx) (node: IRExpr) (ix: IRIndexType) (offset: IRExpr option) : ArrVal =
+    let extents, start = rangeOpsOf c node [ ix ] offset
     { Elem = ScI64; Groups = extents |> List.map denseOfOp; RowOpBytes = 0L
       Src = AVirt (fun c2 idxs ->
                 match idxs with
                 | [ i ] -> addI64 c2 i { Reg = start; Ty = ScI64 }
                 | _ -> refuse "a range read at more than one coordinate") }
 
-/// A FOLD'S LEG OVER RUN-TIME RANGES (gap G536): `method_for(0..n) <@> f`, an
-/// outer product of ranges, or one with stored dense arrays read cell by cell,
-/// as a producer whose axes are extent OPERANDS (GDynDense). A range is a value
-/// whose bounds are evaluated ONCE, here, at the fold's operand stage -- before
-/// the seed, never per cell -- in operand order (rangeValueOps). A co-iteration
-/// (`zip(0..n, xs)`, gap G601) is one level bounded by its first operand; every
-/// other operand's extent is compared with it after the operands and before the
-/// seed (BL8011).
+/// A MAP OVER RUN-TIME EXTENTS (gaps G536, G600): `method_for(0..n) <@> f`, an
+/// outer product of ranges, one with arrays, or a map over an array whose own
+/// extent is a run-time one, as a producer whose axes are extent OPERANDS
+/// (GDynDense). A range is a value whose bounds are evaluated ONCE, here --
+/// for a fold's leg at the operand stage, before the seed; for a binding at its
+/// declaration; never per cell -- in operand order (rangeValueOps). A
+/// co-iteration (`zip(0..n, xs)`, gap G601) is one level bounded by its first
+/// operand; every other operand's extent is compared with it after the operands
+/// and before the seed (BL8011).
 ///
-/// Only the leg of a one-leg fold is admitted (Ctx.Scope.RuntimeFoldLeg):
-/// every other consumer of a map bakes its extents. The bounds are
-/// boundAdmitted's: evaluating them neither writes nor forces a deferred map.
+/// Every consumer is admitted: one that takes extents as operands handles the
+/// shape, one that needs a literal refuses at `grpExtent` / `grpCells`. The
+/// bounds are boundAdmitted's: evaluating them neither writes nor forces a
+/// deferred map.
 // WALKER: evaluator -- reads the operands of one map; default refuses "beside an operand that is not a stored array's name"
 and private applyRuntimeRanges (c: Ctx) (info: ApplyInfo) (cl: IRCallable) (cg: LoopNestCodeGen) : ArrVal =
-    (match c.Scope.RuntimeFoldLeg with
-     | Some leg when obj.ReferenceEquals (leg, info) -> ()
-     | _ -> refuse "a loop level with a runtime extent (the llvm lane bakes extents)")
     let coIterates = info.IsCoIteration && info.Arrays.Length > 1
     if coIterates
        && (match cg.Bindings with
            | [ b ] -> (b.Elements |> List.map _.ArrayPosition |> List.sort) <> [ 0 .. info.Arrays.Length - 1 ]
            | _ -> true) then
-        refuse "a fold co-iterating a run-time range over more than one axis"
+        refuse "a co-iteration of a run-time range over more than one axis"
     if cg.HasReynolds
        || cg.Bindings |> List.exists (fun b -> not b.BoundDependencies.IsEmpty || b.StrictOffset <> 0 || (not coIterates && b.Elements.Length <> 1))
        || (match Blade.IR.stripUnits info.OutputType with
            | ArrayElem arr -> arr.IndexTypes |> List.exists (fun ix -> ix.Symmetry <> SymNone)
            | _ -> false) then
-        refuse "a fold over a run-time range in a triangular or Reynolds nest"
-    if info.KernelOutputRank <> 0 || info.KernelInputRanks |> List.exists ((<>) 0) then
-        refuse "a fold over a run-time range whose map kernel takes or returns an array"
+        refuse "a map over a run-time extent in a triangular or Reynolds nest"
+    if info.KernelOutputRank <> 0 || (coIterates && info.KernelInputRanks |> List.exists ((<>) 0)) then
+        refuse "a map over a run-time extent whose kernel returns an array, or takes rows of a co-iteration"
     // per operand: a range's extents and start, or a stored array
     let operands : Choice<string list * string, ArrVal> list =
         info.Arrays |> List.map (fun a ->
             match a with
             | IRRange (ixs, offset) ->
                 if not (ixs |> List.forall plainRangeSlot) then
-                    refuse "a fold over a run-time range beside a slot that is not a plain axis"
-                Choice1Of2 (rangeValueOps c ixs offset)
+                    refuse "a map over a run-time range beside a slot that is not a plain axis"
+                Choice1Of2 (rangeOpsOf c a ixs offset)
             | IRVar _ ->
                 let v = emitArr c a
+                if not (isPlainAxes v.Groups) then refuse "a map over a run-time extent beside an operand that is not a plain array"
                 (match v.Src with
-                 | APool _ when v.Groups |> List.forall _.IsGDense -> Choice2Of2 v
-                 | _ -> refuse "a fold over a run-time range beside an operand that is not a stored dense array")
-            | _ -> refuse "a fold over a run-time range beside an operand that is not a stored array's name")
+                 | APool _ | AVirt _ | AVirtFlat _ -> Choice2Of2 v
+                 | ASlot _ -> refuse "a map over a run-time extent beside an owned slot")
+            | _ -> refuse "a map over a run-time extent beside an operand that is not an array's name")
     // (level, element) of each operand, outermost first
     let levelsOf (pos: int) =
         cg.Bindings
@@ -10050,19 +10242,31 @@ and private applyRuntimeRanges (c: Ctx) (info: ApplyInfo) (cl: IRCallable) (cg: 
             match operands[el.ArrayPosition], el.Virtual with
             | Choice1Of2 (exts, _), VirtualRange _ when el.RankComponent < exts.Length -> denseOfOp exts[el.RankComponent]
             | Choice2Of2 v, RealArray when el.RankComponent < v.Groups.Length -> v.Groups[el.RankComponent]
-            | _ -> refuse "a fold over a run-time range whose loop levels do not match its operands")
+            | _ -> refuse "a map over a run-time extent whose loop levels do not match its operands")
+    // A ROW operand (`method_for(g) <@> lambda(row)`): the levels peel leading
+    // axes and the kernel takes the rest, a view into a stored pool.
     operands |> List.iteri (fun pos o ->
-        let rank = match o with Choice1Of2 (exts, _) -> exts.Length | Choice2Of2 v -> v.Groups.Length
-        if (levelsOf pos).Length <> rank then
-            refuse "a fold over a run-time range whose operand is not read cell by cell")
+        let levels = (levelsOf pos).Length
+        match o with
+        | Choice1Of2 (exts, _) when levels = exts.Length -> ()
+        | Choice2Of2 v when levels = v.Groups.Length -> ()
+        | Choice2Of2 { Src = APool _; Groups = gs } when levels > 0 && levels < gs.Length && not coIterates -> ()
+        | _ -> refuse "a map over a run-time extent whose operand is read neither cell by cell nor by rows of a stored array")
     if coIterates then
         let extentOf (o: Choice<string list * string, ArrVal>) =
             match o with
             | Choice1Of2 (exts, _) -> List.exactlyOne exts
             | Choice2Of2 v -> List.exactlyOne (axisExtentOps v.Groups)
         let bounding = (List.head (List.head cg.Bindings).Elements).ArrayPosition
-        emitCoIterationGuard c (extentOf operands[bounding])
-            (operands |> List.indexed |> List.filter (fun (pos, _) -> pos <> bounding) |> List.map (snd >> extentOf))
+        let first = extentOf operands[bounding]
+        let rest = operands |> List.indexed |> List.filter (fun (pos, _) -> pos <> bounding) |> List.map (snd >> extentOf)
+        // The lengths are compared where the map is USED. This lane builds a
+        // deferred map's producer at its declaration, where the test would
+        // stop a program that never uses the map.
+        if rest |> List.exists (fun ext -> not (ext = first && (tryLitI64 ext).IsSome)) then
+            if c.Scope.BuildingDeferred then
+                refuse "a deferred map that walks arrays of run-time length together (their lengths are compared where it is used)"
+        emitCoIterationGuard c first rest
     let paramOf (el: ElementBinding) =
         match cg.KernelParams |> List.tryFind (fun p -> p.VarId = el.ParamVarId) with
         | Some p -> p
@@ -10075,7 +10279,8 @@ and private applyRuntimeRanges (c: Ctx) (info: ApplyInfo) (cl: IRCallable) (cg: 
             | ArrayElem arr -> requireScalar "a combinator's element" arr.ElemType
             | t -> requireScalar "a combinator's result" t
     let mapWrites = lazy (Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues (IRApplyCombinator info))
-    { Elem = elem; Groups = levelGroups; RowOpBytes = 0L
+    { Elem = elem; Groups = levelGroups
+      RowOpBytes = (if mapWrites.Value then orderedCells else 0L)
       Src = AVirt (fun c2 idxs ->
         operands |> List.iteri (fun pos o ->
             let mine = levelsOf pos
@@ -10085,8 +10290,11 @@ and private applyRuntimeRanges (c: Ctx) (info: ApplyInfo) (cl: IRCallable) (cg: 
                     bindKernelParam c2 (paramOf el) (KScalar (addI64 c2 (idxs[li]) { Reg = start; Ty = ScI64 }))
             | Choice2Of2 v ->
                 let last = mine |> List.map fst |> List.max
-                let cell = readAtOwnLevel c2 mapWrites idxs last (fun () -> readCell c2 v (mine |> List.map (fun (li, _) -> idxs[li])))
-                bindKernelParam c2 (paramOf (snd (List.head mine))) (KScalar cell))
+                let coords = mine |> List.map (fun (li, _) -> idxs[li])
+                let arg =
+                    if coords.Length < v.Groups.Length then KArray (rowView c2 v coords)
+                    else KScalar (readAtOwnLevel c2 mapWrites idxs last (fun () -> readCell c2 v coords))
+                bindKernelParam c2 (paramOf (snd (List.head mine))) arg)
         coerce c2 elem (withHoistKernel c2 cl cg.KernelExpr (fun () -> withPrivateBody c2 cl (fun () -> withKernelScope c2 cl.RetType cg.KernelParams (fun () -> emitExpr c2 cg.KernelExpr))))) }
 
 /// A `method_for(...) <@> kernel` map, as a PRODUCER.
@@ -10097,8 +10305,7 @@ and private applyRuntimeRanges (c: Ctx) (info: ApplyInfo) (cl: IRCallable) (cg: 
 /// parameter assignment are decided in one place for every back end. What this
 /// lane refuses is everything the builder describes but the flat pool cannot
 /// express: triangular bounds (`BoundDependencies` / `StrictOffset`), fused
-/// joint levels, runtime extents (a fold's own leg over run-time ranges is
-/// applyRuntimeRanges).
+/// joint levels. Run-time extents take applyRuntimeRanges.
 and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
     let rk =
         match resolveKernel info.Kernel with
@@ -10268,12 +10475,25 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
          || info.Arrays |> List.exists (function
                 | IRRange (_, Some o) -> (Blade.IRPrint.tryEvalIntIR o).IsNone
                 | _ -> false)
+         // rows of run-time length under a level of literal extent
+         || info.Arrays |> List.exists (function
+                | IRVar (id, _) ->
+                    (match c.Fn.ArrSlots.TryGetValue id with
+                     | true, a -> isPlainAxes a.Groups && a.Groups.Length > 1 && hasDynAxis a.Groups
+                     | _ -> false)
+                | _ -> false)
          // `zip(xs, 0..n)`: the level's extent is the literal of xs, and the
-         // range's own must still be compared with it (BL8011, gap G601)
+         // other operand's own must still be compared with it (BL8011, gap
+         // G601) -- a range, or a stored array of run-time extent (G600)
          || (info.IsCoIteration
-             && info.Arrays |> List.exists (function
-                    | IRRange (ixs, _) -> ixs |> List.exists (fun ix -> (Blade.IRPrint.tryEvalIntIR ix.Extent).IsNone)
-                    | _ -> false)) then
+             && info.Arrays |> List.exists (fun a ->
+                    let unknown (ixs: IRIndexType list) = ixs |> List.exists (fun ix -> (Blade.IRPrint.tryEvalIntIR ix.Extent).IsNone)
+                    match a with
+                    | IRRange (ixs, _) -> unknown ixs
+                    | _ ->
+                        match Blade.IR.stripUnits (typeOf a) with
+                        | ArrayElem arr -> arr.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain) && unknown arr.IndexTypes
+                        | _ -> false)) then
         applyRuntimeRanges c info rk.Callable cg
     else
     // A CO-ITERATION WHOSE OPERANDS HAVE TWO LENGTHS on an axis it walks: legal to
@@ -11051,7 +11271,7 @@ and private emitReduceCore (c: Ctx) (arrExpr: IRExpr) (kernelExpr: IRExpr) (init
                 kOk && sOk
             soleReadModuleOperand c id arrExpr (consumerTotal ())
         // a bare `0..n`: the bounds once, here, before the seed (gap G601)
-        | IRRange ([ ix ], offset) when isRunTimeRange ix -> runTimeRangeArr c ix offset
+        | IRRange ([ ix ], offset) when isRunTimeRange ix -> runTimeRangeArr c arrExpr ix offset
         | _ -> emitArr c arrExpr
     let cl =
         match resolveCallable kernelExpr with
@@ -12459,11 +12679,6 @@ and private emitReduceComputeBody (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExp
         refuse "a fused reduction whose kernel/seed pack does not match its leaf count"
     let arrs =
         match legs with
-        // the one leg that may be a map over a run-time range (gap G536)
-        | [ IRApplyCombinator info as leg ] ->
-            let saved = c.Scope.RuntimeFoldLeg
-            c.Scope.RuntimeFoldLeg <- Some info
-            try [ emitArr c leg ] finally c.Scope.RuntimeFoldLeg <- saved
         | _ -> legs |> List.map (emitArr c)
     // THE SHARED SEED, ONCE (gap G277): a fused tree's one seed (initExpr not
     // a per-leg tuple) is evaluated at the first leg's slot -- after every
@@ -12482,6 +12697,23 @@ and private emitReduceComputeBody (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExp
     let shape = (List.head arrs).Groups
     for a in arrs do
         if a.Groups <> shape then refuse "a fused reduction over legs of different shapes"
+    // A JOIN over a run-time range has no defined reading (gap G209: when the
+    // range is evaluated against the legs' seeds), and the C++ lane refuses it.
+    // A leg of run-time extent is taken only when it is stored, or a map whose
+    // every operand is; a leg under a name may stand on such a range.
+    if legs.Length > 1 || kernelExpr.IsIRTuple then
+        let stored (a: ArrVal) = match a.Src with APool _ | ASlot _ -> true | AVirt _ | AVirtFlat _ -> false
+        let storedName (e: IRExpr) =
+            match e with
+            | IRVar (id, _) -> (match c.Fn.ArrSlots.TryGetValue id with | true, a -> stored a | _ -> false)
+            | _ -> false
+        List.iter2 (fun leg (a: ArrVal) ->
+            let overStored =
+                match leg with
+                | IRApplyCombinator info | IRCompute (IRApplyCombinator info) -> info.Arrays |> List.forall storedName
+                | _ -> false
+            if hasDynAxis a.Groups && not (stored a || overStored) then
+                refuse "a reduction join over a map of run-time extent that is not stored (gap G209)") legs arrs
     let legKernels =
         List.map2 (fun (a: ArrVal) k ->
             let cl =
@@ -13084,6 +13316,13 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
              | true, PubArray (sym, elem, groups) ->
                  let r = freshReg c
                  c.Fn.Allocas.Add($"  {r} = load ptr, ptr {sym}")
+                 let groups =
+                     groups |> List.map (function
+                         | GDynDense ext ->
+                             let n = freshReg c
+                             c.Fn.Allocas.Add($"  {n} = load i64, ptr {ext}")
+                             GDynDense n
+                         | g -> g)
                  c.Fn.ArrSlots[rid] <- { Elem = elem; Groups = groups; Src = APool r; RowOpBytes = 0L }
              | _ -> ()
      | _ -> ())
@@ -13451,13 +13690,17 @@ let private emitSeparator (c: Ctx) (flag: string) : unit =
 /// binding's own line, `[` / `]` for a component inside a tuple's line.
 let private emitArrayPrintGeneric (c: Ctx) (pre: string) (post: string) (a: ArrVal) : unit =
     let rank = a.Rank
+    let dynamic = hasDynAxis a.Groups && isPlainAxes a.Groups
     /// The literal bound of axis `d` given the loop registers already open.
     /// Only an axis INSIDE a compact group has a dependent bound.
     let axisPlan =
-        [ for g in a.Groups do
-            for k in 0 .. grpRank g - 1 do
+        [ if not dynamic then
+            for g in a.Groups do
+              for k in 0 .. grpRank g - 1 do
                 yield (grpExtent g, (if grpCompact g then k else 0), grpStrict g) ]
     let boundOf (d: int) (prior: string list) : string =
+        // a run-time axis (gap G600): the bound is the operand
+        if dynamic then grpCellsOp a.Groups[d] else
         let (ext, groupPos, strict) = axisPlan[d]
         if groupPos = 0 then string ext
         else
@@ -13469,7 +13712,7 @@ let private emitArrayPrintGeneric (c: Ctx) (pre: string) (post: string) (a: ArrV
             acc
     outStr c pre
     if rank = 2 then
-        emitCountedLoop c (a.Extents[0]) (fun i ->
+        emitCountedLoopTo c (boundOf 0 []) (fun i ->
             let t = freshReg c
             ln c (renderCmp { Dest = t; Kind = "icmp"; Pred = "ne"; Ty = ScI64; Lhs = i; Rhs = "0" })
             emitIfThen c t (fun () -> outStr c ", ")
@@ -14433,6 +14676,7 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
                     eprintfn "%s" (Blade.IRPrint.ppIRExprWithNames names 1 cl.Body)
                 for b in m.Bindings do
                     eprintfn "[llvm ir-dump] binding %d (%s) = %s" b.Id b.Name (Blade.IRPrint.ppIRExprWithNames names 1 b.Value)
+            Blade.CodeGenLoopNest.placeLambdas m
             // G92 reads these same per-emission facts in the C++ lane. beginEmission
             // above made fresh cells; neither map is inherited from an earlier run.
             (Blade.CodeGenExprSupport.reboundVarIdsCell ()).Value <- Blade.CodeGenExprSupport.computeReboundVarIds m
@@ -14441,8 +14685,16 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
             // A target a kernel captures is admitted too (G508's certificate: a serial scalar kernel folded on the spot):
             // this lane emits such a kernel in its reader's own frame, where the target's slot is the one slot there is;
             // a kernel emitted out of line does not see it, and refuses.
+            // ... and an array a function moves into and returns is the caller's (gap G981), so
+            // what such a function returns may be moved in turn, as in the C++ lane. The shared
+            // cell holds the moves for these judgments only: this lane's emitter reads c.Mod.OwnedMoves.
+            let movesCell = Blade.CodeGenExprSupport.ownedMoveAssignsCell ()
+            Blade.CodeGenLoopNest.foreseeOwnedMoves false m (fun foreseen ->
+                movesCell.Value <- foreseen.Moves
+                (Blade.CodeGenExprSupport.freshReturnFactsCell ()).Value <- Blade.CodeGenLoopNest.computeFreshReturnFacts m)
             let moves = (Blade.CodeGenLoopNest.computeOwnedMoveAssigns false true m).Moves
-            let c = newCtx callables (computeModuleFacts m callables) moves
+            movesCell.Value <- Map.empty
+            let c = newCtx callables (computeModuleFacts m callables moves) moves
             // Which bodies take the Int64 -> Float64 split: the C++ lane's set
             // (CodeGenExprSupport, "WHERE `Float64(x)`"), read per body below.
             Blade.CodeGenExprSupport.setI64SplitReach (Blade.CodeGenExprSupport.i64SplitReachOf m)

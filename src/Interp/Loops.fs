@@ -759,10 +759,8 @@ and private forceExpr (st: InterpState) (env: Env) (expr: IRExpr) : Value =
                  match evalRangeBounds st renv [ ix ] offset with
                  | ([ n ], off) -> (n, defaultArg off 0L)
                  | _ -> (evalInt ix.Extent "extent", (match offset with Some o -> evalInt o "offset" | None -> 0L))
-             let arrType : IRArrayType =
-                 { ElemType = IRTScalar ETInt64; IndexTypes = [ix]; IsVirtual = false; Identity = None }
-             let vals = [ for i in 0L .. n - 1L -> VInt (off + i) ]
-             applyWrappersToValue st renv (staticElem ()) wrappers (VArray (A.arrayLitFromValues arrType vals))
+             let cells = SInt (Array.init (A.cellCount n) (fun i -> off + int64 i))
+             applyWrappersToValue st renv (staticElem ()) wrappers (VArray (A.mkDenseArray (IRTScalar ETInt64) [ ix ] [| n |] cells))
          | _ -> raise (InterpUnsupported "force of a compound/sparse/halo or multi-slot range"))
     | other ->
         match Core.evalExpr st renv other with
@@ -1550,6 +1548,9 @@ and private materializeApply (st: InterpState) (env: Env) (info0: ApplyInfo) (wr
                             match inputs.TryGetValue i with
                             | true, SReal a when d < a.Extents.Length -> Some (a.Extents[d])
                             | _ -> None))
+                |> Option.orElseWith (fun () ->
+                    resolveKernel info.Kernel |> Option.bind (fun rk ->
+                        capturedAxisCarrying rk.Callable extent |> Option.map (fun read -> toI64 (Core.evalExpr st env read))))
             | _ -> None
         let trailingExtents =
             let flatRank = arr.IndexTypes |> List.sumBy _.Rank
@@ -1767,7 +1768,7 @@ and private materializeCompoundRangeMap
     let paramCoord =
         cg.Bindings |> List.collect (fun b -> b.Elements |> List.map (fun e -> (e.ParamVarId, e.RankComponent)))
     st.Cells <- st.Cells + card
-    let results = Array.create (int card) VUnit
+    let results = Array.create (A.cellCount card) VUnit
     for r in 0 .. int card - 1 do
         let tuple = table[r]
         for (pv, rc) in paramCoord do
@@ -1850,7 +1851,7 @@ and private materializeSparseRangeMap
     let paramCoord =
         cg.Bindings |> List.collect (fun b -> b.Elements |> List.map (fun e -> (e.ParamVarId, e.RankComponent)))
     st.Cells <- st.Cells + card
-    let results = Array.create (int card) VUnit
+    let results = Array.create (A.cellCount card) VUnit
     for r in 0 .. int card - 1 do
         let key = keys[r]
         for (pv, rc) in paramCoord do
@@ -3569,11 +3570,12 @@ let private materializeVirtual (st: InterpState) (env: Env) (idxTys: IRIndexType
                  | ([ n ], o) -> (n, o)
                  | _ -> (0L, None))
             | _ -> ((match ix.Extent with IRLit (IRLitInt n) -> n | e -> toI64 (Core.evalExpr st env e)), None)
+        let cells = A.cellCount n
         let data =
             match kind, rangeOff with
-            | VirtualReverse, _ -> SInt (Array.init (A.cellCount n) (fun i -> n - 1L - int64 i))
-            | VirtualRange _, Some o -> SInt (Array.init (A.cellCount n) (fun i -> int64 i + o))
-            | VirtualRange _, None -> SInt (Array.init (A.cellCount n) (fun i -> int64 i))
+            | VirtualReverse, _ -> SInt (Array.init cells (fun i -> n - 1L - int64 i))
+            | VirtualRange _, Some o -> SInt (Array.init cells (fun i -> int64 i + o))
+            | VirtualRange _, None -> SInt (Array.init cells (fun i -> int64 i))
             | RealArray, _ -> raise (InterpUnsupported "materializeVirtual: RealArray")
         VArray (A.mkDenseArray (IRTScalar ETInt64) idxTys [| n |] data)
     | _ -> raise (InterpUnsupported "standalone multi-index virtual array")
@@ -3739,7 +3741,7 @@ let rec evalArrayNode (st: InterpState) (env: Env) (expr: IRExpr) : Value =
         let b0, b1 = Array.ofList (bounds[0]), Array.ofList (bounds[1])
         let n0, n1 = int (b0[b0.Length - 1]), int (b1[b1.Length - 1])
         let g1 = b1.Length - 1
-        let cells : Value[] = Array.zeroCreate (n0 * n1)
+        let cells : Value[] = Array.zeroCreate (A.cellCountOf [| int64 n0; int64 n1 |])
         (match g.Data with
          | SRagged (rows, _, _) ->
              for t in 0 .. rows.Length - 1 do

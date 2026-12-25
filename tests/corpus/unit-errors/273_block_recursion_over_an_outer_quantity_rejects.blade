@@ -1,0 +1,10 @@
+// TEST: A Recursive Function Of A Block That Multiplies By An Outer Quantity (rejects)
+// ERROR: BL3006
+// Gap G1057: the unit depends on `n`.
+Unit meters
+function scaled(y, z) = {
+    function it(n: Int64, x) = if n <= 0 then x else it(n - 1, x * z)
+    it(2, y)
+}
+let q: Float64<meters> = 3.0
+let r = scaled(q, q)

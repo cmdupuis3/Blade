@@ -92,6 +92,35 @@ let mulSat (a: int64) (b: int64) =
     elif a > (System.Int64.MaxValue / 4L) / b then System.Int64.MaxValue / 4L
     else sat (a * b)
 
+/// WHAT A MODULE-LEVEL MAP ADDS TO THE WHITELIST (gap G415). The private memo
+/// asks whether the whole fill of a TOP-LEVEL map can fail, and there three more
+/// facts are proofs, which no other caller may assume:
+///  - the static extent of a top-level array's type is the array's WHERE ITS OWN
+///    STATEMENT BUILDS THAT MANY CELLS (`Built`, the caller's proof). The type
+///    alone proves nothing: `let s: Array<Float64 like Idx<4>> = unique(x)` is
+///    accepted and may hold two cells (gap G1059), and monomorphization copies one
+///    argument's extent onto another parameter;
+///  - so a level of static extent n is in range of an ANONYMOUS plain slot of
+///    static extent >= n (`let x = [1.0, 2.0]`), whose tag proves nothing;
+///  - and an array-level form over rows of equal static extents (`prodsum`,
+///    elementwise arithmetic) has no lengths to disagree.
+/// The rows a callable's parameters hold are known from the arrays the map is
+/// applied to (`Rows`: parameter -> cells), never from the parameters' types.
+/// The other callers use the audit to admit a body into a loop of their own (a
+/// team, a fused nest) and rely on array-level forms being refused: they pass
+/// None.
+type ModuleMapFacts = { Rows: Map<IRId, int64>; Built: IRId -> bool }
+
+let private plainSlot (ix: IRIndexType) = ix.Rank = 1 && ix.Symmetry = SymNone && ix.IxKind = IxKPlain
+
+/// A level of the plain, zero-based range `lix` is in range of the plain slot
+/// `ix`, one of the two being anonymous (two tags must agree: sameIndex).
+let private anonymousSlotHolds (ix: IRIndexType) (lix: IRIndexType) : bool =
+    plainSlot ix && plainSlot lix && (ix.Tag.IsNone || lix.Tag.IsNone)
+    && (match evalInt ix.Extent, evalInt lix.Extent with
+        | Some cells, Some levels -> levels >= 0L && levels <= cells
+        | _ -> false)
+
 /// The whitelist walk: Ok (inner fold steps) or Error (first refusal).
 /// `resolve` resolves a callable reference; `deferredOf` looks a deferred
 /// computation up by id (None: not one this side can see) and `isDeferred`
@@ -100,9 +129,11 @@ let mulSat (a: int64) (b: int64) =
 /// record; `bound` are let-bound and callee-parameter scalars; `visiting`
 /// guards recursion through calls.
 // WALKER: whitelist -- the closed purity/totality whitelist; every default arm is an Error or false = "declined", safe because auditCallable/auditApply callers then refuse
-let rec walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr option) (isDeferred: IRId -> bool)
+let rec private walkWith (moduleMap: ModuleMapFacts option)
+             (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr option) (isDeferred: IRId -> bool)
              (levels: Map<IRId, IRIndexType>) (levelNames: Map<string, IRIndexType>)
              (bound: Set<IRId>) (boundNames: Set<string>) (visiting: Set<IRId>) (e: IRExpr) : Result<int64, string> =
+    let walk = walkWith moduleMap
     let go = walk resolve deferredOf isDeferred levels levelNames bound boundNames visiting
     let all (xs: IRExpr list) =
         xs |> List.fold (fun acc x ->
@@ -115,6 +146,59 @@ let rec walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr 
         | IRParam (nm, _, _) -> Map.tryFind nm levelNames
         | _ -> None
     let elemOf (x: IRExpr) = try scalarElem (typeOf x) with _ -> None
+    let isBuilt (g: IRId) = (match moduleMap with Some f -> not (bound.Contains g) && f.Built g | None -> false)
+    // a coordinate proved in range of one slot of the array `g`
+    let inRange (g: IRId) (ix: IRIndexType) (x: IRExpr) =
+        match levelOf x with
+        | Some lix -> sameIndex ix lix || (isBuilt g && anonymousSlotHolds ix lix)
+        | None -> false
+    // A ROW of proved length (module-level maps only): its cells, its element and
+    // the steps of evaluating it. A parameter the map binds to a row, a top-level
+    // rank-1 array, a row view of a top-level array at levels proved in range, a
+    // map of a total scalar kernel over rows of one length walked together.
+    // Any other form is an Error, "not proved": walkWith then refuses the
+    // array-level form.
+    let rec rowOf (x: IRExpr) : Result<int64 * ElemType * int64, string> =
+        let unproved = Error "the body has array-level arithmetic over an operand whose length is not proved"
+        let lastCells (at: IRArrayType) =
+            match List.last at.IndexTypes, scalarElem at.ElemType with
+            | ix, Some et when plainSlot ix && isReal et -> evalInt ix.Extent |> Option.map (fun n -> (n, et))
+            | _ -> None
+        match moduleMap, x with
+        | None, _ -> Error "the body has array-level arithmetic (only scalar arithmetic is admitted)"
+        | Some f, IRVar (id, ArrayElem at) when f.Rows.ContainsKey id ->
+            (match scalarElem at.ElemType with
+             | Some et when isReal et -> Ok (f.Rows[id], et, 0L)
+             | _ -> unproved)
+        | Some _, IRVar (id, ArrayElem at) when isBuilt id && not (isDeferred id) && not at.IsVirtual && at.IndexTypes.Length = 1 ->
+            (match lastCells at with Some (n, et) -> Ok (n, et, 0L) | None -> unproved)
+        | Some _, IndexOfNamed (g, ArrayElem at, idxs, _)
+            when isBuilt g && not (isDeferred g) && not at.IsVirtual && at.IndexTypes.Length = idxs.Length + 1
+                 && List.forall2 (inRange g) (List.take idxs.Length at.IndexTypes) idxs ->
+            (match lastCells at with Some (n, et) -> Ok (n, et, 0L) | None -> unproved)
+        // elementwise arithmetic is by now a map over the rows it walks together
+        | Some _, (IRCompute (IRApplyCombinator inf) | IRApplyCombinator inf)
+            when not inf.HasReynolds && inf.KernelOutputRank = 0 && inf.KernelInputRanks |> List.forall ((=) 0)
+                 && (inf.IsCoIteration || inf.Arrays.Length = 1) ->
+            (match resolve inf.Kernel with
+             | Some cl when cl.Params.Length = inf.Arrays.Length && not (visiting.Contains cl.Id) ->
+                 let rows = inf.Arrays |> List.map rowOf
+                 (match rows |> List.tryPick (function Error why -> Some why | Ok _ -> None), scalarElem cl.RetType with
+                  | Some why, _ -> Error why
+                  | None, Some et when isReal et ->
+                      let cells = rows |> List.choose (function Ok (n, _, _) -> Some n | Error _ -> None) |> List.distinct
+                      let cb = cl.Params |> List.fold (fun (s: Set<IRId>) p -> s.Add p.VarId) bound
+                      let cn = cl.Params |> List.fold (fun (s: Set<string>) p -> s.Add p.Name) boundNames
+                      let ln = cl.Params |> List.fold (fun (m: Map<string, IRIndexType>) p -> m.Remove p.Name) levelNames
+                      (match cells, walk resolve deferredOf isDeferred levels ln cb cn (visiting.Add cl.Id) cl.Body with
+                       | _, Error why -> Error why
+                       | [ n ], Ok steps ->
+                           let inner = rows |> List.fold (fun acc r -> match r with Ok (_, _, st) -> addSat acc st | Error _ -> acc) 0L
+                           Ok (n, et, addSat inner (mulSat n (max 1L steps)))
+                       | _ -> Error "body may panic (rows of unequal lengths: BL8011)")
+                  | _ -> unproved)
+             | _ -> unproved)
+        | _ -> unproved
     match e with
     | IRLit _ -> Ok 0L
     | IRVar (id, _) when levels.ContainsKey id || bound.Contains id -> Ok 0L
@@ -148,6 +232,17 @@ let rec walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr 
               | IRMath2 ("atan2" | "log_base") when isReal ea && isReal eb -> ok ()
               | _ -> Error $"the body applies `{(operatorFunctionName op)}` outside the row-slot whitelist")
          | _ -> Error "the body has array-level arithmetic (only scalar arithmetic is admitted)")
+    | IRCompute _ | IRApplyCombinator _ when moduleMap.IsSome -> rowOf e |> Result.map (fun (_, _, steps) -> steps)
+    | IRProdSum args when moduleMap.IsSome && not args.IsEmpty ->
+        let rows = args |> List.map rowOf
+        (match rows |> List.tryPick (function Error why -> Some why | Ok _ -> None) with
+         | Some why -> Error why
+         | None ->
+             let rows = rows |> List.choose (function Ok r -> Some r | Error _ -> None)
+             let (n, et, _) = rows.Head
+             if rows |> List.exists (fun (m, _, _) -> m <> n) then Error "body may panic (rows of unequal lengths: BL8011)"
+             elif rows |> List.exists (fun (_, e2, _) -> e2 <> et) then Error "a `prodsum` over rows of different element types"
+             else Ok (rows |> List.fold (fun acc (_, _, steps) -> addSat acc (addSat n steps)) 0L))
     | IRUnaryOp (op, a) ->
         // Every admitted constructor ENUMERATED, each on a real scalar
         // operand (bool for `!`); anything else -- complex accessors,
@@ -190,7 +285,12 @@ let rec walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr 
         (match go v with
          | Error why -> Error why
          | Ok n ->
-             match walk resolve deferredOf isDeferred levels levelNames (bound.Add id) boundNames visiting body with
+             // (a name bound to a row of proved length holds that many cells)
+             let walkBody =
+                 match moduleMap, (if (elemOf v).IsSome then None else Result.toOption (rowOf v)) with
+                 | Some f, Some (cells, _, _) -> walkWith (Some { f with Rows = f.Rows.Add (id, cells) })
+                 | _ -> walk
+             match walkBody resolve deferredOf isDeferred levels levelNames (bound.Add id) boundNames visiting body with
              | Ok m -> Ok (addSat n m)
              | Error why -> Error why)
     | IndexOfNamed (g, _, _, _) when isDeferred g -> Error "the body reads a deferred computation (its evaluation is not audited)"
@@ -208,10 +308,7 @@ let rec walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr 
                          | None -> false)
                  // a dense array: a FULL subscript, dimension by dimension
                  | ixs when ixs.Length = idxs.Length && ixs |> List.forall (fun ix -> ix.Rank = 1) ->
-                     List.forall2 (fun (ix: IRIndexType) x ->
-                         match levelOf x with
-                         | Some lix -> sameIndex ix lix
-                         | None -> false) ixs idxs
+                     List.forall2 (inRange g) ixs idxs
                  | _ -> false)
             | _ -> false
         if proven then Ok 0L
@@ -309,36 +406,88 @@ let rec walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr 
               | Ok n ->
                   let cb = cl.Params |> List.fold (fun (s: Set<IRId>) p -> s.Add p.VarId) bound
                   let cn = cl.Params |> List.fold (fun (s: Set<string>) p -> s.Add p.Name) boundNames
-                  match walk resolve deferredOf isDeferred levels levelNames cb cn (visiting.Add cl.Id) cl.Body with
+                  // (a parameter's name hides a level of the caller's)
+                  let ln = cl.Params |> List.fold (fun (m: Map<string, IRIndexType>) p -> m.Remove p.Name) levelNames
+                  // A module-level map: a parameter handed a level IS that level (it is
+                  // never assigned: a write is refused), so a read helper's `w(i)` is
+                  // proved like the read it stands for; one handed a row holds it.
+                  let handed = if moduleMap.IsSome then List.zip cl.Params args else []
+                  let handedLevels = handed |> List.choose (fun (p, a) -> levelOf a |> Option.map (fun ix -> (p, ix)))
+                  let lv = handedLevels |> List.fold (fun m (p, ix) -> Map.add p.VarId ix m) levels
+                  let ln = handedLevels |> List.fold (fun m (p, ix) -> Map.add p.Name ix m) ln
+                  let walkCallee =
+                      match moduleMap with
+                      | None -> walk
+                      | Some f ->
+                          let rows =
+                              handed |> List.fold (fun (m: Map<IRId, int64>) (p, a) ->
+                                  match (if (elemOf a).IsSome then None else Result.toOption (rowOf a)) with
+                                  | Some (n, _, _) -> m.Add (p.VarId, n)
+                                  | None -> m) f.Rows
+                          walkWith (Some { f with Rows = rows })
+                  match walkCallee resolve deferredOf isDeferred lv ln cb cn (visiting.Add cl.Id) cl.Body with
                   | Ok m -> Ok (addSat n m)
                   | Error why -> Error why)
          | _ -> Error "the body calls a function that does not resolve to a callable")
     | other -> Error $"the body contains a form outside the row-slot whitelist ({other.GetType().Name})"
 
-/// G7: one callable audited with its parameters bound as plain values, except
-/// those listed in `levels` (a parameter bound to a plain `range<I>` operand,
-/// whose subscripts into that index space are then proven).
-let auditCallable (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr option) (isDeferred: IRId -> bool)
+/// The whitelist walk of a body admitted into a caller's own loop (every caller
+/// but the private memo): scalar forms only.
+let walk (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr option) (isDeferred: IRId -> bool)
+         (levels: Map<IRId, IRIndexType>) (levelNames: Map<string, IRIndexType>)
+         (bound: Set<IRId>) (boundNames: Set<string>) (visiting: Set<IRId>) (e: IRExpr) : Result<int64, string> =
+    walkWith None resolve deferredOf isDeferred levels levelNames bound boundNames visiting e
+
+let private auditCallableWith (moduleMap: ModuleMapFacts option)
+                  (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr option) (isDeferred: IRId -> bool)
                   (cl: IRCallable) (levels: (IRParam * IRIndexType) list) : Result<unit, string> =
     let lv = levels |> List.map (fun (p, ix) -> (p.VarId, ix)) |> Map.ofList
     let ln = levels |> List.map (fun (p, ix) -> (p.Name, ix)) |> Map.ofList
     let free = cl.Params |> List.filter (fun p -> not (lv.ContainsKey p.VarId))
     let b = free |> List.map _.VarId |> Set.ofList
     let n = free |> List.map _.Name |> Set.ofList
-    match walk resolve deferredOf isDeferred lv ln b n (Set.singleton cl.Id) cl.Body with
-    | Ok _ -> Ok ()
-    | Error why -> Error why
+    walkWith moduleMap resolve deferredOf isDeferred lv ln b n (Set.singleton cl.Id) cl.Body |> Result.map ignore
+
+/// G7: one callable audited with its parameters bound as plain values, except
+/// those listed in `levels` (a parameter bound to a plain `range<I>` operand,
+/// whose subscripts into that index space are then proven).
+let auditCallable (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr option) (isDeferred: IRId -> bool)
+                  (cl: IRCallable) (levels: (IRParam * IRIndexType) list) : Result<unit, string> =
+    auditCallableWith None resolve deferredOf isDeferred cl levels
+
+let private applyLevels (cl: IRCallable) (info: ApplyInfo) : (IRParam * IRIndexType) list =
+    if cl.Params.Length <> info.Arrays.Length then []
+    else List.zip cl.Params info.Arrays |> List.choose (fun (p, a) -> rangeIx a |> Option.map (fun ix -> (p, ix)))
+
+/// The kernel of a TOP-LEVEL map audited for the private memo (ModuleMapFacts). A
+/// parameter of row type bound to a top-level array holds that array's last axis:
+/// its cells are the operand's own static extent (`built`: ModuleMapFacts.Built).
+/// `isDeferred` answers for the
+/// reads the caller has not itself proved total.
+let auditModuleMap (built: IRId -> bool) (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr option) (isDeferred: IRId -> bool)
+                   (info: ApplyInfo) : Result<unit, string> =
+    match resolve info.Kernel with
+    | Some cl ->
+        let rows =
+            if cl.Params.Length <> info.Arrays.Length then Map.empty
+            else
+                List.zip cl.Params info.Arrays
+                |> List.choose (fun (p, a) ->
+                    match p.Type, a with
+                    | ArrayElem pt, IRVar (aid, ArrayElem at) when built aid && pt.IndexTypes.Length = 1 && at.IndexTypes.Length >= 2 && not at.IsVirtual ->
+                        let ix = List.last at.IndexTypes
+                        if plainSlot ix then evalInt ix.Extent |> Option.map (fun n -> (p.VarId, n)) else None
+                    | _ -> None)
+                |> Map.ofList
+        auditCallableWith (Some { Rows = rows; Built = built }) resolve deferredOf isDeferred cl (applyLevels cl info)
+    | None -> Error "does not resolve to a callable (its effects cannot be audited)"
 
 /// G7: a map application's kernel audited, each parameter whose operand is a
 /// plain `range<I>` bound to that level.
 let auditApply (resolve: IRExpr -> IRCallable option) (deferredOf: IRId -> IRExpr option) (isDeferred: IRId -> bool)
                (info: ApplyInfo) : Result<unit, string> =
     match resolve info.Kernel with
-    | Some cl ->
-        let levels =
-            if cl.Params.Length <> info.Arrays.Length then []
-            else List.zip cl.Params info.Arrays |> List.choose (fun (p, a) -> rangeIx a |> Option.map (fun ix -> (p, ix)))
-        auditCallable resolve deferredOf isDeferred cl levels
+    | Some cl -> auditCallable resolve deferredOf isDeferred cl (applyLevels cl info)
     | None -> Error "does not resolve to a callable (its effects cannot be audited)"
 
 

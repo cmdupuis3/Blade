@@ -1,0 +1,10 @@
+// TEST: an unseeded fold over row folds, over a halo with no rows (aborts)
+// ABORT: BL8003
+// The window [-1, 0, 1] has no position on an axis of length 2, so `g` has 0
+// rows and the outer fold has nothing to start from. The LLVM lane takes this
+// natively: the test stands before the stored row values are read (gaps G536,
+// G600, G602).
+type I = Idx<2>
+let x: Array<Float64 like I, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
+let g = method_for(halo<I, [-1, 0, 1]>, range<Idx<2>>) <@> lambda(w, j) -> x(w(0), j) |> compute
+let s = reduce(method_for(g) <@> lambda(row) -> prodsum(row, row), (+))

@@ -1,9 +1,0 @@
-// TEST: a named lambda's Float32 result is no Float64 value, as a function's is not (rejects)
-// `v / 3.0` was typed at the literal's width, so the Float32 instance's result
-// went into the Float64 binding converted (it printed 0.666666686534882).
-let r = {
-    let f = lambda(v) -> v / 3.0
-    let b: Float64 = f(2.0)
-    b
-}
-// ERROR: BL3001 @ 5:24

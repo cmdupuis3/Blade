@@ -1079,6 +1079,12 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
                         (v, f))
                     |> Map.ofList
                 let inst = substInferVars mapping t
+                // (A component still generic in the caller is known in the caller's
+                // own instances only, as a `Tuple<N>`'s is in this one's.)
+                (match funcDecl.Params[i].Type with
+                 | Some (TyTupleWidth _) ->
+                     for v in freeInferVars env.Shared.Subst inst do env.Shared.TupleWidthSlotVars.Add v |> ignore
+                 | _ -> ())
                 match unify env.Shared.Subst (paramTypes[i]) inst with
                 | Ok () ->
                     fixedInst[i] <- inst
@@ -1193,6 +1199,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
     env.Shared.MutParamPositions.Remove funcVarId |> ignore
     env.Shared.FuncCoIterObligations.Remove funcVarId |> ignore
     env.Shared.FuncUnitSchemes.Remove funcVarId |> ignore
+    env.Shared.FuncUnitBodies.Remove funcVarId |> ignore
     // A signature that writes `T^0` declares those positions scalar (note 5),
     // judged at every call (declaredScalarArgClash) and at the return below.
     let declaredScalars =
@@ -1459,6 +1466,8 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
     result
 
 and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: FunctionDecl) (bodyEnv: TypeEnv) (genericObligations: ResizeArray<GenericObligation>) (envWithFunc: TypeEnv)  =
+    let genericUses0 = env.Shared.GenericValueUses.Count
+    let deferredUnits0 = env.Shared.DeferredUnitErrors.Count
     let { FunctionDeclSig.RetType = retType; FunctionDeclSig.FuncVarId = funcVarId
           FunctionDeclSig.ParamTypes = paramTypes; FunctionDeclSig.TypedParams = typedParams
           FunctionDeclSig.FixedParams = fixedParams; FunctionDeclSig.Sharing = sharing
@@ -1518,7 +1527,14 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         // generic array parameter -- moves the parameter's deferred
         // arithmetic to that variable, judged per instance.)
         moveOpenArgDemandsToGenerics env genericObligations
-        settleDeclArrowApps env funcVarId paramTypes |> Result.bind (fun () ->
+        // (The generic declarations the body holds as values: their instances,
+        // and what they ask of this declaration's own variables.)
+        let useErrors = settleGenericValueUses bodyEnv genericUses0 false @ judgeGenericValueUses bodyEnv genericUses0
+        (match useErrors with
+         | (span, e) :: _ ->
+             relocateErrorSpan e span
+             Error e
+         | [] -> settleDeclArrowApps env funcVarId paramTypes) |> Result.bind (fun () ->
         // ...and its ARRAY INSTANCES are checked from this source, in
         // this environment (checkArrowVariant); an instance's own entry
         // is re-pointed at its origin there. So are those of a
@@ -1552,7 +1568,10 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                     else None)
             if not decided.IsEmpty then env.Shared.FuncRankGenericParams[funcVarId] <- Map.ofList decided)
         env.Shared.ArrowDeclSources.Remove funcVarId |> ignore
+        (if not funcDecl.IsStatic then
+            noteTupleInstanceParams env funcVarId (typedParams |> List.map (fun tp -> (tp.Index, tp.Type))) tBody)
         if env.Shared.FuncArrowObligations.ContainsKey funcVarId
+           || env.Shared.FuncTupleInstanceParams.ContainsKey funcVarId
            || env.Shared.FuncAxisSubscriptParams.ContainsKey funcVarId
            || (not funcDecl.IsStatic && env.Shared.FuncAxisLabelParams.ContainsKey funcVarId)
            || env.Shared.FuncRankGenericParams.ContainsKey funcVarId
@@ -1951,7 +1970,23 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                        repResolve funcDecl.Name funcVarId repParams resolvedRet tBody with
              | Some prop -> Blade.DeduceRep.TypedCertProposals.add prop tBody.Span
              | None -> ())
-        recordUnitScheme env funcVarId funcDecl.ReturnType.IsNone typedParams resolvedRet tBody
+        recordUnitScheme bodyEnv funcVarId funcDecl.ReturnType.IsNone typedParams retType tBody
+        // (An open parameter may be handed a function at any call.)
+        let mayTakeFunction (t: IRType) = (env.Shared.Subst.Resolve t).IsIRTInfer || holdsFunction env t
+        if holdsFunction env resolvedRet || resolvedParams |> List.exists (fun p -> mayTakeFunction p.Type) then
+            env.Shared.FuncUnitBodies[funcVarId] <- (bodyEnv, typedParams, tBody)
+        // A unit judgment left to the calls (DeferredUnitErrors) that no call
+        // will make, the scheme having stated no demand for it, is the body's own.
+        let unstatedUnit =
+            let stated =
+                match env.Shared.FuncUnitSchemes.TryGetValue funcVarId with
+                | true, scheme -> scheme.Demands |> List.map (fun (a, _) -> withoutProbes a)
+                | _ -> []
+            env.Shared.DeferredUnitErrors |> Seq.skip deferredUnits0
+            |> Seq.tryPick (fun (u, e) ->
+                if stated |> List.exists (fun q -> unitCompatible q u && unitSameScale q u) then None else Some e)
+        env.Shared.DeferredUnitErrors.RemoveRange(deferredUnits0, env.Shared.DeferredUnitErrors.Count - deferredUnits0)
+        if unstatedUnit.IsSome then Error unstatedUnit.Value else
         // The effect summary (Blade.Effects): computed here, with every
         // earlier declaration's summary in FuncEffects and this
         // function's own recursive calls read as pure, then published
@@ -1984,72 +2019,8 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         // An ELEMENT-CAST result (`Float64(sqrt(x))` over `x: T`) is open
         // only in its shape; its element is the cast's target, so it
         // carries no T-typed value to the return.
-        // R3: EVERY observation in the finished body of a value whose type
-        // is (or is the element of) one of the declaration's signature
-        // variables files GOKeyObserve under it. The inline judgments
-        // record only what they can see while a node is typed, and a
-        // kernel lambda's parameter is still open then (it meets the
-        // variable at the apply, later); here every unification of the
-        // body is done. The call judgment hands such a parameter an array
-        // of integer EnumIdx values as its keys (observeEnumKeyArrayArgs);
-        // an instance at the EnumIdx itself would compute on positions
-        // (the post-monomorphization whitelist refuses what slips by).
-        let () =
-            let polyRoot (t: IRType) =
-                let pv (u: IRType) =
-                    match IR.stripUnits (env.Shared.Subst.Resolve u) with
-                    | IRTInfer v when env.Shared.Subst.IsPolymorphicId v -> Some v
-                    | _ -> None
-                match IR.stripUnits (env.Shared.Subst.Resolve t) with
-                | ArrayElem at -> pv at.ElemType
-                | u -> pv u
-            let note (what: string) (x: TypedExpr) =
-                polyRoot x.Type |> Option.iter (fun v -> genericObligations.Add(GOKeyObserve (v, what)))
-            let rec hasLitPat (p: TypedPattern) =
-                match p.Kind with
-                | TPatLit _ -> true
-                | TPatTuple ps -> ps |> List.exists hasLitPat
-                | TPatCons (h, t) -> hasLitPat h || hasLitPat t
-                | TPatVariant (_, Some q, _) -> hasLitPat q
-                | TPatStruct (_, flds) -> flds |> List.exists (snd >> hasLitPat)
-                | TPatGuarded (q, _) -> hasLitPat q
-                | _ -> false
-            let rec walk (e: TypedExpr) =
-                (match e.Kind with
-                 | TExprBinOp (_, (OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret | OpLt | OpLe | OpGt | OpGe), l, r) ->
-                     note "an operator" l; note "an operator" r
-                 | TExprBinOp (_, (OpEq | OpNeq), l, r) when polyRoot l.Type <> polyRoot r.Type ->
-                     note "an equality with another type" l; note "an equality with another type" r
-                 | TExprUnaryOp ((OpNeg | OpCast _ | OpMath _), x) -> note "a unary operation" x
-                 | TExprProdSum args -> args |> List.iter (note "prodsum")
-                 | TExprReduce (a, { Kind = TExprSection _ }, _) -> note "a section fold" a
-                 | TExprGram (l, r, _) | TExprMatmul (l, r) -> note "a contraction" l; note "a contraction" r
-                 | TExprGramApply (l, r, x) -> note "a contraction" l; note "a contraction" r; note "a contraction" x
-                 | TExprSort (_, k) ->
-                     (match env.Shared.Subst.Resolve k.Type with
-                      | FuncElem (_, ret) ->
-                          (match IR.stripUnits (env.Shared.Subst.Resolve ret) with
-                           | IRTInfer v when env.Shared.Subst.IsPolymorphicId v -> genericObligations.Add(GOKeyObserve (v, "sort key"))
-                           | _ -> ())
-                      | _ -> ())
-                 | TExprMatch (scr, cases) when cases |> List.exists (fun c -> hasLitPat c.Pattern) ->
-                     note "a literal pattern" scr
-                 // A SUBSCRIPT names a cell by its written value (formalism 3.10),
-                 // and the read is judged once, in this body: an instance at the
-                 // EnumIdx would hand it positions (gap G750).
-                 | TExprIndex (arr, idxs, _) | TExprApp (arr, idxs)
-                         when (match env.Shared.Subst.Resolve arr.Type with ArrayElem _ -> true | _ -> false) ->
-                     let slots =
-                         match env.Shared.Subst.Resolve arr.Type with
-                         | ArrayElem at -> Blade.Zonk.subscriptSlots at idxs
-                         | _ -> []
-                     List.iter2 (fun (a: TypedExpr) (slot: IRIndexType option) ->
-                         polyRoot a.Type |> Option.iter (fun v ->
-                             let axis = slot |> Option.bind _.Tag |> Option.filter (fun t -> not (t.StartsWith "__"))
-                             genericObligations.Add(GOSubscript (v, axis)))) idxs slots
-                 | _ -> ())
-                typedExprChildren e |> List.iter walk
-            walk tBody
+        // R3 (the body is finished): what it OBSERVES of its generic values.
+        noteKeyObservations env genericObligations tBody
         // D4 (G465): `abs` of a generic value is the value's REAL counterpart (Subst.RealPartVar). When the body fixed
         // that counterpart (a declared `-> Float32` return) or merged it with another source's (`abs(x) + abs(y)`),
         // each call must make the sources agree: a demand per relation, judged at the instance like any other.
@@ -2086,53 +2057,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
                                     genericObligations.Add(GOElemAgree (sv, sv2, opOf kind))
                                 | _ -> ()
                     | _ -> ()
-        let retVars =
-            freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve resolvedRet)
-            |> Set.filter (fun v -> (env.Shared.Subst.GetElemCast v).IsNone)
-        let kept =
-            genericObligations
-            |> Seq.filter (fun ob ->
-                match ob with
-                | GOCast _ -> true
-                // A promotion demand matters wherever the T-typed value
-                // lands, not only at the return: `let y = x + 1.0` is a
-                // T-typed local an integer instance would truncate. Kept
-                // while the variable is still open.
-                | GOPromotion (v, _, _, _)
-                | GOElemIs (v, _)
-                | GOLiteralFit (v, _, _)
-                | GOLiteralJoin (v, _)
-                | GOBroadcastElem (v, _, _, _)
-                | GONumericOperand (v, _, _)
-                | GOBoolOperand (v, _)
-                | GOKeyObserve (v, _)
-                | GOSubscript (v, _)
-                | GOElemMeets (v, _, _)
-                | GOFloatInstanceCast (v, _)
-                | GOPowBase (v, _) ->
-                    (match env.Shared.Subst.Resolve (IRTInfer v) |> IR.stripUnits with
-                     | IRTInfer _ -> true
-                     | _ -> false)
-                // Two variables still distinct and open: a call can still
-                // give them two elements.
-                | GOElemAgree (v, w, _) ->
-                    (match env.Shared.Subst.Resolve (IRTInfer v) |> IR.stripUnits,
-                           env.Shared.Subst.Resolve (IRTInfer w) |> IR.stripUnits with
-                     | IRTInfer a, IRTInfer b -> a <> b
-                     | _ -> false)
-                // Base and exponent both still open: a call decides both.
-                // (One side settled by the body itself -- `Float64(x) ^ n`
-                // -- is no longer this obligation's shape.)
-                | GOPowExponent (v, w) ->
-                    (match env.Shared.Subst.Resolve (IRTInfer v) |> IR.stripUnits,
-                           env.Shared.Subst.Resolve (IRTInfer w) |> IR.stripUnits with
-                     | IRTInfer a, IRTInfer b -> a <> b
-                     | _ -> false)
-                | GOFractionalMath (v, _) ->
-                    match env.Shared.Subst.Resolve (IRTInfer v) |> IR.stripUnits with
-                    | IRTInfer r -> retVars.Contains r || not retVars.IsEmpty
-                    | _ -> false)
-            |> List.ofSeq
+        let kept = openGenericObligations env genericObligations resolvedRet
         if not kept.IsEmpty then
             env.Shared.FuncGenericObligations[funcVarId] <- kept
             // A declaration that observes a generic parameter has ARRAY
@@ -2142,12 +2067,12 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
             // design-finding note 8). Recorded here, after the obligations
             // exist; the sharing judgment above (noteSharingRelevance) has
             // already been made, so the record changes no sharing instance.
-            // Not for a static function (compile time) or a pack (its one
-            // parameter spans several arguments).
-            if not funcDecl.IsStatic
-               && not (env.Shared.ArrowDeclSources.ContainsKey funcVarId)
+            // Not for a pack (its one parameter spans several arguments). A
+            // static function's instance serves its calls at RUN time, so it is
+            // an ordinary declaration (G533).
+            if not (env.Shared.ArrowDeclSources.ContainsKey funcVarId)
                && not (typedParams |> List.exists (fun tp -> (env.Shared.Subst.Resolve tp.Type).IsIRTPoly)) then
-                env.Shared.ArrowDeclSources[funcVarId] <- (funcDecl, envWithFunc, fixedParams, funcVarId)
+                env.Shared.ArrowDeclSources[funcVarId] <- ({ funcDecl with IsStatic = false }, envWithFunc, fixedParams, funcVarId)
         // Bounded PARAMETERS and RETURN (`x: Sal`, `-> Float64<min=0.0>`,
         // through aliases too): runtime guards at entry and at the return,
         // the same BL8001 guards a bounded `let` gets. Wrapped LAST, after
@@ -2183,6 +2108,8 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
 and checkArrowVariant (env: TypeEnv) (fid: IRId) (arrays: Map<int, IRType>) : TypeResult<TypedExpr> =
     match env.Shared.ArrowDeclSources.TryGetValue fid with
     | false, _ -> Error (InternalErr "internal: an arrow-parameter declaration's array instance was asked for, but its source was not recorded")
+    | true, (srcDecl, srcEnv, baseFixed, _) when env.Shared.NestedInstanceSources.Contains fid ->
+        checkNestedVariant srcDecl srcEnv (arrays |> Map.fold (fun acc i t -> Map.add i (env.Shared.Subst.Resolve t) acc) baseFixed)
     | true, (srcDecl, srcEnv, baseFixed, origin) ->
     let fixedTys =
         arrays |> Map.fold (fun acc i t ->
@@ -2239,6 +2166,21 @@ and checkArrowVariant (env: TypeEnv) (fid: IRId) (arrays: Map<int, IRType>) : Ty
          | _ -> ())
         env.Shared.ArrowVariantDecls.Add((origin, decl))
         Ok (head v)
+
+/// The array instance of a NESTED function (G540): its lambda, checked again in
+/// the block's scope with the parameters in `fixedTys` typed as the arrays the
+/// use passes. The lambda itself is the head -- `(lambda(v) -> v(0))(xs)` -- so
+/// nothing has to be placed in the block, and each use has its own.
+and private checkNestedVariant (srcDecl: FunctionDecl) (srcEnv: TypeEnv) (fixedTys: Map<int, IRType>) : TypeResult<TypedExpr> =
+    let spans0 = saveSpanCells ()
+    let restoreWarnings = warningChannelsRestorePoint srcEnv
+    let parms =
+        srcDecl.Params |> List.mapi (fun i p ->
+            { Name = p.Name; Type = (if fixedTys.ContainsKey i then None else p.Type); Default = p.Default; NameSpan = p.NameSpan } : LambdaParam)
+    let seeds = srcDecl.Params |> List.mapi (fun i _ -> Map.tryFind i fixedTys)
+    let checkedR = inferLambdaFull srcEnv parms srcDecl.WhereClause srcDecl.Body seeds srcDecl.ReturnType
+    restoreWarnings ()
+    checkedR |> Result.map (fun te -> restoreSpanCells spans0; te)
 
 /// THE SHARING INSTANCE of an identity-sensitive declaration (plan 2.2;
 /// SharedTables.SharingDeclSources; the section note above

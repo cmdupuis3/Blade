@@ -3937,9 +3937,10 @@ and materializeInlineForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
             if not (isDepIdxArrayType arrTy) then Some (List.map int64 lens)
             else
                 let outer = arrTy.IndexTypes[0]
-                let stated = [ for i in 0 .. rows.Length - 1 -> evalDepIdxExtent outer.Id i arrTy.IndexTypes[1].Extent ]
-                if Blade.IRPrint.tryEvalIntIR outer.Extent = Some (int64 rows.Length) && List.forall Option.isSome stated
-                then Some (List.choose id stated)
+                let stated = [ for i in 0 .. rows.Length - 1 -> evalDepIdxExtent outer.Id (int64 i) arrTy.IndexTypes[1].Extent ]
+                if Blade.IRPrint.tryEvalIntIR outer.Extent = Some (int64 rows.Length)
+                   && stated = (lens |> List.map (int64 >> Some))
+                then Some (List.map int64 lens)
                 else None
         if declared <> Some (List.map int64 lens) then None
         else
@@ -4552,7 +4553,8 @@ and materializeSortForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                 | ArrayElem at -> extentDimOfArray at arrName 0
                 | _ -> ($"{arrName}.extents[0]", false)
         ([], [], arrName, isR1Compound, srcBoundDim)
-    let srcBound = fst srcBoundDim
+    let (srcBoundDecls, srcBounds) = readBoundsOnce (kernelMayWrite keyExpr) [ fst srcBoundDim ]
+    let srcBound = srcBounds[0]
     // Shared companion-extents rule: a sorted result is a value like any other
     // and may be returned, so the table must outlive this frame.
     let (extentsDecl, ownedExtents) =
@@ -4572,7 +4574,7 @@ and materializeSortForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
             | MatRawData (n, owned) -> [ $"delete[] {n}.data;" ] @ (match owned with Some ex -> [ $"delete[] {ex};" ] | None -> [])
             | _ -> [])
     Some (
-        wrapperCode @ srcCode
+        wrapperCode @ srcCode @ srcBoundDecls
         @ (if keyCache then keyBufLines srcAt srcBound else []) @ [
             $"size_t* {varName}__perm = new size_t[{srcBound}];"
             $"for (size_t __pi = 0; __pi < {srcBound}; __pi++) {varName}__perm[__pi] = __pi;"
@@ -4624,10 +4626,13 @@ and materializeTransposeForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
         // shared literal-or-runtime rule, so a source with statically pinned
         // axes copies under literal trip counts (the extents TABLE above is a
         // shape record consumed once by allocate<> and stays a runtime copy).
+        let (boundDecls, bounds) =
+            readBoundsOnce false [ for d in 0 .. rank - 1 -> literalOrRuntimeExtentOfArray arrTy arrName d ]
         let openLoops =
-            [ for d in 0 .. rank - 1 ->
+            boundDecls
+            @ [ for d in 0 .. rank - 1 ->
                 let ind = String.replicate d "    "
-                $"{ind}for (size_t {(srcVar d)} = 0; {(srcVar d)} < {(literalOrRuntimeExtentOfArray arrTy arrName d)}; {(srcVar d)}++) {{" ]
+                $"{ind}for (size_t {(srcVar d)} = 0; {(srcVar d)} < {bounds[d]}; {(srcVar d)}++) {{" ]
         // dst's dimension d is fed by source dimension swapDim(d).
         let srcIdx = [ for d in 0 .. rank - 1 -> $"[{(srcVar d)}]" ] |> String.concat ""
         let dstIdx = [ for d in 0 .. rank - 1 -> $"[{(srcVar (swapDim d))}]" ] |> String.concat ""
@@ -4687,10 +4692,12 @@ and materializeStackForm (subst: SubstMap) (names: Map<IRId, string>) (varName: 
                     match List.item k srcTypes with
                     | ArrayElem st -> literalOrRuntimeExtentOfArray st srcName d
                     | _ -> $"{srcName}.extents[{d}]"
+                let (boundDecls, bounds) = readBoundsOnce false [ for d in 0 .. srcRank - 1 -> srcBoundAt d ]
                 let opens =
-                    [ for d in 0 .. srcRank - 1 ->
+                    boundDecls
+                    @ [ for d in 0 .. srcRank - 1 ->
                         let ind = String.replicate d "    "
-                        $"{ind}for (size_t {(loopVar d)} = 0; {(loopVar d)} < {(srcBoundAt d)}; {(loopVar d)}++) {{" ]
+                        $"{ind}for (size_t {(loopVar d)} = 0; {(loopVar d)} < {bounds[d]}; {(loopVar d)}++) {{" ]
                 let srcIdx = [ for d in 0 .. srcRank - 1 -> $"[{(loopVar d)}]" ] |> String.concat ""
                 let bodyInd = String.replicate srcRank "    "
                 let body = [ $"{bodyInd}{varName}[{k}]{srcIdx} = {srcName}{srcIdx};" ]
@@ -4735,10 +4742,12 @@ and materializeJoinForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                     match List.item k srcTypes with
                     | ArrayElem st -> literalOrRuntimeExtentOfArray st srcName d
                     | _ -> $"{srcName}.extents[{d}]"
+                let (boundDecls, bounds) = readBoundsOnce false [ for d in 0 .. rank - 1 -> srcBoundAt d ]
                 let opens =
-                    [ for d in 0 .. rank - 1 ->
+                    boundDecls
+                    @ [ for d in 0 .. rank - 1 ->
                         let ind = String.replicate d "    "
-                        $"{ind}for (size_t {(loopVar d)} = 0; {(loopVar d)} < {(srcBoundAt d)}; {(loopVar d)}++) {{" ]
+                        $"{ind}for (size_t {(loopVar d)} = 0; {(loopVar d)} < {bounds[d]}; {(loopVar d)}++) {{" ]
                 let srcIdx = [ for d in 0 .. rank - 1 -> $"[{(loopVar d)}]" ] |> String.concat ""
                 let dstIdx =
                     [ for d in 0 .. rank - 1 ->
@@ -5988,6 +5997,11 @@ and materializeGramApplyForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
             | Some (_, entry) ->
                 [ $"/* {(dispatchMarkerTag resolvedT)} dispatch: gram_apply(A, B, x), t = B^H x */ {entry}({pExtent}, {nExtent}, {rName}.data, {rCells}, {xName}.data, {tName}.data);" ]
             | None ->
+                // the accumulating loop stores its operands' element type: an
+                // Int64 store may alias the extents, so they are read once
+                let (boundDecls, bounds) = readBoundsOnce false [ nExtent; pExtent ]
+                let (nExtent, pExtent) = (bounds[0], bounds[1])
+                boundDecls @
                 [ $$"""for (size_t __gk = 0; __gk < {{nExtent}}; __gk++) { {{tName}}[__gk] = {{outElemStr}}(); }"""
                   $$"""for (size_t __gj = 0; __gj < {{pExtent}}; __gj++) {"""
                   $"    const {(irTypeToCpp ra.ElemType)}* BLADE_RESTRICT __growj = &{rName}[__gj][0];"

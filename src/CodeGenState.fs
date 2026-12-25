@@ -791,6 +791,10 @@ type internal EmissionTables =
       /// while a map over it is traversed. None for an id no module binds (a local
       /// of a function body). Installed per program assembly (CodeGen).
       TopLevelStored: (IRId -> (bool * IRExpr) option) ref
+      /// ARE THE ARRAYS A MAP WALKS TOGETHER PROVED EQUAL IN LENGTH?
+      /// (OptimizeStorage.coIterationAgrees over every module: is an id a parameter ->
+      /// the application.) Installed with TopLevelStored, for the same reading.
+      CoIterationAgrees: ((IRId -> bool) -> ApplyInfo -> bool) ref
       /// THE DEFERRED MODULE VALUES A CALLABLE MAY NAME (decision 6, L18 / L22): module
       /// binding id -> its deferred value, for every module let of a map (or another
       /// deferred form) with no `|> compute`. A callable's capture of one is a MARKER
@@ -825,7 +829,18 @@ type internal EmissionTables =
       /// still know how its target's pool was allocated before freeing it. Every
       /// registration made with NO live frame is recorded here by name; it frees
       /// nothing and is read only by `renderOwnedMove`.
-      MainAllocLedger: Map<string, TrackedAlloc> ref }
+      MainAllocLedger: Map<string, TrackedAlloc> ref
+      /// The packed (symmetric, antisymmetric) pools registered so far, by C++ name:
+      /// the free that mirrors each one's allocation, and whether its extents table is
+      /// known to be static. Written by `CodeGenLoopNest.registerAlloc`; read by the
+      /// two owners such a pool passes to, a caller and an owned move (gap G981).
+      PackedPools: System.Collections.Generic.Dictionary<string, string * string * bool>
+      /// The free of the packed pool each emitted function returns, taken from the
+      /// allocation itself: a caller cannot derive it from its own type (gap G981).
+      ReturnedPacked: System.Collections.Generic.Dictionary<IRId, string * string>
+      /// The emitted functions whose returned array brings a HEAP extents table, made
+      /// for that array alone: whoever frees the pool deletes the table (gap G1050).
+      ReturnedTables: System.Collections.Generic.HashSet<IRId> }
 
 /// Hand-overs set around one emitter call and consumed inside it (keyed by C++
 /// output name, group id, operand node or binding id).
@@ -1008,12 +1023,16 @@ let internal newCppEmission () : CppEmission =
             MemoSlotReaders = ref []
             MemoFilling = ref Set.empty
             TopLevelStored = ref (fun _ -> None)
+            CoIterationAgrees = ref (fun _ info -> info.Arrays.Length < 2)
             MemoSlots = ref Map.empty
             LuCompanion = ref Map.empty
             RecReplayActive = ref None
             StreamBufDecls = ref Set.empty
             AllocScopeStack = ref []
-            MainAllocLedger = ref Map.empty }
+            MainAllocLedger = ref Map.empty
+            PackedPools = System.Collections.Generic.Dictionary<string, string * string * bool>()
+            ReturnedPacked = System.Collections.Generic.Dictionary<IRId, string * string>()
+            ReturnedTables = System.Collections.Generic.HashSet<IRId>() }
       Handoffs =
           { HotRowPending = System.Collections.Generic.Dictionary<string, Blade.Optimize.HotRowPlan>()
             CompactRowPending = System.Collections.Generic.Dictionary<string, Blade.Optimize.CompactRowPlan>()
@@ -2469,6 +2488,7 @@ let installTopLevelStored (modules: IRModule list) : unit =
             if not (owner.ContainsKey b.Id) then owner[b.Id] <- (m, b)
     let proofs = System.Collections.Generic.Dictionary<string, IRBinding -> Result<string * IRBinding list, string>>()
     let verdicts = System.Collections.Generic.Dictionary<IRId, bool>()
+    (emission ()).Tables.CoIterationAgrees.Value <- Blade.OptimizeStorage.coIterationAgrees modules
     (emission ()).Tables.TopLevelStored.Value <-
         fun id ->
             match owner.TryGetValue id with
@@ -2492,6 +2512,9 @@ let installTopLevelStored (modules: IRModule list) : unit =
 
 /// The top-level storage fact of `id` (installTopLevelStored); None for a local.
 let topLevelStored (id: IRId) : (bool * IRExpr) option = (emission ()).Tables.TopLevelStored.Value id
+
+/// Are the arrays `info` walks together proved equal in length? (coIterationAgrees)
+let coIterationAgrees (isParam: IRId -> bool) (info: ApplyInfo) : bool = (emission ()).Tables.CoIterationAgrees.Value isParam info
 
 /// Is a slot's fill being emitted? (Its producer writes nothing and keeps
 /// nothing: condition 4 of the plan, so a slot it reads is read in place.)

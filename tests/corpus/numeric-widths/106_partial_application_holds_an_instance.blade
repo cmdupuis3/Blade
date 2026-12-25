@@ -1,0 +1,9 @@
+// TEST: A Partial Application Holds An Instance Of The Lambda It Was Made From
+// `saved` holds the Float32 instance of k, and the fold takes the Float64 one
+// (G538; refused before, when a lambda held as a value was one value).
+let k = lambda(x, y) -> x + y
+let saved = k(Float32(0.0))
+let total = reduce([Float64(1.0), Float64(2.0)], k)
+let answer = saved(Float32(3.0))
+// EXPECT: total = 3.0
+// EXPECT: answer = 3.0

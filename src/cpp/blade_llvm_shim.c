@@ -483,6 +483,30 @@ void blade_pool_small_stats(long long *out) {
 #  define BLADE_POOL_COUNT(k) ((void)0)
 #endif
 
+/* THE POOL CENSUS (gap G78), on in a memcheck build only (Build.fs,
+ * llvmShimDefines): what this allocator handed out and what came back, printed
+ * on stderr at exit as the C++ lane's line (blade_memcheck.hpp), so that one
+ * reader compares two trip counts in either lane. `asan=0`: no sanitizer watches
+ * this lane. A freed pool is filled with 0xA5 first, so that a read after the
+ * free shows in the values instead of finding the old ones. */
+#if defined(BLADE_POOL_CENSUS) && BLADE_POOL_CENSUS
+static long long g_census_allocs, g_census_frees, g_census_bytes;
+static void blade_census_report(void) {
+    fprintf(stderr,
+            "BLADE-MEMCHECK: baseline_bytes=0 final_bytes=%lld outstanding_bytes=%lld "
+            "outstanding_blocks=%lld allocs=%lld frees=%lld asan=0\n",
+            g_census_bytes, g_census_bytes, g_census_allocs - g_census_frees, g_census_allocs, g_census_frees);
+}
+__attribute__((constructor)) static void blade_census_install(void) { atexit(blade_census_report); }
+#  define BLADE_CENSUS_ALLOC(bytes) (g_census_allocs++, g_census_bytes += (long long)(bytes))
+#  define BLADE_CENSUS_FREE(raw) \
+    (g_census_frees++, g_census_bytes -= (long long)(*(size_t *)(raw)), \
+     memset((char *)(raw) + BLADE_POOL_HDR, 0xA5, *(size_t *)(raw)))
+#else
+#  define BLADE_CENSUS_ALLOC(bytes) ((void)0)
+#  define BLADE_CENSUS_FREE(raw) ((void)0)
+#endif
+
 static void *blade_raw_alloc(size_t bytes) {
     void *p = NULL;
 #if defined(_WIN32)
@@ -595,6 +619,7 @@ static void *blade_alloc_aligned(size_t bytes) {
 #endif
     if (!raw) blade_panic("error[BL8006]: out of memory");
     *(size_t *)raw = rounded;
+    BLADE_CENSUS_ALLOC(rounded);
     /* NO memset. Zeros the language promises (a recursive array's unbuilt
      * prefix, guard's else arm) are explicit stores in the emitted IR -- the
      * same contract the C++ lane's uninitialized `new T[]` pools live by. A
@@ -672,6 +697,7 @@ void blade_free(void *p) {
         }
     }
 #endif
+    BLADE_CENSUS_FREE(raw);
     blade_raw_free(raw);
 }
 

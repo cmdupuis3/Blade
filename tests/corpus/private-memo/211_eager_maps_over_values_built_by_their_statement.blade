@@ -1,0 +1,29 @@
+// TEST: private-memo 211: maps over an `if`, a `match`, a field, a component and a `let rec` array
+// Each operand is evaluated, whole, by its own statement, so the maps over them
+// cannot fail and are filled where they are bound (gap G415 (d)).
+type I = Idx<4>
+struct Pair { first: Array<Float64 like I>, scale: Float64 }
+let p: Array<Float64 like I> = [1.0, 2.0, 4.0, 8.0]
+let q: Array<Float64 like I> = [3.0, 5.0, 7.0, 9.0]
+let n: Int64 = 3
+let chosen = if n > 2 then p else q
+let matched = match n with
+    | 3 -> q
+    | _ -> p
+let pair = Pair { first = q, scale = 2.0 }
+let field = pair.first
+let both = (p, q)
+let part = both[1]
+let rec run: Array<Float64 like I> =
+    match run with
+    | zero -> zero
+    | zero :: s -> zero :: 1.0
+    | prefix :: k -> prefix :: prefix(k - 1) * 0.5 + 1.0
+let m1 = method_for(chosen) <@> lambda(e) -> e * 10.0
+let m2 = method_for(matched) <@> lambda(e) -> e * 10.0
+let m3 = method_for(field) <@> lambda(e) -> e * 10.0
+let m4 = method_for(part) <@> lambda(e) -> e * 10.0
+let m5 = method_for(run) <@> lambda(e) -> e * 8.0
+function f(q: Float64) -> Float64 = m1((3 : I)) + m2((3 : I)) * 2.0 + m3((3 : I)) * 3.0 + m4((3 : I)) * 4.0 + m5((3 : I)) + q
+let a = f(0.0)
+// EXPECT: a = 905.0
