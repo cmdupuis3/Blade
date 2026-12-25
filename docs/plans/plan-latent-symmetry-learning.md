@@ -213,6 +213,55 @@ stricter screen on new draws, 100 laws a row, `N = 2000` (`checks/check_screen.p
 No cap was below the truth. Pins: `lie/016` to `018`, example 14. Not built: training against
 pairs in Blade, and a law with position and velocity.
 
+**Build note 8 (2026-12-25): cell T1 with position and velocity, prototype only (JAX,
+`checks/check_motion.py`; nothing in Blade yet).** The lens and the encoder act on positions,
+and their derivative on velocities, so a symmetry is one of space. An encoder of the whole phase
+space would be the wrong test: near rest every damped oscillator also commutes with rotations of
+its own (position, velocity) plane, whether or not space has a symmetry. A sample is four vectors
+(position, velocity, and both one step later) that one generator turns together; no translation
+acts on a velocity, which `lie.discover_steps` cannot say yet.
+
+Counts on 2000 held-out samples, by seed. Caps are from 4000 samples, 4 of 4 draws each:
+
+| law | true | aim `so(3)`, 1500 / 3000 steps | aim `so(2)`, 1500 / 3000 steps | cap |
+|---|---|---|---|---|
+| central force | 3 | 3 3 −1 3 / not run | 1 −1 −1 −1 / not run | 3 |
+| axis: turning force about one axis | 1 | 0 0 0 0 / not run | 1 1 1 1 / not run | 1 |
+| springs: three stiffnesses | 0 | 0 0 0 0 / −1 0 −1 −1 | 0 0 0 0 / 1 0 −1 0 | 0 |
+| lumps: central force, lopsided points | 0 | −1 −1 0 0 / −1 0 −1 0 | −1 0 0 −1 / 1 0 0 −1 | 3 |
+| linear: one stiffness, lopsided points | 0 | 0 0 0 0 / 0 0 0 0 | 0 −1 0 0 / −1 0 −1 0 | 3 |
+
+- The true symmetry is found, and it is the right one: carried back to the law's positions, at
+  most 6% of a found generator is not explained by a true rotation.
+- `so(3)` was never invented. A circle was, for 1 seed of 4 on `springs` and on `lumps` at 3000 steps
+  and none at 1500. More training makes it likelier; no longer run was made.
+- What protects is not the next state, as far as the circle goes. On `springs` with 12 seeds
+  (3000 steps, aim `so(2)`), pairs gave 1 in 2, 0 in 4 and −1 in 6; position and velocity
+  without the next state gave 1 in 2, 0 in 2 and −1 in 8. Build note 6 had 4 of 4 on its nearest
+  law, with other states and points, so that the velocity is what helps is likely but not shown.
+- The next state does matter for `axis` with the aim `so(3)`: 0 in 4 of 4 with it, −1 in 4 of 4
+  without.
+
+The cap. At rest a symmetry of space commutes with each of the four 3 × 3 blocks of the
+Jacobian of (position, velocity), so the smallest cap of the four holds. Energy may be
+conserved: the rest point is isolated as long as the force is not flat there. Random laws and
+lenses, 60 a kind, 4000 samples, exact data:
+
+| the law allows | cap 0 | cap 1 | cap 3 |
+|---|---|---|---|
+| 0 | 43 | 17 | 0 |
+| 1, two equal stiffnesses | 0 | 60 | 0 |
+| 1, a turning force | 0 | 60 | 0 |
+| 3 | 0 | 0 | 60 |
+
+The widths of the local fits were changed after a first score (cap 0 in 5 of 60) and the table is
+on new draws. The margin is thin: the largest evidence against a symmetry that was possible was
+2.9, and 3 rules it out. With noise nothing has been tried.
+
+So the cap refutes the invented circle on `springs`. On `lumps` nothing here does: the law allows
+one and only the points lack it. What a port needs: vector steps in `lie.discover_steps`, a block
+form of `lie.allowed`, and training on samples of several steps.
+
 ## 0. The pitch
 
 LieGAN (Yang et al., ICML 2023) learns Lie-algebra generators of a data symmetry by
