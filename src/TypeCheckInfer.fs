@@ -701,6 +701,33 @@ and inferExprInner (env: TypeEnv) (expr: Expr) : TypeResult<TypedExpr> =
 // is Some) still makes the form decline where it did. A new intrinsic is one entry.
 and intrinsicForms : (string list * IntrinsicForm) list =
     [
+      // Like a map, an algebra region remains deferred. Preserve its source
+      // span for the existing named-map splice/borrow correspondence.
+      [ "algebra" ], (fun env call name args ->
+          if (lookupVar name env).IsSome then ValueNone else
+          match args with
+          | [arg] ->
+              inferExpr env arg |> Result.bind (fun t ->
+                  let source = resolveTypedExprDeep env t
+                  let storedOrEffectful =
+                      match t.Kind with
+                      | TExprVar (_, id, _) ->
+                          env.InCallableBody || (Blade.TypeCheckInferReduce.blockLocalVids()).Contains id
+                          || not (Blade.Effects.isRepeatable (effectsOfBody env None source))
+                      | _ -> false
+                  match source.Kind with
+                  | TExprApply _ when storedOrEffectful ->
+                      Error (BuiltinArgErr "algebra cannot duplicate an effectful or body-local binding. Mark the map at its definition.")
+                  | TExprApply a when not a.IsComposeApply && a.KernelOutputRank = 0 && List.sum a.SDimsPerArray > 0 ->
+                      match a.AlgebraRequest with
+                      | Some _ -> Ok source
+                      | None ->
+                          let request = Some (env.Shared.Builder.FreshId(), call.Span)
+                          Ok { source with Kind = TExprApply { a with AlgebraRequest = request } }
+                  | _ -> Error (BuiltinArgErr "algebra requires a deferred scalar map. Put |> algebra on the map before compute or reduce."))
+              |> ValueSome
+          | _ -> ValueSome (Error (ArgCountErr "algebra takes one deferred map")))
+
       // ---- Scalar math intrinsics: exp(x), sqrt(x), ... ----
       Set.toList Blade.Grad.mathIntrinsics, (fun env _ name args ->
           match args with
@@ -5502,7 +5529,7 @@ and inferApplyComposeObj (env: TypeEnv) (tRight: TypedExpr) (rL: TypedExpr) (tLe
             KernelTDims = []
             SpeedupFactor = 1L; ReynoldsSpeedup = 1L
             HasReynolds = false; OutputType = outputType
-            IsCoIteration = false
+            AlgebraRequest = None; IsCoIteration = false
             IsComposeApply = true
             IsRowStage = false
         }
@@ -10408,7 +10435,7 @@ and inferForExpr env source kernelOpt : TypeResult<TypedExpr> =
                             KernelTDims = kernelTDims
                             SpeedupFactor = 1L; ReynoldsSpeedup = 1L
                             HasReynolds = false; OutputType = outputType
-                            IsCoIteration = true
+                            AlgebraRequest = None; IsCoIteration = true
                             IsComposeApply = false
                             IsRowStage = false
                         }

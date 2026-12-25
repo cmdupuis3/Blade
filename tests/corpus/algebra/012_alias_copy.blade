@@ -1,0 +1,8 @@
+// TEST: Rewriting a map must not change the visible stored value of an operand
+let xs: Array<Int64 like Idx<2>> = [3, 4]
+let p = method_for(xs) <@> lambda(x) -> x * x + x - x |> algebra
+let a = p |> compute
+let other = p |> compute
+a(0) = 100
+let retained = other(0)
+// EXPECT: retained = 9

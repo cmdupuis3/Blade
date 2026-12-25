@@ -258,6 +258,10 @@ let compactionFusion =
           mirror "gather" "v2 plus the opt-in mask-site gather"
           mirror "unshared" "the pre-T4c v2: one selection index per compound" ]
         "Compaction fusion: mask and compound in one branchless pass, the kept-position table elided when the census allows."
+let algebra =
+    gateOn "BLADE_ALGEBRA"
+        [ v "fast" "small automatic budget (default)"; mirror "thorough" "larger automatic budget" ]
+        "Scalar and complete-orbit algebra. Explicit requests have independent limits even when automatic work is off."
 let compactRowClasses =
     gateOn "BLADE_COMPACT_ROW_CLASSES" []
         "Compact row classes: each packed row's orbit-class partials are stored right after the row; no second pass."
@@ -728,7 +732,7 @@ let all : Knob list =
     [ openblasDir; blas; blasPrefer; cublas; memcheck; ompThreads; ompMinLength; fpRepro; fpReassoc
       adHaloGather; adGatherFuse; adCheckpoint; adReplayPrune; blockFloat
       fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; cellEpilogue; compactionFusion
-      compactRowClasses; siblingFolds; recStepOmp; recBandRows; recBandFronts; memberHoist; hashJoin; joinReport
+      algebra; compactRowClasses; siblingFolds; recStepOmp; recBandRows; recBandFronts; memberHoist; hashJoin; joinReport
       joinSelection; streamGroupAgg; epilogueLegs; groupAgg; computeElide; gatherElide
       decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps
       joinProducer; streamGroupFold; streamMaskReplay; sortTerminal; streamFoldFuse

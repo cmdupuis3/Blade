@@ -1,0 +1,5 @@
+// TEST: An invalid subscript still fails when the result would cancel (aborts)
+// ABORT: BL8006
+let a = [6, 7]
+let i = [0, 3]
+let r = method_for(i) <@> lambda(k) -> a(k) - a(k) |> algebra |> compute

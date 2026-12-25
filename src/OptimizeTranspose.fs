@@ -746,7 +746,7 @@ let private tnAbsorbPointwise (ctx: TnContext) (mintedKernels: ResizeArray<IRId 
                       SymcomStates = [ SCNeither; SCNeither ]; TriangularLevels = [ false; false ]
                       SDimsPerArray = [ 2 ]; KernelInputRanks = [ 0; 0 ]; KernelOutputRank = 0
                       KernelTDims = []; SpeedupFactor = 1L; ReynoldsSpeedup = 1L; HasReynolds = false
-                      OutputType = info.OutputType; IsCoIteration = false }
+                      OutputType = info.OutputType; AlgebraRequest = None; IsCoIteration = false }
             let others =
                 info.Arrays |> List.choose (function IRTranspose _ -> None | a -> Some (nameOfExpr a))
             let surviving =

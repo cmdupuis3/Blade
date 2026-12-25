@@ -9693,7 +9693,7 @@ and private memoWalkSource (ctx: CodeGenContext) (builder: IRBuilder) (resolveDe
     if (memoSlots ()).IsEmpty then stays else
     let sourceName id = Map.tryFind id ctx.VarNames |> Option.defaultValue (localVarName id)
     match Blade.OrbitFold.recogniseWalk resolveDeferred (resolveThroughReadHelpers (ref false)) sourceName compExpr kernelExpr seedExpr with
-    | Blade.OrbitFold.Walk shape when ctx.DeferredComputations.ContainsKey shape.SourceId ->
+    | Blade.OrbitWalk.Walk shape when ctx.DeferredComputations.ContainsKey shape.SourceId ->
         let helpers = readHelperMaps ()
         let kernels = lazy (Blade.OrbitFold.walkKernels resolveDeferred resolveCallable compExpr)
         (match memoSlotOf shape.SourceId with

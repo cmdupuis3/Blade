@@ -90,6 +90,7 @@ and TypedObjectForInfo = {
 
 // Application info for the <@> combinator.
 and TypedApplyInfo = {
+    AlgebraRequest: (IRId * Span) option
     Loop: TypedExpr                         // Provenance: TExprMethodFor, TExprObjectFor, or TExprCompose(OpComposeObj,...)
     Kernel: TypedExpr
     Arrays: TypedExpr list                  // The actual array expressions

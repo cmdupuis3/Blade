@@ -1,0 +1,6 @@
+// TEST: A reproducible function body vetoes even an explicit float request
+let xs: Array<Float64 like Idx<2>> = [1.0, 3.0]
+function results() where repro =
+    method_for(xs) <@> lambda(x) -> (x + 1.0e16) - 1.0e16 |> algebra |> compute
+let observed = results()
+// EXPECT: observed = [0.0, 4.0]

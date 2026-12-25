@@ -1,0 +1,7 @@
+// TEST: An implicit outer product keeps the warning and its two logical axes
+// WARN: BL4004
+let a = [1, 2]
+let b = [3, 4]
+let pairs = (a, b) <@> lambda(x, y) -> x + y + x * y |> algebra |> compute
+let s = reduce(pairs, (+), axes = 2)
+// EXPECT: s = 41

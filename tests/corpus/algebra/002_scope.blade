@@ -1,0 +1,9 @@
+// TEST: An inner scope may feed another scope or an ordinary consumer
+let xs = [1, 2, 3]
+let p = method_for(xs) <@> lambda(x) -> x + x - x |> algebra |> algebra
+let q = method_for(xs) <@> lambda(x) -> x + 1 |> algebra
+let r = method_for(zip(p, q)) <@> lambda(x, y) -> x + y - y
+let a = r |> compute
+let b = algebra(r) |> compute
+// EXPECT: a = [1, 2, 3]
+// EXPECT: b = [1, 2, 3]

@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-704 hand-written IR walkers in src/: 190 in state 2, 494 in state 3, 20 open findings, 0 unclassified.
+706 hand-written IR walkers in src/: 190 in state 2, 496 in state 3, 20 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -605,6 +605,8 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Lowering.fs | `splitDeferredBodyReadsModule/region` | 21 | 2 | generic descent |
 | src/Lowering.fs | `splitDeferredBodyReadsModule/placeIn` | 19 | 2 | generic descent |
 | src/Lowering.fs | `splitDeferredBodyReadsModule/rewriteBody` | 8 | 3 | spine -- a callable body's let chain; default stmt e = "the tail statement", safe because stmt rewrites only an admissible statement and otherwise returns it unchanged |
+| src/OptimizeAlgebra.fs | `analyze/go` | 47 | 3 | whitelist -- only ring nodes and the exact bound atoms below. |
+| src/OptimizeAlgebra.fs | `bounds/bound` | 21 | 3 | whitelist -- no range assumption about unknown inputs or calls. |
 | src/OptimizeAnalysis.fs | `cseFactsOf/ofExpr` | 46 | 2 | generic descent |
 | src/OptimizeAnalysis.fs | `outerDeferredValue/chase` | 43 | 3 | spine -- follows a read of an outer let through aliases, tuple projections, array views, tuples and let chains (the IRLift rule) to the deferred computation it runs; default [] = "a stored value, nothing runs at the read": every other form is evaluated at its binding by IRLift.computeDeferredIds |
 | src/OptimizeAnalysis.fs | `writeAnalyzer/rootVar` | 5 | 3 | spine -- assignment target's root name through element/field/projection steps; default None = "no local/param root", safe because only an IRVar root names a local or parameter and visit judges the write itself via targetBase/prov |
@@ -739,13 +741,13 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizeTranspose.fs | `aliasPlanChain/callRoot` | 40 | 3 | whitelist -- follows aliases to a call of a module callable or a non-fresh compute and computes its fail-closed reach; default None = "not admitted", safe because aliasPlanChain then returns freshStoredChain's Error (the copy stays) |
 | src/OptimizeTranspose.fs | `aliasPlanChain/preludeBody` | 4 | 3 | spine -- follows let preludes to the value's own form; any other node is that form, which the match below admits only as a named call or a compute |
 | src/OptimizeTranspose.fs | `planAliasElision/chainLets` | 4 | 3 | spine -- collects a binding's top-level let chain; default [] = "end of the chain", safe because planAliasElision plans only lets it lists, and an unlisted let keeps its copy-on-bind |
-| src/OrbitFold.fs | `pureScalarBody` | 24 | 3 | whitelist -- admits a pure scalar function of the read (lit, read var, bound/scalar names, ops, if, let, fma); default Some reason = refusal, so the orbit-class fold declines |
 | src/OrbitFold.fs | `parityOf` | 30 | 2 | generic descent |
-| src/OrbitFold.fs | `recogniseWalk/collect` | 12 | 3 | spine -- follows nested level folds; default (List.rev acc, body) = "innermost body", which pureScalarBody / strictWalk then audit in full |
 | src/OrbitFold.fs | `readsEveryCell` | 10 | 3 | whitelist -- the read on a path every evaluation takes; default false = "maybe not read", safe because the walk is then kept as written |
 | src/OrbitFold.fs | `walkKernels` | 7 | 3 | spine -- follows the nested level folds recogniseWalk accepted; default [] = "no kernel here", safe because a lane that finds no served kernel keeps the logical walk |
 | src/OrbitFold.fs | `readBackHelpers/back` | 6 | 2 | generic descent |
 | src/OrbitFold.fs | `strictWalk` | 34 | 3 | whitelist -- structural scatter whitelist collecting free scalars; default Some reason = refusal, so the strict plan declines (no unlisted node reaches emission uncollected) |
+| src/OrbitWalk.fs | `pureScalarBody` | 24 | 3 | whitelist -- admits a pure scalar function of the read (lit, read var, bound/scalar names, ops, if, let, fma); default Some reason = refusal, so the orbit-class fold declines |
+| src/OrbitWalk.fs | `recogniseWalk/collect` | 12 | 3 | spine -- follows nested level folds; default (List.rev acc, body) = "innermost body", which pureScalarBody / strictWalk then audit in full |
 | src/SameCellReturn.fs | `certify/spine` | 6 | 3 | spine -- follows cl.Body's IRLet chain; default ([], tail) = "end of chain", safe because certify admits only one computed same-cell map tail, else `require false` |
 | src/SameCellReturn.fs | `certify/scalar` | 6 | 3 | whitelist -- admits float literals, Float64 vars in scope and + - *; default false = "not closed scalar", safe because kernel and the observation check in certify then fail the certificate |
 | src/TileKey.fs | `expr` | 72 | 2 | exhaustive (no default arm) |

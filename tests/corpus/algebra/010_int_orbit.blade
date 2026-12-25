@@ -1,0 +1,8 @@
+// TEST: A full integer orbit cancels its odd terms without losing the diagonal
+type Part = Idx<3>
+let x: Array<Int64 like Part> = [0, 1, 2]
+let l = method_for(x, x) <@> lambda(a, b) where anticomm(a, b) -> a - b |> compute
+let s = reduce(method_for(range<Part>) <@> lambda(i) ->
+    reduce(method_for(range<Part>) <@> lambda(j) ->
+        l(i, j) * l(i, j) * l(i, j) + l(i, j) * l(i, j) + 2, (+)), (+))
+// EXPECT: s = 30

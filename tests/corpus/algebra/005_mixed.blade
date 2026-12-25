@@ -1,0 +1,11 @@
+// TEST: Mixed odd and even terms. Only a full reduction can remove the cubic
+type Part = Idx<3>
+let x: Array<Float64 like Part> = [0.0, 1.0, 2.0]
+let l = method_for(x, x) <@> lambda(a, b) where anticomm(a, b) -> a - b |> compute
+let mixed = reduce(method_for(range<Part>) <@> lambda(i) ->
+    reduce(method_for(range<Part>) <@> lambda(j) ->
+        l(i, j) * l(i, j) * l(i, j) + l(i, j) * l(i, j) + 2.0 |> algebra, (+)), (+), 7.0)
+let row = reduce(method_for(range<Part>) <@> lambda(j) ->
+    l((0 : Part), j) * l((0 : Part), j) * l((0 : Part), j) + 2.0 |> algebra, (+))
+// EXPECT: mixed = 37.0
+// EXPECT: row = -3.0

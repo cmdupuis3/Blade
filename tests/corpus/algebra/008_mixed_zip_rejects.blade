@@ -1,0 +1,6 @@
+// TEST: A marker cannot rescue mixed zip and independent operands (rejects)
+// ERROR: BL3033
+let a = [1, 2]
+let b = [3, 4]
+let c = [5, 6]
+let grid = method_for(a, zip(b, c)) <@> lambda(x, y, z) -> x * y + z |> algebra

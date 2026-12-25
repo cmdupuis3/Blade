@@ -970,6 +970,8 @@ type OptimizerPlans =
       /// OptimizeEquiJoin.fs, EquiJoinTable: by compound id.
       EquiJoin: Map<IRId, EquiJoinPlan>
       /// OptimizeCompactRows.fs, CompactRowTable.
+      /// Region ID and concrete kernel ID to completed analysis evidence.
+      AlgebraRegions: Map<IRId * IRId, string list>
       CompactRows: CompactRowTableState
       Orbit: OrbitFamily
       /// OptimizeGroupAgg.fs, GroupAggTable.
@@ -1024,6 +1026,7 @@ let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
       MemberHoist = Map.empty
       Compaction = { ByMask = Map.empty; ByCompound = Map.empty; FoldByMap = Map.empty; FoldsByCompound = Map.empty }
       EquiJoin = Map.empty
+      AlgebraRegions = Map.empty
       CompactRows = { ByProducer = Map.empty; ByConsumer = Map.empty }
       Orbit = { PullAudits = Map.empty; ActionAudits = Map.empty }
       GroupAgg = { ByGk = Map.empty; ByGroupBy = Map.empty; ByPeel = Map.empty }

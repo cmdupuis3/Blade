@@ -1,0 +1,4 @@
+// TEST: Cancellation cannot erase an integer division failure (aborts)
+// ABORT: BL8013
+let xs = [2, 0]
+let r = method_for(xs) <@> lambda(x) -> (7 / x) - (7 / x) |> algebra |> compute

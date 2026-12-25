@@ -10948,6 +10948,6 @@ let buildSimpleApplyInfo (arrays: IRExpr list) (kernel: IRExpr) (outputType: IRT
         ReynoldsSpeedup = 1L
         HasReynolds = false
         OutputType = outputType
-        IsCoIteration = false
+        AlgebraRequest = None; IsCoIteration = false
     }
 

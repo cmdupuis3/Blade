@@ -1,0 +1,6 @@
+// TEST: A factored polynomial remains available to a composed map
+let a = [2, 3, 5]
+let b = [4, 5, 6]
+let p = method_for(zip(a, b)) <@> lambda(x,y) -> x * y + x * 3 |> algebra
+let s = reduce(p, (+))
+// EXPECT: s = 83
