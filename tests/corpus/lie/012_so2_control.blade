@@ -39,14 +39,21 @@ function hcell(p: Int64, q: Int64) -> Float64 = {
     let B: Array<Float64 like D, D> = egl(p) + egl(q)
     (qg(B) - qd(p) - qd(q)) / 2.0
 }
-let H: Array<Float64 like C9, C9> = method_for(range<C9>, range<C9>) <@> lambda(p: C9, q: C9) -> hcell(p, q) |> compute
-let (Q, ladder) = m.eigh(H)
+function cell(v: Array<Float64 like Idx<9>>, i: Int64, j: Int64) -> Float64 = v(3 * i + j)
+// The form and the full eigenbasis stay inside: equal eigenvalues leave their basis free, and
+// the form's smallest cells are rounding, so two back ends may differ in both.
+function hessian_ladder() = {
+    let H: Array<Float64 like C9, C9> = method_for(range<C9>, range<C9>) <@> lambda(p: C9, q: C9) -> hcell(p, q) |> compute
+    let (Q, values) = m.eigh(H)
+    let Qt: Array<Float64 like Idx<9>, Idx<9>> = transpose(Q, [0, 1])
+    let bottom = Qt(8)
+    let vector: Array<Float64 like Idx<9>> = method_for(range<Idx<9>>) <@> lambda(k) -> bottom(k) |> compute
+    (values, vector)
+}
+let (ladder, q8) = hessian_ladder()
 let dim = reduce(method_for(ladder) <@> lambda(v: T^0) -> Int64(v < 1e-4) |> compute, (+))
 let gap = ladder(7) / ladder(8)
 // the generator: bottom eigenvector, ||J||_F^2 = 2, antisymmetric part
-function cell(v: Array<Float64 like Idx<9>>, i: Int64, j: Int64) -> Float64 = v(3 * i + j)
-let Qt: Array<Float64 like Idx<9>, Idx<9>> = transpose(Q, [0, 1])
-let q8 = Qt(8)
 let J0: Array<Float64 like D, D> = method_for(range<D>, range<D>) <@> lambda(i: D, j: D) -> cell(q8, i, j) * sqrt(2.0) |> compute
 let J0t: Array<Float64 like D, D> = transpose(J0, [0, 1])
 let J: Array<Float64 like D, D> = (J0 - J0t) / 2.0
@@ -64,7 +71,11 @@ function comm_cell(r: Int64, c: Int64) -> Float64 = {
     Rm(r / 3, r % 3)
 }
 let Cm: Array<Float64 like C9, C9> = method_for(range<C9>, range<C9>) <@> lambda(r: C9, c: C9) -> comm_cell(r, c) |> compute
-let (Uc, Sc, Vc) = m.svd(Cm)
+function singular_values(M: Array<Float64 like C9, C9>) = {
+    let (U, S, V) = m.svd(M)
+    S
+}
+let Sc = singular_values(Cm)
 let commutant_dim = reduce(method_for(Sc) <@> lambda(v: T^0) -> Int64(v < 1e-9) |> compute, (+))
 // EXPECT: dim = 1
 // EXPECT: snapped = true

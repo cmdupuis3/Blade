@@ -44,10 +44,6 @@ function hcell(p: Int64, q: Int64) -> Float64 = {
     let B: Array<Float64 like D, D> = egl(p) + egl(q)
     (qg(B) - qd(p) - qd(q)) / 2.0
 }
-let H: Array<Float64 like C9, C9> = method_for(range<C9>, range<C9>) <@> lambda(p: C9, q: C9) -> hcell(p, q) |> compute
-let (Q, ladder) = m.eigh(H)
-let gap = ladder(5) / ladder(6)
-// the three bottom eigenvectors, as matrices
 function cell(v: Array<Float64 like Idx<9>>, i: Int64, j: Int64) -> Float64 = v(3 * i + j)
 function unvec(v: Array<Float64 like Idx<9>>) -> Array<Float64 like D, D> =
     method_for(range<D>, range<D>) <@> lambda(i: D, j: D) -> cell(v, i, j) |> compute
@@ -56,11 +52,17 @@ function sqsym(p: Array<Float64 like D, D>) -> Float64 = {
     let s = p + pt2
     lie.frob(s, s)
 }
-let Qt: Array<Float64 like Idx<9>, Idx<9>> = transpose(Q, [0, 1])
-let q6 = Qt(6)
-let q7 = Qt(7)
-let q8 = Qt(8)
-let so3_bottom = sqsym(unvec(q6)) + sqsym(unvec(q7)) + sqsym(unvec(q8)) < 1e-20
+// The eigenvectors stay inside: equal eigenvalues leave their basis free, so two back
+// ends may return different ones. The span is fixed, and so is this sum over it.
+function hessian_ladder() = {
+    let H: Array<Float64 like C9, C9> = method_for(range<C9>, range<C9>) <@> lambda(p: C9, q: C9) -> hcell(p, q) |> compute
+    let (Q, values) = m.eigh(H)
+    let Qt: Array<Float64 like Idx<9>, Idx<9>> = transpose(Q, [0, 1])
+    (values, sqsym(unvec(Qt(6))) + sqsym(unvec(Qt(7))) + sqsym(unvec(Qt(8))))
+}
+let (ladder, symmetric_part) = hessian_ladder()
+let gap = ladder(5) / ladder(6)
+let so3_bottom = symmetric_part < 1e-20
 // Schur: each rung is q on one unit representative of its summand
 let r: Float64 = sqrt(0.5)
 let rep_t1: Array<Float64 like D, D> = [[0.0, -r, 0.0], [r, 0.0, 0.0], [0.0, 0.0, 0.0]]
