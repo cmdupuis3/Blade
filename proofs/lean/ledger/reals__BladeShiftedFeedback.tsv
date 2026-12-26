@@ -34,7 +34,7 @@ smv_step	ported	Blade.Reals.ShiftedFeedback.smv_step
 eiter_is_particles	ported	Blade.Reals.ShiftedFeedback.eiter_is_particles	the section hypothesis alpha_ext is not needed (function extensionality)
 feedback_particles	ported	Blade.Reals.ShiftedFeedback.feedback_particles	the section hypotheses alpha_ext and 1 <= r are not needed
 feedback_particles_rel	ported	Blade.Reals.ShiftedFeedback.feedback_particles_rel	the section hypotheses alpha_ext and 1 <= r are not needed
-normalized_ensemble_bound	ported	Blade.Reals.ShiftedFeedback.normalized_ensemble_bound	
+normalized_ensemble_bound	ported	Blade.Reals.ShiftedFeedback.normalized_ensemble_bound	no domain hypothesis, as in Rocq: at M_2 <= 0 it relies on sqrt x = 0 and / 0 = 0, which both libraries have
 rcl_mcl	ported	Blade.Reals.ShiftedFeedback.rcl_mcl	
 mcl_rcl	ported	Blade.Reals.ShiftedFeedback.mcl_rcl	
 mcl_abs	ported	Blade.Reals.ShiftedFeedback.mcl_abs	
