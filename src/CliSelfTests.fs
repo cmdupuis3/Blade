@@ -3707,9 +3707,28 @@ let private cliSmokeNames (ctx: CliSmokeContext) : unit =
            + "let g = divide(4)\n"
            + "let r = g(0)\n",
            [ "  at divide"; "  at g" ]) ]
+    // Frames pushed at the failure site (gap G1157). `pick` can fail only at
+    // its own checked subscript, so the C++ lane opens no frame for it on the
+    // way in: the site pushes it, under the frames its callers keep. `down`
+    // has the same one site and calls itself, so each level keeps its frame.
+    let siteFrameAborts =
+        [ ("site-frame",
+           "type L = Idx<3>\n"
+           + "let A: Array<Float64 like L> = [1.0, 2.0, 3.0]\n"
+           + "function pick(i: Int64) -> Float64 = A(i)\n"
+           + "function twice(i: Int64) -> Float64 = pick(i) + pick(i + 1)\n"
+           + "function top(i: Int64) -> Float64 = twice(i) * 2.0\n"
+           + "let v = top(7)\n",
+           [ "  at pick"; "  at twice"; "  at top" ])
+          ("site-frame-recursion",
+           "type L = Idx<3>\n"
+           + "let A: Array<Float64 like L> = [1.0, 2.0, 3.0]\n"
+           + "function down(n: Int64, k: Int64) -> Float64 = if n == 0 then A(k) else down(n - 1, k) + 1.0\n"
+           + "let v = down(2, 7)\n",
+           [ "  at down"; "  at down"; "  at down" ]) ]
     let expectedFrames =
         [ ("arrow", arrowAbort, [ "  at walk"; "  at outer" ]); ("hm", hmAbort, [ "  at divide" ]) ]
-        @ lambdaAborts
+        @ lambdaAborts @ siteFrameAborts
     for (tag, src, frames) in expectedFrames do
         let shown = frames |> List.map _.Trim() |> String.concat "; "
         let label = $"names: the interpreter's {tag} panic frames name the declaration ({shown})"
@@ -3731,6 +3750,16 @@ let private cliSmokeNames (ctx: CliSmokeContext) : unit =
                 expectCase $"names: the compiled {tag} panic frames name the declaration ({shown})"
                     // `run` relays the program's stderr on its own stdout.
                     (code <> 0 && frameLines (out + err) = frames && not (internalName (out + err))) (out + err)
+            // The emission those two traces come from: `pick` has no BLADE_FRAME
+            // and its site carries the frame; its callers and the recursion keep
+            // the statement.
+            let (code, out, err) = spawn dir [ "emit"; "site-frame.blade" ]
+            expectCase "frames: a body that fails only at its own sites pushes its frame there, its callers on the way in"
+                (code = 0 && out.Contains "blade_rt::panic_in(\"pick\", \"BL8006\"" && not (out.Contains "BLADE_FRAME(\"pick\"")
+                 && out.Contains "BLADE_FRAME(\"twice\"" && out.Contains "BLADE_FRAME(\"top\"") (out + err)
+            let (code, out, err) = spawn dir [ "emit"; "site-frame-recursion.blade" ]
+            expectCase "frames: a body that calls itself keeps its frame on the way in"
+                (code = 0 && out.Contains "BLADE_FRAME(\"down\"" && not (out.Contains "panic_in(")) (out + err)
         finally
             try Directory.Delete(dir, true) with _ -> ()
     // `blade plan`: a decision made inside an array instance is the origin's.

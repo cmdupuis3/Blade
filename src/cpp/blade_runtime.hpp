@@ -4,7 +4,8 @@
 //
 // The shadow call stack is a thread_local array of Frames (correct under
 // OpenMP) pushed/popped by an RAII Scope at each Blade function-body entry
-// (BLADE_FRAME). On failure, blade_rt::panic prints an `error[BLxxxx]:`
+// (BLADE_FRAME), or by the failure site itself where only the body's own
+// sites can fail (panic_in). On failure, blade_rt::panic prints an `error[BLxxxx]:`
 // line, the failing source location (when carried), and the Blade call
 // stack (innermost first), then ends the process with status 1 -- once, even
 // when several OpenMP workers fail together (see panic).
@@ -483,6 +484,26 @@ namespace blade_rt {
     for (auto h : failure_exit_hooks) if (h) h();
     std::fflush(nullptr);
     std::_Exit(1);
+  }
+  // A failure site that brings its function's frame with it. A body whose
+  // only way to a panic is its own failure sites (nothing it calls reaches
+  // one) opens no Scope: CodeGen.resolveShadowFrames writes each of its sites
+  // as panic_in(<its frame>, ...), so the frame is pushed here, on the failing
+  // path, and the calls that do not fail pay nothing for it. The trace is the
+  // one the Scope gave: the callers' frames, then this one. The second and
+  // last writer of the shadow stack, and like panic called ONLY from generated
+  // code. Out of line and cold: inlined, its body grew every small function
+  // that holds a site, and they stopped being inlined themselves (measured on
+  // bench/rvsearch: half of what dropping the frames gained).
+  [[noreturn]]
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline, cold))
+#endif
+  inline void panic_in(const char* fn, const char* code, const char* msg,
+                                    const char* file, int line) {
+    stack[depth < 64 ? depth : 64] = {fn, nullptr, 0};
+    ++depth;
+    panic(code, msg, file, line);
   }
   // The generated main's catch-all for a C++ exception. A runtime header
   // that must fail with a specific code (but may not call panic itself --

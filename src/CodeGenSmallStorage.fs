@@ -75,6 +75,46 @@ let internal visitCppIdentifiers (text: string) (visit: int -> string -> unit) :
             i <- (if close < 0 then n else close + 2)
         else i <- i + 1
 
+/// `text` with every comment and the inside of every string and character
+/// literal turned to spaces, position for position (line ends stay): what is
+/// left is the code, lexed as visitCppIdentifiers lexes it.
+let internal blankCppLiterals (text: string) : string =
+    let n = text.Length
+    let out = System.Text.StringBuilder(text)
+    let isPart (c: char) = System.Char.IsLetterOrDigit c || c = '_'
+    let blank (a: int) (b: int) =
+        for k in a .. (min b n) - 1 do
+            if out[k] <> '\n' && out[k] <> '\r' then out[k] <- ' '
+    let rec literalEnd (q: char) (i: int) : int =
+        if i >= n then n
+        elif text[i] = '\n' then i
+        elif text[i] = '\\' then literalEnd q (i + 2)
+        elif text[i] = q then i + 1
+        else literalEnd q (i + 1)
+    let mutable i = 0
+    while i < n do
+        let c = text[i]
+        if System.Char.IsDigit c then
+            while i < n && (isPart (text[i]) || text[i] = '.') do i <- i + 1
+        elif isPart c then
+            while i < n && isPart (text[i]) do i <- i + 1
+        elif c = '"' || c = '\'' then
+            let stop = literalEnd c (i + 1)
+            // the quotes stay: the literal is still one token of the code
+            blank (i + 1) (if stop <= n && stop > i + 1 && text[stop - 1] = c then stop - 1 else stop)
+            i <- stop
+        elif c = '/' && i + 1 < n && text[i + 1] = '/' then
+            let start = i
+            while i < n && text[i] <> '\n' do i <- i + 1
+            blank start i
+        elif c = '/' && i + 1 < n && text[i + 1] = '*' then
+            let close = text.IndexOf("*/", i + 2, System.StringComparison.Ordinal)
+            let stop = if close < 0 then n else close + 2
+            blank i stop
+            i <- stop
+        else i <- i + 1
+    out.ToString()
+
 /// The top-level pieces of an argument or parameter list, `at` just past its
 /// opening parenthesis: each piece's start and trimmed text. None when the list
 /// does not close. A `<` that touches a name opens a template's list (the

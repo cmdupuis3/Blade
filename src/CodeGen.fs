@@ -2500,6 +2500,16 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
 // The analysis reads EMITTED TEXT, not the IR, on purpose: this file has 20+
 // panic-emitting sites reached through as many paths, and a new one keeps its
 // frames automatically instead of needing a mirror-image rule to rot.
+//
+// A frame that IS observable need not be pushed on the way in. A body whose
+// only way to a panic is its OWN failure sites (a checked subscript, an extent
+// check: a `blade_rt::panic(` in its text, and no callee that reaches one) is
+// LAZY: it gets no `BLADE_FRAME`, and each of its sites is written
+// `blade_rt::panic_in(<its frame>, ..)`, which pushes the frame on the failing
+// path and reports. The trace is the same, frame for frame: every caller of a
+// lazy body keeps its own frame (its callee reaches a panic), and nothing a
+// lazy body calls has one. Measured on bench/rvsearch (gap G1157): four small
+// functions called at every time step of a filter, 1.12 s to 0.96 s.
 
 /// C++ keywords that are followed by `(` but are not calls.
 let private cppNonCallKeywords =
@@ -2520,7 +2530,11 @@ let private panicFreeNamespaces =
       // real `^`, the run-time libm); its faulting forms live in blade_rt.
       // Both are in blade_runtime.hpp, whose tripwire (tests/Test_Diagnostics.fs)
       // checks that neither namespace names a panic.
-      "blade_arith::"; "blade_libm::" ]
+      "blade_arith::"; "blade_libm::"
+      // The fold kernels of blade_fold_lanes.hpp (`blade_fold::chain<T, N>::dot`):
+      // a header the same tripwire scans. A kernel one of them is handed is
+      // written in the calling body, where this scan reads it.
+      "blade_fold::" ]
 
 /// Call-shaped tokens in emitted C++: an optionally-qualified `ns::name(`,
 /// plus the three spellings that name no identifier before the paren --
@@ -2538,7 +2552,7 @@ let private panicFreeNamespaces =
 /// loop. `table[i](x)` (call through an indexed slot) stays call-shaped.
 let private callShapedRe =
     System.Text.RegularExpressions.Regex(
-        @"(?<qual>(?:[A-Za-z_][A-Za-z0-9_]*::)+)?(?<id>[A-Za-z_][A-Za-z0-9_]*)\s*\(|(?<ind>(?:[>)]|(?<!\[&)\])\s*\()",
+        @"(?<mem>(?:\.|->)\s*)?(?<qual>(?:[A-Za-z_][A-Za-z0-9_]*::)+)?(?<id>[A-Za-z_][A-Za-z0-9_]*)\s*\(|(?<ind>(?:[>)]|(?<!\[&)\])\s*\()",
         System.Text.RegularExpressions.RegexOptions.Compiled)
 
 /// The C++ named casts, through the `(` of their operand. The template
@@ -2549,48 +2563,135 @@ let private namedCastRe =
         @"\b(?:static_cast|reinterpret_cast|const_cast)\s*<[^;(){}]*?>\s*\(",
         System.Text.RegularExpressions.RegexOptions.Compiled)
 
+/// A C cast to a built-in number type, through the `(` of its operand: the
+/// extent comparisons are written `(int64_t)(a.extents[0])`. The `)(` reads as
+/// a call through a value, and it calls nothing. No value is spelled as one of
+/// these types (keywords, and typedef names the name table moves).
+let private builtinCastRe =
+    System.Text.RegularExpressions.Regex(
+        @"\((?:u?int(?:8|16|32|64)_t|size_t|ptrdiff_t|double|float|bool|int|long long)\)\s*\(",
+        System.Text.RegularExpressions.RegexOptions.Compiled)
+
+/// The row table of a small array kept in the frame, `__cells_<name>.rows()`
+/// (CodeGenSmallStorage): a member of the runtime's blade_fixed_cells. The
+/// receiver is an emitter name no user spelling takes (the `__cells_@` family
+/// of CodeGenEmitterNames), so this is that member and no field of the program.
+let private fixedCellsRowsRe =
+    System.Text.RegularExpressions.Regex(
+        @"\b__cells_[A-Za-z0-9_]+\.rows\(\)",
+        System.Text.RegularExpressions.RegexOptions.Compiled)
+
+/// The end of a lambda written in parentheses and called on the spot with no
+/// argument, `([&](){ ..; })()`: the form of a subscript's bounds check. A `}`
+/// that closes a block of statements and meets a `)` can only close a lambda
+/// (the emitters write no statement expression), and its text is in the
+/// scanned body, so the `)()` calls nothing the scan has not read.
+let private calledLambdaEndRe =
+    System.Text.RegularExpressions.Regex(
+        @";\s*\}\s*\)\s*\(\s*\)",
+        System.Text.RegularExpressions.RegexOptions.Compiled)
+
+/// A template argument list with no nested list or parenthesis in it,
+/// touching the name it follows (the emitters write a comparison with spaces):
+/// `chain<double, 4>::dot(` and `allocate<typename promote<double, 2>::type,
+/// nullptr>(` are calls of `chain::dot` and `allocate`, removed innermost
+/// first. One whose arguments hold a parenthesis stays, and its `>(` reads as
+/// a call through a value, as before.
+let private templateArgsRe =
+    System.Text.RegularExpressions.Regex(
+        @"(?<=[A-Za-z0-9_])<[^<>;(){}]*>",
+        System.Text.RegularExpressions.RegexOptions.Compiled)
+
+/// The text the call scan reads: the body's CODE (no comment, no literal: a
+/// message `"a position outside Epoch (0 .. 199)"` and a note `inner loop (..)`
+/// read as calls of `Epoch` and `loop`), with the spellings above that call
+/// nothing taken out.
+let private frameScanText (body: string) : string =
+    let rec noTemplateArgs (t: string) =
+        let u = templateArgsRe.Replace(t, "")
+        if u.Length = t.Length then t else noTemplateArgs u
+    let t = blankCppLiterals body
+    // A named cast first: its template argument may itself be a template.
+    let t = namedCastRe.Replace(t, "(")
+    let t = builtinCastRe.Replace(t, "(")
+    let t = fixedCellsRowsRe.Replace(t, "0")
+    let t = calledLambdaEndRe.Replace(t, "; } )")
+    noTemplateArgs t
+
 /// What one emitted body does that bears on whether its frame is observable.
 type private FrameFacts = {
-    /// The body itself panics, or the signature admits an indirect call.
+    /// The signature admits an indirect call.
     Forced: bool
+    /// The body holds a failure site of its own, a `blade_rt::panic(`.
+    Direct: bool
     /// The body calls something this analysis cannot follow, so it must be
     /// assumed to reach a panic.
     Unknown: bool
-    /// Calls to other emitted functions, by C++ name.
+    /// The other emitted functions the body names, by C++ name.
     Callees: Set<string>
+    /// A failure site of the body may run where the body's own frame would not
+    /// be the innermost of the running thread: in a closure that copies its
+    /// captures (`[=](..)`, `[=, &b = b](..)`: it may outlive the call), or on a
+    /// worker of a thread team the body opens. Such a body keeps its frame on
+    /// the way in.
+    Elsewhere: bool
 }
 
+let private noFrameFacts =
+    { Forced = false; Direct = false; Unknown = false; Callees = Set.empty; Elsewhere = false }
+
 /// Classify a body's calls. A call is FOLLOWED when it names another emitted
-/// function, IGNORED when it lands in a panic-free namespace or is a keyword,
-/// and UNKNOWN otherwise -- an unqualified name this analysis cannot resolve is
-/// assumed to reach a panic, because a call through a function-typed parameter
-/// (`kern(x, y)`, where `kern` is a `std::function` argument) looks exactly
-/// like one and CAN reach a panic in whatever it was bound to.
-let private scanBodyCalls (peers: Set<string>) (body: string) : bool * Set<string> =
+/// function, IGNORED when it lands in a panic-free namespace, is a keyword, or
+/// is a hoisted runtime name (CodeGenState.isHoistedRuntimeName), a FAILURE
+/// SITE when it is `blade_rt::panic(`, and UNKNOWN otherwise -- an unqualified
+/// name this analysis cannot resolve is assumed to reach a panic, because a
+/// call through a function-typed parameter (`kern(x, y)`, where `kern` is a
+/// `std::function` argument) looks exactly like one and CAN reach a panic in
+/// whatever it was bound to. So is every member (`s.f(x)`: a field may hold a
+/// function).
+///
+/// Every emitted function the body NAMES is followed, called there or not: one
+/// handed on as a value (`auto k = __lambda_7;`, an argument of a runtime
+/// function) is called by whoever received it, under this body's frame.
+let private scanBodyCalls (peers: Set<string>) (body: string) : FrameFacts =
     // A named cast (`static_cast<double>(e)`) ends in the `>(` the functor
     // alternative reads as a call through a value, which made every body that
     // converts a number UNKNOWN and kept its frame: phi(i, j) =
     // `static_cast<double>(i - j) / ...` kept a BLADE_FRAME whose stack store,
     // inlined into a domain fold's cell loop, was one of the things stopping
     // g++ from vectorizing it (bench gap G30). A cast calls nothing; its
-    // operand stays in the text and is scanned like any other.
-    let body = namedCastRe.Replace(body, "(")
-    let ms = callShapedRe.Matches body
+    // operand stays in the text and is scanned like any other. frameScanText
+    // takes it out, with the other spellings that call nothing (gap G1157).
+    let text = frameScanText body
+    let ms = callShapedRe.Matches text
     let mutable unknown = false
-    let mutable callees = Set.empty
+    let mutable direct = false
     for i in 0 .. ms.Count - 1 do
         let m = ms[i]
         if m.Groups["ind"].Success then unknown <- true
         else
             let qual = m.Groups["qual"].Value
             let id = m.Groups["id"].Value
+            let isMember = m.Groups["mem"].Success
             if qual <> "" then
-                if not (panicFreeNamespaces |> List.exists (fun ns -> qual.StartsWith ns)) then
+                if qual = "blade_rt::" && id = "panic" && not isMember then direct <- true
+                elif isMember || not (panicFreeNamespaces |> List.exists (fun ns -> qual.StartsWith ns)) then
                     unknown <- true
+            elif isMember then unknown <- true
             elif Set.contains id cppNonCallKeywords then ()
-            elif Set.contains id peers then callees <- Set.add id callees
+            elif Set.contains id peers then ()
+            elif isHoistedRuntimeName id then ()
             else unknown <- true
-    (unknown, callees)
+    let named = System.Collections.Generic.HashSet<string>()
+    // (a member of that spelling, `s.base`, is no emitted function)
+    let isMemberAt (at: int) =
+        let mutable k = at - 1
+        while k >= 0 && text[k] = ' ' do k <- k - 1
+        k >= 0 && (text[k] = '.' || (text[k] = '>' && k > 0 && text[k - 1] = '-'))
+    visitCppIdentifiers text (fun at id ->
+        if Set.contains id peers && not (isMemberAt at) then named.Add id |> ignore)
+    { Forced = false; Direct = direct; Unknown = unknown; Callees = Set.ofSeq named
+      Elsewhere = text.Contains "[=" || text.Contains "#pragma omp" || text.Contains "BLADE_OMP_PARALLEL" }
 
 /// Open an emitted function body with a resolvable shadow-frame marker.
 /// `forced` covers what the body text alone cannot see: a function-typed
@@ -2621,14 +2722,42 @@ let private shadowFrameOpen (funcDef: IRFuncDef) (bodyInd: string) : string list
 /// function's signature line as a phantom call.
 let private shadowFrameClose (bodyInd: string) : string list = [bodyInd + frameMarkEnd]
 
+/// The frame's name as the C++ literal a marker's statement carries
+/// (`BLADE_FRAME("<name>", nullptr, 0);`), quotes included.
+let private frameNameLiteral (statement: string) : string option =
+    let head = "BLADE_FRAME("
+    let tail = ", nullptr, 0);"
+    let s = statement.Trim()
+    if s.StartsWith head && s.EndsWith tail && s.Length > head.Length + tail.Length
+    then Some (s.Substring(head.Length, s.Length - head.Length - tail.Length))
+    else None
+
+/// `line` with each of its failure sites pushing the frame `name` (a C++
+/// literal) first: `blade_rt::panic(` becomes `blade_rt::panic_in(<name>, `.
+/// Only in code: a string that spells a panic call is the program's text.
+let private pushFrameAtFailureSites (name: string) (line: string) : string =
+    if not (line.Contains "blade_rt::panic(") then line else
+    let qualifier = "blade_rt::"
+    let sites = ResizeArray<int>()
+    visitCppIdentifiers line (fun at id ->
+        if id = "panic" && at >= qualifier.Length
+           && System.String.CompareOrdinal(line, at - qualifier.Length, qualifier, 0, qualifier.Length) = 0
+           && at + id.Length < line.Length && line[at + id.Length] = '(' then sites.Add at)
+    let sb = System.Text.StringBuilder(line)
+    for at in Seq.rev sites do
+        sb.Remove(at, "panic(".Length).Insert(at, $"panic_in({name}, ") |> ignore
+    sb.ToString()
+
 /// Resolve every frame marker in `buckets`: compute panic reachability over the
-/// emitted call graph, then replace each marker with its `BLADE_FRAME`
-/// statement (reachable) or drop it (not), dropping every end marker too.
-/// Buckets are analyzed together and rewritten separately, because a file-scope
-/// function and a main-local lambda land in different ones but call each other.
+/// emitted call graph, then give each body its `BLADE_FRAME` statement (a
+/// callee of it reaches a panic), or its frame at its own failure sites (only
+/// they do: a LAZY body), or nothing (no panic is reachable), dropping every
+/// marker. Buckets are analyzed together and rewritten separately, because a
+/// file-scope function and a main-local lambda land in different ones but call
+/// each other.
 let private resolveShadowFrames (buckets: string list list) : string list list =
-    // Pass 1: carve out each marked body and record its name, indent, and the
-    // statement to emit if it turns out to be observable.
+    // Pass 1: carve out each marked body and record its name and whether its
+    // signature forces the frame.
     let facts = System.Collections.Generic.Dictionary<string, FrameFacts>()
     let bodies = ResizeArray<string * string>()   // name, body text
     for bucket in buckets do
@@ -2642,20 +2771,15 @@ let private resolveShadowFrames (buckets: string list list) : string list list =
             elif t.StartsWith frameMarkEnd then
                 match current with
                 | Some (name, forced, acc) ->
-                    let body = String.concat "\n" acc
-                    bodies.Add((name, body))
-                    let direct = forced || body.Contains "blade_rt::panic("
+                    bodies.Add((name, String.concat "\n" acc))
                     // MERGE, never overwrite: two emitted functions can share a
                     // C++ name (a file-scope one and a main-local one, or two
                     // modules merged). A call site naming it might reach either,
                     // so the node must carry the union of what both do -- taking
                     // just the last would let a panic-free twin drop the frame
                     // off a body that panics.
-                    let prev =
-                        match facts.TryGetValue name with
-                        | true, p -> p
-                        | _ -> { Forced = false; Unknown = false; Callees = Set.empty }
-                    facts[name] <- { prev with Forced = prev.Forced || direct }
+                    let prev = match facts.TryGetValue name with | true, p -> p | _ -> noFrameFacts
+                    facts[name] <- { prev with Forced = prev.Forced || forced }
                     current <- None
                 | None -> ()
             else
@@ -2665,36 +2789,64 @@ let private resolveShadowFrames (buckets: string list list) : string list list =
     // Pass 2: classify calls now that every emitted name is known.
     let peers = facts.Keys |> Set.ofSeq
     for (name, body) in bodies do
-        let (unknown, callees) = scanBodyCalls peers body
+        let scan = scanBodyCalls peers body
         let f = facts[name]
         // Union here too, for the shared-name case (see pass 1).
-        facts[name] <- { f with Unknown = f.Unknown || unknown
-                                Callees = Set.union f.Callees callees }
-    // Pass 3: least fixpoint of `needs(f) = forced(f) || unknown(f) ||
-    // exists g in callees(f). needs(g)`. Starting from false means a function
-    // that only recurses into itself does not force its own frame.
-    let needs = System.Collections.Generic.HashSet<string>()
-    for KeyValue(name, f) in facts do
-        if f.Forced || f.Unknown then needs.Add name |> ignore
-    let mutable changed = true
-    while changed do
-        changed <- false
+        facts[name] <- { f with Direct = f.Direct || scan.Direct
+                                Unknown = f.Unknown || scan.Unknown
+                                Callees = Set.union f.Callees scan.Callees
+                                Elsewhere = f.Elsewhere || scan.Elsewhere }
+    // The least set holding `seed` and every function that names a member.
+    let closure (seed: FrameFacts -> string -> bool) =
+        let found = System.Collections.Generic.HashSet<string>()
         for KeyValue(name, f) in facts do
-            if not (needs.Contains name) && f.Callees |> Set.exists needs.Contains then
-                needs.Add name |> ignore
-                changed <- true
+            if seed f name then found.Add name |> ignore
+        let mutable changed = true
+        while changed do
+            changed <- false
+            for KeyValue(name, f) in facts do
+                if not (found.Contains name) && f.Callees |> Set.exists found.Contains then
+                    found.Add name |> ignore
+                    changed <- true
+        found
+    // Pass 3: least fixpoint of `reaches(f) = forced(f) || unknown(f) ||
+    // direct(f) || exists g in callees(f). reaches(g)`: a panic is reachable
+    // while f runs. A function that only recurses into itself does not force
+    // its own frame.
+    let reaches = closure (fun f _ -> f.Forced || f.Unknown || f.Direct)
+    // The functions under which a recursion may run. A stack overflow reports
+    // the innermost frame the shadow stack holds (blade_runtime.hpp, BL8017),
+    // so a body that may be that frame keeps it on the way in.
+    let recurses = closure (fun f name -> f.Callees.Contains name)
+    // A LAZY body: every panic it reaches is a failure site of its own text,
+    // run by the thread that runs the body, while the body runs.
+    let isLazy (name: string) =
+        match facts.TryGetValue name with
+        | true, f ->
+            f.Direct && not f.Forced && not f.Unknown && not f.Elsewhere
+            && not (recurses.Contains name) && not (f.Callees |> Set.exists reaches.Contains)
+        | _ -> false
     // Pass 4: rewrite.
     buckets
     |> List.map (fun bucket ->
-        bucket |> List.choose (fun line ->
+        let out = ResizeArray<string>()
+        // the frame the failure sites of the body being written push
+        let mutable atSites : string option = None
+        for line in bucket do
             let t = line.TrimStart()
             if t.StartsWith frameMarkBegin then
+                atSites <- None
                 let parts = t.Split([|' '|], 4)
-                if parts.Length = 4 && parts[2] <> "N" && needs.Contains (parts[1]) then
-                    Some (line.Substring(0, line.Length - t.Length) + parts[3])
-                else None
-            elif t.StartsWith frameMarkEnd then None
-            else Some line))
+                if parts.Length = 4 && parts[2] <> "N" && reaches.Contains (parts[1]) then
+                    match (if isLazy (parts[1]) then frameNameLiteral (parts[3]) else None) with
+                    | Some name -> atSites <- Some name
+                    | None -> out.Add (line.Substring(0, line.Length - t.Length) + parts[3])
+            elif t.StartsWith frameMarkEnd then atSites <- None
+            else
+                match atSites with
+                | Some name -> out.Add (pushFrameAtFailureSites name line)
+                | None -> out.Add line
+        List.ofSeq out)
 
 /// Does the emitted text spell the identifier `name`?
 let private spellsIdentifier (name: string) (text: string) : bool =

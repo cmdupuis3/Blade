@@ -57,10 +57,11 @@ compared between the two programs only.
 
   These runs used the earlier search rule; the present one takes the same time within 2%
   (Blade, 1 thread). Compile with a print list, as `check.py` does: printing every array
-  adds about 1.4 s. Four compiler fixes made since cut the time on 1 thread. The first three:
+  adds about 1.4 s. Five compiler fixes made since cut the time on 1 thread. The first three:
   2.81 to 1.54 s. The fourth, in a later session with the machine running slower: 2.03 to
-  1.47 s by the program's own clock, Fortran 0.38 s. Blade is then about 4 times slower. The
-  last section says where the time goes.
+  1.47 s by the program's own clock, Fortran 0.38 s. The fifth, with the machine back at its
+  earlier speed: 1.11 to 0.97 s, Fortran 0.33 s. Blade is then about 3 times slower. The last
+  section says where the time goes.
 - **The noise fit can stop at the wrong solution**, in both programs. Each candidate is
   pulled toward a random one of the best 6. On 200 synthetic stars with two seeds each, 9 of
   400 fits ended more than 3 below the best known log likelihood; pulling toward the single
@@ -88,7 +89,8 @@ In the noise fit: the scan takes Fortran 3 ms. The fit alone (earlier search rul
 medians of 9 interleaved runs, 25 Dec 2026, after three compiler fixes made that day (gaps G1152
 to G1154; before them 2.2 s). Each row removes one more thing from the generated C++ by hand; the
 answer agrees to 13 digits throughout. What a row saves depends on the order. The second row has
-since been built into the compiler (G1155), so Blade now starts from there.
+since been built into the compiler (G1155), and most of the fourth (G1157: the functions that
+fail only at their own checks keep no record, 1.13 to 0.95 s), so Blade now starts near there.
 
 | | Time |
 |---|---:|

@@ -231,9 +231,10 @@ let runDiagnosticsCoreTests () : BlockResult =
 
     // -- panic containment (shadow-frame elision tripwire) ------------------
     // `blade_rt::panic` is the ONLY reader of the BLADE_FRAME shadow stack, and
-    // `blade_rt::Scope` its only writer, so codegen is free to omit the frame
-    // from an emitted body it can prove never panics (CodeGen's
-    // resolveShadowFrames). That proof is TEXTUAL: it inspects the calls the
+    // `blade_rt::Scope` its only writer on the way in (`panic_in` pushes the
+    // frame of a body that fails only at its own sites, at the site), so codegen
+    // is free to omit the frame from an emitted body it can prove never panics
+    // (CodeGen's resolveShadowFrames). That proof is TEXTUAL: it inspects the calls the
     // emitted body makes, and is blind to the inline and template runtime code
     // a call-free body still executes anyway — Array::operator[] in
     // nested_array_types.hpp, the nested-array and orbit/wreath utilities, the

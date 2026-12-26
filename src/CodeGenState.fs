@@ -3103,6 +3103,12 @@ let private reservedIn (section: string) (s: string) : bool =
     | Some h -> h.Contains s
     | None -> false
 
+/// Is `s` a name of nested_array_utilities, which the runtime hoists with a
+/// using-directive? No value, callable, type or constructor of the program is
+/// spelled so (valueSpellingReserved moves it), so in emitted C++ an
+/// unqualified `s(` that is no member access calls the runtime's function.
+let isHoistedRuntimeName (s: string) : bool = reservedIn "runtimeNamespaceNames" s
+
 /// Names the emitter itself writes UNQUALIFIED into every scope it emits user
 /// names into (the print pass's `cout << .. << endl`, the `^` operator's
 /// `pow(..)`), and the prefixes of its runtime entry points and scaffolding
