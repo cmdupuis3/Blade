@@ -391,8 +391,9 @@ let private sliceWriteRk4Emission () =
         let stepCalls = System.Text.RegularExpressions.Regex.Matches(body, @"\bstep\(").Count
         let rowDeallocs = System.Text.RegularExpressions.Regex.Matches(body, @"deallocate<typename promote<double, 1>").Count
         // (row n's slot: `n`, or `n % R` when rec-fold-ring rings the
-        // trajectory -- its only consumer is the fused row fold)
-        let rowStore = System.Text.RegularExpressions.Regex.IsMatch(body, @"__v\d+\[(__kv\d+|\(static_cast<int64_t>\(__kv\d+\) % \d+LL?\))\]\[__kv\d+\] = __v\d+;")
+        // trajectory -- its only consumer is the fused row fold; n is never
+        // negative, so the remainder is the unsigned one, sign-free-division v1)
+        let rowStore = System.Text.RegularExpressions.Regex.IsMatch(body, @"__v\d+\[(__kv\d+|static_cast<int64_t>\(static_cast<uint64_t>\(static_cast<int64_t>\(__kv\d+\)\) % \d+ULL\))\]\[__kv\d+\] = __v\d+;")
         if start >= 0 && stepCalls = 0 && rowDeallocs = 0 && rowStore then
             resultLine Pass name "kernel: no step call, no rank-1 temporary freed, cells stored straight into the trajectory row"
             true
@@ -986,7 +987,7 @@ let private scalarPreReadCases () : bool list =
 
 /// The flagship case's EMISSION, both ways: windowed, the C++ allocates the
 /// 2-row ring (extents { 2, 2, 2 }) and no 200-row buffer, and indexes it
-/// `% 2LL`; with BLADE_REC_WINDOW=0 the 200-row buffer is back and the
+/// `% 2ULL` (a step number is never negative: sign-free-division v1); with BLADE_REC_WINDOW=0 the 200-row buffer is back and the
 /// decision says why.
 let private recWindowEmission () : bool list =
     let path = System.IO.Path.Combine("tests", "corpus", "recursive-arrays", "033_ring_rk4_block_local_final_read.blade")
@@ -999,9 +1000,9 @@ let private recWindowEmission () : bool list =
         match cppOfSource name src with
         | Error e -> resultLine Fail name e; false
         | Ok cpp ->
-            let ring = cpp.Contains "_extents[3] = { 2, 2, 2 }" && cpp.Contains "% 2LL)"
+            let ring = cpp.Contains "_extents[3] = { 2, 2, 2 }" && cpp.Contains "% 2ULL)"
             let full = cpp.Contains "{ 200, 2, 2 }"
-            if ring && not full then resultLine Pass name "ring extents { 2, 2, 2 }, `% 2LL` subscripts, no { 200, 2, 2 } allocation"; true
+            if ring && not full then resultLine Pass name "ring extents { 2, 2, 2 }, `% 2ULL` subscripts, no { 200, 2, 2 } allocation"; true
             else resultLine Fail name $"ring={ring} full200={full}"; false
     let off =
         let name = "rec_window_emission_gate_off: BLADE_REC_WINDOW=0 keeps the 200-row buffer and records why"
@@ -1131,9 +1132,9 @@ let private recFoldEmission () : bool list =
         match cppOfSource name src46 with
         | Error e -> resultLine Fail name e; false
         | Ok cpp ->
-            let ring = cpp.Contains "_extents[1] = { 2 }" && cpp.Contains "% 2LL)"
+            let ring = cpp.Contains "_extents[1] = { 2 }" && cpp.Contains "% 2ULL)"
             let full = cpp.Contains "{ 1001 }"
-            if ring && not full then resultLine Pass name "ring extents { 2 }, `% 2LL` subscripts, no { 1001 } allocation"; true
+            if ring && not full then resultLine Pass name "ring extents { 2 }, `% 2ULL` subscripts, no { 1001 } allocation"; true
             else resultLine Fail name $"ring={ring} full1001={full}"; false
     // DEFAULT ON since round 4 wave 6 (gap G94): an explicit `0` / `off`
     // keeps the full trajectory and records the disabled decline (the
@@ -8567,9 +8568,11 @@ let private nestBoundAndCounterCases () : bool list =
       // sign-free-division v1: proved by the index set; a dividend that may be negative stays signed
       ("sign_free_remainder_of_an_index", body "(Int64(i) * 7919 + 13) % 1024",
        [ @"static_cast<int64_t>\(static_cast<uint64_t>\(.*7919LL\).* % 1024ULL\)" ], [ @" % 1024LL" ])
-      ("sign_free_declines_a_dividend_below_zero", body "(Int64(i) - 7919) % 1024",
+      // (from -7919 up; its slope wraps too often for wrap-split, which would leave no division to test)
+      ("sign_free_declines_a_dividend_below_zero", body "(Int64(i) * 7919 - 7919) % 1024",
        [ @" % 1024LL" ], [ @" % 1024ULL" ])
-      ("sign_free_declines_a_product_that_may_wrap", body "(Int64(i) * 9007199254740993) % 1024",
+      // (2^54 + 1: the product passes 2^63 at i = 512, below the 1003 cells)
+      ("sign_free_declines_a_product_that_may_wrap", body "(Int64(i) * 18014398509481985) % 1024",
        [ @" % 1024LL" ], [ @" % 1024ULL" ])
       ("nest_bound_of_a_triangle_is_the_array's_own",
        arrays + "let r = method_for(u, u) <@> lambda(a, b) where comm(a, b) -> a * b |> compute\n",
@@ -8593,8 +8596,20 @@ let private nestBoundAndCounterCases () : bool list =
        [ @"const size_t (__lb\d+_0) = g\.extents\[0\];\s*" + header 0 @"\1"; @"const size_t (__lb\d+_0) = c\.extents\[0\];\s*" + header 0 @"\1" ],
        [ @"__i0 < \w+\.extents" ])
       ("copy_nests_read_their_bounds_once",
-       arrays + "let o = u [+] v |> compute\nlet t = transpose(o, [1, 0])\nlet s = stack(u, u)\nlet j = join(u, v, 0)\n",
-       [ @"__lb\d+_1 = o\.extents\[1\];\s*for \(size_t __tt_0" ], [ @"for \(size_t __(tt|sks|jnj)\w* = 0; \w+ < \w+\.extents" ])
+       arrays + "let o = method_for(u, v, u) <@> lambda(a, b, c) -> a * 100 + b * 10 + c |> compute\nlet t = transpose(o, [0, 1])\nlet s = stack(u, u)\nlet j = join(u, v, 0)\n",
+       [ @"const size_t (__lb\d+)_0 = o\.extents\[0\];\s*const size_t \1_1 = o\.extents\[1\];\s*const size_t \1_2 = o\.extents\[2\];\s*"
+         + @"for \(size_t __tt_0 = 0; __tt_0 < \1_0; __tt_0\+\+\) \{\s*for \(size_t __tt_1 = 0; __tt_1 < \1_1; __tt_1\+\+\) \{\s*for \(size_t __tt_2 = 0; __tt_2 < \1_2;" ],
+       [ @"for \(size_t __(tt|sks|jnj)\w* = 0; \w+ < \w+\.extents"; "__tdst" ])
+      // a matrix is copied by destination rows, its bounds read once above the copy (values: index-types/7904)
+      ("matrix_transpose_by_destination_rows_reads_its_bounds_once",
+       arrays + "let o = u [+] v |> compute\nlet t = transpose(o, [1, 0])\n",
+       [ @"const size_t (__lb\d+)_0 = o\.extents\[0\];\s*const size_t \1_1 = o\.extents\[1\];\s*if \(\1_0 > 0 && \1_1 > 0\) \{"
+         + @"[^{}]*for \(size_t __tlo = 0; __tlo < \1_0; __tlo \+= 256\) \{[^{}]*for \(size_t __tt_1 = 0; __tt_1 < \1_1; __tt_1\+\+\) \{\s*"
+         + @"BLADE_IVDEP\s*for \(size_t __tt_0 = __tlo; __tt_0 < __thi; __tt_0\+\+\) __tdst\[__tt_1 \* \1_0 \+ __tt_0\] = __tsrc\[__tt_0 \* \1_1 \+ __tt_1\];" ],
+       [ @"for \(size_t __t\w+ = \w+; \w+ < \w+\.extents"; @"[^_]t\[__tt_1\]\[__tt_0\]" ])
+      ("transpose_of_few_rows_keeps_its_nest",
+       "let o = method_for(range<Idx<7>>, range<Idx<11>>) <@> lambda(i, j) -> Int64(i) * 11 + Int64(j) |> compute\nlet t = transpose(o, [1, 0])\n",
+       [ @"for \(size_t __tt_0 = 0; __tt_0 < 7; __tt_0\+\+\) \{\s*for \(size_t __tt_1 = 0; __tt_1 < 11; __tt_1\+\+\) \{\s*t\[__tt_1\]\[__tt_0\] = o\[__tt_0\]\[__tt_1\];" ], [ "__tdst" ])
       ("object_loop_of_a_writing_function_keeps_the_read",
        arrays + "let mut n: Array<Int64 like Idx<1>> = [0]\nfunction tick(x: Int64) -> Int64 = {\n    n(0) = n(0) + 1\n    x * 2\n}\nlet r = object_for(tick) <@> u |> compute\n",
        [ header 0 @"u\.extents\[0\]" ], [ @"__lb\d" ])
