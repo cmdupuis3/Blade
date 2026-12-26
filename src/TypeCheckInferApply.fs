@@ -60,7 +60,7 @@ type ApplyGroups =
 // ---------------------------------------------------------------------------
 // RELATIVE ACTION (docs/plans/plan-identity-transpose-compute.md, "What to
 // implement in Blade" step 2, first slice; formalism 8.3 "Relative views";
-// proofs/BladeRelativeAction.v `relative_sound`, `derive_exchange`,
+// proof link relative-action: `relative_sound`, `derive_exchange`,
 // `triangle_read`; rule `relative-action v1`)
 //
 // `method_for(Q, -Q) <@> k` reads ONE stable array through two views that
@@ -292,7 +292,8 @@ let private relativePairLaw (env: TypeEnv) (cl: StructuralChain) (cr: Structural
                     "below a sum stand only the two stored cells and literals (no product a build could fuse inside the kernel), no association is moved and every divisor is a non-zero literal: evaluated as written, the stored cell is the mirrored cell's own value"
                     "the kernel cannot fail and writes nothing: the pairs and the diagonal a strict triangle skips are not observable"
                     "one storage and iteration group (AntisymIdx: a swapped read is negated); the operands stay two arrays, each read by position"
-                    stable ])
+                    stable
+                    Blade.ProofLinks.evidence "float-pair-law" ])
         | _ -> None
     let notRealOdd = "it is not a kernel of two float cells whose tree is commutative up to the operand order of `+` and `*`, jointly sign-odd and zero on the diagonal (`+ - *`, unary minus, `abs`, `/` by a non-zero literal; below a `+` or `-` only the two cells of a STORED array, literals, and sums, negations and `abs` of them, so that no build fuses a product into a sum: the law an antisymmetric result over floats is stored on)"
     // A literal block qualifies for the float law alone, never an exact law.
@@ -309,8 +310,10 @@ let private relativePairLaw (env: TypeEnv) (cl: StructuralChain) (cr: Structural
               $"`comm({a.Name}, {b.Name})` is exact and the kernel is exactly jointly sign-even, k(-{a.Name}, -{b.Name}) = k({a.Name}, {b.Name}): the result is symmetric bit for bit"
               "the kernel cannot fail and writes nothing: the pairs a packed result skips are not observable"
               "one storage and iteration group; the operands stay two arrays, each read by position"
-              stable ])
+              stable
+              Blade.ProofLinks.evidence "relative-action" ])
     | Blade.Deduce.SOdd when elementsAre [ ETInt32; ETInt64 ] ->
+        // (wrapping arithmetic keeps the law: proof link wrapping-triangle)
         if not ofCells then
             Error $"{odd}, and the diagonal is proved the stored zero for a kernel of two cells only (this one takes rows)"
         elif not (Blade.Deduce.exactDiagonalZero env.Shared.Subst.Resolve typeOfVar a.VarId b.VarId body) then
@@ -322,7 +325,8 @@ let private relativePairLaw (env: TypeEnv) (cl: StructuralChain) (cr: Structural
                   "the diagonal k(x, -x) is the zero polynomial: the strict triangle reads it as the stored 0"
                   "the kernel cannot fail and writes nothing: the pairs and the diagonal a strict triangle skips are not observable"
                   "one storage and iteration group (AntisymIdx: a swapped read is negated); the operands stay two arrays, each read by position"
-                  stable ])
+                  stable
+                  Blade.ProofLinks.evidence "relative-action" ])
     | Blade.Deduce.SOdd | Blade.Deduce.SUnknown as sign ->
         match realAntisymmetric () with
         | Some law -> Ok law
@@ -434,7 +438,7 @@ let internal privateMirrorRule = Blade.OptimizePrivateMirror.privateMirrorRule
 ///     and the pair space has a pair below its diagonal (an outer axis known
 ///     to hold one row saves nothing).
 /// The triangle itself is written in forward packed order by the packed nest
-/// every same-array pair space has (proofs/BladeStructuralAB.v `b_forward`),
+/// every same-array pair space has (proof link private-mirror: `b_forward`),
 /// and the dense layout is produced by the existing compact-to-dense
 /// conversion, whose mirrored half is a gather: the one stream that is not
 /// forward, admitted as the language's own conversion and paid for under
@@ -1999,7 +2003,7 @@ and buildApplySymmetry (env: TypeEnv) (applyOps: ApplyOperands) (sDimsPerArray: 
     // (docs/formalism.md 8.3), so this pair licenses nothing and the result
     // is stored dense in operand order -- correct, and exactly what the
     // reader's `K(i, j, k)` means. The by-name quotient would be the optimal
-    // count (proofs/BladeAttain.v `aba_orbit_count_forced`: n*C(n+1,2) cells
+    // count (proof link aba-orbit-count, `aba_orbit_count_forced`: n*C(n+1,2) cells
     // against n^3) and the user can have it by making the repeats adjacent;
     // until 2026-10-12 the compiler took it silently and typed the result in
     // the regrouped axis order, so source-order subscripts read the wrong

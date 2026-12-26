@@ -6522,7 +6522,7 @@ let private writeRulesNoteCalls (withExtents: IRExpr -> IRExpr list) (funcs: Map
 // ---- the storage walk ------------------------------------------------------
 /// The tables and modes the storage walk reads, built once per run of the
 /// write rules (refuseDeferredWritesAndUnorderedIfs).
-type private StorageWalk =
+type internal StorageWalk =
     { Lets: System.Collections.Generic.Dictionary<IRId, IRExpr>
       MutableLets: Set<IRId>
       BindingById: Map<IRId, IRBinding>
@@ -6993,7 +6993,7 @@ let private swStorageOfCapture (w: StorageWalk) (fuel: int) (owner: IRCallable o
 // ---- the write judgment ------------------------------------------------------
 /// The capture rule's, the reaching definitions' and the write fixpoint's
 /// tables, built once per run of the write rules.
-type private WriteJudgment =
+type internal WriteJudgment =
     { Walk: StorageWalk
       Funcs: Map<IRId, IRCallable>
       Origins: Map<IRId, IRId>
@@ -7354,7 +7354,7 @@ let private writeNodeSpan (declSpan: Blade.Ast.Span) (n: IRExpr) : Blade.Ast.Spa
     | IRAssignAt (_, _, loc) | IRAppAt (_, _, _, loc) when loc.Span.StartLine > 0 -> loc.Span
     | _ -> declSpan
 // THE WRITE FIXPOINT: every site, until no judged or written binder is added.
-let private wjRunFixpoint (wj: WriteJudgment) (sites: (Blade.Ast.Span * IRCallable option * IRExpr) list) =
+let internal wjRunFixpoint (wj: WriteJudgment) (sites: (Blade.Ast.Span * IRCallable option * IRExpr) list) =
     while wj.Changed.Value do
         wj.Changed.Value <- false
         // (the expressions types carry too: a store inside a range bound is a
@@ -7440,7 +7440,9 @@ let private wjRefuseDeferredWrites (wj: WriteJudgment) =
                     (Blade.Diagnostics.mkError "BL4005" Blade.Diagnostics.PhConstraints (wj.WriteSite[id])
                         ($"a write through {what}, a deferred computation: a map is evaluated where it is read and fused into the folds over it (formalism 10.2), so it has no storage of its own to write -- the write would leave its folds, its prints and its aliases disagreeing. Materialize it first: {remedy} (for a writable copy, `let mut c = <it> |> compute`) and write that.")))
 
-// ---- THE BORROW (the user's decision of 2026-11-23; formalism 10.2) ---------
+// ---- THE BORROW (the user's decision of 2026-11-23; formalism 10.2;
+// proof link deferred-borrow, whose model `blade test proof-bridge` compares
+// with the walk: what it calls is `internal`, not `private`) ------------------
 // Binding an UNCOMPUTED array value (a map, a co-iteration, a guard / choice,
 // a bound application, a deferred tuple of them, their aliases, a value built
 // over another uncomputed value) over storage `x` makes `x` read-only until
@@ -7483,7 +7485,7 @@ let private wjRefuseDeferredWrites (wj: WriteJudgment) =
 //               use. A form whose evaluation the walk does not model fails
 //               closed: its children are walked in order and a callable it
 //               names is run per cell.
-let private borrowUnknownRoot : IRId = System.Int32.MinValue + 7
+let internal borrowUnknownRoot : IRId = System.Int32.MinValue + 7
 let rec private borrowHoldsArray (t: IRType) =
     match t with
     | Tagged inner -> borrowHoldsArray inner
@@ -7497,11 +7499,11 @@ let private borrowIsFnType (t: IRType) = match stripUnits t with FuncElem _ -> t
 /// looked for in the kernel only when the write is refused (`Store`, G305: given
 /// the binders written, the span of the assignment or call that writes them).
 [<ReferenceEquality>]
-type private BorrowSite =
+type internal BorrowSite =
     { Span: Blade.Ast.Span
       Store: Set<IRId> -> Blade.Ast.Span option }
 
-type private BorrowHit =
+type internal BorrowHit =
     { Borrower: IRId
       // the site's own span: what identifies the write among the hits
       WriteSpan: Blade.Ast.Span
@@ -7516,12 +7518,12 @@ type private BorrowHit =
 
 /// The walk's state: the borrowers bound so far (every one, inside a callable
 /// body) and the dirty ones, with the write that dirtied each.
-type private BorrowState =
+type internal BorrowState =
     { AllLive: bool
       Live: Set<IRId>
       Dirty: Map<IRId, BorrowSite * Set<IRId> * string> }
 
-type private BorrowCtx =
+type internal BorrowCtx =
     { Wj: WriteJudgment
       Borrowers: Set<IRId>
       Deferred: Set<IRId>
@@ -7755,8 +7757,8 @@ let private borrowUseBy (printer: IRId option) (ctx: BorrowCtx) (s: BorrowState)
                 if ctx.HitKeys.Add((b, site.Span)) then
                     ctx.Hits.Add { Borrower = b; WriteSpan = site.Span; Site = site; Written = ids; WriteKind = kind; UseSpan = useSpan; Printer = printer }
             | None -> ()
-let private borrowUse (ctx: BorrowCtx) (s: BorrowState) (ms: Set<IRId>) (useSpan: Blade.Ast.Span) = borrowUseBy None ctx s ms useSpan
-let private borrowWrite (ctx: BorrowCtx) (s: BorrowState) (ids: Set<IRId>) (site: BorrowSite) (kind: string) : BorrowState =
+let internal borrowUse (ctx: BorrowCtx) (s: BorrowState) (ms: Set<IRId>) (useSpan: Blade.Ast.Span) = borrowUseBy None ctx s ms useSpan
+let internal borrowWrite (ctx: BorrowCtx) (s: BorrowState) (ids: Set<IRId>) (site: BorrowSite) (kind: string) : BorrowState =
     if ids.IsEmpty then s
     else
         let affected =
@@ -7773,9 +7775,9 @@ let private borrowWrite (ctx: BorrowCtx) (s: BorrowState) (ids: Set<IRId>) (site
                 let reads = match ctx.Reads.TryGetValue b with | true, r -> r | _ -> Set.empty
                 { st with Dirty = st.Dirty.Add(b, (site, Set.intersect ids reads, kind)) }
             else st) s
-let private borrowBind (s: BorrowState) (b: IRId) =
+let internal borrowBind (s: BorrowState) (b: IRId) =
     { s with Live = s.Live.Add b; Dirty = s.Dirty.Remove b }
-let private borrowJoin (a: BorrowState) (b: BorrowState) =
+let internal borrowJoin (a: BorrowState) (b: BorrowState) =
     { AllLive = a.AllLive || b.AllLive
       Live = Set.union a.Live b.Live
       Dirty = b.Dirty |> Map.fold (fun (acc: Map<_, _>) k v -> if acc.ContainsKey k then acc else acc.Add(k, v)) a.Dirty }
@@ -8110,7 +8112,7 @@ let private borrowUnprovedDetachedSites (deferred: Set<IRId>) (modules: IRModule
 // -- the write rules' sites already hold it)
 // (judgeBorrows below is the entry: it decides first whether there is anything
 // to judge, so a program that writes nothing never runs -- nor compiles -- this)
-let private judgeBorrowsTables (part: string -> unit) (splices: SpliceTable) (printing: unit -> Set<IRId>) (wj: WriteJudgment) (modules: IRModule list) (allFuncs: IRCallable list) (bodySpans: (IRCallable * Blade.Ast.Span) list) (deferred: Set<IRId>) : BorrowHit list =
+let internal judgeBorrowsTables (part: string -> unit) (splices: SpliceTable) (printing: unit -> Set<IRId>) (wj: WriteJudgment) (modules: IRModule list) (allFuncs: IRCallable list) (bodySpans: (IRCallable * Blade.Ast.Span) list) (deferred: Set<IRId>) : BorrowHit list =
     let w = wj.Walk
     let funcs = wj.Funcs
     let typeOfBinder (id: IRId) =
@@ -8441,7 +8443,7 @@ let borrowSessionMessage (storage: string) (borrower: string) (p: BorrowSessionP
 
 // ---- if values over computed arrays -----------------------------------------
 /// What the rule on `if` values reads, built once per run of the write rules.
-type private IfRuleCtx =
+type internal IfRuleCtx =
     { Funcs: Map<IRId, IRCallable>
       Lets: System.Collections.Generic.Dictionary<IRId, IRExpr>
       Deferred: Set<IRId>
@@ -8952,7 +8954,7 @@ let private refuseUnorderedIfValues (ctx: IfRuleCtx) (modules: IRModule list) (a
 // its candidates, fail closed), so a map only callables read is used up to its
 // last executed use, not to the end of the program. Closed over the alias
 // classes. It never reads --print / BLADE_PRINT (a run-time selection).
-let private borrowPrintingClasses (ctx: IfRuleCtx) (allBindings: IRBinding list) : Set<IRId> =
+let internal borrowPrintingClasses (ctx: IfRuleCtx) (allBindings: IRBinding list) : Set<IRId> =
     let forced = System.Collections.Generic.HashSet<IRId>()
     // MATERIALIZED without being stored under its own name: a `g |> compute`
     // copy and a value-tuple member evaluate g's producer, and every lane forces
@@ -9015,7 +9017,7 @@ let private borrowPrintingClasses (ctx: IfRuleCtx) (allBindings: IRBinding list)
     classes
 /// The tables the write rules read, built once per program state: the write judgment with its storage walk, not yet
 /// run (wjRunFixpoint), and what the rules around it share.
-type private WriteRulesSetup =
+type internal WriteRulesSetup =
     { Judgment: WriteJudgment
       Funcs: Map<IRId, IRCallable>
       Lets: System.Collections.Generic.Dictionary<IRId, IRExpr>
@@ -9029,7 +9031,7 @@ type private WriteRulesSetup =
       FuncSpan: IRCallable -> Blade.Ast.Span
       SidePayloads: (IRBinding * IRExpr) list
       Sites: (Blade.Ast.Span * IRCallable option * IRExpr) list }
-let private writeRulesSetup (builder: IRBuilder) (part: string -> unit) (modules: IRModule list) : WriteRulesSetup =
+let internal writeRulesSetup (builder: IRBuilder) (part: string -> unit) (modules: IRModule list) : WriteRulesSetup =
     let (funcs, lets, mutableLets, _chaseAlias, resolve, _facts) = programWriteContext modules
     let allBindings = modules |> List.collect _.Bindings
     // a root with the expressions its types carry, computed once per root (R12's

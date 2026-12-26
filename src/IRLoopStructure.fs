@@ -233,7 +233,7 @@ let rawAxisGroups
         // subscript `K(i, j, k)` reads f(A_i, A_j, B_k) instead of
         // f(A_i, B_j, A_k) (and runs off the pool when the extents differ).
         // The by-name quotient is the OPTIMAL count
-        // (proofs/BladeAttain.v aba_orbit_count_forced); presenting it in
+        // (proof link aba-orbit-count, `aba_orbit_count_forced`); presenting it in
         // source axis order needs a position-permuted layout the compiler does
         // not have. Until it does, a non-adjacent pair stays dense and the
         // apply seam advises the reorder (BL4010, TypeCheckInfer).
@@ -568,7 +568,7 @@ type WreathTieVerdict =
 ///      (`wreathArgContribution`).
 ///   4. A DECLARED clause spans all positions (`commGroups`, comm union
 ///      anticomm); sign is '-' iff `antisymGroups` also spans all. A
-///      repeated argument alone gets only `(r!)^k` (BladeWreath.v);
+///      repeated argument alone gets only `(r!)^k` (proof link wreath-repeat);
 ///      commutativity buys the extra factor (`noncomm_r3_loses_the_swap`).
 ///   5. The kernel contributes no T-dimensions and consumes no inner
 ///      dimension (`classifyOutputStorage` refuses that combination anyway).

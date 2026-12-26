@@ -25,8 +25,15 @@ Lean and Mathlib are pinned in `lean-toolchain` and `lakefile.toml` (v4.37.1). D
 | `dropped` | not carried over; the note says why (a helper Lean does not need, a duplicate) | empty |
 | `todo` | not ported; the Rocq proof is the only one | empty |
 
-`python3 scripts/inventory.py` rebuilds the rows from the `.v` files and keeps the statuses;
-`--check` fails when a ledger is out of step; `--summary` prints the counts.
+The audit script keeps the ledgers in step with the `.v` files:
+
+    lake env lean --run scripts/Audit.lean --rebuild    # add missing rows, drop stale ones, keep statuses
+    lake env lean --run scripts/Audit.lean --ledgers    # only check that they are in step
+    lake env lean --run scripts/Audit.lean --summary    # counts per file
+
+`compiler-links.tsv` is the compiler's table of citations (`src/ProofLinks.fs`), written by
+`blade test proof-links --write`. When a row becomes `ported` and the compiler cites that
+result, `blade test proof-links` fails until the table names the Lean theorem.
 
 A row says `ported` only when the Lean statement says what the Rocq one says. A change of
 encoding (a list becomes a `Finset`, a `nat` function becomes a `Fin n → ℕ`) is allowed when the
@@ -71,8 +78,11 @@ end Blade.Binomial
 - Computed pins use `decide` or `decide +kernel`. `native_decide` is allowed only where the kernel
   cannot finish; the ledger note of such a row starts with `native:`. Such a proof trusts Lean's
   compiler, and `#print axioms` shows an axiom for it.
-- `python3 scripts/audit.py`, after `lake build`, checks all of this: every `lean_ref` exists,
-  every ported theorem's axioms, no `sorry`, the ledgers in step with the `.v` files.
+- `lake env lean --run scripts/Audit.lean`, after `lake build`, checks all of this: every
+  `lean_ref` exists, every ported theorem's axioms, no `sorry`, the ledgers in step with the
+  `.v` files, and the compiler's links. It exits with 1 on any finding. CI runs it.
+- `blade test proof-bridge` compares the definitions that model the compiler with the compiler
+  (`docs/proofs.md`, "The Lean layer"). Changing such a definition can make it fail.
 - Every other theorem may depend on `propext`, `Classical.choice` and `Quot.sound` and on nothing
   else. The Rocq tower depends on no axiom at all; the Lean layer does not keep that property,
   because Mathlib is classical.

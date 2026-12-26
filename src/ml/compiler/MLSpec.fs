@@ -477,7 +477,7 @@ let symMultisets (n: int) (k: int) : int list list =
 // plethysm to single-row Sym^j(V_l) factors) then pairwise multiplicity-
 // free CG coupling. Every label emits exactly one vector, so the
 // per-(L,P) label count MUST equal `powerSpec PowSym`'s multiplicity
-// (Coq-checked at the sector-summation level, proofs/BladeSymPower.v
+// (Coq-checked at the sector-summation level, proof link sym-copy-splitting,
 // `sym_copy_splitting`; asserted on every `polyLabels` call):
 //
 //  1. COPIES: (l,p,m) -> m copies of (l,p,1), indexed globally, block-major, mult inner (`polyCopies`).

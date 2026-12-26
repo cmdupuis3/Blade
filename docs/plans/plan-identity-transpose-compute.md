@@ -855,23 +855,21 @@ prove safe pool reuse, release or a forward traversal schedule.
 
 ### Implementation comparisons and next work
 
-Run [check-structural-borrows.fsx](../../proofs/check-structural-borrows.fsx)
-as described in the [proof README](../../proofs/README.md). The script
-asks Rocq to check **1,855 comparisons** using the Release build.
-Another **246 prototype checks** bring the total to **2,101**. These
-include 16 proposed detector decisions on eight extracted `IRBinOp` trees,
-169 pairs of words through length two over swap, parity sign and index
-offset, 49 pairs without signs checked on every cell of a 3-by-3 packed
-result, and 12 modular arithmetic tables over five boundary values per
-width. These expectations come from regression cases and independent
-F# evaluation. They do not imply Blade implements those optimizations.
+`blade test proof-bridge` makes these comparisons, with the Lean ports of the models
+([docs/proofs.md](../proofs.md), "The Lean layer"). Until 2026-12 a script made them with
+Rocq. Besides the rows of the table there are prototype checks: 16 proposed detector
+decisions on eight extracted `IRBinOp` trees, 169 pairs of words through length two over
+swap, parity sign and index offset, 49 pairs without signs checked on every cell of a 3-by-3
+packed result, and 12 modular arithmetic tables over five boundary values per width. Their
+expected values come from regression cases and independent F# evaluation. They do not imply
+that Blade implements those optimizations.
 
 | Count | Comparison |
 |---:|---|
 | 64 | All pairs of eight `ArrayIdentity` examples, including nested aliases and tag collisions |
 | 781 | Every word through length three at ranks 2, 3 and 4 over ascending swaps, negation and conjugation. Check the emitted permutation, operations and validation flag. |
 | 63 | Direct calls to `borrowBind`, `borrowWrite`, `borrowUse` and `borrowJoin` on one borrower, three statuses and two known roots plus unknown |
-| 10 | Seven inferred pair types and three reported partitions from `symmetry/161`, `symmetry/163` and an extension of `index-types/563`. The double transpose is compared with `identity_extension` since step 1. |
+| 11 | Seven inferred pair types and four reported partitions of a three-argument call, from `symmetry/161` and an extension of `index-types/563`. The double transpose is compared with `identity_extension` since step 1. |
 | 18 | Inferred pair types of eight view pairs over `index-types/563`, the two calls of `structural-identity/006`, the five calls through named views of `structural-identity/017` and `018` and the three calls through an alias of the root of `021` against `BladeStructuralAB.layoutA`: equal views, cancelling and residual negations, mixed orders of negation and transpose, a written root as distinct versions, a named view as its chain, and a view of an alias before and after a binding names it |
 | 11 | Acceptance or BL4005 for `deferred-borrow` cases 001–004, 006, 007, 016, 017, 047, 050 and 052 |
 | 256 | Direct `loopOperandIdentity` comparisons varying table priority, stale roots, shared parameters, scope, qualifiers, dotted names and dense ascription. Fresh literals are compared up to renaming. |
@@ -882,7 +880,7 @@ F# evaluation. They do not imply Blade implements those optimizations.
 | 8 | The compiler's `relative-action` decision on the eight detector kernels over one stable array and its negation: where it infers `SymIdx`, `detect true` is `Upper`, and where it infers `AntisymIdx`, `StrictUpper` (the product and the sum of squares must pack; the sum must store the strict triangle) |
 | 6 | The compiler's `private-mirror` selection on three row kernels built from `prodsum`, over one stable integer matrix twice and beside its negation, under a declared dense layout: wherever the lowered program holds the private twin, the detector chooses `Upper` for the kernel's scalar analog (the plain fold must be mirrored in both; the declared type is unchanged) |
 | 20 | Arithmetic routes for the four ordered sign pairs under addition, subtraction, multiplication, division and a non-preserving operator. |
-| 3 | Compare simple-class storage actions, scalar mirrors and strictness with the Rocq signatures. |
+| 3 | Compare simple-class storage actions, scalar mirrors and strictness with the model's signatures. |
 | 2 | Real and complex Gram classes. |
 | 28 | Every two-, three- or four-level wreath sign pattern and its map obligation. |
 | 12 | Lower all ordered pairs of symmetric and antisymmetric arrays under addition, subtraction and multiplication. Compare the result index classes to the sign laws. |
@@ -891,7 +889,7 @@ The original CLI cases use hand-written summaries. The IR comparisons
 construct variants from a lowered module and serialize their supported
 forms. They call the judgment directly, including on variants that would
 be rejected. They compare membership and hit presence, without asserting
-diagnostic equivalence. No theorem translates arbitrary F# into Rocq.
+diagnostic equivalence. No theorem translates arbitrary F# into Rocq or Lean.
 
 The next obligations are to translate real IR into a covering effect graph,
 derive scope and nested invariant certificates from the lowered program,

@@ -1113,25 +1113,13 @@ run it with `-Check` to verify the numbers below and the headline in
 - BladeLiteralUses.v (5): A prefix of local signed literals can be resolved
   once. The decision for all reads agrees with full substitution.
 
-### Comparing structural calls and borrow transfers with the compiler
+### Comparing the models with the compiler
 
-Build the tower and run `dotnet build Blade.fsproj -c Release` from the repo
-root. Then run `dotnet fsi --exec proofs/check-structural-borrows.fsx` there,
-optionally passing the path to `coqc` as the last argument. The script calls
-the Release assembly and CLI and checks the observations in a temporary Rocq
-file. It uses private helpers, so changes to their shapes can require a
-harness update. See [the plan](../docs/plans/plan-identity-transpose-compute.md)
-for the finite test domain and the proof boundary. The generated comparisons
-are outside the theorem count.
-
-Run `dotnet fsi --exec proofs/check-view-float.fsx` with the same optional
-`coqc` argument for the view and float checks. This projects typed lambdas
-from the Release assembly, compares all fields of `Deduce.floatPairLaw`
-(including refusals), and checks selected result layouts and generic calls.
-It compares four-argument call partitions from `blade plan` with the
-identity classes of both direct and tuple-expanded applications. Signed
-literal cases exercise repeated reads in the numerator and divisor.
-A mismatch prints the source case and fails the run.
+`blade test proof-bridge` calls the compiler's own functions and has Lean check
+their answers against the ported models: structural calls and views, the borrow
+walk, the never-written proof, the pair laws and the float law. It replaced two
+scripts that wrote Rocq files. See "The Lean layer" in
+[docs/proofs.md](../docs/proofs.md).
 
 ## Outside the tower: conditional on Coq's Reals axioms
 

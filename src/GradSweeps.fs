@@ -1405,7 +1405,7 @@ let rec internal tangentOfExpr (rc: RevCtx) (e: Expr) : Result<Expr, string> =
 /// `where comm(...)` covering all params and every operand is the SAME
 /// rank-1 array, the tangent loop runs over `range<SymIdx<r, N>>` --
 /// canonical cells only, triangular storage, the full r! saving on the
-/// tangent leg. tangent_joint_swap (proofs/BladeJacobian.v) licenses
+/// tangent leg. tangent_joint_swap (proof link tangent-joint-swap) licenses
 /// exactly this: the tangent of a structurally symmetric primal is
 /// invariant under the joint pair swap. The declared-comm gate is
 /// load-bearing (semantic_hypothesis_insufficient refutes relaxing it),

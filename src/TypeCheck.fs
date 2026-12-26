@@ -2033,8 +2033,9 @@ let private namersAcrossImports (modules: Map<string, NeverWrittenModule>) (me: 
 /// through parameters are conservatively writing, like unresolved calls in
 /// the IR proof. Other writing definitions propagate through named references.
 /// Builtins are assumed to write
-/// nothing (no builtin takes a `mut` argument).
-let private storedAliasWriteProof (modul: ModuleDecl) (programModules: ModuleDecl list) (isPlainData: string -> string -> bool)
+/// nothing (no builtin takes a `mut` argument). For one module without imports the
+/// closure is modelled (proof link stored-alias); the crossing of imports is not.
+let internal storedAliasWriteProof (modul: ModuleDecl) (programModules: ModuleDecl list) (isPlainData: string -> string -> bool)
                                   (isNumber: string -> string -> bool)
                                   (importedElsewhere: string option)
                                   : string -> bool -> string list -> Result<string, string> =

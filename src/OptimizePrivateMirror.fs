@@ -10,7 +10,7 @@ open Blade.OptimizeGates
 // ---------------------------------------------------------------------------
 // THE PRIVATE MIRROR (docs/plans/plan-identity-transpose-compute.md, "What to
 // implement in Blade" steps 3 to 5, option B; formalism 8.3 "Private
-// mirrors"; proofs/BladeStructuralAB.v `b_forward`, `b_exact`, `b_context`)
+// mirrors"; proof link private-mirror: `b_forward`, `b_exact`, `b_context`)
 //
 // A declared DENSE layout fixes the layout AND the elaboration of the value
 // it annotates: `let G: Array<Float64 like I, I> = method_for(Q, Q) <@> k |>
@@ -279,7 +279,7 @@ let selectModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule =
             else
                 (match twinOf callableOf info with
                  | Ok twin ->
-                     record owner info Blade.Effects.Applied (descriptor info)
+                     record owner info Blade.Effects.Applied (descriptor info @ [ Blade.ProofLinks.evidence "private-mirror" ])
                      IRDecompact (IRCompute (IRApplyCombinator twin), 0)
                  | Error why ->
                      record owner info (Blade.Effects.Declined why) asDeclared

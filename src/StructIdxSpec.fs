@@ -39,7 +39,7 @@
 ///   ROUTE 1, FLAT FILTER: odometer over the whole box in lex order,
 ///   keeping the cells whose conjunct conjunction is true. Every box cell
 ///   is visited; the predicate is the only thing consulted.
-///   ROUTE 2, ARROW HEADS (the `ck` arrow of BladeCompound.v:50-66 read as
+///   ROUTE 2, ARROW HEADS (the `ck` arrow of proof link compound-arrow-heads read as
 ///   an algorithm): extend a PREFIX one field at a time, and keep a prefix
 ///   only if it HAS A COMPLETION (`has_completion` / `ck_heads`) -- some
 ///   assignment of the remaining fields making the full cell satisfy the
@@ -215,7 +215,7 @@ let private routeFlat
 // ROUTE 2 -- the ck arrow: prefix extension filtered by has_completion
 
 /// `has_completion prefix` -- does SOME assignment of the remaining fields
-/// complete this prefix to a solution? BladeCompound.v:50-66's
+/// complete this prefix to a solution? The model's
 /// satisfiability-filtered arrow head test, and the whole reason route 2 is
 /// a different algorithm: it decides membership of a PARTIAL tuple, which
 /// route 1 has no notion of at all. Short-circuits on the first completion
@@ -262,7 +262,7 @@ let private hasCompletion
 /// Lex order is inherited structurally: the level list is kept in the
 /// order prefixes were extended, and each prefix is extended in ascending
 /// value order, so the level list is lex-sorted at every level
-/// (BladeLex.v:119's `enumA_lex_sorted`, inherited by ck at :151). Nothing
+/// (proof link compound-arrow-heads, `enumA_lex_sorted`). Nothing
 /// sorts anything here -- if that inheritance were wrong, the ORDER half
 /// of the certificate is what would catch it.
 let private routeHeads

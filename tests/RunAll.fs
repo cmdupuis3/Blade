@@ -388,6 +388,8 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
     // for real; machine-dependent statuses are not asserted.
     // (Also `blade test doctor`.)
     let doctorBlock = Blade.Tests.DoctorTests.runDoctorTests ()
+    // The compiler's citations of theorems (src/ProofLinks.fs): needs no Lean.
+    let proofLinks = Blade.Tests.ProofBridgeTests.runProofLinksTests ()
     // `blade setup` pure halves: parseArgs + the toolchain-file
     // merge/remove roundtrip through the live reader. (Also `blade test setup`.)
     let setupBlock = Blade.Tests.SetupTests.runSetupTests ()
@@ -628,7 +630,7 @@ let runAllTestsFullWith (extraBlocks: (unit -> Blade.Tests.TestHarness.BlockResu
         [ yield r1; yield r2; yield attrs; yield subst
           yield normalize; yield unify; yield validateArrow; yield displayFrames; yield grRender
           yield shape; yield oracles; yield orbRank; yield treeRank; yield wigner; yield symPower; yield polyOracle; yield lieTables; yield permSpec; yield permOracle; yield structIdxSpec; yield structIdxOracle; yield pointSpec; yield pgOracle; yield cartBridge; yield spans; yield diagCore; yield diagCorpus; yield certSuggest; yield repDiff; yield repCheck; yield repReject; yield alloc; yield interpLengths; yield orbWreath
-          yield ompPragma; yield linalgEmit; yield linalgProbe; yield linalgEmpty; yield buildLines; yield syrkTile; yield foldLanes; yield rowTile; yield blasTier; yield doctorBlock; yield setupBlock; yield factoryFlat; yield closureCapture; yield gatherElision; yield instanceGuards; yield lapackEmit; yield shapeSpec; yield flatPath; yield optimizeLayer; yield! Option.toList cellEpilogue; yield! Option.toList ownedMove; yield pchBlock; yield! Option.toList recStep; yield! Option.toList orbitScatter; yield randMirror; yield accessLayer; yield privateMemoPlan; yield moduleResolve; yield providerDesugar; yield runRecord; yield printForm
+          yield ompPragma; yield linalgEmit; yield linalgProbe; yield linalgEmpty; yield buildLines; yield syrkTile; yield foldLanes; yield rowTile; yield blasTier; yield doctorBlock; yield proofLinks; yield setupBlock; yield factoryFlat; yield closureCapture; yield gatherElision; yield instanceGuards; yield lapackEmit; yield shapeSpec; yield flatPath; yield optimizeLayer; yield! Option.toList cellEpilogue; yield! Option.toList ownedMove; yield pchBlock; yield! Option.toList recStep; yield! Option.toList orbitScatter; yield randMirror; yield accessLayer; yield privateMemoPlan; yield moduleResolve; yield providerDesugar; yield runRecord; yield printForm
           match omp with Some b -> yield b | None -> ()
           match ompReduce with Some b -> yield b | None -> ()
           yield bufType

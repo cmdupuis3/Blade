@@ -6,9 +6,12 @@
 # theorem counts quoted in proofs/README.md and docs/proofs.md and that every
 # .v file is in its manifest.
 #
-# Separate from ci.yml because it needs Rocq and nothing else -- no .NET, no
-# native toolchain -- and runs only when the proofs or their counted
-# documentation change.
+# Also builds the Lean port (proofs/lean), runs its audit, and compares the
+# models with the compiler (`blade test proof-bridge`).
+#
+# Separate from ci.yml because it needs Rocq, or Lean and Mathlib, and runs only
+# when the proofs, their counted documentation or the compiler functions the
+# bridge compares change.
 #
 # The three manifests:
 #   proofs/_CoqProject         the axiom-free tower (counted)
@@ -20,9 +23,10 @@
 # version the Rocq Platform supplies locally. Ubuntu's `coq` package is 8.18
 # and cannot build them.
 #
-# Two jobs, because the image has no PowerShell: `manifests` (Ubuntu, pwsh)
+# Two Rocq jobs, because the image has no PowerShell: `manifests` (Ubuntu, pwsh)
 # checks the counts and generates the Print Assumptions probe; `build` (the
-# Rocq image) compiles everything and checks the probe's answers.
+# Rocq image) compiles everything and checks the probe's answers. `lean` needs
+# neither.
 
 name: Proofs
 
@@ -32,11 +36,35 @@ on:
       - 'proofs/**'
       - 'docs/proofs.md'
       - '.github/workflows/proofs.yml'
+      # what `blade test proof-bridge` calls (its row in tests/TestMap.fs)
+      - 'src/ProofLinks.fs'
+      - 'src/LeanLayer.fs'
+      - 'src/StructuralTransform.fs'
+      - 'src/IRStorage.fs'
+      - 'src/Deduce.fs'
+      - 'src/TypeCheck.fs'
+      - 'src/TypeCheckSupport.fs'
+      - 'src/TypeCheckInferApply.fs'
+      - 'src/OptimizePrivateMirror.fs'
+      - 'src/Lowering.fs'
+      - 'tests/ProofBridgeTests.fs'
   pull_request:
     paths:
       - 'proofs/**'
       - 'docs/proofs.md'
       - '.github/workflows/proofs.yml'
+      # what `blade test proof-bridge` calls (its row in tests/TestMap.fs)
+      - 'src/ProofLinks.fs'
+      - 'src/LeanLayer.fs'
+      - 'src/StructuralTransform.fs'
+      - 'src/IRStorage.fs'
+      - 'src/Deduce.fs'
+      - 'src/TypeCheck.fs'
+      - 'src/TypeCheckSupport.fs'
+      - 'src/TypeCheckInferApply.fs'
+      - 'src/OptimizePrivateMirror.fs'
+      - 'src/Lowering.fs'
+      - 'tests/ProofBridgeTests.fs'
   workflow_dispatch:
 
 jobs:
@@ -148,3 +176,55 @@ jobs:
             echo "rocq c $f"
             rocq c -Q . BladeFloats "$f"
           done
+
+  lean:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # The toolchain itself comes with the first `lake` command, at the version
+      # proofs/lean/lean-toolchain pins.
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      # Our own modules only. Lake compares content hashes, so an older copy is
+      # a start and never a wrong answer. Mathlib's objects come from its own
+      # cache in the next step.
+      - uses: actions/cache@v4
+        with:
+          path: proofs/lean/.lake/build
+          key: blade-proofs-lean-${{ hashFiles('proofs/lean/lean-toolchain', 'proofs/lean/lake-manifest.json') }}-${{ hashFiles('proofs/lean/BladeProofs/**') }}
+          restore-keys: |
+            blade-proofs-lean-${{ hashFiles('proofs/lean/lean-toolchain', 'proofs/lean/lake-manifest.json') }}-
+
+      - name: Mathlib's prebuilt objects
+        working-directory: proofs/lean
+        run: lake exe cache get
+
+      - name: Build the library
+        working-directory: proofs/lean
+        run: lake build
+
+      - name: Audit (ledgers, names, axioms, links)
+        working-directory: proofs/lean
+        run: lake env lean --run scripts/Audit.lean
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build the compiler
+        run: dotnet build Blade.fsproj -c Release
+
+      # A skip would mean that the test did not find the library built above, and
+      # skips do not fail a run, so the summary line is read.
+      - name: Compiler decisions against the models
+        shell: bash
+        run: |
+          set -o pipefail
+          ./bin/Release/net10.0/Blade test proof-bridge | tee "$RUNNER_TEMP/bridge.log"
+          grep -E '^Proof Bridge: [0-9]+ passed, 0 failed, 0 skipped' "$RUNNER_TEMP/bridge.log"

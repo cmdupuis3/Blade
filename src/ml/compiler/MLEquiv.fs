@@ -1172,7 +1172,7 @@ module private Engine =
             | Opaque -> None)
 
     /// The word set as `ElementAction`s: ALL |G| <= 8 elements (word closure
-    /// says the generators would suffice -- proofs/BladeWordClosure.v -- and
+    /// says the generators would suffice -- proof link word-closure -- and
     /// at this size the redundancy is free).
     let pointActions (gn: string) (cert: CertSig) : PX.ElementAction list option =
         let grp = PS.pointGroup gn

@@ -1,4 +1,5 @@
-// The uniform, typed fragment of BladeStructuralCalls and BladeRelativeAction.
+// The uniform, typed fragment of the structural-call and relative-action models
+// (proof link structural-key, proof link relative-action).
 // The caller owns axis legality, identity/version, purity and layout eligibility.
 // A map between operands is never, by itself, permission to change a call.
 module Blade.StructuralTransform
@@ -15,7 +16,8 @@ let classOf = function
     | Negate -> SymAntisymmetric
     | Conjugate -> SymHermitian
 
-/// Plain axes move data. Wreath exchanges require their own per-level fold.
+/// Plain axes move data. Wreath exchanges require their own per-level fold
+/// (proof link storage-mirrors).
 let mirrorOf = function
     | SymSymmetric -> Some Preserve
     | SymAntisymmetric -> Some Negate
@@ -44,7 +46,7 @@ let compose a b =
     { Negated = a.Negated <> b.Negated
       Conjugated = a.Conjugated <> b.Conjugated }
 
-/// Mirrors BladeSharedTransform.dispatch. Reuse leaves all ordinary
+/// Mirrors the model's `dispatch` (proof link sign-routes). Reuse leaves all ordinary
 /// unification and zip checks in place, including joint parity for A +/- A.
 type SignRoute = Reuse | Full | Gather of odd: bool
 
@@ -65,7 +67,8 @@ type TnfOp =
     | TnfNeg
     | TnfConj
 
-/// Innermost operation first. Base component k reads output axis p[k].
+/// Innermost operation first. Base component k reads output axis p[k]
+/// (proof link structural-key).
 /// Fold the uniform action alongside the permutation in one pass.
 let summarize rank ops =
     let p = Array.init rank id
@@ -102,7 +105,8 @@ let private minimalSwaps (p: int[]) : (int * int) list =
                 q[x] <- (if q[x] = a then b elif q[x] = b then a else q[x])
     outerFirst |> Seq.rev |> List.ofSeq
 
-/// Keep the established deterministic swap order and replay the candidate.
+/// Keep the established deterministic swap order and replay the candidate
+/// (proof link transpose-normal-form).
 let normal rank ops =
     let p,a = summarize rank ops
     let swaps = minimalSwaps p |> List.map TnfSwap

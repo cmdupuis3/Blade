@@ -46,7 +46,7 @@ let runDoctorTests () : BlockResult =
     use _d = pinEnv "BLADE_TOOLCHAIN_FILE" (Path.Combine(Path.GetTempPath(), "blade_no_such_toolchain.json"))
 
     let checks = Doctor.collectChecks ()
-    let expectedKeys = ["dotnet"; "stdlib"; "gpp"; "blas"; "lapack"; "netcdf"; "mpi"; "cuda"; "llvm"; "make"; "gfortran"; "git"; "coq"]
+    let expectedKeys = ["dotnet"; "stdlib"; "gpp"; "blas"; "lapack"; "netcdf"; "mpi"; "cuda"; "llvm"; "make"; "gfortran"; "git"; "coq"; "lean"]
     check "row set and order stable"
         ((checks |> List.map (_.Key)) = expectedKeys)
         ($"{checks.Length} rows")
@@ -65,6 +65,14 @@ let runDoctorTests () : BlockResult =
     check "stdlib row leads with a root that exists on disk"
         (stdlibRow.Status <> Doctor.StatusError && Directory.Exists namedRoot)
         (sprintf "%A: %s" stdlibRow.Status stdlibRow.Detail)
+    // Present as a whole or missing: a machine without Lean is healthy, and the
+    // row reads the probe `blade test proof-bridge` runs Lean through.
+    let leanRow = checks |> List.find (fun c -> c.Key = "lean")
+    check "lean row is OK when the layer is there, else missing with the reason"
+        (match LeanLayer.find () with
+         | Ok layer -> leanRow.Status = Doctor.StatusOk && leanRow.Detail.Contains layer.Version
+         | Error why -> leanRow.Status = Doctor.StatusMissing && leanRow.Detail.StartsWith "optional" && leanRow.Detail.EndsWith why)
+        leanRow.Detail
     let blasRow = checks |> List.find (fun c -> c.Key = "blas")
     check "BLADE_BLAS=0 -> blas row off"
         (blasRow.Status = Doctor.StatusOff)

@@ -82,6 +82,65 @@ Rules of this document:
 Import structure is a DAG rooted at BladeDMWF (BladeCore and BladeLowering are
 self-contained); build order per `_CoqProject`.
 
+## The Lean layer
+
+`proofs/lean/` is a port of the tower to Lean 4 on Mathlib, one module per `.v` file. The
+Rocq tower stays: it covers everything, and a result that is not ported yet has only its
+Rocq proof. [proofs/lean/README.md](../proofs/lean/README.md) has the rules and the ledger,
+which says for every counted Rocq result whether Lean has checked it.
+
+**What is checked.** Each theorem is checked by Lean's kernel. Ported theorems may use the
+three standard axioms of Mathlib (`propext`, `Classical.choice`, `Quot.sound`), which the
+Rocq tower does not. A few finite computations run in Lean's compiler instead of its kernel;
+the ledger note of such a row starts with `native:`. The audit,
+`proofs/lean/scripts/Audit.lean`, reads every theorem's axioms, refuses `sorry`, and checks
+the ledger against the `.v` files and the built library.
+
+**What is only modelled.** No theorem is about the F# source. The theorems are about
+definitions that were written to do what a part of the compiler does. Two things tie the
+two together.
+
+- *Links.* A source comment cites a theorem as `proof link <id>`. The table of all links is
+  `src/ProofLinks.fs`: which files and functions rely on it, what the theorems say there, and
+  their names in Rocq and, where Lean has checked them, in Lean. `blade plan` prints the link
+  beside the decisions of the rules `structural-identity`, `relative-action` and
+  `private-mirror`. `blade test proof-links` checks the table against the source comments and
+  the ledger. It needs no Lean and is part of `blade test`.
+- *The bridge.* `blade test proof-bridge` calls the compiler's own functions on many small
+  inputs, writes the answers into one Lean file, and has Lean compute what the models say. A
+  row that differs fails the test, which prints the compiler's answer and the model's. These
+  are finite comparisons: they can find an error, and they prove nothing about other inputs.
+
+| The bridge compares | with the model in |
+|---|---|
+| identities of names, aliases and parameters, and the partition of a call's or a loop's operands | StructuralCalls, TypedProvenance, RelativeAction (`operand_id`) |
+| the normal form of a chain of transposes, negations and conjugations, and the action between two chains | StructuralCalls, SharedTransform |
+| which pair results are stored as a triangle: for repeated views, for a view and its negation, for a private mirror, for `+ - *` of two packed arrays | StructuralAB, ViewAlias, ErasedViews, KernelMirror, SharedTransform |
+| the float pair law, and its reading of literal divisors | FloatDecision, LiteralDivisor, LiteralUses |
+| the storage classes: their mirrors, strictness, Gram and wreath classes | SharedTransform |
+| the borrow walk: its transfers, corpus programs, 48 rearranged modules, 24 loops | BorrowExecution, BorrowIR, BorrowScope |
+| the proof that a stored alias class is never written | StoredAlias |
+
+Two kinds of rows are not answers of the compiler, and the test counts them apart. The
+decisions of the scalar detector (KernelMirror) on eight lowered kernels are pinned by hand.
+IndexedAction, OrbitEmission and WrapMirror are compared with plain arithmetic; the rows of
+the first two are about operations Blade does not have.
+
+**What is not compared.**
+
+- An operand that is a named structural view, inside `loopOperandIdentity`: `operand_id` has no
+  such case. The layouts of calls with named views are compared instead.
+- The part of the never-written proof that follows names into imported modules. The model has
+  one module; the rows use modules without imports.
+- The borrow walk outside static rank-one maps, aliases, copies and scalar reads and writes:
+  views, tuples, calls, kernels that write.
+- Everything about generated C++ or LLVM code.
+
+**Running it.** `blade doctor` has a `lean` row that says whether the layer is there and what
+is missing. To install it: elan, then `lake exe cache get` and `lake build` in `proofs/lean`
+(Mathlib's objects take several GB). Without it `blade test proof-bridge` skips its Lean part
+and says why.
+
 ---
 
 ## BladeCore.v (16 theorems) — the symmetry kernel at r = 2, d = 2
@@ -2526,10 +2585,9 @@ across an accepted fragment that reserves its binder and leaves it usable.
 `dirty_use_witness`, `snapshot_witness` and `rebinding_loses_old_version`
 pin the overwrite, detachment and rebinding cases.
 
-The [comparison script](../proofs/check-structural-borrows.fsx) passes
-observations from the compiled assembly and CLI to Rocq. The finite input
-domain and the mapping from source to facts are in the
-[plan](plans/plan-identity-transpose-compute.md).
+`blade test proof-bridge` compares the walk's own functions with the Lean port of
+this model, on the transfers of one borrower and on corpus programs
+([The Lean layer](#the-lean-layer)).
 
 ## BladeBorrowLoop.v (15 theorems) — repeating the borrow walk
 
@@ -2872,7 +2930,7 @@ captures from literals, and checks for doubling even under negation.
 The proof works for arbitrary interpretations of literal and capture
 tokens. A quotient carries the frontend's verdict on a nonzero literal.
 
-[The executable comparison](../proofs/check-view-float.fsx) projects typed
+[`blade test proof-bridge`](#the-lean-layer) projects typed
 Float32 and Float64 lambdas and compares the Release compiler's full
 `floatPairLaw` answer with `inspect`. It also checks inferred layouts on
 selected applications and generic calls through view aliases. These are

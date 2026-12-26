@@ -1380,7 +1380,7 @@ let rec private parityOf (resolver: IRId -> SignParity list option)
         // so it must fall through to the chain rule, not stop at PBottom.
         // Answering PBottom here was sound but INCOMPLETE, and it let a wrong
         // `anticomm` pin on such a body through unrefuted
-        // (proofs/BladeDeduceExact.v: shipped_rule_incomplete, parfix_exact).
+        // (proof link deduce-exact: shipped_rule_incomplete, parfix_exact).
         if mirrorEq pi pj l r && opSwapClass op <> PBottom && not (joinsText e) then opSwapClass op
         else
             // A SIGN law proved from the children outranks the conjugate
@@ -3633,7 +3633,7 @@ type FloatPairLaw =
       DiagonalZero: bool }
 
 /// Resolve a prefix of signed floating literals for the law query only
-/// (BladeLiteralUses.prefix_substitution). The general let reducer limits
+/// (proof link literal-prefix). The general let reducer limits
 /// duplication by size. Here every binding is a linear chain of signs over
 /// one literal or earlier binder. Each read shares that immutable tree.
 /// Keep the signs for structural comparison. Do not fold them by parity.
@@ -3710,14 +3710,14 @@ let private floatLawBody (body: TypedExpr) =
 ///     rounded cells, has ONE value, and no model of what a compiler
 ///     contracts inside it is needed. (What a build may still fuse at the
 ///     kernel's EDGES is not excluded by this: docs/proofs.md,
-///     BladeFloatMirror, "What is proved, and what is not".) A first cut admitted sums of products and
+///     "What is proved, and what is not", under the float mirror.) A first cut admitted sums of products and
 ///     listed the contractions (a product, or a negated one, fused into its
 ///     sum); three Codex passes kept finding spellings a compiler
 ///     simplifies exactly and then fuses outside the list (`-(-(a * c)) +
 ///     ..`, `x / 2.0 + c`, `(a * c) * 1.0 + ..`, `l - (-(a * c))`, `abs(a *
 ///     a) + ..`). `a * a * a + b * b * b` therefore stays dense until such
 ///     a kernel can be evaluated with contraction off.
-///   * THE MODEL is proofs/BladeFloatMirror.v (`plain_antisymmetric_cell`,
+///   * THE MODEL (proof link float-pair-law: `plain_antisymmetric_cell`,
 ///     `plain_diagonal`): under these judgments the value stored for a cell
 ///     is, up to the sign of a zero, THE value of the mirrored dense cell,
 ///     at every input; and the diagonal is a zero unless an intermediate

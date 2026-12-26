@@ -80,10 +80,10 @@ let placementClassOf (sym: SymmetryClass) : PlacementClass =
 /// interchangeable slot permutations, CHARACTER chi: G -> {+1,-1,conj}
 /// (`SymmetryClass` above IS chi; `PositionGroup` the missing half).
 /// Closed-form rank only for PgFullSym (C(N+R-1,R) inclusive / C(N,R)
-/// strict -- BladeDMWF/BladeBinomial, today's comm/antisymm) and
-/// PgProduct (prod_j C(N_j+R_j-1,R_j) -- BladeMixedRadix, tied-perm
-/// layout); PgOpaque varies in stabilizer size, a Burnside sum with no
-/// closed form (BladeCounting.v), PlaceTabulated. ZERO-SET: G-stabilizer
+/// strict -- today's comm/antisymm) and PgProduct (prod_j C(N_j+R_j-1,R_j),
+/// tied-perm layout; proof link mixed-radix-placement); PgOpaque varies in
+/// stabilizer size, a Burnside sum with no closed form (not in the proof
+/// tower), PlaceTabulated. ZERO-SET: G-stabilizer
 /// chi = -1 forces zero (v = chi(h)*v = -v) -- why PlaceCombinatorial
 /// carries SymmetryClass, generalizing the antisymmetric zero-diagonal.
 type PositionGroup =
@@ -144,7 +144,7 @@ type ArrayIdentity =
     /// stable version of `root`, as the chain's SUMMARY -- base component k
     /// reads the view's axis `perm[k]`, and each cell is negated / conjugated
     /// iff the chain does so an odd number of times
-    /// (StructuralTransform.summarize; proofs/BladeStructuralAB.v `key`). Two
+    /// (StructuralTransform.summarize; proof link structural-key). Two
     /// views are one array exactly when root, permutation and action agree. A
     /// NEUTRAL chain (identity permutation, no action) is never spelled with
     /// this case: it IS `root`. Minted by TypeCheckSupport.operandIdentity

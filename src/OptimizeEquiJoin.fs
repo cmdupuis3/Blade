@@ -33,7 +33,7 @@ open Blade.OptimizeStorage
 // pass over the left keys sizes J; then the probe walks i ascending and, for
 // each, EVERY right row of its bucket ascending, storing pk(a1[i], b1[j]) at
 // compact[q++]. Left-major / right-minor IS the compound's lex storage order
-// (BladeLex), so J's cells and their order are the as-written ones: bags
+// (proof link compound-arrow-heads), so J's cells and their order are the as-written ones: bags
 // survive (duplicates on both sides kept), an out-of-domain or negative left
 // key matches exactly the right rows equal to it (none, for a key no right row
 // holds -- never BL8006: equality has no domain check). J stays STORED (its
@@ -641,7 +641,7 @@ let planEquiJoin (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul
                   (match ec.Body with
                    | IRBinOp (_, IRAnd, _, _, _) -> "residual (D3, ST15): the conjunctive key kernel is re-evaluated on each MATCHED pair, in the counting pass and the probe (its equality conjunct holds there; every residual conjunct is a pure total scalar of the key cells, so its skipped evaluations on non-matching pairs have no effect); a pair it rejects is not in the relation"
                    | _ -> "residual: none (the key kernel is the plain `l == r`)")
-                  $"probe `{nameOfVar a0}` i ascending, EVERY right row of the bucket ascending: left-major / right-minor = the compound's lex order (BladeLex); bags survive (duplicates on both sides kept); negative keys match like any other; a left key no right row holds matches nothing (no BL8006: equality has no domain check)"
+                  $"probe `{nameOfVar a0}` i ascending, EVERY right row of the bucket ascending: left-major / right-minor = the compound's lex order (proof link compound-arrow-heads); bags survive (duplicates on both sides kept); negative keys match like any other; a left key no right row holds matches nothing (no BL8006: equality has no domain check)"
                   $"a COUNTING pass sizes `{jName}` before any store (|J| = the sum over i of the bucket size of `{nameOfVar a0}`[i]; worst case, every key equal, |J| = N x M -- never more than the as-written N x M payload pool); pk evaluated once per match, in that order"
                   $"never built: the N x M payload pool, the N x M Bool `==` pool, the identity-mask pool, its bit vector, the tuple table and the reverse hash (compiler temporaries of the inline spelling); `{jName}` is STORED -- its compact buffer in lex order, with a cardinality-only compound_index_t<2> (dense extents N x M, cardinality |J|; a lookup through the absent table is BL9002)"
                   ("uses of `" + jName + "` (census: every one reads the compact buffer or the cardinality alone): " + String.concat ", " uses)

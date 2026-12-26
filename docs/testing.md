@@ -41,7 +41,7 @@ run one after another.
 | `test opt-diff-licensed` | the same in the default build, to 1e-9 | differences smaller than that |
 | `test llvm <dir>` | the LLVM back end with the C++ one | programs LLVM declines, which are skipped |
 | `test zarr`, `csv`, `netcdf`, `icechunk` | each program they run, in C++, with the interpreter: the printed values and every store written | programs the interpreter does not run, which each key lists at its end |
-
+| `test proof-bridge` | decisions of the type checker and the borrow walk with the models the theorems are about, in Lean | generated code, and inputs it does not try (see below) |
 | `test program-gen` | generated programs whose values the generator knows: the interpreter, the C++ lane and the LLVM lane, each with the known value | errors in what the generator does not write (see below) |
 
 `blade test --interp` is something else: the whole ordinary suite, with the comparison added at the end.
@@ -93,6 +93,19 @@ moved into `tests/corpus/`.
 
 Not generated yet: compact, compound and ragged arrays as values, `let rec` apart from running totals, and generic
 functions other than a few fixed ones.
+
+## The proofs
+
+`blade test proof-links` checks the compiler's citations of theorems: the table `src/ProofLinks.fs`, the
+comments that cite it, and the ledgers of `proofs/lean`. It takes a second, needs no Lean and is part of
+`blade test`. After a change of the table, or when a theorem was ported, `blade test proof-links --write`
+rewrites `proofs/lean/compiler-links.tsv`.
+
+`blade test proof-bridge` does the same and then compares about 3,200 answers of the compiler's own
+functions with the Lean models, and runs the audit of the proof layer. It takes a minute or two and needs
+Lean and the built library; without them that part is one skip with the reason, so read the skipped count.
+It is not part of `blade test`. What it compares, and what it does not, is in
+[proofs.md](proofs.md#the-lean-layer).
 
 ## Writing a test
 

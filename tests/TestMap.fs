@@ -69,6 +69,7 @@ let rows : Row list =
       // ---- whole-corpus forms of blocks whose fast part runs
       left "emitter-names" [ "src/CodeGenEmitterNames.fs"; "src/CodeGenState.fs" ]
       left "ir-traversal" [ "src/IR.fs" ]
+      left "proof-bridge" [ "src/ProofLinks.fs"; "src/LeanLayer.fs"; "src/StructuralTransform.fs"; "src/IRStorage.fs"; "src/Deduce.fs"; "src/TypeCheck.fs"; "src/TypeCheckSupport.fs"; "src/TypeCheckInferApply.fs"; "src/OptimizePrivateMirror.fs"; "src/Lowering.fs"; "proofs/lean/" ]
       // ---- other instruments, never called for by a change
       left "--llvm-backend" []
       left "--llvm" []
@@ -76,7 +77,7 @@ let rows : Row list =
       left "diff-oracle" []
       left "timing" [] ]
     @ whole
-        [ "smoke"; "strict-pins"; "validation-codes"; "ring-prover"; "corpus-wiring"; "surfacing"; "surface"
+        [ "smoke"; "strict-pins"; "validation-codes"; "ring-prover"; "proof-links"; "corpus-wiring"; "surfacing"; "surface"
           "ide-serve"; "ide-eval"; "ide-cells"; "ide-references"; "linalg"; "linalg-empty"; "build-lines"; "row-tile"; "syrk-tile"; "fold-lanes"
           "doctor"; "closure-capture"; "setup"; "multifile"; "module-resolve"; "shapespec"; "flatpath"
           "instance-guards"; "access"; "private-memo-plan"; "zarr-sample"; "rand-mirror"; "pch"; "optimize"; "lapack"; "normalize"; "display-frames"
@@ -112,6 +113,7 @@ let private testFiles : Map<string, string> =
         "program-gen", "tests/ProgramGen.fs"
         "emitter-names", "tests/EmitterNameTests.fs"
         "ir-traversal", "tests/IRWalkerCensus.fs"
+        "proof-bridge", "tests/ProofBridgeTests.fs"
         "omp-coverage", "tests/OmpTests.fs"
         "omp-reduce", "tests/OmpTests.fs"
         "cuda", "tests/CudaTests.fs" ]
