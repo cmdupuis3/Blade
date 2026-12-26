@@ -73,7 +73,7 @@ let fixedNames : string list = [
 /// name of the family is that member; `*` with any other word (a plan tag), any
 /// run of identifier characters.
 let familyPatterns : string list = [
-    "__af_*"; "__ak_*"; "__apool_*"; "__aw#o_*"; "__aw#p_*"; "__bfh#_@"; "__bl_member_#_#"
+    "__Fn#"; "__af_*"; "__ak_*"; "__apool_*"; "__aw#o_*"; "__aw#p_*"; "__bfh#_@"; "__bl_member_#_#"
     "__cap#_#"; "__cells_@"; "__cep_T_*"; "__cep_acc_*"; "__cep_had_*"; "__cep_part_*"; "__cfc_#"; "__cpsrc_*"; "__cp#"; "__crc#_*"
     "__crl#"; "__cuda_@"; "__c#"
     "__dc@_F"; "__dc@_S#"; "__dc@_a"; "__dc@_b"; "__dc@_g#_#"; "__dc@_g#_#_log"; "__dc@_i0"; "__dc@_i1"; "__dc@_j0"; "__dc@_j1"; "__dc@_je"
