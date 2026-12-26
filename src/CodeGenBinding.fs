@@ -12715,14 +12715,31 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                      | None -> [])
                 | None, None -> []
             ([], omp @ simd @ [ forLoopFrom ind varName loStr hiStr ], [])
-    let code =
-        forceCode
-        @ chainHead
-        @ loopHead
-        @ bodyCode
-        @ frees
-        @ [$"{ind}}}"]
-        @ loopTail
+    let loop = loopHead @ bodyCode @ frees @ [ $"{ind}}}" ] @ loopTail
+    // THE WIDE FORM of a loop whose cells are independent, as a gradient's pass over its buffers is. The front end
+    // refuses buffers that share storage with what the loop reads, but not on every path (gap G250), so the arrays
+    // are compared here, and the loop as written runs when two of them meet.
+    let loop =
+        let planned = (let plans = Blade.OptimizePlans.plans () in Map.containsKey vid plans.FrontInteriors || Map.containsKey vid plans.SliceCells || Map.containsKey vid plans.FrontTiles)
+        if planned || cellChain.IsSome || not frees.IsEmpty then loop else
+        match tryEvalIntIR lo, tryEvalIntIR hi, independentCells vid bodyLets _bodyFinal with
+        | Some l, Some h, Some (written, read) when written @ read |> List.forall ctx.VarNames.ContainsKey
+                                                    && not (written @ read |> List.exists (fun a -> Map.containsKey ctx.VarNames[a] ctx.StreamedArrays || Map.containsKey a ctx.DeferredComputations)) ->
+            (match wideCellLoop "" vid (h - l) bodyLets with
+             | None -> loop
+             | Some _ as lanes ->
+                let apart (a: IRId) (b: IRId) =
+                    let a, b = ctx.VarNames[a], ctx.VarNames[b]
+                    $"blade_rt::disjoint({a}.data, {a}.extents[0], {b}.data, {b}.extents[0])"
+                let tests =
+                    [ for (i, w) in List.indexed written do
+                        for other in List.skip (i + 1) written @ read do apart w other ]
+                let wide = (ind + widenPragma lanes "BLADE_IVDEP") :: loop
+                if tests.IsEmpty then wide else
+                let allApart = String.concat " && " tests
+                [ $"{ind}if ({allApart}) {{" ] @ wide @ [ $"{ind}}} else {{" ] @ loop @ [ $"{ind}}}" ])
+        | _ -> loop
+    let code = forceCode @ chainHead @ loop
     let ctx' = addVarName binding.Id name ctx
     (code, ctx')
 

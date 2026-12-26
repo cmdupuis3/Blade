@@ -366,6 +366,15 @@ namespace blade_arith {
   template <int64_t... K> struct key_table { static constexpr int64_t tab[sizeof...(K)] = { K... }; };
 }
 namespace blade_rt {
+
+// Do two runs of cells share no byte? A loop that writes one and reads the other may then run its cells in any
+// order (CodeGenBinding.genForRangeBinding, the wide form of a gradient's pass).
+template <typename A, typename B>
+inline bool disjoint(const A* a, std::size_t na, const B* b, std::size_t nb) {
+    const auto x = reinterpret_cast<std::uintptr_t>(a), y = reinterpret_cast<std::uintptr_t>(b);
+    return x + na * sizeof(A) <= y || y + nb * sizeof(B) <= x;
+}
+
   // sort(A, key)'s key order (docs/features/sql.md section 9; the
   // interpreter's F# `compare`): ascending under a TOTAL preorder -- every NaN
   // key before every other key and all NaNs tie, -0.0 and +0.0 tie, other keys

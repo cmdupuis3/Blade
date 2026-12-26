@@ -1,0 +1,41 @@
+// TEST: AD A Gradient's Pass In Wide Vectors
+import ad as ad
+// ============================================================================
+// The unguarded part of a halo adjoint has independent cells: it stores dx(j)
+// and dw(j) and reads x and w. From 64 cells on it asks for 512-bit vectors
+// (`vector-width`, targets with AVX512-BF16), behind a test at run time that the
+// four arrays share no storage. Here n = 203: 199 unguarded cells and 4 guarded.
+// The gradient is compared with the formula in every cell, and the cells of the
+// second call are added to the first's (the buffers hold 2 dL).
+// F_c = w(c) (x(c-1) x(c+1) + sin(x(c)) x(c+1)); x(i) = i mod 5 / 4, w(i) = 1 + i mod 3.
+// ============================================================================
+type H = Idx<203>
+type S = Array<Float64 like H>
+function loss(x: S, w: S) -> Float64 = {
+    let d = method_for(halo<H, [-1, 0, 1]>) <@> lambda(q) -> w(q(0)) * (x(q(-1)) * x(q(1)) + sin(x(q(0))) * x(q(1))) |> compute
+    reduce(d, (+))
+}
+let x: S = method_for(range<H>) <@> lambda(i) -> Float64(Int64(i) % 5) / 4.0 |> compute
+let w: S = method_for(range<H>) <@> lambda(i) -> 1.0 + Float64(Int64(i) % 3) |> compute
+let mut dx: S = method_for(range<H>) <@> lambda(i) -> 0.0 |> compute
+let mut dw: S = method_for(range<H>) <@> lambda(i) -> 0.0 |> compute
+let v1 = ad.grad(loss)(x, w, dx, dw)
+let v2 = ad.grad(loss)(x, w, dx, dw)
+let same_value = v1 == v2
+let off = method_for(range<H>) <@> lambda(i) -> {
+    let j = Int64(i)
+    let left = if j >= 2 then w((j - 1 : H)) * (x((j - 2 : H)) + sin(x((j - 1 : H)))) else 0.0
+    let here = if j >= 1 && j <= 201 then w((j : H)) * cos(x((j : H))) * x((j + 1 : H)) else 0.0
+    let right = if j <= 200 then w((j + 1 : H)) * x((j + 2 : H)) else 0.0
+    abs(dx(i) - 2.0 * (left + here + right))
+} |> compute
+let off_w = method_for(range<H>) <@> lambda(i) -> {
+    let j = Int64(i)
+    let f = if j >= 1 && j <= 201 then x((j - 1 : H)) * x((j + 1 : H)) + sin(x((j : H))) * x((j + 1 : H)) else 0.0
+    abs(dw(i) - 2.0 * f)
+} |> compute
+let dx_ok = reduce(off, (+)) < 0.00000000001
+let dw_ok = reduce(off_w, (+)) < 0.00000000001
+// EXPECT: same_value = true
+// EXPECT: dx_ok = true
+// EXPECT: dw_ok = true

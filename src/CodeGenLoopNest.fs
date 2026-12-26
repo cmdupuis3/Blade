@@ -1467,6 +1467,45 @@ let wideCellLoop (subject: string) (vid: IRId) (cells: int64) (chain: (IRId * IR
         recordCodegenDecision "vector-width" subject (Blade.Effects.Declined why) [ $"the cells of a recurrence's step, {cells} a loop" ]
         None
 
+/// The arrays a counted loop writes and those it only reads, by id, when its cells do not depend on each other as
+/// long as the written arrays share no storage with any other one: every statement is a scalar `let` or a store
+/// `a(v)` at the loop's own counter, every read of a written array is `a(v)` too, all arrays are plain and rank 1,
+/// and nothing in the body may fail, write elsewhere or call. The caller tests the storage at run time.
+let independentCells (vid: IRId) (chain: (IRId * IRExpr) list) (final: IRExpr) : (IRId list * IRId list) option =
+    let plainRow (t: IRType) =
+        match IR.stripUnits t with
+        | ArrayElem { IndexTypes = [ ix ]; IsVirtual = false; ElemType = et } ->
+            ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone && (Blade.IRTotality.scalarElem et).IsSome
+        | _ -> false
+    let atCounter (e: IRExpr) = match e with IRVar (v, _) -> v = vid | _ -> false
+    let written = chain |> List.choose (function (_, IRAssign (IRIndex (IRVar (a, _), [ _ ], _), _)) -> Some a | _ -> None) |> List.distinct
+    let read = System.Collections.Generic.HashSet<IRId>()
+    let stored (a: IRId) = not (isDeferredCaptureMarker a) && not (isDeferredUnstored a) && (memoSlotOf a).IsNone
+    // WALKER: whitelist -- pure scalar arithmetic over plain rank-1 reads; default false = "not independent", safe because the loop then keeps its ordinary form
+    let rec pure' (e: IRExpr) : bool =
+        StackGuard.check "independence of a loop's cells" Blade.Ast.noSpan
+        match e with
+        | IRLit _ -> true
+        | IRVar (_, t) -> (Blade.IRTotality.scalarElem t).IsSome
+        | IRIndex (IRVar (a, t), [ at ], _) when plainRow t && stored a ->
+            (if List.contains a written then atCounter at else read.Add a |> ignore; pure' at)
+        // (an integer quotient or power may stop the program)
+        | IRBinOp (IRElementwise, (IRDiv | IRMod | IRCaret), l, r, _) ->
+            (Blade.IRTotality.scalarElem (inferExprType e) |> Option.exists Blade.IRTotality.isFloat) && pure' l && pure' r
+        | IRBinOp (IRElementwise, _, l, r, _) -> pure' l && pure' r
+        | IRUnaryOp (IRMath ("lgamma" | "digamma"), _) -> false
+        | IRUnaryOp ((IRNeg | IRNot | IRMath _), x) -> pure' x
+        | IRIf (c, t, f) -> pure' c && pure' t && pure' f
+        | _ -> false
+    let ok =
+        not written.IsEmpty && final = IRLit IRLitUnit
+        && chain |> List.forall (fun (_, v) ->
+            match v with
+            | IRAssign (IRIndex (IRVar (a, t), [ at ], _), rhs) -> atCounter at && plainRow t && stored a && pure' rhs
+            | IRAssign _ -> false
+            | v -> (Blade.IRTotality.scalarElem (inferExprType v)).IsSome && pure' v)
+    if ok then Some (written, List.ofSeq read) else None
+
 // --- Check replay (BLADE_CHECK_REPLAY, plan rule `check-replay v1`) ---------
 //
 // A run-time check leaves the loop when it fails, and a loop with a second exit

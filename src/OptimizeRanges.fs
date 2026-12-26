@@ -314,7 +314,6 @@ type private Walk =
 let private assignedNames (bodies: IRExpr seq) : HashSet<IRId> =
     let s = HashSet<IRId>()
     // the root of an assignment's target; of a shape it does not know, every name in it
-    // WALKER: spine -- an assignment target's head; default = every name under it, safe because more names assigned only removes facts
     let rec rootOf (t: IRExpr) =
         match t with
         | IRVar (id, _) -> s.Add id |> ignore
