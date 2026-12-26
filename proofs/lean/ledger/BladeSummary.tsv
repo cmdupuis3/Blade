@@ -11,7 +11,7 @@ summary_step_sound	ported	Blade.Summary.summary_step_sound
 summary_run_sound	ported	Blade.Summary.summary_run_sound	
 summary_obs_sound	ported	Blade.Summary.summary_obs_sound	
 summary_trace_sound	ported	Blade.Summary.summary_trace_sound	
-summary_feedback_sound	ported	Blade.Summary.summary_feedback_sound	
+summary_feedback_sound	ported	Blade.Summary.summary_feedback_sound	the triple is nested to the right in Lean, to the left in Rocq
 summary_guard_sound	ported	Blade.Summary.summary_guard_sound	
 summary_identity_sound	ported	Blade.Summary.summary_identity_sound	
 summary_guard_certificate	ported	Blade.Summary.summary_guard_certificate	

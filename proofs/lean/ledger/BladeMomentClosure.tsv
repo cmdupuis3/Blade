@@ -31,13 +31,13 @@ mom_qr	ported	Blade.MomentClosure.mom_qr
 moment_step_closed	ported	Blade.MomentClosure.moment_step_closed	
 moment_certificate	ported	Blade.MomentClosure.moment_certificate	
 moment_reduction_sound	ported	Blade.MomentClosure.moment_reduction_sound	
-tree_summary_sound	ported	Blade.MomentClosure.tree_summary_sound	
+tree_summary_sound	ported	Blade.MomentClosure.tree_summary_sound	the triple is nested to the right in Lean, to the left in Rocq
 pev_ext	ported	Blade.MomentClosure.pev_ext	
 pev_subst	ported	Blade.MomentClosure.pev_subst	
 generators_closed_algebra_closed	ported	Blade.MomentClosure.generators_closed_algebra_closed	
 poly_certificate_sound	ported	Blade.MomentClosure.poly_certificate_sound	
 p10_trajectory	ported	Blade.MomentClosure.p10_trajectory	Nat.iter t f is f^[t] (Function.iterate)
-dual_ring_theory	mathlib	TrivSqZeroExt.commRing	the dual numbers are Mathlib's DualNumber R; this is their commutative ring. dual_mul checks that the product is dmul
+dual_ring_theory	mathlib	TrivSqZeroExt.commRing	the dual numbers are Mathlib's DualNumber R; this is their commutative ring. dual_mul and dual_ops check that its operations are dmul, d0, d1, dadd, dsub and dopp
 rpow_dual	ported	Blade.MomentClosure.rpow_dual	at Mathlib's DualNumber; from TrivSqZeroExt.snd_pow
 dual_psum	ported	Blade.MomentClosure.dual_psum	at Mathlib's DualNumber
 pullback_SQ	ported	Blade.MomentClosure.pullback_SQ	at Mathlib's DualNumber

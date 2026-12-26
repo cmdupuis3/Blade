@@ -501,6 +501,15 @@ omit [CommRing R] in
 omit [CommRing R] in
 @[simp] theorem snd_dmk (a b : R) : (dmk a b).snd = b := rfl
 
+/-- The other operations of Mathlib's `DualNumber R` are BladeMomentClosure.v's `d0`, `d1`, `dadd`,
+`dsub` and `dopp`. -/
+theorem dual_ops :
+    (0 : DualNumber R) = dmk 0 0 ∧ (1 : DualNumber R) = dmk 1 0 ∧
+      (∀ p q : DualNumber R, p + q = dmk (p.fst + q.fst) (p.snd + q.snd)) ∧
+      (∀ p q : DualNumber R, p - q = dmk (p.fst - q.fst) (p.snd - q.snd)) ∧
+      ∀ p : DualNumber R, -p = dmk (-p.fst) (-p.snd) :=
+  ⟨rfl, rfl, fun _ _ => rfl, fun _ _ => rfl, fun _ => rfl⟩
+
 /-- Not in the Rocq file: Mathlib's product of dual numbers is `dmul`. -/
 theorem dual_mul (p q : DualNumber R) :
     p * q = dmk (p.fst * q.fst) (p.fst * q.snd + p.snd * q.fst) :=
