@@ -98,6 +98,18 @@ plan that needs separate storage must not assume that a call result, or a comput
 is new: `OptimizePrivateMemo.isProvedFreshOperandIn` is the proof of that, and
 `OptimizePlans.BorrowJudgmentFacts` publishes what the borrow check found.
 
+**Facts from callers need a closed world.** `OptimizeRanges.fs` drops a range check when every call in the
+program passes a position in range: `function g(m: T^1, k: Int64) = m(k)` that is only called as `g(A, 1)`
+reads without a check. This is sound only because the compiler sees every caller: Blade has no separate
+compilation, no exported function and no foreign caller. A feature that adds one must drop the caller facts of
+the functions it exposes.
+
+- The mechanism is `foreignRefs`, the ids that another module of the program names. Such a function gets no facts
+  from its callers. Without that set the pass proves nothing.
+- A call in a function that nothing reaches does not count. It cannot run.
+- A notebook or REPL lowers every cell again for each new cell, so a later call counts. It keeps finished values
+  only. It must never keep a closure or a waiting map of an earlier cell.
+
 One pass works on the finished text of both compiled lanes: `CodeGenSmallStorage.fs` moves small arrays
 into the frame. Which scope frees a pool is known only when every ownership pass has run, and the free
 lines are what they decided. An emitter that frees or hands on an array in a new way needs no change

@@ -9,6 +9,24 @@
 // index set, at EVERY application of the kernel; a loop variable lies between its bounds; a `let` has its
 // value's range; a branch is entered only when its condition held. A name that anything assigns has none.
 //
+// THE CLOSED WORLD. What is assumed of a NAMED function's parameters is the hull over every call in the
+// program: `function g(m: T^1, k: Int64) = m(k)` called only as `g(A, 1)` reads without a check. That is
+// sound ONLY because the compiler sees every caller that can ever run: there is no separate compilation,
+// no exported function and no foreign caller. A call inside a function that nothing running can reach does
+// not count, because it cannot run. A feature that adds a caller the compiler does not see (separate
+// compilation, a callable library, a callback handed to C) MUST drop the caller facts of the functions it
+// exposes: put their ids into `foreignRefs`.
+//   - `foreignRefs` is that mechanism, and today it holds what ANOTHER MODULE of the same program names: an
+//     id in its bindings, function bodies, captures, types and side tables (`moduleReferencedIds`). Modules
+//     are optimized one at a time, so such a call is not among the module's own. Those functions get no
+//     caller facts. (A function used as a value, or in a side table's operand, gets none either.)
+//   - Without that census (`None`) the callers are unknown and the pass proves nothing.
+//   - A session (REPL, notebook, `ide serve`) lowers all its cells again for every cell, so a later call
+//     counts. It keeps finished VALUES of earlier cells, never a closure, a loop object or a deferred map
+//     (`Interp.Run.memoizableValue`): code whose check was dropped for fewer callers must not outlive its cell.
+//   - The render lane runs one executable for many values of a binding. It takes the literal out of the
+//     source first (`IdeServe.cameraErasedSource`), so the binding has no known range.
+//
 // SOUNDNESS. Intervals are exact integers (bigint). An operation whose result may leave its type answers
 // the whole type, because integers wrap (formalism 2.4). An expression the evaluator does not know has its
 // type's range, or none.
@@ -530,7 +548,12 @@ let kernelEnvs (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: 
     entries
 
 /// Drops the run-time checks that the ranges prove (rule `range-proof v1`, BLADE_RANGE_PROOF).
-let proveRangeChecksModule (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (modul: IRModule) : IRModule =
+/// `foreignCensus`: the ids that other modules name; None when nobody collected them. The callers are then
+/// unknown, and nothing is proved (THE CLOSED WORLD, above).
+let proveRangeChecksModule (programFuncs: IRCallable list) (foreignCensus: Set<IRId> option) (modul: IRModule) : IRModule =
+    match foreignCensus with
+    | None -> modul
+    | Some foreignRefs ->
     let hasCheck (e: IRExpr) = existsIRExpr (function IRConstraintCheck _ -> true | _ -> false) e
     if not (modul.Functions |> List.exists (fun f -> hasCheck f.Body) || modul.Bindings |> List.exists (fun b -> hasCheck b.Value)) then modul else
     let (entries, constants, assigned) = moduleFacts programFuncs foreignRefs modul
@@ -554,10 +577,10 @@ let proveRangeChecksModule (programFuncs: IRCallable list) (foreignRefs: Set<IRI
         Blade.Effects.Decisions.record
             { Blade.Effects.Rule = "range-proof"; Version = 1; Span = declSpanOf subject; Subject = subject
               Outcome =
-                (if proved = 0 then Blade.Effects.Declined $"none of the {all} run-time check(s) follows from the index sets, loop bounds and branch conditions around it"
+                (if proved = 0 then Blade.Effects.Declined $"none of the {all} run-time check(s) follows from the index sets, loop bounds, branch conditions and calls that lead to it"
                  elif not enabled then Blade.Effects.Declined "disabled by BLADE_RANGE_PROOF"
                  else Blade.Effects.Applied)
-              Evidence = (if proved = 0 then [] else [ $"{proved} of {all} run-time check(s) proved by the index sets, loop bounds and branch conditions around them" ]) }
+              Evidence = (if proved = 0 then [] else [ $"{proved} of {all} run-time check(s) proved by the index sets, loop bounds, branch conditions and calls that lead to them" ]) }
     { modul with Functions = functions; Bindings = bindings }
 
 /// Marks every integer `/` and `%` by a positive literal whose dividend is proved non-negative

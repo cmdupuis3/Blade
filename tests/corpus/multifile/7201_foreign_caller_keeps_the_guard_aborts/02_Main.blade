@@ -1,0 +1,10 @@
+// TEST: A Caller In Another Module Keeps The Guard (aborts)
+// MODULE: Main
+// ABORT: BL8006
+// WARN: BL4003  (a computed position into a named axis)
+// Every call of g in its own module is in range. Main names g, so the range proof takes nothing
+// from g's callers, and the check inside g stays.
+module Main
+import Lib as X
+
+let outside = X.g(7)

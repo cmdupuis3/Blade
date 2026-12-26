@@ -5283,6 +5283,37 @@ let private runIdeEvalTests () : TH.BlockResult =
         | [_; probe] when code = 0 && probe.Contains "\"value\":\"19" -> record name TH.Pass ""
         | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
 
+        // 2c. A caller that arrives in a LATER cell. Cell 1 alone proves g's read in range (rule
+        // `range-proof`, src/OptimizeRanges.fs, THE CLOSED WORLD), so g has no check there. The session
+        // lowers every cell again, the later call counts, and the read stops. A session that kept g's
+        // code, or a value holding it (the waiting map, the lambda), would read past A here.
+        let axis = "type L = Idx<3>\nlet A: Array<Float64 like L> = [1.0, 2.0, 3.0]\nfunction g(m: T^1, k: Int64) = m(k)\n"
+        let laterCalls =
+            [ "a function", "let s = g(A, 1)", "g(A, 2)", "let z = g(A, 7)"
+              "a forwarding function", "function h(m: T^1, k: Int64) = g(m, k)\nlet s = h(A, 1)", "h(A, 2)", "let z = h(A, 7)"
+              "a waiting map", "let r = method_for(range<L>) <@> lambda(i) -> g(A, Int64(i))", "r(2)", "let q: Int64 = 7\nlet z = r(q)"
+              "a lambda", "let f = lambda(k: Int64) -> g(A, k)\nlet s = f(1)", "f(2)", "let z = f(7)"
+              "a function that nothing called", "function never() = g(A, 7)\nlet s = g(A, 1)", "g(A, 2)", "let z = never()" ]
+        for (what, first, inRange, outOfRange) in laterCalls do
+            let (code, responses, _) =
+                drive [ evalReq 1 "late" (axis + first); evalReq 2 "late" inRange; evalReq 3 "late" outOfRange
+                        evalReq 4 "late" "z"; evalReq 5 "late" inRange; shutdownReq ]
+            let name = $"{what} from an earlier cell, called out of range later, stops with BL8006"
+            match responses with
+            | [ defined; inside; outside; unbound; again ]
+                when code = 0 && defined.Contains "\"kept\":true" && inside.Contains "\"value\":\"3.0\""
+                     && outside.Contains "\"kept\":false" && outside.Contains "BL8006"
+                     && unbound.Contains "\"kept\":false" && again.Contains "\"value\":\"3.0\"" -> record name TH.Pass ""
+            | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+        // ... and one whose argument a later cell assigns
+        let (code, responses, _) =
+            drive [ evalReq 1 "late2" (axis + "let mut k: Int64 = 1\nlet s = g(A, k)"); evalReq 2 "late2" "k = 7\nlet z = g(A, k)"; shutdownReq ]
+        let name = "a position that a later cell assigns is checked again"
+        match responses with
+        | [ first; later ] when code = 0 && first.Contains "\"kept\":true" && later.Contains "\"kept\":false" && later.Contains "BL8006" ->
+            record name TH.Pass ""
+        | _ -> record name TH.Fail (sprintf "exit %d, responses: %s" code (String.concat " | " responses))
+
         // 3. THE session test. Rebinding `x` replaces the earlier snippet IN
         // PLACE, so the dependent expression recomputes rather than seeing a
         // shadowed duplicate (which would not even compile).

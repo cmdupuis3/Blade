@@ -1,0 +1,8 @@
+// TEST: A Wider Range Into A Nat<_> Parameter Keeps The Guard (aborts)
+// `Nat<_>` says nothing of the position. The first map feeds 0 .. 2, the second 0 .. 4.
+// ABORT: BL8006
+type L = Idx<3>
+let A: Array<Float64 like L> = [1.0, 2.0, 3.0]
+function g(m: T^1, k: Nat<_>) = m(k)
+let inside = method_for(range<L>) <@> lambda(i) -> g(A, i) |> compute
+let outside = method_for(range<Idx<5>>) <@> lambda(i) -> g(A, i) |> compute

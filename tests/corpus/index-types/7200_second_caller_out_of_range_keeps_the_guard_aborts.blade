@@ -1,0 +1,9 @@
+// TEST: A Second Caller Out Of Range Keeps The Guard (aborts)
+// `g(A, 1)` alone would prove the read inside g in range (rule `range-proof`). What the proof
+// assumes of `k` holds for every call in the program: with `g(A, 7)` it is 1 .. 7, and the check stays.
+// ABORT: BL8006
+type L = Idx<3>
+let A: Array<Float64 like L> = [1.0, 2.0, 3.0]
+function g(m: T^1, k: Int64) = m(k)
+let inside = g(A, 1)
+let outside = g(A, 7)

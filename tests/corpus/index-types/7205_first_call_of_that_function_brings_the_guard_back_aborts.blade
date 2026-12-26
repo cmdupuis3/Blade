@@ -1,0 +1,9 @@
+// TEST: The First Call Of Such A Function Brings The Guard Back (aborts)
+// The twin of index-types/7204: `never` is called, and its call of g counts.
+// ABORT: BL8006
+type L = Idx<3>
+let A: Array<Float64 like L> = [1.0, 2.0, 3.0]
+function g(m: T^1, k: Int64) = m(k)
+function never() = g(A, 7)
+let s = g(A, 1)
+let t = never()

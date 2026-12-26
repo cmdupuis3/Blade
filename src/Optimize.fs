@@ -97,7 +97,9 @@ let private optimizeModuleCore (builder: IRBuilder) (programFuncs: IRCallable li
        || (modul.Bindings |> List.exists (fun b -> containsPoolLifetimeEvent b.Value)) then modul else
     // the checks that index sets and conditions prove go first: a body without
     // one is total, and the passes below admit it
-    let modul = OptimizeRanges.proveRangeChecksModule programFuncs (defaultArg foreignCensus Set.empty) (foldConstMatchesModule modul)
+    // (without a census, only a program of one module has no callers elsewhere)
+    let callersElsewhere = if singleModule && Option.isNone foreignCensus then Some Set.empty else foreignCensus
+    let modul = OptimizeRanges.proveRangeChecksModule programFuncs callersElsewhere (foldConstMatchesModule modul)
     recordGramApplyAdvisory modul
     recordSegmentStreaming modul
     // call elision first: a jointly lowered call leaves a fused fold or a
