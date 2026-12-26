@@ -1,74 +1,74 @@
 rocq_name	status	lean_ref	note
-run_agree	todo		
-incl_or_witness	todo		
-orbit_lower_bound	todo		
-ask_all_run	todo		
-ask_all_trace	todo		
-orbit_storage_bound	todo		
-insert_perm	todo		
-isort_perm	todo		
-insert_comm	todo		
-isort_respects	todo		
-isort_length	todo		
-canonical_lb	todo		
-canonical_len	todo		
-isort_canonical	todo		
-insert_canon	todo		
-isort_canon	todo		
-tab_nth	todo		
-nth_tab	todo		
-map_inj_eq	todo		
-nth_index_of	todo		
-scls_local	todo		
-scls_perm	todo		
-Kcls_Ksym	todo		
-Ksym_Kcls	todo		
-argsOf_is_Out	todo		
-tab_argsOf	todo		
-scls_args_sorted	todo		
-scls_args_inj	todo		
-sym_perturbable	todo		
-sym_nest_lower_bound	todo		
-sym_nest_storage_bound	todo		
-sym_nest_attained	todo		
-uniform_optimality_sym	todo		
-nongeneric_data_beats_bound	todo		
-nth_xindex	todo		
-C_n_1	todo		
-spairs_length	todo		
-spairs_in	todo		
-spairs_NoDup	todo		
-acls_swap	todo		
-sigma_swap	todo		
-anti_perturbable	todo		
-acls_pargs_inj	todo		
-antisym_lower_bound	todo		
-antisym_diagonal_forced_zero	todo		
-antisym_attained	todo		
-perm_filter	todo		
-filter_all	todo		
-filter_none	todo		
-canonical_ub	todo		
-canonical_weaken	todo		
-isort_canon_gen	todo		
-canon_perm_eq	todo		
-perm_map_inj	todo		
-svals_cons	todo		
-svals_grp	todo		
-svals_length	todo		
-enumShape_dense	todo		
-svals_separate	todo		
-scls_shargs	todo		
-scls_shargs_inj	todo		
-young_perturbable	todo		
-young_nest_lower_bound	todo		
-scanon_in	todo		
-scanon_vals	todo		
-young_nest_attained	todo		
-uniform_optimality_young	todo		
-svals_nth	todo		
-shargs_is_Out	todo		
-to_nat_inj	todo		
-cgrp_cD	todo		
-cD_inj	todo		
-uniform_optimality_young_nat	todo		
+run_agree	ported	Blade.Optimal.run_agree	
+incl_or_witness	ported	Blade.Optimal.incl_or_witness	stronger: no decidable equality on the type is assumed
+orbit_lower_bound	ported	Blade.Optimal.orbit_lower_bound	stronger: the section hypothesis C_dec (decidable equality on classes) is not needed
+ask_all_run	ported	Blade.Optimal.ask_all_run	
+ask_all_trace	ported	Blade.Optimal.ask_all_trace	
+orbit_storage_bound	ported	Blade.Optimal.orbit_storage_bound	stronger: C_dec is not needed; nth is List.getD
+insert_perm	ported	Blade.Optimal.insert_perm	from List.perm_orderedInsert through the bridge insert_eq_orderedInsert
+isort_perm	ported	Blade.Optimal.isort_perm	from List.perm_insertionSort through the bridge isort_eq_insertionSort
+insert_comm	ported	Blade.Optimal.insert_comm	
+isort_respects	ported	Blade.Optimal.isort_respects	
+isort_length	ported	Blade.Optimal.isort_length	
+canonical_lb	ported	Blade.Optimal.canonical_lb	
+canonical_len	ported	Blade.Shape.canonical_length	the same statement as BladeShape's canonical_length; not proved twice
+isort_canonical	ported	Blade.Optimal.isort_canonical	from List.Pairwise.insertionSort_eq
+insert_canon	ported	Blade.Optimal.insert_canon	
+isort_canon	ported	Blade.Optimal.isort_canon	
+tab_nth	ported	Blade.Optimal.tab_nth	seq 0 n is List.range' 0 n; nth is List.getD
+nth_tab	ported	Blade.Optimal.nth_tab	
+map_inj_eq	ported	Blade.Optimal.map_inj_eq	from List.map_injective_iff
+nth_index_of	ported	Blade.Optimal.nth_index_of	index_of is List.idxOf
+scls_local	ported	Blade.Optimal.scls_local	
+scls_perm	ported	Blade.Optimal.scls_perm	
+Kcls_Ksym	ported	Blade.Optimal.Kcls_Ksym	
+Ksym_Kcls	ported	Blade.Optimal.Ksym_Kcls	the position permutation comes from Mathlib's Tuple.sort instead of Permutation_nth and FinFun
+argsOf_is_Out	ported	Blade.Optimal.argsOf_is_Out	by rfl, as in Rocq
+tab_argsOf	ported	Blade.Optimal.tab_argsOf	
+scls_args_sorted	ported	Blade.Optimal.scls_args_sorted	
+scls_args_inj	ported	Blade.Optimal.scls_args_inj	the section hypothesis dat_inj is an explicit argument
+sym_perturbable	ported	Blade.Optimal.sym_perturbable	an instance of the Lean lemma Ksym_perturbable
+sym_nest_lower_bound	ported	Blade.Optimal.sym_nest_lower_bound	
+sym_nest_storage_bound	ported	Blade.Optimal.sym_nest_storage_bound	
+sym_nest_attained	ported	Blade.Optimal.sym_nest_attained	
+uniform_optimality_sym	ported	Blade.Optimal.uniform_optimality_sym	
+nongeneric_data_beats_bound	ported	Blade.Optimal.nongeneric_data_beats_bound	the third conjunct 1 < C (3 + 2 - 1) 2 by decide
+nth_xindex	ported	Blade.Optimal.nth_xindex	xindex is List.idxOf; X_dec is a DecidableEq instance
+C_n_1	mathlib	Nat.choose_one_right	C is Nat.choose
+spairs_length	ported	Blade.Optimal.spairs_length	
+spairs_in	ported	Blade.Optimal.spairs_in	i < j < n is i < j and j < n
+spairs_NoDup	ported	Blade.Optimal.spairs_NoDup	
+acls_swap	ported	Blade.Optimal.acls_swap	
+sigma_swap	ported	Blade.Optimal.sigma_swap	
+anti_perturbable	ported	Blade.Optimal.anti_perturbable	neg = Z.opp is fun z => -z on ℤ
+acls_pargs_inj	ported	Blade.Optimal.acls_pargs_inj	
+antisym_lower_bound	ported	Blade.Optimal.antisym_lower_bound	
+antisym_diagonal_forced_zero	ported	Blade.Optimal.antisym_diagonal_forced_zero	
+antisym_attained	ported	Blade.Optimal.antisym_attained	
+perm_filter	mathlib	List.Perm.filter	stated for every type, not only nat
+filter_all	mathlib	List.filter_eq_self	an iff; the Rocq lemma is its reverse direction
+filter_none	mathlib	List.filter_eq_nil_iff	an iff with p a not true for p a = false; the Rocq lemma is its reverse direction
+canonical_ub	ported	Blade.Optimal.canonical_ub	
+canonical_weaken	ported	Blade.Optimal.canonical_weaken	
+isort_canon_gen	ported	Blade.Optimal.isort_canon_gen	
+canon_perm_eq	ported	Blade.Optimal.canon_perm_eq	
+perm_map_inj	ported	Blade.Optimal.perm_map_inj	from List.map_perm_map_iff
+svals_cons	ported	Blade.Optimal.svals_cons	
+svals_grp	ported	Blade.Optimal.svals_grp	the section variable grp and hypothesis grp_D are explicit arguments
+svals_length	ported	Blade.Optimal.svals_length	
+enumShape_dense	ported	Blade.Optimal.enumShape_dense	
+svals_separate	ported	Blade.Optimal.svals_separate	grp, grp_D and D_inj are explicit arguments
+scls_shargs	ported	Blade.Optimal.scls_shargs	
+scls_shargs_inj	ported	Blade.Optimal.scls_shargs_inj	
+young_perturbable	ported	Blade.Optimal.young_perturbable	an instance of the Lean lemma Ksym_perturbable
+young_nest_lower_bound	ported	Blade.Optimal.young_nest_lower_bound	
+scanon_in	ported	Blade.Optimal.scanon_in	
+scanon_vals	ported	Blade.Optimal.scanon_vals	
+young_nest_attained	ported	Blade.Optimal.young_nest_attained	
+uniform_optimality_young	ported	Blade.Optimal.uniform_optimality_young	
+svals_nth	ported	Blade.Optimal.svals_nth	
+shargs_is_Out	ported	Blade.Optimal.shargs_is_Out	
+to_nat_inj	mathlib	Nat.pair_eq_pair	the Cantor pairing to_nat is replaced by Nat.pair, another bijection from pairs to naturals
+cgrp_cD	ported	Blade.Optimal.cgrp_cD	cD a i is Nat.pair a i, not Rocq's Cantor to_nat (a, i); cgrp is the first component of Nat.unpair
+cD_inj	ported	Blade.Optimal.cD_inj	cD is Nat.pair, not Cantor to_nat
+uniform_optimality_young_nat	ported	Blade.Optimal.uniform_optimality_young_nat	the generic data cD is Nat.pair, not Cantor to_nat; any generic data serves

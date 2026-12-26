@@ -1,35 +1,35 @@
 rocq_name	status	lean_ref	note
-ren_ext	todo		
-ren_ren	todo		
-ren_id	todo		
-eval_ren	todo		
-sw_invol	todo		
-ren_sw_invol	todo		
-teq_leaf_inv	todo		
-teq_refl	todo		
-teq_sym	todo		
-teq_ren	todo		
-teq_sound	todo		
-cq_Q2_inv	todo		
-free_faithful	todo		
-uniform_equality_exact	todo		
-teq_trans	todo		
-teqb_spec	todo		
-uniform_symmetry_is_automorphism	todo		
-usym_compose	todo		
-mirror_spec	todo		
-parfix_teq	todo		
-parfix_exact	todo		
-par_le_parfix	todo		
-par_sound	todo		
-deduced_group_sound	todo		
-deduced_is_maximal	todo		
-gen_mono	todo		
-deduced_group_largest	todo		
-shipped_rule_misses	todo		
-shipped_rule_incomplete	todo		
-nonadjacent_symmetry_missed	todo		
-wreath_symmetry_missed	todo		
-block_perm	todo		
-young_generated_ctx	todo		
-young_generated	todo		
+ren_ext	ported	Blade.DeduceExact.ren_ext	
+ren_ren	ported	Blade.DeduceExact.ren_ren	
+ren_id	ported	Blade.DeduceExact.ren_id	
+eval_ren	ported	Blade.DeduceExact.eval_ren	
+sw_invol	ported	Blade.DeduceExact.sw_invol	
+ren_sw_invol	ported	Blade.DeduceExact.ren_sw_invol	
+teq_leaf_inv	ported	Blade.DeduceExact.teq_leaf_inv	
+teq_refl	ported	Blade.DeduceExact.teq_refl	
+teq_sym	ported	Blade.DeduceExact.teq_sym	
+teq_ren	ported	Blade.DeduceExact.teq_ren	
+teq_sound	ported	Blade.DeduceExact.teq_sound	
+cq_Q2_inv	ported	Blade.DeduceExact.cq_Q2_inv	
+free_faithful	ported	Blade.DeduceExact.free_faithful	the free model chash is built from Nat.pair, not Cantor to_nat
+uniform_equality_exact	ported	Blade.DeduceExact.uniform_equality_exact	
+teq_trans	ported	Blade.DeduceExact.teq_trans	
+teqb_spec	ported	Blade.DeduceExact.teqb_spec	
+uniform_symmetry_is_automorphism	ported	Blade.DeduceExact.uniform_symmetry_is_automorphism	
+usym_compose	ported	Blade.DeduceExact.usym_compose	
+mirror_spec	ported	Blade.DeduceExact.mirror_spec	the hypothesis i <> j is kept as in Rocq; the Lean proof does not use it
+parfix_teq	ported	Blade.DeduceExact.parfix_teq	
+parfix_exact	ported	Blade.DeduceExact.parfix_exact	
+par_le_parfix	ported	Blade.DeduceExact.par_le_parfix	
+par_sound	ported	Blade.DeduceExact.par_sound	
+deduced_group_sound	ported	Blade.DeduceExact.deduced_group_sound	
+deduced_is_maximal	ported	Blade.DeduceExact.deduced_is_maximal	
+gen_mono	ported	Blade.DeduceExact.gen_mono	
+deduced_group_largest	ported	Blade.DeduceExact.deduced_group_largest	
+shipped_rule_misses	ported	Blade.DeduceExact.shipped_rule_misses	by decide
+shipped_rule_incomplete	ported	Blade.DeduceExact.shipped_rule_incomplete	the computed parts by decide
+nonadjacent_symmetry_missed	ported	Blade.DeduceExact.nonadjacent_symmetry_missed	the computed parts by decide
+wreath_symmetry_missed	ported	Blade.DeduceExact.wreath_symmetry_missed	the computed parts by decide
+block_perm	ported	Blade.DeduceExact.block_perm	the section hypothesis Hpos is an explicit argument
+young_generated_ctx	ported	Blade.DeduceExact.young_generated_ctx	the section hypothesis Hpos is an explicit argument
+young_generated	ported	Blade.DeduceExact.young_generated	the section hypothesis Hpos is an explicit argument
