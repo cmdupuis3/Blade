@@ -4993,13 +4993,48 @@ and materializeTransposeForm (subst: SubstMap) (names: Map<IRId, string>) (varNa
             @ [ for d in 0 .. rank - 1 ->
                 let ind = String.replicate d "    "
                 $"{ind}for (size_t {(srcVar d)} = 0; {(srcVar d)} < {bounds[d]}; {(srcVar d)}++) {{" ]
+        // A matrix is copied by DESTINATION rows, through the two pools: the
+        // writes are one contiguous run and the reads have one stride, so the
+        // inner loop vectorizes; in source order both sides walk a row table
+        // and nothing does. 256 source rows at a time, so that a tall source
+        // does not touch more lines (and pages) a column than the caches hold.
+        // Measured (bench/perf-review/c1/transpose.cpp): 0.31 to 0.75 of the
+        // source-ordered copy from 11 x 13 up; a run of 3 or 5 cells is slower,
+        // so under 8 known source rows the plain nest stays. Every cell is
+        // written once either way.
+        let byDestinationRows =
+            rank = 2 && d1 <> d2
+            && Blade.OptimizeGates.directRowsEnabled ()
+            && not arrTy.IsVirtual && List.forall isPlainDenseAxis arrTy.IndexTypes
+            && (match arrExpr with IRVar _ -> true | _ -> false)
+            && (match literalExtentOfArray arrTy 0 with Some m -> m >= 8L | None -> true)
         // dst's dimension d is fed by source dimension swapDim(d).
         let srcIdx = [ for d in 0 .. rank - 1 -> $"[{(srcVar d)}]" ] |> String.concat ""
         let dstIdx = [ for d in 0 .. rank - 1 -> $"[{(srcVar (swapDim d))}]" ] |> String.concat ""
         let bodyInd = String.replicate rank "    "
         let body = [ $"{bodyInd}{varName}{dstIdx} = {arrName}{srcIdx};" ]
         let closeLoops = [ for d in rank - 1 .. -1 .. 0 -> $"""{(String.replicate d "    ")}}}""" ]
-        Some (extentDecl @ [allocDecl] @ openLoops @ body @ closeLoops,
+        let copy =
+            if not byDestinationRows then openLoops @ body @ closeLoops
+            else
+                recordCodegenDecision "direct-rows" varName Blade.Effects.Applied
+                    [ "transpose: copied by destination rows through the two pools, 256 source rows at a time" ]
+                let (i, j) = (srcVar 0, srcVar 1)
+                let (m, n) = (bounds[0], bounds[1])
+                // an empty array has no first row to take the pool from
+                boundDecls
+                @ [ $"if ({m} > 0 && {n} > 0) {{"
+                    $"    {elemTypeStr}* BLADE_RESTRICT __tdst = nested_array_utilities::pool_base({varName}.data);"
+                    $"    const {elemTypeStr}* __tsrc = nested_array_utilities::pool_base({arrName}.data);"
+                    $"    for (size_t __tlo = 0; __tlo < {m}; __tlo += 256) {{"
+                    $"        const size_t __thi = {m} - __tlo < 256 ? {m} : __tlo + 256;"
+                    $"        for (size_t {j} = 0; {j} < {n}; {j}++) {{"
+                    "            BLADE_IVDEP"
+                    $"            for (size_t {i} = __tlo; {i} < __thi; {i}++) __tdst[{j} * {m} + {i}] = __tsrc[{i} * {n} + {j}];"
+                    "        }"
+                    "    }"
+                    "}" ]
+        Some (extentDecl @ [allocDecl] @ copy,
               [MatPool (varName, elemTypeStr, rank, "nullptr", None, ownedExtents)])
      | _ -> None)
 

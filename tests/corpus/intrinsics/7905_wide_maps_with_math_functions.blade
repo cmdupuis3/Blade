@@ -1,0 +1,31 @@
+// TEST: Wide Maps With Math Functions
+// A long Float64 map that calls a function with an 8-lane form (exp, sin, a power with a fraction) asks for
+// 512-bit vectors (vector-width v1). Its values are the scalar library's: compared bit for bit with maps
+// whose loops have 59 cells and do not ask. One function a map, on stored arguments, so that no product
+// and sum can be fused in one loop and not in the other.
+type L = Idx<1003>
+type P = Idx<59>
+type Q = Idx<17>
+
+let xs: Array<Float64 like L> = method_for(range<L>) <@> lambda(i) -> Float64(Int64(i)) * 0.013 - 6.5 |> compute
+let ys: Array<Float64 like Q, P> = method_for(range<Q, P>) <@> lambda(q, p) -> xs((Int64(q) * 59 + Int64(p) : L)) |> compute
+
+let e1 = method_for(xs) <@> lambda(x) -> exp(x) |> compute
+let s1 = method_for(xs) <@> lambda(x) -> sin(x) |> compute
+let p1 = method_for(xs) <@> lambda(x) -> abs(x) ^ 1.5 |> compute
+let e2 = method_for(range<Q>, range<P>) <@> lambda(q, p) -> exp(ys(q, p)) |> compute
+let s2 = method_for(range<Q>, range<P>) <@> lambda(q, p) -> sin(ys(q, p)) |> compute
+let p2 = method_for(range<Q>, range<P>) <@> lambda(q, p) -> abs(ys(q, p)) ^ 1.5 |> compute
+
+function differ(a: Array<Float64 like L>, b: Array<Float64 like Q, P>) -> Int64 = {
+    let d = method_for(range<Q, P>) <@> lambda(q, p) -> if a((Int64(q) * 59 + Int64(p) : L)) == b(q, p) then Int64(0) else Int64(1) |> compute
+    reduce(method_for(range<Q>) <@> lambda(q) -> reduce(d(q), (+)), (+))
+}
+let exp_differs = differ(e1, e2)
+let sin_differs = differ(s1, s2)
+let pow_differs = differ(p1, p2)
+let middle = e1(500)
+// EXPECT: exp_differs = 0
+// EXPECT: sin_differs = 0
+// EXPECT: pow_differs = 0
+// EXPECT: middle = 1.0

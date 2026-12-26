@@ -1,0 +1,9 @@
+// One long map with exp, 1003 cells in L1, 4001 sweeps: 256 against 512 bits (BLADE_VECTOR_WIDTH=256 and auto).
+type I = Idx<1003>
+type R = Idx<4001>
+let x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i)) * 0.01 - 5.0 |> compute
+function sweep(x: Array<Float64 like I>, k: Float64) -> Float64 = {
+    let y = method_for(x) <@> lambda(v) -> exp(v + k) |> compute
+    reduce(y, (+)) + y(7)      // the second read keeps the map stored
+}
+let total = reduce(method_for(range<R>) <@> lambda(r) -> sweep(x, Float64(Int64(r)) * 0.0001), (+))

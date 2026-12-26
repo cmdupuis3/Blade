@@ -28,6 +28,11 @@ for k in dot saxpy fusedchain onepass stencil twofir st05_cheap antisym gram pm5
   [ "$("$out/${k}_old" | grep -a checksum)" = "$("$out/${k}_new" | grep -a checksum)" ] || echo "$k: checksums differ"
   time_them "$out/${k}_old" "$out/${k}_new"
 done
-for p in width_len align_tell; do
+echo "== the new compiler against itself: exp and sin at 256 and 512 bits, transpose through the row tables and by destination rows"
+for f in exp sin; do for w in 256 auto; do BLADE_VECTOR_WIDTH=$w "$new" compile "$here/wide_$f.blade" -o "$out/${f}_$w" >/dev/null || exit 1; done
+  [ "$("$out/${f}_256" | grep total)" = "$("$out/${f}_auto" | grep total)" ] || { echo "$f: answers differ"; exit 1; }; time_them "$out/${f}_256" "$out/${f}_auto"; done
+for g in 0 1; do BLADE_DIRECT_ROWS=$g "$new" compile "$here/transpose_run.blade" -o "$out/tr_$g" >/dev/null || exit 1; done
+[ "$("$out/tr_0" | grep total)" = "$("$out/tr_1" | grep total)" ] || { echo "transpose: answers differ"; exit 1; }; time_them "$out/tr_0" "$out/tr_1"
+for p in width_len align_tell transpose; do
   echo "== $p"; g++ -std=c++17 -O3 -march=native -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv -fopenmp "$here/$p.cpp" -o "$out/$p" && $run "$out/$p"
 done

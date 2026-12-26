@@ -1,0 +1,41 @@
+// TEST: Transposes Copied By Destination Rows
+// A matrix with 8 or more rows is transposed through the two pools, 256 source rows at a time (rule
+// direct-rows). Shapes on both sides of 8 and of 256, Complex128 cells, a generic function, and a source
+// written after the copy.
+type A = Idx<7>
+type B = Idx<8>
+type C = Idx<13>
+type D = Idx<300>
+
+function cell(i: Int64, j: Int64) -> Float64 = Float64(i * 1000 + j)
+let short = method_for(range<A, C>) <@> lambda(i, j) -> cell(Int64(i), Int64(j)) |> compute
+let edge = method_for(range<B, C>) <@> lambda(i, j) -> cell(Int64(i), Int64(j)) |> compute
+let mut tall = method_for(range<D, C>) <@> lambda(i, j) -> cell(Int64(i), Int64(j)) |> compute
+let zs = method_for(range<C, B>) <@> lambda(i, j) -> complex(Float64(Int64(i)), Float64(Int64(j))) |> compute
+
+function corner(m: T^2) -> T^0 = {
+    let t = transpose(m, [0, 1])
+    t(2, 7) - t(7, 2)
+}
+let st = transpose(short, [0, 1])
+let et = transpose(edge, [0, 1])
+let tt = transpose(tall, [0, 1])
+let zt = transpose(zs, [0, 1])
+tall(299, 12) = -1.0
+
+let st_last = st(12, 6)
+let et_cell = et(12, 7)
+let tt_255 = tt(3, 255)
+let tt_256 = tt(3, 256)
+let tt_last = tt(12, 299)
+let zt_cell = zt(7, 12)
+let from_function = corner(tall)
+let wrong = reduce(reduce(method_for(range<C, D>) <@> lambda(j, i) -> if tt(j, i) == cell(Int64(i), Int64(j)) then 0 else 1, (+)), (+))
+// EXPECT: st_last = 6012.0
+// EXPECT: et_cell = 7012.0
+// EXPECT: tt_255 = 255003.0
+// EXPECT: tt_256 = 256003.0
+// EXPECT: tt_last = 299012.0
+// EXPECT: zt_cell = (12.0,7.0)
+// EXPECT: from_function = 4995.0
+// EXPECT: wrong = 0

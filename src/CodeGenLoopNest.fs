@@ -1344,7 +1344,7 @@ let wideLanesOf (cpp: string) : int option =
 /// subscript that moves on any axis but the last walks across rows; a last
 /// subscript read from an array is a gather. A called function is followed
 /// into its body. False when unsure.
-let rec private readsAtUnitStride (fuel: int) (inner: Set<IRId>) (body: IRExpr) : bool =
+let rec private readsAtUnitStride (vectorMath: bool) (fuel: int) (inner: Set<IRId>) (body: IRExpr) : bool =
     StackGuard.check "unit-stride reads of a loop body" Blade.Ast.noSpan
     let moves (e: IRExpr) = not (Set.isEmpty (Set.intersect inner (collectVarRefsIR e)))
     let rec readsAnArray (e: IRExpr) =
@@ -1353,22 +1353,22 @@ let rec private readsAtUnitStride (fuel: int) (inner: Set<IRId>) (body: IRExpr) 
         | ExprShape (children, _) -> children |> List.exists readsAnArray
     match body with
     | IRLet (id, value, rest) ->
-        readsAtUnitStride fuel inner value
-        && readsAtUnitStride fuel (if moves value then Set.add id inner else inner) rest
+        readsAtUnitStride vectorMath fuel inner value
+        && readsAtUnitStride vectorMath fuel (if moves value then Set.add id inner else inner) rest
     | IRIndex (arr, idxs, _) when not idxs.IsEmpty ->
         let last = List.last idxs
         let leading = List.take (idxs.Length - 1) idxs
         not (moves arr)
         && not (leading |> List.exists moves)
         && not (moves last && readsAnArray last)
-        && (arr :: idxs) |> List.forall (readsAtUnitStride fuel inner)
+        && (arr :: idxs) |> List.forall (readsAtUnitStride vectorMath fuel inner)
     | IRCurry (arr, index, _) -> not (moves arr || moves index)
     | IRApp (f, args, _) ->
-        (args |> List.forall (readsAtUnitStride fuel inner))
+        (args |> List.forall (readsAtUnitStride vectorMath fuel inner))
         && (match resolveCallable f with
             | Some c when fuel > 0 && c.Params.Length = args.Length ->
                 let moving = List.zip c.Params args |> List.filter (fun (_, a) -> moves a) |> List.map (fun (p, _) -> p.VarId)
-                readsAtUnitStride (fuel - 1) (Set.union inner (Set.ofList moving)) c.Body
+                readsAtUnitStride vectorMath (fuel - 1) (Set.union inner (Set.ofList moving)) c.Body
             | _ -> not (args |> List.exists moves))
     | IRMatch _ | IRTupleDecons _ | IRPolyIndex _ -> false
     // (a check the compiler proved away is a literal `true`, and g++ drops it)
@@ -1376,12 +1376,18 @@ let rec private readsAtUnitStride (fuel: int) (inner: Set<IRId>) (body: IRExpr) 
     // A check that may fail keeps the loop scalar at any width; asking for one all the
     // same changed how g++ compiled the loops around it (bench tensorop, 12% slower).
     | IRConstraintCheck _ -> false
-    // A call of the math library: scalar, or a vector body whose width is not
-    // this loop's to choose. The names below are instructions.
-    | IRUnaryOp (IRMath name, _) when not (List.contains name [ "sqrt"; "abs"; "floor"; "ceil" ]) -> false
-    | IRBinOp (_, IRMath2 _, _, _, _) -> false
-    | IRBinOp (_, IRCaret, _, exponent, _) when (match exponent with IRLit _ -> false | _ -> true) -> false
-    | ExprShape (children, _) -> children |> List.forall (readsAtUnitStride fuel inner)
+    // A function of the math library keeps the loop scalar unless it has a vector
+    // form (blade_vecmath.h: Float64, 4 and 8 lanes). The first four are instructions.
+    | IRUnaryOp (IRMath name, _) when not (List.contains name [ "sqrt"; "abs"; "floor"; "ceil" ] || vectorMath && List.contains name vectorMathFunctions) -> false
+    | IRBinOp (_, IRMath2 name, _, _, _) when not (vectorMath && List.contains name vectorMathFunctions) -> false
+    // `^` by a whole literal is multiplications; by a float it is libm's pow; between integers a loop
+    | IRBinOp (_, IRCaret, _, exponent, _)
+        when (match exponent with IRLit (IRLitInt _) -> false | _ -> true)
+             && not (vectorMath && (match scalarElemOf (inferExprType exponent) with Some (ETFloat64 | ETFloat32) -> true | _ -> false)) -> false
+    | ExprShape (children, _) -> children |> List.forall (readsAtUnitStride vectorMath fuel inner)
+
+/// May a loop of this many lanes call the vector math functions (`readsAtUnitStride`)?
+let private vectorMathAt (lanes: int) : bool = lanes = 8 && Blade.OptimizeGates.vectorMathEnabled ()
 
 /// The lanes a map's innermost loop asks for: `cells` its literal length,
 /// `elemCpp` the type it stores, `level` its nest level (None for the flat
@@ -1406,8 +1412,8 @@ let wideLanesFor (output: string) (elemCpp: string) (cells: int64 option) (level
                         match level with
                         | Some b -> b.Elements |> List.filter (fun e -> not e.Virtual.IsRealArray) |> List.map (_.ParamVarId) |> Set.ofList
                         | None -> Set.empty
-                    if readsAtUnitStride 6 inner kernel then Ok lanes
-                    else Error "a read that is not at unit stride, a check that may fail, a library function, or a call that cannot be followed"
+                    if readsAtUnitStride (vectorMathAt lanes) 6 inner kernel then Ok lanes
+                    else Error "a read that is not at unit stride, a check that may fail, a library function without an 8-lane form, or a call that cannot be followed"
     if Blade.Effects.Decisions.active () then
         let outcome, evidence =
             match verdict with
@@ -1442,12 +1448,12 @@ let wideCellLoop (subject: string) (vid: IRId) (cells: int64) (chain: (IRId * IR
                 let mutable ok = true
                 for (id, value) in chain do
                     match value with
-                    | IRAssign (target, v) -> ok <- ok && readsAtUnitStride 6 inner target && readsAtUnitStride 6 inner v
+                    | IRAssign (target, v) -> ok <- ok && readsAtUnitStride (vectorMathAt lanes) 6 inner target && readsAtUnitStride (vectorMathAt lanes) 6 inner v
                     | v ->
-                        ok <- ok && readsAtUnitStride 6 inner v
+                        ok <- ok && readsAtUnitStride (vectorMathAt lanes) 6 inner v
                         if moves inner v then inner <- Set.add id inner
                 if ok then Ok (lanes, elemCpp)
-                else Error "a read that is not at unit stride, a check that may fail, a library function, or a call that cannot be followed"
+                else Error "a read that is not at unit stride, a check that may fail, a library function without an 8-lane form, or a call that cannot be followed"
     match verdict with
     | Ok (lanes, elemCpp) ->
         recordCodegenDecision "vector-width" subject Blade.Effects.Applied
