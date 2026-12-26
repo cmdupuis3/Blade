@@ -51,7 +51,8 @@ if case == 'pairkernel':
         save(name, once(s, whole, strip))
 
 elif case == 'pairaction':
-    s = with_exp(s, 'vexp'); assert 'pts.data[0] + (__i1 + __i0) * pts.extents[1]' in s
+    # (`exp` is left as the compiler calls it: since 6a5017ed that is Blade's own vector body)
+    assert 'pts.data[0] + (__i1 + __i0) * pts.extents[1]' in s
     save('four_actions', s)
     blocks = re.findall(r"    \{\n        /\* orbit action.*?\n    \}\n", s, re.S); assert len(blocks) == 4
     t = s
@@ -78,6 +79,7 @@ elif case == 'pairaction':
     save('behind_rows', u[:j] + '{ const size_t i = __i0; const double* BLADE_RESTRICT x = __orow_w; ' + body + '}\n' + u[j:])
 
 elif case == 'gs':
+    # (emitted with BLADE_VECTOR_WIDTH=256: the text as it was before the loop asked for its width)
     save('emitted', s)
     i = s.index('BLADE_IVDEP\n', s.index('for (int64_t __kv')); j = s.index('for (int64_t __kv', s.index('for (int64_t __kv', i) + 5)
     m = re.match(r'BLADE_IVDEP\s*for \(int64_t (\w+) = (\w+); \1 < (\w+); \1\+\+\)', s[i:j]); assert m
