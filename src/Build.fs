@@ -1921,6 +1921,7 @@ let internal llvmShimDefines () : string =
     Blade.Toolchain.warnPoolRetention retention
     let pool =
         Blade.Toolchain.poolRetentionDefines retention
+        @ (Blade.Toolchain.poolPlacementDefines (Blade.Toolchain.poolPlacement ()) |> List.filter (fun (name, _) -> name <> "BLADE_POOL_ALIGN_MIN"))
         |> List.map (fun (name, bytes) -> $" -D{name}={bytes}")
         |> String.concat ""
     (if CodeGen.memcheckEnabled () then " -DBLADE_POOL_CACHE_OFF=1 -DBLADE_POOL_CENSUS=1" else "") + pool

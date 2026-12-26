@@ -30,6 +30,12 @@
 #include <vector>
 // The retained-block cache's counters (run_pool_cache_tests reads them).
 #define BLADE_POOL_CACHE_STATS 1
+// The balance tests count new[] and delete[]; so they replace
+// both. The placement of blocks (gap G1311) replaces them too, and has a build of its own, BLADE_POOL_TEST_PLACED.
+#if !defined(BLADE_POOL_TEST_PLACED)
+#  define BLADE_POOL_ALIGN_MIN 0
+#  define BLADE_POOL_HUGE_MIN 0
+#endif
 #include "nested_array_utilities.hpp"
 #include "nested_array_types.hpp"
 #include "linearized_storage.hpp"
@@ -74,6 +80,9 @@ using namespace nested_array_utilities;
 static size_t g_live_arrays = 0;
 static size_t g_total_arrays = 0;
 
+#if defined(BLADE_POOL_TEST_PLACED)
+BLADE_POOL_NEW_OPERATORS
+#else
 void* operator new[](std::size_t sz) {
     void* p = ::operator new(sz);   // throws std::bad_alloc on failure
     g_live_arrays++;
@@ -88,6 +97,7 @@ void operator delete[](void* p, std::size_t) noexcept {
     if (p) g_live_arrays--;
     ::operator delete(p);
 }
+#endif
 
 // READ THE COUNTERS ONLY THROUGH THESE. A call through a volatile function
 // pointer is opaque: the optimizer cannot inline it, cannot prove what it
@@ -433,9 +443,9 @@ static void run_pool_cache_tests() {
         blade_pool::flush();
     }
     // std::complex<double> pools are cached too (examples/09's 64 KB spectral
-    // temporaries): a reused complex block comes back ZEROED, as a fresh
-    // new std::complex<double>[] does, and is never handed to a double request
-    // of the same byte size.
+    // temporaries): a reused complex block comes back as it was left, like
+    // one of double (gap G1312), and is never handed to a double request of the
+    // same byte size.
     {
         using C1 = promote<std::complex<double>, 1>::type;
         static const size_t k_c1500[1] = { 1500 };   // 24 KB of complex<double>: eligible
@@ -447,10 +457,10 @@ static void run_pool_cache_tests() {
         bool kept = pool_retained() == t0 + 1;
         double* d = allocate<P1>(k_ext3000);           // same 24 KB, other type: a miss
         std::complex<double>* b = allocate<C1>(k_c1500);
-        bool zeroed = true;
-        for (size_t i = 0; i < 1500; i++) zeroed = zeroed && b[i] == std::complex<double>(0.0, 0.0);
-        check("pool_complex_reused_zeroed_and_typed", kept && b == a && (void*)d != (void*)a
-                                                      && pool_reused() == r0 + 1 && zeroed);
+        bool untouched = true;
+        for (size_t i = 0; i < 1500; i++) untouched = untouched && b[i] == std::complex<double>(double(i) + 1.0, -2.0);
+        check("pool_complex_reused_untouched_and_typed", kept && b == a && (void*)d != (void*)a
+                                                         && pool_reused() == r0 + 1 && untouched);
         deallocate<C1>(b, k_c1500);
         deallocate<P1>(d, k_ext3000);
         blade_pool::flush();
@@ -626,15 +636,15 @@ static void run_small_pool_tests() {
         deallocate<I1>(i, e9);
         deallocate<P1>(d, e2);
     }).join();
-    // A reused complex block is zeroed, as a new one is.
+    // A reused complex block is not written, as one of double is not.
     std::thread([&] {
         std::complex<double>* a = allocate<C1>(e9);
         for (size_t k = 0; k < 9; k++) a[k] = std::complex<double>(double(k) + 1.0, -1.0);
         deallocate<C1>(a, e9);
         std::complex<double>* b = allocate<C1>(e9);
-        bool zero = true;
-        for (size_t k = 0; k < 9; k++) zero = zero && b[k] == std::complex<double>(0.0, 0.0);
-        check("small_complex_reused_zeroed", b == a && zero);
+        bool untouched = true;
+        for (size_t k = 0; k < 9; k++) untouched = untouched && b[k] == std::complex<double>(double(k) + 1.0, -1.0);
+        check("small_complex_reused_untouched", b == a && untouched);
         deallocate<C1>(b, e9);
     }).join();
     // The band: lengths 2 to 64. An empty array is released as length 1.
@@ -676,8 +686,50 @@ static void run_small_pool_tests() {
 #define BLADE_SMALL_POOL_TESTS_ONLY 1
 #endif
 
+#if defined(BLADE_POOL_TEST_PLACED)
+// ---------------------------------------------------------------------------
+// Where a fresh block lies (gap G1311). Checked on glibc; elsewhere the pool is new[]'s.
+// ---------------------------------------------------------------------------
+template<class T> static bool placed(size_t cells) {
+    const size_t e[1] = { cells };
+    using P = typename promote<T, 1>::type;
+    T* a = allocate<P>(e);
+    const bool line = ((uintptr_t)a & 63) == 0;
+    a[0] = T(1); a[cells - 1] = T(2);
+    const bool held = a[0] == T(1) && a[cells - 1] == T(2);
+    deallocate<P>(a, e);
+    return line && held;
+}
+static void run_placement_tests() {
+#if BLADE_POOL_PLACED
+    check("placed_from_4_KB_on", placed<double>(512) && placed<double>(1003) && placed<float>(1024) && placed<bool>(4096));
+    check("placed_retained_band", placed<double>(5003) && placed<double>(5003) && placed<int64_t>(300007));
+    check("placed_complex", placed<std::complex<double>>(257) && placed<std::complex<float>>(70001));
+    check("placed_huge_and_beyond_the_cache", placed<double>(700001) && placed<double>(6000011));
+    // Every length around the first aligned one, and around the first that asks for huge pages.
+    bool all = true;
+    for (size_t n = 512; n < 640; n++) all = all && placed<double>(n);
+    for (size_t n = 4194304 - 3; n < 4194304 + 4; n++) all = all && placed<unsigned char>(n);
+    check("placed_at_every_length", all);
+    // ... and pools freed by a plain delete[], as emitted code does.
+    for (int k = 0; k < 100; k++) delete[] blade_pool::alloc<double>(1003);
+    // ... as are the raw buffers of emitted code
+    double* raw = new double[5000];
+    check("placed_raw_buffers_too", ((uintptr_t)raw & 63) == 0);
+    delete[] raw;
+#else
+    check("placement_is_new_off_glibc", true);
+#endif
+}
+#endif
+
 int main() {
-#if defined(BLADE_SMALL_POOL_TESTS_ONLY)
+#if defined(BLADE_POOL_TEST_PLACED)
+    printf("Allocation placement tests (blade_pool::fresh_block)\n");
+    run_placement_tests();
+    printf("ALLOC TESTS: %d/%d passed\n", g_pass, g_total);
+    return (g_pass == g_total) ? 0 : 1;
+#elif defined(BLADE_SMALL_POOL_TESTS_ONLY)
     run_small_pool_tests();
     printf("ALLOC TESTS: %d/%d passed\n", g_pass, g_total);
     return (g_pass == g_total) ? 0 : 1;

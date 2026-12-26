@@ -1396,6 +1396,7 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                 | Some (_, text) -> printfn "lane: %s" text
                 | None -> ()
                 printfn "build: %s" (Blade.Toolchain.describePoolRetention poolLane retention)
+                printfn "build: %s" (Blade.Toolchain.describePoolPlacement (poolLane = Blade.Toolchain.PoolLaneLlvm) (Blade.Toolchain.poolPlacement ()))
                 // The print form the program's prints use (P3-26, Blade.PrintForm),
                 // with where it came from; a second `build:` line, after the pool's.
                 printfn "build: print form: %s" (Blade.PrintForm.describe ())

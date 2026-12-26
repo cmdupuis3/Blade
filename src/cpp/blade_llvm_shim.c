@@ -507,6 +507,24 @@ __attribute__((constructor)) static void blade_census_install(void) { atexit(bla
 #  define BLADE_CENSUS_FREE(raw) ((void)0)
 #endif
 
+/* HUGE PAGES (gap G1311), the C++ lane's rule (nested_array_utilities.hpp, WHERE A
+ * FRESH BLOCK LIES): a fresh block of BLADE_POOL_HUGE_MIN bytes and more asks for
+ * them. 0 = never; off Linux, and in a memcheck build, nothing is asked. */
+#ifndef BLADE_POOL_HUGE_MIN
+#  define BLADE_POOL_HUGE_MIN 4194304
+#endif
+#if defined(__linux__) && BLADE_POOL_HUGE_MIN && BLADE_POOL_CACHE_ON
+extern int blade_sys_madvise(void *, size_t, int) __asm__("madvise");
+static void blade_ask_huge(void *p, size_t bytes) {
+    if (p && bytes >= (size_t)BLADE_POOL_HUGE_MIN) {
+        size_t lo = ((size_t)p + 4095) & ~(size_t)4095, hi = ((size_t)p + bytes) & ~(size_t)4095;
+        (void)blade_sys_madvise((void *)lo, hi - lo, 14 /* MADV_HUGEPAGE */);
+    }
+}
+#else
+#  define blade_ask_huge(p, bytes) ((void)0)
+#endif
+
 static void *blade_raw_alloc(size_t bytes) {
     void *p = NULL;
 #if defined(_WIN32)
@@ -516,6 +534,7 @@ static void *blade_raw_alloc(size_t bytes) {
 #else
     if (posix_memalign(&p, (size_t)BLADE_POOL_ALIGN, bytes) != 0) p = NULL;
 #endif
+    blade_ask_huge(p, bytes);
     return p;
 }
 
@@ -631,6 +650,16 @@ static void *blade_alloc_aligned(size_t bytes) {
     return raw + BLADE_POOL_HDR;
 }
 
+/* BLADE_POOL_POISON, the C++ lane's test instrument: NaN bytes in each block handed out,
+ * so that a cell which is read and was never written shows in the values. */
+static void *blade_alloc_out(size_t bytes) {
+    void *p = blade_alloc_aligned(bytes);
+#if defined(BLADE_POOL_POISON) && BLADE_POOL_POISON
+    memset(p, 0xFF, *(size_t *)((char *)p - BLADE_POOL_HDR));
+#endif
+    return p;
+}
+
 /* `n * elemBytes`, with the multiplication checked: an extent product that
  * overflows size_t would otherwise allocate a small pool and let every
  * subsequent write run off the end. */
@@ -646,11 +675,11 @@ static size_t blade_pool_bytes(long long n, long long elemBytes) {
 }
 
 void *blade_alloc_f64(long long n) {
-    return blade_alloc_aligned(blade_pool_bytes(n, (long long)sizeof(double)));
+    return blade_alloc_out(blade_pool_bytes(n, (long long)sizeof(double)));
 }
 
 void *blade_alloc_i64(long long n) {
-    return blade_alloc_aligned(blade_pool_bytes(n, (long long)sizeof(long long)));
+    return blade_alloc_out(blade_pool_bytes(n, (long long)sizeof(long long)));
 }
 
 /* The general dense-array pool: `n` cells of `cellBytes` each, uninitialized,
@@ -658,7 +687,7 @@ void *blade_alloc_i64(long long n) {
  * (i1 has no settled memory layout to share across the C boundary) while every
  * other element type stores eight. */
 void *blade_alloc_cells(long long n, long long cellBytes) {
-    return blade_alloc_aligned(blade_pool_bytes(n, cellBytes));
+    return blade_alloc_out(blade_pool_bytes(n, cellBytes));
 }
 
 /* NULL is a NO-OP by contract, not by luck: the emitter's scope-exit frees

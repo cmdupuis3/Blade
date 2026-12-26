@@ -1,0 +1,14 @@
+type Ix = Idx<1003>
+type Rep = Idx<100000>
+function f(a: T^1, b: T^1, k: T^0) -> T^1 = a * b + k
+function g(a: Array<Float64 like Ix>, k: Float64) -> Array<Float64 like Ix> = a * k
+function k1(x: Array<Float64 like Ix>, c: Float64) -> Array<Float64 like Ix> = f(x, x, c) |> compute
+function k2(x: Array<Float64 like Ix>, c: Float64) -> Array<Float64 like Ix> = g(x, c)
+let x: Array<Float64 like Ix> = method_for(range<Ix>) <@> lambda(i) -> Float64(i) |> compute
+let rec s: Array<Float64 like Rep> =
+    match s with
+    | zero -> zero
+    | prefix :: t -> prefix :: { let p = prefix(t - 1)
+                                 let o = k1(x, p * 0.001)
+                                 o(((Int64(t) * 7) % 1003 : Ix)) }
+let checksum = reduce(s, (+))

@@ -40,25 +40,21 @@
 //     count is the one allocate<> passed (`total > 0 ? total : 1`), recomputed
 //     by deallocate<> from the same extents, so a hit is never smaller than
 //     the request;
-//   * contents are NOT cleared, exactly as `new T[n]` leaves them
-//     uninitialized for an arithmetic T: every cell the language promises a
+//   * contents are NOT cleared, of a fresh block or a kept one, and neither
+//     are std::complex cells (fresh_block, below; gap G1312): every cell the language promises a
 //     value for is an explicit store in the emitted code (the same contract
 //     the LLVM lane's blade_alloc_cells lives by);
 //   * new[] / delete[] pairing is kept per type: a cached block is a live
 //     `new T[cells]` array, handed out again as that T, and finally released
 //     with that T's delete[] (a typed deleter rides each slot);
 //   * arithmetic element types and std::complex of a floating type only
-//     (`cacheable<T>` below). `new std::complex<F>[n]` runs complex's
-//     default constructor, which zeroes every cell, so a REUSED complex block
-//     is zero-filled before it is handed back -- the same contents a fresh
-//     new[] gives (an arithmetic block is handed back as is, like new T[]);
-//     other class types are never cached. Complex pools are cached because
-//     leaving them to the heap is what made examples/09_qg_atmosphere SLOWER
-//     with the cache: its 64 KB complex temporaries went to the UCRT heap
-//     (~10 us per new/free above 16 KB, 40% of the run without any cache),
-//     and the real blocks the cache pinned between them fragmented that heap
-//     (60% of the run) -- 6.6 s uncached, 9.8 s caching reals only, 3.6 s
-//     caching both;
+//     (`cacheable<T>` below); other class types are never cached. Complex
+//     pools are cached because leaving them to the heap is what made
+//     examples/09_qg_atmosphere SLOWER with the cache: its 64 KB complex
+//     temporaries went to the UCRT heap (~10 us per new/free above 16 KB, 40%
+//     of the run without any cache), and the real blocks the cache pinned
+//     between them fragmented that heap (60% of the run) -- 6.6 s uncached,
+//     9.8 s caching reals only, 3.6 s caching both;
 //   * blocks of 16 KB .. 32 MB; at most 16 slots and 64 MB per THREAD, one
 //     budget across all element types (oldest slot evicted first). Both
 //     numbers are measured policy (review section 4.4), not semantics -- the
@@ -80,11 +76,34 @@
 // this arm a second per-thread cache keeps freed blocks of 2 to 64 elements
 // (512 B at most), pools and row tables alike, eight per length. The contract
 // is the one above: exact length, one cache per element type (`T*` is a type
-// of its own), a block is a live `new T[n]`, complex cells are zeroed again.
+// of its own), a block is a live `new T[n]`, no cell is cleared.
 // Lengths 0 and 1 stay out: deallocate<> releases an EMPTY rank-1 array with
 // count 1, so a count of 1 does not prove that the block holds a cell. OFF
 // wherever the cache is off, and under the capacity diagnostics, which count
 // native allocations.
+//
+// WHERE A FRESH BLOCK LIES (gap G1311). glibc's new[] answers an address at 16
+// modulo 64, so every second 32-byte access of a loop over the block crosses a
+// cache line: 1.4x the time in L1, 1.2x in L2. A block of BLADE_POOL_ALIGN_MIN
+// bytes and more therefore starts on a line. (aligned_alloc costs about 17 ns
+// more a call; at 4 KB one pass over the cells has earned it.) A block of
+// BLADE_POOL_HUGE_MIN bytes and more also asks for huge pages: writing a fresh
+// 5 to 12 MB block takes 0.8x the time, below 2 MB it takes longer. The
+// kernel honours that where /sys/kernel/mm/transparent_hugepage/enabled reads
+// `madvise` or `always`; under `never` the call does nothing. Only pages the
+// program touches become resident.
+//
+// HOW. Pools and the raw buffers of emitted code are released by a plain
+// delete[] in many places, some of which do not know the size. So nothing here
+// is special about a pool: a generated program REPLACES the global operator
+// new[] and delete[] (BLADE_POOL_NEW_OPERATORS, which blade_run_record.hpp
+// expands once a program), as the standard lets it, with malloc or
+// aligned_alloc on one side and free on the other. Every array of the program
+// is placed by it. Linux only: on Windows free() does not take an aligned block
+// back, so every array there would have to come from _aligned_malloc. The
+// compiler writes the two numbers when BLADE_POOL_ALIGN / BLADE_POOL_HUGE say
+// other than the default; 0 = off. Off under the capacity diagnostics, and
+// wherever the cache is off: those builds watch new[].
 // ---------------------------------------------------------------------------
 #if defined(__SANITIZE_ADDRESS__)
 #  ifndef BLADE_POOL_CACHE_OFF
@@ -103,6 +122,29 @@
 #  define BLADE_POOL_SMALL_ON 1
 #else
 #  define BLADE_POOL_SMALL_ON 0
+#endif
+#ifndef BLADE_POOL_ALIGN_MIN
+#  define BLADE_POOL_ALIGN_MIN 4096
+#endif
+#ifndef BLADE_POOL_HUGE_MIN
+#  define BLADE_POOL_HUGE_MIN 4194304
+#endif
+#if defined(__linux__) && !defined(__CUDACC__) && (BLADE_POOL_ALIGN_MIN || BLADE_POOL_HUGE_MIN) \
+    && !(defined(BLADE_POOL_CACHE_OFF) && BLADE_POOL_CACHE_OFF) \
+    && !(defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS)
+#  define BLADE_POOL_PLACED 1
+#include <cstdint>
+#include <cstdlib>
+// madvise under a name of our own: <sys/mman.h> would put its names beside the program's functions.
+extern "C" int blade_sys_madvise(void*, size_t, int) noexcept __asm__("madvise");
+// The sized and the nothrow forms of the library call these.
+#  define BLADE_POOL_NEW_OPERATORS \
+    void* operator new[](std::size_t bytes) { return ::blade_pool::new_block(bytes); } \
+    void operator delete[](void* p) noexcept { std::free(p); } \
+    void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+#else
+#  define BLADE_POOL_PLACED 0
+#  define BLADE_POOL_NEW_OPERATORS
 #endif
 #if defined(BLADE_POOL_CACHE_STATS) && BLADE_POOL_CACHE_STATS
 #include <atomic>
@@ -169,6 +211,46 @@ namespace blade_pool {
     // types, and std::complex of a floating type.
     template<class T> struct cacheable : std::is_arithmetic<T> {};
     template<class F> struct cacheable<std::complex<F>> : std::is_floating_point<F> {};
+
+#if BLADE_POOL_PLACED
+    // What the program's operator new[] does (BLADE_POOL_NEW_OPERATORS, below): malloc for a small block; a large one starts
+    // on a cache line, and a very large one asks for huge pages. free() takes each of them back, by the C standard.
+    inline void* new_block(size_t bytes) {
+        const bool huge = BLADE_POOL_HUGE_MIN && bytes >= size_t(BLADE_POOL_HUGE_MIN);
+        void* p;
+        if (huge || (BLADE_POOL_ALIGN_MIN && bytes >= size_t(BLADE_POOL_ALIGN_MIN))) {
+            const size_t whole = (bytes + 63) & ~size_t(63);
+            p = whole < bytes ? nullptr : std::aligned_alloc(64, whole);
+        }
+        else p = std::malloc(bytes ? bytes : 1);
+        if (!p) throw std::bad_alloc();
+        if (huge) {
+            const uintptr_t page = 4096;   // a multiple of a larger page size is refused, and nothing is lost
+            const uintptr_t lo = ((uintptr_t)p + page - 1) & ~(page - 1), hi = ((uintptr_t)p + bytes) & ~(page - 1);
+            (void)blade_sys_madvise((void*)lo, hi - lo, 14 /* MADV_HUGEPAGE */);
+        }
+        return p;
+    }
+#endif
+    // BLADE_POOL_POISON (a test instrument): each block is filled with NaN bytes before it is handed out, fresh or kept, so a
+    // cell that the program reads and never wrote shows in its values.
+#if defined(BLADE_POOL_POISON) && BLADE_POOL_POISON
+    template<class T> inline T* handed_out(T* p, size_t cells) {
+        if constexpr (cacheable<T>::value) {
+            volatile unsigned char* b = reinterpret_cast<volatile unsigned char*>(p);
+            for (size_t i = 0; i < cells * sizeof(T); i++) b[i] = 0xFF;
+        }
+        return p;
+    }
+#else
+    template<class T> inline T* handed_out(T* p, size_t) { return p; }
+#endif
+    // A fresh pool, released by delete[]. No cell is initialized: `new std::complex<F>[n]` would
+    // write zeros over the whole block, a pass the program's own stores repeat (gap G1312).
+    template<class T> inline T* fresh_block(size_t cells) {
+        if constexpr (std::is_arithmetic<T>::value || !cacheable<T>::value) return handed_out(new T[cells], cells);
+        else return handed_out(static_cast<T*>(::operator new[](cells * sizeof(T))), cells);
+    }
 
 #if defined(BLADE_POOL_CACHE_STATS) && BLADE_POOL_CACHE_STATS
     // Process-wide counters (atomics: OpenMP workers allocate too).
@@ -349,7 +431,7 @@ namespace blade_pool {
         operation.success();
         return result;
 #else
-        return new T[cells];
+        return fresh_block<T>(cells);
 #endif
     }
     template<class T> inline void release(T* p, size_t cells) {
@@ -409,7 +491,7 @@ namespace blade_pool {
     // when the thread ends (the main thread's runs at exit, before statics).
     struct Reaper { ~Reaper() { flush(); tl_cache.dead = true; } };
 
-    template<class T> inline T* alloc(size_t cells) {
+    template<class T> inline T* alloc_any(size_t cells) {
         require_bytes_fit<T>(cells);
         BLADE_WS_ALLOC(cells * sizeof(T));
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
@@ -417,10 +499,7 @@ namespace blade_pool {
 #endif
         if constexpr (cacheable<T>::value) {
 #if BLADE_POOL_SMALL_ON
-            if (T* kept = small_take<T>(cells)) {
-                if constexpr (!std::is_arithmetic<T>::value) std::fill(kept, kept + cells, T());
-                return kept;
-            }
+            if (T* kept = small_take<T>(cells)) return handed_out(kept, cells);
 #endif
             if (eligible<T>(cells)) {
                 Cache& c = tl_cache;
@@ -428,8 +507,6 @@ namespace blade_pool {
                 for (size_t k = c.n; k-- > 0; ) {            // newest first: the hottest pages
                     if (c.s[k].type == type && c.s[k].cells == cells) {
                         T* r = static_cast<T*>(c.s[k].p);
-                        // a fresh new std::complex<F>[] is all zeros; so is a reused one
-                        if constexpr (!std::is_arithmetic<T>::value) std::fill(r, r + cells, T());
                         {
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
                         const size_t bytes = c.s[k].bytes;
@@ -446,7 +523,7 @@ namespace blade_pool {
 #if defined(BLADE_POOL_CAPACITY_DIAGNOSTICS) && BLADE_POOL_CAPACITY_DIAGNOSTICS
                         operation.success();
 #endif
-                        return r;
+                        return handed_out(r, cells);
                     }
                 }
                 BLADE_POOL_COUNT(fresh);
@@ -459,7 +536,7 @@ namespace blade_pool {
                         operation.success();
                         return result;
 #else
-                        return new T[cells];
+                        return fresh_block<T>(cells);
 #endif
                     }
                     catch (const std::bad_alloc&) {
@@ -476,8 +553,22 @@ namespace blade_pool {
         operation.success();
         return result;
 #else
-        return new T[cells];
+        return fresh_block<T>(cells);
 #endif
+    }
+
+    // A block of the retained band, by a call the compiler knows to answer storage nothing else names. Inline, it sees
+    // a pointer loaded from the cache, which may alias anything, and reloads across the stores of a loop: twofir's
+    // kernel took 3.9 ms, 3.5 with this. Smaller blocks come from new[], of which it knows as much.
+#if defined(__GNUC__)
+    __attribute__((noinline, malloc))
+#endif
+    inline void* alloc_band_bytes(void* (*make)(size_t), size_t cells) { return make(cells); }
+    template<class T> inline T* alloc(size_t cells) {
+        if constexpr (cacheable<T>::value)
+            if (eligible<T>(cells))
+                return static_cast<T*>(alloc_band_bytes([](size_t n) -> void* { return alloc_any<T>(n); }, cells));
+        return alloc_any<T>(cells);
     }
 
     template<class T> inline void release(T* p, size_t cells) {

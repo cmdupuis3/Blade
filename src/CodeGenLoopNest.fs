@@ -6510,6 +6510,10 @@ let genIncludesExternal () : string list =
          [ $"// BLADE_POOL_RETAIN={retention.Setting}: the opt-in pool-retention arm ({retention.MaxBlockMB} MB blocks / {retention.BudgetMB} MB per thread{smallNote}; nested_array_utilities.hpp blade_pool)" ]
          @ (defines |> List.map (fun (name, bytes) -> $"#define {name} {bytes}")))
     @
+    // BLADE_POOL_HUGE / BLADE_POOL_ALIGN: the same way, and nothing by default
+    (Blade.Toolchain.poolPlacementDefines (Blade.Toolchain.poolPlacement ())
+     |> List.map (fun (name, bytes) -> $"#define {name} {bytes}"))
+    @
     ["#include <cstdint>"
      "#include <cstdlib>"
      "#include <cmath>"

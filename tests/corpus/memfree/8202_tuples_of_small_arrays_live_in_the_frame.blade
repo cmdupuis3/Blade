@@ -1,0 +1,64 @@
+// TEST: small arrays that a call returns in a tuple or a struct are written into the caller's frame
+// Gap G1314: a member each, taken apart or read in place, lent on, chosen from, beside a number and beside an array
+// too large for a frame. Members handed on or returned, and a recursion's, stay on the heap.
+type R = Idx<3>
+type W = Idx<70>
+type M = Array<Float64 like R, R>
+type V = Array<Float64 like R>
+struct State { p: M, x: V, t: Float64 }
+function advance(m: M, v: V) -> (M, V) = {
+    let mm = (range<R, R> <@> lambda(i, j) -> 0.5 * m(i, j) + v(i) * v(j)) |> compute
+    let w = method_for(range<R>) <@> lambda(i) -> prodsum(mm(i), v) / (1.0 + mm(0, 0)) |> compute
+    (mm, w)
+}
+function twice_advanced(m: M, v: V) -> Float64 = {
+    let (a, b) = advance(m, v)
+    let (c, d) = advance(a, b)
+    let e = if c(0, 0) > 0.7 then c else a
+    reduce(e, (+), axes = 2) + reduce(d, (+))
+}
+function stepped(s: State) -> State = {
+    let mm = (range<R, R> <@> lambda(i, j) -> 0.5 * s.p(i, j) + s.x(i) * s.x(j)) |> compute
+    State { p = mm, x = s.x * 0.5 |> compute, t = s.t + 1.0 }
+}
+function two_steps(s: State) -> Float64 = {
+    let a = stepped(s)
+    let b = stepped(a)
+    reduce(b.p, (+), axes = 2) + reduce(b.x, (+)) + a.x(0) + b.t
+}
+// a member a frame does not keep
+function wide(v: V) -> (V, Array<Float64 like W>) =
+    (v * 2.0 |> compute, method_for(range<W>) <@> lambda(i) -> Float64(i) + v(0) |> compute)
+function reads_wide(v: V) -> Float64 = {
+    let (a, b) = wide(v)
+    reduce(a, (+)) + b(69)
+}
+// one member leaves, the other dies
+function keeps_one(m: M, v: V) -> V = {
+    let (a, b) = advance(m, v)
+    let s = a(0, 0)
+    if s > 100.0 then v else b
+}
+// the arrays outlive the block that took them apart
+function rebound(m: M, v: V) -> Float64 = {
+    let mut x = v
+    let (a, b) = advance(m, v)
+    x = b
+    x(0) = x(0) + 1.0
+    reduce(x, (+)) + b(0)
+}
+let m0: M = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+let v0: V = [1.0, 0.5, 0.25]
+let r1 = twice_advanced(m0, v0)
+let r2 = two_steps(State { p = m0, x = v0, t = 0.0 })
+let r3 = reads_wide(v0)
+let r4 = reduce(keeps_one(m0, v0), (+))
+let r5 = rebound(m0, v0)
+// each trip has its own
+let r6 = reduce(method_for(range<Idx<50>>) <@> lambda(k) -> twice_advanced(m0, v0 * Float64(k)), (+))
+// EXPECT: r1 = 4.78088307427561
+// EXPECT: r2 = 5.984375
+// EXPECT: r3 = 73.5
+// EXPECT: r4 = 1.26875
+// EXPECT: r5 = 2.99375
+// EXPECT: r6 = 278323.509445608

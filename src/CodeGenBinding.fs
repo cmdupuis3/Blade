@@ -12396,6 +12396,39 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
             let frees = popAllocScopeFrees (ind + "    ")
             (givenUpStores (ind + "    ") frame @ code, frees)
         finally truncateAllocScopeStack allocDepth
+    // An array this frame cannot place the last use of was handed to the function's
+    // `frame_pools`, which a loop would fill with one array a step until the call returns.
+    // Its names are lets of this body, so where the body gives no array to a name from
+    // outside, a holder of the step's own takes them, and each step frees what it made
+    // (gap G1317).
+    let bodyCode =
+        let count (part: string) (l: string) =
+            let mutable n = 0
+            let mutable i = l.IndexOf(part, System.StringComparison.Ordinal)
+            while i >= 0 do
+                n <- n + 1
+                i <- l.IndexOf(part, i + part.Length, System.StringComparison.Ordinal)
+            n
+        let holds = bodyCode |> List.sumBy (count "__fr_pools->hold")
+        // (a closure that assigns an outer name is handed the holder by name)
+        if holds = 0 || holds <> (bodyCode |> List.sumBy (count "__fr_pools")) then bodyCode
+        else
+            let values = bodyLets |> List.collect (snd >> allSubExprsWithExtents)
+            let own = System.Collections.Generic.HashSet<IRId>(bodyLets |> List.map fst)
+            for e in values do (match e with IRLet (id, _, _) -> own.Add id |> ignore | _ -> ())
+            let keepsNone (ty: IRType) = try namesNoStorage false ty with ex when not (Blade.Failure.mustSurface ex) -> false
+            let stays =
+                values |> List.forall (fun e ->
+                    match e with
+                    | IRAssign (LVVar t, v) -> own.Contains t || keepsNone (inferExprType v)
+                    | IRAssign (IndexOfNamed (_, ArrayElem at, _, _), _) -> keepsNone at.ElemType
+                    | IRAssign (_, v) -> keepsNone (inferExprType v)
+                    | _ -> true)
+            if not stays then bodyCode
+            else
+                [ $"{ind}    nested_array_utilities::frame_pools __fr_held;   // freed at the end of the step"
+                  $"{ind}    auto* const __fr_pools = &__fr_held;" ]
+                @ bodyCode
     let (chainHead, loopHead, loopTail) =
         match cellChain with
         | Some (entry, elem) ->

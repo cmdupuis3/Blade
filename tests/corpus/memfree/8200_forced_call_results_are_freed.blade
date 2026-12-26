@@ -1,0 +1,37 @@
+// TEST: a call's result that a function forces and returns is freed by the caller
+// Gap G1310: `f(x) |> compute` as a function's result is `f(x)`, and the caller owns it. A generic function and a
+// concrete one, the arms of an `if`, a member of a tuple. `blade run --memcheck` leaves nothing that grows with Trips.
+type C = Idx<67>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+function scale(a: T^1, k: T^0) -> T^1 = a * k
+function shift(a: A, k: Float64) -> A = a + k
+function forced(x: A, c: Float64) -> A = scale(x, c) |> compute
+function forced_twice(x: A, c: Float64) -> A = forced(x, c) |> compute
+function either(x: A, c: Float64) -> A = if c > 0.02 then scale(x, c) |> compute else shift(x, c) |> compute
+function both(x: A, c: Float64) -> (A, Float64) = (shift(x, c) |> compute, c)
+// a row of a recursion, whose other rows are freed
+function settled(x: A) -> A = {
+    let rec w: Array<Float64 like Idx<30>, C> =
+        match w with
+        | zero -> zero
+        | zero :: s -> zero :: x
+        | prefix :: n while prefix(n - 1, 1) > 0.01 -> prefix :: prefix(n - 1) * 0.5
+    w((29 : Idx<30>)) |> compute
+}
+let x: A = method_for(range<C>) <@> lambda(i) -> Float64(i) |> compute
+let rec s: Array<Float64 like Trips> =
+    match s with
+    | zero -> zero
+    | prefix :: t -> prefix :: {
+        let p = prefix(t - 1) * 0.001
+        let a = forced(x, p + 1.0)
+        let b = forced_twice(x, 2.0)
+        let c = either(x, Float64(t) * 0.001)
+        let (d, e) = both(x, 1.0)
+        a(66) + b(1) + c(2) + d(3) + e }
+let rows = reduce(method_for(range<Trips>) <@> lambda(k) -> reduce(settled(x * Float64(k) |> compute), (+)), (+))
+let first = s(0)
+let last = s(39)
+// EXPECT: first = 75.0
+// EXPECT: rows = 647.75390625

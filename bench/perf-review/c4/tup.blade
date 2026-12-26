@@ -1,0 +1,17 @@
+type R = Idx<3>
+type M = Array<Float64 like R, R>
+type V = Array<Float64 like R>
+function advance(m: M, v: V, k: Int64) -> (M, V) = {
+    let mm = (range<R, R> <@> lambda(i, j) -> 0.5 * m(i, j) + v(i) * v(j)) |> compute
+    let w = method_for(range<R>) <@> lambda(i) -> prodsum(mm(i), v) / (1.0 + mm(0, 0)) |> compute
+    (mm, w)
+}
+function go(m: M, v: V, k: Int64) -> Float64 = {
+    let (a, b) = advance(m, v, k)
+    let (c, d) = advance(a, b, k)
+    let e = if c(0, 0) > 0.7 then c else a
+    reduce(e, (+), axes = 2) + reduce(d, (+)) + Float64(k) * 0.000001
+}
+let m0: M = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+let v0: V = [1.0, 0.5, 0.25]
+let tot = reduce(method_for(range<Idx<1000000>>) <@> lambda(k) -> go(m0, v0, Int64(k)), (+))

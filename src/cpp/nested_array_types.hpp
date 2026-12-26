@@ -28,6 +28,9 @@
 #include <unordered_set>   // frame_pools
 #include <utility>
 #include <vector>
+#if defined(_OPENMP)
+#include <omp.h>           // frame_pools: is this a threaded nest?
+#endif
 #include "nested_array_utilities.hpp"
 #include "index_types.h"   // compound_index_t (+ tabulated bases) for Compound<T,RANK>
 
@@ -166,15 +169,52 @@ namespace nested_array_utilities {
     // that no name of it outlives the call (CodeGenLoopNest, computeClosedFrames) hands it over here where it is made, and
     // it is freed when the call ends: after the returned value is computed, and never when that value names it (`leave`).
     // The wrappers may be pointed elsewhere meanwhile: a pool is known by its address, not by a name.
+    // Nothing here goes to the heap in the common case (gap G1315): the first pools stand in the object, and so does what
+    // frees each, for a kernel may be called a million times and hold one small array a call.
     class frame_pools {
-        struct held { const void* key; const void* first; const void* last; const size_t* table; std::function<void()> free; };
-        std::vector<held> pools_;
-        void add(held h) {
+        // How to free one pool: a closure of plain data (names of storage), kept in place.
+        class release_fn {
+            static constexpr size_t kBytes = 96;
+            alignas(std::max_align_t) unsigned char buf_[kBytes];
+            void (*run_)(void*, bool) = nullptr;             // frees the pool (true), or lets it go; the closure ends either way
+        public:
+            release_fn() = default;
+            template<typename F>
+            explicit release_fn(const F& f) {
+                if constexpr (sizeof(F) <= kBytes && std::is_trivially_copyable<F>::value) {
+                    new (static_cast<void*>(buf_)) F(f);
+                    run_ = [](void* b, bool free) { if (free) (*static_cast<F*>(b))(); };
+                } else {
+                    F* made = new F(f);
+                    new (static_cast<void*>(buf_)) (F*)(made);
+                    run_ = [](void* b, bool free) { F* g = *static_cast<F**>(b); if (free) (*g)(); delete g; };
+                }
+            }
+            explicit operator bool() const { return run_ != nullptr; }
+            void end(bool free) { if (run_) { auto run = run_; run_ = nullptr; run(buf_, free); } }
+            void drop() { end(false); }
+            void operator()() { end(true); }
+        };
+        struct held { const void* key; const void* first; const void* last; const size_t* table; release_fn free; };
+        static constexpr size_t kHere = 8;
+        held here_[kHere];
+        std::vector<held> more_;
+        size_t n_ = 0;
+        held& at(size_t k) { return k < kHere ? here_[k] : more_[k - kHere]; }
+        void push(const held& h) {
+            if (n_ < kHere) here_[n_] = h; else more_.push_back(h);
+            n_++;
+        }
+        void add(const held& h) {
             // a kernel of a threaded nest may make one
 #if defined(_OPENMP)
+            if (omp_in_parallel()) {
 #pragma omp critical(blade_frame_pools)
+                push(h);
+                return;
+            }
 #endif
-            pools_.push_back(std::move(h));
+            push(h);
         }
     public:
         frame_pools() = default;
@@ -189,35 +229,53 @@ namespace nested_array_utilities {
             std::array<size_t, N> lengths;
             for (size_t d = 0; d < N; d++) lengths[d] = a.extents[d];
             auto data = a.data;
-            add({ a.data, first, first + cells, table, [data, lengths, free]() { free(Array<T, N>{ data, lengths.data() }); } });
+            add({ a.data, first, first + cells, table, release_fn([data, lengths, free]() { free(Array<T, N>{ data, lengths.data() }); }) });
         }
         // Storage of another shape, or a table alone.
         template<typename F>
-        void hold_block(const void* key, F free) { add({ key, nullptr, nullptr, nullptr, std::move(free) }); }
+        void hold_block(const void* key, F free) { add({ key, nullptr, nullptr, nullptr, release_fn(free) }); }
         // The caller of the function takes `a`, or the array `a` is a row of. A table `a` does not bring stays.
         template<typename T, size_t N>
         void leave(const Array<T, N>& a) {
             size_t own = 1;
             for (size_t d = 0; d < N; d++) own *= a.extents[d];
-            const void* at = own ? pool_base(a.data) : nullptr;
+            const void* base = own ? pool_base(a.data) : nullptr;
             std::less<const void*> before;
-            for (held& h : pools_)
-                if (h.free && (h.key == a.data || h.key == a.extents || (own && h.first != h.last && !before(at, h.first) && before(at, h.last)))) {
-                    h.free = nullptr;
+            for (size_t k = 0; k < n_; k++) {
+                held& h = at(k);
+                if (h.free && (h.key == a.data || h.key == a.extents || (own && h.first != h.last && !before(base, h.first) && before(base, h.last)))) {
+                    h.free.drop();
                     if (h.table == a.extents) h.table = nullptr;
                 }
+            }
         }
         // The same for a keyed array, of which no part is returned by itself.
         template<typename A>
         void leave_whole(const A& a) {
-            for (held& h : pools_) if (h.key == a.data) h.free = nullptr;
+            for (size_t k = 0; k < n_; k++) if (at(k).key == a.data) at(k).free.drop();
         }
         ~frame_pools() {
             // two entries may be one pool (scratch reuse); the tables go last, a pool's free reads one
+            if (n_ <= kHere) {
+                bool gone[kHere];                            // nothing more to free under this entry's key
+                for (size_t k = 0; k < n_; k++) gone[k] = !here_[k].free;
+                for (size_t k = n_; k-- > 0; ) {
+                    bool dead = gone[k];
+                    for (size_t m = 0; !dead && m < n_; m++) dead = gone[m] && here_[m].key == here_[k].key;
+                    if (!dead) { here_[k].free(); gone[k] = true; } else here_[k].free.drop();
+                }
+                for (size_t k = 0; k < n_; k++) {
+                    const size_t* table = here_[k].table;
+                    bool dead = table == nullptr;
+                    for (size_t m = 0; !dead && m < n_; m++) dead = here_[m].key == table || (m < k && here_[m].table == table);
+                    if (!dead) delete[] table;
+                }
+                return;
+            }
             std::unordered_set<const void*> freed;
-            for (const held& h : pools_) if (!h.free) freed.insert(h.key);
-            for (size_t k = pools_.size(); k-- > 0; ) if (pools_[k].free && freed.insert(pools_[k].key).second) pools_[k].free();
-            for (const held& h : pools_) if (h.table && freed.insert(h.table).second) delete[] h.table;
+            for (size_t k = 0; k < n_; k++) if (!at(k).free) freed.insert(at(k).key);
+            for (size_t k = n_; k-- > 0; ) { if (at(k).free && freed.insert(at(k).key).second) at(k).free(); else at(k).free.drop(); }
+            for (size_t k = 0; k < n_; k++) if (at(k).table && freed.insert(at(k).table).second) delete[] at(k).table;
         }
     };
 

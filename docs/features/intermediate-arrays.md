@@ -22,6 +22,7 @@ let c = a + b * a - b |> compute      // one loop, no arrays for the steps
 | Drops range checks that index sets, loop bounds and conditions prove | `range-proof` | `BLADE_RANGE_PROOF` |
 | Keeps a small array of fixed shape in the frame, not on the heap | `stack-cells` | `BLADE_STACK_CELLS` |
 | Reads the rows a kernel takes straight from the array's cells, without the row table | `direct-rows` | `BLADE_DIRECT_ROWS` |
+| Makes `let b = a` in a function a second name, where nobody writes either | `copy-elision` | `BLADE_COPY_ELIDE` |
 | Lets a recursion's step write its row itself | `row-dest` | `BLADE_ROW_DEST` |
 
 Set a switch to `0` to compare. None of these changes which values a program computes, apart from
@@ -46,7 +47,8 @@ let t = trace(m)
 // EXPECT: t = 15.0
 ```
 
-Larger arrays stay on the heap, and so do the arrays of a function that calls itself and of the functions
+The small arrays of a tuple or a struct that a call returns go to the caller's frame too, each on its own
+(C++ back end). Larger arrays stay on the heap, and so do the arrays of a function that calls itself and of the functions
 it calls: their frames stay small, so the recursion can go as deep as before.
 
 ## When it does not
@@ -81,6 +83,12 @@ let r = second_row(1)
 
 A `mut` parameter that a function hands back, or a row of one, stays the caller's own array: nothing is
 copied and nothing is freed twice.
+
+## Where an array lies
+
+On Linux an array of 4 KB or more starts on a cache line, and one of 4 MB or more asks the system for huge
+pages. Both save time when the array is first written. `BLADE_POOL_ALIGN` and `BLADE_POOL_HUGE` change the
+limits, and `blade plan` prints them as `pool placement`.
 
 ## Not built
 

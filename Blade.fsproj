@@ -302,6 +302,7 @@
     <Compile Include="src/OptimizeDecompact.fs" />
     <Compile Include="src/OptimizeCallElision.fs" />
     <Compile Include="src/OptimizeTranspose.fs" />
+    <Compile Include="src/OptimizeCopyElision.fs" />
     <Compile Include="src/OptimizeInPlace.fs" />
     <Compile Include="src/OptimizeStreaming.fs" />
     <Compile Include="src/OptimizeAssemblyDest.fs" />

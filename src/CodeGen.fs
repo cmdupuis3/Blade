@@ -3212,18 +3212,24 @@ let private fileScopeLines (m: EmittedModule) : string list =
 
 /// Small arrays of fixed shape move into the frame that frees them, and a second
 /// body of a function writes its result in place (CodeGenSmallStorage.settleCpp).
-let private settleSmallStorage (m: EmittedModule) : EmittedModule =
+let private settleSmallStorage (types: IRTypeDef list) (m: EmittedModule) : EmittedModule =
+    // the fields of each struct, in the order its literal gives them
+    let structs =
+        types |> List.choose (function
+            | IRTDStruct (name, fields) -> Some (typeCppName name, fields |> List.map (fst >> fieldCppName))
+            | _ -> None)
+        |> Map.ofList
     let settle (section: int) (items: EmittedItem list) =
         items |> List.map (fun it -> (section, { CppItem.Name = it.Callable; Forward = it.Forward; Lines = it.Lines }))
-    let settled = settleCpp (settle 0 m.Functions @ settle 1 m.Setup @ settle 2 m.Compute)
+    let settled = settleCpp structs (settle 0 m.Functions @ settle 1 m.Setup @ settle 2 m.Compute)
     let section (k: int) =
         settled |> List.choose (fun (s, it) -> if s = k then Some { Callable = it.Name; Forward = it.Forward; Lines = it.Lines } else None)
     { m with Functions = section 0; Setup = section 1; Compute = section 2 }
 
 /// resolveShadowFrames over a module's items, all analyzed together (a
 /// file-scope function and a main-local lambda call each other).
-let private settleFrames (m: EmittedModule) : EmittedModule =
-    let m = settleSmallStorage m
+let private settleFrames (types: IRTypeDef list) (m: EmittedModule) : EmittedModule =
+    let m = settleSmallStorage types m
     let settled =
         List.map2 (fun (it: EmittedItem) lines -> { it with Lines = lines })
             (m.Functions @ m.Setup @ m.Compute)
@@ -4628,7 +4634,7 @@ let private genModuleCore (wholeProgram: bool) (spool: Blade.OptimizePrivateSpoo
     // Settle every shadow-frame marker before the code leaves this function:
     // every item is analyzed together (a file-scope function and a
     // main-local lambda call each other across them) and rewritten apart.
-    settleFrames { Preamble = preamble; Functions = List.ofSeq functions; Setup = []; Compute = List.ofSeq compute }
+    settleFrames modul.Types { Preamble = preamble; Functions = List.ofSeq functions; Setup = []; Compute = List.ofSeq compute }
 
 /// Low-level callers supply one module without whole-program demand evidence:
 /// (file-scope text, main's statements), every callable as emitted (the
@@ -4756,7 +4762,7 @@ let private genModuleSplitCore (wholeProgram: bool) (spool: Blade.OptimizePrivat
     cell.Value <- cell.Value @ finalCtx.Warnings.Value
     (moduleTupleChildrenCell ()).Value <- finalCtx.TupleChildren
     // See genModule: markers are resolved across all the items at once.
-    settleFrames { Preamble = preamble; Functions = List.ofSeq functions; Setup = List.ofSeq setup; Compute = List.ofSeq compute }
+    settleFrames modul.Types { Preamble = preamble; Functions = List.ofSeq functions; Setup = List.ofSeq setup; Compute = List.ofSeq compute }
 
 /// (file-scope text, setup statements, compute statements); see genModule.
 let genModuleSplit (modul: IRModule) (builder: IRBuilder) : string list * string list * string list =

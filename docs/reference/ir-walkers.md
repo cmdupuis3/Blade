@@ -565,6 +565,8 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Lowering.fs | `maScanValueUses/scanComp` | 5 | 2 | exhaustive (no default arm) |
 | src/Lowering.fs | `armComputesArray` | 11 | 3 | spine -- a block arm's lets and result; default writeRulesIsDeferredForm = "a map or a choice", and any other form is left as written: the lanes render it, or refuse it |
 | src/Lowering.fs | `armIsArray` | 5 | 3 | spine -- the arms of a choice; default = the value's own type |
+| src/Lowering.fs | `returnBareCalls/tail` | 13 | 3 | spine -- lets, arms and members down to what a body returns; default = "no forced call here", left as written |
+| src/Lowering.fs | `returnBareCalls/row` | 6 | 3 | spine -- the lets ahead of the result; default = "no forced row here", left as written |
 | src/Lowering.fs | `writeRulesDeferredBinders/norm` | 4 | 3 | spine -- a block initializer's let-chain result; default v = "the value itself", the classification computeDeferredIds and the C++ emitter use for a let's value |
 | src/Lowering.fs | `swParamCandidatesFrom/rebound` | 8 | 3 | spine -- whether a name's alias chain passes a rebound binder; default false for a non-name, safe because w.Resolve follows only the same IRVar chain and swParamOfHead otherwise answers None (unknown) |
 | src/Lowering.fs | `writeRulesExprHoldsStorageF` | 13 | finding | K10-F6 |
@@ -676,6 +678,11 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizeComputeElision.fs | `elideSingleConsumerComputesModule/processSpine` | 306 | 3 | spine -- one let spine's compute-to-consumer candidates; every unlisted let value, consumer or operand shape declines or keeps the statement as written, so the default is "no elision" |
 | src/OptimizeComputeElision.fs | `elideSingleConsumerComputesModule/flatten#1` | 4 | 3 | spine -- a let spine to its tail; default (lets, t) = "the tail", safe because processSpine drops only a let it proved, rewrites the tail only as that let's consumer and rebuilds the chain on it |
 | src/OptimizeComputeElision.fs | `elideSingleConsumerComputesModule/flatten#2` | 4 | 3 | spine -- the rebuilt top-level spine's lets; default [] = "the IRLit false sentinel tail", safe because the spine is built over that sentinel and processSpine never rewrites a tail that reads nothing |
+| src/OptimizeCopyElision.fs | `storeRoot` | 5 | 3 | spine -- an assignment target down to its name; default None = "no name", which declines |
+| src/OptimizeCopyElision.fs | `elideLocalCopies/storesWithin` | 21 | 3 | channel -- the bodies of the callables an expression names; the expression itself is walked whole (iterIRExpr), so the default is "this node stores nothing" |
+| src/OptimizeCopyElision.fs | `elideLocalCopies/results` | 9 | 3 | spine -- the result of a scope; default = "not this name" |
+| src/OptimizeCopyElision.fs | `elideLocalCopies/distance` | 11 | 3 | spine -- sums with a literal down to a name; default None = "not of that form" |
+| src/OptimizeCopyElision.fs | `elideLocalCopies/apart` | 19 | 3 | whitelist -- the arms of a guarded row and the names for one; default false = "may be written", which keeps the copy |
 | src/OptimizeCse.fs | `cseModule/unroll` | 9 | 3 | spine -- a body's let spine, nested let values flattened in order; default ([], e) = "the return value", safe because rewriteBody shares values only among the listed lets and rebuilds them in front of the return |
 | src/OptimizeDecompact.fs | `decompactRowFoldModule/rootOf` | 5 | 3 | spine -- assignment target's root id for assignedAnywhere; default None = "no id here", safe because only an IRVar root can name the body let dcBodyLetNotAssigned asks about |
 | src/OptimizeDecompact.fs | `decompactRowFoldModule/go` | 57 | 3 | whitelist -- locates a pool / vector: a parameter, an alias of one, or an earlier \\|> compute / array-literal let; default answers None or an Error proof, so the decompaction host declines |

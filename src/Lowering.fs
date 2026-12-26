@@ -6364,6 +6364,41 @@ let rec private armIsArray (e: IRExpr) : bool =
     | IRIf (_, t, f) -> armIsArray t || armIsArray f
     | IRMatch (_, cases) -> cases |> List.exists (fun c -> armIsArray c.Body)
     | e -> writeRulesTypeIsArray e || (IRLift.arrayStageInPlace e).IsSome
+// `f(x) |> compute` as what a function returns is `f(x)`: a call has made its array when it
+// is done, and every lane writes the bare call. The proofs of who owns a returned array read
+// a call, not a forced one, so the caller freed nothing: one array a call (gap G1310). Last
+// of the passes: no inliner sees the bare call.
+// A forced row of an array the body made (`w(49) |> compute`) is the same: the bare row
+// leaves as a copy and its array is freed, where the forced one left as a row of the whole.
+let private returnBareCalls (f: IRCallable) : IRCallable =
+    let lets = System.Collections.Generic.Dictionary<IRId, IRExpr>()
+    iterIRExpr (function IRLet (id, v, _) -> lets[id] <- v | _ -> ()) f.Body
+    let madeHere (id: IRId) =
+        match lets.TryGetValue id with
+        | true, v -> not (writeRulesIsDeferredForm (snd (IRLift.peelLetChain v))) && writeRulesTypeIsArray v
+        | _ -> false
+    // WALKER: spine -- lets, arms and members down to what a body returns; default = "no forced call here", left as written
+    let rec tail (e: IRExpr) : IRExpr =
+        StackGuard.check "returned value" Blade.Ast.noSpan
+        match e with
+        | IRCompute inner ->
+            (match tail inner with
+             | IRAppAt _ as call when writeRulesTypeIsArray call -> call
+             | _ -> e)
+        | IRLet (id, v, body) -> IRLet (id, v, tail body)
+        | IRIf (c, a, b) -> IRIf (c, tail a, tail b)
+        | IRMatch (subject, cases) -> IRMatch (subject, cases |> List.map (fun c -> { c with Body = tail c.Body }))
+        | IRTuple es -> IRTuple (es |> List.map tail)
+        | IRStructLit (name, fields) -> IRStructLit (name, fields |> List.map (fun (field, v) -> (field, tail v)))
+        | e -> e
+    // WALKER: spine -- the lets ahead of the result; default = "no forced row here", left as written
+    let rec row (e: IRExpr) : IRExpr =
+        match e with
+        | IRLet (id, v, body) -> IRLet (id, v, row body)
+        | IRCompute (IRCompute _ as inner) -> (match row inner with IRIndex _ as bare -> bare | _ -> e)
+        | IRCompute (IRIndex (IRVar (id, _), _, _) as bare) when madeHere id && writeRulesTypeIsArray bare -> bare
+        | e -> e
+    { f with Body = row (tail f.Body) }
 // ---- the deferred binders -------------------------------------------------
 // The module bindings computeDeferredIds classifies (the classification
 // every lane's print pass reads), plus every let in a block or callable
@@ -12332,6 +12367,9 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         // name, so every lane and every optimizer pass below sees the
         // copy-on-bind binding `let b = x` (formalism 10.2; round K, lane k10b)
         let irModule = Blade.OptimizeAnalysis.normalizeStoredComputeCopies programFuncs irModule
+        // ... and inside a function the copy goes where nobody writes either name while
+        // it lives (rule `copy-elision v1`, gap G1313). Gate: BLADE_COPY_ELIDE.
+        let irModule = Blade.OptimizeCopyElision.elideLocalCopies programFuncs irModule
         // Every id another module names: the transpose normal form's and the
         // read-only alias plan's never-written closure treats such a name as
         // unjudged (Blade.Optimize.aliasWriteClosure). This is also PM19's and
@@ -12581,6 +12619,8 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
     let irModules = computeDeferredArms builder irModules
     let irModules =
         irModules |> List.map (splitDeferredBodyReadsModule builder irModules)
+    let irModules =
+        irModules |> List.map (fun m -> { m with Functions = m.Functions |> List.map returnBareCalls })
 
     // DEAD-POLYMORPH ELIMINATION, last and whole-program: a lambda lifted out
     // of a never-instantiated generic keeps that generic's type vars in its

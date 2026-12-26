@@ -549,7 +549,7 @@ let internal aliasWriteClosure (programFuncs: IRCallable list) (foreignRefs: Set
 
 /// The plain array shape the two copy paths (C++ materializeArrayCopyForm,
 /// the LLVM lane's copyArr) handle: one stored pool, plain or compact.
-let private aliasableArrayType (t: IRType) : bool =
+let internal aliasableArrayType (t: IRType) : bool =
     match stripUnits t with
     | ArrayElem at ->
         not at.IsVirtual

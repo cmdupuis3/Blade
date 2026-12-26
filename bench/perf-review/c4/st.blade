@@ -1,0 +1,24 @@
+type R = Idx<3>
+type M = Array<Float64 like R, R>
+type V = Array<Float64 like R>
+struct State { p: M, x: V, t: Float64 }
+function advance(s: State, k: Int64) -> State = {
+    let mm = (range<R, R> <@> lambda(i, j) -> 0.5 * s.p(i, j) + s.x(i) * s.x(j)) |> compute
+    let w = method_for(range<R>) <@> lambda(i) -> prodsum(mm(i), s.x) / (1.0 + mm(0, 0)) |> compute
+    State { p = mm, x = w, t = s.t + 1.0 }
+}
+function go(s: State, k: Int64) -> Float64 = {
+    let a = advance(s, k)
+    let b = advance(a, k)
+    reduce(b.p, (+), axes = 2) + reduce(b.x, (+)) + b.t
+}
+function inline_(m: M, v: V) -> (M, V, Float64) = (m + m |> compute, v * 2.0 |> compute, 1.0)
+function go2(m: M, v: V) -> Float64 = {
+    let (a, b, c) = inline_(m, v)
+    let q = inline_(a, b)
+    reduce(q[0], (+), axes = 2) + reduce(b, (+)) + c
+}
+let m0: M = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+let v0: V = [1.0, 0.5, 0.25]
+let s0 = State { p = m0, x = v0, t = 0.0 }
+let tot = reduce(method_for(range<Idx<1000000>>) <@> lambda(k) -> go(s0, Int64(k)) + go2(m0, v0), (+))

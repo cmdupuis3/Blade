@@ -908,6 +908,9 @@ let private withGate (var: string) (value: string | null) (f: unit -> 'a) : 'a =
 /// The cases that count the pools another pass leaves: small arrays stay on the
 /// heap (BLADE_STACK_CELLS=0), or there would be no pool to count.
 let private onHeap (cases: unit -> bool list) : bool list = withGate "BLADE_STACK_CELLS" "0" cases
+/// A case about what a pass does with a second name of an array (`let spare = x`): the
+/// name must be there to ask about, so copy elision (gap G1313), which removes it, is off.
+let private keepsCopies (case: unit -> bool) : bool = withGate "BLADE_COPY_ELIDE" "0" case
 
 // ---------------------------------------------------------------------------
 // Recursive-array windowing (rule `rec-window`, TypeCheckInfer
@@ -6268,7 +6271,7 @@ let private sameCellReturnCpp () =
       collision ()
       positive "memfree/037_same_cell_return_cpp_scalar_param_snapshot.blade" "scale_shift"
       decline "memfree/038_same_cell_return_caller_owned_declines.blade" "caller_owned" "not one direct fresh computed local map"
-      decline "memfree/039_same_cell_return_alias_fold_declines.blade" "retained" "retains an array/alias/deferred read"
+      keepsCopies (fun () -> decline "memfree/039_same_cell_return_alias_fold_declines.blade" "retained" "retains an array/alias/deferred read")
       decline "memfree/040_same_cell_return_second_array_declines.blade" "mixed" "return kernel/metadata"
       decline "memfree/041_same_cell_return_division_declines.blade" "divided" "return kernel/metadata" ]
 
@@ -14713,14 +14716,14 @@ let runOptimizeTests () =
               eplLlvmReleaseOrder ()
               eplRound4Cpp ()
               eplValidateRule ()
-              eplFailClosedDeclines ()
-              eplDeclineKeepsSiblingInline ()
+              keepsCopies eplFailClosedDeclines
+              keepsCopies eplDeclineKeepsSiblingInline
               eplLabelReadNotInlined ()
               eplValueTypePredicate ()
               eplDurableStart ()
               eplDuplicateReturnPinned ()
               eplValidateProvenance ()
-              eplKeptInlineWarns ()
+              keepsCopies eplKeptInlineWarns
               withGate "BLADE_FP_REPRO" "1" (fun () -> withGate "BLADE_OMP_THREADS" "1" (fun () ->
                 decisionCase "epilogue_legs_cse_probe_merges_without_event" eplCseProbeSrc "cse" applied "cse applied: without an event the equal maps merge"))
               withGate "BLADE_OMP_THREADS" "1" (fun () ->

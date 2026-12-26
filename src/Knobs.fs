@@ -426,6 +426,9 @@ let vectorMath =
 let stackCells =
     gateOn "BLADE_STACK_CELLS" []
         "Small storage: an array of fixed shape, at most 64 cells, that one scope makes and frees lives in the frame, and a call's result is written there."
+let copyElide =
+    gateOn "BLADE_COPY_ELIDE" []
+        "Copy elision: inside a function, `let b = a` over an array that nobody writes while b lives is a second name, not a copy."
 let ownedMove =
     gateOn "BLADE_OWNED_MOVE" []
         "The owned move: a whole-array reassignment of an owning binding frees its previous pool and takes the new one."
@@ -565,6 +568,25 @@ let poolRetain =
           v "<other>" "the default, with a warning" ]
         (ClearedAndPinned "default") Persisted true
         "The runtime allocator's pool-retention policy: the largest retained block, the retained-bytes budget, and the opt-in small-block cache."
+let poolHuge =
+    knob "BLADE_POOL_HUGE" Policy [ Compiler ] "4: blocks of 4 MB and more"
+        [ v "<MB>" "ask from this size, 1 to 1048576"
+          v "0 / off" "never ask"
+          v "<other>" "the default" ]
+        Cleared EnvOnly true
+        "Linux: the smallest fresh storage block the runtime asks huge pages for (madvise)."
+let poolAlign =
+    knob "BLADE_POOL_ALIGN" Policy [ Compiler ] "4096: blocks of 4 KB and more"
+        [ v "<bytes>" "align from this size, 64 to 1073741824"
+          v "0 / off" "leave the address to new[] (16 bytes)"
+          v "<other>" "the default" ]
+        Cleared EnvOnly true
+        "Linux, C++ lane: the smallest fresh storage block laid on a 64-byte boundary (the LLVM lane aligns every block)."
+let poolPoison =
+    knob "BLADE_POOL_POISON" Instrumentation [ Compiler ] "off"
+        [ v "1 / on" "fill every array's storage with NaN bytes before the program gets it, in both compiled lanes" ]
+        Untouched EnvOnly true
+        "Test instrument: a cell that a program reads and never wrote shows in its values. `blade test` keeps it."
 let workspaceCensus =
     knob "BLADE_WORKSPACE_CENSUS" Instrumentation [ Compiler ] "off: no census code"
         [ v "1 / on" "count per-worker scratch of threaded sites into the run record's `workspace` member" ]
@@ -764,7 +786,7 @@ let all : Knob list =
       foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; gemmTile; syrkTile; antisymTile; simplexTile; tileTune
       orbitFold; domainDiagonal; foldLanes; shortFolds; directRows; vectorMath; stackCells; foldRowSlots; orbitScatter; orbitPull
       orbitActions; joinThreads; march; fpContract; vectorWidth; gccPermGuard; stdlib; printSelection; printForm; printBits
-      tileCache; tileCacheVerbose; runRecord; poolRetain; ownedMove; workspaceCensus
+      tileCache; tileCacheVerbose; runRecord; poolRetain; poolHuge; poolAlign; poolPoison; copyElide; ownedMove; workspaceCensus
       privateSpool; llvm; llvmClang; exeCache; pch; toolchainFile; perfCounters
       phaseTiming; interpTimeoutMs; testJobs; interpJobs; optDiffJobs; interpReading; sessionInterpSteps; netcdfDir; blasFlavor; memberVerbose
       poolEarlyRelease

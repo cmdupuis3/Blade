@@ -1,0 +1,94 @@
+// TEST: a second name of an array is a copy exactly where that shows
+// Rule copy-elision v1 (gap G1313): `let b = a` in a function costs nothing where neither is written while b lives.
+type I = Idx<5>
+type A = Array<Float64 like I>
+type M = Array<Float64 like Idx<2>, I>
+let g: A = [1.0, 2.0, 3.0, 4.0, 5.0]
+let mut w: A = [1.0, 1.0, 1.0, 1.0, 1.0]
+// no copy: only read
+function read_only(x: A) -> Float64 = {
+    let b = x
+    reduce(b * b, (+))
+}
+// no copy: a kernel reads the second name as a capture
+function captured(x: A) -> Float64 = {
+    let b = x
+    reduce(method_for(range<I>) <@> lambda(i) -> b(i) * 2.0, (+))
+}
+// b costs nothing, c is written and stays a copy
+function one_written(x: A) -> Float64 = {
+    let b = x
+    let mut c = x
+    c(1) = 30.0
+    reduce(b, (+)) + 100.0 * reduce(c, (+))
+}
+// the copy is written
+function written(x: A) -> Float64 = {
+    let mut b = x
+    b(0) = 10.0
+    reduce(b, (+)) + 100.0 * x(0)
+}
+// the array is written after the copy was made
+function written_behind(k: Float64) -> Float64 = {
+    let mut a: A = method_for(range<I>) <@> lambda(i) -> k + Float64(i) |> compute
+    let b = a
+    a(0) = 50.0
+    reduce(b, (+)) + 100.0 * a(0)
+}
+// a parameter written through its own name
+function through_mut(a: mut Array<Float64 like I>) -> Float64 = {
+    let b = a
+    a(2) = 7.0
+    b(2)
+}
+// a function called while the copy lives writes the array behind both names
+function poke() -> Float64 = { w(3) = 9.0
+    w(3) }
+function by_a_call(k: Float64) -> Float64 = {
+    let b = w
+    let p = poke()
+    b(3) + k * p
+}
+// a view, and a store to what it views
+function view_of(k: Float64) -> Float64 = {
+    let mut m: M = method_for(range<Idx<2>>, range<I>) <@> lambda(j, i) -> k * Float64(j) + Float64(i) |> compute
+    let r = m(1)
+    let b = r
+    m(1, 4) = 0.0
+    b(4) + 100.0 * m(1, 4)
+}
+// the copy is the result, whole or as a member
+function result(x: A) -> A = {
+    let b = x
+    b
+}
+function member(x: A) -> (A, Float64) = {
+    let b = x
+    (b, b(0))
+}
+let v1 = read_only(g)
+let v2 = captured(g)
+let v3 = one_written(g)
+let v4 = written(g)
+let v5 = written_behind(1.0)
+let v6 = { let mut c: A = [1.0, 2.0, 3.0, 4.0, 5.0]
+           through_mut(c) }
+let v7 = by_a_call(1.0)
+let v8 = view_of(10.0)
+let v9 = { let mut c = result(g)
+           c(0) = 100.0
+           c(0) + g(0) }
+let v10 = { let (d, e) = member(g)
+            let mut c = d
+            c(0) = 100.0
+            c(0) + g(0) + e }
+// EXPECT: v1 = 55.0
+// EXPECT: v2 = 30.0
+// EXPECT: v3 = 4315.0
+// EXPECT: v4 = 124.0
+// EXPECT: v5 = 5015.0
+// EXPECT: v6 = 3.0
+// EXPECT: v7 = 10.0
+// EXPECT: v8 = 14.0
+// EXPECT: v9 = 101.0
+// EXPECT: v10 = 102.0
