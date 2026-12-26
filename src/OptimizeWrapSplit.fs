@@ -147,7 +147,6 @@ let private specialize (i: IRId) (n: int64) (lo: int64) (hi: int64) (body: IRExp
              | None -> ())
             None
     let boolLit b = IRLit (IRLitBool b)
-    // WALKER: rule -- rewrites remainders, comparisons and what they decide; default = the node over its rewritten children, safe because every replacement is the value the expression has on the stretch
     let rec go (env: Map<IRId, Affine>) (e: IRExpr) : IRExpr =
         // TAILCALLS-OFF: grows with the nesting of the kernel; guarded by StackGuard.
         StackGuard.check "wrap split" noSpan

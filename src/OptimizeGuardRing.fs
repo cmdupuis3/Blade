@@ -49,7 +49,6 @@ let rec private chainOf (acc: (IRId * IRExpr) list) (e: IRExpr) =
 
 let private rebuild (lets: (IRId * IRExpr) list) (tail: IRExpr) = List.foldBack (fun (id, v) acc -> IRLet (id, v, acc)) lets tail
 
-// WALKER: spine -- strips Int64 casts; default = the expression itself
 let rec private uncast (e: IRExpr) = match e with IRUnaryOp (IRCast (ETInt64, _), x) -> uncast x | x -> x
 
 let private isScalar (t: IRType) = match stripUnits t with IRTScalar _ | IRTIdxTagged _ -> true | _ -> false
@@ -103,6 +102,7 @@ let guardRingModule (programFuncs: IRCallable list) (modul: IRModule) : IRModule
                         let mutable seeded = false
                         let mutable bad : string option = None
                         let fail why = if bad.IsNone then bad <- Some why
+                        // WALKER: whitelist -- the statements ahead of the loop that name the trajectory; default () = "does not name it" (namesIn walked all of it), safe because nothing in it can read or write a row
                         let rec seedUse (e: IRExpr) =
                             match e with
                             | IRAssign (IndexOfNamed (b, _, i0 :: more, _), v) when b = bufId ->
