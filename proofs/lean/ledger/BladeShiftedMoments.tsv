@@ -1,22 +1,22 @@
 rocq_name	status	lean_ref	note
-rpow_r1	todo		
-smom_aff	todo		
-smom_0	todo		
-smom_1	todo		
-unshift	todo		
-raw_from_shifted	todo		
-shifted_from_raw	todo		
-central_preserved	todo		
-mean_tracked	todo		
-smom_2_expand	todo		
-variance_numerator_shift_free	todo		
-variance_numerator_aff	todo		
-rho_invariant	todo		
-nth_qs	todo		
-rawobs_qs	todo		
-shifted_step	todo		
-shifted_certificate	todo		
-run_Fs_snd	todo		
-trace_Fs	todo		
-shifted_reduction_sound	todo		
-shifted_run_is_shifted_sums	todo		
+rpow_r1	mathlib	one_pow	rpow is the power of the CommRing
+smom_aff	ported	Blade.ShiftedMoments.smom_aff	the ring is a CommRing; rpow, ofnat, rsum are its power, the Nat cast and List.sum
+smom_0	ported	Blade.ShiftedMoments.smom_0	
+smom_1	ported	Blade.ShiftedMoments.smom_1	
+unshift	ported	Blade.ShiftedMoments.unshift	
+raw_from_shifted	ported	Blade.ShiftedMoments.raw_from_shifted	C is Nat.choose
+shifted_from_raw	ported	Blade.ShiftedMoments.shifted_from_raw	C is Nat.choose
+central_preserved	ported	Blade.ShiftedMoments.central_preserved	
+mean_tracked	ported	Blade.ShiftedMoments.mean_tracked	
+smom_2_expand	ported	Blade.ShiftedMoments.smom_2_expand	
+variance_numerator_shift_free	ported	Blade.ShiftedMoments.variance_numerator_shift_free	
+variance_numerator_aff	ported	Blade.ShiftedMoments.variance_numerator_aff	
+rho_invariant	ported	Blade.ShiftedMoments.rho_invariant	
+nth_qs	ported	Blade.ShiftedMoments.nth_qs	
+rawobs_qs	ported	Blade.ShiftedMoments.rawobs_qs	
+shifted_step	ported	Blade.ShiftedMoments.shifted_step	
+shifted_certificate	ported	Blade.ShiftedMoments.shifted_certificate	
+run_Fs_snd	ported	Blade.ShiftedMoments.run_Fs_snd	
+trace_Fs	ported	Blade.ShiftedMoments.trace_Fs	
+shifted_reduction_sound	ported	Blade.ShiftedMoments.shifted_reduction_sound	
+shifted_run_is_shifted_sums	ported	Blade.ShiftedMoments.shifted_run_is_shifted_sums	

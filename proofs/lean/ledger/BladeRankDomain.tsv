@@ -1,15 +1,15 @@
 rocq_name	status	lean_ref	note
-integer_right_inverse_col	todo		
-ksumf_ext	todo		
-ksumf_zero	todo		
-ksumf_add	todo		
-ksumf_scale	todo		
-ksumf_swap	todo		
-ksumf_single	todo		
-ksumf_skip	todo		
-kfind_nonzero	todo		
-elimination_identity_dom	todo		
-homogeneous_has_solution_dom	todo		
-factor_rows_dependent	todo		
-phi_zsumf	todo		
-left_kernel_transfer	todo		
+integer_right_inverse_col	ported	Blade.RankDomain.integer_right_inverse_col	
+ksumf_ext	mathlib	Finset.sum_congr	ksumf f n is ∑ i ∈ Finset.range n, f i
+ksumf_zero	mathlib	Finset.sum_eq_zero	ksumf f n is ∑ i ∈ Finset.range n, f i
+ksumf_add	mathlib	Finset.sum_add_distrib	ksumf f n is ∑ i ∈ Finset.range n, f i
+ksumf_scale	mathlib	Finset.mul_sum	ksumf f n is ∑ i ∈ Finset.range n, f i; the equation is read from right to left
+ksumf_swap	mathlib	Finset.sum_comm	ksumf f n is ∑ i ∈ Finset.range n, f i
+ksumf_single	mathlib	Finset.sum_eq_single_of_mem	ksumf f n is ∑ i ∈ Finset.range n, f i
+ksumf_skip	subsumed	Blade.RankBound.zsumf_skip	stated there over any commutative additive monoid
+kfind_nonzero	subsumed	Blade.RankBound.zfind_nonzero	stated there over any type with a zero, without decidable equality
+elimination_identity_dom	subsumed	Blade.RankBound.elimination_identity	stated there over any commutative ring
+homogeneous_has_solution_dom	subsumed	Blade.RankBound.homogeneous_has_solution	stated there over any nontrivial commutative ring; no integrality and no decidable equality
+factor_rows_dependent	ported	Blade.RankDomain.factor_rows_dependent	stronger: any nontrivial commutative ring; no integrality and no decidable equality
+phi_zsumf	ported	Blade.RankDomain.phi_zsumf	
+left_kernel_transfer	ported	Blade.RankDomain.left_kernel_transfer	K_integral is NoZeroDivisors; decidable equality is not needed

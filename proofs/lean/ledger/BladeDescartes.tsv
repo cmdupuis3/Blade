@@ -1,29 +1,29 @@
 rocq_name	status	lean_ref	note
-opp_true	todo		
-opp_false	todo		
-opp_zero_l	todo		
-descartes_step	todo		
-descartes_start	todo		
-mulxc_adds_a_variation	todo		
-mulxc_quot_tail	todo		
-mulxc_quot	todo		
-descartes_bound	todo		
-var_from_le_nnz	todo		
-V_lt_nnz	todo		
-nnz_zero	todo		
-zero_nnz	todo		
-sparse_roots	todo		
-nmaxf_bound	todo		
-sparse_eval	todo		
-dcoef_at	todo		
-nnz_map_add	todo		
-nnz_spike_out	todo		
-nnz_spike	todo		
-nnz_dcoef	todo		
-generalized_vandermonde	todo		
-skip_unskip	todo		
-square_kernel_transpose	todo		
-generalized_vandermonde_transpose	todo		
-zD_pPn_unit'	todo		
-squaring_jacobian_full_rank	todo		
-moment_jacobian_full_rank	todo		
+opp_true	ported	Blade.Descartes.opp_true	
+opp_false	ported	Blade.Descartes.opp_false	
+opp_zero_l	ported	Blade.Descartes.opp_zero_l	
+descartes_step	ported	Blade.Descartes.descartes_step	
+descartes_start	ported	Blade.Descartes.descartes_start	
+mulxc_adds_a_variation	ported	Blade.Descartes.mulxc_adds_a_variation	
+mulxc_quot_tail	ported	Blade.Descartes.mulxc_quot_tail	
+mulxc_quot	ported	Blade.Descartes.mulxc_quot	
+descartes_bound	ported	Blade.Descartes.descartes_bound	V_eq_signVariations ties V to Mathlib's List.signVariations
+var_from_le_nnz	ported	Blade.Descartes.var_from_le_nnz	
+V_lt_nnz	ported	Blade.Descartes.V_lt_nnz	
+nnz_zero	ported	Blade.Descartes.nnz_zero	
+zero_nnz	ported	Blade.Descartes.zero_nnz	
+sparse_roots	ported	Blade.Descartes.sparse_roots	
+nmaxf_bound	ported	Blade.Descartes.nmaxf_bound	
+sparse_eval	ported	Blade.Descartes.sparse_eval	
+dcoef_at	ported	Blade.Descartes.dcoef_at	
+nnz_map_add	ported	Blade.Descartes.nnz_map_add	
+nnz_spike_out	ported	Blade.Descartes.nnz_spike_out	
+nnz_spike	ported	Blade.Descartes.nnz_spike	
+nnz_dcoef	ported	Blade.Descartes.nnz_dcoef	
+generalized_vandermonde	ported	Blade.Descartes.generalized_vandermonde	
+skip_unskip	ported	Blade.Descartes.skip_unskip	
+square_kernel_transpose	ported	Blade.Descartes.square_kernel_transpose	from Mathlib's Matrix.exists_mulVec_eq_zero_iff and exists_vecMul_eq_zero_iff
+generalized_vandermonde_transpose	ported	Blade.Descartes.generalized_vandermonde_transpose	
+zD_pPn_unit'	ported	Blade.Descartes.zD_pPn_unit'	
+squaring_jacobian_full_rank	ported	Blade.Descartes.squaring_jacobian_full_rank	
+moment_jacobian_full_rank	ported	Blade.Descartes.moment_jacobian_full_rank	

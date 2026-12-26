@@ -1,42 +1,42 @@
 rocq_name	status	lean_ref	note
-run_cons	todo		
-run_app	todo		
-run_snoc	todo		
-trace_length	todo		
-trace_nth	todo		
-gstep_frozen	todo		
-guarded_state	todo		
-run_adm	todo		
-summary_step_sound	todo		
-summary_run_sound	todo		
-summary_obs_sound	todo		
-summary_trace_sound	todo		
-summary_feedback_sound	todo		
-summary_guard_sound	todo		
-summary_identity_sound	todo		
-summary_guard_certificate	todo		
-summary_frozen_trace_sound	todo		
-summary_compose_sound	todo		
-summary_product_sound	todo		
-summary_refines_future	todo		
-future_equiv_obs	todo		
-future_equiv_congruence	todo		
-future_equiv_coarsest	todo		
-collision_refutes_update	todo		
-collision_refutes_reduction	todo		
-distinguishable_summaries_distinct	todo		
-summary_card_lower_bound	todo		
-identity_observation_forces_injective	todo		
-guard_collision_refutes	todo		
-countdown_run	todo		
-countdown_distinguishes	todo		
-countdown_needs_n_values	todo		
-isolated_certificates_do_not_compose	todo		
-evalN_length	todo		
-summary_dag_sound	todo		
-summary_dag_obs_sound	todo		
-summary_tree_sound	todo		
-firstn_cons_firstn	todo		
-lag_window_sound	todo		
-lag_window_is_first_order	todo		
-lag_slice_from_window	todo		
+run_cons	ported	Blade.Summary.run_cons	
+run_app	ported	Blade.Summary.run_app	
+run_snoc	ported	Blade.Summary.run_snoc	
+trace_length	ported	Blade.Summary.trace_length	
+trace_nth	ported	Blade.Summary.trace_nth	
+gstep_frozen	ported	Blade.Summary.gstep_frozen	
+guarded_state	ported	Blade.Summary.guarded_state	
+run_adm	ported	Blade.Summary.run_adm	
+summary_step_sound	ported	Blade.Summary.summary_step_sound	
+summary_run_sound	ported	Blade.Summary.summary_run_sound	
+summary_obs_sound	ported	Blade.Summary.summary_obs_sound	
+summary_trace_sound	ported	Blade.Summary.summary_trace_sound	
+summary_feedback_sound	ported	Blade.Summary.summary_feedback_sound	
+summary_guard_sound	ported	Blade.Summary.summary_guard_sound	
+summary_identity_sound	ported	Blade.Summary.summary_identity_sound	
+summary_guard_certificate	ported	Blade.Summary.summary_guard_certificate	
+summary_frozen_trace_sound	ported	Blade.Summary.summary_frozen_trace_sound	
+summary_compose_sound	ported	Blade.Summary.summary_compose_sound	
+summary_product_sound	ported	Blade.Summary.summary_product_sound	
+summary_refines_future	ported	Blade.Summary.summary_refines_future	
+future_equiv_obs	ported	Blade.Summary.future_equiv_obs	
+future_equiv_congruence	ported	Blade.Summary.future_equiv_congruence	
+future_equiv_coarsest	ported	Blade.Summary.future_equiv_coarsest	
+collision_refutes_update	ported	Blade.Summary.collision_refutes_update	
+collision_refutes_reduction	ported	Blade.Summary.collision_refutes_reduction	
+distinguishable_summaries_distinct	ported	Blade.Summary.distinguishable_summaries_distinct	
+summary_card_lower_bound	ported	Blade.Summary.summary_card_lower_bound	
+identity_observation_forces_injective	ported	Blade.Summary.identity_observation_forces_injective	
+guard_collision_refutes	ported	Blade.Summary.guard_collision_refutes	
+countdown_run	ported	Blade.Summary.countdown_run	
+countdown_distinguishes	ported	Blade.Summary.countdown_distinguishes	
+countdown_needs_n_values	ported	Blade.Summary.countdown_needs_n_values	
+isolated_certificates_do_not_compose	ported	Blade.Summary.isolated_certificates_do_not_compose	
+evalN_length	ported	Blade.Summary.evalN_length	
+summary_dag_sound	ported	Blade.Summary.summary_dag_sound	
+summary_dag_obs_sound	ported	Blade.Summary.summary_dag_obs_sound	
+summary_tree_sound	ported	Blade.Summary.summary_tree_sound	
+firstn_cons_firstn	ported	Blade.Summary.firstn_cons_firstn	
+lag_window_sound	ported	Blade.Summary.lag_window_sound	
+lag_window_is_first_order	ported	Blade.Summary.lag_window_is_first_order	
+lag_slice_from_window	ported	Blade.Summary.lag_slice_from_window	

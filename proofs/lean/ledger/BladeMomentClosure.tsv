@@ -1,87 +1,87 @@
 rocq_name	status	lean_ref	note
-psum_cons	todo		
-rsum_app	todo		
-psum_app	todo		
-ofnat_add	todo		
-psum_0	todo		
-nth_map_lt	todo		
-affine_sum_closed	todo		
-affine_square_sum_closed	todo		
-peval_padd	todo		
-peval_pscale	todo		
-peval_bcl	todo		
-padd_length	todo		
-bcl_length	todo		
-nth_padd	todo		
-nth_pscale	todo		
-bcl_binomial	todo		
-rsum_peval_step	todo		
-rsum_peval	todo		
-mdot_seq	todo		
-affine_moment_tower_closed	todo		
-rpow_mul	todo		
-rpow_add	todo		
-rpow_rpow	todo		
-psum_scale	todo		
-affine_update_unit_covariant	todo		
-rpow_square	todo		
-psum_square	todo		
-squaring_observes_dyadic_moments	todo		
-mom_qr	todo		
-moment_step_closed	todo		
-moment_certificate	todo		
-moment_reduction_sound	todo		
-tree_summary_sound	todo		
-pev_ext	todo		
-pev_subst	todo		
-generators_closed_algebra_closed	todo		
-poly_certificate_sound	todo		
-p10_trajectory	todo		
-dual_ring_theory	todo		
-rpow_dual	todo		
-dual_psum	todo		
-pullback_SQ	todo		
-moment_tangent_sound	todo		
-pevD_ext	todo		
-pevD_fst	todo		
-pevD_fst_lift	todo		
-pevD_fst_env2	todo		
-pevD_lin2	todo		
-D_factor2	todo		
-poly_rank_bound_2_3	todo		
-poly_rank_bound_1_2	todo		
-Dpow_const	todo		
-zlift_fst	todo		
-zlift_linear	todo		
-zlift_zero	todo		
-zlift_basis	todo		
-p10_degree_one_part	todo		
-lift_linear	todo		
-lift_zero	todo		
-lift_basis	todo		
-D_factor	todo		
-zpsum_app	todo		
-same_SQ_674_1250	todo		
-same_SQ_positive_N3	todo		
-collision_tail_positive	todo		
-square_not_closed_SQ	todo		
-two_point_newton	todo		
-square_closed_SQ_small	todo		
-square_SQ_threshold	todo		
-squaring_minor_N3	todo		
-squaring_three_steps_need_three_coordinates	todo		
-SQ_needs_two_coordinates	todo		
-p10_needs_two_coordinates	todo		
-p10_no_identification	todo		
-zpow_succ	todo		
-zpow_pos	todo		
-zpow_mono	todo		
-zrsum_snoc	todo		
-abs_sum_nonneg	todo		
-lower_terms_bound	todo		
-p10_next_observable_is_new	todo		
-zpow_zero	todo		
-zpow_one	todo		
-zpow_two	todo		
-power_not_closed_S	todo		
-poly_certificate_affine_N3	todo		
+psum_cons	ported	Blade.MomentClosure.psum_cons	
+rsum_app	mathlib	List.sum_append	rsum is List.sum
+psum_app	ported	Blade.MomentClosure.psum_app	
+ofnat_add	mathlib	Nat.cast_add	ofnat is the cast from ℕ
+psum_0	ported	Blade.MomentClosure.psum_0	
+nth_map_lt	ported	Blade.MomentClosure.nth_map_lt	
+affine_sum_closed	ported	Blade.MomentClosure.affine_sum_closed	
+affine_square_sum_closed	ported	Blade.MomentClosure.affine_square_sum_closed	
+peval_padd	ported	Blade.MomentClosure.peval_padd	
+peval_pscale	ported	Blade.MomentClosure.peval_pscale	
+peval_bcl	ported	Blade.MomentClosure.peval_bcl	
+padd_length	ported	Blade.MomentClosure.padd_length	
+bcl_length	ported	Blade.MomentClosure.bcl_length	
+nth_padd	ported	Blade.MomentClosure.nth_padd	
+nth_pscale	ported	Blade.MomentClosure.nth_pscale	
+bcl_binomial	ported	Blade.MomentClosure.bcl_binomial	C is Nat.choose
+rsum_peval_step	ported	Blade.MomentClosure.rsum_peval_step	
+rsum_peval	ported	Blade.MomentClosure.rsum_peval	
+mdot_seq	ported	Blade.MomentClosure.mdot_seq	
+affine_moment_tower_closed	ported	Blade.MomentClosure.affine_moment_tower_closed	C is Nat.choose
+rpow_mul	mathlib	mul_pow	rpow is the monoid power
+rpow_add	mathlib	pow_add	rpow is the monoid power
+rpow_rpow	mathlib	pow_mul	rpow is the monoid power; the equation is read from right to left
+psum_scale	ported	Blade.MomentClosure.psum_scale	
+affine_update_unit_covariant	ported	Blade.MomentClosure.affine_update_unit_covariant	
+rpow_square	ported	Blade.MomentClosure.rpow_square	
+psum_square	ported	Blade.MomentClosure.psum_square	
+squaring_observes_dyadic_moments	ported	Blade.MomentClosure.squaring_observes_dyadic_moments	
+mom_qr	ported	Blade.MomentClosure.mom_qr	
+moment_step_closed	ported	Blade.MomentClosure.moment_step_closed	
+moment_certificate	ported	Blade.MomentClosure.moment_certificate	
+moment_reduction_sound	ported	Blade.MomentClosure.moment_reduction_sound	
+tree_summary_sound	ported	Blade.MomentClosure.tree_summary_sound	
+pev_ext	ported	Blade.MomentClosure.pev_ext	
+pev_subst	ported	Blade.MomentClosure.pev_subst	
+generators_closed_algebra_closed	ported	Blade.MomentClosure.generators_closed_algebra_closed	
+poly_certificate_sound	ported	Blade.MomentClosure.poly_certificate_sound	
+p10_trajectory	ported	Blade.MomentClosure.p10_trajectory	Nat.iter t f is f^[t] (Function.iterate)
+dual_ring_theory	mathlib	TrivSqZeroExt.commRing	the dual numbers are Mathlib's DualNumber R; this is their commutative ring. dual_mul checks that the product is dmul
+rpow_dual	ported	Blade.MomentClosure.rpow_dual	at Mathlib's DualNumber; from TrivSqZeroExt.snd_pow
+dual_psum	ported	Blade.MomentClosure.dual_psum	at Mathlib's DualNumber
+pullback_SQ	ported	Blade.MomentClosure.pullback_SQ	at Mathlib's DualNumber
+moment_tangent_sound	ported	Blade.MomentClosure.moment_tangent_sound	at Mathlib's DualNumber
+pevD_ext	ported	Blade.MomentClosure.pevD_ext	
+pevD_fst	ported	Blade.MomentClosure.pevD_fst	
+pevD_fst_lift	ported	Blade.MomentClosure.pevD_fst_lift	
+pevD_fst_env2	ported	Blade.MomentClosure.pevD_fst_env2	
+pevD_lin2	ported	Blade.MomentClosure.pevD_lin2	
+D_factor2	ported	Blade.MomentClosure.D_factor2	
+poly_rank_bound_2_3	ported	Blade.MomentClosure.poly_rank_bound_2_3	
+poly_rank_bound_1_2	ported	Blade.MomentClosure.poly_rank_bound_1_2	
+Dpow_const	ported	Blade.MomentClosure.Dpow_const	
+zlift_fst	ported	Blade.MomentClosure.zlift_fst	
+zlift_linear	ported	Blade.MomentClosure.zlift_linear	
+zlift_zero	ported	Blade.MomentClosure.zlift_zero	
+zlift_basis	ported	Blade.MomentClosure.zlift_basis	
+p10_degree_one_part	ported	Blade.MomentClosure.p10_degree_one_part	
+lift_linear	ported	Blade.MomentClosure.lift_linear	
+lift_zero	ported	Blade.MomentClosure.lift_zero	
+lift_basis	ported	Blade.MomentClosure.lift_basis	
+D_factor	ported	Blade.MomentClosure.D_factor	
+zpsum_app	subsumed	Blade.MomentClosure.psum_app	the instance at ℤ; zpsum is psum at ℤ
+same_SQ_674_1250	ported	Blade.MomentClosure.same_SQ_674_1250	
+same_SQ_positive_N3	ported	Blade.MomentClosure.same_SQ_positive_N3	
+collision_tail_positive	ported	Blade.MomentClosure.collision_tail_positive	
+square_not_closed_SQ	ported	Blade.MomentClosure.square_not_closed_SQ	
+two_point_newton	ported	Blade.MomentClosure.two_point_newton	
+square_closed_SQ_small	ported	Blade.MomentClosure.square_closed_SQ_small	
+square_SQ_threshold	ported	Blade.MomentClosure.square_SQ_threshold	
+squaring_minor_N3	ported	Blade.MomentClosure.squaring_minor_N3	
+squaring_three_steps_need_three_coordinates	ported	Blade.MomentClosure.squaring_three_steps_need_three_coordinates	
+SQ_needs_two_coordinates	ported	Blade.MomentClosure.SQ_needs_two_coordinates	
+p10_needs_two_coordinates	ported	Blade.MomentClosure.p10_needs_two_coordinates	
+p10_no_identification	ported	Blade.MomentClosure.p10_no_identification	
+zpow_succ	mathlib	pow_succ'	zpow is the power on ℤ with a natural exponent
+zpow_pos	subsumed	pow_pos	over ℤ, 1 <= n is 0 < n; zpow is the power on ℤ with a natural exponent
+zpow_mono	subsumed	pow_le_pow_right₀	at ℤ with the exponents k <= k + j
+zrsum_snoc	ported	Blade.MomentClosure.zrsum_snoc	
+abs_sum_nonneg	ported	Blade.MomentClosure.abs_sum_nonneg	
+lower_terms_bound	ported	Blade.MomentClosure.lower_terms_bound	
+p10_next_observable_is_new	ported	Blade.MomentClosure.p10_next_observable_is_new	
+zpow_zero	subsumed	zero_pow	at ℤ; 1 <= d is d ≠ 0
+zpow_one	mathlib	one_pow	at ℤ
+zpow_two	ported	Blade.MomentClosure.zpow_two	
+power_not_closed_S	ported	Blade.MomentClosure.power_not_closed_S	
+poly_certificate_affine_N3	ported	Blade.MomentClosure.poly_certificate_affine_N3	

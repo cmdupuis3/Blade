@@ -1,21 +1,21 @@
 rocq_name	status	lean_ref	note
-g_S	todo		
-g_nonneg	todo		
-g_le_S	todo		
-g_mono	todo		
-g_1	todo		
-rnd_abs	todo		
-rnd_step	todo		
-Rasum_nonneg	todo		
-Rsum_abs	todo		
-fsum_error	todo		
-cond_nonneg	todo		
-exact_abs	todo		
-exact_closed	todo		
-cond_closed	todo		
-term_error	todo		
-original_error	todo		
-reduced_error	todo		
-reduction_rounded_distance	todo		
-pow_le_gamma	todo		
-g_le_gamma	todo		
+g_S	ported	Blade.Reals.RoundingBound.g_S	
+g_nonneg	ported	Blade.Reals.RoundingBound.g_nonneg	
+g_le_S	ported	Blade.Reals.RoundingBound.g_le_S	
+g_mono	ported	Blade.Reals.RoundingBound.g_mono	
+g_1	ported	Blade.Reals.RoundingBound.g_1	
+rnd_abs	ported	Blade.Reals.RoundingBound.rnd_abs	
+rnd_step	ported	Blade.Reals.RoundingBound.rnd_step	
+Rasum_nonneg	ported	Blade.Reals.RoundingBound.Rasum_nonneg	
+Rsum_abs	ported	Blade.Reals.RoundingBound.Rsum_abs	Rsum is List.sum
+fsum_error	ported	Blade.Reals.RoundingBound.fsum_error	Rsum is List.sum
+cond_nonneg	ported	Blade.Reals.RoundingBound.cond_nonneg	
+exact_abs	ported	Blade.Reals.RoundingBound.exact_abs	
+exact_closed	ported	Blade.Reals.RoundingBound.exact_closed	Rsum is List.sum
+cond_closed	ported	Blade.Reals.RoundingBound.cond_closed	
+term_error	ported	Blade.Reals.RoundingBound.term_error	
+original_error	ported	Blade.Reals.RoundingBound.original_error	
+reduced_error	ported	Blade.Reals.RoundingBound.reduced_error	
+reduction_rounded_distance	ported	Blade.Reals.RoundingBound.reduction_rounded_distance	
+pow_le_gamma	ported	Blade.Reals.RoundingBound.pow_le_gamma	
+g_le_gamma	ported	Blade.Reals.RoundingBound.g_le_gamma	
