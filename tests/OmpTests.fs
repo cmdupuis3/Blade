@@ -615,6 +615,17 @@ let private emissionShapeCases : (string * string * string list * string list) l
       ("ivdep_kept_on_loop_free_body", loopFreeSrc,
        [ "BLADE_IVDEP" ],
        [ "// [ivdep] declined" ])
+      // ---- the 512-bit forms (CodeGenLoopNest.wideLanesFor): a long map at unit
+      // stride asks for them, a short one and a walk across rows do not --------
+      ("wide_ivdep_on_a_long_unit_stride_map",
+       "type L = Idx<1003>\nlet x = method_for(range<L>) <@> lambda(i) -> Float64(Int64(i)) * 0.5 |> compute\nlet s = reduce(x, (+))\n",
+       [ "BLADE_IVDEP_WIDE(8)\n" ], [ "BLADE_IVDEP\n" ])
+      ("wide_ivdep_declined_under_64_cells",
+       "type S = Idx<61>\nlet x = method_for(range<S>) <@> lambda(i) -> Float64(Int64(i)) * 0.5 |> compute\nlet s = reduce(x, (+))\n",
+       [ "BLADE_IVDEP\n" ], [ "_WIDE(" ])
+      ("wide_ivdep_declined_across_rows",
+       "type R = Idx<67>\ntype C = Idx<101>\nlet g = method_for(range<R, C>) <@> lambda(r, c) -> Float64(Int64(r) + Int64(c)) |> compute\nlet t = method_for(range<C, R>) <@> lambda(c, r) -> g(r, c) |> compute\nlet s = t(0, 0)\n",
+       [ "BLADE_IVDEP_WIDE(8)\n"; "BLADE_IVDEP\n" ], [])
       // ---- G41 (Codex re-re-review, finding 15): `ivdep` asserts NO
       // loop-carried dependence, so a producer whose kernel WRITES captured
       // storage (a running counter) never gets it -- the plain flat loop, the

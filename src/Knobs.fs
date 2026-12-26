@@ -249,6 +249,9 @@ let hoist =
 let hotRow =
     gateOn "BLADE_HOT_ROW" []
         "Hot-row fold scheduling: a later row fold runs right behind each row inside the producer's outer loop."
+let checkReplay =
+    gateOn "BLADE_CHECK_REPLAY" []
+        "Check replay: a map whose cells hold run-time checks runs as vector blocks with a failure flag; a flagged block runs again as written."
 let cellEpilogue =
     gateOn "BLADE_CELL_EPILOGUE" [ v "lanes" "reserved for the licensed row arm (B2l, not built): on plus a recorded decline" ]
         "Cell epilogues: a scalar consumer fold runs inside its producer's cell loop instead of re-reading the stored output."
@@ -486,6 +489,13 @@ let fpContract =
         Cleared EnvOnly true
         "The g++ -ffp-contract= mode (default fast); off is the per-build reproducible mode; the LLVM lane follows the same default."
 
+let vectorWidth =
+    knob "BLADE_VECTOR_WIDTH" Policy [ Compiler ] "auto: 512-bit vectors per loop, where the target gains"
+        [ v "auto" "the default: long unit-stride maps take 512 bits on a CPU with AVX512-BF16, all else the compiler's choice"
+          v "256" "the compiler's own preference everywhere"
+          v "512" "512-bit vectors preferred in the whole program" ]
+        Cleared EnvOnly true
+        "The vector width of generated loops: chosen per loop (auto), or one preference for the whole program (256, 512)."
 let gccPermGuard =
     knob "BLADE_GCC_PERM_GUARD" Policy [ Compiler ] "on with g++ 15 and later"
         [ v "off / 0" "neither guard: no flag, and no pragma in the runtime header" ]
@@ -730,7 +740,7 @@ let grDir =
 let all : Knob list =
     [ openblasDir; blas; blasPrefer; cublas; memcheck; ompThreads; ompMinLength; fpRepro; fpReassoc
       adHaloGather; adGatherFuse; adCheckpoint; adReplayPrune; blockFloat
-      fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; cellEpilogue; compactionFusion
+      fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; checkReplay; cellEpilogue; compactionFusion
       compactRowClasses; siblingFolds; recStepOmp; recBandRows; recBandFronts; memberHoist; hashJoin; joinReport
       joinSelection; streamGroupAgg; epilogueLegs; groupAgg; computeElide; gatherElide
       decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps
@@ -739,7 +749,7 @@ let all : Knob list =
       groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; modeProductDest; haloCache
       foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; gemmTile; syrkTile; antisymTile; simplexTile; tileTune
       orbitFold; domainDiagonal; foldLanes; shortFolds; directRows; stackCells; foldRowSlots; orbitScatter; orbitPull
-      orbitActions; joinThreads; march; fpContract; gccPermGuard; stdlib; printSelection; printForm; printBits
+      orbitActions; joinThreads; march; fpContract; vectorWidth; gccPermGuard; stdlib; printSelection; printForm; printBits
       tileCache; tileCacheVerbose; runRecord; poolRetain; ownedMove; workspaceCensus
       privateSpool; llvm; llvmClang; exeCache; pch; toolchainFile; perfCounters
       phaseTiming; interpTimeoutMs; testJobs; interpJobs; optDiffJobs; interpReading; sessionInterpSteps; netcdfDir; blasFlavor; memberVerbose
@@ -926,6 +936,22 @@ let rawInScope (k: Knob) (scope: EnvironmentVariableTarget) : string | null =
 /// `-ffp-contract=<mode>`.
 let fpContractMode () : string =
     Parse.fpContractMode (raw fpContract)
+
+/// The three settings of BLADE_VECTOR_WIDTH.
+type VectorWidth =
+    | WidthAuto
+    | Width256
+    | Width512
+
+/// BLADE_VECTOR_WIDTH's setting. Unset, empty and any unknown word are `auto`.
+let vectorWidthMode () : VectorWidth =
+    match raw vectorWidth with
+    | null -> WidthAuto
+    | v ->
+        match v.Trim() with
+        | "256" -> Width256
+        | "512" -> Width512
+        | _ -> WidthAuto
 
 /// BLADE_GCC_PERM_GUARD's setting, trimmed and lower-cased; unset, empty or all
 /// blanks is "" (the default: by the version of g++, Build.permutationGuardFlags).

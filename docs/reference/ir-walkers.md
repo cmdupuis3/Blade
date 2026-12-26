@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-733 hand-written IR walkers in src/: 190 in state 2, 523 in state 3, 20 open findings, 0 unclassified.
+737 hand-written IR walkers in src/: 194 in state 2, 523 in state 3, 20 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -206,6 +206,10 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenLoopNest.fs | `makesCallArguments` | 10 | 2 | exhaustive (no default arm) |
 | src/CodeGenLoopNest.fs | `statementArmsOf/go` | 40 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `kernelBodyContainsInnerLoop` | 9 | 2 | generic descent |
+| src/CodeGenLoopNest.fs | `readsAtUnitStride` | 36 | 2 | generic descent |
+| src/CodeGenLoopNest.fs | `readsAtUnitStride/readsAnArray` | 4 | 2 | generic descent |
+| src/CodeGenLoopNest.fs | `withoutLiteralDivisions` | 6 | 2 | generic descent |
+| src/CodeGenLoopNest.fs | `calleesCannotFail/calls` | 4 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `flattenAssocOp` | 5 | 3 | spine -- flattens a chain of ONE commutative-associative op at one mode into operands; default [expr] = "an operand, not this op", safe because each operand is rendered whole by the caller |
 | src/CodeGenLoopNest.fs | `canonicalKey/norm` | 33 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `arrayLitScalarLeaves` | 17 | 3 | whitelist -- the scalar leaves of a rectangular array literal; default = type test: array / tuple / unit leaf -> None ("not a scalar cell"), safe because the row-write emitter then keeps the generic copy path; a scalar leaf is one cell |

@@ -270,13 +270,25 @@ let internal permutationGuardFlags () : string =
     permutationGuardFlagsFor setting (version |> Option.map fst)
     + contractGuardFlagsFor setting (Knobs.fpContractMode ()) version
 
+/// BLADE_VECTOR_WIDTH=512: the preference for the whole program (leading space
+/// included). `auto` needs no flag: the generator asks loop by loop. x86 only,
+/// where g++ knows the option.
+let private vectorWidthFlag () =
+    let x86 =
+        match System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture with
+        | System.Runtime.InteropServices.Architecture.X64 | System.Runtime.InteropServices.Architecture.X86 -> true
+        | _ -> false
+    match Knobs.vectorWidthMode () with
+    | Knobs.Width512 when x86 -> " -mprefer-vector-width=512"
+    | _ -> ""
+
 /// Host-compiler optimization flags shared by every g++ invocation.
 /// Currently `-O3 -march=native -ffp-contract=fast -fno-math-errno
 /// -fno-trapping-math -fwrapv` by default (see the env vars above; the errno,
 /// trapping and wrapv flags are unconditional), and the permutation guards on a
 /// g++ that needs them. Re-evaluated per call so harness env pins take effect.
 let optFlags () =
-    "-O3" + marchFlag () + fpContractFlag () + " -fno-math-errno -fno-trapping-math -fwrapv" + permutationGuardFlags ()
+    "-O3" + marchFlag () + fpContractFlag () + " -fno-math-errno -fno-trapping-math -fwrapv" + vectorWidthFlag () + permutationGuardFlags ()
 
 // ---------------------------------------------------------------------------
 // The BLADE_LLVM lane's gates (docs/plans/plan-llvm-backend.md section 5).

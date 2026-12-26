@@ -725,6 +725,8 @@ let private k16bTables : (string * K16bReader * string * (string * string option
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeGates.hotRowEnabled", K16bFn ("Blade.OptimizeGates", "hotRowEnabled", [  ]), "BLADE_HOT_ROW", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
+      ("OptimizeGates.checkReplayEnabled", K16bFn ("Blade.OptimizeGates", "checkReplayEnabled", [  ]), "BLADE_CHECK_REPLAY", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeGates.cellEpilogueMode", K16bFn ("Blade.OptimizeGates", "cellEpilogueMode", [  ]), "BLADE_CELL_EPILOGUE", [  ],
        [ "CellEpilogueOn"; "CellEpilogueOff"; "CellEpilogueLanes" ], "000010111010110000000000200000000000000000000000000000000000")
       ("OptimizeGates.cellEpilogueEnabled", K16bFn ("Blade.OptimizeGates", "cellEpilogueEnabled", [  ]), "BLADE_CELL_EPILOGUE", [  ],

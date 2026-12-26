@@ -1210,6 +1210,204 @@ let rec kernelBodyContainsInnerLoop (e: IRExpr) : bool =
     | IRApplyCombinator _ | IRComposeApply _ -> true
     | ExprShape (children, _) -> children |> List.exists kernelBodyContainsInnerLoop
 
+// --- The vector width of a map's loop (BLADE_VECTOR_WIDTH) -----------------
+//
+// g++ prefers 256-bit vectors on every Intel CPU. On one with two 512-bit
+// units a map gains from the wide form (bench/notes/perf-review/c1.md), but
+// not every loop does: one that walks an array across its rows gathers its
+// cells, which 512 bits made 1.75 times slower (bench tensorop). So the width
+// is asked for loop by loop, here, and blade_portability.hpp decides whether
+// the target takes it. Maps only: a map's values do not depend on the width.
+
+/// The fewest cells of a loop worth 512-bit vectors. Measured on Emerald
+/// Rapids (bench/perf-review/c1/width_len.cpp): 7 cells lose up to 36%, 29 and
+/// more never lose beyond 6%.
+let wideLoopMinCells = 64L
+
+/// The cells of `cpp` in 64 bytes, for the types the width was measured on.
+/// (Public: the recurrence loops, rendered in CodeGenBinding, ask it too.)
+let wideLanesOf (cpp: string) : int option =
+    match cpp with
+    | "double" | "int64_t" -> Some 8
+    | "float" | "int32_t" -> Some 16
+    | _ -> None
+
+/// Does `body` read arrays at unit stride only (or at a place fixed in the
+/// loop), when `inner` are the variables that move with the innermost loop? A
+/// subscript that moves on any axis but the last walks across rows; a last
+/// subscript read from an array is a gather. A called function is followed
+/// into its body. False when unsure.
+let rec private readsAtUnitStride (fuel: int) (inner: Set<IRId>) (body: IRExpr) : bool =
+    StackGuard.check "unit-stride reads of a loop body" Blade.Ast.noSpan
+    let moves (e: IRExpr) = not (Set.isEmpty (Set.intersect inner (collectVarRefsIR e)))
+    let rec readsAnArray (e: IRExpr) =
+        match e with
+        | IRIndex _ | IRCurry _ | IRApp _ -> true
+        | ExprShape (children, _) -> children |> List.exists readsAnArray
+    match body with
+    | IRLet (id, value, rest) ->
+        readsAtUnitStride fuel inner value
+        && readsAtUnitStride fuel (if moves value then Set.add id inner else inner) rest
+    | IRIndex (arr, idxs, _) when not idxs.IsEmpty ->
+        let last = List.last idxs
+        let leading = List.take (idxs.Length - 1) idxs
+        not (moves arr)
+        && not (leading |> List.exists moves)
+        && not (moves last && readsAnArray last)
+        && (arr :: idxs) |> List.forall (readsAtUnitStride fuel inner)
+    | IRCurry (arr, index, _) -> not (moves arr || moves index)
+    | IRApp (f, args, _) ->
+        (args |> List.forall (readsAtUnitStride fuel inner))
+        && (match resolveCallable f with
+            | Some c when fuel > 0 && c.Params.Length = args.Length ->
+                let moving = List.zip c.Params args |> List.filter (fun (_, a) -> moves a) |> List.map (fun (p, _) -> p.VarId)
+                readsAtUnitStride (fuel - 1) (Set.union inner (Set.ofList moving)) c.Body
+            | _ -> not (args |> List.exists moves))
+    | IRMatch _ | IRTupleDecons _ | IRPolyIndex _ -> false
+    // A check that may fail keeps the loop scalar at any width; asking for one all the
+    // same changed how g++ compiled the loops around it (bench tensorop, 12% slower).
+    | IRConstraintCheck _ -> false
+    // A call of the math library: scalar, or a vector body whose width is not
+    // this loop's to choose. The names below are instructions.
+    | IRUnaryOp (IRMath name, _) when not (List.contains name [ "sqrt"; "abs"; "floor"; "ceil" ]) -> false
+    | IRBinOp (_, IRMath2 _, _, _, _) -> false
+    | IRBinOp (_, IRCaret, _, exponent, _) when (match exponent with IRLit _ -> false | _ -> true) -> false
+    | ExprShape (children, _) -> children |> List.forall (readsAtUnitStride fuel inner)
+
+/// The lanes a map's innermost loop asks for: `cells` its literal length,
+/// `elemCpp` the type it stores, `level` its nest level (None for the flat
+/// sweep, whose operands are read at the loop's own counter). Recorded for
+/// `blade plan` under `vector-width v1`.
+let wideLanesFor (output: string) (elemCpp: string) (cells: int64 option) (level: LoopIndexBinding option) (kernel: IRExpr) : int option =
+    let verdict =
+        match Knobs.vectorWidthMode () with
+        | Knobs.Width256 -> Error "BLADE_VECTOR_WIDTH=256"
+        | Knobs.Width512 -> Error "BLADE_VECTOR_WIDTH=512 asks for the whole program"
+        | Knobs.WidthAuto ->
+            let whole (e: ElementBinding) = e.Virtual.IsRealArray && e.ArrayRank - (e.RankComponent + 1) > 0
+            match wideLanesOf elemCpp, cells with
+            | None, _ -> Error $"cells of type {elemCpp}"
+            | _, None -> Error "the length of the loop is not known when the program is compiled"
+            | _, Some n when n < wideLoopMinCells -> Error $"{n} cells, under {wideLoopMinCells}"
+            | Some lanes, Some _ ->
+                match level with
+                | Some b when b.Elements |> List.exists whole -> Error "the loop hands whole rows to its kernel"
+                | _ ->
+                    let inner =
+                        match level with
+                        | Some b -> b.Elements |> List.filter (fun e -> not e.Virtual.IsRealArray) |> List.map (_.ParamVarId) |> Set.ofList
+                        | None -> Set.empty
+                    if readsAtUnitStride 6 inner kernel then Ok lanes
+                    else Error "a read that is not at unit stride, a check that may fail, a library function, or a call that cannot be followed"
+    if Blade.Effects.Decisions.active () then
+        let outcome, evidence =
+            match verdict with
+            | Ok lanes -> Blade.Effects.Applied, [ $"512-bit vectors asked for ({lanes} cells of {elemCpp}), on a target with AVX512-BF16; unit-stride reads" ]
+            | Error why -> Blade.Effects.Declined why, []
+        Blade.Effects.Decisions.record
+            { Rule = "vector-width"; Version = 1; Span = Blade.Ast.noSpan; Subject = output; Outcome = outcome; Evidence = evidence }
+    match verdict with
+    | Ok lanes -> Some lanes
+    | Error _ -> None
+
+// --- Check replay (BLADE_CHECK_REPLAY, plan rule `check-replay v1`) ---------
+//
+// A run-time check leaves the loop when it fails, and a loop with a second exit
+// stays scalar. A map's cells are independent and its output is a fresh array
+// that no reader sees before the map is done, so a block of cells may be
+// computed twice: first in vectors with quiet twins of the checking operations
+// (blade_runtime.hpp, `blade_quiet`), which set a flag where the operation
+// would have failed; then, only if the flag is set, by the loop as written.
+//
+// WHAT MUST NOT CHANGE is which failure the program reports: the first failing
+// cell's, in order. The quiet pass itself must therefore not be able to fail.
+// Two proofs: the rendered body names no operation of blade_rt once the twins
+// stand in it (every inline check is spelled there, `blade_rt::panic` too), and
+// every function it calls passes IRTotality's audit.
+
+/// The checking operations that have a quiet twin of the same name.
+let private quietTwins = [ "f2i64"; "f2i32"; "f2in64"; "f2in32"; "idiv64"; "idiv32"; "imod64"; "imod32" ]
+
+/// Cells of a block: in L1 with its operands, and short enough that a replay is cheap.
+let private replayBlockCells = 512L
+
+/// Integer `/` and `%` by a literal other than 0 and -1 cannot fail, which
+/// IRTotality does not know: an addition stands for them in the audited copy.
+let rec private withoutLiteralDivisions (e: IRExpr) : IRExpr =
+    StackGuard.check "literal divisions of a called function" Blade.Ast.noSpan
+    match e with
+    | IRBinOp (mode, (IRDiv | IRMod), a, (IRLit (IRLitInt n) as b), loc) when n <> 0L && n <> -1L ->
+        IRBinOp (mode, IRAdd, withoutLiteralDivisions a, b, loc)
+    | ExprShape (children, rebuild) -> rebuild (children |> List.map withoutLiteralDivisions)
+
+/// Ok when no function that `body` calls can fail.
+let private calleesCannotFail (body: IRExpr) : Result<unit, string> =
+    let resolve (f: IRExpr) = resolveCallable f |> Option.map (fun c -> { c with Body = withoutLiteralDivisions c.Body })
+    let rec calls (e: IRExpr) =
+        match e with
+        | IRApp (f, args, _) -> f :: (args |> List.collect calls)
+        | ExprShape (children, _) -> children |> List.collect calls
+    calls body
+    |> List.fold (fun acc f ->
+        match acc, resolve f with
+        | Error _, _ -> acc
+        | Ok (), Some c -> Blade.IRTotality.auditCallable resolve (fun _ -> None) (fun _ -> false) c [] |> Result.mapError (fun why -> $"`{c.Name}`: {why}")
+        | Ok (), None -> Error "a call that cannot be followed") (Ok ())
+
+/// The loop `for (index = 0; index < bound; index++) { body }` of a map into
+/// the fresh array `output`, as replayed blocks; None: it stays as written.
+/// `threaded`: the blocks are shared out to a team.
+let replayedLoop (output: string) (kernel: IRExpr) (lanes: int option) (threaded: bool) (index: string) (bound: string) (body: string list) (indent: int) : string list option =
+    let text = String.concat "\n" body
+    let quiet =
+        quietTwins |> List.fold (fun (t: string) name -> t.Replace ($"blade_rt::{name}(", $"blade_quiet::{name}(__bad, ")) text
+    if quiet = text then None
+    else
+        let verdict =
+            if not (Blade.OptimizeGates.checkReplayEnabled ()) then Error "disabled by BLADE_CHECK_REPLAY"
+            elif quiet.Contains "blade_rt::" then Error "the body holds a check without a quiet twin"
+            elif quiet.Contains "for (" || kernelBodyContainsInnerLoop kernel then Error "the body holds a loop of its own"
+            elif exprMayWrite kernel then Error "the kernel may write"
+            elif (memoHotBody text).IsSome then Error "the body fills a private memo slot"
+            else calleesCannotFail kernel
+        if Blade.Effects.Decisions.active () then
+            let outcome, evidence =
+                match verdict with
+                | Ok () -> Blade.Effects.Applied, [ $"blocks of {replayBlockCells} cells in vectors with a failure flag; a flagged block runs again as written" ]
+                | Error why -> Blade.Effects.Declined why, []
+            Blade.Effects.Decisions.record
+                { Rule = "check-replay"; Version = 1; Span = Blade.Ast.noSpan; Subject = output; Outcome = outcome; Evidence = evidence }
+        match verdict with
+        | Error _ -> None
+        | Ok () ->
+            let i0 = String.replicate indent "    "
+            let i1 = i0 + "    "
+            let shifted (t: string) = t.Split '\n' |> Array.toList |> List.map (fun l -> i1 + l.TrimStart ())
+            let header = $"for (size_t {index} = __qb; {index} < __qe; {index}++) {{"
+            let quietPragma = match lanes with Some n -> $"BLADE_OMP_SIMD_QUIET_WIDE({n})" | None -> "BLADE_OMP_SIMD_QUIET"
+            Some (
+                [ i0 + "// check replay: quiet twins in vectors, and a block that raised the flag again as written" ]
+                @ (if threaded then [ i0 + "BLADE_OMP_PARALLEL_FOR" ] else [])
+                @ [ i0 + $"for (size_t __qb = 0; __qb < {bound}; __qb += {replayBlockCells}) {{"
+                    i1 + $"const size_t __qe = {bound} - __qb < {replayBlockCells} ? {bound} : __qb + {replayBlockCells};"
+                    i1 + "int64_t __bad = 0;"
+                    i1 + quietPragma
+                    i1 + header ]
+                @ shifted quiet
+                @ [ i1 + "}"
+                    i1 + "if (BLADE_UNLIKELY(__bad != 0)) {"
+                    i1 + header ]
+                @ shifted text
+                @ [ i1 + "}"
+                    i1 + "}"
+                    i0 + "}" ])
+
+/// The pragma `plain` in its 512-bit form (blade_portability.hpp), or as it is.
+let widenPragma (lanes: int option) (plain: string) : string =
+    match lanes, plain with
+    | Some n, ("BLADE_IVDEP" | "BLADE_OMP_SIMD" | "BLADE_OMP_PARALLEL_FOR_SIMD" | "BLADE_OMP_PARALLEL_FOR") -> $"{plain}_WIDE({n})"
+    | _ -> plain
+
 /// Generate a for-loop header (no pragma; pragmas are nest-level, see
 /// genNestPragma, and are prepended only at the outermost level by the caller).
 /// Bounds are computed as: extent - sum of all dependency indices
@@ -3329,10 +3527,10 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     // streamed operand. A body that reads a lazily filled slot (private memo) is
     // known only once it is rendered: it keeps the pointer unqualified and no
     // `ivdep`, for its first read writes the slot.
-    let soleLevelOut =
+    let soleLevel =
         match codeGen.OutputType, codeGen.Bindings with
         | ArrayElem at, [ b ] ->
-            codeGen.FoldWrapper.IsNone && foldChunk.IsNone && pragmaLevel.IsNone && not codeGen.MpiSlab
+            codeGen.FoldWrapper.IsNone && foldChunk.IsNone && not codeGen.MpiSlab
             && windowReads.IsNone && bandPeels.IsNone && Map.isEmpty streamed
             && codeGen.RowEpilogue.IsNone && codeGen.CompactRowEpilogue.IsNone
             && (match at.IndexTypes with
@@ -3343,6 +3541,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
             && not bodyHasInnerLoop
             && not (exprMayWrite codeGen.KernelExpr)
         | _ -> false
+    let soleLevelOut = soleLevel && pragmaLevel.IsNone
     // Last nest level that belongs to the OpenMP construct. A `collapse(d)`
     // prefix FUSES its levels into one iteration space, and g++ then rejects a
     // pragma on any inner header of that prefix outright:
@@ -3354,6 +3553,13 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     // Levels strictly below this index are ordinary nested loops and may carry
     // ivdep; a `schedule(dynamic)` outer with a triangular inner collapses
     // nothing, so its inner levels stay eligible.
+    let innermostLiteral =
+        match List.tryLast codeGen.Bindings with
+        | Some { Extent = IRLit (IRLitInt n); BoundDependencies = [] } -> Some n
+        | _ -> None
+    let outElemCpp = match codeGen.OutputType with ArrayElem at -> elemTypeToCpp at.ElemType | t -> irTypeToCpp t
+    let wideLanes =
+        lazy (wideLanesFor codeGen.OutputName outElemCpp innermostLiteral (List.tryLast codeGen.Bindings) codeGen.KernelExpr)
     let ompLastLevel =
         match pragmaLevel with
         | None -> -1
@@ -3432,7 +3638,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
         // chain, and `ivdep` is no place to make claims about a reduction.
         let ivdepPrefix =
             if ivdepEligible && bidx = lastBindingIdx && bidx > ompLastLevel && cellStep.IsNone
-            then $"BLADE_IVDEP\n{(ind depth)}" else ""
+            then widenPragma (wideLanes.Force ()) "BLADE_IVDEP" + "\n" + ind depth else ""
         // Say IN THE GENERATED C++ that the vectorization annotation was
         // declined and why -- same rationale as `ompSuppressedMarker`, and the
         // same one-comment-line cost. This case only: the three SOUNDNESS
@@ -3523,7 +3729,18 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
                 ind (indent + 1) + $"{elem}* {qualifier}{outRowName} = {codeGen.OutputName}.data;" ]
             // (the pragma governs the next statement: on the header itself)
             @ (nest |> List.mapi (fun i l -> (i, l)) |> List.collect (fun (i, l) ->
-                if i = headerAt && not fillsASlot then [ ind (indent + 1) + "BLADE_IVDEP"; l ] else [ l ]))
+                if i = headerAt && not fillsASlot then [ ind (indent + 1) + widenPragma (wideLanes.Force ()) "BLADE_IVDEP"; l ] else [ l ]))
+
+    // The threaded sole level: the same facts, so its `parallel for` may ask for
+    // wide vectors too. Not where the body fills a slot (known only now).
+    if soleLevel && pragmaLevel.IsSome then
+        let (before, nest) = List.splitAt soleLevelAt lines
+        if (memoHotBody (String.concat "\n" nest)).IsNone then
+            let plain = "BLADE_OMP_PARALLEL_FOR"
+            match widenPragma (wideLanes.Force ()) plain with
+            | wide when wide <> plain ->
+                lines <- before @ (nest |> List.map (fun l -> if l.TrimStart().StartsWith (plain + "\n") then l.Replace (plain + "\n", wide + "\n") else l))
+            | _ -> ()
 
     // Close all loops. Under the hot-row schedule the inner levels close
     // first, the row's fold runs on the just-completed slice inside the
@@ -3552,6 +3769,19 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
             for _ in codeGen.Bindings do
                 depth <- depth - 1
                 lines <- lines @ [ind depth + "}"]
+            // the sole level's loop, complete: header, body, closing brace
+            if soleLevel then
+                let (before, nest) = List.splitAt soleLevelAt lines
+                match codeGen.Bindings, nest |> List.tryFindIndex (fun l -> l.Contains "for (") with
+                | [ b ], Some at ->
+                    let (opening, loop) = List.splitAt at nest
+                    let isPragma (l: string) = l.TrimStart().StartsWith "BLADE_"
+                    let body = loop |> List.skip 1 |> List.take (loop.Length - 2)
+                    let bound = Map.tryFind 0 boundNames |> Option.defaultWith (fun () -> genLoopBoundExpr compoundArrays b)
+                    (match replayedLoop codeGen.OutputName codeGen.KernelExpr (wideLanes.Force ()) pragmaLevel.IsSome b.IndexName bound body depth with
+                     | Some blocks -> lines <- before @ (opening |> List.filter (isPragma >> not)) @ blocks
+                     | None -> ())
+                | _ -> ()
             if soleLevelOut then
                 depth <- depth - 1
                 lines <- lines @ [ind depth + "}"]
@@ -3888,7 +4118,7 @@ let internal flatNestMatchesSignature (sg: FlatGroup list) (bindings: LoopIndexB
 ///                    to the fold's ordered chain (no simd pragma: the chain is
 ///                    an in-order reduction; g++ vectorizes it as a fold-left)
 let tryGenFlatEpilogueNest (ep: FlatEpilogue) (outName: string) (outPool: string) (outElem: string) (cellExpr: string) (cells: int64)
-                           (allParallel: bool) (threadsOn: bool) (producerWrites: bool) (pragmaMarker: string list)
+                           (allParallel: bool) (threadsOn: bool) (producerWrites: bool) (wide: int option) (pragmaMarker: string list)
                            (head: string list) (operandPools: string list) (indent: int) : string list option =
     let ind n = String.replicate n "    "
     let i1 = ind (indent + 1)
@@ -3923,7 +4153,7 @@ let tryGenFlatEpilogueNest (ep: FlatEpilogue) (outName: string) (outPool: string
         else [ i + $"// A7c: {ep.Legs.Length} producer-input leg(s) ride this sweep (Blade.Optimize.producerEpilogueLegAdmission)" ]
     // G41 (finding 15): a producer that WRITES captured storage keeps an
     // ordered loop -- no `ivdep` (an omp-licensed producer cannot write: BL4005).
-    let simdPragma = if allParallel then "BLADE_OMP_SIMD" elif producerWrites then "" else "BLADE_IVDEP"
+    let simdPragma = widenPragma wide (if allParallel then "BLADE_OMP_SIMD" elif producerWrites then "" else "BLADE_IVDEP")
     let feed = if ep.Square then "feed_sq" else "feed_sum"
     let finish = if ep.Square then "finish_sq" else "finish_sum"
     let st = $"blade_fold::lane_state<{ep.ElemCpp}, {ep.K}>"
@@ -4062,6 +4292,8 @@ type internal FlatPlan =
       OutPool: string; OutElem: string; OutDecl: string
       OperandDecls: string list; OperandPools: string list
       Body: string; AllParallel: bool; ThreadsOn: bool; ProducerWrites: bool
+      /// The lanes of the 512-bit form (wideLanesFor); None: the plain pragma.
+      Wide: int option
       Pragma: string; PragmaMarker: string list; Head: string list }
 
 let internal flatElementwisePlanOf
@@ -4254,11 +4486,13 @@ let internal flatElementwisePlanOf
             // the loop stays ordered, with the dropped request on record.
             let ompDroppedForWrites = allParallel && producerWrites
             let allParallel = allParallel && not producerWrites
-            let pragma =
+            let plainPragma =
                 if allParallel && threadsOn then "BLADE_OMP_PARALLEL_FOR_SIMD"
                 elif allParallel then "BLADE_OMP_SIMD"
                 elif producerWrites then ""
                 else "BLADE_IVDEP"
+            let wide = if producerWrites then None else wideLanesFor codeGen.OutputName outElem (Some cells) None codeGen.KernelExpr
+            let pragma = widenPragma wide plainPragma
             // (The OpenMP construct is recorded once the FORM is chosen below:
             // the cell-epilogue forms spend the licence differently.)
             // Census line, so a licensed-but-serialized flat loop is not silent.
@@ -4291,7 +4525,7 @@ let internal flatElementwisePlanOf
                    OutDecl = $"{outElem}* BLADE_RESTRICT {outPool} = nested_array_utilities::pool_base({codeGen.OutputName}.data);"
                    OperandDecls = operandDecls; OperandPools = codeGen.InputArrayNames |> List.map poolOf
                    Body = bodyCpp; AllParallel = allParallel; ThreadsOn = threadsOn
-                   ProducerWrites = producerWrites; Pragma = pragma; PragmaMarker = pragmaMarker; Head = head }
+                   ProducerWrites = producerWrites; Wide = wide; Pragma = pragma; PragmaMarker = pragmaMarker; Head = head }
         | Some _ -> None
     | _ -> None
 
@@ -4310,7 +4544,7 @@ let tryGenFlatElementwiseNest
     let epilogue =
         match codeGen.FlatEpilogue with
         | Some ep when fp.Depth = 1 && fp.AllDense ->
-            (match tryGenFlatEpilogueNest ep codeGen.OutputName fp.OutPool fp.OutElem fp.Body fp.Cells fp.AllParallel fp.ThreadsOn fp.ProducerWrites fp.PragmaMarker fp.Head fp.OperandPools indent with
+            (match tryGenFlatEpilogueNest ep codeGen.OutputName fp.OutPool fp.OutElem fp.Body fp.Cells fp.AllParallel fp.ThreadsOn fp.ProducerWrites fp.Wide fp.PragmaMarker fp.Head fp.OperandPools indent with
              | Some ls -> ep.OnEmitted (); Some ls
              | None -> None)
         | _ -> None
@@ -4325,9 +4559,12 @@ let tryGenFlatElementwiseNest
         fp.Head
         @ (if wsCensus then [ ind (indent + 1) + "blade_rr::ws_site_begin(); /* workspace census (BLADE_WORKSPACE_CENSUS) */" ] else [])
         @ fp.PragmaMarker
-        @ (if fp.Pragma = "" then [] else [ ind (indent + 1) + fp.Pragma ])
-        @ [ ind (indent + 1) + "for (size_t __fk = 0; __fk < __fp_cells; __fk++)"
-            ind (indent + 2) + $"{fp.OutPool}[__fk] = {fp.Body};" ]
+        @ (match replayedLoop codeGen.OutputName codeGen.KernelExpr fp.Wide (fp.AllParallel && fp.ThreadsOn) "__fk" "__fp_cells" [ $"{fp.OutPool}[__fk] = {fp.Body};" ] (indent + 1) with
+           | Some blocks -> blocks
+           | None ->
+               (if fp.Pragma = "" then [] else [ ind (indent + 1) + fp.Pragma ])
+               @ [ ind (indent + 1) + "for (size_t __fk = 0; __fk < __fp_cells; __fk++)"
+                   ind (indent + 2) + $"{fp.OutPool}[__fk] = {fp.Body};" ])
         @ (if wsCensus then [ ind (indent + 1) + $"blade_rr::ws_site_end(\"{codeGen.OutputName}\", blade_omp_get_max_threads()); /* workspace census */" ] else [])
         @ [ ind indent + "}" ])
 

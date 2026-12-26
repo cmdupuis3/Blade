@@ -1138,6 +1138,61 @@ namespace blade_rt {
   template <class I, std::enable_if_t<std::is_integral_v<I>, int> = 0> inline double lgamma(I x) { return lgamma(static_cast<double>(x)); }
   template <class I, std::enable_if_t<std::is_integral_v<I>, int> = 0> inline double digamma(I x) { return digamma(static_cast<double>(x)); }
 }
+// ---- quiet twins (check-replay v1, CodeGenLoopNest.replayedLoop) ----------
+//
+// Each stands for the blade_rt operation of its name in the vector pass of a
+// block: where that operation would fail, or where the twin's own shortcut is
+// not exact, it returns some defined value and sets `bad`, and the block runs
+// again with the operation itself. No branch and no call, so the loop
+// vectorizes. Where `bad` stays 0 the value is the operation's, bit for bit.
+// The trailing arguments (the failure's place) are accepted and not used.
+//
+// The 64-bit quotient through double: for |a|, |b| <= 2^52 both convert
+// exactly, and the rounded quotient truncates to the integer one. The closest
+// case is a = k*b - 1, whose quotient lies 1/b >= k * 2^-52 below k, more than
+// the half step k * 2^-53 that could round it up. 32-bit operands always fit.
+namespace blade_quiet {
+  inline int64_t f2i64(int64_t& bad, double x, const char* = nullptr, int = 0) {
+    const bool ok = x >= -0x1p63 && x < 0x1p63;
+    bad |= static_cast<int64_t>(!ok);
+    return static_cast<int64_t>(ok ? x : 0.0);
+  }
+  inline int32_t f2i32(int64_t& bad, double x, const char* = nullptr, int = 0) {
+    const bool ok = x >= -0x1p31 && x < 0x1p31;
+    bad |= static_cast<int64_t>(!ok);
+    return static_cast<int32_t>(ok ? x : 0.0);
+  }
+  inline uint64_t f2in64(int64_t& bad, double x, const char* = nullptr, int = 0) {
+    const bool ok = x > -1.0 && x < 0x1p64;
+    bad |= static_cast<int64_t>(!ok);
+    return static_cast<uint64_t>(ok ? x : 0.0);
+  }
+  inline uint32_t f2in32(int64_t& bad, double x, const char* = nullptr, int = 0) {
+    const bool ok = x > -1.0 && x < 0x1p32;
+    bad |= static_cast<int64_t>(!ok);
+    return static_cast<uint32_t>(ok ? x : 0.0);
+  }
+  inline int32_t idiv32(int64_t& bad, int32_t a, int32_t b, const char* = nullptr, int = 0) {
+    bad |= static_cast<int64_t>(b == 0);
+    const double q = static_cast<double>(a) / static_cast<double>(b == 0 ? 1 : b);
+    return static_cast<int32_t>(static_cast<int64_t>(q));   // MIN / -1 wraps, as idiv's
+  }
+  inline int32_t imod32(int64_t& bad, int32_t a, int32_t b, const char* = nullptr, int = 0) {
+    const uint32_t q = static_cast<uint32_t>(idiv32(bad, a, b));
+    return static_cast<int32_t>(static_cast<uint32_t>(a) - q * static_cast<uint32_t>(b));
+  }
+  inline int64_t idiv64(int64_t& bad, int64_t a, int64_t b, const char* = nullptr, int = 0) {
+    constexpr uint64_t lim = 1ull << 52;
+    bad |= static_cast<int64_t>((b == 0) | (static_cast<uint64_t>(a) + lim > 2 * lim) | (static_cast<uint64_t>(b) + lim > 2 * lim));
+    const double q = static_cast<double>(a) / static_cast<double>(b == 0 ? 1 : b);
+    // (a flagged operand can push q out of range: clamped, for the cast)
+    return static_cast<int64_t>(q < 0x1p62 && q > -0x1p62 ? q : 0.0);
+  }
+  inline int64_t imod64(int64_t& bad, int64_t a, int64_t b, const char* = nullptr, int = 0) {
+    const uint64_t q = static_cast<uint64_t>(idiv64(bad, a, b));
+    return static_cast<int64_t>(static_cast<uint64_t>(a) - q * static_cast<uint64_t>(b));
+  }
+}
 #define BLADE_FRAME(fn, file, line) blade_rt::Scope __blade_frame_(fn, file, line)
 #else
 #define BLADE_FRAME(fn, file, line)

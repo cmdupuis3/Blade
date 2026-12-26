@@ -8580,7 +8580,7 @@ let private nestBoundAndCounterCases () : bool list =
        [ @"for \(size_t __p = gk__offsets\[__g\], __pe = gk__offsets\[__g \+ 1\]; __p < __pe; __p\+\+\)" ], [ @"__p < gk__offsets" ])
       // G432: the one level of a rank-1 nest writes through a hoisted pointer (values: loops/1453)
       ("index_map_hoists_its_output", "type I = Idx<1003>\nlet x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute\nlet r = method_for(range<I>) <@> lambda(i) -> x(i) * 2.0 |> compute\n",
-       [ @"\{\s*double\* BLADE_RESTRICT __orow_r = r\.data;\s*BLADE_IVDEP\s*" + header 0 "1003" + @"[^}]*__orow_r\[__i0\] = " ], [])
+       [ @"\{\s*double\* BLADE_RESTRICT __orow_r = r\.data;\s*BLADE_IVDEP_WIDE\(8\)\s*" + header 0 "1003" + @"[^}]*__orow_r\[__i0\] = " ], [])
       ("index_map_that_writes_keeps_its_loop",
        "type I = Idx<1003>\nlet mut x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute\nlet r = method_for(range<I>) <@> lambda(i) -> { x(i) = 1.0\n    x(i) * 2.0 } |> compute\n",
        [ @"[^_]r\[__i0\] = " ], [ "__orow_r" ])
@@ -8589,7 +8589,7 @@ let private nestBoundAndCounterCases () : bool list =
        [ @"[^_]r\[__i0\] = " ], [ "__orow_r" ])
       ("index_map_under_a_team_keeps_its_pragma",
        "type I = Idx<1003>\nlet x: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute\nlet r = method_for(range<I>) <@> lambda(i) where omp(i: 1) -> x(i) * 2.0 |> compute\n",
-       [ @"BLADE_OMP_PARALLEL_FOR\s*" + header 0 "1003" + @"[^}]*[^_]r\[__i0\] = " ], [ "__orow_r" ])
+       [ @"BLADE_OMP_PARALLEL_FOR_WIDE\(8\)\s*" + header 0 "1003" + @"[^}]*[^_]r\[__i0\] = " ], [ "__orow_r" ])
       ("nest_bound_literal_is_no_constant", body "i * 2", [ header 0 "1003" ], [ @"__lb\d" ])
       ("counter_cast_float64_through_int32", body "Float64(i) * 0.5", [ viaInt32 ], [])
       ("counter_cast_float32_through_int32", body "Float32(i)", [ @"static_cast<float>\(static_cast<int32_t>\(i\)\)" ], [])

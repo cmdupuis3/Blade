@@ -54,7 +54,7 @@ let fixedNames : string list = [
     "__olo"; "__omp_distinct"; "__omp_maxth"; "__omp_seen"; "__omp_team"; "__omp_teamsz"; "__ont"; "__oo"
     "__opart"; "__opool"; "__orbc"; "__orbk"; "__orbrd"; "__ori"; "__orow"; "__ot"; "__ototal"; "__out"
     "__ow_i"; "__owned_extents"; "__ox"; "__oxn"; "__p"; "__pc_i"; "__pc_pool"; "__pe"; "__perm"; "__pi"; "__pl"; "__pn"; "__pool"
-    "__ps"; "__ps_c"; "__ps_cell"; "__ps_extra"; "__ps_fail"; "__ps_grant"; "__ps_hi"; "__ps_i"; "__ps_lo"
+    "__ps"; "__bad"; "__qb"; "__qe"; "__ps_c"; "__ps_cell"; "__ps_extra"; "__ps_fail"; "__ps_grant"; "__ps_hi"; "__ps_i"; "__ps_lo"
     "__ps_next"; "__ps_plan"; "__ps_primary"; "__ps_remaining"; "__ps_state"; "__ps_status"; "__ps_step"
     "__ps_term"; "__pt"; "__pv"; "__q"; "__r"; "__rT"; "__rTact"; "__racc"; "__rbody"; "__rcnt"; "__rcres"
     "__rec"; "__retdef"; "__rhad"; "__rhas"; "__rhi"; "__ri"; "__rj"; "__rk"; "__rlane"; "__rlo"; "__rlo0"

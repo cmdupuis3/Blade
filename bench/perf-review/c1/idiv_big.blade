@@ -1,0 +1,11 @@
+// idiv.blade with dividends past 2^53: every block is flagged and runs again (the worst case of check replay).
+let static n = 1003
+type I = Idx<n>
+type R = Idx<4001>
+let a = method_for(range<I>) <@> lambda(i) -> (Int64(i) * 7919) % 100003 - 50000 + 9007199254740992 |> compute
+let b = method_for(range<I>) <@> lambda(i) -> (Int64(i) * 31) % 97 + 1 |> compute
+function once(a: Array<Int64 like I>, b: Array<Int64 like I>, k: Int64) -> Int64 = {
+    let q = method_for(zip(a, b)) <@> lambda(x, y) -> (x + k) / y |> compute
+    reduce(q, (+))
+}
+let total = reduce(method_for(range<R>) <@> lambda(r) -> once(a, b, Int64(r)), (+))
