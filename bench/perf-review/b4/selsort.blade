@@ -1,0 +1,10 @@
+// KERNEL: hot
+// PRINT: a0,a1,a2,cnt
+type I = Idx<3000017>
+let x = method_for(range<I>) <@> lambda(i) -> Float64((Int64(i) * 7919 + 13) % 3000017) / 3000017.0 |> compute
+let hot = compound(x, mask(x, lambda(v) -> v > 0.5))
+let out = sort(hot, lambda(t) -> -t)
+let a0 = out(0)
+let a1 = out(100001)
+let a2 = out(1400000)
+let cnt = extents(out)

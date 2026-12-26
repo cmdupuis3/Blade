@@ -4689,8 +4689,8 @@ and materializeMaskFormCounted (subst: SubstMap) (names: Map<IRId, string>) (var
                 declareMask () ]
             @ loop,
             // Raw `new bool[n]` backing plus whatever `<varName>_extents` turned
-            // out to own. A downstream compound() copies the bits into a
-            // std::vector<bool> at construction (genCompoundIndexFromMask), so
+            // out to own. A downstream compound() copies the bits at
+            // construction (genCompoundIndexFromMask), so
             // nothing outlives this scope by pointing INTO the mask.
             [MatRawData (varName, ownedExtents)],
             countVar.IsSome,
@@ -4717,102 +4717,48 @@ and setOpOperandWalk (subst: SubstMap) (names: Map<IRId, string>) (expr: IRExpr)
         ($"{nm}.idx->cardinality", (fun i -> $"{nm}.data[{i}]"))
     | _ -> ($"{nm}.extents[0]", (fun i -> $"{nm}[{i}]"))
 
-and materializeIntersectForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (aExpr: IRExpr) (bExpr: IRExpr) : (string list * MaterializedAlloc list) option =
-    // SQL INTERSECT: unique values appearing in BOTH arrays, output in
-    // first-occurrence order from A. Two-pass with set reuse, mirroring
-    // unique() -- first pass counts unique A-elements that are also in
-    // B, second pass emits them in order.
-    //
-    // The `__seen.insert(x).second` idiom is a one-shot "is-first?"
-    // check: returns true iff x wasn't previously in the set. Used in
-    // both passes so each unique A-element is counted exactly once
-    // (regardless of how often it repeats in A).
-    let (aBound, aAt) = setOpOperandWalk subst names aExpr
-    let (bBound, bAt) = setOpOperandWalk subst names bExpr
-    // The cardinality is data-dependent, so this is always the heap arm of the
-    // shared companion-extents rule -- which is what lets the result be
-    // returned out of the function body that computed it.
+/// The result of a set op is its `<v>__seen` index's key array, copied out at its
+/// exact size (the cardinality is data-dependent, so always the heap arm of the
+/// shared companion-extents rule: the result can leave the body that computed it).
+and setOpResult (varName: string) (elemTypeStr: string) (scan: string list) : (string list * MaterializedAlloc list) option =
     let (extentsDecl, ownedExtents) =
         emitExtentsTable "" ($"{varName}_extents") 1 [($"{varName}__count", false)]
-    Some ([
-        $"blade_rt::set_of<{elemTypeStr}> {varName}__b_set;"
-        $"""for (size_t __si = 0; __si < {bBound}; __si++) {varName}__b_set.insert({bAt "__si"});"""
-        $"blade_rt::set_of<{elemTypeStr}> {varName}__seen;"
-        $"size_t {varName}__count = 0;"
-        $$"""for (size_t __si = 0; __si < {{aBound}}; __si++) {"""
-        $"""    {elemTypeStr} __x = {aAt "__si"};"""
-        $"    if ({varName}__b_set.count(__x) && {varName}__seen.insert(__x).second) {varName}__count++;"
-        "}"
-    ] @ extentsDecl @ [
-        $$"""Array<{{elemTypeStr}}, 1> {{varName}} = { new {{elemTypeStr}}[{{varName}}__count], {{varName}}_extents };"""
-        $"{varName}__seen.clear();"
-        $"size_t {varName}__fill = 0;"
-        $$"""for (size_t __si = 0; __si < {{aBound}}; __si++) {"""
-        $"""    {elemTypeStr} __x = {aAt "__si"};"""
-        $"    if ({varName}__b_set.count(__x) && {varName}__seen.insert(__x).second) {varName}[{varName}__fill++] = __x;"
-        "}"
-    ], [MatRawData (varName, ownedExtents)])
+    Some (
+        [ $"blade_rt::first_index<{elemTypeStr}> {varName}__seen;" ]
+        @ scan
+        @ [ $"size_t {varName}__count = {varName}__seen.size();" ]
+        @ extentsDecl
+        @ [ $$"""Array<{{elemTypeStr}}, 1> {{varName}} = { new {{elemTypeStr}}[{{varName}}__count], {{varName}}_extents };"""
+            $"for (size_t __si = 0; __si < {varName}__count; __si++) {varName}[__si] = {varName}__seen.keys[__si];" ],
+        [MatRawData (varName, ownedExtents)])
 
+and materializeIntersectForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (aExpr: IRExpr) (bExpr: IRExpr) : (string list * MaterializedAlloc list) option =
+    // SQL INTERSECT: the distinct values of A that B holds, in first-occurrence
+    // order from A.
+    let (aBound, aAt) = setOpOperandWalk subst names aExpr
+    let (bBound, bAt) = setOpOperandWalk subst names bExpr
+    setOpResult varName elemTypeStr [
+        $"blade_rt::first_index<{elemTypeStr}> {varName}__b_set;"
+        $"""for (size_t __si = 0; __si < {bBound}; __si++) {varName}__b_set.insert({bAt "__si"});"""
+        $$"""for (size_t __si = 0; __si < {{aBound}}; __si++) {"""
+        $"""    {elemTypeStr} __x = {aAt "__si"};"""
+        $"    if ({varName}__b_set.find(__x) != {varName}__b_set.npos) {varName}__seen.insert(__x);"
+        "}" ]
 
 and materializeUnionForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (aExpr: IRExpr) (bExpr: IRExpr) : (string list * MaterializedAlloc list) option =
-    // SQL UNION: unique values appearing in EITHER array, output in
-    // first-occurrence order across the concatenation A ++ B. Two-pass
-    // with set reuse. Each pass walks A then B; the shared seen set
-    // ensures A's elements appear before B's, and within each, only
-    // first occurrences survive.
+    // SQL UNION: the distinct values of A, then those of B that A lacks, each in
+    // first-occurrence order.
     let (aBound, aAt) = setOpOperandWalk subst names aExpr
     let (bBound, bAt) = setOpOperandWalk subst names bExpr
-    // Data-dependent cardinality: always the heap arm (see the intersect form).
-    let (extentsDecl, ownedExtents) =
-        emitExtentsTable "" ($"{varName}_extents") 1 [($"{varName}__count", false)]
-    Some ([
-        $"blade_rt::set_of<{elemTypeStr}> {varName}__seen;"
-        $"size_t {varName}__count = 0;"
-        $$"""for (size_t __si = 0; __si < {{aBound}}; __si++) {"""
-        $"""    if ({varName}__seen.insert({aAt "__si"}).second) {varName}__count++;"""
-        "}"
-        $$"""for (size_t __si = 0; __si < {{bBound}}; __si++) {"""
-        $"""    if ({varName}__seen.insert({bAt "__si"}).second) {varName}__count++;"""
-        "}"
-    ] @ extentsDecl @ [
-        $$"""Array<{{elemTypeStr}}, 1> {{varName}} = { new {{elemTypeStr}}[{{varName}}__count], {{varName}}_extents };"""
-        $"{varName}__seen.clear();"
-        $"size_t {varName}__fill = 0;"
-        $$"""for (size_t __si = 0; __si < {{aBound}}; __si++) {"""
-        $"""    if ({varName}__seen.insert({aAt "__si"}).second) {varName}[{varName}__fill++] = {aAt "__si"};"""
-        "}"
-        $$"""for (size_t __si = 0; __si < {{bBound}}; __si++) {"""
-        $"""    if ({varName}__seen.insert({bAt "__si"}).second) {varName}[{varName}__fill++] = {bAt "__si"};"""
-        "}"
-    ], [MatRawData (varName, ownedExtents)])
-
+    setOpResult varName elemTypeStr [
+        $"""for (size_t __si = 0; __si < {aBound}; __si++) {varName}__seen.insert({aAt "__si"});"""
+        $"""for (size_t __si = 0; __si < {bBound}; __si++) {varName}__seen.insert({bAt "__si"});""" ]
 
 and materializeUniqueForm (subst: SubstMap) (names: Map<IRId, string>) (varName: string) (elemTypeStr: string) (aExpr: IRExpr) : (string list * MaterializedAlloc list) option =
-    // First pass: insert each element into an unordered_set; count
-    // first-occurrences. Second pass: clear the set, rescan, emit on
-    // first occurrence. Two passes keep allocation exact (no
-    // intermediate vector) while preserving first-occurrence order.
-    // Both passes walk the operand through setOpOperandWalk: a rank-1
-    // compound / sparse operand (the filtered key set) has no `.extents` or
-    // `operator[]`, so it walks its compact buffer.
+    // The distinct values of A in first-occurrence order.
     let (aBound, aAt) = setOpOperandWalk subst names aExpr
-    // Data-dependent cardinality: always the heap arm (see the intersect form).
-    let (extentsDecl, ownedExtents) =
-        emitExtentsTable "" ($"{varName}_extents") 1 [($"{varName}__count", false)]
-    Some ([
-        $"blade_rt::set_of<{elemTypeStr}> {varName}__seen;"
-        $"size_t {varName}__count = 0;"
-        $$"""for (size_t __ui = 0; __ui < {{aBound}}; __ui++) {"""
-        $"""    if ({varName}__seen.insert({aAt "__ui"}).second) {varName}__count++;"""
-        "}"
-    ] @ extentsDecl @ [
-        $$"""Array<{{elemTypeStr}}, 1> {{varName}} = { new {{elemTypeStr}}[{{varName}}__count], {{varName}}_extents };"""
-        $"{varName}__seen.clear();"
-        $"size_t {varName}__fill = 0;"
-        $$"""for (size_t __ui = 0; __ui < {{aBound}}; __ui++) {"""
-        $"""    if ({varName}__seen.insert({aAt "__ui"}).second) {varName}[{varName}__fill++] = {aAt "__ui"};"""
-        "}"
-    ], [MatRawData (varName, ownedExtents)])
+    setOpResult varName elemTypeStr [
+        $"""for (size_t __ui = 0; __ui < {aBound}; __ui++) {varName}__seen.insert({aAt "__ui"});""" ]
 
 
 // WALKER: evaluator -- emits sort(A, key) for a resolved one-parameter key, a key that is a function value (called as the value) or the identity-source / gather forms; an unresolved non-function key is refused (exprError), never sorted by a constant key
@@ -6957,7 +6903,9 @@ and materializeLuSolveFormWith (subst: SubstMap) (names: Map<IRId, string>) (var
         match shimEntry with
         | Some _ -> (lapackUsedCell ()).Value <- true
         | None -> ()
-        let (extentDecl, ownedExtents) = emitExtentsTable "" extentsName 1 [(nExtent, false)]
+        // (a static table where the type fixes the length, as lu's)
+        let nDim = extentDimOfArray la lName 0
+        let (extentDecl, ownedExtents) = emitExtentsTable "" extentsName 1 [ nDim ]
         let allocDecl =
             $"Array<{outElemStr}, 1> {varName} = {{ allocate<typename promote<{outElemStr}, 1>::type, nullptr>({extentsName}), {extentsName} }};"
         let modeWord = if transposed then "transposed" else "plain"
@@ -7077,10 +7025,11 @@ and materializeSolveForm (subst: SubstMap) (names: Map<IRId, string>) (varName: 
         match shimEntry with
         | Some _ -> (lapackUsedCell ()).Value <- true
         | None -> ()
-        // Shared companion-extents rule: `n` is a runtime read, so this is the
-        // heap arm, and `solve`'s answer survives leaving the frame.
-        let (extentDecl, ownedExtents) =
-            emitExtentsTable "" extentsName 1 [(nExtent, false)]
+        // Shared companion-extents rule: a static table where the type fixes the
+        // length, as lu's; else a heap table, and `solve`'s answer survives
+        // leaving the frame.
+        let nDim = extentDimOfArray aa aName 0
+        let (extentDecl, ownedExtents) = emitExtentsTable "" extentsName 1 [ nDim ]
         let allocDecl =
             $"Array<{outElemStr}, 1> {varName} = {{ allocate<typename promote<{outElemStr}, 1>::type, nullptr>({extentsName}), {extentsName} }};"
         // BLOCK comments only, never `//`: these lines are SPACE-JOINED into a

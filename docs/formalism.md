@@ -1349,8 +1349,9 @@ rejected is the out-of-key-set read, BL8006. No hash node is built per kept
 cell (bench gap G9: that node was ~85% of a filter-and-sum's time). Both
 compiled lanes and the interpreter build this; the LLVM lane takes exactly
 these compounds (rank 1, no trailing dims) and hands every other to the C++
-lane. A **rank-k mask (k ≥ 2)** keeps the hashed index (`declined -- hashed
-SparseIdx ...`): the lex-sorted tuple table plus the tuple → rank hash.
+lane. A **rank-k mask (k ≥ 2)** is indexed by its own bits: the rank of a kept
+cell is the number of kept cells before it, a stored count per 64-cell word plus
+a popcount. The table of kept tuples is built only when something reads it.
 The kept order is the source order in every lane and at every thread count;
 compaction is sequential by construction (a parallel prefix would be a
 different algorithm).

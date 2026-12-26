@@ -1,0 +1,3 @@
+#include "la.h"
+// LIBS: -I$INC -L/usr/lib/x86_64-linux-gnu -Wl,-rpath,/usr/lib/x86_64-linux-gnu -Wl,--allow-shlib-undefined -llapacke -lopenblas
+int main(){ openblas_set_num_threads(1); const int n=503; double*A=mkA(n); std::vector<double> t(n); start(); double*Q=dal(n*n),*r=(double*)calloc(n*n,8); for(int i=0;i<n;i++)for(int j=0;j<n;j++)Q[j*n+i]=A[i*n+j]; LAPACKE_dgeqrf(LAPACK_COL_MAJOR,n,n,Q,n,t.data()); for(int i=0;i<n;i++)for(int j=i;j<n;j++)r[i*n+j]=Q[j*n+i]; LAPACKE_dorgqr(LAPACK_COL_MAJOR,n,n,n,Q,n,t.data()); for(int i=0;i<n;i++)if(r[i*n+i]<0){for(int j=i;j<n;j++)r[i*n+j]=-r[i*n+j];for(int k=0;k<n;k++)Q[i*n+k]=-Q[i*n+k];} double c=r[0]+r[17*n+50]*2+Q[499*n+500]*3; stop(); printf("chk = %.17g\n",c); }

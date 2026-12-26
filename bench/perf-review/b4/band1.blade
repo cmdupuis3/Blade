@@ -1,0 +1,10 @@
+// KERNEL: b|t
+// PRINT: chk
+let static n: Int64 = 40001
+let static w: Int64 = 101
+type P = Idx<n>
+static struct Band { i: Int64<min=0, max=n-1>, j: Int64<min=0, max=n-1> } where abs(i - j) <= w
+let x = method_for(range<P>) <@> lambda(i) -> Float64((Int64(i) * 7919 + 13) % 10007) / 10007.0 |> compute
+let b = method_for(range<Band>) <@> lambda(i, j) -> x((i : P)) * x((j : P)) + 0.5 |> compute
+let t = method_for(b) <@> lambda(c) -> c * 2.0 + 1.0 |> compute
+let chk = t((5, 7)) + t((3000, 2990)) + reduce(b, (+))

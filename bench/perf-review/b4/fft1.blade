@@ -1,0 +1,12 @@
+// KERNEL: e
+// PRINT: chk
+import spectra as sp
+type N = Idx<4096>
+type K = Idx<301>
+let xs: Array<Float64 like K, N> = method_for(range<K, N>) <@> lambda(k, i) -> Float64((Int64(i) * 7919 + Int64(k) * 104729 + 13) % 10007) / 10007.0 |> compute
+let e = method_for(range<K>) <@> lambda(k) -> {
+    let x: Array<Float64 like N> = xs(k)
+    let s = sp.fft(x)
+    real(s(1)) + imag(s(2047)) + real(s(4000))
+} |> compute
+let chk = reduce(e, (+))

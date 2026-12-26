@@ -1,0 +1,8 @@
+// KERNEL: out
+// PRINT: a0,a1,a2
+type I = Idx<3000017>
+let x = method_for(range<I>) <@> lambda(i) -> Float64((Int64(i) * 791919 + 13) % 3000017) / 3000017.0 |> compute
+let out = sort(x, lambda(t) -> t)
+let a0 = out(0)
+let a1 = out(100001)
+let a2 = out(1400000)

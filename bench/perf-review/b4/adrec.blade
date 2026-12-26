@@ -1,0 +1,14 @@
+// KERNEL: res
+// PRINT: chk
+import ad as ad
+type T = Idx<1000003>
+function loss(a: Float64, x0: Float64) -> Float64 = {
+    let rec s: Array<Float64 like T> =
+        match s with
+        | zero -> zero
+        | zero :: n -> zero :: x0
+        | prefix :: n -> prefix :: prefix(n - 1) + 0.000001 * a * prefix(n - 1) * (1.0 - prefix(n - 1)) - 0.0000001
+    reduce(s, (+))
+}
+let res = ad.grad(loss)(Float64(0.75), Float64(0.125))
+let chk = res[0] + res[1] + res[2]

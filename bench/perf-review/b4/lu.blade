@@ -1,0 +1,10 @@
+// KERNEL: f
+// PRINT: chk
+
+import math as m
+type N = Idx<1003>
+let A: Array<Float64 like N, N> = method_for(range<N, N>) <@> lambda(i, j) -> Float64((Int64(i) * 7919 + Int64(j) * 104729 + (Int64(i) * Int64(j)) % 53 * 1009 + 13) % 10007) / 10007.0 + (if Int64(i) == Int64(j) then Float64(40.0) else Float64(0.0)) |> compute
+let b: Array<Float64 like N> = method_for(range<N>) <@> lambda(i) -> Float64((Int64(i) * 3571 + 7) % 9973) / 9973.0 |> compute
+let f = m.lu(A)
+let x = m.lu_solve(f, b)
+let chk = x(0) + x(17) * 2.0 + x(500) * 3.0

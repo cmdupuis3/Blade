@@ -1,0 +1,9 @@
+// KERNEL: b
+// PRINT: chk
+type P = Idx<301>
+static struct Sel { i: Int64<min=0, max=300>, j: Int64<min=0, max=300> } where (i * j) % 3 != 1
+let x = method_for(range<Idx<301>>) <@> lambda(i) -> Float64((Int64(i) * 7919 + 13) % 10007) / 10007.0 |> compute
+let xx: Array<Float64 like P> = x
+let many = method_for(range<Idx<200>>) <@> lambda(k) -> Float64(k) |> compute
+let b = method_for(many) <@> lambda(k) -> { let r = method_for(range<Sel>) <@> lambda(i, j) -> xx((i : P)) * xx((j : P)) + k |> compute ; reduce(r, (+)) } |> compute
+let chk = reduce(b, (+))

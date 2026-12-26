@@ -3,43 +3,20 @@
 #include <string>
 #include <vector>
 #include <array>
-#include <unordered_map>
-#include <functional>
 #include <utility>
 #include <stdexcept>
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <algorithm>
+#include <cstring>
+#include "blade_first_index.hpp"
 
 /* A read of a tuple outside a hashed index type's key set. Runtime headers
  * may not call the runtime panic (shadow-frame elision, tests/
  * Test_Diagnostics.fs), so this throws; the "[BL8006] " prefix tells the
  * generated main's exception handler (panic_exception) which code to report. */
 #define BLADE_OUT_OF_KEY_SET "[BL8006] index out of bounds: a key outside the sparse key set"
-
-/* array_hasher: a std::hash-style functor for std::array<size_t, RANK>.
- *
- * The standard library provides no hash for std::array, so this supplies the
- * canonical boost-style hash-combine recipe -- the SAME recipe as tuple_hasher
- * in nested_array_utilities.hpp, but over a fixed-size array of size_t rather
- * than a std::tuple. (Kept local rather than shared because index_types.h is
- * standalone and IDX is an array, not a tuple; consolidating the two hashers
- * is a later cleanup, not load-bearing here.)
- *
- * This is the Hash argument for an unordered_map keyed by an index tuple
- * (IDX), giving the tuple -> rank reverse lookup that arithmetic-rankable
- * index types never need but tabulated ones (CompoundIdx) require.
- */
-template<size_t RANK>
-struct array_hasher {
-	std::size_t operator()(const std::array<size_t, RANK>& a) const noexcept {
-		std::size_t seed = 0;
-		for (size_t i = 0; i < RANK; i++) {
-			seed ^= std::hash<size_t>{}(a[i]) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
-		}
-		return seed;
-	}
-};
 
 /* Abstract base class for all index types.
  */
@@ -79,145 +56,11 @@ struct abstract_simple_idx_t : abstract_idx_t<ARITY> {
 		// constructor, after its members are established. Calling a pure-virtual
 		// hash() from HERE (during base-subobject construction) dispatches to the
 		// base vtable, not the derived override -- "pure virtual method called".
-		// This is the same reason abstract_sorted_hashed_idx_t omits the call.
+		// This is the same reason compound_index_t builds in its own constructor.
 	}
 
 	IDX unhash(size_t index) {
 		return this->table[index];
-	}
-};
-
-/* Abstract hashed (dynamic, unordered) index types.
- *
- * For tabulated types whose valid set is built INCREMENTALLY at runtime --
- * dynamic SparseIdx (formalism 4.6.2: "empty hash tables, expand on indexing")
- * and SQL-style group-by buckets. Unlike abstract_sorted_hashed_idx_t there is
- * NO sort invariant: tuples are ranked in INSERTION order, so contiguous prefix
- * slicing is not available -- that is the trade for grow-on-insert.
- *
- *   - rank_to_tuple : insertion-order dense vector. O(1) unhash. The reverse
- *       direction is a vector (not a hash) because rank is dense 0..card-1 --
- *       the previous size_t->IDX map keyed the WRONG direction.
- *   - tuple_to_rank : IDX -> rank hash, the direction that genuinely needs
- *       hashing (membership test + rank lookup on insert/access).
- *
- * Starts EMPTY (no one-shot build in the constructor -- nothing to enumerate);
- * insert() adds a tuple on first occurrence and returns its rank. hash() stays
- * pure-virtual: a concrete dynamic type supplies it (often a no-op or an
- * initial seeding), keeping this an abstract base like its siblings.
- */
-template<size_t RANK>
-struct abstract_hashed_idx_t : abstract_idx_t<RANK> {
-	using IDX = typename abstract_idx_t<RANK>::IDX;
-	std::vector<IDX> rank_to_tuple;
-	std::unordered_map<IDX, size_t, array_hasher<RANK>> tuple_to_rank;
-
-	abstract_hashed_idx_t(std::string name_in, size_t size_in)
-		: abstract_idx_t<RANK>(name_in, size_in) {
-		// Dynamic: starts empty, populated incrementally via insert().
-	}
-
-	// rank -> tuple (insertion order). O(1).
-	IDX unhash(size_t index) {
-		return this->rank_to_tuple[index];
-	}
-
-	// tuple -> rank. O(1) amortized. A tuple never inserted is an
-	// out-of-domain read: BL8006, the interpreter's sparseLinearize twin.
-	size_t linearize(const IDX& tuple) const {
-		auto it = this->tuple_to_rank.find(tuple);
-		if (it == this->tuple_to_rank.end())
-			throw std::out_of_range(BLADE_OUT_OF_KEY_SET);
-		return it->second;
-	}
-
-	// Grow-on-insert: returns the rank of `tuple`, assigning the next rank (and
-	// appending to rank_to_tuple) on first occurrence. Idempotent thereafter.
-	size_t insert(const IDX& tuple) {
-		auto it = this->tuple_to_rank.find(tuple);
-		if (it != this->tuple_to_rank.end()) return it->second;
-		size_t r = this->rank_to_tuple.size();
-		this->tuple_to_rank[tuple] = r;
-		this->rank_to_tuple.push_back(tuple);
-		this->cardinality = this->rank_to_tuple.size();
-		return r;
-	}
-};
-
-/* Abstract sorted-and-hashed index types.
- *
- * For tabulated index types whose valid-tuple set has NO closed-form rank
- * (CompoundIdx, static SparseIdx) and so must be MATERIALIZED. This is the
- * "both" case that neither existing base covers:
- *
- *   abstract_simple_idx_t -- a sorted dense vector, but assumes the FORWARD
- *       direction (tuple -> rank) is a computed formula; sym/antisym never
- *       store a reverse map because their rank is arithmetic.
- *   abstract_hashed_idx_t -- a map with NO order guarantee; the right base for
- *       dynamic / grow-on-insert types (dynamic SparseIdx, group-by buckets),
- *       which give up contiguous slicing in exchange for runtime growth.
- *
- * This base is materialized-AND-sorted AND reverse-hashed:
- *   - rank_to_tuple : sorted-by-construction dense vector. O(1) unhash, and
- *       the contiguous artifact extracted for cudaMemcpy to a device. Its
- *       canonical (lex) order is what makes a PREFIX slice a contiguous range
- *       query rather than a scan.
- *   - tuple_to_rank : reverse hash (IDX -> rank) for linearize / scatter.
- *       Needed precisely because there is no arithmetic rank to compute.
- *
- * Naming bridge: within this class family `unhash(rank) -> tuple` is what
- * linearized_storage.hpp calls `unlinearize`; the forward `linearize(tuple)
- * -> rank` is the new direction this base adds. `hash()` (inherited, pure
- * virtual) means BUILD-THE-TABLE, not "hash one tuple".
- *
- * DELIBERATE divergence from the two bases above: this base does NOT call
- * hash() from its constructor. A tabulated type is parameterized by build-time
- * data the base cannot see (CompoundIdx's per-dimension extents + mask, a
- * SparseIdx's entry list), and that data is not yet initialized while the base
- * constructor runs. So the derived class initializes its own inputs and then
- * calls hash() from its OWN constructor body. That also removes the CRTP
- * call-into-derived-during-construction hazard entirely, so this base does not
- * take a DERIVED template parameter.
- *
- * SCOPE: this base owns ONLY the rank<->tuple bijection. The per-prefix
- * offset / subtree-size table for the NESTED skeleton is a separate artifact --
- * produced from the same enumeration pass in the derived hash(), but consumed
- * by build_skeleton's tabulated variant in nested_array_utilities.hpp, not
- * stored here. Keeping placement out of this base preserves the bijection /
- * skeleton separation.
- *
- * NOTE: abstract_idx_t carries a single scalar `size`, which is meaningful for
- * uniform-extent types but not for a CompoundIdx over heterogeneous extents
- * (e.g. 180 x 360). Derived tabulated classes hold their own extent data; the
- * inherited `size` is left to the derived class's discretion.
- */
-template<size_t RANK>
-struct abstract_sorted_hashed_idx_t : abstract_idx_t<RANK> {
-	using IDX = typename abstract_idx_t<RANK>::IDX;
-	std::vector<IDX> rank_to_tuple;
-	std::unordered_map<IDX, size_t, array_hasher<RANK>> tuple_to_rank;
-
-	abstract_sorted_hashed_idx_t(std::string name_in, size_t size_in)
-		: abstract_idx_t<RANK>(name_in, size_in) {
-		// Intentionally no hash() here -- the derived class calls it after
-		// initializing its own build inputs (see class comment).
-	}
-
-	// rank -> tuple. O(1). The forward storage direction (== unlinearize).
-	IDX unhash(size_t index) {
-		return this->rank_to_tuple[index];
-	}
-
-	// tuple -> rank. O(1) amortized via the reverse hash. The direction with
-	// no closed form for a tabulated type -- hence the map rather than a formula.
-	// A key outside the set is an out-of-domain read: BL8006, matching the
-	// interpreter (it used to escape as std::out_of_range, BL8005
-	// "unordered_map::at").
-	size_t linearize(const IDX& tuple) const {
-		auto it = this->tuple_to_rank.find(tuple);
-		if (it == this->tuple_to_rank.end())
-			throw std::out_of_range(BLADE_OUT_OF_KEY_SET);
-		return it->second;
 	}
 };
 
@@ -229,43 +72,41 @@ struct abstract_sorted_hashed_idx_t : abstract_idx_t<RANK> {
  * lex order) avoids the NaN/sentinel cells a dense rectangular layout carries
  * for the holes, while keeping prefix slices contiguous (cache-friendly).
  *
- * Validity has no closed-form rank, so the bijection is materialized: hash()
- * scans the product space once in row-major lex order, appending each valid
- * tuple to rank_to_tuple (sorted by construction) and recording its rank in
- * tuple_to_rank. cardinality = popcount(mask).
+ * THE MASK IS THE INDEX. The kept set is one bit per dense cell (row-major), and
+ * the rank of a kept cell is the number of kept cells before it in that order:
  *
- * Derives from abstract_sorted_hashed_idx_t (not abstract_hashed_idx_t): a
- * CompoundIdx is sorted (for contiguous prefix slicing and as the flat artifact
- * shipped to a device) AND reverse-hashed (no arithmetic rank exists). The build
- * is deferred -- extents + mask are set by this constructor before hash() runs.
+ *   rank(t) = before_[w] + popcount(bits_[w] below bit b),  64 w + b = offset(t)
  *
- * Mask layout: a flat row-major boolean buffer over prod(extents); mask_offset
- * maps a full tuple to its bit. (Flat rather than nested promote<bool,RANK>:
- * a validity grid is naturally flat and the scan is a simple lex recursion.)
+ * so linearize and present are two loads and a popcount, and the index costs
+ * 2 bits a dense cell. (Before, a tuple -> rank unordered_map held one hash node
+ * a kept cell: 60 times the cost of the selection itself at 6 million cells.)
+ *
+ * The rank -> tuple table (`unhash`, `prefix_range`) is the large part, RANK words
+ * a kept cell, and most programs never read it: a map, a fold, `extents` and
+ * a keyed read do not. So it is built on the first use, once; an
+ * index a loop walks (range<CompoundIdx<m>>) asks for it at construction
+ * (`walked`) and its reads then are plain table reads.
  *
  * prefix_range gives the half-open rank range of valid tuples sharing a leading
- * coordinate prefix -- a contiguous range because the table is lex-sorted (the
- * cache-friendly wildcard-currying slice of section 4.5), found by bisection.
+ * coordinate prefix -- a contiguous range because ranks are lex-ordered: it is
+ * the number of kept cells before the first and after the last cell of the
+ * prefix's dense block.
  *
- * NOTE: the per-prefix offset / subtree-size table for the NESTED skeleton is a
- * separate artifact (extensions section 2.3.3), to be emitted from this same
- * enumeration when the tabulated build_skeleton variant is wired; it is not
- * produced here, keeping this type focused on the rank<->tuple bijection.
+ * Mask layout: a flat row-major boolean buffer over prod(extents).
  */
 template<size_t RANK>
-struct compound_index_t : abstract_sorted_hashed_idx_t<RANK> {
-	using base = abstract_sorted_hashed_idx_t<RANK>;
+struct compound_index_t : abstract_idx_t<RANK> {
+	using base = abstract_idx_t<RANK>;
 	using IDX = typename base::IDX;
 
 	IDX extents;
-	std::vector<bool> mask;
 
 	/* A CARDINALITY-ONLY index (the hash equijoin, round 3 W3-2,
 	 * Blade.Optimize.planEquiJoin): the compiler's demand census proved no
 	 * consumer reads anything but the compact buffer and the cardinality, so
-	 * no tuple table, reverse hash or mask is built. Extents and cardinality
+	 * no mask and no table is built. Extents and cardinality
 	 * are those of every other form; `unhash`, `linearize`, `present`,
-	 * `prefix_range` and `hash` refuse the absent table (BL9002, an internal
+	 * `prefix_range` and `hash` refuse the absent mask (BL9002, an internal
 	 * error) -- never a read through it. */
 	bool tuples_elided_ = false;
 	struct cardinality_only_t {};
@@ -273,35 +114,51 @@ struct compound_index_t : abstract_sorted_hashed_idx_t<RANK> {
 	[[noreturn]] static void tuples_absent() {
 		throw std::logic_error("[BL9002] internal codegen invariant violated: a lookup through a cardinality-only compound index (the hash equijoin's demand census missed a consumer)");
 	}
+	/* The tag of an index a loop walks: its tuple table is built here. */
+	struct walked_t {};
+	static constexpr walked_t walked{};
 
-	compound_index_t(std::string name_in, IDX extents_in, std::vector<bool> mask_in)
-		: base(name_in, product(extents_in)), extents(extents_in), mask(std::move(mask_in)) {
-		this->hash();
+	// `keep` is the flat row-major bool buffer over prod(extents).
+	compound_index_t(std::string name_in, IDX extents_in, const bool* keep)
+		: base(std::move(name_in), product(extents_in)), extents(extents_in) {
+		build([keep](size_t c) { return keep[c]; }, keep);
 	}
+	compound_index_t(std::string name_in, IDX extents_in, const bool* keep, walked_t)
+		: compound_index_t(std::move(name_in), extents_in, keep) { tuples_ = make_tuples(); }
+
+	// The same index from a bit vector (statically known masks, stores).
+	compound_index_t(std::string name_in, IDX extents_in, const std::vector<bool>& mask_in)
+		: base(std::move(name_in), product(extents_in)), extents(extents_in) {
+		build([&mask_in](size_t c) { return (bool)mask_in[c]; }, nullptr);
+	}
+	compound_index_t(std::string name_in, IDX extents_in, const std::vector<bool>& mask_in, walked_t)
+		: compound_index_t(std::move(name_in), extents_in, mask_in) { tuples_ = make_tuples(); }
 
 	compound_index_t(std::string name_in, IDX extents_in, size_t cardinality_in, cardinality_only_t)
-		: base(name_in, product(extents_in)), extents(extents_in), mask() {
+		: base(std::move(name_in), product(extents_in)), extents(extents_in) {
 		this->cardinality = cardinality_in;
 		tuples_elided_ = true;
 	}
+	compound_index_t(const compound_index_t&) = delete;
+	compound_index_t& operator=(const compound_index_t&) = delete;
+	~compound_index_t() override { delete[] tuples_; delete[] late_.load(std::memory_order_relaxed); }
 
-	void hash() {
-		if (tuples_elided_) tuples_absent();
-		this->rank_to_tuple.clear();
-		this->tuple_to_rank.clear();
-		IDX idx{};
-		enumerate(0, idx);
-		this->cardinality = this->rank_to_tuple.size();
+	void hash() override { if (tuples_elided_) tuples_absent(); } // Complete at construction.
+
+	// rank -> tuple.
+	IDX unhash(size_t index) final {
+		return (tuples_ ? tuples_ : late_tuples())[index];
 	}
 
-	IDX unhash(size_t index) {
-		if (tuples_elided_) tuples_absent();
-		return this->rank_to_tuple[index];
-	}
-
-	size_t linearize(const IDX& tuple) const {
-		if (tuples_elided_) tuples_absent();
-		return base::linearize(tuple);
+	// tuple -> rank. A key outside the set, or outside the extents, is an
+	// out-of-domain read: BL8006, matching the interpreter.
+	size_t linearize(const IDX& t) const {
+		size_t c;
+		if (!offset(t, c) || !(bits_[c >> 6] >> (c & 63) & 1u)) {
+			if (tuples_elided_) tuples_absent();
+			throw std::out_of_range(BLADE_OUT_OF_KEY_SET);
+		}
+		return before(c);
 	}
 
 	// Presence (allocation) query for the <|:> allocated-fallback read: does
@@ -309,54 +166,114 @@ struct compound_index_t : abstract_sorted_hashed_idx_t<RANK> {
 	// allocation record of the compact buffer (absent cells have no storage).
 	bool present(const IDX& t) const {
 		if (tuples_elided_) tuples_absent();
-		return mask[mask_offset(t)];
+		size_t c;
+		return offset(t, c) && (bits_[c >> 6] >> (c & 63) & 1u);
 	}
 
 	std::pair<size_t, size_t> prefix_range(const IDX& prefix, size_t plen) const {
 		if (tuples_elided_) tuples_absent();
-		size_t n = this->rank_to_tuple.size();
-		size_t lo, hi;
-		{ size_t a = 0, b = n;
-		  while (a < b) { size_t m = a + (b - a) / 2;
-		    if (prefix_cmp(this->rank_to_tuple[m], prefix, plen) < 0) a = m + 1; else b = m; }
-		  lo = a; }
-		{ size_t a = 0, b = n;
-		  while (a < b) { size_t m = a + (b - a) / 2;
-		    if (prefix_cmp(this->rank_to_tuple[m], prefix, plen) <= 0) a = m + 1; else b = m; }
-		  hi = a; }
-		return { lo, hi };
+		size_t first = 0, block = 1;
+		for (size_t d = 0; d < RANK; d++) {
+			if (d < plen) {
+				if (prefix[d] >= extents[d]) return { 0, 0 };
+				first = first * extents[d] + prefix[d];
+			} else block *= extents[d];
+		}
+		return { before(first * block), before((first + 1) * block) };
 	}
 
 private:
+	std::vector<uint64_t> bits_;  // bit c: dense cell c is kept; one word of slack
+	std::vector<size_t> before_;  // kept cells before each word
+	const IDX* tuples_ = nullptr; // set at construction only (`walked`)
+	mutable std::atomic<const IDX*> late_{ nullptr }; // built on the first use otherwise
+
 	static size_t product(const IDX& e) {
 		size_t p = 1;
 		for (size_t d = 0; d < RANK; d++) p *= e[d];
 		return p;
 	}
-	size_t mask_offset(const IDX& t) const {
+	static size_t popcount(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+		return (size_t)__builtin_popcountll(x);
+#else
+		x -= (x >> 1) & 0x5555555555555555ull;
+		x = (x & 0x3333333333333333ull) + ((x >> 2) & 0x3333333333333333ull);
+		return (size_t)((((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0Full) * 0x0101010101010101ull) >> 56);
+#endif
+	}
+	// The dense offset of `t`; false when a coordinate is outside its extent
+	// (a negative one arrives as a huge size_t) or there is no mask.
+	bool offset(const IDX& t, size_t& c) const {
 		size_t off = 0;
-		for (size_t d = 0; d < RANK; d++) off = off * extents[d] + t[d];
-		return off;
+		bool in = !tuples_elided_;
+		for (size_t d = 0; d < RANK; d++) { in &= t[d] < extents[d]; off = off * extents[d] + t[d]; }
+		c = off;
+		return in;
 	}
-	void enumerate(size_t depth, IDX& idx) {
-		if (depth == RANK) {
-			if (mask[mask_offset(idx)]) {
-				this->tuple_to_rank[idx] = this->rank_to_tuple.size();
-				this->rank_to_tuple.push_back(idx);
+	size_t before(size_t c) const {
+		return before_[c >> 6] + popcount(bits_[c >> 6] & ((uint64_t(1) << (c & 63)) - 1));
+	}
+	template<class KEEP>
+	void build(KEEP keep, const bool* bytes) {
+		const size_t n = this->size;
+		bits_.assign(n / 64 + 1, 0);
+		before_.resize(n / 64 + 1);
+		size_t m = 0;
+		for (size_t w = 0; w <= n / 64; w++) {
+			const size_t lo = 64 * w, len = n - lo < 64 ? n - lo : 64;
+			uint64_t x = 0;
+			size_t b = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+			// Eight bools (each 0 or 1) to eight bits by one multiplication.
+			if (bytes)
+				for (; b + 8 <= len; b += 8) {
+					uint64_t v;
+					std::memcpy(&v, bytes + lo + b, 8);
+					x |= ((v * 0x0102040810204080ull) >> 56) << b;
+				}
+#endif
+			for (; b < len; b++) x |= uint64_t(keep(lo + b) ? 1 : 0) << b;
+			bits_[w] = x;
+			before_[w] = m;
+			m += popcount(x);
+		}
+		this->cardinality = m;
+	}
+	const IDX* make_tuples() const {
+		IDX* tab = new IDX[this->cardinality + 1];
+		size_t r = 0;
+		const size_t len = extents[RANK - 1];
+		IDX t{};
+		for (size_t c = 0; c < this->size; c += len) {
+			// One run of the last axis; the outer coordinates are fixed in it.
+			for (size_t v = 0; v < len;) {
+				const size_t at = c + v;
+				uint64_t x = bits_[at >> 6] >> (at & 63);
+				const size_t take = std::min<size_t>(64 - (at & 63), len - v);
+				if (take < 64) x &= (uint64_t(1) << take) - 1;
+				for (; x; x &= x - 1) {
+					t[RANK - 1] = v + popcount((x & (~x + 1)) - 1);
+					tab[r++] = t;
+				}
+				v += take;
 			}
-			return;
+			for (size_t d = RANK - 1; d-- > 0;) { if (++t[d] < extents[d]) break; t[d] = 0; }
 		}
-		for (size_t v = 0; v < extents[depth]; v++) {
-			idx[depth] = v;
-			enumerate(depth + 1, idx);
-		}
+		return tab;
 	}
-	int prefix_cmp(const IDX& t, const IDX& target, size_t plen) const {
-		for (size_t d = 0; d < plen; d++) {
-			if (t[d] < target[d]) return -1;
-			if (t[d] > target[d]) return 1;
+	const IDX* late_tuples() const {
+		if (tuples_elided_) tuples_absent();
+		const IDX* p = late_.load(std::memory_order_acquire);
+		if (p) return p;
+		// Two threads may both build it: the first to publish wins, and the
+		// other drops its copy.
+		const IDX* mine = make_tuples();
+		if (!late_.compare_exchange_strong(p, mine, std::memory_order_acq_rel, std::memory_order_acquire)) {
+			delete[] mine;
+			return p;
 		}
-		return 0;
+		return mine;
 	}
 };
 
@@ -547,33 +464,31 @@ struct compound_index_t<1> : abstract_idx_t<1> {
  * derived from a mask over a product space. There are no per-axis extents and
  * no grid; the entry list IS the type's whole content.
  *
- * Derives from abstract_hashed_idx_t (NOT abstract_sorted_hashed_idx_t):
- * the keys are kept in GIVEN order, never sorted. A CompoundIdx earns its
- * sorted table for free from lex-enumerating its mask, which is what makes
- * contiguous prefix slicing possible; a sparse key set has no such structure
- * to exploit, so it keeps the caller's order (iteration order == key order)
- * and answers every lookup through the tuple hash. Consequently there is no
- * prefix_range here -- partial (wildcard) indexing is always a gather over
- * the entry list.
+ * The keys are kept in GIVEN order, never sorted. A CompoundIdx has its lex
+ * order for free from its mask, which is what makes contiguous prefix slicing
+ * possible; a sparse key set has no such structure to exploit, so it keeps the
+ * caller's order (iteration order == key order) and answers every lookup through
+ * the first-occurrence index of its keys (blade_first_index.hpp). Consequently
+ * there is no prefix_range here -- partial (wildcard) indexing is always a
+ * gather over the entry list.
  *
- * Static: the entry set is fixed at construction (this type never calls the
- * base's insert()). Duplicate keys are a construction error -- the rank<->
- * tuple bijection would be ill-defined. hash() is discharged as a no-op
- * because the tables are built directly in the constructor from the given
- * list; there is nothing to enumerate.
+ * Static: the entry set is fixed at construction. Duplicate keys are a
+ * construction error -- the rank<->tuple bijection would be ill-defined.
  */
-/* Closed-form domains select contiguous_runs: signed lex order, with a
- * contiguous last-coordinate run at each outer prefix. Construction checks
- * that contract and bounds the outer box by the number of keys; otherwise it
- * uses the ordinary hash form. Only the run form drops the full tuple list.
- * Accessors never mutate; construction completes before publication. */
+/* A closed-form domain hands over its RUNS: signed lex order, with one contiguous
+ * stretch of the last coordinate at each outer prefix, so nothing of the size of
+ * the key set is built. When the box of the outer prefixes is larger than the key
+ * set, a table over it would cost more than the keys, and the ordinary hash form
+ * is built from the runs instead. Accessors never mutate; construction completes
+ * before publication. */
 template<size_t RANK>
-struct sparse_index_t : abstract_hashed_idx_t<RANK> {
-	using base = abstract_hashed_idx_t<RANK>;
+struct sparse_index_t : abstract_idx_t<RANK> {
+	using base = abstract_idx_t<RANK>;
 	using IDX = typename base::IDX;
 	static_assert(RANK > 0, "SparseIdx needs at least one coordinate");
-	struct contiguous_runs_t {};
-	static constexpr contiguous_runs_t contiguous_runs{};
+	// The keys (prefix, lo) .. (prefix, hi) of one outer prefix, lo <= hi, signed;
+	// `prefix` holds the outer coordinates (its last cell is not read).
+	struct key_run { IDX prefix; int64_t lo, hi; };
 	// Wrappers that own a share of this table (nested_array_types.hpp,
 	// share_sparse_index / deallocate_sparse): the last one frees it. Atomic:
 	// a map inside a threaded kernel may share a table other threads read.
@@ -581,34 +496,62 @@ struct sparse_index_t : abstract_hashed_idx_t<RANK> {
 
 	sparse_index_t(std::string name_in, std::vector<IDX> keys)
 		: base(name_in, keys.size()) {
-		build_hash(std::move(keys));
+		build_hash(keys);
 	}
 
-	sparse_index_t(std::string name_in, std::vector<IDX> keys, contiguous_runs_t)
-		: base(name_in, keys.size()) {
-		this->cardinality = keys.size();
-		runs_mode_ = try_build_runs(keys);
-		if (!runs_mode_) build_hash(std::move(keys));
-		// On success keys is this constructor's sole-owned temporary. Its
-		// destruction releases enumeration storage; no wrapper can name it.
+	sparse_index_t(std::string name_in, const std::vector<key_run>& runs)
+		: base(name_in, 0) {
+		size_t n = 0;
+		for (const key_run& r : runs) n += static_cast<size_t>(r.hi - r.lo) + 1;
+		this->size = this->cardinality = n;
+		runs_mode_ = try_build_runs(runs);
+		if (runs_mode_) return;
+		std::vector<IDX> keys;
+		keys.reserve(n);
+		for (const key_run& r : runs) {
+			IDX key = r.prefix;
+			for (int64_t v = r.lo;; ++v) {
+				key[RANK - 1] = static_cast<size_t>(v);
+				keys.push_back(key);
+				if (v == r.hi) break;
+			}
+		}
+		build_hash(keys);
 	}
 
 	void hash() override {} // Both representations are complete at construction.
 
 	size_t linearize(const IDX& tuple) const {
-		if (!runs_mode_) return base::linearize(tuple);
-		const size_t rank = run_rank(tuple);
-		if (rank == this->cardinality) throw std::out_of_range(BLADE_OUT_OF_KEY_SET);
+		const size_t rank = runs_mode_ ? run_rank(tuple) : keys_.find(tuple);
+		if (rank >= this->cardinality) throw std::out_of_range(BLADE_OUT_OF_KEY_SET);
 		return rank;
 	}
 
 	bool present(const IDX& tuple) const {
-		return runs_mode_ ? run_rank(tuple) != this->cardinality
-		                  : this->tuple_to_rank.count(tuple) != 0;
+		return (runs_mode_ ? run_rank(tuple) : keys_.find(tuple)) < this->cardinality;
 	}
 
-	IDX unhash(size_t index) override {
-		if (!runs_mode_) return base::unhash(index);
+	// What to add to the last coordinate of a key of this row to get its rank.
+	// For a loop that walks the domain itself (CodeGenLoopNest.walkedRowSubst),
+	// which visits only keys, so nothing is checked per cell; a row without keys
+	// answers 0 and is not read. Only the run form has rows.
+	template<class... C>
+	std::ptrdiff_t row_shift(C... outer) const {
+		static_assert(sizeof...(C) + 1 == RANK, "one coordinate per outer axis");
+		if (!runs_mode_) throw std::logic_error("[BL9002] internal codegen invariant violated: a row read of a domain array whose keys are hashed");
+		if (runs_.empty()) return 0;
+		const std::array<size_t, RANK - 1> at{ static_cast<size_t>(outer)... };
+		size_t slot = 0;
+		for (size_t d = 0; d + 1 < RANK; ++d) {
+			const size_t delta = at[d] - outer_lo_[d];
+			if (delta >= outer_width_[d]) return 0;
+			slot = slot * outer_width_[d] + delta;
+		}
+		return static_cast<std::ptrdiff_t>(runs_[slot].start - runs_[slot].first);
+	}
+
+	IDX unhash(size_t index) final {
+		if (!runs_mode_) return keys_.keys[index];
 		if (index >= this->cardinality) throw std::out_of_range(BLADE_OUT_OF_KEY_SET);
 		// Starts are nondecreasing, including empty prefixes. The LAST
 		// start <= index is the nonempty run containing index, even at holes.
@@ -631,6 +574,7 @@ struct sparse_index_t : abstract_hashed_idx_t<RANK> {
 private:
 	struct run_t { size_t start = 0, first = 0, length = 0; };
 	bool runs_mode_ = false;
+	blade_rt::first_index<IDX> keys_; // the hash form: every key, in given order
 	std::array<size_t, RANK - 1> outer_lo_{}, outer_width_{};
 	std::vector<run_t> runs_; // Freed with the existing virtual index teardown.
 
@@ -653,58 +597,44 @@ private:
 		return delta < run.length ? run.start + delta : this->cardinality;
 	}
 
-	bool try_build_runs(const std::vector<IDX>& keys) {
-		if (keys.empty()) return true;
-		IDX low = keys.front(), high = low;
-		for (size_t r = 0; r < keys.size(); ++r) {
+	bool try_build_runs(const std::vector<key_run>& runs) {
+		if (runs.empty()) return true;
+		IDX low = runs.front().prefix, high = low;
+		for (const key_run& r : runs)
 			for (size_t d = 0; d + 1 < RANK; ++d) {
-				if (static_cast<int64_t>(keys[r][d]) < static_cast<int64_t>(low[d])) low[d] = keys[r][d];
-				if (static_cast<int64_t>(keys[r][d]) > static_cast<int64_t>(high[d])) high[d] = keys[r][d];
+				if (static_cast<int64_t>(r.prefix[d]) < static_cast<int64_t>(low[d])) low[d] = r.prefix[d];
+				if (static_cast<int64_t>(r.prefix[d]) > static_cast<int64_t>(high[d])) high[d] = r.prefix[d];
 			}
-			if (r == 0) continue;
-			size_t d = 0;
-			while (d + 1 < RANK && keys[r][d] == keys[r - 1][d]) ++d;
-			if (d + 1 < RANK) {
-				if (static_cast<int64_t>(keys[r][d]) <= static_cast<int64_t>(keys[r - 1][d])) return false;
-			} else {
-				const auto prev = static_cast<int64_t>(keys[r - 1][d]);
-				if (prev == std::numeric_limits<int64_t>::max() ||
-				    static_cast<int64_t>(keys[r][d]) != prev + 1) return false;
-			}
-		}
 		size_t boxes = 1;
 		for (size_t d = 0; d + 1 < RANK; ++d) {
 			const size_t span = high[d] - low[d];
 			// Test before +1 or multiplication: huge/signed-crossing boxes
 			// cannot wrap into an erroneously small allocation.
-			if (span >= keys.size()) return false;
+			if (span >= this->cardinality) return false;
 			const size_t width = span + 1;
-			if (width > keys.size() / boxes) return false;
+			if (width > this->cardinality / boxes) return false;
 			outer_lo_[d] = low[d]; outer_width_[d] = width;
 			boxes *= width;
 		}
 		if (boxes > runs_.max_size()) return false;
 		runs_.resize(boxes);
-		for (const auto& key : keys) {
+		for (const key_run& r : runs) {
 			size_t slot = 0;
 			for (size_t d = 0; d + 1 < RANK; ++d)
-				slot = slot * outer_width_[d] + (key[d] - outer_lo_[d]);
-			auto& run = runs_[slot];
-			if (run.length == 0) run.first = key[RANK - 1];
-			++run.length;
+				slot = slot * outer_width_[d] + (r.prefix[d] - outer_lo_[d]);
+			runs_[slot].first = static_cast<size_t>(r.lo);
+			runs_[slot].length = static_cast<size_t>(r.hi - r.lo) + 1;
 		}
 		size_t start = 0;
 		for (auto& run : runs_) { run.start = start; start += run.length; }
 		return true;
 	}
 
-	void build_hash(std::vector<IDX> keys) {
-		this->rank_to_tuple = std::move(keys);
-		this->tuple_to_rank.reserve(this->rank_to_tuple.size());
-		for (size_t r = 0; r < this->rank_to_tuple.size(); r++)
-			this->tuple_to_rank[this->rank_to_tuple[r]] = r;
-		if (this->tuple_to_rank.size() != this->rank_to_tuple.size())
+	void build_hash(const std::vector<IDX>& keys) {
+		keys_.keys.reserve(keys.size());
+		for (const IDX& key : keys) keys_.insert(key);
+		if (keys_.size() != keys.size())
 			throw std::runtime_error("SparseIdx '" + this->name + "': duplicate key tuple");
-		this->cardinality = this->rank_to_tuple.size();
+		this->cardinality = keys.size();
 	}
 };

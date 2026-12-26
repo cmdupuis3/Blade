@@ -1,0 +1,15 @@
+// KERNEL: v
+// PRINT: chk
+import ad as ad
+type I = Idx<4001>
+type J = Idx<501>
+let X = method_for(range<I, J>) <@> lambda(i, j) -> Float64((Int64(i) * 7919 + Int64(j) * 104729 + 13) % 10007) / 10007.0 |> compute
+let y = method_for(range<I>) <@> lambda(i) -> Float64((Int64(i) * 3571 + 7) % 9973) / 9973.0 |> compute
+let w = method_for(range<J>) <@> lambda(j) -> Float64((Int64(j) * 31 + 7) % 97) / 97.0 |> compute
+function loss(w: Array<Float64 like J>) -> Float64 = {
+    let r = method_for(range<I>) <@> lambda(i) -> reduce(method_for(range<J>) <@> lambda(j) -> X(i, j) * w(j), (+)) - y(i) |> compute
+    reduce(method_for(range<I>) <@> lambda(i) -> r(i) * r(i), (+))
+}
+let dw = method_for(range<J>) <@> lambda(j) -> Float64((Int64(j) * 13 + 5) % 89) / 89.0 |> compute
+let v = ad.jvp(loss)(w, dw)
+let chk = v[0] + v[1]

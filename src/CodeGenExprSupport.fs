@@ -810,18 +810,22 @@ let ownedMoveRuns (target: IRExpr) (value: IRExpr) : bool =
 ///   std::array<size_t, RANK> <idxName>_extents = { <maskName>.extents[0], ... };
 ///   size_t <idxName>_grid = <maskName>.extents[0] * ... ;
 ///   bool* <idxName>_pool = nested_array_utilities::pool_base(<maskName>.data);
-///   std::vector<bool> <idxName>_maskvec(<idxName>_pool, <idxName>_pool + <idxName>_grid);
-///   compound_index_t<RANK>* <idxName> = new compound_index_t<RANK>("<idxName>", <idxName>_extents, <idxName>_maskvec);
+///   compound_index_t<RANK>* <idxName> = new compound_index_t<RANK>("<idxName>", <idxName>_extents, <idxName>_pool);
+///
+/// `walked`: a loop runs over the index itself (range<CompoundIdx<m>>), so the
+/// tuple table is built at construction. Every other index builds it on its
+/// first use, and most programs have none.
 ///
 /// Flattening relies on allocate<>'s single-contiguous-pool invariant: pool_base
-/// gives the row-major (DFS) flat buffer that compound_index_t's enumerate()
-/// also walks, so the mask bit order matches the index's tuple enumeration.
+/// gives the row-major (DFS) flat buffer whose cells compound_index_t's bits
+/// number, so the mask bit order matches the index's tuple enumeration.
 /// Returns (emitted lines, index variable name). Heap-allocated; the caller owns
 /// bundling it into a Compound<T,RANK> wrapper (P0b).
-let genCompoundIndexFromMask (maskName: string) (rank: int) (idxName: string) : string list * string =
+let genCompoundIndexFromMask (walked: bool) (maskName: string) (rank: int) (idxName: string) : string list * string =
     let extentTerms = [ for d in 0 .. rank - 1 -> $"{maskName}.extents[{d}]" ]
     let extentsInit = String.concat ", " extentTerms
     let gridExpr = String.concat " * " extentTerms
+    let walkedArg = if walked then $", compound_index_t<{rank}>::walked" else ""
     let lines =
         if rank = 1 then
             // RANK-1 COMPACTION (bench gap G9): the specialization
@@ -837,14 +841,12 @@ let genCompoundIndexFromMask (maskName: string) (rank: int) (idxName: string) : 
             [ $$"""std::array<size_t, {{rank}}> {{idxName}}_extents = { {{extentsInit}} };"""
               $"size_t {idxName}_grid = {gridExpr};"
               $"bool* {idxName}_pool = nested_array_utilities::pool_base({maskName}.data);"
-              $"std::vector<bool> {idxName}_maskvec({idxName}_pool, {idxName}_pool + {idxName}_grid);"
-              $"compound_index_t<{rank}>* {idxName} = new compound_index_t<{rank}>(\"{idxName}\", {idxName}_extents, {idxName}_maskvec);" ]
+              $"compound_index_t<{rank}>* {idxName} = new compound_index_t<{rank}>(\"{idxName}\", {idxName}_extents, {idxName}_pool{walkedArg});" ]
     (lines, idxName)
 
 /// `blade plan`'s line for how a `compound(dense, mask)` binding is
 /// REPRESENTED (rule `compound`): a rank-1 mask takes the compaction
-/// representation (`applied`); a rank-k mask keeps the hashed index
-/// (`declined`, with the reason). Both lanes build the same representation
+/// representation, a rank-k mask the mask's own bits with a count per word. Both lanes build the same representation
 /// for everything the LLVM lane accepts (it refuses every compound that is
 /// not a rank-1, trailing-free compaction), so the record holds for either.
 let recordCompoundRepresentation (subject: string) (leadRank: int) (trailingDims: int) : unit =
@@ -854,9 +856,8 @@ let recordCompoundRepresentation (subject: string) (leadRank: int) (trailingDims
             [ "representation: rank-1 compaction (count pass + branchless kept-position fill, gather by position; no hash table; keyed reads by binary search over the kept positions)"
               $"rank-1 mask over one dense axis; {trail}" ]
     else
-        recordCodegenDecision "compound" subject
-            (Blade.Effects.Declined $"hashed SparseIdx: a rank-{leadRank} mask has no closed-form rank, so compound_index_t<{leadRank}> keeps one tuple->rank hash entry per present cell")
-            [ $"representation: hashed SparseIdx (compound_index_t<{leadRank}>, lex-sorted tuple table + reverse hash)"
+        recordCodegenDecision "compound" subject Blade.Effects.Applied
+            [ $"representation: mask bits with a kept-cell count per word (compound_index_t<{leadRank}>; a keyed read is two loads and a popcount; no hash table; the tuple table is built on its first use)"
               $"rank-{leadRank} mask; {trail}" ]
 
 /// Both the packed key builder and the streaming nest use signed Euclidean bounds.
@@ -873,6 +874,8 @@ let domainQuotientCpp (d: int64) (x: string) =
 ///
 ///   SkStatic entries -- the key table is a compile-time constant; emit it as a
 ///       braced vector literal. No runtime array is consulted (desync-proof).
+///   SkDomain plan -- a closed form: one run of the last field per solution of the
+///       outer ones.
 ///   SkRuntime keys   -- loop the named keys array (rank-1, std::tuple elements
 ///       for arity >= 2, plain integers for a rank-1 sparse) into the vector.
 ///       `keysName` is the resolved C++ name of that array. A coordinate held
@@ -882,14 +885,18 @@ let domainQuotientCpp (d: int64) (x: string) =
 /// order). The index is heap-allocated; duplicate keys throw at construction
 /// (sparse_index_t's ctor). Caller owns dealloc registration.
 let genSparseIndexFromKeys (source: SparseKeysSource) (keysName: string option) (rank: int) (idxName: string) : string list =
+    // Keys known here are the same at every evaluation: the table is `static`, built
+    // the first time the site runs, and each evaluation takes a share of it. (A map
+    // in a kernel used to rebuild it, one hash node a key, for every outer cell.)
+    let shared = $"sparse_index_t<{rank}>* {idxName} = nested_array_utilities::share_sparse_index(&{idxName}__table);"
     match source with
     | SkStatic entries ->
         let rows =
             entries
             |> List.map (fun e -> $$"""{ {{(e |> List.map string |> String.concat ", ")}} }""")
             |> String.concat ", "
-        [ $$"""std::vector<std::array<size_t, {{rank}}>> {{idxName}}_keys = { {{rows}} };"""
-          $"sparse_index_t<{rank}>* {idxName} = new sparse_index_t<{rank}>(\"{idxName}\", std::move({idxName}_keys));" ]
+        [ $$"""static sparse_index_t<{{rank}}> {{idxName}}__table("{{idxName}}", std::vector<std::array<size_t, {{rank}}>>{ {{rows}} });"""
+          shared ]
     | SkDomain plan ->
         // Closed-form enumeration (docs/plans/structural/06): nested loops,
         // level k over [lo_k, hi_k] with the ends affine in the earlier
@@ -907,18 +914,25 @@ let genSparseIndexFromKeys (source: SparseKeysSource) (keysName: string option) 
             match b |> List.map affine with
             | [] -> if isLower then "INT64_MIN" else "INT64_MAX"
             | first :: rest -> rest |> List.fold (fun acc t -> $"{fn}({acc}, {t})") first
+        let last = r - 1
         let opens =
-            plan.Levels |> List.mapi (fun k lvl ->
-                let ind = String.replicate k "    "
+            List.take last plan.Levels |> List.mapi (fun k lvl ->
+                let ind = String.replicate (k + 1) "    "
                 $"{ind}for (int64_t {var k} = {boundExpr true lvl.Lo}; {var k} <= {boundExpr false lvl.Hi}; ++{var k}) {{")
-        let push =
-            let comps = [ for k in 0 .. r - 1 -> $"(size_t){var k}" ] |> String.concat ", "
-            $"""{String.replicate r "    "}{idxName}_keys.push_back({{ {comps} }});"""
-        let closes = [ for k in r - 1 .. -1 .. 0 -> String.replicate k "    " + "}" ]
+        let ind = String.replicate r "    "
+        let prefix = [ for k in 0 .. last - 1 -> $"(size_t){var k}" ] @ [ "0" ] |> String.concat ", "
+        let closes = [ for k in last .. -1 .. 1 -> String.replicate k "    " + "}" ]
+        let run = $"sparse_index_t<{rank}>::key_run"
         [ $"// enumerable domain {plan.Name}: {plan.Card} solution(s) in closed form, lex order (docs/plans/structural/06)"
-          $"std::vector<std::array<size_t, {rank}>> {idxName}_keys; {idxName}_keys.reserve({plan.Card});" ]
-        @ opens @ [ push ] @ closes
-        @ [ $"sparse_index_t<{rank}>* {idxName} = new sparse_index_t<{rank}>(\"{idxName}\", std::move({idxName}_keys), sparse_index_t<{rank}>::contiguous_runs);" ]
+          $"static sparse_index_t<{rank}> {idxName}__table(\"{idxName}\", []() {{"
+          $"    std::vector<{run}> __runs;" ]
+        @ opens
+        @ [ $"{ind}const int64_t __lo = {boundExpr true plan.Levels[last].Lo}, __hi = {boundExpr false plan.Levels[last].Hi};"
+            $"{ind}if (__lo <= __hi) __runs.push_back({{ {{ {{ {prefix} }} }}, __lo, __hi }});" ]
+        @ closes
+        @ [ "    return __runs;"
+            "}());"
+            shared ]
     | SkRuntime (_, labels) ->
         match keysName with
         | Some kn ->

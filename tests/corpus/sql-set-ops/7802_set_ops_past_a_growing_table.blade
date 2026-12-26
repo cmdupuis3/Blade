@@ -1,0 +1,26 @@
+// TEST: unique, intersect and union over enough distinct keys that the key index grows
+// Keys (7 i) mod 1009 for i < 5000: 7 is invertible mod 1009, so the first 1009
+// cells are distinct and the rest repeat. unique keeps them in that order, so cell
+// p is 7 p mod 1009. b holds 500 .. 2499, so the intersection is
+// 500 .. 1008 (509 values) and the union 1009 + (2500 - 1009) = 2500 values.
+let a = method_for(0..5000) <@> lambda(i) -> (Int64(i) * 7) % 1009 |> compute
+let b = method_for(0..4000) <@> lambda(i) -> 500 + Int64(i) % 2000 |> compute
+let u = unique(a)
+let nu = extents(u)
+let u1000 = u(1000)
+let v = intersect(a, b)
+let nv = extents(v)
+let v0 = v(0)
+let sv = reduce(v, (+))
+let w = union(a, b)
+let nw = extents(w)
+let w_last = w(2499)
+let sw = reduce(w, (+))
+// EXPECT: nu = 1009
+// EXPECT: u1000 = 946
+// EXPECT: nv = 509
+// EXPECT: v0 = 504
+// EXPECT: sv = 383786
+// EXPECT: nw = 2500
+// EXPECT: w_last = 2499
+// EXPECT: sw = 3123750

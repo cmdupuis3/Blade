@@ -20,10 +20,9 @@ open Blade.OptimizeStorage
 //
 // with a0 / a1 over the LEFT nominal axis and b0 / b1 over the RIGHT one,
 // keys a0 / b0 Int64 (plain, or a positional Idx<K> tag), is the equijoin of
-// a0 and b0 with payload pk(a1[i], b1[j]). As written it runs SIX passes over
+// a0 and b0 with payload pk(a1[i], b1[j]). As written it runs FIVE passes over
 // all N x M pairs (the `==` Bool pool, the identity mask through a wrapper,
-// the std::vector<bool> copy, compound_index_t<2>'s hashed enumeration, the
-// payload pool, the branchless scatter) and keeps ~20 B per pair live.
+// compound_index_t<2>'s bits, the payload pool, the branchless scatter) and keeps ~20 B per pair live.
 //
 // THE PHYSICAL FORM (C++ lane, CodeGenBinding.genEquiJoinBinding; the C core
 // blade_join_* in blade_member.h): a CSR over the RIGHT keys b0 -- a counting

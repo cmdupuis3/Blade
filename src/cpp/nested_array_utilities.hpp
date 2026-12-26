@@ -1299,7 +1299,7 @@ namespace nested_array_utilities {
     // header; IDXT is deduced at the call site, where it is complete.
     //
     // `delete idx` -- the SINGLE-object form -- is the correct teardown precisely because abstract_idx_t declares a
-    // virtual destructor: the derived compound_index_t's rank_to_tuple / tuple_to_rank / mask are reclaimed by the
+    // virtual destructor: the derived index's own tables are reclaimed by the
     // ordinary member-destructor chain even when the static type here is a base pointer. `delete[] idx` would be UB.
     //
     // ONLY for a compound that owns BOTH. A partial/window view aliases its parent's data (see
@@ -1603,26 +1603,6 @@ namespace nested_array_utilities {
         }
         return val;
     }
-
-    // tuple_hasher: std::hash specialization for std::tuple<...>. The standard library does not provide
-    // std::hash<std::tuple<...>>. This hasher uses the canonical boost-style hash-combine recipe:
-    //   seed ^= hash(elem) + 0x9e3779b9 + (seed << 6) + (seed >> 2)
-    // applied across all tuple elements via C++17 fold expression. Used by compound group_keys (multi-key SQL-style
-    // grouping) where the bucket dispatch is an unordered_map keyed by a tuple of component key values.
-    struct tuple_hasher {
-        template <typename... Ts>
-        std::size_t operator()(const std::tuple<Ts...>& t) const noexcept {
-            return hash_combine_tuple(t, std::index_sequence_for<Ts...>{});
-        }
-    private:
-        template <typename Tuple, std::size_t... I>
-        static std::size_t hash_combine_tuple(const Tuple& t, std::index_sequence<I...>) noexcept {
-            std::size_t seed = 0;
-            ((seed ^= std::hash<std::tuple_element_t<I, Tuple>>{}(std::get<I>(t))
-                       + 0x9e3779b9 + (seed << 6) + (seed >> 2)), ...);
-            return seed;
-        }
-    };
 
 } // namespace nested_array_utilities
 

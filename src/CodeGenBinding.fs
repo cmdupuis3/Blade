@@ -937,6 +937,50 @@ let private groupTable (ind: string) (name: string) (table: string) (cells: int6
         let init = if zeroed then "()" else ""
         $"{ind}size_t* {name}__{table} = new size_t[{cells}]{init};"
 
+/// `<name>__bucket`: an EnumIdx key's position in its value list (the first one of
+/// a value listed twice). The index is `static const` at the enclosing function
+/// scope: built once, reused by every evaluation of the site. An unknown key ABORTS
+/// (BL8006, the interpreter's twin in ArrayOps.buildGroupKeys): a key column can
+/// come from a provider, and it belongs to no group.
+let private enumBucketDecls (ind: string) (name: string) (keyCpp: string) (values: string list) : string list =
+    let distinct = List.distinct values
+    let entries = String.concat ", " distinct
+    let (posDecl, answer) =
+        if distinct.Length = values.Length then ([], "__b")
+        else
+            let places = distinct |> List.map (fun v -> string (List.findIndex ((=) v) values)) |> String.concat ", "
+            ([ $"{ind}static const size_t {name}__bucket_pos[] = {{{places}}};" ], $"{name}__bucket_pos[__b]")
+    [ $"{ind}static const blade_rt::first_index<{keyCpp}> {name}__bucket_map = {{{entries}}};" ]
+    @ posDecl
+    @ [ $$"""{{ind}}auto {{name}}__bucket = [](const {{keyCpp}}& __v) -> size_t { const size_t __b = {{name}}__bucket_map.find(__v); if (__b == {{name}}__bucket_map.npos) blade_rt::panic("BL8006", "index out of bounds: a group_keys key outside its EnumIdx", {{declPanicArgs ()}}); return {{answer}}; };""" ]
+
+/// DYNAMIC GROUP DISCOVERY, one key or several: `<name>__ngroups`, `<name>__offsets`
+/// and `<name>__perm` (genGroupKeysBinding's ABI) from one pass that asks the
+/// first-occurrence index (blade_rt::first_index) once a row and keeps the row's
+/// group number; the CSR tables then come from the numbers alone. `prologue` runs
+/// at the top of a row and leaves it with `continue` when a negative key drops it.
+let private genGroupDiscovery (ind: string) (name: string) (rows: string) (keyCpp: string) (prologue: string list) (key: string) : string list =
+    // Group numbers are below the row count, so four bytes do when that is known to be small.
+    let number =
+        match System.UInt32.TryParse (rows.TrimEnd([| 'U'; 'L' |])) with
+        | true, n when n < System.UInt32.MaxValue -> "uint32_t"
+        | _ -> "size_t"
+    [ $"{ind}blade_rt::first_index<{keyCpp}> {name}__lookup;"
+      $"{ind}{number}* {name}__group = new {number}[{rows}];"
+      $$"""{{ind}}for (size_t __ki = 0; __ki < {{rows}}; __ki++) {"""
+      $"{ind}    {name}__group[__ki] = ({number})-1;" ]
+    @ prologue
+    @ [ $"{ind}    {name}__group[__ki] = ({number}){name}__lookup.insert({key});"
+        $"{ind}}}"
+        $"{ind}size_t {name}__ngroups = {name}__lookup.size();"
+        $"{ind}size_t* {name}__offsets = new size_t[{name}__ngroups + 1];"
+        $"{ind}size_t* {name}__perm = new size_t[{rows}];"
+        $"{ind}blade_rt::group_rows({name}__group, {rows}, {name}__ngroups, {name}__offsets, {name}__perm);"
+        $"{ind}delete[] {name}__group;"
+        $"{ind}size_t {name}__nsrc = {rows}; // source rows (>= offsets[ngroups]; negative keys drop)"
+        $"{ind}size_t {name}_extents[1] = {{{name}__ngroups}};"
+        $"{ind}auto {name}__at = [&](size_t __p) {{ return {name}__perm[__p]; }};" ]
+
 /// An `if` arm that is a block, through nested `if`s: `{ let q = 1.0; y }`.
 // WALKER: spine -- a block arm through nested `if` arms; default false = "not a block", safe because the arm then keeps the emission it had
 let rec private armIsBlock (e: IRExpr) : bool =
@@ -2283,8 +2327,8 @@ and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IR
     //     of admissible key values; a __bucket(__v) lambda maps each key to
     //     its position in the values list.
     //   Case 3 -- dynamic discovery: ngroups unknown; builds a key ->
-    //     bucket-index unordered_map in first-occurrence order, reused for
-    //     counts and permutation. All sizing arrays heap-allocated.
+    //     bucket-index map (blade_rt::first_index) in first-occurrence order.
+    //     All sizing arrays heap-allocated.
     //
     // C++ ABI, all three cases (consumed by IRGroupBy codegen and method_for
     // ragged-peel paths below): `<name>__ngroups` (size_t, group count),
@@ -2301,10 +2345,9 @@ and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IR
     // carried explicitly.
     //
     // Compound (multi-key) mode (`keys` length >1): dispatch becomes an
-    // unordered_map<std::tuple<...>, size_t> keyed by component tuple, each
+    // key index over std::tuple<...> of the components, each
     // unique tuple its own bucket. Same ABI as the single-key dynamic case, so
-    // downstream consumers don't need to know single- vs multi-key. Requires
-    // the tuple_hasher helper from nested_array_utilities.hpp.
+    // downstream consumers don't need to know single- vs multi-key.
     // AGGREGATE-ONLY GROUPING (Blade.Optimize.planGroupAggregate, gap G71):
     // a planned grouping runs ONE pass that also advances every peel's state;
     // the handshake flag says to its group_by and peel emissions whether it
@@ -2343,8 +2386,8 @@ and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IR
             match ngroupsOpt, enumValuesOpt with
             | None, _ ->
                 // Case 3 -- dynamic ngroups via hash discovery. Builds a key ->
-                // bucket-index map in a single discovery pass, then reuses the
-                // map for counts/offsets/permutation. Bucket indices are
+                // bucket-index map in a single pass that also keeps each row's
+                // bucket (genGroupDiscovery). Bucket indices are
                 // assigned in first-occurrence order: the bucket for a key is
                 // its position in the sequence of distinct keys as encountered
                 // walking the input left-to-right. This handles sparse keys
@@ -2355,34 +2398,12 @@ and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IR
                 // into Case 1.
                 // Each key pass opens the same way: read the cell into __k,
                 // then (numeric keys) skip the row when the key is negative.
-                let openPass =
-                    [ $$"""{{ind}}for (size_t __ki = 0; __ki < {{keysBound}}; __ki++) {"""
-                      $"""{ind}    {elemStr} __k = {(keysAt "__ki")};""" ] @ dropNeg
                 let code = List.concat [
                     keysElemErrCode
-                    [ $"{ind}// group_keys: dynamic ngroups (hash discovery, {elemStr} keys)"
-                      $"{ind}std::unordered_map<{elemStr}, size_t> {name}__lookup;"
-                      $"{ind}size_t {name}__ngroups = 0;" ]
-                    openPass
-                    [ $"{ind}    if ({name}__lookup.find(__k) == {name}__lookup.end()) {name}__lookup[__k] = {name}__ngroups++;"
-                      $"{ind}}}"
-                      $"{ind}size_t* {name}__counts = new size_t[{name}__ngroups]();" ]
-                    openPass
-                    [ $"{ind}    {name}__counts[{name}__lookup[__k]]++;"
-                      $"{ind}}}"
-                      $"{ind}size_t* {name}__offsets = new size_t[{name}__ngroups + 1];"
-                      $"{ind}{name}__offsets[0] = 0;"
-                      $"{ind}for (size_t __gi = 0; __gi < {name}__ngroups; __gi++) {name}__offsets[__gi + 1] = {name}__offsets[__gi] + {name}__counts[__gi];"
-                      $"{ind}size_t* {name}__fill = new size_t[{name}__ngroups]();"
-                      $"{ind}size_t* {name}__perm = new size_t[{keysBound}];" ]
-                    openPass
-                    [ $"{ind}    size_t __g = {name}__lookup[__k];"
-                      $"{ind}    {name}__perm[{name}__offsets[__g] + {name}__fill[__g]++] = __ki;"
-                      $"{ind}}}"
-                      $"{ind}size_t {name}__nsrc = {keysBound}; // source rows (>= offsets[ngroups]; negative keys drop)"
-                      $"{ind}size_t {name}_extents[1] = {{{name}__ngroups}};"
-                      $"{ind}auto {name}__at = [&](size_t __p) {{ return {name}__perm[__p]; }};"
-                      $"{ind}void* {name} = nullptr; // gk: state in {name}__ngroups, {name}__offsets, {name}__perm" ]
+                    [ $"{ind}// group_keys: dynamic ngroups (hash discovery, {elemStr} keys)" ]
+                    genGroupDiscovery ind name keysBound elemStr
+                        ([ $"""{ind}    {elemStr} __k = {(keysAt "__ki")};""" ] @ dropNeg) "__k"
+                    [ $"{ind}void* {name} = nullptr; // gk: state in {name}__ngroups, {name}__offsets, {name}__perm" ]
                 ]
                 let ctx' = addVarName binding.Id name ctx
                 (code, ctx')
@@ -2421,40 +2442,17 @@ and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IR
                 let ctx' = addVarName binding.Id name ctx
                 (code, ctx')
             | Some ngroups, Some values ->
-                // Case 2: EnumIdx -- keys are arbitrary integers OR strings,
-                // mapped to bucket indices [0, ngroups) via an
-                // `unordered_map<K, size_t>` lookup. Each value's bucket
-                // index is its position in the EnumIdx values list. The
-                // map is `static const` at the enclosing function scope:
-                // initialized once on first encounter (thread-safe magic
-                // static), reused across every group_keys evaluation in
-                // the same call site. An unknown key ABORTS (BL8006, the
-                // interpreter's twin in ArrayOps.buildGroupKeys): a key
-                // column can come from a provider, and falling through to
-                // bucket 0 silently merged it into the first group.
-                //
-                // Why a map and not a switch / if-chain: dispatch cost
-                // scales O(1) instead of O(values) per element. Especially
-                // visible for string EnumIdx, where prior if-chains
-                // compared each key against every value-literal in turn.
-                let bucketEntries =
-                    let renderVal v =
-                        match v with
-                        | EVInt n -> int64LiteralToCpp n
-                        | EVString s -> escapeStringLit s
+                // Case 2: EnumIdx -- keys are arbitrary integers OR strings, mapped to
+                // bucket indices [0, ngroups) by `<name>__bucket` (enumBucketDecls).
+                let bucketDecls =
                     values
-                    |> List.mapi (fun i v ->
-                        $"{{{(renderVal v)}, (size_t){i}}}")
-                    |> String.concat ", "
-                let bucketMapDecl =
-                    $"static const std::unordered_map<{elemStr}, size_t> {name}__bucket_map = {{{bucketEntries}}};"
-                let bucketLambdaDecl =
-                    $$"""auto {{name}}__bucket = [](const {{elemStr}}& __v) -> size_t { auto it = {{name}}__bucket_map.find(__v); if (it == {{name}}__bucket_map.end()) blade_rt::panic("BL8006", "index out of bounds: a group_keys key outside its EnumIdx", {{declPanicArgs ()}}); return it->second; };"""
+                    |> List.map (function
+                        | EVInt n -> int64LiteralToCpp n
+                        | EVString s -> escapeStringLit s)
+                    |> enumBucketDecls ind name elemStr
                 let code = keysElemErrCode @ [
-                    $"{ind}// group_keys: {ngroups} groups, EnumIdx reverse lookup (unordered_map dispatch)"
-                    $"{ind}size_t {name}__ngroups = {ngroups};"
-                    $"{ind}{bucketMapDecl}"
-                    $"{ind}{bucketLambdaDecl}"
+                    $"{ind}// group_keys: {ngroups} groups, EnumIdx reverse lookup"
+                    $"{ind}size_t {name}__ngroups = {ngroups};" ] @ bucketDecls @ [
                     groupTable ind name "counts" ngroups true
                     $$"""{{ind}}for (size_t __ki = 0; __ki < {{keysBound}}; __ki++) {"""
                     $"""{ind}    {name}__counts[{name}__bucket({(keysAt "__ki")})]++;"""
@@ -2479,15 +2477,13 @@ and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IR
             let ctx' = addVarName binding.Id name ctx
             (codegenError ctx ind ($"group_keys binding '{name}' has wrong inferred type (expected IRTGroupKeys)"), ctx')
     | multipleKeys ->
-        // Compound (multi-key) dispatch: tuple-keyed unordered_map. Each
+        // Compound (multi-key) dispatch: a tuple-keyed index. Each
         // (k1, k2, ...) tuple discovered becomes its own bucket in
         // first-occurrence order -- the dynamic Case 3, generalized to
         // multi-component keys. Tuple type std::tuple<T1, T2, ...>: each Ti
         // must be a hashable scalar (enforced by IRTGroupKeys construction in
-        // typecheck); `tuple_hasher` (nested_array_utilities.hpp) applies the
-        // canonical hash-combine recipe. C++ ABI is identical to single-key
-        // Case 3 (`<name>__ngroups`/`__offsets`/`__perm`, plus compound-
-        // specific `__lookup`/`__counts`/`__fill`), so downstream IRGroupBy
+        // typecheck). C++ ABI is identical to single-key
+        // Case 3 (`<name>__ngroups`/`__offsets`/`__perm`), so downstream IRGroupBy
         // and method_for ragged-peel paths see a normal CSR structure without
         // knowing whether grouping was compound or scalar.
         
@@ -2528,8 +2524,6 @@ and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IR
                 |> List.choose id
             if List.isEmpty tests then []
             else [$"""{ind}    if ({(String.concat " || " tests)}) continue; // negative key component: row belongs to no group"""]
-        let openPass =
-            [ $$"""{{ind}}for (size_t __ki = 0; __ki < {{outerExtent}}; __ki++) {""" ] @ dropNegTuple
         // G283: every key component as long as the first (BL8011): the passes
         // walk the first key's rows and read every component at each one
         let keyExtentGuards =
@@ -2544,30 +2538,9 @@ and genGroupKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (_builder: IR
         let code = List.concat [
             keyErrCode
             keyExtentGuards
-            [ $"{ind}// group_keys: compound dispatch ({multipleKeys.Length}-key tuple), dynamic ngroups via hash discovery"
-              $"{ind}std::unordered_map<{tupleTypeStr}, size_t, tuple_hasher> {name}__lookup;"
-              $"{ind}size_t {name}__ngroups = 0;" ]
-            openPass
-            [ $"""{ind}    auto __k = {(makeTupleAt "__ki")};"""
-              $"{ind}    if ({name}__lookup.find(__k) == {name}__lookup.end()) {name}__lookup[__k] = {name}__ngroups++;"
-              $"{ind}}}"
-              $"{ind}size_t* {name}__counts = new size_t[{name}__ngroups]();" ]
-            openPass
-            [ $"""{ind}    {name}__counts[{name}__lookup[{(makeTupleAt "__ki")}]]++;"""
-              $"{ind}}}"
-              $"{ind}size_t* {name}__offsets = new size_t[{name}__ngroups + 1];"
-              $"{ind}{name}__offsets[0] = 0;"
-              $"{ind}for (size_t __gi = 0; __gi < {name}__ngroups; __gi++) {name}__offsets[__gi + 1] = {name}__offsets[__gi] + {name}__counts[__gi];"
-              $"{ind}size_t* {name}__fill = new size_t[{name}__ngroups]();"
-              $"{ind}size_t* {name}__perm = new size_t[{outerExtent}];" ]
-            openPass
-            [ $"""{ind}    size_t __g = {name}__lookup[{(makeTupleAt "__ki")}];"""
-              $"{ind}    {name}__perm[{name}__offsets[__g] + {name}__fill[__g]++] = __ki;"
-              $"{ind}}}"
-              $"{ind}size_t {name}__nsrc = {outerExtent}; // source rows (>= offsets[ngroups]; negative components drop)"
-              $"{ind}size_t {name}_extents[1] = {{{name}__ngroups}};"
-              $"{ind}auto {name}__at = [&](size_t __p) {{ return {name}__perm[__p]; }};"
-              $"{ind}void* {name} = nullptr; // gk: state in {name}__ngroups, {name}__offsets, {name}__perm (compound)" ]
+            [ $"{ind}// group_keys: compound dispatch ({multipleKeys.Length}-key tuple), dynamic ngroups via hash discovery" ]
+            genGroupDiscovery ind name outerExtent tupleTypeStr dropNegTuple (makeTupleAt "__ki")
+            [ $"{ind}void* {name} = nullptr; // gk: state in {name}__ngroups, {name}__offsets, {name}__perm (compound)" ]
         ]
         let ctx' = addVarName binding.Id name ctx
         (code, ctx')
@@ -4480,14 +4453,14 @@ and genCompoundInitBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: 
          // slots; the number of trailing dims = arrTy.IndexTypes.Length - 1.
          let trailingDimCount = arrTy.IndexTypes.Length - 1
          let idxName = $"{name}_idx"
-         let (idxLines, _) = genCompoundIndexFromMask maskName leadRank idxName
+         let (idxLines, _) = genCompoundIndexFromMask false maskName leadRank idxName
          // trail = product of dense.extents[leadRank .. leadRank+trailingDimCount-1]
          let trailTerms =
              [ for d in 0 .. trailingDimCount - 1 -> $"{denseName}.extents[{leadRank + d}]" ]
          let trailExpr = match trailTerms with | [] -> "1" | xs -> String.concat " * " xs
          // The REPRESENTATION decision, for `blade plan` (rule `compound`):
          // a rank-1 mask is the compaction (kept-position table, gather by
-         // position, no hash), a rank-k mask keeps the hashed index.
+         // position, no hash), a rank-k mask its own bits with a count per word.
          let rank1 = (leadRank = 1)
          // Compaction fusion (Blade.Optimize.planCompactionFusion): the mask
          // pass counted (its emitter published the count's name), so the
@@ -5959,10 +5932,7 @@ and genUnionBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuild
 and genUniqueBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (arrExpr: IRExpr) : string list * CodeGenContext =
     let ind = indentStr ctx
     let name = bindingCppName binding
-    // unique(A): dedup, preserving first-occurrence order. Two-pass:
-    // first counts unique elements via std::unordered_set, then fills
-    // the output array on a second pass (clearing the set in between
-    // so first-occurrence membership testing repeats identically).
+    // unique(A): dedup, preserving first-occurrence order.
     let (forceCode, ctx, arrExpr) = forceDeferredArrayInput ctx builder ($"{name}__arr") arrExpr
     let (elemET, elemErrCode) = inferElemTypeStrict ctx ind arrExpr "unique"
     let elemStr = elemTypeToCpp elemET
@@ -5970,7 +5940,7 @@ and genUniqueBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuil
         match materializeInlineForm emptySubst ctx.VarNames name (lazy elemStr) (IRUnique arrExpr) with
         | Some (s, allocs) -> registerMaterializedAllocs allocs; s
         | None -> []
-    let code = forceCode @ elemErrCode @ [$"{ind}// unique: dedup via unordered_set, first-occurrence order"] @ (matStmts |> List.map (fun s -> ind + s))
+    let code = forceCode @ elemErrCode @ [$"{ind}// unique: the distinct cells, first-occurrence order"] @ (matStmts |> List.map (fun s -> ind + s))
     let ctx' = addVarName binding.Id name ctx
     (code, ctx')
 
@@ -6136,10 +6106,8 @@ and genGroupAggKeysBinding (ctx: CodeGenContext) (binding: IRBinding) (key: IREx
             let groupOf =
                 match plan.Regime with
                 | Blade.Optimize.GroupAggRegime.GaEnum vs ->
-                    let entries = vs |> List.mapi (fun i v -> $"{{{int64LiteralToCpp v}, (size_t){i}}}") |> String.concat ", "
                     [ $"""{ind}    size_t __g = {name}__bucket({(keysAt "__ki")});""" ],
-                    [ $"{ind}static const std::unordered_map<int64_t, size_t> {name}__bucket_map = {{{entries}}};"
-                      $$"""{{ind}}auto {{name}}__bucket = [](const int64_t& __v) -> size_t { auto it = {{name}}__bucket_map.find(__v); if (it == {{name}}__bucket_map.end()) blade_rt::panic("BL8006", "index out of bounds: a group_keys key outside its EnumIdx", {{declPanicArgs ()}}); return it->second; };""" ]
+                    enumBucketDecls ind name "int64_t" (vs |> List.map int64LiteralToCpp)
                 | _ ->
                     [ $"""{ind}    int64_t __k = {(keysAt "__ki")};""" ] @ dropNeg
                     @ [ $$"""{{ind}}    if ((size_t)__k >= {{ngroups}}) blade_rt::panic("BL8006", "index out of bounds: a group_keys key outside 0 .. {{ngroups - 1L}}", {{declPanicArgs ()}});"""
@@ -10844,10 +10812,19 @@ and private genReduceLanesOneLevel (ctx: CodeGenContext) (ind: string) (name: st
     let nameMap = cellPtrs |> List.fold (fun m (id, ptr, _) -> Map.add id ptr m) nameMap
     // A closed-form domain's cell code renders `Float64(Int64)` as the
     // vectorizable split (CodeGenExprSupport, "WHERE `Float64(x)`").
+    // A stored array over the domain itself is read through a pointer to its row.
+    // (The diagonal order keeps the lookups: domainFoldOrder never picks it for a
+    // kernel with a keyed read.)
+    let (rowReads, walkDecls) =
+        match domainPlanOfLevel lvl with
+        | Some plan when not (lvl.Elements |> List.exists _.Virtual.IsRealArray) -> walkedRowSubst name lvl plan cg.KernelExpr nameMap
+        | _ -> (emptySubst, [])
     let bodyExpr =
         withI64SplitScope (domainPlanOfLevel lvl).IsSome (fun () ->
-            (genKernelExprWithReynolds cg.KernelExpr cg.KernelParams
-                 false false nameMap paramFinalNames).CppExpr)
+            if rowReads.IsEmpty then
+                (genKernelExprWithReynolds cg.KernelExpr cg.KernelParams
+                     false false nameMap paramFinalNames).CppExpr
+            else exprToCppWithSubst rowReads nameMap cg.KernelExpr)
     // the rows it reads by this level's index, taken ahead of the loop
     let (rowDecls, bodyExpr) =
         if (domainPlanOfLevel lvl).IsSome || (memoHotBody bodyExpr).IsSome || exprMayWriteIn ctx.DeferredComputations cg.KernelExpr then ([], bodyExpr)
@@ -10916,7 +10893,7 @@ and private genReduceLanesOneLevel (ctx: CodeGenContext) (ind: string) (name: st
     | None ->
     match domainPlanOfLevel lvl with
     | Some plan ->
-        genReduceLanesDomain ind name elemStr callable cg chunkNote (cellPtrs |> List.map (fun (_, _, decl) -> decl)) peels bodyExpr lvl plan
+        genReduceLanesDomain ind name elemStr callable cg chunkNote (cellPtrs |> List.map (fun (_, _, decl) -> decl)) walkDecls peels bodyExpr lvl plan
     | None ->
     match dotClass lvl with
     | Some (kind, ops) ->
@@ -10954,7 +10931,7 @@ and private genReduceLanesOneLevel (ctx: CodeGenContext) (ind: string) (name: st
 // inner loop in OpenMP canonical form. A level that
 // also peels a REAL array needs the counter
 // (`R.data[__iL]`) and keeps the serial nest.
-and private genReduceLanesDomain (ind: string) (name: string) (elemStr: string) (callable: IRCallable) (cg: LoopNestCodeGen) (chunkNote: string list) (cellPtrs: string list) (peels: string list) (bodyExpr: string) (lvl: LoopIndexBinding) (plan: DomainPlan) : string list option =
+and private genReduceLanesDomain (ind: string) (name: string) (elemStr: string) (callable: IRCallable) (cg: LoopNestCodeGen) (chunkNote: string list) (cellPtrs: string list) (rowDecls: string list) (peels: string list) (bodyExpr: string) (lvl: LoopIndexBinding) (plan: DomainPlan) : string list option =
     let realOperand = lvl.Elements |> List.exists (_.Virtual.IsRealArray)
     match fpReassocSimdOp callable elemStr with
     | Some opStr when not realOperand ->
@@ -11022,7 +10999,7 @@ and private genReduceLanesDomain (ind: string) (name: string) (elemStr: string) 
         Some (
             chunkNote @ ompNote @
             [ $"{ind}/* reduce over computation: closed-form domain {plan.Name} ({plan.Card} cells), {walkNote}, omp simd reduction on the innermost run (licensed reorder){teamNote} */" ]
-            @ (genDomainFoldCpp lvl plan order jam name elemStr opStr threaded cellPtrs peels bodyExpr
+            @ (genDomainFoldCpp lvl plan order jam name elemStr opStr threaded cellPtrs rowDecls peels bodyExpr
                |> List.map (fun s -> ind + s)))
     | _ -> None
 

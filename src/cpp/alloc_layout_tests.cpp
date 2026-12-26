@@ -138,7 +138,7 @@ static void check(const char* name, bool ok) {
 // ---------------------------------------------------------------------------
 //
 // The array counters above cannot see the index: `new compound_index_t<R>(...)`
-// is a SINGLE-object new, and its internal rank_to_tuple / tuple_to_rank / mask
+// is a SINGLE-object new, and its internal tables
 // go through std::allocator, i.e. plain `::operator new` too. So the property
 // "deallocate_compound really ran `delete idx`, and it dispatched to the derived
 // destructor" needs its own witness.

@@ -484,6 +484,9 @@ let orbitFold =
 let domainDiagonal =
     armOn "BLADE_DOMAIN_DIAGONAL" [ v "single" "one diagonal per inner run, not four (the C++ lane)" ]
         "A licensed fold over a band domain walks it by diagonal in unit-stride runs, four diagonals to a run in the C++ lane; 0/off is the row-major nest."
+let walkedReads =
+    armOn "BLADE_WALKED_READS" []
+        "A loop over a key set reads an array stored over the same key set by position, with no key lookup; 0/off looks every key up."
 let foldLanes =
     armOn "BLADE_FOLD_LANES" [ v "4 / 8" "force that lane count K (default 8)" ]
         "The explicit K-lane vector form of a licensed dot-class fold; 0/off is the single-accumulator form."
@@ -803,7 +806,7 @@ let all : Knob list =
       keyedProjection; transposeElide; callElide; recompute; recFront; recWindow; groupView
       groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; wrapSplit; haloCache
       foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; gemmTile; syrkTile; antisymTile; simplexTile; tileTune
-      orbitFold; domainDiagonal; foldLanes; shortFolds; directRows; pickFolds; foldTerms; columnFolds; vectorMath; stackCells; foldRowSlots; orbitScatter; orbitPull
+      orbitFold; domainDiagonal; walkedReads; foldLanes; shortFolds; directRows; pickFolds; foldTerms; columnFolds; vectorMath; stackCells; foldRowSlots; orbitScatter; orbitPull
       orbitActions; joinThreads; march; fpContract; vectorWidth; gccPermGuard; stdlib; printSelection; printForm; printBits
       tileCache; tileCacheVerbose; runRecord; poolRetain; poolHuge; poolMid; poolAlign; poolPoison; copyElide; ownedMove; workspaceCensus
       privateSpool; llvm; llvmClang; exeCache; pch; toolchainFile; perfCounters

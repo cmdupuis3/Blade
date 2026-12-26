@@ -3512,7 +3512,7 @@ let private materializeApplyOperands (ctx: CodeGenContext) (name: string) (ind: 
                                        ([ $"{ind}size_t {v}_ext[1] = {{ {maskName}.size() }};"
                                           $"{ind}Array<bool, 1> {v} = {{ {maskName}.data, {v}_ext }};" ], v)
                                    | _ -> ([], maskName)
-                               let (idxLines, _) = genCompoundIndexFromMask maskName ix.Rank ($"{rname}_cidx")
+                               let (idxLines, _) = genCompoundIndexFromMask true maskName ix.Rank ($"{rname}_cidx")
                                preCode <- preCode @ viewLines @ (idxLines |> List.map (fun s -> ind + s))
                                // Owns the standalone driver index. Registered
                                // BEFORE any compound map output that shares it:

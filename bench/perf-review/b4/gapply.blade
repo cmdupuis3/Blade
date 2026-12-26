@@ -1,0 +1,8 @@
+// KERNEL: y
+// PRINT: chk
+type P = Idx<4003>
+type S = Idx<2003>
+let A = method_for(range<P, S>) <@> lambda(i, j) -> Float64((Int64(i) * 7919 + Int64(j) * 104729 + 13) % 10007) / 10007.0 |> compute
+let x = method_for(range<P>) <@> lambda(i) -> Float64((Int64(i) * 3571 + 7) % 9973) / 9973.0 |> compute
+let y = gram_apply(A, A, x)
+let chk = y(0) + y(17) * 2.0 + y(4000) * 3.0

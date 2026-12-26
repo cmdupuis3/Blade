@@ -92,7 +92,7 @@ let internal suiteClearedKnobs =
       "BLADE_LLVM"; "BLADE_LLVM_BRICKS"; "BLADE_LLVM_FACTS"
       "BLADE_AD_HALO_GATHER"; "BLADE_SHAPE_SPEC_CAP"; "BLADE_RUN_RECORD"
       "BLADE_GEMM_TILE"; "BLADE_SYRK_TILE"; "BLADE_ANTISYM_TILE"; "BLADE_SIMPLEX_TILE"; "BLADE_ORBIT_FOLD"
-      "BLADE_DOMAIN_DIAGONAL"; "BLADE_TILE_TUNE"; "BLADE_FOLD_LANES"; "BLADE_FOLD_ROW_SLOTS"
+      "BLADE_DOMAIN_DIAGONAL"; "BLADE_WALKED_READS"; "BLADE_TILE_TUNE"; "BLADE_FOLD_LANES"; "BLADE_FOLD_ROW_SLOTS"
       "BLADE_ORBIT_SCATTER"; "BLADE_ORBIT_PULL"; "BLADE_JOIN_THREADS"
       "BLADE_POOL_RETAIN"; "BLADE_POOL_HUGE"; "BLADE_POOL_ALIGN"; "BLADE_POOL_MID"; "BLADE_WORKSPACE_CENSUS"; "BLADE_PRIVATE_SPOOL"; "BLADE_INTERP_READING"
       "BLADE_SESSION_INTERP_STEPS" ]
@@ -1456,7 +1456,7 @@ let private cliVerbsSimplexDeclineCases (rowEnv: string -> (string | null) -> (s
               OutHas "declined -- BLADE_SIMPLEX_TILE=0/off: the plain per-cell nest"
               OutLacks "fold form: simplex tile (shared C core)" ] } ]
 
-let private cliVerbsCompoundCases (compoundEnv: (string | null) -> (string * (string | null)) list) (compactionLine: string) (hashedLine: string) : CliCase list =
+let private cliVerbsCompoundCases (compoundEnv: (string | null) -> (string * (string | null)) list) (compactionLine: string) (rankedLine: string) : CliCase list =
     [ for llvm in ([ null; "1" ]: (string | null) list) do
           let lane = if isNull llvm then "C++ lane" else "BLADE_LLVM=1"
           yield
@@ -1472,10 +1472,10 @@ let private cliVerbsCompoundCases (compoundEnv: (string | null) -> (string * (st
           // which is the executable that will run).
           yield
               { cliCase with
-                  Name = $"cli: `plan` ({lane}) reports the rank-2 compound as the hashed index"
+                  Name = $"cli: `plan` ({lane}) reports the rank-2 compound as mask bits"
                   Args = [ "plan"; "compound2.blade" ]
                   Env = compoundEnv llvm
-                  Expect = [ ExitIs 0; OutHas "[compound v1] h @ "; OutHas hashedLine; OutLacks compactionLine ] } ]
+                  Expect = [ ExitIs 0; OutHas "[compound v1] h @ "; OutHas rankedLine; OutLacks compactionLine ] } ]
 
 let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
     let { Record = record; RecordCase = recordCase; SpawnWith = spawnWith; SelfExe = selfExe } = ctx
@@ -1610,7 +1610,7 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
                 // THE COMPOUND REPRESENTATION (G9): a rank-1 `compound(dense,
                 // mask)` is the compaction in both lanes (the plan line passes
                 // through unchanged under BLADE_LLVM=1, which emits exactly
-                // these compounds); a rank-2 mask keeps the hashed index.
+                // these compounds); a rank-2 mask is indexed by its bits.
                 File.WriteAllText(Path.Combine(dir, "compound1.blade"),
                     "type I = Idx<9>\n"
                     + "let a: Array<Int64 like I> = [5, -1, 4, -2, 3, -3, 2, -4, 1]\n"
@@ -1629,9 +1629,9 @@ let private cliSmokeVerbs (ctx: CliSmokeContext) : unit =
                 // positions elided (v2, T4b's demand census).
                 let compactionLine =
                     ": applied [representation: rank-1 compaction (counted in the mask pass, gathered in one pass -- compaction fusion; no hash table; positions elided: the demand census found no consumer that reads them)"
-                let hashedLine =
-                    "declined -- hashed SparseIdx: a rank-2 mask has no closed-form rank, so compound_index_t<2> keeps one tuple->rank hash entry per present cell"
-                runCases (cliVerbsCompoundCases compoundEnv compactionLine hashedLine)
+                let rankedLine =
+                    "applied [representation: mask bits with a kept-cell count per word (compound_index_t<2>; a keyed read is two loads and a popcount; no hash table;"
+                runCases (cliVerbsCompoundCases compoundEnv compactionLine rankedLine)
         finally
             try Directory.Delete(dir, true) with _ -> ()
 

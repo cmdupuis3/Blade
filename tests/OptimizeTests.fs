@@ -13438,11 +13438,11 @@ let private hashJoinGateOffEmission () =
     match withGate "BLADE_HASH_JOIN" "0" (fun () -> cppOfSource name hjSrc) with
     | Error e -> resultLine Fail name e; false
     | Ok cpp ->
-        let six = [ "matched__dense"; "matched__masksrc__arr"; "std::vector<bool> matched_idx_maskvec"; "new compound_index_t<2>(\"matched_idx\", matched_idx_extents, matched_idx_maskvec)"; "matched_densepool" ]
+        let six = [ "matched__dense"; "matched__masksrc__arr"; "new compound_index_t<2>(\"matched_idx\", matched_idx_extents, matched_idx_pool)"; "matched_densepool" ]
         let missing = six |> List.filter (cpp.Contains >> not)
         let csr = cpp.Contains "blade_join_build_i64(&"
         if missing.IsEmpty && not csr then
-            resultLine Pass name "gate off: the as-written passes (dense payload pool, Bool pool, identity mask, bit vector, hashed index, scatter); no CSR"
+            resultLine Pass name "gate off: the as-written passes (dense payload pool, Bool pool, identity mask, compound index, scatter); no CSR"
             true
         else
             resultLine Fail name ($"missing: {missing}; CSR present: {csr}")

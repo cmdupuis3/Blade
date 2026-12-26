@@ -59,7 +59,7 @@ let fixedNames : string list = [
     "__ps_term"; "__pt"; "__pv"; "__q"; "__r"; "__rT"; "__rTact"; "__racc"; "__rbody"; "__rcnt"; "__rcres"
     "__rec"; "__retdef"; "__rhad"; "__rhas"; "__rhi"; "__ri"; "__rj"; "__rk"; "__rlane"; "__rlo"; "__rlo0"
     "__rn"; "__rnt"; "__row_base"; "__row_dest"; "__row_owned"; "__row_value"; "__rowc"; "__rowd"; "__rows"; "__rowv"; "__rp_emit"; "__rp_first"; "__rp_i0"; "__rp_k"
-    "__rp_row"; "__rpart"; "__rrow"; "__rsi"; "__rt"; "__run_hi"; "__run_lo"; "__run_next"; "__run_remaining"
+    "__rp_row"; "__rpart"; "__rrow"; "__rsi"; "__rt"; "__run_hi"; "__run_lo"; "__run_next"; "__run_remaining"; "__runs"
     "__run_step"; "__rv"; "__rx"; "__s"; "__sbig"; "__seg"; "__side"
     "__sf"; "__si"; "__sib_c"; "__sj"; "__sk"; "__skk"; "__sm"; "__so"; "__sp"; "__sparse_r"; "__ss"; "__st"
     "__sx"; "__sxt"; "__sy_i"; "__sy_j"; "__sz"; "__t"; "__t0"; "__t1"; "__tbase"; "__tbytes"; "__tdst"; "__thi"; "__tlo"; "__tsrc"; "__tn"; "__to"; "__tt"

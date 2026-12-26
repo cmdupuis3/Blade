@@ -1,0 +1,10 @@
+// KERNEL: m
+// PRINT: chk,cnt
+type La = Idx<2003>
+type Lo = Idx<2999>
+let g = method_for(range<La, Lo>) <@> lambda(i, j) -> Float64((Int64(i) * 7919 + Int64(j) * 104729 + 13) % 10007) / 10007.0 |> compute
+let m = mask(g, lambda(v) -> v > 0.3)
+let c = compound(g, m)
+let e = method_for(c) <@> lambda(v) -> v * v + 1.0 |> compute
+let chk = reduce(e, (+))
+let cnt = extents(c)

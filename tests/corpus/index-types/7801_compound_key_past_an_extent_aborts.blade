@@ -1,0 +1,9 @@
+// TEST: A keyed read past an axis's extent aborts, also when the flat offset is a kept cell
+// c(0, 4) of a 3 x 4 grid has the flat offset of (1, 0), which is kept.
+// ERROR: BL8006
+type A = Idx<3>
+type B = Idx<4>
+let g = method_for(range<A, B>) <@> lambda(i, j) -> Int64(i) * 10 + Int64(j) |> compute
+let c = compound(g, mask(g, lambda(v) -> v != 1))
+let j = extents(c) - 7
+let r = c(0, j)

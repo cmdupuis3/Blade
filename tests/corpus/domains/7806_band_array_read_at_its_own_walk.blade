@@ -1,0 +1,25 @@
+// TEST: A loop over a band reads arrays stored over that band by position
+// Three ways to walk: a fold of a map over the band, a map over the band, and a
+// fold of a map whose row pointer must follow an outer prefix without cells. Every
+// read must be the cell of the current coordinates, so the values name them.
+//   Band: |i - j| <= 2 over 0..9, 44 cells; b(i, j) = 100 i + j
+//   sum of b = 100 * (sum over cells of i) + (sum of j) = 101 * 198 = 19998
+//   Skew: j <= 2 i - 6 over 0..5 x 0..5: rows 0..2 are empty; row 3 has j = 0,
+//   row 4 j = 0..2, row 5 j = 0..4 (9 cells); s(i, j) = 100 i + j
+static struct Band { i: Int64<min=0, max=9>, j: Int64<min=0, max=9> } where abs(i - j) <= 2
+static struct Skew { i: Int64<min=0, max=5>, j: Int64<min=0, max=5> } where j <= 2 * i - 6
+let b = method_for(range<Band>) <@> lambda(i, j) -> i * 100 + j |> compute
+let whole = reduce(method_for(range<Band>) <@> lambda(i, j) -> Float64(b((i, j))), (+))
+// b read at its own cell, minus what the cell must hold: zero everywhere
+let off = method_for(range<Band>) <@> lambda(i, j) -> b((i, j)) - i * 100 - j |> compute
+let worst = reduce(off, lambda(x, y) -> if x * x > y * y then x else y)
+// a read at the mirrored key is a lookup still
+let skewness = reduce(method_for(range<Band>) <@> lambda(i, j) -> Float64(b((i, j)) - b((j, i))) * Float64(i - j), (+))
+let s = method_for(range<Skew>) <@> lambda(i, j) -> i * 100 + j |> compute
+let cells = reduce(method_for(range<Skew>) <@> lambda(i, j) -> Float64(s((i, j)) - i * 100) * Float64(i), (+))
+// 99 (i - j) (i - j) summed: 18 cells at 1, 16 at 4 -> 99 * 82 = 8118
+// row 4: 4 * (0 + 1 + 2) = 12; row 5: 5 * 10 = 50
+// EXPECT: whole = 19998.0
+// EXPECT: worst = 0
+// EXPECT: skewness = 8118.0
+// EXPECT: cells = 62.0

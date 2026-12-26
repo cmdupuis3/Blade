@@ -753,17 +753,24 @@ namespace nested_array_utilities {
     //
     // A map over a stored sparse array, and a whole copy of one, share its immutable key table: each takes a share
     // (share_sparse_index), each is freed here, and the last holder frees the table. So a result may outlive its source.
+    // A key set the compiler knows is one static table per site (genSparseIndexFromKeys): it holds itself, so no
+    // share is ever the last.
     template<size_t RANK>
     ::sparse_index_t<RANK>* share_sparse_index(::sparse_index_t<RANK>* idx) {
         idx->holders.fetch_add(1, std::memory_order_relaxed);
         return idx;
     }
 
+    template<size_t RANK>
+    void deallocate_compound_index_only(::sparse_index_t<RANK>* idx) {
+        if (idx && idx->holders.fetch_sub(1, std::memory_order_acq_rel) == 1) delete idx;
+    }
+
     template<typename T, size_t RANK, size_t TRAIL>
     void deallocate_sparse(Sparse<T, RANK, TRAIL>& s) {
         free_block_table(s);
         deallocate_compound_data_only(s.data);
-        if (s.idx && s.idx->holders.fetch_sub(1, std::memory_order_acq_rel) == 1) delete s.idx;
+        deallocate_compound_index_only(s.idx);
         s.data = nullptr;
         s.idx = nullptr;
     }

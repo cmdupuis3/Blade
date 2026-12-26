@@ -302,8 +302,9 @@ Full **SQL set semantics** — value-based and deduplicating:
   km with metres or seconds BL3006: convert one array first (`Int64(xs)`). A
   literal array takes the other's width.
 
-Result extent is dynamic (runtime cardinality). Implementation: two-pass
-`unordered_set`. VALUE EQUALITY is the class of §9's key order, in every lane:
+Result extent is dynamic (runtime cardinality). Implementation: one
+pass over a first-occurrence key index (`src/cpp/blade_first_index.hpp`), which `unique` and
+`group_keys` use too. VALUE EQUALITY is the class of §9's key order, in every lane:
 every NaN is ONE value, `-0.0` and `+0.0` are one value, other values by `==`;
 each class keeps its FIRST occurrence (a `-0.0` before a `0.0` stays `-0.0`).
 The same holds for `unique` (§4). `contains` (§5) stays the scalar `==`: a NaN
@@ -319,7 +320,7 @@ Tests: `sql-set-ops` ("Intersect Dedups A", "Union Dedups Both",
 unique : Array<T> -> Array<T>   // rank-1, dynamic extent ≤ input
 ```
 
-First-occurrence dedup; two-pass set for exact allocation. Works for integer and
+First-occurrence dedup in one pass. Works for integer and
 float element types. Tests: `sql-unique-contains/001–003`.
 
 ## 5. `contains(A, x)` — membership

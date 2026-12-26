@@ -2207,16 +2207,19 @@ type GroupKeyCase =
     | GKPositional of ngroups: int
     | GKEnum of values: Value[]
 
-/// An injective-enough string key for first-appearance dedup (mirrors the C++
-/// unordered_map keyed by the value / tuple; ints value-equal, strings ordinal).
+/// An injective string key for first-appearance dedup (mirrors the C++
+/// blade_rt::first_index keyed by the value / tuple; ints value-equal, strings
+/// ordinal, every NaN one key, -0.0 and +0.0 one key). Keys of a tuple are
+/// concatenated, so a string carries its length.
 let private valueDedupKey (v: Value) : string =
     match v with
     | VInt n -> "i" + string n
     | VInt32 n -> "i" + string (int64 n)
     | VNat32 n -> "i" + string n
     | VNat64 n -> "i" + string n
-    | VString s -> "s" + s
+    | VString s -> $"s{s.Length}:{s}"
     | VBool b -> "b" + (if b then "1" else "0")
+    | VFloat 0.0 | VFloat32 0.0f -> "f0"
     | VFloat f -> "f" + f.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
     | VFloat32 f -> "f" + (float f).ToString("R", System.Globalization.CultureInfo.InvariantCulture)
     | VChar c -> "c" + string (int c)

@@ -1,0 +1,8 @@
+// TEST: An EnumIdx that lists a value twice keeps the positions of its list: the second
+// place stays an empty group
+type R = EnumIdx<[3, 3, 5]>
+let k: Array<Nat<R> like Idx<4>> = [3, 5, 3, 5]
+let v = Int64([10, 20, 30, 40])
+let gk = group_keys(k)
+let sizes = method_for(group_by(v, gk)) <@> lambda(r) -> extents(r) |> compute
+// EXPECT: sizes = [2, 0, 2]

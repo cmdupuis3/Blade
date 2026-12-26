@@ -1,0 +1,14 @@
+// KERNEL: v
+// PRINT: v,chk
+import ad as ad
+type H = Idx<2000003>
+type S = Array<Float64 like H>
+let x = method_for(range<H>) <@> lambda(i) -> Float64((Int64(i) * 7919 + 13) % 10007) / 10007.0 |> compute
+function loss(a: S) -> Float64 = {
+    let d = method_for(halo<H, [-1, 0, 1]>) <@> lambda(w) -> a(w(1)) - 2.0 * a(w(0)) + a(w(-1)) |> compute
+    let q = d * d |> compute
+    reduce(q, (+))
+}
+let mut g: S = method_for(range<H>) <@> lambda(i) -> 0.0 |> compute
+let v = ad.grad(loss)(x, g)
+let chk = g(0) + g(17) * 2.0 + g(2000002) * 3.0

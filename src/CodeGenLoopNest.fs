@@ -342,10 +342,83 @@ let genDomainLoopHeaderWith (withCounter: bool) (level: LoopIndexBinding) (plan:
 let genDomainLoopHeader (level: LoopIndexBinding) (plan: DomainPlan) : string =
     genDomainLoopHeaderWith true level plan
 
+/// WALKED READS. A loop over a key set (`range<Band>`, `range<SparseIdx<keys>>`)
+/// that reads an array STORED over the same key set, at the very coordinates the
+/// loop is at, needs no lookup: the cell's place is the loop's own position. This
+/// lists those reads in `kernel` with the array's C++ name. (`b((i, j))` over a
+/// band otherwise checks the prefix, loads the row's run and checks the last
+/// coordinate for every cell, and no run of the fold vectorizes.)
+///
+/// Same set: both index types carry the key list or the domain plan the compiler
+/// itself has, so equality is equality of those. Keys and masks known only at run
+/// time are left alone: their variable may have been given another value between
+/// the array and the loop. A kernel that may write keeps its lookups, since it
+/// may rebind the array. Trailing axes keep them too.
+let walkedReads (level: LoopIndexBinding) (kernel: IRExpr) (names: Map<IRId, string>) : (IRExpr * string) list =
+    if not (Blade.CodeGenState.walkedReadsEnabled ()) then [] else
+    let sameKeys (stored: IRExpr) =
+        match stored, level.Extent with
+        | IRSparseKeys (SkStatic a), IRSparseKeys (SkStatic b) -> a = b
+        | IRSparseKeys (SkDomain a), IRSparseKeys (SkDomain b) -> a = b
+        | _ -> false
+    let walked =
+        level.Elements
+        |> List.choose (fun e -> match e.Virtual with VirtualRange None -> Some (e.RankComponent, e.ParamVarId) | _ -> None)
+        |> List.distinct |> List.sort
+    match level.Extent with
+    | IRSparseKeys (SkStatic _ | SkDomain _)
+        when not walked.IsEmpty && (walked |> List.map fst) = [ 0 .. walked.Length - 1 ] && not (exprMayWrite kernel) ->
+        let ids = walked |> List.map snd
+        let atWalk coords =
+            List.length coords = ids.Length
+            && List.forall2 (fun c id -> match c with IRVar (v, _) -> v = id | _ -> false) coords ids
+        let found = ResizeArray<IRExpr * string>()
+        iterIRExpr (fun e ->
+            match e with
+            | IRIndex (IRVar (arr, ArrayElem { IndexTypes = [ ix ] }), [ IRTuple coords ], _)
+                when ix.IxKind = IxKSparse && ix.Rank = ids.Length && sameKeys ix.Extent && atWalk coords ->
+                (match Map.tryFind arr names with
+                 | Some name -> found.Add ((e, name))
+                 | None -> ())
+            | _ -> ()) kernel
+        List.ofSeq found
+    | _ -> []
+
+let private recordWalkedReads (subject: string) (reads: (IRExpr * string) list) (how: string) : unit =
+    match reads |> List.map snd |> List.distinct with
+    | [] -> ()
+    | arrays ->
+        recordCodegenDecision "walked-reads" subject Blade.Effects.Applied
+            [ $"""{String.concat ", " arrays}: stored over the key set the loop walks and read at its own key: {how}, no key lookup""" ]
+
+/// The walked reads of a nest whose levels carry their position counters (the
+/// counter of a key-set level is the cell's place in storage).
+let walkedReadSubst (codeGen: LoopNestCodeGen) (names: Map<IRId, string>) : SubstMap =
+    codeGen.Bindings
+    |> List.collect (fun level ->
+        let reads = walkedReads level codeGen.KernelExpr names
+        recordWalkedReads codeGen.OutputName reads "by the loop's position"
+        reads |> List.map (fun (e, arr) -> (e, $"{arr}.data[{level.IndexName}]")))
+
+/// The walked reads of a domain fold, whose innermost run carries no counter: each
+/// array read there gets a pointer to its row, `<arr>__row[last coordinate]`, set
+/// above the run. The declarations take the outer fields' loop variables.
+let walkedRowSubst (subject: string) (level: LoopIndexBinding) (plan: DomainPlan) (kernel: IRExpr) (names: Map<IRId, string>) : SubstMap * string list =
+    if not (Blade.Types.domainRowsTabulated plan) then (emptySubst, []) else
+    let reads = walkedReads level kernel names
+    let last = plan.Levels.Length - 1
+    let rowOf (arr: string) = avoidUserSpelled $"{arr}__row"
+    let outer = [ for k in 0 .. last - 1 -> domainFieldVar level k ] |> String.concat ", "
+    recordWalkedReads subject reads "through a pointer to its row"
+    (reads |> List.map (fun (e, arr) -> (e, $"{rowOf arr}[{domainFieldVar level last}]")),
+     reads |> List.map snd |> List.distinct
+     |> List.map (fun arr -> $"const auto* BLADE_RESTRICT {rowOf arr} = {arr}.data + {arr}.idx->row_shift({outer});"))
+
 /// The LICENSED fold over a closed-form domain, as C++ statements (unindented,
 /// one block): the walk `order` chooses (domainFoldOrder) with the licence
 /// spent as `omp simd reduction` on the innermost run, the nest carrying no
-/// cell counter so that run stays in OpenMP canonical form.
+/// cell counter so that run stays in OpenMP canonical form. `rows` are the row
+/// pointers of its walked reads (walkedRowSubst), declared above that run.
 ///
 /// `threaded` (bench gap G31: a `where omp` fold kernel, threads emitted, the
 /// licence live) wraps the nest in one explicit team with PRIVATE partials and
@@ -365,7 +438,7 @@ let genDomainLoopHeader (level: LoopIndexBinding) (plan: DomainPlan) : string =
 /// folded one diagonal at a time, as are the diagonals left over.
 let genDomainFoldCpp (level: LoopIndexBinding) (plan: DomainPlan) (order: DomainFoldOrder) (jam: int)
         (name: string) (elemStr: string) (opStr: string) (threaded: bool)
-        (prelude: string list) (peels: string list) (bodyExpr: string) : string list =
+        (prelude: string list) (rows: string list) (peels: string list) (bodyExpr: string) : string list =
     let v = domainFieldVar level
     let plus (c: int64) = if c = 0L then "" elif c < 0L then $" - {-c}LL" else $" + {c}LL"
     // (variable, lower end, upper end) per nesting level, the outermost's
@@ -407,7 +480,7 @@ let genDomainFoldCpp (level: LoopIndexBinding) (plan: DomainPlan) (order: Domain
                     [ pad d $"const int64_t {e} = {hi};"
                       pad d $"BLADE_OMP_SIMD_REDUCTION({opStr}:{acc})"
                       pad d $"for (int64_t {var} = {lo}; {var} <= {e}; ++{var}) {{" ]
-            header @ body (d + 1) @ [ pad d "}" ]
+            (rows |> List.map (pad d)) @ header @ body (d + 1) @ [ pad d "}" ]
         else
             let header =
                 if isOuter then pad d $"for (int64_t {var} = __olo; {var} < __ohi; ++{var}) {{"
@@ -3380,7 +3453,8 @@ let private genNestKernelWrite (windowReads: Rank1WindowReads option) (codeGen: 
     // sum renders each parameter under other parameters' names, and a certified
     // window renders through its own substitution: neither takes them.
     let casts =
-        if codeGen.HasReynolds || windowReads.IsSome then emptySubst else counterCastSubst codeGen nameMap
+        if codeGen.HasReynolds || windowReads.IsSome then emptySubst
+        else counterCastSubst codeGen nameMap @ walkedReadSubst codeGen nameMap
 
     // LAZY, because rendering is not free of side effects: `exprToCpp`'s
     // refusal path appends to the expression-sentinel cell (which becomes an
@@ -6660,6 +6734,10 @@ let runtimeHeaderNames : string list =
       // The display print form's float spelling (P3-26): included by
       // blade_runtime.hpp, and by the LLVM shim (EmitLlvm.shimIncludedHeaders).
       "blade_shortest.h"
+      // The first-occurrence key index (blade_rt::first_index): unique,
+      // intersect, union, group_keys, SparseIdx key sets. Included by
+      // blade_runtime.hpp and index_types.h.
+      "blade_first_index.hpp"
       // Explicit private-spool artifacts include this protocol header. Keep
       // deployment/cache/cleanup on the shared registry like other runtimes;
       // deploying its bytes alone grants no disk or compiler admission.

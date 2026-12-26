@@ -1,0 +1,28 @@
+// TEST: A rank-3 mask of 3 x 7 x 11 = 231 cells: keyed reads, a walk over the
+// index and a fold, across the 64-cell words the index counts by
+// The rank of a kept cell is the number of kept cells before it in lex order. The
+// values name their own coordinates, so a wrong rank reads another cell's value.
+//   kept: (i + 2 j + 3 k) % 4 != 1; dense value 10000 i + 100 j + k.
+type A = Idx<3>
+type B = Idx<7>
+type C = Idx<11>
+let g = method_for(range<A, B, C>) <@> lambda(i, j, k) -> Int64(i) * 10000 + Int64(j) * 100 + Int64(k) |> compute
+let sel = method_for(range<A, B, C>) <@> lambda(i, j, k) -> (Int64(i) + 2 * Int64(j) + 3 * Int64(k)) % 4 |> compute
+let m = mask(sel, lambda(s) -> s != 1)
+let c = compound(g, m)
+let n = extents(c)
+let first = c(0, 0, 0)
+let near_word_end = c(0, 5, 8)
+let next_word = c(0, 5, 10)
+let last = c(2, 6, 10)
+let total = reduce(c, (+))
+// reading at the walked coordinates gives back the coordinates' own value
+let wrong = method_for(range<CompoundIdx<m>>) <@> lambda(i, j, k) -> if c(i, j, k) == Int64(i) * 10000 + Int64(j) * 100 + Int64(k) then 0 else 1 |> compute
+let wrong_count = reduce(wrong, (+))
+// EXPECT: n = 175
+// EXPECT: first = 0
+// EXPECT: near_word_end = 508
+// EXPECT: next_word = 510
+// EXPECT: last = 20610
+// EXPECT: total = 1793378
+// EXPECT: wrong_count = 0

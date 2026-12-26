@@ -1725,6 +1725,36 @@ type DomainPlan = {
     Card: int64
 }
 
+/// Does the box of the OUTER levels hold no more prefixes than the plan has
+/// cells? Then the run table of a stored array over this domain
+/// (index_types.h, sparse_index_t) has one slot per prefix, and a row's position
+/// is one load. The box is bounded by interval arithmetic, so `false` may only
+/// mean "not shown".
+let domainRowsTabulated (plan: DomainPlan) : bool =
+    let card = bigint plan.Card
+    let spanOf (ends: (bigint * bigint) list) (f: DomainAffine) =
+        let (lo, hi) =
+            f.Coefs |> List.fold (fun (lo, hi) (j, a) ->
+                let (xl, xh) = ends[j]
+                let p, q = bigint a * xl, bigint a * xh
+                (lo + min p q, hi + max p q)) (bigint f.Const, bigint f.Const)
+        let quotient (n: bigint) =
+            if f.Divisor = 1L then n
+            else
+                let m = bigint (abs f.Divisor)
+                let q, r = n / m, n % m
+                q + (if f.Divisor > 0L && r.Sign < 0 then bigint.MinusOne elif f.Divisor < 0L && r.Sign > 0 then bigint.One else bigint.Zero)
+        (quotient lo, quotient hi)
+    let rec go (ends: (bigint * bigint) list) (boxes: bigint) (levels: DomainLevel list) =
+        match levels with
+        | [] | [ _ ] -> true
+        | l :: rest ->
+            let lo = l.Lo |> List.map (spanOf ends >> fst) |> List.max
+            let hi = l.Hi |> List.map (spanOf ends >> snd) |> List.min
+            let boxes = boxes * (hi - lo + bigint.One)
+            hi >= lo && boxes <= card && go (ends @ [ (lo, hi) ]) boxes rest
+    plan.Card > 0L && go [] bigint.One plan.Levels
+
 let domainAffineValue (f: DomainAffine) (prefix: int64[]) : int64 =
     f.Coefs |> List.fold (fun acc (j, a) -> acc + a * prefix[j]) f.Const |> domainQuotient f.Divisor
 

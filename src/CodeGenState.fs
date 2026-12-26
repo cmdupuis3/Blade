@@ -1706,6 +1706,12 @@ let domainDiagonalGroups () : bool =
     | Blade.Toolchain.SwitchOther w when w.ToLowerInvariant() = "single" -> false
     | _ -> true
 
+/// `BLADE_WALKED_READS`: unset/`1`/`on` reads an array stored over the key set the
+/// loop walks by position (`CodeGenLoopNest.walkedReads`); `0`/`off` looks each
+/// key up, for A/B. A function, re-read per call, like every knob here.
+let walkedReadsEnabled () : bool =
+    Blade.Toolchain.envSwitch Blade.Knobs.walkedReads <> Blade.Toolchain.SwitchOff
+
 /// The one EXPLICIT spelling `BLADE_FP_REASSOC=1` (unset does not count),
 /// for the single consumer whose reassociation is NOT a source licence: the
 /// Reynolds term merger (`canonicalKey`), which may flatten a float `+`/`*`

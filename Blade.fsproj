@@ -1181,6 +1181,10 @@
     </None>
     <!-- The display print form's float spelling (P3-26): one C text, included by
          blade_runtime.hpp and by blade_llvm_shim.c. -->
+    <None Include="src/cpp/blade_first_index.hpp">
+      <Link>cpp/blade_first_index.hpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="src/cpp/blade_shortest.h">
       <Link>cpp/blade_shortest.h</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

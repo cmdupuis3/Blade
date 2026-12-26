@@ -3147,6 +3147,7 @@ let kernelSubscriptsRank2 (e: IRExpr) : bool =
         match n with
         | IRIndex (_, idxs, _) when idxs.Length >= 2 -> true
         | IRIndex (IRIndex _, _, _) -> true   // curried A(i)(j)
+        | IRIndex (_, IRTuple (_ :: _ :: _) :: _, _) -> true   // a keyed read, stored row by row
         | _ -> false)
 
 /// Rebuild a node around replacement children (same count/order as
