@@ -80,7 +80,6 @@ wrong one. `BLADE_LLVM_FACTS=<class>:off` leaves out one class:
 | `libm` | `sqrt`, `floor`, `ceil` and `abs` are LLVM's own operations; other math functions have no side effects |
 | `arith` | the checks of integer division and of a conversion to an integer are part of the loop, not a call |
 | `inline` | the runtime calls made once per cell (a group's number, a membership test) are part of the loop, not a call |
-| `sums` | a sum that may be reordered, over 16 or more cells, is vectorized along its row and not unrolled |
 | `flatten` | a loop nest over a whole array is one loop, because the array is one block |
 | `independent` | the cells of a recurrence's front do not depend on each other |
 

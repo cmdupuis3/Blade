@@ -1235,7 +1235,7 @@ let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(c
           "error[BL8013]: integer division by zero"; "error[BL8014]: float-to-integer" ]
         [ "declare i64 @blade_f2i64("; "declare i64 @blade_idiv(" ]
 
-    printSubHeader "loops: checks that leave the loop, sums that stay one"
+    printSubHeader "loops: checks that leave the loop"
     // LlvmLoops: a loop whose cells can stop the program runs first as a copy
     // that notes the failure, then (only on a failure) as it was.
     check "a conversion in a map runs without the loop's exit first" [] arithBodiesSource
@@ -1246,11 +1246,7 @@ let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(c
         [ "call i64 @blade_f2i64(" ] [ "note1.replay:" ]
     check "BLADE_CHECK_REPLAY=off leaves every loop as it was" [ ("BLADE_CHECK_REPLAY", Some "off") ] arithBodiesSource
         [ "call i64 @blade_f2i64(" ] [ "_note("; "note1." ]
-    check "a reorderable sum over a long row stays a loop" [] longRowSumSource
-        [ "!{!\"llvm.loop.unroll.disable\"}"; ", !llvm.loop !" ] []
-    check "a sum over a short row may be unrolled" [] licensedFoldSource [] [ "llvm.loop.unroll" ]
-    check "sums:off leaves the loop to LLVM" [ ("BLADE_LLVM_FACTS", Some "sums:off") ] longRowSumSource
-        [ "fadd reassoc" ] [ "!llvm.loop" ]
+    check "no sum is noted: unrolling stays LLVM's choice" [] longRowSumSource [ "fadd reassoc" ] [ "llvm.loop" ]
 
     printSubHeader "shadow frames: kept where a panic is reachable, dropped elsewhere"
     // The twin of the C++ lane's BLADE_FRAME elision (EmitLlvm.resolveFrames):

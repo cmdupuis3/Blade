@@ -13,13 +13,14 @@
 /// did, the loop as it always was, which reaches the same cell, prints the
 /// same message and exits. The first copy has one exit and vectorizes.
 ///
-/// WHOLE SUMS. LLVM unrolls a loop of a small known length completely BEFORE it
-/// looks for loops to vectorize. A sum over a row of 45 cells became 45
-/// dependent additions, or was vectorized across the rows with gathers. A note
-/// on the loop keeps it a loop, and it vectorizes along the row.
-///
 /// INDEPENDENT CELLS. What a recurrence's plan proved about a front is said to
-/// LLVM the same way.
+/// LLVM as loop metadata.
+///
+/// NOT DONE, AND WHY: a note that keeps LLVM from unrolling a sum over a short
+/// row completely (`llvm.loop.unroll.disable`). It gained up to 1.7 times on the
+/// rows of a stored matrix, and cost up to 6.6 times on a short temporary, whose
+/// cells live in registers only when the loop is gone (bench/notes/perf-review/c2.md,
+/// section 5).
 module Blade.LlvmLoops
 
 open System.Collections.Generic
@@ -65,15 +66,8 @@ let private innermostLoops (lines: string[]) : Loop list =
             | None -> () ]
 
 // ---------------------------------------------------------------------------
-// Whole sums
+// Independent cells
 // ---------------------------------------------------------------------------
-
-/// The shortest row that is noted. Measured on one CPU (Emerald Rapids, clang
-/// 18), rows of 17 to 61 cells: 0.85 to 1.05 of the time with 512-bit vectors,
-/// 0.52 to 0.83 with 256. At 11 the note loses (1.39 with 512).
-let private keepFrom = 16L
-
-let private boundRe = Regex(@"^  %\w+ = icmp slt i64 %\w+, (\d+)$", RegexOptions.Compiled)
 
 /// The line the emitter writes just above a loop whose iterations do not depend
 /// on each other through memory: a recurrence's front, whose cells read only
@@ -83,46 +77,37 @@ let independentMark = "; the cells of this loop are independent"
 
 let private accessRe = Regex(@"^  (?:store \S+ \S+|%[\w.]+ = load \w+), ptr (%[\w.]+)$", RegexOptions.Compiled)
 
-/// Attach what the compiler knows about each innermost loop as LLVM loop
-/// metadata, and return the module's metadata lines (none when no loop has a
-/// note): a reorderable float sum over a long row stays a loop (`sums`), and
-/// the memory of a marked loop carries nothing from one iteration to another.
-let noteLoops (sums: bool) (bodies: string list list) : string list list * string list =
+/// Say of every marked innermost loop that its memory carries nothing from one
+/// iteration to another, and return the module's metadata lines (none when no
+/// loop is marked).
+let noteLoops (bodies: string list list) : string list list * string list =
     let notes = ResizeArray<string>()
     let fresh (text: string -> string) =
         let id = $"!{notes.Count}"
         notes.Add $"{id} = {text id}"
         id
-    let mutable keep = None
     let bodies =
         bodies
         |> List.map (fun body ->
             let lines = Array.ofList body
-            let slots =
-                lazy (HashSet<string>(lines |> Seq.choose (fun l ->
+            // (above the label: the counter's start, then the branch in)
+            let marked = innermostLoops lines |> List.filter (fun l -> l.Head >= 3 && lines[l.Head - 3].Trim() = independentMark)
+            if List.isEmpty marked then body
+            else
+                let slots =
+                    HashSet<string>(lines |> Seq.choose (fun l ->
                         let d = defRe.Match l
-                        if d.Success && allocaRe.IsMatch d.Groups[2].Value then Some d.Groups[1].Value else None)))
-            for l in innermostLoops lines do
-                let bound = boundRe.Match lines[l.Head + 2]
-                let short = bound.Success && int64 bound.Groups[1].Value < keepFrom
-                let isSum = sums && not short && Seq.exists (fun j -> lines[j].Contains " = fadd reassoc ") (seq { l.Head .. l.End })
-                // (above the label: the counter's start, then the branch in)
-                let independent = l.Head >= 3 && lines[l.Head - 3].Trim() = independentMark
-                let said =
-                    [ if isSum then
-                        if keep.IsNone then keep <- Some (fresh (fun _ -> "!{!\"llvm.loop.unroll.disable\"}"))
-                        yield keep.Value
-                      if independent then
-                        let group = fresh (fun _ -> "distinct !{}")
-                        for j in l.Head .. l.End - 1 do
-                            let a = accessRe.Match lines[j]
-                            if a.Success && not (slots.Value.Contains a.Groups[1].Value) then
-                                lines[j] <- lines[j] + $", !llvm.access.group {group}"
-                        yield fresh (fun _ -> $"!{{!\"llvm.loop.parallel_accesses\", {group}}}") ]
-                if not (List.isEmpty said) then
-                    let id = fresh (fun id -> $"""distinct !{{{String.concat ", " (id :: said)}}}""")
+                        if d.Success && allocaRe.IsMatch d.Groups[2].Value then Some d.Groups[1].Value else None))
+                for l in marked do
+                    let group = fresh (fun _ -> "distinct !{}")
+                    for j in l.Head .. l.End - 1 do
+                        let a = accessRe.Match lines[j]
+                        if a.Success && not (slots.Contains a.Groups[1].Value) then
+                            lines[j] <- lines[j] + $", !llvm.access.group {group}"
+                    let said = fresh (fun _ -> $"!{{!\"llvm.loop.parallel_accesses\", {group}}}")
+                    let id = fresh (fun id -> $"distinct !{{{id}, {said}}}")
                     lines[l.End - 1] <- lines[l.End - 1] + $", !llvm.loop {id}"
-            List.ofArray lines)
+                List.ofArray lines)
     bodies, List.ofSeq notes
 
 // ---------------------------------------------------------------------------

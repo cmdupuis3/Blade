@@ -169,8 +169,6 @@ let private factLibm = "libm"
 /// The arithmetic contract's helpers (blade_idiv, blade_f2i64, blade_fpow, ...)
 /// as definitions inside the module instead of calls into the shim.
 let private factArith = "arith"
-/// A vectorized sum stays a loop (LlvmLoops.noteLoops).
-let private factSums = "sums"
 /// The cells of a recurrence's front are independent (LlvmLoops.noteLoops).
 let private factIndependent = "independent"
 /// The runtime calls made once per cell are inlined (blade_llvm_inline.c;
@@ -15684,7 +15682,7 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
                               Evidence =
                                 [ (if r.Applied then "a loop whose cells can stop the program runs first without its exits; only a failure runs it again, cell by cell"
                                    else "a loop whose cells can stop the program keeps its exits") ] }
-                let bodies, loopNotes = Blade.LlvmLoops.noteLoops (factEnabled factSums) bodies
+                let bodies, loopNotes = Blade.LlvmLoops.noteLoops bodies
                 match bodies with
                 | m :: fs -> m, fs, noteBodies, loopNotes
                 | [] -> mainLines, funcs, noteBodies, loopNotes

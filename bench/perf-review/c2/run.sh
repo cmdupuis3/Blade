@@ -5,7 +5,7 @@
 #   PERF_BASE   a second compiler, for "before" columns (default: none)
 #   PERF_CLANG  a second clang for the LLVM lane, e.g. /home/user/perf/tc/llvm/bin/clang (default: none)
 #   ARMS        extra settings of PERF_BLADE's LLVM lane, space separated, each one a BLADE_LLVM_FACTS value
-#               or a setting: ARMS="sums:off arith:off BLADE_VECTOR_MATH=off BLADE_VECTOR_WIDTH=256 BLADE_CHECK_REPLAY=off"
+#               or a setting: ARMS="arith:off flatten:off BLADE_VECTOR_MATH=off BLADE_VECTOR_WIDTH=256 BLADE_CHECK_REPLAY=off"
 # One value is printed by each program, so no array output is timed. Run it alone on a quiet core:
 #   /home/user/perf/bin/perf-time ./run.sh dot recur      (the build runs under the lock too; build first with BUILD_ONLY=1)
 set -uo pipefail
