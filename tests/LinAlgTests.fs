@@ -596,8 +596,8 @@ let y = gram_apply(A, A, v)
          "__mcrow[__mj] += __ma * __mbrow[__mj];" ],
        [ shimInclude; "blade_linalg::"; "cblas_"; "__math_matmul"; "blade_pgemm"
          "blade_packed_gemm.hpp" ])
-      // matmul at or above the packed kernel's crossover (M >= 18, K >= 16,
-      // M*N*K >= 32768; here 18 x 16 x 114 = 32832): one call into
+      // matmul above the packed kernel's crossover (packedGemmWorth;
+      // here 18 x 16 x 114): one call into
       // cpp/blade_packed_gemm.hpp, its include, and no i-t-j loop. Same
       // per-cell ascending-t arithmetic -- see the header.
       ("gate_off_matmul_large_emits_packed_kernel", false,
@@ -606,7 +606,7 @@ let y = gram_apply(A, A, v)
        "let A: Array<Float64 like Idx<18>, Idx<16>> = method_for(range<Idx<18>, Idx<16>>) <@> lambda(i, t) -> ua(i, t) |> compute\n" +
        "let B: Array<Float64 like Idx<16>, Idx<114>> = method_for(range<Idx<16>, Idx<114>>) <@> lambda(t, j) -> ub(t, j) |> compute\n" +
        "let C = m.matmul(A, B)\n",
-       [ "blade_pgemm::dgemm_nn((size_t)(18), (size_t)(16), (size_t)(114), (A).data, (B).data, C.data,"
+       [ "blade_pgemm::dgemm_nn<18, 16, 114>((A).data, (B).data, C.data,"
          "#include \"blade_packed_gemm.hpp\"" ],
        [ shimInclude; "blade_linalg::"; "cblas_"; "__mcrow" ])
       // dot: the fused fold -- ONE fold expression over restrict aliases of x
@@ -673,7 +673,7 @@ let y = gram_apply(A, A, v)
       // tile. Below the packed-gram crossover its own dense jam, above it the
       // tile matmul runs (dgemm_nt; sgemm_nt for Float32).
       ("gate_off_gram_distinct_never_takes_the_syrk_tile", false,
-       "type BV = Idx<20>\ntype BT = Idx<8>\n"
+       "type BV = Idx<20>\ntype BT = Idx<2>\n"
        + "let CB: Array<Float64 like BV, BT> = method_for(range<BV>, range<BT>) <@> lambda(i, s) -> Float64(i * 8 + s) |> compute\n"
        + "let CD: Array<Float64 like BV, BT> = method_for(range<BV>, range<BT>) <@> lambda(i, s) -> Float64(i + s) |> compute\n"
        + "let H = gram(CB, CD)\n",
@@ -681,12 +681,12 @@ let y = gram_apply(A, A, v)
        [ "dsyrk_tri"; "dgemm_nt"; "blade_packed_gemm.hpp"; shimInclude; "blade_linalg::" ])
       ("gate_off_gram_distinct_above_crossover_takes_the_packed_tile", false,
        gramPairSrc "Float64",
-       [ "blade_pgemm::dgemm_nt((size_t)(20), (size_t)(31), (size_t)(24), GA.data, GB.data, H.data, true);"
+       [ "blade_pgemm::dgemm_nt<20, 31, 24>(GA.data, GB.data, H.data, true);"
          "#include \"blade_packed_gemm.hpp\"" ],
        [ "__gacc"; "dsyrk_tri"; shimInclude; "blade_linalg::" ])
       ("gate_off_gram_distinct_float32_takes_the_packed_tile", false,
        gramPairSrc "Float32",
-       [ "blade_pgemm::sgemm_nt((size_t)(20), (size_t)(31), (size_t)(24), GA.data, GB.data, H.data, true);"
+       [ "blade_pgemm::sgemm_nt<20, 31, 24>(GA.data, GB.data, H.data, true);"
          "#include \"blade_packed_gemm.hpp\"" ],
        [ "__gacc"; "dgemm_nt"; shimInclude ])
       ("gate_off_gram_same_float32_takes_the_packed_tile", false,
@@ -856,7 +856,7 @@ let runLinAlgEmissionTests () : BlockResult =
         + "let H = gram(GA, GB)\nlet P = m.matmul(GA, GC)\n"
     for knob in ([ null; "0" ]: (string | null) list) do
         use _tile = pinEnv "BLADE_GEMM_TILE" knob
-        let calls (cpp: string) = cpp.Contains "blade_pgemm::dgemm_nt(", cpp.Contains "blade_pgemm::dgemm_nn("
+        let calls (cpp: string) = cpp.Contains "blade_pgemm::dgemm_nt<", cpp.Contains "blade_pgemm::dgemm_nn<"
         let label = if isNull knob then gemmKnobName + "_control" else gemmKnobName
         match cppOf false label gemmKnobSrc with
         | Error e -> fail label e
@@ -2103,9 +2103,9 @@ let runRowContractionTileTests () : BlockResult =
         + "let x = method_for(range<V>, range<S>) <@> lambda(i, s) -> Float64((i * 7 + s * 3) % 5) - 2.0 |> compute\n"
         + $"let t = method_for(x, x, x) <@> lambda(a: Array<Float64 like S>, b: Array<Float64 like S>, c: Array<Float64 like S>) where {licence} -> {body} |> compute\n"
     let cases : (string * (string * string) list * string * string list * string list) list =
-        [ ("antisym_tile_sequential_6x8_by_default", [],
+        [ ("antisym_tile_blocked_by_default", [],
            antiSrc 29 11 "anticomm(a, b)" antiBody,
-           [ "blade_pgemm::dantisym_tri((size_t)(29), (size_t)(11), z.data, (size_t)0, (size_t)1, nested_array_utilities::pool_base(l.data), 0, (double)(0.0), false, 0, 0, (size_t)0, (size_t)1);"
+           [ "blade_pgemm::dantisym_tri((size_t)(29), (size_t)(11), z.data, (size_t)0, (size_t)1, nested_array_utilities::pool_base(l.data), 0, (double)(0.0), false, 2, 0, (size_t)0, (size_t)1);"
              "#include \"blade_packed_gemm.hpp\"" ],
            [ "z____i0" ])
           ("antisym_tile_paired_4x4_under_the_knob", [ ("BLADE_ANTISYM_TILE", "4x4") ],
@@ -2116,29 +2116,23 @@ let runRowContractionTileTests () : BlockResult =
            antiSrc 29 11 "anticomm(a, b)" antiBody,
            [ "z____i0"; "__i1 < 29 - __i0 - 1" ], [ "dantisym_tri" ])
           // The licence makes the driver call `threaded` (the argument is the
-          // request, unchanged). anti_g's unset default follows the TILE's
-          // regime (round 3, W2-0b): at 29 x 11 the driver's static work cap
-          // (p * p * n) >> 20 is 0, so no team can ever form and G stays 1;
-          // at 193 x 401 (cap 14) the tile is team-eligible and takes the
-          // cache budget's G = 4; anti_g=1 forces the previous order there.
+          // request, unchanged). The blocked schedule is the default; anti_g and
+          // anti_kc select the whole-chain visit.
           ("antisym_tile_takes_the_omp_licence", [],
            antiSrc 29 11 "anticomm(a, b), omp(a: 1)" antiBody,
-           [ "nested_array_utilities::pool_base(l.data), 0, (double)(0.0), true, 0, 0, (size_t)0, (size_t)1);"; "row groups of 1, per cell" ], [ "z____i0" ])
+           [ "nested_array_utilities::pool_base(l.data), 0, (double)(0.0), true, 2, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
           ("antisym_tile_census_under_serial_emission", [ ("BLADE_OMP_THREADS", "1") ],
            antiSrc 29 11 "anticomm(a, b), omp(a: 1)" antiBody,
-           [ "[omp] requested but emitted serial"; "(double)(0.0), false, 0, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
-          ("antisym_tile_team_eligible_takes_the_cache_budget", [],
+           [ "[omp] requested but emitted serial"; "(double)(0.0), false, 2, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
+          ("antisym_tile_under_the_licence_is_blocked_at_any_size", [],
            antiSrc 193 401 "anticomm(a, b), omp(a: 1)" antiBody,
-           [ "blade_pgemm::dantisym_tri((size_t)(193), (size_t)(401), z.data, (size_t)0, (size_t)1, nested_array_utilities::pool_base(l.data), 0, (double)(0.0), true, 0, 0, (size_t)0, (size_t)4);"; "row groups of 4, per cell" ], [ "z____i0" ])
-          ("antisym_tile_team_eligible_serial_emission_keeps_one", [ ("BLADE_OMP_THREADS", "1") ],
-           antiSrc 193 401 "anticomm(a, b), omp(a: 1)" antiBody,
-           [ "(double)(0.0), false, 0, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
+           [ "blade_pgemm::dantisym_tri((size_t)(193), (size_t)(401), z.data, (size_t)0, (size_t)1, nested_array_utilities::pool_base(l.data), 0, (double)(0.0), true, 2, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
           ("antisym_tile_team_eligible_row_groups_forced_to_one", [ ("BLADE_TILE_TUNE", "anti_g=1") ],
            antiSrc 193 401 "anticomm(a, b), omp(a: 1)" antiBody,
            [ "(double)(0.0), true, 0, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
           ("antisym_tile_scale_divides_the_finished_cell", [],
            antiSrc 29 11 "anticomm(a, b)" ("(" + antiBody + ") / 4.0"),
-           [ "pool_base(l.data), 1, (double)(4.0), false, 0, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
+           [ "pool_base(l.data), 1, (double)(4.0), false, 2, 0, (size_t)0, (size_t)1);" ], [ "z____i0" ])
           // BLADE_TILE_TUNE anti_kc: the sample-block cap rides the call
           // (speed only; the bits are pinned by `blade test row-tile`).
           ("antisym_tile_sample_blocks_under_the_tune_knob", [ ("BLADE_TILE_TUNE", "anti_kc=100") ],

@@ -297,6 +297,49 @@ inline void action2(const E* S, size_t n, T s, T* R, const F& f, const K& k) {
     tri_action<G, B, VADD>(S, n, R, f, k);
 }
 
+// y = S x for a packed symmetric S (upper rows, n cells down to 1) and a dense x,
+// every y(i) from `seed`, then the scale once (sk: 0 none, 1 divide, 2 multiply).
+// Each stored cell S(i, j), i < j, is read once and used twice: for y(j), whose
+// column terms arrive in row order, and for y(i), whose own row follows them -- the
+// order j = 0 .. n-1 of the written sum. LANES sums the row part in lanes (a
+// licensed sum); without it every y(i) is the written chain (tri_action).
+// y is the map's own fresh result, so it aliases neither operand.
+template <bool LANES, class T>
+inline void spmv(const T* S, size_t n, const T* x, T* BLADE_RESTRICT y, T seed, int sk, T sc) {
+    if constexpr (!LANES) {
+        action2<4, 64, true>(S, n, seed, y, [&](T s, size_t, size_t j) -> T { return s * x[j]; }, [](T a, T b) -> T { return a + b; });
+    } else {
+        for (size_t i = 0; i < n; i++) y[i] = seed;
+        size_t i = 0;
+        for (; i + 4 <= n; i += 4) {
+            const T* r[4];                            // r[a][j] = S(i + a, j)
+            for (size_t a = 0; a < 4; a++) r[a] = S + tri_row(n, i + a) - (i + a);
+            for (size_t a = 0; a < 4; a++)
+                for (size_t b = a; b < 4; b++) {
+                    y[i + a] += r[a][i + b] * x[i + b];
+                    if (a != b) y[i + b] += r[a][i + b] * x[i + a];
+                }
+            const T *r0 = r[0], *r1 = r[1], *r2 = r[2], *r3 = r[3];
+            const T x0 = x[i], x1 = x[i + 1], x2 = x[i + 2], x3 = x[i + 3];
+            T s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            BLADE_OMP_SIMD_REDUCTION(+ : s0, s1, s2, s3)
+            for (size_t j = i + 4; j < n; j++) {
+                const T xj = x[j];
+                y[j] = y[j] + r0[j] * x0 + r1[j] * x1 + r2[j] * x2 + r3[j] * x3;
+                s0 += r0[j] * xj; s1 += r1[j] * xj; s2 += r2[j] * xj; s3 += r3[j] * xj;
+            }
+            y[i] += s0; y[i + 1] += s1; y[i + 2] += s2; y[i + 3] += s3;
+        }
+        for (; i < n; i++) {
+            const T* row = S + tri_row(n, i) - i;
+            y[i] += row[i] * x[i];
+            for (size_t j = i + 1; j < n; j++) { y[i] += row[j] * x[j]; y[j] += row[j] * x[i]; }
+        }
+    }
+    if (sk == 1) for (size_t i = 0; i < n; i++) y[i] = y[i] / sc;
+    if (sk == 2) for (size_t i = 0; i < n; i++) y[i] = y[i] * sc;
+}
+
 // The pull form's team observer: called once by every team member with its
 // thread number and the team size (the codegen's omp test mode passes one that
 // records them for the [omp-coverage] census; everything else passes this).

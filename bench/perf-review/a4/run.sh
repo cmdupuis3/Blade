@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# run.sh [part...] : builds and times what bench/notes/perf-review/a4.md reports. Parts: kernels tiles small packed
+#   PERF_BLADE  the compiler under test (default: this worktree's build)
+#   OUT         where the programs go (default: a fresh folder beside this script's worktree lane)
+# Run under perf-time (serial) or on an idle machine. Every program checks or prints its result.
+set -u
+here="$(cd "$(dirname "$0")" && pwd)"; root="$(cd "$here/../../.." && pwd)"
+B="${PERF_BLADE:-$root/bin/Release/net10.0/Blade}"
+OUT="${OUT:-/home/user/perf/lanes/a4/out-$(date +%s)}"; mkdir -p "$OUT"
+TC=/home/user/perf/tc; AB="${PERF_AB:-/home/user/perf/bin/perf-ab}"; TIME="${PERF_TIME:-/home/user/perf/bin/perf-time}"
+CC="$TC/gnu/bin/gcc"; RP="-Wl,-rpath,$TC/gnu/lib"; BLAS=/usr/lib/x86_64-linux-gnu/libopenblas.so.0
+export BLADE_BLAS=0 BLADE_OMP_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+F='completed in +([0-9.eE+-]+)'
+parts=("$@"); [ ${#parts[@]} = 0 ] && parts=(kernels tiles small packed)
+blade() { "$B" compile "$1" -o "$2" --print "$3" >/dev/null || echo "BLADE FAILED: $1"; }
+fortran() { # <kernel>
+  cd "$OUT";   PATH="$TC/fbin:$PATH" bash "$root/bench/fortran/build_gfortran.sh" "$OUT/$1.gf" -O3 -march=native -ffp-contract=fast -DBENCH_LICENSED -fopenmp-simd "-Wl,-rpath,$TC/gnu/lib" -- "$root/bench/kernels/$1/expert.f90" 2>/dev/null
+  cd "$OUT";   PATH="$TC/fbin:$PATH" BENCH_INTEL_BIN="$TC/fbin" bash "$root/bench/fortran/build_ifx.sh" "$OUT/$1.ifx" -O3 -xHost -fp-model=precise -mllvm -fp-contract=fast -DBENCH_LICENSED -qopenmp-simd "-Wl,-rpath,$TC/intel/lib" -- "$root/bench/kernels/$1/expert.f90" 2>/dev/null
+}
+for part in "${parts[@]}"; do case $part in
+kernels)   # the eight bench kernels, whole timed region, against gfortran, ifx and the C in c/
+  for k in gram antisym comoment3 tensorop groupagg groupagg_dyn hashjoin maskagg; do
+    blade "$root/bench/kernels/$k/$k.blade" "$OUT/$k.blade.out" checksum,input_checksum; fortran $k
+    src=$k; def=; [ $k = groupagg_dyn ] && { src=groupagg; def=-DDYN; }
+    $CC -O3 -march=native -fopenmp-simd $def -idirafter /usr/include/x86_64-linux-gnu -I"$here/c" -o "$OUT/$k.c" "$here/c/$src.c" $BLAS -lm $RP
+    echo "== $k"; "$TIME" "$AB" -n 9 --field "$F" "$OUT/$k.blade.out" "$OUT/$k.gf" "$OUT/$k.ifx" "$OUT/$k.c"
+  done ;;
+tiles)     # the tile drivers alone against OpenBLAS (UNEQUAL: a library)
+  inc="$(dirname "$B")/cpp"
+  g++ -std=c++17 -O3 -march=native -ffp-contract=fast -I"$inc" -I/usr/include/x86_64-linux-gnu -o "$OUT/tilebench" "$here/tilebench.cpp" -lopenblas
+  for s in "gemm 24 65 24" "gemm 61 61 61" "gemm 101 101 101" "gemm 301 299 307" "gemm 1003 1001 997" "syrk 97 513" "syrk 301 257" "syrk 1601 1001" "anti 101 401" "anti 1201 401" "sym3 171 201"; do
+    echo "$s: $("$TIME" "$OUT/tilebench" $s)"; case $s in sym3*) ;; *) echo "$s: $("$TIME" "$OUT/tilebench" $s -l)";; esac
+  done
+  if grep -q "struct FixedGemm" "$inc/blade_packed_gemm.hpp"; then   # the extents in the type: loop, run-time tile, fixed tile, OpenBLAS
+    g++ -std=c++17 -O3 -march=native -ffp-contract=fast -I"$inc" -I/usr/include/x86_64-linux-gnu -o "$OUT/gemmsizes" "$here/gemmsizes.cpp" -lopenblas && "$TIME" "$OUT/gemmsizes"
+  fi ;;
+small)     # products written as maps
+  blade "$here/mm.blade" "$OUT/mm" r; "$TIME" "$AB" -n 9 --field "$F" "$OUT/mm"
+  for n in 8:200000 10:100000 24:20000; do s=${n#*:}; n=${n%:*}
+    blade "$here/m$n.blade" "$OUT/m$n" s
+    "$TC/fbin/gfortran" -O3 -march=native -ffp-contract=fast -fopenmp-simd -cpp -DNN=$n -DNS=$s -J"$OUT" -o "$OUT/f$n" "$here/small.f90" $RP
+    "$TC/fbin/ifx" -O3 -xHost -fp-model=precise -fpp -qopenmp-simd -DNN=$n -DNS=$s -module "$OUT" -o "$OUT/i$n" "$here/small.f90" "-Wl,-rpath,$TC/intel/lib"
+    echo "== n=$n"; "$TIME" "$AB" -n 9 --field "$F" "$OUT/m$n" "$OUT/f$n" "$OUT/i$n"
+  done ;;
+packed)    # y = S v over packed symmetric storage, 20 steps of p = 2003
+  for f in sv_fun sv_dc sv_dense; do blade "$here/$f.blade" "$OUT/$f" r; done
+  $CC -O3 -march=native -fopenmp-simd -I"$here/c" -o "$OUT/spmv" "$here/c/spmv.c" -lm $RP
+  "$TIME" "$AB" -n 9 --field "$F" "$OUT/sv_fun" "$OUT/sv_dc" "$OUT/sv_dense" "$OUT/spmv" ;;
+esac; done

@@ -1854,3 +1854,244 @@ let (|RowContraction|_|) ((streamedCount, operandTypes, cg): int * IRArrayType l
 // dimensions"), and `reduce`/`prodsum` over compact storage is refused as
 // well. `decompact` first, and the operand is dense -- the gemv route above.
 // The entry point is the route waiting for a surface.
+
+// Dense contractions of two operands, recognised by their INDEX STRUCTURE
+//
+//     C(o0, .., on) = sum_t A(..) * B(..)
+//
+// Every output level and the summed index t is a bare subscript of A, of B or
+// of both. `m.mode_product`, a matrix product written as a map over two ranges,
+// `prodsum(a(i), b(j))` over a range or over the rows of two arrays, and their
+// batched and higher-rank forms are one shape here; the C++ lane runs them on
+// the register tile of `matmul` (CodeGenLoopNest.tryGenContraction).
+
+/// What a subscript of a contraction operand is.
+type ContractionSub =
+    /// The output level (0 = outermost) that runs this axis.
+    | OutLevel of int
+    /// The summed index.
+    | Summed
+
+/// One operand: how the site names the array, its literal extents, its subscripts.
+type ContractionOperand =
+    { Source: NestOperandSource
+      Extents: int64 list
+      Subs: ContractionSub list }
+
+/// The matched nest.
+type DenseContraction =
+    { /// The operands in the order the product writes them.
+      Left: ContractionOperand
+      Right: ContractionOperand
+      /// The literal extent of each output level, outermost first.
+      Levels: int64 list
+      /// The literal extent of the summed index.
+      Terms: int64
+      /// The fold starts from +0.0 (a seed, or `prodsum`); otherwise from its first
+      /// term, which is the fold from -0.0.
+      SeedZero: bool
+      /// The kernel's own scalar, once on each finished cell.
+      Scale: NestScale option
+      Precision: Precision
+      /// The product of a PACKED symmetric matrix (one SymIdx<2, n> group) and a
+      /// vector: Left is the matrix, Right the vector, one output level.
+      PackedMatvec: bool
+      OutputName: string }
+
+let private literalExtent (e: IRExpr) : int64 option =
+    match e with
+    | IRLit (IRLitInt n) when n > 0L -> Some n
+    | _ -> None
+
+/// THE MATCH. `kernelBody` is the kernel's own body (the nest may hold a call of
+/// it). Ok = the contraction; Error (Some why) = a sum of two reads that this
+/// route does not take, with the reason for `blade plan`; Error None = another
+/// shape altogether, which no plan line names.
+let classifyContraction (streamedCount: int) (operandTypes: IRArrayType list) (cg: LoopNestCodeGen) (kernelBody: IRExpr)
+        : Result<DenseContraction, string option> =
+    let other = Error None
+    let because why = Error (Some why)
+    if cg.FoldWrapper.IsSome || cg.FoldChunk.IsSome || cg.ShareDecl.IsSome || cg.RowEpilogue.IsSome
+       || cg.FlatEpilogue.IsSome || cg.CompactRowEpilogue.IsSome || not (nestModeOk streamedCount cg) then other
+    else
+    // ---- the levels: whole literal ranges, one element each ----
+    let realPrec (t: IRType) = precisionOf t |> Option.filter (fun p -> not (isComplexPrecision p))
+    let denseArray (at: IRArrayType) =
+        let exts = at.IndexTypes |> List.map (fun ix -> literalExtent ix.Extent)
+        match realPrec at.ElemType with
+        | Some p when not at.IsVirtual && at.IndexTypes |> List.forall isPlainDenseAxis && exts |> List.forall Option.isSome ->
+            Some (p, exts |> List.map Option.get)
+        | _ -> None
+    let denseOperand (t: IRType) =
+        match t with
+        | ArrayElem at -> denseArray at
+        | _ -> None
+    // A stored symmetric matrix: one SymIdx<2, n> group, read as n x n.
+    let packedOperand (t: IRType) =
+        match t with
+        | ArrayElem at when not at.IsVirtual ->
+            (match at.IndexTypes, realPrec at.ElemType with
+             | [ ix ], Some p when ix.Rank = 2 && ix.Symmetry = SymSymmetric && ix.IxKind = IxKPlain && ix.Dependencies.IsEmpty
+                                   && (match ix.Tag with Some t -> not (isKindSentinelTag t) | None -> true) ->
+                literalExtent ix.Extent |> Option.map (fun n -> (p, [ n; n ]))
+             | _ -> None)
+        | _ -> None
+    // param id -> what it stands for
+    let levelBinding (l: LoopIndexBinding) =
+        match l.Elements, literalExtent l.Extent with
+        | [ e ], Some n
+            when l.BoundDependencies.IsEmpty && l.StrictOffset = 0 && l.FusedRank.IsNone
+                 && (match e.SlotTag with Some t -> not (t.StartsWith "__") | None -> true) ->
+            (match e.Virtual with
+             | VirtualRange None -> Some (n, e.ParamVarId, None)
+             | RealArray when e.ArrayRank = 2 && e.DimIndex = 0 ->
+                (match operandTypes |> List.tryItem e.ArrayPosition |> Option.bind denseArray with
+                 | Some (p, exts) when exts.Length = 2 && exts.Head = n -> Some (n, e.ParamVarId, Some (FromNestArray e.ArrayName, p, exts))
+                 | _ -> None)
+             | _ -> None)
+        | _ -> None
+    let levels = cg.Bindings |> List.map levelBinding
+    if levels.IsEmpty || levels |> List.exists Option.isNone then other
+    else
+    let levels = levels |> List.map Option.get
+    let extents = levels |> List.map (fun (n, _, _) -> n)
+    let coordinate = levels |> List.mapi (fun k (_, id, row) -> (id, k, row)) |> List.choose (fun (id, k, row) -> if row.IsNone then Some (id, k) else None) |> Map.ofList
+    let fiber = levels |> List.mapi (fun k (_, id, row) -> row |> Option.map (fun r -> (id, (k, r)))) |> List.choose id |> Map.ofList
+    let isParam id = cg.KernelParams |> List.exists (fun (p: IRParam) -> p.VarId = id)
+    // ---- one read: the array, its precision and extents, and its subscripts ----
+    // WALKER: evaluator -- the subscripts of an array read, through partial applications and `let` rows; default None = "not a bare read", and the contraction declines
+    let rec read (lets: Map<IRId, IRExpr>) (summed: IRId option) (e: IRExpr)
+            : (NestOperandSource * Precision * int64 list * ContractionSub list) option =
+        let sub (ix: IRExpr) =
+            match ix with
+            | IRVar (id, _) when Some id = summed -> Some Summed
+            | IRVar (id, _) -> Map.tryFind id coordinate |> Option.map OutLevel
+            | _ -> None
+        let push (inner, idxs: IRExpr list) =
+            match read lets summed inner, idxs |> List.map sub with
+            | Some (src, p, exts, subs), more when more |> List.forall Option.isSome ->
+                Some (src, p, exts, subs @ (more |> List.map Option.get))
+            | _ -> None
+        match e with
+        | IRVar (id, _) when Map.containsKey id lets -> read lets summed lets[id]
+        | IRVar (id, _) when Map.containsKey id fiber ->
+            let (k, (src, p, exts)) = fiber[id]
+            Some (src, p, exts, [ OutLevel k ])
+        | IRVar (id, ty) when not (isParam id) ->
+            denseOperand ty |> Option.orElse (packedOperand ty) |> Option.map (fun (p, exts) -> (FromKernelRef e, p, exts, []))
+        | IRIndex (inner, idxs, _) -> push (inner, idxs)
+        | IRCurry (inner, ix, _) -> push (inner, [ ix ])
+        | _ -> None
+    let rec zeroSeed (e: IRExpr) =
+        match e with
+        | IRUnaryOp (IRCast _, x) -> zeroSeed x
+        | IRLit (IRLitFloat 0.0) | IRLit (IRLitFloat32 0.0f) -> true
+        | _ -> false
+    let rec negative (e: IRExpr) =
+        match e with
+        | IRUnaryOp (IRCast _, x) -> negative x
+        | IRLit (IRLitFloat v) -> v = 0.0 && System.Double.IsNegative v
+        | IRLit (IRLitFloat32 v) -> v = 0.0f && System.Single.IsNegative v
+        | _ -> false
+    let isPlus (k: IRExpr) =
+        match resolveKernel k with
+        | Some rk when not rk.Reynolds.HasReynolds ->
+            (match rk.Callable.Params, rk.Callable.Body with
+             | [ a; b ], IRBinOp (_, IRAdd, IRVar (x, _), IRVar (y, _), _) -> x = a.VarId && y = b.VarId
+             | _ -> false)
+        | _ -> false
+    // The fold's seed: Some true = +0.0, Some false = the first term (or -0.0), None = another seed.
+    let seedOf (init: IRExpr option) =
+        match init with
+        | None -> Some false
+        | Some (IRNonEmptySeed s) | Some s when zeroSeed s -> Some (not (negative s))
+        | _ -> None
+    // Two rows under one fold, or two cells under a summed range.
+    let rows (lets: Map<IRId, IRExpr>) a b seed =
+        match read lets None a, read lets None b with
+        | Some (sa, pa, ea, ia), Some (sb, pb, eb, ib) when ea.Length = ia.Length + 1 && eb.Length = ib.Length + 1 ->
+            Some ((sa, pa, ea, ia @ [ Summed ]), (sb, pb, eb, ib @ [ Summed ]), List.last ea, seed)
+        | _ -> None
+    // The products a fold adds up: a map over one range, or over two rows side by side.
+    // WALKER: evaluator -- looks through the `let` rows and the `compute` around a fold's map; default None = "not a sum of products", and the contraction declines
+    let rec products (lets: Map<IRId, IRExpr>) (e: IRExpr) seed =
+        match e with
+        | IRCompute x -> products lets x seed
+        | IRLet (id, v, body) when (read lets None v).IsSome -> products (Map.add id v lets) body seed
+        | IRBinOp (_, IRMul, a, b, _) -> rows lets a b seed
+        | IRApplyCombinator info ->
+            (match resolveKernel info.Kernel with
+             | Some rk when not rk.Reynolds.HasReynolds ->
+                (match info.Arrays, rk.Callable.Params, rk.Callable.Body with
+                 | [ IRRange ([ ix ], None) ], [ p ], IRBinOp (_, IRMul, a, b, _) when isPlainDenseAxis ix ->
+                    (match read lets (Some p.VarId) a, read lets (Some p.VarId) b, literalExtent ix.Extent with
+                     | Some x, Some y, Some n -> Some (x, y, n, seed)
+                     | _ -> None)
+                 | [ x; y ], [ p; q ], IRBinOp (_, IRMul, IRVar (a, _), IRVar (b, _), _)
+                     when not info.SharedIndexTypes.IsEmpty && a = p.VarId && b = q.VarId -> rows lets x y seed
+                 | _ -> None)
+             | _ -> None)
+        | _ -> None
+    let term (lets: Map<IRId, IRExpr>) (e: IRExpr) =
+        match e with
+        | IRProdSum [ a; b ] -> rows lets a b (Some true)
+        | IRReduce (m, k, init) when isPlus k -> products lets m (seedOf init)
+        | IRReduceCompute (m, k, init) when isPlus k -> products lets m (seedOf (Some init))
+        | _ -> None
+    // A named row, or the named sum itself.
+    let rec peelLets (lets: Map<IRId, IRExpr>) (e: IRExpr) =
+        match e with
+        | IRLet (id, v, body) when (read lets None v).IsSome || (term lets v).IsSome -> peelLets (Map.add id v lets) body
+        | _ -> (lets, e)
+    let (lets, body) = peelLets Map.empty kernelBody
+    let sumOf (e: IRExpr) =
+        match e with
+        | IRVar (id, _) when Map.containsKey id lets -> term lets lets[id]
+        | _ -> term lets e
+    let (summation, scale) =
+        match sumOf body with
+        | Some t -> (Some t, None)
+        | None ->
+            let (ScaledBody (b, s)) = body
+            (sumOf b, s)
+    match summation with
+    | None -> other
+    | Some (_, _, _, None) -> because "the sum starts from a seed other than zero"
+    | Some ((sa, pa, ea, ia), (sb, pb, eb, ib), n, Some seedZero) ->
+        let scaleReadsParam =
+            match scale with
+            | Some (ScaleDiv s) | Some (ScaleMul s) ->
+                (match s with
+                 | IRVar (id, _) | IRUnaryOp (_, IRVar (id, _)) -> isParam id || Map.containsKey id lets
+                 | _ -> false)
+            | None -> false
+        let extentOf (s: ContractionSub) = match s with Summed -> n | OutLevel k -> extents[k]
+        let subsOk (exts: int64 list) (subs: ContractionSub list) =
+            exts.Length = subs.Length
+            && List.forall2 (fun e s -> e = extentOf s) exts subs
+            && (List.distinct subs).Length = subs.Length
+            && List.contains Summed subs
+        let inA k = List.contains (OutLevel k) ia
+        let inB k = List.contains (OutLevel k) ib
+        let isPacked (s: NestOperandSource) =
+            match s with
+            | FromKernelRef e -> (packedOperand (typeOf e)).IsSome
+            | _ -> false
+        let outOk =
+            match denseOperand cg.OutputType with
+            | Some (p, exts) -> p = pa && exts = extents
+            | None -> false
+        if not (subsOk ea ia && subsOk eb ib) then because "an axis is read twice, only in part, or not by its own index"
+        elif pa <> pb || not outOk then because "the operands and the result are not dense arrays of one real element type"
+        elif [ 0 .. extents.Length - 1 ] |> List.exists (fun k -> not (inA k) && not (inB k)) then because "an output axis that neither operand has"
+        elif scaleReadsParam then because "the factor behind the sum changes from cell to cell"
+        elif (isPacked sa || isPacked sb) && not (extents.Length = 1 && isPacked sa <> isPacked sb && ea.Length + eb.Length = 3) then
+            because "a packed symmetric operand beside anything but one vector"
+        else
+            let left = { Source = sa; Extents = ea; Subs = ia }
+            let right = { Source = sb; Extents = eb; Subs = ib }
+            Ok { Left = (if isPacked sb then right else left)
+                 Right = (if isPacked sb then left else right)
+                 PackedMatvec = isPacked sa || isPacked sb
+                 Levels = extents; Terms = n; SeedZero = seedZero; Scale = scale
+                 Precision = pa; OutputName = cg.OutputName }

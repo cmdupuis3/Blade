@@ -27,11 +27,13 @@
 //     licence, or a reproducible build (BLADE_FP_REPRO=1): a LICENSED float
 //     fold declines -- its stored-J form is the K-lane tree, which a per-pair
 //     chain does not reproduce.
-// Nothing MOVES: J's site still runs the CSR build and the counting pass
-// (its BL8005 size checks included), each fold runs at its own site, its seed
-// evaluated there, its BL8003 (unseeded, |J| = 0) raised there. What changes is
-// how often pk runs (once per pair PER FOLD, a total pure kernel) and that the
-// CSR lives from J's site to the last fold instead of J's buffer.
+// ONE WALK: J's site runs the CSR build and the counting pass (its BL8005 size
+// checks included), and that pass also feeds every fold whose seed is a literal
+// or absent (`Shared`): pk once per pair, all their chains side by side. Kernels
+// are closed, pure and total, so nothing observable moves; the BL8003 of an
+// unseeded fold (|J| = 0) is still raised at the fold's own site. A fold with
+// another seed walks the probe again at its site, where its seed is evaluated.
+// The CSR lives to the last such fold, or is freed with the counting pass.
 //
 // LANES: C++ only, like the hash join (the LLVM lane refuses the rank-2
 // compound and falls back to C++). The interpreter runs the as-written tree.
@@ -285,11 +287,11 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
             [ $"J = the equijoin of `{jp.LeftKeyName}` and `{jp.RightKeyName}` (hash-join v1: CSR over the right keys, counting pass at J's site)"
               (match folds with
                | [] -> "folds: none"
-               | fs -> "folds fed straight from the probe, each at its own site: " + (fs |> List.map (fun b -> $"`{b.Name}`") |> String.concat ", "))
+               | fs -> "folds fed straight from the probe: " + (fs |> List.map (fun b -> $"`{b.Name}`") |> String.concat ", "))
               "order: left-major / right-minor (the compound's lex order), every pair, duplicates on both sides kept -- the stored J's cell sequence; each fold's chain from its own seed (unseeded: the first pair's value, BL8003 at the fold when |J| = 0)"
               "parties: the four sources stored and never assigned (hash-join v1's census); pk and every fold kernel pure, total, write-free (hash-join v1's census); seeds evaluated at their folds' own sites; nothing moves"
               "contraction: a float fold reads pk's value straight from the probe, so under the default -ffp-contract=fast g++ may fuse the pair's product into the fold's add where the stored J rounded it first; bit identity with the stored form is the BLADE_FP_REPRO=1 BLADE_FP_CONTRACT=off build (the differential gates' pin), as for every contraction difference"
-              "cost: pk runs once per pair per fold; the CSR (right side) lives from J's site to the last fold instead of J's |J|-cell buffer"
+              "cost: one walk of the probe counts J and feeds every fold with a literal seed or none (pk once per pair); a fold with another seed walks the probe again at its site, and the CSR (right side) lives to the last such fold"
               llvmNote ]
             @ (if selections.IsEmpty then []
                else
@@ -303,6 +305,16 @@ let planJoinAggregate (programFuncs: IRCallable list) (foreignRefs: Set<IRId>) (
                     match b.Value with
                     | ReduceOfNamed (id, _, _, _) when selections.ContainsKey id -> Some (b.Id, selections[id])
                     | _ -> None) |> Map.ofList
+            let rec literalSeed (e: IRExpr) =
+                match e with
+                | IRLit _ -> true
+                | IRUnaryOp ((IRNeg | IRCast _), x) -> literalSeed x
+                | _ -> false
+            let shared =
+                folds |> List.choose (fun b ->
+                    match b.Value with
+                    | IRReduce (_, k, seed) when seed |> Option.forall literalSeed -> Some (b.Id, k, seed, b.Type)
+                    | _ -> None)
             JoinAggTable.record { JoinId = jid; JoinName = jname; Folds = folds |> List.map _.Id
-                                  Filtered = filtered; Elided = Set.toList derived }
+                                  Filtered = filtered; Elided = Set.toList derived; Shared = shared }
             decide jname Blade.Effects.Applied evidence

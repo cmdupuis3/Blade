@@ -12,6 +12,18 @@
  */
 typedef BLADE_TILE_REAL BLADE_TILE_VEC __attribute__((vector_size(BLADE_TILE_VBYTES)));
 
+/* An unaligned load that stays in a register. `memcpy(&b[h], p, 64)` into an
+ * array element is one too, but g++ 14 sends the 64-byte ones through the
+ * stack (a store and a reload per vector and step of the tile's loop). */
+BLADE_TILE_INLINE BLADE_TILE_VEC blade_tile_load(const BLADE_TILE_REAL* p) {
+    typedef BLADE_TILE_REAL U __attribute__((vector_size(BLADE_TILE_VBYTES), aligned(sizeof(BLADE_TILE_REAL)), may_alias));
+    return (BLADE_TILE_VEC)*(const U*)p;
+}
+BLADE_TILE_INLINE void blade_tile_store(BLADE_TILE_REAL* p, BLADE_TILE_VEC v) {
+    typedef BLADE_TILE_REAL U __attribute__((vector_size(BLADE_TILE_VBYTES), aligned(sizeof(BLADE_TILE_REAL)), may_alias));
+    *(U*)p = (U)v;
+}
+
 #if BLADE_TILE_VL == 16
 #define BLADE_TILE_SPLAT(a) {a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a}
 #elif BLADE_TILE_VL == 8
@@ -35,18 +47,25 @@ BLADE_TILE_INLINE BLADE_TILE_VEC blade_tile_splat(BLADE_TILE_REAL a) {
     return v;
 }
 
-/* Transposing pack: dst[s * W + r] = src[r][s] for r < rows, s < kc; rows
- * rows..W-1 are zero (padding lanes: computed, never stored). `src[r]` already
- * points at the block's first sample (the driver adds pc). */
+/* Transposing pack: dst[s * W + r] = src[r][s] for r < rows, s < kc (times
+ * scale[s], scale first, when there is one); rows rows..W-1 are zero (padding
+ * lanes: computed, never stored). `src[r]` already points at the block's first
+ * sample (the driver adds pc). Eight (four) rows and samples move at a time. */
+static inline void blade_tile_pack_scaled(const BLADE_TILE_REAL* const* src, size_t rows, size_t W,
+                                          size_t kc, const BLADE_TILE_REAL* scale, BLADE_TILE_REAL* dst) {
+    size_t r = 0, s;
+    for (; r + BLADE_TILE_TB <= W; r += BLADE_TILE_TB) {
+        const size_t left = r < rows ? rows - r : 0, n = left < BLADE_TILE_TB ? left : BLADE_TILE_TB;
+        for (s = 0; s + BLADE_TILE_TB <= kc; s += BLADE_TILE_TB)
+            blade_tile_transpose(src + r, n, s, BLADE_TILE_TB, scale, dst + s * W + r, W);
+        if (s < kc) blade_tile_transpose(src + r, n, s, kc - s, scale, dst + s * W + r, W);
+    }
+    for (; r < W; r++)
+        for (s = 0; s < kc; s++) dst[s * W + r] = r >= rows ? (BLADE_TILE_REAL)0 : scale ? scale[s] * src[r][s] : src[r][s];
+}
 static inline void blade_tile_pack_t(const BLADE_TILE_REAL* const* src, size_t rows, size_t W,
                                      size_t kc, BLADE_TILE_REAL* dst) {
-    size_t r, s;
-    for (r = 0; r < rows; r++) {
-        const BLADE_TILE_REAL* row = src[r];
-        for (s = 0; s < kc; s++) dst[s * W + r] = row[s];
-    }
-    for (r = rows; r < W; r++)
-        for (s = 0; s < kc; s++) dst[s * W + r] = 0.0;
+    blade_tile_pack_scaled(src, rows, W, kc, NULL, dst);
 }
 
 /* The s loop: c[r][h] += A(r, s) * B(s, vector h) for s ascending. ap is the
@@ -56,7 +75,7 @@ BLADE_TILE_INLINE void blade_tri_kloop(size_t kc, const BLADE_TILE_REAL* ap, con
     size_t s, r, h;
     for (s = 0; s < kc; s++) {
         BLADE_TILE_VEC b[BLADE_TILE_NV];
-        for (h = 0; h < BLADE_TILE_NV; h++) memcpy(&b[h], bp + s * BLADE_TILE_NR + h * BLADE_TILE_VL, BLADE_TILE_VBYTES);
+        for (h = 0; h < BLADE_TILE_NV; h++) b[h] = blade_tile_load(bp + s * BLADE_TILE_NR + h * BLADE_TILE_VL);
         for (r = 0; r < BLADE_TILE_MR; r++) {
             const BLADE_TILE_REAL a = ap[s * BLADE_TILE_MR + r];
             const BLADE_TILE_VEC av = BLADE_TILE_SPLAT(a);
@@ -182,7 +201,7 @@ static inline BLADE_TILE_WIDE void blade_tri_block_##NAME##_##R##_##H(size_t kc,
     bp += h0 * BLADE_TILE_VL;                                                                                  \
     for (s = 0; s < kc; s++) {                                                                                 \
         BLADE_TILE_VEC b[H];                                                                                   \
-        for (h = 0; h < (H); h++) memcpy(&b[h], bp + s * BLADE_TILE_NR + h * BLADE_TILE_VL, BLADE_TILE_VBYTES); \
+        for (h = 0; h < (H); h++) b[h] = blade_tile_load(bp + s * BLADE_TILE_NR + h * BLADE_TILE_VL); \
         for (r = 0; r < (R); r++) {                                                                            \
             const BLADE_TILE_REAL a = ap[s * BLADE_TILE_MR + r];                                               \
             const BLADE_TILE_VEC av = BLADE_TILE_SPLAT(a);                                                     \
@@ -266,7 +285,7 @@ BLADE_TILE_INLINE void blade_tri_tile_full(size_t kc, const BLADE_TILE_REAL* ap,
     } else {
         for (r = 0; r < BLADE_TILE_MR; r++) {
             const BLADE_TILE_REAL* src = crow[r] + (d - r);
-            for (h = 0; h < BLADE_TILE_NV; h++) memcpy(&c[r][h], src + h * BLADE_TILE_VL, BLADE_TILE_VBYTES);
+            for (h = 0; h < BLADE_TILE_NV; h++) c[r][h] = blade_tile_load(src + h * BLADE_TILE_VL);
         }
     }
     blade_tri_kloop(kc, ap, bp, c);
@@ -274,7 +293,7 @@ BLADE_TILE_INLINE void blade_tri_tile_full(size_t kc, const BLADE_TILE_REAL* ap,
         for (r = 0; r < BLADE_TILE_MR; r++) for (h = 0; h < BLADE_TILE_NV; h++) c[r][h] = blade_tile_scalev(c[r][h], sk, sc);
     for (r = 0; r < BLADE_TILE_MR; r++) {
         BLADE_TILE_REAL* dst = crow[r] + (d - r);
-        for (h = 0; h < BLADE_TILE_NV; h++) memcpy(dst + h * BLADE_TILE_VL, &c[r][h], BLADE_TILE_VBYTES);
+        for (h = 0; h < BLADE_TILE_NV; h++) blade_tile_store(dst + h * BLADE_TILE_VL, c[r][h]);
     }
 }
 

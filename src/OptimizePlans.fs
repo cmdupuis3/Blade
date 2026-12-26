@@ -682,6 +682,11 @@ type JoinAggPlan = {
     /// The masks over J and the compounds over them that the filtered folds
     /// replace: never emitted (nothing else reads them; not printed).
     Elided: IRId list
+    /// The folds the counting pass at J's site feeds: (id, kernel, seed, type). Their
+    /// kernels are closed, pure and total (the hash join's census) and their
+    /// seeds literals, so running them there is unobservable; each keeps its
+    /// own site for the empty test. The other folds walk the probe again.
+    Shared: (IRId * IRExpr * IRExpr option * IRType) list
 }
 
 // ---- moved from OptimizeStreamGroup.fs -----------------------------------------

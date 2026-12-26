@@ -3350,46 +3350,37 @@ let private roundUpTo (width: int64) (n: int64) : int64 = (n + width - 1L) / wid
 /// the matmul emitter decides at compile time on the literal extents, and the
 /// header carries no runtime copy to drift from it.
 ///
-/// Float64: crossovers measured against the i-t-j loop. M below ~18 or K below
-/// ~16 wastes most of a 6 x 8 tile or pays a C load/store per few MACs, and
-/// under ~32K MACs packing does not amortize. Small N is fine (the loop is at
-/// its worst there).
-///
-/// Float32: a cost model in MACs. The loop runs twice as many lanes, so it is
-/// hard to beat on a short row; the tile pays 0.4 of a loop MAC per PADDED
-/// cell, 3.2 per packed cell, 2 per output cell and a fixed 800. Fitted to 301
-/// shapes (m 4..101, k 4..201, n 3..307; g++ 14, one thread, Emerald Rapids)
-/// under the 8 x 48 tile, the 6 x 16 tile and the 6 x 16 tile for znver3. Of
-/// the 157 shapes it takes, 8 run slower than 0.9 of the loop on one of them,
-/// the worst 0.71.
-let packedGemmWorth (elemStr: string) (m: int64) (k: int64) (n: int64) : bool =
-    if elemStr = "float" then
-        let mPad, nPad = roundUpTo 6L m, roundUpTo 16L n
-        5L * m * k * n > 2L * k * mPad * nPad + 16L * k * (mPad + nPad) + 10L * mPad * nPad + 4000L
-    else
-        m >= 18L && k >= 16L && m * n * k >= 32768L
+/// The tile has the extents in its type, reads A in place and packs B only from
+/// 24 rows on, so it beats the i-t-j loop almost from the start. Measured on 616
+/// shapes (m 3..24, k 2..24, n 1..33; g++ 14, one thread, Emerald Rapids) in
+/// Float64 under the AVX-512 tile, the 32-byte tile and the 32-byte tile for
+/// znver3, and in Float32 under AVX-512: of the 530 shapes the rule takes, 4 run
+/// slower than 0.9 of the loop on one of them (k = 2 each time), the geometric
+/// mean is 2.7 to 3.9 times faster. One row, or one column, is a product with a
+/// vector and stays with the loop.
+let packedGemmWorth (m: int64) (k: int64) (n: int64) : bool =
+    m >= 3L && n >= 2L && m * k * n >= 48L
 
 /// Is the same tile (`?gemm_nt`) worth it for gram(A, B) over two arrays, m
 /// rows by p rows over k samples? THE one statement of the rule, on the literal
-/// extents. A cost model in MACs, because the jam it replaces is much faster
-/// than matmul's loop: the tile pays for its PADDED cells, for packing both
-/// operands, for touching the output and a fixed cost. Fitted to 1001 shapes
-/// for Float64 (m 1..301, k 4..1001, p 2..303) and 560 for Float32, with g++
-/// 14 and one thread on Emerald Rapids, under all three tile texts: AVX-512,
-/// 32-byte, and 32-byte for x86-64-v3-class targets. Float64: of the 306
-/// shapes it takes, 5 run slower than 0.9 of the jam on one of them, the worst
-/// 0.72. Float32: 2 of 332, the worst 0.79. Below 6 rows, or 6 columns (4 for
-/// Float32), the tile is mostly padding.
+/// extents. A cost model in tenths of a MAC, because the jam it replaces is much
+/// faster than matmul's loop: the tile pays for packing B's transpose (padded
+/// to whole vectors), for touching the output and a fixed cost. Fitted to 560
+/// shapes (m 3..24, k 2..24, p 2..33) on the same four builds as
+/// `packedGemmWorth`, minding the worst of them: the worst shape taken runs at
+/// 0.6 of the jam in Float64 (32-byte tile, k = 4) and at 0.25 in Float32.
 let packedGramWorth (elemStr: string) (m: int64) (k: int64) (p: int64) : bool =
-    let mPad = roundUpTo 6L m
-    if elemStr = "float" then
-        let pPad = roundUpTo 16L p
-        m >= 6L && p >= 4L
-        && 10L * m * k * p > k * mPad * pPad + 15L * k * (mPad + pPad) + 20L * mPad * pPad + 15000L
-    else
-        let pPad = roundUpTo 8L p
-        m >= 6L && p >= 6L
-        && 5L * m * k * p > k * mPad * pPad + 10L * k * (mPad + pPad) + 10L * mPad * pPad + 5000L
+    let (pack, fixedCost, width) = if elemStr = "float" then (10L, 800L, 16L) else (8L, 200L, 8L)
+    let pPad = roundUpTo width p
+    m >= 3L && p >= 2L
+    && 10L * m * k * p > pack * k * pPad + 32L * m * pPad + fixedCost
+
+/// Does a two-operand contraction (`LinAlgPatterns.classifyContraction`) go to
+/// the register tile (`blade_pgemm::contract`): m broadcast rows, k summed terms,
+/// n columns stored side by side? It is matmul's product, or gram's when the
+/// vectorized operand is read by rows (`byRows`), and has that rule.
+let contractionWorth (elemStr: string) (byRows: bool) (m: int64) (k: int64) (n: int64) : bool =
+    if byRows then packedGramWorth elemStr m k n else packedGemmWorth m k n
 
 /// The tile's shape as `blade plan` states it: the C++ compiler's target
 /// decides (blade_tiles.h), so the emitter names both.

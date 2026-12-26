@@ -107,7 +107,7 @@ let storedArrayProof (modul: IRModule) : IRBinding -> Result<string * IRBinding 
     // streamed read and every other form are not proved stored. Returns how
     // the cells are stored and the chain (the named set first, the root
     // last).
-    // WALKER: whitelist -- storedArrayProof itself: admits literal, compute, compound, eager set op, call result, provider read, through earlier aliases; default Error = "not proved stored", every caller then declines
+    // WALKER: whitelist -- storedArrayProof itself: admits literal, compute, compound, eager set op, call result, matrix product, provider read, through earlier aliases; default Error = "not proved stored", every caller then declines
     let rec storageOf (seen: Set<IRId>) (b: IRBinding) : Result<string * IRBinding list, string> =
         let isVirtual =
             match stripUnits b.Type with
@@ -135,6 +135,7 @@ let storedArrayProof (modul: IRModule) : IRBinding -> Result<string * IRBinding 
         | IRCompute _ -> Ok ("a `|> compute`", [ b ])
         | IRMask _ | IRSort _ | IRUnique _ | IRIntersect _ | IRUnion _ -> Ok ("an eager set operation", [ b ])
         | IRApp _ -> Ok ("a call's array result", [ b ])
+        | IRGram _ | IRMatmul _ -> Ok ("a matrix product, computed at its site", [ b ])
         | _ -> Error $"`{b.Name}`'s value is not a form v1 proves stored (an array literal, `|> compute`, a compound, an eager set operation, a call's result or a provider read, through aliases)"
     storageOf Set.empty
 

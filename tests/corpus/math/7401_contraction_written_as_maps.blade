@@ -1,0 +1,51 @@
+// TEST: matrix products written as maps run on matmul's register tile
+// contraction v1, recognised by which index each subscript is and not by a spelling: a sum
+// over a range, `prodsum` of two rows, a fold of an elementwise product, rows as the
+// loop's own operands, a named row, a factor behind the sum, a batch of products, a
+// product with both operands transposed, Float32. All are the same arithmetic as the
+// python reference, integer-valued, so every pin is exact.
+type I = Idx<19>
+type T = Idx<23>
+type J = Idx<31>
+type G = Idx<5>
+let a: Array<Float64 like I, T> = method_for(range<I, T>) <@> lambda(i, t) -> Float64((3 * Int64(i) + 5 * Int64(t)) % 7) - 3.0 |> compute
+let b: Array<Float64 like T, J> = method_for(range<T, J>) <@> lambda(t, j) -> Float64((2 * Int64(t) + Int64(j)) % 9) - 4.0 |> compute
+let r: Array<Float64 like J, T> = method_for(range<J, T>) <@> lambda(j, t) -> Float64((2 * Int64(t) + Int64(j)) % 9) - 4.0 |> compute
+let u: Array<Float64 like G, I, T> = method_for(range<G, I, T>) <@> lambda(g, i, t) -> Float64((Int64(g) + 3 * Int64(i) + 5 * Int64(t)) % 7) - 3.0 |> compute
+let v: Array<Float64 like G, T, J> = method_for(range<G, T, J>) <@> lambda(g, t, j) -> Float64((2 * Int64(t) + Int64(j) + Int64(g)) % 9) - 4.0 |> compute
+
+function weighted(c: Array<Float64 like I, J>) -> Float64 =
+    reduce(method_for(range<I>) <@> lambda(i) -> reduce(method_for(range<J>) <@> lambda(j) -> c(i, j) * c(i, j) * Float64((Int64(i) * 3 + Int64(j)) % 5), (+)), (+))
+
+let c1 = method_for(range<I, J>) <@> lambda(i, j) -> reduce(method_for(range<T>) <@> lambda(t) -> a(i, t) * b(t, j), (+), 0.0) |> compute
+let s1 = weighted(c1)
+// EXPECT: s1 = 420385.0
+let c2 = method_for(range<I, J>) <@> lambda(i, j) -> prodsum(a(i), r(j)) |> compute
+let s2 = weighted(c2)
+// EXPECT: s2 = 420385.0
+let c3 = method_for(range<I, J>) <@> lambda(i, j) -> reduce(a(i) * r(j), (+)) |> compute
+let s3 = weighted(c3)
+// EXPECT: s3 = 420385.0
+let c4 = method_for(a, r) <@> lambda(x: Array<Float64 like T>, y: Array<Float64 like T>) -> prodsum(x, y) |> compute
+let s4 = weighted(c4)
+// EXPECT: s4 = 420385.0
+let c5 = method_for(range<I, J>) <@> lambda(i, j) -> {
+    let row = a(i)
+    reduce(method_for(range<T>) <@> lambda(t) -> b(t, j) * row(t), (+)) / 2.0
+} |> compute
+let s5 = weighted(c5)
+// EXPECT: s5 = 105096.25
+let c6 = method_for(range<G, I, J>) <@> lambda(g, i, j) -> reduce(method_for(range<T>) <@> lambda(t) -> u(g, i, t) * v(g, t, j), (+), 0.0) |> compute
+let s6 = reduce(method_for(range<G>) <@> lambda(g) -> weighted(c6(g)) * Float64(Int64(g) + 1), (+))
+// EXPECT: s6 = 6157014.0
+let c7 = method_for(range<J, I>) <@> lambda(j, i) -> reduce(method_for(range<T>) <@> lambda(t) -> a(i, t) * b(t, j), (+), 0.0) |> compute
+let e7 = c7(30, 18) + c7(4, 11) * 1000.0
+// EXPECT: e7 = -36038.0
+let c8 = method_for(range<T, T>) <@> lambda(p, q) -> reduce(method_for(range<I>) <@> lambda(i) -> a(i, p) * a(i, q), (+), 0.0) |> compute
+let e8 = c8(22, 3) + c8(7, 7) * 1000.0
+// EXPECT: e8 = 78963.0
+let af = Float32(a)
+let bf = Float32(b)
+let c9 = method_for(range<I, J>) <@> lambda(i, j) -> reduce(method_for(range<T>) <@> lambda(t) -> af(i, t) * bf(t, j), (+), Float32(0.0)) |> compute
+let s9 = weighted(Float64(c9))
+// EXPECT: s9 = 420385.0

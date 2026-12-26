@@ -4688,20 +4688,68 @@ and genEquiJoinBinding (ctx: CodeGenContext) (binding: IRBinding) (jp: Blade.Opt
         // (the membership builds' run-time switch) is not read here.
         // Emission-only (the exe cache keys on the text); the suite clears it.
         let verbose = Blade.Optimize.joinReportEnabled ()
+        // join-aggregate v1: the folds this pass feeds beside the count, each with
+        // its own accumulator (`<J>__f<k>`), in J's lex order.
+        let sharedFolds =
+            match Blade.OptimizeJoinAgg.JoinAggTable.tryJoin binding.Id with
+            | None -> []
+            | Some plan ->
+                plan.Shared |> List.mapi (fun k (id, kernel, seed, ty) ->
+                    let acc = $"{name}__f{k}"
+                    let t = irTypeToCpp ty
+                    let kCode, kw =
+                        match resolveCallable kernel with
+                        | Some kc -> genCallableWrapper ctx.VarNames acc kc
+                        | None -> [ $"#error \"join-aggregate: a fold kernel does not resolve (internal)\"" ], "0"
+                    let selCode, sel =
+                        match Map.tryFind id plan.Filtered |> Option.bind resolveCallable with
+                        | Some pc -> let (c, w) = genCallableWrapper ctx.VarNames $"{acc}__sel" pc in (c, Some w)
+                        | None -> ([], None)
+                    let decl =
+                        match seed with
+                        | Some s -> $"{t} {acc} = {exprToCpp ctx.VarNames s};"
+                        | None -> $"{t} {acc}{{}}; bool {acc}_first = true;"
+                    let step =
+                        match seed with
+                        | Some _ -> $"{acc} = {kw}({acc}, {name}__v);"
+                        | None -> $"if ({acc}_first) {{ {acc} = {name}__v; {acc}_first = false; }} else {acc} = {kw}({acc}, {name}__v);"
+                    (kCode @ selCode @ [ decl ], (match sel with Some w -> $"if ({w}({name}__v)) {{ {step} }}" | None -> step)))
         // D3 (ST15): the counting pass counts the matched pairs the residual
         // key kernel keeps (a plain `l == r` adds each bucket's length).
+        let feed (deep: string) =
+            if sharedFolds.IsEmpty then []
+            else
+                $"{deep}const {elemCpp} {name}__v = {wname}({name}__la[{name}__i], {name}__pay[{name}__t]);"
+                :: (sharedFolds |> List.map (fun (_, step) -> deep + step))
         let countLines =
             match keyTest with
             | None ->
                 [ $"{i1}const size_t {name}__len = (size_t)({name}__csr.off[{name}__b + 1] - {name}__csr.off[{name}__b]);"
                   $"{i1}if ({name}__len > {name}__cap - {name}__card) throw std::length_error(\"hash join `{name}`: the relation's cardinality exceeds the largest allocatable buffer\");"
                   $"{i1}{name}__card += {name}__len;" ]
+                @ (if sharedFolds.IsEmpty then []
+                   else
+                       [ $"{i1}const int64_t {name}__hi = {name}__csr.off[{name}__b + 1];"
+                         $"{i1}for (int64_t {name}__t = {name}__csr.off[{name}__b]; {name}__t < {name}__hi; {name}__t++) {{" ]
+                       @ feed (i1 + "    ") @ [ $"{i1}}}" ])
             | Some kw ->
                 [ $"{i1}for (int64_t {name}__t = {name}__csr.off[{name}__b]; {name}__t < {name}__csr.off[{name}__b + 1]; {name}__t++) {{"
                   $"{i1}    if (!{kw}({name}__lk[{name}__i], {name}__rk[{name}__csr.perm[{name}__t]])) continue;"
                   $"{i1}    if ({name}__card == {name}__cap) throw std::length_error(\"hash join `{name}`: the relation's cardinality exceeds the largest allocatable buffer\");"
-                  $"{i1}    {name}__card++;"
-                  $"{i1}}}" ]
+                  $"{i1}    {name}__card++;" ]
+                @ feed (i1 + "    ")
+                @ [ $"{i1}}}" ]
+        let everyFoldShared =
+            match Blade.OptimizeJoinAgg.JoinAggTable.tryJoin binding.Id with
+            | Some plan -> plan.Shared.Length = plan.Folds.Length
+            | None -> false
+        // the right payload in bucket order: the walk reads it straight through
+        let feedPrelude =
+            if sharedFolds.IsEmpty then []
+            else
+                [ $"{ind}auto* {name}__pay = new std::remove_cv_t<std::remove_pointer_t<decltype({name}__ra)>>[{name}__m > 0 ? {name}__m : 1];"
+                  $"{ind}for (size_t {name}__t = 0; {name}__t < {name}__m; {name}__t++) {name}__pay[{name}__t] = {name}__ra[{name}__csr.perm[{name}__t]];" ]
+                @ (sharedFolds |> List.collect fst |> List.map (fun l -> ind + l))
         let storeTest =
             match keyTest with
             | Some kw -> [ $"{i3}if (!{kw}({name}__lk[{name}__i], {name}__rk[{name}__csr.perm[{name}__t]])) continue;" ]
@@ -4712,7 +4760,7 @@ and genEquiJoinBinding (ctx: CodeGenContext) (binding: IRBinding) (jp: Blade.Opt
                 // never stored -- its folds walk the probe at their own sites, so the
                 // CSR stays alive (freed after the last fold) and J is the
                 // cardinality-only index over NO buffer (extents(J) reads it).
-                [ $"{ind}// join-aggregate v1: `{name}` is never stored -- each fold walks the probe at its own site (the CSR lives to the last fold)"
+                [ $"{ind}// join-aggregate v1: `{name}` is never stored -- the counting pass fed {sharedFolds.Length} of its folds, any other walks the probe at its own site"
                   $$"""{{ind}}std::array<size_t, 2> {{name}}_idx_extents = { {{name}}__n, {{name}}__m };"""
                   $"{ind}compound_index_t<2>* {name}_idx = new compound_index_t<2>(\"{name}_idx\", {name}_idx_extents, {name}__card, compound_index_t<2>::cardinality_only); // join-aggregate v1: no relation buffer"
                   $$"""{{ind}}nested_array_utilities::Compound<{{elemCpp}}, 2> {{name}} { nullptr, {{name}}_idx, 1 };""" ]
@@ -4759,19 +4807,22 @@ and genEquiJoinBinding (ctx: CodeGenContext) (binding: IRBinding) (jp: Blade.Opt
                 // CSR, built just above, is the only allocation before it). The
                 // probe stores exactly the counted cells.
                 $"{ind}const size_t {name}__cap = (size_t)PTRDIFF_MAX / sizeof({elemCpp}) - 1;"
-                $"{ind}size_t {name}__card = 0;"
-                $"{ind}for (size_t {name}__i = 0; {name}__i < {name}__n; {name}__i++) {{"
+                $"{ind}size_t {name}__card = 0;" ]
+            @ feedPrelude
+            @ [ $"{ind}for (size_t {name}__i = 0; {name}__i < {name}__n; {name}__i++) {{"
                 $"{i1}const int64_t {name}__b = blade_join_lookup_i64(&{name}__csr, {name}__lk[{name}__i]);"
                 $"{i1}if ({name}__b < 0) continue;" ]
             @ countLines
             @ [ $"{ind}}}" ]
+            @ (if sharedFolds.IsEmpty then [] else [ $"{ind}delete[] {name}__pay;" ])
+            @ (if everyFoldShared then [ $"{ind}blade_join_free_i64(&{name}__csr); // join-aggregate v1: this pass fed every fold of `{name}`" ] else [])
             @ (if verbose then [ $"{ind}blade_join_note_i64(&{name}__csr, \"{name}\", \"{jp.RightKeyName}\", (int64_t){name}__n, (int64_t){name}__card);" ] else [])
             @ relationLines
         (memberUsedCell ()).Value <- true
         jp.EmittedCpp.Value <- true
         if (Blade.OptimizeJoinAgg.JoinAggTable.tryJoin binding.Id).IsSome then
             recordCodegenDecision "join-aggregate" name Blade.Effects.Applied
-                [ "c++ lane: CSR + counting pass at J's site, no relation buffer; each fold walks the probe at its own site" ]
+                [ $"c++ lane: CSR + counting pass at J's site, no relation buffer; that pass feeds {sharedFolds.Length} fold(s), any other walks the probe at its own site" ]
             Some (lines, addVarName binding.Id name ctx)
         else
         recordCodegenDecision "compound" name Blade.Effects.Applied
@@ -4791,6 +4842,16 @@ and genEquiJoinBinding (ctx: CodeGenContext) (binding: IRBinding) (jp: Blade.Opt
 and genJoinAggFold (ctx: CodeGenContext) (binding: IRBinding) (plan: Blade.OptimizePlans.JoinAggPlan) (jid: IRId) (kernel: IRExpr) (seed: IRExpr option) : string list * CodeGenContext =
     let ind = indentStr ctx
     let name = bindingCppName binding
+    match plan.Shared |> List.tryFindIndex (fun (id, _, _, _) -> id = binding.Id), Map.tryFind jid ctx.VarNames with
+    | Some k, Some j ->
+        let empty = if Map.containsKey binding.Id plan.Filtered then $"{j}__f{k}_first" else $"{j}__card == 0"
+        recordCodegenDecision "join-aggregate" name Blade.Effects.Applied [ $"c++ lane: fed by the counting pass of `{j}`" ]
+        ([ $"{ind}// join-aggregate v1: `{name}` was folded over the unstored equijoin `{j}` by its counting pass (J's lex order, the serial chain)" ]
+         @ (if seed.IsSome then []
+            else [ $"{ind}if ({empty}) {{ blade_rt::panic(\"BL8003\", \"reduce: empty array, no reduction possible\", {declPanicArgs ()}); }}" ])
+         @ [ $"{ind}{irTypeToCpp binding.Type} {name} = {j}__f{k};" ],
+         addVarName binding.Id name ctx)
+    | _ ->
     match Blade.Optimize.EquiJoinTable.tryCompound jid, Map.tryFind jid ctx.VarNames, resolveCallable kernel with
     | Some jp, Some j, Some kc ->
         (match resolveCallable jp.PayloadKernel with
@@ -4802,7 +4863,7 @@ and genJoinAggFold (ctx: CodeGenContext) (binding: IRBinding) (plan: Blade.Optim
              let i1 = ind + "    "
              let i2 = i1 + "    "
              let i3 = i2 + "    "
-             let isLast = List.last plan.Folds = binding.Id
+             let isLast = (plan.Folds |> List.filter (fun id -> plan.Shared |> List.forall (fun (s, _, _, _) -> s <> id)) |> List.last) = binding.Id
              let pair = $"{pkw}({j}__la[{j}__i], {j}__ra[{j}__csr.perm[{j}__t]])"
              let residual =
                  match jp.Residual |> Option.bind resolveCallable with

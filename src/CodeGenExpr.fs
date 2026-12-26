@@ -6124,7 +6124,7 @@ and materializeGramForm (subst: SubstMap) (names: Map<IRId, string>) (varName: s
                                     ompThreadsSuppressedBlockMarker () + " "
                             recordCodegenDecision "microkernel" varName Blade.Effects.Applied
                                 [ $"packed gemm (blade_pgemm::{entry}, {(registerTileText outElemStr)})"; shapeText m k p ]
-                            Some [ $"{censusMarker}/* gram(A, B): packed native kernel (blade_packed_gemm.hpp) */ blade_pgemm::{entry}((size_t)({mExtent}), (size_t)({nExtent}), (size_t)({pExtent}), {lName}.data, {rName}.data, {varName}.data, {threadedArg});" ]
+                            Some [ $"{censusMarker}/* gram(A, B): packed native kernel (blade_packed_gemm.hpp) */ blade_pgemm::{entry}<{mExtent}, {nExtent}, {pExtent}>({lName}.data, {rName}.data, {varName}.data, {threadedArg});" ]
                         | Some m, Some k, Some p ->
                             declineTile "below the packed-gram crossover (packedGramWorth): the dense gram jam" (shapeText m k p)
                         | _ -> declineTile "non-literal extents: the dense gram jam" "non-literal extents"
@@ -6551,16 +6551,14 @@ and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
                       "        }"
                       "    }"
                       "}" ]
-                // PACKED KERNEL (cpp/blade_packed_gemm.hpp): B packed into
-                // NR-wide column panels, A into MR-tall row panels, an MR x NR
-                // register tile (6 x 8, Float32 6 x 16; 8 x 24 and 8 x 48 with AVX-512), K blocked by 256. Byte-identical to the loop
-                // above -- every cell still starts at `T()` and adds its
-                // products in ascending t, and the tile is written in vector
-                // extensions so contraction follows the SAME flag -- measured
-                // bitwise under both -ffp-contract=off and =fast. 2-3.9x
-                // single-threaded from ~30^3 up; below the `packedGemmWorth`
-                // crossover the loop wins
-                // and runs instead. The decision is made HERE, on
+                // REGISTER TILE (cpp/blade_packed_gemm.hpp): MR x NR (6 x 8, Float32
+                // 6 x 16; 8 x 24 and 8 x 48 with AVX-512), the extents in the call's
+                // type, K blocked by 256. Byte-identical to the loop above -- every
+                // cell still starts at `T()` and adds its products in ascending t,
+                // and the tile is written in vector extensions so contraction
+                // follows the SAME flag -- measured bitwise under -ffp-contract=off.
+                // Below the `packedGemmWorth` crossover the loop runs instead. The
+                // decision is made HERE, on
                 // literal extents: inferMatmul refuses operands whose extents
                 // are not static (BL5200), so a non-literal one cannot reach
                 // this arm today, and if one ever does it keeps the loop. The
@@ -6570,7 +6568,7 @@ and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
                 let tileOk = packedTileElem outElemStr && irTypeToCpp ra.ElemType = outElemStr
                 let entry = $"{(packedTileLetter outElemStr)}gemm_nn"
                 let pgemmCall =
-                    $"blade_pgemm::{entry}((size_t)({mExtent}), (size_t)({kExtent}), (size_t)({nExtent}), ({lName}).data, ({rName}).data, {varName}.data, {threadedArg});"
+                    $"blade_pgemm::{entry}<{mExtent}, {kExtent}, {nExtent}>(({lName}).data, ({rName}).data, {varName}.data, {threadedArg});"
                 let lit (s: string) = match System.Int64.TryParse s with | true, v -> Some v | _ -> None
                 match lit mExtent, lit kExtent, lit nExtent with
                 | Some m, Some k, Some n when not tileOk ->
@@ -6583,7 +6581,7 @@ and materializeMatmulForm (subst: SubstMap) (names: Map<IRId, string>) (varName:
                         (Blade.Effects.Declined "BLADE_GEMM_TILE=0/off: the i-t-j loop (A/B knob)")
                         [ "packed gemm"; $"M={m} K={k} N={n}" ]
                     itjLoop ()
-                | Some m, Some k, Some n when packedGemmWorth outElemStr m k n ->
+                | Some m, Some k, Some n when packedGemmWorth m k n ->
                     (packedGemmUsedCell ()).Value <- true
                     recordCodegenDecision "microkernel" varName Blade.Effects.Applied
                         [ $"packed gemm (blade_pgemm::{entry}, {(registerTileText outElemStr)})"; $"M={m} K={k} N={n}" ]

@@ -1,0 +1,17 @@
+let static m: Int64 = 301
+let static k: Int64 = 257
+let static n: Int64 = 303
+type M = Idx<m>
+type K = Idx<k>
+type N = Idx<n>
+function ga() -> Array<Float64 like M, K> = { method_for(range<M>, range<K>) <@> lambda(i, j) -> Float64((i * 7 + j * 13) % 101) / 101.0 |> compute }
+function gb() -> Array<Float64 like K, N> = { method_for(range<K>, range<N>) <@> lambda(i, j) -> Float64((i * 5 + j * 3) % 97) / 97.0 |> compute }
+function mm(a: Array<Float64 like M, K>, b: Array<Float64 like K, N>) -> Array<Float64 like M, N> = {
+    method_for(range<M>, range<N>) <@> lambda(i, j) -> reduce(method_for(range<K>) <@> lambda(t) -> a(i, t) * b(t, j), (+), 0.0) |> compute
+}
+let r = {
+    let a = ga()
+    let b = gb()
+    let c = mm(a, b)
+    prodsum(c(3), c(5)) + reduce(c(299), (+))
+}

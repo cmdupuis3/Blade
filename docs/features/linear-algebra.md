@@ -75,11 +75,11 @@ let (Q, R) = m.qr(W)
 You never call a library yourself. The compiler picks, and `blade plan` says what it picked:
 
 - **Blade's own tiles** compute several cells of the result at once, each still added first to last. They
-  are used for `gram(A, A)`, `gram(A, B)` and `matmul`, and for `method_for(X, X)` with a `comm` kernel
-  that is a row product, all in Float64 and Float32. They need no permission to reorder. On a CPU with
-  AVX-512 they use its wide vectors. Small sizes, and a `comm` nest over a few long rows, run a plainer
-  loop, because it is faster there. The LLVM back end has the tile for the Float64 `comm` nest only.
-  Current numbers are in `bench/results/stats.csv`.
+  are used for `gram(A, A)`, `gram(A, B)`, `matmul` and `m.mode_product`, for `method_for(X, X)` with a
+  `comm` kernel that is a row product, and for a product you write as a map, all in Float64 and Float32.
+  They need no permission to reorder. On a CPU with AVX-512 they use its wide vectors. The smallest sizes,
+  and a `comm` nest over a few long rows, run a plainer loop, because it is faster there. The LLVM back end
+  has the tile for the Float64 `comm` nest only. Current numbers are in `bench/results/stats.csv`.
 - **OpenBLAS or MKL** does the rest of `gram` and `matmul`, when it is installed.
 - **LAPACK** does solves and symmetric eigenvalues, when it is installed.
 
@@ -87,6 +87,31 @@ You never call a library yourself. The compiler picks, and `blade plan` says wha
 tiles; `--blas-prefer library` gives them to the library for one command, and `BLADE_BLAS_PREFER=library`
 for good. Large sizes can be a little faster that way, depending on the CPU.
 Results from a library agree to rounding, not to the bit.
+
+### A product written as a map
+
+A sum of products over one index is recognised by its subscripts, not by its spelling, and runs on the same
+tile as `matmul`:
+
+```blade
+type I = Idx<19>
+type T = Idx<23>
+type J = Idx<31>
+type G = Idx<5>
+let a: Array<Float64 like G, I, T> = method_for(range<G, I, T>) <@> lambda(g, i, t) -> Float64(i + t) |> compute
+let b: Array<Float64 like T, J> = method_for(range<T, J>) <@> lambda(t, j) -> Float64(t - j) |> compute
+let c = method_for(range<G, I, J>) <@> lambda(g, i, j) ->
+    reduce(method_for(range<T>) <@> lambda(t) -> a(g, i, t) * b(t, j), (+), 0.0) |> compute
+let one = c(0, 1, 2)
+// EXPECT: one = 3496.0
+```
+
+The other spellings are `prodsum(a(i), b(j))` over a range or over the rows of two arrays, and
+`reduce(a(i) * b(j), (+))`. The operands may be transposed, may have more axes, and one factor may stand
+behind the sum (`/ n`). `blade plan` lists each one under `contraction v1`. It stays a loop when an axis is
+read by anything but a whole index (`b(t + 1, j)`), when a length is not known at compile time, when the
+fold starts from a number other than zero, when both operands have the innermost output axis, and when one
+operand is a vector. Threads come from `where omp` on the map's kernel, as for any map.
 
 ## Not built
 

@@ -1,0 +1,26 @@
+// TEST: a packed symmetric matrix times a vector reads each stored cell once
+// contraction v1 on SymIdx<2, n> storage: y(i) = sum over j of S(i, j) * v(j), written as a map
+// over the range, at top level and in a function that takes the matrix, with the factors in
+// either order, transposed subscripts, an unseeded fold and a scale behind the sum. The nest
+// it replaces read every row's first half through the mirror, one cell at a time.
+// Integer-valued: every pin is exact (python reference).
+type N = Idx<37>
+type K = Idx<4>
+let x: Array<Float64 like N, K> = method_for(range<N, K>) <@> lambda(i, k) -> Float64((3 * Int64(i) + 5 * Int64(k)) % 7) - 3.0 |> compute
+let s = gram(x, x)
+let v: Array<Float64 like N> = method_for(range<N>) <@> lambda(i) -> Float64((Int64(i) * 5) % 11) - 5.0 |> compute
+function weighted(y: Array<Float64 like N>) -> Float64 = reduce(method_for(range<N>) <@> lambda(i) -> y(i) * Float64((Int64(i) * 3) % 7), (+))
+function apply(a: Array<Float64 like SymIdx<2, N>>, u: Array<Float64 like N>) -> Array<Float64 like N> =
+    method_for(range<N>) <@> lambda(i) -> reduce(method_for(range<N>) <@> lambda(j) -> u(j) * a(j, i), (+)) |> compute
+
+let y1 = method_for(range<N>) <@> lambda(i) -> reduce(method_for(range<N>) <@> lambda(j) -> s(i, j) * v(j), (+), 0.0) |> compute
+let r1 = weighted(y1)
+// EXPECT: r1 = -723.0
+let c1 = y1(36)
+// EXPECT: c1 = 4.0
+let y2 = apply(s, apply(s, v))
+let r2 = weighted(y2)
+// EXPECT: r2 = -213605.0
+let y3 = method_for(range<N>) <@> lambda(i) -> reduce(method_for(range<N>) <@> lambda(j) -> s(i, j) * v(j), (+), 0.0) / 4.0 |> compute
+let r3 = weighted(y3)
+// EXPECT: r3 = -180.75

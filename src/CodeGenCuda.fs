@@ -4520,7 +4520,7 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
         // a segment run loop owns the outer bounds: neither the BLAS
         // rewrite nor the flat collapse honours them
         match (if segmentRun.IsSome || tilePlan.IsSome then None
-               else tryGenLinAlgNest streamedMap info.ArrayTypes codeGen tempCtx.VarNames tempCtx.Indent) with
+               else tryGenLinAlgNest streamedMap info.ArrayTypes codeGen (match resolveKernel info.Kernel with Some rk -> rk.Callable.Body | None -> codeGen.KernelExpr) tempCtx.VarNames tempCtx.Indent) with
         | Some la -> la
         | None ->
         // Row folds / row-map contractions: after the BLAS matcher (a

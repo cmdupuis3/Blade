@@ -7787,7 +7787,7 @@ let private planCases () =
       // dense jam below it and under the switch.
       for (label, elem, m, k, p, knob, ok, what) in
           ([ ("plan_gram_pair_tile_applied", "Float64", 61, 257, 25, null, true, "dgemm_nt")
-             ("plan_gram_pair_tile_declined_small", "Float64", 5, 7, 6, null, false, "packed-gram crossover")
+             ("plan_gram_pair_tile_declined_small", "Float64", 5, 2, 6, null, false, "packed-gram crossover")
              ("plan_gram_pair_tile_float32", "Float32", 61, 257, 25, null, true, "sgemm_nt, 6x16 register tile")
              ("plan_gram_pair_tile_declined_knob", "Float64", 61, 257, 25, "0", false, "BLADE_GEMM_TILE=0") ]
            : (string * string * int * int * int * (string | null) * bool * string) list) do
@@ -7867,7 +7867,7 @@ let private planCases () =
       for (p, n) in [ (61, 401); (61, 600) ] do
           withGate "BLADE_ANTISYM_TILE" null (fun () ->
               planCase $"plan_antisym_tile_route_{p}x{n}" (planAntiSrc p n) "fold-form"
-                  (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential" d)
+                  (fun d -> applied d && evidenceMentioning "fold form: antisym tile blocked" d)
                   $"antisym tile at {p} x {n}")
       withGate "BLADE_ANTISYM_TILE" "4x4" (fun () ->
           planCase "plan_antisym_tile_paired_knob" (planAntiSrc 61 401) "fold-form"
@@ -7883,56 +7883,19 @@ let private planCases () =
               "BLADE_TILE_TUNE anti_kc=100 blocks the chain inside the tile visit"))
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" null (fun () ->
-          planCase "plan_antisym_tile_whole_chain_default" (planAntiSrc 61 401) "fold-form"
-              (fun d -> applied d && evidenceMentioning "fold form: antisym tile sequential (P pass, spill, Q pass), whole chain per tile" d
-                        && not (evidenceMentioning "sample blocks" d))
-              "unset: the whole chain in one block"))
-      // Row-panel groups (BLADE_TILE_TUNE anti_g): forced, and the default
-      // compile-time cache budget -- n = 401 fits 4 groups' A pairs plus the
+          planCase "plan_antisym_tile_blocked_default" (planAntiSrc 61 401) "fold-form"
+              (fun d -> applied d && evidenceMentioning "fold form: antisym tile blocked, 96 rows x 240 columns x 256 samples at a time" d
+                        && not (evidenceMentioning "row groups" d))
+              "unset: the blocked schedule"))
+      // Row-panel groups of the whole-chain visit (BLADE_TILE_TUNE anti_g): forced, and the
+      // compile-time cache budget (anti_g=0) -- n = 401 fits 4 groups' A pairs plus the
       // active B pair in 256 KiB, a long chain (n = 1201) does not fit 2.
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" "anti_g=2" (fun () ->
           planCase "plan_antisym_tile_row_groups_knob" (planAntiSrc 61 401) "fold-form"
               (fun d -> applied d && evidenceMentioning "whole chain per tile, row groups of 2 (BLADE_TILE_TUNE anti_g=2)" d)
               "BLADE_TILE_TUNE anti_g=2 names the row group"))
-      // The DEFAULT (unset) is PER REGIME (round 3, W2-0b, measured in the
-      // wave-1 harness A/B): a SERIAL tile keeps G = 1, the previous order; a
-      // TEAM-ELIGIBLE tile -- licence + thread emission + the driver's static
-      // work cap (p * p * n) >> 20 >= 2 -- takes the cache-budget groups. The
-      // cap is what the driver itself checks: 61 x 401 (cap 1) and 29 x 11
-      // (cap 0) never form a team, 193 x 401 (cap 14) and 61 x 1201 (cap 4)
-      // may. anti_g=0 / 1..8 force either regime's choice unconditionally.
-      let serialBy (why: string) = Blade.CodeGenExprSupport.antisymSerialDefaultNote why
-      let eligible (cap: int) = Blade.CodeGenExprSupport.antisymTeamEligibleNote (bigint cap)
       let seq6x8 = "fold form: antisym tile sequential (P pass, spill, Q pass), whole chain per tile, "
-      let antiDefault (name: string) (src: string) (threads: string | null) (rule: string) (want: Blade.Effects.Decision -> bool) (describe: string) =
-          withGate "BLADE_ANTISYM_TILE" null (fun () ->
-           withGate "BLADE_TILE_TUNE" null (fun () ->
-            withGate "BLADE_OMP_THREADS" threads (fun () -> planCase name src rule want describe)))
-      antiDefault "plan_antisym_tile_row_groups_default" (planAntiSrc 61 401) null "fold-form"
-          (fun d -> applied d && evidenceMentioning (seq6x8 + serialBy Blade.CodeGenExprSupport.antisymNoTeamRequested) d)
-          "unset, no omp licence (a serial tile in a threaded build): row groups of 1, the serial-tile default named"
-      antiDefault "plan_antisym_tile_row_groups_default_team_eligible" (planAntiOmpSrc 193 401) null "fold-form"
-          (fun d -> applied d && evidenceMentioning (seq6x8 + "row groups of 4 (cache budget 200 KiB of 256 KiB" + eligible 14 + ")") d)
-          "unset, licence, threads on, 193 x 401 (static cap 14): row groups of 4 by the cache budget, the team-eligible default named"
-      antiDefault "plan_antisym_tile_row_groups_default_team_eligible_micro_g4" (planAntiOmpSrc 193 401) null "microkernel"
-          (fun d -> applied d && evidenceMentioning "P=193 N=401 components=(0,1) KC=0 G=4" d)
-          "unset, team-eligible tile: the microkernel record carries G=4"
-      antiDefault "plan_antisym_tile_row_groups_default_team_eligible_long_chain" (planAntiOmpSrc 61 1201) null "fold-form"
-          (fun d -> applied d && evidenceMentioning ("row groups of 1 -- cache budget: B pair + 2 row panels = 376 KiB > 256 KiB" + eligible 4) d)
-          "unset, team-eligible tile (cap 4), n = 1201: the cache budget falls to 1, the regime named"
-      antiDefault "plan_antisym_tile_row_groups_default_cap_one_serial" (planAntiOmpSrc 61 401) null "fold-form"
-          (fun d -> applied d && evidenceMentioning (seq6x8 + serialBy (Blade.CodeGenExprSupport.antisymNoTeamByWorkCap 1I)) d)
-          "unset, licence, threads on, 61 x 401: static cap 1, so no team can form -- row groups of 1, the cause named"
-      antiDefault "plan_antisym_tile_row_groups_default_cap_one_micro_g1" (planAntiOmpSrc 61 401) null "microkernel"
-          (fun d -> applied d && evidenceMentioning "P=61 N=401 components=(0,1) KC=0 G=1" d)
-          "unset, cap-1 tile: the microkernel record carries G=1"
-      antiDefault "plan_antisym_tile_row_groups_default_cap_zero_serial" (planAntiOmpSrc 29 11) null "fold-form"
-          (fun d -> applied d && evidenceMentioning (serialBy (Blade.CodeGenExprSupport.antisymNoTeamByWorkCap 0I)) d)
-          "unset, licence, threads on, 29 x 11: static cap 0 -- row groups of 1"
-      antiDefault "plan_antisym_tile_row_groups_default_threads_suppressed" (planAntiOmpSrc 193 401) "1" "fold-form"
-          (fun d -> applied d && evidenceMentioning (seq6x8 + serialBy Blade.CodeGenExprSupport.antisymNoTeamRequested) d)
-          "unset, licence, BLADE_OMP_THREADS=1 (no team requested), 193 x 401: row groups of 1, the serial-tile default"
       withGate "BLADE_ANTISYM_TILE" null (fun () ->
        withGate "BLADE_TILE_TUNE" "anti_g=1" (fun () ->
         withGate "BLADE_OMP_THREADS" null (fun () ->
@@ -13870,14 +13833,21 @@ let private directRowsCases () : bool list =
         hasSubjects ds && ds |> List.forall (fun d -> d.Outcome = Blade.Effects.Declined "disabled by BLADE_DIRECT_ROWS")
         && cpp.Contains "pts.data[__i1 + __i0]") ]
 
-/// The mode-product destination form (mode-product-dest v1, BLADE_MODE_PRODUCT_DEST, PM31).
-let private modeProductDestCases () : bool list =
-    let src = try System.IO.File.ReadAllText "tests/corpus/math/101_mode_product_dest_chain.blade" with _ -> ""
-    [ withGate "BLADE_MODE_PRODUCT_DEST" "1" (fun () ->
-          planCase "decision_mode_product_dest_applied_opt_in" src "mode-product-dest"
-              (fun d -> applied d && evidenceMentioning "filled in place" d) "applied under BLADE_MODE_PRODUCT_DEST=1: each mode product fills its result in place")
-      planCase "decision_mode_product_dest_declined_default" src "mode-product-dest"
-          (fun d -> declinedMentioning "opt-in (BLADE_MODE_PRODUCT_DEST=1)" d) "declined by default: the opt-in arm measured slower" ]
+/// Contractions on the register tile (contraction v1): mode products, products written as maps, and the declines.
+let private contractionCases () : bool list =
+    let corpus (file: string) = try System.IO.File.ReadAllText ("tests/corpus/math/" + file) with _ -> ""
+    let modes = corpus "7400_contraction_mode_products.blade"
+    let maps = corpus "7401_contraction_written_as_maps.blade"
+    let declines = corpus "7402_contraction_declines.blade"
+    [ planCase "decision_contraction_mode_product" modes "contraction"
+          (fun d -> applied d && evidenceMentioning "batches=" d) "applied: a mode product over the middle axis is a batch of products"
+      planCase "decision_contraction_written_as_a_map" maps "contraction"
+          (fun d -> applied d && evidenceMentioning "register tile" d) "applied: a matrix product written as a map takes matmul's tile"
+      planCase "decision_contraction_declines_a_shared_innermost_axis" declines "contraction"
+          (fun d -> declinedMentioning "both operands have the innermost output axis" d) "declined: the sum is over an outer axis of both"
+      withGate "BLADE_GEMM_TILE" "0" (fun () ->
+          planCase "decision_contraction_knob_off" maps "contraction"
+              (fun d -> declinedMentioning "BLADE_GEMM_TILE" d) "declined: the tile's A/B knob") ]
 
 /// The assembly destination fill (assembly-dest v1, BLADE_ASSEMBLY_DEST, PM26):
 /// the corpus witnesses' emission and decisions.
@@ -14580,7 +14550,7 @@ let runOptimizeTests () =
           yield! groupViewCases ()
           yield! groupRowMapCases ()
           yield! assemblyDestCases ()
-          yield! modeProductDestCases ()
+          yield! contractionCases ()
           // Provider sink destination passing (PM45, round 4 wave 2).
           yield! providerSinkCases ()
           yield! sinkStreamCases ()

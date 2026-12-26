@@ -5550,29 +5550,31 @@ let internal tryGenRowContractionTile
             match lit mExtent, lit nExtent with
             | Some p, Some n when packedAntiWorth p n ->
                 (packedGemmUsedCell ()).Value <- true
-                let (variant, form) =
-                    match sched with
-                    | AntiPaired4x4 -> (1, "paired 4x4 (P and Q in one pass)")
-                    | _ -> (0, "sequential (P pass, spill, Q pass)")
+                // The BLOCKED schedule is the C++ lane's default. The two whole-chain
+                // visits stay for A/B: the paired one under BLADE_ANTISYM_TILE=4x4,
+                // the sequential one when BLADE_TILE_TUNE sets anti_g or anti_kc.
                 let kcMax = antisymKcMax ()
+                let blocked = sched <> AntiPaired4x4 && kcMax = 0L && tileTune "anti_g" -1L < 0L
+                let (variant, form) =
+                    if blocked then (2, "blocked")
+                    elif sched = AntiPaired4x4 then (1, "paired 4x4 (P and Q in one pass)")
+                    else (0, "sequential (P pass, spill, Q pass)")
                 let chainNote =
-                    if kcMax = 0L || kcMax >= n then "whole chain per tile"
+                    if blocked then "96 rows x 240 columns x 256 samples at a time: the P chains, then the Q chains, their exact partials in a local buffer"
+                    elif kcMax = 0L || kcMax >= n then "whole chain per tile"
                     else $"whole chain per tile in sample blocks of <= {kcMax}"
-                // Row-panel groups (BLADE_TILE_TUNE anti_g; unset = per
-                // regime: 1 for a serial tile, the cache budget for one
-                // ELIGIBLE for the driver's team -- `threaded` here plus the
-                // driver's static work cap, checked inside; 0 = the cache
-                // budget): the visiting order only, never a bit. The driver
-                // argument `threaded` itself is unchanged.
-                let (g, groupNote) = antisymRowGroup p n (variant = 1) threaded
+                // Row-panel groups of the whole-chain visits (`antisymRowGroup`): the
+                // visiting order only, never a bit.
+                let (g, groupNote) = if blocked then (1L, "") else antisymRowGroup p n (variant = 1) threaded
+                let groups = if blocked then "" else $", row groups of {g}"
                 recordCodegenDecision "microkernel" cName Blade.Effects.Applied
                     [ $"antisym tile (blade_pgemm::dantisym_tri, {form}, strict packed triangle)"
-                      $"P={p} N={n} components=({cx},{cy}) KC={kcMax} G={g}" ]
-                recordFoldForm cName $"antisym tile {form}, {chainNote}, {groupNote}{scaleNote sk}"
+                      $"P={p} N={n} components=({cx},{cy})" + (if blocked then "" else $" KC={kcMax} G={g}") ]
+                recordFoldForm cName ($"antisym tile {form}, {chainNote}" + (if blocked then "" else ", " + groupNote) + scaleNote sk)
                     "same-array anticomm row-contraction pair (two ascending chains per cell, one subtraction; no reorder licence used)"
                 Some [ String.replicate indent "    "
-                       + ompCensus "dantisym_tri row groups"
-                       + $"/* anticomm nest: antisym pair tile (blade_packed_gemm.hpp dantisym_tri, {form}), row groups of {g}, per cell the serial prodsum - prodsum */ blade_pgemm::dantisym_tri((size_t)({mExtent}), (size_t)({nExtent}), {aName}.data, (size_t){cx}, (size_t){cy}, nested_array_utilities::pool_base({cName}.data), {sk}, (double)({scTxt}), {threadedArg}, {variant}, 0, (size_t){kcMax}, (size_t){g});" ]
+                       + ompCensus (if blocked then "dantisym_tri row blocks" else "dantisym_tri row groups")
+                       + $"/* anticomm nest: antisym pair tile (blade_packed_gemm.hpp dantisym_tri, {form}){groups}, per cell the serial prodsum - prodsum */ blade_pgemm::dantisym_tri((size_t)({mExtent}), (size_t)({nExtent}), {aName}.data, (size_t){cx}, (size_t){cy}, nested_array_utilities::pool_base({cName}.data), {sk}, (double)({scTxt}), {threadedArg}, {variant}, 0, (size_t){kcMax}, (size_t){g});" ]
             | Some p, Some n ->
                 declineTile "below the antisym-tile crossover (p >= 24, n >= 8): the per-cell nest wins" $"P={p} N={n}"
             | _ -> declineTile "non-literal extents: the per-cell nest" "non-literal extents"
@@ -5599,6 +5601,138 @@ let internal tryGenRowContractionTile
     | _ -> None
 
 
+/// A two-operand contraction over literal extents (`LinAlgPatterns.classifyContraction`):
+/// ONE call of `blade_pgemm::contract`, the register tile of `matmul`, in place of
+/// the nest. This is what a matrix product, a batched one or a mode product is when
+/// it is written as a map.
+///
+/// The roles come from the subscripts. The operand that has the innermost output
+/// axis is vectorized over it (and over the axes before it that lie next to each
+/// other in that operand and in the output: `col`); the other operand is broadcast,
+/// and the output axes that only it has are the tile's rows; what is left, axes both
+/// have or axes `col` could not take, is a batch of products.
+///
+/// NO LICENCE NEEDED: a cell is one ascending chain from its seed, the written
+/// order. The default build's per-cell folds were reassociated ones, so its last
+/// bits move toward the repro build's.
+let internal tryGenContraction
+        (streamed: Map<string, ProviderReadSpec>)
+        (operandTypes: IRArrayType list)
+        (codeGen: LoopNestCodeGen)
+        (kernelBody: IRExpr)
+        (outerNames: Map<int, string>)
+        (indent: int) : string list option =
+    let decline (why: string) (evidence: string list) =
+        recordCodegenDecision "contraction" codeGen.OutputName (Blade.Effects.Declined why) evidence
+        None
+    match Blade.LinAlgPatterns.classifyContraction (Map.count streamed) operandTypes codeGen kernelBody with
+    | Error None -> None
+    | Error (Some why) -> decline (why + ": the loop nest") []
+    | Ok c ->
+    let nameMap = withCaptureNames EnclosingNamesWin codeGen.Captures outerNames
+    let resolve (o: Blade.LinAlgPatterns.ContractionOperand) =
+        match o.Source with
+        | Blade.LinAlgPatterns.FromNestArray n -> Some n
+        | Blade.LinAlgPatterns.FromKernelRef (IRVar (id, _)) when not (isDeferredCaptureMarker id) -> Map.tryFind id nameMap
+        | _ -> None
+    let scaleArgs =
+        let render (e: IRExpr) =
+            match e with
+            | IRVar (id, _) | IRUnaryOp (_, IRVar (id, _)) when not (Map.containsKey id nameMap) -> None
+            | _ -> Some (genKernelExprWithReynolds e codeGen.KernelParams false false nameMap Map.empty).CppExpr
+        match c.Scale with
+        | None -> Some (0, "0.0")
+        | Some (Blade.LinAlgPatterns.ScaleDiv d) -> render d |> Option.map (fun t -> (1, t))
+        | Some (Blade.LinAlgPatterns.ScaleMul s) -> render s |> Option.map (fun t -> (2, t))
+    if c.PackedMatvec then
+        let n = c.Terms
+        let elem = if c.Precision = Blade.LinAlgPatterns.PrecS then "float" else "double"
+        let shape = $"N={n}"
+        if not (gemmTileEnabled ()) then decline "BLADE_GEMM_TILE=0/off: the loop nest (A/B knob)" [ shape ]
+        elif n < 8L then decline "a packed matrix of fewer than 8 rows: the loop nest" [ shape ]
+        elif codeGen.OmpRequested && ompThreadEmissionEnabled () then decline "the packed matrix-vector product is serial and this map asks for threads: the loop nest" [ shape ]
+        else
+        match resolve c.Left, resolve c.Right, scaleArgs with
+        | Some sName, Some vName, Some (sk, scTxt) ->
+            (orbitScatterUsedCell ()).Value <- true
+            // Under the default licence each row's own part is a lane sum; without it
+            // every row is the written chain.
+            let lanes = fpReassocEnabled ()
+            let laneArg = if lanes then "true" else "false"
+            let pool m = $"nested_array_utilities::pool_base({m}.data)"
+            recordCodegenDecision "contraction" c.OutputName Blade.Effects.Applied
+                [ $"packed symmetric matrix `{sName}` times the vector `{vName}`: one pass over the stored triangle, each cell read once and used for its row and its column"
+                  shape ]
+            recordFoldForm c.OutputName (if lanes then "packed matvec, column terms in row order, then the row's own terms in lanes" else "packed matvec, one ascending chain per row")
+                (if lanes then "a licensed sum" else "no reorder licence used")
+            let seed = if c.SeedZero then "0.0" else "-0.0"
+            Some [ String.replicate indent "    "
+                   + (if codeGen.OmpRequested then $"/* {(ompSuppressedPhrase (ompThreadsSuppressedReason ()))} */ " else "")
+                   + $"/* contraction: packed symmetric matrix times vector */ blade_scatter::spmv<{laneArg}>({(pool sName)}, (size_t){n}, {(pool vName)}, {(pool c.OutputName)}, ({elem})({seed}), {sk}, ({elem})({scTxt}));" ]
+        | _ -> decline "an operand or the factor behind the sum has no name at this site: the loop nest" [ shape ]
+    else
+    let last = c.Levels.Length - 1
+    let has (o: Blade.LinAlgPatterns.ContractionOperand) k = List.contains (Blade.LinAlgPatterns.OutLevel k) o.Subs
+    match has c.Left last, has c.Right last with
+    | true, true -> decline "both operands have the innermost output axis: the loop nest runs along it" []
+    | inLeft, _ ->
+    let (v, u) = if inLeft then (c.Left, c.Right) else (c.Right, c.Left)
+    /// The stride, in cells, of the axis at position q.
+    let strideAt (exts: int64 list) q = exts |> List.skip (q + 1) |> List.fold (*) 1L
+    let strideOf (o: Blade.LinAlgPatterns.ContractionOperand) (s: Blade.LinAlgPatterns.ContractionSub) =
+        o.Subs |> List.tryFindIndex ((=) s) |> Option.map (strideAt o.Extents) |> Option.defaultValue 0L
+    let transV = List.last v.Subs = Blade.LinAlgPatterns.Summed
+    if not transV && List.last v.Subs <> Blade.LinAlgPatterns.OutLevel last then
+        decline "neither the innermost output axis nor the summed one is the last axis of the operand that has them: the loop nest" []
+    else
+    let rec firstCol k =
+        if transV || k = 0 || has u (k - 1) then k
+        else
+            match v.Subs |> List.tryFindIndex ((=) (Blade.LinAlgPatterns.OutLevel k)) with
+            | Some q when q > 0 && v.Subs[q - 1] = Blade.LinAlgPatterns.OutLevel (k - 1) -> firstCol (k - 1)
+            | _ -> k
+    let col = firstCol last
+    let (rows, batch) = [ 0 .. col - 1 ] |> List.partition (fun k -> has u k && not (has v k))
+    let product ks = ks |> List.fold (fun acc k -> acc * c.Levels[k]) 1L
+    let (m, n, batches) = (product rows, product [ col .. last ], product batch)
+    let elem = if c.Precision = Blade.LinAlgPatterns.PrecS then "float" else "double"
+    let shape = $"M={m} K={c.Terms} N={n}" + (if batches = 1L then "" else $" batches={batches}")
+    if rows.IsEmpty then decline "one operand is a vector: a matrix-vector product, the loop nest" [ shape ]
+    elif not (gemmTileEnabled ()) then decline "BLADE_GEMM_TILE=0/off: the loop nest (A/B knob)" [ shape ]
+    elif not (contractionWorth elem transV m c.Terms n) then decline "below the crossover (contractionWorth): the loop nest" [ shape ]
+    else
+    match resolve u, resolve v, scaleArgs with
+    | Some uName, Some vName, Some (sk, scTxt) ->
+        (packedGemmUsedCell ()).Value <- true
+        let axes ks =
+            match ks with
+            | [] -> "{{1, 0, 0, 0}}"
+            | _ ->
+                ks |> List.map (fun k ->
+                    let s = Blade.LinAlgPatterns.OutLevel k
+                    $"{{{c.Levels[k]}, {strideOf u s}, {strideOf v s}, {strideAt c.Levels k}}}")
+                |> String.concat ", " |> fun t -> "{" + t + "}"
+        let kv = if transV then strideOf v (Blade.LinAlgPatterns.OutLevel last) else strideOf v Blade.LinAlgPatterns.Summed
+        let threaded = codeGen.OmpRequested && ompThreadEmissionEnabled ()
+        let census =
+            if not codeGen.OmpRequested then ""
+            elif threaded then
+                recordOmpConstruct c.OutputName "omp parallel num_threads(T) inside the tile driver"
+                    "contraction: batches, or row panels of one product, split across the team; sums never"
+                ""
+            else $"/* {(ompSuppressedPhrase (ompThreadsSuppressedReason ()))} */ "
+        recordCodegenDecision "contraction" c.OutputName Blade.Effects.Applied
+            [ $"sum of products of two dense operands on the register tile ({(registerTileText elem)}): `{uName}` broadcast, `{vName}` along the innermost axis"
+              shape ]
+        let b (x: bool) = if x then "true" else "false"
+        let pool n = $"nested_array_utilities::pool_base({n}.data)"
+        recordFoldForm c.OutputName "contraction tile" "one ascending chain per cell; no reorder licence used"
+        Some [ String.replicate indent "    " + census
+               + $"/* contraction ({shape}): per cell the ascending sum */ blade_pgemm::contract<{m}, {c.Terms}, {n}, {b transV}, {b (not c.SeedZero)}, {elem}>("
+               + $"{(pool uName)}, {(pool vName)}, {(pool c.OutputName)}, {strideOf u Blade.LinAlgPatterns.Summed}, {kv}, {axes rows}, {axes batch}, {sk}, ({elem})({scTxt}), {b threaded});" ]
+    | _ -> decline "an operand or the factor behind the sum has no name at this site: the loop nest" [ shape ]
+
+
 /// The linear-algebra dispatch chain at the apply-combinator site: each
 /// recognised NEST shape in turn, falling through to the flat elementwise path
 /// (`tryGenFlatElementwiseNest`) and then `genLoopNestStreamed`, unchanged --
@@ -5615,6 +5749,7 @@ let tryGenLinAlgNest
         (streamed: Map<string, ProviderReadSpec>)
         (operandTypes: IRArrayType list)
         (codeGen: LoopNestCodeGen)
+        (kernelBody: IRExpr)
         (outerNames: Map<int, string>)
         (indent: int) : string list option =
     if ompTestModeEnabled () then None
@@ -5624,7 +5759,10 @@ let tryGenLinAlgNest
     | None ->
     match tryGenSyrkDispatch streamed operandTypes codeGen outerNames indent with
     | Some lines -> Some lines
-    | None -> tryGenRowContractionTile streamed operandTypes codeGen outerNames indent
+    | None ->
+    match tryGenRowContractionTile streamed operandTypes codeGen outerNames indent with
+    | Some lines -> Some lines
+    | None -> tryGenContraction streamed operandTypes codeGen kernelBody outerNames indent
 
 
 // Symmetry Vector Generation

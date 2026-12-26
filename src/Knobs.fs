@@ -378,10 +378,6 @@ let assemblyDest =
 let rowDest =
     gateOn "BLADE_ROW_DEST" []
         "Row destination: a recursion step's final map writes the trajectory row itself instead of a pool that is copied and freed."
-let modeProductDest =
-    gateOptIn "BLADE_MODE_PRODUCT_DEST"
-        [ mirror "1" "in place (`1` / `on`)"; v "0 / off" "the flat work array and its reshape" ]
-        "Opt-in: m.mode_product fills its rank-N result in place instead of a flat work array and its reshape."
 let haloCache =
     gateOn "BLADE_HALO_CACHE" [ mirror "stencil" "the certified stencil route only" ]
         "The halo chunk cache: each chunk of a streamed Zarr axis is fetched exactly once per evaluation on the certified routes."
@@ -746,7 +742,7 @@ let all : Knob list =
       decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps
       joinProducer; streamGroupFold; streamMaskReplay; sortTerminal; streamFoldFuse
       keyedProjection; transposeElide; callElide; recompute; recFront; recWindow; groupView
-      groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; modeProductDest; haloCache
+      groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; haloCache
       foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; gemmTile; syrkTile; antisymTile; simplexTile; tileTune
       orbitFold; domainDiagonal; foldLanes; shortFolds; directRows; stackCells; foldRowSlots; orbitScatter; orbitPull
       orbitActions; joinThreads; march; fpContract; vectorWidth; gccPermGuard; stdlib; printSelection; printForm; printBits
