@@ -196,20 +196,22 @@ let runOwnedMoveTests () : BlockResult =
         |> List.tryFind File.Exists
         |> Option.map (fun p -> let s = File.ReadAllText p in s.Substring(s.IndexOf '\n' + 1))
     let mutable stemN = 0
-    /// Emit (decisions captured), optionally compile and run.
-    let emit (src: string) : Result<string * Effects.Decision list, string> =
+    /// Emit (decisions captured); `uncalled`: with the functions nothing calls, which a build leaves out.
+    let emitWith (uncalled: bool) (src: string) : Result<string * Effects.Decision list, string> =
         try
             Effects.Decisions.start ()
             match lower src with
             | Error e -> ignore (Effects.Decisions.drain ()); Error ("lower: " + e)
             | Ok ir ->
                 stemN <- stemN + 1
-                let (cpp, _) = withUncalled (fun () -> CodeGen.genSelfContainedProgramFromIR ir $"om_{stemN}")
+                let text () = CodeGen.genSelfContainedProgramFromIR ir $"om_{stemN}"
+                let (cpp, _) = if uncalled then withUncalled text else text ()
                 CodeGen.takeUnhandledIRNodeDiagnostics () |> ignore
                 Ok (cpp.Replace("\r\n", "\n"), Effects.Decisions.drain ())
         with ex ->
             ignore (Effects.Decisions.drain ())
             Error ("codegen raised: " + ex.Message)
+    let emit = emitWith true
     // A build the block SKIPS (K17: by the failure's TYPE, at the Build boundary; the rules the block applied by
     // text before -- "Skipped", "sanitize", "vcvars", "memcheck"): not attempted, a missing memcheck toolchain, or
     // the SANITIZER toolchain rejecting a memcheck build (its own output names the sanitizer). Any other compile
@@ -418,7 +420,9 @@ let runOwnedMoveTests () : BlockResult =
      match corpusSrc "memfree/677_waiting_members_a_function_computes_are_freed.blade" with
      | None -> fail name "corpus file not found"
      | Some src ->
-        match emit src with
+        // (the program as it is built: a function that writes its small arrays into the caller's
+        // frame has a second body for it, and the first one, which nothing calls, copies too)
+        match emitWith false src with
         | Error e -> fail name e
         | Ok (cpp, _) ->
             // maps, beside, computed, twice and of_module name g or q nine times in all
