@@ -92,6 +92,8 @@ add("f4_sin", "f4", "sin(x * 6.0 + c)", "sinf(x[i]*6.0f+c)", "sin(x*6.0+c)", 10)
 add("f4_pow", "f4", "(x + 0.5) ^ (y + c)", "powf(x[i]+0.5f, y[i]+c)", "(x+0.5)**(y+c)", 15)
 # complex
 add("z_mul", "z16", "w * v + c", "w[i]*v[i] + c", "w*v + c", 1)
+add("z_norm", "z16", "w * conj(w) + c", "w[i]*conj(w[i]) + c", "w*conjg(w) + c", 1)
+add("z_conj", "z16", "w * conj(w)", "w[i]*conj(w[i])", "w*conjg(w)", 1)
 add("z_div", "z16", "(w + c) / (v + complex(1.0, 0.0))", "(w[i]+c)/(v[i]+1.0)", "(w+c)/(v+1d0)", 4)
 add("z_abs", "zf", "abs(w + c)", "cabs(w[i]+c)", "abs(w+c)", 4)
 add("z_exp", "z16", "exp(w + c)", "cexp(w[i]+c)", "exp(w+c)", 25)

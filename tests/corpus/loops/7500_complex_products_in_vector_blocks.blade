@@ -1,0 +1,34 @@
+// TEST: Complex Products In Vector Blocks
+// ============================================================================
+// A map over Complex128 products runs in blocks of 512 cells with the naive
+// product, and a block whose output holds a NaN runs again with the exact one,
+// which recovers infinities (rule `check-replay`, BLADE_CHECK_REPLAY). The pins
+// hold with the switch on or off. `z` is ordinary but for cell 600:
+// (inf, nan) * (1, 1) is (nan, nan) by the naive formula and an infinity by the
+// contract. `pick` hides its product under an `if`, so it keeps the exact loop.
+// The negated and conjugated operands go into the kernel, stored nowhere.
+// ============================================================================
+type I = Idx<1003>
+type V = Array<Complex128 like I>
+let inf = 1.0 / Float64(0.0)
+let z: V = method_for(range<I>) <@> lambda(i) -> (if Int64(i) == 600 then complex(inf, inf - inf) else complex(Float64(i) * 0.5, 1.0 - Float64(i))) |> compute
+let w: V = method_for(range<I>) <@> lambda(i) -> (if Int64(i) == 600 then complex(1.0, 1.0) else complex(2.0, Float64(i) * 0.25)) |> compute
+
+let p = z * w + complex(1.0, 0.0)
+let q = z * conj(z)
+let r = -z * w
+let s = -(z * w)
+let pick = method_for(zip(z, w)) <@> lambda(a, b) -> if real(a) > 1.0 then real(a * b) else 0.0 |> compute
+
+function finite(v: Float64) -> Bool = v - v == 0.0
+let cells = method_for([0, 1, 599, 600, 601, 1002]) <@> lambda(k) -> k |> compute
+let p_re = method_for(cells) <@> lambda(k) -> real(p((k : I))) |> compute
+let p_im = method_for(cells) <@> lambda(k) -> imag(p((k : I))) |> compute
+// EXPECT: p_re = [1.0, 2.0, 90150.5, inf, 90752.0, 251753.5]
+// EXPECT: p_im = [2.0, 0.125, 43654.125, inf, 43950.125, 123498.5]
+let q_re = method_for(cells) <@> lambda(k) -> real(q((k : I))) |> compute
+// EXPECT: q_re = [1.0, 0.25, 447304.25, inf, 450300.25, 1253002.0]
+let same = reduce(method_for(zip(r, s)) <@> lambda(a, b) -> if finite(real(a)) && real(a) != real(b) then 1 else 0, (+))
+// EXPECT: same = 0
+let picked = method_for(cells) <@> lambda(k) -> pick((k : I)) |> compute
+// EXPECT: picked = [0.0, 0.0, 90149.5, inf, 90751.0, 251752.5]

@@ -1623,6 +1623,38 @@ let private calleesCannotFail (body: IRExpr) : Result<unit, string> =
         | Ok (), Some c -> Blade.IRTotality.auditCallable resolve (fun _ -> None) (fun _ -> false) c [] |> Result.mapError (fun why -> $"`{c.Name}`: {why}")
         | Ok (), None -> Error "a call that cannot be followed") (Ok ())
 
+/// COMPLEX PRODUCTS (G1244). libgcc's Complex128 product recovers an infinity where both parts of the naive product
+/// come out NaN, behind a branch and a call, so a loop over one stays scalar. The naive product differs in those cells
+/// alone. When every such NaN is sure to reach the cell the map stores, the block runs with naive products, its OUTPUT is
+/// searched for a NaN, and the block runs again as written if it holds one. True where the kernel is a tree of `+`, `-`,
+/// `*`, negation, conj and the two parts over its products: each gives NaN for a (NaN, NaN) operand. An `if`, a
+/// comparison, a quotient of complex numbers or abs can lose it. A subtree without such a product is a leaf, whatever it is.
+// WALKER: whitelist -- the operations that hand a (NaN, NaN) on; default "no product below", safe because any other node over a product declines
+let rec private nanReachesOutput (e: IRExpr) : bool =
+    StackGuard.check "complex products of a kernel" Blade.Ast.noSpan
+    let elemOf (x: IRExpr) = try scalarElemOf (typeOf x) with ex when not (Blade.Failure.mustSurface ex) -> None
+    // (a call's own body keeps the exact product: only what this kernel's text spells is swapped)
+    let holdsProduct (x: IRExpr) = x |> existsIRExpr (function IRBinOp (_, IRMul, _, _, _) as m -> elemOf m = Some ETComplex128 | _ -> false)
+    let doubles (x: IRExpr) = match elemOf x with Some (ETFloat64 | ETComplex128) -> true | _ -> false
+    not (holdsProduct e)
+    || (match e with
+        | IRBinOp (_, (IRAdd | IRSub | IRMul), a, b, _) -> doubles e && nanReachesOutput a && nanReachesOutput b
+        // by a real number, componentwise
+        | IRBinOp (_, IRDiv, a, b, _) -> doubles e && nanReachesOutput a && elemOf b = Some ETFloat64 && not (holdsProduct b)
+        | IRUnaryOp ((IRNeg | IRConj | IRReal | IRImag), a) -> nanReachesOutput a
+        // a product bound to a name has to be read by the operations above on the way to the value
+        | IRLet (id, value, body) -> nanReachesOutput value && nanReachesOutput body && (not (holdsProduct value) || handsOn id body)
+        | _ -> false)
+/// Does the value of `e` hold a NaN whenever the variable `id` does?
+// WALKER: whitelist -- as nanReachesOutput; default false = "may lose it"
+and private handsOn (id: IRId) (e: IRExpr) : bool =
+    match e with
+    | IRVar (v, _) -> v = id
+    | IRBinOp (_, (IRAdd | IRSub | IRMul), a, b, _) -> handsOn id a || handsOn id b
+    | IRUnaryOp ((IRNeg | IRConj), a) -> handsOn id a
+    | IRLet (_, _, body) -> handsOn id body
+    | _ -> false
+
 /// The loop `for (index = 0; index < bound; index++) { body }` of a map into
 /// the fresh array `output`, as replayed blocks; None: it stays as written.
 /// `threaded`: the blocks are shared out to a team.
@@ -1630,6 +1662,12 @@ let replayedLoop (output: string) (kernel: IRExpr) (lanes: int option) (threaded
     let text = String.concat "\n" body
     let quiet =
         quietTwins |> List.fold (fun (t: string) name -> t.Replace ($"blade_rt::{name}(", $"blade_quiet::{name}(__bad, ")) text
+    // complex products: no flag in the loop, a search of what it stored
+    let product, naive = "blade_arith::c128_mul(", "blade_quiet::c128_mul("
+    let complexProducts = text.Contains product
+    let quiet = quiet.Replace (product, naive)
+    let lastLine = body |> List.filter (fun l -> l.Trim() <> "") |> List.tryLast |> Option.defaultValue ""
+    let stored = System.Text.RegularExpressions.Regex.Match(lastLine, "^\\s*(\\w+)\\[" + index + "\\] = ")
     if quiet = text then None
     else
         let verdict =
@@ -1638,11 +1676,14 @@ let replayedLoop (output: string) (kernel: IRExpr) (lanes: int option) (threaded
             elif quiet.Contains "for (" || kernelBodyContainsInnerLoop kernel then Error "the body holds a loop of its own"
             elif exprMayWrite kernel then Error "the kernel may write"
             elif (memoHotBody text).IsSome then Error "the body fills a private memo slot"
+            elif complexProducts && not stored.Success then Error "a complex product whose cell the loop does not store by its own counter"
+            elif complexProducts && not (nanReachesOutput kernel) then Error "a complex product whose NaN may not reach the output (it stands under an `if`, a comparison, a quotient or a call)"
             else calleesCannotFail kernel
         if Blade.Effects.Decisions.active () then
             let outcome, evidence =
                 match verdict with
-                | Ok () -> Blade.Effects.Applied, [ $"blocks of {replayBlockCells} cells in vectors with a failure flag; a flagged block runs again as written" ]
+                | Ok () -> Blade.Effects.Applied, [ (if complexProducts then $"blocks of {replayBlockCells} cells in vectors, complex products without the recovery of infinities; a block whose output holds a NaN runs again as written"
+                                                               else $"blocks of {replayBlockCells} cells in vectors with a failure flag; a flagged block runs again as written") ]
                 | Error why -> Blade.Effects.Declined why, []
             Blade.Effects.Decisions.record
                 { Rule = "check-replay"; Version = 1; Span = Blade.Ast.noSpan; Subject = output; Outcome = outcome; Evidence = evidence }
@@ -1663,8 +1704,9 @@ let replayedLoop (output: string) (kernel: IRExpr) (lanes: int option) (threaded
                     i1 + quietPragma
                     i1 + header ]
                 @ shifted quiet
-                @ [ i1 + "}"
-                    i1 + "if (BLADE_UNLIKELY(__bad != 0)) {"
+                @ [ i1 + "}" ]
+                @ (if complexProducts then [ i1 + $"__bad |= blade_quiet::holds_nan({stored.Groups[1].Value} + __qb, __qe - __qb);" ] else [])
+                @ [ i1 + "if (BLADE_UNLIKELY(__bad != 0)) {"
                     i1 + header ]
                 @ shifted text
                 @ [ i1 + "}"

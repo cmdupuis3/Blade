@@ -226,6 +226,9 @@ namespace blade_arith {
     const float ac = a * c, bd = b * d, ad = a * d, bc = b * c;
     return std::complex<float>(ac - bd, ad + bc);
   }
+  // Complex128: libgcc's product (__muldc3), with its Annex-G recovery of infinities. blade_quiet::c128_mul is the
+  // product without the recovery, which a loop can vectorize.
+  inline std::complex<double> c128_mul(std::complex<double> x, std::complex<double> y) { return x * y; }
   inline std::complex<float> c64_div(std::complex<float> x, std::complex<float> y) {
     const float a = x.real(), b = x.imag(), c = y.real(), d = y.imag();
     if (std::fabs(c) >= std::fabs(d)) {
@@ -1180,6 +1183,32 @@ namespace blade_quiet {
     const uint64_t q = static_cast<uint64_t>(idiv64(bad, a, b));
     return static_cast<int64_t>(static_cast<uint64_t>(a) - q * static_cast<uint64_t>(b));
   }
+  // The Complex128 product without libgcc's recovery. The two differ only where both parts come out NaN, so it needs no
+  // flag of its own: a flag in the loop costs what it saves. Where every such NaN reaches the output
+  // (CodeGenLoopNest.nanReachesOutput), the block's output is searched for one when the loop is done.
+  inline std::complex<double> c128_mul(std::complex<double> x, std::complex<double> y) {
+    return std::complex<double>(x.real() * y.real() - x.imag() * y.imag(), x.real() * y.imag() + x.imag() * y.real());
+  }
+  // (with AVX2 by hand, two vectors to a comparison: a search of a block that holds none is all a map pays for this)
+  inline int64_t holds_nan(const double* p, size_t n) {
+    int64_t found = 0;
+    size_t i = 0;
+#if defined(__GNUC__) && defined(__AVX2__) && !defined(__CUDACC__)
+    typedef double V __attribute__((vector_size(32)));
+    typedef double U __attribute__((vector_size(32), aligned(8), may_alias));
+    typedef long long M __attribute__((vector_size(32)));
+    M a = {0, 0, 0, 0}, b = {0, 0, 0, 0};
+    for (; i + 16 <= n; i += 16) {
+      a |= (M)__builtin_ia32_cmppd256((V)*(const U*)(p + i), (V)*(const U*)(p + i + 4), 3);
+      b |= (M)__builtin_ia32_cmppd256((V)*(const U*)(p + i + 8), (V)*(const U*)(p + i + 12), 3);
+    }
+    a |= b;
+    found = a[0] | a[1] | a[2] | a[3];
+#endif
+    for (; i < n; i++) found |= static_cast<int64_t>(p[i] != p[i]);
+    return found;
+  }
+  inline int64_t holds_nan(const std::complex<double>* p, size_t n) { return holds_nan(reinterpret_cast<const double*>(p), 2 * n); }
 }
 #define BLADE_FRAME(fn, file, line) blade_rt::Scope __blade_frame_(fn, file, line)
 #else

@@ -3737,6 +3737,9 @@ let lowerArrayBinOpsModule (modul: IRModule) (builder: IRBuilder) (programFuncs:
 // the rewrite is bitwise and carries no licence; `BLADE_FUSION=0|off` is the
 // A/B escape hatch (read per call, like every other environment gate).
 //
+// A whole-array negation or conjugation is spliced the same way, as a map of
+// one operand: `-x * y`, `z * conj(z)`, `-(a * b)`.
+//
 // It fires only on the plainest shapes, at any rank, and declines everything
 // else unchanged: dense IxKPlain/SymNone records only, kernels with no
 // comm/anticomm groups and no omp/cuda/mpi strategy, no Reynolds, rank-0
@@ -4006,6 +4009,37 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
         | Some hk when not (pureBody Set.empty hk.Body) ->
             Error "the host kernel body is not repeatable (it assigns, emits output, or calls something whose effects are unknown)"
         | Some hk ->
+        // A whole-array negation or conjugation of an operand (`-x * 2.0`, `z * conj(z)`) goes into the kernel: the
+        // operand is then the array itself, or the map under it, which the splice below takes. As written it is an
+        // array of its own, stored before the map runs. The same cells, each negated or conjugated where it is read.
+        let peelOf (a: IRExpr) =
+            match a with
+            | IRArrayNegate x -> Some (IRNeg, x)
+            | IRArrayConjugate x -> Some (IRConj, x)
+            | _ -> None
+        let mutable peeled = 0
+        let (hostArrays, peeledBody) =
+            List.zip host.Arrays hk.Params
+            |> List.mapFold (fun (body: IRExpr) (a, p: IRParam) ->
+                // WALKER: spine -- the negations and conjugations around one operand, outermost first; default (ops, a) = "the operand", safe because it is kept as it stands
+                let rec strip ops a =
+                    match peelOf a with
+                    | Some (op, x) -> strip (op :: ops) x
+                    | None -> (ops, a)
+                match strip [] a with
+                | [], _ -> (a, body)
+                | _ when capturedThrough p.VarId body || occurrences p.VarId body = 0 -> (a, body)
+                | ops, x ->
+                    peeled <- peeled + ops.Length
+                    let cell = ops |> List.fold (fun e op -> IRUnaryOp (op, e)) (IRVar (p.VarId, p.Type))
+                    let body' =
+                        if occurrences p.VarId body > 1 then
+                            let nid = builder.FreshId()
+                            IRLet (nid, cell, substVar p.VarId (IRVar (nid, p.Type)) body)
+                        else substVar p.VarId cell body
+                    (x, body')) hk.Body
+        let host = { host with Arrays = hostArrays }
+        let hk = { hk with Body = peeledBody }
         let mutable declineWhy = "no operand is a `compute`d inner map"
         let innerEligible (inner: ApplyInfo) : IRCallable option =
             if not (plainInfo inner || (alone && tilePlainInfoShape inner)) then
@@ -4025,7 +4059,7 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
                 declineWhy <- "an inner kernel is not a resolvable callable"
                 None
         let mutable total = host.Arrays.Length
-        let mutable fusedAny = false
+        let mutable fusedAny = peeled > 0
         let mutable body = hk.Body
         let mutable sharedFromInner : IRIndexType list = []
         let capts = System.Collections.Generic.List<CaptureInfo>()
@@ -4190,14 +4224,33 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
                  let inner =
                      info.Arrays |> List.filter (function IRCompute (IRApplyCombinator _) -> true | _ -> false)
                                  |> List.length
+                 let signs = info.Arrays |> List.filter (function IRArrayNegate _ | IRArrayConjugate _ -> true | _ -> false) |> List.length
                  record info Blade.Effects.Applied
-                     [ $"{inner} inner map(s) spliced into the host kernel; {info.Arrays.Length} -> {fused.Arrays.Length} operand(s), one nest"
-                       "host and inner kernels are plain repeatable scalar kernels"
-                       (if fused.IsCoIteration then "shared index records inherited" else "single-operand map") ]
+                     ([ $"{inner} inner map(s) spliced into the host kernel; {info.Arrays.Length} -> {fused.Arrays.Length} operand(s), one nest"
+                        "host and inner kernels are plain repeatable scalar kernels"
+                        (if fused.IsCoIteration then "shared index records inherited" else "single-operand map") ]
+                      @ (if signs = 0 then [] else [ $"{signs} operand(s) negated or conjugated in the kernel, not stored first" ]))
                  IRApplyCombinator fused
              | Error why ->
                  if hasInnerCompute info then record info (Blade.Effects.Declined why) []
                  e)
+        // `-(a * b)`: the map's own kernel negates (or conjugates) its result.
+        | IRArrayNegate (IRCompute (IRApplyCombinator info)) | IRArrayConjugate (IRCompute (IRApplyCombinator info)) when plainInfo info ->
+            (match kernelOf info with
+             | Some k when plainKernel k info.Arrays.Length && pureBody Set.empty k.Body ->
+                 let op = match e with IRArrayNegate _ -> IRNeg | _ -> IRConj
+                 let ps, body = freshen k
+                 let lam =
+                     { mkLambdaCallable builder ps (IRUnaryOp (op, body)) k.RetType k.Captures
+                                        false [] [] false false 256 false
+                         with SourceName = k.SourceName }
+                 newLambdas.Add lam
+                 callables[lam.Id] <- lam
+                 resolver[lam.Id] <- lam
+                 let kernel = IRVar (lam.Id, IRTArrow (ps |> List.map (fun p -> SVal p.Type), k.RetType, None))
+                 let loop = match info.Loop with IRObjectFor o -> IRObjectFor { o with Kernel = kernel } | other -> other
+                 IRCompute (IRApplyCombinator { info with Kernel = kernel; Loop = loop })
+             | _ -> e)
         | _ -> e
     let rewriteExpr expr = mapIRExpr rewrite expr
     let newFunctions =

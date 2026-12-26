@@ -434,6 +434,10 @@ let emitBinOpWithComplexCoercion
             | ETComplex64, (IRMul | IRDiv) when isComplexElem le && isComplexElem re && not (inCudaDeviceDialect ()) ->
                 let fn = if op = IRMul then "c64_mul" else "c64_div"
                 $"blade_arith::{fn}({lC}, {rC})"
+            // A Complex128 product under a name: `x * y` itself, NaN recovery included, and
+            // the spelling a replayed block swaps for the naive product (replayedLoop).
+            | ETComplex128, IRMul when isComplexElem le && isComplexElem re && not (inCudaDeviceDialect ()) ->
+                $"blade_arith::c128_mul({lC}, {rC})"
             | ETComplex64, IRDiv when isComplexElem re && not (inCudaDeviceDialect ()) ->
                 $"blade_arith::c64_div(std::complex<float>({lC}), {rC})"
             | _ -> $"({lC} {(binToCpp op)} {rC})"
