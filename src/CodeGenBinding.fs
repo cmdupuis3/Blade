@@ -12591,7 +12591,7 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                     | Some p when p.Taken.Value -> (accCode, accCtx)   // row-dest: the step wrote the row
                     | _ ->
                     let rowDest = Blade.OptimizeRowDest.RowDestTable.trySlice id
-                    rowDest |> Option.iter (fun p -> p.Taken.Value <- not p.Second)
+                    rowDest |> Option.iter (fun p -> p.Taken.Value <- not p.Second && not p.Inline)
                     let tempBinding = {
                         Id = id; Name = tempName; Type = inferExprType value
                         Value = value; IsConst = true; IsMutable = false
@@ -12611,6 +12611,11 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                         | Some p when p.Second ->
                             let row = exprToCpp accCtx.VarNames p.Row
                             let (code, matched) = Blade.CodeGenSmallStorage.callInto tempName (rowDestElem p) p.Cells $"({row}).data" code
+                            p.Taken.Value <- matched
+                            code
+                        | Some p when p.Inline ->
+                            let row = exprToCpp accCtx.VarNames p.Row
+                            let (code, matched) = declareInRow code tempName $"({row}).data"
                             p.Taken.Value <- matched
                             code
                         | _ -> code
@@ -12772,7 +12777,7 @@ and genFrontBandPipeline (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
                         tileLets |> List.fold (fun (acc, accCtx) (id,value) ->
                             setAllocOwner (Some id)
                             let tempName = localVarName id
-                            let rowDest = Blade.OptimizeRowDest.RowDestTable.trySlice id |> Option.filter (fun p -> not p.Second)
+                            let rowDest = Blade.OptimizeRowDest.RowDestTable.trySlice id |> Option.filter (fun p -> not p.Second && not p.Inline)
                             rowDest |> Option.iter (fun p -> p.Taken.Value <- true)
                             let temp = { Id = id; Name = tempName; Type = inferExprType value
                                          Value = value; IsConst = true; IsMutable = false }

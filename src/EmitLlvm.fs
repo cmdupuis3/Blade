@@ -1334,6 +1334,9 @@ and private CtxModule =
       /// closure (by reference): what a fold over it hands domainFoldOrder, the
       /// order decision the C++ lane and `blade plan` share.
       DomainMapBodies: Dictionary<obj, IRExpr>
+      /// A dense map whose innermost loop is cut at its wraps (OptimizeWrapSplit), keyed by its AVirt producer
+      /// closure (by reference): the pieces of that loop, and the cell the closure takes a piece's kernel from.
+      WrapSplits: Dictionary<obj, Blade.OptimizeWrapSplit.SplitPiece list * IRExpr option ref>
       /// Callable id -> the module bindings it can read, transitively
       /// (computeModuleReads). Consulted at a call site -- everything the
       /// callee reads must already be published -- and at a function's entry,
@@ -1729,6 +1732,7 @@ let private newCtx (callables: Map<IRId, IRCallable>) (facts: ModuleFacts) (move
             BindingValues = Map.empty
             DeferredLetValues = Dictionary()
             DomainMapBodies = Dictionary(HashIdentity.Reference)
+            WrapSplits = Dictionary(HashIdentity.Reference)
             ModuleReads = Dictionary()
             PublishWanted = HashSet()
             Published = Dictionary()
@@ -2996,9 +3000,9 @@ let private withStableArrays<'T> (c: Ctx) (what: string) (body: unit -> 'T) : 'T
 /// mem2reg turns it back into the induction variable it is. `body` may emit
 /// its own control flow: the increment lands in whatever block is current
 /// when it returns, and terminates it.
-let private emitCountedLoopTo (c: Ctx) (bound: string) (body: string -> unit) : unit =
+let private emitCountedLoopFrom (c: Ctx) (start: int64) (bound: string) (body: string -> unit) : unit =
     let iv = allocaOf c "i64"
-    ln c ($"store i64 0, ptr {iv}")
+    ln c ($"store i64 {start}, ptr {iv}")
     let lCond = freshLbl c "loop.cond"
     let lBody = freshLbl c "loop.body"
     let lEnd = freshLbl c "loop.end"
@@ -3032,6 +3036,8 @@ let private emitCountedLoopTo (c: Ctx) (bound: string) (body: string -> unit) : 
     ln c ($"store i64 {i3}, ptr {iv}")
     ln c (sprintf "br label %%%s" lCond)
     lbl c lEnd
+
+let private emitCountedLoopTo (c: Ctx) (bound: string) (body: string -> unit) : unit = emitCountedLoopFrom c 0L bound body
 
 /// The literal-trip-count form. Every rectangular loop in this file is one of
 /// these, which is what "static extents only" buys: the trip count is a
@@ -8679,9 +8685,19 @@ and private emitArrayLit (c: Ctx) (elems: IRExpr list) (arrType: IRArrayType) : 
 /// The unchanged dense fill, shared by fresh materialization and an A03
 /// return whose existing owned backing has passed the realization checks.
 and private fillDensePool (c: Ctx) (ptr: string) (a: ArrVal) : ArrVal =
-    emitNest c a.Extents (fun idxs ->
+    let cell (idxs: Val list) =
         let v = coerce c a.Elem (readCell c a idxs)
-        storeCell c a.Elem (gepCell c a.Elem ptr (storageOffset c a.Groups idxs)) v)
+        storeCell c a.Elem (gepCell c a.Elem ptr (storageOffset c a.Groups idxs)) v
+    (match a.Src with
+     | AVirt f when c.Mod.WrapSplits.ContainsKey (Blade.Nullness.boxed f) ->
+        // one innermost loop a piece, in order; a piece without a kernel of its own runs the one written
+        let (pieces, kernel) = c.Mod.WrapSplits[Blade.Nullness.boxed f]
+        emitNest c (List.take (a.Extents.Length - 1) a.Extents) (fun outer ->
+            for p in pieces do
+                kernel.Value <- p.Body
+                emitCountedLoopFrom c p.Lo (string p.Hi) (fun i -> cell (outer @ [ { Reg = i; Ty = ScI64 } ]))
+            kernel.Value <- None)
+     | _ -> emitNest c a.Extents cell)
     { a with Src = APool ptr }
 
 /// Run a producer into a fresh pool. The ONLY place an array acquires
@@ -11427,9 +11443,24 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                  | _ -> None)
             | _ -> None
         | _ -> None
-    { Elem = elem; Groups = outGroups
-      RowOpBytes = rowOpBytes
-      Src = AVirt (fun c2 idxs ->
+    // The wrap split of the innermost loop (rule `wrap-split`, as in the C++ lane): a plain dense map whose kernel
+    // reads the counter through a remainder or a comparison. fillDensePool runs the pieces; every other consumer
+    // of the producer sees the kernel as written.
+    let pieceKernel : IRExpr option ref = ref None
+    let wrapSplit =
+        if reynoldsPlan.IsSome || cellsWrite || not (isDenseShape outGroups) || cg.Bindings.Length <> outGroups.Length
+           || Blade.CodeGenLoopNest.kernelBodyContainsInnerLoop cg.KernelExpr then None
+        else Blade.CodeGenLoopNest.planNestWrapSplit cg false
+    let splitting (a: ArrVal) =
+        (match a.Src, wrapSplit with
+         | AVirt f, Some pieces -> c.Mod.WrapSplits[Blade.Nullness.boxed f] <- (pieces, pieceKernel)
+         | _ -> ())
+        a
+    splitting
+     { Elem = elem; Groups = outGroups
+       RowOpBytes = rowOpBytes
+       Src = AVirt (fun c2 idxs ->
+        let kernelBody = defaultArg pieceKernel.Value cg.KernelExpr
         // Every kernel parameter's argument, in parameter order, so a Reynolds
         // sum can re-bind them under a permutation without re-reading a cell.
         let bound = Dictionary<IRId, KArg>()
@@ -11508,7 +11539,7 @@ and private applyToArr (c: Ctx) (info: ApplyInfo) : ArrVal =
                     | Some p -> bind p arg
                     | None -> refuse "an array level with no kernel parameter"
         match reynoldsPlan with
-        | None -> coerce c2 elem (withHoistKernel c2 rk.Callable cg.KernelExpr (fun () -> withPrivateBody c2 rk.Callable (fun () -> withKernelScope c2 rk.Callable.RetType cg.KernelParams (fun () -> emitExpr c2 cg.KernelExpr))))
+        | None -> coerce c2 elem (withHoistKernel c2 rk.Callable kernelBody (fun () -> withPrivateBody c2 rk.Callable (fun () -> withKernelScope c2 rk.Callable.RetType cg.KernelParams (fun () -> emitExpr c2 kernelBody))))
         | Some plan ->
             // sum_perm coeff * kernel(args permuted), left-associated in the
             // plan's first-occurrence order -- and, when the plan is empty,

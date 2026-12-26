@@ -596,6 +596,9 @@ type RowDestPlan =
       /// The step function is named elsewhere too: it keeps its signature, and this
       /// call goes to its second body `__into_<f>` (CodeGenSmallStorage).
       Second: bool
+      /// The result is a computed map of the loop's own body, no call: its declaration
+      /// takes the row's storage (Callee names nothing then).
+      Inline: bool
       /// `let s = step(..)` and the copy loop's let right behind it.
       SliceLet: IRId
       CopyLet: IRId
@@ -1031,6 +1034,8 @@ type OptimizerPlans =
       /// None until it publishes (the memo's condition 5 then fails closed).
       BorrowFacts: BorrowJudgmentFacts option
       Probes: PlanProbes
+      /// OptimizeWrapSplit.fs: the program's `let static` integers, by binding id.
+      IntConstants: Map<IRId, int64>
       EmitterMarks: EmitterMarks }
 
 /// THE ONE CONSTRUCTOR: every per-compilation table, empty, with the given probes.
@@ -1079,6 +1084,7 @@ let newOptimizerPlans (probes: PlanProbes) : OptimizerPlans =
       PrivateMemo = Map.empty
       BorrowFacts = None
       Probes = probes
+      IntConstants = Map.empty
       EmitterMarks =
           { GroupViewEmitted = Map.empty
             GroupRowMapEmitted = Map.empty

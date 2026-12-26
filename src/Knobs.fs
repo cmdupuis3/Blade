@@ -393,6 +393,9 @@ let assemblyDest =
 let rowDest =
     gateOn "BLADE_ROW_DEST" []
         "Row destination: a recursion step's final map writes the trajectory row itself instead of a pool that is copied and freed."
+let wrapSplit =
+    gateOn "BLADE_WRAP_SPLIT" []
+        "Wrap split: the innermost loop of a map that reads `x((i + c) % n)` is cut at the wraps, and its long interior reads `x(i + c)`."
 let haloCache =
     gateOn "BLADE_HALO_CACHE" [ mirror "stencil" "the certified stencil route only" ]
         "The halo chunk cache: each chunk of a streamed Zarr axis is fetched exactly once per evaluation on the certified routes."
@@ -791,7 +794,7 @@ let all : Knob list =
       decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps; blockedSweep
       joinProducer; streamGroupFold; streamMaskReplay; sortTerminal; streamFoldFuse
       keyedProjection; transposeElide; callElide; recompute; recFront; recWindow; groupView
-      groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; haloCache
+      groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; wrapSplit; haloCache
       foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; gemmTile; syrkTile; antisymTile; simplexTile; tileTune
       orbitFold; domainDiagonal; foldLanes; shortFolds; directRows; pickFolds; foldTerms; columnFolds; vectorMath; stackCells; foldRowSlots; orbitScatter; orbitPull
       orbitActions; joinThreads; march; fpContract; vectorWidth; gccPermGuard; stdlib; printSelection; printForm; printBits

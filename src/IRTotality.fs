@@ -343,6 +343,8 @@ let rec private walkWith (moduleMap: ModuleMapFacts option)
          | IRCast ((ETFloat64 | ETFloat32 | ETInt64 | ETInt32 | ETNat32 | ETNat64), _) when real -> go a
          | _ -> refuseOp ())
     | IRIf (c, a, b) -> all [ c; a; b ]
+    // a number out of a struct the body holds (a parameter record): a plain load (gap G1263)
+    | IRFieldAccess (IRVar _, _) when (scalarElem (typeOf e)).IsSome -> Ok 1L
     | IRFma (a, b, c) -> all [ a; b; c ]
     // ONE addressed sample of a parameterless family (round 4 wave 4 B6):
     // blade_rand::uniform_at_one / normal_at_one (and the interpreter mirror)

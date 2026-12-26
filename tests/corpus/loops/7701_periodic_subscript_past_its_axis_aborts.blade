@@ -1,0 +1,7 @@
+// TEST: A Remainder Past The Axis Aborts At Its Cell
+// The modulus is one more than the axis is long: the last cell of the range reads past the end. The stretch
+// without a wrap keeps its cells, and the check stays where it can fail.
+type Ring = Idx<24>
+let x: Array<Float64 like Ring> = Float64(range<Ring>)
+let y = method_for(range<Ring>) <@> lambda(i) -> x((i + 1) % 25) |> compute
+// ABORT: BL8006

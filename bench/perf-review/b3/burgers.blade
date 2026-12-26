@@ -1,0 +1,80 @@
+// examples/08_burgers_les.blade at a size worth timing: DNS on 1200 points, 4000 steps,
+// a-priori regression over 8 samples, then the coarse LES with and without closure.
+import ml as ml
+
+type XD = Idx<1200>
+type L = Idx<300>
+type Tile = Chunked<XD, 4>
+type DT = Idx<4001>
+type LT = Idx<4001>
+
+let pi: Float64 = 3.141592653589793
+let hd = 2.0 * pi / 1200.0
+let hl = 2.0 * pi / 300.0
+
+function start() -> Array<Float64 like XD> = method_for(range<XD>) <@> lambda(i) -> {
+    let t = hd * Float64(Int64(i))
+    0.4 + 0.5 * t * (2.0 * pi - t) * (t - 3.0) / 10.0
+} |> compute
+
+function burgers_step(u: Array<Float64 like XD>, h: Float64) -> Array<Float64 like XD> =
+    (method_for(range<XD>) <@> lambda(i) -> {
+        let ip = (i + 1) % 1200
+        let im = (i + 1199) % 1200
+        u(i) + 0.0002 * (0.05 * ((u(ip) - 2.0 * u(i) + u(im)) / (h * h)) - u(i) * ((u(ip) - u(im)) / (2.0 * h)))
+    }) |> compute
+
+let tiles = segments(Tile)
+function filter4(f: Array<Float64 like XD>) -> Array<Float64 like L> =
+    reduce(group_by(f, tiles), (+)) / 4.0
+
+function smag_g(ub: Array<Float64 like L>, h: Float64) where ml.galilean(ub) -> Array<Float64 like L> =
+    (method_for(range<L>) <@> lambda(j) -> {
+        let sb = (ub((j + 1) % 300) - ub((j + 299) % 300)) / (2.0 * h)
+        (-2.0 * h * h * abs(sb) * sb)
+    }) |> compute
+
+function contrib(f: Array<Float64 like XD>, h: Float64) -> Array<Float64 like Idx<2>> = {
+    let ub = filter4(f)
+    let tau = filter4(f * f) - ub * ub
+    let g = smag_g(ub, h)
+    [prodsum(tau, g), prodsum(g, g)]
+}
+
+function tau_model(up: Float64, um: Float64, h: Float64, c: Float64) where ml.galilean(up, um) -> Float64 = {
+    let s = (up - um) / (2.0 * h)
+    c * (-2.0 * h * h * abs(s) * s)
+}
+
+function les_step(v: Array<Float64 like L>, h: Float64, c: Float64) -> Array<Float64 like L> =
+    (method_for(range<L>) <@> lambda(j) -> {
+        let jp = (j + 1) % 300
+        let jm = (j + 299) % 300
+        let tp = tau_model(v((j + 2) % 300), v(j), h, c)
+        let tm = tau_model(v(j), v((j + 298) % 300), h, c)
+        v(j) + 0.0002 * (0.05 * ((v(jp) - 2.0 * v(j) + v(jm)) / (h * h)) - v(j) * ((v(jp) - v(jm)) / (2.0 * h)) - (tp - tm) / (2.0 * h))
+    }) |> compute
+
+function les_run(u0: Array<Float64 like XD>, c: Float64) -> Array<Float64 like L> = {
+    let rec traj: Array<Float64 like LT, L> =
+        match traj with
+        | zero -> zero
+        | zero :: s -> zero :: filter4(u0)
+        | prefix :: n -> prefix :: les_step(prefix(n - 1), hl, c)
+    traj(4000)
+}
+let (c_learned, err_model, err_nomodel) = {
+    let u0 = start()
+    let rec dns: Array<Float64 like DT, XD> =
+        match dns with
+        | zero -> zero
+        | zero :: s -> zero :: u0
+        | prefix :: n -> prefix :: burgers_step(prefix(n - 1), hd)
+    let reg = contrib(dns(0), hl) + contrib(dns(500), hl) + contrib(dns(1000), hl) + contrib(dns(1500), hl)
+        + contrib(dns(2000), hl) + contrib(dns(2500), hl) + contrib(dns(3000), hl) + contrib(dns(3500), hl)
+    let c = reg(0) / reg(1)
+    let bar = filter4(dns(4000))
+    let d = les_run(u0, c) - bar
+    let e = les_run(u0, 0.0) - bar
+    (c, prodsum(d, d), prodsum(e, e))
+}

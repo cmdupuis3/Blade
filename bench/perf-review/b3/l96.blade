@@ -1,0 +1,44 @@
+// The Lorenz-96 climate run of examples/11_storm_ring_assimilation.blade:
+// one RK4 step as a function of functions, a let rec trajectory, energy
+// balance. 40 sites, 60000 steps.
+from stats import mean
+
+type Site = Idx<40>
+type Step = Idx<60001>
+type State = Array<Float64 like Site>
+type Run = Array<Float64 like Step, Site>
+
+let F_TRUE: Float64 = 8.0
+let DT: Float64 = 0.05
+
+function tendency(x: State, f: Float64) -> State = {
+    let dxdt = method_for(range<Site>) <@> lambda(i: Site) ->
+        (x((i + 1) % 40) - x((i + 38) % 40)) * x((i + 39) % 40) - x(i) + f |> compute
+    dxdt
+}
+
+function step(x: State, f: Float64) -> State = {
+    let k1 = tendency(x, f)
+    let k2 = tendency(x + 0.5 * DT * k1, f)
+    let k3 = tendency(x + 0.5 * DT * k2, f)
+    let k4 = tendency(x + DT * k3, f)
+    x + (DT / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+}
+
+function simulate(x0: State, f: Float64) -> Run = {
+    let rec x: Array<Float64 like Step, Site> =
+        match x with
+        | zero -> zero
+        | zero :: s -> zero :: x0
+        | prefix :: n -> prefix :: step(prefix(n - 1), f)
+    x
+}
+
+let (f_est, first, last) = {
+    let x0: State = 8.0 + 0.01 * Float64(range<Site>)
+    let steps = simulate(x0, F_TRUE)
+    let total = reduce(steps, (+))
+    let energy = method_for(steps) <@> lambda(row: State) -> 0.5 * prodsum(row, row) |> compute
+    let trapezoid = lambda(q: Array<Float64 like Step>) -> DT * (reduce(q, (+)) - 0.5 * (q(0) + q(60000)))
+    ((2.0 * trapezoid(energy) + energy(60000) - energy(0)) / trapezoid(total), steps(100, 0), steps(200, 0))
+}

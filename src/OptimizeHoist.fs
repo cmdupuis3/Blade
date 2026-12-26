@@ -131,7 +131,8 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
     // module's own callables, as the earlier passes left them, win.
     let funcs =
         programFuncs |> List.fold (fun m f -> if Map.containsKey f.Id m then m else Map.add f.Id f m) own
-    let facts = cseFactsOf funcs
+    // (`ownFacts`: a value's assignments to its own names are no writes, G1260)
+    let (facts, ownFacts) = cseJudgesOf funcs
     let callables = System.Collections.Generic.Dictionary<IRId, IRCallable>()
     for KeyValue (id, f) in funcs do callables[id] <- f
     let mayAbort (e: IRExpr) : bool = tileMayAbort callables Set.empty e
@@ -228,29 +229,32 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
         | _ -> false
     // Does `e` mean the same thing outside the kernel? Every name is a
     // capture, or a callable that itself closes over captures only; no
-    // binder inside (ids bound in the kernel body are not captures, so a
-    // read of one already fails the first test -- refusing the binders too
-    // keeps the judgment first-order).
+    // name of the kernel body is read (none is a capture) but those the value
+    // binds itself, and assigns alone: a fold over several axes written in place
+    // (`(reduce(r * r, (+), axes = 2) / s) * p`) is a nest with a running sum.
     let closedOver (captureIds: System.Collections.Generic.HashSet<IRId>) (e: IRExpr) : bool =
         let mutable ok = true
+        let own = boundInside e
+        let assignsInside = lazy (writesOnlyInside e)
         iterIRExpr (fun n ->
             if ok then
                 match n with
+                | IRVar (id, _) when own.Contains id -> ()
                 | IRVar (id, (IRTLoop _ | IRTComputation _)) when captureIds.Contains id -> ok <- false
                 | IRVar (id, _) when captureIds.Contains id -> if deferred.Contains id then ok <- false
                 | IRVar (id, _) ->
                     (match Map.tryFind id funcs with
                      | Some g -> if not (g.Captures |> List.forall (fun c -> captureIds.Contains c.Id)) then ok <- false
                      | None -> ok <- false)
-                | IRParam _ | IRNth | IRArity _ | IRPolyIndex _ | IRPolyTail _ | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _ | IRUninit _
-                | IRLet _ | IRMatch _ | IRForRange _ | IRAssign _ | IRBreakIf _ | IRReplayRow _ | IRConstraintCheck _ -> ok <- false
+                | IRAssign _ | IRUninit _ -> if not assignsInside.Value then ok <- false
+                | IRParam _ | IRNth | IRArity _ | IRPolyIndex _ | IRPolyTail _ | IRZero _ | IRUnseededSeed _ | IRNonEmptySeed _
+                | IRMatch _ | IRBreakIf _ | IRReplayRow _ | IRConstraintCheck _ -> ok <- false
                 | _ -> ()) e
         // G209: an expression a TYPE carries -- a range bound `0..g(v)` --
         // runs too: a kernel parameter read there makes `e` vary per cell
         // (it was hoisted, leaving the parameter free in the hoisted copy)
         ok && (embeddedExtentExprs e |> List.forall (fun x ->
-            Set.isEmpty (Set.difference (collectVarRefsIR x) (Set.ofSeq captureIds))
-            || (collectVarRefsIR x |> Set.forall (fun id -> captureIds.Contains id || Map.containsKey id funcs))))
+            collectVarRefsIR x |> Set.forall (fun id -> captureIds.Contains id || own.Contains id || Map.containsKey id funcs)))
     // G97 (round 4 wave 4): a direct call of a module / program function that
     // returns a plain dense array (`prep(A)`) -- the one array-valued form the
     // pass hoists (its arguments' invariance is `closedOver`'s judgment).
@@ -387,7 +391,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
             (match Map.tryFind kid own with
              | Some k when k.Name.StartsWith "__lambda_" && not k.IsStatic && not k.IsArityPoly
                            && not k.IsCudaKernel && not k.IsMpiParallel ->
-                let kf = facts k.Body
+                let kf = ownFacts k.Body
                 if kf.MayWrite then None else
                 let captureIds = System.Collections.Generic.HashSet<IRId>(k.Captures |> List.map _.Id)
                 let nonEmpty = lazy (nonEmptyOf info)
@@ -424,7 +428,7 @@ let hoistKernelInvariantsModule (builder: IRBuilder) (programFuncs: IRCallable l
                         let f = facts e
                         f.Repeatable && not f.MayWrite && not (mayAbort e)
                     elif not (isNumericScalar t) then false else
-                    let f = facts e
+                    let f = ownFacts e
                     if not f.Repeatable || f.MayWrite then false
                     elif not (mayAbort e) then true
                     else

@@ -1,0 +1,26 @@
+// TEST: A Scalar Factor That Sums Over Two Axes Is Evaluated Once
+// `s * p` evaluates `s` once a cell unless the hoist moves it out. A fold over several axes is a nest with a
+// running sum, and an assignment to a function's own names is no write: `dot2(r, r) * p` and the same fold
+// written in place are bound once, before the nest (`invariant-hoist`). Evaluated once a cell, this program
+// takes minutes.
+type I = Idx<300>
+type M = Array<Float64 like I, I>
+function dot2(a: M, b: M) -> Float64 = reduce(a * b, (+), axes = 2)
+function called(r: M, p: M) -> M = r + (dot2(r, r) / 2.0) * p
+function in_place(r: M, p: M) -> M = r + (reduce(r * r, (+), axes = 2) / 2.0) * p
+function newton(a: Float64) -> Float64 = {
+    let rec x: Array<Float64 like Idx<20>> =
+        match x with
+        | zero -> zero
+        | zero :: s -> zero :: a
+        | prefix :: n -> prefix :: 0.5 * (prefix(n - 1) + a / prefix(n - 1))
+    x(19)
+}
+function recursion(r: M, p: M, a: Float64) -> M = r + newton(a) * p
+let (one, two, three) = {
+    let ones: M = method_for(range<I>, range<I>) <@> lambda(i, j) -> Float64(1.0) |> compute
+    (called(ones, ones)(7, 9), in_place(ones, ones)(7, 9), recursion(ones, ones, 9.0)(7, 9))
+}
+// EXPECT: one = 45001.0
+// EXPECT: two = 45001.0
+// EXPECT: three = 4.0

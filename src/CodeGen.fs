@@ -1958,6 +1958,12 @@ or return a scalar and materialize at the call site"
             // and the next multi-pool form inherits it.
             let allocMark = allocRegistrationMark ()
             let (retCode, _) = genBinding bodyCtx tempBinding builder
+            // ROW DESTINATION (OptimizeRowDest): a step that ends in a stack
+            // fills the caller's row when one was passed.
+            let retCode =
+                match r, ctx.MemoCallable |> Option.bind Blade.OptimizeRowDest.RowDestTable.tryCallee with
+                | IRStack _, Some p -> writeIntoRowDest retCode retVarName (rowDestElem p) p.Cells.Length
+                | _ -> retCode
             suppressAllocsSince allocMark
             stmts @ retCode @ popAllocScopeFrees indent @ [$"{indent}return {retVarName};"]
         | IRIf (cond, thenE, elseE)

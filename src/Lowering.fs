@@ -12465,6 +12465,10 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         // pools), then the scratch-reuse plan over what remains. Gates:
         // BLADE_CSE, BLADE_POOL_REUSE (Optimize.cseEnabled/poolReuseEnabled).
         let irModule = Optimize.cseModule irModule
+        // The fields of a stacked recursion row (OptimizeRowDest, gap G1262): the
+        // stack a step ends in is taken apart, each field stored in its place.
+        // An IR rewrite, every lane. Gate: BLADE_ROW_DEST.
+        let irModule = OptimizeRowDest.storeStackedRowsModule env.Builder irModule
         // Divisions whose dividend is never negative (OptimizeRanges.markSignFreeModule):
         // behind CSE, which merges expressions, and ahead of the plans below, which
         // copy them. A mark on the node; both compiled lanes read it, the
@@ -12597,6 +12601,9 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         // straight into the trajectory's row. Verdicts only; the C++ time
         // loop's emitter takes the plan. Gate: BLADE_ROW_DEST.
         OptimizeRowDest.planRowDest programFuncs foreignRefs irModule
+        // The integers a kernel may name in a wrap or a bound (OptimizeWrapSplit):
+        // read by both emitters' split of the innermost loop.
+        OptimizeWrapSplit.noteIntConstants programFuncs irModule
         // Sibling maps (Blade.Optimize.planSiblingMaps, round 4 wave 2, PM04):
         // two to eight stored maps of one spine over one input index space share
         // ONE traversal, fused at the last sibling; side table, both emitters;

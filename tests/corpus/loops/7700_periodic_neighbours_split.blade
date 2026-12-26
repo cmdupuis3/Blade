@@ -1,0 +1,57 @@
+// TEST: Periodic Neighbours Run Without Remainders
+// The innermost loop of a map that reads `x((i + c) % n)` is cut where the subscript wraps (`wrap-split v1`,
+// src/OptimizeWrapSplit.fs). The values are those of the one loop with its remainders, whatever the shape of
+// the subscript. The harness (optimize) reads the decisions of this file.
+import ad as ad
+type Ring = Idx<24>
+type Row = Idx<3>
+let x: Array<Float64 like Ring> = method_for(range<Ring>) <@> lambda(i) -> Float64((Int64(i) * 7 + 3) % 24) |> compute
+
+// both neighbours, and one three cells back
+let both = method_for(range<Ring>) <@> lambda(i) -> x((i + 1) % 24) - x((i + 21) % 24) + 0.5 * x(i) |> compute
+// EXPECT: both = [5.5, 9.0, -11.5, 4.0, 7.5, 11.0, 14.5, 6.0, 9.5, -11.0, 4.5, 8.0, 11.5, 15.0, 6.5, 10.0, -10.5, 5.0, 8.5, 12.0, 15.5, 7.0, 10.5, -10.0]
+
+// the subscript under a name, and a remainder of a remainder
+let named = method_for(range<Ring>) <@> lambda(i) -> {
+    let right = (i + 5) % 24
+    let back = (right + 23) % 24
+    x(right) * 100.0 + x(back)
+} |> compute
+// EXPECT: named = [1407.0, 2114.0, 421.0, 1104.0, 1811.0, 118.0, 801.0, 1508.0, 2215.0, 522.0, 1205.0, 1912.0, 219.0, 902.0, 1609.0, 2316.0, 623.0, 1306.0, 2013.0, 320.0, 1003.0, 1710.0, 17.0, 700.0]
+
+// the wrap as a branch
+let branch = method_for(range<Ring>) <@> lambda(i) -> (if i == 0 then x(23) else x(i - 1)) + (if i < 23 then x(i + 1) else x(0)) |> compute
+// EXPECT: branch = [30.0, 20.0, 10.0, 24.0, 14.0, 28.0, 18.0, 32.0, 22.0, 12.0, 26.0, 16.0, 30.0, 20.0, 34.0, 24.0, 14.0, 28.0, 18.0, 32.0, 22.0, 36.0, 26.0, 16.0]
+
+// a negative dividend: the remainder follows its sign
+let signs = method_for(range<Ring>) <@> lambda(i) -> (Int64(i) - 4) % 24 + 1000 * ((3 - Int64(i)) % 24) |> compute
+// EXPECT: signs = [2996, 1997, 998, -1, -1000, -1999, -2998, -3997, -4996, -5995, -6994, -7993, -8992, -9991, -10990, -11989, -12988, -13987, -14986, -15985, -16984, -17983, -18982, -19981]
+
+// the inner axis of two, a range that does not start at 0, and a threaded map
+let grid: Array<Float64 like Row, Ring> = method_for(range<Row>, range<Ring>) <@> lambda(r, i) -> x((i + 1) % 24) + 100.0 * Float64((r + 1) % 3) |> compute
+let grid_sum = reduce(grid, (+))
+// EXPECT: grid_sum = [2676.0, 5076.0, 276.0]
+let tail = method_for(4..24) <@> lambda(i) -> x((i + 2) % 24) |> compute
+// EXPECT: tail = [21.0, 4.0, 11.0, 18.0, 1.0, 8.0, 15.0, 22.0, 5.0, 12.0, 19.0, 2.0, 9.0, 16.0, 23.0, 6.0, 13.0, 20.0, 3.0, 10.0]
+let threaded = method_for(range<Ring>) <@> lambda(i) where omp(i: 1) -> x((i + 1) % 24) + x((i + 23) % 24) |> compute
+let threaded_agrees = reduce(Int64(threaded == branch), (+))
+// EXPECT: threaded_agrees = 24
+
+// a remainder that is no wrap stays: three cells of every eight
+let comb = method_for(range<Ring>) <@> lambda(i) -> if i % 8 < 3 then x(i) else 0.0 |> compute
+// EXPECT: comb = [3.0, 10.0, 17.0, 0.0, 0.0, 0.0, 0.0, 0.0, 11.0, 18.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 19.0, 2.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+// the tangent of a periodic step
+function step(v: Array<Float64 like Ring>) -> Array<Float64 like Ring> =
+    method_for(range<Ring>) <@> lambda(i) -> (v((i + 1) % 24) - v((i + 22) % 24)) * v((i + 23) % 24) - v(i) |> compute
+let one: Array<Float64 like Ring> = method_for(range<Ring>) <@> lambda(i) -> Float64(Int64(i) == 23) |> compute
+let (stepped, moved) = ad.jvp(step)(x, one)
+// EXPECT: moved = [-3.0, -3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 6.0, -1.0]
+
+// the length under a name: the ends held fixed, and the wrap written with it
+let static m: Int64 = 24
+let fixed_ends = method_for(range<Ring>) <@> lambda(i) -> {
+    let k = Int64(i)
+    if k > 0 && k < m - 1 then x((k + 1) % m) - x(k - 1) else x(k)
+} |> compute
+// EXPECT: fixed_ends = [3.0, 14.0, -10.0, -10.0, 14.0, 14.0, -10.0, -10.0, 14.0, -10.0, -10.0, 14.0, 14.0, -10.0, -10.0, 14.0, -10.0, -10.0, 14.0, 14.0, -10.0, -10.0, 14.0, 20.0]

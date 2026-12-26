@@ -115,7 +115,37 @@ let internal isFunctionTyped (t: IRType) : bool =
 /// index arrow. The callback tables key only these parameters.
 let isFunctionValuedType (t: IRType) : bool = isFunctionTyped t
 
-let internal cseFactsOf (funcs: Map<IRId, IRCallable>) : IRExpr -> CseFacts =
+/// The names a value binds itself: its lets and its loop counters.
+let internal boundInside (e: IRExpr) : System.Collections.Generic.HashSet<IRId> =
+    let own = System.Collections.Generic.HashSet<IRId>()
+    iterIRExpr (function
+        | IRLet (id, _, _) | IRForRange (id, _, _, _) -> own.Add id |> ignore
+        | _ -> ()) e
+    own
+
+/// DO A VALUE'S ASSIGNMENTS STAY INSIDE IT? Each one gives a scalar let of the value a new number, or stores a cell
+/// of an array the value has just made. `reduce(m, (+), axes = 2)` is written that way (a running sum in a nest), and
+/// so is a `let rec`. When the value itself is a number, nothing outside can tell: evaluating it is no write, and a
+/// second evaluation gives the same number.
+let internal writesOnlyInside (e: IRExpr) : bool =
+    let made = System.Collections.Generic.HashSet<IRId>()
+    let numbers = System.Collections.Generic.HashSet<IRId>()
+    let scalar (t: IRType) = match stripUnits t with IRTScalar _ -> true | _ -> false
+    iterIRExpr (function
+        | IRLet (id, (IRUninit _ | IRZero _), _) -> made.Add id |> ignore
+        | IRLet (id, v, _) when isFreshPoolFormWith (fun _ -> false) v -> made.Add id |> ignore
+        | IRLet (id, _, _) -> numbers.Add id |> ignore
+        | _ -> ()) e
+    let mutable ok = true
+    iterIRExpr (function
+        | IRAssign (IRVar (id, t), _) -> if not (scalar t && (numbers.Contains id || made.Contains id)) then ok <- false
+        | IRAssign (IndexOfNamed (id, _, _, _), v) -> if not (made.Contains id && scalar (typeOf v)) then ok <- false
+        | IRAssign _ -> ok <- false
+        | _ -> ()) e
+    ok
+
+/// The judge, and the judge of a value whose own assignments stay inside it (writesOnlyInside).
+let internal cseJudgesOf (funcs: Map<IRId, IRCallable>) : (IRExpr -> CseFacts) * (IRExpr -> CseFacts) =
     let worst = { MayWrite = true; Repeatable = false }
     let memo = System.Collections.Generic.Dictionary<IRId, CseFacts>()
     let rec ofCallable (c: IRCallable) : CseFacts =
@@ -126,17 +156,24 @@ let internal cseFactsOf (funcs: Map<IRId, IRCallable>) : IRExpr -> CseFacts =
             let r =
                 if not c.Effects.Unknown then
                     { MayWrite = c.Effects.Mutates; Repeatable = Blade.Effects.isRepeatable c.Effects }
-                else ofExpr c.Body
+                else ofExpr false c.Body
+            // a callee that returns a number and stores nowhere else (G1260)
+            let r =
+                if (r.MayWrite || not r.Repeatable)
+                   && (match stripUnits c.RetType with IRTScalar _ -> true | _ -> false)
+                   && writesOnlyInside c.Body then ofExpr true c.Body
+                else r
             // A static function's call is not a runtime value this pass
             // reasons about (the old rule, kept).
             let r = if c.IsStatic then { r with Repeatable = false } else r
             memo[c.Id] <- r
             r
-    and ofExpr (e: IRExpr) : CseFacts =
+    and ofExpr (inside: bool) (e: IRExpr) : CseFacts =
         let mutable mayWrite = false
         let mutable repeatable = true
         iterIRExpr (fun n ->
             match n with
+            | IRAssign _ | IRForRange _ | IRUninit _ when inside -> ()
             | IRAssign _ | IRForRange _ ->
                 mayWrite <- true
                 repeatable <- false
@@ -178,7 +215,9 @@ let internal cseFactsOf (funcs: Map<IRId, IRCallable>) : IRExpr -> CseFacts =
                 repeatable <- false
             | _ -> ()) e
         { MayWrite = mayWrite; Repeatable = repeatable }
-    ofExpr
+    (ofExpr false, (fun e -> ofExpr (writesOnlyInside e) e))
+
+let internal cseFactsOf (funcs: Map<IRId, IRCallable>) : IRExpr -> CseFacts = fst (cseJudgesOf funcs)
 
 /// Where an array value's STORAGE comes from, as far as a write through it is
 /// concerned: storage made inside the walked body (`Fresh` -- a store into it

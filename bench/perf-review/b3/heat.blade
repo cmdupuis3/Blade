@@ -1,0 +1,17 @@
+// Explicit heat equation on a rod with fixed ends, the condition written in the kernel:
+// 2000 steps over n = 4001, the trajectory read only at its end.
+let static n: Int64 = 4001
+type X = Idx<n>
+type S = Idx<2001>
+function step(u: Array<Float64 like X>) -> Array<Float64 like X> =
+    method_for(range<X>) <@> lambda(i) -> {
+        let k = Int64(i)
+        if k > 0 && k < n - 1 then u(k) + 0.2 * (u(k - 1) - 2.0 * u(k) + u(k + 1)) else u(k)
+    } |> compute
+let u0: Array<Float64 like X> = method_for(range<X>) <@> lambda(i) -> Float64((Int64(i) * 7919) % 1009) / 1009.0 |> compute
+let rec u: Array<Float64 like S, X> =
+    match u with
+    | zero -> zero
+    | zero :: s -> zero :: u0
+    | prefix :: s -> prefix :: step(prefix(s - 1))
+let checksum = reduce(u(2000), (+))

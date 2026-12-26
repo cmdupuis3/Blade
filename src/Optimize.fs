@@ -123,6 +123,8 @@ let private optimizeModuleCore (builder: IRBuilder) (programFuncs: IRCallable li
     // PM35: right behind row-fold fusion (it consumes that pass's in-sweep
     // folds and the threaded-step table), before hoisting and sibling folds.
     |> (fun m -> windowRecFoldsModule m builder programFuncs foreignCensus singleModule)
+    // G1261: a guarded recursion read at its last row keeps a ring
+    |> OptimizeGuardRing.guardRingModule programFuncs
     // a literal row is stored cell by cell (G521): after the ring passes, which
     // read the desugar's copy loop
     |> (fun m -> storeLiteralRowsModule m builder)

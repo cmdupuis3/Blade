@@ -1407,6 +1407,10 @@ let wideLanesFor (output: string) (elemCpp: string) (cells: int64 option) (level
             | Some lanes, Some _ ->
                 match level with
                 | Some b when b.Elements |> List.exists whole -> Error "the loop hands whole rows to its kernel"
+                // A `let` of the kernel is rendered as an immediately called `[&]` lambda, which takes the
+                // counter's address. Under `omp simd` g++ then keeps the counter in an array of one cell a lane
+                // and does not vectorize the loop at all; under `ivdep` it does (measured: 5.35 against 2.82 ms).
+                | _ when kernel |> existsIRExpr (_.IsIRLet) -> Error "the kernel binds a name"
                 | _ ->
                     let inner =
                         match level with
@@ -3446,6 +3450,68 @@ let private closeNestHotRow (codeGen: LoopNestCodeGen) (cellStep: (string -> str
     ep.OnEmitted ()
     (lines, depth)
 
+/// The wrap split of this nest's innermost level (OptimizeWrapSplit.splitKernel), with its `blade plan` record.
+/// The level is a plain counted one with a literal trip count, and one of its operands is the counter itself
+/// (`range<I>`, `lo..hi`). `threaded`: the level carries the thread pragma, which then goes to the one long piece.
+let internal planNestWrapSplit (codeGen: LoopNestCodeGen) (threaded: bool) : Blade.OptimizeWrapSplit.SplitPiece list option =
+    let b = List.last codeGen.Bindings
+    let counters =
+        b.Elements |> List.choose (fun e ->
+            match e.Virtual with
+            | VirtualRange offset when (match e.SlotTag with Some t -> not (t.StartsWith "__halowin") | None -> true) ->
+                let off = match offset with Some o -> Blade.IRPrint.tryEvalIntIR o | None -> Some 0L
+                off |> Option.map (fun o -> (e.ParamVarId, o))
+            | _ -> None)
+    match b.Extent with
+    | IRLit (IRLitInt n) when b.BoundDependencies.IsEmpty && b.StrictOffset = 0 && b.FusedRank.IsNone && (domainPlanOfLevel b).IsNone && not counters.IsEmpty ->
+        let tries = counters |> List.map (fun (i, off) -> Blade.OptimizeWrapSplit.splitKernel i off n codeGen.KernelExpr)
+        let subject = codeGen.OutputName
+        (match tries |> List.tryPick (function Ok ps -> Some ps | Error _ -> None) with
+         | Some ps when threaded && (ps |> List.filter _.Body.IsSome).Length <> 1 ->
+            Blade.OptimizeWrapSplit.recordWrapSplit subject (Blade.Effects.Declined "a threaded loop with more than one long stretch") []
+            None
+         | Some ps when not (Blade.OptimizeWrapSplit.wrapSplitEnabled ()) ->
+            Blade.OptimizeWrapSplit.recordWrapSplit subject (Blade.Effects.Declined "disabled by BLADE_WRAP_SPLIT") (Blade.OptimizeWrapSplit.describePieces ps)
+            None
+         | Some ps ->
+            Blade.OptimizeWrapSplit.recordWrapSplit subject Blade.Effects.Applied (Blade.OptimizeWrapSplit.describePieces ps)
+            Some ps
+         | None ->
+            (match tries with
+             | Error why :: _ when why <> Blade.OptimizeWrapSplit.nothingToSplit -> Blade.OptimizeWrapSplit.recordWrapSplit subject (Blade.Effects.Declined why) []
+             | _ -> ())
+            None)
+    | _ -> None
+
+/// `lines` end with the innermost loop, still open: its header, the peels and the last `writeLines` lines, the
+/// cell's write. That one loop becomes one loop a piece; the last piece's loop is left open in its place. The
+/// annotation in front of the header (BLADE_IVDEP, a thread pragma) goes to the pieces that lost their wraps.
+let private splitInnerLoop (codeGen: LoopNestCodeGen) (pieces: Blade.OptimizeWrapSplit.SplitPiece list) (writeLines: int)
+        (lanesOf: IRExpr -> int option) (render: IRExpr -> string list) (pad: string) (lines: string list) : string list =
+    let b = List.last codeGen.Bindings
+    let headerOf (lo: int64) (hi: int64) = $"for (size_t {b.IndexName} = {lo}; {b.IndexName} < {hi}; {b.IndexName}++) {{"
+    let whole = match b.Extent with IRLit (IRLitInt n) -> headerOf 0L n | _ -> ""
+    match lines |> List.tryFindIndexBack (fun l -> l.EndsWith whole) with
+    | Some at when whole <> "" ->
+        let header = lines[at]
+        let onHeader = header.Substring(0, header.Length - whole.Length)
+        let annotated = at > 0 && lines[at - 1].TrimStart().StartsWith "BLADE_IVDEP"
+        let before = List.truncate (if annotated then at - 1 else at) lines
+        let annotation = if annotated then [ lines[at - 1] ] else []
+        let tail = lines |> List.skip (at + 1)
+        let (peels, write) = List.splitAt (tail.Length - writeLines) tail
+        let one (last: bool) (p: Blade.OptimizeWrapSplit.SplitPiece) =
+            match p.Body with
+            | Some body ->
+                // (the vector width is this piece's own question: without the remainders the answer may differ)
+                let width (l: string) =
+                    System.Text.RegularExpressions.Regex.Replace(l, @"BLADE_IVDEP(_WIDE\(\d+\))?", widenPragma (lanesOf body) "BLADE_IVDEP")
+                (annotation |> List.map width) @ [ width onHeader + headerOf p.Lo p.Hi ] @ peels @ render body
+            | None -> [ pad + headerOf p.Lo p.Hi ] @ peels @ write
+            |> fun ls -> if last then ls else ls @ [ pad + "}" ]
+        before @ (pieces |> List.mapi (fun k p -> one (k = pieces.Length - 1) p) |> List.concat)
+    | _ -> Blade.Failure.internalError "C++ generator (wrap split)" "the innermost loop's header is not the plain counted one"
+
 let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (bandPeels: Rank2BandPeels option)
                                    (streamed: Map<string, ProviderReadSpec>) (codeGen: LoopNestCodeGen)
                                    (outerNames: Map<int, string>) (indent: int) : string list =
@@ -3760,6 +3826,15 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     let (lines2, compactFlat, hotRow, cellStep, cellBlock, compactRow) =
         planNestRowEpilogues codeGen streamed outRowDecl outRowName ompLastLevel pragmaLevel ind depth lines
     lines <- lines2
+    // THE WRAP SPLIT (OptimizeWrapSplit, rule `wrap-split v1`): the innermost loop of a plain map of cells,
+    // cut where a remainder of its counter wraps. A loop inside a collapsed prefix has to stay one loop.
+    let wrapSplit =
+        if (outRowDecl.IsNone && not soleLevel) || windowReads.IsSome || bandPeels.IsSome || not (Map.isEmpty streamed)
+           || codeGen.FoldWrapper.IsSome || foldChunk.IsSome || codeGen.ShareDecl.IsSome || codeGen.MpiSlab || codeGen.HasReynolds
+           || codeGen.RowEpilogue.IsSome || codeGen.CompactRowEpilogue.IsSome || compactFlat.IsSome || hotRow.IsSome || cellStep.IsSome
+           || bodyHasInnerLoop || ompInstrument || exprMayWrite codeGen.KernelExpr
+           || not (lastBindingIdx > ompLastLevel || lastBindingIdx = 0) then None
+        else planNestWrapSplit codeGen pragmaLevel.IsSome
     // The run-time bounds, once, above the outermost header and its pragma.
     let (boundDecls, boundNames) = hoistNestBounds codeGen [ codeGen ] compoundArrays (codeGen.MpiSlab || foldChunk.IsSome)
     for d in boundDecls do lines <- lines @ [ind depth + d]
@@ -3906,7 +3981,9 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
     let nameMap = cellPointers |> List.fold (fun m (id, ptr, _) -> Map.add id ptr m) nameMap
 
     let writeRow = if soleLevelOut then Some outRowName else outRowDecl
+    let beforeWrite = lines.Length
     lines <- genNestKernelWrite windowReads codeGen nameMap paramFinalNames writeRow outRowName foldChunk fcSlot foldAccName fcHas cellStep ind depth lines
+    let writeLines = lines.Length - beforeWrite
     if soleLevelOut then
         let (before, nest) = List.splitAt soleLevelAt lines
         let fillsASlot = (memoHotBody (String.concat "\n" nest)).IsSome
@@ -3931,6 +4008,13 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
             | wide when wide <> plain ->
                 lines <- before @ (nest |> List.map (fun l -> if l.TrimStart().StartsWith (plain + "\n") then l.Replace (plain + "\n", wide + "\n") else l))
             | _ -> ()
+
+    match wrapSplit with
+    | Some pieces ->
+        let render body = genNestKernelWrite windowReads { codeGen with KernelExpr = body } nameMap paramFinalNames writeRow outRowName foldChunk fcSlot foldAccName fcHas cellStep ind depth []
+        let lanesOf body = wideLanesFor codeGen.OutputName outElemCpp innermostLiteral (List.tryLast codeGen.Bindings) body
+        lines <- splitInnerLoop codeGen pieces writeLines lanesOf render (ind (depth - 1)) lines
+    | None -> ()
 
     // Close all loops. Under the hot-row schedule the inner levels close
     // first, the row's fold runs on the just-completed slice inside the
@@ -3960,7 +4044,8 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
                 depth <- depth - 1
                 lines <- lines @ [ind depth + "}"]
             // the sole level's loop, complete: header, body, closing brace
-            if soleLevel then
+            // (a loop cut at its wraps is no longer one loop)
+            if soleLevel && wrapSplit.IsNone then
                 let (before, nest) = List.splitAt soleLevelAt lines
                 match codeGen.Bindings, nest |> List.tryFindIndex (fun l -> l.Contains "for (") with
                 | [ b ], Some at ->
@@ -10991,6 +11076,21 @@ let rewritePoolAlias (lines: string list) (name: string) (donor: string) : strin
                 $"{m.Groups[1].Value}Array<{m.Groups[2].Value}, {m.Groups[3].Value}> {name} = {{ {donor}.data, {m.Groups[4].Value} }}; /* pool reuse: {name} takes {donor}'s dead pool */"
             else l)
     (out, matched)
+
+/// ROW DESTINATION (Blade.OptimizeRowDest) of a map computed in the time loop itself: its declaration takes the
+/// row's storage. The flag says whether the declaration was found; any other shape keeps its pool and the copy.
+let declareInRow (lines: string list) (name: string) (row: string) : string list * bool =
+    let pat =
+        System.Text.RegularExpressions.Regex(
+            @"^(\s*)Array<(.+?), (\d+)> " + System.Text.RegularExpressions.Regex.Escape name
+            + @" = \{ allocate<typename promote<.+?>::type, nullptr>\(\w+\), (\w+) \};\s*$")
+    match lines |> List.filter pat.IsMatch with
+    | [ _ ] ->
+        (lines |> List.map (fun l ->
+            let m = pat.Match l
+            if m.Success then $"{m.Groups[1].Value}Array<{m.Groups[2].Value}, {m.Groups[3].Value}> {name} = {{ {row}, {m.Groups[4].Value} }}; /* row-dest: its place in the row */"
+            else l), true)
+    | _ -> (lines, false)
 
 /// ROW DESTINATION (Blade.OptimizeRowDest): the returned map `name` fills the
 /// caller's row `__row_dest` when one was passed, else its own pool. The

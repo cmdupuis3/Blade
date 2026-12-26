@@ -13876,6 +13876,44 @@ let private rowDestCases () : bool list =
       judge "row_dest_off: BLADE_ROW_DEST=0 declines every admitted step" true
       emission ]
 
+/// Lane b3 of the performance review: one program's decisions, by rule, and the same with a gate off.
+let private wholeProgramCases () : bool list =
+    let judge (folder: string) (file: string) (gate: string option) (want: (string * string * string option) list) =
+        let name = $"{file}: " + (match gate with Some g -> g + "=0" | None -> "decisions")
+        let src = System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", folder, file))
+        let run () = codegenDecisionsOf src
+        match (match gate with Some g -> withGate g "0" run | None -> run ()) with
+        | Error e -> resultLine Fail name e; false
+        | Ok ds ->
+            let holds (rule: string, subject: string, declined: string option) =
+                ds |> List.exists (fun d ->
+                    d.Rule = rule && d.Subject = subject
+                    && (match d.Outcome, declined with
+                        | Blade.Effects.Applied, None -> true
+                        | Blade.Effects.Declined why, Some w -> why.Contains w
+                        | _ -> false))
+            match want |> List.filter (holds >> not) with
+            | [] -> resultLine Pass name $"{want.Length} decision(s)"; true
+            | missing ->
+                let mine = ds |> List.filter (fun d -> want |> List.exists (fun (r, _, _) -> r = d.Rule)) |> List.map Blade.Effects.Decisions.render |> String.concat " | "
+                resultLine Fail name ((missing |> List.map (fun (r, s, _) -> r + " " + s) |> String.concat ", ") + " not found in: " + mine); false
+    let periodic = "7700_periodic_neighbours_split.blade"
+    let solver = "7702_stacked_state_and_guard_ring.blade"
+    let split s = "wrap-split", s, None
+    [ // G1260: the innermost loop cut at its wraps
+      judge "loops" periodic None
+        [ split "both"; split "named"; split "branch"; split "signs"; split "grid"; split "tail"; split "threaded"; split "fixed_ends"
+          "wrap-split", "comb", Some "no long stretch" ]
+      judge "loops" periodic (Some "BLADE_WRAP_SPLIT") [ ("wrap-split", "both", Some "disabled by BLADE_WRAP_SPLIT") ]
+      // G1261 / G1262: a guarded recursion's ring, and its stacked row
+      judge "recursive-arrays" solver None
+        [ "guard-ring", "solve", None; "guard-ring", "halve", None; "guard-ring", "pair", None; "row-dest", "solve", None ]
+      // G1264: a factor with a running sum of its own
+      judge "functions" "7703_scalar_factor_with_local_sum.blade" None
+        [ "invariant-hoist", "(*) in called", None; "invariant-hoist", "(*) in in_place", None; "invariant-hoist", "(*) in recursion", None ]
+      // G1263: a struct's field is a plain load
+      judge "functions" "7704_fold_over_a_named_map_that_reads_a_struct.blade" None [ ("compute-elision", "pull.pair", None) ] ]
+
 /// Small storage (stack-cells v1, BLADE_STACK_CELLS, G685 / G686): what the plan
 /// says of memfree/686, and what is left on the heap of memfree/687.
 let private stackCellsCases () : bool list =
@@ -14642,6 +14680,7 @@ let runOptimizeTests () =
           yield! recFoldCorpusCases ()
           yield! recFrontCorpusCases ()
           yield! rowDestCases ()
+          yield! wholeProgramCases ()
           yield! stackCellsCases ()
           yield! directRowsCases ()
           yield! wideCellLoopCases ()
