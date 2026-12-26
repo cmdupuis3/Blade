@@ -1,0 +1,37 @@
+diff --git a/src/CodeGenBinding.fs b/src/CodeGenBinding.fs
+index 2f88d7cc..3a24d2a2 100644
+--- a/src/CodeGenBinding.fs
++++ b/src/CodeGenBinding.fs
+@@ -9727,6 +9727,11 @@ and tryGenOrbitActionCpp (ctx: CodeGenContext) (binding: IRBinding) (info: Apply
+     let g = p.RowGroup
+     let b = p.ColBlock
+     let vadd = p.LevelAdd && s.AccTy = ETFloat64 && g % 4 = 0
++    // A licensed float `+`: the rows' own parts in lanes (the walk this replaces was a
++    // licensed fold too). Any other fold keeps its written chains.
++    let lanes =
++        p.LevelAdd && (s.AccTy = ETFloat64 || s.AccTy = ETFloat32)
++        && fpReassocEnabled () && not (Blade.LinAlgPatterns.reproScopeActive ()) && foldReorderLicensed s.Level.Fold
+     let ompNote =
+         if reqs.IsEmpty then None
+         else Some $"""[omp] requested but emitted serial: {ompThreadsSuppressedReason ()} -- v1's action is serial (requested at: {String.concat ", " reqs})"""
+@@ -9738,14 +9743,18 @@ and tryGenOrbitActionCpp (ctx: CodeGenContext) (binding: IRBinding) (info: Apply
+         [ yield $"{ind}static constexpr const size_t {name}_extents[1] = {{ {n} }};"
+           yield arrayAlloc { Ind = ind; Elem = accCpp; Rank = 1; Name = name; Symm = "nullptr"; Strict = None; Extents = name + "_extents" }
+           yield $"{ind}{{"
+-          yield $"{i1}/* {Blade.OrbitFold.actionForm p} (strict: no licence consumed) */"
++          let licence = if lanes then "own rows in lanes: a licensed sum" else "strict: no licence consumed"
++          yield $"{i1}/* {Blade.OrbitFold.actionForm p} ({licence}) */"
+           if not reqs.IsEmpty then
+               yield $"{i1}/* {(ompSuppressedPhrase (ompThreadsSuppressedReason ()))} */"
+           for line in kCode do yield i1 + line
+           yield $"{i1}auto __af_{tag} = {fLambda};"
+           yield $"{i1}const {elemCpp}* __apool_{tag} = nested_array_utilities::pool_base({ctx.VarNames[s.SourceId]}.data);"
+           let vaddLit = if vadd then "true" else "false"
+-          yield $"{i1}blade_scatter::action2<{g}, {b}, {vaddLit}>(__apool_{tag}, (size_t){n}, {accCpp}({seed}), nested_array_utilities::pool_base({name}.data), __af_{tag}, {kName});"
++          if lanes then
++              yield $"{i1}blade_scatter::action2_lanes(__apool_{tag}, (size_t){n}, {accCpp}({seed}), nested_array_utilities::pool_base({name}.data), __af_{tag});"
++          else
++              yield $"{i1}blade_scatter::action2<{g}, {b}, {vaddLit}>(__apool_{tag}, (size_t){n}, {accCpp}({seed}), nested_array_utilities::pool_base({name}.data), __af_{tag}, {kName});"
+           yield $"{ind}}}" ]
+ 
+ and genReduceComputeBindingCore (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBuilder) (compExpr: IRExpr) (kernelExpr: IRExpr) (seedExpr: IRExpr) : string list * CodeGenContext =

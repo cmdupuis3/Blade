@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# run.sh [part...] : builds and times what bench/notes/perf-review/a4.md reports. Parts: kernels tiles small packed
+# run.sh [part...] : builds and times what bench/notes/perf-review/a4.md reports. Parts: kernels tiles small packed; oldnew
 #   PERF_BLADE  the compiler under test (default: this worktree's build)
+#   PERF_BLADE_OLD  the compiler `oldnew` compares it with (needed for that part only)
 #   KERNELS     the bench kernels of part `kernels` (default: all eight)
 #   OUT         where the programs go (default: a fresh folder beside this script's worktree lane)
 # Run under perf-time (serial) or on an idle machine. Every program checks or prints its result.
@@ -47,4 +48,9 @@ packed)    # y = S v over packed symmetric storage, 20 steps of p = 2003
   for f in sv_fun sv_dc sv_dense; do blade "$here/$f.blade" "$OUT/$f" r; done
   $CC -O3 -march=native -fopenmp-simd -I"$here/c" -o "$OUT/spmv" "$here/c/spmv.c" -lm $RP
   "$TIME" "$AB" -n 9 --field "$F" "$OUT/sv_fun" "$OUT/sv_dc" "$OUT/sv_dense" "$OUT/spmv" ;;
+oldnew)    # two compilers alternated in one job: packed matvec, equijoin folds, ten row actions (row_action_lanes.patch)
+  for f in sv_fun:r join_big:checksum rowact:r; do v=${f#*:}; f=${f%:*}
+    "${PERF_BLADE_OLD:?set PERF_BLADE_OLD}" compile "$here/$f.blade" -o "$OUT/$f.old" --print $v >/dev/null; blade "$here/$f.blade" "$OUT/$f.new" $v
+    echo "== $f"; "$TIME" "$AB" -n 9 --field "$F" "$OUT/$f.old" "$OUT/$f.new"
+  done ;;
 esac; done

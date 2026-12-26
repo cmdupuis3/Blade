@@ -17,7 +17,8 @@ export OMP_NUM_THREADS=1 BLADE_OMP_THREADS=1 BLADE_BLAS=0
 L=${LANES:-${PERF_BASE:+old,}blade,llvm,gcc,gcc512,clang,gfort,ifx}
 [[ $# -gt 0 ]] || set -- small mid large
 timer=/home/user/perf/bin/perf-time; [[ ! -x $timer ]] || export CENSUS_TIMER=$timer   # one process at a time
+bg=/home/user/perf/bin/perf-bg; [[ -x $bg ]] || bg=                                   # compiles beside the timings
 for s in "$@"; do
-  python3 "$here/census/run.py" build "$s" "$L"
+  $bg python3 "$here/census/run.py" build "$s" "$L"
   python3 "$here/census/run.py" run "$s" "$L" ${ONLY:+--only "$ONLY"}
 done
