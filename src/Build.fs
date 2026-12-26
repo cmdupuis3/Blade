@@ -2198,7 +2198,7 @@ let private llvmTilesKey (clang: string) (flags: string) (srcText: string) (hdrT
 let buildLlvmTilesObject (clang: string) (outputDir: string) : Result<string * string, BuildFailure> =
     let dir = Path.GetFullPath outputDir
     let src = Path.Combine(dir, EmitLlvm.tilesSourceFileName)
-    let hdrs = [ EmitLlvm.tilesHeaderFileName; EmitLlvm.tilesCoreHeaderFileName ] |> List.map (fun h -> Path.Combine(dir, h))
+    let hdrs = [ EmitLlvm.tilesHeaderFileName; EmitLlvm.tilesCoreHeaderFileName; EmitLlvm.pickHeaderFileName ] |> List.map (fun h -> Path.Combine(dir, h))
     if not (File.Exists src) || not (hdrs |> List.forall File.Exists) then
         Error (BuildFailure.toolMissing "llvm tile core" $"llvm tile core source missing at {src} (EmitLlvm.deployShim should have written it)")
     else

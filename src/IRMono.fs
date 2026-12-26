@@ -3846,7 +3846,7 @@ let private tilePlainArrayTypes (ats: IRArrayType list) =
 
 /// A plain dense elementwise map/co-iteration with a scalar kernel and none
 /// of the structure-exploiting metadata populated.
-let internal tilePlainInfo (info: ApplyInfo) =
+let internal tilePlainInfoShape (info: ApplyInfo) =
     not info.HasReynolds
     && info.SpeedupFactor = 1L && info.ReynoldsSpeedup = 1L
     && info.KernelTDims.IsEmpty && info.KernelOutputRank = 0
@@ -3860,6 +3860,11 @@ let internal tilePlainInfo (info: ApplyInfo) =
     && info.Identities.Length = info.Arrays.Length
     && info.ArrayTypes.Length = info.Arrays.Length
     && info.SDimsPerArray.Length = info.Arrays.Length
+
+/// `tilePlainInfoShape` with one entry per array in every list, which a pass that splices or drops operands of a
+/// longer list relies on. (A map over one matrix keeps one symmetry entry per axis.)
+let internal tilePlainInfo (info: ApplyInfo) =
+    tilePlainInfoShape info
     && info.SymcomStates.Length = info.Arrays.Length
     && info.TriangularLevels.Length = info.Arrays.Length
     && info.KernelInputRanks.Length = info.Arrays.Length
@@ -3991,7 +3996,9 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
     // user would expect to fuse. A host with no such operand is not a
     // decision, just a plain map, and stays silent.
     let tryFuse (host: ApplyInfo) : Result<ApplyInfo, string> =
-        if not (plainInfo host) then Error "the host is not a plain dense map or co-iteration (structured storage, symmetry, or a non-scalar kernel)" else
+        // A host over ONE array takes its operand's lists whole, whatever their length.
+        let alone = host.Arrays.Length = 1
+        if not (plainInfo host || (alone && tilePlainInfoShape host)) then Error "the host is not a plain dense map or co-iteration (structured storage, symmetry, or a non-scalar kernel)" else
         match kernelOf host with
         | None -> Error "the host kernel is not a resolvable callable"
         | Some hk when not (plainKernel hk host.Arrays.Length) ->
@@ -4001,7 +4008,7 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
         | Some hk ->
         let mutable declineWhy = "no operand is a `compute`d inner map"
         let innerEligible (inner: ApplyInfo) : IRCallable option =
-            if not (plainInfo inner) then
+            if not (plainInfo inner || (alone && tilePlainInfoShape inner)) then
                 declineWhy <- "an inner map is not a plain dense map or co-iteration"
                 None
             elif inner.SDimsPerArray.Head <> host.SDimsPerArray.Head then

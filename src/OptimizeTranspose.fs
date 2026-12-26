@@ -771,6 +771,121 @@ let private tnAbsorbPointwise (ctx: TnContext) (mintedKernels: ResizeArray<IRId 
         | _ -> decline "the map is not a method_for application"
     | _ -> v
 
+/// A FOLD OF EVERY ROW OF A TRANSPOSE (`blade plan` rule `column-fold`): `method_for(transpose(X, [0, 1])) <@>
+/// lambda(col) -> reduce(col, op)`, or `prodsum(col, w)`, in a function body. The transpose is built for one reader, so
+/// the map becomes the one over X's columns, `method_for(range<C>) <@> lambda(j) -> reduce(method_for(range<R>) <@>
+/// lambda(i) -> X(i, j) * w(i), op)`: each column's cells in the same order, so the same bits. The C++ lane then runs it
+/// row by row (CodeGenLoopNest.tryGenColumnFoldNest).
+/// `stored`: the arrays of this body with cells of their own; `writes`: the body writes something (the transposed copy
+/// was a snapshot). The result is computed where the map stood: nothing in it can fail or be seen to run.
+let private tnRowFoldOfTranspose (ctx: TnContext) (mintedKernels: ResizeArray<IRId * IRCallable>) (subject: string) (writes: bool) (stored: Set<IRId>) (info: ApplyInfo) : IRExpr option =
+    let builder = ctx.builder
+    match info.Arrays, info.Loop, ctx.kernelOf info.Kernel with
+    | [ IRTranspose (IRVar (x, xt), d1, d2) ], IRMethodFor _, Some c
+        when min d1 d2 = 0 && max d1 d2 = 1 && c.Params.Length = 1 && info.KernelInputRanks = [ 1 ] && info.KernelOutputRank = 0
+             && not info.HasReynolds && info.KernelTDims.IsEmpty ->
+        let row = c.Params.Head.VarId
+        let elemOf (t: IRType) = match stripUnits t with ArrayElem at -> (match stripUnits at.ElemType with IRTScalar et -> Some et | _ -> None) | _ -> None
+        let literalAxis (ix: IRIndexType) = match ix.Extent with IRLit (IRLitInt n) -> n >= 4L | _ -> false
+        let outIndex = match stripUnits info.OutputType with ArrayElem at when at.IndexTypes.Length = 1 -> Some at.IndexTypes.Head | _ -> None
+        let zero (et: ElemType) (negative: bool) =
+            match et with
+            | ETFloat64 | ETFloat32 -> Some (IRLit (IRLitFloat (if negative then -0.0 else 0.0)))
+            | ETInt64 | ETInt32 -> Some (IRLit (IRLitInt 0L))
+            | _ -> None
+        // the fold: its kernel, its seed, and the cell's term from X's cell and the inner index
+        let vectorOk (e: IRExpr) =
+            match e with
+            | IRVar (w, t) -> stored.Contains w && (match stripUnits t with ArrayElem at -> not at.IsVirtual && at.IndexTypes.Length = 1 && at.IndexTypes.Head.IxKind = IxKPlain && at.IndexTypes.Head.Symmetry = SymNone | _ -> false)
+            | _ -> false
+        let plan =
+            match elemOf xt, c.Body with
+            | Some et, IRReduce (IRVar (r, _), fk, None) when r = row ->
+                (match ctx.kernelOf fk with
+                 | Some f ->
+                     (match f.Params, f.Body with
+                      | [ p0; p1 ], IRBinOp (_, IRAdd, IRVar (a, _), IRVar (b, _), _) when a = p0.VarId && b = p1.VarId ->
+                          zero et true |> Option.map (fun z -> (Choice1Of2 fk, z, (fun (cell: IRExpr) (_: IRExpr) -> cell)))
+                      | _ -> None)
+                 | None -> None)
+            | Some et, IRProdSum ops
+                when ops |> List.exists (function IRVar (r, _) -> r = row | _ -> false)
+                     && ops |> List.forall (function IRVar (r, _) when r = row -> true | e -> vectorOk e && elemOf (typeOf e) = Some et) ->
+                let term (cell: IRExpr) (vi: IRExpr) =
+                    ops |> List.map (function IRVar (r, _) when r = row -> cell | w -> IRIndex (w, [ vi ], None))
+                    |> List.reduce (fun l r -> IRBinOp (IRElementwise, IRMul, l, r, SrcLoc.Nowhere))
+                zero et false |> Option.map (fun z -> (Choice2Of2 (IRTScalar et), z, term))
+            | _ -> None
+        let decline (why: string) =
+            Blade.Effects.Decisions.record
+                { Blade.Effects.Rule = "column-fold"; Version = 1; Span = noSpan; Subject = subject
+                  Outcome = Blade.Effects.Declined why; Evidence = [ "the transpose is built and its rows are folded" ] }
+            None
+        (match ctx.rank2Dense xt, outIndex, plan with
+         | Some (ixR, ixC), Some ixOut, Some (foldKernel, seed, term) ->
+             match admission {
+                       do! require (columnFoldsEnabled ()) "disabled by BLADE_COLUMN_FOLDS"
+                       do! require (stored.Contains x) "the transposed array is not a parameter or a computed local of this function"
+                       do! require (not writes) "the function writes, and the transposed copy is the snapshot that keeps the earlier cells"
+                       do! require (literalAxis ixR && literalAxis ixC) "an axis has no literal length of at least 4"
+                       do! require (not c.IsOmpParallel && not c.IsCudaKernel && not c.IsMpiParallel) "the kernel asks for threads or a device" } with
+             | Error why -> decline why
+             | Ok () ->
+                 let tagTy (ix: IRIndexType) =
+                     match ix.Tag with
+                     | Some t -> IRTIdxTagged (IRTScalar ETInt64, IRefNamed t)
+                     | None -> IRTScalar ETInt64
+                 let pi, pj = builder.FreshId(), builder.FreshId()
+                 let vi, vj = IRVar (pi, tagTy ixR), IRVar (pj, tagTy ixC)
+                 let elemTy = match stripUnits xt with ArrayElem at -> at.ElemType | t -> t
+                 let body = term (IRIndex (IRVar (x, xt), [ vi; vj ], None)) vi
+                 let xCapture : CaptureInfo =
+                     match c.Captures |> List.tryFind (fun k -> k.Id = x) with
+                     | Some k -> k
+                     | None -> { Id = x; Name = $"__v{x}"; Type = xt; IsMutable = false }
+                 let captures = xCapture :: (c.Captures |> List.filter (fun k -> k.Id <> x))
+                 let named (l: IRCallable) = { l with SourceName = anonymousCallableName (Some subject) "lambda"; IsRepro = c.IsRepro }
+                 let index (name: string) (id: IRId) (ix: IRIndexType) : IRParam = { Name = name; Type = tagTy ix; Index = 0; VarId = id; Stated = [] }
+                 let inner =
+                     named (mkLambdaCallable builder [ index "__cfi" pi ixR ] body elemTy
+                                ({ Id = pj; Name = "__cfj"; Type = tagTy ixC; IsMutable = false } :: captures) false [] [] false false 256 false)
+                 let foldExpr =
+                     match foldKernel with
+                     | Choice1Of2 fk -> fk
+                     | Choice2Of2 sc ->
+                         // prodsum's own sum, as a kernel: it carries the body's demand
+                         let a, b = builder.FreshId(), builder.FreshId()
+                         let add =
+                             named (mkLambdaCallable builder
+                                        [ { Name = "a"; Type = sc; Index = 0; VarId = a; Stated = [] }; { Name = "b"; Type = sc; Index = 1; VarId = b; Stated = [] } ]
+                                        (IRBinOp (IRElementwise, IRAdd, IRVar (a, sc), IRVar (b, sc), SrcLoc.Nowhere)) sc [] false [] [] false false 256 false)
+                         mintedKernels.Add((c.Id, add))
+                         IRVar (add.Id, mkFuncArrow [ sc; sc ] sc)
+                 let mapOver (ix: IRIndexType) (kernel: IRCallable) (param: IRType) (out: IRType) (outAt: IRType) =
+                     let ix' = { ix with Id = builder.FreshId() }
+                     let range = IRRange ([ ix' ], None)
+                     let at : IRArrayType = { ElemType = tagTy ix; IndexTypes = [ ix' ]; IsVirtual = true; Identity = None }
+                     let ident = coIterIdentityOf builder range
+                     IRApplyCombinator
+                         { Loop = IRMethodFor { Arrays = [ range ]; Identities = [ ident ]; ArrayTypes = [ at ]; SDimsPerArray = [ 1 ]; TotalSDims = 1; SharedIndexTypes = [] }
+                           Kernel = IRVar (kernel.Id, mkFuncArrow [ param ] out)
+                           Arrays = [ range ]; Identities = [ ident ]; ArrayTypes = [ at ]; SharedIndexTypes = []
+                           SymcomStates = [ SCNeither ]; TriangularLevels = [ false ]
+                           SDimsPerArray = [ 1 ]; KernelInputRanks = [ 0 ]; KernelOutputRank = 0
+                           KernelTDims = []; SpeedupFactor = 1L; ReynoldsSpeedup = 1L; HasReynolds = false
+                           OutputType = outAt; IsCoIteration = false }
+                 let column = mapOver ixR inner (tagTy ixR) elemTy (mkArrayLike { ElemType = elemTy; IndexTypes = [ ixR ]; IsVirtual = false; Identity = None })
+                 let outer =
+                     named (mkLambdaCallable builder [ index "__cfj" pj ixC ] (IRReduceCompute (column, foldExpr, seed)) c.RetType captures false [] [] false false 256 false)
+                 mintedKernels.Add((c.Id, inner))
+                 mintedKernels.Add((c.Id, outer))
+                 Blade.Effects.Decisions.record
+                     { Blade.Effects.Rule = "column-fold"; Version = 1; Span = noSpan; Subject = subject; Outcome = Blade.Effects.Applied
+                       Evidence = [ $"no transpose of the {ctx.extentTxt ixR} x {ctx.extentTxt ixC} array: its columns are folded where they stand, each in the written order (bitwise)" ] }
+                 Some (IRCompute (mapOver { ixOut with Extent = ixC.Extent } outer (tagTy ixC) c.RetType info.OutputType))
+         | _ -> None)
+    | _ -> None
+
 /// FORM B of the fold absorption, the fused terminal (lifted from normalizeTransposesModule, cleanup
 /// item 2): the setup through the context.
 let private tnAbsorbFoldCompute (ctx: TnContext) (subject: string) (inRepro: bool) (prms: Set<IRId>) (comp: IRExpr) (k: IRExpr) (seed: IRExpr) : IRExpr =
@@ -1230,6 +1345,55 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
             match evidence with
             | Error why -> TnfDecline (why, shape)
             | Ok why -> TnfApply (nfExpr, shape, why)
+        // A fold of every row of a transpose, in a function body.
+        let storedHere =
+            lazy (
+                let mutable acc = locals
+                iterIRExpr (fun n -> match n with IRLet (id, (IRCompute _ as v), _) when (try aliasableArrayType (typeOf v) with _ -> false) -> acc <- acc.Add id | _ -> ()) root
+                acc)
+        let bodyWrites = lazy (mayWrite root)
+        let decided = System.Collections.Generic.Dictionary<IRExpr, IRExpr option>(HashIdentity.Reference)
+        let rowFold (info: ApplyInfo) : IRExpr option =
+            if site.IsSome || (match info.Arrays with [ IRTranspose _ ] -> false | _ -> true) then None
+            else
+                match decided.TryGetValue info.Kernel with
+                | true, r -> r
+                | _ ->
+                    let r = tnRowFoldOfTranspose ctx mintedKernels subject bodyWrites.Value storedHere.Value info
+                    decided[info.Kernel] <- r
+                    r
+        let letFolds = System.Collections.Generic.Dictionary<IRId, IRExpr option>()
+        let letFold (id: IRId) (t: IRExpr) (body: IRExpr) : IRExpr option =
+            match letFolds.TryGetValue id with
+            | true, r -> r
+            | _ ->
+                // (a map repeats its operand in its Loop record: a map over t is one reader, any other name is another)
+                let mutable elsewhere = false
+                let mutable maps = 0
+                // WALKER: spine -- counts the readers of one name; every node not a map over it walks all its children
+                let rec scan (e: IRExpr) =
+                    match e with
+                    | IRVar (x, _) when x = id -> elsewhere <- true
+                    | IRApplyCombinator { Arrays = [ IRVar (x, _) ]; Kernel = k } when x = id ->
+                        maps <- maps + 1
+                        scan k
+                    | _ -> childrenOf e |> List.iter scan
+                scan body
+                let captured = funcs |> Map.exists (fun _ f -> f.Captures |> List.exists (fun c -> c.Id = id))
+                let mutable taken = false
+                let body' =
+                    if elsewhere || maps <> 1 || captured then body
+                    else
+                        body |> mapIRExpr (fun n ->
+                            match n with
+                            | IRApplyCombinator ({ Arrays = [ IRVar (x, _) ] } as info) when x = id ->
+                                let info' = { info with Arrays = [ t ] }
+                                if (rowFold info').IsSome then taken <- true
+                                IRApplyCombinator info'
+                            | n -> n)
+                let r = if taken then Some body' else None
+                letFolds[id] <- r
+                r
         let rec go (copyBind: bool) (e: IRExpr) : IRExpr =
             match e with
             | IRTranspose _ | IRArrayNegate _ | IRArrayConjugate _ ->
@@ -1333,6 +1497,8 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
                 | TnfApply (nfExpr, shape, why) ->
                     recordTransposeNF subject Blade.Effects.Applied [ shape; why; tnfLegality; tnfCost ops0 base1 ]
                     nfExpr
+            | IRCompute (IRApplyCombinator info) when site.IsNone && (rowFold info).IsSome -> (rowFold info).Value
+            | IRApplyCombinator info when site.IsNone && (rowFold info).IsSome -> (rowFold info).Value
             | IRReduceCompute (comp, k, seed) ->
                 absorbFoldCompute subject inRepro locals (go false comp) (go false k) (go false seed)
             // RULE 4, A STRUCTURAL-MAP RELATION in the sharing partition (plan
@@ -1369,6 +1535,8 @@ let normalizeTransposesModule (builder: IRBuilder) (programFuncs: IRCallable lis
             // A block let's value: an assignable ARRAY let (MutableArrayLets)
             // deep-copies an existing array (genVarAliasBinding, Interp.Core,
             // EmitLlvm.bindNamed), like an assignable module binding.
+            // `let t = transpose(X)` whose one reader is a row fold over t: the reader takes the transpose in place
+            | IRLet (id, (IRTranspose _ as t), body) when site.IsNone && (letFold id t body).IsSome -> go false (letFold id t body).Value
             | IRLet (id, v, body) ->
                 let isCopy =
                     modul.MutableArrayLets.Contains id

@@ -8033,6 +8033,7 @@ and private genReduceArrayFoldCode (ctx: CodeGenContext) (kernelExpr: IRExpr) (i
         // type-checks without narrowing/conversion warnings.
         let (wrapperCode, wname) = genCallableWrapper ctx.VarNames name callable
         let wrapperLines = wrapperCode |> List.map (fun s -> ind + s)
+        let cellsPtr = "&" + elemAt "0"
         // Seed and loop start: without init, seed = arr[0], fold from 1;
         // with init, seed = init, fold over ALL elements from 0.
         let (seedStr, loopStart) =
@@ -8185,6 +8186,40 @@ and private genReduceArrayFoldCode (ctx: CodeGenContext) (kernelExpr: IRExpr) (i
                 $"{ind}        delete[] {partName};"
                 $$"""{{ind}}    }"""
                 $"{ind}}}"
+            ]
+        // A MAXIMUM OR A MINIMUM (CodeGenExprSupport.foldKernelPick): vectors
+        // with the serial chain's bits, so no licence is asked.
+        | None, None when (pickFoldOf callable elemStr boundExpr).IsSome ->
+            let kind = (pickFoldOf callable elemStr boundExpr).Value
+            (foldLanesUsedCell ()).Value <- true
+            recordFoldForm name (pickFoldLabel kind) "reduce over a materialized array"
+            let ptr = $"{cellsPtr} + {loopStart}"
+            elemErrCode @ guardLines @ pathBSuppressedNote () @ [
+                $"{ind}// reduce: {(pickFoldLabel kind)}"
+                $"{ind}{elemStr} {name} = {seedStr};"
+                $"""{ind}{name} = {(pickFoldCells elemStr kind name ptr $"{boundExpr} - {loopStart}")};"""
+            ]
+        // A licensed (+) or (*): interleaved chains from the array's first cell
+        // (blade_fold::terms), one operand, no pragma, a value that depends on
+        // the data and the chain count alone.
+        | None, None when fpReassocEnabled () && foldReorderLicensed callable && foldFailRefusal.IsNone && (truthFoldOf callable elemStr).IsSome ->
+            (foldLanesUsedCell ()).Value <- true
+            recordFoldForm name truthFoldLabel "reduce over a materialized array"
+            let search = truthFoldCells (truthFoldOf callable elemStr).Value (if initExpr.IsSome then Some seedStr else None) cellsPtr boundExpr
+            elemErrCode @ guardLines @ pathBSuppressedNote () @ [ $"{ind}bool {name} = {search};" ]
+        | None, None when fpReassocEnabled () && foldReorderLicensed callable && foldFailRefusal.IsNone
+                          && (fpReassocSimdOp callable elemStr).IsSome && (termsFoldChains boundExpr).IsSome ->
+            let op = (fpReassocSimdOp callable elemStr).Value
+            let b = (termsFoldChains boundExpr).Value
+            (foldLanesUsedCell ()).Value <- true
+            recordFoldForm name (termsFoldLabel b) "reduce over a materialized array"
+            let ptrName = $"__rp_{name}"
+            let call = termsFoldCall elemStr elemStr op b boundExpr "__ri" [] $"{ptrName}[__ri]"
+            elemErrCode @ guardLines @ (if initExpr.IsSome then wrapperLines else []) @ pathBSuppressedNote () @ [
+                $"{ind}// reduce: {b} interleaved chains (licensed reorder)"
+                $"{ind}const {elemStr}* {ptrName} = {cellsPtr};"
+                (if initExpr.IsSome then $"{ind}{elemStr} {name} = {wname}({seedStr}, {call});"
+                 else $"{ind}{elemStr} {name} = {call};")
             ]
         | None, None when fpReassocEnabled () && foldReorderLicensed callable && foldFailRefusal.IsNone ->
             // BLADE_FP_REASSOC. The user did not write `omp`, so there are
@@ -10502,7 +10537,20 @@ and private genReduceLaneLines (ctx: CodeGenContext) (ind: string) (name: string
     | [lvl] when fpReassocEnabled () && licensedFold
                  && (cg.FoldChunk.IsNone || not (ompThreadEmissionEnabled ()))
                  && (laneable lvl || (domainPlanOfLevel lvl).IsSome) ->
-        genReduceLanesOneLevel ctx ind name wname elemStr callable cg dotClass rowViewOuterCensus lvl
+        genReduceLanesOneLevel ctx ind name wname elemStr callable cg dotClass rowViewOuterCensus single lvl
+    // A maximum or a minimum needs no licence (its forms have the serial chain's bits).
+    | [lvl] when (cg.FoldChunk.IsNone || not (ompThreadEmissionEnabled ()))
+                 && laneable lvl
+                 && not (exprMayWriteIn ctx.DeferredComputations cg.KernelExpr)
+                 && ((pickFoldOf callable elemStr "n").IsSome || (pickBySearchOf ctx callable cg lvl).IsSome) ->
+        genReduceLanesOneLevel ctx ind name wname elemStr callable cg dotClass rowViewOuterCensus single lvl
+    | _ :: _ :: _ when (cg.FoldChunk.IsNone || not (ompThreadEmissionEnabled ()))
+                       && not (ompTestModeEnabled ())
+                       && not cg.OmpRequested && not callable.IsOmpParallel
+                       && cg.Bindings |> List.forall laneable
+                       && not (exprMayWriteIn ctx.DeferredComputations cg.KernelExpr) ->
+        let licensedOp = if fpReassocEnabled () && licensedFold then fpReassocSimdOp callable elemStr else None
+        genReduceNestTerms ctx ind name elemStr callable single cg licensedOp
     | _ -> None
 
 // The dot-class recogniser (blade_fold_lanes.hpp's forms):
@@ -10714,7 +10762,7 @@ and private genReduceLanesRowView (ctx: CodeGenContext) (ind: string) (name: str
 
 /// The one-level licensed lane forms (their comment is at the guard in genReduceLaneLines), tried in order:
 /// a closed-form domain, the dot-class vector form, the simd reduction, and the K-lane form.
-and private genReduceLanesOneLevel (ctx: CodeGenContext) (ind: string) (name: string) (wname: string) (elemStr: string) (callable: IRCallable) (cg: LoopNestCodeGen) (dotClass: LoopIndexBinding -> (FoldVecKind * string list) option) (rowViewOuterCensus: string option) (lvl: LoopIndexBinding) : string list option =
+and private genReduceLanesOneLevel (ctx: CodeGenContext) (ind: string) (name: string) (wname: string) (elemStr: string) (callable: IRCallable) (cg: LoopNestCodeGen) (dotClass: LoopIndexBinding -> (FoldVecKind * string list) option) (rowViewOuterCensus: string option) (single: ApplyInfo) (lvl: LoopIndexBinding) : string list option =
     // The nest's own element peels and kernel expression,
     // built exactly as genLoopNestStreamed builds them for
     // one level. `restrictPeelSites` is provably EMPTY for
@@ -10800,6 +10848,11 @@ and private genReduceLanesOneLevel (ctx: CodeGenContext) (ind: string) (name: st
         withI64SplitScope (domainPlanOfLevel lvl).IsSome (fun () ->
             (genKernelExprWithReynolds cg.KernelExpr cg.KernelParams
                  false false nameMap paramFinalNames).CppExpr)
+    // the rows it reads by this level's index, taken ahead of the loop
+    let (rowDecls, bodyExpr) =
+        if (domainPlanOfLevel lvl).IsSome || (memoHotBody bodyExpr).IsSome || exprMayWriteIn ctx.DeferredComputations cg.KernelExpr then ([], bodyExpr)
+        else hoistRowReads "s" (rangeIndexNames lvl) (vectorsRead nameMap cg.KernelExpr) peels bodyExpr
+    let aliasDecls = aliasDecls @ rowDecls
     // OPERAND STREAMS the body reads: the distinct real
     // arrays peeled at this level (a dot reads two; a
     // self-dot `zip(x, x)` reads one pointer and counts as
@@ -10830,6 +10883,37 @@ and private genReduceLanesOneLevel (ctx: CodeGenContext) (ind: string) (name: st
                 else ompThreadsSuppressedReason ()
             [ $"{ind}/* {(ompSuppressedPhrase why)} */" ]
         else []
+    match pickBySearchOf ctx callable cg lvl with
+    | Some (by, keyCpp, keyExpr) ->
+        // A FOLD THAT ENDS WITH ONE CELL'S TUPLE: the place first, in vectors, then the tuple there.
+        let storedKey =
+            match keyExpr with
+            | IRVar (v, _) ->
+                lvl.Elements |> List.tryPick (fun e ->
+                    if e.ParamVarId = v && e.Virtual.IsRealArray && e.ArrayRank = 1 && irTypeToCpp e.ArrayElemType = keyCpp
+                    then Map.tryFind e.ArrayName srcAliases else None)
+            | _ -> None
+        let seedKey = $"std::get<{by.Component}>({name})"
+        let search =
+            let call = $"""blade_fold::pick_at<{by.Kind}, {(if by.NanFirst then "true" else "false")}>"""
+            match storedKey with
+            | Some p -> $"{call}::cells({seedKey}, {p}, (size_t)({boundStr}))"
+            | None ->
+                let key = (genKernelExprWithReynolds keyExpr cg.KernelParams false false nameMap paramFinalNames).CppExpr
+                let pre = peels |> List.map (fun p -> p + " ") |> String.concat ""
+                $"{call}::terms<{keyCpp}>({seedKey}, (size_t)({boundStr}), [&](size_t {lvl.IndexName}) -> {keyCpp} {{ {pre}return {key}; }})"
+        (foldLanesUsedCell ()).Value <- true
+        recordFoldForm name (pickByLabel by) "reduce over a deferred computation (one level); the tuple is built once, at that cell"
+        let pre = peels |> List.map (fun p -> p + " ") |> String.concat ""
+        Some (
+            chunkNote @
+            [ $"{ind}/* reduce over computation: {(pickByLabel by)} */"
+              $"{ind}{{" ]
+            @ (aliasDecls |> List.map (fun s -> ind + "    " + s))
+            @ [ $"{ind}    const int64_t __rat = {search};"
+                $"{ind}    if (__rat >= 0) {name} = [&](size_t {lvl.IndexName}) -> {elemStr} {{ {pre}return {bodyExpr}; }}((size_t)__rat);"
+                $"{ind}}}" ])
+    | None ->
     match domainPlanOfLevel lvl with
     | Some plan ->
         genReduceLanesDomain ind name elemStr callable cg chunkNote (cellPtrs |> List.map (fun (_, _, decl) -> decl)) peels bodyExpr lvl plan
@@ -10838,7 +10922,23 @@ and private genReduceLanesOneLevel (ctx: CodeGenContext) (ind: string) (name: st
     | Some (kind, ops) ->
         genReduceLanesDotVector ind name wname elemStr chunkNote aliasDecls srcAliases boundStr kind ops
     | None ->
+    match pickFoldOf callable elemStr boundStr with
+    | Some kind -> genReducePickTerms ind name elemStr chunkNote aliasDecls peels bodyExpr boundStr lvl kind
+    | None ->
+    match truthFoldOf callable elemStr with
+    // `any` / `all` of a condition: the terms are evaluated until a block decides, so none may write or fail
+    | Some op when not (exprMayWriteIn ctx.DeferredComputations cg.KernelExpr)
+                   && Blade.IRTotality.auditApply resolveCallable (fun id -> Map.tryFind id ctx.DeferredComputations) (fun id -> Map.containsKey id ctx.DeferredComputations) single = Ok () ->
+        (foldLanesUsedCell ()).Value <- true
+        recordFoldForm name truthFoldLabel "reduce over a deferred computation (one level)"
+        Some (
+            chunkNote @ [ $"{ind}{{" ] @ (aliasDecls |> List.map (fun s -> ind + "    " + s))
+            @ [ $"{ind}    {name} = {(truthFoldTerms op (truthFoldFlag lvl) name boundStr lvl.IndexName peels bodyExpr)};"
+                $"{ind}}}" ])
+    | _ ->
     match fpReassocSimdOp callable elemStr with
+    | Some opStr when (termsFoldChains boundStr).IsSome && (memoHotBody bodyExpr).IsNone ->
+        genReduceTerms ind name elemStr chunkNote aliasDecls peels bodyExpr boundStr lvl opStr (termsFoldChains boundStr).Value
     | Some opStr ->
         genReduceLanesSimd ind name chunkNote aliasDecls peels bodyExpr boundStr streams lvl opStr
     | None ->
@@ -10958,6 +11058,128 @@ and private genReduceLanesDotVector (ind: string) (name: string) (wname: string)
         @ (aliasDecls |> List.map (fun s -> ind + "    " + s))
         @ [ $"{ind}    {name} = {wname}({name}, {call});"
             $"{ind}}}" ])
+
+/// The search a tuple-picking fold becomes (CodeGenExprSupport.foldKernelPickBy): the map answers a tuple written in
+/// place, writes nothing, its other components cannot fail (they are evaluated at one cell only), and the key is one
+/// of the tuple's parts. The kind, the key's C++ type, and the key's expression.
+and private pickBySearchOf (ctx: CodeGenContext) (callable: IRCallable) (cg: LoopNestCodeGen) (lvl: LoopIndexBinding) : (PickBy * string * IRExpr) option =
+    match pickByFoldOf callable, cg.KernelExpr with
+    | Some (by, keyCpp), IRTuple parts
+        when by.Component < parts.Length && (domainPlanOfLevel lvl).IsNone && simdReducibleElem keyCpp
+             && not (exprMayWriteIn ctx.DeferredComputations cg.KernelExpr)
+             && parts |> List.indexed |> List.forall (fun (k, part) -> k = by.Component || cannotFail part) ->
+        Some (by, keyCpp, parts[by.Component])
+    | _ -> None
+
+/// The names under which a level's kernel reads the loop's own index: the parameters of its plain ranges from 0.
+and private rangeIndexNames (lvl: LoopIndexBinding) : string list =
+    lvl.Elements |> List.choose (fun e ->
+        match e.Virtual with
+        | VirtualRange (None | Some (IRLit (IRLitInt 0L))) -> Some e.ParamName
+        | _ -> None)
+
+/// A maximum or minimum over one level's terms: evaluated in order, each once, in blocks, and picked in vectors
+/// (blade_fold::pick). The serial chain's bits, so it asks for no licence.
+and private genReducePickTerms (ind: string) (name: string) (elemStr: string) (chunkNote: string list) (aliasDecls: string list) (peels: string list) (bodyExpr: string) (boundStr: string) (lvl: LoopIndexBinding) (kind: int) : string list option =
+    (foldLanesUsedCell ()).Value <- true
+    recordFoldForm name (pickFoldLabel kind) "reduce over a deferred computation (one level)"
+    Some (
+        chunkNote @
+        [ $"{ind}/* reduce over computation: {(pickFoldLabel kind)} */"
+          $"{ind}{{" ]
+        @ (aliasDecls |> List.map (fun s -> ind + "    " + s))
+        @ [ $"{ind}    {name} = {(pickFoldTerms elemStr kind name boundStr lvl.IndexName peels bodyExpr)};"
+            $"{ind}}}" ])
+
+/// A licensed (+) or (*) over one level's terms in interleaved chains (blade_fold::terms).
+and private genReduceTerms (ind: string) (name: string) (elemStr: string) (chunkNote: string list) (aliasDecls: string list) (peels: string list) (bodyExpr: string) (boundStr: string) (lvl: LoopIndexBinding) (opStr: string) (chains: int) : string list option =
+    (foldLanesUsedCell ()).Value <- true
+    recordFoldForm name (termsFoldLabel chains) "reduce over a deferred computation (one level)"
+    Some (
+        chunkNote @
+        [ $"{ind}/* reduce over computation: {chains} interleaved chains (licensed reorder) */"
+          $"{ind}{{" ]
+        @ (aliasDecls |> List.map (fun s -> ind + "    " + s))
+        @ [ $"{ind}    {name} = {name} {opStr} {(termsFoldCall elemStr (narrowestCell elemStr lvl) opStr chains boundStr lvl.IndexName peels bodyExpr)};"
+            $"{ind}}}" ])
+
+/// A fold over a nest whose levels are plain rectangles: over dense arrays read cell by cell, ONE sweep of their
+/// pools (the flat plan of the elementwise maps, CodeGenLoopNest.flatElementwisePlanOf: the pool's order is the
+/// nest's), else the outer levels as loops and the innermost as one level's terms. `licensedOp` is the operator of a
+/// licensed (+) or (*); None leaves the maximum and minimum folds, whose value no form changes.
+and private genReduceNestTerms (ctx: CodeGenContext) (ind: string) (name: string) (elemStr: string) (callable: IRCallable) (single: ApplyInfo) (cg: LoopNestCodeGen) (licensedOp: string option) : string list option =
+    let where levels = $"reduce over a deferred computation ({levels})"
+    let foldOf (nExpr: string) (idx: string) (prelude: string list) (body: string) =
+        match pickFoldOf callable elemStr nExpr, licensedOp, termsFoldChains nExpr with
+        | Some kind, _, _ -> Some (pickFoldLabel kind, pickFoldTerms elemStr kind name nExpr idx prelude body)
+        | None, Some op, Some b -> Some (termsFoldLabel b, $"{name} {op} {termsFoldCall elemStr (narrowestCell elemStr (List.last cg.Bindings)) op b nExpr idx prelude body}")
+        | _ -> None
+    let flat =
+        match single.ArrayTypes with
+        | first :: _ when cg.Bindings.Length > 1 && not cg.FoldChunk.IsSome ->
+            let asMap =
+                { cg with
+                    FoldWrapper = None; OmpRequested = false
+                    OutputType = mkArrayLike { first with ElemType = callable.RetType } }
+            flatElementwisePlanOf ctx.StreamedArrays single.ArrayTypes asMap ctx.VarNames 0
+            |> Option.filter (fun fp -> fp.AllDense && not fp.ProducerWrites)
+        | _ -> None
+    match flat with
+    | Some fp ->
+        let cells = string fp.Cells
+        let stored = fp.OperandPools |> List.tryFind (fun p -> fp.Body = $"{p}[__fk]")
+        (match pickFoldOf callable elemStr cells, stored with
+         | Some kind, Some pool -> Some (pickFoldLabel kind, pickFoldCells elemStr kind name pool cells)
+         | _ -> foldOf cells "__fk" [] fp.Body)
+        |> Option.map (fun (label, call) ->
+            (foldLanesUsedCell ()).Value <- true
+            recordFoldForm name label (where $"{cg.Bindings.Length} levels as one sweep of {cells} cells")
+            [ $"{ind}/* reduce over computation: {label}, {cg.Bindings.Length} levels as one sweep of the pool */"
+              $"{ind}{{" ]
+            @ (fp.OperandDecls |> List.map (fun d -> ind + "    " + d))
+            @ [ $"{ind}    {name} = {call};"
+                $"{ind}}}" ])
+    | None ->
+    let levels = cg.Bindings
+    let inner = List.last levels
+    let innerBound = genLoopBoundExpr (compoundArrayNamesOf levels) inner
+    // decided before anything is rendered: some kernel emitters register what they emit
+    if (foldOf innerBound "" [] "").IsNone then None
+    else
+    let restrictSites = restrictPeelSites levels
+    let mutable currentNames : Map<int, string> = Map.empty
+    let mutable paramFinalNames : Map<IRId, string> = Map.empty
+    let peelsOf (levelIdx: int) (lvl: LoopIndexBinding) =
+        let mutable declared : Map<string, string> = Map.empty
+        [ for elem in lvl.Elements do
+            let currentName = Map.tryFind elem.ArrayPosition currentNames |> Option.defaultValue elem.ArrayName
+            let rawRow = Set.contains (levelIdx, elem.ArrayPosition) restrictSites
+            let (peelCode, newName) = genElementBindingPeel rawRow lvl elem currentName
+            if Map.tryFind newName declared <> Some peelCode then yield peelCode
+            declared <- Map.add newName peelCode declared
+            currentNames <- Map.add elem.ArrayPosition newName currentNames
+            match elem.Virtual with
+            | VirtualRange _ | VirtualReverse -> paramFinalNames <- Map.add elem.ParamVarId elem.ParamName paramFinalNames
+            | RealArray -> paramFinalNames <- Map.add elem.ParamVarId newName paramFinalNames ]
+    let peels = levels |> List.mapi peelsOf
+    let nameMap = paramFinalNames |> Map.fold (fun acc k v -> Map.add k v acc) ctx.VarNames
+    let nameMap = withCaptureNames EnclosingNamesWin cg.Captures nameMap
+    let body = (genKernelExprWithReynolds cg.KernelExpr cg.KernelParams false false nameMap paramFinalNames).CppExpr
+    let (rowDecls, body) = hoistRowReads "s" (rangeIndexNames inner) (vectorsRead nameMap cg.KernelExpr) (List.last peels) body
+    foldOf innerBound inner.IndexName (List.last peels) body
+    |> Option.map (fun (label, call) ->
+        (foldLanesUsedCell ()).Value <- true
+        recordFoldForm name label (where $"{levels.Length} levels, the innermost in this form")
+        let outer = List.zip levels peels |> List.take (levels.Length - 1)
+        let pad k = ind + String.replicate k "    "
+        [ $"{ind}/* reduce over computation: {label}, on the innermost of {levels.Length} levels */" ]
+        @ (outer |> List.mapi (fun k (lvl, ps) ->
+               let bound = genLoopBoundExpr (compoundArrayNamesOf levels) lvl
+               [ $"{pad k}for (size_t {lvl.IndexName} = 0; {lvl.IndexName} < {bound}; {lvl.IndexName}++) {{" ]
+               @ (ps |> List.map (fun p -> pad (k + 1) + p))) |> List.concat)
+        @ (rowDecls |> List.map (fun d -> pad outer.Length + d))
+        @ [ $"{pad outer.Length}{name} = {call};" ]
+        @ [ for k in outer.Length - 1 .. -1 .. 0 -> pad k + "}" ])
 
 /// The simd-reduction form of genReduceLanesOneLevel.
 and private genReduceLanesSimd (ind: string) (name: string) (chunkNote: string list) (aliasDecls: string list) (peels: string list) (bodyExpr: string) (boundStr: string) (streams: int) (lvl: LoopIndexBinding) (opStr: string) : string list option =
@@ -11275,9 +11497,14 @@ and private genReduceComputeFusedTree (ctx: CodeGenContext) (ind: string) (name:
                     joinThreadAudit ctx.DeferredComputations
                         (infos |> List.mapi (fun i info -> ($"leaf {i}'s map kernel", info)))
                         [ ("the join's fold kernel", callable) ])
+        // One level, every leg with a form of its own: interleaved chains.
+        let inChains =
+            match joinThread, effects () with
+            | Some (Ok _), _ | _, Error _ -> None
+            | _ -> joinInChains sm leafCgs (leafNames |> List.map (fun ln -> (ln, callable, elemStr, wname))) ctx.VarNames ctx.Indent
         (match joinThread with
          | Some (Ok plan) -> recordFoldForm name (joinedFoldForm plan) $"fused fold over {leafNames.Length} leaves (one traversal, one team)"
-         | _ -> recordFoldForm name form $"fused fold over {leafNames.Length} leaves (one traversal)")
+         | _ -> recordFoldForm name (match inChains with Some (label, _) -> label | None -> form) $"fused fold over {leafNames.Length} leaves (one traversal)")
         // A `where omp` on the shared kernel that did not get the
         // team: the thread half is declined -- never silently --
         // with the first failed condition.
@@ -11286,7 +11513,11 @@ and private genReduceComputeFusedTree (ctx: CodeGenContext) (ind: string) (name:
             | Some (Error why) when callable.IsOmpParallel ->
                 [ ind + "/* " + ompSuppressedPhrase why + " */" ]
             | _ -> []
-        let loopCode = sp @ ompNote @ genFusedLoopNestStreamedJoined simdFold joinThread sm leafCgs ctx.VarNames ctx.Indent false None
+        let loopCode =
+            sp @ ompNote
+            @ (match inChains with
+               | Some (_, lines) -> lines
+               | None -> genFusedLoopNestStreamedJoined simdFold joinThread sm leafCgs ctx.VarNames ctx.Indent false None)
         let tupleLine = $"""{ind}auto {name} = std::make_tuple({(leafNames |> String.concat ", ")});"""
         // Destructure sub-bindings resolve through TupleChildren
         // straight to the accumulator names (the fusion-tree
@@ -11625,9 +11856,14 @@ and genReduceJoinCore (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
                         ((infos |> List.mapi (fun i info -> ($"leg {i}'s map kernel", info)))
                          @ (sharedIds |> List.map (fun (id, di) -> ($"shared producer '{sharedName id}'", di))))
                         (callables |> List.mapi (fun i cb -> ($"leg {i}'s fold kernel", cb))))
+        // One level, every leg with a form of its own: interleaved chains.
+        let inChains =
+            match joinThread, effects () with
+            | Some (Ok _), _ | _, Error _ -> None
+            | _ -> joinInChains sm allCgs (List.zip3 leafNames callables elemStrs |> List.map2 (fun w (a, c, t) -> (a, c, t, w)) wnames) ctx.VarNames ctx.Indent
         (match joinThread with
          | Some (Ok plan) -> recordFoldForm name (joinedFoldForm plan) $"reduction join of {leafNames.Length} legs (one traversal, one team)"
-         | _ -> recordFoldForm name form $"reduction join of {leafNames.Length} legs (one traversal)")
+         | _ -> recordFoldForm name (match inChains with Some (label, _) -> label | None -> form) $"reduction join of {leafNames.Length} legs (one traversal)")
         // `where omp` on a leg's fold kernel that did not get the team: the
         // request's thread half is declined -- with the census line and the
         // first failed condition, never silently (bench gap G7 / F4).
@@ -11636,7 +11872,11 @@ and genReduceJoinCore (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBui
             | Some (Error why) when callables |> List.exists (_.IsOmpParallel) ->
                 [ ind + "/* " + ompSuppressedPhrase why + " */" ]
             | _ -> []
-        let loopCode = sp @ ompNote @ genFusedLoopNestStreamedJoined simdFold joinThread sm allCgs ctx.VarNames ctx.Indent false None
+        let loopCode =
+            sp @ ompNote
+            @ (match inChains with
+               | Some (_, lines) -> lines
+               | None -> genFusedLoopNestStreamedJoined simdFold joinThread sm allCgs ctx.VarNames ctx.Indent false None)
         let tupleLine = $"""{ind}auto {name} = std::make_tuple({(leafNames |> String.concat ", ")});"""
         let shareNote =
             if sharedIds.IsEmpty then []

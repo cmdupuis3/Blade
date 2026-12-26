@@ -3,7 +3,8 @@
 Status: built. A sum of floating-point numbers depends on the order of its additions. Blade uses the
 fastest order the program allows, and gives a reproducible one when asked. The contract is
 [formalism.md](../formalism.md) §2.4; the knobs are in
-[knob-notes.md](../reference/knob-notes.md). Tests: `blade test omp-reduce`, `blade test setup`.
+[knob-notes.md](../reference/knob-notes.md). Tests: `blade test omp-reduce`, `blade test setup`,
+`tests/corpus/loops/7601` and `7602`, `functions/7604`.
 
 ## When a fold may be reordered
 
@@ -13,6 +14,7 @@ fastest order the program allows, and gives a reproducible one when asked. The c
 | a kernel marked `where omp` or `comm(a, b)`, when the compiler can prove it associative | free |
 | a kernel marked so, but not proved associative, such as `(a + b) / 2.0` | first to last |
 | a kernel that can fail (integer division, a checked read) or that writes | first to last |
+| a kernel that picks one of its two arguments by a comparison (a maximum, a minimum) | the answer of first to last, in vectors, in every build |
 | any other kernel | first to last |
 
 Reordering changes values in the last digits. It never changes which failures can happen: that is why a
@@ -23,15 +25,28 @@ kernel that may fail keeps its order.
 `blade plan` prints one line per fold:
 
 ```
-[fold-form] s: applied  [K-lanes(8); reduce over a materialized array]
-[fold-form] p: applied  [simd-reduction; ...]
+[fold-form] s: applied  [chains(32) over terms; reduce over a materialized array]
+[fold-form] p: applied  [simd K-lanes(8) dot; prodsum]
+[fold-form] m: applied  [maximum in vectors, the serial chain's bits; ...]
 [fold-form] h: declined -- serial (associativity not proved: ...)
 [fold-form] w: declined -- serial (no reorder licence)
 ```
 
 A free fold is split into several running totals that fit the machine's vector units. This also covers
-folds over a map that is never stored, and several folds in one pass (`<&!>`). `where omp` allows threads
-as well, and still vectorizes in a build without them. The LLVM back end marks the same folds as
+folds over a map that is never stored, folds over several axes, and several folds in one pass (`<&!>`). The
+rows of a matrix are folded eight at once. `where omp` allows threads as well, and still vectorizes in a build
+without them.
+
+Three forms need no freedom, because they answer what the ordered fold answers:
+
+- **A maximum or a minimum** (`lambda(a, b) -> if a > b then a else b`, in any spelling) runs in vectors. It still
+  treats a NaN as its comparison does: `if a > b then a else b` forgets what came before one,
+  `if b > a then b else a` skips it. `argmax` and `argmin` find the place in vectors and build the pair once.
+- **A fold of every column** of a row-major array runs row by row, each column's additions in the written order:
+  `reduce(transpose(A, [0, 1]), (+))`, or a map over columns whose kernel folds one. `blade plan` says
+  `[column-fold]`, and the transpose is not built.
+- **A function that folds its argument**, called on an expression (`mean(a * b)`, `any(x > 2.0)`), folds the terms as
+  they are made. `any` and `all` stop once they are decided. The LLVM back end marks the same folds as
 reorderable and leaves the splitting to LLVM; it has no threads.
 
 A fold of a few cells whose length is known when compiling (fewer than 8 `Float64`, 16 `Float32`) is written
@@ -59,9 +74,8 @@ numbers or a kernel that cannot be reordered.
 
 Each of these prints its reason in `blade plan`:
 
-- a vector form for a fold over several axes of a map that is not stored; `where omp` can still thread
-  its outer axis;
-- a vector form for `<&!>` when its folds use different operators or a named kernel;
+- vectors inside the thread chunks of a `where omp` fold over several axes;
+- a vector form for `<&!>` over several axes, or when a leg has a kernel that is neither `+`, `*` nor a maximum or minimum;
 - threads for `<&!>`, for `prodsum`, and for a fold used inside a larger expression;
-- choosing between two forms for a fold over each row of a matrix. The one in use was 1.1 to 1.3 times
-  faster at 2003 x 1009, and the other 1.1 to 1.3 times faster at 403 x 251.
+- vectors for a sum of complex products, whose multiplication checks for NaN;
+- the column form and the early end of `any` and `all` in the LLVM back end, which strides and stores the mask.

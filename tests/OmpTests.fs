@@ -1573,8 +1573,8 @@ let private rowSlotCases : (string * (string * string) list * string * (Blade.Ef
       ("row_view_licensed_threads_suppressed_unchanged", [ ("BLADE_OMP_THREADS", "1") ],
        rowViewSrc 521 "reduce(u(i), (+))" rowSlotOmpOuter,
        (fun d -> d.Rule = "fold-form" && d.Outcome = Blade.Effects.Applied
-                 && d.Evidence |> List.exists (fun e -> e.StartsWith "fold form: simd-reduction")),
-       "threads off: the serial licensed form is unchanged (the helper arm is the Path B team's)",
+                 && d.Evidence |> List.exists (fun e -> e.StartsWith "fold form: chains(32) over terms")),
+       "threads off: the serial licensed form (the helper arm is the Path B team's)",
        [ "[omp] requested but emitted serial: BLADE_OMP_THREADS=1" ], [ "blade_fold::sum<"; "BLADE_OMP_PARALLEL_NUM_THREADS" ])
       // ---- admission edges (Codex diff review of W1-A2, findings 1 and 4) ----
       // A row body with a LEADING LET holding the seed: the repro row slots
@@ -3414,8 +3414,8 @@ let private g7EmitCases : (string * (string * string) list * string * (Blade.Eff
         if cpp.Contains team then Error "a team was emitted"
         elif not (cpp.Contains ("[omp] requested but emitted serial: " + why) || cpp.Contains why) then Error ($"no census line naming `{why}`")
         elif not (declinedOmp ds why) then Error ($"no declined omp record naming `{why}`")
-        elif simd && not (cpp.Contains "BLADE_OMP_SIMD_REDUCTION(") then Error "the serial join lost its vectorized form"
-        elif not simd && cpp.Contains "BLADE_OMP_SIMD_REDUCTION(" then Error "a simd clause appeared (the serial chains must stay ordered)"
+        elif simd && not (cpp.Contains "blade_fold::sum_leg<'+', 32, double>") then Error "the serial join lost its vectorized form (interleaved chains per leg)"
+        elif not simd && (cpp.Contains "BLADE_OMP_SIMD_REDUCTION(" || cpp.Contains "blade_fold::sum_leg<") then Error "a reordered form appeared (the serial chains must stay ordered)"
         else Ok ($"no team; census + record name `{why}`")
     [ ("g7_fused_join_team_shape", [], g7FusedSrc omp, fusedTeam)
       ("g7_pack_join_team_shared_producer", [], g7PackSrc "lambda(p, q) where omp -> p + q" "", packTeam)
@@ -3436,7 +3436,7 @@ let private g7EmitCases : (string * (string * string) list * string * (Blade.Eff
        (fun _ cpp ->
             if cpp.Contains team then Error "a builtin-+ join without a request opened a team"
             elif cpp.Contains "requested but emitted serial" then Error "a census line without a request"
-            elif not (cpp.Contains "BLADE_OMP_SIMD_REDUCTION(") then Error "the serial vectorized join was lost"
+            elif not (cpp.Contains "blade_fold::sum_leg<'+', 32, double>") then Error "the serial vectorized join was lost"
             else Ok "no request: one vectorized sweep, no team, no census"))
       // a leaf map's request covering the outer level selects the traversal
       ("g7_fused_join_leaf_map_request", [],
@@ -4148,7 +4148,8 @@ let runOmpReduceTests () : Blade.Tests.TestHarness.BlockResult =
             |> Seq.distinct |> Seq.length
         let fprLaneCountCases : (string * string * string * int) list =
             // (label, source, lane-local prefix, expected distinct lanes)
-            [ ("reduce_one_stream", fprSrcReduce (laneLit 33 awkward), "__rlane", 8)
+            // (under 24 cells: from there a builtin `+` takes blade_fold::terms' chains)
+            [ ("reduce_one_stream", fprSrcReduce (laneLit 21 awkward), "__rlane", 8)
               ("comm_reduce_one_stream", fprSrcCommReduce (laneLit 33 awkward), "__rlane", 8)
               ("comm_dot_two_streams",
                fprSrcCommDot (laneLit 33 awkward) (laneLit 33 (fun i -> awkward (i + 3))), "__rlane", 8)

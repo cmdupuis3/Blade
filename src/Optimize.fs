@@ -126,6 +126,8 @@ let private optimizeModuleCore (builder: IRBuilder) (programFuncs: IRCallable li
     // a literal row is stored cell by cell (G521): after the ring passes, which
     // read the desugar's copy loop
     |> (fun m -> storeLiteralRowsModule m builder)
+    // behind the passes that read the type checker's accumulator nest
+    |> foldNestsModule builder programFuncs
     |> hoistKernelInvariantsModule builder programFuncs
     // LAST (it sees every fold the passes above left in place); before
     // IRLift and CSE, so the pass dedupes repeated legs itself.

@@ -49,6 +49,9 @@ let elidedFoldSeed (strictRegion: bool) (outType: IRType) (fk: IRCallable option
             let n = match at.IndexTypes.Head.Extent with IRLit (IRLitInt n) -> Some n | _ -> None
             let et = match at.ElemType with IRTScalar et -> Some et | _ -> None
             match builtinOp fkc, et, n with
+            | None, Some et, Some n when n >= 1L && (sfSelectIdentitySeed fkc et).IsSome ->
+                let (seed, txt, family) = (sfSelectIdentitySeed fkc et).Value
+                Ok (seed, $"unseeded running {family} over a literal extent {n} >= 1: seed {txt}, a left identity of the kernel for every cell, NaN and signed zeros included (gap G107)")
             | None, _, _ -> Error "an unseeded fold whose kernel is not a builtin `+` / `*` (no identity seed)"
             | _, None, _ -> Error "an unseeded fold over a unit-carrying or non-scalar element (no identity seed is spelled)"
             | _, _, None -> Error "an unseeded fold over an extent not known at compile time to be >= 1 (the fused terminal would return the identity where the stored fold panics BL8003 on an empty input)"

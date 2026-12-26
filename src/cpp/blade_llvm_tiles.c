@@ -62,6 +62,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "blade_tiles.h"
+#include "blade_select_fold.h"
 
 /* Blocking: the C++ driver's (blade_packed_gemm.hpp TRI_NC / tri_kc). The
  * blocking cannot change a bit -- each cell is one ascending chain whatever
@@ -534,3 +535,41 @@ void blade_dsym3_tri_f64(int64_t p_, int64_t n_, const double* x, int64_t ldx_,
         }
     }
 }
+
+/* A maximum or minimum fold over n stored cells from `seed` (blade_select_fold.h, whose `kind` this is): the serial
+ * chain's value, bit for bit. Reads p and nothing else. */
+double blade_pick_f64(int64_t kind, double seed, const double *p, int64_t n) {
+    switch (kind) {
+        case 0: return bsf_fold_f64_0(seed, p, (size_t)n);
+        case 1: return bsf_fold_f64_1(seed, p, (size_t)n);
+        case 2: return bsf_fold_f64_2(seed, p, (size_t)n);
+        case 3: return bsf_fold_f64_3(seed, p, (size_t)n);
+        case 4: return bsf_fold_f64_4(seed, p, (size_t)n);
+        case 5: return bsf_fold_f64_5(seed, p, (size_t)n);
+        case 6: return bsf_fold_f64_6(seed, p, (size_t)n);
+        default: return bsf_fold_f64_7(seed, p, (size_t)n);
+    }
+}
+float blade_pick_f32(int64_t kind, float seed, const float *p, int64_t n) {
+    switch (kind) {
+        case 0: return bsf_fold_f32_0(seed, p, (size_t)n);
+        case 1: return bsf_fold_f32_1(seed, p, (size_t)n);
+        case 2: return bsf_fold_f32_2(seed, p, (size_t)n);
+        case 3: return bsf_fold_f32_3(seed, p, (size_t)n);
+        case 4: return bsf_fold_f32_4(seed, p, (size_t)n);
+        case 5: return bsf_fold_f32_5(seed, p, (size_t)n);
+        case 6: return bsf_fold_f32_6(seed, p, (size_t)n);
+        default: return bsf_fold_f32_7(seed, p, (size_t)n);
+    }
+}
+int64_t blade_pick_i64(int64_t kind, int64_t seed, const int64_t *p, int64_t n) {
+    return kind < 4 ? bsf_fold_i64_0(seed, p, (size_t)n) : bsf_fold_i64_4(seed, p, (size_t)n);
+}
+int32_t blade_pick_i32(int64_t kind, int32_t seed, const int32_t *p, int64_t n) {
+    return kind < 4 ? bsf_fold_i32_0(seed, p, (size_t)n) : bsf_fold_i32_4(seed, p, (size_t)n);
+}
+/* Where that cell stands, -1 for the seed (bsf_arg). */
+int64_t blade_pick_at_f64(int64_t kind, int64_t nan_first, double seed, const double *p, int64_t n) { return bsf_arg_f64((int)kind, (int)nan_first, seed, p, (size_t)n); }
+int64_t blade_pick_at_f32(int64_t kind, int64_t nan_first, float seed, const float *p, int64_t n) { return bsf_arg_f32((int)kind, (int)nan_first, seed, p, (size_t)n); }
+int64_t blade_pick_at_i64(int64_t kind, int64_t nan_first, int64_t seed, const int64_t *p, int64_t n) { return bsf_arg_i64((int)kind, (int)nan_first, seed, p, (size_t)n); }
+int64_t blade_pick_at_i32(int64_t kind, int64_t nan_first, int32_t seed, const int32_t *p, int64_t n) { return bsf_arg_i32((int)kind, (int)nan_first, seed, p, (size_t)n); }

@@ -691,6 +691,10 @@ type internal EmissionUnit =
       /// appends that include only then. Same collect-then-append shape as
       /// tilesUsedCell.
       FoldLanesUsed: bool ref
+      /// How many `where repro` functions whose C++ definition carries
+      /// BLADE_REPRO_FN (contraction off) enclose the text being rendered: 1 inside
+      /// one, 0 elsewhere, and 0 in a main-local lambda, which cannot carry it.
+      ReproAttrDepth: int ref
       /// Set when the native matmul arm emitted a `blade_pgemm::` call (the packed
       /// kernel in blade_packed_gemm.hpp); the assembly appends that include only
       /// then. Same collect-then-append shape as tilesUsedCell.
@@ -1108,6 +1112,7 @@ let internal newCppEmission () : CppEmission =
             LapackUsed = ref false
             TilesUsed = ref false
             FoldLanesUsed = ref false
+            ReproAttrDepth = ref 0
             PackedGemmUsed = ref false
             OrbitScatterUsed = ref false
             OmpApiUsed = ref false

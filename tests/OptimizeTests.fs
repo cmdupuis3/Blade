@@ -890,7 +890,7 @@ let private cseDropsRepeatedFold () =
     match withRecomputeOff (fun () -> cppOfSource name cseSrc) with
     | Error e -> resultLine Fail name e; false
     | Ok cpp ->
-        let folds = System.Text.RegularExpressions.Regex.Matches(cpp, @"double __r = ").Count
+        let folds = System.Text.RegularExpressions.Regex.Matches(cpp, @"double\* __rp = &").Count
         if folds = 1 then
             resultLine Pass name "one scalar fold in the specialized body; the duplicate was dropped"
             true
@@ -1670,7 +1670,7 @@ let private hotRowGuardedSeed () =
         let at (p: string) = (System.Text.RegularExpressions.Regex.Match(cpp, p)).Index
         let store = at @"__hr_\w+\[__i0\] = "
         let test = at @"BL8003"
-        let combine = at @"= __wrap_\w+\(\w+, __hr_\w+\["
+        let combine = at @"__rp_\w+ = &__hr_\w+\[0\]"
         let ok = store > 0 && test > store && combine > test
         resultLine (if ok then Pass else Fail) name $"row values stored at {store}, tested at {test}, combined at {combine}"
         ok
@@ -4850,7 +4850,7 @@ let private eplFailureFixtureRoute () =
         let feeds = countOf "blade_fold::feed_sum<double, 8>(__epl_ls_" m
         let lastStore = m.LastIndexOf "[__fk] = (__fp_"
         let boom = m.IndexOf "blade_rt::idiv64(10L"
-        let joined (s: string) = s.Contains "for (size_t __i0 = 0; __i0 < 1003; __i0++)"
+        let joined (s: string) = s.Contains "const size_t __jn = 1003;"
         let (accOn, gepOn, loopsOn) = llvmFusedLoop llOn
         let (accOff, gepOff, loopsOff) = llvmFusedLoop llOff
         let llvmRec = ds |> List.exists (fun d -> d.Rule = "epilogue-legs" && applied d && evidenceMentions "llvm lane: legs x-sum, y-sum folded inside" d)
@@ -6149,7 +6149,7 @@ let private cseGateOffKeepsFolds () =
     match withGate "BLADE_RECOMPUTE" "0" (fun () -> withGate "BLADE_CSE" "0" (fun () -> cppOfSource name cseSrc)) with
     | Error e -> resultLine Fail name e; false
     | Ok cpp ->
-        let folds = System.Text.RegularExpressions.Regex.Matches(cpp, @"double __r = ").Count
+        let folds = System.Text.RegularExpressions.Regex.Matches(cpp, @"double\* __rp = &").Count
         if folds = 2 then
             resultLine Pass name "two scalar folds in the body with BLADE_CSE=0"
             true
@@ -8097,8 +8097,26 @@ let private planCases () =
       pinBlas "0" (fun () ->
        withGate "BLADE_FOLD_LANES" null (fun () ->
           planCase "plan_fold_lanes_reduce_not_dot_keeps_simd" planFoldLanesDotSrc "fold-form"
+              (fun d -> applied d && d.Subject = "not_dot" && evidenceMentioning "fold form: chains(16) over terms" d)
+              "a body that is not a bare product takes the interleaved chains"))
+      pinBlas "0" (fun () ->
+       withGate "BLADE_FOLD_TERMS" "0" (fun () ->
+          planCase "plan_fold_terms_knob_off" planFoldLanesDotSrc "fold-form"
               (fun d -> applied d && d.Subject = "not_dot" && evidenceMentioning "fold form: simd-reduction" d)
-              "a body that is not a bare product keeps the simd reduction"))
+              "BLADE_FOLD_TERMS=0 keeps the one-accumulator simd reduction"))
+      let extremeSrc = "let x: Array<Float64 like Idx<101>> = method_for(range<Idx<101>>) <@> lambda(i) -> Float64(Int64(i) % 7) |> compute\nlet top = reduce(x, lambda(a, b) -> if a > b then a else b)\n"
+      withGate "BLADE_FP_REPRO" "1" (fun () ->
+          planCase "plan_pick_fold_repro" extremeSrc "fold-form"
+              (fun d -> applied d && d.Subject = "top" && evidenceMentioning "maximum in vectors" d)
+              "a maximum runs in vectors in the reproducible build too")
+      withGate "BLADE_PICK_FOLDS" "0" (fun () ->
+          planCase "plan_pick_fold_knob_off" extremeSrc "fold-form"
+              (fun d -> d.Subject = "top" && declinedMentioning "serial" d)
+              "BLADE_PICK_FOLDS=0 folds cell by cell")
+      let columnsSrc = "type R = Idx<9>\ntype C = Idx<13>\ntype M = Array<Float64 like R, C>\nfunction columns(a: M) -> Array<Float64 like C> = reduce(transpose(a, [0, 1]), (+))\nlet m: M = method_for(range<R>, range<C>) <@> lambda(i, j) -> Float64(Int64(i) + Int64(j)) |> compute\nlet c = columns(m)\n"
+      planCase "plan_column_fold" columnsSrc "column-fold" (fun d -> applied d && d.Subject = "columns") "the transpose is not built"
+      withGate "BLADE_COLUMN_FOLDS" "0" (fun () ->
+          planCase "plan_column_fold_knob_off" columnsSrc "column-fold" (declinedMentioning "BLADE_COLUMN_FOLDS") "BLADE_COLUMN_FOLDS=0 builds the transpose")
       pinBlas "0" (fun () ->
        withGate "BLADE_FOLD_LANES" null (fun () ->
         withGate "BLADE_OMP_THREADS" null (fun () ->
@@ -8618,16 +8636,17 @@ let private nestBoundAndCounterCases () : bool list =
             ok)
 
 /// The joined program's loop structure in `main`: loops over the axis, the
-/// accumulator seeds in declaration order, and the simd-reduction clause arity
-/// (0 = no clause).
+/// accumulator seeds in declaration order, and the number of reordered legs (the
+/// simd clause's arity, or the legs with interleaved chains; 0 = none).
 let private siblingShape (cpp: string) =
     let m = mainOf cpp
-    let loops = System.Text.RegularExpressions.Regex.Matches(m, @"for \(size_t __i0 = 0; __i0 < 1009;").Count
+    let loops = System.Text.RegularExpressions.Regex.Matches(m, @"for \(size_t __i0 = 0; __i0 < 1009;|const size_t __jn = 1009;").Count
     let seeds =
         System.Text.RegularExpressions.Regex.Matches(m, @"double __v\d+_\d+ = ([^;]+);")
         |> Seq.map (fun x -> x.Groups[1].Value) |> List.ofSeq
     let clause = System.Text.RegularExpressions.Regex.Match(m, @"BLADE_OMP_SIMD_REDUCTION\(\+:([^)]*)\)")
-    let arity = if clause.Success then clause.Groups[1].Value.Split(',').Length else 0
+    let chained = System.Text.RegularExpressions.Regex.Matches(m, @"blade_fold::sum_leg<'\+', 32, double>").Count
+    let arity = if clause.Success then clause.Groups[1].Value.Split(',').Length else chained
     (loops, seeds, arity)
 
 let private siblingSerialPins : (string * (string | null)) list =

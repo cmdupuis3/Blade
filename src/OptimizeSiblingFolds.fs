@@ -142,7 +142,7 @@ let private sfLegAccumulatorType (differs: bool) (leg: string) : Result<unit, st
 /// other way round) has no exact identity -- a NaN cell would return e -- and
 /// declines, as does any other body. Returns the seed, its text, and the
 /// family ("max" / "min").
-let private sfSelectIdentitySeed (c: IRCallable) (et: ElemType) : (IRExpr * string * string) option =
+let internal sfSelectIdentitySeed (c: IRCallable) (et: ElemType) : (IRExpr * string * string) option =
     match c.Params, c.Body with
     | [ p0; p1 ], IRIf (IRBinOp (_, cmp, IRVar (l, _), IRVar (r, _), _), IRVar (t, _), IRVar (f, _))
         when t = p0.VarId && f = p1.VarId && p0.VarId <> p1.VarId ->

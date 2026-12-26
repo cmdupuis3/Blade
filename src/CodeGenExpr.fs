@@ -3421,8 +3421,22 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
                 | Error why -> Some why
             else None
         let mayLane = fpReassocEnabled () && foldReorderLicensed callable && foldFail.IsNone
+        // A maximum or a minimum runs in vectors whatever the licence (the serial
+        // chain's bits); a licensed (+) or (*) in the interleaved chains of
+        // blade_fold::terms, whose first cell is the array's first, so an aligned
+        // pool is read aligned.
+        let pick = pickFoldOf callable elemStr reduceBound
+        let chains =
+            if not mayLane then None
+            else fpReassocSimdOp callable elemStr |> Option.bind (fun op -> termsFoldChains reduceBound |> Option.map (fun b -> (op, b)))
+        let cells = if isCompound then $"{arrStr}.data" else $"&{arrStr}[0]"
+        let truth = if mayLane then truthFoldOf callable elemStr else None
+        if pick.IsSome || chains.IsSome || truth.IsSome then (foldLanesUsedCell ()).Value <- true
         recordFoldForm ""
-            (if mayLane then $"K-lanes({foldLaneCount})"
+            (if pick.IsSome then pickFoldLabel pick.Value
+             elif truth.IsSome then truthFoldLabel
+             elif chains.IsSome then termsFoldLabel (snd chains.Value)
+             elif mayLane then $"K-lanes({foldLaneCount})"
              elif foldFail.IsSome then $"serial ({foldFail.Value}: a reassociated form would apply the kernel to operand pairs the serial chain never forms, and a reorder licence reorders values, not failures)"
              elif foldReorderLicensed callable then serialFoldForm ()
              else unlicensedFoldForm callable)
@@ -3433,6 +3447,13 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
             // ALL elements. The empty fold is defined (it is init), so no
             // emptiness guard is needed for any extent, static or dynamic.
             let initStr = exprToCppCore subst names initE
+            match pick, chains with
+            | _ when truth.IsSome -> $"({truthFoldCells truth.Value (Some initStr) cells reduceBound})"
+            | Some kind, _ ->
+                $"""[&]() {{ {ompNote}const {elemStr}* __rp = {cells}; return {pickFoldCells elemStr kind initStr "__rp" reduceBound}; }}()"""
+            | None, Some (op, b) ->
+                $"""[&]() {{ {ompNote}{wrapperStr} const {elemStr}* __rp = {cells}; return {wname}({initStr}, {termsFoldCall elemStr elemStr op b reduceBound "__ri" [] "__rp[__ri]"}); }}()"""
+            | None, None ->
             if mayLane then laneForm "0" initStr ""
             else
             sprintf "[&]() { %s%s %s __r = %s; for (size_t __ri = 0; __ri < %s; __ri++) { __r = %s(__r, %s); } return __r; }()"
@@ -3441,6 +3462,13 @@ and renderReduceExpr (subst: SubstMap) (names: Map<IRId, string>) arrExpr kernel
         let guard =
             if reduceNonEmpty then ""
             else $"if ({reduceBound} == 0) {{ blade_rt::panic(\"BL8003\", \"reduce: empty array, no reduction possible\", {(declPanicArgs ())}); }} "
+        match pick, chains with
+        | _ when truth.IsSome -> $"[&]() {{ {ompNote}{guard}return {truthFoldCells truth.Value None cells reduceBound}; }}()"
+        | Some kind, _ ->
+            $"""[&]() {{ {ompNote}{guard}const {elemStr}* __rp = {cells}; return {pickFoldCells elemStr kind "__rp[0]" "__rp + 1" $"{reduceBound} - 1"}; }}()"""
+        | None, Some (op, b) ->
+            $"""[&]() {{ {ompNote}{guard}const {elemStr}* __rp = {cells}; return {termsFoldCall elemStr elemStr op b reduceBound "__ri" [] "__rp[__ri]"}; }}()"""
+        | None, None ->
         if mayLane then laneForm "1" (reduceAccAt "0") guard
         else
         sprintf "[&]() { %s%s%s %s __r = %s; for (size_t __ri = 1; __ri < %s; __ri++) { __r = %s(__r, %s); } return __r; }()"

@@ -1083,6 +1083,10 @@
       <Link>cpp/blade_fold_lanes.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Include="src/cpp/blade_select_fold.h">
+      <Link>cpp/blade_select_fold.h</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="src/cpp/blade_orbit_scatter.hpp">
       <Link>cpp/blade_orbit_scatter.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

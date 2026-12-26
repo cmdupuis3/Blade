@@ -324,12 +324,27 @@ let directRowsEnabled () = gateOn Blade.Knobs.directRows
 /// bits either way: the header's bodies are the platform's own algorithms.
 let vectorMathEnabled () = gateOn Blade.Knobs.vectorMath
 
+/// BLADE_PICK_FOLDS=0|off: a fold whose kernel is a maximum or a minimum runs
+/// cell by cell; unset = on, blade_select_fold.h's vectors
+/// (CodeGenExprSupport.foldKernelPick). The same bits either way.
+let pickFoldsEnabled () = gateOn Blade.Knobs.pickFolds
+
+/// BLADE_FOLD_TERMS=0|off: a licensed (+) or (*) over terms that are not stored
+/// keeps the forms before it (one simd accumulator on one level, the serial
+/// chain over a nest); unset = on, blade_fold::terms' interleaved chains.
+let foldTermsEnabled () = gateOn Blade.Knobs.foldTerms
+
+/// BLADE_COLUMN_FOLDS=0|off: a map over columns whose kernel folds one strides
+/// (or transposes) as written; unset = on, the row-by-row form
+/// (CodeGenLoopNest.tryGenColumnFoldNest). The same bits either way.
+let columnFoldsEnabled () = gateOn Blade.Knobs.columnFolds
+
 /// Every gate of this layer (charter rule 3), in one place: the optimizer
 /// differential (`blade test opt-diff`, tests/OptDiff.fs) turns ALL of them
 /// off for its reference lane, so a new pass's gate belongs in this list the
 /// day the pass lands -- a gate missing here is a pass the differential
 /// cannot see.
-let optimizerGates = [ "BLADE_FUSION"; "BLADE_FREEZE_IDIOM"; "BLADE_CSE"; "BLADE_POOL_REUSE"; "BLADE_POOL_EARLY_RELEASE"; "BLADE_HOIST"; "BLADE_HOT_ROW"; "BLADE_CHECK_REPLAY"; "BLADE_CELL_EPILOGUE"; "BLADE_COMPACTION_FUSION"; "BLADE_COMPACT_ROW_CLASSES"; "BLADE_SIBLING_FOLDS"; "BLADE_REC_STEP_OMP"; "BLADE_MEMBER_HOIST"; "BLADE_EPILOGUE_LEGS"; "BLADE_ORBIT_ACTIONS"; "BLADE_HASH_JOIN"; "BLADE_GROUP_AGG"; "BLADE_COMPUTE_ELIDE"; "BLADE_TRANSPOSE_ELIDE"; "BLADE_CALL_ELIDE"; "BLADE_RECOMPUTE"; "BLADE_REC_FRONT"; "BLADE_REC_WINDOW"; "BLADE_GROUP_VIEW"; "BLADE_SINK_ALIAS"; "BLADE_SINK_STREAM"; "BLADE_HALO_CACHE"; "BLADE_FOLD_MAP_ELIDE"; "BLADE_SIBLING_MAPS"; "BLADE_BLOCKED_SWEEP"; "BLADE_FOLD_STATE"; "BLADE_REC_FOLD"; "BLADE_GATHER_ELIDE"; "BLADE_DECOMPACT_FOLD"; "BLADE_SORT_FORM"; "BLADE_JOIN_AGG"; "BLADE_JOIN_SELECTION"; "BLADE_REC_REPLAY"; "BLADE_AD_GATHER_FUSE"; "BLADE_BLOCK_FLOAT"; "BLADE_GROUP_ROWMAP"; "BLADE_ASSEMBLY_DEST"; "BLADE_ROW_DEST"; "BLADE_JOIN_PRODUCER"; "BLADE_STREAM_GROUP_FOLD"; "BLADE_KEYED_PROJECTION"; "BLADE_STREAM_MASK_REPLAY"; "BLADE_LU_COMPANION"; "BLADE_SORT_TERMINAL"; "BLADE_STREAM_FOLD_FUSE"; "BLADE_AD_CHECKPOINT"; "BLADE_STREAM_GROUP_AGG"; "BLADE_AD_REPLAY_PRUNE"; "BLADE_PRIVATE_MEMO"; "BLADE_ONE_CELL_READ"; "BLADE_PRIVATE_MIRROR"; "BLADE_SHORT_FOLDS"; "BLADE_DIRECT_ROWS"; "BLADE_VECTOR_MATH"; "BLADE_OWNED_MOVE"; "BLADE_STACK_CELLS"; "BLADE_RANGE_PROOF"; "BLADE_AD_FOLD"; "BLADE_COLLAPSE_ROWS"; "BLADE_COPY_ELIDE"; "BLADE_SIGN_FREE_DIVISION" ]
+let optimizerGates = [ "BLADE_FUSION"; "BLADE_FREEZE_IDIOM"; "BLADE_CSE"; "BLADE_POOL_REUSE"; "BLADE_POOL_EARLY_RELEASE"; "BLADE_HOIST"; "BLADE_HOT_ROW"; "BLADE_CHECK_REPLAY"; "BLADE_CELL_EPILOGUE"; "BLADE_COMPACTION_FUSION"; "BLADE_COMPACT_ROW_CLASSES"; "BLADE_SIBLING_FOLDS"; "BLADE_REC_STEP_OMP"; "BLADE_MEMBER_HOIST"; "BLADE_EPILOGUE_LEGS"; "BLADE_ORBIT_ACTIONS"; "BLADE_HASH_JOIN"; "BLADE_GROUP_AGG"; "BLADE_COMPUTE_ELIDE"; "BLADE_TRANSPOSE_ELIDE"; "BLADE_CALL_ELIDE"; "BLADE_RECOMPUTE"; "BLADE_REC_FRONT"; "BLADE_REC_WINDOW"; "BLADE_GROUP_VIEW"; "BLADE_SINK_ALIAS"; "BLADE_SINK_STREAM"; "BLADE_HALO_CACHE"; "BLADE_FOLD_MAP_ELIDE"; "BLADE_SIBLING_MAPS"; "BLADE_BLOCKED_SWEEP"; "BLADE_FOLD_STATE"; "BLADE_REC_FOLD"; "BLADE_GATHER_ELIDE"; "BLADE_DECOMPACT_FOLD"; "BLADE_SORT_FORM"; "BLADE_JOIN_AGG"; "BLADE_JOIN_SELECTION"; "BLADE_REC_REPLAY"; "BLADE_AD_GATHER_FUSE"; "BLADE_BLOCK_FLOAT"; "BLADE_GROUP_ROWMAP"; "BLADE_ASSEMBLY_DEST"; "BLADE_ROW_DEST"; "BLADE_JOIN_PRODUCER"; "BLADE_STREAM_GROUP_FOLD"; "BLADE_KEYED_PROJECTION"; "BLADE_STREAM_MASK_REPLAY"; "BLADE_LU_COMPANION"; "BLADE_SORT_TERMINAL"; "BLADE_STREAM_FOLD_FUSE"; "BLADE_AD_CHECKPOINT"; "BLADE_STREAM_GROUP_AGG"; "BLADE_AD_REPLAY_PRUNE"; "BLADE_PRIVATE_MEMO"; "BLADE_ONE_CELL_READ"; "BLADE_PRIVATE_MIRROR"; "BLADE_SHORT_FOLDS"; "BLADE_PICK_FOLDS"; "BLADE_FOLD_TERMS"; "BLADE_COLUMN_FOLDS"; "BLADE_DIRECT_ROWS"; "BLADE_VECTOR_MATH"; "BLADE_OWNED_MOVE"; "BLADE_STACK_CELLS"; "BLADE_RANGE_PROOF"; "BLADE_AD_FOLD"; "BLADE_COLLAPSE_ROWS"; "BLADE_COPY_ELIDE"; "BLADE_SIGN_FREE_DIVISION" ]
 
 /// A gate's KNOB MIRROR: a value that keeps a pass's PREVIOUS version, or
 /// selects an opt-in variant (not the pass off), for the passes whose forms

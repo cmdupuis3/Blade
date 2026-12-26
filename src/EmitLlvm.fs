@@ -240,9 +240,12 @@ let tilesSymbol = "blade_dsyrk_tri_f64"
 let antisymTileSymbol = "blade_dantisym_tri_f64"
 /// The rank-3 simplex's entry point (Float64, packed SymIdx<3>; M8).
 let simplexTileSymbol = "blade_dsym3_tri_f64"
+/// The maximum / minimum folds of blade_select_fold.h, which the same object holds.
+let pickHeaderFileName = "blade_select_fold.h"
+let pickSymbolPrefix = "blade_pick_"
 /// Every entry point of the core: a `.ll` calling any of them links the
 /// object (Build.compileLlvmProgram).
-let tilesSymbols = [ tilesSymbol; antisymTileSymbol; simplexTileSymbol ]
+let tilesSymbols = [ tilesSymbol; antisymTileSymbol; simplexTileSymbol; pickSymbolPrefix ]
 
 /// The runtime calls made once per cell, as C clang inlines into the program
 /// (src/cpp/blade_llvm_inline.c); its symbols: a `.ll` calling one links it.
@@ -3591,6 +3594,68 @@ let private hasFlatRead (a: ArrVal) : bool =
     match a.Src with
     | APool _ | ASlot _ | AVirtFlat _ -> true
     | AVirt _ -> false
+
+/// Where the cells of a maximum or minimum fold come from: `n` stored cells from a pointer, or the value of the
+/// k-th cell, asked for once each in ascending order.
+let private emitPickFold (c: Ctx) (kind: int) (ty: Sc) (acc: Val) (n: string) (pool: string option) (cell: string -> Val) : Val =
+    let suffix = match ty with ScF64 -> "f64" | ScF32 -> "f32" | ScI64 -> "i64" | _ -> "i32"
+    let sym = $"@{pickSymbolPrefix}{suffix}"
+    let pa = paramAttr ()
+    let ro = if factEnabled factParamAttrs then " readonly nocapture" else ""
+    need c ($"declare {(llTy ty)} {sym}(i64{pa}, {(llTy ty)}{pa}, ptr{pa}{ro}, i64{pa}){(attrRef c grpTileCore)}")
+    let call (acc: Val) (ptr: string) (n: string) : Val =
+        let d = freshReg c
+        ln c (renderCall { Dest = Some d; RetTy = ty; Callee = sym; Args = [ ScI64, string kind; ty, acc.Reg; ScStr, ptr; ScI64, n ] })
+        { Reg = d; Ty = ty }
+    match pool with
+    | Some ptr -> call acc ptr n
+    | None ->
+        // the terms go through a block on the stack, evaluated in order, each once
+        let block = 512L
+        let buf = allocaOf c $"[{block} x {(llTy ty)}]"
+        let slot = allocaOf c (llTy ty)
+        ln c ($"store {(llTy ty)} {acc.Reg}, ptr {slot}")
+        let load () =
+            let r = freshReg c
+            ln c ($"{r} = load {(llTy ty)}, ptr {slot}")
+            { Reg = r; Ty = ty }
+        let run (start: string) (len: string) =
+            emitCountedLoopTo c len (fun k ->
+                let v = coerce c ty (cell (if start = "0" then k else i64Add c start k))
+                storeCell c ty (gepCell c ty buf k) v)
+            let next = call (load ()) buf len
+            ln c ($"store {(llTy ty)} {next.Reg}, ptr {slot}")
+        (match tryLitI64 n with
+         | Some total ->
+             let blocks = total / block
+             if blocks = 1L then run "0" (string block)
+             elif blocks > 1L then
+                 emitCountedLoop c blocks (fun b -> run (i64Bin c "mul" b (string block)) (string block))
+             if total % block > 0L then run (string (blocks * block)) (string (total % block))
+         | None ->
+             let blocks = i64Bin c "sdiv" n (string block)
+             emitCountedLoopTo c blocks (fun b -> run (i64Bin c "mul" b (string block)) (string block))
+             let start = i64Bin c "mul" blocks (string block)
+             run start (i64Bin c "sub" n start))
+        load ()
+
+/// The kind of a fold emitPickFold takes: the shared recogniser's (CodeGenExprSupport.foldKernelPick, the C++ lane's
+/// gate and length rule) at an element type of the lane's vectors.
+let private pickFoldKind (cl: IRCallable) (ty: Sc) (n: string) : int option =
+    match ty with
+    | ScF64 -> Blade.CodeGenExprSupport.pickFoldOf cl "double" n
+    | ScF32 -> Blade.CodeGenExprSupport.pickFoldOf cl "float" n
+    | ScI64 -> Blade.CodeGenExprSupport.pickFoldOf cl "int64_t" n
+    | ScI32 -> Blade.CodeGenExprSupport.pickFoldOf cl "int32_t" n
+    | _ -> None
+
+let private recordPickFold (c: Ctx) (kind: int) (where: string) : unit =
+    if Blade.Effects.Decisions.active () then
+        Blade.Effects.Decisions.record
+            { Rule = "fold-form"; Version = 1; Span = c.Fn.DeclSpan
+              Subject = (if c.Fn.DeclName = "" then "main" else c.Fn.DeclName)
+              Outcome = Blade.Effects.Applied
+              Evidence = [ $"llvm lane fold form: {(Blade.CodeGenExprSupport.pickFoldLabel kind)}"; where ] }
 
 /// THE PER-COORDINATE OFFSET TABLES of the canonicalizing read (bench G34).
 /// The pool offset of a SORTED rank-r tuple regroups into one term per
@@ -11948,6 +12013,18 @@ and private emitReduceCore (c: Ctx) (arrExpr: IRExpr) (kernelExpr: IRExpr) (init
             match tryLitI64 bound with
             | Some n -> string (n - start)
             | None -> i64Bin c "sub" bound (string start)
+    match (if a.Elem = accTy then pickFoldKind cl accTy bound else None) with
+    | Some kind ->
+        // a maximum or a minimum: vectors, the serial chain's bits
+        recordPickFold c kind "one axis"
+        let pool =
+            match a.Src with
+            | APool p when a.Groups |> List.forall (function GDense _ | GDynDense _ -> true | _ -> false) ->
+                Some (if start = 0L then p else gepCell c a.Elem p (string start))
+            | _ -> None
+        emitPickFold c kind accTy (loadSlot c acc accTy) trips pool (fun k ->
+            readCell c a [ (if start = 0L then { Reg = k; Ty = ScI64 } else addI64 c { Reg = k; Ty = ScI64 } { Reg = string start; Ty = ScI64 }) ])
+    | None ->
     emitCountedLoopTo c trips (fun k ->
         let i = addI64 c { Reg = k; Ty = ScI64 } { Reg = string start; Ty = ScI64 }
         let cur = loadSlot c acc accTy
@@ -13109,6 +13186,77 @@ and private forcePrivateOperandInputs (c: Ctx) (compExpr: IRExpr) (kernelExpr: I
             | None -> ()
         []
 
+/// A TUPLE-PICKING FOLD (CodeGenExprSupport.foldKernelPickBy: argmax, argmin) as a search: the place of the picked cell
+/// in vectors (blade_pick_at_*, the serial chain's cell), then the map's tuple at that place alone. The C++ lane's twin
+/// is CodeGenBinding.pickBySearchOf, with the same conditions: a tuple written in place, a map that writes nothing, other components
+/// that cannot fail, a component of the lane's vectors. One axis, whose length may be known only when the program runs.
+and private tryPickBySearch (c: Ctx) (fold: IRCallable) (mapK: IRCallable) (arrs: ArrVal list) (seeds: IRExpr list) : Val list option =
+    match Blade.CodeGenExprSupport.pickByFoldOf fold, mapK.Body with
+    | Some (by, _), IRTuple parts
+        when parts.Length = seeds.Length && by.Component < parts.Length
+             && arrs |> List.forall (fun a -> match a.Groups with [ GDense _ ] | [ GDynDense _ ] -> true | _ -> false)
+             && not c.Scope.FoldOperandWrites
+             && not (Blade.CodeGenExprSupport.exprMayWriteIn c.Mod.BindingValues mapK.Body)
+             && parts |> List.indexed |> List.forall (fun (k, part) -> k = by.Component || Blade.CodeGenExprSupport.cannotFail part) ->
+        let keyTy = match scalarTyOf (typeOf parts[by.Component]) with Some (ScF64 | ScF32 | ScI64 | ScI32 as t) -> Some t | _ -> None
+        (match keyTy with
+         | None -> None
+         | Some ty ->
+             let bound = soleExtentOp (List.head arrs)
+             emitCoIterationGuard c bound (List.tail arrs |> List.map soleExtentOp)
+             let seedVals = seeds |> List.map (emitExpr c)
+             let slots = seedVals |> List.map (fun v -> (v.Ty, (allocSlot c v.Ty).Value))
+             List.iter2 (fun (sty, slot) (v: Val) -> storeSlot c (Some slot) sty v) slots seedVals
+             /// the map's body, or one part of it, at cell k
+             let at (k: string) (emit: unit -> 'a) : 'a =
+                 let iv = { Reg = k; Ty = ScI64 }
+                 List.iter2 (fun (p: IRParam) a -> bindKernelParam c p (KScalar (readCell c a [ iv ]))) mapK.Params arrs
+                 withKernelScope c mapK.RetType mapK.Params (fun () -> withPrivateBody c mapK emit)
+             let keys =
+                 let stored =
+                     match parts[by.Component] with
+                     | IRVar (v, _) ->
+                         List.zip mapK.Params arrs |> List.tryPick (fun (p, a) ->
+                             match a.Src with
+                             | APool ptr when p.VarId = v && a.Elem = ty -> Some ptr
+                             | _ -> None)
+                     | _ -> None
+                 match stored with
+                 | Some ptr -> ptr
+                 | None ->
+                     let ptr = allocPool c ty bound
+                     emitCountedLoopTo c bound (fun k ->
+                         let v = at k (fun () -> coerce c ty (emitExpr c parts[by.Component]))
+                         storeCell c ty (gepCell c ty ptr k) v)
+                     ptr
+             let suffix = match ty with ScF64 -> "f64" | ScF32 -> "f32" | ScI64 -> "i64" | _ -> "i32"
+             let sym = $"@{pickSymbolPrefix}at_{suffix}"
+             let pa = paramAttr ()
+             let ro = if factEnabled factParamAttrs then " readonly nocapture" else ""
+             need c ($"declare i64 {sym}(i64{pa}, i64{pa}, {(llTy ty)}{pa}, ptr{pa}{ro}, i64{pa}){(attrRef c grpTileCore)}")
+             let place = freshReg c
+             let nanFirst = if by.NanFirst then "1" else "0"
+             ln c (renderCall { Dest = Some place; RetTy = ScI64; Callee = sym
+                                Args = [ ScI64, string by.Kind; ScI64, nanFirst; ty, (coerce c ty seedVals[by.Component]).Reg; ScStr, keys; ScI64, bound ] })
+             let found = freshReg c
+             ln c (renderCmp { Dest = found; Kind = "icmp"; Pred = "sge"; Ty = ScI64; Lhs = place; Rhs = "0" })
+             let lTake = freshLbl c "pick.take"
+             let lDone = freshLbl c "pick.done"
+             ln c (renderBr { Cond = found; IfTrue = lTake; IfFalse = lDone })
+             lbl c lTake
+             let cell = at place (fun () -> parts |> List.map (emitExpr c))
+             List.iter2 (fun (sty, slot) (v: Val) -> storeSlot c (Some slot) sty (coerce c sty v)) slots cell
+             ln c (sprintf "br label %%%s" lDone)
+             lbl c lDone
+             if Blade.Effects.Decisions.active () then
+                 Blade.Effects.Decisions.record
+                     { Rule = "fold-form"; Version = 1; Span = c.Fn.DeclSpan
+                       Subject = (if c.Fn.DeclName = "" then "main" else c.Fn.DeclName)
+                       Outcome = Blade.Effects.Applied
+                       Evidence = [ $"llvm lane fold form: {(Blade.CodeGenExprSupport.pickByLabel by)}"; "the tuple is built once, at that cell" ] }
+             Some (slots |> List.map (fun (sty, slot) -> loadSlot c slot sty)))
+    | _ -> None
+
 /// THE TUPLE-STATE FOLD (gap G103, round 4 wave 4): `reduce(method_for(zip(
 /// xs, ys)) <@> lambda(b, y) -> (s, 1.0, y), merge, (seed0, seed1, seed2))`
 /// -- ONE leaf whose kernel answers a k-tuple per cell, ONE fold kernel over
@@ -13142,6 +13290,9 @@ and private tryTupleStateFold (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExpr) (
            || (info.KernelInputRanks |> List.exists (fun r -> r <> 0)) then
             refuse "a tuple-state fold over a map that is not one scalar-cell map or co-iteration (an outer product walks every pair, not one shared index)"
         let arrs = info.Arrays |> List.map (emitArr c)
+        match tryPickBySearch c fold mapK arrs seeds with
+        | Some vs -> Some vs
+        | None ->
         let n =
             match arrs |> List.map _.Groups |> List.distinct with
             | [ [ GDense n ] ] -> n
@@ -13450,7 +13601,42 @@ and private emitReduceComputeBody (c: Ctx) (compExpr: IRExpr) (kernelExpr: IRExp
                     | _ -> [])
             |> List.distinctBy fst
             |> List.map snd
-    emitNestTo c (axisExtentOps shape) (fun idxs ->
+    let axes = axisExtentOps shape
+    // cells that answer by their ordinal: every axis dense, of a literal length, over pools read cell by cell
+    let flat =
+        axes.Length > 1 && isDenseShape shape && not (hasDynAxis shape) && shares.IsEmpty
+        && plans |> List.forall (fun (a, _, _, _, _) -> hasFlatRead a)
+    match plans with
+    // A MAXIMUM OR A MINIMUM, alone: vectors with the serial chain's bits (emitPickFold), over the whole pool where the
+    // cells answer by ordinal, else along the innermost axis.
+    | [ (a, cl, ty, slot, _) ] when a.Elem = ty && (pickFoldKind cl ty (List.last axes)).IsSome ->
+        let inner = List.last axes
+        let total = if flat then string (shapeCells shape) else inner
+        let kind = (pickFoldKind cl ty inner).Value
+        recordPickFold c kind (if flat then "one sweep of the pool" else "the innermost axis")
+        let step (idxs: Val list) =
+            let next =
+                emitPickFold c kind ty (loadSlot c slot ty) total
+                    (match a.Src with APool p when flat -> Some p | APool p when idxs.IsEmpty && isDenseShape shape -> Some p | _ -> None)
+                    (fun k ->
+                        let k = { Reg = k; Ty = ScI64 }
+                        if flat then readFlat c a k else readCell c a (idxs @ [ k ]))
+            ln c ($"store {(llTy ty)} {next.Reg}, ptr {slot}")
+        if flat || axes.Length = 1 then step []
+        else emitNestTo c (List.take (axes.Length - 1) axes) step
+        [ loadSlot c slot ty ]
+    | _ when flat && Blade.OptimizeGates.foldTermsEnabled () ->
+        // one loop over the pool in place of the nest: the same cells in the same order
+        emitCountedLoop c (shapeCells shape) (fun k ->
+            let k = { Reg = k; Ty = ScI64 }
+            for (a, cl, ty, slot, licensed) in plans do
+                let cur = loadSlot c slot ty
+                let cell = readFlat c a k
+                let next = withFoldFmf c licensed (fun () -> coerce c ty (applyKernel c cl [ KScalar cur; KScalar cell ]))
+                ln c ($"store {(llTy ty)} {next.Reg}, ptr {slot}"))
+        plans |> List.map (fun (_, _, ty, slot, _) -> loadSlot c slot ty)
+    | _ ->
+    emitNestTo c axes (fun idxs ->
         let saved = c.Scope.CellShares
         let key = idxs |> List.map _.Reg
         try
@@ -15574,7 +15760,7 @@ let deployShim (outputDir: string) : unit =
     // `.ll` that calls the core, so deploying them is a write, not a compile.
     // The headers the shim itself includes (shimIncludedHeaders: the
     // membership core) are deployed the same way.
-    for name in [ tilesSourceFileName; tilesHeaderFileName; tilesCoreHeaderFileName; inlineSourceFileName; vecmathSourceFileName ] @ vecmathIncludedHeaders @ shimIncludedHeaders do
+    for name in [ tilesSourceFileName; tilesHeaderFileName; tilesCoreHeaderFileName; pickHeaderFileName; inlineSourceFileName; vecmathSourceFileName ] @ vecmathIncludedHeaders @ shimIncludedHeaders do
         let dest = System.IO.Path.Combine(outputDir, name)
         let text = Blade.CodeGenLoopNest.readCppRuntimeHeader name
         let current =

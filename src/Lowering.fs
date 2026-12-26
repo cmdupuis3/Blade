@@ -12418,6 +12418,9 @@ let private lowerTypedProgramWith (openEnded: bool) (program: TypedProgram) (raw
         let irModule = Optimize.normalizeTransposesModule env.Builder programFuncs foreignRefs (irModules.Length < 2) irModule
         // (a single-module program: compute elision's top-level mode reads the
         // print selection's names, which name the program's own bindings)
+        // A function that folds its argument, called on a map: the fold runs over the map's terms (`mean(x * y)`).
+        // Ahead of fusion and call elision, which then see the written-out fold. Gate: BLADE_CALL_ELIDE.
+        let irModule = Blade.OptimizeCallElision.inlineFoldCallees env.Builder programFuncs irModule
         let irModule = Optimize.optimizeModuleWithForeignCensus env.Builder programFuncs (irModules.Length < 2) foreignRefs irModule
         // Lift inline forms (mask/sort/intersect/union/group_by/group_keys
         // appearing in non-let-RHS positions) into auto-let bindings so

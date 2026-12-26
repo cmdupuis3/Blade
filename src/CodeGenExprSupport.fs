@@ -1456,8 +1456,23 @@ let genCallableWrapper (names: Map<IRId, string>) (suffix: string) (callable: IR
     let regularArgs = callable.Params |> List.map (_.Name)
     let captureArgs = captureForwardArgs names callable.Captures
     let allArgs = (regularArgs @ captureArgs) |> String.concat ", "
+    // A `where repro` kernel is a noinline function (BLADE_REPRO_FN), so a fold paid a call for every cell. Inside a
+    // function that carries the same attribute a kernel that IS one operation on its two parameters is written out: one
+    // rounding either way, and with contraction off around it nothing can fuse with it.
+    let oneOperation =
+        match callable.Params, callable.Body with
+        | [ p0; p1 ], IRBinOp (_, (IRAdd | IRMul as op), IRVar (a, _), IRVar (b, _), _)
+            when callable.IsRepro && callable.Captures.IsEmpty && (emission ()).Unit.ReproAttrDepth.Value > 0
+                 && a = p0.VarId && b = p1.VarId
+                 && (match stripUnits p0.Type, stripUnits p1.Type with
+                     | IRTScalar (ETFloat64 | ETFloat32 as x), IRTScalar y -> x = y
+                     | _ -> false) ->
+            let opStr = if op = IRAdd then "+" else "*"
+            Some $"({p0.Name} {opStr} {p1.Name})"
+        | _ -> None
+    let result = oneOperation |> Option.defaultValue $"{safeName}({allArgs})"
     let code =
-        [$$"""auto {{wrapperName}} = [&]({{paramSig}}) { return {{safeName}}({{allArgs}}); };"""]
+        [$$"""auto {{wrapperName}} = [&]({{paramSig}}) { return {{result}}; };"""]
     (code, wrapperName)
 
 /// The emission state's `Facts.FreshReturnFacts` (CppEmission, CodeGenState.fs).
@@ -2777,6 +2792,109 @@ let foldKernelBuiltinOp (callable: IRCallable) : IRBinOp option =
          | _ -> None)
     | _ -> None
 
+/// A fold kernel over (accumulator a, cell x) that PICKS one of the two by one
+/// comparison: a maximum, a minimum, in any spelling (either comparison, either
+/// order of its operands or of its arms). The answer is the kind number of
+/// blade_select_fold.h:
+///
+///   0  a > x ? a : x     2  x > a ? x : a     4  a < x ? a : x     6  x < a ? x : a
+///   1  a >= x ? a : x    3  x >= a ? x : a    5  a <= x ? a : x    7  x <= a ? x : a
+///
+/// The two columns differ on a NaN (0, 1, 4, 5 take the cell, the others keep the
+/// accumulator) and the two rows on +0 against -0.
+/// Folding with such a kernel needs NO licence: the runtime form has the serial
+/// chain's bits, NaNs and the zero's sign included.
+let foldKernelPick (callable: IRCallable) : int option =
+    match callable.Params, callable.Body with
+    | [ p0; p1 ], IRIf (IRBinOp (_, op, l, r, _), t, e) ->
+        let slotOf (e: IRExpr) =
+            match e with
+            | IRVar (id, _) -> if id = p0.VarId then Some 0 elif id = p1.VarId then Some 1 else None
+            | IRParam (_, idx, _) -> if idx = p0.Index then Some 0 elif idx = p1.Index then Some 1 else None
+            | _ -> None
+        // `chosen` op' `other`, the comparison read from the side of the `then` arm
+        let flipped = match op with IRGt -> Some IRLt | IRGe -> Some IRLe | IRLt -> Some IRGt | IRLe -> Some IRGe | _ -> None
+        let same = flipped |> Option.map (fun _ -> op)
+        let scalar (ty: IRType) =
+            match stripUnits ty with
+            | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32) -> true
+            | _ -> false
+        (match slotOf l, slotOf r, slotOf t, slotOf e with
+         | Some sl, Some sr, Some st, Some se when sl <> sr && st <> se && scalar p0.Type && stripUnits p0.Type = stripUnits p1.Type ->
+             (if sl = st then same else flipped)
+             |> Option.bind (fun cmp ->
+                 let cellFirst = if st = 1 then 2 else 0
+                 match cmp with
+                 | IRGt -> Some (cellFirst + 0)
+                 | IRGe -> Some (cellFirst + 1)
+                 | IRLt -> Some (cellFirst + 4)
+                 | IRLe -> Some (cellFirst + 5)
+                 | _ -> None)
+         | _ -> None)
+    | _ -> None
+
+/// A fold kernel over tuples that PICKS one of its two whole arguments by comparing one component, as the library's
+/// argmax does: `if x[0] > best[0] then x else best`. The answer is the comparison's kind (`foldKernelPick`'s numbers,
+/// read on that component), whether the kernel also lets the first NaN win (`|| (x[0] != x[0] && best[0] == best[0])`,
+/// kinds 2 and 6 only), and the component. The fold then is a search for one cell: the tuple need be built only there.
+type PickBy = { Kind: int; NanFirst: bool; Component: int }
+
+let foldKernelPickBy (callable: IRCallable) : PickBy option =
+    match callable.Params, callable.Body with
+    | [ p0; p1 ], IRIf (cond, t, e) ->
+        let whole (e: IRExpr) =
+            match e with
+            | IRVar (id, _) -> if id = p0.VarId then Some 0 elif id = p1.VarId then Some 1 else None
+            | _ -> None
+        let part (e: IRExpr) =
+            match e with
+            | IRTupleProj (v, k, _) -> whole v |> Option.map (fun slot -> (slot, k))
+            | _ -> None
+        let scalarAt (k: int) =
+            match stripUnits p0.Type with
+            | IRTTuple ts when k < ts.Length && ts |> List.forall (fun t -> (stripUnits t).IsIRTScalar) ->
+                (match stripUnits ts[k] with
+                 | IRTScalar (ETFloat64 | ETFloat32 | ETInt64 | ETInt32) -> true
+                 | _ -> false)
+            | _ -> false
+        let comparison (cmp: IRExpr) =
+            match cmp, whole t, whole e with
+            | IRBinOp (_, op, l, r, _), Some st, Some se when st <> se ->
+                (match part l, part r with
+                 | Some (sl, kl), Some (sr, kr) when sl <> sr && kl = kr && scalarAt kl ->
+                     let side = if sl = st then Some op else (match op with IRGt -> Some IRLt | IRGe -> Some IRLe | IRLt -> Some IRGt | IRLe -> Some IRGe | _ -> None)
+                     let cellFirst = if st = 1 then 2 else 0
+                     (match side with
+                      | Some IRGt -> Some (cellFirst + 0, kl)
+                      | Some IRGe -> Some (cellFirst + 1, kl)
+                      | Some IRLt -> Some (cellFirst + 4, kl)
+                      | Some IRLe -> Some (cellFirst + 5, kl)
+                      | _ -> None)
+                 | _ -> None)
+            | _ -> None
+        // x[k] != x[k] && best[k] == best[k], in either order
+        let firstNan (k: int) (e: IRExpr) =
+            let selfTest op slot (e: IRExpr) =
+                match e with
+                | IRBinOp (_, o, l, r, _) -> o = op && part l = Some (slot, k) && part r = Some (slot, k)
+                | _ -> false
+            match e with
+            | IRBinOp (_, IRAnd, a, b, _) ->
+                (selfTest IRNeq 1 a && selfTest IREq 0 b) || (selfTest IRNeq 1 b && selfTest IREq 0 a)
+            | _ -> false
+        if stripUnits p0.Type <> stripUnits p1.Type then None
+        else
+            match comparison cond with
+            | Some (kind, k) -> Some { Kind = kind; NanFirst = false; Component = k }
+            | None ->
+                match cond with
+                | IRBinOp (_, IROr, cmp, nan, _) ->
+                    (match comparison cmp with
+                     | Some ((2 | 6 as kind), k) when firstNan k nan -> Some { Kind = kind; NanFirst = true; Component = k }
+                     | _ -> None)
+                | _ -> None
+    | _ -> None
+
 /// Gap G42: a projection chain (`t[1]`, `t[0][1]`, flat or structural steps)
 /// rooted at a binding the C++ lane holds as a FLAT tuple (flatTupleIdsCell)
 /// -> (root, the flat position of the selected part's first leaf, the selected
@@ -3864,6 +3982,182 @@ let foldVecExpr (subject: string) (where: string) (elemStr: string) (k: int) (ki
     match verdict with
     | Ok n -> (shortFoldCall elemStr n kind ptrs, $"inline chain({n}) {(foldVecKindName kind)}")
     | Error _ -> (foldVecCall elemStr k kind ptrs nExpr, foldVecLabel kind k)
+
+// ---- Folds in blade_fold::terms and blade_fold::pick -------------------------
+
+/// The literal length in a C++ bound, when it is one.
+let private literalLength (nExpr: string) : int64 option =
+    let digits = if nExpr.StartsWith "(size_t)" then nExpr.Substring 8 else nExpr.TrimEnd('U', 'L')
+    match System.Int64.TryParse digits with
+    | true, n -> Some n
+    | _ -> None
+
+/// The kind of a fold that takes the picking form (`foldKernelPick`): the
+/// kernel's, over an element the runtime has vectors for, unless the length is
+/// known to be under one vector.
+let pickFoldOf (callable: IRCallable) (elemStr: string) (nExpr: string) : int option =
+    if not (Blade.OptimizeGates.pickFoldsEnabled ()) || not (simdReducibleElem elemStr) then None
+    else
+        match literalLength nExpr with
+        | Some n when n < 8L -> None
+        | _ -> foldKernelPick callable
+
+/// THE ROWS A LOOP READS BY ITS OWN INDEX. In a body that says `m1[i][j] * v[j]`, j the loop's index, `m1[i]` is one
+/// load of a row pointer that g++ does not take out of the loop: it then reads the contiguous row with gathers and keeps
+/// the accumulator in memory (bench gap G1254). Answers the declarations `const auto* __rowk = m1[i];` to put ahead of
+/// the loop and the body over them.
+///
+/// Works on the rendered text, whose reads are exact: only a read `NAME[lead]..[idx]` whose leading subscripts are
+/// plain names is taken, so one that carries a check (rendered as a call or a conditional) stays where it is; a leading
+/// name declared by the loop's own peels or inside the body stays too. The row table is written only where its array is
+/// made, so reading it ahead of the loop is the same read.
+///
+/// `vectors`: the emitted names of stored rank-1 arrays the body reads. Their cells' address comes out of the loop too,
+/// whatever the subscript: read through the wrapper it is loaded at every step (and gathered from, bench band).
+let hoistRowReads (tag: string) (idxNames: string list) (vectors: string list) (peels: string list) (body: string) : string list * string =
+    let ident = @"[A-Za-z_]\w*"
+    let declared (name: string) =
+        let decl = System.Text.RegularExpressions.Regex(@"(?:\bauto|\w>?)[&*\s]+(?:BLADE_RESTRICT\s+)?" + System.Text.RegularExpressions.Regex.Escape name + @"\s*(?:=|\{|\)|,)")
+        decl.IsMatch body || (peels |> List.exists decl.IsMatch)
+    if idxNames.IsEmpty && vectors.IsEmpty then ([], body)
+    else
+        let idxNames = if idxNames.IsEmpty then [ "__none" ] else idxNames
+        let idx = idxNames |> List.map System.Text.RegularExpressions.Regex.Escape |> String.concat "|"
+        let read = System.Text.RegularExpressions.Regex(@"(?<![\w.>\]])(" + ident + @"(?:\[" + ident + @"\])+)\[(" + idx + @")\](?!\s*(?:=[^=]|\[))")
+        let names = System.Collections.Generic.Dictionary<string, string>()
+        let body' =
+            read.Replace(body, fun (m: System.Text.RegularExpressions.Match) ->
+                let row = m.Groups[1].Value
+                let parts = row.Split([| '['; ']' |], System.StringSplitOptions.RemoveEmptyEntries)
+                if parts |> Array.exists (fun p -> List.contains p idxNames || declared p) then m.Value
+                else
+                    let local =
+                        match names.TryGetValue row with
+                        | true, l -> l
+                        | _ ->
+                            let l = $"__row{tag}{names.Count}"
+                            names[row] <- l
+                            l
+                    $"{local}[{m.Groups[2].Value}]")
+        let mutable text = body'
+        let vectorDecls =
+            [ for v in List.distinct vectors do
+                let head = System.Text.RegularExpressions.Regex(@"(?<![\w.>\]])" + System.Text.RegularExpressions.Regex.Escape v + @"\[")
+                if head.IsMatch text && not (declared v) then
+                    let local = $"__row{tag}v{names.Count}"
+                    names[v] <- local
+                    text <- head.Replace(text, local + "[")
+                    yield $"const auto* {local} = &{v}[0];" ]
+        ([ for kv in names do if not (List.contains kv.Key vectors) then yield $"const auto* {kv.Value} = {kv.Key};" ] @ vectorDecls, text)
+
+/// The emitted names of the plain dense rank-1 arrays `body` reads cells of.
+let vectorsRead (names: Map<IRId, string>) (body: IRExpr) : string list =
+    let found = ResizeArray<string>()
+    body |> iterIRExpr (fun e ->
+        match e with
+        | IRIndex (IRVar (id, t), [ _ ], _) ->
+            (match stripUnits t, Map.tryFind id names with
+             | ArrayElem at, Some n when not at.IsVirtual && at.IndexTypes.Length = 1 && at.IndexTypes.Head.IxKind = IxKPlain
+                                         && at.IndexTypes.Head.Symmetry = SymNone && at.IndexTypes.Head.Rank = 1 -> found.Add n
+             | _ -> ())
+        | _ -> ())
+    List.ofSeq found |> List.distinct
+
+/// The census name of a picking form.
+let pickFoldLabel (kind: int) : string =
+    let word = if kind < 4 then "maximum" else "minimum"
+    $"{word} in vectors, the serial chain's bits"
+
+/// `acc` after the stored cells p[0 .. n).
+let pickFoldCells (elemStr: string) (kind: int) (acc: string) (ptr: string) (nExpr: string) : string =
+    $"blade_fold::pick<{kind}>::cells(({elemStr})({acc}), {ptr}, (size_t)({nExpr}))"
+
+/// `acc` after the terms `prelude; return body;` of the index `idx` = 0 .. n - 1,
+/// each evaluated once, in order.
+let pickFoldTerms (elemStr: string) (kind: int) (acc: string) (nExpr: string) (idx: string) (prelude: string list) (body: string) : string =
+    let pre = prelude |> List.map (fun p -> p + " ") |> String.concat ""
+    $"blade_fold::pick<{kind}>::fold(({elemStr})({acc}), (size_t)({nExpr}), [&](size_t {idx}) -> {elemStr} {{ {pre}return {body}; }})"
+
+/// Arithmetic on literals and scalar names, or a name itself: nothing here can fail, write or run a map, so it may be
+/// evaluated fewer times, or later, than written.
+// WALKER: whitelist -- the listed scalar arithmetic; default false = "may fail, call or write", so the caller keeps the written form
+let rec cannotFail (e: IRExpr) : bool =
+    match e with
+    | IRLit _ -> true
+    | IRVar (_, t) | IRParam (_, _, t) -> (match stripUnits t with IRTScalar _ | IRTIdxTagged _ -> true | _ -> false)
+    | IRBinOp (_, (IRAdd | IRSub | IRMul), l, r, _) -> cannotFail l && cannotFail r
+    | IRTupleProj (v, _, _) -> (match v with IRVar _ -> true | _ -> false)
+    | _ -> false
+
+/// `foldKernelPickBy` under the gate, with the C++ type of the compared component.
+let pickByFoldOf (callable: IRCallable) : (PickBy * string) option =
+    if not (Blade.OptimizeGates.pickFoldsEnabled ()) then None
+    else
+        foldKernelPickBy callable
+        |> Option.bind (fun p ->
+            match stripUnits callable.Params.Head.Type with
+            | IRTTuple ts -> Some (p, irTypeToCpp (stripUnits ts[p.Component]))
+            | _ -> None)
+
+let pickByLabel (p: PickBy) : string =
+    let word = if p.Kind < 4 then "largest" else "smallest"
+    $"search for the {word} by component {p.Component} in vectors, the serial chain's cell"
+
+/// The number of interleaved chains of a licensed fold in blade_fold::terms:
+/// 32 (four 64-byte vectors of double, eight of 32 bytes), 16 under 128 terms
+/// where the ends would cost more than the chains gain. None under 24, where one
+/// simd accumulator is as fast, or with BLADE_FOLD_TERMS=0 / BLADE_FOLD_LANES=0.
+/// Measured on Emerald Rapids at 251, 2003 and 100003 terms against 16 and 64
+/// (bench/notes/perf-review/b2.md).
+let termsFoldChains (nExpr: string) : int option =
+    if not (Blade.OptimizeGates.foldTermsEnabled ()) || foldLanesMode () = FoldLanesOff then None
+    else
+        match literalLength nExpr with
+        | Some n when n < 24L -> None
+        | Some n when n < 128L -> Some 16
+        | _ -> Some 32
+
+let termsFoldLabel (chains: int) : string = $"chains({chains}) over terms"
+
+/// The licensed fold of the terms, from the operator's identity. `narrowest` is the narrowest element the terms read:
+/// a loop that widens Float32 cells runs one narrow vector at a time, two wide ones.
+let termsFoldCall (elemStr: string) (narrowest: string) (op: string) (chains: int) (nExpr: string) (idx: string) (prelude: string list) (body: string) : string =
+    let pre = prelude |> List.map (fun p -> p + " ") |> String.concat ""
+    let types = if narrowest = elemStr then elemStr else $"{elemStr}, {narrowest}"
+    $"blade_fold::terms<'{op}', {chains}>::fold<{types}>((size_t)({nExpr}), [&](size_t {idx}) -> {elemStr} {{ {pre}return {body}; }})"
+
+/// The narrowest cell among a level's stored operands, when it is narrower than the accumulator.
+let narrowestCell (elemStr: string) (lvl: LoopIndexBinding) : string =
+    let wide = elemStr = "double" || elemStr = "int64_t"
+    lvl.Elements
+    |> List.tryPick (fun e -> match irTypeToCpp e.ArrayElemType with ("float" | "int32_t" as t) when wide && e.Virtual.IsRealArray -> Some t | _ -> None)
+    |> Option.defaultValue elemStr
+
+/// A fold with `||` or `&&` over truth values: `any`, `all`. The operator's kernel, over an element of `bool`.
+let truthFoldOf (callable: IRCallable) (elemStr: string) : IRBinOp option =
+    if elemStr <> "bool" || not (Blade.OptimizeGates.foldTermsEnabled ()) then None
+    else match foldKernelBuiltinOp callable with Some (IRAnd | IROr as op) -> Some op | _ -> None
+
+let truthFoldLabel = "search for the deciding truth value, block by block"
+
+/// `any` / `all` over stored truth values, after the seed.
+let truthFoldCells (op: IRBinOp) (seed: string option) (ptr: string) (nExpr: string) : string =
+    let decided = if op = IROr then "blade_fold::seek<true>::cells" else "!blade_fold::seek<false>::cells"
+    let search = $"{decided}({ptr}, (size_t)({nExpr}))"
+    match seed with
+    | Some s -> $"""({s}) {(if op = IROr then "||" else "&&")} {search}"""
+    | None -> search
+
+/// The flag type of such a search over a level's operands: as wide as the cells compared.
+let truthFoldFlag (lvl: LoopIndexBinding) : string =
+    let wide = lvl.Elements |> List.exists (fun e -> match irTypeToCpp e.ArrayElemType with "double" | "int64_t" -> true | _ -> false)
+    if wide then "int64_t" else "int32_t"
+
+/// The same over terms, which nothing in them must keep from being skipped.
+let truthFoldTerms (op: IRBinOp) (flag: string) (acc: string) (nExpr: string) (idx: string) (prelude: string list) (body: string) : string =
+    let pre = prelude |> List.map (fun p -> p + " ") |> String.concat ""
+    let decided, join = if op = IROr then "blade_fold::seek<true>::fold", "||" else "!blade_fold::seek<false>::fold", "&&"
+    $"{acc} {join} {decided}<{flag}>((size_t)({nExpr}), [&](size_t {idx}) -> bool {{ {pre}return {body}; }})"
 
 /// Is `lvl` a plain rectangular sweep a fold may take a lane / simd / vector
 /// form over -- no bound dependencies, no strict offset, not a fused joint

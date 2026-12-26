@@ -423,6 +423,15 @@ let directRows =
 let vectorMath =
     gateOn "BLADE_VECTOR_MATH" []
         "Vector math: eleven libm functions run four or eight cells at a time in a vectorized loop, with the bits of the platform's scalar functions."
+let pickFolds =
+    gateOn "BLADE_PICK_FOLDS" []
+        "Maximum and minimum folds: a fold kernel that picks one of its arguments by a comparison runs in vectors, with the serial chain's bits."
+let foldTerms =
+    gateOn "BLADE_FOLD_TERMS" []
+        "Folds over terms that are not stored: a licensed (+) or (*) runs in 32 interleaved chains, over a nest as over one level."
+let columnFolds =
+    gateOn "BLADE_COLUMN_FOLDS" []
+        "Column folds: a map over columns whose kernel folds one runs row by row, each output's chain as written; a transpose made only for it is not built."
 let stackCells =
     gateOn "BLADE_STACK_CELLS" []
         "Small storage: an array of fixed shape, at most 64 cells, that one scope makes and frees lives in the frame, and a call's result is written there."
@@ -784,7 +793,7 @@ let all : Knob list =
       keyedProjection; transposeElide; callElide; recompute; recFront; recWindow; groupView
       groupRowmap; sinkAlias; sinkStream; assemblyDest; rowDest; haloCache
       foldState; recReplay; recFold; privateMemo; oneCellRead; privateMirror; gemmTile; syrkTile; antisymTile; simplexTile; tileTune
-      orbitFold; domainDiagonal; foldLanes; shortFolds; directRows; vectorMath; stackCells; foldRowSlots; orbitScatter; orbitPull
+      orbitFold; domainDiagonal; foldLanes; shortFolds; directRows; pickFolds; foldTerms; columnFolds; vectorMath; stackCells; foldRowSlots; orbitScatter; orbitPull
       orbitActions; joinThreads; march; fpContract; vectorWidth; gccPermGuard; stdlib; printSelection; printForm; printBits
       tileCache; tileCacheVerbose; runRecord; poolRetain; poolHuge; poolAlign; poolPoison; copyElide; ownedMove; workspaceCensus
       privateSpool; llvm; llvmClang; exeCache; pch; toolchainFile; perfCounters

@@ -5353,6 +5353,35 @@ let internal siblingPreflight (g: Blade.Optimize.SiblingMapGroup) : Result<unit,
         else Ok ()
     | Blade.Optimize.SiblingMapKind.SibHaloStream _ -> Ok ()
 
+/// G265 (b): THE CO-ITERATION EXTENT GUARD of the per-row prodsum
+/// (BL8011): every other operand's fold-axis extent against the head's
+/// (`__jn`), raised where the first row's prodsum IIFE would raise it
+/// -- at the first row, so no rows, no check (the interpreter's per-row
+/// guard). Emitted only when an extent is genuinely run-time.
+let private rowFoldExtentGuard (operandOf: IRExpr -> Choice<ElementBinding * IRArrayType, string * IRArrayType> option) (kernelExpr: IRExpr) : string list =
+    match kernelExpr with
+    | IRProdSum args when args.Length >= 2 ->
+        // RUN-TIME extents on both sides; an operand spelled like the
+        // head (the self-dot `prodsum(row, row)`) is the head, and a
+        // STATIC pair (both the same literal -- a shape-specialized
+        // instance bakes its extents, the call site checked them) is
+        // resolved at compile time: no code (the pre-wave emission)
+        let extentOf (a: IRExpr) =
+            match operandOf a with
+            | Some (Choice1Of2 (e, at)) -> Some ($"{e.ArrayName}.extents[1]", literalExtentOfArray at 1)
+            | Some (Choice2Of2 (n, at)) -> Some ($"{n}.extents[0]", literalExtentOfArray at 0)
+            | None -> None
+        match extentOf (List.head args) with
+        | None -> []
+        | Some (headText, headLit) ->
+        args |> List.tail |> List.choose (fun a ->
+            match extentOf a with
+            | Some (_, lit) when lit.IsSome && lit = headLit -> None
+            | Some (t, _) when t <> headText ->
+                Some $$"""if (__jm > 0 && (int64_t)({{t}}) != (int64_t)({{headText}})) { blade_rt::panic("BL8011", "co-iteration extent mismatch", {{declPanicArgs ()}}); }"""
+            | _ -> None)
+    | _ -> []
+
 /// --- Row-fold jam (unroll-and-jam over the row axis) ------------------------
 /// The partial fold `reduce(A, op[, init])` (TypeCheck's partialFold desugars it
 /// to `method_for(A) <@> lambda(row) -> reduce(row, op[, init])`) and the row-map
@@ -5513,6 +5542,73 @@ let tryGenRowFoldJamNest
                 @ (childrenOf e |> List.collect collect)
             collect codeGen.KernelExpr |> List.distinct |> List.sort
         let rowArrayName pos = rows |> List.pick (fun (e, _) -> if e.ArrayPosition = pos then Some e.ArrayName else None)
+        // A LICENSED ROW FOLD (blade_fold::rows): eight rows at once, a vector of chains each. The bitwise jam below is
+        // the strict build's, and that of a kernel without a licence.
+        let licensedRows =
+            let op =
+                match codeGen.KernelExpr with
+                | ReduceOfNamed (_, _, kernelExpr, _) ->
+                    resolveCallable kernelExpr |> Option.bind (fun cl ->
+                        if foldReorderLicensed cl then fpReassocSimdOp cl elemStr else None)
+                | IRProdSum _ when not (Blade.LinAlgPatterns.reproScopeActive ()) && simdReducibleElem elemStr -> Some "+"
+                | _ -> None
+            let long = match System.Int64.TryParse foldLen with | true, n -> n >= 16L | _ -> true
+            if fpReassocEnabled () && long && Blade.OptimizeGates.foldTermsEnabled () && foldLanesMode () <> FoldLanesOff then op else None
+        match licensedRows with
+        | Some op ->
+            let iv = lvl.IndexName
+            let out = codeGen.OutputName
+            let bases =
+                usedPositions |> List.collect (fun p ->
+                    let at = rows |> List.pick (fun (e, at) -> if e.ArrayPosition = p then Some at else None)
+                    [ $"const {(elemTypeToCpp at.ElemType)}* BLADE_RESTRICT __jb{p} = &{(rowArrayName p)}[{iv}][0];" ])
+            let strides =
+                usedPositions |> List.map (fun p ->
+                    let at = rows |> List.pick (fun (e, at) -> if e.ArrayPosition = p then Some at else None)
+                    $"const size_t __js{p} = {(literalOrRuntimeExtentOfArray at (rowArrayName p) 1)};")
+            let cellOf (e: ElementBinding) = $"__jb{e.ArrayPosition}[(size_t)__jq * __js{e.ArrayPosition} + __jk]"
+            let (term, seedText) =
+                match codeGen.KernelExpr with
+                | ReduceOfNamed (rid, _, _, initOpt) ->
+                    (cellOf (fst (rowOf rid).Value), initOpt |> Option.map (exprToCppCore emptySubst nameMap))
+                | IRProdSum args ->
+                    let invIdx = args |> List.choose (fun a -> match operandOf a with Some (Choice2Of2 (n, _)) -> Some n | _ -> None) |> List.distinct
+                    (args |> List.map (fun a ->
+                        match operandOf a with
+                        | Some (Choice1Of2 (e, _)) -> cellOf e
+                        | Some (Choice2Of2 (n, _)) -> $"__jx{(List.findIndex ((=) n) invIdx)}[__jk]"
+                        | None -> "")
+                     |> String.concat " * ", None)
+                | _ -> ("", None)
+            let guard =
+                match needsEmptyGuard, head with
+                | false, _ -> []
+                | _, Choice1Of2 (_, at) when (match at.IndexTypes[1].Extent with IRLit (IRLitInt n) -> n > 0L | _ -> false) -> []
+                | _ -> [ $$"""if (__jm > 0 && __jn == 0) { blade_rt::panic("BL8003", "reduce: empty array, no reduction possible", {{declPanicArgs ()}}); }""" ]
+            let coGuard = rowFoldExtentGuard operandOf codeGen.KernelExpr
+            // the wrapper of a named kernel is not needed: the operator is the kernel
+            let prelude = match codeGen.KernelExpr with IRProdSum _ -> prelude | _ -> []
+            let stored = match seedText with Some s -> $"{s} {op} __ja[__jq]" | None -> "__ja[__jq]"
+            let block (n: string) =
+                [ $"    {elemStr} __ja[{n}];"
+                  $"    __jrows::fold<{n}>(__ja, __jn, [&](int __jq, size_t __jk) -> {elemStr} {{ return {term}; }});"
+                  $"    for (int __jq = 0; __jq < {n}; __jq++) {out}[{iv} + (size_t)__jq] = {stored};" ]
+            let kind = match codeGen.KernelExpr with IRReduce _ -> "reduce" | _ -> "prodsum"
+            (foldLanesUsedCell ()).Value <- true
+            recordCodegenDecision "microkernel" codeGen.OutputName Blade.Effects.Applied
+                [ (if kind = "reduce" then "row-fold tile (partial reduce over rows)" else "matvec tile (row-map prodsum)")
+                  "8 rows at once (4 without AVX-512), a vector of chains per row (licensed reorder)" ]
+            recordFoldForm codeGen.OutputName "row-fold tile(8 rows, a vector of chains each)" $"{kind} over the rows of a row map"
+            Some (
+                [ ind indent + $"// row-fold tile: {kind} over rows, eight at once, a vector of chains per row (licensed reorder)"
+                  ind indent + "{" ]
+                @ ([ $"using __jrows = blade_fold::rows<'{op}', {elemStr}>;"; $"const size_t __jm = {rowBound};"; $"const size_t __jn = {foldLen};" ]
+                   @ guard @ coGuard @ prelude @ strides @ [ $"size_t {iv} = 0;" ]
+                   @ [ $"for (; {iv} + __jrows::R <= __jm; {iv} += __jrows::R) {{" ] @ (bases |> List.map (fun b -> "    " + b)) @ block "__jrows::R" @ [ "}" ]
+                   @ [ $"for (; {iv} < __jm; {iv}++) {{" ] @ (bases |> List.map (fun b -> "    " + b)) @ block "1" @ [ "}" ]
+                   |> List.map (fun s -> ind (indent + 1) + s))
+                @ [ ind indent + "}" ])
+        | None ->
         // Tile width. Registers hold R accumulators plus R row pointers per
         // row stream, so a second row stream (`zip(A, B)` rows) halves the
         // ceiling. A static row count takes the gram jam's divisor rule so no
@@ -5545,34 +5641,7 @@ let tryGenRowFoldJamNest
                 // The IIFE's empty-row panic, raised where it would have been:
                 // at the first row, before any row is folded.
                 [ $$"""if (__jm > 0 && __jn == 0) { blade_rt::panic("BL8003", "reduce: empty array, no reduction possible", {{declPanicArgs ()}}); }""" ]
-        // G265 (b): THE CO-ITERATION EXTENT GUARD of the per-row prodsum
-        // (BL8011): every other operand's fold-axis extent against the head's
-        // (`__jn`), raised where the first row's prodsum IIFE would raise it
-        // -- at the first row, so no rows, no check (the interpreter's per-row
-        // guard). Emitted only when an extent is genuinely run-time.
-        let coGuard =
-            match codeGen.KernelExpr with
-            | IRProdSum args when args.Length >= 2 ->
-                // RUN-TIME extents on both sides; an operand spelled like the
-                // head (the self-dot `prodsum(row, row)`) is the head, and a
-                // STATIC pair (both the same literal -- a shape-specialized
-                // instance bakes its extents, the call site checked them) is
-                // resolved at compile time: no code (the pre-wave emission)
-                let extentOf (a: IRExpr) =
-                    match operandOf a with
-                    | Some (Choice1Of2 (e, at)) -> Some ($"{e.ArrayName}.extents[1]", literalExtentOfArray at 1)
-                    | Some (Choice2Of2 (n, at)) -> Some ($"{n}.extents[0]", literalExtentOfArray at 0)
-                    | None -> None
-                match extentOf (List.head args) with
-                | None -> []
-                | Some (headText, headLit) ->
-                args |> List.tail |> List.choose (fun a ->
-                    match extentOf a with
-                    | Some (_, lit) when lit.IsSome && lit = headLit -> None
-                    | Some (t, _) when t <> headText ->
-                        Some $$"""if (__jm > 0 && (int64_t)({{t}}) != (int64_t)({{headText}})) { blade_rt::panic("BL8011", "co-iteration extent mismatch", {{declPanicArgs ()}}); }"""
-                    | _ -> None)
-            | _ -> []
+        let coGuard = rowFoldExtentGuard operandOf codeGen.KernelExpr
         let tile =
             [ $$"""for (; {{iv}} + {{jamR}} <= __jm; {{iv}} += {{jamR}}) {""" ]
             @ ([ 0 .. jamR - 1 ] |> List.collect (fun k -> rowDecls k $"{iv} + {k}") |> List.map (fun s -> "    " + s))
@@ -5605,6 +5674,119 @@ let tryGenRowFoldJamNest
             @ [ ind indent + "}" ])
     | _ -> None
 
+
+/// THE FOLD OF EVERY COLUMN, ROW BY ROW (`blade plan` rule `column-fold`):
+///
+///     method_for(range<C>) <@> lambda(j) -> reduce(method_for(range<R>) <@> lambda(i) -> A(i, j) .., op)
+///
+/// strides through A once a column. The outputs are independent and each is one chain in ascending i, so the two loops
+/// change places: every output starts at the fold's seed, and each row of A takes all of them one step. Four rows a
+/// pass keep the outputs' loads and stores under the reads. Each chain keeps its cells, its order and its operator, so
+/// the bits are the serial fold's in every build; no licence is asked.
+///
+/// Taken when the inner kernel is arithmetic on stored cells, literals and names (it cannot fail, write or call), the
+/// fold's kernel is a builtin operator or picks one argument, both ranges are literal, and some read has the fold's
+/// index before the column's and none has it after (then a column is contiguous and the written order is right).
+let tryGenColumnFoldNest
+        (streamed: Map<string, ProviderReadSpec>) (info: ApplyInfo) (codeGen: LoopNestCodeGen)
+        (outerNames: Map<int, string>) (indent: int) : string list option =
+    let ind n = String.replicate n "    "
+    let plainRange (e: IRExpr) =
+        match e with
+        | IRRange ([ ix ], (None | Some (IRLit (IRLitInt 0L)))) when ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 ->
+            (match ix.Extent with IRLit (IRLitInt n) when n > 0L -> Some n | _ -> None)
+        | _ -> None
+    // WALKER: whitelist -- arithmetic on literals, names and stored cells named by names; default false = "may call, write, fail or read a waiting map", so the nest stays as written
+    let rec total (stored: IRExpr -> bool) (e: IRExpr) : bool =
+        match e with
+        | IRLit _ -> true
+        | IRVar (_, t) -> (stripUnits t).IsIRTScalar || (match stripUnits t with IRTIdxTagged _ -> true | _ -> false)
+        | IRIndex (arr, idx, _) -> stored arr && idx |> List.forall (function IRVar _ -> true | _ -> false)
+        | IRBinOp (_, (IRAdd | IRSub | IRMul), l, r, _) -> total stored l && total stored r
+        | IRUnaryOp (_, x) -> total stored x
+        | _ -> false
+    if codeGen.FoldWrapper.IsSome || codeGen.FoldChunk.IsSome || codeGen.ShareDecl.IsSome || codeGen.MpiSlab || codeGen.HasReynolds
+       || codeGen.OmpRequested || not (Map.isEmpty streamed) || ompTestModeEnabled () || not (Blade.OptimizeGates.columnFoldsEnabled ()) then None
+    else
+    match info.Arrays |> List.map plainRange, resolveCallable info.Kernel, codeGen.OutputType with
+    | [ Some cols ], Some outer, ArrayElem outTy when outer.Params.Length = 1 && arrayRank outTy = 1 && codeGen.Bindings.Length = 1 ->
+        (match outer.Body with
+         | IRReduceCompute (IRApplyCombinator inner, foldKernel, seed) when inner.Arrays.Length = 1 && not inner.HasReynolds ->
+             (match plainRange inner.Arrays.Head, resolveCallable inner.Kernel, resolveCallable foldKernel with
+              | Some rows, Some cell, Some fold
+                  when cell.Params.Length = 1 && not cell.IsOmpParallel && not fold.IsOmpParallel && fold.Params.Length = 2
+                       && ((foldKernelBuiltinOp fold).IsSome || (foldKernelPick fold).IsSome) ->
+                  let j, i = outer.Params.Head, cell.Params.Head
+                  let names = withCaptureNames EnclosingNamesWin codeGen.Captures outerNames
+                  let nameOf (id: IRId) = Map.tryFind id names
+                  let storedArr (e: IRExpr) =
+                      match e with
+                      | IRVar (id, t) ->
+                          (nameOf id).IsSome
+                          && (match stripUnits t with
+                              | ArrayElem at -> not at.IsVirtual && at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1)
+                              | _ -> false)
+                      | _ -> false
+                  let isVar (id: IRId) (e: IRExpr) = match e with IRVar (v, _) -> v = id | _ -> false
+                  let mutable strided = false
+                  let mutable alongColumn = false
+                  cell.Body |> iterIRExpr (fun e ->
+                      match e with
+                      | IRIndex (_, idx, _) when idx.Length >= 2 ->
+                          let at id = idx |> List.tryFindIndexBack (isVar id)
+                          (match at i.VarId, at j.VarId with
+                           | Some a, Some b when a < b && b = idx.Length - 1 -> strided <- true
+                           | Some a, _ when a = idx.Length - 1 -> alongColumn <- true
+                           | _ -> ())
+                      | _ -> ())
+                  let seedOk = match seed with IRLit _ | IRUnaryOp (_, IRLit _) -> true | _ -> false
+                  let scalarOut = (stripUnits outTy.ElemType).IsIRTScalar && stripUnits outTy.ElemType = stripUnits fold.RetType
+                  if not (strided && not alongColumn && seedOk && scalarOut && rows >= 4L && cols >= 4L && total storedArr cell.Body) then None
+                  else
+                  let elemStr = elemTypeToCpp outTy.ElemType
+                  let (wrapper, wname) = genCallableWrapper names "" fold
+                  let cellAt (k: int) =
+                      let map = names |> Map.add j.VarId "__cj" |> Map.add i.VarId $"__ci{k}"
+                      let text = (genKernelExprWithReynolds cell.Body [] false false map map).CppExpr
+                      hoistRowReads $"c{k}_" [ "__cj" ] (vectorsRead names cell.Body) [] text
+                  let pass (n: int) =
+                      let cells = [ 0 .. n - 1 ] |> List.map cellAt
+                      [ for k in 0 .. n - 1 -> $"const int64_t __ci{k} = __ci + {k};" ]
+                      @ (cells |> List.collect fst)
+                      @ [ $"BLADE_FOLD_JOIN_SIMD({elemStr})"
+                          "for (int64_t __cj = __cl; __cj < __ch; __cj++) {"
+                          $"    {elemStr} __ca = __co[__cj];" ]
+                      @ (cells |> List.map (fun (_, text) -> $"    __ca = {wname}(__ca, {text});"))
+                      @ [ "    __co[__cj] = __ca;"
+                          "}" ]
+                  let pad k = List.map (fun l -> String.replicate k "    " + l)
+                  (foldLanesUsedCell ()).Value <- true
+                  recordCodegenDecision "column-fold" codeGen.OutputName Blade.Effects.Applied
+                      [ $"{cols} columns of {rows} rows folded together, four rows a pass: each column's chain is the written one, bit for bit" ]
+                  recordFoldForm codeGen.OutputName "column fold(4 rows a pass, bitwise)" "reduce over the columns of a map"
+                  Some (
+                      ([ "// column fold: the outputs take one step per row (each keeps its own ascending chain)"
+                         "{" ]
+                       @ pad 1 (
+                           wrapper
+                           @ [ $"{elemStr}* BLADE_RESTRICT __co = {codeGen.OutputName}.data;"
+                               $"for (int64_t __cj = 0; __cj < {cols}; __cj++) __co[__cj] = {(exprToCppCore emptySubst names seed)};"
+                               $"for (int64_t __cl = 0; __cl < {cols}; __cl += 2048) {{" ]
+                           @ pad 1 (
+                               [ $"const int64_t __ch = __cl + 2048 < {cols} ? __cl + 2048 : {cols};"
+                                 "int64_t __ci = 0;"
+                                 $"for (; __ci + 4 <= {rows}; __ci += 4) {{" ]
+                               @ pad 1 (pass 4)
+                               @ [ "}"
+                                   $"for (; __ci < {rows}; __ci++) {{" ]
+                               @ pad 1 (pass 1)
+                               @ [ "}" ])
+                           @ [ "}" ])
+                       @ [ "}" ])
+                      |> List.map (fun l -> ind indent + l))
+              | _ -> None)
+         | _ -> None)
+    | _ -> None
 
 /// L2 dispatch at the apply-combinator site. On a `LinAlgPatterns.(|BlasL2|_|)`
 /// match AND the BLAS gate on (`shimEntryPoint`), emits ONE `blade_linalg::`
@@ -6376,6 +6558,9 @@ let runtimeHeaderNames : string list =
       // dot-class fold (foldLanesUsedCell); deployed unconditionally like the
       // rest.
       "blade_fold_lanes.hpp"
+      // The maximum and minimum folds and the search for their place, which
+      // blade_fold_lanes.hpp includes and the LLVM lane's tile object compiles.
+      "blade_select_fold.h"
       // The ordered orbit scatter (blade_scatter::scatter2 / scatter3,
       // OrbitFold.planStrict). INCLUDED only by a program whose fold took it
       // (orbitScatterUsedCell); deployed unconditionally like the rest.

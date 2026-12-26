@@ -926,3 +926,239 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
             Bindings = bindings'
             DerivedFuncOrigins = minted |> Seq.fold (fun acc (c, o) -> Map.add c.Id o acc) modul.DerivedFuncOrigins },
          List.ofSeq pending)
+
+// ===========================================================================
+// FOLD-CALLEE INLINING (BLADE_CALL_ELIDE, plan rule `call-elision`).
+//
+// `mean(x * y)`, `any(x > 2.0)`, a covariance written `mean((x - mean(x)) * (y - mean(y)))`: the argument is a map
+// stored for one reader, the callee's fold. A call of a function that answers a scalar, whose body is arithmetic over
+// ONE fold of the parameter and its length, becomes that body over the map itself, so the fold runs over the terms and
+// nothing is stored.
+//
+// Unobservable: the callee's body is arithmetic that cannot fail over a fold with a builtin operator (or one that picks
+// an argument), of a length known to be at least 1, so nothing runs in the callee whose frame or place could be seen;
+// the map is evaluated once per cell, in order, by its one reader; it writes nothing; every other argument is a name or
+// a literal, so its evaluation has no order. A `where repro` function on either side keeps its own regime, and a
+// callee with a clause (omp, cuda, mpi), captures or type variables is left alone.
+// ===========================================================================
+
+/// What a call of `c` with these arguments becomes: the parameter given a map, or None.
+let private foldCalleeBody (kernelOf: IRExpr -> IRCallable option) (mint: IRExpr -> IRExpr) (foldId: IRId) (mayWrite: IRExpr -> bool) (c: IRCallable) (args: IRExpr list) : (string * IRExpr) option =
+    let isMap (e: IRExpr) = match e with IRApplyCombinator _ | IRCompute (IRApplyCombinator _) -> true | _ -> false
+    let lengthOf (e: IRExpr) =
+        match (try stripUnits (typeOf e) with _ -> IRTUnit) with
+        | ArrayElem at when not at.IsVirtual && at.IndexTypes.Length = 1 && at.IndexTypes.Head.IxKind = IxKPlain
+                            && at.IndexTypes.Head.Symmetry = SymNone && at.IndexTypes.Head.Rank = 1 ->
+            (match at.IndexTypes.Head.Extent with IRLit (IRLitInt n) when n >= 1L -> Some n | _ -> None)
+        | _ -> None
+    match List.zip c.Params args |> List.filter (fun (_, a) -> isMap a) with
+    | [ (p, map) ]
+        when List.zip c.Params args |> List.forall (fun (q, a) -> q.VarId = p.VarId || (match a with IRVar _ | IRLit _ -> true | _ -> false))
+             && not (mayWrite map) ->
+        (match lengthOf map with
+         | None -> None
+         | Some n ->
+             let mutable folds = 0
+             let mutable folded : (IRId * IRExpr) option = None
+             let foldOk (k: IRExpr) (init: IRExpr option) =
+                 (match init with None | Some (IRLit _) -> true | _ -> false)
+                 && (match kernelOf k with
+                     | Some f when f.Captures.IsEmpty && not f.IsRepro && not f.IsOmpParallel && not f.IsCudaKernel && not f.IsMpiParallel ->
+                         (match f.Params, f.Body with
+                          | [ a; b ], IRBinOp (_, (IRAdd | IRMul | IRAnd | IROr), IRVar (x, _), IRVar (y, _), _) -> x = a.VarId && y = b.VarId
+                          | [ _; _ ], IRIf (IRBinOp (_, (IRLt | IRLe | IRGt | IRGe), IRVar _, IRVar _, _), IRVar _, IRVar _) -> true
+                          | _ -> false)
+                     | _ -> false)
+             let isFloat (e: IRExpr) = match (try stripUnits (typeOf e) with _ -> IRTUnit) with IRTScalar (ETFloat64 | ETFloat32) -> true | _ -> false
+             // WALKER: whitelist -- total scalar arithmetic over one fold of the parameter; default None = "not such a body", so the call stays
+             let rec over (e: IRExpr) : IRExpr option =
+                 match e with
+                 | IRLit _ -> Some e
+                 | IRVar (x, _) when x = p.VarId -> None
+                 | IRVar (x, _) ->
+                     List.zip c.Params args |> List.tryFind (fun (q, _) -> q.VarId = x)
+                     |> Option.bind (fun (_, a) -> match a with IRLit _ | IRVar (_, IRTScalar _) -> Some a | _ -> None)
+                 | IRExtent (IRVar (x, _), 0) when x = p.VarId -> Some (IRLit (IRLitInt n))
+                 | IRReduce (IRVar (x, _), k, init) when x = p.VarId && foldOk k init ->
+                     folds <- folds + 1
+                     // the fused form where the fold has a seed for it (compute elision's rule), else over the stored map
+                     let fold =
+                         match map with
+                         | IRApplyCombinator info | IRCompute (IRApplyCombinator info) ->
+                             (match elidedFoldSeed false info.OutputType (kernelOf k) init with
+                              | Ok (seed, _) -> IRReduceCompute (IRApplyCombinator info, mint k, seed)
+                              | Error _ -> IRReduce (map, mint k, init))
+                         | _ -> IRReduce (map, mint k, init)
+                     let ty = c.Params |> List.pick (fun q -> if q.VarId = x then (match stripUnits q.Type with ArrayElem at -> Some at.ElemType | t -> Some t) else None)
+                     folded <- Some (foldId, fold)
+                     Some (IRVar (foldId, ty))
+                 | IRUnaryOp (op, a) ->
+                     (match op with
+                      | IRNeg | IRNot -> over a
+                      | IRMath ("sqrt" | "abs") when isFloat a -> over a
+                      | IRCast ((ETFloat64 | ETFloat32), _) -> over a
+                      | _ -> None)
+                     |> Option.map (fun a' -> IRUnaryOp (op, a'))
+                 | IRBinOp (m, op, a, b, loc)
+                     when (match op with
+                           | IRAdd | IRSub | IRMul -> true
+                           | IRDiv -> isFloat a && isFloat b
+                           | IRLt | IRLe | IRGt | IRGe | IREq | IRNeq | IRAnd | IROr -> true
+                           | _ -> false) ->
+                     (match over a, over b with
+                      | Some a', Some b' -> Some (IRBinOp (m, op, a', b', loc))
+                      | _ -> None)
+                 | _ -> None
+             match over c.Body, folded with
+             // the fold is a statement of its own, which is where a fold runs over its map
+             | Some (IRVar (v, _)), Some (id, fold) when folds = 1 && v = id -> Some (p.Name, fold)
+             | Some body, Some (id, fold) when folds = 1 -> Some (p.Name, IRLet (id, fold, body))
+             | _ -> None)
+    | _ -> None
+
+/// The rule over one module. Fold kernels of a callee are copied into this module (another module's lambda is not
+/// emitted here).
+let inlineFoldCallees (builder: IRBuilder) (programFuncs: IRCallable list) (modul: IRModule) : IRModule =
+    if not (callElideEnabled ()) then modul
+    else
+    let funcs = (programFuncs @ modul.Functions) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+    let kernelOf (e: IRExpr) = match e with IRVar (id, _) -> Map.tryFind id funcs | _ -> None
+    let mayWrite (e: IRExpr) : bool = scheduleMayWriteIn programFuncs modul e
+    let minted = ResizeArray<IRCallable>()
+    let mutable changed = false
+    let mint (k: IRExpr) : IRExpr =
+        match k with
+        | IRVar (id, t) ->
+            let f = funcs[id]
+            let cid = builder.FreshId()
+            minted.Add { f with Id = cid; Name = $"__lambda_{cid}" }
+            IRVar (cid, t)
+        | _ -> k
+    let plain (c: IRCallable) =
+        c.Captures.IsEmpty && not c.IsRepro && not c.IsStatic && not c.IsOmpParallel && not c.IsCudaKernel && not c.IsMpiParallel && not c.IsArityPoly
+        && c.Parallelism.IsEmpty && not (hasTypeVarsInSignature c) && not (c.Name.StartsWith "__lambda_")
+        && (match stripUnits c.RetType with IRTScalar _ -> true | _ -> false)
+    let rewrite (caller: string) (root: IRExpr) =
+        root |> mapIRExpr (fun e ->
+            match e with
+            | IRApp (IRVar (fid, _), args, _) ->
+                (match Map.tryFind fid funcs with
+                 | Some c when plain c && c.Params.Length = args.Length ->
+                     (match foldCalleeBody kernelOf mint (builder.FreshId()) mayWrite c args with
+                      | Some (param, body) ->
+                          recordCallElision $"{caller}: {c.SourceName}(<map>)" Blade.Effects.Applied
+                              [ $"the body of `{c.SourceName}` is one fold of `{param}` and arithmetic that cannot fail: written here over the map, whose cells are folded as they are made"; "nothing is stored" ]
+                          body
+                      | None -> e)
+                 | _ -> e)
+            // `reduce(abs(x), lambda(a, b) -> if a > b then a else b)`: a maximum or minimum with no seed has one, which
+            // no cell can tell from none (compute elision's rule), so the map is folded as it is made
+            | IRReduce ((IRApplyCombinator info | IRCompute (IRApplyCombinator info)) as map, k, None)
+                when (match kernelOf k with Some { Body = IRIf _ } -> true | _ -> false) && not (mayWrite map) ->
+                (match elidedFoldSeed false info.OutputType (kernelOf k) None with
+                 | Ok (seed, note) ->
+                     recordCallElision $"{caller}: reduce(<map>)" Blade.Effects.Applied [ note; "the fold reads the map in place: no pool" ]
+                     let id = builder.FreshId()
+                     changed <- true
+                     IRLet (id, IRReduceCompute (IRApplyCombinator info, k, seed), IRVar (id, (match stripUnits info.OutputType with ArrayElem at -> at.ElemType | t -> t)))
+                 | Error _ -> e)
+            | _ -> e)
+    let functions =
+        modul.Functions |> List.map (fun f ->
+            if f.IsRepro || f.IsStatic || f.IsCudaKernel || f.IsMpiParallel || f.IsArityPoly || hasTypeVarsInSignature f then f
+            else { f with Body = rewrite (if System.String.IsNullOrEmpty f.SourceName then f.Name else f.SourceName) f.Body })
+    let bindings =
+        modul.Bindings |> List.map (fun b ->
+            match stripUnits b.Type with
+            | IRTScalar _ when not (modul.ProviderWrites.ContainsKey b.Id) -> { b with Value = rewrite b.Name b.Value }
+            | _ -> b)
+    if minted.Count = 0 && not changed then modul
+    else { modul with Functions = List.ofSeq minted @ functions; Bindings = bindings }
+
+/// A FOLD OVER SEVERAL AXES OF A STORED ARRAY (`reduce(A, (+), axes = 2)`) is written by the type checker as a nest of
+/// loops around one accumulator, the form the transpose and the trajectory passes read. Here, behind them, a nest whose
+/// kernel has a vector form becomes the fused fold it stands for, `reduce(method_for(A) <@> lambda(c) -> c, k, seed,
+/// axes = 2)`, the same cells in the same order: a builtin (+) or (*) where the build may reorder it, and a kernel that
+/// picks one of its arguments in every build. Any other nest stays. Gates: BLADE_FOLD_TERMS, BLADE_PICK_FOLDS.
+let foldNestsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul: IRModule) : IRModule =
+    if not (foldTermsEnabled ()) && not (pickFoldsEnabled ()) then modul
+    else
+    let funcs = (programFuncs @ modul.Functions) |> List.map (fun f -> (f.Id, f)) |> Map.ofList
+    let mayWrite (e: IRExpr) : bool = scheduleMayWriteIn programFuncs modul e
+    let minted = ResizeArray<IRCallable>()
+    let lambda (subject: string) (name: string) (elem: IRType) (count: int) (body: IRExpr list -> IRExpr) =
+        let ids = List.init count (fun _ -> builder.FreshId())
+        let parms : IRParam list = ids |> List.mapi (fun i id -> { Name = $"__fnp{i}"; Type = elem; Index = i; VarId = id; Stated = [] })
+        let lam =
+            { mkLambdaCallable builder parms (body (ids |> List.map (fun id -> IRVar (id, elem)))) elem [] false [] [] false false 256 false
+                with SourceName = anonymousCallableName (Some subject) name }
+        minted.Add lam
+        IRVar (lam.Id, mkFuncArrow (List.replicate count elem) elem)
+    // the loops from the outside in, and the innermost statement
+    let rec loops (acc: (IRId * int64) list) (e: IRExpr) =
+        match e with
+        | IRForRange (i, IRLit (IRLitInt 0L), IRLit (IRLitInt n), IRLet (_, inner, IRLit IRLitUnit)) -> loops ((i, n) :: acc) inner
+        | IRAssign (IRVar (a, _), comb) when not acc.IsEmpty -> Some (List.rev acc, a, comb)
+        | _ -> None
+    let identities = System.Collections.Generic.HashSet<IRId>()
+    // `reduce(a * a, (+), axes = 2)`: the checker names the map ahead of its nest. Read by that fold alone, it is folded
+    // as it is made. A fold that cannot fail and a map that writes nothing leave no order to see.
+    let mapOf (value: IRExpr) =
+        match value with
+        | IRApplyCombinator info | IRCompute (IRApplyCombinator info)
+            when info.KernelOutputRank = 0 && info.KernelInputRanks |> List.forall (fun r -> r = 0)
+                 && (match info.Kernel with
+                     | IRVar (k, _) -> (match Map.tryFind k funcs with Some c -> not c.IsOmpParallel && c.Parallelism.IsEmpty | None -> false)
+                     | _ -> false)
+                 && not (mayWrite value) -> Some info
+        | _ -> None
+    let rewrite (subject: string) (inRepro: bool) (root: IRExpr) =
+        let reorders = foldTermsEnabled () && not inRepro && not (Blade.Toolchain.fpReproEnabled ())
+        root |> mapIRExpr (fun e ->
+            match e with
+            | IRLet (acc, seed, IRLet (_, (IRForRange _ as nest), (IRVar (acc2, accTy) as res))) when acc = acc2 ->
+                (match loops [] nest with
+                 | Some (levels, acc3, comb) when acc3 = acc && levels.Length >= 2 ->
+                     let cells (rd: IRExpr) =
+                         match rd with
+                         | IRIndex ((IRVar (_, ArrayElem at) as arr), ixs, _)
+                             when at.IndexTypes.Length = levels.Length && ixs.Length = levels.Length
+                                  && at.ElemType = accTy && at.ElemType.IsIRTScalar
+                                  && List.forall2 (fun ix (i, _) -> match ix with IRVar (v, _) -> v = i | _ -> false) ixs levels
+                                  && List.forall2 (fun (ix: IRIndexType) (_, n) ->
+                                         ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1 && ix.Extent = IRLit (IRLitInt n))
+                                         at.IndexTypes levels -> Some (arr, at)
+                         | _ -> None
+                     let fused (arr: IRExpr, at: IRArrayType) (kernel: IRExpr) =
+                         let same = lambda subject "lambda" at.ElemType 1 List.head
+                         (match same with IRVar (id, _) -> identities.Add id |> ignore | _ -> ())
+                         IRLet (acc, IRReduceCompute (mapOneArrayApply builder arr at same (mkArrayArrow at.IndexTypes at.ElemType None), kernel, seed), res)
+                     (match comb with
+                      | IRBinOp (mode, (IRAdd | IRMul as op), IRVar (a, _), rd, loc) when a = acc && reorders ->
+                          (match cells rd with
+                           | Some src ->
+                               fused src (lambda subject (if op = IRAdd then "(+)" else "(*)") accTy 2 (fun ps -> IRBinOp (mode, op, ps[0], ps[1], loc)))
+                           | None -> e)
+                      | IRApp ((IRVar (k, _) as kernel), [ IRVar (a, _); rd ], _) when a = acc && pickFoldsEnabled () ->
+                          (match Map.tryFind k funcs, cells rd with
+                           | Some ({ Body = IRIf _ } as c), Some src when c.Captures.IsEmpty && not (mayWrite c.Body) -> fused src kernel
+                           | _ -> e)
+                      | _ -> e)
+                 | _ -> e)
+            | IRLet (src, value, IRLet (acc, IRReduceCompute (IRApplyCombinator { Kernel = IRVar (k, _); Arrays = [ IRVar (a, _) ] }, kernel, (IRLit _ as seed)), (IRVar (acc2, _) as res)))
+                when a = src && acc2 = acc && identities.Contains k ->
+                (match mapOf value with
+                 | Some info -> IRLet (acc, IRReduceCompute (IRApplyCombinator info, kernel, seed), res)
+                 | None -> e)
+            | _ -> e)
+    let functions =
+        modul.Functions |> List.map (fun f ->
+            if f.IsStatic || f.IsCudaKernel || f.IsMpiParallel || f.IsArityPoly || hasTypeVarsInSignature f then f
+            else { f with Body = rewrite (if System.String.IsNullOrEmpty f.SourceName then f.Name else f.SourceName) f.IsRepro f.Body })
+    let bindings =
+        modul.Bindings |> List.map (fun b ->
+            match stripUnits b.Type with
+            | IRTScalar _ when not (modul.ProviderWrites.ContainsKey b.Id) -> { b with Value = rewrite b.Name false b.Value }
+            | _ -> b)
+    if minted.Count = 0 then modul
+    else { modul with Functions = List.ofSeq minted @ functions; Bindings = bindings }

@@ -1,0 +1,40 @@
+// TEST: folds over several axes in chains
+// A licensed fold over every axis runs in interleaved chains: over stored arrays and maps that read them cell by cell
+// as one sweep of the pool, over ranges and outer products along the innermost axis. Whole numbers, so every order of
+// the additions gives these sums.
+type R = Idx<37>
+type C = Idx<53>
+type M = Array<Float64 like R, C>
+let a: M = method_for(range<R>, range<C>) <@> lambda(i, j) -> Float64((Int64(i) * 7 + Int64(j) * 3) % 11) |> compute
+let b: M = method_for(range<R>, range<C>) <@> lambda(i, j) -> Float64((Int64(i) + Int64(j)) % 5) |> compute
+let r: Array<Float64 like R> = Float64(0..37)
+let c: Array<Float64 like C> = Float64(0..53)
+
+function total(x: M) -> Float64 = reduce(x, (+), axes = 2)
+function squares(x: M) -> Float64 = reduce(method_for(x) <@> lambda(v: Float64) -> v * v, (+), axes = 2)
+function inner(x: M, y: M) -> Float64 = reduce(x * y, (+), axes = 2)
+function apart(x: M, y: M) -> Float64 = reduce(method_for(zip(x, y)) <@> lambda(p, q) -> (p - q) * (p - q), (+), axes = 2)
+function quad(x: M, u: Array<Float64 like R>, v: Array<Float64 like C>) -> Float64 =
+    reduce(method_for(range<R>, range<C>) <@> lambda(i, j) -> u(i) * x(i, j) * v(j), (+), axes = 2)
+function largest(x: M) -> Float64 = reduce(x, lambda(p, q) -> if p > q then p else q, -1.0, axes = 2)
+function rows(x: M) -> Array<Float64 like R> = reduce(x, (+))
+function applied(x: M, v: Array<Float64 like C>) -> Array<Float64 like R> = method_for(x) <@> lambda(row) -> prodsum(row, v) |> compute
+
+let t = total(a)
+let s = squares(a)
+let ab = inner(a, b)
+let d = apart(a, b)
+let q = quad(a, r, c)
+let m = largest(a)
+let outer = reduce(method_for(r, c) <@> lambda(p, q) -> p * q + 1.0, (+), axes = 2)
+let by_rows = reduce(rows(a), (+))
+let by_apply = prodsum(applied(a, c), r)
+let agree = by_rows == t && by_apply == q && d == s + squares(b) - 2.0 * ab
+// EXPECT: t = 9808.0
+// EXPECT: s = 68680.0
+// EXPECT: ab = 19639.0
+// EXPECT: d = 41151.0
+// EXPECT: q = 4588623.0
+// EXPECT: m = 10.0
+// EXPECT: outer = 919709.0
+// EXPECT: agree = true

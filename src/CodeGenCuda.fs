@@ -4539,6 +4539,11 @@ let private genApplyArrayOutput (ctx: CodeGenContext) (name: string) (ind: strin
                else tryGenLinAlgNest streamedMap info.ArrayTypes codeGen (match resolveKernel info.Kernel with Some rk -> rk.Callable.Body | None -> codeGen.KernelExpr) tempCtx.VarNames tempCtx.Indent) with
         | Some la -> la
         | None ->
+        // A fold per column of a row-major array: the loops change places.
+        match (if segmentRun.IsSome || tilePlan.IsSome then None
+               else tryGenColumnFoldNest streamedMap info codeGen tempCtx.VarNames tempCtx.Indent) with
+        | Some columns -> columns
+        | None ->
         // Row folds / row-map contractions: after the BLAS matcher (a
         // routed gemv is the stronger rewrite), and disjoint from the
         // flat path (a row peel is `ArrayRank > depth`).

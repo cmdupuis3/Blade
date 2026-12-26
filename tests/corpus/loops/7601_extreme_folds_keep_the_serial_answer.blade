@@ -1,0 +1,61 @@
+// TEST: extreme folds keep the serial answer
+// A maximum or minimum fold runs in vectors (`blade plan`: fold-form) and still answers what the left fold answers:
+// after a NaN `if a > b then a else b` forgets what came before, `if b > a then b else a` skips the NaN; of two equal
+// zeros the later or the earlier one stands. 1.0 / x shows a zero's sign. BLADE_PICK_FOLDS=0 folds cell by cell.
+type I = Idx<301>
+type V = Array<Float64 like I>
+let nan: Float64 = sqrt(Float64(-1.0))
+
+function wave(peak: Int64, bad: Int64) -> V =
+    method_for(range<I>) <@> lambda(i) -> {
+        let k = Int64(i)
+        if k == bad then nan else if k == peak then Float64(500.0) else Float64((k * 37) % 101) - 50.0
+    } |> compute
+function signs(first: Int64, last: Int64) -> V =
+    method_for(range<I>) <@> lambda(i) -> {
+        let k = Int64(i)
+        if k == first then Float64(-0.0) else if k == last then Float64(0.0) else Float64(-1.0)
+    } |> compute
+
+function forgets(x: V) -> Float64 = reduce(x, lambda(a, b) -> if a > b then a else b)
+function skips(x: V) -> Float64 = reduce(x, lambda(a, b) -> if b > a then b else a)
+function least(x: V) -> Float64 = reduce(x, lambda(a, b) -> if a < b then a else b)
+function later(x: V) -> Float64 = reduce(x, lambda(a, b) -> if a > b then a else b)
+function earlier(x: V) -> Float64 = reduce(x, lambda(a, b) -> if a >= b then a else b)
+function strict(x: V) where repro -> Float64 = reduce(x, lambda(a, b) -> if a > b then a else b)
+
+let clean = wave(250, -1)
+let hit = wave(20, 200)          // the peak stands before the NaN
+let tail = wave(20, 300)         // the NaN is the last cell
+let top = forgets(clean)
+let low = least(clean)
+let forgot = forgets(hit)
+let kept = skips(hit)
+let gone = forgets(tail)
+let is_gone = gone != gone
+let same = strict(clean) == top && strict(hit) == forgot
+
+let z = signs(10, 290)
+let late_sign = 1.0 / later(z)        // the later zero, +0
+let early_sign = 1.0 / earlier(z)     // the earlier one, -0
+
+// over terms that are not stored, over a seed, over whole numbers and Float32
+let peak = reduce(method_for(clean) <@> lambda(v) -> abs(v) * 2.0, lambda(a, b) -> if a > b then a else b, 0.0)
+let seeded = reduce(clean, lambda(a, b) -> if a > b then a else b, 1000.0)
+let ints: Array<Int64 like I> = method_for(range<I>) <@> lambda(i) -> (Int64(i) * 7919) % 1009 |> compute
+let most = reduce(ints, lambda(a, b) -> if a > b then a else b)
+let least_int = reduce(ints, lambda(a, b) -> if a <= b then a else b)
+let narrow = reduce(Float32(clean), lambda(a, b) -> if a > b then a else b)
+// EXPECT: top = 500.0
+// EXPECT: low = -50.0
+// EXPECT: forgot = 50.0
+// EXPECT: kept = 500.0
+// EXPECT: is_gone = true
+// EXPECT: same = true
+// EXPECT: late_sign = inf
+// EXPECT: early_sign = -inf
+// EXPECT: peak = 1000.0
+// EXPECT: seeded = 1000.0
+// EXPECT: most = 1006
+// EXPECT: least_int = 0
+// EXPECT: narrow = 500.0

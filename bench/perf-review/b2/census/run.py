@@ -8,15 +8,16 @@ Every lane's program is the same driver (drv.hpp): inputs made once in C++ by th
 called through an opaque pointer in batches of at least 1 ms, nine batches, the median. Results are printed and
 compared here (1e-9 relative, 1e-3 for Float32). Array results are allocated by the Blade kernels and freed by the
 driver inside the timed call; the C and Fortran kernels write into a buffer that exists already (an advantage to
-them). PERF_BLADE names the compiler; BLADE_CXX_STD the g++ of the Blade C++ lane (default g++ on PATH).
+them). PERF_BLADE names the compiler, PERF_BASE an older one timed beside it as the lane `old`; BLADE_CXX_STD the g++ of the Blade C++ lane (default g++ on PATH).
 """
 import sys, os, re, subprocess, statistics
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.abspath(HERE + '/../../../..')
 BLADE = os.environ.get('PERF_BLADE', ROOT + '/bin/Release/net10.0/Blade')
-OUT = os.environ.get('CENSUS_OUT', '/home/user/perf/lanes/b2/census/' + os.environ.get('CENSUS_TAG', 'base'))
+OUT = os.environ.get('CENSUS_OUT') or '/home/user/perf/lanes/b2/census/' + os.environ.get('CENSUS_TAG', 'base')
 TC = '/home/user/perf/tc'
 SIZES = {'small': (2003, 41, 51), 'mid': (100003, 403, 251), 'large': (3000017, 2003, 1009)}
-LANES = ['blade', 'llvm', 'gcc', 'gcc512', 'clang', 'gfort', 'ifx']
+LANES = ['old', 'blade', 'llvm', 'gcc', 'gcc512', 'clang', 'gfort', 'ifx']
+TIMER = os.environ.get('CENSUS_TIMER', '').split()  # a prefix for each timed process, such as perf-time
 SRC = open(HERE + '/kernels.blade').read()
 def sh(c, **k):
     p = subprocess.run(c, shell=isinstance(c, str), capture_output=True, text=True, **k)
@@ -67,18 +68,21 @@ def driver(size, lane, names):
                 elif lane == 'llvm' and res[0] in 'vi' : decl.append('extern "C" double* %s(%s);' % (v, ', '.join(CT[p] for p in ps))); t.append('T("%s", [&]{ return eatp(%s(%s), %s); });' % (v, v, ', '.join(a), res[1] + ('+100' if res[0] == 'i' else '')))
                 else: decl.append('extern "C" void %s(%s, double*);' % (v, ', '.join(CT[p] for p in ps))); t.append('T("%s", [&]{ %s(%s, out); return seen(out, %s); });' % (v, v, ', '.join(a), {'o2': '2', 'o3': '3', 'o4': '4', 'z': '2', 'iR': 'R+100', 'vN': 'N', 'vR': 'R', 'vC': 'C'}[res]))
     return '#define N %d\n#define R %d\n#define C %d\n#define LANE_%s 1\n' % (n, r, c, lane.upper()) + open(HERE + '/drv.hpp').read().replace('/*KERNELS*/', '\n    '.join(t)).replace('/*EXTRA*/', '\n'.join(decl))
+# the flags of the compiler's own `.ll` compile (Build.fs, compileLlvmProgram)
+LLFLAGS = os.environ.get('CENSUS_LLFLAGS', '-O3 -march=native -fno-math-errno -fwrapv -fno-slp-vectorize -Xclang -target-feature -Xclang -prefer-256-bit -mllvm -force-ordered-reductions -mllvm -enable-loop-flatten')
 OPT = '-O3 -march=native -ffp-contract=fast -fno-math-errno -fno-trapping-math -fwrapv'
 def build(size, lanes):
     d = OUT + '/' + size; os.makedirs(d, exist_ok=True); allk = [k for k, _, _ in sigs()]; n, r, c = SIZES[size]
     defs = '-DN=%d -DR=%d -DC=%d' % (n, r, c)
     for lane in lanes:
-        if lane == 'blade':
-            open(d + '/kb.blade', 'w').write(blade_src(size))
-            sh([BLADE, 'emit', d + '/kb.blade', '-o', d + '/kb.cpp'])
-            open(d + '/kb.plan', 'w').write(sh([BLADE, 'plan', d + '/kb.blade']))
-            s = open(d + '/kb.cpp').read(); s = re.sub(r'^#line.*\n', '', s, flags=re.M); s = s.replace('int main() {', 'int blade_main() {')
-            open(d + '/kb_t.cpp', 'w').write(s + '\n' + driver(size, lane, allk))
-            sh(f"g++ -std=c++17 {OPT} -fopenmp -I{d} -I{ROOT}/src/cpp -o {d}/blade.out {d}/kb_t.cpp")
+        if lane in ('blade', 'old'):  # old: PERF_BASE's compiler, in a folder of its own, since a compiler puts its headers beside its output
+            bl, e = (BLADE, d) if lane == 'blade' else (os.environ['PERF_BASE'], d + '/old'); os.makedirs(e, exist_ok=True)
+            open(e + '/kb.blade', 'w').write(blade_src(size))
+            sh([bl, 'emit', e + '/kb.blade', '-o', e + '/kb.cpp'])
+            open(e + '/kb.plan', 'w').write(sh([bl, 'plan', e + '/kb.blade']))
+            s = open(e + '/kb.cpp').read(); s = re.sub(r'^#line.*\n', '', s, flags=re.M); s = s.replace('int main() {', 'int blade_main() {')
+            open(e + '/kb_t.cpp', 'w').write(s + '\n' + driver(size, 'blade', allk))
+            sh(f"g++ -std=c++17 {OPT} -fopenmp -I{e} -I{ROOT}/src/cpp -o {d}/{lane}.out {e}/kb_t.cpp")
         elif lane == 'llvm':
             drop = [k for k, p, _ in sigs() if 'VZ' in p] + os.environ.get('LLVM_DROP', '').split()
             s = re.sub(r'^type VZ.*\n', '', blade_src(size, drop), flags=re.M)
@@ -102,9 +106,10 @@ def build(size, lanes):
             ll = ll.replace('define i32 @main()', 'define i32 @blade_main()') + '\n' + '\n'.join(w)
             open(d + '/kl.ll', 'w').write(ll)
             open(d + '/kl_d.cpp', 'w').write(driver(size, lane, [k for k in allk if k not in drop]))
-            sh(f"clang -O3 -march=native -fno-math-errno -fwrapv -fno-slp-vectorize -mllvm -force-ordered-reductions -Wno-override-module -c -o {d}/kl.o {d}/kl.ll")
+            sh(f"clang {LLFLAGS} -Wno-override-module -c -o {d}/kl.o {d}/kl.ll")
             sh(f"clang -O2 -march=native -fno-math-errno -fno-slp-vectorize -x c -c -I{ROOT}/src/cpp -o {d}/shim.o {ROOT}/src/cpp/blade_llvm_shim.c")
-            sh(f"g++ -std=c++17 -O2 -o {d}/llvm.out {d}/kl_d.cpp {d}/kl.o {d}/shim.o -lm")
+            sh(f"clang -O3 -march=native -fno-math-errno -ffp-contract=fast -x c -c -I{ROOT}/src/cpp -o {d}/tiles.o {ROOT}/src/cpp/blade_llvm_tiles.c")
+            sh(f"g++ -std=c++17 -O2 -o {d}/llvm.out {d}/kl_d.cpp {d}/kl.o {d}/shim.o {d}/tiles.o -lm")
         else:
             names = allk; ko = f"{d}/{lane}.o"
             if lane in ('gcc', 'gcc512'): sh(f"{TC}/gnu/bin/gcc -O3 -march=native {'-mprefer-vector-width=512' if lane == 'gcc512' else ''} -fopenmp-simd -fno-math-errno -fno-trapping-math {defs} -c -o {ko} {HERE}/kern.c"); link = ''
@@ -122,10 +127,11 @@ def run(size, lanes, only):
     lanes = [l for l in lanes if os.path.exists(f"{d}/{l}.out")]
     for rnd in range(int(os.environ.get('ROUNDS', '2'))):
         for l in (lanes if rnd % 2 == 0 else lanes[::-1]):
-            for line in sh([f"{d}/{l}.out", only]).splitlines():
+            for line in sh(TIMER + [f"{d}/{l}.out", only]).splitlines():
                 k, ns, v = line.split(); T.setdefault(k, {}).setdefault(l, []).append(float(ns)); V.setdefault(k, {})[l] = float(v)
-    base = [l for l in lanes if l not in ('blade', 'llvm')]
+    base = [l for l in lanes if l not in ('blade', 'llvm', 'old')]
     print(f"{size} N,R,C={SIZES[size]}  ns per call (median of {os.environ.get('ROUNDS', '2')} runs' medians); ratio = Blade / best of the others")
+    tally = {'blade': [0, 0, 0], 'llvm': [0, 0, 0]}
     print(f"{'kernel':14}" + ''.join(f"{l:>11}" for l in lanes) + f"{'best':>9} {'blade/x':>8} {'llvm/x':>8}")
     for k, _, _ in sigs():
         t = {l: statistics.median(T[k][l]) for l in T.get(k, {})}
@@ -135,9 +141,13 @@ def run(size, lanes, only):
         for l in iv: o[l + '_i'] = statistics.median(iv[l])
         b = min(o, key=o.get) if o else None
         rat = lambda l: f"{t[l] / o[b]:8.2f}" if l in t and b else ' ' * 8
+        for l in tally:
+            if l in t and b: q = t[l] / o[b]; tally[l][0 if q < 0.95 else 1 if q <= 1.05 else 2] += 1
         vals = list(V[k].values()) + list(V.get(k + '_i', {}).values()); ref = V[k].get('gcc', vals[0]); tol = 2e-3 if 'f32' in k and 'w' not in k else 1e-9
         bad = '' if all(abs(q - ref) <= tol * max(1, abs(ref)) for q in vals) else '  VALUES DIFFER ' + str(V[k])
         print(f"{k[2:]:14}" + ''.join(f"{t[l]:11.0f}" if l in t else f"{'-':>11}" for l in lanes) + f"{b or '':>9} {rat('blade')} {rat('llvm')}{bad}", flush=True)
+    for l, (a, e, z) in tally.items():
+        if a + e + z: print(f"{l}: of {a + e + z} idioms, {a} ahead of the best C or Fortran, {e} level (within 5%), {z} behind")
 if __name__ == '__main__':
     a = sys.argv[1:]; only = ''
     if '--only' in a: i = a.index('--only'); only = a[i + 1]; del a[i:i + 2]
