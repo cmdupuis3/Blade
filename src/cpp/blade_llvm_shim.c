@@ -974,6 +974,12 @@ long long blade_gkmap_group_llvm(void *t, long long key) {
     return (long long)blade_gkmap_group_i64((blade_gkmap_i64 *)t, (int64_t)key);
 }
 
+/* The same, under the name the inlined probe calls when it finds no group
+ * (blade_llvm_inline.c takes the name above). */
+long long blade_gkmap_insert_llvm(void *t, long long key) {
+    return (long long)blade_gkmap_group_i64((blade_gkmap_i64 *)t, (int64_t)key);
+}
+
 void *blade_gkmap_record_llvm(const void *t, long long g) {
     return (void *)blade_gkmap_record_i64((const blade_gkmap_i64 *)t, (int64_t)g);
 }

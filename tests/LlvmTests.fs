@@ -529,6 +529,52 @@ let b = x ^ 2.5
 let i = n ^ n
 """
 
+/// Literal integer exponents: written out as products.
+let private literalPowSource = """
+let xs: Array<Float64 like Idx<3>> = [1.5, 2.5, 3.5]
+let a = method_for(xs) <@> lambda(x) -> x ^ 5 + x ^ -3 |> compute
+"""
+
+/// sqrt at both widths and one libm call with no intrinsic form here.
+let private mathCallsSource = """
+let xs: Array<Float64 like Idx<3>> = [1.5, 2.5, 3.5]
+let ys: Array<Float32 like Idx<3>> = [1.5, 2.5, 3.5]
+let a = method_for(xs) <@> lambda(x) -> sqrt(x) + exp(x) |> compute
+let b = method_for(ys) <@> lambda(y) -> sqrt(y) |> compute
+"""
+
+/// The two guarded operations a loop meets most: a conversion and a division.
+let private arithBodiesSource = """
+let xs: Array<Float64 like Idx<3>> = [1.5, 2.5, 3.5]
+let k = method_for(xs) <@> lambda(x) -> Int64(floor(x)) |> compute
+let q = method_for(k) <@> lambda(d) -> 100 / d |> compute
+"""
+
+/// A checked conversion behind a function call.
+let private noteTwinSource = """
+function bin(v: Float64) -> Int64 = Int64(floor(v / 10.0))
+let xs: Array<Float64 like Idx<40>> = method_for(range<Idx<40>>) <@> lambda(i) -> Float64(Int64(i)) * 0.5 |> compute
+let k = method_for(xs) <@> lambda(x) -> bin(x) |> compute
+"""
+
+/// A recurrence reads the array it fills, and converts: replaying is unsafe.
+let private selfReadSource = """
+type Step = Idx<40>
+let rec q: Array<Int64 like Step> =
+    match q with
+    | zero -> zero
+    | zero :: s -> zero :: 3
+    | prefix :: n -> prefix :: Int64(floor(Float64(prefix(n - 1)) * 1.5)) % 1000
+"""
+
+/// The sum of each row of 45 cells.
+let private longRowSumSource = """
+type M = Idx<7>
+type N = Idx<45>
+let b: Array<Float64 like M, N> = method_for(range<M>, range<N>) <@> lambda(i, j) -> Float64(Int64(i) * Int64(j)) |> compute
+let a = method_for(range<M>) <@> lambda(i) -> prodsum(b(i), b(i)) |> compute
+"""
+
 /// A band over a static struct (structural/06): the fold streams the nest.
 let private domainBandFoldSource = """
 let static n: Int64 = 23
@@ -1151,16 +1197,48 @@ let a, b, c, d = object_for(<&!>) <@> (prodsum(s, ct), prodsum(s, st), prodsum(c
 
     printSubHeader "the arithmetic contract: `^` by exponent kind"
     // docs/formalism.md 2.4: the exponent of `^` is polymorphic. Float ^ Int
-    // is the shim's repeated squaring (blade_fpowi, the twin of
-    // blade_arith::fpowi) -- NEVER llvm.powi, whose multiply order LangRef
+    // is repeated squaring (blade_fpowi, the twin of blade_arith::fpowi; the
+    // same products written out for a literal exponent) -- NEVER llvm.powi, whose multiply order LangRef
     // leaves unspecified, whose exponent is i32, and which clang lowers to a
     // libm pow call on x86_64-w64-mingw32 (it differed from the squaring loop
-    // in most of a 300k-case sweep). Float ^ Float stays libm (blade_fpow);
+    // in most of a 300k-case sweep). Float ^ Float stays libm's pow;
     // Int ^ Int stays the exact blade_ipow. The VALUES are pinned bit for bit
     // by corpus basic/501, which the differential below sweeps.
     check "float ^ int squares in the shim, float ^ float is libm" [] powKindsSource
-        [ "call double @blade_fpowi("; "call double @blade_fpow("; "call i64 @blade_ipow(" ]
-        [ "llvm.powi"; "@pow(" ]
+        [ "call double @blade_fpowi("; "call double @pow("; "call i64 @blade_ipow(" ]
+        [ "llvm.powi" ]
+    check "a literal integer exponent is its products, in the shim's order" [] literalPowSource
+        [ "fmul contract double" ] [ "@blade_fpowi("; "@pow("; "llvm.powi" ]
+    check "arith:off calls the shim again" [ ("BLADE_LLVM_FACTS", Some "arith:off") ] literalPowSource
+        [ "call double @blade_fpowi(" ] [ "@pow("; "llvm.powi" ]
+
+    printSubHeader "library math without side effects"
+    check "sqrt is the intrinsic at its own width, exp has no side effects" [] mathCallsSource
+        [ "call double @llvm.sqrt.f64("; "call float @llvm.sqrt.f32("; "call double @exp("; "willreturn memory(none)" ]
+        [ "@sqrt(" ]
+    check "libm:off calls libm as before" [ ("BLADE_LLVM_FACTS", Some "libm:off") ] mathCallsSource
+        [ "call double @sqrt("; "call double @exp(" ] [ "llvm.sqrt"; "memory(none)" ]
+    check "a checked conversion and a run-time divisor are bodies in the module" [] arithBodiesSource
+        [ "define internal i64 @blade_f2i64("; "define internal i64 @blade_idiv("
+          "error[BL8013]: integer division by zero"; "error[BL8014]: float-to-integer" ]
+        [ "declare i64 @blade_f2i64("; "declare i64 @blade_idiv(" ]
+
+    printSubHeader "loops: checks that leave the loop, sums that stay one"
+    // LlvmLoops: a loop whose cells can stop the program runs first as a copy
+    // that notes the failure, then (only on a failure) as it was.
+    check "a conversion in a map runs without the loop's exit first" [] arithBodiesSource
+        [ "define internal i64 @blade_f2i64_note("; "note1.replay:"; "call i64 @blade_f2i64(" ] []
+    check "a function that converts gets a twin that notes" [] noteTwinSource
+        [ "define internal i64 @bl_bin_"; "_note(double noundef %a0, ptr %flag)"; "note1.step:" ] []
+    check "a loop that reads the storage it writes keeps its exits" [] selfReadSource
+        [ "call i64 @blade_f2i64(" ] [ "note1.replay:" ]
+    check "BLADE_CHECK_REPLAY=off leaves every loop as it was" [ ("BLADE_CHECK_REPLAY", Some "off") ] arithBodiesSource
+        [ "call i64 @blade_f2i64(" ] [ "_note("; "note1." ]
+    check "a reorderable sum over a long row stays a loop" [] longRowSumSource
+        [ "!{!\"llvm.loop.unroll.disable\"}"; ", !llvm.loop !" ] []
+    check "a sum over a short row may be unrolled" [] licensedFoldSource [] [ "llvm.loop.unroll" ]
+    check "sums:off leaves the loop to LLVM" [ ("BLADE_LLVM_FACTS", Some "sums:off") ] longRowSumSource
+        [ "fadd reassoc" ] [ "!llvm.loop" ]
 
     printSubHeader "shadow frames: kept where a panic is reachable, dropped elsewhere"
     // The twin of the C++ lane's BLADE_FRAME elision (EmitLlvm.resolveFrames):

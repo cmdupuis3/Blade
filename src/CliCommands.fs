@@ -1334,8 +1334,17 @@ let planFile (options: Blade.CodeGenState.ProgramEmissionOptions) (filePath: str
                     let llvmOwn = drained |> List.filter isLlvmTileRecord
                     // ...and its own ordered-scatter decisions (taken or refused).
                     let llvmScatter = drained |> List.filter (fun d -> d.Evidence |> List.contains Blade.OrbitFold.llvmScatterRecordTag)
+                    // ...and its loops that can stop the program (LlvmLoops.replayFaults).
+                    let llvmFaults = drained |> List.filter (fun d -> d.Rule = "check-replay")
+                    // One vector width for the program, where the C++ lane chooses per map.
+                    let width : Blade.Effects.Decision =
+                        let flag = match Build.resolveClang () with Some clang -> Build.clangWidthFlag clang | None -> ""
+                        let setting = match Blade.Knobs.vectorWidthMode () with Blade.Knobs.Width256 -> "256" | Blade.Knobs.Width512 -> "512" | Blade.Knobs.WidthAuto -> "auto"
+                        { Rule = "vector-width"; Version = 1; Span = Blade.Ast.noSpan; Subject = "program"
+                          Outcome = (if flag <> "" then Blade.Effects.Applied else Blade.Effects.Declined $"BLADE_VECTOR_WIDTH={setting} on this target: the compiler's own preference")
+                          Evidence = [ "512-bit vectors for every loop of the program (LLVM lane)" ] }
                     match verdict with
-                    | Ok _ -> Some ("llvm", "LLVM (BLADE_LLVM=1): C++-only routes below are reported for this lane"), mergeLlvmTileRecords (mergeLlvmScatterRecords ds llvmScatter) llvmOwn
+                    | Ok _ -> Some ("llvm", "LLVM (BLADE_LLVM=1): C++-only routes below are reported for this lane"), mergeLlvmTileRecords (mergeLlvmScatterRecords (ds |> List.filter (fun d -> d.Rule <> "vector-width" && d.Rule <> "check-replay")) llvmScatter) llvmOwn @ (width :: llvmFaults)
                     | Error reason -> Some ("cpp", $"C++ (BLADE_LLVM=1, but the LLVM lane refused: {reason})"), ds
             // The build line: the runtime allocator's pool-retention policy
             // (BLADE_POOL_RETAIN, round-3 A4 / gap G52) -- a runtime arm, not

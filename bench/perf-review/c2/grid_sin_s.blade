@@ -1,0 +1,17 @@
+let static n: Int64 = 1003
+type Ix = Idx<n>
+type Rep = Idx<4960>
+function gi(k: Int64, seed: Int64) -> Int64 = {
+    let h1 = ((k + seed) * 1103515245 + 12345) % 2147483648
+    let h2 = (h1 * (h1 / 4096 + 1)) % 2147483648
+    (h2 * 1103515245 + 12345) % 2147483648
+}
+function gen(k: Int64, seed: Int64) -> Float64 = Float64(gi(k, seed)) / 2147483648.0
+function kernel(c: Float64) -> Array<Float64 like Ix> = sin(c + 0.001 * Float64(0..n)) |> compute
+let rec s: Array<Float64 like Rep> =
+    match s with
+    | zero -> zero
+    | prefix :: t -> prefix :: { let p = prefix(t - 1)
+                                 let o = kernel(p * 0.001)
+                                 o(((Int64(t) * 7) % n : Ix)) }
+let checksum = reduce(s, (+))

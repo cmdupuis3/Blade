@@ -163,6 +163,21 @@ let private requireScalar (what: string) (t: IRType) : Sc =
 let private factFnAttrs = "fnattrs"
 let private factParamAttrs = "paramattrs"
 let private factFmf = "fmf"
+/// The math library's calls: sqrt / floor / ceil / abs are LLVM's own
+/// intrinsics, every other call is `memory(none)`.
+let private factLibm = "libm"
+/// The arithmetic contract's helpers (blade_idiv, blade_f2i64, blade_fpow, ...)
+/// as definitions inside the module instead of calls into the shim.
+let private factArith = "arith"
+/// A vectorized sum stays a loop (LlvmLoops.noteLoops).
+let private factSums = "sums"
+/// The cells of a recurrence's front are independent (LlvmLoops.noteLoops).
+let private factIndependent = "independent"
+/// The runtime calls made once per cell are inlined (blade_llvm_inline.c;
+/// read by Build.compileLlvmProgram).
+let factInline = "inline"
+/// Loop nests over whole dense arrays become one loop (Build.llvmLoopFlattenFlag).
+let factFlatten = "flatten"
 
 /// Is this fact class licensed to emit? A FUNCTION, never a module-level
 /// `let`, for the reason `Build.llvmEnabled` and `CodeGenState.fpReassocEnabled`
@@ -228,6 +243,11 @@ let simplexTileSymbol = "blade_dsym3_tri_f64"
 /// Every entry point of the core: a `.ll` calling any of them links the
 /// object (Build.compileLlvmProgram).
 let tilesSymbols = [ tilesSymbol; antisymTileSymbol; simplexTileSymbol ]
+
+/// The runtime calls made once per cell, as C clang inlines into the program
+/// (src/cpp/blade_llvm_inline.c); its symbols: a `.ll` calling one links it.
+let inlineSourceFileName = "blade_llvm_inline.c"
+let inlineSymbols = [ "blade_gkmap_group_llvm"; "blade_gkmap_record_llvm"; "blade_member_has_i64"; "blade_compact1_rank" ]
 
 /// The `-ffp-contract=` the tile object is compiled with: the C spelling of
 /// THIS lane's per-instruction `contract` policy (`contractLicensed`), so the
@@ -297,7 +317,7 @@ let sym3TileScratchCells (p: int64) (n: int64) (kc: int64) : int64 =
 let private grpFnTerminating = 0      // no recursion anywhere in the module
 let private grpFnNoRecurse = 1        // this function does not self-call, but some function does
 let private grpFnRecursive = 2        // this function self-calls
-let private grpExternReturns = 3      // the shim's printers and libm: effects, but always returns
+let private grpExternReturns = 3      // the shim's printers: effects, but always returns
 let private grpShimAlloc = 4          // the pool allocator
 let private grpShimPanic = 5          // the panic path
 let private grpShimFree = 6           // the pool deallocator (obviously not `nofree`)
@@ -305,6 +325,8 @@ let private grpShimArith = 7          // arithmetic-contract helpers: may panic 
 let private grpTileCore = 8           // blade_llvm_tiles.c: pure, serial, argument memory only (M6)
 let private grpShimArgRead = 9        // shim lookups that only READ argument memory (blade_compact1_rank)
 let private grpShimRead = 10          // shim lookups that only READ memory, through pointers they load too (blade_member_has_i64)
+
+let private grpLibm = 11              // libm's functions of their arguments: nothing in Blade reads errno
 
 let private attrGroupText (anyFrees: bool) (anyPanics: bool) (g: int) : string =
     // Blade has no exceptions (nounwind: deletes all Windows SEH lowering)
@@ -326,8 +348,7 @@ let private attrGroupText (anyFrees: bool) (anyPanics: bool) (g: int) : string =
     if g = grpFnTerminating then drop (dropWr "mustprogress nofree norecurse nosync nounwind willreturn")
     elif g = grpFnNoRecurse then drop "nofree norecurse nosync nounwind"
     elif g = grpFnRecursive then drop "nofree nosync nounwind"
-    // The shim's printers do I/O and libm may set errno, so neither gets a
-    // `memory(...)` claim -- only the two properties both really have. Their
+    // The shim's printers do I/O, so they get no `memory(...)` claim. Their
     // `nofree` is a claim about the SYMBOL, not the module, and stays true.
     elif g = grpExternReturns then "nofree nounwind willreturn"
     // NOT `willreturn`: the allocator's out-of-memory arm calls blade_panic,
@@ -353,6 +374,9 @@ let private attrGroupText (anyFrees: bool) (anyPanics: bool) (g: int) : string =
     // no threads, and returns on every input (a bounded scan, a bit test, or
     // a probe sequence that meets an empty slot at load <= 1/2).
     elif g = grpShimRead then "mustprogress nofree nosync nounwind willreturn memory(read)"
+    // A libm function writes errno and the floating-point status flags, and no
+    // Blade program can read either: its value is a function of its arguments.
+    elif g = grpLibm then "mustprogress nofree nosync nounwind willreturn memory(none)"
     else ""
 
 /// The run-time extents of the plain ranges an expression holds (`0..n`): an
@@ -1943,8 +1967,114 @@ let shimPanicSymbols : Set<string> =
     |> Map.filter (fun _ f -> f.Group = grpShimPanic || f.Group = grpShimArith)
     |> Map.keys |> Set.ofSeq
 
+/// A double as its EXACT bit pattern. `.ll` accepts `double 0x<16 hex>`, and
+/// that spelling is the only one immune to the decimal round-trip question
+/// the C++ lane had to solve separately (floatToCppLiteral's "R" format).
+let private f64Const (x: float) =
+    sprintf "0x%016X" (uint64 (BitConverter.DoubleToInt64Bits x))
+
+/// A float constant: `.ll` spells a `float` literal as the 16-hex-digit
+/// DOUBLE pattern of its (exactly representable) value, so this is the
+/// widened float's bit pattern -- a `float 0x...` the parser accepts only
+/// because the value round-trips through float32.
+let private f32Const (x: float32) = f64Const (float x)
+
+/// The zero of a numeric scalar, as an operand token.
+let private zeroOf = function
+    | ScF64 -> f64Const 0.0
+    | ScF32 -> f32Const 0.0f
+    | _ -> "0"
+
+/// Intern a string as a private constant and return its symbol. `ptr` is the
+/// symbol itself under opaque pointers -- no getelementptr needed.
+let private stringGlobal (c: Ctx) (s: string) : string =
+    match c.Out.StringPool.TryGetValue s with
+    | true, g -> g
+    | _ ->
+        let bytes = Encoding.UTF8.GetBytes s
+        let name = $"@.blade.str.{c.Out.StringPool.Count}"
+        let sb = StringBuilder()
+        for b in bytes do
+            // `\` and `"` would end the token; anything outside printable
+            // ASCII goes out as \XX so the file stays byte-exact.
+            if b >= 0x20uy && b < 0x7Fuy && b <> 0x22uy && b <> 0x5Cuy then sb.Append(char b) |> ignore
+            else sb.AppendFormat("\\{0:X2}", b) |> ignore
+        sb.Append("\\00") |> ignore
+        c.Out.Globals.Add($"{name} = private unnamed_addr constant [{bytes.Length + 1} x i8] c\"{(sb.ToString())}\"")
+        c.Out.StringPool[s] <- name
+        name
+
+/// The arithmetic contract's helpers as DEFINITIONS in the emitted module
+/// (`BLADE_LLVM_FACTS=arith:off` calls the shim's instead). The shim is a C
+/// object compiled on its own, so a call into it is opaque: a cell that
+/// divides, converts to an integer or raises to a power kept its loop scalar
+/// and paid a call for a compare and one instruction. The C++ lane's twins are
+/// inline functions of a header. Each body is the shim's C body, statement for
+/// statement; a fault still panics through blade_panic_at with the same text.
+/// `None` for a symbol that stays a call (blade_ipow and its twins loop over a
+/// run-time exponent and are not worth inlining).
+let private inlineArith (c: Ctx) (name: string) : string option =
+    let msg code text = stringGlobal c $"error[{code}]: {text}"
+    let guarded (sigText: string) (test: string list) (message: string) (body: string list) =
+        String.concat "\n"
+            ([ $"define internal {sigText}, ptr %%f, i64 %%l) alwaysinline nounwind {{"; "entry:" ]
+             @ (test |> List.map (fun l -> "  " + l))
+             @ [ "  br i1 %bad, label %panic, label %ok"
+                 "panic:"
+                 $"  call void @blade_panic_at(ptr {message}, ptr %%f, i64 %%l)"
+                 "  unreachable"
+                 "ok:" ]
+             @ (body |> List.map (fun l -> if l.EndsWith ':' then l else "  " + l))
+             @ [ "}" ])
+    // MIN / -1 wraps to MIN and MIN % -1 is 0, where sdiv / srem are undefined:
+    // a divisor of -1 is divided by 1 and the quotient negated.
+    let signedDiv (t: string) (isDiv: bool) =
+        guarded $"{t} @{name}({t} %%a, {t} %%b" [ $"%%bad = icmp eq {t} %%b, 0" ]
+            (msg "BL8013" (if isDiv then "integer division by zero" else "integer modulo by zero"))
+            ([ $"%%neg = icmp eq {t} %%b, -1"
+               "br i1 %neg, label %minus, label %plain"
+               "minus:" ]
+             @ (if isDiv then [ $"%%n = sub {t} 0, %%a"; $"ret {t} %%n" ] else [ $"ret {t} 0" ])
+             @ [ "plain:"
+                 (if isDiv then $"%%q = sdiv {t} %%a, %%b" else $"%%q = srem {t} %%a, %%b")
+                 $"ret {t} %%q" ])
+    let unsignedDiv (t: string) (isDiv: bool) =
+        guarded $"{t} @{name}({t} %%a, {t} %%b" [ $"%%bad = icmp eq {t} %%b, 0" ]
+            (msg "BL8013" (if isDiv then "integer division by zero" else "integer modulo by zero"))
+            [ (if isDiv then $"%%q = udiv {t} %%a, %%b" else $"%%q = urem {t} %%a, %%b"); $"ret {t} %%q" ]
+    // Ordered compares: a NaN fails both and panics.
+    let toInt (t: string) (op: string) (loPred: string) (lo: float) (hi: float) =
+        guarded $"{t} @{name}(double %%x"
+            [ $"%%lo = fcmp {loPred} double %%x, {f64Const lo}"
+              $"%%hi = fcmp olt double %%x, {f64Const hi}"
+              "%in = and i1 %lo, %hi"
+              "%bad = xor i1 %in, true" ]
+            (msg "BL8014" "float-to-integer conversion of NaN or an out-of-range value")
+            [ $"%%r = {op} double %%x to {t}"; $"ret {t} %%r" ]
+    if not (factEnabled factArith) then None
+    else
+        match name with
+        | "blade_idiv" -> Some (signedDiv "i64" true)
+        | "blade_imod" -> Some (signedDiv "i64" false)
+        | "blade_idiv32" -> Some (signedDiv "i32" true)
+        | "blade_imod32" -> Some (signedDiv "i32" false)
+        | "blade_idivn64" -> Some (unsignedDiv "i64" true)
+        | "blade_imodn64" -> Some (unsignedDiv "i64" false)
+        | "blade_idivn32" -> Some (unsignedDiv "i32" true)
+        | "blade_imodn32" -> Some (unsignedDiv "i32" false)
+        | "blade_f2i64" -> Some (toInt "i64" "fptosi" "oge" -9223372036854775808.0 9223372036854775808.0)
+        | "blade_f2i32" -> Some (toInt "i32" "fptosi" "oge" -2147483648.0 2147483648.0)
+        | "blade_f2n64" -> Some (toInt "i64" "fptoui" "ogt" -1.0 18446744073709551616.0)
+        | "blade_f2n32" -> Some (toInt "i32" "fptoui" "ogt" -1.0 4294967296.0)
+        | _ -> None
+
 /// Declare one shim symbol, decorated with whatever fact classes are on.
-let private needShim (c: Ctx) (name: string) : unit =
+let rec private needShim (c: Ctx) (name: string) : unit =
+  match inlineArith c name with
+  | Some definition ->
+    needShim c "blade_panic_at"
+    need c definition
+  | None ->
     let f =
         match Map.tryFind name shimTable with
         | Some f -> f
@@ -2446,43 +2576,6 @@ let private popPoolScopeExcept (c: Ctx) (p: string) : unit =
             ln c ($"{freed} = select i1 {same}, ptr null, ptr {q}")
             ln c ($"call void @blade_free(ptr {freed})")
 
-/// A double as its EXACT bit pattern. `.ll` accepts `double 0x<16 hex>`, and
-/// that spelling is the only one immune to the decimal round-trip question
-/// the C++ lane had to solve separately (floatToCppLiteral's "R" format).
-let private f64Const (x: float) =
-    sprintf "0x%016X" (uint64 (BitConverter.DoubleToInt64Bits x))
-
-/// A float constant: `.ll` spells a `float` literal as the 16-hex-digit
-/// DOUBLE pattern of its (exactly representable) value, so this is the
-/// widened float's bit pattern -- a `float 0x...` the parser accepts only
-/// because the value round-trips through float32.
-let private f32Const (x: float32) = f64Const (float x)
-
-/// The zero of a numeric scalar, as an operand token.
-let private zeroOf = function
-    | ScF64 -> f64Const 0.0
-    | ScF32 -> f32Const 0.0f
-    | _ -> "0"
-
-/// Intern a string as a private constant and return its symbol. `ptr` is the
-/// symbol itself under opaque pointers -- no getelementptr needed.
-let private stringGlobal (c: Ctx) (s: string) : string =
-    match c.Out.StringPool.TryGetValue s with
-    | true, g -> g
-    | _ ->
-        let bytes = Encoding.UTF8.GetBytes s
-        let name = $"@.blade.str.{c.Out.StringPool.Count}"
-        let sb = StringBuilder()
-        for b in bytes do
-            // `\` and `"` would end the token; anything outside printable
-            // ASCII goes out as \XX so the file stays byte-exact.
-            if b >= 0x20uy && b < 0x7Fuy && b <> 0x22uy && b <> 0x5Cuy then sb.Append(char b) |> ignore
-            else sb.AppendFormat("\\{0:X2}", b) |> ignore
-        sb.Append("\\00") |> ignore
-        c.Out.Globals.Add($"{name} = private unnamed_addr constant [{bytes.Length + 1} x i8] c\"{(sb.ToString())}\"")
-        c.Out.StringPool[s] <- name
-        name
-
 // ---------------------------------------------------------------------------
 // Shadow frames (the twin of the C++ lane's BLADE_FRAME)
 // ---------------------------------------------------------------------------
@@ -2636,12 +2729,43 @@ let private libmNoFold : Set<string> =
     Set.ofList [ "exp"; "log"; "log10"; "sin"; "cos"; "tan"; "sinh"; "cosh"; "tanh"
                  "asin"; "acos"; "atan"; "atan2"; "pow" ]
 
+/// Every libm function this lane calls: with `libm` facts on, each is a function
+/// of its arguments and nothing else.
+let private libmSymbols : Set<string> =
+    Set.union libmNoFold (libmUnary |> Map.toSeq |> Seq.map snd |> Set.ofSeq)
+
 /// The integer literal an IR operand IS (`3`, `-1`), if it is one.
 let private literalIntOf (e: IRExpr) : int64 option =
     match e with
     | SizedIntLit n -> Some n
     | NegIntLit n -> Some (0L - n)
     | _ -> None
+
+/// A literal integer exponent the emitter unrolls (blade_fpowi's squarings: at
+/// most 2 log2 n products; the bound only keeps the text short).
+let private (|LiteralPower|_|) (e: IRExpr) : int64 option =
+    match literalIntOf e with
+    | Some n when factEnabled factArith && abs n <= 1024L -> Some n
+    | _ -> None
+
+/// `x ^ n` for a literal n: the products of blade_fpowi, in its order (the C++
+/// lane reaches the same chain by constant propagation).
+let private emitLiteralPower (c: Ctx) (x: Val) (n: int64) : Val =
+    let bin op l r =
+        let dest = freshReg c
+        ln c (renderBin { Dest = dest; Opcode = op; Flags = fmfFor c ScF64; Ty = ScF64; Lhs = l; Rhs = r })
+        dest
+    let mutable m = abs n
+    let mutable sq = x.Reg
+    let mutable acc = if m &&& 1L = 1L then Some x.Reg else None
+    m <- m >>> 1
+    while m <> 0L do
+        sq <- bin "fmul" sq sq
+        if m &&& 1L = 1L then
+            acc <- Some (match acc with Some a -> bin "fmul" a sq | None -> sq)
+        m <- m >>> 1
+    let pos = defaultArg acc (f64Const 1.0)
+    { Reg = (if n < 0L then bin "fdiv" (f64Const 1.0) pos else pos); Ty = ScF64 }
 
 /// Call a shim symbol (declared through shimTable) that returns a value.
 let private callShim (c: Ctx) (name: string) (ret: Sc) (args: (Sc * string) list) : Val =
@@ -4742,6 +4866,9 @@ and private emitForRange (c: Ctx) (vid: IRId) (lo: IRExpr) (hi: IRExpr) (body: I
             ln c ($"store double {s}, ptr {acc}")
          | None -> ())
         popPoolScope c None true
+    // The interior cells of a recurrence's front do not depend on each other
+    // (the C++ lane's BLADE_IVDEP on the same loop).
+    if factEnabled factIndependent && Blade.CodeGenExprSupport.frontInteriorLoop vid then ln c Blade.LlvmLoops.independentMark
     try emitCountedLoopTo c trips trip
     finally c.Scope.BreakTargets.Pop() |> ignore
     (match cellChain with
@@ -5107,6 +5234,7 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 let dest = freshReg c
                 ln c (renderBin { Dest = dest; Opcode = "fmul"; Flags = fmfFor c ScF32; Ty = ScF32; Lhs = a0.Reg; Rhs = a0.Reg })
                 { Reg = dest; Ty = ScF32 }
+            | LiteralPower n -> coerce c ScF32 (emitLiteralPower c (coerce c ScF64 a0) n)
             | _ ->
                 let wide = callShim c (if isUnsignedSc b0.Ty then "blade_fpown" else "blade_fpowi") ScF64 [ ScF64, (coerce c ScF64 a0).Reg; ScI64, (coerce c ScI64 b0).Reg ]
                 coerce c ScF32 wide
@@ -5118,6 +5246,8 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 let dest = freshReg c
                 ln c (renderBin { Dest = dest; Opcode = "fmul"; Flags = fmfFor c ScF32; Ty = ScF32; Lhs = a0.Reg; Rhs = a0.Reg })
                 { Reg = dest; Ty = ScF32 }
+            | IRLit (IRLitFloat32 e) when factEnabled factLibm ->
+                coerce c ScF32 (callLibm2 c "pow" (coerce c ScF64 a0) { Reg = f64Const (float e); Ty = ScF64 })
             | _ ->
                 let wide = callShim c "blade_fpow" ScF64 [ ScF64, (coerce c ScF64 a0).Reg; ScF64, (coerce c ScF64 b0).Reg ]
                 coerce c ScF32 wide
@@ -5134,6 +5264,7 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 let dest = freshReg c
                 ln c (renderBin { Dest = dest; Opcode = "fmul"; Flags = fmfFor c ScF64; Ty = ScF64; Lhs = a0.Reg; Rhs = a0.Reg })
                 { Reg = dest; Ty = ScF64 }
+            | LiteralPower n -> emitLiteralPower c a0 n
             | _ -> callShim c fn ScF64 [ ScF64, a0.Reg; ScI64, b0.Reg ]
         else
             let a = coerce c ScF64 a0
@@ -5143,6 +5274,9 @@ and private emitBinOp (c: Ctx) (op: IRBinOp) (l: IRExpr) (r: IRExpr) (loc: SrcLo
                 let dest = freshReg c
                 ln c (renderBin { Dest = dest; Opcode = "fmul"; Flags = fmfFor c ScF64; Ty = ScF64; Lhs = a.Reg; Rhs = a.Reg })
                 { Reg = dest; Ty = ScF64 }
+            // a literal exponent is not 2 here: the shim's test is decided, and
+            // what is left is libm's pow
+            | IRLit (IRLitFloat _) when factEnabled factLibm -> callLibm2 c "pow" a b
             | _ -> callShim c "blade_fpow" ScF64 [ ScF64, a.Reg; ScF64, b.Reg ]
     | IRMath2 "log_base" ->
         // No libm log_base; the quotient IS the definition, matching
@@ -5304,6 +5438,9 @@ and private emitUnary (c: Ctx) (op: IRUnaryOp) (x: IRExpr) : Val =
              // (formalism 2.4; blade_libm's float overloads). For sqrt / floor
              // / ceil / fabs that IS the float operation (correctly rounded,
              // and a double carries every float exactly), so one rule serves.
+             match libmIntrinsic c fn (if isFloatSc v.Ty then v else coerce c ScF64 v) with
+             | Some r -> r
+             | None ->
              let res = callLibm1 c fn (coerce c ScF64 v)
              if v.Ty = ScF32 then coerce c ScF32 res else res
          | None when name = "lgamma" || name = "digamma" ->
@@ -5370,15 +5507,29 @@ and private emitI64ToF64 (c: Ctx) (v: Val) : Val =
     let hiScaled = step ($"fmul{fl} double {hiD}, {(f64Const 4294967296.0)}")
     { Reg = step ($"fadd{fl} double {hiScaled}, {loD}"); Ty = ScF64 }
 
+/// sqrt / floor / ceil / abs: exact or correctly rounded, so LLVM's intrinsic IS
+/// the libm function at either width -- without errno, so it vectorizes.
+and private libmIntrinsic (c: Ctx) (fn: string) (arg: Val) : Val option =
+    match fn with
+    | "sqrt" | "floor" | "ceil" | "fabs" when factEnabled factLibm && isFloatSc arg.Ty ->
+        let sym = $"@llvm.{fn}." + (if arg.Ty = ScF32 then "f32" else "f64")
+        need c ($"declare {llTy arg.Ty} {sym}({llTy arg.Ty})")
+        let dest = freshReg c
+        ln c (renderCall { Dest = Some dest; RetTy = arg.Ty; Callee = sym; Args = [ (arg.Ty, arg.Reg) ] })
+        Some { Reg = dest; Ty = arg.Ty }
+    | _ -> None
+
+and private libmGroup () : int = if factEnabled factLibm then grpLibm else grpExternReturns
+
 and private callLibm1 (c: Ctx) (fn: string) (arg: Val) : Val =
-    need c ($"declare double @{fn}(double{(paramAttr ())}){(attrRef c grpExternReturns)}")
+    need c ($"declare double @{fn}(double{(paramAttr ())}){(attrRef c (libmGroup ()))}")
     let dest = freshReg c
     ln c (renderCall { Dest = Some dest; RetTy = ScF64; Callee = "@" + fn; Args = [ (ScF64, arg.Reg) ] }
           + (if libmNoFold.Contains fn then " nobuiltin" else ""))
     { Reg = dest; Ty = ScF64 }
 
 and private callLibm2 (c: Ctx) (fn: string) (a: Val) (b: Val) : Val =
-    need c ($"declare double @{fn}(double{(paramAttr ())}, double{(paramAttr ())}){(attrRef c grpExternReturns)}")
+    need c ($"declare double @{fn}(double{(paramAttr ())}, double{(paramAttr ())}){(attrRef c (libmGroup ()))}")
     let dest = freshReg c
     ln c (renderCall { Dest = Some dest; RetTy = ScF64; Callee = "@" + fn; Args = [ ScF64, a.Reg; ScF64, b.Reg ] }
           + (if libmNoFold.Contains fn then " nobuiltin" else ""))
@@ -15243,6 +15394,25 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
                 match Blade.CodeGenSmallStorage.settleLlvm subject (mainLines :: funcs) with
                 | m :: fs -> m, fs
                 | [] -> mainLines, []
+            // The innermost loops, last: every line they hold is final now.
+            let mainLines, funcs, noteBodies, loopNotes =
+                let bodies = mainLines :: funcs
+                let bodies, noteBodies, log =
+                    if Blade.OptimizeGates.checkReplayEnabled () && factEnabled factArith then
+                        Blade.LlvmLoops.replayFaults (if factEnabled factLibm then libmSymbols else Set.empty) bodies
+                    else bodies, [], []
+                if Blade.Effects.Decisions.active () then
+                    for r in log do
+                        Blade.Effects.Decisions.record
+                            { Rule = "check-replay"; Version = 1; Span = Blade.Ast.noSpan; Subject = r.Symbol
+                              Outcome = (if r.Applied then Blade.Effects.Applied else Blade.Effects.Declined r.Reason)
+                              Evidence =
+                                [ (if r.Applied then "a loop whose cells can stop the program runs first without its exits; only a failure runs it again, cell by cell"
+                                   else "a loop whose cells can stop the program keeps its exits") ] }
+                let bodies, loopNotes = Blade.LlvmLoops.noteLoops (factEnabled factSums) bodies
+                match bodies with
+                | m :: fs -> m, fs, noteBodies, loopNotes
+                | [] -> mainLines, funcs, noteBodies, loopNotes
             let sb = StringBuilder()
             let put (s: string) = sb.Append(s).Append('\n') |> ignore
             put "; Blade -- generated by the BLADE_LLVM lane (src/EmitLlvm.fs)."
@@ -15260,6 +15430,7 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
             for g in c.Out.Globals do put g
             if c.Out.Globals.Count > 0 then put ""
             for d in c.Out.Externs do put d
+            for d in noteBodies do put d
             put ""
             for f in funcs do
                 for line in f do put line
@@ -15276,6 +15447,9 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
                         shimPanicSymbols |> Set.exists (fun sym -> d.Contains("@" + sym + "(")))
                 for g in c.Out.UsedAttrGroups do
                     put ($$"""attributes #{{g}} = { {{(attrGroupText c.Out.AnyFrees anyPanics g)}} }""")
+            if not (List.isEmpty loopNotes) then
+                put ""
+                for n in loopNotes do put n
             Ok (sb.ToString())
             finally Blade.IR.restoreAnalysisContext prevCtx
     // A refused program emitted nothing: its BL7005 warnings are discarded
@@ -15342,7 +15516,7 @@ let deployShim (outputDir: string) : unit =
     // `.ll` that calls the core, so deploying them is a write, not a compile.
     // The headers the shim itself includes (shimIncludedHeaders: the
     // membership core) are deployed the same way.
-    for name in [ tilesSourceFileName; tilesHeaderFileName; tilesCoreHeaderFileName ] @ shimIncludedHeaders do
+    for name in [ tilesSourceFileName; tilesHeaderFileName; tilesCoreHeaderFileName; inlineSourceFileName ] @ shimIncludedHeaders do
         let dest = System.IO.Path.Combine(outputDir, name)
         let text = Blade.CodeGenLoopNest.readCppRuntimeHeader name
         let current =

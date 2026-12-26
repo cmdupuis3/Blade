@@ -23,9 +23,8 @@ short folds on AVX-512 (gap G802). `blade doctor` says when the flag is on.
 
 Compile time. Six programs reached an executable 4.5 times faster than through g++ (2026-08-18), because
 clang reads no C++ headers. Run time was level on large inputs, and this is expected: Blade's speed comes
-from which loops it writes, and it can write those in either language. Telling LLVM more facts about
-the arrays was the original reason for building it, and the measurements did not support that. Current
-timings per kernel are in `bench/results/stats.csv`.
+from which loops it writes, and it can write those in either language. Current timings per kernel are in
+`bench/results/stats.csv`, and a comparison of the two back ends in `bench/notes/perf-review/c2.md`.
 
 It is also a second compiler to check the first against.
 
@@ -70,8 +69,29 @@ It declines, among others:
 | the ordinary suite through LLVM | `blade test --llvm-backend` |
 | compile and run times against C++ | `blade test llvm-bench` |
 
-`BLADE_LLVM_FACTS=off` leaves out what the compiler tells LLVM about aliasing and termination, which
-helps to find a wrong one. With `blade run --memcheck` the program prints how many blocks it allocated and
+`BLADE_LLVM_FACTS=off` leaves out what the compiler tells LLVM about the program, which helps to find a
+wrong one. `BLADE_LLVM_FACTS=<class>:off` leaves out one class:
+
+| Class | What it says |
+|---|---|
+| `fnattrs` | functions end, do not recurse, do not free |
+| `paramattrs` | an array nobody writes is read-only |
+| `fmf` | which sums may be reordered, which products fused |
+| `libm` | `sqrt`, `floor`, `ceil` and `abs` are LLVM's own operations; other math functions have no side effects |
+| `arith` | the checks of integer division and of a conversion to an integer are part of the loop, not a call |
+| `inline` | the runtime calls made once per cell (a group's number, a membership test) are part of the loop, not a call |
+| `sums` | a sum that may be reordered, over 16 or more cells, is vectorized along its row and not unrolled |
+| `flatten` | a loop nest over a whole array is one loop, because the array is one block |
+| `independent` | the cells of a recurrence's front do not depend on each other |
+
+A loop whose cells can stop the program (a conversion to an integer, an index nothing bounds) runs first as a
+copy that only notes a failure, which can be vectorized. If a cell failed, the loop runs again as written, and
+stops the program with the same message. `BLADE_CHECK_REPLAY=off` turns this off.
+
+`BLADE_VECTOR_WIDTH` sets the width of the vectors: 512 bits for the whole program on a CPU with AVX512-BF16
+(`auto`, the default), `256`, or `512`.
+
+With `blade run --memcheck` the program prints how many blocks it allocated and
 freed, and a freed block is filled with a pattern, so a read after the free shows in the values.
 
 **Two measured dead ends.** Splitting a symmetric map into square tiles cost about 7% and won nothing, so

@@ -342,6 +342,14 @@ let llvmOptFlags () = "-O3" + marchFlag () + " -fno-math-errno -fwrapv"
 /// `.ll` compile only -- the shim and the tile core are C and keep their flags.
 let llvmOrderedReductionsFlag = " -mllvm -force-ordered-reductions"
 
+/// Turn a loop nest over a whole dense array into one loop. This lane's arrays
+/// are one block, row after row, so a cell's place in `a * c + b` is the same
+/// running number in every operand; the short rows of a 59 x 17 array no longer
+/// cost a loop start and a scalar rest each. LLVM has the pass and leaves it
+/// off; it runs it before unrolling and vectorizing, and only on a nest whose
+/// indices appear together as `row * length + column`. Program `.ll` only.
+let llvmLoopFlattenFlag = " -mllvm -enable-loop-flatten"
+
 type HostPlatform = PWindows | PLinux | PMacOS
 
 /// The environment's toolchain capabilities.
@@ -1938,7 +1946,7 @@ let internal clangLibmArg = if Platforms.os = Platforms.Windows then "" else " -
 /// perturb the key. One subprocess per clang path per run; empty on failure,
 /// the same choice `nativeTargetIdentity` makes.
 let private clangFacts =
-    System.Collections.Concurrent.ConcurrentDictionary<string, struct (string * int option)>()
+    System.Collections.Concurrent.ConcurrentDictionary<string, struct (string * int option * bool)>()
 
 /// The major version in what clang prints about itself ("Ubuntu clang version
 /// 18.1.3 (1ubuntu1)" is 18), or None when it names none.
@@ -1946,9 +1954,10 @@ let internal clangMajorIn (text: string) : int option =
     let m = System.Text.RegularExpressions.Regex.Match(text, @"\bclang version (\d+)")
     if m.Success then Some (int m.Groups[1].Value) else None
 
-/// The `-###` line's two answers: the native target's identity (above) and the
-/// compiler's major version, which clang prints ahead of it.
-let private clangFactsOf (clang: string) : struct (string * int option) =
+/// The `-###` line's answers: the native target's identity (above), the
+/// compiler's major version, which clang prints ahead of it, and whether the
+/// native target has AVX512-BF16 (clangWidthFlag).
+let private clangFactsOf (clang: string) : struct (string * int option * bool) =
     clangFacts.GetOrAdd(clang, fun clang ->
         try
             let devNull = if Platforms.os = Platforms.Windows then "NUL" else "/dev/null"
@@ -1978,11 +1987,11 @@ let private clangFactsOf (clang: string) : struct (string * int option) =
                     sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(String.concat "\n" selected))
                     |> Array.map _.ToString("x2")
                     |> String.concat ""
-            struct (identity, clangMajorIn err.Result)
-        with _ -> struct ("", None))
+            struct (identity, clangMajorIn err.Result, Array.contains "-target-feature +avx512bf16" selected)
+        with _ -> struct ("", None, false))
 
 let private clangNativeTargetIdentity (clang: string) : string =
-    let struct (identity, _) = clangFactsOf clang
+    let struct (identity, _, _) = clangFactsOf clang
     identity
 
 /// The first clang major version whose SLP vectorizer this lane trusts.
@@ -2000,8 +2009,29 @@ let internal clangSlpFlagFor (major: int option) : string =
     | _ -> " -fno-slp-vectorize"
 
 let internal clangSlpFlag (clang: string) : string =
-    let struct (_, major) = clangFactsOf clang
+    let struct (_, major, _) = clangFactsOf clang
     clangSlpFlagFor major
+
+/// 512-bit vectors for the program's own code (BLADE_VECTOR_WIDTH). LLVM, like
+/// g++, prefers 256 bits on every Intel CPU with AVX-512, by the tuning feature
+/// `prefer-256-bit`; a `.ll` takes no `-mprefer-vector-width` (that is an
+/// option of the C front end), so the feature is taken off instead. `auto`: on
+/// a native target with AVX512-BF16, the C++ lane's rule for the target
+/// (blade_portability.hpp). For the whole program, where the C++ lane chooses
+/// loop by loop: g++ loses on a loop that reads across rows, because it finds
+/// each row through a table of pointers; this lane's arrays are flat.
+let internal clangWidthFlag (clang: string) : string =
+    let x86 =
+        match System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture with
+        | System.Runtime.InteropServices.Architecture.X64 | System.Runtime.InteropServices.Architecture.X86 -> true
+        | _ -> false
+    let native () =
+        let struct (_, _, bf16) = clangFactsOf clang
+        bf16 && (marchFlag ()).Contains "native"
+    match Knobs.vectorWidthMode () with
+    | Knobs.Width512 when x86 -> " -Xclang -target-feature -Xclang -prefer-256-bit"
+    | Knobs.WidthAuto when x86 && native () -> " -Xclang -target-feature -Xclang -prefer-256-bit"
+    | _ -> ""
 
 
 /// Build the BLADE_LLVM lane's runtime shim into `outputDir`, returning the
@@ -2163,6 +2193,30 @@ let buildLlvmTilesObject (clang: string) (outputDir: string) : Result<string * s
                 elif File.Exists tmp then Ok (tmp, key)
                 else Error (BuildFailure.fileStepFailed obj "vanished" $"llvm tile core object vanished after compiling {src}")
 
+/// Build (or reuse) the bitcode of blade_llvm_inline.c in `outputDir`: the
+/// runtime calls the program makes once per cell, linked into its module
+/// before clang optimizes it. Content-addressed like the tile object.
+let private buildLlvmInlineBitcode (clang: string) (outputDir: string) : Result<string * string, BuildFailure> =
+    let dir = Path.GetFullPath outputDir
+    let src = Path.Combine(dir, EmitLlvm.inlineSourceFileName)
+    let hdrs = EmitLlvm.shimIncludedHeaders |> List.map (fun h -> Path.Combine(dir, h))
+    if not (File.Exists src) || not (hdrs |> List.forall File.Exists) then
+        Error (BuildFailure.toolMissing "llvm inline runtime" $"llvm inline runtime source missing at {src} (EmitLlvm.deployShim should have written it)")
+    else
+        let flags = $"-c -emit-llvm -x c -std=c11 {(llvmOptFlags ())}{(clangSlpFlag clang)}"
+        let key = llvmTilesKey clang flags (File.ReadAllText src) (hdrs |> List.map File.ReadAllText |> String.concat "\n")
+        let bc = Path.Combine(dir, Blade.Nullness.fileStem EmitLlvm.inlineSourceFileName + "-" + key.Substring(0, 16) + ".bc")
+        if File.Exists bc then Ok (bc, key)
+        else
+            let tmp = bc + "." + Guid.NewGuid().ToString("N") + ".tmp"
+            match runProc clang $"{flags} -I \"{dir}\" -o \"{tmp}\" \"{src}\"" 120000 with
+            | Error e -> Error e
+            | Ok () ->
+                (try File.Move(tmp, bc, true) with _ -> ())
+                if File.Exists bc then Ok (bc, key)
+                elif File.Exists tmp then Ok (tmp, key)
+                else Error (BuildFailure.fileStepFailed bc "vanished" $"llvm inline runtime vanished after compiling {src}")
+
 /// Compile and link a `.ll` the LLVM lane emitted into an executable.
 ///
 /// ONE clang invocation does the whole back half -- textual IR in, native
@@ -2188,9 +2242,19 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
             let usesTiles =
                 try (let t = File.ReadAllText llFull in EmitLlvm.tilesSymbols |> List.exists (fun s -> t.Contains ("@" + s))) with _ -> false
             if usesTiles then buildLlvmTilesObject clang dir |> Result.map Some else Ok None
-        match tiles with
-        | Error e -> Error e
-        | Ok tiles ->
+        let inlined =
+            let callsOne =
+                EmitLlvm.factEnabled EmitLlvm.factInline
+                && (try (let t = File.ReadAllText llFull in EmitLlvm.inlineSymbols |> List.exists (fun s -> t.Contains ("@" + s + "("))) with _ -> false)
+            if callsOne then buildLlvmInlineBitcode clang dir |> Result.map Some else Ok None
+        match tiles, inlined with
+        | Error e, _ | _, Error e -> Error e
+        | Ok tiles, Ok inlined ->
+        // (its path lives in a per-run directory: the key identifies it)
+        let inlineArg, inlineIdentity =
+            match inlined with
+            | Some (bc, key) -> $" -Xclang -mlink-builtin-bitcode -Xclang \"{bc}\"", $"\ninline:{key}"
+            | None -> "", ""
         let tilesArg, tilesIdentity =
             match tiles with
             | Some (obj, key) -> $" \"{obj}\"", $"\ntiles:{key}"
@@ -2198,8 +2262,9 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
         match buildLlvmShim clang dir with
         | Error e -> Error e
         | Ok (shimObj, shimIdentity) ->
+            let flatten = if EmitLlvm.factEnabled EmitLlvm.factFlatten then llvmLoopFlattenFlag else ""
             let args =
-                $"{(llvmOptFlags ())}{(clangSlpFlag clang)}{llvmOrderedReductionsFlag} -Wno-override-module -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}{clangLibmArg}"
+                $"{(llvmOptFlags ())}{(clangSlpFlag clang)}{(clangWidthFlag clang)}{llvmOrderedReductionsFlag}{flatten} -Wno-override-module{inlineArg} -o \"{exeFull}\" \"{llFull}\" \"{shimObj}\"{tilesArg}{clangLibmArg}"
             // A key that cannot be built (unreadable .ll) just skips the
             // cache, never the compile.
             let cacheSlot =
@@ -2208,7 +2273,13 @@ let compileLlvmProgram (llFile: string) (outputDir: string) : Result<string, Bui
                 | Some cdir ->
                     try
                         let llText = File.ReadAllText llFull
-                        Some (cdir, llvmExeCacheKey clang args llText (shimIdentity + tilesIdentity) shimObj exeFull llFull)
+                        // The paths of the extra link inputs lie in this run's own
+                        // folder; their keys are in the identity below.
+                        let keyArgs =
+                            [ inlineArg; tilesArg ]
+                            |> List.filter (fun a -> a <> "")
+                            |> List.fold (fun (t: string) a -> t.Replace(a, "")) args
+                        Some (cdir, llvmExeCacheKey clang keyArgs llText (shimIdentity + tilesIdentity + inlineIdentity) shimObj exeFull llFull)
                     with _ -> None
             match cacheSlot with
             | Some (cdir, key) when tryExeCacheHit cdir key exeFull -> Ok exeFull

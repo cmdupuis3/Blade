@@ -1,0 +1,43 @@
+// TEST: Run-time divisors, float-to-integer conversions and literal powers in a loop
+// Each of these may fault (or may not), so each is a guarded operation. The
+// LLVM lane defines the guards in the module it emits, where the loop can
+// absorb them; it used to call a separately compiled function per cell.
+let lo: Int64 = -9223372036854775807 - 1
+type I = Idx<8>
+let n: Array<Int64 like I> = [17, -17, lo, lo, 9, -9, 0, 1000000007]
+let d: Array<Int64 like I> = [5, 5, -1, 3, -4, -4, 7, 1]
+let q = method_for(zip(n, d)) <@> lambda(a, b) -> a / b |> compute
+let m = method_for(zip(n, d)) <@> lambda(a, b) -> a % b |> compute
+let n4: Array<Int32 like I> = method_for(n) <@> lambda(a) -> Int32(a) |> compute
+let d4: Array<Int32 like I> = method_for(d) <@> lambda(a) -> Int32(a) |> compute
+let q4 = method_for(zip(n4, d4)) <@> lambda(a, b) -> a / b |> compute
+let m4 = method_for(zip(n4, d4)) <@> lambda(a, b) -> a % b |> compute
+let x: Array<Float64 like Idx<5>> = [1.5, -1.5, 9.99, -0.25, 1048576.5]
+let t = method_for(x) <@> lambda(v) -> Int64(floor(v)) |> compute
+let u: Array<Nat32 like Idx<5>> = method_for(x) <@> lambda(v) -> Nat32(floor(abs(v))) |> compute
+let p1 = method_for(x) <@> lambda(v) -> v ^ 1 |> compute
+let p3 = method_for(x) <@> lambda(v) -> v ^ 3 |> compute
+let p5 = method_for(x) <@> lambda(v) -> v ^ 5 |> compute
+let pm2 = method_for(x) <@> lambda(v) -> v ^ -2 |> compute
+let p0 = method_for(x) <@> lambda(v) -> v ^ 0 |> compute
+let h = method_for(x) <@> lambda(v) -> abs(v) ^ 0.5 |> compute
+let w = method_for(x) <@> lambda(v) -> Float32(v) ^ 3 |> compute
+// EXPECT: lo = -9223372036854775808
+// EXPECT: n = [17, -17, -9223372036854775808, -9223372036854775808, 9, -9, 0, 1000000007]
+// EXPECT: d = [5, 5, -1, 3, -4, -4, 7, 1]
+// EXPECT: q = [3, -3, -9223372036854775808, -3074457345618258602, -2, 2, 0, 1000000007]
+// EXPECT: m = [2, -2, 0, -2, 1, -1, 0, 0]
+// EXPECT: n4 = [17, -17, 0, 0, 9, -9, 0, 1000000007]
+// EXPECT: d4 = [5, 5, -1, 3, -4, -4, 7, 1]
+// EXPECT: q4 = [3, -3, 0, 0, -2, 2, 0, 1000000007]
+// EXPECT: m4 = [2, -2, 0, 0, 1, -1, 0, 0]
+// EXPECT: x = [1.5, -1.5, 9.99, -0.25, 1048576.5]
+// EXPECT: t = [1, -2, 9, -1, 1048576]
+// EXPECT: u = [1, 1, 9, 0, 1048576]
+// EXPECT: p1 = [1.5, -1.5, 9.99, -0.25, 1048576.5]
+// EXPECT: p3 = [3.375, -3.375, 997.002999, -0.015625, 1.15292315387508e+18]
+// EXPECT: p5 = [7.59375, -7.59375, 99500.9990004999, -0.0009765625, 1.26765362254566e+30]
+// EXPECT: pm2 = [0.444444444444444, 0.444444444444444, 0.0100200300400501, 16.0, 9.09493834411811e-13]
+// EXPECT: p0 = [1.0, 1.0, 1.0, 1.0, 1.0]
+// EXPECT: h = [1.22474487139159, 1.22474487139159, 3.16069612585582, 0.5, 1024.0002441406]
+// EXPECT: w = [3.375, -3.375, 997.003, -0.015625, 1.15292e+18]

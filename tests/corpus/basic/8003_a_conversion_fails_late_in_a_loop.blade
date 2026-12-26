@@ -1,0 +1,9 @@
+// TEST: A conversion fails late in a long loop (aborts)
+// The loop runs first without its exits and then again, cell by cell. The
+// message is the one the loop itself prints, for the line it stands on.
+type I = Idx<1003>
+let x = method_for(range<I>) <@> lambda(i) -> 1.0 / Float64(Int64(i) - 700) |> compute
+let k = method_for(x) <@> lambda(v) -> Int64(floor(v)) |> compute
+let s = reduce(k, (+))
+// ABORT: error[BL8014]: float-to-integer conversion of NaN or an out-of-range value
+// ABORT: .blade:5

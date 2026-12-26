@@ -653,6 +653,7 @@
          group because it reads that layer's shared facts (fpReassocEnabled,
          foldReorderLicensed, the cpp/ runtime reader for its C shim) and
          BEFORE the interpreter, which it has nothing to do with. -->
+    <Compile Include="src/LlvmLoops.fs" />
     <Compile Include="src/EmitLlvm.fs" />
     <!-- Tree-walking IR interpreter (differential twin of CodeGen; output must
          byte-match compiled binaries). Value = runtime value universe;
@@ -1149,6 +1150,10 @@
     <!-- The BLADE_LLVM lane's tile core (microkernel review item M6): a serial
          C driver over blade_tiles.h, compiled by clang per policy key
          (Build.buildLlvmTilesObject) and linked only into a .ll that calls it. -->
+    <None Include="src/cpp/blade_llvm_inline.c">
+      <Link>cpp/blade_llvm_inline.c</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="src/cpp/blade_llvm_tiles.c">
       <Link>cpp/blade_llvm_tiles.c</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

@@ -1,0 +1,28 @@
+// TEST: Checked cells in long loops: conversions, bounds, and a function that converts
+// The LLVM lane runs a loop whose cells may stop the program first as a copy
+// that only notes a failure, so that it can be vectorized. Nothing fails here;
+// the values must be those of the loop itself, in maps, in folds, through a
+// function, and where a check depends on the fold's own running value.
+type I = Idx<203>
+let x = method_for(range<I>) <@> lambda(i) -> Float64((Int64(i) * 7919) % 1009) * 0.25 - 100.0 |> compute
+let k = method_for(x) <@> lambda(v) -> Int64(floor(v)) |> compute
+let b = method_for(range<I>) <@> lambda(i) -> (Int64(i) * 31 + 7) % 203 |> compute
+let g = method_for(b) <@> lambda(j) -> x((j : I)) * 2.0 |> compute
+function bin(v: Float64) -> Int64 = Int64(floor(v / 10.0))
+let c = method_for(x) <@> lambda(v) -> bin(v) * bin(v) |> compute
+let sk = reduce(k, (+))
+let sg = reduce(g, (+))
+let sc = reduce(c, (+))
+let fused = reduce(method_for(x) <@> lambda(v) -> Int64(ceil(v)), (+))
+let gathered = reduce(method_for(b) <@> lambda(j) -> x((j : I)) * x((j : I)), (+))
+let running = reduce(k, lambda(a, v) -> (a + Int64(floor(x(((a * a + v * v) % 203 : I)) * 4.0))) % 1000)
+let k3 = k(3)
+let g200 = g(200)
+// EXPECT: sk = 5360
+// EXPECT: sg = 10870.0
+// EXPECT: sc = 11747
+// EXPECT: fused = 5513
+// EXPECT: gathered = 1220920.75
+// EXPECT: running = 144
+// EXPECT: k3 = 37
+// EXPECT: g200 = -69.5
