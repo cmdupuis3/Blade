@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-780 hand-written IR walkers in src/: 206 in state 2, 552 in state 3, 20 open findings, 2 unclassified.
+780 hand-written IR walkers in src/: 209 in state 2, 551 in state 3, 20 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -213,7 +213,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenLoopNest.fs | `independentCells/pure'` | 15 | 3 | whitelist -- pure scalar arithmetic over plain rank-1 reads; default false = "not independent", safe because the loop then keeps its ordinary form |
 | src/CodeGenLoopNest.fs | `withoutLiteralDivisions` | 6 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `calleesCannotFail/calls` | 4 | 2 | generic descent |
-| src/CodeGenLoopNest.fs | `nanReachesOutput` | 15 | 3 | whitelist -- the operations that hand a (NaN, NaN) on; default "no product below", safe because any other node over a product declines |
+| src/CodeGenLoopNest.fs | `nanReachesOutput` | 15 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `handsOn` | 7 | 3 | whitelist -- as nanReachesOutput; default false = "may lose it" |
 | src/CodeGenLoopNest.fs | `flattenAssocOp` | 5 | 3 | spine -- flattens a chain of ONE commutative-associative op at one mode into operands; default [expr] = "an operand, not this op", safe because each operand is rendered whole by the caller |
 | src/CodeGenLoopNest.fs | `canonicalKey/norm` | 33 | 2 | generic descent |
@@ -362,7 +362,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/EmitLlvm.fs | `forcePrivateOperandInputs/namedLeaf` | 5 | 3 | spine -- is the id a NAMED leaf of the fold's IRFusion tree; default false = "an inline leaf names no id", true for every unlisted node, so the capture test falls to keptSpineRoot / onSpine |
 | src/EmitLlvm.fs | `forcePrivateOperandInputs/provedTotalAt` | 19 | 3 | rule -- a deferred operand proved total through its deferred operands; default false = "not proved", safe because the operand is then pooled ahead of the seeds (the C++ order) |
 | src/EmitLlvm.fs | `forcePrivateOperandInputs/leaves#2` | 5 | 3 | spine -- flattens the IRFusion tree through private module maps; default [ other ] = "one leaf", safe because leafKernels then take only IRApplyCombinator leaves' kernels |
-| src/EmitLlvm.fs | `tryPickBySearch` | 66 | open | default at line 13252 |
+| src/EmitLlvm.fs | `tryPickBySearch` | 66 | 3 | whitelist -- the one shape a search can take, a map kernel that writes its tuple in place; default None = "not a search", safe because the caller then emits the fold as it always did |
 | src/EmitLlvm.fs | `emitReduceComputeCoreInner/resolveLeaf` | 8 | 3 | spine -- follows a deferred alias to an apply reading a pooled private operand; default None = "no rebuild", safe because operandIds chose exactly those IRVar inputs of resolved apply leaves, so an unlisted leaf reads its own producer |
 | src/EmitLlvm.fs | `emitReduceComputeCoreInner/rebuild` | 4 | 3 | spine -- rebuilds the IRFusion tree with each leaf re-resolved; default defaultArg (resolveLeaf ..) e = "the leaf unchanged unless it reads a private pool" |
 | src/EmitLlvm.fs | `emitReduceComputeBody/leaves` | 5 | 3 | spine -- flattens the IRFusion tree; default [ other ] = "one leg", safe because emitReduceComputeBody then emits each leg through emitArr and refuses mismatched legs |
@@ -675,10 +675,10 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizeCallElision.fs | `elideCallsModule/plainExtent` | 10 | 3 | whitelist -- extent forms that cannot fail or write (literals, non-callable non-deferred names, extent reads, + - * and negation); default false, safe because ecJudge then declines the callee's map |
 | src/OptimizeCallElision.fs | `elideCallsModule/countCalls` | 4 | 2 | generic descent |
 | src/OptimizeCallElision.fs | `elideCallsModule/unroll` | 4 | 3 | spine -- a body's let spine; default ([], t) = "the tail", safe because ecJudge requires the tail to be a map (ecSpineMap) and audits every peeled let (ecLetProblem); processSpine reaches other tails through nest |
-| src/OptimizeCallElision.fs | `elideCallsModule/foldsOf` | 8 | 3 | rule -- any reduction that names x as an operand, at any depth; default = the children's answer |
+| src/OptimizeCallElision.fs | `elideCallsModule/foldsOf` | 8 | 2 | generic descent |
 | src/OptimizeCallElision.fs | `elideCallsModule/nest` | 6 | 3 | spine -- enters nested statement spines (a let value, if arms, match arms); default v unchanged = "no spine here", safe because call elision is optional: an unvisited call keeps its ordinary call |
 | src/OptimizeCallElision.fs | `foldCalleeBody/over` | 38 | 3 | whitelist -- total scalar arithmetic over one fold of the parameter; default None = "not such a body", so the call stays |
-| src/OptimizeCallElision.fs | `foldNestsModule/loops` | 5 | open | default at line 1102 |
+| src/OptimizeCallElision.fs | `foldNestsModule/loops` | 5 | 3 | spine -- follows one nest of counted loops down to its single assignment; default None = "not such a nest", safe because the nest then stays as written |
 | src/OptimizeCompactRows.fs | `planCompactRowClasses/chain` | 4 | 3 | spine -- a let chain's statements; default [] = "end of chain", safe because planChain pairs a producer only with a later let of the same chain and audits every let between them |
 | src/OptimizeCompaction.fs | `fuseSelectedTerminalModule/total` | 13 | finding | K10b-F4 |
 | src/OptimizeCompaction.fs | `cfPositionsDemand/scan` | 27 | 2 | generic descent |
@@ -808,7 +808,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/OptimizeTranspose.fs | `aliasWriteClosure/codeIsNamed` | 13 | 2 | generic descent |
 | src/OptimizeTranspose.fs | `tnfPeel/go` | 6 | 3 | spine -- peels transpose / negate / conjugate nodes off a chain; default (ops, b) = "the chain's base", safe because tnfRebuild puts the normal form back over that same base untouched |
 | src/OptimizeTranspose.fs | `normalizeTransposesModule/visit` | 14 | 2 | generic descent |
-| src/OptimizeTranspose.fs | `normalizeTransposesModule/scan` | 7 | 3 | spine -- counts the readers of one name; every node not a map over it walks all its children |
+| src/OptimizeTranspose.fs | `normalizeTransposesModule/scan` | 7 | 2 | generic descent |
 | src/OptimizeTranspose.fs | `normalizeTransposesModule/go` | 154 | 2 | generic descent |
 | src/OptimizeTranspose.fs | `aliasPlanChain/callRoot` | 40 | 3 | whitelist -- follows aliases to a call of a module callable or a non-fresh compute and computes its fail-closed reach; default None = "not admitted", safe because aliasPlanChain then returns freshStoredChain's Error (the copy stays) |
 | src/OptimizeTranspose.fs | `aliasPlanChain/preludeBody` | 4 | 3 | spine -- follows let preludes to the value's own form; any other node is that form, which the match below admits only as a named call or a compute |

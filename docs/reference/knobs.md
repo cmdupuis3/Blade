@@ -3,7 +3,7 @@
 GENERATED from the registry in `src/Knobs.fs` by `blade test knobs --write`; do not edit by hand.
 `blade test knobs` fails when this page and the registry disagree.
 
-Every environment variable the compiler, the programs it compiles and the test harness read, 148 in all, grouped by kind. `blade test` is what the suite does with the knob for its run (cleared, pinned to a value, or left alone); `toolchain` says whether `blade.toolchain.json` is read when the variable is unset (`file`) and whether bare `blade setup` persists it (`persisted`). A knob marked *no notes* has no row in the hand-written notes, `docs/reference/knob-notes.md`.
+Every environment variable the compiler, the programs it compiles and the test harness read, 149 in all, grouped by kind. `blade test` is what the suite does with the knob for its run (cleared, pinned to a value, or left alone); `toolchain` says whether `blade.toolchain.json` is read when the variable is unset (`file`) and whether bare `blade setup` persists it (`persisted`). A knob marked *no notes* has no row in the hand-written notes, `docs/reference/knob-notes.md`.
 
 ## Policies
 
@@ -130,6 +130,7 @@ Every environment variable the compiler, the programs it compiles and the test h
 | `BLADE_ORBIT_FOLD` | A/B arm | on | `1` / `on` on (the default); `0` / `off` the previous form, for A/B | compiler | cleared | env only | A licensed (+) fold over a compact array's logical cells is one orbit-class pass over the packed pool. |
 | `BLADE_DOMAIN_DIAGONAL` | A/B arm | on | `1` / `on` on (the default); `0` / `off` the previous form, for A/B; `single` one diagonal per inner run, not four (the C++ lane) | compiler | cleared | env only | A licensed fold over a band domain walks it by diagonal in unit-stride runs, four diagonals to a run in the C++ lane; 0/off is the row-major nest. |
 | `BLADE_WALKED_READS` | A/B arm | on | `1` / `on` on (the default); `0` / `off` the previous form, for A/B | compiler | cleared | env only | A loop over a key set reads an array stored over the same key set by position, with no key lookup; 0/off looks every key up. |
+| `BLADE_NATIVE_BODIES` | A/B arm | on | `1` / `on` on (the default); `0` / `off` the previous form, for A/B | compiler | cleared | env only | Licensed builds run math's dense solvers (blade_dense.hpp) and spectra's transforms (blade_fft.hpp) natively; 0/off compiles their Blade source. |
 | `BLADE_FOLD_LANES` | A/B arm | on | `1` / `on` on (the default); `0` / `off` the previous form, for A/B; `4` / `8` force that lane count K (default 8) | compiler | cleared | env only | The explicit K-lane vector form of a licensed dot-class fold; 0/off is the single-accumulator form. |
 | `BLADE_ORBIT_SCATTER` | A/B arm | on | `1` / `on` on (the default); `0` / `off` the previous form, for A/B | compiler | cleared | env only | The ordered orbit scatter: a strict logical walk over a packed SymIdx pool is one pass feeding every chain in order. |
 | `BLADE_ORBIT_PULL` | A/B arm | on | `1` / `on` on (the default); `0` / `off` the previous form, for A/B | compiler | cleared | env only | The row-owned pull form of the rank-3 ordered orbit scatter on a thread team, in strict threaded builds. |
