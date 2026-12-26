@@ -2276,7 +2276,11 @@ let u = reduce(method_for(range<V>) <@> lambda(k) -> t(0, 0, k), (+))
             // (Lowering forces every body-level map; it raises BL9001), so the
             // deferred-donor control is LLVM-only too
             let pairedCpp = label <> "current return donor" && label <> "deferred donor"
-            match emitSame "1" false pairedCpp src tweak with
+            // (the case about a second name of the array needs the name: copy elision, gap G1313,
+            // spells it as the array, and then the certificate rightly admits the reuse. memfree/8205
+            // has that program and its neighbours, with values)
+            let pins = if label = "retained array name" then [ ("BLADE_COPY_ELIDE", Some "0") ] else []
+            match withEnv pins (fun () -> emitSame "1" false pairedCpp src tweak) with
             | Error e -> fail name e
             | Ok (ll, cpp, decisions, tables) ->
                 let judged rule =

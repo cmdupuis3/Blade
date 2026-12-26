@@ -1,0 +1,66 @@
+// TEST: a result may take the cells of an array with a second name only where no later read needs them
+// Copy elision (G1313) spells `held` as `p`, so the return may be written into p's own cells (same-cell return).
+// `folded` is the case where that is right. In the others the old cells are read while the result is written, or after.
+type Ix = Idx<103>
+type A = Array<Float64 like Ix>
+function folded(x: A) -> A = {
+    let p = x * 2.0 + 1.0 |> compute
+    let held = p
+    let old_sum = reduce(held, (+))
+    p * 0.5 + old_sum
+}
+// the second name read at another cell by the returned map
+function other_cell(x: A) -> A = {
+    let p = x * 2.0 + 1.0 |> compute
+    let held = p
+    let old_sum = reduce(held, (+))
+    method_for(range<Ix>) <@> lambda(i) -> p(i) * 0.5 + held(0) + old_sum |> compute
+}
+// ... at the cell the map writes last
+function reversed(x: A) -> A = {
+    let p = x * 2.0 + 1.0 |> compute
+    let held = p
+    let old_sum = reduce(held, (+))
+    method_for(range<Ix>) <@> lambda(i) -> p(i) - held(102 - Int64(i)) + old_sum |> compute
+}
+// a waiting map over the second name, read by the returned one
+function waiting(x: A) -> A = {
+    let p = x * 2.0 + 1.0 |> compute
+    let held = p
+    let old_sum = reduce(held, (+))
+    let w = held * 3.0
+    p * 0.5 + w + old_sum
+}
+// the second name leaves beside the result
+function both(x: A) -> (A, A) = {
+    let p = x * 2.0 + 1.0 |> compute
+    let held = p
+    let old_sum = reduce(held, (+))
+    (p * 0.5 + old_sum |> compute, held)
+}
+// the second name is written after the result is made
+function written(x: A) -> A = {
+    let p = x * 2.0 + 1.0 |> compute
+    let mut held = p
+    let r = p * 0.5 + reduce(held, (+)) |> compute
+    held(1) = 1000.0
+    r + held
+}
+let x: A = method_for(range<Ix>) <@> lambda(i) -> Float64(Int64(i) % 7) |> compute
+function pick(a: A) -> (Float64, Float64, Float64, Float64) = (a(0), a(1), a(102), reduce(a, (+)))
+let v1 = pick(folded(x))
+let v2 = pick(other_cell(x))
+let v3 = pick(reversed(x))
+let v4 = pick(waiting(x))
+let v5 = { let (a, b) = both(x)
+           let (c, d) = both(a)
+           (a(1), b(1), c(1), d(1), reduce(a, (+)) - reduce(b, (+))) }
+let v6 = pick(written(x))
+let v7 = pick(folded(folded(x)))
+// EXPECT: v1 = (711.5, 712.5, 715.5, 73588.5)
+// EXPECT: v2 = (712.5, 713.5, 716.5, 73691.5)
+// EXPECT: v3 = (703.0, 707.0, 719.0, 73233.0)
+// EXPECT: v4 = (714.5, 721.5, 742.5, 75721.5)
+// EXPECT: v5 = (712.5, 3.0, 147993.0, 1426.0, 72877.5)
+// EXPECT: v6 = (712.5, 1712.5, 724.5, 75296.5)
+// EXPECT: v7 = (147992.0, 147993.0, 147996.0, 15243480.0)

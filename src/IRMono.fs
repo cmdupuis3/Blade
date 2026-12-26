@@ -4021,7 +4021,7 @@ let fuseElementwiseChainsModule (modul: IRModule) (builder: IRBuilder) (programF
         let (hostArrays, peeledBody) =
             List.zip host.Arrays hk.Params
             |> List.mapFold (fun (body: IRExpr) (a, p: IRParam) ->
-                // WALKER: spine -- the negations and conjugations around one operand, outermost first; default (ops, a) = "the operand", safe because it is kept as it stands
+                // the negations and conjugations around one operand, outermost first
                 let rec strip ops a =
                     match peelOf a with
                     | Some (op, x) -> strip (op :: ops) x

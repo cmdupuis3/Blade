@@ -1629,7 +1629,6 @@ let private calleesCannotFail (body: IRExpr) : Result<unit, string> =
 /// searched for a NaN, and the block runs again as written if it holds one. True where the kernel is a tree of `+`, `-`,
 /// `*`, negation, conj and the two parts over its products: each gives NaN for a (NaN, NaN) operand. An `if`, a
 /// comparison, a quotient of complex numbers or abs can lose it. A subtree without such a product is a leaf, whatever it is.
-// WALKER: whitelist -- the operations that hand a (NaN, NaN) on; default "no product below", safe because any other node over a product declines
 let rec private nanReachesOutput (e: IRExpr) : bool =
     StackGuard.check "complex products of a kernel" Blade.Ast.noSpan
     let elemOf (x: IRExpr) = try scalarElemOf (typeOf x) with ex when not (Blade.Failure.mustSurface ex) -> None
