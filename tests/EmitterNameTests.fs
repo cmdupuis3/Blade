@@ -155,14 +155,14 @@ let private numericHoleTexts =
         "%d"; "(List.findIndex ((=) n) invIdx)"; "Map.count srcAliases"; "av"; "b.Id"; "bJ.Id"; "binding.Id"
         "builder.FreshId()"; "c.Id"; "callable.Id"; "d"; "e.ArrayPosition"; "e.FoldLetId"; "elem.ArrayPosition"
         "f.Id"; "flatIdx.Length"; "g"; "gkId"; "hostId"; "i"; "id"; "int binding.Id"; "ix.Id"; "j"; "k"; "l"; "l.Slot"
-        "level.Level"; "nestNo"; "p"; "p.VarId"; "pi"; "re.ArrayPosition"; "setId"; "sumId"; "t"; "tmp"; "vid"; "w.Index" ]
+        "level.Level"; "names.Count"; "nestNo"; "p"; "p.VarId"; "pi"; "q"; "re.ArrayPosition"; "setId"; "sumId"; "t"; "tmp"; "vid"; "w.Index" ]
 
 /// Hole texts the generators fill with the EMITTED SPELLING of the binding the
 /// code is emitted for. An `@` hole of the table may be filled only by these.
 let private bindingNameHoleTexts =
     Set.ofList [
         "%s"; "b"; "name"; "varName"; "(sanitizeCppName name)"; "(sanitizeCppName lname)"
-        "(sanitizeCppName plan.ConsumerName)"; "(sanitizeCppName codeGen.OutputName)"
+        "(sanitizeCppName plan.ConsumerName)"; "(sanitizeCppName codeGen.OutputName)"; "sanitizeCppName cg.OutputName"
         "(prefixFamilyHole ((=) \"cells\") (sanitizeCppName n))"; "(prefixFamilyHole bareRangeWord s)"
         "(prefixFamilyHole ((=) \"up\") varName)" ]
 

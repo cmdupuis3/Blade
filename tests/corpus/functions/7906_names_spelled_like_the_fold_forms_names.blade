@@ -1,0 +1,31 @@
+// TEST: Arrays, scalars and fold results spelled like the names the fold forms write
+// ============================================================================
+// The row tile, the column fold, the interleaved chains, the fold that ends with
+// one cell's tuple and the rows hoisted ahead of a loop declare names of their
+// own in a scope that reads the program's arrays. A program that spells one of
+// them has its spelling moved (src/CodeGenEmitterNames.fs, OPEN names).
+// ============================================================================
+type I = Idx<43>
+type J = Idx<67>
+let __jb0: Array<Float64 like I, J> = method_for(range<I>, range<J>) <@> lambda(i, j) -> Float64(Int64(i) * 100 + Int64(j)) |> compute
+let __jx0: Array<Float64 like J> = method_for(range<J>) <@> lambda(j) -> Float64(Int64(j) % 5) |> compute
+let __ja: Float64 = 0.5
+// row tile
+let __jrows = method_for(__jb0) <@> lambda(row) -> reduce(row, (+)) + __ja |> compute
+let __js0 = method_for(__jb0) <@> lambda(row) -> reduce(row, (+)) |> compute
+// column fold
+let __cj: Array<Float64 like I> = method_for(range<I>) <@> lambda(i) -> Float64(Int64(i) % 3) |> compute
+let __co = method_for(range<J>) <@> lambda(j) -> reduce(method_for(range<I>) <@> lambda(i) -> __jb0(i, j) * __cj(i), (+)) |> compute
+// chains over stored cells, and in expression position
+let __rp = reduce(__jx0, (+))
+let k = reduce(__jx0, (+))
+let __rp_k = k + 1.0
+function top(__rp: Array<Float64 like J>) -> Float64 = 1.0 + reduce(__rp, (+))
+let t = top(__jx0)
+// rows hoisted ahead of a loop
+let __rows0: Array<Float64 like J> = method_for(range<J>) <@> lambda(j) -> Float64(Int64(j)) |> compute
+let __rowsv1 = method_for(range<I>) <@> lambda(i) -> reduce(method_for(range<J>) <@> lambda(j) -> __jb0(i, j) * __rows0(j), (+)) |> compute
+// two folds joined
+let (__jt0, __jr1) = reduce((method_for(__rows0) <@> lambda(x) -> x * 2.0) <&!> (method_for(__rows0) <@> lambda(x) -> x + __ja), (+))
+let r = [__jrows(1), __js0(2), __co(3), __rp, __rp_k, t, __rowsv1(1), __jt0, __jr1]
+// EXPECT: r = [8911.5, 15611.0, 89026.0, 131.0, 132.0, 132.0, 319121.0, 4422.0, 2244.5]

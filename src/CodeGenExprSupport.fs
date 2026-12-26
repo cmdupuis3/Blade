@@ -4047,8 +4047,8 @@ let hoistRowReads (tag: string) (idxNames: string list) (vectors: string list) (
         decl.IsMatch body || (peels |> List.exists decl.IsMatch)
     if idxNames.IsEmpty && vectors.IsEmpty then ([], body)
     else
-        let idxNames = if idxNames.IsEmpty then [ "__none" ] else idxNames
-        let idx = idxNames |> List.map System.Text.RegularExpressions.Regex.Escape |> String.concat "|"
+        // no index of the loop's own: `(?!)` matches nothing, so no row is taken
+        let idx = if idxNames.IsEmpty then "(?!)" else idxNames |> List.map System.Text.RegularExpressions.Regex.Escape |> String.concat "|"
         let read = System.Text.RegularExpressions.Regex(@"(?<![\w.>\]])(" + ident + @"(?:\[" + ident + @"\])+)\[(" + idx + @")\](?!\s*(?:=[^=]|\[))")
         let names = System.Collections.Generic.Dictionary<string, string>()
         let body' =
