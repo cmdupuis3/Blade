@@ -9741,18 +9741,19 @@ let private groupAggDecisionCases () =
           (fun d -> gaApplied d && evidenceHas "EnumIdx (3 declared members; the stored key of each, in declared order: [0, 1, 2]): groups in the DECLARED enumeration order (never sorted by value)" d
                     && evidenceHas "negative members valid (an EnumIdx key never drops)" d)
           "applied: EnumIdx in declared order, negative member valid"
-      decisionCase "decision_group_agg_licensed_float_declined" gaFloatSrc gaRule
-          (fun d -> d.Subject = "agg" && declinedMentioning "`s` is a licensed Float64 fold: the one pass's ascending chain is a different association from today's licensed forms (the C++ lane's per-group K-lane tree; the LLVM lane's flagged recurrence), so v1 declines in both lanes -- a conservative shared gate" d)
-          "default build: a licensed Float64 fold keeps today's form (strict first)"
+      // one form in every build (gap G71, the owner's decision of 2026-12-26)
+      decisionCase "decision_group_agg_licensed_float_applied" gaFloatSrc gaRule
+          (fun d -> gaApplied d && evidenceHas "`s`: UNSEEDED reduce (first value copied and consumed once; empty group: BL8003 at the peel), the written order, first row to last" d
+                    && evidenceHas "`q`: PRODSUM (acc = 0, then acc += a * b), the written order, first row to last" d)
+          "default build: a licensed Float64 fold takes the pass in the written order"
       withGate "BLADE_FP_REPRO" "1" (fun () ->
           decisionCase "decision_group_agg_repro_float_applied" gaFloatSrc gaRule
               (fun d -> gaApplied d && evidenceHas "`s`: UNSEEDED reduce (first value copied and consumed once; empty group: BL8003 at the peel), strict (the repro build): the chain as written" d
                         && evidenceHas "`q`: PRODSUM (acc = 0, then acc += a * b), strict (the repro build)" d)
               "repro build: the Float64 states take the strict pass")
-      withGate "BLADE_GROUP_AGG" "licensed" (fun () ->
-          decisionCase "decision_group_agg_licensed_arm" gaFloatSrc gaRule
-              (fun d -> gaApplied d && evidenceHas "LICENSED (BLADE_GROUP_AGG=licensed, an EXPERIMENTAL arm): the ascending chain in place of today's form -- in the C++ lane a per-group K-lane tree, in the LLVM lane a recurrence carrying the fold's fast-math flags" d)
-              "BLADE_GROUP_AGG=licensed: the licensed float arm, recorded as an association change")
+      withGate "BLADE_GROUP_AGG" "0" (fun () ->
+          decisionCase "decision_group_agg_disabled_float" gaFloatSrc gaRule
+              (fun d -> d.Subject = "agg" && declinedMentioning "disabled by BLADE_GROUP_AGG" d) "declined: disabled, for a float fold too")
       withGate "BLADE_GROUP_AGG" "0" (fun () ->
           decisionCase "decision_group_agg_disabled" gaDynSrc gaRule
               (fun d -> d.Subject = "agg" && declinedMentioning "disabled by BLADE_GROUP_AGG" d) "declined: disabled by BLADE_GROUP_AGG")

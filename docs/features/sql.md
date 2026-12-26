@@ -865,13 +865,11 @@ in ascending source order, from its own seed (or its first value), with its own
 kernel — the pass only interleaves independent chains — and the failures are
 where they were (a bad positional / EnumIdx key aborts at the grouping, row by
 row; an unseeded fold's empty group raises BL8003 at that fold, with the same
-location and frames as before). In the default build a LICENSED float fold (a
-builtin `+` over Float64, a Float64 prodsum) keeps today's form in both lanes --
-the C++ lane's per-group lane tree, the LLVM lane's flagged recurrence --
-because the one pass's ascending chain is a different association;
-`BLADE_FP_REPRO=1` takes the pass, and the experimental
-`BLADE_GROUP_AGG=licensed` opts into the association change. Integer folds,
-counts and kernels with no reorder licence take it in every build. Every
+location and frames as before). Every build takes the pass, for floats too: each group is summed in the written
+order, first row to last, so the value is the one that `BLADE_FP_REPRO=1` and
+the interpreter give (only the rounding of `a * b + c` may still differ, see
+[fast folds](fast-folds.md)). `BLADE_GROUP_AGG=0` gives the old form, in which a
+float sum may run in lanes per group. Every
 grouped value source -- count-only and unused ones included -- must be proved
 stored with a write-free producer (a parameter through every call site's
 argument), and each fold's state, kernel parameters, kernel result, element and

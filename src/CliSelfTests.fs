@@ -2714,14 +2714,16 @@ type private CancelArm =
 // gives 2 for the first group (5.0 in all); today's C++ K-lane
 // form gives 0 (1.0); the LLVM lane's flagged recurrence gives 2.
 let private cancelFive = "checksum = 5.0 #4014000000000000"
-let private cancelOne = "checksum = 1.0 #3ff0000000000000"
+/// The C++ lane's value with the gate off in a default build: the CSR form reorders the
+/// licensed sum, so this is the value of ONE reordering, not a contract. It was 1.0 until
+/// the fold took 32 chains (perf review, lane b2, 6e910f4a) and is 2.0 since.
+let private cancelTwo = "checksum = 2.0 #4000000000000000"
 
 let private cancelArms : CancelArm list =
     [ { Arm = "strict, gate on"; Gate = null; Repro = true; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "applied" }
       { Arm = "strict, gate off"; Gate = "0"; Repro = true; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "disabled" }
-      { Arm = "default build, gate on (declined)"; Gate = null; Repro = false; WantCpp = cancelOne; WantLlvm = cancelFive; Plan = "declined" }
-      { Arm = "default build, gate off"; Gate = "0"; Repro = false; WantCpp = cancelOne; WantLlvm = cancelFive; Plan = "declined" }
-      { Arm = "licensed arm"; Gate = "licensed"; Repro = false; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "applied" } ]
+      { Arm = "default build, gate on"; Gate = null; Repro = false; WantCpp = cancelFive; WantLlvm = cancelFive; Plan = "applied" }
+      { Arm = "default build, gate off"; Gate = "0"; Repro = false; WantCpp = cancelTwo; WantLlvm = cancelFive; Plan = "disabled" } ]
 
 /// THE CANCELLATION FIXTURE, every arm (review finding 6): exit 0,
 /// the route, and the exact expected value with its bits.
@@ -2749,7 +2751,7 @@ let private cliSmokeGroupAggregate (ctx: CliSmokeContext) : unit =
     // 3a+b fold, an empty group, the three failure orders (066 / 073 / 074),
     // the review's failing count-only / unused producers and its mixed-type
     // fold; and every arm of the CANCELLATION fixture with its exact expected
-    // value (the licensed arm's chain changes today's C++ K-lane result).
+    // value (the pass keeps the written order in every build: gap G71).
     if not capabilities.Value.HasGpp || selfExe.IsNone then
         record "group aggregate: the C core and the knob at run time" TH.Skip "requires g++ and the Blade executable"
     else

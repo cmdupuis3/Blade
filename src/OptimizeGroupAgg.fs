@@ -60,15 +60,14 @@ open Blade.OptimizeStorage
 // output order). The negative-key drop and the BL8006 key guards are exactly
 // today's, at the grouping's site, row by row in source order.
 //
-// STRICT FIRST (review B/3): in the repro build every admitted state takes the
-// pass. In the default (reordering) build a state takes it only when its
-// chain is already the strict one there (a kernel with no reorder licence) or
-// its value is exact under any grouping (an integer builtin fold, an integer
-// prodsum, a count); a LICENSED float fold keeps today's per-group K-lane
-// tree -- the one pass's ascending chain is a different association, with no
-// tolerance guarantee ([1e16, -1e16, 1, 0, 0, 0, 0, 0, 1] sums to 2 in the
-// chain and to 1 in eight lanes) -- unless BLADE_GROUP_AGG=licensed asks for
-// that association change explicitly.
+// ONE FORM IN EVERY BUILD (gap G71, decided by the owner on 2026-12-26): each
+// state's chain runs in the written order, first row to last. A licensed float
+// fold could be summed in lanes per group instead; that needs the gathered pool
+// the pass removes, and costs about twice the time. So the pass takes no
+// reorder licence: its values are the repro build's (the products may be fused
+// unless BLADE_FP_CONTRACT=off, as everywhere). On data that cancels the CSR's
+// default form can answer differently: [1e16, -1e16, 1, 0, 0, 0, 0, 0, 1] sums
+// to 2 here; per-group lanes lose one of the two 1s, or both, by their number.
 //
 // FIRST FAILURE (review B/1): accumulation MOVES from the peels up to the
 // grouping, so v1 admits only value sources already STORED and DOMINATING
@@ -83,20 +82,10 @@ open Blade.OptimizeStorage
 //
 // Side table (`GroupAggTable`), both emitters; the IR is untouched, so the
 // interpreter runs the as-written CSR + gather + peels (the independent
-// oracle of `blade test interp`). Gate: BLADE_GROUP_AGG (`0`/`off`; unset =
-// the strict pass plus the exact integer arm; `licensed` adds the licensed
-// float arm).
+// oracle of `blade test interp`). Gate: BLADE_GROUP_AGG (on by default;
+// `0`/`off` = the CSR, the gathers and the peels as written, for every fold).
 
-type GroupAggMode =
-    | GroupAggOff
-    | GroupAggStrict
-    | GroupAggLicensed
-
-let groupAggMode () : GroupAggMode =
-    match Blade.Toolchain.envSwitch Blade.Knobs.groupAgg with
-    | Blade.Toolchain.SwitchOff -> GroupAggOff
-    | Blade.Toolchain.SwitchOther v when v.Trim().ToLowerInvariant() = "licensed" -> GroupAggLicensed
-    | _ -> GroupAggStrict
+let groupAggEnabled () : bool = gateOn Blade.Knobs.groupAgg
 
 /// A table of the compilation's `OptimizerPlans` (OptimizePlans.fs; let ids
 /// restart per compile).
@@ -204,7 +193,6 @@ let private gaFoldsRealElement (notReal: bool) (label: string) : Result<unit, st
     if notReal then Error $"the fold `{label}` folds a non-real element" else Ok ()
 
 let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit =
-    let mode = groupAggMode ()
     let funcs = modul.Functions |> List.map (fun f -> (f.Id, f)) |> Map.ofList
     let allCallables = (modul.Functions @ programFuncs) |> List.distinctBy _.Id
     let callableById = allCallables |> List.map (fun f -> (f.Id, f)) |> Map.ofList
@@ -614,24 +602,21 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
             | Some why -> fail why []
             | None ->
             // ---- association, per state ----
-            let assoc (s: GroupAggState) : Result<string, string> =
+            let assoc (s: GroupAggState) : string =
                 let isInt = s.Elem = ETInt64
-                let licensedText = "LICENSED (BLADE_GROUP_AGG=licensed, an EXPERIMENTAL arm): the ascending chain in place of today's form -- in the C++ lane a per-group K-lane tree, in the LLVM lane a recurrence carrying the fold's fast-math flags -- an association change under the source licence; bits may differ (no tolerance guarantee: the cancellation fixture [1e16, -1e16, 1, 0, 0, 0, 0, 0, 1] sums to 2 in the chain and to 0 in today's C++ K-lane form)"
+                let written = "the written order, first row to last (the fold is licensed to reorder; the pass does not use the licence, so the value is the repro build's)"
                 match s.Kind with
-                | GaCount -> Ok "exact (a count)"
+                | GaCount -> "exact (a count)"
                 | GaProdSum ->
-                    if not reorderingBuild then Ok "strict (the repro build): `acc = 0`, then `acc += a * b` ascending"
-                    elif isInt then Ok "exact (an integer prodsum: wrapping, the same value under any grouping)"
-                    elif mode = GroupAggLicensed then Ok licensedText
-                    else Error $"`{s.PeelLabel}` is a licensed Float64 prodsum (its `+` is licensed by construction): the one pass's ascending chain is a different association from today's licensed forms (the C++ lane's per-group K-lane tree; the LLVM lane's flagged recurrence), so v1 declines in both lanes -- a conservative shared gate, not a claim that the two lanes' forms agree (BLADE_GROUP_AGG=licensed takes it; the repro build takes the strict pass)"
+                    if not reorderingBuild then "strict (the repro build): `acc = 0`, then `acc += a * b` ascending"
+                    elif isInt then "exact (an integer prodsum: wrapping, the same value under any grouping)"
+                    else written
                 | GaSeeded (fk, _) | GaUnseeded fk ->
                     let fkc = (resolve fk).Value
-                    if not reorderingBuild then Ok "strict (the repro build): the chain as written"
-                    elif not (licensed fkc) then Ok "strict (the kernel carries no reorder licence: every build runs this exact chain)"
-                    elif isInt && (builtinOp fkc).IsSome then Ok "exact (an integer builtin fold: wrapping, associative and commutative -- the same value under any grouping)"
-                    elif mode = GroupAggLicensed then Ok licensedText
-                    else Error $"`{s.PeelLabel}` is a licensed {elemName s.Elem} fold: the one pass's ascending chain is a different association from today's licensed forms (the C++ lane's per-group K-lane tree; the LLVM lane's flagged recurrence), so v1 declines in both lanes -- a conservative shared gate, not a claim that the two lanes' forms agree (BLADE_GROUP_AGG=licensed takes it; the repro build takes the strict pass)"
-            let assocs = states |> List.map (fun s -> (s, assoc s))
+                    if not reorderingBuild then "strict (the repro build): the chain as written"
+                    elif not (licensed fkc) then "strict (the kernel carries no reorder licence: every build runs this exact chain)"
+                    elif isInt && (builtinOp fkc).IsSome then "exact (an integer builtin fold: wrapping, associative and commutative -- the same value under any grouping)"
+                    else written
             // ---- the five parties ----
             let lastPeel = peelSites |> List.map (fun (i, _, _, _) -> i) |> List.fold max gi
             let lastUse = (groupBySites |> List.map (fun (i, _, _) -> i)) |> List.fold max lastPeel
@@ -667,9 +652,7 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
                     | GaProdSum -> "PRODSUM (acc = 0, then acc += a * b)"
                     | GaCount -> "COUNT (offsets[g + 1] - offsets[g])"
                 let parts =
-                    assocs |> List.map (fun (s, a) ->
-                        let at = match a with Ok t -> t | Error t -> "DECLINES: " + t
-                        $"`{s.PeelLabel}`: {kindText s}, {at}")
+                    states |> List.map (fun s -> $"`{s.PeelLabel}`: {kindText s}, {assoc s}")
                 if parts.IsEmpty then "states: none (the grouping's sizes only)" else "states: " + String.concat "; " parts
             let failureLine =
                 "first failure: the pass raises only the grouping's own BL8006 (positional / EnumIdx), at the grouping's span and row, as today's first key pass; accumulation is total (stored sources, closed-total kernels and seeds), so a failing binding between the grouping and a peel still fails first; each unseeded peel keeps its BL8003 at its own site for the FIRST empty group in group order; the peel outputs stay named stored arrays"
@@ -680,10 +663,7 @@ let planGroupAggregate (programFuncs: IRCallable list) (modul: IRModule) : unit 
             match betweenParty with
             | Error why -> fail why evidence
             | Ok _ ->
-            match assocs |> List.tryPick (fun (_, a) -> match a with Error t -> Some t | Ok _ -> None) with
-            | Some why -> fail why evidence
-            | None ->
-            if mode = GroupAggOff then fail "disabled by BLADE_GROUP_AGG" evidence
+            if not (groupAggEnabled ()) then fail "disabled by BLADE_GROUP_AGG" evidence
             else
                 GroupAggTable.record
                     { GkId = gkId; Subject = subject; FuncId = f.Id; Regime = regime; Key = key

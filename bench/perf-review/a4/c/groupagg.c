@@ -4,7 +4,7 @@
 enum { n = 1000003, G = 1009 };
 typedef struct { double s, q; int64_t c, pad; } st;
 #ifdef DYN
-enum { CAP = 4096 };
+enum { BITS = G <= 2048 ? 12 : 18, CAP = 1 << BITS };   /* sized for G up front; the Fortran expert grows its table */
 static int64_t hkey[CAP]; static int32_t hgrp[CAP];
 #endif
 int main(void) {
@@ -17,12 +17,12 @@ int main(void) {
 #endif
     for (int64_t k = 0; k < n; k++) x[k] = lcg(k, 20000038, 0, 2);
     double t1 = now();
-    st* a = mem(sizeof(st) * 2048);
+    st* a = mem(sizeof(st) * (G + 1));
     size_t ng = 0;
 #ifdef DYN
     memset(hgrp, -1, sizeof hgrp);
     for (int64_t k = 0; k < n; k++) {
-        size_t h = ((uint64_t)key[k] * 0x9E3779B97F4A7C15ull) >> 52;
+        size_t h = ((uint64_t)key[k] * 0x9E3779B97F4A7C15ull) >> (64 - BITS);
         while (hgrp[h] >= 0 && hkey[h] != key[k]) h = (h + 1) & (CAP - 1);
         if (hgrp[h] < 0) { hkey[h] = key[k]; hgrp[h] = ng; a[ng] = (st){0, 0, 0, 0}; ng++; }
         st* g = a + hgrp[h]; double v = x[k];

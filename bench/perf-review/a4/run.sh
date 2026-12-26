@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# run.sh [part...] : builds and times what bench/notes/perf-review/a4.md reports. Parts: kernels tiles small packed; oldnew
+# run.sh [part...] : builds and times what bench/notes/perf-review/a4.md reports. Parts: kernels tiles small packed groups; oldnew
 #   PERF_BLADE  the compiler under test (default: this worktree's build)
 #   PERF_BLADE_OLD  the compiler `oldnew` compares it with (needed for that part only)
 #   KERNELS     the bench kernels of part `kernels` (default: all eight)
@@ -13,7 +13,7 @@ TC=/home/user/perf/tc; AB="${PERF_AB:-/home/user/perf/bin/perf-ab}"; TIME="${PER
 CC="$TC/gnu/bin/gcc"; RP="-Wl,-rpath,$TC/gnu/lib"; BLAS=/usr/lib/x86_64-linux-gnu/libopenblas.so.0
 export BLADE_BLAS=0 BLADE_OMP_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 F='completed in +([0-9.eE+-]+)'
-parts=("$@"); [ ${#parts[@]} = 0 ] && parts=(kernels tiles small packed)
+parts=("$@"); [ ${#parts[@]} = 0 ] && parts=(kernels tiles small packed groups)
 blade() { "$B" compile "$1" -o "$2" --print "$3" >/dev/null || echo "BLADE FAILED: $1"; }
 fortran() { # <kernel>
   cd "$OUT";   PATH="$TC/fbin:$PATH" bash "$root/bench/fortran/build_gfortran.sh" "$OUT/$1.gf" -O3 -march=native -ffp-contract=fast -DBENCH_LICENSED -fopenmp-simd "-Wl,-rpath,$TC/gnu/lib" -- "$root/bench/kernels/$1/expert.f90" 2>/dev/null
@@ -48,6 +48,18 @@ packed)    # y = S v over packed symmetric storage, 20 steps of p = 2003
   for f in sv_fun sv_dc sv_dense; do blade "$here/$f.blade" "$OUT/$f" r; done
   $CC -O3 -march=native -fopenmp-simd -I"$here/c" -o "$OUT/spmv" "$here/c/spmv.c" -lm $RP
   "$TIME" "$AB" -n 9 --field "$F" "$OUT/sv_fun" "$OUT/sv_dc" "$OUT/sv_dense" "$OUT/spmv" ;;
+groups)    # gap G71: BLADE_GROUP_AGG=0 (CSR, gather, peels) against the default (one pass), gfortran, ifx, C; two sizes
+  for k in groupagg groupagg_dyn; do for size in 1000003:1009 4000037:100003; do n=${size%:*}; g=${size#*:}; t="$OUT/$k.$n"
+    def=; [ $k = groupagg_dyn ] && def=-DDYN
+    for x in "bench/kernels/$k/$k.blade $t.blade" "bench/kernels/$k/expert.f90 $t.f90" "bench/perf-review/a4/c/groupagg.c $t.c"; do set -- $x
+      sed -E "s/\\b1000003\\b/$n/g; s/\\b1009\\b/$g/g" "$root/$1" > "$2"; done
+    BLADE_GROUP_AGG=0 blade "$t.blade" "$t.csr" checksum,input_checksum; blade "$t.blade" "$t.pass" checksum,input_checksum
+    (cd "$OUT"; PATH="$TC/fbin:$PATH" bash "$root/bench/fortran/build_gfortran.sh" "$t.gf" -O3 -march=native -ffp-contract=fast -DBENCH_LICENSED -fopenmp-simd "-Wl,-rpath,$TC/gnu/lib" -- "$t.f90"
+     PATH="$TC/fbin:$PATH" BENCH_INTEL_BIN="$TC/fbin" bash "$root/bench/fortran/build_ifx.sh" "$t.ifx" -O3 -xHost -fp-model=precise -mllvm -fp-contract=fast -DBENCH_LICENSED -qopenmp-simd "-Wl,-rpath,$TC/intel/lib" -- "$t.f90") 2>/dev/null
+    $CC -O3 -march=native -fopenmp-simd $def -idirafter /usr/include/x86_64-linux-gnu -I"$here/c" -o "$t.cc" "$t.c" -lm $RP
+    echo "== $k, $n rows, $g groups"; "$TIME" "$AB" -n 9 --field "$F" "$t.csr" "$t.pass" "$t.gf" "$t.ifx" "$t.cc"
+    for e in csr pass gf ifx cc; do echo "$e: $("$t.$e" | grep -i checksum | tr '\n' ' ')"; done
+  done; done ;;
 oldnew)    # two compilers alternated in one job: packed matvec, equijoin folds, ten row actions (row_action_lanes.patch)
   for f in sv_fun:r join_big:checksum rowact:r; do v=${f#*:}; f=${f%:*}
     "${PERF_BLADE_OLD:?set PERF_BLADE_OLD}" compile "$here/$f.blade" -o "$OUT/$f.old" --print $v >/dev/null; blade "$here/$f.blade" "$OUT/$f.new" $v

@@ -311,7 +311,7 @@ let epilogueLegs =
     gateOn "BLADE_EPILOGUE_LEGS" [ mirror "1" "also retain the kept one-level inline (warns BL7005)" ]
         "Producer-input legs: sibling folds over a producer's inputs ride its loop; an explicit 1 also keeps the inline."
 let groupAgg =
-    gateOn "BLADE_GROUP_AGG" [ v "licensed" "experimental: a licensed fold takes the ascending chain (an association change)" ]
+    gateOn "BLADE_GROUP_AGG" []
         "Aggregate-only grouping: one pass over the rows in a function body instead of the CSR, gather and peels."
 let computeElide =
     gateOn "BLADE_COMPUTE_ELIDE" [ mirror "chain" "also the deferred chain to fold" ]

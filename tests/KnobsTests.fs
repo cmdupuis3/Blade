@@ -821,8 +821,8 @@ let private k16bTables : (string * K16bReader * string * (string * string option
        [ "SinkStreamCost"; "SinkStreamOff"; "SinkStreamAlways" ], "000010111010000000000000000000000000200000000000000000000000")
       ("OptimizeTranspose.transposeElideEnabled", K16bFn ("Blade.OptimizeTranspose", "transposeElideEnabled", [  ]), "BLADE_TRANSPOSE_ELIDE", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
-      ("OptimizeGroupAgg.groupAggMode", K16bFn ("Blade.OptimizeGroupAgg", "groupAggMode", [  ]), "BLADE_GROUP_AGG", [  ],
-       [ "GroupAggStrict"; "GroupAggOff"; "GroupAggLicensed" ], "000010111010000000000000000000000000000020000000000000000000")
+      ("OptimizeGroupAgg.groupAggEnabled", K16bFn ("Blade.OptimizeGroupAgg", "groupAggEnabled", [  ]), "BLADE_GROUP_AGG", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeMemberHoist.memberHoistMode", K16bFn ("Blade.OptimizeMemberHoist", "memberHoistMode", [  ]), "BLADE_MEMBER_HOIST", [  ],
        [ "MemberHoistAuto"; "MemberHoistOff"; "MemberHoistForce(1)"; "MemberHoistForce(2)"; "MemberHoistForce(3)" ], "000010111010000000000000000000000000000002340000000000000000")
       ("OptimizeJoinAgg.joinAggEnabled", K16bFn ("Blade.OptimizeJoinAgg", "joinAggEnabled", [  ]), "BLADE_JOIN_AGG", [  ],

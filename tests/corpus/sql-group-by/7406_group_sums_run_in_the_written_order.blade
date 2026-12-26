@@ -1,0 +1,43 @@
+// TEST: a per-group Float64 sum runs first row to last in every build
+// The one pass over the rows adds each group in the written order, also in the default build, where a sum may
+// be reordered (gap G71). Group 0 holds 1e16, -1e16, 1, 0, 0, 0, 0, 0, 1: first to last that is 2.0. Eight
+// lanes would add 1e16 + 1 first and lose the 1. The interpreter and `where repro` give the same values.
+type Row = Idx<12>
+type Region = Idx<3>
+
+function by_region(k: Array<Region like Row>, x: Array<Float64 like Row>, o: Array<Float64 like Row>) = {
+    let gk = group_keys(k)
+    let g = group_by(x, gk)
+    let h = group_by(o, gk)
+    let s = method_for(g) <@> lambda(r: Array<Float64 like RaggedIdx<_>>) -> reduce(r, (+)) |> compute
+    let t = method_for(g) <@> lambda(r: Array<Float64 like RaggedIdx<_>>) -> reduce(r, (+), 0.5) |> compute
+    let p = method_for(zip(g, h)) <@> lambda(a: Array<Float64 like RaggedIdx<_>>, b: Array<Float64 like RaggedIdx<_>>) -> prodsum(a, b) |> compute
+    (s, t, p)
+}
+
+function by_region_repro(k: Array<Region like Row>, x: Array<Float64 like Row>) where repro -> Array<Float64 like Region> = {
+    let gk = group_keys(k)
+    let g = group_by(x, gk)
+    method_for(g) <@> lambda(r: Array<Float64 like RaggedIdx<_>>) -> reduce(r, (+)) |> compute
+}
+
+// groups numbered by first occurrence
+function by_key(k: Array<Int64 like Row>, x: Array<Float64 like Row>) -> Float64 = {
+    let gk = group_keys(k)
+    let g = group_by(x, gk)
+    let s = method_for(g) <@> lambda(r: Array<Float64 like RaggedIdx<_>>) -> reduce(r, (+)) |> compute
+    reduce(s, lambda(a, b) -> a * 10.0 + b)
+}
+
+let regions: Array<Region like Row> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 1]
+let keys: Array<Int64 like Row> = [5, 5, 5, 5, 5, 5, 5, 5, 5, 9, 9, 7]
+let xs: Array<Float64 like Row> = [1.0e16, -1.0e16, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 3.0, 4.0, 5.0]
+let ones: Array<Float64 like Row> = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+let (s, t, p) = by_region(regions, xs, ones)
+let q = by_region_repro(regions, xs)
+let d = by_key(keys, xs)
+// EXPECT: s = [2.0, 5.0, 7.0]
+// EXPECT: t = [2.0, 5.5, 7.5]
+// EXPECT: p = [2.0, 5.0, 7.0]
+// EXPECT: q = [2.0, 5.0, 7.0]
+// EXPECT: d = 275.0

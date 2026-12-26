@@ -12,9 +12,8 @@
 // a named binding and keeps its rows): `group_by` there is a compiler-visible temporary,
 // so under the aggregate-only grouping (Blade.Optimize.planGroupAggregate, gap G71) the
 // grouping runs ONE pass over the rows in source order that advances s, q and c, with no
-// permutation and no gathered pool. In the default (licensed) build the per-group folds
-// are licensed builtin `+` folds, so the plan declines and today's CSR + gather + K-lane
-// peels run; under BLADE_FP_REPRO=1 (and BLADE_GROUP_AGG=licensed) the one pass runs.
+// permutation and no gathered pool, in every build, each group in the written order.
+// BLADE_GROUP_AGG=0 gives the old form: CSR + gather + one peel per aggregate.
 // Serial (no `where omp`: the per-group chains are independent, but v1 has no thread form).
 
 type Ix = Idx<1000003>   // SIZE n
