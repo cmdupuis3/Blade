@@ -1,25 +1,25 @@
 rocq_name	status	lean_ref	note
-seq_shift'	todo		
-nth_seq_id	todo		
-flat_map_singleton	todo		
-fm_ext_in	todo		
-firstn_exact	todo		
-skipn_exact	todo		
-enumShape_single_eq	todo		
-enum1_singletons	todo		
-veval_pval	todo		
-veval_not_injective	todo		
-enumShape_tuple_length	todo		
-rank0_convergence	todo		
-fuse2_pairs	todo		
-compose_apply_duality	todo		
-slot_interchange	todo		
-veval_wrap0	todo		
-unwrap_wrap0	todo		
-wrap0_idempotent	todo		
-vplus_zero_l	todo		
-vplus_zero_r	todo		
-vplus_assoc	todo		
-pipe_distributes	todo		
-raise_compose	todo		
-deduced_commutativity	todo		
+seq_shift'	ported	Blade.Compute.seq_shift'	
+nth_seq_id	ported	Blade.Compute.nth_seq_id	nth i X d is X.getD i d
+flat_map_singleton	mathlib	List.map_eq_flatMap	the same equation, sides swapped
+fm_ext_in	mathlib	List.flatMap_congr	the same statement
+firstn_exact	mathlib	List.take_left	firstn is List.take
+skipn_exact	mathlib	List.drop_left	skipn is List.drop
+enumShape_single_eq	ported	Blade.Compute.enumShape_single_eq	
+enum1_singletons	ported	Blade.Compute.enum1_singletons	
+veval_pval	ported	Blade.Compute.veval_pval	hd 0 t is t.headD 0
+veval_not_injective	ported	Blade.Compute.veval_not_injective	
+enumShape_tuple_length	ported	Blade.Compute.enumShape_tuple_length	
+rank0_convergence	ported	Blade.Compute.rank0_convergence	
+fuse2_pairs	ported	Blade.Compute.fuse2_pairs	
+compose_apply_duality	ported	Blade.Compute.compose_apply_duality	
+slot_interchange	ported	Blade.Compute.slot_interchange	
+veval_wrap0	ported	Blade.Compute.veval_wrap0	
+unwrap_wrap0	ported	Blade.Compute.unwrap_wrap0	
+wrap0_idempotent	ported	Blade.Compute.wrap0_idempotent	
+vplus_zero_l	ported	Blade.Compute.vplus_zero_l	
+vplus_zero_r	ported	Blade.Compute.vplus_zero_r	
+vplus_assoc	ported	Blade.Compute.vplus_assoc	
+pipe_distributes	ported	Blade.Compute.pipe_distributes	
+raise_compose	ported	Blade.Compute.raise_compose	
+deduced_commutativity	ported	Blade.Compute.deduced_commutativity	

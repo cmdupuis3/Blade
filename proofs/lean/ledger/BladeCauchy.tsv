@@ -1,16 +1,16 @@
 rocq_name	status	lean_ref	note
-reconstruction	todo		
-Psym_lon	todo		
-Psym_lat	todo		
-Psym_both	todo		
-Qalt_lon	todo		
-Qalt_lat	todo		
-Qalt_both	todo		
-Qalt_diag_lat	todo		
-Qalt_diag_lon	todo		
-qsign_lt	todo		
-qsign_gt	todo		
-qsign_eq	todo		
-cauchy_split_access	todo		
-cauchy_cell_count	todo		
-cauchy_cells_3_3	todo		
+reconstruction	ported	Blade.Cauchy.reconstruction	
+Psym_lon	ported	Blade.Cauchy.Psym_lon	
+Psym_lat	ported	Blade.Cauchy.Psym_lat	
+Psym_both	ported	Blade.Cauchy.Psym_both	
+Qalt_lon	ported	Blade.Cauchy.Qalt_lon	
+Qalt_lat	ported	Blade.Cauchy.Qalt_lat	
+Qalt_both	ported	Blade.Cauchy.Qalt_both	
+Qalt_diag_lat	ported	Blade.Cauchy.Qalt_diag_lat	
+Qalt_diag_lon	ported	Blade.Cauchy.Qalt_diag_lon	
+qsign_lt	ported	Blade.Cauchy.qsign_lt	
+qsign_gt	ported	Blade.Cauchy.qsign_gt	
+qsign_eq	ported	Blade.Cauchy.qsign_eq	
+cauchy_split_access	ported	Blade.Cauchy.cauchy_split_access	Z is Int; Nat.min and Nat.max are min and max
+cauchy_cell_count	ported	Blade.Cauchy.cauchy_cell_count	
+cauchy_cells_3_3	ported	Blade.Cauchy.cauchy_cells_3_3	

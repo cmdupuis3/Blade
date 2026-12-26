@@ -1,27 +1,27 @@
 rocq_name	status	lean_ref	note
-nleqb_eq	todo		
-pact_pact	todo		
-pinv_correct	todo		
-sgn3_multiplicative	todo		
-cells6_2_card	todo		
-cells6_3_card	todo		
-witness_symmetric	todo		
-witness_nonzero	todo		
-witness_components_vanish	todo		
-naive_split_confuses_witness_with_zero	todo		
-indicators_symmetric	todo		
-indicator_matrix_is_identity	todo		
-det3_span2	todo		
-width2_scalar_access_refuted	todo		
-width2_refuted_over_Z	todo		
-Tcyc2	todo		
-Tswap02	todo		
-Tswap12	todo		
-Tid	todo		
-six_component_access	todo		
-stdmat_is_rep	todo		
-std_characters	todo		
-fourier_orthogonality_S3	todo		
-isotypic_access_r3	todo		
-cell_accounting_2_2	todo		
-cell_accounting_3_3	todo		
+nleqb_eq	ported	Blade.Dichotomy.nleqb_eq	
+pact_pact	ported	Blade.Dichotomy.pact_pact	
+pinv_correct	ported	Blade.Dichotomy.pinv_correct	
+sgn3_multiplicative	ported	Blade.Dichotomy.sgn3_multiplicative	
+cells6_2_card	ported	Blade.Dichotomy.cells6_2_card	
+cells6_3_card	ported	Blade.Dichotomy.cells6_3_card	
+witness_symmetric	ported	Blade.Dichotomy.witness_symmetric	
+witness_nonzero	ported	Blade.Dichotomy.witness_nonzero	
+witness_components_vanish	ported	Blade.Dichotomy.witness_components_vanish	Z.eqb is decide of an equality
+naive_split_confuses_witness_with_zero	ported	Blade.Dichotomy.naive_split_confuses_witness_with_zero	
+indicators_symmetric	ported	Blade.Dichotomy.indicators_symmetric	
+indicator_matrix_is_identity	ported	Blade.Dichotomy.indicator_matrix_is_identity	
+det3_span2	ported	Blade.Dichotomy.det3_span2	the ring given by a ring_theory record on explicit operations is a Mathlib CommRing; proved by ring
+width2_scalar_access_refuted	ported	Blade.Dichotomy.width2_scalar_access_refuted	ring_theory record is CommRing R; r1 <> r0 is (1 : R) ≠ 0
+width2_refuted_over_Z	ported	Blade.Dichotomy.width2_refuted_over_Z	emb Z 0 1 is emb at R := Int
+Tcyc2	ported	Blade.Dichotomy.Tcyc2	
+Tswap02	ported	Blade.Dichotomy.Tswap02	
+Tswap12	ported	Blade.Dichotomy.Tswap12	
+Tid	ported	Blade.Dichotomy.Tid	
+six_component_access	ported	Blade.Dichotomy.six_component_access	
+stdmat_is_rep	ported	Blade.Dichotomy.stdmat_is_rep	the componentwise Boolean comparison is equality of 4-tuples
+std_characters	ported	Blade.Dichotomy.std_characters	
+fourier_orthogonality_S3	ported	Blade.Dichotomy.fourier_orthogonality_S3	
+isotypic_access_r3	ported	Blade.Dichotomy.isotypic_access_r3	the section Let-definitions are inlined in read, as Rocq does when the section closes
+cell_accounting_2_2	ported	Blade.Dichotomy.cell_accounting_2_2	the local binomial Cb is Nat.choose; vm_compute is decide +kernel
+cell_accounting_3_3	ported	Blade.Dichotomy.cell_accounting_3_3	

@@ -1,28 +1,28 @@
 rocq_name	status	lean_ref	note
-inb_In	todo		
-nleqb_refl	todo		
-choices_count	todo		
-choices_valid	todo		
-disjoint_choices_are_parity_graded	todo		
-four_of_4096	todo		
-parity_graded_sets	todo		
-cert3_tensors_symmetric	todo		
-pick3_ok	todo		
-det4_span3	todo		
-det4_identity	todo		
-cert3_refutes	todo		
-lat_overlap_refutes_width2	todo		
-cells23_card	todo		
-cert4_tensors_symmetric	todo		
-pick4_ok	todo		
-cert4_refutes	todo		
-lat_overlap_refutes_width3	todo		
-connected_2	todo		
-connected_23	todo		
-symb_value_by_name	todo		
-check322	todo		
-In_bools	todo		
-scheme322_sound	todo		
-coset_rep_three_values	todo		
-check323	todo		
-scheme323_sound	todo		
+inb_In	ported	Blade.DichotomyTies.inb_In	
+nleqb_refl	ported	Blade.DichotomyTies.nleqb_refl	
+choices_count	ported	Blade.DichotomyTies.choices_count	vm_compute is decide +kernel
+choices_valid	ported	Blade.DichotomyTies.choices_valid	
+disjoint_choices_are_parity_graded	ported	Blade.DichotomyTies.disjoint_choices_are_parity_graded	
+four_of_4096	ported	Blade.DichotomyTies.four_of_4096	list_prod is List.product
+parity_graded_sets	ported	Blade.DichotomyTies.parity_graded_sets	
+cert3_tensors_symmetric	ported	Blade.DichotomyTies.cert3_tensors_symmetric	
+pick3_ok	ported	Blade.DichotomyTies.pick3_ok	implb a b is !a || b; the destructuring let is written with projections
+det4_span3	ported	Blade.DichotomyTies.det4_span3	the ring_theory record is a Mathlib CommRing; proved by ring
+det4_identity	ported	Blade.DichotomyTies.det4_identity	
+cert3_refutes	ported	Blade.DichotomyTies.cert3_refutes	ring_theory record is CommRing R; r1 <> r0 is (1 : R) ≠ 0; the section hypothesis sound is an argument
+lat_overlap_refutes_width2	ported	Blade.DichotomyTies.lat_overlap_refutes_width2	ring_theory record is CommRing R; the section hypothesis sound is an argument
+cells23_card	ported	Blade.DichotomyTies.cells23_card	
+cert4_tensors_symmetric	ported	Blade.DichotomyTies.cert4_tensors_symmetric	
+pick4_ok	ported	Blade.DichotomyTies.pick4_ok	
+cert4_refutes	ported	Blade.DichotomyTies.cert4_refutes	
+lat_overlap_refutes_width3	ported	Blade.DichotomyTies.lat_overlap_refutes_width3	ring_theory record is CommRing R; the section hypothesis sound is an argument
+connected_2	ported	Blade.DichotomyTies.connected_2	
+connected_23	ported	Blade.DichotomyTies.connected_23	
+symb_value_by_name	ported	Blade.DichotomyTies.symb_value_by_name	
+check322	ported	Blade.DichotomyTies.check322	
+In_bools	ported	Blade.DichotomyTies.In_bools	
+scheme322_sound	ported	Blade.DichotomyTies.scheme322_sound	
+coset_rep_three_values	ported	Blade.DichotomyTies.coset_rep_three_values	
+check323	ported	Blade.DichotomyTies.check323	
+scheme323_sound	ported	Blade.DichotomyTies.scheme323_sound	

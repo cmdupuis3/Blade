@@ -1,13 +1,13 @@
 rocq_name	status	lean_ref	note
-Forall_app_i	todo		
-SS_app	todo		
-SS_flat_map	todo		
-SS_map_cons	todo		
-SS_seq	todo		
-SS_filter	todo		
-enumA_lex_sorted	todo		
-enum_lex_sorted	todo		
-affine_lex_sorted	todo		
-compoundk_lex_sorted	todo		
-SS_nth	todo		
-enum_offset_respects_lex	todo		
+Forall_app_i	subsumed	List.forall_mem_append	an iff; Forall P l is a bounded quantifier over membership
+SS_app	subsumed	List.pairwise_append	an iff; StronglySorted is List.Pairwise
+SS_flat_map	subsumed	List.pairwise_flatMap	an iff; its second conjunct follows from the Rocq hypotheses by List.Pairwise.imp_of_mem
+SS_map_cons	ported	Blade.Lex.SS_map_cons	
+SS_seq	mathlib	List.pairwise_lt_range'	StronglySorted is List.Pairwise
+SS_filter	mathlib	List.Pairwise.filter	StronglySorted is List.Pairwise
+enumA_lex_sorted	ported	Blade.Lex.enumA_lex_sorted	StronglySorted is List.Pairwise
+enum_lex_sorted	ported	Blade.Lex.enum_lex_sorted	
+affine_lex_sorted	ported	Blade.Lex.affine_lex_sorted	
+compoundk_lex_sorted	ported	Blade.Lex.compoundk_lex_sorted	
+SS_nth	ported	Blade.Lex.SS_nth	nth i l d is l.getD i d; from List.pairwise_iff_getElem
+enum_offset_respects_lex	ported	Blade.Lex.enum_offset_respects_lex	

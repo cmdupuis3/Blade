@@ -1,21 +1,21 @@
 rocq_name	status	lean_ref	note
-pos_lt	todo		
-nth_pos	todo		
-pos_nth	todo		
-firstn_exact	todo		
-skipn_exact	todo		
-enum_elem_length	todo		
-enumShape_cons_inv	todo		
-enumShape_cons_intro	todo		
-groupCard_length	todo		
-shapeCard_cons	todo		
-shapeCard_is_length	todo		
-shapeCard_binom	todo		
-srank_cons	todo		
-sunrank_cons	todo		
-srank_in_range	todo		
-sunrank_srank	todo		
-sunrank_in	todo		
-srank_sunrank	todo		
-srank_injective	todo		
-mixed_radix_bijection	todo		
+pos_lt	mathlib	List.idxOf_lt_length_of_mem	pos is List.idxOf
+nth_pos	ported	Blade.MixedRadix.nth_pos	pos is List.idxOf; nth i L [] is L.getD i []; from List.getElem_idxOf
+pos_nth	ported	Blade.MixedRadix.pos_nth	from List.Nodup.idxOf_getElem
+firstn_exact	mathlib	List.take_left	firstn is List.take
+skipn_exact	mathlib	List.drop_left	skipn is List.drop
+enum_elem_length	ported	Blade.MixedRadix.enum_elem_length	
+enumShape_cons_inv	ported	Blade.MixedRadix.enumShape_cons_inv	
+enumShape_cons_intro	ported	Blade.MixedRadix.enumShape_cons_intro	
+groupCard_length	ported	Blade.MixedRadix.groupCard_length	
+shapeCard_cons	ported	Blade.MixedRadix.shapeCard_cons	
+shapeCard_is_length	ported	Blade.MixedRadix.shapeCard_is_length	
+shapeCard_binom	ported	Blade.MixedRadix.shapeCard_binom	fold_right Nat.mul 1 is List.prod
+srank_cons	ported	Blade.MixedRadix.srank_cons	
+sunrank_cons	ported	Blade.MixedRadix.sunrank_cons	
+srank_in_range	ported	Blade.MixedRadix.srank_in_range	
+sunrank_srank	ported	Blade.MixedRadix.sunrank_srank	
+sunrank_in	ported	Blade.MixedRadix.sunrank_in	
+srank_sunrank	ported	Blade.MixedRadix.srank_sunrank	
+srank_injective	ported	Blade.MixedRadix.srank_injective	
+mixed_radix_bijection	ported	Blade.MixedRadix.mixed_radix_bijection	

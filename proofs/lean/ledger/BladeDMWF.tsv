@@ -1,21 +1,21 @@
 rocq_name	status	lean_ref	note
-lsum_const	todo		
-lsum_zero_len	todo		
-flat_map_length	todo		
-NoDup_seq	todo		
-NoDup_map_inj	todo		
-NoDup_app_disjoint	todo		
-NoDup_flat_map	todo		
-dmwf_equation	todo		
-enum_sound	todo		
-enum_complete	todo		
-enum_NoDup	todo		
-enum_length	todo		
-lj_correct	todo		
-unlj_correct	todo		
-dmwf_complete	todo		
-dmwf_index_level_kernel_independent	todo		
-tdim_relationality	todo		
-mscard1	todo		
-residual_not_constant	todo		
-enumShape_length	todo		
+lsum_const	ported	Blade.DMWF.lsum_const	lsum is an abbreviation of List.sum
+lsum_zero_len	ported	Blade.DMWF.lsum_zero_len	
+flat_map_length	mathlib	List.length_flatMap	the same statement; seq is List.range', lsum is List.sum
+NoDup_seq	mathlib	List.nodup_range'	seq start len is List.range' start len
+NoDup_map_inj	mathlib	List.Nodup.map_on	the same statement
+NoDup_app_disjoint	mathlib	List.Nodup.append	the disjointness hypothesis is List.Disjoint, which unfolds to the Rocq one
+NoDup_flat_map	subsumed	List.nodup_flatMap	an iff; its right side asks pairwise disjoint images, which the Rocq hypothesis gives on a Nodup list
+dmwf_equation	ported	Blade.DMWF.dmwf_equation	seq is List.range', flat_map is List.flatMap
+enum_sound	ported	Blade.DMWF.enum_sound	
+enum_complete	ported	Blade.DMWF.enum_complete	
+enum_NoDup	ported	Blade.DMWF.enum_NoDup	
+enum_length	ported	Blade.DMWF.enum_length	
+lj_correct	ported	Blade.DMWF.lj_correct	
+unlj_correct	ported	Blade.DMWF.unlj_correct	
+dmwf_complete	ported	Blade.DMWF.dmwf_complete	
+dmwf_index_level_kernel_independent	ported	Blade.DMWF.dmwf_index_level_kernel_independent	
+tdim_relationality	ported	Blade.DMWF.tdim_relationality	
+mscard1	ported	Blade.DMWF.mscard1	
+residual_not_constant	ported	Blade.DMWF.residual_not_constant	
+enumShape_length	ported	Blade.DMWF.enumShape_length	fold_right Nat.mul 1 is List.prod

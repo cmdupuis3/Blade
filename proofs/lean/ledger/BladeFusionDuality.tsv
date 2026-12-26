@@ -1,6 +1,6 @@
 rocq_name	status	lean_ref	note
-fused_form	todo		
-swap_into_range	todo		
-all_same_stabilizes	todo		
-detections_jointly_license	todo		
-fusion_duality	todo		
+fused_form	ported	Blade.FusionDuality.fused_form	
+swap_into_range	ported	Blade.FusionDuality.swap_into_range	
+all_same_stabilizes	ported	Blade.FusionDuality.all_same_stabilizes	
+detections_jointly_license	ported	Blade.FusionDuality.detections_jointly_license	
+fusion_duality	ported	Blade.FusionDuality.fusion_duality	

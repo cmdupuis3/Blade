@@ -1,15 +1,15 @@
 rocq_name	status	lean_ref	note
-flat_map_ext	todo		
-arrow_dmwf_equation	todo		
-enumA_sound	todo		
-enumA_complete	todo		
-enumA_NoDup	todo		
-const_state_rectilinear	todo		
-sym_arrow_correct	todo		
-antisym_arrow_correct	todo		
-antisym_enum_sound	todo		
-antisym_enum_complete	todo		
-antisym_enum_NoDup	todo		
-alj_correct	todo		
-aunlj_correct	todo		
-compound_arrow_denotes_mask	todo		
+flat_map_ext	mathlib	List.flatMap_congr	the same statement
+arrow_dmwf_equation	ported	Blade.Arrow.arrow_dmwf_equation	
+enumA_sound	ported	Blade.Arrow.enumA_sound	the section variables St, heads, step are arguments
+enumA_complete	ported	Blade.Arrow.enumA_complete	
+enumA_NoDup	ported	Blade.Arrow.enumA_NoDup	
+const_state_rectilinear	ported	Blade.Arrow.const_state_rectilinear	
+sym_arrow_correct	ported	Blade.Arrow.sym_arrow_correct	u is an explicit first argument
+antisym_arrow_correct	ported	Blade.Arrow.antisym_arrow_correct	
+antisym_enum_sound	ported	Blade.Arrow.antisym_enum_sound	
+antisym_enum_complete	ported	Blade.Arrow.antisym_enum_complete	
+antisym_enum_NoDup	ported	Blade.Arrow.antisym_enum_NoDup	
+alj_correct	ported	Blade.Arrow.alj_correct	
+aunlj_correct	ported	Blade.Arrow.aunlj_correct	
+compound_arrow_denotes_mask	ported	Blade.Arrow.compound_arrow_denotes_mask	

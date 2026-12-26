@@ -1,62 +1,62 @@
 rocq_name	status	lean_ref	note
-in_rgs_heads	todo		
-canonA_rgs	todo		
-rgs_enum_sound	todo		
-rgs_enum_complete	todo		
-rgs_enum_spec	todo		
-rgs_enum_NoDup	todo		
-rgs_enum_lex_sorted	todo		
-rgs_enum_3	todo		
-bell_pins	todo		
-stirling2_zero_hi	todo		
-stir_open_S	todo		
-stir_open_zero	todo		
-stir_open_peel_last	todo		
-stir_open_stirling	todo		
-lsum_app	todo		
-filter_flat_map	todo		
-filter_map_cons	todo		
-rgs_fibre_count	todo		
-rgs_enum_block_fibres	todo		
-lsum_delta_out	todo		
-lsum_delta	todo		
-lsum_map_add2	todo		
-fibre_sum	todo		
-filter_le_fibres	todo		
-rgs_blocks_from_bound	todo		
-rgs_enum_length	todo		
-rgs_enum_lengths	todo		
-rgs_enum_le_count	todo		
-lsum_seq_trunc	todo		
-rgs_enum_le_count_min	todo		
-perm_weight_dim_is_bell	todo		
-perm_bias_dim_is_bell	todo		
-perm_weight_dim_deepsets	todo		
-perm_weight_dim_maron	todo		
-perm_bias_dim_maron	todo		
-rgs_enum_le_truncates	todo		
-coarsens_refl	todo		
-lexlt_asym	todo		
-lexlt_irrefl	todo		
-first_diff	todo		
-lexlt_prefix	todo		
-rgs_blocks_from_app	todo		
-rgs_ok_app_l	todo		
-rgs_ok_app_r	todo		
-rgs_split_head	todo		
-rgs_blocks_from_ge	todo		
-rgs_values_cover	todo		
-rgs_entry_lt_blocks	todo		
-rgs_lex_extends_refinement	todo		
-idx_of_spec	todo		
-coarsens_blocks_le	todo		
-fallback_order_extends_refinement	todo		
-B_spec	todo		
-witness_matrix_entry	todo		
-witness_diagonal	todo		
-witness_matrix_unitriangular	todo		
-witness_matrix_diagonal	todo		
-witness_matrix_2	todo		
-witness_matrix_3	todo		
-witness_matrix_4_density	todo		
-witness_in_range	todo		
+in_rgs_heads	ported	Blade.Partition.in_rgs_heads	
+canonA_rgs	ported	Blade.Partition.canonA_rgs	
+rgs_enum_sound	ported	Blade.Partition.rgs_enum_sound	
+rgs_enum_complete	ported	Blade.Partition.rgs_enum_complete	
+rgs_enum_spec	ported	Blade.Partition.rgs_enum_spec	
+rgs_enum_NoDup	ported	Blade.Partition.rgs_enum_NoDup	
+rgs_enum_lex_sorted	ported	Blade.Partition.rgs_enum_lex_sorted	StronglySorted is List.Pairwise
+rgs_enum_3	ported	Blade.Partition.rgs_enum_3	
+bell_pins	ported	Blade.Partition.bell_pins	
+stirling2_zero_hi	mathlib	Nat.stirlingSecond_eq_zero_of_lt	stirling2 is Nat.stirlingSecond
+stir_open_S	ported	Blade.Partition.stir_open_S	
+stir_open_zero	ported	Blade.Partition.stir_open_zero	
+stir_open_peel_last	ported	Blade.Partition.stir_open_peel_last	
+stir_open_stirling	ported	Blade.Partition.stir_open_stirling	
+lsum_app	mathlib	List.sum_append	lsum is List.sum
+filter_flat_map	mathlib	List.filter_flatMap	the same statement
+filter_map_cons	subsumed	List.filter_map	stated for any mapped function; at List.cons x it is the Rocq statement
+rgs_fibre_count	ported	Blade.Partition.rgs_fibre_count	
+rgs_enum_block_fibres	ported	Blade.Partition.rgs_enum_block_fibres	stirling2 is Nat.stirlingSecond; Nat.eqb a b is a == b
+lsum_delta_out	ported	Blade.Partition.lsum_delta_out	
+lsum_delta	ported	Blade.Partition.lsum_delta	
+lsum_map_add2	mathlib	List.sum_map_add	lsum is List.sum
+fibre_sum	ported	Blade.Partition.fibre_sum	
+filter_le_fibres	ported	Blade.Partition.filter_le_fibres	
+rgs_blocks_from_bound	ported	Blade.Partition.rgs_blocks_from_bound	
+rgs_enum_length	ported	Blade.Partition.rgs_enum_length	bell is the Blade row sum of Stirling numbers, not Nat.bell (Mathlib has no theorem tying the two)
+rgs_enum_lengths	ported	Blade.Partition.rgs_enum_lengths	
+rgs_enum_le_count	ported	Blade.Partition.rgs_enum_le_count	Nat.leb a b is decide (a <= b)
+lsum_seq_trunc	ported	Blade.Partition.lsum_seq_trunc	
+rgs_enum_le_count_min	ported	Blade.Partition.rgs_enum_le_count_min	
+perm_weight_dim_is_bell	ported	Blade.Partition.perm_weight_dim_is_bell	
+perm_bias_dim_is_bell	ported	Blade.Partition.perm_bias_dim_is_bell	
+perm_weight_dim_deepsets	ported	Blade.Partition.perm_weight_dim_deepsets	
+perm_weight_dim_maron	ported	Blade.Partition.perm_weight_dim_maron	
+perm_bias_dim_maron	ported	Blade.Partition.perm_bias_dim_maron	
+rgs_enum_le_truncates	ported	Blade.Partition.rgs_enum_le_truncates	
+coarsens_refl	ported	Blade.Partition.coarsens_refl	
+lexlt_asym	ported	Blade.Partition.lexlt_asym	
+lexlt_irrefl	ported	Blade.Partition.lexlt_irrefl	
+first_diff	ported	Blade.Partition.first_diff	
+lexlt_prefix	ported	Blade.Partition.lexlt_prefix	
+rgs_blocks_from_app	ported	Blade.Partition.rgs_blocks_from_app	
+rgs_ok_app_l	ported	Blade.Partition.rgs_ok_app_l	
+rgs_ok_app_r	ported	Blade.Partition.rgs_ok_app_r	
+rgs_split_head	ported	Blade.Partition.rgs_split_head	
+rgs_blocks_from_ge	ported	Blade.Partition.rgs_blocks_from_ge	
+rgs_values_cover	ported	Blade.Partition.rgs_values_cover	
+rgs_entry_lt_blocks	ported	Blade.Partition.rgs_entry_lt_blocks	
+rgs_lex_extends_refinement	ported	Blade.Partition.rgs_lex_extends_refinement	
+idx_of_spec	ported	Blade.Partition.idx_of_spec	idx_of is List.idxOf; nth i g 0 is g.getD i 0
+coarsens_blocks_le	ported	Blade.Partition.coarsens_blocks_le	the pigeonhole step is List.Nodup.length_le_of_subset
+fallback_order_extends_refinement	ported	Blade.Partition.fallback_order_extends_refinement	
+B_spec	ported	Blade.Partition.B_spec	forallb is List.all
+witness_matrix_entry	ported	Blade.Partition.witness_matrix_entry	
+witness_diagonal	ported	Blade.Partition.witness_diagonal	
+witness_matrix_unitriangular	ported	Blade.Partition.witness_matrix_unitriangular	
+witness_matrix_diagonal	ported	Blade.Partition.witness_matrix_diagonal	
+witness_matrix_2	ported	Blade.Partition.witness_matrix_2	
+witness_matrix_3	ported	Blade.Partition.witness_matrix_3	
+witness_matrix_4_density	ported	Blade.Partition.witness_matrix_4_density	
+witness_in_range	ported	Blade.Partition.witness_in_range	

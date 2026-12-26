@@ -1,15 +1,15 @@
 rocq_name	status	lean_ref	note
-fm_app	todo		
-flat_map_map	todo		
-map_flat_map	todo		
-flat_map_flat_map	todo		
-concat_map_singleton	todo		
-Forall2_map_l	todo		
-sprod_unit_l	todo		
-sprod_cons	todo		
-sprod_unit_r	todo		
-sprod_assoc	todo		
-enumShape_cons	todo		
-ap_semantics_is_free_fold	todo		
-nary_generated_by_unary	todo		
-enumShape_monoid_hom	todo		
+fm_app	mathlib	List.flatMap_append	the same statement
+flat_map_map	mathlib	List.flatMap_map	the same statement
+map_flat_map	mathlib	List.map_flatMap	the same statement
+flat_map_flat_map	mathlib	List.flatMap_assoc	the same statement
+concat_map_singleton	subsumed	List.flatMap_singleton'	flatMap f l unfolds to flatten (map f l)
+Forall2_map_l	mathlib	List.forall₂_map_left_iff	the same statement
+sprod_unit_l	ported	Blade.TrinityAsym.sprod_unit_l	
+sprod_cons	ported	Blade.TrinityAsym.sprod_cons	
+sprod_unit_r	ported	Blade.TrinityAsym.sprod_unit_r	
+sprod_assoc	ported	Blade.TrinityAsym.sprod_assoc	
+enumShape_cons	ported	Blade.TrinityAsym.enumShape_cons	
+ap_semantics_is_free_fold	ported	Blade.TrinityAsym.ap_semantics_is_free_fold	
+nary_generated_by_unary	ported	Blade.TrinityAsym.nary_generated_by_unary	
+enumShape_monoid_hom	ported	Blade.TrinityAsym.enumShape_monoid_hom	

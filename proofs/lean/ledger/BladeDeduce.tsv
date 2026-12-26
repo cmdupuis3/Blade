@@ -1,21 +1,21 @@
 rocq_name	status	lean_ref	note
-mirror_comm_invariant	todo		
-mirror_antisym_antiinvariant	todo		
-signprod_neg_neg	todo		
-signprod_mixed	todo		
-signsum_joint	todo		
-chain_flip_once	todo		
-chain_flip_twice	todo		
-adj_perm_ctx	todo		
-adjacent_transpositions_generate	todo		
-exchange_law	todo		
-fold_right_permutation	todo		
-fold_base_swap	todo		
-packfold_fold_right	todo		
-packfold_head_swap	todo		
-packfold_interior_swap	todo		
-packF_adj	todo		
-packfold_permutation	todo		
-signed_exchange_collapse	todo		
-signed_exchange_impossible	todo		
-no_signed_exchange_Zsub	todo		
+mirror_comm_invariant	ported	Blade.Deduce.mirror_comm_invariant	
+mirror_antisym_antiinvariant	ported	Blade.Deduce.mirror_antisym_antiinvariant	
+signprod_neg_neg	ported	Blade.Deduce.signprod_neg_neg	
+signprod_mixed	ported	Blade.Deduce.signprod_mixed	
+signsum_joint	ported	Blade.Deduce.signsum_joint	
+chain_flip_once	ported	Blade.Deduce.chain_flip_once	
+chain_flip_twice	ported	Blade.Deduce.chain_flip_twice	
+adj_perm_ctx	ported	Blade.Deduce.adj_perm_ctx	Permutation is List.Perm
+adjacent_transpositions_generate	ported	Blade.Deduce.adjacent_transpositions_generate	Permutation is List.Perm; proved as in Rocq by induction over the permutation (the group-theoretic Mathlib form, Equiv.Perm closure of adjacent swaps, is a different statement)
+exchange_law	ported	Blade.Deduce.exchange_law	
+fold_right_permutation	subsumed	List.Perm.foldr_eq	its hypothesis LeftCommutative op is exchange_law, which commutativity and associativity give
+fold_base_swap	ported	Blade.Deduce.fold_base_swap	fold_right op z l is l.foldr op z
+packfold_fold_right	ported	Blade.Deduce.packfold_fold_right	
+packfold_head_swap	ported	Blade.Deduce.packfold_head_swap	
+packfold_interior_swap	ported	Blade.Deduce.packfold_interior_swap	
+packF_adj	ported	Blade.Deduce.packF_adj	
+packfold_permutation	ported	Blade.Deduce.packfold_permutation	
+signed_exchange_collapse	ported	Blade.Deduce.signed_exchange_collapse	
+signed_exchange_impossible	ported	Blade.Deduce.signed_exchange_impossible	
+no_signed_exchange_Zsub	ported	Blade.Deduce.no_signed_exchange_Zsub	
