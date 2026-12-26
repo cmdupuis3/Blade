@@ -557,6 +557,10 @@ let private genFusedLoopNestStreamedJoinedCore (simdFold: (string * string list)
 let genFusedLoopNestStreamedJoined (simdFold: (string * string list) option) (joinThread: Result<JoinedFoldChunkPlan, string> option) (streamed: Map<string, ProviderReadSpec>) (leafCgs: LoopNestCodeGen list) (outerNames: Map<int, string>) (indent: int) (hostParallel: bool) (mpiSlabVar: string option) : string list =
     blockedRides leafCgs (match joinThread with Some (Ok _) -> true | _ -> false)
         (streamed.IsEmpty && mpiSlabVar.IsNone && not hostParallel && not (ompTestModeEnabled ()) && not (workspaceCensusEnabled ()))
+        (match joinThread, simdFold with
+         | Some (Ok _), _ -> "one team, a chunk a thread"
+         | _, Some _ -> "simd reduction"
+         | _ -> "a serial chain per leg")
     let test =
         if not streamed.IsEmpty || mpiSlabVar.IsSome || ompTestModeEnabled () || workspaceCensusEnabled ()
            || not (hostParallel || (match joinThread with Some (Ok _) -> true | _ -> false))
@@ -767,20 +771,29 @@ let joinInChains (streamed: Map<string, ProviderReadSpec>) (allCgs: LoopNestCode
                     $"""chains({chains}) for each of {legs.Length} legs ({String.concat ", " names})"""
                 (foldLanesUsedCell ()).Value <- true
                 let i0, i1, i2, i3 = ind indent, ind (indent + 1), ind (indent + 2), ind (indent + 3)
+                // A blocked sweep (OptimizeBlockedSweep) opens this loop over blocks and computes the maps' cells
+                // of each ahead of it. The chains see the same cells in the same order, so no bit moves; `finish`
+                // may read every cell again, and may: the maps are stored whole.
+                blockedRides allCgs false (not (workspaceCensusEnabled ())) label
+                let riders = blockedRiders ()
+                let upTo, inner = match riders with Some _ -> "__be", "    " | None -> "__jn", ""
                 Some (label,
                       [ $"{i0}/* reduction join: {label} */"
                         $"{i0}{{"
                         $"{i1}const size_t __jn = {bound};" ]
                       @ (legs |> List.mapi (fun i l -> i1 + decl i l))
-                      @ [ $"{i1}size_t __jb = 0;"
-                          $"{i1}for (; __jn - __jb >= {chains}; __jb += {chains}) {{"
-                          $"{i2}BLADE_FOLD_JOIN_SIMD({narrowest})"
-                          $"{i2}for (int __jk = 0; __jk < {chains}; __jk++) {{"
-                          $"{i3}const size_t {lvl.IndexName} = __jb + (size_t)__jk;" ]
-                      @ (body |> List.map (fun l -> i3 + l))
-                      @ (legs |> List.mapi (fun i _ -> $"{i3}__jc{i}.put(__jk, __jt{i});"))
-                      @ [ $"{i2}}}"
-                          $"{i1}}}" ]
+                      @ [ $"{i1}size_t __jb = 0;" ]
+                      @ (match riders with Some st -> blockedOpen st (indent + 1) "0" "__jn" | None -> [])
+                      @ ([ $"{i1}for (; {upTo} - __jb >= {chains}; __jb += {chains}) {{"
+                           $"{i2}BLADE_FOLD_JOIN_SIMD({narrowest})"
+                           $"{i2}for (int __jk = 0; __jk < {chains}; __jk++) {{"
+                           $"{i3}const size_t {lvl.IndexName} = __jb + (size_t)__jk;" ]
+                         @ (body |> List.map (fun l -> i3 + l))
+                         @ (legs |> List.mapi (fun i _ -> $"{i3}__jc{i}.put(__jk, __jt{i});"))
+                         @ [ $"{i2}}}"
+                             $"{i1}}}" ]
+                         |> List.map (fun l -> inner + l))
+                      @ (if riders.IsSome then [ $"{i1}}}" ] else [])
                       @ (legs |> List.mapi (fun i (_, _, t, _) -> $"{i1}{t} __jr{i} = __jc{i}.total();"))
                       @ [ $"{i1}for (size_t {lvl.IndexName} = __jb; {lvl.IndexName} < __jn; {lvl.IndexName}++) {{" ]
                       @ (body |> List.map (fun l -> i2 + l))

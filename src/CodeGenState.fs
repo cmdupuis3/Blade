@@ -444,8 +444,9 @@ type internal BlockedEmission =
       Wide: System.Collections.Generic.Dictionary<string, int option>
       /// The join's emission is running.
       mutable Active: bool
-      /// Decided at the join's nest, once for all its arms: Some true = the maps ride it.
-      mutable Rides: bool option
+      /// Decided at the join's nest, once for all its arms: Ok (the form the join's
+      /// own loop keeps inside the blocks) = the maps ride it; Error = why not.
+      mutable Rides: Result<string, string> option
       /// The maps' cells are written (in the join's loop, or by their own loops).
       mutable Done: bool }
 

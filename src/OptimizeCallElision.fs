@@ -706,7 +706,7 @@ let elideCallsModule (builder: IRBuilder) (programFuncs: IRCallable list) (modul
     // with more than `storedInlineSites` calls stays one function, and so does one
     // whose array is no longer than a block of blocked-sweep, the pass it is for.
     let storedInlineSites = 4
-    // WALKER: rule -- any reduction that names x as an operand, at any depth; default = the children's answer
+    // (a reduction that names x as an operand, at any depth)
     let rec foldsOf (x: IRId) (e: IRExpr) : bool =
         let names (es: IRExpr list) = es |> List.exists (function IRVar (id, _) -> id = x | _ -> false)
         let (ExprShape (children, _)) = e

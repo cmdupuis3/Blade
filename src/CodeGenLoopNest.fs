@@ -5361,16 +5361,20 @@ let internal blockedJoin (id: IRId) (emit: unit -> string list * 'Ctx) : string 
     | true, st when not st.Done && not st.Active ->
         st.Active <- true
         let (lines, ctx) = try emit () finally st.Active <- false
-        if st.Rides = Some true then
+        (match st.Rides with
+         | Some (Ok form) ->
             st.Done <- true
-            Blade.OptimizeBlockedSweep.recordBlockedSweep st.Plan.Subject Blade.Effects.Applied st.Plan.Evidence
+            Blade.OptimizeBlockedSweep.recordBlockedSweep st.Plan.Subject Blade.Effects.Applied
+                (st.Plan.Evidence @ [ $"who owns the loop: the blocks are this rule's, the folds in them keep the join's own form ({form})" ])
             (lines, ctx)
-        else (blockedFlush st "the join's nest is not one plain loop with the maps' threading" @ lines, ctx)
+         | Some (Error why) -> (blockedFlush st why @ lines, ctx)
+         | None -> (blockedFlush st "the join owns its loop: it took a form that offers no block loop" @ lines, ctx))
     | _ -> emit ()
 
 /// The join's nest decides, once for all its arms, whether it carries the maps:
 /// one level of the plan's cells in every leaf, and one team or none for all.
-let internal blockedRides (leafCgs: LoopNestCodeGen list) (joinThreaded: bool) (plainRoute: bool) : unit =
+/// `form`: what the join's loop is, for `blade plan`.
+let internal blockedRides (leafCgs: LoopNestCodeGen list) (joinThreaded: bool) (plainRoute: bool) (form: string) : unit =
     for st in (blockedCell ()).Values do
         if st.Active then
             let threaded (s: SibStash) = (pragmaLevelOf s.SCodeGen.Bindings).IsSome && ompThreadEmissionEnabled ()
@@ -5379,13 +5383,18 @@ let internal blockedRides (leafCgs: LoopNestCodeGen list) (joinThreaded: bool) (
                 | [ b ] -> b.Extent = IRLit (IRLitInt st.Plan.Cells) && b.BoundDependencies.IsEmpty && b.StrictOffset = 0 && (domainPlanOfLevel b).IsNone && b.FusedRank.IsNone
                 | _ -> false
             st.Rides <-
-                Some (plainRoute && st.Maps.Length = st.Plan.Producers.Length
-                      && leafCgs |> List.forall oneLevel
-                      && st.Maps |> List.forall (fun s -> threaded s = joinThreaded))
+                Some (
+                    if not plainRoute then Error $"the join owns its loop ({form}): a streamed, distributed or shared parallel nest, or a test mode"
+                    elif st.Maps.Length <> st.Plan.Producers.Length then Error "a map of the group kept a loop of its own"
+                    elif not (leafCgs |> List.forall oneLevel) then Error $"the join owns its loop ({form}): it is not one level over the maps' cells"
+                    elif st.Maps |> List.exists (fun s -> threaded s <> joinThreaded) then
+                        (if joinThreaded then Error $"the join owns its loop ({form}): it does not have the maps' threading, it opens a team and a map asks for none"
+                         else Error $"the join owns its loop ({form}): it does not have the maps' threading, it is serial and a map asks for a team")
+                    else Ok form)
 
 /// The maps that ride the nest being emitted.
 let internal blockedRiders () : BlockedEmission option =
-    (blockedCell ()).Values |> Seq.tryFind (fun st -> st.Active && st.Rides = Some true)
+    (blockedCell ()).Values |> Seq.tryFind (fun st -> st.Active && (match st.Rides with Some (Ok _) -> true | _ -> false))
 
 /// One map's cells [__bk, __be), stored.
 let private blockedMapLoop (st: BlockedEmission) (indent: int) (s: SibStash) : string list =
@@ -5430,7 +5439,7 @@ let internal blockedOpen (st: BlockedEmission) (indent: int) (lo: string) (hi: s
     let ind n = String.replicate n "    "
     let step = Blade.OptimizeBlockedSweep.blockCells
     for s in st.Maps do
-        if (pragmaLevelOf s.SCodeGen.Bindings).IsSome then
+        if ompThreadEmissionEnabled () && (pragmaLevelOf s.SCodeGen.Bindings).IsSome then
             recordOmpConstruct s.SName "omp parallel num_threads(T) + fixed-order combine" "blocked sweep: computed in the reduction's team, each chunk by the thread that folds it"
     [ ind indent + $"// blocked sweep: {st.Maps.Length} stored map(s) and the folds over them, {step} cells at a time"
       ind indent + $"for (size_t __bk = {lo}; __bk < {hi}; __bk += {step}) {{"

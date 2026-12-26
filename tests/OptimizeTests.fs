@@ -8725,8 +8725,12 @@ let private blockedSweepCases () : bool list =
     let unlicensed = siblingDotSrc.Replace("where omp ", "")
     let short = siblingDotSrc.Replace("1009", "509")
     [ plan "decision_blocked_sweep_applied" on unlicensed "blocked-sweep"
-          (fun d -> applied d && evidenceMentioning "2 stored map(s) and the join over them run in one sweep of 1009 cells" d) "applied: both maps in the join's loop"
-      text "blocked_sweep_serial_loop" on unlicensed (twice.Replace("{LO}", "0").Replace("{HI}", "1009UL"))
+          (fun d -> applied d && evidenceMentioning "2 stored map(s) and the join over them run in one sweep of 1009 cells" d
+                    && evidenceMentioning "who owns the loop: the blocks are this rule's, the folds in them keep the join's own form (chains(32) for each of 3 legs" d) "applied: both maps in the join's loop, around its chains"
+      // the join in chains (BLADE_FOLD_TERMS, the default), and its simd form
+      text "blocked_sweep_around_the_chains" on unlicensed
+           @"for \(size_t __bk = 0; __bk < __jn; __bk \+= 512\) \{.*__orow_\w+\[__i0\] = .*__orow_\w+\[__i0\] = .*for \(; __be - __jb >= 32; __jb \+= 32\) \{"
+      text "blocked_sweep_serial_loop" (on @ [ ("BLADE_FOLD_TERMS", "0") ]) unlicensed (twice.Replace("{LO}", "0").Replace("{HI}", "1009UL"))
       plan "decision_blocked_sweep_declined_threads_differ" on siblingDotSrc "blocked-sweep"
           (declinedMentioning "the maps' threading") "declined: the join opens a team and the maps ask for none"
       text "blocked_sweep_threaded_loop" on (siblingDotSrc.Replace("lambda(i) ->", "lambda(i) where omp ->")) (twice.Replace("{LO}", "__rlo").Replace("{HI}", "__rhi"))
