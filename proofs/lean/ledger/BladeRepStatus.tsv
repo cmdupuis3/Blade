@@ -15,5 +15,5 @@ certified_call_sound	ported	Blade.RepStatus.certified_call_sound
 certified_call_inv_arg_sound	ported	Blade.RepStatus.certified_call_inv_arg_sound	
 inv_call_inv	ported	Blade.RepStatus.inv_call_inv	Forall is a bounded quantifier over membership
 branch_agree_sound	ported	Blade.RepStatus.branch_agree_sound	
-equivariance_downward	ported	Blade.RepStatus.equivariance_downward	as in Rocq after the section closes, the statement has no group or subgroup hypothesis (the proof uses none)
-subgroup_action_and_representation	ported	Blade.RepStatus.subgroup_action_and_representation	takes the four action and representation laws its proof uses, as Rocq keeps them
+equivariance_downward	ported	Blade.RepStatus.equivariance_downward	as in Rocq after the section closes, the statement has no group or subgroup hypothesis (the proof uses none); in Rocq and in Lean this only narrows the quantifier to H, so it holds for any predicate H; the comment in the .v file that the subgroup hypotheses are kept is not true of the closed theorem
+subgroup_action_and_representation	ported	Blade.RepStatus.subgroup_action_and_representation	takes the four action and representation laws its proof uses, as Rocq keeps them; in Rocq and in Lean it restates those four laws on H; that H is a subgroup is neither assumed nor concluded

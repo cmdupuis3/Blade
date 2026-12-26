@@ -32,6 +32,15 @@ A row says `ported` only when the Lean statement says what the Rocq one says. A 
 encoding (a list becomes a `Finset`, a `nat` function becomes a `Fin n → ℕ`) is allowed when the
 note names it. A weaker statement is `todo`.
 
+These changes of encoding are the same in every file, and the notes do not repeat them:
+
+- Rocq's `Type` is Lean's `Type`, the lowest universe, not `Type u`.
+- A variable of a Rocq section is an argument. A hypothesis of a section is an argument only where
+  the proof uses it, as in Rocq once the section is closed.
+- `seq a n` is `List.range' a n`, `nth i l d` is `l.getD i d`, `Permutation` is `List.Perm`,
+  `StronglySorted` is `List.Pairwise`.
+- `Nat.eqb`, `Nat.leb` and `Z.eqb` are the decidable tests, as a `Prop` in an `if` or as a `Bool`.
+
 ## Rules for a module
 
 ```lean
