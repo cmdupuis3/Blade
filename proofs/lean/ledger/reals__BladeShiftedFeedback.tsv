@@ -1,69 +1,69 @@
 rocq_name	status	lean_ref	note
-exp_le_mono	todo		
-rcl_refl	todo		
-rcl_eq	todo		
-rcl_mono	todo		
-rcl_mul	todo		
-rcl_trans	todo		
-rcl_rel	todo		
-rcl_pow	todo		
-rcl_nonneg	todo		
-exp_ge1	todo		
-rcl_inv	todo		
-rcl_add_pos	todo		
-sqrt_exp	todo		
-rcl_sqrt	todo		
-lu_nonneg	todo		
-exp_lu	todo		
-exp_mlu	todo		
-rnd_rcl	todo		
-rcl_rnd	todo		
-normalizing_coefficient_stable	todo		
-fpow_rcl	todo		
-rad_nonneg	todo		
-step_rcl	todo		
-step_l_nonneg	todo		
-rad_shift	todo		
-feedback_bound	todo		
-gsum_geometric	todo		
-rad_closed	todo		
-rad_no_feedback	todo		
-rpow_R	todo		
-eiter_ext	todo		
-smv_step	todo		
-eiter_is_particles	todo		
-feedback_particles	todo		
-feedback_particles_rel	todo		
-normalized_ensemble_bound	todo		
-rcl_mcl	todo		
-mcl_rcl	todo		
-mcl_abs	todo		
-mcl_d_nonneg	todo		
-mcl_mono	todo		
-factor_mul	todo		
-mcl_step	todo		
-mixed_seed_input_bound	todo		
-eiter_aprod	todo		
-step_read	todo		
-feedback_bound_read	todo		
-normalized_ensemble_bound_seed	todo		
-seed_true_first_moment_zero	todo		
-seed_no_relative_radius	todo		
-seed_mixed_radius	todo		
-normalized_second_moment_resets	todo		
-normalized_exact_step	todo		
-sq_pos	todo		
-normalized_exact_resets	todo		
-normalized_seed_error_erased	todo		
-alpha_n_unit	todo		
-rnd_pos	todo		
-normalized_m2_step	todo		
-normalized_m2_nongrowing	todo		
-normalized_m2_radius_constant	todo		
-normalized_domain	todo		
-normalized_linear_tail	todo		
-normalized_linear_bound	todo		
-normalized_particles_linear	todo		
-normalized_ensemble_bound_dom	todo		
-map_length_R	todo		
-piter_length	todo		
+exp_le_mono	mathlib	Real.exp_le_exp_of_le	
+rcl_refl	ported	Blade.Reals.ShiftedFeedback.rcl_refl	
+rcl_eq	ported	Blade.Reals.ShiftedFeedback.rcl_eq	
+rcl_mono	ported	Blade.Reals.ShiftedFeedback.rcl_mono	
+rcl_mul	ported	Blade.Reals.ShiftedFeedback.rcl_mul	
+rcl_trans	ported	Blade.Reals.ShiftedFeedback.rcl_trans	
+rcl_rel	ported	Blade.Reals.ShiftedFeedback.rcl_rel	
+rcl_pow	ported	Blade.Reals.ShiftedFeedback.rcl_pow	
+rcl_nonneg	ported	Blade.Reals.ShiftedFeedback.rcl_nonneg	
+exp_ge1	ported	Blade.Reals.ShiftedFeedback.exp_ge1	
+rcl_inv	ported	Blade.Reals.ShiftedFeedback.rcl_inv	/ x is the field inverse; both libraries have / 0 = 0
+rcl_add_pos	ported	Blade.Reals.ShiftedFeedback.rcl_add_pos	
+sqrt_exp	mathlib	Real.exp_half	the equation read from right to left
+rcl_sqrt	ported	Blade.Reals.ShiftedFeedback.rcl_sqrt	both square roots are 0 on x <= 0
+lu_nonneg	ported	Blade.Reals.ShiftedFeedback.lu_nonneg	lu is defined with rln, which is Rocq's ln on every real (0 on x <= 0), not Real.log
+exp_lu	ported	Blade.Reals.ShiftedFeedback.exp_lu	lu is defined with rln (Rocq's ln)
+exp_mlu	ported	Blade.Reals.ShiftedFeedback.exp_mlu	lu is defined with rln (Rocq's ln)
+rnd_rcl	ported	Blade.Reals.ShiftedFeedback.rnd_rcl	lu is defined with rln (Rocq's ln)
+rcl_rnd	ported	Blade.Reals.ShiftedFeedback.rcl_rnd	
+normalizing_coefficient_stable	ported	Blade.Reals.ShiftedFeedback.normalizing_coefficient_stable	
+fpow_rcl	ported	Blade.Reals.ShiftedFeedback.fpow_rcl	
+rad_nonneg	ported	Blade.Reals.ShiftedFeedback.rad_nonneg	
+step_rcl	ported	Blade.Reals.ShiftedFeedback.step_rcl	the section hypothesis 1 <= r is not needed
+step_l_nonneg	ported	Blade.Reals.ShiftedFeedback.step_l_nonneg	
+rad_shift	ported	Blade.Reals.ShiftedFeedback.rad_shift	
+feedback_bound	ported	Blade.Reals.ShiftedFeedback.feedback_bound	the section hypothesis 1 <= r is not needed
+gsum_geometric	ported	Blade.Reals.ShiftedFeedback.gsum_geometric	
+rad_closed	ported	Blade.Reals.ShiftedFeedback.rad_closed	for every u, as in Rocq; lu is defined with rln (Rocq's ln)
+rad_no_feedback	ported	Blade.Reals.ShiftedFeedback.rad_no_feedback	for every u, as in Rocq; lu is defined with rln (Rocq's ln)
+rpow_R	dropped		rpow is already the power of the CommRing (MomentClosure), so both sides are the same Lean term
+eiter_ext	ported	Blade.Reals.ShiftedFeedback.eiter_ext	the section hypothesis alpha_ext is not needed (function extensionality)
+smv_step	ported	Blade.Reals.ShiftedFeedback.smv_step	
+eiter_is_particles	ported	Blade.Reals.ShiftedFeedback.eiter_is_particles	the section hypothesis alpha_ext is not needed (function extensionality)
+feedback_particles	ported	Blade.Reals.ShiftedFeedback.feedback_particles	the section hypotheses alpha_ext and 1 <= r are not needed
+feedback_particles_rel	ported	Blade.Reals.ShiftedFeedback.feedback_particles_rel	the section hypotheses alpha_ext and 1 <= r are not needed
+normalized_ensemble_bound	ported	Blade.Reals.ShiftedFeedback.normalized_ensemble_bound	
+rcl_mcl	ported	Blade.Reals.ShiftedFeedback.rcl_mcl	
+mcl_rcl	ported	Blade.Reals.ShiftedFeedback.mcl_rcl	
+mcl_abs	ported	Blade.Reals.ShiftedFeedback.mcl_abs	
+mcl_d_nonneg	ported	Blade.Reals.ShiftedFeedback.mcl_d_nonneg	
+mcl_mono	ported	Blade.Reals.ShiftedFeedback.mcl_mono	
+factor_mul	ported	Blade.Reals.ShiftedFeedback.factor_mul	
+mcl_step	ported	Blade.Reals.ShiftedFeedback.mcl_step	
+mixed_seed_input_bound	ported	Blade.Reals.ShiftedFeedback.mixed_seed_input_bound	
+eiter_aprod	ported	Blade.Reals.ShiftedFeedback.eiter_aprod	
+step_read	ported	Blade.Reals.ShiftedFeedback.step_read	
+feedback_bound_read	ported	Blade.Reals.ShiftedFeedback.feedback_bound_read	
+normalized_ensemble_bound_seed	ported	Blade.Reals.ShiftedFeedback.normalized_ensemble_bound_seed	
+seed_true_first_moment_zero	ported	Blade.Reals.ShiftedFeedback.seed_true_first_moment_zero	
+seed_no_relative_radius	ported	Blade.Reals.ShiftedFeedback.seed_no_relative_radius	
+seed_mixed_radius	ported	Blade.Reals.ShiftedFeedback.seed_mixed_radius	
+normalized_second_moment_resets	ported	Blade.Reals.ShiftedFeedback.normalized_second_moment_resets	
+normalized_exact_step	ported	Blade.Reals.ShiftedFeedback.normalized_exact_step	
+sq_pos	mathlib	sq_pos_of_ne_zero	at the reals
+normalized_exact_resets	ported	Blade.Reals.ShiftedFeedback.normalized_exact_resets	
+normalized_seed_error_erased	ported	Blade.Reals.ShiftedFeedback.normalized_seed_error_erased	
+alpha_n_unit	ported	Blade.Reals.ShiftedFeedback.alpha_n_unit	
+rnd_pos	ported	Blade.Reals.ShiftedFeedback.rnd_pos	
+normalized_m2_step	ported	Blade.Reals.ShiftedFeedback.normalized_m2_step	
+normalized_m2_nongrowing	ported	Blade.Reals.ShiftedFeedback.normalized_m2_nongrowing	
+normalized_m2_radius_constant	ported	Blade.Reals.ShiftedFeedback.normalized_m2_radius_constant	
+normalized_domain	ported	Blade.Reals.ShiftedFeedback.normalized_domain	
+normalized_linear_tail	ported	Blade.Reals.ShiftedFeedback.normalized_linear_tail	
+normalized_linear_bound	ported	Blade.Reals.ShiftedFeedback.normalized_linear_bound	
+normalized_particles_linear	ported	Blade.Reals.ShiftedFeedback.normalized_particles_linear	
+normalized_ensemble_bound_dom	ported	Blade.Reals.ShiftedFeedback.normalized_ensemble_bound_dom	
+map_length_R	mathlib	List.length_map	at the reals
+piter_length	ported	Blade.Reals.ShiftedFeedback.piter_length	

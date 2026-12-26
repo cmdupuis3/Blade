@@ -1,40 +1,40 @@
 rocq_name	status	lean_ref	note
-exp_inv_pair	todo		
-rcl_diff_dominant	todo		
-Lo_le_1	todo		
-neg_ln_nonneg	todo		
-rcl_scale_const	todo		
-variance_rcl	todo		
-gstep_ge	todo		
-grad_ge	todo		
-gstep_rcl	todo		
-feedback_bound_inv	todo		
-vex_pos	todo		
-Inv_sd_step	todo		
-alpha_sd_stable	todo		
-renormalized_by_stddev_bound	todo		
-rcl_diff_dominant_mixed	todo		
-deltam_nonneg	todo		
-deltam_exact_mean	todo		
-variance_rcl_mixed	todo		
-feedback_bound_rel	todo		
-sig_nonneg	todo		
-phi_m_nonneg	todo		
-Lom_mono	todo		
-alpha_sd_stable_mixed	todo		
-Rel_sd_step	todo		
-renormalized_by_stddev_mixed	todo		
-seed_witness_rho_zero	todo		
-rho_certified_upper	todo		
-rho_certified_upper_rel	todo		
-stddev_admission_sound	todo		
-renormalized_by_stddev_admitted	todo		
-renormalized_by_stddev_mixed_admitted	todo		
-underestimating_m1_has_valid_log_radius	todo		
-overestimating_m2_has_valid_log_radius	todo		
-uninflated_rho_fails_true_invariant	todo		
-inflated_rho_meets_true_invariant	todo		
-ofnat_R	todo		
-vex_is_population_variance	todo		
-renormalized_particles_bound	todo		
-renormalized_particles_admitted	todo		
+exp_inv_pair	ported	Blade.Reals.ShiftedVariance.exp_inv_pair	
+rcl_diff_dominant	ported	Blade.Reals.ShiftedVariance.rcl_diff_dominant	ln is rln (Rocq's ln, 0 on x <= 0)
+Lo_le_1	ported	Blade.Reals.ShiftedVariance.Lo_le_1	
+neg_ln_nonneg	ported	Blade.Reals.ShiftedVariance.neg_ln_nonneg	ln is rln (Rocq's ln, 0 on x <= 0); false for Real.log at x < -1
+rcl_scale_const	ported	Blade.Reals.ShiftedVariance.rcl_scale_const	
+variance_rcl	ported	Blade.Reals.ShiftedVariance.variance_rcl	DV uses rln (Rocq's ln)
+gstep_ge	ported	Blade.Reals.ShiftedVariance.gstep_ge	
+grad_ge	ported	Blade.Reals.ShiftedVariance.grad_ge	
+gstep_rcl	ported	Blade.Reals.ShiftedVariance.gstep_rcl	
+feedback_bound_inv	ported	Blade.Reals.ShiftedVariance.feedback_bound_inv	proved as the instance of feedback_bound_rel for the relation of the moments 1 .. r
+vex_pos	ported	Blade.Reals.ShiftedVariance.vex_pos	
+Inv_sd_step	ported	Blade.Reals.ShiftedVariance.Inv_sd_step	
+alpha_sd_stable	ported	Blade.Reals.ShiftedVariance.alpha_sd_stable	
+renormalized_by_stddev_bound	ported	Blade.Reals.ShiftedVariance.renormalized_by_stddev_bound	
+rcl_diff_dominant_mixed	ported	Blade.Reals.ShiftedVariance.rcl_diff_dominant_mixed	ln is rln (Rocq's ln, 0 on x <= 0)
+deltam_nonneg	ported	Blade.Reals.ShiftedVariance.deltam_nonneg	
+deltam_exact_mean	ported	Blade.Reals.ShiftedVariance.deltam_exact_mean	
+variance_rcl_mixed	ported	Blade.Reals.ShiftedVariance.variance_rcl_mixed	DVm uses rln (Rocq's ln)
+feedback_bound_rel	ported	Blade.Reals.ShiftedVariance.feedback_bound_rel	
+sig_nonneg	ported	Blade.Reals.ShiftedVariance.sig_nonneg	
+phi_m_nonneg	ported	Blade.Reals.ShiftedVariance.phi_m_nonneg	
+Lom_mono	ported	Blade.Reals.ShiftedVariance.Lom_mono	
+alpha_sd_stable_mixed	ported	Blade.Reals.ShiftedVariance.alpha_sd_stable_mixed	
+Rel_sd_step	ported	Blade.Reals.ShiftedVariance.Rel_sd_step	
+renormalized_by_stddev_mixed	ported	Blade.Reals.ShiftedVariance.renormalized_by_stddev_mixed	
+seed_witness_rho_zero	ported	Blade.Reals.ShiftedVariance.seed_witness_rho_zero	
+rho_certified_upper	ported	Blade.Reals.ShiftedVariance.rho_certified_upper	
+rho_certified_upper_rel	ported	Blade.Reals.ShiftedVariance.rho_certified_upper_rel	
+stddev_admission_sound	ported	Blade.Reals.ShiftedVariance.stddev_admission_sound	
+renormalized_by_stddev_admitted	ported	Blade.Reals.ShiftedVariance.renormalized_by_stddev_admitted	
+renormalized_by_stddev_mixed_admitted	ported	Blade.Reals.ShiftedVariance.renormalized_by_stddev_mixed_admitted	
+underestimating_m1_has_valid_log_radius	ported	Blade.Reals.ShiftedVariance.underestimating_m1_has_valid_log_radius	ln 2 is rln 2, which is Real.log 2
+overestimating_m2_has_valid_log_radius	ported	Blade.Reals.ShiftedVariance.overestimating_m2_has_valid_log_radius	ln 2 is rln 2, which is Real.log 2
+uninflated_rho_fails_true_invariant	ported	Blade.Reals.ShiftedVariance.uninflated_rho_fails_true_invariant	
+inflated_rho_meets_true_invariant	ported	Blade.Reals.ShiftedVariance.inflated_rho_meets_true_invariant	ln 2 is rln 2, which is Real.log 2
+ofnat_R	dropped		ofnat n and INR n are both the cast of n, so both sides are the same Lean term
+vex_is_population_variance	ported	Blade.Reals.ShiftedVariance.vex_is_population_variance	
+renormalized_particles_bound	ported	Blade.Reals.ShiftedVariance.renormalized_particles_bound	
+renormalized_particles_admitted	ported	Blade.Reals.ShiftedVariance.renormalized_particles_admitted	

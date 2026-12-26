@@ -1,53 +1,53 @@
 rocq_name	status	lean_ref	note
-C_pos	todo		
-opp_eq_zero	todo		
-add_r0_eq	todo		
-rpow_eq_zero	todo		
-ofnat_nonzero	todo		
-ofnat_injective	todo		
-ofnat_mul	todo		
-Forall_nth_zero	todo		
-peval_Forall_zero	todo		
-NoDup_map_injective	todo		
-line_coefs_zero	todo		
-line_vanish	todo		
-qr_nth	todo		
-qr_length	todo		
-rsum_scale_map	todo		
-rsum_sub_map	todo		
-peval_map_seq	todo		
-dp_aff_poly	todo		
-psum_pow	todo		
-power_closure_moments	todo		
-power_refused_translated	todo		
-power_never_closes_2r	todo		
-lead_forced_zero	todo		
-peval_pline	todo		
-pmul_cons	todo		
-pmul_length_le	todo		
-pline_length	todo		
-pev_line_vanish	todo		
-rep_length	todo		
-psum_rep	todo		
-blocks_length	todo		
-blocks_ext	todo		
-nupd_same	todo		
-nupd_other	todo		
-nupd_id	todo		
-psum_blocks_upd	todo		
-lenv_qr	todo		
-descent_step	todo		
-blocks_vanishing_is_identical	todo		
-closure_refused_polynomial	todo		
-prouhet_step	todo		
-pgen_spec	todo		
-pgen_length	todo		
-seed_spec	todo		
-seed_nonzero	todo		
-seed_closed_form	todo		
-power_never_closes_seeded	todo		
-power_never_closes_2r_Z	todo		
-power_never_closes_seeded_Z	todo		
-ideal_pair_squared	todo		
-squaring_refused_at_3	todo		
-seeded_pair_4	todo		
+C_pos	mathlib	Nat.choose_ne_zero	C is Nat.choose
+opp_eq_zero	subsumed	neg_eq_zero	this is one direction of the equivalence
+add_r0_eq	subsumed	add_zero	q + 0 is q, so the hypothesis is the conclusion
+rpow_eq_zero	mathlib	eq_zero_of_pow_eq_zero	rpow is the power; a ring without zero divisors is reduced
+ofnat_nonzero	subsumed	Nat.cast_ne_zero	this is one direction of the equivalence; ofnat is the Nat cast, R_char0 is CharZero
+ofnat_injective	mathlib	Nat.cast_injective	ofnat is the Nat cast, R_char0 is CharZero
+ofnat_mul	mathlib	Nat.cast_mul	ofnat is the Nat cast
+Forall_nth_zero	ported	Blade.ProuhetShift.Forall_nth_zero	Forall P l is a quantifier over the members of l
+peval_Forall_zero	ported	Blade.ProuhetShift.peval_Forall_zero	Forall P l is a quantifier over the members of l
+NoDup_map_injective	mathlib	List.Nodup.map	
+line_coefs_zero	ported	Blade.ProuhetShift.line_coefs_zero	R_integral, R_char0 are NoZeroDivisors, CharZero; the roots are counted by RankBound.many_roots
+line_vanish	ported	Blade.ProuhetShift.line_vanish	
+qr_nth	ported	Blade.ProuhetShift.qr_nth	
+qr_length	ported	Blade.ProuhetShift.qr_length	
+rsum_scale_map	mathlib	List.sum_map_mul_left	the equation read from right to left
+rsum_sub_map	ported	Blade.ProuhetShift.rsum_sub_map	
+peval_map_seq	ported	Blade.ProuhetShift.peval_map_seq	
+dp_aff_poly	ported	Blade.ProuhetShift.dp_aff_poly	
+psum_pow	ported	Blade.ProuhetShift.psum_pow	
+power_closure_moments	ported	Blade.ProuhetShift.power_closure_moments	
+power_refused_translated	ported	Blade.ProuhetShift.power_refused_translated	R_integral, R_nontrivial, R_char0 are NoZeroDivisors, Nontrivial, CharZero
+power_never_closes_2r	ported	Blade.ProuhetShift.power_never_closes_2r	
+lead_forced_zero	ported	Blade.ProuhetShift.lead_forced_zero	
+peval_pline	ported	Blade.ProuhetShift.peval_pline	
+pmul_cons	ported	Blade.ProuhetShift.pmul_cons	
+pmul_length_le	ported	Blade.ProuhetShift.pmul_length_le	
+pline_length	ported	Blade.ProuhetShift.pline_length	
+pev_line_vanish	ported	Blade.ProuhetShift.pev_line_vanish	
+rep_length	ported	Blade.ProuhetShift.rep_length	
+psum_rep	ported	Blade.ProuhetShift.psum_rep	
+blocks_length	ported	Blade.ProuhetShift.blocks_length	
+blocks_ext	ported	Blade.ProuhetShift.blocks_ext	
+nupd_same	ported	Blade.ProuhetShift.nupd_same	
+nupd_other	ported	Blade.ProuhetShift.nupd_other	
+nupd_id	ported	Blade.ProuhetShift.nupd_id	
+psum_blocks_upd	ported	Blade.ProuhetShift.psum_blocks_upd	
+lenv_qr	ported	Blade.ProuhetShift.lenv_qr	
+descent_step	ported	Blade.ProuhetShift.descent_step	
+blocks_vanishing_is_identical	ported	Blade.ProuhetShift.blocks_vanishing_is_identical	
+closure_refused_polynomial	ported	Blade.ProuhetShift.closure_refused_polynomial	pexp is MomentClosure's; R_integral, R_nontrivial, R_char0 are NoZeroDivisors, Nontrivial, CharZero
+prouhet_step	ported	Blade.ProuhetShift.prouhet_step	proved as Blade.Prouhet.cross_step
+pgen_spec	ported	Blade.ProuhetShift.pgen_spec	
+pgen_length	ported	Blade.ProuhetShift.pgen_length	
+seed_spec	ported	Blade.ProuhetShift.seed_spec	
+seed_nonzero	ported	Blade.ProuhetShift.seed_nonzero	
+seed_closed_form	ported	Blade.ProuhetShift.seed_closed_form	stronger: over any commutative ring; Rocq's hypotheses R_integral, R_nontrivial, R_char0 are not needed
+power_never_closes_seeded	ported	Blade.ProuhetShift.power_never_closes_seeded	
+power_never_closes_2r_Z	ported	Blade.ProuhetShift.power_never_closes_2r_Z	
+power_never_closes_seeded_Z	ported	Blade.ProuhetShift.power_never_closes_seeded_Z	
+ideal_pair_squared	ported	Blade.ProuhetShift.ideal_pair_squared	
+squaring_refused_at_3	ported	Blade.ProuhetShift.squaring_refused_at_3	
+seeded_pair_4	ported	Blade.ProuhetShift.seeded_pair_4	
