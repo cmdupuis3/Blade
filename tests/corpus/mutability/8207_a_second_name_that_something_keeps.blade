@@ -1,0 +1,71 @@
+// TEST: a second name of an array is a copy where something keeps it after its scope
+// Gap G1319: `let w = whole()` is a copy (formalism 2.7). Copy elision (BLADE_COPY_ELIDE=1) may not make it a second name
+// where a closure, a partial application, a waiting map, a returned call or a struct keeps w and the array is written later.
+type I = Idx<3>
+type A = Array<Float64 like I>
+struct F { f: (Int64) -> Float64, k: Int64 }
+struct S { m: A, k: Int64 }
+let mut arr: A = [1.0, 2.0, 3.0]
+function whole() = arr
+function at(x: A, q: Int64) -> Float64 = x(0) + Float64(q)
+function twice(f: (Int64) -> Float64) = lambda(q: Int64) -> f(q) + 0.0
+function same(x: A) = x
+// closures (mutability/047): returned, chosen, a member of a tuple or a struct, handed on, one in another
+function closure() = { let w = whole(); lambda(q: Int64) -> w(0) + Float64(q) }
+function closure_of(x: A) = { let w = x; lambda(q: Int64) -> w(0) + Float64(q) }
+function chosen(k: Int64) = { let w = whole(); if k > 0 then (lambda(q: Int64) -> w(0)) else (lambda(q: Int64) -> w(1)) }
+function in_tuple() = { let w = whole(); (lambda(q: Int64) -> w(0), 2.0) }
+function in_struct() -> F = { let w = whole(); F { f = lambda(q: Int64) -> w(0), k = 1 } }
+function handed_on() = { let w = whole(); twice(lambda(q: Int64) -> w(0)) }
+function nested() = { let w = whole(); lambda(q: Int64) -> { let h = lambda(z: Int64) -> w(0) + Float64(z); h(q) } }
+function named_twice() = { let w = whole(); let v = w; lambda(q: Int64) -> v(0) }
+function named_closure() = { let w = whole(); let g = lambda(q: Int64) -> at(w, q); g }
+function from_block() -> Float64 = {
+    let g = { let w = whole(); lambda(q: Int64) -> w(0) }
+    arr(0) = 50.0
+    let r = g(1)
+    arr(0) = 1.0
+    r
+}
+// partial applications
+function partial() = { let w = whole(); at(w) }
+function partial_named() = { let w = whole(); let g = at(w); lambda(q: Int64) -> g(q) }
+// waiting maps, which read w or capture it
+function waiting() = { let w = whole(); method_for(w) <@> lambda(x) -> x + 0.5 }
+function waiting_capture() = { let w = whole(); method_for(range<I>) <@> lambda(i) -> w(i) + 0.5 }
+function waiting_pair(x: A) = { let w = x; (method_for(w) <@> lambda(v) -> v + 0.5, method_for(range<I>) <@> lambda(i) -> w(i) * 2.0) }
+// a call that hands its argument back
+function through(x: A) = { let w = x; same(w) }
+function through_named(x: A) = { let w = x; let v = same(w); v }
+function boxed(x: A) = { let w = x; S { m = same(w), k = 1 } }
+// nothing keeps w: here the pass may elide
+function kernel_only(x: A) -> Float64 = { let w = x; reduce(method_for(range<I>) <@> lambda(i) -> w(i) * 2.0, (+)) }
+let from_a_block = from_block()
+let c1 = closure()
+let c2 = closure_of(whole())
+let c3 = chosen(1)
+let c4 = in_tuple()
+let c5 = in_struct()
+let c6 = handed_on()
+let c7 = nested()
+let c8 = named_twice()
+let c9 = named_closure()
+let p1 = partial()
+let p2 = partial_named()
+let m1 = waiting()
+let m2 = waiting_capture()
+let m3 = waiting_pair(arr)
+let t1 = through(arr)
+let t2 = through_named(arr)
+let t3 = boxed(arr)
+let k1 = kernel_only(arr)
+arr(0) = 100.0
+let closures = [c1(0), c2(0), c3(0), c4[0](0), c5.f(0), c6(0), c7(0), c8(0), c9(0), from_a_block]
+let partials = [p1(0), p2(0)]
+let maps = [m1(0), m2(0), m3[0](0), m3[1](0)]
+let calls = [t1(0), t2(0), t3.m(0), k1]
+// EXPECT: closures = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+// EXPECT: partials = [1.0, 1.0]
+// EXPECT: maps = [1.5, 1.5, 1.5, 2.0]
+// EXPECT: calls = [1.0, 1.0, 1.0, 12.0]
+// EXPECT: arr = [100.0, 2.0, 3.0]

@@ -21,7 +21,7 @@ function reversed(x: A) -> A = {
     let p = x * 2.0 + 1.0 |> compute
     let held = p
     let old_sum = reduce(held, (+))
-    method_for(range<Ix>) <@> lambda(i) -> p(i) - held(102 - Int64(i)) + old_sum |> compute
+    method_for(range<Ix>) <@> lambda(i) -> p(i) - held((102 - Int64(i) : Ix)) + old_sum |> compute
 }
 // a waiting map over the second name, read by the returned one
 function waiting(x: A) -> A = {

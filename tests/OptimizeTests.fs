@@ -909,9 +909,6 @@ let private withGate (var: string) (value: string | null) (f: unit -> 'a) : 'a =
 /// The cases that count the pools another pass leaves: small arrays stay on the
 /// heap (BLADE_STACK_CELLS=0), or there would be no pool to count.
 let private onHeap (cases: unit -> bool list) : bool list = withGate "BLADE_STACK_CELLS" "0" cases
-/// A case about what a pass does with a second name of an array (`let spare = x`): the
-/// name must be there to ask about, so copy elision (gap G1313), which removes it, is off.
-let private keepsCopies (case: unit -> bool) : bool = withGate "BLADE_COPY_ELIDE" "0" case
 
 // ---------------------------------------------------------------------------
 // Recursive-array windowing (rule `rec-window`, TypeCheckInfer
@@ -6272,7 +6269,7 @@ let private sameCellReturnCpp () =
       collision ()
       positive "memfree/037_same_cell_return_cpp_scalar_param_snapshot.blade" "scale_shift"
       decline "memfree/038_same_cell_return_caller_owned_declines.blade" "caller_owned" "not one direct fresh computed local map"
-      keepsCopies (fun () -> decline "memfree/039_same_cell_return_alias_fold_declines.blade" "retained" "retains an array/alias/deferred read")
+      decline "memfree/039_same_cell_return_alias_fold_declines.blade" "retained" "retains an array/alias/deferred read"
       decline "memfree/040_same_cell_return_second_array_declines.blade" "mixed" "return kernel/metadata"
       decline "memfree/041_same_cell_return_division_declines.blade" "divided" "return kernel/metadata" ]
 
@@ -14002,6 +13999,39 @@ let private stackCellsCases () : bool list =
         [ "two_live", Some "disabled by BLADE_STACK_CELLS"; "cube", Some "disabled by BLADE_STACK_CELLS" ]
       cpp ]
 
+/// Copy elision (copy-elision v1, opt-in: BLADE_COPY_ELIDE=1). The corpus runs it off, so the programs about it are
+/// compiled and run here with it on: their own pins must hold, and it changes exactly the functions named. In every other
+/// function with a copy something writes one of the two arrays or keeps the second name (gaps G1318 and G1319). Without g++ the values are not checked.
+let private copyElideCases () : bool list =
+    let decisions (src: string) = decisionsOf src |> Result.map (List.filter (fun d -> d.Rule = "copy-elision"))
+    [ for (folder, file, wanted) in
+          [ "mutability", "8201_copies_nobody_can_tell.blade", [ "read_only"; "captured"; "one_written" ]
+            "memfree", "8205_return_in_place_of_an_array_with_two_names.blade", [ "folded"; "waiting" ]
+            "arity", "8206_second_names_a_length_or_an_instance_keeps.blade", [ "members"; "selected" ]
+            "mutability", "047_array_kept_by_a_closure_is_a_copy.blade", []
+            "mutability", "050_writes_inside_a_filter_or_a_pipeline_count.blade", []
+            "mutability", "8207_a_second_name_that_something_keeps.blade", [ "kernel_only" ] ] do
+        let number = file.Split('_')[0]
+        let name = $"copy_elide: {folder}/{number} with BLADE_COPY_ELIDE=1"
+        let src = System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", folder, file))
+        match withGate "BLADE_COPY_ELIDE" "1" (fun () -> decisions src), withGate "BLADE_COPY_ELIDE" null (fun () -> decisions src) with
+        | Ok on, Ok off ->
+            let elided = on |> List.filter applied |> List.map _.Subject |> Set.ofList
+            if elided <> Set.ofList wanted || on.IsEmpty then
+                resultLine Fail name (on |> List.map Blade.Effects.Decisions.render |> String.concat " | "); false
+            elif off.IsEmpty || off |> List.exists (declinedMentioning "opt-in (BLADE_COPY_ELIDE=1)" >> not) then
+                resultLine Fail name "without the switch the plan does not say `opt-in` for every function with a copy"; false
+            else
+                let outputDir = System.IO.Path.Combine("generated_cpp_tests", "copy_elide")
+                System.IO.Directory.CreateDirectory outputDir |> ignore
+                CodeGen.deployRuntimeHeaders outputDir
+                let (outcome, detail) =
+                    withGate "BLADE_COPY_ELIDE" "1" (fun () -> Runner.classifyWithDetail (Runner.runFullTest ("copy_elide_" + number) src outputDir true))
+                let names = String.concat ", " elided
+                resultLine outcome name $"elided in: {names}; {detail}"
+                outcome <> Fail
+        | Error e, _ | _, Error e -> resultLine Fail name e; false ]
+
 /// Direct rows (direct-rows v1, BLADE_DIRECT_ROWS): the row views of loops/7300 are addressed as runs of their pools, and
 /// come from the row table again with the switch off.
 let private directRowsCases () : bool list =
@@ -14731,6 +14761,7 @@ let runOptimizeTests () =
           yield! rowDestCases ()
           yield! wholeProgramCases ()
           yield! stackCellsCases ()
+          yield! copyElideCases ()
           yield! directRowsCases ()
           yield! wideCellLoopCases ()
           yield! recFoldEmission ()
@@ -14823,14 +14854,14 @@ let runOptimizeTests () =
               eplLlvmReleaseOrder ()
               eplRound4Cpp ()
               eplValidateRule ()
-              keepsCopies eplFailClosedDeclines
-              keepsCopies eplDeclineKeepsSiblingInline
+              eplFailClosedDeclines ()
+              eplDeclineKeepsSiblingInline ()
               eplLabelReadNotInlined ()
               eplValueTypePredicate ()
               eplDurableStart ()
               eplDuplicateReturnPinned ()
               eplValidateProvenance ()
-              keepsCopies eplKeptInlineWarns
+              eplKeptInlineWarns ()
               withGate "BLADE_FP_REPRO" "1" (fun () -> withGate "BLADE_OMP_THREADS" "1" (fun () ->
                 decisionCase "epilogue_legs_cse_probe_merges_without_event" eplCseProbeSrc "cse" applied "cse applied: without an event the equal maps merge"))
               withGate "BLADE_OMP_THREADS" "1" (fun () ->

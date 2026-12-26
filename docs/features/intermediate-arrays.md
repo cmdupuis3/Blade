@@ -22,7 +22,7 @@ let c = a + b * a - b |> compute      // one loop, no arrays for the steps
 | Drops range checks that index sets, loop bounds and conditions prove | `range-proof` | `BLADE_RANGE_PROOF` |
 | Keeps a small array of fixed shape in the frame, not on the heap | `stack-cells` | `BLADE_STACK_CELLS` |
 | Reads the rows a kernel takes straight from the array's cells, without the row table | `direct-rows` | `BLADE_DIRECT_ROWS` |
-| Makes `let b = a` in a function a second name, where nobody writes either | `copy-elision` | `BLADE_COPY_ELIDE` |
+| Makes `let b = a` in a function a second name, where nobody writes either and nothing keeps b (off unless you set the switch to `1`) | `copy-elision` | `BLADE_COPY_ELIDE` |
 | Lets a recursion's step write its row itself | `row-dest` | `BLADE_ROW_DEST` |
 | Keeps two or three rows of a guarded recursion that is read at its end | `guard-ring` | `BLADE_REC_WINDOW` |
 

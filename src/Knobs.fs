@@ -439,8 +439,9 @@ let stackCells =
     gateOn "BLADE_STACK_CELLS" []
         "Small storage: an array of fixed shape, at most 64 cells, that one scope makes and frees lives in the frame, and a call's result is written there."
 let copyElide =
-    gateOn "BLADE_COPY_ELIDE" []
-        "Copy elision: inside a function, `let b = a` over an array that nobody writes while b lives is a second name, not a copy."
+    gateOptIn "BLADE_COPY_ELIDE"
+        [ v "1 / on" "elide"; v "0 / off" "every copy is made" ]
+        "Opt-in copy elision: inside a function, `let b = a` over an array that nobody writes while b lives is a second name, not a copy."
 let ownedMove =
     gateOn "BLADE_OWNED_MOVE" []
         "The owned move: a whole-array reassignment of an owning binding frees its previous pool and takes the new one."
