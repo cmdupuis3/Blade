@@ -1,0 +1,13 @@
+// TEST: An Unannotated Row Beside A Stored Array Of Another Length, With Units
+// Gap G1121: the unit of the row handed back is the row's own argument's, as with `lambda(b: T^1)`.
+Unit meters
+function both(a: T^1, b: T^1) -> T^0 = reduce(a, (+)) + reduce(b, (+))
+function pick(a: T^1, b: T^1) -> T^1 = b
+let x: Array<Float64<meters> like Idx<2>> = [10.0, 20.0]
+let m: Array<Float64<meters> like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let sums: Array<Float64<meters> like Idx<2>> = method_for(m) <@> lambda(b) -> both(x, b) |> compute
+let rows: Array<Float64<meters> like Idx<2>, Idx<3>> = method_for(m) <@> lambda(b) -> pick(x, b) |> compute
+let back: Array<Float64<meters> like Idx<2>, Idx<2>> = method_for(m) <@> lambda(b) -> pick(b, x) |> compute
+// EXPECT: sums = [36.0, 45.0]
+// EXPECT: rows = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: back = [[10.0, 20.0], [10.0, 20.0]]

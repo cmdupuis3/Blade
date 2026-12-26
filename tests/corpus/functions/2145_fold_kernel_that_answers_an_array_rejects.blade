@@ -1,0 +1,7 @@
+// TEST: A fold kernel over scalar cells that answers an array (rejects)
+// Gap G1145: it passed the checker and ended in BL9002; so did the generic body.
+// ERROR: BL3001 @ 6:20
+// ERROR-CONTAINS: answer one value
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let ys: Array<Float64 like Idx<2>> = [1.0, 2.0]
+let r = reduce(xs, lambda(p, q) -> p + q * ys)

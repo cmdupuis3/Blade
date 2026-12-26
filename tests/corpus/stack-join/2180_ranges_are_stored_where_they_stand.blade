@@ -1,0 +1,39 @@
+// TEST: join and stack of a range
+// ============================================================================
+// Gap G1100: `join(0..3, 0..2, 0)` was BL7001 in the C++ lane ("no rule for
+// IRRange in expression position"), and so was a range under `|> compute` in an
+// argument or a fold. A range is a rank-1 array: the operand is stored first.
+// ============================================================================
+type I = Idx<3>
+let xs: Array<Int64 like Idx<2>> = [7, 8]
+let j = join(0..3, 0..2, 0)
+let s = stack(0..3, 1..4)
+let named = join(range<I>, range<I>, 0)
+let rows = stack(range<I>, range<I>)
+let mixed = join(2..4, xs, 0)
+let after = join(xs * 2, 0..2, 0)
+let forced = join((0..2) |> compute, 5..7, 0)
+let whole = reduce(mixed, (+))
+let folded = reduce((0..5) |> compute, (+))
+// a run-time length, in a function body and in a kernel
+function twice(n: Int64) -> Int64 = {
+    let both = join(0..n, 0..n, 0)
+    reduce(both, (+))
+}
+let t = twice(4)
+let inKernel = method_for(0..3) <@> lambda(i) -> { let both = join(0..2, xs, 0)
+                                                 reduce(both, (+)) + Int64(i) } |> compute
+function tot(a: T^1) = reduce(a, (+))
+let arg = tot((0..5) |> compute)
+// EXPECT: j = [0, 1, 2, 0, 1]
+// EXPECT: s = [[0, 1, 2], [1, 2, 3]]
+// EXPECT: named = [0, 1, 2, 0, 1, 2]
+// EXPECT: rows = [[0, 1, 2], [0, 1, 2]]
+// EXPECT: mixed = [2, 3, 7, 8]
+// EXPECT: after = [14, 16, 0, 1]
+// EXPECT: forced = [0, 1, 5, 6]
+// EXPECT: whole = 20
+// EXPECT: folded = 10
+// EXPECT: t = 12
+// EXPECT: inKernel = [16, 17, 18]
+// EXPECT: arg = 10

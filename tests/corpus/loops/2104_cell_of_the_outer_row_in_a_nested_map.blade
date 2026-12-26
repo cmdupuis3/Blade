@@ -1,0 +1,22 @@
+// TEST: A Nested Map That Reads A Cell Of The Outer Kernel's Row
+// Gap G1130: the open type of `b(j)` was taken for the inner range's index value, and the map refused (BL3020).
+type I = Idx<2>
+type J = Idx<3>
+let m: Array<Float64 like I, J> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let k: Array<Int64 like I, J> = [[1, 2, 3], [4, 5, 6]]
+let x: Array<Float64 like J> = [10.0, 20.0, 30.0]
+function pick(a: T^1, b: T^1) -> T^1 = b
+let cell = method_for(m) <@> lambda(b: T^1) -> method_for(range<J>) <@> lambda(j) -> b(j) |> compute |> compute
+let scaled = method_for(m) <@> lambda(b: T^1) -> method_for(range<J>) <@> lambda(j) -> b(j) * 2.0 |> compute |> compute
+let share = method_for(m) <@> lambda(b: T^1) -> method_for(range<J>) <@> lambda(j) -> b(j) / b(0) |> compute |> compute
+let chosen = method_for(m) <@> lambda(b: T^1) -> method_for(range<J>) <@> lambda(j) -> if b(j) > 2.0 then b(j) else 0.0 |> compute |> compute
+let counted = method_for(k) <@> lambda(b: T^1) -> method_for(range<J>) <@> lambda(j) -> b(j) + Int64(j) |> compute |> compute
+let handed = method_for(m) <@> lambda(b: T^1) -> method_for(range<J>) <@> lambda(j) -> pick(b, x)(j) |> compute |> compute
+let beside = method_for(m) <@> lambda(b) -> method_for(range<J>) <@> lambda(j) -> pick(x, b)(j) + b(j) |> compute |> compute
+// EXPECT: cell = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: scaled = [[2.0, 4.0, 6.0], [8.0, 10.0, 12.0]]
+// EXPECT: share = [[1.0, 2.0, 3.0], [1.0, 1.25, 1.5]]
+// EXPECT: chosen = [[0.0, 0.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: counted = [[1, 3, 5], [4, 6, 8]]
+// EXPECT: handed = [[10.0, 20.0, 30.0], [10.0, 20.0, 30.0]]
+// EXPECT: beside = [[2.0, 4.0, 6.0], [8.0, 10.0, 12.0]]

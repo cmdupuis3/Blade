@@ -442,6 +442,8 @@ let private lentChoiceText (render: IRExpr -> string) (frame: AllocScope) (own: 
 /// gave it, or one its join made under the member's own name (`children`)?
 let private memberBringsTable (lets: (IRId * IRExpr) list) (names: Map<IRId, string>) (children: Map<string, string list>) (e: IRExpr) : bool =
     match memberOrigin lets e with
+    // (a member the body stored to brings whatever its new array has)
+    | Some (carrier, _) when isStoredTo lets carrier -> false
     | Some (carrier, path) ->
         (match lets |> List.tryFind (fun (id, _) -> id = carrier), path, currentAllocScope () with
          | Some (_, call), _, _ when (membersMade call).IsSome ->
@@ -460,12 +462,13 @@ let private ownUnreturnedMembers (lets: (IRId * IRExpr) list) (names: Map<IRId, 
     let returned =
         (match returnedMembers retExpr with [] -> [ retExpr ] | members -> members |> List.map snd)
         |> List.choose (memberOrigin lets)
-    for carrier in returned |> List.map fst |> List.distinct do
+    // (what a carrier with a member stored to held is freed when the call ends)
+    for carrier in returned |> List.map fst |> List.distinct |> List.filter (isStoredTo lets >> not) do
         let leaves (path: FreshReturnMember) = returned |> List.contains (carrier, path)
         match lets |> List.tryFind (fun (id, _) -> id = carrier), Map.tryFind carrier names with
         | Some (_, call), Some name when (membersMade call).IsSome ->
             (membersMade call).Value |> List.filter (fst >> leaves >> not)
-            |> registerReturnedMembers names name call (IRVar (carrier, inferExprType call))
+            |> registerReturnedMembers "" names name call (IRVar (carrier, inferExprType call)) |> ignore
         | Some _, Some name ->
             Map.tryFind name children |> Option.defaultValue []
             |> List.iteri (fun i child -> if not (leaves [ TupleReturnMember i ]) then disownAlloc child)
@@ -1234,8 +1237,8 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
         | IRApp _ | IRIf _ | IRMatch _ when Map.containsKey id memberOwners ->
             let valStr = exprToCpp currentNames value
             currentNames <- Map.add id varName currentNames
-            registerReturnedMembers currentNames varName value (IRVar (id, inferExprType value)) memberOwners[id]
-            [$"{indent}auto {varName} = {valStr};"]
+            let tests = registerReturnedMembers indent currentNames varName value (IRVar (id, inferExprType value)) memberOwners[id]
+            [$"{indent}auto {varName} = {valStr};"] @ tests
         // Deterministic deallocation, site 3b: the FUNCTION-BODY twin of
         // site 3 (`let r = f(a)` where the CALLEE allocated the pool).
         // Sparse owns both data and index; dense keeps the nullptr guard.
@@ -1264,7 +1267,8 @@ body-level let RHS of that shape in IRCompute; emitting nothing here would regis
             [$"{indent}auto {varName} = {valStr};"]
         // ... and one that made its array or handed an argument's back (gap G964)
         // (one an owned move takes is told apart at the move)
-        | IRApp _ when (mayBeNewCall value).IsSome && not ((emission ()).Facts.OwnedMoveLent.Value.Contains id) ->
+        // ... or a choice between such an array and a new one (gap G1107)
+        | IRApp _ | IRIf _ | IRMatch _ when (mayBeNewCall value).IsSome && not ((emission ()).Facts.OwnedMoveLent.Value.Contains id) ->
             let valStr = exprToCpp currentNames value
             let tested = registerMayBeNew indent (exprToCpp currentNames) varName value (mayBeNewCall value).Value
             currentNames <- Map.add id varName currentNames
@@ -2401,7 +2405,7 @@ and internal genFuncBodyWith (ctx: CodeGenContext) (builder: IRBuilder) (names: 
         lets |> List.collect (fun (id, v) ->
             let (hv, v') = hoistFreshPoolCallArgs ctx builder v
             hv @ [(id, v')])
-    let (retHoist, retExpr) = hoistFreshPoolCallArgs ctx builder retExpr
+    let (retHoist, retExpr) = hoistReturnedCallArgs ctx builder retExpr
     let lets = lets @ retHoist
     let (retNumbers, retExpr) = nameReturnedNumbers ctx builder lets retExpr
     let lets = lets @ retNumbers
@@ -4449,8 +4453,9 @@ let private installModuleFacts (modul: IRModule) : unit =
     facts.ReboundLocalIds.Value <- computeReboundLocalIds modul facts.ReboundVarIds.Value
     // Fresh member proofs use the shared write/retention checker and its tables.
     facts.LentParamIds.Value <- Blade.Lowering.lentParamIds modul
-    let (closedFrames, frameTargets) = computeClosedFrames modul
+    let (closedFrames, withoutLets, frameTargets) = computeClosedFrames modul
     facts.ClosedFrames.Value <- closedFrames
+    facts.ClosedWithoutLets.Value <- withoutLets
     facts.FrameTargets.Value <- frameTargets
     // the buffers assigned by a copy keep the pool they started with, which the fresh
     // returns read; the mutable bindings of main need those facts
@@ -4785,6 +4790,12 @@ let genTypeDefs (modul: IRModule) : string list =
             let name = typeCppName name
             let variants = variants |> List.map (fun (v, d) -> (ctorCppName v, d))
             let hasData = variants |> List.exists (fun (_, d) -> d.IsSome)
+            // (an array payload is held as its wrapper, as a struct's field is: a case hands it
+            // to a function by the name it binds, gap G1160)
+            let payloadCpp (ty: IRType) =
+                match ty with
+                | ArrayElem arr -> cppArrayTypeStr arr
+                | _ -> irTypeToCpp ty
             if hasData then
                 // Tagged union using std::variant. Wrapper structs use a _T
                 // suffix to avoid a name clash with the constructor functions
@@ -4792,7 +4803,7 @@ let genTypeDefs (modul: IRModule) : string list =
                 let variantStructs = variants |> List.collect (fun (vname, data) ->
                     match data with
                     | Some ty -> 
-                        [$$"""struct {{vname}}_T { {{(irTypeToCpp ty)}} value; };"""]
+                        [$$"""struct {{vname}}_T { {{(payloadCpp ty)}} value; };"""]
                     | None -> 
                         [$$"""struct {{vname}}_T {};"""]
                 )
@@ -4801,7 +4812,7 @@ let genTypeDefs (modul: IRModule) : string list =
                 let ctorFuncs = variants |> List.collect (fun (vname, data) ->
                     match data with
                     | Some ty ->
-                        [$$"""inline {{name}} {{vname}}({{(irTypeToCpp ty)}} v) { return {{vname}}_T{v}; }"""]
+                        [$$"""inline {{name}} {{vname}}({{(payloadCpp ty)}} v) { return {{vname}}_T{v}; }"""]
                     | None ->
                         [$$"""const {{name}} {{vname}} = {{vname}}_T{};"""]
                 )

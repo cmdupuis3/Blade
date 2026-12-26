@@ -78,6 +78,18 @@ let rec inferUnaryOp ({ InferEntries.InferExpr = inferExpr } as ie) (env: TypeEn
         // compact class is genuinely preserved -- (-A)(j,i)=-A(j,i)=A(i,j)
         // keeps antisymmetry; conj(conj z)=z keeps Hermitian.
         match op, tOp.Type with
+        // (Rows of their own lengths: the map over the cells, which keeps them, where the
+        // whole-array forms build a rectangle, BL9002: gap G1142.)
+        | (OpConj | OpNeg), _ when (match IR.stripUnits (env.Shared.Subst.Resolve tOp.Type) with
+                                    | ArrayElem at ->
+                                        at.IndexTypes |> List.exists (fun ix -> isRaggedRowKind ix.IxKind && ix.IxKind <> IxKGroupMember)
+                                    | _ -> false) ->
+            let sp = operand.Span
+            let param : LambdaParam = { Name = "__cellv"; Type = None; Default = None; NameSpan = noSpan }
+            let body = mkExpr sp (ExprUnaryOp (op, mkExpr sp (ExprVar "__cellv")))
+            inferExpr env (mkExpr sp (ExprCompute (mkExpr sp (ExprBinOp (Elementwise, OpApply,
+                mkExpr sp (ExprMethodFor [ operand ]),
+                mkExpr sp (ExprLambda ([ param ], None, body)))))))
         | OpConj, ArrayElem _ ->
             Ok (mkTyped (TExprArrayConjugate tOp) tOp.Type)
         // The negation half of the same routing. Without it `-A` over an array

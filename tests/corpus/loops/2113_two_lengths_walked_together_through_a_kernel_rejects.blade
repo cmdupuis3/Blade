@@ -1,0 +1,7 @@
+// TEST: Two Static Lengths Walked Together Through A Kernel (rejects)
+// ERROR: BL3016
+// Gap G1121: both lengths are known where the map is written; it stopped at run time (BL8011).
+let x: Array<Float64 like Idx<2>> = [10.0, 20.0]
+let m: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+function mul(a: T^1, b: T^1) = a * b
+let r = method_for(m) <@> lambda(b: T^1) -> mul(x, b) |> compute

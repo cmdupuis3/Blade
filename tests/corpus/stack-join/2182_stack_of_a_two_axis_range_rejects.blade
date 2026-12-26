@@ -1,0 +1,7 @@
+// TEST: Stack Of A Range Over Two Axes (rejects)
+// ERROR: BL4004
+// ERROR-CONTAINS: argument 1 is a range over more than one axis
+// Gap G1100: its positions are tuples, which no array of numbers holds; it was BL7001 in the C++ lane.
+type I = Idx<3>
+type J = Idx<2>
+let s = stack(range<I, J>, range<I, J>)

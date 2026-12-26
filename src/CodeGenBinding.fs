@@ -1879,7 +1879,7 @@ and genStatementArm (ctx: CodeGenContext) (builder: IRBuilder) (names: Map<IRId,
         lets @ [ (resultId, final) ]
         |> List.collect (fun (id, v) ->
             let (hoisted, v') = hoistFreshPoolCallArgs ctx builder v
-            hoisted @ [ (id, v') ])
+            hoisted @ openRebindingBlock (id, v'))
     let kind =
         if Blade.Optimize.holdsNoStorage resultTy then LoopScope
         else FuncScope (Some (IRVar (resultId, resultTy)))
@@ -7877,6 +7877,11 @@ and private genReduceOverInlineCall (ctx: CodeGenContext) (binding: IRBinding) (
                 when freshReturnOf f = FreshPool && isFreeableSparseArrayType at
                      && not (exprMayRetain (IRReduce (arrExpr, kernelExpr, initExpr))) ->
             [ $"{ind}nested_array_utilities::deallocate_sparse({cname});" ]
+        // a choice between such calls (gap G1107)
+        | (IRIf _ | IRMatch _), ArrayElem _ when not (exprMayRetain (IRReduce (arrExpr, kernelExpr, initExpr))) ->
+            (match (snd (callArrayFrees (exprToCppCtx ctx) arrExpr cname)).Trim() with
+             | "" -> []
+             | free -> [ ind + free ])
         | IRApp (f, _, _), ArrayElem at
             when freshReturnOf f = FreshPool
                  && not (exprMayRetain (IRReduce (arrExpr, kernelExpr, initExpr)))
@@ -12150,7 +12155,7 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
             // gives its lets to the loop body, whose frame frees the tuple's arrays.
             let inner, last =
                 if v'.IsIRLet && isUnitValue v' && bindsCarrier v' then deepUnrollBody v' else ([], v')
-            hv @ inner @ [ (id, last) ])
+            hv @ inner @ openRebindingBlock (id, last))
     // E-G5: the TIME loop of a threaded `let rec` step -- one persistent team
     // (or the plain loop behind a census line).
     let recStep =
@@ -12252,9 +12257,10 @@ and genForRangeBinding (ctx: CodeGenContext) (binding: IRBinding) (builder: IRBu
                     let (code, ctx') =
                         withI64SplitScope (i64SplitInScope () || frontInteriorLoop vid) (fun () ->
                             genBinding { accCtx with Indent = ctx.Indent + 1 } tempBinding builder)
-                    memberOwners |> Map.tryFind id |> Option.iter (registerReturnedMembers ctx'.VarNames tempName value (IRVar (id, tempBinding.Type)))
                     let members =
-                        if memberOwners.ContainsKey id then [] else holdReturnedMembers (ind + "    ") ctx'.VarNames tempName id value
+                        match Map.tryFind id memberOwners with
+                        | Some made -> registerReturnedMembers (ind + "    ") ctx'.VarNames tempName value (IRVar (id, tempBinding.Type)) made
+                        | None -> holdReturnedMembers (ind + "    ") ctx'.VarNames tempName id value
                     // ROW DESTINATION: the result is the trajectory's own row,
                     // nothing to free. A step function named elsewhere too is called
                     // through its second body, once its call is a line of its own.
@@ -12363,7 +12369,7 @@ and genFrontBandPipeline (ctx: CodeGenContext) (binding: IRBinding) (builder: IR
             else
             let tileLets = tileLets |> List.collect (fun (id,v) ->
                 let hv, v = hoistFreshPoolCallArgs ctx builder v
-                hv @ [(id, v)])
+                hv @ openRebindingBlock (id, v))
             let jName, aName = $"__kv{vid}", $"__kv{av}"
             let tileCtx = ctx |> addVarName vid jName |> addVarName av aName
             let aloStr, ahiStr = exprToCppCtx ctx alo, exprToCppCtx ctx ahi

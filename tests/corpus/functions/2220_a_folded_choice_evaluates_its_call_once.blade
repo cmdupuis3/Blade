@@ -1,0 +1,17 @@
+// TEST: A Folded Choice Evaluates Its Call Once
+// Gap G1107: `reduce(if c then make(..) else b, (+))` ran the call once for every cell the fold read (the C++ lane), so
+// a call that writes did it for every cell. It runs once, where the fold stands, for an `if` and a `match`, below
+// arithmetic and as a whole `let`.
+type A = Array<Float64 like Idx<3>>
+let mut calls: Array<Int64 like Idx<1>> = [0]
+function make(c: Float64) -> A = { calls(0) = calls(0) + 1
+    [c, 2.0, 3.0] }
+let b: A = [1.0, 2.0, 3.0]
+function f(k: Int64) -> Float64 = 1.0 + reduce(if k > 0 then make(4.0) else b, (+))
+function g(k: Int64) -> Float64 = { let r = reduce(if k > 0 then make(4.0) else b, (+), 0.5)
+    r }
+function h(k: Int64) -> Float64 = reduce(match k with | 0 -> make(5.0) | _ -> b, (+))
+let u = [f(0), f(1), g(0), g(1), h(0), h(1)]
+let n = calls(0)
+// EXPECT: u = [7.0, 10.0, 6.5, 9.5, 10.0, 6.0]
+// EXPECT: n = 3

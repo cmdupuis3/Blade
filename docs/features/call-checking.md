@@ -16,7 +16,7 @@ An argument must already be what the parameter declares.
 | Units | BL3006, BL3010 |
 | Index type: a `Nat<Lon>` is not a `Nat<Lat>`, even at the same length | BL3001 |
 | Fixed length: `Idx<5>` against `Idx<3>` | BL3016 |
-| Two arguments the body walks together | BL3016 for different lengths, BL3027 for different named axes |
+| Two arguments the body walks together | BL3016 for different lengths, BL3027 for different named axes. Passing two such arrays at one `T^1` is no error by itself |
 | `mut` parameters: writable, and not also passed as another argument | BL4005 |
 
 ```blade rejects

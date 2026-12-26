@@ -848,16 +848,16 @@ let private splitModules (modules: IRModule list) (originOf: Map<IRId, IRId>) (o
 let private bindDerivedVars (derived: Map<int, (int * DerivedKind) list>) (bindings: Map<int, IRType>) : Map<int, IRType> =
     if derived.IsEmpty then bindings
     else
-        let rec realOf (t: IRType) =
+        let rec cellsOf (kind: DerivedKind) (t: IRType) =
             match t with
-            | IRTScalar ETComplex64 -> IRTScalar ETFloat32
-            | IRTScalar ETComplex128 -> IRTScalar ETFloat64
-            | IRTUnitAnnotated (inner, u) -> IRTUnitAnnotated (realOf inner, u)
-            | ArrayElem arr -> mkArrayLike { arr with ElemType = realOf arr.ElemType; Identity = None }
+            | IRTScalar et -> IRTScalar (derivedElem kind et)
+            | IRTUnitAnnotated (inner, _) when kind = ComplexAngle -> cellsOf kind inner
+            | IRTUnitAnnotated (inner, u) -> IRTUnitAnnotated (cellsOf kind inner, u)
+            | ArrayElem arr -> mkArrayLike { arr with ElemType = cellsOf kind arr.ElemType; Identity = None }
             | t -> t
         let valueOf (kind: DerivedKind) (t: IRType) =
             match kind, stripUnits t with
-            | RealCounterpart, _ -> Some (realOf t)
+            | (RealCounterpart | ComplexPart | ComplexAngle), _ -> Some (cellsOf kind t)
             | ElementOf, ArrayElem arr -> Some (stripUnits arr.ElemType)
             | ElementOf, _ -> None
             | CellOf, ArrayElem arr -> Some (stripUnits arr.ElemType)
@@ -2062,7 +2062,7 @@ let resolveTypedZerosModule (structFields: string -> (string * IRType) list opti
         | Some (ArrayElem a) -> zeroLiteralOf a.ElemType
         | Some t -> zeroLiteralOf t
         | None -> None
-    // A `T^0` specialized at an ARRAY (the arity lift: `addz(A)` runs
+    // A `T^0` specialized at an ARRAY (`addz(A)`, whose body runs
     // elementwise): the zero bound to `T` is now array-typed, but as a binop
     // OPERAND it is the scalar that broadcasts -- the element's zero, so the
     // binop rewrite below sees (array, scalar), not a zip over a `zero`
@@ -3144,7 +3144,9 @@ let rec private abOperandType e =
     // same way (BL9002).
     | IRArrayNegate x | IRArrayConjugate x when (match abOperandType x with Some (ArrayElem _) -> true | _ -> false) ->
         abOperandType x
-    | CarriedType ty -> Some ty
+    // (Over every axis of the value, the ones a map's kernel contributed included: `a * m`
+    // with m a map of rows took a row for a cell, BL9002, gap G1146.)
+    | CarriedType ty -> Some (operandAxes ty)
     // A SCALAR operand that is a construction over known operands rather
     // than a node carrying a type -- `sqrt(lmean(v * v))` (a math
     // intrinsic over a call), `lmean(v) * lmean(u)` (a scalar binop) --

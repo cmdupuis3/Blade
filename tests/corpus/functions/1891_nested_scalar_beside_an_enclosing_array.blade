@@ -1,0 +1,12 @@
+// TEST: a nested function called with a scalar beside an enclosing array
+// Its result was typed as its own argument (BL9002, then a refusal, BL3019). The call of f
+// is that of f checked at the array (gap G1119), so the result has the array's cells.
+function f(b) = { let m = lambda(z) -> z + b; m(1.0) }
+let ok = f(2.0)
+// EXPECT: ok = 3.0
+let r = f([1.0, 2.0])
+// EXPECT: r = [2.0, 3.0]
+let xs: Array<Float64 like Idx<2>> = [1.0, 2.0]
+function g(x: T^1, b: U) = { let m = lambda(z) -> z * b; m(x(0)) }
+let s = g(xs, xs)
+// EXPECT: s = [1.0, 2.0]

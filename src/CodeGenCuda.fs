@@ -4973,7 +4973,10 @@ and private genApplyCombinatorPriced (ctx: CodeGenContext) (name: string) (info:
     // `?`, and the operand axis carrying that same identity has the answer.
     let operandAxisCarrying (extent: IRExpr) : string option =
         match extent with
-        | IRParam (pn, _, _) when (pn.StartsWith "__" && pn.Contains "_inferred_n") || isAbstractAxisExtent extent ->
+        | IRParam (pn, _, _) ->
+            // (the name of an index type a signature takes as it comes, `m: Array<Float64 like J, K>`, is no C++ name
+            // either: the axis is tagged with it, where an `Idx<n>` over a declared `n` is not)
+            let minted = (pn.StartsWith "__" && pn.Contains "_inferred_n") || isAbstractAxisExtent extent
             info.ArrayTypes
             |> List.mapi (fun i at -> (List.tryItem i arrayNames, at))
             |> List.tryPick (fun (anOpt, at) ->
@@ -4981,10 +4984,11 @@ and private genApplyCombinatorPriced (ctx: CodeGenContext) (name: string) (info:
                 if at.IndexTypes |> List.exists (fun ix -> ix.Rank <> 1) then None
                 else
                     at.IndexTypes
-                    |> List.tryFindIndex (fun ix -> ix.Extent = extent)
+                    |> List.tryFindIndex (fun ix -> ix.Extent = extent && (minted || ix.Tag = Some pn))
                     |> Option.map (fun d -> $"{an}.extents[{d}]")))
             // ... or the axis of an array the kernel captures (gap G670)
             |> Option.orElseWith (fun () ->
+                if not minted then None else
                 resolveKernel info.Kernel |> Option.bind (fun rk ->
                     capturedAxisCarrying rk.Callable extent |> Option.map (exprToCppCtx tempCtx)))
         | _ -> None

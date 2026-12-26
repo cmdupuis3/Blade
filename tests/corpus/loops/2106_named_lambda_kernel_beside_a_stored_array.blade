@@ -1,0 +1,33 @@
+// TEST: A Lambda Bound To A Name, As The Kernel Of A Map, Beside A Stored Array Of Another Length
+// Gap G1121: at top level `lambda(b: T^1)` was refused too (BL3024: the parameter no call decided was typed as one
+// number); in a function the unannotated spelling ended in BL9002.
+function both(a: T^1, b: T^1) -> T^0 = reduce(a, (+)) + reduce(b, (+))
+function pick(a: T^1, b: T^1) -> T^1 = b
+let x: Array<Int64 like Idx<2>> = [10, 20]
+let m: Array<Int64 like Idx<2>, Idx<3>> = [[1, 2, 3], [4, 5, 6]]
+let e: Array<Int64 like Idx<2>, Idx<1>> = [[7], [8]]
+let written = lambda(b: T^1) -> pick(x, b)
+let plain = lambda(b) -> pick(x, b)
+let back = lambda(b) -> pick(b, x)
+let total = lambda(b) -> both(x, b)
+let a1 = method_for(m) <@> written |> compute
+let a2 = method_for(m) <@> plain |> compute
+let a3 = method_for(m) <@> back |> compute
+let a4 = method_for(m) <@> total |> compute
+let a5 = method_for(e) <@> total |> compute
+function inner(y: T^1, q: T^2) = { let k = lambda(b) -> pick(y, b); method_for(q) <@> k |> compute }
+function inner_back(y: T^1, q: T^2) = { let k = lambda(b) -> pick(b, y); method_for(q) <@> k |> compute }
+function nested(q: T^2) = { function k(b) = pick(x, b); method_for(q) <@> k |> compute }
+let f1 = inner(x, m)
+let f2 = inner_back(x, m)
+let f3 = nested(m)
+let f4 = inner([1.0, 2.0], [[3.0, 4.0, 5.0]])
+// EXPECT: a1 = [[1, 2, 3], [4, 5, 6]]
+// EXPECT: a2 = [[1, 2, 3], [4, 5, 6]]
+// EXPECT: a3 = [[10, 20], [10, 20]]
+// EXPECT: a4 = [36, 45]
+// EXPECT: a5 = [37, 38]
+// EXPECT: f1 = [[1, 2, 3], [4, 5, 6]]
+// EXPECT: f2 = [[10, 20], [10, 20]]
+// EXPECT: f3 = [[1, 2, 3], [4, 5, 6]]
+// EXPECT: f4 = [[3.0, 4.0, 5.0]]

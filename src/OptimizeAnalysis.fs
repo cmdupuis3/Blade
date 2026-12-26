@@ -892,7 +892,8 @@ let callableMayWriteWith (facts: WriteFacts) (c: IRCallable) : bool =
 ///   * a WHOLE assignment `t = v` of a storage-bearing value whose target is
 ///     not a let of the walked body nor one of its parameters (a module mut,
 ///     an enclosing `let mut` a nested function captured; m1 m2 m6);
-///   * ANY element / field / projection store of a storage-bearing value --
+///   * ANY element / field / projection store of a storage-bearing value, but into a
+///     member of a tuple or struct that a let of the callable's own body holds (by value) --
 ///     no destination is proved private (Codex design review d71e628b: a fresh
 ///     container's field or element may itself point into caller storage, and
 ///     the generic store emitter assigns the wrapper);
@@ -921,7 +922,7 @@ let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
             let rec iterate (current: bool) (round: int) =
                 summaries[c.Id] <- current
                 let before = System.Collections.Generic.HashSet<IRId>(summaries.Keys)
-                let s = current || walk locals0 names0 Set.empty c.Body
+                let s = current || walkIn true locals0 names0 Set.empty c.Body
                 let dropNew () =
                     for k in List.ofSeq summaries.Keys do
                         if k <> c.Id && not (before.Contains k) then summaries.Remove k |> ignore
@@ -937,8 +938,12 @@ let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
             s
     /// `outer`: ids that count as LOCAL to the walk besides the lets it binds
     /// (a callable's parameters; a scope's own lets when a statement is judged).
-    and walk (outer: Set<IRId>) (outerNames: Set<string>) (outerPrivate: Set<IRId>) (body: IRExpr) : bool =
+    /// `wholeCall`: `body` is a callable's whole body, so its lets die with the evaluation
+    /// and a tuple or a struct one of them holds dies with it: a member of one is no storage
+    /// that outlives it (a returned one is the call's value, as `Hold { a = w }` is).
+    and walkIn (wholeCall: bool) (outer: Set<IRId>) (outerNames: Set<string>) (outerPrivate: Set<IRId>) (body: IRExpr) : bool =
         let locals = System.Collections.Generic.HashSet<IRId>(outer)
+        let own = System.Collections.Generic.HashSet<IRId>()
         let walkedLets = System.Collections.Generic.HashSet<IRId>()
         let roots = body :: embeddedExtentExprs body
         // PRIVATE roots: a let whose initializer is an EAGER fresh pool (a
@@ -955,6 +960,7 @@ let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
                 match n with
                 | IRLet (id, v, _) ->
                     locals.Add id |> ignore
+                    if wholeCall then own.Add id |> ignore
                     if isFreshPoolFormWith (fun _ -> false) v then fresh.Add id |> ignore
                 | IRAssign (IRVar (id, _), _) -> rebound.Add id |> ignore
                 | _ -> ()) r
@@ -962,7 +968,7 @@ let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
         // WALKER: spine -- a member of a tuple or struct down to the name that holds it; default false = "somebody else's storage", safe because the store then counts as kept
         let rec memberOfFrame (e: IRExpr) =
             match e with
-            | IRVar (id, _) -> frame.Contains id
+            | IRVar (id, _) -> frame.Contains id || own.Contains id
             | IRFieldAccess (b, _) | IRTupleProj (b, _, _) -> memberOfFrame b
             | _ -> false
         let mutable found = false
@@ -1032,7 +1038,7 @@ let private retentionAnalyzer (facts: WriteFacts) (frame: Set<IRId>) =
             children |> List.iter visit
         for r in roots do visit r
         found
-    (retainsOf, walk)
+    (retainsOf, walkIn false)
 
 /// May a call of `c` retain a reference to storage it was handed (G221)?
 let callableMayRetainWith (facts: WriteFacts) (c: IRCallable) : bool =

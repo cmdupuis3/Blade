@@ -1,0 +1,5 @@
+// TEST: An array the generic body cannot serve is refused as the written one is (rejects)
+// Gap G1080: `extents` of an array with rows of their own lengths has no one answer.
+// ERROR: BL3007
+function shape(r: T^2) = extents(r)
+let r = shape([[1, 2], [3], [4, 5, 6]])

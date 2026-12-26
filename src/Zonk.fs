@@ -93,6 +93,11 @@ let rec zonkType (subst: Subst) (ty: IRType) : IRType =
             let autoCloseRank =
                 if (subst.GetArityConstraint n).IsSome then None
                 else subst.GetRankLowerBound(n)
+            match subst.GetRowDefault n with
+            | Some row when (subst.GetArityConstraint n).IsSome ->
+                subst.Bind(n, row)
+                row
+            | _ ->
             match autoCloseRank with
             | Some k when k > 0 ->
                 let mkId () = match (subst.Fresh() : IRType) with IRTInfer i -> i | _ -> 0

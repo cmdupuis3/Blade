@@ -1,0 +1,15 @@
+// TEST: An Array Payload Passed To A Function
+// Gap G1160: a `match` case that hands the array its variant carries to a function, folds it, reads its cells or yields
+// it as the match's value. The C++ variant held the payload as a raw pointer, which no function takes.
+type A = Array<Float64 like Idx<4>>
+type MaybeA = Have : A | Nay
+let x: A = [1.0, 2.0, 3.0, 4.0]
+function sc(v: A, c: Float64) -> A = v * c |> compute
+function make(k: Int64) -> MaybeA = if k == 0 then Nay else Have(sc(x, Float64(k)))
+function given(o: MaybeA) -> Float64 = match o with | Have(c) -> sc(c, 2.0)(1) + reduce(c, (+)) | Nay -> 0.5
+function chosen(o: MaybeA) -> Float64 = { let w = match o with | Have(c) -> c | Nay -> sc(x, 3.0)
+    let v = match o with | Have(c) -> { let t = sc(c, 2.0)
+        t } | Nay -> x
+    w(2) + v(3) }
+let r = [given(make(0)), given(make(2)), chosen(make(0)), chosen(make(2))]
+// EXPECT: r = [0.5, 28.0, 13.0, 22.0]

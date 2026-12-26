@@ -371,6 +371,7 @@ and checkLetDecl (env: TypeEnv) (binding: Binding) : TypeResult<TypedDecl * Type
               | rs -> env.Shared.FuncOuterReads[varId] <- rs)
              // D12: a pure, non-recursive module-level lambda is a body
              // the comm witness may evaluate through.
+             recordCoIterations env varId (info.Params |> List.map (_.VarId)) info.Body
              recordWitnessBody env name varId (info.Params |> List.map (_.VarId)) false
                                (effectsOfBody env (Some varId) info.Body) info.Body
          | _ -> ())
@@ -1062,8 +1063,45 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
     // So `function inc(x) = x + 1` is `inc(6) = 7` (Int64) and
     // `inc(2.5) = 3.5`; a body demand an instance would truncate (`x + 1.0`
     // at an Int64 argument) is refused at that call, as for `x: T`.
-    let paramTypes = funcDecl.Params |> List.map (fun p ->
+    // An instance at values of two ranks under one bare letter (`a: T, b: T` over an array
+    // and a number, TypeCheckSupport.wholeArrayInstanceOf): the letter is their one ELEMENT
+    // type (formalism 5.1), so each such parameter, and a result declared `T`, has a rank of
+    // its own (checkArrowVariant compares the result's element).
+    let twoRankLetters = lettersOfTwoRanks funcDecl fixedParams
+    for KeyValue (letter, element) in twoRankLetters do
+        unify env.Shared.Subst (env.Shared.Subst.LookupOrCreateTypeVar(letter, 0, env.Shared.Builder)) element |> ignore
+    let ownRank (t: TypeExpr) =
+        match lowerTypeExpr env t with
+        | IRTUnitAnnotated (_, u) -> IRTUnitAnnotated (env.Shared.Subst.Fresh(), u)
+        | _ -> env.Shared.Subst.Fresh()
+    // ...and one at arrays over differently named axes under one `T^k`: each parameter has its own array's axes, and the
+    // letter stays their element type.
+    let axesOfFixed (i: int) =
+        match IR.stripUnits (env.Shared.Subst.Resolve fixedParams[i]) with ArrayElem at -> Some at | _ -> None
+    let twoNameLetters =
+        funcDecl.Params |> List.indexed
+        |> List.choose (fun (i, p) ->
+            match p.Type with
+            | Some (TyVar (letter, Some k)) when k >= 1 && fixedParams.ContainsKey i -> axesOfFixed i |> Option.map (fun at -> ((letter, k), at))
+            | _ -> None)
+        |> List.groupBy fst
+        |> List.filter (fun (_, arrays) -> (arrays |> List.map (fun (_, at) -> at.IndexTypes) |> axesOfTwoNames env).IsSome)
+        |> List.map (fun (letter, arrays) -> (letter, arrays |> List.map snd))
+        |> Map.ofList
+    let twoNameErr =
+        twoNameLetters |> Map.toList |> List.tryPick (fun ((letter, _), arrays) ->
+            let cell = env.Shared.Subst.LookupOrCreateTypeVar(letter, 0, env.Shared.Builder)
+            arrays |> List.filter (fun at -> (freeInferVars env.Shared.Subst at.ElemType).IsEmpty) |> List.tryPick (fun at ->
+                match unify env.Shared.Subst cell (stripUnitsDeep env.Shared.Subst at.ElemType) with
+                | Error e -> Some e
+                | Ok () -> None))
+    let paramTypes = funcDecl.Params |> List.mapi (fun i p ->
         match p.Type with
+        | Some t when fixedParams.ContainsKey i && bareLetterOf t |> Option.exists twoRankLetters.ContainsKey -> ownRank t
+        | Some (TyVar (letter, Some k)) when fixedParams.ContainsKey i && twoNameLetters.ContainsKey (letter, k) ->
+            let own = env.Shared.Subst.Fresh()
+            (match own with IRTInfer v -> env.Shared.Subst.ConstrainArity(v, k) | _ -> ())
+            own
         | Some t -> lowerTypeExpr env t
         | None ->
             let v = env.Shared.Subst.Fresh()
@@ -1086,6 +1124,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
                     | _ -> ()
             | _ -> ())
     let retType = match funcDecl.ReturnType with
+                  | Some t when bareLetterOf t |> Option.exists twoRankLetters.ContainsKey -> ownRank t
                   | Some t -> lowerTypeExpr env t
                   | None -> env.Shared.Subst.Fresh()
     // A declared result that shares a FIXED parameter's `T^k` keeps the rank and
@@ -1107,6 +1146,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
     // parameter is.
     let fixedInst = System.Collections.Generic.Dictionary<int, IRType>()
     let fixedErr =
+        twoNameErr |> Option.orElseWith (fun () ->
         fixedParams |> Map.toList |> List.tryPick (fun (i, t) ->
             if i >= paramTypes.Length then None
             else
@@ -1136,7 +1176,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
                 | Ok () ->
                     fixedInst[i] <- inst
                     None
-                | Error e -> Some e)
+                | Error e -> Some e))
     // The fixed parameter IS the array: a declared array type with an
     // unnamed axis (`m: Float64^1`) unifies with the argument's named one
     // without becoming it, and the instance exists to read the NAMED axis.
@@ -1245,6 +1285,7 @@ and checkFunctionDeclWith (fixedParams: Map<int, IRType>) (onBound: IRId -> IRTy
     // first) starts from no recorded facts.
     env.Shared.MutParamPositions.Remove funcVarId |> ignore
     env.Shared.FuncCoIterObligations.Remove funcVarId |> ignore
+    env.Shared.FuncCoIterRead.Remove funcVarId |> ignore
     env.Shared.FuncUnitSchemes.Remove funcVarId |> ignore
     env.Shared.FuncUnitBodies.Remove funcVarId |> ignore
     // A signature that writes `T^0` declares those positions scalar (note 5),
@@ -1708,10 +1749,7 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
         // has no extents to compare in the body, so the agreement it
         // needs can only be checked where the arguments are concrete.
         // Consumed by the call-site ladder's coIterClash.
-        let coIterObs =
-            coIterObligations env (typedParams |> List.map (_.VarId)) tBody
-        if not (List.isEmpty coIterObs) then
-            env.Shared.FuncCoIterObligations[funcVarId] <- coIterObs
+        recordCoIterations env funcVarId (typedParams |> List.map (_.VarId)) tBody
         // Register the function's parallel strategies for the same reason,
         // paired with its param NAMES: an `omp(a: n)` var is resolved by
         // name against the callable's params (Lowering.extractParallelism),
@@ -2101,6 +2139,16 @@ and checkFunctionDeclBody (env: TypeEnv) (declSig: FunctionDeclSig) (funcDecl: F
             if not (env.Shared.ArrowDeclSources.ContainsKey funcVarId)
                && not (typedParams |> List.exists (fun tp -> (env.Shared.Subst.Resolve tp.Type).IsIRTPoly)) then
                 env.Shared.ArrowDeclSources[funcVarId] <- ({ funcDecl with IsStatic = false }, envWithFunc, fixedParams, funcVarId)
+        // What a generic body does not follow at a call (G1119), and a ragged
+        // array handed to a generic parameter (G1080): the call is that of the
+        // instance at its arrays (TypeCheckSupport.wholeArrayInstanceOf). The
+        // source is recorded for every generic declaration but a pack's and a
+        // static one, after the sharing judgment, which it does not change.
+        noteMixedRankParams env funcVarId (funcDecl.Params |> List.map _.Type) (typedParams |> List.map (fun tp -> (tp.Index, tp.Type))) tBody
+        (if not funcDecl.IsStatic && not (env.Shared.ArrowDeclSources.ContainsKey funcVarId)
+            && not (typedParams |> List.exists (fun tp -> (env.Shared.Subst.Resolve tp.Type).IsIRTPoly))
+            && typedParams |> List.exists (fun tp -> not (Set.isEmpty (freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve tp.Type)))) then
+            env.Shared.ArrowDeclSources[funcVarId] <- (funcDecl, envWithFunc, fixedParams, funcVarId))
         // Bounded PARAMETERS and RETURN (`x: Sal`, `-> Float64<min=0.0>`,
         // through aliases too): runtime guards at entry and at the return,
         // the same BL8001 guards a bounded `let` gets. Wrapped LAST, after
@@ -2171,7 +2219,7 @@ and checkArrowVariant (env: TypeEnv) (fid: IRId) (arrays: Map<int, IRType>) : Ty
             (fun vid fty ->
                 env.Shared.ArrowVariants[key] <- { DeclName = declName; VarId = vid; FuncType = fty; Origin = origin })
             (Some srcDecl.Name) None
-            srcEnv { srcDecl with Name = declName }
+            srcEnv { srcDecl with Name = declName; WhereClause = instanceClause srcDecl fixedTys }
     env.Shared.Warnings.RemoveRange(warnings0, env.Shared.Warnings.Count - warnings0)
     Blade.TypeEnv.WarningLog.reset ()
     for d in warningLog0 do Blade.TypeEnv.WarningLog.add d
@@ -2188,6 +2236,24 @@ and checkArrowVariant (env: TypeEnv) (fid: IRId) (arrays: Map<int, IRType>) : Ty
         Error e
     | Ok (decl, _) ->
         restoreSpanCells spans0
+        // (A result declared `T`, where the call's values at `T` have two ranks: T's element.)
+        let resultElement =
+            let elementOf (t: IRType) =
+                match IR.stripUnits (env.Shared.Subst.Resolve t) with
+                | ArrayElem at -> IR.stripUnits (env.Shared.Subst.Resolve at.ElemType)
+                | t -> t
+            match decl, srcDecl.ReturnType |> Option.bind bareLetterOf |> Option.bind (fun l -> Map.tryFind l (lettersOfTwoRanks srcDecl fixedTys)) with
+            | TDeclFunction f, Some wanted ->
+                (match elementOf f.ReturnType, elementOf wanted with
+                 | IRTInfer _, _ | _, IRTInfer _ -> None
+                 | got, want when got = want -> None
+                 | got, want -> Some (got, want))
+            | _ -> None
+        match resultElement with
+        | Some (got, want) ->
+            env.Shared.ArrowVariants.Remove key |> ignore
+            Error (TypeMismatchErr $"'{srcDecl.Name}' declares its result `T`, whose element is {ppIRType want} at this call, and its body computes {ppIRType got} there")
+        | None ->
         let v = env.Shared.ArrowVariants[key]
         (match env.Shared.ArrowDeclSources.TryGetValue v.VarId with
          | true, _ -> env.Shared.ArrowDeclSources[v.VarId] <- (srcDecl, srcEnv, fixedTys, origin)
@@ -2206,7 +2272,7 @@ and private checkNestedVariant (srcDecl: FunctionDecl) (srcEnv: TypeEnv) (fixedT
         srcDecl.Params |> List.mapi (fun i p ->
             { Name = p.Name; Type = (if fixedTys.ContainsKey i then None else p.Type); Default = p.Default; NameSpan = p.NameSpan } : LambdaParam)
     let seeds = srcDecl.Params |> List.mapi (fun i _ -> Map.tryFind i fixedTys)
-    let checkedR = inferLambdaFull srcEnv parms srcDecl.WhereClause srcDecl.Body seeds srcDecl.ReturnType
+    let checkedR = inferLambdaFull srcEnv parms (instanceClause srcDecl fixedTys) srcDecl.Body seeds srcDecl.ReturnType
     restoreWarnings ()
     checkedR |> Result.map (fun te -> restoreSpanCells spans0; te)
 

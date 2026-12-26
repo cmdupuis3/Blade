@@ -3098,7 +3098,15 @@ let private finishModule (checkedModule: CheckedModule) : TypedModule * CompileE
             // Float64 default would invent a mix nobody wrote.
             typedModule.Decls |> List.collect declExprs
                               |> List.collect (collectNumericMixErrors currentEnv)
-                         |> List.truncate 1
+            |> fun found ->
+                // (a cell that was open when it met a parameter of one type with another: SharedTables.OpenCellElems)
+                if not found.IsEmpty then found
+                else
+                    currentEnv.Shared.OpenCellElems |> Seq.toList |> List.choose (fun (cell, et, span) ->
+                        match IR.stripUnits (currentEnv.Shared.Subst.Resolve (IRTInfer cell)) with
+                        | IRTScalar found when found <> et -> Some (locateError span currentEnv (TypeMismatch (IRTScalar et, IRTScalar found)))
+                        | _ -> None)
+            |> List.truncate 1
         else []
     // A function with a parameter pack held as a value (collectPackValueErrors).
     let packValueErrors =

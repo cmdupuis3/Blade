@@ -1,0 +1,8 @@
+// TEST: A function held as one value takes no scalar beside an array (rejects)
+// Gap G1143: a name assigned again holds one function of one type for its two parameters,
+// so there is no instance at the values whole. The call ran per cell of ys.
+// ERROR: BL3024
+let ys: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let mut g = lambda(a, b) -> a * b
+g = lambda(a, b) -> a + b
+let r = g(ys, 2.0)

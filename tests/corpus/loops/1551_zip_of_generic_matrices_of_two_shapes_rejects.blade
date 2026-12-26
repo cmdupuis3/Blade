@@ -1,6 +1,7 @@
-// TEST: a cell-wise zip of generic matrices of two shapes stops (aborts)
+// TEST: a cell-wise zip of generic matrices of two shapes is refused (rejects)
+// ERROR: BL3016
+// Both lengths are static at the call, on the second axis walked (loops/2115 has the run-time twin, BL8011).
 function cells(a: T^2, b: U^2) = method_for(zip(a, b)) <@> lambda(x, y) -> x * y |> compute
 let a: Array<Float64 like Idx<2>, Idx<2>> = [[1.0, 2.0], [3.0, 4.0]]
 let wide: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 1.0], [3.0, 4.0, 1.0]]
 let r = cells(a, wide)
-// ABORT: BL8011

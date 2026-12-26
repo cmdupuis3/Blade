@@ -965,6 +965,10 @@ and stackJoinOperandTypes
             | ArrayElem at ->
                 match at.IndexTypes |> List.tryFindIndex (isDenseStackableSlot >> not) with
                 | Some bad -> Error (StackJoinCompactSlot (opName, bad))
+                // A range of one axis is stored where it stands (IRLift.bindRangeOperand); a reversed one, or one over
+                // several axes, has no form as an array (G1100).
+                | None when at.IsVirtual && (at.IndexTypes.Length > 1 || te.Kind.IsTExprReverse) ->
+                    Error (StackJoinVirtual (opName, i, te.Kind.IsTExprReverse))
                 | None -> go (i + 1) (at :: acc) tl
             | other -> Error (mkNeedsArrays i (ppIRType other))
     go 1 [] tExprs

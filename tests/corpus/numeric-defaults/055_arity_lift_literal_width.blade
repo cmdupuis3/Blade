@@ -1,4 +1,4 @@
-// TEST: arity lifting adapts scalar literal widths before its shape gate
+// TEST: a scalar literal beside an array at one letter takes the array's width
 function add0(a: T, b: T) -> T = a + b
 let wide: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
 let left = add0(wide, 2.5)

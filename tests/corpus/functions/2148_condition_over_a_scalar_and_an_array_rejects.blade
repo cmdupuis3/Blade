@@ -1,0 +1,7 @@
+// TEST: A condition over a scalar and an array is no Bool (rejects)
+// Gap G1143: the call ran this body per cell. Each value is taken whole, so the condition is
+// an array; write the choice as a map, `method_for(ys) <@> lambda(y) -> larger(y, 2.0)`.
+// ERROR: BL3001
+function larger(a, b) = if a > b then a else b
+let ys: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let r = larger(ys, 2.0)

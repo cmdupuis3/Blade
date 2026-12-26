@@ -153,10 +153,12 @@ function stash(o: mut Array<F like One>, f: F) -> Float64 = {{
     /// `w` a callee stored; `stashret`, and all of the closures, where a closure over `w`
     /// outlives the call (gap G641).
     /// (Counted on the tree with frame_pools, gap G705, 2026-12-25: 31, 14 and 2 where it
-    /// was 39, 23 and 45; the closures did not change.)
+    /// was 39, 23 and 45; the closures did not change. 11 where it was 14 since G964,
+    /// 2026-12-25: `comp`, a composition over `w` that is only called in the function, beside
+    /// a returned array the call made, in `tuparr`, `tuparrf` and `box`.)
     let groups =
         [ "numbers", [ "scalar"; "let"; "if"; "ifcond"; "match"; "bool"; "fma"; "cast"; "stashret" ], 31L
-          "numbers in a literal", [ "tuple"; "tuple2"; "nesttuple"; "pt"; "tuparr"; "tuparrf"; "box"; "boxu"; "lit" ], 14L
+          "numbers in a literal", [ "tuple"; "tuple2"; "nesttuple"; "pt"; "tuparr"; "tuparrf"; "box"; "boxu"; "lit" ], 11L
           "arrays", [ "map"; "mapE"; "w"; "idw"; "freshw"; "mapsarg"; "choice"; "sort"; "stack" ], 2L
           "closures", [ "closure"; "closureE"; "keepcl"; "compcl"; "clstruct"; "cltuple"; "clarr" ], 128L ]
 
@@ -301,7 +303,9 @@ let runOwnedMoveTests () : BlockResult =
          // proved since G963 and no longer unproved ones: a closure that only runs inside
          // the call reads `s` (local_capture), and a struct built over `s` dies with the
          // call (copy_carrier). Nothing they hand on is storage: each evaluates its number
-         // first. Every other carrier here is shared, stored, returned, captured by a
+         // first. The two members `shared` returns are one array, `(y, y)`: its caller frees the
+         // second only where its pointer is not the first one's (G964), so the array goes once.
+         // Every other carrier here is stored, returned, captured by a
          // closure that leaves, or assigned anew, and gets no free.
          let freeing (cpp: string) =
              ((None, []), cpp.Split '\n') ||> Array.fold (fun (inside: string option, found) l ->
@@ -314,8 +318,11 @@ let runOwnedMoveTests () : BlockResult =
              |> snd |> List.sort
          match emit src with
          | Error e -> fail name e
-         | Ok (cpp, _) when freeing cpp <> [ "copy_carrier"; "local_capture" ] ->
-             fail name $"member frees in {freeing cpp}, want one each in copy_carrier and local_capture: an unproved or escaping carrier got one, or a proved one lost it"
+         | Ok (cpp, _) when freeing cpp <> [ "copy_carrier"; "local_capture"; "use_shared"; "use_shared" ] ->
+             let found = freeing cpp |> String.concat ", "
+             fail name $"member frees in {found}, want one each in copy_carrier and local_capture and two in use_shared: an unproved or escaping carrier got one, or a proved one lost it"
+         | Ok (cpp, _) when not (Text.RegularExpressions.Regex.IsMatch(cpp, @"const bool (\w+) = std::get<1>\((\w+)\)\.data != std::get<0>\(\2\)\.data;(?s:.{0,600}?)if \(\1\) \{\s*deallocate<[^;\n]+>\(std::get<1>\(\2\)\.data")) ->
+             fail name "use_shared frees its second member without comparing it with the first"
          | Ok _ ->
              match run src true "" with
              | Error e when unavailable e -> skip name (snd e)
@@ -368,7 +375,8 @@ let runOwnedMoveTests () : BlockResult =
           "684_members_of_local_tuples_are_freed.blade", "memfree/684 (G245)", "total = 2830.0", "total = 283.0"
           "695_arrays_a_closure_stores_or_hands_back_are_freed.blade", "memfree/695 (G705)", "total = 42220.0", "total = 564.0"
           "696_rebound_arrays_with_other_names_are_freed.blade", "memfree/696 (G710)", "total = 6645125.0", "total = 2567441.0"
-          "697_returned_rebound_arrays_are_freed.blade", "memfree/697 (G981)", "total = 129181.0", "total = 706.0" ] do
+          "697_returned_rebound_arrays_are_freed.blade", "memfree/697 (G981)", "total = 129181.0", "total = 706.0"
+          "2300_struct_fields_assigned_and_returned_are_freed.blade", "memfree/2300 (G981)", "total = 8612.0", "total = 152.0" ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail gaps "corpus file not found"
          | Some src ->
@@ -441,6 +449,8 @@ let runOwnedMoveTests () : BlockResult =
           "570_rows_a_kernel_block_names_twice_stay.blade", "memfree/570 (G710): a row that is a second name, a view or one of two arrays is copied whole", [ "second_sum = 780.0"; "assigned_sum = 825.0"; "view_sum = 400.0"; "sides_sum = 39.0" ]
           "672_returned_tuples_somebody_else_holds_stay.blade", "memfree/672 (G963): a member that is a parameter, a second name, kept or assigned over is freed once or not at all", [ "second = 197.0"; "still_there = 10.0" ]
           "680_arrays_another_name_takes_away_stay.blade", "memfree/680 (G964): an array a body returns, stores or closes over under another name is not freed", [ "again = [1.0, 1.5, 6.0, 2.0, 3.0, 2.0, 1.0]" ]
+          "2301_struct_fields_somebody_else_holds_stay.blade", "memfree/2301 (G981): an array of a struct's field that the caller, another field or another member holds is freed once or not at all", [ "outer_sum = 2400.0"; "shared_sum = 6780.0"; "still_there = 6.0" ]
+          "2304_tables_a_block_hands_on_stay.blade", "memfree/2304 (G1050): lengths of an array that leaves its block are not freed", [ "each = [33.0, 64.0, 34.5, 33.0, 2.5, 65.5]"; "shown = [22.0, 4.0]"; "total = 41530.0" ]
           "674_handed_back_parameters_stay.blade", "memfree/674 (G964): an array a call hands back stays its owner's", [ "held = [106.0, 124.0, 5.0, 17.0, 5.0, 17.0]"; "still_there = 75.0" ] ] do
         (match corpusSrc ("memfree/" + file) with
          | None -> fail what "corpus file not found"
@@ -500,7 +510,13 @@ let runOwnedMoveTests () : BlockResult =
           "490_an_operand_of_decompact_is_evaluated_once.blade", "memfree/490 (G985)", true, "total = 15780.0", "total = 498.0"
           "681_local_arrays_a_call_hands_back_are_freed.blade", "memfree/681 (G964)", false, "total = 1470.0", "total = 147.0"
           "682_packed_members_of_returned_tuples_are_freed.blade", "memfree/682 (G980)", false, "total = 18340.0", "total = 1834.0"
-          "699_handed_back_arrays_in_both_compiled_lanes.blade", "memfree/699 (G964)", true, "total = 725.0", "total = 72.5" ] do
+          "699_handed_back_arrays_in_both_compiled_lanes.blade", "memfree/699 (G964)", true, "total = 725.0", "total = 72.5"
+          "2302_one_array_of_a_returned_tuple_and_old_rows.blade", "memfree/2302 (G981)", true, "total = 19840.0", "total = 256.0"
+          "2303_tables_of_arrays_bound_in_a_block_are_freed.blade", "memfree/2303 (G1050)", false, "total = 36885.0", "total = 295.5"
+          "2220_choices_between_a_new_array_and_a_named_one_are_freed.blade", "memfree/2220 (G1107)", true, "total = 8710.0", "total = 871.0"
+          "2221_chosen_arrays_of_blocks_matches_and_members_are_freed.blade", "memfree/2221 (G1107)", false, "total = 7500.0", "total = 750.0"
+          "2260_arrays_beside_a_parameter_in_a_tuple_are_freed.blade", "memfree/2260 (G829, G964)", false, "total = 2440.0", "total = 244.0"
+          "2262_arrays_beside_a_parameter_in_both_compiled_lanes.blade", "memfree/2262 (G829, G964)", true, "total = 677.5", "total = 67.75" ] do
         match corpusSrc ("memfree/" + file) with
         | None -> fail gap "corpus file not found"
         | Some src ->

@@ -1,0 +1,6 @@
+// TEST: A mask predicate that answers an array (rejects)
+// Gap G1140: the array's pointer was the answer, true at every cell.
+// ERROR: BL3001 @ 5:18
+// ERROR-CONTAINS: one Bool per cell
+let xs: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]
+let m = mask(xs, lambda(a) -> a > xs)

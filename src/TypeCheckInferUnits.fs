@@ -290,8 +290,18 @@ and private inferArithScalarAt (env: TypeEnv) (mode: BinOpMode) (op: BinOp) (tL:
             match openLambdaValue tL, openLambdaValue tR with
             | Some l, Some r when l <> r ->
                 let isOf (v: int) (p: int) = (env.Shared.Subst.Resolve (IRTInfer p) |> IR.stripUnits) = IRTInfer v
-                if env.LambdaParamVars |> List.exists (fun ps -> List.exists (isOf l) ps && List.exists (isOf r) ps) then
-                    env.Shared.LambdaRankLinks.Add(struct (l, r))
+                // (a projection stands for the parameter it is of: `real(a) * imag(b)`, G1115)
+                let rec ofParam (fuel: int) (ps: int list) (v: int) : int option =
+                    if List.exists (isOf v) ps then Some v
+                    elif fuel = 0 then None
+                    else
+                        env.Shared.Subst.ShapeSources v |> List.tryPick (fun s ->
+                            match env.Shared.Subst.Resolve (IRTInfer s) |> IR.stripUnits with
+                            | IRTInfer leaf when leaf <> v -> ofParam (fuel - 1) ps leaf
+                            | _ -> None)
+                env.LambdaParamVars
+                |> List.tryPick (fun ps -> Option.map2 (fun a b -> struct (a, b)) (ofParam 8 ps l) (ofParam 8 ps r))
+                |> Option.iter (fun (struct (a, b)) -> if a <> b then env.Shared.LambdaRankLinks.Add(struct (a, b)))
             | _ -> ())
         match openValueParam tL, openValueParam tR with
         | Some l, Some r when l <> r -> unify env.Shared.Subst (IRTInfer l) (IRTInfer r) |> ignore
@@ -1836,7 +1846,9 @@ and calledThroughValue (env: TypeEnv) (f: TypedExpr) (functions: FunctionValue l
 and argumentsMeet (env: TypeEnv) (f: TypedExpr) (given: UnitSig option list) : TypeResult<unit> =
     let written =
         match (stageFunction env f).Kind, env.Shared.Subst.Resolve f.Type with
-        | TExprLambda info, _ -> info.Params |> List.map (_.Type)
+        // (a parameter that shares its variable with another one's has the unit of its own cells: PinnedParamUnits)
+        | TExprLambda info, _ ->
+            info.Params |> List.map (fun p -> if env.Shared.PinnedParamUnits.ContainsKey p.VarId then IR.dropElemUnits (env.Shared.Subst.Resolve p.Type) else p.Type)
         | _, FuncElem (paramTys, _) -> paramTys
         | _ -> []
     List.zip (List.truncate given.Length written) (List.truncate written.Length given)

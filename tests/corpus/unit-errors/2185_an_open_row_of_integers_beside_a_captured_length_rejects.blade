@@ -1,0 +1,11 @@
+// TEST: Rows Of Integers Beside A Captured Length (rejects)
+// ERROR: BL3024
+// ERROR-CONTAINS: argument 1 makes it Float64<meter> while argument 2 makes it Int64
+// Gap G949: the outer row's cells keep their own type while it is open, and are judged once it is known: at the
+// call of td, whose product makes its two parameters one type, as `td(h, n)` of a length and an integer is.
+Unit meter
+type I = Idx<2>
+let a: Array<Float64<meter> like I> = [1.0, 2.0]
+let ints: Array<Int64 like I, I> = [[1, 2], [3, 4]]
+function td(x, y) = x * y
+let c = method_for(ints) <@> lambda(b) -> (method_for(zip(a, b)) <@> lambda(x, y) -> td(x, y) |> compute) |> compute

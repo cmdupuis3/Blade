@@ -352,6 +352,28 @@ and private intrinsicOperand (env: TypeEnv) (name: string) (resolvedArg: IRType)
         pureNumberOperand env $"{name}()" units tArg
         |> Result.map (fun t -> (IR.getUnits (env.Shared.Subst.Resolve t.Type), t))
 
+/// The type an elementwise projection (`abs`, `real`, `imag`, `arg`: projectionKind) gives of an operand that is still
+/// the open variable `vid`: what `kind` makes of the variable (Subst.ProjectionVar), so an array operand gives an array
+/// and the component width follows the instance. A `T^k` operand (k >= 1) is given its array shape first, so the
+/// projection is its ELEMENT's: an array-shaped projection minted later (a fold over the result) would carry a fresh
+/// element with no relation (D4). Only a SIGNATURE variable is shaped (a `T^k` parameter, or an array operation over one
+/// that keeps its type): a late-typed call result (`abs(lmean(v))`) is a scalar whose variable may carry an arity
+/// constraint it does not own, and shaping it would make that call's own scalars arrays (functions/198, G491).
+and private projectionOfOpen (env: TypeEnv) (tArg: TypedExpr) (name: string) (kind: DerivedKind) (vid: int) : TypeResult<IRType> =
+    let subst = env.Shared.Subst
+    let inSignature =
+        lazy (env.CurrentSignature |> List.exists (fun t -> (freeInferVars subst (subst.Resolve t)).Contains vid))
+    match subst.GetArityConstraint vid with
+    | Some k when k >= 1 && subst.IsPolymorphicId vid && inSignature.Value ->
+        requireArrayArgMinRank env tArg name k |> Result.map (fun arr ->
+            let elem =
+                match IR.stripUnits (subst.Resolve arr.ElemType) with
+                | IRTInfer eid -> subst.ProjectionVar (eid, kind)
+                | IRTScalar et -> IRTScalar (derivedElem kind et)
+                | _ -> arr.ElemType
+            mkArrayLike { arr with ElemType = elem })
+    | _ -> Ok (subst.ProjectionVar (vid, kind))
+
 // ---- abs(x): polymorphic numeric intrinsic ----
 // Deliberately NOT in mathIntrinsics (those are real-valued, typed
 // Float64, and carry derivative rules); abs preserves its operand's
@@ -375,34 +397,15 @@ and inferAbsCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv) (arg: E
             (match env.CurrentGenericObligations with
              | Some acc when env.Shared.Subst.IsPolymorphicId vid -> acc.Add(GONumericOperand (vid, "abs()", false))
              | _ -> ())
-            // abs of a complex is real: over a GENERIC operand the result is the operand's real counterpart (Subst.
-            // RealPartVar) -- the operand's type at a real instance, the component width at a complex one. A `T^k`
-            // operand (k >= 1) is given its array shape first, so the counterpart is its ELEMENT's: an array-shaped
-            // counterpart minted later (a fold over the result) would carry a fresh element with no relation (D4).
-            // Only a SIGNATURE variable is shaped (a `T^k` parameter, or an array operation over one that keeps its
-            // type): a late-typed call result (`abs(lmean(v))`) is a scalar whose variable may carry an arity constraint
-            // it does not own, and shaping it would make that call's own scalars arrays (functions/198, G491).
-            let inSignature =
-                env.CurrentSignature |> List.exists (fun t -> (freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve t)).Contains vid)
-            match env.Shared.Subst.GetArityConstraint vid with
-            | Some k when k >= 1 && inSignature && env.Shared.Subst.IsPolymorphicId vid ->
-                requireArrayArgMinRank env tArg "abs" k |> Result.map (fun arr ->
-                    let elemR =
-                        match IR.stripUnits (env.Shared.Subst.Resolve arr.ElemType) with
-                        | IRTInfer eid when env.Shared.Subst.IsPolymorphicId eid -> env.Shared.Subst.RealPartVar eid
-                        | IRTScalar ETComplex64 -> IRTScalar ETFloat32
-                        | IRTScalar ETComplex128 -> IRTScalar ETFloat64
-                        | _ -> arr.ElemType
-                    mkTyped (TExprUnaryOp (OpMath "abs", tArg)) (mkArrayLike { arr with ElemType = elemR }))
-            | _ ->
-            let resTy = if env.Shared.Subst.IsPolymorphicId vid then env.Shared.Subst.RealPartVar vid else tArg.Type
-            Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) resTy)
+            projectionOfOpen env tArg "abs" RealCounterpart vid
+            |> Result.map (mkTyped (TExprUnaryOp (OpMath "abs", tArg)))
         // The same operand with a unit on it (a quotient of two generic values): the unit stays, as below.
         | IRTUnitAnnotated (IRTInfer vid, u) when env.Shared.Subst.IsPolymorphicId vid ->
             env.CurrentGenericObligations |> Option.iter (fun acc -> acc.Add(GONumericOperand (vid, "abs()", false)))
             Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) (IRTUnitAnnotated (env.Shared.Subst.RealPartVar vid, u)))
         // ...as an open kernel value's does (`abs(r * w)`).
-        | OpenVar _ as t -> Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) t)
+        | IRTUnitAnnotated (IRTInfer vid, u) when u.Open ->
+            Ok (mkTyped (TExprUnaryOp (OpMath "abs", tArg)) (IRTUnitAnnotated (env.Shared.Subst.ProjectionVar (vid, RealCounterpart), u)))
         | IRTUnitAnnotated (IRTScalar (ETInt32 | ETInt64 | ETNat32 | ETNat64 | ETFloat32 | ETFloat64), _) as t ->
             // abs preserves the operand's unit annotation -- a unitful
             // scalar is a perfectly good abs operand.
@@ -495,14 +498,20 @@ and inferComplexPartCall ({ InferEntries.InferExpr = inferExpr }) (env: TypeEnv)
                     | Some u -> IRTUnitAnnotated (IRTScalar width, u)
                     | None -> IRTScalar width
                 mkTyped (TExprUnaryOp (op, tArg)) resTy)
-        | OpenVar _ ->
-            // Unresolved operand (unannotated kernel/lambda parameter):
-            // DEFER the complex requirement -- the apply-site unification
-            // binds the param to the iterated element type. Result is
-            // provisionally Float64 (the Complex128-operand answer); the
-            // kernel re-stamp corrects the Complex64 width (-> Float32
-            // components).
-            Ok (mkTyped (TExprUnaryOp (op, tArg)) (IRTScalar ETFloat64))
+        | OpenVar vid as t ->
+            // Unresolved operand (an unannotated parameter, of a kernel or of
+            // a function): DEFER the complex requirement -- the apply site
+            // or the call decides what the parameter is. The result is what
+            // the accessor makes of it (projectionOfOpen): its shape, a row's
+            // or a cell's, with each cell's component. A known REAL operand
+            // of a kernel stays the Float64 cell it has always been.
+            let u = match t with IRTUnitAnnotated (_, u) -> Some u | _ -> None
+            (match env.Shared.Subst.GetElemHint vid with
+             | Some h when litClassOf h < 2 && env.InLambdaBody && not (env.Shared.Subst.IsPolymorphicId vid) -> Ok (IRTScalar ETFloat64)
+             | _ -> projectionOfOpen env tArg name (if name = "arg" then ComplexAngle else ComplexPart) vid)
+            |> Result.map (fun ty ->
+                let ty = match u, ty with Some u, IRTInfer _ when name <> "arg" -> IRTUnitAnnotated (ty, u) | _ -> ty
+                mkTyped (TExprUnaryOp (op, tArg)) ty)
         | ArrayElem arr ->
             // COMPLEX array operand: lift elementwise, same synthesis and
             // same eagerness as the math-intrinsic arm above -- `real(Z)`
@@ -645,7 +654,15 @@ and inferComplexCtorCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Che
         match env.Shared.Subst.Resolve t.Type with
         | IRTScalar (ETFloat32 | ETFloat64 as et)
         | IRTUnitAnnotated (IRTScalar (ETFloat32 | ETFloat64 as et), _) -> Some et
+        // a part of a kernel's open cell, whose width is known (`complex(real(c), -imag(c))`, Subst.ProjectionVar)
+        | OpenVar v when not (env.Shared.Subst.ShapeSources v).IsEmpty ->
+            env.Shared.Subst.GetElemHint v |> Option.filter (fun et -> litClassOf et = 1)
         | _ -> None
+    // (such a part is one number here, and says so)
+    let fixedPart (t: TypedExpr) =
+        match env.Shared.Subst.Resolve t.Type, scalarFloat t with
+        | OpenVar v, Some et -> unify env.Shared.Subst (IRTInfer v) (IRTScalar et) |> ignore
+        | _ -> ()
     let inferred = inferExpr env reExpr, inferExpr env imExpr
     // (asked before the checks below pin an open part to a bare number)
     let unitsOpen =
@@ -660,6 +677,8 @@ and inferComplexCtorCall ({ InferEntries.InferExpr = inferExpr; InferEntries.Che
              | [ r; i ] ->
                  (match scalarFloat r, scalarFloat i with
                   | Some a, Some b when a = b ->
+                      fixedPart r
+                      fixedPart i
                       Some (node (if a = ETFloat32 then ETComplex64 else ETComplex128) r i)
                   | _ -> None)
              | _ -> None)

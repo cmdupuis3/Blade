@@ -310,6 +310,9 @@ type GenericObligation =
     /// T^1) -> Float64 = sqrt(total(row))`, G454): the callee computes in the instance's element, so the instance's
     /// element must be that one.
     | GOElemIs of var: int * element: ElemType
+    /// The body fixed what `real` or `imag` gives of a value of the variable's type at `element` (`-> Float64 =
+    /// real(z)`): the instance's own component must be it.
+    | GOComplexPart of var: int * element: ElemType
     /// `x ^ n` between values of two generic parameter variables -- the BASE
     /// `var` and the EXPONENT `exponent` -- which are NOT one variable: the
     /// exponent of `^` is polymorphic (formalism 2.4), and the power is typed
@@ -433,11 +436,11 @@ type UnitScheme = {
 /// body used as a `<@>` kernel -- is the first place the parameters' side of
 /// that is known.
 type CoIterObligation = {
-    /// Declared parameter positions (0-based) the co-iteration walks.
-    Positions: int list
-    /// Literal leading extents of its OTHER operands (arrays the body fixes).
+    /// The parameters' axes walked together: (declared position, axis), both 0-based.
+    Axes: (int * int) list
+    /// Literal extents of its OTHER operands there (arrays the body fixes).
     BodyExtents: int64 list
-    /// Leading index records of those other operands, for the NOMINAL half
+    /// Index records of those other operands, for the NOMINAL half
     /// (`TypeLower.indexNamesCoIterable`): a parameter zipped with a
     /// `DayIdx` array the body fixes refuses an `HourIdx` argument.
     BodyHeads: IRIndexType list
@@ -733,6 +736,8 @@ and SharedTables() =
     ///
     /// Keyed by binder id like MutParamPositions. Shared by reference.
     member val FuncCoIterObligations : System.Collections.Generic.Dictionary<IRId, CoIterObligation list> = System.Collections.Generic.Dictionary<IRId, CoIterObligation list>() with get
+    /// The functions whose body coIterReading could read whole: FuncCoIterObligations says all that they walk together.
+    member val FuncCoIterRead : System.Collections.Generic.HashSet<IRId> = System.Collections.Generic.HashSet<IRId>() with get
     /// Callee -> how a generic body treats its arguments' UNITS (UnitScheme):
     /// the unit of its result, and what must agree. A generic signature's return
     /// is DEDUCED, and a `T^1 -> T^0` pair shares ONE inference variable between
@@ -947,6 +952,19 @@ and SharedTables() =
     /// checked with the parameter typed as that array, so the body routes by
     /// the argument's concrete rank. Shared by reference.
     member val FuncRankGenericParams : System.Collections.Generic.Dictionary<IRId, Map<int, int>> = System.Collections.Generic.Dictionary<IRId, Map<int, int>>() with get
+    /// Function BINDER ID -> its parameters whose RANK the finished generic
+    /// body does not follow (G1119), each with the rank at which it does (0: a
+    /// scalar only). A map's kernel types `a * y` as its cell `a`, where a
+    /// captured `y: U` -- or `y: T^1` -- that is an array makes the cell an
+    /// array. A call handing such a parameter an array of another rank is the
+    /// call of an ARRAY INSTANCE (ArrowVariant) at its arrays. Written by
+    /// TypeCheckSupport.noteMixedRankParams. Shared by reference.
+    member val FuncMixedRankParams : System.Collections.Generic.Dictionary<IRId, Map<int, int>> = System.Collections.Generic.Dictionary<IRId, Map<int, int>>() with get
+    /// Function BINDER ID -> the pairs of its bare parameters an operator or a generic
+    /// call of the body joins outside a lambda (`a * y`, `m(a, y)`), whose result is
+    /// typed as one of them: a call handing the two values of different ranks is the
+    /// call of the instance at the values whole, as with FuncMixedRankParams (G1144).
+    member val FuncMixedRankPairs : System.Collections.Generic.Dictionary<IRId, (int * int) list> = System.Collections.Generic.Dictionary<IRId, (int * int) list>() with get
     /// CERTIFIED half of the typed equivariance lattice (FuncRepSpec below is
     /// the speculative half): per-function rep signatures for functions
     /// carrying an `__ml_equiv` conjunct (a source `where ml.equiv(G)` pin, or
@@ -1074,6 +1092,10 @@ and SharedTables() =
     /// 1.0, h)`, G769), and one that shares its variable with a parameter over cells
     /// with a unit (`lambda(x, y) -> f(x, y)` over meters and bare numbers, G945).
     member val PinnedParamUnits : System.Collections.Generic.Dictionary<IRId, UnitSig option> = System.Collections.Generic.Dictionary<IRId, UnitSig option>() with get
+    /// Cells still open when a kernel's parameter met them whose variable a cell WITH a unit fixed (`td(x, y)`, one type
+    /// for both, over meters and over the rows of an outer kernel): the open cell keeps its own type, whose unit is the
+    /// outer map's to give, and its number must become the recorded one (judged when no parameter is open, G949).
+    member val OpenCellElems : ResizeArray<int * ElemType * Blade.Ast.Span> = ResizeArray<int * ElemType * Blade.Ast.Span>() with get
     /// Open parameters of a one-value callee (an alias, a section, a lambda
     /// applied where written) a NUMERIC argument met without binding them
     /// (R10): a later Bool / String / struct argument is refused there instead
@@ -1810,6 +1832,9 @@ class IS implemented, and the dense result folds like any other array." op level
     | SubsetOutOfRange (lo, hi, dim, extent) ->
         let has = match extent with Some n -> $"dimension {dim} has the positions 0..{n}" | None -> "positions are counted from 0"
         $"subset: the range {lo}..{hi} is out of bounds: {has}, and a subset must satisfy 0 <= lo < hi <= the axis's length (`split(A, d, i)` is the subsets 0..i and i to the end)."
+    | StackJoinVirtual (op, arg, reversed) ->
+        if reversed then $"{op}: argument {arg} is a reversed range, which has no stored cells to copy. Write its values as an array: `method_for(range<I>) <@> lambda(i) -> n - 1 - Int64(i) |> compute` over an axis of n positions."
+        else $"{op}: argument {arg} is a range over more than one axis, whose positions are tuples and which has no stored cells to copy. Write the values themselves as an array: `method_for(range<I, J>) <@> lambda(i, j) -> ... |> compute`."
     | SubsetVirtual got -> $"subset: the array is a range ({got}), which has no stored cells to take. Write the smaller range itself: `subset(0..10, 0, 2..4)` is `2..4`."
     | RowMapCompactCell cell -> $"a map whose kernel returns a compact array (each cell {cell}) is not supported: a grouped compact output -- one packed pool per outer cell -- is not built in any lane. Return a DENSE cell instead -- end the callee with `decompact(h, 0)` (`let h = method_for(r, r) <@> ...; decompact(h, 0)`) -- or write the flat map over every axis (`method_for(range<G, P, P>) <@> lambda(g, a, b) -> prodsum(x(g, a), x(g, b))`), or fold or read each compact result inside the kernel instead of storing it per cell."
     // An empty context is `unify`'s own (Unify.unifyUnitContext): it cannot
@@ -2299,7 +2324,7 @@ let diagnosticOfCompileError (e: CompileError) : Blade.Diagnostics.Diagnostic =
             | DecompactDimRange _ | DecompactPlainAxis _ | DecompactLastSlotOnly _
             | TransposeAxisRange _ | TransposeAxesEqual _ | TransposeWithinGroup _
             | StackNeedsArrays _ | StackShapeMismatch _ | JoinNeedsArrays _
-            | JoinDimRange _ | JoinShapeMismatch _ | StackJoinCompactSlot _
+            | JoinDimRange _ | JoinShapeMismatch _ | StackJoinCompactSlot _ | StackJoinVirtual _
             | SubsetForm _ | SubsetBoundsNotStatic _ | SubsetDimRange _ | SubsetOutOfRange _ | SubsetVirtual _
             | RowMapCompactCell _ -> "BL4004"
             | ImmutableStaticAssign _ | MutParamNotArray _ | MutAssignRefused _

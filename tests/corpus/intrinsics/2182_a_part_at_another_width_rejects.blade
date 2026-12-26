@@ -1,0 +1,6 @@
+// TEST: A Row's Part Beside Another Width (rejects)
+// ERROR: BL3020
+// Gap G1115: the real part of a Complex64 is a Float32; beside a Float64 nothing converts.
+let w: Array<Complex64 like Idx<2>, Idx<2>> = [[complex(1.0, 2.0), complex(3.0, 4.0)], [complex(0.0, 1.0), complex(2.0, 0.5)]]
+let h: Float64 = 0.1
+let a = method_for(w) <@> lambda(r) -> reduce(real(r) * h, (+)) |> compute

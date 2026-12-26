@@ -439,8 +439,8 @@ let inferArrayLitType (builder: IRBuilder) (exprs: TypedExpr list) : IRArrayType
     // detected, produce a RaggedIdx-typed result instead of a rectangular one.
     //
     // Note: we only check at the immediate inner level. Deeper raggedness
-    // (rank-3+ with internal raggedness) is not yet supported; such literals
-    // will produce wrong-shape output but no compile error.
+    // (rank-3+ with internal raggedness) is not yet supported; the checker
+    // refuses such literals (TypeCheckInfer.inferArrayOfCells).
     let isRaggedAtSecondLevel =
         match exprs with
         | [] -> false
@@ -1622,6 +1622,14 @@ let matchCoverageWarnings (env: TypeEnv) (scrutineeTy: IRType) (scrutineeSpan: S
 
 // 10. Expression Type Inference (every Expr variant handled explicitly)
 
+/// The kind an elementwise projection of a complex value makes of its operand's type (`abs`, `real`, `imag`, `arg`).
+let internal projectionKind (op: UnaryOp) : DerivedKind option =
+    match op with
+    | OpMath "abs" -> Some RealCounterpart
+    | OpReal | OpImag -> Some ComplexPart
+    | OpArg -> Some ComplexAngle
+    | _ -> None
+
 /// Drive type inference for special forms (extents, mask, sort, intersect,
 /// union, group_keys, group_by) when the array argument is unresolved
 /// (typically an unannotated kernel parameter). Rejecting non-arrays on the
@@ -1640,10 +1648,37 @@ let matchCoverageWarnings (env: TypeEnv) (scrutineeTy: IRType) (scrutineeSpan: S
 /// DEFERRED: `decompact` is NOT switched over -- its demand is a
 /// compact-GROUP slot (Rank >= 2, non-SymNone), not a rank COUNT, and needs
 /// a symmetry-carrying synthesis.
-let requireArrayArgMinRank (env: TypeEnv) (tArr: TypedExpr) (opName: string) (minRank: int) : TypeResult<IRArrayType> =
+///
+/// A PROJECTION of a value that is still open (`real(r)`, `abs(r)`, an element
+/// cast of one) hands the demand to that value (Subst.ShapeSources): the row
+/// is what has a shape, and the projection's follows from it.
+let rec requireArrayArgMinRank (env: TypeEnv) (tArr: TypedExpr) (opName: string) (minRank: int) : TypeResult<IRArrayType> =
     let resolved = env.Shared.Subst.Resolve(tArr.Type)
+    let sources =
+        match resolved with
+        | OpenVar vid ->
+            env.Shared.Subst.ShapeSources vid
+            |> List.choose (fun s ->
+                match env.Shared.Subst.Resolve (IRTInfer s) with
+                | OpenVar leaf when leaf <> vid -> Some (IRTInfer leaf)
+                | ArrayElem _ as t -> Some t
+                | _ -> None)
+        | _ -> []
     match resolved with
     | ArrayElem arrTy -> Ok arrTy
+    | OpenVar _ when not sources.IsEmpty ->
+        sources
+        |> List.map (fun s -> requireArrayArgMinRank env { tArr with Type = s } opName minRank)
+        |> List.fold (fun acc r -> acc |> Result.bind (fun rows -> r |> Result.map (fun row -> rows @ [ row ]))) (Ok [])
+        |> Result.bind (fun rows ->
+            match env.Shared.Subst.Resolve tArr.Type with
+            | ArrayElem own ->
+                // two sources of one projection are rows of one shape
+                rows |> List.fold (fun acc row ->
+                    acc |> Result.bind (fun () ->
+                        unify env.Shared.Subst (mkArrayLike { row with ElemType = own.ElemType }) (mkArrayLike own))) (Ok ())
+                |> Result.map (fun () -> own)
+            | _ -> Error (IntrinsicBindArrayFailed opName))
     | OpenVar vid ->
         // RANK PIN. The caret on a `T^k` parameter is an EXACT rank claim,
         // but it lives in the SUBSTITUTION (`Subst.LookupOrCreateTypeVar`
@@ -1872,6 +1907,14 @@ let demandNamedLoopOperand (env: TypeEnv) (tArg: TypedExpr) (opName: string) : T
              | IRTScalar et ->
                  Error (BuiltinArgErr (sprintf "%s: operand `%s` is a scalar (%s), not an array -- a loop former iterates the cells of an array; there is nothing to iterate. Apply the kernel to the value directly, or iterate an array or a range (`0..n`, `range<I>`)" opName name (ppIRType (IRTScalar et))))
              | _ -> Ok ())
+    // A projection of an open value (`method_for(real(r))`): iterated, it is the row of that value (G1115).
+    | TExprUnaryOp (op, _) when (projectionKind op).IsSome ->
+        (match env.Shared.Subst.Resolve tArg.Type with
+         | OpenVar vid when env.InLambdaBody && not (env.Shared.Subst.IsPolymorphicId vid)
+                            && not (env.Shared.Subst.ShapeSources vid).IsEmpty ->
+             requireArrayArgMinRank env tArg opName 1 |> ignore
+             Ok ()
+         | _ -> Ok ())
     | _ -> Ok ()
 
 /// The array types a loop former iterates, one per operand: each operand is given the
@@ -2896,17 +2939,18 @@ let abstractVarConflictMessage (subst: Subst) (callee: string)
             + "output rank -- reshape one of them, or spell the iteration you want with "
             + "`method_for(...) <@> ...`."
         elif r1 >= 1 || r2 >= 1 then
-            "a scalar BROADCASTS across a rank-0 parameter list -- `f(A, 2.0)` iterates A and lifts the "
-            + "scalar, exactly as `atan2(A, 2.0)` does -- but a `T^k` parameter with k >= 1 is an ARRAY "
-            + "by declaration, so a scalar in that position is the wrong shape. Pass an array of the "
-            + "declared rank, drop the caret where the value is an element, or give that parameter its "
-            + "own concrete type (`b: Float64`)."
+            "a bare `T` takes its value whole, and a function held as one value (a name assigned again, a "
+            + "tuple's member) has one type for both parameters; a `T^k` parameter with k >= 1 is an ARRAY by "
+            + "declaration, so a scalar in that position is the wrong shape. Pass an array of the "
+            + "declared rank, drop the caret where the value is an element, give that parameter its "
+            + "own concrete type (`b: Float64`), or call the `function` by its name."
         else
             "the specialization is built from the FIRST argument's type, so a later argument that would "
             + "have to NARROW into it is refused -- widen the earlier argument, or cast at the call site."
-    $"arguments {firstPos + 1} and {conflictPos + 1} of {callee} disagree about the same abstract "
-    + $"parameter: the signature spells ONE type variable in both positions, and argument "
-    + $"{firstPos + 1} makes it {(ppIRType (subst.Resolve firstTy))} while argument {conflictPos + 1} "
+    // (`function td(x, y) = x * y` spells no variable: the product is what makes the two one, G949)
+    $"arguments {firstPos + 1} and {conflictPos + 1} of {callee} disagree about one type: the two parameters "
+    + $"have ONE type variable (the signature spells it in both positions, or the body computes with the two "
+    + $"together), and argument {firstPos + 1} makes it {(ppIRType (subst.Resolve firstTy))} while argument {conflictPos + 1} "
     + $"makes it {(ppIRType (subst.Resolve conflictTy))}. " + tail
 
 /// The unit a type carries, an array's being its element's; unitOpen included.
@@ -3794,7 +3838,12 @@ let internal operandMixElem (env: TypeEnv) (t: IRType) : (ElemType * bool) optio
               | IRTScalar et -> Some (et, true)
               | _ -> None)
          | _ -> None)
-    | IRTInfer v -> env.Shared.Subst.GetElemCast v |> Option.map (fun (_, tgt) -> (tgt, false))
+    | IRTInfer v ->
+        (match env.Shared.Subst.GetElemCast v, env.Shared.Subst.GetDerived v with
+         | Some (_, tgt), _ -> Some (tgt, false)
+         // `real(c)` and `imag(c)` where the kernel's cells are known, `arg(c)` anywhere (Subst.ProjectionVar)
+         | None, Some (_, (ComplexPart | ComplexAngle)) -> env.Shared.Subst.GetElemHint v |> Option.map (fun et -> (et, false))
+         | _ -> None)
     | _ -> None
 
 /// THE NUMBERS-ONLY RULE (formalism 2.4; the user's ruling of 2026-11-14:
@@ -4895,7 +4944,7 @@ let internal textLabelCastRefusal (env: TypeEnv) (name: string) (t: IRType) : Ty
 /// first; its second is read by the judgment itself).
 let internal genericObligationVar (ob: GenericObligation) : int =
     match ob with
-    | GOCast (v, _, _, _) | GOFractionalMath (v, _) | GOPromotion (v, _, _, _) | GOElemAgree (v, _, _) | GOElemMeets (v, _, _) | GOElemIs (v, _)
+    | GOCast (v, _, _, _) | GOFractionalMath (v, _) | GOPromotion (v, _, _, _) | GOElemAgree (v, _, _) | GOElemMeets (v, _, _) | GOElemIs (v, _) | GOComplexPart (v, _)
     | GOLiteralFit (v, _, _) | GOLiteralJoin (v, _)
     | GOBroadcastElem (v, _, _, _) | GOPowExponent (v, _) | GOPowBase (v, _) -> v
     | GONumericOperand (v, _, _) -> v
@@ -4965,11 +5014,7 @@ let internal judgeGenericObligationsCore (env: TypeEnv) (fname: string) (obligat
             match env.Shared.Subst.GetDerived r with
             | Some (s, kind) ->
                 rootOf s |> Option.filter (fun s -> s <> r) |> Option.bind instanceVia
-                |> Option.map (fun e ->
-                    match kind, e with
-                    | RealCounterpart, ETComplex64 -> ETFloat32
-                    | RealCounterpart, ETComplex128 -> ETFloat64
-                    | _ -> e)
+                |> Option.map (derivedElem kind)
             | None -> None
     // Two values whose elements arithmetic makes one type, `src` and `src2` at this call.
     let elementsMeet (src: ElemType) (src2: ElemType option) (opName: string) =
@@ -5169,6 +5214,12 @@ let internal judgeGenericObligationsCore (env: TypeEnv) (fname: string) (obligat
                  | _ ->
                      let srcS = ppIRType (IRTScalar src)
                      Some (InvalidCast ($"'{fname}' converts a value to its type variable ({head}(x): the instance's element type), which is defined for floating-point instances only -- Float32, Float64, Complex64, Complex128 -- and this call makes {head}'s element {srcS}. Convert the argument at the call: {fname}(Float64(xs)) (Float64(x) for a scalar).")))
+            | GOComplexPart (_, element) when derivedElem ComplexPart src = element -> None
+            | GOComplexPart (_, element) ->
+                let srcS, partS, want = ppIRType (IRTScalar src), ppIRType (IRTScalar (derivedElem ComplexPart src)), ppIRType (IRTScalar element)
+                Some (InvalidCast ($"'{fname}' uses the real or the imaginary part of its argument as a {want}, and this call makes "
+                                   + $"the argument {srcS}, whose parts are {partS}: Blade converts nothing implicitly. Convert the part "
+                                   + $"in the body, {want}(real(z)), or pass an argument of the other width."))
             | GOElemIs (_, element) when src = element -> None
             | GOElemIs (_, element) ->
                 let srcS = ppIRType (IRTScalar src)
@@ -5501,6 +5552,8 @@ let internal propagateGenericObligations (env: TypeEnv) (tFunc: TypedExpr)
                       | _ -> ())
                  | GOElemIs (v, e) ->
                      callerVar v |> Option.iter (fun c -> acc.Add(GOElemIs (c, e)))
+                 | GOComplexPart (v, e) ->
+                     callerVar v |> Option.iter (fun c -> acc.Add(GOComplexPart (c, e)))
                  | GOElemAgree (v, w, o) ->
                      // Each side is the caller's variable for it, or a type: what the call
                      // hands a parameter.
@@ -5983,6 +6036,10 @@ let internal notePinnedParamUnits (env: TypeEnv) (kernel: TypedExpr) (cells: IRT
             let isOpen = match p.Type with IRTInfer _ -> true | ArrayElem at -> at.ElemType.IsIRTInfer | _ -> false
             let own, units = carriedUnits env p.Type, carriedUnits env cell
             let isScalar (t: IRType) = (IR.stripUnits (number t)).IsIRTScalar
+            // (it shares its variable with a parameter over cells with a unit, and its own cells are open: so is their unit)
+            if isOpen && own.IsSome && units.IsNone && isScalar p.Type && (number cell).IsIRTInfer then
+                env.Shared.PinnedParamUnits[p.VarId] <- Some unitOpen
+            else
             // (An open unit is the caller's caller's to give: nothing is known here.)
             if isOpen && not (units |> Option.exists _.Open)
                && ((own.IsNone && units.IsSome) || (isScalar p.Type && isScalar cell)) then
@@ -6558,15 +6615,15 @@ let internal compoundMaskProvenanceClash (env: TypeEnv) (arrayTypes: IRArrayType
 
 let internal coIterVerdict (env: TypeEnv) (obs: CoIterObligation list)
                            (typeAt: int -> IRType option) : CoIterVerdict option =
-    let headAt (i: int) =
+    let recordAt (i: int, axis: int) =
         typeAt i |> Option.bind (fun t ->
             match env.Shared.Subst.Resolve t with
-            | ArrayElem aa -> List.tryHead aa.IndexTypes
+            | ArrayElem aa -> List.tryItem axis aa.IndexTypes
             | _ -> None)
     let extentVerdict (ob: CoIterObligation) =
         let known =
-            ob.Positions |> List.choose (fun i ->
-                headAt i |> Option.bind (fun h -> tryEvalIntIR h.Extent) |> Option.map (fun e -> (i, e)))
+            ob.Axes |> List.choose (fun (i, axis) ->
+                recordAt (i, axis) |> Option.bind (fun h -> tryEvalIntIR h.Extent) |> Option.map (fun e -> (i, e)))
         match known with
         | [] -> None
         | (i0, e0) :: rest ->
@@ -6578,7 +6635,7 @@ let internal coIterVerdict (env: TypeEnv) (obs: CoIterObligation list)
                 ob.BodyExtents |> List.tryFind (fun l -> l <> e0)
                 |> Option.map (fun l -> CoIterExtentBody (i0, e0, l))
     let nameVerdict (ob: CoIterObligation) =
-        let heads = ob.Positions |> List.choose (fun i -> headAt i |> Option.map (fun h -> (i, h)))
+        let heads = ob.Axes |> List.choose (fun (i, axis) -> recordAt (i, axis) |> Option.map (fun h -> (i, h)))
         // EVERY pair, not each against the first: an unnamed first argument
         // co-iterates with either name, which says nothing about the other two.
         let pairs =
@@ -8513,6 +8570,196 @@ let internal noteAxisSubscriptParams (env: TypeEnv) (funcVarId: IRId) (parms: Ty
     if labelled.Count > 0 then
         env.Shared.FuncAxisLabelParams[funcVarId] <- Set.ofSeq labelled
 
+/// Is a parameter's written type one cell (`T^0`)? An array is refused there.
+let private writtenCell (t: TypeExpr option) =
+    match t with
+    | Some (TyVar (_, Some 0)) -> true
+    | Some (TyAbstractArray (_, r, _)) -> (match r.Kind with ExprKind.ExprLit (LitInt 0L) -> true | _ -> false)
+    | _ -> false
+
+/// The letter of a bare type variable's spelling (`T`, `T<u>`), which takes a value of any rank.
+let internal bareLetterOf (t: TypeExpr) : string option =
+    match t with
+    | TyVar (n, None) | TyNamed (n, _) -> Some n
+    | _ -> None
+
+/// The bare letters under which an instance fixes parameters at two ranks, each with the
+/// element the array among them has (their one element type).
+let internal lettersOfTwoRanks (decl: FunctionDecl) (fixedTys: Map<int, IRType>) : Map<string, IRType> =
+    fixedTys |> Map.toList
+    |> List.choose (fun (i, t) ->
+        List.tryItem i decl.Params |> Option.bind _.Type |> Option.bind bareLetterOf |> Option.map (fun l -> (l, IR.stripUnits t)))
+    |> List.groupBy fst
+    |> List.choose (fun (letter, fixedHere) ->
+        let rank (t: IRType) = match t with ArrayElem at -> at.IndexTypes.Length | _ -> 0
+        let types = List.map snd fixedHere
+        if (types |> List.map rank |> List.distinct).Length < 2 then None
+        else types |> List.tryPick (fun t -> match t with ArrayElem at -> Some (letter, IR.stripUnits at.ElemType) | _ -> None))
+    |> Map.ofList
+
+/// The clause of an instance: a `comm` / `anticomm` group whose parameters the instance
+/// fixes at different ranks claims nothing of it -- their exchange is another call's
+/// instance --, so only the parameters of one rank stay together. The declaration's own
+/// check judged the claim as written.
+let internal instanceClause (decl: FunctionDecl) (fixedTys: Map<int, IRType>) : WhereClause option =
+    let rankOf (name: string) =
+        decl.Params |> List.tryFindIndex (fun p -> p.Name = name)
+        |> Option.bind (fun i -> Map.tryFind i fixedTys)
+        |> Option.map (fun t -> match IR.stripUnits t with ArrayElem at -> at.IndexTypes.Length | _ -> 0)
+    let ofOneRank (groups: string list list) =
+        groups |> List.collect (fun g ->
+            if (g |> List.choose rankOf |> List.distinct).Length < 2 then [ g ]
+            else g |> List.groupBy rankOf |> List.map snd |> List.filter (fun part -> part.Length > 1))
+    decl.WhereClause |> Option.map (fun w ->
+        { w with Commutativity = ofOneRank w.Commutativity; Antisymmetry = ofOneRank w.Antisymmetry })
+
+/// Record a finished declaration's FuncMixedRankParams (G1119). The generic body
+/// gives an operator over two open values ONE of their types, and a comparison of
+/// them a Bool; inside a lambda nothing re-types it at a call (instantiatedReturn
+/// re-types only what the declaration returns). So a parameter is recorded where
+///   * a lambda computes `v op p` or `p op v` with p a parameter of a bare variable's
+///     type, and the result has not p's type; or calls a generic function with p and
+///     another open value;
+///   * a lambda computes `v op p` with p of a written rank (`T^1`) and v open: p is an
+///     array at every call;
+///   * an operator outside a lambda meets p with an array of written rank k: right at
+///     rank k (the elementwise reading) and for a scalar;
+///   * a map hands its kernel the whole of an array of written rank;
+///   * the body hands p to a recorded parameter of another declaration.
+/// Two bare parameters that an operator or a generic call outside a lambda joins are
+/// recorded as a pair (FuncMixedRankPairs): right where the two have one rank.
+let internal noteMixedRankParams (env: TypeEnv) (funcVarId: IRId) (written: TypeExpr option list) (parms: (int * IRType) list) (body: TypedExpr) : unit =
+    let subst = env.Shared.Subst
+    env.Shared.FuncMixedRankParams.Remove funcVarId |> ignore
+    env.Shared.FuncMixedRankPairs.Remove funcVarId |> ignore
+    let resolved (t: IRType) =
+        match IR.stripUnits (subst.Resolve t) with
+        | IRTComputation inner -> IR.stripUnits (subst.Resolve inner)
+        | t -> t
+    // An open value of no known rank, or an array (its rank).
+    let openVar (t: IRType) =
+        match resolved t with
+        | IRTInfer v when (subst.GetArityConstraint v |> Option.forall (fun k -> k < 1))
+                          && (subst.GetRankLowerBound v |> Option.forall (fun k -> k < 1))
+                          && (subst.GetLiteralDefault v).IsNone -> Some v
+        | _ -> None
+    let rankOf (t: IRType) =
+        match resolved t with
+        | ArrayElem at -> Some at.IndexTypes.Length
+        | IRTInfer v ->
+            subst.GetArityConstraint v |> Option.orElse (subst.GetRankLowerBound v) |> Option.filter (fun k -> k >= 1)
+        | _ -> None
+    let parms = List.zip written parms |> List.filter (fst >> writtenCell >> not) |> List.map snd
+    let bare = parms |> List.choose (fun (i, t) -> openVar t |> Option.map (fun v -> (v, i)))
+    let bareAt (v: int) = bare |> List.filter (fst >> (=) v) |> List.map snd
+    let arrays = parms |> List.filter (fun (_, t) -> (rankOf t).IsSome && not (Set.isEmpty (freeInferVars subst t)))
+    if not (bare.IsEmpty && arrays.IsEmpty) then
+        let found = System.Collections.Generic.Dictionary<int, int>()
+        // (Two readings that need different ranks leave the scalar.)
+        let note (rank: int) (i: int) =
+            match found.TryGetValue i with
+            | true, k when k <> rank -> found[i] <- 0
+            | _ -> found[i] <- rank
+        let arraysOf (t: IRType) =
+            let vars = freeInferVars subst (subst.Resolve t)
+            arrays |> List.choose (fun (i, p) ->
+                if Set.isEmpty (Set.intersect vars (freeInferVars subst p)) then None else Some i)
+        let joined = System.Collections.Generic.HashSet<int * int>()
+        let join (a: int) (b: int) =
+            if a <> b then
+                for i in bareAt a do
+                    for j in bareAt b do joined.Add ((min i j, max i j)) |> ignore
+        let meets (inLambda: bool) (result: IRType) (l: IRType) (r: IRType) =
+            if inLambda then
+                // The operator's result follows the operand whose variable it has.
+                let follows (v: int) =
+                    match resolved result with
+                    | IRTInfer u -> u = v || (openVar l).IsNone || (openVar r).IsNone
+                    | _ -> false
+                for side in [ l; r ] do
+                    openVar side |> Option.iter (fun v -> if not (follows v) then bareAt v |> List.iter (note 0))
+                match openVar l, openVar r with
+                | Some a, None when (rankOf r).IsSome ->
+                    bareAt a |> List.iter (note 0)
+                    arraysOf r |> List.iter (note 0)
+                | None, Some b when (rankOf l).IsSome ->
+                    bareAt b |> List.iter (note 0)
+                    if resolved result <> resolved l then arraysOf l |> List.iter (note 0)
+                | _ -> ()
+            else
+                match openVar l, openVar r with
+                | Some a, Some b -> join a b
+                | Some a, None -> rankOf r |> Option.iter (fun k -> bareAt a |> List.iter (note k))
+                | None, Some b -> rankOf l |> Option.iter (fun k -> bareAt b |> List.iter (note k))
+                | _ -> ()
+        let rec walk (inLambda: bool) (e: TypedExpr) =
+            StackGuard.check "type checking" e.Span
+            (match e.Kind with
+             | TExprBinOp (Elementwise, _, l, r) -> meets inLambda e.Type l.Type r.Type
+             // A kernel parameter of its operand's whole rank iterates nothing: a demand of
+             // the body (`reduce(a * y, (+))`) gave it a rank y's is as good a reason for.
+             | TExprApply info ->
+                 Blade.Zonk.operandFeeds info |> Option.iter (List.iter (fun (a, ps, tags) ->
+                     match ps, tags with
+                     | [ p ], None when (rankOf p.Type).IsSome && rankOf p.Type = rankOf a.Type -> arraysOf a.Type |> List.iter (note 0)
+                     | _ -> ()))
+             | TExprFma (a, b, c) ->
+                 meets inLambda e.Type a.Type b.Type
+                 meets inLambda e.Type a.Type c.Type
+             | TExprApp (f, args) ->
+                 (match calleeDeclId env f with
+                  | Some fid when fid <> funcVarId ->
+                      (match env.Shared.FuncMixedRankParams.TryGetValue fid with
+                       | true, recorded ->
+                           for KeyValue (j, rank) in recorded do
+                               match List.tryItem j args with
+                               | Some a ->
+                                   (match openVar a.Type, rankOf a.Type with
+                                    | Some v, _ -> bareAt v |> List.iter (note rank)
+                                    | None, Some k when k <> rank -> arraysOf a.Type |> List.iter (note 0)
+                                    | _ -> ())
+                               | None -> ()
+                       | _ -> ())
+                      // Two parameters of the callee that are one variable, or a recorded pair,
+                      // handed values that may have two ranks.
+                      let calleeTys = match IR.stripUnits (subst.Resolve f.Type) with FuncElem (ps, _) -> ps | _ -> []
+                      let calleePairs = match env.Shared.FuncMixedRankPairs.TryGetValue fid with | true, ps -> ps | _ -> []
+                      let n = min calleeTys.Length args.Length
+                      for i in 0 .. n - 1 do
+                          for j in i + 1 .. n - 1 do
+                              let onePlace =
+                                  (match openVar calleeTys[i], openVar calleeTys[j] with
+                                   | Some a, Some b -> a = b || List.contains (i, j) calleePairs
+                                   | _ -> false)
+                              if onePlace then
+                                  let one (a: TypedExpr) (b: TypedExpr) =
+                                      match openVar a.Type, rankOf b.Type with
+                                      | Some v, Some _ ->
+                                          bareAt v |> List.iter (note 0)
+                                          arraysOf b.Type |> List.iter (note 0)
+                                      | Some v, None ->
+                                          (match openVar b.Type with
+                                           | None -> bareAt v |> List.iter (note 0)
+                                           | Some w when inLambda && w <> v -> bareAt v |> List.iter (note 0)
+                                           | Some w -> join v w)
+                                      | _ -> ()
+                                  one args[i] args[j]
+                                  one args[j] args[i]
+                      // A generic call's result is typed at the open arguments too.
+                      if (openVar e.Type).IsSome then
+                          let vars = args |> List.choose (fun a -> openVar a.Type) |> List.distinct
+                          if vars.Length > 1 then
+                              if inLambda then vars |> List.collect bareAt |> List.iter (note 0)
+                              else List.allPairs vars vars |> List.iter (fun (a, b) -> join a b)
+                  | _ -> ())
+             | _ -> ())
+            let inside = inLambda || e.Kind.IsTExprLambda
+            for c in typedExprChildren e do walk inside c
+        walk false body
+        if found.Count > 0 then
+            env.Shared.FuncMixedRankParams[funcVarId] <- found |> Seq.map (|KeyValue|) |> Map.ofSeq
+        if joined.Count > 0 then env.Shared.FuncMixedRankPairs[funcVarId] <- List.ofSeq joined
+
 /// The positions of `fid` a TUPLE argument decides: its width-only `Tuple<N>`
 /// parameters (with N), and those its body hands to such a parameter
 /// (SharedTables.FuncTupleInstanceParams, None).
@@ -10005,6 +10252,169 @@ let private tupleInstanceOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr 
          | _ -> None)
     | None -> None
 
+/// The types a call fixes in the instance of FuncMixedRankParams, and the ragged
+/// arrays it hands to generic parameters (G1080), or None when it needs no instance.
+/// Of a recorded parameter EVERY array argument is fixed, since the body computes on
+/// them together. Two bare parameters handed values of two ranks -- a number and an
+/// array at a pair the body joins (FuncMixedRankPairs), or at one variable, a letter
+/// written twice (`a: T, b: T`) or made one by the body -- are fixed with them: a bare
+/// parameter takes its value whole (formalism 5.1; the owner's ruling of 2026-12-25 on
+/// G1143). Two arrays of two ranks at one written letter stay refused. An argument still open keeps the generic declaration; the
+/// module-end pass (retargetArrowCalls) asks again.
+let private wholeArrayInstanceOf (env: TypeEnv) (tFunc: TypedExpr) (fid: IRId) (tArgs: TypedExpr list) : (IRId * Map<int, IRType>) option =
+    let subst = env.Shared.Subst
+    let paramTys = match IR.stripUnits (subst.Resolve tFunc.Type) with FuncElem (ps, _) -> ps | _ -> []
+    match env.Shared.ArrowDeclSources.TryGetValue fid with
+    | true, (srcDecl, _, baseFixed, _) when srcDecl.Params.Length >= tArgs.Length && paramTys.Length >= tArgs.Length ->
+        let written (i: int) =
+            match srcDecl.Params[i].Type with
+            | Some (TyVar (n, _)) | Some (TyNamed (n, _)) | Some (TyAbstractArray ((TyVar (n, _) | TyNamed (n, _)), _, _)) -> Some n
+            | _ -> None
+        let arrays =
+            tArgs |> List.indexed |> List.choose (fun (i, a) ->
+                match IR.stripUnits (subst.Resolve a.Type) with
+                | ArrayElem at when not (baseFixed.ContainsKey i) && not (writtenCell srcDecl.Params[i].Type) -> Some (i, at)
+                | _ -> None)
+        let mixed =
+            match env.Shared.FuncMixedRankParams.TryGetValue fid with
+            | true, recorded ->
+                arrays |> List.exists (fun (i, at) -> recorded |> Map.tryFind i |> Option.exists (fun k -> k <> at.IndexTypes.Length))
+            | _ -> false
+        // (0: one number, a literal one included; None: not known, or no number.)
+        let cellOfSignature (v: int) =
+            env.CurrentSignature |> List.exists (fun t ->
+                match IR.stripUnits (subst.Resolve t) with
+                | ArrayElem at -> IR.stripUnits (subst.Resolve at.ElemType) = IRTInfer v
+                | _ -> false)
+        let rankAt (i: int) =
+            match IR.stripUnits (subst.Resolve tArgs[i].Type) with
+            | ArrayElem at -> Some at.IndexTypes.Length
+            | IRTScalar _ -> Some 0
+            | IRTIdxTagged (inner, _) when (IR.stripUnits (subst.Resolve inner)).IsIRTScalar -> Some 0
+            | IRTInfer v when (subst.GetLiteralDefault v).IsSome || subst.IsCellVariable v || cellOfSignature v -> Some 0
+            | IRTInfer v -> subst.GetArityConstraint v |> Option.filter (fun k -> k >= 1)
+            | _ -> None
+        // A parameter of a bare variable's type, and the variable.
+        let bareVar (i: int) =
+            if baseFixed.ContainsKey i || (writtenCell srcDecl.Params[i].Type && rankAt i <> Some 0) then None
+            else
+                match IR.stripUnits (subst.Resolve paramTys[i]) with
+                | IRTInfer v when subst.GetArityConstraint v |> Option.forall (fun k -> k < 1) -> Some v
+                | _ -> None
+        let twoRanks (i: int) (j: int) =
+            match rankAt i, rankAt j with
+            | Some a, Some b -> a <> b && min a b = 0
+            | _ -> false
+        // The width a literal, or an array literal of them, has so far.
+        let rec literalCells (e: TypedExpr) : ElemType option =
+            match e.Kind with
+            | TExprArrayLit (cells, _) ->
+                (match cells |> List.map literalCells with
+                 | first :: rest when rest |> List.forall ((=) first) -> first
+                 | _ -> None)
+            | _ -> literalOnlyElem subst e
+        // Values at one variable have one element type: where the two known ones differ the
+        // call is refused at the argument (firstAbstractVarConflict), a literal's class told
+        // by its spelling.
+        let elementsMeet (i: int) (j: int) =
+            let element (t: IRType) =
+                let of' (t: IRType) =
+                    match IR.stripUnits (subst.Resolve t) with
+                    | IRTScalar et -> Some (et, false)
+                    | IRTInfer v -> subst.GetLiteralDefault v |> Option.map (fun et -> (et, true))
+                    | _ -> None
+                match IR.stripUnits (subst.Resolve t) with
+                | ArrayElem at -> of' at.ElemType
+                | t -> of' t
+            let literal (i: int) = (literalCells tArgs[i]).IsSome
+            match element tArgs[i].Type, element tArgs[j].Type with
+            | Some (a, la), Some (b, lb) when bareVar i = bareVar j ->
+                a = b || ((la || lb || literal i || literal j) && litClassOf a = litClassOf b)
+            | _ -> true
+        let joinedArgs =
+            let positions = [ 0 .. tArgs.Length - 1 ]
+            let recorded = match env.Shared.FuncMixedRankPairs.TryGetValue fid with | true, ps -> ps | _ -> []
+            let onePlace (i: int) (j: int) =
+                i < j && (bareVar i).IsSome && (bareVar i = bareVar j || List.contains (i, j) recorded)
+            List.allPairs positions positions
+            |> List.filter (fun (i, j) -> onePlace i j && twoRanks i j && elementsMeet i j)
+            |> List.collect (fun (i, _) ->
+                // (with every parameter of the same variable: one letter's are fixed together)
+                let v = bareVar i
+                positions |> List.filter (fun k ->
+                    k = i || bareVar k = v || List.contains (min i k, max i k) recorded))
+            |> List.distinct
+        // (A grouped array is no argument at all: the back end's BL7004.)
+        let ragged (at: IRArrayType) =
+            at.IndexTypes |> List.exists (fun ix -> isRaggedRowKind ix.IxKind)
+            && not (at.IndexTypes |> List.exists (fun ix -> ix.IxKind = IxKGroupMember || ix.IxKind = IxKGroupOuter))
+        // A generic parameter that takes the array's rank: an instance changes no rank
+        // the generic declaration asks for (a dense array of that rank is refused too).
+        let takes (i: int) (rank: int) =
+            (srcDecl.Params[i].Type.IsNone || (written i).IsSome)
+            && (match IR.stripUnits (subst.Resolve paramTys[i]) with
+                | ArrayElem p -> p.IndexTypes.Length = rank
+                | IRTInfer v -> subst.GetArityConstraint v |> Option.forall ((=) rank)
+                | _ -> false)
+        // One letter at one rank is one type here, and rows of their own lengths are no
+        // rectangle's: a ragged array beside a dense one at it is refused.
+        arrays |> List.iter (fun (i, at) ->
+            if ragged at && takes i at.IndexTypes.Length then
+                match arrays |> List.tryFind (fun (j, bt) -> not (ragged bt) && bt.IndexTypes.Length = at.IndexTypes.Length
+                                                             && subst.Resolve paramTys[j] = subst.Resolve paramTys[i]) with
+                | Some (j, _) ->
+                    if tArgs[j].Span.StartLine > 0 then setCurrentExprSpan tArgs[j].Span
+                    raise (TypeErrorRaised (TypeMismatchErr $"arguments {i + 1} and {j + 1} of '{srcDecl.Name}' are of one declared type, and argument {i + 1} has rows of their own lengths (a ragged array) where argument {j + 1} is a rectangle: declare the two parameters with different letters (`r: T^2, s: U^2`)", None))
+                | None -> ())
+        let wanted =
+            if mixed || not joinedArgs.IsEmpty then List.map fst arrays @ joinedArgs |> List.distinct
+            else arrays |> List.filter (fun (i, at) -> ragged at && takes i at.IndexTypes.Length) |> List.map fst
+        if wanted.IsEmpty then None
+        else
+            // A literal takes the width of an argument of the same letter or variable,
+            // else its default: the instance is checked at a settled type.
+            let related (i: int) (j: int) =
+                i <> j
+                && ((written i).IsSome && written i = written j
+                    || not (Set.isEmpty (Set.intersect (freeInferVars subst (subst.Resolve paramTys[i])) (freeInferVars subst (subst.Resolve paramTys[j])))))
+            let widthOf (t: IRType) =
+                let scalarOf (t: IRType) = match IR.stripUnits (subst.Resolve t) with IRTScalar et -> Some et | _ -> None
+                match IR.stripUnits (subst.Resolve t) with
+                | ArrayElem at -> scalarOf at.ElemType
+                | t -> scalarOf t
+            for i in wanted do
+                for v in freeInferVars subst (subst.Resolve tArgs[i].Type) do
+                    match subst.GetLiteralDefault v with
+                    | Some width ->
+                        let settled =
+                            [ 0 .. tArgs.Length - 1 ] |> List.tryPick (fun j -> if related i j then widthOf tArgs[j].Type else None)
+                        (match settled with
+                         | Some et when litClassOf et = litClassOf width -> unify subst (IRTInfer v) (IRTScalar et)
+                         | _ -> unify subst (IRTInfer v) (IRTScalar width))
+                        |> ignore
+                    | None -> ()
+            // (An array literal's cells are typed at their default already: beside a related
+            // argument the parameter takes that one's width, which the literal then meets.)
+            let fixedTys =
+                wanted |> List.map (fun i ->
+                    let t = subst.Resolve tArgs[i].Type
+                    match t, literalCells tArgs[i] with
+                    | ArrayElem at, Some width ->
+                        let settled =
+                            [ 0 .. tArgs.Length - 1 ] |> List.tryPick (fun j ->
+                                if related i j && (literalCells tArgs[j]).IsNone then widthOf tArgs[j].Type else None)
+                        (match settled with
+                         | Some et when litClassOf et = litClassOf width -> (i, mkArrayLike { at with ElemType = IRTScalar et })
+                         | _ -> (i, t))
+                    | _ -> (i, t))
+            // (A joined argument over the enclosing declaration's own element is as settled as
+            // it will be: the instance is generic in it, checkArrowVariant.)
+            let settled (t: IRType) =
+                freeInferVars subst t |> Set.forall (fun v -> not joinedArgs.IsEmpty && subst.IsPolymorphicId v)
+            if fixedTys |> List.exists (fun (_, t) -> not (settled t)) then None
+            else Some (fid, Map.ofList fixedTys)
+    | _ -> None
+
 /// The rank instance a call is the call of, if any (dispatchAppOrIndex, attempt 7).
 let private rankInstanceOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list) =
     match calleeDeclId env tFunc with
@@ -10020,8 +10430,8 @@ let private rankInstanceOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr l
                                              && Set.isEmpty (freeInferVars env.Shared.Subst t) -> Some (i, t)
                          | _ -> None
                      else None)
-             if arrays.IsEmpty then None else Some (fid, Map.ofList arrays)
-         | _ -> None)
+             if arrays.IsEmpty then wholeArrayInstanceOf env tFunc fid tArgs else Some (fid, Map.ofList arrays)
+         | _ -> wholeArrayInstanceOf env tFunc fid tArgs)
     | _ -> None
 
 // POINT THE CARET AT THE ARGUMENT THE MESSAGE NAMES. `currentExprSpan`
@@ -10404,6 +10814,386 @@ let private extentClashOf (env: TypeEnv) (paramTys: IRType list) (tArgs: TypedEx
         staticExtentClash env.Shared.Subst pTy arg.Type
         |> Option.map (fun (d, pe, ae) -> (i, d, pe, ae)))
 
+/// Where one axis of a value in a callable's body comes from (coIterReading).
+type private AxisOrigin =
+    /// It is one of these axes of the callable's parameters: (position, axis).
+    | OfParams of (int * int) list
+    /// It is this axis, whatever the parameters are.
+    | OfAxis of IRIndexType
+    /// The value has no such axis (a scalar, or an axis past its rank).
+    | NoAxis
+    /// The body does not say in a form this reads.
+    | Unread
+
+/// THE CO-ITERATIONS a body performs over its own PARAMETERS, axis by axis: what must agree where the parameters'
+/// arrays are known, a call or a kernel's application (`coIterVerdict`). `T^1` is a rank and an element type (formalism
+/// 5.1): two arrays of different lengths or over differently named axes may both be passed, and it is walking them
+/// TOGETHER that needs them to agree -- in the body, where nothing is known of either yet.
+///
+/// What walks two arrays together: a zip, an elementwise operator (still an operator node while its operands are open),
+/// and a call of a function that walks its own parameters so. An operand is traced to the parameter's axis it runs over
+/// through lets, elementwise maps, subscripts, a kernel's own row parameters and the body of a called function.
+///
+/// Each entry holds the axes walked plus the literal extents and NAMED records of the other operands. One needs a
+/// parameter (nothing else defers to the call site) and something to disagree with, so `a * a` records nothing.
+///
+/// The second answer: could every place that may walk two parameters together be read? Where not (a function-valued
+/// callee, a pipeline of loops, `a <|> b`), a call that brings two names to one type variable stays refused (BL3001).
+let rec private coIterReading (env: TypeEnv) (depth: int) (paramIds: IRId list) (body: TypedExpr) : CoIterObligation list * bool =
+    let subst = env.Shared.Subst
+    let positionOf (vid: IRId) = List.tryFindIndex ((=) vid) paramIds
+    let axisOf, standsFor = coIterReader env depth (fun vid -> positionOf vid |> Option.map (fun k -> fun axis -> OfParams [ (k, axis) ])) body
+    let complete = ref true
+    let found = ResizeArray<CoIterObligation>()
+    let topRank = 6
+    let rankOf (e: TypedExpr) = writtenOrOpenRank subst e.Type |> Option.defaultValue topRank
+    // The parameters a node reads, through its lets.
+    let reached = System.Collections.Generic.Dictionary<TypedExpr, Set<int>>(HashIdentity.Reference)
+    let rec reach (e: TypedExpr) : Set<int> =
+        // TAILCALLS-OFF: recurses over one expression; guarded by StackGuard.
+        StackGuard.check "type checking" e.Span
+        match reached.TryGetValue e with
+        | true, r -> r
+        | _ ->
+            reached[e] <- Set.empty
+            let r =
+                match e.Kind with
+                | TExprVar (_, vid, _) ->
+                    (match positionOf vid with
+                     | Some k -> Set.singleton k
+                     | None -> standsFor vid |> List.map reach |> Set.unionMany)
+                | _ -> typedExprChildren e |> List.map reach |> Set.unionMany
+            reached[e] <- r
+            r
+    let several (es: TypedExpr list) = (es |> List.map reach |> Set.unionMany).Count > 1
+    let ofOrigins (origins: AxisOrigin list) =
+        let axes = origins |> List.collect (function OfParams ps -> ps | _ -> []) |> List.distinct |> List.sort
+        let others = origins |> List.choose (function OfAxis ix -> Some ix | _ -> None)
+        (axes, others)
+    let record (axes: (int * int) list) (lits: int64 list) (named: IRIndexType list) =
+        let lits = List.distinct lits
+        let named = named |> List.distinctBy (fun ix -> ix.Tag, ix.IxKind)
+        if not axes.IsEmpty && axes.Length + lits.Length + named.Length > 1 then
+            found.Add { Axes = axes; BodyExtents = lits; BodyHeads = named }
+    let literals (ixs: IRIndexType list) = ixs |> List.choose (fun ix -> tryEvalIntIR ix.Extent)
+    let named (ixs: IRIndexType list) = ixs |> List.filter _.Tag.IsSome
+    /// Operands walked together over their first `rank` axes.
+    let together (operands: TypedExpr list) (rank: int) =
+        for axis in 0 .. rank - 1 do
+            let origins = operands |> List.map (fun o -> axisOf o axis)
+            // (a scalar beside an array is spread over it)
+            let walked = origins |> List.filter (fun o -> not o.IsNoAxis)
+            if walked.Length > 1 then
+                let (axes, others) = ofOrigins walked
+                record axes (literals others) (named others)
+                if walked |> List.exists _.IsUnread && several operands then complete.Value <- false
+    let boundByFirstOperand (shared: IRIndexType list) (types: IRArrayType list) =
+        // The obligation is "the walk takes its records from OPERAND 1". That is true of a zip, where
+        // `zipSharedRecords` returns operand 1's OWN head record -- and false of `for (A, B) in range<I>`, which
+        // shares the RANGE's: a 6-array passed there is walked 3 wide and merely has its tail ignored. Both shapes
+        // build the same node, so tell them apart by whether the shared head IS operand 1's head.
+        match shared, types with
+        | s :: _, at0 :: _ -> (match at0.IndexTypes with h0 :: _ -> h0.Id = s.Id | [] -> false)
+        | _ -> false
+    let seen = System.Collections.Generic.HashSet<TypedExpr>(HashIdentity.Reference)
+    let rec walk (e: TypedExpr) =
+        // TAILCALLS-OFF: recurses over one expression; guarded by StackGuard.
+        StackGuard.check "type checking" e.Span
+        if seen.Add e then
+            // (a pipeline, or a kernel that is no lambda here: what it does with its operands is not read)
+            (match e.Kind with
+             | TExprApply ai when (ai.IsComposeApply || not (ai.Kernel.Kind.IsTExprSection || (kernelLambda standsFor ai.Kernel).IsSome)) && several ai.Arrays ->
+                 complete.Value <- false
+             | _ -> ())
+            (match e.Kind with
+             | TExprBinOp (Elementwise, op, l, r) when walksTogether op -> together [ l; r ] (min (rankOf l) (rankOf r))
+             // (what a kernel takes as a row is not walked; a loop without its kernel walks one axis at least)
+             | TExprMethodFor { Arrays = arrays; ArrayTypes = types; SharedIndexTypes = (_ :: _ as shared) }
+                     when arrays.Length >= 2 && arrays.Length = types.Length && boundByFirstOperand shared types ->
+                 together arrays 1
+             | TExprApply ai when ai.Arrays.Length >= 2 && ai.Arrays.Length = ai.ArrayTypes.Length && boundByFirstOperand ai.SharedIndexTypes ai.ArrayTypes ->
+                 together ai.Arrays (sharedWalk ai)
+             // A call: what the callee walks together, by the arguments that stand there. One whose type is already
+             // concrete discharges into a literal / named record the others must match.
+             | TExprApp (f, passed) when not (isArrayHead subst f) ->
+                 let known =
+                     match f.Kind with
+                     // (a lambda of this body is read where it stands, its parameters being its calls' arguments)
+                     | _ when (kernelLambda standsFor f).IsSome -> true
+                     | _ ->
+                         match calleeDeclId env f with
+                         | None -> false
+                         | Some fid ->
+                             (match env.Shared.FuncCoIterObligations.TryGetValue fid with
+                              | true, obs ->
+                                  for ob in obs do
+                                      let origins =
+                                          ob.Axes |> List.choose (fun (k, axis) -> List.tryItem k passed |> Option.map (fun a -> axisOf a axis))
+                                          |> List.filter (fun o -> not o.IsNoAxis)
+                                      let (axes, others) = ofOrigins origins
+                                      record axes (ob.BodyExtents @ literals others) (ob.BodyHeads @ named others)
+                                      if origins |> List.exists _.IsUnread && several passed then complete.Value <- false
+                              | _ -> ())
+                             env.Shared.FuncCoIterRead.Contains fid
+                 if not known && several passed then complete.Value <- false
+             // (none of these walks two arrays together, or it may at any two names where it is written)
+             | TExprIf _ | TExprMatch _ | TExprArrayLit _ | TExprAssign _ | TExprBlock _
+             | TExprMethodFor _ | TExprApply _ | TExprBinOp _ | TExprApp _ | TExprTuple _ | TExprLet _ | TExprSequence _
+             | TExprLambda _ | TExprIndex _ | TExprTupleIndex _ | TExprProdSum _ | TExprGram _ | TExprGramApply _ | TExprMatmul _
+             | TExprSolve _ | TExprLuSolve _ | TExprStack _ | TExprJoin _ | TExprReduce _ | TExprFusion _ | TExprParallel _
+             | TExprStruct _ | TExprComplexLit _ | TExprFma _ -> ()
+             | _ -> (match typedExprChildren e with
+                     | [] | [ _ ] -> ()
+                     | children -> if several children then complete.Value <- false))
+            typedExprChildren e |> List.iter walk
+    walk body
+    (found |> List.ofSeq |> List.distinct, complete.Value)
+
+/// How many shared axes a co-iterating application walks: those its kernel does not take as a row.
+and private sharedWalk (ai: TypedApplyInfo) : int =
+    ai.SharedIndexTypes.Length - (if ai.KernelInputRanks.IsEmpty then 0 else List.max ai.KernelInputRanks)
+
+/// Does the elementwise operator walk two arrays together (the elementwise arm of inferBinOp)?
+and private walksTogether (op: BinOp) : bool =
+    match op with
+    | OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret | OpMath2 _
+    | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpAnd | OpOr -> true
+    | _ -> false
+
+/// The rank a type has or was written with, an open cell's 0 among them.
+and private writtenOrOpenRank (subst: Subst) (t: IRType) : int option =
+    match IR.stripUnits (subst.Resolve t) with
+    | ArrayElem at -> Some at.IndexTypes.Length
+    | IRTInfer v ->
+        subst.GetArityConstraint v
+        |> Option.orElseWith (fun () ->
+            match subst.GetDerived v with
+            | Some (_, (ElementOf | CellOf)) -> Some 0
+            | _ -> if subst.IsScalarPinned v || (subst.GetLiteralDefault v).IsSome then Some 0 else None)
+    | _ -> Some 0
+
+and private isArrayHead (subst: Subst) (f: TypedExpr) : bool =
+    match IR.stripUnits (subst.Resolve f.Type) with
+    | ArrayElem _ -> true
+    | IRTInfer v -> (subst.GetArityConstraint v).IsSome
+    | _ -> false
+
+/// The lambda a kernel or a callee is, written there or bound to a name of the body.
+and private kernelLambda (standsFor: IRId -> TypedExpr list) (k: TypedExpr) : TypedLambdaInfo option =
+    match k.Kind with
+    | TExprLambda li -> Some li
+    | TExprReynolds (inner, _) -> kernelLambda standsFor inner
+    | TExprVar (_, vid, _) -> (match standsFor vid with [ { Kind = TExprLambda li } ] -> Some li | _ -> None)
+    | _ -> None
+
+/// The reader of one body: where each axis of a value in it comes from, `outer` answering for the variables it is
+/// given; and the values a variable the body binds stands for.
+and private coIterReader (env: TypeEnv) (depth: int) (outer: IRId -> (int -> AxisOrigin) option) (body: TypedExpr)
+                         : (TypedExpr -> int -> AxisOrigin) * (IRId -> TypedExpr list) =
+    let subst = env.Shared.Subst
+    let lets = System.Collections.Generic.Dictionary<IRId, TypedExpr>()
+    let assigned = System.Collections.Generic.HashSet<IRId>()
+    // A lambda's parameter: each operand it is a row of (a call's argument, whole), and how many of its axes the loop
+    // takes, None where that is not known.
+    let rows = System.Collections.Generic.Dictionary<IRId, (TypedExpr * int option) list>()
+    let cells = System.Collections.Generic.HashSet<IRId>()
+    let standsFor (vid: IRId) =
+        match lets.TryGetValue vid, rows.TryGetValue vid with
+        | (true, v), _ -> [ v ]
+        | _, (true, rs) -> rs |> List.map fst
+        | _ -> []
+    let addRow (p: TypedParam) (operand: TypedExpr) (taken: int option) =
+        let before = match rows.TryGetValue p.VarId with | true, rs -> rs | _ -> []
+        rows[p.VarId] <- (operand, taken) :: before
+    let visited = System.Collections.Generic.HashSet<TypedExpr>(HashIdentity.Reference)
+    let rec collect (e: TypedExpr) =
+        // TAILCALLS-OFF: recurses over one expression; guarded by StackGuard.
+        StackGuard.check "type checking" e.Span
+        if visited.Add e then
+            (match e.Kind with
+             | TExprLet (_, vid, v, _) -> lets[vid] <- v
+             | TExprAssign ({ Kind = TExprVar (_, vid, _) }, _) -> assigned.Add vid |> ignore
+             | TExprBlock (stmts, _) ->
+                 let rec noteStmt (s: TypedStmt) =
+                     match s with
+                     | TStmtLet b when List.isEmpty b.SubBindings -> lets[b.VarId] <- b.Value
+                     | TStmtAssign ({ Kind = TExprVar (_, vid, _) }, _) -> assigned.Add vid |> ignore
+                     | TStmtForIn (_, _, _, _, inner) -> inner |> List.iter noteStmt
+                     | _ -> ()
+                 stmts |> List.iter noteStmt
+             | TExprApply ai when not ai.IsComposeApply ->
+                 kernelLambda standsFor ai.Kernel |> Option.iter (fun li ->
+                     List.zip (List.truncate ai.Arrays.Length li.Params) (List.truncate li.Params.Length ai.Arrays)
+                     |> List.iteri (fun i (p, a) ->
+                         let taken =
+                             match List.tryItem i ai.ArrayTypes, List.tryItem i ai.KernelInputRanks with
+                             | Some at, Some k when li.Params.Length = ai.Arrays.Length && at.IndexTypes |> List.forall (fun ix -> ix.Rank = 1) ->
+                                 Some (at.IndexTypes.Length - k)
+                             | _ -> None
+                         addRow p a taken))
+             | TExprReduce (_, k, _) | TExprMask (_, k) | TExprSort (_, k) ->
+                 kernelLambda standsFor k |> Option.iter (fun li -> for p in li.Params do cells.Add p.VarId |> ignore)
+             | TExprApp (f, passed) ->
+                 kernelLambda standsFor f |> Option.iter (fun li ->
+                     if li.Params.Length = passed.Length then List.iter2 (fun p a -> addRow p a (Some 0)) li.Params passed)
+             | _ -> ())
+            typedExprChildren e |> List.iter collect
+    collect body
+    let byType (e: TypedExpr) (axis: int) =
+        match IR.stripUnits (subst.Resolve e.Type) with
+        | ArrayElem at ->
+            (match List.tryItem axis at.IndexTypes with
+             | None -> NoAxis
+             | Some ix when ix.Tag.IsSome || ix.IxKind <> IxKPlain || (tryEvalIntIR ix.Extent).IsSome -> OfAxis ix
+             | Some _ -> Unread)
+        | _ -> if writtenOrOpenRank subst e.Type = Some 0 then NoAxis else Unread
+    let merge (origins: AxisOrigin list) =
+        if origins |> List.exists _.IsUnread then Unread
+        else
+            match origins |> List.collect (function OfParams ps -> ps | _ -> []) |> List.distinct with
+            | [] -> origins |> List.tryFind _.IsOfAxis |> Option.defaultValue NoAxis
+            | ps -> OfParams ps
+    let callees = System.Collections.Generic.Dictionary<TypedExpr, TypedExpr -> int -> AxisOrigin>(HashIdentity.Reference)
+    let memo = System.Collections.Generic.Dictionary<TypedExpr, Map<int, AxisOrigin>>(HashIdentity.Reference)
+    let rec axisOf (e: TypedExpr) (axis: int) : AxisOrigin =
+        // TAILCALLS-OFF: recurses over one expression; guarded by StackGuard.
+        StackGuard.check "type checking" e.Span
+        let known = match memo.TryGetValue e with | true, m -> m | _ -> Map.empty
+        match Map.tryFind axis known with
+        | Some o -> o
+        | None ->
+            memo[e] <- Map.add axis Unread known
+            let origin = read e axis
+            memo[e] <- Map.add axis origin memo[e]
+            origin
+    and read (e: TypedExpr) (axis: int) : AxisOrigin =
+        let isScalar (x: TypedExpr) = writtenOrOpenRank subst x.Type |> Option.forall ((=) 0)
+        match e.Kind with
+        | TExprLit _ -> NoAxis
+        | TExprVar (_, vid, _) ->
+            (match outer vid with
+             | Some at -> at axis
+             | None ->
+                 if assigned.Contains vid then byType e axis
+                 elif cells.Contains vid then NoAxis
+                 else
+                     match rows.TryGetValue vid, lets.TryGetValue vid with
+                     | (true, rs), _ ->
+                         let ofRow (operand: TypedExpr, taken: int option) =
+                             match taken, writtenOrOpenRank subst operand.Type with
+                             // (a cell of the operand: no axis of it is left)
+                             | Some n, Some k when n >= k -> NoAxis
+                             | Some n, _ -> axisOf operand (axis + n)
+                             | None, _ -> byType e axis
+                         // (one lambda applied to several values: each use is another row)
+                         (match rs |> List.map ofRow |> List.distinct with [ o ] -> o | _ -> Unread)
+                     | _, (true, v) -> axisOf v axis
+                     | _ -> byType e axis)
+        | TExprCompute x | TExprPure x | TExprRead x | TExprArrayNegate x | TExprArrayConjugate x | TExprUnaryOp (_, x) | TExprGuard (_, x) -> axisOf x axis
+        | TExprLet (_, _, _, b) -> axisOf b axis
+        | TExprBlock (_, Some fin) -> axisOf fin axis
+        | TExprIf (_, a, b) -> (match axisOf a axis, axisOf b axis with x, y when x = y -> x | _ -> byType e axis)
+        | TExprBinOp (Elementwise, op, l, r) when walksTogether op -> merge [ axisOf l axis; axisOf r axis ]
+        | TExprIndex (a, idxs, _) when idxs |> List.forall isScalar && not (idxs |> List.exists _.Kind.IsTExprWildcard) -> axisOf a (axis + idxs.Length)
+        | TExprApp (a, idxs) when isArrayHead subst a && idxs |> List.forall isScalar && not (idxs |> List.exists _.Kind.IsTExprWildcard) -> axisOf a (axis + idxs.Length)
+        // A fold takes the innermost axis.
+        | TExprReduce (a, _, _) ->
+            (match writtenOrOpenRank subst a.Type with
+             | Some k when axis >= k - 1 -> NoAxis
+             | Some _ -> axisOf a axis
+             | None -> byType e axis)
+        | TExprTranspose (a, d1, d2) -> axisOf a (if axis = d1 then d2 elif axis = d2 then d1 else axis)
+        | TExprMethodFor { Arrays = [ a ]; SharedIndexTypes = [] } -> axisOf a axis
+        | TExprApply ai when not ai.IsComposeApply && ai.ArrayTypes.Length = ai.Arrays.Length && ai.KernelInputRanks.Length = ai.Arrays.Length
+                             && (match IR.stripUnits (subst.Resolve e.Type) with
+                                 | ArrayElem at -> at.IndexTypes |> List.forall (fun ix -> ix.Rank = 1 && ix.Symmetry = SymNone)
+                                 | _ -> true) ->
+            let taken = List.map2 (fun (at: IRArrayType) k -> at.IndexTypes.Length - k) ai.ArrayTypes ai.KernelInputRanks
+            let inKernel (past: int) =
+                match kernelLambda standsFor ai.Kernel with
+                | Some li when not ai.KernelTDims.IsEmpty -> axisOf li.Body past
+                | _ -> if ai.KernelTDims.IsEmpty then NoAxis else byType e axis
+            if not ai.SharedIndexTypes.IsEmpty then
+                if axis < sharedWalk ai then merge (ai.Arrays |> List.map (fun a -> axisOf a axis))
+                else inKernel (axis - sharedWalk ai)
+            else
+                // (an outer product: the operands' axes in order)
+                let rec place (arrays: (TypedExpr * int) list) (d: int) =
+                    match arrays with
+                    | [] -> inKernel d
+                    | (a, n) :: rest -> if d < n then axisOf a d else place rest (d - n)
+                place (List.zip ai.Arrays taken) axis
+        | TExprApp (f, _) when (kernelLambda standsFor f).IsSome -> axisOf (kernelLambda standsFor f).Value.Body axis
+        // The body of a called function says which of its arguments a row comes from.
+        | TExprApp (f, passed) when depth < 8 ->
+            (match writtenOrOpenRank subst e.Type, calleeDeclId env f |> Option.map env.Shared.FuncRowBodies.TryGetValue with
+             | Some k, _ when axis >= k -> NoAxis
+             | _, Some (true, (ids, callee)) when ids.Length = passed.Length ->
+                 let reader =
+                     match callees.TryGetValue e with
+                     | true, r -> r
+                     | _ ->
+                         let r, _ =
+                             coIterReader env (depth + 1) (fun vid ->
+                                 List.tryFindIndex ((=) vid) ids |> Option.map (fun k -> fun d -> axisOf passed[k] d)) callee
+                         callees[e] <- r
+                         r
+                 reader callee axis
+             | _ -> byType e axis)
+        | _ -> byType e axis
+    axisOf, standsFor
+
+/// Which axes of arrays that meet at one letter are over different names (formalism 5.1: a letter is a rank and an
+/// element type), or None when none is, their ranks differ, or such an axis is one of labels: an array without the axis's
+/// name is read by position, so its labels have to stay (formalism 3.10).
+let internal axesOfTwoNames (env: TypeEnv) (arrays: IRIndexType list list) : bool list option =
+    match arrays with
+    | first :: rest when not rest.IsEmpty && rest |> List.forall (fun ixs -> ixs.Length = first.Length) ->
+        let mixed =
+            List.init first.Length (fun d ->
+                let axis = arrays |> List.map (List.item d)
+                axis |> List.exists (fun x -> axis |> List.exists (fun y -> not (indexNamesCoIterable x y))))
+        let labelled = arrays |> List.exists (fun ixs -> List.exists2 (fun ix drop -> drop && slotIsEnumIdx env ix) ixs mixed)
+        if List.contains true mixed && not labelled then Some mixed else None
+    | _ -> None
+
+/// The array type without the names of those axes.
+let internal withoutNames (mixed: bool list) (at: IRArrayType) : IRType =
+    mkArrayLike { at with IndexTypes = List.map2 (fun (ix: IRIndexType) drop -> if drop then { ix with Tag = None } else ix) at.IndexTypes mixed }
+
+/// Are all co-iterations of a kernel's body read (coIterReading)?
+let internal coIterationsRead (env: TypeEnv) (paramIds: IRId list) (body: TypedExpr) : bool =
+    coIterReading env 0 paramIds body |> snd
+
+/// The lambda a call's head is: written there, or a name bound to one that is no declaration.
+let private lambdaHead (env: TypeEnv) (tFunc: TypedExpr) : TypedLambdaInfo option =
+    match tFunc.Kind with
+    | TExprLambda li -> Some li
+    | TExprVar (name, vid, _) ->
+        (match lookupVar name env with
+         | Some { VarId = id; TypedValue = Some { Kind = TExprLambda li } } when id = vid -> Some li
+         | _ -> None)
+    | _ -> None
+
+/// The same of a callee's body: a declaration's record, or the lambda the head is.
+let private calleeCoIterationsRead (env: TypeEnv) (tFunc: TypedExpr) : bool =
+    (match calleeDeclId env tFunc with Some fid -> env.Shared.FuncCoIterRead.Contains fid | None -> false)
+    || (match lambdaHead env tFunc with
+        | Some li -> coIterationsRead env (li.Params |> List.map (_.VarId)) li.Body
+        | None -> false)
+
+/// coIterReading's obligations, for a kernel's application (buildApplyInfo).
+let coIterObligations (env: TypeEnv) (paramIds: IRId list) (body: TypedExpr) : CoIterObligation list =
+    coIterReading env 0 paramIds body |> fst
+
+/// Record what a callable walks together (FuncCoIterObligations) and whether that is all of it (FuncCoIterRead).
+let recordCoIterations (env: TypeEnv) (fid: IRId) (paramIds: IRId list) (body: TypedExpr) : unit =
+    let (obs, complete) = coIterReading env 0 paramIds body
+    if obs.IsEmpty then env.Shared.FuncCoIterObligations.Remove fid |> ignore
+    else env.Shared.FuncCoIterObligations[fid] <- obs
+    if complete then env.Shared.FuncCoIterRead.Add fid |> ignore
+    else env.Shared.FuncCoIterRead.Remove fid |> ignore
+
 // coIterClash (BL3016) - the CALL-SITE half of the zip agreement
 // obligation, and the second memory error on this ladder.
 //
@@ -10428,10 +11218,17 @@ let private extentClashOf (env: TypeEnv) (paramTys: IRType list) (tArgs: TypedEx
 // the refusal `R(0) * H(0)` gets at top level. buildApplyInfo
 // discharges the same verdict for `method_for(R, H) <@> cov`.
 let private coIterClashOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list) (rootDeclId: IRId) =
-    match appRootAndOffset tFunc with
-    | Some (fname, offset) ->
-        (match env.Shared.FuncCoIterObligations.TryGetValue rootDeclId with
-         | true, obs ->
+    let head =
+        match lambdaHead env tFunc with
+        // (`f(a)(b)`: the partial application `f(a)` is a lambda, and so is a name bound to one)
+        | Some li when not (env.Shared.FuncCoIterObligations.ContainsKey rootDeclId) ->
+            let name = match tFunc.Kind with TExprVar (name, _, _) -> name | _ -> "this function"
+            Some (name, 0, coIterObligations env (li.Params |> List.map (_.VarId)) li.Body)
+        | _ ->
+            appRootAndOffset tFunc |> Option.map (fun (fname, offset) ->
+                (fname, offset, (match env.Shared.FuncCoIterObligations.TryGetValue rootDeclId with | true, obs -> obs | _ -> [])))
+    match head with
+    | Some (fname, offset, (_ :: _ as obs)) ->
              // THE WHOLE APPLICATION SPINE. When a multi-group
              // application reaches this seam as `TExprApp(TExprApp(f,
              // [a]), [b])`, the obligation relates a position in the
@@ -10439,12 +11236,6 @@ let private coIterClashOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr li
              // positions into this group alone dropped the earlier
              // arguments. The earlier arguments are recovered from the
              // spine and declared positions index the flattened list.
-             // NOTE the surface curried call `f(a)(b)` does NOT arrive
-             // this way: the partial application `f(a)` is desugared
-             // to a lambda before this seam, and inside it `b`'s slot
-             // is still an open parameter, so -- like the let-bound
-             // `let h = f(a); h(b)` -- it is the runtime guard's
-             // (BL8011, functions/128 and /131).
              let rec spineArgs (t: TypedExpr) : TypedExpr list =
                  match t.Kind with
                  | TExprApp (f, args) -> spineArgs f @ args
@@ -10473,8 +11264,7 @@ let private coIterClashOf (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr li
                       CoIterIndexMismatch ($"argument {a + 1} of '{fname}' and an array its body fixes", $"'{fname}'",
                                            coIterHeadName h, coIterHeadName bh, ppExtentOf h.Extent),
                       false))
-         | _ -> None)
-    | None -> None
+    | _ -> None
 
 // mutAliasClash (BL4005) - the Fortran no-alias rule, the second half
 // of write permission. A binding passed to a `mut` parameter must not
@@ -10808,6 +11598,18 @@ let private judgeOpenParams (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr 
                 (freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve (IRTInfer kv.Key))).Contains pid
                 && kv.Value |> List.concat
                    |> List.exists (fun t -> (freeInferVars env.Shared.Subst (env.Shared.Subst.Resolve t)).Contains aid))
+        // (Two arrays over differently named axes at one letter: it keeps no name there, as a declaration's does not.)
+        let lettersOfTwoNames =
+            let arrays =
+                appArgPairs pCopies (tArgs |> List.map (_.Type))
+                |> List.choose (fun (_, pTy, aTy) ->
+                    match IR.stripUnits (env.Shared.Subst.Resolve pTy), IR.stripUnits (env.Shared.Subst.Resolve aTy) with
+                    | IRTInfer pid, ArrayElem at -> Some (pid, at.IndexTypes)
+                    | _ -> None)
+                |> List.groupBy fst
+                |> List.choose (fun (pid, args) -> axesOfTwoNames env (args |> List.map snd) |> Option.map (fun mixed -> (pid, mixed)))
+                |> Map.ofList
+            if arrays.IsEmpty || not (calleeCoIterationsRead env tFunc) then Map.empty else arrays
         // A parameter written `x: T^k` of a lambda kept one value (gap G725) takes the array's shape...
         for (_, pTy, aTy) in appArgPairs pCopies (tArgs |> List.map (_.Type)) do
             match IR.stripUnits (env.Shared.Subst.Resolve pTy), IR.stripUnits (env.Shared.Subst.Resolve aTy) with
@@ -10826,7 +11628,11 @@ let private judgeOpenParams (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr 
             | IRTInfer pid, (ArrayElem aa as a)
                     when not (env.Shared.Subst.IsPolymorphicId pid)
                          && env.Shared.Subst.GetArityConstraint pid = Some aa.IndexTypes.Length ->
-                unify env.Shared.Subst (IRTInfer pid) (atItsShape env (stripUnitsDeep env.Shared.Subst a)) |> ignore
+                let shape = atItsShape env (stripUnitsDeep env.Shared.Subst a)
+                unify env.Shared.Subst (IRTInfer pid)
+                    (match Map.tryFind pid lettersOfTwoNames, shape with
+                     | Some mixed, ArrayElem at -> withoutNames mixed at
+                     | _ -> shape) |> ignore
             | _ -> ()
         // ...and one the body shaped already meets it cell by cell, as a tuple parameter does component by component.
         for (i, inArray, pTy, aTy) in
@@ -11297,6 +12103,60 @@ let private instantiatedReturn (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedEx
             | IRTTuple ps, IRTTuple xs when ps.Length = xs.Length ->
                 List.fold2 (fun acc x y -> linkOwn x y || acc) false ps xs
             | _ -> false
+        // AN UNANNOTATED PARAMETER BESIDE ANOTHER ARGUMENT OF ITS VARIABLE (G1121): `lambda(b) -> pick(x, b)` over `T^1`
+        // parameters says of `b` what `lambda(b: T^1)` says, its rank, and the row it meets decides the rest. Bound to
+        // x's type it took x's length too, and a row of another length was refused. (In a declaration's own body its
+        // own unannotated parameter alone, `function g(b) = pick(x, b)`.)
+        let inDeclaration = env.CurrentGenericObligations.IsSome && not env.InLambdaBody
+        let rankedHere =
+            if Set.isEmpty copyIds then Set.empty
+            else
+                let rankOf (t: IRType) =
+                    match t with
+                    | ArrayElem at when at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone) ->
+                        Some at.IndexTypes.Length
+                    | IRTInfer v -> env.Shared.Subst.GetArityConstraint v |> Option.filter (fun k -> k >= 1)
+                    | _ -> None
+                let unrankedVar (t: IRType) =
+                    match t with
+                    | IRTInfer v when (env.Shared.Subst.GetArityConstraint v).IsNone
+                                      && (env.Shared.Subst.GetLiteralDefault v).IsNone
+                                      && not (env.Shared.Subst.IsIndexDefault v)
+                                      && (env.Shared.Subst.GetElemCastSources v).IsEmpty
+                                      && (env.Shared.Subst.GetDerivedSources v).IsEmpty
+                                      && (isOwn v || (not inDeclaration && not (env.Shared.Subst.IsPolymorphicId v))) -> Some v
+                    | _ -> None
+                appArgPairs pCopies (tArgs |> List.map (_.Type))
+                |> List.choose (fun (i, p, a) ->
+                    match p with
+                    | IRTInfer pid when copyIds.Contains pid -> Some (pid, (i, stripUnitsDeep env.Shared.Subst (env.Shared.Subst.Resolve a)))
+                    | _ -> None)
+                |> List.groupBy fst
+                |> List.collect (fun (pid, args) ->
+                    let args = args |> List.map (fun (_, (_, t)) -> t)
+                    let unranked = args |> List.choose unrankedVar
+                    let ranks =
+                        match args |> List.choose rankOf |> List.distinct with
+                        // (`function h(a, b) = pick(a, b)`: the callee's own caret)
+                        | [] when inDeclaration && (List.distinct args).Length > 1 -> rankOf (IRTInfer pid) |> Option.toList
+                        | ranks -> ranks
+                    match ranks with
+                    | [ k ] when args |> List.forall (fun t -> (rankOf t).IsSome || (unrankedVar t).IsSome)
+                                 && unranked |> List.forall (fun v -> env.Shared.Subst.GetRankLowerBound v |> Option.forall (fun b -> b <= k)) ->
+                        for v in unranked do env.Shared.Subst.ConstrainArity(v, k)
+                        // (a lambda bound to a name is a value of its own: what no use decided has the array's type)
+                        args |> List.tryPick (fun t ->
+                            match t with
+                            | ArrayElem at when (freeInferVars env.Shared.Subst t).IsEmpty -> Some (mkArrayLike { at with IsVirtual = false; Identity = None })
+                            | _ -> None)
+                        |> Option.iter (fun row ->
+                            for t in args do
+                                match t with
+                                | IRTInfer v when not (env.Shared.Subst.IsPolymorphicId v) -> env.Shared.Subst.MarkRowDefault(v, row)
+                                | _ -> ())
+                        unranked
+                    | _ -> [])
+                |> Set.ofList
         // TWO ROWS OF ONE WRITTEN VARIABLE (G1052): `pick(b, a)` over `T^1` parameters, `b` and `a` rows the caller
         // knows by different variables. Linked to the first, the result would have b's length, which a's rows need not
         // have: it is an array of that element whose lengths only the run knows.
@@ -11309,7 +12169,7 @@ let private instantiatedReturn (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedEx
                     | IRTInfer pid, (IRTInfer aid as t) when copyIds.Contains pid ->
                         env.Shared.Subst.GetArityConstraint aid
                         |> Option.filter (fun k -> k >= 1)
-                        |> Option.map (fun k -> (pid, (t, k, isLambdaParam aid)))
+                        |> Option.map (fun k -> (pid, (t, k, isLambdaParam aid || isOwn aid || rankedHere.Contains aid)))
                     | IRTInfer pid, (ArrayElem at as t) when copyIds.Contains pid && at.IndexTypes |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Rank = 1 && ix.Symmetry = SymNone) ->
                         Some (pid, (t, at.IndexTypes.Length, false))
                     | _ -> None)
@@ -11317,7 +12177,14 @@ let private instantiatedReturn (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedEx
                 |> List.choose (fun (pid, args) ->
                     let args = args |> List.map snd
                     let (first, k, _) = args.Head
-                    if args |> List.exists (fun (_, _, own) -> own) && args |> List.exists (fun (t, _, _) -> t <> first)
+                    // (two arrays whose lengths have two names, `like I` beside a row the body has read a cell of, G1131)
+                    let otherLength (t: IRType) =
+                        match first, t with
+                        | ArrayElem x, ArrayElem y when x.IndexTypes.Length = y.IndexTypes.Length ->
+                            List.exists2 (fun (ix: IRIndexType) (iy: IRIndexType) -> not (extentsAgree ix.Extent iy.Extent)) x.IndexTypes y.IndexTypes
+                        | _ -> false
+                    if ((args |> List.exists (fun (_, _, own) -> own) && args |> List.exists (fun (t, _, _) -> t <> first))
+                        || args |> List.exists (fun (t, _, _) -> otherLength t))
                        && args |> List.forall (fun (_, k', _) -> k' = k)
                     then Some (pid, (first, k))
                     else None)
@@ -11365,12 +12232,15 @@ let private instantiatedReturn (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedEx
                         env.Shared.OpenCallArgs.Add (List.item i tArgs) |> ignore
                     | _ -> ())
                 false
-            elif env.CurrentGenericObligations.IsSome && not env.InLambdaBody then
+            elif inDeclaration then
                 appArgPairs pCopies (tArgs |> List.map (_.Type))
                 |> List.fold (fun acc (_, pTy, aTy) ->
                     linkOwn pTy aTy || acc) false
             else
                 let isCopy (pTy: IRType) = match pTy with IRTInfer v -> copyIds.Contains v | _ -> false
+                // (a variable of rows that differ is linked to the first of them alone: `apart` types the result)
+                let metApart = System.Collections.Generic.HashSet<int>()
+                let isSecondApart (pTy: IRType) = match pTy with IRTInfer v when apart.ContainsKey v -> not (metApart.Add v) | _ -> false
                 // A TUPLE argument is linked component by component: the
                 // wrapper of a width-only `Tuple<N>` function hands on a
                 // tuple of its own open variables, and left unlinked they
@@ -11382,6 +12252,7 @@ let private instantiatedReturn (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedEx
                     // Link those to this call's copies before
                     // falling back to a declared return; an eta
                     // kernel must never bind the callee itself.
+                    if isSecondApart pTy then acc else
                     if linkOwn pTy aTy then true else
                     match env.Shared.Subst.Resolve aTy, IR.stripUnits (env.Shared.Subst.Resolve pTy) with
                     | IRTTuple xs, IRTTuple ps when xs.Length = ps.Length ->
@@ -11573,14 +12444,21 @@ let internal recordDerivedDemands (env: TypeEnv) (lo: int) (acc: ResizeArray<Gen
              | _ -> ())
         | CellOf, IRTInfer e, IRTScalar et when subst.IsPolymorphicId e -> acc.Add(GOElemIs (e, et))
         | _ -> ()
-    let opOf (kind: DerivedKind) = match kind with RealCounterpart -> "abs()" | ElementOf | CellOf -> "an operator"
+    let opOf (kind: DerivedKind) =
+        match kind with
+        | RealCounterpart -> "abs()"
+        | ComplexPart -> "real() or imag()"
+        | ComplexAngle | ElementOf | CellOf -> "an operator"
     for (r, s, kind) in pairs do
         match openPoly s, elemOf (subst.Resolve (IRTInfer r)) with
         | None, _ -> ()
+        // (an angle is a Float64 whatever the source is: it asks nothing of it)
+        | _ when kind = ComplexAngle -> ()
         | Some sv, IRTScalar et ->
             acc.Add(
                 match kind with
                 | RealCounterpart -> GOPromotion (sv, opOf kind, et, false)
+                | ComplexPart | ComplexAngle -> GOComplexPart (sv, et)
                 | ElementOf | CellOf -> GOElemIs (sv, et))
         // (named by the letter's `T^k` where the body gave that no shape: a variable the signature has)
         | Some sv, IRTInfer rv when kind = CellOf ->
@@ -11664,6 +12542,23 @@ let internal settleGenericValueUses (env: TypeEnv) (from: int) (final: bool) : (
                     u.Settled <- true
                     errors.Add((errorOwnSpan e |> Option.defaultValue u.Node.Span, e))
     List.ofSeq errors
+
+/// A projection of a kernel's open parameter handed to a parameter that is an array (`tot(real(r))` over `tot(x: T^1)`):
+/// the parameter is a row, and is given that shape before the call is judged (G1115).
+let private shapeOpenProjections (env: TypeEnv) (paramTys: IRType list) (tArgs: TypedExpr list) : unit =
+    if env.InLambdaBody then
+        let n = min paramTys.Length tArgs.Length
+        List.iter2 (fun pTy (arg: TypedExpr) ->
+            let subst = env.Shared.Subst
+            let rank =
+                match IR.stripUnits (subst.Resolve pTy) with
+                | ArrayElem pa -> pa.IndexTypes.Length
+                | IRTInfer pid -> subst.GetArityConstraint pid |> Option.defaultValue 0
+                | _ -> 0
+            match subst.Resolve arg.Type with
+            | OpenVar v when rank >= 1 && not (subst.IsPolymorphicId v) && not (subst.ShapeSources v).IsEmpty ->
+                requireArrayArgMinRank env arg "call" rank |> ignore
+            | _ -> ()) (List.truncate n paramTys) (List.truncate n tArgs)
 
 let rec internal dispatchAppOrIndex (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr list) : TypeResult<TypedExpr> =
     // MATCH ON THE RESOLVED HEAD, when the head is a bare inference var.
@@ -11788,6 +12683,7 @@ and private applyFunction (env: TypeEnv) (tFunc: TypedExpr) (tArgs: TypedExpr li
     match prepareCallArgs env tFunc paramTys tArgs with
     | Error e -> Error e
     | Ok tArgs ->
+    shapeOpenProjections env paramTys tArgs
     // AN ARRAY OF ENUMIDX VALUES at a parameter the callee observes: the call
     // of the declaration's array instance at it (enumKeyArrayInstanceOf), so
     // the body observes the written values where it reads them and a value
@@ -12187,6 +13083,28 @@ and private judgeCallInstance (env: TypeEnv) (tFunc: TypedExpr) (paramTys: IRTyp
                 match env.Shared.Subst.Resolve a.Type with
                 | FuncElem _ as t -> freeInferVars env.Shared.Subst t |> Set.exists (isValueUseVar env)
                 | _ -> false))
+    // A LETTER IS A RANK AND AN ELEMENT TYPE (formalism 5.1): arrays over differently named axes may meet at one `T^1`, as
+    // arrays of different lengths may (owner's ruling, 2026-12-26). The letter's copy then holds no name for such an axis,
+    // and a body that walks the two together is refused for it (coIterClash). Only where the body has been read whole
+    // (FuncCoIterRead): elsewhere the names have to agree, as nothing else would say that they do not.
+    let sharedAxes =
+        if copyIds.IsEmpty || tArgs.Length < 2 || not (calleeCoIterationsRead env tFunc) then Map.empty
+        else
+            appArgPairs pCopies (tArgs |> List.map (_.Type))
+            |> List.choose (fun (_, p, a) ->
+                match p, IR.stripUnits (env.Shared.Subst.Resolve a) with
+                | IRTInfer pid, ArrayElem at when copyIds.Contains pid -> Some (pid, at.IndexTypes)
+                | _ -> None)
+            |> List.groupBy fst
+            |> List.choose (fun (pid, args) -> axesOfTwoNames env (args |> List.map snd) |> Option.map (fun mixed -> (pid, mixed)))
+            |> Map.ofList
+    let metAt (p: IRType) (a: IRType) : IRType =
+        match p with
+        | IRTInfer pid when sharedAxes.ContainsKey pid ->
+            (match stripUnitsDeep env.Shared.Subst (env.Shared.Subst.Resolve a) with
+             | ArrayElem at -> withoutNames sharedAxes[pid] at
+             | t -> t)
+        | _ -> a
     let openParamRefusal = judgeOpenParams env tFunc tArgs pCopies
     let openSlotRefusal, openSlotVars = openSlotBindings env tFunc tArgs pCopies
     let decided = Set.union copyIds (genericUseCopiesOf env tArgs)
@@ -12246,7 +13164,7 @@ and private judgeCallInstance (env: TypeEnv) (tFunc: TypedExpr) (paramTys: IRTyp
                          | IRTScalar (ETFloat32 | ETFloat64) -> ALLeaf ETFloat64
                          | _ -> ALNone)
                     | None -> ALNone
-            argPairClash env.Shared.Subst decided true (litShapeOf arg) pTy (atLetter i aTy)
+            argPairClash env.Shared.Subst decided true (litShapeOf arg) pTy (metAt pTy (atLetter i aTy))
             |> Option.map (fun e -> (i, e)))
         // The callee's GENERIC CASTS, judged against the
         // instance the arguments just built.
@@ -12919,6 +13837,7 @@ let internal openGenericObligations (env: TypeEnv) (genericObligations: ResizeAr
         // while the variable is still open.
         | GOPromotion (v, _, _, _)
         | GOElemIs (v, _)
+        | GOComplexPart (v, _)
         | GOLiteralFit (v, _, _)
         | GOLiteralJoin (v, _)
         | GOBroadcastElem (v, _, _, _)
@@ -13085,6 +14004,11 @@ let internal retargetArrowCalls (env: TypeEnv) (declared: System.Collections.Gen
              let instanceCall =
                  locate ()
                  subscriptInstanceCall env f args false (fun head -> dispatchAppOrIndex env head args)
+                 |> Option.orElseWith (fun () ->
+                     rankInstanceOf env f args |> Option.map (fun (fid, arrays) ->
+                         locate ()
+                         arrowVariantHook.Value env fid arrays
+                         |> Result.bind (fun head -> dispatchAppOrIndex env { head with Span = f.Span } args)))
                  |> Option.orElseWith (fun () ->
                      arrowArrayArgs env f args false |> Option.map (fun (fid, arrays) ->
                          locate ()
@@ -13275,203 +14199,6 @@ let checkOmpInternalLoop (env: TypeEnv) (paramNames: string list)
                 emitWarning env "BL4001" sp
                     ($"omp({v}: ...) on {owner} licenses the CALLER's iteration over `{v}` (the S-dims an argument contributes when this is used as a kernel), not the loop over `{v}` built inside this body. That loop is licensed by a clause on its OWN kernel -- write `{v} <@> lambda(..) where omp(..) -> ..`. As written the inner loop is emitted SERIAL.")
             | None -> ())
-
-/// The co-iterations this body performs over its own PARAMETERS: the agreement
-/// obligation a zip carries when an operand is an abstract parameter and there
-/// is nothing at the zip to compare. Recorded in
-/// `SharedTables.FuncCoIterObligations`, discharged on the call-site ladder by
-/// `CoIterArgExtentMismatch` (two arguments disagree) or
-/// `CoIterBodyExtentMismatch` (an argument disagrees with a literal the body
-/// fixes).
-///
-/// `TypeLower.zipHeadClash` already refuses a mismatched zip -- but only
-/// LITERAL vs LITERAL. A body over `T^1` parameters has no extents there, so
-/// `zip(a, b)` was accepted unconditionally and the nest (bounded by operand 1,
-/// every operand peeled at every level -- IRStorage's co-iteration arm) walked
-/// the longer argument's extent over the shorter one's storage.
-///
-/// Two sources, unioned:
-///   * a zip DIRECTLY over parameters. That is the `TExprMethodFor` node with
-///     non-empty SharedIndexTypes, which every co-iterating surface form
-///     resynthesizes to (`zip(a, b) <@> k`, `method_for(zip(a, b))`, `a + b`).
-///   * a CALL to an ALREADY-obligated function passing this body's own
-///     parameters into its obligated positions, so the obligation travels up a
-///     forwarding chain (`outer(x, y) = addup(x, y)` inherits addup's). One
-///     forward pass suffices: a body sees only names bound before it, and
-///     mutual recursion is rejected (BL2001).
-///
-/// Each entry is the parameter positions walked plus the literal leading
-/// extents and NAMED leading records of the co-iteration's other operands:
-/// all of those must end up agreeing (`coIterVerdict`). An entry
-/// needs at least one PARAMETER -- nothing else defers to the call site -- and
-/// a second operand to disagree with, so `zip(a, a)` records nothing (it agrees
-/// with itself). Both rules make this under-report rather than over-report: a
-/// missed obligation is the status quo, an invented one is a false refusal.
-let coIterObligations (env: TypeEnv) (paramIds: IRId list)
-                      (body: TypedExpr) : CoIterObligation list =
-    let posOf (e: TypedExpr) =
-        match e.Kind with
-        | TExprVar (_, vid, _) -> List.tryFindIndex ((=) vid) paramIds
-        | _ -> None
-    let resolvedArray (t: IRType) =
-        match env.Shared.Subst.Resolve t with
-        | ArrayElem aa -> Some aa
-        | _ -> None
-    let isArray (e: TypedExpr) = (resolvedArray e.Type).IsSome
-    // The operators an ELEMENTWISE binop re-synthesizes as a zip over when
-    // both operands are arrays (the elementwise arm of inferBinOp).
-    let isZipOp (op: BinOp) =
-        match op with
-        | OpAdd | OpSub | OpMul | OpDiv | OpMod | OpCaret
-        | OpEq | OpNeq | OpLt | OpLe | OpGt | OpGe | OpAnd | OpOr -> true
-        | _ -> false
-    // The obligation is "the walk takes its bound from OPERAND 1, so a shorter
-    // later operand is read past its end". That is true of a zip, where
-    // `zipSharedRecords` returns operand 1's OWN head record -- and false of
-    // `for (A, B) in range<I>`, which shares the RANGE's records and is bounded
-    // by the range: a 6-array passed there is walked 3 wide and merely has its
-    // tail ignored, which is a different question (and memory-safe). Both
-    // shapes build the same node, so tell them apart by whether the shared head
-    // IS operand 1's head; claiming an out-of-bounds read for the range form
-    // would be a refusal whose stated reason is untrue.
-    let boundByFirstOperand (shared: IRIndexType list) (types: IRArrayType list) =
-        match shared, types with
-        | s :: _, at0 :: _ ->
-            (match at0.IndexTypes with
-             | h0 :: _ -> h0.Id = s.Id
-             | [] -> false)
-        | _ -> false
-    // The body's lets, by binder id, so a co-iterated operand named through
-    // one (`let c = a - ma; mean(c * d)`) still traces to its parameter. A
-    // binder that is ever ASSIGNED is left out: its value at the zip is not
-    // the one it was bound to. (`IsMutable` cannot say this: a block `let` is
-    // reassignable in its own scope, so every one of them carries it.)
-    let lets = System.Collections.Generic.Dictionary<IRId, TypedExpr>()
-    let assigned = System.Collections.Generic.HashSet<IRId>()
-    let rec collect (e: TypedExpr) =
-        (match e.Kind with
-         | TExprLet (_, vid, v, _) -> lets[vid] <- v
-         | TExprAssign ({ Kind = TExprVar (_, vid, _) }, _) -> assigned.Add vid |> ignore
-         | TExprBlock (stmts, _) ->
-             stmts |> List.iter (fun s ->
-                 match s with
-                 | TStmtLet b when List.isEmpty b.SubBindings -> lets[b.VarId] <- b.Value
-                 | TStmtAssign ({ Kind = TExprVar (_, vid, _) }, _) -> assigned.Add vid |> ignore
-                 | _ -> ())
-         | _ -> ())
-        typedExprChildren e |> List.iter collect
-    collect body
-    // The parameters whose LEADING AXIS this operand's leading axis is. A
-    // parameter is its own; an elementwise map keeps its operand's -- `a - ma`
-    // re-synthesizes as `compute(method_for(a) <@> lambda(__bx) -> __bx - ma)`,
-    // a covariance body zips two of THOSE, and reading bare parameters only
-    // let `mean((a - ma) * (b - mb))` co-iterate a DayIdx fiber with an
-    // HourIdx one, at a call and as a kernel alike. A zip's result keeps the
-    // axis all its operands share. Anything else (a reduction, a slice, a
-    // reshape, a call) answers [] -- under-reporting is the status quo, an
-    // invented origin would be a false refusal.
-    let rec originsOf (fuel: int) (e: TypedExpr) : int list =
-        if fuel <= 0 then [] else
-        let go = originsOf (fuel - 1)
-        match e.Kind with
-        | TExprVar (_, vid, _) ->
-            (match posOf e with
-             | Some k -> [k]
-             | None ->
-                 match lets.TryGetValue vid with
-                 | true, v when not (assigned.Contains vid) -> go v
-                 | _ -> [])
-        | TExprCompute x | TExprArrayNegate x | TExprArrayConjugate x -> go x
-        | TExprLet (_, _, _, b) -> go b
-        | TExprBlock (_, Some fin) -> go fin
-        | TExprMethodFor mfi ->
-            loopOrigins go mfi.Arrays mfi.ArrayTypes mfi.SharedIndexTypes mfi.SDimsPerArray
-        | TExprApply ai when not ai.IsComposeApply ->
-            loopOrigins go ai.Arrays ai.ArrayTypes ai.SharedIndexTypes ai.SDimsPerArray
-        | TExprBinOp (Elementwise, op, l, r) when isZipOp op && isArray e ->
-            (if isArray l then go l else []) @ (if isArray r then go r else [])
-        | _ -> []
-    and loopOrigins (go: TypedExpr -> int list) (arrays: TypedExpr list) (types: IRArrayType list)
-                    (shared: IRIndexType list) (sDims: int list) : int list =
-        match arrays, sDims with
-        // A single-operand map iterating at least its leading axis: the
-        // result's leading axis IS the operand's (S-dims come first).
-        | [a], [s] when s >= 1 && List.isEmpty shared -> go a
-        | _ :: _ :: _, _ when boundByFirstOperand shared types -> arrays |> List.collect go
-        | _ -> []
-    let originsOfOperand = originsOf 16
-    // One co-iteration, split into the PARAMETER positions it walks and the
-    // literal leading extents / leading records of its other operands. A
-    // parameter zipped against a CONCRETE array is the same hole with one side
-    // already known -- `function wsum(a: T^1) = reduce(zip(a, weights3) <@>
-    // (*), (+))` walked `a`'s extent over `weights3` and summed three doubles
-    // past its end -- so the body's own literals travel with the obligation,
-    // and so do its NAMED records (a `DayIdx` array the body fixes refuses an
-    // `HourIdx` argument). Only named records ride: an unnamed one co-iterates
-    // with anything (`indexNamesCoIterable`).
-    let obligationOf (operands: (TypedExpr * IRArrayType option) list) =
-        let withOrigins = operands |> List.map (fun (o, t) -> (originsOfOperand o, t))
-        let ps = withOrigins |> List.collect fst |> List.distinct |> List.sort
-        let others = withOrigins |> List.filter (fst >> List.isEmpty) |> List.choose snd
-        let heads = others |> List.choose (fun t -> List.tryHead t.IndexTypes)
-        let lits = heads |> List.choose (fun ix -> tryEvalIntIR ix.Extent) |> List.distinct
-        let named = heads |> List.filter _.Tag.IsSome |> List.distinctBy (fun ix -> ix.Tag, ix.IxKind)
-        // Needs a PARAMETER (nothing else defers) and a second walked operand
-        // for it to disagree with. `zip(a, a)` -- or `zip(a, a - mean(a))` --
-        // gives one position and nothing else, and agrees with itself.
-        if List.isEmpty ps || List.length ps + List.length lits + List.length named < 2 then None
-        else Some { Positions = ps; BodyExtents = lits; BodyHeads = named }
-    let atNode (e: TypedExpr) =
-        match e.Kind with
-        | TExprMethodFor mfi when not (List.isEmpty mfi.SharedIndexTypes)
-                                  && mfi.Arrays.Length >= 2
-                                  && mfi.Arrays.Length = mfi.ArrayTypes.Length
-                                  && boundByFirstOperand mfi.SharedIndexTypes mfi.ArrayTypes ->
-            obligationOf (List.zip mfi.Arrays (mfi.ArrayTypes |> List.map Some)) |> Option.toList
-        // An elementwise binop over two ARRAYS that is still a binop node: a
-        // kernel body inferred while its parameters were open (`lambda(a, b)
-        // -> reduce(a * b, (+))`) keeps the node and is lowered as the zip it
-        // is once the application binds them. Judged on the RESOLVED operand
-        // types, which is why this table is also derived after a kernel's
-        // parameters meet their operands (buildApplyInfo).
-        | TExprBinOp (Elementwise, op, l, r) when isZipOp op && isArray l && isArray r ->
-            obligationOf [ (l, resolvedArray l.Type); (r, resolvedArray r.Type) ] |> Option.toList
-        // Forwarding. Only the DIRECT `f(a, b)` head is read: a curried head
-        // would need the declared position rebased by the earlier groups'
-        // width (mutClash's appRootAndOffset), and guessing it wrong would
-        // blame the wrong argument. Missing it just leaves the status quo.
-        | TExprApp (f, args) ->
-            (match f.Kind with
-             | TExprVar _ ->
-                 (match env.Shared.FuncCoIterObligations.TryGetValue (calleeDeclId env f |> Option.defaultValue -1) with
-                  | true, obs ->
-                      obs |> List.choose (fun ob ->
-                          let mapped = ob.Positions |> List.choose (fun k -> List.tryItem k args)
-                          // An argument that traces to one of OUR parameters
-                          // keeps deferring; one whose type is already
-                          // concrete DISCHARGES into a literal / named record
-                          // every other operand of that co-iteration must
-                          // match.
-                          let withOrigins = mapped |> List.map (fun a -> (originsOfOperand a, a))
-                          let ps' = withOrigins |> List.collect fst |> List.distinct |> List.sort
-                          let concreteHeads =
-                              withOrigins
-                              |> List.filter (fst >> List.isEmpty)
-                              |> List.choose (fun (_, a) -> resolvedArray a.Type |> Option.bind (fun t -> List.tryHead t.IndexTypes))
-                          let allLits =
-                              (ob.BodyExtents @ (concreteHeads |> List.choose (fun ix -> tryEvalIntIR ix.Extent)))
-                              |> List.distinct
-                          let allNamed =
-                              (ob.BodyHeads @ (concreteHeads |> List.filter _.Tag.IsSome))
-                              |> List.distinctBy (fun ix -> ix.Tag, ix.IxKind)
-                          if List.isEmpty ps' || List.length ps' + List.length allLits + List.length allNamed < 2 then None
-                          else Some { Positions = ps'; BodyExtents = allLits; BodyHeads = allNamed })
-                  | _ -> [])
-             | _ -> [])
-        | _ -> []
-    let rec walk (e: TypedExpr) =
-        atNode e @ (typedExprChildren e |> List.collect walk)
-    walk body |> List.distinct
 
 /// True if any node in the typed subtree still has an UNRESOLVED type (an
 /// inference variable, possibly under a unit-annotation wrapper).

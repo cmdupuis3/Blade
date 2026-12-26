@@ -1,0 +1,12 @@
+// TEST: Two Named Axes Walked Together In A Called Function (rejects)
+// ERROR: BL3027
+// Gap G1121 (c): the body computes `a * b`, so the call is refused as `xl * yl` is; it was BL3001, for the passing.
+type LI = Idx<3>
+type LJ = Idx<3>
+type LK = Idx<2>
+let xl: Array<Float64 like LI> = [1.0, 2.0, 3.0]
+let yl: Array<Float64 like LJ> = [4.0, 5.0, 6.0]
+let mi: Array<Float64 like LK, LI> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let ml: Array<Float64 like LK, LJ> = [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]
+function mul(a: T^1, b: T^1) = a * b
+let r = mul(xl, yl)

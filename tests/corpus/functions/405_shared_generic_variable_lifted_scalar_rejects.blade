@@ -1,9 +1,8 @@
-// TEST: A scalar beside an array of another element is not lifted (rejects)
-// ERROR: BL3024 @ 8:26
+// TEST: A scalar beside an array of another element at one letter (rejects)
+// ERROR: BL3024 @ 7:26
 // ERROR-CONTAINS: must agree EXACTLY
-// `add0(A, s)` lifts the scalar over the array (arity/036). With an Int64
-// scalar beside Float64 elements the lift used to retype the kernel and
-// refuse at the array's first element ("expected Int64, got Float64"); the
-// lift declines and the call is refused at the disagreeing argument.
+// `add0(A, s)` takes both whole (arity/036), and one letter is one element type: an Int64
+// or Int32 scalar beside Float64 cells is refused at the disagreeing argument, converted
+// by nobody.
 function add0(a: T, b: T) -> T = a + b
 let a = add0([0.5, 0.5], 1)

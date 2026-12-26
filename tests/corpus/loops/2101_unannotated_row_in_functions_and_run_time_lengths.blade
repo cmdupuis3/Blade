@@ -1,0 +1,37 @@
+// TEST: An Unannotated Row Beside Another Array, In Functions And With Run-Time Lengths
+// Gap G1121: the kernel of loops/2100 inside a function, beside a generic parameter, and where only the run knows a
+// length.
+function both(a: T^1, b: T^1) -> T^0 = reduce(a, (+)) + reduce(b, (+))
+function pick(a: T^1, b: T^1) -> T^1 = b
+let x: Array<Float64 like Idx<2>> = [10.0, 20.0]
+let m: Array<Float64 like Idx<2>, Idx<3>> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let cs = Float64([1.0, 2.0, 3.0, 4.0, 5.0])
+let n = reduce(Int64(mask(cs, lambda(c) -> c > 1.5)), (+))
+let long = Float64(0..n) |> compute
+let rows = method_for(x, long) <@> lambda(a, b) -> a + b |> compute
+function closed(y: Array<Float64 like Idx<2>>, q: Array<Float64 like Idx<2>, Idx<3>>) = method_for(q) <@> lambda(b) -> pick(y, b) |> compute
+function second(y: T^1, q: T^2) = method_for(q) <@> lambda(b) -> pick(y, b) |> compute
+function first(y: T^1, q: T^2) = method_for(q) <@> lambda(b) -> pick(b, y) * 2.0 |> compute
+function sums(y: T^1, q: T^2) = method_for(q) <@> lambda(b) -> both(y, b) |> compute
+let c = closed(x, m)
+let s = second(x, m)
+let si = second([1, 2], [[3, 4, 5]])
+let f = first(x, m)
+let t = sums(x, m)
+let run_x = method_for(m) <@> lambda(b) -> pick(long, b) |> compute
+let run_x_back = method_for(m) <@> lambda(b) -> pick(b, long) |> compute
+let run_row = method_for(rows) <@> lambda(b) -> pick(x, b) |> compute
+let run_row_back = method_for(rows) <@> lambda(b) -> pick(b, x) |> compute
+let run_sum = method_for(rows) <@> lambda(b) -> both(long, b) |> compute
+let run_in = second(long, m)
+// EXPECT: c = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: s = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: si = [[3, 4, 5]]
+// EXPECT: f = [[20.0, 40.0], [20.0, 40.0]]
+// EXPECT: t = [36.0, 45.0]
+// EXPECT: run_x = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+// EXPECT: run_x_back = [[0.0, 1.0, 2.0, 3.0], [0.0, 1.0, 2.0, 3.0]]
+// EXPECT: run_row = [[10.0, 11.0, 12.0, 13.0], [20.0, 21.0, 22.0, 23.0]]
+// EXPECT: run_row_back = [[10.0, 20.0], [10.0, 20.0]]
+// EXPECT: run_sum = [52.0, 92.0]
+// EXPECT: run_in = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]

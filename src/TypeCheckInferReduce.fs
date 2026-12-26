@@ -774,6 +774,20 @@ and inferReduce (ie: InferEntries) (env: TypeEnv) (array: Expr) (kernel: Expr) (
         | ExprBinOp (_, OpApply, l, r) -> [ l.Span; r.Span ]
         | _ -> []
     FoldOperandApplies.within (foldLeafSpans array) (fun () -> inferReduceCore ie env array kernel init axes)
+    |> Result.bind (fun folded ->
+        // A kernel over scalar cells that answers an array (`lambda(p, q) -> p + q * ys`
+        // over an array `ys`) has no accumulator to go on with (BL9002: gap G1145).
+        match folded.Kind with
+        | TExprReduce (_, tKernel, _) ->
+            (match env.Shared.Subst.Resolve tKernel.Type with
+             | FuncElem (p :: _, ret) ->
+                 (match IR.stripUnits (env.Shared.Subst.Resolve p), IR.stripUnits (env.Shared.Subst.Resolve ret) with
+                  | IRTScalar _, (ArrayElem _ as answered) ->
+                      if kernel.Span.StartLine > 0 then setCurrentExprSpan kernel.Span
+                      Error (TypeMismatchErr $"reduce: the kernel folds {ppIRType (env.Shared.Subst.Resolve p)} cells and answers {ppIRType answered}, where a fold goes on with its answer: answer one value of the cells' type (fold the array inside the kernel, or map it before the fold).")
+                  | _ -> Ok folded)
+             | _ -> Ok folded)
+        | _ -> Ok folded)
 
 and inferReduceCore ({ InferEntries.InferExpr = inferExpr; InferEntries.InferReduceGeneral = inferReduceGeneral } as ie) (env: TypeEnv) (array: Expr) (kernel: Expr) (init: Expr option) (axes: Expr option) : TypeResult<TypedExpr> =
     // ---- Axis count (`axes = n`, default 1) --------------------------------

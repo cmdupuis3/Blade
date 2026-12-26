@@ -1,9 +1,6 @@
-// TEST: bare-T lift co-iterates several arrays and broadcasts the scalar
-// Three positions of one bare variable: two arrays and a scalar. The two
-// array positions become a ZIP (co-iteration, one shared index space), and
-// the scalar rides the kernel body -- the same reading `method_for(zip(A, B))`
-// has everywhere else. Pins that the lift does not degrade to an OUTER
-// product when more than one array is present.
+// TEST: a bare-T ternary function takes two arrays and a scalar
+// Three positions of one letter: `b * c` is an array times a number and `a + ..` co-iterates
+// two arrays, as the body reads. Not an outer product of the two arrays.
 function f3(a: T, b: T, c: T) -> T = a + b * c
 
 let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]

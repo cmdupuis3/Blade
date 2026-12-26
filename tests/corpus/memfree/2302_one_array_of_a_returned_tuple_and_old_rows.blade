@@ -1,0 +1,55 @@
+// TEST: one array of a tuple, and a row of an array rebound since, are freed by the caller
+// Gap G981, in both compiled lanes: `p[1]` of a tuple that a call, an eigh or an lu made, and `let r = a(1); a = mat(k);
+// r`. The owned-move test counts the blocks at 40 and at 4 trips.
+import math as m
+type C = Idx<3>
+type Trips = Idx<40>
+type A = Array<Float64 like C>
+type M = Array<Float64 like Idx<2>, C>
+type S = Array<Float64 like C, C>
+function make(c: Float64) -> A = method_for(range<C>) <@> lambda(i) -> c + Float64(i) |> compute
+function mat(c: Float64) -> M = method_for(range<Idx<2>>, range<C>) <@> lambda(j, i) -> c + Float64(i) * Float64(j) |> compute
+function sm(k: Float64) -> S = method_for(range<C>, range<C>) <@> lambda(i, j) -> if i == j then k + 2.0 * Float64(i) else 0.0 |> compute
+function two(k: Float64) -> (A, A) = (make(k), make(k + 1.0))
+function namedf(k: Float64) -> A = {
+    let p = two(k)
+    p[1]
+}
+function firstf(k: Float64) -> A = { let (a, b) = two(k); a }
+function directf(k: Float64) -> A = two(k)[1]
+function valuesf(k: Float64) = {
+    let p = m.eigh(sm(k))
+    p[1]
+}
+function vectorsf(k: Float64) = {
+    let p = m.eigh(sm(k))
+    p[0]
+}
+function rowf(k: Float64) -> A = {
+    let mut a = mat(k)
+    let r = a(1)
+    a = mat(k + 1.0)
+    r
+}
+function newrowf(k: Float64) -> A = {
+    let mut a = mat(k)
+    let r = a(1)
+    a = mat(k + r(0))
+    let q = a(0)
+    q
+}
+function eitherf(k: Float64) -> A = {
+    let mut a = mat(k)
+    let r = a(1)
+    a = mat(k + 1.0)
+    let s = a(0, 1)
+    if s > 3.0 then r else a(0)
+}
+function step(k: Float64) -> Float64 = {
+    let q = vectorsf(k)
+    reduce(namedf(k), (+)) + reduce(firstf(k), (+)) + reduce(directf(k), (+)) + reduce(valuesf(k), (+)) + q(1, 1) * q(1, 1) + reduce(rowf(k), (+)) + reduce(newrowf(k), (+)) + reduce(eitherf(k), (+))
+}
+let each = [reduce(namedf(3.0), (+)), reduce(firstf(3.0), (+)), reduce(directf(3.0), (+)), reduce(valuesf(3.0), (+)), reduce(rowf(3.0), (+)), reduce(newrowf(3.0), (+)), reduce(eitherf(3.0), (+)), reduce(eitherf(1.0), (+))]
+let total = reduce(method_for(range<Trips>) <@> lambda(t) -> step(Float64(t)), (+))
+// EXPECT: each = [15.0, 12.0, 15.0, 15.0, 12.0, 18.0, 12.0, 6.0]
+// EXPECT: total = 19840.0

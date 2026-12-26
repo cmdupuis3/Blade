@@ -1,0 +1,107 @@
+// TEST: Memfree Arrays Beside A Parameter In A Tuple Are Freed
+// Gaps G829, G964: a tuple or a struct whose member may be the caller's own array or one the call made, or two of
+// whose members may be one array. The caller compares them and frees each array the call made once. The
+// owned-move test counts the blocks left at 40 and at 4 trips.
+type Trips = Idx<40>
+type J = Idx<3>
+type J4 = Idx<4>
+type M = Idx<2>
+type A = Array<Float64 like J>
+type AA = Array<Float64 like M, J>
+static struct Cells { p: Nat<J>, k: Nat<J4> } where k >= p
+type Keyed = Array<Int64 like Cells>
+struct B { v: A, n: Float64 }
+struct C { v: A, w: A }
+function halved(x: A) -> A = x * 0.5 |> compute
+function snap(x: A) -> A = x |> compute
+function pick(k: Int64, x: mut A) -> A = if k > 1 then x else halved(x)
+function pick_same(k: Int64, x: mut A) -> A = if k > 1 then x else snap(x)
+function pick_row(k: Int64, m: mut AA) -> A = if k > 1 then m(1) else halved(m(0))
+function make(s: Int64) -> Keyed = method_for(range<Cells>) <@> lambda(p, k) -> Int64(p) * Int64(k) + s |> compute
+function keyed(k: Int64, a: mut Keyed) -> Keyed = if k > 1 then a else make(5)
+
+// the other name of a rebound array, beside it, a number, in a struct
+function other_name(k: Int64) -> (A, A) = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    let r = pick(k, x)
+    x = halved(x)
+    (r, x)
+}
+function other_name_alone(k: Int64) -> (A, Float64) = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    let r = pick(k, x)
+    x = halved(x)
+    (r, 1.0)
+}
+function other_name_held(k: Int64) -> C = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    let r = pick(k, x)
+    x = pick(k, x)
+    C { v = r, w = x }
+}
+// two members that may be one array
+function two(k: Int64) -> (A, A) = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    (pick(k, x), pick(k + 1, x))
+}
+function two_of_the_callers(k: Int64, x: mut A) -> (A, A, Float64) = (pick(k, x), pick_same(k + 1, x), 1.0)
+function two_keyed(k: Int64) -> (Keyed, Keyed) = {
+    let mut x: Keyed = make(1)
+    (keyed(k, x), keyed(k + 1, x))
+}
+function array_and_name(k: Int64) -> (A, A) = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    (pick(k, x), x)
+}
+// the array under a third name
+function third_name(k: Int64) -> A = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    let mut y = pick(k, x)
+    x = pick_same(k, y)
+    x
+}
+// the literal, the copy and the call of an arm
+function literal(k: Int64, x: mut A) -> (A, Float64) = ((if k > 1 then x else [7.0, 8.0, 9.0]), 1.0)
+function in_struct(k: Int64, x: mut A) -> B = B { v = match k with
+    | 0 -> [7.0, 8.0, 9.0]
+    | 1 -> x |> compute
+    | _ -> x, n = 1.0 }
+function in_arms(k: Int64, x: mut A) -> (Float64, (A, Float64)) = if k > 1 then (1.0, (x, 2.0)) else (2.0, (halved(x), 3.0))
+function later_write(k: Int64, x: mut A) -> (A, Float64) = ((if k > 1 then x else halved(x)), { x(1) = 5.0; 1.0 })
+function a_row(k: Int64, m: mut AA) -> (A, Float64) = (pick_row(k, m), 1.0)
+function handed_on(k: Int64, x: mut A) -> (Float64, (A, Float64)) = in_arms(k, x)
+function through(k: Int64) -> (A, Float64) = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    let t = literal(k, x)
+    (t[0], t[1])
+}
+
+function made(k: Int64) -> Float64 = {
+    let t = other_name(k)
+    let u = other_name_alone(k)
+    let v = other_name_held(k)
+    let (p, q) = two(k)
+    let w = two_keyed(k)
+    let n = array_and_name(k)
+    let h = through(k)
+    t[0](2) + t[1](2) + u[0](1) + v.v(2) + v.w(1) + p(2) + q(2) + Float64(w[0]((1, 1)) + w[1]((1, 2))) + n[0](2) + n[1](0) + third_name(k)(2) + h[0](2)
+}
+function lent(k: Int64) -> Float64 = {
+    let mut x: A = [1.0, 2.0, Float64(k)]
+    let mut m: AA = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    let t = literal(k, x)
+    let s = in_struct(k, x)
+    let a = in_arms(k, x)
+    let w = later_write(k, x)
+    let r = a_row(k, m)
+    let h = handed_on(k, x)
+    let d = two_of_the_callers(k, x)
+    let (one, other, num) = two_of_the_callers(k + 1, x)
+    t[0](2) + s.v(2) + a[1][0](2) + w[0](1) + r[0](1) + h[1][0](2) + d[0](2) + d[1](2) + one(2) + other(2) + num + literal(k, x)[0](0) + x(0) + m(1, 0)
+}
+let each = [made(0), made(1), made(2), made(3)]
+let handed = [lent(0), lent(1), lent(2), lent(3)]
+let total = reduce(method_for(range<Trips>) <@> lambda(k) -> made(k % 4) + lent(k % 4), (+))
+// EXPECT: each = [25.0, 25.0, 25.0, 32.5]
+// EXPECT: handed = [33.0, 29.5, 33.0, 41.0]
+// EXPECT: total = 2440.0

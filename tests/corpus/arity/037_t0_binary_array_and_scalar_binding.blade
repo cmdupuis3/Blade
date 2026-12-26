@@ -1,9 +1,6 @@
-// TEST: bare-T binary function broadcasts a scalar BINDING
-// The binding spelling of 036. Worth its own test because the two used to
-// FAIL DIFFERENTLY -- a literal and a `let` scalar reach the seam as different
-// node kinds -- and because the scalar's SURFACE expression is what the lift
-// embeds in the synthesized kernel body, so a captured local is exactly the
-// case where capture analysis has to see it.
+// TEST: a bare-T binary function takes an array and a scalar BINDING
+// The binding spelling of 036: a literal and a `let` scalar reach the call as different
+// node kinds, and used to fail differently.
 function add0(a: T, b: T) -> T = a + b
 
 let A: Array<Float64 like Idx<3>> = [1.0, 2.0, 3.0]

@@ -1260,6 +1260,15 @@ let flattenArrayArrow (ty: IRType) : IRType =
         IRTArrow (at.IndexTypes |> List.map SIdx, at.ElemType, at.Identity)
     | _ -> ty
 
+/// A stored array's type as an OPERAND of the next loop: an axis the kernel of the map
+/// that built it contributed (`TDimension`) is an axis of the value like any other, and
+/// the next loop walks it (TypeCheckSupport.reSDimOperand, on the lowered type).
+let operandAxes (ty: IRType) : IRType =
+    match ty with
+    | IRTArrow (slots, elem, identity) when slots |> List.exists (function SIdx ix -> ix.Kind <> SDimension | _ -> false) ->
+        IRTArrow (slots |> List.map (function SIdx ix -> SIdx { ix with Kind = SDimension } | s -> s), elem, identity)
+    | _ -> ty
+
 /// Largest number of cells `zeroValueOf` spells out for an array-typed
 /// component (a struct field, a tuple component, an array element of a zero):
 /// the zero is an explicit array literal, one IR node per cell, so a large
@@ -2149,10 +2158,23 @@ type RandomFillSpec =
 type DerivedKind =
     /// the source's type with its element made real
     | RealCounterpart
+    /// What `real` and `imag` give of each cell: a complex cell's component; a Float64 of an integer one.
+    | ComplexPart
+    /// What `arg` gives of each cell: an angle, a Float64 at every width and without the source's unit.
+    | ComplexAngle
     /// the element of the array the source is
     | ElementOf
     /// The element of an array, or a scalar as it is: the cell a letter names (`T^0`) beside its rank-free `T`.
     | CellOf
+
+/// The element a derived variable's cells have where the source's cells are `et` (the shape-keeping kinds).
+let derivedElem (kind: DerivedKind) (et: ElemType) : ElemType =
+    match kind, et with
+    | ComplexAngle, _ -> ETFloat64
+    | (RealCounterpart | ComplexPart), ETComplex64 -> ETFloat32
+    | (RealCounterpart | ComplexPart), ETComplex128 -> ETFloat64
+    | ComplexPart, (ETInt32 | ETInt64 | ETNat32 | ETNat64) -> ETFloat64
+    | _ -> et
 
 type IRModule = {
     Name: string

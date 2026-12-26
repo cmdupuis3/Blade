@@ -677,7 +677,11 @@ carries its operand's unit, so a count converted at a `Float64<meters>`
 instance is a plain number. A lambda in the body whose own signature does not
 use the letter converts to the function's variable. `abs(x)` over a generic `x: T` is typed as T's
 REAL counterpart -- T itself at a real instance, the component width at a
-complex one -- and `conj` of a real value is the value, so `abs(reduce(c *
+complex one, an array of T's shape where T is an array -- and so is `abs(r)`
+over an unannotated kernel parameter `r`. `real(x)` and `imag(x)` of a value
+whose type is still open are typed the same way, and `arg(x)` as T's shape with
+Float64 cells and no unit, so `reduce(real(r), (+))` folds an unannotated row
+`r`. `conj` of a real value is the value, so `abs(reduce(c *
 conj(c), (+)))` spells |c|^2 once for real and complex rows (the stdlib's
 `variance`).
 
@@ -864,7 +868,7 @@ Over `ArrayExpr` (results are `ArrayExpr`):
 | `stack(A₁..Aₙ)` | → rank+1, fresh leading symmetry class | `stack(A,B,C)(k)` selects array k | Implemented |
 | `transpose(A, p)` | permutation p | hard transpose (data movement on materialize); `transpose(transpose(A,p),q) ≡ transpose(A, q∘p)`; on symmetric arrays with the identity-under-σ permutation it is the identity, on antisymmetric it negates per parity | Implemented |
 | `diag(A, (d₁,d₂))` | rank−1 | collapse two dims to their diagonal | **(planned)** |
-| `join(A₁..Aₙ, d)` | extents add on axis d | concatenate along d; every other axis agrees | Implemented |
+| `join(A₁..Aₙ, d)` | extents add on axis d | concatenate along d; every other axis agrees; a one-axis range (`0..n`, `range<I>`) is an operand of `join` and `stack` like any rank-1 array, any other range is BL4004 | Implemented |
 | `subset(A, d, lo..hi)` | axis d of extent hi − lo | the positions lo ≤ i < hi of axis d, `subset(A,d,lo..hi)(.., i, ..) = A(.., i + lo, ..)`; a copy. d is a literal; lo and hi fold at compile time, 0 ≤ lo < hi ≤ the extent (BL4004; an empty range is BL3039; an extent only the run knows is checked then, BL8006). Every other axis is A's; axis d becomes an unnamed one. Dense axes only ([features/subset-split.md](features/subset-split.md)) | Implemented |
 | `let (l, r) = split(A, d, i)` | | exactly `l = subset(A, d, 0..i)`, `r` = the positions from i to the end; written only so (BL4004 elsewhere), over an axis of known extent; `join(l, r, d) ≡ A` | Implemented |
 | `reverse(A, d)` / `shift(A, d, k, boundary)` | | index reversal (involution) / offset with boundary handling | **(planned)** — the `reverse<I>` virtual array (§7.3) is Implemented |
@@ -1520,7 +1524,10 @@ written with their own names, and ragged arrays come from literals and
 an iteration without an array, is refused (BL4003): a constrained domain, §3.5,
 gives the same pairs.) `RaggedIdx` exists in closed form (lengths visible) and opaque form (lengths
 abstract at function boundaries); both support reduce/extents/indexing, and
-ragged literals construct them directly.
+ragged literals construct them directly. Handed to a generic parameter of its
+rank (`r: T^2`, `r: T`, an unannotated one) a ragged array keeps its rows: the
+call is that of the declaration checked at the array's own type, and what that
+body cannot do over such rows (`extents(r)`) is refused as in the written one.
 
 ### 3.7 Index transforms
 
@@ -1592,7 +1599,9 @@ storage, so the literal that spells a symmetric matrix out reads back as one
 and this rule hands it to the compact class, so ragged data of exactly this
 profile takes its annotation: `Array<T like Idx<n>, RaggedIdx<lens>>`. Any
 other row profile — equal lengths, or lengths that don't step down by one to a
-final 1 — is untouched and still infers rectangular or inline-ragged.
+final 1 — is untouched and still infers rectangular or inline-ragged. Rows of
+unequal lengths are stored in a literal of two levels only: a deeper nest with
+unequal rows that is no triangle is refused (BL3033).
 
 **A ragged literal's shape is the literal's.** `RaggedIdx<lens>` over a literal
 does not size anything: the row lengths and offsets are built from the nesting
@@ -2293,6 +2302,15 @@ argument (BL3001). A parameter declared with a bare variable `T` takes any
 value WHOLE, a scalar or an array of any rank, and the instance's result rank
 is whatever the body computes at that instance (an elementwise body over array
 arguments answers an array of their rank; a body that folds answers a scalar).
+So does a value a kernel of the body captures: with
+`function k(x: T^1, y: U) = method_for(x) <@> lambda(a) -> a * y`, a scalar `y`
+gives a cell per cell of `x` and an array `y` a whole row, as the kernel written
+over that array gives.
+Two bare parameters handed a scalar and an array take each whole too, one letter
+or two: the scalar meets the array where the body computes with both, once, so
+`function tagged(a: T, y: U) = { let q = a * y; (q, 1) }` called with 2.0 and a
+row is ONE tuple, of a row and 1. One letter then gives the two one element type
+and each its own rank, and a result declared `T` the rank the body computes.
 A caret counts dimensions, so every written caret is exact: `T^0` is one
 cell of `T`, a scalar, wherever it is written -- a parameter
 or return, a tuple component, a pack's element, a function type's parameter or
@@ -2318,7 +2336,19 @@ scalar-array arithmetic does, without the call expanding it. Arrays
 passed at one variable may differ in LENGTH: `T^k` fixes the element type, the rank and the symmetry, so each
 parameter has the length of its own argument, static or known only at run
 time, and no call requires two arguments to agree. A result returned at the
-variable has the length of the array the body returns. A LITERAL length a
+variable has the length of the array the body returns.
+The NAMES of the axes are no part of the letter either (owner's ruling, 2026-12-26):
+two arrays over differently named axes may meet at one `T^k`. With
+`function pick(a: T^1, b: T^1) -> T^1 = b`, `pick(xl, yl)` over `LI` and `LJ` is
+`yl`; the result has no name for an axis on which the arguments differ. What
+needs one axis is walking the two TOGETHER, and the refusal is that operation's:
+where the body computes `a * b`, a zip, or a call of a function that does, the call is
+refused as `xl * yl` is, with BL3027 for two names and BL3016 for two literal lengths,
+and so is a map whose kernel does it (`lambda(b: T^1) -> mul(xl, b)` over rows of
+`LJ`). An array of one name twice passes. Two cases keep BL3001 at the call: an
+axis of labels (an `EnumIdx`: without its name it would be read by position), and a
+body in which what is done with the two cannot be read, as where it hands both to a
+function parameter. A LITERAL length a
 parameter's written type states (`v: Array<Float64 like Idx<3>>`) is a claim: an
 argument of another literal length is BL3016 at compile time, and one whose
 length only the run knows is compared at the call, or at a kernel's row, and

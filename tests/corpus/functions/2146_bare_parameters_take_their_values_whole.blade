@@ -1,0 +1,44 @@
+// TEST: Bare parameters take a scalar and an array whole
+// Gap G1143, the owner's ruling of 2026-12-25 on formalism 5.1: the call never broadcasts.
+// `a * y` is a statement of the body, over the whole array, and what follows reads its
+// result: these bodies ran once per cell of ys (an array of tuples, rows turned to columns).
+let ys: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let two: Float64 = 2.0
+function tagged(a: T, y: U) = {
+    let q = a * y
+    (q, 1)
+}
+let t = tagged(two, ys)
+// EXPECT: t = ([2.0, 4.0, 8.0], 1)
+let (q, one) = tagged(ys, two)
+// EXPECT: q = [2.0, 4.0, 8.0]
+// EXPECT: one = 1
+let small = tagged(two, 3.0)
+// EXPECT: small = (6.0, 1)
+function rows(a: T, y: U) = {
+    let q = a * y
+    method_for(0..2) <@> lambda(i) -> Float64(i) * q |> compute
+}
+let r = rows(two, ys)
+// EXPECT: r = [[0.0, 0.0, 0.0], [2.0, 4.0, 8.0]]
+// one letter: its element is one type, its rank each value's own
+function shifted(a: T, b: T) = (a + b, b)
+let (s, b) = shifted(ys, 0.5)
+// EXPECT: s = [1.5, 2.5, 4.5]
+// EXPECT: b = 0.5
+function back(a: T, b: T) -> T = { let h: T = a
+    h - b }
+let bk = back(two, ys)
+// EXPECT: bk = [1.0, 0.0, -2.0]
+let bk2 = back(ys, two)
+// EXPECT: bk2 = [-1.0, 0.0, 2.0]
+// the body runs once: one write for the call
+let mut calls: Array<Int64 like Idx<1>> = [0]
+function counted(a: T, b: T) = {
+    calls(0) = calls(0) + 1
+    a * b
+}
+let c = counted(ys, two)
+// EXPECT: c = [2.0, 4.0, 8.0]
+let n = calls(0)
+// EXPECT: n = 1

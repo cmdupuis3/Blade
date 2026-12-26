@@ -64,143 +64,6 @@ let rec internal treeViewSpine (env: TypeEnv) (e: Expr) : (Expr * Expr list) opt
         treeViewSpine env h |> Option.map (fun (b, prior) -> (b, prior @ [a]))
     | _ -> None
 
-/// ARITY LIFT at a direct call: `add0(A, s)` where `add0(a: T^0, b: T^0)`.
-///
-/// The signature declares ONE rank-0 type variable across several positions,
-/// so a call that MIXES an array with a scalar asks `T` to be two things at
-/// once. The answer arity polymorphism promises -- and the one every
-/// neighbouring construct already gives -- is to LIFT: iterate the array
-/// positions, broadcast the scalar ones, and deduce the output rank from the
-/// arrays. Binary intrinsics do exactly this (`atan2(A, 2.0)`,
-/// `atan2(2.0, A)`, `log_base(A, 10.0)`), and so do the operators
-/// (`A * 2.0`, `100.0 + A`); only the user-defined `T^0` function was left
-/// out, and it did not merely decline -- it emitted a specialization typed
-/// from the FIRST argument and handed it the others verbatim, which g++
-/// rejected with no BL code (see `firstAbstractVarConflict`).
-///
-/// MECHANISM. The same SURFACE re-synthesis `inferBinaryIntrinsic` uses --
-/// `(method_for(...) <@> lambda(..) -> f(..)) |> compute` -- re-inferred from
-/// scratch. So zip co-iteration, array/scalar broadcast in every position,
-/// packed storage, capture analysis and codegen are the ones already proven
-/// for `A + B`; nothing new reaches the back end, and the interpreter needs
-/// no arm of its own because the lifted form is one it already runs. EAGER
-/// (`|> compute`) for the reason `cos(A)` is: a call is a value everywhere
-/// else, so it must not hand back a deferred loop.
-///
-/// The lambda parameters stay UNANNOTATED -- unlike the intrinsics', which
-/// pin Float64 -- because the element type is precisely what `T` becomes:
-/// apply-site unification has to bind it. Scalar positions embed their
-/// SURFACE expression rather than the typed node, so capture analysis sees
-/// the variable references (the array/scalar binop arm's note).
-///
-/// WHAT IT DECLINES, each for a reason that is a refusal rather than a gap:
-///   * a `T^k` parameter with k >= 1 -- that parameter is an ARRAY by
-///     declaration, so a scalar there is the wrong shape, not a broadcast,
-///     and mapping would be inventing an axis;
-///   * array arguments of DIFFERENT ranks -- they share no iteration space,
-///     so there is nothing to deduce an output rank from;
-///   * a signature whose positions each own their own variable -- there is no
-///     conflict to resolve, and today's meaning stands.
-/// Every declined shape falls through to `dispatchAppOrIndex`, where
-/// `firstAbstractVarConflict` judges it.
-///
-/// RE-ENTRY is impossible: the synthesized inner call has an unresolved
-/// lambda parameter in every array position, and the trigger below requires
-/// every argument rank to be KNOWN.
-let internal tryArityLiftCall (env: TypeEnv) (func: Expr) (args: Expr list)
-                              (tArgs: TypedExpr list) (funcTy: IRType) : Expr option =
-    // The lift's element-agreement gate must see the same contextual literal
-    // widths as the ordinary call judgment. A Float64 array fixes a scalar
-    // float literal to Float64 before deciding whether it can broadcast.
-    let tArgs = adaptLiteralArgs env (env.Shared.Subst.Resolve funcTy) tArgs
-    match env.Shared.Subst.Resolve funcTy with
-    | FuncElem (paramTys, _) when paramTys.Length = args.Length
-                                  && args.Length = tArgs.Length
-                                  && args.Length > 1
-                                  && not (paramTys |> List.exists (fun t -> (env.Shared.Subst.Resolve t).IsIRTPoly)) ->
-        // Every parameter must be an OPEN signature variable of any rank: the
-        // caret-free spellings `T` / `T<u>`. `GetArityConstraint` is what
-        // separates those from `T^k` (`LookupOrCreateTypeVar` records the pin
-        // only when the caret is >= 1); a written `T^0` is a declared scalar
-        // (declaredScalarsOfCallee, below).
-        let openRank0Var (t: IRType) =
-            match env.Shared.Subst.Resolve t with
-            | IRTInfer id
-            | IRTUnitAnnotated (IRTInfer id, _) ->
-                (match env.Shared.Subst.GetArityConstraint id with
-                 | Some k when k > 0 -> None
-                 | _ -> Some id)
-            | _ -> None
-        let varIds = paramTys |> List.map openRank0Var
-        let argRanks = tArgs |> List.map (fun a -> concreteRankOf env.Shared.Subst a.Type)
-        // A position the signature WRITES `T^0` at declares a scalar (note 5):
-        // an array there is refused at the call, never lifted around. (A scalar
-        // there beside an array at an any-rank position still lifts.)
-        let declaresScalar =
-            match func.Kind with
-            | ExprKind.ExprVar name ->
-                (match lookupVar name env with
-                 | Some vi ->
-                     (declaredScalarArgClash env (mkTyped (TExprVar (name, vi.VarId, None)) vi.Type)
-                                             (tArgs |> List.map (_.Type))).IsSome
-                 | None -> false)
-            | _ -> false
-        if declaresScalar then None
-        elif (varIds |> List.exists Option.isNone) || (argRanks |> List.exists Option.isNone) then None
-        else
-            let ids = varIds |> List.map Option.get
-            let ranks = argRanks |> List.map Option.get
-            let arrayRanks = ranks |> List.filter (fun r -> r > 0) |> List.distinct
-            // MIXED, and unambiguously so: at least one array position, at
-            // least one scalar position, and all array positions at ONE rank.
-            if arrayRanks.Length <> 1 || not (List.contains 0 ranks) then None
-            // ... and the disagreement must actually land on a SHARED
-            // variable. Distinct variables per position (`f(a: T^0, b: U^0)`)
-            // have nothing to reconcile, and lifting them would change the
-            // meaning of a call that is already well typed.
-            elif not (List.zip ids ranks
-                      |> List.groupBy fst
-                      |> List.exists (fun (_, g) -> (g |> List.map snd |> List.distinct).Length > 1)) then None
-            // ... and the positions sharing a variable must agree on their
-            // ELEMENT exactly (formalism 2.4: no argument converts implicitly):
-            // `add0([0.5, 0.5], 1)` is refused at the `1` by the call
-            // judgment's firstAbstractVarConflict, not lifted into a kernel
-            // whose `add0(__x, 1)` would retype the array's elements.
-            elif (let elems = tArgs |> List.map (fun a -> concreteElemOf env.Shared.Subst a.Type)
-                  List.zip ids elems
-                  |> List.groupBy fst
-                  |> List.exists (fun (_, g) ->
-                      (g |> List.choose snd |> List.distinct).Length > 1)) then None
-            else
-                let sp = args |> List.fold (fun acc (a: Expr) -> mergeSpan acc a.Span) func.Span
-                let uid = env.Shared.Builder.FreshId()
-                let arrPositions =
-                    ranks |> List.mapi (fun i r -> (i, r))
-                          |> List.filter (fun (_, r) -> r > 0)
-                          |> List.map fst
-                let pname i = $"__al{uid}_{i}"
-                let lamParams =
-                    arrPositions
-                    |> List.map (fun i ->
-                        ({ Name = pname i; Type = None; Default = None; NameSpan = noSpan } : LambdaParam))
-                let newArgs =
-                    args |> List.mapi (fun i a ->
-                        if List.contains i arrPositions then mkExpr a.Span (ExprVar (pname i)) else
-                        // Re-entry infers surface syntax again: preserve the
-                        // width the array just taught this literal, rather
-                        // than defaulting it anew inside the lifted lambda.
-                        match literalOnlyElem env.Shared.Subst (tArgs[i]) with
-                        | Some et -> ascribeLiteralOnly et a
-                        | None -> a)
-                let former =
-                    match arrPositions with
-                    | [i] -> mkExpr sp (ExprMethodFor [args[i]])
-                    | many -> mkExpr sp (ExprMethodFor [mkExpr sp (ExprZip (many |> List.map (fun i -> args[i])))])
-                let body = mkExpr sp (ExprApp (func, newArgs))
-                Some (mkExpr sp (ExprCompute (mkExpr sp (ExprBinOp (Elementwise, OpApply,
-                          former, mkExpr sp (ExprLambda (lamParams, None, body)))))))
-    | _ -> None
-
 /// One INTRINSIC SPECIAL FORM (inferExprInner's intrinsicForms table): given the
 /// environment, the whole call, its head name and its arguments, the typed call --
 /// or ValueNone when the call's shape or the form's guard does not hold (the form
@@ -1335,10 +1198,7 @@ and inferGeneralApp (env: TypeEnv) (func: Expr) (args: Expr list) (expr: Expr) :
             tLamR
             |> Result.map (fun te ->
                 if te.Span.StartLine = 0 && func.Span.StartLine > 0 then { te with Span = func.Span } else te)
-            |> Result.bind (fun tLam ->
-                match tryArityLiftCall env func args tArgs tLam.Type with
-                | Some synth -> inferExpr env synth
-                | None -> dispatchAppOrIndex env tLam tArgs |> Result.bind (stampValueCall env)))
+            |> Result.bind (fun tLam -> dispatchAppOrIndex env tLam tArgs |> Result.bind (stampValueCall env)))
     | _ ->
     inferCallee env func |> Result.bind (fun tFunc ->
     // A block's generic function handed an array: a call of its array variant.
@@ -1537,13 +1397,7 @@ and inferGeneralApp (env: TypeEnv) (func: Expr) (args: Expr list) (expr: Expr) :
                 // typed at its own copy of the signature by inferExpr. The call
                 // judgment decides the copy with the callee's, genericUseCopiesOf
                 // (gap G804), or a later use of the result does, `keep(dbl)(4)`.)
-                // ARITY LIFT before dispatch: a call that mixes arrays
-                // and scalars across ONE rank-0 signature variable is
-                // re-synthesized as the map it means. Declines fall
-                // through to dispatchAppOrIndex, which judges them.
-                match tryArityLiftCall env func args tArgs tFunc.Type with
-                | Some synth -> inferExpr env synth
-                | None -> dispatchAppOrIndex env tFunc tArgs |> Result.bind (stampValueCall env)))
+                dispatchAppOrIndex env tFunc tArgs |> Result.bind (stampValueCall env)))
 
 /// The object of `obj.name`, inferred. A bare name that is bound to nothing is
 /// most often a module's (`st.std` after `import stats as st`), so its error says
@@ -1651,10 +1505,29 @@ and inferArrayOfCells (env: TypeEnv) (cells: TypedExpr list) : TypeResult<TypedE
     |> Result.bind (agreeElements env)
     |> Result.bind (fun tElems ->
         let arrTy = inferArrayLitType env.Shared.Builder tElems
+        // Rows of unequal lengths are stored at two levels only (RaggedIdx). A deeper nest
+        // took the first row's lengths and filled the others with zeros (gap G1141).
+        // (A nest that spells a symmetric store is one group, not rows.)
+        let rec levels (e: TypedExpr) : int * bool =
+            match tryLiteralArrayElements e with
+            | Some cs ->
+                let below = cs |> List.map (fun c -> (c, levels c))
+                let depth = below |> List.map (snd >> fst) |> List.fold max 0
+                let lengths = cs |> List.map (tryLiteralArrayElements >> Option.map List.length)
+                (depth + 1, below |> List.forall (snd >> snd) && (lengths |> List.distinct |> List.length) <= 1)
+            | None -> (0, true)
+        let unevenDeeperNest =
+            let below = tElems |> List.map levels
+            let lengths = tElems |> List.map (tryLiteralArrayElements >> Option.map List.length)
+            below |> List.exists (fun (depth, _) -> depth >= 2)
+            && (below |> List.exists (snd >> not) || (lengths |> List.distinct |> List.length) > 1)
+            && arrTy.IndexTypes |> List.forall (fun ix -> ix.Symmetry = SymNone)
         match namedRowExtentClash env arrTy tElems with
         | Some (row, e) ->
             if row.Span.StartLine > 0 then setCurrentExprSpan row.Span
             Error e
+        | None when unevenDeeperNest ->
+            Error (NotYetSupportedErr "an array literal of three or more levels whose rows have unequal lengths: rows of their own lengths are stored in a literal of two levels (`[[1, 2], [3]]`) only. Make the rows equal, or keep each two-level table in a binding of its own.")
         | None -> Ok (mkTyped (TExprArrayLit (tElems, arrTy)) (mkArrayLike arrTy)))
 
 // ---- Virtual arrays ----
@@ -2825,6 +2698,10 @@ and inferReduceGeneral (env: TypeEnv) (array: Expr) (kernel: Expr) (init: Expr o
                 | _ -> env.Shared.Builder.FreshInferType()
             | _ -> env.Shared.Builder.FreshInferType()
         (match env.Shared.Subst.Resolve(tArr.Type) with
+         // A projection of an open value (`reduce(real(r), (+))`, `reduce(abs(row), k)`): the value is the row, and
+         // the cells folded are its cells' parts (G1115, G493).
+         | OpenVar arrVid when not (env.Shared.Subst.ShapeSources arrVid).IsEmpty ->
+            requireArrayArgMinRank env tArr "reduce" (max 1 (defaultArg axisCountOpt 1)) |> ignore
          | OpenVar arrVid ->
             let elemType = deduceElemFromKernel ()
             // ELEMENT POLYMORPHISM SURVIVES THE SHAPE, as in
@@ -3199,7 +3076,19 @@ and inferMask (env: TypeEnv) array pred : TypeResult<TypedExpr> =
                 | TExprLambda info when info.Params.Length = 1 ->
                     met |> nameMemberClash env (fun () -> kernelSlotLabel env tPred 0) (info.Params[0].Type) arrTy.ElemType
                 | _ -> met
-            unifyPredParam |> Result.bind (fun () ->
+            // Its answer keeps or drops the cell, so it is one Bool: an array one (`a > ys`
+            // over an array `ys`) was tested as a pointer, true at every cell (gap G1140).
+            // (An answer still open is a generic body's: its instances are judged.)
+            let answersBool () =
+                match env.Shared.Subst.Resolve tPred.Type with
+                | FuncElem (_, ret) ->
+                    (match IR.stripUnits (env.Shared.Subst.Resolve ret) with
+                     | IRTScalar ETBool | IRTInfer _ -> Ok ()
+                     | t ->
+                         if pred.Span.StartLine > 0 then setCurrentExprSpan pred.Span
+                         Error (TypeMismatchErr $"mask(A, predicate): the predicate answers one Bool per cell, whether to keep it, and this one answers {ppIRType t}. Compare the cell with a scalar (`x > 0.0`), or fold an array of answers into one Bool."))
+                | _ -> Ok ()
+            unifyPredParam |> Result.bind answersBool |> Result.bind (fun () ->
                 // (F2: and its field reads / tuple projections of that
                 // parameter take their types: `lambda(q) -> q.ok`)
                 settleOpenProjections env tPred
@@ -4472,7 +4361,30 @@ and inferApplySeededKernel (env: TypeEnv) (left: Expr) (right: Expr) : TypeResul
         Some (inferLambdaHinted env parms wc body [] (storedLoopHints parms.Length).Value)
     | Some operands, ExprKind.ExprLambda (parms, wc, body)
             when parms.Length = operands.Length ->
-        let seedOf (o: Expr) =
+        // A cell the body hands to a bare parameter of a declared function, beside another
+        // argument (`lambda(z) -> mul(ys, z)`): the call is that at its values' ranks
+        // (formalism 5.1), and an open `z` took the rank of `ys` there -- the kernel read the
+        // whole operand as its cell (gap G1147).
+        let handsOnWhole (p: LambdaParam) =
+            let mutable found = false
+            let handed (e: Expr) =
+                match e.Kind with
+                | ExprKind.ExprApp ({ Kind = ExprKind.ExprVar f }, args) when args.Length > 1 ->
+                    let paramTys =
+                        match declIdOfName env f, lookupVar f env with
+                        | Some _, Some vi -> (match env.Shared.Subst.Resolve vi.Type with FuncElem (ps, _) -> ps | _ -> [])
+                        | _ -> []
+                    paramTys.Length >= args.Length
+                    && List.zip (List.truncate args.Length paramTys) args |> List.exists (fun (t, a) ->
+                        (match a.Kind with ExprKind.ExprVar v -> v = p.Name | _ -> false)
+                        && (match IR.stripUnits (env.Shared.Subst.Resolve t) with
+                            | IRTInfer v -> env.Shared.Subst.GetArityConstraint v |> Option.forall (fun k -> k < 1)
+                            | _ -> false))
+                | _ -> false
+            if p.Type.IsNone then
+                Blade.Unfold.mapExprPre (fun e -> (if handed e then found <- true); None) body |> ignore
+            found
+        let seedOf (p: LambdaParam) (o: Expr) =
             match o.Kind with
             | ExprKind.ExprRange [ TyNamed (n, []) ] -> enumValueTypeOf env n
             | ExprKind.ExprRange [ TyCompoundIdx mask ] -> maskedKeyOf mask |> Option.bind (enumValueTypeOf env)
@@ -4498,11 +4410,12 @@ and inferApplySeededKernel (env: TypeEnv) (left: Expr) (right: Expr) : TypeResul
                            // partner already gives, so they are not
                            // seeded (no change for them).
                            | IRTScalar (ETFloat32 | ETInt32 | ETNat32 | ETNat64 | ETComplex64) -> Some (env.Shared.Subst.Resolve at.ElemType)
+                           | IRTScalar _ when handsOnWhole p -> Some (env.Shared.Subst.Resolve at.ElemType)
                            | _ -> None)
                       | _ -> None)
                  | None -> None)
             | _ -> None
-        let seeds = operands |> List.map seedOf
+        let seeds = List.map2 seedOf parms operands
         // G114: an operand the G110 seed does not reach (a rank >= 2
         // array, an operand expression) HINTS its narrow element: the
         // parameter stays open -- its body decides cell or row -- and
@@ -8768,6 +8681,10 @@ and private recordNestedFunction (env: TypeEnv) (binding: Binding) (funcId: IRId
     let settled = settleDeclArrowApps env funcId (info.Params |> List.map _.Type)
     noteAxisSubscriptParams env funcId info.Params info.Body
     noteTupleInstanceParams env funcId (info.Params |> List.map (fun tp -> (tp.Index, tp.Type))) info.Body
+    (match binding.Value.Kind with
+     | ExprKind.ExprLambda (parms, _, _) when parms.Length = info.Params.Length ->
+         noteMixedRankParams env funcId (parms |> List.map _.Type) (info.Params |> List.map (fun tp -> (tp.Index, tp.Type))) info.Body
+     | _ -> ())
     noteKeyObservations env obligations info.Body
     recordNestedUnits env funcId binding.Type.IsNone info
     recordDerivedDemands env sigVarLo obligations
@@ -8782,6 +8699,12 @@ and private recordNestedFunction (env: TypeEnv) (binding: Binding) (funcId: IRId
             | _ -> []
         shared.FuncGenericObligations[funcId] <- prior @ kept
     let isPack = info.Params |> List.exists (fun tp -> (shared.Subst.Resolve tp.Type).IsIRTPoly)
+    recordCoIterations env funcId (info.Params |> List.map (_.VarId)) info.Body
+    // Which row a map with this kernel hands back is read from the body, as a declaration's is (rowInlineFn, G1121).
+    (match binding.Pattern.Kind with
+     | PatternKind.PatVar name when not isRecursive && not isPack && not (shared.AssignedNames.Contains name) ->
+         shared.FuncRowBodies[funcId] <- (info.Params |> List.map (_.VarId), info.Body)
+     | _ -> ())
     (match binding.Value.Kind, binding.Pattern.Kind with
      | _ when isRecursive -> shared.RecursiveNestedFunctions.Add funcId |> ignore
      | ExprKind.ExprLambda (parms, whereClause, body), PatternKind.PatVar name
@@ -8790,7 +8713,8 @@ and private recordNestedFunction (env: TypeEnv) (binding: Binding) (funcId: IRId
                       || shared.FuncArrowObligations.ContainsKey funcId
                       || shared.FuncTupleInstanceParams.ContainsKey funcId
                       || shared.FuncAxisSubscriptParams.ContainsKey funcId
-                      || shared.FuncAxisLabelParams.ContainsKey funcId) ->
+                      || shared.FuncAxisLabelParams.ContainsKey funcId
+                      || info.Params |> List.exists (fun tp -> not (Set.isEmpty (freeInferVars shared.Subst (shared.Subst.Resolve tp.Type))))) ->
          let source : FunctionDecl =
              { Name = name; TypeParams = []
                Params =

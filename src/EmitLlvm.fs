@@ -567,10 +567,11 @@ let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) 
             match e with
             | IRApp (f, _, _) -> resolveCallable f |> Option.exists (fun cl -> acc.Contains cl.Id)
             | _ -> false
+        let closedFrames = (Blade.CodeGenState.emission ()).Facts.ClosedFrames.Value
         // May the return be an array this body or a callee made, or a row of one, and
         // never storage of a `mut` parameter (which is handed back as itself) or of an
         // origin this does not follow? The body then settles which it is.
-        let mayBeOwn (lets: (IRId * IRExpr) list) (retExpr: IRExpr) =
+        let mayBeOwn (f: IRCallable) (lets: (IRId * IRExpr) list) (retExpr: IRExpr) =
             // Some true: made here; Some false: the caller's or the module's; None: not followed
             // WALKER: whitelist -- names, rows, calls and the arms of an `if`; default None = "not followed", safe because the return is then not claimed
             let rec made (lets: (IRId * IRExpr) list) (seen: Set<IRId>) (e: IRExpr) : bool option =
@@ -586,12 +587,27 @@ let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) 
                      | [] -> Some false
                      | _ -> None)
                 | IRIndex (base', _, _) when (match Blade.IR.stripUnits (typeOf e) with ArrayElem _ -> true | _ -> false) -> made lets seen base'
+                // one array of a tuple a call, an `eigh` or an `lu` made (gap G981): the
+                // rest of the tuple is freed with the body
+                | IRTupleProj _ when (match Blade.IR.stripUnits (typeOf e) with ArrayElem _ -> true | _ -> false) -> tupleMade lets seen e
                 | IRLet (id, v, rest) -> made ((id, v) :: lets) seen rest
                 | IRIf (_, a, b) -> Option.map2 (||) (made lets seen a) (made lets seen b)
                 | _ -> None
+            // WALKER: spine -- the selections and names down to the value that made the tuple; default None = "not followed", safe because the return is then not claimed
+            and tupleMade (lets: (IRId * IRExpr) list) (seen: Set<IRId>) (e: IRExpr) : bool option =
+                match e with
+                | IRTupleProj (b, _, _) -> tupleMade lets seen b
+                | IRApp _ | IREigh _ | IRLu _ | IRCompute (IREigh _ | IRLu _ | IRFusion _ | IRParallel _) -> Some true
+                | IRVar (id, _) when not (seen.Contains id) ->
+                    (match lets |> List.filter (fun (i, _) -> i = id) with
+                     | [ (_, v) ] -> tupleMade lets (seen.Add id) v
+                     | _ -> None)
+                | _ -> None
             made lets Set.empty retExpr = Some true
             && not (collectVarRefsIR retExpr |> Set.exists (Blade.CodeGenExprSupport.mayBeLentWith lent ownedCall lets))
-            && retExpr :: List.map snd lets |> List.forall (Blade.CodeGenExprSupport.exprMayRetain >> not)
+            // (a function whose arrays all end with its call may also point its names at others)
+            && (closedFrames.Contains f.Id
+                || retExpr :: List.map snd lets |> List.forall (Blade.CodeGenExprSupport.exprMayRetain >> not))
         let settled = HashSet<IRId>()
         let lent = lentReturns
         let compared = comparedReturns
@@ -614,11 +630,15 @@ let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) 
         // its arms return, and each arm must be, in this lane, a parameter or a row of one,
         // or a pool that this body or a callee made.
         let shared (fid: IRId) = Blade.CodeGenExprSupport.freshReturnOf (IRVar (fid, IRTUnit))
-        let choosesPools (lets: (IRId * IRExpr) list) (retExpr: IRExpr) =
+        // WALKER: whitelist -- the arms of a returned choice, a name of one among them; default false = "not a pool this lane can compare", safe because the return is then not claimed (a leak)
+        let rec choosesPools (lets: (IRId * IRExpr) list) (retExpr: IRExpr) =
+            StackGuard.check "returned choice" Blade.Ast.noSpan
             Blade.CodeGenLoopNest.returnedArms retExpr |> List.forall (fun arm ->
                 match arm with
                 | IRVar (id, _) | IRIndex (IRVar (id, _), _, _) ->
                     (match lets |> List.filter (fun (l, _) -> l = id) with
+                     // (a choice under a name, gap G1107)
+                     | [ (_, ((IRIf _ | IRMatch _) as choice)) ] when arm.IsIRVar -> choosesPools (lets |> List.filter (fun (l, _) -> l <> id)) choice
                      | [ (_, v) ] -> arm.IsIRVar && owns v
                      | [] -> true
                      | _ -> false)
@@ -628,8 +648,21 @@ let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) 
         // ... or no array outlives a call but the one returned, and every value that one is
         // given is a pool of the call (gaps G705, G710, G981): this frame frees every other
         // pool it made, whichever names held them, and spares the returned one.
-        let madeByCall = Blade.CodeGenLoopNest.madeByCall m
-        let closedFrames = (Blade.CodeGenState.emission ()).Facts.ClosedFrames.Value
+        let originsInCall = Blade.CodeGenLoopNest.originsInCall m
+        // what a call hands back of its arguments, or makes, as this lane proved it (gap G964)
+        let lentBy (call: IRExpr) (path: Blade.CodeGenState.FreshReturnMember) =
+            match call with
+            | IRApp (f, args, _) when path.IsEmpty ->
+                (match resolveCallable f with
+                 | Some cl when lent.Contains cl.Id ->
+                     (match shared cl.Id with
+                      | Blade.CodeGenState.LentOrNew (positions, mayBeNew) when positions |> List.forall (fun i -> i < args.Length) ->
+                          Some (positions |> List.map (fun i -> args[i]), mayBeNew)
+                      | _ -> None)
+                 | _ -> None)
+            | _ -> None
+        let madeByCall lentBy copiedTo f e =
+            originsInCall owns copiedTo (fun _ _ -> false) lentBy f e |> Option.exists (fun from -> from.Handed.IsEmpty)
         let rec fix () =
             let mutable changed = false
             for (f, (lets, retExpr)) in unrolled do
@@ -681,13 +714,19 @@ let private computeModuleFacts (m: IRModule) (callables: Map<IRId, IRCallable>) 
                                 | Some cl -> acc.Contains cl.Id
                                 | None -> false
                             | _ -> false
-                    if fresh || (closedFrames.Contains fid && madeByCall owns copiedTo f retExpr) then
+                    if fresh || (closedFrames.Contains fid && madeByCall (fun _ _ -> None) copiedTo f retExpr) then
                         acc.Add fid |> ignore
+                        changed <- true
+                    // ... and where a call hands one of them back, every pool but the returned
+                    // one is told by its pointer (`y = pick(k, x); x = pick(k, y); x`)
+                    elif closedFrames.Contains fid && madeByCall lentBy copiedTo f retExpr then
+                        acc.Add fid |> ignore
+                        compared.Add fid |> ignore
                         changed <- true
             if changed then fix ()
             else
                 // (one at a time: a claim can make a caller's return fresh as it stands)
-                match unrolled |> List.tryFind (fun (f, (lets, retExpr)) -> not (acc.Contains f.Id) && mayBeOwn lets retExpr) with
+                match unrolled |> List.tryFind (fun (f, (lets, retExpr)) -> not (acc.Contains f.Id) && mayBeOwn f lets retExpr) with
                 | Some (f, _) ->
                     acc.Add f.Id |> ignore
                     settled.Add f.Id |> ignore
@@ -13936,6 +13975,8 @@ let private emitFunctionBody (c: Ctx) (cl: IRCallable) (sym: string) : string li
              ln c (sprintf "br label %%%s" lDone)
              lbl c lDone
              popPoolScope c None true
+             for (k, r) in resultLengths do
+                 ln c ($"store i64 {grpCellsOp result.Groups[k]}, ptr {r}")
              framePop c
              let returned = freshReg c
              ln c ($"{returned} = load ptr, ptr {chosen}")
@@ -15119,7 +15160,9 @@ let private tryEmitProgramNamedUnguarded (programName: string) (program: IRProgr
             (Blade.CodeGenExprSupport.reboundVarIdsCell ()).Value <- Blade.CodeGenExprSupport.computeReboundVarIds m
             (Blade.CodeGenState.emission ()).Facts.LentParamIds.Value <- Blade.Lowering.lentParamIds m
             // (no closure of this lane takes a `frame_pools`: a frame frees what it made by itself)
-            (Blade.CodeGenState.emission ()).Facts.ClosedFrames.Value <- fst (Blade.CodeGenLoopNest.computeClosedFrames m)
+            let (closedFrames, withoutLets, _) = Blade.CodeGenLoopNest.computeClosedFrames m
+            (Blade.CodeGenState.emission ()).Facts.ClosedFrames.Value <- closedFrames
+            (Blade.CodeGenState.emission ()).Facts.ClosedWithoutLets.Value <- withoutLets
             (Blade.CodeGenExprSupport.freshReturnFactsCell ()).Value <- Blade.CodeGenLoopNest.computeFreshReturnFacts m
             // A target a kernel captures is admitted too (G508's certificate: a serial scalar kernel folded on the spot):
             // this lane emits such a kernel in its reader's own frame, where the target's slot is the one slot there is;

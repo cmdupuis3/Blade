@@ -1,0 +1,46 @@
+// TEST: A scalar and an array handed on whole to another generic function
+// Gap G1144: the caller's result was typed as its first argument (BL9002). A generic
+// caller's own array and cell, a fixed scalar and a nested function take the same route.
+let ys: Array<Float64 like Idx<3>> = [1.0, 2.0, 4.0]
+let two: Float64 = 2.0
+function m(p: T, q: U) = p * q
+function k(a: T, y: U) = m(a, y)
+let r = k(two, ys)
+// EXPECT: r = [2.0, 4.0, 8.0]
+let r2 = k(ys, two)
+// EXPECT: r2 = [2.0, 4.0, 8.0]
+let r3 = k(two, two)
+// EXPECT: r3 = 4.0
+function scaled(v: T^1, c: T^0) = m(v, c)
+let r4 = scaled(ys, two)
+// EXPECT: r4 = [2.0, 4.0, 8.0]
+function by_first(v: T^1) = m(v, v(1))
+let r5 = by_first(ys)
+// EXPECT: r5 = [2.0, 4.0, 8.0]
+function doubled(a: T) = m(a, two)
+let r6 = doubled(ys)
+// EXPECT: r6 = [2.0, 4.0, 8.0]
+let r7 = doubled(two)
+// EXPECT: r7 = 4.0
+function nested(a: T, y: U) = {
+    function h(p, q) = p + q
+    (h(a, y), a)
+}
+let (r8, r9) = nested(two, ys)
+// EXPECT: r8 = [3.0, 4.0, 6.0]
+// EXPECT: r9 = 2.0
+let r10 = method_for(ys) <@> lambda(z) -> reduce(k(z, ys), (+)) |> compute
+// EXPECT: r10 = [7.0, 14.0, 28.0]
+// a commuting claim is about two values of one rank
+function prod(a: T, b: T) where comm(a, b) = a * b
+let r11 = prod(ys, two)
+// EXPECT: r11 = [2.0, 4.0, 8.0]
+let r12 = method_for(ys) <@> lambda(z) -> m(ys, z) |> compute
+// EXPECT: r12 = [[1.0, 2.0, 4.0], [2.0, 4.0, 8.0], [4.0, 8.0, 16.0]]
+function inner(a, b) = {
+    function g(p, q) = (p * q, q)
+    g(a, b)
+}
+let (r13, r14) = inner(ys, two)
+// EXPECT: r13 = [2.0, 4.0, 8.0]
+// EXPECT: r14 = 2.0

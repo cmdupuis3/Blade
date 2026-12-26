@@ -1,7 +1,0 @@
-// TEST: a nested function called with a scalar beside an enclosing array is refused (rejects)
-// Its result is typed as its own argument, so there is no array to hold the cells:
-// BL9002 before.
-function f(b) = { let m = lambda(z) -> z + b; m(1.0) }
-let ok = f(2.0)
-let r = f([1.0, 2.0])
-// ERROR: BL3019 @ 5:11

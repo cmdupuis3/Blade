@@ -108,6 +108,8 @@ namespace nested_array_utilities {
         // `data` is the array's own pointer: the body may return one of them under the other name, and spares it.
         template<typename F>
         void keep(const void* data, F free) { pools.emplace_back(data, std::move(free)); }
+        // A table alone.
+        void table(const size_t* t) { tables.push_back(t); }
         void cells(const void* returned = nullptr) {
             for (auto& pool : pools)
                 if (returned == nullptr || pool.first != returned) pool.second();
@@ -127,6 +129,19 @@ namespace nested_array_utilities {
             } else {
                 tables.push_back(owns ? to.extents : from.extents);
                 to = from;
+            }
+        }
+        // The same for an array whose table is somebody else's: `to` never holds that one.
+        template<typename T, size_t N>
+        void adopt(Array<T, N>& to, const Array<T, N>& from, bool owns) {
+            bool same = to.extents != nullptr;
+            for (size_t d = 0; same && d < N; d++) same = to.extents[d] == from.extents[d];
+            if (same) to.data = from.data;
+            else {
+                size_t* own = new size_t[N];
+                for (size_t d = 0; d < N; d++) own[d] = from.extents[d];
+                tables.push_back(owns ? to.extents : own);
+                to = { from.data, own };
             }
         }
     };

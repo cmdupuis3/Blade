@@ -57,7 +57,8 @@ let labels = method_for(range<CompoundIdx<big>>) <@> lambda(r) -> r |> compute
 mask : Array<T like I> × (T -> Bool) -> Array<Bool like I>
 ```
 
-One pass; `m(i) = pred(A(i))`. The result keeps **A's own index space** — no
+One pass; `m(i) = pred(A(i))`. The predicate answers one Bool per cell: a number or
+an array (`a > ys` over an array `ys`) is refused (BL3001). The result keeps **A's own index space** — no
 values are copied and no compaction happens here. Compaction is deferred to
 `compound`, so a mask composes with companion columns over the same index space
 (the coordinates still mean the same thing).

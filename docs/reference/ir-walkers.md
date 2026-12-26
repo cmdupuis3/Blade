@@ -41,7 +41,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 
 <!-- BEGIN GENERATED: blade test ir-traversal --write -->
 
-704 hand-written IR walkers in src/: 190 in state 2, 494 in state 3, 20 open findings, 0 unclassified.
+733 hand-written IR walkers in src/: 190 in state 2, 523 in state 3, 20 open findings, 0 unclassified.
 
 | file | function | lines | state | how it treats an unlisted case |
 |---|---|---|---|---|
@@ -140,14 +140,16 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenCuda.fs | `walk` | 5 | 3 | spine -- follows the kernel body's let chain through bindLet; default renderScalar tail = "the body's scalar value", safe because renderScalar is the device evaluator (it refuses unlisted nodes through err) |
 | src/CodeGenCuda.fs | `coIterationGuardLines/valuesInScope` | 4 | 2 | generic descent |
 | src/CodeGenCuda.fs | `materializeApplyOperands/valuesInScope` | 4 | 2 | generic descent |
+| src/CodeGenExpr.fs | `callArm` | 8 | 3 | spine -- the arms of the choice under its ifs and matches; default false = "an arm that makes nothing" |
 | src/CodeGenExpr.fs | `off` | 9 | 3 | spine -- the subscripts and members selected on the way down to the call; default None = "read off no call", safe because the operand's text then stays as it is |
 | src/CodeGenExpr.fs | `kernelOwnedLetIn/walk` | 43 | 2 | generic descent |
 | src/CodeGenExpr.fs | `blockReleases/rooted` | 5 | 3 | spine -- a view, member or field down to the name it is of; default false = "not a part of the storage", safe because the read is then judged as it was written, which only declines more |
 | src/CodeGenExpr.fs | `blockReleases/copied` | 10 | 2 | generic descent |
+| src/CodeGenExpr.fs | `ownedCallFreeWith/frees` | 6 | 3 | spine -- the calls freshCallChoice admitted; default [] = "no call", which it admits none of |
 | src/CodeGenExpr.fs | `private/off` | 6 | 3 | spine -- the members selected on the way down to the call; default None = "read off no call", safe because the text stays as it is |
 | src/CodeGenExpr.fs | `withBlockTails/chain` | 6 | 3 | spine -- the lets of a block whose own blocks end where it ends, through the respellings the renderers make; default [] = "the chain's value", whose lets end before the block does and are not listed (their arrays stay unfreed) |
 | src/CodeGenExpr.fs | `orderFreeComponent` | 14 | 2 | generic descent |
-| src/CodeGenExpr.fs | `exprToCppCore` | 346 | 2 | generic descent |
+| src/CodeGenExpr.fs | `exprToCppCore` | 348 | 2 | generic descent |
 | src/CodeGenExpr.fs | `renderAppExpr` | 85 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderProdSumExpr/isParam` | 4 | 2 | generic descent |
 | src/CodeGenExpr.fs | `renderFullTabulatedAccess` | 53 | 2 | exhaustive (no default arm) |
@@ -156,7 +158,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenExpr.fs | `renderReduceExpr` | 273 | 3 | evaluator -- renders an expression-position fold; the defaults pick the general IIFE path, "not a bare range", "dense operand", "guard needed", and a kernel that is neither callable nor a function value is refused (exprError) |
 | src/CodeGenExpr.fs | `kernelLetCopy` | 61 | 3 | spine -- copies an assignable kernel-local let mut c = G of a supported stored array; the effect visitor flags every IRAssign, call (IRApp view covers IRAppAt) and callable reference; defaults keep the plain binding exactly where the interpreter aliases |
 | src/CodeGenExpr.fs | `kernelLetCopy/elementOnly` | 13 | 2 | generic descent |
-| src/CodeGenExpr.fs | `renderLetBlock` | 146 | 2 | exhaustive (no default arm) |
+| src/CodeGenExpr.fs | `renderLetBlock` | 148 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderUnitStmts` | 97 | 2 | exhaustive (no default arm) |
 | src/CodeGenExpr.fs | `renderExtentExpr` | 96 | 3 | evaluator -- renders extents(a, dim): gather bind, group length, static literal, run-time extents table, range extent; the defaults fall to the general table read, and a non-array operand is refused (exprError) |
 | src/CodeGenExpr.fs | `renderExtentExpr/namesOnlyInScope` | 4 | 2 | generic descent |
@@ -179,9 +181,12 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenExprSupport.fs | `returnedMembers/within` | 6 | 3 | spine -- the members of nested tuple and struct literals; default = one member, whatever it is |
 | src/CodeGenExprSupport.fs | `returnedMemberPath` | 6 | 3 | spine -- projections and fields down to a name; default None = "no part of the carrier", which the caller judges as an ordinary expression |
 | src/CodeGenExprSupport.fs | `computeFixedTableReturns/fixedTable` | 16 | 3 | whitelist -- a literal, a map, a name bound to one, or a tail call; default false = "a table of another origin", safe because the return then settles it |
+| src/CodeGenExprSupport.fs | `settledChoiceTables/tables` | 10 | 3 | spine -- the calls that are arms, under ifs and matches; default [] = "makes no array", a name, a row or a member |
+| src/CodeGenExprSupport.fs | `settledChoiceTables/select` | 7 | 3 | evaluator -- the same arms, each rendered in its place; default = the arm as written |
+| src/CodeGenExprSupport.fs | `handingBackParts/rootOf` | 5 | 3 | spine -- members down to the name they are read off; default None = "no name" |
+| src/CodeGenExprSupport.fs | `handingBackParts/parts` | 28 | 3 | whitelist -- a call, the arms of a choice, the names and rows an arm may be; default None = "storage nobody can compare with", safe because the holder then frees nothing (a leak) |
 | src/CodeGenExprSupport.fs | `freshCallChoice/arm` | 6 | 3 | whitelist -- the arms of a returned `if`; default false = "an arm that may name existing storage", safe because the caller then frees nothing |
 | src/CodeGenExprSupport.fs | `freshChoiceText/callees` | 6 | 3 | spine -- the arms freshCallChoice admitted, nested ifs down to the calls |
-| src/CodeGenExprSupport.fs | `freshChoiceText/select` | 7 | 3 | evaluator -- the same arms, each rendered in its place; default = the arm as written |
 | src/CodeGenExprSupport.fs | `rowValueOwnsTable` | 7 | 3 | spine -- the leaves rowValueIsFresh reads; a leaf that is no owned call brings none the caller frees |
 | src/CodeGenExprSupport.fs | `flatTupleProjection/peel` | 4 | 3 | spine -- peels an IRTupleProj chain to its root; default (root, steps) = "the root", safe because flatTupleProjection answers Some only for an IRVar root in flatTupleIdsCell and otherwise the ordinary tuple-projection render runs |
 | src/CodeGenExprSupport.fs | `domainMapKernelPure/ok` | 14 | 2 | generic descent |
@@ -218,28 +223,34 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenLoopNest.fs | `joinMakesItsArrays/makes` | 6 | 3 | whitelist -- the maps a join runs; default false = "storage of another origin", safe because no caller then frees it |
 | src/CodeGenLoopNest.fs | `memberOrigin/selects` | 12 | 2 | exhaustive (no default arm) |
 | src/CodeGenLoopNest.fs | `memberPathOf/go` | 6 | 3 | spine -- projections and fields down to a name; default None = "no part of the carrier", which the caller judges as an ordinary expression |
+| src/CodeGenLoopNest.fs | `memberSelected/root` | 5 | 3 | spine -- projections and fields down to a name; default None = "no member of a name", which its readers judge as storage of another origin |
 | src/CodeGenLoopNest.fs | `letValuesIn` | 4 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `placeReturnedCarriers/waiting` | 23 | 3 | whitelist -- names, projections, tuples and maps; default None = "not followed", safe because the return is then left to the emitter |
 | src/CodeGenLoopNest.fs | `placeReturnedCarriers/computed` | 8 | 2 | exhaustive (no default arm) |
 | src/CodeGenLoopNest.fs | `placeReturnedCarriers/root` | 4 | 3 | spine -- a let that names another let; default id = "the let with the value", safe because the return is rewritten only when that value is a literal or a join |
 | src/CodeGenLoopNest.fs | `placeReturnedCarriers/leaves` | 4 | 3 | spine -- the leaves of a join; default = one leaf |
 | src/CodeGenLoopNest.fs | `placeReturnedCarriers/returnOk` | 6 | 3 | spine -- the literals of the return; default = membersOnly, the rule of every other expression |
+| src/CodeGenLoopNest.fs | `placeReturnedCarriers/storedByMembers` | 6 | 3 | spine -- the literals of the return; default = a member as it is |
 | src/CodeGenLoopNest.fs | `placeReturnedCarriers/membersOnly` | 7 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `placeReturnedCarriers/go` | 16 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `computeClosedFrames/root` | 5 | 3 | spine -- an assignment's target down to the name it re-points; default None = "a store into cells, no name", safe because such a store keeps a reference and the maker is not closed |
-| src/CodeGenLoopNest.fs | `madeByCall/made` | 18 | 3 | whitelist -- a value the call made, a name of one, a block ending in one, or what a closure of the call returns of it; default = `owns`, whose "no" keeps the array out of the caller's hands (a leak) |
-| src/CodeGenLoopNest.fs | `computeFreshReturnFacts/value` | 51 | 3 | whitelist -- the values a returned array may be: arms, names, calls, rows of a parameter; default None = "storage of another origin", safe because the caller then frees nothing |
+| src/CodeGenLoopNest.fs | `originsInCall/origins` | 38 | 3 | whitelist -- a value the call made, a name of one, a parameter or a row of one, an arm, a block ending in one, or what a call returns of it; default = `owns`, whose "no" keeps the array out of the caller's hands (a leak) |
+| src/CodeGenLoopNest.fs | `originsInCall/partOf` | 14 | 3 | whitelist -- the literals, names, members, arms and calls a carrier may come from; default None = "storage of another origin", which the caller then never frees |
+| src/CodeGenLoopNest.fs | `originsInCall/offCall` | 6 | 3 | spine -- projections and fields down to the call; default None = "off no call", safe because the array's origin is then not known |
+| src/CodeGenLoopNest.fs | `computeFreshReturnFacts/members` | 30 | 3 | whitelist -- the literal each arm makes, a name for one, or what a call returned; default None = "storage of another origin", safe because the caller then frees nothing |
+| src/CodeGenLoopNest.fs | `computeFreshReturnFacts/value` | 56 | 3 | whitelist -- the values a returned array may be: arms, names, calls, rows of a parameter; default None = "storage of another origin", safe because the caller then frees nothing |
 | src/CodeGenLoopNest.fs | `occursOutsideBlessedPositions` | 40 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `computeCopiedBuffers/walk` | 14 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/walk` | 22 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/at` | 5 | 3 | spine -- the comparisons between a value's let and its assignment; default = "not that shape", safe because every reference then counts and the move declines |
-| src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/ownsDensePool` | 8 | 3 | whitelist -- admits values that own a fresh dense pool (computed map, literal, FreshPool call, through a let prefix); default false = "not an owner", safe because the owned-move plan then declines and keeps the pointer move (leak, gap G92) |
+| src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/ownsDensePool` | 9 | 3 | whitelist -- admits values that own a fresh dense pool (computed map, literal, FreshPool call, through a let prefix); default false = "not an owner", safe because the owned-move plan then declines and keeps the pointer move (leak, gap G92) |
 | src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/chain` | 4 | 3 | spine -- follows rid's own let chain looking for the unconditional move tid = rid; default isMove e = "the tail is or is not the move", safe because false makes movedDirectly decline the owned move |
 | src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/untouched` | 6 | 3 | spine -- rid's own let chain up to the move; default false = "no move here", safe because the move is then declined |
 | src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/go#1` | 26 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/insideFresh` | 10 | 2 | generic descent |
-| src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/go#2` | 80 | 2 | generic descent |
+| src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/go#2` | 101 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/value` | 5 | 3 | spine -- the let chain in front of the value; the default is its tail, proved a materialized fresh array by the guard above |
+| src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/arms` | 14 | 3 | spine -- the arms under ifs and matches; default = the walk every other expression gets |
 | src/CodeGenLoopNest.fs | `computeOwnedMoveAssigns/goTail` | 20 | 3 | spine -- follows a home's let-chain tail to spare the target's own final value; default go e = the full aliasing walk (ExprShape descent), so nothing is skipped |
 | src/CodeGenLoopNest.fs | `nameReturnedNumbers/members` | 5 | 3 | whitelist -- the members of nested tuple, struct and array literals; default [ e ] = "one member", which moves only when it is a number or a call that makes its array |
 | src/CodeGenLoopNest.fs | `nameReturnedNumbers/name` | 10 | 3 | rule -- the same members as `members`, in the same order; default = the member itself, or the name of its let |
@@ -250,21 +261,31 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/CodeGenLoopNest.fs | `computeScopeEscapes/letSlots` | 22 | 3 | whitelist -- the slots of a let's value: members and elements, scalar expressions, folds, sorts, masks and forced computations with a plain result; default [] = "no slot", safe because an unnamed occurrence stays seeded (no free) |
 | src/CodeGenLoopNest.fs | `computeScopeEscapes/stmtSlots` | 12 | 2 | generic descent |
 | src/CodeGenLoopNest.fs | `literalsLeavingScope/carried` | 12 | 2 | generic descent |
-| src/CodeGenLoopNest.fs | `hoistFreshPoolCallArgs/stays` | 8 | 3 | whitelist -- literals, names nothing rebinds, scalar arithmetic over them; default false = "may read what a later operand writes", safe because it is then bound where it stands, or nothing moves |
-| src/CodeGenLoopNest.fs | `hoistFreshPoolCallArgs/store` | 10 | 3 | rule -- one scalar store; default ([], e) = "another statement, or a store that must stay whole", safe because it is emitted as written (a leak) |
-| src/CodeGenLoopNest.fs | `hoistFreshPoolCallArgs/storedBlock` | 8 | 3 | spine -- the let chain of a stored block; default = the value it ends in, handed to `go` |
-| src/CodeGenLoopNest.fs | `hoistFreshPoolCallArgs/statement` | 5 | 2 | exhaustive (no default arm) |
-| src/CodeGenLoopNest.fs | `hoistFreshPoolCallArgs/block` | 9 | 2 | exhaustive (no default arm) |
+| src/CodeGenLoopNest.fs | `hoistCallArgs/stays` | 8 | 3 | whitelist -- literals, names nothing rebinds, scalar arithmetic over them; default false = "may read what a later operand writes", safe because it is then bound where it stands, or nothing moves |
+| src/CodeGenLoopNest.fs | `hoistCallArgs/store` | 10 | 3 | rule -- one scalar store; default ([], e) = "another statement, or a store that must stay whole", safe because it is emitted as written (a leak) |
+| src/CodeGenLoopNest.fs | `hoistCallArgs/storedBlock` | 8 | 3 | spine -- the let chain of a stored block; default = the value it ends in, handed to `go` |
+| src/CodeGenLoopNest.fs | `hoistCallArgs/statement` | 5 | 2 | exhaustive (no default arm) |
+| src/CodeGenLoopNest.fs | `hoistCallArgs/block` | 9 | 2 | exhaustive (no default arm) |
 | src/CodeGenLoopNest.fs | `holdHere/names` | 6 | 3 | spine -- the names a returned literal is made of; default [] = "a value with no let of its own" |
 | src/CodeGenLoopNest.fs | `genArrayLiteral/walkLeaves#1` | 5 | 3 | spine -- follows a compact array literal's bracket nesting; default [(path, leaf)] = "a leaf here", safe because the compact path refuses any leaf whose path length is not the rank |
 | src/CodeGenLoopNest.fs | `genArrayLiteral/walkLeaves#2` | 7 | 3 | spine -- follows a rectangular literal's bracket nesting; default [(path, leaf)] = "a leaf here", safe because the per-element path renders a full-depth leaf via exprToCpp and deep-copies a shallower array-valued leaf |
 | src/CodeGenLoopNest.fs | `genScalarBindingWith/producesWrapperOf` | 53 | 3 | evaluator -- decides whether a let's C++ declaration is the Array wrapper (names, calls, set ops, fields, projections, agreeing selects); default false = the raw promote<>::type declaration of every other producer, and site-3 pool registration requires true, so an unlisted value is never registered for a free |
 | src/CodeGenLoopNest.fs | `genScalarBindingWith/armIsWrapper` | 8 | 2 | exhaustive (no default arm) |
+| src/CodeGenReturns.fs | `namedCall/root` | 6 | 3 | spine -- the members down to the call; default None = "read off no call" |
+| src/CodeGenReturns.fs | `outlineArm/own` | 5 | 3 | spine -- a target down to the name it is stored through; default false = "another place" |
 | src/CodeGenReturns.fs | `rewriteReturn/isViewOfOwn` | 9 | 3 | spine -- second names and views down to the array; default false = "an array of its own, or storage of another origin", which the proofs judge |
 | src/CodeGenReturns.fs | `rewriteReturn/isForeign` | 6 | 3 | spine -- names, members and rows down to where the storage comes from; default false = "made here", which the proofs judge |
 | src/CodeGenReturns.fs | `rewriteReturn/go` | 12 | 3 | spine -- the arms of the choice under its ifs and matches; default = one arm |
 | src/CodeGenReturns.fs | `rewriteReturn/bad` | 8 | 3 | spine -- the arms of the choice under its ifs and matches; default true = "an arm to settle" |
+| src/CodeGenReturns.fs | `rewriteReturn/memberOfCall` | 6 | 3 | spine -- the selections down to the call selectsCall found; default = its name |
+| src/CodeGenReturns.fs | `rewriteReturn/selectsCall` | 5 | 3 | spine -- the selections down to a call; default false = "a member of no call", which stays as it is written |
 | src/CodeGenReturns.fs | `rewriteReturn/carrier` | 26 | 3 | rule -- one tuple or struct of the return; default = the value as it is, safe because the proofs then judge it as written |
+| src/CodeGenReturns.fs | `settleHeldArms/bringsOwn` | 10 | 3 | spine -- a block to its value; default false = "a value of another kind", left where it stands |
+| src/CodeGenReturns.fs | `settleHeldArms/isPatternName` | 5 | 3 | spine -- a name, a row or a member down to its root; default false = "no name a pattern binds" |
+| src/CodeGenReturns.fs | `settleHeldArms/armsToSettle` | 5 | 3 | spine -- the arms of a choice under its ifs and matches; default = one arm |
+| src/CodeGenReturns.fs | `settleHeldArms/makes` | 6 | 3 | spine -- the arms of a choice; default false = "makes no array of its own" |
+| src/CodeGenReturns.fs | `settleHeldArms/namesOfPatterns` | 5 | 3 | spine -- the same arms with what their patterns bind; default = a name bound there, or not |
+| src/CodeGenReturns.fs | `settleHeldArms/go` | 6 | 3 | spine -- the same arms, each settled where it can be; default = the arm as written |
 | src/CodeGenState.fs | `isUnitValue` | 14 | 3 | spine -- follows a let chain to its tail; default isUnitExpr expr = the tail's own unit verdict, so no node is skipped |
 | src/CodeGenState.fs | `isUnitValue/statementArm` | 6 | 3 | spine -- the arms of nested ifs and matches to their tails; default isUnitExpr / isUnitCall = the tail's own verdict |
 | src/CodeGenState.fs | `expandStage/go` | 8 | 3 | spine -- expands a <$> stage through compositions and StageCompositions bindings; default [w] = "one callable stage", safe because the kernel slot then resolves it as a callable (an unresolvable one is refused there) |
@@ -275,7 +296,9 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/EarlyPoolRelease.fs | `exprReads` | 23 | 2 | generic descent |
 | src/EarlyPoolRelease.fs | `scheduleModule/spine` | 4 | 3 | spine -- follows the body's IRLet chain to its tail; default ([], tail) = "end of chain", safe because rewrite admits only `(pool, compute map) :: obs, compute map` and leaves anything else unscheduled |
 | src/EarlyPoolRelease.fs | `scheduleModule/directCallsOnly` | 5 | 2 | generic descent |
-| src/EmitLlvm.fs | `computeModuleFacts/made` | 16 | 3 | whitelist -- names, rows, calls and the arms of an `if`; default None = "not followed", safe because the return is then not claimed |
+| src/EmitLlvm.fs | `computeModuleFacts/made` | 19 | 3 | whitelist -- names, rows, calls and the arms of an `if`; default None = "not followed", safe because the return is then not claimed |
+| src/EmitLlvm.fs | `computeModuleFacts/tupleMade` | 9 | 3 | spine -- the selections and names down to the value that made the tuple; default None = "not followed", safe because the return is then not claimed |
+| src/EmitLlvm.fs | `computeModuleFacts/choosesPools` | 14 | 3 | whitelist -- the arms of a returned choice, a name of one among them; default false = "not a pool this lane can compare", safe because the return is then not claimed (a leak) |
 | src/EmitLlvm.fs | `collectPositionalReadsLl/walk` | 59 | 2 | generic descent |
 | src/EmitLlvm.fs | `visitUnconditional/go` | 22 | 3 | whitelist -- descends only through positions every evaluation of the statement reaches; default () = "a conditional or opaque position, not visited", safe because each caller keeps its fail-closed answer for an unvisited node (emitCall's G57 decline, bindNamed's block-alias decline) |
 | src/EmitLlvm.fs | `setSpine/go` | 6 | 3 | spine -- follows a statement's IRLet value/body chain and IRSequence members; default () = "end of the spine", safe because spineStatement / callArgsNeedOrder then treat an off-spine node as no positional statement: its call takes the ordinary path, and the G57 hazard is refused in a conditional position (emitCall) |
@@ -360,6 +383,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/IRLift.fs | `isArrayStage/overArray` | 4 | 3 | spine -- the computation under a stack of stages, through compute / guard / choice / fallback; default = the node's own type, safe because every other form's typeOf is the type of its cells |
 | src/IRLift.fs | `arrayStageInPlace/arrayOf` | 9 | 3 | spine -- the array type under a stack of stages, through compute / guard / choice / fallback (isArrayStage's spine); default = the node's own type, None when it is no array, safe because the operand is then left in place |
 | src/IRLift.fs | `arrayWrapperInPlace/strip` | 4 | 3 | spine -- peels IRCompute wrappers; default = the node itself, safe because it is then judged by its own form and type |
+| src/IRLift.fs | `choosesACall/arm` | 7 | 3 | spine -- the arms under ifs, matches and blocks; default false = "an arm that makes no array of a call" |
 | src/IRLift.fs | `peelLetChain/loop` | 4 | 3 | spine -- peels an IRLet chain; default (acc, e) = "the chain's final value", safe because every caller (shouldDeferValue, Core.makeStateWith, Core.letChainDefers, Lowering.norm, EmitLlvm.deferredValue) re-wraps or judges that final value |
 | src/IRLift.fs | `bindGuardOperand/overGuard` | 6 | 3 | spine -- the sides of a computation down to a guard; default false = "no guard here", safe because the operand then keeps the form it had |
 | src/IRLift.fs | `bindGuardOperand/cellUnderStages` | 4 | 3 | spine -- the array under the stages; default = the node's own type |
@@ -383,7 +407,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/IRLift.fs | `selectIntoBuffer/fill` | 16 | 3 | whitelist -- the shapes `fits` admitted, each stored in its place; default = an array value bound to a name and copied, the last shape it admits |
 | src/IRLift.fs | `selectIntoBuffer/intoBuffer` | 7 | 3 | spine -- the same values as armsFit, each replaced by its stores; default = the leaf `fits` admitted |
 | src/IRLift.fs | `rename` | 6 | 2 | generic descent |
-| src/IRLift.fs | `liftExpr` | 811 | 2 | exhaustive (no default arm) |
+| src/IRLift.fs | `liftExpr` | 802 | 2 | exhaustive (no default arm) |
 | src/IRLift.fs | `isScalarChoice/isNumber` | 6 | 3 | spine -- the operands under choices and guards; default = the node's own type, an array for every map; a `<$>` stage answers false, since its own type is the stage's result (isArrayStage), and a choice over one keeps the deferral it had |
 | src/IRLift.fs | `computeDeferredIds/shouldDeferValue` | 49 | 3 | evaluator -- THE deferred-binding classification every lane shares; default false = "evaluated at its binding, has storage", the meaning of every non-listed form; safety analyses use the wider deferredValuePredicate (opaque fails closed) |
 | src/IRLift.fs | `computeDeferredIds/leafIsDeferred` | 4 | 3 | spine -- follows nested IRGuard bodies to their leaf; default isDeferred ids e = the leaf's own judgment, so nothing is skipped |
@@ -419,7 +443,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/IRMono.fs | `adaptFloatLiteralsModule/narrowYield` | 13 | 3 | spine -- narrows the float literal trees an expression may yield; default None = "yields no bare literal", safe because the value then keeps its own width |
 | src/IRMono.fs | `adaptFloatLiteralsModule/yieldsNarrow` | 6 | 3 | spine -- finds a Float32 / Complex64 value among the arms of a join; default the node's own known type, safe because an unknown one narrows nothing |
 | src/IRMono.fs | `rebindThroughClosuresWith/rewriter` | 15 | 3 | rule -- renames one node (a name, a let); default n = "names no renamed binder", safe because rewriterWithTypeChannel applies it bottom-up to every node and every length |
-| src/IRMono.fs | `abOperandType` | 38 | 3 | spine -- follows compute/let to the yielded operand type (carried, else a scalar exprTypeIfKnown); default None = "not a known operand", safe because abRewrite / abIsArrayBinOpTrigger then leave the op raw (g++ BL9002, never a wrong rewrite) |
+| src/IRMono.fs | `abOperandType` | 40 | 3 | spine -- follows compute/let to the yielded operand type (carried, else a scalar exprTypeIfKnown); default None = "not a known operand", safe because abRewrite / abIsArrayBinOpTrigger then leave the op raw (g++ BL9002, never a wrong rewrite) |
 | src/IRMono.fs | `abCapturesOf/walk` | 24 | 2 | generic descent |
 | src/IRMono.fs | `abIsForced` | 5 | 3 | spine -- follows let bodies to the yielded value; default false = "not forced", safe because the written force then stays |
 | src/IRMono.fs | `abRewrite` | 70 | 3 | rule -- one-node lift of an instance-array binop/outer/unary/objectfor cell op; default e = "not this rule's node", safe because lowerArrayBinOpsModule applies it bottom-up over every node via mapIRExpr |
@@ -472,7 +496,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Interp/Loops.fs | `materializeComposeApply/resolveDef` | 14 | 3 | spine -- follows deferred vars / let-bound loop objects to the composition; default (e, en) = "end of chain", safe because materializeComposeApply then requires IRComposeObj, else raises InterpUnsupported |
 | src/Interp/Loops.fs | `materializeComposeApply/wrapperFn` | 4 | 3 | spine -- splits IRCompose(k, f) into f.k; default resolveUnaryKernel w = "a single kernel", safe because materializeComposeApply then runs it, and resolveUnaryKernel refuses an unresolvable one |
 | src/Interp/Loops.fs | `forceInputArray` | 15 | 3 | evaluator -- forces an eager-op input to a stored array; default raises InterpUnsupported = "bare virtual source", safe because every eager-op caller then is refused (skip), never a wrong value |
-| src/Interp/Loops.fs | `materializeApply` | 233 | finding | K10-F9 |
+| src/Interp/Loops.fs | `materializeApply` | 236 | finding | K10-F9 |
 | src/Interp/Loops.fs | `materializeWreathApply` | 63 | 3 | evaluator -- evaluates an OrbIdx wreath apply; every default raises InterpUnsupported = "not interpreted", safe because test interp then skips the program |
 | src/Interp/Loops.fs | `resolveArraySource` | 50 | 2 | exhaustive (no default arm) |
 | src/Interp/Loops.fs | `resolveFusedArraySource/rootOf` | 10 | 3 | spine -- follows a deferred alias chain to its root map (G266); default (e, eEnv, chain) = "root reached", safe because resolveFusedArraySource then forces that root privately and refuses a non-array |
@@ -496,7 +520,7 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Lowering.fs | `forceValuePositions` | 20 | 2 | generic descent |
 | src/Lowering.fs | `lowerUnwrapI32Literal` | 5 | 3 | rule -- strips the Int32 cast around an int literal under negation; default e = "keep the cast", safe because lowerTypedExpr calls it only on a literal operand and the cast is the as-written form |
 | src/Lowering.fs | `lowerTypedReduce` | 28 | 2 | exhaustive (no default arm) |
-| src/Lowering.fs | `lowerTypedBinOp` | 198 | 2 | exhaustive (no default arm) |
+| src/Lowering.fs | `lowerTypedBinOp` | 202 | 2 | exhaustive (no default arm) |
 | src/Lowering.fs | `refuseUnorderableSortKeys/callableRet` | 10 | 3 | spine -- follows a sort key's let aliases to the callable; default typedRet = the resolved callable's or the key's own function type's result, so no key is skipped |
 | src/Lowering.fs | `forceEffectfulModuleLets/spine` | 16 | 2 | generic descent |
 | src/Lowering.fs | `programWriteContext/chaseAlias` | 7 | 3 | spine -- follows let aliases of a name; default e = "end of the chain", safe because resolve then answers None and the WriteFacts count an unresolved callee as a write (UnknownIsWrite = true, programWriteContext) |
@@ -563,23 +587,28 @@ not make it stale; its sync check runs under `blade test ir-traversal` only.
 | src/Lowering.fs | `directCellWrites/visit` | 40 | 3 | channel -- every node through visitTopDown; default () = "no store, call or callable here", and the walk goes on below it |
 | src/Lowering.fs | `detachReturnedStorage/viewOfCall` | 4 | 3 | spine -- the base of a view; default false = "not a view of a call", safe because a view of a name is a view by design |
 | src/Lowering.fs | `detachReturnedStorage/memberHandsOut` | 8 | 3 | spine -- the members of a carrier literal, through selects and blocks; default false = "no such member", safe because a name or a view in a literal shares by design and a carrier CALL is handsOut's |
-| src/Lowering.fs | `detachReturnedStorage/go` | 41 | 3 | spine -- the values a body may return (lets, selects, computes, names bound here, calls); default = one value, judged by the storage it may be |
+| src/Lowering.fs | `detachReturnedStorage/go` | 42 | 3 | spine -- the values a body may return (lets, selects, computes, names bound here, calls); default = one value, judged by the storage it may be |
+| src/Lowering.fs | `detachReturnedStorage/leaves` | 8 | 3 | spine -- a returned select and block down to its values; default = one value, which an arm shares or copies unless it may be both |
+| src/Lowering.fs | `detachReturnedStorage/forwards` | 10 | 3 | whitelist -- a call; default false = "not settled", safe because the caller then copies the whole result |
+| src/Lowering.fs | `detachReturnedStorage/settled#1` | 5 | 3 | whitelist -- a returned select, or a call handed on; default false, as above |
 | src/Lowering.fs | `detachReturnedStorage/memberOf` | 11 | 3 | spine -- a returned select or block, down to the literals; default = the literal's member by `step`, None for a value of another form |
 | src/Lowering.fs | `detachReturnedStorage/arrays` | 6 | 3 | spine -- the members of a returned tuple or struct literal; default [] = a member with no array (a scalar) |
 | src/Lowering.fs | `detachReturnedStorage/detachMembers` | 15 | 3 | spine -- memberHandsOut's own walk; default = "as written", safe because only a value memberHandsOut admits reaches it |
+| src/Lowering.fs | `detachReturnedStorage/arm#1` | 12 | 3 | spine -- the values of a select and a block; default = one value, judged by how it hands its array back |
 | src/Lowering.fs | `detachReturnedStorage/undoneArm` | 8 | 3 | spine -- an arm's let chain to its assignment; default None = "not one assignment", safe because the arms then stay as they are |
 | src/Lowering.fs | `detachReturnedStorage/detachedArm` | 4 | 3 | spine -- the same chain; default false = "no copy was made here" |
+| src/Lowering.fs | `detachReturnedStorage/result` | 15 | 3 | spine -- the returned blocks, selects and literals; default = an operand like any other (mapIRExpr) |
 | src/Lowering.fs | `detachReturnedStorage/makesLiteral` | 7 | 3 | spine -- the values of the select, to the first bracket literal (IRLift.selectIntoBuffer's own walk); default false = "no literal here" |
 | src/Lowering.fs | `detachReturnedStorage/cellsOf` | 7 | 3 | whitelist -- the bracket nest of a literal of the result's shape; default None = "assigned whole", safe because `own` then takes the literal's array |
 | src/Lowering.fs | `detachReturnedStorage/again` | 15 | 3 | whitelist -- a subscript that may be read again; default None = the view is not re-read, the leaf stays as written |
 | src/Lowering.fs | `detachReturnedStorage/viewOf` | 10 | 3 | whitelist -- an arm's name for a view, and the view; default = the value as written, judged by `readsOnlyIntegers` |
 | src/Lowering.fs | `detachReturnedStorage/statement` | 23 | 3 | spine -- the value positions of a select and a block; any other form is one value, judged whole by how it hands its array back |
-| src/Lowering.fs | `detachReturnedStorage/arm#1` | 9 | 3 | spine -- nested selects and blocks down to the values a member may be; default = the value as written, safe because only one `handBack` calls asked for is copied |
-| src/Lowering.fs | `detachReturnedStorage/settled` | 6 | 3 | whitelist -- literals, names nothing assigns, and arrays named or viewed; default false = "named ahead", safe because a name only fixes when the value is read |
+| src/Lowering.fs | `detachReturnedStorage/arm#2` | 9 | 3 | spine -- nested selects and blocks down to the values a member may be; default = the value as written, safe because only one `handBack` calls asked for is copied |
+| src/Lowering.fs | `detachReturnedStorage/settled#2` | 6 | 3 | whitelist -- literals, names nothing assigns, and arrays named or viewed; default false = "named ahead", safe because a name only fixes when the value is read |
 | src/Lowering.fs | `detachReturnedStorage/named` | 9 | 3 | spine -- the members of the literal, through nested ones; default = the value named by a `let`, or as written where it is settled |
 | src/Lowering.fs | `detachReturnedStorage/returned` | 18 | 3 | spine -- the members of the literal, through nested ones; default = the member as written, safe because only a select that both shares and copies, or shares beside an array literal, is rewritten |
 | src/Lowering.fs | `detachReturnedStorage/arms` | 10 | 3 | spine -- the arms of a returned select, down to the literal each makes; default = the arm as written, safe because only such a literal has members to judge |
-| src/Lowering.fs | `detachReturnedStorage/arm#2` | 22 | 3 | spine -- nested selects down to their arms; default = the arm as written, safe because only a copy named by `copied` replaces one |
+| src/Lowering.fs | `detachReturnedStorage/arm#3` | 22 | 3 | spine -- nested selects down to their arms; default = the arm as written, safe because only a copy named by `copied` replaces one |
 | src/Lowering.fs | `detachReturnedStorage/served` | 8 | 3 | spine -- `arm`'s own walk; default = an arm that hands back no value the caller owns, or is a call that settled it for itself (a select it does not enter: only the first) |
 | src/Lowering.fs | `ownReboundLocals/existing` | 6 | 3 | whitelist -- the arrays an assigned value names; default false = "an array made for the assignment", safe because the assignment then keeps the form it had |
 | src/Lowering.fs | `ownReboundLocals/walk` | 5 | 2 | generic descent |

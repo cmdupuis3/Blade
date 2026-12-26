@@ -1969,7 +1969,11 @@ and lowerTypedPartialAppWith env (op: BinOp) (argExpr: IRExpr) (isLeft: bool) (f
     IRVar (callable.Id, funcType)
 
 /// Lower typed binary operations
-and lowerTypedBinOp env mode op l r leftExpr rightExpr resultType (loc: SrcLoc) =
+and lowerTypedBinOp env mode op l r (leftExpr: TypedExpr) (rightExpr: TypedExpr) resultType (loc: SrcLoc) =
+    // The loops made below walk every axis of an operand, the ones a map's kernel
+    // contributed to it included (IR.operandAxes, gap G1146).
+    let readAs (e: IRExpr) = match e with IRVar (id, t) -> IRVar (id, operandAxes t) | e -> e
+    let l, r, resultType = readAs l, readAs r, operandAxes resultType
     let irMode = match mode with Elementwise -> IRElementwise | Outer -> IROuter
     
     // Check if both operands are arrays -- if so, synthesize object_for loop
@@ -9489,6 +9493,8 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
             let own = boundInside e
             let held = ids |> Set.filter (fun id -> not (own.Contains (carrierOr id)))
             if held.IsEmpty then None else Some { noWrites with Cells = held }
+    // the names this pass bound to a copy, or proved to be one
+    let copies = System.Collections.Generic.HashSet<IRId>()
     // HOW A CALLABLE HANDS BACK AN ARRAY ITS CALLER LENT IT (gap G758): `Plain`, the
     // parameter itself, so the result IS the caller's array; or `Asked`, a value that
     // is the caller's own (formalism 2.7) with no copy made for it yet: `x |> compute`,
@@ -9511,6 +9517,7 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
                     else { Plain = false; Asked = true }
             let all (es: IRExpr list) = es |> List.fold (fun acc x -> joinHandBack acc (go calls names c asked x)) neverHandedBack
             match e with
+            | IRVar (id, _) when copies.Contains id -> neverHandedBack   // (a copy this pass made)
             | IRCompute x -> go calls names c true x
             | IRLet _ -> go calls names c asked (snd (IRLift.peelLetChain e))
             | IRIf (_, a, b) -> all [ a; b ]
@@ -9539,9 +9546,59 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
                  | _ -> value asked)
             | _ -> value asked
         go (Set.singleton c.Id) Set.empty c false e
+    // May copyAskedArms start the array it fills for the arms that make or copy one, in every program: lengths that are
+    // literals, or a parameter of the result's lengths (fillAskedArms' `start`)?
+    let startsArray (c: IRCallable) (ty: IRType) =
+        let extents (t: IRType) = match stripUnits t with ArrayElem at -> Some (at.IndexTypes |> List.map (fun ix -> (ix.Rank, ix.Extent))) | _ -> None
+        (match stripUnits ty with
+         | ArrayElem at -> at.IndexTypes |> List.forall (fun ix -> (match ix.Extent with IRLit (IRLitInt _) -> true | _ -> false) && ix.IxKind = IxKPlain && ix.Symmetry = SymNone && ix.Rank = 1)
+         | _ -> false)
+        || c.Params |> List.exists (fun p -> writeRulesTypeIsArray (IRVar (p.VarId, p.Type)) && extents p.Type = extents ty)
+    // Does the callable itself copy whatever else a returned value may be, where an arm of it hands a `mut` parameter
+    // back (`if k == 0 then x else w`, w a parameter that is not `mut` or an array of the module; gap G1170)? `whole`:
+    // the value returned, not a member of a literal, which copyAskedMembers settles in its place.
+    let settlesArms (c: IRCallable) (whole: bool) (e: IRExpr) =
+        // storage of this callable's own, or of its `mut` parameters
+        let within (c: IRCallable) (e: IRExpr) =
+            let mut = wjMutPositions wj c
+            match swStorageOf wj.Walk 48 (Some c) e with
+            | Some ids ->
+                ids |> Set.forall (fun id ->
+                    match wj.Walk.ParamOwners.TryGetValue id with
+                    | true, (owner, i) -> owner.Id = c.Id && mut.Contains i
+                    | _ -> wjOwnedBy wj c id)
+            | None -> false
+        // WALKER: spine -- a returned select and block down to its values; default = one value, which an arm shares or copies unless it may be both
+        let rec leaves (seen: Set<IRId>) (c: IRCallable) (e: IRExpr) =
+            StackGuard.check "returned storage" Blade.Ast.noSpan
+            match snd (IRLift.peelLetChain e) with
+            | IRIf (_, a, b) -> leaves seen c a && leaves seen c b
+            | IRMatch (_, cases) -> cases |> List.forall (fun k -> leaves seen c k.Body)
+            | IRApp _ as call -> not (handBack c call).Plain || within c call || forwards seen c call
+            // (a name for a call's array that may be either)
+            | value -> let hands = handBack c value in not (hands.Plain && hands.Asked) || within c value
+        // a call of a callable that settles its own, over arrays lent in turn
+        // WALKER: whitelist -- a call; default false = "not settled", safe because the caller then copies the whole result
+        and forwards (seen: Set<IRId>) (c: IRCallable) (call: IRExpr) =
+            match call with
+            | IRApp (f, args, _) ->
+                (match wj.Walk.Resolve f with
+                 | Some g when not (seen.Contains g.Id) && args.Length = g.Params.Length ->
+                     let lentOn = wjMutPositions wj g
+                     (args |> List.indexed |> List.forall (fun (i, a) -> not (lentOn.Contains i) || not (wj.Walk.HoldsStorage a) || within c a))
+                     && settled (seen.Add g.Id) g true g.Body
+                 | _ -> false)
+            | _ -> false
+        // WALKER: whitelist -- a returned select, or a call handed on; default false, as above
+        and settled (seen: Set<IRId>) (c: IRCallable) (whole: bool) (e: IRExpr) =
+            match snd (IRLift.peelLetChain e) with
+            | IRIf _ | IRMatch _ -> (not whole || startsArray c (typeOf e)) && leaves seen c e
+            | IRApp _ as call -> within c call || forwards seen c call
+            | _ -> false
+        settled (Set.singleton c.Id) c whole e
     // Is every storage the callable may return here one its caller lent it for
-    // writing, handed back as itself? `part` picks one member of a returned tuple
-    // or struct literal.
+    // writing, handed back as itself, or a copy the callable makes? `part` picks one
+    // member of a returned tuple or struct literal.
     let lent (part: (IRExpr -> IRExpr option) option) (e: IRExpr) =
         let lentOnly (c: IRCallable) (e: IRExpr) =
             match swStorageOf wj.Walk 48 (Some c) e with
@@ -9549,8 +9606,10 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
                 let mut = wjMutPositions wj c
                 let mine = c.Params |> List.indexed |> List.filter (fst >> mut.Contains) |> List.map (fun (_, p) -> p.VarId) |> Set.ofList
                 let outside = ids |> Set.filter (fun id -> wj.Walk.ParamOwners.ContainsKey id || not (wjOwnedBy wj c id))
-                not outside.IsEmpty && Set.isSubset outside mine
-                && (let back = handBack c e in back.Plain || not back.Asked)
+                let back = lazy (handBack c e)
+                not outside.IsEmpty
+                && (if Set.isSubset outside mine then back.Force().Plain || not (back.Force().Asked)
+                    else back.Force().Plain && settlesArms c part.IsNone e)
             | None -> false
         match bare e with
         | IRApp (f, _, _) ->
@@ -9559,7 +9618,6 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
              | Some c, Some pick -> (match pick (snd (IRLift.peelLetChain c.Body)) with Some member' -> lentOnly c member' | None -> false)
              | None, _ -> false)
         | _ -> false
-    let copies = System.Collections.Generic.HashSet<IRId>()
     // minted names that are assigned (fillAskedArms), recorded as `let mut`s
     let letMuts = System.Collections.Generic.HashSet<IRId>()
     // the names bound to a carrier a rebuilt copy reads (undoneArm)
@@ -9717,9 +9775,33 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
         | IRMatch (s, cases) -> IRMatch (s, cases |> List.map (fun c -> { c with Body = one c.Body }))
         | IRLet (id, v, b) -> IRLet (id, v, (match b with IRLet _ -> detachMembers owner written b | _ -> one b))
         | _ -> e
+    // A member of a returned tuple or struct literal that hands a `mut` parameter back in one of its arms, `((if k == 0
+    // then x else snap(x)), { x(1) = 5; .. })` (gap G829): that arm is the caller's array (formalism 2.7), whatever a
+    // later member writes. An arm that asks for a copy gets it from copyAskedMembers, where it stands, and any other
+    // one here, if a later member may write it. None: no arm hands a parameter back.
+    let sharedMember (c: IRCallable) (written: Lazy<CellWrites>) (e: IRExpr) : IRExpr option =
+        let plain (leaf: IRExpr) = (handBack c leaf).Plain && (swStorageOf wj.Walk 48 (Some c) leaf).IsSome
+        let mutable shares = false
+        // WALKER: spine -- the values of a select and a block; default = one value, judged by how it hands its array back
+        let rec arm (e: IRExpr) : IRExpr =
+            StackGuard.check "returned storage" Blade.Ast.noSpan
+            match e with
+            | IRIf (cond, a, b) -> let a' = arm a in IRIf (cond, a', arm b)
+            | IRMatch (scrut, cases) -> IRMatch (scrut, cases |> List.map (fun k -> { k with Body = arm k.Body }))
+            | IRLet (id, v, rest) -> IRLet (id, v, arm rest)
+            | _ when plain e -> shares <- true; e
+            | _ when (handBack c e).Asked -> e
+            | _ ->
+                match heldBy (Some c) e with
+                | Some held when sharesWith (Some c) held None (written.Force ()) -> copyOf e id
+                | _ -> e
+        if (wjMutPositions wj c).IsEmpty || not (isArr e) || not (handBack c e).Plain then None
+        else
+            let e' = arm e
+            if shares then Some e' else None
     // An operand that hands out storage, when a sibling operand or the node's own
-    // callee or kernel may write it.
-    let detachOperands (keptBy: IRExpr -> IRExpr -> bool) (owner: IRCallable option) (n: IRExpr) =
+    // callee or kernel may write it. `returned`: n is a tuple or struct literal its owner returns.
+    let detachOperands (returned: bool) (keptBy: IRExpr -> IRExpr -> bool) (owner: IRCallable option) (n: IRExpr) =
         match n with
         | ExprShape (kids, rebuildNode) ->
             let detachOperand (i: int) (kid: IRExpr) =
@@ -9740,7 +9822,10 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
                     let others = if keptBy n kid then ever else others
                     if not (detaches owner None others kid) then kid
                     elif carrierCall kid then carrierCopy kid id
-                    else copyOf kid id
+                    else
+                        match (if returned then owner |> Option.bind (fun c -> sharedMember c others kid) else None) with
+                        | Some shared -> shared
+                        | None -> copyOf kid id
             let kids' = kids |> List.mapi detachOperand
             if List.forall2 (fun (a: IRExpr) b -> obj.ReferenceEquals (a, b)) kids kids' then n else rebuildNode kids'
     // The parameter an operand of a call is handed to escapes the call.
@@ -9777,7 +9862,7 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
             match e with
             | IRLet (c, _, body) -> copies.Contains c || carrierNames.Contains c || detachedArm body
             | _ -> false
-        mapIRExpr (fun n ->
+        let node (returned: bool) (n: IRExpr) =
             match n with
             | IRLet (id, v, body) ->
                 (match computedName v with
@@ -9831,8 +9916,27 @@ let private detachReturnedStorage (openEnded: bool) (builder: IRBuilder) (module
                 elif carrierCall v then carrierCopy v (fun copy -> withAssignParts n (target, copy))
                 else copyOf v (fun copy -> withAssignParts n (target, copy))
             | IRAssign _ -> n
-            | _ when isSite n -> detachOperands keptByCallee owner n
-            | _ -> n) root
+            | _ when isSite n -> detachOperands returned keptByCallee owner n
+            | _ -> n
+        // The value a callable returns, down to the tuple or struct literal it makes: the same rewrite, which there
+        // knows that the caller gets the members.
+        // WALKER: spine -- the returned blocks, selects and literals; default = an operand like any other (mapIRExpr)
+        let rec result (e: IRExpr) : IRExpr =
+            StackGuard.check "returned storage" Blade.Ast.noSpan
+            let inside = mapIRExpr (node false)
+            match e with
+            | IRLet (id, v, body) -> let v' = inside v in node false (IRLet (id, v', result body))
+            | IRIf (c, a, b) when isCarrier e ->
+                let c' = inside c
+                let a' = result a
+                node false (IRIf (c', a', result b))
+            | IRMatch (s, cases) when isCarrier e ->
+                let s' = inside s
+                node false (IRMatch (s', cases |> List.map (fun k -> { k with Guard = Option.map inside k.Guard; Body = result k.Body })))
+            | IRTuple es when isCarrier e -> node true (IRTuple (es |> List.map result))
+            | IRStructLit (name, fs) when isCarrier e -> node true (IRStructLit (name, fs |> List.map (fun (f, x) -> (f, result x))))
+            | _ -> inside e
+        if owner.IsSome then result root else mapIRExpr (node false) root
     let quietIR (e: IRExpr) = not (existsIRExpr (fun n -> match n with IRApp _ | IRAssign _ | IRLet _ -> true | _ -> false) e)
     // a name in scope ahead of the select (a pattern variable of an arm is not)
     let inScopeAhead (c: IRCallable) (lets: (IRId * IRType * IRExpr) list) (id: IRId) =

@@ -1527,19 +1527,22 @@ and private materializeApply (st: InterpState) (env: Env) (info0: ApplyInfo) (wr
         // `operandAxisCarrying`; evaluating the bare `?` was unsupported.
         let operandAxisExtent (extent: IRExpr) : int64 option =
             match extent with
-            | IRParam (pn, _, _) when (pn.StartsWith "__" && pn.Contains "_inferred_n") || isAbstractAxisExtent extent ->
+            | IRParam (pn, _, _) ->
+                // (an index name a signature takes as it comes tags its axis: `like J, K`)
+                let minted = (pn.StartsWith "__" && pn.Contains "_inferred_n") || isAbstractAxisExtent extent
                 info.ArrayTypes
                 |> List.mapi (fun i at -> (i, at))
                 |> List.tryPick (fun (i, at) ->
                     if at.IndexTypes |> List.exists (fun ix -> ix.Rank <> 1) then None
                     else
                         at.IndexTypes
-                        |> List.tryFindIndex (fun ix -> ix.Extent = extent)
+                        |> List.tryFindIndex (fun ix -> ix.Extent = extent && (minted || ix.Tag = Some pn))
                         |> Option.bind (fun d ->
                             match inputs.TryGetValue i with
                             | true, SReal a when d < a.Extents.Length -> Some (a.Extents[d])
                             | _ -> None))
                 |> Option.orElseWith (fun () ->
+                    if not minted then None else
                     resolveKernel info.Kernel |> Option.bind (fun rk ->
                         capturedAxisCarrying rk.Callable extent |> Option.map (fun read -> toI64 (Core.evalExpr st env read))))
             | _ -> None

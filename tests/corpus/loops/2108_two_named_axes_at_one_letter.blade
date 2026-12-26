@@ -1,0 +1,48 @@
+// TEST: Arrays Over Two Named Axes At One Letter
+// Owner's ruling of 2026-12-26 (gap G1121, formalism 5.1): `T^1` is a rank and an element type. Passing arrays over
+// differently named axes is no error; only walking them together is (loops/2109 to 2112). `pick(xl, yl)` was BL3001,
+// and so was a map of `pick` over rows of two names. The result has the length of the row handed back.
+type LI = Idx<3>
+type LJ = Idx<3>
+type LK = Idx<2>
+let xl: Array<Float64 like LI> = [1.0, 2.0, 3.0]
+let yl: Array<Float64 like LJ> = [4.0, 5.0, 6.0]
+let mi: Array<Float64 like LK, LI> = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+let ml: Array<Float64 like LK, LJ> = [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]
+function pick(a: T^1, b: T^1) -> T^1 = b
+function pick2(a: T^2, b: T^2) -> T^2 = b
+function mul(a: T^1, b: T^1) = a * b
+function sums(a: T^1, b: T^1) where comm(a, b) = reduce(a, (+)) + reduce(b, (+))
+function cells(a: T^1, b: T^1) = method_for(0..3) <@> lambda(i) -> a(i) * b(i) |> compute
+function second(a: T^1, b: T^1) = mul(pick(a, b), b)
+function outer(p: T^1, q: U^1) = pick(p, q) * 2.0
+let direct = pick(xl, yl)
+let row = pick(xl, ml(0))
+let whole = pick2(mi, ml)
+let named = method_for(range<LJ>) <@> lambda(j) -> pick(xl, yl)(j) + yl(j) |> compute
+let back = pick(yl, xl) + xl
+let summed = sums(xl, yl)
+let by_cell = cells(xl, yl)
+let own = second(xl, yl)
+let nested = outer(xl, yl)
+let written = method_for(ml) <@> lambda(b: T^1) -> pick(xl, b) |> compute
+let unwritten = method_for(ml) <@> lambda(b) -> pick(xl, b) |> compute
+let rows = method_for(mi, ml) <@> sums |> compute
+let lambdas = (lambda(p: T^1, q: T^1) -> q)(xl, yl)
+let same_name = mul(xl, xl)
+let same_rows = method_for(mi) <@> lambda(b: T^1) -> mul(xl, b) |> compute
+// EXPECT: direct = [4.0, 5.0, 6.0]
+// EXPECT: row = [7.0, 8.0, 9.0]
+// EXPECT: whole = [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]
+// EXPECT: named = [8.0, 10.0, 12.0]
+// EXPECT: back = [2.0, 4.0, 6.0]
+// EXPECT: summed = 21.0
+// EXPECT: by_cell = [4.0, 10.0, 18.0]
+// EXPECT: own = [16.0, 25.0, 36.0]
+// EXPECT: nested = [8.0, 10.0, 12.0]
+// EXPECT: written = [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]
+// EXPECT: unwritten = [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]
+// EXPECT: rows = [[30.0, 39.0], [39.0, 48.0]]
+// EXPECT: lambdas = [4.0, 5.0, 6.0]
+// EXPECT: same_name = [1.0, 4.0, 9.0]
+// EXPECT: same_rows = [[1.0, 4.0, 9.0], [4.0, 10.0, 18.0]]

@@ -468,6 +468,19 @@ let internal isArrayValuedSelect (e: IRExpr) : bool =
     | IROrbitClass _ | IROpaqueExtent | IRAssignAt _ | IRForRange _ | IRBeginPoolScope _ | IRReleasePools _ | IRConstraintCheck _
     | IRBreakIf _ | IRReplayRow _ -> false
 
+/// Does such a select have a call for an arm? What it yields is then an array somebody
+/// has to own on that arm (gap G1107).
+let private choosesACall (e: IRExpr) : bool =
+    // WALKER: spine -- the arms under ifs, matches and blocks; default false = "an arm that makes no array of a call"
+    let rec arm (e: IRExpr) =
+        match e with
+        | IRIf (_, a, b) -> arm a || arm b
+        | IRMatch (_, cases) -> cases |> List.exists (fun c -> arm c.Body)
+        | IRLet (_, _, rest) -> arm rest
+        | IRApp (f, _, _) -> not f.IsIRObjectFor
+        | _ -> false
+    isArrayValuedSelect e && arm e
+
 /// A LOOP FORM sitting directly in another loop form's `Arrays` list -- the
 /// fourth instance of the same gap as `isArrayValuedSelect`. A CHAINED MAP
 /// (`(A <@> f) <@> g`, the pipeline shape) lowers to exactly this: the inner
@@ -707,6 +720,20 @@ let private bindGuardOperand (builder: IRBuilder) (binds: (IRId * IRType * IRExp
         (binds @ [ (id, ty, IRCompute w) ], IRVar (id, ty))
     | None -> (binds, residual)
 
+/// A PLAIN RANGE in a slot that reads an array's cells (an argument, an operand of `join` / `stack`, a fold's array),
+/// written there bare or as `range |> compute`: hoisted to its own let, so the consumer reads the materialized binding
+/// (genRangeBinding) as it does when the range is bound by hand first. No expression spells a range, so left in place
+/// it was BL7001 "no rule for IRRange in expression position" (G1100). The type is spelled here rather than taken from
+/// `typeOf`, whose answer for a range is its ELEMENT under peeling. Compound, sparse, halo and symmetric ranges keep
+/// their own (loud) path.
+let bindRangeOperand (builder: IRBuilder) (binds: (IRId * IRType * IRExpr) list, residual: IRExpr) : (IRId * IRType * IRExpr) list * IRExpr =
+    match residual with
+    | IRRange (ixs, _) | IRCompute (IRRange (ixs, _)) when ixs |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone) ->
+        let id = builder.FreshId()
+        let ty = mkArrayLike { ElemType = IRTScalar ETInt64; IndexTypes = ixs; IsVirtual = false; Identity = None }
+        (binds @ [ (id, ty, residual) ], IRVar (id, ty))
+    | _ -> (binds, residual)
+
 /// Like `liftChild`, but ALSO hoists a SYNTHESIZED ELEMENTWISE LOOP
 /// APPLICATION -- `IRApp(IRObjectFor ..., [A])`, what an array/scalar
 /// broadcast `x - s` lowers to when TypeCheck's `method_for(A) <@>
@@ -745,6 +772,7 @@ let liftChildIncludingLoopApp (builder: IRBuilder) (child: IRExpr) : (IRId * IRT
         let id = builder.FreshId()
         let ty = mkArrayLike { ElemType = IRTScalar ETInt64; IndexTypes = ixs; IsVirtual = false; Identity = None }
         (peeled @ [(id, ty, inner)], IRVar (id, ty))
+    | IRCompute (IRRange _) -> bindRangeOperand builder (peeled, inner)
     // A `<$>` stage over an array (`reduce(f <$> sorted, (+))`): read by name.
     | _ when (arrayStageInPlace inner).IsSome -> bindStageOperand builder true (peeled, inner)
     | _ ->
@@ -2476,20 +2504,9 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         // Arrays hoisting rule, not the call-argument one -- see
         // `liftLoopAppOperand`.
         // A plain RANGE in an ordinary call-argument slot (`tot(0..5)`,
-        // `tot(range<I>)`) is hoisted to its own let, as in the by-name
-        // operand slots of `liftChildIncludingLoopApp`: the callee takes an
-        // array, and a bare IRRange has no rendering as a value outside a
-        // binding (BL7001 "no rule for IRRange in expression position") --
-        // binding it by hand first was the only spelling that compiled. Same
-        // spelled array type as there, for the same reason. Compound, sparse
-        // and symmetric ranges keep their existing (loud) path.
+        // `tot(range<I>)`) is hoisted to its own let (bindRangeOperand).
         let liftCallArg (a: IRExpr) =
-            match liftChildIncludingArrayLit builder a with
-            | (binds, (IRRange (ixs, _) as r))
-                when ixs |> List.forall (fun ix -> ix.IxKind = IxKPlain && ix.Symmetry = SymNone) ->
-                let id = builder.FreshId()
-                let ty = mkArrayLike { ElemType = IRTScalar ETInt64; IndexTypes = ixs; IsVirtual = false; Identity = None }
-                (binds @ [(id, ty, r)], IRVar (id, ty))
+            match liftChildIncludingArrayLit builder a |> bindRangeOperand builder with
             // (an ARRAY guard or choice in the argument slot, `tot(guard(p, a))`,
             // gap G331, is a value there -- laziness never crosses a call -- and
             // is bound computed already: bindWrapperOperand)
@@ -2519,12 +2536,12 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
         // IRArrayLit (BL7001 "no rule for IRArrayLit in expression position").
         let arrs' = arrs |> List.map (liftExpr lc)
         let (binds, arrsFinal) =
-            arrs' |> List.map (liftChildIncludingArrayLit builder >> bindEvaluatedOperand lc) |> orderLiftedSiblings lc
+            arrs' |> List.map (liftChildIncludingArrayLit builder >> bindRangeOperand builder >> bindEvaluatedOperand lc) |> orderLiftedSiblings lc
         wrapLets binds (IRJoin (arrsFinal, dim))
     | IRStack arrs ->
         let arrs' = arrs |> List.map (liftExpr lc)
         let (binds, arrsFinal) =
-            arrs' |> List.map (liftChild builder >> bindEvaluatedOperand lc) |> orderLiftedSiblings lc
+            arrs' |> List.map (liftChild builder >> bindRangeOperand builder >> bindEvaluatedOperand lc) |> orderLiftedSiblings lc
         wrapLets binds (IRStack arrsFinal)
     | IRZip arrs ->
         let arrs' = arrs |> List.map (liftExpr lc)
@@ -2865,6 +2882,8 @@ let rec liftExpr (lc: LiftContext) (expr: IRExpr) : IRExpr =
                     // judges a NAMED fresh value, and the call has read the old
                     // array before the target is touched
                     | IRApp _ -> true
+                    // ... and a choice with a call for an arm (gap G1107)
+                    | IRIf _ | IRMatch _ -> choosesACall inner
                     | _ -> false))
         // a select stored into a buffer of its own (`selectIntoBuffer`) is that
         // fresh value under a name: its lets go ahead of the assignment

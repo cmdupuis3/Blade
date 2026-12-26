@@ -289,6 +289,15 @@ type FreshReturn =
     /// FreshPool: only the caller can tell which came back, by comparing it with
     /// what it handed in (gap G964, `mayBeNewCall`).
     | LentOrNew of positions: int list * mayBeNew: bool
+    /// EVERY array member of a returned tuple or struct, where one may be an array handed
+    /// in (or a row of it), or where two may be one array: `((if k > 0 then x else [7.0]),
+    /// 1.0)`, `(pick(k, x), pick(k + 1, x))`. The caller frees each distinct one that it
+    /// did not hand in (gap G964, `mayBeNewMembers`).
+    | LentMembers of LentMember list
+
+/// A member of LentMembers: the arguments it may stand in, and whether it may be an array
+/// the call made.
+and LentMember = { Path: FreshReturnMember; Type: IRType; Positions: int list; MayBeNew: bool }
 
 /// One tracked allocation, with everything needed to free it recorded at
 /// REGISTRATION time. TemplateArgs in particular is stored verbatim rather than
@@ -572,6 +581,9 @@ type internal EmissionFacts =
       /// (CodeGenLoopNest.computeClosedFrames): each may free, when it ends, an array
       /// whose last name it cannot place.
       ClosedFrames: Set<IRId> ref
+      /// ... and those of which the same holds and whose body binds no let, so that they
+      /// have nothing to free (`function f(k, x: mut A) = (pick(k, x), 1.0)`).
+      ClosedWithoutLets: Set<IRId> ref
       /// The lets of those functions that a closure of theirs assigns: the closure hands
       /// what it assigns to its maker's `frame_pools` (framePoolsParam).
       FrameTargets: Map<IRId, bool> ref
@@ -1006,6 +1018,12 @@ type internal EmissionScope =
       /// The names in InlinePools whose table of lengths is on the heap and their own:
       /// what a call made at a run-time length (gap G1050).
       mutable InlineTables: Set<string>
+      /// The lets of an expression block that take arrays of run-time length over (gap
+      /// G1050), by emitted name: the block declares a `GivenUp` beside each, where the
+      /// tables they give up wait until the block ends, and frees what they hold last.
+      /// The value: is the table the name holds its own to free (a call's), or freed under
+      /// the name its let gave it? Set around the block, read by renderOwnedMove.
+      mutable InlineKeeps: Map<string, bool>
       /// Expression-local owning sparse wrappers, scoped like InlinePools.
       mutable InlineSparsePools: Set<string>
       /// The function body being rendered may hold an array to its end (Facts.ClosedFrames,
@@ -1054,6 +1072,7 @@ let internal newCppEmission () : CppEmission =
             LentParamIds = ref Set.empty
             FixedTableReturns = ref Set.empty
             ClosedFrames = ref Set.empty
+            ClosedWithoutLets = ref Set.empty
             FrameTargets = ref Map.empty
             ExtentsOnlyGroupBys = ref Set.empty
             OwnedMoveAssigns = ref Map.empty
@@ -1126,6 +1145,7 @@ let internal newCppEmission () : CppEmission =
             KernelMoves = Map.empty
             InlinePools = Map.empty
             InlineTables = Set.empty
+            InlineKeeps = Map.empty
             InlineSparsePools = Set.empty
             KernelMoveFrees = Map.empty
             BlockTails = Map.empty

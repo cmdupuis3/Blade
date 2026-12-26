@@ -745,6 +745,9 @@ let ownedMoveTarget (id: IRId) (value: IRExpr) : bool =
     // (what a held target gives up waits in the frame of a body; a block has none)
     && not ((emission ()).Facts.OwnedMoveHeld.Value.Contains id)
 
+/// The name of the `GivenUp` beside the array `name`.
+let inlineGivenUp (name: string) : string = avoidUserSpelled (name + "__gone")
+
 /// Is this assignment one the owned move renders where it stands? A held target's
 /// (gap G964) is, when a live frame keeps what it gives up: a let of an expression
 /// block has no frame, and the block frees each array through its first name.
@@ -1609,6 +1612,11 @@ let mayBeLentWith (lent: Set<IRId>) (ownedCall: IRExpr -> bool) (scopeLets: (IRI
                     || (v |> existsIRExpr (function IRAssign (LVVar t, r) when t = id -> names r | _ -> false)))))
     not lent.IsEmpty && mayBeLent Set.empty id
 
+/// May an arm of a returned choice, a name, be a `mut` parameter handed back?
+let private armHandsBackLent (ownedCall: IRExpr -> bool) (scopeLets: (IRId * IRExpr) list) (arm: IRExpr) : bool =
+    let lent = (emission ()).Facts.LentParamIds.Value
+    not lent.IsEmpty && (match arm with IRVar (id, _) -> mayBeLentWith lent ownedCall scopeLets id | _ -> true)
+
 /// A returned `if` over arrays the body copies (ragged ones: gaps G625, G640;
 /// keyed ones: G527; dense ones: G706, G715), so that the caller owns what it
 /// receives and every array an arm NAMES stays its owner's, taken or not:
@@ -1628,9 +1636,7 @@ let mayBeLentWith (lent: Set<IRId>) (ownedCall: IRExpr -> bool) (scopeLets: (IRI
 /// as the caller's own array (formalism 2.7; `let r = if ..` is the body's own, and
 /// copied).
 let private choiceWith (ownedCall: IRExpr -> bool) (scopeLets: (IRId * IRExpr) list) (e: IRExpr) : bool =
-    let lent = (emission ()).Facts.LentParamIds.Value
-    let handsBackLent (arm: IRExpr) =
-        not lent.IsEmpty && (match arm with IRVar (id, _) -> mayBeLentWith lent ownedCall scopeLets id | _ -> true)
+    let handsBackLent = armHandsBackLent ownedCall scopeLets
     let copied (named: bool) (choice: IRExpr) =
         let ty = inferExprType choice
         match choice, ty with
@@ -1722,15 +1728,30 @@ let returnsRaggedPoolWith (fresh: IRCallable -> bool) (callee: IRExpr) : bool =
 let bindsRaggedPoolWith (fresh: IRCallable -> bool) (lets: (IRId * IRExpr) list) (value: IRExpr) : bool =
     snd (raggedPoolProof fresh) lets value
 
+let private ownedCallWith (fresh: IRCallable -> bool) (call: IRExpr) : bool =
+    match call, inferExprType call with
+    | IRApp (f, _, _), ArrayElem at when isTwoLevelRagged at -> returnsRaggedPoolWith fresh f
+    | IRApp (f, _, _), _ -> resolveCallable f |> Option.exists fresh
+    | _ -> false
+
 /// choiceWith under a callee judgment: the facts under construction, or the
 /// installed ones.
 let copiedChoiceWith (fresh: IRCallable -> bool) (scopeLets: (IRId * IRExpr) list) (e: IRExpr) : bool =
-    let ownedCall (call: IRExpr) =
-        match call, inferExprType call with
-        | IRApp (f, _, _), ArrayElem at when isTwoLevelRagged at -> returnsRaggedPoolWith fresh f
-        | IRApp (f, _, _), _ -> resolveCallable f |> Option.exists fresh
-        | _ -> false
-    choiceWith ownedCall scopeLets e
+    choiceWith (ownedCallWith fresh) scopeLets e
+
+/// A name for a choice one arm of which may be a `mut` parameter, as a MEMBER of the
+/// returned literal: the lift names a member ahead of a later one that writes, `((if k ==
+/// 0 then x else [7, 8]), { x(1) = 5; .. })`, and that arm is the caller's own array (gap
+/// G829). It is handed on as it is. (Where the source bound the choice to a name, the
+/// caller copies what it may be told apart by, Lowering.detachReturnedStorage.)
+let namesLentChoice (fresh: IRCallable -> bool) (scopeLets: (IRId * IRExpr) list) (e: IRExpr) : bool =
+    match e with
+    | IRVar (id, _) ->
+        (match scopeLets |> List.tryFind (fun (l, _) -> l = id) with
+         | Some (_, ((IRIf _ | IRMatch _) as choice)) ->
+             copiedChoiceArms choice |> Option.exists (List.filter (fun arm -> not arm.IsIRAppAt) >> List.exists (armHandsBackLent (ownedCallWith fresh) scopeLets))
+         | _ -> false)
+    | _ -> false
 
 /// The installed fresh-return fact of a callable.
 let returnsFreshPool (c: IRCallable) : bool = freshReturnOf (IRVar (c.Id, IRTUnit)) = FreshPool
@@ -2385,64 +2406,206 @@ let returnedPackedFree (f: IRExpr) (path: FreshReturnMember option) : (string * 
         | true, free -> Some free
         | _ -> None)
 
-/// A CALL THAT MAKES AN ARRAY OR HANDS AN ARGUMENT'S BACK (LentOrNew, gap G964):
-/// `let r = pick(k, x)` with `function pick(k, x: mut A) = if k > 0 then x else
-/// snap(x)`. Some the arguments whose storage may come back: the array is the
-/// caller's to free exactly when it stands in none of them (`newArrayTest`, asked
-/// right after the call). None when the call never makes one, or when the test
-/// could not be asked: an argument that is no name, or a name something the call
-/// runs points at another array.
-/// `madeToo`: only a call that may also make its array; otherwise one that never does
+/// A match rendered with `arm`'s text for each of its arms. An arm names what its
+/// pattern binds as the match does (CodeGenExpr.renderMatchExpr, `__match_<id>`).
+let matchOverText (render: IRExpr -> string) (arm: IRExpr -> string) (e: IRExpr) : string =
+    match e with
+    | IRMatch (scrutinee, cases) ->
+        let textOf (c: IRMatchCase) =
+            let bound = patternBoundIds c.Pattern
+            c.Body |> mapIRExpr (function IRVar (id, ty) when bound.Contains id -> IRParam ($"__match_{id}", 0, ty) | x -> x) |> arm
+        render (IRMatch (scrutinee, cases |> List.map (fun c -> { c with Body = IRParam (textOf c, 0, inferExprType c.Body) })))
+    | _ -> arm e
+
+/// A choice of arrays where one arm's call makes a heap table of lengths and another's
+/// does not, as C++ text in which each new array brings one: the holder of the choice
+/// then frees them alike (freshChoiceText, newArrayOwnsTable). None for any other choice,
+/// and where an arm's call may also hand an array back, whose table is not ours to copy.
+let settledChoiceTables (render: IRExpr -> string) (choice: IRExpr) : string option =
+    // (does it bring one, may the arm be given one)
+    // WALKER: spine -- the calls that are arms, under ifs and matches; default [] = "makes no array", a name, a row or a member
+    let rec tables (e: IRExpr) : (bool * bool) list =
+        match e with
+        | IRIf (_, a, b) -> tables a @ tables b
+        | IRMatch (_, cases) -> cases |> List.collect (fun c -> tables c.Body)
+        | IRApp (f, _, _) ->
+            (match freshReturnOf f, resolveCallable f with
+             | FreshPool, Some _ -> [ (returnsOwnTable f, true) ]
+             | LentOrNew (_, true), Some c -> [ (returnedTypeOwnsTable c.RetType, false) ]
+             | _ -> [])
+        | _ -> []
+    // WALKER: evaluator -- the same arms, each rendered in its place; default = the arm as written
+    let rec select (e: IRExpr) : string =
+        StackGuard.check "choice of arrays" Blade.Ast.noSpan
+        match e with
+        | IRIf (c, a, b) -> $"(({render c}) ? {select a} : {select b})"
+        | IRMatch _ -> matchOverText render select e
+        | IRApp (f, _, _) when freshReturnOf f = FreshPool && not (returnsOwnTable f) -> $"nested_array_utilities::with_own_extents({render e})"
+        | _ -> render e
+    let arms = match choice with IRIf _ | IRMatch _ -> tables choice | _ -> []
+    if arms |> List.exists fst && arms |> List.exists (fst >> not) && arms |> List.forall (fun (owns, given) -> owns || given)
+    then Some (select choice) else None
+
+/// Does anything `value` runs assign a whole array to the name `id`?
+let private repointsName (value: IRExpr) (id: IRId) : bool =
+    let seen = System.Collections.Generic.HashSet<IRId>()
+    let rec within (e: IRExpr) =
+        StackGuard.check "value that may hand an array back" Blade.Ast.noSpan
+        e |> existsIRExpr (fun n ->
+            match n with
+            | IRAssign (LVVar t, _) -> t = id
+            | _ ->
+                match resolveCallable n with
+                | Some c when seen.Add c.Id -> within c.Body
+                | _ -> false)
+    within value
+
+/// A VALUE THAT MAKES AN ARRAY OR HANDS SOMEBODY ELSE'S BACK. A call does so where its
+/// callee may (LentOrNew, gap G964): `let r = pick(k, x)` with `function pick(k, x: mut
+/// A) = if k > 0 then x else snap(x)`. A choice does so where one arm is a call that
+/// makes its array and another a name (gap G1107): `let w = if k > 0 then f(a) else a`.
+/// Some the arrays whose storage it may be: the value is its holder's to free exactly
+/// when it stands in none of them (`newArrayTest`, asked right after the value is
+/// evaluated). None when it never makes one, or when the test could not be asked: an
+/// argument that is no name, or a name something the value runs points at another array.
+/// `madeToo`: only a value that may also make its array; otherwise one that never does
 /// answers as well (`x = same(x)` then moves nothing).
-let handingBackCall (madeToo: bool) (call: IRExpr) : IRExpr list option =
-    // does anything the call runs assign a whole array to `id`?
-    let repoints (id: IRId) =
-        let seen = System.Collections.Generic.HashSet<IRId>()
-        let rec within (e: IRExpr) =
-            StackGuard.check "call that may hand an array back" Blade.Ast.noSpan
-            e |> existsIRExpr (fun n ->
-                match n with
-                | IRAssign (LVVar t, _) -> t = id
-                | _ ->
-                    match resolveCallable n with
-                    | Some c when seen.Add c.Id -> within c.Body
-                    | _ -> false)
-        within call
-    match call, inferExprType call with
-    | IRApp (f, args, _), (ArrayElem at as ty)
-            when Blade.Optimize.holdsNoStorage at.ElemType && (isFreeableSparseArrayType at || isTwoLevelRagged at || isPlainDensePool ty) ->
-        (match freshReturnOf f, resolveCallable f with
-         | LentOrNew (positions, mayBeNew), Some c when (mayBeNew || not madeToo) && (rowDestPlanOf f).IsNone && args.Length = c.Params.Length ->
-             let lent = positions |> List.map (fun i -> List.item i args)
-             let named (e: IRExpr) =
-                 match e with
-                 | IRVar (id, _) -> not ((reboundVarIdsCell ()).Value.Contains id) || not (repoints id)
-                 | _ -> false
-             if lent |> List.forall named then Some lent else None
+/// The second part: for each way it makes an array, whether that brings a heap table of
+/// lengths.
+let private handingBackParts (value: IRExpr) : (IRExpr list * bool list) option =
+    let comparable (e: IRExpr) =
+        match inferExprType e with
+        | ArrayElem at as ty ->
+            not at.IsVirtual && Blade.Optimize.holdsNoStorage at.ElemType
+            && (isFreeableSparseArrayType at || isTwoLevelRagged at || isPlainDensePool ty)
+        | _ -> false
+    // WALKER: spine -- members down to the name they are read off; default None = "no name"
+    let rec rootOf (e: IRExpr) =
+        match e with
+        | IRVar (id, _) -> Some id
+        | IRTupleProj (b, _, _) | IRFieldAccess (b, _) -> rootOf b
+        | _ -> None
+    // does anything the value runs assign a whole array to a member of anything?
+    let repointsMembers =
+        lazy (
+            let seen = System.Collections.Generic.HashSet<IRId>()
+            let rec within (e: IRExpr) =
+                StackGuard.check "value that may hand an array back" Blade.Ast.noSpan
+                e |> existsIRExpr (fun n ->
+                    match n with
+                    | IRAssign ((IRFieldAccess _ | IRTupleProj _), _) -> true
+                    | _ ->
+                        match resolveCallable n with
+                        | Some c when seen.Add c.Id -> within c.Body
+                        | _ -> false)
+            within value)
+    let named (e: IRExpr) =
+        match rootOf e with
+        | Some id ->
+            (not ((reboundVarIdsCell ()).Value.Contains id) || not (repointsName value id))
+            && (e.IsIRVar || not (repointsMembers.Force()))
+        | None -> false
+    // WALKER: whitelist -- a call, the arms of a choice, the names and rows an arm may be; default None = "storage nobody can compare with", safe because the holder then frees nothing (a leak)
+    let rec parts (arm: bool) (e: IRExpr) : (IRExpr list * bool list) option =
+        StackGuard.check "value that may hand an array back" Blade.Ast.noSpan
+        let both a b = Option.map2 (fun (l, m) (l', m') -> (l @ l', m @ m')) a b
+        match e with
+        | IRApp (f, args, _) when comparable e && (rowDestPlanOf f).IsNone ->
+            (match freshReturnOf f, resolveCallable f with
+             | LentOrNew (positions, mayBeNew), Some c when args.Length = c.Params.Length ->
+                 let lent = positions |> List.map (fun i -> List.item i args)
+                 if lent |> List.forall (fun a -> a.IsIRVar && named a) then Some (lent, (if mayBeNew then [ returnedTypeOwnsTable c.RetType ] else []))
+                 else None
+             | FreshPool, Some _ when arm && (match inferExprType e with ArrayElem at when isTwoLevelRagged at -> returnsRaggedPoolWith returnsFreshPool f | _ -> true) ->
+                 Some ([], [ returnsOwnTable f ])
+             | _ -> None)
+        | IRIf (_, a, b) -> both (parts true a) (parts true b)
+        | IRMatch (_, cases) when not cases.IsEmpty ->
+            cases |> List.map (fun c ->
+                parts true c.Body |> Option.filter (fun (lent, _) ->
+                    let bound = patternBoundIds c.Pattern
+                    lent |> List.forall (fun l -> match rootOf l with Some id -> not (bound.Contains id) | None -> false)))
+            |> List.reduce both
+        | (IRVar _ | IRTupleProj _ | IRFieldAccess _) when arm && comparable e && named e -> Some ([ e ], [])
+        // (a stored array with a `|> compute` of its own renders as its name, gap G1072)
+        | IRCompute (IRVar _ as stored) when arm -> parts true stored
+        // a row of a dense array: a view into its pool
+        | IRIndex (whole, idxs, _) when arm && comparable e && isPlainDensePool (inferExprType e) && comparable whole
+                                        && isPlainDensePool (inferExprType whole) && not (idxs |> List.exists _.IsIRTuple) && named whole ->
+            Some ([ whole ], [])
+        | _ -> None
+    match value, inferExprType value with
+    | (IRApp _ | IRIf _ | IRMatch _), ArrayElem _ when comparable value ->
+        (match parts false value with
+         // (a call that may hand an array back settles its own table, and another arm's could differ)
+         | Some (lent, made) when (match value with IRApp _ -> true | _ -> made |> List.distinct |> List.length < 2 || (settledChoiceTables (fun _ -> "") value).IsSome) -> Some (List.distinct lent, made)
          | _ -> None)
     | _ -> None
 
-let mayBeNewCall (call: IRExpr) : IRExpr list option = handingBackCall true call
+let handingBackCall (madeToo: bool) (value: IRExpr) : IRExpr list option =
+    match handingBackParts value with
+    | Some ((_ :: _ as lent), made) when not madeToo || not made.IsEmpty -> Some lent
+    | _ -> None
 
-/// Does the array such a call made bring a heap table of lengths? (One it hands
-/// back brings its owner's.)
-let newArrayOwnsTable (call: IRExpr) : bool =
+let mayBeNewCall (value: IRExpr) : IRExpr list option = handingBackCall true value
+
+/// A CALL WHOSE TUPLE OR STRUCT BRINGS ARRAYS ONLY THE CALLER CAN TELL APART (LentMembers,
+/// gap G964): each member the call may have made, and the arguments it may stand in
+/// instead. None when an argument is no name, or a name the call points at another array.
+let mayBeNewMembers (call: IRExpr) : (LentMember * IRExpr list) list option =
+    // a name that stands for the same array when the call is over
+    let keepsItsArray (arg: IRExpr) =
+        match arg with
+        | IRVar (id, _) -> not ((reboundVarIdsCell ()).Value.Contains id) || not (repointsName call id)
+        | _ -> false
     match call with
+    | IRApp (f, args, _) ->
+        (match freshReturnOf f, resolveCallable f with
+         | LentMembers members, Some c when (rowDestPlanOf f).IsNone && args.Length = c.Params.Length ->
+             let made = members |> List.filter _.MayBeNew |> List.map (fun m -> (m, m.Positions |> List.map (fun i -> List.item i args)))
+             if made |> List.forall (snd >> List.forall keepsItsArray) then Some made else None
+         | _ -> None)
+    | _ -> None
+
+/// Does the array such a value made bring a heap table of lengths? (One it hands
+/// back brings its owner's. The arms of a choice agree: settledChoiceTables.)
+let newArrayOwnsTable (value: IRExpr) : bool =
+    match value with
     | IRApp (f, _, _) -> resolveCallable f |> Option.exists (fun c -> returnedTypeOwnsTable c.RetType)
-    | _ -> false
+    | _ -> handingBackParts value |> Option.exists (snd >> List.exists id)
+
+/// ... for one argument, and an array of rank `rank`.
+let private newArrayTestAt (render: IRExpr -> string) (rank: int) (arg: IRExpr) (name: string) : string =
+    match inferExprType arg with
+    | ArrayElem at when arrayRank at <> rank -> $"!nested_array_utilities::stands_in({name}, {render arg})"
+    | _ -> $"{name}.data != {render arg}.data"
 
 /// The C++ test that the array `name`, just returned, stands in no pool of the
 /// arguments `lent`: a whole array handed back is the argument's own storage, a row
 /// of it points into the argument's pool.
 let newArrayTest (render: IRExpr -> string) (call: IRExpr) (lent: IRExpr list) (name: string) : string =
-    let rankOf (e: IRExpr) = match inferExprType e with ArrayElem at -> arrayRank at | _ -> 0
-    lent |> List.map (fun arg ->
-        if rankOf arg = rankOf call then $"{name}.data != {render arg}.data"
-        else $"!nested_array_utilities::stands_in({name}, {render arg})")
-    |> String.concat " && "
+    let rank = match inferExprType call with ArrayElem at -> arrayRank at | _ -> 0
+    lent |> List.map (fun arg -> newArrayTestAt render rank arg name) |> String.concat " && "
 
-/// The name of the flag that holds that test.
+/// The name of the flag that holds such a test.
 let isNewFlag (name: string) : string = avoidUserSpelled (name + "__is_new")
+
+/// The flags of such a call's members, asked right after it: the C++ name of each member's
+/// flag, and the lines that declare them. A member is new when it stands in no argument and
+/// is none of the members before it, so that two names for one array free it once.
+/// `carrier`: the C++ name of the tuple or struct.
+let newMemberTests (render: IRExpr -> string) (carrier: string) (members: (LentMember * IRExpr list) list) : (LentMember * string * string) list =
+    let rankOf (ty: IRType) = match ty with ArrayElem at -> arrayRank at | _ -> 0
+    let kind (ty: IRType) = match ty with ArrayElem at -> Some (elemTypeToCpp at.ElemType, arrayRank at, isFreeableSparseArrayType at) | _ -> None
+    members |> List.mapi (fun i (m, lent) ->
+        let name = returnedMemberText carrier m.Path
+        let earlier =
+            members |> List.take i
+            |> List.filter (fun (e, _) -> kind e.Type = kind m.Type)
+            |> List.map (fun (e, _) -> $"{name}.data != {returnedMemberText carrier e.Path}.data")
+        let given = lent |> List.map (fun arg -> newArrayTestAt render (rankOf m.Type) arg name)
+        let test = match given @ earlier with [] -> "true" | tests -> String.concat " && " tests
+        (m, isNewFlag $"{carrier}_{i}", test))
 
 /// An `if` whose every arm is a call returning storage of its own (`if c then f(a) else g(b)`, gap G527): one arm runs, so
 /// the value is that callee's fresh pool, whichever it is. `fresh` judges a callee: the facts under construction, or the
@@ -2469,20 +2632,10 @@ let choosesReturnedRagged (value: IRExpr) : bool =
     | (IRIf _ | IRMatch _), ArrayElem at when isTwoLevelRagged at -> freshCallChoice (returnsRaggedPoolWith returnsFreshPool) value
     | _ -> false
 
-/// A match rendered with `arm`'s text for each of its arms. An arm names what its
-/// pattern binds as the match does (CodeGenExpr.renderMatchExpr, `__match_<id>`).
-let matchOverText (render: IRExpr -> string) (arm: IRExpr -> string) (e: IRExpr) : string =
-    match e with
-    | IRMatch (scrutinee, cases) ->
-        let textOf (c: IRMatchCase) =
-            let bound = patternBoundIds c.Pattern
-            c.Body |> mapIRExpr (function IRVar (id, ty) when bound.Contains id -> IRParam ($"__match_{id}", 0, ty) | x -> x) |> arm
-        render (IRMatch (scrutinee, cases |> List.map (fun c -> { c with Body = IRParam (textOf c, 0, inferExprType c.Body) })))
-    | _ -> arm e
-
 /// Such a choice as C++ text, and whether its array brings a heap table to free
 /// (returnsOwnTable): where one arm's callee makes one and another's does not, the
-/// other arm copies its own to the heap.
+/// other arm copies its own to the heap (settledChoiceTables, which every rendering of
+/// a choice asks).
 let freshChoiceText (render: IRExpr -> string) (choice: IRExpr) : string * bool =
     // WALKER: spine -- the arms freshCallChoice admitted, nested ifs down to the calls
     let rec callees (e: IRExpr) =
@@ -2491,18 +2644,7 @@ let freshChoiceText (render: IRExpr -> string) (choice: IRExpr) : string * bool 
         | IRMatch (_, cases) -> cases |> List.collect (fun c -> callees c.Body)
         | IRApp (f, _, _) -> [ returnsOwnTable f ]
         | _ -> [ false ]
-    // WALKER: evaluator -- the same arms, each rendered in its place; default = the arm as written
-    let rec select (e: IRExpr) : string =
-        StackGuard.check "returned choice" Blade.Ast.noSpan
-        match e with
-        | IRIf (c, a, b) -> $"(({render c}) ? {select a} : {select b})"
-        | IRMatch _ -> matchOverText render select e
-        | IRApp (f, _, _) when returnsOwnTable f -> render e
-        | _ -> $"nested_array_utilities::with_own_extents({render e})"
-    let owned = callees choice
-    if owned |> List.forall not then (render choice, false)
-    elif owned |> List.forall id then (render choice, true)
-    else (select choice, true)
+    (render choice, callees choice |> List.exists id)
 
 /// Does every call a row value (rowValueIsFresh) may come from bring a heap table?
 // WALKER: spine -- the leaves rowValueIsFresh reads; a leaf that is no owned call brings none the caller frees

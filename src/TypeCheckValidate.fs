@@ -1222,6 +1222,22 @@ let rec internal collectPackValueErrors (env: TypeEnv) (expr: TypedExpr) : Compi
             Span = expr.Span; Context = []; Code = None } ]
     | _ -> inner |> List.collect (collectPackValueErrors env)
 
+/// `abs`, `real` or `imag` of a complex value (or array) used at a width that is not its component's: the message.
+let private projectionWidthClash (env: TypeEnv) (op: UnaryOp) (operand: TypedExpr) (result: IRType) : string option =
+    let elem (t: IRType) =
+        let scalar (u: IRType) = match IR.stripUnits (env.Shared.Subst.Resolve u) with IRTScalar et -> Some et | _ -> None
+        match IR.stripUnits (env.Shared.Subst.Resolve t) with
+        | ArrayElem a -> scalar a.ElemType
+        | u -> scalar u
+    match projectionKind op, elem operand.Type, elem result with
+    | Some ((RealCounterpart | ComplexPart) as kind), Some ((ETComplex64 | ETComplex128) as src), Some used
+            when derivedElem kind src <> used ->
+        let name = match op with OpMath n -> n | OpImag -> "imag" | _ -> "real"
+        let srcS, partS, usedS = ppIRType (IRTScalar src), ppIRType (IRTScalar (derivedElem kind src)), ppIRType (IRTScalar used)
+        Some ($"implicit numeric conversion: {name}() of a {srcS} is a {partS}, and it is used here as a {usedS}: Blade converts "
+              + $"nothing implicitly. Write {usedS}({name}(z)), or give what it meets the width {partS}.")
+    | _ -> None
+
 /// THE MIXING RULE's post-zonk half (formalism 2.4): every arithmetic
 /// operator and comparison whose operands' elements are now known is judged
 /// by `numericMixOffender` -- the operators whose operand was an open
@@ -1313,6 +1329,10 @@ let rec internal collectNumericMixErrors (env: TypeEnv) (expr: TypedExpr) : Comp
                           + "nothing implicitly. Annotate the parameter with the argument's type -- or, for a Bool meant as "
                           + "a number, convert it explicitly with a numeric cast (`Int64(b)`).")
                 Span = at a; Context = []; Code = None } ]
+        // A projection of a complex value that was open when it was typed: the body fixed its width (`real(c) * w`
+        // beside a Float64 `w`) and the operand turned out to have the other one.
+        | TExprUnaryOp (op, x) when (projectionWidthClash env op x expr.Type).IsSome ->
+            [ { Error = ImplicitNumericMix (projectionWidthClash env op x expr.Type).Value; Span = at expr; Context = []; Code = None } ]
         | TExprUnaryOp (OpNot, x) when (judgeNonBoolNot env x).IsSome ->
             [ { Error = TypeMismatchErr (judgeNonBoolNot env x).Value; Span = at x; Context = []; Code = None } ]
         // `!` was typed ONE Bool over an operand that was still open (a lambda's

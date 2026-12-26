@@ -1,0 +1,10 @@
+// TEST: Rows Of Integers Beside A Captured Length, The Function Given By Name (rejects)
+// ERROR: BL3001
+// Gap G949: `<@> td` hands both cells to td's one type; the outer row's cells are open there and are judged once
+// they are known.
+Unit meter
+type I = Idx<2>
+let a: Array<Float64<meter> like I> = [1.0, 2.0]
+let ints: Array<Int64 like I, I> = [[1, 2], [3, 4]]
+function td(x, y) = x * y
+let c = method_for(ints) <@> lambda(b) -> (method_for(zip(a, b)) <@> td |> compute) |> compute

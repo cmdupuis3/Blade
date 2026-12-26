@@ -3266,13 +3266,63 @@ and buildApplyKernelGrid (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
             // both) take cells of two units: the later one its row without the unit,
             // which notePinnedParamUnits records and the unit walk judges (G949).
             let vars = resolvedParamTypes |> List.map (freeInferVars env.Shared.Subst)
+            let sharesEarlier (i: int) = List.truncate i vars |> List.exists (fun earlier -> not (Set.intersect earlier vars[i]).IsEmpty)
             let ofLater (i: int) (paramTy: IRType) (row: IRType) =
-                let shares = List.truncate i vars |> List.exists (fun earlier -> not (Set.intersect earlier vars[i]).IsEmpty)
-                if shares && (carriedUnits env paramTy).IsSome then IR.dropElemUnits (env.Shared.Subst.Resolve row) else row
+                if sharesEarlier i && (carriedUnits env paramTy).IsSome then IR.dropElemUnits (env.Shared.Subst.Resolve row) else row
+            // ...and where one of the two cells is still open (the rows of a function's own parameter, of an outer
+            // kernel's), it keeps its variable: bound to the other's type it would take that unit too, for every call.
+            // Its number is demanded instead, at each call or once it is known; its unit is the walk's (G949).
+            let openCellMeets (i: int) (paramTy: IRType) (row: IRType) : TypeResult<unit> option =
+                let subst = env.Shared.Subst
+                let number (t: IRType) =
+                    match subst.Resolve t with
+                    | ArrayElem at -> subst.Resolve at.ElemType
+                    | r -> r
+                let known (u: UnitSig option) = match u with Some u -> not u.Open | None -> false
+                let demand (e: int) (et: ElemType) =
+                    if (subst.GetElemCast e).IsSome || (subst.GetDerived e).IsSome || (subst.GetLiteralDefault e).IsSome then None
+                    else
+                        let meets =
+                            match subst.Resolve paramTy, subst.Resolve row with
+                            | ArrayElem p, ArrayElem r -> Some (unify subst paramTy (mkArrayLike { r with ElemType = p.ElemType }))
+                            | ArrayElem _, _ | _, ArrayElem _ -> None
+                            | _ -> Some (Ok ())
+                        match meets, env.CurrentGenericObligations with
+                        | Some (Ok ()), Some acc when subst.IsPolymorphicId e -> acc.Add (GOElemIs (e, et))
+                        | Some (Ok ()), _ when not (subst.IsPolymorphicId e) -> env.Shared.OpenCellElems.Add ((e, et, tKernel.Span))
+                        | _ -> ()
+                        if subst.IsPolymorphicId e && env.CurrentGenericObligations.IsNone then None else meets
+                if not (sharesEarlier i) then None
+                else
+                    match carriedUnits env paramTy, IR.stripUnits (number paramTy), carriedUnits env row, IR.stripUnits (number row) with
+                    | held, IRTScalar et, cell, IRTInfer e when known held && not (known cell) -> demand e et
+                    | held, IRTInfer e, cell, IRTScalar et when known cell && not (known held) -> demand e et
+                    | _ -> None
+            // Rows over differently named axes may meet at one `T^1`, as two arguments of a call may (judgeCallInstance):
+            // the letter keeps no name there, and the body is judged for what it walks together (kernelCoIterClash).
+            let rows =
+                let letterOf (t: IRType) = match IR.stripUnits (env.Shared.Subst.Resolve t) with IRTInfer v -> Some v | _ -> None
+                let axesOf (t: IRType) = match IR.stripUnits (env.Shared.Subst.Resolve t) with ArrayElem at -> Some at | _ -> None
+                let mixed =
+                    List.zip resolvedParamTypes rows
+                    |> List.choose (fun (p, row) -> match letterOf p, axesOf row with Some v, Some at -> Some (v, at.IndexTypes) | _ -> None)
+                    |> List.groupBy fst
+                    |> List.choose (fun (v, arrays) -> axesOfTwoNames env (arrays |> List.map snd) |> Option.map (fun mixed -> (v, mixed)))
+                    |> Map.ofList
+                if mixed.IsEmpty || not (coIterationsRead env (lambdaInfo.Params |> List.map (_.VarId)) lambdaInfo.Body) then rows
+                else
+                    List.map2 (fun p row ->
+                        match letterOf p |> Option.bind (fun v -> Map.tryFind v mixed), env.Shared.Subst.Resolve row with
+                        | Some names, IRTUnitAnnotated (ArrayElem at, u) -> IRTUnitAnnotated (withoutNames names at, u)
+                        | Some names, ArrayElem at -> withoutNames names at
+                        | _ -> row) resolvedParamTypes rows
             (List.zip resolvedParamTypes rows)
             |> List.indexed
             |> List.fold (fun acc (i, (paramTy, row)) ->
                 acc |> Result.bind (fun () ->
+                    match openCellMeets i paramTy row with
+                    | Some r -> r
+                    | None ->
                     let row = ofLater i paramTy row
                     match meetTupleCell env paramTy row with
                     | Error _ when indexMeetsIntParam paramTy row -> Ok ()
@@ -3382,8 +3432,12 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
     //     prodsum/reduce otherwise.
     let rec findBadComplexAccessor (e: TypedExpr) : string option =
         match e.Kind with
+        // (where the accessor was typed as the row it is given, its value is that row's and is lifted, G1115)
         | TExprUnaryOp ((OpReal | OpImag | OpArg) as op, operand)
-                when (match env.Shared.Subst.Resolve operand.Type with ArrayElem _ -> true | _ -> false) ->
+                when (match env.Shared.Subst.Resolve operand.Type, env.Shared.Subst.Resolve e.Type with
+                      | ArrayElem _, ArrayElem _ -> false
+                      | ArrayElem _, _ -> true
+                      | _ -> false) ->
             Some (match op with OpReal -> "real" | OpImag -> "imag" | _ -> "arg")
         | _ -> typedExprChildren e |> List.tryPick findBadComplexAccessor
     // (3) A REAL-ONLY math intrinsic whose operand unified to COMPLEX.
@@ -3834,6 +3888,17 @@ and buildApplyKernelBody (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: 
     return applied
 }
 
+/// Is `vid` -- the open type of a kernel's value -- the element of an array parameter of a lambda AROUND the kernel?
+/// Whatever the kernel read to reach the cell, its number type is that array's, which the outer application decides.
+and isEnclosingParamCell (env: TypeEnv) (vid: int) : bool =
+    let rootOf (t: IRType) = match IR.stripUnits (env.Shared.Subst.Resolve t) with IRTInfer root -> Some root | _ -> None
+    let source = match env.Shared.Subst.GetDerived vid with Some (src, ElementOf) -> rootOf (IRTInfer src) | _ -> None
+    env.LambdaParamVars |> List.exists (List.exists (fun p ->
+        match IR.stripUnits (env.Shared.Subst.Resolve (IRTInfer p)) with
+        | ArrayElem array -> rootOf array.ElemType = Some vid
+        | IRTInfer root -> source = Some root
+        | _ -> false))
+
 /// Is `vid` -- the open type of this kernel's value -- the type of an
 /// unannotated parameter of a lambda AROUND the kernel, and does the value read
 /// none of the kernel's own parameters? (A value over both, `lambda(j) -> i + j`,
@@ -4059,13 +4124,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
                 let e2 = walk e
                 let node = { t with Kind = TExprUnaryOp (OpMath name, e2) }
                 match name, elemOfType e2.Type with
-                // abs of a complex is the real magnitude: correct a
-                // deferred stamp (the operand's variable, now resolved
-                // complex) to Float64.
-                | "abs", Some (ETComplex64 | ETComplex128) ->
-                    (match elemOfType node.Type with
-                     | Some ETFloat64 -> node
-                     | _ -> withElem node ETFloat64)
+                // (typed by its operand from the start: Subst.ProjectionVar)
                 | "abs", _ -> node
                 // Transcendentals preserve a complex operand's type.
                 | _, Some ((ETComplex64 | ETComplex128) as ce) ->
@@ -4082,14 +4141,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
                      | _ -> withElem node (if oe = ETFloat32 then ETFloat32 else ETFloat64))
                 | _ -> node
             | TExprUnaryOp (((OpReal | OpImag) as uop), e) ->
-                // Deferred-width correction: real/imag of a Complex64
-                // yield Float32 components (the deferred arm stamped the
-                // Complex128 answer, Float64).
-                let e2 = walk e
-                let node = { t with Kind = TExprUnaryOp (uop, e2) }
-                (match elemOfType e2.Type, elemOfType node.Type with
-                 | Some ETComplex64, Some ETFloat64 -> withElem node ETFloat32
-                 | _ -> node)
+                { t with Kind = TExprUnaryOp (uop, walk e) }
             | TExprUnaryOp (OpCast cname, e) ->
                 // A cast's stamp is always its target: never upgrade the
                 // node itself; still walk the operand so ITS deferred
@@ -4228,7 +4280,7 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         // a cell of `a: T<meters>^1`: the signature's variable, kept as below (gap G948)
         | IRTUnitAnnotated (inner, _) as t
                 when (match IR.stripUnits (env.Shared.Subst.Resolve inner) with
-                      | IRTInfer vid -> env.Shared.Subst.IsPolymorphicId vid || returnsEnclosingParam env lambdaInfo vid
+                      | IRTInfer vid -> env.Shared.Subst.IsPolymorphicId vid || returnsEnclosingParam env lambdaInfo vid || isEnclosingParamCell env vid
                       | _ -> false) ->
             (match bodyUnits with
              | Some u -> IRTUnitAnnotated (IR.stripUnits (env.Shared.Subst.Resolve inner), u)
@@ -4258,7 +4310,11 @@ and buildApplyBodyUnits (env: TypeEnv) (applyOps: ApplyOperands) (applyGroups: A
         // as an index value beside a Float64 (BL3020).
         // Its number type is that parameter's; its unit need not be (`cos(w * t)` over the cells `t`, for a `w` made of
         // the parameter): in a program with units it is open, and the walk of the outer body decides it.
-        | OpenVar vid when returnsEnclosingParam env lambdaInfo vid ->
+        // ...or a projection of one (`lambda(v) -> real(v)` over a row whose cells are open): its cells are the part's.
+        // (or a cell of one, `lambda(b: T^1) -> method_for(range<I>) <@> lambda(j) -> b(j)`: met with G1121)
+        | OpenVar vid when returnsEnclosingParam env lambdaInfo vid
+                           || not (env.Shared.Subst.ShapeSources vid).IsEmpty
+                           || isEnclosingParamCell env vid ->
             if Map.isEmpty env.Units then resolved else IR.unitAnnotate (IRTInfer vid) unitOpen
         // The kernel's value is a halo window read (`lambda(w) -> w(1)`) that
         // was typed while its window was open and is not settled yet
