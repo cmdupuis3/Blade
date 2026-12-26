@@ -243,6 +243,9 @@ let poolReuse =
 let poolEarlyRelease =
     gateOn "BLADE_POOL_EARLY_RELEASE" []
         "Early pool release: a scratch pool is released right after its last use instead of at scope exit."
+let collapseRows =
+    gateOn "BLADE_COLLAPSE_ROWS" []
+        "A fully licensed rectangular nest threads its outer levels only, when they alone have 128 iterations, so the innermost loop vectorizes."
 let hoist =
     gateOn "BLADE_HOIST" []
         "Kernel-invariant hoisting: an invariant subexpression or array call is evaluated once before the nest."
@@ -736,7 +739,7 @@ let grDir =
 let all : Knob list =
     [ openblasDir; blas; blasPrefer; cublas; memcheck; ompThreads; ompMinLength; fpRepro; fpReassoc
       adHaloGather; adGatherFuse; adCheckpoint; adReplayPrune; blockFloat
-      fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; checkReplay; cellEpilogue; compactionFusion
+      collapseRows; fusion; freezeIdiom; cse; poolReuse; hoist; hotRow; checkReplay; cellEpilogue; compactionFusion
       compactRowClasses; siblingFolds; recStepOmp; recBandRows; recBandFronts; memberHoist; hashJoin; joinReport
       joinSelection; streamGroupAgg; epilogueLegs; groupAgg; computeElide; gatherElide
       decompactFold; sortForm; joinAgg; luCompanion; foldMapElide; siblingMaps

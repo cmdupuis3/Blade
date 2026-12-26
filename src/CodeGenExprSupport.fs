@@ -437,8 +437,7 @@ let emitBinOpWithComplexCoercion
 /// The integer literal an operand IS, if it is one (`3`, `-1`).
 let private intLiteralOf (e: IRExpr) : int64 option =
     match e with
-    | IRLit (IRLitInt n) -> Some n
-    | IRUnaryOp (IRCast ((ETNat32 | ETNat64), _), IRLit (IRLitInt n)) when n >= 0L -> Some n
+    | SizedIntLit n -> Some n
     | NegIntLit n -> Some (0L - n)
     | _ -> None
 

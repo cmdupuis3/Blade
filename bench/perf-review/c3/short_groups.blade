@@ -1,0 +1,19 @@
+// Twelve sums over each of 1,000,001 groups of about 4 cells: a threaded loop over many short rows.
+type N = Idx<4000003>
+let keys = method_for(range<N>) <@> lambda(i) -> Int64(i) % 1000001 |> compute
+let vals = method_for(range<N>) <@> lambda(i) -> Float64(i) * 0.000001 |> compute
+let gk = group_keys(keys)
+let g = group_by(vals, gk)
+let m0 = method_for(g) <@> lambda(r) where omp(r: 1) -> reduce(r, (+)) + 0.0 |> compute
+let m1 = method_for(g) <@> lambda(r) where omp(r: 1) -> reduce(r, (+)) + 1.0 |> compute
+let m2 = method_for(g) <@> lambda(r) where omp(r: 1) -> reduce(r, (+)) + 2.0 |> compute
+let m3 = method_for(g) <@> lambda(r) where omp(r: 1) -> reduce(r, (+)) + 3.0 |> compute
+let m4 = method_for(g) <@> lambda(r) where omp(r: 1) -> reduce(r, (+)) + 4.0 |> compute
+let m5 = method_for(g) <@> lambda(r) where omp(r: 1) -> reduce(r, (+)) + 5.0 |> compute
+let m6 = method_for(g) <@> lambda(r) where omp(r: 1) -> reduce(r, (+)) + 6.0 |> compute
+let m7 = method_for(g) <@> lambda(r) where omp(r: 1) -> reduce(r, (+)) + 7.0 |> compute
+let m8 = method_for(g) <@> lambda(r) where omp(r: 1) -> reduce(r, (+)) + 8.0 |> compute
+let m9 = method_for(g) <@> lambda(r) where omp(r: 1) -> reduce(r, (+)) + 9.0 |> compute
+let m10 = method_for(g) <@> lambda(r) where omp(r: 1) -> reduce(r, (+)) + 10.0 |> compute
+let m11 = method_for(g) <@> lambda(r) where omp(r: 1) -> reduce(r, (+)) + 11.0 |> compute
+let s = m0(5) + m1(5) + m2(5) + m3(5) + m4(5) + m5(5) + m6(5) + m7(5) + m8(5) + m9(5) + m10(5) + m11(5)

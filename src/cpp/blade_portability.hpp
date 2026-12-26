@@ -263,13 +263,27 @@
   #define BLADE_OMP_PRAGMA_(x) _Pragma(#x)
 #endif
 
-// G503: metadata-priced ragged/grouped traversal, no active worker team below
-// the cutoff. Keep the macro empty in builds without OpenMP.
+// BLADE_OMP_PARALLEL_FOR_DYNAMIC_ROWS(rows) / _IF(rows, condition) -- "thread
+// the loop over `rows` rows of unequal work". The same dynamic schedule as
+// BLADE_OMP_PARALLEL_FOR_DYNAMIC, but a thread claims a run of neighbouring rows
+// (blade_omp_row_chunk, below) and not one row: with short rows the claims, one
+// atomic operation each, and the cache lines that neighbouring results share cost
+// more than the work. A million rows of 4 cells took 2.5 times the serial time at
+// one thread and got slower with every further one.
+// G503: _IF is the metadata-priced ragged/grouped traversal, no active worker
+// team below the cutoff. Keep the macros empty in builds without OpenMP.
+#ifndef BLADE_OMP_PARALLEL_FOR_DYNAMIC_ROWS
+  #if defined(_OPENMP) && (_OPENMP >= 200805)
+    #define BLADE_OMP_PARALLEL_FOR_DYNAMIC_ROWS(rows) BLADE_OMP_PRAGMA_(omp parallel for schedule(dynamic, blade_omp_row_chunk(rows)))
+  #else
+    #define BLADE_OMP_PARALLEL_FOR_DYNAMIC_ROWS(rows)
+  #endif
+#endif
 #ifndef BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF
   #if defined(_OPENMP) && (_OPENMP >= 200805)
-    #define BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF(condition) BLADE_OMP_PRAGMA_(omp parallel for schedule(dynamic) if(condition))
+    #define BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF(rows, condition) BLADE_OMP_PRAGMA_(omp parallel for schedule(dynamic, blade_omp_row_chunk(rows)) if(condition))
   #else
-    #define BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF(condition)
+    #define BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF(rows, condition)
   #endif
 #endif
 
@@ -380,6 +394,14 @@
   inline int blade_omp_get_num_threads() { return 1; }
   inline int blade_omp_get_thread_num() { return 0; }
 #endif
+#include <cstddef>
+// The rows a thread claims at once under a dynamic schedule: 64 claims a thread
+// over the loop, so a run is at most 1/64 of a thread's even share of the rows,
+// and single rows below 64 a thread.
+inline size_t blade_omp_row_chunk(size_t rows) {
+    const size_t run = rows / (64 * (size_t)blade_omp_get_max_threads());
+    return run > 1 ? run : 1;
+}
 
 // ---------------------------------------------------------------------------
 // BLADE_REPRO_FN -- the `where repro` discharge on an emitted function

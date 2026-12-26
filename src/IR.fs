@@ -1021,6 +1021,18 @@ let fitsInt32 (n: int64) : bool =
 /// The same for a `Nat32` partner.
 let fitsNat32 (n: int64) : bool = n >= 0L && n <= int64 System.UInt32.MaxValue
 
+/// An integer literal, also one under the cast that gives it its width: lowering writes
+/// the 5 of `x32 % 5` as `Int32(5)`. A cast that would change the number is no literal.
+[<return: Struct>]
+let (|SizedIntLit|_|) (e: IRExpr) : int64 voption =
+    match e with
+    | IRLit (IRLitInt n) -> ValueSome n
+    | IRUnaryOp (IRCast (ETInt64, _), IRLit (IRLitInt n)) -> ValueSome n
+    | IRUnaryOp (IRCast (ETInt32, _), IRLit (IRLitInt n)) when fitsInt32 n -> ValueSome n
+    | IRUnaryOp (IRCast (ETNat32, _), IRLit (IRLitInt n)) when fitsNat32 n -> ValueSome n
+    | IRUnaryOp (IRCast (ETNat64, _), IRLit (IRLitInt n)) when n >= 0L -> ValueSome n
+    | _ -> ValueNone
+
 /// Compute the promoted element type for two numeric types per section 3.4.2.
 /// Returns None if the types are incompatible for promotion. Index nominal
 /// tags are not represented at the ElemType level; their strict unification
@@ -3214,7 +3226,7 @@ let irNodeMayAbort (e: IRExpr) : bool =
     // integer (MIN / -1 wraps) -- so the `x / 2.0` and `n / 2` idioms stay
     // fusible; a float one with a computed divisor only costs a fusion.
     | IRBinOp (_, (IRDiv | IRMod), _, IRLit (IRLitFloat _ | IRLitFloat32 _), _) -> false
-    | IRBinOp (_, (IRDiv | IRMod), _, IRLit (IRLitInt n), _) -> n = 0L
+    | IRBinOp (_, (IRDiv | IRMod), _, SizedIntLit n, _) -> n = 0L
     | IRBinOp (_, (IRDiv | IRMod), _, _, _) -> true
     // Integer `^` with a negative exponent aborts (BL8013). A literal
     // exponent that is a nonnegative integer or any float cannot, which

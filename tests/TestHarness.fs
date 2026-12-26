@@ -507,7 +507,7 @@ let printGrandTotal (blocks: BlockResult list) =
 
 let private ompMacroRx =
     System.Text.RegularExpressions.Regex(
-        @"\bBLADE_OMP_(?:PARALLEL_NUM_THREADS\((?<nt>[^)]*)\)|PARALLEL_FOR_SIMD_REDUCTION\((?<red>[^)]*)\)|PARALLEL_FOR_COLLAPSE\((?<n>\d+)\)|(?<wk>PARALLEL_FOR_SIMD|PARALLEL_FOR|SIMD)_WIDE\((?<w>\d+)\)|(?<k>PARALLEL_FOR_DYNAMIC|PARALLEL_FOR_SIMD|PARALLEL_FOR|SIMD)\b)")
+        @"\bBLADE_OMP_(?:PARALLEL_NUM_THREADS\((?<nt>[^)]*)\)|PARALLEL_FOR_SIMD_REDUCTION\((?<red>[^)]*)\)|PARALLEL_FOR_COLLAPSE\((?<n>\d+)\)|PARALLEL_FOR_DYNAMIC_ROWS\((?<rows>[^)]*)\)|(?<wk>PARALLEL_FOR_SIMD|PARALLEL_FOR|SIMD)_WIDE\((?<w>\d+)\)|(?<k>PARALLEL_FOR_DYNAMIC|PARALLEL_FOR_SIMD|PARALLEL_FOR|SIMD)\b)")
 
 /// The emitted text with each BLADE_OMP_* loop-construct macro replaced by
 /// the `#pragma omp ...` line it expands to under OpenMP 4.0+.
@@ -522,6 +522,8 @@ let ompConstructView (cpp: string) : string =
         // the 512-bit forms (blade_portability.hpp), as an AVX512-BF16 target expands them
         elif m.Groups["wk"].Success then
             (if m.Groups["wk"].Value = "SIMD" then "#pragma omp simd" else "#pragma omp parallel for simd") + " simdlen(" + m.Groups["w"].Value + ")"
+        // (the run of rows a claim takes is a header function of the row count)
+        elif m.Groups["rows"].Success then "#pragma omp parallel for schedule(dynamic)"
         else
             match m.Groups["k"].Value with
             | "PARALLEL_FOR_DYNAMIC" -> "#pragma omp parallel for schedule(dynamic)"

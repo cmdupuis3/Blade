@@ -1,0 +1,20 @@
+// TEST: Int32 Division By A Literal
+// ============================================================================
+// Lowering writes the 5 of `x32 % 5` as `Int32(5)`; the generators read it as the
+// nonzero literal it is and divide directly, without the run-time test for a zero
+// divisor. Truncated division on both sides of zero (formalism 2.4); a divisor of
+// -1 keeps the checked helper, for MIN / -1 wraps.
+// ============================================================================
+type I = Idx<9>
+let up = method_for(range<I>) <@> lambda(i) where omp -> Int32(Int64(i)) * 7 % 5 |> compute
+// EXPECT: up = [0, 2, 4, 1, 3, 0, 2, 4, 1]
+let down = method_for(range<I>) <@> lambda(i) -> Int32(Int64(i) - 5) * 7 % 5 * 100 + Int32(Int64(i) - 5) * 7 / 5 |> compute
+// EXPECT: down = [-7, -305, -104, -402, -201, 0, 201, 402, 104]
+let low: Int32 = -2147483648
+let wraps = low / -1
+// EXPECT: wraps = -2147483648
+let kept = low % -1
+// EXPECT: kept = 0
+let n: Nat32 = Nat32(4000000000)
+let unsigned = n / 7 + n % 7
+// EXPECT: unsigned = 571428574

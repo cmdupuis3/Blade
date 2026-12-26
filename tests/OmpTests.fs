@@ -135,6 +135,11 @@ let private ompDepthCases : (string * string * string) list =
       // Both arguments licensed: collapse(2) is now permitted.
       ("depth_1_1_collapses_2", kern "omp(a: 1, b: 1)" + arrays + apply,
        "#pragma omp parallel for collapse(2)")
+      // The outer level alone has 131 iterations: it is threaded and b's level
+      // stays an ordinary, vectorized loop (BLADE_COLLAPSE_ROWS).
+      ("depth_1_1_spares_the_innermost_level",
+       kern "omp(a: 1, b: 1)" + "let A = Float64(0..131)\nlet B = Float64([4.0, 5.0, 6.0])\n" + apply,
+       "#pragma omp parallel for")
       // Per-argument counting: `a` is rank-1 and owns exactly one level, so a
       // depth of 2 cannot reach into b's level. (Under a whole-nest "budget"
       // reading this would collapse(2) — that reading is NOT what is
@@ -990,7 +995,14 @@ let private ompMinLengthCases : (string * string * string * string list * string
     [ ("min_length_ragged_metadata_guard", "5000",
        "let lens: Array<Int64 like Idx<3>> = [2, 1, 3]\nlet r: Array<Float64 like Idx<3>, RaggedIdx<lens>> = [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0]]\n"
        + "let y = method_for(r) <@> lambda(v) where omp(v: 1) -> v * 2.0 |> compute\n",
-       [ "BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF("; ".offsets["; ">= 5000.0" ], [])
+       [ "BLADE_OMP_PARALLEL_FOR_DYNAMIC_IF(r.extents[0], ("; ".offsets["; ">= 5000.0" ], [])
+      ("dynamic_rows_ragged", "0",
+       "let lens: Array<Int64 like Idx<3>> = [2, 1, 3]\nlet r: Array<Float64 like Idx<3>, RaggedIdx<lens>> = [[1.0, 2.0], [3.0], [4.0, 5.0, 6.0]]\n"
+       + "let y = method_for(r) <@> lambda(v) where omp(v: 1) -> reduce(v, (+)) |> compute\n",
+       [ "BLADE_OMP_PARALLEL_FOR_DYNAMIC_ROWS(r.extents[0])" ], [])
+      ("dynamic_rows_triangle", "0",
+       vec 7 + "let z = method_for(x, x) <@> lambda(a, b) where comm(a, b), omp(a: 1) -> a + b |> compute\n",
+       [ "BLADE_OMP_PARALLEL_FOR_DYNAMIC_ROWS(7)" ], [])
       ("min_length_runtime_triangle", "5000",
        vec 7 + "let u = unique(x)\nlet z = method_for(u, u) <@> lambda(a, b) where comm(a, b), omp(a: 1) -> a + b |> compute\n",
        [ "? 0.0 :"; " / 2.0)"; team ], [])

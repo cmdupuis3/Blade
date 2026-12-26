@@ -1,0 +1,17 @@
+// Twelve threaded builtin folds over one stored array of 2,000,003 cells (16 MB), each seeded by the last one,
+// so that they stay twelve passes.
+type I = Idx<2000003>
+let a = method_for(range<I>) <@> lambda(i) -> Float64(i) * 0.000001 |> compute
+let s0 = reduce(a, lambda(u, v) where omp -> u + v)
+let s1 = reduce(a, lambda(u, v) where omp -> u + v, s0)
+let s2 = reduce(a, lambda(u, v) where omp -> u + v, s1)
+let s3 = reduce(a, lambda(u, v) where omp -> u + v, s2)
+let s4 = reduce(a, lambda(u, v) where omp -> u + v, s3)
+let s5 = reduce(a, lambda(u, v) where omp -> u + v, s4)
+let s6 = reduce(a, lambda(u, v) where omp -> u + v, s5)
+let s7 = reduce(a, lambda(u, v) where omp -> u + v, s6)
+let s8 = reduce(a, lambda(u, v) where omp -> u + v, s7)
+let s9 = reduce(a, lambda(u, v) where omp -> u + v, s8)
+let s10 = reduce(a, lambda(u, v) where omp -> u + v, s9)
+let s11 = reduce(a, lambda(u, v) where omp -> u + v, s10)
+let s = s11 + 0.0

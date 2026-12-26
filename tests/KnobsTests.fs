@@ -721,6 +721,8 @@ let private k16bTables : (string * K16bReader * string * (string * string option
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeGates.earlyPoolReleaseEnabled", K16bFn ("Blade.OptimizeGates", "earlyPoolReleaseEnabled", [  ]), "BLADE_POOL_EARLY_RELEASE", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
+      ("OptimizeGates.collapseRowsEnabled", K16bFn ("Blade.OptimizeGates", "collapseRowsEnabled", [  ]), "BLADE_COLLAPSE_ROWS", [  ],
+       [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeGates.hoistEnabled", K16bFn ("Blade.OptimizeGates", "hoistEnabled", [  ]), "BLADE_HOIST", [  ],
        [ "true"; "false" ], "000010111010000000000000000000000000000000000000000000000000")
       ("OptimizeGates.hotRowEnabled", K16bFn ("Blade.OptimizeGates", "hotRowEnabled", [  ]), "BLADE_HOT_ROW", [  ],

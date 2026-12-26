@@ -1,0 +1,10 @@
+type I = Idx<600011>
+function step(u: Array<Float64 like I>) -> Array<Float64 like I> = method_for(u) <@> lambda(v) where omp -> v * 0.999 + 1.0 |> compute
+type S = Idx<201>
+let u0 = method_for(range<I>) <@> lambda(i) -> Float64(i) |> compute
+let rec x: Array<Float64 like S, I> =
+    match x with
+    | zero -> zero
+    | zero :: s -> zero :: u0
+    | prefix :: n -> prefix :: step(prefix(n - 1))
+let s = reduce(x(200), (+))

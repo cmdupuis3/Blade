@@ -2639,7 +2639,7 @@ let private libmNoFold : Set<string> =
 /// The integer literal an IR operand IS (`3`, `-1`), if it is one.
 let private literalIntOf (e: IRExpr) : int64 option =
     match e with
-    | IRLit (IRLitInt n) -> Some n
+    | SizedIntLit n -> Some n
     | NegIntLit n -> Some (0L - n)
     | _ -> None
 

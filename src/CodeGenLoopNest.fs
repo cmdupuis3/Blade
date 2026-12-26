@@ -926,6 +926,35 @@ let streamedNestSetup (streamedArrays: Map<string, ProviderReadSpec>) (ind: stri
             |> List.distinct
     (streamedMap, declared |> List.map fst, declared |> List.map snd)
 
+/// The dynamic schedule over the rows of `outer`: runs of rows where their number is a
+/// literal, else single rows (a run-time bound is hoisted under a name this place does
+/// not know).
+let dynamicRowsPragma (outer: LoopIndexBinding) : string =
+    match outer.Extent with
+    | IRLit (IRLitInt n) when n > 0L -> $"BLADE_OMP_PARALLEL_FOR_DYNAMIC_ROWS({n})"
+    | _ -> "BLADE_OMP_PARALLEL_FOR_DYNAMIC"
+
+/// The fewest iterations the outer levels of a nest must have for its innermost level
+/// to stay out of a collapse. With 128, a team of 16 threads is at most 9 / 8 out of
+/// balance; the vector loop gained 1.3x where the cells are cheapest.
+[<Literal>]
+let private collapseRowsFloor = 128L
+
+/// May the innermost level of this nest be left out of its collapse? A collapsed nest
+/// has one counter for all its levels, from which g++ recomputes the inner ones, and the
+/// loop over it is not vectorized ("unsupported use in stmt"). So a nest that would
+/// collapse to its last level keeps that level as an ordinary loop when the levels outside
+/// it are known to have collapseRowsFloor iterations.
+let private collapseSparesInnermost (bindings: LoopIndexBinding list) : bool =
+    let rectangular (b: LoopIndexBinding) = b.BoundDependencies.IsEmpty && b.StrictOffset = 0
+    bindings.Length >= 2
+    && Blade.OptimizeGates.collapseRowsEnabled ()
+    && bindings |> List.forall (fun b -> rectangular b && b.IsParallel)
+    && (let outer = bindings |> List.take (bindings.Length - 1)
+        let counts = outer |> List.map (fun b -> match b.Extent with IRLit (IRLitInt n) -> Some (bigint n) | _ -> None)
+        counts |> List.forall _.IsSome
+        && (counts |> List.choose id |> List.fold (*) (bigint 1)) >= bigint collapseRowsFloor)
+
 /// Decide the OpenMP pragma for a loop NEST, based on the bound structure of
 /// its levels.
 ///
@@ -947,6 +976,9 @@ let streamedNestSetup (streamedArrays: Map<string, ProviderReadSpec>) (ind: stri
 /// cross-iteration side effects (an OMP API call, a batch boundary) is NOT
 /// permitted and makes the level collapse-INELIGIBLE; see the
 /// collapseEligible predicate below for the exact rule.
+///
+/// THE INNERMOST LEVEL STAYS OUT OF THE COLLAPSE when the levels outside it have
+/// enough iterations of their own (collapseSparesInnermost).
 ///
 /// Returns the pragma string (with trailing newline+indent) for the OUTERMOST
 /// loop, or "" if the nest should not be parallelized. Inner loops never carry
@@ -991,8 +1023,9 @@ let genNestPragma (bindings: LoopIndexBinding list) (pragmaIndent: string) : str
             // Collapse depth = length of the leading prefix that is BOTH
             // rectangular and collapse-eligible. (takeWhile stops at the first
             // level failing either condition -- that is the gate doing its job.)
-            let collapseDepth =
+            let fullDepth =
                 bindings |> List.takeWhile collapseEligible |> List.length
+            let collapseDepth = if collapseSparesInnermost bindings then fullDepth - 1 else fullDepth
             // Any triangular level anywhere below the outer loop means the
             // per-outer-iteration work is unbalanced (inner extents shrink with
             // the outer index), so dynamic scheduling is warranted.
@@ -1035,11 +1068,24 @@ let genNestPragma (bindings: LoopIndexBinding list) (pragmaIndent: string) : str
                 // this pragma at all. Any future descending experiment needs a
                 // signed counter or a reversed-index body, and needs a REASON,
                 // which the analysis above says does not exist for this shape.)
-                $"BLADE_OMP_PARALLEL_FOR_DYNAMIC\n{pragmaIndent}"
+                // (a run of rows a claim where the row count is a literal)
+                $"{dynamicRowsPragma outer}\n{pragmaIndent}"
             else
                 // Outer loop parallel, remaining work balanced (rectangular or
                 // none): plain static parallel for.
                 $"BLADE_OMP_PARALLEL_FOR\n{pragmaIndent}"
+
+/// The pragma of a nest is recorded with what became of its innermost level, when the
+/// whole nest was a candidate for one collapse (see collapseSparesInnermost).
+let nestPragmaNote (bindings: LoopIndexBinding list) : string =
+    match bindings |> List.tryHead with
+    | Some outer when outer.IsParallel && bindings.Length >= 2 && ompThreadEmissionEnabled ()
+                      && bindings |> List.forall (fun b -> b.BoundDependencies.IsEmpty && b.StrictOffset = 0 && b.IsParallel) ->
+        if collapseSparesInnermost bindings then
+            "; the innermost level stays out of the collapse, so it vectorizes (BLADE_COLLAPSE_ROWS)"
+        elif not (Blade.OptimizeGates.collapseRowsEnabled ()) then "; every level collapsed: BLADE_COLLAPSE_ROWS is off"
+        else $"; every level collapsed: the outer levels alone are not known to have {collapseRowsFloor} iterations"
+    | _ -> ""
 
 /// Position (index into `bindings`) of the level that should carry the nest's
 /// pragma: the OUTERMOST LICENSED one, which is not always level 0.
@@ -1161,15 +1207,19 @@ let pathBTeamClose (depth: int) (inRegionTail: string list) (afterRegion: string
 /// `grep "[omp]"` census over generated code can tell a knob decline from an
 /// emission-shape decline from a licence decline without reading the source.
 ///
+/// `rows` is the C++ text of the loop's bound: a thread claims runs of rows
+/// (blade_omp_row_chunk), so that many short rows do not cost a claim each.
+///
 /// `blocker` is "this particular emission cannot be threaded whatever the licence
 /// says", carrying its own reason: a streamed provider source, or a row pool that
 /// only iteration 0 can allocate. An OPTION rather than a bool so a new blocker
 /// arrives with its explanation attached and cannot silently reuse a wrong one.
-let peelRowPragma (requested: bool) (licensed: bool) (blocker: string option)
+let peelRowPragma (rows: string) (requested: bool) (licensed: bool) (blocker: string option)
                   (ind: string) : string list =
     if licensed && blocker.IsNone && ompThreadEmissionEnabled () then
-        recordOmpConstruct "" "BLADE_OMP_PARALLEL_FOR_DYNAMIC" "peeled ragged / grouped row loop"
-        [ ind + "BLADE_OMP_PARALLEL_FOR_DYNAMIC" ]
+        let pragma = $"BLADE_OMP_PARALLEL_FOR_DYNAMIC_ROWS({rows})"
+        recordOmpConstruct "" pragma "peeled ragged / grouped row loop, a run of rows a claim"
+        [ ind + pragma ]
     else
         let reason =
             if not (ompThreadEmissionEnabled ()) then ompThreadsSuppressedReason ()
@@ -3591,7 +3641,7 @@ let private genLoopNestStreamedCore (windowReads: Rank1WindowReads option) (band
         let pragmaPrefix =
             if codeGen.FoldWrapper.IsNone && pragmaLevel = Some bidx
             then genNestPragma (List.skip bidx codeGen.Bindings) (ind depth) else ""
-        recordOmpConstruct codeGen.OutputName pragmaPrefix $"loop nest level {bidx} ({binding.IndexName})"
+        recordOmpConstruct codeGen.OutputName pragmaPrefix ($"loop nest level {bidx} ({binding.IndexName})" + nestPragmaNote (List.skip bidx codeGen.Bindings))
         // Mark a requested-but-suppressed pragma at the outer level so the
         // dropped clause is visible rather than silent (see ompSuppressedMarker).
         let suppressedMarker = nestSuppressedMarker codeGen pragmaLevel nestKernelWrites foldChunk rowSlotsLive ind depth isOuter

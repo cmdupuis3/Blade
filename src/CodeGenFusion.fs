@@ -60,7 +60,7 @@ let internal isHostBackend = function BkSerial | BkOmp -> true | _ -> false
 let genFusedNestPragma (bindings: LoopIndexBinding list) (staggered: bool) (pragmaIndent: string) : string =
     match bindings with
     | [] -> ""
-    | _ :: rest ->
+    | outer :: rest ->
         // BUILD KNOB, same rule as genNestPragma (which the non-staggered arm
         // defers to and which is gated on its own): both spellings below open a
         // team, so a serial-emission build returns "" and the caller's marker
@@ -72,7 +72,7 @@ let genFusedNestPragma (bindings: LoopIndexBinding list) (staggered: bool) (prag
                 b.BoundDependencies.IsEmpty && b.StrictOffset = 0
             let hasTriangularBelow = rest |> List.exists (fun b -> not (isRectangular b))
             if hasTriangularBelow then
-                $"BLADE_OMP_PARALLEL_FOR_DYNAMIC\n{pragmaIndent}"
+                $"{dynamicRowsPragma outer}\n{pragmaIndent}"
             else
                 $"BLADE_OMP_PARALLEL_FOR\n{pragmaIndent}"
 

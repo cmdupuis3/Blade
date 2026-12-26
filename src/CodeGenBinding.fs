@@ -677,10 +677,16 @@ let planRecPrintReplays (modul: IRModule) : unit =
                         | _ -> false)))
             // A long step keeps its persistent team only if slice-write fusion
             // proved the replay ring's fixed-column ownership too.
-            let persistentReplay =
+            let onePersistentTeam =
                 existsIRExpr (function
                     | IRForRange (v, _, _, _) -> (Blade.Optimize.RecStepTable.tryStep v).IsSome
-                    | _ -> false) rb.Value
+                    | _ -> false)
+            let persistentReplay = onePersistentTeam rb.Value
+            // Where the stored loop opens a team per step as well, the ring gives
+            // up nothing, and storing every row costs a page fault per page of the
+            // trajectory: 201 steps of 600,011 cells took 3.4 times the serial
+            // build's time at one thread.
+            let persistentStore = onePersistentTeam xb.Value
             let longStep =
                 hasOmp && ompThreadEmissionEnabled ()
                 && (let cells = Blade.OrbRank.cellsOrMax extents.Tail
@@ -707,7 +713,7 @@ let planRecPrintReplays (modul: IRModule) : unit =
             elif parallelFn.IsSome then decline $"the sweep runs `{parallelFn.Value.Name}`, which requests a device / ranks or an unclassified parallel strategy"
             elif replayTeamHazard && not singleSweepFold then decline ("an OpenMP sweep reaches a fold or unresolved call (replay may change the team and the association): every printed row is stored"
                              + (if hasOmp && printSelection () |> Option.forall (fun names -> names.Contains xb.Name) then $"; where `{xb.Name}` need not be printed, a --print list without it keeps only the ring" else ""))
-            elif longStep && not persistentReplay && not singleSweepFold then decline "one step is long enough for a thread team (BLADE_OMP_MIN_LENGTH): the stored trajectory keeps one team for every step"
+            elif longStep && persistentStore && not persistentReplay && not singleSweepFold then decline "one step is long enough for a thread team (BLADE_OMP_MIN_LENGTH): the stored trajectory keeps one team for every step"
             elif mayWrite sweep then decline "the sweep may write storage outside its own ring (the shared write analysis)"
             elif laterWriter.IsSome then decline $"a later binding (`{laterWriter.Value.Name}`) may write storage (the print-time replay must read the inputs the first run read)"
             else
@@ -8060,13 +8066,18 @@ and private genReduceArrayFoldCode (ctx: CodeGenContext) (kernelExpr: IRExpr) (i
             recordOmpConstruct name $"BLADE_OMP_PARALLEL_FOR_SIMD_REDUCTION({redOp}:{name})"
                 "licensed fold with a builtin operator: OpenMP reduction over the flat sweep (Path A)"
             recordFoldForm name "threaded(parallel for simd reduction)" "reduce over a materialized array (Path A)"
+            let srcName = $"__rsrc0_{name}"
             elemErrCode @ guardLines @ [
                 $"{ind}// reduce: comm-licensed OpenMP reduction (builtin '{(binOpToCpp op)}'), flat sweep"
                 $"{ind}const size_t {rnName} = {boundExpr};"
                 $"{ind}{elemStr} {name} = {seedStr};"
+                // The cells through a pointer of their own: inside the outlined region the
+                // array is a struct behind another pointer, whose `.data` g++ reads again in
+                // every step of an `omp simd` loop, so it GATHERS contiguous cells.
+                $"""{ind}const {elemStr}* BLADE_RESTRICT {srcName} = &{(elemAt "0")};"""
                 $"{ind}BLADE_OMP_PARALLEL_FOR_SIMD_REDUCTION({redOp}:{name})"
                 $$"""{{ind}}for (size_t __ri = {{loopStart}}; __ri < {{rnName}}; __ri++) {"""
-                $"""{ind}    {name} = {name} {(binOpToCpp op)} {(elemAt "__ri")};"""
+                $"{ind}    {name} = {name} {(binOpToCpp op)} {srcName}[__ri];"
                 $"{ind}}}"
             ]
         | None, Some _ ->

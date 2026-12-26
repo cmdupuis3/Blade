@@ -1618,7 +1618,9 @@ let private hotRowEmitted () =
         let store = System.Text.RegularExpressions.Regex.Match(cpp, @"__hr_ss\[__i0\] = ")
         let outerOpen = cpp.IndexOf "for (size_t __i0 = 0; __i0 < 7; __i0++)"
         let innerOpen = cpp.IndexOf "for (size_t __i1 = 0; __i1 < 9; __i1++)"
-        let combine = cpp.IndexOf "ss = ss + __hr_ss["
+        // (the threaded fold reads the row values through a pointer of its own)
+        let source = cpp.IndexOf "__rsrc0_ss = &__hr_ss[0];"
+        let combine = if source < 0 then -1 else cpp.IndexOf ("ss = ss + __rsrc0_ss[", source)
         if store.Success && outerOpen >= 0 && innerOpen > outerOpen && store.Index > innerOpen
            && combine > store.Index && cpp.Contains "Array<double, 1> __hr_ss = " then
             resultLine Pass name "row-sum array allocated, filled behind each produced row, folded by the consumer"
@@ -1789,7 +1791,11 @@ let private recReplayEmission () : bool list =
             else resultLine Fail name $"full6={full} replay_sweep calls={runs}"; false
     let parallelSource =
         System.IO.File.ReadAllText (System.IO.Path.Combine("tests", "corpus", "recursive-arrays", "960_replay_parallel_step.blade"))
-    let persistentCase gate wanted =
+    // The ring stays under a licensed step either way (the lane c3 change of the 2026-12
+    // performance review): with BLADE_REC_STEP_OMP=0 the stored form would open a team
+    // per step as the ring does, so storing every row gains nothing. `persistent` is
+    // whether the one team of the whole time loop is there.
+    let persistentCase gate persistent =
         let name = $"rec_replay_persistent: step-omp={gate}"
         match withGate "BLADE_OMP_MIN_LENGTH" "0" (fun () ->
                   withGate "BLADE_REC_STEP_OMP" gate (fun () -> cppOfSource name parallelSource)) with
@@ -1801,8 +1807,8 @@ let private recReplayEmission () : bool list =
             let barrier = cpp.Contains "#pragma omp barrier"
             let single = cpp.Contains "#pragma omp single"
             let runs = count cpp "blade_rt::replay_sweep("
-            let ok = ring = wanted && full <> wanted && team = wanted
-                     && barrier = wanted && single = wanted && runs = (if wanted then 2 else 0)
+            let ok = ring && not full && team = persistent
+                     && barrier = persistent && single = persistent && runs = 2
             resultLine (if ok then Pass else Fail) name $"ring={ring}, full={full}, team={team}, barrier={barrier}, single={single}, sweeps={runs}"
             ok
     let foldSource =
