@@ -426,6 +426,7 @@ let private crossProcCallee : IRCallable =
       IsCommutative = false; CommGroups = []; AntisymGroups = []; FoldAssoc = FoldAssocUnjudged
       Parallelism = []; IsOmpParallel = false; IsCudaKernel = false; CudaBlockSize = 256; IsMpiParallel = false; IsArityPoly = false; ArityParam = None
       IsRepro = false
+      NativeBody = None
       Captures = []; SignParities = []
       Effects = Blade.Effects.unknown; HoistFrame = None }
 

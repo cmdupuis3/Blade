@@ -277,7 +277,7 @@ let fftDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
                           sAccum (idx "sx" (v "k"))
                                  (mul (cplx (idx "x" (v "i")) (fLitP p 0.0)) (idx "tw" (v "t"))) ] ] ]
             blockE (stmts, Some (v "sx"))
-    mkFunc name [ ("x", tyArrP p [ n ]) ] (tyCplxArr p n) body
+    mkNativeFunc "fft" name [ ("x", tyArrP p [ n ]) ] (tyCplxArr p n) body
 
 // ifft -- real inverse synthesis (carries the 1/n), any n
 //
@@ -322,7 +322,7 @@ let ifftDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
                       sAccum (idx "xo" (v "i")) (realE (mul (idx "xs" (v "k")) (idx "tw" (v "t")))) ]
                   // Post-loop rescale: non-additive ARRAY-cell write (Grad-legal; only scalars carry the additive restriction).
                   sAssign (idx "xo" (v "i")) (divE (idx "xo" (v "i")) (fLitP p (float n))) ] ]
-    mkFunc name [ ("xs", tyCplxArr p n) ] (tyArrP p [ n ]) (blockE (stmts, Some (v "xo")))
+    mkNativeFunc "ifft" name [ ("xs", tyCplxArr p n) ] (tyArrP p [ n ]) (blockE (stmts, Some (v "xo")))
 
 // power -- |FFT(x)|^2 per bin (real)
 //
@@ -576,7 +576,7 @@ let fft2Decl (p: Prec) (name: string) (r: int) (c: int) : FunctionDecl =
                           sAssign (idx2 "po" (v "i") (v "l"))
                                   (cplx (idx cr (hAt (v "ii") (v "ll"))) (negE (idx ci (hAt (v "ii") (v "ll"))))) ] ]
                 else [])) ]
-    mkFunc name [ ("x", tyArrP p [ r; c ]) ] (tyCplxTensor p [ r; c ]) (blockE (rowS @ sep @ colS @ out, Some (v "po")))
+    mkNativeFunc "fft2" name [ ("x", tyArrP p [ r; c ]) ] (tyCplxTensor p [ r; c ]) (blockE (rowS @ sep @ colS @ out, Some (v "po")))
 
 /// ifft2 -- real inverse synthesis of an r x c complex spectrum (carries the 1/(r*c), applied once at copy-out).
 let ifft2Decl (p: Prec) (name: string) (r: int) (c: int) : FunctionDecl =
@@ -614,4 +614,4 @@ let ifft2Decl (p: Prec) (name: string) (r: int) (c: int) : FunctionDecl =
               sLet "ev" (cmp OpEq (modE (v "i") (iLit 2)) (iLit 0))
               sFor "j" 0 c
                 [ sAssign (idx2 "po" (v "i") (v "j")) (mul (ifE (v "ev", idx zr (zAt (v "j")), idx zi (zAt (v "j")))) scale) ] ] ]
-    mkFunc name [ ("xs", tyCplxTensor p [ r; c ]) ] (tyArrP p [ r; c ]) (blockE (colS @ rowS @ out, Some (v "po")))
+    mkNativeFunc "ifft2" name [ ("xs", tyCplxTensor p [ r; c ]) ] (tyArrP p [ r; c ]) (blockE (colS @ rowS @ out, Some (v "po")))

@@ -82,6 +82,13 @@ You never call a library yourself. The compiler picks, and `blade plan` says wha
   has the tile for the Float64 `comm` nest only. Current numbers are in `bench/results/stats.csv`.
 - **OpenBLAS or MKL** does the rest of `gram` and `matmul`, when it is installed.
 - **LAPACK** does solves and symmetric eigenvalues, when it is installed.
+- **Without LAPACK**, solves, `det`, `inv`, `cholesky` and `qr` run in C++ kernels of the runtime
+  (`src/cpp/blade_dense.hpp`): the matrix is factored 48 columns at a time and the rest updated by one
+  matrix product, and a size of 8 or less is straight code. They may add in another order than the Blade
+  source that defines each operation. A build with `BLADE_FP_REPRO=1`, the interpreter and the LLVM back
+  end run that source, which is slower. So do `lu`, `lu_solve` and `solve` written inside a `where repro`
+  function; `inv`, `det`, `cholesky` and `qr` are functions it calls, and `where repro` does not reach
+  those. `BLADE_NATIVE_BODIES=0` runs the source everywhere.
 
 `BLADE_BLAS=0` turns the libraries off. With a library on, `gram(A, A)` and the `comm` nest still use the
 tiles; `--blas-prefer library` gives them to the library for one command, and `BLADE_BLAS_PREFER=library`

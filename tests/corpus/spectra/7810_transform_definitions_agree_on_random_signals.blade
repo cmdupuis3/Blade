@@ -1,0 +1,117 @@
+// TEST: the transforms' two definitions agree on random signals
+// The native bodies (blade_fft.hpp, licensed C++ builds) and the source that defines them
+// (the interpreter, every reproducible build; the LLVM lane refuses a function that returns
+// complex cells and falls back to C++) are held to the SAME pins, so
+// neither can drift from the other. The signals are uniform_at draws in [-1, 1). The
+// lengths: 2 and 8 and 64 (powers of two, odd and even), 30 and 60 (even, no power of
+// two), 45 (odd); planes of 8 x 16 and 9 x 10. The spectra handed to the inverses have no
+// mirror symmetry. A pin is a sum with uneven weights over every cell.
+import spectra as sp
+import rand as r
+function wt(i: Int64) -> Float64 = 1.0 + Float64(i * 37 % 11) / 7.0
+
+type N2 = Idx<2>
+let u2: Array<Float64 like Idx<6>> = r.uniform_at(7810, 2, 0, 6)
+let x2: Array<Float64 like N2> = method_for(range<N2>) <@> lambda(i) -> u2(Int64(i)) * 2.0 - 1.0 |> compute
+let s2: Array<Complex128 like N2> = method_for(range<N2>) <@> lambda(i) -> complex(u2(Int64(i) + 2) - 0.5, u2(Int64(i) + 4) - 0.5) |> compute
+let X2 = sp.fft(x2)
+let re2 = reduce(method_for(range<N2>) <@> lambda(k) -> wt(Int64(k)) * real(X2(k)), (+))
+let im2 = reduce(method_for(range<N2>) <@> lambda(k) -> wt(Int64(k)) * imag(X2(k)), (+))
+let y2 = sp.ifft(s2)
+let inv2 = reduce(method_for(range<N2>) <@> lambda(k) -> wt(Int64(k)) * y2(k), (+))
+
+type N8 = Idx<8>
+let u8: Array<Float64 like Idx<24>> = r.uniform_at(7810, 8, 0, 24)
+let x8: Array<Float64 like N8> = method_for(range<N8>) <@> lambda(i) -> u8(Int64(i)) * 2.0 - 1.0 |> compute
+let s8: Array<Complex128 like N8> = method_for(range<N8>) <@> lambda(i) -> complex(u8(Int64(i) + 8) - 0.5, u8(Int64(i) + 16) - 0.5) |> compute
+let X8 = sp.fft(x8)
+let re8 = reduce(method_for(range<N8>) <@> lambda(k) -> wt(Int64(k)) * real(X8(k)), (+))
+let im8 = reduce(method_for(range<N8>) <@> lambda(k) -> wt(Int64(k)) * imag(X8(k)), (+))
+let y8 = sp.ifft(s8)
+let inv8 = reduce(method_for(range<N8>) <@> lambda(k) -> wt(Int64(k)) * y8(k), (+))
+
+type N30 = Idx<30>
+let u30: Array<Float64 like Idx<90>> = r.uniform_at(7810, 30, 0, 90)
+let x30: Array<Float64 like N30> = method_for(range<N30>) <@> lambda(i) -> u30(Int64(i)) * 2.0 - 1.0 |> compute
+let s30: Array<Complex128 like N30> = method_for(range<N30>) <@> lambda(i) -> complex(u30(Int64(i) + 30) - 0.5, u30(Int64(i) + 60) - 0.5) |> compute
+let X30 = sp.fft(x30)
+let re30 = reduce(method_for(range<N30>) <@> lambda(k) -> wt(Int64(k)) * real(X30(k)), (+))
+let im30 = reduce(method_for(range<N30>) <@> lambda(k) -> wt(Int64(k)) * imag(X30(k)), (+))
+let y30 = sp.ifft(s30)
+let inv30 = reduce(method_for(range<N30>) <@> lambda(k) -> wt(Int64(k)) * y30(k), (+))
+
+type N45 = Idx<45>
+let u45: Array<Float64 like Idx<135>> = r.uniform_at(7810, 45, 0, 135)
+let x45: Array<Float64 like N45> = method_for(range<N45>) <@> lambda(i) -> u45(Int64(i)) * 2.0 - 1.0 |> compute
+let s45: Array<Complex128 like N45> = method_for(range<N45>) <@> lambda(i) -> complex(u45(Int64(i) + 45) - 0.5, u45(Int64(i) + 90) - 0.5) |> compute
+let X45 = sp.fft(x45)
+let re45 = reduce(method_for(range<N45>) <@> lambda(k) -> wt(Int64(k)) * real(X45(k)), (+))
+let im45 = reduce(method_for(range<N45>) <@> lambda(k) -> wt(Int64(k)) * imag(X45(k)), (+))
+let y45 = sp.ifft(s45)
+let inv45 = reduce(method_for(range<N45>) <@> lambda(k) -> wt(Int64(k)) * y45(k), (+))
+
+type N60 = Idx<60>
+let u60: Array<Float64 like Idx<180>> = r.uniform_at(7810, 60, 0, 180)
+let x60: Array<Float64 like N60> = method_for(range<N60>) <@> lambda(i) -> u60(Int64(i)) * 2.0 - 1.0 |> compute
+let s60: Array<Complex128 like N60> = method_for(range<N60>) <@> lambda(i) -> complex(u60(Int64(i) + 60) - 0.5, u60(Int64(i) + 120) - 0.5) |> compute
+let X60 = sp.fft(x60)
+let re60 = reduce(method_for(range<N60>) <@> lambda(k) -> wt(Int64(k)) * real(X60(k)), (+))
+let im60 = reduce(method_for(range<N60>) <@> lambda(k) -> wt(Int64(k)) * imag(X60(k)), (+))
+let y60 = sp.ifft(s60)
+let inv60 = reduce(method_for(range<N60>) <@> lambda(k) -> wt(Int64(k)) * y60(k), (+))
+
+type N64 = Idx<64>
+let u64: Array<Float64 like Idx<192>> = r.uniform_at(7810, 64, 0, 192)
+let x64: Array<Float64 like N64> = method_for(range<N64>) <@> lambda(i) -> u64(Int64(i)) * 2.0 - 1.0 |> compute
+let s64: Array<Complex128 like N64> = method_for(range<N64>) <@> lambda(i) -> complex(u64(Int64(i) + 64) - 0.5, u64(Int64(i) + 128) - 0.5) |> compute
+let X64 = sp.fft(x64)
+let re64 = reduce(method_for(range<N64>) <@> lambda(k) -> wt(Int64(k)) * real(X64(k)), (+))
+let im64 = reduce(method_for(range<N64>) <@> lambda(k) -> wt(Int64(k)) * imag(X64(k)), (+))
+let y64 = sp.ifft(s64)
+let inv64 = reduce(method_for(range<N64>) <@> lambda(k) -> wt(Int64(k)) * y64(k), (+))
+
+type R8 = Idx<8>
+type C16 = Idx<16>
+let v8x16: Array<Float64 like Idx<384>> = r.uniform_at(7811, 128, 0, 384)
+let p8x16: Array<Float64 like R8, C16> = method_for(range<R8, C16>) <@> lambda(i, j) -> v8x16(Int64(i) * 16 + Int64(j)) * 2.0 - 1.0 |> compute
+let q8x16: Array<Complex128 like R8, C16> = method_for(range<R8, C16>) <@> lambda(i, j) -> complex(v8x16(Int64(i) * 16 + Int64(j) + 128) - 0.5, v8x16(Int64(i) * 16 + Int64(j) + 256) - 0.5) |> compute
+let P8x16 = sp.fft2(p8x16)
+let pre8x16 = reduce(method_for(range<R8, C16>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * real(P8x16(i, j)), (+), axes = 2)
+let pim8x16 = reduce(method_for(range<R8, C16>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * imag(P8x16(i, j)), (+), axes = 2)
+let Q8x16 = sp.ifft2(q8x16)
+let pinv8x16 = reduce(method_for(range<R8, C16>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * Q8x16(i, j), (+), axes = 2)
+
+type R9 = Idx<9>
+type C10 = Idx<10>
+let v9x10: Array<Float64 like Idx<270>> = r.uniform_at(7811, 90, 0, 270)
+let p9x10: Array<Float64 like R9, C10> = method_for(range<R9, C10>) <@> lambda(i, j) -> v9x10(Int64(i) * 10 + Int64(j)) * 2.0 - 1.0 |> compute
+let q9x10: Array<Complex128 like R9, C10> = method_for(range<R9, C10>) <@> lambda(i, j) -> complex(v9x10(Int64(i) * 10 + Int64(j) + 90) - 0.5, v9x10(Int64(i) * 10 + Int64(j) + 180) - 0.5) |> compute
+let P9x10 = sp.fft2(p9x10)
+let pre9x10 = reduce(method_for(range<R9, C10>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * real(P9x10(i, j)), (+), axes = 2)
+let pim9x10 = reduce(method_for(range<R9, C10>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * imag(P9x10(i, j)), (+), axes = 2)
+let Q9x10 = sp.ifft2(q9x10)
+let pinv9x10 = reduce(method_for(range<R9, C10>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * Q9x10(i, j), (+), axes = 2)
+// EXPECT: re2 = -0.743219701040762
+// EXPECT: im2 = 0.0
+// EXPECT: inv2 = -0.510185702999135
+// EXPECT: re8 = 11.1992740756363
+// EXPECT: im8 = -0.23396174689232
+// EXPECT: inv8 = -0.255556518745122
+// EXPECT: re30 = -32.1334764493726
+// EXPECT: im30 = -9.14948674072232
+// EXPECT: inv30 = -0.280456195311181
+// EXPECT: re45 = 80.6315648421077
+// EXPECT: im45 = -2.53920535436531
+// EXPECT: inv45 = -0.397243662667779
+// EXPECT: re60 = -102.592652704264
+// EXPECT: im60 = 5.35858070839628
+// EXPECT: inv60 = 0.764809662571384
+// EXPECT: re64 = 1.40300321927459
+// EXPECT: im64 = 5.89984459231407
+// EXPECT: inv64 = 0.126457927094333
+// EXPECT: pre8x16 = 183.636127961615
+// EXPECT: pim8x16 = -82.2099561003786
+// EXPECT: pinv8x16 = 1.67102837849724
+// EXPECT: pre9x10 = 36.0350479918185
+// EXPECT: pim9x10 = -0.615899510497634
+// EXPECT: pinv9x10 = 0.45725289829401

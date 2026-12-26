@@ -115,6 +115,12 @@ let mkFunc name (ps: (string * TypeExpr) list) retTy body : FunctionDecl =
       IsStatic = false
       NameSpan = noSpan }
 
+/// mkFunc for a kernel with a native body (blade_dense.hpp, blade_fft.hpp): the source stays the definition.
+let mkNativeFunc (kernel: string) name ps retTy body : FunctionDecl =
+    { mkFunc name ps retTy body with
+        WhereClause = Some { Commutativity = []; Antisymmetry = []; Parallel = []; Repro = false; TDims = []
+                             Custom = [ (Blade.Constraints.nativeBodyConjunct, [ kernel ]) ] } }
+
 let absE e = syn (ExprApp (v "abs", [e]))
 let sqrtE e = syn (ExprApp (v "sqrt", [e]))
 let negOne = syn (ExprUnaryOp (OpNeg, fLit 1.0))
@@ -852,7 +858,7 @@ let detDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
                         [ sAssign (wAt (v "i") (v "j")) (sub (wAt (v "i") (v "j")) (mul (v "factor") (wAt (v "k") (v "j")))) ] ] ] ],
             // (`+ 0.0`: a zero determinant is +0.0 whatever the exchanges did to its sign)
             Some (add (v "d") (fLit 0.0)))
-    mkFunc name [ ("a", tyArrP p [ n; n ]) ] p.Ty body
+    mkNativeFunc "det" name [ ("a", tyArrP p [ n; n ]) ] p.Ty body
 
 /// The inverse of an n x n matrix, row by row from one LU factorization: row j of A^-1 is the x with A^T x = e_j, so each
 /// row is written in place by one `lu_solve_t`. A singular matrix is BL8007, raised by the factorization.
@@ -870,7 +876,7 @@ let invDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
                     (blockE (
                         [ sLet "e" (over "i" (ifE (cmp OpEq (v "i") (v "j"), fLitP p 1.0, fLitP p 0.0))) ],
                         Some (syn (ExprApp (v "__math_lu_solve_t", [ half 0L; half 1L; v "e" ])))))))
-    mkFunc name [ ("a", tyArrP p [ n; n ]) ] (tyArrP p [ n; n ]) body
+    mkNativeFunc "inv" name [ ("a", tyArrP p [ n; n ]) ] (tyArrP p [ n; n ]) body
 
 /// The Cholesky factor of a symmetric positive-definite n x n matrix: lower-triangular L with A = L L^T and a positive
 /// diagonal. Row by row (Cholesky-Banachiewicz): every inner sum runs along two rows of the row-major factor. Only the
@@ -890,7 +896,7 @@ let choleskyDecl (p: Prec) (name: string) (n: int) : FunctionDecl =
                   sConverged (cmp OpGt (v "d") (fLitP p 0.0)) "cholesky: the matrix is not positive definite"
                   sAssign (lAt (v "i") (v "i")) (sqrtE (v "d")) ] ],
             Some (nestedFromFlat "l" n n))
-    mkFunc name [ ("a", tyArrP p [ n; n ]) ] (tyArrP p [ n; n ]) body
+    mkNativeFunc "cholesky" name [ ("a", tyArrP p [ n; n ]) ] (tyArrP p [ n; n ]) body
 
 /// The thin QR factorization of an m x n matrix, r = min(m, n): A = Q R with Q m x r (orthonormal columns) and R r x n,
 /// upper triangular with a diagonal that is not negative -- which makes the factors unique when A has full rank.
@@ -950,7 +956,7 @@ let qrDecl (p: Prec) (name: string) (m: int) (n: int) : FunctionDecl =
                                   ifE (cmp OpEq (v "i") (v "j"), absE (idx "diag" (v "i")),
                                        ifE (cmp OpLt (idx "diag" (v "i")) (fLit 0.0), flip (cAt (v "j") (v "i")), cAt (v "j") (v "i")))))) ],
             Some (tupleE [ v "qm"; v "rm" ]))
-    mkFunc name [ ("a", tyArrP p [ m; n ]) ] (TyTuple [ tyArrP p [ m; r ]; tyArrP p [ r; n ] ]) body
+    mkNativeFunc "qr" name [ ("a", tyArrP p [ m; n ]) ] (TyTuple [ tyArrP p [ m; r ]; tyArrP p [ r; n ] ]) body
 
 // hosvd -- orchestration over generated helpers (never inlined: the body only chains calls, respecting the g++ compile budget)
 

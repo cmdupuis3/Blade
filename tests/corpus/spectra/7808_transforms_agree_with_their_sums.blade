@@ -1,0 +1,88 @@
+// TEST: fft, ifft, fft2 and ifft2 agree with the sums that define them
+// Lengths of every kind the native transforms take apart (blade_fft.hpp): a power of
+// four (64), twice one (32, in halves: 16), an even length that is no power of two
+// (30), an odd one (45), and a field of an odd number of rows (9 x 10). Each cell is
+// compared with the sum over the input written out; the largest difference is rounding,
+// 1e-10 here. The inverses get a spectrum without the mirror symmetry of a real signal's:
+// they are the real part of the sum.
+import spectra as sp
+let tau: Float64 = 6.283185307179586
+function cell(i: Int64, m: Int64) -> Float64 = Float64((i * 7919 + 13) % m) / Float64(m) - 0.4
+function larger(p: Float64, q: Float64) -> Float64 = if p > q then p else q
+
+let x64: Array<Float64 like Idx<64>> = method_for(range<Idx<64>>) <@> lambda(i) -> cell(Int64(i), 101) |> compute
+let X64 = sp.fft(x64)
+let ef64 = method_for(range<Idx<64>>) <@> lambda(k) -> {
+    let re = reduce(method_for(range<Idx<64>>) <@> lambda(j) -> x64(j) * cos(tau * Float64(Int64(j) * Int64(k) % 64) / 64.0), (+))
+    let im = reduce(method_for(range<Idx<64>>) <@> lambda(j) -> x64(j) * sin(tau * Float64(Int64(j) * Int64(k) % 64) / 64.0), (+))
+    abs(re - real(X64(k))) + abs(im + imag(X64(k)))
+} |> compute
+let forward64 = reduce(ef64, larger) < 1.0e-10
+let S64: Array<Complex128 like Idx<64>> = method_for(range<Idx<64>>) <@> lambda(k) -> complex(cell(Int64(k), 53), cell(Int64(k), 71)) |> compute
+let y64 = sp.ifft(S64)
+let ei64 = method_for(range<Idx<64>>) <@> lambda(j) -> abs(y64(j) - reduce(method_for(range<Idx<64>>) <@> lambda(k) -> cell(Int64(k), 53) * cos(tau * Float64(Int64(j) * Int64(k) % 64) / 64.0) - cell(Int64(k), 71) * sin(tau * Float64(Int64(j) * Int64(k) % 64) / 64.0), (+)) / 64.0) |> compute
+let inverse64 = reduce(ei64, larger) < 1.0e-10
+
+let x32: Array<Float64 like Idx<32>> = method_for(range<Idx<32>>) <@> lambda(i) -> cell(Int64(i), 101) |> compute
+let X32 = sp.fft(x32)
+let ef32 = method_for(range<Idx<32>>) <@> lambda(k) -> {
+    let re = reduce(method_for(range<Idx<32>>) <@> lambda(j) -> x32(j) * cos(tau * Float64(Int64(j) * Int64(k) % 32) / 32.0), (+))
+    let im = reduce(method_for(range<Idx<32>>) <@> lambda(j) -> x32(j) * sin(tau * Float64(Int64(j) * Int64(k) % 32) / 32.0), (+))
+    abs(re - real(X32(k))) + abs(im + imag(X32(k)))
+} |> compute
+let forward32 = reduce(ef32, larger) < 1.0e-10
+let S32: Array<Complex128 like Idx<32>> = method_for(range<Idx<32>>) <@> lambda(k) -> complex(cell(Int64(k), 53), cell(Int64(k), 71)) |> compute
+let y32 = sp.ifft(S32)
+let ei32 = method_for(range<Idx<32>>) <@> lambda(j) -> abs(y32(j) - reduce(method_for(range<Idx<32>>) <@> lambda(k) -> cell(Int64(k), 53) * cos(tau * Float64(Int64(j) * Int64(k) % 32) / 32.0) - cell(Int64(k), 71) * sin(tau * Float64(Int64(j) * Int64(k) % 32) / 32.0), (+)) / 32.0) |> compute
+let inverse32 = reduce(ei32, larger) < 1.0e-10
+
+let x30: Array<Float64 like Idx<30>> = method_for(range<Idx<30>>) <@> lambda(i) -> cell(Int64(i), 101) |> compute
+let X30 = sp.fft(x30)
+let ef30 = method_for(range<Idx<30>>) <@> lambda(k) -> {
+    let re = reduce(method_for(range<Idx<30>>) <@> lambda(j) -> x30(j) * cos(tau * Float64(Int64(j) * Int64(k) % 30) / 30.0), (+))
+    let im = reduce(method_for(range<Idx<30>>) <@> lambda(j) -> x30(j) * sin(tau * Float64(Int64(j) * Int64(k) % 30) / 30.0), (+))
+    abs(re - real(X30(k))) + abs(im + imag(X30(k)))
+} |> compute
+let forward30 = reduce(ef30, larger) < 1.0e-10
+let S30: Array<Complex128 like Idx<30>> = method_for(range<Idx<30>>) <@> lambda(k) -> complex(cell(Int64(k), 53), cell(Int64(k), 71)) |> compute
+let y30 = sp.ifft(S30)
+let ei30 = method_for(range<Idx<30>>) <@> lambda(j) -> abs(y30(j) - reduce(method_for(range<Idx<30>>) <@> lambda(k) -> cell(Int64(k), 53) * cos(tau * Float64(Int64(j) * Int64(k) % 30) / 30.0) - cell(Int64(k), 71) * sin(tau * Float64(Int64(j) * Int64(k) % 30) / 30.0), (+)) / 30.0) |> compute
+let inverse30 = reduce(ei30, larger) < 1.0e-10
+
+let x45: Array<Float64 like Idx<45>> = method_for(range<Idx<45>>) <@> lambda(i) -> cell(Int64(i), 101) |> compute
+let X45 = sp.fft(x45)
+let ef45 = method_for(range<Idx<45>>) <@> lambda(k) -> {
+    let re = reduce(method_for(range<Idx<45>>) <@> lambda(j) -> x45(j) * cos(tau * Float64(Int64(j) * Int64(k) % 45) / 45.0), (+))
+    let im = reduce(method_for(range<Idx<45>>) <@> lambda(j) -> x45(j) * sin(tau * Float64(Int64(j) * Int64(k) % 45) / 45.0), (+))
+    abs(re - real(X45(k))) + abs(im + imag(X45(k)))
+} |> compute
+let forward45 = reduce(ef45, larger) < 1.0e-10
+let S45: Array<Complex128 like Idx<45>> = method_for(range<Idx<45>>) <@> lambda(k) -> complex(cell(Int64(k), 53), cell(Int64(k), 71)) |> compute
+let y45 = sp.ifft(S45)
+let ei45 = method_for(range<Idx<45>>) <@> lambda(j) -> abs(y45(j) - reduce(method_for(range<Idx<45>>) <@> lambda(k) -> cell(Int64(k), 53) * cos(tau * Float64(Int64(j) * Int64(k) % 45) / 45.0) - cell(Int64(k), 71) * sin(tau * Float64(Int64(j) * Int64(k) % 45) / 45.0), (+)) / 45.0) |> compute
+let inverse45 = reduce(ei45, larger) < 1.0e-10
+
+type R = Idx<9>
+type C = Idx<10>
+let a: Array<Float64 like R, C> = method_for(range<R, C>) <@> lambda(i, j) -> cell(Int64(i) * 10 + Int64(j), 101) |> compute
+let A = sp.fft2(a)
+let e2 = method_for(range<R, C>) <@> lambda(k, l) -> {
+    let re = reduce(method_for(range<R, C>) <@> lambda(i, j) -> a(i, j) * cos(tau * (Float64(Int64(i) * Int64(k) % 9) / 9.0 + Float64(Int64(j) * Int64(l) % 10) / 10.0)), (+), axes = 2)
+    let im = reduce(method_for(range<R, C>) <@> lambda(i, j) -> a(i, j) * sin(tau * (Float64(Int64(i) * Int64(k) % 9) / 9.0 + Float64(Int64(j) * Int64(l) % 10) / 10.0)), (+), axes = 2)
+    abs(re - real(A(k, l))) + abs(im + imag(A(k, l)))
+} |> compute
+let forward2 = reduce(e2, larger, 0.0, axes = 2) < 1.0e-10
+let Z: Array<Complex128 like R, C> = method_for(range<R, C>) <@> lambda(k, l) -> complex(cell(Int64(k) * 10 + Int64(l), 53), cell(Int64(k) * 10 + Int64(l), 71)) |> compute
+let b = sp.ifft2(Z)
+let i2 = method_for(range<R, C>) <@> lambda(i, j) -> abs(b(i, j) - reduce(method_for(range<R, C>) <@> lambda(k, l) -> cell(Int64(k) * 10 + Int64(l), 53) * cos(tau * (Float64(Int64(i) * Int64(k) % 9) / 9.0 + Float64(Int64(j) * Int64(l) % 10) / 10.0)) - cell(Int64(k) * 10 + Int64(l), 71) * sin(tau * (Float64(Int64(i) * Int64(k) % 9) / 9.0 + Float64(Int64(j) * Int64(l) % 10) / 10.0)), (+), axes = 2) / 90.0) |> compute
+let inverse2 = reduce(i2, larger, 0.0, axes = 2) < 1.0e-10
+// EXPECT: forward64 = true
+// EXPECT: inverse64 = true
+// EXPECT: forward32 = true
+// EXPECT: inverse32 = true
+// EXPECT: forward30 = true
+// EXPECT: inverse30 = true
+// EXPECT: forward45 = true
+// EXPECT: inverse45 = true
+// EXPECT: forward2 = true
+// EXPECT: inverse2 = true

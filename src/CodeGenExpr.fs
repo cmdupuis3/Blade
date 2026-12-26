@@ -6834,6 +6834,12 @@ and materializeLuFormWith (subst: SubstMap) (names: Map<IRId, string>) (varName:
                 [ $"const size_t {nName} = {nExtent};"
                   $"/* lapack dispatch: lu(A) -> (LU, piv), dense square operand */ int {infoName} = {entry}({nName}, {aName}.data, {luName}.data, {pivName}.data);"
                   $$"""if ({{infoName}} != 0) { {{panicLine}} }""" ]
+            | None when nativeBodiesEnabled () ->
+                (denseUsedCell ()).Value <- true
+                [ "/* lu factor: partial-pivoted, multipliers stored below the diagonal, pivot rows in piv */"
+                  $"const size_t {nName} = {fst nDim};"
+                  $"blade_dense::copy_rows<{elemStr}>({nName}, {nName}, {aName}.data, nested_array_utilities::pool_base({luName}.data));"
+                  $$"""if (!blade_dense::lu<{{elemStr}}>({{nName}}, nested_array_utilities::pool_base({{luName}}.data), {{pivName}}.data)) { {{panicLine}} }""" ]
             | None ->
                 [ "/* lu factor: partial-pivoted, multipliers stored below the diagonal, pivot rows in piv */"
                   $"const size_t {nName} = {nExtent};"
@@ -6920,6 +6926,11 @@ and materializeLuSolveFormWith (subst: SubstMap) (names: Map<IRId, string>) (var
                 [ $"const size_t {nName} = {nExtent};"
                   $"/* lapack dispatch: lu_solve(LU, piv, b) -> x, {modeWord} */ int {infoName} = {entry}({nName}, {lName}.data, {pName}.data, {bName}.data, {varName}.data, {transArg});"
                   $$"""if ({{infoName}} != 0) { blade_rt::panic("BL8007", "lu_solve: the stored factorization is invalid", {{declPanicArgs ()}}); }""" ]
+            | None when nativeBodiesEnabled () ->
+                (denseUsedCell ()).Value <- true
+                let entry = if transposed then "lu_solve_t" else "lu_solve"
+                [ $"/* {entry} from the stored factors, {modeWord} */"
+                  $"blade_dense::{entry}<{outElemStr}>({fst nDim}, {lName}.data, {pName}.data, {bName}.data, {varName}.data);" ]
             | None when not transposed ->
                 [ "/* lu solve: pivots, then L (unit lower), then U */"
                   $"const size_t {nName} = {nExtent};"
@@ -7052,6 +7063,13 @@ and materializeSolveForm (subst: SubstMap) (names: Map<IRId, string>) (varName: 
                 [ $"const size_t {nName} = {nExtent};"
                   $"/* lapack dispatch: solve(A, b) -> x, dense square operand, single right-hand side */ int {infoName} = {entry}({nName}, {aName}.data, {bName}.data, {varName}.data);"
                   $$"""if ({{infoName}} != 0) { {{(panicLine "")}} }""" ]
+            | None when nativeBodiesEnabled () ->
+                (denseUsedCell ()).Value <- true
+                let call =
+                    match System.Int64.TryParse ((fst nDim).TrimEnd([| 'U'; 'L' |])) with
+                    | true, n when snd nDim && n <= 8L -> $"blade_dense::fixed::solve<{n}, {outElemStr}>("
+                    | _ -> $"blade_dense::solve<{outElemStr}>({fst nDim}, "
+                [ $$"""if (!{{call}}{{aName}}.data, {{bName}}.data, {{varName}}.data)) { {{(panicLine "")}} }""" ]
             | None ->
                 [ $"const size_t {nName} = {nExtent};"
                   // The working copy. LU overwrites it, so A itself is never

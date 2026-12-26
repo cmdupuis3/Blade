@@ -92,6 +92,13 @@ let private cppOf (lapackOn: bool) (testName: string) (src: string) : Result<str
         | Ok ir -> Ok (withUncalled (fun () -> fst (CodeGen.genSelfContainedProgramFromIR ir testName)))
     with ex -> Error ($"codegen raised: {ex.Message}")
 
+/// `f` with the solvers compiled from the source that defines them.
+let private fromSource (f: unit -> 'a) : 'a =
+    let knob = "BLADE_NATIVE_BODIES"
+    let prior = Environment.GetEnvironmentVariable knob
+    Environment.SetEnvironmentVariable (knob, "0")
+    try f () finally Environment.SetEnvironmentVariable (knob, prior)
+
 let private lapackInclude = "#include \"blade_lapack.hpp\""
 
 // ----------------------------------------------------------------------------
@@ -232,7 +239,7 @@ let private emissionCases : (string * bool * string * string list * string list)
       // difference is the whole design. This arm is also the byte-identity
       // truth `blade test interp math` runs, so a regression that started
       // dispatching by default would invalidate that gate rather than fail it.
-      ("solve_gate_off_is_native_lu", false,
+      ("solve_gate_off_is_native_lu_source", false,
        sysF64 + "let x = m.solve(A, bv)\n",
        [ nativeLuMarker; nativePivotTieBreak
          // The singular guard is in BOTH arms and must be, so it is asserted in
@@ -249,13 +256,28 @@ let private emissionCases : (string * bool * string * string list * string list)
          "double x__lu__stk[64];"
          "if (x__n <= 8) { x__lu = x__lu__stk; }" ],
        [ lapackInclude; "blade_lapack::"; "__math_solve"; "LAPACKE_" ])
+      // ... and by default the runtime's own kernels run in its place
+      // (blade_dense.hpp): straight code at a size of 8 or less, one call above.
+      ("solve_gate_off_licensed_runs_the_native_body", false,
+       sysF64 + "let x = m.solve(A, bv)\n",
+       [ "#include \"blade_dense.hpp\""; "blade_dense::fixed::solve<3, double>("; "blade_rt::panic(\"BL8007\"" ],
+       [ lapackInclude; "blade_lapack::"; "__math_solve"; nativePivotTieBreak ])
+      ("lu_gate_off_licensed_runs_the_native_bodies", false,
+       sysF64 + "let f = m.lu(A)\nlet x = m.lu_solve(f, bv)\nlet y = m.lu_solve_t(f, bv)\nlet d = m.det(A)\n",
+       [ "blade_dense::lu<double>("; "blade_dense::lu_solve<double>("; "blade_dense::lu_solve_t<double>("; "blade_dense::fixed::det<3, double>(" ],
+       [ lapackInclude; "blade_lapack::"; "__math_lu"; nativePivotTieBreak ])
+      // ... but not inside a `where repro` body, which declines library routes.
+      ("solve_and_lu_in_a_repro_body_keep_the_source", false,
+       sysF64 + "function f(a: Array<Float64 like Idx<3>, Idx<3>>, b: Array<Float64 like Idx<3>>) where repro = {\n    let x = m.solve(a, b)\n    let g = m.lu(a)\n    let y = m.lu_solve(g, b)\n    x(0) + y(1)\n}\nlet r = f(A, bv)\n",
+       [ nativePivotTieBreak ],
+       [ lapackInclude; "blade_lapack::"; "blade_dense" ])
       // Float32: the same two arms at the operands' width -- `sgesv` gate on, the
       // native LU over float buffers gate off (never a double working copy).
       ("solve_f32_routes_to_sgesv", true,
        sysF32 + "let x = m.solve(A, bv)\n",
        [ lapackInclude; "blade_lapack::blade_solve_s(x__n, A.data, bv.data, x.data);"; "Array<float, 1> x" ],
        [ "blade_solve_d"; "__math_solve"; nativeLuMarker ])
-      ("solve_f32_gate_off_is_native_lu_in_float", false,
+      ("solve_f32_gate_off_is_native_lu_in_float_source", false,
        sysF32 + "let x = m.solve(A, bv)\n",
        [ nativeLuMarker; nativePivotTieBreak; "float x__lu__stk[64];" ],
        [ lapackInclude; "blade_lapack::"; "double x__lu" ])
@@ -337,7 +359,7 @@ let private emissionCases : (string * bool * string * string list * string list)
        [])
       // Gate OFF: Blade's own factor loop (once) and the two apply loops,
       // the byte-identity truth `blade test interp math` compares.
-      ("lu_gate_off_is_native_factor_and_applies", false,
+      ("lu_gate_off_is_native_factor_and_applies_source", false,
        sysF64 + "let f = m.lu(A)\nlet x = m.lu_solve(f, bv)\nlet y = m.lu_solve_t(f, bv)\n",
        [ "/* lu factor: partial-pivoted, multipliers stored below the diagonal, pivot rows in piv */"
          "/* lu solve: pivots, then L (unit lower), then U */"
@@ -505,7 +527,10 @@ let runLapackEmissionTests () : BlockResult =
         resultLine Fail name detail
 
     for (name, gateOn, src, mustContain, mustNotContain) in emissionCases do
-        match cppOf gateOn name src with
+        // A row named `.._source` pins the solver's defining loops, which a
+        // reproducible build runs: here, the build that asks for them by name.
+        let emitted () = cppOf gateOn name src
+        match (if name.EndsWith "_source" then fromSource emitted else emitted ()) with
         | Error e -> fail name e
         | Ok cpp ->
             let missing = mustContain |> List.filter (fun s -> not (cpp.Contains s))

@@ -521,6 +521,10 @@ and IRCallable = {
     // AntisymGroups by the ONE construction site that has the clause
     // (Lowering.lowerTypedFuncDecl); every other site leaves it false.
     IsRepro: bool
+    // The library kernel this function is the source of (`inv`, `det`, ...;
+    // Constraints.nativeBodyConjunct): a licensed C++ build may run its native
+    // body instead (CodeGen.nativeFuncBody). Grafted and inherited like IsRepro.
+    NativeBody: string option
     Captures: CaptureInfo list
     // Per-parameter SIGN parity of the body (KspOdd/KspEven/KspUnknown, in
     // declaration order), consumed by `deduceWreathTie`'s soundness gate.
@@ -2431,6 +2435,7 @@ let mkCallable
         // Grafted by Lowering.lowerTypedFuncDecl (the one site with the
         // clause), like AntisymGroups below.
         IsRepro = false
+        NativeBody = None
         Captures = captures
         // Like AntisymGroups: grafted on by the one construction site that has
         // it (Lowering.lowerTypedLambda, from the typechecked kernel's

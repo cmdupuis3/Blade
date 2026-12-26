@@ -6823,6 +6823,13 @@ let runtimeHeaderNames : string list =
       // The maximum and minimum folds and the search for their place, which
       // blade_fold_lanes.hpp includes and the LLVM lane's tile object compiles.
       "blade_select_fold.h"
+      // The dense solvers' native bodies (blade_dense::lu, solve, inverse, det,
+      // cholesky, qr). INCLUDED only by a program that emitted one
+      // (denseUsedCell); it includes blade_tiles.h.
+      "blade_dense.hpp"
+      // The transforms' native bodies (blade_fft::real_plan, plane_plan); included
+      // the same way (fftUsedCell).
+      "blade_fft.hpp"
       // The ordered orbit scatter (blade_scatter::scatter2 / scatter3,
       // OrbitFold.planStrict). INCLUDED only by a program whose fold took it
       // (orbitScatterUsedCell); deployed unconditionally like the rest.

@@ -5511,6 +5511,7 @@ let specializeFunction (func: IRFuncDef) (arities: int list) (funcMap: Map<IRId,
           // The reproducibility demand survives specialization: the clone is
           // the same declared function at a concrete arity.
           IsRepro = func.IsRepro
+          NativeBody = func.NativeBody
           // So does the effect summary: specialization changes arity, not
           // what the body does.
           Effects = func.Effects

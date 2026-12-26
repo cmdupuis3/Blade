@@ -2230,6 +2230,12 @@ let lowerTypedFuncDecl (env: TypedLowerEnv) (decl: TypedFunctionDecl) : IRFuncDe
                 // grafts AntisymGroups: this is the one construction site
                 // that still sees the clause.
                 IsRepro = declRepro
+                NativeBody =
+                    decl.WhereClause
+                    |> Option.bind (fun wc ->
+                        wc.Custom |> List.tryPick (function
+                            | (n, [ kernel ]) when n = Blade.Constraints.nativeBodyConjunct -> Some kernel
+                            | _ -> None))
                 // A function used as a fold kernel: is it associative (G444)?
                 FoldAssoc = foldAssocOf env decl.Params decl.Body (not decl.CommGroups.IsEmpty)
                 // The effect summary, from the same typed declaration -- the

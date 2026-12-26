@@ -1185,6 +1185,14 @@
       <Link>cpp/blade_first_index.hpp</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Include="src/cpp/blade_dense.hpp">
+      <Link>cpp/blade_dense.hpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="src/cpp/blade_fft.hpp">
+      <Link>cpp/blade_fft.hpp</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="src/cpp/blade_shortest.h">
       <Link>cpp/blade_shortest.h</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

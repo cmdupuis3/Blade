@@ -4039,6 +4039,8 @@ and private typeCheckStages (program: Program) : Result<TypedProgram * IRBuilder
     // The `__ad_body` conjunct Grad stamps on synthesized derivatives (its
     // body scope vetoes implicit unit-scale conversions -- Constraints.fs).
     Blade.Constraints.registerAdBody ()
+    // ... and the mark of a library kernel that has a native body.
+    Blade.Constraints.registerNativeBody ()
     IdePartial.reset ()
     PinSuggestions.reset ()
     WarningLog.reset ()

@@ -1,0 +1,32 @@
+// TEST: det, cholesky and qr agree between their two definitions, the LLVM lane included
+// math/7809 holds the native bodies (blade_dense.hpp) and their Blade source to one set of
+// pins, but the LLVM lane refuses its `m.lu` and `uniform_at` and falls back to C++. Here the
+// cells are a scrambled Int64, so the LLVM lane compiles the source of these three itself.
+// 9 is a size of loops, 41 the first one the native bodies factor in blocks.
+import math as m
+function draw(k: Int64) -> Float64 = Float64(((k * k % 1000003) * 7919 + k * 104729 + 13) % 1000003) / 500001.5 - 1.0
+function wt(i: Int64) -> Float64 = 1.0 + Float64(i * 37 % 11) / 7.0
+
+type N9 = Idx<9>
+let A9: Array<Float64 like N9, N9> = method_for(range<N9, N9>) <@> lambda(i, j) -> draw(Int64(i) * 9 + Int64(j) + 70299) |> compute
+let det9 = m.det(A9)
+let S9: Array<Float64 like N9, N9> = method_for(range<N9, N9>) <@> lambda(i, j) -> A9(i, j) + A9(j, i) + (if Int64(i) == Int64(j) then Float64(12.0) else Float64(0.0)) |> compute
+let C9 = m.cholesky(S9)
+let chol9 = reduce(method_for(range<N9, N9>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * C9(i, j), (+), axes = 2)
+let (Q9, R9) = m.qr(A9)
+let qr9 = reduce(method_for(range<N9, N9>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * (Q9(i, j) + R9(i, j)), (+), axes = 2)
+
+type N41 = Idx<41>
+let A41: Array<Float64 like N41, N41> = method_for(range<N41, N41>) <@> lambda(i, j) -> draw(Int64(i) * 41 + Int64(j) + 320251) |> compute
+let det41 = m.det(A41)
+let S41: Array<Float64 like N41, N41> = method_for(range<N41, N41>) <@> lambda(i, j) -> A41(i, j) + A41(j, i) + (if Int64(i) == Int64(j) then Float64(25.6) else Float64(0.0)) |> compute
+let C41 = m.cholesky(S41)
+let chol41 = reduce(method_for(range<N41, N41>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * C41(i, j), (+), axes = 2)
+let (Q41, R41) = m.qr(A41)
+let qr41 = reduce(method_for(range<N41, N41>) <@> lambda(i, j) -> wt(Int64(i)) * wt(Int64(j) + 5) * (Q41(i, j) + R41(i, j)), (+), axes = 2)
+// EXPECT: det9 = 1.03441775769754
+// EXPECT: chol9 = 92.4695044443952
+// EXPECT: qr9 = 28.560460073543
+// EXPECT: det41 = 1.9084144040953e+15
+// EXPECT: chol41 = 580.073373333608
+// EXPECT: qr41 = 307.565075181343

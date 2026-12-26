@@ -696,6 +696,11 @@ type internal EmissionUnit =
       /// BLADE_REPRO_FN (contraction off) enclose the text being rendered: 1 inside
       /// one, 0 elsewhere, and 0 in a main-local lambda, which cannot carry it.
       ReproAttrDepth: int ref
+      /// Set when a solver was emitted as a `blade_dense::` call (nativeBodiesEnabled);
+      /// the assembly appends blade_dense.hpp only then.
+      DenseUsed: bool ref
+      /// The same for the transforms of `blade_fft::`.
+      FftUsed: bool ref
       /// Set when the native matmul arm emitted a `blade_pgemm::` call (the packed
       /// kernel in blade_packed_gemm.hpp); the assembly appends that include only
       /// then. Same collect-then-append shape as tilesUsedCell.
@@ -1114,6 +1119,8 @@ let internal newCppEmission () : CppEmission =
             TilesUsed = ref false
             FoldLanesUsed = ref false
             ReproAttrDepth = ref 0
+            DenseUsed = ref false
+            FftUsed = ref false
             PackedGemmUsed = ref false
             OrbitScatterUsed = ref false
             OmpApiUsed = ref false
@@ -1713,6 +1720,17 @@ let domainDiagonalGroups () : bool =
 let walkedReadsEnabled () : bool =
     Blade.Toolchain.envSwitch Blade.Knobs.walkedReads <> Blade.Toolchain.SwitchOff
 
+/// May this build run a library kernel from its native body (`blade_dense.hpp`)
+/// (or `blade_fft.hpp`) instead of the source that defines it? Only where the reorder licence holds:
+/// the two agree to rounding, not to the bit. `BLADE_NATIVE_BODIES=0` compiles
+/// the source, for A/B. A `where repro` body declines library routes, and an `lu`, `lu_solve` or
+/// `solve` it performs is emitted inside it, so it keeps the source; a kernel it CALLS
+/// (`inv`, `det`, ...) is a function of its own, and the demand is not transitive
+/// (docs/formalism.md §2.4). A function, re-read per call, like every knob here.
+let nativeBodiesEnabled () : bool =
+    fpReassocEnabled () && not (Blade.LinAlgPatterns.reproScopeActive ())
+    && Blade.Toolchain.envSwitch Blade.Knobs.nativeBodies <> Blade.Toolchain.SwitchOff
+
 /// The one EXPLICIT spelling `BLADE_FP_REASSOC=1` (unset does not count),
 /// for the single consumer whose reassociation is NOT a source licence: the
 /// Reynolds term merger (`canonicalKey`), which may flatten a float `+`/`*`
@@ -2082,6 +2100,10 @@ let tilesUsedCell () : bool ref = (emission ()).Unit.TilesUsed
 
 /// The emission state's `Unit.FoldLanesUsed` (CppEmission, CodeGenState.fs).
 let foldLanesUsedCell () : bool ref = (emission ()).Unit.FoldLanesUsed
+/// The emission state's `Unit.DenseUsed`.
+let denseUsedCell () : bool ref = (emission ()).Unit.DenseUsed
+/// The emission state's `Unit.FftUsed`.
+let fftUsedCell () : bool ref = (emission ()).Unit.FftUsed
 
 /// The emission state's `Unit.OrbitScatterUsed` (CppEmission, CodeGenState.fs).
 let orbitScatterUsedCell () : bool ref = (emission ()).Unit.OrbitScatterUsed

@@ -1,0 +1,43 @@
+// TEST: The dense solvers at a size of several blocks agree with their definitions
+// n = 101: the native bodies factor 48 columns at a time (blade_dense.hpp), so two
+// full blocks and a short one. Each result is put back into the equation it solves;
+// the largest cell of the difference must be rounding, 1e-9 here, against cells of
+// order 1 to 50. det is checked against the product rule det(A) det(A^-1) = 1.
+import math as m
+type N = Idx<101>
+type P = Idx<120>
+let A: Array<Float64 like N, N> = method_for(range<N, N>) <@> lambda(i, j) -> Float64((Int64(i) * 37 + Int64(j) * 91 + Int64(i) * Int64(j) % 23) % 101) / 101.0 + (if Int64(i) == (Int64(j) + 40) % 101 then Float64(9.0) else Float64(0.0)) |> compute
+let b: Array<Float64 like N> = method_for(range<N>) <@> lambda(i) -> Float64(Int64(i) % 7) - 3.0 |> compute
+function largest(r: T^1) -> T^0 = reduce(r, lambda(p, q) -> if abs(p) > abs(q) then abs(p) else abs(q))
+
+let x = m.solve(A, b)
+let solve_ok = largest(method_for(range<N>) <@> lambda(i) -> reduce(method_for(range<N>) <@> lambda(j) -> A(i, j) * x(j), (+)) - b(i) |> compute) < 1.0e-9
+let f = m.lu(A)
+let y = m.lu_solve(f, b)
+let same_as_solve = largest(x - y |> compute) == 0.0
+let z = m.lu_solve_t(f, b)
+let transposed_ok = largest(method_for(range<N>) <@> lambda(j) -> reduce(method_for(range<N>) <@> lambda(i) -> A(i, j) * z(i), (+)) - b(j) |> compute) < 1.0e-9
+
+let V = m.inv(A)
+let I1: Array<Float64 like N, N> = m.matmul(A, V)
+let inv_ok = largest(method_for(range<N>) <@> lambda(i) -> largest(method_for(range<N>) <@> lambda(j) -> I1(i, j) - (if Int64(i) == Int64(j) then Float64(1.0) else Float64(0.0)) |> compute) |> compute) < 1.0e-9
+let det_ok = abs(m.det(A) * m.det(V) - 1.0) < 1.0e-9
+
+let S: Array<Float64 like N, N> = method_for(range<N, N>) <@> lambda(i, j) -> 1.0 / (1.0 + Float64(abs(Int64(i) - Int64(j)))) + (if Int64(i) == Int64(j) then Float64(3.0) else Float64(0.0)) |> compute
+let L = m.cholesky(S)
+let chol_ok = largest(method_for(range<N>) <@> lambda(i) -> largest(method_for(range<N>) <@> lambda(j) -> reduce(method_for(range<N>) <@> lambda(k) -> L(i, k) * L(j, k), (+)) - S(i, j) |> compute) |> compute) < 1.0e-9
+let upper_is_zero = L(3, 90) == 0.0 && L(50, 51) == 0.0
+
+let T: Array<Float64 like P, N> = method_for(range<P, N>) <@> lambda(i, j) -> Float64((Int64(i) * 53 + Int64(j) * 17 + Int64(i) * Int64(j) % 31) % 97) / 97.0 - 0.5 |> compute
+let (Q, R) = m.qr(T)
+let qr_ok = largest(method_for(range<P>) <@> lambda(i) -> largest(method_for(range<N>) <@> lambda(j) -> reduce(method_for(range<N>) <@> lambda(k) -> Q(i, k) * R(k, j), (+)) - T(i, j) |> compute) |> compute) < 1.0e-9
+let diagonal_ok = reduce(method_for(range<N>) <@> lambda(k) -> if R(k, k) >= 0.0 then 0 else 1, (+)) == 0
+// EXPECT: solve_ok = true
+// EXPECT: same_as_solve = true
+// EXPECT: transposed_ok = true
+// EXPECT: inv_ok = true
+// EXPECT: det_ok = true
+// EXPECT: chol_ok = true
+// EXPECT: upper_is_zero = true
+// EXPECT: qr_ok = true
+// EXPECT: diagonal_ok = true
